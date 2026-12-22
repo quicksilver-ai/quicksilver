@@ -2,6 +2,10 @@
 
 [Roadmap](QUICKPACK-EPIC.md) · [Dependency graph](QUICKPACK-GRAPH.md) · [Patching](QUICKPACK-PATCHES.md) · [Adapters](QUICKPACK-ADAPTERS.md) · [Profiles](../packages/quickdevice/README.md) · [Verification](QUICKPACK-VERIFICATION.md)
 
+**Status:** support guide for quicksilver-ai/quicksilver main, checked against 539f9af4 on 2026-12-21.
+
+This page tells you which platforms the Quickpack release supports and how to check the publisher key before you install it. It then gives the procedures to upgrade and recover a project, add local and URL dependencies, and reproduce the acceptance test. Quickpack (`qpk`) is the package manager. Quickdevice is the device-probe tool that ships with it ([profiles](../packages/quickdevice/README.md)). [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md) explains the design. Its [Terms](QUICKPACK-DESIGN.md#terms) table defines lock, section, generation, slot and permit.
+
 ## Why keep a flat project store?
 
 | Reference | How dependencies are located | Consequence for native packages |
@@ -10,13 +14,18 @@
 | [pnpm isolated layout](https://pnpm.io/symlinked-node-modules-structure) | Share content through hard links and express the graph with symbolic links | Bounded physical depth with link handling required for copying and archiving |
 | [Yarn Plug’n’Play](https://yarnpkg.com/features/pnp) | A loader maps each requester to its dependencies | Explicit selection, but native compilers need a filesystem path |
 | [Yarn node-modules mode](https://yarnpkg.com/features/linkers) | Conventional directory tree with hoisting | Broad compatibility with tools expecting that tree |
-| Quickpack | Real sibling directories under each project-local package kind. Lock records parent edges. | No loader or dependency symlink forest. Use qpk path for a specific requester's files. |
+| Quickpack | Real sibling directories under each project-local package kind. Lock records parent edges. | No loader or dependency symlink forest. Use `qpk path` for a specific requester's files. |
 
-Flatness applies to package roots. Preserve upstream layouts within each package. Keep `quickpack.yaml` and `quickpack.lock` in source control. Ignore `.quickpack/` and the local rollback directory `.qpk-history/`. Shared nodes are reused within a resolution. Different projects do not share a global content store. A directory layout alone does not isolate untrusted build scripts.
+- Flatness applies to package roots. qpk keeps the upstream layout inside each package.
+- Keep `quickpack.yaml` and `quickpack.lock` in source control. Ignore `.quickpack/` and the local rollback directory `.qpk-history/`.
+- qpk reuses shared packages within one resolution. Different projects do not share a global content store.
+- A directory layout alone does not isolate untrusted build scripts.
 
 ## Support matrix
 
-[Native rehearsal 49725827029](https://github.com/quicksilver-ai/quicksilver/actions/runs/49725827029) tested qpk 0.6.0 and Quickdevice 0.1.0 at CI merge commit `c0796f59068691d12b0af5940b1d2c2f9d710303`. Each host passed binary and source installation, version checks, device probe, frozen and offline replay, and project rollback. The qualification job matched all three archives to their native receipts. These digests identify that rehearsal only. Obtain release trust information independently.
+This page covers qpk 0.6.0 (`packages/quickpack/quickpack.yaml`) and Quickdevice 0.1.0 (`packages/quickdevice/quickpack.yaml`). The release workflow builds both with Zig 0.17.1 (`scripts/ci/pins.tsv`).
+
+[Native rehearsal 49725827029](https://github.com/quicksilver-ai/quicksilver/actions/runs/49725827029) tested these versions at CI merge commit `c0796f59068691d12b0af5940b1d2c2f9d710303`. Each host passed binary and source installation, version checks, device probe, frozen and offline replay, and project rollback. A receipt is the `receipt.json` file that `scripts/test-qpk-acceptance.sh` writes on each host. The `qualify` job matched all three archives to their native receipts. These digests identify that rehearsal only. Before you trust a release, check its key as [Publisher key verification](#publisher-key-verification) describes.
 
 | Target | Acceptance artifact ID | Rehearsal archive SHA-256 |
 | --- | --- | --- |
@@ -24,16 +33,24 @@ Flatness applies to package roots. Preserve upstream layouts within each package
 | linux-x86_64 | 16965952114 | `5122928bee5dc076479df568d9d040bd775da584b7bc94b854b687f5ea902ded` |
 | linux-arm64 | 16965439011 | `4645ac39dfcd05f8ccd271a710a3beab5af483540d4dd2c062f10bbe27c95b37` |
 
-A release requires matching receipts from the same run, attempt and commit. Rerun all jobs together when repeating qualification. The signing job checks the archives again and records the evidence digests in provenance. CI artifacts expire according to repository retention settings.
+The release workflow, [release-qpk.yml](../.github/workflows/release-qpk.yml), applies these rules:
 
-The release workflow builds qpk 0.6.0 and Quickdevice 0.1.0 with Zig 0.17.1. The release workflow pins the three distribution hashes. If configured, QPK_ZIG_MAC_ARM64_SHA256, QPK_ZIG_LINUX_X64_SHA256 and QPK_ZIG_LINUX_ARM64_SHA256 must match them. Configure the protected `qpk-release` environment with `QPK_SIGNING_KEY_PEM` and `QPK_RELEASE_PUBLIC_PEM`. The signing job writes canonical `dist/release.pem` from `QPK_RELEASE_PUBLIC_PEM`, verifies its SPKI SHA-256 against the pin in `scripts/install-qpk.sh`, signs `install-qpk.sh` and `release.pem` inside `SHA256SUMS`, verifies `SHA256SUMS.sig` with `openssl dgst -verify`, and publishes both assets with the release. Before cutting the next release tag, update the `qpk-release` environment deployment tag policy from single-tag `qpk-v0.6.0` to the `qpk-v*` pattern (manual repository setting).
+- A release needs passing receipts from the same run, attempt and commit (`scripts/verify-qpk-receipts.py`). Rerun all jobs together when you repeat qualification.
+- The `qualify` job and the `publish` job both run `scripts/verify-qpk-receipts.py`. The `publish` job records its result in `provenance.json`.
+- The Zig distribution hashes are pinned in `scripts/ci/pins.tsv`. If you set the repository variables `QPK_ZIG_MAC_ARM64_SHA256`, `QPK_ZIG_LINUX_X64_SHA256` and `QPK_ZIG_LINUX_ARM64_SHA256`, each must match its pin.
+- Set the secret `QPK_SIGNING_KEY_PEM` and the variable `QPK_RELEASE_PUBLIC_PEM` on the protected `qpk-release` environment.
+- The signing step of the `publish` job writes `dist/release.pem` from `QPK_RELEASE_PUBLIC_PEM`. It checks the key's SPKI SHA-256 against the pin in `scripts/install-qpk.sh`.
+- The same step writes `SHA256SUMS` and signs it. `SHA256SUMS` covers each native archive, the source archive, `provenance.json`, `install-qpk.sh` and `release.pem`. The step then checks `SHA256SUMS.sig` with `openssl dgst -verify`.
+- The release holds `SHA256SUMS`, `SHA256SUMS.sig` and every file that `SHA256SUMS` lists.
+- Before you cut the next release tag, change the deployment tag policy of the `qpk-release` environment from the single tag `qpk-v0.6.0` to the pattern `qpk-v*`. This is a manual repository setting.
+- CI artifacts expire under the repository retention settings.
 
 ### Publisher key verification
 
-Verify `release.pem` independently against the pinned `quicksilver-ai/quicksilver` release public key before trusting release assets:
+Verify `release.pem` independently against the pinned `quicksilver-ai/quicksilver` release public key before you trust release assets:
 
 - Public key SPKI DER SHA-256 (pinned in `scripts/install-qpk.sh`): `7b1855a75b5fce05ee98f6effcc7746973a9a70f287806249dbd0a70ec69d97f`
-- Canonical `release.pem` file SHA-256 (matching `SHA256SUMS` and the release asset digest): `6ea72ddc5dfa88e57007b3ec12f7fa9751f3f1d477056748c5b85249824fcf57`
+- Canonical `release.pem` file SHA-256 (the release asset digest; the 0.6.0 `SHA256SUMS` does not list `release.pem`): `6ea72ddc5dfa88e57007b3ec12f7fa9751f3f1d477056748c5b85249824fcf57`
 
 ```sh
 openssl pkey -pubin -in release.pem -outform DER | shasum -a 256
@@ -47,22 +64,41 @@ shasum -a 256 release.pem
 openssl dgst -sha256 -verify release.pem -signature SHA256SUMS.sig SHA256SUMS
 grep -E '  (install-qpk\.sh|release\.pem)$' SHA256SUMS | shasum -a 256 -c -
 
-QPK_RELEASE_KEY=./release.pem bash scripts/install-qpk.sh --version 0.6.0
+# VERSION is the release version: the tag without the qpk-v prefix.
+QPK_RELEASE_KEY=./release.pem bash ./install-qpk.sh --version "$VERSION"
 ```
 
-`scripts/install-qpk.sh` checks the SPKI DER SHA-256 of `QPK_RELEASE_KEY` (or `~/.config/qpk/release.pem`) against the pinned fingerprint before verifying `SHA256SUMS.sig`, and verifies `release.pem` in `SHA256SUMS` when present. `QPK_RELEASE_KEY_SHA256` overrides the pinned fingerprint only for offline `--release-dir` staging rehearsals. Use `QPK_INSTALL_DIR` to override the default `~/.local/bin`. Source builds require `--from-source` and Zig 0.17.1, and build from `packages/quickpack` inside the unpacked source archive. Always use the `install-qpk.sh` copy matching the target release tag: an older installer copy cannot build a new source archive, and installing `0.6.0` from source requires the `qpk-v0.6.0` release's own signed `install-qpk.sh`. The installer verifies the signature and digest before unpacking. It requires Python 3 and OpenSSL, plus curl for remote downloads.
+`scripts/install-qpk.sh` works as follows:
+
+- It checks the SPKI DER SHA-256 of `QPK_RELEASE_KEY` (default `~/.config/qpk/release.pem`) against its pinned fingerprint. Then it verifies `SHA256SUMS.sig`.
+- When `SHA256SUMS` lists `release.pem`, it checks that digest against the trusted key.
+- It verifies the signature and the archive digest before it unpacks anything.
+- `QPK_RELEASE_KEY_SHA256` replaces the pinned fingerprint, but only with `--release-dir` for offline staging rehearsals.
+- `QPK_INSTALL_DIR` replaces the default install directory, `~/.local/bin`.
+- `--from-source` builds from `packages/quickpack` inside the unpacked source archive. It needs the Zig version that the installer names (`zig_version`).
+- It needs Python 3 and OpenSSL, plus curl for remote downloads.
+
+Always use the `install-qpk.sh` from the release tag that you install. The installer on main refuses any source archive without `packages/quickpack/build.zig`. The 0.6.0 source archive has no such file. To build 0.6.0 from source, use the `install-qpk.sh` of the `qpk-v0.6.0` release. That release does not sign its installer, so compare it with `scripts/install-qpk.sh` at the tag `qpk-v0.6.0` before you run it.
 
 ## Upgrade and recover
 
-1. Back up or commit the manifest and lock. Run `qpk lock` to migrate an older lock to v4 ([lock rules](QUICKPACK-DESIGN.md#the-lock)). Review the diff. A named installation may leave a partial lock. Run a full installation before committing it.
-2. Run `qpk update` for an intentional refresh. Dependency builds are disabled by default. Review each script and its source, then run `qpk approve <slot>` with the same endpoint. This stages inputs without running builds or activating them. Run `qpk install --allow-builds` to execute approved builds. Direct and transitive packages each require a local permit. Changing the command, patch, source, target, prepared files or PATH requires fresh approval. Existing permits predate the PATH check and must be renewed. Dependency builds get a temporary HOME and TMPDIR, PATH, and explicitly declared adapter variables. Review the build scripts and tools before approval. Scripts still have the operating system permissions of the calling user.
-3. Check `qpk tree` and `qpk verify`. Use `qpk install --frozen` to reproduce a complete lock. Use `qpk install --offline` to verify a populated store without fetching. A cache miss fails offline.
-4. If a replacement fails, inspect the current store before taking action. Use `qpk rollback` to restore a previous complete install and lock without network access. Restore matching manifest and patch sources from version control and verify again. Runtime versions have a separate `qpk runtime rollback <version>` command.
-5. Run one `qpk` command at a time per project and store; running two at once is unsupported. Every command that reads the project lock or store through a generation runs crash recovery first. `qpk init`, `qpk version`, `qpk help` and `qpk runtime which` do not. A failed or interrupted `add`, `remove`, or `install <spec>` never modifies `quickpack.yaml`.
+1. Back up or commit `quickpack.yaml` and `quickpack.lock`. Run `qpk lock` to migrate an older lock to version 4 ([lock rules](QUICKPACK-DESIGN.md#the-lock)). Review the change with `git diff quickpack.yaml quickpack.lock`. `qpk install <name>` can leave a partial lock, so run an unfiltered `qpk install` before you commit the lock.
+2. Run `qpk update` for an intentional refresh. qpk does not run dependency builds by default. To allow a build, do these steps:
+   - Review the build script and its source.
+   - Run `qpk approve <name>` with the same `--endpoint` or `--device` as the install. Use the name that the refusal message prints. The command writes a permit and stages the inputs. It runs no build and activates nothing.
+   - Run `qpk install --allow-builds` to run the approved builds.
+3. These approval rules apply:
+   - Each direct or transitive package that has a build needs its own permit.
+   - A permit is a machine-local file. qpk never takes a permit from a downloaded lock, manifest or package (`packages/quickpack/src/approval.zig`).
+   - A change to the build command, a patch, the source, the target, the prepared files, `PATH` or the declared adapter variables needs a new approval (`digest` in `approval.zig`).
+   - A build runs with the operating-system permissions of the calling user. [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#fetch-scan-and-build) says where qpk stores permits and describes the build environment.
+4. Run `qpk tree` and `qpk verify`. `qpk install --frozen` reproduces a complete lock and fails if the result changes it. `qpk install --offline` uses only the populated store and makes no network request. A store miss fails.
+5. If an upgrade fails, run `qpk verify` and `qpk tree` before you change anything. `qpk rollback` restores the previous complete install and lock without network access. Then restore the matching manifest and patch files from version control and run `qpk verify` again. `qpk runtime rollback <version>` rolls back runtime versions separately.
+6. Run one `qpk` command at a time per project and store. qpk does not detect two commands that run at once. Every command that opens the project generation runs crash recovery first (`openGeneration` in `packages/quickpack/src/fetcher.zig`). `qpk scan` runs the same recovery through a read-only view. A failed or interrupted `add`, `remove` or `install <spec>` does not change `quickpack.yaml`.
 
 These checks do not certify execution of arbitrary upstream builds, native AMD or NVIDIA hardware, or isolation between incompatible native libraries in the same process.
 
-Unified diff patches now follow strict `git apply -p1`: paths must use `a/` and `b/` prefixes, and renames, copies, mode changes, binary patches, mid-file `-U0` hunks and hunk-like lines after a complete hunk are refused with a rule id and a fix message. Patches saved as unprefixed paths (for example `--- src/value.txt`) are refused; regenerate them with `git -c diff.noprefix=false -c diff.mnemonicPrefix=false diff` as described in the [patching guide](QUICKPACK-PATCHES.md).
+Patches use strict `git apply -p1` rules. The [patching guide](QUICKPACK-PATCHES.md#unified-diff-format) owns those rules and the command that regenerates a refused patch.
 
 ## Add local and URL dependencies
 
@@ -76,10 +112,26 @@ qpk add "https://example.org/archive.tar.gz//project/pkg#sha256=$SHA256" --name 
 qpk add "https://example.org/LICENSE#sha256=$LICENSE_SHA256" --name terms
 ```
 
-Direct HTTP and HTTPS assets require a 64-digit SHA-256 from the publisher. For archives use the digest of the downloaded archive. Quickpack checks it before extraction. Replace older extracted-tree pins with the publisher’s archive digest before upgrading. A direct file needs license evidence, for example an SPDX header in a supported text file. The archive form extracts the named subdirectory. Archive extraction is bounded: a declared member count above 1,000,000 or more than 16 GiB of uncompressed bytes fails during validation with `ArchiveTooLarge`, before any staging directory exists. Set per-dependency `limits: {entries: N, bytes: N}` in `quickpack.yaml` when a source needs different bounds; the values are validated and recorded in `quickpack.lock`. Local directories are copied, so edits to the installed copy do not edit the source. Use a full install before frozen replay when only some roots have been installed.
+- A direct URL must use HTTPS (`classifyCurlUrl` in `packages/quickpack/src/tools.zig`). qpk also accepts plain HTTP to `127.0.0.1`, for local test fixtures.
+- Each direct URL needs a 64-digit SHA-256 from the publisher in its `#sha256=` fragment.
+- For an archive, the SHA-256 is the digest of the downloaded archive file, and qpk checks it before extraction. A pin of the extracted tree fails this check. Replace it with the publisher's archive digest.
+- A direct file needs license evidence, for example an SPDX header in a supported text file.
+- The archive form (`archive//subdir`) extracts only the named subdirectory.
+- qpk validates every archive member before extraction. More than 1,000,000 members or more than 16 GiB of uncompressed bytes fails with `ArchiveTooLarge` (`max_archive_entries` and `max_archive_uncompressed_bytes` in `fetcher.zig`).
+- That failure comes after the download staging directory exists, but before qpk creates any extraction staging directory.
+- When a source needs other bounds, set `limits: {entries: N, bytes: N}` on the dependency in `quickpack.yaml`. qpk validates the values and records them in `quickpack.lock`.
+- qpk copies local directories, so edits to the installed copy do not change the source.
+- After `qpk install <name>`, run an unfiltered `qpk install` before a frozen replay.
 
 ## Reproduce acceptance
 
-Run `scripts/ci/run-test scripts/test-qpk-acceptance.sh` after building both tools. To test an unpacked pair, set QPK and QUICKDEVICE to their absolute paths. The script uses a temporary home and project, prints the evidence directory, and records executable digests, versions, source inventories, manifest and lock hashes, build decisions, failed operations and rollback. The CI rehearsal uploads a separate receipt per platform. Staging uses throwaway signing keys and never publishes a release.
+After you build both tools, run `scripts/ci/run-test scripts/test-qpk-acceptance.sh`. To test an unpacked pair, set `QPK` and `QUICKDEVICE` to their absolute paths. The script uses a temporary home and project and prints the evidence directory. Its `receipt.json` records these items:
 
-Use `qpk gc --dry-run` to inspect unreachable history before `qpk gc`. An active rollback chain remains protected. To keep an unrelated history generation, place a `.pin` marker in that slot. Test crash and disk-full handling with `scripts/ci/run-test scripts/check-qpk-recovery.sh`, which builds a separate executable with fault injection.
+- the digest and version of each executable, and the archive digest when `QPK_ARCHIVE` is set;
+- the digest of the device profile;
+- each step's command, its expected result (accept or reject) and its exit code;
+- snapshots of the installed package's file digests and the manifest, lock, patch and notices digests, including the snapshot after rollback.
+
+The CI rehearsal uploads one receipt per platform. The installer test, `scripts/test-qpk-installer.sh`, signs its staged release with throwaway keys and never publishes a release.
+
+Run `qpk gc --dry-run` to see which history slots `qpk gc` would remove. `qpk gc` keeps the active rollback chain. To keep another slot, create a `.pin` file in its `store/` directory (`.qpk-history/<id>/store/.pin`, `packages/quickpack/src/gc.zig`). To test crash and full-disk handling, run `scripts/ci/run-test scripts/check-qpk-recovery.sh`. It builds a separate qpk with fault injection.
