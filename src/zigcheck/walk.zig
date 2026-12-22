@@ -280,43 +280,48 @@ test "error-path: readFileLimited" {
 
     const runs = try qsgate.run(struct {
         fn f(a: std.mem.Allocator, c: Ctx) !void {
-            // 1. Valid file: OOM injects cleanly with zero leaks; final run returns exact bytes.
-            switch (try readFileLimited(a, c.io, c.ok_path)) {
-                .ok => |bytes| {
-                    defer a.free(bytes);
-                    try std.testing.expectEqualStrings(sample, bytes);
-                },
-                else => return error.TestUnexpectedResult,
-            }
-
-            // 2. Oversized file (MAX_FILE_BYTES + 1): frees buffer and returns .too_large.
-            switch (try readFileLimited(a, c.io, c.over_path)) {
-                .too_large => {},
-                .ok => |bytes| {
-                    a.free(bytes);
-                    return error.TestUnexpectedResult;
-                },
-                .read_err => return error.TestUnexpectedResult,
-            }
-
-            // 3. Missing path & directory path: return .read_err without leaking.
-            switch (try readFileLimited(a, c.io, c.missing_path)) {
-                .read_err => {},
-                .ok => |bytes| {
-                    a.free(bytes);
-                    return error.TestUnexpectedResult;
-                },
-                .too_large => return error.TestUnexpectedResult,
-            }
-            switch (try readFileLimited(a, c.io, c.dir_path)) {
-                .read_err => {},
-                .ok => |bytes| {
-                    a.free(bytes);
-                    return error.TestUnexpectedResult;
-                },
-                .too_large => return error.TestUnexpectedResult,
+            for ([_][]const u8{ c.ok_path, c.over_path, c.missing_path, c.dir_path }) |p| {
+                switch (try readFileLimited(a, c.io, p)) {
+                    .ok => |bytes| a.free(bytes),
+                    .too_large, .read_err => {},
+                }
             }
         }
     }.f, .{ctx});
     try std.testing.expect(runs >= 2);
+
+    // Assert exact results outside qsgate.run (which catches errors from injected OOM runs).
+    switch (try readFileLimited(setup_alloc, io, ok_path)) {
+        .ok => |bytes| {
+            defer setup_alloc.free(bytes);
+            try std.testing.expectEqualStrings(sample, bytes);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    switch (try readFileLimited(setup_alloc, io, over_path)) {
+        .too_large => {},
+        .ok => |bytes| {
+            setup_alloc.free(bytes);
+            return error.TestUnexpectedResult;
+        },
+        .read_err => return error.TestUnexpectedResult,
+    }
+    switch (try readFileLimited(setup_alloc, io, missing_path)) {
+        .read_err => {},
+        .ok => |bytes| {
+            setup_alloc.free(bytes);
+            return error.TestUnexpectedResult;
+        },
+        .too_large => return error.TestUnexpectedResult,
+    }
+    switch (try readFileLimited(setup_alloc, io, dir_path)) {
+        .read_err => {},
+        .ok => |bytes| {
+            setup_alloc.free(bytes);
+            return error.TestUnexpectedResult;
+        },
+        .too_large => return error.TestUnexpectedResult,
+    }
+    var fail_alloc = std.testing.FailingAllocator.init(setup_alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, readFileLimited(fail_alloc.allocator(), io, ok_path));
 }
