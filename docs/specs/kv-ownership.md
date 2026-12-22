@@ -70,9 +70,9 @@ Only `bind()` increments `pins` and only `complete(lease_id, outcome)` decrement
 
 ## 5. Integration Architecture (Lanes A, B, C)
 
-This section owns what has landed and what is planned. Landed: the `Ledger` (section 4) and its tests. Planned: Lanes A and B, and the Lane C items marked Planned below. `KvPool` (`src/ext/kv_pool.zig`) keeps its own free-page stack and does not use the KV ledger yet.
+This section owns what has landed and what is planned. Landed: the `Ledger` (section 4) and its tests, plus `#409` step 1 (legacy `src/ext/kv_pool.zig` and `llm.KV` / `Step.appendKV` deleted; raw `ext.llm.ropePagedKvAppend` and `ext.llm.pagedGqaAttention` removed from the public API until backed by a `Ledger` GPU pool). Planned: Lanes A and B, and the Lane C items marked Planned below.
 
-- **Lane A (`KvPool`, `Step`, `DoubleBufferedScheduler`, contiguous mode)**: Planned. Today `KvPool` still has `allocPage`, `freePage`, `kTensor` and `vTensor`. `KvPool.init` takes a `*Context` (the Quicksilver runtime context, `src/root.zig`) and allocates the layer K/V buffers through it (`ctx.allocBufferWithPolicy`). It does not borrow the KV `*Ledger` (`src/kv/ledger.zig`) or bind a queue yet. `DoubleBufferedScheduler.submitAsync` takes `*CommandBuffer` (`src/ext/scheduler.zig`). No `bindKv`, `pagedAppend`, `pagedAttention` or `src/kv/kernels.zig` exists.
+- **Lane A (ledger-backed `KvPool`, `Step`, `DoubleBufferedScheduler`, contiguous mode)**: Planned. `DoubleBufferedScheduler.submitAsync` takes `*CommandBuffer` (`src/ext/scheduler.zig`). No `bindKv`, `pagedAppend`, `pagedAttention` or `src/kv/kernels.zig` exists.
   - `KvPool` borrows `*Ledger`, binds it to one `Context` queue, owns the layer K/V device buffers, and exposes the only encode path.
   - `step.bindKv(pool, items)` runs Phase 1 (`ledger.bind`) with zero encoding and full rollback on error, then Phase 2 (encodes COW copies and uploads lease tables; any error marks `Step` `.failed`).
   - `step.pagedAppend`, `step.ropePagedAppend`, and `step.pagedAttention` take `(lease, layer, ...)`. Only `Step.wait` and `Step.deinit` complete a lease; `Step.cmd` is private; `DoubleBufferedScheduler.submitAsync` takes `*Step` and `waitSlot` calls `step.wait`.

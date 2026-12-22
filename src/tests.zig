@@ -7623,11 +7623,25 @@ test "llm preflight: frozen KernelRegistry and DeviceProfile drive Metal, CUDA, 
             .{ .layer = 0, .op = .gather, .dtype = .float32 },
             .{ .layer = 0, .op = .rms_norm, .dtype = .bfloat16 },
             .{ .layer = 1, .op = .linear, .weight_format = .q4_g64_affine, .max_shape = ok_shape },
-            .{ .layer = 1, .op = .attention, .state_mode = .paged_kv },
+            .{ .layer = 1, .op = .attention, .state_mode = .contiguous_kv },
             .{ .layer = 2, .op = .recurrent, .state_mode = .recurrent },
             .{ .layer = 2, .op = .grouped_linear, .weight_format = .bf16_nt },
         }),
     );
+    // #409 step 1: paged launchers are test-only until a Ledger GPU pool backs them,
+    // so Metal preflight must refuse .paged_kv on .attention and .append_kv.
+    for ([_]qs.MathOrder{ .mlx, .fast_lossless }) |ord| {
+        for ([_]llm.Op{ .attention, .append_kv }) |kv_op| {
+            const paged_err = (try llm.preflightWithDeviceProfile(reg, &metal_profile, .metal, ord, &.{
+                .{ .layer = 1, .op = kv_op, .state_mode = .paged_kv },
+            })) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(llm.PreflightReason.unsupported_state_mode, paged_err.reason);
+            const direct_err = llm.preflight(.metal, ord, &.{
+                .{ .layer = 1, .op = kv_op, .state_mode = .paged_kv },
+            }) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(llm.PreflightReason.unsupported_state_mode, direct_err.reason);
+        }
+    }
     const metal_dt = (try llm.preflightWithDeviceProfile(reg, &metal_profile, .metal, .fast_lossless, &.{
         .{ .layer = 4, .op = .linear, .dtype = .float16 },
     })).?;
@@ -8014,6 +8028,7 @@ test "llm preflight: exhaustive 19,968-tuple comparison against legacy preflight
     var total: usize = 0;
     var diff_a_count: usize = 0;
     var diff_b_count: usize = 0;
+    var diff_c_count: usize = 0;
     var newly_accepted: usize = 0;
     var unexpected_diff: usize = 0;
 
@@ -8068,6 +8083,20 @@ test "llm preflight: exhaustive 19,968-tuple comparison against legacy preflight
                                 continue;
                             }
 
+                            // Diff (c): #409 step 1 dropped .paged_kv from built-in Metal .attention/.append_kv
+                            // because the raw paged launchers are test-only until a Ledger GPU pool backs them.
+                            const is_diff_c = be == .metal and
+                                (op == .attention or op == .append_kv) and
+                                dt == .bfloat16 and
+                                wf == null and
+                                sm == .paged_kv and
+                                old_r == null and
+                                new_r == .unsupported_state_mode;
+                            if (is_diff_c) {
+                                diff_c_count += 1;
+                                continue;
+                            }
+
                             unexpected_diff += 1;
                         }
                     }
@@ -8083,6 +8112,8 @@ test "llm preflight: exhaustive 19,968-tuple comparison against legacy preflight
     try std.testing.expectEqual(@as(usize, 6), diff_a_count);
     // Diff (b): 11 unimplemented CUDA ops * 12 dtypes * 4 weight_formats * 4 state_modes = 2112 tuples.
     try std.testing.expectEqual(@as(usize, 2112), diff_b_count);
+    // Diff (c): 2 Metal KV ops (.attention, .append_kv) * 2 math orders * 1 dtype (bf16) * 1 wf (null) * 1 sm (.paged_kv) = 4 tuples.
+    try std.testing.expectEqual(@as(usize, 4), diff_c_count);
 }
 
 test "llm preflight: every capability_only built-in is a subset of its launcher OpContract (or named unmigrated ops.* exception)" {
@@ -8161,28 +8192,22 @@ test "llm preflight: every capability_only built-in is a subset of its launcher 
                         try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
                     },
                     .attention => {
-                        // Three launchers on Metal:
+                        // Two public launchers on Metal (#409 step 1 moved pagedGqaAttentionForTest to test-only):
                         // 1. Migrated dense GQA launcher `ext.llm.denseGqaAttention` (`dense_gqa_attn_contract`).
-                        // 2. Migrated paged GQA launcher `ext.llm.pagedGqaAttention` (`paged_gqa_attn_contract`).
-                        // 3. Named unmigrated launcher exception: `ops.sdpa` (unmigrated in src/ops.zig; bfloat16).
+                        // 2. Named unmigrated launcher exception: `ops.sdpa` (unmigrated in src/ops.zig; bfloat16).
                         try std.testing.expect(ext_llm.dense_gqa_attn_contract.kernels.get(.metal).len > 0);
-                        try std.testing.expect(ext_llm.paged_gqa_attn_contract.kernels.get(.metal).len > 0);
                         try expectSubset(caps.dtypes, ext_llm.dense_gqa_attn_contract.args.get(.q).dtypes);
-                        try expectSubset(caps.dtypes, ext_llm.paged_gqa_attn_contract.args.get(.q).dtypes);
-                        // State modes: dense + paged KV backed by the two contracts; recurrent is forbidden.
-                        const allowed_sm = llm.stateModeBit(.none) | llm.stateModeBit(.contiguous_kv) | llm.stateModeBit(.paged_kv);
+                        // State modes: dense/contiguous KV only; paged_kv (test-only) and recurrent are forbidden.
+                        const allowed_sm = llm.stateModeBit(.none) | llm.stateModeBit(.contiguous_kv);
                         try std.testing.expectEqual(@as(u8, 0), caps.state_modes_mask & ~allowed_sm);
                     },
                     .append_kv => {
-                        // Two migrated launchers on Metal:
-                        // 1. Paged KV launcher `ext.llm.ropePagedKv` (`rope_paged_kv_contract`).
-                        // 2. Contiguous KV launcher `ops.kvAppendPairBf16` (`kv_append_pair_contract`).
-                        try std.testing.expect(ext_llm.rope_paged_kv_contract.kernels.get(.metal).len > 0);
+                        // One public launcher on Metal (#409 step 1 moved ropePagedKvAppendForTest to test-only):
+                        // Contiguous KV launcher `ops.kvAppendPairBf16` (`kv_append_pair_contract`).
                         try std.testing.expect(ops_mod.kv_append_pair_contract.kernels.get(.fused).len > 0);
                         try std.testing.expect(ops_mod.kv_append_pair_contract.kernels.get(.split).len > 0);
-                        try expectSubset(caps.dtypes, ext_llm.rope_paged_kv_contract.args.get(.qkv).dtypes);
                         try expectSubset(caps.dtypes, ops_mod.kv_append_pair_contract.args.get(.k_src).dtypes);
-                        const allowed_sm = llm.stateModeBit(.none) | llm.stateModeBit(.contiguous_kv) | llm.stateModeBit(.paged_kv);
+                        const allowed_sm = llm.stateModeBit(.none) | llm.stateModeBit(.contiguous_kv);
                         try std.testing.expectEqual(@as(u8, 0), caps.state_modes_mask & ~allowed_sm);
                     },
                     .top_k => {
@@ -11587,6 +11612,16 @@ test "llm_ref.f64ToBf16: single-rounded RNE avoids double-rounding at bf16 midpo
     try std.testing.expectEqual(@as(u16, 0x0000), qs.llm_ref.f64ToBf16(half_sub));
     try std.testing.expectEqual(@as(u16, 0x0001), qs.llm_ref.f64ToBf16(half_sub * 1.0001));
     try std.testing.expectEqual(@as(u16, 0x0000), qs.llm_ref.f64ToBf16(half_sub * 0.9999));
+}
+
+test "#409 step 1: K02 (llm.KV/appendKV) and K03 (ext.KvPool) deleted; K04 raw paged kernels removed from public API" {
+    try std.testing.expect(!@hasDecl(qs.llm, "KV"));
+    try std.testing.expect(!@hasDecl(qs.llm.Step, "appendKV"));
+    try std.testing.expect(!@hasDecl(qs.ext, "kv_pool"));
+    try std.testing.expect(!@hasDecl(qs.ext, "KvPool"));
+    try std.testing.expect(!@hasDecl(qs.ext, "KvPoolConfig"));
+    try std.testing.expect(!@hasDecl(qs.ext.llm, "ropePagedKvAppend"));
+    try std.testing.expect(!@hasDecl(qs.ext.llm, "pagedGqaAttention"));
 }
 
 test "#1155 TensorLoc owner: nested replay buffer+inline patch, bounds/N3, sliceDim0(.none), withPatch(.host), resolvePatchView, C-ABI reconcile" {

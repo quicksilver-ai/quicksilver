@@ -123,7 +123,7 @@ The core runtime avoids per-step heap allocation and lazy graph construction.
 
 `quicksilver.llm` (`src/llm.zig`) is the native LLM interface. A `Step` records several operations into one command buffer. The [README](../README.md#native-llm-operations) shows its use, and [issue #111](https://github.com/quicksilver-ai/quicksilver/issues/111) tracks it.
 
-`src/ext/` also holds the serving extensions. `KvPool` (`src/ext/kv_pool.zig`) manages the blocks of the paged KV cache, which holds the cached attention keys and values of earlier tokens. `DoubleBufferedScheduler` (`src/ext/scheduler.zig`) overlaps CPU and GPU decode steps. `Registry` (`src/ext/plugin_registry.zig`) is the custom-op registry. It accepts registrations while it builds, then freezes, and its `shutdown` and `deinit` methods end it. The registry has no unregister, override or unload call.
+`src/ext/` also holds the serving extensions. `DoubleBufferedScheduler` (`src/ext/scheduler.zig`) overlaps CPU and GPU decode steps. `Registry` (`src/ext/plugin_registry.zig`) is the custom-op registry. It accepts registrations while it builds, then freezes, and its `shutdown` and `deinit` methods end it. The registry has no unregister, override or unload call. Host KV-cache state ownership lives in `src/kv/ledger.zig` (`quicksilver.kv.Ledger`).
 
 ---
 
