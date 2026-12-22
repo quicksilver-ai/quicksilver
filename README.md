@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/brand/quicksilver.png" width="240" alt="Quicksilver">
+</p>
+
 # Quicksilver (`quicksilver-ai/quicksilver`)
 
 Quicksilver is a multi-backend GPU compute runtime for large language model (LLM) inference, written in Zig, with a set of `quick*` packages for serving. It encodes GPU dispatches directly instead of building a lazy graph as MLX does. It also offers an optional, partial `mlx-c` compatible C ABI.
