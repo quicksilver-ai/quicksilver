@@ -123,5 +123,5 @@ A row marked Planned depends on a lane that has not landed ([section 5](#5-integ
 ## 8. Known Limits
 
 - An external C-ABI executor's own GPU command buffers are opaque to the host ledger; its pins release when the executor calls `qb_lease_complete`. `qb_lease_complete` is planned for Lane C ([section 5](#5-integration-architecture-lanes-a-b-c)).
-- Caller-allocated raw tensors passed directly to the public raw compute ops (`ops.sdpa`, `ops.kvAppendBf16`, `ops.kvAppendPairBf16`) are outside ledger governance.
+- Caller-allocated K/V tensors passed to any public attention or KV-append op in `src/ops.zig` or `src/ext/llm.zig`, such as `ops.sdpa` or `ops.kvAppendBf16`, are outside ledger governance.
 - Kernel out-of-bounds bugs within a shared buffer remain guarded by kernel bounds checks (`S10`).

@@ -107,7 +107,7 @@ The core runtime avoids per-step heap allocation and lazy graph construction.
 | :--- | :--- | :--- |
 | `Context` | `src/root.zig` | Owns a `Device`, a `Stream`, a `PipelineCache`, a `WrapCache` and a `HoldContext`. |
 | `Device`, `Stream`, `PipelineCache` | `src/device.zig` | Wrap the backend device and queue, and cache compiled pipelines. |
-| `Tensor` | `src/types.zig` | A non-owning view: a tagged location (`TensorLoc`), `DType`, shape and strides. The location is empty, a GPU buffer with a byte offset and an optional host pointer, inline bytes, or host memory that GPU encoders refuse. A replay patch slot can stand alone or tag a buffer or inline bytes. |
+| `Tensor` | `src/types.zig` | A non-owning view: a tagged location (`TensorLoc`), an optional `Hold` on the owning GPU resource (which the encoder takes at bind time), `DType`, shape and strides. The location is empty, a GPU buffer with a byte offset and an optional host pointer, inline bytes, or host memory that GPU encoders refuse. A replay patch slot can stand alone or tag a buffer or inline bytes. |
 | `Buffer`, `WrapCache` | `src/buffer.zig` | Allocate GPU buffers, and wrap page-aligned host memory with no copy. |
 | `SlabPool` | `src/pool.zig` | Recycles GPU buffers. Hold tracking (`isSlabReusable`) decides when a slab may be reused. |
 | `Arena` | `src/arena.zig` | A 256-byte-aligned bump allocator (`mark`, `restore`, `reset`) for scratch tensors. |
@@ -163,7 +163,7 @@ Quicksilver checks numerical accuracy and repeatability before speed tuning.
 
 ### Precision Rules
 
-- `src/metal_units.zig` declares the math modes of each Metal kernel unit. The first mode in a static unit's `modes` list is its safe mode, `precise` or `mlx_safe` (`primaryMode`). `mlx_safe` is `precise` with floating-point contraction on (`compileOptions`). The `get*Pso` functions in `src/ops.zig` read the safe mode through `metal_mode.runtimeMode` (`src/metal_mode.zig`). Some units also declare `fast`, such as the GEMM, NAX and microscaling floating-point (MXFP) units. Their pipelines compile with `fast` under the default `fast_lossless` order, and with the safe mode under `MathOrder.mlx`.
+- `src/metal_units.zig` declares the math modes of each Metal kernel unit. For each unit in `static_units`, the first mode in its `modes` list is its safe mode, `precise` or `mlx_safe` (`primaryMode`). `mlx_safe` is `precise` with floating-point contraction on (`compileOptions`). The `get*Pso` functions in `src/ops.zig` read the safe mode through `metal_mode.runtimeMode` (`src/metal_mode.zig`). The `src/mlx_nax_*.zig` and `src/mlx_mxfp.zig` files still set their own mode, which today matches their unit. Some units also declare `fast`, such as the GEMM, NAX and microscaling floating-point (MXFP) units. Their pipelines compile with `fast` under the default `fast_lossless` order, and with the safe mode under `MathOrder.mlx`.
 - Some operations promote `bfloat16` inputs to `float32` inside the kernel. They include `rmsNorm`, `softmaxAxis` (its default precise path), `sdpa` and `sigmoid`. They also include `q4G64Gemm`, `q2G64Gemm`, `bf16GemmNn` and `bf16GemmNt`. These kernels cast back to `bfloat16` on output.
 - `src/metal/qs_prelude.h` defines `bfloat16_t` overloads of common math functions for custom Metal kernels. Each overload computes in `float` and casts back.
 
