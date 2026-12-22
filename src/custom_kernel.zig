@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const qs_image_opts = @import("qs_image_opts");
+const mlx_stock_metal = @import("mlx_stock_metal");
 const op_contract = @import("op_contract");
 const types = @import("types.zig");
 const hal = @import("backend/backend.zig");
@@ -24,7 +25,8 @@ const Encoder = encoder.Encoder;
 /// hash verification for read-only custom-kernel inputs (#875).
 pub const VERIFY_READONLY_INPUTS: bool = qs_image_opts.verify_readonly_inputs;
 
-pub const PRELUDE_MSL = @embedFile("metal/qs_prelude.h");
+/// Verbatim Stock MLX 0.33.0 `metal::utils()` preamble (`packages/mlx_stock_metal/jit/utils_preamble.metal`).
+pub const PRELUDE_MSL = mlx_stock_metal.UTILS_PREAMBLE_MSL;
 
 /// Matches MLX's `max_constant_array_size = 8` for `constant` vs `device` input address space.
 pub const MAX_CONSTANT_ARRAY_SIZE: usize = 8;
@@ -577,9 +579,10 @@ pub fn generateSource(
 /// `#define QSA_TREE_BATCH_NO_STRIDES 1` at 29 inputs + 2 outputs = 31 Metal buffers) from adding
 /// phantom `_shape`/`_strides`/`_ndim` buffer slots that trigger `Error.BufferSlotOverflow`.
 fn seedPreludeMacros(macros: *MacroTable) void {
-    // Pre-seed macros always defined by `PRELUDE_MSL` (`metal/qs_prelude.h`).
+    // Derive seed macros directly from `PRELUDE_MSL` (Stock MLX `metal::utils()`) instead of
+    // maintaining a hand-copied list, plus `<metal_stdlib>`'s built-in `METAL_FUNC`.
     macros.define("METAL_FUNC", null);
-    macros.define("MLX_MTL_PRAGMA_UNROLL", null);
+    scanShapeInfosActive(PRELUDE_MSL, &.{}, macros, true, &.{}, false);
 }
 
 fn isBuiltinCompilerMacro(name: []const u8) bool {
@@ -1528,6 +1531,75 @@ pub fn dispatchPsoRwNamed(
     }
 }
 
+var g_ck_fail_log_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_ck_fail_log_hashes: [256]u64 = @splat(0);
+var g_ck_fail_log_len: usize = 0;
+
+/// Format a custom-kernel compile error including the backend compiler's diagnostic text
+/// (`qs_metal_last_error()` on Metal) for `mlx_set_error_handler` / `takeError` (#1060).
+pub fn formatCompileError(buf: []u8, err: Error, dev: Device) []const u8 {
+    const detail = device.lastErrorFor(dev.vt);
+    if (detail.len == 0) return @errorName(err);
+    return std.fmt.bufPrint(buf, "{s}: {s}", .{ @errorName(err), detail }) catch blk: {
+        const prefix = @errorName(err);
+        if (buf.len <= prefix.len + 2) break :blk prefix;
+        @memcpy(buf[0..prefix.len], prefix);
+        buf[prefix.len] = ':';
+        buf[prefix.len + 1] = ' ';
+        const rem = buf.len - (prefix.len + 2);
+        const take = @min(detail.len, rem);
+        @memcpy(buf[prefix.len + 2 .. prefix.len + 2 + take], detail[0..take]);
+        break :blk buf[0 .. prefix.len + 2 + take];
+    };
+}
+
+fn logCompileFailureOnce(fn_name: []const u8, err: Error, dev: Device) void {
+    const detail = device.lastErrorFor(dev.vt);
+    var h = std.hash.Wyhash.init(0x5153_434b_4641_494c);
+    h.update(fn_name);
+    h.update(&.{0});
+    h.update(@errorName(err));
+    h.update(&.{0});
+    h.update(detail);
+    const key = h.final();
+
+    _ = std.c.pthread_mutex_lock(&g_ck_fail_log_mu);
+    var already = false;
+    for (g_ck_fail_log_hashes[0..g_ck_fail_log_len]) |seen| {
+        if (seen == key) {
+            already = true;
+            break;
+        }
+    }
+    if (!already and g_ck_fail_log_len < g_ck_fail_log_hashes.len) {
+        g_ck_fail_log_hashes[g_ck_fail_log_len] = key;
+        g_ck_fail_log_len += 1;
+    }
+    _ = std.c.pthread_mutex_unlock(&g_ck_fail_log_mu);
+
+    if (!already) {
+        if (detail.len > 0) {
+            std.debug.print("[quicksilver] custom_kernel compile failed ({s}, {s}): {s}\n", .{ fn_name, @errorName(err), detail });
+        } else {
+            std.debug.print("[quicksilver] custom_kernel compile failed ({s}, {s})\n", .{ fn_name, @errorName(err) });
+        }
+    }
+}
+
+/// Single custom-kernel compile entry (#1060): compiles a generated custom-kernel source via
+/// `cache.getOrCompile` and logs the backend compiler diagnostic once per `(fn_name, error)` on failure.
+pub fn compileGenerated(
+    dev: Device,
+    cache: *PipelineCache,
+    gen: *const GeneratedKernel,
+    math_mode: MathMode,
+) Error!Pipeline {
+    return cache.getOrCompile(dev, gen.source, gen.fn_name_z, math_mode) catch |e| {
+        logCompileFailureOnce(gen.fn_name_z, e, dev);
+        return e;
+    };
+}
+
 fn dispatchWithInitMetal(
     allocator: std.mem.Allocator,
     dev: Device,
@@ -1546,7 +1618,7 @@ fn dispatchWithInitMetal(
     var gen = try generateSource(allocator, desc, inputs, outputs, template_args);
     defer gen.deinit(allocator);
 
-    const pso: Pipeline = try cache.getOrCompile(dev, gen.source, gen.fn_name_z, desc.math_mode);
+    const pso: Pipeline = try compileGenerated(dev, cache, &gen, desc.math_mode);
     return dispatchPsoRwMetal(
         dev,
         cache,
@@ -1737,4 +1809,18 @@ test "isConstantInput boundary agrees between generated variant name and MSL add
     try std.testing.expect(std.mem.indexOf(u8, gen.source, "const constant float& sc [[buffer(0)]]") != null);
     try std.testing.expect(std.mem.indexOf(u8, gen.source, "const constant float* sm [[buffer(1)]]") != null);
     try std.testing.expect(std.mem.indexOf(u8, gen.source, "const device float* ex [[buffer(2)]]") != null);
+}
+
+test "custom_kernel #1060: PRELUDE_MSL is verbatim Stock MLX utils() and seedPreludeMacros derives from it" {
+    try std.testing.expect(std.mem.indexOf(u8, PRELUDE_MSL, "Auto generated source for mlx/backend/metal/kernels/utils.h") != null);
+    try std.testing.expect(std.mem.indexOf(u8, PRELUDE_MSL, "bfloat16_t") != null);
+    try std.testing.expect(std.mem.indexOf(u8, PRELUDE_MSL, "complex64_t") != null);
+    try std.testing.expect(std.mem.indexOf(u8, PRELUDE_MSL, "precise") != null);
+
+    var macros: MacroTable = .{};
+    seedPreludeMacros(&macros);
+    try std.testing.expect(!macros.overflowed);
+    try std.testing.expect(macros.lookup("METAL_FUNC") != null);
+    try std.testing.expect(macros.lookup("MLX_MTL_PRAGMA_UNROLL") != null);
+    try std.testing.expect(macros.lookup("MTL_CONST") != null);
 }

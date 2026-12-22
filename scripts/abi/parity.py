@@ -66,6 +66,7 @@ FORMS = {
     'axis': (1, (2, 6), None), 'axis_keepdims': (1, (2, 6), None),
     'device': (0, (0, 0), None), 'nax': (0, (0, 0), None), 'limits': (0, (0, 0), None),
     'error_handler': (1, ANY, None), 'compile_closure': (1, ANY, None), 'custom_kernel': (0, (1, 1), None),
+    'custom_bf16_precise_exp': (0, (1, 1), None), 'custom_bf16_math': (0, (1, 1), None),
     'from_fp8': (1, ANY, None), 'clip': (1, ANY, None), 'array_equal': (2, ANY, None),
     'save_safetensors_suffix': (1, ANY, None),
     'save_safetensors_empty_path': (1, ANY, None),

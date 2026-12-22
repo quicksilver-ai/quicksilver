@@ -22,7 +22,8 @@
 //!         (#1123). Checked over the C/C++ line-spliced, comment-stripped, `#define`-aware token
 //!         stream. Only explicit out-of-scope MLX-parity, Qwen4 fusion, attention-softmax `exp2`,
 //!         and `qs_kernel.h` wrapper definitions are allowlisted with exact call counts.
-//!         (`src/metal/qs_prelude.h` is pinned MLX-verbatim by SHA-256 in `check-kernel-owners.py`.)
+//!         (`packages/mlx_stock_metal/jit/utils_preamble.metal` is pinned verbatim by SHA-256
+//!         in `packages/mlx_stock_metal/MANIFEST.sha256` and verified by `scripts/check-mlx-stock-metal.py`.)
 
 const std = @import("std");
 const fsopen = @import("fsopen");

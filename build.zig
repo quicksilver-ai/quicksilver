@@ -108,6 +108,7 @@ const CoreModules = struct {
     quickgroup_llm: *std.Build.Module,
     quickgroup_ops: *std.Build.Module,
     quickgroup_nax: *std.Build.Module,
+    mlx_stock_metal: *std.Build.Module,
     metal_units: *std.Build.Module,
     metal_units_host: ?*std.Build.Module,
     quickgroup_common_header_host: ?*std.Build.Module,
@@ -161,6 +162,7 @@ const CoreModules = struct {
             self.quickgroup_llm,
             self.quickgroup_ops,
             self.quickgroup_nax,
+            self.mlx_stock_metal,
             self.metal_units,
             self.qs_metal_c,
             self.precompiled_metallibs,
@@ -329,6 +331,16 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         b.addModule("quickgroup_nax", kg_nax_create)
     else
         b.createModule(kg_nax_create);
+
+    const mlx_stock_metal_create: std.Build.Module.CreateOptions = .{
+        .root_source_file = b.path("packages/mlx_stock_metal/root.zig"),
+        .target = opts.target,
+        .optimize = opts.optimize,
+    };
+    const mlx_stock_metal_mod = if (opts.export_modules)
+        b.addModule("mlx_stock_metal", mlx_stock_metal_create)
+    else
+        b.createModule(mlx_stock_metal_create);
 
     const fusion_msl_root_lp: std.Build.LazyPath = opts.fusion_metal_units orelse blk: {
         const stub_wf = b.addWriteFiles();
@@ -592,6 +604,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "quickgroup_ops", .module = kg_ops_mod },
             .{ .name = "quickgroup_nax", .module = kg_nax_mod },
+            .{ .name = "mlx_stock_metal", .module = mlx_stock_metal_mod },
             .{ .name = "metal_units", .module = metal_units_mod },
             .{ .name = "qs_metal_c", .module = qs_metal_c_mod },
             .{ .name = "precompiled_metallibs", .module = precompiled_mod },
@@ -656,6 +669,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 .{ .name = "quickgroup_llm", .module = kg_llm_mod },
                 .{ .name = "quickgroup_ops", .module = kg_ops_mod },
                 .{ .name = "quickgroup_nax", .module = kg_nax_mod },
+                .{ .name = "mlx_stock_metal", .module = mlx_stock_metal_mod },
                 .{ .name = "metal_units", .module = metal_units_mod },
                 .{ .name = "qs_metal_c", .module = qs_metal_c_test },
                 .{ .name = "precompiled_metallibs", .module = precompiled_mod },
@@ -707,6 +721,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .quickgroup_llm = kg_llm_mod,
         .quickgroup_ops = kg_ops_mod,
         .quickgroup_nax = kg_nax_mod,
+        .mlx_stock_metal = mlx_stock_metal_mod,
         .metal_units = metal_units_mod,
         .metal_units_host = metal_units_host_opt,
         .quickgroup_common_header_host = kg_hdr_host_opt,

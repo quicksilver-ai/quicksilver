@@ -117,7 +117,7 @@ test "gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayG
         &.{.{ .name = "SCALE_INT", .value = .{ .int = 3 } }},
     );
     defer gen.deinit(std.testing.allocator);
-    const pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, .fast);
+    const pso = try qs.custom_kernel.compileGenerated(ctx.dev, &ctx.pipelines, &gen, .fast);
 
     var graph = qs.ReplayGraph.init(std.testing.allocator);
     defer graph.deinit();
@@ -1916,7 +1916,7 @@ test "gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonl
         defer gen_bad.deinit(std.testing.allocator);
         try std.testing.expectError(
             qs.Error.PipelineCompileFailed,
-            ctx.pipelines.getOrCompile(ctx.dev, gen_bad.source, gen_bad.fn_name_z, .fast),
+            qs.custom_kernel.compileGenerated(ctx.dev, &ctx.pipelines, &gen_bad, .fast),
         );
     }
     var plain_write_rw = plain_write_ro;
@@ -1925,7 +1925,7 @@ test "gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonl
     {
         var gen_ok = try qs.custom_kernel.generateSource(std.testing.allocator, plain_write_rw, &.{x_t}, &.{y_t}, &.{});
         defer gen_ok.deinit(std.testing.allocator);
-        const pso_ok = try ctx.pipelines.getOrCompile(ctx.dev, gen_ok.source, gen_ok.fn_name_z, .fast);
+        const pso_ok = try qs.custom_kernel.compileGenerated(ctx.dev, &ctx.pipelines, &gen_ok, .fast);
         const ok_ws = pso_ok.written_slots orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(@as(u32, (1 << 0) | (1 << 1)), ok_ws);
         try std.testing.expectEqual(
@@ -2014,7 +2014,7 @@ test "gpu: #875 live encoder qs_ck dispatch refused under verify mode" {
         };
         var gen = try qs.custom_kernel.generateSource(std.testing.allocator, desc, &.{ro}, &.{out}, &.{});
         defer gen.deinit(std.testing.allocator);
-        const pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, .fast);
+        const pso = try qs.custom_kernel.compileGenerated(ctx.dev, &ctx.pipelines, &gen, .fast);
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
         var enc = try cb.beginCompute();
@@ -2036,7 +2036,7 @@ test "gpu: #875 live encoder qs_ck dispatch refused under verify mode" {
         };
         var gen = try qs.custom_kernel.generateSource(std.testing.allocator, desc, &.{ro}, &.{out}, &.{});
         defer gen.deinit(std.testing.allocator);
-        const pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, .fast);
+        const pso = try qs.custom_kernel.compileGenerated(ctx.dev, &ctx.pipelines, &gen, .fast);
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
         var enc = try cb.beginCompute();
@@ -2262,5 +2262,184 @@ test "gpu: #1155 encReplayBatch mutant-killing non-zero patch+rel offset readbac
         try std.testing.expectError(qs.Error.InvalidShape, graph.replayWithMode(&enc, &.{overflow_pt}, .scheduled));
         enc.vt = saved_vt;
         enc.end();
+    }
+}
+
+test "gpu: #1060 stock utils() prelude (bf16 precise::exp/down_silu, fast::exp, atan2/fmod/sinh/rint, complex64_t, NSError text)" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+
+    // 1. bfloat precise::exp + down_silu + fast::exp (fails to compile on pre-#1060 qs_prelude.h).
+    {
+        const n: usize = 8;
+        const sh = [_]c_int{@intCast(n)};
+        const vals_f32 = [_]f32{ -2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0, 4.0 };
+        var in_bf16: [n]u16 = undefined;
+        for (0..n) |i| {
+            const u: u32 = @bitCast(vals_f32[i]);
+            in_bf16[i] = @intCast((u + 0x7FFF + ((u >> 16) & 1)) >> 16);
+        }
+        const x = m.mlx_array_new_data(&in_bf16, &sh, 1, .bfloat16);
+        defer _ = m.mlx_array_free(x);
+        const inputs = m.mlx_vector_array_new_value(x);
+        defer _ = m.mlx_vector_array_free(inputs);
+
+        const in_names = [_][*:0]const u8{"src"};
+        const out_names = [_][*:0]const u8{ "out_silu", "out_fast" };
+        const ivs = m.mlx_vector_string_new_data(&in_names, in_names.len);
+        defer _ = m.mlx_vector_string_free(ivs);
+        const ovs = m.mlx_vector_string_new_data(&out_names, out_names.len);
+        defer _ = m.mlx_vector_string_free(ovs);
+
+        const k = m.mlx_fast_metal_kernel_new(
+            "qs_1060_bf16_exp",
+            ivs,
+            ovs,
+            \\uint i = thread_position_in_grid.x;
+            \\bfloat16_t v = src[i];
+            \\bfloat16_t pe = metal::precise::exp(-v);
+            \\auto pe_auto = metal::precise::exp(-v);
+            \\out_silu[i] = v / (bfloat16_t(1.0f) + pe);
+            \\out_fast[i] = (i == 3u) ? metal::fast::exp(v) : bfloat16_t(pe_auto);
+            ,
+            "",
+            true,
+            false,
+        );
+        defer _ = m.mlx_fast_metal_kernel_free(k);
+        const cfg = m.mlx_fast_metal_kernel_config_new();
+        defer _ = m.mlx_fast_metal_kernel_config_free(cfg);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_add_output_arg(cfg, &sh, 1, .bfloat16));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_add_output_arg(cfg, &sh, 1, .bfloat16));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(n), 1, 1));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_thread_group(cfg, @intCast(n), 1, 1));
+
+        var outputs = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(outputs);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&outputs, k, inputs, cfg, gs));
+        var y_silu = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y_silu);
+        var y_fast = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y_fast);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&y_silu, outputs, 0));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&y_fast, outputs, 1));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y_silu));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y_fast));
+        const got_silu = m.mlx_array_data_bfloat16(y_silu).?;
+        const got_fast = m.mlx_array_data_bfloat16(y_fast).?;
+        // At x = 0.0 (idx 3): silu(0) == 0.0 (0x0000), exp(0) == 1.0 (0x3F80).
+        try std.testing.expectEqual(@as(u16, 0x0000), got_silu[3]);
+        try std.testing.expectEqual(@as(u16, 0x3F80), got_fast[3]);
+    }
+
+    // 2. bfloat atan2/fmod/sinh/rint (P07) + complex64_t body arithmetic (P16).
+    {
+        const sh = [_]c_int{4};
+        const a_bf = [_]u16{ 0x3F80, 0x4000, 0xBF80, 0x4040 }; // 1.0, 2.0, -1.0, 3.0
+        const x = m.mlx_array_new_data(&a_bf, &sh, 1, .bfloat16);
+        defer _ = m.mlx_array_free(x);
+        const inputs = m.mlx_vector_array_new_value(x);
+        defer _ = m.mlx_vector_array_free(inputs);
+
+        const in_names = [_][*:0]const u8{"src"};
+        const out_names = [_][*:0]const u8{"dst"};
+        const ivs = m.mlx_vector_string_new_data(&in_names, 1);
+        defer _ = m.mlx_vector_string_free(ivs);
+        const ovs = m.mlx_vector_string_new_data(&out_names, 1);
+        defer _ = m.mlx_vector_string_free(ovs);
+
+        const k = m.mlx_fast_metal_kernel_new(
+            "qs_1060_bf16_math_complex",
+            ivs,
+            ovs,
+            \\uint i = thread_position_in_grid.x;
+            \\bfloat16_t v = src[i];
+            \\bfloat16_t m = metal::atan2(v, bfloat16_t(1.0f)) + metal::fmod(v, bfloat16_t(2.0f))
+            \\             + metal::sinh(v) + metal::rint(v);
+            \\complex64_t z = complex64_t(float(m), 1.0f) * complex64_t(1.0f, -1.0f);
+            \\dst[i] = bfloat16_t(z.real);
+            ,
+            "",
+            true,
+            false,
+        );
+        defer _ = m.mlx_fast_metal_kernel_free(k);
+        const cfg = m.mlx_fast_metal_kernel_config_new();
+        defer _ = m.mlx_fast_metal_kernel_config_free(cfg);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_add_output_arg(cfg, &sh, 1, .bfloat16));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_grid(cfg, 4, 1, 1));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_thread_group(cfg, 4, 1, 1));
+
+        var outputs = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(outputs);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&outputs, k, inputs, cfg, gs));
+        var y = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&y, outputs, 0));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y));
+        const got = m.mlx_array_data_bfloat16(y).?;
+        // Ensure finite non-NaN output produced from complex64_t * complex64_t.
+        for (0..4) |i| try std.testing.expect((got[i] & 0x7FFF) < 0x7F80);
+    }
+
+    // 3. Compile failure propagates the Metal compiler NSError text into MLX's error handler (#1060).
+    {
+        const ErrCapture = struct {
+            buf: [512]u8 = @splat(0),
+            len: usize = 0,
+            calls: usize = 0,
+            fn onErr(msg: [*:0]const u8, data: ?*anyopaque) callconv(.c) void {
+                const self: *@This() = @ptrCast(@alignCast(data.?));
+                const s_msg = std.mem.span(msg);
+                const take = @min(s_msg.len, self.buf.len);
+                @memcpy(self.buf[0..take], s_msg[0..take]);
+                self.len = take;
+                self.calls += 1;
+            }
+        };
+        var cap: ErrCapture = .{};
+        m.mlx_set_error_handler(ErrCapture.onErr, &cap, null);
+        defer m.mlx_set_error_handler(null, null, null);
+
+        const sh = [_]c_int{2};
+        const a_f32 = [_]f32{ 1.0, 2.0 };
+        const x = m.mlx_array_new_data(&a_f32, &sh, 1, .float32);
+        defer _ = m.mlx_array_free(x);
+        const inputs = m.mlx_vector_array_new_value(x);
+        defer _ = m.mlx_vector_array_free(inputs);
+
+        const in_names = [_][*:0]const u8{"src"};
+        const out_names = [_][*:0]const u8{"dst"};
+        const ivs = m.mlx_vector_string_new_data(&in_names, 1);
+        defer _ = m.mlx_vector_string_free(ivs);
+        const ovs = m.mlx_vector_string_new_data(&out_names, 1);
+        defer _ = m.mlx_vector_string_free(ovs);
+
+        const bad_k = m.mlx_fast_metal_kernel_new(
+            "qs_1060_bad_compile",
+            ivs,
+            ovs,
+            "uint i = thread_position_in_grid.x; dst[i] = definitely_undeclared_ident_1060(src[i]);",
+            "",
+            true,
+            false,
+        );
+        defer _ = m.mlx_fast_metal_kernel_free(bad_k);
+        const cfg = m.mlx_fast_metal_kernel_config_new();
+        defer _ = m.mlx_fast_metal_kernel_config_free(cfg);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_add_output_arg(cfg, &sh, 1, .float32));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_grid(cfg, 2, 1, 1));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_thread_group(cfg, 2, 1, 1));
+
+        var outputs = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(outputs);
+        try std.testing.expectEqual(@as(c_int, -1), m.mlx_fast_metal_kernel_apply(&outputs, bad_k, inputs, cfg, gs));
+        try std.testing.expect(cap.calls >= 1);
+        const msg = cap.buf[0..cap.len];
+        try std.testing.expect(std.mem.indexOf(u8, msg, "PipelineCompileFailed:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "definitely_undeclared_ident_1060") != null);
+        // Clear latched error so subsequent tests start clean.
+        var drain: [512]u8 = undefined;
+        _ = m.takeError(&drain);
     }
 }

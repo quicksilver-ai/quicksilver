@@ -1,0 +1,5 @@
+# Stock MLX 0.33.0 Metal files extracted verbatim from the pinned mlx-metal wheel.
+# Wheel pin (scripts/ci/pins.tsv): https://files.pythonhosted.org/packages/ca/61/cf1053951a27d0026b634f4ad46b860ff082404c44836e24a6af7ea80d0e/mlx_metal-0.33.0-py3-none-macosx_26_0_arm64.whl
+# Wheel SHA-256: a9d7fdb8586e99280ab25e3d9b978a00951f8147e8f23e2cec54c85bbd299fb7
+# License: MIT (Copyright Apple Inc.); see NOTICE.
+ec70ca7b8330eaf43786cdbeba2b816440611341c2ea48cfdef55ae8e4d358b1  jit/utils_preamble.metal

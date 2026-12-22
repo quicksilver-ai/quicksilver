@@ -44,8 +44,6 @@ E2_PINNED_HASHES: dict[str, str] = {
         "c77d43c90becbdde3b431c94d8a21324df6f55346d98d695e6ea5f8bf62fe547",
     "packages/groups/nax/kernels/qs_mlx_nax_sdpa.metal":
         "b157c7f9fe312ff6f4abad8dc5beff9bd1a4e385966103b0e3589cf8392e2dbf",
-    "src/metal/qs_prelude.h":
-        "8a203fd9b3f193e5bada51a2115c4549112385e4b7ca89d75d48c5b688f6a422",
 }
 
 # Families turned ON in PR 0 (zero violations on main under BOTH non-kernel definitions

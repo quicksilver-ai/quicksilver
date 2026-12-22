@@ -282,7 +282,7 @@ fn dispatchCached(
 
     var gen = try ck.generateSource(allocator, desc, inputs, outputs, template_args);
     defer gen.deinit(allocator);
-    const pso: qs.Pipeline = try cache.getOrCompile(dev, gen.source, gen.fn_name_z, desc.math_mode);
+    const pso: qs.Pipeline = try ck.compileGenerated(dev, cache, &gen, desc.math_mode);
 
     if (dispatch_cache_len < MAX_CACHED_DISPATCHES and gen.shape_infos.len <= MAX_CACHED_INPUTS) {
         var entry = &dispatch_cache[dispatch_cache_len];
