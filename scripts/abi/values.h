@@ -70,6 +70,40 @@ static void scalar_and_container_checks(void) {
         assert(mlx_map_string_to_array_free(st_arr)==0);
         assert(mlx_array_free(st_val)==0);
     }
+    {
+        // Map iterators: 0 for each entry (every key once, in any order), then 2 at the end and after it.
+        assert(mlx_map_string_to_string_insert(props,"k2","v2")==0);
+        mlx_map_string_to_string_iterator si=mlx_map_string_to_string_iterator_new(props);
+        const char *ik=NULL,*iv=NULL;
+        int seen=0,count=0,rc;
+        while((rc=mlx_map_string_to_string_iterator_next(&ik,&iv,si))==0){
+            int bit=!strcmp(ik,"k") && !strcmp(iv,"v") ? 1 : !strcmp(ik,"k2") && !strcmp(iv,"v2") ? 2 : 4;
+            assert(bit!=4 && !(seen&bit));
+            seen|=bit;
+            ++count;
+        }
+        assert(rc==2 && seen==3 && count==2 && mlx_map_string_to_string_iterator_next(&ik,&iv,si)==2);
+        assert(mlx_map_string_to_string_iterator_free(si)==0);
+
+        mlx_map_string_to_array am=mlx_map_string_to_array_new();
+        mlx_array one=mlx_array_new_float32(1.f),two=mlx_array_new_float32(2.f),got=mlx_array_new();
+        assert(mlx_map_string_to_array_insert(am,"x",one)==0 && mlx_map_string_to_array_insert(am,"y",two)==0);
+        mlx_map_string_to_array_iterator ai=mlx_map_string_to_array_iterator_new(am);
+        const char *ak=NULL;
+        seen=0;
+        count=0;
+        while((rc=mlx_map_string_to_array_iterator_next(&ak,&got,ai))==0){
+            float v=mlx_array_data_float32(got)[0];
+            int bit=!strcmp(ak,"x") && v==1.f ? 1 : !strcmp(ak,"y") && v==2.f ? 2 : 4;
+            assert(bit!=4 && !(seen&bit));
+            seen|=bit;
+            ++count;
+        }
+        assert(rc==2 && seen==3 && count==2 && mlx_map_string_to_array_iterator_next(&ak,&got,ai)==2);
+        assert(mlx_map_string_to_array_iterator_free(ai)==0);
+        assert(mlx_map_string_to_array_free(am)==0);
+        assert(mlx_array_free(one)==0 && mlx_array_free(two)==0 && mlx_array_free(got)==0);
+    }
     assert(mlx_map_string_to_string_free(props)==0);
 }
 
