@@ -5601,7 +5601,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         defer ctx.pipelines.deinit();
         defer ctx.wraps.deinit();
 
-        var scratch = try qs.Arena.init(ctx.dev, 4096);
+        var scratch = try ctx.createArena(4096);
         defer scratch.deinit();
         _ = try scratch.allocTensor(&.{4}, .float32);
         const used_before = scratch.used();
@@ -7127,7 +7127,7 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
     defer ctx.pipelines.deinit();
     defer ctx.wraps.deinit();
 
-    var inputs = try qs.Arena.init(ctx.dev, 1024 * 1024);
+    var inputs = try ctx.createArena(1024 * 1024);
     defer inputs.deinit();
     const x = try inputs.allocTensor(&.{ 8, 256 }, .bfloat16);
     const r = try inputs.allocTensor(&.{ 8, 256 }, .bfloat16);
@@ -7137,7 +7137,7 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
     const x_t = try inputs.allocTensor(&.{ 256, 8 }, .bfloat16);
     const x_f32 = try inputs.allocTensor(&.{ 8, 256 }, .float32);
 
-    var scratch = try qs.Arena.init(ctx.dev, 1024 * 1024);
+    var scratch = try ctx.createArena(1024 * 1024);
     defer scratch.deinit();
 
     // 1. beginFused fuses `add -> rmsNorm` (weighted AND unweighted) into 1 launch of qs_llm_rmsnorm_residual_bf16.
@@ -7265,7 +7265,7 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
     // 8. R4 OOM safety: arena runs out at `rmsNorm` after deferred `add`; pending `add` MUST NOT be dropped.
     {
         const row_bytes = x.nbytes();
-        var tiny = try qs.Arena.init(ctx.dev, row_bytes * 4);
+        var tiny = try ctx.createArena(row_bytes * 4);
         defer tiny.deinit();
         // Fill arena so exactly one `row_bytes` allocation remains (enough for `add`, OOM on `rmsNorm`).
         while (tiny.capacity() - tiny.used() >= row_bytes * 2) {
