@@ -48,11 +48,12 @@ Run these commands from the repository root, with `qs_asm_fixture.s` as shown ab
 ```bash
 BIN=/usr/lib/llvm-19/bin
 INC=packages/groups/common/include
+mapfile -t FLAGS < <(zig-out/bin/qs-kg-validate readobj-flags)
 
 # 1. Standalone fixture HSACO (`asm_fixture_gfx1151.readobj.json`)
 "$BIN/clang" --target=amdgcn-amd-amdhsa -mcpu=gfx1151 -mcode-object-version=6 -c qs_asm_fixture.s -o fix.o
 "$BIN/ld.lld" -shared fix.o -o fix.hsaco
-"$BIN/llvm-readobj" --elf-output-style=JSON --file-headers --symbols --sections --section-data --notes - < fix.hsaco > asm_fixture_gfx1151.readobj.json
+"$BIN/llvm-readobj" "${FLAGS[@]}" - < fix.hsaco > asm_fixture_gfx1151.readobj.json
 
 # 2. Relocatable C++ ET_REL object (`smoke_et_rel_gfx1151.readobj.json`) and combined HSACO (`combined_fixture_smoke_gfx1151.readobj.json`)
 "$BIN/clang++" -x hip --offload-arch=gfx1151 -mcode-object-version=6 \
@@ -60,14 +61,14 @@ INC=packages/groups/common/include
   -std=c++14 -O2 -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
   -I"$INC" -S "$INC/qs_smoke_kernel.qk.hpp" -o smoke.s
 "$BIN/clang" --target=amdgcn-amd-amdhsa -mcpu=gfx1151 -mcode-object-version=6 -c smoke.s -o smoke_rel.o
-"$BIN/llvm-readobj" --elf-output-style=JSON --file-headers - < smoke_rel.o > smoke_et_rel_gfx1151.readobj.json
+"$BIN/llvm-readobj" "${FLAGS[@]}" - < smoke_rel.o > smoke_et_rel_gfx1151.readobj.json
 "$BIN/ld.lld" -shared fix.o smoke_rel.o -o combined.hsaco
-"$BIN/llvm-readobj" --elf-output-style=JSON --file-headers --symbols --sections --section-data --notes - < combined.hsaco > combined_fixture_smoke_gfx1151.readobj.json
+"$BIN/llvm-readobj" "${FLAGS[@]}" - < combined.hsaco > combined_fixture_smoke_gfx1151.readobj.json
 
 # 3. Already-linked C++ ET_DYN trap (`smoke_et_dyn_gfx1151.readobj.json`)
 "$BIN/clang++" -x hip --offload-arch=gfx1151 -mcode-object-version=6 \
   --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
   -std=c++14 -O2 -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
   -I"$INC" -c "$INC/qs_smoke_kernel.qk.hpp" -o smoke_dyn.o
-"$BIN/llvm-readobj" --elf-output-style=JSON --file-headers - < smoke_dyn.o > smoke_et_dyn_gfx1151.readobj.json
+"$BIN/llvm-readobj" "${FLAGS[@]}" - < smoke_dyn.o > smoke_et_dyn_gfx1151.readobj.json
 ```
