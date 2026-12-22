@@ -16,6 +16,7 @@ const op_contract = @import("op_contract");
 const kg_llm = @import("quickgroup_llm");
 const kg_elem = @import("quickgroup_elem");
 const metal_units = @import("metal_units");
+const metal_mode = @import("../metal_mode.zig");
 const types = @import("../types.zig");
 const device = @import("../device.zig");
 const encoder = @import("../encoder.zig");
@@ -31,12 +32,7 @@ const KernelBundle = device.KernelBundle;
 const gate_up_entry = "qs_llm_fused_gate_up_bf16";
 
 fn resolveGroupMathMode(kind: device.BackendKind, declared: kg_llm.UnitMathMode) types.MathMode {
-    return switch (metal_units.llmUnitMathMode(kind == .metal, declared)) {
-        .fast => .fast,
-        .precise => .precise,
-        .relaxed => .relaxed,
-        .mlx_safe => .mlx_safe,
-    };
+    return metal_mode.toRuntime(metal_units.llmUnitMathMode(kind == .metal, declared));
 }
 
 pub fn groupLlmCoreBundle(kind: device.BackendKind, fn_name_z: [:0]const u8) KernelBundle {
@@ -1807,16 +1803,10 @@ fn dispatchGroupedMetal(
         .lhs_is_u32 = 0,
         .rhs_is_u32 = 0,
     };
-    const grouped_mode: types.MathMode = switch (metal_units.primaryMode(.kg_elem_index_sort_quant)) {
-        .fast => .fast,
-        .precise => .precise,
-        .relaxed => .relaxed,
-        .mlx_safe => .mlx_safe,
-    };
     const pipe = try cache.getOrCompileBundle(dev, .{
         .msl_source = kg_elem.INDEX_SORT_QUANT_MSL,
         .fn_name_z = grouped_contract.kernels.get(v.route)[0],
-        .math_mode = grouped_mode,
+        .math_mode = metal_mode.runtimeMode(.kg_elem_index_sort_quant),
     });
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pipe);

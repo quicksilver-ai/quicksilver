@@ -106,16 +106,10 @@ pub const TensorMeta = struct {
 
 fn getPso(dev: qs.Device, cache: *qs.PipelineCache, unit_id: qs.metal_units.UnitId, fn_name_z: [:0]const u8) qs.Error!qs.Pipeline {
     const u = qs.metal_units.get(unit_id);
-    const mode: qs.types.MathMode = switch (u.modes[0]) {
-        .fast => .fast,
-        .precise => .precise,
-        .relaxed => .relaxed,
-        .mlx_safe => .mlx_safe,
-    };
     return cache.getOrCompileBundle(dev, .{
         .fn_name_z = fn_name_z,
         .msl_source = u.source,
-        .math_mode = mode,
+        .math_mode = qs.runtimeMode(unit_id),
     });
 }
 

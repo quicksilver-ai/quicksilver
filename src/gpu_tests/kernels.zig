@@ -1344,15 +1344,6 @@ test "gpu: quickgroup-llm qs_llm_argmax_partials_f32 bit-exact parity vs llm_ref
     }
 }
 
-fn toMathMode(m: qs.metal_units.MathMode) qs.types.MathMode {
-    return switch (m) {
-        .fast => .fast,
-        .precise => .precise,
-        .relaxed => .relaxed,
-        .mlx_safe => .mlx_safe,
-    };
-}
-
 test "gpu: metal_units precompiled metallibs hit on Metal for all declared units and modes (B-T2)" {
     const allocator = std.testing.allocator;
     const kg_common = @import("quickgroup_common");
@@ -1380,18 +1371,18 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
 
     // 1. quickgroup-elem + quickgroup-ops units (kg_ops_matmul dual-mode precise+fast) + remaining Metal 3.2 legacy units.
     const ops_checks = [_]struct { src: []const u8, fn_z: [:0]const u8, mode: qs.types.MathMode }{
-        .{ .src = kg_elem.UNARY_BINARY_MSL, .fn_z = "qs_unary_bf16", .mode = toMathMode(qs.metal_units.primaryMode(.kg_elem_unary_binary)) },
-        .{ .src = kg_elem.MOVEMENT_MSL, .fn_z = "qs_where_u8", .mode = toMathMode(qs.metal_units.primaryMode(.kg_elem_movement)) },
-        .{ .src = kg_elem.REDUCE_TILE_MSL, .fn_z = "qs_copy_into_slice_u8", .mode = toMathMode(qs.metal_units.primaryMode(.kg_elem_reduce_tile)) },
-        .{ .src = kg_elem.INDEX_SORT_QUANT_MSL, .fn_z = "qs_take_axis_u8", .mode = toMathMode(qs.metal_units.primaryMode(.kg_elem_index_sort_quant)) },
-        .{ .src = kg_elem.NN_SDPA_MSL, .fn_z = "qs_elem_rope_bf16", .mode = toMathMode(qs.metal_units.primaryMode(.kg_elem_nn_sdpa)) },
-        .{ .src = kg_ops.COPY_MSL, .fn_z = "qs_embed_take_bf16", .mode = toMathMode(qs.metal_units.primaryMode(.kg_ops_copy)) },
-        .{ .src = kg_ops.LAYOUT_MSL, .fn_z = "qs_elemwise_bf16", .mode = toMathMode(qs.metal_units.primaryMode(.kg_ops_layout)) },
-        .{ .src = kg_ops.NORM_REDUCE_MSL, .fn_z = "qs_rms_norm_bf16", .mode = toMathMode(qs.metal_units.primaryMode(.kg_ops_norm_reduce)) },
-        .{ .src = kg_ops.MATMUL_MLX_MSL, .fn_z = "qs_bf16_mlx_gemv_nt_m1_bf16", .mode = toMathMode(qs.metal_units.primaryMode(.kg_ops_matmul_mlx)) },
-        .{ .src = kg_ops.MATMUL_MSL, .fn_z = "qs_bf16_gemm_nt", .mode = toMathMode(qs.metal_units.primaryMode(.kg_ops_matmul)) },
+        .{ .src = kg_elem.UNARY_BINARY_MSL, .fn_z = "qs_unary_bf16", .mode = qs.runtimeMode(.kg_elem_unary_binary) },
+        .{ .src = kg_elem.MOVEMENT_MSL, .fn_z = "qs_where_u8", .mode = qs.runtimeMode(.kg_elem_movement) },
+        .{ .src = kg_elem.REDUCE_TILE_MSL, .fn_z = "qs_copy_into_slice_u8", .mode = qs.runtimeMode(.kg_elem_reduce_tile) },
+        .{ .src = kg_elem.INDEX_SORT_QUANT_MSL, .fn_z = "qs_take_axis_u8", .mode = qs.runtimeMode(.kg_elem_index_sort_quant) },
+        .{ .src = kg_elem.NN_SDPA_MSL, .fn_z = "qs_elem_rope_bf16", .mode = qs.runtimeMode(.kg_elem_nn_sdpa) },
+        .{ .src = kg_ops.COPY_MSL, .fn_z = "qs_embed_take_bf16", .mode = qs.runtimeMode(.kg_ops_copy) },
+        .{ .src = kg_ops.LAYOUT_MSL, .fn_z = "qs_elemwise_bf16", .mode = qs.runtimeMode(.kg_ops_layout) },
+        .{ .src = kg_ops.NORM_REDUCE_MSL, .fn_z = "qs_rms_norm_bf16", .mode = qs.runtimeMode(.kg_ops_norm_reduce) },
+        .{ .src = kg_ops.MATMUL_MLX_MSL, .fn_z = "qs_bf16_mlx_gemv_nt_m1_bf16", .mode = qs.runtimeMode(.kg_ops_matmul_mlx) },
+        .{ .src = kg_ops.MATMUL_MSL, .fn_z = "qs_bf16_gemm_nt", .mode = qs.runtimeMode(.kg_ops_matmul) },
         .{ .src = kg_ops.MATMUL_MSL, .fn_z = "qs_bf16_gemm_nt", .mode = .fast },
-        .{ .src = kg_ops.SDPA_MSL, .fn_z = "qs_dense_sdpa_mlx_bf16", .mode = toMathMode(qs.metal_units.primaryMode(.kg_ops_sdpa)) },
+        .{ .src = kg_ops.SDPA_MSL, .fn_z = "qs_dense_sdpa_mlx_bf16", .mode = qs.runtimeMode(.kg_ops_sdpa) },
     };
     for (ops_checks) |chk| {
         _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
@@ -1563,7 +1554,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
             const u = qs.metal_units.get(chk.id);
             expected_checks += u.modes.len;
             for (u.modes) |mu_mode| {
-                const mode = toMathMode(mu_mode);
+                const mode = qs.metal_mode.toRuntime(mu_mode);
                 _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
                     .fn_name_z = chk.fn_z,
                     .msl_source = chk.src,
@@ -1589,12 +1580,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         if (u.metal_std == .metal4_0 and !has_nax) continue;
         const fn_z = u.fn_name orelse return error.MissingGeneratedFnName;
         for (u.modes) |mu_mode| {
-            const rt_mode: qs.types.MathMode = switch (mu_mode) {
-                .fast => .fast,
-                .precise => .precise,
-                .relaxed => .relaxed,
-                .mlx_safe => .mlx_safe,
-            };
+            const rt_mode = qs.metal_mode.toRuntime(mu_mode);
             _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
                 .fn_name_z = fn_z,
                 .msl_source = u.source,
@@ -1736,7 +1722,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
 
         if (has_nax) {
             const nax_ops_expected: qs.types.MathMode = if (tc.order == .mlx)
-                toMathMode(qs.metal_units.primaryMode(.qs_nax_ops))
+                qs.runtimeMode(.qs_nax_ops)
             else
                 .fast;
             const p_nax = try qs.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax");

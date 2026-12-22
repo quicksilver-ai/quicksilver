@@ -18,6 +18,7 @@ const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 const metal_units = @import("metal_units");
+const metal_mode = @import("metal_mode.zig");
 
 pub const CUDA_RMS_NORM = @embedFile("cuda/rmsnorm.cu");
 pub const NAX_OPS_MSL = metal_units.get(.qs_nax_ops).source;
@@ -244,12 +245,7 @@ const QsCopyStrided3dGenParams = extern struct {
 };
 
 fn unitPrimaryMathMode(id: metal_units.UnitId) types.MathMode {
-    return switch (metal_units.primaryMode(id)) {
-        .fast => .fast,
-        .precise => .precise,
-        .relaxed => .relaxed,
-        .mlx_safe => .mlx_safe,
-    };
+    return metal_mode.runtimeMode(id);
 }
 
 fn getGroupOpsCopyPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {

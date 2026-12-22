@@ -8617,13 +8617,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
                 found = true;
                 try std.testing.expectEqualStrings(fu.source, u.source);
                 for (fu.modes) |fm| {
-                    const m: mu.MathMode = switch (fm) {
-                        .fast => .fast,
-                        .precise => .precise,
-                        .relaxed => .relaxed,
-                        .mlx_safe => .mlx_safe,
-                    };
-                    try std.testing.expect(mu.expectsPrecompiled(fu.source, m));
+                    try std.testing.expect(mu.expectsPrecompiled(fu.source, mu.fusionMathMode(fm)));
                 }
                 break;
             }
@@ -8679,6 +8673,15 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_nax_ops).source, .mlx_safe));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_nax_ops).source, .fast));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_attn_merge).source, .mlx_safe));
+
+    // Single-owner metal_mode bridge round-trips every MathMode and runtimeMode matches primaryMode.
+    for (std.enums.values(mu.MathMode)) |m| {
+        try std.testing.expectEqual(m, qs.metal_mode.fromRuntime(qs.metal_mode.toRuntime(m)));
+    }
+    for (std.enums.values(mu.UnitId)) |id| {
+        try std.testing.expectEqual(qs.metal_mode.toRuntime(mu.primaryMode(id)), qs.runtimeMode(id));
+    }
+    try std.testing.expect(mu.elemUnitFor("qs_nonexistent_elem_kernel") == null);
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_attn_dense_nax_bf16).source, .precise));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_attn_lane_bf16).source, .mlx_safe));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_attn_qkv_packed_bf16).source, .mlx_safe));

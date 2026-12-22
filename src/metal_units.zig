@@ -506,7 +506,7 @@ pub const static_units = [_]Unit{
     },
 };
 
-fn fusionMathMode(m: kg_fusion_msl.MathMode) MathMode {
+pub fn fusionMathMode(m: kg_fusion_msl.MathMode) MathMode {
     return switch (m) {
         .fast => .fast,
         .precise => .precise,
@@ -615,7 +615,7 @@ pub fn elemUnitFor(fn_name: []const u8) ?Unit {
         const u = get(id);
         if (u.source.ptr == src.ptr and u.source.len == src.len) return u;
     }
-    unreachable;
+    return null;
 }
 
 pub fn expectedStaticPrecompiledEntryCount() usize {
