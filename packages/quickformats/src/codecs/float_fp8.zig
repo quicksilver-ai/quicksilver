@@ -108,7 +108,16 @@ pub fn decodeFp8E4M3(bits: u8) f32 {
     return sign * val;
 }
 
-/// Encode f32 to OCP FP8 E4M3FN (saturating at +-448.0, round-to-nearest-even for normals).
+/// Round a non-negative finite `f32` to the nearest integer with ties to even.
+fn roundNearestEvenU32(x: f32) u32 {
+    const fl = @floor(x);
+    const q: u32 = @intFromFloat(fl);
+    const frac = x - fl;
+    if (frac > 0.5 or (frac == 0.5 and (q & 1) != 0)) return q + 1;
+    return q;
+}
+
+/// Encode f32 to OCP FP8 E4M3FN (saturating at +-448.0, round-to-nearest-even).
 pub fn encodeFp8E4M3(val: f32) u8 {
     if (std.math.isNan(val)) return 0x7F;
     const sign: u8 = if (std.math.signbit(val)) 0x80 else 0x00;
@@ -118,7 +127,7 @@ pub fn encodeFp8E4M3(val: f32) u8 {
     const min_normal: f32 = 0.015625;
     if (a < min_normal) {
         const scaled = a * 512.0;
-        const q: u32 = @intFromFloat(@round(scaled));
+        const q = roundNearestEvenU32(scaled);
         if (q >= 8) return sign | (1 << 3);
         return sign | @as(u8, @intCast(q));
     }
@@ -158,7 +167,7 @@ pub fn decodeFp8E5M2(bits: u8) f32 {
     return sign * val;
 }
 
-/// Encode f32 to OCP FP8 E5M2 (saturating at +-57344.0).
+/// Encode f32 to OCP FP8 E5M2 (saturating at +-57344.0, round-to-nearest-even).
 pub fn encodeFp8E5M2(val: f32) u8 {
     if (std.math.isNan(val)) return 0x7F;
     const sign: u8 = if (std.math.signbit(val)) 0x80 else 0x00;
@@ -166,7 +175,7 @@ pub fn encodeFp8E5M2(val: f32) u8 {
     if (a == 0.0) return sign;
     const min_normal = std.math.ldexp(@as(f32, 1.0), -14);
     if (a < min_normal) {
-        const q: u32 = @intFromFloat(@round(a * 65536.0));
+        const q = roundNearestEvenU32(a * 65536.0);
         if (q >= 4) return sign | (1 << 2);
         return sign | @as(u8, @intCast(q));
     }
@@ -200,7 +209,7 @@ pub fn decodeFp6E3M2(code: u6) f32 {
     return sign * val;
 }
 
-/// Encode f32 to OCP FP6 E3M2 (nearest representable value in [-28, 28]).
+/// Encode f32 to OCP FP6 E3M2 (nearest representable value in [-28, 28], ties to even).
 pub fn encodeFp6E3M2(val: f32) u6 {
     if (std.math.isNan(val)) return 0;
     const sign: u6 = if (val < 0.0) 0x20 else 0;
@@ -211,7 +220,7 @@ pub fn encodeFp6E3M2(val: f32) u6 {
         const c: u6 = @intCast(c_usize);
         const v = decodeFp6E3M2(c);
         const e = @abs(a - v);
-        if (e < best_err) {
+        if (e < best_err or (e == best_err and (best_code & 1) != 0 and (c & 1) == 0)) {
             best_err = e;
             best_code = c;
         }
