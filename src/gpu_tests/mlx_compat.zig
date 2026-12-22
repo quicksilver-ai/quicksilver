@@ -2748,6 +2748,7 @@ test "gpu: qsWideReserve, qsSliceUpdateDonate, and qsArrayFromHostMmap axis-0 st
     try std.testing.expectEqual(act_pre_arm + stats[2], act_armed);
     var u_arr = m.mlx_array_new();
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&u_arr, &big_sh, 1, .float32, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(u_arr));
     var act_during: usize = 0;
     _ = m.mlx_get_active_memory(&act_during);
     try std.testing.expectEqual(act_armed, act_during);
@@ -2772,6 +2773,7 @@ test "gpu: qsWideReserve, qsSliceUpdateDonate, and qsArrayFromHostMmap axis-0 st
     try std.testing.expectEqual(@as(c_int, 0), m.qsWideReserve(1024 * 1024, &sizes, sizes.len));
     var u_live = m.mlx_array_new();
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&u_live, &big_sh, 1, .float32, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(u_live));
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
     try std.testing.expectEqual(@as(c_int, 0), m.qsWideReserve(0, null, 0));
     var act_disarm_live: usize = 0;
@@ -2787,13 +2789,17 @@ test "gpu: qsWideReserve, qsSliceUpdateDonate, and qsArrayFromHostMmap axis-0 st
     try std.testing.expectEqual(@as(c_int, 0), m.qsWideReserve(0, null, 0));
 
     // M8: wide slab with an in-flight GPU write must NOT be reused by a host-idle acquisition.
+    const sw_sh = [_]c_int{8192}; // 32 KiB f32
+    var sw_src = m.mlx_array_new();
+    defer _ = m.mlx_array_free(sw_src);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&sw_src, &sw_sh, 1, .float32, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(sw_src));
     const small_wide = [_]usize{32 * 1024};
     try std.testing.expectEqual(@as(c_int, 0), m.qsWideReserve(16 * 1024, &small_wide, small_wide.len));
-    const sw_sh = [_]c_int{8192}; // 32 KiB f32
     var w_busy = m.mlx_array_new();
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&w_busy, &sw_sh, 1, .float32, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&w_busy, sw_src, gs));
     const busy_ptr = m.arrayTensorForTest(w_busy).?.mtlBuf().?;
-    // Free while GPU zero-fill is still open/in-flight (no synchronize yet).
+    // Free while GPU copy is still open/in-flight (no synchronize yet).
     _ = m.mlx_array_free(w_busy);
     const host_fill = try std.testing.allocator.alloc(f32, 8192);
     defer std.testing.allocator.free(host_fill);
