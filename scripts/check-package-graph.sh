@@ -22,11 +22,13 @@ RUN_E3=0
 RUN_E4=0
 RUN_STATIC=0
 
+E1_SKIP_ROWS=()
+
 if [ "$#" -eq 0 ]; then
   RUN_E1=1; RUN_E2=1; RUN_E3=1; RUN_E4=1; RUN_STATIC=1
 else
-  for arg in "$@"; do
-    case "$arg" in
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
       --all) RUN_E1=1; RUN_E2=1; RUN_E3=1; RUN_E4=1; RUN_STATIC=1 ;;
       --e-only) RUN_E1=1; RUN_E2=1; RUN_E3=1; RUN_E4=1 ;;
       --e1) RUN_E1=1 ;;
@@ -34,11 +36,20 @@ else
       --e3) RUN_E3=1 ;;
       --e4) RUN_E4=1 ;;
       --static) RUN_STATIC=1 ;;
+      --e1-extra-skip-row)
+        if [ "$#" -lt 2 ]; then
+          echo "usage: $0 [--all|--e-only|--e1|--e2|--e3|--e4|--static] [--e1-extra-skip-row <dir|reason>]" >&2
+          exit 2
+        fi
+        E1_SKIP_ROWS+=("$2")
+        shift
+        ;;
       *)
-        echo "usage: $0 [--all|--e-only|--e1|--e2|--e3|--e4|--static]" >&2
+        echo "usage: $0 [--all|--e-only|--e1|--e2|--e3|--e4|--static] [--e1-extra-skip-row <dir|reason>]" >&2
         exit 2
         ;;
     esac
+    shift
   done
 fi
 
@@ -46,10 +57,6 @@ fi
 # Empty on clean macOS (every discovered package builds standalone).
 # Every row is stale-checked: a row whose dir does not exist OR whose standalone
 # build succeeds fails closed (Case 11a).
-E1_SKIP_ROWS=()
-if [ -n "${QS_E1_EXTRA_SKIP_ROW:-}" ]; then
-  E1_SKIP_ROWS+=("$QS_E1_EXTRA_SKIP_ROW")
-fi
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/qs-package-graph.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
