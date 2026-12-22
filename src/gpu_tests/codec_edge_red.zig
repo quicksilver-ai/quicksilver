@@ -83,12 +83,16 @@ test "gpu: #922 PR 1a D02: mlx_from_fp8(0x7F, 0xFF) returns stock MLX 0.33.0 +qN
 }
 
 test "gpu: #922 PR R P1/D14/D16 red-first: mlx_qqmm MXFP4 e8m0=0,1,2 FTZ and chooseE8M0 round-up" {
-    // Paravirtual GPUs (supportsNax() == false) flush e8m0=1 (2^-126) differently from native
-    // Apple Silicon hardware (0x0080 -> 0x0000). Owning issue: #922 (PR 1b).
+    // Paravirtual GPUs flush e8m0=1 (2^-126) differently from M5 native Apple Silicon hardware
+    // (0x0080 -> 0x0000). Owning issue: #922 (PR 1b). Listed in
+    // scripts/abi/parity-host-dependent.tsv (kind=gpu_test).
     {
         var dev = qs.Device.initBackend(.metal) catch |err| return handleMissingDevice(err);
         defer dev.deinit();
-        try requireNax(dev.info, "#922 PR R P1/D14/D16 (native MXFP4 e8m0=1 FTZ)");
+        try common.requireRecordedHostFamily(
+            dev.info,
+            "gpu_tests.codec_edge_red.test.gpu: #922 PR R P1/D14/D16 red-first: mlx_qqmm MXFP4 e8m0=0,1,2 FTZ and chooseE8M0 round-up",
+        );
     }
 
     // Stock MLX 0.33.0 qqmm(mxfp4) flushes e8m0=0 (all codes) and e8m0=1 (code +-0.5) to 0x0000,
@@ -288,12 +292,16 @@ test "gpu: #922 PR R K02/K03/K06/K05 red-first: argsort +-0/subnormals and argma
 }
 
 test "gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU, and GeGLU vs stock MLX 0.33.0" {
-    // Paravirtual GPUs (supportsNax() == false) exhibit 2-ULP hardware transcendental drift on
-    // metal::exp(-14.0) (0x355F3626 vs native Apple Silicon 0x355F3628). Owning issue: #922 (PR 3).
+    // Paravirtual GPUs exhibit 2-ULP hardware transcendental drift on metal::exp(-14.0)
+    // (0x355F3626 vs M5 native 0x355F3628). Owning issue: #922 (PR 3). Listed in
+    // scripts/abi/parity-host-dependent.tsv (kind=gpu_test).
     {
         var dev = qs.Device.initBackend(.metal) catch |err| return handleMissingDevice(err);
         defer dev.deinit();
-        try requireNax(dev.info, "#922 PR R A04/A01/A02/A11 (native metal::exp ULP bits)");
+        try common.requireRecordedHostFamily(
+            dev.info,
+            "gpu_tests.codec_edge_red.test.gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU, and GeGLU vs stock MLX 0.33.0",
+        );
     }
 
     const m = qs.mlx;
