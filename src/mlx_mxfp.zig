@@ -12,6 +12,7 @@ const std = @import("std");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const encoder = @import("encoder.zig");
+const op_contract = @import("op_contract");
 
 const Error = types.Error;
 const DType = types.DType;
@@ -172,6 +173,252 @@ fn resolveSwizzleLog(tiles_m: u32, tiles_n: u32) u32 {
     return 1;
 }
 
+fn layoutAll(comptime Route: type, comptime cap: op_contract.Layout) op_contract.LayoutCap(Route) {
+    return comptime op_contract.LayoutCap(Route).initFill(cap);
+}
+
+const DEQUANT_ARG = enum { w, scales, global_scale, out };
+const QuantDequantScalars = struct { rows: u32, K: u32, mode: Mode };
+const dequant_contract = op_contract.OpContract(DEQUANT_ARG, Mode, QuantDequantScalars, void){
+    .args = .init(.{
+        .w = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.fromSlice(&.{ .uint32, .uint8 }), .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
+        .scales = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.uint8), .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
+        .global_scale = .{ .role = .buffer_ro, .required = false, .rank = .any, .dtypes = op_contract.DTypeSet.all_floats, .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
+        .out = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.all_floats, .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
+    }),
+    .kernels = .init(.{
+        .mxfp8 = &.{"qs_dequant_mxfp8"},
+        .mxfp4 = &.{"qs_dequant_mxfp4"},
+        .nvfp4 = &.{"qs_dequant_nvfp4"},
+    }),
+    .dims = struct {
+        fn check(facts: *const op_contract.Facts(DEQUANT_ARG), s: QuantDequantScalars) op_contract.Error!op_contract.Need(DEQUANT_ARG, void) {
+            if (s.K == 0 or (s.K % s.mode.groupSize()) != 0) return op_contract.Error.InvalidShape;
+            const out_elems = try op_contract.checkedMulU64(s.rows, s.K);
+            const wf = facts.get(.w).?;
+            const pack_div: u32 = if (wf.dtype == .uint8) (8 / s.mode.bits()) else (32 / s.mode.bits());
+            const w_elems = try op_contract.checkedMulU64(s.rows, s.K / pack_div);
+            const s_elems = try op_contract.checkedMulU64(s.rows, s.K / s.mode.groupSize());
+            return .{
+                .dims = {},
+                .elems = .init(.{ .w = w_elems, .scales = s_elems, .global_scale = 1, .out = out_elems }),
+            };
+        }
+    }.check,
+};
+
+const QUANT_ARG = enum { x, w_q, scales };
+const quant_contract = op_contract.OpContract(QUANT_ARG, Mode, QuantDequantScalars, void){
+    .args = .init(.{
+        .x = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.all_floats, .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
+        .w_q = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.fromSlice(&.{ .uint32, .uint8 }), .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
+        .scales = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.uint8), .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
+    }),
+    .kernels = .init(.{
+        .mxfp8 = &.{"qs_quant_mxfp8"},
+        .mxfp4 = &.{"qs_quant_mxfp4"},
+        .nvfp4 = &.{"qs_quant_nvfp4"},
+    }),
+    .dims = struct {
+        fn check(facts: *const op_contract.Facts(QUANT_ARG), s: QuantDequantScalars) op_contract.Error!op_contract.Need(QUANT_ARG, void) {
+            if (s.K == 0 or (s.K % s.mode.groupSize()) != 0) return op_contract.Error.InvalidShape;
+            const x_elems = try op_contract.checkedMulU64(s.rows, s.K);
+            const wf = facts.get(.w_q).?;
+            const pack_div: u32 = if (wf.dtype == .uint8) (8 / s.mode.bits()) else (32 / s.mode.bits());
+            const w_elems = try op_contract.checkedMulU64(s.rows, s.K / pack_div);
+            const s_elems = try op_contract.checkedMulU64(s.rows, s.K / s.mode.groupSize());
+            return .{
+                .dims = {},
+                .elems = .init(.{ .x = x_elems, .w_q = w_elems, .scales = s_elems }),
+            };
+        }
+    }.check,
+};
+
+const QMV_ARG = enum { x, w, scales, global_scale, y };
+const QmmScalars = struct { B: u32, M: u32, N: u32, K: u32, mode: Mode };
+
+fn checkQmmDims(
+    comptime Arg: type,
+    facts: *const op_contract.Facts(Arg),
+    s: QmmScalars,
+) op_contract.Error!op_contract.Need(Arg, void) {
+    if (s.K == 0 or (s.K % s.mode.groupSize()) != 0) return op_contract.Error.InvalidShape;
+    const bm = try op_contract.checkedMulU64(s.B, s.M);
+    const x_elems = try op_contract.checkedMulU64(bm, s.K);
+    const y_elems = try op_contract.checkedMulU64(bm, s.N);
+    const wf = facts.get(.w).?;
+    const pack_div: u32 = if (wf.dtype == .uint8) (8 / s.mode.bits()) else (32 / s.mode.bits());
+    const w_elems = try op_contract.checkedMulU64(s.N, s.K / pack_div);
+    const s_elems = try op_contract.checkedMulU64(s.N, s.K / s.mode.groupSize());
+    return .{
+        .dims = {},
+        .elems = .init(.{ .x = x_elems, .w = w_elems, .scales = s_elems, .global_scale = 1, .y = y_elems }),
+    };
+}
+
+const qmv_contract = op_contract.OpContract(QMV_ARG, Mode, QmmScalars, void){
+    .args = .init(.{
+        .x = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.all_floats, .dtype_as = null, .layout = layoutAll(Mode, .inner_unit), .extent = .at_least, .in_place_with = null },
+        .w = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.fromSlice(&.{ .uint32, .uint8 }), .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
+        .scales = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.uint8), .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
+        .global_scale = .{ .role = .buffer_ro, .required = false, .rank = .any, .dtypes = op_contract.DTypeSet.all_floats, .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
+        .y = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.all_floats, .dtype_as = @intFromEnum(QMV_ARG.x), .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
+    }),
+    .kernels = .init(.{
+        .mxfp8 = &.{
+            "qs_mxfp8_qmv",
+            "qs_mxfp8_qmv_multi_2",
+            "qs_mxfp8_qmv_multi_3",
+            "qs_mxfp8_qmv_multi_4",
+            "qs_mxfp8_qmv_multi_5",
+            "qs_mxfp8_qmv_multi_6",
+            "qs_mxfp8_qmv_multi_7",
+            "qs_mxfp8_qmv_multi_8",
+            "qs_mxfp8_qmv_multi_9",
+            "qs_mxfp8_qmv_multi_10",
+        },
+        .mxfp4 = &.{
+            "qs_mxfp4_qmv",
+            "qs_mxfp4_qmv_multi_2",
+            "qs_mxfp4_qmv_multi_3",
+            "qs_mxfp4_qmv_multi_4",
+            "qs_mxfp4_qmv_multi_5",
+            "qs_mxfp4_qmv_multi_6",
+            "qs_mxfp4_qmv_multi_7",
+            "qs_mxfp4_qmv_multi_8",
+        },
+        .nvfp4 = &.{"qs_nvfp4_qmv"},
+    }),
+    .dims = struct {
+        fn check(facts: *const op_contract.Facts(QMV_ARG), s: QmmScalars) op_contract.Error!op_contract.Need(QMV_ARG, void) {
+            return checkQmmDims(QMV_ARG, facts, s);
+        }
+    }.check,
+};
+
+const qmm_nax_contract = op_contract.OpContract(QMV_ARG, Mode, QmmScalars, void){
+    .args = .init(.{
+        .x = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = layoutAll(Mode, .inner_unit), .extent = .at_least, .in_place_with = null },
+        .w = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.fromSlice(&.{ .uint32, .uint8 }), .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
+        .scales = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.uint8), .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
+        .global_scale = .{ .role = .buffer_ro, .required = false, .rank = .any, .dtypes = op_contract.DTypeSet.all_floats, .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
+        .y = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = @intFromEnum(QMV_ARG.x), .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
+    }),
+    .kernels = .init(.{
+        .mxfp8 = &.{ "qs_mxfp8_qmm_nax", "qs_mxfp8_qmm_nax_128x64_bk64_8sg", "qs_mxfp8_qmm_nax_64x128" },
+        .mxfp4 = &.{"qs_mxfp4_qmm_nax"},
+        .nvfp4 = &.{"qs_nvfp4_qmm_nax"},
+    }),
+    .dims = struct {
+        fn check(facts: *const op_contract.Facts(QMV_ARG), s: QmmScalars) op_contract.Error!op_contract.Need(QMV_ARG, void) {
+            return checkQmmDims(QMV_ARG, facts, s);
+        }
+    }.check,
+};
+
+const GATHER_QMM_ARG = enum { x, w, scales, lhs_idx, rhs_idx, global_scale, y };
+const GatherQmmScalars = struct { p: QsMxfpGatherQmmParams, mode: Mode };
+const gather_qmm_contract = op_contract.OpContract(GATHER_QMM_ARG, Mode, GatherQmmScalars, void){
+    .args = .init(.{
+        .x = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.all_floats, .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
+        .w = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.fromSlice(&.{ .uint32, .uint8 }), .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
+        .scales = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.uint8), .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
+        .lhs_idx = .{ .role = .buffer_ro, .required = false, .rank = .any, .dtypes = op_contract.DTypeSet.fromSlice(&.{ .uint32, .int32 }), .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
+        .rhs_idx = .{ .role = .buffer_ro, .required = false, .rank = .any, .dtypes = op_contract.DTypeSet.fromSlice(&.{ .uint32, .int32 }), .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
+        .global_scale = .{ .role = .buffer_ro, .required = false, .rank = .any, .dtypes = op_contract.DTypeSet.all_floats, .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
+        .y = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.all_floats, .dtype_as = @intFromEnum(GATHER_QMM_ARG.x), .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
+    }),
+    .kernels = .init(.{
+        .mxfp8 = &.{"qs_gather_qmm_mxfp8"},
+        .mxfp4 = &.{"qs_gather_qmm_mxfp4"},
+        .nvfp4 = &.{"qs_gather_qmm_nvfp4"},
+    }),
+    .dims = struct {
+        fn check(facts: *const op_contract.Facts(GATHER_QMM_ARG), s: GatherQmmScalars) op_contract.Error!op_contract.Need(GATHER_QMM_ARG, void) {
+            if (s.p.K == 0 or (s.p.K % s.mode.groupSize()) != 0) return op_contract.Error.InvalidShape;
+            if (s.p.E == 0 or s.p.lhs_batches == 0) return op_contract.Error.InvalidShape;
+            const total_m = try op_contract.checkedMulU64(s.p.M_batch, s.p.R);
+            const y_elems = try op_contract.checkedMulU64(total_m, s.p.N);
+            const x_rows = try op_contract.checkedMulU64(s.p.lhs_batches, s.p.R);
+            const x_elems = try op_contract.checkedMulU64(x_rows, s.p.K);
+            const wf = facts.get(.w).?;
+            const pack_div: u32 = if (wf.dtype == .uint8) (8 / s.mode.bits()) else (32 / s.mode.bits());
+            const en = try op_contract.checkedMulU64(s.p.E, s.p.N);
+            const w_elems = try op_contract.checkedMulU64(en, s.p.K / pack_div);
+            const s_elems = try op_contract.checkedMulU64(en, s.p.K / s.mode.groupSize());
+            return .{
+                .dims = {},
+                .elems = .init(.{
+                    .x = x_elems,
+                    .w = w_elems,
+                    .scales = s_elems,
+                    .lhs_idx = s.p.M_batch,
+                    .rhs_idx = s.p.M_batch,
+                    .global_scale = 1,
+                    .y = y_elems,
+                }),
+            };
+        }
+    }.check,
+};
+
+const AFFINE_QMV_ARG = enum { x, w_q, scales, biases, y };
+const SingleMetalRoute = enum { metal };
+const AffineQmvScalars = struct { B: u32, M: u32, N: u32, K: u32, group_size: u32 };
+const affine_qmv_contract = op_contract.OpContract(AFFINE_QMV_ARG, SingleMetalRoute, AffineQmvScalars, void){
+    .args = .init(.{
+        .x = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = layoutAll(SingleMetalRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
+        .w_q = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.uint32), .dtype_as = null, .layout = layoutAll(SingleMetalRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
+        .scales = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = layoutAll(SingleMetalRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
+        .biases = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = layoutAll(SingleMetalRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
+        .y = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.bfloat16), .dtype_as = null, .layout = layoutAll(SingleMetalRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
+    }),
+    .kernels = .init(.{
+        .metal = &.{"qs_affine_qmv_row_inv"},
+    }),
+    .dims = struct {
+        fn check(_: *const op_contract.Facts(AFFINE_QMV_ARG), s: AffineQmvScalars) op_contract.Error!op_contract.Need(AFFINE_QMV_ARG, void) {
+            if (s.group_size < 8 or (s.group_size % 8) != 0 or (s.K % s.group_size) != 0) return op_contract.Error.InvalidShape;
+            const bm = try op_contract.checkedMulU64(s.B, s.M);
+            const x_elems = try op_contract.checkedMulU64(bm, s.K);
+            const y_elems = try op_contract.checkedMulU64(bm, s.N);
+            const w_elems = try op_contract.checkedMulU64(s.N, s.K / 4);
+            const sb_elems = try op_contract.checkedMulU64(s.N, s.K / s.group_size);
+            return .{
+                .dims = {},
+                .elems = .init(.{ .x = x_elems, .w_q = w_elems, .scales = sb_elems, .biases = sb_elems, .y = y_elems }),
+            };
+        }
+    }.check,
+};
+
+const GEMM_WIDEN_ARG = enum { a, b, y };
+const GemmWidenRoute = enum { nax, fallback };
+const GemmWidenScalars = struct { M: u32, N: u32, K: u32 };
+const gemm_nt_widen_contract = op_contract.OpContract(GEMM_WIDEN_ARG, GemmWidenRoute, GemmWidenScalars, void){
+    .args = .init(.{
+        .a = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.all_floats, .dtype_as = null, .layout = layoutAll(GemmWidenRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
+        .b = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.all_floats, .dtype_as = null, .layout = layoutAll(GemmWidenRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
+        .y = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.float32), .dtype_as = null, .layout = layoutAll(GemmWidenRoute, .row_contiguous), .extent = .at_least, .in_place_with = null },
+    }),
+    .kernels = .init(.{
+        .nax = &.{ "qs_gemm_nt_widen", "qs_gemm_nt_widen_f16", "qs_gemm_nt_widen_f32", "qs_gemm_nt_widen_mixed" },
+        .fallback = &.{"qs_gemm_nt_widen_fallback"},
+    }),
+    .dims = struct {
+        fn check(_: *const op_contract.Facts(GEMM_WIDEN_ARG), s: GemmWidenScalars) op_contract.Error!op_contract.Need(GEMM_WIDEN_ARG, void) {
+            const a_elems = try op_contract.checkedMulU64(s.M, s.K);
+            const b_elems = try op_contract.checkedMulU64(s.N, s.K);
+            const y_elems = try op_contract.checkedMulU64(s.M, s.N);
+            return .{
+                .dims = {},
+                .elems = .init(.{ .a = a_elems, .b = b_elems, .y = y_elems }),
+            };
+        }
+    }.check,
+};
+
 /// Dequantize `[..., rows, K_packed]` (`uint32` or `uint8`) + `scales` (`uint8`) -> `[..., rows, K]` (`bf16`/`f16`/`f32`).
 pub fn dequant(
     dev: Device,
@@ -188,7 +435,15 @@ pub fn dequant(
     if (K == 0 or (K % mode.groupSize()) != 0) return Error.InvalidShape;
     if (rows == 0) return;
     const out_dt = try dtypeCode(out.dtype);
-    const fn_name: [:0]const u8 = switch (mode) {
+    const facts: op_contract.Facts(DEQUANT_ARG) = .init(.{
+        .w = w.facts(),
+        .scales = scales.facts(),
+        .global_scale = if (global_scale) |g| g.facts() else null,
+        .out = out.facts(),
+    });
+    const v = try op_contract.validate(&dequant_contract, mode, &facts, .{ .rows = rows, .K = K, .mode = mode });
+    const ticket = v.ticket();
+    const fn_name: [:0]const u8 = switch (v.route) {
         .mxfp8 => "qs_dequant_mxfp8",
         .mxfp4 => "qs_dequant_mxfp4",
         .nvfp4 => "qs_dequant_nvfp4",
@@ -203,13 +458,13 @@ pub fn dequant(
     const elems_per_thread: u32 = if (mode == .mxfp8) 4 else 8;
     const gx: u32 = K / elems_per_thread;
     const gs_t = global_scale orelse w;
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(w, 0);
     try enc.setTensorReadOnly(scales, 1);
     try enc.setTensorReadOnly(gs_t, 2);
     try enc.setTensor(out, 3);
     try enc.setValue(QsMxfpDequantParams, &params, 4);
-    try enc.dispatchThreads(.{ gx, rows, 1 }, .{ @min(gx, 256), 1, 1 });
+    try enc.launchThreads(ticket, .{ gx, rows, 1 }, .{ @min(gx, 256), 1, 1 });
 }
 
 /// Quantize `[..., rows, K]` (`bf16`/`f16`/`f32`) -> `(w_u32, scales_u8)`.
@@ -227,7 +482,14 @@ pub fn quant(
     if (K == 0 or (K % mode.groupSize()) != 0) return Error.InvalidShape;
     if (rows == 0) return;
     const in_dt = try dtypeCode(x.dtype);
-    const fn_name: [:0]const u8 = switch (mode) {
+    const facts: op_contract.Facts(QUANT_ARG) = .init(.{
+        .x = x.facts(),
+        .w_q = w_q.facts(),
+        .scales = scales.facts(),
+    });
+    const v = try op_contract.validate(&quant_contract, mode, &facts, .{ .rows = rows, .K = K, .mode = mode });
+    const ticket = v.ticket();
+    const fn_name: [:0]const u8 = switch (v.route) {
         .mxfp8 => "qs_quant_mxfp8",
         .mxfp4 => "qs_quant_mxfp4",
         .nvfp4 => "qs_quant_nvfp4",
@@ -239,12 +501,12 @@ pub fn quant(
         .in_dtype = in_dt,
     };
     const ng: u32 = K / mode.groupSize();
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensor(w_q, 1);
     try enc.setTensor(scales, 2);
     try enc.setValue(QsMxfpQuantParams, &params, 3);
-    try enc.dispatchThreads(.{ ng, rows, 1 }, .{ @min(ng, 64), 1, 1 });
+    try enc.launchThreads(ticket, .{ ng, rows, 1 }, .{ @min(ng, 64), 1, 1 });
 }
 
 fn resolveXStrides(x: Tensor, B: u32) Error!struct { bs: u32, rs: u32 } {
@@ -289,8 +551,17 @@ pub fn qmv(
     if (B == 0 or M == 0 or N == 0) return;
     if (x.dtype != y.dtype) return Error.InvalidDType;
     const io_dt = try dtypeCode(x.dtype);
+    const facts: op_contract.Facts(QMV_ARG) = .init(.{
+        .x = x.facts(),
+        .w = w.facts(),
+        .scales = scales.facts(),
+        .global_scale = if (global_scale) |g| g.facts() else null,
+        .y = y.facts(),
+    });
+    const v = try op_contract.validate(&qmv_contract, mode, &facts, .{ .B = B, .M = M, .N = N, .K = K, .mode = mode });
+    const ticket = v.ticket();
     var grid_m: u32 = M;
-    const fn_name: [:0]const u8 = switch (mode) {
+    const fn_name: [:0]const u8 = switch (v.route) {
         .mxfp8 => switch (M) {
             2 => blk: { grid_m = 1; break :blk "qs_mxfp8_qmv_multi_2"; },
             3 => blk: { grid_m = 1; break :blk "qs_mxfp8_qmv_multi_3"; },
@@ -329,14 +600,14 @@ pub fn qmv(
         .x_row_stride = xs.rs,
     };
     const gs_t = global_scale orelse w;
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(w, 1);
     try enc.setTensorReadOnly(scales, 2);
     try enc.setTensorReadOnly(gs_t, 3);
     try enc.setTensor(y, 4);
     try enc.setValue(QsMxfpQmvParams, &params, 5);
-    try enc.dispatchThreadgroups(.{ grid_m, ceilDiv(N, 8), B }, .{ 64, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ grid_m, ceilDiv(N, 8), B }, .{ 64, 1, 1 });
 }
 
 /// Metal 4.0 NAX tiled QMM (`M > 16`, `bfloat16`, `K % gs == 0`).
@@ -360,10 +631,19 @@ pub fn qmmNax(
     if (!dev.info.supportsNax() or x.dtype != .bfloat16 or y.dtype != .bfloat16) {
         return qmv(dev, cache, enc, mode, x, w, scales, global_scale, y, B, M, N, K);
     }
+    const facts: op_contract.Facts(QMV_ARG) = .init(.{
+        .x = x.facts(),
+        .w = w.facts(),
+        .scales = scales.facts(),
+        .global_scale = if (global_scale) |g| g.facts() else null,
+        .y = y.facts(),
+    });
+    const v = try op_contract.validate(&qmm_nax_contract, mode, &facts, .{ .B = B, .M = M, .N = N, .K = K, .mode = mode });
+    const ticket = v.ticket();
     var bm: u32 = 64;
     var bn: u32 = 64;
     var tg_threads: u32 = 128;
-    const fn_name: [:0]const u8 = switch (mode) {
+    const fn_name: [:0]const u8 = switch (v.route) {
         .mxfp8 => blk: {
             if (M >= 128 and N >= 64 and (K % 64) == 0) {
                 const t128x64 = @as(u64, B) * @as(u64, ceilDiv(M, 128)) * @as(u64, ceilDiv(N, 64));
@@ -407,14 +687,14 @@ pub fn qmmNax(
         .x_row_stride = xs.rs,
     };
     const gs_t = global_scale orelse w;
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(w, 1);
     try enc.setTensorReadOnly(scales, 2);
     try enc.setTensorReadOnly(gs_t, 3);
     try enc.setTensor(y, 4);
     try enc.setValue(QsMxfpQmmNaxParams, &params, 5);
-    try enc.dispatchThreadgroups(.{ gx, gy, B }, .{ tg_threads, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ gx, gy, B }, .{ tg_threads, 1, 1 });
 }
 
 /// Auto-dispatched MXFP8 / MXFP4 / NVFP4 quantized matmul:
@@ -461,7 +741,18 @@ pub fn gatherQmm(
     if (params.E == 0 or params.lhs_batches == 0) return Error.InvalidShape;
     const total_m = std.math.mul(u32, params.M_batch, params.R) catch return Error.InvalidShape;
     if (total_m == 0 or params.N == 0) return;
-    const fn_name: [:0]const u8 = switch (mode) {
+    const facts: op_contract.Facts(GATHER_QMM_ARG) = .init(.{
+        .x = x.facts(),
+        .w = w.facts(),
+        .scales = scales.facts(),
+        .lhs_idx = if (lhs_idx) |t| t.facts() else null,
+        .rhs_idx = if (rhs_idx) |t| t.facts() else null,
+        .global_scale = if (global_scale) |g| g.facts() else null,
+        .y = y.facts(),
+    });
+    const v = try op_contract.validate(&gather_qmm_contract, mode, &facts, .{ .p = params, .mode = mode });
+    const ticket = v.ticket();
+    const fn_name: [:0]const u8 = switch (v.route) {
         .mxfp4 => "qs_gather_qmm_mxfp4",
         .mxfp8 => "qs_gather_qmm_mxfp8",
         .nvfp4 => "qs_gather_qmm_nvfp4",
@@ -470,7 +761,7 @@ pub fn gatherQmm(
     const lt = lhs_idx orelse x;
     const rt = rhs_idx orelse x;
     const gs_t = global_scale orelse w;
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(w, 1);
     try enc.setTensorReadOnly(scales, 2);
@@ -479,7 +770,7 @@ pub fn gatherQmm(
     try enc.setTensorReadOnly(gs_t, 5);
     try enc.setTensor(y, 6);
     try enc.setValue(QsMxfpGatherQmmParams, &params, 7);
-    try enc.dispatchThreadgroups(.{ total_m, ceilDiv(params.N, 8), 1 }, .{ 64, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ total_m, ceilDiv(params.N, 8), 1 }, .{ 64, 1, 1 });
 }
 
 /// Row-invariant bits=8 affine QMV for 2D `[M, K]` and 3D `[B, M, K]` (`bf16` x/scales/biases, `uint32` w).
@@ -500,6 +791,15 @@ pub fn affineQmvRowInv(
 ) Error!void {
     if (B == 0 or M == 0 or N == 0 or K == 0) return;
     if (group_size < 8 or (group_size % 8) != 0 or (K % group_size) != 0) return Error.InvalidShape;
+    const facts: op_contract.Facts(AFFINE_QMV_ARG) = .init(.{
+        .x = x.facts(),
+        .w_q = w_q.facts(),
+        .scales = scales.facts(),
+        .biases = biases.facts(),
+        .y = y.facts(),
+    });
+    const v = try op_contract.validate(&affine_qmv_contract, .metal, &facts, .{ .B = B, .M = M, .N = N, .K = K, .group_size = group_size });
+    const ticket = v.ticket();
     const pso = try getPso(dev, cache, "qs_affine_qmv_row_inv");
     const params: QsMxfpQmvParams = .{
         .B = B,
@@ -510,14 +810,14 @@ pub fn affineQmvRowInv(
         .group_size = group_size,
         .has_global_scale = 0,
     };
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(w_q, 1);
     try enc.setTensorReadOnly(scales, 2);
     try enc.setTensorReadOnly(biases, 3);
     try enc.setTensor(y, 4);
     try enc.setValue(QsMxfpQmvParams, &params, 5);
-    try enc.dispatchThreadgroups(.{ M, ceilDiv(N, 8), B }, .{ 64, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ M, ceilDiv(N, 8), B }, .{ 64, 1, 1 });
 }
 
 /// Hand-written Metal 4.0 NAX widening NT GEMM (`y f32 [M, N] = a [M, K] @ b [N, K]^T`)
@@ -538,53 +838,63 @@ pub fn gemmNtWiden(
     if (y.dtype != .float32) return Error.InvalidDType;
     const a_dt = try dtypeCode(a.dtype);
     const b_dt = try dtypeCode(b.dtype);
+    const route: GemmWidenRoute = if (dev.info.supportsNax()) .nax else .fallback;
+    const facts: op_contract.Facts(GEMM_WIDEN_ARG) = .init(.{
+        .a = a.facts(),
+        .b = b.facts(),
+        .y = y.facts(),
+    });
+    const v = try op_contract.validate(&gemm_nt_widen_contract, route, &facts, .{ .M = M, .N = N, .K = K });
+    const ticket = v.ticket();
 
-    if (dev.info.supportsNax()) {
-        const fn_name: [:0]const u8 = if (a.dtype == b.dtype) switch (a.dtype) {
-            .bfloat16 => "qs_gemm_nt_widen",
-            .float16 => "qs_gemm_nt_widen_f16",
-            .float32 => "qs_gemm_nt_widen_f32",
-            else => return Error.InvalidDType,
-        } else "qs_gemm_nt_widen_mixed";
-        const pso = try getPso(dev, cache, fn_name);
-        const tiles_m = ceilDiv(M, 64);
-        const tiles_n = ceilDiv(N, 64);
-        const swz = resolveSwizzleLog(tiles_m, tiles_n);
-        const tile: u32 = @as(u32, 1) << @intCast(swz);
-        const gx = if (swz > 0) (std.math.mul(u32, tiles_n, tile) catch return Error.InvalidShape) else tiles_m;
-        const gy = if (swz > 0) ceilDiv(tiles_m, tile) else tiles_n;
-        const params: QsGemmNtWidenParams = .{
-            .M = M,
-            .N = N,
-            .K = K,
-            .kblk = kblk,
-            .a_dtype = a_dt,
-            .b_dtype = b_dt,
-            .swizzle_log = swz,
-        };
-        enc.setPipeline(pso);
-        try enc.setTensorReadOnly(a, 0);
-        try enc.setTensorReadOnly(b, 1);
-        try enc.setTensor(y, 2);
-        try enc.setValue(QsGemmNtWidenParams, &params, 3);
-        try enc.dispatchThreadgroups(.{ gx, gy, 1 }, .{ 128, 1, 1 });
-        return;
+    switch (v.route) {
+        .nax => {
+            const fn_name: [:0]const u8 = if (a.dtype == b.dtype) switch (a.dtype) {
+                .bfloat16 => "qs_gemm_nt_widen",
+                .float16 => "qs_gemm_nt_widen_f16",
+                .float32 => "qs_gemm_nt_widen_f32",
+                else => return Error.InvalidDType,
+            } else "qs_gemm_nt_widen_mixed";
+            const pso = try getPso(dev, cache, fn_name);
+            const tiles_m = ceilDiv(M, 64);
+            const tiles_n = ceilDiv(N, 64);
+            const swz = resolveSwizzleLog(tiles_m, tiles_n);
+            const tile: u32 = @as(u32, 1) << @intCast(swz);
+            const gx = if (swz > 0) (std.math.mul(u32, tiles_n, tile) catch return Error.InvalidShape) else tiles_m;
+            const gy = if (swz > 0) ceilDiv(tiles_m, tile) else tiles_n;
+            const params: QsGemmNtWidenParams = .{
+                .M = M,
+                .N = N,
+                .K = K,
+                .kblk = kblk,
+                .a_dtype = a_dt,
+                .b_dtype = b_dt,
+                .swizzle_log = swz,
+            };
+            try enc.bindPipeline(ticket, pso);
+            try enc.setTensorReadOnly(a, 0);
+            try enc.setTensorReadOnly(b, 1);
+            try enc.setTensor(y, 2);
+            try enc.setValue(QsGemmNtWidenParams, &params, 3);
+            try enc.launchThreadgroups(ticket, .{ gx, gy, 1 }, .{ 128, 1, 1 });
+        },
+        .fallback => {
+            const pso = try getPso(dev, cache, "qs_gemm_nt_widen_fallback");
+            const params: QsGemmNtWidenParams = .{
+                .M = M,
+                .N = N,
+                .K = K,
+                .kblk = kblk,
+                .a_dtype = a_dt,
+                .b_dtype = b_dt,
+                .swizzle_log = 0,
+            };
+            try enc.bindPipeline(ticket, pso);
+            try enc.setTensorReadOnly(a, 0);
+            try enc.setTensorReadOnly(b, 1);
+            try enc.setTensor(y, 2);
+            try enc.setValue(QsGemmNtWidenParams, &params, 3);
+            try enc.launchThreadgroups(ticket, .{ M, ceilDiv(N, 8), 1 }, .{ 64, 1, 1 });
+        },
     }
-
-    const pso = try getPso(dev, cache, "qs_gemm_nt_widen_fallback");
-    const params: QsGemmNtWidenParams = .{
-        .M = M,
-        .N = N,
-        .K = K,
-        .kblk = kblk,
-        .a_dtype = a_dt,
-        .b_dtype = b_dt,
-        .swizzle_log = 0,
-    };
-    enc.setPipeline(pso);
-    try enc.setTensorReadOnly(a, 0);
-    try enc.setTensorReadOnly(b, 1);
-    try enc.setTensor(y, 2);
-    try enc.setValue(QsGemmNtWidenParams, &params, 3);
-    try enc.dispatchThreadgroups(.{ M, ceilDiv(N, 8), 1 }, .{ 64, 1, 1 });
 }
