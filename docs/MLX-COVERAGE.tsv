@@ -606,7 +606,7 @@ mlx_tri	defer	int (mlx_array *, int, int, int, mlx_dtype, const mlx_stream)	miss
 mlx_tril	defer	int (mlx_array *, const mlx_array, int, const mlx_stream)	missing	-	-	-	none	none
 mlx_triu	defer	int (mlx_array *, const mlx_array, int, const mlx_stream)	missing	-	-	-	none	none
 mlx_trunc	defer	int (mlx_array *, const mlx_array, const mlx_stream)	missing	-	-	-	none	none
-mlx_unflatten	defer	int (mlx_array *, const mlx_array, int, const int *, size_t, const mlx_stream)	missing	-	-	-	none	none
+mlx_unflatten	retain-native	int (mlx_array *, const mlx_array, int, const int *, size_t, const mlx_stream)	native	fn(*mlx_array, mlx_array, c_int, ?[*]const c_int, usize, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_unique	defer	int (mlx_vector_array *, const mlx_array, int, bool, bool, bool, const mlx_array, const mlx_stream)	missing	-	-	-	none	none
 mlx_unstack	defer	int (mlx_vector_array *, const mlx_array, const mlx_stream)	missing	-	-	-	none	none
 mlx_unstack_axis	defer	int (mlx_vector_array *, const mlx_array, int, const mlx_stream)	missing	-	-	-	none	none
