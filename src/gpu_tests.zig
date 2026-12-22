@@ -26,5 +26,6 @@ comptime {
     _ = @import("gpu_tests/codec_edge_red.zig");
     _ = @import("gpu_tests/owners.zig");
     _ = @import("gpu_tests/mxfp.zig");
+    _ = @import("gpu_tests/nax_mxfp_codecs_parity.zig");
     _ = @import("gpu_tests/ops_mlx_parity.zig");
 }

@@ -1942,6 +1942,474 @@ test "gpu: #318 rmsNorm contract, float16, large H, empty input & weight=None" {
     }
 }
 
+fn orderIsNanF32(bits: u32) bool {
+    return (bits & 0x7FFF_FFFF) > 0x7F80_0000;
+}
+
+fn orderFmaxGe(a_bits: u32, b_bits: u32) u32 {
+    if (orderIsNanF32(a_bits) or orderIsNanF32(b_bits)) return 0x7FC0_0000;
+    const a: f32 = @bitCast(a_bits);
+    const b: f32 = @bitCast(b_bits);
+    return if (a >= b) a_bits else b_bits;
+}
+
+fn orderFminLe(a_bits: u32, b_bits: u32) u32 {
+    if (orderIsNanF32(a_bits) or orderIsNanF32(b_bits)) return 0x7FC0_0000;
+    const a: f32 = @bitCast(a_bits);
+    const b: f32 = @bitCast(b_bits);
+    return if (a <= b) a_bits else b_bits;
+}
+
+fn orderFmaxGt(a_bits: u32, b_bits: u32) u32 {
+    if (orderIsNanF32(a_bits)) return a_bits;
+    if (orderIsNanF32(b_bits)) return b_bits;
+    const a: f32 = @bitCast(a_bits);
+    const b: f32 = @bitCast(b_bits);
+    return if (a > b) a_bits else b_bits;
+}
+
+fn orderFminLt(a_bits: u32, b_bits: u32) u32 {
+    if (orderIsNanF32(a_bits)) return a_bits;
+    if (orderIsNanF32(b_bits)) return b_bits;
+    const a: f32 = @bitCast(a_bits);
+    const b: f32 = @bitCast(b_bits);
+    return if (a < b) a_bits else b_bits;
+}
+
+fn f32BitsToF16Bits(bits: u32) u16 {
+    if (orderIsNanF32(bits)) {
+        const sign: u16 = @intCast((bits >> 16) & 0x8000);
+        const payload: u16 = @intCast((bits >> 13) & 0x03FF);
+        return sign | 0x7E00 | payload;
+    }
+    const f: f32 = @bitCast(bits);
+    const h: f16 = @floatCast(f);
+    return @bitCast(h);
+}
+
+fn f32BitsToBf16Bits(bits: u32) u16 {
+    if (orderIsNanF32(bits)) return 0x7FC0;
+    return qs.f32ToBf16(@bitCast(bits));
+}
+
+fn evalAndReadU32(arr: qs.mlx.mlx_array, n: usize) ![]u32 {
+    const m = qs.mlx;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(arr));
+    const ptr = m.mlx_array_data_float32(arr) orelse return error.NullData;
+    const out = try std.testing.allocator.alloc(u32, n);
+    @memcpy(std.mem.sliceAsBytes(out), std.mem.sliceAsBytes(ptr[0..n]));
+    return out;
+}
+
+fn evalAndReadU16(arr: qs.mlx.mlx_array, n: usize, is_bf16: bool) ![]u16 {
+    const m = qs.mlx;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(arr));
+    const raw: ?*const anyopaque = if (is_bf16) @ptrCast(m.mlx_array_data_bfloat16(arr)) else @ptrCast(m.mlx_array_data_float16(arr));
+    const ptr: [*]const u16 = @ptrCast(@alignCast(raw orelse return error.NullData));
+    const out = try std.testing.allocator.alloc(u16, n);
+    @memcpy(out, ptr[0..n]);
+    return out;
+}
+
+test "gpu: #1190 PR A float ordering exact (cummax, reduce max/min, binary max/min, clip on NaN, +-0, +-inf)" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const POS0: u32 = 0x0000_0000;
+    const NEG0: u32 = 0x8000_0000;
+    const POS1: u32 = 0x3F80_0000;
+    const NEG1: u32 = 0xBF80_0000;
+    const POS2: u32 = 0x4000_0000;
+    const NEG2: u32 = 0xC000_0000;
+    const PINF: u32 = 0x7F80_0000;
+    const NINF: u32 = 0xFF80_0000;
+    const QNAN: u32 = 0x7FC0_0000;
+    const NNAN: u32 = 0xFFC0_0000;
+    const PNAN: u32 = 0x7FC0_A000; // f16 0x7E05 payload NaN (exact in f32 and f16)
+
+    // 1. Binary maximum / minimum across all 10x10 pairs (incl. -qNaN and payload qNaN) in f32, bf16, f16.
+    const vals = [_]u32{ NINF, NEG2, NEG0, POS0, POS1, POS2, PINF, QNAN, NNAN, PNAN };
+    const npairs = vals.len * vals.len;
+    var pair_a_f32: [npairs]u32 = undefined;
+    var pair_b_f32: [npairs]u32 = undefined;
+    var pair_a_bf: [npairs]u16 = undefined;
+    var pair_b_bf: [npairs]u16 = undefined;
+    var pair_a_f16: [npairs]u16 = undefined;
+    var pair_b_f16: [npairs]u16 = undefined;
+    var want_max_f32: [npairs]u32 = undefined;
+    var want_min_f32: [npairs]u32 = undefined;
+    for (vals, 0..) |a, i| for (vals, 0..) |b, j| {
+        const k = i * vals.len + j;
+        pair_a_f32[k] = a;
+        pair_b_f32[k] = b;
+        pair_a_bf[k] = f32BitsToBf16Bits(a);
+        pair_b_bf[k] = f32BitsToBf16Bits(b);
+        pair_a_f16[k] = f32BitsToF16Bits(a);
+        pair_b_f16[k] = f32BitsToF16Bits(b);
+        want_max_f32[k] = orderFmaxGt(a, b);
+        want_min_f32[k] = orderFminLt(a, b);
+    };
+    {
+        const dims = [_]c_int{@intCast(npairs)};
+        const a_f32 = m.mlx_array_new_data(&pair_a_f32, &dims, 1, .float32);
+        defer _ = m.mlx_array_free(a_f32);
+        const b_f32 = m.mlx_array_new_data(&pair_b_f32, &dims, 1, .float32);
+        defer _ = m.mlx_array_free(b_f32);
+        var out_max = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_max);
+        var out_min = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_min);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_maximum(&out_max, a_f32, b_f32, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_minimum(&out_min, a_f32, b_f32, s));
+        const got_max = try evalAndReadU32(out_max, npairs);
+        defer std.testing.allocator.free(got_max);
+        const got_min = try evalAndReadU32(out_min, npairs);
+        defer std.testing.allocator.free(got_min);
+        try std.testing.expectEqualSlices(u32, &want_max_f32, got_max);
+        try std.testing.expectEqualSlices(u32, &want_min_f32, got_min);
+
+        for ([_]bool{ true, false }) |is_bf16| {
+            const dt: m.mlx_dtype = if (is_bf16) .bfloat16 else .float16;
+            const a16 = m.mlx_array_new_data(if (is_bf16) &pair_a_bf else &pair_a_f16, &dims, 1, dt);
+            defer _ = m.mlx_array_free(a16);
+            const b16 = m.mlx_array_new_data(if (is_bf16) &pair_b_bf else &pair_b_f16, &dims, 1, dt);
+            defer _ = m.mlx_array_free(b16);
+            var om = m.mlx_array_new();
+            defer _ = m.mlx_array_free(om);
+            var on = m.mlx_array_new();
+            defer _ = m.mlx_array_free(on);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_maximum(&om, a16, b16, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_minimum(&on, a16, b16, s));
+            const gm = try evalAndReadU16(om, npairs, is_bf16);
+            defer std.testing.allocator.free(gm);
+            const gn = try evalAndReadU16(on, npairs, is_bf16);
+            defer std.testing.allocator.free(gn);
+            for (0..npairs) |k| {
+                const wm = if (is_bf16) f32BitsToBf16Bits(want_max_f32[k]) else f32BitsToF16Bits(want_max_f32[k]);
+                const wn = if (is_bf16) f32BitsToBf16Bits(want_min_f32[k]) else f32BitsToF16Bits(want_min_f32[k]);
+                try std.testing.expectEqual(wm, gm[k]);
+                try std.testing.expectEqual(wn, gn[k]);
+            }
+        }
+    }
+
+    // 2. clip(a, lo, hi) on NaN (-qNaN, +payload qNaN) in any operand, both +-0 orders, and +-inf (f32, bf16, f16).
+    {
+        const cx = [_]u32{ QNAN, NNAN, PNAN, POS0, POS0, POS0, NEG0, POS0, NEG0, POS0, NINF, PINF, NEG2, POS2, NEG0 };
+        const clo = [_]u32{ NEG1, NEG1, NEG1, NNAN, PNAN, NEG1, POS0, NEG0, NEG1, NEG1, NEG1, NEG1, NEG1, NEG1, NEG0 };
+        const chi = [_]u32{ POS1, POS1, POS1, POS1, POS1, NNAN, POS1, POS1, POS0, NEG0, POS1, POS1, POS1, POS1, POS0 };
+        const nclip = cx.len;
+        const dims = [_]c_int{@intCast(nclip)};
+        var want_clip: [nclip]u32 = undefined;
+        for (0..nclip) |k| want_clip[k] = orderFminLt(orderFmaxGt(cx[k], clo[k]), chi[k]);
+
+        const ax = m.mlx_array_new_data(&cx, &dims, 1, .float32);
+        defer _ = m.mlx_array_free(ax);
+        const alo = m.mlx_array_new_data(&clo, &dims, 1, .float32);
+        defer _ = m.mlx_array_free(alo);
+        const ahi = m.mlx_array_new_data(&chi, &dims, 1, .float32);
+        defer _ = m.mlx_array_free(ahi);
+        var oc = m.mlx_array_new();
+        defer _ = m.mlx_array_free(oc);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_clip(&oc, ax, alo, ahi, s));
+        const got = try evalAndReadU32(oc, nclip);
+        defer std.testing.allocator.free(got);
+        try std.testing.expectEqualSlices(u32, &want_clip, got);
+
+        for ([_]bool{ true, false }) |is_bf16| {
+            const dt: m.mlx_dtype = if (is_bf16) .bfloat16 else .float16;
+            var x16: [nclip]u16 = undefined;
+            var lo16: [nclip]u16 = undefined;
+            var hi16: [nclip]u16 = undefined;
+            for (0..nclip) |k| {
+                x16[k] = if (is_bf16) f32BitsToBf16Bits(cx[k]) else f32BitsToF16Bits(cx[k]);
+                lo16[k] = if (is_bf16) f32BitsToBf16Bits(clo[k]) else f32BitsToF16Bits(clo[k]);
+                hi16[k] = if (is_bf16) f32BitsToBf16Bits(chi[k]) else f32BitsToF16Bits(chi[k]);
+            }
+            const ax16 = m.mlx_array_new_data(&x16, &dims, 1, dt);
+            defer _ = m.mlx_array_free(ax16);
+            const alo16 = m.mlx_array_new_data(&lo16, &dims, 1, dt);
+            defer _ = m.mlx_array_free(alo16);
+            const ahi16 = m.mlx_array_new_data(&hi16, &dims, 1, dt);
+            defer _ = m.mlx_array_free(ahi16);
+            var oc16 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(oc16);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_clip(&oc16, ax16, alo16, ahi16, s));
+            const got16 = try evalAndReadU16(oc16, nclip, is_bf16);
+            defer std.testing.allocator.free(got16);
+            for (0..nclip) |k| {
+                const wc = if (is_bf16) f32BitsToBf16Bits(want_clip[k]) else f32BitsToF16Bits(want_clip[k]);
+                try std.testing.expectEqual(wc, got16[k]);
+            }
+        }
+    }
+
+    // 3. Reduce max/min: small (R=17) and tree (R=64, R=300, R=2048 exercising 4-way unroll) in f32, bf16, f16.
+    for ([_]usize{ 17, 64, 300, 2048 }) |R| {
+        const rows: usize = 12;
+        const data_f32 = try std.testing.allocator.alloc(u32, rows * R);
+        defer std.testing.allocator.free(data_f32);
+        for (0..rows) |r| {
+            const fill: u32 = switch (r) {
+                0, 1, 2, 3, 7, 10, 11 => NEG1,
+                4, 8, 9 => POS1,
+                5 => POS0,
+                6 => PINF,
+                else => POS0,
+            };
+            for (0..R) |c| data_f32[r * R + c] = fill;
+        }
+        // Row 0: NaN mid
+        data_f32[0 * R + 0] = POS1;
+        data_f32[0 * R + 5] = QNAN;
+        data_f32[0 * R + R - 1] = POS2;
+        // Row 1: -0 before +0 at indices 0, 1
+        data_f32[1 * R + 0] = NEG0;
+        data_f32[1 * R + 1] = POS0;
+        // Row 2: +0 before -0 at indices 0, 1
+        data_f32[2 * R + 0] = POS0;
+        data_f32[2 * R + 1] = NEG0;
+        // Row 3: [-1, -0, +0, -1, ...] -> kills descending-stride shuffle_down on max
+        data_f32[3 * R + 1] = NEG0;
+        data_f32[3 * R + 2] = POS0;
+        // Row 4: [+1, -0, +0, +1, ...] -> kills descending-stride shuffle_down on min
+        data_f32[4 * R + 1] = NEG0;
+        data_f32[4 * R + 2] = POS0;
+        // Row 5: infs
+        data_f32[5 * R + 0] = NINF;
+        data_f32[5 * R + R - 1] = PINF;
+        // Row 6: infs + -qNaN at last element
+        data_f32[6 * R + 0] = NINF;
+        data_f32[6 * R + R - 1] = NNAN;
+        // Row 7: cross-warp boundary (index 31 = -0, index 32 = +0 when R >= 64; else index 15/16)
+        const bidx: usize = if (R >= 64) 31 else 15;
+        data_f32[7 * R + bidx] = NEG0;
+        data_f32[7 * R + bidx + 1] = POS0;
+        // Rows 8..11: same-thread tid=0 +-0 tie in both orders (stride 256 for tree R>=300, 1 otherwise).
+        const tstride: usize = if (R >= 300) 256 else 1;
+        data_f32[8 * R + 0] = POS0;
+        data_f32[8 * R + tstride] = NEG0;
+        data_f32[9 * R + 0] = NEG0;
+        data_f32[9 * R + tstride] = POS0;
+        data_f32[10 * R + 0] = POS0;
+        data_f32[10 * R + tstride] = NEG0;
+        data_f32[11 * R + 0] = NEG0;
+        data_f32[11 * R + tstride] = POS0;
+
+        var want_rmax: [rows]u32 = undefined;
+        var want_rmin: [rows]u32 = undefined;
+        for (0..rows) |r| {
+            var mx = data_f32[r * R + 0];
+            var mn = data_f32[r * R + 0];
+            for (1..R) |c| {
+                mx = orderFmaxGe(mx, data_f32[r * R + c]);
+                mn = orderFminLe(mn, data_f32[r * R + c]);
+            }
+            want_rmax[r] = mx;
+            want_rmin[r] = mn;
+        }
+
+        const dims = [_]c_int{ @intCast(rows), @intCast(R) };
+        const ax_f32 = m.mlx_array_new_data(data_f32.ptr, &dims, 2, .float32);
+        defer _ = m.mlx_array_free(ax_f32);
+        var omax = m.mlx_array_new();
+        defer _ = m.mlx_array_free(omax);
+        var omin = m.mlx_array_new();
+        defer _ = m.mlx_array_free(omin);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_max_axis(&omax, ax_f32, 1, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_min_axis(&omin, ax_f32, 1, false, s));
+        const gmax = try evalAndReadU32(omax, rows);
+        defer std.testing.allocator.free(gmax);
+        const gmin = try evalAndReadU32(omin, rows);
+        defer std.testing.allocator.free(gmin);
+        try std.testing.expectEqualSlices(u32, &want_rmax, gmax);
+        try std.testing.expectEqualSlices(u32, &want_rmin, gmin);
+
+        for ([_]bool{ true, false }) |is_bf16| {
+            const dt: m.mlx_dtype = if (is_bf16) .bfloat16 else .float16;
+            const d16 = try std.testing.allocator.alloc(u16, rows * R);
+            defer std.testing.allocator.free(d16);
+            for (0..rows * R) |i| d16[i] = if (is_bf16) f32BitsToBf16Bits(data_f32[i]) else f32BitsToF16Bits(data_f32[i]);
+            const ax16 = m.mlx_array_new_data(d16.ptr, &dims, 2, dt);
+            defer _ = m.mlx_array_free(ax16);
+            var om16 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(om16);
+            var on16 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(on16);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_max_axis(&om16, ax16, 1, false, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_min_axis(&on16, ax16, 1, false, s));
+            const gm16 = try evalAndReadU16(om16, rows, is_bf16);
+            defer std.testing.allocator.free(gm16);
+            const gn16 = try evalAndReadU16(on16, rows, is_bf16);
+            defer std.testing.allocator.free(gn16);
+            for (0..rows) |r| {
+                const wm = if (is_bf16) f32BitsToBf16Bits(want_rmax[r]) else f32BitsToF16Bits(want_rmax[r]);
+                const wn = if (is_bf16) f32BitsToBf16Bits(want_rmin[r]) else f32BitsToF16Bits(want_rmin[r]);
+                try std.testing.expectEqual(wm, gm16[r]);
+                try std.testing.expectEqual(wn, gn16[r]);
+            }
+        }
+    }
+
+    // 3b. R=2048 4-way unroll-slot coverage: lone NaN, lone +inf, and lone -inf in each of v0/v1/v2/v3
+    //     (cols 0+k, 256+k, 512+k, 768+k) for both max and min across f32, bf16, and f16.
+    //     Kills deleting any individual `nan_chk = metal::fma(v{0..3}, 0.0f, nan_chk)` line.
+    {
+        const R: usize = 2048;
+        const urows: usize = 12;
+        const data_f32 = try std.testing.allocator.alloc(u32, urows * R);
+        defer std.testing.allocator.free(data_f32);
+        const slot_k: usize = 3;
+        for (0..4) |slot| {
+            const col = slot * 256 + slot_k;
+            // Rows 0..3: lone NaN in v0/v1/v2/v3 amidst finite +1.0
+            for (0..R) |c| data_f32[slot * R + c] = POS1;
+            data_f32[slot * R + col] = QNAN;
+            // Rows 4..7: lone +inf in v0/v1/v2/v3 amidst finite +1.0
+            for (0..R) |c| data_f32[(4 + slot) * R + c] = POS1;
+            data_f32[(4 + slot) * R + col] = PINF;
+            // Rows 8..11: lone -inf in v0/v1/v2/v3 amidst finite -1.0
+            for (0..R) |c| data_f32[(8 + slot) * R + c] = NEG1;
+            data_f32[(8 + slot) * R + col] = NINF;
+        }
+        var want_umax: [urows]u32 = undefined;
+        var want_umin: [urows]u32 = undefined;
+        for (0..urows) |r| {
+            var mx = data_f32[r * R + 0];
+            var mn = data_f32[r * R + 0];
+            for (1..R) |c| {
+                mx = orderFmaxGe(mx, data_f32[r * R + c]);
+                mn = orderFminLe(mn, data_f32[r * R + c]);
+            }
+            want_umax[r] = mx;
+            want_umin[r] = mn;
+        }
+        const dims = [_]c_int{ @intCast(urows), @intCast(R) };
+        const ax_f32 = m.mlx_array_new_data(data_f32.ptr, &dims, 2, .float32);
+        defer _ = m.mlx_array_free(ax_f32);
+        var omax = m.mlx_array_new();
+        defer _ = m.mlx_array_free(omax);
+        var omin = m.mlx_array_new();
+        defer _ = m.mlx_array_free(omin);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_max_axis(&omax, ax_f32, 1, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_min_axis(&omin, ax_f32, 1, false, s));
+        const gmax = try evalAndReadU32(omax, urows);
+        defer std.testing.allocator.free(gmax);
+        const gmin = try evalAndReadU32(omin, urows);
+        defer std.testing.allocator.free(gmin);
+        try std.testing.expectEqualSlices(u32, &want_umax, gmax);
+        try std.testing.expectEqualSlices(u32, &want_umin, gmin);
+
+        for ([_]bool{ true, false }) |is_bf16| {
+            const dt: m.mlx_dtype = if (is_bf16) .bfloat16 else .float16;
+            const d16 = try std.testing.allocator.alloc(u16, urows * R);
+            defer std.testing.allocator.free(d16);
+            for (0..urows * R) |i| d16[i] = if (is_bf16) f32BitsToBf16Bits(data_f32[i]) else f32BitsToF16Bits(data_f32[i]);
+            const ax16 = m.mlx_array_new_data(d16.ptr, &dims, 2, dt);
+            defer _ = m.mlx_array_free(ax16);
+            var om16 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(om16);
+            var on16 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(on16);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_max_axis(&om16, ax16, 1, false, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_min_axis(&on16, ax16, 1, false, s));
+            const gm16 = try evalAndReadU16(om16, urows, is_bf16);
+            defer std.testing.allocator.free(gm16);
+            const gn16 = try evalAndReadU16(on16, urows, is_bf16);
+            defer std.testing.allocator.free(gn16);
+            for (0..urows) |r| {
+                const wm = if (is_bf16) f32BitsToBf16Bits(want_umax[r]) else f32BitsToF16Bits(want_umax[r]);
+                const wn = if (is_bf16) f32BitsToBf16Bits(want_umin[r]) else f32BitsToF16Bits(want_umin[r]);
+                try std.testing.expectEqual(wm, gm16[r]);
+                try std.testing.expectEqual(wn, gn16[r]);
+            }
+        }
+    }
+
+    // 4. CumMax: single-block (R=8) + multi-block (R=300 > 256) across all 4 (reverse, inclusive) modes in f32, bf16, f16.
+    for ([_]usize{ 8, 300 }) |R| {
+        const rows: usize = 4;
+        const data_f32 = try std.testing.allocator.alloc(u32, rows * R);
+        defer std.testing.allocator.free(data_f32);
+        if (R == 8) {
+            const r0 = [_]u32{ POS1, QNAN, POS2, NINF, NEG1, POS0, NEG0, PINF };
+            const r1 = [_]u32{ POS0, NEG0, NEG0, NEG1, POS0, NEG0, POS0, NEG1 };
+            const r2 = [_]u32{ NEG2, NEG0, POS0, POS1, POS1, NEG0, POS2, NEG2 };
+            const r3 = [_]u32{ NINF, NEG0, POS0, PINF, NNAN, NEG1, POS2, POS0 };
+            @memcpy(data_f32[0..8], &r0);
+            @memcpy(data_f32[8..16], &r1);
+            @memcpy(data_f32[16..24], &r2);
+            @memcpy(data_f32[24..32], &r3);
+        } else {
+            // Row 0: [+0]*256 + [-0]*44 (tests block-carry tie-break: later -0 must beat carry +0!)
+            for (0..R) |c| data_f32[0 * R + c] = if (c < 256) POS0 else NEG0;
+            // Row 1: [-0]*256 + [+0]*44 (mirror)
+            for (0..R) |c| data_f32[1 * R + c] = if (c < 256) NEG0 else POS0;
+            // Row 2: [-1]*255 + [NaN] + [2]*44 (NaN at block boundary 255)
+            for (0..R) |c| data_f32[2 * R + c] = if (c < 255) NEG1 else if (c == 255) QNAN else POS2;
+            // Row 3: [-inf]*100 + [-0]*100 + [+0]*56 + [+inf]*44
+            for (0..R) |c| data_f32[3 * R + c] = if (c < 100) NINF else if (c < 200) NEG0 else if (c < 256) POS0 else PINF;
+        }
+
+        const dims = [_]c_int{ @intCast(rows), @intCast(R) };
+        const ax_f32 = m.mlx_array_new_data(data_f32.ptr, &dims, 2, .float32);
+        defer _ = m.mlx_array_free(ax_f32);
+        const d_bf = try std.testing.allocator.alloc(u16, rows * R);
+        defer std.testing.allocator.free(d_bf);
+        const d_f16 = try std.testing.allocator.alloc(u16, rows * R);
+        defer std.testing.allocator.free(d_f16);
+        for (0..rows * R) |i| {
+            d_bf[i] = f32BitsToBf16Bits(data_f32[i]);
+            d_f16[i] = f32BitsToF16Bits(data_f32[i]);
+        }
+        const ax_bf = m.mlx_array_new_data(d_bf.ptr, &dims, 2, .bfloat16);
+        defer _ = m.mlx_array_free(ax_bf);
+        const ax_f16 = m.mlx_array_new_data(d_f16.ptr, &dims, 2, .float16);
+        defer _ = m.mlx_array_free(ax_f16);
+
+        const want = try std.testing.allocator.alloc(u32, rows * R);
+        defer std.testing.allocator.free(want);
+
+        for ([_]bool{ false, true }) |rev| for ([_]bool{ true, false }) |incl| {
+            for (0..rows) |r| {
+                var acc: u32 = NINF;
+                for (0..R) |step| {
+                    const c = if (rev) (R - 1 - step) else step;
+                    const x = data_f32[r * R + c];
+                    if (incl) {
+                        // Later element `x` wins on +-0 tie (matches Stock MLX CumMax::operator()(cur, prev)).
+                        acc = orderFmaxGe(x, acc);
+                        want[r * R + c] = acc;
+                    } else {
+                        want[r * R + c] = acc;
+                        acc = orderFmaxGe(x, acc);
+                    }
+                }
+            }
+
+            var out_f32 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out_f32);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_cummax_axis(&out_f32, ax_f32, 1, rev, incl, s));
+            const got_f32 = try evalAndReadU32(out_f32, rows * R);
+            defer std.testing.allocator.free(got_f32);
+            try std.testing.expectEqualSlices(u32, want, got_f32);
+
+            for ([_]bool{ true, false }) |is_bf16| {
+                var out16 = m.mlx_array_new();
+                defer _ = m.mlx_array_free(out16);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_cummax_axis(&out16, if (is_bf16) ax_bf else ax_f16, 1, rev, incl, s));
+                const got16 = try evalAndReadU16(out16, rows * R, is_bf16);
+                defer std.testing.allocator.free(got16);
+                for (0..rows * R) |i| {
+                    const w16 = if (is_bf16) f32BitsToBf16Bits(want[i]) else f32BitsToF16Bits(want[i]);
+                    try std.testing.expectEqual(w16, got16[i]);
+                }
+            }
+        };
+    }
+}
+
 fn mlx1209Sm64(x0: u64) u64 {
     var x = x0 +% 0x9E3779B97F4A7C15;
     x = (x ^ (x >> 30)) *% 0xBF58476D1CE4E5B9;

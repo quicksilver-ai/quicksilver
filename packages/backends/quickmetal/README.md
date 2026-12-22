@@ -3,7 +3,7 @@
 QuickMetal is the Apple Metal backend of Quicksilver. The same Metal code ships in two forms:
 
 - `libquicksilver` contains it as the built-in Metal backend.
-- `libquickmetal.dylib` contains it as a backend plugin. `src/plugin.zig` exports `qs_backend_plugin_init_v3`, which copies the built-in Metal vtable into the host-owned `QsBackendVTable` buffer.
+- `libquickmetal.dylib` contains it as a backend plugin. `packages/backends/quickmetal/src/plugin.zig` exports `qs_backend_plugin_init_v3`, which copies the built-in Metal vtable into the host-owned `QsBackendVTable` buffer.
 
 When the runtime finds `libquickmetal.dylib` in a directory that it scans, it uses the plugin instead of the built-in backend. [ARCHITECTURE.md](../../../docs/ARCHITECTURE.md#backend-plugins) describes the C ABI, how the runtime finds and checks plugins, and when the runtime uses a plugin instead of the built-in backend.
 
