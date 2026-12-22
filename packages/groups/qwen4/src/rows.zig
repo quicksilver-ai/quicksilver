@@ -2944,8 +2944,8 @@ pub fn Rows(comptime Runner: type) type {
                         w: qs.Tensor,
                         oa: h.OwnedTensor,
                         ob: h.OwnedTensor,
-                        fn encA(p: *@This(), e: *qs.Encoder) anyerror!void { try qs.ops.rmsNorm(p.q.dev, &p.q.pipelines, e, p.x, p.w, p.oa.tensor, 1e-6); }
-                        fn encB(p: *@This(), e: *qs.Encoder) anyerror!void { try qs.ops.rmsNorm(p.q.dev, &p.q.pipelines, e, p.x, p.w, p.ob.tensor, 1e-6); }
+                        fn encA(p: *@This(), e: *qs.Encoder) anyerror!void { try qs.ops.rmsNorm(p.q.dev, &p.q.pipelines, e, p.x, p.w, p.oa.tensor, 1e-6, p.q.dev.defaultOrder()); }
+                        fn encB(p: *@This(), e: *qs.Encoder) anyerror!void { try qs.ops.rmsNorm(p.q.dev, &p.q.pipelines, e, p.x, p.w, p.ob.tensor, 1e-6, p.q.dev.defaultOrder()); }
                         fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
                         fn runB(p: *@This()) anyerror!void {
                             try h.candidateStubSubmit("QS-02/rms", p, struct {
@@ -2992,10 +2992,12 @@ pub fn Rows(comptime Runner: type) type {
                         ob: h.OwnedTensor,
                         is_q2: bool,
                         fn encA(p: *@This(), e: *qs.Encoder) anyerror!void {
-                            if (p.is_q2) try qs.ops.q2G64Gemm(p.q.dev, &p.q.pipelines, e, p.x, p.w, p.sc, p.bi, p.oa.tensor) else try qs.ops.q4G64Gemm(p.q.dev, &p.q.pipelines, e, p.x, p.w, p.sc, p.bi, p.oa.tensor);
+                            const order = p.q.dev.defaultOrder();
+                            if (p.is_q2) try qs.ops.q2G64Gemm(p.q.dev, &p.q.pipelines, e, p.x, p.w, p.sc, p.bi, p.oa.tensor, order) else try qs.ops.q4G64Gemm(p.q.dev, &p.q.pipelines, e, p.x, p.w, p.sc, p.bi, p.oa.tensor, order);
                         }
                         fn encB(p: *@This(), e: *qs.Encoder) anyerror!void {
-                            if (p.is_q2) try qs.ops.q2G64Gemm(p.q.dev, &p.q.pipelines, e, p.x, p.w, p.sc, p.bi, p.ob.tensor) else try qs.ops.q4G64Gemm(p.q.dev, &p.q.pipelines, e, p.x, p.w, p.sc, p.bi, p.ob.tensor);
+                            const order = p.q.dev.defaultOrder();
+                            if (p.is_q2) try qs.ops.q2G64Gemm(p.q.dev, &p.q.pipelines, e, p.x, p.w, p.sc, p.bi, p.ob.tensor, order) else try qs.ops.q4G64Gemm(p.q.dev, &p.q.pipelines, e, p.x, p.w, p.sc, p.bi, p.ob.tensor, order);
                         }
                         fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
                         fn runB(p: *@This()) anyerror!void {
@@ -3151,8 +3153,8 @@ pub fn Rows(comptime Runner: type) type {
                         w: qs.Tensor,
                         oa: h.OwnedTensor,
                         ob: h.OwnedTensor,
-                        fn encA(p: *@This(), e: *qs.Encoder) anyerror!void { try qs.mlx_nax_gemm.bf16GemmMlxNax(p.q.dev, &p.q.pipelines, e, p.x, p.w, p.oa.tensor, null, true); }
-                        fn encB(p: *@This(), e: *qs.Encoder) anyerror!void { try qs.mlx_nax_gemm.bf16GemmMlxNax(p.q.dev, &p.q.pipelines, e, p.x, p.w, p.ob.tensor, null, true); }
+                        fn encA(p: *@This(), e: *qs.Encoder) anyerror!void { try qs.mlx_nax_gemm.bf16GemmMlxNax(p.q.dev, &p.q.pipelines, e, p.x, p.w, p.oa.tensor, null, true, p.q.dev.defaultOrder()); }
+                        fn encB(p: *@This(), e: *qs.Encoder) anyerror!void { try qs.mlx_nax_gemm.bf16GemmMlxNax(p.q.dev, &p.q.pipelines, e, p.x, p.w, p.ob.tensor, null, true, p.q.dev.defaultOrder()); }
                         fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
                         fn runB(p: *@This()) anyerror!void {
                             try h.candidateStubSubmit("QS-02/nax_gemm", p, struct {

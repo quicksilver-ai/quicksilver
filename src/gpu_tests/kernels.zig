@@ -1762,8 +1762,6 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return common.handleMissingDevice(err);
     defer ctx.deinit();
 
-    defer qs.types.setMathOrder(null);
-
     const mc = qs.backend.metal.c;
     const misses_before = mc.C.call(.qs_library_precompiled_miss_count, .{});
     const has_nax = try checkOptionalNaxSection(ctx.dev.info, "metal_units A1 production getters NAX");
@@ -1775,9 +1773,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
         .{ .order = .fast_lossless, .mode = .fast },
         .{ .order = .mlx, .mode = .precise },
     }) |tc| {
-        qs.types.setMathOrder(tc.order);
-
-        const p_mm = try qs.ops.getGroupOpsMatmulFastPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt");
+        const p_mm = try qs.ops.getGroupOpsMatmulFastPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt", tc.order);
         try std.testing.expectEqual(tc.mode, p_mm.math_mode);
         try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
@@ -1792,7 +1788,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 qs.metal_units.primaryMode(.qs_nax_ops)
             else
                 .fast;
-            const p_nax = try qs.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax");
+            const p_nax = try qs.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", tc.order);
             try std.testing.expectEqual(nax_ops_expected, p_nax.math_mode);
             try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
@@ -1802,7 +1798,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 @backingInt(nax_ops_expected),
             }));
 
-            const p_thin = try qs.mlx_nax_gemm.getThinPsoForTest(ctx.dev, &ctx.pipelines, "qs_mlx_gemm_thin_nax_nt_sn1_bf16");
+            const p_thin = try qs.mlx_nax_gemm.getThinPsoForTest(ctx.dev, &ctx.pipelines, "qs_mlx_gemm_thin_nax_nt_sn1_bf16", tc.order);
             try std.testing.expectEqual(tc.mode, p_thin.math_mode);
             try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
@@ -1812,7 +1808,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 @backingInt(tc.mode),
             }));
 
-            const p_qmm = try qs.mlx_nax_qmm.getPsoForTest(ctx.dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_fast_bf16");
+            const p_qmm = try qs.mlx_nax_qmm.getPsoForTest(ctx.dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_fast_bf16", tc.order);
             try std.testing.expectEqual(tc.mode, p_qmm.math_mode);
             try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
@@ -1822,7 +1818,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 @backingInt(tc.mode),
             }));
 
-            const p_qmm_ops = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax");
+            const p_qmm_ops = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", tc.order);
             try std.testing.expectEqual(nax_ops_expected, p_qmm_ops.math_mode);
             try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
@@ -1832,7 +1828,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 @backingInt(nax_ops_expected),
             }));
 
-            const p_sdpa = try qs.mlx_nax_sdpa.getPsoForTest(ctx.dev, &ctx.pipelines, "qs_mlx_attn_split_nax_bf16_d256");
+            const p_sdpa = try qs.mlx_nax_sdpa.getPsoForTest(ctx.dev, &ctx.pipelines, "qs_mlx_attn_split_nax_bf16_d256", tc.order);
             try std.testing.expectEqual(tc.mode, p_sdpa.math_mode);
             try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,

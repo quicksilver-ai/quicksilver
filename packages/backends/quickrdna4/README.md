@@ -1,8 +1,8 @@
 # QuickRDNA4
 
-**Status:** backend package README for quicksilver-ai/quicksilver main, checked against 994d1177 on 2026-12-22. "We" is the Quicksilver maintainers. AMD work is deferred ([scope](../../../docs/EPIC.md#scope)).
+**Status:** backend package README for quicksilver-ai/quicksilver main, checked against 994d1177 on 2026-12-22. We checked the plugin entry file path against d19347a2 on 2026-12-22. "We" is the Quicksilver maintainers. AMD work is deferred ([scope](../../../docs/EPIC.md#scope)).
 
-QuickRDNA4 is the package of the direct AMD RDNA 4 backend plugin. The backend kind is `rdna4_hsa`, and its code is in `src/backend/rdna4_hsa.zig`. The comments in that file describe the planned design. The backend would dispatch AMD code objects (HSACO) through HSA queues, without the HIP runtime. The [Terms](../../../docs/ARCHITECTURE.md#terms) table defines HSA and HSACO. `src/plugin.zig` exports `qs_backend_plugin_init_v3`, which copies the `rdna4_hsa` vtable into the host-owned buffer. [Backend plugins](../../../docs/ARCHITECTURE.md#backend-plugins) owns the plugin contract.
+QuickRDNA4 is the package of the direct AMD RDNA 4 backend plugin. The backend kind is `rdna4_hsa`, and its code is in `src/backend/rdna4_hsa.zig`. The comments in that file describe the planned design. The backend would dispatch AMD code objects (HSACO) through HSA queues, without the HIP runtime. The [Terms](../../../docs/ARCHITECTURE.md#terms) table defines HSA and HSACO. `packages/backends/quickrdna4/src/plugin.zig` exports `qs_backend_plugin_init_v3`, which copies the `rdna4_hsa` vtable into the host-owned buffer. [Backend plugins](../../../docs/ARCHITECTURE.md#backend-plugins) owns the plugin contract.
 
 The [backend plugin overview](../README.md) lists every in-tree backend package and shows the install, load and run flow in a [diagram](../../../docs/diagrams/backend-plugins.svg).
 

@@ -7,12 +7,17 @@ scripts/abi/parity-known-red.tsv lists the rows known red on main, each with its
 quicksilver's output digest: the run fails if any other row differs, or if a listed row passes or
 changes bytes.
 
-  parity.py <mlx-c checkout> <oracle stage>  run both providers (scripts/abi/oracle.sh) and compare
+  parity.py <mlx-c checkout> <oracle stage> <jit lib>
+                                             run both providers (scripts/abi/oracle.sh) and compare;
+                                             <jit lib> holds a libquicksilver built with
+                                             -Dprecompile-metal=false, for the AOT-off arms
   parity.py --compile <mlx-c checkout>       syntax-check parity.c with the rendered table
-  parity.py --check                          check the table and the test map (no GPU)
-  parity.py --write                          rewrite docs/METAL-TESTS.tsv
+  parity.py --check                          check the table and the test map in memory (no GPU)
+  parity.py --print                          print the per-symbol test map TSV to stdout
 """
 import hashlib
+import io
+import itertools
 import math
 import os
 from pathlib import Path
@@ -46,8 +51,7 @@ GENERIC = {'unary': (1,'','in'), 'binary': (2,'','in'), 'axis': (1,'1,','in'), '
            'unary_hashed': (1,'','in_hashed'), 'binary_hashed': (2,'','in_hashed'),
            'unary_special': (1,'','in_special'), 'binary_special': (2,'','in_special')}
 # Exports no row can call on both providers, each with its reason. Every other export must run.
-UNCALLABLE = {'mlx_detail_compile_clear_cache': 'its only consumer input, the empty handle, is a '
-              'refusal; the refusal row waits for #546'}
+UNCALLABLE = {}
 # Input construction and emit() reach these in every row; a row lists everything else it reaches.
 SCAFFOLD = {'mlx_array_new','mlx_array_new_data','mlx_array_free','mlx_array_eval','mlx_contiguous',
             'mlx_array_dtype','mlx_array_ndim','mlx_array_dim','mlx_array_nbytes'}
@@ -58,8 +62,8 @@ def scaffold(name):
 
 
 # What each form reads from its row: (seeds, (min rank, max rank), param). param is None for '-',
-# 'dtype' for a dtype make() builds, or the tuple of integers the form accepts. Rows with dtype '-'
-# have rank 0.
+# 'dtype' for a dtype make() builds, 'int' for a decimal int below 2^31, or the tuple of integers
+# the form accepts. Rows with dtype '-' have rank 0.
 ANY = (1, 6)
 # quantize_bits and dequantize_bits: param = bits*10000 + group_size*10 + part (0 packed, 1 scales,
 # 2 biases; dequantize_bits takes part 0).
@@ -72,14 +76,21 @@ FORMS = {
     'linspace': (0, (1, 1), (0, 1, 2, 3, 4)), 'thread_local_stream': (1, ANY, None),
     'sum_axes': (1, (3, 3), tuple(range(8))), 'split_sections': (1, (3, 3), tuple(range(8))),
     'split_sections_shapes': (1, (3, 3), tuple(range(8))), 'axes_refusals': (1, (3, 3), None),
-    'gdn_sumsq': (1, (4, 4), None), 'gather': (1, (2, 3), tuple(range(6))), 'gather_refusals': (1, (3, 3), None),
+    'gdn_sumsq': (1, (4, 4), None), 'gather': (1, (2, 3), tuple(range(17))), 'gather_refusals': (1, (3, 3), None),
     'flatten': (1, (3, 3), tuple(range(5))), 'flatten_refusals': (1, (3, 3), None),
     'random_split_num': (1, (2, 2), (1, 3)), 'clear_streams': (1, ANY, None),
     'median_axes': (1, (3, 3), tuple(range(4))), 'median_special': (1, (1, 1), None), 'median_all': (1, (1, 1), None),
+    'logsumexp_axes': (1, (3, 3), tuple(range(7))), 'logsumexp': (1, ANY, (0, 1)),
+    'logsumexp_special': (0, (2, 2), (0, 1)), 'logsumexp_refusals': (1, (3, 3), None),
+    'logsumexp_raw_axes': (1, (2, 2), None),
+    'cumprod_axis': (1, (2, 3), tuple(range(9))), 'cumprod': (1, ANY, tuple(range(5))),
+    'cumprod_refusals': (1, (3, 3), None),
+    'cumprod_near1': (1, (2, 3), (0, 1, 2)), 'cum_u64': (1, (2, 2), tuple(range(6))),
     'thread_local_two_threads': (1, ANY, None), 'erfinv_grid': (0, (1, 1), None),
     'axis': (1, (2, 6), None), 'axis_keepdims': (1, (2, 6), None),
     'device': (0, (0, 0), None), 'nax': (0, (0, 0), None), 'limits': (0, (0, 0), None),
     'error_handler': (1, ANY, None), 'compile_closure': (1, ANY, None), 'custom_kernel': (0, (1, 1), None), 'custom_kernel_exp': (1, (1, 1), None),
+    'compile_clear_cache_refusal': (0, (0, 0), None),
     'from_fp8': (1, ANY, None), 'clip': (1, ANY, None), 'array_equal': (2, ANY, None),
     'save_safetensors_suffix': (1, ANY, None),
     'save_safetensors_empty_path': (1, ANY, None),
@@ -130,9 +141,9 @@ FORMS = {
     'random_randint': (1, ANY, None), 'random_categorical': (2, (2, 2), None),
     'random_categorical_shape': (2, (2, 2), None), 'random_categorical_num_samples': (2, (2, 2), None),
     'gather_mm': (2, (3, 3), None), 'conv1d': (2, (3, 3), None), 'gated_delta': (4, (4, 4), (0, 1)),
-    'segmented_mm': (2, (2, 2), None), 'block_masked_mm': (2, (2, 2), None), 'qqmm': (2, (2, 2), None),
+    'segmented_mm': (2, (2, 2), None), 'block_masked_mm': (2, (2, 2), 'int'), 'qqmm': (2, (2, 2), None),
     'gather_qqmm': (2, (3, 3), None), 'gemv': (2, (2, 2), None),
-    'matmul_mlx_nt': (2, (2, 2), (3, 7, 17, 37, 64, 128, 4103)),
+    'matmul_mlx_nt': (2, (2, 2), (3, 7, 17, 37, 64, 128, 256, 4103)),
     'matmul_mlx_nn': (2, (2, 2), (1, 3, 37, 67, 515, 2048, 2051, 4096)),
     'addmm': (2, (2, 2), None),
     'rms_norm': (2, (4, 4), None), 'rms_norm_mlx_w': (2, (2, 4), (5, 6)),
@@ -140,7 +151,7 @@ FORMS = {
     'compile_hc_act': (1, (2, 2), None), 'compile_hc_tail': (2, (2, 2), None),
     'compile_gdn_g': (3, (3, 3), None), 'compile_gdn_g_beta': (4, (3, 3), (0, 1)),
     'compile_swiglu': (2, ANY, None), 'compile_silu': (1, ANY, None), 'compile_softplus': (1, ANY, None),
-    'rope': (1, (4, 4), None), 'rope_dynamic': (1, (4, 4), None),
+    'rope': (1, (4, 4), None), 'rope_dynamic': (1, (4, 4), 'int'),
     'rope_partial': (1, (4, 4), (0, 1)), 'rope_dynamic_partial': (1, (4, 4), (0, 1, 2, 3)),
     'reduce_mlx_bf16': (0, (2, 3), (0, 1, 2, 3)),
     'softmax_last': (1, ANY, None), 'softmax_shifted': (1, (2, 4), (0, 1)),
@@ -156,15 +167,31 @@ FORMS = {
     'mxfp_gather_qmm': (2, (2, 2), (0, 1, 2, 3)),
     'mxfp_refusals': (1, (2, 2), None),
 }
+# The oMLX path's quantized projections: x (M,K) is the row, param is the weight's N.
+QMM_N = (1, 32, 64, 256, 512, 640, 2048, 4096, 8192, 12352, 248320)
+FORMS.update({f'qmm_{layout}': (2, (2, 2), QMM_N) for layout in ('b8g64', 'b8g128', 'b6g64', 'b3g128')})
+FORMS.update({f'dequantize_{layout}': (1, (2, 2), None) for layout in ('b8g64', 'b4g32', 'b6g64')})
+FORMS.update({
+    'quantize_b3g128': (1, (2, 2), (0, 1, 2)), 'qmm_b4g64': (2, (2, 2), QMM_N),
+    'qlinear_b8g64': (3, (2, 2), (8,)), 'linear_bias': (3, (2, 2), (8,)),
+    'gather_qmm_canary': (2, (3, 3), (128,)), 'gather_qmm_routes': (2, (3, 3), (1024, 2048)),
+    'sdpa_gqa8_causal': (3, (4, 4), (1,)), 'conv1d_dw_k4': (2, (3, 3), (1, 3)),
+    'sdpa_gqa8_fused_refusal': (3, (4, 4), (32,)),
+    'argpartition_last': (1, ANY, (8, 512)), 'put_along_axis_perm': (1, (1, 1), None),
+    'take_along_axis_k8': (2, (2, 2), None), 'take_rows': (2, (2, 2), (1, 4, 8192)),
+    'subtract_rows': (2, (2, 2), None), 'tile_reps': (1, ANY, (4,)),
+    # param: the op, in parity.c's PLE_* order.
+    'ple_i64': (0, (1, 3), tuple(range(11))), 'argsort_ties': (1, (1, 1), None),
+})
 # make() builds host bits for these dtypes, so a dtype cell or an astype target is one of them.
 BUILT = [d for d in DTYPES if d not in ('float64', 'complex64')]
 DECIMAL = re.compile(r'0|[1-9][0-9]*')  # ASCII only, no leading zero: C would read 023 as octal
 MAX_SEED, MAX_ELEMENTS = 2**31 - 1, 2**26
 
 
-def load_table():
-    text = TABLE.read_bytes().decode()  # not read_text(), which turns \r\n into \n
-    fail = lambda msg: sys.exit(f'{TABLE.name}: {msg}')
+def load_table(path=TABLE):
+    text = Path(path).read_bytes().decode()  # not read_text(), which turns \r\n into \n
+    fail = lambda msg: sys.exit(f'{Path(path).name}: {msg}')
     if '\r' in text or not text.endswith('\n') or '\n\n' in text:
         fail('lines end in \\n, with no \\r and no blank line')
     lines = text[:-1].split('\n')
@@ -200,6 +227,7 @@ def load_table():
         if len(seeds) != count or not low <= len(dims) <= high:
             fail(f'{rid}: form {form} takes {count} seeds and rank {low} to {high}')
         if not (param == '-' if kind is None else param in BUILT if kind == 'dtype'
+                else DECIMAL.fullmatch(param) and int(param) <= MAX_SEED if kind == 'int'
                 else DECIMAL.fullmatch(param) and int(param) in kind):
             fail(f'{rid}: form {form} takes param {kind or "-"}')
         if form in GENERIC and len(exports) != 1:
@@ -404,31 +432,17 @@ rows = load_table()
 ids = [r['id'] for r in rows]
 ledger = load_ledger(ids)
 host_dependent = load_host_dependent(set(ids), known_red_ids=frozenset(ledger))
-test_map = root/'docs/METAL-TESTS.tsv'
-if sys.argv[1:] == ['--write']:
-    test_map.write_text(inventory(rows))
-    sys.exit(0)
-if test_map.read_text() != inventory(rows):
-    sys.exit('Stale test map. Review new cases and run scripts/abi/parity.py --write')
-if sys.argv[1:] == ['--check']:
-    # Exercise boundary conditions even in jobs without a GPU.
-    require_coverage(244, 256)
-    require_coverage(247, 260)
-    for count, total in [(243, 256), (243, 250), (246, 260)]:
-        try:
-            require_coverage(count, total)
-        except SystemExit:
-            continue
-        sys.exit(f'Coverage gate accepted regression {count}/{total}')
-    print(f'{len(rows)} static parity test-map rows checked (no device parity run). All native exports have test call sites. Static coverage guard passed.')
-    sys.exit(0)
 
 
-def records(lines):
-    """Each stdout line as (row id, dtype and shape, output bytes)."""
-    for line in lines:
-        name, meta, *data = line.split(maxsplit=2)
-        yield name, meta, bytes.fromhex(data[0] if data else '')
+def records(stream):
+    """Each output on a provider's binary stdout as (row id, dtype and shape, bytes): a line
+    'id meta count' and then count raw bytes. meta is 'error' for a call the provider refused."""
+    while header := stream.readline():
+        name, meta, count = header.decode().split()  # a ValueError marks a broken stream
+        data = stream.read(int(count))
+        if len(data) != int(count):
+            raise ValueError(f'{name}: {len(data)} of {count} output bytes')
+        yield name, meta, data
 
 
 def parse(provider, stdout, stderr):
@@ -465,31 +479,44 @@ def parse(provider, stdout, stderr):
     for r in rows:
         got = traced[r['id']] & native
         listed = set(r['exports'])
-        if not listed <= got or {n for n in got - listed if not scaffold(n)}:
+        # A refused call ends its row early, so the row may not reach every export it lists.
+        refused = outputs[r['id']][0] == 'error'
+        if not (listed <= got or refused) or {n for n in got - listed if not scaffold(n)}:
             sys.exit(f'{provider}: {r["id"]} lists {"+".join(r["exports"])} but reaches '
                      f'{"+".join(sorted(n for n in got if not scaffold(n)))}')
         # The dtype and shape cells name the row's first table input, or the output of a form
-        # that takes none; '-' means the form uses neither.
+        # that takes none; '-' means the form uses neither. A refused row has no output to check,
+        # so only its INPUT lines are.
         listed = '-' if r['dtype'] == '-' else ','.join([str(DTYPES.index(r['dtype']))] + r['dims'])
         used = inputs[r['id']][0] if inputs[r['id']] else outputs[r['id']][0]
+        if refused and not inputs[r['id']]:
+            continue
         if listed != '-' and listed != used or listed == '-' and inputs[r['id']]:
             sys.exit(f'{provider}: {r["id"]} lists dtype,shape {listed} but uses {used}')
     return outputs, reached & native, devices[0]
 
 
-def run(tmp,inc,lib,provider):
-    binary=tmp/provider
+def build(tmp,inc,lib,provider,defines=(),tag=''):
+    binary=tmp/(provider+tag+''.join(defines))
     old='window_size' not in (inc/'mlx/c/fast.h').read_text()
-    subprocess.run(['clang','-std=c11',*(['-DOLD_SDPA'] if old else []),'-I'+str(inc),'-I'+str(tmp),
+    subprocess.run(['clang','-std=c11',*(['-DOLD_SDPA'] if old else []),*defines,'-I'+str(inc),'-I'+str(tmp),
                     str(here/'parity.c'),'-L'+str(lib),'-l'+provider,'-Wl,-rpath,'+str(lib),'-o',str(binary)],check=True)
-    # At served shapes the outputs are hundreds of MB of hex, so each stdout line becomes bytes as
-    # it arrives; stderr goes to a file so neither pipe blocks the other.
+    return binary
+
+
+def run(binary, provider, env):
+    # Outputs at served shapes reach 128 MB per row: read them as they arrive. stderr goes to a
+    # file so neither pipe blocks the other.
     with tempfile.TemporaryFile('w+') as err:
-        with subprocess.Popen([binary],env=child_env,stdout=subprocess.PIPE,stderr=err,text=True) as p:
-            out = list(records(p.stdout))
+        with subprocess.Popen([binary],env=env,stdout=subprocess.PIPE,stderr=err) as p:
+            try:
+                out, broken = list(records(p.stdout)), False
+            except ValueError:
+                out, broken = None, True
+                p.stdout.read()
         err.seek(0)
         stderr = err.read()
-    if p.returncode:
+    if p.returncode or broken:
         sys.exit(provider+' failed: '+stderr[-700:])
     return parse(provider, out, stderr)
 
@@ -514,7 +541,10 @@ def compare(ref, actual, stock_device, native_device, allowed=None):
     failed, known = [], []
     for name in ids:
         (meta, data), (shape, values) = ref[name], actual[name]
-        if meta != shape or len(values) != len(data) or not data:
+        if 'error' in (meta, shape):
+            who = ' and '.join(p for p, m in (('mlx', meta), ('quicksilver', shape)) if m == 'error')
+            failed.append((name, f'{who} refused the call'))
+        elif meta != shape or len(values) != len(data) or not data:
             failed.append((name, f'metadata mismatch {meta} {shape}, {len(data)} and {len(values)} bytes'))
         elif data != values:
             delta = [i for i, (a, b) in enumerate(zip(data, values)) if a != b]
@@ -539,10 +569,18 @@ def selftest():
             out.append(f'{r["id"]} {meta} 00 01')
         return out, err + ['CASES END']
     good = fake()
+    def stream(lines):
+        """The binary stdout records() reads, from 'id meta hex...' lines."""
+        out = b''
+        for line in lines:
+            name, meta, *data = line.split()
+            body = bytes.fromhex(''.join(data))
+            out += f'{name} {meta} {len(body)}\n'.encode() + body
+        return io.BytesIO(out)
     def verdict(native, base=good, allowed=None):
         try:
-            ref, _, ref_device = parse('mlxc', records(base[0]), '\n'.join(base[1]))
-            got, _, got_device = parse('quicksilver', records(native[0]), '\n'.join(native[1]))
+            ref, _, ref_device = parse('mlxc', records(stream(base[0])), '\n'.join(base[1]))
+            got, _, got_device = parse('quicksilver', records(stream(native[0])), '\n'.join(native[1]))
             failed, _ = compare(ref, got, ref_device, got_device, allowed=allowed)
             return ' '.join(message for _, message in failed)
         except SystemExit as exit:
@@ -555,6 +593,11 @@ def selftest():
     meta0 = line0.split()[1]
     swap = lambda lines, old, new: [new if line == old else line for line in lines]
     extra = next(n for n in sorted(native) if not scaffold(n) and n not in rows[0]['exports'])
+    # The first row refused before it reached its exports: no TRACE lines before the second row.
+    second = good[1].index(f'CASE {rows[1]["id"]}')
+    untraced = [line for k, line in enumerate(good[1]) if k >= second or not line.startswith('TRACE ')]
+    # ... and before it read a table input, as a form that takes none would.
+    bare = [line for k, line in enumerate(good[1]) if k >= second or not line.startswith(('TRACE ', 'INPUT '))]
     for name, native_run, message in [
         ('identical runs', good, ''),
         ('two DEVICE lines', (good[0], good[1] + ['DEVICE Fake GPU']), 'reported 2 devices'),
@@ -570,6 +613,9 @@ def selftest():
         ('an export-list mismatch', (good[0], swap(good[1], f'CASE {first}', f'CASE {first}\nTRACE {extra}')),
          'but reaches'),
         ('a cell mismatch', (good[0], swap(good[1], f'INPUT {meta0}', 'INPUT 10,99')), 'lists dtype,shape'),
+        ('a refused call', (swap(good[0], line0, f'{first} error'), untraced), 'quicksilver refused the call'),
+        ('a refused call before any input', (swap(good[0], line0, f'{first} error'), bare),
+         'quicksilver refused the call'),
     ]:
         result = verdict(native_run)
         if message not in result or not message and result:
@@ -584,8 +630,8 @@ def selftest():
     syn_allowed = {(first, 'Apple Paravirtual device'): '#919'}
 
     def check_compare(base_run, native_run, allowed_map):
-        r, _, rdev = parse('mlxc', records(base_run[0]), '\n'.join(base_run[1]))
-        g, _, gdev = parse('quicksilver', records(native_run[0]), '\n'.join(native_run[1]))
+        r, _, rdev = parse('mlxc', records(stream(base_run[0])), '\n'.join(base_run[1]))
+        g, _, gdev = parse('quicksilver', records(stream(native_run[0])), '\n'.join(native_run[1]))
         return compare(r, g, rdev, gdev, allowed=allowed_map)
 
     # Allow-listed row byte diff on matching device -> non-blocking, prints known host-dependent (#919).
@@ -618,13 +664,13 @@ def selftest():
     # and run_verdict(): counted apart and passing; one more differing row fails the run.
     third, line2 = rows[2]['id'], good[0][2]
     meta2 = line2.split()[1]
-    r, _, rdev = parse('mlxc', records(pv[0]), '\n'.join(pv[1]))
+    r, _, rdev = parse('mlxc', records(stream(pv[0])), '\n'.join(pv[1]))
     for label, run_lines, fail, tail in [
         ('a host-dependent row and a ledger row', both_diff, False, '1 known red; 0 problems; 1 known host-dependent'),
         ('both, plus a new red row', swap(both_diff, line2, f'{third} {meta2} 00 02'), True,
          '1 known red; 1 problems; 1 known host-dependent'),
     ]:
-        g, _, gdev = parse('quicksilver', records(run_lines), '\n'.join(pv[1]))
+        g, _, gdev = parse('quicksilver', records(stream(run_lines)), '\n'.join(pv[1]))
         book = {second: ('#1', digest(g[second]))}
         f_list, k_list = compare(r, g, rdev, gdev, allowed=syn_allowed)
         lines_out, got_fail = run_verdict(f_list, k_list, g, book)
@@ -813,48 +859,98 @@ def ledger_selftest():
                 print(f'selftest {name}: caught: {exit}')
 
 
-if sys.argv[1:] == ['--selftest']:
-    selftest()
-    ledger_selftest()
-    sys.exit(0)
-
-with tempfile.TemporaryDirectory() as path:
-    tmp=Path(path)
-    # Wrap the real calls after including the provider headers. Record even
-    # macro-expanded scalar accessors, but never count unexecuted branches.
-    (tmp/'trace.inc').write_text('\n'.join(
-        f'#define {name}(...) (fprintf(stderr,"TRACE {name}\\n"), {name}(__VA_ARGS__))'
-        for name in sorted(native))+'\n')
-    (tmp/'cases.inc').write_text(render(rows))
-    if sys.argv[1]=='--compile':
-        subprocess.run(['clang','-std=c11','-Wall','-Werror','-fsyntax-only','-I'+sys.argv[2],
-                        '-I'+str(tmp),str(here/'parity.c')],check=True)
+if __name__ == '__main__':
+    test_map_text = inventory(rows)
+    if sys.argv[1:] == ['--print']:
+        try:
+            sys.stdout.write(test_map_text)
+            sys.stdout.flush()
+        except BrokenPipeError:
+            pass
         sys.exit(0)
-    stock=Path(sys.argv[2]).resolve()
-    # The stock side is a stage from scripts/abi/oracle.sh; its record names the wheel, the mlx-c
-    # profile and commit, and every applied patch.
-    if not (stock/'oracle.txt').is_file():
-        sys.exit(f'{stock} has no oracle.txt: build it with scripts/abi/oracle.sh')
-    print((stock/'oracle.txt').read_text(), end='')
-    # The providers run with no tuning variables, so a local run tests what CI tests.
-    tuning = sorted(k for k in os.environ if re.match(r'(QUICKSILVER|QS|MLX)_', k))
-    print('Stripped from the provider env:', ', '.join(tuning) or 'nothing')
-    child_env = dict({k: v for k, v in os.environ.items() if k not in tuning}, QUICKSILVER_MATH_ORDER='mlx')
-    ref,stock_calls,stock_device=run(tmp,stock/'include',stock/'lib','mlxc')
-    actual,native_calls,native_device=run(tmp,Path(sys.argv[1]).resolve(),root/'zig-out/lib','quicksilver')
-    print(f'mlxc device: {stock_device}\nquicksilver device: {native_device}')
-    failed, known = compare(ref, actual, stock_device, native_device)
-    both = stock_calls & native_calls
-    print(f'Executed on both providers: {len(both)}/{len(native)} ({len(both)/len(native):.2%})')
-    print('Unreached:', ', '.join(f'{n} ({UNCALLABLE[n]})' for n in sorted(native - both)) or 'none')
-    if native - both != set(UNCALLABLE):
-        sys.exit(f'Every export runs on both providers except {sorted(UNCALLABLE)}; '
-                 f'unreached: {sorted(native - both)}')
-    mapped = {line.split('\t')[0] for line in test_map.read_text().splitlines()
-              if 'stock comparison' in line.split('\t')[1]} & native
-    if mapped != both:
-        sys.exit(f'Execution and coverage map disagree: {sorted(mapped ^ both)}')
-    lines_out, fail = run_verdict(failed, known, actual, ledger)
-    for line in lines_out:
-        print(line)
-    sys.exit(fail)
+    if sys.argv[1:] == ['--check']:
+        # Exercise boundary conditions even in jobs without a GPU.
+        require_coverage(244, 256)
+        require_coverage(247, 260)
+        for count, total in [(243, 256), (243, 250), (246, 260)]:
+            try:
+                require_coverage(count, total)
+            except SystemExit:
+                continue
+            sys.exit(f'Coverage gate accepted regression {count}/{total}')
+        print(f'{len(rows)} static parity test-map rows checked (no device parity run). All native exports have test call sites. Static coverage guard passed.')
+        sys.exit(0)
+    if sys.argv[1:] == ['--selftest']:
+        selftest()
+        ledger_selftest()
+        sys.exit(0)
+    if len(sys.argv) == 3 and sys.argv[1] == '--compile':
+        with tempfile.TemporaryDirectory() as path:
+            tmp = Path(path)
+            (tmp/'trace.inc').write_text('\n'.join(
+                f'#define {name}(...) (fprintf(stderr,"TRACE {name}\\n"), {name}(__VA_ARGS__))'
+                for name in sorted(native))+'\n')
+            (tmp/'cases.inc').write_text(render(rows))
+            for defines in ((), ('-DPARITY_NATIVE_ORDER=0',)):
+                subprocess.run(['clang','-std=c11','-Wall','-Werror','-fsyntax-only',*defines,'-I'+sys.argv[2],
+                                '-I'+str(tmp),str(here/'parity.c')],check=True)
+        sys.exit(0)
+    if len(sys.argv) != 4 or sys.argv[1].startswith('-'):
+        sys.exit(__doc__)
+
+    with tempfile.TemporaryDirectory() as path:
+        tmp=Path(path)
+        # Wrap the real calls after including the provider headers. Record even
+        # macro-expanded scalar accessors, but never count unexecuted branches.
+        (tmp/'trace.inc').write_text('\n'.join(
+            f'#define {name}(...) (fprintf(stderr,"TRACE {name}\\n"), {name}(__VA_ARGS__))'
+            for name in sorted(native))+'\n')
+        (tmp/'cases.inc').write_text(render(rows))
+        stock=Path(sys.argv[2]).resolve()
+        # The stock side is a stage from scripts/abi/oracle.sh; its record names the wheel, the mlx-c
+        # profile and commit, and every applied patch.
+        if not (stock/'oracle.txt').is_file():
+            sys.exit(f'{stock} has no oracle.txt: build it with scripts/abi/oracle.sh')
+        print((stock/'oracle.txt').read_text(), end='')
+        # The providers run with no tuning variables, so a local run tests what CI tests.
+        tuning = sorted(k for k in os.environ if re.match(r'(QUICKSILVER|QS|MLX)_', k))
+        print('Stripped from the provider env:', ', '.join(tuning) or 'nothing')
+        clean = {k: v for k, v in os.environ.items() if k not in tuning}
+        ref,stock_calls,stock_device=run(build(tmp,stock/'include',stock/'lib','mlxc'),'mlxc',clean)
+        print(f'mlxc device: {stock_device}')
+        headers = Path(sys.argv[1]).resolve()
+        libs = {'on': root/'zig-out/lib', 'off': Path(sys.argv[3]).resolve()}
+        dylib = lambda d: (d/'libquicksilver.dylib').read_bytes()
+        if dylib(libs['on']) == dylib(libs['off']):
+            sys.exit(f'{libs["off"]} holds the same libquicksilver as zig-out/lib; build it with -Dprecompile-metal=false')
+        binaries = {(aot, native_set): build(tmp,headers,lib,'quicksilver',
+                                             ('-DPARITY_NATIVE_ORDER=0',) if native_set else (),f'-aot-{aot}')
+                    for aot, lib in libs.items() for native_set in (False, True)}
+        # The mlx_* ABI always runs MLX's order, whatever the process default: quicksilver runs once
+        # per way to set that default (the environment, or the native qs_ext_set_math_order), each with
+        # the AOT metallibs on and off, and every run must equal MLX.
+        arms = [('QUICKSILVER_MATH_ORDER=unset', False, {}),
+                ('QUICKSILVER_MATH_ORDER=mlx', False, {'QUICKSILVER_MATH_ORDER': 'mlx'}),
+                ('QUICKSILVER_MATH_ORDER=fast_lossless', False, {'QUICKSILVER_MATH_ORDER': 'fast_lossless'}),
+                ('qs_ext_set_math_order(0)', True, {})]
+        any_failed = False
+        for (name, native_set, order_env), aot in itertools.product(arms, libs):
+            actual,native_calls,native_device=run(binaries[aot, native_set],'quicksilver',dict(clean, **order_env))
+            label = f'{name}, AOT {aot}'
+            print(f'{label}: quicksilver device: {native_device}')
+            failed, known = compare(ref, actual, stock_device, native_device)
+            both = stock_calls & native_calls
+            print(f'{label}: executed on both providers: {len(both)}/{len(native)} ({len(both)/len(native):.2%})')
+            print(f'{label}: unreached:', ', '.join(f'{n} ({UNCALLABLE[n]})' for n in sorted(native - both)) or 'none')
+            if native - both != set(UNCALLABLE):
+                sys.exit(f'Every export runs on both providers except {sorted(UNCALLABLE)}; '
+                         f'unreached: {sorted(native - both)}')
+            mapped = {line.split('\t')[0] for line in test_map_text.splitlines()[1:]
+                      if 'stock comparison' in line.split('\t')[1]} & native
+            if mapped != both:
+                sys.exit(f'Execution and coverage map disagree: {sorted(mapped ^ both)}')
+            lines_out, arm_failed = run_verdict(failed, known, actual, ledger)
+            for line in lines_out:
+                print(f'{label}: {line}')
+            any_failed |= arm_failed
+        sys.exit(any_failed)

@@ -17,6 +17,15 @@
 #   C12: unresolved `.cwd_relative` `LazyPath` fails closed (`INCOMPLETE:`).
 #   C13a/C13b: unsupported `link_object` kinds (`.static_path`, `.assembly_file`) fail closed (`INCOMPLETE:`).
 #   C14: unreadable non-seed relative `@import` target fails closed (`ZC-READ`).
+#   C15-C22 (#1196 T-REACH resolved-graph mutants):
+#     C15: new unwired orphan test file fails (`T-REACH:`).
+#     C16: file-scope alias `const at = std.Build.addTest` (unwired) fails (`T-REACH:`).
+#     C17: `@field(b, "addTest")` (unwired) fails (`T-REACH:`).
+#     C18: test compile step wired only via `addInstallArtifact` (no `Step.Run`) fails (`T-REACH:`).
+#     C19: file-scope / helper-returned fixed filter leaving a named test uncovered fails (`T-REACH:`).
+#     C20: dead nested `struct { fn helper(...) ... }` fails (`T-REACH:`).
+#     C21: control — new test file wired to `test_step` via `b.addRunArtifact(addQsTest(...))` passes.
+#     C22: control — CLI `-Dqs-filter=ENV-O` does not falsely trigger fixed-filter `T-REACH` failure.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -43,7 +52,7 @@ cp "$WORK/packages/quickpack/src/manifest.zig" "$TMP_REAL/manifest.zig.orig"
 restore_work() {
   cp "$TMP_REAL/build.zig.orig" "$WORK/build.zig"
   cp "$TMP_REAL/manifest.zig.orig" "$WORK/packages/quickpack/src/manifest.zig"
-  rm -rf "$WORK/src/_mg1_probe_alias.zig" "$WORK/src/_mg1_unreadable_sub.zig"
+  rm -rf "$WORK/src/_mg1_probe_alias.zig" "$WORK/src/_mg1_unreadable_sub.zig" "$WORK/src/_treach_probe_test.zig"
 }
 
 inject_before_core_audit() {
@@ -193,5 +202,66 @@ ZIG
 inject_before_core_audit '    _ = b.addModule("rogue_unreadable_sub", .{ .root_source_file = b.path("src/_mg1_probe_alias.zig"), .target = target, .optimize = optimize });'
 run_case "C14: unreadable non-seed @import target fails closed" fail "ZC-READ" mg1-graph-audit -Dprecompile-metal=false
 
+# C15 (#1196): new orphan test file not wired into any gate step fails T-REACH.
 restore_work
-echo "PASS MG-1 core resolved-graph suite: all cases verified (C0a-C14)"
+cat > "$WORK/src/_treach_probe_test.zig" <<'ZIG'
+test "orphan probe" {}
+ZIG
+run_case "C15: unwired orphan test file fails T-REACH" fail "T-REACH:" mg1-graph-audit -Dprecompile-metal=false
+
+# C16 (#1196): file-scope alias `const at = std.Build.addTest` unwired fails T-REACH.
+restore_work
+cat > "$WORK/src/_treach_probe_test.zig" <<'ZIG'
+test "alias probe" {}
+ZIG
+inject_before_core_audit '    const treach_alias_m = b.createModule(.{ .root_source_file = b.path("src/_treach_probe_test.zig"), .target = target, .optimize = optimize }); const treach_at = std.Build.addTest; _ = treach_at(b, .{ .name = "treach-alias", .root_module = treach_alias_m });'
+run_case "C16: unwired std.Build.addTest alias fails T-REACH" fail "T-REACH:" mg1-graph-audit -Dprecompile-metal=false
+
+# C17 (#1196): `@field(std.Build, "addTest")` wired only to a non-gate top-level step fails T-REACH.
+restore_work
+cat > "$WORK/src/_treach_probe_test.zig" <<'ZIG'
+test "atfield probe" {}
+ZIG
+inject_before_core_audit '    const treach_af_m = b.createModule(.{ .root_source_file = b.path("src/_treach_probe_test.zig"), .target = target, .optimize = optimize }); const treach_af_t = @field(std.Build, "addTest")(b, .{ .name = "treach-af", .root_module = treach_af_m }); b.step("treach-non-gate", "non-gate").dependOn(&b.addRunArtifact(treach_af_t).step);'
+run_case "C17: @field(std.Build, \"addTest\") on non-gate step fails T-REACH" fail "T-REACH:" mg1-graph-audit -Dprecompile-metal=false
+
+# C18 (#1196): test compile step wired only via addInstallArtifact (no Step.Run) fails T-REACH.
+restore_work
+cat > "$WORK/src/_treach_probe_test.zig" <<'ZIG'
+test "install only probe" {}
+ZIG
+inject_before_core_audit '    const treach_io_m = b.createModule(.{ .root_source_file = b.path("src/_treach_probe_test.zig"), .target = target, .optimize = optimize }); const treach_io_t = addQsTest(b, "treach-install-only", treach_io_m, filters); test_step.dependOn(&b.addInstallArtifact(treach_io_t, .{}).step);'
+run_case "C18: install-only test (no Step.Run) fails T-REACH" fail "T-REACH:" mg1-graph-audit -Dprecompile-metal=false
+
+# C19 (#1196): helper-returned fixed filter leaving named test "beta" uncovered fails T-REACH (unnamed test {} still allowed).
+restore_work
+cat > "$WORK/src/_treach_probe_test.zig" <<'ZIG'
+test "alpha" {}
+test {}
+test "beta" {}
+ZIG
+inject_before_core_audit '    const treach_flt_helper = struct { fn only() []const []const u8 { return &.{"alpha"}; } }; const treach_flt_m = b.createModule(.{ .root_source_file = b.path("src/_treach_probe_test.zig"), .target = target, .optimize = optimize }); const treach_flt_t = addQsTest(b, "treach-flt", treach_flt_m, treach_flt_helper.only()); test_step.dependOn(&b.addRunArtifact(treach_flt_t).step);'
+run_case "C19: helper-returned fixed filter missing test beta fails T-REACH" fail "test 'beta' in 'src/_treach_probe_test.zig'" mg1-graph-audit -Dprecompile-metal=false
+
+# C20 (#1196): dead nested struct helper never called from build() fails T-REACH.
+restore_work
+cat > "$WORK/src/_treach_probe_test.zig" <<'ZIG'
+test "dead nested probe" {}
+ZIG
+inject_before_core_audit '    const TreachDead = struct { pub fn addQsTestDead(bb: *std.Build, ts: *std.Build.Step, tgt: std.Build.ResolvedTarget, opt: std.builtin.OptimizeMode) void { const dm = bb.createModule(.{ .root_source_file = bb.path("src/_treach_probe_test.zig"), .target = tgt, .optimize = opt }); ts.dependOn(&bb.addRunArtifact(bb.addTest(.{ .name = "dead", .root_module = dm })).step); } }; _ = TreachDead;'
+run_case "C20: dead nested helper fails T-REACH" fail "T-REACH:" mg1-graph-audit -Dprecompile-metal=false
+
+# C21 (#1196): control — new test file properly wired to test_step via b.addRunArtifact passes.
+restore_work
+cat > "$WORK/src/_treach_probe_test.zig" <<'ZIG'
+test "wired control" {}
+ZIG
+inject_before_core_audit '    const treach_ok_m = b.createModule(.{ .root_source_file = b.path("src/_treach_probe_test.zig"), .target = target, .optimize = optimize }); const treach_ok_t = addQsTest(b, "treach-ok", treach_ok_m, filters); test_step.dependOn(&b.addRunArtifact(treach_ok_t).step);'
+run_case "C21: control wired test root passes T-REACH" pass "" mg1-graph-audit -Dprecompile-metal=false
+
+# C22 (#1196): control — developer CLI -Dqs-filter does not falsely trigger fixed-filter T-REACH failures.
+restore_work
+run_case "C22: control -Dqs-filter=ENV-O passes mg1-graph-audit" pass "" mg1-graph-audit -Dprecompile-metal=false -Dqs-filter=ENV-O
+
+restore_work
+echo "PASS MG-1 + T-REACH core resolved-graph suite: all cases verified (C0a-C22)"
