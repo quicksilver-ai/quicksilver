@@ -2358,10 +2358,10 @@ test "nax_bf16 dispatch: C-plugin compile with unreported static TG memory fails
         fn cmdCommitAsync(_: *anyopaque) qs.Error!void {
             return qs.Error.UnsupportedOperation;
         }
-        fn cmdWait(_: *anyopaque) qs.Error!qs.GpuTiming {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.GpuTiming {
             return qs.Error.UnsupportedOperation;
         }
-        fn cmdCommitAndWait(_: *anyopaque) qs.Error!qs.GpuTiming {
+        fn cmdCommitAndWait(_: *anyopaque, _: u64) qs.Error!qs.GpuTiming {
             return qs.Error.UnsupportedOperation;
         }
         fn cmdRelease(_: *anyopaque) void {}

@@ -50,7 +50,7 @@ const MockHooks = struct {
         return @ptrCast(&fake_enc);
     }
     fn cmdCommitAsync(_: *anyopaque) qs.Error!void {}
-    fn cmdWait(_: *anyopaque) qs.Error!qs.GpuTiming {
+    fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.GpuTiming {
         return .{};
     }
     fn encSetPso(_: *anyopaque, _: *anyopaque) void {

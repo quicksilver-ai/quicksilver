@@ -1155,6 +1155,8 @@ const ActiveStream = struct {
 
         var cb = try ext.CommandBuffer.beginTimelineWithHoldContext(self.queue, self.unretained_cb, self.hold_ctx);
         errdefer cb.release();
+        // An MLX operation's wait blocks at once, as stock MLX's does. Native sessions keep the bounded spin.
+        cb.wait_spin_ns = 0;
 
         const use_concurrent = true;
         const enc = try cb.beginComputeConcurrent();
