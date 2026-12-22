@@ -38,8 +38,6 @@ mlx_cuda_is_available	cu::is_available,src/stream.cpp
 mlx_cummax	cummax
 mlx_cummin	cummin
 mlx_cummin_axis	cummin
-mlx_cumprod	cumprod
-mlx_cumprod_axis	cumprod
 mlx_cumsum	cumsum
 mlx_degrees	degrees
 mlx_device_info_get_keys	src/stream.cpp
@@ -123,8 +121,6 @@ mlx_log10	log10
 mlx_logcumsumexp	logcumsumexp
 mlx_logcumsumexp_axis	logcumsumexp
 mlx_logical_xor	logical_xor
-mlx_logsumexp	logsumexp
-mlx_logsumexp_axes	logsumexp
 mlx_map_string_to_array_iterator_free	src/io.cpp
 mlx_map_string_to_array_iterator_new	src/io.cpp
 mlx_map_string_to_array_iterator_next	src/io.cpp

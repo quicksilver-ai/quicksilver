@@ -168,8 +168,8 @@ mlx_cummax	defer	int (mlx_array *, const mlx_array, bool, bool, const mlx_stream
 mlx_cummax_axis	retain-native	int (mlx_array *, const mlx_array, int, bool, bool, const mlx_stream)	native	fn(*mlx_array, mlx_array, c_int, bool, bool, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_cummin	defer	int (mlx_array *, const mlx_array, bool, bool, const mlx_stream)	missing	-	-	-	none	none
 mlx_cummin_axis	defer	int (mlx_array *, const mlx_array, int, bool, bool, const mlx_stream)	missing	-	-	-	none	none
-mlx_cumprod	defer	int (mlx_array *, const mlx_array, bool, bool, mlx_optional_dtype, const mlx_stream)	missing	-	-	-	none	none
-mlx_cumprod_axis	defer	int (mlx_array *, const mlx_array, int, bool, bool, mlx_optional_dtype, const mlx_stream)	missing	-	-	-	none	none
+mlx_cumprod	retain-native	int (mlx_array *, const mlx_array, bool, bool, mlx_optional_dtype, const mlx_stream)	native	fn(*mlx_array, mlx_array, bool, bool, mlx_optional_dtype, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
+mlx_cumprod_axis	retain-native	int (mlx_array *, const mlx_array, int, bool, bool, mlx_optional_dtype, const mlx_stream)	native	fn(*mlx_array, mlx_array, c_int, bool, bool, mlx_optional_dtype, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_cumsum	defer	int (mlx_array *, const mlx_array, bool, bool, mlx_optional_dtype, const mlx_stream)	missing	-	-	-	none	none
 mlx_cumsum_axis	protect-qwen	int (mlx_array *, const mlx_array, int, bool, bool, mlx_optional_dtype, const mlx_stream)	native	fn(*mlx_array, mlx_array, c_int, bool, bool, mlx_optional_dtype, mlx_stream) callconv(.c) c_int	src/dflash2.zig	scripts/abi/parity.c:main	device	none
 mlx_custom_function	mlx-non-llm	int (mlx_closure *, const mlx_closure, const mlx_closure_custom, const mlx_closure_custom_jvp, const mlx_closure_custom_vmap)	missing	-	-	-	none	none
@@ -401,8 +401,8 @@ mlx_logical_and	protect-qwen	int (mlx_array *, const mlx_array, const mlx_array,
 mlx_logical_not	retain-native	int (mlx_array *, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_logical_or	protect-qwen	int (mlx_array *, const mlx_array, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	src/dflash2.zig	scripts/abi/parity.c:main	device	none
 mlx_logical_xor	defer	int (mlx_array *, const mlx_array, const mlx_array, const mlx_stream)	missing	-	-	-	none	none
-mlx_logsumexp	defer	int (mlx_array *, const mlx_array, bool, const mlx_stream)	missing	-	-	-	none	none
-mlx_logsumexp_axes	defer	int (mlx_array *, const mlx_array, const int *, size_t, bool, const mlx_stream)	missing	-	-	-	none	none
+mlx_logsumexp	retain-native	int (mlx_array *, const mlx_array, bool, const mlx_stream)	native	fn(*mlx_array, mlx_array, bool, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
+mlx_logsumexp_axes	retain-native	int (mlx_array *, const mlx_array, const int *, size_t, bool, const mlx_stream)	native	fn(*mlx_array, mlx_array, ?[*]const c_int, usize, bool, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_logsumexp_axis	protect-qwen	int (mlx_array *, const mlx_array, int, bool, const mlx_stream)	native	fn(*mlx_array, mlx_array, c_int, bool, mlx_stream) callconv(.c) c_int	src/dflash2.zig,src/mtp.zig	scripts/abi/parity.c:main	device	none
 mlx_map_string_to_array_free	retain-native	int (mlx_map_string_to_array)	native	fn(mlx_map_string_to_array) callconv(.c) c_int	-	scripts/abi/parity.c:scalar_and_container_checks,scripts/mlx-abi-smoke.c:scalar_and_container_checks	device	none
 mlx_map_string_to_array_get	retain-native	int (mlx_array *, const mlx_map_string_to_array, const char *)	native	fn(*mlx_array, mlx_map_string_to_array, [*:0]const u8) callconv(.c) c_int	-	scripts/abi/parity.c:scalar_and_container_checks,scripts/mlx-abi-smoke.c:scalar_and_container_checks	export-only	none
