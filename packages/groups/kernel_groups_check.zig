@@ -1617,6 +1617,17 @@ fn isStandaloneUnitFile(name: []const u8) bool {
         isAssemblyExt(name);
 }
 
+const AdmittedAssemblyChip = enum {
+    gfx1151,
+    gfx1201,
+};
+
+fn parseAdmittedAssemblyChip(chip: []const u8) ?AdmittedAssemblyChip {
+    if (std.mem.eql(u8, chip, "gfx1151")) return .gfx1151;
+    if (std.mem.eql(u8, chip, "gfx1201")) return .gfx1201;
+    return null;
+}
+
 fn isValidAssemblyUnitRelPath(rel: []const u8) bool {
     if (!std.mem.startsWith(u8, rel, "kernels/") or !std.mem.endsWith(u8, rel, ".s")) return false;
     const after_kernels = rel["kernels/".len..];
@@ -1629,8 +1640,15 @@ fn isValidAssemblyUnitRelPath(rel: []const u8) bool {
         const ok = std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-' or ch == '.';
         if (!ok) return false;
     }
-    // Only `gfx1151` is admitted until additional chips land with fixtures and ISA-specific decodes.
-    return std.mem.eql(u8, chip, "gfx1151");
+    // Admitted chips backed by claim-table specs and recorded LLVM 19.1.1 fixtures in `hsaco_claims.zig`.
+    return parseAdmittedAssemblyChip(chip) != null;
+}
+
+fn assemblyUnitChip(rel: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, rel, "kernels/")) return null;
+    const after = rel["kernels/".len..];
+    const slash = std.mem.indexOfScalar(u8, after, '/') orelse return null;
+    return after[0..slash];
 }
 
 const DiskComposable = struct {
@@ -2119,21 +2137,50 @@ pub fn checkTree(
                         if (!isValidAssemblyUnitRelPath(row.rel_path)) {
                             logFail(
                                 q,
-                                "[kernel-groups-check] R2 FAIL packages/groups/{s}/backends.tsv: assembly unit '{s}' must live at kernels/gfx1151/<name>.s\n",
+                                "[kernel-groups-check] R2 FAIL packages/groups/{s}/backends.tsv: assembly unit '{s}' must live at kernels/<admitted-chip>/<name>.s\n",
                                 .{ ent.name, row.rel_path },
                             );
                             recordErr(&first_err, error.InvalidAssemblyUnitPath);
                             continue;
                         }
-                        // `gfx1151` assembly maps strictly to `hip` (never metal/cuda; `rdna4_hsa` rejects gfx1151).
-                        if (!row.backends.hip or row.backends.metal or row.backends.cuda or row.backends.rdna4_hsa) {
+                        const asm_chip_str = assemblyUnitChip(row.rel_path) orelse {
+                            recordErr(&first_err, error.InvalidAssemblyUnitPath);
+                            continue;
+                        };
+                        const asm_chip = parseAdmittedAssemblyChip(asm_chip_str) orelse {
                             logFail(
                                 q,
-                                "[kernel-groups-check] R2 FAIL packages/groups/{s}/backends.tsv: gfx1151 assembly unit '{s}' must declare backend 'hip' only\n",
-                                .{ ent.name, row.rel_path },
+                                "[kernel-groups-check] R2 FAIL packages/groups/{s}/backends.tsv: unadmitted assembly chip '{s}' in '{s}'\n",
+                                .{ ent.name, asm_chip_str, row.rel_path },
                             );
-                            recordErr(&first_err, error.InvalidAssemblyBackend);
+                            recordErr(&first_err, error.InvalidAssemblyUnitPath);
                             continue;
+                        };
+                        switch (asm_chip) {
+                            .gfx1151 => {
+                                // `gfx1151` assembly maps strictly to `hip` (never metal/cuda; `rdna4_hsa` rejects gfx1151).
+                                if (!row.backends.hip or row.backends.metal or row.backends.cuda or row.backends.rdna4_hsa) {
+                                    logFail(
+                                        q,
+                                        "[kernel-groups-check] R2 FAIL packages/groups/{s}/backends.tsv: gfx1151 assembly unit '{s}' must declare backend 'hip' only\n",
+                                        .{ ent.name, row.rel_path },
+                                    );
+                                    recordErr(&first_err, error.InvalidAssemblyBackend);
+                                    continue;
+                                }
+                            },
+                            .gfx1201 => {
+                                // `gfx1201` (RDNA 4) assembly maps strictly to `rdna4_hsa`.
+                                if (!row.backends.rdna4_hsa or row.backends.metal or row.backends.cuda or row.backends.hip) {
+                                    logFail(
+                                        q,
+                                        "[kernel-groups-check] R2 FAIL packages/groups/{s}/backends.tsv: gfx1201 assembly unit '{s}' must declare backend 'rdna4_hsa' only\n",
+                                        .{ ent.name, row.rel_path },
+                                    );
+                                    recordErr(&first_err, error.InvalidAssemblyBackend);
+                                    continue;
+                                }
+                            },
                         }
                     }
                     try pkg.standalone_units.append(a, .{
@@ -3041,7 +3088,7 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/gfx1201/unadmitted.s", "// gfx1201\n");
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/gfx1250/unadmitted.s", "// gfx1250\n");
         try std.testing.expectError(
             error.InvalidAssemblyUnitPath,
             runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
@@ -3088,6 +3135,42 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
             "kernels/gfx1151/qsa_samp_topk.s\trdna4_hsa,hip\tprecise\n",
         }) |bad_btsv| {
             try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/rdna_sampling/backends.tsv", bad_btsv);
+            try std.testing.expectError(
+                error.InvalidAssemblyBackend,
+                runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+            );
+        }
+    }
+
+    // 7. `gfx1201` (RDNA 4) `.s` assembly file must declare `rdna4_hsa` only; `hip`, `rdna4_hsa,hip`,
+    //    `metal`, and `cuda` fail closed with `InvalidAssemblyBackend`.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/rdna_attn/quickpack.yaml",
+            \\package:
+            \\  name: quickgroup-rdna-attn
+            \\endpoints:
+            \\  - rdna4
+            \\
+        );
+        try writeTmpFile(
+            a,
+            tmp.dir.handle,
+            "repo/packages/groups/rdna_attn/backends.tsv",
+            "kernels/gfx1201/qsa_topk.s\trdna4_hsa\tprecise\n",
+        );
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/rdna_attn/kernels/gfx1201/qsa_topk.s", "// asm\n");
+        try runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST);
+
+        for ([_][]const u8{
+            "kernels/gfx1201/qsa_topk.s\thip\tprecise\n",
+            "kernels/gfx1201/qsa_topk.s\trdna4_hsa,hip\tprecise\n",
+            "kernels/gfx1201/qsa_topk.s\tmetal\tprecise\n",
+            "kernels/gfx1201/qsa_topk.s\tcuda\tprecise\n",
+        }) |bad_btsv| {
+            try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/rdna_attn/backends.tsv", bad_btsv);
             try std.testing.expectError(
                 error.InvalidAssemblyBackend,
                 runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
@@ -3512,7 +3595,10 @@ test "kernel-groups-check: R5 rejects direct hardware sin/cos/exp2 in Quicksilve
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/qs_llm_core.qk.hpp", bad_src);
+        try writeTmpFile(
+            a,
+            tmp.dir.handle,
+            "repo/packages/groups/llm/kernels/qs_llm_core.qk.hpp", bad_src);
         try std.testing.expectError(
             error.ForbiddenHardwareTrigCall,
             runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),

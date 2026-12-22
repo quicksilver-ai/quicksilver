@@ -300,6 +300,10 @@ pub const ChipSpec = struct {
     mem_ordered: u1,
     /// Pinned `compute_pgm_rsrc1.FWD_PROGRESS` [31].
     fwd_progress: u1,
+    /// Whether `compute_pgm_rsrc1` carries GFX11-style `IEEE_MODE` [23] and `DX10_CLAMP` [21]
+    /// bits (true on GFX11 / `gfx1151`; false on GFX12 / `gfx1201`, where LLVM 19.1.1 reserves
+    /// both bits to 0 and rejects `.amdhsa_ieee_mode` / `.amdhsa_dx10_clamp`).
+    has_rsrc1_ieee_dx10: bool,
     vgpr_granule_w32: u32,
     vgpr_granule_w64: u32,
 };
@@ -315,12 +319,30 @@ pub const GFX1151_SPEC: ChipSpec = .{
     .wgp_mode = 1,
     .mem_ordered = 1,
     .fwd_progress = 0,
+    .has_rsrc1_ieee_dx10 = true,
+    .vgpr_granule_w32 = 8,
+    .vgpr_granule_w64 = 4,
+};
+
+pub const GFX1201_SPEC: ChipSpec = .{
+    .name = "gfx1201",
+    .mach_name = "EF_AMDGPU_MACH_AMDGCN_GFX1201",
+    .mach_value = 0x4e,
+    .xnack_v4 = 0,
+    .sramecc_v4 = 0,
+    .generic_version = 0,
+    .inst_pref_size = 0,
+    .wgp_mode = 1,
+    .mem_ordered = 1,
+    .fwd_progress = 0,
+    .has_rsrc1_ieee_dx10 = false,
     .vgpr_granule_w32 = 8,
     .vgpr_granule_w64 = 4,
 };
 
 pub fn lookupChipSpec(chip: []const u8) HsacoError!ChipSpec {
     if (std.mem.eql(u8, chip, "gfx1151")) return GFX1151_SPEC;
+    if (std.mem.eql(u8, chip, "gfx1201")) return GFX1201_SPEC;
     return HsacoError.UnknownChip;
 }
 
@@ -786,6 +808,9 @@ pub fn evalKdClaims(
     if (exp.require_precise and !exp.fp_mode.isPreciseCompatible()) {
         return HsacoError.NonPreciseFpMode;
     }
+    if (!exp.chip.has_rsrc1_ieee_dx10 and (exp.fp_mode.ieee_mode or exp.fp_mode.dx10_clamp)) {
+        return HsacoError.FpModeMismatch;
+    }
     if (exp.kernarg_bytes > 0 and !exp.sgpr_inputs.kernarg_ptr) {
         return HsacoError.KernargAbiMismatch;
     }
@@ -886,8 +911,8 @@ pub fn validateCppCodegenKd(
             .round_mode_16_64 = 0,
             .denorm_mode_32 = 3,
             .denorm_mode_16_64 = 3,
-            .ieee_mode = true,
-            .dx10_clamp = true,
+            .ieee_mode = chip.has_rsrc1_ieee_dx10,
+            .dx10_clamp = chip.has_rsrc1_ieee_dx10,
         },
         .sgpr_inputs = sgpr_inputs,
         .vgpr_inputs = vgpr_inputs,

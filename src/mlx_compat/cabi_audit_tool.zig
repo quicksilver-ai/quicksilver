@@ -20,7 +20,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const cabi_error = @import("cabi_error");
 const c_abi = @import("c_abi");
-const qs = @import("quicksilver");
 const ext_h_c = @import("quicksilver_ext_c");
 
 /// Comptime ABI signature check between a `translate-c` type from `include/quicksilver_ext.h`
@@ -150,9 +149,9 @@ comptime {
         checkSig("qs_ext_last_error", ext_h_c.qs_ext_last_error, c_abi.qs_ext_last_error),
         checkSig("qs_ext_set_math_order", ext_h_c.qs_ext_set_math_order, c_abi.qs_ext_set_math_order),
         checkSig("qs_ext_get_math_order", ext_h_c.qs_ext_get_math_order, c_abi.qs_ext_get_math_order),
-        checkSig("qs_mlx_prewarm_pool", ext_h_c.qs_mlx_prewarm_pool, qs.mlx.qs_mlx_prewarm_pool),
-        checkSig("qs_mlx_commit_residency", ext_h_c.qs_mlx_commit_residency, qs.mlx.qs_mlx_commit_residency),
-        checkSig("qs_mlx_set_stream_cb_dispatches", ext_h_c.qs_mlx_set_stream_cb_dispatches, qs.mlx.qs_mlx_set_stream_cb_dispatches),
+        checkSig("qs_mlx_prewarm_pool", ext_h_c.qs_mlx_prewarm_pool, c_abi.qs_mlx_prewarm_pool),
+        checkSig("qs_mlx_commit_residency", ext_h_c.qs_mlx_commit_residency, c_abi.qs_mlx_commit_residency),
+        checkSig("qs_mlx_set_stream_cb_dispatches", ext_h_c.qs_mlx_set_stream_cb_dispatches, c_abi.qs_mlx_set_stream_cb_dispatches),
         checkSig("qs_mlx_fast_metal_kernel_set_write_mask", ext_h_c.qs_mlx_fast_metal_kernel_set_write_mask, c_abi.qs_mlx_fast_metal_kernel_set_write_mask),
         checkSig("qs_ext_arena_create", ext_h_c.qs_ext_arena_create, c_abi.qs_ext_arena_create),
         checkSig("qs_ext_arena_destroy", ext_h_c.qs_ext_arena_destroy, c_abi.qs_ext_arena_destroy),
@@ -224,9 +223,13 @@ pub fn main(init: std.process.Init) !void {
     const allow_mlx_abi = args.len == 8;
 
     // 1. Audit `src/mlx_compat/c_abi.zig` exports and infallible allowlist.
-    // Note: `forbid_at_export` is false solely because `c_abi.zig` conditionally `@export`s the
-    // optional `-Dexport-mlx-abi=true` drop-in `mlx_*` table; step 4 enforces exact symbol parity
-    // on the compiled default `libquicksilver` artifact.
+    // Audit contract for the optional `-Dexport-mlx-abi=true` `mlx_*` table (#396):
+    // `forbid_at_export` is false solely so `c_abi.zig` can conditionally `@export` the drop-in
+    // `mlx_*` table (which preserves upstream `mlx-c` error-handler semantics rather than
+    // `qs_ext_last_error()`). Every `qs_*` export (including all `qs_mlx_*` helpers) is a
+    // `pub export fn` audited here against `exported_symbols` and `infallible_symbols`, and
+    // step 4 enforces exact symbol-table parity on both default and `--mlx-abi` artifacts
+    // with zero extra allowlisted symbols.
     const c_abi_src = try readFileZ(gpa, io, c_abi_path);
     defer gpa.free(c_abi_src);
     const report = cabi_error.auditExports(gpa, c_abi_src, .{
@@ -317,11 +320,12 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(1);
         },
     }
-    // Ruled temporary allowlist (#396, Part of #296): `c_abi.mlx_helper_symbols` covers the three
-    // `qs_mlx_*` exports defined in `src/mlx_compat/mlx.zig` until the mlx.zig lane adopts `cabi_error`.
-    // When `--mlx-abi` is passed, audit the `-Dexport-mlx-abi=true` artifact: every defined global
-    // symbol (text OR data) must be an expected `qs_*` export or an `mlx_*` export, so linker
-    // artifacts such as `___dso_handle` / `__mh_dylib_header` or stray exports fail closed (#863).
+    // Every `qs_*` export (including `qs_mlx_*`) now lives in `c_abi.exported_symbols` with zero
+    // `allowed_extra_symbols` (#396). When `--mlx-abi` is passed, audit the `-Dexport-mlx-abi=true`
+    // artifact: every defined global symbol (text OR data) must be an expected `qs_*` export in
+    // `c_abi.exported_symbols` or a drop-in `mlx_*` export (which keeps upstream `mlx-c`
+    // error-handler parity rather than `cabi_error`), so linker artifacts such as `___dso_handle` /
+    // `__mh_dylib_header` or stray exports fail closed (#863).
     var offending: []const u8 = "";
     const mlx_prefixes = [_][]const u8{"mlx_"};
     const required_mlx_sentinels = [_][]const u8{ "mlx_empty", "mlx_slice_update_inplace", "mlx_add" };
@@ -336,7 +340,6 @@ pub fn main(init: std.process.Init) !void {
     _ = cabi_error.auditNmPortableOutput(gpa, nm_res.stdout, .{
         .strip_leading_underscore = (builtin.os.tag == .macos),
         .expected_exports = expected_syms,
-        .allowed_extra_symbols = &c_abi.mlx_helper_symbols,
         .allowed_prefixes = if (allow_mlx_abi) &mlx_prefixes else &.{},
         .out_offending_symbol = &offending,
     }) catch |err| {

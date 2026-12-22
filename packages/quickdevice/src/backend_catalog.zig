@@ -57,7 +57,8 @@ pub const Entry = struct {
     manifest_rel: []const u8,
     /// Build step description in root `build.zig`.
     desc: []const u8,
-    /// Whether `qpk add backend:<shorthand>` is enabled in this release.
+    /// Whether `backend:<shorthand>` is enabled in this release (checked by both `qpk add`
+    /// and `quickpack.yaml` manifest parsing in `packages/quickpack/src/manifest.zig`).
     qpk_shorthand_supported: bool,
     /// Known `(os, arch)` target platforms for this backend.
     platforms: []const Platform,

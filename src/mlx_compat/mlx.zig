@@ -4423,10 +4423,58 @@ pub fn topUpPoolSpecs(specs: []const root.pool.WarmSpec, budget_bytes: usize) ro
     return rt.pool.topUpSpecs(specs, budget_bytes);
 }
 
-/// C-ABI entrypoint to prewarm `quicksilver.mlx`'s `SlabPool` up to `budget_bytes`.
-/// Initializes the runtime lazily if needed; returns total bytes warmed (or `0` on error).
-pub export fn qs_mlx_prewarm_pool(budget_bytes: usize) callconv(.c) usize {
-    return prewarmPool(budget_bytes);
+/// Inner implementation for the `qs_mlx_prewarm_pool` C-ABI export in `src/mlx_compat/c_abi.zig`.
+/// Initializes the runtime lazily if needed; returns total bytes warmed (`0` when
+/// `budget_bytes == 0`), or an `ext.Error` with a specific `ext.Err` diagnostic explaining
+/// why zero bytes were warmed.
+pub fn qs_mlx_prewarm_pool(budget_bytes: usize) ext.Error!usize {
+    if (budget_bytes == 0) return 0;
+    const rt = getRuntime() catch |err| {
+        if (err == ext.Error.InvalidEnvValue) {
+            const diag = root.lastEnvError();
+            if (diag.len > 0) {
+                ext.Err.setFmtIfEmpty("qs_mlx_prewarm_pool: {s}", .{diag});
+                return err;
+            }
+        }
+        ext.Err.setFmtIfEmpty("qs_mlx_prewarm_pool: runtime init failed ({s})", .{@errorName(err)});
+        return err;
+    };
+    const warmed = rt.pool.warmBufferPool(budget_bytes);
+    if (warmed > 0) return warmed;
+    const cache_limit = rt.pool.cacheLimit();
+    const pooled = rt.pool.pooledBytes();
+    const min_slab_bytes = root.pool.MIN_DEFAULT_WARM_BYTES;
+    if (cache_limit == 0) {
+        ext.Err.set("qs_mlx_prewarm_pool: cache limit is 0 (pool warming disabled)");
+        return ext.Error.MemoryBudgetExceeded;
+    }
+    if (pooled >= cache_limit) {
+        ext.Err.setFmt(
+            "qs_mlx_prewarm_pool: pool already at cache limit ({d}/{d} bytes)",
+            .{ pooled, cache_limit },
+        );
+        return ext.Error.MemoryBudgetExceeded;
+    }
+    if (budget_bytes < min_slab_bytes) {
+        ext.Err.setFmt(
+            "qs_mlx_prewarm_pool: budget_bytes ({d}) is below minimum warm slab ({d} bytes)",
+            .{ budget_bytes, min_slab_bytes },
+        );
+        return ext.Error.InvalidShape;
+    }
+    if (cache_limit - pooled < min_slab_bytes) {
+        ext.Err.setFmt(
+            "qs_mlx_prewarm_pool: remaining cache headroom ({d} bytes) is below minimum warm slab ({d} bytes)",
+            .{ cache_limit - pooled, min_slab_bytes },
+        );
+        return ext.Error.MemoryBudgetExceeded;
+    }
+    ext.Err.setFmt(
+        "qs_mlx_prewarm_pool: failed to allocate warm slabs for budget {d} bytes",
+        .{budget_bytes},
+    );
+    return ext.Error.BufferAllocFailed;
 }
 
 /// Eagerly register an array's underlying `.managed_payload` GPU buffer into Metal's
@@ -4448,8 +4496,8 @@ pub fn commitResidency() void {
     }
 }
 
-/// C-ABI entrypoint to commit pending Metal residency updates on the active runtime queue.
-pub export fn qs_mlx_commit_residency() callconv(.c) void {
+/// Inner implementation for the `qs_mlx_commit_residency` C-ABI export in `src/mlx_compat/c_abi.zig`.
+pub fn qs_mlx_commit_residency() void {
     commitResidency();
 }
 
@@ -4469,8 +4517,11 @@ pub fn setStreamCbDispatches(max_dispatches: u32) u32 {
     return prev;
 }
 
-/// C-ABI entrypoint to tune primary GPU stream eager CB dispatch coalescing.
-pub export fn qs_mlx_set_stream_cb_dispatches(max_dispatches: u32) callconv(.c) u32 {
+/// Inner implementation for the `qs_mlx_set_stream_cb_dispatches` C-ABI export in
+/// `src/mlx_compat/c_abi.zig`. Returns `ext.Error.BackendUnavailable` when called before
+/// runtime init so the C-ABI wrapper returns default `48` with a diagnostic.
+pub fn qs_mlx_set_stream_cb_dispatches(max_dispatches: u32) ext.Error!u32 {
+    if (g_rt == null) return ext.Error.BackendUnavailable;
     return setStreamCbDispatches(max_dispatches);
 }
 

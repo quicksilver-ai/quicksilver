@@ -115,7 +115,7 @@ fn implBackendName(kind_u: u8) AbiError![*:0]const u8 {
         Err.setFmt("qs_backend_name: invalid backend kind {d}", .{kind_u});
         return error.InvalidArg;
     };
-    return qs.BackendRegistry.cBackendName(@intFromEnum(kind)) orelse {
+    return qs.BackendRegistry.cBackendName(@backingInt(kind)) orelse {
         Err.setFmt("qs_backend_name: backend {d} is not dynamically loaded", .{kind_u});
         return error.Failed;
     };
@@ -151,7 +151,7 @@ fn implGetMathOrder() AbiError!c_int {
         if (msg.len > 0) Err.set(msg) else Err.set("qs_ext_get_math_order: InvalidEnvValue");
         return error.Failed;
     };
-    return @intCast(@intFromEnum(mo));
+    return @intCast(@backingInt(mo));
 }
 
 fn implArenaCreate(capacity_bytes: usize) AbiError!*anyopaque {
@@ -315,6 +315,27 @@ fn implOpCount(out_count: ?*usize) AbiError!c_int {
     return 0;
 }
 
+fn implPrewarmPool(budget_bytes: usize) AbiError!usize {
+    return mlx.qs_mlx_prewarm_pool(budget_bytes) catch |err| {
+        Err.setFmtIfEmpty("qs_mlx_prewarm_pool: {s}", .{@errorName(err)});
+        return error.Failed;
+    };
+}
+
+fn implCommitResidency() void {
+    mlx.qs_mlx_commit_residency();
+}
+
+fn implSetStreamCbDispatches(max_dispatches: u32) AbiError!u32 {
+    return mlx.qs_mlx_set_stream_cb_dispatches(max_dispatches) catch |err| {
+        Err.setFmtIfEmpty(
+            "qs_mlx_set_stream_cb_dispatches: runtime not initialized (default {d} returned without persisting; {s})",
+            .{ qs.FlushPolicy.defaults.decode_dispatches, @errorName(err) },
+        );
+        return error.Failed;
+    };
+}
+
 fn implSetFastMetalKernelWriteMask(kernel_ctx: ?*anyopaque, write_in_mask: u32) AbiError!c_int {
     if (kernel_ctx == null) {
         Err.set("qs_mlx_fast_metal_kernel_set_write_mask: null kernel_ctx");
@@ -437,6 +458,24 @@ pub export fn qs_ext_op_count(out_count: ?*usize) callconv(.c) c_int {
     return Err.callStatus("qs_ext_op_count", mapStatus, implOpCount, .{out_count});
 }
 
+pub export fn qs_mlx_prewarm_pool(budget_bytes: usize) callconv(.c) usize {
+    return Err.callOrDefault(usize, "qs_mlx_prewarm_pool", 0, implPrewarmPool, .{budget_bytes});
+}
+
+pub export fn qs_mlx_commit_residency() callconv(.c) void {
+    Err.callValue(void, implCommitResidency, .{});
+}
+
+pub export fn qs_mlx_set_stream_cb_dispatches(max_dispatches: u32) callconv(.c) u32 {
+    return Err.callOrDefault(
+        u32,
+        "qs_mlx_set_stream_cb_dispatches",
+        qs.FlushPolicy.defaults.decode_dispatches,
+        implSetStreamCbDispatches,
+        .{max_dispatches},
+    );
+}
+
 pub export fn qs_mlx_fast_metal_kernel_set_write_mask(kernel_ctx: ?*anyopaque, write_in_mask: u32) callconv(.c) c_int {
     return Err.callStatus(
         "qs_mlx_fast_metal_kernel_set_write_mask",
@@ -460,6 +499,9 @@ pub const exported_symbols = [_][]const u8{
     "qs_ext_last_error",
     "qs_ext_set_math_order",
     "qs_ext_get_math_order",
+    "qs_mlx_prewarm_pool",
+    "qs_mlx_commit_residency",
+    "qs_mlx_set_stream_cb_dispatches",
     "qs_ext_arena_create",
     "qs_ext_arena_destroy",
     "qs_ext_arena_reset",
@@ -479,7 +521,7 @@ pub const exported_symbols = [_][]const u8{
 
 /// Exhaustive list of `qs_*` prototypes declared in `include/quicksilver_ext.h`
 /// (all `qs_ext_*` exports plus the 4 `qs_mlx_*` helpers). Verified 1-to-1 both ways
-/// against `exported_symbols ∪ mlx_helper_symbols` below and by `ext-cabi-audit`.
+/// against `exported_symbols` below and by `ext-cabi-audit`.
 pub const ext_header_symbols = [_][]const u8{
     "qs_ext_init_backend",
     "qs_ext_shutdown",
@@ -517,30 +559,24 @@ comptime {
         }
     }.has;
 
-    // Every `ext_header_symbols` entry must belong to `exported_symbols ∪ mlx_helper_symbols`,
-    // with no duplicates.
+    // Every `ext_header_symbols` entry must belong to `exported_symbols`, with no duplicates.
     for (ext_header_symbols, 0..) |sym, i| {
         for (ext_header_symbols[0..i]) |prev| {
             if (std.mem.eql(u8, prev, sym)) {
                 @compileError("duplicate entry in ext_header_symbols: " ++ sym);
             }
         }
-        if (!contains(&exported_symbols, sym) and !contains(&mlx_helper_symbols, sym)) {
-            @compileError("ext_header_symbols entry not in exported_symbols U mlx_helper_symbols: " ++ sym);
+        if (!contains(&exported_symbols, sym)) {
+            @compileError("ext_header_symbols entry not in exported_symbols: " ++ sym);
         }
     }
-    // Every `qs_ext_*` / `qs_mlx_*` symbol in `exported_symbols ∪ mlx_helper_symbols` must be
-    // declared in `ext_header_symbols`.
+    // Every `qs_ext_*` / `qs_mlx_*` symbol in `exported_symbols` must be declared in
+    // `ext_header_symbols`.
     for (exported_symbols) |sym| {
         if (std.mem.startsWith(u8, sym, "qs_ext_") or std.mem.startsWith(u8, sym, "qs_mlx_")) {
             if (!contains(&ext_header_symbols, sym)) {
                 @compileError("exported symbol missing from ext_header_symbols: " ++ sym);
             }
-        }
-    }
-    for (mlx_helper_symbols) |sym| {
-        if (!contains(&ext_header_symbols, sym)) {
-            @compileError("mlx_helper_symbols entry missing from ext_header_symbols: " ++ sym);
         }
     }
 }
@@ -557,25 +593,27 @@ pub const backend_header_symbols = [_][]const u8{
 pub const infallible_symbols = [_][]const u8{
     "qs_abi_version",
     "qs_version_string",
+    "qs_mlx_commit_residency",
     "qs_ext_arena_destroy",
     "qs_ext_graph_destroy",
 };
 
-/// Ruled temporary allowlist (tracked in #396, Part of #296): additional MLX pool/stream helpers
-/// currently exported directly from `src/mlx_compat/mlx.zig`.
-pub const mlx_helper_symbols = [_][]const u8{
-    "qs_mlx_prewarm_pool",
-    "qs_mlx_commit_residency",
-    "qs_mlx_set_stream_cb_dispatches",
-};
-
 // ── Optional Drop-In `mlx-c` C ABI Exports (`-Dexport-mlx-abi=true`) ─────────
-
+//
+// Audit and MLX-parity contract (#396):
+// - Every `mlx_*` symbol exported when `-Dexport-mlx-abi=true` preserves upstream `mlx-c`
+//   ABI signatures and error-reporting semantics (`mlx_set_error_handler` + integer/NULL
+//   returns); it intentionally does NOT route through `cabi_error.Slot` / `qs_ext_last_error()`.
+// - `ext-cabi-audit` permits `@export` in `c_abi.zig` (`forbid_at_export = false`) solely for
+//   this conditional `build_opts.export_mlx_abi` block while auditing all `pub export fn`
+//   definitions strictly against `exported_symbols` and `infallible_symbols`.
+// - On the compiled shared library (`nm` step 4):
+//   * Default build (`-Dexport-mlx-abi=false`): defined globals must match `exported_symbols`
+//     exactly (`allowed_extra_symbols = &.{}`, `allowed_prefixes = &.{}`).
+//   * Drop-in build (`-Dexport-mlx-abi=true`, `--mlx-abi`): defined globals (text and data)
+//     must belong to `exported_symbols` or carry prefix `mlx_` (with required sentinels
+//     `mlx_empty`, `mlx_slice_update_inplace`, `mlx_add`); zero extra symbols are allowlisted.
 comptime {
-    // Always retain public `qs_mlx_*` C-ABI helpers (`pub export fn` in `quicksilver.mlx`) in `libquicksilver`.
-    _ = &mlx.qs_mlx_prewarm_pool;
-    _ = &mlx.qs_mlx_commit_residency;
-    _ = &mlx.qs_mlx_set_stream_cb_dispatches;
     if (build_opts.export_mlx_abi) {
         @setEvalBranchQuota(50000);
         for (@import("exports.zig").names) |name| {

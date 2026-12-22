@@ -262,7 +262,7 @@ jobs:
       - name: MG-1 build-graph audit (`zig build mg1-graph-audit`)
         run: zig build mg1-graph-audit -Dprecompile-metal=false
 
-      - name: MG-1 checker self-test suites (main push only)
+      - name: MG-1 checker self-test suites (main push only; macOS C4b/C9 — full suites run on every PR in mg1-selftests)
         if: github.event_name == 'push'
         run: |
           scripts/ci/run-test scripts/test-mg1-core-graph.sh
@@ -498,3 +498,47 @@ jobs:
 
       - name: Verify gate-runner receipts
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:fsopen-linux --event "${{ github.event_name }}"
+
+  mg1-selftests:
+    name: MG-1 checker self-tests (Linux)
+    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    env:
+      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-mg1-selftests.tsv
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve pinned Zig cache key (Linux-x86_64)
+        id: zig-pin
+        run: |
+          test "$(uname -s)-$(uname -m)" = "Linux-x86_64"
+          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
+          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
+          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
+          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pinned Zig download (Linux-x86_64)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
+          key: qs-linux-x86_64-zig-${{ steps.zig-pin.outputs.zig_sha }}
+
+      - name: Install pinned Zig 0.17.1
+        run: |
+          test "$(uname -s)-$(uname -m)" = "Linux-x86_64"
+          cd "$(mktemp -d "$RUNNER_TEMP/zig.XXXXXX")"
+          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" zig zig.tar.xz
+          tar -xf zig.tar.xz
+          echo "$PWD/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+          "$PWD/zig-x86_64-linux-0.17.1/zig" version
+
+      - name: Run MG-1 checker self-test suites
+        run: |
+          test "$(zig version)" = 0.17.1
+          scripts/ci/run-test scripts/test-mg1-core-graph.sh
+          scripts/ci/run-test scripts/test-mg1-resolved-graph.sh
+
+      - name: Verify gate-runner receipts
+        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:mg1-selftests --event "${{ github.event_name }}"
