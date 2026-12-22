@@ -131,6 +131,26 @@ fn expectQuantRefused(err_buf: []u8, call: anytype, args: anytype) !void {
     try std.testing.expect(msg.len > 0);
 }
 
+test "gpu: negative refuses bool and bitwise_invert refuses floats, as stock's ops.cpp does" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    var err_buf: [512]u8 = undefined;
+    const flags = [_]bool{ true, false, true };
+    const b = m.mlx_array_new_data(&flags, &[_]c_int{3}, 1, .bool_);
+    defer _ = m.mlx_array_free(b);
+    const vals = [_]f32{ 1.5, -2.0, 0.0 };
+    const f = m.mlx_array_new_data(&vals, &[_]c_int{3}, 1, .float32);
+    defer _ = m.mlx_array_free(f);
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try expectQuantRefused(&err_buf, m.mlx_negative, .{ &out, b, s });
+    try expectQuantRefused(&err_buf, m.mlx_bitwise_invert, .{ &out, f, s });
+    try expectQuantRefused(&err_buf, m.mlx_bitwise_or, .{ &out, f, f, s });
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_bitwise_invert(&out, b, s));
+    try std.testing.expectEqual(m.mlx_dtype.bool_, m.mlx_array_dtype(out));
+}
+
 test "gpu: concatenate's result dtype is stock's promote_types on every pair of stored dtypes" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
@@ -4453,4 +4473,71 @@ test "gpu: #1059 PR B mlx_pad and slice_update with a pre-materialization view a
         const dp = m.mlx_array_data_float32(donated).?;
         try std.testing.expectEqualSlices(f32, &[_]f32{ 0, 0, 10, 11, 12, 13, 0, 0 }, dp[0..8]);
     }
+}
+
+test "gpu: #1059 PR B lazy mlx_random_normal_broadcast and mlx_stop_gradient" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+
+    _ = m.mlx_clear_cache();
+    const sh = [_]c_int{ 64, 1024 }; // 256 KiB f32
+    const loc_s = m.mlx_array_new_float(0.25);
+    defer _ = m.mlx_array_free(loc_s);
+    const scale_s = m.mlx_array_new_float(0.5);
+    defer _ = m.mlx_array_free(scale_s);
+    const empty_key = m.mlx_array_new();
+    defer _ = m.mlx_array_free(empty_key);
+
+    // 1. Red-first: mlx_random_normal_broadcast with non-null loc/scale allocates 0 active bytes
+    //    and reports unavailable until read; stop_gradient view stays lazy and shares backing on eval.
+    var act_before: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_active_memory(&act_before));
+
+    _ = m.mlx_random_seed(777);
+    var lazy_nb = m.mlx_array_new();
+    defer _ = m.mlx_array_free(lazy_nb);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_normal_broadcast(&lazy_nb, &sh, 2, .float32, loc_s, scale_s, empty_key, gs));
+
+    var sg = m.mlx_array_new();
+    defer _ = m.mlx_array_free(sg);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_stop_gradient(&sg, lazy_nb, gs));
+
+    var act_after: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_active_memory(&act_after));
+    try std.testing.expectEqual(act_before, act_after);
+    try std.testing.expect(!m.arrayIsAvailable(lazy_nb));
+    try std.testing.expect(!m.arrayIsAvailable(sg));
+
+    // Overwrite global RNG seed before materializing to prove call-time key capture.
+    _ = m.mlx_random_seed(123456);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(sg));
+    try std.testing.expect(m.arrayIsAvailable(lazy_nb));
+    try std.testing.expect(m.arrayIsAvailable(sg));
+    // `mlx_stop_gradient` must share the materialized backing buffer with `lazy_nb`.
+    try std.testing.expectEqual(m.arrayTensorForTest(lazy_nb).?.mtlBuf().?, m.arrayTensorForTest(sg).?.mtlBuf().?);
+
+    // 2. Bit-exact parity against immediate eval with the same seed and broadcast 1-D loc/scale.
+    const loc_v_data = [_]f32{ -1.0, 0.5, 2.0, -0.25 };
+    const scale_v_data = [_]f32{ 0.5, 1.5, 0.25, 2.0 };
+    const loc_v = m.mlx_array_new_data(&loc_v_data, &[_]c_int{ 1, 4 }, 2, .float32);
+    defer _ = m.mlx_array_free(loc_v);
+    const scale_v = m.mlx_array_new_data(&scale_v_data, &[_]c_int{ 1, 4 }, 2, .float32);
+    defer _ = m.mlx_array_free(scale_v);
+    const sh2 = [_]c_int{ 8, 4 };
+
+    _ = m.mlx_random_seed(2026);
+    var ref_nb = m.mlx_array_new();
+    defer _ = m.mlx_array_free(ref_nb);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_normal_broadcast(&ref_nb, &sh2, 2, .bfloat16, loc_v, scale_v, empty_key, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(ref_nb));
+
+    _ = m.mlx_random_seed(2026);
+    var lazy_nb2 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(lazy_nb2);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_normal_broadcast(&lazy_nb2, &sh2, 2, .bfloat16, loc_v, scale_v, empty_key, gs));
+    try std.testing.expect(!m.arrayIsAvailable(lazy_nb2));
+    _ = m.mlx_random_seed(999999);
+    const nb_bytes = m.mlx_array_nbytes(ref_nb);
+    try std.testing.expectEqualSlices(u8, m.mlx_array_data_uint8(ref_nb).?[0..nb_bytes], m.mlx_array_data_uint8(lazy_nb2).?[0..nb_bytes]);
 }

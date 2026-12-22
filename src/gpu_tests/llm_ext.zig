@@ -57,7 +57,7 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
     const arg_ids = try case.output("arg_ids", .int32, &.{d_arg.B}, .{ .layout = LS.fromContract(ext.llm.greedy_argmax_contract, .out_ids, .metal_bf16) });
     const arg_vals = try case.output("arg_vals", .float32, &.{d_arg.B}, .{ .layout = LS.fromContract(ext.llm.greedy_argmax_contract, .out_vals, .metal_bf16) });
 
-    // 5. KvPool + ropePagedKvAppend + pagedGqaAttention:
+    // 5. Paged KV cache buffers + ropePagedKvAppendForTest + pagedGqaAttentionForTest:
     //    B=2, SQ=3, HQ=8, HKV=4, D=64, page_size=5, num_pages=7, max_pages=6, non-identity slots & block table.
     const kv_d = try case.dims(.{ .B = 2, .SQ = 3, .HQ = 8, .HKV = 4, .D = 64, .PS = 5, .NP = 7, .MP = 6 });
     const kv_B: usize = @intCast(kv_d.B);
@@ -70,25 +70,18 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
     const kv_MP: usize = @intCast(kv_d.MP);
     const kv_M: usize = kv_B * kv_SQ;
     const total_slots: usize = kv_NP * kv_PS;
+    const kv_cache_bytes: usize = total_slots * kv_HKV * kv_D * @sizeOf(u16);
 
-    var kv_pool = try ext.KvPool.init(std.testing.allocator, &ctx, .{
-        .num_layers = 1,
-        .num_pages = @intCast(kv_NP),
-        .page_size = @intCast(kv_PS),
-        .num_kv_heads = @intCast(kv_HKV),
-        .head_dim = @intCast(kv_D),
-    });
-    defer kv_pool.deinit();
-    const p0 = try kv_pool.allocPage();
-    try std.testing.expectEqual(@as(u32, 0), p0);
-    // Double-free guard check on a second page.
-    const p1 = try kv_pool.allocPage();
-    try kv_pool.freePage(p1);
-    try std.testing.expectError(qs.Error.UnsupportedOperation, kv_pool.freePage(p1));
+    var k_pool_buf = try ctx.allocBufferWithPolicy(kv_cache_bytes, .never, null);
+    defer k_pool_buf.deinit();
+    var v_pool_buf = try ctx.allocBufferWithPolicy(kv_cache_bytes, .never, null);
+    defer v_pool_buf.deinit();
 
-    // Pre-fill KV pool with deterministic non-zero sentinel values so unread pages are distinct.
-    const k_flat_t = try kv_pool.kFlatTensor(0);
-    const v_flat_t = try kv_pool.vFlatTensor(0);
+    // Pre-fill KV cache buffers with deterministic non-zero sentinel values so unread pages are distinct.
+    const k_flat_t = try k_pool_buf.asTensor(&.{ @intCast(total_slots), @intCast(kv_HKV), @intCast(kv_D) }, .bfloat16);
+    const v_flat_t = try v_pool_buf.asTensor(&.{ @intCast(total_slots), @intCast(kv_HKV), @intCast(kv_D) }, .bfloat16);
+    const k_paged_t = try k_pool_buf.asTensor(&.{ @intCast(kv_NP), @intCast(kv_PS), @intCast(kv_HKV), @intCast(kv_D) }, .bfloat16);
+    const v_paged_t = try v_pool_buf.asTensor(&.{ @intCast(kv_NP), @intCast(kv_PS), @intCast(kv_HKV), @intCast(kv_D) }, .bfloat16);
     var pool_rng = test_operands.Rng.init(0x5d9a_2105);
     for (k_flat_t.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(pool_rng.nextSeededF32());
     for (v_flat_t.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(pool_rng.nextSeededF32());
@@ -162,7 +155,7 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
     try ext.llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc, gu.tensor, act.tensor);
     try ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, moe_logits.tensor, null, moe_ids.tensor, moe_w.tensor, .{ .top_k = @intCast(d_moe.K) });
     try ext.llm.greedyArgmax(ctx.dev, &ctx.pipelines, &enc, lm_logits.tensor, arg_ids.tensor, arg_vals.tensor);
-    try ext.llm.ropePagedKvAppend(
+    try ext.llm.ropePagedKvAppendForTest(
         ctx.dev,
         &ctx.pipelines,
         &enc,
@@ -177,13 +170,13 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
         .{ .hq = @intCast(kv_HQ), .hkv = @intCast(kv_HKV), .head_dim = @intCast(kv_D), .rope_dims = @intCast(kv_D) },
     );
     enc.memoryBarrierBuffers();
-    try ext.llm.pagedGqaAttention(
+    try ext.llm.pagedGqaAttentionForTest(
         ctx.dev,
         &ctx.pipelines,
         &enc,
         q_rot.tensor,
-        try kv_pool.kTensor(0),
-        try kv_pool.vTensor(0),
+        k_paged_t,
+        v_paged_t,
         bt.tensor,
         seq_lens.tensor,
         attn_out.tensor,
@@ -793,7 +786,7 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ext.llm.ropePagedKvAppend(ctx.dev, &ctx.pipelines, &enc, qkv.tensor, qnw.tensor, knw.tensor, pos.tensor, slots.tensor, q_out.tensor, k_cache.tensor, v_cache.tensor, .{
+    try qs.ext.llm.ropePagedKvAppendForTest(ctx.dev, &ctx.pipelines, &enc, qkv.tensor, qnw.tensor, knw.tensor, pos.tensor, slots.tensor, q_out.tensor, k_cache.tensor, v_cache.tensor, .{
         .hq = @intCast(HQ),
         .hkv = @intCast(HKV),
         .head_dim = @intCast(D),
@@ -913,7 +906,7 @@ test "gpu: L1.3 ropePagedKvAppend and pagedGqaAttention parity vs llm_ref" {
     for (configs, outs) |cfg, gpu_op| {
         var cb_i = try ctx.beginCommandBuffer(true);
         var enc_i = try cb_i.beginCompute();
-        try qs.ext.llm.pagedGqaAttention(ctx.dev, &ctx.pipelines, &enc_i, q.tensor, kc.tensor, vc.tensor, bt.tensor, sl.tensor, gpu_op.tensor, cfg);
+        try qs.ext.llm.pagedGqaAttentionForTest(ctx.dev, &ctx.pipelines, &enc_i, q.tensor, kc.tensor, vc.tensor, bt.tensor, sl.tensor, gpu_op.tensor, cfg);
         enc_i.end();
         _ = try cb_i.commitAndWait();
 
@@ -1765,7 +1758,7 @@ test "gpu: L1.4 qs.llm.Step.rope parity vs llm_ref (bf16/f32, neox/traditional, 
     try case.finish();
 }
 
-test "gpu: L1.4 qs.llm.Step.appendKV and attention parity vs llm_ref" {
+test "gpu: L1.4 ops.kvAppendPairBf16 and qs.llm.Step.attention parity vs llm_ref" {
     const ref = qs.llm_ref;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
@@ -1792,7 +1785,6 @@ test "gpu: L1.4 qs.llm.Step.appendKV and attention parity vs llm_ref" {
     const cv = try case.inout("cv", .bfloat16, &.{ d.B, d.HKV, d.CAP, d.D }, .{
         .layout = .packed_no_contract,
     });
-    var kv: qs.llm.KV = .{ .key = ck.tensor, .value = cv.tensor };
     const ref_k = try std.testing.allocator.dupe(u16, try ck.logical(u16));
     defer std.testing.allocator.free(ref_k);
     const ref_v = try std.testing.allocator.dupe(u16, try cv.logical(u16));
@@ -1810,18 +1802,16 @@ test "gpu: L1.4 qs.llm.Step.appendKV and attention parity vs llm_ref" {
         const v = try case.input(an.vn, .bfloat16, &.{ d.B, d.HKV, d.S_new, d.D }, .{
             .layout = .packed_no_contract,
         });
-        var step = try qs.llm.Step.begin(&ctx, &scratch);
-        defer step.deinit();
-        const next = try step.appendKV(kv, k.tensor, v.tensor);
-        try step.submit();
-        _ = try step.wait();
-        kv = next;
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, k.tensor, v.tensor, ck.tensor, cv.tensor, @intCast(ref_len));
+        enc.end();
+        _ = try cb.commitAndWait();
         try ref.appendKV(try k.logical(u16), ref_k, B, HKV, S_new, D, CAP, ref_len);
         try ref.appendKV(try v.logical(u16), ref_v, B, HKV, S_new, D, CAP, ref_len);
         ref_len += S_new;
-        try std.testing.expectEqual(@as(u32, @intCast(ref_len)), kv.len);
     }
-    // appendKV copies raw BF16 bits: bit-exact + full pad check.
+    // kvAppendPairBf16 copies raw BF16 bits: bit-exact + full pad check.
     try ck.expectEqual(u16, ref_k);
     try cv.expectEqual(u16, ref_v);
 
@@ -1835,6 +1825,11 @@ test "gpu: L1.4 qs.llm.Step.appendKV and attention parity vs llm_ref" {
         @memcpy(v_pfx[bh * ref_len * D ..][0 .. ref_len * D], ref_v[bh * CAP * D ..][0 .. ref_len * D]);
     }
 
+    var kv_k_view = ck.tensor;
+    var kv_v_view = cv.tensor;
+    kv_k_view.shape[2] = @intCast(ref_len);
+    kv_v_view.shape[2] = @intCast(ref_len);
+
     // attention: q [B, HQ, SQ, D], KV prefix of ref_len=8 inside CAP=11; causal and full.
     for ([_]struct { causal: bool, qn: []const u8 }{
         .{ .causal = true, .qn = "q_causal" },
@@ -1845,7 +1840,7 @@ test "gpu: L1.4 qs.llm.Step.appendKV and attention parity vs llm_ref" {
         });
         var step = try qs.llm.Step.begin(&ctx, &scratch);
         defer step.deinit();
-        const y = try step.attention(q.tensor, kv, .{ .scale = 1.0 / 8.0, .causal = cfg.causal });
+        const y = try step.attention(q.tensor, kv_k_view, kv_v_view, .{ .scale = 1.0 / 8.0, .causal = cfg.causal });
         try step.submit();
         _ = try step.wait();
 
@@ -1889,10 +1884,13 @@ test "gpu: L1.4 qs.llm.Step.appendKV and attention parity vs llm_ref" {
     const fq = try case.input("fq", .bfloat16, &.{ fd.B, fd.HQ, fd.SQ_F, fd.D_F }, .{
         .layout = .packed_no_contract,
     });
-    const fkv: qs.llm.KV = .{ .key = fk.tensor, .value = fv.tensor, .len = @intCast(len_f) };
+    var fk_view = fk.tensor;
+    var fv_view = fv.tensor;
+    fk_view.shape[2] = @intCast(len_f);
+    fv_view.shape[2] = @intCast(len_f);
     var fstep = try qs.llm.Step.begin(&ctx, &scratch);
     defer fstep.deinit();
-    const fy = try fstep.attention(fq.tensor, fkv, .{ .scale = 1.0 / 8.0, .causal = true });
+    const fy = try fstep.attention(fq.tensor, fk_view, fv_view, .{ .scale = 1.0 / 8.0, .causal = true });
     try fstep.submit();
     _ = try fstep.wait();
 

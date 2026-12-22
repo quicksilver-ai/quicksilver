@@ -68,7 +68,9 @@ const MO_FAST: u8 = mathOrderBit(.fast_lossless);
 const WF_NONE: u16 = 0;
 const WF_METAL_LINEAR: u16 = weightFormatBit(.bf16_nt) | weightFormatBit(.bf16_nn) | weightFormatBit(.q4_g64_affine);
 const SM_NONE: u8 = stateModeBit(.none);
-const SM_KV: u8 = stateModeBit(.none) | stateModeBit(.contiguous_kv) | stateModeBit(.paged_kv);
+// #409 step 1: raw paged KV launchers are test-only until a Ledger-backed GPU pool lands,
+// so built-in Metal .attention / .append_kv advertise contiguous KV only (never .paged_kv).
+const SM_KV: u8 = stateModeBit(.none) | stateModeBit(.contiguous_kv);
 const SM_RECURRENT: u8 = stateModeBit(.none) | stateModeBit(.recurrent);
 
 const BuiltinCapabilitySpec = struct {

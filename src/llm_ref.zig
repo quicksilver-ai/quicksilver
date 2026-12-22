@@ -481,7 +481,7 @@ pub const PagedAttnConfig = struct {
     softcap: f32 = 0.0,
 };
 
-/// Deterministic paged GQA attention matching `ext.llm.pagedGqaAttention`:
+/// Deterministic paged GQA attention matching `ext.llm.pagedGqaAttentionForTest`:
 /// `q [b, sq, hq, d]`, `k_cache/v_cache [num_pages, page_size, hkv, d]`,
 /// `block_tables [b, max_pages]`, `seq_lens [b]` -> `out [b, sq, hq, d]` (BF16).
 pub fn pagedGqaAttention(
@@ -578,7 +578,7 @@ pub const RopePagedKvConfig = struct {
     eps: f32 = 1e-6,
 };
 
-/// Fused QK-RMSNorm + RoPE + in-place paged KV append matching `ext.llm.ropePagedKvAppend`:
+/// Fused QK-RMSNorm + RoPE + in-place paged KV append matching `ext.llm.ropePagedKvAppendForTest`:
 /// `qkv [m, (hq + 2*hkv) * d]` -> `q_out [m, hq, d]`, updates `k_cache`/`v_cache [total_slots, hkv, d]`.
 pub fn ropePagedKvAppend(
     qkv: []const u16,
