@@ -1984,6 +1984,82 @@ static void f_logsumexp_refusals(const row *r) {
     emit_ints(r->id,refused,6);
     release(empty); release(sc); release(out); release(x);
 }
+static void f_logsumexp_raw_axes(const row *r) {
+    mlx_array x=make_hashed(r);
+    RUN(mlx_logsumexp_axes(&y,x,(int[]){0,-1},2,false,s));
+    release(x);
+}
+// Balanced inputs near 1.0 so long floating-point cumprod chains (>4096, >8192, strided >32)
+// stay finite and non-zero while exercising every block/chunk prefix carry.
+static mlx_array make_near_one(const row *r) {
+    size_t n=1;
+    for(int i=0;i<r->rank;i++) n*=(size_t)r->dims[i];
+    unsigned char *data=malloc(n*4+4);
+    float step=r->dt==MLX_FLOAT32?0.00025f:(r->dt==MLX_FLOAT16?0.001953125f:0.0078125f);
+    for(size_t i=0;i<n;i++){
+        size_t pair=i>>1;
+        uint64_t h=((uint64_t)(pair+1)*0x9e3779b97f4a7c15ULL)^((uint64_t)(uint32_t)r->seeds[0]*0xbf58476d1ce4e5b9ULL);
+        h^=h>>30; h*=0xbf58476d1ce4e5b9ULL; h^=h>>27;
+        float mag=step*(float)(1u+(unsigned)(h&1u));
+        float sign=(((h>>2)&1u)^(i&1u))?1.0f:-1.0f;
+        float v=1.0f+sign*mag;
+        switch(r->dt){
+            case MLX_FLOAT32: ((float*)data)[i]=v; break;
+            case MLX_FLOAT16: ((_Float16*)data)[i]=(_Float16)v; break;
+            case MLX_BFLOAT16: ((uint16_t*)data)[i]=bf16_bits(v); break;
+            default: exit(3);
+        }
+    }
+    mlx_array a=mlx_array_new_data(data,r->dims,r->rank,r->dt);
+    free(data);
+    return a;
+}
+static const struct { int axis; bool rev; bool incl; } cumprod_near1_cases[]={
+    {1,false,true},{1,false,false},{1,true,true}};
+static void f_cumprod_near1(const row *r) {
+    mlx_array x=make_near_one(r);
+    RUN(mlx_cumprod_axis(&y,x,cumprod_near1_cases[r->param].axis,cumprod_near1_cases[r->param].rev,
+                         cumprod_near1_cases[r->param].incl,(mlx_optional_dtype){0},s));
+    release(x);
+}
+static mlx_array make_u64_cum(const row *r) {
+    size_t n=1;
+    for(int i=0;i<r->rank;i++) n*=(size_t)r->dims[i];
+    uint64_t *data=malloc(n*8+8);
+    if(n==16 && r->dt==MLX_INT64){
+        const int64_t fixed[16]={
+            5,1,3,2,-7,-9,4,-1,
+            -(1LL<<55),-(1LL<<56),(1LL<<54)+3,(1LL<<54)+1,0,-42,(1LL<<60),-100};
+        memcpy(data,fixed,sizeof(fixed));
+    }else if(n==16 && r->dt==MLX_UINT64){
+        const uint64_t fixed[16]={
+            5,1,3,2,7,9,4,1,
+            10ULL,(1ULL<<63)|1ULL,99ULL,(1ULL<<63)|7ULL,0ULL,(1ULL<<62),5ULL,(1ULL<<63)|3ULL};
+        memcpy(data,fixed,sizeof(fixed));
+    }else{
+        for(size_t i=0;i<n;i++){
+            uint64_t h=((uint64_t)(i+1)*0x9e3779b97f4a7c15ULL)^((uint64_t)(uint32_t)r->seeds[0]*0xbf58476d1ce4e5b9ULL);
+            h^=h>>30; h*=0xbf58476d1ce4e5b9ULL; h^=h>>27; h*=0x94d049bb133111ebULL; h^=h>>31;
+            data[i]=h;
+        }
+    }
+    mlx_array a=mlx_array_new_data(data,r->dims,r->rank,r->dt);
+    free(data);
+    return a;
+}
+static const struct { int op; bool rev; bool incl; } cum_u64_cases[]={
+    {0,false,true},{0,false,false},{0,true,true},   // cummax: incl, excl, rev
+    {1,false,true},{1,false,false},                 // cumsum: incl, excl
+    {2,false,true}};                                // cumprod: incl
+static void f_cum_u64(const row *r) {
+    mlx_array x=make_u64_cum(r);
+    int op=cum_u64_cases[r->param].op;
+    bool rev=cum_u64_cases[r->param].rev, incl=cum_u64_cases[r->param].incl;
+    if(op==0) RUN(mlx_cummax_axis(&y,x,1,rev,incl,s));
+    else if(op==1) RUN(mlx_cumsum_axis(&y,x,1,rev,incl,(mlx_optional_dtype){0},s));
+    else RUN(mlx_cumprod_axis(&y,x,1,rev,incl,(mlx_optional_dtype){0},s));
+    release(x);
+}
 static const struct { int axis; bool rev; bool incl; bool has_dt; mlx_dtype dt; } cumprod_axis_cases[]={
     {0,false,true,false,MLX_FLOAT32},{1,false,true,false,MLX_FLOAT32},
     {-1,false,true,false,MLX_FLOAT32},{-1,true,true,false,MLX_FLOAT32},
