@@ -338,7 +338,7 @@ libs:
 YAML
 "$qpk" install --endpoint cpu --device apple-m1
 cp quickpack.lock canonical.lock
-python3 - <<'PY'
+qs_run_python_block python3 - <<'PY'
 import hashlib, pathlib, re, struct
 
 lock_path = pathlib.Path("quickpack.lock")
@@ -644,7 +644,7 @@ cp quickpack.lock good.lock
 
 # Build a genuine version-1 lock carrying a v2-format digest (sha256-tree-v2:...) so
 # refusal MUST come from the reader's legacy version gate, not LegacyDigest.
-python3 - <<'PY'
+qs_run_python_block python3 - <<'PY'
 import pathlib, re
 text = pathlib.Path("good.lock").read_text("ascii")
 m = re.search(r"^    packages:\n((?:      .*\n)+)", text, flags=re.M)
@@ -735,7 +735,7 @@ run_publish_matrix_case() {
 }
 
 # Pre-build a 4 MiB + 1 byte file (valid UTF-8 text so publish paranoid scan does not fail on NULs).
-python3 - <<'PY'
+qs_run_python_block python3 - <<'PY'
 import pathlib
 pathlib.Path("oversize.lock").write_bytes(b"# " + b"a" * (4 * 1024 * 1024 - 1))
 assert pathlib.Path("oversize.lock").stat().st_size == 4 * 1024 * 1024 + 1

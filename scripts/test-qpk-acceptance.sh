@@ -4,7 +4,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=scripts/ci/test-lib.sh
 source "$root/scripts/ci/test-lib.sh"
-python3 -I - "$root" "$@" <<'PY'
+qs_run_python_block python3 -I - "$root" "$@" <<'PY'
 import datetime, hashlib, json, os, platform, re, shlex, shutil, subprocess, sys, tempfile
 from pathlib import Path
 

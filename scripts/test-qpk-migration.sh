@@ -70,7 +70,7 @@ cp quickpack.lock fresh.lock
 
 # Rewrite the complete v4 lock into a genuine legacy v1 lock: version 1 header,
 # no resolution digest, no v3/v4 fields, legacy required_by and v1 sha256.
-python3 - <<'PY'
+qs_run_python_block python3 - <<'PY'
 import pathlib, re
 path = pathlib.Path("quickpack.lock")
 text = path.read_bytes().decode("ascii")
@@ -209,7 +209,7 @@ grep -Fq "commit: $pin_commit" quickpack.lock
 # Legacy v3 lockfile: install, --frozen, --offline, add, remove, verify all fail closed
 # with LegacyLockfile + hint `qpk lock`, while `qpk lock` migrates v3 -> v4 and preserves
 # the v3 commit pin (`$pin_commit` instead of `$newer_commit`).
-python3 - <<'PY'
+qs_run_python_block python3 - <<'PY'
 import pathlib, re
 text = pathlib.Path("quickpack.lock").read_text("ascii")
 m = re.search(r'^    packages:\n((?:      .*\n)+)', text, flags=re.M)
