@@ -13,11 +13,14 @@
 #ifndef QS_ROPE_MATH_H
 #define QS_ROPE_MATH_H
 
-// Function-scoped contraction guard so including `qs_rope_math.h` inside a multi-kernel
-// translation unit (e.g. `qs_llm_transcendental.qk.hpp` under `mlx_safe` or
-// `qs_ops_norm_reduce.qk.hpp`) never alters FP contraction for unrelated kernels.
+// Function-scoped contraction and reassociation guards so including `qs_rope_math.h`
+// inside a multi-kernel translation unit (e.g. `qs_llm_transcendental.qk.hpp` under
+// `mlx_safe`, `qs_ops_norm_reduce.qk.hpp`, or `qs_prelude.h` under `.fast`) never alters
+// FP behavior for unrelated kernels and never folds double-float error terms.
 #if defined(__clang__) || defined(__METAL_VERSION__)
-#define QS_ROPE_NO_CONTRACT() _Pragma("clang fp contract(off)")
+#define QS_ROPE_NO_CONTRACT() \
+    _Pragma("clang fp contract(off)") \
+    _Pragma("clang fp reassociate(off)")
 #else
 #define QS_ROPE_NO_CONTRACT()
 #endif
@@ -28,6 +31,8 @@
 #define QS_ROPE_U32 qs_u32
 #define QS_ROPE_U16 qs_u16
 #define QS_ROPE_I32 qs_i32
+#define QS_ROPE_U64 qs_u64
+#define QS_ROPE_I64 qs_i64
 QS_ROPE_FN float       qs_rope_fma(float a, float b, float c) { return qs_fma(a, b, c); }
 QS_ROPE_FN float       qs_rope_rint(float x)                  { return qs_rint_rne(x); }
 QS_ROPE_FN QS_ROPE_U32 qs_rope_f32_to_bits(float x)           { return qs_f32_to_bits(x); }
@@ -37,6 +42,8 @@ QS_ROPE_FN float       qs_rope_bits_to_f32(QS_ROPE_U32 b)     { return qs_bits_t
 #define QS_ROPE_U32 uint
 #define QS_ROPE_U16 ushort
 #define QS_ROPE_I32 int
+#define QS_ROPE_U64 ulong
+#define QS_ROPE_I64 long
 QS_ROPE_FN float       qs_rope_fma(float a, float b, float c) { return metal::fma(a, b, c); }
 QS_ROPE_FN float       qs_rope_rint(float x)                  { return metal::rint(x); }
 QS_ROPE_FN QS_ROPE_U32 qs_rope_f32_to_bits(float x)           { return as_type<uint>(x); }
@@ -123,29 +130,66 @@ QS_ROPE_FN QsRopeDf qs_rope_df_from_i32(QS_ROPE_I32 v) {
     return qs_rope_df_two_sum((float)hi_i * 65536.0f, (float)lo_i);
 }
 
-/// Exact power-of-two scaling without hardware `ldexp`.
+/// Exact power-of-two scaling without hardware `ldexp` (FTZ-proof for subnormal outputs).
 QS_ROPE_FN QsRopeDf qs_rope_df_ldexp(QsRopeDf v, QS_ROPE_I32 k) {
     QS_ROPE_NO_CONTRACT()
     if (k == 0) return v;
-    if (k >= -126 && k <= 127) {
-        const float sc = qs_rope_bits_to_f32((QS_ROPE_U32)(k + 127) << 23);
-        return qs_rope_df_make(v.hi * sc, v.lo * sc);
+    const QS_ROPE_U32 ub = qs_rope_f32_to_bits(v.hi);
+    const QS_ROPE_U32 sign = ub & 0x80000000u;
+    const QS_ROPE_I32 exp_v = (QS_ROPE_I32)((ub >> 23) & 0xffu) - 127;
+    if (exp_v == -127 || exp_v == 128) return v;
+    const QS_ROPE_I32 new_exp = exp_v + k;
+    if (new_exp > 127) {
+        return qs_rope_df_make(qs_rope_bits_to_f32(sign | 0x7f800000u), 0.0f);
     }
-    if (k < -126) {
-        const float sc1 = qs_rope_bits_to_f32(1u << 23); // 2^-126
-        const QS_ROPE_I32 k2 = k + 126;
-        if (k2 < -126) return qs_rope_df_make(0.0f, 0.0f);
+    if (new_exp >= -126) {
+        if (k >= -126 && k <= 127) {
+            const float sc = qs_rope_bits_to_f32((QS_ROPE_U32)(k + 127) << 23);
+            return qs_rope_df_make(v.hi * sc, v.lo * sc);
+        }
+        // Split scaling into two normal power-of-two steps (e.g. k == 128 with exp_v == -1,
+        // or k == -127 with exp_v >= 1) so no intermediate overflows or flushes to zero.
+        const QS_ROPE_I32 k1 = (k > 0) ? 64 : -64;
+        const QS_ROPE_I32 k2 = k - k1;
+        const float sc1 = qs_rope_bits_to_f32((QS_ROPE_U32)(k1 + 127) << 23);
         const float sc2 = qs_rope_bits_to_f32((QS_ROPE_U32)(k2 + 127) << 23);
         return qs_rope_df_make((v.hi * sc1) * sc2, (v.lo * sc1) * sc2);
     }
-    return qs_rope_df_make(qs_rope_bits_to_f32(0x7f800000u), 0.0f);
+    // Subnormal f32 output (-149 <= new_exp <= -127): construct exact IEEE-754 RNE
+    // subnormal bits via integer shift so GPU FP32 FTZ cannot flush normal->subnormal to 0.
+    const QS_ROPE_I32 shift = -126 - new_exp; // in [1..23] for representable subnormals
+    if (shift > 24) return qs_rope_df_make(qs_rope_bits_to_f32(sign), 0.0f);
+    const QS_ROPE_U32 sig = (1u << 23) | (ub & 0x7fffffu);
+    const bool lo_same_sign = (v.lo != 0.0f) && ((qs_rope_f32_to_bits(v.lo) & 0x80000000u) == sign);
+    const bool lo_opp_sign = (v.lo != 0.0f) && ((qs_rope_f32_to_bits(v.lo) & 0x80000000u) != sign);
+    if (shift == 24) {
+        const QS_ROPE_U32 rem = ub & 0x7fffffu;
+        const bool round_up = (rem != 0u) || lo_same_sign;
+        return qs_rope_df_make(qs_rope_bits_to_f32(sign | (round_up ? 1u : 0u)), 0.0f);
+    }
+    const QS_ROPE_U32 sh = (QS_ROPE_U32)shift;
+    const QS_ROPE_U32 top = sig >> sh;
+    const QS_ROPE_U32 rem = sig & ((1u << sh) - 1u);
+    const QS_ROPE_U32 half_bit = 1u << (sh - 1u);
+    bool round_up = false;
+    if (rem > half_bit) {
+        round_up = true;
+    } else if (rem == half_bit) {
+        if (lo_same_sign) {
+            round_up = true;
+        } else if (!lo_opp_sign) {
+            round_up = ((top & 1u) != 0u);
+        }
+    }
+    return qs_rope_df_make(qs_rope_bits_to_f32(sign | (top + (round_up ? 1u : 0u))), 0.0f);
 }
 
 /// Pure IEEE-754 double-float `2^x` using Estrin tree evaluation (ZERO hardware `exp2`).
 QS_ROPE_FN QsRopeDf qs_rope_df_exp2(QsRopeDf x) {
     QS_ROPE_NO_CONTRACT()
-    if (x.hi <= -149.0f) return qs_rope_df_make(0.0f, 0.0f);
-    if (x.hi >= 127.5f) return qs_rope_df_make(qs_rope_bits_to_f32(0x7f800000u), 0.0f);
+    if (x.hi != x.hi) return x;
+    if (x.hi <= -150.0f) return qs_rope_df_make(0.0f, 0.0f);
+    if (x.hi >= 128.0f) return qs_rope_df_make(qs_rope_bits_to_f32(0x7f800000u), 0.0f);
 
     const float kf = qs_rope_rint(x.hi);
     const QS_ROPE_I32 k = (QS_ROPE_I32)kf;
@@ -183,19 +227,9 @@ QS_ROPE_FN QsRopeDf qs_rope_df_exp2(QsRopeDf x) {
     return qs_rope_df_ldexp(acc, k);
 }
 
-/// Pure IEEE-754 double-float `(cos(th), sin(th))` (ZERO hardware `sin`/`cos`).
-/// Uses 76-bit Cody-Waite reduction modulo `pi/2` + split double-float / f32-tail degree-15/14 polynomials.
-QS_ROPE_FN QsRopeDfPair qs_rope_df_sincos(QsRopeDf th) {
+/// Evaluate `(cos, sin)` on reduced angle `r` (`|r| <= pi/4`) and quadrant `q = k & 3`.
+QS_ROPE_FN QsRopeDfPair qs_rope_df_sincos_reduced(QsRopeDf r, QS_ROPE_U32 q) {
     QS_ROPE_NO_CONTRACT()
-    const float kf = qs_rope_rint(th.hi * 0x1.45f306p-1f); // 2/pi
-    const QS_ROPE_I32 k = (QS_ROPE_I32)kf;
-    const QsRopeDf k_df = qs_rope_df_from_i32(k);
-
-    // pi/2 split into 3 exact f32 parts (residual ~1.056e-23, >76 bits).
-    const QsRopeDf p01 = qs_rope_df_mul(k_df, qs_rope_df_make(0x1.921fb6p+0f, -0x1.777a5cp-25f));
-    const QsRopeDf p2  = qs_rope_df_two_prod(k_df.hi, -0x1.ee59dap-50f);
-    const QsRopeDf r   = qs_rope_df_sub(qs_rope_df_sub(th, p01), p2);
-
     const QsRopeDf r2 = qs_rope_df_mul(r, r); // |r| <= pi/4, r2 <= 0.6169
     const float r2f = r2.hi;
     const QsRopeDf r4 = qs_rope_df_mul(r2, r2);
@@ -232,19 +266,104 @@ QS_ROPE_FN QsRopeDfPair qs_rope_df_sincos(QsRopeDf th) {
     c = qs_rope_df_add(c, qs_rope_df_mul(r4, cc4));
 
     QsRopeDfPair res;
-    const QS_ROPE_U32 q = ((QS_ROPE_U32)k) & 3u;
-    if (q == 0u) {
+    const QS_ROPE_U32 qq = q & 3u;
+    if (qq == 0u) {
         res.a = c;
         res.b = s;
-    } else if (q == 1u) {
+    } else if (qq == 1u) {
         res.a = qs_rope_df_neg(s);
         res.b = c;
-    } else if (q == 2u) {
+    } else if (qq == 2u) {
         res.a = qs_rope_df_neg(c);
         res.b = qs_rope_df_neg(s);
     } else {
         res.a = s;
         res.b = qs_rope_df_neg(c);
+    }
+    return res;
+}
+
+/// Pure IEEE-754 double-float `(cos(th), sin(th))` (ZERO hardware `sin`/`cos`).
+/// Uses 76-bit Cody-Waite reduction modulo `pi/2` + split double-float / f32-tail degree-15/14 polynomials.
+QS_ROPE_FN QsRopeDfPair qs_rope_df_sincos(QsRopeDf th) {
+    QS_ROPE_NO_CONTRACT()
+    const float kf = qs_rope_rint(th.hi * 0x1.45f306p-1f); // 2/pi
+    const QS_ROPE_I32 k = (QS_ROPE_I32)kf;
+    const QsRopeDf k_df = qs_rope_df_from_i32(k);
+
+    // pi/2 split into 3 exact f32 parts (residual ~1.056e-23, >76 bits).
+    const QsRopeDf p01 = qs_rope_df_mul(k_df, qs_rope_df_make(0x1.921fb6p+0f, -0x1.777a5cp-25f));
+    const QsRopeDf p2  = qs_rope_df_two_prod(k_df.hi, -0x1.ee59dap-50f);
+    const QsRopeDf r   = qs_rope_df_sub(qs_rope_df_sub(th, p01), p2);
+    return qs_rope_df_sincos_reduced(r, (QS_ROPE_U32)k);
+}
+
+/// Helper: extract 32 bits of `2/pi` starting at fractional bit `bit_pos` (`0` = `2^-1..2^-32`).
+QS_ROPE_FN QS_ROPE_U32 qs_rope_two_over_pi_word(QS_ROPE_I32 bit_pos) {
+    const QS_ROPE_U32 w[8] = {
+        0xa2f9836eu, 0x4e441529u, 0xfc2757d1u, 0xf534ddc0u,
+        0xdb629599u, 0x3c439041u, 0xfe5163abu, 0xdebbc561u,
+    };
+    if (bit_pos < 0) {
+        return w[0] >> (QS_ROPE_U32)(-bit_pos);
+    }
+    const QS_ROPE_U32 idx = (QS_ROPE_U32)bit_pos >> 5;
+    const QS_ROPE_U32 off = (QS_ROPE_U32)bit_pos & 31u;
+    const QS_ROPE_U32 a = (idx < 8u) ? w[idx] : 0u;
+    const QS_ROPE_U32 b = (idx + 1u < 8u) ? w[idx + 1u] : 0u;
+    return (off == 0u) ? a : ((a << off) | (b >> (32u - off)));
+}
+
+/// Full-range IEEE-754 `(cos(x), sin(x))` for arbitrary `float` / `bfloat16_t` inputs
+/// (`[-FLT_MAX, +FLT_MAX]`, `±0`, `±Inf`, `NaN`; ZERO hardware `sin`/`cos`).
+/// - `|x| < 2^-12` (incl. `±0` and all BF16 subnormals): FTZ-proof exact `(1, x)`.
+/// - `2^-12 <= |x| < 2^23`: 76-bit Cody-Waite reduction.
+/// - `|x| >= 2^23`: 256-bit Payne-Hanek `2/pi` reduction (never returns 0 on large angles).
+QS_ROPE_FN QsRopeDfPair qs_rope_df_sincos_f32(float x) {
+    QS_ROPE_NO_CONTRACT()
+    const QS_ROPE_U32 u = qs_rope_f32_to_bits(x);
+    const QS_ROPE_U32 sign = u >> 31;
+    const QS_ROPE_U32 mag = u & 0x7fffffffu;
+    if (mag >= 0x7f800000u) {
+        const float qnan = qs_rope_bits_to_f32(0x7fc00000u);
+        QsRopeDfPair nan_pair;
+        nan_pair.a = qs_rope_df_make(qnan, 0.0f);
+        nan_pair.b = qs_rope_df_make(qnan, 0.0f);
+        return nan_pair;
+    }
+    if (mag < 0x39800000u) { // |x| < 2^-12: exact for bf16 (sin(x)=x, cos(x)=1), FTZ-proof
+        QsRopeDfPair tiny;
+        tiny.a = qs_rope_df_make(1.0f, 0.0f);
+        tiny.b = qs_rope_df_make(x, 0.0f);
+        return tiny;
+    }
+    if (mag < 0x4b000000u) { // |x| < 2^23: 76-bit Cody-Waite
+        return qs_rope_df_sincos(qs_rope_df_make(x, 0.0f));
+    }
+    // Payne-Hanek for |x| >= 2^23: |x| = m * 2^sh with m in [2^23, 2^24 - 1], sh in [0..104].
+    const QS_ROPE_U64 m = (QS_ROPE_U64)((1u << 23) | (mag & 0x7fffffu));
+    const QS_ROPE_I32 sh = (QS_ROPE_I32)(mag >> 23) - 150;
+    const QS_ROPE_I32 base_bit = sh - 24;
+    const QS_ROPE_U64 w0 = (QS_ROPE_U64)qs_rope_two_over_pi_word(base_bit);
+    const QS_ROPE_U64 w1 = (QS_ROPE_U64)qs_rope_two_over_pi_word(base_bit + 32);
+    const QS_ROPE_U64 w2 = (QS_ROPE_U64)qs_rope_two_over_pi_word(base_bit + 64);
+    const QS_ROPE_U64 w3 = (QS_ROPE_U64)qs_rope_two_over_pi_word(base_bit + 96);
+
+    // 62 fractional bits + 2 top quadrant bits mod 4 (fits in one u64).
+    const QS_ROPE_U64 acc = ((m * w0) << 54) + ((m * w1) << 22) + (((m * w2) + ((m * w3) >> 32)) >> 10);
+    const QS_ROPE_U32 q = (QS_ROPE_U32)((acc + ((QS_ROPE_U64)1u << 61)) >> 62) & 3u;
+    const QS_ROPE_I64 rem_s = (QS_ROPE_I64)(acc - ((QS_ROPE_U64)q << 62));
+
+    // Exact 48-bit split into two signed 24-bit integers (both exact in f32).
+    const QS_ROPE_I32 hi24 = (QS_ROPE_I32)(rem_s >> 38);
+    const QS_ROPE_I32 lo24 = (QS_ROPE_I32)((rem_s >> 14) - ((QS_ROPE_I64)hi24 << 24));
+    const QsRopeDf f_df = qs_rope_df_two_sum(
+        (float)hi24 * 0x1.0p-24f,
+        (float)lo24 * 0x1.0p-48f);
+    const QsRopeDf r = qs_rope_df_mul(f_df, qs_rope_df_make(0x1.921fb6p+0f, -0x1.777a5cp-25f));
+    QsRopeDfPair res = qs_rope_df_sincos_reduced(r, q);
+    if (sign != 0u) {
+        res.b = qs_rope_df_neg(res.b);
     }
     return res;
 }

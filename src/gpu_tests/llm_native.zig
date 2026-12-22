@@ -237,51 +237,10 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
 
         try ref.rope(u16, k_log, q_ref, B, HKV, S_new, D, .{ .dims = @intCast(D), .offset = rope_off });
 
-        // Compute per-element host RoPE rounding uncertainty `q_err` (0 everywhere except BF16 midpoints
-        // within `ropePairFloor` where `metal::cos/sin/exp2` vs CPU libm can differ by 1 BF16 ULP),
-        // verify `step.rope` output `q` against it, and fold its propagated logit error into the attention floor.
-        const q_err = try std.testing.allocator.alloc(f64, B * HKV * S_new * D);
-        defer std.testing.allocator.free(q_err);
-        const inv_freq_scale: f32 = @floatCast(-2.0 * std.math.log2(@as(f64, 10000.0)) / @as(f64, @floatFromInt(D)));
-        const half_d = D / 2;
-        for (0..B * HKV) |bh| {
-            for (0..S_new) |si| {
-                const base_o = (bh * S_new + si) * D;
-                const pos: f32 = @floatFromInt(@as(i64, rope_off) + @as(i64, @intCast(si)));
-                for (0..half_d) |i| {
-                    const th: f32 = pos * @exp2(@as(f32, @floatFromInt(i)) * inv_freq_scale);
-                    const cos_th: f32 = @cos(th);
-                    const sin_th: f32 = @sin(th);
-                    const x0: f32 = qs.bf16ToF32(k_log[base_o + i]);
-                    const x1: f32 = qs.bf16ToF32(k_log[base_o + i + half_d]);
-                    // `Step.rope` defaults to `MathOrder.mlx` (`qs_rope_mlx_bf16`, which uses `metal::fast::cos/sin`,
-                    // Metal spec accuracy <= 2^-11). On this test's seeded `rope_off`, fast trig flips a BF16 midpoint
-                    // by 1 ULP (unlike `L1.4 Step.rope`, whose seed/offset avoids midpoints); all non-midpoint elements
-                    // stay `q_err == 0.0` and are verified 0-ULP bit-exact below.
-                    const pair_fl: f64 = @max(
-                        @as(f64, test_operands.ropePairFloor(x0, x1, @abs(@as(f64, th)))),
-                        (1.0 / 2048.0) * (@abs(@as(f64, x0)) + @abs(@as(f64, x1))),
-                    );
-                    for ([_]struct { off: usize, vf: f32 }{
-                        .{ .off = base_o + i, .vf = x0 * cos_th - x1 * sin_th },
-                        .{ .off = base_o + i + half_d, .vf = x0 * sin_th + x1 * cos_th },
-                    }) |el| {
-                        const rounded: f64 = qs.bf16ToF32(q_ref[el.off]);
-                        const ulp: f64 = @as(f64, test_operands.BF16_1ULP_REL) * @max(@abs(rounded), @as(f64, std.math.floatMin(f32)));
-                        const dist_to_mid: f64 = @abs(0.5 * ulp - @abs(@as(f64, el.vf) - rounded));
-                        q_err[el.off] = if (dist_to_mid <= pair_fl) ulp else 0.0;
-                    }
-                }
-            }
-        }
+        // `Step.rope` uses the deterministic double-float kernel (`qs_rope_math.h`) and matches
+        // `llm_ref.rope` 0-ULP bit-exact.
         const q_got = q.hostSlice(u16).?[0 .. B * HKV * S_new * D];
-        for (0..q_got.len) |idx| {
-            if (q_err[idx] == 0.0) {
-                try std.testing.expectEqual(q_ref[idx], q_got[idx]);
-            } else {
-                try std.testing.expect(@abs(@as(f64, qs.bf16ToF32(q_got[idx])) - @as(f64, qs.bf16ToF32(q_ref[idx]))) <= q_err[idx]);
-            }
-        }
+        try std.testing.expectEqualSlices(u16, q_ref, q_got);
 
         // Pack the active [0..ref_len) KV prefix for `llm_ref.attention`.
         const k_pfx = try std.testing.allocator.alloc(u16, B * HKV * ref_len * D);
@@ -306,15 +265,6 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
             for (0..HKV) |hi| {
                 for (0..S_new) |si| {
                     const q_row_off = ((bi * HKV + hi) * S_new + si) * D;
-                    const max_k = @min(ref_len, causal_off + si + 1);
-                    var q_logit_err: f64 = 0.0;
-                    for (0..max_k) |ki| {
-                        const k_row_off = ((bi * HKV + hi) * ref_len + ki) * D;
-                        var dq_dot: f64 = 0.0;
-                        for (0..D) |j| dq_dot += q_err[q_row_off + j] * @abs(@as(f64, qs.bf16ToF32(k_pfx[k_row_off + j])));
-                        if (dq_dot > q_logit_err) q_logit_err = dq_dot;
-                    }
-                    q_logit_err *= @as(f64, attn_scale);
                     for (0..D) |dd| {
                         const floor = test_operands.denseAttentionFloor(
                             q_ref,
@@ -335,12 +285,7 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
                             dd,
                             false,
                         );
-                        var max_abs_v: f64 = 0.0;
-                        for (0..max_k) |ki| {
-                            const av = @abs(@as(f64, qs.bf16ToF32(v_pfx[((bi * HKV + hi) * ref_len + ki) * D + dd])));
-                            if (av > max_abs_v) max_abs_v = av;
-                        }
-                        const rope_q_floor: f64 = 2.0 * q_logit_err * max_abs_v;
+                        const rope_q_floor: f64 = 0.0;
                         const idx = q_row_off + dd;
                         const wf = qs.bf16ToF32(y_ref[idx]);
                         const gf = qs.bf16ToF32(y_got[idx]);
@@ -2216,4 +2161,102 @@ test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bi
         }
     }
     try std.testing.expectEqual(@as(usize, 0), total_disc_diff);
+}
+
+test "gpu: #1123 qs_llm_rope_paged_kv_bf16 exact 0-ULP parity vs f64 llm_ref" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try qs.Arena.init(ctx.dev, 8 * 1024 * 1024);
+    defer arena.deinit();
+    var rng: u64 = 0x1123_5566;
+
+    const M: usize = 12;
+    const HQ: usize = 4;
+    const HKV: usize = 2;
+    const D: usize = 72;
+    const rope_dims: u32 = 64;
+    const total_slots: usize = 16;
+    const row_stride = (HQ + 2 * HKV) * D;
+
+    const qkv = try arena.allocTensor(&.{ @intCast(M), @intCast(row_stride) }, .bfloat16);
+    const positions = try arena.allocTensor(&.{@intCast(M)}, .int32);
+    const slots = try arena.allocTensor(&.{@intCast(M)}, .int32);
+    const q_out = try arena.allocTensor(&.{ @intCast(M), @intCast(HQ), @intCast(D) }, .bfloat16);
+    const k_cache = try arena.allocTensor(&.{ @intCast(total_slots), @intCast(HKV), @intCast(D) }, .bfloat16);
+    const v_cache = try arena.allocTensor(&.{ @intCast(total_slots), @intCast(HKV), @intCast(D) }, .bfloat16);
+
+    for (qkv.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
+    @memcpy(positions.hostSlice(i32).?, &[_]i32{ 0, 5, 13, 37, 128, 511, 1308, 4095, 8192, 16384, 32767, 65535 });
+    @memcpy(slots.hostSlice(i32).?, &[_]i32{ 0, 2, -1, 4, 6, 8, 9, 10, @intCast(total_slots + 3), 12, 14, 15 });
+
+    const ref_q = try std.testing.allocator.alloc(u16, M * HQ * D);
+    defer std.testing.allocator.free(ref_q);
+    const ref_k = try std.testing.allocator.alloc(u16, total_slots * HKV * D);
+    defer std.testing.allocator.free(ref_k);
+    const ref_v = try std.testing.allocator.alloc(u16, total_slots * HKV * D);
+    defer std.testing.allocator.free(ref_v);
+
+    for ([_]bool{ false, true }) |traditional| {
+        @memset(q_out.hostSlice(u16).?, 0);
+        @memset(k_cache.hostSlice(u16).?, qs.f32ToBf16(7.0));
+        @memset(v_cache.hostSlice(u16).?, qs.f32ToBf16(7.0));
+        @memset(ref_k, qs.f32ToBf16(7.0));
+        @memset(ref_v, qs.f32ToBf16(7.0));
+
+        const cfg: qs.ext.llm.RopeConfig = .{
+            .hq = HQ,
+            .hkv = HKV,
+            .head_dim = D,
+            .rope_dims = rope_dims,
+            .rope_theta = 10000.0,
+            .traditional = traditional,
+            .pos_scale = 1.0,
+            .eps = 1e-6,
+        };
+        try qs.llm_ref.ropePagedKvAppend(
+            qkv.hostSlice(u16).?,
+            null,
+            null,
+            positions.hostSlice(i32).?,
+            slots.hostSlice(i32).?,
+            ref_q,
+            ref_k,
+            ref_v,
+            M,
+            total_slots,
+            .{
+                .hq = HQ,
+                .hkv = HKV,
+                .head_dim = D,
+                .rope_dims = rope_dims,
+                .rope_theta = 10000.0,
+                .traditional = traditional,
+                .pos_scale = 1.0,
+                .eps = 1e-6,
+            },
+        );
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ext.llm.ropePagedKvAppend(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            qkv,
+            null,
+            null,
+            positions,
+            slots,
+            q_out,
+            k_cache,
+            v_cache,
+            cfg,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqualSlices(u16, ref_q, q_out.hostSlice(u16).?);
+        try std.testing.expectEqualSlices(u16, ref_k, k_cache.hostSlice(u16).?);
+        try std.testing.expectEqualSlices(u16, ref_v, v_cache.hostSlice(u16).?);
+    }
 }

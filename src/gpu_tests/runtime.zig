@@ -2110,3 +2110,108 @@ test "gpu: #875 MPP tensor<device const half> compile probe" {
         ctx.pipelines.getOrCompile(ctx.dev, msl, "qs_probe_875_mpp_const", .fast),
     );
 }
+
+test "gpu: #1123 qs_prelude.h bf16 sin/cos/exp2 exact 0-ULP across all 65,536 patterns (precise & fast)" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    const N: usize = 65536;
+    const x = try arena.allocTensor(&.{@intCast(N)}, .bfloat16);
+    const out_sin = try arena.allocTensor(&.{@intCast(N)}, .bfloat16);
+    const out_cos = try arena.allocTensor(&.{@intCast(N)}, .bfloat16);
+    const out_exp2 = try arena.allocTensor(&.{@intCast(N)}, .bfloat16);
+
+    const x_s = x.hostSlice(u16).?;
+    for (0..N) |i| x_s[i] = @intCast(i);
+
+    const want_sin = try std.testing.allocator.alloc(u16, N);
+    defer std.testing.allocator.free(want_sin);
+    const want_cos = try std.testing.allocator.alloc(u16, N);
+    defer std.testing.allocator.free(want_cos);
+    const want_exp2 = try std.testing.allocator.alloc(u16, N);
+    defer std.testing.allocator.free(want_exp2);
+
+    for (0..N) |i| {
+        const bits: u16 = @intCast(i);
+        const xf: f64 = qs.bf16ToF32(bits);
+        if (std.math.isNan(xf) or std.math.isInf(xf)) {
+            want_sin[i] = 0x7fc0;
+            want_cos[i] = 0x7fc0;
+        } else {
+            want_sin[i] = qs.llm_ref.f64ToBf16(@sin(xf));
+            want_cos[i] = qs.llm_ref.f64ToBf16(@cos(xf));
+        }
+        if (std.math.isNan(xf)) {
+            want_exp2[i] = 0x7fc0;
+        } else if (xf <= -200.0) {
+            want_exp2[i] = 0x0000;
+        } else if (xf >= 200.0) {
+            want_exp2[i] = 0x7f80;
+        } else {
+            want_exp2[i] = qs.llm_ref.f64ToBf16(std.math.exp2(xf));
+        }
+    }
+
+    inline for ([_]struct { name: []const u8, mode: qs.MathMode }{
+        .{ .name = "qs_prelude_bf16_trig_precise", .mode = .precise },
+        .{ .name = "qs_prelude_bf16_trig_fast", .mode = .fast },
+    }) |tc| {
+        @memset(out_sin.hostSlice(u16).?, 0);
+        @memset(out_cos.hostSlice(u16).?, 0);
+        @memset(out_exp2.hostSlice(u16).?, 0);
+
+        const desc: qs.custom_kernel.KernelDesc = .{
+            .name = tc.name,
+            .input_names = &.{"x"},
+            .output_names = &.{ "y_sin", "y_cos", "y_exp2" },
+            .source =
+            \\uint i = thread_position_in_grid.x;
+            \\if (i < 65536u) {
+            \\    bfloat16_t v = x[i];
+            \\    y_sin[i]  = metal::sin(v);
+            \\    y_cos[i]  = metal::cos(v);
+            \\    y_exp2[i] = metal::exp2(v);
+            \\}
+            ,
+            .math_mode = tc.mode,
+        };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.custom_kernel.dispatch(
+            std.testing.allocator,
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            desc,
+            &.{x},
+            &.{ out_sin, out_cos, out_exp2 },
+            &.{},
+            .{ @intCast(N), 1, 1 },
+            .{ 256, 1, 1 },
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const got_sin = out_sin.hostSlice(u16).?;
+        const got_cos = out_cos.hostSlice(u16).?;
+        const got_exp2 = out_exp2.hostSlice(u16).?;
+        for (0..N) |i| {
+            const bits: u16 = @intCast(i);
+            const xf: f64 = qs.bf16ToF32(bits);
+            if (std.math.isNan(xf) or std.math.isInf(xf)) {
+                try std.testing.expect((got_sin[i] & 0x7fff) > 0x7f80);
+                try std.testing.expect((got_cos[i] & 0x7fff) > 0x7f80);
+            } else {
+                try std.testing.expectEqual(want_sin[i], got_sin[i]);
+                try std.testing.expectEqual(want_cos[i], got_cos[i]);
+            }
+            if (std.math.isNan(xf)) {
+                try std.testing.expect((got_exp2[i] & 0x7fff) > 0x7f80);
+            } else {
+                try std.testing.expectEqual(want_exp2[i], got_exp2[i]);
+            }
+        }
+    }
+}

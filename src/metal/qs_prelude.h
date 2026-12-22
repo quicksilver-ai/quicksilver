@@ -23,20 +23,24 @@ inline bfloat16_t uint16_to_bfloat16(const uint16_t x) {
     return as_type<bfloat16_t>(x);
 }
 
+#include "qs_rope_math.h"
+
 // Public-MSL `bfloat16_t` math & SIMD overloads (matching MLX `bf16_math.h` semantics
 // so `metal::abs(bf)`, `metal::exp(bf)`, `simd_sum(bf)`, etc. are unambiguous in MSL 3.2/4.1).
+// `exp2`, `sin`, and `cos` delegate to `qs_rope_math.h` (pure IEEE-754 double-float, zero
+// hardware `exp2`/`sin`/`cos`, full-range Payne-Hanek reduction for large angles).
 namespace metal {
 METAL_FUNC bfloat16_t abs(bfloat16_t x) { return static_cast<bfloat16_t>(metal::fabs(static_cast<float>(x))); }
 METAL_FUNC bfloat16_t fabs(bfloat16_t x) { return static_cast<bfloat16_t>(metal::fabs(static_cast<float>(x))); }
 METAL_FUNC bfloat16_t exp(bfloat16_t x) { return static_cast<bfloat16_t>(metal::exp(static_cast<float>(x))); }
-METAL_FUNC bfloat16_t exp2(bfloat16_t x) { return static_cast<bfloat16_t>(metal::exp2(static_cast<float>(x))); }
+METAL_FUNC bfloat16_t exp2(bfloat16_t x) { return qs_rope_df_to_bf16(qs_rope_df_exp2(qs_rope_df_make(static_cast<float>(x), 0.0f))); }
 METAL_FUNC bfloat16_t log(bfloat16_t x) { return static_cast<bfloat16_t>(metal::log(static_cast<float>(x))); }
 METAL_FUNC bfloat16_t log2(bfloat16_t x) { return static_cast<bfloat16_t>(metal::log2(static_cast<float>(x))); }
 METAL_FUNC bfloat16_t log10(bfloat16_t x) { return static_cast<bfloat16_t>(metal::log10(static_cast<float>(x))); }
 METAL_FUNC bfloat16_t sqrt(bfloat16_t x) { return static_cast<bfloat16_t>(metal::sqrt(static_cast<float>(x))); }
 METAL_FUNC bfloat16_t rsqrt(bfloat16_t x) { return static_cast<bfloat16_t>(metal::rsqrt(static_cast<float>(x))); }
-METAL_FUNC bfloat16_t sin(bfloat16_t x) { return static_cast<bfloat16_t>(metal::sin(static_cast<float>(x))); }
-METAL_FUNC bfloat16_t cos(bfloat16_t x) { return static_cast<bfloat16_t>(metal::cos(static_cast<float>(x))); }
+METAL_FUNC bfloat16_t sin(bfloat16_t x) { return qs_rope_df_to_bf16(qs_rope_df_sincos_f32(static_cast<float>(x)).b); }
+METAL_FUNC bfloat16_t cos(bfloat16_t x) { return qs_rope_df_to_bf16(qs_rope_df_sincos_f32(static_cast<float>(x)).a); }
 METAL_FUNC bfloat16_t tan(bfloat16_t x) { return static_cast<bfloat16_t>(metal::tan(static_cast<float>(x))); }
 METAL_FUNC bfloat16_t tanh(bfloat16_t x) { return static_cast<bfloat16_t>(metal::tanh(static_cast<float>(x))); }
 METAL_FUNC bfloat16_t ceil(bfloat16_t x) { return static_cast<bfloat16_t>(metal::ceil(static_cast<float>(x))); }

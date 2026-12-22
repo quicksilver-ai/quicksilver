@@ -17,6 +17,10 @@
 //!   - R4: Every `quickpack.yaml` `dependencies:` covers cross-package `@import`, `.cpp_header`
 //!         / composable header references (resolved via `KERNEL_UNITS`), and C/C++/MSL `#include`
 //!         references, is acyclic, and has zero stale waivers or allowlist entries (#905).
+//!   - R5: Quicksilver-owned kernels (`packages/groups/` and `src/metal/qs_prelude.h`) must not
+//!         call hardware `sin`/`cos`/`exp2` directly; they must use `qs_rope_math.h` (#1123).
+//!         Only explicit out-of-scope MLX-parity, Qwen4 fusion, attention-softmax `exp2`, and
+//!         `qs_kernel.h` wrapper definitions are allowlisted with exact call counts.
 
 const std = @import("std");
 const fsopen = @import("fsopen");
@@ -58,6 +62,79 @@ pub const GENERATED_LOCAL_HEADERS = [_]GeneratedLocalHeader{
     .{ .pkg = "quickgroup-fusion", .header = "linear_rms_scale_metal.hpp" },
 };
 
+/// Explicit R5 allowlist of files permitted to call hardware `sin`/`cos`/`exp2` directly,
+/// pinned to exact call counts so adding a new hardware call in any file (or leaving a stale
+/// allowlist entry after migrating a kernel) fails closed (#1123).
+pub const HwTrigAllowlistEntry = struct {
+    rel_path: []const u8,
+    sincos_calls: usize,
+    exp2_calls: usize,
+    reason: []const u8,
+};
+
+pub const HW_TRIG_ALLOWLIST = [_]HwTrigAllowlistEntry{
+    .{
+        .rel_path = "packages/groups/common/include/qs_kernel.h",
+        .sincos_calls = 8,
+        .exp2_calls = 4,
+        .reason = "portable backend wrapper definitions (qs_sin/cos/exp2_f32)",
+    },
+    .{
+        .rel_path = "packages/groups/ops/kernels/qs_ops_norm_reduce.qk.hpp",
+        .sincos_calls = 12,
+        .exp2_calls = 6,
+        .reason = "stock-MLX parity qs_rope_exec_mlx_{bf16,f32} only",
+    },
+    .{
+        .rel_path = "packages/groups/elem/kernels/qs_elem_nn_sdpa.qk.hpp",
+        .sincos_calls = 4,
+        .exp2_calls = 4,
+        .reason = "stock-MLX fallback qs_elem_rope_{bf16,f32} + MXFP4 e8m0 scale",
+    },
+    .{
+        .rel_path = "packages/groups/elem/kernels/qs_elem_unary_binary.qk.hpp",
+        .sincos_calls = 2,
+        .exp2_calls = 0,
+        .reason = "stock-MLX unary mlx_cos/mlx_sin (#1095)",
+    },
+    .{
+        .rel_path = "packages/groups/fusion/kernels/head_norm_rope_core.qkh.hpp",
+        .sincos_calls = 8,
+        .exp2_calls = 1,
+        .reason = "Qwen4 fusion core (out of scope per #1123)",
+    },
+    .{
+        .rel_path = "packages/groups/fusion/kernels/wave2_rope_split_core.qkh.hpp",
+        .sincos_calls = 2,
+        .exp2_calls = 0,
+        .reason = "Qwen4 fusion core (out of scope per #1123)",
+    },
+    .{
+        .rel_path = "packages/groups/ops/kernels/qs_ops_sdpa.qk.hpp",
+        .sincos_calls = 0,
+        .exp2_calls = 8,
+        .reason = "attention softmax exp2 only",
+    },
+    .{
+        .rel_path = "packages/groups/attn/kernels/bf16/attn_dense_nax_bf16.metal",
+        .sincos_calls = 0,
+        .exp2_calls = 1,
+        .reason = "attention softmax exp2 only",
+    },
+    .{
+        .rel_path = "packages/groups/attn/kernels/shared/attn_tiles.h",
+        .sincos_calls = 0,
+        .exp2_calls = 1,
+        .reason = "attention softmax exp2 only",
+    },
+    .{
+        .rel_path = "packages/groups/nax/kernels/qs_mlx_nax_sdpa.metal",
+        .sincos_calls = 0,
+        .exp2_calls = 4,
+        .reason = "stock-MLX NAX SDPA softmax exp2 only",
+    },
+};
+
 pub const RefKind = enum {
     zig_import,
     cpp_header,
@@ -96,6 +173,7 @@ pub const AllowlistConfig = struct {
     owned_aux_modules: []const OwnedAuxModule = &OWNED_AUX_MODULES,
     build_option_modules: []const []const u8 = &BUILD_OPTION_MODULES,
     generated_local_headers: []const GeneratedLocalHeader = &GENERATED_LOCAL_HEADERS,
+    hw_trig_allowlist: []const HwTrigAllowlistEntry = &HW_TRIG_ALLOWLIST,
     check_stale: bool = true,
     quiet: bool = false,
 };
@@ -109,6 +187,7 @@ const AllowlistHits = struct {
     owned_aux_modules: []usize,
     build_option_modules: []usize,
     generated_local_headers: []usize,
+    hw_trig_allowlist: []usize,
 
     fn init(a: std.mem.Allocator, cfg: AllowlistConfig) !AllowlistHits {
         const np = try a.alloc(usize, cfg.non_package_dirs.len);
@@ -123,11 +202,15 @@ const AllowlistHits = struct {
         const gl = try a.alloc(usize, cfg.generated_local_headers.len);
         errdefer a.free(gl);
         @memset(gl, 0);
+        const ht = try a.alloc(usize, cfg.hw_trig_allowlist.len);
+        errdefer a.free(ht);
+        @memset(ht, 0);
         return .{
             .non_package_dirs = np,
             .owned_aux_modules = oa,
             .build_option_modules = bo,
             .generated_local_headers = gl,
+            .hw_trig_allowlist = ht,
         };
     }
 
@@ -136,6 +219,7 @@ const AllowlistHits = struct {
         a.free(self.owned_aux_modules);
         a.free(self.build_option_modules);
         a.free(self.generated_local_headers);
+        a.free(self.hw_trig_allowlist);
     }
 };
 
@@ -263,6 +347,8 @@ pub const CheckError = error{
     CyclicManifestDependency,
     StaleTrackedException,
     StaleAllowlistEntry,
+    // R5
+    ForbiddenHardwareTrigCall,
     OutOfMemory,
 };
 
@@ -1048,7 +1134,246 @@ fn checkStaleAllowlists(allowlist: AllowlistConfig, hits: *const AllowlistHits) 
             if (first_err == null) first_err = error.StaleAllowlistEntry;
         }
     }
+    for (allowlist.hw_trig_allowlist, 0..) |ht, i| {
+        if (hits.hw_trig_allowlist[i] == 0) {
+            logFail(allowlist.quiet, "[kernel-groups-check] R5 FAIL stale HW_TRIG_ALLOWLIST entry '{s}'\n", .{ht.rel_path});
+            if (first_err == null) first_err = error.StaleAllowlistEntry;
+        }
+    }
     if (first_err) |e| return e;
+}
+
+const HwTrigKind = enum {
+    sincos,
+    exp2,
+};
+
+fn isIdentStart(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_';
+}
+
+fn isIdentCont(c: u8) bool {
+    return isIdentStart(c) or (c >= '0' and c <= '9');
+}
+
+fn classifyHwTrigIdent(ident: []const u8) ?HwTrigKind {
+    if (std.mem.eql(u8, ident, "sin") or
+        std.mem.eql(u8, ident, "cos") or
+        std.mem.eql(u8, ident, "sinf") or
+        std.mem.eql(u8, ident, "cosf") or
+        std.mem.eql(u8, ident, "__sinf") or
+        std.mem.eql(u8, ident, "__cosf") or
+        std.mem.eql(u8, ident, "qs_sin_f32") or
+        std.mem.eql(u8, ident, "qs_cos_f32") or
+        std.mem.eql(u8, ident, "qs_sin_precise_f32") or
+        std.mem.eql(u8, ident, "qs_cos_precise_f32"))
+    {
+        return .sincos;
+    }
+    if (std.mem.eql(u8, ident, "exp2") or
+        std.mem.eql(u8, ident, "exp2f") or
+        std.mem.eql(u8, ident, "qs_exp2_f32") or
+        std.mem.eql(u8, ident, "qs_exp2_precise_f32"))
+    {
+        return .exp2;
+    }
+    return null;
+}
+
+fn isExprKeyword(tok: []const u8) bool {
+    return std.mem.eql(u8, tok, "return") or
+        std.mem.eql(u8, tok, "else") or
+        std.mem.eql(u8, tok, "case") or
+        std.mem.eql(u8, tok, "throw");
+}
+
+pub const HwTrigCounts = struct {
+    sincos: usize = 0,
+    exp2: usize = 0,
+    first_line: usize = 0,
+    first_ident: []const u8 = "",
+    first_kind: HwTrigKind = .sincos,
+};
+
+/// Scan C++/MSL source for direct calls to hardware `sin`/`cos`/`exp2` outside comments,
+/// string/char literals, preprocessor directives, member accesses, and function declarations.
+pub fn countHwTrigCalls(bytes: []const u8) HwTrigCounts {
+    var counts: HwTrigCounts = .{};
+    var i: usize = 0;
+    var line: usize = 1;
+    var at_line_start = true;
+    var prev_was_type_ident = false;
+    var prev_was_member_op = false;
+    var prev_was_scope_op = false;
+
+    while (i < bytes.len) {
+        const c = bytes[i];
+        if (c == '\n') {
+            line += 1;
+            at_line_start = true;
+            i += 1;
+            continue;
+        }
+        if (c == ' ' or c == '\t' or c == '\r') {
+            i += 1;
+            continue;
+        }
+        // Line comment.
+        if (c == '/' and i + 1 < bytes.len and bytes[i + 1] == '/') {
+            i += 2;
+            while (i < bytes.len and bytes[i] != '\n') : (i += 1) {}
+            continue;
+        }
+        // Block comment.
+        if (c == '/' and i + 1 < bytes.len and bytes[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < bytes.len) : (i += 1) {
+                if (bytes[i] == '\n') line += 1;
+                if (bytes[i] == '*' and bytes[i + 1] == '/') {
+                    i += 2;
+                    break;
+                }
+            }
+            continue;
+        }
+        // Preprocessor directive line (respecting `\` continuations).
+        if (at_line_start and c == '#') {
+            at_line_start = false;
+            prev_was_type_ident = false;
+            prev_was_member_op = false;
+            prev_was_scope_op = false;
+            while (i < bytes.len) {
+                if (bytes[i] == '\\' and i + 1 < bytes.len and bytes[i + 1] == '\n') {
+                    line += 1;
+                    i += 2;
+                    continue;
+                }
+                if (bytes[i] == '\\' and i + 2 < bytes.len and bytes[i + 1] == '\r' and bytes[i + 2] == '\n') {
+                    line += 1;
+                    i += 3;
+                    continue;
+                }
+                if (bytes[i] == '\n') break;
+                i += 1;
+            }
+            continue;
+        }
+        at_line_start = false;
+        // String or char literal.
+        if (c == '"' or c == '\'') {
+            const quote = c;
+            i += 1;
+            while (i < bytes.len) {
+                if (bytes[i] == '\\' and i + 1 < bytes.len) {
+                    if (bytes[i + 1] == '\n') line += 1;
+                    i += 2;
+                    continue;
+                }
+                if (bytes[i] == '\n') line += 1;
+                if (bytes[i] == quote) {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            prev_was_type_ident = false;
+            prev_was_member_op = false;
+            prev_was_scope_op = false;
+            continue;
+        }
+        if (c == ':' and i + 1 < bytes.len and bytes[i + 1] == ':') {
+            prev_was_scope_op = true;
+            prev_was_member_op = false;
+            prev_was_type_ident = false;
+            i += 2;
+            continue;
+        }
+        if (c == '.' or (c == '-' and i + 1 < bytes.len and bytes[i + 1] == '>')) {
+            prev_was_member_op = true;
+            prev_was_scope_op = false;
+            prev_was_type_ident = false;
+            i += if (c == '.') @as(usize, 1) else @as(usize, 2);
+            continue;
+        }
+        if (isIdentStart(c)) {
+            const start = i;
+            i += 1;
+            while (i < bytes.len and isIdentCont(bytes[i])) : (i += 1) {}
+            const ident = bytes[start..i];
+            // Peek ahead past horizontal whitespace for '('.
+            var j = i;
+            while (j < bytes.len and (bytes[j] == ' ' or bytes[j] == '\t')) : (j += 1) {}
+            const is_call_paren = j < bytes.len and bytes[j] == '(';
+            const is_decl = prev_was_type_ident and !prev_was_scope_op;
+            if (is_call_paren and !prev_was_member_op and !is_decl) {
+                if (classifyHwTrigIdent(ident)) |kind| {
+                    if (counts.sincos == 0 and counts.exp2 == 0) {
+                        counts.first_line = line;
+                        counts.first_ident = ident;
+                        counts.first_kind = kind;
+                    }
+                    switch (kind) {
+                        .sincos => counts.sincos += 1,
+                        .exp2 => counts.exp2 += 1,
+                    }
+                }
+            }
+            // Only mark as potential return type if not followed by `::` (which starts a qualifier)
+            // and not an expression keyword (`return`, `else`, `case`, `throw`).
+            var k = i;
+            while (k < bytes.len and (bytes[k] == ' ' or bytes[k] == '\t')) : (k += 1) {}
+            const followed_by_scope = k + 1 < bytes.len and bytes[k] == ':' and bytes[k + 1] == ':';
+            prev_was_type_ident = !followed_by_scope and !is_call_paren and !isExprKeyword(ident);
+            prev_was_member_op = false;
+            prev_was_scope_op = false;
+            continue;
+        }
+        // Any other punctuation resets identifier-type state.
+        prev_was_type_ident = false;
+        prev_was_member_op = false;
+        prev_was_scope_op = false;
+        i += 1;
+    }
+    return counts;
+}
+
+fn checkHwTrigCalls(
+    rel: []const u8,
+    bytes: []const u8,
+    allowlist: AllowlistConfig,
+    hits: *AllowlistHits,
+) CheckError!void {
+    const counts = countHwTrigCalls(bytes);
+    for (allowlist.hw_trig_allowlist, 0..) |entry, idx| {
+        if (std.mem.eql(u8, entry.rel_path, rel)) {
+            hits.hw_trig_allowlist[idx] += 1;
+            if (counts.sincos > entry.sincos_calls or counts.exp2 > entry.exp2_calls) {
+                logFail(
+                    allowlist.quiet,
+                    "[kernel-groups-check] R5 FAIL {s}: hardware sin/cos={d}, exp2={d} exceeds allowlist ({d}, {d}); new Quicksilver-owned kernels must use qs_rope_math.h\n",
+                    .{ rel, counts.sincos, counts.exp2, entry.sincos_calls, entry.exp2_calls },
+                );
+                return error.ForbiddenHardwareTrigCall;
+            }
+            if (allowlist.check_stale and (counts.sincos < entry.sincos_calls or counts.exp2 < entry.exp2_calls)) {
+                logFail(
+                    allowlist.quiet,
+                    "[kernel-groups-check] R5 FAIL stale HW_TRIG_ALLOWLIST '{s}': observed sin/cos={d}, exp2={d} < allowlist ({d}, {d})\n",
+                    .{ rel, counts.sincos, counts.exp2, entry.sincos_calls, entry.exp2_calls },
+                );
+                return error.StaleAllowlistEntry;
+            }
+            return;
+        }
+    }
+    if (counts.sincos > 0 or counts.exp2 > 0) {
+        logFail(
+            allowlist.quiet,
+            "[kernel-groups-check] R5 FAIL {s}:{d}: forbidden hardware {s} call '{s}' (sin/cos={d}, exp2={d}); Quicksilver-owned kernels must use qs_rope_math.h\n",
+            .{ rel, counts.first_line, @tagName(counts.first_kind), counts.first_ident, counts.sincos, counts.exp2 },
+        );
+        return error.ForbiddenHardwareTrigCall;
+    }
 }
 
 fn isCppLike(name: []const u8) bool {
@@ -1189,6 +1514,7 @@ const PackageScanVisitor = struct {
             const bytes = try fsopen.readAlloc(a, dir_fd, name, .{ .source = .project, .max_bytes = 4 * 1024 * 1024 });
             defer a.free(bytes);
             try scanCppIncludes(a, self.packages, self.kernel_groups, self.pkg, rel, bytes, self.allowlist, self.hits);
+            try checkHwTrigCalls(rel, bytes, self.allowlist, self.hits);
         }
     }
 };
@@ -1915,6 +2241,24 @@ pub fn checkTree(
         walkGroupTree(a, gdir.fd, rel, &pkg_v) catch |err| {
             recordErr(&first_err, err);
         };
+    }
+
+    // ── R5: also check src/metal/qs_prelude.h when present in repo_root_fd ──
+    if (fsopen.openDirBeneath(a, repo_root_fd, "src/metal")) |metal_dir_val| {
+        var metal_dir = metal_dir_val;
+        defer metal_dir.close();
+        if (fsopen.readAlloc(a, metal_dir.fd, "qs_prelude.h", .{ .source = .project, .max_bytes = 4 * 1024 * 1024 })) |prelude_bytes| {
+            defer a.free(prelude_bytes);
+            checkHwTrigCalls("src/metal/qs_prelude.h", prelude_bytes, allowlist, &hits) catch |err| {
+                recordErr(&first_err, err);
+            };
+        } else |err| switch (err) {
+            error.NotFound => {},
+            else => recordErr(&first_err, err),
+        }
+    } else |err| switch (err) {
+        error.NotFound => {},
+        else => recordErr(&first_err, err),
     }
 
     validatePackages(a, packages.items, exceptions, q) catch |err| {
@@ -2743,6 +3087,7 @@ test "kernel-groups-check: R4 enforces KERNEL_UNITS header ownership, qs_fusion_
             .owned_aux_modules = &.{},
             .build_option_modules = &.{},
             .generated_local_headers = &.{},
+            .hw_trig_allowlist = &.{},
             .check_stale = true,
             .quiet = true,
         };
@@ -2756,6 +3101,7 @@ test "kernel-groups-check: R4 enforces KERNEL_UNITS header ownership, qs_fusion_
             .owned_aux_modules = &.{.{ .mod = "unused_aux", .pkg = "quickgroup-common" }},
             .build_option_modules = &.{},
             .generated_local_headers = &.{},
+            .hw_trig_allowlist = &.{},
             .check_stale = true,
             .quiet = true,
         };
@@ -2769,6 +3115,7 @@ test "kernel-groups-check: R4 enforces KERNEL_UNITS header ownership, qs_fusion_
             .owned_aux_modules = &.{},
             .build_option_modules = &.{"unused_opts"},
             .generated_local_headers = &.{},
+            .hw_trig_allowlist = &.{},
             .check_stale = true,
             .quiet = true,
         };
@@ -2782,12 +3129,111 @@ test "kernel-groups-check: R4 enforces KERNEL_UNITS header ownership, qs_fusion_
             .owned_aux_modules = &.{},
             .build_option_modules = &.{},
             .generated_local_headers = &.{.{ .pkg = "quickgroup-fusion", .header = "unused_gen.hpp" }},
+            .hw_trig_allowlist = &.{},
             .check_stale = true,
             .quiet = true,
         };
         try std.testing.expectError(
             error.StaleAllowlistEntry,
             runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, stale_gl),
+        );
+    }
+}
+
+test "kernel-groups-check: R5 rejects direct hardware sin/cos/exp2 in Quicksilver-owned kernels and qs_prelude.h" {
+    const a = std.testing.allocator;
+
+    // 1. Direct metal::sin/cos/exp2 or unqualified sin/cos/exp2 or qs_cos_f32 in a group kernel fails closed.
+    for ([_][]const u8{
+        "kernel void k() { float y = metal::sin(1.0f); }\n",
+        "kernel void k() { float y = metal::fast::cos(1.0f); }\n",
+        "kernel void k() { float y = metal::exp2(1.0f); }\n",
+        "kernel void k() { float y = cos(1.0f); }\n",
+        "kernel void k() { float y = qs_sin_f32(1.0f); }\n",
+        "kernel void k() { float y = qs_exp2_f32(1.0f); }\n",
+    }) |bad_src| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/qs_llm_core.qk.hpp", bad_src);
+        try std.testing.expectError(
+            error.ForbiddenHardwareTrigCall,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
+
+    // 2. Direct hardware call in src/metal/qs_prelude.h fails closed, while qs_rope_math.h delegation passes.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(
+            a,
+            tmp.dir.handle,
+            "repo/src/metal/qs_prelude.h",
+            "namespace metal {\nMETAL_FUNC bfloat16_t sin(bfloat16_t x) { return bfloat16_t(metal::sin(float(x))); }\n}\n",
+        );
+        try std.testing.expectError(
+            error.ForbiddenHardwareTrigCall,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+
+        try writeTmpFile(
+            a,
+            tmp.dir.handle,
+            "repo/src/metal/qs_prelude.h",
+            "namespace metal {\n// comment mentioning metal::sin(x) and exp2(x)\nMETAL_FUNC bfloat16_t sin(bfloat16_t x) { return qs_rope_df_to_bf16(qs_rope_df_sincos_f32(float(x)).b); }\n}\n",
+        );
+        try runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST);
+    }
+
+    // 3. Exceeding allowlist count fails closed, and under-shooting fails closed as stale.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(
+            a,
+            tmp.dir.handle,
+            "repo/packages/groups/llm/kernels/qs_llm_core.qk.hpp",
+            "kernel void k() { float y = metal::sin(1.0f) + metal::cos(1.0f); }\n",
+        );
+        const cap_one = AllowlistConfig{
+            .non_package_dirs = &.{"qwen4"},
+            .owned_aux_modules = &.{},
+            .build_option_modules = &.{},
+            .generated_local_headers = &.{},
+            .hw_trig_allowlist = &.{.{
+                .rel_path = "packages/groups/llm/kernels/qs_llm_core.qk.hpp",
+                .sincos_calls = 1,
+                .exp2_calls = 0,
+                .reason = "test cap",
+            }},
+            .check_stale = true,
+            .quiet = true,
+        };
+        try std.testing.expectError(
+            error.ForbiddenHardwareTrigCall,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, cap_one),
+        );
+
+        const cap_three = AllowlistConfig{
+            .non_package_dirs = &.{"qwen4"},
+            .owned_aux_modules = &.{},
+            .build_option_modules = &.{},
+            .generated_local_headers = &.{},
+            .hw_trig_allowlist = &.{.{
+                .rel_path = "packages/groups/llm/kernels/qs_llm_core.qk.hpp",
+                .sincos_calls = 3,
+                .exp2_calls = 0,
+                .reason = "test stale",
+            }},
+            .check_stale = true,
+            .quiet = true,
+        };
+        try std.testing.expectError(
+            error.StaleAllowlistEntry,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, cap_three),
         );
     }
 }
