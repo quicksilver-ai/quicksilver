@@ -432,43 +432,37 @@ test "quicktok: D10 single-owner normalizer, D4 SHA-256 allowlist, {% generation
 
         try std.testing.expectError(
             error.UnsupportedContentPart,
-            qt.normalizeChatRequestAlloc(
-                gpa,
+            qt.normalizeChatRequestAlloc(gpa,
                 \\{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/x.png"}}]}]}
             ),
         );
         try std.testing.expectError(
             error.UnsupportedFeature,
-            qt.normalizeChatRequestAlloc(
-                gpa,
+            qt.normalizeChatRequestAlloc(gpa,
                 \\{"messages":[{"role":"user","content":"hi"}],"continue_final_message":true}
             ),
         );
         try std.testing.expectError(
             error.UnsupportedFeature,
-            qt.normalizeChatRequestAlloc(
-                gpa,
+            qt.normalizeChatRequestAlloc(gpa,
                 \\{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"continue_final_message":true}}
             ),
         );
         try std.testing.expectError(
             error.UnsupportedFeature,
-            qt.normalizeChatRequestAlloc(
-                gpa,
+            qt.normalizeChatRequestAlloc(gpa,
                 \\{"messages":[{"role":"user","content":"hi"}],"documents":[{"title":"a"}]}
             ),
         );
         try std.testing.expectError(
             error.UnsupportedFeature,
-            qt.normalizeChatRequestAlloc(
-                gpa,
+            qt.normalizeChatRequestAlloc(gpa,
                 \\{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"documents":[{"title":"a"}]}}
             ),
         );
         try std.testing.expectError(
             error.InvalidArg,
-            qt.normalizeChatRequestAlloc(
-                gpa,
+            qt.normalizeChatRequestAlloc(gpa,
                 \\{"messages":[{"role":"assistant","content":null,"tool_calls":[{"function":{"name":"f","arguments":"{bad"}}]}]}
             ),
         );
@@ -512,8 +506,7 @@ test "quicktok: D10 single-owner normalizer, D4 SHA-256 allowlist, {% generation
         var smol = try qt.Template.open(gpa, SMOLLM2_TEMPLATE, null);
         defer smol.deinit();
 
-        const norm = try qt.normalizeChatRequestAlloc(
-            gpa,
+        const norm = try qt.normalizeChatRequestAlloc(gpa,
             \\{"messages":[{"role":"user","content":"Hello!"}]}
         );
         defer gpa.free(norm);
@@ -530,7 +523,7 @@ test "quicktok: D10 single-owner normalizer, D4 SHA-256 allowlist, {% generation
             smol.renderAlloc(
                 gpa,
                 \\{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"continue_final_message":true}}
-                ,
+            ,
                 null,
             ),
         );
@@ -539,7 +532,7 @@ test "quicktok: D10 single-owner normalizer, D4 SHA-256 allowlist, {% generation
             smol.renderAlloc(
                 gpa,
                 \\{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}]}
-                ,
+            ,
                 null,
             ),
         );
@@ -550,8 +543,7 @@ test "quicktok: D10 single-owner normalizer, D4 SHA-256 allowlist, {% generation
         var tiny = try qt.Template.open(gpa, TINYLLAMA_TEMPLATE, "{\"eos_token\":{\"content\":\"</s>\"}}");
         defer tiny.deinit();
 
-        const norm = try qt.normalizeChatRequestAlloc(
-            gpa,
+        const norm = try qt.normalizeChatRequestAlloc(gpa,
             \\{"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Hi"}]}
         );
         defer gpa.free(norm);
@@ -589,8 +581,7 @@ test "quicktok: D10 single-owner normalizer, D4 SHA-256 allowlist, {% generation
         defer gpa.free(cfg_json);
         try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = cfg_json });
 
-        const norm = try qt.normalizeChatRequestAlloc(
-            gpa,
+        const norm = try qt.normalizeChatRequestAlloc(gpa,
             \\{"messages":[{"role":"user","content":"Ping"}]}
         );
         defer gpa.free(norm);
@@ -680,8 +671,7 @@ test "quicktok: D10 single-owner normalizer, D4 SHA-256 allowlist, {% generation
         const worker = struct {
             fn f(c: *Ctx) void {
                 for (0..32) |_| {
-                    const norm = qt.normalizeChatRequestAlloc(
-                        c.gpa,
+                    const norm = qt.normalizeChatRequestAlloc(c.gpa,
                         \\{"messages":[{"role":"user","content":[{"type":"text","text":"Hi"}]}]}
                     ) catch {
                         c.failed.store(true, .release);
@@ -910,6 +900,77 @@ test "quicktok: loader refuses unsupported model, normalizer, pre_tokenizer, dec
         try expectUnsupportedTokenizer(io, gpa, bad_norm_at);
     }
 
+    // 7b. Cross-stage family consistency pins & direct `validateDecoder` `decoder: null` pin.
+    {
+        const expectUnsupportedWithDiag = struct {
+            fn check(io_arg: std.Io, alloc: Allocator, json_bytes: []const u8, expected_substr: []const u8) !void {
+                if (qt.Tokenizer.openJsonBytes(io_arg, alloc, json_bytes)) |tok_val| {
+                    var tok = tok_val;
+                    tok.deinit();
+                    return error.TestExpectedError;
+                } else |err| {
+                    try std.testing.expectEqual(error.UnsupportedFeature, err);
+                }
+                const msg = try qt.lastErrorAlloc(alloc);
+                defer alloc.free(msg);
+                try std.testing.expect(std.mem.indexOf(u8, msg, expected_substr) != null);
+            }
+        }.check;
+
+        // ByteLevel decoder + valid TinyLlama metaspace normalizer -> refused by cross-stage check.
+        const tinyllama_norm =
+            \\  "normalizer": {
+            \\    "type": "Sequence",
+            \\    "normalizers": [
+            \\      { "type": "Prepend", "prepend": "▁" },
+            \\      { "type": "Replace", "pattern": { "String": " " }, "content": "▁" }
+            \\    ]
+            \\  },
+        ;
+        const bl_with_sp_norm = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_BPE_SPECIAL_JSON, "  \"normalizer\": null,", tinyllama_norm);
+        defer gpa.free(bl_with_sp_norm);
+        try expectUnsupportedWithDiag(io, gpa, bl_with_sp_norm, "stage combination for ByteLevel");
+
+        // ByteLevel decoder + no pre_tokenizer -> refused by cross-stage check.
+        const orig_bl_pt =
+            \\  "pre_tokenizer": {
+            \\    "type": "ByteLevel",
+            \\    "add_prefix_space": false,
+            \\    "trim_offsets": true,
+            \\    "use_regex": true
+            \\  },
+        ;
+        const bl_no_pt = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_BPE_SPECIAL_JSON, orig_bl_pt, "  \"pre_tokenizer\": null,");
+        defer gpa.free(bl_no_pt);
+        try expectUnsupportedWithDiag(io, gpa, bl_no_pt, "stage combination for ByteLevel");
+
+        // SentencePiece decoder + ByteLevel pre_tokenizer -> refused by cross-stage check.
+        const sp_with_bl_pt = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_METASPACE_BYTEFALLBACK_JSON, "  \"pre_tokenizer\": null,", orig_bl_pt);
+        defer gpa.free(sp_with_bl_pt);
+        try expectUnsupportedWithDiag(io, gpa, sp_with_bl_pt, "stage combination for SentencePiece");
+
+        // SentencePiece decoder + NFC normalizer (no metaspace) -> refused by cross-stage check.
+        const sp_with_nfc = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_METASPACE_BYTEFALLBACK_JSON, tinyllama_norm, "  \"normalizer\": { \"type\": \"NFC\" },");
+        defer gpa.free(sp_with_nfc);
+        try expectUnsupportedWithDiag(io, gpa, sp_with_nfc, "stage combination for SentencePiece");
+
+        // `decoder: null` with valid TinyLlama normalizer and `pre_tokenizer: null` -> refused directly by validateDecoder.
+        const orig_sp_dec =
+            \\  "decoder": {
+            \\    "type": "Sequence",
+            \\    "decoders": [
+            \\      { "type": "Replace", "pattern": { "String": "▁" }, "content": " " },
+            \\      { "type": "ByteFallback" },
+            \\      { "type": "Fuse" },
+            \\      { "type": "Strip", "content": " ", "start": 1, "stop": 0 }
+            \\    ]
+            \\  },
+        ;
+        const sp_null_dec = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_METASPACE_BYTEFALLBACK_JSON, orig_sp_dec, "  \"decoder\": null,");
+        defer gpa.free(sp_null_dec);
+        try expectUnsupportedWithDiag(io, gpa, sp_null_dec, "unsupported tokenizer decoder");
+    }
+
     // 8. Positive unit pins: TemplateProcessing EOS append and >16-token DecodeStream window slide.
     {
         const eos_json = try std.mem.replaceOwned(
@@ -920,7 +981,7 @@ test "quicktok: loader refuses unsupported model, normalizer, pre_tokenizer, dec
             \\      { "SpecialToken": { "id": "<bos>", "type_id": 0 } },
             \\      { "Sequence": { "id": "A", "type_id": 0 } }
             \\    ],
-            ,
+        ,
             \\    "single": [
             \\      { "SpecialToken": { "id": "<bos>", "type_id": 0 } },
             \\      { "Sequence": { "id": "A", "type_id": 0 } },
@@ -934,7 +995,7 @@ test "quicktok: loader refuses unsupported model, normalizer, pre_tokenizer, dec
             gpa,
             eos_json,
             \\      "<bos>": { "id": "<bos>", "ids": [1], "tokens": ["<bos>"] }
-            ,
+        ,
             \\      "<bos>": { "id": "<bos>", "ids": [1], "tokens": ["<bos>"] },
             \\      "<|end|>": { "id": "<|end|>", "ids": [2], "tokens": ["<|end|>"] }
             ,
