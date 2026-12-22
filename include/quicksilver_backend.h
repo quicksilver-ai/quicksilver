@@ -353,6 +353,8 @@ typedef struct QsBackendVTable {
     // thread; never runs on a failed `cmd_commit_async` or uncommitted `cmd_release`).
     int (*cmd_add_completed_handler)(void* cmd, QsBackendCmdCompletedFn fn, void* ctx);
     int (*cmd_commit_async)(void* cmd);
+    // `cmd_wait` MUST return 0 only when the completion handler's terminal `status` is 0
+    // (never 0 on a GPU fault or `QS_BACKEND_CMD_STATUS_NOT_TERMINAL`).
     int (*cmd_wait)(void* cmd, QsBackendTiming* out_timing);
     int (*cmd_commit_and_wait)(void* cmd, QsBackendTiming* out_timing);
     void (*cmd_release)(void* cmd);

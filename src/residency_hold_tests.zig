@@ -5111,3 +5111,98 @@ test "#1130: setBufferHeld and setTensorAccess keep bound_inline_mask and custom
         try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
     }
 }
+
+test "encoder: commitAsync post-promotion failure retires CmdState so phase is not committed and Step.finish never waits" {
+    const hc = try createFakeHc();
+    defer hc.destroy();
+
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    const FailSite = enum { register_id, add_handler, commit_async };
+    inline for (.{ FailSite.register_id, FailSite.add_handler, FailSite.commit_async }) |site| {
+        FakeBackend.reset();
+        qs.encoder.setTestFailRegisterIdForTest(site == .register_id);
+        defer qs.encoder.setTestFailRegisterIdForTest(false);
+        if (site == .add_handler) {
+            FakeBackend.g_fail_hook.store(true, .release);
+        } else if (site == .commit_async) {
+            FakeBackend.g_fail_commit.store(true, .release);
+        }
+        const slots_before = qs.encoder.cmdStatesLiveCountForTest();
+        var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+        defer cb.release();
+
+        const want_err: Error = switch (site) {
+            .register_id => Error.OutOfMemory,
+            .add_handler => Error.UnsupportedOperation,
+            .commit_async => Error.CommandBufferCommitFailed,
+        };
+        try std.testing.expectError(want_err, cb.commitAsync());
+        // Post-promotion failure must retire CmdState immediately: never stays .committed,
+        // wait() fails without calling backend cmdWait, and slot count returns to baseline.
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, null), cb.phase());
+        try std.testing.expectEqual(slots_before, qs.encoder.cmdStatesLiveCountForTest());
+        try std.testing.expectError(Error.UnsupportedOperation, cb.wait());
+        try std.testing.expectEqual(@as(u32, 0), FakeBackend.g_cmd_waits.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0), hc.inflightHandlers());
+    }
+
+    // Step.submit() failing in cmdCommitAsync must NOT cause Step.finish() to call cmd.wait().
+    {
+        FakeBackend.reset();
+        FakeBackend.g_fail_commit.store(true, .release);
+        var dev_vt = FakeBackend.vt_with_handler;
+        const DevMock = struct {
+            var fake_buf_mem: [16384]u8 align(16) = @splat(0);
+            fn devInit(_: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*anyopaque {
+                out_info.* = .{
+                    .max_buffer_bytes = 64 * 1024 * 1024,
+                    .recommended_working_set_bytes = 64 * 1024 * 1024,
+                    .has_unified_memory = true,
+                };
+                return @ptrFromInt(0x3000);
+            }
+            fn devRelease(_: *anyopaque) void {}
+            fn streamCreate(_: *anyopaque) Error!*anyopaque {
+                return @ptrFromInt(0x3100);
+            }
+            fn streamRelease(_: *anyopaque) void {}
+            fn bufAlloc(_: *anyopaque, len: usize, domain: hal.MemoryDomain) Error!hal.RawBuffer {
+                return .{ .raw = @ptrCast(&fake_buf_mem[0]), .host_ptr = &fake_buf_mem, .len = len, .domain = domain };
+            }
+            fn bufRelease(_: *anyopaque) void {}
+        };
+        dev_vt.deviceInitDefault = DevMock.devInit;
+        dev_vt.deviceRelease = DevMock.devRelease;
+        dev_vt.streamCreate = DevMock.streamCreate;
+        dev_vt.streamRelease = DevMock.streamRelease;
+        dev_vt.bufferAlloc = DevMock.bufAlloc;
+        dev_vt.bufferRelease = DevMock.bufRelease;
+
+        var prof: qs.quickdevice.DeviceProfile = .{};
+        defer prof.deinit(std.testing.allocator);
+        try prof.setField(std.testing.allocator, .os, .macos, .host);
+        try prof.setField(std.testing.allocator, .unified_memory, true, .host);
+        try prof.setField(std.testing.allocator, .page_size, 16384, .host);
+        try prof.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+        try prof.setField(std.testing.allocator, .total_memory_bytes, 64 * 1024 * 1024, .host);
+        try prof.setField(std.testing.allocator, .recommended_working_set_bytes, 64 * 1024 * 1024, .host);
+        const facts = try qs.device_facts.initForTest(&prof);
+        defer qs.device_facts.deinitForTest(facts);
+        var ctx = try qs.Context.initForTest(std.testing.allocator, &dev_vt, facts);
+        defer ctx.deinit();
+        var arena = try ctx.createArena(16384);
+        defer arena.deinit();
+
+        var step = try qs.llm.Step.begin(&ctx, &arena);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+
+        try std.testing.expectError(Error.CommandBufferCommitFailed, step.submit());
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, null), step.cmd.phase());
+        try step.finish();
+        try std.testing.expectEqual(@as(u32, 0), FakeBackend.g_cmd_waits.load(.acquire));
+    }
+}

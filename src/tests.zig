@@ -5721,7 +5721,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
 
     // 6. Failed backend calls (R2-5):
     //    - beginCompute failure stays recording;
-    //    - commitAsync failure moves to committed so release() drains on CUDA;
+    //    - commitAsync post-promotion failure retires CmdState & releases once (never stays committed);
     //    - commitAndWait / wait failure moves to done (stale copy refused).
     {
         Counting.reset();
@@ -5733,9 +5733,11 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
 
         Counting.fail_commit_async = true;
         try std.testing.expectError(qs.Error.CommandBufferCommitFailed, cb.commitAsync());
-        try std.testing.expectEqual(qs.encoder.Phase.committed, cb.phase().?);
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, null), cb.phase());
+        try std.testing.expectEqual(@as(usize, 1), Counting.cmd_release_calls);
         const before_dup = Counting.calls;
-        try std.testing.expectError(qs.Error.CommandBufferCommitFailed, cb.commitAsync());
+        try std.testing.expectError(qs.Error.UnsupportedOperation, cb.commitAsync());
+        try std.testing.expectError(qs.Error.UnsupportedOperation, cb.wait());
         try std.testing.expectEqual(before_dup, Counting.calls);
         cb.release();
         try std.testing.expectEqual(@as(usize, 1), Counting.cmd_release_calls);
