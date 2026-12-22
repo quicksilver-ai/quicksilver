@@ -767,12 +767,13 @@ pub fn addConsumerGraphAudit(
             qs_include_real = col.canonicalizeCachePath(qd.builder.root, "include");
         }
         auth_qs_builders.put(b.allocator, qd.builder, {}) catch @panic("OOM");
-        // Collect every builder owned by quicksilver and its transitive leaf packages from `qd.module("quicksilver")`.
-        const qs_root_mod = qd.module("quicksilver");
+        // Collect every builder owned by quicksilver and its transitive leaf packages from all exported modules.
         var qmods: std.ArrayListUnmanaged(*Module) = .empty;
         var qseen: std.AutoHashMapUnmanaged(*Module, void) = .empty;
-        qseen.put(b.allocator, qs_root_mod, {}) catch @panic("OOM");
-        qmods.append(b.allocator, qs_root_mod) catch @panic("OOM");
+        for (qd.builder.modules.values()) |exp_mod| {
+            const gop = qseen.getOrPut(b.allocator, exp_mod) catch @panic("OOM");
+            if (!gop.found_existing) qmods.append(b.allocator, exp_mod) catch @panic("OOM");
+        }
         var qi: usize = 0;
         while (qi < qmods.items.len) : (qi += 1) {
             const qm = qmods.items[qi];
@@ -2153,4 +2154,162 @@ pub fn addQpkPathsSteps(b: *std.Build, opts: QpkPathsOptions) void {
         const msg = formatTsvDiff(b.allocator, opts.output_rel, rendered, disk_bytes);
         check_step.dependOn(&b.addFail(msg).step);
     }
+}
+
+pub const NamedExtraModule = struct {
+    name: []const u8,
+    mod: *Module,
+};
+
+pub const PackageGraphImportsOptions = struct {
+    step_name: []const u8 = "package-graph-imports",
+    /// Extra modules to walk in addition to `b.top_level_steps` and `b.modules`
+    /// (for configure-only coverage of option-gated modules).
+    extra_modules: []const *Module = &.{},
+    /// Extra named exports `(name -> mod)` to record if not already in `b.modules`.
+    extra_named: []const NamedExtraModule = &.{},
+    /// Placeholder modules representing external adapters (emitted as `<external>`).
+    external_modules: []const *Module = &.{},
+};
+
+pub const PackageGraphImportsResult = struct {
+    step: *Step,
+    imports_tsv: LazyPath,
+};
+
+fn toRepoRelOrExternal(repo_root_real: []const u8, abs_path: []const u8) []const u8 {
+    if (std.mem.eql(u8, abs_path, repo_root_real)) return ".";
+    if (pathIsInside(abs_path, repo_root_real)) {
+        const prefix_len = if (repo_root_real.len > 0 and repo_root_real[repo_root_real.len - 1] == '/')
+            repo_root_real.len
+        else
+            repo_root_real.len + 1;
+        const rel = abs_path[prefix_len..];
+        if (std.mem.startsWith(u8, rel, ".quickpack/") or std.mem.eql(u8, rel, ".quickpack")) {
+            return "<external>";
+        }
+        return rel;
+    }
+    return "<external>";
+}
+
+fn recordImportEdgeRows(
+    b: *std.Build,
+    col: *Collector,
+    repo_root_real: []const u8,
+    external_set: *const std.AutoHashMapUnmanaged(*Module, void),
+    rows: *std.StringHashMapUnmanaged(void),
+    import_name: []const u8,
+    target_mod: *Module,
+) void {
+    const appendRow = struct {
+        fn put(a: std.mem.Allocator, r: *std.StringHashMapUnmanaged(void), name: []const u8, target: []const u8, from_gen: bool) void {
+            const line = std.fmt.allocPrint(a, "{s}\t{s}\t{d}", .{ name, target, @as(u8, if (from_gen) 1 else 0) }) catch @panic("OOM");
+            r.put(a, line, {}) catch @panic("OOM");
+        }
+    }.put;
+
+    if (external_set.contains(target_mod)) {
+        appendRow(b.allocator, rows, import_name, "<external>", true);
+        return;
+    }
+
+    const rsf = target_mod.root_source_file orelse return;
+    if (rsf == .generated) {
+        const idx: usize = @backingInt(rsf.generated.index);
+        if (idx < b.graph.generated_files.items.len) {
+            const producer: *Step = b.graph.generated_files.items[idx];
+            if (producer.tag == .options) {
+                appendRow(b.allocator, rows, import_name, "<options>", true);
+                return;
+            }
+        }
+    }
+
+    var tr: TraceResult = .{};
+    var sg: std.AutoHashMapUnmanaged(usize, void) = .empty;
+    const is_gen_root = (rsf == .generated);
+    col.traceLazyPath(rsf, target_mod.owner, .source, import_name, &tr, &sg, is_gen_root);
+
+    if (tr.origins.items.len == 0) {
+        if (tr.inline_only) {
+            if (col.canonicalizeCachePath(target_mod.owner.root, "")) |owner_real| {
+                appendRow(b.allocator, rows, import_name, toRepoRelOrExternal(repo_root_real, owner_real), true);
+            }
+        }
+        return;
+    }
+
+    for (tr.origins.items) |o| {
+        const rel = toRepoRelOrExternal(repo_root_real, o.path);
+        appendRow(b.allocator, rows, import_name, rel, o.from_generated or is_gen_root);
+    }
+}
+
+/// Walks the configured root `std.Build` graph and emits a sorted, deduplicated
+/// `imports.tsv` mapping every Zig `@import` name to its target source path(s)
+/// (or `<options>` / `<external>`) and `from_generated` flag (#905 A1).
+pub fn addPackageGraphImports(b: *std.Build, opts: PackageGraphImportsOptions) PackageGraphImportsResult {
+    var col: Collector = .{
+        .b = b,
+        .qs_builder = b,
+        .arena = b.allocator,
+        .io = b.graph.io,
+    };
+    col.walkAll();
+    for (opts.extra_modules) |m| col.walkModule(m);
+    for (opts.extra_named) |ne| col.walkModule(ne.mod);
+
+    var external_set: std.AutoHashMapUnmanaged(*Module, void) = .empty;
+    for (opts.external_modules) |m| external_set.put(b.allocator, m, {}) catch @panic("OOM");
+
+    const step = b.step(opts.step_name, "Emit configured Zig import-to-target map (imports.tsv) for package-deps-check (#905)");
+    const repo_root_real = col.canonicalizeCachePath(b.root, "") orelse {
+        const fail = b.addFail("package-graph-imports: cannot resolve repository root");
+        step.dependOn(&fail.step);
+        const wf = b.addWriteFiles();
+        return .{ .step = step, .imports_tsv = wf.add("imports.tsv", "") };
+    };
+
+    var rows: std.StringHashMapUnmanaged(void) = .empty;
+
+    for (col.modules.items) |mod| {
+        var it = mod.import_table.iterator();
+        while (it.next()) |kv| {
+            recordImportEdgeRows(b, &col, repo_root_real, &external_set, &rows, kv.key_ptr.*, kv.value_ptr.*);
+        }
+    }
+    {
+        var mit = b.modules.iterator();
+        while (mit.next()) |kv| {
+            recordImportEdgeRows(b, &col, repo_root_real, &external_set, &rows, kv.key_ptr.*, kv.value_ptr.*);
+        }
+    }
+    for (opts.extra_named) |ne| {
+        recordImportEdgeRows(b, &col, repo_root_real, &external_set, &rows, ne.name, ne.mod);
+    }
+
+    if (col.errors.items.len > 0) {
+        const fail = formatErrorsAndFailStep(b, "package-graph-imports failed:", col.errors.items);
+        step.dependOn(fail);
+        const wf = b.addWriteFiles();
+        return .{ .step = step, .imports_tsv = wf.add("imports.tsv", "") };
+    }
+
+    const sorted = sortUniqueStrings(b.allocator, &rows);
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    buf.appendSlice(b.allocator, "# import_name\ttarget_path\tfrom_generated\n") catch @panic("OOM");
+    for (sorted) |line| {
+        buf.appendSlice(b.allocator, line) catch @panic("OOM");
+        buf.append(b.allocator, '\n') catch @panic("OOM");
+    }
+
+    const wf = b.addWriteFiles();
+    const imports_lp = wf.add("imports.tsv", buf.items);
+    const install = b.addInstallFile(imports_lp, "share/package-graph/imports.tsv");
+    step.dependOn(&install.step);
+    return .{
+        .step = step,
+        .imports_tsv = imports_lp,
+    };
 }

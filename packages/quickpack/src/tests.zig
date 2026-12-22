@@ -7386,10 +7386,10 @@ test "listing cache and selectSharedTag ignore HEAD and refs/heads/* lines" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const repo_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/repo", .{&tmp.sub_path});
-    defer alloc.free(repo_dir);
     try tmp.dir.createDirPath(io, "repo");
     try tmp.dir.writeFile(io, .{ .sub_path = "repo/file.txt", .data = "ok\n" });
+    const repo_dir = try tmp.dir.realPathFileAlloc(io, "repo", alloc);
+    defer alloc.free(repo_dir);
 
     const tools_mod = @import("tools.zig");
     try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{ .git_args = &.{ "init", "-q", repo_dir }, .ceiling_dir = "." });
@@ -11583,4 +11583,178 @@ test "#466 F-P21: backend library names share one rule; unloadable refused, help
         defer alloc.free(wired_helper);
         try std.testing.expectEqualStrings("HELPER_PAYLOAD\n", wired_helper);
     }
+}
+
+test "#466 P19: root license_policy change invalidates retained roots on filtered install and remove" {
+    const resolution = @import("resolution.zig");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const host_os = if (@import("builtin").os.tag == .macos) "macos" else "linux";
+    const triple = manifest.TargetTriple{ .backend = "cpu", .os = host_os, .arch = "arm64" };
+    const sec_key = if (@import("builtin").os.tag == .macos) "cpu/macos/arm64" else "cpu/linux/arm64";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(cwd);
+    const orig_cwd = try alloc.dupeSentinel(u8, cwd, 0);
+    defer alloc.free(orig_cwd);
+    const root_z = try std.fmt.allocPrintSentinel(alloc, "{s}/.zig-cache/tmp/{s}", .{ cwd, &tmp.sub_path }, 0);
+    defer alloc.free(root_z);
+
+    // Three local path dependencies: one GPL-3.0-only (copyleft) and two MIT.
+    try tmp.dir.createDirPath(io, "pkg_gpl");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "pkg_gpl/quickpack.yaml",
+        .data = "package:\n  name: pkg_gpl\n  version: 1.0.0\n  license: GPL-3.0-only\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "pkg_gpl/LICENSE",
+        .data = "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n",
+    });
+
+    try tmp.dir.createDirPath(io, "pkg_mit");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "pkg_mit/quickpack.yaml",
+        .data = "package:\n  name: pkg_mit\n  version: 1.0.0\n  license: MIT\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "pkg_mit/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+
+    try tmp.dir.createDirPath(io, "pkg_extra");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "pkg_extra/quickpack.yaml",
+        .data = "package:\n  name: pkg_extra\n  version: 1.0.0\n  license: MIT\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "pkg_extra/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+
+    const yaml_allow_3 =
+        \\package:
+        \\  name: p19_app
+        \\  version: 0.1.0
+        \\licenses:
+        \\  allow_copyleft: true
+        \\libs:
+        \\  pkg_gpl:
+        \\    source: path
+        \\    path: pkg_gpl
+        \\  pkg_mit:
+        \\    source: path
+        \\    path: pkg_mit
+        \\  pkg_extra:
+        \\    source: path
+        \\    path: pkg_extra
+        \\
+    ;
+    const yaml_strict_3 =
+        \\package:
+        \\  name: p19_app
+        \\  version: 0.1.0
+        \\licenses:
+        \\  allow_copyleft: false
+        \\libs:
+        \\  pkg_gpl:
+        \\    source: path
+        \\    path: pkg_gpl
+        \\  pkg_mit:
+        \\    source: path
+        \\    path: pkg_mit
+        \\  pkg_extra:
+        \\    source: path
+        \\    path: pkg_extra
+        \\
+    ;
+    const yaml_strict_2_after_remove =
+        \\package:
+        \\  name: p19_app
+        \\  version: 0.1.0
+        \\libs:
+        \\  pkg_gpl:
+        \\    source: path
+        \\    path: pkg_gpl
+        \\  pkg_mit:
+        \\    source: path
+        \\    path: pkg_mit
+        \\
+    ;
+
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(root_z.ptr));
+    defer _ = std.c.chdir(orig_cwd.ptr);
+
+    // 1. Full install with allow_copyleft: true produces a complete lock.
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = yaml_allow_3 });
+    var m_allow = try manifest.Manifest.parseFromYaml(alloc, yaml_allow_3);
+    defer m_allow.deinit();
+    const inputs_allow = try resolution.prepare(&m_allow);
+    var lf = manifest.Lockfile.init(alloc);
+    defer lf.deinit();
+    _ = try fetcher.installTransactional(alloc, io, &m_allow, &lf, &.{}, "cpu", .{
+        .target_triple = triple,
+        .inputs_digest = inputs_allow,
+    });
+    try std.testing.expect(lf.findSection(sec_key).?.resolution != null);
+    _ = try resolution.checkFingerprint(&lf, &m_allow, triple, null, "qpk");
+
+    // 2. Control: filtered install of pkg_mit with UNCHANGED policy keeps lock complete.
+    _ = try fetcher.installTransactional(alloc, io, &m_allow, &lf, &.{"pkg_mit"}, "cpu", .{
+        .target_triple = triple,
+        .inputs_digest = inputs_allow,
+    });
+    try std.testing.expect(lf.findSection(sec_key).?.resolution != null);
+    _ = try resolution.checkFingerprint(&lf, &m_allow, triple, null, "qpk");
+
+    // 3. P19 filtered install probe: tighten policy to allow_copyleft: false and run filtered install of pkg_mit.
+    //    Retained sibling pkg_gpl was never re-checked under the new policy, so resolution MUST stay null
+    //    and --frozen (checkFingerprint) MUST refuse with IncompleteResolution.
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = yaml_strict_3 });
+    var m_strict = try manifest.Manifest.parseFromYaml(alloc, yaml_strict_3);
+    defer m_strict.deinit();
+    const inputs_strict = try resolution.prepare(&m_strict);
+    _ = try fetcher.installTransactional(alloc, io, &m_strict, &lf, &.{"pkg_mit"}, "cpu", .{
+        .target_triple = triple,
+        .inputs_digest = inputs_strict,
+    });
+    try std.testing.expect(lf.findSection(sec_key).?.resolution == null);
+    try std.testing.expectError(
+        error.IncompleteResolution,
+        resolution.checkFingerprint(&lf, &m_strict, triple, null, "qpk"),
+    );
+
+    // Control: a full install under the stricter policy refreshes all root digests and completes the lock.
+    _ = try fetcher.installTransactional(alloc, io, &m_strict, &lf, &.{}, "cpu", .{
+        .target_triple = triple,
+        .inputs_digest = inputs_strict,
+    });
+    try std.testing.expect(lf.findSection(sec_key).?.resolution != null);
+    _ = try resolution.checkFingerprint(&lf, &m_strict, triple, null, "qpk");
+
+    // 4. P19 qpk remove probe: re-establish complete lock under allow_copyleft: true, then drop
+    //    `licenses:` (default allow_copyleft = false) and remove pkg_extra; retained roots MUST
+    //    fail requestDigest match so resolution stays null and --frozen refuses.
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = yaml_allow_3 });
+    _ = try fetcher.installTransactional(alloc, io, &m_allow, &lf, &.{}, "cpu", .{
+        .target_triple = triple,
+        .inputs_digest = inputs_allow,
+    });
+    try std.testing.expect(lf.findSection(sec_key).?.resolution != null);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = yaml_strict_2_after_remove });
+    var m_after_rm = try manifest.Manifest.parseFromYaml(alloc, yaml_strict_2_after_remove);
+    defer m_after_rm.deinit();
+    const inputs_rm = try resolution.prepare(&m_after_rm);
+    _ = try fetcher.installTransactional(alloc, io, &m_after_rm, &lf, &.{}, "cpu", .{
+        .target_triple = triple,
+        .inputs_digest = inputs_rm,
+        .remove_root = "pkg_extra",
+    });
+    try std.testing.expect(lf.findSection(sec_key).?.resolution == null);
+    try std.testing.expectError(
+        error.IncompleteResolution,
+        resolution.checkFingerprint(&lf, &m_after_rm, triple, null, "qpk"),
+    );
 }

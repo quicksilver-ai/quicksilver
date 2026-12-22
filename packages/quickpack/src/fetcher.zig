@@ -1967,7 +1967,7 @@ fn moveCheckoutInto(
 
 // Local and Git manifests select literal source paths. Keep the selected paths
 // relative to the root so includes still work. No command from upstream runs.
-fn copySelection(a: Allocator, io: std.Io, src: []const u8, dst: []const u8, paths: []const []u8) FetchError!void {
+pub fn copySelection(a: Allocator, io: std.Io, src: []const u8, dst: []const u8, paths: []const []u8) FetchError!void {
     const cwd = std.Io.Dir.cwd();
     cwd.deleteTree(io, dst) catch return FetchError.IoFailed;
     cwd.createDirPath(io, dst) catch return FetchError.IoFailed;
@@ -2802,13 +2802,12 @@ pub fn installDepWithOptions(
 
 // ── Iterative Transitive Dependency Graph Resolver ───────────────────────────
 
-// Bind each root independently so a filtered install cannot certify a stale sibling.
-fn requestDigest(a: Allocator, dep: *const manifest.DepSpec, endpoint: []const u8, options: InstallOptions) FetchError![64]u8 {
+// Bind each root independently (including the root license policy, #466 P19) so a filtered
+// install or remove cannot certify a stale sibling under a stricter policy.
+fn requestDigest(a: Allocator, root: *const manifest.Manifest, dep: *const manifest.DepSpec, endpoint: []const u8, options: InstallOptions) FetchError![64]u8 {
     _ = endpoint;
     var buf: [1]manifest.DepSpec = undefined;
-    var deps: std.ArrayList(manifest.DepSpec) = .initBuffer(&buf);
-    deps.appendAssumeCapacity(dep.*);
-    const view: manifest.Manifest = .{ .allocator = a, .name = dep.name, .version = dep.name, .deps = deps };
+    const view = root.requestViewForDep(a, dep, &buf);
     const t = options.target_triple;
     const triple = manifest.formatSectionKeyAlloc(
         a,
@@ -3760,7 +3759,7 @@ const GraphResolver = struct {
         };
 
         const req_sha: ?[64]u8 = if (!is_transitive)
-            try requestDigest(a, dep, self.active_endpoint, self.options)
+            try requestDigest(a, self.root_manifest, dep, self.active_endpoint, self.options)
         else
             null;
 
@@ -5977,7 +5976,7 @@ pub fn installTransactional(
                 const redge = e.rootEdge() orelse break false;
                 if (!std.mem.eql(u8, redge.from, root_from)) break false;
                 const request = redge.request_sha256 orelse break false;
-                if (!std.mem.eql(u8, &request, &try requestDigest(a, d, endpoint, probe_opts))) break false;
+                if (!std.mem.eql(u8, &request, &try requestDigest(a, m, d, endpoint, probe_opts))) break false;
                 if (e.kind != d.kind or e.source != d.source) break false;
             } else true;
             if (ok_mode) {

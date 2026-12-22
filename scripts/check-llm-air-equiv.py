@@ -364,6 +364,7 @@ def extract_compile_tuple(
     metal_m_src: str,
     dispatch_fn: str,
     manifest_modes: dict[str, str] | None = None,
+    metal_units_src: str | None = None,
 ) -> dict:
     body = extract_zig_fn_body(zig_src, dispatch_fn)
     pm = re.search(r"(getLlmPso|getGroupLlmPso|getGroupLlmTranscendentalPso)\(", body)
@@ -390,9 +391,21 @@ def extract_compile_tuple(
                 rf"\.{re.escape(declared)}\s*=>\s*(?:if\s*\([^)]*==\s*\.metal\)\s*)?\.([a-zA-Z0-9_]+)",
                 rbody,
             )
-            if not arm_m:
-                raise KeyError(f"resolveGroupMathMode arm for .{declared} not found")
-            return arm_m.group(1)
+            if arm_m:
+                return arm_m.group(1)
+            # Post-#520 MM-1: resolveGroupMathMode delegates to metal_units.llmUnitMathMode.
+            if "metal_units.llmUnitMathMode(" in rbody:
+                if not metal_units_src:
+                    raise KeyError("resolveGroupMathMode delegates to metal_units.llmUnitMathMode, but src/metal_units.zig was not loaded")
+                mu_body = extract_zig_fn_body(metal_units_src, "llmUnitMathMode")
+                mu_arm = re.search(
+                    rf"\.{re.escape(declared)}\s*=>\s*(?:if\s*\([^)]*\)\s*)?\.([a-zA-Z0-9_]+)",
+                    mu_body,
+                )
+                if mu_arm:
+                    return mu_arm.group(1)
+                raise KeyError(f"metal_units.llmUnitMathMode arm for .{declared} not found")
+            raise KeyError(f"resolveGroupMathMode arm for .{declared} not found")
         return None
 
     math_mode = parse_mode(helper_body)
@@ -671,6 +684,9 @@ def main() -> int:
 
         base_host_zig = git_show(args.repo_root, baseline_sha, "src/ext/llm.zig")
         cand_host_zig = read_text(os.path.join(args.repo_root, "src/ext/llm.zig"))
+        base_metal_units = git_show_optional(args.repo_root, baseline_sha, "src/metal_units.zig")
+        cand_metal_units_path = os.path.join(args.repo_root, "src/metal_units.zig")
+        cand_metal_units = read_text(cand_metal_units_path) if os.path.isfile(cand_metal_units_path) else None
         base_metal_m = git_show(args.repo_root, baseline_sha, "src/c/qs_metal.m")
         cand_metal_m = read_text(os.path.join(args.repo_root, "src/c/qs_metal.m"))
         base_backends_tsv = git_show_optional(args.repo_root, baseline_sha, "packages/groups/llm/backends.tsv")
@@ -708,9 +724,13 @@ def main() -> int:
             cand_mode = "precise"
             if fn_name in KERNEL_TO_HOST_DISPATCH:
                 dfn_pre, _ = KERNEL_TO_HOST_DISPATCH[fn_name]
-                cand_mode = extract_compile_tuple(cand_host_zig, cand_metal_m, dfn_pre, cand_manifest_modes)["math_mode"]
+                cand_mode = extract_compile_tuple(
+                    cand_host_zig, cand_metal_m, dfn_pre, cand_manifest_modes, cand_metal_units
+                )["math_mode"]
                 if '#include "qs_kernel.h"' in raw_base_msl:
-                    base_mode = extract_compile_tuple(base_host_zig, base_metal_m, dfn_pre, base_manifest_modes)["math_mode"]
+                    base_mode = extract_compile_tuple(
+                        base_host_zig, base_metal_m, dfn_pre, base_manifest_modes, base_metal_units
+                    )["math_mode"]
             base_key = (base_tag, (base_mode,))
             unit_key = (unit, (cand_mode,))
             for std in stds:
@@ -751,8 +771,12 @@ def main() -> int:
                 # Compare launch geometry ignoring pso_helper name (getLlmPso -> getGroupLlm*Pso).
                 cand_l_cmp = {k: v for k, v in cand_launch.items() if k != "pso_helper"}
                 base_l_cmp = {k: v for k, v in base_launch.items() if k != "pso_helper"}
-                cand_compile = extract_compile_tuple(cand_host_zig, cand_metal_m, dfn, cand_manifest_modes)
-                base_compile = extract_compile_tuple(base_host_zig, base_metal_m, dfn, base_manifest_modes)
+                cand_compile = extract_compile_tuple(
+                    cand_host_zig, cand_metal_m, dfn, cand_manifest_modes, cand_metal_units
+                )
+                base_compile = extract_compile_tuple(
+                    base_host_zig, base_metal_m, dfn, base_manifest_modes, base_metal_units
+                )
                 extra_info = f" | {format_launch(cand_launch)} | {format_compile(cand_compile)}"
                 if base_l_cmp != cand_l_cmp:
                     all_ok = False

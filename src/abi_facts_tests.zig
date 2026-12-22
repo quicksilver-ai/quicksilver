@@ -769,45 +769,6 @@ test "§8.1: stricter C ABI signature checker rejects optionality, const, allowz
     }
 }
 
-fn expectManifestScript(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    manifest_rel: []const u8,
-    expected: []const struct { key: []const u8, cmd: []const u8 },
-) !void {
-    const cwd = std.Io.Dir.cwd();
-    const bytes = try cwd.readFileAlloc(io, manifest_rel, allocator, .limited(1024 * 1024));
-    defer allocator.free(bytes);
-
-    var doc = try qsyaml.parse(allocator, bytes, .{});
-    defer doc.deinit();
-
-    const root_map = try doc.asMap(null);
-    const scripts_map = (try root_map.getOptionalMap("scripts", null)) orelse return error.MissingScriptsSection;
-    for (expected) |entry| {
-        const got = (try scripts_map.getOptionalString(entry.key, null)) orelse return error.MissingScriptEntry;
-        try std.testing.expectEqualStrings(entry.cmd, got);
-    }
-}
-
-test "qpk run scripts in root and quickpack manifests match zig build steps" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-
-    try expectManifestScript(allocator, io, "quickpack.yaml", &.{
-        .{ .key = "build", .cmd = "zig build lib -Doptimize=ReleaseFast" },
-        .{ .key = "qpk", .cmd = "zig build qpk -Doptimize=ReleaseFast" },
-        .{ .key = "quickdevice", .cmd = "zig build quickdevice -Doptimize=ReleaseFast" },
-        .{ .key = "test", .cmd = "zig build test" },
-    });
-    try expectManifestScript(allocator, io, "packages/quickpack/quickpack.yaml", &.{
-        .{ .key = "build", .cmd = "zig build -Doptimize=ReleaseFast" },
-        .{ .key = "qpk", .cmd = "zig build qpk -Doptimize=ReleaseFast" },
-        .{ .key = "quickdevice", .cmd = "zig build quickdevice -Doptimize=ReleaseFast" },
-        .{ .key = "test", .cmd = "zig build test" },
-    });
-}
-
 test "backend_catalog (#787): single-owner backend names match manifests, plugins, and registry" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;

@@ -11,21 +11,15 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const test_operands = @import("qs_test_operands");
 const attn = @import("quickgroup_attn");
 const bf16 = attn.bf16;
 const shared = attn.shared;
 const common = @import("common.zig");
 
-fn allocT(arena: *qs.Arena, dims: []const usize, dt: qs.DType) !qs.Tensor {
-    var d32: [8]i32 = undefined;
-    for (dims, 0..) |v, i| d32[i] = @intCast(v);
-    return arena.allocTensor(d32[0..dims.len], dt);
-}
-
-fn fillBf16PseudoRandom(rng: *std.Random.Xoshiro256, dst_u16: []u16, dst_f32: []f32, scale: f32) void {
-    const r = rng.random();
+fn fillBf16PseudoRandom(rng: *test_operands.Rng, dst_u16: []u16, dst_f32: []f32, scale: f32) void {
     for (dst_u16, dst_f32) |*u, *f| {
-        const raw = (r.float(f32) * 2.0 - 1.0) * scale;
+        const raw = rng.nextUnitF32() * scale;
         const b = qs.f32ToBf16(raw);
         u.* = b;
         f.* = qs.bf16ToF32(b);
@@ -109,9 +103,6 @@ test "gpu: quickgroup-attn BF16 dense NAX SDPA f64 parity + 2-pass bit-exact han
     defer ctx.deinit();
     try common.requireNax(ctx.dev.info, "quickgroup-attn BF16 dense NAX SDPA");
 
-    var arena = try ctx.createArena(32 * 1024 * 1024);
-    defer arena.deinit();
-
     const Case = struct {
         name: []const u8,
         h: usize,
@@ -135,38 +126,61 @@ test "gpu: quickgroup-attn BF16 dense NAX SDPA f64 parity + 2-pass bit-exact han
         .{ .name = "dk128_dv128_noncausal_kl_lt_ql", .h = 4, .hkv = 2, .ql = 64, .kl = 40, .dk = 128, .dv = 128, .causal = false, .window = 0, .use_sinks = false, .wn_override = 1, .check_two_pass = false },
     };
 
-    var rng = std.Random.Xoshiro256.init(0xA77E_0001);
-    for (cases) |c| {
-        try arena.reset();
+    var rng = test_operands.Rng.init(0xA77E_0001);
+    for (cases, 0..) |c, ci| {
+        var case = try test_operands.Case.init(&ctx, allocator, .{ .seed = 0xA77E_1000 + @as(u64, ci) * 16 });
+        defer case.deinit();
+        _ = try case.dimsAllow(.{ .B = 1 }, .{ .one = &.{.B} });
         const q_n = c.h * c.ql * c.dk;
         const k_n = c.hkv * c.kl * c.dk;
         const v_n = c.hkv * c.kl * c.dv;
         const o_n = c.h * c.ql * c.dv;
 
-        const q_t = try allocT(&arena, &.{ 1, c.h, c.ql, c.dk }, .bfloat16);
-        const k_t = try allocT(&arena, &.{ 1, c.hkv, c.kl, c.dk }, .bfloat16);
-        const v_t = try allocT(&arena, &.{ 1, c.hkv, c.kl, c.dv }, .bfloat16);
-        const out_t = try allocT(&arena, &.{ 1, c.h, c.ql, c.dv }, .bfloat16);
-
+        const q_u16 = try allocator.alloc(u16, q_n);
+        defer allocator.free(q_u16);
+        const k_u16 = try allocator.alloc(u16, k_n);
+        defer allocator.free(k_u16);
+        const v_u16 = try allocator.alloc(u16, v_n);
+        defer allocator.free(v_u16);
         const q_f32 = try allocator.alloc(f32, q_n);
         defer allocator.free(q_f32);
         const k_f32 = try allocator.alloc(f32, k_n);
         defer allocator.free(k_f32);
         const v_f32 = try allocator.alloc(f32, v_n);
         defer allocator.free(v_f32);
-        fillBf16PseudoRandom(&rng, q_t.hostSlice(u16).?[0..q_n], q_f32, 0.8);
-        fillBf16PseudoRandom(&rng, k_t.hostSlice(u16).?[0..k_n], k_f32, 0.8);
-        fillBf16PseudoRandom(&rng, v_t.hostSlice(u16).?[0..v_n], v_f32, 0.8);
-        @memset(out_t.hostSlice(u16).?[0..o_n], 0x1111);
+        fillBf16PseudoRandom(&rng, q_u16, q_f32, 0.8);
+        fillBf16PseudoRandom(&rng, k_u16, k_f32, 0.8);
+        fillBf16PseudoRandom(&rng, v_u16, v_f32, 0.8);
+
+        const q_op = try case.input("q", .bfloat16, &.{ 1, @intCast(c.h), @intCast(c.ql), @intCast(c.dk) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = q_u16 },
+        });
+        const k_op = try case.input("k", .bfloat16, &.{ 1, @intCast(c.hkv), @intCast(c.kl), @intCast(c.dk) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = k_u16 },
+        });
+        const v_op = try case.input("v", .bfloat16, &.{ 1, @intCast(c.hkv), @intCast(c.kl), @intCast(c.dv) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = v_u16 },
+        });
+        const out_op = try case.output("out", .bfloat16, &.{ 1, @intCast(c.h), @intCast(c.ql), @intCast(c.dv) }, .{
+            .layout = .packed_no_contract,
+        });
 
         var sinks_f32_opt: ?[]f32 = null;
         defer if (sinks_f32_opt) |s| allocator.free(s);
         const sinks_t_opt: ?qs.Tensor = if (c.use_sinks) blk: {
-            const st = try allocT(&arena, &.{c.h}, .bfloat16);
+            const su = try allocator.alloc(u16, c.h);
+            defer allocator.free(su);
             const sf = try allocator.alloc(f32, c.h);
-            fillBf16PseudoRandom(&rng, st.hostSlice(u16).?[0..c.h], sf, 1.5);
+            fillBf16PseudoRandom(&rng, su, sf, 1.5);
             sinks_f32_opt = sf;
-            break :blk st;
+            const st = try case.input("sinks", .bfloat16, &.{@intCast(c.h)}, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u16 = su },
+            });
+            break :blk st.tensor;
         } else null;
 
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(c.dk)));
@@ -196,7 +210,7 @@ test "gpu: quickgroup-attn BF16 dense NAX SDPA f64 parity + 2-pass bit-exact han
         {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            try bf16.denseNaxSdpaPass(ctx.dev, &ctx.pipelines, &enc, q_t, k_t, v_t, out_t, .{
+            try bf16.denseNaxSdpaPass(ctx.dev, &ctx.pipelines, &enc, q_op.tensor, k_op.tensor, v_op.tensor, out_op.tensor, .{
                 .scale = scale,
                 .causal = c.causal,
                 .window = c.window,
@@ -207,7 +221,7 @@ test "gpu: quickgroup-attn BF16 dense NAX SDPA f64 parity + 2-pass bit-exact han
             _ = try cb.commitAndWait();
         }
 
-        const got_u16 = out_t.hostSlice(u16).?[0..o_n];
+        const got_u16 = try out_op.logical(u16);
         for (got_u16, out_ref, out_bound) |gu, ref_v, bnd| {
             const gv: f64 = @as(f64, qs.bf16ToF32(gu));
             const diff = @abs(gv - ref_v);
@@ -218,6 +232,8 @@ test "gpu: quickgroup-attn BF16 dense NAX SDPA f64 parity + 2-pass bit-exact han
                 return error.ParityMismatch;
             }
         }
+        try out_op.checkPads();
+        out_op.checked = true;
 
         // Verify 2-pass key-range handoff is bit-exact 0-ULP vs single pass.
         if (c.check_two_pass) {
@@ -227,14 +243,17 @@ test "gpu: quickgroup-attn BF16 dense NAX SDPA f64 parity + 2-pass bit-exact han
             const nk: u32 = shared.ceilDiv(@intCast(c.kl), shared.DENSE_BK);
             const mid: u32 = nk / 2;
 
-            const state_t = try allocT(&arena, &.{ 1, c.h, nq * bq, c.dv + 2 }, .float32);
-            const out2_t = try allocT(&arena, &.{ 1, c.h, c.ql, c.dv }, .bfloat16);
-            @memset(out2_t.hostSlice(u16).?[0..o_n], 0x2222);
+            const state_op = try case.scratch("state", .float32, &.{ 1, @intCast(c.h), @intCast(nq * bq), @intCast(c.dv + 2) }, .{
+                .layout = .packed_no_contract,
+            });
+            const out2_op = try case.output("out2", .bfloat16, &.{ 1, @intCast(c.h), @intCast(c.ql), @intCast(c.dv) }, .{
+                .layout = .packed_no_contract,
+            });
 
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try bf16.denseNaxSdpaPass(ctx.dev, &ctx.pipelines, &enc, q_t, k_t, v_t, out2_t, .{
+                try bf16.denseNaxSdpaPass(ctx.dev, &ctx.pipelines, &enc, q_op.tensor, k_op.tensor, v_op.tensor, out2_op.tensor, .{
                     .scale = scale,
                     .causal = c.causal,
                     .window = c.window,
@@ -244,10 +263,10 @@ test "gpu: quickgroup-attn BF16 dense NAX SDPA f64 parity + 2-pass bit-exact han
                     .kb_end = mid,
                     .first_pass = true,
                     .last_pass = false,
-                    .state_out = state_t,
+                    .state_out = state_op.tensor,
                 });
                 enc.memoryBarrierBuffers();
-                try bf16.denseNaxSdpaPass(ctx.dev, &ctx.pipelines, &enc, q_t, k_t, v_t, out2_t, .{
+                try bf16.denseNaxSdpaPass(ctx.dev, &ctx.pipelines, &enc, q_op.tensor, k_op.tensor, v_op.tensor, out2_op.tensor, .{
                     .scale = scale,
                     .causal = c.causal,
                     .window = c.window,
@@ -257,21 +276,27 @@ test "gpu: quickgroup-attn BF16 dense NAX SDPA f64 parity + 2-pass bit-exact han
                     .kb_end = nk,
                     .first_pass = false,
                     .last_pass = true,
-                    .state_in = state_t,
+                    .state_in = state_op.tensor,
                 });
                 enc.end();
                 _ = try cb.commitAndWait();
             }
 
-            try std.testing.expectEqualSlices(u16, got_u16, out2_t.hostSlice(u16).?[0..o_n]);
+            try out2_op.expectEqual(u16, got_u16);
 
             // Planted control: perturbing one key row inside the active causal window must break parity.
-            k_t.hostSlice(u16).?[0] ^= 0x3F80;
-            const out_bad = try allocT(&arena, &.{ 1, c.h, c.ql, c.dv }, .bfloat16);
+            k_u16[0] ^= 0x3F80;
+            const k_bad_op = try case.input("k_bad", .bfloat16, &.{ 1, @intCast(c.hkv), @intCast(c.kl), @intCast(c.dk) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u16 = k_u16 },
+            });
+            const out_bad_op = try case.output("out_bad", .bfloat16, &.{ 1, @intCast(c.h), @intCast(c.ql), @intCast(c.dv) }, .{
+                .layout = .packed_no_contract,
+            });
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try bf16.denseNaxSdpaPass(ctx.dev, &ctx.pipelines, &enc, q_t, k_t, v_t, out_bad, .{
+                try bf16.denseNaxSdpaPass(ctx.dev, &ctx.pipelines, &enc, q_op.tensor, k_bad_op.tensor, v_op.tensor, out_bad_op.tensor, .{
                     .scale = scale,
                     .causal = c.causal,
                     .window = c.window,
@@ -281,8 +306,11 @@ test "gpu: quickgroup-attn BF16 dense NAX SDPA f64 parity + 2-pass bit-exact han
                 enc.end();
                 _ = try cb.commitAndWait();
             }
-            try std.testing.expect(!std.mem.eql(u16, got_u16, out_bad.hostSlice(u16).?[0..o_n]));
+            try std.testing.expect(!std.mem.eql(u16, got_u16, try out_bad_op.logical(u16)));
+            try out_bad_op.checkPads();
+            out_bad_op.checked = true;
         }
+        try case.finish();
     }
 }
 
@@ -292,8 +320,9 @@ test "gpu: quickgroup-attn BF16 lane D=256 split-KV strided chain + verify tree 
     defer ctx.deinit();
     try common.requireNax(ctx.dev.info, "quickgroup-attn BF16 lane D=256");
 
-    var arena = try ctx.createArena(48 * 1024 * 1024);
-    defer arena.deinit();
+    var case = try test_operands.Case.init(&ctx, allocator, .{ .seed = 0xA77E_2000 });
+    defer case.deinit();
+    _ = try case.dimsAllow(.{ .B = 1, .W1 = 1 }, .{ .one = &.{ .B, .W1 }, .equal = &.{.{ .B, .W1 }} });
 
     const h: usize = 8;
     const hkv: usize = 2;
@@ -305,11 +334,16 @@ test "gpu: quickgroup-attn BF16 lane D=256 split-KV strided chain + verify tree 
     const n_slots: usize = committed + w + 8;
     const row_stride: usize = d + 64; // non-contiguous KV stride proves strided indexing
 
-    var rng = std.Random.Xoshiro256.init(0xA77E_0002);
-    const q_t = try allocT(&arena, &.{ 1, h, w, d }, .bfloat16);
+    var rng = test_operands.Rng.init(0xA77E_0002);
+    const q_u16 = try allocator.alloc(u16, h * w * d);
+    defer allocator.free(q_u16);
     const q_f32 = try allocator.alloc(f32, h * w * d);
     defer allocator.free(q_f32);
-    fillBf16PseudoRandom(&rng, q_t.hostSlice(u16).?[0 .. h * w * d], q_f32, 0.7);
+    fillBf16PseudoRandom(&rng, q_u16, q_f32, 0.7);
+    const q_op = try case.input("q", .bfloat16, &.{ 1, @intCast(h), @intCast(w), @intCast(d) }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = q_u16 },
+    });
 
     const k_packed_u16 = try allocator.alloc(u16, hkv * n_slots * d);
     defer allocator.free(k_packed_u16);
@@ -323,34 +357,39 @@ test "gpu: quickgroup-attn BF16 lane D=256 split-KV strided chain + verify tree 
     fillBf16PseudoRandom(&rng, v_packed_u16, v_packed_f32, 0.7);
 
     // Build strided KV backing storage with NaN guard padding in stride gaps.
-    const k_backing = try allocT(&arena, &.{ 1, hkv, n_slots, row_stride }, .bfloat16);
-    const v_backing = try allocT(&arena, &.{ 1, hkv, n_slots, row_stride }, .bfloat16);
-    const kb_s = k_backing.hostSlice(u16).?;
-    const vb_s = v_backing.hostSlice(u16).?;
-    @memset(kb_s, 0x7E00);
-    @memset(vb_s, 0x7E00);
+    const kb_host = try allocator.alloc(u16, hkv * n_slots * row_stride);
+    defer allocator.free(kb_host);
+    const vb_host = try allocator.alloc(u16, hkv * n_slots * row_stride);
+    defer allocator.free(vb_host);
+    @memset(kb_host, 0x7E00);
+    @memset(vb_host, 0x7E00);
     for (0..hkv) |hk| {
         for (0..n_slots) |s| {
             const src_off = (hk * n_slots + s) * d;
             const dst_off = (hk * n_slots + s) * row_stride;
-            @memcpy(kb_s[dst_off..][0..d], k_packed_u16[src_off..][0..d]);
-            @memcpy(vb_s[dst_off..][0..d], v_packed_u16[src_off..][0..d]);
+            @memcpy(kb_host[dst_off..][0..d], k_packed_u16[src_off..][0..d]);
+            @memcpy(vb_host[dst_off..][0..d], v_packed_u16[src_off..][0..d]);
         }
     }
-    var k_t = k_backing;
+    const k_backing = try case.input("k_backing", .bfloat16, &.{ 1, @intCast(hkv), @intCast(n_slots), @intCast(row_stride) }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = kb_host },
+    });
+    const v_backing = try case.input("v_backing", .bfloat16, &.{ 1, @intCast(hkv), @intCast(n_slots), @intCast(row_stride) }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = vb_host },
+    });
+    var k_t = k_backing.tensor;
     k_t.shape = .{ 1, @intCast(hkv), @intCast(n_slots), @intCast(d), 0, 0, 0, 0 };
     k_t.strides = .{ @intCast(hkv * n_slots * row_stride), @intCast(n_slots * row_stride), @intCast(row_stride), 1, 0, 0, 0, 0 };
-    var v_t = v_backing;
+    var v_t = v_backing.tensor;
     v_t.shape = k_t.shape;
     v_t.strides = k_t.strides;
 
     // Build a non-trivial branching verify tree for W=16 nodes (depths 0..7).
     const maxd_cols: usize = @as(usize, max_depth) + 1;
-    const paths_t = try allocT(&arena, &.{ w, maxd_cols }, .int32);
-    const depths_t = try allocT(&arena, &.{w}, .int32);
-    const paths_i32 = paths_t.hostSlice(i32).?[0 .. w * maxd_cols];
-    const depths_i32 = depths_t.hostSlice(i32).?[0..w];
-    @memset(paths_i32, 0);
+    var paths_i32: [w * maxd_cols]i32 = @splat(0);
+    var depths_i32: [w]i32 = undefined;
     for (0..w) |node| {
         const dep: usize = node % maxd_cols;
         depths_i32[node] = @intCast(dep);
@@ -359,31 +398,45 @@ test "gpu: quickgroup-attn BF16 lane D=256 split-KV strided chain + verify tree 
             paths_i32[node * maxd_cols + lvl] = @intCast((node + lvl * 3) % w);
         }
     }
+    const paths_op = try case.indices("paths", &.{ @intCast(w), @intCast(maxd_cols) }, .{
+        .lo = 0,
+        .hi = @intCast(w),
+        .layout = .packed_no_contract,
+        .map = .{ .literal = &paths_i32 },
+    });
+    const depths_op = try case.indices("depths", &.{@intCast(w)}, .{
+        .lo = 0,
+        .hi = @intCast(maxd_cols),
+        .layout = .packed_no_contract,
+        .map = .{ .literal = &depths_i32 },
+    });
 
-    const out_t = try allocT(&arena, &.{ 1, h, w, d }, .bfloat16);
+    const out_op = try case.output("out", .bfloat16, &.{ 1, @intCast(h), @intCast(w), @intCast(d) }, .{
+        .layout = .packed_no_contract,
+    });
     const geo = try bf16.computeLaneGeometry(h, hkv, w, committed, max_depth);
     const a_rows = @as(usize, geo.hkv) * @max(@as(usize, geo.ca), 1) * geo.rpa;
     const b_rows = @as(usize, geo.hkv) * geo.ncb * geo.w * 16;
     const scratch: bf16.LaneScratch = .{
-        .poa = try allocT(&arena, &.{a_rows * d}, .float32),
-        .pma = try allocT(&arena, &.{a_rows}, .float32),
-        .pla = try allocT(&arena, &.{a_rows}, .float32),
-        .pob = try allocT(&arena, &.{b_rows * d}, .float32),
-        .pmb = try allocT(&arena, &.{b_rows}, .float32),
-        .plb = try allocT(&arena, &.{b_rows}, .float32),
+        .poa = (try case.scratch("poa", .float32, &.{@intCast(a_rows * d)}, .{ .layout = .packed_no_contract })).tensor,
+        .pma = (try case.scratch("pma", .float32, &.{@intCast(a_rows)}, .{ .layout = .packed_no_contract })).tensor,
+        .pla = (try case.scratch("pla", .float32, &.{@intCast(a_rows)}, .{ .layout = .packed_no_contract })).tensor,
+        .pob = (try case.scratch("pob", .float32, &.{@intCast(b_rows * d)}, .{ .layout = .packed_no_contract })).tensor,
+        .pmb = (try case.scratch("pmb", .float32, &.{@intCast(b_rows)}, .{ .layout = .packed_no_contract })).tensor,
+        .plb = (try case.scratch("plb", .float32, &.{@intCast(b_rows)}, .{ .layout = .packed_no_contract })).tensor,
     };
 
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
     {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try bf16.laneAttnSdpaD256(ctx.dev, &ctx.pipelines, &enc, q_t, k_t, v_t, paths_t, depths_t, out_t, scratch, committed, max_depth, scale);
+        try bf16.laneAttnSdpaD256(ctx.dev, &ctx.pipelines, &enc, q_op.tensor, k_t, v_t, paths_op.tensor, depths_op.tensor, out_op.tensor, scratch, committed, max_depth, scale);
         enc.end();
         _ = try cb.commitAndWait();
     }
 
     // Validate every (head, node) row against float64 reference.
-    const got_u16 = out_t.hostSlice(u16).?[0 .. h * w * d];
+    const got_u16 = try out_op.logical(u16);
     const ref_row = try allocator.alloc(f64, d);
     defer allocator.free(ref_row);
     const bnd_row = try allocator.alloc(f64, d);
@@ -415,45 +468,75 @@ test "gpu: quickgroup-attn BF16 lane D=256 split-KV strided chain + verify tree 
             }
         }
     }
+    try out_op.checkPads();
+    out_op.checked = true;
 
     // Batch-invariance check: run node 0 alone (W=1) and assert bit-exact 0-ULP match with W=16 row 0.
-    const q1_t = try allocT(&arena, &.{ 1, h, 1, d }, .bfloat16);
-    const q1_s = q1_t.hostSlice(u16).?;
-    const q_s = q_t.hostSlice(u16).?;
+    const q1_u16 = try allocator.alloc(u16, h * d);
+    defer allocator.free(q1_u16);
     for (0..h) |hi| {
-        @memcpy(q1_s[hi * d ..][0..d], q_s[(hi * w + 0) * d ..][0..d]);
+        @memcpy(q1_u16[hi * d ..][0..d], q_u16[(hi * w + 0) * d ..][0..d]);
     }
-    const p1_t = try allocT(&arena, &.{ 1, maxd_cols }, .int32);
-    @memcpy(p1_t.hostSlice(i32).?[0..maxd_cols], paths_i32[0..maxd_cols]);
-    const d1_t = try allocT(&arena, &.{1}, .int32);
-    d1_t.hostSlice(i32).?[0] = depths_i32[0];
-    const o1_t = try allocT(&arena, &.{ 1, h, 1, d }, .bfloat16);
+    const q1_op = try case.input("q1", .bfloat16, &.{ 1, @intCast(h), 1, @intCast(d) }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = q1_u16 },
+    });
+    const p1_op = try case.indices("p1", &.{ 1, @intCast(maxd_cols) }, .{
+        .lo = 0,
+        .hi = @intCast(w),
+        .layout = .packed_no_contract,
+        .map = .{ .literal = paths_i32[0..maxd_cols] },
+    });
+    const d1_vals = [_]i32{depths_i32[0]};
+    const d1_op = try case.indices("d1", &.{1}, .{
+        .lo = 0,
+        .hi = @intCast(maxd_cols),
+        .layout = .packed_no_contract,
+        .map = .{ .literal = &d1_vals },
+    });
+    const o1_op = try case.output("o1", .bfloat16, &.{ 1, @intCast(h), 1, @intCast(d) }, .{
+        .layout = .packed_no_contract,
+    });
 
     {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try bf16.laneAttnSdpaD256(ctx.dev, &ctx.pipelines, &enc, q1_t, k_t, v_t, p1_t, d1_t, o1_t, scratch, committed, max_depth, scale);
+        try bf16.laneAttnSdpaD256(ctx.dev, &ctx.pipelines, &enc, q1_op.tensor, k_t, v_t, p1_op.tensor, d1_op.tensor, o1_op.tensor, scratch, committed, max_depth, scale);
         enc.end();
         _ = try cb.commitAndWait();
     }
 
-    const o1_u16 = o1_t.hostSlice(u16).?;
+    const o1_u16 = try o1_op.logical(u16);
     for (0..h) |hi| {
         try std.testing.expectEqualSlices(u16, got_u16[(hi * w + 0) * d ..][0..d], o1_u16[hi * d ..][0..d]);
     }
+    try o1_op.checkPads();
+    o1_op.checked = true;
 
     // Planted control: corrupting the verify-tree slot for node 0 must change node 0's output.
     const slot0: usize = @as(usize, committed) + @as(usize, @intCast(paths_i32[0]));
-    vb_s[slot0 * row_stride] ^= 0x3F80;
-    const o1_bad = try allocT(&arena, &.{ 1, h, 1, d }, .bfloat16);
+    vb_host[slot0 * row_stride] ^= 0x3F80;
+    const v_backing_bad = try case.input("v_backing_bad", .bfloat16, &.{ 1, @intCast(hkv), @intCast(n_slots), @intCast(row_stride) }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = vb_host },
+    });
+    var v_bad_t = v_backing_bad.tensor;
+    v_bad_t.shape = k_t.shape;
+    v_bad_t.strides = k_t.strides;
+    const o1_bad_op = try case.output("o1_bad", .bfloat16, &.{ 1, @intCast(h), 1, @intCast(d) }, .{
+        .layout = .packed_no_contract,
+    });
     {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try bf16.laneAttnSdpaD256(ctx.dev, &ctx.pipelines, &enc, q1_t, k_t, v_t, p1_t, d1_t, o1_bad, scratch, committed, max_depth, scale);
+        try bf16.laneAttnSdpaD256(ctx.dev, &ctx.pipelines, &enc, q1_op.tensor, k_t, v_bad_t, p1_op.tensor, d1_op.tensor, o1_bad_op.tensor, scratch, committed, max_depth, scale);
         enc.end();
         _ = try cb.commitAndWait();
     }
-    try std.testing.expect(!std.mem.eql(u16, o1_u16[0..d], o1_bad.hostSlice(u16).?[0..d]));
+    try std.testing.expect(!std.mem.eql(u16, o1_u16[0..d], (try o1_bad_op.logical(u16))[0..d]));
+    try o1_bad_op.checkPads();
+    o1_bad_op.checked = true;
+    try case.finish();
 }
 
 test "gpu: quickgroup-attn BF16 QKV packed-page affine 4/8-bit KV f64 parity + planted control" {
@@ -461,9 +544,6 @@ test "gpu: quickgroup-attn BF16 QKV packed-page affine 4/8-bit KV f64 parity + p
     var ctx = try qs.Context.init(allocator);
     defer ctx.deinit();
     try common.requireNax(ctx.dev.info, "quickgroup-attn BF16 QKV packed-page");
-
-    var arena = try ctx.createArena(32 * 1024 * 1024);
-    defer arena.deinit();
 
     const Case = struct { dk: usize, bits: u32, tk: usize, tq: u32, nsplit: u32 };
     const cases = [_]Case{
@@ -478,9 +558,10 @@ test "gpu: quickgroup-attn BF16 QKV packed-page affine 4/8-bit KV f64 parity + p
     const h: usize = hkv * gqa;
     const m_pad: usize = 16;
 
-    var rng = std.Random.Xoshiro256.init(0xA77E_0003);
-    for (cases) |c| {
-        try arena.reset();
+    var rng = test_operands.Rng.init(0xA77E_0003);
+    for (cases, 0..) |c, ci| {
+        var case = try test_operands.Case.init(&ctx, allocator, .{ .seed = 0xA77E_3000 + @as(u64, ci) * 16 });
+        defer case.deinit();
         const q_u16 = try allocator.alloc(u16, h * c.tq * c.dk);
         defer allocator.free(q_u16);
         const q_f32 = try allocator.alloc(f32, h * c.tq * c.dk);
@@ -488,8 +569,8 @@ test "gpu: quickgroup-attn BF16 QKV packed-page affine 4/8-bit KV f64 parity + p
         fillBf16PseudoRandom(&rng, q_u16, q_f32, 0.8);
 
         // Pack `q_padded [HKV, 16, DK]` with row layout `g * tq + qi`.
-        const qp_t = try allocT(&arena, &.{ hkv, m_pad, c.dk }, .bfloat16);
-        const qp_u16 = qp_t.hostSlice(u16).?[0 .. hkv * m_pad * c.dk];
+        const qp_u16 = try allocator.alloc(u16, hkv * m_pad * c.dk);
+        defer allocator.free(qp_u16);
         @memset(qp_u16, 0);
         for (0..hkv) |hk| {
             for (0..gqa) |g| {
@@ -503,6 +584,10 @@ test "gpu: quickgroup-attn BF16 QKV packed-page affine 4/8-bit KV f64 parity + p
                 }
             }
         }
+        const qp_op = try case.input("qp", .bfloat16, &.{ @intCast(hkv), @intCast(m_pad), @intCast(c.dk) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = qp_u16 },
+        });
 
         const k_raw_u16 = try allocator.alloc(u16, hkv * c.tk * c.dk);
         defer allocator.free(k_raw_u16);
@@ -529,25 +614,37 @@ test "gpu: quickgroup-attn BF16 QKV packed-page affine 4/8-bit KV f64 parity + p
 
         const words = (c.dk * c.bits) / 32;
         const ng = c.dk / 64;
-        const kq_t = try allocT(&arena, &.{ hkv, c.tk, words }, .uint32);
-        @memcpy(kq_t.hostSlice(u32).?[0 .. hkv * c.tk * words], kq_data.packed_u32);
-        const ksc_t = try allocT(&arena, &.{ hkv, c.tk, ng }, .bfloat16);
-        @memcpy(ksc_t.hostSlice(u16).?[0 .. hkv * c.tk * ng], kq_data.scales_u16);
-        const kbi_t = try allocT(&arena, &.{ hkv, c.tk, ng }, .bfloat16);
-        @memcpy(kbi_t.hostSlice(u16).?[0 .. hkv * c.tk * ng], kq_data.biases_u16);
+        const kq_op = try case.input("kq", .uint32, &.{ @intCast(hkv), @intCast(c.tk), @intCast(words) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = kq_data.packed_u32 },
+        });
+        const ksc_op = try case.input("ksc", .bfloat16, &.{ @intCast(hkv), @intCast(c.tk), @intCast(ng) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = kq_data.scales_u16 },
+        });
+        const kbi_op = try case.input("kbi", .bfloat16, &.{ @intCast(hkv), @intCast(c.tk), @intCast(ng) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = kq_data.biases_u16 },
+        });
 
-        const vq_t = try allocT(&arena, &.{ hkv, c.tk, words }, .uint32);
-        @memcpy(vq_t.hostSlice(u32).?[0 .. hkv * c.tk * words], vq_data.packed_u32);
-        const vsc_t = try allocT(&arena, &.{ hkv, c.tk, ng }, .bfloat16);
-        @memcpy(vsc_t.hostSlice(u16).?[0 .. hkv * c.tk * ng], vq_data.scales_u16);
-        const vbi_t = try allocT(&arena, &.{ hkv, c.tk, ng }, .bfloat16);
-        @memcpy(vbi_t.hostSlice(u16).?[0 .. hkv * c.tk * ng], vq_data.biases_u16);
+        const vq_op = try case.input("vq", .uint32, &.{ @intCast(hkv), @intCast(c.tk), @intCast(words) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = vq_data.packed_u32 },
+        });
+        const vsc_op = try case.input("vsc", .bfloat16, &.{ @intCast(hkv), @intCast(c.tk), @intCast(ng) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = vq_data.scales_u16 },
+        });
+        const vbi_op = try case.input("vbi", .bfloat16, &.{ @intCast(hkv), @intCast(c.tk), @intCast(ng) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = vq_data.biases_u16 },
+        });
 
         const split_rows = hkv * c.nsplit * m_pad;
-        const po_t = try allocT(&arena, &.{split_rows * c.dk}, .float32);
-        const pm_t = try allocT(&arena, &.{split_rows}, .float32);
-        const pl_t = try allocT(&arena, &.{split_rows}, .float32);
-        const out_t = try allocT(&arena, &.{ h, c.tq, c.dk }, .bfloat16);
+        const po_op = try case.scratch("po", .float32, &.{@intCast(split_rows * c.dk)}, .{ .layout = .packed_no_contract });
+        const pm_op = try case.scratch("pm", .float32, &.{@intCast(split_rows)}, .{ .layout = .packed_no_contract });
+        const pl_op = try case.scratch("pl", .float32, &.{@intCast(split_rows)}, .{ .layout = .packed_no_contract });
+        const out_op = try case.output("out", .bfloat16, &.{ @intCast(h), @intCast(c.tq), @intCast(c.dk) }, .{ .layout = .packed_no_contract });
 
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(c.dk)));
         {
@@ -557,17 +654,17 @@ test "gpu: quickgroup-attn BF16 QKV packed-page affine 4/8-bit KV f64 parity + p
                 ctx.dev,
                 &ctx.pipelines,
                 &enc,
-                qp_t,
-                kq_t,
-                ksc_t,
-                kbi_t,
-                vq_t,
-                vsc_t,
-                vbi_t,
-                po_t,
-                pm_t,
-                pl_t,
-                out_t,
+                qp_op.tensor,
+                kq_op.tensor,
+                ksc_op.tensor,
+                kbi_op.tensor,
+                vq_op.tensor,
+                vsc_op.tensor,
+                vbi_op.tensor,
+                po_op.tensor,
+                pm_op.tensor,
+                pl_op.tensor,
+                out_op.tensor,
                 gqa,
                 c.tq,
                 c.bits,
@@ -601,7 +698,7 @@ test "gpu: quickgroup-attn BF16 QKV packed-page affine 4/8-bit KV f64 parity + p
             out_bound,
         );
 
-        const got_u16 = out_t.hostSlice(u16).?[0 .. h * c.tq * c.dk];
+        const got_u16 = try out_op.logical(u16);
         for (got_u16, out_ref, out_bound) |gu, rv, bv| {
             const gv: f64 = @as(f64, qs.bf16ToF32(gu));
             const diff = @abs(gv - rv);
@@ -610,6 +707,8 @@ test "gpu: quickgroup-attn BF16 QKV packed-page affine 4/8-bit KV f64 parity + p
                 return error.ParityMismatch;
             }
         }
+        try out_op.checkPads();
+        out_op.checked = true;
 
         // Planted control (`next_head`): head 0's GPU output must NOT match head 1's reference.
         var max_wrong_head_diff: f64 = 0.0;
@@ -619,5 +718,6 @@ test "gpu: quickgroup-attn BF16 QKV packed-page affine 4/8-bit KV f64 parity + p
             max_wrong_head_diff = @max(max_wrong_head_diff, @abs(@as(f64, qs.bf16ToF32(gu)) - r1));
         }
         try std.testing.expect(max_wrong_head_diff > 0.05);
+        try case.finish();
     }
 }

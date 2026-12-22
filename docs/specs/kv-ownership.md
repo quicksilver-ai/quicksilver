@@ -1,6 +1,6 @@
 # KV-Cache Validity and Single-Owner Ledger Specification
 
-Status: design (`#225`, parent `#111`). The `Ledger` (section 4) and its tests in `src/tests.zig` have landed. Section 5 says which lanes have landed and which are planned. Checked against fd33ab65 on 2026-12-21.  
+Status: design (`#225`, parent `#111`). The `Ledger` (section 4) and its tests in `src/tests.zig` have landed. Section 5 says which lanes have landed and which are planned. Checked against fd33ab65 on 2026-12-21. "We" is the Quicksilver maintainers. We checked the Lane A `KvPool` sentences against 84df38f4 on 2026-12-22.  
 Implementation root: `src/kv/ledger.zig` (`quicksilver.kv.Ledger`)
 
 ## 1. Core Invariant
@@ -72,7 +72,7 @@ Only `bind()` increments `pins` and only `complete(lease_id, outcome)` decrement
 
 This section owns what has landed and what is planned. Landed: the `Ledger` (section 4) and its tests. Planned: Lanes A and B, and the Lane C items marked Planned below. `KvPool` (`src/ext/kv_pool.zig`) keeps its own free-page stack and does not use the KV ledger yet.
 
-- **Lane A (`KvPool`, `Step`, `DoubleBufferedScheduler`, contiguous mode)**: Planned. Today `KvPool` still has `allocPage`, `freePage`, `kTensor` and `vTensor`. `DoubleBufferedScheduler.submitAsync` takes `*CommandBuffer` (`src/ext/scheduler.zig`). No `bindKv`, `pagedAppend`, `pagedAttention` or `src/kv/kernels.zig` exists.
+- **Lane A (`KvPool`, `Step`, `DoubleBufferedScheduler`, contiguous mode)**: Planned. Today `KvPool` still has `allocPage`, `freePage`, `kTensor` and `vTensor`. `KvPool.init` takes a `*Context` and allocates the layer K/V buffers through it (`ctx.allocBufferWithPolicy`). It does not borrow the KV `*Ledger` (`src/kv/ledger.zig`) or bind a queue yet. `DoubleBufferedScheduler.submitAsync` takes `*CommandBuffer` (`src/ext/scheduler.zig`). No `bindKv`, `pagedAppend`, `pagedAttention` or `src/kv/kernels.zig` exists.
   - `KvPool` borrows `*Ledger`, binds it to one `Context` queue, owns the layer K/V device buffers, and exposes the only encode path.
   - `step.bindKv(pool, items)` runs Phase 1 (`ledger.bind`) with zero encoding and full rollback on error, then Phase 2 (encodes COW copies and uploads lease tables; any error marks `Step` `.failed`).
   - `step.pagedAppend`, `step.ropePagedAppend`, and `step.pagedAttention` take `(lease, layer, ...)`. Only `Step.wait` and `Step.deinit` complete a lease; `Step.cmd` is private; `DoubleBufferedScheduler.submitAsync` takes `*Step` and `waitSlot` calls `step.wait`.

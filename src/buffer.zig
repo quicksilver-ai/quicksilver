@@ -69,7 +69,7 @@ pub fn wrapHostRange(
         @ptrFromInt(bounds.base),
         bounds.len,
     );
-    return .{ .mtl_buf = wrapped, .byte_offset = bounds.off };
+    return .{ .mtl_buf = wrapped, .byte_offset = bounds.off, .wrapped_len = bounds.len };
 }
 
 /// Heap-allocated (`std.heap.c_allocator`, including `slices`), atomically refcounted owner
@@ -133,19 +133,29 @@ pub const MappedBacking = struct {
     }
 };
 
-/// Unified heap-allocated refcounted owner for GPU buffer handles (both backend-allocated
-/// `Buffer`s and zero-copy `WrapCache` entries, `#1121` G2/G3).
+/// Unified refcounted owner for GPU buffer handles across the entire runtime:
+/// backend-allocated `Buffer`s (`.owned`), zero-copy `WrapCache` entries (`.wrapped`), and
+/// inline-embedded `.managed_payload` external arrays (`.external`, `#1121` G2/G3/P3).
 /// Implements the single drop order across the runtime:
 /// `evict -> commit -> (purge?) -> bufferRelease -> backing -> lease -> destroy -> hc.unref()`.
 pub const GpuHold = struct {
     pub const Backing = union(enum) {
         owned,
         wrapped: ?*MappedBacking,
+        external: struct {
+            payload: ?*anyopaque = null,
+            dtor: ?*const fn (?*anyopaque) callconv(.c) void = null,
+            /// For inline-embedded `GpuHold`s (e.g. `ArrayBox` `.managed_payload`), invoked as the
+            /// final teardown step after `evict -> commit -> bufferRelease -> dtor(payload)`
+            /// instead of `c_allocator.destroy(self)`.
+            owner_drop: ?*const fn (?*anyopaque) void = null,
+            owner_ctx: ?*anyopaque = null,
+        },
     };
 
     hold: Hold,
     vt: *const hal.VTable,
-    raw: *anyopaque,
+    raw: ?*anyopaque,
     len: usize = 0,
     policy: hold_mod.ResidencyPolicy = .allow,
     residency_slot: hold_mod.ResidencySlot = .{},
@@ -159,13 +169,44 @@ pub const GpuHold = struct {
         return self.hold.ctx.evictSlotDetailed(&self.residency_slot);
     }
 
+    /// Single owner-teardown eviction + commit helper (`#1121` P3 / TD-3).
+    pub fn evictAtOwnerTeardown(self: *GpuHold) void {
+        self.hold.ctx.evictSlotAtOwnerTeardown(&self.residency_slot);
+    }
+
+    pub inline fn isWired(self: *const GpuHold) bool {
+        return self.residency_slot.isWired();
+    }
+
     /// True iff this hold's backing bytes are already counted in `MemoryLedger.reserved`.
     pub fn hasReservedBacking(self: *const GpuHold) bool {
         if (self.owned_lease.reserved > 0) return true;
         return switch (self.backing) {
-            .owned => false,
+            .owned, .external => false,
             .wrapped => |mb_opt| if (mb_opt) |mb| mb.lease.reserved > 0 else false,
         };
+    }
+
+    fn wireWithDenyPolicy(self: *GpuHold, on_deny: hold_mod.WireDenyPolicy) bool {
+        if (self.policy == .never) return false;
+        if (self.residency_slot.isWired()) return true;
+        const raw = self.raw orelse return false;
+        if (self.len == 0) return false;
+        return self.hold.ctx.wireSlot(&self.residency_slot, raw, self.len, .{
+            .on_deny = on_deny,
+            .accounting = if (self.hasReservedBacking()) .reserved_backed else .unreserved,
+        });
+    }
+
+    /// Wire this hold into its owning `HoldContext` residency set (untracked on budget deny).
+    pub fn wire(self: *GpuHold) bool {
+        return self.wireWithDenyPolicy(.untrack);
+    }
+
+    /// Wire this hold into its owning `HoldContext` residency set, keeping the slot tracked
+    /// (`.denied_tracked`) on budget deny so raising `wired_limit` auto-wires it (`.managed_payload`).
+    pub fn wireTracked(self: *GpuHold) bool {
+        return self.wireWithDenyPolicy(.track);
     }
 
     fn drop(h: *Hold) void {
@@ -174,13 +215,51 @@ pub const GpuHold = struct {
             self.hold.ctx.subInflightDeadBytes(self.len);
         }
         _ = self.evictOnce();
-        self.vt.bufferRelease(self.raw);
+        if (self.raw) |raw| {
+            self.vt.bufferRelease(raw);
+        }
         switch (self.backing) {
             .owned => {},
             .wrapped => |mb_opt| if (mb_opt) |mb| mb.release(),
+            .external => |ext| {
+                if (ext.dtor) |d| d(ext.payload);
+                if (ext.owner_drop) |od| {
+                    self.owned_lease.release();
+                    od(ext.owner_ctx);
+                    return;
+                }
+            },
         }
         self.owned_lease.release();
         std.heap.c_allocator.destroy(self);
+    }
+
+    /// Initialize an inline-embedded `GpuHold` backed by an external payload + destructor
+    /// (zero extra heap allocations, `#1121` P3).
+    pub fn initExternalInline(
+        vt: *const hal.VTable,
+        raw: ?*anyopaque,
+        len: usize,
+        hold_ctx: *HoldContext,
+        policy: hold_mod.ResidencyPolicy,
+        payload: ?*anyopaque,
+        dtor: ?*const fn (?*anyopaque) callconv(.c) void,
+        owner_drop: *const fn (?*anyopaque) void,
+        owner_ctx: ?*anyopaque,
+    ) GpuHold {
+        return .{
+            .hold = Hold.init(drop, hold_ctx),
+            .vt = vt,
+            .raw = raw,
+            .len = len,
+            .policy = policy,
+            .backing = .{ .external = .{
+                .payload = payload,
+                .dtor = dtor,
+                .owner_drop = owner_drop,
+                .owner_ctx = owner_ctx,
+            } },
+        };
     }
 
     pub fn create(vt: *const hal.VTable, raw: *anyopaque, len: usize, hold_ctx: *HoldContext) Error!*GpuHold {
@@ -285,15 +364,7 @@ pub const Buffer = struct {
     /// `len == 0`, over budget, or closed.
     pub fn wire(self: *Buffer) bool {
         const gh = self.hold orelse return false;
-        if (gh.policy == .never) return false;
-        if (gh.residency_slot.isWired()) return true;
-        if (gh.len == 0) return false;
-        return gh.hold.ctx.admitSlot(&gh.residency_slot, gh.raw, gh.len, false, false);
-    }
-
-    /// Compatibility forwarding alias until `#1121` P3 migrates `mlx.zig`.
-    pub fn tryMakeResident(self: *Buffer) bool {
-        return self.wire();
+        return gh.wire();
     }
 
     /// Idempotently evict this buffer from its owning `HoldContext`'s residency set (`#1121` M06).
@@ -303,21 +374,14 @@ pub const Buffer = struct {
         return gh.evictOnce();
     }
 
-    /// Compatibility wrapper returning `self.evict().safe_to_purge` (`#1121` P1–P2).
-    pub fn evictResidency(self: *Buffer) bool {
-        return self.evict().safe_to_purge;
+    /// Owner-teardown residency eviction + commit (`#1121` P3 / TD-3 single owner, used by
+    /// `SlabPool.deinit` and `ConstRingCore.deinit`).
+    pub fn evictAtOwnerTeardown(self: *Buffer) void {
+        if (self.hold) |gh| gh.evictAtOwnerTeardown();
     }
 
-    /// Clear and untrack the residency slot after owner-teardown eviction (used by
-    /// `SlabPool.closeAndRelease` and `ConstRingCore.closeAndRelease` after `closeOwner()`).
-    pub fn clearResident(self: *Buffer) void {
-        if (self.hold) |gh| {
-            gh.hold.ctx.clearSlotAfterOwnerTeardown(&gh.residency_slot);
-        }
-    }
-
-    pub fn isResident(self: *const Buffer) bool {
-        return if (self.hold) |gh| gh.residency_slot.isWired() else false;
+    pub fn isWired(self: *const Buffer) bool {
+        return if (self.hold) |gh| gh.isWired() else false;
     }
 
     pub fn deinit(self: *Buffer) void {
@@ -412,6 +476,7 @@ pub const WrapKey = struct {
 pub const WrappedView = struct {
     mtl_buf: *anyopaque,
     byte_offset: usize,
+    wrapped_len: usize = 0,
     owner: ?*Hold = null,
 };
 
@@ -584,7 +649,7 @@ pub const WrapCache = struct {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         if (self.findEnclosingLocked(ptr_addr, req_end)) |span| {
-            return .{ .mtl_buf = span.entry.raw, .byte_offset = ptr_addr - span.page_base, .owner = &span.entry.hold };
+            return .{ .mtl_buf = span.entry.raw.?, .byte_offset = ptr_addr - span.page_base, .wrapped_len = span.entry.len, .owner = &span.entry.hold };
         }
         return null;
     }
@@ -604,7 +669,7 @@ pub const WrapCache = struct {
                     entry.backing = .{ .wrapped = mb };
                 }
             },
-            .owned => {},
+            .owned, .external => {},
         }
     }
 
@@ -662,7 +727,7 @@ pub const WrapCache = struct {
         errdefer {
             switch (ent.backing) {
                 .wrapped => |mb_opt| if (mb_opt) |mb| mb.release(),
-                .owned => {},
+                .owned, .external => {},
             }
             ent.hold.ctx.unref();
             std.heap.c_allocator.destroy(ent);
@@ -726,7 +791,7 @@ pub const WrapCache = struct {
         nbytes: usize,
     ) Error!WrappedView {
         const res = try self.wrapExternalEntry(dev, data_ptr, nbytes, null, false);
-        return .{ .mtl_buf = res.entry.raw, .byte_offset = res.byte_offset, .owner = &res.entry.hold };
+        return .{ .mtl_buf = res.entry.raw.?, .byte_offset = res.byte_offset, .wrapped_len = res.entry.len, .owner = &res.entry.hold };
     }
 
     pub const WrappedResidentView = struct {
@@ -737,7 +802,7 @@ pub const WrapCache = struct {
     /// Wraps `[data_ptr, data_ptr + nbytes)` with an optional retained `MappedBacking` and
     /// optionally attempts residency wiring through `self.hold_ctx` (`#1121` G2 / M33).
     /// When `wire == true`, reserved backing status is derived structurally from `entry.hasReservedBacking()`
-    /// while `self.mu` is held (zero caller-supplied `charged` drift, zero TSan race).
+    /// while `self.mu` is held (zero caller-supplied bool drift, zero TSan race).
     /// Caller commits residency once via `hold_ctx.commitResident()`.
     pub fn wrapWithBacking(
         self: *WrapCache,
@@ -749,15 +814,17 @@ pub const WrapCache = struct {
     ) Error!WrappedResidentView {
         const res = try self.wrapExternalEntry(dev, data_ptr, nbytes, backing, wire);
         defer if (wire) res.entry.hold.release();
-        const wired = if (wire) self.hold_ctx.admitSlot(
+        const wired = if (wire) self.hold_ctx.wireSlot(
             &res.entry.residency_slot,
-            res.entry.raw,
+            res.entry.raw.?,
             res.entry.len,
-            false,
-            res.has_reserved_backing,
+            .{
+                .on_deny = .untrack,
+                .accounting = if (res.has_reserved_backing) .reserved_backed else .unreserved,
+            },
         ) else false;
         return .{
-            .view = .{ .mtl_buf = res.entry.raw, .byte_offset = res.byte_offset, .owner = &res.entry.hold },
+            .view = .{ .mtl_buf = res.entry.raw.?, .byte_offset = res.byte_offset, .wrapped_len = res.entry.len, .owner = &res.entry.hold },
             .wired = wired,
         };
     }

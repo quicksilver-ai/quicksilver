@@ -1984,7 +1984,7 @@ test "P0a TSan: real Metal CBs + 1 ms residency timer (skips without Metal/resid
 
     // Mark `buf` resident WITHOUT committing, then wait until the 1 ms refresh timer fires
     // at least 3 times. Timer MUST NOT commit and MUST NOT clear `dirty`!
-    try std.testing.expect(buf.tryMakeResident());
+    try std.testing.expect(buf.wire());
     var wait_iters: usize = 0;
     while (wait_iters < 500) : (wait_iters += 1) {
         const st = qs.backend.metal.residencyStatsForTest(real_stream.raw).?;
@@ -2003,7 +2003,7 @@ test "P0a TSan: real Metal CBs + 1 ms residency timer (skips without Metal/resid
     for (&loop_bufs) |*lb| {
         lb.* = try qs.Buffer.allocWithHoldContext(dev, 4096, hc);
         n_alloc += 1;
-        try std.testing.expect(lb.tryMakeResident());
+        try std.testing.expect(lb.wire());
         var rcb = try qs.CommandBuffer.beginWithHoldContext(real_stream, false, hc);
         var renc = try rcb.beginCompute();
         renc.end();

@@ -10,16 +10,16 @@
 //!     open CB in the same call, allowed iff `foreign_holds == 0` and context is not faulted.
 //!   - `.idle`: every other acquirer (CPU host writes, `mlx_empty`, sessions, `NativeGraph.replay`,
 //!     `llm.Step`, scheduler, or faulted context), requiring `open_holds == 0 and gpu_holds == 0`.
-//! - Every eviction, trim, `clearCache`, `closeAndRelease`, OOM, and `> 1 GiB` unpooled release
-//!   drops MemPool's reference without purging busy slabs; `BufferHold.drop` frees the backend
+//! - Every eviction, trim, `clearCache`, `deinit`, OOM, and `> 1 GiB` unpooled release
+//!   drops MemPool's reference without purging busy slabs; `GpuHold.drop` frees the backend
 //!   buffer and evicts residency through `HoldContext.evictResident` (owner-gated via `withOwner`)
 //!   on the final hold drop.
 //! - The heap MemPool core (`createForContext`) is reference-counted by `checked_out` under
-//!   `pool.mu` (zero new atomics): after `closeAndRelease()`, late `release()` calls free their
+//!   `pool.mu` (zero new atomics): after `deinit()`, late `release()` calls free their
 //!   slabs immediately without re-pooling, and the last release destroys the core (Teardown Clause 2).
 //! - Newly allocated positive-size Metal buffers are registered with the queue's `MTLResidencySet`
 //!   under `HoldContext`'s single-owner residency budget (`#554`) and evicted prior to release
-//!   (via `BufferHold.drop` / `deinitSoleIdlePurge`) so zero-overhead residency tracking never
+//!   (via `GpuHold.drop` / `deinitSoleIdlePurge`) so zero-overhead residency tracking never
 //!   leaks allocations or exceeds `wired_limit` / `recommended_working_set_bytes`.
 //! - Timeline GPU acquires (`acquireForGpuTimeline`) use open-hold-aware FIFO selection (preferring
 //!   slabs with `open_holds == 0` so reuse avoids unnecessary barriers on the open concurrent
@@ -194,7 +194,7 @@ pub const SlabPool = struct {
     flush_fn: ?BackpressureFlushFn = null,
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     /// Number of checked-out `PooledBuf`s currently outstanding (guarded by `mu`; zero atomics).
-    /// Keeps a heap core (`is_heap_core == true`) alive past `closeAndRelease()` until the last
+    /// Keeps a heap core (`is_heap_core == true`) alive past `deinit()` until the last
     /// late `release()` finishes (Teardown Clause 2 / P08 / P11).
     checked_out: usize = 0,
     closed: bool = false,
@@ -219,7 +219,7 @@ pub const SlabPool = struct {
 
     /// Production constructor (Teardown Clause 1a & Clause 2): creates a refcounted heap MemPool
     /// core bound to a single `*Context` (`dev`, `queue`, and `holdContext()` cannot diverge).
-    /// Standalone pools created directly from a `Context` must call `closeAndRelease()` before
+    /// Standalone pools created directly from a `Context` must call `deinit()` before
     /// `Context.deinit()`.
     pub fn createForContext(
         allocator: std.mem.Allocator,
@@ -348,18 +348,11 @@ pub const SlabPool = struct {
         std.heap.c_allocator.destroy(self);
     }
 
-    /// Owner teardown (Clause 2 / OG-2): drains all idle bucketed slabs (evicting residency
-    /// directly through `self.queue` because `HoldContext.closeOwner()` has already run), frees
-    /// bucket arrays and `event`, sets `closed = true`, and drops the owner's reference. If
-    /// `checked_out == 0`, destroys the heap core immediately; otherwise the last late `release()`
-    /// destroys it.
-    pub fn closeAndRelease(self: *SlabPool) void {
-        _ = self.closeAndReleaseReportingWideFreed();
-    }
-
     /// Owner teardown (Clause 2 / OG-2) returning the idle wide-reserve bytes evicted and freed
     /// during teardown (preserving Metal commit-before-purge via `deinitBucketSlabLocked`).
-    pub fn closeAndReleaseReportingWideFreed(self: *SlabPool) usize {
+    /// For heap-owned cores (`is_heap_core == true`), drops the owner's reference and destroys
+    /// the core immediately if `checked_out == 0` (otherwise the last late `release()` destroys it).
+    pub fn deinitReportingWideFreed(self: *SlabPool) usize {
         std.debug.assert(self.alloc_hold_ctx.inflightHandlers() == 0);
         var destroy_now = false;
         var freed_wide_idle: usize = 0;
@@ -398,9 +391,12 @@ pub const SlabPool = struct {
         return freed_wide_idle;
     }
 
+    /// Idempotent owner teardown (`#1121` D4). Drains all idle slabs (evicting + committing
+    /// residency before purge via `Buffer.evictAtOwnerTeardown()`), marks the pool closed, and
+    /// destroys the core once all checked-out slabs are returned.
     pub fn deinit(self: *SlabPool) void {
         if (self.is_heap_core) {
-            self.closeAndRelease();
+            _ = self.deinitReportingWideFreed();
             return;
         }
         std.debug.assert(self.alloc_hold_ctx.inflightHandlers() == 0);
@@ -522,7 +518,7 @@ pub const SlabPool = struct {
                 if (isSlabReusable(&bucket.items[i].buf, .idle, is_faulted)) {
                     var ent = bucket.swapRemove(i);
                     self.live_pooled_bytes -= ent.capacity;
-                    if (!ent.buf.isResident()) _ = ent.buf.tryMakeResident();
+                    if (!ent.buf.isWired()) _ = ent.buf.wire();
                     return .{
                         .buf = ent.buf,
                         .class_idx = cidx,
@@ -545,7 +541,7 @@ pub const SlabPool = struct {
             if (hasZeroOpenHolds(&ent.buf)) {
                 var picked = bucket.orderedRemove(idx);
                 self.live_pooled_bytes -= picked.capacity;
-                if (!picked.buf.isResident()) _ = picked.buf.tryMakeResident();
+                if (!picked.buf.isWired()) _ = picked.buf.wire();
                 return .{
                     .buf = picked.buf,
                     .class_idx = cidx,
@@ -558,7 +554,7 @@ pub const SlabPool = struct {
         const fallback_idx = first_reusable_idx orelse return null;
         var fallback = bucket.orderedRemove(fallback_idx);
         self.live_pooled_bytes -= fallback.capacity;
-        if (!fallback.buf.isResident()) _ = fallback.buf.tryMakeResident();
+        if (!fallback.buf.isWired()) _ = fallback.buf.wire();
         return .{
             .buf = fallback.buf,
             .class_idx = cidx,
@@ -932,8 +928,9 @@ pub const SlabPool = struct {
         slabs: usize = 0,
     };
 
-    /// Pre-allocate, page-fault (1 byte per 16 KiB page), and register residency for `specs`
-    /// up to `budget_bytes` (also bounded by `self.max_pool_bytes`). Returns total bytes added.
+    /// Pre-allocate, page-fault (1 byte per `Device.pageSize()` page, falling back to
+    /// `WARM_PAGE_STRIDE`), and register residency for `specs` up to `budget_bytes` (also bounded
+    /// by `self.max_pool_bytes`). Returns total bytes added.
     /// Commits Metal residency at most once before returning (including on partial-success exits).
     pub fn warmSpecs(self: *SlabPool, specs: []const WarmSpecImpl, budget_bytes: usize) usize {
         return self.warmSpecsImpl(specs, budget_bytes, false).bytes;
@@ -959,7 +956,7 @@ pub const SlabPool = struct {
         var warmed_slabs: usize = 0;
         var residency_dirty = false;
         defer if (residency_dirty) {
-            self.queue.commitResidency();
+            self.alloc_hold_ctx.commitResident();
         };
 
         var existing_avail: [NUM_CLASSES]usize = @splat(0);
@@ -1055,7 +1052,8 @@ pub const SlabPool = struct {
 
     /// Arm or disarm the dedicated wide-buffer reserve (`qsWideReserve`).
     /// Disarms any existing reserve first; when `min_bytes == 0` or `sizes.len == 0`, leaves disarmed.
-    /// Pre-faults every 16 KiB VM page and registers residency with a single commit.
+    /// Pre-faults every `Device.pageSize()` VM page (`WARM_PAGE_STRIDE` fallback) and registers
+    /// residency with a single commit.
     pub fn wideReserveSet(self: *SlabPool, min_bytes: usize, sizes: []const usize) WideReserveArmResult {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
@@ -1074,7 +1072,7 @@ pub const SlabPool = struct {
         var rc: c_int = 0;
         var residency_dirty = false;
         defer if (residency_dirty) {
-            self.queue.commitResidency();
+            self.alloc_hold_ctx.commitResident();
         };
 
         for (sizes) |sz| {
@@ -1147,7 +1145,7 @@ pub const SlabPool = struct {
                 var picked = self.wide_idle.orderedRemove(idx);
                 self.wide_idle_bytes -|= picked.capacity;
                 self.wide_hits += 1;
-                if (!picked.buf.isResident()) _ = picked.buf.tryMakeResident();
+                if (!picked.buf.isWired()) _ = picked.buf.wire();
                 return .{
                     .buf = picked.buf,
                     .class_idx = UNPOOLED_CLASS,
@@ -1161,7 +1159,7 @@ pub const SlabPool = struct {
             var picked = self.wide_idle.orderedRemove(idx);
             self.wide_idle_bytes -|= picked.capacity;
             self.wide_hits += 1;
-            if (!picked.buf.isResident()) _ = picked.buf.tryMakeResident();
+            if (!picked.buf.isWired()) _ = picked.buf.wire();
             return .{
                 .buf = picked.buf,
                 .class_idx = UNPOOLED_CLASS,
@@ -1183,22 +1181,22 @@ pub const SlabPool = struct {
     }
 
     fn tryRegisterSlabResidency(self: *SlabPool, buf: *buffer.Buffer) bool {
-        if (buf.tryMakeResident()) return true;
+        if (buf.wire()) return true;
         if (!self.queue.supportsResidency() or buf.len == 0) return false;
         if (!canEverFitUnreservedWired(self.alloc_hold_ctx, buf.len)) return false;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         if (self.closed) return false;
         self.trimIdleResidencyForLocked(buf.len);
-        return buf.tryMakeResident();
+        return buf.wire();
     }
 
     fn tryRegisterSlabResidencyLocked(self: *SlabPool, buf: *buffer.Buffer) bool {
-        if (buf.tryMakeResident()) return true;
+        if (buf.wire()) return true;
         if (!self.queue.supportsResidency() or buf.len == 0) return false;
         if (!canEverFitUnreservedWired(self.alloc_hold_ctx, buf.len)) return false;
         self.trimIdleResidencyForLocked(buf.len);
-        return buf.tryMakeResident();
+        return buf.wire();
     }
 
     /// Evict one idle pooled slab's residency (never freeing the buffer or touching busy slabs)
@@ -1215,7 +1213,7 @@ pub const SlabPool = struct {
 
         // Scan `wide_idle` first (all wide-reserve slabs are huge) alongside huge buckets.
         for (self.wide_idle.items, 0..) |ent, idx| {
-            if (!ent.buf.isResident()) continue;
+            if (!ent.buf.isWired()) continue;
             if (!isSlabSoleIdleForFree(&ent.buf)) continue;
             if (ent.lru_seq < best_huge_lru) {
                 best_huge_lru = ent.lru_seq;
@@ -1228,7 +1226,7 @@ pub const SlabPool = struct {
         for (&self.buckets, 0..) |*bucket, cidx| {
             const is_huge = CLASS_SIZES[cidx] >= huge_evict_min;
             for (bucket.items, 0..) |ent, idx| {
-                if (!ent.buf.isResident()) continue;
+                if (!ent.buf.isWired()) continue;
                 if (!isSlabSoleIdleForFree(&ent.buf)) continue;
                 if (is_huge) {
                     if (ent.lru_seq < best_huge_lru) {
@@ -1248,11 +1246,11 @@ pub const SlabPool = struct {
         }
 
         if (best_huge_is_wide) {
-            return self.wide_idle.items[best_huge_idx].buf.evictResidency();
+            return self.wide_idle.items[best_huge_idx].buf.evict().was_wired;
         }
         const cidx = best_huge_class orelse (best_any_class orelse return false);
         const victim_idx = if (best_huge_class != null) best_huge_idx else best_any_idx;
-        return self.buckets[cidx].items[victim_idx].buf.evictResidency();
+        return self.buckets[cidx].items[victim_idx].buf.evict().was_wired;
     }
 
     /// Evict residency (never freeing buffers or touching busy slabs) from idle pooled slabs in
@@ -1279,17 +1277,13 @@ pub const SlabPool = struct {
         }
     }
 
-    /// Owner-teardown slab drain (OG-2): evicts + commits residency directly through `self.queue`
-    /// BEFORE `deinitSoleIdlePurge()` (preserving Metal's commit-before-purge invariant even after
-    /// `HoldContext.closeOwner()` has run) and clears the residency slot (untracking + subtracting
-    /// bytes). Busy slabs are never purged and defer cleanup to `BufferHold.drop` (Rule 5).
-    fn deinitBucketSlabLocked(self: *SlabPool, buf: *buffer.Buffer) void {
+    /// Owner-teardown slab drain (OG-2 / `#1121` P3): evicts + commits residency via the single
+    /// `Buffer.evictAtOwnerTeardown()` helper strictly BEFORE `deinitSoleIdlePurge()` (preserving
+    /// Metal's commit-before-purge invariant both before and after `HoldContext.closeOwner()`).
+    /// Busy slabs are never purged and defer cleanup to `GpuHold.drop` (Rule 5).
+    fn deinitBucketSlabLocked(_: *SlabPool, buf: *buffer.Buffer) void {
         if (isSlabSoleIdleForFree(buf)) {
-            if (buf.isResident()) {
-                self.queue.evictBufferResident(buf.raw);
-                self.queue.commitResidency();
-            }
-            buf.clearResident();
+            buf.evictAtOwnerTeardown();
             buf.deinitSoleIdlePurge();
         } else {
             if (buf.ownerHold()) |h| {
