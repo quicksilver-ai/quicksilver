@@ -104,11 +104,12 @@ pub const TensorMeta = struct {
     }
 };
 
-fn getPso(dev: qs.Device, cache: *qs.PipelineCache, src: []const u8, fn_name_z: [:0]const u8) qs.Error!qs.Pipeline {
+fn getPso(dev: qs.Device, cache: *qs.PipelineCache, unit_id: qs.metal_units.UnitId, fn_name_z: [:0]const u8) qs.Error!qs.Pipeline {
+    const u = qs.metal_units.get(unit_id);
     return cache.getOrCompileBundle(dev, .{
         .fn_name_z = fn_name_z,
-        .msl_source = src,
-        .math_mode = .precise,
+        .msl_source = u.source,
+        .math_mode = qs.runtimeMode(unit_id),
     });
 }
 
@@ -458,7 +459,7 @@ pub fn denseNaxSdpaPass(
     const val = try op_contract.validate(&dense_nax_contract, .nax, &facts, .{ .h = plan.h, .state_needed = state_needed });
     const ticket = val.ticket();
 
-    const pso = try getPso(dev, cache, DENSE_NAX_UNIT_MSL, plan.fn_name);
+    const pso = try getPso(dev, cache, .kg_attn_dense_nax_bf16, plan.fn_name);
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(q, 0);
     try enc.setTensorReadOnly(k, 1);
@@ -644,7 +645,7 @@ pub fn laneAttnSdpaD256(
         });
         const vp = try op_contract.validate(&lane_partial_contract, .nax, &pf, {});
         const tp_ticket = vp.ticket();
-        const pso_p = try getPso(dev, cache, LANE_UNIT_MSL, "qs_attn_lane_partial_d256_bf16");
+        const pso_p = try getPso(dev, cache, .kg_attn_lane_bf16, "qs_attn_lane_partial_d256_bf16");
         const pp: shared.QsAttnLanePartialParams = .{
             .L = @intCast(geo.pt),
             .nch = @intCast(geo.ca),
@@ -686,7 +687,7 @@ pub fn laneAttnSdpaD256(
         });
         const vt = try op_contract.validate(&lane_tail_contract, .nax, &tf, {});
         const tt_ticket = vt.ticket();
-        const pso_t = try getPso(dev, cache, LANE_UNIT_MSL, "qs_attn_lane_tail_d256_bf16");
+        const pso_t = try getPso(dev, cache, .kg_attn_lane_bf16, "qs_attn_lane_tail_d256_bf16");
         const tp: shared.QsAttnLaneTailParams = .{
             .P = @intCast(geo.committed),
             .PT = @intCast(geo.pt),
@@ -732,7 +733,7 @@ pub fn laneAttnSdpaD256(
         });
         const vm = try op_contract.validate(&lane_merge_contract, .nax, &mf, {});
         const tm_ticket = vm.ticket();
-        const pso_m = try getPso(dev, cache, MERGE_UNIT_MSL, "qs_attn_lane_merge_d256_bf16");
+        const pso_m = try getPso(dev, cache, .kg_attn_merge, "qs_attn_lane_merge_d256_bf16");
         const mp: shared.QsAttnLaneMergeParams = .{
             .gqa = @intCast(geo.gqa),
             .ck = @intCast(shared.LANE_CK),
@@ -920,7 +921,7 @@ pub fn qkvPackedAttn(
     const vp = try op_contract.validate(&qkv_packed_contract, dk_route, &pf, {});
     const tp_ticket = vp.ticket();
 
-    const pso_p = try getPso(dev, cache, QKV_PACKED_UNIT_MSL, plan.fn_packed);
+    const pso_p = try getPso(dev, cache, .kg_attn_qkv_packed_bf16, plan.fn_packed);
     const pp: shared.QsAttnQkvPackedParams = .{
         .hkv = @intCast(plan.hkv),
         .gqa = @intCast(gqa),
@@ -961,7 +962,7 @@ pub fn qkvPackedAttn(
     const vm = try op_contract.validate(&qkv_merge_contract, dk_route, &mf, {});
     const tm_ticket = vm.ticket();
 
-    const pso_m = try getPso(dev, cache, MERGE_UNIT_MSL, plan.fn_merge);
+    const pso_m = try getPso(dev, cache, .kg_attn_merge, plan.fn_merge);
     const mp: shared.QsAttnSplitMergeParams = .{
         .hkv = @intCast(plan.hkv),
         .m_pad = @intCast(plan.m_pad),

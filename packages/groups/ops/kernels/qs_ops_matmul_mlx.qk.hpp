@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Single-owner MathOrder.mlx BF16 GEMV / dot kernels
 // (migrated verbatim from src/metal/qs_ops.metal).
+#include "qs_kernel.h"
 #include <metal_stdlib>
 #include <metal_math>
 #include <metal_simdgroup>

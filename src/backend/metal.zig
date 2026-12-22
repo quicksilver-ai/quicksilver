@@ -12,6 +12,7 @@ const types = @import("../types.zig");
 const hal = @import("backend.zig");
 const precompiled_metallibs = @import("precompiled_metallibs");
 const metal_units = @import("metal_units");
+const metal_mode = @import("../metal_mode.zig");
 const Error = types.Error;
 const MathMode = types.MathMode;
 
@@ -605,13 +606,7 @@ fn compileMslWith(
 ) Error!?*anyopaque {
     registerPrecompiledLibraries();
     const lang_ver = try resolveMetalLangVer(dev);
-    const mu_mode: metal_units.MathMode = switch (math_mode) {
-        .fast => .fast,
-        .precise => .precise,
-        .relaxed => .relaxed,
-        .mlx_safe => .mlx_safe,
-    };
-    const co = metal_units.compileOptions(mu_mode, .metal3_2);
+    const co = metal_units.compileOptions(metal_mode.fromRuntime(math_mode), .metal3_2);
     const cs_ptr: ?[*]const hal.FnConstant = if (constants.len == 0) null else constants.ptr;
     return compile_fn(
         dev,
@@ -695,12 +690,7 @@ fn compileWithConstants(
             );
             if (compiled != null and comptime precompiled_metallibs.precompile_enabled) {
                 const lang_ver = try resolveMetalLangVer(dev);
-                const mu_mode: metal_units.MathMode = switch (math_mode) {
-                    .fast => .fast,
-                    .precise => .precise,
-                    .relaxed => .relaxed,
-                    .mlx_safe => .mlx_safe,
-                };
+                const mu_mode = metal_mode.fromRuntime(math_mode);
                 const hit = C.call(.qs_library_is_precompiled, .{ dev, source.ptr, source.len, lang_ver, @intFromEnum(math_mode) }) == 1;
                 _ = checkPrecompiledHitOrMiss(true, source, mu_mode, hit, fn_name_z, comptime builtin.mode == .debug);
             }

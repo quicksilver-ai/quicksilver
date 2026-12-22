@@ -23,7 +23,7 @@ fn hasKernelDef(msl: []const u8, entry: []const u8, buf: []u8) !bool {
 
 test "quickgroup-nax: all 65 static NAX entries, manifests, templates, and host bindings are single-owner" {
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.PACKAGE_MANIFEST, "name: quickgroup-nax") != null);
-    try std.testing.expect(std.mem.indexOf(u8, kg_nax.BACKENDS_MANIFEST, "kernels/qs_nax_ops.metal\tmetal\tprecise") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_nax.BACKENDS_MANIFEST, "kernels/qs_nax_ops.metal\tmetal\tmlx_safe") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.BACKENDS_MANIFEST, "kernels/qs_mlx_nax_gemm.metal\tmetal\tprecise") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.BACKENDS_MANIFEST, "kernels/qs_mlx_nax_gemm_thin.metal\tmetal\tprecise") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.BACKENDS_MANIFEST, "kernels/qs_mlx_nax_gemm_splitk.metal\tmetal\tprecise") != null);

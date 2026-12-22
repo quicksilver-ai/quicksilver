@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // quickgroup-elem Slice 4: Take, Put, ScatterAdd, Sort, Affine Quant/Dequant, PRNG, GatherMM/QMM Metal kernels.
 // Moved verbatim from src/metal/qs_elem_ops.metal.
+#include "qs_kernel.h"
 #include <metal_stdlib>
 #include <metal_math>
 
