@@ -130,6 +130,17 @@ pub const lastEnvError = config.lastEnvError;
 pub const f32ToBf16 = types.f32ToBf16;
 pub const bf16ToF32 = types.bf16ToF32;
 
+var g_next_queue_id: std.atomic.Value(u64) = .init(1);
+
+fn nextQueueId() Error!u64 {
+    while (true) {
+        const cur = g_next_queue_id.load(.monotonic);
+        if (cur == 0) return Error.QueueCreateFailed;
+        const next: u64 = if (cur == std.math.maxInt(u64)) 0 else cur + 1;
+        if (g_next_queue_id.cmpxchgWeak(cur, next, .monotonic, .monotonic) == null) return cur;
+    }
+}
+
 /// Convenience runtime context bundling `Device`, `Stream` (`Queue`), `PipelineCache`,
 /// `WrapCache`, and the per-context `HoldContext` (teardown handler drain & reuse gate).
 pub const Context = struct {
@@ -139,6 +150,7 @@ pub const Context = struct {
     pipelines: PipelineCache,
     wraps: WrapCache,
     hold_ctx: *HoldContext,
+    queue_id: u64 = 0,
     deinited: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) Error!Context {
@@ -189,6 +201,7 @@ pub const Context = struct {
         stream: Stream,
     ) Error!Context {
         if (dev.vt != stream.vt) return Error.UnsupportedOperation;
+        const qid = try nextQueueId();
         const hold_ctx = try HoldContext.createForQueue(
             stream.raw,
             stream.vt.residencyAdd,
@@ -203,6 +216,7 @@ pub const Context = struct {
             .pipelines = PipelineCache.init(allocator),
             .wraps = WrapCache.initWithVTableAndHoldContext(allocator, dev.vt, hold_ctx),
             .hold_ctx = hold_ctx,
+            .queue_id = qid,
         };
     }
 
@@ -224,6 +238,11 @@ pub const Context = struct {
 
     pub fn holdContext(self: *const Context) *HoldContext {
         return self.hold_ctx;
+    }
+
+    /// Process-unique monotonic queue identifier for single-queue KV ledger binding (`#225`).
+    pub fn queueId(self: *const Context) u64 {
+        return self.queue_id;
     }
 
     pub fn waitForInflightHandlers(self: *const Context) void {
