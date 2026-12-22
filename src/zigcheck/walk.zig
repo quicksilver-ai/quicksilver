@@ -80,6 +80,7 @@ fn walkDir(
     rel_prefix: []const u8,
     opts: WalkOptions,
     out: *std.ArrayListUnmanaged(WalkedFile),
+    out_zon: ?*?[]u8,
     report: *root.Report,
 ) !void {
     const fs_dir = if (rel_prefix.len == 0)
@@ -127,10 +128,10 @@ fn walkDir(
 
         switch (kind) {
             .directory => {
-                try walkDir(allocator, io, root_dir, child_rel, opts, out, report);
+                try walkDir(allocator, io, root_dir, child_rel, opts, out, null, report);
             },
             .sym_link => {
-                if (isZigFilename(entry.name)) {
+                if (isZigFilename(entry.name) or (out_zon != null and rel_prefix.len == 0 and std.mem.eql(u8, entry.name, "build.zig.zon"))) {
                     try report.addFinding(allocator, child_rel, 1, 1, "ZC-SYMLINK", "symlinked .zig file is forbidden", "");
                     continue;
                 }
@@ -152,7 +153,8 @@ fn walkDir(
                 }
             },
             .file => {
-                if (!isZigFilename(entry.name)) continue;
+                const is_root_zon = out_zon != null and rel_prefix.len == 0 and std.mem.eql(u8, entry.name, "build.zig.zon");
+                if (!isZigFilename(entry.name) and !is_root_zon) continue;
                 // Read up to MAX_FILE_BYTES + 1 so files of exact size MAX_FILE_BYTES (16 MiB)
                 // succeed and only files strictly over MAX_FILE_BYTES fail with ZC-BYTES.
                 const raw = std.Io.Dir.cwd().readFileAlloc(
@@ -178,6 +180,11 @@ fn walkDir(
                     continue;
                 }
                 errdefer allocator.free(raw);
+                if (is_root_zon) {
+                    if (out_zon.?.*) |prev| allocator.free(prev);
+                    out_zon.?.* = raw;
+                    continue;
+                }
                 const rel_owned = try allocator.dupe(u8, child_rel);
                 errdefer allocator.free(rel_owned);
                 try out.append(allocator, .{ .rel_path = rel_owned, .bytes = raw });
@@ -196,6 +203,34 @@ fn walkDir(
     }
 }
 
+pub const CollectedTree = struct {
+    files: std.ArrayListUnmanaged(WalkedFile) = .empty,
+    build_zig_zon: ?[]u8 = null,
+
+    pub fn deinit(self: *CollectedTree, allocator: std.mem.Allocator) void {
+        for (self.files.items) |*f| f.deinit(allocator);
+        self.files.deinit(allocator);
+        if (self.build_zig_zon) |z| allocator.free(z);
+    }
+};
+
+/// Collects all regular `.zig` files under `root_dir` in deterministic sorted order plus the
+/// optional root `build.zig.zon`, recording `ZC-SYMLINK`, `ZC-READ`, and oversize `ZC-BYTES`.
+pub fn collectTree(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root_dir: []const u8,
+    opts: WalkOptions,
+    report: *root.Report,
+) !CollectedTree {
+    var collected: CollectedTree = .{};
+    errdefer collected.deinit(allocator);
+
+    try walkDir(allocator, io, root_dir, "", opts, &collected.files, &collected.build_zig_zon, report);
+    std.mem.sort(WalkedFile, collected.files.items, {}, lessThanWalkedFile);
+    return collected;
+}
+
 /// Collects all regular `.zig` files under `root_dir` in deterministic sorted order, recording
 /// `ZC-SYMLINK`, `ZC-READ`, and oversize `ZC-BYTES` findings in `report`.
 pub fn collectZigFiles(
@@ -211,7 +246,7 @@ pub fn collectZigFiles(
         files.deinit(allocator);
     }
 
-    try walkDir(allocator, io, root_dir, "", opts, &files, report);
+    try walkDir(allocator, io, root_dir, "", opts, &files, null, report);
     std.mem.sort(WalkedFile, files.items, {}, lessThanWalkedFile);
     return files;
 }

@@ -9190,4 +9190,35 @@ pub const rows = [_]Row{
             },
         },
     },
+    .{
+        // Owner T2 (#469): every in-scope `.zig` file containing a `test` declaration must be a
+        // root registered through `addQsTest` in root `build.zig` or transitively referenced from
+        // a reached file via relative `@import("...zig")` edges.
+        .id = "T-REACH",
+        .added_by = "area9-469",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "build.zig", .decl = "addQsTest" },
+        },
+        .allow = &.{
+            .{
+                .site = .{ .path = "src/cuda_mlx_test.zig" },
+                .name = "unreached_test",
+                .count = 1,
+                .reason = "CUDA op tests parked with cuda-rdna (#469 Owner C)",
+                .remover = "#469 Owner C: add cuda-test-build root in build.zig",
+            },
+            .{
+                .site = .{ .path = "src/cuda_ops_test.zig" },
+                .name = "unreached_test",
+                .count = 1,
+                .reason = "CUDA op tests parked with cuda-rdna (#469 Owner C)",
+                .remover = "#469 Owner C: add cuda-test-build root in build.zig",
+            },
+        },
+        .include_tests = true,
+        .rule = .{
+            .tests_reached = .{},
+        },
+    },
 };

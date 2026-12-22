@@ -13,6 +13,7 @@ const Ast = std.zig.Ast;
 const root = @import("root.zig");
 const walk = @import("walk.zig");
 const ast = @import("ast.zig");
+const tests_reached = @import("tests_reached.zig");
 
 pub const decodeIdent = ast.decodeIdent;
 pub const decodeStringNode = ast.decodeStringNode;
@@ -51,7 +52,7 @@ fn stringsMatchSpec(spec: root.StringsMatchOnlyInOwners, decoded: []const u8) bo
 fn isInAlignOrFromByteUnits(tree: *const Ast, pm: *const ast.ParentMap, tok: Ast.TokenIndex) bool {
     var cur = pm.tok_node[tok].unwrap() orelse return false;
     while (true) {
-        const parent = pm.parents[@intFromEnum(cur)].unwrap() orelse return false;
+        const parent = pm.parents[@backingInt(cur)].unwrap() orelse return false;
         switch (tree.nodeTag(parent)) {
             .field_access, .grouped_expression => {
                 cur = parent;
@@ -133,6 +134,7 @@ pub const RunState = struct {
     extern_owner_hits: [][]u32,
     allow_hits: [][]u32,
     computed_hits: []u32,
+    tests_reached: tests_reached.State,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -202,6 +204,9 @@ pub const RunState = struct {
         errdefer allocator.free(computed_hits);
         @memset(computed_hits, 0);
 
+        var tr_state = try tests_reached.State.init(allocator, rows);
+        errdefer tr_state.deinit();
+
         return .{
             .row_file_hits = row_file_hits,
             .owner_seen = owner_seen,
@@ -210,10 +215,12 @@ pub const RunState = struct {
             .extern_owner_hits = extern_owner_hits,
             .allow_hits = allow_hits,
             .computed_hits = computed_hits,
+            .tests_reached = tr_state,
         };
     }
 
     pub fn deinit(self: *RunState, allocator: std.mem.Allocator) void {
+        self.tests_reached.deinit();
         allocator.free(self.row_file_hits);
         for (self.owner_seen) |s| allocator.free(s);
         allocator.free(self.owner_seen);
@@ -232,12 +239,13 @@ pub const RunState = struct {
     /// (preventing `forbid_names_in_decls` and `no_self_after_rmw` from failing open on
     /// renames), and `ZC-STALE` for allowlist entries whose hit count fell below `count`.
     pub fn finalize(
-        self: *const RunState,
+        self: *RunState,
         allocator: std.mem.Allocator,
         rows: []const root.Row,
         computed_allow: []const root.Allow,
         report: *root.Report,
     ) !void {
+        try tests_reached.finalize(allocator, rows, &self.tests_reached, self.allow_hits, report);
         for (rows, 0..) |row, ri| {
             const scope_path = if (row.scope.len > 0 and row.scope[0].len > 0) row.scope[0] else ".";
             if (self.row_file_hits[ri] == 0) {
@@ -855,7 +863,7 @@ const Walker = struct {
                                     }
                                 }
                             },
-                            .names_only_in_owners, .align_only_names, .strings_only_in_owners, .strings_match_only_in_owners, .no_binop_on_field, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result => {},
+                            .names_only_in_owners, .align_only_names, .strings_only_in_owners, .strings_match_only_in_owners, .no_binop_on_field, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result, .tests_reached => {},
                         }
                     }
                 }
@@ -923,7 +931,7 @@ const Walker = struct {
                                         try self.emitRowHit(ri, main_tok, decoded, msg);
                                     }
                                 },
-                                .no_builtin, .no_embed_suffixes, .names_only_in_owners, .align_only_names, .no_binop_on_field, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result => {},
+                                .no_builtin, .no_embed_suffixes, .names_only_in_owners, .align_only_names, .no_binop_on_field, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result, .tests_reached => {},
                             }
                         }
                     }
@@ -1009,7 +1017,7 @@ const Walker = struct {
                             try self.emitRowHitAtDecl(ri, nt.tok, cur_decl, nt.name, msg);
                         }
                     },
-                    .no_builtin, .no_embed_suffixes, .strings_only_in_owners, .strings_match_only_in_owners, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result => {},
+                    .no_builtin, .no_embed_suffixes, .strings_only_in_owners, .strings_match_only_in_owners, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result, .tests_reached => {},
                 }
             }
         }
@@ -3915,8 +3923,11 @@ pub fn checkBytes(
             .no_inline_asm => has_no_inline_asm_rule = true,
             .no_error_dropping_handlers => has_no_error_dropping_handlers_rule = true,
             .no_method_on_call_result => has_no_method_on_call_result_rule = true,
+            .tests_reached => {},
         }
     }
+
+    try tests_reached.inspectFile(scratch, rel_path, &tree, rows, &state.tests_reached);
 
     // 5. Walk AST via `ast.children`, evaluate builtin + ZC-COMPUTED rules, then name/position/receiver/literal/rmw/untrusted_git rules.
     var walker: Walker = .{

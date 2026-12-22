@@ -3097,11 +3097,7 @@ pub fn build(b: *std.Build) void {
     const install_rdna_hsa_parity = b.addInstallArtifact(rdna_hsa_parity_exe, .{});
     b.step("qs-rdna-hsa-parity", "Build standalone direct-ROCr HSA parity harness for RDNA kernel groups").dependOn(&install_rdna_hsa_parity.step);
 
-    const rdna_hsa_parity_tests = b.addTest(.{
-        .filters = filters,
-        .name = "rdna-hsa-parity-test",
-        .root_module = rdna_hsa_parity_mod,
-    });
+    const rdna_hsa_parity_tests = addQsTest(b, "rdna-hsa-parity-test", rdna_hsa_parity_mod, filters);
     const run_rdna_hsa_parity_tests = b.addRunArtifact(rdna_hsa_parity_tests);
     const rdna_hsa_parity_test_step = b.step("rdna-hsa-parity-test", "Run headless mock-HSA parity harness unit tests");
     rdna_hsa_parity_test_step.dependOn(&run_rdna_hsa_parity_tests.step);

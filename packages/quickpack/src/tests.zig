@@ -10737,6 +10737,8 @@ test "#787: manifest {ext} library path resolves to host dynamicLibSuffix for cp
 }
 
 test {
+    _ = manifest;
+    _ = fetcher;
     std.testing.refAllDecls(scanner);
     std.testing.refAllDecls(semver);
     std.testing.refAllDecls(adapter);
