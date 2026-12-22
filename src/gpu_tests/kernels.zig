@@ -719,6 +719,348 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
     }
 }
 
+test "gpu: quickgroup-fusion standalone RDNA routing kernels bit-exact parity vs rdna_routing_ref" {
+    const allocator = std.testing.allocator;
+    const kg_fusion = @import("quickgroup_fusion");
+    const ref = kg_fusion.rdna_routing_ref;
+    const fbits = struct {
+        fn f(bits: u32) f32 {
+            return @bitCast(bits);
+        }
+        fn u(val: f32) u32 {
+            return @bitCast(val);
+        }
+    };
+
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+
+    const pso_group = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_fusion_pf_gemm_moe_group_u32",
+        .msl_source = ref.standalone_msl.MOE_GROUP_DEDUP_MSL,
+        .math_mode = .precise,
+    });
+    const pso_dedup = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_fusion_moe_dedup_u32",
+        .msl_source = ref.standalone_msl.MOE_GROUP_DEDUP_MSL,
+        .math_mode = .precise,
+    });
+    const pso_toph = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_fusion_head_pick_toph_f32",
+        .msl_source = ref.standalone_msl.HEAD_PICK_MSL,
+        .math_mode = .precise,
+    });
+    const pso_top4 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_fusion_head_pick_top4x64_f32",
+        .msl_source = ref.standalone_msl.HEAD_PICK_MSL,
+        .math_mode = .precise,
+    });
+
+    const pos_zero = fbits.f(0x0000_0000);
+    const neg_zero = fbits.f(0x8000_0000);
+    const pos_sub = fbits.f(0x0000_0001);
+    const neg_sub = fbits.f(0x8000_0001);
+    const pos_inf = fbits.f(0x7f80_0000);
+    const neg_inf = fbits.f(0xff80_0000);
+    const qnan_a = fbits.f(0x7fc0_0001);
+    const qnan_b = fbits.f(0xffc0_0007);
+    const snan = fbits.f(0x7f80_0001);
+
+    // 1. `qs_fusion_pf_gemm_moe_group_u32` (C=1, 33, 512; K=8; E=256; bit-exact weights + M-tile lists)
+    {
+        const special_w = [_]f32{ neg_zero, pos_zero, pos_sub, neg_sub, qnan_a, neg_inf, pos_inf, 0.375 };
+        var prng = std.Random.DefaultPrng.init(0x5153_4750_554d_4f45);
+        const rng = prng.random();
+
+        for ([_]struct { c: u32, k: u32, e: u32 }{
+            .{ .c = 1, .k = 1, .e = 1 },
+            .{ .c = 33, .k = 8, .e = 32 },
+            .{ .c = 512, .k = 8, .e = 256 },
+        }) |tc| {
+            const total: usize = @as(usize, tc.c) * @as(usize, tc.k);
+            const ids = try allocator.alloc(u32, total);
+            defer allocator.free(ids);
+            const w = try allocator.alloc(f32, total);
+            defer allocator.free(w);
+
+            for (0..tc.c) |tok| {
+                var picked: [8]u32 = undefined;
+                for (0..tc.k) |ki| {
+                    var cand: u32 = @intCast((tok * 13 + ki * 7 + rng.intRangeLessThan(usize, 0, tc.e)) % tc.e);
+                    while (true) {
+                        var dup = false;
+                        for (0..ki) |pj| {
+                            if (picked[pj] == cand) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) break;
+                        cand = @intCast((cand + 1) % tc.e);
+                    }
+                    picked[ki] = cand;
+                    ids[tok * @as(usize, tc.k) + ki] = cand;
+                    w[tok * @as(usize, tc.k) + ki] = special_w[(tok + ki) % special_w.len];
+                }
+            }
+
+            const t16_cap: usize = (@as(usize, tc.e) + total / 16 + 1) * 4;
+            const t32_cap: usize = (@as(usize, tc.e) + total / 32 + 1) * 4;
+            const ref_einfo = try allocator.alloc(u32, 2 * @as(usize, tc.e));
+            defer allocator.free(ref_einfo);
+            const ref_st = try allocator.alloc(u32, total);
+            defer allocator.free(ref_st);
+            const ref_sw = try allocator.alloc(f32, total);
+            defer allocator.free(ref_sw);
+            const ref_ts = try allocator.alloc(u32, total);
+            defer allocator.free(ref_ts);
+            var ref_tc: [2]u32 = .{ 0, 0 };
+            const ref_t16 = try allocator.alloc(u32, t16_cap);
+            defer allocator.free(ref_t16);
+            const ref_t32 = try allocator.alloc(u32, t32_cap);
+            defer allocator.free(ref_t32);
+            @memset(ref_t16, 0);
+            @memset(ref_t32, 0);
+
+            try ref.pfGemmMoeGroup(ids, w, ref_einfo, ref_st, ref_sw, ref_ts, &ref_tc, ref_t16, ref_t32, tc.c, tc.k, tc.e);
+
+            var b_ids = try qs.Buffer.alloc(ctx.dev, total * @sizeOf(u32));
+            defer b_ids.deinit();
+            var b_w = try qs.Buffer.alloc(ctx.dev, total * @sizeOf(f32));
+            defer b_w.deinit();
+            var b_einfo = try qs.Buffer.alloc(ctx.dev, 2 * @as(usize, tc.e) * @sizeOf(u32));
+            defer b_einfo.deinit();
+            var b_st = try qs.Buffer.alloc(ctx.dev, total * @sizeOf(u32));
+            defer b_st.deinit();
+            var b_sw = try qs.Buffer.alloc(ctx.dev, total * @sizeOf(f32));
+            defer b_sw.deinit();
+            var b_ts = try qs.Buffer.alloc(ctx.dev, total * @sizeOf(u32));
+            defer b_ts.deinit();
+            var b_tc = try qs.Buffer.alloc(ctx.dev, 2 * @sizeOf(u32));
+            defer b_tc.deinit();
+            var b_t16 = try qs.Buffer.alloc(ctx.dev, t16_cap * @sizeOf(u32));
+            defer b_t16.deinit();
+            var b_t32 = try qs.Buffer.alloc(ctx.dev, t32_cap * @sizeOf(u32));
+            defer b_t32.deinit();
+
+            @memcpy(b_ids.sliceAs(u32, total).?, ids);
+            @memcpy(b_w.sliceAs(f32, total).?, w);
+            @memset(b_einfo.sliceAs(u32, 2 * @as(usize, tc.e)).?, 0xDEAD_BEEF);
+            @memset(b_st.sliceAs(u32, total).?, 0xDEAD_BEEF);
+            @memset(b_sw.sliceAs(u32, total).?, 0xDEAD_BEEF);
+            @memset(b_ts.sliceAs(u32, total).?, 0xDEAD_BEEF);
+            @memset(b_tc.sliceAs(u32, 2).?, 0xDEAD_BEEF);
+            @memset(b_t16.sliceAs(u32, t16_cap).?, 0xDEAD_BEEF);
+            @memset(b_t32.sliceAs(u32, t32_cap).?, 0xDEAD_BEEF);
+
+            const params: ref.MoeGroupParams = .{ .C = tc.c, .K = tc.k, .E = tc.e, ._pad = 0 };
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            enc.setPipeline(pso_group);
+            try enc.setBufferHeld(b_ids.raw, b_ids.ownerHold().?, 0, 0);
+            try enc.setBufferHeld(b_w.raw, b_w.ownerHold().?, 0, 1);
+            try enc.setBufferHeld(b_einfo.raw, b_einfo.ownerHold().?, 0, 2);
+            try enc.setBufferHeld(b_st.raw, b_st.ownerHold().?, 0, 3);
+            try enc.setBufferHeld(b_sw.raw, b_sw.ownerHold().?, 0, 4);
+            try enc.setBufferHeld(b_ts.raw, b_ts.ownerHold().?, 0, 5);
+            try enc.setBufferHeld(b_tc.raw, b_tc.ownerHold().?, 0, 6);
+            try enc.setBufferHeld(b_t16.raw, b_t16.ownerHold().?, 0, 7);
+            try enc.setBufferHeld(b_t32.raw, b_t32.ownerHold().?, 0, 8);
+            try enc.setValue(ref.MoeGroupParams, &params, 9);
+            try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 256, 1, 1 });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            try std.testing.expectEqualSlices(u32, ref_einfo, b_einfo.sliceAs(u32, 2 * @as(usize, tc.e)).?);
+            try std.testing.expectEqualSlices(u32, ref_st, b_st.sliceAs(u32, total).?);
+            try std.testing.expectEqualSlices(u32, ref_ts, b_ts.sliceAs(u32, total).?);
+            const got_sw = b_sw.sliceAs(f32, total).?;
+            for (0..total) |i| try std.testing.expectEqual(fbits.u(ref_sw[i]), fbits.u(got_sw[i]));
+            try std.testing.expectEqualSlices(u32, &ref_tc, b_tc.sliceAs(u32, 2).?);
+            try std.testing.expectEqualSlices(u32, ref_t16[0 .. @as(usize, ref_tc[0]) * 4], b_t16.sliceAs(u32, t16_cap).?[0 .. @as(usize, ref_tc[0]) * 4]);
+            try std.testing.expectEqualSlices(u32, ref_t32[0 .. @as(usize, ref_tc[1]) * 4], b_t32.sliceAs(u32, t32_cap).?[0 .. @as(usize, ref_tc[1]) * 4]);
+        }
+    }
+
+    // 2. `qs_fusion_moe_dedup_u32` (B=4/K=4 incl. 0xffffffff + B=8/K=8 full 64 pairs)
+    {
+        const topk = [_]u32{
+            200, 5,   0xffff_ffff, 0,
+            0,   200, 12,          5,
+            99,  0,   5,           12,
+            12,  99,  0xffff_ffff, 200,
+        };
+        var ref_uids: [64]u32 = undefined;
+        var ref_umask: [64]u32 = undefined;
+        var ref_uslots: [64]u32 = undefined;
+        var ref_ucnt: u32 = 0;
+        try ref.moeDedup(&topk, &ref_uids, &ref_umask, &ref_uslots, &ref_ucnt, 4, 4, 64);
+
+        var b_in = try qs.Buffer.alloc(ctx.dev, topk.len * @sizeOf(u32));
+        defer b_in.deinit();
+        var b_uids = try qs.Buffer.alloc(ctx.dev, 64 * @sizeOf(u32));
+        defer b_uids.deinit();
+        var b_umask = try qs.Buffer.alloc(ctx.dev, 64 * @sizeOf(u32));
+        defer b_umask.deinit();
+        var b_uslots = try qs.Buffer.alloc(ctx.dev, 64 * @sizeOf(u32));
+        defer b_uslots.deinit();
+        var b_ucnt = try qs.Buffer.alloc(ctx.dev, @sizeOf(u32));
+        defer b_ucnt.deinit();
+        @memcpy(b_in.sliceAs(u32, topk.len).?, &topk);
+
+        const params: ref.MoeDedupParams = .{ .B = 4, .K = 4, .out_cap = 64, ._pad = 0 };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso_dedup);
+        try enc.setBufferHeld(b_in.raw, b_in.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(b_uids.raw, b_uids.ownerHold().?, 0, 1);
+        try enc.setBufferHeld(b_umask.raw, b_umask.ownerHold().?, 0, 2);
+        try enc.setBufferHeld(b_uslots.raw, b_uslots.ownerHold().?, 0, 3);
+        try enc.setBufferHeld(b_ucnt.raw, b_ucnt.ownerHold().?, 0, 4);
+        try enc.setValue(ref.MoeDedupParams, &params, 5);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqual(ref_ucnt, b_ucnt.sliceAs(u32, 1).?[0]);
+        try std.testing.expectEqualSlices(u32, &ref_uids, b_uids.sliceAs(u32, 64).?);
+        try std.testing.expectEqualSlices(u32, &ref_umask, b_umask.sliceAs(u32, 64).?);
+        try std.testing.expectEqualSlices(u32, &ref_uslots, b_uslots.sliceAs(u32, 64).?);
+    }
+
+    // 3. `qs_fusion_head_pick_toph_f32` (ties, -0/+0, NaN, +/-inf, subnormals, n_chunks=10 & 1940)
+    {
+        const pv = [_]f32{ qnan_a, neg_zero, pos_inf, neg_inf, neg_sub, pos_sub, pos_zero, pos_inf, neg_inf, snan };
+        const pi = [_]u32{ 100, 101, 102, 103, 104, 105, 106, 107, 108, 109 };
+        var ref_hc: [10]u32 = undefined;
+        var ref_hr: [10]u32 = undefined;
+        try ref.headPickTopH(&pv, &pi, &ref_hc, &ref_hr, 1, 10, 10);
+
+        var b_pv = try qs.Buffer.alloc(ctx.dev, pv.len * @sizeOf(f32));
+        defer b_pv.deinit();
+        var b_pi = try qs.Buffer.alloc(ctx.dev, pi.len * @sizeOf(u32));
+        defer b_pi.deinit();
+        var b_hc = try qs.Buffer.alloc(ctx.dev, 10 * @sizeOf(u32));
+        defer b_hc.deinit();
+        var b_hr = try qs.Buffer.alloc(ctx.dev, 10 * @sizeOf(u32));
+        defer b_hr.deinit();
+        @memcpy(b_pv.sliceAs(f32, pv.len).?, &pv);
+        @memcpy(b_pi.sliceAs(u32, pi.len).?, &pi);
+
+        const params: ref.HeadPickTopHParams = .{ .B = 1, .n_chunks = 10, .H = 10, ._pad = 0 };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso_toph);
+        try enc.setBufferHeld(b_pv.raw, b_pv.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(b_pi.raw, b_pi.ownerHold().?, 0, 1);
+        try enc.setBufferHeld(b_hc.raw, b_hc.ownerHold().?, 0, 2);
+        try enc.setBufferHeld(b_hr.raw, b_hr.ownerHold().?, 0, 3);
+        try enc.setValue(ref.HeadPickTopHParams, &params, 4);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 64, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqualSlices(u32, &ref_hc, b_hc.sliceAs(u32, 10).?);
+        try std.testing.expectEqualSlices(u32, &ref_hr, b_hr.sliceAs(u32, 10).?);
+
+        // Large case: B=2, n_chunks=1940, H=32 with dense specials mix.
+        const specials = [_]f32{ qnan_a, qnan_b, snan, neg_inf, -50.0, neg_sub, neg_zero, pos_zero, pos_sub, 1.5, 1.5, pos_inf };
+        var prng = std.Random.DefaultPrng.init(0x5153_4750_5554_4f50);
+        const rng = prng.random();
+        const pv_big = try allocator.alloc(f32, 2 * 1940);
+        defer allocator.free(pv_big);
+        const pi_big = try allocator.alloc(u32, 2 * 1940);
+        defer allocator.free(pi_big);
+        const ref_hc_big = try allocator.alloc(u32, 2 * 32);
+        defer allocator.free(ref_hc_big);
+        const ref_hr_big = try allocator.alloc(u32, 2 * 32);
+        defer allocator.free(ref_hr_big);
+        for (0..2 * 1940) |i| {
+            pv_big[i] = specials[rng.intRangeLessThan(usize, 0, specials.len)];
+            pi_big[i] = @intCast(i * 3 + 7);
+        }
+        try ref.headPickTopH(pv_big, pi_big, ref_hc_big, ref_hr_big, 2, 1940, 32);
+
+        var b_pvb = try qs.Buffer.alloc(ctx.dev, pv_big.len * @sizeOf(f32));
+        defer b_pvb.deinit();
+        var b_pib = try qs.Buffer.alloc(ctx.dev, pi_big.len * @sizeOf(u32));
+        defer b_pib.deinit();
+        var b_hcb = try qs.Buffer.alloc(ctx.dev, 2 * 32 * @sizeOf(u32));
+        defer b_hcb.deinit();
+        var b_hrb = try qs.Buffer.alloc(ctx.dev, 2 * 32 * @sizeOf(u32));
+        defer b_hrb.deinit();
+        @memcpy(b_pvb.sliceAs(f32, pv_big.len).?, pv_big);
+        @memcpy(b_pib.sliceAs(u32, pi_big.len).?, pi_big);
+
+        const params_b: ref.HeadPickTopHParams = .{ .B = 2, .n_chunks = 1940, .H = 32, ._pad = 0 };
+        var cb2 = try ctx.beginCommandBuffer(true);
+        var enc2 = try cb2.beginCompute();
+        enc2.setPipeline(pso_toph);
+        try enc2.setBufferHeld(b_pvb.raw, b_pvb.ownerHold().?, 0, 0);
+        try enc2.setBufferHeld(b_pib.raw, b_pib.ownerHold().?, 0, 1);
+        try enc2.setBufferHeld(b_hcb.raw, b_hcb.ownerHold().?, 0, 2);
+        try enc2.setBufferHeld(b_hrb.raw, b_hrb.ownerHold().?, 0, 3);
+        try enc2.setValue(ref.HeadPickTopHParams, &params_b, 4);
+        try enc2.dispatchThreadgroups(.{ 2, 1, 1 }, .{ 64, 1, 1 });
+        enc2.end();
+        _ = try cb2.commitAndWait();
+
+        try std.testing.expectEqualSlices(u32, ref_hc_big, b_hcb.sliceAs(u32, 2 * 32).?);
+        try std.testing.expectEqualSlices(u32, ref_hr_big, b_hrb.sliceAs(u32, 2 * 32).?);
+    }
+
+    // 4. `qs_fusion_head_pick_top4x64_f32` (draft-only 64x4: ties, -0/+0, NaN, +/-inf, n_chunks=70 & 512)
+    {
+        for ([_]u32{ 70, 512 }) |nc| {
+            const pv = try allocator.alloc(f32, nc);
+            defer allocator.free(pv);
+            const pi = try allocator.alloc(u32, nc);
+            defer allocator.free(pi);
+            @memset(pv, -100.0);
+            for (0..nc) |i| pi[i] = @intCast(1000 + i);
+            pv[0] = qnan_a;
+            pv[1] = snan;
+            pv[64] = neg_zero;
+            pv[65] = neg_sub;
+            if (nc >= 512) {
+                pv[128] = pos_inf;
+                pv[192] = pos_sub;
+                pv[256] = pos_zero;
+                pv[320] = pos_inf;
+                pv[384] = neg_inf;
+                pv[448] = 10.0;
+            }
+
+            var ref_out: [256]u32 = undefined;
+            try ref.headPickTop4x64(pv, pi, &ref_out, 1, nc);
+
+            var b_pv = try qs.Buffer.alloc(ctx.dev, @as(usize, nc) * @sizeOf(f32));
+            defer b_pv.deinit();
+            var b_pi = try qs.Buffer.alloc(ctx.dev, @as(usize, nc) * @sizeOf(u32));
+            defer b_pi.deinit();
+            var b_out = try qs.Buffer.alloc(ctx.dev, 256 * @sizeOf(u32));
+            defer b_out.deinit();
+            @memcpy(b_pv.sliceAs(f32, nc).?, pv);
+            @memcpy(b_pi.sliceAs(u32, nc).?, pi);
+            @memset(b_out.sliceAs(u32, 256).?, 0xDEAD_BEEF);
+
+            const params: ref.HeadPickTop4x64Params = .{ .B = 1, .n_chunks = nc };
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            enc.setPipeline(pso_top4);
+            try enc.setBufferHeld(b_pv.raw, b_pv.ownerHold().?, 0, 0);
+            try enc.setBufferHeld(b_pi.raw, b_pi.ownerHold().?, 0, 1);
+            try enc.setBufferHeld(b_out.raw, b_out.ownerHold().?, 0, 2);
+            try enc.setValue(ref.HeadPickTop4x64Params, &params, 3);
+            try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 64, 1, 1 });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            try std.testing.expectEqualSlices(u32, &ref_out, b_out.sliceAs(u32, 256).?);
+        }
+    }
+}
+
 test "gpu: metal_units precompiled metallibs hit on Metal for all declared units and modes (B-T2)" {
     const allocator = std.testing.allocator;
     const kg_common = @import("quickgroup_common");
@@ -770,7 +1112,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
             chk.src.ptr,
             chk.src.len,
             ctx.dev.info.api_version,
-            @intFromEnum(chk.mode),
+            @backingInt(chk.mode),
         }));
         checks_run += 1;
     }
@@ -786,7 +1128,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         core_b.msl_source.?.ptr,
         core_b.msl_source.?.len,
         ctx.dev.info.api_version,
-        @intFromEnum(qs.types.MathMode.precise),
+        @backingInt(qs.types.MathMode.precise),
     }));
     checks_run += 1;
 
@@ -797,11 +1139,40 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         tr_b.msl_source.?.ptr,
         tr_b.msl_source.?.len,
         ctx.dev.info.api_version,
-        @intFromEnum(qs.types.MathMode.mlx_safe),
+        @backingInt(qs.types.MathMode.mlx_safe),
     }));
     checks_run += 1;
 
-    // 3. Kernel-group formats (G03 decode + quant) and common smoke (G04) via runtime assemble* helpers.
+    // 3. Kernel-group formats (G03 decode + quant), fusion standalone units, and common smoke (G04).
+    const kg_fusion = @import("quickgroup_fusion");
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_fusion_pf_gemm_moe_group_u32",
+        .msl_source = kg_fusion.rdna_routing_ref.standalone_msl.MOE_GROUP_DEDUP_MSL,
+        .math_mode = .precise,
+    });
+    try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
+        ctx.dev.raw,
+        kg_fusion.rdna_routing_ref.standalone_msl.MOE_GROUP_DEDUP_MSL.ptr,
+        kg_fusion.rdna_routing_ref.standalone_msl.MOE_GROUP_DEDUP_MSL.len,
+        ctx.dev.info.api_version,
+        @backingInt(qs.types.MathMode.precise),
+    }));
+    checks_run += 1;
+
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_fusion_head_pick_toph_f32",
+        .msl_source = kg_fusion.rdna_routing_ref.standalone_msl.HEAD_PICK_MSL,
+        .math_mode = .precise,
+    });
+    try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
+        ctx.dev.raw,
+        kg_fusion.rdna_routing_ref.standalone_msl.HEAD_PICK_MSL.ptr,
+        kg_fusion.rdna_routing_ref.standalone_msl.HEAD_PICK_MSL.len,
+        ctx.dev.info.api_version,
+        @backingInt(qs.types.MathMode.precise),
+    }));
+    checks_run += 1;
+
     const fmt_msl = try kg_formats.assembleFormatsMsl(allocator);
     defer allocator.free(fmt_msl);
     _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
@@ -814,7 +1185,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         fmt_msl.ptr,
         fmt_msl.len,
         ctx.dev.info.api_version,
-        @intFromEnum(qs.types.MathMode.precise),
+        @backingInt(qs.types.MathMode.precise),
     }));
     checks_run += 1;
 
@@ -830,7 +1201,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         fmt_quant_msl.ptr,
         fmt_quant_msl.len,
         ctx.dev.info.api_version,
-        @intFromEnum(qs.types.MathMode.precise),
+        @backingInt(qs.types.MathMode.precise),
     }));
     checks_run += 1;
 
@@ -846,12 +1217,12 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         smoke_msl.ptr,
         smoke_msl.len,
         ctx.dev.info.api_version,
-        @intFromEnum(qs.types.MathMode.precise),
+        @backingInt(qs.types.MathMode.precise),
     }));
     checks_run += 1;
 
     // 4. Metal 4 NAX units + Tier 2 collapsed split-K/fused/accum in BOTH precise and fast modes (L03/L04, L08-L10, C01, C02, I01, B-T6).
-    var expected_checks: usize = ops_checks.len + 5 + 2 + 1;
+    var expected_checks: usize = ops_checks.len + 7 + 2 + 1;
     for ([_]qs.types.MathMode{ .precise, .fast }) |mode| {
         const accum_src = qs.mlx_nax_gemm.SPLITK_ACCUM_SOURCE;
         _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
@@ -864,7 +1235,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
             accum_src.ptr,
             accum_src.len,
             ctx.dev.info.api_version,
-            @intFromEnum(mode),
+            @backingInt(mode),
         }));
         checks_run += 1;
     }
@@ -894,7 +1265,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
                     chk.src.ptr,
                     chk.src.len,
                     ctx.dev.info.api_version,
-                    @intFromEnum(mode),
+                    @backingInt(mode),
                 }));
                 checks_run += 1;
             }
@@ -925,7 +1296,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
                 u.source.ptr,
                 u.source.len,
                 ctx.dev.info.api_version,
-                @intFromEnum(rt_mode),
+                @backingInt(rt_mode),
             }));
             checks_run += 1;
             expected_checks += 1;
@@ -940,21 +1311,21 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         fusion_gen.smoke_map_identity_metal_msl.ptr,
         fusion_gen.smoke_map_identity_metal_msl.len,
         ctx.dev.info.api_version,
-        @intFromEnum(fusion_gen.smoke_map_identity_metal_math_mode),
+        @backingInt(fusion_gen.smoke_map_identity_metal_math_mode),
     }));
     try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw,
         fusion_gen.wave2_silu_bf16_metal_msl.ptr,
         fusion_gen.wave2_silu_bf16_metal_msl.len,
         ctx.dev.info.api_version,
-        @intFromEnum(fusion_gen.wave2_silu_bf16_metal_math_mode),
+        @backingInt(fusion_gen.wave2_silu_bf16_metal_math_mode),
     }));
     try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw,
         fusion_gen.wave2_moe_weighted_gather_reduce_metal_msl.ptr,
         fusion_gen.wave2_moe_weighted_gather_reduce_metal_msl.len,
         ctx.dev.info.api_version,
-        @intFromEnum(fusion_gen.wave2_moe_weighted_gather_reduce_metal_math_mode),
+        @backingInt(fusion_gen.wave2_moe_weighted_gather_reduce_metal_math_mode),
     }));
     if (has_nax) {
         try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
@@ -962,35 +1333,35 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
             fusion_gen.nax_gemm_i8_b256f_bf16_metal_msl.ptr,
             fusion_gen.nax_gemm_i8_b256f_bf16_metal_msl.len,
             ctx.dev.info.api_version,
-            @intFromEnum(fusion_gen.nax_gemm_i8_b256f_bf16_metal_math_mode),
+            @backingInt(fusion_gen.nax_gemm_i8_b256f_bf16_metal_math_mode),
         }));
         try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
             fusion_gen.nax_bf16_gemm_nt_bf16_metal_msl.ptr,
             fusion_gen.nax_bf16_gemm_nt_bf16_metal_msl.len,
             ctx.dev.info.api_version,
-            @intFromEnum(fusion_gen.nax_bf16_gemm_nt_bf16_metal_math_mode),
+            @backingInt(fusion_gen.nax_bf16_gemm_nt_bf16_metal_math_mode),
         }));
         try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
             fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_msl.ptr,
             fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_msl.len,
             ctx.dev.info.api_version,
-            @intFromEnum(fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_math_mode),
+            @backingInt(fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_math_mode),
         }));
         try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
             fusion_gen.nax_bf16_gemm_mxfp4_split_bf16_metal_msl.ptr,
             fusion_gen.nax_bf16_gemm_mxfp4_split_bf16_metal_msl.len,
             ctx.dev.info.api_version,
-            @intFromEnum(fusion_gen.nax_bf16_gemm_mxfp4_split_bf16_metal_math_mode),
+            @backingInt(fusion_gen.nax_bf16_gemm_mxfp4_split_bf16_metal_math_mode),
         }));
         try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
             fusion_gen.nax_int8_gemm_mxfp4_split_bf16_metal_msl.ptr,
             fusion_gen.nax_int8_gemm_mxfp4_split_bf16_metal_msl.len,
             ctx.dev.info.api_version,
-            @intFromEnum(fusion_gen.nax_int8_gemm_mxfp4_split_bf16_metal_math_mode),
+            @backingInt(fusion_gen.nax_int8_gemm_mxfp4_split_bf16_metal_math_mode),
         }));
     }
 
@@ -1015,7 +1386,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         inline_msl.ptr,
         inline_msl.len,
         ctx.dev.info.api_version,
-        @intFromEnum(qs.types.MathMode.precise),
+        @backingInt(qs.types.MathMode.precise),
     }));
     checks_run += 1;
     try std.testing.expectEqual(misses_before, mc.C.call(.qs_library_precompiled_miss_count, .{}));
@@ -1051,7 +1422,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
             kg_ops.MATMUL_MSL.ptr,
             kg_ops.MATMUL_MSL.len,
             ctx.dev.info.api_version,
-            @intFromEnum(tc.mode),
+            @backingInt(tc.mode),
         }));
 
         if (has_nax) {
@@ -1062,7 +1433,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 qs.ops.NAX_OPS_MSL.ptr,
                 qs.ops.NAX_OPS_MSL.len,
                 ctx.dev.info.api_version,
-                @intFromEnum(tc.mode),
+                @backingInt(tc.mode),
             }));
 
             const p_thin = try qs.mlx_nax_gemm.getThinPsoForTest(ctx.dev, &ctx.pipelines, "qs_mlx_gemm_thin_nax_nt_sn1_bf16");
@@ -1072,7 +1443,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 qs.mlx_nax_gemm.THIN_SOURCE.ptr,
                 qs.mlx_nax_gemm.THIN_SOURCE.len,
                 ctx.dev.info.api_version,
-                @intFromEnum(tc.mode),
+                @backingInt(tc.mode),
             }));
 
             const p_qmm = try qs.mlx_nax_qmm.getPsoForTest(ctx.dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_fast_bf16");
@@ -1082,7 +1453,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 qs.mlx_nax_qmm.SOURCE.ptr,
                 qs.mlx_nax_qmm.SOURCE.len,
                 ctx.dev.info.api_version,
-                @intFromEnum(tc.mode),
+                @backingInt(tc.mode),
             }));
 
             const p_qmm_ops = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax");
@@ -1092,7 +1463,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 qs.ops.NAX_OPS_MSL.ptr,
                 qs.ops.NAX_OPS_MSL.len,
                 ctx.dev.info.api_version,
-                @intFromEnum(tc.mode),
+                @backingInt(tc.mode),
             }));
 
             const p_sdpa = try qs.mlx_nax_sdpa.getPsoForTest(ctx.dev, &ctx.pipelines, "qs_mlx_attn_split_nax_bf16_d256");
@@ -1102,7 +1473,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 qs.mlx_nax_sdpa.SOURCE.ptr,
                 qs.mlx_nax_sdpa.SOURCE.len,
                 ctx.dev.info.api_version,
-                @intFromEnum(tc.mode),
+                @backingInt(tc.mode),
             }));
         }
     }
@@ -1244,7 +1615,7 @@ test "gpu: fc-specialize T1-T5 and function-constant specialization across MSL, 
         fc_probe_msl.ptr,
         fc_probe_msl.len,
         ctx.dev.info.api_version,
-        @intFromEnum(qs.MathMode.fast),
+        @backingInt(qs.MathMode.fast),
     }));
 
     try std.testing.expectError(
@@ -1256,6 +1627,6 @@ test "gpu: fc-specialize T1-T5 and function-constant specialization across MSL, 
         fc_probe_msl.ptr,
         fc_probe_msl.len,
         ctx.dev.info.api_version,
-        @intFromEnum(qs.MathMode.fast),
+        @backingInt(qs.MathMode.fast),
     }));
 }

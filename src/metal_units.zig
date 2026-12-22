@@ -14,6 +14,7 @@ const kg_formats_msl = @import("quickgroup_formats_msl");
 const kg_common_smoke_msl = @import("quickgroup_common_smoke_msl");
 const kg_attn_msl = @import("quickgroup_attn_msl");
 const kg_fusion_msl = @import("quickgroup_fusion_msl");
+const kg_fusion_standalone_msl = @import("quickgroup_fusion_standalone_msl");
 
 /// Metal language standard declared per unit.
 pub const MetalStd = enum {
@@ -164,6 +165,8 @@ pub const UnitId = enum {
     kg_attn_dense_nax_bf16,
     kg_attn_lane_bf16,
     kg_attn_qkv_packed_bf16,
+    kg_fusion_moe_group_dedup,
+    kg_fusion_head_pick,
 };
 
 pub const Unit = struct {
@@ -441,6 +444,20 @@ pub const static_units = [_]Unit{
         .id = .kg_formats_quant,
         .name = "qs_formats_quant.qk.hpp",
         .source = kg_formats_msl.FORMATS_QUANT_MSL,
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_fusion_moe_group_dedup,
+        .name = "qs_fusion_moe_group_dedup.qk.hpp",
+        .source = kg_fusion_standalone_msl.MOE_GROUP_DEDUP_MSL,
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_fusion_head_pick,
+        .name = "qs_fusion_head_pick.qk.hpp",
+        .source = kg_fusion_standalone_msl.HEAD_PICK_MSL,
         .modes = &.{.precise},
         .metal_std = .metal3_2,
     },
