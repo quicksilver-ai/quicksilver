@@ -85,13 +85,14 @@ FORMS = {
     'f64_binary': (2, (2, 2), tuple(range(7))), 'f64_binary_bcast': (2, (2, 2), None),
     'f64_binary_mixed': (2, (2, 2), (0, 1)), 'f64_binary_special': (0, (1, 1), (0, 1, 2)),
     'f64_negative': (1, (2, 2), None), 'f64_linspace': (0, (1, 1), (0, 1, 2)),
-    'f64_zeros_like': (1, (2, 2), (0, 1, 2)), 'f64_astype_from': (1, (2, 2), 'dtype'),
+    'f64_zeros_like': (1, (2, 2), (0, 1, 2, 3)), 'f64_astype_from': (1, (2, 2), 'dtype'),
     'f64_astype_to': (1, (2, 2), None), 'f64_gpu_to_f64': (1, (2, 2), None),
-    'f64_views': (2, (2, 2), tuple(range(12))), 'f64_scalars': (0, (0, 0), None),
-    'f64_gpu_refusals': (1, (2, 2), None),
+    'f64_views': (2, (2, 2), tuple(range(15))), 'f64_scalars': (0, (0, 0), None),
+    'f64_gpu_refusals': (1, (2, 2), None), 'f64_device_refusals': (1, (2, 2), None),
     'f64_full_pad': (1, (1, 1), (0, 1, 2)), 'f64_item_raw': (0, (0, 0), None),
-    'f64_astype_oor': (0, (1, 1), 'dtype'), 'f64_maxmin_tail': (0, (1, 1), (0, 1, 2, 3)),
-    'f64_power_layout': (2, (2, 2), (0, 1)), 'f64_tostring': (0, (0, 0), None),
+    'f64_astype_oor': (0, (1, 1), 'dtype'), 'f64_astype_bf16_round': (0, (1, 1), None),
+    'f64_maxmin_tail': (0, (1, 1), (0, 1, 2, 3)),
+    'f64_power_layout': (2, (2, 3), tuple(range(7))), 'f64_tostring': (0, (0, 0), None),
     'thread_local_two_threads': (1, ANY, None), 'erfinv_grid': (0, (1, 1), None),
     'axis': (1, (2, 6), None), 'axis_keepdims': (1, (2, 6), None),
     'device': (0, (0, 0), None), 'nax': (0, (0, 0), None), 'limits': (0, (0, 0), None),
@@ -442,7 +443,52 @@ if sys.argv[1:] == ['--write']:
     sys.exit(0)
 if test_map.read_text() != inventory(rows):
     sys.exit('Stale test map. Review new cases and run scripts/abi/parity.py --write')
+def check_host_f64_ops(table_rows):
+    """Cross-check `src/mlx_compat/host_f64_ops.tsv` against exports and `f64.*` parity rows."""
+    tsv_path = root/'src/mlx_compat/host_f64_ops.tsv'
+    if tsv_path.is_symlink() or not tsv_path.is_file():
+        sys.exit(f'{tsv_path}: must exist as a regular file')
+    raw = tsv_path.read_bytes()
+    if b'\r' in raw or not raw.endswith(b'\n'):
+        sys.exit(f'{tsv_path}: must use LF line endings and end with a newline')
+    data_lines = [l for l in raw.decode('utf-8').splitlines() if l and not l.startswith('#')]
+    if not data_lines or data_lines[0] != 'op\tcategory\tparity_gate':
+        sys.exit(f'{tsv_path}: header must be op\\tcategory\\tparity_gate')
+    internal_non_exports = {'mlx_pad_scalar', '_mlx_array_is_available', '_mlx_array_is_row_contiguous', 'mlx_array_data_raw'}
+    seen = set()
+    f64_stream_ops = set()
+    for line in data_lines[1:]:
+        cols = line.split('\t')
+        if len(cols) != 3 or any(not c for c in cols):
+            sys.exit(f'{tsv_path}: malformed row {line!r}')
+        op, _, gate = cols
+        if op in seen:
+            sys.exit(f'{tsv_path}: duplicate op {op}')
+        seen.add(op)
+        if op not in native and op not in internal_non_exports:
+            sys.exit(f'{tsv_path}: op {op} is not a native export in src/mlx_compat/exports.zig')
+        if gate not in {'host', 'f64', 'f64_stream'}:
+            sys.exit(f'{tsv_path}: unknown parity_gate {gate!r} for {op}')
+        if gate == 'f64_stream':
+            f64_stream_ops.add(op)
+    f64_rows = [r for r in table_rows if r['id'].startswith('f64.')]
+    refusal_exports = set()
+    cpu_f64_exports = set()
+    for r in f64_rows:
+        if r['form'] == 'f64_gpu_refusals':
+            refusal_exports.update(r['exports'])
+        elif r['form'] != 'f64_device_refusals':
+            cpu_f64_exports.update(r['exports'])
+    missing_refusal = sorted(f64_stream_ops - refusal_exports)
+    if missing_refusal:
+        sys.exit(f'{tsv_path}: f64_stream ops missing from f64_gpu_refusals: {missing_refusal}')
+    missing_cpu = sorted(f64_stream_ops - cpu_f64_exports - SCAFFOLD)
+    if missing_cpu:
+        sys.exit(f'{tsv_path}: f64_stream ops missing from CPU f64 parity rows: {missing_cpu}')
+
+
 if sys.argv[1:] == ['--check']:
+    check_host_f64_ops(rows)
     # Exercise boundary conditions even in jobs without a GPU.
     require_coverage(244, 256)
     require_coverage(247, 260)

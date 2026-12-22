@@ -797,6 +797,7 @@ f64.linspace.one.1	mlx_linspace_endpoint	f64_linspace	2	float64	1	-
 f64.zeros_like.same.3x4	mlx_zeros_like	f64_zeros_like	0	float64	3x4	11
 f64.zeros_like.to_f64.3x4	mlx_zeros_like_dtype	f64_zeros_like	1	float32	3x4	11
 f64.zeros_like.from_f64.3x4	mlx_zeros_like_dtype	f64_zeros_like	2	float64	3x4	11
+f64.zeros.3x4	mlx_zeros	f64_zeros_like	3	float64	3x4	11
 f64.astype.from_f64.float32	mlx_astype	f64_astype_from	float32	float64	3x4	11
 f64.astype.from_f64.bfloat16	mlx_astype	f64_astype_from	bfloat16	float64	3x4	11
 f64.astype.from_f64.float16	mlx_astype	f64_astype_from	float16	float64	3x4	11
@@ -828,8 +829,12 @@ f64.views.flatten.4x5	mlx_flatten	f64_views	8	float64	4x5	11,17
 f64.views.view_to_u64.4x5	mlx_view	f64_views	9	float64	4x5	11,17
 f64.views.view_from_u64.4x5	mlx_view	f64_views	10	uint64	4x5	11,17
 f64.views.copy.4x5	mlx_copy	f64_views	11	float64	4x5	11,17
+f64.views.stop_gradient.4x5	mlx_stop_gradient	f64_views	12	float64	4x5	11,17
+f64.views.broadcast_arrays.4x5	mlx_vector_array_new_data+mlx_vector_array_new+mlx_broadcast_arrays+mlx_vector_array_get+mlx_vector_array_free+mlx_add	f64_views	13	float64	4x5	11,17
+f64.views.transpose_expand_squeeze.4x5	mlx_transpose+mlx_expand_dims+mlx_squeeze	f64_views	14	float64	4x5	11,17
 f64.scalars	mlx_array_new_double+mlx_array_new_float64+mlx_add+mlx_array_item_float64	f64_scalars	-	-	-	-
-f64.gpu_refusals.3x4	mlx_array_new_double+mlx_astype+mlx_set_error_handler+mlx_add+mlx_subtract+mlx_multiply+mlx_divide+mlx_power+mlx_negative+mlx_minimum+mlx_maximum+mlx_linspace+mlx_zeros_like+mlx_reshape+mlx_transpose_axes+mlx_slice+mlx_view+mlx_copy+mlx_broadcast_to+mlx_as_strided+mlx_squeeze_axes+mlx_expand_dims_axes+mlx_swapaxes+mlx_flatten+mlx_contiguous+mlx_zeros+mlx_linspace_endpoint+mlx_zeros_like_dtype+mlx_full	f64_gpu_refusals	-	float32	3x4	11
+f64.gpu_refusals.3x4	mlx_array_new_double+mlx_astype+mlx_set_error_handler+mlx_vector_array_new_data+mlx_vector_array_new+mlx_vector_array_free+mlx_add+mlx_subtract+mlx_multiply+mlx_divide+mlx_power+mlx_negative+mlx_minimum+mlx_maximum+mlx_linspace+mlx_zeros_like+mlx_reshape+mlx_transpose_axes+mlx_slice+mlx_view+mlx_copy+mlx_broadcast_to+mlx_as_strided+mlx_squeeze_axes+mlx_expand_dims_axes+mlx_swapaxes+mlx_flatten+mlx_contiguous+mlx_zeros+mlx_linspace_endpoint+mlx_zeros_like_dtype+mlx_full+mlx_transpose+mlx_expand_dims+mlx_squeeze+mlx_broadcast_arrays+mlx_stop_gradient	f64_gpu_refusals	-	float32	3x4	11
+f64.device_refusals.3x4	mlx_vector_array_new_data+mlx_vector_array_free+mlx_set_error_handler+mlx_isfinite+mlx_isnan+mlx_bitwise_invert+mlx_gather+mlx_sum+mlx_matmul	f64_device_refusals	-	float32	3x4	11
 f64.full.from_f64_scalar.float32	mlx_array_new_double+mlx_full	f64_full_pad	0	float32	4	11
 f64.full.from_f64_scalar.int32	mlx_array_new_double+mlx_full	f64_full_pad	0	int32	4	11
 f64.full.from_f64_scalar.uint64	mlx_array_new_double+mlx_full	f64_full_pad	0	uint64	4	11
@@ -851,6 +856,12 @@ f64.maxmin_tail.min_nan.5	mlx_minimum	f64_maxmin_tail	3	float64	5	-
 f64.power_layout.transposed.64x5	mlx_transpose_axes+mlx_power	f64_power_layout	0	float64	64x5	11,17
 f64.power_layout.bcast_tail.4x19	mlx_power	f64_power_layout	1	float64	4x19	11,17
 f64.power_layout.bcast_small.64x5	mlx_power	f64_power_layout	1	float64	64x5	11,17
+f64.power_layout.bcast_scalar_lhs.64x5	mlx_array_new_double+mlx_broadcast_to+mlx_power	f64_power_layout	2	float64	64x5	11,17
+f64.power_layout.bcast_scalar_rhs.64x5	mlx_array_new_double+mlx_broadcast_to+mlx_power	f64_power_layout	3	float64	64x5	11,17
+f64.power_layout.scalar_transpose3d.4x8x10	mlx_array_new_double+mlx_transpose_axes+mlx_power	f64_power_layout	4	float64	4x8x10	11,17
+f64.power_layout.copy_bcast.64x5	mlx_array_new_double+mlx_broadcast_to+mlx_copy+mlx_power	f64_power_layout	5	float64	64x5	11,17
+f64.power_layout.copy_bcast_both.64x5	mlx_array_new_double+mlx_broadcast_to+mlx_copy+mlx_power	f64_power_layout	6	float64	64x5	11,17
+f64.astype.bf16_double_round.8	mlx_astype	f64_astype_bf16_round	-	float64	8	-
 f64.tostring.double_range	mlx_string_new+mlx_array_tostring+mlx_string_data+mlx_string_free	f64_tostring	-	-	-	-
 random_split_num.1	mlx_random_key+mlx_random_split_num	random_split_num	1	uint32	1x2	123
 random_split_num.3	mlx_random_key+mlx_random_split_num	random_split_num	3	uint32	3x2	123

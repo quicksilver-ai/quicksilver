@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const ext = @import("../ext/root.zig");
+const mlx = @import("mlx.zig");
 
 /// The entries kept at each end of a summarized axis.
 pub const edge_items = 3;
@@ -21,8 +22,7 @@ const precision = 6;
 
 /// One array to print: `base` addresses element 0 and `strides` count elements.
 pub const View = struct {
-    dtype: ext.DType,
-    is_float64: bool = false,
+    dtype: mlx.mlx_dtype,
     shape: []const i32,
     strides: []const i64,
     base: [*]const u8,
@@ -32,7 +32,7 @@ pub fn write(out: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, v: View) 
     try out.appendSlice(gpa, "array(");
     if (v.shape.len == 0) try writeValue(out, gpa, v, 0) else try writeAxis(out, gpa, v, 0, 0);
     try out.appendSlice(gpa, ", dtype=");
-    try out.appendSlice(gpa, if (v.is_float64) "float64" else dtypeName(v.dtype));
+    try out.appendSlice(gpa, dtypeName(v.dtype));
     try out.append(gpa, ')');
 }
 
@@ -56,11 +56,11 @@ fn writeAxis(out: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, v: View, 
 }
 
 fn writeValue(out: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, v: View, at: i64) std.mem.Allocator.Error!void {
-    const elem_bytes: i64 = if (v.is_float64) 8 else @intCast(v.dtype.byteSize());
+    const elem_bytes: i64 = @intCast(mlx.mlx_dtype_size(v.dtype));
     const bytes: i64 = at * elem_bytes;
     const p: [*]const u8 = if (bytes >= 0) v.base + @as(usize, @intCast(bytes)) else v.base - @as(usize, @intCast(-bytes));
     var buf: [32]u8 = undefined;
-    const text: []const u8 = if (v.is_float64) formatDouble(&buf, @bitCast(std.mem.readInt(u64, p[0..8], .little))) else switch (v.dtype) {
+    const text: []const u8 = switch (v.dtype) {
         .bool_ => if (p[0] != 0) "true" else "false",
         .uint8 => decimal(&buf, p[0]),
         .int8 => decimal(&buf, @as(i8, @bitCast(p[0]))),
@@ -73,6 +73,8 @@ fn writeValue(out: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, v: View,
         .float16 => formatFloat(&buf, @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, p[0..2], .little))))),
         .bfloat16 => formatFloat(&buf, ext.bf16ToF32(std.mem.readInt(u16, p[0..2], .little))),
         .float32 => formatFloat(&buf, @bitCast(std.mem.readInt(u32, p[0..4], .little))),
+        .float64 => formatDouble(&buf, @bitCast(std.mem.readInt(u64, p[0..8], .little))),
+        .complex64 => "0+0j",
     };
     try out.appendSlice(gpa, text);
 }
@@ -104,7 +106,7 @@ fn decimal(buf: *[32]u8, x: anytype) []const u8 {
     return std.fmt.bufPrint(buf, "{d}", .{x}) catch unreachable;
 }
 
-pub fn dtypeName(dt: ext.DType) []const u8 {
+pub fn dtypeName(dt: mlx.mlx_dtype) []const u8 {
     return switch (dt) {
         .bool_ => "bool",
         inline else => |tag| @tagName(tag),
