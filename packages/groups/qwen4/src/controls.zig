@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const test_operands = @import("qs_test_operands");
 const ck = qs.custom_kernel;
 const kg_fusion = @import("quickgroup_fusion");
 const kg_nax_int8 = @import("quickgroup_nax_int8");
@@ -2686,9 +2687,9 @@ test "qwen4_fus_unit: (#858 N16 D3) all 10 NAX launches refuse non-NAX DeviceInf
         .raw = @ptrCast(&dummy_enc),
     };
 
-    const t_i8 = try qs.Tensor.initContiguous(null, 0, null, &.{ 16, 256 }, .int8);
-    const t_bf16 = try qs.Tensor.initContiguous(null, 0, null, &.{ 16, 256 }, .bfloat16);
-    const t_f32 = try qs.Tensor.initContiguous(null, 0, null, &.{ 1, 256 }, .float32);
+    const t_i8 = try test_operands.metadataTensor(&.{ 16, 256 }, .int8);
+    const t_bf16 = try test_operands.metadataTensor(&.{ 16, 256 }, .bfloat16);
+    const t_f32 = try test_operands.metadataTensor(&.{ 1, 256 }, .float32);
 
     // Bespoke NAX MPP launches (5):
     try std.testing.expectError(qs.Error.UnsupportedOperation, launchGemvW8a16B256PreRotated(alloc, dev, &cache, &enc, t_bf16, t_i8, t_f32, t_bf16, 16, 256));
@@ -2711,8 +2712,10 @@ test "qwen4_fus_unit: (#858 N16 D3) all 10 NAX launches refuse non-NAX DeviceInf
 test "qwen4_fus_unit: validateDagKernel authorizes only its kernel and rejects RO/WO alias (#566)" {
     var buf_a: [64]u8 align(16) = @splat(0);
     var buf_b: [64]u8 align(16) = @splat(0);
-    const t_ro = try qs.Tensor.initContiguous(@ptrCast(&buf_a), 0, null, &.{16}, .float32);
-    const t_wo = try qs.Tensor.initContiguous(@ptrCast(&buf_b), 0, null, &.{16}, .float32);
+    var t_ro = try test_operands.metadataTensor(&.{16}, .float32);
+    t_ro.mtl_buf = @ptrCast(&buf_a);
+    var t_wo = try test_operands.metadataTensor(&.{16}, .float32);
+    t_wo.mtl_buf = @ptrCast(&buf_b);
 
     const expected_fn = fusion_gen.nax_gemm_i8_narrow_m16_bn32_bf16_metal_fn;
     const wrong_fn = fusion_gen.nax_gemm_i8_narrow_m16_bn64_bf16_metal_fn;

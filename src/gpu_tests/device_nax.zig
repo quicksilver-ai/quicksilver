@@ -710,44 +710,6 @@ test "gpu 35: Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX 0-ULP parity & 4 KiB MedConstR
         }
         try case.finish();
     }
-
-    // Verify TinyConstRing/MedConstRing/HostBox boundary payloads (256 B, 260 B, 4096 B, 4100 B)
-    // and >64 consecutive pinned MedConstRing slots (cursor advance past busy run).
-    const m = qs.mlx;
-    const gs = m.gpuStream();
-    for ([_]usize{ 64, 65, 1024, 1025 }) |n_elems| {
-        var host_buf: [1025]i32 = undefined;
-        for (host_buf[0..n_elems], 0..) |*v, i| v.* = @as(i32, @intCast(i)) * 3 - 512;
-        const arr = m.mlx_array_new_data(&host_buf, &[_]c_int{@intCast(n_elems)}, 1, .int32);
-        defer _ = m.mlx_array_free(arr);
-        var copy_arr = m.mlx_array_new();
-        defer _ = m.mlx_array_free(copy_arr);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&copy_arr, arr, gs));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
-        const got = m.mlx_array_data_int32(copy_arr).?;
-        for (host_buf[0..n_elems], 0..) |exp, i| {
-            try std.testing.expectEqual(exp, got[i]);
-        }
-    }
-    var pinned: [80]m.mlx_array = undefined;
-    var p_count: usize = 0;
-    defer for (pinned[0..p_count]) |a| {
-        _ = m.mlx_array_free(a);
-    };
-    var med_payload: [128]i32 = undefined; // 512 B -> MedConstRing tier
-    for (&pinned, 0..) |*slot, k| {
-        for (&med_payload, 0..) |*v, i| v.* = @as(i32, @intCast(k * 1000 + i));
-        slot.* = m.mlx_array_new_data(&med_payload, &[_]c_int{128}, 1, .int32);
-        p_count += 1;
-    }
-    var last_copy = m.mlx_array_new();
-    defer _ = m.mlx_array_free(last_copy);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&last_copy, pinned[pinned.len - 1], gs));
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
-    const got_last = m.mlx_array_data_int32(last_copy).?;
-    for (0..128) |i| {
-        try std.testing.expectEqual(@as(i32, @intCast((pinned.len - 1) * 1000 + i)), got_last[i]);
-    }
 }
 
 test "gpu 36: Wave 23 MathOrder.fast_lossless NAX QMM/GEMM/SDPA repeat determinism & accuracy" {

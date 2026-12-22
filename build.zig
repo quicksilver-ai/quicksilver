@@ -4427,12 +4427,24 @@ pub fn build(b: *std.Build) void {
     // PG-V3 T8 (#531): isolated live Metal GPU test that discovers & loads the freshly-built
     // `libquickmetal.dylib` directly from its emitted directory via `QUICKSILVER_BACKEND_PATH`
     // (prefix-independent and isolated from any stale libraries in `zig-out/lib`).
+    const qs_test_operands_prod_mod = b.createModule(.{
+        .root_source_file = b.path("src/test_operands.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "op_contract", .module = op_contract_mod },
+        },
+    });
     const metal_plugin_e2e_mod = b.createModule(.{
         .root_source_file = b.path("src/metal_plugin_e2e_test.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "qs_test_operands", .module = qs_test_operands_prod_mod },
+        },
     });
     const metal_plugin_e2e_tests = addQsTest(b, "metal-plugin-e2e-test", metal_plugin_e2e_mod, filters);
     const run_metal_plugin_e2e = b.addSystemCommand(&.{"/usr/bin/env"});

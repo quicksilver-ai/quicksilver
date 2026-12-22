@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const test_operands = @import("qs_test_operands");
 const f32ToBf16 = qs.f32ToBf16;
 const bf16ToF32 = qs.bf16ToF32;
 
@@ -12,43 +13,57 @@ test "gpu: mxfp8/mxfp4/nvfp4 quantize, dequantize, QMV, NAX QMM (transpose=true 
     const gs = m.gpuStream();
     defer m.shutdown();
 
-    const K: usize = 128;
-    const N: usize = 64;
-    const M_qmv: usize = 4;
-    const M_nax: usize = 32;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_9101 });
+    defer case.deinit();
 
-    var w_host: [N * K]u16 = undefined;
+    const d = try case.dims(.{ .K = 128, .N = 64, .M_qmv = 4, .M_nax = 32 });
+    const K: usize = @intCast(d.K);
+    const N: usize = @intCast(d.N);
+    const M_qmv: usize = @intCast(d.M_qmv);
+    const M_nax: usize = @intCast(d.M_nax);
+
+    var w_host: [64 * 128]u16 = undefined;
     for (0..N) |ni| {
         for (0..K) |ki| {
             const v: f32 = @sin(@as(f32, @floatFromInt(ni * 13 + ki * 7)) * 0.03) * 0.5;
             w_host[ni * K + ki] = f32ToBf16(v);
         }
     }
-    var x_qmv_host: [M_qmv * K]u16 = undefined;
+    var x_qmv_host: [4 * 128]u16 = undefined;
     for (&x_qmv_host, 0..) |*dst, i| {
         dst.* = f32ToBf16(@cos(@as(f32, @floatFromInt(i * 11 + 3)) * 0.02) * 0.5);
     }
-    var x_nax_host: [M_nax * K]u16 = undefined;
+    var x_nax_host: [32 * 128]u16 = undefined;
     for (&x_nax_host, 0..) |*dst, i| {
         dst.* = f32ToBf16(@cos(@as(f32, @floatFromInt(i * 5 + 1)) * 0.015) * 0.5);
     }
-    var x_nt_host: [M_qmv * N]u16 = undefined;
+    var x_nt_host: [4 * 64]u16 = undefined;
     for (&x_nt_host, 0..) |*dst, i| {
         dst.* = f32ToBf16(@cos(@as(f32, @floatFromInt(i * 7 + 2)) * 0.025) * 0.5);
     }
 
-    const w_sh = [_]c_int{ @intCast(N), @intCast(K) };
-    const w_bf = m.mlx_array_new_data(&w_host, &w_sh, 2, .bfloat16);
-    defer _ = m.mlx_array_free(w_bf);
-    const x_qmv_sh = [_]c_int{ @intCast(M_qmv), @intCast(K) };
-    const x_qmv = m.mlx_array_new_data(&x_qmv_host, &x_qmv_sh, 2, .bfloat16);
-    defer _ = m.mlx_array_free(x_qmv);
-    const x_nax_sh = [_]c_int{ @intCast(M_nax), @intCast(K) };
-    const x_nax = m.mlx_array_new_data(&x_nax_host, &x_nax_sh, 2, .bfloat16);
-    defer _ = m.mlx_array_free(x_nax);
-    const x_nt_sh = [_]c_int{ @intCast(M_qmv), @intCast(N) };
-    const x_nt = m.mlx_array_new_data(&x_nt_host, &x_nt_sh, 2, .bfloat16);
-    defer _ = m.mlx_array_free(x_nt);
+    const w_bf_op = try case.mlxInput("w_bf", .bfloat16, &.{ d.N, d.K }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = &w_host },
+    });
+    const x_qmv_op = try case.mlxInput("x_qmv", .bfloat16, &.{ d.M_qmv, d.K }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = &x_qmv_host },
+    });
+    const x_nax_op = try case.mlxInput("x_nax", .bfloat16, &.{ d.M_nax, d.K }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = &x_nax_host },
+    });
+    const x_nt_op = try case.mlxInput("x_nt", .bfloat16, &.{ d.M_qmv, d.N }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = &x_nt_host },
+    });
+    const w_bf = w_bf_op.mlx_arr.?;
+    const x_qmv = x_qmv_op.mlx_arr.?;
+    const x_nax = x_nax_op.mlx_arr.?;
+    const x_nt = x_nt_op.mlx_arr.?;
 
     const Case = struct { mode: [*:0]const u8, gsz: c_int, bits: c_int, tol: f32 };
     const cases = [_]Case{
@@ -59,7 +74,9 @@ test "gpu: mxfp8/mxfp4/nvfp4 quantize, dequantize, QMV, NAX QMM (transpose=true 
 
     for (cases) |tc| {
         var qvec = m.mlx_vector_array_new();
-        defer if (qvec.ctx != null) { _ = m.mlx_vector_array_free(qvec); };
+        defer if (qvec.ctx != null) {
+            _ = m.mlx_vector_array_free(qvec);
+        };
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_quantize(
             &qvec,
             w_bf,
@@ -174,6 +191,7 @@ test "gpu: mxfp8/mxfp4/nvfp4 quantize, dequantize, QMV, NAX QMM (transpose=true 
             try std.testing.expectEqual(ref_nt[i], got_nt[i]);
         }
     }
+    try case.finish();
 }
 
 test "gpu: mxfp4 gather_qmm, qsRowQmv, qsGemmNtWiden, and uninit alloc parity" {
@@ -181,20 +199,29 @@ test "gpu: mxfp4 gather_qmm, qsRowQmv, qsGemmNtWiden, and uninit alloc parity" {
     const gs = m.gpuStream();
     defer m.shutdown();
 
-    const E: usize = 4;
-    const N: usize = 32;
-    const K: usize = 64;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_9102 });
+    defer case.deinit();
 
-    var w_host: [E * N * K]u16 = undefined;
+    const d = try case.dimsAllow(.{ .E = 4, .N = 32, .K = 64, .B = 2, .S = 1 }, .{ .one = &.{.S} });
+    const N: usize = @intCast(d.N);
+    const K: usize = @intCast(d.K);
+
+    var w_host: [4 * 32 * 64]u16 = undefined;
     for (&w_host, 0..) |*dst, i| {
         dst.* = f32ToBf16(@sin(@as(f32, @floatFromInt(i * 17 + 5)) * 0.02) * 0.4);
     }
-    const w_sh = [_]c_int{ @intCast(E), @intCast(N), @intCast(K) };
-    const w_bf = m.mlx_array_new_data(&w_host, &w_sh, 3, .bfloat16);
-    defer _ = m.mlx_array_free(w_bf);
+    const w_bf_op = try case.mlxInput("w_bf", .bfloat16, &.{ d.E, d.N, d.K }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = &w_host },
+    });
+    const w_bf = w_bf_op.mlx_arr.?;
 
     var qvec = m.mlx_vector_array_new();
-    defer if (qvec.ctx != null) { _ = m.mlx_vector_array_free(qvec); };
+    defer if (qvec.ctx != null) {
+        _ = m.mlx_vector_array_free(qvec);
+    };
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_quantize(
         &qvec,
         w_bf,
@@ -211,17 +238,21 @@ test "gpu: mxfp4 gather_qmm, qsRowQmv, qsGemmNtWiden, and uninit alloc parity" {
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&wq, qvec, 0));
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&sc, qvec, 1));
 
-    var x_host: [2 * K]u16 = undefined;
+    var x_host: [2 * 64]u16 = undefined;
     for (&x_host, 0..) |*dst, i| {
         dst.* = f32ToBf16(@cos(@as(f32, @floatFromInt(i * 9 + 1)) * 0.03) * 0.5);
     }
-    const x_sh = [_]c_int{ 2, 1, @intCast(K) };
-    const x_arr = m.mlx_array_new_data(&x_host, &x_sh, 3, .bfloat16);
-    defer _ = m.mlx_array_free(x_arr);
+    const x_arr_op = try case.mlxInput("x_arr", .bfloat16, &.{ d.B, d.S, d.K }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = &x_host },
+    });
+    const x_arr = x_arr_op.mlx_arr.?;
     const rhs_vals = [_]u32{ 2, 1 };
-    const rhs_sh = [_]c_int{2};
-    const rhs_idx = m.mlx_array_new_data(&rhs_vals, &rhs_sh, 1, .uint32);
-    defer _ = m.mlx_array_free(rhs_idx);
+    const rhs_idx_op = try case.mlxInput("rhs_idx", .uint32, &.{d.B}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u32 = &rhs_vals },
+    });
+    const rhs_idx = rhs_idx_op.mlx_arr.?;
 
     var y_gather = m.mlx_array_new();
     defer _ = m.mlx_array_free(y_gather);
@@ -272,12 +303,16 @@ test "gpu: mxfp4 gather_qmm, qsRowQmv, qsGemmNtWiden, and uninit alloc parity" {
     }
 
     // `qsGemmNtWiden`: [2, K] @ [N, K]^T -> [2, N] f32.
-    const a_sh = [_]c_int{ 2, @intCast(K) };
-    const a_arr = m.mlx_array_new_data(&x_host, &a_sh, 2, .bfloat16);
-    defer _ = m.mlx_array_free(a_arr);
-    const b_sh = [_]c_int{ @intCast(N), @intCast(K) };
-    const b_arr = m.mlx_array_new_data(&w_host, &b_sh, 2, .bfloat16);
-    defer _ = m.mlx_array_free(b_arr);
+    const a_arr_op = try case.mlxInput("a_arr", .bfloat16, &.{ d.B, d.K }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = &x_host },
+    });
+    const a_arr = a_arr_op.mlx_arr.?;
+    const b_arr_op = try case.mlxInput("b_arr", .bfloat16, &.{ d.N, d.K }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = w_host[0 .. N * K] },
+    });
+    const b_arr = b_arr_op.mlx_arr.?;
 
     var y_widen = m.mlx_array_new();
     defer _ = m.mlx_array_free(y_widen);
@@ -296,7 +331,9 @@ test "gpu: mxfp4 gather_qmm, qsRowQmv, qsGemmNtWiden, and uninit alloc parity" {
 
     // `qsRowQmv` on MXFP8.
     var q8vec = m.mlx_vector_array_new();
-    defer if (q8vec.ctx != null) { _ = m.mlx_vector_array_free(q8vec); };
+    defer if (q8vec.ctx != null) {
+        _ = m.mlx_vector_array_free(q8vec);
+    };
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_quantize(
         &q8vec,
         b_arr,
@@ -336,4 +373,5 @@ test "gpu: mxfp4 gather_qmm, qsRowQmv, qsGemmNtWiden, and uninit alloc parity" {
     const uninit_b_ptr: [*]f32 = @constCast(m.mlx_array_data_float32(uninit_b).?);
     uninit_b_ptr[0] = 7.5;
     try std.testing.expectEqual(@as(f32, 7.5), m.mlx_array_data_float32(uninit_b).?[0]);
+    try case.finish();
 }

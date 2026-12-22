@@ -7,7 +7,10 @@ const test_operands = @import("qs_test_operands");
 const kg_elem = @import("quickgroup_elem");
 const common = @import("common.zig");
 const handleMissingDevice = common.handleMissingDevice;
-const randUniform = common.randUniform;
+
+fn rngRange(rng: *test_operands.Rng, lo: f32, hi: f32) f32 {
+    return lo + (rng.nextUnitF32() * 0.5 + 0.5) * (hi - lo);
+}
 
 test "gpu: bf16GemmNt (DFlash2 conv shape M=12, K=2048, N=512) & determinism" {
     var ctx = try qs.Context.init(std.testing.allocator);
@@ -1689,7 +1692,7 @@ fn elemSlice5QqGroupsRef(
     const has_scales = (scales_in != null);
     const elems_per_word: usize = @as(usize, 32) / @as(usize, bits);
     const mask: u32 = (@as(u32, 1) << bits) - 1;
-    const dt_tag: u8 = @intFromEnum(dt);
+    const dt_tag: u8 = @backingInt(dt);
 
     for (0..n_groups) |gid| {
         const base = gid * size;
@@ -1748,36 +1751,49 @@ test "gpu: #667 qs_elem_matmul qs_matmul_gen bf16/f32/f16 strided batched matmul
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
-    const B: usize = 2;
-    const M: usize = 5;
-    const N: usize = 11;
-    const K: usize = 19;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x51a7_cafe });
+    defer case.deinit();
+
+    const d = try case.dims(.{ .B = 2, .M = 5, .N = 11, .K = 19 });
+    const B: usize = @intCast(d.B);
+    const M: usize = @intCast(d.M);
+    const N: usize = @intCast(d.N);
+    const K: usize = @intCast(d.K);
 
     // A stored transposed [B, K, M] then swapaxes(-1, -2) -> [B, M, K] with non-unit a_sk=M.
     // B stored transposed [B, N, K] then swapaxes(-1, -2) -> [B, K, N] with non-unit b_sn=K.
-    // Non-dyadic randUniform inputs ensure lane-reduction order (xor 4, 2, 1) and FMA/mul-add rounding are observable.
-    var rng: u64 = 0x51a7_cafe_1234_9876;
-    var a_f32_raw: [B * K * M]f32 = undefined;
-    var b_f32_raw: [B * N * K]f32 = undefined;
-    var c_f32: [B * M * N]f32 = undefined;
-    for (&a_f32_raw) |*v| v.* = randUniform(&rng, -1.7, 1.7);
-    for (&b_f32_raw) |*v| v.* = randUniform(&rng, -1.7, 1.7);
-    for (&c_f32) |*v| v.* = randUniform(&rng, -1.7, 1.7);
+    // Non-dyadic seeded inputs ensure lane-reduction order (xor 4, 2, 1) and FMA/mul-add rounding are observable.
+    var rng = test_operands.Rng.init(0x51a7_cafe_1234_9876);
+    var a_f32_raw: [2 * 19 * 5]f32 = undefined;
+    var b_f32_raw: [2 * 11 * 19]f32 = undefined;
+    var c_f32: [2 * 5 * 11]f32 = undefined;
+    for (&a_f32_raw) |*v| v.* = rngRange(&rng, -1.7, 1.7);
+    for (&b_f32_raw) |*v| v.* = rngRange(&rng, -1.7, 1.7);
+    for (&c_f32) |*v| v.* = rngRange(&rng, -1.7, 1.7);
 
-    const sh_a_raw = [_]c_int{ @intCast(B), @intCast(K), @intCast(M) };
-    const sh_b_raw = [_]c_int{ @intCast(B), @intCast(N), @intCast(K) };
     const sh_c = [_]c_int{ @intCast(B), @intCast(M), @intCast(N) };
     const empty_c = m.mlx_array_new();
     defer _ = m.mlx_array_free(empty_c);
 
     // 1) qs_matmul_gen_f32: mlx_matmul, mlx_addmm with empty c + non-zero beta (has_c=0 guard), and mlx_addmm (has_c=1)
     {
-        const a_raw = m.mlx_array_new_data(@ptrCast(&a_f32_raw), &sh_a_raw, 3, .float32);
-        defer _ = m.mlx_array_free(a_raw);
-        const b_raw = m.mlx_array_new_data(@ptrCast(&b_f32_raw), &sh_b_raw, 3, .float32);
-        defer _ = m.mlx_array_free(b_raw);
-        const c_arr = m.mlx_array_new_data(@ptrCast(&c_f32), &sh_c, 3, .float32);
-        defer _ = m.mlx_array_free(c_arr);
+        const a_raw_op = try case.mlxInput("a_f32_raw", .float32, &.{ d.B, d.K, d.M }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &a_f32_raw },
+        });
+        const b_raw_op = try case.mlxInput("b_f32_raw", .float32, &.{ d.B, d.N, d.K }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &b_f32_raw },
+        });
+        const c_arr_op = try case.mlxInput("c_f32", .float32, &.{ d.B, d.M, d.N }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &c_f32 },
+        });
+        const a_raw = a_raw_op.mlx_arr.?;
+        const b_raw = b_raw_op.mlx_arr.?;
+        const c_arr = c_arr_op.mlx_arr.?;
 
         var a_view = m.mlx_array_new();
         defer _ = m.mlx_array_free(a_view);
@@ -1828,19 +1844,28 @@ test "gpu: #667 qs_elem_matmul qs_matmul_gen bf16/f32/f16 strided batched matmul
     // 2) qs_matmul_gen_bf16: mlx_addmm with empty c + alpha != 1 + beta != 0 (has_c=0 guard) AND with c (has_c=1)
     // Both bypass the NAX/MLX fast path (which requires c==null && alpha==1 && beta==0).
     {
-        var a_bf16_raw: [B * K * M]u16 = undefined;
-        var b_bf16_raw: [B * N * K]u16 = undefined;
-        var c_bf16: [B * M * N]u16 = undefined;
+        var a_bf16_raw: [2 * 19 * 5]u16 = undefined;
+        var b_bf16_raw: [2 * 11 * 19]u16 = undefined;
+        var c_bf16: [2 * 5 * 11]u16 = undefined;
         for (a_f32_raw, 0..) |v, i| a_bf16_raw[i] = qs.f32ToBf16(v);
         for (b_f32_raw, 0..) |v, i| b_bf16_raw[i] = qs.f32ToBf16(v);
         for (c_f32, 0..) |v, i| c_bf16[i] = qs.f32ToBf16(v);
 
-        const a_raw = m.mlx_array_new_data(@ptrCast(&a_bf16_raw), &sh_a_raw, 3, .bfloat16);
-        defer _ = m.mlx_array_free(a_raw);
-        const b_raw = m.mlx_array_new_data(@ptrCast(&b_bf16_raw), &sh_b_raw, 3, .bfloat16);
-        defer _ = m.mlx_array_free(b_raw);
-        const c_arr = m.mlx_array_new_data(@ptrCast(&c_bf16), &sh_c, 3, .bfloat16);
-        defer _ = m.mlx_array_free(c_arr);
+        const a_raw_op = try case.mlxInput("a_bf16_raw", .bfloat16, &.{ d.B, d.K, d.M }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = &a_bf16_raw },
+        });
+        const b_raw_op = try case.mlxInput("b_bf16_raw", .bfloat16, &.{ d.B, d.N, d.K }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = &b_bf16_raw },
+        });
+        const c_arr_op = try case.mlxInput("c_bf16", .bfloat16, &.{ d.B, d.M, d.N }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = &c_bf16 },
+        });
+        const a_raw = a_raw_op.mlx_arr.?;
+        const b_raw = b_raw_op.mlx_arr.?;
+        const c_arr = c_arr_op.mlx_arr.?;
 
         var a_view = m.mlx_array_new();
         defer _ = m.mlx_array_free(a_view);
@@ -1883,19 +1908,28 @@ test "gpu: #667 qs_elem_matmul qs_matmul_gen bf16/f32/f16 strided batched matmul
 
     // 3) qs_matmul_gen_f16: mlx_matmul, mlx_addmm with empty c + non-zero beta (has_c=0 guard), and mlx_addmm (has_c=1)
     {
-        var a_f16_raw: [B * K * M]f16 = undefined;
-        var b_f16_raw: [B * N * K]f16 = undefined;
-        var c_f16: [B * M * N]f16 = undefined;
+        var a_f16_raw: [2 * 19 * 5]f16 = undefined;
+        var b_f16_raw: [2 * 11 * 19]f16 = undefined;
+        var c_f16: [2 * 5 * 11]f16 = undefined;
         for (a_f32_raw, 0..) |v, i| a_f16_raw[i] = @floatCast(v);
         for (b_f32_raw, 0..) |v, i| b_f16_raw[i] = @floatCast(v);
         for (c_f32, 0..) |v, i| c_f16[i] = @floatCast(v);
 
-        const a_raw = m.mlx_array_new_data(@ptrCast(&a_f16_raw), &sh_a_raw, 3, .float16);
-        defer _ = m.mlx_array_free(a_raw);
-        const b_raw = m.mlx_array_new_data(@ptrCast(&b_f16_raw), &sh_b_raw, 3, .float16);
-        defer _ = m.mlx_array_free(b_raw);
-        const c_arr = m.mlx_array_new_data(@ptrCast(&c_f16), &sh_c, 3, .float16);
-        defer _ = m.mlx_array_free(c_arr);
+        const a_raw_op = try case.mlxInput("a_f16_raw", .float16, &.{ d.B, d.K, d.M }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = @ptrCast(&a_f16_raw) },
+        });
+        const b_raw_op = try case.mlxInput("b_f16_raw", .float16, &.{ d.B, d.N, d.K }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = @ptrCast(&b_f16_raw) },
+        });
+        const c_arr_op = try case.mlxInput("c_f16", .float16, &.{ d.B, d.M, d.N }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = @ptrCast(&c_f16) },
+        });
+        const a_raw = a_raw_op.mlx_arr.?;
+        const b_raw = b_raw_op.mlx_arr.?;
+        const c_arr = c_arr_op.mlx_arr.?;
 
         var a_view = m.mlx_array_new();
         defer _ = m.mlx_array_free(a_view);
@@ -1944,6 +1978,7 @@ test "gpu: #667 qs_elem_matmul qs_matmul_gen bf16/f32/f16 strided batched matmul
             }
         }
     }
+    try case.finish();
 }
 
 test "gpu: #667 qs_elem_matmul qs_interval_mm segmented matmul 0-ULP" {
@@ -1951,33 +1986,41 @@ test "gpu: #667 qs_elem_matmul qs_interval_mm segmented matmul 0-ULP" {
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
     // Case 1: f32 A[5,11], B[11,7], segments[2,2,2] covering prefix, interior, clamped end>K, empty.
-    // Non-dyadic randUniform inputs ensure forward K summation order is observable.
+    // Non-dyadic seeded inputs ensure forward K summation order is observable.
     {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x2026_0011 });
+        defer case.deinit();
         const M: usize = 5;
         const K: usize = 11;
         const N: usize = 7;
-        var rng: u64 = 0x2026_beef_0011_2233;
+        var rng = test_operands.Rng.init(0x2026_beef_0011_2233);
         var a_data: [M * K]f32 = undefined;
         var b_data: [K * N]f32 = undefined;
-        for (&a_data) |*v| v.* = randUniform(&rng, -1.7, 1.7);
-        for (&b_data) |*v| v.* = randUniform(&rng, -1.7, 1.7);
+        for (&a_data) |*v| v.* = rngRange(&rng, -1.7, 1.7);
+        for (&b_data) |*v| v.* = rngRange(&rng, -1.7, 1.7);
         const seg_data = [_]u32{ 0, 4, 3, 9, 7, 15, 6, 6 };
-        const sh_a = [_]c_int{ M, K };
-        const sh_b = [_]c_int{ K, N };
-        const sh_seg = [_]c_int{ 2, 2, 2 };
         const sh_out = [_]c_int{ 2, 2, M, N };
 
-        const a_arr = m.mlx_array_new_data(@ptrCast(&a_data), &sh_a, 2, .float32);
-        defer _ = m.mlx_array_free(a_arr);
-        const b_arr = m.mlx_array_new_data(@ptrCast(&b_data), &sh_b, 2, .float32);
-        defer _ = m.mlx_array_free(b_arr);
-        const seg_arr = m.mlx_array_new_data(@ptrCast(&seg_data), &sh_seg, 3, .uint32);
-        defer _ = m.mlx_array_free(seg_arr);
+        const a_op = try case.mlxInput("a", .float32, &.{ M, K }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &a_data },
+        });
+        const b_op = try case.mlxInput("b", .float32, &.{ K, N }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &b_data },
+        });
+        const seg_op = try case.mlxInput("seg", .uint32, &.{ 2, 2, 2 }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = &seg_data },
+        });
 
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_segmented_mm(&out, a_arr, b_arr, seg_arr, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_segmented_mm(&out, a_op.mlx_arr.?, b_op.mlx_arr.?, seg_op.mlx_arr.?, s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
         try elemSlice5ExpectShape(out, &sh_out);
 
@@ -1996,34 +2039,40 @@ test "gpu: #667 qs_elem_matmul qs_interval_mm segmented matmul 0-ULP" {
                 }
             }
         }
+        try case.finish();
     }
 
     // Case 2: bf16 output promotion via finishFloat + i32 segment bounds.
     {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x2026_0022 });
+        defer case.deinit();
         const M: usize = 3;
         const K: usize = 9;
         const N: usize = 5;
-        var rng: u64 = 0x2026_beef_4455_6677;
+        var rng = test_operands.Rng.init(0x2026_beef_4455_6677);
         var a_bf16: [M * K]u16 = undefined;
         var b_bf16: [K * N]u16 = undefined;
-        for (&a_bf16) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.7, 1.7));
-        for (&b_bf16) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.7, 1.7));
+        for (&a_bf16) |*v| v.* = qs.f32ToBf16(rngRange(&rng, -1.7, 1.7));
+        for (&b_bf16) |*v| v.* = qs.f32ToBf16(rngRange(&rng, -1.7, 1.7));
         const seg_i32 = [_]i32{ 1, 6, 4, 12 };
-        const sh_a = [_]c_int{ M, K };
-        const sh_b = [_]c_int{ K, N };
-        const sh_seg = [_]c_int{ 2, 2 };
         const sh_out = [_]c_int{ 2, M, N };
 
-        const a_arr = m.mlx_array_new_data(@ptrCast(&a_bf16), &sh_a, 2, .bfloat16);
-        defer _ = m.mlx_array_free(a_arr);
-        const b_arr = m.mlx_array_new_data(@ptrCast(&b_bf16), &sh_b, 2, .bfloat16);
-        defer _ = m.mlx_array_free(b_arr);
-        const seg_arr = m.mlx_array_new_data(@ptrCast(&seg_i32), &sh_seg, 2, .int32);
-        defer _ = m.mlx_array_free(seg_arr);
+        const a_op = try case.mlxInput("a", .bfloat16, &.{ M, K }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = &a_bf16 },
+        });
+        const b_op = try case.mlxInput("b", .bfloat16, &.{ K, N }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = &b_bf16 },
+        });
+        const seg_op = try case.mlxInput("seg", .int32, &.{ 2, 2 }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i32 = &seg_i32 },
+        });
 
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_segmented_mm(&out, a_arr, b_arr, seg_arr, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_segmented_mm(&out, a_op.mlx_arr.?, b_op.mlx_arr.?, seg_op.mlx_arr.?, s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
         try elemSlice5ExpectShape(out, &sh_out);
 
@@ -2042,6 +2091,7 @@ test "gpu: #667 qs_elem_matmul qs_interval_mm segmented matmul 0-ULP" {
                 }
             }
         }
+        try case.finish();
     }
 }
 
@@ -2050,10 +2100,15 @@ test "gpu: #667 qs_elem_matmul qs_mask_mm block-masked matmul bs=32/64 0-ULP" {
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
     // Case 1: bs=32, batch=2, M=35, N=37, K=36 (2x2x2 non-multiple blocks), all 3 masks active
     // with non-dyadic float weights and NaN planted in every zero-masked block to prove zero-skip
     // and `(a*l)*(b*r)` product grouping + forward K summation order.
     {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x9988_0001 });
+        defer case.deinit();
         const B: usize = 2;
         const M: usize = 35;
         const N: usize = 37;
@@ -2068,9 +2123,9 @@ test "gpu: #667 qs_elem_matmul qs_mask_mm block-masked matmul bs=32/64 0-ULP" {
         const b_data = try std.testing.allocator.alloc(f32, B * K * N);
         defer std.testing.allocator.free(b_data);
 
-        var rng: u64 = 0x9988_7766_5544_3321;
-        for (a_data) |*v| v.* = randUniform(&rng, -1.7, 1.7);
-        for (b_data) |*v| v.* = randUniform(&rng, -1.7, 1.7);
+        var rng = test_operands.Rng.init(0x9988_7766_5544_3321);
+        for (a_data) |*v| v.* = rngRange(&rng, -1.7, 1.7);
+        for (b_data) |*v| v.* = rngRange(&rng, -1.7, 1.7);
 
         // Non-dyadic mask scales so `(a*l)*(b*r)` vs `(a*b)*(l*r)` differs in IEEE f32 rounding.
         // Batch 0: outmask has (rb=0,cb=1)=0; left has (rb=1,kb=0)=0; right has (kb=1,cb=0)=0.
@@ -2102,27 +2157,32 @@ test "gpu: #667 qs_elem_matmul qs_mask_mm block-masked matmul bs=32/64 0-ULP" {
         // - outmask[1, rb=1, cb=0..1] == 0.0 (both col blocks!) -> A[1, r=34, j=2] = NaN
         a_data[(1 * M + 34) * K + 2] = std.math.nan(f32);
 
-        const sh_a = [_]c_int{ B, M, K };
-        const sh_b = [_]c_int{ B, K, N };
-        const sh_om = [_]c_int{ B, BM, BN };
-        const sh_lm = [_]c_int{ B, BM, BK };
-        const sh_rm = [_]c_int{ B, BK, BN };
         const sh_out = [_]c_int{ B, M, N };
 
-        const a_arr = m.mlx_array_new_data(@ptrCast(a_data.ptr), &sh_a, 3, .float32);
-        defer _ = m.mlx_array_free(a_arr);
-        const b_arr = m.mlx_array_new_data(@ptrCast(b_data.ptr), &sh_b, 3, .float32);
-        defer _ = m.mlx_array_free(b_arr);
-        const om_arr = m.mlx_array_new_data(@ptrCast(&om_data), &sh_om, 3, .float32);
-        defer _ = m.mlx_array_free(om_arr);
-        const lm_arr = m.mlx_array_new_data(@ptrCast(&lm_data), &sh_lm, 3, .float32);
-        defer _ = m.mlx_array_free(lm_arr);
-        const rm_arr = m.mlx_array_new_data(@ptrCast(&rm_data), &sh_rm, 3, .float32);
-        defer _ = m.mlx_array_free(rm_arr);
+        const a_op = try case.mlxInput("a", .float32, &.{ B, M, K }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = a_data },
+        });
+        const b_op = try case.mlxInput("b", .float32, &.{ B, K, N }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = b_data },
+        });
+        const om_op = try case.mlxInput("om", .float32, &.{ B, BM, BN }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &om_data },
+        });
+        const lm_op = try case.mlxInput("lm", .float32, &.{ B, BM, BK }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &lm_data },
+        });
+        const rm_op = try case.mlxInput("rm", .float32, &.{ B, BK, BN }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &rm_data },
+        });
 
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_block_masked_mm(&out, a_arr, b_arr, @intCast(BS), om_arr, lm_arr, rm_arr, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_block_masked_mm(&out, a_op.mlx_arr.?, b_op.mlx_arr.?, @intCast(BS), om_op.mlx_arr.?, lm_op.mlx_arr.?, rm_op.mlx_arr.?, s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
         try elemSlice5ExpectShape(out, &sh_out);
 
@@ -2146,37 +2206,44 @@ test "gpu: #667 qs_elem_matmul qs_mask_mm block-masked matmul bs=32/64 0-ULP" {
                 }
             }
         }
+        try case.finish();
     }
 
     // Case 2: bs=64, 2D bf16, partial masks (only left mask active; outmask/right empty -> p[4]=0, p[6]=0).
     {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1122_0002 });
+        defer case.deinit();
+        _ = try case.dimsAllow(.{ .ONE = 1 }, .{ .one = &.{.ONE} });
         const M: usize = 5;
         const N: usize = 7;
         const K: usize = 68;
         const BS: usize = 64;
-        var rng: u64 = 0x1122_3344_5566_7789;
+        var rng = test_operands.Rng.init(0x1122_3344_5566_7789);
         var a_bf16: [M * K]u16 = undefined;
         var b_bf16: [K * N]u16 = undefined;
-        for (&a_bf16) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.7, 1.7));
-        for (&b_bf16) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.7, 1.7));
+        for (&a_bf16) |*v| v.* = qs.f32ToBf16(rngRange(&rng, -1.7, 1.7));
+        for (&b_bf16) |*v| v.* = qs.f32ToBf16(rngRange(&rng, -1.7, 1.7));
         const lm_data = [_]f32{ 0.7, -1.3 };
-        const sh_a = [_]c_int{ M, K };
-        const sh_b = [_]c_int{ K, N };
-        const sh_lm = [_]c_int{ 1, 2 };
         const sh_out = [_]c_int{ M, N };
 
-        const a_arr = m.mlx_array_new_data(@ptrCast(&a_bf16), &sh_a, 2, .bfloat16);
-        defer _ = m.mlx_array_free(a_arr);
-        const b_arr = m.mlx_array_new_data(@ptrCast(&b_bf16), &sh_b, 2, .bfloat16);
-        defer _ = m.mlx_array_free(b_arr);
-        const lm_arr = m.mlx_array_new_data(@ptrCast(&lm_data), &sh_lm, 2, .float32);
-        defer _ = m.mlx_array_free(lm_arr);
+        const a_op = try case.mlxInput("a", .bfloat16, &.{ M, K }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = &a_bf16 },
+        });
+        const b_op = try case.mlxInput("b", .bfloat16, &.{ K, N }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = &b_bf16 },
+        });
+        const lm_op = try case.mlxInput("lm", .float32, &.{ 1, 2 }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &lm_data },
+        });
         const empty = m.mlx_array_new();
         defer _ = m.mlx_array_free(empty);
 
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_block_masked_mm(&out, a_arr, b_arr, @intCast(BS), empty, lm_arr, empty, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_block_masked_mm(&out, a_op.mlx_arr.?, b_op.mlx_arr.?, @intCast(BS), empty, lm_op.mlx_arr.?, empty, s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
         try elemSlice5ExpectShape(out, &sh_out);
 
@@ -2191,6 +2258,7 @@ test "gpu: #667 qs_elem_matmul qs_mask_mm block-masked matmul bs=32/64 0-ULP" {
                 try std.testing.expectEqual(qs.f32ToBf16(acc), out_ptr[r * N + c]);
             }
         }
+        try case.finish();
     }
 }
 
@@ -2212,12 +2280,18 @@ test "gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + ga
     const empty = m.mlx_array_new();
     defer _ = m.mlx_array_free(empty);
 
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
     // Case A: nvfp4 mlx_qqmm (bf16, pre-quantized RHS + non-dyadic global scales gx/gw, zero LHS group)
     {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0xaaaa_0001 });
+        defer case.deinit();
+        _ = try case.dimsAllow(.{ .ONE = 1 }, .{ .one = &.{.ONE} });
         const M: usize = 3;
         const N: usize = 5;
         const K: usize = 32;
-        var rng: u64 = 0xaaaa_bbbb_cccc_0001;
+        var rng = test_operands.Rng.init(0xaaaa_bbbb_cccc_0001);
         var a_bf16: [M * K]u16 = undefined;
         var a_f32: [M * K]f32 = undefined;
         for (0..M) |mi| {
@@ -2225,7 +2299,7 @@ test "gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + ga
                 const v: f32 = if (mi == 1 and j < 16)
                     0.0
                 else
-                    randUniform(&rng, -3.7, 3.7);
+                    rngRange(&rng, -3.7, 3.7);
                 a_bf16[mi * K + j] = qs.f32ToBf16(v);
                 a_f32[mi * K + j] = qs.bf16ToF32(a_bf16[mi * K + j]);
             }
@@ -2248,28 +2322,34 @@ test "gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + ga
         }
         const gx_val = [_]f32{12.3};
         const gw_val = [_]f32{8.7};
-        const sh_a = [_]c_int{ M, K };
-        const sh_w = [_]c_int{ N, K / 8 };
-        const sh_sc = [_]c_int{ N, K / 16 };
-        const sh_g = [_]c_int{1};
         const sh_out = [_]c_int{ M, N };
 
-        const a_arr = m.mlx_array_new_data(@ptrCast(&a_bf16), &sh_a, 2, .bfloat16);
-        defer _ = m.mlx_array_free(a_arr);
-        const w_arr = m.mlx_array_new_data(@ptrCast(&w_u32), &sh_w, 2, .uint32);
-        defer _ = m.mlx_array_free(w_arr);
-        const sc_arr = m.mlx_array_new_data(@ptrCast(&sc_u8), &sh_sc, 2, .uint8);
-        defer _ = m.mlx_array_free(sc_arr);
-        const gx_arr = m.mlx_array_new_data(@ptrCast(&gx_val), &sh_g, 1, .float32);
-        defer _ = m.mlx_array_free(gx_arr);
-        const gw_arr = m.mlx_array_new_data(@ptrCast(&gw_val), &sh_g, 1, .float32);
-        defer _ = m.mlx_array_free(gw_arr);
+        const a_op = try case.mlxInput("a", .bfloat16, &.{ M, K }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = &a_bf16 },
+        });
+        const w_op = try case.mlxInput("w", .uint32, &.{ N, K / 8 }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = &w_u32 },
+        });
+        const sc_op = try case.mlxInput("sc", .uint8, &.{ N, K / 16 }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = &sc_u8 },
+        });
+        const gx_op = try case.mlxInput("gx", .float32, &.{1}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &gx_val },
+        });
+        const gw_op = try case.mlxInput("gw", .float32, &.{1}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &gw_val },
+        });
 
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
         try std.testing.expectEqual(
             @as(c_int, 0),
-            m.mlx_qqmm(&out, a_arr, w_arr, sc_arr, m.mlx_optional_int.some(16), m.mlx_optional_int.some(4), "nvfp4", gx_arr, gw_arr, s),
+            m.mlx_qqmm(&out, a_op.mlx_arr.?, w_op.mlx_arr.?, sc_op.mlx_arr.?, m.mlx_optional_int.some(16), m.mlx_optional_int.some(4), "nvfp4", gx_op.mlx_arr.?, gw_op.mlx_arr.?, s),
         );
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
         try elemSlice5ExpectShape(out, &sh_out);
@@ -2287,15 +2367,18 @@ test "gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + ga
                 try std.testing.expectEqual(qs.f32ToBf16(acc), out_ptr[mi * N + ni]);
             }
         }
+        try case.finish();
     }
 
     // Case B: mxfp4 mlx_qqmm (f16, float LHS + float RHS, size=32, bits=4, no global scales)
     // Group (mi=0, j=0..31) has max=6.0 -> raw=1.0 -> scale=1.0, so exact FP4 ties-to-even midpoints are hit.
     {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0xaaaa_0002 });
+        defer case.deinit();
         const M: usize = 2;
         const N: usize = 4;
         const K: usize = 64;
-        var rng: u64 = 0xaaaa_bbbb_cccc_0002;
+        var rng = test_operands.Rng.init(0xaaaa_bbbb_cccc_0002);
         var a_f16: [M * K]f16 = undefined;
         var w_f16: [N * K]f16 = undefined;
         var a_f32: [M * K]f32 = undefined;
@@ -2303,31 +2386,33 @@ test "gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + ga
         const fp4_ties = [_]f32{ 6.0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, -0.25, -0.75, -1.25, -1.75, -2.5, -3.5, -5.0, 4.25 };
         for (0..M) |mi| {
             for (0..K) |j| {
-                const raw_v: f32 = if (mi == 0 and j < fp4_ties.len) fp4_ties[j] else randUniform(&rng, -3.5, 3.5);
+                const raw_v: f32 = if (mi == 0 and j < fp4_ties.len) fp4_ties[j] else rngRange(&rng, -3.5, 3.5);
                 const v: f16 = @floatCast(raw_v);
                 a_f16[mi * K + j] = v;
                 a_f32[mi * K + j] = @floatCast(v);
             }
         }
         for (0..N * K) |i| {
-            const v: f16 = @floatCast(randUniform(&rng, -2.7, 2.7));
+            const v: f16 = @floatCast(rngRange(&rng, -2.7, 2.7));
             w_f16[i] = v;
             w_f32[i] = @floatCast(v);
         }
-        const sh_a = [_]c_int{ M, K };
-        const sh_w = [_]c_int{ N, K };
         const sh_out = [_]c_int{ M, N };
 
-        const a_arr = m.mlx_array_new_data(@ptrCast(&a_f16), &sh_a, 2, .float16);
-        defer _ = m.mlx_array_free(a_arr);
-        const w_arr = m.mlx_array_new_data(@ptrCast(&w_f16), &sh_w, 2, .float16);
-        defer _ = m.mlx_array_free(w_arr);
+        const a_op = try case.mlxInput("a", .float16, &.{ M, K }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = @ptrCast(&a_f16) },
+        });
+        const w_op = try case.mlxInput("w", .float16, &.{ N, K }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = @ptrCast(&w_f16) },
+        });
 
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
         try std.testing.expectEqual(
             @as(c_int, 0),
-            m.mlx_qqmm(&out, a_arr, w_arr, empty, m.mlx_optional_int.some(32), m.mlx_optional_int.some(4), "mxfp4", empty, empty, s),
+            m.mlx_qqmm(&out, a_op.mlx_arr.?, w_op.mlx_arr.?, empty, m.mlx_optional_int.some(32), m.mlx_optional_int.some(4), "mxfp4", empty, empty, s),
         );
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
         try elemSlice5ExpectShape(out, &sh_out);
@@ -2346,18 +2431,21 @@ test "gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + ga
                 try std.testing.expectEqual(@as(u16, @bitCast(exp)), @as(u16, @bitCast(out_ptr[mi * N + ni])));
             }
         }
+        try case.finish();
     }
 
     // Case C: mxfp8 mlx_qqmm (f32, float LHS + pre-quantized RHS):
-    // - Non-dyadic randUniform LHS exposes qs_qq_dot forward K summation order.
+    // - Non-dyadic seeded LHS exposes qs_qq_dot forward K summation order.
     // - Row 1 group 0 (j=0..31) is all zeros, directly guarding `scale == 0.f ? 0.f :` for bits==8.
     // - Group 1 (j=32..63) has strictly positive LHS and strictly positive E4M3 RHS codes on ni==2
     //   where sc_u8[2,1]==255, so dropping `scales[id]==255?NAN` yields +inf instead of NaN.
     {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0xaaaa_0003 });
+        defer case.deinit();
         const M: usize = 2;
         const N: usize = 3;
         const K: usize = 64;
-        var rng: u64 = 0xaaaa_bbbb_cccc_0003;
+        var rng = test_operands.Rng.init(0xaaaa_bbbb_cccc_0003);
         var a_f32: [M * K]f32 = undefined;
         for (0..M) |mi| {
             for (0..K) |j| {
@@ -2366,9 +2454,9 @@ test "gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + ga
                 else if (mi == 0 and j == 0)
                     1.0
                 else if (j >= 32)
-                    randUniform(&rng, 0.5, 1.5)
+                    rngRange(&rng, 0.5, 1.5)
                 else
-                    randUniform(&rng, -1.0, 1.0);
+                    rngRange(&rng, -1.0, 1.0);
             }
         }
         var w_u32: [N * (K / 4)]u32 = undefined;
@@ -2406,23 +2494,26 @@ test "gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + ga
                     @intCast(124 + ni * 2 + gi);
             }
         }
-        const sh_a = [_]c_int{ M, K };
-        const sh_w = [_]c_int{ N, K / 4 };
-        const sh_sc = [_]c_int{ N, K / 32 };
         const sh_out = [_]c_int{ M, N };
 
-        const a_arr = m.mlx_array_new_data(@ptrCast(&a_f32), &sh_a, 2, .float32);
-        defer _ = m.mlx_array_free(a_arr);
-        const w_arr = m.mlx_array_new_data(@ptrCast(&w_u32), &sh_w, 2, .uint32);
-        defer _ = m.mlx_array_free(w_arr);
-        const sc_arr = m.mlx_array_new_data(@ptrCast(&sc_u8), &sh_sc, 2, .uint8);
-        defer _ = m.mlx_array_free(sc_arr);
+        const a_op = try case.mlxInput("a", .float32, &.{ M, K }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &a_f32 },
+        });
+        const w_op = try case.mlxInput("w", .uint32, &.{ N, K / 4 }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = &w_u32 },
+        });
+        const sc_op = try case.mlxInput("sc", .uint8, &.{ N, K / 32 }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = &sc_u8 },
+        });
 
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
         try std.testing.expectEqual(
             @as(c_int, 0),
-            m.mlx_qqmm(&out, a_arr, w_arr, sc_arr, m.mlx_optional_int.some(32), m.mlx_optional_int.some(8), "mxfp8", empty, empty, s),
+            m.mlx_qqmm(&out, a_op.mlx_arr.?, w_op.mlx_arr.?, sc_op.mlx_arr.?, m.mlx_optional_int.some(32), m.mlx_optional_int.some(8), "mxfp8", empty, empty, s),
         );
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
         try elemSlice5ExpectShape(out, &sh_out);
@@ -2440,43 +2531,51 @@ test "gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + ga
                 try elemSlice5ExpectF32Bits(acc, out_ptr[mi * N + ni]);
             }
         }
+        try case.finish();
     }
 
     // Case D: mlx_gather_qqmm (nvfp4, f32, permuted lhs/rhs batch indices + both l>=p[4] and r>=p[5] OOB -> NaN)
     {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0xaaaa_0004 });
+        defer case.deinit();
         const LB: usize = 2;
         const RB: usize = 3;
         const G: usize = 5;
         const M: usize = 2;
         const N: usize = 4;
         const K: usize = 16;
-        var rng: u64 = 0xaaaa_bbbb_cccc_0004;
+        var rng = test_operands.Rng.init(0xaaaa_bbbb_cccc_0004);
         var a_f32: [LB * M * K]f32 = undefined;
         var w_f32: [RB * N * K]f32 = undefined;
-        for (&a_f32) |*v| v.* = randUniform(&rng, -2.3, 2.3);
-        for (&w_f32) |*v| v.* = randUniform(&rng, -2.3, 2.3);
+        for (&a_f32) |*v| v.* = rngRange(&rng, -2.3, 2.3);
+        for (&w_f32) |*v| v.* = rngRange(&rng, -2.3, 2.3);
         const li_data = [_]u32{ 1, 0, 1, 2, 0 }; // group 3: l=2 >= LB=2 -> NaN
         const ri_data = [_]u32{ 2, 1, 0, 1, 3 }; // group 4: r=3 >= RB=3 -> NaN
 
-        const sh_a = [_]c_int{ LB, M, K };
-        const sh_w = [_]c_int{ RB, N, K };
-        const sh_idx = [_]c_int{G};
         const sh_out = [_]c_int{ G, M, N };
 
-        const a_arr = m.mlx_array_new_data(@ptrCast(&a_f32), &sh_a, 3, .float32);
-        defer _ = m.mlx_array_free(a_arr);
-        const w_arr = m.mlx_array_new_data(@ptrCast(&w_f32), &sh_w, 3, .float32);
-        defer _ = m.mlx_array_free(w_arr);
-        const li_arr = m.mlx_array_new_data(@ptrCast(&li_data), &sh_idx, 1, .uint32);
-        defer _ = m.mlx_array_free(li_arr);
-        const ri_arr = m.mlx_array_new_data(@ptrCast(&ri_data), &sh_idx, 1, .uint32);
-        defer _ = m.mlx_array_free(ri_arr);
+        const a_op = try case.mlxInput("a", .float32, &.{ LB, M, K }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &a_f32 },
+        });
+        const w_op = try case.mlxInput("w", .float32, &.{ RB, N, K }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &w_f32 },
+        });
+        const li_op = try case.mlxInput("li", .uint32, &.{G}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = &li_data },
+        });
+        const ri_op = try case.mlxInput("ri", .uint32, &.{G}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = &ri_data },
+        });
 
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
         try std.testing.expectEqual(
             @as(c_int, 0),
-            m.mlx_gather_qqmm(&out, a_arr, w_arr, empty, li_arr, ri_arr, m.mlx_optional_int.some(16), m.mlx_optional_int.some(4), "nvfp4", empty, empty, false, s),
+            m.mlx_gather_qqmm(&out, a_op.mlx_arr.?, w_op.mlx_arr.?, empty, li_op.mlx_arr.?, ri_op.mlx_arr.?, m.mlx_optional_int.some(16), m.mlx_optional_int.some(4), "nvfp4", empty, empty, false, s),
         );
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
         try elemSlice5ExpectShape(out, &sh_out);
@@ -2503,6 +2602,6 @@ test "gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + ga
                 }
             }
         }
+        try case.finish();
     }
 }
-
