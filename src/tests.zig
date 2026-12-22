@@ -8377,9 +8377,11 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     try std.testing.expectEqual(@as(u32, 0), opt_rel.macro_mask);
     try std.testing.expectEqual(@as(usize, 0), opt_rel.macros.len);
 
-    // Runtime kernel-group bundle bytes match the table byte-for-byte (G01, G02).
+    // Runtime kernel-group bundle bytes match the table byte-for-byte (G01, G02, argmax_partials).
     const llm_core_b = qs.ext.llm.groupLlmCoreBundle(.metal, "qs_llm_greedy_argmax_bf16");
     try std.testing.expectEqualStrings(mu.get(.kg_llm_core).source, llm_core_b.msl_source.?);
+    const llm_ap_b = qs.ext.llm.groupLlmArgmaxPartialsBundle(.metal, "qs_llm_argmax_partials_f32");
+    try std.testing.expectEqualStrings(mu.get(.kg_llm_argmax_partials).source, llm_ap_b.msl_source.?);
     const llm_tr_b = qs.ext.llm.groupLlmTranscendentalBundle(.metal, "qs_llm_fused_gate_up_bf16");
     try std.testing.expectEqualStrings(mu.get(.kg_llm_transcendental).source, llm_tr_b.msl_source.?);
 
@@ -8392,9 +8394,24 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     }
 
     // Single-owner table entry counts hold regardless of -Dprecompile-metal (#723 + #851).
+    // Derive the expected static precompiled count from `mu.units` and `mu.UnitId` rather than
+    // a hand-counted literal that goes stale whenever a new unit lands in `metal_units.zig`.
     const kg_fusion_msl = @import("quickgroup_fusion_msl");
     const precompiled_metallibs = @import("precompiled_metallibs");
-    try std.testing.expectEqual(@as(usize, 37), mu.expectedStaticPrecompiledEntryCount());
+    try std.testing.expectEqual(std.enums.values(mu.UnitId).len, mu.static_units.len);
+    for (std.enums.values(mu.UnitId)) |id| {
+        try std.testing.expectEqual(id, mu.get(id).id.?);
+    }
+    var observed_static_precompiled: usize = 0;
+    for (mu.units) |u| {
+        if (!u.is_generated and u.aot == .precompiled) {
+            try std.testing.expect(u.modes.len > 0);
+            for (u.modes) |m| try std.testing.expect(mu.expectsPrecompiled(u.source, m));
+            observed_static_precompiled += u.modes.len;
+        }
+    }
+    try std.testing.expect(observed_static_precompiled > 0);
+    try std.testing.expectEqual(observed_static_precompiled, mu.expectedStaticPrecompiledEntryCount());
     try std.testing.expect(mu.generated_fusion_unit_count > 0);
     try std.testing.expectEqual(kg_fusion_msl.units.len, mu.generated_fusion_unit_count);
     try std.testing.expectEqual(
