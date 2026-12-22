@@ -21,6 +21,7 @@ scripts/check-kernel-owners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:build-and-test-m
 scripts/check-license.sh	ci:ci.yml:pr-fast-gate,ci:ci.yml:build-and-test-macos	always	ci	-
 scripts/check-llm-air-equiv.py	manual	-	air-equiv	Pending CI wiring in AIR equivalence Step B (waiting on #919 and PR A1)
 scripts/check-math-order.sh	ci:ci.yml:build-and-test-macos	always	metal	-
+scripts/check-metal-backend-files.sh	ci:ci.yml:pr-fast-gate,ci:ci.yml:fsopen-linux	always	quickpack	-
 scripts/check-mlx-abi.sh	ci:ci.yml:build-and-test-macos	always	metal	-
 scripts/check-qpk-recovery.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/check-workflow-pipefail.rb	ci:ci.yml:pr-fast-gate,ci:ci.yml:build-and-test-macos	always	ci	-
@@ -44,6 +45,7 @@ scripts/test-qpk-boundary.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-lin
 scripts/test-qpk-device-profile.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-graph.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-installer.sh	ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-license-gate.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-licenses.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-metal.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-migration.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-

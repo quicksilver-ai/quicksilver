@@ -192,6 +192,15 @@ test "quickgroup-formats: support matrix, exact Metal attrs, and launch geometry
     try std.testing.expect(std.mem.indexOf(u8, FORMATS_DECODE_SOURCE, "qs_gguf_q4_0_decode_pair(") != null);
     try std.testing.expect(std.mem.indexOf(u8, FORMATS_DECODE_SOURCE, "qs_gguf_q8_0_decode_val(") != null);
     try std.testing.expect(std.mem.indexOf(u8, FORMATS_DECODE_SOURCE, "qs_u16 qs_fmt_read_u16_le(") == null);
+    // Single-owner Q8_1 F32 quantize helpers live in qs_kernel.h (zero local scale/inv duplication, #1120/#922).
+    try std.testing.expect(std.mem.indexOf(u8, kg_common.QS_KERNEL_HEADER, "qs_q8_1_f32_sanitize_lane(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_common.QS_KERNEL_HEADER, "qs_q8_1_f32_compute_scale(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_common.QS_KERNEL_HEADER, "qs_q8_1_f32_compute_sum(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, FORMATS_QUANT_SOURCE, "qs_q8_1_f32_sanitize_lane(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, FORMATS_QUANT_SOURCE, "qs_q8_1_f32_compute_scale(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, FORMATS_QUANT_SOURCE, "qs_q8_1_f32_compute_sum(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, FORMATS_QUANT_SOURCE, "0x3C010204") == null);
+    try std.testing.expect(std.mem.indexOf(u8, FORMATS_QUANT_SOURCE, "precise_div_f32(") == null);
     for (FORMAT_SUPPORT_MATRIX) |row| {
         try std.testing.expectEqual(BackendStatus.pending_hardware, row.cuda_ptx);
         try std.testing.expectEqual(BackendStatus.pending_hardware, row.rdna_hsaco);

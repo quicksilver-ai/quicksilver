@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standalone direct-ROCr HSA parity step script for AMD gfx1151 (Strix Halo) (#207, #310).
 #
-# Builds the checked-in kernels with pinned LLVM 19.1.1 (matching CI AOT flags, including
+# Builds the checked-in kernels with the pinned LLVM AOT toolchain (verified via
+# `scripts/ci/fetch-pinned.sh --verify llvm-aot-toolchain`, matching CI AOT flags including
 # `-cuid=0000000000000000` for deterministic C++ HSACOs), generates one 1-instruction / 1-line
 # planted wrong copy per kernel, verifies the exact CI-printed HSACO SHA-256 before loading,
 # dispatches both kernels directly through ROCr HSA (`qs-rdna-hsa-parity`), and writes the
-# structured four-hash audit log.
+# structured five-hash audit log (`hsaco`, `wrong_hsaco`, `inputs`, `expected_outputs`, `script`).
 #
 # Never runs in CI or on non-AMD hosts; run only on a gfx1151 host under the box GPU lock.
 set -euo pipefail
@@ -15,7 +16,6 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 
 CHIP="gfx1151"
-CLANG_DIR="/usr/lib/llvm-19/bin"
 PARITY_BIN="${ROOT_DIR}/zig-out/bin/qs-rdna-hsa-parity"
 HSA_LIB=""
 EXPECTED_TOPK_SHA=""
@@ -29,7 +29,6 @@ usage: scripts/run-rdna-hsa-parity.sh \
   --expected-topk-sha256 <64-hex> \
   --expected-q8-sha256 <64-hex> \
   [--chip gfx1151] \
-  [--clang-dir /usr/lib/llvm-19/bin] \
   [--parity-bin zig-out/bin/qs-rdna-hsa-parity] \
   [--hsa-lib /opt/rocm/lib/libhsa-runtime64.so.1] \
   [--seed 0x5153414d44503201] \
@@ -41,7 +40,6 @@ EOF
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --chip) CHIP="$2"; shift 2 ;;
-        --clang-dir) CLANG_DIR="$2"; shift 2 ;;
         --parity-bin) PARITY_BIN="$2"; shift 2 ;;
         --hsa-lib) HSA_LIB="$2"; shift 2 ;;
         --expected-topk-sha256) EXPECTED_TOPK_SHA="$2"; shift 2 ;;
@@ -56,10 +54,13 @@ if [ -z "$EXPECTED_TOPK_SHA" ] || [ -z "$EXPECTED_Q8_SHA" ]; then
     usage
 fi
 
-CLANG_C="${CLANG_DIR}/clang"
-CLANG_CXX="${CLANG_DIR}/clang++"
-LLD_BIN="${CLANG_DIR}/ld.lld"
-for tool in "$CLANG_C" "$CLANG_CXX" "$LLD_BIN" "$PARITY_BIN"; do
+LLVM_VERIFY_LINE="$(bash "${ROOT_DIR}/scripts/ci/fetch-pinned.sh" --verify llvm-aot-toolchain)"
+IFS=$'\t' read -r CLANG_CXX CLANG_C LLD_BIN READOBJ_BIN CLANG_VER <<< "$LLVM_VERIFY_LINE"
+if [ -z "${CLANG_CXX:-}" ] || [ -z "${CLANG_C:-}" ] || [ -z "${LLD_BIN:-}" ] || [ -z "${READOBJ_BIN:-}" ] || [ -z "${CLANG_VER:-}" ]; then
+    echo "[run-rdna-hsa-parity] ERROR: fetch-pinned.sh --verify llvm-aot-toolchain returned malformed output" >&2
+    exit 1
+fi
+for tool in "$CLANG_C" "$CLANG_CXX" "$LLD_BIN" "$READOBJ_BIN" "$PARITY_BIN"; do
     if [ ! -x "$tool" ]; then
         echo "[run-rdna-hsa-parity] ERROR: required executable missing: ${tool}" >&2
         exit 1
@@ -98,7 +99,7 @@ TOPK_WRONG_SHA="$(sha256sum "${TMP_DIR}/topk_wrong.hsaco" | awk '{print $1}')"
     -I"$INC_DIR" "$Q8_SRC" -o "${TMP_DIR}/q8.hsaco"
 
 Q8_WRONG_SRC="${TMP_DIR}/qs_formats_quant_wrong.qk.hpp"
-sed 's/hdr\[1\] = d \* ssum\[0\];/hdr[1] = 0.0f;/' "$Q8_SRC" > "$Q8_WRONG_SRC"
+sed 's/hdr\[1\] = qs_q8_1_f32_compute_sum(sc\.d, ssum\[0\]);/hdr[1] = 0.0f;/' "$Q8_SRC" > "$Q8_WRONG_SRC"
 if cmp -s "$Q8_SRC" "$Q8_WRONG_SRC"; then
     echo "[run-rdna-hsa-parity] ERROR: planted wrong mutation did not alter qs_formats_quant.qk.hpp" >&2
     exit 1
@@ -115,7 +116,7 @@ if [ -n "$HSA_LIB" ]; then EXTRA_ARGS+=(--hsa-lib "$HSA_LIB"); fi
 if [ -n "$SEED" ]; then EXTRA_ARGS+=(--seed "$SEED"); fi
 
 run_both() {
-    echo "[run-rdna-hsa-parity] clang_version=$("$CLANG_C" --version | head -n 1)"
+    echo "[run-rdna-hsa-parity] clang_version=${CLANG_VER}"
     "$PARITY_BIN" \
         --kernel k_qsa_samp_topk \
         --chip "$CHIP" \

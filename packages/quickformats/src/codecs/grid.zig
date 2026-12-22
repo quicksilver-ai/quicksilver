@@ -7,6 +7,7 @@ const std = @import("std");
 const registry = @import("../registry.zig");
 const common = @import("common.zig");
 const float_fp8 = @import("float_fp8.zig");
+const gguf_codecs = @import("gguf_codecs.zig");
 const ocp_mx = @import("ocp_mx.zig");
 const nf4 = @import("nf4.zig");
 
@@ -150,19 +151,16 @@ pub fn computeBlockParams(fmt: QuantFormat, blk_src: []const f32, out_params: []
             out_params[0] = .{ .kind = .uniform_int, .scale = d, .bias = 0.0, .qmin = -127.0, .qmax = 127.0 };
         },
         .q8_1_f32 => {
-            const amax = common.finiteAmax(blk_src);
-            const inv_127: f32 = @bitCast(@as(u32, 0x3C01_0204));
-            const d = amax * inv_127;
-            const inv: f32 = if (amax > 0.0) blk: {
-                const inv_amax = 1.0 / amax;
-                if (!std.math.isFinite(inv_amax)) break :blk 0.0;
-                const prod = inv_amax * 127.0;
-                break :blk if (std.math.isFinite(prod)) prod else 0.0;
-            } else 0.0;
+            var amax: f32 = 0.0;
+            for (blk_src) |raw_x| {
+                const ax = @abs(gguf_codecs.q8_1F32SanitizeLane(raw_x));
+                if (ax > amax) amax = ax;
+            }
+            const sc = gguf_codecs.q8_1F32ComputeScale(amax);
             out_params[0] = .{
                 .kind = .uniform_int_rne_inv,
-                .scale = d,
-                .inv_scale = inv,
+                .scale = sc.d,
+                .inv_scale = sc.inv,
                 .bias = 0.0,
                 .qmin = -127.0,
                 .qmax = 127.0,
@@ -284,7 +282,9 @@ pub fn quantizeScalar(v: f32, param: GroupParam) f32 {
         },
         .uniform_int_rne_inv => blk: {
             if (!(param.scale > 0.0) or !(param.inv_scale > 0.0)) break :blk 0.0;
-            const q = std.math.clamp(common.rintEvenF32(v * param.inv_scale), param.qmin, param.qmax);
+            const x = gguf_codecs.q8_1F32SanitizeLane(v);
+            const q = std.math.clamp(common.rintEvenF32(x * param.inv_scale), param.qmin, param.qmax);
+            if (q == 0.0) break :blk 0.0;
             break :blk q * param.scale;
         },
         .fp8_e4m3 => blk: {

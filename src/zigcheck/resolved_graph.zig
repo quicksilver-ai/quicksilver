@@ -114,11 +114,18 @@ fn parseFileEdges(
 ) !?*const FileEdges {
     if (cache.getPtr(file_path)) |existing| return existing;
 
-    const raw = std.Io.Dir.cwd().readFileAlloc(io, file_path, allocator, .limited(walk.MAX_FILE_BYTES)) catch |err| {
-        const msg = try std.fmt.allocPrint(allocator, "cannot read resolved graph file: {s}", .{@errorName(err)});
-        defer allocator.free(msg);
-        try report.addFinding(allocator, file_path, 1, 1, "ZC-READ", msg, "");
-        return null;
+    const raw = switch (try walk.readFileLimited(allocator, io, file_path)) {
+        .ok => |b| b,
+        .too_large => {
+            try report.addFinding(allocator, file_path, 1, 1, "ZC-BYTES", "file exceeds 16 MiB limit", "");
+            return null;
+        },
+        .read_err => |err| {
+            const msg = try std.fmt.allocPrint(allocator, "cannot read resolved graph file: {s}", .{@errorName(err)});
+            defer allocator.free(msg);
+            try report.addFinding(allocator, file_path, 1, 1, "ZC-READ", msg, "");
+            return null;
+        },
     };
     defer allocator.free(raw);
 
@@ -134,7 +141,10 @@ fn parseFileEdges(
     var tree = try Ast.parse(allocator, src_z, .{ .mode = .zig });
     defer tree.deinit(allocator);
     if (tree.errors.len > 0) {
-        const msg = try std.fmt.allocPrint(allocator, "Zig parse error in resolved graph file: {s}", .{@tagName(tree.errors[0].tag)});
+        const msg = if (tree.errors.len == 1)
+            try std.fmt.allocPrint(allocator, "Zig parse error in resolved graph file: {s}", .{@tagName(tree.errors[0].tag)})
+        else
+            try std.fmt.allocPrint(allocator, "Zig parse error in resolved graph file: {s} (+ {d} more parse error(s))", .{ @tagName(tree.errors[0].tag), tree.errors.len - 1 });
         defer allocator.free(msg);
         try report.addFinding(allocator, file_path, 1, 1, "ZC-PARSE", msg, "");
         return null;
@@ -167,11 +177,18 @@ pub fn checkManifestFile(
     var report: root.Report = .{};
     errdefer report.deinit(allocator);
 
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, manifest_path, allocator, .limited(walk.MAX_FILE_BYTES)) catch |err| {
-        const msg = try std.fmt.allocPrint(allocator, "cannot read resolved-graph manifest: {s}", .{@errorName(err)});
-        defer allocator.free(msg);
-        try report.addFinding(allocator, manifest_path, 1, 1, "ZC-READ", msg, "");
-        return report;
+    const bytes = switch (try walk.readFileLimited(allocator, io, manifest_path)) {
+        .ok => |b| b,
+        .too_large => {
+            try report.addFinding(allocator, manifest_path, 1, 1, "ZC-BYTES", "manifest exceeds 16 MiB limit", "");
+            return report;
+        },
+        .read_err => |err| {
+            const msg = try std.fmt.allocPrint(allocator, "cannot read resolved-graph manifest: {s}", .{@errorName(err)});
+            defer allocator.free(msg);
+            try report.addFinding(allocator, manifest_path, 1, 1, "ZC-READ", msg, "");
+            return report;
+        },
     };
     defer allocator.free(bytes);
 

@@ -73,6 +73,7 @@ if grep -Fq 'license:' quickpack.lock; then
   echo "Lock v4 unexpectedly recorded license:" >&2
   fail quickpack.lock
 fi
+test ! -e .quickpack/THIRD_PARTY_NOTICES.md
 cat > quickpack.yaml <<'YAML'
 package:
   name: gpl-app
@@ -227,7 +228,8 @@ sections:
           - from: "root:locked-app"
             want: "rev:${GPL_SHA}"
 YAML
-git_fixture . add quickpack.yaml quickpack.lock LICENSE .quickpack/libs/gpl
+git_fixture . add quickpack.yaml quickpack.lock LICENSE
+cp quickpack.lock .quickpack/.qpk-lock
 git_fixture . commit -qm init
 rc=0
 publish_qpk publish --apply --endpoint metal --device apple-m4 >"$logs/locked.log" 2>&1 || rc=$?

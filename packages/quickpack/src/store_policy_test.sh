@@ -375,6 +375,8 @@ print("sha256-tree-v2:" + h.hexdigest())
 PY
 )
 make_v3_github_lock subapp subdep quicksilver-ai/quicksilver 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8 "$subdep_tree_sha" > packages/sub/quickpack.lock
+cp packages/sub/quickpack.lock packages/sub/.quickpack/.qpk-lock
+(cd packages/sub && "$qpk" notices --write --endpoint metal --device apple-m4 >/dev/null 2>&1)
 git init -q -b main
 git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture add -A
 git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture commit -qm init
@@ -565,7 +567,8 @@ reject_fast "$qpk" publish --check
 grep -q IsSymlink log
 unlink quickpack.yaml
 
-# QP16: `qpk adapt <symlink-to-dir>` walks the target through the open handle and blocks GPL source.
+# QP16: `qpk adapt <symlink-to-dir>` follows the typed dir arg and reads declaredLicense (no gate on adapt, rev 3 D1);
+# `qpk licenses` inside the target blocks the nested GPL source.
 mkdir -p "$work/fs2-adapt/up/src"
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/fs2-adapt/up/LICENSE"
 cat > "$work/fs2-adapt/up/Cargo.toml" <<'TOML'
@@ -577,8 +580,10 @@ TOML
 printf '// SPDX-License-Identifier: GPL-3.0-only\n' > "$work/fs2-adapt/up/src/lib.rs"
 cd "$work/fs2-adapt"
 ln -s up linkup
-reject_fast "$qpk" adapt linkup
-grep -Fq "GPL-3.0-only" log
+"$qpk" adapt linkup >log 2>&1
+grep -Fq "license: MIT" log
+(cd linkup && reject_fast "$qpk" licenses)
+grep -Fq "GPL-3.0-only" linkup/log
 
 # QP41: `qpk adapt <dir> --write` refuses symlinked `<dir>/quickpack.yaml` (no write-through).
 mkdir -p "$work/fs2-adapt-w/up"

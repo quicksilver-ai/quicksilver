@@ -101,6 +101,7 @@ jobs:
           scripts/ci/run-test scripts/check-gate-runners.py --check-static
           zig build zigcheck -Dprecompile-metal=false
           zig build fsopen-test
+          scripts/ci/run-test scripts/check-metal-backend-files.sh
 
       - name: Verify gate-runner receipts
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:pr-fast-gate --event "${{ github.event_name }}"
@@ -216,7 +217,7 @@ jobs:
         run: |
           cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Iinclude -x c - <<< '#include "quicksilver.h"'
           QUICKSILVER_LIB="$PWD/zig-out/lib/libquicksilver.dylib" PYTHONPATH=bindings/python python3 -m unittest discover -s bindings/python/tests -v
-          DYLD_LIBRARY_PATH="$PWD/zig-out/lib" swift test --package-path bindings/swift -Xlinker -L"$PWD/zig-out/lib" -Xlinker -rpath -Xlinker "$PWD/zig-out/lib"
+          QUICKSILVER_LIB="$PWD/zig-out/lib/libquicksilver.dylib" swift test --package-path bindings/swift
 
       - name: Build and check partial MLX ABI `libquicksilver` (`-Dexport-mlx-abi=true`)
         run: |
@@ -427,6 +428,7 @@ jobs:
           zig build quickpack-test
           zig build qpk quickdevice -Doptimize=ReleaseFast
           scripts/ci/run-test scripts/check-qpk-recovery.sh
+          scripts/ci/run-test scripts/check-metal-backend-files.sh
           scripts/ci/run-test scripts/test-qpk-acceptance.sh
           scripts/ci/run-test scripts/test-qpk-projects.sh
 

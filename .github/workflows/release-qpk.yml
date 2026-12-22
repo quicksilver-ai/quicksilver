@@ -13,6 +13,7 @@ name: Release Quickpack
       - 'packages/qsenv/**'
       - 'packages/qsgate/**'
       - 'packages/quickterm/**'
+      - 'scripts/qpk-paths.tsv'
       - 'scripts/*qpk*'
       - 'scripts/test-adapters.sh'
       - 'adapters/**'

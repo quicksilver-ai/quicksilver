@@ -52,7 +52,7 @@ Without `@<rev>`, `backend:metal` uses the revision of the checkout that `qpk` i
 
 ### What qpk stages and builds
 
-qpk does not fetch the whole repository. It stages only the files that the build needs. These include the root `build.zig` and `build.zig.zon`, `include`, `src`, this package, the leaf packages that the build imports, the Metal precompiler `scripts/qs_aot.zig`, the toolchain pin script and table under `scripts/ci/`, and `THIRD-PARTY-MLX.txt`. The full list is `metal_backend_files` in `packages/quickpack/src/manifest.zig`.
+qpk does not fetch the whole repository. It stages only the files that the build needs. The single owner for that list is `scripts/qpk-paths.tsv` (`metal_files` rows), generated from the configured build graph and `build.zig.zon` closures by `zig build qpk-paths-gen -Dtarget=aarch64-macos -Dprecompile-metal=true -Doptimize=ReleaseFast` (`scripts/build_graph_audit.zig`) and embedded into `packages/quickpack/src/manifest.zig` as `metal_backend_files`.
 
 The build command is `zig build quickmetal -Doptimize=ReleaseFast` with the compiler cache in `$TMPDIR`. It uses the default precompile setting, so on macOS it precompiles the Metal kernels and needs the pinned Metal toolchain.
 

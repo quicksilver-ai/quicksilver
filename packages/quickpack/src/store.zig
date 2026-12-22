@@ -16,6 +16,12 @@ const Fd = fsopen.Fd;
 pub const OpenError = error{ NotInstalled, PathEscape, IoFailed };
 pub const ReadError = OpenError || error{ FileTooBig, OutOfMemory };
 
+pub const STORE_LOCK_DISPLAY_PATH = manifest.STORE_DIR ++ "/.qpk-lock";
+
+pub fn isStoreDirName(entry_name: []const u8) bool {
+    return std.mem.eql(u8, entry_name, manifest.STORE_DIR);
+}
+
 pub const OpenIssue = struct {
     /// Store-relative path (canonical `.quickpack/...` or caller root path).
     path: []u8,

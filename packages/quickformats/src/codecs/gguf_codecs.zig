@@ -59,28 +59,96 @@ comptime {
     if (@offsetOf(Q8_1F32Block, "qs") != 8) @compileError("Q8_1F32Block.qs offset mismatch");
 }
 
-/// Quantize 32 `f32` activations into one 40-byte `Q8_1F32Block`:
-/// `d = amax * 0x1.020408p-7f`, `inv = amax > 0 ? (1/amax) * 127 : 0` (0 if non-finite),
-/// `qs[i] = clamp(rint_rne(x[i] * inv), -127, 127)` (non-finite inputs sanitized to 0),
-/// `s = d * sum(qs)`. Bit-exact with `qs_fmt_quant_q8_1_f32` under IEEE `precise` math.
+/// Single-owner Q8_1 F32 activation quantization thresholds (CPU twin of `qs_kernel.h` #1120/#922).
+///
+/// Agreed normal input range (0-ULP identical to `ROCm/plasm pf_quant_q8_1` when `amax` is in
+/// `[Q8_1_F32_MIN_NORMAL_AMAX, Q8_1_F32_MAX_FINITE_SUM_AMAX]` and no lane is subnormal or non-finite):
+///   `[0x1.fc0002p-120f (~1.4928779e-36), 0x1.fffffep+122f (~1.0633823e+37)]`.
+///   (`0x03FE_0001` is the smallest `f32` whose unrounded product `amax * Q8_1_F32_INV_127 >= 2^-126`,
+///   avoiding before-rounding FTZ to `0` at `0x03FE_0000` on Apple GPU FP32 ALUs.)
+///
+/// Deterministic outside-range policy (bit-identical across Metal FTZ/DAZ, CUDA, AMD HIP, and CPU):
+/// - Non-finite (`NaN`/`±Inf`) and FP32 subnormal lanes (`|x| < 2^-126`) sanitize to `+0.0`
+///   (a documented deviation from IEEE `pf_quant_q8_1`, like `NaN`/`Inf`, required for Metal DAZ parity).
+/// - Lower underflow (`amax < Q8_1_F32_MIN_NORMAL_AMAX`): canonical zero block `{ d = 0, s = 0, qs = 0 }`.
+/// - Upper subnormal-reciprocal range (`Q8_1_F32_INV_SCALE_THRESH < amax <= FLT_MAX`): exact power-of-two
+///   rescaling `inv = (1 / (amax * 2^-8)) * (127 * 2^-8)` keeps divisor, reciprocal, and `inv` normal.
+/// - Block sum `s = clamp(d * sum(qs), -FLT_MAX, FLT_MAX)` (identity for `amax <= Q8_1_F32_MAX_FINITE_SUM_AMAX`).
+pub const Q8_1_F32_INV_127_BITS: u32 = 0x3C01_0204; // 0x1.020408p-7f = 1.0f / 127.0f
+pub const Q8_1_F32_MIN_NORMAL_AMAX_BITS: u32 = 0x03FE_0001; // 0x1.fc0002p-120f: min amax with unrounded d >= 2^-126
+pub const Q8_1_F32_MAX_FINITE_SUM_AMAX_BITS: u32 = 0x7CFF_FFFF; // 0x1.fffffep+122f: max amax with d*4064 <= FLT_MAX
+pub const Q8_1_F32_INV_SCALE_THRESH_BITS: u32 = 0x7E80_0000; // 0x1.0p+126f = 2^126: max amax with normal 1/amax
+
+pub const Q8_1_F32_INV_127: f32 = @bitCast(Q8_1_F32_INV_127_BITS);
+pub const Q8_1_F32_MIN_NORMAL_AMAX: f32 = @bitCast(Q8_1_F32_MIN_NORMAL_AMAX_BITS);
+pub const Q8_1_F32_MAX_FINITE_SUM_AMAX: f32 = @bitCast(Q8_1_F32_MAX_FINITE_SUM_AMAX_BITS);
+pub const Q8_1_F32_INV_SCALE_THRESH: f32 = @bitCast(Q8_1_F32_INV_SCALE_THRESH_BITS);
+
+pub const Q8_1F32Scale = struct {
+    d: f32,
+    inv: f32,
+};
+
+/// Sanitize a single Q8_1 F32 input lane: non-finite and FP32 subnormal values (`|x| < 2^-126`)
+/// flush to `+0.0` via one integer bit check (kept separate from `common.ftzF32` + `isFinite`
+/// so the bit-range predicate mirrors `qs_q8_1_f32_sanitize_lane` in `qs_kernel.h` 1:1 and
+/// also canonicalizes `-0.0` to `+0.0`).
+pub fn q8_1F32SanitizeLane(x: f32) f32 {
+    const abs_bits: u32 = @as(u32, @bitCast(x)) & 0x7FFF_FFFF;
+    if (abs_bits < 0x0080_0000 or abs_bits >= 0x7F80_0000) return 0.0;
+    return x;
+}
+
+/// Compute `{ d, inv }` for a Q8_1 F32 block from its sanitized `amax`, matching
+/// `qs_q8_1_f32_compute_scale` in `qs_kernel.h`.
+pub fn q8_1F32ComputeScale(amax: f32) Q8_1F32Scale {
+    const amax_bits: u32 = @bitCast(amax);
+    if ((amax_bits & 0x8000_0000) != 0 or
+        amax_bits < Q8_1_F32_MIN_NORMAL_AMAX_BITS or
+        amax_bits >= 0x7F80_0000)
+    {
+        return .{ .d = 0.0, .inv = 0.0 };
+    }
+    const d: f32 = amax * Q8_1_F32_INV_127;
+    const inv: f32 = if (amax_bits <= Q8_1_F32_INV_SCALE_THRESH_BITS)
+        (1.0 / amax) * 127.0
+    else blk: {
+        const pow2_m8: f32 = @bitCast(@as(u32, 0x3B80_0000)); // 2^-8
+        const c127_m8: f32 = @bitCast(@as(u32, 0x3EFE_0000)); // 127 * 2^-8
+        break :blk (1.0 / (amax * pow2_m8)) * c127_m8;
+    };
+    return .{ .d = d, .inv = inv };
+}
+
+/// Compute the Q8_1 F32 block sum `s = clamp(d * sum_q, -FLT_MAX, FLT_MAX)`, matching
+/// `qs_q8_1_f32_compute_sum` in `qs_kernel.h`.
+pub fn q8_1F32ComputeSum(d: f32, sum_q: f32) f32 {
+    const flt_max = std.math.floatMax(f32);
+    return std.math.clamp(d * sum_q, -flt_max, flt_max);
+}
+
+/// Quantize 32 `f32` activations into one 40-byte `Q8_1F32Block`.
+/// Uses the single-owner Q8_1 F32 boundary policy (`q8_1F32SanitizeLane`, `q8_1F32ComputeScale`,
+/// `q8_1F32ComputeSum`), bit-exact with `qs_fmt_quant_q8_1_f32` across all FP32 inputs on Metal,
+/// CUDA, AMD HIP, and CPU.
 pub fn quantizeQ8_1F32(src: *const [32]f32) Q8_1F32Block {
-    const amax = common.finiteAmax(src);
-    const inv_127: f32 = @bitCast(@as(u32, 0x3C01_0204)); // 0x1.020408p-7f = (1.0f / 127.0f)
-    const d: f32 = amax * inv_127;
-    const inv_amax = common.safeInvScale(amax);
-    const inv_prod: f32 = if (inv_amax > 0.0) inv_amax * 127.0 else 0.0;
-    const inv: f32 = if (std.math.isFinite(inv_prod)) inv_prod else 0.0;
+    var amax: f32 = 0.0;
+    for (src) |raw_x| {
+        const ax = @abs(q8_1F32SanitizeLane(raw_x));
+        if (ax > amax) amax = ax;
+    }
+    const sc = q8_1F32ComputeScale(amax);
 
     var qs: [32]i8 = @splat(0);
     var sum_q: f32 = 0.0;
     for (0..32) |i| {
-        const x = if (std.math.isFinite(src[i])) src[i] else 0.0;
-        const q_f = std.math.clamp(common.rintEvenF32(x * inv), -127.0, 127.0);
+        const x = q8_1F32SanitizeLane(src[i]);
+        const q_f = std.math.clamp(common.rintEvenF32(x * sc.inv), -127.0, 127.0);
         const q_i: i8 = @intFromFloat(q_f);
         qs[i] = q_i;
         sum_q += @as(f32, @floatFromInt(q_i));
     }
-    return .{ .d = d, .s = d * sum_q, .qs = qs };
+    return .{ .d = sc.d, .s = q8_1F32ComputeSum(sc.d, sum_q), .qs = qs };
 }
 
 /// Dequantize one 40-byte `Q8_1F32Block` to 32 `f32` values (`d * qs[i]`).

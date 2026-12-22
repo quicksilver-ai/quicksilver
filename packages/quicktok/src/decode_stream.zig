@@ -42,6 +42,20 @@ pub fn DecodeStreamImpl(comptime TokenizerType: type, comptime DecodeError: type
             self.* = undefined;
         }
 
+        /// Reset the rolling decode window and discard any buffered incomplete UTF-8 or
+        /// ByteFallback prefix (used when crossing a control-token channel boundary).
+        pub fn reset(self: *Self) void {
+            self.ids.clearRetainingCapacity();
+            self.prefix_index = 0;
+            self.read_index = 0;
+            self.last_emitted_start = 0;
+            self.has_emitted = false;
+            if (self.last_delta.len > 0) {
+                self.allocator.free(self.last_delta);
+                self.last_delta = &.{};
+            }
+        }
+
         /// Feed one token ID and return the newly completed UTF-8 text delta (or `null`
         /// if buffered waiting for continuation bytes). The returned slice is owned by
         /// this stream and remains valid until the next `step` or `deinit` call.
