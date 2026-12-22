@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Single-owner per-file backend & math-mode declarations for standalone `.qk.hpp` units in `packages/groups/fusion/`.
+# Format: <rel_path>\t<comma-separated backends: metal|cuda|hip|rdna4_hsa>\t<math_mode: precise|mlx_safe>
+kernels/qs_fusion_moe_group_dedup.qk.hpp	metal,cuda,hip,rdna4_hsa	precise
+kernels/qs_fusion_head_pick.qk.hpp	metal,cuda,hip,rdna4_hsa	precise
