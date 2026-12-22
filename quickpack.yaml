@@ -74,26 +74,6 @@ scripts:
   quickdevice: zig build quickdevice -Doptimize=ReleaseFast
   test: zig build test
 
-backends:
-  quickcuda:
-    source: github
-    repo: quicksilver-ai/quicksilver
-    subdir: packages/backends/quickcuda
-    version: "^0.1.0"
-    build: zig build quickcuda -Doptimize=ReleaseFast
-  quickhip:
-    source: github
-    repo: quicksilver-ai/quicksilver
-    subdir: packages/backends/quickhip
-    version: "^0.1.0"
-    build: zig build quickhip -Doptimize=ReleaseFast
-  quickrdna4:
-    source: github
-    repo: quicksilver-ai/quicksilver
-    subdir: packages/backends/quickrdna4
-    version: "^0.1.0"
-    build: zig build quickrdna4 -Doptimize=ReleaseFast
-
 libs:
   quickbatch:
     source: github
