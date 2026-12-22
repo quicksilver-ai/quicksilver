@@ -433,6 +433,9 @@ with tempfile.TemporaryDirectory(prefix='.qpk-', dir=dest) as tmp:
     flavor = 'source' if args.from_source else target
     archive = verified(f'qpk-{version}-{flavor}.tar.gz')
     if args.from_source:
+        commit = proof.get('commit')
+        if not isinstance(commit, str) or not re.fullmatch(r'[0-9a-fA-F]{40}|[0-9a-fA-F]{64}', commit):
+            raise SystemExit('source install requires valid 40- or 64-hex provenance commit')
         zig = shutil.which(os.getenv('ZIG', 'zig'))
         if not zig or subprocess.check_output([zig,'version'], text=True).strip() != zig_version:
             raise SystemExit('source install requires Zig ' + zig_version)
@@ -457,6 +460,7 @@ with tempfile.TemporaryDirectory(prefix='.qpk-', dir=dest) as tmp:
                 os.path.abspath(zig),
                 'build',
                 '-Doptimize=ReleaseFast',
+                f'-Dhost-rev={commit}',
                 '--prefix', str(prefix),
                 '--cache-dir', str(stage/'zig-cache'),
             ],
