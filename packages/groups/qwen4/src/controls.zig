@@ -207,7 +207,7 @@ fn hashDispatchKey(
         h.update(n);
     }
     for (inputs) |t| {
-        h.update(&.{ t.ndim, @intFromBool(t.mtl_buf != null) });
+        h.update(&.{ t.ndim, @intFromBool(t.mtlBuf() != null) });
     }
     for (outputs) |t| {
         h.update(&.{t.ndim});
@@ -2713,10 +2713,8 @@ test "qwen4_fus_unit: (#858 N16 D3) all 10 NAX launches refuse non-NAX DeviceInf
 test "qwen4_fus_unit: validateDagKernel authorizes only its kernel and rejects RO/WO alias (#566)" {
     var buf_a: [64]u8 align(16) = @splat(0);
     var buf_b: [64]u8 align(16) = @splat(0);
-    var t_ro = try test_operands.metadataTensor(&.{16}, .float32);
-    t_ro.mtl_buf = @ptrCast(&buf_a);
-    var t_wo = try test_operands.metadataTensor(&.{16}, .float32);
-    t_wo.mtl_buf = @ptrCast(&buf_b);
+    const t_ro = try (try test_operands.metadataTensor(&.{16}, .float32)).rebindBuffer(@ptrCast(&buf_a), null, 0, null);
+    const t_wo = try (try test_operands.metadataTensor(&.{16}, .float32)).rebindBuffer(@ptrCast(&buf_b), null, 0, null);
 
     const expected_fn = fusion_gen.nax_gemm_i8_narrow_m16_bn32_bf16_metal_fn;
     const wrong_fn = fusion_gen.nax_gemm_i8_narrow_m16_bn64_bf16_metal_fn;

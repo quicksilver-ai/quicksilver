@@ -5,7 +5,7 @@
 Quicksilver accepts an LLM engine by two routes. An existing MLX-C engine can relink against the partial `mlx_*` C ABI of `libquicksilver`. A new engine can build on the native LLM interface, `quicksilver.llm` (`src/llm.zig`). Both routes call the same operations (`src/ops.zig`, `src/ext/llm.zig`), and the operations call the backend through `backend.VTable`. [ARCHITECTURE.md](ARCHITECTURE.md#backend-status) gives the status of each backend.
 
 1. Relink an existing MLX-C engine. Compare its imports with the pinned `mlx-c` headers, and check that the chosen backend implements its operations. Keep the engine source unchanged where the partial ABI covers its calls. `src/mlx_compat/exports.zig` owns the exported set, [MLX-COVERAGE.tsv](MLX-COVERAGE.tsv) records its coverage, and [METAL-EPIC.md](METAL-EPIC.md#mlx-c-compatibility-gate) records the gap.
-2. Build a new engine on `quicksilver.llm`. The engine owns model loading, tokenization and token sampling. It uses the same projection, normalization, attention and KV operations as the MLX-C route.
+2. Build a new engine on `quicksilver.llm`. The engine owns model loading, tokenization and token sampling. It uses the same projection, normalization and attention operations as the MLX-C route.
 
 ```text
 MLX-C engine ------> mlx_* C ABI -------+

@@ -387,7 +387,7 @@ pub fn generateSource(
     }
     try checkDeclaredWriteInputs(desc.write_inputs, inputs.len);
     for (inputs, 0..) |in_t, i| {
-        if (op_contract.isWriteInputSlot(desc.write_inputs, i) and in_t.mtl_buf == null and in_t.inline_ptr != null) {
+        if (op_contract.isWriteInputSlot(desc.write_inputs, i) and in_t.mtlBuf() == null and in_t.inlinePtr() != null) {
             return Error.UnsupportedOperation;
         }
     }

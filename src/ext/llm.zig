@@ -4,8 +4,8 @@
 //! Covers the exact fused operations every modern LLM engine needs (and MLX lacks):
 //!   - `rmsNormResidual`: fused `x += residual; normed = rms_norm(x, w, eps)`
 //!   - `fusedSwiglu` / `fusedGeglu`: fused split-projection activation
-//!   - `ropePagedKvAppend`: fused QK-RMSNorm + RoPE + in-place Paged KV Cache append
-//!   - `pagedGqaAttention`: deterministic Paged GQA FlashAttention (causal, sliding window, softcap)
+//!   - `ropePagedKvAppendForTest`: test-only fused QK-RMSNorm + RoPE + in-place Paged KV Cache append (fenced from public API until backed by `kv.Ledger`)
+//!   - `pagedGqaAttentionForTest`: test-only deterministic Paged GQA FlashAttention (fenced from public API until backed by `kv.Ledger`)
 //!   - `moeRouteTopK`: deterministic Softmax / Sigmoid+Bias MoE Top-K router
 //!   - `greedyArgmax`: deterministic parallel `[B, V]` argmax (lowest-index tie breaking)
 //!   - `gdnStep`: fused DeltaNet / GDN in-place recurrent state step
@@ -362,7 +362,7 @@ fn dispatchFusedGateUpImpl(
         comptime std.debug.assert(@sizeOf(kg_llm.GateUpParams) == 16);
         // The shared dispatch maps flattened rows to CUDA grid.y.
         if (v.dims.M > 65535) return Error.UnsupportedOperation;
-        if (gate_up.mtl_buf == null or out.mtl_buf == null) return Error.UnsupportedOperation;
+        if (gate_up.mtlBuf() == null or out.mtlBuf() == null) return Error.UnsupportedOperation;
     }
     const params: kg_llm.GateUpParams = .{ .M = v.dims.M, .I = v.dims.I, .mode = @backingInt(kind), ._pad = 0 };
     const pso = try getGroupLlmTranscendentalPso(dev, cache, fused_gate_up_contract.kernels.get(v.route)[0]);
@@ -631,8 +631,9 @@ fn dispatchRopePagedKvMetal(
     try enc.launchThreadgroups(ticket, .{ v.dims.total_qk_heads, v.dims.M, 1 }, .{ 32, 1, 1 });
 }
 
-/// Fused QK-RMSNorm + RoPE + in-place Paged KV Cache append (`qkv [M, (HQ+2*HKV)*D]` -> `q_out [M, HQ, D]`, updates `k_cache`, `v_cache`).
-pub fn ropePagedKvAppend(
+/// Test-only fused QK-RMSNorm + RoPE + in-place Paged KV Cache append (`qkv [M, (HQ+2*HKV)*D]` -> `q_out [M, HQ, D]`, updates `k_cache`, `v_cache`).
+/// Fenced from the public API (`#409` step 1) until a single `kv.Ledger`-backed GPU pool supplies lease-derived slot mappings.
+pub fn ropePagedKvAppendForTest(
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
@@ -646,6 +647,7 @@ pub fn ropePagedKvAppend(
     v_cache: Tensor,
     cfg: RopeConfig,
 ) Error!void {
+    if (comptime !@import("builtin").is_test) @compileError("ropePagedKvAppendForTest is test-only; wait for single kv.Ledger-backed GPU pool");
     const r = try metalOnlyRoute(dev);
     const facts: op_contract.Facts(RopePagedKvArg) = .init(.{
         .qkv = qkv.facts(),
@@ -858,8 +860,9 @@ fn dispatchPagedGqaAttnMetal(
     try enc.launchThreadgroups(ticket, .{ v.dims.SQ, v.dims.HQ, v.dims.B }, .{ 32, 1, 1 });
 }
 
-/// Deterministic Paged GQA FlashAttention (`Q [B, SQ, HQ, D]`, paged `k_cache`/`v_cache` -> `O [B, SQ, HQ, D]`).
-pub fn pagedGqaAttention(
+/// Test-only deterministic Paged GQA FlashAttention (`Q [B, SQ, HQ, D]`, paged `k_cache`/`v_cache` -> `O [B, SQ, HQ, D]`).
+/// Fenced from the public API (`#409` step 1) until a single `kv.Ledger`-backed GPU pool supplies lease-derived block tables.
+pub fn pagedGqaAttentionForTest(
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
@@ -871,6 +874,7 @@ pub fn pagedGqaAttention(
     out: Tensor,
     cfg: PagedAttnConfig,
 ) Error!void {
+    if (comptime !@import("builtin").is_test) @compileError("pagedGqaAttentionForTest is test-only; wait for single kv.Ledger-backed GPU pool");
     const r = try metalOnlyRoute(dev);
     const facts: op_contract.Facts(PagedGqaAttnArg) = .init(.{
         .q = q.facts(),

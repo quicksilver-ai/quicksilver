@@ -333,7 +333,7 @@ test "op_contract E01 (A5): rmsNormResidual refuses strided weight and forbidden
         const x_off = makeBufTensor(0x10000, 128, &.{ 2, 8 }, .bfloat16);
         try qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x_off, residual, null, x_out, normed, 1e-5);
         try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
-        try std.testing.expectEqual(x_off.mtl_buf, CountingMock.bound_bufs[2]);
+        try std.testing.expectEqual(x_off.mtlBuf(), CountingMock.bound_bufs[2]);
         try std.testing.expectEqual(@as(usize, 128), CountingMock.bound_buf_offsets[2]);
     }
     {
@@ -915,20 +915,20 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         const pos_strided = makeStridedTensor(0x13000, 0, &.{2}, &.{2}, .int32);
         const qnw_strided = makeStridedTensor(0x11000, 0, &.{8}, &.{2}, .bfloat16);
         CountingMock.resetCounts();
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, qnw, knw, pos_strided, slots, q_out, kc, vc, cfg));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, qnw_strided, knw, pos, slots, q_out, kc, vc, cfg));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, kc, cfg));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, .{ .hq = 2, .hkv = 1, .head_dim = 8, .rope_dims = 8, .rope_theta = std.math.nan(f64) }));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, .{ .hq = 2, .hkv = 1, .head_dim = 8, .rope_dims = 8, .rope_theta = std.math.inf(f64) }));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, .{ .hq = 2, .hkv = 1, .head_dim = 8, .rope_dims = 8, .pos_scale = std.math.nan(f32) }));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, .{ .hq = 2, .hkv = 1, .head_dim = 8, .rope_dims = 8, .eps = std.math.inf(f32) }));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, .{ .hq = std.math.maxInt(u32), .hkv = 1, .head_dim = 8, .rope_dims = 8 }));
-        try std.testing.expectError(Error.InvalidDType, qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, null, null, makeBufTensor(0x13000, 0, &.{2}, .float32), slots, q_out, kc, vc, cfg));
-        try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.ropePagedKvAppend(cuda_dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, cfg));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppendForTest(dev, &cache, &enc, qkv, qnw, knw, pos_strided, slots, q_out, kc, vc, cfg));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppendForTest(dev, &cache, &enc, qkv, qnw_strided, knw, pos, slots, q_out, kc, vc, cfg));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppendForTest(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, kc, cfg));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppendForTest(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, .{ .hq = 2, .hkv = 1, .head_dim = 8, .rope_dims = 8, .rope_theta = std.math.nan(f64) }));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppendForTest(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, .{ .hq = 2, .hkv = 1, .head_dim = 8, .rope_dims = 8, .rope_theta = std.math.inf(f64) }));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppendForTest(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, .{ .hq = 2, .hkv = 1, .head_dim = 8, .rope_dims = 8, .pos_scale = std.math.nan(f32) }));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppendForTest(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, .{ .hq = 2, .hkv = 1, .head_dim = 8, .rope_dims = 8, .eps = std.math.inf(f32) }));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.ropePagedKvAppendForTest(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, .{ .hq = std.math.maxInt(u32), .hkv = 1, .head_dim = 8, .rope_dims = 8 }));
+        try std.testing.expectError(Error.InvalidDType, qs.ext.llm.ropePagedKvAppendForTest(dev, &cache, &enc, qkv, null, null, makeBufTensor(0x13000, 0, &.{2}, .float32), slots, q_out, kc, vc, cfg));
+        try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.ropePagedKvAppendForTest(cuda_dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, cfg));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
-        try qs.ext.llm.ropePagedKvAppend(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, cfg);
+        try qs.ext.llm.ropePagedKvAppendForTest(dev, &cache, &enc, qkv, qnw, knw, pos, slots, q_out, kc, vc, cfg);
         try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
         try std.testing.expectEqualStrings("qs_llm_rope_paged_kv_bf16", CountingMock.boundPipelines()[0]);
     }
@@ -947,19 +947,19 @@ test "op_contract T1R: ext/llm ops refuse invalid args, forbidden overlaps, and 
         const bt_strided = makeStridedTensor(0x23000, 0, &.{ 1, 2 }, &.{ 4, 2 }, .int32);
         const sl_strided = makeStridedTensor(0x24000, 0, &.{2}, &.{2}, .int32);
         CountingMock.resetCounts();
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttention(dev, &cache, &enc, q, kc, vc, bt, sl, q, cfg));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttention(dev, &cache, &enc, q, kc, vc, bt_strided, sl, out, cfg));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttention(dev, &cache, &enc, q, kc, vc, bt, sl_strided, out, cfg));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttention(dev, &cache, &enc, q, kc, vc, bt, sl, out, .{ .page_size = std.math.maxInt(u32), .scale = 0.25 }));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttention(dev, &cache, &enc, q, kc, vc, bt, sl, out, .{ .page_size = 4, .scale = std.math.nan(f32) }));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttention(dev, &cache, &enc, q, kc, vc, bt, sl, out, .{ .page_size = 4, .scale = 0.25, .softcap = std.math.inf(f32) }));
-        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttention(dev, &cache, &enc, q, kc, vc, bt, sl, out, .{ .page_size = 4, .scale = 0.25, .softcap = -1.0 }));
-        try std.testing.expectError(Error.InvalidDType, qs.ext.llm.pagedGqaAttention(dev, &cache, &enc, q, kc, vc, bt, makeBufTensor(0x24000, 0, &.{1}, .float32), out, cfg));
-        try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.pagedGqaAttention(cuda_dev, &cache, &enc, q, kc, vc, bt, sl, out, cfg));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttentionForTest(dev, &cache, &enc, q, kc, vc, bt, sl, q, cfg));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttentionForTest(dev, &cache, &enc, q, kc, vc, bt_strided, sl, out, cfg));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttentionForTest(dev, &cache, &enc, q, kc, vc, bt, sl_strided, out, cfg));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttentionForTest(dev, &cache, &enc, q, kc, vc, bt, sl, out, .{ .page_size = std.math.maxInt(u32), .scale = 0.25 }));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttentionForTest(dev, &cache, &enc, q, kc, vc, bt, sl, out, .{ .page_size = 4, .scale = std.math.nan(f32) }));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttentionForTest(dev, &cache, &enc, q, kc, vc, bt, sl, out, .{ .page_size = 4, .scale = 0.25, .softcap = std.math.inf(f32) }));
+        try std.testing.expectError(Error.InvalidShape, qs.ext.llm.pagedGqaAttentionForTest(dev, &cache, &enc, q, kc, vc, bt, sl, out, .{ .page_size = 4, .scale = 0.25, .softcap = -1.0 }));
+        try std.testing.expectError(Error.InvalidDType, qs.ext.llm.pagedGqaAttentionForTest(dev, &cache, &enc, q, kc, vc, bt, makeBufTensor(0x24000, 0, &.{1}, .float32), out, cfg));
+        try std.testing.expectError(Error.UnsupportedOperation, qs.ext.llm.pagedGqaAttentionForTest(cuda_dev, &cache, &enc, q, kc, vc, bt, sl, out, cfg));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
-        try qs.ext.llm.pagedGqaAttention(dev, &cache, &enc, q, kc, vc, bt, sl, out, cfg);
+        try qs.ext.llm.pagedGqaAttentionForTest(dev, &cache, &enc, q, kc, vc, bt, sl, out, cfg);
         try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
         try std.testing.expectEqualStrings("qs_llm_paged_gqa_attn_bf16", CountingMock.boundPipelines()[0]);
     }
@@ -1342,8 +1342,7 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
     try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
     try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
-    var bad_big_in = big_in;
-    bad_big_in.byte_offset = std.math.maxInt(u64) - 16;
+    const bad_big_in = try big_in.rebindBuffer(big_in.mtlBuf().?, null, std.math.maxInt(u64) - 16, big_in.owner);
     CountingMock.resetCounts();
     try std.testing.expectError(
         Error.InvalidShape,

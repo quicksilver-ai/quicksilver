@@ -587,8 +587,7 @@ test "gpu: #667 qs_ops_copy takeAxisVec16Bf16 negative wrap and int32/uint32 OOB
         .set = .{ .literal_u16 = unal_host },
     });
     var table_unal = table_unal_bak.tensor;
-    table_unal.byte_offset += 2;
-    if (table_unal.host_ptr) |p| table_unal.host_ptr = p + 2;
+    table_unal = try table_unal.advanceBytes(2);
     table_unal.ndim = 2;
     table_unal.shape = .{ d.V, d.D, 0, 0, 0, 0, 0, 0 };
     table_unal.strides = .{ d.D, 1, 0, 0, 0, 0, 0, 0 };

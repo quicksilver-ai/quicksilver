@@ -2,7 +2,7 @@
 //!
 //! Lifetime model:
 //! - Every GPU-bound resource (`ArrayBox`, `Arena`, `WrapCache` entry, `Buffer`, `NativeGraph`
-//!   resources, `Readback`, `KvPool` page) embeds a `Hold` with:
+//!   resources, `Readback`) embeds a `Hold` with:
 //!   - `refs`: atomic total reference count (CPU owners + open CB binds + in-flight GPU CBs).
 //!     When `refs` drops from 1 to 0, `drop_fn(hold)` frees or returns the resource under leaf
 //!     locks only (never `ActiveStream.mu`, never waiting on the GPU or a gate), then releases
@@ -332,7 +332,7 @@ pub const Hold = struct {
 /// Static wiring policy for a GPU-visible resource (`#1121` G2).
 pub const ResidencyPolicy = enum {
     allow,
-    /// Never wires into any backend residency set (e.g. `KvPool` buffers per `#1056` AC2).
+    /// Never wires into any backend residency set (e.g. KV-cache buffers per `#1056` AC2).
     never,
 };
 

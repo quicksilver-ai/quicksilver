@@ -245,6 +245,22 @@ if (cd "$bad_tc_proj" && "$qpk" runtime install latest --repo "$url" --commit "$
   exit 1
 fi
 test ! -e "$marker"
+
+# T9 (#1106 part 2): `runtime install v2` with `.quickpack/runtime` a directory is refused BEFORE build starts, and `current` stays v1.
+t9_proj="$work/t9_proj"
+mkdir -p "$t9_proj/.quickpack/runtime"
+cur_before=$(readlink "$QUICKPACK_HOME/current")
+rm -f "$marker"
+if (cd "$t9_proj" && "$qpk" runtime install v2 --repo "$url" --commit "$prior_sha" --allow-builds) >"$work/t9_inst.log" 2>&1; then
+  cat "$work/t9_inst.log" >&2
+  echo "ERROR: T9 runtime install succeeded despite directory at .quickpack/runtime!" >&2
+  exit 1
+fi
+test ! -e "$marker"
+test "$(readlink "$QUICKPACK_HOME/current")" = "$cur_before"
+grep -q "nothing switched" "$work/t9_inst.log"
+echo 'PASS T9 runtime install refuses directory at .quickpack/runtime before build'
+
 echo 'PASS #502 / py-runtime: Python binding and qpk run resolve runtime library identically'
 
 # R24: hf deps without immutable commit/sha256 pins fail closed before fetch/build.

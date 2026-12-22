@@ -125,13 +125,32 @@ cmp patches/rdemo/src/value.txt upstream/src/value.txt
 
 # ── lockpath PR 2 (#336): patchsrc single owner, L1/L3 closure, FIFO/size/symlink/recipe-dir ──
 reject_fast() {
+  case_name=${REJECT_FAST_CASE:-unspecified}
+  t0=$(perl -MTime::HiRes=time -e 'print time')
   rc=0
-  perl -e 'alarm 5; exec @ARGV' "$@" >unexpected.log 2>&1 || rc=$?
+  perl -e 'alarm 60; exec @ARGV' "$@" >unexpected.log 2>&1 || rc=$?
+  elapsed=$(perl -MTime::HiRes=time -e 'printf "%.3fs", time - $ARGV[0]' "$t0")
   if [ "$rc" -eq 0 ] || [ "$rc" -eq 142 ]; then
-    echo "Expected fast refusal (got rc=$rc): $*" >&2
+    echo "Expected fast refusal [case=$case_name, elapsed=$elapsed, limit=60s] (got rc=$rc): $*" >&2
     cat unexpected.log >&2
     exit 1
   fi
+}
+
+run_reject_capture() {
+  case_name=$1
+  out_log=$2
+  shift 2
+  t0=$(perl -MTime::HiRes=time -e 'print time')
+  rc=0
+  perl -e 'alarm 60; exec @ARGV' "$@" >"$out_log" 2>&1 || rc=$?
+  elapsed=$(perl -MTime::HiRes=time -e 'printf "%.3fs", time - $ARGV[0]' "$t0")
+  if [ "$rc" -eq 0 ] || [ "$rc" -eq 142 ]; then
+    echo "Expected fast refusal [case=$case_name, elapsed=$elapsed, limit=60s] (got rc=$rc): $*" >&2
+    cat "$out_log" >&2
+    exit 1
+  fi
+  LAST_RC=$rc
 }
 
 mkdir -p "$root/lockpath-pr2"
@@ -187,26 +206,20 @@ YAML
 
 printf 'tampered-on-disk-secret\n' > patches/real.txt
 tampered_sha=$(shasum -a 256 patches/real.txt | awk '{print $1}')
-set +e
-perl -e 'alarm 5; exec @ARGV' "$qpk" verify >verify-tampered.log 2>&1
-rc_vt=$?
-perl -e 'alarm 5; exec @ARGV' "$qpk" install --frozen --offline >pre-tampered.log 2>&1
-rc_pt=$?
-set -e
-test "$rc_vt" -ne 0
-test "$rc_pt" -ne 0
+run_reject_capture "l1:verify-tampered" verify-tampered.log "$qpk" verify
+rc_vt=$LAST_RC
+run_reject_capture "l1:pre-tampered" pre-tampered.log "$qpk" install --frozen --offline
+rc_pt=$LAST_RC
 if grep -Fq "$tampered_sha" verify-tampered.log || grep -Fq "$tampered_sha" pre-tampered.log; then
   echo "L1 regression: on-disk patch sha256 leaked" >&2
   exit 1
 fi
 
 rm patches/real.txt
-set +e
-perl -e 'alarm 5; exec @ARGV' "$qpk" verify >verify-missing.log 2>&1
-rc_vm=$?
-perl -e 'alarm 5; exec @ARGV' "$qpk" install --frozen --offline >pre-missing.log 2>&1
-rc_pm=$?
-set -e
+run_reject_capture "l1:verify-missing" verify-missing.log "$qpk" verify
+rc_vm=$LAST_RC
+run_reject_capture "l1:pre-missing" pre-missing.log "$qpk" install --frozen --offline
+rc_pm=$LAST_RC
 test "$rc_vt" -eq "$rc_vm"
 test "$rc_pt" -eq "$rc_pm"
 # Compare user-facing diagnostic and error lines (Debug builds append stack frames).

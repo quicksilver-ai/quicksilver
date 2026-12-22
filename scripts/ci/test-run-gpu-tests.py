@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import errno
+import importlib.util
 import os
 import pathlib
 import re
@@ -13,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 RUNNER = REPO_ROOT / "scripts" / "ci" / "run-gpu-tests.py"
@@ -72,6 +75,10 @@ while True:
         if action == "crash":
             os._exit(134)
         if action == "hang":
+            time.sleep(60)
+        if action == "close_stdout_and_hang":
+            sys.stdout.flush()
+            os.close(1)
             time.sleep(60)
         status, log_errs, leaks = action
         flags = (status & 0x3) | ((log_errs & ((1 << 30) - 1)) << 3) | ((leaks & ((1 << 31) - 1)) << 33)
@@ -455,28 +462,42 @@ class RunGpuTestsUnit(unittest.TestCase):
 
     def test_ci_wires_verify_readonly_inputs_gates(self) -> None:
         ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        # Scope check to the `build-and-test-macos` job body.
-        m_job = re.search(
-            r"(?ms)^  build-and-test-macos:\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n|\Z)",
-            ci_text,
-        )
-        self.assertIsNotNone(m_job, "build-and-test-macos job missing from ci.yml")
-        assert m_job is not None
-        job_body = m_job.group(1)
 
-        # 1. Headless unit tests + zigcheck with -Dverify-readonly-inputs=true.
+        def extract_job_body(job_id: str) -> str:
+            m = re.search(
+                rf"(?ms)^  {re.escape(job_id)}:\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n|\Z)",
+                ci_text,
+            )
+            self.assertIsNotNone(m, f"{job_id} job missing from ci.yml")
+            assert m is not None
+            return m.group(1)
+
+        # 0. Required `build-and-test-macos` aggregator must gate on both `macos-cpu` and `macos-gpu`.
+        agg_body = extract_job_body("build-and-test-macos")
+        m_needs = re.search(r"(?m)^\s+needs:\s*\[([^\]]+)\]", agg_body)
+        self.assertIsNotNone(m_needs, "build-and-test-macos must declare needs list")
+        assert m_needs is not None
+        agg_needs = {tok.strip() for tok in m_needs.group(1).split(",")}
+        self.assertTrue(
+            {"macos-cpu", "macos-gpu"}.issubset(agg_needs),
+            f"build-and-test-macos needs must include macos-cpu and macos-gpu, got {sorted(agg_needs)}",
+        )
+
+        # 1. Headless unit tests + zigcheck with -Dverify-readonly-inputs=true in `macos-cpu`.
+        cpu_body = extract_job_body("macos-cpu")
         self.assertRegex(
-            job_body,
+            cpu_body,
             r"zig build test zigcheck[^\n]*-Dprecompile-metal=false[^\n]*-Dverify-readonly-inputs=true",
-            "ci.yml build-and-test-macos must run zig build test zigcheck -Dprecompile-metal=false -Dverify-readonly-inputs=true",
+            "ci.yml macos-cpu must run zig build test zigcheck -Dprecompile-metal=false -Dverify-readonly-inputs=true",
         )
 
-        # 2. GPU read-only input verification build + run-gpu-tests.py enforcement.
-        joined = re.sub(r"\\\n\s*", " ", job_body)
+        # 2. GPU read-only input verification build + run-gpu-tests.py enforcement in `macos-gpu`.
+        gpu_body = extract_job_body("macos-gpu")
+        joined = re.sub(r"\\\n\s*", " ", gpu_body)
         self.assertRegex(
             joined,
             r"zig build gpu-test-build[^\n]*-Doptimize=ReleaseFast[^\n]*-Dprecompile-metal=true[^\n]*-Dverify-readonly-inputs=true",
-            "ci.yml build-and-test-macos must build gpu-test-build with ReleaseFast, -Dprecompile-metal=true, -Dverify-readonly-inputs=true",
+            "ci.yml macos-gpu must build gpu-test-build with ReleaseFast, -Dprecompile-metal=true, -Dverify-readonly-inputs=true",
         )
         verify_runner_lines = [
             line.strip()
@@ -516,6 +537,90 @@ class RunGpuTestsUnit(unittest.TestCase):
             src_path = REPO_ROOT / "src" / ("/".join(parts) + ".zig")
             self.assertTrue(src_path.is_file(), f"required test names no file: {entry}")
             self.assertIn(f'test "{test_name}"', src_path.read_text(encoding="utf-8"), f"stale required test: {entry}")
+
+    def _load_runner_module(self):
+        spec = importlib.util.spec_from_file_location("run_gpu_tests_under_test", RUNNER)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_killpg_eperm_on_crash_still_reports_crashing_test(self) -> None:
+        # Regression test for #1245: if the binary crashes and _kill_proc_group sees poll()==None
+        # while macOS killpg raises PermissionError (EPERM on an unreaped/dying process group),
+        # run_suite must still reap the process and return the summary naming the crashed test.
+        mod = self._load_runner_module()
+        mock_bin = write_mock_binary(
+            self.td,
+            "mock-crash-eperm",
+            ["t_ok", "t_boom", "t_never"],
+            [(0, 0, 0), "crash", (0, 0, 0)],
+        )
+        log_out = self.td / "crash.log"
+        orig_poll = subprocess.Popen.poll
+        killpg_calls: list[tuple[int, int]] = []
+
+        def fake_poll(proc_self):
+            if not killpg_calls:
+                return None
+            return orig_poll(proc_self)
+
+        def fake_killpg(pgid: int, sig: int) -> None:
+            killpg_calls.append((pgid, sig))
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+
+        with mock.patch.object(subprocess.Popen, "poll", autospec=True, side_effect=fake_poll), \
+             mock.patch.object(mod.os, "killpg", side_effect=fake_killpg):
+            rc, summary = mod.run_suite(
+                binary=mock_bin,
+                allowlist=set(),
+                expected_zig_version="0.17.1",
+                timeout_secs=10.0,
+                probe_mode=False,
+                log_out=log_out,
+            )
+
+        self.assertEqual(rc, 1)
+        self.assertGreaterEqual(len(killpg_calls), 1, "expected _kill_proc_group to invoke os.killpg")
+        self.assertIn("FAIL: t_boom [crashed/exited early", summary)
+        self.assertTrue(log_out.is_file())
+
+    def test_killpg_eperm_on_live_child_falls_back_to_terminate_and_reports(self) -> None:
+        # When stdout hits EOF while the child is still alive and killpg raises PermissionError,
+        # _kill_proc_group must fall back to proc.terminate()/kill(), reap it, and still report.
+        mod = self._load_runner_module()
+        mock_bin = write_mock_binary(
+            self.td,
+            "mock-eof-live",
+            ["t_ok", "t_eof_live"],
+            [(0, 0, 0), "close_stdout_and_hang"],
+        )
+        spawned: list[subprocess.Popen] = []
+        orig_popen = subprocess.Popen
+
+        def capture_popen(*args, **kwargs):
+            p = orig_popen(*args, **kwargs)
+            spawned.append(p)
+            return p
+
+        def fake_killpg(pgid: int, sig: int) -> None:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+
+        with mock.patch.object(mod.subprocess, "Popen", side_effect=capture_popen), \
+             mock.patch.object(mod.os, "killpg", side_effect=fake_killpg):
+            rc, summary = mod.run_suite(
+                binary=mock_bin,
+                allowlist=set(),
+                expected_zig_version="0.17.1",
+                timeout_secs=10.0,
+                probe_mode=False,
+                log_out=None,
+            )
+
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL: t_eof_live [crashed/exited early", summary)
+        self.assertEqual(len(spawned), 1)
+        self.assertIsNotNone(spawned[0].poll(), "live child must be terminated and reaped")
 
 
 if __name__ == "__main__":

@@ -129,68 +129,77 @@ pub const Spec = struct {
     c_flags: []const [*:0]const u8,
 };
 
+const METAL_PRECISE_MATH_FLAG = "-fmetal-math-mode=safe";
+const METAL_PRECISE_FP32_FLAG = "-fmetal-math-fp32-functions=precise";
 const METAL_PRECISE_MACROS = [_][]const u8{"-DQS_REQUIRE_PRECISE=1"};
+
+const METAL_MLX_SAFE_MATH_FLAG = "-fmetal-math-mode=safe";
+const METAL_MLX_SAFE_FP32_FLAG = "-fmetal-math-fp32-functions=fast";
 const METAL_MLX_SAFE_MACROS = [_][]const u8{ "-DQS_REQUIRE_PRECISE=1", "-DQS_FP_CONTRACT_ON=1" };
+
+const METAL_FAST_MATH_FLAG = "-fmetal-math-mode=fast";
+const METAL_FAST_FP32_FLAG = "-fmetal-math-fp32-functions=fast";
 const METAL_FAST_MACROS = [_][]const u8{"-DQS_FAST_MATH=1"};
 
-const METAL_CLI_PRECISE_FLAGS = [_][]const u8{
-    "-fmetal-math-mode=safe",
-    "-fmetal-math-fp32-functions=precise",
-    "-DQS_REQUIRE_PRECISE=1",
-};
-const METAL_CLI_MLX_SAFE_FLAGS = [_][]const u8{
-    "-fmetal-math-mode=safe",
-    "-fmetal-math-fp32-functions=fast",
-    "-DQS_REQUIRE_PRECISE=1",
-    "-DQS_FP_CONTRACT_ON=1",
-};
-const METAL_CLI_FAST_FLAGS = [_][]const u8{
-    "-fmetal-math-mode=fast",
-    "-fmetal-math-fp32-functions=fast",
-    "-DQS_FAST_MATH=1",
-};
+fn buildMetalCliFlags(
+    comptime math_flag: []const u8,
+    comptime fp32_flag: []const u8,
+    comptime macros: []const []const u8,
+) [2 + macros.len][]const u8 {
+    var out: [2 + macros.len][]const u8 = undefined;
+    out[0] = math_flag;
+    out[1] = fp32_flag;
+    for (macros, 0..) |m, i| out[2 + i] = m;
+    return out;
+}
 
-const NVRTC_PRECISE_C_FLAGS = [_][*:0]const u8{
+fn cFlagsFromZ(comptime flags: []const [:0]const u8) [flags.len][*:0]const u8 {
+    var out: [flags.len][*:0]const u8 = undefined;
+    for (flags, 0..) |f, i| out[i] = f.ptr;
+    return out;
+}
+
+fn cliFlagsFromZ(comptime flags: []const [:0]const u8) [flags.len][]const u8 {
+    var out: [flags.len][]const u8 = undefined;
+    for (flags, 0..) |f, i| out[i] = f;
+    return out;
+}
+
+const METAL_CLI_PRECISE_FLAGS = buildMetalCliFlags(METAL_PRECISE_MATH_FLAG, METAL_PRECISE_FP32_FLAG, &METAL_PRECISE_MACROS);
+const METAL_CLI_MLX_SAFE_FLAGS = buildMetalCliFlags(METAL_MLX_SAFE_MATH_FLAG, METAL_MLX_SAFE_FP32_FLAG, &METAL_MLX_SAFE_MACROS);
+const METAL_CLI_FAST_FLAGS = buildMetalCliFlags(METAL_FAST_MATH_FLAG, METAL_FAST_FP32_FLAG, &METAL_FAST_MACROS);
+
+const NVRTC_PRECISE_FLAGS = [_][:0]const u8{
     "--fmad=false",
     "--prec-div=true",
     "--prec-sqrt=true",
     "--ftz=false",
     "-DQS_REQUIRE_PRECISE=1",
 };
-const NVRTC_PRECISE_CLI_FLAGS = [_][]const u8{
-    "--fmad=false",
-    "--prec-div=true",
-    "--prec-sqrt=true",
-    "--ftz=false",
-    "-DQS_REQUIRE_PRECISE=1",
-};
-const NVRTC_FAST_C_FLAGS = [_][*:0]const u8{
-    "--use_fast_math",
-    "-DQS_FAST_MATH=1",
-};
-const NVRTC_FAST_CLI_FLAGS = [_][]const u8{
-    "--use_fast_math",
-    "-DQS_FAST_MATH=1",
-};
+const NVRTC_PRECISE_C_FLAGS = cFlagsFromZ(&NVRTC_PRECISE_FLAGS);
+const NVRTC_PRECISE_CLI_FLAGS = cliFlagsFromZ(&NVRTC_PRECISE_FLAGS);
 
-const ZIG_NVPTX_PRECISE_CLI_FLAGS = [_][]const u8{
+const NVRTC_FAST_FLAGS = [_][:0]const u8{
+    "--use_fast_math",
+    "-DQS_FAST_MATH=1",
+};
+const NVRTC_FAST_C_FLAGS = cFlagsFromZ(&NVRTC_FAST_FLAGS);
+const NVRTC_FAST_CLI_FLAGS = cliFlagsFromZ(&NVRTC_FAST_FLAGS);
+
+const ZIG_NVPTX_PRECISE_FLAGS = [_][:0]const u8{
     "-fno-fast-math",
     "-ffp-contract=off",
     "-fdenormal-fp-math=ieee",
     "-DQS_REQUIRE_PRECISE=1",
 };
-const ZIG_NVPTX_PRECISE_C_FLAGS = [_][*:0]const u8{
-    "-fno-fast-math",
-    "-ffp-contract=off",
-    "-fdenormal-fp-math=ieee",
-    "-DQS_REQUIRE_PRECISE=1",
-};
-const ZIG_NVPTX_FAST_CLI_FLAGS = [_][]const u8{
+const ZIG_NVPTX_PRECISE_C_FLAGS = cFlagsFromZ(&ZIG_NVPTX_PRECISE_FLAGS);
+const ZIG_NVPTX_PRECISE_CLI_FLAGS = cliFlagsFromZ(&ZIG_NVPTX_PRECISE_FLAGS);
+
+const ZIG_NVPTX_FAST_FLAGS = [_][:0]const u8{
     "-DQS_FAST_MATH=1",
 };
-const ZIG_NVPTX_FAST_C_FLAGS = [_][*:0]const u8{
-    "-DQS_FAST_MATH=1",
-};
+const ZIG_NVPTX_FAST_C_FLAGS = cFlagsFromZ(&ZIG_NVPTX_FAST_FLAGS);
+const ZIG_NVPTX_FAST_CLI_FLAGS = cliFlagsFromZ(&ZIG_NVPTX_FAST_FLAGS);
 
 /// Returns the single authoritative compile specification for `(mode, target)`.
 /// `.mlx_safe` is Metal-only and fails closed with `error.UnsupportedOperation` on non-Metal targets.
@@ -203,8 +212,8 @@ pub fn spec(mode: MathMode, target: Target) SpecError!Spec {
                 .metal_api_math_mode = .safe,
                 .metal_fp_functions = .precise,
                 .macro_mask = MACRO_REQUIRE_PRECISE,
-                .metal_math_mode_flag = "-fmetal-math-mode=safe",
-                .metal_fp32_functions_flag = "-fmetal-math-fp32-functions=precise",
+                .metal_math_mode_flag = METAL_PRECISE_MATH_FLAG,
+                .metal_fp32_functions_flag = METAL_PRECISE_FP32_FLAG,
                 .legacy_math_mode_flag = "-fmath-mode=safe",
                 .fallback_fast_math_flag = "-fno-fast-math",
                 .macros = &METAL_PRECISE_MACROS,
@@ -217,8 +226,8 @@ pub fn spec(mode: MathMode, target: Target) SpecError!Spec {
                 .metal_api_math_mode = .safe,
                 .metal_fp_functions = .fast,
                 .macro_mask = MACRO_REQUIRE_PRECISE | MACRO_FP_CONTRACT_ON,
-                .metal_math_mode_flag = "-fmetal-math-mode=safe",
-                .metal_fp32_functions_flag = "-fmetal-math-fp32-functions=fast",
+                .metal_math_mode_flag = METAL_MLX_SAFE_MATH_FLAG,
+                .metal_fp32_functions_flag = METAL_MLX_SAFE_FP32_FLAG,
                 .legacy_math_mode_flag = "-fmath-mode=safe",
                 .fallback_fast_math_flag = "-fno-fast-math",
                 .macros = &METAL_MLX_SAFE_MACROS,
@@ -231,8 +240,8 @@ pub fn spec(mode: MathMode, target: Target) SpecError!Spec {
                 .metal_api_math_mode = .fast,
                 .metal_fp_functions = .fast,
                 .macro_mask = MACRO_FAST_MATH,
-                .metal_math_mode_flag = "-fmetal-math-mode=fast",
-                .metal_fp32_functions_flag = "-fmetal-math-fp32-functions=fast",
+                .metal_math_mode_flag = METAL_FAST_MATH_FLAG,
+                .metal_fp32_functions_flag = METAL_FAST_FP32_FLAG,
                 .legacy_math_mode_flag = "-fmath-mode=fast",
                 .fallback_fast_math_flag = "-ffast-math",
                 .macros = &METAL_FAST_MACROS,
@@ -391,6 +400,7 @@ test "math_mode T1: MetalStd.langVer returns exact non-zero MTLLanguageVersion c
 }
 
 test "math_mode T1: spec covers every (mode, target) pair and fails closed on non-Metal mlx_safe" {
+    // Metal specs: assert every field AND exact single-owner parity between flag fields + macros and cli_flags.
     const m_prec = try spec(.precise, .metal_api);
     try std.testing.expectEqual(MetalApiMathMode.safe, m_prec.metal_api_math_mode.?);
     try std.testing.expectEqual(MetalFpFunctions.precise, m_prec.metal_fp_functions.?);
@@ -398,6 +408,8 @@ test "math_mode T1: spec covers every (mode, target) pair and fails closed on no
     try std.testing.expectEqualStrings("-fmetal-math-mode=safe", m_prec.metal_math_mode_flag);
     try std.testing.expectEqualStrings("-fmetal-math-fp32-functions=precise", m_prec.metal_fp32_functions_flag);
     try std.testing.expectEqual(@as(usize, 3), m_prec.cli_flags.len);
+    try std.testing.expectEqualStrings("-fmetal-math-mode=safe", m_prec.cli_flags[0]);
+    try std.testing.expectEqualStrings("-fmetal-math-fp32-functions=precise", m_prec.cli_flags[1]);
     try std.testing.expectEqualStrings("-DQS_REQUIRE_PRECISE=1", m_prec.cli_flags[2]);
 
     const m_mlx = try spec(.mlx_safe, .metal_cli);
@@ -407,6 +419,9 @@ test "math_mode T1: spec covers every (mode, target) pair and fails closed on no
     try std.testing.expectEqualStrings("-fmetal-math-mode=safe", m_mlx.metal_math_mode_flag);
     try std.testing.expectEqualStrings("-fmetal-math-fp32-functions=fast", m_mlx.metal_fp32_functions_flag);
     try std.testing.expectEqual(@as(usize, 4), m_mlx.cli_flags.len);
+    try std.testing.expectEqualStrings("-fmetal-math-mode=safe", m_mlx.cli_flags[0]);
+    try std.testing.expectEqualStrings("-fmetal-math-fp32-functions=fast", m_mlx.cli_flags[1]);
+    try std.testing.expectEqualStrings("-DQS_REQUIRE_PRECISE=1", m_mlx.cli_flags[2]);
     try std.testing.expectEqualStrings("-DQS_FP_CONTRACT_ON=1", m_mlx.cli_flags[3]);
 
     const m_fast = try spec(.fast, .metal_api);
@@ -415,28 +430,67 @@ test "math_mode T1: spec covers every (mode, target) pair and fails closed on no
     try std.testing.expectEqual(MACRO_FAST_MATH, m_fast.macro_mask);
     try std.testing.expectEqualStrings("-fmetal-math-mode=fast", m_fast.metal_math_mode_flag);
     try std.testing.expectEqualStrings("-fmetal-math-fp32-functions=fast", m_fast.metal_fp32_functions_flag);
+    try std.testing.expectEqual(@as(usize, 3), m_fast.cli_flags.len);
+    try std.testing.expectEqualStrings("-fmetal-math-mode=fast", m_fast.cli_flags[0]);
+    try std.testing.expectEqualStrings("-fmetal-math-fp32-functions=fast", m_fast.cli_flags[1]);
+    try std.testing.expectEqualStrings("-DQS_FAST_MATH=1", m_fast.cli_flags[2]);
 
+    for ([_]MathMode{ .precise, .mlx_safe, .fast }) |mode| {
+        const s = try spec(mode, .metal_cli);
+        try std.testing.expectEqual(2 + s.macros.len, s.cli_flags.len);
+        try std.testing.expectEqualStrings(s.metal_math_mode_flag, s.cli_flags[0]);
+        try std.testing.expectEqualStrings(s.metal_fp32_functions_flag, s.cli_flags[1]);
+        for (s.macros, 0..) |m, i| {
+            try std.testing.expectEqualStrings(m, s.cli_flags[2 + i]);
+        }
+    }
+
+    // NVRTC specs: assert every element and c_flags <-> cli_flags equality.
     const nv_prec = try spec(.precise, .nvrtc);
     try std.testing.expectEqual(@as(usize, 5), nv_prec.c_flags.len);
-    try std.testing.expectEqualStrings("--fmad=false", std.mem.span(nv_prec.c_flags[0]));
-    try std.testing.expectEqualStrings("-DQS_REQUIRE_PRECISE=1", std.mem.span(nv_prec.c_flags[4]));
+    try std.testing.expectEqual(@as(usize, 5), nv_prec.cli_flags.len);
+    const want_nv_prec = [_][]const u8{
+        "--fmad=false",
+        "--prec-div=true",
+        "--prec-sqrt=true",
+        "--ftz=false",
+        "-DQS_REQUIRE_PRECISE=1",
+    };
+    for (want_nv_prec, 0..) |w, i| {
+        try std.testing.expectEqualStrings(w, std.mem.span(nv_prec.c_flags[i]));
+        try std.testing.expectEqualStrings(w, nv_prec.cli_flags[i]);
+    }
 
     const nv_fast = try spec(.fast, .nvrtc);
     try std.testing.expectEqual(@as(usize, 2), nv_fast.c_flags.len);
-    try std.testing.expectEqualStrings("--use_fast_math", std.mem.span(nv_fast.c_flags[0]));
-    try std.testing.expectEqualStrings("-DQS_FAST_MATH=1", std.mem.span(nv_fast.c_flags[1]));
+    try std.testing.expectEqual(@as(usize, 2), nv_fast.cli_flags.len);
+    const want_nv_fast = [_][]const u8{ "--use_fast_math", "-DQS_FAST_MATH=1" };
+    for (want_nv_fast, 0..) |w, i| {
+        try std.testing.expectEqualStrings(w, std.mem.span(nv_fast.c_flags[i]));
+        try std.testing.expectEqualStrings(w, nv_fast.cli_flags[i]);
+    }
     try std.testing.expectError(SpecError.UnsupportedOperation, spec(.mlx_safe, .nvrtc));
 
+    // zig_nvptx specs: assert every element and c_flags <-> cli_flags equality.
     const znv_prec = try spec(.precise, .zig_nvptx);
     try std.testing.expectEqual(@as(usize, 4), znv_prec.cli_flags.len);
-    try std.testing.expectEqualStrings("-fno-fast-math", znv_prec.cli_flags[0]);
-    try std.testing.expectEqualStrings("-ffp-contract=off", znv_prec.cli_flags[1]);
-    try std.testing.expectEqualStrings("-fdenormal-fp-math=ieee", znv_prec.cli_flags[2]);
-    try std.testing.expectEqualStrings("-DQS_REQUIRE_PRECISE=1", znv_prec.cli_flags[3]);
+    try std.testing.expectEqual(@as(usize, 4), znv_prec.c_flags.len);
+    const want_znv_prec = [_][]const u8{
+        "-fno-fast-math",
+        "-ffp-contract=off",
+        "-fdenormal-fp-math=ieee",
+        "-DQS_REQUIRE_PRECISE=1",
+    };
+    for (want_znv_prec, 0..) |w, i| {
+        try std.testing.expectEqualStrings(w, znv_prec.cli_flags[i]);
+        try std.testing.expectEqualStrings(w, std.mem.span(znv_prec.c_flags[i]));
+    }
 
     const znv_fast = try spec(.fast, .zig_nvptx);
     try std.testing.expectEqual(@as(usize, 1), znv_fast.cli_flags.len);
+    try std.testing.expectEqual(@as(usize, 1), znv_fast.c_flags.len);
     try std.testing.expectEqualStrings("-DQS_FAST_MATH=1", znv_fast.cli_flags[0]);
+    try std.testing.expectEqualStrings("-DQS_FAST_MATH=1", std.mem.span(znv_fast.c_flags[0]));
     try std.testing.expectError(SpecError.UnsupportedOperation, spec(.mlx_safe, .zig_nvptx));
 }
 

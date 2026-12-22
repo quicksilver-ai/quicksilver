@@ -457,9 +457,9 @@ inline fn pooledMinBytes(nbytes: usize) usize {
     return @max(nbytes, root.types.MIN_METAL_BUFFER_LEN);
 }
 inline fn boxToWaveRef(b: *const ArrayBox, is_write: bool) root.wave_engine.BufferRef {
-    const is_inline = (b.tensor.mtl_buf == null and (b.tensor.inline_ptr != null or b.tensor.elemCount() == 0));
+    const is_inline = (b.tensor.mtlBuf() == null and (b.tensor.inlinePtr() != null or b.tensor.elemCount() == 0));
     const is_managed = (b.rootBoxConst().storage == .managed_payload);
-    return root.wave_engine.BufferRef.fromPtr(b.tensor.mtl_buf, is_inline, is_managed, is_write);
+    return root.wave_engine.BufferRef.fromPtr(b.tensor.mtlBuf(), is_inline, is_managed, is_write);
 }
 
 /// Explicit input write-access tag for `wavePrepareOp` and `recordCapturedExternalBoxes`:
@@ -2303,8 +2303,8 @@ fn ensureHostReadable(box: *ArrayBox) ext.Error!void {
     const rb = box.rootBox();
     if (tls_session) |sess| {
         if (sess.record_only) {
-            const in_cap_arena = if (sess.arena) |ar| (rb.tensor.mtl_buf == ar.buf.raw) else false;
-            if (in_cap_arena or rb.tensor.patch_id != null or rb.hasAnyWriteEpoch()) {
+            const in_cap_arena = if (sess.arena) |ar| (rb.tensor.mtlBuf() == ar.buf.raw) else false;
+            if (in_cap_arena or rb.tensor.patchId() != null or rb.hasAnyWriteEpoch()) {
                 sess.non_recordable = true;
             }
             return;
@@ -2397,7 +2397,7 @@ fn allocBoxWithPolicy(dims: []const i32, dt: ext.DType, gpu_only: bool) ext.Erro
             const t = try ar.allocTensor(dims, dt);
             if (sess.capture_allocs) |al_list| {
                 al_list.append(sess.capture_allocator, .{
-                    .old_off = t.byte_offset,
+                    .old_off = t.byteOffset(),
                     .size = pooledMinBytes(t.nbytes()),
                 }) catch return ext.Error.OutOfMemory;
             }
@@ -2424,7 +2424,7 @@ fn recordCapturedExternalBoxes(
 ) void {
     const ret_list = sess.capture_retained orelse return;
     for (boxes, 0..) |b, idx| {
-        if (b.tensor.patch_id != null) continue;
+        if (b.tensor.patchId() != null) continue;
         const rb = b.rootBox();
         rb.ensureGpuResident();
         switch (rb.storage) {
@@ -2670,7 +2670,7 @@ fn validateCustomWriteInputs(
     const strict_cow = root.types.resolveStrictCowForCustomWrites(strict_cow_env_default);
     for (inputs, 0..) |ib, idx| {
         if (!root.op_contract.isWriteInputSlot(write_in_mask, idx)) continue;
-        if (ib.tensor.mtl_buf == null and ib.tensor.inline_ptr != null) {
+        if (ib.tensor.mtlBuf() == null and ib.tensor.inlinePtr() != null) {
             return ext.Error.UnsupportedOperation;
         }
         const rb = ib.rootBox();
@@ -2720,14 +2720,14 @@ fn buildVerifyBindingsForCustomOp(
 ) usize {
     var n: usize = 0;
     for (inputs, 0..) |ib, idx| {
-        const mb = ib.tensor.mtl_buf orelse continue;
+        const mb = ib.tensor.mtlBuf() orelse continue;
         if (n >= out.len) break;
         const is_w = root.op_contract.isWriteInputSlot(reflected_write_inputs, idx);
         const nm: []const u8 = if (idx < input_names.len) input_names[idx] else "";
         out[n] = .{
             .mtl_buf = mb,
-            .span_start = ib.tensor.byte_offset,
-            .span_end = ib.tensor.byte_offset +| ib.tensor.nbytes(),
+            .span_start = ib.tensor.byteOffset(),
+            .span_end = ib.tensor.byteOffset() +| ib.tensor.nbytes(),
             .is_write = is_w,
             .slot = @intCast(idx),
             .name = nm,
@@ -2735,12 +2735,12 @@ fn buildVerifyBindingsForCustomOp(
         n += 1;
     }
     for (outputs, 0..) |ob, oi| {
-        const mb = ob.tensor.mtl_buf orelse continue;
+        const mb = ob.tensor.mtlBuf() orelse continue;
         if (n >= out.len) break;
         out[n] = .{
             .mtl_buf = mb,
-            .span_start = ob.tensor.byte_offset,
-            .span_end = ob.tensor.byte_offset +| ob.tensor.nbytes(),
+            .span_start = ob.tensor.byteOffset(),
+            .span_end = ob.tensor.byteOffset() +| ob.tensor.nbytes(),
             .is_write = true,
             .slot = @intCast(inputs.len + oi),
             .name = "",
@@ -2780,7 +2780,7 @@ fn encodeCustomOp(
                 if (sess.capture_in_specs) |in_specs| {
                     for (inputs, 0..) |ib, idx| {
                         if (!input_access.isWritten(idx)) continue;
-                        if (ib.tensor.patch_id) |pid| {
+                        if (ib.tensor.patchId()) |pid| {
                             if (pid < in_specs.items.len) {
                                 in_specs.items[pid].explicit_custom_write = true;
                             }
@@ -3223,9 +3223,7 @@ pub const NativeGraph = struct {
             return ext.Error.OutOfMemory;
         };
 
-        var t = src.tensor;
-        t.patch_id = pid;
-        t.patch_rel_offset = 0;
+        const t = try src.tensor.withPatch(pid);
 
         const proxy = std.heap.c_allocator.create(ArrayBox) catch {
             _ = cs.in_tensors.pop();
@@ -3323,7 +3321,7 @@ pub const NativeGraph = struct {
             // Clear capture-arena owner so `out_specs` never retains a dangling pointer after `cap_arena.deinit()`.
             spec_t.owner = null;
             self.out_specs.appendAssumeCapacity(spec_t);
-            self.out_patch_ids.appendAssumeCapacity(ob.tensor.patch_id);
+            self.out_patch_ids.appendAssumeCapacity(ob.tensor.patchId());
         }
 
         var sched = try self.graph.scheduleConcurrentGraphWithPatches(
@@ -3351,18 +3349,18 @@ pub const NativeGraph = struct {
 
         for (self.out_specs.items, 0..) |*os, oi| {
             if (self.out_patch_ids.items[oi] != null) continue;
-            if (os.mtl_buf != cap_raw) continue;
+            if (os.mtlBuf() != cap_raw) continue;
             if (!os.isRowContiguous() or os.elemCount() == 0) continue;
-            const ai = ext.replay.findArenaAlloc(cs.allocs.items, os.byte_offset) orelse continue;
+            const ai = ext.replay.findArenaAlloc(cs.allocs.items, os.byteOffset()) orelse continue;
             const al = cs.allocs.items[ai];
-            if (os.byte_offset != al.old_off) continue;
+            if (os.byteOffset() != al.old_off) continue;
             if (pooledMinBytes(os.nbytes()) != al.size) continue;
 
             var shared_out = false;
             for (self.out_specs.items, 0..) |other_os, oj| {
                 if (oj == oi) continue;
-                if (other_os.mtl_buf == cap_raw) {
-                    if (ext.replay.findArenaAlloc(cs.allocs.items, other_os.byte_offset)) |other_ai| {
+                if (other_os.mtlBuf() == cap_raw) {
+                    if (ext.replay.findArenaAlloc(cs.allocs.items, other_os.byteOffset())) |other_ai| {
                         if (other_ai == ai) {
                             shared_out = true;
                             break;
@@ -3399,9 +3397,7 @@ pub const NativeGraph = struct {
                     }
                 }
             }
-            os.mtl_buf = null;
-            os.host_ptr = null;
-            os.byte_offset = 0;
+            os.* = os.clearBacking();
         }
 
         var dummy_sentinel: u8 = 0;
@@ -3455,9 +3451,8 @@ pub const NativeGraph = struct {
                 }
             }
             for (self.out_specs.items) |*os| {
-                if (os.mtl_buf == dummy_raw) {
-                    os.mtl_buf = real_raw;
-                    os.host_ptr = if (real_ptr) |p| p + os.byte_offset else null;
+                if (os.mtlBuf() == dummy_raw) {
+                    os.* = try os.rebindBuffer(real_raw, real_ptr, os.byteOffset(), os.owner);
                 }
             }
             gr.exec_arena = exec_ar;
@@ -3466,7 +3461,7 @@ pub const NativeGraph = struct {
         }
         // Any non-null copy-out / constant output spec points into `GraphResources`-owned buffers.
         for (self.out_specs.items) |*os| {
-            if (os.mtl_buf != null) {
+            if (os.mtlBuf() != null) {
                 os.owner = &gr.hold;
             }
         }
@@ -3504,7 +3499,7 @@ pub const NativeGraph = struct {
         for (cs.retained.items) |rb| {
             var is_w = false;
             const is_managed = (rb.rootBox().storage == .managed_payload);
-            if (rb.tensor.mtl_buf) |mb| {
+            if (rb.tensor.mtlBuf()) |mb| {
                 for (self.ext_write_bufs.items) |eb| {
                     if (eb == mb) {
                         is_w = true;
@@ -3688,12 +3683,12 @@ pub const NativeGraph = struct {
                 } else {
                     ib.markUsed(ep);
                 }
-                if (ib.tensor.owner) |oh| try enc.addHoldForBuf(oh, ib.tensor.mtl_buf);
+                if (ib.tensor.owner) |oh| try enc.addHoldForBuf(oh, ib.tensor.mtlBuf());
             }
             for (fresh_outs) |opt_fb| {
                 if (opt_fb) |fb| {
                     fb.markWritten(ep);
-                    if (fb.tensor.owner) |oh| try enc.addHoldForBuf(oh, fb.tensor.mtl_buf);
+                    if (fb.tensor.owner) |oh| try enc.addHoldForBuf(oh, fb.tensor.mtlBuf());
                     if (root.flush_policy.isHeavyOp(fb.tensor.elemCount())) {
                         rt.streams[0].cb_has_heavy_op = true;
                     }
@@ -3795,13 +3790,7 @@ pub const NativeGraph = struct {
         for (self.out_specs.items, 0..) |os, i| {
             if (self.out_patch_ids.items[i]) |pid| {
                 const in_box = in_boxes[pid];
-                var t = os;
-                t.mtl_buf = in_box.tensor.mtl_buf;
-                t.byte_offset = in_box.tensor.byte_offset + os.patch_rel_offset;
-                t.host_ptr = if (in_box.tensor.host_ptr) |hp| hp + os.patch_rel_offset else null;
-                t.inline_ptr = in_box.tensor.inline_ptr;
-                t.patch_id = null;
-                t.patch_rel_offset = 0;
+                const t = try os.resolvePatchView(in_box.tensor);
                 const view = try makeViewBox(in_box, t);
                 if (self.input_is_write.items[pid]) {
                     view.markWritten(ep);
@@ -3913,11 +3902,11 @@ pub const NativeGraph = struct {
                 try enc.addGraphHold(&gr.hold);
             }
             for (in_boxes) |ib| {
-                if (ib.tensor.owner) |oh| try enc.addHoldForBuf(oh, ib.tensor.mtl_buf);
+                if (ib.tensor.owner) |oh| try enc.addHoldForBuf(oh, ib.tensor.mtlBuf());
             }
             for (fresh_outs) |opt_fb| {
                 if (opt_fb) |fb| {
-                    if (fb.tensor.owner) |oh| try enc.addHoldForBuf(oh, fb.tensor.mtl_buf);
+                    if (fb.tensor.owner) |oh| try enc.addHoldForBuf(oh, fb.tensor.mtlBuf());
                 }
             }
             const barrier_mode: ext.ReplayGraph.BarrierMode = if (use_concurrent)
@@ -3978,13 +3967,7 @@ pub const NativeGraph = struct {
         for (self.out_specs.items, 0..) |os, i| {
             if (self.out_patch_ids.items[i]) |pid| {
                 const in_box = in_boxes[pid];
-                var t = os;
-                t.mtl_buf = in_box.tensor.mtl_buf;
-                t.byte_offset = in_box.tensor.byte_offset + os.patch_rel_offset;
-                t.host_ptr = if (in_box.tensor.host_ptr) |hp| hp + os.patch_rel_offset else null;
-                t.inline_ptr = in_box.tensor.inline_ptr;
-                t.patch_id = null;
-                t.patch_rel_offset = 0;
+                const t = try os.resolvePatchView(in_box.tensor);
                 const view = try makeViewBox(in_box, t);
                 if (self.input_is_write.items[pid]) {
                     view.markWritten(ep);
@@ -4622,7 +4605,7 @@ pub fn mlx_array_tostring(str: *mlx_string, arr: mlx_array) callconv(.c) c_int {
     if (box.storage == .empty) return failErr("[tostring] the array handle is empty");
     ensureHostReadable(box) catch return -1;
     const nothing = [_]u8{0};
-    const base: [*]const u8 = box.tensor.host_ptr orelse if (box.tensor.elemCount() == 0) &nothing else
+    const base: [*]const u8 = box.tensor.hostPtr() orelse if (box.tensor.elemCount() == 0) &nothing else
         return failErr("[tostring] the array has no host-readable storage");
     const gpa = std.heap.c_allocator;
     var text: std.ArrayListUnmanaged(u8) = .empty;
@@ -4708,7 +4691,7 @@ pub fn mlx_array_new_data(
             if (sess.const_arena) |ca| {
                 if (ca.allocTensor(dims[0..nd], dt)) |ct| {
                     if (nb > 0) {
-                        if (ct.host_ptr) |hp| {
+                        if (ct.hostPtr()) |hp| {
                             @memcpy(hp[0..nb], src_ptr.?[0..nb]);
                         }
                     }
@@ -4775,7 +4758,7 @@ pub fn mlx_array_new_data(
         allocHostBox(dims[0..nd], dt)) catch return .{ .ctx = null };
     if (nb > 0) {
         const src_bytes = src_ptr.?;
-        if (box.tensor.host_ptr) |hp| {
+        if (box.tensor.hostPtr()) |hp| {
             @memcpy(hp[0..nb], src_bytes[0..nb]);
         } else {
             const ctx = getContext() catch {
@@ -4787,7 +4770,7 @@ pub fn mlx_array_new_data(
                 .arena_ref => if (tls_session) |sess| if (sess.arena) |ar| ar.buf.len else 0 else 0,
                 else => 0,
             };
-            ctx.dev.vt.copyH2D(ctx.queue.raw, box.tensor.mtl_buf.?, null, dst_len, box.tensor.byte_offset, src_bytes[0..nb]) catch {
+            ctx.dev.vt.copyH2D(ctx.queue.raw, box.tensor.mtlBuf().?, null, dst_len, box.tensor.byteOffset(), src_bytes[0..nb]) catch {
                 box.release();
                 return .{ .ctx = null };
             };
@@ -4834,11 +4817,14 @@ pub fn mlx_array_new_data_managed_payload(
 
     const rt = getRuntime() catch return .{ .ctx = null };
     const ctx = &rt.ctx;
-    var t = ext.Tensor.initContiguous(null, 0, @ptrCast(dp), dims[0..nd], dt) catch return .{ .ctx = null };
+    var t = ext.Tensor.initContiguous(null, 0, null, dims[0..nd], dt) catch return .{ .ctx = null };
     const view = root.buffer.wrapHostRange(ctx.dev, dp, t.nbytes(), .round_out) catch return .{ .ctx = null };
     const raw = view.mtl_buf;
-    t.mtl_buf = raw;
-    t.byte_offset = view.byte_offset;
+    const page_base: [*]u8 = @ptrFromInt(@intFromPtr(dp) - view.byte_offset);
+    t = t.rebindBuffer(raw, page_base, view.byte_offset, null) catch {
+        ctx.dev.vt.bufferRelease(raw);
+        return .{ .ctx = null };
+    };
 
     const box = std.heap.c_allocator.create(ArrayBox) catch {
         ctx.dev.vt.bufferRelease(raw);
@@ -4905,9 +4891,7 @@ pub fn qsArrayFromHostMmap(
     }
     const rt = getRuntime() catch return .{ .ctx = null };
     const ctx = &rt.ctx;
-    var t = ext.Tensor.initContiguous(null, 0, @ptrCast(dp), dims[0..nd], dt) catch return .{ .ctx = null };
-    t.mtl_buf = null;
-    t.byte_offset = 0;
+    const t = (ext.Tensor.initContiguous(null, 0, null, dims[0..nd], dt) catch return .{ .ctx = null }).withHost(@ptrCast(dp));
 
     const box = std.heap.c_allocator.create(ArrayBox) catch return .{ .ctx = null };
     box.* = .{
@@ -4953,7 +4937,7 @@ pub fn qsArrayAllocUninitialized(
         }
     }
     const box = allocHostBox(dims[0..nd], dt) catch return .{ .ctx = null };
-    if (box.tensor.nbytes() > 0 and box.tensor.host_ptr == null) {
+    if (box.tensor.nbytes() > 0 and box.tensor.hostPtr() == null) {
         box.release();
         return .{ .ctx = null };
     }
@@ -5045,14 +5029,14 @@ fn arrayDataReadOnly(arr: mlx_array) ?[*]const u8 {
     const box = boxFromArr(arr) orelse return null;
     if (box.storage == .empty) return null;
     ensureHostReadable(box) catch return null;
-    return box.tensor.host_ptr;
+    return box.tensor.hostPtr();
 }
 
 pub fn mlx_array_data_raw(arr: mlx_array) callconv(.c) ?[*]u8 {
     const box = boxFromArr(arr) orelse return null;
     if (box.storage == .empty) return null;
     ensureHostWritable(box) catch return null;
-    return box.tensor.host_ptr;
+    return box.tensor.hostPtr();
 }
 
 pub fn mlx_array_data_bool(arr: mlx_array) callconv(.c) ?[*]const bool {
@@ -5120,7 +5104,7 @@ pub fn mlx_array_data_uint64(arr: mlx_array) callconv(.c) ?[*]const u64 {
 fn readScalarF64(box: *ArrayBox) ext.Error!f64 {
     if (box.storage == .empty or box.tensor.elemCount() != 1) return ext.Error.InvalidShape;
     try ensureHostReadable(box);
-    const p = box.tensor.host_ptr orelse return ext.Error.InvalidShape;
+    const p = box.tensor.hostPtr() orelse return ext.Error.InvalidShape;
     return switch (box.tensor.dtype) {
         .bool_ => if (p[0] != 0) 1.0 else 0.0,
         .uint8 => @floatFromInt(p[0]),
@@ -5157,7 +5141,7 @@ pub fn mlx_array_item_int32(res: *i32, arr: mlx_array) callconv(.c) c_int {
     const box = boxFromArr(arr) orelse return -1;
     if (box.storage == .empty or box.tensor.elemCount() != 1) return -1;
     ensureHostReadable(box) catch return -1;
-    const p = box.tensor.host_ptr orelse return -1;
+    const p = box.tensor.hostPtr() orelse return -1;
     res.* = switch (box.tensor.dtype) {
         .int32 => std.mem.readInt(i32, p[0..4], .little),
         .uint32 => @bitCast(std.mem.readInt(u32, p[0..4], .little)),
@@ -5618,7 +5602,7 @@ fn saveSafetensorsImpl(file: [*:0]const u8, pm: *MapStrArrBox, mm: *MapStrStrBox
         try ensureHostReadable(cb);
         const nb = cb.tensor.nbytes();
         // Stock writes a zero-byte tensor as an empty span (equal offsets, no bytes).
-        if (nb > 0 and cb.tensor.host_ptr == null and cb.tensor.inline_ptr == null) {
+        if (nb > 0 and cb.tensor.hostPtr() == null and cb.tensor.inlinePtr() == null) {
             return error.UnreadableBuffer;
         }
         const next_off = std.math.add(u64, cur_off, @as(u64, @intCast(nb))) catch return error.SizeOverflow;
@@ -5694,7 +5678,7 @@ fn saveSafetensorsImpl(file: [*:0]const u8, pm: *MapStrArrBox, mm: *MapStrStrBox
         const cb = t.cbox.?;
         const nb = cb.tensor.nbytes();
         if (nb == 0) continue;
-        const ptr: [*]const u8 = cb.tensor.host_ptr orelse @ptrCast(cb.tensor.inline_ptr.?);
+        const ptr: [*]const u8 = cb.tensor.hostPtr() orelse @ptrCast(cb.tensor.inlinePtr().?);
         chunks.appendAssumeCapacity(ptr[0..nb]);
     }
 
@@ -6420,11 +6404,8 @@ pub fn mlx_as_strided(
     if (src.storage == .empty or shape_num > ext.types.MAX_DIMS or strides_num != shape_num) return -1;
     const base_box = ensureContiguousBox(src) catch return -1;
     defer base_box.release();
-    var t = base_box.tensor;
-    const delta_bytes = offset * t.dtype.byteSize();
-    if (t.mtl_buf != null) t.byte_offset += delta_bytes;
-    if (t.patch_id != null) t.patch_rel_offset += delta_bytes;
-    if (t.host_ptr) |hp| t.host_ptr = hp + delta_bytes;
+    const delta_bytes = std.math.mul(usize, offset, base_box.tensor.dtype.byteSize()) catch return -1;
+    var t = base_box.tensor.advanceBytes(delta_bytes) catch return -1;
     t.ndim = @intCast(shape_num);
     t.shape = @splat(0);
     t.strides = @splat(0);
@@ -6458,16 +6439,7 @@ pub fn mlx_view(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, _: mlx_stream) 
         if ((last_bytes % new_bs) != 0) return -1;
         dims[nd - 1] = @intCast(last_bytes / new_bs);
     }
-    var nt = ext.Tensor.initContiguous(
-        base_box.tensor.mtl_buf,
-        base_box.tensor.byte_offset,
-        base_box.tensor.host_ptr,
-        dims[0..nd],
-        new_dt,
-    ) catch return -1;
-    nt.inline_ptr = base_box.tensor.inline_ptr;
-    nt.patch_id = base_box.tensor.patch_id;
-    nt.patch_rel_offset = base_box.tensor.patch_rel_offset;
+    const nt = base_box.tensor.reinterpretDType(dims[0..nd], new_dt) catch return -1;
     const view = makeViewBox(base_box, nt) catch return -1;
     assignResult(res, view);
     return 0;
@@ -6585,10 +6557,8 @@ pub fn mlx_slice(
 
     if (!is_empty) {
         if (elem_off < 0) return -1;
-        const byte_delta: usize = @as(usize, @intCast(elem_off)) * t.dtype.byteSize();
-        if (t.mtl_buf != null) t.byte_offset += byte_delta;
-        if (t.patch_id != null) t.patch_rel_offset += byte_delta;
-        if (t.host_ptr) |hp| t.host_ptr = hp + byte_delta;
+        const byte_delta = std.math.mul(usize, @as(usize, @intCast(elem_off)), t.dtype.byteSize()) catch return -1;
+        t = t.advanceBytes(byte_delta) catch return -1;
     }
 
     const view = makeViewBox(src, t) catch return -1;
@@ -7274,7 +7244,7 @@ pub fn qsSliceUpdateDonate(
     if (boxFromArr(src_arr)) |src| {
         const upd_opt = boxFromArr(update_arr);
         const aliases_update = if (upd_opt) |u|
-            (u.rootBox() == src or (src.tensor.mtl_buf != null and u.tensor.mtl_buf == src.tensor.mtl_buf))
+            (u.rootBox() == src or (src.tensor.mtlBuf() != null and u.tensor.mtlBuf() == src.tensor.mtlBuf()))
         else
             false;
         const foreign_busy = if (src.tensor.owner) |own| own.foreignCount() > 0 else false;
@@ -7323,8 +7293,8 @@ pub fn mlx_stack_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_int, s:
         for (vec.items.items) |a| {
             const b = boxFromArr(a) orelse break :blk_fast;
             if (b.storage == .empty or b.tensor.ndim != nd or b.tensor.dtype != dt) break :blk_fast;
-            if (!(b.rootBox().storage == .managed_payload and b.tensor.mtl_buf == null)) break :blk_fast;
-            if (!b.tensor.isRowContiguous() or (part_bytes > 0 and b.tensor.host_ptr == null)) break :blk_fast;
+            if (!(b.rootBox().storage == .managed_payload and b.tensor.mtlBuf() == null)) break :blk_fast;
+            if (!b.tensor.isRowContiguous() or (part_bytes > 0 and b.tensor.hostPtr() == null)) break :blk_fast;
             for (0..nd) |d| {
                 if (b.tensor.shape[d] != first.tensor.shape[d]) break :blk_fast;
             }
@@ -7340,11 +7310,11 @@ pub fn mlx_stack_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_int, s:
         else
             allocHostBox(out_dims[0 .. nd + 1], dt) catch return -1;
         defer out.release();
-        const dst_ptr = out.tensor.host_ptr orelse break :blk_fast;
+        const dst_ptr = out.tensor.hostPtr() orelse break :blk_fast;
         if (part_bytes > 0) {
             for (vec.items.items, 0..) |a, idx| {
                 const b = boxFromArr(a).?;
-                const src_ptr = b.tensor.host_ptr.?;
+                const src_ptr = b.tensor.hostPtr().?;
                 @memcpy(dst_ptr[idx * part_bytes ..][0..part_bytes], src_ptr[0..part_bytes]);
                 adviseDontNeedInteriorPages(src_ptr, part_bytes);
             }
@@ -7439,7 +7409,7 @@ pub fn mlx_tile(res: *mlx_array, arr: mlx_array, reps: ?[*]const c_int, reps_num
     if (out_nd >= 1 and elem_bytes > 0) blk_v16: {
         const last = out_nd - 1;
         if (in_strides[last] != 1) break :blk_v16;
-        if ((src.tensor.byte_offset & 15) != 0) break :blk_v16;
+        if ((src.tensor.byteOffset() & 15) != 0) break :blk_v16;
         const in_inner_elems: usize = @intCast(in_dims[last]);
         const out_inner_elems: usize = @intCast(out_dims[last]);
         const in_inner_bytes: usize = std.math.mul(usize, in_inner_elems, elem_bytes) catch break :blk_v16;
@@ -7565,8 +7535,8 @@ fn allocFillBoxConstant(dims: []const i32, dt: ext.DType, val_f64: f64, raw_bits
             const ot = outs[0].tensor;
             const nb = ot.nbytes();
             const elem_bs = d.byteSize();
-            if (ot.mtl_buf != null and ot.isRowContiguous() and
-                nb >= 64 and (nb & 7) == 0 and (ot.byte_offset & 7) == 0)
+            if (ot.mtlBuf() != null and ot.isRowContiguous() and
+                nb >= 64 and (nb & 7) == 0 and (ot.byteOffset() & 7) == 0)
             {
                 const pat64: u64 = switch (elem_bs) {
                     1 => (b & 0xFF) * 0x0101_0101_0101_0101,
@@ -7575,7 +7545,7 @@ fn allocFillBoxConstant(dims: []const i32, dt: ext.DType, val_f64: f64, raw_bits
                     8 => b,
                     else => return ext.Error.InvalidDType,
                 };
-                if (nb >= 256 and (nb & 15) == 0 and (ot.byte_offset & 15) == 0) {
+                if (nb >= 256 and (nb & 15) == 0 and (ot.byteOffset() & 15) == 0) {
                     if (std.math.cast(u32, nb >> 4)) |cnt16| {
                         const params128: QsFill64Params = .{ .count = cnt16, .val_u64 = pat64 };
                         const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_fill_u128x4");
@@ -7707,8 +7677,8 @@ pub fn mlx_ones(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype
 
 fn isDynamicInRecordOnlySession(vb: *ArrayBox, sess: *const ActiveSession) bool {
     const rb = vb.rootBox();
-    const in_cap_arena = if (sess.arena) |ar| (rb.tensor.mtl_buf == ar.buf.raw) else false;
-    return in_cap_arena or rb.tensor.patch_id != null or rb.hasAnyWriteEpoch();
+    const in_cap_arena = if (sess.arena) |ar| (rb.tensor.mtlBuf() == ar.buf.raw) else false;
+    return in_cap_arena or rb.tensor.patchId() != null or rb.hasAnyWriteEpoch();
 }
 
 /// Convert a 1-element scalar `ArrayBox` to raw target-dtype bits on CPU without launching a GPU
@@ -7717,7 +7687,7 @@ fn isDynamicInRecordOnlySession(vb: *ArrayBox, sess: *const ActiveSession) bool 
 fn readScalarBitsAsDType(vb: *ArrayBox, target_dt: ext.DType) ext.Error!u64 {
     if (vb.storage == .empty or vb.tensor.elemCount() != 1) return ext.Error.InvalidShape;
     try ensureHostReadable(vb);
-    const p = vb.tensor.host_ptr orelse return ext.Error.InvalidShape;
+    const p = vb.tensor.hostPtr() orelse return ext.Error.InvalidShape;
     const src_dt = vb.tensor.dtype;
     if (src_dt == target_dt) {
         var raw_bits: u64 = 0;
@@ -7810,7 +7780,7 @@ pub fn mlx_full(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, val: 
         const sp = shape orelse return -1;
         for (0..shape_num) |i| dims[i] = @intCast(sp[i]);
     }
-    const can_cpu_scalar = (vb.tensor.elemCount() == 1 and vb.tensor.host_ptr != null and
+    const can_cpu_scalar = (vb.tensor.elemCount() == 1 and vb.tensor.hostPtr() != null and
         !(if (tls_session) |sess| (sess.record_only and isDynamicInRecordOnlySession(vb, sess)) else false));
     if (can_cpu_scalar) {
         const bits = readScalarBitsAsDType(vb, dt) catch return -1;
@@ -7961,13 +7931,13 @@ pub fn mlx_pad(
     var pad_bits: u64 = 0;
     if (boxFromArr(pad_value)) |pvb| {
         if (pvb.storage != .empty) {
-            if (pvb.tensor.elemCount() == 1 and pvb.tensor.host_ptr != null) {
+            if (pvb.tensor.elemCount() == 1 and pvb.tensor.hostPtr() != null) {
                 pad_bits = readScalarBitsAsDType(pvb, src.tensor.dtype) catch return -1;
             } else {
                 const pv_cast = castBox(pvb, src.tensor.dtype) catch return -1;
                 defer pv_cast.release();
                 ensureHostReadable(pv_cast) catch return -1;
-                if (pv_cast.tensor.host_ptr) |pp| {
+                if (pv_cast.tensor.hostPtr()) |pp| {
                     for (0..src.tensor.dtype.byteSize()) |i| pad_bits |= @as(u64, pp[i]) << @intCast(i * 8);
                 }
             }
@@ -8252,13 +8222,13 @@ fn runBinaryOp(res: *mlx_array, a: mlx_array, b: mlx_array, op: u32, force_float
         const b_sl = bc.b_strides[last];
         if ((a_sl != 0 and a_sl != 1) or (b_sl != 0 and b_sl != 1)) break :blk_bv8;
         if (a_sl == 1) {
-            if ((ab.tensor.byte_offset & 7) != 0) break :blk_bv8;
+            if ((ab.tensor.byteOffset() & 7) != 0) break :blk_bv8;
             for (0..last) |d| {
                 if (@rem(bc.a_strides[d], 4) != 0) break :blk_bv8;
             }
         }
         if (b_sl == 1) {
-            if ((bb.tensor.byte_offset & 7) != 0) break :blk_bv8;
+            if ((bb.tensor.byteOffset() & 7) != 0) break :blk_bv8;
             for (0..last) |d| {
                 if (@rem(bc.b_strides[d], 4) != 0) break :blk_bv8;
             }
@@ -9080,7 +9050,7 @@ pub fn mlx_take_axis(res: *mlx_array, table: mlx_array, ids: mlx_array, axis: c_
     if (ax == 0 and nd >= 2 and t_raw.tensor.dtype == .bfloat16 and
         (id_raw.tensor.dtype == .int32 or id_raw.tensor.dtype == .uint32) and
         t_raw.tensor.isRowContiguous() and id_raw.tensor.isRowContiguous() and
-        t_raw.tensor.mtl_buf != null)
+        t_raw.tensor.mtlBuf() != null)
     {
         var inner_elems: usize = 1;
         var inner_ok = true;
@@ -9159,7 +9129,7 @@ pub fn mlx_take_axis(res: *mlx_array, table: mlx_array, ids: mlx_array, axis: c_
 
     const oai = computeOuterAxisInner(tbl.tensor.shapeSlice(), ax);
     // Vectorized axis-0 BF16 gather after index cast / contiguity normalization (e.g. int64 ids).
-    if (ax == 0 and nd >= 2 and tbl.tensor.dtype == .bfloat16 and tbl.tensor.mtl_buf != null and
+    if (ax == 0 and nd >= 2 and tbl.tensor.dtype == .bfloat16 and tbl.tensor.mtlBuf() != null and
         oai.inner >= 16 and (oai.inner & 15) == 0)
     {
         const RunnerVec16Post = struct {
@@ -9590,8 +9560,8 @@ fn argsortLastAxisBox(src: *ArrayBox, kth_opt: ?u32) ext.Error!*ArrayBox {
     errdefer out.release();
     try ensureHostReadable(src);
     try ensureHostReadable(out);
-    const sp = src.tensor.host_ptr orelse return ext.Error.InvalidShape;
-    const op_ptr = out.tensor.host_ptr orelse return ext.Error.InvalidShape;
+    const sp = src.tensor.hostPtr() orelse return ext.Error.InvalidShape;
+    const op_ptr = out.tensor.hostPtr() orelse return ext.Error.InvalidShape;
     const out_u32: [*]u32 = @ptrCast(@alignCast(op_ptr));
 
     const Pair = struct {
@@ -10195,9 +10165,9 @@ pub fn mlx_quantized_matmul(
             qd.n_len,
             qd.k_len,
             qd.bits,
-            x_bf.tensor.byte_offset,
-            wb.tensor.byte_offset,
-            s_bf.tensor.byte_offset,
+            x_bf.tensor.byteOffset(),
+            wb.tensor.byteOffset(),
+            s_bf.tensor.byteOffset(),
         );
         if (qd.bits == 4) {
             const Runner = struct {
@@ -10322,7 +10292,7 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
                 }
                 const use_mlx_nax = (rt.ctx.dev.isMlxMathOrder() or rt.ctx.dev.vt.kind == .metal) and rt.ctx.dev.info.supportsNax() and
                     total_m > 1 and N > 1 and
-                    !(b_is_nt and !a_was_transposed and ext.ops.canUseBf16GemvWideMlx(total_m, N, K, ab_fast.tensor.byte_offset, bb.tensor.byte_offset, K, K, 0, 0));
+                    !(b_is_nt and !a_was_transposed and ext.ops.canUseBf16GemvWideMlx(total_m, N, K, ab_fast.tensor.byteOffset(), bb.tensor.byteOffset(), K, K, 0, 0));
                 if (use_mlx_nax) {
                     var w_arg = bb.tensor;
                     w_arg.ndim = 2;
@@ -10617,7 +10587,7 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
             return 0;
         }
 
-        if (!a_nt and b_nt and ext.ops.canUseBf16GemvWideMlx(M, N, K, a_t0.byte_offset, b_t0.byte_offset, a_ld_u, b_ld_u, a_sb, b_sb)) {
+        if (!a_nt and b_nt and ext.ops.canUseBf16GemvWideMlx(M, N, K, a_t0.byteOffset(), b_t0.byteOffset(), a_ld_u, b_ld_u, a_sb, b_sb)) {
             const RunnerGemvWideB = struct {
                 fn run(
                     ctx: *root.Context,
@@ -11989,7 +11959,7 @@ pub fn mlx_random_split(res_0: *mlx_array, res_1: *mlx_array, key: mlx_array, _:
     const kb = resolveRandomKey(key) catch return -1;
     defer kb.release();
     ensureHostReadable(kb) catch return -1;
-    const p = kb.tensor.host_ptr orelse return -1;
+    const p = kb.tensor.hostPtr() orelse return -1;
     const k0 = std.mem.readInt(u32, p[0..4], .little);
     const k1 = std.mem.readInt(u32, p[4..8], .little);
     const out4 = splitRandomKey(.{ k0, k1 });
@@ -12054,7 +12024,7 @@ pub fn mlx_random_uniform(
     shape_num: usize,
     dtype: mlx_dtype,
     key: mlx_array,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
     if (shape_num > ext.types.MAX_DIMS) return -1;
     const dt = toQsDType(dtype) catch return -1;
@@ -12071,23 +12041,37 @@ pub fn mlx_random_uniform(
     defer kb.release();
     const lo_raw = boxFromArr(low) orelse return -1;
     const hi_raw = boxFromArr(high) orelse return -1;
-    const lo_f32 = castBox(lo_raw, .float32) catch return -1;
-    defer lo_f32.release();
-    const hi_f32 = castBox(hi_raw, .float32) catch return -1;
-    defer hi_f32.release();
-    const lo_c = ensureContiguousBox(lo_f32) catch return -1;
-    defer lo_c.release();
-    const hi_c = ensureContiguousBox(hi_f32) catch return -1;
-    defer hi_c.release();
+    const lo_t = castBox(lo_raw, dt) catch return -1;
+    defer lo_t.release();
+    const hi_t = castBox(hi_raw, dt) catch return -1;
+    defer hi_t.release();
 
     const out_tmp = ext.Tensor.initContiguous(null, 0, null, dims[0..shape_num], dt) catch return -1;
     const total: u32 = std.math.cast(u32, out_tmp.elemCount()) orelse return -1;
     const out: *ArrayBox = if (total > 0) blk: {
-        if ((lo_c.tensor.elemCount() != 1 and lo_c.tensor.elemCount() != total) or
-            (hi_c.tensor.elemCount() != 1 and hi_c.tensor.elemCount() != total)) return -1;
         var flags: u32 = 0;
-        if (lo_c.tensor.elemCount() == 1) flags |= 1;
-        if (hi_c.tensor.elemCount() == 1) flags |= 2;
+        const lo_c: *ArrayBox = if (lo_t.tensor.elemCount() == 1 and lo_t.tensor.ndim <= shape_num) blk_lo: {
+            flags |= 1;
+            break :blk_lo ensureContiguousBox(lo_t) catch return -1;
+        } else blk_lo: {
+            var lo_b = mlx_array_new();
+            defer _ = mlx_array_free(lo_b);
+            if (mlx_broadcast_to(&lo_b, arrFromBox(lo_t), &dims, shape_num, s) != 0) return -1;
+            break :blk_lo ensureContiguousBox(boxFromArr(lo_b).?) catch return -1;
+        };
+        defer lo_c.release();
+
+        const hi_c: *ArrayBox = if (hi_t.tensor.elemCount() == 1 and hi_t.tensor.ndim <= shape_num) blk_hi: {
+            flags |= 2;
+            break :blk_hi ensureContiguousBox(hi_t) catch return -1;
+        } else blk_hi: {
+            var hi_b = mlx_array_new();
+            defer _ = mlx_array_free(hi_b);
+            if (mlx_broadcast_to(&hi_b, arrFromBox(hi_t), &dims, shape_num, s) != 0) return -1;
+            break :blk_hi ensureContiguousBox(boxFromArr(hi_b).?) catch return -1;
+        };
+        defer hi_c.release();
+
         const params: QsRandomParams = .{ .total = total, .mode = 1, .dt = @intFromEnum(dt), .flags = flags };
         const Runner = struct {
             fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, kt: ext.Tensor, lot: ext.Tensor, hit: ext.Tensor, p: QsRandomParams) ext.Error!void {
@@ -12134,7 +12118,39 @@ pub fn mlx_random_normal(
     const total: u32 = std.math.cast(u32, out_tmp.elemCount()) orelse return -1;
     const out: *ArrayBox = if (total > 0) blk: {
         const samples = total;
-        const params: QsRandomParams = .{ .total = total, .mode = 2, .dt = @intFromEnum(dt), .flags = 0, .loc = loc, .scale = scale };
+        const sqrt2_f32: f32 = 1.4142135623730951;
+        const has_loc: bool = (loc != 0.0);
+        const has_scale: bool = (scale != 1.0);
+        // Stock MLX random.h:107-110 + random.cpp:222-230:
+        // Round loc and scale in target dtype T and compute applied_scale = T(sqrt(2)) * T(scale) in T.
+        const loc_t: f32 = switch (dt) {
+            .bfloat16 => ext.types.bf16ToF32(ext.types.f32ToBf16(loc)),
+            .float16 => @floatCast(@as(f16, @floatCast(loc))),
+            else => loc,
+        };
+        const applied_scale_t: f32 = switch (dt) {
+            .bfloat16 => blk_s: {
+                const s2 = ext.types.bf16ToF32(ext.types.f32ToBf16(sqrt2_f32));
+                if (!has_scale) break :blk_s s2;
+                const sc = ext.types.bf16ToF32(ext.types.f32ToBf16(scale));
+                break :blk_s ext.types.bf16ToF32(ext.types.f32ToBf16(s2 * sc));
+            },
+            .float16 => blk_s: {
+                const s2: f16 = @floatCast(sqrt2_f32);
+                if (!has_scale) break :blk_s @floatCast(s2);
+                const sc: f16 = @floatCast(scale);
+                break :blk_s @floatCast(@as(f16, @floatCast(@as(f32, @floatCast(s2)) * @as(f32, @floatCast(sc)))));
+            },
+            else => if (has_scale) sqrt2_f32 * scale else sqrt2_f32,
+        };
+        const params: QsRandomParams = .{
+            .total = total,
+            .mode = 2,
+            .dt = @intFromEnum(dt),
+            .flags = if (has_loc) 1 else 0,
+            .loc = loc_t,
+            .scale = applied_scale_t,
+        };
         const Runner = struct {
             fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, kt: ext.Tensor, p: QsRandomParams, n_samples: u32) ext.Error!void {
                 const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_threefry_gen");
