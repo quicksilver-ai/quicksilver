@@ -2991,6 +2991,100 @@ test "gpu: a = mlx_slice_update(a, ...) on an unevaluated source, and after a re
     try std.testing.expectEqualSlices(f32, &vals, m.mlx_array_data_float32(a).?[0 .. 8 * 512]);
 }
 
+test "gpu: mlx_clear_cache in the middle of work leaves at most its floor cached, and after a synchronize nothing" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+    const cached = struct {
+        fn get() usize {
+            var n: usize = 0;
+            _ = m.mlx_get_cache_memory(&n);
+            return n;
+        }
+    }.get;
+    // Makes `n` arrays of `bytes`, evaluates them and frees them, as a layer or a dropped model does.
+    const churn = struct {
+        fn run(n: usize, bytes: usize, st: m.mlx_stream) !void {
+            var arrs: [8]m.mlx_array = undefined;
+            for (arrs[0..n]) |*a| {
+                a.* = m.mlx_array_new();
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(a, &[_]c_int{@intCast(bytes / 4)}, 1, .float32, st));
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(a.*));
+            }
+            for (arrs[0..n]) |a| _ = m.mlx_array_free(a);
+        }
+    }.run;
+
+    // A layer's buffers stay for the next layer.
+    try churn(2, 1 << 20, gs);
+    const before = cached();
+    try std.testing.expect(before >= 2 << 20);
+    _ = m.mlx_clear_cache();
+    try std.testing.expectEqual(before, cached());
+    // Twice the floor, freed without a synchronize: a dropped model does not stay.
+    const floor = m.clearCacheFloor((try m.getContext()).holdContext().budgetBytes());
+    try churn(8, floor / 4, gs);
+    try std.testing.expect(cached() > floor);
+    _ = m.mlx_clear_cache();
+    try std.testing.expect(cached() <= floor);
+    // Synchronized: everything goes, as on stock MLX.
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    _ = m.mlx_clear_cache();
+    try std.testing.expectEqual(@as(usize, 0), cached());
+
+    // Synchronized, then new work that is still in the open command buffer: that is the middle of work again.
+    const small = [_]c_int{64};
+    var x = m.mlx_array_new();
+    defer _ = m.mlx_array_free(x);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&x, &small, 1, .float32, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(x));
+    try churn(2, 1 << 20, gs);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    const submitted = m.streamSubmittedEpochForTest();
+    var y = m.mlx_array_new();
+    defer _ = m.mlx_array_free(y);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&y, x, x, gs));
+    try std.testing.expectEqual(submitted, m.streamSubmittedEpochForTest());
+    _ = m.mlx_clear_cache();
+    try std.testing.expect(cached() >= 2 << 20);
+}
+
+test "gpu: calls after a mlx_clear_cache keep their arrays, results and later clears" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+    const N: usize = 256 * 1024; // 1 MiB of f32
+    const sh = [_]c_int{@intCast(N)};
+    var vals: [N]f32 = undefined;
+    for (&vals, 0..) |*v, i| v.* = @floatFromInt(i % 4096);
+
+    const Clear = enum { in_open_work, after_eval, after_synchronize };
+    const kept = m.mlx_array_new_data(&vals, &sh, 1, .float32);
+    defer _ = m.mlx_array_free(kept);
+    var x = m.mlx_array_new();
+    defer _ = m.mlx_array_free(x);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_set(&x, kept));
+
+    // Six layers. Each frees its input, reuses cached buffers, and is followed by a clear.
+    for ([_]Clear{ .in_open_work, .after_eval, .after_synchronize, .in_open_work, .after_eval, .after_synchronize }, 0..) |clear, layer| {
+        errdefer std.debug.print("layer {d}, clear {t}\n", .{ layer, clear });
+        for (0..4) |_| try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&x, x, kept, gs));
+        switch (clear) {
+            .in_open_work => {},
+            .after_eval => try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(x)),
+            .after_synchronize => try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs)),
+        }
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_clear_cache());
+        var cached: usize = 0;
+        _ = m.mlx_get_cache_memory(&cached);
+        // A synchronize empties the cache, whatever clears came before it.
+        if (clear == .after_synchronize) try std.testing.expectEqual(@as(usize, 0), cached);
+    }
+    const got = m.mlx_array_data_float32(x).?[0..N];
+    for (got, vals) |g, v| try std.testing.expectEqual(v * 25.0, g);
+    try std.testing.expectEqualSlices(f32, &vals, m.mlx_array_data_float32(kept).?[0..N]);
+}
+
 test "gpu: qsWideReserve, qsSliceUpdateDonate, and qsArrayFromHostMmap axis-0 stack (small + >=1 MiB exact)" {
     const m = qs.mlx;
     const gs = m.gpuStream();

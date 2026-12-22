@@ -724,6 +724,8 @@ const ActiveStream = struct {
     inflight: [INFLIGHT_RING_LEN]InflightCb = @splat(.{}),
     completed_epoch: std.atomic.Value(u64) = .init(EPOCH_NONE),
     submitted_epoch: std.atomic.Value(u64) = .init(EPOCH_NONE),
+    /// The last epoch `mlx_synchronize` waited for.
+    synced_epoch: std.atomic.Value(u64) = .init(EPOCH_NONE),
     reaped_epoch: u64 = EPOCH_NONE,
     synced_through: u64 = EPOCH_NONE,
 
@@ -778,6 +780,7 @@ const ActiveStream = struct {
         @memset(&self.inflight, .{});
         self.completed_epoch = .init(EPOCH_NONE);
         self.submitted_epoch = .init(EPOCH_NONE);
+        self.synced_epoch = .init(EPOCH_NONE);
         self.reaped_epoch = EPOCH_NONE;
         self.synced_through = EPOCH_NONE;
         self.handler_mu = std.c.PTHREAD_MUTEX_INITIALIZER;
@@ -1453,6 +1456,18 @@ const ActiveStream = struct {
         if (!self.flush_policy.usesMlxRule()) return;
         if (box.rootBox().use_epochs[0].load(.monotonic) == ep) return;
         self.pending_elems += box.meta().elemCount();
+    }
+
+    fn noteSynchronized(self: *ActiveStream) void {
+        self.synced_epoch.store(self.submitted_epoch.load(.acquire), .release);
+    }
+
+    /// Nothing opened or submitted since the last `mlx_synchronize`.
+    fn idleSinceSynchronize(self: *ActiveStream) bool {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return self.open == .none and
+            self.submitted_epoch.load(.acquire) == self.synced_epoch.load(.acquire);
     }
 
     inline fn shouldFlushEagerLocked(self: *const ActiveStream) bool {
@@ -4874,13 +4889,27 @@ pub fn mlx_synchronize(s: mlx_stream) callconv(.c) c_int {
             recordError(@errorName(e));
             return -1;
         };
+        rt.streams[0].noteSynchronized();
     }
     return 0;
 }
 
+/// What a clear in the middle of work leaves in the pool: at most 2 GiB, and 5% of the working set on small Macs.
+pub fn clearCacheFloor(working_set: u64) usize {
+    return std.math.lossyCast(usize, @min(2 << 30, working_set / 20));
+}
+
+/// After `mlx_synchronize`, frees every cached buffer. With work submitted since then, it only trims
+/// the pool to `clearCacheFloor`: MLX is lazy, so its cache does not hold the buffers of layers it has not run yet,
+/// but ours does, and the next layer needs them again.
 pub fn mlx_clear_cache() callconv(.c) c_int {
-    if (g_rt) |rt| {
+    const rt = g_rt orelse return 0;
+    if (rt.streams[0].idleSinceSynchronize()) {
         rt.pool.clearCache();
+    } else {
+        const hc = rt.ctx.holdContext();
+        const in_use = g_active_bytes.load(.monotonic) +| hc.inflightDeadBytes();
+        rt.pool.trimForMemoryLimit(in_use +| clearCacheFloor(hc.budgetBytes()));
     }
     return 0;
 }
