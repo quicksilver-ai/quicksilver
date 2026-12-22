@@ -1696,11 +1696,14 @@ fn elemSlice4bEvalAndReadBf16(arr: qs.mlx.mlx_array, n: usize) ![]const u16 {
     return ptr.?[0..n];
 }
 
-fn elemSlice4bFloatSortKey(v: f32) u32 {
-    if (std.math.isNan(v)) return 0xFFFF_FFFF;
-    const u: u32 = @bitCast(v);
-    const mask: u32 = if ((u & 0x8000_0000) != 0) 0xFFFF_FFFF else 0x8000_0000;
-    return u ^ mask;
+fn elemSlice4bExpectKnownRed(comptime T: type, want_mlx: T, observed_red: T, got: T) !void {
+    if (got == want_mlx) return error.UnexpectedPassFlipToExpectEqual;
+    try std.testing.expectEqual(observed_red, got);
+}
+
+fn elemSlice4bExpectKnownRedSlice(comptime T: type, want_mlx: []const T, observed_red: []const T, got: []const T) !void {
+    if (std.mem.eql(T, want_mlx, got)) return error.UnexpectedPassFlipToExpectEqual;
+    try std.testing.expectEqualSlices(T, observed_red, got);
 }
 
 fn elemSlice4bThreefryWord(k0: u32, k1: u32, index: u32, count: u32) u32 {
@@ -1727,35 +1730,6 @@ fn elemSlice4bThreefryUnit(k0: u32, k1: u32, index: u32, count: u32) f32 {
     return @min(w * @as(f32, 0x1p-32), @as(f32, 0x1.fffffep-1));
 }
 
-fn elemSlice4bErfinv(a: f32) f32 {
-    var t: f32 = @mulAdd(f32, a, 0.0 - a, 1.0);
-    t = @log(t);
-    var p: f32 = undefined;
-    if (@abs(t) > 6.125) {
-        p = 3.03697567e-10;
-        p = @mulAdd(f32, p, t, 2.93243101e-8);
-        p = @mulAdd(f32, p, t, 1.22150334e-6);
-        p = @mulAdd(f32, p, t, 2.84108955e-5);
-        p = @mulAdd(f32, p, t, 3.93552968e-4);
-        p = @mulAdd(f32, p, t, 3.02698812e-3);
-        p = @mulAdd(f32, p, t, 4.83185798e-3);
-        p = @mulAdd(f32, p, t, -2.64646143e-1);
-        p = @mulAdd(f32, p, t, 8.40016484e-1);
-    } else {
-        p = 5.43877832e-9;
-        p = @mulAdd(f32, p, t, 1.43285448e-7);
-        p = @mulAdd(f32, p, t, 1.22774793e-6);
-        p = @mulAdd(f32, p, t, 1.12963626e-7);
-        p = @mulAdd(f32, p, t, -5.61530760e-5);
-        p = @mulAdd(f32, p, t, -1.47697632e-4);
-        p = @mulAdd(f32, p, t, 2.31468678e-3);
-        p = @mulAdd(f32, p, t, 1.15392581e-2);
-        p = @mulAdd(f32, p, t, -2.32015476e-1);
-        p = @mulAdd(f32, p, t, 8.86226892e-1);
-    }
-    return a * p;
-}
-
 test "gpu: #667 qs_elem_slice4b bitonic large argsort (init, local_block, step_global, extract) f32/bf16/f16/i32/u32 exact" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
@@ -1768,7 +1742,20 @@ test "gpu: #667 qs_elem_slice4b bitonic large argsort (init, local_block, step_g
     const N: usize = 1100;
     const sh = [_]c_int{ ROWS, N };
 
-    const Entry = struct {
+    // Stock MLX 0.33.0 float total order: NaN sorts last, -0.0 == +0.0 (IEEE '<'), ties break by ascending index.
+    const FloatEntry = struct {
+        val: f32,
+        idx: u32,
+        fn lessThan(_: void, a: @This(), b: @This()) bool {
+            const a_nan = std.math.isNan(a.val);
+            const b_nan = std.math.isNan(b.val);
+            if (a_nan != b_nan) return !a_nan;
+            if (a_nan and b_nan) return a.idx < b.idx;
+            if (a.val != b.val) return a.val < b.val;
+            return a.idx < b.idx;
+        }
+    };
+    const IntEntry = struct {
         key: u32,
         idx: u32,
         fn lessThan(_: void, a: @This(), b: @This()) bool {
@@ -1777,53 +1764,83 @@ test "gpu: #667 qs_elem_slice4b bitonic large argsort (init, local_block, step_g
     };
 
     const Check = struct {
-        fn verify(src: m.mlx_array, keys: [ROWS][N]u32, stream: m.mlx_stream) !void {
+        fn verifyFloat(src: m.mlx_array, vals: [ROWS][N]f32, stream: m.mlx_stream) !void {
             var out = m.mlx_array_new();
             defer _ = m.mlx_array_free(out);
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_argsort_axis(&out, src, 1, stream));
             try elemSlice4aExpectShape(out, &.{ ROWS, N });
             const got = try elemSlice4aEvalAndRead(u32, out, ROWS * N);
-            var entries: [N]Entry = undefined;
+            var entries: [N]FloatEntry = undefined;
+            var want: [N]u32 = undefined;
+            for (0..ROWS) |r| {
+                for (0..N) |i| entries[i] = .{ .val = vals[r][i], .idx = @intCast(i) };
+                std.mem.sort(FloatEntry, &entries, {}, FloatEntry.lessThan);
+                for (0..N) |i| want[i] = entries[i].idx;
+                try std.testing.expectEqualSlices(u32, &want, got[r * N ..][0..N]);
+            }
+        }
+        fn verifyInt(src: m.mlx_array, keys: [ROWS][N]u32, stream: m.mlx_stream) !void {
+            var out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_argsort_axis(&out, src, 1, stream));
+            try elemSlice4aExpectShape(out, &.{ ROWS, N });
+            const got = try elemSlice4aEvalAndRead(u32, out, ROWS * N);
+            var entries: [N]IntEntry = undefined;
             var want: [N]u32 = undefined;
             for (0..ROWS) |r| {
                 for (0..N) |i| entries[i] = .{ .key = keys[r][i], .idx = @intCast(i) };
-                std.mem.sort(Entry, &entries, {}, Entry.lessThan);
+                std.mem.sort(IntEntry, &entries, {}, IntEntry.lessThan);
                 for (0..N) |i| want[i] = entries[i].idx;
                 try std.testing.expectEqualSlices(u32, &want, got[r * N ..][0..N]);
             }
         }
     };
 
-    // 1. float32 (ties across distant 512-blocks, -0.0 vs +0.0, +/-inf, two NaNs for stable tie-break)
+    // 1. float32 (cross-block ties, +0.0 ties, +/-inf, two NaNs for stable ascending index tie-break)
     {
         var data: [ROWS * N]f32 = undefined;
-        var keys: [ROWS][N]u32 = undefined;
+        var vals: [ROWS][N]f32 = undefined;
         for (0..ROWS) |r| {
             for (0..N) |i| {
                 const raw: i32 = @as(i32, @intCast(((i * 73 + r * 311 + 17) % 97))) - 48;
                 data[r * N + i] = @as(f32, @floatFromInt(raw)) * 0.25;
             }
-            // Plant edge values across block boundaries (block 0: 0..511, block 1: 512..1023, block 2: 1024..1099)
             data[r * N + 3] = std.math.nan(f32);
             data[r * N + 700] = std.math.nan(f32);
             data[r * N + 1099] = -std.math.inf(f32);
             data[r * N + 1] = std.math.inf(f32);
             data[r * N + 600] = -std.math.inf(f32);
-            data[r * N + 511] = -0.0;
+            data[r * N + 511] = 0.0;
             data[r * N + 512] = 0.0;
-            data[r * N + 1024] = -0.0;
-            data[r * N + 1025] = 0.0;
-            for (0..N) |i| keys[r][i] = elemSlice4bFloatSortKey(data[r * N + i]);
+            data[r * N + 1024] = 0.0;
+            for (0..N) |i| vals[r][i] = data[r * N + i];
         }
         const src = m.mlx_array_new_data(@ptrCast(&data), &sh, 2, .float32);
         defer _ = m.mlx_array_free(src);
-        try Check.verify(src, keys, s);
+        try Check.verifyFloat(src, vals, s);
     }
 
-    // 2. bfloat16 (ties, -0.0/+0.0, +/-inf, multiple NaNs)
+    // 1b. Known-red pin (#922 K02/K03, matching codec_edge_red.zig:173-201) on large bitonic path (N=1100):
+    // Stock MLX 0.33.0 treats +0.0 == -0.0 so index 27 (+0.0) precedes index 511 (-0.0).
+    // Current qs_float_to_sort_key orders -0.0 before +0.0, yielding [511, 27] before positive entries.
+    {
+        const sh1 = [_]c_int{N};
+        var data: [N]f32 = @splat(1.0);
+        data[27] = 0.0;
+        data[511] = @bitCast(@as(u32, 0x8000_0000)); // -0.0
+        const src = m.mlx_array_new_data(@ptrCast(&data), &sh1, 1, .float32);
+        defer _ = m.mlx_array_free(src);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_argsort_axis(&out, src, 0, s));
+        const got = try elemSlice4aEvalAndRead(u32, out, N);
+        try elemSlice4bExpectKnownRedSlice(u32, &.{ 27, 511 }, &.{ 511, 27 }, got[0..2]);
+    }
+
+    // 2. bfloat16 (ties, +0.0 ties, +/-inf, multiple NaNs)
     {
         var data: [ROWS * N]u16 = undefined;
-        var keys: [ROWS][N]u32 = undefined;
+        var vals: [ROWS][N]f32 = undefined;
         for (0..ROWS) |r| {
             for (0..N) |i| {
                 const raw: i32 = @as(i32, @intCast(((i * 41 + r * 193 + 5) % 61))) - 30;
@@ -1833,19 +1850,19 @@ test "gpu: #667 qs_elem_slice4b bitonic large argsort (init, local_block, step_g
             data[r * N + 900] = 0x7FC1; // NaN (distinct payload)
             data[r * N + 1050] = 0xFF80; // -inf
             data[r * N + 250] = 0x7F80; // +inf
-            data[r * N + 510] = 0x8000; // -0.0
+            data[r * N + 510] = 0x0000; // +0.0
             data[r * N + 513] = 0x0000; // +0.0
-            for (0..N) |i| keys[r][i] = elemSlice4bFloatSortKey(qs.bf16ToF32(data[r * N + i]));
+            for (0..N) |i| vals[r][i] = qs.bf16ToF32(data[r * N + i]);
         }
         const src = m.mlx_array_new_data(@ptrCast(&data), &sh, 2, .bfloat16);
         defer _ = m.mlx_array_free(src);
-        try Check.verify(src, keys, s);
+        try Check.verifyFloat(src, vals, s);
     }
 
-    // 3. float16 (ties, -0.0/+0.0, +/-inf, multiple NaNs)
+    // 3. float16 (ties, +0.0 ties, +/-inf, multiple NaNs)
     {
         var data: [ROWS * N]f16 = undefined;
-        var keys: [ROWS][N]u32 = undefined;
+        var vals: [ROWS][N]f32 = undefined;
         for (0..ROWS) |r| {
             for (0..N) |i| {
                 const raw: i32 = @as(i32, @intCast(((i * 53 + r * 127 + 9) % 59))) - 29;
@@ -1855,13 +1872,13 @@ test "gpu: #667 qs_elem_slice4b bitonic large argsort (init, local_block, step_g
             data[r * N + 811] = std.math.nan(f16);
             data[r * N + 1090] = -std.math.inf(f16);
             data[r * N + 123] = std.math.inf(f16);
-            data[r * N + 509] = -0.0;
+            data[r * N + 509] = 0.0;
             data[r * N + 514] = 0.0;
-            for (0..N) |i| keys[r][i] = elemSlice4bFloatSortKey(@floatCast(data[r * N + i]));
+            for (0..N) |i| vals[r][i] = @floatCast(data[r * N + i]);
         }
         const src = m.mlx_array_new_data(@ptrCast(&data), &sh, 2, .float16);
         defer _ = m.mlx_array_free(src);
-        try Check.verify(src, keys, s);
+        try Check.verifyFloat(src, vals, s);
     }
 
     // 4. int32 (INT_MIN, INT_MAX, negatives, ties)
@@ -1881,7 +1898,7 @@ test "gpu: #667 qs_elem_slice4b bitonic large argsort (init, local_block, step_g
         }
         const src = m.mlx_array_new_data(@ptrCast(&data), &sh, 2, .int32);
         defer _ = m.mlx_array_free(src);
-        try Check.verify(src, keys, s);
+        try Check.verifyInt(src, keys, s);
     }
 
     // 5. uint32 (0, UINT_MAX, high-bit values, ties — exercises raw uint key path)
@@ -1901,7 +1918,7 @@ test "gpu: #667 qs_elem_slice4b bitonic large argsort (init, local_block, step_g
         }
         const src = m.mlx_array_new_data(@ptrCast(&data), &sh, 2, .uint32);
         defer _ = m.mlx_array_free(src);
-        try Check.verify(src, keys, s);
+        try Check.verifyInt(src, keys, s);
     }
 }
 
@@ -2250,7 +2267,18 @@ test "gpu: #667 qs_elem_slice4b threefry_gen (bits, uniform, normal, randint) ex
             try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got_vec[tid])));
         }
 
-        // bf16 & f16 scalar bounds
+        // bf16 & f16 scalar bounds against stock MLX 0.33.0 oracle (random.cpp:152-157 computes in T).
+        // Current qs_threefry_gen rounds once from f32 (#1187); diverging elements are pinned with expectKnownRed.
+        const want_mlx_u_bf16 = [_]u16{
+            0xC010, 0xBE88, 0xC009, 0xC01D, 0x400A, 0xBFD4, 0xC008, 0xBF10,
+            0x3FF0, 0x4004, 0x3F08, 0xC057, 0x3EF0, 0x3FD8, 0xC018, 0xBFFA,
+            0x3FFC,
+        };
+        const want_mlx_u_f16 = [_]u16{
+            0xC081, 0xB410, 0xC048, 0xC0E9, 0x4056, 0xBEA8, 0xC044, 0xB870,
+            0x3F88, 0x4022, 0x3850, 0xC2B4, 0x3788, 0x3EC0, 0xC0C3, 0xBFCE,
+            0x3FF0,
+        };
         var u_bf = m.mlx_array_new();
         var u_h = m.mlx_array_new();
         defer {
@@ -2261,45 +2289,122 @@ test "gpu: #667 qs_elem_slice4b threefry_gen (bits, uniform, normal, randint) ex
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_uniform(&u_h, lo_sc, hi_sc, &sh, 1, .float16, key, s));
         const got_bf = try elemSlice4bEvalAndReadBf16(u_bf, N);
         const got_h = try elemSlice4bEvalAndReadF16(u_h, N);
+        var bf_red: usize = 0;
+        var f16_red: usize = 0;
         for (0..N) |tid| {
             const u = elemSlice4bThreefryUnit(k0, k1, @intCast(tid), N);
             const val: f32 = ((hi_sc_v - lo_sc_v) * u) + lo_sc_v;
-            try std.testing.expectEqual(qs.f32ToBf16(val), got_bf[tid]);
-            const want_h: f16 = @floatCast(val);
-            try std.testing.expectEqual(@as(u16, @bitCast(want_h)), @as(u16, @bitCast(got_h[tid])));
+            const obs_bf = qs.f32ToBf16(val);
+            if (want_mlx_u_bf16[tid] == obs_bf) {
+                try std.testing.expectEqual(want_mlx_u_bf16[tid], got_bf[tid]);
+            } else {
+                try elemSlice4bExpectKnownRed(u16, want_mlx_u_bf16[tid], obs_bf, got_bf[tid]);
+                bf_red += 1;
+            }
+            const obs_h: u16 = @bitCast(@as(f16, @floatCast(val)));
+            const got_h_u: u16 = @bitCast(got_h[tid]);
+            if (want_mlx_u_f16[tid] == obs_h) {
+                try std.testing.expectEqual(want_mlx_u_f16[tid], got_h_u);
+            } else {
+                try elemSlice4bExpectKnownRed(u16, want_mlx_u_f16[tid], obs_h, got_h_u);
+                f16_red += 1;
+            }
         }
+        try std.testing.expectEqual(@as(usize, 7), bf_red);
+        try std.testing.expectEqual(@as(usize, 10), f16_red);
     }
 
-    // 3. mode=2: mlx_random_normal for f32, bf16, f16
-    //    (a) loc=0, scale=1, N=4096: zero cancellation -> strict ULP bound on qs_erfinv (hits both |t|>6.125 and |t|<=6.125).
-    //    (b) loc=-1.25, scale=2.5, N=64: exercises affine loc + scale*sqrt(2)*sample and bf16/f16 casts.
+    // 3. mode=2: mlx_random_normal for f32, bf16, f16 against stock MLX 0.33.0 oracle (zero tolerances).
+    //    (a) loc=0, scale=1, N=4096: verifies exact Threefry inputs hit both |t|>6.125 (5 tail indices) and
+    //        |t|<=6.125 branches, checks finite outputs on every GPU, and pins exact stock MLX 0.33.0 f32 bits
+    //        on native Apple Silicon (supportsNax; paravirtual Metal log differs until #919 lands). Full 4096-elem
+    //        bit-exact stock-MLX parity also runs via scripts/abi/parity-cases.tsv (mlx_random_normal 64x64).
+    //    (b) loc=-1.25, scale=2.5, N=64: pins exact stock MLX 0.33.0 f32 bits on native Apple Silicon and pins
+    //        bf16/f16 single-rounding divergences (#1187) with expectKnownRed against stock MLX 0.33.0 T-math bits.
     {
+        var has_native_metal_log = false;
+        if (qs.Device.initBackend(.metal)) |dev_val| {
+            var dev = dev_val;
+            has_native_metal_log = dev.info.supportsNax();
+            dev.deinit();
+        } else |_| {}
+
         const N0: usize = 4096;
         const sh0 = [_]c_int{N0};
         var z0 = m.mlx_array_new();
         defer _ = m.mlx_array_free(z0);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_normal(&z0, &sh0, 1, .float32, 0.0, 1.0, key, s));
+        try elemSlice4aExpectShape(z0, &.{N0});
         const got0 = try elemSlice4aEvalAndRead(f32, z0, N0);
+
+        // Exact stock MLX 0.33.0 f32 bits for the 5 |t| > 6.125 tail indices and first 16 body indices.
+        const mlx_n4096_tails = [_]struct { idx: usize, bits: u32 }{
+            .{ .idx = 582, .bits = 0xC05B10A2 },
+            .{ .idx = 1552, .bits = 0xC0587306 },
+            .{ .idx = 2174, .bits = 0x405868F8 },
+            .{ .idx = 3891, .bits = 0x4054AC03 },
+            .{ .idx = 3899, .bits = 0x4051B5E9 },
+        };
+        const mlx_n4096_head16 = [_]u32{
+            0xBE8F8012, 0x3F8E5E44, 0xBF3F9283, 0xBFF2C6EE,
+            0x400D0215, 0xBF73B739, 0x3F8E3AEB, 0x3F58F160,
+            0x3FA10893, 0xBF0D156E, 0xBF7A078E, 0x3ED71F4E,
+            0xBD9B3FA5, 0x3F600F83, 0x3F2BF521, 0x3F0D4273,
+        };
         var tail_hits: usize = 0;
         var body_hits: usize = 0;
         for (0..N0) |tid| {
+            try std.testing.expect(std.math.isFinite(got0[tid]));
             const a: f32 = 2.0 * elemSlice4bThreefryUnit(k0, k1, @intCast(tid), N0) - @as(f32, 0x1.fffffep-1);
             const t = @log(@mulAdd(f32, a, -a, 1.0));
             if (@abs(t) > 6.125) tail_hits += 1 else body_hits += 1;
-            const sample = elemSlice4bErfinv(a);
-            const want: f32 = @as(f32, 1.4142135623730951) * sample;
-            const g_bits: u32 = @bitCast(got0[tid]);
-            const w_bits: u32 = @bitCast(want);
-            try std.testing.expectEqual(g_bits >> 31, w_bits >> 31);
-            const ulp = if (g_bits >= w_bits) g_bits - w_bits else w_bits - g_bits;
-            try std.testing.expect(ulp <= 8);
         }
-        try std.testing.expect(tail_hits > 0 and body_hits > 0);
+        try std.testing.expectEqual(@as(usize, 5), tail_hits);
+        try std.testing.expectEqual(@as(usize, N0 - 5), body_hits);
+        if (has_native_metal_log) {
+            for (mlx_n4096_tails) |tc| {
+                try std.testing.expectEqual(tc.bits, @as(u32, @bitCast(got0[tc.idx])));
+            }
+            for (mlx_n4096_head16, 0..) |want_bits, idx| {
+                try std.testing.expectEqual(want_bits, @as(u32, @bitCast(got0[idx])));
+            }
+        }
 
         const N: usize = 64;
         const sh = [_]c_int{N};
         const loc: f32 = -1.25;
         const scale: f32 = 2.5;
+        const want_mlx_n64_f32 = [_]u32{
+            0xC0B298B6, 0x3F758D50, 0xC0C385E4, 0xC004D721, 0xC011816E, 0xBFB4C29D, 0x40200D73, 0x40689DF0,
+            0xBFBB4F83, 0x3D636A80, 0xBF172516, 0xBFE3241D, 0x400124EC, 0xC0805D46, 0xC08E8372, 0xBFC2CC62,
+            0xBFA13319, 0x3FFE159C, 0xC0BEB4F7, 0x3E23A5C0, 0xC0852BF0, 0xC03BB1B6, 0xBFD08A08, 0xC06684F0,
+            0xC06B35CB, 0xBF8F8D35, 0x3FEE76DA, 0xBE335FD0, 0xBE722BD0, 0xBF88B784, 0xC04A03BD, 0xBED80F44,
+            0x3FB91398, 0x409A6138, 0x3F973600, 0x3FE0EFCA, 0x3F584514, 0xC0AFDC08, 0x40116CFC, 0xBFA2448A,
+            0xBFAC41ED, 0x400F3F3E, 0xC05A04BF, 0x3F653C48, 0xBEFDB208, 0xC0946EDE, 0xBDDEC130, 0x3F9980DC,
+            0xBF9F5879, 0xC07E225E, 0x4030C35C, 0xBFF54947, 0xC0932CC4, 0x3F981E98, 0xC072C923, 0xBE7CF440,
+            0x4090C517, 0xC0C0F974, 0xBF3C322D, 0xC01A49F5, 0xC05F7CCD, 0xC0C5A7CA, 0xC08624E4, 0xBED552DC,
+        };
+        const want_mlx_n64_bf16 = [_]u16{
+            0xC0B3, 0x3F74, 0xC0C3, 0xC005, 0xC012, 0xBFB5, 0x4020, 0x4068,
+            0xBFBB, 0x3D60, 0xBF17, 0xBFE3, 0x4001, 0xC080, 0xC08E, 0xBFC3,
+            0xBFA1, 0x3FFE, 0xC0BF, 0x3E20, 0xC085, 0xC03C, 0xBFD0, 0xC066,
+            0xC06B, 0xBF90, 0x3FEE, 0xBE30, 0xBE70, 0xBF89, 0xC04A, 0xBED8,
+            0x3FB8, 0x409A, 0x3F96, 0x3FE0, 0x3F58, 0xC0B0, 0x4011, 0xBFA2,
+            0xBFAC, 0x400F, 0xC05A, 0x3F64, 0xBEFE, 0xC094, 0xBDE0, 0x3F98,
+            0xBF9F, 0xC07E, 0x4030, 0xBFF5, 0xC094, 0x3F98, 0xC072, 0xBE80,
+            0x4091, 0xC0C1, 0xBF3C, 0xC01A, 0xC05F, 0xC0C5, 0xC086, 0xBED6,
+        };
+        const want_mlx_n64_f16 = [_]u16{
+            0xC594, 0x3BAC, 0xC61C, 0xC027, 0xC08C, 0xBDA6, 0x4100, 0x4346,
+            0xBDDA, 0x2B00, 0xB8BA, 0xBF19, 0x4009, 0xC403, 0xC474, 0xBE16,
+            0xBD0A, 0x3FF0, 0xC5F5, 0x3118, 0xC42A, 0xC1DE, 0xBE84, 0xC334,
+            0xC35A, 0xBC7C, 0x3F72, 0xB1A0, 0xB390, 0xBC46, 0xC250, 0xB6C0,
+            0x3DC8, 0x44D3, 0x3CB8, 0x3F08, 0x3AC0, 0xC57F, 0x408B, 0xBD12,
+            0xBD62, 0x407A, 0xC2D0, 0x3B2C, 0xB7EE, 0xC4A4, 0xAF00, 0x3CCC,
+            0xBCFB, 0xC3F1, 0x4186, 0xBFAA, 0xC49A, 0x3CC0, 0xC396, 0xB3E8,
+            0x4486, 0xC608, 0xB9E2, 0xC0D2, 0xC2FC, 0xC62D, 0xC431, 0xB6AA,
+        };
+
         var n_f32 = m.mlx_array_new();
         var n_bf = m.mlx_array_new();
         var n_h = m.mlx_array_new();
@@ -2314,16 +2419,37 @@ test "gpu: #667 qs_elem_slice4b threefry_gen (bits, uniform, normal, randint) ex
         const got_f32 = try elemSlice4aEvalAndRead(f32, n_f32, N);
         const got_bf = try elemSlice4bEvalAndReadBf16(n_bf, N);
         const got_h = try elemSlice4bEvalAndReadF16(n_h, N);
+        var n_bf_red: usize = 0;
+        var n_f16_red: usize = 0;
         for (0..N) |tid| {
-            const a: f32 = 2.0 * elemSlice4bThreefryUnit(k0, k1, @intCast(tid), N) - @as(f32, 0x1.fffffep-1);
-            const sample = elemSlice4bErfinv(a);
-            const scaled: f32 = (@as(f32, 1.4142135623730951) * scale) * sample;
-            const want: f32 = loc + scaled;
-            // Error bounded before loc+scaled cancellation (<= 8 ULP in metal::log inside qs_erfinv).
-            try std.testing.expectApproxEqAbs(want, got_f32[tid], 1e-6 * (@abs(loc) + @abs(scaled) + 1.0));
-            try std.testing.expectEqual(qs.f32ToBf16(got_f32[tid]), got_bf[tid]);
-            const want_h: f16 = @floatCast(got_f32[tid]);
-            try std.testing.expectEqual(@as(u16, @bitCast(want_h)), @as(u16, @bitCast(got_h[tid])));
+            try std.testing.expect(std.math.isFinite(got_f32[tid]));
+            if (has_native_metal_log) {
+                try std.testing.expectEqual(want_mlx_n64_f32[tid], @as(u32, @bitCast(got_f32[tid])));
+                // Current qs_threefry_gen casts f32 once to bf16/f16 instead of computing in T (#1187).
+                const mlx_f32_val: f32 = @bitCast(want_mlx_n64_f32[tid]);
+                const obs_bf = qs.f32ToBf16(mlx_f32_val);
+                if (want_mlx_n64_bf16[tid] == obs_bf) {
+                    try std.testing.expectEqual(want_mlx_n64_bf16[tid], got_bf[tid]);
+                } else {
+                    try elemSlice4bExpectKnownRed(u16, want_mlx_n64_bf16[tid], obs_bf, got_bf[tid]);
+                    n_bf_red += 1;
+                }
+                const obs_h: u16 = @bitCast(@as(f16, @floatCast(mlx_f32_val)));
+                const got_h_u: u16 = @bitCast(got_h[tid]);
+                if (want_mlx_n64_f16[tid] == obs_h) {
+                    try std.testing.expectEqual(want_mlx_n64_f16[tid], got_h_u);
+                } else {
+                    try elemSlice4bExpectKnownRed(u16, want_mlx_n64_f16[tid], obs_h, got_h_u);
+                    n_f16_red += 1;
+                }
+            } else {
+                try std.testing.expect(std.math.isFinite(qs.bf16ToF32(got_bf[tid])));
+                try std.testing.expect(std.math.isFinite(@as(f32, @floatCast(got_h[tid]))));
+            }
+        }
+        if (has_native_metal_log) {
+            try std.testing.expect(n_bf_red > 0);
+            try std.testing.expect(n_f16_red > 0);
         }
     }
 

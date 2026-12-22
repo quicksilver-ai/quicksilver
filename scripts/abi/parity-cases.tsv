@@ -507,8 +507,9 @@ default.bits	mlx_random_seed+mlx_random_bits	random_bits_default	2	uint16	17x2	1
 split.left	mlx_random_key+mlx_random_split	random_split	0	uint32	2	123
 split.right	mlx_random_key+mlx_random_split	random_split	1	uint32	2	123
 mlx_random_bits	mlx_random_key+mlx_random_bits	random_bits	1	uint8	17x2	123
+random_bits.u32	mlx_random_key+mlx_random_bits	random_bits	4	uint32	17x2	123
 mlx_random_uniform	mlx_random_key+mlx_array_new_float+mlx_random_uniform	random_uniform	-	float32	17x2	123
-mlx_random_normal	mlx_random_key+mlx_random_normal	random_normal	-	float32	17x2	123
+mlx_random_normal	mlx_random_key+mlx_random_normal	random_normal	-	float32	64x64	123
 mlx_random_randint	mlx_random_key+mlx_array_new_int+mlx_random_randint	random_randint	-	int32	17x2	123
 mlx_random_categorical	mlx_random_key+mlx_random_categorical	random_categorical	-	float32	2x17	23,123
 mlx_random_categorical_shape	mlx_random_key+mlx_random_categorical_shape	random_categorical_shape	-	float32	2x17	23,123
