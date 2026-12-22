@@ -9341,4 +9341,71 @@ pub const rows = [_]Row{
             .tests_reached = .{},
         },
     },
+    .{
+        // Single license-gate caller boundary (license-gate rev 3 Invariant 4, #250/#1008):
+        // confines `publishLicenseGate` to `publish_gate.zig`, `main.zig:validatePublishPackage`,
+        // and `main.zig:cmdLicenses` (zero allow entries).
+        .id = "LG-1",
+        .added_by = "license-gate-r3",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/publish_gate.zig" },
+            .{ .path = "packages/quickpack/src/main.zig", .decl = "validatePublishPackage" },
+            .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdLicenses" },
+        },
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "publishLicenseGate" },
+                },
+            },
+        },
+    },
+    .{
+        // Single license-gate decider boundary (license-gate rev 3 Invariant 4, #250/#1008):
+        // confines `checkPackageTree`, `checkPackageLicense`, and `coverEntry` to `license.zig`
+        // and `publish_gate.zig` (zero allow entries; tests excluded).
+        .id = "LG-2",
+        .added_by = "license-gate-r3",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/license.zig" },
+            .{ .path = "packages/quickpack/src/publish_gate.zig" },
+        },
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "checkPackageTree" },
+                    .{ .exact = "checkPackageLicense" },
+                    .{ .exact = "coverEntry" },
+                },
+            },
+        },
+    },
+    .{
+        // Single license-policy reader boundary (license-gate rev 3 D1 / Invariant 4, #250/#1008):
+        // forbids reading `license_policy` outside manifest parsing, `validatePublishPackage`,
+        // and `cmdLicenses` (`install`/`adapt`/`scan` never read it).
+        .id = "LG-3",
+        .added_by = "license-gate-r3",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/manifest.zig" },
+            .{ .path = "packages/quickpack/src/main.zig", .decl = "validatePublishPackage" },
+            .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdLicenses" },
+        },
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "license_policy" },
+                },
+            },
+        },
+    },
 };
