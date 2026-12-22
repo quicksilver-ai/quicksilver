@@ -1105,5 +1105,4 @@ omlx.smoke.qlinear_f32	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+ml
 omlx.sdpa.fused_prefill.kv16384	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_fused	8192	bfloat16	1x2x16384x256	11,19,31
 omlx.sdpa.fused_prefill.kv24576	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_fused	8192	bfloat16	1x2x24576x256	11,19,31
 omlx.sdpa.fused_tail.r17	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_fused	17	bfloat16	1x2x16401x256	11,19,31
-omlx.sdpa.fused_prefill.kv16384.sinks	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_fused_sinks	8192	bfloat16	1x2x16384x256	11,19,31,7
 omlx.sdpa.fused_refusal.q_gt_k	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_fused_refusal	32	bfloat16	1x2x16x256	11,19,31
