@@ -547,29 +547,50 @@ test "quickgroup-rdna-attn: qsaTopkRef mode 0 (dense), mode 1 (bitonic), mode 2 
         var prng = std.Random.DefaultPrng.init(0x5153_5153_4154_504b);
         const rng = prng.random();
 
-        for ([_]struct { nv: u32, ncols: u32 }{
-            .{ .nv = 513, .ncols = 1025 },
-            .{ .nv = 1025, .ncols = 1025 },
-            .{ .nv = 2051, .ncols = 2051 },
+        for ([_]struct { nv: u32, ncols: u32, kind: enum { random_specials, signed_zero_tie, exact_boundary, bin1_low_byte } }{
+            .{ .nv = 513, .ncols = 1025, .kind = .random_specials },
+            .{ .nv = 1025, .ncols = 1025, .kind = .signed_zero_tie },
+            .{ .nv = 1026, .ncols = 1026, .kind = .exact_boundary },
+            .{ .nv = 1027, .ncols = 1027, .kind = .bin1_low_byte },
+            .{ .nv = 2051, .ncols = 2051, .kind = .random_specials },
         }) |tc| {
             const stride: u32 = @intCast(requiredRowStride(tc.nv));
             const scores = try a.alloc(f32, stride);
             defer a.free(scores);
             @memset(scores, 0.0);
-            for (0..tc.nv) |c| {
-                scores[c] = specials[rng.intRangeLessThan(usize, 0, specials.len)];
-            }
-            // Force exact -0.0 vs +0.0 boundary and exact tie at the 512 cutoff on tc.nv == 1025.
-            if (tc.nv == 1025) {
-                for (0..tc.nv) |c| {
-                    if (c < 200) {
-                        scores[c] = pos_zero; // 200 x +0.0
-                    } else if (c < 800) {
-                        scores[c] = neg_zero; // 600 x -0.0 (cutoff sits inside -0.0; lowest 312 cols win!)
-                    } else {
-                        scores[c] = neg_sub;
+            switch (tc.kind) {
+                .random_specials => {
+                    for (0..tc.nv) |c| {
+                        scores[c] = specials[rng.intRangeLessThan(usize, 0, specials.len)];
                     }
-                }
+                },
+                .signed_zero_tie => {
+                    // Force exact -0.0 vs +0.0 boundary and exact tie at the 512 cutoff.
+                    for (0..tc.nv) |c| {
+                        if (c < 200) {
+                            scores[c] = pos_zero; // 200 x +0.0
+                        } else if (c < 800) {
+                            scores[c] = neg_zero; // 600 x -0.0 (cutoff sits inside -0.0; lowest 312 cols win!)
+                        } else {
+                            scores[c] = neg_sub;
+                        }
+                    }
+                },
+                .exact_boundary => {
+                    // Exactly 512 keys in upper bin (2.0, top byte 0xc0) and rest in lower bin (1.0, 0xbf):
+                    // exercises exact `acc == rank` stop condition (`acc >= rank` vs `acc > rank`).
+                    for (0..tc.nv) |c| {
+                        scores[c] = if (c < TOPK) 2.0 else 1.0;
+                    }
+                },
+                .bin1_low_byte => {
+                    // Keys differ only in low byte (`0x01` vs `0x00`), with 600 keys at `0x01`:
+                    // exercises radix pass choosing `bin == 1` (`bin >= 1` vs `bin >= 2`).
+                    const one_ulp_above_one: f32 = @bitCast(@as(u32, 0x3f80_0001));
+                    for (0..tc.nv) |c| {
+                        scores[c] = if (c < 600) one_ulp_above_one else 1.0;
+                    }
+                },
             }
 
             const sel = try a.alloc(u32, ROW_SEL_STRIDE_U32);
@@ -584,7 +605,7 @@ test "quickgroup-rdna-attn: qsaTopkRef mode 0 (dense), mode 1 (bitonic), mode 2 
             try std.testing.expectEqual(oracle.threshold, sel[3]);
             try std.testing.expectEqualSlices(u32, &oracle_ids, sel[4 .. 4 + TOPK]);
 
-            if (tc.nv == 1025) {
+            if (tc.kind == .signed_zero_tie) {
                 // Verify +0.0 strictly beat -0.0 in OKEY and lowest 312 columns of -0.0 won (cols 0..511).
                 try std.testing.expectEqual(okey(neg_zero), sel[3]);
                 for (0..512) |i| try std.testing.expectEqual(@as(u32, @intCast(i)), sel[4 + i]);
