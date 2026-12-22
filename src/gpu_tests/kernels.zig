@@ -903,23 +903,23 @@ test "gpu: quickgroup-fusion standalone RDNA routing kernels bit-exact parity vs
 
             try ref.pfGemmMoeGroup(ids, w, ref_einfo, ref_st, ref_sw, ref_ts, &ref_tc, ref_t16, ref_t32, tc.c, tc.k, tc.e);
 
-            var b_ids = try qs.Buffer.alloc(ctx.dev, total * @sizeOf(u32));
+            var b_ids = try ctx.allocBuffer(total * @sizeOf(u32));
             defer b_ids.deinit();
-            var b_w = try qs.Buffer.alloc(ctx.dev, total * @sizeOf(f32));
+            var b_w = try ctx.allocBuffer(total * @sizeOf(f32));
             defer b_w.deinit();
-            var b_einfo = try qs.Buffer.alloc(ctx.dev, 2 * @as(usize, tc.e) * @sizeOf(u32));
+            var b_einfo = try ctx.allocBuffer(2 * @as(usize, tc.e) * @sizeOf(u32));
             defer b_einfo.deinit();
-            var b_st = try qs.Buffer.alloc(ctx.dev, total * @sizeOf(u32));
+            var b_st = try ctx.allocBuffer(total * @sizeOf(u32));
             defer b_st.deinit();
-            var b_sw = try qs.Buffer.alloc(ctx.dev, total * @sizeOf(f32));
+            var b_sw = try ctx.allocBuffer(total * @sizeOf(f32));
             defer b_sw.deinit();
-            var b_ts = try qs.Buffer.alloc(ctx.dev, total * @sizeOf(u32));
+            var b_ts = try ctx.allocBuffer(total * @sizeOf(u32));
             defer b_ts.deinit();
-            var b_tc = try qs.Buffer.alloc(ctx.dev, 2 * @sizeOf(u32));
+            var b_tc = try ctx.allocBuffer(2 * @sizeOf(u32));
             defer b_tc.deinit();
-            var b_t16 = try qs.Buffer.alloc(ctx.dev, t16_cap * @sizeOf(u32));
+            var b_t16 = try ctx.allocBuffer(t16_cap * @sizeOf(u32));
             defer b_t16.deinit();
-            var b_t32 = try qs.Buffer.alloc(ctx.dev, t32_cap * @sizeOf(u32));
+            var b_t32 = try ctx.allocBuffer(t32_cap * @sizeOf(u32));
             defer b_t32.deinit();
 
             @memcpy(b_ids.sliceAs(u32, total).?, ids);
@@ -975,15 +975,15 @@ test "gpu: quickgroup-fusion standalone RDNA routing kernels bit-exact parity vs
         var ref_ucnt: u32 = 0;
         try ref.moeDedup(&topk, &ref_uids, &ref_umask, &ref_uslots, &ref_ucnt, 4, 4, 64);
 
-        var b_in = try qs.Buffer.alloc(ctx.dev, topk.len * @sizeOf(u32));
+        var b_in = try ctx.allocBuffer(topk.len * @sizeOf(u32));
         defer b_in.deinit();
-        var b_uids = try qs.Buffer.alloc(ctx.dev, 64 * @sizeOf(u32));
+        var b_uids = try ctx.allocBuffer(64 * @sizeOf(u32));
         defer b_uids.deinit();
-        var b_umask = try qs.Buffer.alloc(ctx.dev, 64 * @sizeOf(u32));
+        var b_umask = try ctx.allocBuffer(64 * @sizeOf(u32));
         defer b_umask.deinit();
-        var b_uslots = try qs.Buffer.alloc(ctx.dev, 64 * @sizeOf(u32));
+        var b_uslots = try ctx.allocBuffer(64 * @sizeOf(u32));
         defer b_uslots.deinit();
-        var b_ucnt = try qs.Buffer.alloc(ctx.dev, @sizeOf(u32));
+        var b_ucnt = try ctx.allocBuffer(@sizeOf(u32));
         defer b_ucnt.deinit();
         @memcpy(b_in.sliceAs(u32, topk.len).?, &topk);
 
@@ -1023,7 +1023,7 @@ test "gpu: quickgroup-fusion standalone RDNA routing kernels bit-exact parity vs
         try ref.moeDedup(&topk8, &ref_uids, &ref_umask, &ref_uslots, &ref_ucnt, 8, 8, 64);
         try std.testing.expect(ref_ucnt > 32);
 
-        var b_in8 = try qs.Buffer.alloc(ctx.dev, topk8.len * @sizeOf(u32));
+        var b_in8 = try ctx.allocBuffer(topk8.len * @sizeOf(u32));
         defer b_in8.deinit();
         @memcpy(b_in8.sliceAs(u32, topk8.len).?, &topk8);
 
@@ -1055,13 +1055,13 @@ test "gpu: quickgroup-fusion standalone RDNA routing kernels bit-exact parity vs
         var ref_hr: [10]u32 = undefined;
         try ref.headPickTopH(&pv, &pi, &ref_hc, &ref_hr, 1, 10, 10);
 
-        var b_pv = try qs.Buffer.alloc(ctx.dev, pv.len * @sizeOf(f32));
+        var b_pv = try ctx.allocBuffer(pv.len * @sizeOf(f32));
         defer b_pv.deinit();
-        var b_pi = try qs.Buffer.alloc(ctx.dev, pi.len * @sizeOf(u32));
+        var b_pi = try ctx.allocBuffer(pi.len * @sizeOf(u32));
         defer b_pi.deinit();
-        var b_hc = try qs.Buffer.alloc(ctx.dev, 10 * @sizeOf(u32));
+        var b_hc = try ctx.allocBuffer(10 * @sizeOf(u32));
         defer b_hc.deinit();
-        var b_hr = try qs.Buffer.alloc(ctx.dev, 10 * @sizeOf(u32));
+        var b_hr = try ctx.allocBuffer(10 * @sizeOf(u32));
         defer b_hr.deinit();
         @memcpy(b_pv.sliceAs(f32, pv.len).?, &pv);
         @memcpy(b_pi.sliceAs(u32, pi.len).?, &pi);
@@ -1100,13 +1100,13 @@ test "gpu: quickgroup-fusion standalone RDNA routing kernels bit-exact parity vs
         }
         try ref.headPickTopH(pv_big, pi_big, ref_hc_big, ref_hr_big, 2, 1940, 32);
 
-        var b_pvb = try qs.Buffer.alloc(ctx.dev, pv_big.len * @sizeOf(f32));
+        var b_pvb = try ctx.allocBuffer(pv_big.len * @sizeOf(f32));
         defer b_pvb.deinit();
-        var b_pib = try qs.Buffer.alloc(ctx.dev, pi_big.len * @sizeOf(u32));
+        var b_pib = try ctx.allocBuffer(pi_big.len * @sizeOf(u32));
         defer b_pib.deinit();
-        var b_hcb = try qs.Buffer.alloc(ctx.dev, 2 * 32 * @sizeOf(u32));
+        var b_hcb = try ctx.allocBuffer(2 * 32 * @sizeOf(u32));
         defer b_hcb.deinit();
-        var b_hrb = try qs.Buffer.alloc(ctx.dev, 2 * 32 * @sizeOf(u32));
+        var b_hrb = try ctx.allocBuffer(2 * 32 * @sizeOf(u32));
         defer b_hrb.deinit();
         @memcpy(b_pvb.sliceAs(f32, pv_big.len).?, pv_big);
         @memcpy(b_pib.sliceAs(u32, pi_big.len).?, pi_big);
@@ -1153,11 +1153,11 @@ test "gpu: quickgroup-fusion standalone RDNA routing kernels bit-exact parity vs
             var ref_out: [256]u32 = undefined;
             try ref.headPickTop4x64(pv, pi, &ref_out, 1, nc);
 
-            var b_pv = try qs.Buffer.alloc(ctx.dev, @as(usize, nc) * @sizeOf(f32));
+            var b_pv = try ctx.allocBuffer(@as(usize, nc) * @sizeOf(f32));
             defer b_pv.deinit();
-            var b_pi = try qs.Buffer.alloc(ctx.dev, @as(usize, nc) * @sizeOf(u32));
+            var b_pi = try ctx.allocBuffer(@as(usize, nc) * @sizeOf(u32));
             defer b_pi.deinit();
-            var b_out = try qs.Buffer.alloc(ctx.dev, 256 * @sizeOf(u32));
+            var b_out = try ctx.allocBuffer(256 * @sizeOf(u32));
             defer b_out.deinit();
             @memcpy(b_pv.sliceAs(f32, nc).?, pv);
             @memcpy(b_pi.sliceAs(u32, nc).?, pi);
@@ -1228,13 +1228,13 @@ test "gpu: quickgroup-llm qs_llm_argmax_partials_f32 bit-exact parity vs llm_ref
             defer alloc.free(ref_val);
             try qs.llm_ref.greedyArgmaxPartials(pval, pid, ref_id, ref_val, b, n);
 
-            var b_val = try qs.Buffer.alloc(c.dev, total * @sizeOf(f32));
+            var b_val = try c.allocBuffer(total * @sizeOf(f32));
             defer b_val.deinit();
-            var b_id = try qs.Buffer.alloc(c.dev, total * @sizeOf(u32));
+            var b_id = try c.allocBuffer(total * @sizeOf(u32));
             defer b_id.deinit();
-            var b_out_id = try qs.Buffer.alloc(c.dev, @as(usize, b) * @sizeOf(u32));
+            var b_out_id = try c.allocBuffer(@as(usize, b) * @sizeOf(u32));
             defer b_out_id.deinit();
-            var b_out_val = try qs.Buffer.alloc(c.dev, @as(usize, b) * @sizeOf(f32));
+            var b_out_val = try c.allocBuffer(@as(usize, b) * @sizeOf(f32));
             defer b_out_val.deinit();
 
             @memcpy(b_val.sliceAs(f32, total).?, pval[0..total]);
