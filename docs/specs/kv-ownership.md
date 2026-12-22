@@ -1,7 +1,7 @@
 # KV-Cache Validity and Single-Owner Ledger Specification
 
 Status: design (`#225`, parent `#111`). The `Ledger` (section 4) and its tests in `src/tests.zig` have landed. Section 5 says which lanes have landed and which are planned. Checked against fd33ab65 on 2026-12-21. "We" is the Quicksilver maintainers. We checked the Lane A `KvPool` sentences against 84df38f4 on 2026-12-22. We checked sections 3 and 4 against 2c5ec40e on 2026-12-22. We checked the `KvPool` and `*ForTest` sentences in sections 2, 5 and 8 against 8b0c2aa6 on 2026-12-22.  
-Implementation root: `src/kv/ledger.zig` (`quicksilver.kv.Ledger`)
+Implementation root: `packages/quickcache/src/ledger.zig` (`quickcache.Ledger`, re-exported as `quicksilver.kv.Ledger`)
 
 ## 1. Core Invariant
 
@@ -11,9 +11,9 @@ A GPU dispatch binds KV-cache memory **only** through a lease constructed by the
 2. **Write exclusivity**: a lease writes only contiguous new positions `[start_pos, start_pos + append)` in physical pages that its sequence holds exclusively (`refs == 1`). Writing into a shared page (`refs > 1`) first performs a copy-on-write copy of `[page_start, write_pos)` to a freshly allocated private page inside the same command buffer.
 3. **In-flight residency**: every physical page referenced by a lease (read pages, write pages, and copy-on-write source pages) stays pinned (`pins > 0`) from bind until the owning `Step` completes the lease (except after `abandonFaulted()`; see [section 4](#4-frozen-ledger-api-srckvledgerzig)).
 
-## 2. Single Owner: `quicksilver.kv.Ledger`
+## 2. Single Owner: `quickcache.Ledger` (`packages/quickcache`)
 
-`src/kv/ledger.zig` is pure host code with zero GPU dependencies. A model or runtime creates **one** `Ledger` instance; `quickbatch.Scheduler`, `quickbatch.RadixPrefixCache`, the planned Lane A `KvPool`, and C-ABI v2 handles all borrow that same `*Ledger`. This sharing is planned for Lanes A and C; [section 5](#5-integration-architecture-lanes-a-b-c) says what has landed.
+`packages/quickcache/src/ledger.zig` is pure host code with zero GPU dependencies (re-exported in core as `quicksilver.kv.Ledger`). A model or runtime creates **one** `Ledger` instance declaring `state_kinds` (`.attention_only` or `.hybrid`, with no default); `quickbatch.Scheduler`, `RadixPrefixCache` (moving into `packages/quickcache` in `#409` step 2B), the planned Lane A `KvPool`, and C-ABI handles all borrow that same `*Ledger`. This sharing is planned for Lanes A and C; [section 5](#5-integration-architecture-lanes-a-b-c) says what has landed.
 
 | Fact | Owner Rule |
 |---|---|
@@ -46,7 +46,7 @@ A GPU dispatch binds KV-cache memory **only** through a lease constructed by the
 
 Only `bind()` increments `pins` and only `complete(token, outcome)` decrements `pins` (`abandonFaulted()` intentionally leaves pinned pages quarantined out of `free_pages`). There is no public `unpin(page_id)`.
 
-## 4. Frozen Ledger API (`src/kv/ledger.zig`)
+## 4. Frozen Ledger API (`packages/quickcache/src/ledger.zig`)
 
 - Lifecycle & Affinity:
   - `Ledger.init(allocator, LedgerConfig) !Ledger`, `deinit()`, `close() !void` (refuses while `activeLeaseCount() > 0`; closed ledger refuses `open`, `bind`, `rewind`, `attachPrefix`, `retainCommittedPages`, `retainRadixPage`).
@@ -55,8 +55,9 @@ Only `bind()` increments `pins` and only `complete(token, outcome)` decrements `
   - `releaseOwnerForHandoff() !void` (callable only by the current owner while 0 leases are active) + `claimOwnerThread() !void` (callable only while unowned after an externally ordered happens-before handoff; rejects theft with `error.WrongThread`).
 - Sequence & Prefix Operations:
   - `open() !SeqHandle`
-  - `rewind(handle, target_len) !RewindResult`
-  - `attachPrefix(handle, page_ids, request_tokens) !u32` (verifies every token in each candidate page against ledger `committed_tokens`; stops at first mismatch).
+  - `recordRecurrentCheckpoint(handle, token_pos, state_handle) !void` (`.hybrid` only; refused with `InvalidConfig` on `.attention_only`)
+  - `rewind(handle, target_len) !RewindResult` (delegates final restored position to `restore_point.restorePoint`, returning `{ new_len, rewound_tokens, freed_pages, recurrent_handle }`)
+  - `attachPrefixWithCheckpoint(handle, page_ids, request_tokens, checkpoint) !RestorePoint` and `attachPrefix(handle, page_ids, request_tokens) !u32` (verifies every token in each candidate page against ledger `committed_tokens` and delegates final restored position to `restore_point.restorePoint`).
   - `retainCommittedPages(handle, max_tokens, out_pages) !u32`, `retainRadixPage(page_id) !void`, `releaseRadixPage(page_id) !void`
   - `end(handle, keep_len, out_donated_pages) !EndResult` (`keep_len > 0` returns `ActiveLease` while leases are open and `InvalidState` if `.failed` or faulted).
 - Lease Execution:
@@ -71,7 +72,7 @@ Only `bind()` increments `pins` and only `complete(token, outcome)` decrements `
 
 ## 5. Integration Architecture (Lanes A, B, C)
 
-This section owns what has landed and what is planned. Landed: the `Ledger` (section 4) and its tests, `#409` step 1 (deleted the legacy `src/ext/kv_pool.zig`, `llm.KV` and `Step.appendKV`, and fenced raw `ext.llm.ropePagedKvAppend`/`ext.llm.pagedGqaAttention` behind `builtin.is_test`-only `*ForTest` helpers), and `#225` phase 2 part 3 (monotonic `Context.queueId()` and `Step`-owned `{ledger, token}` lease binding via `Step.bindKv` with owner-thread completion in `Step.wait`/`Step.finish`/`Step.abortRecording`). Planned: `KvPool`, `pagedAppend`/`pagedAttention`/`src/kv/kernels.zig` (Lane A remainder), Lane B, and the Lane C items marked Planned below.
+This section owns what has landed and what is planned. Landed: `packages/quickcache` (`Ledger`, `RecurrentStateSlot`, `restorePoint`, and standalone tests, `#409` step 2A; re-exported via `src/kv/root.zig`), `#409` step 1 (deleted the legacy `src/ext/kv_pool.zig`, `llm.KV` and `Step.appendKV`, and fenced raw `ext.llm.ropePagedKvAppend`/`ext.llm.pagedGqaAttention` behind `builtin.is_test`-only `*ForTest` helpers), and `#225` phase 2 part 3 (monotonic `Context.queueId()` and `Step`-owned `{ledger, token}` lease binding via `Step.bindKv` with owner-thread completion in `Step.wait`/`Step.finish`/`Step.abortRecording`). Planned: `#409` step 2B (move `RadixPrefixCache` into `packages/quickcache` and wire `quickbatch`), `KvPool`, `pagedAppend`/`pagedAttention`/`src/kv/kernels.zig` (Lane A remainder), Lane B, and the Lane C items marked Planned below.
 
 - **Lane A (ledger-backed `KvPool`, `Step`, `DoubleBufferedScheduler`, contiguous mode)**: Partially landed (`Step.bindKv` + owner-thread lease completion landed; `KvPool`, `pagedAppend`, `pagedAttention`, `src/kv/kernels.zig`, and `DoubleBufferedScheduler` migration remain planned; `DoubleBufferedScheduler.submitAsync` still takes `*CommandBuffer` in `src/ext/scheduler.zig`).
   - `KvPool` borrows `*Ledger`, binds it to one `Context` queue, owns the layer K/V device buffers, and exposes the only encode path.
