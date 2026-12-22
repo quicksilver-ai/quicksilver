@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Row family `mem` (MEM-2, MEM-P1, MEM-P1a, MEM-P1b) and its tests.
+//! Row family `mem` (MEM-2, MEM-P1, MEM-P1a, MEM-P1b, MEM-P2, MEM-P2a, MEM-P2b) and its tests.
 
 const root = @import("../root.zig");
 const Row = root.Row;
@@ -122,13 +122,84 @@ pub const rows = [_]Row{
             },
         },
     },
+    .{
+        // Retired Phase 2 GPU memory names (#1121 P2): `Buffer.allocCovered` replaced by
+        // `Context.allocBufferWithPolicy`, `AlignedWeightArena` auto-commits & drops
+        // `takeResidencyDirty`/`evictFromResidency`, `makeResident`/`makeAllShardsResident`
+        // renamed to `wire`/`wireAll`, `wrapExternalResident` replaced by `wrapAndWire`.
+        .id = "MEM-P2",
+        .added_by = "gpu-memory-class-1121-p2",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{},
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "allocCovered" },
+                    .{ .exact = "takeResidencyDirty" },
+                    .{ .exact = "evictFromResidency" },
+                    .{ .exact = "makeResident" },
+                    .{ .exact = "makeAllShardsResident" },
+                    .{ .exact = "wrapExternalResident" },
+                },
+            },
+        },
+    },
+    .{
+        // Phase 2 `fallbackContext` ban (#1121 P2): only the `builtin.is_test`-gated definition
+        // in `src/lifecycle/hold.zig` may name `fallbackContext` outside test blocks.
+        .id = "MEM-P2a",
+        .added_by = "gpu-memory-class-1121-p2",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "src/lifecycle/hold.zig", .decl = "fallbackContext" },
+        },
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "fallbackContext" },
+                },
+            },
+        },
+    },
+    .{
+        // Phase 2 bare fallback-binding constructor ban (#1121 P2): forbids re-declaring
+        // `Buffer.alloc`, `Buffer.allocDomain`, `WrapCache.init`, `WrapCache.initWithVTable`,
+        // `Arena.init`, `AlignedWeightArena.init`, and `DoubleBufferedScheduler.init`.
+        .id = "MEM-P2b",
+        .added_by = "gpu-memory-class-1121-p2",
+        .scope = &.{
+            "src/buffer.zig",
+            "src/arena.zig",
+            "src/weights.zig",
+            "src/ext/scheduler.zig",
+        },
+        .owners = &.{},
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "alloc" },
+                    .{ .exact = "allocDomain" },
+                    .{ .exact = "init" },
+                    .{ .exact = "initWithVTable" },
+                },
+                .fn_decls_only = true,
+            },
+        },
+    },
 };
 
-test "MEM-P1 / MEM-P1a / MEM-P1b: bans retired P1 memory names (#1121)" {
+test "MEM-P1 / MEM-P1a / MEM-P1b / MEM-P2 / MEM-P2a / MEM-P2b: bans retired P1/P2 memory names (#1121)" {
     const std = @import("std");
     const zc = @import("../root.zig");
     const th = @import("../tests.zig");
     const NO_ALLOW = th.NO_ALLOW;
+    const expectSingleFinding = th.expectSingleFinding;
     const expectCleanParse = th.expectCleanParse;
     const findLiveRow = th.findLiveRow;
     const a = std.testing.allocator;
@@ -187,5 +258,55 @@ test "MEM-P1 / MEM-P1a / MEM-P1b: bans retired P1 memory names (#1121)" {
         var rep_ok = try zc.checkSource(a, "src/weights.zig", ok_call, &p1b_rows, NO_ALLOW);
         defer rep_ok.deinit(a);
         try std.testing.expectEqual(@as(usize, 0), rep_ok.findings.items.len);
+    }
+
+    // 5. MEM-P2 forbids retired Phase 2 GPU memory names outside tests.
+    const mem_p2 = findLiveRow("MEM-P2") orelse return error.MissingRow;
+    const p2_rows = [_]zc.Row{mem_p2};
+    for ([_][]const u8{
+        "pub fn f(b: anytype) void { _ = b.allocCovered; }\n",
+        "pub fn f(a: anytype) bool { return a.takeResidencyDirty(); }\n",
+        "pub fn f(a: anytype) bool { return a.evictFromResidency(); }\n",
+        "pub fn f(s: anytype) void { _ = s.makeResident(); }\n",
+        "pub fn f(s: anytype) void { _ = s.makeAllShardsResident(); }\n",
+        "pub fn f(w: anytype) void { _ = w.wrapExternalResident; }\n",
+    }) |bad_src| {
+        try expectCleanParse(a, bad_src);
+        var rep = try zc.checkSource(a, "src/foo.zig", bad_src, &p2_rows, NO_ALLOW);
+        defer rep.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
+        try std.testing.expectEqualStrings("MEM-P2", rep.findings.items[0].row_id);
+    }
+
+    // 6. MEM-P2a forbids `fallbackContext` outside its test-gated owner in src/lifecycle/hold.zig.
+    const mem_p2a = findLiveRow("MEM-P2a") orelse return error.MissingRow;
+    const p2a_rows = [_]zc.Row{mem_p2a};
+    {
+        var st = try zc.rules.RunState.init(a, &p2a_rows, NO_ALLOW);
+        defer st.deinit(a);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        try zc.rules.checkBytes(a, "src/lifecycle/hold.zig", "pub fn fallbackContext() usize { return 0; }\n", &p2a_rows, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "src/arena.zig", "pub fn f(h: anytype) usize { return h.fallbackContext(); }\n", &p2a_rows, NO_ALLOW, &st, &rep);
+        try st.finalize(a, &p2a_rows, NO_ALLOW, &rep);
+        try expectSingleFinding(&rep, "MEM-P2a", 1, 39, "f");
+    }
+
+    // 7. MEM-P2b forbids re-declaring bare fallback constructors in buffer/arena/weights/scheduler.zig.
+    const mem_p2b = findLiveRow("MEM-P2b") orelse return error.MissingRow;
+    const p2b_rows = [_]zc.Row{mem_p2b};
+    for ([_]struct { path: []const u8, src: []const u8 }{
+        .{ .path = "src/buffer.zig", .src = "pub const Buffer = struct { pub fn alloc() void {} };\n" },
+        .{ .path = "src/buffer.zig", .src = "pub const Buffer = struct { pub fn allocDomain() void {} };\n" },
+        .{ .path = "src/buffer.zig", .src = "pub const WrapCache = struct { pub fn initWithVTable() void {} };\n" },
+        .{ .path = "src/arena.zig", .src = "pub const Arena = struct { pub fn init() void {} };\n" },
+        .{ .path = "src/weights.zig", .src = "pub const AlignedWeightArena = struct { pub fn init() void {} };\n" },
+        .{ .path = "src/ext/scheduler.zig", .src = "pub const DoubleBufferedScheduler = struct { pub fn init() void {} };\n" },
+    }) |tc| {
+        try expectCleanParse(a, tc.src);
+        var rep = try zc.checkSource(a, tc.path, tc.src, &p2b_rows, NO_ALLOW);
+        defer rep.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
+        try std.testing.expectEqualStrings("MEM-P2b", rep.findings.items[0].row_id);
     }
 }

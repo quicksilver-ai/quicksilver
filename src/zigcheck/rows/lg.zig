@@ -8,7 +8,8 @@ pub const rows = [_]Row{
     .{
         // Single license-gate caller boundary (license-gate rev 3 Invariant 4, #250/#1008):
         // confines `publishLicenseGate` to `publish_gate.zig`, `main.zig:validatePublishPackage`,
-        // and `main.zig:cmdLicenses` (zero allow entries).
+        // and `main.zig:cmdLicenses` (zero allow entries). LG-1..LG-3 stop accidental new
+        // callers outside owner files; deliberate aliases/wrappers inside an owner file are for review.
         .id = "LG-1",
         .added_by = "license-gate-r3",
         .scope = &.{"packages/quickpack/src/"},

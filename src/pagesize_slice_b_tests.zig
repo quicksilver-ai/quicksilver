@@ -110,7 +110,7 @@ test "Slice B (P03, P04, P06, M06): contract mock VTable at 4 KiB, 16 KiB, and 6
         try std.testing.expectEqual(@as(usize, 1), st.wrap_calls);
 
         // WrapCache routes through wrapHostRange using exact dev.pageSize().
-        var wraps = qs.WrapCache.initWithVTable(alloc, &vt);
+        var wraps = qs.WrapCache.initWithVTableAndHoldContext(alloc, &vt, qs.lifecycle.hold.fallbackContext());
         defer wraps.deinit();
         const w1 = try wraps.wrapExternal(dev, @ptrCast(backing.ptr + 16), page_sz - 16);
         try std.testing.expectEqual(@as(usize, 2), st.wrap_calls);
@@ -184,7 +184,7 @@ test "Slice B (P15, P16, P17, P19): 4 KiB-aligned parseFromBuffers under fake 64
     var sharded = try qs.ShardedSafetensors.parseFromBuffersForContext(alloc, &ctx, &bufs);
     defer sharded.deinit();
 
-    const n_res = try sharded.makeAllShardsResident();
+    const n_res = try sharded.wireAll();
     try std.testing.expectEqual(@as(usize, 2), n_res);
     try std.testing.expectEqual(@as(usize, fake_page), spy.max_seen_len);
 
@@ -229,7 +229,7 @@ test "Slice B (P14, D5, D6): unknown facts refuse, and openHostReadOnly returns 
     try std.testing.expectError(Error.DeviceProfileMismatch, bare_dev.maxBufferBytes());
     try std.testing.expectError(Error.DeviceProfileMismatch, bare_dev.ledger());
     try std.testing.expectError(Error.DeviceProfileMismatch, qs.buffer.wrapHostRange(bare_dev, &buf_mem, 64, .round_out));
-    try std.testing.expectError(Error.DeviceProfileMismatch, qs.Arena.init(bare_dev, 4096));
+    try std.testing.expectError(Error.DeviceProfileMismatch, qs.Arena.initWithHoldContext(bare_dev, 4096, qs.lifecycle.hold.fallbackContext()));
 
     // 2. Profile with missing page_size or missing max_buffer_bytes or missing working set refuses.
     {
@@ -273,7 +273,7 @@ test "Slice B (P14, D5, D6): unknown facts refuse, and openHostReadOnly returns 
     defer sf_host.deinit();
     try std.testing.expectEqualSlices(u8, &pay, sf_host.getBytes("w").?);
     try std.testing.expectError(Error.NotAdmitted, sf_host.wrapTensor("w"));
-    try std.testing.expectError(Error.NotAdmitted, sf_host.makeResident());
+    try std.testing.expectError(Error.NotAdmitted, sf_host.wire());
 }
 
 test "Slice B (P25, P50, R6, P1-4): cumulative admission across target + draft + KvPool, reclaim hook, and allocCovered excess" {
@@ -347,7 +347,7 @@ test "Slice B (P25, P50, R6, P1-4): cumulative admission across target + draft +
     try std.testing.expectEqual(@as(u64, shard_admitted * 2), led.snapshot().reserved);
 
     // KvPool: 1 layer, 4 pages * 16 slots * 2 heads * 8 dim * 2B = 2048 B -> covered = 16384 B per K/V -> 32768 B total.
-    var kv = try qs.ext.KvPool.init(alloc, dev, .{
+    var kv = try qs.ext.KvPool.init(alloc, &ctx, .{
         .num_layers = 1,
         .num_pages = 4,
         .page_size = 16,
@@ -360,7 +360,7 @@ test "Slice B (P25, P50, R6, P1-4): cumulative admission across target + draft +
 
     // Second KvPool exceeds budget and MUST refuse without allocating any backend buffers.
     const allocs_before = st.alloc_calls;
-    try std.testing.expectError(Error.MemoryBudgetExceeded, qs.ext.KvPool.init(alloc, dev, .{
+    try std.testing.expectError(Error.MemoryBudgetExceeded, qs.ext.KvPool.init(alloc, &ctx, .{
         .num_layers = 1,
         .num_pages = 4,
         .page_size = 16,
@@ -376,11 +376,11 @@ test "Slice B (P25, P50, R6, P1-4): cumulative admission across target + draft +
     target.deinit();
     try std.testing.expectEqual(@as(u64, 0), led.snapshot().reserved);
 
-    // R6 / P1-4: Buffer.allocCovered with backend rounding up adds excess to ledger.reserved in ALL build modes.
+    // R6 / P1-4: allocBufferWithPolicy with backend rounding up adds excess to ledger.reserved in ALL build modes.
     st.round_extra = page * 2;
     var res = try led.lease(page, .device);
     defer res.release();
-    var covered_buf = try qs.Buffer.allocCovered(dev, 100, &res);
+    var covered_buf = try ctx.allocBufferWithPolicy(100, .never, &res);
     // Covered draw was 1 page (16384), backend returned 3 pages (49152) -> excess +2 pages added to reserved.
     try std.testing.expectEqual(@as(u64, page * 3), led.snapshot().reserved);
     // Double release of exhausted lease is a safe no-op.

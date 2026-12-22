@@ -400,46 +400,11 @@ pub const rows = [_]Row{
                 .remover = "none: transaction staging cleanup",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "exchange" },
-                .name = "renameat2",
-                .count = 1,
-                .reason = "atomic directory/symlink publish rename and exchange",
-                .remover = "none: transactional activation rename/exchange",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "link" },
                 .name = "deleteTree",
                 .count = 1,
                 .reason = "transaction temp/journal cleanup in activation staging",
                 .remover = "none: transaction staging cleanup",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "move" },
-                .name = "rename",
-                .count = 1,
-                .reason = "atomic directory/symlink publish rename and exchange",
-                .remover = "none: transactional activation rename/exchange",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "rename" },
-                .name = "rename",
-                .count = 1,
-                .reason = "atomic directory/symlink publish rename and exchange",
-                .remover = "none: transactional activation rename/exchange",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "syncDir" },
-                .name = "openatZ",
-                .count = 1,
-                .reason = "durable fsync open of activation file or directory handle",
-                .remover = "none: durable fsync handle",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "syncFile" },
-                .name = "openatZ",
-                .count = 1,
-                .reason = "durable fsync open of activation file or directory handle",
-                .remover = "none: durable fsync handle",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GraphResolver.deinit" },
@@ -468,27 +433,6 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "process-created staging, extraction, and store pruning directory operations",
                 .remover = "none: process-created staging/store lifecycle",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "c_sys.realpath" },
-                .name = "realpath",
-                .count = 1,
-                .reason = "containment realpath check on extracted/installed store path",
-                .remover = "none: containment realpath",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "c_sys.rename" },
-                .name = "rename",
-                .count = 1,
-                .reason = "process-created staging checkout atomic move into store destination",
-                .remover = "none: process-created staging/store lifecycle",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "c_sys.unlinkat" },
-                .name = "unlinkat",
-                .count = 1,
-                .reason = "cleanup of unwritable/stale entries in process-created staging dir",
-                .remover = "none: staging dir cleanup",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "checkNoEscapingSymlinksDir" },
@@ -596,25 +540,11 @@ pub const rows = [_]Row{
                 .remover = "none: process-created staging/store lifecycle",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "moveCheckoutInto" },
-                .name = "rename",
-                .count = 1,
-                .reason = "process-created staging checkout atomic move into store destination",
-                .remover = "none: process-created staging/store lifecycle",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "pruneStore" },
                 .name = "deleteTree",
                 .count = 1,
                 .reason = "process-created staging, extraction, and store pruning directory operations",
                 .remover = "none: process-created staging/store lifecycle",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "realpathAlloc" },
-                .name = "realpath",
-                .count = 1,
-                .reason = "containment realpath check on extracted/installed store path",
-                .remover = "none: containment realpath",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "realpathAlloc" },
@@ -657,13 +587,6 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "containment realpath check on extracted/installed store path",
                 .remover = "none: containment realpath",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "unlinkatWithWritableParent" },
-                .name = "unlinkat",
-                .count = 2,
-                .reason = "cleanup of unwritable/stale entries in process-created staging dir",
-                .remover = "none: staging dir cleanup",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "validateSubdirContained" },
@@ -729,27 +652,6 @@ pub const rows = [_]Row{
                 .remover = "none: containment realpath",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/patcher.zig", .decl = "c_sys.unlinkat" },
-                .name = "unlinkat",
-                .count = 1,
-                .reason = "no-follow unlinkat of deleted patch target and empty parent dirs beneath verified root",
-                .remover = "none: patch target unlinkat",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/patcher.zig", .decl = "removeEmptyParentsAt" },
-                .name = "unlinkat",
-                .count = 1,
-                .reason = "no-follow unlinkat of deleted patch target and empty parent dirs beneath verified root",
-                .remover = "none: patch target unlinkat",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/patcher.zig", .decl = "unlinkRelNoFollow" },
-                .name = "unlinkat",
-                .count = 1,
-                .reason = "no-follow unlinkat of deleted patch target and empty parent dirs beneath verified root",
-                .remover = "none: patch target unlinkat",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/publish_odb.zig", .decl = "extractCommitTreeFromOdb" },
                 .name = "createDirPath",
                 .count = 2,
@@ -799,20 +701,6 @@ pub const rows = [_]Row{
                 .remover = "none: managed runtime staging lifecycle",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "c_sys.realpath" },
-                .name = "realpath",
-                .count = 1,
-                .reason = "containment realpath check for trusted native binary identity",
-                .remover = "none: containment realpath",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "realpathAlloc" },
-                .name = "realpath",
-                .count = 1,
-                .reason = "containment realpath check for trusted native binary identity",
-                .remover = "none: containment realpath",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "realpathAlloc" },
                 .name = "realpathAlloc",
                 .count = 1,
@@ -853,27 +741,6 @@ pub const rows = [_]Row{
                 .count = 2,
                 .reason = "test helper outside test block in test suite file",
                 .remover = "none: test-only helper",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "c_sys.realpath" },
-                .name = "realpath",
-                .count = 1,
-                .reason = "canonicalize git ceiling directory path",
-                .remover = "none: containment realpath",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "isExecutableFile" },
-                .name = "access",
-                .count = 1,
-                .reason = "POSIX X_OK execute-permission check before fsopen.statFollow",
-                .remover = "none: POSIX X_OK executable probe",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "resolveCeilingDirAlloc" },
-                .name = "realpath",
-                .count = 1,
-                .reason = "canonicalize git ceiling directory path",
-                .remover = "none: containment realpath",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/patcher_table_test.zig", .decl = "setUp" },
@@ -1503,13 +1370,6 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "caller-supplied store root directory anchor",
                 .remover = "none: audited typed source",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "isExecutableFile" },
-                .name = "statFollow",
-                .count = 1,
-                .reason = "PATH tool executable regular-file check (follows PATH symlinks)",
-                .remover = "none: audited PATH tool statFollow",
             },
             .{
                 .site = .{ .path = "packages/quickquant/src/main.zig", .decl = "main" },
@@ -2234,32 +2094,11 @@ pub const rows = [_]Row{
                 .remover = "none: transaction staging cleanup",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "exchange" },
-                .name = "std.os.linux.syscall5",
-                .count = 1,
-                .reason = "routed in a follow-up",
-                .remover = "#909: route remaining raw path ops through fsopen",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "link" },
                 .name = "std.Io.Dir.cwd",
                 .count = 1,
                 .reason = "transaction temp/journal cleanup in activation staging",
                 .remover = "none: transaction staging cleanup",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "syncDir" },
-                .name = "std.posix.openatZ",
-                .count = 1,
-                .reason = "routed in a follow-up",
-                .remover = "#909: route remaining raw path ops through fsopen",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "syncFile" },
-                .name = "std.posix.openatZ",
-                .count = 1,
-                .reason = "routed in a follow-up",
-                .remover = "#909: route remaining raw path ops through fsopen",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GraphResolver.deinit" },
@@ -2353,13 +2192,6 @@ pub const rows = [_]Row{
                 .remover = "none: process-created staging/store lifecycle",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "restrictStagingMode" },
-                .name = "std.c.chmod",
-                .count = 1,
-                .reason = "routed in a follow-up",
-                .remover = "#909: route remaining raw path ops through fsopen",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "runtimeLibrariesImpl" },
                 .name = "std.Io.Dir.cwd",
                 .count = 2,
@@ -2424,13 +2256,6 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "cleanup of staging dir on publish or .quickpack store on qpk clean",
                 .remover = "none: staging/store tree cleanup",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdScan" },
-                .name = "std.c.chdir",
-                .count = 1,
-                .reason = "routed in a follow-up",
-                .remover = "#909: route remaining raw path ops through fsopen",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/patcher_table_test.zig", .decl = "collectTree" },
@@ -2530,13 +2355,6 @@ pub const rows = [_]Row{
                 .allow_type = true,
                 .reason = "child-process stdout pipe handle type",
                 .remover = "none: subprocess pipe handle",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "isExecutableFile" },
-                .name = "std.c.access",
-                .count = 1,
-                .reason = "routed in a follow-up",
-                .remover = "#909: route remaining raw path ops through fsopen",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/tools_tests.zig", .decl = "writeExecScript" },
@@ -2894,83 +2712,6 @@ pub const rows = [_]Row{
                 .remover = "none: non-filesystem macOS process rusage query",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "rename" },
-                .name = "rename",
-                .count = 1,
-                .reason = "routed in a follow-up",
-                .remover = "#909",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "renamex_np" },
-                .name = "renamex_np",
-                .count = 1,
-                .reason = "routed in a follow-up",
-                .remover = "#909",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "mkdtemp" },
-                .name = "mkdtemp",
-                .count = 1,
-                .reason = "routed in a follow-up",
-                .remover = "#909",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "symlink" },
-                .name = "symlink",
-                .count = 1,
-                .reason = "routed in a follow-up",
-                .remover = "#909",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "c_sys.realpath" },
-                .name = "realpath",
-                .count = 1,
-                .reason = "routed in a follow-up",
-                .remover = "#909",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "c_sys.free" },
-                .name = "free",
-                .count = 1,
-                .reason = "libc free for realpath buffer",
-                .remover = "none: non-filesystem libc allocator free",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "c_sys.rmdir" },
-                .name = "rmdir",
-                .count = 1,
-                .reason = "routed in a follow-up",
-                .remover = "#909",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "c_sys.rename" },
-                .name = "rename",
-                .count = 1,
-                .reason = "routed in a follow-up",
-                .remover = "#909",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "c_sys.unlinkat" },
-                .name = "unlinkat",
-                .count = 1,
-                .reason = "routed in a follow-up",
-                .remover = "#909",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "c_sys.fchmod" },
-                .name = "fchmod",
-                .count = 1,
-                .reason = "fd-only mode hardening during untrusted package fetch",
-                .remover = "none: fd-only libc fchmod",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "c_sys.fchmodat" },
-                .name = "fchmodat",
-                .count = 1,
-                .reason = "routed in a follow-up",
-                .remover = "#909",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/golden_tests.zig", .decl = "posix_c.symlink" },
                 .name = "symlink",
                 .count = 1,
@@ -2985,46 +2726,11 @@ pub const rows = [_]Row{
                 .remover = "none: test file top-level extern decl",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/patcher.zig", .decl = "c_sys.unlinkat" },
-                .name = "unlinkat",
-                .count = 1,
-                .reason = "routed in a follow-up",
-                .remover = "#909",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "c_sys.realpath" },
-                .name = "realpath",
-                .count = 1,
-                .reason = "routed in a follow-up",
-                .remover = "#909",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "c_sys.free" },
-                .name = "free",
-                .count = 1,
-                .reason = "libc free for realpath buffer",
-                .remover = "none: non-filesystem libc allocator free",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/store_tests.zig", .decl = "posix_c.symlink" },
                 .name = "symlink",
                 .count = 1,
                 .reason = "test-only top-level extern symlink helper in store_tests",
                 .remover = "none: test file top-level extern decl",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "c_sys.realpath" },
-                .name = "realpath",
-                .count = 1,
-                .reason = "routed in a follow-up",
-                .remover = "#909",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "c_sys.free" },
-                .name = "free",
-                .count = 1,
-                .reason = "libc free for realpath buffer",
-                .remover = "none: non-filesystem libc allocator free",
             },
             .{
                 .site = .{ .path = "src/registry_lifecycle_tests.zig", .decl = "dlopen" },
@@ -3218,15 +2924,15 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
         }
     }
     // Shrink-only exact pin on temporary `"routed in a follow-up"` entries across FS-1/FS-2/FS-D/FS-N:
-    // 6 OUT-W writer entries (#369) + 6 production raw path-op FS-N entries (#909).
-    try std.testing.expectEqual(@as(usize, 12), temp_follow_up_count);
+    // 6 OUT-W writer entries (#369); all 6 #909 FS-N raw path-op entries are now routed through fsopen.
+    try std.testing.expectEqual(@as(usize, 6), temp_follow_up_count);
 
-    // FS-N5 whole-repo extern gate invariants (35 allow rows after observe.zig + objc_pool.zig owner rows, 12 follow-up #909 rows, 4 owner rows).
+    // FS-N5 whole-repo extern gate invariants (19 allow rows after routing all #909 quickpack externs through fsopen, 0 follow-up rows, 4 owner rows).
     try std.testing.expectEqual(@as(usize, 1), fsn5_live.scope.len);
     try std.testing.expectEqualStrings("", fsn5_live.scope[0]);
     try std.testing.expect(!fsn5_live.include_tests);
     try std.testing.expectEqual(@as(usize, 4), fsn5_live.rule.extern_gate.owner_rows.len);
-    try std.testing.expectEqual(@as(usize, 35), fsn5_live.allow.len);
+    try std.testing.expectEqual(@as(usize, 19), fsn5_live.allow.len);
     var fsn5_follow_up_count: usize = 0;
     for (fsn5_live.allow) |al| {
         try std.testing.expect(al.name != null and al.name.?.len > 0);
@@ -3240,7 +2946,7 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
             try std.testing.expect(!containsIgnoreCase(al.remover, "follow-up"));
         }
     }
-    try std.testing.expectEqual(@as(usize, 12), fsn5_follow_up_count);
+    try std.testing.expectEqual(@as(usize, 0), fsn5_follow_up_count);
 
     // FS-N6 whole-repo inline asm gate invariants (include_tests = true, 0 owners, 0 allow rows).
     try std.testing.expectEqual(@as(usize, 1), fsn6_live.scope.len);

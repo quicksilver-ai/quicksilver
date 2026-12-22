@@ -119,7 +119,6 @@ pub const rows = [_]Row{
         .scope = &.{ "src/", "packages/" },
         .owners = &.{
             .{ .path = "src/buffer.zig", .decl = "Buffer.allocDomainWithHoldContext" },
-            .{ .path = "src/buffer.zig", .decl = "Buffer.allocCovered" },
             .{ .path = "src/backend/backend.zig" },
             .{ .path = "src/backend/metal.zig" },
             .{ .path = "src/backend/cuda.zig" },

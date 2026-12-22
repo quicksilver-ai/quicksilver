@@ -66,23 +66,23 @@ test "gpu: nax_int8 swappable in-TGP HINT4L_G16 loader bit-exact vs 2-pass unpac
         const K = sh.k;
         const NB = K / 256;
 
-        var bx_q = try qs.Buffer.alloc(ctx.dev, M * K);
+        var bx_q = try ctx.allocBuffer(M * K);
         defer bx_q.deinit();
-        var bw_packed = try qs.Buffer.alloc(ctx.dev, N * (K / 2));
+        var bw_packed = try ctx.allocBuffer(N * (K / 2));
         defer bw_packed.deinit();
-        var bmscales = try qs.Buffer.alloc(ctx.dev, N * NB * 8);
+        var bmscales = try ctx.allocBuffer(N * NB * 8);
         defer bmscales.deinit();
-        var bx_s = try qs.Buffer.alloc(ctx.dev, NB * M * 4);
+        var bx_s = try ctx.allocBuffer(NB * M * 4);
         defer bx_s.deinit();
-        var bw_s = try qs.Buffer.alloc(ctx.dev, NB * N * 4);
+        var bw_s = try ctx.allocBuffer(NB * N * 4);
         defer bw_s.deinit();
-        var bw_unpacked = try qs.Buffer.alloc(ctx.dev, N * K);
+        var bw_unpacked = try ctx.allocBuffer(N * K);
         defer bw_unpacked.deinit();
-        var by_ref = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_ref = try ctx.allocBuffer(M * N * 2);
         defer by_ref.deinit();
-        var by_tgp = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_tgp = try ctx.allocBuffer(M * N * 2);
         defer by_tgp.deinit();
-        var by_det = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_det = try ctx.allocBuffer(M * N * 2);
         defer by_det.deinit();
 
         const xq = bx_q.sliceAs(i8, M * K).?;
@@ -180,17 +180,17 @@ test "gpu: nax_int8 swappable in-TGP HINT4L_G16 loader bit-exact vs 2-pass unpac
 
     // Empty-shape safety: M=0, N=0, K=0 must early-return without touching output.
     {
-        var bx_q = try qs.Buffer.alloc(ctx.dev, 256);
+        var bx_q = try ctx.allocBuffer(256);
         defer bx_q.deinit();
-        var bw_packed = try qs.Buffer.alloc(ctx.dev, 128);
+        var bw_packed = try ctx.allocBuffer(128);
         defer bw_packed.deinit();
-        var bmscales = try qs.Buffer.alloc(ctx.dev, 8);
+        var bmscales = try ctx.allocBuffer(8);
         defer bmscales.deinit();
-        var bx_s = try qs.Buffer.alloc(ctx.dev, 4);
+        var bx_s = try ctx.allocBuffer(4);
         defer bx_s.deinit();
-        var bw_s = try qs.Buffer.alloc(ctx.dev, 4);
+        var bw_s = try ctx.allocBuffer(4);
         defer bw_s.deinit();
-        var by_out = try qs.Buffer.alloc(ctx.dev, 64 * 2);
+        var by_out = try ctx.allocBuffer(64 * 2);
         defer by_out.deinit();
 
         const y_h = by_out.sliceAs(u16, 64).?;
@@ -268,21 +268,21 @@ test "gpu: nax_int8 swappable in-TGP HINT8_H256 packed loader bit-exact vs unpac
         const NB = K / 256;
         const packed_bytes = N * NB * 260;
 
-        var bx_q = try qs.Buffer.alloc(ctx.dev, M * K);
+        var bx_q = try ctx.allocBuffer(M * K);
         defer bx_q.deinit();
-        var bw_q = try qs.Buffer.alloc(ctx.dev, N * K);
+        var bw_q = try ctx.allocBuffer(N * K);
         defer bw_q.deinit();
-        var bx_s = try qs.Buffer.alloc(ctx.dev, NB * M * 4);
+        var bx_s = try ctx.allocBuffer(NB * M * 4);
         defer bx_s.deinit();
-        var bw_s = try qs.Buffer.alloc(ctx.dev, NB * N * 4);
+        var bw_s = try ctx.allocBuffer(NB * N * 4);
         defer bw_s.deinit();
-        var bw_packed = try qs.Buffer.alloc(ctx.dev, packed_bytes);
+        var bw_packed = try ctx.allocBuffer(packed_bytes);
         defer bw_packed.deinit();
-        var by_ref = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_ref = try ctx.allocBuffer(M * N * 2);
         defer by_ref.deinit();
-        var by_tgp = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_tgp = try ctx.allocBuffer(M * N * 2);
         defer by_tgp.deinit();
-        var by_det = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_det = try ctx.allocBuffer(M * N * 2);
         defer by_det.deinit();
 
         const xq = bx_q.sliceAs(i8, M * K).?;
@@ -368,13 +368,13 @@ test "gpu: nax_int8 swappable in-TGP HINT8_H256 packed loader bit-exact vs unpac
 
     // Empty-shape safety: M=0, N=0, K=0 must early-return without touching output.
     {
-        var bx_q = try qs.Buffer.alloc(ctx.dev, 256);
+        var bx_q = try ctx.allocBuffer(256);
         defer bx_q.deinit();
-        var bw_packed = try qs.Buffer.alloc(ctx.dev, 260);
+        var bw_packed = try ctx.allocBuffer(260);
         defer bw_packed.deinit();
-        var bx_s = try qs.Buffer.alloc(ctx.dev, 4);
+        var bx_s = try ctx.allocBuffer(4);
         defer bx_s.deinit();
-        var by_out = try qs.Buffer.alloc(ctx.dev, 64 * 2);
+        var by_out = try ctx.allocBuffer(64 * 2);
         defer by_out.deinit();
 
         const y_h = by_out.sliceAs(u16, 64).?;
@@ -453,15 +453,15 @@ test "gpu: nax_int8 native INT8 GGUF Q8_0 (FG=32) loader vs f64 reference" {
         const NB = K / 32;
         const packed_bytes = N * NB * 34;
 
-        var bx_q = try qs.Buffer.alloc(ctx.dev, M * K);
+        var bx_q = try ctx.allocBuffer(M * K);
         defer bx_q.deinit();
-        var bw_packed = try qs.Buffer.alloc(ctx.dev, packed_bytes);
+        var bw_packed = try ctx.allocBuffer(packed_bytes);
         defer bw_packed.deinit();
-        var bx_scale = try qs.Buffer.alloc(ctx.dev, M * NB * 4);
+        var bx_scale = try ctx.allocBuffer(M * NB * 4);
         defer bx_scale.deinit();
-        var by_out = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_out = try ctx.allocBuffer(M * N * 2);
         defer by_out.deinit();
-        var by_det = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_det = try ctx.allocBuffer(M * N * 2);
         defer by_det.deinit();
 
         const xq = bx_q.sliceAs(i8, M * K).?;
@@ -546,13 +546,13 @@ test "gpu: nax_int8 native INT8 GGUF Q8_0 (FG=32) loader vs f64 reference" {
 
     // Empty-shape safety: M=0, N=0, K=0 must early-return without touching output.
     {
-        var bx_q = try qs.Buffer.alloc(ctx.dev, 32);
+        var bx_q = try ctx.allocBuffer(32);
         defer bx_q.deinit();
-        var bw_packed = try qs.Buffer.alloc(ctx.dev, 34);
+        var bw_packed = try ctx.allocBuffer(34);
         defer bw_packed.deinit();
-        var bx_scale = try qs.Buffer.alloc(ctx.dev, 4);
+        var bx_scale = try ctx.allocBuffer(4);
         defer bx_scale.deinit();
-        var by_out = try qs.Buffer.alloc(ctx.dev, 64 * 2);
+        var by_out = try ctx.allocBuffer(64 * 2);
         defer by_out.deinit();
 
         const y_h = by_out.sliceAs(u16, 64).?;
@@ -628,23 +628,23 @@ test "gpu: nax_int8 swappable residual-add epilogue on HINT4L_G16 vs f64 referen
         const K = sh.k;
         const NB = K / 256;
 
-        var bx_q = try qs.Buffer.alloc(ctx.dev, M * K);
+        var bx_q = try ctx.allocBuffer(M * K);
         defer bx_q.deinit();
-        var bw_packed = try qs.Buffer.alloc(ctx.dev, N * (K / 2));
+        var bw_packed = try ctx.allocBuffer(N * (K / 2));
         defer bw_packed.deinit();
-        var bmscales = try qs.Buffer.alloc(ctx.dev, N * NB * 8);
+        var bmscales = try ctx.allocBuffer(N * NB * 8);
         defer bmscales.deinit();
-        var bx_s = try qs.Buffer.alloc(ctx.dev, NB * M * 4);
+        var bx_s = try ctx.allocBuffer(NB * M * 4);
         defer bx_s.deinit();
-        var bw_s = try qs.Buffer.alloc(ctx.dev, NB * N * 4);
+        var bw_s = try ctx.allocBuffer(NB * N * 4);
         defer bw_s.deinit();
-        var bres = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var bres = try ctx.allocBuffer(M * N * 2);
         defer bres.deinit();
-        var bw_unpacked = try qs.Buffer.alloc(ctx.dev, N * K);
+        var bw_unpacked = try ctx.allocBuffer(N * K);
         defer bw_unpacked.deinit();
-        var by_out = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_out = try ctx.allocBuffer(M * N * 2);
         defer by_out.deinit();
-        var by_det = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_det = try ctx.allocBuffer(M * N * 2);
         defer by_det.deinit();
 
         const xq = bx_q.sliceAs(i8, M * K).?;
@@ -749,19 +749,19 @@ test "gpu: nax_int8 swappable residual-add epilogue on HINT4L_G16 vs f64 referen
 
     // Empty-shape safety: M=0, N=0, K=0 must early-return without touching output.
     {
-        var bx_q = try qs.Buffer.alloc(ctx.dev, 256);
+        var bx_q = try ctx.allocBuffer(256);
         defer bx_q.deinit();
-        var bw_packed = try qs.Buffer.alloc(ctx.dev, 128);
+        var bw_packed = try ctx.allocBuffer(128);
         defer bw_packed.deinit();
-        var bmscales = try qs.Buffer.alloc(ctx.dev, 8);
+        var bmscales = try ctx.allocBuffer(8);
         defer bmscales.deinit();
-        var bx_s = try qs.Buffer.alloc(ctx.dev, 4);
+        var bx_s = try ctx.allocBuffer(4);
         defer bx_s.deinit();
-        var bw_s = try qs.Buffer.alloc(ctx.dev, 4);
+        var bw_s = try ctx.allocBuffer(4);
         defer bw_s.deinit();
-        var bres = try qs.Buffer.alloc(ctx.dev, 64 * 2);
+        var bres = try ctx.allocBuffer(64 * 2);
         defer bres.deinit();
-        var by_out = try qs.Buffer.alloc(ctx.dev, 64 * 2);
+        var by_out = try ctx.allocBuffer(64 * 2);
         defer by_out.deinit();
 
         const y_h = by_out.sliceAs(u16, 64).?;
@@ -831,19 +831,19 @@ test "gpu: nax_int8 swappable bias-add epilogue on direct B256f vs f64 reference
         const K = sh.k;
         const NB = K / 256;
 
-        var bx_q = try qs.Buffer.alloc(ctx.dev, M * K);
+        var bx_q = try ctx.allocBuffer(M * K);
         defer bx_q.deinit();
-        var bw_q = try qs.Buffer.alloc(ctx.dev, N * K);
+        var bw_q = try ctx.allocBuffer(N * K);
         defer bw_q.deinit();
-        var bx_s = try qs.Buffer.alloc(ctx.dev, NB * M * 4);
+        var bx_s = try ctx.allocBuffer(NB * M * 4);
         defer bx_s.deinit();
-        var bw_s = try qs.Buffer.alloc(ctx.dev, NB * N * 4);
+        var bw_s = try ctx.allocBuffer(NB * N * 4);
         defer bw_s.deinit();
-        var bbias = try qs.Buffer.alloc(ctx.dev, N * 2);
+        var bbias = try ctx.allocBuffer(N * 2);
         defer bbias.deinit();
-        var by_out = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_out = try ctx.allocBuffer(M * N * 2);
         defer by_out.deinit();
-        var by_det = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_det = try ctx.allocBuffer(M * N * 2);
         defer by_det.deinit();
 
         const xq = bx_q.sliceAs(i8, M * K).?;
@@ -916,17 +916,17 @@ test "gpu: nax_int8 swappable bias-add epilogue on direct B256f vs f64 reference
 
     // Empty-shape safety: M=0, N=0, K=0 must early-return without touching output.
     {
-        var bx_q = try qs.Buffer.alloc(ctx.dev, 256);
+        var bx_q = try ctx.allocBuffer(256);
         defer bx_q.deinit();
-        var bw_q = try qs.Buffer.alloc(ctx.dev, 256);
+        var bw_q = try ctx.allocBuffer(256);
         defer bw_q.deinit();
-        var bx_s = try qs.Buffer.alloc(ctx.dev, 4);
+        var bx_s = try ctx.allocBuffer(4);
         defer bx_s.deinit();
-        var bw_s = try qs.Buffer.alloc(ctx.dev, 4);
+        var bw_s = try ctx.allocBuffer(4);
         defer bw_s.deinit();
-        var bbias = try qs.Buffer.alloc(ctx.dev, 64 * 2);
+        var bbias = try ctx.allocBuffer(64 * 2);
         defer bbias.deinit();
-        var by_out = try qs.Buffer.alloc(ctx.dev, 64 * 2);
+        var by_out = try ctx.allocBuffer(64 * 2);
         defer by_out.deinit();
 
         const y_h = by_out.sliceAs(u16, 64).?;
@@ -1046,19 +1046,19 @@ test "gpu: nax_int8 swappable in-TGP HINT4M_G32 loader vs f64 reference" {
         const K = sh.k;
         const NB = K / 256;
 
-        var bx_q = try qs.Buffer.alloc(ctx.dev, M * K);
+        var bx_q = try ctx.allocBuffer(M * K);
         defer bx_q.deinit();
-        var bw_packed = try qs.Buffer.alloc(ctx.dev, N * (K / 2));
+        var bw_packed = try ctx.allocBuffer(N * (K / 2));
         defer bw_packed.deinit();
-        var bmscales = try qs.Buffer.alloc(ctx.dev, N * NB * 4);
+        var bmscales = try ctx.allocBuffer(N * NB * 4);
         defer bmscales.deinit();
-        var bx_s = try qs.Buffer.alloc(ctx.dev, NB * M * 4);
+        var bx_s = try ctx.allocBuffer(NB * M * 4);
         defer bx_s.deinit();
-        var bw_s = try qs.Buffer.alloc(ctx.dev, NB * N * 4);
+        var bw_s = try ctx.allocBuffer(NB * N * 4);
         defer bw_s.deinit();
-        var by_out = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_out = try ctx.allocBuffer(M * N * 2);
         defer by_out.deinit();
-        var by_det = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_det = try ctx.allocBuffer(M * N * 2);
         defer by_det.deinit();
 
         const xq = bx_q.sliceAs(i8, M * K).?;
@@ -1141,17 +1141,17 @@ test "gpu: nax_int8 swappable in-TGP HINT4M_G32 loader vs f64 reference" {
 
     // Empty-shape safety.
     {
-        var bx_q = try qs.Buffer.alloc(ctx.dev, 256);
+        var bx_q = try ctx.allocBuffer(256);
         defer bx_q.deinit();
-        var bw_p = try qs.Buffer.alloc(ctx.dev, 128);
+        var bw_p = try ctx.allocBuffer(128);
         defer bw_p.deinit();
-        var bms = try qs.Buffer.alloc(ctx.dev, 4);
+        var bms = try ctx.allocBuffer(4);
         defer bms.deinit();
-        var bx_s = try qs.Buffer.alloc(ctx.dev, 4);
+        var bx_s = try ctx.allocBuffer(4);
         defer bx_s.deinit();
-        var bw_s = try qs.Buffer.alloc(ctx.dev, 4);
+        var bw_s = try ctx.allocBuffer(4);
         defer bw_s.deinit();
-        var by_out = try qs.Buffer.alloc(ctx.dev, 64 * 2);
+        var by_out = try ctx.allocBuffer(64 * 2);
         defer by_out.deinit();
 
         const y_h = by_out.sliceAs(u16, 64).?;
@@ -1221,15 +1221,15 @@ test "gpu: nax_int8 vectorized 17B OCP MXFP4->INT8 loader (incl. e8m0=0,1 FTZ & 
         const NB = K / 32;
         const packed_bytes = N * NB * 17;
 
-        var bx_q = try qs.Buffer.alloc(ctx.dev, M * K);
+        var bx_q = try ctx.allocBuffer(M * K);
         defer bx_q.deinit();
-        var bw_packed = try qs.Buffer.alloc(ctx.dev, packed_bytes);
+        var bw_packed = try ctx.allocBuffer(packed_bytes);
         defer bw_packed.deinit();
-        var bx_scale = try qs.Buffer.alloc(ctx.dev, M * NB * 4);
+        var bx_scale = try ctx.allocBuffer(M * NB * 4);
         defer bx_scale.deinit();
-        var by_out = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_out = try ctx.allocBuffer(M * N * 2);
         defer by_out.deinit();
-        var by_det = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_det = try ctx.allocBuffer(M * N * 2);
         defer by_det.deinit();
 
         const xq = bx_q.sliceAs(i8, M * K).?;
@@ -1313,13 +1313,13 @@ test "gpu: nax_int8 vectorized 17B OCP MXFP4->INT8 loader (incl. e8m0=0,1 FTZ & 
         const NB: usize = K / 32;
         const packed_bytes = N * NB * 17;
 
-        var bx_q = try qs.Buffer.alloc(ctx.dev, M * K);
+        var bx_q = try ctx.allocBuffer(M * K);
         defer bx_q.deinit();
-        var bw_packed = try qs.Buffer.alloc(ctx.dev, packed_bytes);
+        var bw_packed = try ctx.allocBuffer(packed_bytes);
         defer bw_packed.deinit();
-        var bx_scale = try qs.Buffer.alloc(ctx.dev, M * NB * 4);
+        var bx_scale = try ctx.allocBuffer(M * NB * 4);
         defer bx_scale.deinit();
-        var by_out = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_out = try ctx.allocBuffer(M * N * 2);
         defer by_out.deinit();
 
         const xq = bx_q.sliceAs(i8, M * K).?;
@@ -1380,13 +1380,13 @@ test "gpu: nax_int8 vectorized 17B OCP MXFP4->INT8 loader (incl. e8m0=0,1 FTZ & 
 
     // Empty-shape safety.
     {
-        var bx_q = try qs.Buffer.alloc(ctx.dev, 32);
+        var bx_q = try ctx.allocBuffer(32);
         defer bx_q.deinit();
-        var bw_p = try qs.Buffer.alloc(ctx.dev, 17);
+        var bw_p = try ctx.allocBuffer(17);
         defer bw_p.deinit();
-        var bx_scale = try qs.Buffer.alloc(ctx.dev, 4);
+        var bx_scale = try ctx.allocBuffer(4);
         defer bx_scale.deinit();
-        var by_out = try qs.Buffer.alloc(ctx.dev, 64 * 2);
+        var by_out = try ctx.allocBuffer(64 * 2);
         defer by_out.deinit();
 
         const y_h = by_out.sliceAs(u16, 64).?;
@@ -1431,17 +1431,17 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
 
     var st: u64 = 0xA0E8_1780;
 
-    var bexp_off = try qs.Buffer.alloc(ctx.dev, (num_experts + 1) * 4);
+    var bexp_off = try ctx.allocBuffer((num_experts + 1) * 4);
     defer bexp_off.deinit();
     @memcpy(bexp_off.sliceAs(u32, num_experts + 1).?, &exp_offsets_vals);
 
-    var btok_idx = try qs.Buffer.alloc(ctx.dev, total_assignments * 4);
+    var btok_idx = try ctx.allocBuffer(total_assignments * 4);
     defer btok_idx.deinit();
     const tok_idx = btok_idx.sliceAs(u32, total_assignments).?;
-    var bscat_idx = try qs.Buffer.alloc(ctx.dev, total_assignments * 4);
+    var bscat_idx = try ctx.allocBuffer(total_assignments * 4);
     defer bscat_idx.deinit();
     const scat_idx = bscat_idx.sliceAs(u32, total_assignments).?;
-    var broute_w = try qs.Buffer.alloc(ctx.dev, total_assignments * 4);
+    var broute_w = try ctx.allocBuffer(total_assignments * 4);
     defer broute_w.deinit();
     const route_w = broute_w.sliceAs(f32, total_assignments).?;
 
@@ -1457,9 +1457,9 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
         const K: usize = 512;
         const NB: usize = K / 256;
 
-        var bx_q = try qs.Buffer.alloc(ctx.dev, num_tokens * K);
+        var bx_q = try ctx.allocBuffer(num_tokens * K);
         defer bx_q.deinit();
-        var bx_s = try qs.Buffer.alloc(ctx.dev, NB * num_tokens * 4);
+        var bx_s = try ctx.allocBuffer(NB * num_tokens * 4);
         defer bx_s.deinit();
         const xq = bx_q.sliceAs(i8, num_tokens * K).?;
         const xs = bx_s.sliceAs(f32, NB * num_tokens).?;
@@ -1478,15 +1478,15 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
 
         // 1 & 2: Int8 B256f grouped BF16 + weighted atomic scatter f32
         {
-            var bw_q = try qs.Buffer.alloc(ctx.dev, num_experts * N * K);
+            var bw_q = try ctx.allocBuffer(num_experts * N * K);
             defer bw_q.deinit();
-            var bw_s = try qs.Buffer.alloc(ctx.dev, num_experts * NB * N * 4);
+            var bw_s = try ctx.allocBuffer(num_experts * NB * N * 4);
             defer bw_s.deinit();
-            var by_grp = try qs.Buffer.alloc(ctx.dev, total_assignments * N * 2);
+            var by_grp = try ctx.allocBuffer(total_assignments * N * 2);
             defer by_grp.deinit();
-            var by_det = try qs.Buffer.alloc(ctx.dev, total_assignments * N * 2);
+            var by_det = try ctx.allocBuffer(total_assignments * N * 2);
             defer by_det.deinit();
-            var by_scat = try qs.Buffer.alloc(ctx.dev, num_tokens * N * 4);
+            var by_scat = try ctx.allocBuffer(num_tokens * N * 4);
             defer by_scat.deinit();
 
             const wq = bw_q.sliceAs(i8, num_experts * N * K).?;
@@ -1582,15 +1582,15 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
 
         // 3 & 4: HINT4L_G16 grouped BF16 + weighted atomic scatter f32
         {
-            var bw_p = try qs.Buffer.alloc(ctx.dev, num_experts * N * (K / 2));
+            var bw_p = try ctx.allocBuffer(num_experts * N * (K / 2));
             defer bw_p.deinit();
-            var bms = try qs.Buffer.alloc(ctx.dev, num_experts * N * NB * 8);
+            var bms = try ctx.allocBuffer(num_experts * N * NB * 8);
             defer bms.deinit();
-            var bw_s = try qs.Buffer.alloc(ctx.dev, num_experts * NB * N * 4);
+            var bw_s = try ctx.allocBuffer(num_experts * NB * N * 4);
             defer bw_s.deinit();
-            var by_grp = try qs.Buffer.alloc(ctx.dev, total_assignments * N * 2);
+            var by_grp = try ctx.allocBuffer(total_assignments * N * 2);
             defer by_grp.deinit();
-            var by_scat = try qs.Buffer.alloc(ctx.dev, num_tokens * N * 4);
+            var by_scat = try ctx.allocBuffer(num_tokens * N * 4);
             defer by_scat.deinit();
 
             const wp = bw_p.sliceAs(u8, num_experts * N * (K / 2)).?;
@@ -1694,13 +1694,13 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
 
         // 5: HINT4M_G32 grouped BF16
         {
-            var bw_p = try qs.Buffer.alloc(ctx.dev, num_experts * N * (K / 2));
+            var bw_p = try ctx.allocBuffer(num_experts * N * (K / 2));
             defer bw_p.deinit();
-            var bms = try qs.Buffer.alloc(ctx.dev, num_experts * N * NB * 4);
+            var bms = try ctx.allocBuffer(num_experts * N * NB * 4);
             defer bms.deinit();
-            var bw_s = try qs.Buffer.alloc(ctx.dev, num_experts * NB * N * 4);
+            var bw_s = try ctx.allocBuffer(num_experts * NB * N * 4);
             defer bw_s.deinit();
-            var by_grp = try qs.Buffer.alloc(ctx.dev, total_assignments * N * 2);
+            var by_grp = try ctx.allocBuffer(total_assignments * N * 2);
             defer by_grp.deinit();
 
             const wp = bw_p.sliceAs(u8, num_experts * N * (K / 2)).?;
@@ -1765,9 +1765,9 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
         // 6: HINT8_H256 packed (260B/block) grouped BF16
         {
             const packed_bytes = num_experts * N * NB * 260;
-            var bw_p = try qs.Buffer.alloc(ctx.dev, packed_bytes);
+            var bw_p = try ctx.allocBuffer(packed_bytes);
             defer bw_p.deinit();
-            var by_grp = try qs.Buffer.alloc(ctx.dev, total_assignments * N * 2);
+            var by_grp = try ctx.allocBuffer(total_assignments * N * 2);
             defer by_grp.deinit();
 
             const wp = bw_p.sliceAs(u8, packed_bytes).?;
@@ -1832,15 +1832,15 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
         const NB: usize = K / 32; // 5 (tests SG_B=4 main chunk + 1-block tail)
         const packed_bytes = num_experts * N * NB * 17;
 
-        var bx_q = try qs.Buffer.alloc(ctx.dev, num_tokens * K);
+        var bx_q = try ctx.allocBuffer(num_tokens * K);
         defer bx_q.deinit();
-        var bx_scale = try qs.Buffer.alloc(ctx.dev, num_tokens * NB * 4);
+        var bx_scale = try ctx.allocBuffer(num_tokens * NB * 4);
         defer bx_scale.deinit();
-        var bw_p = try qs.Buffer.alloc(ctx.dev, packed_bytes);
+        var bw_p = try ctx.allocBuffer(packed_bytes);
         defer bw_p.deinit();
-        var by_grp = try qs.Buffer.alloc(ctx.dev, total_assignments * N * 2);
+        var by_grp = try ctx.allocBuffer(total_assignments * N * 2);
         defer by_grp.deinit();
-        var by_scat = try qs.Buffer.alloc(ctx.dev, num_tokens * N * 4);
+        var by_scat = try ctx.allocBuffer(num_tokens * N * 4);
         defer by_scat.deinit();
 
         const xq = bx_q.sliceAs(i8, num_tokens * K).?;
@@ -1989,15 +1989,15 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
             const K = cs.k;
             const NB = K / 256;
 
-            var bx = try qs.Buffer.alloc(ctx.dev, M * K * 2);
+            var bx = try ctx.allocBuffer(M * K * 2);
             defer bx.deinit();
-            var bw = try qs.Buffer.alloc(ctx.dev, N * K);
+            var bw = try ctx.allocBuffer(N * K);
             defer bw.deinit();
-            var bws = try qs.Buffer.alloc(ctx.dev, NB * N * 4);
+            var bws = try ctx.allocBuffer(NB * N * 4);
             defer bws.deinit();
-            var by = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+            var by = try ctx.allocBuffer(M * N * 2);
             defer by.deinit();
-            var by_det = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+            var by_det = try ctx.allocBuffer(M * N * 2);
             defer by_det.deinit();
 
             const xh = bx.sliceAs(u16, M * K).?;
@@ -2060,7 +2060,7 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
         const tn: u32 = @intCast((N + 7) / 8);
         const p: g.NaxInt8GemvParams = .{ .m_dim = M, .n_dim = N, .k_dim = K };
 
-        var bx = try qs.Buffer.alloc(ctx.dev, M * K * 2);
+        var bx = try ctx.allocBuffer(M * K * 2);
         defer bx.deinit();
         const xh = bx.sliceAs(u16, M * K).?;
         for (xh) |*v| v.* = qs.f32ToBf16(randUniform(&st, -2.0, 2.0));
@@ -2068,9 +2068,9 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
         // 3: HINT8 packed M=1
         {
             const packed_bytes = N * NB * 260;
-            var bw_p = try qs.Buffer.alloc(ctx.dev, packed_bytes);
+            var bw_p = try ctx.allocBuffer(packed_bytes);
             defer bw_p.deinit();
-            var by = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+            var by = try ctx.allocBuffer(M * N * 2);
             defer by.deinit();
             const wp = bw_p.sliceAs(u8, packed_bytes).?;
             for (0..N * NB) |bidx| {
@@ -2114,17 +2114,17 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
 
         // 4 & 5: HINT4L_G16 M=1 + HINT4L_G16 M=1 Residual
         {
-            var bw_p = try qs.Buffer.alloc(ctx.dev, N * (K / 2));
+            var bw_p = try ctx.allocBuffer(N * (K / 2));
             defer bw_p.deinit();
-            var bms = try qs.Buffer.alloc(ctx.dev, N * NB * 8);
+            var bms = try ctx.allocBuffer(N * NB * 8);
             defer bms.deinit();
-            var bws = try qs.Buffer.alloc(ctx.dev, NB * N * 4);
+            var bws = try ctx.allocBuffer(NB * N * 4);
             defer bws.deinit();
-            var bres = try qs.Buffer.alloc(ctx.dev, N * 2);
+            var bres = try ctx.allocBuffer(N * 2);
             defer bres.deinit();
-            var by_plain = try qs.Buffer.alloc(ctx.dev, N * 2);
+            var by_plain = try ctx.allocBuffer(N * 2);
             defer by_plain.deinit();
-            var by_res = try qs.Buffer.alloc(ctx.dev, N * 2);
+            var by_res = try ctx.allocBuffer(N * 2);
             defer by_res.deinit();
 
             const wp = bw_p.sliceAs(u8, N * (K / 2)).?;
@@ -2206,13 +2206,13 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
 
         // 6: HINT4M_G32 M=1
         {
-            var bw_p = try qs.Buffer.alloc(ctx.dev, N * (K / 2));
+            var bw_p = try ctx.allocBuffer(N * (K / 2));
             defer bw_p.deinit();
-            var bms = try qs.Buffer.alloc(ctx.dev, N * NB * 4);
+            var bms = try ctx.allocBuffer(N * NB * 4);
             defer bms.deinit();
-            var bws = try qs.Buffer.alloc(ctx.dev, NB * N * 4);
+            var bws = try ctx.allocBuffer(NB * N * 4);
             defer bws.deinit();
-            var by = try qs.Buffer.alloc(ctx.dev, N * 2);
+            var by = try ctx.allocBuffer(N * 2);
             defer by.deinit();
 
             const wp = bw_p.sliceAs(u8, N * (K / 2)).?;
@@ -2288,13 +2288,13 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
             const NB = K / 32;
             const packed_bytes = N * NB * 17;
 
-            var bx = try qs.Buffer.alloc(ctx.dev, K * 2);
+            var bx = try ctx.allocBuffer(K * 2);
             defer bx.deinit();
-            var bw_p = try qs.Buffer.alloc(ctx.dev, packed_bytes);
+            var bw_p = try ctx.allocBuffer(packed_bytes);
             defer bw_p.deinit();
-            var by = try qs.Buffer.alloc(ctx.dev, N * 2);
+            var by = try ctx.allocBuffer(N * 2);
             defer by.deinit();
-            var by_det = try qs.Buffer.alloc(ctx.dev, N * 2);
+            var by_det = try ctx.allocBuffer(N * 2);
             defer by_det.deinit();
 
             const xh = bx.sliceAs(u16, K).?;
@@ -2345,11 +2345,11 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
         }
 
         // Empty-shape safety.
-        var bx = try qs.Buffer.alloc(ctx.dev, 64);
+        var bx = try ctx.allocBuffer(64);
         defer bx.deinit();
-        var bw_p = try qs.Buffer.alloc(ctx.dev, 17);
+        var bw_p = try ctx.allocBuffer(17);
         defer bw_p.deinit();
-        var by = try qs.Buffer.alloc(ctx.dev, 64 * 2);
+        var by = try ctx.allocBuffer(64 * 2);
         defer by.deinit();
         const y_h = by.sliceAs(u16, 64).?;
         const sentinel: u16 = qs.f32ToBf16(-33.0);
@@ -2419,30 +2419,30 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
         const K: usize = 512;
         const NB: usize = K / 256;
 
-        var bx_q = try qs.Buffer.alloc(ctx.dev, M * K);
+        var bx_q = try ctx.allocBuffer(M * K);
         defer bx_q.deinit();
-        var bx_s = try qs.Buffer.alloc(ctx.dev, NB * M * 4);
+        var bx_s = try ctx.allocBuffer(NB * M * 4);
         defer bx_s.deinit();
-        var bx_bf16 = try qs.Buffer.alloc(ctx.dev, M * K * 2);
+        var bx_bf16 = try ctx.allocBuffer(M * K * 2);
         defer bx_bf16.deinit();
-        var bw_q = try qs.Buffer.alloc(ctx.dev, N * K);
+        var bw_q = try ctx.allocBuffer(N * K);
         defer bw_q.deinit();
-        var bw_s = try qs.Buffer.alloc(ctx.dev, NB * N * 4);
+        var bw_s = try ctx.allocBuffer(NB * N * 4);
         defer bw_s.deinit();
-        var bw_rs = try qs.Buffer.alloc(ctx.dev, N * 4);
+        var bw_rs = try ctx.allocBuffer(N * 4);
         defer bw_rs.deinit();
-        var bbias = try qs.Buffer.alloc(ctx.dev, N * 2);
+        var bbias = try ctx.allocBuffer(N * 2);
         defer bbias.deinit();
-        var bres = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var bres = try ctx.allocBuffer(M * N * 2);
         defer bres.deinit();
-        var bw_h4p = try qs.Buffer.alloc(ctx.dev, N * (K / 2));
+        var bw_h4p = try ctx.allocBuffer(N * (K / 2));
         defer bw_h4p.deinit();
-        var bms64 = try qs.Buffer.alloc(ctx.dev, N * NB * 8);
+        var bms64 = try ctx.allocBuffer(N * NB * 8);
         defer bms64.deinit();
-        var bms32 = try qs.Buffer.alloc(ctx.dev, N * NB * 4);
+        var bms32 = try ctx.allocBuffer(N * NB * 4);
         defer bms32.deinit();
         const h8_bytes = N * NB * 260;
-        var bw_h8 = try qs.Buffer.alloc(ctx.dev, h8_bytes);
+        var bw_h8 = try ctx.allocBuffer(h8_bytes);
         defer bw_h8.deinit();
 
         const xq = bx_q.sliceAs(i8, M * K).?;
@@ -2485,23 +2485,23 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
             }
         }
 
-        var by_b256 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_b256 = try ctx.allocBuffer(M * N * 2);
         defer by_b256.deinit();
-        var by_bias = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_bias = try ctx.allocBuffer(M * N * 2);
         defer by_bias.deinit();
-        var by_row = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_row = try ctx.allocBuffer(M * N * 2);
         defer by_row.deinit();
-        var by_w8a16 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_w8a16 = try ctx.allocBuffer(M * N * 2);
         defer by_w8a16.deinit();
-        var by_h4l = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_h4l = try ctx.allocBuffer(M * N * 2);
         defer by_h4l.deinit();
-        var by_h4l_res = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_h4l_res = try ctx.allocBuffer(M * N * 2);
         defer by_h4l_res.deinit();
-        var by_h4m = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_h4m = try ctx.allocBuffer(M * N * 2);
         defer by_h4m.deinit();
-        var by_h8 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_h8 = try ctx.allocBuffer(M * N * 2);
         defer by_h8.deinit();
-        var by_h8_det = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_h8_det = try ctx.allocBuffer(M * N * 2);
         defer by_h8_det.deinit();
 
         const tx_q = try bx_q.asTensor(&.{ @intCast(M), @intCast(K) }, .int8);
@@ -2608,17 +2608,17 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
         const q80_bytes = N32 * NB32 * 34;
         const mx_bytes = N32 * NB32 * 17;
 
-        var bx_q32 = try qs.Buffer.alloc(ctx.dev, M32 * K32);
+        var bx_q32 = try ctx.allocBuffer(M32 * K32);
         defer bx_q32.deinit();
-        var bx_s32 = try qs.Buffer.alloc(ctx.dev, M32 * NB32 * 4);
+        var bx_s32 = try ctx.allocBuffer(M32 * NB32 * 4);
         defer bx_s32.deinit();
-        var bw_q80 = try qs.Buffer.alloc(ctx.dev, q80_bytes);
+        var bw_q80 = try ctx.allocBuffer(q80_bytes);
         defer bw_q80.deinit();
-        var bw_mx = try qs.Buffer.alloc(ctx.dev, mx_bytes);
+        var bw_mx = try ctx.allocBuffer(mx_bytes);
         defer bw_mx.deinit();
-        var by_q80 = try qs.Buffer.alloc(ctx.dev, M32 * N32 * 2);
+        var by_q80 = try ctx.allocBuffer(M32 * N32 * 2);
         defer by_q80.deinit();
-        var by_mx = try qs.Buffer.alloc(ctx.dev, M32 * N32 * 2);
+        var by_mx = try ctx.allocBuffer(M32 * N32 * 2);
         defer by_mx.deinit();
 
         const xq32 = bx_q32.sliceAs(i8, M32 * K32).?;
@@ -2698,14 +2698,14 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
         const A: usize = 74;
         const N: usize = 71;
 
-        var beo = try qs.Buffer.alloc(ctx.dev, (E + 1) * 4);
+        var beo = try ctx.allocBuffer((E + 1) * 4);
         defer beo.deinit();
         @memcpy(beo.sliceAs(u32, E + 1).?, &exp_offsets_vals);
-        var bti = try qs.Buffer.alloc(ctx.dev, A * 4);
+        var bti = try ctx.allocBuffer(A * 4);
         defer bti.deinit();
-        var bsi = try qs.Buffer.alloc(ctx.dev, A * 4);
+        var bsi = try ctx.allocBuffer(A * 4);
         defer bsi.deinit();
-        var brw = try qs.Buffer.alloc(ctx.dev, A * 4);
+        var brw = try ctx.allocBuffer(A * 4);
         defer brw.deinit();
         const ti = bti.sliceAs(u32, A).?;
         const si = bsi.sliceAs(u32, A).?;
@@ -2725,9 +2725,9 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
         // 3a. FG=256 MoE (6 graphs)
         const K: usize = 256;
         const NB: usize = 1;
-        var bx_q = try qs.Buffer.alloc(ctx.dev, T * K);
+        var bx_q = try ctx.allocBuffer(T * K);
         defer bx_q.deinit();
-        var bx_s = try qs.Buffer.alloc(ctx.dev, NB * T * 4);
+        var bx_s = try ctx.allocBuffer(NB * T * 4);
         defer bx_s.deinit();
         const xq = bx_q.sliceAs(i8, T * K).?;
         const xs = bx_s.sliceAs(f32, NB * T).?;
@@ -2738,18 +2738,18 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
             .scales = try bx_s.asTensor(&.{ @intCast(NB), @intCast(T) }, .float32),
         } };
 
-        var bw_q = try qs.Buffer.alloc(ctx.dev, E * N * K);
+        var bw_q = try ctx.allocBuffer(E * N * K);
         defer bw_q.deinit();
-        var bw_s = try qs.Buffer.alloc(ctx.dev, E * NB * N * 4);
+        var bw_s = try ctx.allocBuffer(E * NB * N * 4);
         defer bw_s.deinit();
-        var bw_h4p = try qs.Buffer.alloc(ctx.dev, E * N * (K / 2));
+        var bw_h4p = try ctx.allocBuffer(E * N * (K / 2));
         defer bw_h4p.deinit();
-        var bms64 = try qs.Buffer.alloc(ctx.dev, E * N * NB * 8);
+        var bms64 = try ctx.allocBuffer(E * N * NB * 8);
         defer bms64.deinit();
-        var bms32 = try qs.Buffer.alloc(ctx.dev, E * N * NB * 4);
+        var bms32 = try ctx.allocBuffer(E * N * NB * 4);
         defer bms32.deinit();
         const h8_bytes = E * N * NB * 260;
-        var bw_h8 = try qs.Buffer.alloc(ctx.dev, h8_bytes);
+        var bw_h8 = try ctx.allocBuffer(h8_bytes);
         defer bw_h8.deinit();
 
         const wq = bw_q.sliceAs(i8, E * N * K).?;
@@ -2777,19 +2777,19 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
             std.mem.writeInt(u32, h8p[off + 256 ..][0..4], @bitCast(ws[gn]), .little);
         }
 
-        var by_b256 = try qs.Buffer.alloc(ctx.dev, A * N * 2);
+        var by_b256 = try ctx.allocBuffer(A * N * 2);
         defer by_b256.deinit();
-        var by_b256_sc = try qs.Buffer.alloc(ctx.dev, T * N * 4);
+        var by_b256_sc = try ctx.allocBuffer(T * N * 4);
         defer by_b256_sc.deinit();
         @memset(by_b256_sc.sliceAs(f32, T * N).?, 0.0);
-        var by_h4l = try qs.Buffer.alloc(ctx.dev, A * N * 2);
+        var by_h4l = try ctx.allocBuffer(A * N * 2);
         defer by_h4l.deinit();
-        var by_h4l_sc = try qs.Buffer.alloc(ctx.dev, T * N * 4);
+        var by_h4l_sc = try ctx.allocBuffer(T * N * 4);
         defer by_h4l_sc.deinit();
         @memset(by_h4l_sc.sliceAs(f32, T * N).?, 0.0);
-        var by_h4m = try qs.Buffer.alloc(ctx.dev, A * N * 2);
+        var by_h4m = try ctx.allocBuffer(A * N * 2);
         defer by_h4m.deinit();
-        var by_h8 = try qs.Buffer.alloc(ctx.dev, A * N * 2);
+        var by_h8 = try ctx.allocBuffer(A * N * 2);
         defer by_h8.deinit();
 
         const mw_b256: disp.WeightSpec = .{ .b256f = .{
@@ -2827,10 +2827,10 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
         // 100%-skewed routing: all A=74 assignments routed to a single expert e2 (3 M-tiles).
         {
             const skewed_offsets = [_]u32{ 0, 0, 0, 74, 74 };
-            var beo_skew = try qs.Buffer.alloc(ctx.dev, (E + 1) * 4);
+            var beo_skew = try ctx.allocBuffer((E + 1) * 4);
             defer beo_skew.deinit();
             @memcpy(beo_skew.sliceAs(u32, E + 1).?, &skewed_offsets);
-            var by_skew = try qs.Buffer.alloc(ctx.dev, A * N * 2);
+            var by_skew = try ctx.allocBuffer(A * N * 2);
             defer by_skew.deinit();
             @memset(by_skew.sliceAs(u16, A * N).?, qs.f32ToBf16(-88.0));
 
@@ -2915,15 +2915,15 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
         const Km: usize = 160;
         const NBm: usize = Km / 32;
         const m_bytes = E * N * NBm * 17;
-        var bmx_q = try qs.Buffer.alloc(ctx.dev, T * Km);
+        var bmx_q = try ctx.allocBuffer(T * Km);
         defer bmx_q.deinit();
-        var bmx_s = try qs.Buffer.alloc(ctx.dev, T * NBm * 4);
+        var bmx_s = try ctx.allocBuffer(T * NBm * 4);
         defer bmx_s.deinit();
-        var bmx_w = try qs.Buffer.alloc(ctx.dev, m_bytes);
+        var bmx_w = try ctx.allocBuffer(m_bytes);
         defer bmx_w.deinit();
-        var by_mx_grp = try qs.Buffer.alloc(ctx.dev, A * N * 2);
+        var by_mx_grp = try ctx.allocBuffer(A * N * 2);
         defer by_mx_grp.deinit();
-        var by_mx_sc = try qs.Buffer.alloc(ctx.dev, T * N * 4);
+        var by_mx_sc = try ctx.allocBuffer(T * N * 4);
         defer by_mx_sc.deinit();
         @memset(by_mx_sc.sliceAs(f32, T * N).?, 0.0);
 
@@ -2993,25 +2993,25 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
         const M_m1: usize = 3; // > 1 -> tiled over gid.y=3
         const M_m4: usize = 7; // > 4 -> tiled over gid.y=2 (partial 2nd M-tile)
 
-        var bx_m4 = try qs.Buffer.alloc(ctx.dev, M_m4 * K * 2);
+        var bx_m4 = try ctx.allocBuffer(M_m4 * K * 2);
         defer bx_m4.deinit();
         const xh = bx_m4.sliceAs(u16, M_m4 * K).?;
         for (xh) |*v| v.* = qs.f32ToBf16(randUniform(&st, -2.0, 2.0));
 
-        var bw_q = try qs.Buffer.alloc(ctx.dev, N * K);
+        var bw_q = try ctx.allocBuffer(N * K);
         defer bw_q.deinit();
-        var bw_s = try qs.Buffer.alloc(ctx.dev, NB * N * 4);
+        var bw_s = try ctx.allocBuffer(NB * N * 4);
         defer bw_s.deinit();
-        var bw_h4p = try qs.Buffer.alloc(ctx.dev, N * (K / 2));
+        var bw_h4p = try ctx.allocBuffer(N * (K / 2));
         defer bw_h4p.deinit();
-        var bms64 = try qs.Buffer.alloc(ctx.dev, N * NB * 8);
+        var bms64 = try ctx.allocBuffer(N * NB * 8);
         defer bms64.deinit();
-        var bms32 = try qs.Buffer.alloc(ctx.dev, N * NB * 4);
+        var bms32 = try ctx.allocBuffer(N * NB * 4);
         defer bms32.deinit();
         const h8_bytes = N * NB * 260;
-        var bw_h8 = try qs.Buffer.alloc(ctx.dev, h8_bytes);
+        var bw_h8 = try ctx.allocBuffer(h8_bytes);
         defer bw_h8.deinit();
-        var bres = try qs.Buffer.alloc(ctx.dev, M_m1 * N * 2);
+        var bres = try ctx.allocBuffer(M_m1 * N * 2);
         defer bres.deinit();
 
         const wq = bw_q.sliceAs(i8, N * K).?;
@@ -3043,17 +3043,17 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
         }
         for (res_h) |*v| v.* = qs.f32ToBf16(randUniform(&st, -3.0, 3.0));
 
-        var by_m1 = try qs.Buffer.alloc(ctx.dev, M_m1 * N * 2);
+        var by_m1 = try ctx.allocBuffer(M_m1 * N * 2);
         defer by_m1.deinit();
-        var by_m4 = try qs.Buffer.alloc(ctx.dev, M_m4 * N * 2);
+        var by_m4 = try ctx.allocBuffer(M_m4 * N * 2);
         defer by_m4.deinit();
-        var by_h8 = try qs.Buffer.alloc(ctx.dev, M_m1 * N * 2);
+        var by_h8 = try ctx.allocBuffer(M_m1 * N * 2);
         defer by_h8.deinit();
-        var by_h4l = try qs.Buffer.alloc(ctx.dev, M_m1 * N * 2);
+        var by_h4l = try ctx.allocBuffer(M_m1 * N * 2);
         defer by_h4l.deinit();
-        var by_h4l_res = try qs.Buffer.alloc(ctx.dev, M_m1 * N * 2);
+        var by_h4l_res = try ctx.allocBuffer(M_m1 * N * 2);
         defer by_h4l_res.deinit();
-        var by_h4m = try qs.Buffer.alloc(ctx.dev, M_m1 * N * 2);
+        var by_h4m = try ctx.allocBuffer(M_m1 * N * 2);
         defer by_h4m.deinit();
 
         const tx_m1 = try bx_m4.asTensor(&.{ @intCast(M_m1), @intCast(K) }, .bfloat16);
@@ -3136,11 +3136,11 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
         const Km: usize = 160;
         const NBm: usize = Km / 32;
         const m_bytes = N * NBm * 17;
-        var bx_mx = try qs.Buffer.alloc(ctx.dev, Mm * Km * 2);
+        var bx_mx = try ctx.allocBuffer(Mm * Km * 2);
         defer bx_mx.deinit();
-        var bw_mx = try qs.Buffer.alloc(ctx.dev, m_bytes);
+        var bw_mx = try ctx.allocBuffer(m_bytes);
         defer bw_mx.deinit();
-        var by_mx = try qs.Buffer.alloc(ctx.dev, Mm * N * 2);
+        var by_mx = try ctx.allocBuffer(Mm * N * 2);
         defer by_mx.deinit();
         const xhm = bx_mx.sliceAs(u16, Mm * Km).?;
         const wpm = bw_mx.sliceAs(u8, m_bytes).?;
@@ -3188,25 +3188,25 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
 
     // 5. Fail-closed runtime refusal checks on live encoder across dense, MoE, and GEMV.
     {
-        var bx_q = try qs.Buffer.alloc(ctx.dev, 16 * 256);
+        var bx_q = try ctx.allocBuffer(16 * 256);
         defer bx_q.deinit();
-        var bx_s = try qs.Buffer.alloc(ctx.dev, 16 * 4);
+        var bx_s = try ctx.allocBuffer(16 * 4);
         defer bx_s.deinit();
-        var bx_rot = try qs.Buffer.alloc(ctx.dev, 16 * 256 * 2);
+        var bx_rot = try ctx.allocBuffer(16 * 256 * 2);
         defer bx_rot.deinit();
-        var bw_q = try qs.Buffer.alloc(ctx.dev, 64 * 256);
+        var bw_q = try ctx.allocBuffer(64 * 256);
         defer bw_q.deinit();
-        var bw_s = try qs.Buffer.alloc(ctx.dev, 64 * 4);
+        var bw_s = try ctx.allocBuffer(64 * 4);
         defer bw_s.deinit();
-        var bw_q80 = try qs.Buffer.alloc(ctx.dev, 64 * 34);
+        var bw_q80 = try ctx.allocBuffer(64 * 34);
         defer bw_q80.deinit();
-        var bbias = try qs.Buffer.alloc(ctx.dev, 64 * 2);
+        var bbias = try ctx.allocBuffer(64 * 2);
         defer bbias.deinit();
-        var by = try qs.Buffer.alloc(ctx.dev, 16 * 64 * 2);
+        var by = try ctx.allocBuffer(16 * 64 * 2);
         defer by.deinit();
-        var beo = try qs.Buffer.alloc(ctx.dev, 8);
+        var beo = try ctx.allocBuffer(8);
         defer beo.deinit();
-        var bti = try qs.Buffer.alloc(ctx.dev, 64);
+        var bti = try ctx.allocBuffer(64);
         defer bti.deinit();
 
         const tx_q = try bx_q.asTensor(&.{ 16, 256 }, .int8);
@@ -3301,21 +3301,21 @@ test "gpu: nax_int8 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
         const K = tc.k;
         const nb = K / 32;
 
-        var bx_q = try qs.Buffer.alloc(ctx.dev, M * K);
+        var bx_q = try ctx.allocBuffer(M * K);
         defer bx_q.deinit();
-        var bx_s = try qs.Buffer.alloc(ctx.dev, M * nb * 4);
+        var bx_s = try ctx.allocBuffer(M * nb * 4);
         defer bx_s.deinit();
-        var bw_blk = try qs.Buffer.alloc(ctx.dev, N * nb * 17);
+        var bw_blk = try ctx.allocBuffer(N * nb * 17);
         defer bw_blk.deinit();
-        var bw_nib = try qs.Buffer.alloc(ctx.dev, N * (K / 2));
+        var bw_nib = try ctx.allocBuffer(N * (K / 2));
         defer bw_nib.deinit();
-        var bw_scl = try qs.Buffer.alloc(ctx.dev, N * nb);
+        var bw_scl = try ctx.allocBuffer(N * nb);
         defer bw_scl.deinit();
-        var by_ref = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_ref = try ctx.allocBuffer(M * N * 2);
         defer by_ref.deinit();
-        var by_u8 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_u8 = try ctx.allocBuffer(M * N * 2);
         defer by_u8.deinit();
-        var by_u32 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_u32 = try ctx.allocBuffer(M * N * 2);
         defer by_u32.deinit();
 
         const xq = bx_q.sliceAs(i8, M * K).?;
@@ -3405,19 +3405,19 @@ test "gpu: nax_int8 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
         const K = tc.k;
         const nb = K / 32;
 
-        var bx = try qs.Buffer.alloc(ctx.dev, M * K * 2);
+        var bx = try ctx.allocBuffer(M * K * 2);
         defer bx.deinit();
-        var bw_blk = try qs.Buffer.alloc(ctx.dev, N * nb * 17);
+        var bw_blk = try ctx.allocBuffer(N * nb * 17);
         defer bw_blk.deinit();
-        var bw_nib = try qs.Buffer.alloc(ctx.dev, N * (K / 2));
+        var bw_nib = try ctx.allocBuffer(N * (K / 2));
         defer bw_nib.deinit();
-        var bw_scl = try qs.Buffer.alloc(ctx.dev, N * nb);
+        var bw_scl = try ctx.allocBuffer(N * nb);
         defer bw_scl.deinit();
-        var by_ref = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_ref = try ctx.allocBuffer(M * N * 2);
         defer by_ref.deinit();
-        var by_u8 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_u8 = try ctx.allocBuffer(M * N * 2);
         defer by_u8.deinit();
-        var by_u32 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_u32 = try ctx.allocBuffer(M * N * 2);
         defer by_u32.deinit();
 
         const xh = bx.sliceAs(u16, M * K).?;
@@ -3494,31 +3494,31 @@ test "gpu: nax_int8 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
         const K: usize = 160; // odd NB=5 > SG_B=4
         const nb: usize = K / 32;
 
-        var beo = try qs.Buffer.alloc(ctx.dev, (E + 1) * 4);
+        var beo = try ctx.allocBuffer((E + 1) * 4);
         defer beo.deinit();
-        var bti = try qs.Buffer.alloc(ctx.dev, A * 4);
+        var bti = try ctx.allocBuffer(A * 4);
         defer bti.deinit();
-        var brw = try qs.Buffer.alloc(ctx.dev, A * 4);
+        var brw = try ctx.allocBuffer(A * 4);
         defer brw.deinit();
-        var bx_q = try qs.Buffer.alloc(ctx.dev, T * K);
+        var bx_q = try ctx.allocBuffer(T * K);
         defer bx_q.deinit();
-        var bx_s = try qs.Buffer.alloc(ctx.dev, T * nb * 4);
+        var bx_s = try ctx.allocBuffer(T * nb * 4);
         defer bx_s.deinit();
-        var bw_blk = try qs.Buffer.alloc(ctx.dev, E * N * nb * 17);
+        var bw_blk = try ctx.allocBuffer(E * N * nb * 17);
         defer bw_blk.deinit();
-        var bw_nib = try qs.Buffer.alloc(ctx.dev, E * N * (K / 2));
+        var bw_nib = try ctx.allocBuffer(E * N * (K / 2));
         defer bw_nib.deinit();
-        var bw_scl = try qs.Buffer.alloc(ctx.dev, E * N * nb);
+        var bw_scl = try ctx.allocBuffer(E * N * nb);
         defer bw_scl.deinit();
-        var by_grp_ref = try qs.Buffer.alloc(ctx.dev, A * N * 2);
+        var by_grp_ref = try ctx.allocBuffer(A * N * 2);
         defer by_grp_ref.deinit();
-        var by_grp_u8 = try qs.Buffer.alloc(ctx.dev, A * N * 2);
+        var by_grp_u8 = try ctx.allocBuffer(A * N * 2);
         defer by_grp_u8.deinit();
-        var by_grp_u32 = try qs.Buffer.alloc(ctx.dev, A * N * 2);
+        var by_grp_u32 = try ctx.allocBuffer(A * N * 2);
         defer by_grp_u32.deinit();
-        var by_sc_ref = try qs.Buffer.alloc(ctx.dev, T * N * 4);
+        var by_sc_ref = try ctx.allocBuffer(T * N * 4);
         defer by_sc_ref.deinit();
-        var by_sc_u32 = try qs.Buffer.alloc(ctx.dev, T * N * 4);
+        var by_sc_u32 = try ctx.allocBuffer(T * N * 4);
         defer by_sc_u32.deinit();
 
         const eo = beo.sliceAs(u32, E + 1).?;

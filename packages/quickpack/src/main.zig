@@ -668,6 +668,9 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var gen = try fetcher.openGeneration(allocator, io);
     defer gen.deinit();
 
+    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.resolve));
+    defer lf.deinit();
+
     const target_env = ctx.cli_env.targetEnv();
 
     var active_endpoint_owned: ?[]u8 = null;
@@ -707,7 +710,10 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                             defer opened_pkg.deinit(allocator);
                             switch (opened_pkg) {
                                 .ok => |*p| {
-                                    resolved_opt = dep_manifest.loadDepEntrypointForOs(allocator, io, d, p, triple.backend, triple.os) catch |err| {
+                                    const section_key = try triple.formatKeyAlloc(allocator);
+                                    defer allocator.free(section_key);
+                                    const adapter_kind = dep_manifest.adapterKindForEntry(&lf, section_key, d, d.name);
+                                    resolved_opt = dep_manifest.loadDepEntrypointForOs(allocator, io, d, p, triple.backend, triple.os, adapter_kind) catch |err| {
                                         if (err == error.IoFailed) {
                                             std.debug.print("qpk resolve: package '{s}' ({s}) is not readable\n", .{ d.name, p.path });
                                         } else if (err == error.PathEscape) {
@@ -762,8 +768,9 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                                 return error.IoFailed;
                             },
                         };
+                        const dep_adapter_kind = dep_manifest.adapterKindForEntry(&lf, null, null, dep_name);
                         const ep_for_dep: []const u8 = if (active_endpoint_owned) |ae| ae else blk_dep_ep: {
-                            var pkg_m_opt = dep_manifest.loadDepManifest(allocator, io, pkg) catch |err| {
+                            var pkg_m_opt = dep_manifest.effectiveManifest(allocator, io, pkg, dep_adapter_kind) catch |err| {
                                 if (err == error.IoFailed) {
                                     std.debug.print("qpk resolve: package '{s}' ({s}) is not readable\n", .{ dep_name, pkg.path });
                                 } else if (err == error.PathEscape) {
@@ -787,7 +794,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                             active_os_owned = try allocator.dupe(u8, triple.os);
                             break :blk_dep_ep active_endpoint_owned.?;
                         };
-                        const found_ep_opt = dep_manifest.loadDepEntrypointForOs(allocator, io, null, pkg, ep_for_dep, active_os_owned) catch |err| {
+                        const found_ep_opt = dep_manifest.loadDepEntrypointForOs(allocator, io, null, pkg, ep_for_dep, active_os_owned, dep_adapter_kind) catch |err| {
                             if (err == error.IoFailed) {
                                 std.debug.print("qpk resolve: package '{s}' ({s}) is not readable\n", .{ dep_name, pkg.path });
                             } else if (err == error.PathEscape) {
@@ -2685,9 +2692,10 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         }
     }
 
-    const proj_z = try gpa.dupeSentinel(u8, proj.root, 0);
-    defer gpa.free(proj_z);
-    if (std.c.chdir(proj_z.ptr) != 0) return error.IoFailed;
+    fsopen.changeDirPath(gpa, proj.root) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        else => return error.IoFailed,
+    };
 
     var proj_view_opt: ?activation.ScanView = if (proj.found)
         try fetcher.openScanView(gpa, io)

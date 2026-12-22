@@ -137,7 +137,8 @@ pub const Context = struct {
     queue: Stream,
     pipelines: PipelineCache,
     wraps: WrapCache,
-    hold_ctx: ?*HoldContext = null,
+    hold_ctx: *HoldContext,
+    deinited: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) Error!Context {
         return initWithVTable(allocator, try backend.defaultVTableChecked());
@@ -205,45 +206,40 @@ pub const Context = struct {
     }
 
     pub fn deinit(self: *Context) void {
+        if (self.deinited) return;
+        self.deinited = true;
         // Teardown order (S1 / #1121 M18): close owner gate FIRST (refusing new commits & draining
         // active `withOwner` sections), wait for all admitted completion handlers, then evict &
         // commit cached resident wraps directly on the idle queue before releasing wraps,
         // pipelines, queue, device, and finally dropping the Context's HoldContext ref.
-        if (self.hold_ctx) |hc| {
-            hc.closeOwner();
-            hc.waitForInflightHandlers();
-            self.wraps.deinitAtOwnerTeardown();
-        } else {
-            self.wraps.deinit();
-        }
+        self.hold_ctx.closeOwner();
+        self.hold_ctx.waitForInflightHandlers();
+        self.wraps.deinitAtOwnerTeardown();
         self.pipelines.deinit();
         self.queue.deinit();
         self.dev.deinit();
-        if (self.hold_ctx) |hc| {
-            hc.destroy();
-            self.hold_ctx = null;
-        }
+        self.hold_ctx.destroy();
     }
 
     pub fn holdContext(self: *const Context) *HoldContext {
-        return self.hold_ctx orelse lifecycle.hold.fallbackContext();
+        return self.hold_ctx;
     }
 
     pub fn waitForInflightHandlers(self: *const Context) void {
-        if (self.hold_ctx) |hc| hc.waitForInflightHandlers();
+        self.hold_ctx.waitForInflightHandlers();
     }
 
     pub fn beginCommandBuffer(self: *Context, unretained: bool) Error!CommandBuffer {
-        return CommandBuffer.beginWithHoldContext(self.queue, unretained, self.holdContext());
+        return CommandBuffer.beginWithHoldContext(self.queue, unretained, self.hold_ctx);
     }
 
     pub fn createArena(self: *Context, capacity_bytes: usize) Error!Arena {
-        return Arena.initWithHoldContext(self.dev, capacity_bytes, self.holdContext());
+        return Arena.initWithHoldContext(self.dev, capacity_bytes, self.hold_ctx);
     }
 
-    /// Create an `AlignedWeightArena` bound to this `Context`'s `HoldContext` (#635).
-    pub fn createAlignedWeightArena(self: *const Context, allocator: std.mem.Allocator) AlignedWeightArena {
-        return AlignedWeightArena.initWithHoldContext(allocator, self.holdContext());
+    /// Create an `AlignedWeightArena` bound to this `Context` (`#635`, `#1121` P2).
+    pub fn createAlignedWeightArena(self: *Context, allocator: std.mem.Allocator) AlignedWeightArena {
+        return AlignedWeightArena.initWithContext(allocator, self);
     }
 
     /// Create a refcounted heap MemPool (`SlabPool`) bound exclusively to this `Context`'s
@@ -261,7 +257,21 @@ pub const Context = struct {
     }
 
     pub fn allocBuffer(self: *Context, length: usize) Error!Buffer {
-        return Buffer.allocWithHoldContext(self.dev, length, self.holdContext());
+        return Buffer.allocWithHoldContext(self.dev, length, self.hold_ctx);
+    }
+
+    pub fn allocBufferDomain(self: *Context, length: usize, domain: MemoryDomain) Error!Buffer {
+        return Buffer.allocDomainWithHoldContext(self.dev, length, domain, self.hold_ctx);
+    }
+
+    pub fn allocBufferWithPolicy(
+        self: *Context,
+        length: usize,
+        policy: ResidencyPolicy,
+        lease: ?*device_facts.Lease,
+    ) Error!Buffer {
+        const default_domain: MemoryDomain = if (self.dev.info.has_unified_memory) .unified_shared else .device_local;
+        return Buffer.allocWithPolicy(self.dev, length, default_domain, self.hold_ctx, policy, lease);
     }
 
     pub fn deviceArchName(self: *const Context, out: []u8) []const u8 {
