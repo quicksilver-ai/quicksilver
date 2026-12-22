@@ -27,10 +27,13 @@
 
 const std = @import("std");
 const lifecycle = @import("qslifecycle");
+const restore_point = @import("restore_point.zig");
 
 const Allocator = std.mem.Allocator;
 pub const Handle = lifecycle.Handle;
 const SlotTable = lifecycle.SlotTable;
+pub const StateKinds = restore_point.StateKinds;
+const RecurrentCheckpoint = restore_point.RecurrentCheckpoint;
 
 pub const Error = error{
     InvalidConfig,
@@ -146,9 +149,16 @@ pub const RadixPrefixCache = struct {
     reclaimable_bytes: u64 = 0,
     cached_pages: u32 = 0,
     alive_nodes: u32 = 0,
+    /// Declared model state kinds (no default; never inferred from cache entries).
+    state_kinds: StateKinds,
 
-    pub fn init(allocator: Allocator, page_size: u32, bytes_per_page: u64) Error!RadixPrefixCache {
-        return initWithConfig(allocator, page_size, bytes_per_page, 0);
+    pub fn init(
+        allocator: Allocator,
+        page_size: u32,
+        bytes_per_page: u64,
+        state_kinds: StateKinds,
+    ) Error!RadixPrefixCache {
+        return initWithConfig(allocator, page_size, bytes_per_page, 0, state_kinds);
     }
 
     pub fn initWithConfig(
@@ -156,13 +166,15 @@ pub const RadixPrefixCache = struct {
         page_size: u32,
         bytes_per_page: u64,
         max_bytes: u64,
+        state_kinds: StateKinds,
     ) Error!RadixPrefixCache {
-        if (page_size == 0 or bytes_per_page == 0) return Error.InvalidConfig;
+        if (page_size == 0 or bytes_per_page == 0 or !state_kinds.isValid()) return Error.InvalidConfig;
         return .{
             .allocator = allocator,
             .page_size = page_size,
             .bytes_per_page = bytes_per_page,
             .max_bytes = max_bytes,
+            .state_kinds = state_kinds,
         };
     }
 
@@ -300,8 +312,18 @@ pub const RadixPrefixCache = struct {
         return prefix_handle;
     }
 
+    fn touchChain(self: *RadixPrefixCache, leaf: Handle, now: u64) void {
+        var cur = leaf;
+        while (cur.isValid()) {
+            const n = self.nodes.resolve(cur) orelse break;
+            n.last_access_tick = now;
+            cur = n.parent;
+        }
+    }
+
     /// Pure read-only prefix inspection (no LRU mutation, no allocations, no splits).
     /// Also computes `unpinned_matched_bytes`: bytes currently unpinned that `tokens` would pin.
+    /// Delegates final restored position to `restore_point.restorePoint`.
     pub fn peekPrefix(self: *const RadixPrefixCache, tokens: []const i32) PeekResult {
         const ps: usize = self.page_size;
         const total_query_pages = tokens.len / ps;
@@ -311,6 +333,8 @@ pub const RadixPrefixCache = struct {
         var page_off: usize = 0;
         var unpinned_matched_bytes: u64 = 0;
         var last_ssm: u64 = 0;
+        var last_ssm_pages: usize = 0;
+        var last_ssm_unpinned_bytes: u64 = 0;
 
         while (page_off < total_query_pages) {
             const rem_toks = tokens[page_off * ps .. total_query_pages * ps];
@@ -331,32 +355,48 @@ pub const RadixPrefixCache = struct {
             }
             if (cn.ssm_checkpoint_id != 0) {
                 last_ssm = cn.ssm_checkpoint_id;
+                last_ssm_pages = page_off;
+                last_ssm_unpinned_bytes = unpinned_matched_bytes;
             }
             cur = ch;
         }
 
+        const raw_tokens: u32 = @intCast(page_off * ps);
+        const cp_buf = [_]RecurrentCheckpoint{.{
+            .token_pos = @intCast(last_ssm_pages * ps),
+            .state_handle = last_ssm,
+        }};
+        const cps: []const RecurrentCheckpoint = if (last_ssm != 0) &cp_buf else &.{};
+        const rp = restore_point.restorePoint(self.state_kinds, raw_tokens, cps);
+        if (rp.token_pos == 0) return .{};
+
+        const truncated = rp.token_pos < raw_tokens;
         return .{
-            .matched_tokens = @intCast(page_off * ps),
-            .matched_pages = @intCast(page_off),
-            .unpinned_matched_bytes = unpinned_matched_bytes,
-            .ssm_checkpoint_id = last_ssm,
+            .matched_tokens = rp.token_pos,
+            .matched_pages = @intCast(rp.token_pos / self.page_size),
+            .unpinned_matched_bytes = if (truncated) last_ssm_unpinned_bytes else unpinned_matched_bytes,
+            .ssm_checkpoint_id = rp.recurrent_handle,
         };
     }
 
     /// Match the longest prefix of `tokens` at `page_size` granularity, copying matched physical
-    /// page IDs into `out_pages` and touching LRU timestamps along the matched path.
+    /// page IDs into `out_pages` and touching LRU timestamps along the restored path.
+    /// Delegates the final restored position to `restore_point.restorePoint` so KV and recurrent
+    /// state always restore to the same position.
     /// Does not allocate or split edges; call `pinMatch` to split (if mid-edge) and pin.
     pub fn matchPrefix(self: *RadixPrefixCache, tokens: []const i32, out_pages: []u32) PrefixMatch {
         const ps: usize = self.page_size;
         const max_pages = @min(tokens.len / ps, out_pages.len);
         if (max_pages == 0) return .{};
 
-        self.tick += 1;
-        const now = self.tick;
-
         var cur: Handle = Handle.invalid;
         var page_off: usize = 0;
+        var raw_leaf: Handle = Handle.invalid;
+        var raw_edge_pages: usize = 0;
+        var raw_exact: u8 = 1;
         var last_ssm: u64 = 0;
+        var last_ssm_node: Handle = Handle.invalid;
+        var last_ssm_pages: usize = 0;
 
         while (page_off < max_pages) {
             const rem_toks = tokens[page_off * ps .. max_pages * ps];
@@ -367,34 +407,58 @@ pub const RadixPrefixCache = struct {
             const k = self.matchingBlocks(cn.tokens.items, rem_toks);
             if (k == 0) break;
 
-            cn.last_access_tick = now;
             @memcpy(out_pages[page_off .. page_off + k], cn.pages.items[0..k]);
             page_off += k;
+            raw_leaf = ch;
+            raw_edge_pages = k;
 
             if (k < cn.pages.items.len) {
-                return .{
-                    .leaf_node = ch,
-                    .ssm_checkpoint_id = last_ssm,
-                    .matched_tokens = @intCast(page_off * ps),
-                    .matched_pages = @intCast(page_off),
-                    .edge_matched_pages = @intCast(k),
-                    .exact_node_boundary = 0,
-                };
+                raw_exact = 0;
+                break;
             }
+            raw_exact = 1;
             if (cn.ssm_checkpoint_id != 0) {
                 last_ssm = cn.ssm_checkpoint_id;
+                last_ssm_node = ch;
+                last_ssm_pages = page_off;
             }
             cur = ch;
         }
 
-        const edge_pages: u32 = if (!cur.isValid()) 0 else @intCast(self.nodes.resolve(cur).?.pages.items.len);
+        const raw_tokens: u32 = @intCast(page_off * ps);
+        const cp_buf = [_]RecurrentCheckpoint{.{
+            .token_pos = @intCast(last_ssm_pages * ps),
+            .state_handle = last_ssm,
+        }};
+        const cps: []const RecurrentCheckpoint = if (last_ssm != 0) &cp_buf else &.{};
+        const rp = restore_point.restorePoint(self.state_kinds, raw_tokens, cps);
+        if (rp.token_pos == 0) return .{};
+
+        self.tick += 1;
+        const now = self.tick;
+
+        if (rp.token_pos < raw_tokens) {
+            std.debug.assert(last_ssm_node.isValid() and rp.token_pos == last_ssm_pages * ps);
+            self.touchChain(last_ssm_node, now);
+            const ssm_edge_pages: u32 = @intCast(self.nodes.resolve(last_ssm_node).?.pages.items.len);
+            return .{
+                .leaf_node = last_ssm_node,
+                .ssm_checkpoint_id = rp.recurrent_handle,
+                .matched_tokens = rp.token_pos,
+                .matched_pages = @intCast(last_ssm_pages),
+                .edge_matched_pages = ssm_edge_pages,
+                .exact_node_boundary = 1,
+            };
+        }
+
+        self.touchChain(raw_leaf, now);
         return .{
-            .leaf_node = cur,
-            .ssm_checkpoint_id = last_ssm,
-            .matched_tokens = @intCast(page_off * ps),
+            .leaf_node = raw_leaf,
+            .ssm_checkpoint_id = rp.recurrent_handle,
+            .matched_tokens = rp.token_pos,
             .matched_pages = @intCast(page_off),
-            .edge_matched_pages = edge_pages,
-            .exact_node_boundary = 1,
+            .edge_matched_pages = @intCast(raw_edge_pages),
+            .exact_node_boundary = raw_exact,
         };
     }
 
@@ -439,6 +503,9 @@ pub const RadixPrefixCache = struct {
         page_ids: []const u32,
         ssm_checkpoint_id: u64,
     ) Error!InsertResult {
+        if (!self.state_kinds.hasRecurrent() and ssm_checkpoint_id != 0) {
+            return Error.InvalidConfig;
+        }
         const ps: usize = self.page_size;
         const full_pages = @min(tokens.len / ps, page_ids.len);
         if (full_pages == 0) return .{};
