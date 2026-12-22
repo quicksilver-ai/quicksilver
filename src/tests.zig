@@ -913,10 +913,10 @@ test "VL-E1 R11: C ABI trampoline rejects unknown math mode and memory domain" {
             return qs.Error.UnsupportedOperation;
         }
         fn cmdCommitAsync(_: *anyopaque) qs.Error!void {}
-        fn cmdWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.backend.Timing {
             return .{};
         }
-        fn cmdCommitAndWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+        fn cmdCommitAndWait(_: *anyopaque, _: u64) qs.Error!qs.backend.Timing {
             return .{};
         }
         fn cmdRelease(_: *anyopaque) void {}
@@ -1054,10 +1054,10 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
         fn cmdAddCompletedHandler(_: *anyopaque, _: qs.backend.CmdCompletedFn, _: ?*anyopaque) qs.Error!void {
             return qs.Error.UnsupportedOperation;
         }
-        fn cmdWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.backend.Timing {
             return qs.Error.UnsupportedOperation;
         }
-        fn cmdCommitAndWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+        fn cmdCommitAndWait(_: *anyopaque, _: u64) qs.Error!qs.backend.Timing {
             return qs.Error.UnsupportedOperation;
         }
         fn cmdRelease(_: *anyopaque) void {}
@@ -1809,7 +1809,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
             return qs.Error.UnsupportedOperation;
         }
         fn cmdCommit(_: *anyopaque) qs.Error!void {}
-        fn cmdWait(_: *anyopaque) qs.Error!hal.Timing {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!hal.Timing {
             return .{};
         }
         fn lastErr() []const u8 {
@@ -2179,7 +2179,7 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
         fn encLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
         fn cmdAddCompleted(_: *anyopaque, _: hal.CmdCompletedFn, _: ?*anyopaque) qs.Error!void {}
         fn cmdCommit(_: *anyopaque) qs.Error!void {}
-        fn cmdWait(_: *anyopaque) qs.Error!hal.Timing {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!hal.Timing {
             return .{};
         }
         fn lastErr() []const u8 {
@@ -2455,7 +2455,7 @@ test "PG-V2a (#531): validatePluginVTable refuses every mandatory SLOT_MAP slot 
         fn encLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
         fn cmdAddDone(_: *anyopaque, _: hal.CmdCompletedFn, _: ?*anyopaque) qs.Error!void {}
         fn cmdCommit(_: *anyopaque) qs.Error!void {}
-        fn cmdWait(_: *anyopaque) qs.Error!hal.Timing {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!hal.Timing {
             return .{};
         }
         fn lastErr() []const u8 {
@@ -3081,11 +3081,11 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
                 f(c, 0);
             }
         }
-        fn cmdWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.backend.Timing {
             if (fail_wait) return qs.Error.CommandBufferExecutionFailed;
             return .{};
         }
-        fn cmdCommitAndWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+        fn cmdCommitAndWait(_: *anyopaque, _: u64) qs.Error!qs.backend.Timing {
             if (fail_commit) return qs.Error.CommandBufferCommitFailed;
             if (fail_wait) return qs.Error.CommandBufferExecutionFailed;
             return .{};
@@ -5147,7 +5147,7 @@ test "hal.KernelBundle: sourceFor precedence, preflight fail-loudly, prebuilt pr
         fn cmdCommit(_: *anyopaque) qs.Error!void {
             return qs.Error.UnsupportedOperation;
         }
-        fn cmdWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.backend.Timing {
             return .{};
         }
         fn lastErr() []const u8 {
@@ -5590,13 +5590,13 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
                 f(c, 0);
             }
         }
-        fn cmdWait(_: *anyopaque) qs.Error!qs.GpuTiming {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.GpuTiming {
             calls += 1;
             wait_calls += 1;
             if (fail_wait) return qs.Error.CommandBufferExecutionFailed;
             return .{};
         }
-        fn cmdCommitAndWait(_: *anyopaque) qs.Error!qs.GpuTiming {
+        fn cmdCommitAndWait(_: *anyopaque, _: u64) qs.Error!qs.GpuTiming {
             calls += 1;
             commit_wait_calls += 1;
             if (fail_commit_wait) return qs.Error.CommandBufferExecutionFailed;
@@ -6088,7 +6088,7 @@ test "K01-K06 (#392): old-API lifecycle regression tests (compile and fail on ma
                 f(c, 0);
             }
         }
-        fn cmdWait(_: *anyopaque) qs.Error!qs.GpuTiming {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.GpuTiming {
             backend_calls += 1;
             return .{};
         }
@@ -7430,10 +7430,10 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
                 f(c, 0);
             }
         }
-        fn cmdWait(_: *anyopaque) qs.Error!qs.GpuTiming {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.GpuTiming {
             return .{};
         }
-        fn cmdCommitAndWait(_: *anyopaque) qs.Error!qs.GpuTiming {
+        fn cmdCommitAndWait(_: *anyopaque, _: u64) qs.Error!qs.GpuTiming {
             return .{};
         }
         fn lastErr() []const u8 {
