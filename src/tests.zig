@@ -4916,6 +4916,10 @@ test "kv ledger #225 P2: LeaseToken capability and abandonFaulted quarantine" {
         try ledger.complete(tok_idle, .ok);
         const idle_pid = (try ledger.seqPages(h_idle))[0];
 
+        // h_empty has len == 0 and NO active lease, so post-fault attachPrefix proves the
+        // `self.faulted` check (rather than `seq.len != 0`).
+        const h_empty = try ledger.open();
+
         // Active lease 1: writing on h_live_write (COW off radix_pid + 1 tail page) and reading h_ending.
         const t_w = [_]i32{ 40, 41, 42, 43 };
         const tok1 = try ledger.bind(1, &.{
@@ -4991,7 +4995,7 @@ test "kv ledger #225 P2: LeaseToken capability and abandonFaulted quarantine" {
         try std.testing.expectError(kv.Error.InvalidState, ledger.planBind(&.{.{ .seq = h_idle }}, .{}, null));
         try std.testing.expectError(kv.Error.InvalidState, ledger.bind(1, &.{.{ .seq = h_idle }}, .{}));
         try std.testing.expectError(kv.Error.InvalidState, ledger.rewind(h_idle, 0));
-        try std.testing.expectError(kv.Error.InvalidState, ledger.attachPrefix(h_idle, &donated, &t_seed));
+        try std.testing.expectError(kv.Error.InvalidState, ledger.attachPrefix(h_empty, &donated, &t_seed));
         var tmp_donated: [1]u32 = undefined;
         try std.testing.expectError(kv.Error.InvalidState, ledger.retainCommittedPages(h_idle, 4, &tmp_donated));
         try std.testing.expectError(kv.Error.InvalidState, ledger.retainRadixPage(radix_pid));
@@ -5031,6 +5035,7 @@ test "kv ledger #225 P2: LeaseToken capability and abandonFaulted quarantine" {
         }
 
         _ = try ledger.end(h_idle, 0, null);
+        _ = try ledger.end(h_empty, 0, null);
         try std.testing.expectEqual(kv.PageState.free, try ledger.pageState(idle_pid));
         try std.testing.expectEqual(free_before_fault + 1, ledger.stats().free_pages);
 
