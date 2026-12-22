@@ -5919,6 +5919,8 @@ const QsRandomParams = extern struct {
     mode: u32,
     dt: u32,
     flags: u32,
+    loc: f32 = 0,
+    scale: f32 = 1,
 };
 
 const QsCatParams = extern struct {
