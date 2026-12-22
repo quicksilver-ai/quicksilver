@@ -2,7 +2,7 @@
 
 [Roadmap](QUICKPACK-EPIC.md) · [Dependency graph](QUICKPACK-GRAPH.md) · [Patching](QUICKPACK-PATCHES.md) · [Adapters](QUICKPACK-ADAPTERS.md) · [Profiles](../packages/quickdevice/README.md) · [Verification](QUICKPACK-VERIFICATION.md)
 
-**Status:** support guide for quicksilver-ai/quicksilver main, checked against 539f9af4 (the `qpk gc` retention rule against cc360cf3; the recovery-test pointer against fd33ab65) on 2026-12-21. "We" is the Quicksilver maintainers. We checked the direct-file license line against c0412d31 on 2026-12-22. We checked it again, with the slot pin paragraph, against b272be84 on 2026-12-22.
+**Status:** support guide for quicksilver-ai/quicksilver main, checked against 539f9af4 (the `qpk gc` retention rule against cc360cf3; the recovery-test pointer against fd33ab65) on 2026-12-21. "We" is the Quicksilver maintainers. We checked the slot pin paragraph against b272be84, and the direct-file license line against 84df38f4, on 2026-12-22.
 
 This page tells you which platforms the Quickpack release supports and how to check the publisher key before you install it. It then gives the procedures to upgrade and recover a project, add local and URL dependencies, and reproduce the acceptance test. Quickpack (`qpk`) is the package manager. Quickdevice is the device-probe tool that ships with it ([profiles](../packages/quickdevice/README.md)). [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md) explains the design. Its [Terms](QUICKPACK-DESIGN.md#terms) table defines lock, section, generation, slot and permit.
 
@@ -118,7 +118,7 @@ qpk add "https://example.org/LICENSE#sha256=$LICENSE_SHA256" --name terms
 - A direct URL must use HTTPS (`classifyCurlUrl` in `packages/quickpack/src/tools.zig`). qpk also accepts plain HTTP to `127.0.0.1`, for local test fixtures.
 - Each direct URL needs a 64-digit SHA-256 from the publisher (`requireContentPin` in `fetcher.zig`). Give it in the `#sha256=` fragment, with `qpk add --sha256`, or as `sha256:` in `quickpack.yaml`.
 - For an archive, the SHA-256 is the digest of the downloaded archive file, and qpk checks it before extraction. A pin of the extracted tree fails this check. Replace it with the publisher's archive digest.
-- With no `licenses:` block in `quickpack.yaml`, `qpk licenses` and `qpk publish` block a direct file unless qpk detects a permissive license in it. An `SPDX-License-Identifier: MIT` line in the file is one example. [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#fetch-scan-and-build) owns the license policy and its rules.
+- `qpk licenses` and `qpk publish` check a direct file like any other locked package. With no `licenses:` block, they block the `LICENSE` file above (`--name terms`) unless qpk detects a permissive license in it ([license rules](QUICKPACK-DESIGN.md#fetch-scan-and-build)).
 - The archive form (`archive//subdir`) extracts only the named subdirectory.
 - qpk validates every archive member before extraction. More than 1,000,000 members or more than 16 GiB of uncompressed bytes fails with `ArchiveTooLarge` (`max_archive_entries` and `max_archive_uncompressed_bytes` in `fetcher.zig`).
 - That failure comes after the download staging directory exists, but before qpk creates any extraction staging directory.

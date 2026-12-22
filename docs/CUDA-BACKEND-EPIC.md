@@ -1,6 +1,6 @@
 # CUDA execution backend
 
-**Status:** track epic page for quicksilver-ai/quicksilver main, checked against b1cdfb51 on 2026-12-21. "We" is the Quicksilver maintainers. We defined WSL, GB10 and GGUF. We checked the RMSNorm entrypoints and the Q2_0 sentence against b272be84 on 2026-12-22. Epic: [issue #110](https://github.com/quicksilver-ai/quicksilver/issues/110). Deferred ([scope](EPIC.md#scope)).
+**Status:** track epic page for quicksilver-ai/quicksilver main, checked against b1cdfb51 on 2026-12-21. "We" is the Quicksilver maintainers. We checked the RMSNorm entrypoints and the Q2_0 sentence against b272be84 on 2026-12-22. Epic: [issue #110](https://github.com/quicksilver-ai/quicksilver/issues/110). Deferred ([scope](EPIC.md#scope)).
 
 This track runs Quicksilver operations on NVIDIA GPUs through the shared [`backend.VTable`](EPIC.md#shared-boundary). On main, `src/backend/cuda.zig` supports only 64-bit Linux and WSL (Windows Subsystem for Linux). It loads the CUDA driver when a device opens, and NVRTC, NVIDIA's runtime compiler, when a kernel compiles. Device setup, buffer allocation, copies and NVRTC compiles work in the opt-in hardware test `src/cuda_driver_test.zig`. CUDA command buffers cannot commit, so no CUDA kernel runs through the runtime today. The [backend status](ARCHITECTURE.md#backend-status) table gives the reason.
 
