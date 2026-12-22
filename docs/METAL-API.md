@@ -12,8 +12,8 @@
 
 | Table | What it holds | CI check |
 |---|---|---|
-| [MLX-COVERAGE.tsv](MLX-COVERAGE.tsv) (owner) | Scope, signatures, tests and parity kind for each upstream name, plus a copy of the export status | [check-mlx-abi.sh](../scripts/check-mlx-abi.sh) fails when its export column differs from the exports. |
-| [METAL-TESTS.tsv](METAL-TESTS.tsv) | The test sources and parity cases for each export | `parity.py --check` fails on a stale test map or an export with no test call. |
+| [MLX-COVERAGE.tsv](MLX-COVERAGE.tsv) (owner) | Scope, signatures, tests and parity kind for each upstream name, plus a copy of the export status | [check-mlx-abi.sh](../scripts/check-mlx-abi.sh) fails when its export column differs from the exports, and [check-coverage-tsv.py](../scripts/abi/check-coverage-tsv.py) checks `parity_kind` against `parity.py`'s in-memory inventory. |
+| On-demand per-symbol test map (`python3 scripts/abi/parity.py --print`) | The test sources and parity cases for each export, computed from `exports.zig`, `parity-cases.tsv`, and the C test sources (not committed) | `parity.py --check` checks the map in memory and fails on any export with no test call or coverage drop. |
 
 CI runs both checks in the macOS CI job ([METAL-EPIC.md](METAL-EPIC.md#outcome-and-evidence-status) says when it runs).
 
@@ -71,4 +71,4 @@ The scan counts direct Zig calls through `mlx.` and `qs_mlx.` in the plugin sour
 
 ## Native verification
 
-Use the [per-symbol test map](METAL-TESTS.tsv) to find the test sources for each export. No end-to-end Qwen4 receipt is in this repository. The logs of the [2026-12-15 local run](QWEN4-PORT.md#2026-12-15-local-run) are not in this repository. Earlier local logs from the Qwen4 port showed one build that diverged with the precompiled graph and matched with it disabled. Record the build and flags with each parity claim. Equal text hashes do not show logit equivalence. A change to the model or the dispatch settings needs a new comparison run.
+Run `python3 scripts/abi/parity.py --print` to print the per-symbol test map and find the test sources and parity cases for each export. No end-to-end Qwen4 receipt is in this repository. The logs of the [2026-12-15 local run](QWEN4-PORT.md#2026-12-15-local-run) are not in this repository. Earlier local logs from the Qwen4 port showed one build that diverged with the precompiled graph and matched with it disabled. Record the build and flags with each parity claim. Equal text hashes do not show logit equivalence. A change to the model or the dispatch settings needs a new comparison run.
