@@ -14,6 +14,8 @@ Triggers E1-E4 when ANY of the following holds:
      - `scripts/test-consumer-fixture.sh`
      - `scripts/test-qpk-installer.sh`
      - `scripts/ci/check-package-graph-trigger.py`
+     - `packages/quickpack/test/stage_e4_test.zig`
+     - `packages/quickpack/src/e4_api.zig`
      - `tests/consumer/**`
   2. File-lifecycle rule: a `.zig` file under `packages/**` is added, deleted, or renamed.
   3. Import rule: an added (`+`) or removed (`-`) diff line in any `.zig` file under
@@ -40,6 +42,8 @@ EXACT_FILES = {
     "scripts/test-consumer-fixture.sh",
     "scripts/test-qpk-installer.sh",
     "scripts/ci/check-package-graph-trigger.py",
+    "packages/quickpack/test/stage_e4_test.zig",
+    "packages/quickpack/src/e4_api.zig",
 }
 
 BASENAME_FILES = {
@@ -137,8 +141,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--github-output", default="", help="Optional GITHUB_OUTPUT file to write run_e_checks=true|false")
     args = ap.parse_args(argv)
 
-    ns_out = git_capture(args.repo, ["diff", "--name-status", f"{args.base}..{args.head}"])
-    diff_out = git_capture(args.repo, ["diff", "-U0", f"{args.base}..{args.head}", "--", "packages", "src"])
+    ns_out = git_capture(args.repo, ["diff", "--name-status", f"{args.base}...{args.head}"])
+    diff_out = git_capture(args.repo, ["diff", "-U0", f"{args.base}...{args.head}", "--", "packages", "src"])
     should_run, reasons = evaluate_diff(ns_out.splitlines(), diff_out)
 
     val = "true" if should_run else "false"

@@ -51,6 +51,10 @@ else
     esac
     shift
   done
+  if [ "$((RUN_E1 + RUN_E2 + RUN_E3 + RUN_E4 + RUN_STATIC))" -eq 0 ]; then
+    echo "error: no check mode selected; pass --all, --e-only, or one of --e1..--e4/--static" >&2
+    exit 2
+  fi
 fi
 
 # Explicit E1 skip table: format `<repo_rel_dir>|<reason>`.
@@ -218,8 +222,8 @@ run_e2() {
     fi
     echo "E2 per-package building & testing fetched copy: $d ($pkg_hash)"
     if ! (
-      cd "$work_dir"
-      ZIG_GLOBAL_CACHE_DIR="$gc" "$ZIG" build --prefix "$pkg_tmp/out"
+      cd "$work_dir" &&
+      ZIG_GLOBAL_CACHE_DIR="$gc" "$ZIG" build --prefix "$pkg_tmp/out" &&
       ZIG_GLOBAL_CACHE_DIR="$gc" "$ZIG" build test --prefix "$pkg_tmp/out"
     ); then
       echo "FAIL E2 per-package $d: fetched build failed (check build.zig.zon .paths or git add)" >&2

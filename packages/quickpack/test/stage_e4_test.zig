@@ -20,7 +20,7 @@ const manifest = e4_api.manifest;
 const fetcher = e4_api.fetcher;
 
 test "E4 (#905): staged backend:metal and all manifest files: stages build from git archive HEAD" {
-    if (builtin.os.tag != .macos) return;
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
 
     const a = std.testing.allocator;
     const io = std.testing.io;

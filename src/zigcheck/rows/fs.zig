@@ -1005,6 +1005,13 @@ pub const rows = [_]Row{
                 .remover = "none: test-only helper",
             },
             .{
+                .site = .{ .path = "packages/quickserve/build.zig", .decl = "build" },
+                .name = "openDir",
+                .count = 1,
+                .reason = "build.zig configure-time scan of recipes/<backend>/*.{yaml,yml} matching root addBuiltinRecipesModule",
+                .remover = "none: build.zig configure-time recipe directory scan",
+            },
+            .{
                 .site = .{ .path = "src/abi_facts_tests.zig", .decl = "collectManifests" },
                 .name = "openDir",
                 .count = 1,
