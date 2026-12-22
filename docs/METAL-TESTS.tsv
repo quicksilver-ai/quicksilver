@@ -123,7 +123,7 @@ mlx_fast_metal_kernel_config_set_thread_group	stock comparison, Metal checks	cus
 mlx_fast_metal_kernel_config_set_verbose	stock comparison, Metal checks	custom.add
 mlx_fast_metal_kernel_free	stock comparison, Metal checks	custom.add
 mlx_fast_metal_kernel_new	stock comparison, Metal checks	custom.add
-mlx_fast_rms_norm	stock comparison	rms.f32,rms.bf16,rms_mlx.f32.single_w,rms_mlx.f32.single_nw,rms_mlx.f32.multi_w,rms_mlx.f32.multi_nw,rms_mlx.f32.looped_w,omlx.rms.indexer_qk,omlx.rms.mtp_pre_fc_embedding,omlx.rms.mtp_pre_fc_hidden,omlx.rms.grouped_nw
+mlx_fast_rms_norm	stock comparison	rms.f32,rms.bf16,rms_mlx.f32.single_w,rms_mlx.f32.single_nw,rms_mlx.f32.multi_w,rms_mlx.f32.multi_nw,rms_mlx.f32.looped_w,rms_mlx.f16.single_w,rms_mlx.f16.single_nw,rms_mlx.f16.multi_w,rms_mlx.f16.multi_nw,rms_mlx.f16.full_w,rms_mlx.f16.looped_w,rms_mlx.f16.looped_nw,rms_mlx.bf16.looped_w,rms_mlx.bf16.looped_nw,omlx.rms.indexer_qk,omlx.rms.mtp_pre_fc_embedding,omlx.rms.mtp_pre_fc_hidden,omlx.rms.grouped_nw
 mlx_fast_rope	stock comparison	rope.f32,rope.bf16,rope_mlx.bf16.neox_partial,rope_mlx.bf16.trad_partial
 mlx_fast_rope_dynamic	stock comparison	dynamic.f32,dynamic.bf16,rope_dyn_mlx.bf16.neox_bcast,rope_dyn_mlx.bf16.trad_bcast,rope_dyn_mlx.bf16.neox_batch,rope_dyn_mlx.bf16.trad_batch
 mlx_fast_scaled_dot_product_attention	stock comparison	attention.f32,attention.bf16

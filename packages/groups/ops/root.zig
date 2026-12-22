@@ -73,6 +73,8 @@ pub const LAYOUT_ENTRIES = [_][:0]const u8{
 pub const NORM_REDUCE_ENTRIES = [_][:0]const u8{
     "qs_rms_norm_bf16",
     "qs_rms_norm_mlx_bf16",
+    "qs_rms_norm_f16",
+    "qs_rms_norm_mlx_f16",
     "qs_rms_norm_f32",
     "qs_rms_norm_mlx_f32",
     "qs_rope_bf16",

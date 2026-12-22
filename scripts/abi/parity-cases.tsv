@@ -543,6 +543,15 @@ rms_mlx.f32.single_nw	mlx_fast_rms_norm	rms_norm_mlx_nw	5	float32	2x67	11
 rms_mlx.f32.multi_w	mlx_fast_rms_norm	rms_norm_mlx_w	5	float32	2x197	17,23
 rms_mlx.f32.multi_nw	mlx_fast_rms_norm	rms_norm_mlx_nw	5	float32	2x197	17
 rms_mlx.f32.looped_w	mlx_fast_rms_norm	rms_norm_mlx_w	5	float32	2x4103	29,31
+rms_mlx.f16.single_w	mlx_fast_rms_norm	rms_norm_mlx_w	5	float16	2x67	11,13
+rms_mlx.f16.single_nw	mlx_fast_rms_norm	rms_norm_mlx_nw	5	float16	2x67	11
+rms_mlx.f16.multi_w	mlx_fast_rms_norm	rms_norm_mlx_w	5	float16	2x197	17,23
+rms_mlx.f16.multi_nw	mlx_fast_rms_norm	rms_norm_mlx_nw	5	float16	2x197	17
+rms_mlx.f16.full_w	mlx_fast_rms_norm	rms_norm_mlx_w	6	float16	3x4096	37,41
+rms_mlx.f16.looped_w	mlx_fast_rms_norm	rms_norm_mlx_w	5	float16	2x4103	29,31
+rms_mlx.f16.looped_nw	mlx_fast_rms_norm	rms_norm_mlx_nw	6	float16	2x5120	29
+rms_mlx.bf16.looped_w	mlx_fast_rms_norm	rms_norm_mlx_w	6	bfloat16	2x5120	43,47
+rms_mlx.bf16.looped_nw	mlx_fast_rms_norm	rms_norm_mlx_nw	6	bfloat16	2x5120	43
 rope.f32	mlx_fast_rope	rope	-	float32	1x1x5x64	11
 rope.bf16	mlx_fast_rope	rope	-	bfloat16	1x1x5x64	11
 rope_mlx.bf16.neox_partial	mlx_fast_rope	rope_partial	0	bfloat16	1x2x5x22	11
