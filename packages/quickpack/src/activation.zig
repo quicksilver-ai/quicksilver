@@ -11,11 +11,6 @@ const store = @import("store.zig");
 
 const Allocator = std.mem.Allocator;
 
-extern "c" fn rename(from: [*:0]const u8, to: [*:0]const u8) c_int;
-extern "c" fn renamex_np(from: [*:0]const u8, to: [*:0]const u8, flags: c_uint) c_int;
-extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
-extern "c" fn symlink(target: [*:0]const u8, path: [*:0]const u8) c_int;
-
 pub const SyncKind = enum { file, dir };
 pub const SyncMethod = enum { fullfsync, fsync };
 
@@ -58,26 +53,19 @@ pub fn hasPendingRecovery(allocator: Allocator, anchor_fd: fsopen.Fd, history_re
 }
 
 pub fn temporary(a: Allocator, parent: []const u8) ![:0]u8 {
-    const path = try std.fmt.allocPrintSentinel(a, "{s}/qpk-XXXXXX", .{parent}, 0);
-    errdefer a.free(path);
-    _ = mkdtemp(path.ptr) orelse return error.StagingFailed;
-    return path;
+    return fsopen.makeTempDir(a, parent, "qpk-") catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        else => return error.StagingFailed,
+    };
 }
 
 pub fn move(from: [:0]const u8, to: [:0]const u8) !void {
-    if (rename(from.ptr, to.ptr) != 0) return error.PublishFailed;
+    fsopen.renameAtZ(fsopen.CWD, from, fsopen.CWD, to) catch return error.PublishFailed;
 }
 
 pub fn exchange(from: [:0]const u8, to: [:0]const u8) !void {
-    switch (builtin.os.tag) {
-        .macos => if (renamex_np(from.ptr, to.ptr, 2) != 0) return error.SwapFailed,
-        .linux => {
-            const cwd: usize = @bitCast(@as(isize, std.posix.AT.FDCWD));
-            if (std.os.linux.syscall5(.renameat2, cwd, @intFromPtr(from.ptr), cwd, @intFromPtr(to.ptr), 2) != 0)
-                return error.SwapFailed;
-        },
-        else => return error.UnsupportedPlatform,
-    }
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.UnsupportedPlatform;
+    fsopen.exchangeZ(from, to) catch return error.SwapFailed;
 }
 
 pub fn parentDir(path: []const u8) []const u8 {
@@ -89,8 +77,7 @@ pub fn parentDir(path: []const u8) []const u8 {
     return ".";
 }
 
-fn syncFd(fd: c_int) !SyncMethod {
-    const m = fsopen.syncFd(fd) catch return error.SyncFailed;
+fn mapSyncMethod(m: fsopen.SyncMethod) SyncMethod {
     return switch (m) {
         .fullfsync => .fullfsync,
         .fsync => .fsync,
@@ -98,31 +85,12 @@ fn syncFd(fd: c_int) !SyncMethod {
 }
 
 pub fn syncFile(path: [:0]const u8) !void {
-    const fd = std.posix.openatZ(std.posix.AT.FDCWD, path.ptr, .{
-        .ACCMODE = .RDONLY,
-        .NOFOLLOW = true,
-        .CLOEXEC = true,
-    }, 0) catch |err| switch (err) {
-        error.AccessDenied, error.FileNotFound => return err,
-        else => return error.SyncFailed,
-    };
-    defer _ = std.c.close(fd);
-    const method = try syncFd(fd);
+    const method = mapSyncMethod(try fsopen.syncFileZ(path));
     if (sync_observer) |obs| obs(.file, method, path);
 }
 
 pub fn syncDir(dir: [:0]const u8) !void {
-    const fd = std.posix.openatZ(std.posix.AT.FDCWD, dir.ptr, .{
-        .ACCMODE = .RDONLY,
-        .DIRECTORY = true,
-        .NOFOLLOW = true,
-        .CLOEXEC = true,
-    }, 0) catch |err| switch (err) {
-        error.AccessDenied, error.FileNotFound => return err,
-        else => return error.SyncFailed,
-    };
-    defer _ = std.c.close(fd);
-    const method = try syncFd(fd);
+    const method = mapSyncMethod(try fsopen.syncDirZ(dir));
     if (sync_observer) |obs| obs(.dir, method, dir);
 }
 
@@ -195,7 +163,7 @@ pub fn link(a: Allocator, io: std.Io, parent: []const u8, target: []const u8, pa
     defer a.free(dst);
     const value = try a.dupeSentinel(u8, target, 0);
     defer a.free(value);
-    if (symlink(value.ptr, src.ptr) != 0) return error.LinkFailed;
+    fsopen.createSymlinkAtZ(fsopen.CWD, value, src) catch return error.LinkFailed;
     try moveDurable(a, src, dst);
 }
 
