@@ -1,6 +1,6 @@
 # KV-Cache Validity and Single-Owner Ledger Specification
 
-Status: design (`#225`, parent `#111`). The `Ledger` (section 4) and its tests in `src/tests.zig` have landed. Section 5 says which lanes have landed and which are planned. Checked against fd33ab65 on 2026-12-21. "We" is the Quicksilver maintainers. We checked the Lane A `KvPool` sentences against 84df38f4 on 2026-12-22. We checked sections 3 and 4 against 2c5ec40e on 2026-12-22. We checked the `KvPool` and `*ForTest` sentences in sections 2, 5 and 8 against 8b0c2aa6 on 2026-12-22.  
+Status: design (`#225`, parent `#111`). The `Ledger` (section 4) and its tests in `packages/quickcache/src/tests.zig` and `src/tests.zig` have landed. Section 5 says which lanes have landed and which are planned. Checked against fd33ab65 on 2026-12-21. "We" is the Quicksilver maintainers. We checked the Lane A `KvPool` sentences against 84df38f4 on 2026-12-22. We checked sections 3 and 4 against 2c5ec40e on 2026-12-22. We checked the `KvPool` and `*ForTest` sentences in sections 2, 5 and 8 against 8b0c2aa6 on 2026-12-22.  
 Implementation root: `packages/quickcache/src/ledger.zig` (`quickcache.Ledger`, re-exported as `quicksilver.kv.Ledger`)
 
 ## 1. Core Invariant
@@ -9,7 +9,7 @@ A GPU dispatch binds KV-cache memory **only** through a lease constructed by the
 
 1. **Read validity**: a lease reads only `[0, len)` of its own live sequences (`len` = committed length plus earlier pending writes queued on the pool's single queue).
 2. **Write exclusivity**: a lease writes only contiguous new positions `[start_pos, start_pos + append)` in physical pages that its sequence holds exclusively (`refs == 1`). Writing into a shared page (`refs > 1`) first performs a copy-on-write copy of `[page_start, write_pos)` to a freshly allocated private page inside the same command buffer.
-3. **In-flight residency**: every physical page referenced by a lease (read pages, write pages, and copy-on-write source pages) stays pinned (`pins > 0`) from bind until the owning `Step` completes the lease (except after `abandonFaulted()`; see [section 4](#4-frozen-ledger-api-srckvledgerzig)).
+3. **In-flight residency**: every physical page referenced by a lease (read pages, write pages, and copy-on-write source pages) stays pinned (`pins > 0`) from bind until the owning `Step` completes the lease (except after `abandonFaulted()`; see [section 4](#4-frozen-ledger-api)).
 
 ## 2. Single Owner: `quickcache.Ledger` (`packages/quickcache`)
 
@@ -46,7 +46,7 @@ A GPU dispatch binds KV-cache memory **only** through a lease constructed by the
 
 Only `bind()` increments `pins` and only `complete(token, outcome)` decrements `pins` (`abandonFaulted()` intentionally leaves pinned pages quarantined out of `free_pages`). There is no public `unpin(page_id)`.
 
-## 4. Frozen Ledger API (`packages/quickcache/src/ledger.zig`)
+## 4. Frozen Ledger API
 
 - Lifecycle & Affinity:
   - `Ledger.init(allocator, LedgerConfig) !Ledger`, `deinit()`, `close() !void` (refuses while `activeLeaseCount() > 0`; closed ledger refuses `open`, `bind`, `rewind`, `attachPrefix`, `retainCommittedPages`, `retainRadixPage`).
@@ -57,7 +57,7 @@ Only `bind()` increments `pins` and only `complete(token, outcome)` decrements `
   - `open() !SeqHandle`
   - `recordRecurrentCheckpoint(handle, token_pos, state_handle) !void` (`.hybrid` only; refused with `InvalidConfig` on `.attention_only`)
   - `rewind(handle, target_len) !RewindResult` (delegates final restored position to `restore_point.restorePoint`, returning `{ new_len, rewound_tokens, freed_pages, recurrent_handle }`)
-  - `attachPrefixWithCheckpoint(handle, page_ids, request_tokens, checkpoint) !RestorePoint` and `attachPrefix(handle, page_ids, request_tokens) !u32` (verifies every token in each candidate page against ledger `committed_tokens` and delegates final restored position to `restore_point.restorePoint`).
+  - `attachPrefixWithCheckpoint(handle, page_ids, request_tokens, checkpoint: ?RecurrentCheckpoint) !RestorePoint` and `attachPrefix(handle, page_ids, request_tokens) !u32` (verifies every token in each candidate page against ledger `committed_tokens` and delegates final restored position to `restore_point.restorePoint`; a `null` checkpoint on `.hybrid` attaches nothing and returns `0`).
   - `retainCommittedPages(handle, max_tokens, out_pages) !u32`, `retainRadixPage(page_id) !void`, `releaseRadixPage(page_id) !void`
   - `end(handle, keep_len, out_donated_pages) !EndResult` (`keep_len > 0` returns `ActiveLease` while leases are open and `InvalidState` if `.failed` or faulted).
 - Lease Execution:

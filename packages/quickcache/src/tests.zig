@@ -247,3 +247,110 @@ test "quickcache.recurrent_slot: standalone double-buffered round accept and rej
     try slot.applyVerdict(0, 2, false);
     try std.testing.expectEqual(@as(u8, 99), (try slot.committedBuffer(0)).host_bytes.?[0]);
 }
+
+test "quickcache.ledger: recordRecurrentCheckpoint refuses token_pos > seq.len" {
+    const a = std.testing.allocator;
+    var ledger = try qc.Ledger.init(a, .{
+        .max_slots = 2,
+        .num_pages = 8,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .state_kinds = .hybrid,
+    });
+    defer ledger.deinit();
+
+    const s = try ledger.open();
+    const t8 = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const l = try ledger.bind(1, &.{.{ .seq = s, .append = 8, .tokens = &t8 }}, .{});
+    try ledger.complete(l, .ok);
+    try ledger.recordRecurrentCheckpoint(s, 8, 0x1111);
+
+    // Recording past committed seq.len (8) MUST fail with InvalidArgument and leave state untouched.
+    try std.testing.expectError(qc.Error.InvalidArgument, ledger.recordRecurrentCheckpoint(s, 9, 0xBAD1));
+    try std.testing.expectEqual(@as(u64, 0x1111), try ledger.seqRecurrentHandle(s));
+    try std.testing.expectEqual(@as(usize, 1), (try ledger.seqRecurrentCheckpoints(s)).len);
+
+    _ = try ledger.end(s, 0, null);
+    try ledger.close();
+}
+
+test "quickcache.ledger: ending a hybrid sequence clears checkpoints before slot reuse" {
+    const a = std.testing.allocator;
+    // max_slots = 1 forces the second open() to reuse the exact same slot index.
+    var ledger = try qc.Ledger.init(a, .{
+        .max_slots = 1,
+        .num_pages = 8,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .state_kinds = .hybrid,
+    });
+    defer ledger.deinit();
+
+    const s1 = try ledger.open();
+    const t4 = [_]i32{ 1, 2, 3, 4 };
+    const l1 = try ledger.bind(1, &.{.{ .seq = s1, .append = 4, .tokens = &t4 }}, .{});
+    try ledger.complete(l1, .ok);
+    try ledger.recordRecurrentCheckpoint(s1, 4, 0xCAFE);
+    try std.testing.expectEqual(@as(u64, 0xCAFE), try ledger.seqRecurrentHandle(s1));
+    _ = try ledger.end(s1, 0, null);
+
+    // Reused slot MUST start with zero checkpoints and recurrent_handle == 0.
+    const s2 = try ledger.open();
+    try std.testing.expectEqual(s1.slot, s2.slot);
+    try std.testing.expect(s2.generation > s1.generation);
+    try std.testing.expectEqual(@as(u64, 0), try ledger.seqRecurrentHandle(s2));
+    try std.testing.expectEqual(@as(usize, 0), (try ledger.seqRecurrentCheckpoints(s2)).len);
+
+    // Appending without recording a checkpoint and rewinding MUST clamp to 0 (never reuse s1's 0xCAFE).
+    const l2 = try ledger.bind(1, &.{.{ .seq = s2, .append = 4, .tokens = &t4 }}, .{});
+    try ledger.complete(l2, .ok);
+    const rw = try ledger.rewind(s2, 4);
+    try std.testing.expectEqual(@as(u32, 0), rw.new_len);
+    try std.testing.expectEqual(@as(u64, 0), rw.recurrent_handle);
+    try std.testing.expectEqual(@as(u64, 0), try ledger.seqRecurrentHandle(s2));
+
+    _ = try ledger.end(s2, 0, null);
+    try ledger.close();
+}
+
+test "quickcache.ledger: out-of-order recordRecurrentCheckpoint maintains sorted order for rewind" {
+    const a = std.testing.allocator;
+    var ledger = try qc.Ledger.init(a, .{
+        .max_slots = 2,
+        .num_pages = 8,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .state_kinds = .hybrid,
+    });
+    defer ledger.deinit();
+
+    const s = try ledger.open();
+    const t12 = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    const l = try ledger.bind(1, &.{.{ .seq = s, .append = 12, .tokens = &t12 }}, .{});
+    try ledger.complete(l, .ok);
+
+    // Record out of order: 12, then 8, then 4 (exercises both middle insert and front insert).
+    try ledger.recordRecurrentCheckpoint(s, 12, 0x3333);
+    try ledger.recordRecurrentCheckpoint(s, 8, 0x2222);
+    try ledger.recordRecurrentCheckpoint(s, 4, 0x1111);
+
+    const cps = try ledger.seqRecurrentCheckpoints(s);
+    try std.testing.expectEqual(@as(usize, 3), cps.len);
+    try std.testing.expectEqual(@as(u32, 4), cps[0].token_pos);
+    try std.testing.expectEqual(@as(u32, 8), cps[1].token_pos);
+    try std.testing.expectEqual(@as(u32, 12), cps[2].token_pos);
+    // Latest handle tracks deepest position (12 -> 0x3333), not last-inserted (4 -> 0x1111).
+    try std.testing.expectEqual(@as(u64, 0x3333), try ledger.seqRecurrentHandle(s));
+
+    // Rewinding to 10 pops only pos 12, landing cleanly on pos 8 (0x2222) with [4, 8] remaining.
+    const rw = try ledger.rewind(s, 10);
+    try std.testing.expectEqual(@as(u32, 8), rw.new_len);
+    try std.testing.expectEqual(@as(u64, 0x2222), rw.recurrent_handle);
+    const cps_after = try ledger.seqRecurrentCheckpoints(s);
+    try std.testing.expectEqual(@as(usize, 2), cps_after.len);
+    try std.testing.expectEqual(@as(u32, 4), cps_after[0].token_pos);
+    try std.testing.expectEqual(@as(u32, 8), cps_after[1].token_pos);
+
+    _ = try ledger.end(s, 0, null);
+    try ledger.close();
+}

@@ -1520,6 +1520,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
+            .{ .name = "quickcache", .module = core.quickcache },
             .{ .name = "cabi_error", .module = cabi_error_mod },
         },
     });
@@ -1531,6 +1532,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
+            .{ .name = "quickcache", .module = core.quickcache },
             .{ .name = "cabi_error", .module = cabi_error_mod },
         },
     });
@@ -2009,6 +2011,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quickbatch", .module = qb_test_pkg_mod },
+            .{ .name = "quickcache", .module = core.quickcache },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
         },
