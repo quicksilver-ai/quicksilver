@@ -276,6 +276,7 @@ pub const names = [_][]const u8{
     "mlx_topk_axis",
     "mlx_transpose",
     "mlx_transpose_axes",
+    "mlx_unflatten",
     "mlx_vector_array_append_value",
     "mlx_vector_array_free",
     "mlx_vector_array_get",

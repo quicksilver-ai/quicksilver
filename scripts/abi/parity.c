@@ -1868,6 +1868,31 @@ static void f_flatten(const row *r) {
     RUN(mlx_flatten(&y,x,cases[r->param][0],cases[r->param][1],s));
     release(x);
 }
+// (3,4,6): a middle, a last and a first axis; -1 in each place; a transposed input; one entry.
+static void f_unflatten(const row *r) {
+    static const int cases[7][4]={{1,2,2,0},{-1,2,-1,0},{2,-1,3,0},{0,1,3,0},{-1,3,1,2},{1,2,2,1},{1,-1,0,0}};
+    const int *c=cases[r->param];
+    mlx_array x=in(r,0);
+    if(r->param==5) { mlx_array t=mlx_array_new(); OK(mlx_transpose_axes(&t,x,(int[]){2,1,0},3,s)); release(x); x=t; }
+    int n=r->param==6 ? 1 : r->param==4 ? 3 : 2;
+    RUN(mlx_unflatten(&y,x,c[0],c+1,n,s));
+    release(x);
+}
+static void f_unflatten_refusals(const row *r) {
+    mlx_array x=in(r,0),out=mlx_array_new();
+    mlx_set_error_handler(ignore_error,NULL,NULL);
+    int32_t refused[7];
+    refused[0]=mlx_unflatten(&out,x,1,(int[]){3,2},2,s)!=0;
+    refused[1]=mlx_unflatten(&out,x,1,(int[]){-1,-1},2,s)!=0;
+    refused[2]=mlx_unflatten(&out,x,1,(int[]){0,-1},2,s)!=0;
+    refused[3]=mlx_unflatten(&out,x,3,(int[]){2,2},2,s)!=0;
+    refused[4]=mlx_unflatten(&out,x,-4,(int[]){2,2},2,s)!=0;
+    refused[5]=mlx_unflatten(&out,x,1,(int[]){3,-1},2,s)!=0;
+    refused[6]=mlx_unflatten(&out,x,1,(int[]){2,2},0,s)!=0;
+    mlx_set_error_handler(report_error,NULL,NULL);
+    emit_ints(r->id,refused,7);
+    release(out); release(x);
+}
 static void f_flatten_refusals(const row *r) {
     mlx_array x=in(r,0),out=mlx_array_new();
     mlx_set_error_handler(ignore_error,NULL,NULL);
