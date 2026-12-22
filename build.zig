@@ -1156,6 +1156,7 @@ fn addEnvPluginNegChecks(
 const ZigCheckHandles = struct {
     step: *std.Build.Step,
     exe: *std.Build.Step.Compile,
+    skip_root_dir: ?[]const u8 = null,
 };
 
 fn addQsTest(
@@ -1278,7 +1279,7 @@ fn addZigCheckHandles(
     const zc_step = b.step("zigcheck", "Run std.zig.Ast source owner-rule checker and unit tests");
     zc_step.dependOn(&run_unit.step);
     zc_step.dependOn(&run_check.step);
-    return .{ .step = zc_step, .exe = exe };
+    return .{ .step = zc_step, .exe = exe, .skip_root_dir = detected_skip_root_dir };
 }
 
 fn hasLocalFile(b: *std.Build, rel_path: []const u8) bool {
@@ -1851,8 +1852,15 @@ pub fn build(b: *std.Build) void {
         .{ .name = "pg-v1-t4-plugin-config-on", .filter = "PG-V1 T4: host latches eager_v2 ON", .env_val = "1", .macos_only = false },
         .{ .name = "pg-v1-t4-plugin-config-conflict", .filter = "PG-V1 T4: fake C plugin config conflict", .env_val = "1", .macos_only = false },
     };
+    var unconfigured_toggle_filters: std.ArrayList(build_graph_audit.UnconfiguredTestFilter) = .empty;
     for (toggle_cases) |tc| {
-        if (tc.macos_only and target.result.os.tag != .macos) continue;
+        if (tc.macos_only and target.result.os.tag != .macos) {
+            unconfigured_toggle_filters.append(b.allocator, .{
+                .rel_path = "src/eager_v2_toggle_test.zig",
+                .filter = tc.filter,
+            }) catch @panic("OOM");
+            continue;
+        }
         const tmod = b.createModule(.{
             .root_source_file = b.path("src/eager_v2_toggle_test.zig"),
             .target = target,
@@ -4549,12 +4557,64 @@ pub fn build(b: *std.Build) void {
         core_host.appendAuthorized(b.allocator, &auth_modules, &auth_roots, &auth_tcs);
         core_tsan.appendAuthorized(b.allocator, &auth_modules, &auth_roots, &auth_tcs);
         core_plugin.appendAuthorized(b.allocator, &auth_modules, &auth_roots, &auth_tcs);
+        var test_gate_steps: std.ArrayList([]const u8) = .empty;
+        test_gate_steps.appendSlice(b.allocator, &.{
+            "test",
+            "zigcheck",
+            "gpu-test",
+            "metal-plugin-gpu-test",
+            "qwen4-fus-parity",
+            "qwen4-fus-bench",
+            "cuda-driver-test",
+            "registry-tsan-test",
+            "slice-a-tsan-test",
+            "residency-tsan-test",
+            "quickengine-tsan-test",
+            "quickserve-tsan-test",
+            "quicktok-tsan-test",
+            "quickserve-quicktok-test",
+            "quickserve-quicktok-tsan-test",
+            "quicktok-golden-test",
+            "quickpack-e4-stage-test",
+        }) catch @panic("OOM");
+        if (target.result.os.tag == .macos) {
+            test_gate_steps.append(b.allocator, "objc-pool-bench") catch @panic("OOM");
+        }
+
+        var unconfigured_test_paths: std.ArrayList([]const u8) = .empty;
+        if (target.result.os.tag != .macos) {
+            unconfigured_test_paths.appendSlice(b.allocator, &.{
+                "src/gpu_tests/objc_pool_runtime_test.zig",
+                "src/gpu_tests/objc_pool_bench.zig",
+            }) catch @panic("OOM");
+        }
+        if (quicktok_mod_opt == null) {
+            unconfigured_test_paths.appendSlice(b.allocator, &.{
+                "packages/quicktok/src/",
+                "packages/quickserve/src/",
+            }) catch @panic("OOM");
+        }
+        if (microbench_dir == null) {
+            unconfigured_test_paths.appendSlice(b.allocator, &.{
+                "packages/groups/qwen4/bench_root.zig",
+                "packages/groups/qwen4/src/tests_bench.zig",
+            }) catch @panic("OOM");
+        }
+        if (quicktok_golden_manifest_opt == null) {
+            unconfigured_test_paths.append(b.allocator, "packages/quicktok/src/golden_tests.zig") catch @panic("OOM");
+        }
+
         const graph_audit = build_graph_audit.addCoreGraphAudit(b, .{
             .core_builder = b,
             .modules = auth_modules.items,
             .root_modules = auth_roots.items,
             .translate_c_steps = auth_tcs.items,
             .poison_header = qdev_dep.path("src/c/qs_no_env.h"),
+            .cli_filters = filters,
+            .test_gate_steps = test_gate_steps.items,
+            .unconfigured_test_paths = unconfigured_test_paths.items,
+            .unconfigured_test_filters = unconfigured_toggle_filters.items,
+            .skip_root_dir = zc_handles.skip_root_dir,
         }, zc_handles.exe);
         zc_step.dependOn(graph_audit);
         test_step.dependOn(graph_audit);
