@@ -2831,6 +2831,109 @@ test "gpu: #667 qs_elem_slice4b random_categorical (f32 + bf16, axis_len > 256 +
     }
 }
 
+test "gpu: a = mlx_slice_update(a, ...) writes in place, and copies while anything else holds the old value" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+    const N: usize = 4096; // bf16-sized rows of a small KV cache: [1, 2, 64, 32] f32, 16 KiB
+    const sh = [_]c_int{ 1, 2, 64, 32 };
+    const flat = [_]c_int{@intCast(N)};
+    var init: [N]f32 = undefined;
+    for (&init, 0..) |*v, i| v.* = @floatFromInt(i);
+    const upd_vals: [2 * 32]f32 = @splat(-1.0);
+    const upd = m.mlx_array_new_data(&upd_vals, &[_]c_int{ 1, 2, 1, 32 }, 4, .float32);
+    defer _ = m.mlx_array_free(upd);
+    const start = [_]c_int{ 0, 0, 5, 0 };
+    const stop = [_]c_int{ 1, 2, 6, 32 };
+    const step = [_]c_int{ 1, 1, 1, 1 };
+    const zero = [_]c_int{ 0, 0, 0, 0 };
+
+    const Holder = enum { none, handle, view, reshape, copy, update_is_view, update_is_self };
+    for (std.enums.values(Holder)) |holder| {
+        errdefer std.debug.print("holder: {t}\n", .{holder});
+        var a = m.mlx_array_new_data(&init, &sh, 4, .float32);
+        defer _ = m.mlx_array_free(a);
+        const before = m.arrayTensorForTest(a).?.mtlBuf().?;
+        var held = m.mlx_array_new();
+        defer _ = m.mlx_array_free(held);
+        const rc = switch (holder) {
+            .none, .update_is_self => 0,
+            .handle => m.mlx_array_set(&held, a),
+            .view => m.mlx_slice(&held, a, &zero, 4, &sh, 4, &step, 4, gs),
+            .reshape => m.mlx_reshape(&held, a, &flat, 1, gs),
+            .copy => m.mlx_copy(&held, a, gs),
+            // Row 4 written over row 5: the source rows are read from the array being written.
+            .update_is_view => m.mlx_slice(&held, a, &[_]c_int{ 0, 0, 4, 0 }, 4, &[_]c_int{ 1, 2, 5, 32 }, 4, &step, 4, gs),
+        };
+        try std.testing.expectEqual(@as(c_int, 0), rc);
+
+        const whole = holder == .update_is_self;
+        const u = switch (holder) {
+            .update_is_view => held,
+            .update_is_self => a,
+            else => upd,
+        };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&a, a, u, if (whole) &zero else &start, 4, if (whole) &sh else &stop, 4, &step, 4, gs));
+        const after = m.arrayTensorForTest(a).?.mtlBuf().?;
+        // mlx_copy wrote its own buffer, so it does not hold a's.
+        try std.testing.expectEqual(holder == .none or holder == .copy, before == after);
+
+        var want = init;
+        if (!whole) for (0..2) |c| for (0..32) |x| {
+            const at = (c * 64 + 5) * 32 + x;
+            want[at] = if (holder == .update_is_view) init[at - 32] else -1.0;
+        };
+        try std.testing.expectEqualSlices(f32, &want, m.mlx_array_data_float32(a).?[0..N]);
+        switch (holder) {
+            .none, .update_is_self => {},
+            .update_is_view => try std.testing.expectEqual(init[4 * 32], m.mlx_array_data_float32(held).?[0]),
+            else => try std.testing.expectEqualSlices(f32, &init, m.mlx_array_data_float32(held).?[0..N]),
+        }
+    }
+}
+
+test "gpu: a = mlx_slice_update(a, ...) on an unevaluated source, and after a refused call" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+    const sh = [_]c_int{ 8, 512 };
+    const start = [_]c_int{ 3, 0 };
+    const stop = [_]c_int{ 4, 512 };
+    const step = [_]c_int{ 1, 1 };
+    const row: [512]f32 = @splat(7.0);
+    const upd = m.mlx_array_new_data(&row, &[_]c_int{ 1, 512 }, 2, .float32);
+    defer _ = m.mlx_array_free(upd);
+
+    // mlx_ones is lazy: its buffer does not exist yet. A second handle on it must still read ones.
+    for ([_]bool{ false, true }) |held| {
+        var a = m.mlx_array_new();
+        defer _ = m.mlx_array_free(a);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a, &sh, 2, .float32, gs));
+        try std.testing.expect(!m.arrayIsAvailable(a));
+        var other = m.mlx_array_new();
+        defer _ = m.mlx_array_free(other);
+        if (held) try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_set(&other, a));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&a, a, upd, &start, 2, &stop, 2, &step, 2, gs));
+        const got = m.mlx_array_data_float32(a).?[0 .. 8 * 512];
+        for (got, 0..) |v, i| try std.testing.expectEqual(@as(f32, if (i / 512 == 3) 7.0 else 1.0), v);
+        if (held) for (m.mlx_array_data_float32(other).?[0 .. 8 * 512]) |v| try std.testing.expectEqual(@as(f32, 1.0), v);
+    }
+
+    var vals: [8 * 512]f32 = undefined;
+    for (&vals, 0..) |*v, i| v.* = @floatFromInt(i);
+    var a = m.mlx_array_new_data(&vals, &sh, 2, .float32);
+    defer _ = m.mlx_array_free(a);
+    const wrong = m.mlx_array_new_data(&row, &[_]c_int{ 1, 511 }, 2, .float32);
+    defer _ = m.mlx_array_free(wrong);
+    const ctx = a.ctx;
+    // The update does not broadcast to the slice; the wrong number of starts; a zero step.
+    try std.testing.expect(m.mlx_slice_update(&a, a, wrong, &start, 2, &stop, 2, &step, 2, gs) != 0);
+    try std.testing.expect(m.mlx_slice_update(&a, a, upd, &start, 1, &stop, 2, &step, 2, gs) != 0);
+    try std.testing.expect(m.mlx_slice_update(&a, a, upd, &start, 2, &stop, 2, &[_]c_int{ 0, 1 }, 2, gs) != 0);
+    try std.testing.expectEqual(ctx, a.ctx);
+    try std.testing.expectEqualSlices(f32, &vals, m.mlx_array_data_float32(a).?[0 .. 8 * 512]);
+}
+
 test "gpu: qsWideReserve, qsSliceUpdateDonate, and qsArrayFromHostMmap axis-0 stack (small + >=1 MiB exact)" {
     const m = qs.mlx;
     const gs = m.gpuStream();

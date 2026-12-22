@@ -7098,8 +7098,12 @@ pub fn mlx_slice_update(
     stop_num: usize,
     strides: ?[*]const c_int,
     strides_num: usize,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
+    // `a = slice_update(a, ...)`: assigning `res` ends the value `src_arr` holds, so its buffer can
+    // take the update in place, as MLX donates it (SliceUpdate::eval).
+    if (res.ctx != null and res.ctx == src_arr.ctx and
+        sliceUpdateDonated(src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, s)) return 0;
     const src = boxFromArr(src_arr) orelse return -1;
     const upd_raw = boxFromArr(update_arr) orelse return -1;
     if (src.storage == .empty or upd_raw.storage == .empty) return -1;
@@ -7741,10 +7745,43 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
     return 0;
 }
 
-/// Safe copy-on-write / buffer-donating slice update: when `src_arr` has sole ownership
-/// (`refCount == 1`), owns a mutable `.pooled_buf` with zero foreign holds, does not alias
-/// `update_arr`, and is row-contiguous, updates `[start..stop]` in place and retains `src_arr`
-/// into `res`. Otherwise falls back to copy-out `mlx_slice_update`.
+/// Writes the update into `src_arr`'s own buffer and returns true when nothing else can see the
+/// old value: `src_arr` is the only owner (`refCount == 1`, so no view and no second handle) of a
+/// row-contiguous `.pooled_buf` with no foreign holds, and `update_arr` does not alias it.
+/// Otherwise writes nothing and returns false.
+fn sliceUpdateDonated(
+    src_arr: mlx_array,
+    update_arr: mlx_array,
+    start: ?[*]const c_int,
+    start_num: usize,
+    stop: ?[*]const c_int,
+    stop_num: usize,
+    strides: ?[*]const c_int,
+    strides_num: usize,
+    s: mlx_stream,
+) bool {
+    const src = boxFromArr(src_arr) orelse return false;
+    const upd = boxFromArr(update_arr) orelse return false;
+    if (src.storage != .pooled_buf or src.refCount() != 1 or !src.meta().isRowContiguous()) return false;
+    const st = src.outputTensor();
+    if (upd.rootBox() == src) return false;
+    if (!upd.isLazy() and st.mtlBuf() != null and upd.outputTensor().mtlBuf() == st.mtlBuf()) return false;
+    if (st.owner) |own| if (own.foreignCount() > 0) return false;
+    return mlx_slice_update_inplace(
+        src_arr,
+        update_arr,
+        start orelse return false,
+        start_num,
+        stop orelse return false,
+        stop_num,
+        strides orelse return false,
+        strides_num,
+        s,
+    ) == 0;
+}
+
+/// Slice update that may consume `src_arr`: donates its buffer when `sliceUpdateDonated` allows it
+/// and retains `src_arr` into `res`; otherwise copies out like `mlx_slice_update`.
 pub fn qsSliceUpdateDonate(
     res: *mlx_array,
     src_arr: mlx_array,
@@ -7757,33 +7794,9 @@ pub fn qsSliceUpdateDonate(
     strides_num: usize,
     s: mlx_stream,
 ) callconv(.c) c_int {
-    if (boxFromArr(src_arr)) |src| {
-        if (src.storage == .pooled_buf and src.refCount() == 1 and src.meta().isRowContiguous()) {
-            const st = src.outputTensor();
-            const upd_opt = boxFromArr(update_arr);
-            const aliases_update = if (upd_opt) |u|
-                (u.rootBox() == src or (!u.isLazy() and st.mtlBuf() != null and u.outputTensor().mtlBuf() == st.mtlBuf()))
-            else
-                false;
-            const foreign_busy = if (st.owner) |own| own.foreignCount() > 0 else false;
-            if (!aliases_update and !foreign_busy and start != null and stop != null and strides != null) {
-                const rc = mlx_slice_update_inplace(
-                    src_arr,
-                    update_arr,
-                    start.?,
-                    start_num,
-                    stop.?,
-                    stop_num,
-                    strides.?,
-                    strides_num,
-                    s,
-                );
-                if (rc == 0) {
-                    assignRetained(res, src);
-                    return 0;
-                }
-            }
-        }
+    if (sliceUpdateDonated(src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, s)) {
+        assignRetained(res, boxFromArr(src_arr).?);
+        return 0;
     }
     return mlx_slice_update(res, src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, s);
 }
