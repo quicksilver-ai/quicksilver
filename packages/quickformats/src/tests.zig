@@ -3872,6 +3872,13 @@ test "quickformats.q8_1_f32: 40-byte f32 block layout (vs 36-byte GGUF f16 Q8_1)
     // 4. Edge blocks: all-zero, NaN/Inf sanitization, and #1120 exact FP32 subnormal / amax limits.
     {
         const gc = qf.codecs.gguf_codecs;
+        // Pin the single-owner IEEE-754 threshold bit patterns literally so the Linux host gate
+        // catches any accidental constant drift without relying solely on the macOS GPU test.
+        try std.testing.expectEqual(@as(u32, 0x3C01_0204), gc.Q8_1_F32_INV_127_BITS);
+        try std.testing.expectEqual(@as(u32, 0x03FE_0001), gc.Q8_1_F32_MIN_NORMAL_AMAX_BITS);
+        try std.testing.expectEqual(@as(u32, 0x7CFF_FFFF), gc.Q8_1_F32_MAX_FINITE_SUM_AMAX_BITS);
+        try std.testing.expectEqual(@as(u32, 0x7E80_0000), gc.Q8_1_F32_INV_SCALE_THRESH_BITS);
+
         const zeros: [32]f32 = @splat(0.0);
         const zb = qf.quantizeQ8_1F32(&zeros);
         try std.testing.expectEqual(@as(f32, 0.0), zb.d);

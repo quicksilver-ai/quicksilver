@@ -61,14 +61,15 @@ comptime {
 
 /// Single-owner Q8_1 F32 activation quantization thresholds (CPU twin of `qs_kernel.h` #1120/#922).
 ///
-/// Agreed normal input range (0-ULP identical to `ROCm/plasm pf_quant_q8_1` for Halo parity):
-///   `amax in [Q8_1_F32_MIN_NORMAL_AMAX, Q8_1_F32_MAX_FINITE_SUM_AMAX]`
-///   `= [0x1.fc0002p-120f (~1.4928779e-36), 0x1.fffffep+122f (~1.0633823e+37)]`.
+/// Agreed normal input range (0-ULP identical to `ROCm/plasm pf_quant_q8_1` when `amax` is in
+/// `[Q8_1_F32_MIN_NORMAL_AMAX, Q8_1_F32_MAX_FINITE_SUM_AMAX]` and no lane is subnormal or non-finite):
+///   `[0x1.fc0002p-120f (~1.4928779e-36), 0x1.fffffep+122f (~1.0633823e+37)]`.
 ///   (`0x03FE_0001` is the smallest `f32` whose unrounded product `amax * Q8_1_F32_INV_127 >= 2^-126`,
 ///   avoiding before-rounding FTZ to `0` at `0x03FE_0000` on Apple GPU FP32 ALUs.)
 ///
 /// Deterministic outside-range policy (bit-identical across Metal FTZ/DAZ, CUDA, AMD HIP, and CPU):
-/// - Non-finite (`NaN`/`±Inf`) and FP32 subnormal lanes (`|x| < 2^-126`) sanitize to `+0.0`.
+/// - Non-finite (`NaN`/`±Inf`) and FP32 subnormal lanes (`|x| < 2^-126`) sanitize to `+0.0`
+///   (a documented deviation from IEEE `pf_quant_q8_1`, like `NaN`/`Inf`, required for Metal DAZ parity).
 /// - Lower underflow (`amax < Q8_1_F32_MIN_NORMAL_AMAX`): canonical zero block `{ d = 0, s = 0, qs = 0 }`.
 /// - Upper subnormal-reciprocal range (`Q8_1_F32_INV_SCALE_THRESH < amax <= FLT_MAX`): exact power-of-two
 ///   rescaling `inv = (1 / (amax * 2^-8)) * (127 * 2^-8)` keeps divisor, reciprocal, and `inv` normal.
@@ -89,7 +90,9 @@ pub const Q8_1F32Scale = struct {
 };
 
 /// Sanitize a single Q8_1 F32 input lane: non-finite and FP32 subnormal values (`|x| < 2^-126`)
-/// flush to `+0.0` via integer bit checks, matching `qs_q8_1_f32_sanitize_lane` in `qs_kernel.h`.
+/// flush to `+0.0` via one integer bit check (kept separate from `common.ftzF32` + `isFinite`
+/// so the bit-range predicate mirrors `qs_q8_1_f32_sanitize_lane` in `qs_kernel.h` 1:1 and
+/// also canonicalizes `-0.0` to `+0.0`).
 pub fn q8_1F32SanitizeLane(x: f32) f32 {
     const abs_bits: u32 = @as(u32, @bitCast(x)) & 0x7FFF_FFFF;
     if (abs_bits < 0x0080_0000 or abs_bits >= 0x7F80_0000) return 0.0;

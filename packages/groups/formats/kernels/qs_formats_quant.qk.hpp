@@ -9,8 +9,9 @@
 //   - Single-owner boundary math lives in `qs_kernel.h` (`qs_q8_1_f32_sanitize_lane`,
 //     `qs_q8_1_f32_compute_scale`, `qs_q8_1_f32_compute_sum`); bit-exact with
 //     `quickformats.quantizeQ8_1F32` across all FP32 bit patterns on Metal (FTZ/DAZ), CUDA, HIP,
-//     and CPU, and bit-exact with ROCm/plasm `pf_quant_q8_1` inside
-//     `[QS_Q8_1_F32_MIN_NORMAL_AMAX_BITS, QS_Q8_1_F32_MAX_FINITE_SUM_AMAX_BITS]`.
+//     and CPU, and bit-exact with ROCm/plasm `pf_quant_q8_1` for blocks with `amax` in
+//     `[QS_Q8_1_F32_MIN_NORMAL_AMAX_BITS, QS_Q8_1_F32_MAX_FINITE_SUM_AMAX_BITS]` and no subnormal
+//     or non-finite lanes (subnormal and non-finite lanes sanitize to `+0.0f` for Metal DAZ parity).
 //   - 1 threadgroup of 32 threads per 32-element block; wave-size-independent tree reductions in
 //     shared memory (identical on Wave32 and Wave64 targets).
 #include "qs_kernel.h"

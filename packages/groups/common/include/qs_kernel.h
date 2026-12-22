@@ -1222,7 +1222,8 @@ QS_FUNC QS_FORCEINLINE float qs_gguf_q8_0_decode_elem(
 }
 
 // Single-owner Q8_1 F32 activation quantization thresholds and helpers (#1120 / #922).
-// Agreed normal input range (bit-exact with ROCm/plasm pf_quant_q8_1 for Halo parity):
+// Agreed normal input range (bit-exact with ROCm/plasm pf_quant_q8_1 when all lanes are finite
+// normal or zero, i.e. no subnormal/NaN/Inf lanes):
 //   amax in [QS_Q8_1_F32_MIN_NORMAL_AMAX_BITS, QS_Q8_1_F32_MAX_FINITE_SUM_AMAX_BITS]
 //         = [0x1.fc0002p-120f (~1.4928779e-36), 0x1.fffffep+122f (~1.0633823e+37)].
 //   Note on 0x03FE0001 vs 0x03FE0000 (127 * 2^-126): because inv_127 (0x3C010204) rounds down
@@ -1230,7 +1231,8 @@ QS_FUNC QS_FORCEINLINE float qs_gguf_q8_0_decode_elem(
 //   and triggers before-rounding FTZ to 0 on Apple GPU ALUs. 0x03FE0001 is the smallest f32
 //   whose unrounded product amax * inv_127 >= 2^-126 (strictly normal before rounding everywhere).
 // Outside-range policy (identical across Metal FTZ/DAZ, CUDA IEEE, AMD HIP IEEE, and CPU IEEE):
-//   - Non-finite and FP32 subnormal lanes (|x| < 2^-126) sanitize to +0.0f via integer bit checks.
+//   - Non-finite and FP32 subnormal lanes (|x| < 2^-126) sanitize to +0.0f via integer bit checks
+//     (documented deviation from IEEE pf_quant_q8_1, like NaN/Inf, required for Metal DAZ parity).
 //   - Lower underflow (amax < 0x1.fc0002p-120f): canonical zero block { d = 0, inv = 0, s = 0, qs = 0 }.
 //   - Upper reciprocal subnormal range (2^126 < amax <= FLT_MAX): exact power-of-two rescaling
 //     inv = (1.0f / (amax * 2^-8)) * (127.0f * 2^-8) keeps divisor, reciprocal, and inv normal.
