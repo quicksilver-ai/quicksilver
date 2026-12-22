@@ -12,7 +12,7 @@ The outcome is to run the Qwen4 model ([Qwen4 port](QWEN4-PORT.md)) on stock, un
 
 Today, GPU tests run in two CI lanes:
 
-- The `macos-gpu` job in [ci.yml](../.github/workflows/ci.yml) runs them on pull requests that are not drafts, in the merge queue (`merge_group`) and on pushes to `main`. It runs only when the `ci-plan` job finds a changed path that needs builds. The `macos-cpu` job runs `zig build test` under the same rule. The `build-and-test-macos` job only checks the results of both. A few steps run only on pushes to `main`; each such step says so in its `if:` line.
+- The `macos-gpu` job in [ci.yml](../.github/workflows/ci.yml) runs them on pull requests that are not drafts, in the merge queue (`merge_group`) and on pushes to `main`. On a pull request it runs only when the `ci-plan` job finds a changed path that needs builds; pushes and the merge queue always run it. The `macos-cpu` job runs `zig build test` under the same rule. The `build-and-test-macos` job runs no tests: it checks the results of these jobs and the jobs they need. A few steps run only on pushes to `main`; each such step says so in its `if:` line.
 - On pull requests, [gpu-nax-trigger.yml](../.github/workflows/gpu-nax-trigger.yml) queues the `quicksilver/gpu-nax` status check, which runs them on NAX hardware. The trigger does not queue the NAX run when every changed path matches the exclude list in [gpu-nax-paths.txt](../scripts/ci/gpu-nax-paths.txt). It then marks the check as passed ("skipped: no GPU-relevant paths"). A pull request from a fork fails this check. Every push to `main` queues the `quicksilver/gpu-nax-main` check, with no path filter ([gpu-nax-trigger.py](../scripts/ci/gpu-nax-trigger.py)).
 
 ## Promotion gates
