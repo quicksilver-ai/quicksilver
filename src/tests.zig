@@ -11565,6 +11565,16 @@ test "llm_ref.f64ToBf16: single-rounded RNE avoids double-rounding at bf16 midpo
     try std.testing.expectEqual(@as(u16, 0x0000), qs.llm_ref.f64ToBf16(half_sub * 0.9999));
 }
 
+test "#409 step 1: K02 (llm.KV/appendKV) and K03 (ext.KvPool) deleted; K04 raw paged kernels removed from public API" {
+    try std.testing.expect(!@hasDecl(qs.llm, "KV"));
+    try std.testing.expect(!@hasDecl(qs.llm.Step, "appendKV"));
+    try std.testing.expect(!@hasDecl(qs.ext, "kv_pool"));
+    try std.testing.expect(!@hasDecl(qs.ext, "KvPool"));
+    try std.testing.expect(!@hasDecl(qs.ext, "KvPoolConfig"));
+    try std.testing.expect(!@hasDecl(qs.ext.llm, "ropePagedKvAppend"));
+    try std.testing.expect(!@hasDecl(qs.ext.llm, "pagedGqaAttention"));
+}
+
 test {
     _ = @import("pagesize_slice_b_tests.zig");
     _ = @import("memory_budget_owner_tests.zig");

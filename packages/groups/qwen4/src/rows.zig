@@ -2651,8 +2651,8 @@ pub fn Rows(comptime Runner: type) type {
                         va: h.OwnedTensor,
                         vb: h.OwnedTensor,
                         cfg: qs.ext.llm.RopeConfig,
-                        fn encA(p: *@This(), e: *qs.Encoder) anyerror!void { try qs.ext.llm.ropePagedKvAppend(p.q.dev, &p.q.pipelines, e, p.qkv, p.qn, p.kn, p.pos, p.slot, p.qa.tensor, p.ka.tensor, p.va.tensor, p.cfg); }
-                        fn encB(p: *@This(), e: *qs.Encoder) anyerror!void { try qs.ext.llm.ropePagedKvAppend(p.q.dev, &p.q.pipelines, e, p.qkv, p.qn, p.kn, p.pos, p.slot, p.qb.tensor, p.kb.tensor, p.vb.tensor, p.cfg); }
+                        fn encA(p: *@This(), e: *qs.Encoder) anyerror!void { try qs.ext.llm.ropePagedKvAppendForTest(p.q.dev, &p.q.pipelines, e, p.qkv, p.qn, p.kn, p.pos, p.slot, p.qa.tensor, p.ka.tensor, p.va.tensor, p.cfg); }
+                        fn encB(p: *@This(), e: *qs.Encoder) anyerror!void { try qs.ext.llm.ropePagedKvAppendForTest(p.q.dev, &p.q.pipelines, e, p.qkv, p.qn, p.kn, p.pos, p.slot, p.qb.tensor, p.kb.tensor, p.vb.tensor, p.cfg); }
                         fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
                         fn runB(p: *@This()) anyerror!void {
                             try h.candidateStubSubmit("QS-01/rope_kv", p, struct {
@@ -2698,8 +2698,8 @@ pub fn Rows(comptime Runner: type) type {
                         oa: h.OwnedTensor,
                         ob: h.OwnedTensor,
                         cfg: qs.ext.llm.PagedAttnConfig,
-                        fn encA(p: *@This(), e: *qs.Encoder) anyerror!void { try qs.ext.llm.pagedGqaAttention(p.q.dev, &p.q.pipelines, e, p.qt, p.kp, p.vp, p.bt, p.sl, p.oa.tensor, p.cfg); }
-                        fn encB(p: *@This(), e: *qs.Encoder) anyerror!void { try qs.ext.llm.pagedGqaAttention(p.q.dev, &p.q.pipelines, e, p.qt, p.kp, p.vp, p.bt, p.sl, p.ob.tensor, p.cfg); }
+                        fn encA(p: *@This(), e: *qs.Encoder) anyerror!void { try qs.ext.llm.pagedGqaAttentionForTest(p.q.dev, &p.q.pipelines, e, p.qt, p.kp, p.vp, p.bt, p.sl, p.oa.tensor, p.cfg); }
+                        fn encB(p: *@This(), e: *qs.Encoder) anyerror!void { try qs.ext.llm.pagedGqaAttentionForTest(p.q.dev, &p.q.pipelines, e, p.qt, p.kp, p.vp, p.bt, p.sl, p.ob.tensor, p.cfg); }
                         fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
                         fn runB(p: *@This()) anyerror!void {
                             try h.candidateStubSubmit("QS-01/paged_gqa", p, struct {

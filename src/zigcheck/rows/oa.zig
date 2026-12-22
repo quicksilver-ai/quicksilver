@@ -26,35 +26,7 @@ pub const rows = [_]Row{
         },
         .allow = &.{
             .{
-                .site = .{ .path = "src/llm.zig", .decl = "KV.validate" },
-                .name = "overlap",
-                .count = 1,
-                .reason = "legacy hand check 'overlap' prior to op_contract migration",
-                .remover = "area 6 follow-up",
-            },
-            .{
-                .site = .{ .path = "src/llm.zig", .decl = "KV.validate" },
-                .name = "same",
-                .count = 1,
-                .reason = "legacy hand check 'same' prior to op_contract migration",
-                .remover = "op-args PR 2b",
-            },
-            .{
                 .site = .{ .path = "src/llm.zig", .decl = "Step.add" },
-                .name = "same",
-                .count = 1,
-                .reason = "legacy hand check 'same' prior to op_contract migration",
-                .remover = "op-args PR 2b",
-            },
-            .{
-                .site = .{ .path = "src/llm.zig", .decl = "Step.appendKV" },
-                .name = "overlap",
-                .count = 2,
-                .reason = "legacy hand check 'overlap' prior to op_contract migration",
-                .remover = "area 6 follow-up",
-            },
-            .{
-                .site = .{ .path = "src/llm.zig", .decl = "Step.appendKV" },
                 .name = "same",
                 .count = 1,
                 .reason = "legacy hand check 'same' prior to op_contract migration",

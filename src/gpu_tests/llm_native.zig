@@ -245,12 +245,13 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
     const ref_v = try std.testing.allocator.dupe(u16, try cache_v.logical(u16));
     defer std.testing.allocator.free(ref_v);
 
-    var kv: qs.llm.KV = .{ .key = cache_k.tensor, .value = cache_v.tensor };
-    // Unsubmitted step must cancel cleanly without mutating the KV cache.
+    // Unsubmitted command buffer must cancel cleanly without mutating the KV cache.
     {
-        var step = try qs.llm.Step.begin(&ctx, &scratch);
-        defer step.deinit();
-        _ = try step.appendKV(kv, k_cancel.tensor, v_cancel.tensor);
+        var cb = try ctx.beginCommandBuffer(true);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, k_cancel.tensor, v_cancel.tensor, cache_k.tensor, cache_v.tensor, 0);
+        enc.end();
     }
     try std.testing.expectEqualSlices(u16, ref_k, try cache_k.logical(u16));
     try std.testing.expectEqualSlices(u16, ref_v, try cache_v.logical(u16));
@@ -276,14 +277,24 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
         const rope_off: i32 = try case.offset(sn.on, 1, 19);
 
         const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+        {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, k_step.tensor, v_step.tensor, cache_k.tensor, cache_v.tensor, @intCast(ref_len));
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        var k_view = cache_k.tensor;
+        var v_view = cache_v.tensor;
+        k_view.shape[2] = @intCast(ref_len + S_new);
+        v_view.shape[2] = @intCast(ref_len + S_new);
+
         var step = try qs.llm.Step.begin(&ctx, &scratch);
         defer step.deinit();
-        const next = try step.appendKV(kv, k_step.tensor, v_step.tensor);
         const q = try step.rope(k_step.tensor, .{ .dims = @intCast(D), .offset = rope_off });
-        const y = try step.attention(q, next, .{ .scale = attn_scale });
+        const y = try step.attention(q, k_view, v_view, .{ .scale = attn_scale });
         try step.submit();
         _ = try step.wait();
-        kv = next;
 
         const k_log = try k_step.logical(u16);
         const v_log = try v_step.logical(u16);
@@ -356,11 +367,12 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
     try cache_k.expectEqual(u16, ref_k);
     try cache_v.expectEqual(u16, ref_v);
 
-    // Overflow and aliased-cache refusals must emit zero dispatches.
+    // Aliased K/V refusal on Step.attention must emit zero dispatches.
     var step = try qs.llm.Step.begin(&ctx, &scratch);
     defer step.deinit();
-    try std.testing.expectError(error.InvalidShape, step.appendKV(kv, k_cancel.tensor, v_cancel.tensor));
-    try std.testing.expectError(error.InvalidShape, step.appendKV(.{ .key = cache_k.tensor, .value = cache_k.tensor }, k_cancel.tensor, v_cancel.tensor));
+    var aliased_kv = cache_k.tensor;
+    aliased_kv.shape[2] = @intCast(ref_len);
+    try std.testing.expectError(error.InvalidShape, step.attention(k_cancel.tensor, aliased_kv, aliased_kv, .{ .scale = 0.25 }));
     try std.testing.expectEqual(0, step.enc.dispatch_count);
 
     try case.finish();
@@ -770,7 +782,10 @@ test "native llm: sliding-window and soft-capped dense attention match CPU ref (
     const q = try case.input("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{ .layout = step_pack });
     const cache_k = try case.input("cache_k", .bfloat16, &.{ d.B, d.HKV, d.CAP, d.D }, .{ .layout = step_pack });
     const cache_v = try case.input("cache_v", .bfloat16, &.{ d.B, d.HKV, d.CAP, d.D }, .{ .layout = step_pack });
-    const kv: qs.llm.KV = .{ .key = cache_k.tensor, .value = cache_v.tensor, .len = len };
+    var k_view = cache_k.tensor;
+    var v_view = cache_v.tensor;
+    k_view.shape[2] = @intCast(len);
+    v_view.shape[2] = @intCast(len);
 
     // Padded `.inner_unit` K/V (`k_ss > D`, `k_sh > LEN * k_ss`, `k_sb > HKV * k_sh`) for direct `denseGqaAttention`.
     const k_pad = try case.input("k_pad", .bfloat16, &.{ d.B, d.HKV, d.LEN, d.D }, .{
@@ -790,9 +805,9 @@ test "native llm: sliding-window and soft-capped dense attention match CPU ref (
     {
         var bad = try qs.llm.Step.begin(&ctx, &scratch);
         defer bad.deinit();
-        try std.testing.expectError(error.InvalidShape, bad.attention(q.tensor, kv, .{ .scale = scale, .softcap = -1.0 }));
-        try std.testing.expectError(error.InvalidShape, bad.attention(q.tensor, kv, .{ .scale = scale, .softcap = std.math.nan(f32) }));
-        try std.testing.expectError(error.InvalidShape, bad.attention(q.tensor, kv, .{ .scale = scale, .causal = false, .window_size = window_size }));
+        try std.testing.expectError(error.InvalidShape, bad.attention(q.tensor, k_view, v_view, .{ .scale = scale, .softcap = -1.0 }));
+        try std.testing.expectError(error.InvalidShape, bad.attention(q.tensor, k_view, v_view, .{ .scale = scale, .softcap = std.math.nan(f32) }));
+        try std.testing.expectError(error.InvalidShape, bad.attention(q.tensor, k_view, v_view, .{ .scale = scale, .causal = false, .window_size = window_size }));
         try std.testing.expectEqual(@as(u32, 0), bad.enc.dispatch_count);
     }
 
@@ -807,7 +822,7 @@ test "native llm: sliding-window and soft-capped dense attention match CPU ref (
     for (cases) |c| {
         var step = try qs.llm.Step.begin(&ctx, &scratch);
         defer step.deinit();
-        const out = try step.attention(c.q_op.tensor, kv, .{
+        const out = try step.attention(c.q_op.tensor, k_view, v_view, .{
             .scale = scale,
             .causal = c.causal,
             .window_size = window_size,
@@ -1353,8 +1368,8 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
         const cfg_rk: qs.ext.llm.RopeConfig = .{ .hq = HQ, .hkv = HKV, .head_dim = D, .rope_dims = 64, .rope_theta = 10000.0, .traditional = false, .pos_scale = 1.0, .eps = 1e-6 };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.ropePagedKvAppend(ctx.dev, &ctx.pipelines, &enc, qkv.tensor, qw.tensor, kw.tensor, positions.tensor, slots.tensor, q_out1.tensor, k_cache1.tensor, v_cache1.tensor, cfg_rk);
-        try qs.ext.llm.ropePagedKvAppend(ctx.dev, &ctx.pipelines, &enc, qkv.tensor, qw.tensor, kw.tensor, positions.tensor, slots.tensor, q_out2.tensor, k_cache2.tensor, v_cache2.tensor, cfg_rk);
+        try qs.ext.llm.ropePagedKvAppendForTest(ctx.dev, &ctx.pipelines, &enc, qkv.tensor, qw.tensor, kw.tensor, positions.tensor, slots.tensor, q_out1.tensor, k_cache1.tensor, v_cache1.tensor, cfg_rk);
+        try qs.ext.llm.ropePagedKvAppendForTest(ctx.dev, &ctx.pipelines, &enc, qkv.tensor, qw.tensor, kw.tensor, positions.tensor, slots.tensor, q_out2.tensor, k_cache2.tensor, v_cache2.tensor, cfg_rk);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -1475,8 +1490,8 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
         const cfg_rk: qs.ext.llm.RopeConfig = .{ .hq = HQ, .hkv = HKV, .head_dim = D, .rope_dims = D, .rope_theta = 10000.0, .traditional = false, .pos_scale = 1.0, .eps = 1e-6 };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.ropePagedKvAppend(ctx.dev, &ctx.pipelines, &enc, qkv.tensor, qw.tensor, kw.tensor, positions.tensor, slots.tensor, q_out1.tensor, k_cache1.tensor, v_cache1.tensor, cfg_rk);
-        try qs.ext.llm.ropePagedKvAppend(ctx.dev, &ctx.pipelines, &enc, qkv.tensor, qw.tensor, kw.tensor, positions.tensor, slots.tensor, q_out2.tensor, k_cache2.tensor, v_cache2.tensor, cfg_rk);
+        try qs.ext.llm.ropePagedKvAppendForTest(ctx.dev, &ctx.pipelines, &enc, qkv.tensor, qw.tensor, kw.tensor, positions.tensor, slots.tensor, q_out1.tensor, k_cache1.tensor, v_cache1.tensor, cfg_rk);
+        try qs.ext.llm.ropePagedKvAppendForTest(ctx.dev, &ctx.pipelines, &enc, qkv.tensor, qw.tensor, kw.tensor, positions.tensor, slots.tensor, q_out2.tensor, k_cache2.tensor, v_cache2.tensor, cfg_rk);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -1795,8 +1810,8 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
         };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.pagedGqaAttention(ctx.dev, &ctx.pipelines, &enc, q.tensor, kc.tensor, vc.tensor, bt.tensor, sl.tensor, out1.tensor, cfg_pa);
-        try qs.ext.llm.pagedGqaAttention(ctx.dev, &ctx.pipelines, &enc, q.tensor, kc.tensor, vc.tensor, bt.tensor, sl.tensor, out2.tensor, cfg_pa);
+        try qs.ext.llm.pagedGqaAttentionForTest(ctx.dev, &ctx.pipelines, &enc, q.tensor, kc.tensor, vc.tensor, bt.tensor, sl.tensor, out1.tensor, cfg_pa);
+        try qs.ext.llm.pagedGqaAttentionForTest(ctx.dev, &ctx.pipelines, &enc, q.tensor, kc.tensor, vc.tensor, bt.tensor, sl.tensor, out2.tensor, cfg_pa);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -2039,7 +2054,7 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
         };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.pagedGqaAttention(ctx.dev, &ctx.pipelines, &enc, q.tensor, kc.tensor, vc.tensor, bt.tensor, sl.tensor, out.tensor, cfg_pa);
+        try qs.ext.llm.pagedGqaAttentionForTest(ctx.dev, &ctx.pipelines, &enc, q.tensor, kc.tensor, vc.tensor, bt.tensor, sl.tensor, out.tensor, cfg_pa);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -2437,7 +2452,7 @@ test "gpu: #1123 qs_llm_rope_paged_kv_bf16 exact 0-ULP parity vs f64 llm_ref" {
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.ropePagedKvAppend(
+        try qs.ext.llm.ropePagedKvAppendForTest(
             ctx.dev,
             &ctx.pipelines,
             &enc,

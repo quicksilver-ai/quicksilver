@@ -1227,20 +1227,20 @@ test "#1121 P1 (D5): discrete LeaseDomain.host_mapped is independent of VRAM and
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
     try std.testing.expectEqual(@as(u64, 3 * PG), facts.ledger.hostMappedReservedBytes());
 
-    // 2. KvPool.init charges VRAM reserved ONLY (host_mapped_reserved unchanged) and binds ctx.holdContext().
-    //    4 pages * 16 slots * 2 heads * 8 dim * 2 B = 2048 B per K/V buffer (4096 B actual).
-    var kv = try qs.ext.KvPool.init(alloc, &ctx, .{
-        .num_layers = 1,
-        .num_pages = 4,
-        .page_size = 16,
-        .num_kv_heads = 2,
-        .head_dim = 8,
-        .dtype = .bfloat16,
-    });
+    // 2. Policy=.never device buffers charge VRAM reserved ONLY (host_mapped_reserved unchanged) and bind ctx.holdContext().
+    var kv_lease = try facts.ledger.lease(2 * PG, .device);
+    errdefer kv_lease.release();
+    var kv_k = try ctx.allocBufferWithPolicy(2048, .never, &kv_lease);
+    errdefer kv_k.deinit();
+    var kv_v = try ctx.allocBufferWithPolicy(2048, .never, &kv_lease);
+    kv_lease.release();
     var kv_closed = false;
-    defer if (!kv_closed) kv.deinit();
-    try std.testing.expectEqual(ctx.holdContext(), kv.k_bufs[0].ownerHold().?.ctx);
-    try std.testing.expectEqual(qs.ResidencyPolicy.never, kv.k_bufs[0].hold.?.policy);
+    defer if (!kv_closed) {
+        kv_v.deinit();
+        kv_k.deinit();
+    };
+    try std.testing.expectEqual(ctx.holdContext(), kv_k.ownerHold().?.ctx);
+    try std.testing.expectEqual(qs.ResidencyPolicy.never, kv_k.hold.?.policy);
     try std.testing.expectEqual(@as(u64, 4096), facts.ledger.reservedBytes());
     try std.testing.expectEqual(@as(u64, 3 * PG), facts.ledger.hostMappedReservedBytes());
 
@@ -1253,7 +1253,8 @@ test "#1121 P1 (D5): discrete LeaseDomain.host_mapped is independent of VRAM and
     try std.testing.expect(!ev.was_wired);
     try std.testing.expect(ev.safe_to_purge);
 
-    kv.deinit();
+    kv_v.deinit();
+    kv_k.deinit();
     kv_closed = true;
     sharded_disc.deinit();
     sharded_disc_closed = true;
