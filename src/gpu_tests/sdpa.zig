@@ -689,9 +689,6 @@ test "gpu: #667 qs_elem_slice5b conv1d (bf16 + f32, stride/pad/dilation/groups) 
 
     // N=2, L_in=7, C_in=6, C_out=4, K_w=3, stride=2, padding=1, dilation=2, groups=2
     // L_out = (7 + 2*1 - 2*(3 - 1) - 1) / 2 + 1 = 3.
-    const x_sh = [_]c_int{ 2, 7, 6 };
-    const w_sh = [_]c_int{ 4, 3, 3 };
-
     var x_f32: [2 * 7 * 6]f32 = undefined;
     var w_f32: [4 * 3 * 3]f32 = undefined;
     var x_bf: [2 * 7 * 6]u16 = undefined;
@@ -705,32 +702,45 @@ test "gpu: #667 qs_elem_slice5b conv1d (bf16 + f32, stride/pad/dilation/groups) 
         w_bf[i] = qs.f32ToBf16(w_f32[i]);
     }
 
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
     // 1. qs_conv1d_f32
     {
-        const xa = m.mlx_array_new_data(@ptrCast(&x_f32), &x_sh, 3, .float32);
-        const wa = m.mlx_array_new_data(@ptrCast(&w_f32), &w_sh, 3, .float32);
-        defer {
-            _ = m.mlx_array_free(xa);
-            _ = m.mlx_array_free(wa);
-        }
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5B01_0001 });
+        defer case.deinit();
+        const x_op = try case.mlxInput("x_f32", .float32, &.{ 2, 7, 6 }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &x_f32 },
+        });
+        const w_op = try case.mlxInput("w_f32", .float32, &.{ 4, 3, 3 }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &w_f32 },
+        });
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_conv1d(&out, xa, wa, 2, 1, 2, 2, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_conv1d(&out, x_op.mlx_arr.?, w_op.mlx_arr.?, 2, 1, 2, 2, s));
         try elemSlice5bExpectExactF32Bits(&elem_slice5b_mlx_conv1d_f32, try elemSlice5bReadF32(out, 24));
+        try case.finish();
     }
 
     // 2. qs_conv1d_bf16
     {
-        const xa = m.mlx_array_new_data(@ptrCast(&x_bf), &x_sh, 3, .bfloat16);
-        const wa = m.mlx_array_new_data(@ptrCast(&w_bf), &w_sh, 3, .bfloat16);
-        defer {
-            _ = m.mlx_array_free(xa);
-            _ = m.mlx_array_free(wa);
-        }
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5B01_0002 });
+        defer case.deinit();
+        const x_op = try case.mlxInput("x_bf16", .bfloat16, &.{ 2, 7, 6 }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = &x_bf },
+        });
+        const w_op = try case.mlxInput("w_bf16", .bfloat16, &.{ 4, 3, 3 }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = &w_bf },
+        });
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_conv1d(&out, xa, wa, 2, 1, 2, 2, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_conv1d(&out, x_op.mlx_arr.?, w_op.mlx_arr.?, 2, 1, 2, 2, s));
         try std.testing.expectEqualSlices(u16, &elem_slice5b_mlx_conv1d_bf16, try elemSlice5bReadBf16(out, 24));
+        try case.finish();
     }
 }
 
@@ -778,14 +788,20 @@ test "gpu: #667 qs_elem_slice5b encode_fp8 (E4M3FN ±0, subnormals, RNE ties, ma
         0x7f, 0xff,
     };
     comptime std.debug.assert(inputs.len == expected.len);
-    const sh = [_]c_int{inputs.len};
-    const in_arr = m.mlx_array_new_data(@ptrCast(&inputs), &sh, 1, .float32);
-    defer _ = m.mlx_array_free(in_arr);
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5B02_0001 });
+    defer case.deinit();
+    const in_op = try case.mlxInput("in_f32", .float32, &.{@intCast(inputs.len)}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &inputs },
+    });
     var out = m.mlx_array_new();
     defer _ = m.mlx_array_free(out);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_to_fp8(&out, in_arr, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_to_fp8(&out, in_op.mlx_arr.?, s));
     const got = try elemSlice5bReadU8(out, inputs.len);
     try std.testing.expectEqualSlices(u8, &expected, got);
+    try case.finish();
 }
 
 test "gpu: #667 qs_elem_slice5b gated_delta (3D/4D gates, initial state, mask skip, GQA hv>hk) bit-exact vs Stock MLX 0.33.0" {
@@ -794,13 +810,6 @@ test "gpu: #667 qs_elem_slice5b gated_delta (3D/4D gates, initial state, mask sk
     defer _ = m.mlx_stream_free(s);
 
     // B=2, T=4, HK=2, HV=4 (GQA factor 2), DK=8, DV=6.
-    const q_sh = [_]c_int{ 2, 4, 2, 8 };
-    const v_sh = [_]c_int{ 2, 4, 4, 6 };
-    const g3_sh = [_]c_int{ 2, 4, 4 };
-    const g4_sh = [_]c_int{ 2, 4, 4, 8 };
-    const init_sh = [_]c_int{ 2, 4, 6, 8 };
-    const mask_sh = [_]c_int{ 2, 4 };
-
     var q_h: [128]f32 = undefined;
     var k_h: [128]f32 = undefined;
     var v_h: [192]f32 = undefined;
@@ -820,28 +829,31 @@ test "gpu: #667 qs_elem_slice5b gated_delta (3D/4D gates, initial state, mask sk
     for (0..g4_h.len) |i| g4_h[i] = @as(f32, 0.5) + @as(f32, 0.4) * elemSlice5bNdF32(0x6D0005, i);
     for (0..init_h.len) |i| init_h[i] = elemSlice5bNdF32(0x6D0007, i);
     // Mask skips (b=0,t=1), (b=1,t=0), (b=1,t=3): output y=0, state preserved unchanged.
-    const mask_h = [_]bool{ true, false, true, true, false, true, true, false };
+    const mask_h = [_]u8{ 1, 0, 1, 1, 0, 1, 1, 0 };
 
-    const q_arr = m.mlx_array_new_data(@ptrCast(&q_h), &q_sh, 4, .float32);
-    const k_arr = m.mlx_array_new_data(@ptrCast(&k_h), &q_sh, 4, .float32);
-    const v_arr = m.mlx_array_new_data(@ptrCast(&v_h), &v_sh, 4, .float32);
-    const g3_arr = m.mlx_array_new_data(@ptrCast(&g3_h), &g3_sh, 3, .float32);
-    const g4_arr = m.mlx_array_new_data(@ptrCast(&g4_h), &g4_sh, 4, .float32);
-    const beta_arr = m.mlx_array_new_data(@ptrCast(&beta_h), &g3_sh, 3, .float32);
-    const init_arr = m.mlx_array_new_data(@ptrCast(&init_h), &init_sh, 4, .float32);
-    const mask_arr = m.mlx_array_new_data(@ptrCast(&mask_h), &mask_sh, 2, .bool_);
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5B03_0001 });
+    defer case.deinit();
+
+    const q_op = try case.mlxInput("q", .float32, &.{ 2, 4, 2, 8 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &q_h } });
+    const k_op = try case.mlxInput("k", .float32, &.{ 2, 4, 2, 8 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &k_h } });
+    const v_op = try case.mlxInput("v", .float32, &.{ 2, 4, 4, 6 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &v_h } });
+    const g3_op = try case.mlxInput("g3", .float32, &.{ 2, 4, 4 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &g3_h } });
+    const g4_op = try case.mlxInput("g4", .float32, &.{ 2, 4, 4, 8 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &g4_h } });
+    const beta_op = try case.mlxInput("beta", .float32, &.{ 2, 4, 4 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &beta_h } });
+    const init_op = try case.mlxInput("init", .float32, &.{ 2, 4, 6, 8 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &init_h } });
+    const mask_op = try case.mlxInput("mask", .bool_, &.{ 2, 4 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u8 = &mask_h } });
+    const q_arr = q_op.mlx_arr.?;
+    const k_arr = k_op.mlx_arr.?;
+    const v_arr = v_op.mlx_arr.?;
+    const g3_arr = g3_op.mlx_arr.?;
+    const g4_arr = g4_op.mlx_arr.?;
+    const beta_arr = beta_op.mlx_arr.?;
+    const init_arr = init_op.mlx_arr.?;
+    const mask_arr = mask_op.mlx_arr.?;
     const null_arr = m.mlx_array_new();
-    defer {
-        _ = m.mlx_array_free(q_arr);
-        _ = m.mlx_array_free(k_arr);
-        _ = m.mlx_array_free(v_arr);
-        _ = m.mlx_array_free(g3_arr);
-        _ = m.mlx_array_free(g4_arr);
-        _ = m.mlx_array_free(beta_arr);
-        _ = m.mlx_array_free(init_arr);
-        _ = m.mlx_array_free(mask_arr);
-        _ = m.mlx_array_free(null_arr);
-    }
+    defer _ = m.mlx_array_free(null_arr);
 
     // Case A: 3D gates, null initial state, null mask (p[5]=0, p[6]=0, p[7]=0).
     {
@@ -876,6 +888,7 @@ test "gpu: #667 qs_elem_slice5b gated_delta (3D/4D gates, initial state, mask sk
         try elemSlice5bExpectExactF32Bits(&elem_slice5b_mlx_gd_b_y, try elemSlice5bReadF32(y_a, 192));
         try elemSlice5bExpectExactF32Bits(&elem_slice5b_mlx_gd_b_st, try elemSlice5bReadF32(st_a, 384));
     }
+    try case.finish();
 }
 
 test "gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, affine + null weight/bias) bit-exact vs Stock MLX 0.33.0" {
@@ -894,11 +907,12 @@ test "gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, af
     // Rows=3, width=37 (non-multiple-of-32 exercises inactive simd lanes; row 2 is constant 3.3 to exercise eps floor).
     const ROWS: usize = 3;
     const W: usize = 37;
-    const x_sh = [_]c_int{ ROWS, W };
-    const w_sh = [_]c_int{W};
     const eps: f32 = 1e-5;
     const null_arr = m.mlx_array_new();
     defer _ = m.mlx_array_free(null_arr);
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
 
     var x_f32: [ROWS * W]f32 = undefined;
     var wt_f32: [W]f32 = undefined;
@@ -913,54 +927,50 @@ test "gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, af
 
     // 1. qs_ln_f32 (with weight+bias AND without weight/bias)
     {
-        const xa = m.mlx_array_new_data(@ptrCast(&x_f32), &x_sh, 2, .float32);
-        const wa = m.mlx_array_new_data(@ptrCast(&wt_f32), &w_sh, 1, .float32);
-        const ba = m.mlx_array_new_data(@ptrCast(&bi_f32), &w_sh, 1, .float32);
-        defer {
-            _ = m.mlx_array_free(xa);
-            _ = m.mlx_array_free(wa);
-            _ = m.mlx_array_free(ba);
-        }
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5B04_0001 });
+        defer case.deinit();
+        const x_op = try case.mlxInput("x_f32", .float32, &.{ ROWS, W }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &x_f32 } });
+        const w_op = try case.mlxInput("w_f32", .float32, &.{W}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &wt_f32 } });
+        const b_op = try case.mlxInput("b_f32", .float32, &.{W}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &bi_f32 } });
         var o1 = m.mlx_array_new();
         var o2 = m.mlx_array_new();
         defer {
             _ = m.mlx_array_free(o1);
             _ = m.mlx_array_free(o2);
         }
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o1, xa, wa, ba, eps, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o2, xa, null_arr, null_arr, eps, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o1, x_op.mlx_arr.?, w_op.mlx_arr.?, b_op.mlx_arr.?, eps, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o2, x_op.mlx_arr.?, null_arr, null_arr, eps, s));
         try elemSlice5bExpectExactF32Bits(&elem_slice5b_mlx_ln_f32_aff, try elemSlice5bReadF32(o1, ROWS * W));
         try elemSlice5bExpectExactF32Bits(&elem_slice5b_mlx_ln_f32_bare, try elemSlice5bReadF32(o2, ROWS * W));
+        try case.finish();
     }
 
     // 2. qs_ln_f16 (with weight+bias AND without weight/bias)
     {
-        var x_h: [ROWS * W]f16 = undefined;
-        var w_h: [W]f16 = undefined;
-        var b_h: [W]f16 = undefined;
-        for (0..ROWS * W) |i| x_h[i] = @floatCast(x_f32[i]);
+        var x_h: [ROWS * W]u16 = undefined;
+        var w_h: [W]u16 = undefined;
+        var b_h: [W]u16 = undefined;
+        for (0..ROWS * W) |i| x_h[i] = @bitCast(@as(f16, @floatCast(x_f32[i])));
         for (0..W) |j| {
-            w_h[j] = @floatCast(wt_f32[j]);
-            b_h[j] = @floatCast(bi_f32[j]);
+            w_h[j] = @bitCast(@as(f16, @floatCast(wt_f32[j])));
+            b_h[j] = @bitCast(@as(f16, @floatCast(bi_f32[j])));
         }
-        const xa = m.mlx_array_new_data(@ptrCast(&x_h), &x_sh, 2, .float16);
-        const wa = m.mlx_array_new_data(@ptrCast(&w_h), &w_sh, 1, .float16);
-        const ba = m.mlx_array_new_data(@ptrCast(&b_h), &w_sh, 1, .float16);
-        defer {
-            _ = m.mlx_array_free(xa);
-            _ = m.mlx_array_free(wa);
-            _ = m.mlx_array_free(ba);
-        }
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5B04_0002 });
+        defer case.deinit();
+        const x_op = try case.mlxInput("x_f16", .float16, &.{ ROWS, W }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &x_h } });
+        const w_op = try case.mlxInput("w_f16", .float16, &.{W}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &w_h } });
+        const b_op = try case.mlxInput("b_f16", .float16, &.{W}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &b_h } });
         var o1 = m.mlx_array_new();
         var o2 = m.mlx_array_new();
         defer {
             _ = m.mlx_array_free(o1);
             _ = m.mlx_array_free(o2);
         }
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o1, xa, wa, ba, eps, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o2, xa, null_arr, null_arr, eps, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o1, x_op.mlx_arr.?, w_op.mlx_arr.?, b_op.mlx_arr.?, eps, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o2, x_op.mlx_arr.?, null_arr, null_arr, eps, s));
         try elemSlice5bExpectExactF16Bits(&elem_slice5b_mlx_ln_f16_aff, try elemSlice5bReadF16(o1, ROWS * W));
         try elemSlice5bExpectExactF16Bits(&elem_slice5b_mlx_ln_f16_bare, try elemSlice5bReadF16(o2, ROWS * W));
+        try case.finish();
     }
 
     // 3. qs_ln_bf16 (with weight+bias AND without weight/bias)
@@ -973,24 +983,22 @@ test "gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, af
             w_bf[j] = qs.f32ToBf16(wt_f32[j]);
             b_bf[j] = qs.f32ToBf16(bi_f32[j]);
         }
-        const xa = m.mlx_array_new_data(@ptrCast(&x_bf), &x_sh, 2, .bfloat16);
-        const wa = m.mlx_array_new_data(@ptrCast(&w_bf), &w_sh, 1, .bfloat16);
-        const ba = m.mlx_array_new_data(@ptrCast(&b_bf), &w_sh, 1, .bfloat16);
-        defer {
-            _ = m.mlx_array_free(xa);
-            _ = m.mlx_array_free(wa);
-            _ = m.mlx_array_free(ba);
-        }
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5B04_0003 });
+        defer case.deinit();
+        const x_op = try case.mlxInput("x_bf16", .bfloat16, &.{ ROWS, W }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &x_bf } });
+        const w_op = try case.mlxInput("w_bf16", .bfloat16, &.{W}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &w_bf } });
+        const b_op = try case.mlxInput("b_bf16", .bfloat16, &.{W}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &b_bf } });
         var o1 = m.mlx_array_new();
         var o2 = m.mlx_array_new();
         defer {
             _ = m.mlx_array_free(o1);
             _ = m.mlx_array_free(o2);
         }
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o1, xa, wa, ba, eps, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o2, xa, null_arr, null_arr, eps, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o1, x_op.mlx_arr.?, w_op.mlx_arr.?, b_op.mlx_arr.?, eps, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o2, x_op.mlx_arr.?, null_arr, null_arr, eps, s));
         try std.testing.expectEqualSlices(u16, &elem_slice5b_mlx_ln_bf16_aff, try elemSlice5bReadBf16(o1, ROWS * W));
         try std.testing.expectEqualSlices(u16, &elem_slice5b_mlx_ln_bf16_bare, try elemSlice5bReadBf16(o2, ROWS * W));
+        try case.finish();
     }
 }
 
@@ -1011,11 +1019,9 @@ test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_
 
     // Part 1: SK = 16, B=1, HQ=4, HKV=2, SQ=3, D=64 with explicit additive array mask + sinks.
     // Dispatches qs_sdpa_masked_bf16 (fast_lossless), qs_sdpa_masked_mlx_bf16 (mlx), and qs_sdpa_masked_mlx_f32 (mlx).
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
     {
-        const q_sh = [_]c_int{ 1, 4, 3, 64 };
-        const kv_sh = [_]c_int{ 1, 2, 16, 64 };
-        const m_sh = [_]c_int{ 1, 4, 3, 16 };
-        const sk_sh = [_]c_int{4};
         const scale: f32 = 0.125;
 
         var q_f: [768]f32 = undefined;
@@ -1056,22 +1062,19 @@ test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_
             qs.types.setMathOrder(.fast_lossless);
             const s = m.mlx_default_gpu_stream_new();
             defer _ = m.mlx_stream_free(s);
-            const qa = m.mlx_array_new_data(@ptrCast(&q_bf), &q_sh, 4, .bfloat16);
-            const ka = m.mlx_array_new_data(@ptrCast(&k_bf), &kv_sh, 4, .bfloat16);
-            const va = m.mlx_array_new_data(@ptrCast(&v_bf), &kv_sh, 4, .bfloat16);
-            const ma = m.mlx_array_new_data(@ptrCast(&mask_bf), &m_sh, 4, .bfloat16);
-            const sa = m.mlx_array_new_data(@ptrCast(&sinks_bf), &sk_sh, 1, .bfloat16);
-            defer {
-                _ = m.mlx_array_free(qa);
-                _ = m.mlx_array_free(ka);
-                _ = m.mlx_array_free(va);
-                _ = m.mlx_array_free(ma);
-                _ = m.mlx_array_free(sa);
-            }
+            var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5B05_0001 });
+            defer case.deinit();
+            _ = try case.dimsAllow(.{ .B = 1 }, .{ .one = &.{.B} });
+            const q_op = try case.mlxInput("q_bf", .bfloat16, &.{ 1, 4, 3, 64 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &q_bf } });
+            const k_op = try case.mlxInput("k_bf", .bfloat16, &.{ 1, 2, 16, 64 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &k_bf } });
+            const v_op = try case.mlxInput("v_bf", .bfloat16, &.{ 1, 2, 16, 64 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &v_bf } });
+            const m_op = try case.mlxInput("m_bf", .bfloat16, &.{ 1, 4, 3, 16 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &mask_bf } });
+            const s_op = try case.mlxInput("s_bf", .bfloat16, &.{4}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &sinks_bf } });
             var out = m.mlx_array_new();
             defer _ = m.mlx_array_free(out);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&out, qa, ka, va, scale, "array", ma, sa, false, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&out, q_op.mlx_arr.?, k_op.mlx_arr.?, v_op.mlx_arr.?, scale, "array", m_op.mlx_arr.?, s_op.mlx_arr.?, false, s));
             try std.testing.expectEqualSlices(u16, &elem_slice5b_mlx_sdpa1_bf16, try elemSlice5bReadBf16(out, 768));
+            try case.finish();
         }
 
         // 1b. mlx order -> qs_sdpa_masked_mlx_bf16 and qs_sdpa_masked_mlx_f32
@@ -1083,42 +1086,36 @@ test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_
 
             // qs_sdpa_masked_mlx_bf16
             {
-                const qa = m.mlx_array_new_data(@ptrCast(&q_bf), &q_sh, 4, .bfloat16);
-                const ka = m.mlx_array_new_data(@ptrCast(&k_bf), &kv_sh, 4, .bfloat16);
-                const va = m.mlx_array_new_data(@ptrCast(&v_bf), &kv_sh, 4, .bfloat16);
-                const ma = m.mlx_array_new_data(@ptrCast(&mask_bf), &m_sh, 4, .bfloat16);
-                const sa = m.mlx_array_new_data(@ptrCast(&sinks_bf), &sk_sh, 1, .bfloat16);
-                defer {
-                    _ = m.mlx_array_free(qa);
-                    _ = m.mlx_array_free(ka);
-                    _ = m.mlx_array_free(va);
-                    _ = m.mlx_array_free(ma);
-                    _ = m.mlx_array_free(sa);
-                }
+                var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5B05_0002 });
+                defer case.deinit();
+                _ = try case.dimsAllow(.{ .B = 1 }, .{ .one = &.{.B} });
+                const q_op = try case.mlxInput("q_bf", .bfloat16, &.{ 1, 4, 3, 64 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &q_bf } });
+                const k_op = try case.mlxInput("k_bf", .bfloat16, &.{ 1, 2, 16, 64 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &k_bf } });
+                const v_op = try case.mlxInput("v_bf", .bfloat16, &.{ 1, 2, 16, 64 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &v_bf } });
+                const m_op = try case.mlxInput("m_bf", .bfloat16, &.{ 1, 4, 3, 16 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &mask_bf } });
+                const s_op = try case.mlxInput("s_bf", .bfloat16, &.{4}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &sinks_bf } });
                 var out = m.mlx_array_new();
                 defer _ = m.mlx_array_free(out);
-                try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&out, qa, ka, va, scale, "array", ma, sa, false, s));
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&out, q_op.mlx_arr.?, k_op.mlx_arr.?, v_op.mlx_arr.?, scale, "array", m_op.mlx_arr.?, s_op.mlx_arr.?, false, s));
                 try std.testing.expectEqualSlices(u16, &elem_slice5b_mlx_sdpa1_bf16, try elemSlice5bReadBf16(out, 768));
+                try case.finish();
             }
 
             // qs_sdpa_masked_mlx_f32
             {
-                const qa = m.mlx_array_new_data(@ptrCast(&q_f), &q_sh, 4, .float32);
-                const ka = m.mlx_array_new_data(@ptrCast(&k_f), &kv_sh, 4, .float32);
-                const va = m.mlx_array_new_data(@ptrCast(&v_f), &kv_sh, 4, .float32);
-                const ma = m.mlx_array_new_data(@ptrCast(&mask_f), &m_sh, 4, .float32);
-                const sa = m.mlx_array_new_data(@ptrCast(&sinks_f), &sk_sh, 1, .float32);
-                defer {
-                    _ = m.mlx_array_free(qa);
-                    _ = m.mlx_array_free(ka);
-                    _ = m.mlx_array_free(va);
-                    _ = m.mlx_array_free(ma);
-                    _ = m.mlx_array_free(sa);
-                }
+                var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5B05_0003 });
+                defer case.deinit();
+                _ = try case.dimsAllow(.{ .B = 1 }, .{ .one = &.{.B} });
+                const q_op = try case.mlxInput("q_f", .float32, &.{ 1, 4, 3, 64 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &q_f } });
+                const k_op = try case.mlxInput("k_f", .float32, &.{ 1, 2, 16, 64 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &k_f } });
+                const v_op = try case.mlxInput("v_f", .float32, &.{ 1, 2, 16, 64 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &v_f } });
+                const m_op = try case.mlxInput("m_f", .float32, &.{ 1, 4, 3, 16 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &mask_f } });
+                const s_op = try case.mlxInput("s_f", .float32, &.{4}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &sinks_f } });
                 var out = m.mlx_array_new();
                 defer _ = m.mlx_array_free(out);
-                try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&out, qa, ka, va, scale, "array", ma, sa, false, s));
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&out, q_op.mlx_arr.?, k_op.mlx_arr.?, v_op.mlx_arr.?, scale, "array", m_op.mlx_arr.?, s_op.mlx_arr.?, false, s));
                 try elemSlice5bExpectExactF32Bits(&elem_slice5b_mlx_sdpa1_f32, try elemSlice5bReadF32(out, 768));
+                try case.finish();
             }
         }
     }
@@ -1129,9 +1126,6 @@ test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_
     // High-signal inputs: non-zero block-varying V (1.1..2.75), dominant high-score key at sk=4095
     // with V ≈ -5.5 (causally excluded on sq=0, attended on sq=1), and sinks ~ln(4096) in [7.5, 9.4].
     {
-        const q_sh = [_]c_int{ 1, 4, 2, 64 };
-        const kv_sh = [_]c_int{ 1, 2, 4096, 64 };
-        const sk_sh = [_]c_int{4};
         const scale: f32 = 0.125;
         const sinks_bf = [_]u16{ qs.f32ToBf16(7.5), qs.f32ToBf16(8.2), qs.f32ToBf16(8.8), qs.f32ToBf16(9.4) };
 
@@ -1161,22 +1155,20 @@ test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_
         qs.types.setMathOrder(.mlx);
         const s = m.mlx_default_gpu_stream_new();
         defer _ = m.mlx_stream_free(s);
-        const qa = m.mlx_array_new_data(@ptrCast(q_bf.ptr), &q_sh, 4, .bfloat16);
-        const ka = m.mlx_array_new_data(@ptrCast(k_bf.ptr), &kv_sh, 4, .bfloat16);
-        const va = m.mlx_array_new_data(@ptrCast(v_bf.ptr), &kv_sh, 4, .bfloat16);
-        const sa = m.mlx_array_new_data(@ptrCast(&sinks_bf), &sk_sh, 1, .bfloat16);
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5B05_0004 });
+        defer case.deinit();
+        _ = try case.dimsAllow(.{ .B = 1 }, .{ .one = &.{.B} });
+        const q_op = try case.mlxInput("q_2p", .bfloat16, &.{ 1, 4, 2, 64 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = q_bf } });
+        const k_op = try case.mlxInput("k_2p", .bfloat16, &.{ 1, 2, 4096, 64 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = k_bf } });
+        const v_op = try case.mlxInput("v_2p", .bfloat16, &.{ 1, 2, 4096, 64 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = v_bf } });
+        const s_op = try case.mlxInput("s_2p", .bfloat16, &.{4}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &sinks_bf } });
         const null_arr = m.mlx_array_new();
-        defer {
-            _ = m.mlx_array_free(qa);
-            _ = m.mlx_array_free(ka);
-            _ = m.mlx_array_free(va);
-            _ = m.mlx_array_free(sa);
-            _ = m.mlx_array_free(null_arr);
-        }
+        defer _ = m.mlx_array_free(null_arr);
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&out, qa, ka, va, scale, "causal", null_arr, sa, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&out, q_op.mlx_arr.?, k_op.mlx_arr.?, v_op.mlx_arr.?, scale, "causal", null_arr, s_op.mlx_arr.?, false, s));
         try std.testing.expectEqualSlices(u16, &elem_slice5b_mlx_sdpa2_bf16, try elemSlice5bReadBf16(out, 512));
+        try case.finish();
     }
 }
 
