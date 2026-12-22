@@ -1,6 +1,6 @@
 # Quicksilver Metal epic
 
-**Status:** epic page (outcome, gates and status) for quicksilver-ai/quicksilver main, checked against dad826d5 on 2026-12-21 (issue 239 paragraph against b1cdfb51, autorelease risk row against c0412d31 on 2026-12-22). "We" is the Quicksilver maintainers. We checked that row's `hot_names`, translate-c and GCD wording against b272be84 on 2026-12-22. We checked the host-dependent allowance sentences against d19347a2 on 2026-12-22. Active ([scope](EPIC.md#scope)).
+**Status:** epic page (outcome, gates and status) for quicksilver-ai/quicksilver main, checked against dad826d5 on 2026-12-21 (issue 239 paragraph against b1cdfb51, autorelease risk row against c0412d31 on 2026-12-22). "We" is the Quicksilver maintainers. We checked that row's `hot_names`, translate-c and GCD wording against b272be84 on 2026-12-22. We checked the host-dependent allowance sentences against d19347a2 on 2026-12-22, and the CI lane jobs against d9417d41. Active ([scope](EPIC.md#scope)).
 
 [Roadmap](EPIC.md) · [Execution design proposal](METAL-DESIGN.md) · [Design history](DESIGN.md) · [Migration history](METAL-MIGRATION-HISTORY.md)
 
@@ -12,7 +12,7 @@ The outcome is to run the Qwen4 model ([Qwen4 port](QWEN4-PORT.md)) on stock, un
 
 Today, GPU tests run in two CI lanes:
 
-- The macOS CI job (`build-and-test-macos` in [ci.yml](../.github/workflows/ci.yml)) runs them on every pull request that is not a draft. It also runs them in the merge queue (`merge_group`) and on pushes to `main`. The same job runs `zig build test`. A few of its steps run only on pushes to `main`; each such step says so in its `if:` line.
+- The `macos-gpu` job in [ci.yml](../.github/workflows/ci.yml) runs them on pull requests that are not drafts, in the merge queue (`merge_group`) and on pushes to `main`. On a pull request it runs only when the `ci-plan` job finds a changed path that needs builds; pushes and the merge queue always run it. The `macos-cpu` job runs `zig build test` under the same rule. The `build-and-test-macos` job runs no tests: it checks the results of these jobs and the jobs they need. A few steps run only on pushes to `main`; each such step says so in its `if:` line.
 - On pull requests, [gpu-nax-trigger.yml](../.github/workflows/gpu-nax-trigger.yml) queues the `quicksilver/gpu-nax` status check, which runs them on NAX hardware. The trigger does not queue the NAX run when every changed path matches the exclude list in [gpu-nax-paths.txt](../scripts/ci/gpu-nax-paths.txt). It then marks the check as passed ("skipped: no GPU-relevant paths"). A pull request from a fork fails this check. Every push to `main` queues the `quicksilver/gpu-nax-main` check, with no path filter ([gpu-nax-trigger.py](../scripts/ci/gpu-nax-trigger.py)).
 
 ## Promotion gates
