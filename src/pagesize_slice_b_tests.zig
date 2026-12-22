@@ -399,7 +399,7 @@ test "Slice B (N8, P1-1, B-1, P1-2, P1-3): standalone refusal, plugin 0/1/2 GPU 
     const alloc = std.testing.allocator;
 
     // 1. N8: standalone YAML profile is refused as a runtime Device source.
-    var standalone = try qd.parseProfileYaml(alloc,
+    var standalone = try qd.parseCompleteProfile(alloc,
         \\schema_version: 1
         \\device_id: synth-standalone
         \\vendor: apple
@@ -407,7 +407,7 @@ test "Slice B (N8, P1-1, B-1, P1-2, P1-3): standalone refusal, plugin 0/1/2 GPU 
         \\max_buffer_bytes: 65536
         \\recommended_working_set_bytes: 65536
         \\
-    );
+    , null);
     defer standalone.deinit(alloc);
     try std.testing.expect(standalone.standalone);
     try std.testing.expectError(Error.DeviceProfileMismatch, qs.device_facts.initForTest(&standalone));
