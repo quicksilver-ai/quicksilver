@@ -4994,3 +4994,113 @@ test "residency #635: NOT_TERMINAL on Context A AlignedWeightArena, Arena, and D
     try sched_b.arenas[1].reset();
     try sched_b.drainAll();
 }
+
+test "#1130: setBufferHeld and setTensorAccess keep bound_inline_mask and custom-write guard intact when hold fails" {
+    const alloc = std.testing.allocator;
+    const HoldList = qs.lifecycle.hold.HoldList;
+    const hc = try createFakeHc();
+    defer hc.unref();
+
+    const Counter = struct {
+        var set_buf_calls: usize = 0;
+        fn encSetBuffer(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {
+            set_buf_calls += 1;
+        }
+    };
+    Counter.set_buf_calls = 0;
+
+    var vt = FakeBackend.vt_with_handler;
+    vt.encSetBuffer = Counter.encSetBuffer;
+
+    var stream_raw: u8 = 0;
+    var buf_raw: u8 = 0;
+    var pso_raw_0: u8 = 0;
+    var pso_raw_1: u8 = 0;
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&stream_raw) };
+
+    const NoopDrop = struct {
+        fn drop(_: *Hold) void {}
+    };
+    var h = Hold.init(NoopDrop.drop, hc);
+    defer h.release();
+
+    // Saturate h at Hold.MAX_OPEN (511) so the next live Encoder bind fails with Error.Busy.
+    const lists = try alloc.alloc(HoldList, Hold.MAX_OPEN);
+    defer {
+        for (lists) |*l| l.releaseAllOpen();
+        alloc.free(lists);
+    }
+    for (lists) |*l| {
+        l.* = .{};
+        try l.appendOpen(&h);
+    }
+
+    var cb = try qs.CommandBuffer.begin(stream, false);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    // Bind inline bytes on slots 0 and 1.
+    const inline_val: u32 = 42;
+    try enc.setBytes(&inline_val, @sizeOf(u32), 0);
+    try enc.setBytes(&inline_val, @sizeOf(u32), 1);
+    try std.testing.expectEqual(@as(u32, 0b11), enc.bound_inline_mask);
+
+    const custom_kid = qs.op_contract.kernelId(qs.op_contract.CUSTOM_KERNEL_FAMILY_NAME);
+    const tt = qs.op_contract.mintTestTicket();
+
+    // 1. setBufferHeld failing with Error.Busy must NOT clear slot 0's inline bit.
+    try std.testing.expectError(qs.Error.Busy, enc.setBufferHeld(@ptrCast(&buf_raw), &h, 0, 0));
+    try std.testing.expectEqual(@as(u32, 0b11), enc.bound_inline_mask);
+    try std.testing.expectEqual(@as(usize, 0), Counter.set_buf_calls);
+
+    // The #875 custom-kernel write guard must still refuse a write to slot 0.
+    const pso_write_0: qs.Pipeline = .{
+        .vt = &vt,
+        .raw = @ptrCast(&pso_raw_0),
+        .max_tg_threads = 256,
+        .simd_width = 32,
+        .static_tg_memory_bytes = null,
+        .math_mode = .precise,
+        .kernel_id = custom_kid,
+        .written_slots = 0b01,
+    };
+    try enc.bindPipeline(tt, pso_write_0);
+    try std.testing.expectError(qs.Error.UnsupportedOperation, enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
+
+    // 2. setTensor (setTensorAccess .mtl_buf path) failing with Error.Busy must NOT clear slot 1's inline bit.
+    const tensor_h: qs.Tensor = .{
+        .mtl_buf = @ptrCast(&buf_raw),
+        .owner = &h,
+        .dtype = .float32,
+        .ndim = 1,
+        .shape = .{ 4, 1, 1, 1, 1, 1, 1, 1 },
+        .strides = .{ 1, 1, 1, 1, 1, 1, 1, 1 },
+    };
+    try std.testing.expectError(qs.Error.Busy, enc.setTensor(tensor_h, 1));
+    try std.testing.expectEqual(@as(u32, 0b11), enc.bound_inline_mask);
+    try std.testing.expectEqual(@as(usize, 0), Counter.set_buf_calls);
+
+    // The #875 custom-kernel write guard must still refuse a write to slot 1.
+    const pso_write_1: qs.Pipeline = .{
+        .vt = &vt,
+        .raw = @ptrCast(&pso_raw_1),
+        .max_tg_threads = 256,
+        .simd_width = 32,
+        .static_tg_memory_bytes = null,
+        .math_mode = .precise,
+        .kernel_id = custom_kid,
+        .written_slots = 0b10,
+    };
+    try enc.bindPipeline(tt, pso_write_1);
+    try std.testing.expectError(qs.Error.UnsupportedOperation, enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
+
+    // 3. After freeing one open hold, both binds succeed, clear their bits, and dispatch passes.
+    lists[0].releaseAllOpen();
+    try enc.setBufferHeld(@ptrCast(&buf_raw), &h, 0, 0);
+    try std.testing.expectEqual(@as(u32, 0b10), enc.bound_inline_mask);
+    try enc.setTensor(tensor_h, 1);
+    try std.testing.expectEqual(@as(u32, 0b00), enc.bound_inline_mask);
+    try std.testing.expectEqual(@as(usize, 2), Counter.set_buf_calls);
+    try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+}
