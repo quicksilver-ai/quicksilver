@@ -2,7 +2,7 @@
 
 [Roadmap](QUICKPACK-EPIC.md) · [Dependency graph](QUICKPACK-GRAPH.md) · [Patching](QUICKPACK-PATCHES.md) · [Adapters](QUICKPACK-ADAPTERS.md) · [Profiles](../packages/quickdevice/README.md) · [Verification](QUICKPACK-VERIFICATION.md)
 
-**Status:** support guide for quicksilver-ai/quicksilver main, checked against 539f9af4 (the `qpk gc` retention rule against cc360cf3; the recovery-test pointer against fd33ab65) on 2026-12-21.
+**Status:** support guide for quicksilver-ai/quicksilver main, checked against 539f9af4 (the `qpk gc` retention rule against 97c36ea; the recovery-test pointer against fd33ab65) on 2026-12-22.
 
 This page tells you which platforms the Quickpack release supports and how to check the publisher key before you install it. It then gives the procedures to upgrade and recover a project, add local and URL dependencies, and reproduce the acceptance test. Quickpack (`qpk`) is the package manager. Quickdevice is the device-probe tool that ships with it ([profiles](../packages/quickdevice/README.md)). [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md) explains the design. Its [Terms](QUICKPACK-DESIGN.md#terms) table defines lock, section, generation, slot and permit.
 
@@ -97,7 +97,7 @@ Always use the `install-qpk.sh` from the release tag that you install. The insta
 4. If an upgrade fails, run `qpk verify` and `qpk tree` before you change anything. `qpk rollback` restores the previous complete install and lock without network access. Then restore the matching manifest and patch files from version control and run `qpk verify` again. `qpk runtime rollback <version>` rolls back runtime versions separately.
 5. Run one `qpk` command at a time per project and store. qpk does not detect two commands that run at once. Every command that opens the project generation runs crash recovery first (`openGeneration` in `packages/quickpack/src/fetcher.zig`). `qpk scan` runs the same recovery through a read-only view. A failed or interrupted `add`, `remove` or `install <spec>` does not change `quickpack.yaml`.
 
-Run `qpk gc --dry-run` to see which history slots `qpk gc` would remove. `qpk gc` keeps the active rollback chain, pinned slots and slots with unknown or incomplete metadata. It also keeps the rollback chain behind each kept slot (`packages/quickpack/src/gc.zig`). To pin a slot, create a `.pin` entry directly inside the slot directory (`.qpk-history/<id>/.pin`, outside `<id>/store/` so rollback tree-digest verification still passes; `<id>/store/.pin` does not protect a slot). Because `qpk rollback` swaps `<id>/store/` with `.quickpack`, a `.pin` on that slot stays with the slot and protects the generation now in it.
+Run `qpk gc --dry-run` to see which history slots `qpk gc` would remove. `qpk gc` keeps the active rollback chain, pinned slots and slots with unknown or incomplete metadata. It also keeps the rollback chain behind each kept slot (`packages/quickpack/src/gc.zig`). To pin a slot, create `.qpk-history/<id>/.pin`. Keep it outside `<id>/store/` so `qpk rollback` still matches the slot's recorded tree digest. A `.pin` inside `<id>/store/` does not protect a slot; when `qpk gc` or `qpk gc --dry-run` removes such a slot, it prints a notice naming the slot and `<id>/.pin`. `qpk rollback` swaps `<id>/store/` with `.quickpack`. A `.pin` at `<id>/.pin` stays in the slot and protects the generation that rollback puts there.
 
 Patches use strict `git apply -p1` rules. The [patching guide](QUICKPACK-PATCHES.md#unified-diff-format) owns those rules and the command that regenerates a refused patch.
 
