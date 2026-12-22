@@ -238,35 +238,6 @@ jobs:
           zig build qpk -Doptimize=ReleaseFast
           bash scripts/quicktok/fetch-adapter.sh ./zig-out/bin/qpk
 
-      - name: macOS/Metal Quickpack & Quickquant checks
-        run: |
-          scripts/ci/run-test scripts/test-package-qpk.sh
-          scripts/ci/run-test scripts/test-package-qpk.sh --native
-          (cd packages/quickdevice && zig build test cli && python3 test-selection.py)
-          scripts/ci/run-test scripts/test-qpk-device-profile.sh
-          scripts/ci/run-test packages/quickpack/src/transaction_test.sh "$PWD/zig-out/bin/qpk"
-          scripts/ci/run-test packages/quickpack/src/store_policy_test.sh "$PWD/zig-out/bin/qpk"
-          scripts/ci/run-test scripts/test-qpk-selection.sh
-          scripts/ci/run-test scripts/test-qpk-metal.sh
-          skill_out=$(./zig-out/bin/qpk skill print)
-          test -n "$skill_out"
-          printf '%s\n' "$skill_out" | sed -n '1,5p'
-          ./zig-out/bin/qpk scan src/
-          ./zig-out/bin/qpk scan packages/quickformats
-          (cd packages/backends/quickrdna4 && ../../../zig-out/bin/qpk resolve --endpoint rdna4 --device ../../quickdevice/src/fixtures/gfx1201.yaml)
-          (cd packages/backends/quickmetal && ../../../zig-out/bin/qpk resolve --endpoint metal)
-          zig build qquant -Doptimize=ReleaseFast
-          ./zig-out/bin/qquant --version
-          ./zig-out/bin/qquant formats
-          ./zig-out/bin/qquant plans
-          ./zig-out/bin/qquant bench
-
-      - name: Heavy macOS `.dylib` Quickpack suites (main push only; full Linux suites run on every PR)
-        if: github.event_name == 'push'
-        run: |
-          scripts/ci/run-test scripts/test-qpk-zig-build-cache.sh "$PWD/zig-out/bin/qpk"
-          scripts/ci/run-test scripts/check-qpk-recovery.sh
-
       - name: Headless unit tests & TSan (`QS_EAGER_V2=0` default and `QS_EAGER_V2=1`)
         run: |
           zig build test
@@ -294,6 +265,35 @@ jobs:
 
       - name: Quickserve & Quicktok CLI build & ThreadSanitizer race tests
         run: zig build quickserve quickserve-tsan-test quicktok-tsan-test quickserve-quicktok-test quickserve-quicktok-tsan-test
+
+      - name: macOS/Metal Quickpack & Quickquant checks
+        run: |
+          scripts/ci/run-test scripts/test-package-qpk.sh
+          scripts/ci/run-test scripts/test-package-qpk.sh --native
+          (cd packages/quickdevice && zig build test cli --cache-dir "$RUNNER_TEMP/quickdevice-zig-cache" && python3 test-selection.py)
+          scripts/ci/run-test scripts/test-qpk-device-profile.sh
+          scripts/ci/run-test packages/quickpack/src/transaction_test.sh "$PWD/zig-out/bin/qpk"
+          scripts/ci/run-test packages/quickpack/src/store_policy_test.sh "$PWD/zig-out/bin/qpk"
+          scripts/ci/run-test scripts/test-qpk-selection.sh
+          scripts/ci/run-test scripts/test-qpk-metal.sh
+          skill_out=$(./zig-out/bin/qpk skill print)
+          test -n "$skill_out"
+          printf '%s\n' "$skill_out" | sed -n '1,5p'
+          ./zig-out/bin/qpk scan src/
+          ./zig-out/bin/qpk scan packages/quickformats
+          (cd packages/backends/quickrdna4 && ../../../zig-out/bin/qpk resolve --endpoint rdna4 --device ../../quickdevice/src/fixtures/gfx1201.yaml)
+          (cd packages/backends/quickmetal && ../../../zig-out/bin/qpk resolve --endpoint metal)
+          zig build qquant -Doptimize=ReleaseFast
+          ./zig-out/bin/qquant --version
+          ./zig-out/bin/qquant formats
+          ./zig-out/bin/qquant plans
+          ./zig-out/bin/qquant bench
+
+      - name: Heavy macOS `.dylib` Quickpack suites (main push only; full Linux suites run on every PR)
+        if: github.event_name == 'push'
+        run: |
+          scripts/ci/run-test scripts/test-qpk-zig-build-cache.sh "$PWD/zig-out/bin/qpk"
+          scripts/ci/run-test scripts/check-qpk-recovery.sh
 
       - name: Verify gate-runner receipts
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:macos-cpu --event "${{ github.event_name }}"
