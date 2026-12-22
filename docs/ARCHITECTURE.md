@@ -1,6 +1,6 @@
 # Quicksilver Architecture and ABI Guide
 
-**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against c0412d31 on 2026-12-22 (the qpk recipe sentence against cc360cf3, the Determinism Rules against fd33ab65). It describes the code on main, not plans. "We" is the Quicksilver maintainers. We checked the device configuration paragraph and the section 4 license and lock links against b272be84, and the backend status paragraph against 84df38f4, on 2026-12-22. We checked the `Tensor` row, the math mode rule in Precision Rules and the HSA term against da63d42b on 2026-12-22.
+**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against c0412d31 on 2026-12-22 (the qpk recipe sentence against cc360cf3, the Determinism Rules against fd33ab65). It describes the code on main, not plans. "We" is the Quicksilver maintainers. We checked the device configuration paragraph and the section 4 license and lock links against b272be84, and the backend status paragraph against 84df38f4, on 2026-12-22. We checked the `Tensor` row, the math mode rule in Precision Rules and the HSA term against da63d42b on 2026-12-22. We checked the Layer 3 operation paragraphs against 8b0c2aa6 on 2026-12-22.
 
 ## Summary
 
@@ -119,7 +119,7 @@ The core runtime avoids per-step heap allocation and lazy graph construction.
 
 ### Layer 3: High-Level Compute and Fused LLM Operations
 
-`src/ops.zig` holds the general tensor operations, such as GEMM, attention, normalization, rotary position embedding (RoPE), indexing, fills and elementwise operations. `src/ext/llm.zig` holds fused LLM operations, such as RMSNorm with residual add, fused gate and up activation, paged attention and mixture-of-experts (MoE) routing. Read the `pub fn` declarations in each file for the current set. Most operations ship MSL sources only. The [QuickCUDA README](../packages/backends/quickcuda/README.md) lists the operations that also ship CUDA C sources.
+`src/ops.zig` holds the general tensor operations, such as GEMM, attention, normalization, rotary position embedding (RoPE), indexing, fills and elementwise operations. `src/ext/llm.zig` holds fused LLM operations, such as RMSNorm with residual add, fused gate and up activation, dense grouped-query attention and mixture-of-experts (MoE) routing. Its paged attention and paged KV append functions are test-only (`*ForTest`) until a `Ledger` GPU pool backs them. Read the `pub fn` declarations in each file for the current set. Most operations ship MSL sources only. The [QuickCUDA README](../packages/backends/quickcuda/README.md) lists the operations that also ship CUDA C sources.
 
 `quicksilver.llm` (`src/llm.zig`) is the native LLM interface. A `Step` records several operations into one command buffer. The [README](../README.md#native-llm-operations) shows its use, and [issue #111](https://github.com/quicksilver-ai/quicksilver/issues/111) tracks it.
 
