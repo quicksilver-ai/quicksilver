@@ -735,7 +735,6 @@ const ActiveStream = struct {
     /// Set by `RuntimeOwner` teardown before draining active `RuntimeLease` readers so any
     /// waiter blocked on `open_cv` wakes immediately and releases its `RuntimeLease` (`#777` D1).
     shutting_down: std.atomic.Value(bool) = .init(false),
-    external_session: ActiveSession = undefined,
 
     fn initInPlace(
         self: *ActiveStream,
@@ -793,14 +792,23 @@ const ActiveStream = struct {
         _ = std.c.pthread_mutex_unlock(&self.mu);
     }
 
-    /// P15 debug check: caller contract forbids leaving an `.external` session open across teardown.
-    fn assertNoExternalOpenForTeardown(self: *ActiveStream) void {
-        if (comptime @import("builtin").mode == .debug) {
-            _ = std.c.pthread_mutex_lock(&self.mu);
-            const is_ext = (self.open == .external);
-            _ = std.c.pthread_mutex_unlock(&self.mu);
-            std.debug.assert(!is_ext);
-        }
+    /// Cleanly discards any orphaned `.external` command buffer left open when `RuntimeOwner`
+    /// tears down the `Runtime` (`#777` D2), without requiring caller thread match.
+    fn abortExternalForTeardown(self: *ActiveStream) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (self.open != .external) return;
+        const ext_slot = &self.open.external;
+        ext_slot.h.enc.end();
+        var aborted_cb = ext_slot.h.cb.take();
+        const ep = ext_slot.h.epoch;
+        aborted_cb.release();
+        self.recordFailedEpoch(ep);
+        self.completeEpoch(ep, false);
+        _ = self.submitted_epoch.fetchMax(ep, .release);
+        self.clearOpenSlotLocked();
+        self.onExternalSessionReleased();
+        _ = std.c.pthread_cond_broadcast(&self.open_cv);
     }
 
     /// Precondition: the owning `Context` / `Runtime` has already synced streams terminal and
@@ -874,24 +882,12 @@ const ActiveStream = struct {
         return self.open == .eager;
     }
 
-    fn bindExternalSessionLocked(
-        self: *ActiveStream,
-        ctx: *root.Context,
-        arena: ?*ext.Arena,
-        token: u64,
-    ) *ActiveSession {
-        const ext_slot = &self.open.external;
-        self.external_session = .{
-            .ctx = ctx,
-            .arena = arena,
-            .enc = &ext_slot.h.enc,
-            .record_only = false,
-            .non_recordable = false,
-            .wave_engine = &self.wave_engine,
-            .direct_stream = self,
-            .direct_token = token,
-        };
-        return &self.external_session;
+    /// Resolves the active `.external` encoder for `token` on the owning thread (`#777` D2).
+    fn activeEncoderExternal(self: *ActiveStream, token: u64) ext.Error!*ext.Encoder {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        try self.verifyExternalTokenLocked(token);
+        return &self.open.external.h.enc;
     }
 
     fn externalDispatchCount(self: *ActiveStream, token: u64, fallback: u32) u32 {
@@ -1338,9 +1334,6 @@ const ActiveStream = struct {
             .token = token,
         } });
         self.wave_engine.reset();
-        if (kind == .session) {
-            self.external_session.enc = &self.open.external.h.enc;
-        }
     }
 
     fn maybeEarlyKickExternal(self: *ActiveStream, token: u64) ext.Error!void {
@@ -1822,12 +1815,12 @@ const Runtime = struct {
     }
 
     fn quiesceForTeardown(self: *Runtime) void {
-        // 1. Clear backpressure, stop new commits, and debug-assert no `.external` session is
-        //    still open across teardown (P15).
+        // 1. Clear backpressure, stop new commits, and cleanly discard any orphaned `.external`
+        //    session left open across teardown (`#777` D2).
         self.pool.setBackpressure(null, null, null, null);
         self.shutting_down.store(true, .release);
         for (&self.streams) |*st| {
-            st.assertNoExternalOpenForTeardown();
+            st.abortExternalForTeardown();
         }
         // 2. Sync all streams terminal while the owner gate is still open.
         self.syncAllStreamsTerminal();
@@ -2199,7 +2192,9 @@ pub const ActiveSession = struct {
     record_only: bool = false,
     non_recordable: bool = false,
     wave_engine: ?*root.WaveEngine = null,
-    direct_stream: ?*ActiveStream = null,
+    /// `0` for caller-owned custom `Context` (`beginSession`); non-zero `Context.id` for
+    /// Runtime-owned `NativeDirectSession` or `NativeGraph.CaptureState` (`#777` D2).
+    owner_rt_id: u64 = 0,
     direct_token: u64 = 0,
     prev: ?*ActiveSession = null,
     capture_allocs: ?*std.ArrayListUnmanaged(ext.replay.ArenaAlloc) = null,
@@ -2209,13 +2204,67 @@ pub const ActiveSession = struct {
     capture_saw_managed_write: bool = false,
     capture_allocator: std.mem.Allocator = std.heap.c_allocator,
 
-    /// Reads the active session's epoch directly from its owning `ActiveStream` (no cached copy).
+    /// Reads the active session's epoch through `RuntimeOwner` (zero raw `*ActiveStream` pointer).
     fn currentEpoch(self: *const ActiveSession) u64 {
-        if (self.record_only) return EPOCH_NONE;
-        const dst = self.direct_stream orelse return EPOCH_NONE;
-        return dst.currentOpenEpochFast();
+        if (self.record_only or self.owner_rt_id == 0 or self.direct_token == 0) return EPOCH_NONE;
+        const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return EPOCH_NONE;
+        defer lease.release();
+        if (lease.rt.ctx.id != self.owner_rt_id) return EPOCH_NONE;
+        return lease.rt.streams[0].currentOpenEpochFast();
     }
 };
+
+const ResolvedSession = struct {
+    lease: ?RuntimeLease,
+    ctx: *root.Context,
+    enc: *ext.Encoder,
+    wave_engine: ?*root.WaveEngine,
+    stream: ?*ActiveStream,
+    ep: u64,
+
+    inline fn release(self: ResolvedSession) void {
+        if (self.lease) |l| l.release();
+    }
+};
+
+/// Validates `sess` against `RuntimeOwner` when `sess.owner_rt_id != 0` (`#777` D2):
+/// - fails closed (`UnsupportedOperation`) if `Runtime` was shut down or swapped;
+/// - resolves `ctx`, `enc`, `wave_engine`, and `stream` strictly from the live leased `Runtime`.
+fn resolveSessionRuntime(sess: *const ActiveSession) ext.Error!ResolvedSession {
+    if (sess.owner_rt_id == 0) {
+        return .{
+            .lease = null,
+            .ctx = sess.ctx,
+            .enc = sess.enc,
+            .wave_engine = sess.wave_engine,
+            .stream = null,
+            .ep = EPOCH_NONE,
+        };
+    }
+    const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return ext.Error.UnsupportedOperation;
+    errdefer lease.release();
+    if (lease.rt.ctx.id != sess.owner_rt_id) return ext.Error.UnsupportedOperation;
+    if (sess.record_only) {
+        return .{
+            .lease = lease,
+            .ctx = &lease.rt.ctx,
+            .enc = sess.enc,
+            .wave_engine = null,
+            .stream = null,
+            .ep = EPOCH_NONE,
+        };
+    }
+    const st = &lease.rt.streams[0];
+    const enc = try st.activeEncoderExternal(sess.direct_token);
+    return .{
+        .lease = lease,
+        .ctx = &lease.rt.ctx,
+        .enc = enc,
+        .wave_engine = &st.wave_engine,
+        .stream = st,
+        .ep = st.currentOpenEpochFast(),
+    };
+}
 
 threadlocal var tls_session: ?*ActiveSession = null;
 
@@ -3007,6 +3056,8 @@ fn allocFreshPooledBox(rt: *Runtime, dims: []const i32, dt: ext.DType, gpu_only:
 
 fn allocBoxWithPolicy(dims: []const i32, dt: ext.DType, gpu_only: bool) ext.Error!*ArrayBox {
     if (tls_session) |sess| {
+        const rs = try resolveSessionRuntime(sess);
+        defer rs.release();
         if (sess.arena) |ar| {
             const box = std.heap.c_allocator.create(ArrayBox) catch return ext.Error.OutOfMemory;
             errdefer std.heap.c_allocator.destroy(box);
@@ -3018,7 +3069,7 @@ fn allocBoxWithPolicy(dims: []const i32, dt: ext.DType, gpu_only: bool) ext.Erro
                 }) catch return ext.Error.OutOfMemory;
             }
             box.* = .{
-                .hold = ext.Hold.init(ArrayBox.dropHold, sess.ctx.holdContext()),
+                .hold = ext.Hold.init(ArrayBox.dropHold, rs.ctx.holdContext()),
                 .has_hold = true,
                 ._tensor_raw = t,
                 .storage = .arena_ref,
@@ -3285,6 +3336,8 @@ fn encodeOpImpl(
     };
 
     if (tls_session) |sess| {
+        const rs = try resolveSessionRuntime(sess);
+        defer rs.release();
         if (comptime has_alloc) {
             for (alloc_specs, 0..) |spec, i| {
                 alloc_out[i] = try allocBoxWithPolicy(spec.dims, spec.dt, true);
@@ -3295,21 +3348,20 @@ fn encodeOpImpl(
         if (sess.record_only) {
             recordCapturedExternalBoxes(sess, inputs, .read_only, false);
             recordCapturedExternalBoxes(sess, eff_outputs, .read_only, true);
-        } else if (sess.wave_engine) |we| {
-            wavePrepareOp(we, sess.enc, inputs, eff_outputs, .read_only);
+        } else if (rs.wave_engine) |we| {
+            wavePrepareOp(we, rs.enc, inputs, eff_outputs, .read_only);
         }
-        const sess_ep = sess.currentEpoch();
-        if (sess_ep != EPOCH_NONE) {
-            for (inputs) |ib| ib.markUsed(sess_ep);
-            for (eff_outputs) |ob| ob.markWritten(sess_ep);
+        if (rs.ep != EPOCH_NONE) {
+            for (inputs) |ib| ib.markUsed(rs.ep);
+            for (eff_outputs) |ob| ob.markWritten(rs.ep);
         }
         if (comptime has_alloc) {
-            try @call(.auto, body, .{ sess.ctx, sess.enc, eff_outputs } ++ args);
+            try @call(.auto, body, .{ rs.ctx, rs.enc, eff_outputs } ++ args);
         } else {
-            try @call(.auto, body, .{ sess.ctx, sess.enc } ++ args);
+            try @call(.auto, body, .{ rs.ctx, rs.enc } ++ args);
         }
         if (!sess.record_only) {
-            if (sess.direct_stream) |dst| {
+            if (rs.stream) |dst| {
                 try dst.maybeEarlyKickExternal(sess.direct_token);
             }
         }
@@ -3497,6 +3549,8 @@ fn encodeCustomOp(
     const input_access: InputWriteAccess = .{ .custom_reflected = reflected_write_inputs };
 
     if (tls_session) |sess| {
+        const rs = try resolveSessionRuntime(sess);
+        defer rs.release();
         for (out_specs, 0..) |spec, i| {
             alloc_out[i] = try allocBoxWithPolicy(spec.dims, spec.dt, true);
             n_alloc = i + 1;
@@ -3520,41 +3574,40 @@ fn encodeCustomOp(
         } else if (comptime ext.custom_kernel.VERIFY_READONLY_INPUTS) {
             for (inputs) |ib| ib.rootBox().ensureGpuResident();
             for (eff_outputs) |ob| ob.rootBox().ensureGpuResident();
-            ext.device.Stream.flushResidencyForVerify(sess.ctx.queue.vt, sess.ctx.queue.raw);
-            const vctx = try sess.enc.verifyFlushQueueForCustom();
+            ext.device.Stream.flushResidencyForVerify(rs.ctx.queue.vt, rs.ctx.queue.raw);
+            const vctx = try rs.enc.verifyFlushQueueForCustom();
             var reopened = false;
-            errdefer if (!reopened) sess.enc.verifyReopenAfterCustom(vctx.queue_raw) catch {};
+            errdefer if (!reopened) rs.enc.verifyReopenAfterCustom(vctx.queue_raw) catch {};
             var vbinds: [ext.types.MAX_METAL_BUFFERS]ext.custom_kernel.VerifyBinding = undefined;
             const n_vb = buildVerifyBindingsForCustomOp(inputs, eff_outputs, reflected_write_inputs, input_names, &vbinds);
             var before_hashes: [ext.types.MAX_METAL_BUFFERS]u64 = undefined;
             try ext.custom_kernel.snapshotReadOnlyHashes(vctx.queue_raw, vbinds[0..n_vb], &before_hashes);
-            var iso_cb = try ext.encoder.CommandBuffer.beginIsolatedForVerify(sess.ctx.queue.vt, vctx.queue_raw, vctx.hold_ctx);
+            var iso_cb = try ext.encoder.CommandBuffer.beginIsolatedForVerify(rs.ctx.queue.vt, vctx.queue_raw, vctx.hold_ctx);
             defer iso_cb.release();
             var iso_enc = try iso_cb.beginCompute();
-            try @call(.auto, body, .{ sess.ctx, &iso_enc, eff_outputs } ++ args);
+            try @call(.auto, body, .{ rs.ctx, &iso_enc, eff_outputs } ++ args);
             iso_enc.end();
             _ = try iso_cb.commitAndWait();
             try ext.custom_kernel.checkReadOnlyHashes(vctx.queue_raw, kernel_name, vbinds[0..n_vb], &before_hashes);
-            try sess.enc.verifyReopenAfterCustom(vctx.queue_raw);
+            try rs.enc.verifyReopenAfterCustom(vctx.queue_raw);
             reopened = true;
             return;
-        } else if (sess.wave_engine) |we| {
-            wavePrepareOp(we, sess.enc, inputs, eff_outputs, input_access);
+        } else if (rs.wave_engine) |we| {
+            wavePrepareOp(we, rs.enc, inputs, eff_outputs, input_access);
         }
-        const sess_ep = sess.currentEpoch();
-        if (sess_ep != EPOCH_NONE) {
+        if (rs.ep != EPOCH_NONE) {
             for (inputs, 0..) |ib, idx| {
                 if (input_access.isWritten(idx)) {
-                    ib.markWritten(sess_ep);
+                    ib.markWritten(rs.ep);
                 } else {
-                    ib.markUsed(sess_ep);
+                    ib.markUsed(rs.ep);
                 }
             }
-            for (eff_outputs) |ob| ob.markWritten(sess_ep);
+            for (eff_outputs) |ob| ob.markWritten(rs.ep);
         }
-        try @call(.auto, body, .{ sess.ctx, sess.enc, eff_outputs } ++ args);
+        try @call(.auto, body, .{ rs.ctx, rs.enc, eff_outputs } ++ args);
         if (!sess.record_only) {
-            if (sess.direct_stream) |dst| {
+            if (rs.stream) |dst| {
                 try dst.maybeEarlyKickExternal(sess.direct_token);
             }
         }
@@ -3649,8 +3702,11 @@ pub const DEFAULT_GRAPH_CONST_ARENA_BYTES: usize = 256 * 1024;
 /// external opens on stream 0 wait until the holder commits or aborts. A session holder must not
 /// wait for another thread's `mlx_*` call while holding the session.
 pub const NativeDirectSession = struct {
-    stream: ?*ActiveStream = null,
+    rt_id: u64 = 0,
     token: u64 = 0,
+    /// Heap-owned `ActiveSession` frame pushed onto `tls_session` (never lives inside `Runtime`,
+    /// so `shutdown()` / `initBackend()` while open can never leave `tls_session` dangling, `#777` D2).
+    session: ?*ActiveSession = null,
     last_dispatches: u32 = 0,
     last_barriers: u32 = 0,
 
@@ -3667,85 +3723,123 @@ pub const NativeDirectSession = struct {
     /// Acquire stream 0's exclusive external open slot with explicit concurrent/serial encoder
     /// selection (`enable_concurrent = false` runs serial encoder for 0-ULP reference parity).
     pub fn beginWithOptions(self: *NativeDirectSession, arena: ?*ext.Arena, enable_concurrent: bool) ext.Error!void {
-        if (self.token != 0) return ext.Error.UnsupportedOperation;
+        if (self.token != 0 or self.session != null) return ext.Error.UnsupportedOperation;
         const lease = try RuntimeOwner.acquireOrInit();
         defer lease.release();
         const rt = lease.rt;
         const st = &rt.streams[0];
         const token = try st.openExternal(.session, enable_concurrent, null);
+        errdefer st.abortExternal(token) catch {};
 
-        // Populate `st.external_session` via the owner and push onto TLS stack.
-        const ext_sess = blk: {
-            _ = std.c.pthread_mutex_lock(&st.mu);
-            defer _ = std.c.pthread_mutex_unlock(&st.mu);
-            break :blk st.bindExternalSessionLocked(&rt.ctx, arena, token);
+        const sess = std.heap.c_allocator.create(ActiveSession) catch return ext.Error.OutOfMemory;
+        sess.* = .{
+            .ctx = &rt.ctx,
+            .arena = arena,
+            .enc = undefined, // Always resolved dynamically via `resolveSessionRuntime` while `owner_rt_id != 0`.
+            .record_only = false,
+            .non_recordable = false,
+            .wave_engine = null,
+            .owner_rt_id = rt.ctx.id,
+            .direct_token = token,
         };
-        pushSession(ext_sess);
-        self.stream = st;
+        pushSession(sess);
+        self.rt_id = rt.ctx.id;
         self.token = token;
+        self.session = sess;
         self.last_dispatches = 0;
         self.last_barriers = 0;
     }
 
     pub fn dispatchCount(self: *const NativeDirectSession) u32 {
-        if (self.token == 0) return self.last_dispatches;
-        const st = self.stream orelse return self.last_dispatches;
-        return st.externalDispatchCount(self.token, self.last_dispatches);
+        if (self.token == 0 or self.rt_id == 0) return self.last_dispatches;
+        const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return self.last_dispatches;
+        defer lease.release();
+        if (lease.rt.ctx.id != self.rt_id) return self.last_dispatches;
+        return lease.rt.streams[0].externalDispatchCount(self.token, self.last_dispatches);
     }
 
     pub fn barrierCount(self: *const NativeDirectSession) u32 {
-        if (self.token == 0) return self.last_barriers;
-        const st = self.stream orelse return self.last_barriers;
-        return st.externalBarrierCount(self.token, self.last_barriers);
+        if (self.token == 0 or self.rt_id == 0) return self.last_barriers;
+        const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return self.last_barriers;
+        defer lease.release();
+        if (lease.rt.ctx.id != self.rt_id) return self.last_barriers;
+        return lease.rt.streams[0].externalBarrierCount(self.token, self.last_barriers);
     }
 
     pub fn isConcurrent(self: *const NativeDirectSession) bool {
-        if (self.token == 0) return false;
-        const st = self.stream orelse return false;
-        return st.externalIsConcurrent(self.token);
+        if (self.token == 0 or self.rt_id == 0) return false;
+        const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return false;
+        defer lease.release();
+        if (lease.rt.ctx.id != self.rt_id) return false;
+        return lease.rt.streams[0].externalIsConcurrent(self.token);
     }
 
     /// End encoding, signal the timeline event, commit residency, submit asynchronously into
     /// `ActiveStream`'s inflight ring (ZERO host wait), and return the submitted epoch.
-    /// Refuses if a nested capture sits on top of the session stack (S09) or token mismatches.
+    /// Refuses if a nested capture sits on top of the session stack (S09) or Runtime changed.
     pub fn commitAsync(self: *NativeDirectSession) ext.Error!u64 {
-        const st = self.stream orelse return ext.Error.CommandBufferCommitFailed;
-        if (self.token == 0) return ext.Error.CommandBufferCommitFailed;
+        const sess = self.session orelse return ext.Error.CommandBufferCommitFailed;
+        if (self.token == 0 or self.rt_id == 0) return ext.Error.CommandBufferCommitFailed;
         // S09: refuse committing if another session (e.g. NativeGraph capture) is on top of stack.
-        try popSession(&st.external_session);
+        try popSession(sess);
         const tok = self.token;
-        self.last_dispatches = self.dispatchCount();
-        self.last_barriers = self.barrierCount();
-        self.token = 0;
-        self.stream = null;
+        const rid = self.rt_id;
+        defer {
+            std.heap.c_allocator.destroy(sess);
+            self.session = null;
+            self.token = 0;
+            self.rt_id = 0;
+        }
+        const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return ext.Error.UnsupportedOperation;
+        defer lease.release();
+        if (lease.rt.ctx.id != rid) return ext.Error.UnsupportedOperation;
+        const st = &lease.rt.streams[0];
+        self.last_dispatches = st.externalDispatchCount(tok, self.last_dispatches);
+        self.last_barriers = st.externalBarrierCount(tok, self.last_barriers);
         const res = try st.commitExternal(tok, false);
         return res.committed_epoch;
     }
 
     /// End encoding, signal the timeline event, commit residency, submit, and wait for completion.
     pub fn commitAndWait(self: *NativeDirectSession) ext.Error!ext.GpuTiming {
-        const st = self.stream orelse return ext.Error.CommandBufferCommitFailed;
-        if (self.token == 0) return ext.Error.CommandBufferCommitFailed;
-        try popSession(&st.external_session);
+        const sess = self.session orelse return ext.Error.CommandBufferCommitFailed;
+        if (self.token == 0 or self.rt_id == 0) return ext.Error.CommandBufferCommitFailed;
+        try popSession(sess);
         const tok = self.token;
-        self.last_dispatches = self.dispatchCount();
-        self.last_barriers = self.barrierCount();
-        self.token = 0;
-        self.stream = null;
+        const rid = self.rt_id;
+        defer {
+            std.heap.c_allocator.destroy(sess);
+            self.session = null;
+            self.token = 0;
+            self.rt_id = 0;
+        }
+        const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return ext.Error.UnsupportedOperation;
+        defer lease.release();
+        if (lease.rt.ctx.id != rid) return ext.Error.UnsupportedOperation;
+        const st = &lease.rt.streams[0];
+        self.last_dispatches = st.externalDispatchCount(tok, self.last_dispatches);
+        self.last_barriers = st.externalBarrierCount(tok, self.last_barriers);
         const res = try st.commitExternal(tok, true);
         return res.timing;
     }
 
-    /// Abort/cleanup if returning early before commit: unwinds the session stack, records `failed(e)`,
-    /// preserves R2-1 queue order with a signal-only buffer, and releases the open slot (S07).
+    /// Abort/cleanup if returning early before commit: always unwinds and frees the heap-owned
+    /// `ActiveSession`, then aborts the open slot if the owning `Runtime` is still alive (`#777` D2).
     pub fn deinit(self: *NativeDirectSession) void {
-        const st = self.stream orelse return;
+        if (self.session) |sess| {
+            self.session = null;
+            unwindSession(sess);
+            std.heap.c_allocator.destroy(sess);
+        }
         const tok = self.token;
-        if (tok == 0) return;
+        const rid = self.rt_id;
         self.token = 0;
-        self.stream = null;
-        unwindSession(&st.external_session);
-        st.abortExternal(tok) catch {};
+        self.rt_id = 0;
+        if (tok == 0 or rid == 0) return;
+        const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return;
+        defer lease.release();
+        if (lease.rt.ctx.id != rid) return;
+        lease.rt.streams[0].abortExternal(tok) catch {};
     }
 };
 
@@ -3785,6 +3879,7 @@ pub const NativeGraph = struct {
         rec_enc: ext.Encoder,
         allocs: std.ArrayListUnmanaged(ext.replay.ArenaAlloc) = .empty,
         in_tensors: std.ArrayListUnmanaged(ext.Tensor) = .empty,
+        bound_templates: std.ArrayListUnmanaged(*ArrayBox) = .empty,
         retained: std.ArrayListUnmanaged(*ArrayBox) = .empty,
         session: ActiveSession = undefined,
         prev_session: ?*ActiveSession = null,
@@ -3799,7 +3894,7 @@ pub const NativeGraph = struct {
     };
 
     allocator: std.mem.Allocator,
-    rt: ?*Runtime = null,
+    rt_id: u64 = 0,
     graph: ext.ReplayGraph,
     resources: ?*GraphResources = null,
     enable_concurrent: bool = true,
@@ -3892,7 +3987,7 @@ pub const NativeGraph = struct {
         const lease = try RuntimeOwner.acquireOrInit();
         defer lease.release();
         const rt = lease.rt;
-        self.rt = rt;
+        self.rt_id = rt.ctx.id;
         self.graph.clear();
         self.in_count = 0;
         self.direct_out_count = 0;
@@ -3929,6 +4024,7 @@ pub const NativeGraph = struct {
             .enc = &cs.rec_enc,
             .record_only = true,
             .non_recordable = false,
+            .owner_rt_id = rt.ctx.id,
             .capture_allocs = &cs.allocs,
             .capture_retained = &cs.retained,
             .capture_in_specs = &self.in_specs,
@@ -3948,6 +4044,16 @@ pub const NativeGraph = struct {
         const st = try src.gpuTensor();
         const pid: u16 = std.math.cast(u16, self.in_count) orelse return ext.Error.BufferSlotOverflow;
 
+        // Retain `src` until `finalizeCapture`/`abortCapture` so dropping `template` early cannot
+        // dangle `cs.in_tensors` (`#777` D2).
+        src.retain();
+        cs.bound_templates.append(self.allocator, src) catch {
+            src.release();
+            return ext.Error.OutOfMemory;
+        };
+        errdefer {
+            if (cs.bound_templates.pop()) |bt| bt.release();
+        }
         cs.in_tensors.append(self.allocator, st) catch return ext.Error.OutOfMemory;
         self.in_specs.append(self.allocator, .{
             .dtype = st.dtype,
@@ -3981,6 +4087,8 @@ pub const NativeGraph = struct {
         const cs = self.cap_state orelse return;
         self.cap_state = null;
         unwindSession(&cs.session);
+        for (cs.bound_templates.items) |bt| bt.release();
+        cs.bound_templates.deinit(self.allocator);
         for (cs.retained.items) |rb| rb.release();
         cs.retained.deinit(std.heap.c_allocator);
         cs.in_tensors.deinit(self.allocator);
@@ -4013,6 +4121,8 @@ pub const NativeGraph = struct {
         try popSession(&cs.session);
         self.cap_state = null;
         defer {
+            for (cs.bound_templates.items) |bt| bt.release();
+            cs.bound_templates.deinit(self.allocator);
             for (cs.retained.items) |rb| rb.release();
             cs.retained.deinit(std.heap.c_allocator);
             cs.in_tensors.deinit(self.allocator);
@@ -4045,7 +4155,10 @@ pub const NativeGraph = struct {
             return ext.Error.UnsupportedOperation;
         }
 
-        const rt = self.rt orelse return ext.Error.UnsupportedOperation;
+        const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return ext.Error.UnsupportedOperation;
+        defer lease.release();
+        if (self.rt_id == 0 or lease.rt.ctx.id != self.rt_id) return ext.Error.UnsupportedOperation;
+        const rt = lease.rt;
         const cap_raw = cs.cap_arena.buf.raw;
 
         self.out_specs.ensureTotalCapacity(self.allocator, outputs.len) catch return ext.Error.OutOfMemory;
@@ -4276,6 +4389,7 @@ pub const NativeGraph = struct {
     fn resolvePatchTensors(
         self: *const NativeGraph,
         dynamic_inputs: []const mlx_array,
+        strict_cow_env: bool,
         stack_buf: *[128]ext.Tensor,
         heap_buf: *?[]ext.Tensor,
         stack_boxes: *[128]*ArrayBox,
@@ -4313,7 +4427,6 @@ pub const NativeGraph = struct {
                 }
                 if (spec.explicit_custom_write) {
                     const one_box = [_]*ArrayBox{b};
-                    const strict_cow_env = if (self.rt) |rt| rt.ctx.dev.env.strict_cow else false;
                     try validateCustomWriteInputs(&one_box, 0b0001, false, strict_cow_env);
                 }
             }
@@ -4334,13 +4447,16 @@ pub const NativeGraph = struct {
         dynamic_inputs: []const mlx_array,
         out_arrays: []mlx_array,
     ) ext.Error!u64 {
-        if (!self.finalized) return ext.Error.UnsupportedOperation;
+        if (!self.finalized or self.rt_id == 0) return ext.Error.UnsupportedOperation;
+        const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return ext.Error.UnsupportedOperation;
+        defer lease.release();
+        if (lease.rt.ctx.id != self.rt_id) return ext.Error.UnsupportedOperation;
+        const rt = lease.rt;
         if (tls_session) |sess| {
-            if (sess.record_only or sess.direct_stream == null) return ext.Error.UnsupportedOperation;
+            if (sess.record_only or sess.owner_rt_id != self.rt_id or sess.direct_token == 0) return ext.Error.UnsupportedOperation;
         }
         const n_outs = self.out_specs.items.len;
         if (out_arrays.len != n_outs) return ext.Error.InvalidShape;
-        const rt = self.rt orelse return ext.Error.UnsupportedOperation;
 
         var stack_pts: [128]ext.Tensor = undefined;
         var heap_pts: ?[]ext.Tensor = null;
@@ -4348,7 +4464,7 @@ pub const NativeGraph = struct {
         var stack_boxes: [128]*ArrayBox = undefined;
         var heap_boxes: ?[]*ArrayBox = null;
         defer if (heap_boxes) |hb| self.allocator.free(hb);
-        const resolved = try self.resolvePatchTensors(dynamic_inputs, &stack_pts, &heap_pts, &stack_boxes, &heap_boxes);
+        const resolved = try self.resolvePatchTensors(dynamic_inputs, rt.ctx.dev.env.strict_cow, &stack_pts, &heap_pts, &stack_boxes, &heap_boxes);
         const pts = resolved.pts;
         const in_boxes = resolved.in_boxes;
         const early_mode: ext.ReplayGraph.BarrierMode = if (self.enable_concurrent) .scheduled else .every_cmd;
@@ -4544,17 +4660,19 @@ pub const NativeGraph = struct {
         return ep;
     }
 
-    /// Replays into the open stream and immediately commits the CB asynchronously (for explicit
-    /// early-kick callers such as `HYBRID_KICK=1` Segment 0).
+    /// Replays into the open stream and immediately commits the CB asynchronously under ONE
+    /// scoped `RuntimeLease` (for explicit early-kick callers such as `HYBRID_KICK=1` Segment 0).
     pub fn replayIntoOpenStreamAndFlush(
         self: *NativeGraph,
         dynamic_inputs: []const mlx_array,
         out_arrays: []mlx_array,
     ) ext.Error!u64 {
+        if (!self.finalized or self.rt_id == 0) return ext.Error.UnsupportedOperation;
+        const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return ext.Error.UnsupportedOperation;
+        defer lease.release();
+        if (lease.rt.ctx.id != self.rt_id) return ext.Error.UnsupportedOperation;
         const ep = try self.replayIntoOpenStream(dynamic_inputs, out_arrays);
-        if (self.rt) |rt| {
-            try rt.streams[0].flushAsyncIfEpoch(ep);
-        }
+        try lease.rt.streams[0].flushAsyncIfEpoch(ep);
         return ep;
     }
 
@@ -4564,13 +4682,16 @@ pub const NativeGraph = struct {
         out_arrays: []mlx_array,
         comptime wait: bool,
     ) ext.Error!(if (wait) ext.GpuTiming else u64) {
-        if (!self.finalized) return ext.Error.UnsupportedOperation;
+        if (!self.finalized or self.rt_id == 0) return ext.Error.UnsupportedOperation;
         if (tls_session) |sess| {
             if (sess.record_only) return ext.Error.UnsupportedOperation;
         }
         const n_outs = self.out_specs.items.len;
         if (out_arrays.len != n_outs) return ext.Error.InvalidShape;
-        const rt = self.rt orelse return ext.Error.UnsupportedOperation;
+        const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return ext.Error.UnsupportedOperation;
+        defer lease.release();
+        if (lease.rt.ctx.id != self.rt_id) return ext.Error.UnsupportedOperation;
+        const rt = lease.rt;
 
         var stack_pts: [128]ext.Tensor = undefined;
         var heap_pts: ?[]ext.Tensor = null;
@@ -4578,7 +4699,7 @@ pub const NativeGraph = struct {
         var stack_boxes: [128]*ArrayBox = undefined;
         var heap_boxes: ?[]*ArrayBox = null;
         defer if (heap_boxes) |hb| self.allocator.free(hb);
-        const resolved = try self.resolvePatchTensors(dynamic_inputs, &stack_pts, &heap_pts, &stack_boxes, &heap_boxes);
+        const resolved = try self.resolvePatchTensors(dynamic_inputs, rt.ctx.dev.env.strict_cow, &stack_pts, &heap_pts, &stack_boxes, &heap_boxes);
         const pts = resolved.pts;
         const in_boxes = resolved.in_boxes;
         const early_mode: ext.ReplayGraph.BarrierMode = if (self.enable_concurrent) .scheduled else .none;
@@ -5512,6 +5633,8 @@ pub fn mlx_array_new_data(
     // During record-only NativeGraph capture, store host constants in the graph's persistent `const_arena`
     // so freeing a temporary array during capture never recycles memory referenced by the replay graph.
     if (tls_session) |sess| {
+        const rs = resolveSessionRuntime(sess) catch return .{ .ctx = null };
+        defer rs.release();
         if (sess.record_only) {
             if (sess.const_arena) |ca| {
                 if (ca.allocTensor(dims[0..nd], dt)) |ct| {
@@ -5522,7 +5645,7 @@ pub fn mlx_array_new_data(
                     }
                     const box = std.heap.c_allocator.create(ArrayBox) catch return .{ .ctx = null };
                     box.* = .{
-                        .hold = ext.Hold.init(ArrayBox.dropHold, sess.ctx.holdContext()),
+                        .hold = ext.Hold.init(ArrayBox.dropHold, rs.ctx.holdContext()),
                         .has_hold = true,
                         ._tensor_raw = ct,
                         .storage = .arena_ref,
@@ -14056,7 +14179,13 @@ pub fn mlx_random_categorical(res: *mlx_array, logits: mlx_array, axis: c_int, k
 
 // ── Custom Metal Kernel Drop-In ABI (`mlx_fast_metal_kernel*`) ───────────────
 
+const KernelPsoKey = struct {
+    ctx_id: u64,
+    spec_key: u64,
+};
+
 const KernelPsoEntry = struct {
+    ctx_id: u64,
     key: u64,
     pipe: ext.device.Pipeline,
 };
@@ -14073,7 +14202,7 @@ const KernelBox = struct {
     applied: bool = false,
     shape_infos: [ext.types.MAX_METAL_BUFFERS]ext.custom_kernel.ShapeInfo = @splat(.{}),
     pso_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
-    pso_cache: std.AutoHashMapUnmanaged(u64, *const KernelPsoEntry) = .empty,
+    pso_cache: std.AutoHashMapUnmanaged(KernelPsoKey, *const KernelPsoEntry) = .empty,
     fast_pso: std.atomic.Value(?*const KernelPsoEntry) = .init(null),
 };
 
@@ -14472,17 +14601,23 @@ pub fn mlx_fast_metal_kernel_apply(
 
     // Fetch/compile the pipeline BEFORE `encodeCustomOp` so epoch marks, wave barriers, capture
     // flags, and verify-mode hashing read the compiled pipeline's Metal reflection (`written_slots`).
+    // Keyed by `(pso_ctx.id, spec_key)` (`#777` D2) so `shutdown()` / `initBackend()` or distinct
+    // `ActiveSession` contexts never dereference a destroyed `PipelineCache`'s pipeline handle.
     const pso_ctx: *root.Context = if (tls_session) |sess| sess.ctx else &rt_ck.ctx;
+    const pso_ctx_id = pso_ctx.id;
     const pso: ext.device.Pipeline = blk_pso: {
-        if (kb.fast_pso.load(.acquire)) |fe| {
-            if (fe.key == spec_key) break :blk_pso fe.pipe;
-        }
-        _ = std.c.pthread_mutex_lock(&kb.pso_mu);
-        const cached_opt = kb.pso_cache.get(spec_key);
-        _ = std.c.pthread_mutex_unlock(&kb.pso_mu);
-        if (cached_opt) |ep| {
-            kb.fast_pso.store(ep, .release);
-            break :blk_pso ep.pipe;
+        if (pso_ctx_id != 0) {
+            if (kb.fast_pso.load(.acquire)) |fe| {
+                if (fe.ctx_id == pso_ctx_id and fe.key == spec_key) break :blk_pso fe.pipe;
+            }
+            const cache_key: KernelPsoKey = .{ .ctx_id = pso_ctx_id, .spec_key = spec_key };
+            _ = std.c.pthread_mutex_lock(&kb.pso_mu);
+            const cached_opt = kb.pso_cache.get(cache_key);
+            _ = std.c.pthread_mutex_unlock(&kb.pso_mu);
+            if (cached_opt) |ep| {
+                kb.fast_pso.store(ep, .release);
+                break :blk_pso ep.pipe;
+            }
         }
         var gen = ext.custom_kernel.generateSource(
             std.heap.c_allocator,
@@ -14499,15 +14634,17 @@ pub fn mlx_fast_metal_kernel_apply(
             recordError(@errorName(e));
             return -1;
         };
+        if (pso_ctx_id == 0) break :blk_pso compiled;
+        const cache_key: KernelPsoKey = .{ .ctx_id = pso_ctx_id, .spec_key = spec_key };
         _ = std.c.pthread_mutex_lock(&kb.pso_mu);
         defer _ = std.c.pthread_mutex_unlock(&kb.pso_mu);
-        if (kb.pso_cache.get(spec_key)) |existing| {
+        if (kb.pso_cache.get(cache_key)) |existing| {
             kb.fast_pso.store(existing, .release);
             break :blk_pso existing.pipe;
         }
         const entry = std.heap.c_allocator.create(KernelPsoEntry) catch break :blk_pso compiled;
-        entry.* = .{ .key = spec_key, .pipe = compiled };
-        kb.pso_cache.put(std.heap.c_allocator, spec_key, entry) catch {
+        entry.* = .{ .ctx_id = pso_ctx_id, .key = spec_key, .pipe = compiled };
+        kb.pso_cache.put(std.heap.c_allocator, cache_key, entry) catch {
             std.heap.c_allocator.destroy(entry);
             break :blk_pso compiled;
         };
@@ -15564,8 +15701,11 @@ pub const slice_a_test = struct {
     }
 
     pub fn sessionEpoch(ds: *const NativeDirectSession) u64 {
-        const st = ds.stream orelse return EPOCH_NONE;
-        return st.currentOpenEpochFast();
+        if (ds.token == 0 or ds.rt_id == 0) return EPOCH_NONE;
+        const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return EPOCH_NONE;
+        defer lease.release();
+        if (lease.rt.ctx.id != ds.rt_id) return EPOCH_NONE;
+        return lease.rt.streams[0].currentOpenEpochFast();
     }
 };
 

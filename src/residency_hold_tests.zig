@@ -5998,3 +5998,121 @@ test "runtime lifetime #777 (D1/T1): RuntimeOwner concurrent readers vs shutdown
         std.debug.print("[#777 D6 bench] RuntimeLease root={d:.2} ns/op, nested={d:.2} ns/op ({d} iters)\n", .{ root_ns, nested_ns, N });
     }
 }
+
+test "runtime lifetime #777 (D2/T3+T4): NativeDirectSession & NativeGraph survive shutdown with open_cv wake and zero UAF" {
+    FakeBackend.reset();
+    qs.mlx.shutdown();
+    defer qs.mlx.shutdown();
+
+    const makeHeadlessCtx = struct {
+        fn build() !qs.Context {
+            var dev_vt = FakeBackend.vt_with_handler;
+            const DevMock = struct {
+                fn devInit(_: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*anyopaque {
+                    out_info.* = .{
+                        .max_buffer_bytes = 64 * 1024 * 1024,
+                        .recommended_working_set_bytes = 64 * 1024 * 1024,
+                        .has_unified_memory = true,
+                    };
+                    return @ptrFromInt(0x3000);
+                }
+                fn devRelease(_: *anyopaque) void {}
+                fn streamCreate(_: *anyopaque) Error!*anyopaque {
+                    return @ptrFromInt(0x3100);
+                }
+                fn streamRelease(_: *anyopaque) void {}
+            };
+            dev_vt.deviceInitDefault = DevMock.devInit;
+            dev_vt.deviceRelease = DevMock.devRelease;
+            dev_vt.streamCreate = DevMock.streamCreate;
+            dev_vt.streamRelease = DevMock.streamRelease;
+            const S = struct {
+                var vt: hal.VTable = undefined;
+                var inited: bool = false;
+            };
+            if (!S.inited) {
+                S.vt = dev_vt;
+                S.inited = true;
+            }
+            const facts = try sharedFakeFacts();
+            return qs.Context.initForTest(std.heap.c_allocator, &S.vt, facts);
+        }
+    }.build;
+
+    // 1. T4a: Same-thread NativeDirectSession open across shutdown -> commitAsync fails closed
+    //    with UnsupportedOperation, tls_session is unwound, and deinit() is safe with zero UAF.
+    {
+        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx());
+        var ds = qs.mlx.NativeDirectSession.init();
+        defer ds.deinit();
+        try ds.begin(null);
+        try std.testing.expect(qs.mlx.currentSession() != null);
+
+        qs.mlx.shutdown();
+
+        // While stale session is still on TLS, queries return safe defaults and ops fail closed.
+        try std.testing.expect(!ds.isConcurrent());
+        const vals = [_]f32{ 1.0, 2.0 };
+        const shape = [_]c_int{2};
+        const stale_arr = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+        try std.testing.expect(stale_arr.ctx == null);
+        try std.testing.expectError(Error.UnsupportedOperation, ds.commitAsync());
+        try std.testing.expect(qs.mlx.currentSession() == null);
+    }
+
+    // 2. T4b: Cross-thread open_cv wake during shutdown (B3 deadlock proof):
+    //    Main opens NativeDirectSession; Thread B blocks in NativeDirectSession.begin() on open_cv;
+    //    Main calls shutdown() -> Thread B wakes with UnsupportedOperation, shutdown completes cleanly!
+    {
+        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx());
+        var ds = qs.mlx.NativeDirectSession.init();
+        defer ds.deinit();
+        try ds.begin(null);
+
+        const Waiter = struct {
+            entered: std.atomic.Value(bool) = .init(false),
+            err_got: ?Error = null,
+            fn run(self: *@This()) void {
+                self.entered.store(true, .release);
+                var ds2 = qs.mlx.NativeDirectSession.init();
+                defer ds2.deinit();
+                ds2.begin(null) catch |e| {
+                    self.err_got = e;
+                    return;
+                };
+                _ = ds2.commitAsync() catch {};
+            }
+        };
+        var w: Waiter = .{};
+        var th = try std.Thread.spawn(.{}, Waiter.run, .{&w});
+        while (!w.entered.load(.acquire)) std.Thread.yield() catch {};
+        // Give Thread B a brief moment to enter `openExternalLocked` -> `open_cv`.
+        var k: usize = 0;
+        while (k < 200) : (k += 1) std.Thread.yield() catch {};
+
+        qs.mlx.shutdown();
+        th.join();
+        // Either Thread B observed `shutting_down` inside `open_cv` (UnsupportedOperation) or
+        // raced `acquireOrInit` after teardown. Under no circumstance may it deadlock.
+        if (w.err_got) |e| {
+            try std.testing.expect(e == Error.UnsupportedOperation or e == Error.BackendUnavailable or e == Error.NoMetalDevice);
+        }
+        ds.deinit();
+        try std.testing.expect(qs.mlx.currentSession() == null);
+    }
+
+    // 3. T3: NativeGraph open capture across shutdown -> finalizeCapture pops tls_session,
+    //    cleans up CaptureState with zero leak, and returns UnsupportedOperation cleanly.
+    {
+        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx());
+        var ng = qs.mlx.NativeGraph.init(std.testing.allocator);
+        defer ng.deinit();
+        try ng.beginCapture(64 * 1024, 16 * 1024);
+        try std.testing.expect(qs.mlx.currentSession() != null);
+
+        qs.mlx.shutdown();
+
+        try std.testing.expectError(Error.UnsupportedOperation, ng.finalizeCapture(&.{}));
+        try std.testing.expect(qs.mlx.currentSession() == null);
+    }
+}
