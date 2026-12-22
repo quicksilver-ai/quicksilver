@@ -3209,12 +3209,13 @@ test "op_contract ops route-to-kernel table: every route binds and dispatches on
         try expectDispatchedInRoute(@TypeOf(qs.ops.copy_strided_contract), &qs.ops.copy_strided_contract, .generic_nd, CountingMock.dispatchedPipelines());
     }
 
-    // 7. rope & ropeDynamic (all 3 routes), reduceAxis (all 4 routes), softmaxAxisPrecise (all 3 routes)
+    // 7. rope & ropeDynamic (all 4 routes) + unconditional stock-MLX ropeMlx / ropeDynamicMlx, reduceAxis (all 4 routes), softmaxAxisPrecise (all 3 routes)
     {
         const rope_cases = [_]struct { ord: qs.types.MathOrder, dt: DType, r: qs.ops.RopeRoute }{
             .{ .ord = .fast_lossless, .dt = .bfloat16, .r = .metal_fast_bf16 },
             .{ .ord = .mlx, .dt = .bfloat16, .r = .metal_mlx_bf16 },
             .{ .ord = .fast_lossless, .dt = .float32, .r = .metal_f32 },
+            .{ .ord = .mlx, .dt = .float32, .r = .metal_mlx_f32 },
         };
         const off = makeBufTensor(0x30000, 0, &.{1}, .int32);
         for (rope_cases) |rc| {
@@ -3225,6 +3226,22 @@ test "op_contract ops route-to-kernel table: every route binds and dispatches on
 
             CountingMock.resetCounts();
             try qs.ops.ropeDynamic(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 1, 2, 2, 8 }, rc.dt), off, makeBufTensor(0x20000, 0, &.{ 1, 2, 2, 8 }, rc.dt), 8, false, 10000.0, 1.0);
+            try expectDispatchedInRoute(@TypeOf(qs.ops.rope_dynamic_contract), &qs.ops.rope_dynamic_contract, rc.r, CountingMock.dispatchedPipelines());
+        }
+
+        // `ropeMlx` / `ropeDynamicMlx` always select stock-MLX kernels even under `.fast_lossless`.
+        qs.types.setMathOrder(.fast_lossless);
+        const rope_mlx_cases = [_]struct { dt: DType, r: qs.ops.RopeRoute }{
+            .{ .dt = .bfloat16, .r = .metal_mlx_bf16 },
+            .{ .dt = .float32, .r = .metal_mlx_f32 },
+        };
+        for (rope_mlx_cases) |rc| {
+            CountingMock.resetCounts();
+            try qs.ops.ropeMlx(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 1, 2, 2, 8 }, rc.dt), makeBufTensor(0x20000, 0, &.{ 1, 2, 2, 8 }, rc.dt), 8, false, 10000.0, 1.0, 0);
+            try expectDispatchedInRoute(@TypeOf(qs.ops.rope_contract), &qs.ops.rope_contract, rc.r, CountingMock.dispatchedPipelines());
+
+            CountingMock.resetCounts();
+            try qs.ops.ropeDynamicMlx(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 1, 2, 2, 8 }, rc.dt), off, makeBufTensor(0x20000, 0, &.{ 1, 2, 2, 8 }, rc.dt), 8, false, 10000.0, 1.0);
             try expectDispatchedInRoute(@TypeOf(qs.ops.rope_dynamic_contract), &qs.ops.rope_dynamic_contract, rc.r, CountingMock.dispatchedPipelines());
         }
 

@@ -5,6 +5,7 @@
 // Compiled under `KernelBundle.math_mode = .mlx_safe` (AOT manifest `mlx_safe`), which supplies
 // `MTLMathModeSafe` + `-DQS_REQUIRE_PRECISE=1 -DQS_FP_CONTRACT_ON=1` without source defines.
 #include "qs_kernel.h"
+#include "qs_rope_math.h"
 
 // ---------------------------------------------------------------------------
 // ABI Parameter Structs (mirrored by `packages/groups/llm/root.zig` with zero defaults)
@@ -86,8 +87,10 @@ struct QsRopePositionsParams {
     qs_u64 o_sh;
     qs_u64 o_ss;
     qs_u64 pos_sb;
+    float inv_freq_scale_lo;
+    qs_u32 _pad;
 };
-QS_STATIC_ASSERT(sizeof(QsRopePositionsParams) == 88, "QsRopePositionsParams size mismatch");
+QS_STATIC_ASSERT(sizeof(QsRopePositionsParams) == 96, "QsRopePositionsParams size mismatch");
 QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, B) == 0, "QsRopePositionsParams.B offset");
 QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, H) == 4, "QsRopePositionsParams.H offset");
 QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, S) == 8, "QsRopePositionsParams.S offset");
@@ -103,6 +106,8 @@ QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, o_sb) == 56, "QsRopePosition
 QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, o_sh) == 64, "QsRopePositionsParams.o_sh offset");
 QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, o_ss) == 72, "QsRopePositionsParams.o_ss offset");
 QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, pos_sb) == 80, "QsRopePositionsParams.pos_sb offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, inv_freq_scale_lo) == 88, "QsRopePositionsParams.inv_freq_scale_lo offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopePositionsParams, _pad) == 92, "QsRopePositionsParams._pad offset");
 
 struct QsPagedAttnParams {
     qs_u32 B;
@@ -534,16 +539,14 @@ QS_KERNEL qs_llm_rope_positions_bf16(
     QS_GLOBAL_PTR(qs_native_bf16) dst = out + ((qs_u64)b * p.o_sb + (qs_u64)h * p.o_sh + (qs_u64)s * p.o_ss);
 
     if (d_idx < half_d) {
-        const float pos = (float)positions[(qs_u64)b * p.pos_sb + (qs_u64)s] * p.scale;
-        const float th = pos * qs_exp2_f32((float)d_idx * p.inv_freq_scale);
-        const float c = qs_cos_f32(th);
-        const float sn = qs_sin_f32(th);
+        const qs_i32 pos_i = positions[(qs_u64)b * p.pos_sb + (qs_u64)s];
         const qs_u32 d0 = (p.traditional != 0u) ? (2u * d_idx) : d_idx;
         const qs_u32 d1 = (p.traditional != 0u) ? (2u * d_idx + 1u) : (d_idx + half_d);
         const float x0 = qs_nbf16_to_f32(src[d0]);
         const float x1 = qs_nbf16_to_f32(src[d1]);
-        dst[d0] = qs_f32_to_nbf16(x0 * c - x1 * sn);
-        dst[d1] = qs_f32_to_nbf16(x0 * sn + x1 * c);
+        const QsRopeDfPair r = qs_rope_df_rotate_pair(pos_i, p.scale, p.inv_freq_scale, p.inv_freq_scale_lo, d_idx, x0, x1);
+        dst[d0] = qs_rope_df_to_nbf16(r.a);
+        dst[d1] = qs_rope_df_to_nbf16(r.b);
     } else {
         const qs_u32 d = p.dims + (d_idx - half_d);
         dst[d] = src[d];
@@ -571,16 +574,14 @@ QS_KERNEL qs_llm_rope_positions_f32(
     QS_GLOBAL_PTR(float) dst = out + ((qs_u64)b * p.o_sb + (qs_u64)h * p.o_sh + (qs_u64)s * p.o_ss);
 
     if (d_idx < half_d) {
-        const float pos = (float)positions[(qs_u64)b * p.pos_sb + (qs_u64)s] * p.scale;
-        const float th = pos * qs_exp2_f32((float)d_idx * p.inv_freq_scale);
-        const float c = qs_cos_f32(th);
-        const float sn = qs_sin_f32(th);
+        const qs_i32 pos_i = positions[(qs_u64)b * p.pos_sb + (qs_u64)s];
         const qs_u32 d0 = (p.traditional != 0u) ? (2u * d_idx) : d_idx;
         const qs_u32 d1 = (p.traditional != 0u) ? (2u * d_idx + 1u) : (d_idx + half_d);
         const float x0 = src[d0];
         const float x1 = src[d1];
-        dst[d0] = x0 * c - x1 * sn;
-        dst[d1] = x0 * sn + x1 * c;
+        const QsRopeDfPair r = qs_rope_df_rotate_pair(pos_i, p.scale, p.inv_freq_scale, p.inv_freq_scale_lo, d_idx, x0, x1);
+        dst[d0] = qs_rope_df_to_f32(r.a);
+        dst[d1] = qs_rope_df_to_f32(r.b);
     } else {
         const qs_u32 d = p.dims + (d_idx - half_d);
         dst[d] = src[d];

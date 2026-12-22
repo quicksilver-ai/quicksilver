@@ -1515,6 +1515,7 @@ test "gpu: L1.4 qs.llm.Step.rope parity vs llm_ref (bf16/f32, neox/traditional, 
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     const LS = test_operands.LayoutSpec;
+    std.debug.print("[L1.4 Step.rope] chip={s} arch={s}\n", .{ ctx.dev.info.name(), ctx.dev.info.archName() });
 
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x6677_8899 });
     defer case.deinit();

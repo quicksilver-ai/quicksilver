@@ -342,7 +342,7 @@ test "gpu: #667 ops_norm_reduce ropeDynamic fast_lossless (bf16/f32)" {
 
     const x_bf_l = try x_bf.logical(u16);
     const x_f32_l = try x_f32.logical(f32);
-    const inv_freq_scale_f32: f32 = @floatCast(-2.0 * std.math.log2(@as(f64, base)) / @as(f64, @floatFromInt(dims)));
+    const inv_freq_scale_f64: f64 = -2.0 * std.math.log2(@as(f64, base)) / @as(f64, @floatFromInt(dims));
 
     const want_bf_dyn = try std.testing.allocator.alloc(u16, total);
     defer std.testing.allocator.free(want_bf_dyn);
@@ -407,24 +407,24 @@ test "gpu: #667 ops_norm_reduce ropeDynamic fast_lossless (bf16/f32)" {
                 for (0..H) |h_idx| {
                     for (0..S) |s_idx| {
                         const row_off = ((b_idx * H + h_idx) * S + s_idx) * D;
-                        const pos: f32 = @as(f32, @floatFromInt(md.offs[b_idx] + @as(i32, @intCast(s_idx)))) * scale;
+                        const pos: f64 = @as(f64, @floatFromInt(md.offs[b_idx] + @as(i32, @intCast(s_idx)))) * @as(f64, scale);
                         for (0..half_d) |i| {
-                            const th: f32 = pos * std.math.exp2(@as(f32, @floatFromInt(i)) * inv_freq_scale_f32);
-                            const c: f32 = @cos(th);
-                            const sn: f32 = @sin(th);
+                            const th: f64 = pos * std.math.exp2(@as(f64, @floatFromInt(i)) * inv_freq_scale_f64);
+                            const c: f64 = @cos(th);
+                            const sn: f64 = @sin(th);
                             const ia = if (traditional) 2 * i else i;
                             const ib = if (traditional) 2 * i + 1 else i + half_d;
 
-                            const xa_bf: f32 = qs.bf16ToF32(x_bf_l[row_off + ia]);
-                            const xb_bf: f32 = qs.bf16ToF32(x_bf_l[row_off + ib]);
-                            md.wbf[row_off + ia] = qs.f32ToBf16(xa_bf * c - xb_bf * sn);
-                            md.wbf[row_off + ib] = qs.f32ToBf16(xa_bf * sn + xb_bf * c);
+                            const xa_bf: f64 = qs.bf16ToF32(x_bf_l[row_off + ia]);
+                            const xb_bf: f64 = qs.bf16ToF32(x_bf_l[row_off + ib]);
+                            md.wbf[row_off + ia] = qs.llm_ref.f64ToBf16(xa_bf * c - xb_bf * sn);
+                            md.wbf[row_off + ib] = qs.llm_ref.f64ToBf16(xa_bf * sn + xb_bf * c);
 
                             const xa_f: f64 = x_f32_l[row_off + ia];
                             const xb_f: f64 = x_f32_l[row_off + ib];
-                            md.wf32[row_off + ia] = @floatCast(xa_f * @as(f64, c) - xb_f * @as(f64, sn));
-                            md.wf32[row_off + ib] = @floatCast(xa_f * @as(f64, sn) + xb_f * @as(f64, c));
-                            const fl_f = test_operands.ropePairFloor(xa_f, xb_f, @abs(@as(f64, th)));
+                            md.wf32[row_off + ia] = @floatCast(xa_f * c - xb_f * sn);
+                            md.wf32[row_off + ib] = @floatCast(xa_f * sn + xb_f * c);
+                            const fl_f = test_operands.ropePairFloor(xa_f, xb_f, @abs(th));
                             md.ff32[row_off + ia] = fl_f;
                             md.ff32[row_off + ib] = fl_f;
                         }

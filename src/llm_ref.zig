@@ -23,6 +23,31 @@ inline fn encode(comptime T: type, v: f32) T {
     @compileError("llm_ref: unsupported float element type");
 }
 
+/// Single-rounded IEEE-754 `f64 -> bf16` (round-to-nearest-even, quiet NaN preserved).
+/// Avoids double rounding via `f32` when `val` lies within 0.5 f32 ULP of a bf16 midpoint.
+pub fn f64ToBf16(val: f64) u16 {
+    const hi: f32 = @floatCast(val);
+    const u: u32 = @bitCast(hi);
+    const mag: u32 = u & 0x7fff_ffff;
+    if (mag > 0x7f80_0000) return @truncate((u >> 16) | 0x0040);
+    if (mag == 0x7f80_0000 or mag == 0) return @truncate(u >> 16);
+    const low16: u32 = u & 0xffff;
+    const lo: f64 = val - @as(f64, hi);
+    if (low16 == 0x8000 and lo != 0.0) {
+        const lo_bits: u64 = @bitCast(lo);
+        const same_sign = ((u >> 31) == @as(u32, @truncate(lo_bits >> 63)));
+        return @truncate((u >> 16) + @as(u32, if (same_sign) 1 else 0));
+    }
+    const r = u +% 0x7fff +% ((u >> 16) & 1);
+    return @truncate(r >> 16);
+}
+
+inline fn encodeF64(comptime T: type, v: f64) T {
+    if (T == f32) return @floatCast(v);
+    if (T == u16) return f64ToBf16(v);
+    @compileError("llm_ref: unsupported float element type");
+}
+
 inline fn fma(a: f32, b: f32, c: f32) f32 {
     return @mulAdd(f32, a, b, c);
 }
@@ -300,38 +325,38 @@ pub const RopeConfig = struct {
 };
 
 /// Deterministic RoPE on a contiguous `[b, h, s, d]` tensor (`bf16` or `f32`).
-/// Matches `ops.rope`: NeoX split halves by default, adjacent pairs when `traditional`.
+/// Computes frequencies, angles, trig, and pair rotations in `f64` and rounds once to `T`
+/// (`f64ToBf16` for `bf16`, `@floatCast` for `f32`) so midpoint ties never double-round.
 pub fn rope(comptime T: type, x: []const T, out: []T, b: usize, h: usize, s: usize, d: usize, cfg: RopeConfig) Error!void {
     if (d == 0 or d > 256 or cfg.dims > d or (cfg.dims & 1) != 0) return Error.InvalidShape;
     if (cfg.base <= 0.0 or !std.math.isFinite(cfg.base)) return Error.InvalidShape;
     if (x.len < b * h * s * d or out.len < b * h * s * d) return Error.InvalidShape;
-    const inv_freq_scale: f32 = if (cfg.dims > 0)
-        @floatCast(-2.0 * std.math.log2(@as(f64, cfg.base)) / @as(f64, @floatFromInt(cfg.dims)))
+    const inv_freq_scale: f64 = if (cfg.dims > 0)
+        -2.0 * std.math.log2(@as(f64, cfg.base)) / @as(f64, @floatFromInt(cfg.dims))
     else
         0.0;
     const half = cfg.dims >> 1;
-    var src_buf: [256]f32 = undefined;
-    var dst_buf: [256]f32 = undefined;
+    var src_buf: [256]f64 = undefined;
     for (0..b * h * s) |row| {
         const src = x[row * d ..][0..d];
+        const dst = out[row * d ..][0..d];
         for (0..d) |k| {
-            src_buf[k] = decode(T, src[k]);
-            dst_buf[k] = src_buf[k];
+            src_buf[k] = @as(f64, decode(T, src[k]));
+            dst[k] = src[k];
         }
         const seq: usize = row % s;
-        const pos = @as(f32, @floatFromInt(@as(i64, cfg.offset) + @as(i64, @intCast(seq)))) * cfg.scale;
+        const pos: f64 = @as(f64, @floatFromInt(@as(i64, cfg.offset) + @as(i64, @intCast(seq)))) * @as(f64, cfg.scale);
         for (0..half) |i| {
-            const th = pos * @exp2(@as(f32, @floatFromInt(i)) * inv_freq_scale);
-            const c = @cos(th);
-            const sn = @sin(th);
+            const th: f64 = pos * std.math.exp2(@as(f64, @floatFromInt(i)) * inv_freq_scale);
+            const c: f64 = @cos(th);
+            const sn: f64 = @sin(th);
             const d0 = if (cfg.traditional) 2 * i else i;
             const d1 = if (cfg.traditional) 2 * i + 1 else i + half;
             const x0 = src_buf[d0];
             const x1 = src_buf[d1];
-            dst_buf[d0] = x0 * c - x1 * sn;
-            dst_buf[d1] = x0 * sn + x1 * c;
+            dst[d0] = encodeF64(T, x0 * c - x1 * sn);
+            dst[d1] = encodeF64(T, x0 * sn + x1 * c);
         }
-        for (0..d) |k| out[row * d + k] = encode(T, dst_buf[k]);
     }
 }
 
