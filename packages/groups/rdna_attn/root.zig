@@ -23,6 +23,8 @@ pub const NOTICE_TEXT: []const u8 = @embedFile("NOTICE");
 
 pub const QSA_TOPK_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/qsa_topk.s");
 pub const QSA_TOPK_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/qsa_topk.s");
+pub const QSA_SCORE_GFX1151_ASM: []const u8 = @embedFile("kernels/gfx1151/qsa_score.s");
+pub const QSA_SCORE_GFX1201_ASM: []const u8 = @embedFile("kernels/gfx1201/qsa_score.s");
 
 pub const PIN_PLASM_PR104: []const u8 = "03a86340fd07f29eeaeb0d4f21139b60143998b2";
 
@@ -46,6 +48,41 @@ pub const SCORES_VEC_ALIGN_ELEMS: usize = 4;
 /// Conservative upper bound on visible blocks `nv` guaranteed not to wrap the kernel's
 /// packed u16x2 histogram (`HIST[256][16]`, hardware wrap limit ~`2,080,768`; 2x headroom).
 pub const MAX_VISIBLE_BLOCKS: u32 = 16 * 65535;
+
+/// `k_qsa_score` indexer geometry: 4 query heads x 128 dims (`f32` queries, `f16` pooled keys).
+pub const SCORE_HEADS: usize = 4;
+pub const SCORE_HEAD_DIM: usize = 128;
+pub const SCORE_Q_ROW_ELEMS: usize = SCORE_HEADS * SCORE_HEAD_DIM; // 512 f32 (2048 B)
+pub const SCORE_WORKGROUP_SIZE: u16 = 128;
+
+/// Exact `f32(1 / sqrt(128))` literal embedded in `qsa_score.s` (`v_fma_f32 ..., 0x3db504f3, ...`).
+pub const SCORE_IDX_SCALE_BITS: u32 = 0x3db5_04f3;
+pub const SCORE_IDX_SCALE: f32 = @bitCast(SCORE_IDX_SCALE_BITS);
+
+/// Upper bound on `nv_max` so `v_lshlrev_b32 v2, 8, v1` (`c * 256`) + `offset:240` never wraps u32.
+pub const SCORE_MAX_BLOCKS: u32 = (1 << 24) - 1;
+
+/// 40-byte kernarg ABI for `k_qsa_score` (`kernels/gfx1151/qsa_score.s`, `kernels/gfx1201/qsa_score.s`).
+pub const QsaScoreKernarg = extern struct {
+    iq_ptr: u64,
+    ip_ptr: u64,
+    scores_ptr: u64,
+    pos0: u32,
+    nrows: u32,
+    stride: u32,
+    nv_max: u32,
+};
+
+comptime {
+    if (@sizeOf(QsaScoreKernarg) != 40) @compileError("QsaScoreKernarg must be 40 bytes");
+    if (@offsetOf(QsaScoreKernarg, "iq_ptr") != 0x00) @compileError("iq_ptr offset mismatch");
+    if (@offsetOf(QsaScoreKernarg, "ip_ptr") != 0x08) @compileError("ip_ptr offset mismatch");
+    if (@offsetOf(QsaScoreKernarg, "scores_ptr") != 0x10) @compileError("scores_ptr offset mismatch");
+    if (@offsetOf(QsaScoreKernarg, "pos0") != 0x18) @compileError("pos0 offset mismatch");
+    if (@offsetOf(QsaScoreKernarg, "nrows") != 0x1c) @compileError("nrows offset mismatch");
+    if (@offsetOf(QsaScoreKernarg, "stride") != 0x20) @compileError("stride offset mismatch");
+    if (@offsetOf(QsaScoreKernarg, "nv_max") != 0x24) @compileError("nv_max offset mismatch");
+}
 
 /// 32-byte kernarg ABI for `k_qsa_topk` (`kernels/gfx1151/qsa_topk.s`, `kernels/gfx1201/qsa_topk.s`).
 pub const QsaTopkKernarg = extern struct {
@@ -73,10 +110,24 @@ pub const QSA_TOPK_GFX1151_CONTRACT: hsaco.AsmKernelContract =
 pub const QSA_TOPK_GFX1201_CONTRACT: hsaco.AsmKernelContract =
     hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/qsa_topk.s");
 
+pub const QSA_SCORE_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/qsa_score.s");
+
+pub const QSA_SCORE_GFX1201_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1201/qsa_score.s");
+
 comptime {
     for ([_]hsaco.AsmKernelContract{ QSA_TOPK_GFX1151_CONTRACT, QSA_TOPK_GFX1201_CONTRACT }) |c| {
         if (c.kernarg_bytes != @sizeOf(QsaTopkKernarg)) {
             @compileError("asm_contracts.tsv kernarg_bytes disagrees with QsaTopkKernarg");
+        }
+        if (!c.fp_mode.isPreciseCompatible()) {
+            @compileError("asm_contracts.tsv fp_mode is not precise-compatible");
+        }
+    }
+    for ([_]hsaco.AsmKernelContract{ QSA_SCORE_GFX1151_CONTRACT, QSA_SCORE_GFX1201_CONTRACT }) |c| {
+        if (c.kernarg_bytes != @sizeOf(QsaScoreKernarg)) {
+            @compileError("asm_contracts.tsv kernarg_bytes disagrees with QsaScoreKernarg");
         }
         if (!c.fp_mode.isPreciseCompatible()) {
             @compileError("asm_contracts.tsv fp_mode is not precise-compatible");
@@ -338,6 +389,113 @@ pub fn qsaTopkRef(
     }
 }
 
+pub const ScoreDispatchError = error{
+    ZeroRows,
+    ZeroBlocks,
+    PositionOverflow,
+    BlocksOverflow,
+    StrideTooSmall,
+    RowOffsetOverflow,
+    QueryTooSmall,
+    KeysTooSmall,
+    ScoresTooSmall,
+};
+
+/// Workgroup count (`grid_x = workgroups_x * 128`) for `k_qsa_score`.
+pub fn scoreWorkgroupsX(nv_max: u32) u32 {
+    return (nv_max + SCORE_WORKGROUP_SIZE - 1) / SCORE_WORKGROUP_SIZE;
+}
+
+/// Validate launch dimensions and buffer sizes against the `k_qsa_score` hardware contract.
+pub fn validateScoreDispatch(
+    pos0: u32,
+    nrows: u32,
+    stride: u32,
+    nv_max: u32,
+    iq_len: usize,
+    ip_len: usize,
+    scores_len: usize,
+) ScoreDispatchError!void {
+    if (nrows == 0) return ScoreDispatchError.ZeroRows;
+    if (nv_max == 0) return ScoreDispatchError.ZeroBlocks;
+    if (nv_max > SCORE_MAX_BLOCKS) return ScoreDispatchError.BlocksOverflow;
+    _ = visibleBlocks(pos0, nrows - 1) catch return ScoreDispatchError.PositionOverflow;
+    if (stride < nv_max) return ScoreDispatchError.StrideTooSmall;
+    // `s_lshl_b32 s22, s12, 2` computes score row stride in bytes as u32.
+    if (@as(u64, stride) * 4 > std.math.maxInt(u32)) return ScoreDispatchError.RowOffsetOverflow;
+
+    const req_iq = std.math.mul(usize, @intCast(nrows), SCORE_Q_ROW_ELEMS) catch return ScoreDispatchError.RowOffsetOverflow;
+    if (iq_len < req_iq) return ScoreDispatchError.QueryTooSmall;
+
+    const req_ip = std.math.mul(usize, @intCast(nv_max), SCORE_HEAD_DIM) catch return ScoreDispatchError.RowOffsetOverflow;
+    if (ip_len < req_ip) return ScoreDispatchError.KeysTooSmall;
+
+    const req_scores = std.math.mul(usize, @intCast(nrows), @intCast(stride)) catch return ScoreDispatchError.RowOffsetOverflow;
+    if (scores_len < req_scores) return ScoreDispatchError.ScoresTooSmall;
+}
+
+/// Exact hardware `v_max_f32(0, x)` (`ieee_mode=0` on GFX1151) / `v_max_num_f32(0, x)` (GFX1201):
+/// returns `+0.0f` for NaN, `-0.0f`, and negative values; otherwise returns `x`.
+pub fn hwMaxZeroF32(x: f32) f32 {
+    if (std.math.isNan(x) or x <= 0.0) return 0.0;
+    return x;
+}
+
+/// Single-owner bit-exact hardware-order CPU reference for `k_qsa_score` (`gfx1151` and `gfx1201`).
+///
+/// Models every floating-point instruction in `qsa_score.s` in exact order (zero transcendentals,
+/// zero WMMA; bit-identical under D10):
+///   1. For each row `b in 0..nrows` and block `c in 0..nv_max`:
+///      - If `c >= nv_b = (pos0 + b + 1) >> 2`: writes `-inf` (`0xff80_0000`).
+///      - Else for each head `h in 0..4`:
+///        - `acc = +0.0f`; for `d in 0..128`: `acc = @mulAdd(f32, @floatCast(ip[c*128 + d]), iq[b*512 + h*128 + d], acc)`
+///          (matches `v_fma_mix_f32` exact `f16 -> f32` widen + single-rounding IEEE FMA).
+///        - `relu[h] = hwMaxZeroF32(acc)`.
+///      - `s = +0.0f`; for `h in 0..4`: `s = @mulAdd(f32, relu[h], SCORE_IDX_SCALE, s)`.
+///      - Writes `scores[b * stride + c] = s`.
+///   2. Tail columns `nv_max..stride-1` in each row are left untouched.
+pub fn qsaScoreRef(
+    iq: []const f32,
+    ip: []const f16,
+    scores: []f32,
+    pos0: u32,
+    nrows: u32,
+    stride: u32,
+    nv_max: u32,
+) ScoreDispatchError!void {
+    try validateScoreDispatch(pos0, nrows, stride, nv_max, iq.len, ip.len, scores.len);
+
+    const neg_inf: f32 = @bitCast(@as(u32, 0xff80_0000));
+    for (0..nrows) |b| {
+        const nv_b: u32 = visibleBlocks(pos0, @intCast(b)) catch return ScoreDispatchError.PositionOverflow;
+        const q_row = iq[b * SCORE_Q_ROW_ELEMS ..][0..SCORE_Q_ROW_ELEMS];
+        const s_row = scores[b * @as(usize, stride) ..][0..@as(usize, stride)];
+
+        for (0..nv_max) |c| {
+            if (c >= nv_b) {
+                s_row[c] = neg_inf;
+                continue;
+            }
+            const k_row = ip[c * SCORE_HEAD_DIM ..][0..SCORE_HEAD_DIM];
+            var relus: [SCORE_HEADS]f32 = undefined;
+            for (0..SCORE_HEADS) |h| {
+                const q_head = q_row[h * SCORE_HEAD_DIM ..][0..SCORE_HEAD_DIM];
+                var acc: f32 = 0.0;
+                for (0..SCORE_HEAD_DIM) |d| {
+                    const kf: f32 = @floatCast(k_row[d]);
+                    acc = @mulAdd(f32, kf, q_head[d], acc);
+                }
+                relus[h] = hwMaxZeroF32(acc);
+            }
+            var total: f32 = 0.0;
+            for (relus) |r| {
+                total = @mulAdd(f32, r, SCORE_IDX_SCALE, total);
+            }
+            s_row[c] = total;
+        }
+    }
+}
+
 // ── Tests: Manifest, Provenance, Modes 0/1/2, Float Edge Cases, Planted Mutants ──
 
 test "quickgroup-rdna-attn: manifests, dual-chip contracts (gfx1151 + gfx1201), and provenance verify + tampered mutants" {
@@ -357,19 +515,38 @@ test "quickgroup-rdna-attn: manifests, dual-chip contracts (gfx1151 + gfx1201), 
     try std.testing.expectEqual(@as(u32, 80), QSA_TOPK_GFX1201_CONTRACT.vgpr_count);
     try std.testing.expectEqual(@as(u32, 32), QSA_TOPK_GFX1201_CONTRACT.wave_size);
 
-    // Verify backends.tsv declarations for both chips.
-    try std.testing.expectEqual(
-        common_header.backends_tsv.UnitMathMode.precise,
-        try common_header.backends_tsv.lookupMathMode(BACKENDS_MANIFEST, "kernels/gfx1151/qsa_topk.s"),
-    );
-    try std.testing.expectEqual(
-        common_header.backends_tsv.UnitMathMode.precise,
-        try common_header.backends_tsv.lookupMathMode(BACKENDS_MANIFEST, "kernels/gfx1201/qsa_topk.s"),
-    );
+    try std.testing.expectEqualStrings("gfx1151", QSA_SCORE_GFX1151_CONTRACT.chip);
+    try std.testing.expectEqualStrings("k_qsa_score", QSA_SCORE_GFX1151_CONTRACT.entry);
+    try std.testing.expectEqual(@as(u32, 0), QSA_SCORE_GFX1151_CONTRACT.lds_bytes);
+    try std.testing.expectEqual(@as(u32, 40), QSA_SCORE_GFX1151_CONTRACT.kernarg_bytes);
+    try std.testing.expectEqual(@as(u32, 73), QSA_SCORE_GFX1151_CONTRACT.vgpr_count);
+    try std.testing.expectEqual(@as(u32, 32), QSA_SCORE_GFX1151_CONTRACT.wave_size);
+
+    try std.testing.expectEqualStrings("gfx1201", QSA_SCORE_GFX1201_CONTRACT.chip);
+    try std.testing.expectEqualStrings("k_qsa_score", QSA_SCORE_GFX1201_CONTRACT.entry);
+    try std.testing.expectEqual(@as(u32, 0), QSA_SCORE_GFX1201_CONTRACT.lds_bytes);
+    try std.testing.expectEqual(@as(u32, 40), QSA_SCORE_GFX1201_CONTRACT.kernarg_bytes);
+    try std.testing.expectEqual(@as(u32, 73), QSA_SCORE_GFX1201_CONTRACT.vgpr_count);
+    try std.testing.expectEqual(@as(u32, 32), QSA_SCORE_GFX1201_CONTRACT.wave_size);
+
+    // Verify backends.tsv declarations for both chips and both kernels.
+    for ([_][]const u8{
+        "kernels/gfx1151/qsa_topk.s",
+        "kernels/gfx1201/qsa_topk.s",
+        "kernels/gfx1151/qsa_score.s",
+        "kernels/gfx1201/qsa_score.s",
+    }) |rel| {
+        try std.testing.expectEqual(
+            common_header.backends_tsv.UnitMathMode.precise,
+            try common_header.backends_tsv.lookupMathMode(BACKENDS_MANIFEST, rel),
+        );
+    }
 
     const blobs = [_]hsaco.ProvenanceBlob{
         .{ .local_path = "kernels/gfx1151/qsa_topk.s", .bytes = QSA_TOPK_GFX1151_ASM },
         .{ .local_path = "kernels/gfx1201/qsa_topk.s", .bytes = QSA_TOPK_GFX1201_ASM },
+        .{ .local_path = "kernels/gfx1151/qsa_score.s", .bytes = QSA_SCORE_GFX1151_ASM },
+        .{ .local_path = "kernels/gfx1201/qsa_score.s", .bytes = QSA_SCORE_GFX1201_ASM },
     };
     const pins = [_]hsaco.ProvenancePin{
         .{ .source_repo = "ROCm/plasm", .commit_sha = PIN_PLASM_PR104 },
@@ -378,28 +555,18 @@ test "quickgroup-rdna-attn: manifests, dual-chip contracts (gfx1151 + gfx1201), 
     // Positive provenance check.
     try hsaco.verifyProvenanceTsv(&blobs, &pins, PROVENANCE_MANIFEST);
 
-    // Red-first tampered byte mutant on gfx1151 and gfx1201 must fail closed.
-    const bad1151 = try a.dupe(u8, QSA_TOPK_GFX1151_ASM);
-    defer a.free(bad1151);
-    bad1151[0] ^= 0x01;
-    try std.testing.expectError(
-        hsaco.ProvenanceError.ProvenanceSha256Mismatch,
-        hsaco.verifyProvenanceTsv(&.{
-            .{ .local_path = "kernels/gfx1151/qsa_topk.s", .bytes = bad1151 },
-            .{ .local_path = "kernels/gfx1201/qsa_topk.s", .bytes = QSA_TOPK_GFX1201_ASM },
-        }, &pins, PROVENANCE_MANIFEST),
-    );
-
-    const bad1201 = try a.dupe(u8, QSA_TOPK_GFX1201_ASM);
-    defer a.free(bad1201);
-    bad1201[0] ^= 0x01;
-    try std.testing.expectError(
-        hsaco.ProvenanceError.ProvenanceSha256Mismatch,
-        hsaco.verifyProvenanceTsv(&.{
-            .{ .local_path = "kernels/gfx1151/qsa_topk.s", .bytes = QSA_TOPK_GFX1151_ASM },
-            .{ .local_path = "kernels/gfx1201/qsa_topk.s", .bytes = bad1201 },
-        }, &pins, PROVENANCE_MANIFEST),
-    );
+    // Red-first tampered byte mutant on each embedded assembly blob must fail closed.
+    for (0..blobs.len) |bi| {
+        var mut_blobs = blobs;
+        const dup = try a.dupe(u8, blobs[bi].bytes);
+        defer a.free(dup);
+        dup[0] ^= 0x01;
+        mut_blobs[bi].bytes = dup;
+        try std.testing.expectError(
+            hsaco.ProvenanceError.ProvenanceSha256Mismatch,
+            hsaco.verifyProvenanceTsv(&mut_blobs, &pins, PROVENANCE_MANIFEST),
+        );
+    }
 
     // Unpinned commit SHA must fail closed.
     try std.testing.expectError(
@@ -645,4 +812,209 @@ test "quickgroup-rdna-attn: validateDispatch rejects invalid shapes, overflow, a
     try std.testing.expectError(DispatchError.RowOffsetOverflow, validateDispatch(0, 1_048_577, 300_000, 300_000, std.math.maxInt(usize), std.math.maxInt(usize)));
     // Valid boundary passes.
     try validateDispatch(19, 2, 8, 10, 16, 2048);
+}
+
+/// Independent `f64` oracle matching `ref_select.py:score_ref` (returns `(score64, bound64)`).
+fn scoreOracleF64(q_row: []const f32, k_row: []const f16) struct { val: f64, bound: f64 } {
+    const u: f64 = 1.0 / @as(f64, 1 << 24);
+    const scale: f64 = @floatCast(SCORE_IDX_SCALE);
+    var s: f64 = 0.0;
+    var e: f64 = 0.0;
+    for (0..SCORE_HEADS) |h| {
+        const qh = q_row[h * SCORE_HEAD_DIM ..][0..SCORE_HEAD_DIM];
+        var d_sum: f64 = 0.0;
+        var abs_sum: f64 = 0.0;
+        for (0..SCORE_HEAD_DIM) |d| {
+            const p: f64 = @as(f64, qh[d]) * @as(f64, @floatCast(k_row[d]));
+            d_sum += p;
+            abs_sum += @abs(p);
+        }
+        if (d_sum > 0.0) s += d_sum * scale;
+        e += 130.0 * u * abs_sum * scale;
+    }
+    return .{ .val = s, .bound = e + 8.0 * u * s + 1.0e-30 };
+}
+
+test "quickgroup-rdna-attn: qsaScoreRef exact edges, masking, untouched tail, +0 sign, and f64 oracle cross-check" {
+    const a = std.testing.allocator;
+    const neg_inf_bits: u32 = 0xff80_0000;
+    const canary_bits: u32 = 0x7fc0_4321;
+    const canary_f32: f32 = @bitCast(canary_bits);
+
+    // 1. Edge cases: nv_b == 0 (pos0=0, r=0..2 -> all -inf), mixed nv_b crossing boundary (pos0=13, nrows=4 ->
+    //    r=13,14,15,16 => nv_b=3,3,4,4), all-negative dot -> exact +0.0 (never -0.0!), all-zero key -> +0.0,
+    //    NaN key/query -> +0.0 (hwMaxZeroF32), f16 subnormals + f16 max, untouched tail columns nv_max..stride-1.
+    {
+        const nrows: u32 = 4;
+        const nv_max: u32 = 6;
+        const stride: u32 = 10;
+        const pos0: u32 = 13; // r = 13..16 -> nv_b = 3, 3, 4, 4 (blocks 3..5 masked on rows 0..1; 4..5 masked on rows 2..3)
+        const iq = try a.alloc(f32, nrows * SCORE_Q_ROW_ELEMS);
+        defer a.free(iq);
+        const ip = try a.alloc(f16, nv_max * SCORE_HEAD_DIM);
+        defer a.free(ip);
+        const scores = try a.alloc(f32, nrows * stride);
+        defer a.free(scores);
+        @memset(iq, 0.0);
+        @memset(ip, @as(f16, 0.0));
+        @memset(scores, canary_f32);
+
+        // Row 0: positive query +1.0 on all heads/dims
+        for (0..SCORE_Q_ROW_ELEMS) |i| iq[i] = 1.0;
+        // Row 1: negative query -0.5 on head 0..1, +0.25 on head 2..3
+        for (0..2 * SCORE_HEAD_DIM) |i| iq[SCORE_Q_ROW_ELEMS + i] = -0.5;
+        for (2 * SCORE_HEAD_DIM..SCORE_Q_ROW_ELEMS) |i| iq[SCORE_Q_ROW_ELEMS + i] = 0.25;
+        // Row 2: negative query -1.0 everywhere (dot with positive key is negative -> ReLU must yield +0.0)
+        for (0..SCORE_Q_ROW_ELEMS) |i| iq[2 * SCORE_Q_ROW_ELEMS + i] = -1.0;
+        // Row 3: alternating +/-1.0
+        for (0..SCORE_Q_ROW_ELEMS) |i| iq[3 * SCORE_Q_ROW_ELEMS + i] = if ((i & 1) == 0) 1.0 else -1.0;
+
+        // Block 0: all-negative key (-1.0) -> row 0 dot = -128 -> ReLU = +0.0 (never -0.0)
+        for (0..SCORE_HEAD_DIM) |d| ip[0 * SCORE_HEAD_DIM + d] = @as(f16, -1.0);
+        // Block 1: all-zero key (-0.0f16) -> exact +0.0 score on all visible rows
+        for (0..SCORE_HEAD_DIM) |d| ip[1 * SCORE_HEAD_DIM + d] = @bitCast(@as(u16, 0x8000));
+        // Block 2: subnormal + positive f16 mix
+        ip[2 * SCORE_HEAD_DIM + 0] = @bitCast(@as(u16, 0x0001)); // +min f16 subnormal (2^-24)
+        ip[2 * SCORE_HEAD_DIM + 1] = @bitCast(@as(u16, 0x8001)); // -min f16 subnormal
+        ip[2 * SCORE_HEAD_DIM + 2] = @as(f16, 2.0);
+        // Block 3: NaN in dim 0 (visible on rows 2, 3; masked on rows 0, 1) -> hwMaxZeroF32 maps NaN -> +0.0
+        ip[3 * SCORE_HEAD_DIM + 0] = @bitCast(@as(u16, 0x7e00)); // +qNaN f16
+
+        try qsaScoreRef(iq, ip, scores, pos0, nrows, stride, nv_max);
+
+        for (0..nrows) |b| {
+            const nv_b = try visibleBlocks(pos0, @intCast(b));
+            const row = scores[b * stride ..][0..stride];
+            // Masked columns nv_b..nv_max must be exact -inf (0xff80_0000).
+            for (nv_b..nv_max) |c| {
+                try std.testing.expectEqual(neg_inf_bits, @as(u32, @bitCast(row[c])));
+            }
+            // Untouched tail nv_max..stride must keep exact canary bits.
+            for (nv_max..stride) |c| {
+                try std.testing.expectEqual(canary_bits, @as(u32, @bitCast(row[c])));
+            }
+        }
+
+        // Row 0 block 0 (all-negative dot): exact +0.0 (bit pattern 0x0000_0000, NOT 0x8000_0000).
+        try std.testing.expectEqual(@as(u32, 0x0000_0000), @as(u32, @bitCast(scores[0 * stride + 0])));
+        // Row 0 block 1 (-0.0 key): exact +0.0.
+        try std.testing.expectEqual(@as(u32, 0x0000_0000), @as(u32, @bitCast(scores[0 * stride + 1])));
+        // Row 3 block 3 (NaN key): exact +0.0 via hwMaxZeroF32.
+        try std.testing.expectEqual(@as(u32, 0x0000_0000), @as(u32, @bitCast(scores[3 * stride + 3])));
+        // Row 0 block 2: dot per head = +2.0 (subnormals cancel), 4 heads -> 4 * fma(2.0, scale, ...).
+        const r0b2_ora = scoreOracleF64(iq[0..SCORE_Q_ROW_ELEMS], ip[2 * SCORE_HEAD_DIM ..][0..SCORE_HEAD_DIM]);
+        try std.testing.expect(@abs(@as(f64, scores[0 * stride + 2]) - r0b2_ora.val) <= r0b2_ora.bound);
+
+        // pos0=0, nrows=3 (r=0,1,2 -> nv_b=0 for all 3 rows): every written column 0..nv_max is -inf.
+        @memset(scores, canary_f32);
+        try qsaScoreRef(iq, ip, scores, 0, 3, stride, nv_max);
+        for (0..3) |b| {
+            for (0..nv_max) |c| {
+                try std.testing.expectEqual(neg_inf_bits, @as(u32, @bitCast(scores[b * stride + c])));
+            }
+            for (nv_max..stride) |c| {
+                try std.testing.expectEqual(canary_bits, @as(u32, @bitCast(scores[b * stride + c])));
+            }
+        }
+    }
+
+    // 2. Differential cross-check against independent f64 oracle (`ref_select.py:score_ref`) on
+    //    seeded multi-row non-multiple-of-128 block grid (`nv_max = 1025`, `nrows = 4`, tie + random mix).
+    {
+        const nrows: u32 = 4;
+        const nv_max: u32 = 1025;
+        const stride: u32 = 1088;
+        const pos0: u32 = 4 * nv_max - nrows; // mixes nv = 1024 and nv = 1025
+        const iq = try a.alloc(f32, nrows * SCORE_Q_ROW_ELEMS);
+        defer a.free(iq);
+        const ip = try a.alloc(f16, nv_max * SCORE_HEAD_DIM);
+        defer a.free(ip);
+        const scores = try a.alloc(f32, nrows * stride);
+        defer a.free(scores);
+        @memset(scores, canary_f32);
+
+        var prng = std.Random.DefaultPrng.init(0x5153_4153_434f_5245);
+        const rng = prng.random();
+        for (iq) |*q| q.* = (rng.float(f32) * 2.0) - 1.0;
+        for (0..nv_max) |c| {
+            const is_zero_tie = (c % 5) == 0;
+            for (0..SCORE_HEAD_DIM) |d| {
+                ip[c * SCORE_HEAD_DIM + d] = if (is_zero_tie)
+                    @as(f16, 0.0)
+                else
+                    @as(f16, @floatCast((rng.float(f32) * 2.0) - 1.0));
+            }
+        }
+
+        try qsaScoreRef(iq, ip, scores, pos0, nrows, stride, nv_max);
+
+        for (0..nrows) |b| {
+            const nv_b = try visibleBlocks(pos0, @intCast(b));
+            const q_row = iq[b * SCORE_Q_ROW_ELEMS ..][0..SCORE_Q_ROW_ELEMS];
+            const s_row = scores[b * stride ..][0..stride];
+            for (0..nv_max) |c| {
+                if (c >= nv_b) {
+                    try std.testing.expectEqual(neg_inf_bits, @as(u32, @bitCast(s_row[c])));
+                    continue;
+                }
+                const got = s_row[c];
+                try std.testing.expect(std.math.isFinite(got));
+                // Never -0.0.
+                if (got == 0.0) try std.testing.expectEqual(@as(u32, 0), @as(u32, @bitCast(got)));
+                const ora = scoreOracleF64(q_row, ip[c * SCORE_HEAD_DIM ..][0..SCORE_HEAD_DIM]);
+                try std.testing.expect(@abs(@as(f64, got) - ora.val) <= ora.bound);
+            }
+            for (nv_max..stride) |c| {
+                try std.testing.expectEqual(canary_bits, @as(u32, @bitCast(s_row[c])));
+            }
+        }
+    }
+
+    // 3. Exact bit-level pins: hardware scale literal (0x3db5_04f3), single-rounding FMA vs unfused
+    //    mul+add (`v_fma_mix_f32`), and `hwMaxZeroF32` exact handling of -0.0 / NaN / +min_subnormal.
+    {
+        try std.testing.expectEqual(@as(u32, 0x0000_0000), @as(u32, @bitCast(hwMaxZeroF32(@bitCast(@as(u32, 0x8000_0000))))));
+        try std.testing.expectEqual(@as(u32, 0x0000_0000), @as(u32, @bitCast(hwMaxZeroF32(@bitCast(@as(u32, 0x7fc0_0000))))));
+        try std.testing.expectEqual(@as(u32, 0x0000_0000), @as(u32, @bitCast(hwMaxZeroF32(-1.0))));
+        try std.testing.expectEqual(@as(u32, 0x0000_0001), @as(u32, @bitCast(hwMaxZeroF32(@bitCast(@as(u32, 0x0000_0001))))));
+
+        var iq_pin: [SCORE_Q_ROW_ELEMS]f32 = @splat(0.0);
+        var ip_pin: [2 * SCORE_HEAD_DIM]f16 = @splat(@as(f16, 0.0));
+        var sc_pin: [2]f32 = @splat(canary_f32);
+
+        // Block 0: exact dot = 1.0 on head 0 -> score MUST equal exact literal 0x3db5_04f3.
+        iq_pin[0] = 1.0;
+        ip_pin[0] = @as(f16, 1.0);
+        // Block 1: catastrophic cancellation where fused `fma((1+2^-10), (1+2^-23), -1.0)` preserves
+        // the `2^-33` low term (`2^-10 + 2^-23 + 2^-33` = `0x3a80_0401`), whereas unfused mul+add
+        // drops it (`2^-10 + 2^-23` = `0x3a80_0400`).
+        iq_pin[1] = -1.0;
+        iq_pin[2] = @bitCast(@as(u32, 0x3f80_0001)); // 1 + 2^-23
+        ip_pin[SCORE_HEAD_DIM + 1] = @as(f16, 1.0);
+        ip_pin[SCORE_HEAD_DIM + 2] = @bitCast(@as(u16, 0x3c01)); // 1 + 2^-10
+
+        try qsaScoreRef(&iq_pin, &ip_pin, &sc_pin, 7, 1, 2, 2);
+        // Independent literal pin matching `qsa_score.s` (`v_fma_f32 ..., 0x3db504f3, ...`) — NOT
+        // referencing `SCORE_IDX_SCALE_BITS` so mutating the constant is caught.
+        try std.testing.expectEqual(@as(u32, 0x3db5_04f3), @as(u32, @bitCast(sc_pin[0])));
+        // Independent literal pin for fused `fma(0x3a80_0401, 0x3db5_04f3, 0.0) == 0x38b5_0a9d`
+        // (unfused mul+add produces `fma(0x3a80_0400, 0x3db5_04f3, 0.0) == 0x38b5_0a9c` != 0x38b5_0a9d).
+        try std.testing.expectEqual(@as(u32, 0x38b5_0a9d), @as(u32, @bitCast(sc_pin[1])));
+    }
+}
+
+test "quickgroup-rdna-attn: validateScoreDispatch rejects invalid shapes, overflow, and short buffers" {
+    try std.testing.expectError(ScoreDispatchError.ZeroRows, validateScoreDispatch(0, 0, 16, 16, 512, 2048, 16));
+    try std.testing.expectError(ScoreDispatchError.ZeroBlocks, validateScoreDispatch(0, 1, 16, 0, 512, 2048, 16));
+    try std.testing.expectError(ScoreDispatchError.BlocksOverflow, validateScoreDispatch(0, 1, SCORE_MAX_BLOCKS + 1, SCORE_MAX_BLOCKS + 1, 512, std.math.maxInt(usize), std.math.maxInt(usize)));
+    try std.testing.expectError(ScoreDispatchError.PositionOverflow, validateScoreDispatch(std.math.maxInt(u32), 1, 16, 16, 512, 2048, 16));
+    try std.testing.expectError(ScoreDispatchError.StrideTooSmall, validateScoreDispatch(16, 1, 15, 16, 512, 2048, 16));
+    try std.testing.expectError(ScoreDispatchError.RowOffsetOverflow, validateScoreDispatch(16, 1, 0x4000_0000, 16, 512, 2048, std.math.maxInt(usize)));
+    try std.testing.expectError(ScoreDispatchError.QueryTooSmall, validateScoreDispatch(16, 2, 16, 16, 1023, 2048, 32));
+    try std.testing.expectError(ScoreDispatchError.KeysTooSmall, validateScoreDispatch(16, 2, 16, 16, 1024, 2047, 32));
+    try std.testing.expectError(ScoreDispatchError.ScoresTooSmall, validateScoreDispatch(16, 2, 16, 16, 1024, 2048, 31));
+    try std.testing.expectEqual(@as(u32, 1), scoreWorkgroupsX(1));
+    try std.testing.expectEqual(@as(u32, 1), scoreWorkgroupsX(128));
+    try std.testing.expectEqual(@as(u32, 2), scoreWorkgroupsX(129));
+    try validateScoreDispatch(16, 2, 16, 16, 1024, 2048, 32);
 }
