@@ -399,7 +399,7 @@ pub const HttpServer = struct {
             return;
         }
 
-        // POST /v1/chat/completions (host-owned via packages/quicktok; fails closed with 501 if unavailable or unallowlisted)
+        // POST /v1/chat/completions (host-owned via packages/quicktok; fails closed with 501 if unavailable)
         if (std.mem.eql(u8, path, "/v1/chat/completions")) {
             if (method != .POST) {
                 openai.respondError(req, arena, .{
@@ -417,15 +417,6 @@ pub const HttpServer = struct {
                         .message = "no chat template is available for this model; use /v1/completions",
                         .err_type = "invalid_request_error",
                         .code = "template_engine_unavailable",
-                    });
-                    return;
-                },
-                .not_allowlisted => {
-                    openai.respondError(req, arena, .{
-                        .status = .not_implemented,
-                        .message = "model chat template is not on the verified SHA-256 allowlist; use /v1/completions",
-                        .err_type = "invalid_request_error",
-                        .code = "template_not_allowlisted",
                     });
                     return;
                 },

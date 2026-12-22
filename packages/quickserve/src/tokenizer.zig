@@ -8,14 +8,13 @@
 //! - Output decoding (`DecodeStream`) uses `quicktok`'s stateful `DecodeStream` for both
 //!   streaming and non-streaming responses (P6).
 //! - Chat prompt rendering (`ChatTemplate.initQuicktok`) routes raw OpenAI request JSON
-//!   through `quicktok`'s single-owner D10 normalizer and D4 SHA-256 allowlisted `minijinja`
+//!   through `quicktok`'s single-owner D10 normalizer and Jinja2 chat-template engine.
 //!   renderer, selecting `tool_use` when non-empty `tools` are provided and a `tool_use`
 //!   variant is present.
 //! - Engine text hooks (`tokenize`, `token_bytes`, `render`) are never called (D7).
 //!
 //! Headless CPU unit tests may construct `.mock` adapters via `Tokenizer.initMock` /
-//! `ChatTemplate.initMock` so `quickserve-test` and `quickserve-tsan-test` run without
-//! building Rust `libquicktok`.
+//! `ChatTemplate.initMock` for isolated HTTP and scheduler testing.
 
 const std = @import("std");
 const qt = @import("quicktok");
@@ -47,7 +46,6 @@ pub const TokenizerError = error{
     DecodeFailed,
     InvalidUtf8,
     InvalidArg,
-    DylibPanic,
     OutOfMemory,
 };
 
@@ -68,7 +66,10 @@ pub const DecodeStream = union(enum) {
     /// skipped special token), or a borrowed UTF-8 slice valid until the next `step()` / `deinit()`.
     pub fn step(self: *DecodeStream, id: u32) TokenizerError!?[]const u8 {
         return switch (self.*) {
-            .quicktok => |*ds| ds.step(id) catch |err| mapQuicktokErr(err),
+            .quicktok => |*ds| ds.step(id) catch |err| switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => |e| mapQuicktokErr(e),
+            },
             .mock => |m| blk: {
                 if (m.decode_step_fn) |step_fn| {
                     const s = (try step_fn(m.ctx, id)) orelse break :blk null;
@@ -93,7 +94,6 @@ fn mapQuicktokErr(err: qt.Error) TokenizerError {
     return switch (err) {
         error.InvalidUtf8 => error.InvalidUtf8,
         error.InvalidArg => error.InvalidArg,
-        error.DylibPanic => error.DylibPanic,
         error.DecodeFailed => error.DecodeFailed,
         else => error.EncodeFailed,
     };
@@ -108,7 +108,7 @@ pub const Tokenizer = union(enum) {
         return .{ .quicktok = tok };
     }
 
-    /// Headless unit-test adapter (no `libquicktok` dylib required).
+    /// Headless unit-test adapter for isolated HTTP and scheduler tests.
     pub fn initMock(mock: MockTokenizer) Tokenizer {
         return .{ .mock = mock };
     }
@@ -180,7 +180,6 @@ pub const TemplateRenderError = error{
     TemplateError,
     UnsupportedFeature,
     UnsupportedContentPart,
-    DylibPanic,
     OutOfMemory,
 };
 
@@ -228,7 +227,6 @@ pub const ChatTemplate = union(enum) {
                     error.InvalidUtf8 => error.InvalidUtf8,
                     error.UnsupportedFeature => error.UnsupportedFeature,
                     error.UnsupportedContentPart => error.UnsupportedContentPart,
-                    error.DylibPanic => error.DylibPanic,
                     else => error.TemplateError,
                 };
             },
@@ -236,11 +234,11 @@ pub const ChatTemplate = union(enum) {
         };
     }
 
-    /// Return the last FFI diagnostic message for the current thread (if backed by `quicktok`).
+    /// Return the last diagnostic message for the current thread (if backed by `quicktok`).
     pub fn lastErrorAlloc(self: *const ChatTemplate, allocator: Allocator) Allocator.Error!?[]u8 {
         return switch (self.*) {
-            .quicktok => |set| blk: {
-                const msg = try set.default_tpl.lib.lastErrorAlloc(allocator);
+            .quicktok => blk: {
+                const msg = try qt.lastErrorAlloc(allocator);
                 if (msg.len == 0) {
                     allocator.free(msg);
                     break :blk null;
@@ -255,5 +253,4 @@ pub const ChatTemplate = union(enum) {
 pub const TemplateStatus = union(enum) {
     available: *const ChatTemplate,
     unavailable,
-    not_allowlisted,
 };

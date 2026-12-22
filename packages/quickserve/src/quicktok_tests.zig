@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! End-to-end loopback HTTP integration tests for `packages/quickserve` wired to REAL `libquicktok`.
+//! End-to-end loopback HTTP integration tests for `packages/quickserve` wired to pure-Zig `quicktok`.
 //! Run via:
-//!   `zig build quickserve-quicktok-test -Dquicktok-lib=<path>`
-//!   `zig build quickserve-quicktok-tsan-test -Dquicktok-lib=<path>`
+//!   `zig build quickserve-quicktok-test`
+//!   `zig build quickserve-quicktok-tsan-test`
 //!
 //! Proves on the live HTTP path:
 //! 1. D5/D6 `/v1/completions`: raw prompt text containing `<|end|>` is encoded as literal
@@ -12,19 +12,18 @@
 //! 2. P6 stateful `DecodeStream` (streaming SSE + non-streaming): SentencePiece Metaspace
 //!    strips leading space, skips BOS `<s>`, and buffers 4-byte UTF-8 ByteFallback emoji (`😀`)
 //!    across 4 emitted tokens.
-//! 3. D4/D5/D6/D10 `/v1/chat/completions`: real allowlisted TinyLlama template + D10 single-owner
+//! 3. D5/D6/D10 `/v1/chat/completions`: real TinyLlama template + D10 single-owner
 //!    normalizer (`content: null` / text parts / `tool_calls[].function.arguments` / 400 refusal on
 //!    `image_url` and `continue_final_message`) renders exact prompt, encodes with
 //!    `add_special_tokens=false, encode_special_tokens=false` (zero double-BOS, recognizes control
 //!    token `<|user|>`/`<|assistant|>`/`</s>`), and streams via `DecodeStream`.
-//! 4. D4 allowlist refusal (`Template.openFileForModelDir` + `TemplateStatus.not_allowlisted`)
+//! 4. Custom model templates (`Template.openFileForModelDir`, including `{% generation %}`)
 //!    and D7 (engine has null `tokenize`/`token_bytes`/`chat_template`/`render` pointers).
 
 const std = @import("std");
 const qe = @import("quickengine");
 const qt = @import("quicktok");
 const qs = @import("quickserve");
-const test_opts = @import("quicktok_dylib_opts");
 
 const Allocator = std.mem.Allocator;
 
@@ -155,11 +154,11 @@ const METASPACE_TOKENIZER_JSON =
     \\}
 ;
 
-/// Exact allowlisted chat template from TinyLlama/TinyLlama-1.1B-Chat-v1.0 (Apache-2.0).
+/// Chat template from TinyLlama/TinyLlama-1.1B-Chat-v1.0 (Apache-2.0).
 const TINYLLAMA_TEMPLATE =
     "{% for message in messages %}\n{% if message['role'] == 'user' %}\n{{ '<|user|>\n' + message['content'] + eos_token }}\n{% elif message['role'] == 'system' %}\n{{ '<|system|>\n' + message['content'] + eos_token }}\n{% elif message['role'] == 'assistant' %}\n{{ '<|assistant|>\n'  + message['content'] + eos_token }}\n{% endif %}\n{% if loop.last and add_generation_prompt %}\n{{ '<|assistant|>' }}\n{% endif %}\n{% endfor %}";
 
-/// Exact allowlisted chat template from HuggingFaceTB/SmolLM2-135M-Instruct (Apache-2.0).
+/// Chat template from HuggingFaceTB/SmolLM2-135M-Instruct (Apache-2.0).
 const SMOLLM2_TEMPLATE =
     "{% for message in messages %}{% if loop.first and messages[0]['role'] != 'system' %}{{ '<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n' }}{% endif %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>' + '\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}";
 
@@ -315,12 +314,9 @@ fn postJson(gpa: Allocator, io: std.Io, port: u16, path: []const u8, body: []con
     };
 }
 
-test "quickserve+quicktok: D5/D6 /v1/completions injection guard, D4/D10 /v1/chat/completions, and allowlist enforcement" {
+test "quickserve+quicktok: D5/D6 /v1/completions injection guard, D10 /v1/chat/completions, and arbitrary + {% generation %} templates" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-
-    var lib = try qt.Library.open(test_opts.quicktok_lib_path);
-    defer lib.close();
 
     // Prepare a temporary model directory with tokenizer.json, tokenizer_config.json, and chat_template.jinja.
     var tmp = std.testing.tmpDir(.{});
@@ -331,25 +327,28 @@ test "quickserve+quicktok: D5/D6 /v1/completions injection guard, D4/D10 /v1/cha
     try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = BPE_CHAT_TOKENIZER_JSON });
     try tmp.dir.writeFile(io, .{ .sub_path = "chat_template.jinja", .data = TINYLLAMA_TEMPLATE });
     try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"eos_token\":\"</s>\"}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "unlisted.jinja", .data = "{{ messages[0].content }}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "custom_gen.jinja", .data = "{% generation %}{{ messages[0].content }}{{ eos_token }}{% endgeneration %}" });
 
-    // Unlisted --chat-template file fails closed with TemplateNotAllowlisted (D4).
-    const unlisted_path = try std.fmt.allocPrint(gpa, "{s}/unlisted.jinja", .{model_dir});
-    defer gpa.free(unlisted_path);
-    try std.testing.expectError(
-        error.TemplateNotAllowlisted,
-        qt.Template.openFileForModelDir(gpa, &lib, unlisted_path, model_dir),
-    );
+    // Custom --chat-template file (including {% generation %}) opens with model_dir special tokens (eos_token="</s>").
+    const custom_path = try std.fmt.allocPrint(gpa, "{s}/custom_gen.jinja", .{model_dir});
+    defer gpa.free(custom_path);
+    {
+        var custom_tpl = try qt.Template.openFileForModelDir(gpa, custom_path, model_dir);
+        defer custom_tpl.deinit();
+        const rendered = try custom_tpl.renderAlloc(gpa, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", 1700000000);
+        defer gpa.free(rendered);
+        try std.testing.expectEqualStrings("hi</s>", rendered);
+    }
 
-    // Allowlisted --chat-template file loads with model_dir special tokens (eos_token="</s>").
+    // Standard --chat-template file loads with model_dir special tokens (eos_token="</s>").
     const listed_path = try std.fmt.allocPrint(gpa, "{s}/chat_template.jinja", .{model_dir});
     defer gpa.free(listed_path);
-    var file_tpl = try qt.Template.openFileForModelDir(gpa, &lib, listed_path, model_dir);
+    var file_tpl = try qt.Template.openFileForModelDir(gpa, listed_path, model_dir);
     defer file_tpl.deinit();
 
-    var qt_tok = try qt.Tokenizer.openModelDir(gpa, &lib, model_dir);
+    var qt_tok = try qt.Tokenizer.openModelDir(io, gpa, model_dir);
     defer qt_tok.deinit();
-    var qt_tpl = try qt.Template.openModelDir(gpa, &lib, model_dir, null);
+    var qt_tpl = try qt.Template.openModelDir(gpa, model_dir, null);
     defer qt_tpl.deinit();
 
     // Emitted output tokens: "H", "i", "!" (IDs 7, 8, 21)
@@ -403,7 +402,7 @@ test "quickserve+quicktok: D5/D6 /v1/completions injection guard, D4/D10 /v1/cha
     }
 
     // 2. /v1/chat/completions D4/D5/D6/D10: text-part array flattened by quicktok D10 normalizer,
-    //    rendered with allowlisted TinyLlama template, encoded with CHAT_ENCODE_OPTS:
+    //    rendered with TinyLlama template, encoded with CHAT_ENCODE_OPTS:
     //    - NO extra <bos> (ID 1) added by post-processor (zero double-BOS)
     //    - Control tokens <|user|> (4), </s> (3), <|assistant|> (5) recognized as special IDs!
     {
@@ -455,7 +454,7 @@ test "quickserve+quicktok: D5/D6 /v1/completions injection guard, D4/D10 /v1/cha
     //    Non-empty `tools` selects `tool_use`; `tools: []`, `tools: null`, and omitted `tools`
     //    all select `default`.
     {
-        var smol_tpl = try qt.Template.open(&lib, SMOLLM2_TEMPLATE, null);
+        var smol_tpl = try qt.Template.open(gpa, SMOLLM2_TEMPLATE, null);
         defer smol_tpl.deinit();
         const dual_tpl = qs.ChatTemplate.initQuicktok(&smol_tpl, &qt_tpl);
 
@@ -519,10 +518,7 @@ test "quickserve+quicktok: P6 stateful DecodeStream strips Metaspace leading spa
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    var lib = try qt.Library.open(test_opts.quicktok_lib_path);
-    defer lib.close();
-
-    var qt_tok = try qt.Tokenizer.openJsonBytes(&lib, METASPACE_TOKENIZER_JSON);
+    var qt_tok = try qt.Tokenizer.openJsonBytes(io, gpa, METASPACE_TOKENIZER_JSON);
     defer qt_tok.deinit();
 
     // Emitted tokens: <s> (1, skipped), ▁Hello (15 -> "Hello" without leading space),

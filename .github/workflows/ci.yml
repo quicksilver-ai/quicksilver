@@ -161,6 +161,11 @@ jobs:
           rm -f "$RUNNER_TEMP/mlx_metal.whl"
           echo "Verified mlx-metal offline (sha256=${{ steps.mlx-wheel-pin.outputs.sha256 }})"
 
+      - name: Materialize pinned quicktok vendor adapter via qpk
+        run: |
+          zig build qpk -Doptimize=ReleaseFast
+          bash scripts/quicktok/fetch-adapter.sh ./zig-out/bin/qpk
+
       - name: Headless unit tests & TSan (`QS_EAGER_V2=0` default and `QS_EAGER_V2=1`)
         run: |
           zig build test
@@ -185,8 +190,8 @@ jobs:
       - name: Quickengine registry ThreadSanitizer race tests (`zig build quickengine-tsan-test`)
         run: zig build quickengine-tsan-test
 
-      - name: Quickserve CLI build & ThreadSanitizer race tests (`zig build quickserve quickserve-tsan-test`)
-        run: zig build quickserve quickserve-tsan-test
+      - name: Quickserve & Quicktok CLI build & ThreadSanitizer race tests
+        run: zig build quickserve quickserve-tsan-test quicktok-tsan-test quickserve-quicktok-test quickserve-quicktok-tsan-test
 
       - name: Build `libquicksilver` (`qs_ext_*` C ABI)
         run: zig build lib -Doptimize=ReleaseFast
