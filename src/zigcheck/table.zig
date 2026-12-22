@@ -9309,4 +9309,116 @@ pub const rows = [_]Row{
         .include_tests = false,
         .rule = .{ .no_raw_mul_in_len_guard = {} },
     },
+    .{
+        // Owner T2 (#469): every in-scope `.zig` file in the repository containing a `test`
+        // declaration must be a root registered through `addQsTest` in root `build.zig` or
+        // transitively referenced from a reached file via relative `@import("...zig")` edges.
+        .id = "T-REACH",
+        .added_by = "area9-469",
+        .scope = &.{""},
+        .owners = &.{
+            .{ .path = "build.zig", .decl = "addQsTest" },
+        },
+        .allow = &.{
+            .{
+                .site = .{ .path = "src/cuda_mlx_test.zig" },
+                .name = "unreached_test",
+                .count = 1,
+                .reason = "CUDA op tests deferred with CUDA backend track (#295)",
+                .remover = "#295: wire cuda-test-build root in build.zig when CUDA backend resumes",
+            },
+            .{
+                .site = .{ .path = "src/cuda_ops_test.zig" },
+                .name = "unreached_test",
+                .count = 1,
+                .reason = "CUDA op tests deferred with CUDA backend track (#295)",
+                .remover = "#295: wire cuda-test-build root in build.zig when CUDA backend resumes",
+            },
+            .{
+                .site = .{ .path = "scripts/ci/gpu-test-runner-fixture.zig" },
+                .name = "unreached_test",
+                .count = 1,
+                .reason = "compile-only CI fixture compiled directly by .github/workflows/ci.yml to test scripts/ci/run-gpu-tests.py",
+                .remover = "remove if gpu-test-runner-fixture.zig moves into build.zig addQsTest",
+            },
+            .{
+                .site = .{ .path = "tests/consumer/main.zig" },
+                .name = "unreached_test",
+                .count = 1,
+                .reason = "standalone downstream consumer fixture built and tested by its own build.zig via scripts/test-consumer-fixture.sh",
+                .remover = "permanent: external consumer package fixture must stay outside root build.zig",
+            },
+        },
+        .include_tests = true,
+        .rule = .{
+            .tests_reached = .{},
+        },
+    },
+    .{
+        // Single license-gate caller boundary (license-gate rev 3 Invariant 4, #250/#1008):
+        // confines `publishLicenseGate` to `publish_gate.zig`, `main.zig:validatePublishPackage`,
+        // and `main.zig:cmdLicenses` (zero allow entries).
+        .id = "LG-1",
+        .added_by = "license-gate-r3",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/publish_gate.zig" },
+            .{ .path = "packages/quickpack/src/main.zig", .decl = "validatePublishPackage" },
+            .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdLicenses" },
+        },
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "publishLicenseGate" },
+                },
+            },
+        },
+    },
+    .{
+        // Single license-gate decider boundary (license-gate rev 3 Invariant 4, #250/#1008):
+        // confines `checkPackageTree`, `checkPackageLicense`, and `coverEntry` to `license.zig`
+        // and `publish_gate.zig` (zero allow entries; tests excluded).
+        .id = "LG-2",
+        .added_by = "license-gate-r3",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/license.zig" },
+            .{ .path = "packages/quickpack/src/publish_gate.zig" },
+        },
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "checkPackageTree" },
+                    .{ .exact = "checkPackageLicense" },
+                    .{ .exact = "coverEntry" },
+                },
+            },
+        },
+    },
+    .{
+        // Single license-policy reader boundary (license-gate rev 3 D1 / Invariant 4, #250/#1008):
+        // forbids reading `license_policy` outside manifest parsing, `validatePublishPackage`,
+        // and `cmdLicenses` (`install`/`adapt`/`scan` never read it).
+        .id = "LG-3",
+        .added_by = "license-gate-r3",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/manifest.zig" },
+            .{ .path = "packages/quickpack/src/main.zig", .decl = "validatePublishPackage" },
+            .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdLicenses" },
+        },
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "license_policy" },
+                },
+            },
+        },
+    },
 };

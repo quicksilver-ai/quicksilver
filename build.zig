@@ -2692,6 +2692,8 @@ pub fn build(b: *std.Build) void {
 
     const kg_common_tests = addQsTest(b, "quickgroup-common-test", kg_common_mod, filters);
     const run_kg_common = b.addRunArtifact(kg_common_tests);
+    const kg_common_hdr_tests = addQsTest(b, "quickgroup-common-header-test", kg_common_hdr_mod, filters);
+    const run_kg_common_hdr = b.addRunArtifact(kg_common_hdr_tests);
     const metal_verify_tests = addQsTest(b, "metal-verify-record-test", core.metal_verify_record, filters);
     const run_metal_verify = b.addRunArtifact(metal_verify_tests);
 
@@ -2727,6 +2729,7 @@ pub fn build(b: *std.Build) void {
 
     const kg_common_step = b.step("quickgroup-common-test", "Run quickgroup-common header, PTX emit, and Wave64 harness tests");
     kg_common_step.dependOn(&run_kg_common.step);
+    kg_common_step.dependOn(&run_kg_common_hdr.step);
     kg_common_step.dependOn(&run_metal_verify.step);
     kg_common_step.dependOn(&run_w64_precise.step);
     kg_common_step.dependOn(&run_w64_fast.step);
@@ -3169,11 +3172,7 @@ pub fn build(b: *std.Build) void {
     const install_rdna_hsa_parity = b.addInstallArtifact(rdna_hsa_parity_exe, .{});
     b.step("qs-rdna-hsa-parity", "Build standalone direct-ROCr HSA parity harness for RDNA kernel groups").dependOn(&install_rdna_hsa_parity.step);
 
-    const rdna_hsa_parity_tests = b.addTest(.{
-        .filters = filters,
-        .name = "rdna-hsa-parity-test",
-        .root_module = rdna_hsa_parity_mod,
-    });
+    const rdna_hsa_parity_tests = addQsTest(b, "rdna-hsa-parity-test", rdna_hsa_parity_mod, filters);
     const run_rdna_hsa_parity_tests = b.addRunArtifact(rdna_hsa_parity_tests);
     const rdna_hsa_parity_test_step = b.step("rdna-hsa-parity-test", "Run headless mock-HSA parity harness unit tests");
     rdna_hsa_parity_test_step.dependOn(&run_rdna_hsa_parity_tests.step);
@@ -3508,7 +3507,7 @@ pub fn build(b: *std.Build) void {
     b.step("qwen4-fus-parity-build", "Build the qwen4-fus-parity Metal GPU test binary").dependOn(&b.addInstallArtifact(qwen4_parity_tests, .{}).step);
 
     // Headless PROVENANCE.tsv SHA-256 + qwen4 harness unit tests run on every `zig build test` (zero GPU work).
-    const qwen4_prov_tests = addQsTest(b, "qwen4-fus-provenance", qwen4_parity_mod, &.{ "PROVENANCE.tsv", "qwen4_fus_unit:" });
+    const qwen4_prov_tests = addQsTest(b, "qwen4-fus-provenance", qwen4_parity_mod, &.{ "PROVENANCE.tsv", "qwen4_fus_unit:", "sign_lut" });
     const run_qwen4_prov = b.addRunArtifact(qwen4_prov_tests);
     test_step.dependOn(&run_qwen4_prov.step);
 
