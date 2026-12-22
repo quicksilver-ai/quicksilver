@@ -539,6 +539,14 @@ kernel void qs_bin_f16(
     if (tid >= p.total) return;
     int64_t oa, ob;
     qs_decode_bcast2(tid, p, oa, ob);
+    if (p.op == 5u) {
+        out[tid] = as_type<half>(qs_fmax_mlx_gt_f16_bits(as_type<ushort>(a[oa]), as_type<ushort>(b[ob])));
+        return;
+    }
+    if (p.op == 6u) {
+        out[tid] = as_type<half>(qs_fmin_mlx_lt_f16_bits(as_type<ushort>(a[oa]), as_type<ushort>(b[ob])));
+        return;
+    }
     out[tid] = half(qs_apply_bin_f<half>(float(a[oa]), float(b[ob]), p.op));
 }
 

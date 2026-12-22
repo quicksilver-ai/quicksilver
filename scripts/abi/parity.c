@@ -492,14 +492,24 @@ static void f_fedges_sin(const row *r){ note_input(r,r->dt); mlx_array x=make_fe
 static void f_fedges_cos(const row *r){ note_input(r,r->dt); mlx_array x=make_fedges(r,0); RUN(mlx_cos(&y,x,s)); release(x); }
 static void f_edges_sin(const row *r){ note_input(r,r->dt); mlx_array x=make_edges(r,0); RUN(mlx_sin(&y,x,s)); release(x); }
 static void f_edges_cos(const row *r){ note_input(r,r->dt); mlx_array x=make_edges(r,0); RUN(mlx_cos(&y,x,s)); release(x); }
-// #1190 float ordering edge inputs: NaN, both +-0 orders, and +-inf in f32, bf16, and f16.
+// #1190 float ordering edge inputs: NaN (incl. -NaN and payload NaN), both +-0 orders, and +-inf.
 static mlx_array make_float_bits(mlx_dtype dt,const int *dims,int rank,const float *vals,size_t n) {
     unsigned char *data=malloc(n*4+1);
     for(size_t i=0;i<n;i++){
         float v=vals[i];
         switch(dt){
             case MLX_FLOAT32: memcpy(data+4*i,&v,4); break;
-            case MLX_FLOAT16: { _Float16 h=(_Float16)v; memcpy(data+2*i,&h,2); break; }
+            case MLX_FLOAT16: {
+                uint32_t u; memcpy(&u,&v,4);
+                uint16_t h;
+                if((u&0x7fffffffu)>0x7f800000u){
+                    h=(uint16_t)(((u>>16)&0x8000u)|0x7e00u|((u>>13)&0x03ffu));
+                } else {
+                    _Float16 hf=(_Float16)v; memcpy(&h,&hf,2);
+                }
+                memcpy(data+2*i,&h,2);
+                break;
+            }
             case MLX_BFLOAT16: { uint16_t b=bf16_bits(v); memcpy(data+2*i,&b,2); break; }
             default: fprintf(stderr,"no float order bits for dtype %d\n",dt); exit(3);
         }
@@ -508,11 +518,19 @@ static mlx_array make_float_bits(mlx_dtype dt,const int *dims,int rank,const flo
     free(data);
     return a;
 }
-static const float order_vals[7]={-INFINITY,-1.5f,-0.f,0.f,1.5f,INFINITY,NAN};
+static float order_val_at(int idx) {
+    // 9 values: -inf, -1.5, -0, +0, +1.5, +inf, +qNaN, -qNaN, +payload qNaN (f16 0x7e05).
+    static const uint32_t bits[9]={
+        0xff800000u,0xbfc00000u,0x80000000u,0x00000000u,0x3fc00000u,
+        0x7f800000u,0x7fc00000u,0xffc00000u,0x7fc0a000u};
+    float f;
+    memcpy(&f,&bits[idx%9],4);
+    return f;
+}
 static mlx_array make_order_pairs(const row *r,int which) {
     int n=r->dims[0];
     float *vals=malloc((size_t)n*sizeof(float));
-    for(int i=0;i<n;i++) vals[i]=which==0?order_vals[(i/7)%7]:order_vals[i%7];
+    for(int i=0;i<n;i++) vals[i]=which==0?order_val_at(i/9):order_val_at(i%9);
     mlx_array a=make_float_bits(r->dt,r->dims,1,vals,(size_t)n);
     free(vals);
     return a;
@@ -521,12 +539,13 @@ static void f_order_maximum(const row *r){ note_input(r,r->dt); mlx_array x=make
 static void f_order_minimum(const row *r){ note_input(r,r->dt); mlx_array x=make_order_pairs(r,0),b=make_order_pairs(r,1); RUN(mlx_minimum(&y,x,b,s)); release(x); release(b); }
 static void f_order_clip(const row *r) {
     note_input(r,r->dt);
-    static const float xs[12]={NAN,0.f,0.f,-0.f,0.f,-0.f,0.f,-INFINITY,INFINITY,-2.f,2.f,-0.f};
-    static const float los[12]={-1.f,NAN,-1.f,0.f,-0.f,-1.f,-1.f,-1.f,-1.f,-1.f,-1.f,-0.f};
-    static const float his[12]={1.f,1.f,NAN,1.f,1.f,0.f,-0.f,1.f,1.f,1.f,1.f,0.f};
+    const float qnan=order_val_at(6),nnan=order_val_at(7),pnan=order_val_at(8);
+    const float xs[15]={qnan,nnan,pnan,0.f,0.f,0.f,-0.f,0.f,-0.f,0.f,-INFINITY,INFINITY,-2.f,2.f,-0.f};
+    const float los[15]={-1.f,-1.f,-1.f,nnan,pnan,-1.f,0.f,-0.f,-1.f,-1.f,-1.f,-1.f,-1.f,-1.f,-0.f};
+    const float his[15]={1.f,1.f,1.f,1.f,1.f,nnan,1.f,1.f,0.f,-0.f,1.f,1.f,1.f,1.f,0.f};
     int n=r->dims[0];
     float *xv=malloc((size_t)n*sizeof(float)),*lv=malloc((size_t)n*sizeof(float)),*hv=malloc((size_t)n*sizeof(float));
-    for(int i=0;i<n;i++){ xv[i]=xs[i%12]; lv[i]=los[i%12]; hv[i]=his[i%12]; }
+    for(int i=0;i<n;i++){ xv[i]=xs[i%15]; lv[i]=los[i%15]; hv[i]=his[i%15]; }
     mlx_array x=make_float_bits(r->dt,r->dims,1,xv,(size_t)n);
     mlx_array lo=make_float_bits(r->dt,r->dims,1,lv,(size_t)n);
     mlx_array hi=make_float_bits(r->dt,r->dims,1,hv,(size_t)n);

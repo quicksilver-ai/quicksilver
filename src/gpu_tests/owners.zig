@@ -283,14 +283,16 @@ fn fminMlxLeBitsRef(a_bits: u32, b_bits: u32) u32 {
 }
 
 fn fmaxMlxGtBitsRef(a_bits: u32, b_bits: u32) u32 {
-    if (isNanF32Bits(a_bits) or isNanF32Bits(b_bits)) return 0x7FC0_0000;
+    if (isNanF32Bits(a_bits)) return a_bits;
+    if (isNanF32Bits(b_bits)) return b_bits;
     const a: f32 = @bitCast(a_bits);
     const b: f32 = @bitCast(b_bits);
     return if (a > b) a_bits else b_bits;
 }
 
 fn fminMlxLtBitsRef(a_bits: u32, b_bits: u32) u32 {
-    if (isNanF32Bits(a_bits) or isNanF32Bits(b_bits)) return 0x7FC0_0000;
+    if (isNanF32Bits(a_bits)) return a_bits;
+    if (isNanF32Bits(b_bits)) return b_bits;
     const a: f32 = @bitCast(a_bits);
     const b: f32 = @bitCast(b_bits);
     return if (a < b) a_bits else b_bits;

@@ -826,12 +826,48 @@ QS_FUNC QS_FORCEINLINE float qs_fmin_mlx_le(float a, float b) {
 #endif
 }
 // Binary elementwise max/min matching MLX binary_ops.h Maximum(a, b) / Minimum(a, b) and clip:
-// propagates canonical quiet NaN; selects second arg `b` on == ties (including -0/+0).
+// preserves `a`'s NaN bits if `a` is NaN, else `b`'s NaN bits if `b` is NaN;
+// selects second arg `b` on == ties (including -0/+0).
 QS_FUNC QS_FORCEINLINE float qs_fmax_mlx_gt(float a, float b) {
-    return qs_fmax_mlx_ge(b, a);
+    const qs_u32 ua = qs_f32_to_bits(a);
+    const qs_u32 ub = qs_f32_to_bits(b);
+    if (qs_isnan_f32_bits(ua)) return qs_bits_to_f32(ua);
+    if (qs_isnan_f32_bits(ub)) return qs_bits_to_f32(ub);
+#if defined(QS_FAST_MATH)
+    return qs_bits_to_f32((qs_f32_bits_to_order_key(ua) > qs_f32_bits_to_order_key(ub)) ? ua : ub);
+#else
+    return (a > b) ? a : b;
+#endif
 }
 QS_FUNC QS_FORCEINLINE float qs_fmin_mlx_lt(float a, float b) {
-    return qs_fmin_mlx_le(b, a);
+    const qs_u32 ua = qs_f32_to_bits(a);
+    const qs_u32 ub = qs_f32_to_bits(b);
+    if (qs_isnan_f32_bits(ua)) return qs_bits_to_f32(ua);
+    if (qs_isnan_f32_bits(ub)) return qs_bits_to_f32(ub);
+#if defined(QS_FAST_MATH)
+    return qs_bits_to_f32((qs_f32_bits_to_order_key(ua) < qs_f32_bits_to_order_key(ub)) ? ua : ub);
+#else
+    return (a < b) ? a : b;
+#endif
+}
+// Native f16 bitwise max/min matching MLX binary_ops.h Maximum<half> / Minimum<half>:
+// preserves f16 NaN sign and payload without hardware half<->float canonicalization.
+QS_FUNC QS_FORCEINLINE bool qs_isnan_f16_bits(qs_u16 u) {
+    return (u & 0x7FFFu) > 0x7C00u;
+}
+QS_FUNC QS_FORCEINLINE qs_u16 qs_f16_bits_to_order_key(qs_u16 u) {
+    if ((u & 0x7FFFu) == 0u) return 0x8000u;
+    return ((u & 0x8000u) != 0u) ? (qs_u16)(~u) : (qs_u16)(u ^ 0x8000u);
+}
+QS_FUNC QS_FORCEINLINE qs_u16 qs_fmax_mlx_gt_f16_bits(qs_u16 ua, qs_u16 ub) {
+    if (qs_isnan_f16_bits(ua)) return ua;
+    if (qs_isnan_f16_bits(ub)) return ub;
+    return (qs_f16_bits_to_order_key(ua) > qs_f16_bits_to_order_key(ub)) ? ua : ub;
+}
+QS_FUNC QS_FORCEINLINE qs_u16 qs_fmin_mlx_lt_f16_bits(qs_u16 ua, qs_u16 ub) {
+    if (qs_isnan_f16_bits(ua)) return ua;
+    if (qs_isnan_f16_bits(ub)) return ub;
+    return (qs_f16_bits_to_order_key(ua) < qs_f16_bits_to_order_key(ub)) ? ua : ub;
 }
 // Deterministic 32-lane SIMD max/min (lane 0 output) matching MLX NaN propagation
 // and strict lowest-lane-wins ±0 tie-breaking via ascending-stride shuffle-down.

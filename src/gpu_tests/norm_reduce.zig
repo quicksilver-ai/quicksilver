@@ -1976,21 +1976,27 @@ fn orderFminLe(a_bits: u32, b_bits: u32) u32 {
 }
 
 fn orderFmaxGt(a_bits: u32, b_bits: u32) u32 {
-    if (orderIsNanF32(a_bits) or orderIsNanF32(b_bits)) return 0x7FC0_0000;
+    if (orderIsNanF32(a_bits)) return a_bits;
+    if (orderIsNanF32(b_bits)) return b_bits;
     const a: f32 = @bitCast(a_bits);
     const b: f32 = @bitCast(b_bits);
     return if (a > b) a_bits else b_bits;
 }
 
 fn orderFminLt(a_bits: u32, b_bits: u32) u32 {
-    if (orderIsNanF32(a_bits) or orderIsNanF32(b_bits)) return 0x7FC0_0000;
+    if (orderIsNanF32(a_bits)) return a_bits;
+    if (orderIsNanF32(b_bits)) return b_bits;
     const a: f32 = @bitCast(a_bits);
     const b: f32 = @bitCast(b_bits);
     return if (a < b) a_bits else b_bits;
 }
 
 fn f32BitsToF16Bits(bits: u32) u16 {
-    if (orderIsNanF32(bits)) return 0x7E00;
+    if (orderIsNanF32(bits)) {
+        const sign: u16 = @intCast((bits >> 16) & 0x8000);
+        const payload: u16 = @intCast((bits >> 13) & 0x03FF);
+        return sign | 0x7E00 | payload;
+    }
     const f: f32 = @bitCast(bits);
     const h: f16 = @floatCast(f);
     return @bitCast(h);
@@ -2035,9 +2041,10 @@ test "gpu: #1190 PR A float ordering exact (cummax, reduce max/min, binary max/m
     const NINF: u32 = 0xFF80_0000;
     const QNAN: u32 = 0x7FC0_0000;
     const NNAN: u32 = 0xFFC0_0000;
+    const PNAN: u32 = 0x7FC0_A000; // f16 0x7E05 payload NaN (exact in f32 and f16)
 
-    // 1. Binary maximum / minimum across all 8x8 pairs in f32, bf16, f16.
-    const vals = [_]u32{ NINF, NEG2, NEG0, POS0, POS1, POS2, PINF, QNAN };
+    // 1. Binary maximum / minimum across all 10x10 pairs (incl. -qNaN and payload qNaN) in f32, bf16, f16.
+    const vals = [_]u32{ NINF, NEG2, NEG0, POS0, POS1, POS2, PINF, QNAN, NNAN, PNAN };
     const npairs = vals.len * vals.len;
     var pair_a_f32: [npairs]u32 = undefined;
     var pair_b_f32: [npairs]u32 = undefined;
@@ -2102,11 +2109,11 @@ test "gpu: #1190 PR A float ordering exact (cummax, reduce max/min, binary max/m
         }
     }
 
-    // 2. clip(a, lo, hi) on NaN in any operand, both +-0 orders, and +-inf (f32, bf16, f16).
+    // 2. clip(a, lo, hi) on NaN (-qNaN, +payload qNaN) in any operand, both +-0 orders, and +-inf (f32, bf16, f16).
     {
-        const cx = [_]u32{ QNAN, POS0, POS0, NEG0, POS0, NEG0, POS0, NINF, PINF, NEG2, POS2, NEG0 };
-        const clo = [_]u32{ NEG1, QNAN, NEG1, POS0, NEG0, NEG1, NEG1, NEG1, NEG1, NEG1, NEG1, NEG0 };
-        const chi = [_]u32{ POS1, POS1, QNAN, POS1, POS1, POS0, NEG0, POS1, POS1, POS1, POS1, POS0 };
+        const cx = [_]u32{ QNAN, NNAN, PNAN, POS0, POS0, POS0, NEG0, POS0, NEG0, POS0, NINF, PINF, NEG2, POS2, NEG0 };
+        const clo = [_]u32{ NEG1, NEG1, NEG1, NNAN, PNAN, NEG1, POS0, NEG0, NEG1, NEG1, NEG1, NEG1, NEG1, NEG1, NEG0 };
+        const chi = [_]u32{ POS1, POS1, POS1, POS1, POS1, NNAN, POS1, POS1, POS0, NEG0, POS1, POS1, POS1, POS1, POS0 };
         const nclip = cx.len;
         const dims = [_]c_int{@intCast(nclip)};
         var want_clip: [nclip]u32 = undefined;
@@ -2153,15 +2160,15 @@ test "gpu: #1190 PR A float ordering exact (cummax, reduce max/min, binary max/m
         }
     }
 
-    // 3. Reduce max/min: small (R=17) and tree (R=64, R=300) in f32, bf16, f16.
-    for ([_]usize{ 17, 64, 300 }) |R| {
-        const rows: usize = 8;
+    // 3. Reduce max/min: small (R=17) and tree (R=64, R=300, R=2048 exercising 4-way unroll) in f32, bf16, f16.
+    for ([_]usize{ 17, 64, 300, 2048 }) |R| {
+        const rows: usize = 12;
         const data_f32 = try std.testing.allocator.alloc(u32, rows * R);
         defer std.testing.allocator.free(data_f32);
         for (0..rows) |r| {
             const fill: u32 = switch (r) {
-                0, 1, 2, 3, 7 => NEG1,
-                4 => POS1,
+                0, 1, 2, 3, 7, 10, 11 => NEG1,
+                4, 8, 9 => POS1,
                 5 => POS0,
                 6 => PINF,
                 else => POS0,
@@ -2194,6 +2201,16 @@ test "gpu: #1190 PR A float ordering exact (cummax, reduce max/min, binary max/m
         const bidx: usize = if (R >= 64) 31 else 15;
         data_f32[7 * R + bidx] = NEG0;
         data_f32[7 * R + bidx + 1] = POS0;
+        // Rows 8..11: same-thread tid=0 +-0 tie in both orders (stride 256 for tree R>=300, 1 otherwise).
+        const tstride: usize = if (R >= 300) 256 else 1;
+        data_f32[8 * R + 0] = POS0;
+        data_f32[8 * R + tstride] = NEG0;
+        data_f32[9 * R + 0] = NEG0;
+        data_f32[9 * R + tstride] = POS0;
+        data_f32[10 * R + 0] = POS0;
+        data_f32[10 * R + tstride] = NEG0;
+        data_f32[11 * R + 0] = NEG0;
+        data_f32[11 * R + tstride] = POS0;
 
         var want_rmax: [rows]u32 = undefined;
         var want_rmin: [rows]u32 = undefined;
