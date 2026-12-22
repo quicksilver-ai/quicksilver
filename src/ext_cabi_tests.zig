@@ -880,3 +880,281 @@ test "ext_cabi: 27 qs_ext_register_op and qs_ext_invoke_op enforce MAX_OP_INPUTS
     try expectFreshError();
     try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "MAX_OP_OUTPUTS") != null);
 }
+
+test "ext_cabi: 28 qs_mlx_prewarm_pool clears stale error on budget 0 and explains every 0-byte failure (#396)" {
+    qs.mlx.shutdown();
+
+    // 1. budget_bytes == 0 is a strict no-op: returns 0 and clears stale last error.
+    seedStale();
+    try std.testing.expectEqual(@as(usize, 0), c_abi.qs_mlx_prewarm_pool(0));
+    try expectCleared();
+
+    // 2. Headless runtime tests covering success + every 0-byte failure reason (works on macOS + Linux).
+    const Fake = struct {
+        var fail_alloc: std.atomic.Value(bool) = .init(false);
+        var res_commits: std.atomic.Value(u32) = .init(0);
+        var ledger = qs.MemoryLedger.init(std.math.maxInt(u64));
+
+        fn devRelease(_: *anyopaque) void {}
+        fn streamRelease(_: *anyopaque) void {}
+        fn bufAlloc(_: *anyopaque, len: usize, domain: ext.MemoryDomain) ext.Error!qs.backend.RawBuffer {
+            if (fail_alloc.load(.acquire)) return ext.Error.BufferAllocFailed;
+            return .{ .raw = @ptrFromInt(0x1234), .host_ptr = null, .len = len, .domain = domain };
+        }
+        fn bufRelease(_: *anyopaque) void {}
+        fn evtCreate(_: *anyopaque) ext.Error!*anyopaque {
+            return @ptrFromInt(0x4000);
+        }
+        fn evtRelease(_: *anyopaque) void {}
+        fn evtValue(_: *anyopaque) u64 {
+            return 0;
+        }
+        fn evtSignalCpu(_: *anyopaque, _: u64) void {}
+        fn fakeResAdd(_: *anyopaque, _: *anyopaque) void {}
+        fn fakeResRemove(_: *anyopaque, _: *anyopaque) void {}
+        fn fakeResCommit(_: *anyopaque) void {
+            _ = res_commits.fetchAdd(1, .acq_rel);
+        }
+    };
+    Fake.fail_alloc.store(false, .release);
+    Fake.res_commits.store(0, .release);
+
+    var vt: qs.backend.VTable = undefined;
+    vt.kind = .cuda;
+    vt.deviceRelease = Fake.devRelease;
+    vt.streamRelease = Fake.streamRelease;
+    vt.bufferAlloc = Fake.bufAlloc;
+    vt.bufferRelease = Fake.bufRelease;
+    vt.bufferPurge = null;
+    vt.eventCreate = Fake.evtCreate;
+    vt.eventRelease = Fake.evtRelease;
+    vt.eventValue = Fake.evtValue;
+    vt.eventSignalCpu = Fake.evtSignalCpu;
+    vt.residencyAdd = Fake.fakeResAdd;
+    vt.residencyRemove = Fake.fakeResRemove;
+    vt.residencyCommit = Fake.fakeResCommit;
+
+    const hc = try ext.HoldContext.createForQueue(
+        @ptrFromInt(0x2000),
+        Fake.fakeResAdd,
+        Fake.fakeResRemove,
+        Fake.fakeResCommit,
+        &Fake.ledger,
+    );
+    var env = try qs.config.snapshot();
+    env.warm_pool_bytes = 0;
+    const ctx_val: qs.Context = .{
+        .allocator = std.testing.allocator,
+        .dev = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .cuda }, .env = env },
+        .queue = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) },
+        .pipelines = qs.PipelineCache.init(std.testing.allocator),
+        .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &vt, hc),
+        .hold_ctx = hc,
+    };
+    const rt = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(ctx_val);
+    defer qs.mlx.shutdown();
+    const pool = qs.mlx.slice_a_test.runtimePoolForTest(rt);
+
+    // 2a. Budget smaller than minimum warm slab (64 KiB) returns 0 with diagnostic.
+    seedStale();
+    try std.testing.expectEqual(@as(usize, 0), c_abi.qs_mlx_prewarm_pool(1024));
+    try expectFreshError();
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "minimum warm slab") != null);
+
+    // 2b. Valid budget warms slabs and clears stale error.
+    seedStale();
+    try std.testing.expectEqual(@as(usize, 64 * 1024), c_abi.qs_mlx_prewarm_pool(64 * 1024));
+    try expectCleared();
+
+    // 2c. Pool already at cache limit returns 0 with diagnostic.
+    _ = pool.setCacheLimit(64 * 1024);
+    seedStale();
+    try std.testing.expectEqual(@as(usize, 0), c_abi.qs_mlx_prewarm_pool(64 * 1024));
+    try expectFreshError();
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "cache limit") != null);
+
+    // 2d. Remaining cache headroom below minimum warm slab (96 KiB limit, 64 KiB pooled -> 32 KiB left).
+    _ = pool.setCacheLimit(96 * 1024);
+    seedStale();
+    try std.testing.expectEqual(@as(usize, 0), c_abi.qs_mlx_prewarm_pool(64 * 1024));
+    try expectFreshError();
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "remaining cache headroom") != null);
+
+    // 2e. Cache limit == 0 returns 0 with diagnostic.
+    _ = pool.setCacheLimit(0);
+    seedStale();
+    try std.testing.expectEqual(@as(usize, 0), c_abi.qs_mlx_prewarm_pool(1024 * 1024));
+    try expectFreshError();
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "cache limit is 0") != null);
+
+    // 2f. Allocation failure on first slab returns 0 with diagnostic.
+    _ = pool.setCacheLimit(16 * 1024 * 1024);
+    Fake.fail_alloc.store(true, .release);
+    seedStale();
+    try std.testing.expectEqual(@as(usize, 0), c_abi.qs_mlx_prewarm_pool(1024 * 1024));
+    try expectFreshError();
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "failed to allocate") != null);
+}
+
+test "ext_cabi: 29 qs_mlx_commit_residency clears stale error pre-init and commits when runtime is active (#396)" {
+    qs.mlx.shutdown();
+
+    // Pre-init: strictly infallible no-op that clears stale error.
+    seedStale();
+    c_abi.qs_mlx_commit_residency();
+    try expectCleared();
+
+    const Fake = struct {
+        var res_commits: std.atomic.Value(u32) = .init(0);
+        var ledger = qs.MemoryLedger.init(std.math.maxInt(u64));
+
+        fn devRelease(_: *anyopaque) void {}
+        fn streamRelease(_: *anyopaque) void {}
+        fn bufAlloc(_: *anyopaque, len: usize, domain: ext.MemoryDomain) ext.Error!qs.backend.RawBuffer {
+            return .{ .raw = @ptrFromInt(0x1234), .host_ptr = null, .len = len, .domain = domain };
+        }
+        fn bufRelease(_: *anyopaque) void {}
+        fn evtCreate(_: *anyopaque) ext.Error!*anyopaque {
+            return @ptrFromInt(0x4000);
+        }
+        fn evtRelease(_: *anyopaque) void {}
+        fn evtValue(_: *anyopaque) u64 {
+            return 0;
+        }
+        fn evtSignalCpu(_: *anyopaque, _: u64) void {}
+        fn fakeResAdd(_: *anyopaque, _: *anyopaque) void {}
+        fn fakeResRemove(_: *anyopaque, _: *anyopaque) void {}
+        fn fakeResCommit(_: *anyopaque) void {
+            _ = res_commits.fetchAdd(1, .acq_rel);
+        }
+    };
+    Fake.res_commits.store(0, .release);
+
+    var vt: qs.backend.VTable = undefined;
+    vt.kind = .cuda;
+    vt.deviceRelease = Fake.devRelease;
+    vt.streamRelease = Fake.streamRelease;
+    vt.bufferAlloc = Fake.bufAlloc;
+    vt.bufferRelease = Fake.bufRelease;
+    vt.bufferPurge = null;
+    vt.eventCreate = Fake.evtCreate;
+    vt.eventRelease = Fake.evtRelease;
+    vt.eventValue = Fake.evtValue;
+    vt.eventSignalCpu = Fake.evtSignalCpu;
+    vt.residencyAdd = Fake.fakeResAdd;
+    vt.residencyRemove = Fake.fakeResRemove;
+    vt.residencyCommit = Fake.fakeResCommit;
+
+    const hc = try ext.HoldContext.createForQueue(
+        @ptrFromInt(0x2000),
+        Fake.fakeResAdd,
+        Fake.fakeResRemove,
+        Fake.fakeResCommit,
+        &Fake.ledger,
+    );
+    var env = try qs.config.snapshot();
+    env.warm_pool_bytes = 0;
+    const ctx_val: qs.Context = .{
+        .allocator = std.testing.allocator,
+        .dev = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .cuda }, .env = env },
+        .queue = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) },
+        .pipelines = qs.PipelineCache.init(std.testing.allocator),
+        .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &vt, hc),
+        .hold_ctx = hc,
+    };
+    _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(ctx_val);
+    defer qs.mlx.shutdown();
+
+    // Mark residency dirty so commitResident() invokes the backend hook.
+    _ = hc.addResident(@ptrFromInt(0x5000));
+    const before = Fake.res_commits.load(.acquire);
+    seedStale();
+    c_abi.qs_mlx_commit_residency();
+    try expectCleared();
+    try std.testing.expectEqual(before + 1, Fake.res_commits.load(.acquire));
+    _ = hc.evictResident(@ptrFromInt(0x5000));
+}
+
+test "ext_cabi: 30 qs_mlx_set_stream_cb_dispatches reports error pre-init and clears stale error when active (#396)" {
+    qs.mlx.shutdown();
+
+    // Pre-init: returns default 48 without persisting and sets fresh error explaining why.
+    seedStale();
+    try std.testing.expectEqual(
+        qs.FlushPolicy.defaults.decode_dispatches,
+        c_abi.qs_mlx_set_stream_cb_dispatches(128),
+    );
+    try expectFreshError();
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "not initialized") != null);
+
+    const Fake = struct {
+        var ledger = qs.MemoryLedger.init(std.math.maxInt(u64));
+
+        fn devRelease(_: *anyopaque) void {}
+        fn streamRelease(_: *anyopaque) void {}
+        fn bufAlloc(_: *anyopaque, len: usize, domain: ext.MemoryDomain) ext.Error!qs.backend.RawBuffer {
+            return .{ .raw = @ptrFromInt(0x1234), .host_ptr = null, .len = len, .domain = domain };
+        }
+        fn bufRelease(_: *anyopaque) void {}
+        fn evtCreate(_: *anyopaque) ext.Error!*anyopaque {
+            return @ptrFromInt(0x4000);
+        }
+        fn evtRelease(_: *anyopaque) void {}
+        fn evtValue(_: *anyopaque) u64 {
+            return 0;
+        }
+        fn evtSignalCpu(_: *anyopaque, _: u64) void {}
+        fn fakeResAdd(_: *anyopaque, _: *anyopaque) void {}
+        fn fakeResRemove(_: *anyopaque, _: *anyopaque) void {}
+        fn fakeResCommit(_: *anyopaque) void {}
+    };
+
+    var vt: qs.backend.VTable = undefined;
+    vt.kind = .cuda;
+    vt.deviceRelease = Fake.devRelease;
+    vt.streamRelease = Fake.streamRelease;
+    vt.bufferAlloc = Fake.bufAlloc;
+    vt.bufferRelease = Fake.bufRelease;
+    vt.bufferPurge = null;
+    vt.eventCreate = Fake.evtCreate;
+    vt.eventRelease = Fake.evtRelease;
+    vt.eventValue = Fake.evtValue;
+    vt.eventSignalCpu = Fake.evtSignalCpu;
+    vt.residencyAdd = Fake.fakeResAdd;
+    vt.residencyRemove = Fake.fakeResRemove;
+    vt.residencyCommit = Fake.fakeResCommit;
+
+    const hc = try ext.HoldContext.createForQueue(
+        @ptrFromInt(0x2000),
+        Fake.fakeResAdd,
+        Fake.fakeResRemove,
+        Fake.fakeResCommit,
+        &Fake.ledger,
+    );
+    var env = try qs.config.snapshot();
+    env.warm_pool_bytes = 0;
+    const ctx_val: qs.Context = .{
+        .allocator = std.testing.allocator,
+        .dev = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .cuda }, .env = env },
+        .queue = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) },
+        .pipelines = qs.PipelineCache.init(std.testing.allocator),
+        .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &vt, hc),
+        .hold_ctx = hc,
+    };
+    _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(ctx_val);
+    defer qs.mlx.shutdown();
+
+    // Active runtime: persists value, returns previous threshold, clears stale error.
+    seedStale();
+    try std.testing.expectEqual(@as(u32, 48), c_abi.qs_mlx_set_stream_cb_dispatches(512));
+    try expectCleared();
+
+    seedStale();
+    try std.testing.expectEqual(@as(u32, 512), c_abi.qs_mlx_set_stream_cb_dispatches(99999));
+    try expectCleared();
+
+    // 0 restores default (48) and returns the clamped previous value (8192).
+    seedStale();
+    try std.testing.expectEqual(@as(u32, 8192), c_abi.qs_mlx_set_stream_cb_dispatches(0));
+    try expectCleared();
+}

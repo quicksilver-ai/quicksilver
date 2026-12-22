@@ -1,5 +1,8 @@
 // Quicksilver Public C ABI — `ext.` Extensions, Multi-Backend Selection & Custom Op Registry (`libquicksilver`).
 // Drop-in `mlx_*` C ABI symbols are exported alongside `qs_ext_*` when built with `-Dexport-mlx-abi=true`.
+// Note: optional `mlx_*` drop-in exports preserve upstream `mlx-c` error-handler semantics
+// (`mlx_set_error_handler`) and do not populate `qs_ext_last_error()`. All `qs_*` exports
+// (including `qs_mlx_*`) clear `qs_ext_last_error()` on entry and populate it on failure.
 #ifndef QUICKSILVER_EXT_H
 #define QUICKSILVER_EXT_H
 
@@ -85,12 +88,17 @@ int qs_ext_get_math_order(void);
 
 // Generic SlabPool Warmbuffer: pre-allocates, page-faults, and registers Metal residency for a
 // balanced slab ladder (`64 KiB .. 64 MiB`) up to `budget_bytes`. Initializes the runtime lazily
-// if needed; returns total bytes warmed (or 0 on error / budget == 0).
+// if needed; returns total bytes warmed. When `budget_bytes == 0`, returns 0 and clears
+// `qs_ext_last_error()`; when `budget_bytes > 0` and 0 bytes are warmed (runtime init error,
+// cache limit 0 / exhausted, budget below minimum 64 KiB slab, or allocation failure), returns 0
+// with `qs_ext_last_error()` populated.
 size_t qs_mlx_prewarm_pool(size_t budget_bytes);
 // Commit any pending Metal residency updates (weights, aligned slabs, warm pool) immediately.
+// Strictly infallible (no-op when clean or before runtime initialization); clears `qs_ext_last_error()`.
 void qs_mlx_commit_residency(void);
 // Tune primary GPU stream eager CB dispatch threshold (0 restores default 48).
-// Returns previous value (or 48 without persisting if called before runtime initialization).
+// Returns previous value and clears `qs_ext_last_error()` when the runtime is active; if called
+// before runtime initialization, returns default 48 without persisting and sets `qs_ext_last_error()`.
 uint32_t qs_mlx_set_stream_cb_dispatches(uint32_t max_dispatches);
 // Explicitly declare which input buffer slots (bit `i` = input `i`, `0 <= i < num_inputs`,
 // `i < 31`) a custom Metal kernel (`mlx_fast_metal_kernel.ctx`) mutates in place (#875).

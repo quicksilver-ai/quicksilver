@@ -8572,10 +8572,11 @@ test "flush_policy: defaults, validate boundaries, withDecodeOverride, limitFor,
 
 test "mlx_compat: qs_mlx_set_stream_cb_dispatches pre-init returns default 48 without persisting" {
     // Headless unit test binary has not initialized `g_rt`.
-    const prev1 = qs.mlx.qs_mlx_set_stream_cb_dispatches(128);
-    const prev2 = qs.mlx.qs_mlx_set_stream_cb_dispatches(256);
+    const prev1 = qs.mlx.setStreamCbDispatches(128);
+    const prev2 = qs.mlx.setStreamCbDispatches(256);
     try std.testing.expectEqual(@as(u32, 48), prev1);
     try std.testing.expectEqual(@as(u32, 48), prev2);
+    try std.testing.expectError(qs.Error.BackendUnavailable, qs.mlx.qs_mlx_set_stream_cb_dispatches(128));
 }
 
 test "WaveEngine: independent ops overlap with zero barriers; RAW/WAR/WAW emit barriers" {

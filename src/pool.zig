@@ -69,6 +69,8 @@ const DEFAULT_WARM_SPECS = [_]WarmSpecImpl{
     .{ .bytes = 32 * 1024 * 1024, .count = 2 },
     .{ .bytes = 64 * 1024 * 1024, .count = 2 },
 };
+/// Smallest slab class in `DEFAULT_WARM_SPECS` (64 KiB); single owner for warm-pool minimum budget checks.
+pub const MIN_DEFAULT_WARM_BYTES: usize = DEFAULT_WARM_SPECS[0].bytes;
 pub const MAX_STREAMS: usize = 1;
 comptime {
     // Residency rev 3.0 Rule 9 (V12 / T12): same-stream FIFO reuse relies on a single GPU stream.
