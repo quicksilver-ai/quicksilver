@@ -129,11 +129,24 @@ pub inline fn finiteMinMax(src: []const f32) struct { lo: f32, hi: f32 } {
     return .{ .lo = lo, .hi = hi };
 }
 
+/// Exact bit-level UE8M0 scale selection (`ceil(log2(amax / max_code_val)) + 127`,
+/// clamped to `[0..254]`, `<= 0` -> `0`, non-finite -> `0xFF`).
+/// Matches stock MLX 0.33.0 `fp8.h` (`mx_scale_round_up`) and single-owner `qs_fmt_choose_e8m0`.
 pub fn chooseE8M0(amax: f32, max_code_val: f32) u8 {
-    if (amax <= 0.0 or !std.math.isFinite(amax)) return 127;
-    const ideal = @ceil(@log2(amax / max_code_val));
-    const clamped: i32 = @intFromFloat(std.math.clamp(ideal, -127.0, 127.0));
-    return @intCast(clamped + 127);
+    if (!std.math.isFinite(amax) or !std.math.isFinite(max_code_val) or max_code_val <= 0.0) return 0xFF;
+    const raw = amax / max_code_val;
+    const bits: u32 = @bitCast(raw);
+    const mag = bits & 0x7FFF_FFFF;
+    if (mag >= 0x7F80_0000) return 0xFF;
+    if ((bits & 0x8000_0000) != 0 or mag == 0) return 0;
+    if (mag >= 0x7F00_0000) return 254;
+    if (mag < 0x0080_0000) {
+        return if (mag <= 0x0040_0000) 0 else 1;
+    }
+    const e: u32 = mag >> 23;
+    const m: u32 = mag & 0x007F_FFFF;
+    if (m == 0) return @intCast(e);
+    return @intCast(@min(e + 1, 254));
 }
 
 pub inline fn decodeE8M0(e8m0: u8) f32 {

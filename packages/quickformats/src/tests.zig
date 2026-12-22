@@ -303,8 +303,9 @@ test "quickformats.codecs: ALL 27 formats match pre-move main golden SHA-256 byt
         .{ .fmt = .mxfp8_e4m3, .bytes = 528, .q_sha256 = "8a2b7a2d43f1590299d56bc86df21ac77b62b39fd020af370ac10586d9b3a351".*, .d_sha256 = "5f39a3d9613a15b4a72a7d5e7dbcf0a703bdabe0a7db70913cf9ced79282d7d3".* },
         // #401 RNE ties-to-even: x[42] = 5.5 scales to 22.0 (exact midpoint of FP6 E3M2 codes 29=20.0 and 30=24.0), rounding to even code 30.
         .{ .fmt = .mxfp6_e3m2, .bytes = 400, .q_sha256 = "3bfafd0cc1c2bd6401ba26c1ed5100cc2571cc560976992693d67049aaa26b8b".*, .d_sha256 = "b250a37340e92f2dff6a7eee88ffdb8df815c04e111b7af29ea0a82197406401".* },
-        .{ .fmt = .mxfp4, .bytes = 272, .q_sha256 = "8c7edad1d3d01f67abc4253cc7035183266f6b0c90fa66417501df9861907b6e".*, .d_sha256 = "1479ebd161dcc710370462437e577a4ea8fabe63cbd97ec01aa1e8f534916ce0".* },
-        .{ .fmt = .nvfp4, .bytes = 296, .q_sha256 = "f03f502158b2f6d33431c1eb24f15ea8674b20cebe9268e25d9d41ab5ba438f8".*, .d_sha256 = "d5b274641720b9cb25d73de24ee10da3162a6ff3915b10e06f21f3ac9370d310".* },
+        // #922 PD6: encodeE2M1 preserves -0.0 sign bit (`0x8`, matching MLX fp4.h), updating x[18] = -0.0 nibble 0x0 -> 0x8.
+        .{ .fmt = .mxfp4, .bytes = 272, .q_sha256 = "adfc453a4218717632718229467bc68630af17bbf18a049e2f9e55645dc91867".*, .d_sha256 = "c175d6dce7ac79f771c644b71030c86806a52bc579485dcbf09398381930d806".* },
+        .{ .fmt = .nvfp4, .bytes = 296, .q_sha256 = "4ad4eefdf2e7e81b9eaf053513961e32c430e586f423fbfda3726161e87aceff".*, .d_sha256 = "b8c0ed524593f33e6568e8e55eba422c49a8afd52ca122b32cc5e79bfbbe49c4".* },
         .{ .fmt = .hint8_h256, .bytes = 520, .q_sha256 = "5ca5a1d7375eb056a9e9dbecccb0416870a7be1907be9a7024d53993b010fdb0".*, .d_sha256 = "0b45d4dfe1afef21d99d0ea3a009f94a533411016904055f28a4dc16546b7033".* },
         .{ .fmt = .hint4l_g16_h256, .bytes = 288, .q_sha256 = "257d2f2913296e58da6ed809c7f51c66b85295d24543563884c58b6e66419ae1".*, .d_sha256 = "8417069c57119d3a353dcc596b764b0faf5bc199d9aced9c93ca86bb4cc2d017".* },
         .{ .fmt = .hint4m_g32_h256, .bytes = 276, .q_sha256 = "e7b35be27b764636698c3e625ba28c8418bc1ceb8b35b1d39d0b7733766ca5f3".*, .d_sha256 = "2dc1f558d98ebe062948273ca67fef2779fea0650f11a67ba8ea6e7a8183003d".* },

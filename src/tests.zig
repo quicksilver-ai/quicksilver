@@ -8925,6 +8925,34 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_elem_rope_bf16").?.modes[0]);
     try std.testing.expectEqual(mu.MathMode.precise, mu.elemUnitFor("qs_unary_bf16").?.modes[0]);
     try std.testing.expect(mu.elemUnitFor("qs_nonexistent_elem_entry") == null);
+
+    // Getter mode enforcement (#922 PR 1a / #1210 carry-over): ops SDPA and mlx getElemPso must
+    // forward each unit's declared primary mode rather than hard-coding `.precise`.
+    try std.testing.expectEqual(
+        qs.runtimeMode(.kg_ops_sdpa),
+        qs.ops.groupOpsSdpaBundleForTest("qs_sdpa_prefill_bf16_d64").math_mode,
+    );
+    try std.testing.expectEqual(
+        qs.metal_mode.toRuntime(.mlx_safe),
+        qs.ops.groupOpsSdpaBundleForTest("qs_sdpa_prefill_bf16_d64").math_mode,
+    );
+    try std.testing.expectEqual(
+        qs.metal_mode.toRuntime(.mlx_safe),
+        (try qs.mlx.elemBundleForTest("qs_where_u8")).math_mode,
+    );
+    try std.testing.expectEqual(
+        qs.metal_mode.toRuntime(.mlx_safe),
+        (try qs.mlx.elemBundleForTest("qs_take_axis_u8")).math_mode,
+    );
+    try std.testing.expectEqual(
+        qs.metal_mode.toRuntime(.mlx_safe),
+        (try qs.mlx.elemBundleForTest("qs_decode_fp8")).math_mode,
+    );
+    try std.testing.expectEqual(
+        qs.metal_mode.toRuntime(.precise),
+        (try qs.mlx.elemBundleForTest("qs_unary_bf16")).math_mode,
+    );
+    try std.testing.expectError(error.FunctionNotFound, qs.mlx.elemBundleForTest("qs_nonexistent_elem_entry"));
     try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source, .precise));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_mlx_nax_gemm_splitk).source, .precise));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_mlx_nax_gemm_splitk).source, .fast));

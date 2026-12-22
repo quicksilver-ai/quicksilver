@@ -117,10 +117,11 @@ fn roundNearestEvenU32(x: f32) u32 {
     return q;
 }
 
-/// Encode f32 to OCP FP8 E4M3FN (saturating at +-448.0, round-to-nearest-even).
+/// Encode f32 to OCP FP8 E4M3FN (saturating at +-448.0, round-to-nearest-even, NaN sign kept).
+/// Matches MLX `fp8.h:5-29` and single-owner device `qs_fmt_f32_to_fp8_e4m3`.
 pub fn encodeFp8E4M3(val: f32) u8 {
-    if (std.math.isNan(val)) return 0x7F;
     const sign: u8 = if (std.math.signbit(val)) 0x80 else 0x00;
+    if (std.math.isNan(val)) return sign | 0x7F;
     const a = @min(@abs(val), 448.0);
     if (a == 0.0) return sign;
 

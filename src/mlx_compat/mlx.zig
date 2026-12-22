@@ -4005,14 +4005,22 @@ inline fn ceilDiv(a: u32, b: u32) u32 {
     return (a + b - 1) / b;
 }
 
-fn getElemPso(dev: ext.Device, cache: *ext.PipelineCache, fn_name_z: [:0]const u8) ext.Error!ext.Pipeline {
+pub fn elemBundleForTest(fn_name_z: [:0]const u8) ext.Error!ext.KernelBundle {
+    if (comptime !@import("builtin").is_test) @compileError("elemBundleForTest is test-only");
+    return elemBundle(fn_name_z);
+}
+
+fn elemBundle(fn_name_z: [:0]const u8) ext.Error!ext.KernelBundle {
     const u = root.metal_units.elemUnitFor(fn_name_z) orelse return error.FunctionNotFound;
-    const bundle: ext.KernelBundle = .{
+    return .{
         .fn_name_z = fn_name_z,
         .msl_source = u.source,
         .math_mode = root.metal_mode.toRuntime(u.modes[0]),
     };
-    return cache.getOrCompileBundle(dev, bundle);
+}
+
+fn getElemPso(dev: ext.Device, cache: *ext.PipelineCache, fn_name_z: [:0]const u8) ext.Error!ext.Pipeline {
+    return cache.getOrCompileBundle(dev, try elemBundle(fn_name_z));
 }
 
 // ── Device, DeviceInfo, Stream, Memory & Cache API ───────────────────────────

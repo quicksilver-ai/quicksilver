@@ -22,17 +22,13 @@ gpu_tests.fusion.test.gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R,
 gpu_tests.attn.test.gpu: quickgroup-attn BF16 dense NAX SDPA f64 parity + 2-pass bit-exact handoff + non-causal kL<qL
 gpu_tests.attn.test.gpu: quickgroup-attn BF16 lane D=256 split-KV strided chain + verify tree + W=16 vs W=1 row invariance
 gpu_tests.attn.test.gpu: quickgroup-attn BF16 QKV packed-page affine 4/8-bit KV f64 parity + planted control
-# #922 red-first codec/activation tests pinning native Apple Silicon bfloat/FTZ/exp bits
-# (paravirtual GPUs without native BF16/NAX diverge on bfloat NaN payload, e8m0=1 FTZ, and exp ULP;
-# Lane B NAX hardware executes all four unconditionally):
-# Remover: #922 PR 1a (FP8 decode unification):
-gpu_tests.codec_edge_red.test.gpu: #922 PR R D02 red-first: mlx_from_fp8(0xFF) diverges from stock MLX 0.33.0 +qNaN
-# Remover: #922 PR 1b (MXFP4 chooseE8M0/FTZ unification):
+# #922 codec/activation tests pinning native Apple Silicon FTZ/exp bits
+# (paravirtual GPUs without native BF16/NAX diverge on e8m0=1 FTZ and exp ULP;
+# Lane B NAX hardware executes both unconditionally):
+# Remover: #922 PR 1b (MXFP4 FTZ / paravirtual e8m0=1 alignment):
 gpu_tests.codec_edge_red.test.gpu: #922 PR R P1/D14/D16 red-first: mlx_qqmm MXFP4 e8m0=0,1,2 FTZ and chooseE8M0 round-up
 # Remover: #922 PR 3 (sigmoid/SwiGLU/GeGLU activation unification):
 gpu_tests.codec_edge_red.test.gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU, and GeGLU vs stock MLX 0.33.0
-# Remover: #922 PR 1a (PD5 replaces NAX execution test with non-NAX weight-admission refusal):
-gpu_tests.codec_edge_red.test.gpu: #922 PR R D12 red-first: nax_int8 MXFP4 e8m0=254 yields finite instead of +-inf / admission refusal
 
 # Metal 3 MTLResidencySet tests (unsupported on Apple Paravirtual Apple5 GPU):
 gpu_tests.runtime.test.gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue release and concurrent commits

@@ -104,13 +104,22 @@ pub const TensorMeta = struct {
     }
 };
 
-fn getPso(dev: qs.Device, cache: *qs.PipelineCache, unit_id: qs.metal_units.UnitId, fn_name_z: [:0]const u8) qs.Error!qs.Pipeline {
+pub fn attnBundleForTest(unit_id: qs.metal_units.UnitId, fn_name_z: [:0]const u8) qs.KernelBundle {
+    if (comptime !@import("builtin").is_test) @compileError("attnBundleForTest is test-only");
+    return attnBundle(unit_id, fn_name_z);
+}
+
+fn attnBundle(unit_id: qs.metal_units.UnitId, fn_name_z: [:0]const u8) qs.KernelBundle {
     const u = qs.metal_units.get(unit_id);
-    return cache.getOrCompileBundle(dev, .{
+    return .{
         .fn_name_z = fn_name_z,
         .msl_source = u.source,
         .math_mode = qs.runtimeMode(unit_id),
-    });
+    };
+}
+
+fn getPso(dev: qs.Device, cache: *qs.PipelineCache, unit_id: qs.metal_units.UnitId, fn_name_z: [:0]const u8) qs.Error!qs.Pipeline {
+    return cache.getOrCompileBundle(dev, attnBundle(unit_id, fn_name_z));
 }
 
 pub const DenseNaxOpts = struct {

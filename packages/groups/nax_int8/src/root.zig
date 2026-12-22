@@ -173,7 +173,7 @@ test "quickgroup-nax-int8: kernel headers have SPDX, zero hardcoded operand poin
     try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "struct Mxfp4SplitGemvScaleFold") != null);
     try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "qs_mxfp4_byte_to_i8x2") != null);
     try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "qs_mxfp4_load_u64") != null);
-    try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "qs_mxfp4_e8m0_to_sw_x4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "qs_fmt_mxfp4_e8m0_to_sw_x4") != null);
     try std.testing.expect(std.mem.indexOf(u8, moe_core, "struct NaxInt8MoeCore") != null);
     try std.testing.expect(std.mem.indexOf(u8, moe_core, "struct NaxInt8MoeWeightedScatterStore") != null);
     try std.testing.expect(std.mem.indexOf(u8, gemv_core, "struct NaxInt8GemvCore") != null);
@@ -182,7 +182,7 @@ test "quickgroup-nax-int8: kernel headers have SPDX, zero hardcoded operand poin
     try std.testing.expect(std.mem.indexOf(u8, q80_loader, "struct GgufQ80Int8TgpWeightLoader") != null);
     try std.testing.expect(std.mem.indexOf(u8, q80_loader, "QS_STATIC_CONSTEXPR qs_u32 k_quantum = 32u;") != null);
     try std.testing.expect(std.mem.indexOf(u8, k_fold_hooks, "struct GgufQ80InlineScaleFold") != null);
-    try std.testing.expect(std.mem.indexOf(u8, k_fold_hooks, "qs_f16_to_f32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, k_fold_hooks, "qs_gguf_q8_0_read_scale") != null);
     try std.testing.expect(std.mem.indexOf(u8, epilogues, "struct NaxResidualAddStoreBf16") != null);
     try std.testing.expect(std.mem.indexOf(u8, epilogues, "struct NaxBiasAddStoreBf16") != null);
 }
