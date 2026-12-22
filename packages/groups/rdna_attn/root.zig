@@ -516,32 +516,25 @@ test "quickgroup-rdna-attn: qsaTopkRef mode 0 (dense), mode 1 (bitonic), mode 2 
         try qsaTopkRef(scores, sel, 2050, 2, stride, ncols);
         // Row 0: mode 0
         try std.testing.expectEqual(@as(u32, 0), sel[2]);
-        // Row 1: mode 1, n_live = 512, nv = 513, strictly ascending IDs < 513, +inf (col 2) included, -inf (col 3) excluded.
+        // Row 1: mode 1, exact differential check against independent sort oracle (`mode2SortOracle`)
+        // on all 512 selected column IDs (nv = 513, +inf col 2 included, -inf col 3 excluded).
         const o1 = sel[ROW_SEL_STRIDE_U32..][0..ROW_SEL_STRIDE_U32];
-        try std.testing.expectEqual(@as(u32, 512), o1[0]);
+        var m1_oracle_ids: [TOPK]u32 = undefined;
+        const m1_oracle = try mode2SortOracle(a, scores[stride .. stride + 513], 513, &m1_oracle_ids);
+        try std.testing.expectEqual(m1_oracle.n_live, o1[0]);
         try std.testing.expectEqual(@as(u32, 513), o1[1]);
         try std.testing.expectEqual(@as(u32, 1), o1[2]);
         try std.testing.expectEqual(@as(u32, 0), o1[3]);
-        var has_col2 = false;
-        var has_col3 = false;
-        for (0..o1[0]) |i| {
-            const id = o1[4 + i];
-            try std.testing.expect(id < 513);
-            if (i > 0) try std.testing.expect(o1[4 + i - 1] < id);
-            if (id == 2) has_col2 = true;
-            if (id == 3) has_col3 = true;
-        }
-        try std.testing.expect(has_col2);
-        try std.testing.expect(!has_col3);
+        try std.testing.expectEqualSlices(u32, &m1_oracle_ids, o1[4 .. 4 + TOPK]);
 
-        // Mode 1 all-tied row (all 600 cols = 1.0, ncols = 600, nv = 600) must return exactly 512 unique ascending IDs.
+        // Mode 1 all-tied row (all 600 cols = 1.0, ncols = 600, nv = 600) must pick exact lowest cols 0..511.
         const s_tie = try a.alloc(f32, 608);
         defer a.free(s_tie);
         @memset(s_tie, 1.0);
         try qsaTopkRef(s_tie, sel[0..ROW_SEL_STRIDE_U32], 600 * 4 - 1, 1, 608, 600);
         try std.testing.expectEqual(@as(u32, 512), sel[0]);
         try std.testing.expectEqual(@as(u32, 1), sel[2]);
-        for (1..512) |i| try std.testing.expect(sel[4 + i - 1] < sel[4 + i]);
+        for (0..512) |i| try std.testing.expectEqual(@as(u32, @intCast(i)), sel[4 + i]);
     }
 
     // 3. Mode 2 (radix, nv > 512 && ncols > 1024):
@@ -595,24 +588,23 @@ test "quickgroup-rdna-attn: qsaTopkRef mode 0 (dense), mode 1 (bitonic), mode 2 
                 // Verify +0.0 strictly beat -0.0 in OKEY and lowest 312 columns of -0.0 won (cols 0..511).
                 try std.testing.expectEqual(okey(neg_zero), sel[3]);
                 for (0..512) |i| try std.testing.expectEqual(@as(u32, @intCast(i)), sel[4 + i]);
-
-                // Planted-wrong mutant: taking highest columns on ties (cols 488..799) MUST disagree.
-                try std.testing.expect(sel[4 + 200] == 200 and sel[4 + 511] == 511);
-                try std.testing.expect(sel[4 + 200] != 488);
             }
         }
     }
 
-    // 4. Planted-wrong `okey` mutant (omitting sign-bit inversion) fails negative ordering.
+    // 4. Exhaustive `okey` total-order lattice across IEEE-754 specials matching hardware `OKEY`:
+    //    `-qNaN < -inf (0x007fffff) < ... < -0.0 (0x7fffffff) < +0.0 (0x80000000) < ... < +inf (0xff800000) < +sNaN < +qNaN`.
     {
-        const badOkey = struct {
-            fn run(v: f32) u32 {
-                return @as(u32, @bitCast(v)) ^ 0x8000_0000;
-            }
-        }.run;
-        // Under real `okey`, -1.0 > -2.0; under broken `badOkey`, -1.0 (0x3f800000) < -2.0 (0x40000000).
-        try std.testing.expect(okey(-1.0) > okey(-2.0));
-        try std.testing.expect(!(badOkey(-1.0) > badOkey(-2.0)));
+        try std.testing.expectEqual(@as(u32, 0x007f_ffff), okey(neg_inf));
+        try std.testing.expectEqual(@as(u32, 0x7fff_ffff), okey(neg_zero));
+        try std.testing.expectEqual(@as(u32, 0x8000_0000), okey(pos_zero));
+        try std.testing.expectEqual(@as(u32, 0xff80_0000), okey(pos_inf));
+        const ordered = [_]f32{
+            neg_qnan, neg_inf, -100.0, -2.0, -1.0, neg_sub, neg_zero, pos_zero, pos_sub, 1.0, 2.0, 100.0, pos_inf, pos_snan, pos_qnan,
+        };
+        for (1..ordered.len) |i| {
+            try std.testing.expect(okey(ordered[i - 1]) < okey(ordered[i]));
+        }
     }
 }
 

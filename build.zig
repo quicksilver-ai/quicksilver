@@ -3174,6 +3174,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_common", .module = kg_common_mod },
             .{ .name = "quickgroup_rdna_sampling", .module = kg_rdna_sampling_mod },
+            .{ .name = "quickgroup_rdna_attn", .module = kg_rdna_attn_mod },
             .{ .name = "quickgroup_formats", .module = kg_formats_mod },
             .{ .name = "quickformats", .module = qf_mod },
         },

@@ -1,3 +1,8 @@
+# Status: NOT VERIFIED ON HARDWARE (pending live Strix Halo HSA parity run; gfx1201 is build-and-inspect only).
+# `kernels/gfx1151/qsa_topk.s` is verbatim from upstream (`sha256` matches upstream).
+# `kernels/gfx1201/qsa_topk.s` is a derived GFX12 ISA translation of the same upstream file
+# (upstream sha256 a638242a1b24cff590d60a69526ae5698fdc469f15130f145a2051d0223eed41); its
+# `sha256` column records the local translated file digest.
 local_path	source_repo	commit_sha	source_path	license	sha256
 kernels/gfx1151/qsa_topk.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1151/engines/qwen4ctx/qsa_topk.s	MIT	a638242a1b24cff590d60a69526ae5698fdc469f15130f145a2051d0223eed41
 kernels/gfx1201/qsa_topk.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1151/engines/qwen4ctx/qsa_topk.s	MIT	2a198e4c1aab2f3c9f4aed7535f6b03c39414ad033ea2d2731b19243f46cecaa
