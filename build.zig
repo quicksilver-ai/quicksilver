@@ -1341,14 +1341,22 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "qslifecycle", .module = qslifecycle_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+        },
     });
     const qd_test_pkg_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickdraft/src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quicksilver", .module = qs_test_mod }},
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "qslifecycle", .module = qslifecycle_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+        },
     });
     _ = b.addModule("quickbatch", .{
         .root_source_file = b.path("packages/quickbatch/src/root.zig"),
@@ -1838,13 +1846,22 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quickdraft", .module = qd_test_pkg_mod }},
+        .imports = &.{
+            .{ .name = "quickdraft", .module = qd_test_pkg_mod },
+            .{ .name = "qslifecycle", .module = qslifecycle_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+        },
+    });
+    qd_test_mod.addAnonymousImport("quickdraft_header", .{
+        .root_source_file = b.path("packages/quickdraft/include/quickdraft.h"),
     });
     const qd_tests = b.addTest(.{
         .name = "quickdraft-test",
         .root_module = qd_test_mod,
     });
-    test_step.dependOn(&b.addRunArtifact(qd_tests).step);
+    const run_qd_tests = b.addRunArtifact(qd_tests);
+    test_step.dependOn(&run_qd_tests.step);
+    b.step("quickdraft-test", "Run quickdraft headless CPU unit tests").dependOn(&run_qd_tests.step);
 
     const qb_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickbatch/src/tests.zig"),
