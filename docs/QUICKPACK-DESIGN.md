@@ -1,6 +1,6 @@
 # Quickpack package manager design
 
-**Status:** proposal page for quicksilver-ai/quicksilver main, checked against ad28b44c on 2026-12-21. It describes qpk 0.6.0 (`packages/quickpack/build.zig.zon`) and proposes changes to it. "We" is the Quicksilver maintainers.
+**Status:** proposal page for quicksilver-ai/quicksilver main, checked against ad28b44c (declared-device target selection against 5d048637) on 2026-12-21. It describes qpk 0.6.0 (`packages/quickpack/build.zig.zon`) and proposes changes to it. "We" is the Quicksilver maintainers.
 
 ## Summary
 
