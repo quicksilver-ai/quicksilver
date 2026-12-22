@@ -31,6 +31,12 @@ pub const KvPool = struct {
     in_use: []bool,
     free_top: usize,
 
+    /// Pre-allocate paged K/V buffers covered by a single `Device.ledger()` admission.
+    /// Intentionally uses `Buffer.allocCovered`, which binds the process-wide fallback
+    /// `HoldContext` so charged KV buffers never wire into a `HoldContext` residency set
+    /// (`#1056` D2, preventing double-charging between `reserved` and `wired`). Because the
+    /// backing buffers have no per-`Context` `HoldContext`, recovery after a backend emitting
+    /// `CMD_STATUS_NOT_TERMINAL` requires a process restart (Metal only emits terminal statuses).
     pub fn init(allocator: std.mem.Allocator, dev: device.Device, cfg: KvPoolConfig) Error!KvPool {
         if (cfg.num_layers == 0 or cfg.num_pages == 0 or cfg.page_size == 0 or cfg.num_kv_heads == 0 or cfg.head_dim == 0) {
             return Error.InvalidShape;

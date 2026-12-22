@@ -4871,3 +4871,126 @@ test "#744: HoldList.appendOpen returns Error.Busy at MAX_OPEN / MAX_FOREIGN ins
         try std.testing.expectEqual(Hold.MAX_FOREIGN, h.foreignCount());
     }
 }
+
+// ── Test 48 (#635): per-Context recovery for AlignedWeightArena, Arena, and DoubleBufferedScheduler ──
+
+test "residency #635: NOT_TERMINAL on Context A AlignedWeightArena, Arena, and DoubleBufferedScheduler leaves fallback and Context B healthy" {
+    FakeBackend.reset();
+    const fallback = qs.lifecycle.hold.fallbackContext();
+    try std.testing.expect(!fallback.isFaulted());
+
+    const dev: qs.Device = .{
+        .vt = &FakeBackend.vt_with_handler,
+        .raw = @ptrFromInt(0x1000),
+        .info = .{ .backend = .metal, .has_unified_memory = true },
+        .env = try qs.config.snapshot(),
+        .facts = try sharedFakeFacts(),
+    };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    // 1. Context A allocates via Context-scoped constructors, binds all into a CB, and suffers NOT_TERMINAL.
+    const hc_a = try createFakeHc();
+    var ctx_a: qs.Context = .{
+        .allocator = std.testing.allocator,
+        .dev = dev,
+        .queue = stream,
+        .pipelines = qs.PipelineCache.init(std.testing.allocator),
+        .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc_a),
+        .hold_ctx = hc_a,
+    };
+
+    var aligned_a = ctx_a.createAlignedWeightArena(std.testing.allocator);
+    var src_bytes: [64]u8 = @splat(0x3C);
+    const t_aligned_a = try aligned_a.copyAligned(dev, &src_bytes, &.{16}, .float32);
+
+    var arena_a = try ctx_a.createArena(16384);
+    const t_arena_a = try arena_a.allocTensor(&.{16}, .float32);
+
+    var sched_a = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx_a, 16384);
+    const t_sched_a0 = try sched_a.arenas[0].allocTensor(&.{16}, .float32);
+    const t_sched_a1 = try sched_a.arenas[1].allocTensor(&.{16}, .float32);
+
+    try std.testing.expectEqual(hc_a, t_aligned_a.owner.?.ctx);
+    try std.testing.expectEqual(hc_a, arena_a.ownerHold().?.ctx);
+    try std.testing.expectEqual(hc_a, sched_a.arenas[0].ownerHold().?.ctx);
+    try std.testing.expectEqual(hc_a, sched_a.arenas[1].ownerHold().?.ctx);
+
+    var cb_a = try ctx_a.beginCommandBuffer(false);
+    const raw_cb_a = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb_a);
+    {
+        var enc_a = try cb_a.beginCompute();
+        try enc_a.setTensor(t_aligned_a, 0);
+        try enc_a.setTensor(t_arena_a, 1);
+        try enc_a.setTensor(t_sched_a0, 2);
+        try enc_a.setTensor(t_sched_a1, 3);
+        enc_a.end();
+    }
+    try cb_a.commitAsync();
+    FakeBackend.fireCb(raw_cb_a, hal.CMD_STATUS_NOT_TERMINAL);
+
+    // Context A is faulted, while the process-wide fallback context stays completely clean.
+    try std.testing.expect(hc_a.isFaulted());
+    try std.testing.expect(!fallback.isFaulted());
+    try std.testing.expectError(Error.CommandBufferExecutionFailed, t_aligned_a.owner.?.waitForReuse());
+    try std.testing.expectError(Error.CommandBufferExecutionFailed, arena_a.reset());
+    try std.testing.expectError(Error.CommandBufferExecutionFailed, sched_a.arenas[0].reset());
+    try std.testing.expectError(Error.CommandBufferExecutionFailed, sched_a.arenas[1].reset());
+
+    cb_a.release();
+    sched_a.deinit();
+    arena_a.deinit();
+    aligned_a.deinit();
+    ctx_a.deinit();
+
+    // 2. Recreated Context B is healthy across all three owners.
+    const hc_b = try createFakeHc();
+    var ctx_b: qs.Context = .{
+        .allocator = std.testing.allocator,
+        .dev = dev,
+        .queue = stream,
+        .pipelines = qs.PipelineCache.init(std.testing.allocator),
+        .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc_b),
+        .hold_ctx = hc_b,
+    };
+    defer ctx_b.deinit();
+
+    var aligned_b = ctx_b.createAlignedWeightArena(std.testing.allocator);
+    defer aligned_b.deinit();
+    const t_aligned_b = try aligned_b.copyAligned(dev, &src_bytes, &.{16}, .float32);
+
+    var arena_b = try ctx_b.createArena(16384);
+    defer arena_b.deinit();
+    const t_arena_b = try arena_b.allocTensor(&.{16}, .float32);
+
+    var sched_b = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx_b, 16384);
+    defer sched_b.deinit();
+    const t_sched_b0 = try sched_b.arenas[0].allocTensor(&.{16}, .float32);
+    const t_sched_b1 = try sched_b.arenas[1].allocTensor(&.{16}, .float32);
+
+    try std.testing.expect(!hc_b.isFaulted());
+    try std.testing.expect(!fallback.isFaulted());
+
+    var cb_b = try ctx_b.beginCommandBuffer(false);
+    const raw_cb_b = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb_b);
+    {
+        var enc_b = try cb_b.beginCompute();
+        try enc_b.setTensor(t_aligned_b, 0);
+        try enc_b.setTensor(t_arena_b, 1);
+        try enc_b.setTensor(t_sched_b0, 2);
+        try enc_b.setTensor(t_sched_b1, 3);
+        enc_b.end();
+    }
+    try cb_b.commitAsync();
+    FakeBackend.fireCb(raw_cb_b, 0);
+    cb_b.release();
+
+    try std.testing.expect(!hc_b.isFaulted());
+    try std.testing.expect(!fallback.isFaulted());
+    try t_aligned_b.owner.?.waitForReuse();
+    try arena_b.reset();
+    try sched_b.arenas[0].reset();
+    try sched_b.arenas[1].reset();
+    try sched_b.drainAll();
+}

@@ -1095,6 +1095,10 @@ pub const AlignedWeightArena = struct {
     residency_dirty: bool = false,
     hold_ctx: ?*HoldContext = null,
 
+    /// Context-free convenience constructor: slabs attach to the process-wide fallback
+    /// `HoldContext` (which never wires into a `Context` residency set, and whose fault state
+    /// after `CMD_STATUS_NOT_TERMINAL` requires a process restart to clear). Prefer
+    /// `Context.createAlignedWeightArena` or `initWithHoldContext` whenever a `Context` is in scope.
     pub fn init(allocator: Allocator) AlignedWeightArena {
         return .{ .allocator = allocator };
     }
