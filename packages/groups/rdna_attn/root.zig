@@ -979,8 +979,8 @@ test "quickgroup-rdna-attn: qsaScoreRef exact edges, masking, untouched tail, +0
         try std.testing.expectEqual(@as(u32, 0x0000_0001), @as(u32, @bitCast(hwMaxZeroF32(@bitCast(@as(u32, 0x0000_0001))))));
 
         var iq_pin: [SCORE_Q_ROW_ELEMS]f32 = @splat(0.0);
-        var ip_pin: [2 * SCORE_HEAD_DIM]f16 = @splat(@as(f16, 0.0));
-        var sc_pin: [2]f32 = @splat(canary_f32);
+        var ip_pin: [3 * SCORE_HEAD_DIM]f16 = @splat(@as(f16, 0.0));
+        var sc_pin: [3]f32 = @splat(canary_f32);
 
         // Block 0: exact dot = 1.0 on head 0 -> score MUST equal exact literal 0x3db5_04f3.
         iq_pin[0] = 1.0;
@@ -992,14 +992,27 @@ test "quickgroup-rdna-attn: qsaScoreRef exact edges, masking, untouched tail, +0
         iq_pin[2] = @bitCast(@as(u32, 0x3f80_0001)); // 1 + 2^-23
         ip_pin[SCORE_HEAD_DIM + 1] = @as(f16, 1.0);
         ip_pin[SCORE_HEAD_DIM + 2] = @bitCast(@as(u16, 0x3c01)); // 1 + 2^-10
+        // Block 2: 4 nonzero heads via dim 3 (all four heads active with k=1.0_f16) pinning the
+        // exact 4-term `v_fma_f32` head reduction chain (`h = 0, 1, 2, 3`) bit-for-bit:
+        //   relus = [0x4100_0001, 0x3f80_0001, 0x3500_0000, 0x3500_0000]
+        //   forward fused `v_fma_f32` (h=0..3)   == 0x3f4b_a595
+        //   unfused `r * scale + total` (h=0..3) == 0x3f4b_a594 (killed)
+        //   reversed fused `v_fma_f32` (h=3..0)  == 0x3f4b_a594 (killed)
+        iq_pin[0 * SCORE_HEAD_DIM + 3] = @bitCast(@as(u32, 0x4100_0001));
+        iq_pin[1 * SCORE_HEAD_DIM + 3] = @bitCast(@as(u32, 0x3f80_0001));
+        iq_pin[2 * SCORE_HEAD_DIM + 3] = @bitCast(@as(u32, 0x3500_0000));
+        iq_pin[3 * SCORE_HEAD_DIM + 3] = @bitCast(@as(u32, 0x3500_0000));
+        ip_pin[2 * SCORE_HEAD_DIM + 3] = @as(f16, 1.0);
 
-        try qsaScoreRef(&iq_pin, &ip_pin, &sc_pin, 7, 1, 2, 2);
+        try qsaScoreRef(&iq_pin, &ip_pin, &sc_pin, 11, 1, 3, 3);
         // Independent literal pin matching `qsa_score.s` (`v_fma_f32 ..., 0x3db504f3, ...`) — NOT
         // referencing `SCORE_IDX_SCALE_BITS` so mutating the constant is caught.
         try std.testing.expectEqual(@as(u32, 0x3db5_04f3), @as(u32, @bitCast(sc_pin[0])));
         // Independent literal pin for fused `fma(0x3a80_0401, 0x3db5_04f3, 0.0) == 0x38b5_0a9d`
         // (unfused mul+add produces `fma(0x3a80_0400, 0x3db5_04f3, 0.0) == 0x38b5_0a9c` != 0x38b5_0a9d).
         try std.testing.expectEqual(@as(u32, 0x38b5_0a9d), @as(u32, @bitCast(sc_pin[1])));
+        // Independent literal pin for the 4-head `v_fma_f32` reduction chain (`h = 0..3`).
+        try std.testing.expectEqual(@as(u32, 0x3f4b_a595), @as(u32, @bitCast(sc_pin[2])));
     }
 }
 

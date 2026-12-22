@@ -694,14 +694,25 @@ fn buildQsaScoreCaseInput(
             }
         },
         .tie_and_subnormal => {
-            for (iq) |*q| q.* = (rng.float(f32) * 2.0) - 1.0;
+            for (iq, 0..) |*q, i| {
+                q.* = switch (i % 16) {
+                    0 => @bitCast(@as(u32, 0x0000_0001)), // +min f32 subnormal
+                    1 => @bitCast(@as(u32, 0x8000_0001)), // -min f32 subnormal
+                    2 => @bitCast(@as(u32, 0x007f_ffff)), // +max f32 subnormal
+                    else => (rng.float(f32) * 2.0) - 1.0,
+                };
+            }
             for (0..spec.nv_max) |c| {
-                const zero_tie = (c % 4) != 0;
                 for (0..rdna_attn.SCORE_HEAD_DIM) |d| {
-                    ip[c * rdna_attn.SCORE_HEAD_DIM + d] = if (zero_tie)
-                        @as(f16, 0.0)
-                    else
-                        @as(f16, @floatCast((rng.float(f32) * 2.0) - 1.0));
+                    ip[c * rdna_attn.SCORE_HEAD_DIM + d] = switch (c % 4) {
+                        0 => @as(f16, @floatCast((rng.float(f32) * 2.0) - 1.0)),
+                        1 => @as(f16, 0.0), // exact tie at +0.0
+                        2 => if ((d & 1) == 0)
+                            @bitCast(@as(u16, 0x0001)) // +min f16 subnormal
+                        else
+                            @bitCast(@as(u16, 0x8001)), // -min f16 subnormal
+                        else => @bitCast(@as(u16, 0x03ff)), // +max f16 subnormal
+                    };
                 }
             }
         },
@@ -790,7 +801,9 @@ fn runQsaScoreParity(
         .{ .name = "random_nv1025_nrows4", .pos0 = 4 * 1025 - 4, .nrows = 4, .nv_max = 1025, .stride = 1088, .kind = .random },
     };
     const compact_cases = [_]QsaScoreCaseSpec{
-        .{ .name = "masked_nv0_to_4_edges", .pos0 = 0, .nrows = 4, .nv_max = 8, .stride = 16, .kind = .edges_and_mask },
+        // pos0=13, nrows=4 -> r=13..16 -> nv_b=3,3,4,4: all four edge keys (0=-1, 1=-0, 2=subnorm, 3=qNaN)
+        // are visible on rows 2..3 while blocks 3..7 / 4..7 exercise the -inf causal mask and tail canaries.
+        .{ .name = "masked_nv3_to_4_edges", .pos0 = 13, .nrows = 4, .nv_max = 8, .stride = 16, .kind = .edges_and_mask },
         .{ .name = "boundary_cross_nv131_nrows2", .pos0 = 4 * 131 - 2, .nrows = 2, .nv_max = 131, .stride = 140, .kind = .tie_and_subnormal },
         .{ .name = "random_nv257_nrows2", .pos0 = 4 * 257 - 2, .nrows = 2, .nv_max = 257, .stride = 264, .kind = .random },
     };
