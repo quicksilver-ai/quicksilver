@@ -3156,6 +3156,7 @@ pub const LockSection = struct {
         expected: [64]u8,
         inputs: [32]u8,
         sort_lists: bool,
+        builds: bool,
     };
 
     /// Pure read-only `"qpk-resolution-v4"` fingerprint check for `self` relative to `project_dir_fd`
@@ -3182,6 +3183,7 @@ pub const LockSection = struct {
                         .expected = candidate,
                         .inputs = inputs,
                         .sort_lists = sort_lists,
+                        .builds = builds,
                     };
                 }
             }

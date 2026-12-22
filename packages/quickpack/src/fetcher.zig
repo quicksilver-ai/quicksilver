@@ -343,6 +343,13 @@ pub const InstallOptions = struct {
     store_root: []const u8 = manifest.STORE_DIR,
     /// Whether to execute resolved `build:` commands during install (`false` = fetch/scan/adapt only).
     run_builds: bool = false,
+    /// Whether the caller explicitly passed `--allow-builds` (forces `"build"` resolution tag even if
+    /// no dependency in the graph declares a `build:` command).
+    explicit_allow_builds: bool = false,
+    /// Optional out-flag set to `true` when at least one dependency executes a `build:` command.
+    any_ran_build: ?*bool = null,
+    /// Whether an unapproved build may prompt once interactively on a TTY and persist the permit (#1271).
+    prompt_approval: bool = false,
     request: ?*approval.Request = null,
     enforce_approval: bool = false,
     defer_wiring: bool = false,
@@ -351,7 +358,7 @@ pub const InstallOptions = struct {
     target_triple: manifest.TargetTriple,
     /// Canonical sorted backends declared by `quickpack.yaml` (written to Lock v4 `provided_backends`).
     provided_backends: []const []const u8 = &.{},
-    /// Active Lock v4 section key bound into `qpk-build-v3` permits.
+    /// Active Lock v4 section key bound into `qpk-build-v4` permits.
     section_key: ?[]const u8 = null,
     /// Expected Lock v4 section key enforced on frozen installs.
     expected_section_key: ?[]const u8 = null,
@@ -1219,7 +1226,7 @@ pub fn selectBuildCommand(
 }
 
 /// Returns the host-resolved relative library path (within the installed package directory)
-/// expected from an approved backend build, using the canonical dependency entrypoint selector
+/// expected from an approved build, using the canonical dependency entrypoint selector
 /// (`manifest.resolveDepEntrypoint`) and `{ext}` expansion (`manifest.resolveLibraryPathAlloc`).
 pub fn selectExpectedBuiltLibraryRelAlloc(
     allocator: Allocator,
@@ -2698,8 +2705,6 @@ pub fn installDepWithOptions(
     if (effective_build) |bcmd| {
         const slot_name = options.store_name orelse dep.name;
         if (options.request != null or (options.enforce_approval and options.run_builds)) {
-            const project = try realpathAlloc(allocator, ".");
-            defer allocator.free(project);
             const id = manifest.slotKeyDigest(base_id, resolved_commit);
             const triple = options.target_triple;
             const fallback_sec = try manifest.formatSectionKeyAlloc(
@@ -2710,16 +2715,25 @@ pub fn installDepWithOptions(
             );
             defer allocator.free(fallback_sec);
             const sec_key = options.section_key orelse fallback_sec;
-            const token = approval.digest(options.build_path, project, slot_name, bcmd, &pre_digest, &prepared, &id, active_endpoint, sec_key, overlay_ptr, applied_patches.items);
+            const token = approval.digest(options.build_path, slot_name, bcmd, &pre_digest, &prepared, &id, active_endpoint, sec_key, overlay_ptr, applied_patches.items);
             if (options.request) |request| {
                 if (std.mem.eql(u8, request.name, slot_name)) {
                     request.digest = token;
                     std.debug.print("qpk: {s} build {s} ({s})\n", .{ slot_name, bcmd, &token });
                 }
             } else {
-                approval.check(allocator, io, options.home_env, token, false) catch {
-                    std.debug.print("qpk: unapproved build for {s}. Review inputs and run qpk approve {s} with the same target.\n", .{ slot_name, slot_name });
-                    return FetchError.BuildApprovalRequired;
+                const prompt_info: ?approval.PromptInfo = if (options.prompt_approval) .{
+                    .name = slot_name,
+                    .section_key = sec_key,
+                    .source_digest = &pre_digest,
+                    .command = bcmd,
+                } else null;
+                approval.ensureApproved(allocator, io, options.home_env, token, prompt_info) catch |err| switch (err) {
+                    error.OutOfMemory => return FetchError.OutOfMemory,
+                    else => {
+                        std.debug.print("qpk: unapproved build for {s}. Run interactively on a TTY or run `qpk approve {s}` with the same target.\n", .{ slot_name, slot_name });
+                        return FetchError.BuildApprovalRequired;
+                    },
                 };
             }
         }
@@ -2748,13 +2762,14 @@ pub fn installDepWithOptions(
 
     // Invariant I1 point (c): strip any git metadata produced by `build_cmd` BEFORE scan and wiring.
     if (ran_build) {
+        if (options.any_ran_build) |flag| flag.* = true;
         try admitTree(allocator, install_rel);
     }
     if (ran_build or wrote_adapter_files) {
         try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
         var built_library: ?[]u8 = null;
         defer if (built_library) |path| allocator.free(path);
-        if (ran_build and options.enforce_approval and dep.kind == .backend) {
+        if (ran_build and options.enforce_approval) {
             if (try selectExpectedBuiltLibraryRelAlloc(allocator, dep, effective_pkg_manifest, active_endpoint)) |lib_rel| {
                 defer allocator.free(lib_rel);
                 built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, lib_rel });
@@ -2822,7 +2837,7 @@ fn requestDigest(a: Allocator, root: *const manifest.Manifest, dep: *const manif
         .os = @constCast(t.os),
         .arch = @constCast(t.arch),
     };
-    return empty_sec.fingerprintOrder(a, &view, options.run_builds, options.inputs_digest, options.sort_lists) catch return FetchError.OutOfMemory;
+    return empty_sec.fingerprintOrder(a, &view, options.explicit_allow_builds, options.inputs_digest, options.sort_lists) catch return FetchError.OutOfMemory;
 }
 
 const DepRequirement = struct {
@@ -3898,6 +3913,9 @@ const GraphResolver = struct {
                 .hf_api_base = self.options.hf_api_base,
                 .store_root = self.options.store_root,
                 .run_builds = self.options.run_builds,
+                .explicit_allow_builds = self.options.explicit_allow_builds,
+                .any_ran_build = self.options.any_ran_build,
+                .prompt_approval = self.options.prompt_approval,
                 .enforce_approval = self.options.enforce_approval,
                 .defer_wiring = self.options.defer_wiring,
                 .request = self.options.request,
@@ -5888,12 +5906,14 @@ pub fn installTransactional(
     var shared_hf: HfRevisionCache = .{};
     defer shared_hf.deinit(allocator);
 
+    var any_ran_build_flag = false;
     var opts = options;
     opts.store_root = stage;
     opts.enforce_approval = true;
     opts.defer_wiring = true;
     opts.target_triple = triple;
     opts.section_key = options.section_key orelse options.expected_section_key orelse section_key;
+    opts.any_ran_build = &any_ran_build_flag;
     if (opts.git_listings == null) opts.git_listings = &shared_git;
     if (opts.hf_revisions == null) opts.hf_revisions = &shared_hf;
 
@@ -5947,21 +5967,45 @@ pub fn installTransactional(
 
     // A filtered operation can still cover the entire active project.
     const root_from = try manifest.formatRootFromAlloc(a, m.name);
+    const final_lock_builds = options.explicit_allow_builds or any_ran_build_flag;
+    if (final_lock_builds and !options.explicit_allow_builds) {
+        // At least one dependency ran a build under default-build `qpk install` (#1271):
+        // stamp root edges visited in this run with `"build"` so `complete` and `qpk-resolution-v4`
+        // agree uniformly without falsely certifying unvisited siblings on a filtered install.
+        var stamp_opts = opts;
+        stamp_opts.explicit_allow_builds = true;
+        for (working_lock.entries.items) |*entry| {
+            const was_visited = did_full_walk or effective_filter.len == 0 or blk_v: {
+                for (effective_filter) |fnm| {
+                    if (std.mem.eql(u8, fnm, entry.name)) break :blk_v true;
+                }
+                break :blk_v false;
+            };
+            if (!was_visited) continue;
+            for (entry.edges.items) |*edge| {
+                if (std.mem.eql(u8, edge.from, root_from)) {
+                    if (m.findDepConst(entry.name)) |d| {
+                        edge.request_sha256 = try requestDigest(a, m, d, endpoint, stamp_opts);
+                    }
+                }
+            }
+        }
+    }
     const no_extra_roots = for (working_lock.entries.items) |*entry| {
         if (!entry.hasRequester(root_from)) continue;
         const root = m.findDepConst(entry.name) orelse break false;
         if (!root.matchesEndpoint(endpoint)) break false;
     } else true;
-    var resolved_builds = options.run_builds;
+    var resolved_builds = final_lock_builds;
     const complete = blk: {
         if (!no_extra_roots) break :blk false;
-        const try_modes: []const bool = if (options.remove_root != null and !options.run_builds)
+        const try_modes: []const bool = if (options.remove_root != null and !final_lock_builds)
             &.{ false, true }
         else
-            &.{options.run_builds};
+            &.{final_lock_builds};
         for (try_modes) |rb| {
             var probe_opts = opts;
-            probe_opts.run_builds = rb;
+            probe_opts.explicit_allow_builds = rb;
             const ok_mode = for (m.deps.items) |*d| {
                 if (!d.matchesEndpoint(endpoint)) continue;
                 const e = working_lock.findEntry(d.name) orelse break false;

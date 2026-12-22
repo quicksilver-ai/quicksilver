@@ -1,7 +1,9 @@
-//! Build permits are local to this user and project. Never accept permits from
-//! a downloaded lockfile, manifest or package.
+//! Build permits are local to this user (`$QUICKPACK_HOME/approvals/<sha256>`), keyed on the
+//! exact build inputs (version/source/prepared/identity/command/target/patches/overlay/PATH).
+//! Never accept permits from a downloaded lockfile, manifest or package.
 const std = @import("std");
 const fsopen = @import("fsopen");
+const quickterm = @import("quickterm");
 const Sha = std.crypto.hash.sha2.Sha256;
 const Allocator = std.mem.Allocator;
 const manifest = @import("manifest.zig");
@@ -16,7 +18,6 @@ const field = manifest.hashField;
 
 pub fn digest(
     build_path: []const u8,
-    project: []const u8,
     name: []const u8,
     command: []const u8,
     source: []const u8,
@@ -28,7 +29,7 @@ pub fn digest(
     patches: anytype,
 ) [64]u8 {
     var hash = Sha.init(.{});
-    for ([_][]const u8{ "qpk-build-v3", build_path, project, name, command, source, prepared, identity, endpoint, section_key }) |v| field(&hash, v);
+    for ([_][]const u8{ "qpk-build-v4", build_path, name, command, source, prepared, identity, endpoint, section_key }) |v| field(&hash, v);
     for (patches) |patch| {
         field(&hash, patch.path);
         field(&hash, patch.sha256);
@@ -91,6 +92,199 @@ pub fn check(a: Allocator, io: std.Io, home_env: runtime.HomeEnv, token: [64]u8,
     const got = try fsopen.readAlloc(a, dir_h.fd, &token, .{ .source = .project, .max_bytes = 65 });
     defer a.free(got);
     if (!std.mem.eql(u8, got, &token)) return error.InvalidPermit;
+}
+
+pub const PromptInfo = struct {
+    name: []const u8,
+    section_key: []const u8,
+    source_digest: []const u8,
+    command: []const u8,
+};
+
+/// Verifies a valid permit exists for `token`, or (when `prompt_info` is non-null on an
+/// interactive TTY) prompts once and persists the permit on approval. Fails closed with
+/// `error.BuildApprovalRequired` on non-TTY, decline, or missing permit.
+pub fn ensureApproved(
+    a: Allocator,
+    io: std.Io,
+    home_env: runtime.HomeEnv,
+    token: [64]u8,
+    prompt_info: ?PromptInfo,
+) !void {
+    const home = try runtime.quickpackHome(a, home_env);
+    defer a.free(home);
+    if (!std.fs.path.isAbsolute(home)) return error.InvalidHome;
+    const path = try std.fmt.allocPrint(a, "{s}/approvals/{s}", .{ home, &token });
+    defer a.free(path);
+    if (try fsopen.readOptional(a, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 65 })) |got| {
+        defer a.free(got);
+        if (std.mem.eql(u8, got, &token)) return;
+        return error.InvalidPermit;
+    }
+    if (prompt_info) |info| {
+        if (try promptBuildOnTty(io, info.name, info.section_key, info.source_digest, info.command, &token)) {
+            try check(a, io, home_env, token, true);
+            return;
+        }
+    }
+    return error.BuildApprovalRequired;
+}
+
+/// Returns true only for trimmed case-insensitive "y" or "yes". Everything else
+/// (including empty Enter, "n", "no", or arbitrary text) fails closed as false.
+pub fn parseYesNoAnswer(line: []const u8) bool {
+    const trimmed = std.mem.trim(u8, line, " \t\r\n");
+    return std.ascii.eqlIgnoreCase(trimmed, "y") or std.ascii.eqlIgnoreCase(trimmed, "yes");
+}
+
+/// Prompts once on an interactive TTY for a first-time build permit.
+/// Non-TTY callers always fail closed (`false`) without touching `reader`.
+pub fn promptBuildApproval(
+    reader: ?*std.Io.Reader,
+    writer: ?*std.Io.Writer,
+    is_tty: bool,
+    name: []const u8,
+    section_key: []const u8,
+    source_digest: []const u8,
+    command: []const u8,
+    token: *const [64]u8,
+) !bool {
+    if (!is_tty) return false;
+    const r = reader orelse return false;
+    const w = writer orelse return false;
+    const src_short = source_digest[0..@min(source_digest.len, 16)];
+    const tok_short = token[0..16];
+    try w.print(
+        "qpk: first-time build for '{s}' (target {s})\n  source:  {s}\n  command: {s}\n  permit:  {s}\nApprove and run this build? [y/N] ",
+        .{ name, section_key, src_short, command, tok_short },
+    );
+    try w.flush();
+
+    const raw_line = (try r.takeDelimiter('\n')) orelse return false;
+    return parseYesNoAnswer(raw_line);
+}
+
+/// Interactive TTY wrapper requiring both stdin and stderr to be TTYs (via `quickterm`).
+pub fn promptBuildOnTty(
+    io: std.Io,
+    name: []const u8,
+    section_key: []const u8,
+    source_digest: []const u8,
+    command: []const u8,
+    token: *const [64]u8,
+) !bool {
+    if (!quickterm.stdinIsTty() or !quickterm.isTty(std.Io.File.stderr().handle)) return false;
+    var in_buf: [256]u8 = undefined;
+    var out_buf: [1024]u8 = undefined;
+    var stdin_r = std.Io.File.stdin().reader(io, &in_buf);
+    var stderr_w = std.Io.File.stderr().writerStreaming(io, &out_buf);
+    return promptBuildApproval(&stdin_r.interface, &stderr_w.interface, true, name, section_key, source_digest, command, token);
+}
+
+test "approval: parseYesNoAnswer and promptBuildApproval fail closed on non-TTY or decline" {
+    try std.testing.expect(parseYesNoAnswer("y"));
+    try std.testing.expect(parseYesNoAnswer("Y\n"));
+    try std.testing.expect(parseYesNoAnswer("  yes \r\n"));
+    try std.testing.expect(parseYesNoAnswer("YES"));
+    try std.testing.expect(!parseYesNoAnswer(""));
+    try std.testing.expect(!parseYesNoAnswer("\n"));
+    try std.testing.expect(!parseYesNoAnswer("n"));
+    try std.testing.expect(!parseYesNoAnswer("no"));
+    try std.testing.expect(!parseYesNoAnswer("yeah"));
+    try std.testing.expect(!parseYesNoAnswer("y extra"));
+
+    const tok: [64]u8 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".*;
+
+    // Non-TTY must always fail closed even if stdin would say "y\n".
+    {
+        var r = std.Io.Reader.fixed("y\n");
+        var out_buf: [512]u8 = undefined;
+        var w = std.Io.Writer.fixed(&out_buf);
+        try std.testing.expect(!try promptBuildApproval(&r, &w, false, "quickmetal", "metal/macos/arm64", "abc1234567890def", "zig build quickmetal", &tok));
+        try std.testing.expectEqual(@as(usize, 0), w.end);
+    }
+    // TTY "y\n" approves and prints command/source/permit.
+    {
+        var r = std.Io.Reader.fixed("y\n");
+        var out_buf: [512]u8 = undefined;
+        var w = std.Io.Writer.fixed(&out_buf);
+        try std.testing.expect(try promptBuildApproval(&r, &w, true, "quickmetal", "metal/macos/arm64", "abc1234567890def", "zig build quickmetal", &tok));
+        const printed = w.buffered();
+        try std.testing.expect(std.mem.indexOf(u8, printed, "quickmetal") != null);
+        try std.testing.expect(std.mem.indexOf(u8, printed, "zig build quickmetal") != null);
+        try std.testing.expect(std.mem.indexOf(u8, printed, "Approve and run this build? [y/N]") != null);
+    }
+    // TTY empty Enter / "n\n" / EOF decline.
+    for ([_][]const u8{ "\n", "n\n", "" }) |inp| {
+        var r = std.Io.Reader.fixed(inp);
+        var out_buf: [512]u8 = undefined;
+        var w = std.Io.Writer.fixed(&out_buf);
+        try std.testing.expect(!try promptBuildApproval(&r, &w, true, "quickmetal", "metal/macos/arm64", "abc1234567890def", "zig build quickmetal", &tok));
+    }
+}
+
+test "approval: qpk-build-v4 digest is stable across projects and revokes on any input change" {
+    const no_overlay: ?*const @import("adapter.zig").AdapterOverlay = null;
+    const no_patches: []const manifest.LockedPatch = &.{};
+    const base = digest("/usr/bin:/bin", "quickmetal", "zig build quickmetal", "src1", "prep1", "id1", "metal", "metal/macos/arm64", no_overlay, no_patches);
+    const same = digest("/usr/bin:/bin", "quickmetal", "zig build quickmetal", "src1", "prep1", "id1", "metal", "metal/macos/arm64", no_overlay, no_patches);
+    try std.testing.expectEqualSlices(u8, &base, &same);
+
+    const diff_path = digest("/opt/bin:/usr/bin", "quickmetal", "zig build quickmetal", "src1", "prep1", "id1", "metal", "metal/macos/arm64", no_overlay, no_patches);
+    const diff_name = digest("/usr/bin:/bin", "otherpkg", "zig build quickmetal", "src1", "prep1", "id1", "metal", "metal/macos/arm64", no_overlay, no_patches);
+    const diff_cmd = digest("/usr/bin:/bin", "quickmetal", "zig build quickmetal -Dopt=1", "src1", "prep1", "id1", "metal", "metal/macos/arm64", no_overlay, no_patches);
+    const diff_src = digest("/usr/bin:/bin", "quickmetal", "zig build quickmetal", "src2", "prep1", "id1", "metal", "metal/macos/arm64", no_overlay, no_patches);
+    const diff_prep = digest("/usr/bin:/bin", "quickmetal", "zig build quickmetal", "src1", "prep2", "id1", "metal", "metal/macos/arm64", no_overlay, no_patches);
+    const diff_id = digest("/usr/bin:/bin", "quickmetal", "zig build quickmetal", "src1", "prep1", "id2", "metal", "metal/macos/arm64", no_overlay, no_patches);
+    const diff_ep = digest("/usr/bin:/bin", "quickmetal", "zig build quickmetal", "src1", "prep1", "id1", "cuda", "metal/macos/arm64", no_overlay, no_patches);
+    const diff_sec = digest("/usr/bin:/bin", "quickmetal", "zig build quickmetal", "src1", "prep1", "id1", "metal", "cuda/linux/x86_64", no_overlay, no_patches);
+    for ([_][64]u8{ diff_path, diff_name, diff_cmd, diff_src, diff_prep, diff_id, diff_ep, diff_sec }) |other| {
+        try std.testing.expect(!std.mem.eql(u8, &base, &other));
+    }
+}
+
+test "error-path: ensureApproved" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd_path = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(cwd_path);
+    const home = try std.fmt.allocPrint(gpa, "{s}/.zig-cache/tmp/{s}/qpk-home", .{ cwd_path, &tmp.sub_path });
+    defer gpa.free(home);
+    const env: runtime.HomeEnv = .{ .quickpack_home = home };
+    const token: [64]u8 = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff".*;
+
+    // Relative home must fail closed with InvalidHome.
+    try std.testing.expectError(error.InvalidHome, ensureApproved(gpa, io, .{ .quickpack_home = "relative/home" }, token, null));
+
+    // Missing permit fails closed with BuildApprovalRequired (both with null prompt and non-TTY prompt).
+    try std.testing.expectError(error.BuildApprovalRequired, ensureApproved(gpa, io, env, token, null));
+    try std.testing.expectError(error.BuildApprovalRequired, ensureApproved(gpa, io, env, token, .{
+        .name = "quickmetal",
+        .section_key = "metal/macos/arm64",
+        .source_digest = "abcdef0123456789",
+        .command = "zig build quickmetal",
+    }));
+
+    // Corrupt permit fails closed with InvalidPermit.
+    try tmp.dir.createDirPath(io, "qpk-home/approvals");
+    const bad_rel = try std.fmt.allocPrint(gpa, "qpk-home/approvals/{s}", .{&token});
+    defer gpa.free(bad_rel);
+    try tmp.dir.writeFile(io, .{ .sub_path = bad_rel, .data = "bad-permit" });
+    try std.testing.expectError(error.InvalidPermit, ensureApproved(gpa, io, env, token, null));
+
+    // Grant valid permit -> ensureApproved succeeds + EP-1 OOM sweep.
+    try check(gpa, io, env, token, true);
+    try ensureApproved(gpa, io, env, token, null);
+    const runs = try qsgate.run(struct {
+        fn runEnsure(a: Allocator, io_h: std.Io, home_env: runtime.HomeEnv, tok: [64]u8) !void {
+            try ensureApproved(a, io_h, home_env, tok, null);
+        }
+    }.runEnsure, .{ io, env, token });
+    try std.testing.expect(runs >= 2);
 }
 
 test "error-path: check" {
