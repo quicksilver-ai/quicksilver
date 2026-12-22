@@ -180,4 +180,15 @@ struct StoreBf16RowElem {
     }
 };
 
+struct StoreF16RowElem {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_f16 apply(float v, QS_CONST_REF(CtxT) ctx) {
+        // ctx.group_idx = h_count, ctx.row_idx = m, ctx.head_idx = h, ctx.col_idx = k_local + r.
+        const qs_u64 out_off = (qs_u64)ctx.row_idx * (qs_u64)(ctx.group_idx * 256u) + (qs_u64)ctx.head_idx * 256ull + (qs_u64)ctx.col_idx;
+        const qs_f16 out = qs_f16_from_f32_hw(v);
+        ctx.qs__op_x_rot[out_off] = out;
+        return out;
+    }
+};
+
 } // namespace qs_hooks

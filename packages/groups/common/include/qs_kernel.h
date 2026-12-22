@@ -849,6 +849,58 @@ QS_FUNC QS_FORCEINLINE qs_u32 qs_simd_min_u32_fast(qs_u32 v) {
 }
 #endif
 
+QS_FUNC QS_FORCEINLINE qs_f16 qs_f32_to_f16_rne(float v) {
+    const qs_u32 bits = qs_f32_to_bits(v);
+    const qs_u16 sign = (qs_u16)((bits >> 16u) & 0x8000u);
+    const qs_u32 abs_bits = bits & 0x7fffffffu;
+    qs_f16 out;
+    if (abs_bits > 0x7f800000u) {
+        out.bits = (qs_u16)(sign | 0x7e00u | (qs_u16)((abs_bits >> 13u) & 0x03ffu));
+        return out;
+    }
+    if (abs_bits >= 0x477ff000u) {
+        out.bits = (qs_u16)(sign | 0x7c00u);
+        return out;
+    }
+    if (abs_bits < 0x38800000u) {
+        if (abs_bits <= 0x33000000u) {
+            out.bits = sign;
+            return out;
+        }
+        const qs_u32 exp = abs_bits >> 23u;
+        const qs_u32 shift = 113u - exp;
+        const qs_u32 mant = (abs_bits & 0x007fffffu) | 0x00800000u;
+        const qs_u32 half_bit = 1u << (shift + 12u);
+        const qs_u32 mask = (half_bit << 1u) - 1u;
+        const qs_u32 rem = mant & mask;
+        qs_u32 q = mant >> (shift + 13u);
+        if (rem > half_bit || (rem == half_bit && (q & 1u) != 0u)) {
+            q += 1u;
+        }
+        out.bits = (qs_u16)(sign | (qs_u16)q);
+        return out;
+    }
+    const qs_u32 exp = (abs_bits >> 23u) - 112u;
+    const qs_u32 mant = abs_bits & 0x007fffffu;
+    const qs_u32 rem = mant & 0x1fffu;
+    qs_u32 q = (exp << 10u) | (mant >> 13u);
+    if (rem > 0x1000u || (rem == 0x1000u && (q & 1u) != 0u)) {
+        q += 1u;
+    }
+    out.bits = (qs_u16)(sign | (qs_u16)q);
+    return out;
+}
+
+QS_FUNC QS_FORCEINLINE qs_f16 qs_f16_from_f32_hw(float v) {
+#if defined(__METAL_VERSION__)
+    qs_f16 out;
+    out.bits = as_type<qs_u16>(half(v));
+    return out;
+#else
+    return qs_f32_to_f16_rne(v);
+#endif
+}
+
 QS_FUNC QS_FORCEINLINE qs_bf16 qs_bf16_from_f32_hw(float v) {
 #if defined(__METAL_VERSION__)
     qs_bf16 out;

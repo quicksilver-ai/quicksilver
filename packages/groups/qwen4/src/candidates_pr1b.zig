@@ -18,6 +18,7 @@ const fgen = @import("qs_fusion_generated");
 comptime {
     const pr1b_ids = [_][]const u8{
         "epi01_attn_gate_mul_rot",
+        "epi01_attn_gate_mul_rot_f16",
         "att02_idx_q_norm_rope",
         "att04_row_quant_i8",
         "drf04_swiglu",
@@ -37,6 +38,7 @@ comptime {
     }
     const gen_groups = [_]kg_fusion.contract.KernelGroup{
         fgen.epi01_attn_gate_mul_rot_metal_group,
+        fgen.epi01_attn_gate_mul_rot_f16_metal_group,
         fgen.att02_idx_q_norm_rope_metal_group,
         fgen.att04_row_quant_i8_metal_group,
         fgen.drf04_swiglu_metal_group,
@@ -54,6 +56,7 @@ comptime {
     }
     const gen_modes = [_]kg_fusion.contract.MathMode{
         fgen.epi01_attn_gate_mul_rot_metal_math_mode,
+        fgen.epi01_attn_gate_mul_rot_f16_metal_math_mode,
         fgen.att02_idx_q_norm_rope_metal_math_mode,
         fgen.att04_row_quant_i8_metal_math_mode,
         fgen.drf04_swiglu_metal_math_mode,
@@ -207,6 +210,37 @@ pub fn validateRingShape(hkv: i32, head_dim: i32, ring_cap: i32, m_limit: i32, m
 
 // ── 1. EPI-01: attnGateMulRot (`graph_epi01_attn_gate_mul_rot`) ──────────────
 
+pub fn launchEpi01F16(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    attn_out: qs.Tensor,
+    q_proj: qs.Tensor,
+    x_rot: qs.Tensor,
+    h_count: i32,
+    m_rows: i32,
+    q_stride: i32,
+) !void {
+    try validateEpi01Shape(h_count, m_rows, q_stride);
+    if (x_rot.dtype != .float16) return error.InvalidShape;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fgen.epi01_attn_gate_mul_rot_f16_metal_fn,
+        .msl_source = fgen.epi01_attn_gate_mul_rot_f16_metal_msl,
+        .math_mode = fgen.epi01_attn_gate_mul_rot_f16_metal_math_mode,
+    });
+    const p: g.Epi01AttnGateMulRotF16Params = .{
+        .m_rows = @intCast(m_rows),
+        .h_count = @intCast(h_count),
+        .q_stride = @intCast(q_stride),
+    };
+    enc.setPipeline(pso);
+    try enc.setTensorReadOnly(attn_out, bufSlot(g.graph_epi01_attn_gate_mul_rot_f16.single, "attn_out"));
+    try enc.setTensorReadOnly(q_proj, bufSlot(g.graph_epi01_attn_gate_mul_rot_f16.single, "q_proj"));
+    try enc.setTensor(x_rot, bufSlot(g.graph_epi01_attn_gate_mul_rot_f16.single, "x_rot"));
+    try enc.setValue(g.Epi01AttnGateMulRotF16Params, &p, paramsSlot(g.graph_epi01_attn_gate_mul_rot_f16.single));
+    try enc.dispatchThreadgroups(.{ @intCast(h_count), @intCast(m_rows), 1 }, .{ 32, 1, 1 });
+}
+
 pub fn launchEpi01(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -218,6 +252,10 @@ pub fn launchEpi01(
     m_rows: i32,
     q_stride: i32,
 ) !void {
+    if (x_rot.dtype == .float16) {
+        return launchEpi01F16(dev, cache, enc, attn_out, q_proj, x_rot, h_count, m_rows, q_stride);
+    }
+    if (x_rot.dtype != .bfloat16) return error.InvalidShape;
     try validateEpi01Shape(h_count, m_rows, q_stride);
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fgen.epi01_attn_gate_mul_rot_metal_fn,

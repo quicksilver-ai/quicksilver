@@ -1151,7 +1151,7 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
             .nax_int8 => dev_nax_int8 += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 116), dev_qwen4);
+    try std.testing.expectEqual(@as(usize, 117), dev_qwen4);
     try std.testing.expectEqual(@as(usize, 17), dev_smoke);
     try std.testing.expectEqual(@as(usize, 31), dev_nax_bf16);
     try std.testing.expectEqual(@as(usize, 26), dev_nax_int8);
@@ -1169,7 +1169,7 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
             .nax_int8 => aot_nax_int8 += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 116), aot_qwen4);
+    try std.testing.expectEqual(@as(usize, 117), aot_qwen4);
     try std.testing.expectEqual(@as(usize, 38), aot_smoke);
     try std.testing.expectEqual(@as(usize, 31), aot_nax_bf16);
     try std.testing.expectEqual(@as(usize, 26), aot_nax_int8);

@@ -81,6 +81,69 @@ test "qwen4_fus: EPI-01 attnGateMulRot" {
     try R.runEpi01(std.testing.allocator);
 }
 
+test "qwen4_s2_1: EPI-01 f16 output 0-ULP parity" {
+    const cand1b = @import("candidates_pr1b.zig");
+    var qctx = try qs.Context.init(std.testing.allocator);
+    defer qctx.deinit();
+
+    const Shape = struct { m_rows: i32, h_count: i32, q_stride: i32 };
+    const shapes = [_]Shape{
+        .{ .m_rows = 1, .h_count = 8, .q_stride = 4096 },
+        .{ .m_rows = 5, .h_count = 12, .q_stride = 6400 },
+        .{ .m_rows = 8, .h_count = 16, .q_stride = 8192 },
+        .{ .m_rows = 16, .h_count = 8, .q_stride = 4352 },
+    };
+
+    var seed_idx: u64 = 0;
+    for (shapes) |sh| {
+        for ([_]h.Dist{ .normal, .wide }) |dist| {
+            seed_idx += 1;
+            var attn_out = try h.makeBf16(qctx.dev, &.{ 1, sh.h_count, sh.m_rows, 256 }, 0xE01F_0000 +% seed_idx * 17, dist);
+            defer attn_out.deinit();
+            var q_proj = try h.makeBf16(qctx.dev, &.{ 1, sh.m_rows, sh.q_stride }, 0xE01F_9000 +% seed_idx * 31, dist);
+            defer q_proj.deinit();
+            var out_a = try h.allocZeroOut(qctx.dev, &.{ sh.m_rows, sh.h_count * 256 }, .float16);
+            defer out_a.deinit();
+            var out_b = try h.allocZeroOut(qctx.dev, &.{ sh.m_rows, sh.h_count * 256 }, .float16);
+            defer out_b.deinit();
+
+            const Ctx = struct {
+                alloc: std.mem.Allocator,
+                q: *qs.Context,
+                attn: qs.Tensor,
+                qp: qs.Tensor,
+                oa: qs.Tensor,
+                ob: qs.Tensor,
+                h_c: i32,
+                m: i32,
+                qs_s: i32,
+                fn encA(p: *@This(), e: *qs.Encoder) anyerror!void {
+                    try ctl.launchAttnGateMulRot(p.alloc, p.q.dev, &p.q.pipelines, e, p.attn, p.qp, p.oa, p.h_c, p.m, p.qs_s);
+                }
+                fn encB(p: *@This(), e: *qs.Encoder) anyerror!void {
+                    try cand1b.launchEpi01(p.q.dev, &p.q.pipelines, e, p.attn, p.qp, p.ob, p.h_c, p.m, p.qs_s);
+                }
+            };
+            var c: Ctx = .{
+                .alloc = std.testing.allocator,
+                .q = &qctx,
+                .attn = attn_out.tensor,
+                .qp = q_proj.tensor,
+                .oa = out_a.tensor,
+                .ob = out_b.tensor,
+                .h_c = sh.h_count,
+                .m = sh.m_rows,
+                .qs_s = sh.q_stride,
+            };
+            try h.submitOne(&qctx, &c, Ctx.encA);
+            try h.submitOne(&qctx, &c, Ctx.encB);
+            const cmp = h.compareTensorsBitExact(out_a, out_b);
+            try std.testing.expect(cmp.same);
+            try std.testing.expectEqual(@as(?usize, null), cmp.first_mismatch_byte);
+        }
+    }
+}
+
 test "qwen4_fus: LIN-01 rotateH8X+gemvH8PreRotated" {
     try R.runLin01(std.testing.allocator);
 }

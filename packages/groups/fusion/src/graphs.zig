@@ -90,6 +90,7 @@ pub const RATIO_1_1: c.WidthRatio = .{ .in_width = 1, .out_width = 1 };
 
 const VT_F32: c.ValueType = .{ .dtype = .float32 };
 const VT_BF16: c.ValueType = .{ .dtype = .bfloat16 };
+const VT_F16: c.ValueType = .{ .dtype = .float16 };
 const VT_I8: c.ValueType = .{ .dtype = .int8 };
 const VT_U8: c.ValueType = .{ .dtype = .uint8 };
 const VT_U32: c.ValueType = .{ .dtype = .uint32 };
@@ -155,6 +156,10 @@ pub fn refMapCore(ctx: *tree.CpuRefContext) anyerror!void {
 
 fn refStoreBf16(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("store_bf16");
+}
+
+fn refStoreF16(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("store_f16");
 }
 
 fn refStoreBf16Elem(ctx: *tree.CpuRefContext) anyerror!void {
@@ -1235,6 +1240,17 @@ const PR1B_STORE_SLOT_BF16: c.SlotContract = .{
     .supports_load_before_prologue = false,
 };
 
+const PR1B_STORE_SLOT_F16: c.SlotContract = .{
+    .accepted_granularity = .element,
+    .accepted_tiles = &TILE_1x64x16,
+    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_F16 }},
+    .accepted_width_ratio = RATIO_1_1,
+    .accepted_transforms = c.TransformSet.only_none,
+    .available_context = FULL_CONTEXT,
+    .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 4 },
+    .supports_load_before_prologue = false,
+};
+
 // DRF-04: MapCore + SplitGateUpSwigluLoader + StoreBf16HwElem
 pub const node_split_gate_up_swiglu: tree.KernelNode = .{
     .id = "split_gate_up_swiglu",
@@ -1392,6 +1408,33 @@ pub const node_store_bf16_row_elem: tree.KernelNode = .{
     .epilogue = null,
 };
 
+pub const node_store_f16_row_elem: tree.KernelNode = tree.KernelNode.init(
+    "store_f16_row_elem",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .element,
+        .supported_tiles = &TILE_1x64x16,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "x_rot", .spec = .{ .buffer_rw = .{ .value_type = VT_F16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = true, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = true },
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "StoreF16RowElem",
+        .cpp_header = "fusion/fwht256_core.qkh.hpp",
+    },
+    refStoreF16,
+    ALL_BACKENDS,
+    null,
+    null,
+);
+
 pub const graph_epi01_attn_gate_mul_rot: tree.Graph = .{
     .single = .{
         .map = .{
@@ -1427,6 +1470,23 @@ pub const graph_epi01_attn_gate_mul_rot: tree.Graph = .{
             },
             .slot_contracts = .{ .in = PR1B_IN_SLOT_BF16, .store = PR1B_STORE_SLOT_BF16 },
         },
+    },
+};
+
+pub const graph_epi01_attn_gate_mul_rot_f16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.init(
+            "epi01_attn_gate_mul_rot_f16",
+            graph_epi01_attn_gate_mul_rot.single.map.contract,
+            ROOT_OPERAND_CONSTRAINTS,
+            refMapCore,
+            METAL_ONLY_BACKEND,
+            .{
+                .in = &node_splitmix_sign_hook,
+                .store = &node_store_f16_row_elem,
+            },
+            .{ .in = PR1B_IN_SLOT_BF16, .store = PR1B_STORE_SLOT_F16 },
+        ),
     },
 };
 
@@ -2134,7 +2194,6 @@ const PR2_CTX: c.ContextMask = .{
     .row_len = false,
     .head_idx = false,
 };
-const VT_F16: c.ValueType = .{ .dtype = .float16 };
 const VT_BOOL: c.ValueType = .{ .dtype = .bool_ };
 
 fn pr2MapCoreContract(
@@ -2627,6 +2686,7 @@ pub const DEVICE_SMOKE_GRAPHS_HEAD = [_]AotMatrixEntry{
 pub const DEVICE_SMOKE_GRAPHS_TAIL = [_]AotMatrixEntry{
     .{ .graph = graph_drf04_swiglu, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_epi01_attn_gate_mul_rot, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_epi01_attn_gate_mul_rot_f16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_att04_row_quant_i8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_drf05_qkv_norm_rope, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_drf06_kv_norm_rope_split, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
@@ -2772,6 +2832,7 @@ pub const PHASE1_AOT_MATRIX_HEAD = [_]AotMatrixEntry{
 pub const PHASE1_AOT_MATRIX_TAIL = [_]AotMatrixEntry{
     .{ .graph = graph_drf04_swiglu, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_epi01_attn_gate_mul_rot, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = graph_epi01_attn_gate_mul_rot_f16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_att04_row_quant_i8, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_drf05_qkv_norm_rope, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = graph_drf06_kv_norm_rope_split, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
@@ -2975,6 +3036,7 @@ pub const Drf06RingWriteInplaceParams = params.HostParamsType(graph_drf06_ring_w
 pub const Att02IdxQNormRopeParams = params.HostParamsType(graph_att02_idx_q_norm_rope.single);
 pub const Att04RowQuantI8Params = params.HostParamsType(graph_att04_row_quant_i8.single);
 pub const Epi01AttnGateMulRotParams = params.HostParamsType(graph_epi01_attn_gate_mul_rot.single);
+pub const Epi01AttnGateMulRotF16Params = params.HostParamsType(graph_epi01_attn_gate_mul_rot_f16.single);
 pub const Qwen4Kit02KvPairAppendD256Params = params.HostParamsType(graph_qwen4_kit02_kv_pair_append_d256.single);
 pub const Qwen4Moe19UnpackHint4lG16V43Params = params.HostParamsType(graph_qwen4_moe19_unpack_hint4l_g16_v4_3.single);
 pub const Qwen4Head04Hint8ToQ2G64K2048Params = params.HostParamsType(graph_qwen4_head04_hint8_to_q2_g64_k2048.single);
