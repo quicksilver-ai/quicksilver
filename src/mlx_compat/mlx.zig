@@ -11112,12 +11112,16 @@ fn runRopeImpl(
     const D: u32 = @intCast(xb.tensor.shape[nd - 1]);
     if (@as(u32, @intCast(dims)) > D) return -1;
 
-    const fb_raw = boxFromArr(freqs);
-    const has_freqs = (fb_raw != null and fb_raw.?.storage != .empty);
+    const fb_raw = optionalBox(freqs);
+    const has_freqs = (fb_raw != null);
     var fb_f32: ?*ArrayBox = null;
     defer if (fb_f32) |f| f.release();
-    if (has_freqs) {
-        const fc = castBox(fb_raw.?, .float32) catch return -1;
+    if (fb_raw) |fb| {
+        // Stock MLX fast.cpp:527-532: freqs must be 1-D with exact size dims / 2 (#397).
+        if (fb.tensor.ndim != 1 or fb.tensor.shape[0] != @divExact(dims, 2)) {
+            return failErr("mlx_fast_rope: freqs must be 1-D with size dims/2");
+        }
+        const fc = castBox(fb, .float32) catch return -1;
         defer fc.release();
         fb_f32 = ensureContiguousBox(fc) catch return -1;
     }
@@ -11125,8 +11129,15 @@ fn runRopeImpl(
     var off_i32: ?*ArrayBox = null;
     defer if (off_i32) |o| o.release();
     if (dyn_offset_opt) |da| {
-        const ob = boxFromArr(da) orelse return -1;
-        if (ob.storage == .empty) return -1;
+        const ob = optionalBox(da) orelse return -1;
+        // Stock MLX fast.cpp:486-502: offset must be an integer scalar or 1-D vector of length 1 or B.
+        if (ob.tensor.ndim > 1 or !integerIndex(ob)) {
+            return failErr("mlx_fast_rope_dynamic: offset must be an integer scalar or 1-D vector");
+        }
+        const off_n = ob.tensor.elemCount();
+        if (off_n != 1 and off_n != B) {
+            return failErr("mlx_fast_rope_dynamic: offset must have 1 or B elements");
+        }
         const oc = castBox(ob, .int32) catch return -1;
         defer oc.release();
         off_i32 = ensureContiguousBox(oc) catch return -1;
@@ -11140,8 +11151,6 @@ fn runRopeImpl(
         const ss: i64 = xb.tensor.strides[nd - 2];
         const sd: i64 = xb.tensor.strides[nd - 1];
 
-        const dyn_ok = if (off_i32) |ob| (ob.tensor.elemCount() == 1 or ob.tensor.elemCount() == B) else true;
-        if (!dyn_ok) return failErr("mlx_fast_rope_dynamic: offset must have 1 or B elements");
         // Fast vectorized 4-elem/thread stock-MLX RoPE via `ext.ops.ropeMlx` / `ext.ops.ropeDynamicMlx`
         // (kept separate from deterministic `ops.rope` / `Step.rope` so stock MLX bits never drift).
         if (!has_freqs and sd == 1 and sb >= 0 and sh >= 0 and ss >= 0) {
@@ -11498,10 +11507,36 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     const m_str: []const u8 = if (mask_mode) |mm| std.mem.span(mm) else "";
     const is_causal = std.mem.eql(u8, m_str, "causal");
     if (!is_causal and m_str.len != 0 and !std.mem.eql(u8, m_str, "array")) return -1;
-    const mb_raw = boxFromArr(mask_arr);
-    const has_mask_arr = (!is_causal and mb_raw != null and mb_raw.?.storage != .empty);
-    const sb_raw = boxFromArr(sinks);
-    const has_sinks = (sb_raw != null and sb_raw.?.storage != .empty);
+    const mb_raw = optionalBox(mask_arr);
+    // Stock MLX fast.cpp:749-767, 949-951: causal forbids mask_arr; array mask must have rank <= 4
+    // and every right-aligned dimension must broadcast to [B, HQ, SQ, SK].
+    if (is_causal and mb_raw != null) {
+        return failErr("mlx_fast_sdpa: mask_arr must not be passed with mask_mode=\"causal\"");
+    }
+    const has_mask_arr = (mb_raw != null);
+    if (mb_raw) |mb| {
+        const mt = mb.tensor;
+        if (mt.ndim > 4) {
+            return failErr("mlx_fast_sdpa: mask_arr must have rank <= 4");
+        }
+        const target_dims = [_]i32{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(SK) };
+        const offset = 4 - mt.ndim;
+        for (0..mt.ndim) |i| {
+            const md = mt.shape[i];
+            const td = target_dims[offset + i];
+            if (md != 1 and md != td) {
+                return failErr("mlx_fast_sdpa: mask_arr shape is not broadcast-compatible with [B, HQ, SQ, SK]");
+            }
+        }
+    }
+    const sb_raw = optionalBox(sinks);
+    const has_sinks = (sb_raw != null);
+    if (sb_raw) |sb| {
+        // Stock MLX fast.cpp:959-964: sinks must be 1-D with exact size HQ (kernels index sinks[hq]).
+        if (sb.tensor.ndim != 1 or sb.tensor.shape[0] != @as(i32, @intCast(HQ))) {
+            return failErr("mlx_fast_sdpa: sinks must be 1-D with size HQ");
+        }
+    }
 
     if (B == 0 or HQ == 0 or SQ == 0 or SK == 0) {
         const empty_out = allocOutputBox(qb.tensor.shapeSlice(), work_dt) catch return -1;
