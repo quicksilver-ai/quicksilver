@@ -1,9 +1,7 @@
-# Temporary file until #919 lands. These 8 rows differ by host on Apple Paravirtual runners
+# Temporary file until #919 lands. These 6 rows differ by host on Apple Paravirtual runners
 # (unlike #897's parity-known-red.tsv ledger, whose rows fail deterministically everywhere).
 # No other PR may add rows to this file. #919 deletes this entire file and its parity.py guard.
 id	device	remover
-mlx_cos	Apple Paravirtual device	#919
-mlx_sin	Apple Paravirtual device	#919
 mlx_log2	Apple Paravirtual device	#919
 mlx_logaddexp	Apple Paravirtual device	#919
 mlx_logsumexp_axis	Apple Paravirtual device	#919
