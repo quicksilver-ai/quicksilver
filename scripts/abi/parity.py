@@ -186,7 +186,7 @@ FORMS.update({
     'ple_i64': (0, (1, 3), tuple(range(11))), 'argsort_ties': (1, (1, 1), None),
 })
 # make() builds host bits for these dtypes, so a dtype cell or an astype target is one of them.
-BUILT = [d for d in DTYPES if d not in ('float64', 'complex64')]
+BUILT = [d for d in DTYPES if d != 'complex64']
 DECIMAL = re.compile(r'0|[1-9][0-9]*')  # ASCII only, no leading zero: C would read 023 as octal
 MAX_SEED, MAX_ELEMENTS = 2**31 - 1, 2**26
 

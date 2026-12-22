@@ -2260,6 +2260,7 @@ static void f_f64_scalars(const row *r) {
     double got=0.0;
     OK(mlx_array_item_float64(&got,sum));
     mlx_array out=mlx_array_new_data(&got,(int[]){1},1,MLX_FLOAT64);
+    assert(mlx_array_data_float64(out)[0]==got);
     emit(r->id,out);
     release(out); release(sum); release(a); release(b);
 }

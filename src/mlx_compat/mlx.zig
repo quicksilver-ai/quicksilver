@@ -2225,6 +2225,10 @@ const Storage = union(enum) {
         ring: *ConstRingCore,
     },
     arena_ref: void,
+    host_buf: struct {
+        ptr: [*]align(8) u8,
+        len: usize,
+    },
     view_of: struct {
         parent: *ArrayBox,
         rel_byte_offset: usize = 0,
@@ -2611,6 +2615,9 @@ pub const ArrayBox = struct {
     fn dropSelf(self: *ArrayBox) void {
         switch (self.storage) {
             .empty, .arena_ref => {},
+            .host_buf => |hb| {
+                if (hb.len > 0) std.heap.c_allocator.free(hb.ptr[0..hb.len]);
+            },
             .view_of => |v| v.parent.release(),
             .lazy_init => |spec| spec.deinit(),
             .pooled_buf => |p| {
@@ -2800,7 +2807,7 @@ fn recordCapturedExternalBoxes(
                     };
                 }
             },
-            .empty, .arena_ref, .view_of, .lazy_init => {},
+            .empty, .arena_ref, .host_buf, .view_of, .lazy_init => {},
         }
     }
 }
@@ -2840,6 +2847,7 @@ fn makeViewBoxWithOffset(parent: *ArrayBox, t: ext.Tensor, rel_byte_offset: usiz
         ._tensor_raw = vt,
         .storage = .{ .view_of = .{ .parent = parent, .rel_byte_offset = rel_byte_offset } },
         .mat_state = .init(needs_sync),
+        .unsupported_dtype = parent.unsupported_dtype,
     };
     if (parent.holdContextOrNull()) |hc| {
         box.hold = ext.Hold.init(ArrayBox.dropHold, hc);
@@ -2937,6 +2945,114 @@ fn materializeQuantSlot(group: *LazyQuantGroup, slot: u8) ext.Error!*ArrayBox {
     }
 }
 
+inline fn isFloat64Box(box: *const ArrayBox) bool {
+    return box.unsupported_dtype == .float64;
+}
+
+inline fn isCpuStream(s: mlx_stream) bool {
+    return s.ctx == @as(?*anyopaque, @ptrCast(&g_cpu_stream_token));
+}
+
+fn allocHostF64Box(dims: []const i32) ext.Error!*ArrayBox {
+    var t = try ext.Tensor.initContiguous(null, 0, null, dims, .uint64);
+    const nb = t.nbytes();
+    var buf_ptr: [*]align(8) u8 = @ptrFromInt(8);
+    if (nb > 0) {
+        const slice = std.heap.c_allocator.alignedAlloc(u8, .@"8", nb) catch return ext.Error.OutOfMemory;
+        buf_ptr = slice.ptr;
+        t = t.withHost(slice.ptr);
+    }
+    const box = std.heap.c_allocator.create(ArrayBox) catch {
+        if (nb > 0) std.heap.c_allocator.free(buf_ptr[0..nb]);
+        return ext.Error.OutOfMemory;
+    };
+    box.* = .{
+        ._tensor_raw = t,
+        .storage = .{ .host_buf = .{ .ptr = buf_ptr, .len = nb } },
+        .unsupported_dtype = .float64,
+    };
+    box.syncStridesU();
+    return box;
+}
+
+fn stridedElemOffset(shape: []const i32, strides: []const i64, flat_idx: usize) i64 {
+    var rem = flat_idx;
+    var off: i64 = 0;
+    var d = shape.len;
+    while (d > 0) {
+        d -= 1;
+        const dim: usize = @intCast(shape[d]);
+        const coord = rem % dim;
+        rem /= dim;
+        off += @as(i64, @intCast(coord)) * strides[d];
+    }
+    return off;
+}
+
+fn readElemAsF64(box: *const ArrayBox, elem_off: i64) f64 {
+    const base = box.hostPtrAfterEnsure() orelse return 0.0;
+    const bs: i64 = if (isFloat64Box(box)) 8 else @intCast(box.meta().dtype.byteSize());
+    const byte_off = elem_off * bs;
+    const p: [*]const u8 = if (byte_off >= 0) base + @as(usize, @intCast(byte_off)) else base - @as(usize, @intCast(-byte_off));
+    if (isFloat64Box(box)) return @bitCast(std.mem.readInt(u64, p[0..8], .little));
+    return switch (box.meta().dtype) {
+        .bool_ => if (p[0] != 0) 1.0 else 0.0,
+        .uint8 => @floatFromInt(p[0]),
+        .int8 => @floatFromInt(@as(i8, @bitCast(p[0]))),
+        .uint16 => @floatFromInt(std.mem.readInt(u16, p[0..2], .little)),
+        .int16 => @floatFromInt(std.mem.readInt(i16, p[0..2], .little)),
+        .uint32 => @floatFromInt(std.mem.readInt(u32, p[0..4], .little)),
+        .int32 => @floatFromInt(std.mem.readInt(i32, p[0..4], .little)),
+        .uint64 => @floatFromInt(std.mem.readInt(u64, p[0..8], .little)),
+        .int64 => @floatFromInt(std.mem.readInt(i64, p[0..8], .little)),
+        .float16 => @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, p[0..2], .little)))),
+        .bfloat16 => @floatCast(ext.bf16ToF32(std.mem.readInt(u16, p[0..2], .little))),
+        .float32 => @floatCast(@as(f32, @bitCast(std.mem.readInt(u32, p[0..4], .little)))),
+    };
+}
+
+const libm = struct {
+    extern "c" fn pow(x: f64, y: f64) f64;
+    extern "c" fn _simd_pow_d2(x: @Vector(2, f64), y: @Vector(2, f64)) @Vector(2, f64);
+};
+
+fn writeElemFromF64(dst_ptr: [*]u8, idx: usize, dt: ext.DType, v: f64) void {
+    switch (dt) {
+        .bool_ => dst_ptr[idx] = if (v != 0.0) 1 else 0,
+        // Match ARM64 C++ `static_cast<uint8_t/uint16_t>(double)` (signed 32-bit truncating
+        // conversion then low-byte/low-halfword mask) for sub-word unsigned targets.
+        .uint8 => dst_ptr[idx] = @truncate(@as(u32, @bitCast(safeFloatToInt(i32, v)))),
+        .int8 => dst_ptr[idx] = @bitCast(safeFloatToInt(i8, v)),
+        .uint16 => std.mem.writeInt(u16, dst_ptr[idx * 2 ..][0..2], @truncate(@as(u32, @bitCast(safeFloatToInt(i32, v)))), .little),
+        .int16 => std.mem.writeInt(i16, dst_ptr[idx * 2 ..][0..2], safeFloatToInt(i16, v), .little),
+        .uint32 => std.mem.writeInt(u32, dst_ptr[idx * 4 ..][0..4], safeFloatToInt(u32, v), .little),
+        .int32 => std.mem.writeInt(i32, dst_ptr[idx * 4 ..][0..4], safeFloatToInt(i32, v), .little),
+        .uint64 => std.mem.writeInt(u64, dst_ptr[idx * 8 ..][0..8], safeFloatToInt(u64, v), .little),
+        .int64 => std.mem.writeInt(i64, dst_ptr[idx * 8 ..][0..8], safeFloatToInt(i64, v), .little),
+        .float16 => std.mem.writeInt(u16, dst_ptr[idx * 2 ..][0..2], @bitCast(@as(f16, @floatCast(v))), .little),
+        .bfloat16 => std.mem.writeInt(u16, dst_ptr[idx * 2 ..][0..2], ext.types.f32ToBf16(@floatCast(v)), .little),
+        .float32 => std.mem.writeInt(u32, dst_ptr[idx * 4 ..][0..4], @bitCast(@as(f32, @floatCast(v))), .little),
+    }
+}
+
+fn copyHostF64Contiguous(src: *ArrayBox) ext.Error!*ArrayBox {
+    const out = try allocHostF64Box(src.meta().shapeSlice());
+    errdefer out.release();
+    const total = src.meta().elemCount();
+    if (total == 0) return out;
+    const dst_f64: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
+    if (src.meta().isRowContiguous()) {
+        @memcpy(out.hostPtrAfterEnsure().?[0..out.meta().nbytes()], src.hostPtrAfterEnsure().?[0..out.meta().nbytes()]);
+        return out;
+    }
+    const shp = src.meta().shapeSlice();
+    const str = src.meta().stridesSlice();
+    for (0..total) |i| {
+        const off = stridedElemOffset(shp, str, i);
+        dst_f64[i] = readElemAsF64(src, off);
+    }
+    return out;
+}
 fn assignResult(res: *mlx_array, out_box: *ArrayBox) void {
     if (boxFromArr(res.*)) |old| old.release();
     res.* = arrFromBox(out_box);
@@ -3004,9 +3120,15 @@ fn encodeOpImpl(
     if (comptime has_alloc) {
         std.debug.assert(outputs.len == 0 and alloc_specs.len == alloc_out.len);
     }
-    for (inputs) |ib| try ib.materializeIfLazy();
+    for (inputs) |ib| {
+        if (ib.unsupported_dtype != null) return ext.Error.InvalidDType;
+        try ib.materializeIfLazy();
+    }
     if (comptime !has_alloc) {
-        for (outputs) |ob| try ob.materializeIfLazy();
+        for (outputs) |ob| {
+            if (ob.unsupported_dtype != null) return ext.Error.InvalidDType;
+            try ob.materializeIfLazy();
+        }
     }
     var n_alloc: usize = 0;
     errdefer if (comptime has_alloc) {
@@ -5120,6 +5242,7 @@ pub fn mlx_array_tostring(str: *mlx_string, arr: mlx_array) callconv(.c) c_int {
     defer text.deinit(gpa);
     array_format.write(&text, gpa, .{
         .dtype = box.meta().dtype,
+        .is_float64 = isFloat64Box(box),
         .shape = box.meta().shapeSlice(),
         .strides = box.meta().stridesSlice(),
         .base = base,
@@ -5165,14 +5288,22 @@ pub fn mlx_array_new_data(
         }
     }
     const dt = toQsDType(dtype) catch {
-        // Preserve non-NULL array handle for stock-accepted host dtypes (e.g. float64/complex64)
-        // so downstream ops like `mlx_save_safetensors` report stock's InvalidDType error instead
-        // of mistaking the array for NULL / uninitialized.
+        // Host-only IEEE double storage (`float64`); other unsupported dtypes (e.g. `complex64`)
+        // preserve a non-NULL handle so downstream ops report InvalidDType rather than NULL.
         var elems: usize = 1;
         for (0..nd) |i| {
             elems = std.math.mul(usize, elems, @intCast(dims[i])) catch return .{ .ctx = null };
         }
         if (elems > 0 and data == null) return .{ .ctx = null };
+        if (dtype == .float64) {
+            const box = allocHostF64Box(dims[0..nd]) catch return .{ .ctx = null };
+            const nb = box.meta().nbytes();
+            if (nb > 0) {
+                const src_p: [*]const u8 = @ptrCast(data.?);
+                @memcpy(box.hostPtrAfterEnsure().?[0..nb], src_p[0..nb]);
+            }
+            return arrFromBox(box);
+        }
         const box = std.heap.c_allocator.create(ArrayBox) catch return .{ .ctx = null };
         box.* = .{
             ._tensor_raw = .{
@@ -5291,6 +5422,16 @@ pub fn mlx_array_new_float(val: f32) callconv(.c) mlx_array {
     const v = val;
     const shape = [_]c_int{};
     return mlx_array_new_data(@ptrCast(&v), &shape, 0, .float32);
+}
+
+pub fn mlx_array_new_double(val: f64) callconv(.c) mlx_array {
+    const v = val;
+    const shape = [_]c_int{};
+    return mlx_array_new_data(@ptrCast(&v), &shape, 0, .float64);
+}
+
+pub fn mlx_array_new_float64(val: f64) callconv(.c) mlx_array {
+    return mlx_array_new_double(val);
 }
 
 pub fn mlx_array_new_int(val: c_int) callconv(.c) mlx_array {
@@ -5557,6 +5698,11 @@ pub fn mlx_array_data_float32(arr: mlx_array) callconv(.c) ?[*]const f32 {
     return @ptrCast(@alignCast(p));
 }
 
+pub fn mlx_array_data_float64(arr: mlx_array) callconv(.c) ?[*]const f64 {
+    const p = arrayDataReadOnly(arr) orelse return null;
+    return @ptrCast(@alignCast(p));
+}
+
 pub fn mlx_array_data_float16(arr: mlx_array) callconv(.c) ?[*]const f16 {
     const p = arrayDataReadOnly(arr) orelse return null;
     return @ptrCast(@alignCast(p));
@@ -5613,6 +5759,7 @@ fn readScalarF64(box: *ArrayBox) ext.Error!f64 {
     if (box.storage == .empty or box.meta().elemCount() != 1) return ext.Error.InvalidShape;
     try ensureHostReadable(box);
     const p = box.hostPtrAfterEnsure() orelse return ext.Error.InvalidShape;
+    if (isFloat64Box(box)) return @bitCast(std.mem.readInt(u64, p[0..8], .little));
     return switch (box.meta().dtype) {
         .bool_ => if (p[0] != 0) 1.0 else 0.0,
         .uint8 => @floatFromInt(p[0]),
@@ -5633,6 +5780,13 @@ pub fn mlx_array_item_float32(res: *f32, arr: mlx_array) callconv(.c) c_int {
     const box = boxFromArr(arr) orelse return -1;
     const v = readScalarF64(box) catch return -1;
     res.* = @floatCast(v);
+    return 0;
+}
+
+pub fn mlx_array_item_float64(res: *f64, arr: mlx_array) callconv(.c) c_int {
+    const box = boxFromArr(arr) orelse return -1;
+    const v = readScalarF64(box) catch return -1;
+    res.* = v;
     return 0;
 }
 
@@ -6529,6 +6683,8 @@ fn encodeTensorCopy(ctx: *root.Context, enc: *ext.Encoder, src_t: ext.Tensor, ds
 }
 
 fn copyBoxContiguous(src: *ArrayBox) ext.Error!*ArrayBox {
+    if (isFloat64Box(src)) return copyHostF64Contiguous(src);
+    if (src.unsupported_dtype != null) return ext.Error.InvalidDType;
     const total: u32 = std.math.cast(u32, src.meta().elemCount()) orelse return ext.Error.InvalidShape;
     if (total == 0) return allocOutputBox(src.meta().shapeSlice(), src.meta().dtype);
 
@@ -6549,6 +6705,7 @@ fn ensureContiguousBox(src: *ArrayBox) ext.Error!*ArrayBox {
 }
 
 fn castBox(src: *ArrayBox, target_dt: ext.DType) ext.Error!*ArrayBox {
+    if (src.unsupported_dtype != null) return ext.Error.InvalidDType;
     if (src.meta().dtype == target_dt) {
         src.retain();
         return src;
@@ -6645,9 +6802,10 @@ fn computeBroadcast2(a: ext.Tensor, b: ext.Tensor) ext.Error!BcastInfo2 {
 
 // ── Shape, View & Movement Ops ───────────────────────────────────────────────
 
-pub fn mlx_reshape(res: *mlx_array, a: mlx_array, shape: ?[*]const c_int, shape_num: usize, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_reshape(res: *mlx_array, a: mlx_array, shape: ?[*]const c_int, shape_num: usize, s: mlx_stream) callconv(.c) c_int {
     const src = boxFromArr(a) orelse return -1;
     if (src.storage == .empty or shape_num > ext.types.MAX_DIMS) return -1;
+    if (isFloat64Box(src) and !isCpuStream(s)) return failErr("[reshape] float64 is not supported on the GPU");
     var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     var infer_idx: ?usize = null;
     var prod: usize = 1;
@@ -6687,9 +6845,10 @@ pub fn mlx_reshape(res: *mlx_array, a: mlx_array, shape: ?[*]const c_int, shape_
     return 0;
 }
 
-pub fn mlx_transpose_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_transpose_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, s: mlx_stream) callconv(.c) c_int {
     const src = boxFromArr(a) orelse return -1;
     if (src.storage == .empty or axes_num != src.meta().ndim) return -1;
+    if (isFloat64Box(src) and !isCpuStream(s)) return failErr("[transpose] float64 is not supported on the GPU");
     var t = src.viewBaseTensor();
     var seen: [ext.types.MAX_DIMS]bool = @splat(false);
     if (axes_num > 0) {
@@ -6732,9 +6891,10 @@ pub fn mlx_swapaxes(res: *mlx_array, a: mlx_array, axis1: c_int, axis2: c_int, s
 
 /// The owner of expand_dims. As stock does, each axis is normalized against the result's rank,
 /// the axes must name distinct positions, and each new axis is a size-1 view axis of stride 1.
-pub fn mlx_expand_dims_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_expand_dims_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, s: mlx_stream) callconv(.c) c_int {
     const src = boxFromArr(a) orelse return -1;
     if (src.storage == .empty) return -1;
+    if (isFloat64Box(src) and !isCpuStream(s)) return failErr("[expand_dims] float64 is not supported on the GPU");
     const in_nd: usize = src.meta().ndim;
     if (axes_num > ext.types.MAX_DIMS - in_nd) return failErr("[expand_dims] the result has more dimensions than Quicksilver stores");
     const out_nd: usize = in_nd + axes_num;
@@ -6771,9 +6931,10 @@ pub fn mlx_expand_dims(res: *mlx_array, a: mlx_array, axis: c_int, s: mlx_stream
 
 /// The owner of squeeze. As stock does, each axis must be in range and of size 1, and no axis may
 /// repeat; the view drops those axes and keeps the strides of the rest.
-pub fn mlx_squeeze_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_squeeze_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, s: mlx_stream) callconv(.c) c_int {
     const src = boxFromArr(a) orelse return -1;
     if (src.storage == .empty) return -1;
+    if (isFloat64Box(src) and !isCpuStream(s)) return failErr("[squeeze] float64 is not supported on the GPU");
     const nd: usize = src.meta().ndim;
     var dropped: [ext.types.MAX_DIMS]bool = @splat(false);
     if (axes_num > 0) {
@@ -6821,9 +6982,10 @@ pub fn mlx_squeeze(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_
 /// The owner of broadcast views, with stock's layout: a target equal to the input's shape keeps
 /// the input's strides; otherwise every new or size-1 input axis has stride 0 (also where the
 /// target axis is 1), and an empty result has row-major strides.
-pub fn mlx_broadcast_to(res: *mlx_array, a: mlx_array, shape: ?[*]const c_int, shape_num: usize, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_broadcast_to(res: *mlx_array, a: mlx_array, shape: ?[*]const c_int, shape_num: usize, s: mlx_stream) callconv(.c) c_int {
     const src = boxFromArr(a) orelse return -1;
     if (src.storage == .empty) return failErr("[broadcast_to] the array handle is empty");
+    if (isFloat64Box(src) and !isCpuStream(s)) return failErr("[broadcast_to] float64 is not supported on the GPU");
     if (shape_num > ext.types.MAX_DIMS) return failErr("[broadcast_to] the shape has more dimensions than Quicksilver stores");
     if (shape_num < src.meta().ndim) return failErr("[broadcast_to] cannot broadcast an array into a shape of fewer dimensions");
     var t = src.viewBaseTensor();
@@ -6906,10 +7068,11 @@ pub fn mlx_as_strided(
     strides: ?[*]const i64,
     strides_num: usize,
     offset: usize,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
     const src = boxFromArr(a) orelse return -1;
     if (src.storage == .empty or shape_num > ext.types.MAX_DIMS or strides_num != shape_num) return -1;
+    if (isFloat64Box(src) and !isCpuStream(s)) return failErr("[as_strided] float64 is not supported on the GPU");
     const base_box = ensureContiguousBox(src) catch return -1;
     defer base_box.release();
     const base_lazy = base_box.isLazy();
@@ -6934,9 +7097,39 @@ pub fn mlx_as_strided(
     return 0;
 }
 
-pub fn mlx_view(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_view(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
     const src = boxFromArr(a) orelse return -1;
     if (src.storage == .empty) return -1;
+    if (isFloat64Box(src) or dtype == .float64) {
+        if (!isCpuStream(s)) return failErr("[view] float64 is not supported on the GPU");
+        const base_box = ensureContiguousBox(src) catch return -1;
+        defer base_box.release();
+        ensureHostReadable(base_box) catch return -1;
+        const old_bs: usize = if (isFloat64Box(base_box)) 8 else base_box.meta().dtype.byteSize();
+        const new_bs: usize = if (dtype == .float64) 8 else (toQsDType(dtype) catch return -1).byteSize();
+        var dims = base_box.meta().shape;
+        const nd = base_box.meta().ndim;
+        if (nd == 0) {
+            if (old_bs != new_bs) return failErr("[view] cannot reinterpret scalar of different byte size");
+        } else {
+            const last_bytes = @as(usize, @intCast(dims[nd - 1])) * old_bs;
+            if ((last_bytes % new_bs) != 0) return failErr("[view] last dimension byte size is not divisible by target dtype size");
+            dims[nd - 1] = @intCast(last_bytes / new_bs);
+        }
+        if (dtype == .float64) {
+            const out = allocHostF64Box(dims[0..nd]) catch return -1;
+            const nb = out.meta().nbytes();
+            if (nb > 0) @memcpy(out.hostPtrAfterEnsure().?[0..nb], base_box.hostPtrAfterEnsure().?[0..nb]);
+            assignResult(res, out);
+            return 0;
+        }
+        const new_dt = toQsDType(dtype) catch return -1;
+        const out = allocHostBox(dims[0..nd], new_dt) catch return -1;
+        const nb = out.meta().nbytes();
+        if (nb > 0) @memcpy(out.hostPtrAfterEnsure().?[0..nb], base_box.hostPtrAfterEnsure().?[0..nb]);
+        assignResult(res, out);
+        return 0;
+    }
     const new_dt = toQsDType(dtype) catch return -1;
     const base_box = ensureContiguousBox(src) catch return -1;
     defer base_box.release();
@@ -6972,14 +7165,15 @@ fn boxBufferBytes(box: *ArrayBox) usize {
     const rb = box.rootBox();
     return switch (rb.storage) {
         .pooled_buf, .tiny_const, .arena_ref, .managed_payload, .lazy_init => rb.meta().nbytes(),
+        .host_buf => |hb| hb.len,
         .empty, .view_of => 0,
     };
 }
 
 pub fn mlx_contiguous(res: *mlx_array, a: mlx_array, allow_col_major: bool, s: mlx_stream) callconv(.c) c_int {
-    _ = s;
     const src = boxFromArr(a) orelse return -1;
     if (src.storage == .empty) return -1;
+    if (isFloat64Box(src) and !isCpuStream(s)) return failErr("[contiguous] float64 is not supported on the GPU");
     const extra_bytes: usize = 16384;
     const in_buf_len = boxBufferBytes(src);
     const out_nbytes = src.meta().nbytes();
@@ -6994,9 +7188,9 @@ pub fn mlx_contiguous(res: *mlx_array, a: mlx_array, allow_col_major: bool, s: m
 }
 
 pub fn mlx_copy(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
-    _ = s;
     const src = boxFromArr(a) orelse return -1;
     if (src.storage == .empty) return -1;
+    if (isFloat64Box(src) and !isCpuStream(s)) return failErr("[copy] float64 is not supported on the GPU");
     const out = copyBoxContiguous(src) catch return -1;
     assignResult(res, out);
     return 0;
@@ -7017,10 +7211,11 @@ pub fn mlx_slice(
     stop_num: usize,
     strides: ?[*]const c_int,
     strides_num: usize,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
     const src = boxFromArr(a) orelse return -1;
     if (src.storage == .empty) return -1;
+    if (isFloat64Box(src) and !isCpuStream(s)) return failErr("[slice] float64 is not supported on the GPU");
     const nd: usize = src.meta().ndim;
     if (start_num != nd or stop_num != nd or strides_num != nd) return -1;
     if (nd == 0) return mlx_array_set(res, a);
@@ -8326,8 +8521,23 @@ pub fn mlx_empty(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtyp
 }
 
 pub fn mlx_zeros(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
-    _ = s;
     if (shape_num > ext.types.MAX_DIMS) return -1;
+    if (dtype == .float64) {
+        if (!isCpuStream(s)) return failErr("[zeros] float64 is not supported on the GPU");
+        var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
+        if (shape_num > 0) {
+            const sp = shape orelse return -1;
+            for (0..shape_num) |i| {
+                if (sp[i] < 0) return -1;
+                dims[i] = @intCast(sp[i]);
+            }
+        }
+        const out = allocHostF64Box(dims[0..shape_num]) catch return -1;
+        const nb = out.meta().nbytes();
+        if (nb > 0) @memset(out.hostPtrAfterEnsure().?[0..nb], 0);
+        assignResult(res, out);
+        return 0;
+    }
     const dt = toQsDType(dtype) catch return -1;
     // Fast path for 0-d scalar zero (e.g. `materializedOwnedCopy`): use TinyConstRing / const_arena
     // with zero GPU fill dispatch and zero RAW barrier on the consumer.
@@ -8361,13 +8571,39 @@ pub fn mlx_zeros_like_dtype(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: 
 pub fn mlx_zeros_like(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     const ab = boxFromArr(a) orelse return -1;
     if (ab.storage == .empty) return failErr("[zeros_like] the array handle is empty");
-    return mlx_zeros_like_dtype(res, a, fromQsDType(ab.meta().dtype), s);
+    return mlx_zeros_like_dtype(res, a, mlx_array_dtype(a), s);
 }
 
-/// Stock's linspace (ops.cpp): one sample is start cast to `dtype`; otherwise, in float32,
-/// t = arange(num) / (endpoint ? num - 1 : num), and the result is astype((1 - t) * start + t * stop).
+/// Stock's linspace (ops.cpp): one sample is start cast to `dtype`; otherwise, in float64 when
+/// `dtype == float64` (CPU-only) or float32, t = arange(num) / (endpoint ? num - 1 : num), and
+/// the result is astype((1 - t) * start + t * stop).
 pub fn mlx_linspace_endpoint(res: *mlx_array, start: f64, stop: f64, num: c_int, endpoint: bool, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
     if (num < 0) return failErr("[linspace] number of samples must be non-negative.");
+    if (dtype == .float64) {
+        if (!isCpuStream(s)) return failErr("[linspace] float64 is not supported on the GPU");
+        const dims = [_]i32{@intCast(num)};
+        const out = allocHostF64Box(&dims) catch return -1;
+        if (num == 0) {
+            assignResult(res, out);
+            return 0;
+        }
+        const dst: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
+        if (num == 1) {
+            // Match stock ops.cpp: `astype(array({start}), dtype)` where `array({start})`
+            // defaults to float32 before casting to float64.
+            dst[0] = @floatCast(@as(f32, @floatCast(start)));
+            assignResult(res, out);
+            return 0;
+        }
+        const denom: f64 = @floatFromInt(if (endpoint) num - 1 else num);
+        for (0..@intCast(num)) |i| {
+            const t = @as(f64, @floatFromInt(i)) / denom;
+            const t_bar = 1.0 - t;
+            dst[i] = (t_bar * start) + (t * stop);
+        }
+        assignResult(res, out);
+        return 0;
+    }
     const start_f: f32 = @floatCast(start);
     if (num == 1) {
         const one = mlx_array_new_data(@ptrCast(&start_f), &[_]c_int{1}, 1, .float32);
@@ -8765,9 +9001,45 @@ pub fn mlx_pad(
 }
 
 pub fn mlx_astype(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
-    _ = s;
     const ab = boxFromArr(a) orelse return -1;
     if (ab.storage == .empty) return -1;
+    const src_f64 = isFloat64Box(ab);
+    const dst_f64 = dtype == .float64;
+    if (src_f64 or dst_f64) {
+        if (src_f64 and dst_f64) return mlx_array_set(res, a);
+        if (!isCpuStream(s)) return failErr("[astype] float64 is not supported on the GPU");
+        if (!src_f64) ensureHostReadable(ab) catch return -1;
+        const total = ab.meta().elemCount();
+        const shp = ab.meta().shapeSlice();
+        const str = ab.meta().stridesSlice();
+        const is_contig = ab.meta().isRowContiguous();
+        if (dst_f64) {
+            const out = allocHostF64Box(shp) catch return -1;
+            if (total > 0) {
+                const dst: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
+                for (0..total) |i| {
+                    const off: i64 = if (is_contig) @intCast(i) else stridedElemOffset(shp, str, i);
+                    dst[i] = readElemAsF64(ab, off);
+                }
+            }
+            assignResult(res, out);
+            return 0;
+        }
+        const dt = toQsDType(dtype) catch return -1;
+        const out = allocHostBox(shp, dt) catch return -1;
+        if (total > 0) {
+            const dst_ptr = out.hostPtrAfterEnsure() orelse {
+                out.release();
+                return -1;
+            };
+            for (0..total) |i| {
+                const off: i64 = if (is_contig) @intCast(i) else stridedElemOffset(shp, str, i);
+                writeElemFromF64(dst_ptr, i, dt, readElemAsF64(ab, off));
+            }
+        }
+        assignResult(res, out);
+        return 0;
+    }
     const dt = toQsDType(dtype) catch return -1;
     const out = castBox(ab, dt) catch return -1;
     assignResult(res, out);
@@ -8838,7 +9110,12 @@ fn runUnaryOp(res: *mlx_array, a: mlx_array, op: u32, aux_f: f32, aux_i: i32, re
 }
 
 fn runUnaryOpOnStream(res: *mlx_array, a: mlx_array, op: u32, p0: f32, p1: i32, force_float: bool, s: mlx_stream) c_int {
-    _ = s;
+    if (boxFromArr(a)) |ab| {
+        if (isFloat64Box(ab)) {
+            if (!isCpuStream(s)) return failErr("[unary] float64 is not supported on the GPU");
+            return failErr("[unary] float64 is not supported for this op");
+        }
+    }
     return runUnaryOp(res, a, op, p0, p1, force_float);
 }
 
@@ -8852,6 +9129,23 @@ pub fn mlx_rsqrt(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_in
 pub fn mlx_sign(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int { return runUnaryOpOnStream(res, a, 7, 0, 0, false, s); }
 pub fn mlx_negative(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     const ab = boxFromArr(a) orelse return -1;
+    if (ab.storage != .empty and isFloat64Box(ab)) {
+        if (!isCpuStream(s)) return failErr("[negative] float64 is not supported on the GPU");
+        const shp = ab.meta().shapeSlice();
+        const str = ab.meta().stridesSlice();
+        const out = allocHostF64Box(shp) catch return -1;
+        const total = ab.meta().elemCount();
+        if (total > 0) {
+            const dst: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
+            const is_contig = ab.meta().isRowContiguous();
+            for (0..total) |i| {
+                const off: i64 = if (is_contig) @intCast(i) else stridedElemOffset(shp, str, i);
+                dst[i] = -readElemAsF64(ab, off);
+            }
+        }
+        assignResult(res, out);
+        return 0;
+    }
     if (ab.storage != .empty and ab.meta().dtype == .bool_) return failErr("[negative] Not supported for bool, use logical_not instead.");
     return runUnaryOpOnStream(res, a, 8, 0, 0, false, s);
 }
@@ -9147,8 +9441,78 @@ fn runBinaryOp(res: *mlx_array, a: mlx_array, b: mlx_array, op: u32, force_float
     return 0;
 }
 
+fn runBinaryOpHostF64(res: *mlx_array, ab_raw: *ArrayBox, bb_raw: *ArrayBox, op: u32) c_int {
+    switch (op) {
+        0, 1, 2, 3, 5, 6, 8 => {},
+        else => return failErr("[binary] float64 is not supported for this op"),
+    }
+    if (!isFloat64Box(ab_raw)) ensureHostReadable(ab_raw) catch return -1;
+    if (!isFloat64Box(bb_raw)) ensureHostReadable(bb_raw) catch return -1;
+    const bc = computeBroadcast2(ab_raw.metaTensor(), bb_raw.metaTensor()) catch return -1;
+    const out = allocHostF64Box(bc.shape[0..bc.ndim]) catch return -1;
+    const total = out.meta().elemCount();
+    if (total == 0) {
+        assignResult(res, out);
+        return 0;
+    }
+    const dst: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
+    const shp = bc.shape[0..bc.ndim];
+    const ast = bc.a_strides[0..bc.ndim];
+    const bst = bc.b_strides[0..bc.ndim];
+    if (op == 8 and comptime builtin.os.tag == .macos) {
+        const use_simd = bc.is_contig or ab_raw.meta().elemCount() == 1 or bb_raw.meta().elemCount() == 1;
+        if (use_simd) {
+            // Match stock MLX accelerate_simd.h (max_size<double> == 4): contiguous and scalar-broadcast
+            // power runs 4-element chunks through Apple's _simd_pow_d2 and the tail through scalar pow.
+            const simd_end = total & ~@as(usize, 3);
+            var i: usize = 0;
+            while (i < simd_end) : (i += 2) {
+                const a0 = readElemAsF64(ab_raw, if (bc.is_contig) @intCast(i) else stridedElemOffset(shp, ast, i));
+                const a1 = readElemAsF64(ab_raw, if (bc.is_contig) @intCast(i + 1) else stridedElemOffset(shp, ast, i + 1));
+                const b0 = readElemAsF64(bb_raw, if (bc.is_contig) @intCast(i) else stridedElemOffset(shp, bst, i));
+                const b1 = readElemAsF64(bb_raw, if (bc.is_contig) @intCast(i + 1) else stridedElemOffset(shp, bst, i + 1));
+                const r = libm._simd_pow_d2(.{ a0, a1 }, .{ b0, b1 });
+                dst[i] = r[0];
+                dst[i + 1] = r[1];
+            }
+            while (i < total) : (i += 1) {
+                const a_off: i64 = if (bc.is_contig) @intCast(i) else stridedElemOffset(shp, ast, i);
+                const b_off: i64 = if (bc.is_contig) @intCast(i) else stridedElemOffset(shp, bst, i);
+                dst[i] = libm.pow(readElemAsF64(ab_raw, a_off), readElemAsF64(bb_raw, b_off));
+            }
+            assignResult(res, out);
+            return 0;
+        }
+    }
+    for (0..total) |i| {
+        const a_off: i64 = if (bc.is_contig) @intCast(i) else stridedElemOffset(shp, ast, i);
+        const b_off: i64 = if (bc.is_contig) @intCast(i) else stridedElemOffset(shp, bst, i);
+        const va = readElemAsF64(ab_raw, a_off);
+        const vb = readElemAsF64(bb_raw, b_off);
+        dst[i] = switch (op) {
+            0 => va + vb,
+            1 => va - vb,
+            2 => va * vb,
+            3 => va / vb,
+            5 => if (std.math.isNan(vb)) vb else if (std.math.isNan(va)) va else @max(va, vb),
+            6 => if (std.math.isNan(vb)) vb else if (std.math.isNan(va)) va else @min(va, vb),
+            8 => libm.pow(va, vb),
+            else => unreachable,
+        };
+    }
+    assignResult(res, out);
+    return 0;
+}
+
 fn runBinaryOpOnStream(res: *mlx_array, a: mlx_array, b: mlx_array, op: u32, force_float: bool, s: mlx_stream) c_int {
-    _ = s;
+    if (boxFromArr(a)) |ab| {
+        if (boxFromArr(b)) |bb| {
+            if (ab.storage != .empty and bb.storage != .empty and (isFloat64Box(ab) or isFloat64Box(bb))) {
+                if (!isCpuStream(s)) return failErr("[binary] float64 is not supported on the GPU");
+                return runBinaryOpHostF64(res, ab, bb, op);
+            }
+        }
+    }
     return runBinaryOp(res, a, b, op, force_float);
 }
 

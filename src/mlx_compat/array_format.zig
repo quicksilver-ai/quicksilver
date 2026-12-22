@@ -22,6 +22,7 @@ const precision = 6;
 /// One array to print: `base` addresses element 0 and `strides` count elements.
 pub const View = struct {
     dtype: ext.DType,
+    is_float64: bool = false,
     shape: []const i32,
     strides: []const i64,
     base: [*]const u8,
@@ -31,7 +32,7 @@ pub fn write(out: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, v: View) 
     try out.appendSlice(gpa, "array(");
     if (v.shape.len == 0) try writeValue(out, gpa, v, 0) else try writeAxis(out, gpa, v, 0, 0);
     try out.appendSlice(gpa, ", dtype=");
-    try out.appendSlice(gpa, dtypeName(v.dtype));
+    try out.appendSlice(gpa, if (v.is_float64) "float64" else dtypeName(v.dtype));
     try out.append(gpa, ')');
 }
 
@@ -55,10 +56,11 @@ fn writeAxis(out: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, v: View, 
 }
 
 fn writeValue(out: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, v: View, at: i64) std.mem.Allocator.Error!void {
-    const bytes: i64 = at * @as(i64, @intCast(v.dtype.byteSize()));
+    const elem_bytes: i64 = if (v.is_float64) 8 else @intCast(v.dtype.byteSize());
+    const bytes: i64 = at * elem_bytes;
     const p: [*]const u8 = if (bytes >= 0) v.base + @as(usize, @intCast(bytes)) else v.base - @as(usize, @intCast(-bytes));
     var buf: [32]u8 = undefined;
-    const text: []const u8 = switch (v.dtype) {
+    const text: []const u8 = if (v.is_float64) formatDouble(&buf, @bitCast(std.mem.readInt(u64, p[0..8], .little))) else switch (v.dtype) {
         .bool_ => if (p[0] != 0) "true" else "false",
         .uint8 => decimal(&buf, p[0]),
         .int8 => decimal(&buf, @as(i8, @bitCast(p[0]))),
@@ -73,6 +75,12 @@ fn writeValue(out: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, v: View,
         .float32 => formatFloat(&buf, @bitCast(std.mem.readInt(u32, p[0..4], .little))),
     };
     try out.appendSlice(gpa, text);
+}
+
+fn formatDouble(buf: *[32]u8, x: f64) []const u8 {
+    if (std.math.isNan(x)) return copy(buf, "nan");
+    if (std.math.isInf(x)) return copy(buf, if (std.math.signbit(x)) "-inf" else "inf");
+    return formatFloat(buf, @floatCast(x));
 }
 
 fn decimal(buf: *[32]u8, x: anytype) []const u8 {
