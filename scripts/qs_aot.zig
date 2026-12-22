@@ -459,7 +459,7 @@ fn verifyToolchain(
             }
             if (code != 0) {
                 std.debug.print(
-                    "[qs-aot] ERROR: Metal toolchain verification failed (rc={d}; pass -Dprecompile-metal=false to build without AOT precompilation)\n",
+                    "[qs-aot] ERROR: Metal toolchain verification failed (rc={d}; pass -Dprecompile-metal=false to build without AOT precompilation, or add the version to scripts/ci/pins.tsv in a reviewed PR)\n",
                     .{code},
                 );
                 if (res.stderr.len > 0) std.debug.print("{s}", .{res.stderr});
