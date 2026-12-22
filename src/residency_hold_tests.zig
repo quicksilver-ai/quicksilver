@@ -5777,7 +5777,6 @@ test "runtime lifetime #777 (D2): Context.id is strictly monotonic and non-zero"
         fn devInit(_: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*anyopaque {
             out_info.* = .{
                 .max_buffer_bytes = 64 * 1024 * 1024,
-                .recommended_working_set_bytes = 64 * 1024 * 1024,
                 .has_unified_memory = true,
             };
             return @ptrFromInt(0x3000);
@@ -6005,7 +6004,6 @@ fn makeHeadlessCtx777() !qs.Context {
         fn devInit(_: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*anyopaque {
             out_info.* = .{
                 .max_buffer_bytes = 64 * 1024 * 1024,
-                .recommended_working_set_bytes = 64 * 1024 * 1024,
                 .has_unified_memory = true,
             };
             return @ptrFromInt(0x3000);
@@ -6199,4 +6197,106 @@ test "residency #777 D3: wrapBorrowedTensor, fromArenaTensor, and const_arena re
         _ = qs.mlx.mlx_array_free(c_arr);
         try std.testing.expectEqual(rel_before + 2, FakeBackend.g_buf_releases.load(.acquire));
     }
+}
+
+test "residency #777 D4/T6: custom ActiveSession isolation without RuntimeOwner init and 0-byte managed_payload safety" {
+    qs.mlx.shutdown();
+    defer qs.mlx.shutdown();
+    FakeBackend.reset();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+
+    // Ensure global RuntimeOwner is strictly uninitialized before entering the custom session.
+    try std.testing.expect(qs.mlx.runtimeDeviceForTest() == null);
+
+    var ctx = try makeHeadlessCtx777();
+    defer ctx.deinit();
+    var dummy_enc: qs.Encoder = .{ .vt = ctx.dev.vt, .raw = null };
+    var sess: qs.mlx.ActiveSession = .{
+        .ctx = &ctx,
+        .arena = null,
+        .enc = &dummy_enc,
+        .record_only = false,
+        .owner_rt_id = 0,
+    };
+    const prev = qs.mlx.beginSession(&sess);
+    defer qs.mlx.endSession(prev);
+
+    // 1. Custom ActiveSession (sess.arena == null) allocates standalone buffers across all 3 size
+    //    tiers (<= 256B, <= 4KiB, >= 64KiB) WITHOUT ever initializing RuntimeOwner!
+    {
+        const tiny_vals = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+        const tiny_sh = [_]c_int{4};
+        const a_tiny = qs.mlx.mlx_array_new_data(&tiny_vals, &tiny_sh, 1, .float32);
+        try std.testing.expect(a_tiny.ctx != null);
+        defer _ = qs.mlx.mlx_array_free(a_tiny);
+
+        const med_vals = try std.testing.allocator.alloc(f32, 256);
+        defer std.testing.allocator.free(med_vals);
+        @memset(med_vals, 2.0);
+        const med_sh = [_]c_int{256};
+        const a_med = qs.mlx.mlx_array_new_data(med_vals.ptr, &med_sh, 1, .float32);
+        try std.testing.expect(a_med.ctx != null);
+        defer _ = qs.mlx.mlx_array_free(a_med);
+
+        const big_vals = try std.testing.allocator.alloc(f32, 20000);
+        defer std.testing.allocator.free(big_vals);
+        @memset(big_vals, 3.0);
+        const big_sh = [_]c_int{20000};
+        const a_big = qs.mlx.mlx_array_new_data(big_vals.ptr, &big_sh, 1, .float32);
+        try std.testing.expect(a_big.ctx != null);
+        defer _ = qs.mlx.mlx_array_free(a_big);
+
+        // Device queries and array_eval stay isolated on `sess.ctx`.
+        try std.testing.expectEqual(@as(usize, 64 * 1024 * 1024), qs.mlx.maxBufferLength());
+        try std.testing.expectEqual(@as(c_int, 0), qs.mlx.mlx_array_eval(a_tiny));
+        try std.testing.expect(qs.mlx.runtimeDeviceForTest() == null);
+    }
+
+    // 2. 0-byte mlx_array_new_data_managed_payload: succeeds with data == null and non-null sentinel,
+    //    skips wrapHostRange (mtlBuf == null, 0 buffer releases), calls dtor(payload) once on free,
+    //    and rejects negative shape dims.
+    {
+        const Dtor = struct {
+            var calls: std.atomic.Value(u32) = .init(0);
+            fn run(p: ?*anyopaque) callconv(.c) void {
+                if (p != null) _ = calls.fetchAdd(1, .acq_rel);
+            }
+        };
+        Dtor.calls.store(0, .release);
+        var sentinel_payload: u8 = 0x5A;
+
+        // Negative dim must be refused.
+        const bad_sh = [_]c_int{ -1, 4 };
+        const bad_arr = qs.mlx.mlx_array_new_data_managed_payload(null, &bad_sh, 2, .float32, &sentinel_payload, Dtor.run);
+        try std.testing.expect(bad_arr.ctx == null);
+
+        // 0-byte with data == null.
+        const zero_sh = [_]c_int{ 0, 4 };
+        const rel_before = FakeBackend.g_buf_releases.load(.acquire);
+        const z_null = qs.mlx.mlx_array_new_data_managed_payload(null, &zero_sh, 2, .float32, &sentinel_payload, Dtor.run);
+        try std.testing.expect(z_null.ctx != null);
+        try std.testing.expectEqual(@as(usize, 0), qs.mlx.mlx_array_nbytes(z_null));
+        try std.testing.expect(qs.mlx.arrayTensorForTest(z_null).?.mtlBuf() == null);
+        _ = qs.mlx.mlx_array_free(z_null);
+        try std.testing.expectEqual(@as(u32, 1), Dtor.calls.load(.acquire));
+        try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
+
+        // 0-byte with non-null sentinel pointer (must NOT call wrapHostRange on unmapped address!).
+        const z_sent = qs.mlx.mlx_array_new_data_managed_payload(@ptrFromInt(0x100), &zero_sh, 2, .float32, &sentinel_payload, Dtor.run);
+        try std.testing.expect(z_sent.ctx != null);
+        try std.testing.expect(qs.mlx.arrayTensorForTest(z_sent).?.mtlBuf() == null);
+        _ = qs.mlx.mlx_array_free(z_sent);
+        try std.testing.expectEqual(@as(u32, 2), Dtor.calls.load(.acquire));
+        try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
+
+        // 0-byte qsArrayFromHostMmap with data == null also succeeds and runs dtor.
+        const z_mmap = qs.mlx.qsArrayFromHostMmap(null, &zero_sh, 2, .float32, &sentinel_payload, Dtor.run);
+        try std.testing.expect(z_mmap.ctx != null);
+        _ = qs.mlx.mlx_array_free(z_mmap);
+        try std.testing.expectEqual(@as(u32, 3), Dtor.calls.load(.acquire));
+    }
+
+    // Confirm global RuntimeOwner was NEVER touched during the entire custom session!
+    try std.testing.expect(qs.mlx.runtimeDeviceForTest() == null);
 }

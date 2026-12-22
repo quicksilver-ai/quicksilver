@@ -2270,6 +2270,36 @@ fn resolveSessionRuntime(sess: *const ActiveSession) ext.Error!ResolvedSession {
     };
 }
 
+const ActiveCtx = struct {
+    ctx: *root.Context,
+    lease: ?RuntimeLease,
+    is_custom_session: bool,
+
+    inline fn release(self: ActiveCtx) void {
+        if (self.lease) |l| l.release();
+    }
+};
+
+/// Single resolver for the active `Context` (`#777` D4):
+/// - `tls_session == null`: acquires `RuntimeLease` via `RuntimeOwner.acquireOrInit()`.
+/// - `tls_session != null` and `sess.owner_rt_id != 0`: acquires `RuntimeLease` via
+///   `RuntimeOwner.tryAcquireExistingNoWait()` and verifies `lease.rt.ctx.id == sess.owner_rt_id`.
+/// - `tls_session != null` and `sess.owner_rt_id == 0`: returns the custom caller-owned
+///   `sess.ctx` (`is_custom_session = true`) without ever initializing or touching `RuntimeOwner`.
+fn activeContext() ext.Error!ActiveCtx {
+    if (tls_session) |sess| {
+        if (sess.owner_rt_id == 0) {
+            return .{ .ctx = sess.ctx, .lease = null, .is_custom_session = true };
+        }
+        const lease = RuntimeOwner.tryAcquireExistingNoWait() orelse return ext.Error.UnsupportedOperation;
+        errdefer lease.release();
+        if (lease.rt.ctx.id != sess.owner_rt_id) return ext.Error.UnsupportedOperation;
+        return .{ .ctx = &lease.rt.ctx, .lease = lease, .is_custom_session = false };
+    }
+    const lease = try RuntimeOwner.acquireOrInit();
+    return .{ .ctx = &lease.rt.ctx, .lease = lease, .is_custom_session = false };
+}
+
 threadlocal var tls_session: ?*ActiveSession = null;
 
 /// Pushes `sess` onto the thread's LIFO session stack (`S09`).
@@ -2348,18 +2378,16 @@ pub fn arrayWriteEpoch(arr: mlx_array) u64 {
 /// `shutdown()` / `initBackend()`, and safe across `qs_ext_shutdown` because T01 runs plugin
 /// `deinit_fn` strictly before `Runtime` destruction). Internal callers hold a scoped `RuntimeLease`.
 pub fn getContext() ext.Error!*root.Context {
-    if (tls_session) |s| return s.ctx;
-    const lease = try RuntimeOwner.acquireOrInit();
-    defer lease.release();
-    return &lease.rt.ctx;
+    const ac = try activeContext();
+    defer ac.release();
+    return ac.ctx;
 }
 
-/// Creates a `root.Arena` on the active `Context` while holding a scoped `RuntimeLease` (`#777` D1/D2).
+/// Creates a `root.Arena` on the active `Context` while holding a scoped `RuntimeLease` (`#777` D1/D2/D4).
 pub fn createArenaInActiveContext(capacity_bytes: usize) ext.Error!ext.Arena {
-    if (tls_session) |s| return s.ctx.createArena(capacity_bytes);
-    const lease = try RuntimeOwner.acquireOrInit();
-    defer lease.release();
-    return lease.rt.ctx.createArena(capacity_bytes);
+    const ac = try activeContext();
+    defer ac.release();
+    return ac.ctx.createArena(capacity_bytes);
 }
 
 pub fn initBackend(kind: ext.BackendKind) ext.Error!void {
@@ -2534,6 +2562,9 @@ const Storage = union(enum) {
         owner: ?*ext.Hold,
         read_only: bool,
     },
+    /// Standalone `ext.Buffer` allocated on a custom caller-owned `ActiveSession`'s `Context`
+    /// (`sess.owner_rt_id == 0 and sess.arena == null`; `#777` D4).
+    standalone_buf: ext.Buffer,
     view_of: struct {
         parent: *ArrayBox,
         rel_byte_offset: usize = 0,
@@ -2550,10 +2581,10 @@ const Storage = union(enum) {
 };
 
 pub const ArrayBox = struct {
-    /// Active iff `has_hold == true` (`.pooled_buf`, `.tiny_const`, `.borrowed`, session `.arena_ref`,
-    /// GPU-backed `.view_of`). Unused (`has_hold == false`) for `.managed_payload` (whose single
-    /// `Hold` lives inline in `storage.managed_payload.gpu_hold.hold`) and host-only `.empty` /
-    /// unowned boxes (refcounted via `host_refs`, zero `Hold.initFallback`).
+    /// Active iff `has_hold == true` (`.pooled_buf`, `.tiny_const`, `.borrowed`, `.standalone_buf`,
+    /// session `.arena_ref`, GPU-backed `.view_of`). Unused (`has_hold == false`) for `.managed_payload`
+    /// (whose single `Hold` lives inline in `storage.managed_payload.gpu_hold.hold`) and host-only
+    /// `.empty` / unowned boxes (refcounted via `host_refs`, zero `Hold.initFallback`).
     hold: ext.Hold = undefined,
     has_hold: bool = false,
     host_refs: std.atomic.Value(u32) = .init(1),
@@ -2937,6 +2968,7 @@ pub const ArrayBox = struct {
         switch (self.storage) {
             .empty, .arena_ref => {},
             .borrowed => |bw| if (bw.owner) |o| o.release(),
+            .standalone_buf => |*b| b.deinit(),
             .view_of => |v| v.parent.release(),
             .lazy_init => |spec| spec.deinit(),
             .pooled_buf => |p| {
@@ -2983,14 +3015,24 @@ fn ensureHostReadable(box: *ArrayBox) ext.Error!void {
             }
             return;
         }
-        const wes = rb.snapshotWriteEpochs();
-        if (RuntimeOwner.tryAcquireExisting()) |lease| {
-            defer lease.release();
-            lease.rt.waitForEpochs(wes) catch |e| {
-                recordError(@errorName(e));
-                return e;
-            };
+        if (sess.owner_rt_id == 0) {
+            // Custom caller-owned `ActiveSession`: wait via tensor owner hold; never touch `RuntimeOwner`.
+            if (rb._tensor_raw.owner) |owner| {
+                owner.waitForReuse() catch |e| {
+                    recordError(@errorName(e));
+                    return e;
+                };
+            }
+            return;
         }
+        const lease = RuntimeOwner.tryAcquireExisting() orelse return ext.Error.UnsupportedOperation;
+        defer lease.release();
+        if (lease.rt.ctx.id != sess.owner_rt_id) return ext.Error.UnsupportedOperation;
+        const wes = rb.snapshotWriteEpochs();
+        lease.rt.waitForEpochs(wes) catch |e| {
+            recordError(@errorName(e));
+            return e;
+        };
         return;
     }
     const wes = rb.snapshotWriteEpochs();
@@ -3100,6 +3142,28 @@ fn allocBoxWithPolicy(dims: []const i32, dt: ext.DType, gpu_only: bool) ext.Erro
             box.syncStridesU();
             return box;
         }
+        if (sess.owner_rt_id == 0) {
+            // Custom caller-owned `ActiveSession` without an arena: allocate a standalone buffer on
+            // `rs.ctx` so custom sessions never initialize or mix buffers with `RuntimeOwner` (`#777` D4).
+            const tmp_t = try ext.Tensor.initContiguous(null, 0, null, dims, dt);
+            const sz = pooledMinBytes(tmp_t.nbytes());
+            var buf = if (!gpu_only and rs.ctx.dev.info.backend == .cuda)
+                try root.buffer.Buffer.allocDomainWithHoldContext(rs.ctx.dev, sz, .unified_shared, rs.ctx.holdContext())
+            else
+                try rs.ctx.allocBuffer(sz);
+            errdefer buf.deinit();
+            var t = try buf.asTensor(dims, dt);
+            t.owner = buf.ownerHold();
+            const box = std.heap.c_allocator.create(ArrayBox) catch return ext.Error.OutOfMemory;
+            box.* = .{
+                .hold = ext.Hold.init(ArrayBox.dropHold, rs.ctx.holdContext()),
+                .has_hold = true,
+                ._tensor_raw = t,
+                .storage = .{ .standalone_buf = buf },
+            };
+            box.syncStridesU();
+            return box;
+        }
     }
 
     const lease = try RuntimeOwner.acquireOrInit();
@@ -3119,7 +3183,7 @@ fn recordCapturedExternalBoxes(
         const rb = b.rootBox();
         rb.ensureGpuResident();
         switch (rb.storage) {
-            .tiny_const, .pooled_buf, .managed_payload, .borrowed => {
+            .tiny_const, .pooled_buf, .managed_payload, .borrowed, .standalone_buf => {
                 // Skip capture-local `cap_arena` / `const_arena` boxes so `const_arena` constants
                 // do not create redundant self-retentions in `GraphResources.retained_boxes`.
                 if (rb.storage == .borrowed) {
@@ -4926,17 +4990,13 @@ pub fn mlx_metal_is_available(res: *bool) callconv(.c) c_int {
         res.* = false;
         return 0;
     }
-    if (tls_session) |s| {
-        res.* = (s.ctx.dev.info.backend == .metal);
-        return 0;
-    }
-    const lease = RuntimeOwner.acquireOrInit() catch |err| {
+    const ac = activeContext() catch |err| {
         res.* = false;
         if (err == root.Error.InvalidEnvValue) return -1;
         return 0;
     };
-    defer lease.release();
-    res.* = (lease.rt.ctx.dev.info.backend == .metal);
+    defer ac.release();
+    res.* = (ac.ctx.dev.info.backend == .metal);
     return 0;
 }
 
@@ -5006,9 +5066,9 @@ pub fn mlx_device_info_get(info: *mlx_device_info, dev: mlx_device) callconv(.c)
     _ = dev;
     if (info.ctx == null) info.* = mlx_device_info_new();
     const b: *DeviceInfoBox = @ptrCast(@alignCast(info.ctx orelse return -1));
-    const lease_opt: ?RuntimeLease = if (tls_session == null) (RuntimeOwner.acquireOrInit() catch return -1) else null;
-    defer if (lease_opt) |l| l.release();
-    const ctx = if (tls_session) |s| s.ctx else &lease_opt.?.rt.ctx;
+    const ac = activeContext() catch return -1;
+    defer ac.release();
+    const ctx = ac.ctx;
     var tmp_arch: [128]u8 = @splat(0);
     const arch = ctx.deviceArchName(&tmp_arch);
     const alen = @min(arch.len, b.arch_buf.len - 1);
@@ -5142,27 +5202,24 @@ pub fn gpuStream() mlx_stream {
 
 pub fn virtualGpu() bool {
     if (noGpuBackend()) return false;
-    const lease_opt: ?RuntimeLease = if (tls_session == null) (RuntimeOwner.acquireOrInit() catch return false) else null;
-    defer if (lease_opt) |l| l.release();
-    const ctx = if (tls_session) |s| s.ctx else &lease_opt.?.rt.ctx;
+    const ac = activeContext() catch return false;
+    defer ac.release();
     var buf: [128]u8 = @splat(0);
-    const arch = ctx.deviceArchName(&buf);
+    const arch = ac.ctx.deviceArchName(&buf);
     if (arch.len == 0) return false;
     return !std.mem.startsWith(u8, arch, "applegpu");
 }
 
 pub fn maxBufferLength() usize {
-    const lease_opt: ?RuntimeLease = if (tls_session == null) (RuntimeOwner.acquireOrInit() catch return 0) else null;
-    defer if (lease_opt) |l| l.release();
-    const ctx = if (tls_session) |s| s.ctx else &lease_opt.?.rt.ctx;
-    return std.math.cast(usize, ctx.dev.info.max_buffer_bytes) orelse std.math.maxInt(usize);
+    const ac = activeContext() catch return 0;
+    defer ac.release();
+    return std.math.cast(usize, ac.ctx.dev.info.max_buffer_bytes) orelse std.math.maxInt(usize);
 }
 
 pub fn maxRecommendedWorkingSet() usize {
-    const lease_opt: ?RuntimeLease = if (tls_session == null) (RuntimeOwner.acquireOrInit() catch return 0) else null;
-    defer if (lease_opt) |l| l.release();
-    const ctx = if (tls_session) |s| s.ctx else &lease_opt.?.rt.ctx;
-    return std.math.cast(usize, ctx.holdContext().budgetBytes()) orelse std.math.maxInt(usize);
+    const ac = activeContext() catch return 0;
+    defer ac.release();
+    return std.math.cast(usize, ac.ctx.holdContext().budgetBytes()) orelse std.math.maxInt(usize);
 }
 
 /// The highest pending write epoch per stream over the arrays in `vec`, or null when no array in
@@ -5249,6 +5306,31 @@ pub fn mlx_array_eval(arr: mlx_array) callconv(.c) c_int {
         recordError(@errorName(e));
         return -1;
     };
+    if (tls_session) |sess| {
+        if (sess.owner_rt_id == 0) {
+            if (box.rootBox()._tensor_raw.owner) |owner| {
+                owner.waitForReuse() catch |e| {
+                    recordError(@errorName(e));
+                    return -1;
+                };
+            }
+            return 0;
+        }
+        const lease = RuntimeOwner.tryAcquireExisting() orelse return -1;
+        defer lease.release();
+        if (lease.rt.ctx.id != sess.owner_rt_id) return -1;
+        const wes = box.rootBox().snapshotWriteEpochs();
+        var any = false;
+        inline for (0..MAX_GPU_STREAMS) |k| {
+            if (wes[k] > EPOCH_NONE) any = true;
+        }
+        if (!any) return 0;
+        lease.rt.waitForEpochs(wes) catch |e| {
+            recordError(@errorName(e));
+            return -1;
+        };
+        return 0;
+    }
     const lease = RuntimeOwner.tryAcquireExisting() orelse return 0;
     defer lease.release();
     const wes = box.rootBox().snapshotWriteEpochs();
@@ -5713,7 +5795,9 @@ pub fn mlx_array_new_data(
 
     // Fast path for host-created metadata arrays (tier 0 <= 256 B, tier 1 <= 4 KiB for B=64/128 QSA/DFlash2):
     // sub-allocate from pre-registered shared Metal `ConstRing`s (ZERO newBuffer/residency ioctls!).
-    const allow_tiny_ring = if (tls_session) |sess| (!sess.record_only and sess.arena == null and sess.currentEpoch() > EPOCH_NONE) else true;
+    // Custom caller-owned `ActiveSession` (`owner_rt_id == 0`) skips `ConstRing` so it never
+    // initializes or mixes buffers with `RuntimeOwner` (`#777` D4).
+    const allow_tiny_ring = if (tls_session) |sess| (!sess.record_only and sess.owner_rt_id != 0 and sess.arena == null and sess.currentEpoch() > EPOCH_NONE) else true;
     if (allow_tiny_ring and nb <= MED_CONST_MAX_BYTES) {
         if (RuntimeOwner.acquireOrInit()) |lease| {
             defer lease.release();
@@ -5761,14 +5845,15 @@ pub fn mlx_array_new_data(
         if (box._tensor_raw.hostPtr()) |hp| {
             @memcpy(hp[0..nb], src_bytes[0..nb]);
         } else {
-            const lease_opt: ?RuntimeLease = if (tls_session == null) (RuntimeOwner.acquireOrInit() catch {
+            const ac = activeContext() catch {
                 box.release();
                 return .{ .ctx = null };
-            }) else null;
-            defer if (lease_opt) |l| l.release();
-            const ctx = if (tls_session) |sess| sess.ctx else &lease_opt.?.rt.ctx;
+            };
+            defer ac.release();
+            const ctx = ac.ctx;
             const dst_len: usize = switch (box.storage) {
                 .pooled_buf => |entry| entry.pb.buf.len,
+                .standalone_buf => |entry| entry.len,
                 .arena_ref, .borrowed => if (tls_session) |sess| if (sess.arena) |ar| ar.buf.len else 0 else 0,
                 else => 0,
             };
@@ -5808,33 +5893,41 @@ pub fn mlx_array_new_data_managed_payload(
     dtor: ?*const fn (?*anyopaque) callconv(.c) void,
 ) callconv(.c) mlx_array {
     if (dim < 0 or dim > ext.types.MAX_DIMS) return .{ .ctx = null };
-    const dp = data orelse return .{ .ctx = null };
     const dt = toQsDType(dtype) catch return .{ .ctx = null };
     var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     const nd: usize = @intCast(dim);
     if (nd > 0) {
         const sp = shape orelse return .{ .ctx = null };
-        for (0..nd) |i| dims[i] = @intCast(sp[i]);
+        for (0..nd) |i| {
+            if (sp[i] < 0) return .{ .ctx = null };
+            dims[i] = @intCast(sp[i]);
+        }
     }
 
-    const lease = RuntimeOwner.acquireOrInit() catch return .{ .ctx = null };
-    defer lease.release();
-    const ctx = &lease.rt.ctx;
-    var t = ext.Tensor.initContiguous(null, 0, null, dims[0..nd], dt) catch return .{ .ctx = null };
-    const view = root.buffer.wrapHostRange(ctx.dev, dp, t.nbytes(), .round_out) catch return .{ .ctx = null };
-    const raw = view.mtl_buf;
-    const page_base: [*]u8 = @ptrFromInt(@intFromPtr(dp) - view.byte_offset);
-    t = t.rebindBuffer(raw, page_base, view.byte_offset, null) catch {
-        ctx.dev.vt.bufferRelease(raw);
-        return .{ .ctx = null };
-    };
+    var t = ext.Tensor.initContiguous(null, 0, if (data) |p| @ptrCast(p) else null, dims[0..nd], dt) catch return .{ .ctx = null };
+    const tracked_bytes = t.nbytes();
+    const ac = activeContext() catch return .{ .ctx = null };
+    defer ac.release();
+    const ctx = ac.ctx;
+
+    var raw: ?*anyopaque = null;
+    var wired_len: usize = 0;
+    if (tracked_bytes > 0) {
+        const dp = data orelse return .{ .ctx = null };
+        const view = root.buffer.wrapHostRange(ctx.dev, dp, tracked_bytes, .round_out) catch return .{ .ctx = null };
+        raw = view.mtl_buf;
+        wired_len = view.wrapped_len;
+        const page_base: [*]u8 = @ptrFromInt(@intFromPtr(dp) - view.byte_offset);
+        t = t.rebindBuffer(view.mtl_buf, page_base, view.byte_offset, null) catch {
+            ctx.dev.vt.bufferRelease(view.mtl_buf);
+            return .{ .ctx = null };
+        };
+    }
 
     const box = std.heap.c_allocator.create(ArrayBox) catch {
-        ctx.dev.vt.bufferRelease(raw);
+        if (raw) |r| ctx.dev.vt.bufferRelease(r);
         return .{ .ctx = null };
     };
-    const tracked_bytes = t.nbytes();
-    const wired_len = if (tracked_bytes == 0) 0 else view.wrapped_len;
     const policy: root.lifecycle.hold.ResidencyPolicy = if (tracked_bytes == 0) .never else .allow;
     box.* = .{
         .has_hold = false,
@@ -5883,7 +5976,6 @@ pub fn qsArrayFromHostMmap(
     dtor: ?*const fn (?*anyopaque) callconv(.c) void,
 ) mlx_array {
     if (dim < 0 or dim > ext.types.MAX_DIMS) return .{ .ctx = null };
-    const dp = data orelse return .{ .ctx = null };
     const dt = toQsDType(dtype) catch return .{ .ctx = null };
     var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     const nd: usize = @intCast(dim);
@@ -5894,10 +5986,11 @@ pub fn qsArrayFromHostMmap(
             dims[i] = @intCast(sp[i]);
         }
     }
-    const lease = RuntimeOwner.acquireOrInit() catch return .{ .ctx = null };
-    defer lease.release();
-    const ctx = &lease.rt.ctx;
-    const t = (ext.Tensor.initContiguous(null, 0, null, dims[0..nd], dt) catch return .{ .ctx = null }).withHost(@ptrCast(dp));
+    const t = ext.Tensor.initContiguous(null, 0, if (data) |p| @ptrCast(p) else null, dims[0..nd], dt) catch return .{ .ctx = null };
+    if (t.nbytes() > 0 and data == null) return .{ .ctx = null };
+    const ac = activeContext() catch return .{ .ctx = null };
+    defer ac.release();
+    const ctx = ac.ctx;
 
     const box = std.heap.c_allocator.create(ArrayBox) catch return .{ .ctx = null };
     box.* = .{
@@ -7497,7 +7590,7 @@ fn isColContiguous(t: ext.Tensor) bool {
 fn boxBufferBytes(box: *ArrayBox) usize {
     const rb = box.rootBox();
     return switch (rb.storage) {
-        .pooled_buf, .tiny_const, .arena_ref, .borrowed, .managed_payload, .lazy_init => rb.meta().nbytes(),
+        .pooled_buf, .tiny_const, .arena_ref, .borrowed, .standalone_buf, .managed_payload, .lazy_init => rb.meta().nbytes(),
         .empty, .view_of => 0,
     };
 }
@@ -9443,9 +9536,9 @@ pub fn mlx_sigmoid(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_
     const ab = boxFromArr(a) orelse return -1;
     if (ab.storage == .empty) return -1;
     if (ab.meta().dtype == .bfloat16 or ab.meta().dtype == .float32) {
-        const lease_sig = RuntimeOwner.acquireOrInit() catch return -1;
-        defer lease_sig.release();
-        const use_ops = ab.meta().isRowContiguous() or (ab.meta().dtype == .bfloat16 and lease_sig.rt.ctx.dev.isMlxMathOrder());
+        const ac_sig = activeContext() catch return -1;
+        defer ac_sig.release();
+        const use_ops = ab.meta().isRowContiguous() or (ab.meta().dtype == .bfloat16 and ac_sig.ctx.dev.isMlxMathOrder());
         if (use_ops) {
             const src_box = if (ab.meta().isRowContiguous()) blk: {
                 ab.retain();
@@ -10040,9 +10133,9 @@ fn runReduceAxis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, op:
     // `all_2pass` spreads Pass 1 across `128`/`4096` threadgroups).
     if (op <= 4 and (work_dt == .bfloat16 or work_dt == .float32 or (work_dt == .int32 and op != 4))) {
         const rop: ext.ops.ReduceOp = @enumFromInt(op);
-        const lease_r: ?RuntimeLease = if (tls_session == null) (RuntimeOwner.acquireOrInit() catch return -1) else null;
-        defer if (lease_r) |l| l.release();
-        const ctx_r = if (tls_session) |sess| sess.ctx else &lease_r.?.rt.ctx;
+        const ac_r = activeContext() catch return -1;
+        defer ac_r.release();
+        const ctx_r = ac_r.ctx;
         const out_spec: OutputSpec = .{ .dims = out_dims[0..out_nd], .dt = work_dt };
         const out_tmp = ext.Tensor.initContiguous(null, 0, null, out_dims[0..out_nd], work_dt) catch return -1;
         const scratch_elems = ext.ops.reduceAxisScratchElems(ctx_r.dev, src.metaTensor(), out_tmp, ax, rop) catch 0;
@@ -11810,9 +11903,9 @@ pub fn mlx_quantized_matmul(
     const out_spec: OutputSpec = .{ .dims = out_dims[0..x_bf.meta().ndim], .dt = .bfloat16 };
 
     const out: *ArrayBox = if (qd.group_size == 64 and (qd.bits == 4 or qd.bits == 2)) blk_qmm: {
-        const lease_q: ?RuntimeLease = if (tls_session == null) (RuntimeOwner.acquireOrInit() catch return -1) else null;
-        defer if (lease_q) |l| l.release();
-        const ctx_q = if (tls_session) |sess| sess.ctx else &lease_q.?.rt.ctx;
+        const ac_q = activeContext() catch return -1;
+        defer ac_q.release();
+        const ctx_q = ac_q.ctx;
         const x_bf_t = x_bf.gpuTensor() catch return -1;
         const wb_t = wb.gpuTensor() catch return -1;
         const s_bf_t = s_bf.gpuTensor() catch return -1;
@@ -11928,9 +12021,9 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
                 } else (ensureContiguousBox(ab) catch return -1);
                 defer ab_fast.release();
 
-                const lease = RuntimeOwner.acquireOrInit() catch return -1;
-                defer lease.release();
-                const rt = lease.rt;
+                const ac_mm = activeContext() catch return -1;
+                defer ac_mm.release();
+                const ctx_mm = ac_mm.ctx;
                 const total_m: u32 = @intCast(ab_fast.meta().elemCount() / K);
                 if (total_m == 0 or N == 0) {
                     const empty_out = allocOutputBox(fast_out_dims[0..out_nd_fast], .bfloat16) catch return -1;
@@ -11938,7 +12031,7 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
                     return 0;
                 }
                 const fast_out_spec: OutputSpec = .{ .dims = fast_out_dims[0..out_nd_fast], .dt = .bfloat16 };
-                if (total_m == 1 and N == 1 and rt.ctx.dev.isMlxMathOrder() and
+                if (total_m == 1 and N == 1 and ctx_mm.dev.isMlxMathOrder() and
                     ab_fast.meta().isRowContiguous() and bb.meta().isRowContiguous())
                 {
                     const RunnerDot = struct {
@@ -11952,7 +12045,7 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
                 }
                 const ab_fast_t = ab_fast.gpuTensor() catch return -1;
                 const bb_t = bb.gpuTensor() catch return -1;
-                const use_mlx_nax = (rt.ctx.dev.isMlxMathOrder() or rt.ctx.dev.vt.kind == .metal) and rt.ctx.dev.info.supportsNax() and
+                const use_mlx_nax = (ctx_mm.dev.isMlxMathOrder() or ctx_mm.dev.vt.kind == .metal) and ctx_mm.dev.info.supportsNax() and
                     total_m > 1 and N > 1 and
                     !(b_is_nt and !a_was_transposed and ext.ops.canUseBf16GemvWideMlx(total_m, N, K, ab_fast_t.byteOffset(), bb_t.byteOffset(), K, K, 0, 0));
                 if (use_mlx_nax) {
@@ -12196,9 +12289,9 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
     // 3) `gemv` (`M == 1 || N == 1`)
     // 4) `steel_matmul_regular_axpby_nax` (`M > 1 && N > 1` on NAX GPUs)
     const use_bf16_fast_path = blk_mn: {
-        const lease_mn = RuntimeOwner.acquireOrInit() catch return -1;
-        defer lease_mn.release();
-        break :blk_mn lease_mn.rt.ctx.dev.isMlxMathOrder() or lease_mn.rt.ctx.dev.vt.kind == .metal;
+        const ac_mn = activeContext() catch return -1;
+        defer ac_mn.release();
+        break :blk_mn ac_mn.ctx.dev.isMlxMathOrder() or ac_mn.ctx.dev.vt.kind == .metal;
     };
     if (dt == .bfloat16 and c_box == null and alpha == 1.0 and beta == 0.0 and
         K > 0 and use_bf16_fast_path)
@@ -12313,9 +12406,9 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
             return 0;
         }
 
-        const lease_b = RuntimeOwner.acquireOrInit() catch return -1;
-        defer lease_b.release();
-        if (lease_b.rt.ctx.dev.info.supportsNax()) {
+        const ac_b = activeContext() catch return -1;
+        defer ac_b.release();
+        if (ac_b.ctx.dev.info.supportsNax()) {
             // `matmulFusedBatched` requires `transpose_a == false`; materialize col-major `a_work` contiguous.
             if (a_nt) {
                 const a_c = ensureContiguousBox(a_work) catch return -1;
@@ -13294,10 +13387,10 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     }
 
     const causal_offset: u32 = if (is_causal and SK >= SQ) SK - SQ else 0;
-    const lease_sdpa = RuntimeOwner.acquireOrInit() catch return -1;
-    defer lease_sdpa.release();
-    const rt_sdpa = lease_sdpa.rt;
-    const mlx_order = rt_sdpa.ctx.dev.isMlxMathOrder();
+    const ac_sdpa = activeContext() catch return -1;
+    defer ac_sdpa.release();
+    const ctx_sdpa = ac_sdpa.ctx;
+    const mlx_order = ctx_sdpa.dev.isMlxMathOrder();
 
     // Stock MLX `scaled_dot_product_attention.cpp:1233-1271,1736-1776` unfused fallback
     // (applies to BOTH unmasked/causal AND array-masked BF16 SDPA when `!force_fused` and `!has_sinks`):
@@ -13305,12 +13398,11 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     //    (`SQ >= 1024` or `SQ >= 512 && B*HQ >= 8` with `SQ <= SK` and `!has_mask_arr`).
     // 2) `SQ <= 8` when `!use_split` and (`SQ * gqa_factor > 32` or `SQ > SK` or `D == 192`).
     if (window_size < 0 and work_dt == .bfloat16 and mlx_order and !force_fused and !has_sinks) {
-        const rt = rt_sdpa;
         const gqa_factor: u32 = HQ / HKV;
-        const use_split_nax = !has_mask_arr and root.mlx_nax_sdpa.shouldUseSplitNax(rt.ctx.dev, HQ, HKV, SQ, SK, D);
+        const use_split_nax = !has_mask_arr and root.mlx_nax_sdpa.shouldUseSplitNax(ctx_sdpa.dev, HQ, HKV, SQ, SK, D);
         const scores_elems: u64 = @as(u64, B) * @as(u64, HQ) * @as(u64, SQ) * @as(u64, SK);
         const causal_sq_gt_sk = (is_causal and SQ > SK);
-        const mlx_full_nax_allowed = rt.ctx.dev.info.supportsNax() and !has_mask_arr and
+        const mlx_full_nax_allowed = ctx_sdpa.dev.info.supportsNax() and !has_mask_arr and
             is_causal and !causal_sq_gt_sk and
             (SQ >= 1024 or (SQ >= 512 and @as(u64, B) * @as(u64, HQ) >= 8));
         const mlx_unfused_full = (SQ > 8 and (causal_sq_gt_sk or D == 192 or (D == 256 and !mlx_full_nax_allowed)));
@@ -13322,13 +13414,12 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
 
     // Fast path: BF16 dense / Split-K / MLX-order GQA Flash SDPA (no array mask, no sinks)
     if (window_size < 0 and work_dt == .bfloat16 and !has_mask_arr and !has_sinks) {
-        const rt = rt_sdpa;
         const gqa_factor: u32 = HQ / HKV;
-        const use_split_nax = (mlx_order or rt.ctx.dev.vt.kind == .metal) and root.mlx_nax_sdpa.shouldUseSplitNax(rt.ctx.dev, HQ, HKV, SQ, SK, D);
+        const use_split_nax = (mlx_order or ctx_sdpa.dev.vt.kind == .metal) and root.mlx_nax_sdpa.shouldUseSplitNax(ctx_sdpa.dev, HQ, HKV, SQ, SK, D);
 
         const sdpa_spec: OutputSpec = .{ .dims = qb.meta().shapeSlice(), .dt = work_dt };
         const out: *ArrayBox = if (use_split_nax) blk_sn: {
-            const sb = root.mlx_nax_sdpa.splitNaxBlocks(rt.ctx.dev, B, HQ, HKV, SQ, SK);
+            const sb = root.mlx_nax_sdpa.splitNaxBlocks(ctx_sdpa.dev, B, HQ, HKV, SQ, SK);
             const po_dims = [_]i32{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(sb.blocks), @intCast(D) };
             const pm_dims = [_]i32{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(sb.blocks) };
             const RunnerSplitNax = struct {
@@ -13346,17 +13437,17 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
             outs[1].release();
             outs[2].release();
             break :blk_sn outs[3];
-        } else if ((mlx_order or rt.ctx.dev.vt.kind == .metal) and SQ > 8 and (!is_causal or SQ <= SK) and rt.ctx.dev.info.supportsNax() and root.mlx_nax_sdpa.supportsFullNax(D)) blk_fn: {
+        } else if ((mlx_order or ctx_sdpa.dev.vt.kind == .metal) and SQ > 8 and (!is_causal or SQ <= SK) and ctx_sdpa.dev.info.supportsNax() and root.mlx_nax_sdpa.supportsFullNax(D)) blk_fn: {
             const RunnerFullNax = struct {
                 fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, kt: ext.Tensor, vt: ext.Tensor, sc: f32, caus: bool) ext.Error!void {
                     return root.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, enc, qt, kt, vt, outs[0].outputTensor(), sc, caus);
                 }
             };
             break :blk_fn encodeOpAlloc1(&.{ qb, kb, vb }, sdpa_spec, RunnerFullNax.run, .{ (qb.gpuTensor() catch return -1), (kb.gpuTensor() catch return -1), (vb.gpuTensor() catch return -1), scale, is_causal }) catch return -1;
-        } else if (mlx_order and SQ <= 8 and shouldUseMlxSdpa2Pass(rt.ctx.dev.info, HQ, HKV, SK)) blk_2p: {
+        } else if (mlx_order and SQ <= 8 and shouldUseMlxSdpa2Pass(ctx_sdpa.dev.info, HQ, HKV, SK)) blk_2p: {
             // Match Stock MLX `scaled_dot_product_attention.cpp:833-870` exact block count
             // (Ultra='d', Max='s', Base/Pro=else) for 0-ULP parity and full 80-core occupancy!
-            const blocks = mlxSdpa2PassBlocks(rt.ctx.dev.info, gqa_factor, SQ, SK);
+            const blocks = mlxSdpa2PassBlocks(ctx_sdpa.dev.info, gqa_factor, SQ, SK);
             const pm_dims = [_]i32{ @intCast(B * HQ), @intCast(SQ), @intCast(blocks) };
             const po_dims = [_]i32{ @intCast(B * HQ), @intCast(SQ), @intCast(blocks), @intCast(D) };
             const RunnerMlx2P = struct {
@@ -13487,10 +13578,9 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
 
     // Match Stock MLX `scaled_dot_product_attention.cpp:1934-1936`: use 2-pass vector attention
     // for masked/sinks BF16 SDPA when `SQ <= 8` and `SK >= 1024` (Max/Ultra) or `HKV < HQ && SK >= 4096`.
-    const rt_m = rt_sdpa;
-    const out: *ArrayBox = if (work_dt == .bfloat16 and use_mlx_masked and SQ <= 8 and shouldUseMlxSdpa2Pass(rt_m.ctx.dev.info, HQ, HKV, SK)) blk_m2p: {
+    const out: *ArrayBox = if (work_dt == .bfloat16 and use_mlx_masked and SQ <= 8 and shouldUseMlxSdpa2Pass(ctx_sdpa.dev.info, HQ, HKV, SK)) blk_m2p: {
         const gqa_factor: u32 = HQ / HKV;
-        const blocks = mlxSdpa2PassBlocks(rt_m.ctx.dev.info, gqa_factor, SQ, SK);
+        const blocks = mlxSdpa2PassBlocks(ctx_sdpa.dev.info, gqa_factor, SQ, SK);
         var params_2p = params;
         params_2p.n_splits = blocks;
         const pm_dims = [_]i32{ @intCast(B * HQ), @intCast(SQ), @intCast(blocks) };
@@ -14572,9 +14662,9 @@ pub fn mlx_fast_metal_kernel_apply(
         orig_boxes[i] = b;
     }
 
-    const lease_ck = RuntimeOwner.acquireOrInit() catch return -1;
-    defer lease_ck.release();
-    const rt_ck = lease_ck.rt;
+    const ac_ck = activeContext() catch return -1;
+    defer ac_ck.release();
+    const pso_ctx = ac_ck.ctx;
     _ = std.c.pthread_mutex_lock(&kb.pso_mu);
     kb.applied = true;
     const write_inputs = kb.write_inputs;
@@ -14583,7 +14673,7 @@ pub fn mlx_fast_metal_kernel_apply(
     // Validate original inputs ONCE before any `copyBoxContiguous` copy or output allocation (#813, #875).
     // Refuses declared writes to `.managed_payload`, `.tiny_const`, inline-only inputs, and
     // (under `QUICKSILVER_STRICT_COW=1`) shared CPU-owned inputs.
-    validateCustomWriteInputs(orig_boxes[0..n_orig], write_inputs, true, rt_ck.ctx.dev.env.strict_cow) catch |e| {
+    validateCustomWriteInputs(orig_boxes[0..n_orig], write_inputs, true, pso_ctx.dev.env.strict_cow) catch |e| {
         recordError(@errorName(e));
         return -1;
     };
@@ -14677,7 +14767,6 @@ pub fn mlx_fast_metal_kernel_apply(
     // flags, and verify-mode hashing read the compiled pipeline's Metal reflection (`written_slots`).
     // Keyed by `(pso_ctx.id, spec_key)` (`#777` D2) so `shutdown()` / `initBackend()` or distinct
     // `ActiveSession` contexts never dereference a destroyed `PipelineCache`'s pipeline handle.
-    const pso_ctx: *root.Context = if (tls_session) |sess| sess.ctx else &rt_ck.ctx;
     const pso_ctx_id = pso_ctx.id;
     const pso: ext.device.Pipeline = blk_pso: {
         if (pso_ctx_id != 0) {
@@ -14955,10 +15044,9 @@ pub fn mlx_synchronize_default() callconv(.c) c_int {
 pub fn mlx_metal_is_nax_available(out: *bool) callconv(.c) c_int {
     out.* = false;
     if (comptime !builtin.os.tag.isDarwin()) return 0;
-    const lease_opt: ?RuntimeLease = if (tls_session == null) (RuntimeOwner.acquireOrInit() catch return 0) else null;
-    defer if (lease_opt) |l| l.release();
-    const ctx = if (tls_session) |s| s.ctx else &lease_opt.?.rt.ctx;
-    out.* = ctx.dev.info.backend == .metal and ctx.dev.info.supportsNax();
+    const ac = activeContext() catch return 0;
+    defer ac.release();
+    out.* = ac.ctx.dev.info.backend == .metal and ac.ctx.dev.info.supportsNax();
     return 0;
 }
 
@@ -15025,9 +15113,9 @@ pub fn mlx_softmax_axes(out: *mlx_array, a: mlx_array, axes: ?[*]const c_int, n:
         if (reduce[d]) return -1;
         reduce[d] = true;
     }
-    const lease_sm = RuntimeOwner.acquireOrInit() catch return -1;
-    defer lease_sm.release();
-    if (n == shape.len and x.meta().dtype == .float32 and lease_sm.rt.ctx.dev.isMlxMathOrder() and
+    const ac_sm = activeContext() catch return -1;
+    defer ac_sm.release();
+    if (n == shape.len and x.meta().dtype == .float32 and ac_sm.ctx.dev.isMlxMathOrder() and
         x.meta().elemCount() != shape[shape.len - 1]) {
         var parts: [4]mlx_array = @splat(.{});
         defer for (parts) |part| { _ = mlx_array_free(part); };
