@@ -11060,7 +11060,7 @@ pub fn mlx_fast_rms_norm(res: *mlx_array, x: mlx_array, weight: mlx_array, eps: 
     }
     const dt = if (wb_raw) |w| dtype_rules.promote(xb_raw.tensor.dtype, w.tensor.dtype) else xb_raw.tensor.dtype;
     if (!isFloatDType(dt)) return failErr("mlx_fast_rms_norm: unsupported non-floating dtype");
-    if (last_dim == 0 or xb_raw.tensor.elemCount() == 0) {
+    if (xb_raw.tensor.elemCount() == 0) {
         return mlx_astype(res, x, fromQsDType(dt), s);
     }
     const xc = castBox(xb_raw, dt) catch return -1;

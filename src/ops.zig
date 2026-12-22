@@ -841,8 +841,9 @@ fn dispatchRmsNormMetal(
     try enc.setValue(QsRmsNormParams, &params, 3);
     const tg_x: u32 = if (is_mlx) blk: {
         // Match stock MLX normalization.cpp:74-81 (RMS_N_READS=4, RMS_LOOPED_LIMIT=4096):
-        // cap at pso.maxTotalThreadsPerThreadgroup() (never hardcoded 1024), aligned to
-        // 32-lane simdgroups and bounded by local_sums[32] (1024 threads).
+        // cap at pso.maxTotalThreadsPerThreadgroup() (never hardcoded 1024). For H > 4096,
+        // stock uses the pipeline max directly; we round down to a multiple of 32 and cap at
+        // 1024 to match local_sums[32], yielding the same value on current Apple GPUs.
         const simd_cap: u32 = @min(@max((pso.maxTotalThreadsPerThreadgroup() / 32) * 32, 32), 1024);
         if (v.dims.H > 4096) break :blk simd_cap;
         const needed = ceilDiv(v.dims.H, 4);
