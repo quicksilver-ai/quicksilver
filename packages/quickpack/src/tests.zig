@@ -7470,6 +7470,13 @@ test "qpk-tag-verify: HEAD is exact-only and never falls back to refs/tags/HEAD 
     }
 }
 
+fn hostPathForTest() ![]const u8 {
+    const qsenv = @import("qsenv");
+    var diag: qsenv.ParseDiagnostic = .{};
+    const cfg = try qsenv.Config.initForImageFromEnv(.qpk, &diag);
+    return cfg.get(.path);
+}
+
 test "qpk-tag-verify: full-SHA rev naming annotated tag object is refused with RevNotCommit" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -7528,13 +7535,7 @@ test "qpk-tag-verify: full-SHA rev naming annotated tag object is refused with R
 
     var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
     defer env_map.deinit(alloc);
-    const qsenv = @import("qsenv");
-    const host_path: []const u8 = blk_p: {
-        var diag: qsenv.ParseDiagnostic = .{};
-        const cfg = qsenv.Config.initForImageFromEnv(.qpk, &diag) catch break :blk_p "/usr/bin:/bin";
-        break :blk_p cfg.get(.path);
-    };
-    try env_map.put(alloc, "PATH", host_path);
+    try env_map.put(alloc, "PATH", try hostPathForTest());
     try env_map.put(alloc, "GIT_CONFIG_COUNT", "1");
     try env_map.put(alloc, "GIT_CONFIG_KEY_0", instead_key);
     try env_map.put(alloc, "GIT_CONFIG_VALUE_0", "https://github.com/fixture/ann.git");
@@ -10472,6 +10473,138 @@ test "#966: prepareClean refuses symlinked .quickpack before touching journal, a
     try fetcher.prepareClean(alloc, io);
     try std.testing.expect((try fsopen.statOptional(alloc, fsopen.CWD, ".qpk-history/pending", .{ .source = .project, .max_bytes = 0 }, .file)) == null);
     try std.testing.expect((try fsopen.statOptional(alloc, fsopen.CWD, ".qpk-history/journal", .{ .source = .project, .max_bytes = 0 }, .file)) == null);
+}
+
+test "#749: files: shape fetches 64-hex rev and symbolic ref from SHA-256 git repo" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const tools_mod = @import("tools.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root_dir);
+    const repo_sha256_dir = try std.fmt.allocPrint(alloc, "{s}/repo_sha256", .{root_dir});
+    defer alloc.free(repo_sha256_dir);
+    const repo_sha1_dir = try std.fmt.allocPrint(alloc, "{s}/repo_sha1", .{root_dir});
+    defer alloc.free(repo_sha1_dir);
+    const store_dir = try std.fmt.allocPrint(alloc, "{s}/store", .{root_dir});
+    defer alloc.free(store_dir);
+
+    try tmp.dir.createDirPath(io, "repo_sha256");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo_sha256/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo_sha256/data.txt", .data = "sha256-payload\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo_sha256/unused.txt", .data = "ignored\n" });
+
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{
+        .git_args = &.{ "init", "-q", "--object-format=sha256", "-b", "main", repo_sha256_dir },
+        .ceiling_dir = ".",
+    });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{ .git_dir = repo_sha256_dir, .git_args = &.{ "add", "." }, .ceiling_dir = "." });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{
+        .git_dir = repo_sha256_dir,
+        .git_args = &.{ "-c", "user.email=test@example.invalid", "-c", "user.name=fixture", "commit", "-qm", "init sha256" },
+        .ceiling_dir = ".",
+    });
+    var sha256_res = try tools_mod.run(alloc, io, .git_untrusted_meta, .{
+        .git_dir = repo_sha256_dir,
+        .git_args = &.{ "rev-parse", "HEAD" },
+        .ceiling_dir = ".",
+    });
+    defer sha256_res.deinit(alloc);
+    const oid64 = std.mem.trim(u8, sha256_res.stdout, " \t\r\n");
+    try std.testing.expectEqual(@as(usize, 64), oid64.len);
+
+    var oid64_upper_buf: [64]u8 = undefined;
+    for (oid64, 0..) |c, i| oid64_upper_buf[i] = std.ascii.toUpper(c);
+
+    // Control SHA-1 repo so we verify SHA-1 files: selection still works.
+    try tmp.dir.createDirPath(io, "repo_sha1");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo_sha1/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo_sha1/data.txt", .data = "sha1-payload\n" });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{
+        .git_args = &.{ "init", "-q", "--object-format=sha1", "-b", "main", repo_sha1_dir },
+        .ceiling_dir = ".",
+    });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{ .git_dir = repo_sha1_dir, .git_args = &.{ "add", "." }, .ceiling_dir = "." });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{
+        .git_dir = repo_sha1_dir,
+        .git_args = &.{ "-c", "user.email=test@example.invalid", "-c", "user.name=fixture", "commit", "-qm", "init sha1" },
+        .ceiling_dir = ".",
+    });
+    var sha1_res = try tools_mod.run(alloc, io, .git_untrusted_meta, .{
+        .git_dir = repo_sha1_dir,
+        .git_args = &.{ "rev-parse", "HEAD" },
+        .ceiling_dir = ".",
+    });
+    defer sha1_res.deinit(alloc);
+    const oid40 = std.mem.trim(u8, sha1_res.stdout, " \t\r\n");
+    try std.testing.expectEqual(@as(usize, 40), oid40.len);
+
+    const real_sha256 = try std.Io.Dir.cwd().realPathFileAlloc(io, repo_sha256_dir, alloc);
+    defer alloc.free(real_sha256);
+    const real_sha1 = try std.Io.Dir.cwd().realPathFileAlloc(io, repo_sha1_dir, alloc);
+    defer alloc.free(real_sha1);
+    const instead_256 = try std.fmt.allocPrint(alloc, "url.file://{s}.insteadOf", .{real_sha256});
+    defer alloc.free(instead_256);
+    const instead_1 = try std.fmt.allocPrint(alloc, "url.file://{s}.insteadOf", .{real_sha1});
+    defer alloc.free(instead_1);
+
+    var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env_map.deinit(alloc);
+    try env_map.put(alloc, "PATH", try hostPathForTest());
+    try env_map.put(alloc, "GIT_CONFIG_COUNT", "2");
+    try env_map.put(alloc, "GIT_CONFIG_KEY_0", instead_256);
+    try env_map.put(alloc, "GIT_CONFIG_VALUE_0", "https://github.com/fixture/sha256repo.git");
+    try env_map.put(alloc, "GIT_CONFIG_KEY_1", instead_1);
+    try env_map.put(alloc, "GIT_CONFIG_VALUE_1", "https://github.com/fixture/sha1repo.git");
+
+    const Case = struct {
+        name: []const u8,
+        repo: []const u8,
+        rev: []const u8,
+        want_commit: []const u8,
+        want_data: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .name = "s256_lower", .repo = "fixture/sha256repo", .rev = oid64, .want_commit = oid64, .want_data = "sha256-payload\n" },
+        .{ .name = "s256_upper", .repo = "fixture/sha256repo", .rev = &oid64_upper_buf, .want_commit = oid64, .want_data = "sha256-payload\n" },
+        .{ .name = "s256_branch", .repo = "fixture/sha256repo", .rev = "main", .want_commit = oid64, .want_data = "sha256-payload\n" },
+        .{ .name = "s1_ctrl", .repo = "fixture/sha1repo", .rev = oid40, .want_commit = oid40, .want_data = "sha1-payload\n" },
+    };
+
+    for (cases) |c| {
+        var dep: manifest.DepSpec = .{
+            .name = try alloc.dupe(u8, c.name),
+            .kind = .lib,
+            .source = .github,
+            .repo = try alloc.dupe(u8, c.repo),
+            .rev = try alloc.dupe(u8, c.rev),
+        };
+        defer dep.deinit(alloc);
+        try dep.files.append(alloc, try alloc.dupe(u8, "data.txt"));
+
+        var entry = try fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
+            .allow_resolution = true,
+            .store_root = store_dir,
+            .tool_env = tools_mod.EnvLookup.fromMap(&env_map),
+        });
+        defer entry.deinit(alloc);
+        try std.testing.expectEqualStrings(c.want_commit, entry.commit.?);
+
+        const installed_path = try std.fmt.allocPrint(alloc, "{s}/libs/{s}/data.txt", .{ store_dir, c.name });
+        defer alloc.free(installed_path);
+        const got_data = try std.Io.Dir.cwd().readFileAlloc(io, installed_path, alloc, .limited(1024));
+        defer alloc.free(got_data);
+        try std.testing.expectEqualStrings(c.want_data, got_data);
+    }
 }
 
 test {

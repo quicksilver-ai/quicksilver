@@ -939,10 +939,10 @@ pub const rows = [_]Row{
                 .remover = "none: GPU CI test harness",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/tests.zig", .decl = "test:qpk-tag-verify: full-SHA rev naming annotated tag object is refused with RevNotCommit" },
+                .site = .{ .path = "packages/quickpack/src/tests.zig", .decl = "hostPathForTest" },
                 .name = "qsenv",
                 .count = 4,
-                .reason = "unit test resolves host PATH via qsenv without calling std.c.getenv",
+                .reason = "unit test helper resolves host PATH via qsenv without calling std.c.getenv",
                 .remover = "none: unit test",
             },
             .{

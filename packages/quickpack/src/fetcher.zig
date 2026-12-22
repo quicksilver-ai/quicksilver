@@ -1877,10 +1877,15 @@ fn stageSelection(
     ceil: []const u8,
     url: []const u8,
     ref: []const u8,
+    expected: Expected,
     files: []const []u8,
     tool_env: tools.EnvLookup,
 ) FetchError!Staged {
-    try tools.runVoid(a, io, .git_untrusted_meta, .{ .git_args = &.{ "init", "-q", stage_dir }, .ceiling_dir = ceil, .env_lookup = tool_env });
+    if (expected.len == 64) {
+        try tools.runVoid(a, io, .git_untrusted_meta, .{ .git_args = &.{ "init", "-q", "--object-format=sha256", stage_dir }, .ceiling_dir = ceil, .env_lookup = tool_env });
+    } else {
+        try tools.runVoid(a, io, .git_untrusted_meta, .{ .git_args = &.{ "init", "-q", stage_dir }, .ceiling_dir = ceil, .env_lookup = tool_env });
+    }
     try tools.runVoid(a, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "fetch", "--depth=1", "--", url, ref }, .ceiling_dir = ceil, .env_lookup = tool_env });
     try tools.runVoid(a, io, .git_untrusted_meta, .{ .git_dir = stage_dir, .git_args = &.{ "update-ref", "--no-deref", "HEAD", "FETCH_HEAD^{commit}" }, .ceiling_dir = ceil, .env_lookup = tool_env });
     var names_res = try tools.run(a, io, .git_untrusted_meta, .{ .git_dir = stage_dir, .git_args = &.{ "ls-tree", "-z", "--name-only", "HEAD" }, .ceiling_dir = ceil, .env_lookup = tool_env });
@@ -1926,7 +1931,7 @@ fn fetchCheckout(
     const stage_ceil = parentDirOf(stage_dir);
 
     const staged: Staged = switch (shape) {
-        .files => |files| try stageSelection(allocator, io, stage_dir, stage_ceil, git_url, target_ref, files, tool_env),
+        .files => |files| try stageSelection(allocator, io, stage_dir, stage_ceil, git_url, target_ref, expected, files, tool_env),
         .subdir => |subdir| blk_sub: {
             // Prefer blobless sparse-checkout (`--filter=blob:none --no-checkout` + cone mode)
             // for fast monorepo installs; fall back to standard shallow clone if unsupported.
