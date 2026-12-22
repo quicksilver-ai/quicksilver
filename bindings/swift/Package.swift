@@ -1,9 +1,9 @@
 // swift-tools-version: 5.9
 // Quicksilver SwiftPM bindings wrapping the versioned C ABI (`../../include/quicksilver.h`).
 //
-// Build/test against a locally built `libquicksilver.dylib`:
+// Build/test against a locally built `libquicksilver.dylib` (loaded dynamically via `dlopen`):
 //   zig build lib -Doptimize=ReleaseFast
-//   swift test --package-path bindings/swift -Xlinker -L../../zig-out/lib -Xlinker -rpath -Xlinker ../../zig-out/lib
+//   QUICKSILVER_LIB="$PWD/zig-out/lib/libquicksilver.dylib" swift test --package-path bindings/swift
 
 import PackageDescription
 
@@ -26,10 +26,7 @@ let package = Package(
         .target(
             name: "Quicksilver",
             dependencies: ["CQuicksilver"],
-            path: "Sources/Quicksilver",
-            linkerSettings: [
-                .linkedLibrary("quicksilver"),
-            ]
+            path: "Sources/Quicksilver"
         ),
         .testTarget(
             name: "QuicksilverTests",
