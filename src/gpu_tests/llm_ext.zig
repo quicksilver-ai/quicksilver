@@ -73,7 +73,7 @@ test "gpu: ext.llm fused primitives (rmsNormResidual, swiglu, ropePagedKv + page
     const kv_M: usize = kv_B * kv_SQ;
     const total_slots: usize = kv_NP * kv_PS;
 
-    var kv_pool = try ext.KvPool.init(std.testing.allocator, ctx.dev, .{
+    var kv_pool = try ext.KvPool.init(std.testing.allocator, &ctx, .{
         .num_layers = 1,
         .num_pages = @intCast(kv_NP),
         .page_size = @intCast(kv_PS),

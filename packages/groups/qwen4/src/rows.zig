@@ -50,13 +50,13 @@ pub fn Rows(comptime Runner: type) type {
                 const owner = comptime cand1b.fus2Pr1bOwner("EPI-01", sh.owner_tag);
                 for (active_dists) |dist| {
                     seed_idx += 1;
-                    var attn_out = try h.makeBf16(qctx.dev, &.{ 1, h_count, m_rows, 256 }, 0xE01_0000 +% seed_idx * 17, dist);
+                    var attn_out = try h.makeBf16(&qctx, &.{ 1, h_count, m_rows, 256 }, 0xE01_0000 +% seed_idx * 17, dist);
                     defer attn_out.deinit();
-                    var q_proj = try h.makeBf16(qctx.dev, &.{ 1, m_rows, q_stride }, 0xE01_9000 +% seed_idx * 31, dist);
+                    var q_proj = try h.makeBf16(&qctx, &.{ 1, m_rows, q_stride }, 0xE01_9000 +% seed_idx * 31, dist);
                     defer q_proj.deinit();
-                    var out_a = try h.allocZeroOut(qctx.dev, &.{ m_rows, h_count * 256 }, .bfloat16);
+                    var out_a = try h.allocZeroOut(&qctx, &.{ m_rows, h_count * 256 }, .bfloat16);
                     defer out_a.deinit();
-                    var out_b = try h.allocZeroOut(qctx.dev, &.{ m_rows, h_count * 256 }, .bfloat16);
+                    var out_b = try h.allocZeroOut(&qctx, &.{ m_rows, h_count * 256 }, .bfloat16);
                     defer out_b.deinit();
 
                     const Ctx = struct {
@@ -155,11 +155,11 @@ pub fn Rows(comptime Runner: type) type {
                 const m_rows = rs.m;
                 for (active_dists) |dist| {
                     seed_idx += 1;
-                    var x = try h.makeBf16(qctx.dev, &.{ m_rows, k_dim }, 0x101_0000 +% seed_idx * 17, dist);
+                    var x = try h.makeBf16(&qctx, &.{ m_rows, k_dim }, 0x101_0000 +% seed_idx * 17, dist);
                     defer x.deinit();
-                    var oa = try h.allocZeroOut(qctx.dev, &.{ m_rows, k_dim }, .bfloat16);
+                    var oa = try h.allocZeroOut(&qctx, &.{ m_rows, k_dim }, .bfloat16);
                     defer oa.deinit();
-                    var ob = try h.allocZeroOut(qctx.dev, &.{ m_rows, k_dim }, .bfloat16);
+                    var ob = try h.allocZeroOut(&qctx, &.{ m_rows, k_dim }, .bfloat16);
                     defer ob.deinit();
 
                     const Ctx = struct {
@@ -219,18 +219,18 @@ pub fn Rows(comptime Runner: type) type {
                 const owner = comptime pr3a.fus2Pr3aOwner("LIN-01", gs.otag);
                 for (active_dists) |dist| {
                     seed_idx += 1;
-                    var xr = try h.makeBf16(qctx.dev, &.{ gs.m, gs.k }, 0x101_5000 +% seed_idx * 19, dist);
+                    var xr = try h.makeBf16(&qctx, &.{ gs.m, gs.k }, 0x101_5000 +% seed_idx * 19, dist);
                     defer xr.deinit();
-                    var wq = try h.makeInt8(qctx.dev, &.{ gs.n, gs.k }, 0x101_7000 +% seed_idx * 23);
+                    var wq = try h.makeInt8(&qctx, &.{ gs.n, gs.k }, 0x101_7000 +% seed_idx * 23);
                     defer wq.deinit();
                     var ws = if (gs.row_scale)
-                        try h.makePositiveScaleF32(qctx.dev, &.{gs.n}, 0x101_9000 +% seed_idx * 29, dist)
+                        try h.makePositiveScaleF32(&qctx, &.{gs.n}, 0x101_9000 +% seed_idx * 29, dist)
                     else
-                        try h.makePositiveScaleF32(qctx.dev, &.{ @divExact(gs.k, 256), gs.n }, 0x101_9000 +% seed_idx * 29, dist);
+                        try h.makePositiveScaleF32(&qctx, &.{ @divExact(gs.k, 256), gs.n }, 0x101_9000 +% seed_idx * 29, dist);
                     defer ws.deinit();
-                    var oa = try h.allocZeroOut(qctx.dev, &.{ gs.m, gs.n }, .bfloat16);
+                    var oa = try h.allocZeroOut(&qctx, &.{ gs.m, gs.n }, .bfloat16);
                     defer oa.deinit();
-                    var ob = try h.allocZeroOut(qctx.dev, &.{ gs.m, gs.n }, .bfloat16);
+                    var ob = try h.allocZeroOut(&qctx, &.{ gs.m, gs.n }, .bfloat16);
                     defer ob.deinit();
 
                     const nsg: i32 = if (gs.n <= 512) 2 else 4;
@@ -302,15 +302,15 @@ pub fn Rows(comptime Runner: type) type {
                 const ks: i32 = if (sh.n <= 4096) 4 else 2;
                 for (active_dists) |dist| {
                     seed_idx += 1;
-                    var xr = try h.makeBf16(qctx.dev, &.{ sh.m, sh.k }, 0x103_0000 +% seed_idx * 17, dist);
+                    var xr = try h.makeBf16(&qctx, &.{ sh.m, sh.k }, 0x103_0000 +% seed_idx * 17, dist);
                     defer xr.deinit();
-                    var wq = try h.makeInt8(qctx.dev, &.{ sh.n, sh.k }, 0x103_4000 +% seed_idx * 23);
+                    var wq = try h.makeInt8(&qctx, &.{ sh.n, sh.k }, 0x103_4000 +% seed_idx * 23);
                     defer wq.deinit();
-                    var ws = try h.makePositiveScaleF32(qctx.dev, &.{ @divExact(sh.k, 256), sh.n }, 0x103_8000 +% seed_idx * 29, dist);
+                    var ws = try h.makePositiveScaleF32(&qctx, &.{ @divExact(sh.k, 256), sh.n }, 0x103_8000 +% seed_idx * 29, dist);
                     defer ws.deinit();
-                    var oa = try h.allocZeroOut(qctx.dev, &.{ sh.m, sh.n }, .bfloat16);
+                    var oa = try h.allocZeroOut(&qctx, &.{ sh.m, sh.n }, .bfloat16);
                     defer oa.deinit();
-                    var ob = try h.allocZeroOut(qctx.dev, &.{ sh.m, sh.n }, .bfloat16);
+                    var ob = try h.allocZeroOut(&qctx, &.{ sh.m, sh.n }, .bfloat16);
                     defer ob.deinit();
 
                     const Ctx = struct {
@@ -376,20 +376,20 @@ pub fn Rows(comptime Runner: type) type {
                 const bn: i32 = if (sh.n <= 2048) 32 else 64;
                 for (active_dists) |dist| {
                     seed_idx += 1;
-                    var xq = try h.makeInt8(qctx.dev, &.{ sh.m, sh.k }, 0x102_0000 +% seed_idx * 17);
+                    var xq = try h.makeInt8(&qctx, &.{ sh.m, sh.k }, 0x102_0000 +% seed_idx * 17);
                     defer xq.deinit();
-                    var wq = try h.makeInt8(qctx.dev, &.{ sh.n, sh.k }, 0x102_2000 +% seed_idx * 19);
+                    var wq = try h.makeInt8(&qctx, &.{ sh.n, sh.k }, 0x102_2000 +% seed_idx * 19);
                     defer wq.deinit();
                     var xs = if (sh.xs_bm)
-                        try h.makePositiveScaleF32(qctx.dev, &.{ nb, sh.m }, 0x102_4000 +% seed_idx * 23, dist)
+                        try h.makePositiveScaleF32(&qctx, &.{ nb, sh.m }, 0x102_4000 +% seed_idx * 23, dist)
                     else
-                        try h.makePositiveScaleF32(qctx.dev, &.{ sh.m, nb }, 0x102_4000 +% seed_idx * 23, dist);
+                        try h.makePositiveScaleF32(&qctx, &.{ sh.m, nb }, 0x102_4000 +% seed_idx * 23, dist);
                     defer xs.deinit();
-                    var ws = try h.makePositiveScaleF32(qctx.dev, &.{ nb, sh.n }, 0x102_6000 +% seed_idx * 29, dist);
+                    var ws = try h.makePositiveScaleF32(&qctx, &.{ nb, sh.n }, 0x102_6000 +% seed_idx * 29, dist);
                     defer ws.deinit();
-                    var oa = try h.allocZeroOut(qctx.dev, &.{ sh.m, sh.n }, .bfloat16);
+                    var oa = try h.allocZeroOut(&qctx, &.{ sh.m, sh.n }, .bfloat16);
                     defer oa.deinit();
-                    var ob = try h.allocZeroOut(qctx.dev, &.{ sh.m, sh.n }, .bfloat16);
+                    var ob = try h.allocZeroOut(&qctx, &.{ sh.m, sh.n }, .bfloat16);
                     defer ob.deinit();
 
                     const Ctx = struct {
@@ -461,20 +461,20 @@ pub fn Rows(comptime Runner: type) type {
                 const nb: i32 = @divExact(sh.k, 256);
                 for (active_dists) |dist| {
                     seed_idx += 1;
-                    var xq = try h.makeInt8(qctx.dev, &.{ sh.m, sh.k }, 0x104_0000 +% seed_idx * 17);
+                    var xq = try h.makeInt8(&qctx, &.{ sh.m, sh.k }, 0x104_0000 +% seed_idx * 17);
                     defer xq.deinit();
-                    var wq = try h.makeInt8(qctx.dev, &.{ sh.n, sh.k }, 0x104_2000 +% seed_idx * 19);
+                    var wq = try h.makeInt8(&qctx, &.{ sh.n, sh.k }, 0x104_2000 +% seed_idx * 19);
                     defer wq.deinit();
-                    var xs = try h.makePositiveScaleF32(qctx.dev, &.{ nb, sh.m }, 0x104_4000 +% seed_idx * 23, dist);
+                    var xs = try h.makePositiveScaleF32(&qctx, &.{ nb, sh.m }, 0x104_4000 +% seed_idx * 23, dist);
                     defer xs.deinit();
                     var ws = if (sh.variant == .br_64x128_swz2)
-                        try h.makePositiveScaleF32(qctx.dev, &.{sh.n}, 0x104_6000 +% seed_idx * 29, dist)
+                        try h.makePositiveScaleF32(&qctx, &.{sh.n}, 0x104_6000 +% seed_idx * 29, dist)
                     else
-                        try h.makePositiveScaleF32(qctx.dev, &.{ nb, sh.n }, 0x104_6000 +% seed_idx * 29, dist);
+                        try h.makePositiveScaleF32(&qctx, &.{ nb, sh.n }, 0x104_6000 +% seed_idx * 29, dist);
                     defer ws.deinit();
-                    var oa = try h.allocZeroOut(qctx.dev, &.{ sh.m, sh.n }, .bfloat16);
+                    var oa = try h.allocZeroOut(&qctx, &.{ sh.m, sh.n }, .bfloat16);
                     defer oa.deinit();
-                    var ob = try h.allocZeroOut(qctx.dev, &.{ sh.m, sh.n }, .bfloat16);
+                    var ob = try h.allocZeroOut(&qctx, &.{ sh.m, sh.n }, .bfloat16);
                     defer ob.deinit();
 
                     const Ctx = struct {
@@ -530,21 +530,21 @@ pub fn Rows(comptime Runner: type) type {
                 const nb: i32 = @divExact(sh.k, 256);
                 for (active_dists) |dist| {
                     seed_idx += 1;
-                    var xq = try h.makeInt8(qctx.dev, &.{ sh.m, sh.k }, 0x104_8000 +% seed_idx * 17);
+                    var xq = try h.makeInt8(&qctx, &.{ sh.m, sh.k }, 0x104_8000 +% seed_idx * 17);
                     defer xq.deinit();
-                    var wq = try h.makeInt8(qctx.dev, &.{ sh.n, sh.k }, 0x104_A000 +% seed_idx * 19);
+                    var wq = try h.makeInt8(&qctx, &.{ sh.n, sh.k }, 0x104_A000 +% seed_idx * 19);
                     defer wq.deinit();
-                    var xs = try h.makePositiveScaleF32(qctx.dev, &.{ nb, sh.m }, 0x104_C000 +% seed_idx * 23, dist);
+                    var xs = try h.makePositiveScaleF32(&qctx, &.{ nb, sh.m }, 0x104_C000 +% seed_idx * 23, dist);
                     defer xs.deinit();
-                    var ws = try h.makePositiveScaleF32(qctx.dev, &.{ nb, sh.n }, 0x104_E000 +% seed_idx * 29, dist);
+                    var ws = try h.makePositiveScaleF32(&qctx, &.{ nb, sh.n }, 0x104_E000 +% seed_idx * 29, dist);
                     defer ws.deinit();
-                    var pa = try h.allocZeroOut(qctx.dev, &.{ 2 * sh.m, sh.n }, .float32);
+                    var pa = try h.allocZeroOut(&qctx, &.{ 2 * sh.m, sh.n }, .float32);
                     defer pa.deinit();
-                    var pb = try h.allocZeroOut(qctx.dev, &.{ 2 * sh.m, sh.n }, .float32);
+                    var pb = try h.allocZeroOut(&qctx, &.{ 2 * sh.m, sh.n }, .float32);
                     defer pb.deinit();
-                    var oa = try h.allocZeroOut(qctx.dev, &.{ sh.m, sh.n }, .bfloat16);
+                    var oa = try h.allocZeroOut(&qctx, &.{ sh.m, sh.n }, .bfloat16);
                     defer oa.deinit();
-                    var ob = try h.allocZeroOut(qctx.dev, &.{ sh.m, sh.n }, .bfloat16);
+                    var ob = try h.allocZeroOut(&qctx, &.{ sh.m, sh.n }, .bfloat16);
                     defer ob.deinit();
 
                     const Ctx = struct {
@@ -612,21 +612,21 @@ pub fn Rows(comptime Runner: type) type {
                 const nb_i: i32 = @divExact(sh.inter, 256);
                 for (active_dists) |dist| {
                     seed_idx += 1;
-                    var xq = try h.makeInt8(qctx.dev, &.{ sh.m, sh.k }, 0x111_0000 +% seed_idx * 17);
+                    var xq = try h.makeInt8(&qctx, &.{ sh.m, sh.k }, 0x111_0000 +% seed_idx * 17);
                     defer xq.deinit();
-                    var w_gu = try h.makeInt8(qctx.dev, &.{ 2 * sh.inter, sh.k }, 0x111_2000 +% seed_idx * 19);
+                    var w_gu = try h.makeInt8(&qctx, &.{ 2 * sh.inter, sh.k }, 0x111_2000 +% seed_idx * 19);
                     defer w_gu.deinit();
-                    var xs = try h.makePositiveScaleF32(qctx.dev, &.{ nb_k, sh.m }, 0x111_4000 +% seed_idx * 23, dist);
+                    var xs = try h.makePositiveScaleF32(&qctx, &.{ nb_k, sh.m }, 0x111_4000 +% seed_idx * 23, dist);
                     defer xs.deinit();
-                    var ws_gu = try h.makePositiveScaleF32(qctx.dev, &.{ nb_k, 2 * sh.inter }, 0x111_6000 +% seed_idx * 29, dist);
+                    var ws_gu = try h.makePositiveScaleF32(&qctx, &.{ nb_k, 2 * sh.inter }, 0x111_6000 +% seed_idx * 29, dist);
                     defer ws_gu.deinit();
-                    var aq_a = try h.allocZeroOut(qctx.dev, &.{ sh.m, sh.inter }, .int8);
+                    var aq_a = try h.allocZeroOut(&qctx, &.{ sh.m, sh.inter }, .int8);
                     defer aq_a.deinit();
-                    var aq_b = try h.allocZeroOut(qctx.dev, &.{ sh.m, sh.inter }, .int8);
+                    var aq_b = try h.allocZeroOut(&qctx, &.{ sh.m, sh.inter }, .int8);
                     defer aq_b.deinit();
-                    var as_a = try h.allocZeroOut(qctx.dev, &.{ nb_i, sh.m }, .float32);
+                    var as_a = try h.allocZeroOut(&qctx, &.{ nb_i, sh.m }, .float32);
                     defer as_a.deinit();
-                    var as_b = try h.allocZeroOut(qctx.dev, &.{ nb_i, sh.m }, .float32);
+                    var as_b = try h.allocZeroOut(&qctx, &.{ nb_i, sh.m }, .float32);
                     defer as_b.deinit();
 
                     const Ctx = struct {
@@ -705,9 +705,9 @@ pub fn Rows(comptime Runner: type) type {
                 const m = ms.m;
                 for (active_dists) |dist| {
                     seed_idx += 1;
-                    var x = try h.makeBf16(qctx.dev, &.{ m, k_dim }, 0x202_0000 +% seed_idx * 17, dist);
+                    var x = try h.makeBf16(&qctx, &.{ m, k_dim }, 0x202_0000 +% seed_idx * 17, dist);
                     defer x.deinit();
-                    var gw = try h.makeBf16(qctx.dev, &.{k_dim}, 0x202_4000 +% seed_idx * 23, dist);
+                    var gw = try h.makeBf16(&qctx, &.{k_dim}, 0x202_4000 +% seed_idx * 23, dist);
                     defer gw.deinit();
                     var kbuf: [96]u8 = undefined;
 
@@ -715,22 +715,22 @@ pub fn Rows(comptime Runner: type) type {
                     // `plugins@14cc232:plugins/qwen4_hint8/src/hint8_moe.zig:L4142,L4607,L4694` ->
                     // `hint8_linear.zig:L1148-L1155` and is gated on `#525`'s stock MLX wheel oracle.
                     // Run the 16 bespoke kit `moeRouterTopK` keys (`topk` + `topk_gate`, M in {1,8,16,32}).
-                    var logits = try h.makeBf16(qctx.dev, &.{ m, e_cnt }, 0x202_6000 +% seed_idx * 29, dist);
+                    var logits = try h.makeBf16(&qctx, &.{ m, e_cnt }, 0x202_6000 +% seed_idx * 29, dist);
                     defer logits.deinit();
                     inline for (.{ false, true }) |with_gate| {
                         const otag = (if (with_gate) "topk_gate_" else "topk_") ++ ms.mtag;
                         const owner = comptime pr3b.fus2Pr3bOwner("MOE-02", otag);
-                        var ia = try h.allocZeroOut(qctx.dev, &.{ m, topk }, .uint32);
+                        var ia = try h.allocZeroOut(&qctx, &.{ m, topk }, .uint32);
                         defer ia.deinit();
-                        var ib = try h.allocZeroOut(qctx.dev, &.{ m, topk }, .uint32);
+                        var ib = try h.allocZeroOut(&qctx, &.{ m, topk }, .uint32);
                         defer ib.deinit();
-                        var sa = try h.allocZeroOut(qctx.dev, &.{ m, topk }, .bfloat16);
+                        var sa = try h.allocZeroOut(&qctx, &.{ m, topk }, .bfloat16);
                         defer sa.deinit();
-                        var sb = try h.allocZeroOut(qctx.dev, &.{ m, topk }, .bfloat16);
+                        var sb = try h.allocZeroOut(&qctx, &.{ m, topk }, .bfloat16);
                         defer sb.deinit();
-                        var ga = try h.allocZeroOut(qctx.dev, &.{m}, .bfloat16);
+                        var ga = try h.allocZeroOut(&qctx, &.{m}, .bfloat16);
                         defer ga.deinit();
-                        var gb = try h.allocZeroOut(qctx.dev, &.{m}, .bfloat16);
+                        var gb = try h.allocZeroOut(&qctx, &.{m}, .bfloat16);
                         defer gb.deinit();
 
                         const TopkCtx = struct {
@@ -802,13 +802,13 @@ pub fn Rows(comptime Runner: type) type {
             const k_dim: i32 = 2048;
             const n_out: i32 = 1024;
             const topk: i32 = 8;
-            var w_gu = try h.makeInt8(qctx.dev, &.{ e_cnt, n_out, k_dim }, 0x606_1111);
+            var w_gu = try h.makeInt8(&qctx, &.{ e_cnt, n_out, k_dim }, 0x606_1111);
             defer w_gu.deinit();
 
             var seed_idx: u64 = 0;
 
             for (active_dists) |dist| {
-                var ws_gu = try h.makePositiveScaleF32(qctx.dev, &.{ e_cnt, n_out, @divExact(k_dim, 256) }, 0x606_2222 +% @as(u64, @intFromEnum(dist)), dist);
+                var ws_gu = try h.makePositiveScaleF32(&qctx, &.{ e_cnt, n_out, @divExact(k_dim, 256) }, 0x606_2222 +% @as(u64, @intFromEnum(dist)), dist);
                 defer ws_gu.deinit();
 
                 inline for (.{
@@ -820,13 +820,13 @@ pub fn Rows(comptime Runner: type) type {
                     const owner = comptime pr3a.fus2Pr3aOwner("MOE-06", ms.otag);
                     const m_rows = ms.m;
                     seed_idx += 1;
-                    var xr = try h.makeBf16(qctx.dev, &.{ m_rows, k_dim }, 0x606_5000 +% seed_idx * 17, dist);
+                    var xr = try h.makeBf16(&qctx, &.{ m_rows, k_dim }, 0x606_5000 +% seed_idx * 17, dist);
                     defer xr.deinit();
-                    var inds = try h.makeUniqueTopkIndsU32(qctx.dev, m_rows, topk, @intCast(e_cnt), 0x606_8000 +% seed_idx * 31);
+                    var inds = try h.makeUniqueTopkIndsU32(&qctx, m_rows, topk, @intCast(e_cnt), 0x606_8000 +% seed_idx * 31);
                     defer inds.deinit();
-                    var oa = try h.allocZeroOut(qctx.dev, &.{ m_rows * topk, n_out }, .bfloat16);
+                    var oa = try h.allocZeroOut(&qctx, &.{ m_rows * topk, n_out }, .bfloat16);
                     defer oa.deinit();
-                    var ob = try h.allocZeroOut(qctx.dev, &.{ m_rows * topk, n_out }, .bfloat16);
+                    var ob = try h.allocZeroOut(&qctx, &.{ m_rows * topk, n_out }, .bfloat16);
                     defer ob.deinit();
 
                     const Ctx = struct {
@@ -881,13 +881,13 @@ pub fn Rows(comptime Runner: type) type {
                 .{ .tag = "s1", .n = 1024, .k = 2048, .is_s1 = true },
                 .{ .tag = "s2", .n = 2048, .k = 512, .is_s1 = false },
             }) |st| {
-                var w = try h.makeU8(qctx.dev, &.{ e_cnt, st.n, @divExact(st.k, 2) }, 0xF15_1000 +% @as(u64, @intCast(st.n)));
+                var w = try h.makeU8(&qctx, &.{ e_cnt, st.n, @divExact(st.k, 2) }, 0xF15_1000 +% @as(u64, @intCast(st.n)));
                 defer w.deinit();
-                var ms = try h.makeU64(qctx.dev, &.{ e_cnt, st.n, @divExact(st.k, 256) }, 0xF15_2000 +% @as(u64, @intCast(st.k)));
+                var ms = try h.makeU64(&qctx, &.{ e_cnt, st.n, @divExact(st.k, 256) }, 0xF15_2000 +% @as(u64, @intCast(st.k)));
                 defer ms.deinit();
 
                 for (active_dists) |dist| {
-                    var ws = try h.makePositiveScaleF32(qctx.dev, &.{ e_cnt, st.n, @divExact(st.k, 256) }, 0xF15_3000 +% @as(u64, @intFromEnum(dist)), dist);
+                    var ws = try h.makePositiveScaleF32(&qctx, &.{ e_cnt, st.n, @divExact(st.k, 256) }, 0xF15_3000 +% @as(u64, @intFromEnum(dist)), dist);
                     defer ws.deinit();
 
                     inline for (.{
@@ -904,7 +904,7 @@ pub fn Rows(comptime Runner: type) type {
                         } else 0x5000 +% @as(u64, @intFromEnum(dist)) * 37;
                         const total_pairs = m_rows * topk;
                         const max_u = @min(e_cnt, total_pairs);
-                        var inds = try h.makeUniqueTopkIndsU32(qctx.dev, m_rows, topk, @intCast(e_cnt), 0xF15_4000 +% row_seed * 31);
+                        var inds = try h.makeUniqueTopkIndsU32(&qctx, m_rows, topk, @intCast(e_cnt), 0xF15_4000 +% row_seed * 31);
                         defer inds.deinit();
                         if (comptime ms_row.hot) {
                             // Concentrate experts 7 and 19 onto 12 distinct rows (12 pairs >= 8)
@@ -931,13 +931,13 @@ pub fn Rows(comptime Runner: type) type {
                                 }
                             }
                         }
-                        var active_exp = try h.allocZeroOut(qctx.dev, &.{max_u}, .uint32);
+                        var active_exp = try h.allocZeroOut(&qctx, &.{max_u}, .uint32);
                         defer active_exp.deinit();
-                        var exp_off = try h.allocZeroOut(qctx.dev, &.{max_u + 1}, .uint32);
+                        var exp_off = try h.allocZeroOut(&qctx, &.{max_u + 1}, .uint32);
                         defer exp_off.deinit();
-                        var num_active = try h.allocZeroOut(qctx.dev, &.{1}, .uint32);
+                        var num_active = try h.allocZeroOut(&qctx, &.{1}, .uint32);
                         defer num_active.deinit();
-                        var sorted_pair = try h.allocZeroOut(qctx.dev, &.{total_pairs}, .uint32);
+                        var sorted_pair = try h.allocZeroOut(&qctx, &.{total_pairs}, .uint32);
                         defer sorted_pair.deinit();
 
                         // Run moeGroupSmallM once to populate grouping tables on GPU.
@@ -964,16 +964,16 @@ pub fn Rows(comptime Runner: type) type {
                         }, GrpArgs.enc);
 
                         const x_rows: i32 = if (st.is_s1) m_rows else total_pairs;
-                        var xr = try h.makeBf16(qctx.dev, &.{ x_rows, st.k }, 0xF15_6000 +% row_seed * 17, dist);
+                        var xr = try h.makeBf16(&qctx, &.{ x_rows, st.k }, 0xF15_6000 +% row_seed * 17, dist);
                         defer xr.deinit();
                         var scores = if (!st.is_s1)
-                            try h.makePositiveScaleF32(qctx.dev, &.{total_pairs}, 0xF15_8000 +% row_seed * 19, dist)
+                            try h.makePositiveScaleF32(&qctx, &.{total_pairs}, 0xF15_8000 +% row_seed * 19, dist)
                         else
-                            try h.makeF32Scalar(qctx.dev, 1.0);
+                            try h.makeF32Scalar(&qctx, 1.0);
                         defer scores.deinit();
-                        var oa = try h.allocZeroOut(qctx.dev, &.{ total_pairs, st.n }, .bfloat16);
+                        var oa = try h.allocZeroOut(&qctx, &.{ total_pairs, st.n }, .bfloat16);
                         defer oa.deinit();
-                        var ob = try h.allocZeroOut(qctx.dev, &.{ total_pairs, st.n }, .bfloat16);
+                        var ob = try h.allocZeroOut(&qctx, &.{ total_pairs, st.n }, .bfloat16);
                         defer ob.deinit();
 
                         const Ctx = struct {
@@ -1057,13 +1057,13 @@ pub fn Rows(comptime Runner: type) type {
                 const owner = comptime pr2.fus2Pr2Owner("MOE-19", sh.tag);
                 for (active_dists) |dist| {
                     seed_idx += 1;
-                    var w = try h.makeU8(qctx.dev, &.{ sh.e, sh.n, @divExact(sh.k, 2) }, 0xF19_0000 +% seed_idx * 17);
+                    var w = try h.makeU8(&qctx, &.{ sh.e, sh.n, @divExact(sh.k, 2) }, 0xF19_0000 +% seed_idx * 17);
                     defer w.deinit();
-                    var ms = try h.makeU64(qctx.dev, &.{ sh.e, sh.n, @divExact(sh.k, 256) }, 0xF19_5000 +% seed_idx * 23 +% @as(u64, @intFromEnum(dist)) * 0x5555);
+                    var ms = try h.makeU64(&qctx, &.{ sh.e, sh.n, @divExact(sh.k, 256) }, 0xF19_5000 +% seed_idx * 23 +% @as(u64, @intFromEnum(dist)) * 0x5555);
                     defer ms.deinit();
-                    var oa = try h.allocZeroOut(qctx.dev, &.{ sh.e, sh.n, sh.k }, .int8);
+                    var oa = try h.allocZeroOut(&qctx, &.{ sh.e, sh.n, sh.k }, .int8);
                     defer oa.deinit();
-                    var ob = try h.allocZeroOut(qctx.dev, &.{ sh.e, sh.n, sh.k }, .int8);
+                    var ob = try h.allocZeroOut(&qctx, &.{ sh.e, sh.n, sh.k }, .int8);
                     defer ob.deinit();
 
                     const Ctx = struct {
@@ -1122,21 +1122,21 @@ pub fn Rows(comptime Runner: type) type {
                 const owner = comptime cand1b.fus2Pr1bOwner("ATT-02", cs.owner_tag);
                 for (active_dists) |dist| {
                     seed_idx += 1;
-                    var qk = try h.makeBf16(qctx.dev, &.{ 1, cs.n_q, 9856 }, 0xA02_0000 +% seed_idx * 17, dist);
+                    var qk = try h.makeBf16(&qctx, &.{ 1, cs.n_q, 9856 }, 0xA02_0000 +% seed_idx * 17, dist);
                     defer qk.deinit();
-                    var q_norm = try h.makeBf16(qctx.dev, &.{128}, 0xA02_4000 +% seed_idx * 23, dist);
+                    var q_norm = try h.makeBf16(&qctx, &.{128}, 0xA02_4000 +% seed_idx * 23, dist);
                     defer q_norm.deinit();
                     var pos = if (cs.use_pos)
-                        try h.makeI32Positions(qctx.dev, cs.n_q, 1, 2048, 0xA02_6000 +% seed_idx * 29)
+                        try h.makeI32Positions(&qctx, cs.n_q, 1, 2048, 0xA02_6000 +% seed_idx * 29)
                     else
-                        try h.makeI32Slice(qctx.dev, &.{1}, &.{0});
+                        try h.makeI32Slice(&qctx, &.{1}, &.{0});
                     defer pos.deinit();
                     const pvals = [_]i32{ cs.n_q, 64, theta_bits, eps_bits, if (!cs.use_pos) 1 else 0, cs.offset };
-                    var params_t = try h.makeI32Slice(qctx.dev, &.{6}, &pvals);
+                    var params_t = try h.makeI32Slice(&qctx, &.{6}, &pvals);
                     defer params_t.deinit();
-                    var oa = try h.allocZeroOut(qctx.dev, &.{ 1, 4, cs.n_q, 128 }, .bfloat16);
+                    var oa = try h.allocZeroOut(&qctx, &.{ 1, 4, cs.n_q, 128 }, .bfloat16);
                     defer oa.deinit();
-                    var ob = try h.allocZeroOut(qctx.dev, &.{ 1, 4, cs.n_q, 128 }, .bfloat16);
+                    var ob = try h.allocZeroOut(&qctx, &.{ 1, 4, cs.n_q, 128 }, .bfloat16);
                     defer ob.deinit();
 
                     const Ctx = struct {
@@ -1184,7 +1184,7 @@ pub fn Rows(comptime Runner: type) type {
             var qctx = try qs.Context.init(allocator);
             defer qctx.deinit();
 
-            var eps_sc = try h.makeF32Scalar0D(qctx.dev, 1e-20);
+            var eps_sc = try h.makeF32Scalar0D(&qctx, 1e-20);
             defer eps_sc.deinit();
             var seed_idx: u64 = 0;
 
@@ -1198,19 +1198,19 @@ pub fn Rows(comptime Runner: type) type {
                 const owner = comptime cand1b.fus2Pr1bOwner("ATT-04", sh.owner_tag);
                 for (active_dists) |dist| {
                     seed_idx += 1;
-                    var pk = try h.makeBf16(qctx.dev, &.{ 1, 1, num_blk, 128 }, 0xA04_0000 +% seed_idx * 17, dist);
+                    var pk = try h.makeBf16(&qctx, &.{ 1, 1, num_blk, 128 }, 0xA04_0000 +% seed_idx * 17, dist);
                     defer pk.deinit();
                     if (sh.zero_row) |zr| {
                         // All-zero row forces `amax == 0` so `max(amax, eps) / 127.0f` is observable.
                         @memset(pk.tensor.hostSlice(u16).?[zr * 128 .. (zr + 1) * 128], 0);
                     }
-                    var qa = try h.allocZeroOut(qctx.dev, &.{ 1, 1, num_blk, 128 }, .int8);
+                    var qa = try h.allocZeroOut(&qctx, &.{ 1, 1, num_blk, 128 }, .int8);
                     defer qa.deinit();
-                    var qb = try h.allocZeroOut(qctx.dev, &.{ 1, 1, num_blk, 128 }, .int8);
+                    var qb = try h.allocZeroOut(&qctx, &.{ 1, 1, num_blk, 128 }, .int8);
                     defer qb.deinit();
-                    var sa = try h.allocZeroOut(qctx.dev, &.{num_blk}, .float32);
+                    var sa = try h.allocZeroOut(&qctx, &.{num_blk}, .float32);
                     defer sa.deinit();
-                    var sb = try h.allocZeroOut(qctx.dev, &.{num_blk}, .float32);
+                    var sb = try h.allocZeroOut(&qctx, &.{num_blk}, .float32);
                     defer sb.deinit();
 
                     const Ctx = struct {
@@ -1290,7 +1290,7 @@ pub fn Rows(comptime Runner: type) type {
                         const new_tl = @rem(cat_len, ratio);
                         new_tls[bi] = new_tl;
                         if (old_tl > 0) {
-                            tail_bufs[bi] = try h.makeBf16(qctx.dev, &.{ 1, old_tl, dim }, 0xA17_2000 +% seed_idx * 131 +% @as(u64, bi), dist);
+                            tail_bufs[bi] = try h.makeBf16(&qctx, &.{ 1, old_tl, dim }, 0xA17_2000 +% seed_idx * 131 +% @as(u64, bi), dist);
                             tail_tensors[bi] = tail_bufs[bi].?.tensor;
                         }
                         const mb = 4 + bi * 6;
@@ -1304,7 +1304,7 @@ pub fn Rows(comptime Runner: type) type {
                         chunk_blk_rows += n_new_rows;
                         max_cat_len = @max(max_cat_len, cat_len);
                     }
-                    var raw_k_all = try h.makeBf16(qctx.dev, &.{ 1, qb, dim }, 0xA17_9000 +% seed_idx * 17, dist);
+                    var raw_k_all = try h.makeBf16(&qctx, &.{ 1, qb, dim }, 0xA17_9000 +% seed_idx * 17, dist);
                     defer raw_k_all.deinit();
                     for (0..@intCast(n_lanes)) |bi| {
                         if (tail_bufs[bi] == null) tail_tensors[bi] = raw_k_all.tensor;
@@ -1314,17 +1314,17 @@ pub fn Rows(comptime Runner: type) type {
                     }
                     meta_vals[0] = chunk_blk_rows;
                     meta_vals[1] = n_lanes;
-                    var meta = try h.makeI32Slice(qctx.dev, &.{@intCast(meta_vals.len)}, &meta_vals);
+                    var meta = try h.makeI32Slice(&qctx, &.{@intCast(meta_vals.len)}, &meta_vals);
                     defer meta.deinit();
 
                     const out_fk_rows = @max(@as(i32, 1), chunk_blk_rows);
-                    var fka = try h.allocZeroOut(qctx.dev, &.{ 1, out_fk_rows, dim }, .bfloat16);
+                    var fka = try h.allocZeroOut(&qctx, &.{ 1, out_fk_rows, dim }, .bfloat16);
                     defer fka.deinit();
-                    var fkb = try h.allocZeroOut(qctx.dev, &.{ 1, out_fk_rows, dim }, .bfloat16);
+                    var fkb = try h.allocZeroOut(&qctx, &.{ 1, out_fk_rows, dim }, .bfloat16);
                     defer fkb.deinit();
-                    var nta = try h.allocZeroOut(qctx.dev, &.{ n_lanes, tail_cap, dim }, .bfloat16);
+                    var nta = try h.allocZeroOut(&qctx, &.{ n_lanes, tail_cap, dim }, .bfloat16);
                     defer nta.deinit();
-                    var ntb = try h.allocZeroOut(qctx.dev, &.{ n_lanes, tail_cap, dim }, .bfloat16);
+                    var ntb = try h.allocZeroOut(&qctx, &.{ n_lanes, tail_cap, dim }, .bfloat16);
                     defer ntb.deinit();
 
                     const Ctx = struct {
@@ -1419,25 +1419,25 @@ pub fn Rows(comptime Runner: type) type {
 
             const vocab: i32 = 248_320;
             const k_dim: i32 = 2048;
-            var wq = try h.makeInt8(qctx.dev, &.{ vocab, k_dim }, 0x404_1111);
+            var wq = try h.makeInt8(&qctx, &.{ vocab, k_dim }, 0x404_1111);
             defer wq.deinit();
 
             for (active_dists) |dist| {
-                var ws = try h.makePositiveScaleF32(qctx.dev, &.{ @divExact(k_dim, 256), vocab }, 0x404_2222 +% @as(u64, @intFromEnum(dist)), dist);
+                var ws = try h.makePositiveScaleF32(&qctx, &.{ @divExact(k_dim, 256), vocab }, 0x404_2222 +% @as(u64, @intFromEnum(dist)), dist);
                 defer ws.deinit();
 
                 // Q2-G64
-                var q2a = try h.allocZeroOut(qctx.dev, &.{ vocab, @divExact(k_dim, 4) }, .uint8);
+                var q2a = try h.allocZeroOut(&qctx, &.{ vocab, @divExact(k_dim, 4) }, .uint8);
                 defer q2a.deinit();
-                var q2b = try h.allocZeroOut(qctx.dev, &.{ vocab, @divExact(k_dim, 4) }, .uint8);
+                var q2b = try h.allocZeroOut(&qctx, &.{ vocab, @divExact(k_dim, 4) }, .uint8);
                 defer q2b.deinit();
-                var s2a = try h.allocZeroOut(qctx.dev, &.{ vocab, @divExact(k_dim, 64) }, .float16);
+                var s2a = try h.allocZeroOut(&qctx, &.{ vocab, @divExact(k_dim, 64) }, .float16);
                 defer s2a.deinit();
-                var s2b = try h.allocZeroOut(qctx.dev, &.{ vocab, @divExact(k_dim, 64) }, .float16);
+                var s2b = try h.allocZeroOut(&qctx, &.{ vocab, @divExact(k_dim, 64) }, .float16);
                 defer s2b.deinit();
-                var b2a = try h.allocZeroOut(qctx.dev, &.{ vocab, @divExact(k_dim, 64) }, .float16);
+                var b2a = try h.allocZeroOut(&qctx, &.{ vocab, @divExact(k_dim, 64) }, .float16);
                 defer b2a.deinit();
-                var b2b = try h.allocZeroOut(qctx.dev, &.{ vocab, @divExact(k_dim, 64) }, .float16);
+                var b2b = try h.allocZeroOut(&qctx, &.{ vocab, @divExact(k_dim, 64) }, .float16);
                 defer b2b.deinit();
 
                 const q2_owner = comptime pr2.fus2Pr2Owner("HEAD-04", "q2_g64");
@@ -1478,13 +1478,13 @@ pub fn Rows(comptime Runner: type) type {
                 }
 
                 // Q4-G64
-                var q4a = try h.allocZeroOut(qctx.dev, &.{ vocab, @divExact(k_dim, 2) }, .uint8);
+                var q4a = try h.allocZeroOut(&qctx, &.{ vocab, @divExact(k_dim, 2) }, .uint8);
                 defer q4a.deinit();
-                var q4b = try h.allocZeroOut(qctx.dev, &.{ vocab, @divExact(k_dim, 2) }, .uint8);
+                var q4b = try h.allocZeroOut(&qctx, &.{ vocab, @divExact(k_dim, 2) }, .uint8);
                 defer q4b.deinit();
-                var s4a = try h.allocZeroOut(qctx.dev, &.{ vocab, @divExact(k_dim, 64) }, .float16);
+                var s4a = try h.allocZeroOut(&qctx, &.{ vocab, @divExact(k_dim, 64) }, .float16);
                 defer s4a.deinit();
-                var s4b = try h.allocZeroOut(qctx.dev, &.{ vocab, @divExact(k_dim, 64) }, .float16);
+                var s4b = try h.allocZeroOut(&qctx, &.{ vocab, @divExact(k_dim, 64) }, .float16);
                 defer s4b.deinit();
 
                 const q4_owner = comptime pr2.fus2Pr2Owner("HEAD-04", "q4_g64");
@@ -1545,21 +1545,21 @@ pub fn Rows(comptime Runner: type) type {
                 const owner = comptime pr2.fus2Pr2Owner("KIT-02", sh.tag);
                 for (active_dists) |dist| {
                     seed_idx += 1;
-                    var k_init = try h.makeBf16(qctx.dev, &.{ 1, hkv, prefix_len, d_dim }, 0xC02_0000 +% seed_idx * 17, dist);
+                    var k_init = try h.makeBf16(&qctx, &.{ 1, hkv, prefix_len, d_dim }, 0xC02_0000 +% seed_idx * 17, dist);
                     defer k_init.deinit();
-                    var v_init = try h.makeBf16(qctx.dev, &.{ 1, hkv, prefix_len, d_dim }, 0xC02_2000 +% seed_idx * 19, dist);
+                    var v_init = try h.makeBf16(&qctx, &.{ 1, hkv, prefix_len, d_dim }, 0xC02_2000 +% seed_idx * 19, dist);
                     defer v_init.deinit();
-                    var k_new = try h.makeBf16(qctx.dev, &.{ 1, hkv, t_new, d_dim }, 0xC02_4000 +% seed_idx * 23, dist);
+                    var k_new = try h.makeBf16(&qctx, &.{ 1, hkv, t_new, d_dim }, 0xC02_4000 +% seed_idx * 23, dist);
                     defer k_new.deinit();
-                    var v_new = try h.makeBf16(qctx.dev, &.{ 1, hkv, t_new, d_dim }, 0xC02_6000 +% seed_idx * 29, dist);
+                    var v_new = try h.makeBf16(&qctx, &.{ 1, hkv, t_new, d_dim }, 0xC02_6000 +% seed_idx * 29, dist);
                     defer v_new.deinit();
-                    var ka = try h.allocZeroOut(qctx.dev, &.{ 1, hkv, cap, d_dim }, .bfloat16);
+                    var ka = try h.allocZeroOut(&qctx, &.{ 1, hkv, cap, d_dim }, .bfloat16);
                     defer ka.deinit();
-                    var kb = try h.allocZeroOut(qctx.dev, &.{ 1, hkv, cap, d_dim }, .bfloat16);
+                    var kb = try h.allocZeroOut(&qctx, &.{ 1, hkv, cap, d_dim }, .bfloat16);
                     defer kb.deinit();
-                    var va = try h.allocZeroOut(qctx.dev, &.{ 1, hkv, cap, d_dim }, .bfloat16);
+                    var va = try h.allocZeroOut(&qctx, &.{ 1, hkv, cap, d_dim }, .bfloat16);
                     defer va.deinit();
-                    var vb = try h.allocZeroOut(qctx.dev, &.{ 1, hkv, cap, d_dim }, .bfloat16);
+                    var vb = try h.allocZeroOut(&qctx, &.{ 1, hkv, cap, d_dim }, .bfloat16);
                     defer vb.deinit();
 
                     // Pre-populate prefix [0..prefix_len) outside timed append (matching kit KVCache.update prefix fill).
@@ -1663,16 +1663,16 @@ pub fn Rows(comptime Runner: type) type {
             const vocab: i32 = 248_320;
             const shards: i32 = 16;
             const k_cap: i32 = 64;
-            var lparams_b1 = try h.makeF32Slice(qctx.dev, &.{ 1, 4 }, &.{ 0.7, 50.0, 0.95, 0.0 });
+            var lparams_b1 = try h.makeF32Slice(&qctx, &.{ 1, 4 }, &.{ 0.7, 50.0, 0.95, 0.0 });
             defer lparams_b1.deinit();
-            var lparams_b2 = try h.makeF32Slice(qctx.dev, &.{ 2, 4 }, &.{
+            var lparams_b2 = try h.makeF32Slice(&qctx, &.{ 2, 4 }, &.{
                 0.7, 50.0, 0.95, 0.0,
                 1.4, 24.0, 0.85, 0.02,
             });
             defer lparams_b2.deinit();
-            var mask_off = try h.makeBoolZeros(qctx.dev, vocab);
+            var mask_off = try h.makeBoolZeros(&qctx, vocab);
             defer mask_off.deinit();
-            var mask_on = try h.makeBoolMask(qctx.dev, vocab, 0x505_AAAA);
+            var mask_on = try h.makeBoolMask(&qctx, vocab, 0x505_AAAA);
             defer mask_on.deinit();
 
             var seed_idx: u64 = 0;
@@ -1688,17 +1688,17 @@ pub fn Rows(comptime Runner: type) type {
                 for (active_dists) |dist| {
                     seed_idx += 1;
                     var logits = if (comptime v.dt == .bfloat16)
-                        try h.makeBf16(qctx.dev, &.{ rows, vocab }, 0x505_0000 +% seed_idx * 17, dist)
+                        try h.makeBf16(&qctx, &.{ rows, vocab }, 0x505_0000 +% seed_idx * 17, dist)
                     else
-                        try h.makeF32(qctx.dev, &.{ rows, vocab }, 0x505_0000 +% seed_idx * 17, dist);
+                        try h.makeF32(&qctx, &.{ rows, vocab }, 0x505_0000 +% seed_idx * 17, dist);
                     defer logits.deinit();
-                    var va = try h.allocZeroOut(qctx.dev, &.{ rows, shards, k_cap }, .float32);
+                    var va = try h.allocZeroOut(&qctx, &.{ rows, shards, k_cap }, .float32);
                     defer va.deinit();
-                    var vb = try h.allocZeroOut(qctx.dev, &.{ rows, shards, k_cap }, .float32);
+                    var vb = try h.allocZeroOut(&qctx, &.{ rows, shards, k_cap }, .float32);
                     defer vb.deinit();
-                    var ia = try h.allocZeroOut(qctx.dev, &.{ rows, shards, k_cap }, .int32);
+                    var ia = try h.allocZeroOut(&qctx, &.{ rows, shards, k_cap }, .int32);
                     defer ia.deinit();
-                    var ib = try h.allocZeroOut(qctx.dev, &.{ rows, shards, k_cap }, .int32);
+                    var ib = try h.allocZeroOut(&qctx, &.{ rows, shards, k_cap }, .int32);
                     defer ib.deinit();
 
                     const Ctx = struct {
@@ -1765,14 +1765,14 @@ pub fn Rows(comptime Runner: type) type {
             const vocab: i32 = 248_320;
             const shards: i32 = 16;
             const k_cap: i32 = 64;
-            var lparams_b1 = try h.makeF32Slice(qctx.dev, &.{ 1, 4 }, &.{ 0.7, 50.0, 0.95, 0.0 });
+            var lparams_b1 = try h.makeF32Slice(&qctx, &.{ 1, 4 }, &.{ 0.7, 50.0, 0.95, 0.0 });
             defer lparams_b1.deinit();
-            var lparams_b2 = try h.makeF32Slice(qctx.dev, &.{ 2, 4 }, &.{
+            var lparams_b2 = try h.makeF32Slice(&qctx, &.{ 2, 4 }, &.{
                 0.7, 50.0, 0.95, 0.0,
                 1.4, 24.0, 0.85, 0.02,
             });
             defer lparams_b2.deinit();
-            var mask_off = try h.makeBoolZeros(qctx.dev, vocab);
+            var mask_off = try h.makeBoolZeros(&qctx, vocab);
             defer mask_off.deinit();
 
             var seed_idx: u64 = 0;
@@ -1785,11 +1785,11 @@ pub fn Rows(comptime Runner: type) type {
                 const owner = comptime pr2.fus2Pr2Owner("SMP-06", v.tag);
                 const rows: i32 = v.batch * v.w;
                 const lp_t = if (v.batch == 1) lparams_b1.tensor else lparams_b2.tensor;
-                var dtoks = try h.makeI32UniqueRange(qctx.dev, rows, 0, vocab, 0x506_8000 +% @as(u64, @intCast(rows)) * 31 +% @as(u64, @intCast(v.batch)) * 97);
+                var dtoks = try h.makeI32UniqueRange(&qctx, rows, 0, vocab, 0x506_8000 +% @as(u64, @intCast(rows)) * 31 +% @as(u64, @intCast(v.batch)) * 97);
                 defer dtoks.deinit();
                 for (active_dists) |dist| {
                     seed_idx += 1;
-                    var logits = try h.makeBf16(qctx.dev, &.{ rows, vocab }, 0x506_0000 +% seed_idx * 17, dist);
+                    var logits = try h.makeBf16(&qctx, &.{ rows, vocab }, 0x506_0000 +% seed_idx * 17, dist);
                     defer logits.deinit();
                     if (v.has_draft != 0) {
                         // Boost each row's draft token into the top-K kept set (plus a second
@@ -1811,9 +1811,9 @@ pub fn Rows(comptime Runner: type) type {
                             row_slice[alt_idx] = qs.f32ToBf16(rmax + 0.25);
                         }
                     }
-                    var sh_vals = try h.allocZeroOut(qctx.dev, &.{ rows, shards, k_cap }, .float32);
+                    var sh_vals = try h.allocZeroOut(&qctx, &.{ rows, shards, k_cap }, .float32);
                     defer sh_vals.deinit();
-                    var sh_ids = try h.allocZeroOut(qctx.dev, &.{ rows, shards, k_cap }, .int32);
+                    var sh_ids = try h.allocZeroOut(&qctx, &.{ rows, shards, k_cap }, .int32);
                     defer sh_ids.deinit();
 
                     const ShardArgs = struct {
@@ -1842,17 +1842,17 @@ pub fn Rows(comptime Runner: type) type {
                         .w = v.w,
                     }, ShardArgs.enc);
 
-                    var ia = try h.allocZeroOut(qctx.dev, &.{ rows, k_cap }, .int32);
+                    var ia = try h.allocZeroOut(&qctx, &.{ rows, k_cap }, .int32);
                     defer ia.deinit();
-                    var ib = try h.allocZeroOut(qctx.dev, &.{ rows, k_cap }, .int32);
+                    var ib = try h.allocZeroOut(&qctx, &.{ rows, k_cap }, .int32);
                     defer ib.deinit();
-                    var pa = try h.allocZeroOut(qctx.dev, &.{ rows, k_cap }, .float32);
+                    var pa = try h.allocZeroOut(&qctx, &.{ rows, k_cap }, .float32);
                     defer pa.deinit();
-                    var pb = try h.allocZeroOut(qctx.dev, &.{ rows, k_cap }, .float32);
+                    var pb = try h.allocZeroOut(&qctx, &.{ rows, k_cap }, .float32);
                     defer pb.deinit();
-                    var aa = try h.allocZeroOut(qctx.dev, &.{rows}, .float32);
+                    var aa = try h.allocZeroOut(&qctx, &.{rows}, .float32);
                     defer aa.deinit();
-                    var ab = try h.allocZeroOut(qctx.dev, &.{rows}, .float32);
+                    var ab = try h.allocZeroOut(&qctx, &.{rows}, .float32);
                     defer ab.deinit();
 
                     const Ctx = struct {
@@ -1924,16 +1924,16 @@ pub fn Rows(comptime Runner: type) type {
 
             const vocab: i32 = 248_320;
             const shards: i32 = 16;
-            var lparams_b1 = try h.makeF32Slice(qctx.dev, &.{ 1, 4 }, &.{ 0.7, 0.0, 0.95, 0.05 });
+            var lparams_b1 = try h.makeF32Slice(&qctx, &.{ 1, 4 }, &.{ 0.7, 0.0, 0.95, 0.05 });
             defer lparams_b1.deinit();
-            var lparams_b2 = try h.makeF32Slice(qctx.dev, &.{ 2, 4 }, &.{
+            var lparams_b2 = try h.makeF32Slice(&qctx, &.{ 2, 4 }, &.{
                 0.7, 0.0, 0.95, 0.05,
                 1.4, 0.0, 0.85, 0.02,
             });
             defer lparams_b2.deinit();
-            var mask_off = try h.makeBoolZeros(qctx.dev, vocab);
+            var mask_off = try h.makeBoolZeros(&qctx, vocab);
             defer mask_off.deinit();
-            var mask_on = try h.makeBoolMask(qctx.dev, vocab, 0x507_AAAA);
+            var mask_on = try h.makeBoolMask(&qctx, vocab, 0x507_AAAA);
             defer mask_on.deinit();
 
             var seed_idx: u64 = 0;
@@ -1948,13 +1948,13 @@ pub fn Rows(comptime Runner: type) type {
                 for (active_dists) |dist| {
                     seed_idx += 1;
                     var logits = if (comptime v.dt == .bfloat16)
-                        try h.makeBf16(qctx.dev, &.{ rows, vocab }, 0x507_0000 +% seed_idx * 17, dist)
+                        try h.makeBf16(&qctx, &.{ rows, vocab }, 0x507_0000 +% seed_idx * 17, dist)
                     else
-                        try h.makeF32(qctx.dev, &.{ rows, vocab }, 0x507_0000 +% seed_idx * 17, dist);
+                        try h.makeF32(&qctx, &.{ rows, vocab }, 0x507_0000 +% seed_idx * 17, dist);
                     defer logits.deinit();
-                    var oa = try h.allocZeroOut(qctx.dev, &.{ rows, shards, 4 }, .float32);
+                    var oa = try h.allocZeroOut(&qctx, &.{ rows, shards, 4 }, .float32);
                     defer oa.deinit();
-                    var ob = try h.allocZeroOut(qctx.dev, &.{ rows, shards, 4 }, .float32);
+                    var ob = try h.allocZeroOut(&qctx, &.{ rows, shards, 4 }, .float32);
                     defer ob.deinit();
 
                     const Ctx = struct {
@@ -2023,11 +2023,11 @@ pub fn Rows(comptime Runner: type) type {
                 const owner = comptime cand1b.fus2Pr1bOwner("DRF-04", sh.owner_tag);
                 for (active_dists) |dist| {
                     seed_idx += 1;
-                    var gu = try h.makeBf16(qctx.dev, &.{ 1, b_len, 2 * inter }, 0xD04_0000 +% seed_idx * 17, dist);
+                    var gu = try h.makeBf16(&qctx, &.{ 1, b_len, 2 * inter }, 0xD04_0000 +% seed_idx * 17, dist);
                     defer gu.deinit();
-                    var oa = try h.allocZeroOut(qctx.dev, &.{ 1, b_len, inter }, .bfloat16);
+                    var oa = try h.allocZeroOut(&qctx, &.{ 1, b_len, inter }, .bfloat16);
                     defer oa.deinit();
-                    var ob = try h.allocZeroOut(qctx.dev, &.{ 1, b_len, inter }, .bfloat16);
+                    var ob = try h.allocZeroOut(&qctx, &.{ 1, b_len, inter }, .bfloat16);
                     defer ob.deinit();
 
                     const Ctx = struct {
@@ -2074,7 +2074,7 @@ pub fn Rows(comptime Runner: type) type {
             const hkv: i32 = 2;
             const d_dim: i32 = 128;
             const q_len: i32 = 8;
-            var fmeta = try h.makeF32Slice(qctx.dev, &.{2}, &.{ 1e-6, @log(@as(f32, 10_000_000.0)) });
+            var fmeta = try h.makeF32Slice(&qctx, &.{2}, &.{ 1e-6, @log(@as(f32, 10_000_000.0)) });
             defer fmeta.deinit();
 
             const Mode = struct { owner_tag: []const u8, tag: []const u8, batch: i32, is_batch: bool };
@@ -2085,28 +2085,28 @@ pub fn Rows(comptime Runner: type) type {
                 .{ .owner_tag = "batch_B4", .tag = "batch", .batch = 4, .is_batch = true },
             }) |m| {
                 const owner = comptime cand1b.fus2Pr1bOwner("DRF-05", m.owner_tag);
-                var pos_arr = try h.makeI32Positions(qctx.dev, m.batch, 1, 1024, 0xD05_6000 +% @as(u64, @intCast(m.batch)) * 29);
+                var pos_arr = try h.makeI32Positions(&qctx, m.batch, 1, 1024, 0xD05_6000 +% @as(u64, @intCast(m.batch)) * 29);
                 defer pos_arr.deinit();
                 for (active_dists) |dist| {
                     seed_idx += 1;
-                    var qkv = try h.makeBf16(qctx.dev, &.{ m.batch, q_len, (hq + 2 * hkv) * d_dim }, 0xD05_0000 +% seed_idx * 17, dist);
+                    var qkv = try h.makeBf16(&qctx, &.{ m.batch, q_len, (hq + 2 * hkv) * d_dim }, 0xD05_0000 +% seed_idx * 17, dist);
                     defer qkv.deinit();
-                    var qn = try h.makeBf16(qctx.dev, &.{d_dim}, 0xD05_2000 +% seed_idx * 19, dist);
+                    var qn = try h.makeBf16(&qctx, &.{d_dim}, 0xD05_2000 +% seed_idx * 19, dist);
                     defer qn.deinit();
-                    var kn = try h.makeBf16(qctx.dev, &.{d_dim}, 0xD05_4000 +% seed_idx * 23, dist);
+                    var kn = try h.makeBf16(&qctx, &.{d_dim}, 0xD05_4000 +% seed_idx * 23, dist);
                     defer kn.deinit();
 
-                    var qa = try h.allocZeroOut(qctx.dev, &.{ m.batch, hq, q_len, d_dim }, .bfloat16);
+                    var qa = try h.allocZeroOut(&qctx, &.{ m.batch, hq, q_len, d_dim }, .bfloat16);
                     defer qa.deinit();
-                    var qb = try h.allocZeroOut(qctx.dev, &.{ m.batch, hq, q_len, d_dim }, .bfloat16);
+                    var qb = try h.allocZeroOut(&qctx, &.{ m.batch, hq, q_len, d_dim }, .bfloat16);
                     defer qb.deinit();
-                    var ka = try h.allocZeroOut(qctx.dev, &.{ m.batch, hkv, q_len, d_dim }, .bfloat16);
+                    var ka = try h.allocZeroOut(&qctx, &.{ m.batch, hkv, q_len, d_dim }, .bfloat16);
                     defer ka.deinit();
-                    var kb = try h.allocZeroOut(qctx.dev, &.{ m.batch, hkv, q_len, d_dim }, .bfloat16);
+                    var kb = try h.allocZeroOut(&qctx, &.{ m.batch, hkv, q_len, d_dim }, .bfloat16);
                     defer kb.deinit();
-                    var va = try h.allocZeroOut(qctx.dev, &.{ m.batch, hkv, q_len, d_dim }, .bfloat16);
+                    var va = try h.allocZeroOut(&qctx, &.{ m.batch, hkv, q_len, d_dim }, .bfloat16);
                     defer va.deinit();
-                    var vb = try h.allocZeroOut(qctx.dev, &.{ m.batch, hkv, q_len, d_dim }, .bfloat16);
+                    var vb = try h.allocZeroOut(&qctx, &.{ m.batch, hkv, q_len, d_dim }, .bfloat16);
                     defer vb.deinit();
 
                     const Ctx = struct {
@@ -2179,9 +2179,9 @@ pub fn Rows(comptime Runner: type) type {
             const hkv: i32 = 2;
             const d_dim: i32 = 128;
             const ring_cap: i32 = 2048;
-            var fmeta = try h.makeF32Slice(qctx.dev, &.{2}, &.{ 1e-6, @log(@as(f32, 10_000_000.0)) });
+            var fmeta = try h.makeF32Slice(&qctx, &.{2}, &.{ 1e-6, @log(@as(f32, 10_000_000.0)) });
             defer fmeta.deinit();
-            var dep_in = try h.makeI32Scalar(qctx.dev, 5);
+            var dep_in = try h.makeI32Scalar(&qctx, 5);
             defer dep_in.deinit();
 
             var seed_idx: u64 = 0;
@@ -2195,24 +2195,24 @@ pub fn Rows(comptime Runner: type) type {
             }) |m| {
                 const owner = comptime cand1b.fus2Pr1bOwner("DRF-06", m.owner_tag);
                 var pos_arr = if (m.pos_is_array)
-                    try h.makeI32Positions(qctx.dev, m.b_len, 1, 1024, 0xD06_3000 +% @as(u64, @intCast(m.b_len)) * 29)
+                    try h.makeI32Positions(&qctx, m.b_len, 1, 1024, 0xD06_3000 +% @as(u64, @intCast(m.b_len)) * 29)
                 else
-                    try h.makeI32Slice(qctx.dev, &.{2}, &.{ 128, m.b_len });
+                    try h.makeI32Slice(&qctx, &.{2}, &.{ 128, m.b_len });
                 defer pos_arr.deinit();
 
                 for (active_dists) |dist| {
                     seed_idx += 1;
-                    var kv = try h.makeBf16(qctx.dev, &.{ 1, m.b_len, 2 * hkv * d_dim }, 0xD06_0000 +% seed_idx * 17, dist);
+                    var kv = try h.makeBf16(&qctx, &.{ 1, m.b_len, 2 * hkv * d_dim }, 0xD06_0000 +% seed_idx * 17, dist);
                     defer kv.deinit();
-                    var kn = try h.makeBf16(qctx.dev, &.{d_dim}, 0xD06_2000 +% seed_idx * 19, dist);
+                    var kn = try h.makeBf16(&qctx, &.{d_dim}, 0xD06_2000 +% seed_idx * 19, dist);
                     defer kn.deinit();
-                    var ka = try h.allocZeroOut(qctx.dev, &.{ 1, hkv, m.b_len, d_dim }, .bfloat16);
+                    var ka = try h.allocZeroOut(&qctx, &.{ 1, hkv, m.b_len, d_dim }, .bfloat16);
                     defer ka.deinit();
-                    var kb = try h.allocZeroOut(qctx.dev, &.{ 1, hkv, m.b_len, d_dim }, .bfloat16);
+                    var kb = try h.allocZeroOut(&qctx, &.{ 1, hkv, m.b_len, d_dim }, .bfloat16);
                     defer kb.deinit();
-                    var va = try h.allocZeroOut(qctx.dev, &.{ 1, hkv, m.b_len, d_dim }, .bfloat16);
+                    var va = try h.allocZeroOut(&qctx, &.{ 1, hkv, m.b_len, d_dim }, .bfloat16);
                     defer va.deinit();
-                    var vb = try h.allocZeroOut(qctx.dev, &.{ 1, hkv, m.b_len, d_dim }, .bfloat16);
+                    var vb = try h.allocZeroOut(&qctx, &.{ 1, hkv, m.b_len, d_dim }, .bfloat16);
                     defer vb.deinit();
 
                     const Ctx = struct {
@@ -2263,19 +2263,19 @@ pub fn Rows(comptime Runner: type) type {
                 const b_len = sh.b_len;
                 const u_owner = comptime cand1b.fus2Pr1bOwner("DRF-06", sh.u_tag);
                 const r_owner = comptime cand1b.fus2Pr1bOwner("DRF-06", sh.r_tag);
-                var pos_u = try h.makeI32Positions(qctx.dev, b_len, 1, 1024, 0xD06_4000 +% @as(u64, @intCast(b_len)) * 31);
+                var pos_u = try h.makeI32Positions(&qctx, b_len, 1, 1024, 0xD06_4000 +% @as(u64, @intCast(b_len)) * 31);
                 defer pos_u.deinit();
-                var meta = try h.makeI32Slice(qctx.dev, &.{3}, &.{ ring_cap - 4, b_len, ring_cap }); // wraps across cap=2048 when b_len=8
+                var meta = try h.makeI32Slice(&qctx, &.{3}, &.{ ring_cap - 4, b_len, ring_cap }); // wraps across cap=2048 when b_len=8
                 defer meta.deinit();
                 for (active_dists) |dist| {
                     seed_idx += 1;
-                    var kv = try h.makeBf16(qctx.dev, &.{ 1, b_len, 2 * hkv * d_dim }, 0xD06_5000 +% seed_idx * 17, dist);
+                    var kv = try h.makeBf16(&qctx, &.{ 1, b_len, 2 * hkv * d_dim }, 0xD06_5000 +% seed_idx * 17, dist);
                     defer kv.deinit();
-                    var kn = try h.makeBf16(qctx.dev, &.{d_dim}, 0xD06_6000 +% seed_idx * 19, dist);
+                    var kn = try h.makeBf16(&qctx, &.{d_dim}, 0xD06_6000 +% seed_idx * 19, dist);
                     defer kn.deinit();
-                    var oa = try h.allocZeroOut(qctx.dev, &.{ 2, hkv, b_len, d_dim }, .bfloat16);
+                    var oa = try h.allocZeroOut(&qctx, &.{ 2, hkv, b_len, d_dim }, .bfloat16);
                     defer oa.deinit();
-                    var ob = try h.allocZeroOut(qctx.dev, &.{ 2, hkv, b_len, d_dim }, .bfloat16);
+                    var ob = try h.allocZeroOut(&qctx, &.{ 2, hkv, b_len, d_dim }, .bfloat16);
                     defer ob.deinit();
 
                     const UCtx = struct {
@@ -2312,15 +2312,15 @@ pub fn Rows(comptime Runner: type) type {
                     }
 
                     // ring_write_inplace
-                    var kv_in = try h.makeBf16(qctx.dev, &.{ 2, hkv, b_len, d_dim }, 0xD06_7000 +% seed_idx * 23, dist);
+                    var kv_in = try h.makeBf16(&qctx, &.{ 2, hkv, b_len, d_dim }, 0xD06_7000 +% seed_idx * 23, dist);
                     defer kv_in.deinit();
-                    var ring_a = try h.makeBf16(qctx.dev, &.{ 2, hkv, ring_cap, d_dim }, 0xD06_8000 +% seed_idx * 29, dist);
+                    var ring_a = try h.makeBf16(&qctx, &.{ 2, hkv, ring_cap, d_dim }, 0xD06_8000 +% seed_idx * 29, dist);
                     defer ring_a.deinit();
-                    var ring_b = try h.makeBf16(qctx.dev, &.{ 2, hkv, ring_cap, d_dim }, 0xD06_8000 +% seed_idx * 29, dist);
+                    var ring_b = try h.makeBf16(&qctx, &.{ 2, hkv, ring_cap, d_dim }, 0xD06_8000 +% seed_idx * 29, dist);
                     defer ring_b.deinit();
-                    var dep_a = try h.allocZeroOut(qctx.dev, &.{1}, .int32);
+                    var dep_a = try h.allocZeroOut(&qctx, &.{1}, .int32);
                     defer dep_a.deinit();
-                    var dep_b = try h.allocZeroOut(qctx.dev, &.{1}, .int32);
+                    var dep_b = try h.allocZeroOut(&qctx, &.{1}, .int32);
                     defer dep_b.deinit();
 
                     const RCtx = struct {
@@ -2375,16 +2375,16 @@ pub fn Rows(comptime Runner: type) type {
             const m_acc: i32 = 8;
             var seed_idx: u64 = 0;
 
-            var dep = try h.makeI32Scalar(qctx.dev, 7);
+            var dep = try h.makeI32Scalar(&qctx, 7);
             defer dep.deinit();
             const dst_meta_vals = [_]i32{ 0, 10, 0, 11, 1, 200, 1, 201, 2, 2047, 2, 0, 3, 512, 3, 513 };
-            var dst_meta = try h.makeI32Slice(qctx.dev, &.{16}, &dst_meta_vals);
+            var dst_meta = try h.makeI32Slice(&qctx, &.{16}, &dst_meta_vals);
             defer dst_meta.deinit();
             // `src_head=200 + len=128 = 328 >= src_cap=256` and `src_head=1980 + len=128 = 2108 >= ring_cap=2048`
             // both exercise the ring wrap-around branch in `drf07_hooks.qkh.hpp`.
-            var imp_meta = try h.makeI32Slice(qctx.dev, &.{8}, &.{ 1, 200, 128, 256, ring_cap, 0, 0, 0 });
+            var imp_meta = try h.makeI32Slice(&qctx, &.{8}, &.{ 1, 200, 128, 256, ring_cap, 0, 0, 0 });
             defer imp_meta.deinit();
-            var exp_meta = try h.makeI32Slice(qctx.dev, &.{8}, &.{ 1, 1980, 128, ring_cap, 0, 0, 0, 0 });
+            var exp_meta = try h.makeI32Slice(&qctx, &.{8}, &.{ 1, 1980, 128, ring_cap, 0, 0, 0, 0 });
             defer exp_meta.deinit();
 
             const wb_owner = comptime cand1b.fus2Pr1bOwner("DRF-07", "ring_write_M8");
@@ -2394,15 +2394,15 @@ pub fn Rows(comptime Runner: type) type {
             for (active_dists) |dist| {
                 seed_idx += 1;
                 // 1. ring_write_batch
-                var pa = try h.makeBf16(qctx.dev, &.{ n_slots, 2, hkv, ring_cap, d_dim }, 0xD07_0000 +% seed_idx * 17, dist);
+                var pa = try h.makeBf16(&qctx, &.{ n_slots, 2, hkv, ring_cap, d_dim }, 0xD07_0000 +% seed_idx * 17, dist);
                 defer pa.deinit();
-                var pb = try h.makeBf16(qctx.dev, &.{ n_slots, 2, hkv, ring_cap, d_dim }, 0xD07_0000 +% seed_idx * 17, dist);
+                var pb = try h.makeBf16(&qctx, &.{ n_slots, 2, hkv, ring_cap, d_dim }, 0xD07_0000 +% seed_idx * 17, dist);
                 defer pb.deinit();
-                var kv_all = try h.makeBf16(qctx.dev, &.{ 2, hkv, m_acc, d_dim }, 0xD07_2000 +% seed_idx * 19, dist);
+                var kv_all = try h.makeBf16(&qctx, &.{ 2, hkv, m_acc, d_dim }, 0xD07_2000 +% seed_idx * 19, dist);
                 defer kv_all.deinit();
-                var sa = try h.allocZeroOut(qctx.dev, &.{1}, .int32);
+                var sa = try h.allocZeroOut(&qctx, &.{1}, .int32);
                 defer sa.deinit();
-                var sb = try h.allocZeroOut(qctx.dev, &.{1}, .int32);
+                var sb = try h.allocZeroOut(&qctx, &.{1}, .int32);
                 defer sb.deinit();
 
                 const WBCtx = struct {
@@ -2441,7 +2441,7 @@ pub fn Rows(comptime Runner: type) type {
                 }
 
                 // 2. pool_import_row
-                var src_kv = try h.makeBf16(qctx.dev, &.{ 2, hkv, 256, d_dim }, 0xD07_4000 +% seed_idx * 23, dist);
+                var src_kv = try h.makeBf16(&qctx, &.{ 2, hkv, 256, d_dim }, 0xD07_4000 +% seed_idx * 23, dist);
                 defer src_kv.deinit();
                 const ImpCtx = struct {
                     alloc: std.mem.Allocator,
@@ -2478,9 +2478,9 @@ pub fn Rows(comptime Runner: type) type {
                 }
 
                 // 3. pool_export_row
-                var oa = try h.allocZeroOut(qctx.dev, &.{ 2, hkv, ring_cap, d_dim }, .bfloat16);
+                var oa = try h.allocZeroOut(&qctx, &.{ 2, hkv, ring_cap, d_dim }, .bfloat16);
                 defer oa.deinit();
-                var ob = try h.allocZeroOut(qctx.dev, &.{ 2, hkv, ring_cap, d_dim }, .bfloat16);
+                var ob = try h.allocZeroOut(&qctx, &.{ 2, hkv, ring_cap, d_dim }, .bfloat16);
                 defer ob.deinit();
                 const ExpCtx = struct {
                     alloc: std.mem.Allocator,
@@ -2532,19 +2532,19 @@ pub fn Rows(comptime Runner: type) type {
 
                 // 1. rmsNormResidual ([8, 2048] bf16)
                 {
-                    var x = try h.makeBf16(qctx.dev, &.{ 8, 2048 }, 0x901_0000 +% seed_idx * 17, dist);
+                    var x = try h.makeBf16(&qctx, &.{ 8, 2048 }, 0x901_0000 +% seed_idx * 17, dist);
                     defer x.deinit();
-                    var r = try h.makeBf16(qctx.dev, &.{ 8, 2048 }, 0x901_1000 +% seed_idx * 19, dist);
+                    var r = try h.makeBf16(&qctx, &.{ 8, 2048 }, 0x901_1000 +% seed_idx * 19, dist);
                     defer r.deinit();
-                    var w = try h.makeBf16(qctx.dev, &.{2048}, 0x901_2000 +% seed_idx * 23, dist);
+                    var w = try h.makeBf16(&qctx, &.{2048}, 0x901_2000 +% seed_idx * 23, dist);
                     defer w.deinit();
-                    var ax = try h.allocZeroOut(qctx.dev, &.{ 8, 2048 }, .bfloat16);
+                    var ax = try h.allocZeroOut(&qctx, &.{ 8, 2048 }, .bfloat16);
                     defer ax.deinit();
-                    var bx = try h.allocZeroOut(qctx.dev, &.{ 8, 2048 }, .bfloat16);
+                    var bx = try h.allocZeroOut(&qctx, &.{ 8, 2048 }, .bfloat16);
                     defer bx.deinit();
-                    var an = try h.allocZeroOut(qctx.dev, &.{ 8, 2048 }, .bfloat16);
+                    var an = try h.allocZeroOut(&qctx, &.{ 8, 2048 }, .bfloat16);
                     defer an.deinit();
-                    var bn = try h.allocZeroOut(qctx.dev, &.{ 8, 2048 }, .bfloat16);
+                    var bn = try h.allocZeroOut(&qctx, &.{ 8, 2048 }, .bfloat16);
                     defer bn.deinit();
 
                     const Ctx = struct {
@@ -2574,11 +2574,11 @@ pub fn Rows(comptime Runner: type) type {
 
                 // 2. fusedGateUp (SwiGLU + GeGLU, [1, 8, 12288] -> [1, 8, 6144])
                 for ([_]bool{ false, true }) |is_geglu| {
-                    var gu = try h.makeBf16(qctx.dev, &.{ 1, 8, 12288 }, 0x901_3000 +% seed_idx * 17, dist);
+                    var gu = try h.makeBf16(&qctx, &.{ 1, 8, 12288 }, 0x901_3000 +% seed_idx * 17, dist);
                     defer gu.deinit();
-                    var oa = try h.allocZeroOut(qctx.dev, &.{ 1, 8, 6144 }, .bfloat16);
+                    var oa = try h.allocZeroOut(&qctx, &.{ 1, 8, 6144 }, .bfloat16);
                     defer oa.deinit();
-                    var ob = try h.allocZeroOut(qctx.dev, &.{ 1, 8, 6144 }, .bfloat16);
+                    var ob = try h.allocZeroOut(&qctx, &.{ 1, 8, 6144 }, .bfloat16);
                     defer ob.deinit();
 
                     const Ctx = struct {
@@ -2614,27 +2614,27 @@ pub fn Rows(comptime Runner: type) type {
                     const d: i32 = 256;
                     const m: i32 = 8;
                     const rcfg: qs.ext.llm.RopeConfig = .{ .hq = hq, .hkv = hkv, .head_dim = d, .rope_dims = 64, .rope_theta = 10_000_000.0, .eps = 1e-6 };
-                    var qkv = try h.makeBf16(qctx.dev, &.{ m, (hq + 2 * hkv) * d }, 0x901_4000 +% seed_idx * 17, dist);
+                    var qkv = try h.makeBf16(&qctx, &.{ m, (hq + 2 * hkv) * d }, 0x901_4000 +% seed_idx * 17, dist);
                     defer qkv.deinit();
-                    var qn = try h.makeBf16(qctx.dev, &.{d}, 0x901_4100 +% seed_idx * 19, dist);
+                    var qn = try h.makeBf16(&qctx, &.{d}, 0x901_4100 +% seed_idx * 19, dist);
                     defer qn.deinit();
-                    var kn = try h.makeBf16(qctx.dev, &.{d}, 0x901_4200 +% seed_idx * 23, dist);
+                    var kn = try h.makeBf16(&qctx, &.{d}, 0x901_4200 +% seed_idx * 23, dist);
                     defer kn.deinit();
-                    var pos = try h.makeI32Positions(qctx.dev, m, 1, 512, 0x901_4300 +% seed_idx * 27);
+                    var pos = try h.makeI32Positions(&qctx, m, 1, 512, 0x901_4300 +% seed_idx * 27);
                     defer pos.deinit();
-                    var slot = try h.makeI32UniqueRange(qctx.dev, m, 0, 64, 0x901_4400 +% seed_idx * 29);
+                    var slot = try h.makeI32UniqueRange(&qctx, m, 0, 64, 0x901_4400 +% seed_idx * 29);
                     defer slot.deinit();
-                    var qa = try h.allocZeroOut(qctx.dev, &.{ m, hq, d }, .bfloat16);
+                    var qa = try h.allocZeroOut(&qctx, &.{ m, hq, d }, .bfloat16);
                     defer qa.deinit();
-                    var qb = try h.allocZeroOut(qctx.dev, &.{ m, hq, d }, .bfloat16);
+                    var qb = try h.allocZeroOut(&qctx, &.{ m, hq, d }, .bfloat16);
                     defer qb.deinit();
-                    var ka = try h.allocZeroOut(qctx.dev, &.{ 4, 16, hkv, d }, .bfloat16);
+                    var ka = try h.allocZeroOut(&qctx, &.{ 4, 16, hkv, d }, .bfloat16);
                     defer ka.deinit();
-                    var kb = try h.allocZeroOut(qctx.dev, &.{ 4, 16, hkv, d }, .bfloat16);
+                    var kb = try h.allocZeroOut(&qctx, &.{ 4, 16, hkv, d }, .bfloat16);
                     defer kb.deinit();
-                    var va = try h.allocZeroOut(qctx.dev, &.{ 4, 16, hkv, d }, .bfloat16);
+                    var va = try h.allocZeroOut(&qctx, &.{ 4, 16, hkv, d }, .bfloat16);
                     defer va.deinit();
-                    var vb = try h.allocZeroOut(qctx.dev, &.{ 4, 16, hkv, d }, .bfloat16);
+                    var vb = try h.allocZeroOut(&qctx, &.{ 4, 16, hkv, d }, .bfloat16);
                     defer vb.deinit();
 
                     const Ctx = struct {
@@ -2673,19 +2673,19 @@ pub fn Rows(comptime Runner: type) type {
                 {
                     const d: i32 = 256;
                     const pcfg: qs.ext.llm.PagedAttnConfig = .{ .page_size = 16, .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(d))), .is_causal = true };
-                    var qt = try h.makeBf16(qctx.dev, &.{ 1, 1, 16, d }, 0x901_5000 +% seed_idx * 17, dist);
+                    var qt = try h.makeBf16(&qctx, &.{ 1, 1, 16, d }, 0x901_5000 +% seed_idx * 17, dist);
                     defer qt.deinit();
-                    var kp = try h.makeBf16(qctx.dev, &.{ 4, 16, 2, d }, 0x901_5100 +% seed_idx * 19, dist);
+                    var kp = try h.makeBf16(&qctx, &.{ 4, 16, 2, d }, 0x901_5100 +% seed_idx * 19, dist);
                     defer kp.deinit();
-                    var vp = try h.makeBf16(qctx.dev, &.{ 4, 16, 2, d }, 0x901_5200 +% seed_idx * 23, dist);
+                    var vp = try h.makeBf16(&qctx, &.{ 4, 16, 2, d }, 0x901_5200 +% seed_idx * 23, dist);
                     defer vp.deinit();
-                    var bt = try h.makeI32Slice(qctx.dev, &.{ 1, 4 }, &.{ 2, 0, 3, 1 });
+                    var bt = try h.makeI32Slice(&qctx, &.{ 1, 4 }, &.{ 2, 0, 3, 1 });
                     defer bt.deinit();
-                    var sl = try h.makeI32Slice(qctx.dev, &.{1}, &.{64});
+                    var sl = try h.makeI32Slice(&qctx, &.{1}, &.{64});
                     defer sl.deinit();
-                    var oa = try h.allocZeroOut(qctx.dev, &.{ 1, 1, 16, d }, .bfloat16);
+                    var oa = try h.allocZeroOut(&qctx, &.{ 1, 1, 16, d }, .bfloat16);
                     defer oa.deinit();
-                    var ob = try h.allocZeroOut(qctx.dev, &.{ 1, 1, 16, d }, .bfloat16);
+                    var ob = try h.allocZeroOut(&qctx, &.{ 1, 1, 16, d }, .bfloat16);
                     defer ob.deinit();
 
                     const Ctx = struct {
@@ -2717,15 +2717,15 @@ pub fn Rows(comptime Runner: type) type {
                 // 5. moeRouteTopK ([8, 256] bf16 -> ids [8, 8] i32 + weights [8, 8] f32)
                 {
                     const mcfg: qs.ext.llm.MoeRouteConfig = .{ .top_k = 8, .use_sigmoid = false, .renorm = true, .route_scale = 1.0 };
-                    var logits = try h.makeBf16(qctx.dev, &.{ 8, 256 }, 0x901_6000 +% seed_idx * 17, dist);
+                    var logits = try h.makeBf16(&qctx, &.{ 8, 256 }, 0x901_6000 +% seed_idx * 17, dist);
                     defer logits.deinit();
-                    var ia = try h.allocZeroOut(qctx.dev, &.{ 8, 8 }, .int32);
+                    var ia = try h.allocZeroOut(&qctx, &.{ 8, 8 }, .int32);
                     defer ia.deinit();
-                    var ib = try h.allocZeroOut(qctx.dev, &.{ 8, 8 }, .int32);
+                    var ib = try h.allocZeroOut(&qctx, &.{ 8, 8 }, .int32);
                     defer ib.deinit();
-                    var wa = try h.allocZeroOut(qctx.dev, &.{ 8, 8 }, .float32);
+                    var wa = try h.allocZeroOut(&qctx, &.{ 8, 8 }, .float32);
                     defer wa.deinit();
-                    var wb = try h.allocZeroOut(qctx.dev, &.{ 8, 8 }, .float32);
+                    var wb = try h.allocZeroOut(&qctx, &.{ 8, 8 }, .float32);
                     defer wb.deinit();
 
                     const Ctx = struct {
@@ -2754,15 +2754,15 @@ pub fn Rows(comptime Runner: type) type {
 
                 // 6. greedyArgmax ([8, 248320] bf16)
                 {
-                    var logits = try h.makeBf16(qctx.dev, &.{ 8, 248_320 }, 0x901_7000 +% seed_idx * 17, dist);
+                    var logits = try h.makeBf16(&qctx, &.{ 8, 248_320 }, 0x901_7000 +% seed_idx * 17, dist);
                     defer logits.deinit();
-                    var ia = try h.allocZeroOut(qctx.dev, &.{8}, .int32);
+                    var ia = try h.allocZeroOut(&qctx, &.{8}, .int32);
                     defer ia.deinit();
-                    var ib = try h.allocZeroOut(qctx.dev, &.{8}, .int32);
+                    var ib = try h.allocZeroOut(&qctx, &.{8}, .int32);
                     defer ib.deinit();
-                    var va = try h.allocZeroOut(qctx.dev, &.{8}, .float32);
+                    var va = try h.allocZeroOut(&qctx, &.{8}, .float32);
                     defer va.deinit();
-                    var vb = try h.allocZeroOut(qctx.dev, &.{8}, .float32);
+                    var vb = try h.allocZeroOut(&qctx, &.{8}, .float32);
                     defer vb.deinit();
 
                     const Ctx = struct {
@@ -2790,25 +2790,25 @@ pub fn Rows(comptime Runner: type) type {
 
                 // 7. gdnStep (H=32, D=128)
                 {
-                    var qt = try h.makeBf16(qctx.dev, &.{ 1, 32, 128 }, 0x901_8000 +% seed_idx * 17, dist);
+                    var qt = try h.makeBf16(&qctx, &.{ 1, 32, 128 }, 0x901_8000 +% seed_idx * 17, dist);
                     defer qt.deinit();
-                    var kt = try h.makeBf16(qctx.dev, &.{ 1, 32, 128 }, 0x901_8100 +% seed_idx * 19, dist);
+                    var kt = try h.makeBf16(&qctx, &.{ 1, 32, 128 }, 0x901_8100 +% seed_idx * 19, dist);
                     defer kt.deinit();
-                    var vt = try h.makeBf16(qctx.dev, &.{ 1, 32, 128 }, 0x901_8200 +% seed_idx * 23, dist);
+                    var vt = try h.makeBf16(&qctx, &.{ 1, 32, 128 }, 0x901_8200 +% seed_idx * 23, dist);
                     defer vt.deinit();
-                    var dec = try h.makeF32Range(qctx.dev, &.{ 1, 32 }, 0.5, 0.99, 0x901_8300 +% seed_idx * 25);
+                    var dec = try h.makeF32Range(&qctx, &.{ 1, 32 }, 0.5, 0.99, 0x901_8300 +% seed_idx * 25);
                     defer dec.deinit();
-                    var bet = try h.makeF32Range(qctx.dev, &.{ 1, 32 }, 0.05, 0.5, 0x901_8400 +% seed_idx * 27);
+                    var bet = try h.makeF32Range(&qctx, &.{ 1, 32 }, 0.05, 0.5, 0x901_8400 +% seed_idx * 27);
                     defer bet.deinit();
-                    var s_init = try h.makeF32(qctx.dev, &.{ 1, 32, 128, 128 }, 0x901_8500 +% seed_idx * 29, dist);
+                    var s_init = try h.makeF32(&qctx, &.{ 1, 32, 128, 128 }, 0x901_8500 +% seed_idx * 29, dist);
                     defer s_init.deinit();
-                    var sa = try h.allocZeroOut(qctx.dev, &.{ 1, 32, 128, 128 }, .float32);
+                    var sa = try h.allocZeroOut(&qctx, &.{ 1, 32, 128, 128 }, .float32);
                     defer sa.deinit();
-                    var sb = try h.allocZeroOut(qctx.dev, &.{ 1, 32, 128, 128 }, .float32);
+                    var sb = try h.allocZeroOut(&qctx, &.{ 1, 32, 128, 128 }, .float32);
                     defer sb.deinit();
-                    var oa = try h.allocZeroOut(qctx.dev, &.{ 1, 32, 128 }, .bfloat16);
+                    var oa = try h.allocZeroOut(&qctx, &.{ 1, 32, 128 }, .bfloat16);
                     defer oa.deinit();
-                    var ob = try h.allocZeroOut(qctx.dev, &.{ 1, 32, 128 }, .bfloat16);
+                    var ob = try h.allocZeroOut(&qctx, &.{ 1, 32, 128 }, .bfloat16);
                     defer ob.deinit();
 
                     const Ctx = struct {
@@ -2847,13 +2847,13 @@ pub fn Rows(comptime Runner: type) type {
 
                 // 8. dispatchCombine (M=8, K=8, H=2048)
                 {
-                    var x = try h.makeBf16(qctx.dev, &.{ 8, 8, 2048 }, 0x901_9000 +% seed_idx * 17, dist);
+                    var x = try h.makeBf16(&qctx, &.{ 8, 8, 2048 }, 0x901_9000 +% seed_idx * 17, dist);
                     defer x.deinit();
-                    var w = try h.makePositiveScaleF32(qctx.dev, &.{ 8, 8 }, 0x901_9100 +% seed_idx * 19, dist);
+                    var w = try h.makePositiveScaleF32(&qctx, &.{ 8, 8 }, 0x901_9100 +% seed_idx * 19, dist);
                     defer w.deinit();
-                    var oa = try h.allocZeroOut(qctx.dev, &.{ 8, 2048 }, .bfloat16);
+                    var oa = try h.allocZeroOut(&qctx, &.{ 8, 2048 }, .bfloat16);
                     defer oa.deinit();
-                    var ob = try h.allocZeroOut(qctx.dev, &.{ 8, 2048 }, .bfloat16);
+                    var ob = try h.allocZeroOut(&qctx, &.{ 8, 2048 }, .bfloat16);
                     defer ob.deinit();
 
                     const Ctx = struct {
@@ -2896,13 +2896,13 @@ pub fn Rows(comptime Runner: type) type {
                 // 1. embedTake (M=8, V=248320, H=2048)
                 {
                     const vocab: i32 = 248_320;
-                    var tab = try h.makeBf16(qctx.dev, &.{ vocab, 2048 }, 0x902_1000 +% seed_idx * 17, dist);
+                    var tab = try h.makeBf16(&qctx, &.{ vocab, 2048 }, 0x902_1000 +% seed_idx * 17, dist);
                     defer tab.deinit();
-                    var ids = try h.makeI32Mod(qctx.dev, &.{8}, @intCast(vocab), 0x902_1100 +% seed_idx * 19);
+                    var ids = try h.makeI32Mod(&qctx, &.{8}, @intCast(vocab), 0x902_1100 +% seed_idx * 19);
                     defer ids.deinit();
-                    var oa = try h.allocZeroOut(qctx.dev, &.{ 8, 2048 }, .bfloat16);
+                    var oa = try h.allocZeroOut(&qctx, &.{ 8, 2048 }, .bfloat16);
                     defer oa.deinit();
-                    var ob = try h.allocZeroOut(qctx.dev, &.{ 8, 2048 }, .bfloat16);
+                    var ob = try h.allocZeroOut(&qctx, &.{ 8, 2048 }, .bfloat16);
                     defer ob.deinit();
 
                     const Ctx = struct {
@@ -2929,13 +2929,13 @@ pub fn Rows(comptime Runner: type) type {
 
                 // 2. rmsNorm (M=8, H=2048)
                 {
-                    var x = try h.makeBf16(qctx.dev, &.{ 8, 2048 }, 0x902_2000 +% seed_idx * 17, dist);
+                    var x = try h.makeBf16(&qctx, &.{ 8, 2048 }, 0x902_2000 +% seed_idx * 17, dist);
                     defer x.deinit();
-                    var w = try h.makeBf16(qctx.dev, &.{2048}, 0x902_2100 +% seed_idx * 19, dist);
+                    var w = try h.makeBf16(&qctx, &.{2048}, 0x902_2100 +% seed_idx * 19, dist);
                     defer w.deinit();
-                    var oa = try h.allocZeroOut(qctx.dev, &.{ 8, 2048 }, .bfloat16);
+                    var oa = try h.allocZeroOut(&qctx, &.{ 8, 2048 }, .bfloat16);
                     defer oa.deinit();
-                    var ob = try h.allocZeroOut(qctx.dev, &.{ 8, 2048 }, .bfloat16);
+                    var ob = try h.allocZeroOut(&qctx, &.{ 8, 2048 }, .bfloat16);
                     defer ob.deinit();
 
                     const Ctx = struct {
@@ -2969,17 +2969,17 @@ pub fn Rows(comptime Runner: type) type {
                     .{ .tag = "q2_g64_lm", .is_q2 = true, .m = 1, .n = 248_320, .k = 2048 },
                 }) |cs| {
                     const words_per_row = if (cs.is_q2) @divExact(cs.k, 16) else @divExact(cs.k, 8);
-                    var w = try h.makeU32(qctx.dev, &.{ cs.n, words_per_row }, 0x902_3000 +% seed_idx * 17 +% @as(u64, @intCast(cs.n)));
+                    var w = try h.makeU32(&qctx, &.{ cs.n, words_per_row }, 0x902_3000 +% seed_idx * 17 +% @as(u64, @intCast(cs.n)));
                     defer w.deinit();
-                    var sc = try h.makeBf16(qctx.dev, &.{ cs.n, @divExact(cs.k, 64) }, 0x902_3200 +% seed_idx * 23 +% @as(u64, @intCast(cs.n)), dist);
+                    var sc = try h.makeBf16(&qctx, &.{ cs.n, @divExact(cs.k, 64) }, 0x902_3200 +% seed_idx * 23 +% @as(u64, @intCast(cs.n)), dist);
                     defer sc.deinit();
-                    var bi = try h.makeBf16(qctx.dev, &.{ cs.n, @divExact(cs.k, 64) }, 0x902_3300 +% seed_idx * 29 +% @as(u64, @intCast(cs.n)), dist);
+                    var bi = try h.makeBf16(&qctx, &.{ cs.n, @divExact(cs.k, 64) }, 0x902_3300 +% seed_idx * 29 +% @as(u64, @intCast(cs.n)), dist);
                     defer bi.deinit();
-                    var x = try h.makeBf16(qctx.dev, &.{ cs.m, cs.k }, 0x902_3500 +% seed_idx * 31 +% @as(u64, @intCast(cs.m)), dist);
+                    var x = try h.makeBf16(&qctx, &.{ cs.m, cs.k }, 0x902_3500 +% seed_idx * 31 +% @as(u64, @intCast(cs.m)), dist);
                     defer x.deinit();
-                    var oa = try h.allocZeroOut(qctx.dev, &.{ cs.m, cs.n }, .bfloat16);
+                    var oa = try h.allocZeroOut(&qctx, &.{ cs.m, cs.n }, .bfloat16);
                     defer oa.deinit();
-                    var ob = try h.allocZeroOut(qctx.dev, &.{ cs.m, cs.n }, .bfloat16);
+                    var ob = try h.allocZeroOut(&qctx, &.{ cs.m, cs.n }, .bfloat16);
                     defer ob.deinit();
 
                     const Ctx = struct {
@@ -3018,15 +3018,15 @@ pub fn Rows(comptime Runner: type) type {
                 // (`_norm`) and 2/32768 (`_wide`) elements by max 1 bf16 ULP vs the removed serial kernel.
                 {
                     const scale: f32 = 1.0 / @sqrt(@as(f32, 256.0));
-                    var qt = try h.makeBf16(qctx.dev, &.{ 1, 16, 8, 256 }, 0x902_4000 +% seed_idx * 17, dist);
+                    var qt = try h.makeBf16(&qctx, &.{ 1, 16, 8, 256 }, 0x902_4000 +% seed_idx * 17, dist);
                     defer qt.deinit();
-                    var kt = try h.makeBf16(qctx.dev, &.{ 1, 2, 64, 256 }, 0x902_4100 +% seed_idx * 19, dist);
+                    var kt = try h.makeBf16(&qctx, &.{ 1, 2, 64, 256 }, 0x902_4100 +% seed_idx * 19, dist);
                     defer kt.deinit();
-                    var vt = try h.makeBf16(qctx.dev, &.{ 1, 2, 64, 256 }, 0x902_4200 +% seed_idx * 23, dist);
+                    var vt = try h.makeBf16(&qctx, &.{ 1, 2, 64, 256 }, 0x902_4200 +% seed_idx * 23, dist);
                     defer vt.deinit();
-                    var oa = try h.allocZeroOut(qctx.dev, &.{ 1, 16, 8, 256 }, .bfloat16);
+                    var oa = try h.allocZeroOut(&qctx, &.{ 1, 16, 8, 256 }, .bfloat16);
                     defer oa.deinit();
-                    var ob = try h.allocZeroOut(qctx.dev, &.{ 1, 16, 8, 256 }, .bfloat16);
+                    var ob = try h.allocZeroOut(&qctx, &.{ 1, 16, 8, 256 }, .bfloat16);
                     defer ob.deinit();
 
                     const Ctx = struct {
@@ -3055,13 +3055,13 @@ pub fn Rows(comptime Runner: type) type {
 
                 // 5. elemwiseBf16 (add + silu_mul, M=8, H=2048)
                 for ([_]bool{ false, true }) |is_silu| {
-                    var a = try h.makeBf16(qctx.dev, &.{ 8, 2048 }, 0x902_5000 +% seed_idx * 17, dist);
+                    var a = try h.makeBf16(&qctx, &.{ 8, 2048 }, 0x902_5000 +% seed_idx * 17, dist);
                     defer a.deinit();
-                    var b = try h.makeBf16(qctx.dev, &.{ 8, 2048 }, 0x902_5100 +% seed_idx * 19, dist);
+                    var b = try h.makeBf16(&qctx, &.{ 8, 2048 }, 0x902_5100 +% seed_idx * 19, dist);
                     defer b.deinit();
-                    var oa = try h.allocZeroOut(qctx.dev, &.{ 8, 2048 }, .bfloat16);
+                    var oa = try h.allocZeroOut(&qctx, &.{ 8, 2048 }, .bfloat16);
                     defer oa.deinit();
-                    var ob = try h.allocZeroOut(qctx.dev, &.{ 8, 2048 }, .bfloat16);
+                    var ob = try h.allocZeroOut(&qctx, &.{ 8, 2048 }, .bfloat16);
                     defer ob.deinit();
 
                     const Ctx = struct {
@@ -3090,19 +3090,19 @@ pub fn Rows(comptime Runner: type) type {
                 // 6. gather_qmm_affine (qs.ext.llm.dispatchGrouped Q4-G64, E=256, N=1024, K=2048, M=8, topk=8)
                 {
                     const e_cnt: i32 = 256;
-                    var x = try h.makeBf16(qctx.dev, &.{ 8, 2048 }, 0x902_6000 +% seed_idx * 17, dist);
+                    var x = try h.makeBf16(&qctx, &.{ 8, 2048 }, 0x902_6000 +% seed_idx * 17, dist);
                     defer x.deinit();
-                    var w = try h.makeU32(qctx.dev, &.{ e_cnt, 1024, 256 }, 0x902_6100 +% seed_idx * 19);
+                    var w = try h.makeU32(&qctx, &.{ e_cnt, 1024, 256 }, 0x902_6100 +% seed_idx * 19);
                     defer w.deinit();
-                    var sc = try h.makeBf16(qctx.dev, &.{ e_cnt, 1024, 32 }, 0x902_6200 +% seed_idx * 23, dist);
+                    var sc = try h.makeBf16(&qctx, &.{ e_cnt, 1024, 32 }, 0x902_6200 +% seed_idx * 23, dist);
                     defer sc.deinit();
-                    var bi = try h.makeBf16(qctx.dev, &.{ e_cnt, 1024, 32 }, 0x902_6300 +% seed_idx * 29, dist);
+                    var bi = try h.makeBf16(&qctx, &.{ e_cnt, 1024, 32 }, 0x902_6300 +% seed_idx * 29, dist);
                     defer bi.deinit();
-                    var ids = try h.makeI32Mod(qctx.dev, &.{ 8, 8 }, @intCast(e_cnt), 0x902_6400 +% seed_idx * 31);
+                    var ids = try h.makeI32Mod(&qctx, &.{ 8, 8 }, @intCast(e_cnt), 0x902_6400 +% seed_idx * 31);
                     defer ids.deinit();
-                    var oa = try h.allocZeroOut(qctx.dev, &.{ 8, 8, 1024 }, .bfloat16);
+                    var oa = try h.allocZeroOut(&qctx, &.{ 8, 8, 1024 }, .bfloat16);
                     defer oa.deinit();
-                    var ob = try h.allocZeroOut(qctx.dev, &.{ 8, 8, 1024 }, .bfloat16);
+                    var ob = try h.allocZeroOut(&qctx, &.{ 8, 8, 1024 }, .bfloat16);
                     defer ob.deinit();
 
                     const bank: qs.ext.llm.QuantWeight = .{
@@ -3136,13 +3136,13 @@ pub fn Rows(comptime Runner: type) type {
 
                 // 7. NAX GEMM (M=16, N=2048, K=4096)
                 {
-                    var x = try h.makeBf16(qctx.dev, &.{ 16, 4096 }, 0x902_7000 +% seed_idx * 17, dist);
+                    var x = try h.makeBf16(&qctx, &.{ 16, 4096 }, 0x902_7000 +% seed_idx * 17, dist);
                     defer x.deinit();
-                    var w = try h.makeBf16(qctx.dev, &.{ 2048, 4096 }, 0x902_7100 +% seed_idx * 19, dist);
+                    var w = try h.makeBf16(&qctx, &.{ 2048, 4096 }, 0x902_7100 +% seed_idx * 19, dist);
                     defer w.deinit();
-                    var oa = try h.allocZeroOut(qctx.dev, &.{ 16, 2048 }, .bfloat16);
+                    var oa = try h.allocZeroOut(&qctx, &.{ 16, 2048 }, .bfloat16);
                     defer oa.deinit();
-                    var ob = try h.allocZeroOut(qctx.dev, &.{ 16, 2048 }, .bfloat16);
+                    var ob = try h.allocZeroOut(&qctx, &.{ 16, 2048 }, .bfloat16);
                     defer ob.deinit();
 
                     const Ctx = struct {

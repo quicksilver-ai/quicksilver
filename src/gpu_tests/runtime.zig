@@ -1057,7 +1057,7 @@ test "gpu: T-P0-TGMEM (#481) sticky setThreadgroupMemoryLength resets across dis
 
     const pso_dyn = try ctx.pipelines.getOrCompile(ctx.dev, msl, "dyn_tg_k", .precise);
     const pso_static = try ctx.pipelines.getOrCompile(ctx.dev, msl, "static_tg_k", .precise);
-    var out_buf = try qs.Buffer.alloc(ctx.dev, 256);
+    var out_buf = try ctx.allocBuffer(256);
     defer out_buf.deinit();
     const out_u32 = out_buf.sliceAs(u32, 4).?;
     @memset(out_u32[0..4], 0);
@@ -1277,7 +1277,7 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
 
         const st_two = qs.backend.metal.residencyStatsForTest(ctx_two.queue.raw).?;
         try std.testing.expectEqual(@as(u32, 1), st_two.refs);
-        try std.testing.expect(ctx_two.hold_ctx.?.inflightHandlers() >= 1);
+        try std.testing.expect(ctx_two.hold_ctx.inflightHandlers() >= 1);
 
         var signaled_flag: std.atomic.Value(bool) = .init(false);
         const sig_t = try std.Thread.spawn(.{}, DelaySignaler.run, .{DelaySignaler{
@@ -1320,7 +1320,7 @@ test "gpu: T-P0-DEBUG-IMP (#481 T-TOGGLE-3) primary stream obeys QS_EAGER_V2" {
     try std.testing.expectEqual(eager_v2, qs.device.isEagerV2Enabled());
 
     const pso = try ctx.pipelines.getOrCompile(ctx.dev, msl, "imp_gate_k", .precise);
-    var out_buf = try qs.Buffer.alloc(ctx.dev, 64);
+    var out_buf = try ctx.allocBuffer(64);
     defer out_buf.deinit();
     const out_u32 = out_buf.sliceAs(u32, 4).?;
 

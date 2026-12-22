@@ -28,18 +28,6 @@ const tools = @import("tools.zig");
 
 const Allocator = std.mem.Allocator;
 
-const c_sys = struct {
-    extern "c" fn realpath(path: [*:0]const u8, resolved_path: ?[*]u8) ?[*:0]u8;
-    extern "c" fn free(ptr: ?*anyopaque) void;
-    extern "c" fn rmdir(path: [*:0]const u8) c_int;
-    extern "c" fn rename(oldpath: [*:0]const u8, newpath: [*:0]const u8) c_int;
-    extern "c" fn unlinkat(dirfd: c_int, pathname: [*:0]const u8, flags: c_int) c_int;
-    extern "c" fn fchmod(fd: c_int, mode: std.c.mode_t) c_int;
-    extern "c" fn fchmodat(dirfd: c_int, pathname: [*:0]const u8, mode: std.c.mode_t, flags: c_int) c_int;
-};
-
-const AT_REMOVEDIR: c_int = if (builtin.os.tag == .linux) std.os.linux.AT.REMOVEDIR else std.c.AT.REMOVEDIR;
-
 var staging_counter: u64 = 0;
 
 pub const FetchError = error{
@@ -446,17 +434,8 @@ const AdmitChild = struct {
     kind: fsopen.Kind,
 };
 
-fn unlinkatWithWritableParent(dir_fd: fsopen.Fd, name_z: [*:0]const u8, flags: c_int) FetchError!void {
-    if (c_sys.unlinkat(dir_fd, name_z, flags) == 0) return;
-    const err = std.posix.errno(@as(c_int, -1));
-    if (err == .ACCES or err == .PERM) {
-        const st = fsopen.fstatFd(dir_fd) catch return FetchError.IoFailed;
-        const orig_mode: std.c.mode_t = @intCast(st.mode & 0o7777);
-        if (c_sys.fchmod(dir_fd, orig_mode | 0o700) != 0) return FetchError.IoFailed;
-        defer _ = c_sys.fchmod(dir_fd, orig_mode);
-        if (c_sys.unlinkat(dir_fd, name_z, flags) == 0) return;
-    }
-    return FetchError.IoFailed;
+fn unlinkatWithWritableParent(dir_fd: fsopen.Fd, name_z: [:0]const u8, remove_dir: bool) FetchError!void {
+    fsopen.unlinkWithWritableParentAtZ(dir_fd, name_z, remove_dir) catch return FetchError.IoFailed;
 }
 
 fn removeEntryAt(
@@ -470,7 +449,7 @@ fn removeEntryAt(
     const name_z = try allocator.dupeSentinel(u8, name, 0);
     defer allocator.free(name_z);
     if (kind != .directory) {
-        return unlinkatWithWritableParent(dir_fd, name_z.ptr, 0);
+        return unlinkatWithWritableParent(dir_fd, name_z, false);
     }
 
     var sub = fsopen.openDirBeneath(allocator, dir_fd, name) catch |err| switch (err) {
@@ -478,14 +457,14 @@ fn removeEntryAt(
             // Confirm entry is still a non-symlink directory before relaxing mode to remove it.
             const st = fsopen.statNoFollow(allocator, dir_fd, name) catch |e| return hashMapFsErr(e);
             if (st.kind != .directory) return FetchError.PathEscape;
-            if (c_sys.fchmodat(dir_fd, name_z.ptr, 0o700, 0) != 0) return FetchError.IoFailed;
+            fsopen.chmodAtZ(dir_fd, name_z, 0o700) catch return FetchError.IoFailed;
             break :blk_chmod fsopen.openDirBeneath(allocator, dir_fd, name) catch |e| return hashMapFsErr(e);
         },
         else => return hashMapFsErr(err),
     };
     {
         defer sub.close();
-        _ = c_sys.fchmod(sub.fd, 0o700);
+        fsopen.tryChmodFd(sub.fd, 0o700);
         var children: std.ArrayListUnmanaged(AdmitChild) = .empty;
         defer {
             for (children.items) |c| allocator.free(c.name);
@@ -504,7 +483,7 @@ fn removeEntryAt(
             try removeEntryAt(allocator, sub.fd, child.name, child.kind, depth + 1);
         }
     }
-    try unlinkatWithWritableParent(dir_fd, name_z.ptr, AT_REMOVEDIR);
+    try unlinkatWithWritableParent(dir_fd, name_z, true);
 }
 
 fn admitTreeFdRec(
@@ -860,11 +839,10 @@ pub fn pathMode(allocator: Allocator, path: []const u8) ?u32 {
 }
 
 pub fn realpathAlloc(allocator: Allocator, path: []const u8) FetchError![]u8 {
-    const path_z = try allocator.dupeSentinel(u8, path, 0);
-    defer allocator.free(path_z);
-    const resolved_ptr = c_sys.realpath(path_z.ptr, null) orelse return FetchError.PathEscape;
-    defer c_sys.free(@ptrCast(resolved_ptr));
-    return try allocator.dupe(u8, std.mem.span(resolved_ptr));
+    return fsopen.canonicalPath(allocator, path) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return FetchError.OutOfMemory,
+        else => return FetchError.PathEscape,
+    };
 }
 
 fn isStrictlyInside(child: []const u8, parent: []const u8) bool {
@@ -1019,15 +997,16 @@ fn scanPackage(
 }
 
 fn restrictStagingMode(allocator: Allocator, path: []const u8) FetchError!void {
-    const path_z = try allocator.dupeSentinel(u8, path, 0);
-    defer allocator.free(path_z);
-    if (std.c.chmod(path_z.ptr, 0o700) != 0) return FetchError.IoFailed;
+    fsopen.chmodDirPath(allocator, path, 0o700) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return FetchError.OutOfMemory,
+        else => return FetchError.IoFailed,
+    };
 }
 
 fn pruneEmptyDir(allocator: Allocator, path: []const u8) void {
     const path_z = allocator.dupeSentinel(u8, path, 0) catch return;
     defer allocator.free(path_z);
-    _ = c_sys.rmdir(path_z.ptr);
+    _ = fsopen.tryRemoveEmptyDirAtZ(fsopen.CWD, path_z);
 }
 
 /// Atomically writes attribution notices via `fsopen.replaceFile` without following
@@ -1980,7 +1959,7 @@ fn moveCheckoutInto(
     defer allocator.free(src_z);
     const dst_z = try allocator.dupeSentinel(u8, install_rel, 0);
     defer allocator.free(dst_z);
-    if (c_sys.rename(src_z.ptr, dst_z.ptr) != 0) return FetchError.IoFailed;
+    fsopen.renameAtZ(fsopen.CWD, src_z, fsopen.CWD, dst_z) catch return FetchError.IoFailed;
     verified.moved = true;
 }
 
@@ -2574,8 +2553,8 @@ pub fn installDepWithOptions(
     }
 
     // Apply deterministic dependency patches (`.patch` unified diffs or `replace:` file overlays)
-    // BEFORE license check, adapter synthesis, and build. Each patch file is paranoid-scanned BEFORE
-    // applying, and the patched directory is re-scanned + license-checked AFTER applying!
+    // BEFORE adapter synthesis and build. Each patch file is paranoid-scanned BEFORE
+    // applying, and the patched directory is re-scanned AFTER applying.
     var applied_patches: std.ArrayListUnmanaged(manifest.LockedPatch) = .empty;
     errdefer {
         for (applied_patches.items) |*lp| lp.deinit(allocator);
@@ -2600,8 +2579,9 @@ pub fn installDepWithOptions(
     }
 
     // Package Adapter Layer (Tier 1 native -> Tier 2 explicit overlay/recipe -> Tier 3 auto-detection).
-    // Runs AFTER paranoid security scan and pre-build SHA-256 verification; the mandatory license
-    // compliance check runs on the post-adapter tree below, BEFORE any build!
+    // Runs AFTER paranoid security scan and pre-build SHA-256 verification; the post-adapter
+    // paranoid security scan runs below before any build. License policy checks run only in
+    // `qpk licenses` and `qpk publish`.
     var loaded_recipe_overlay: ?adapter.AdapterOverlay = null;
     defer if (loaded_recipe_overlay) |*ov| ov.deinit(allocator);
     const overlay_ptr: ?*const adapter.AdapterOverlay = switch (dep.effectiveAdapter()) {
@@ -3318,7 +3298,7 @@ const GraphResolver = struct {
         list.appendAssumeCapacity(try lowerHexAlloc(a, commit));
     }
 
-    fn readNonGitDeclaredVersionAlloc(self: *const GraphResolver, store_root: []const u8, kind: manifest.DepKind, slot_name: []const u8, prefer_adapted: bool) ?[]u8 {
+    fn readNonGitDeclaredVersionAlloc(self: *const GraphResolver, store_root: []const u8, kind: manifest.DepKind, slot_name: []const u8, adapter_kind: ?[]const u8) ?[]u8 {
         const a = self.allocator;
         var opened_st = store.Store.openRoot(a, store_root) catch return null;
         defer opened_st.deinit(a);
@@ -3332,7 +3312,7 @@ const GraphResolver = struct {
             .ok => |*d| d,
             .missing, .wrong_type, .unreadable => return null,
         };
-        var pm_opt = dep_manifest.loadInstalledManifest(a, self.io, pkg, prefer_adapted) catch return null;
+        var pm_opt = dep_manifest.effectiveManifest(a, self.io, pkg, adapter_kind) catch return null;
         defer if (pm_opt) |*pm| pm.deinit();
         if (pm_opt) |*pm| {
             if (semver.Version.parse(pm.version)) |_| {
@@ -3416,7 +3396,7 @@ const GraphResolver = struct {
                 const com_d = if (e.commit) |c| try lowerHexAlloc(a, c) else null;
                 errdefer if (com_d) |c| a.free(c);
                 const non_git_ver = if (e.source != .git and e.source != .github)
-                    self.readNonGitDeclaredVersionAlloc(self.options.store_root, e.kind, e.name, e.adapter != null)
+                    self.readNonGitDeclaredVersionAlloc(self.options.store_root, e.kind, e.name, e.adapter)
                 else
                     null;
                 break :blk_node .{
@@ -3872,7 +3852,12 @@ const GraphResolver = struct {
                 });
                 errdefer staged.deinit(a);
                 const ngv = if (dep.source != .github and dep.source != .git)
-                    self.readNonGitDeclaredVersionAlloc(cache_root, dep.kind, slot_key_hex, dep.effectiveAdapter() != .none)
+                    self.readNonGitDeclaredVersionAlloc(
+                        cache_root,
+                        dep.kind,
+                        slot_key_hex,
+                        staged.adapter orelse dep_manifest.adapterKindForEntry(null, null, dep, dep.name),
+                    )
                 else
                     null;
                 errdefer if (ngv) |v| a.free(v);
@@ -3918,7 +3903,12 @@ const GraphResolver = struct {
             });
             lock_owned = true;
             if (dep.source != .github and dep.source != .git) {
-                non_git_ver = self.readNonGitDeclaredVersionAlloc(self.options.store_root, dep.kind, key, dep.effectiveAdapter() != .none);
+                non_git_ver = self.readNonGitDeclaredVersionAlloc(
+                    self.options.store_root,
+                    dep.kind,
+                    key,
+                    lock_ent.adapter orelse dep_manifest.adapterKindForEntry(null, null, dep, dep.name),
+                );
             }
         }
 
@@ -3992,7 +3982,7 @@ const GraphResolver = struct {
         self.installed_count += 1;
 
         // Inspect staged package's manifest for transitive deps.
-        const prefer_adapted = dep.effectiveAdapter() != .none;
+        const child_adapter_kind = dep_manifest.adapterKindForEntry(&self.walk_lock, null, dep, key);
         var child_manifest_opt: ?manifest.Manifest = blk_cm: {
             var opened_stage = try store.Store.openRoot(a, manifest_store_root);
             defer opened_stage.deinit(a);
@@ -4008,7 +3998,7 @@ const GraphResolver = struct {
                 .wrong_type => return FetchError.PathEscape,
                 .missing, .unreadable => return FetchError.IoFailed,
             };
-            break :blk_cm dep_manifest.loadInstalledManifest(a, self.io, pkg_dir, prefer_adapted) catch |err| switch (err) {
+            break :blk_cm dep_manifest.effectiveManifest(a, self.io, pkg_dir, child_adapter_kind) catch |err| switch (err) {
                 error.OutOfMemory => return FetchError.OutOfMemory,
                 error.InvalidSubdir => return FetchError.InvalidSubdir,
                 error.InvalidVersion => return FetchError.InvalidVersion,
@@ -5949,7 +5939,7 @@ pub fn installTransactional(
             return storeErr(store.OpenError.IoFailed);
         };
         if (stale_notices != null) {
-            try unlinkatWithWritableParent(stage_store.fd, "THIRD_PARTY_NOTICES.md", 0);
+            try unlinkatWithWritableParent(stage_store.fd, "THIRD_PARTY_NOTICES.md", false);
         }
     }
 

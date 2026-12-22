@@ -8,7 +8,7 @@
 //! - Single `.safetensors` files (`SafetensorsFile` and `ShardedSafetensors.openSingleFile`)
 //! - Multi-shard HuggingFace directories with `model.safetensors.index.json` (`ShardedSafetensors.openDir`)
 //! - Single-file model directories (`model.safetensors` or single `*.safetensors` fallback)
-//! - Whole-shard residency registration (`ShardedSafetensors.makeAllShardsResident`) so every
+//! - Whole-shard residency registration (`ShardedSafetensors.wireAll`) so every
 //!   tensor view sub-slices the same page-aligned shard `MTLBuffer` in `WrapCache`.
 
 const std = @import("std");
@@ -216,7 +216,7 @@ pub const AdmissionKind = enum {
     /// Caller-owned in-memory buffer (`parseBuffer` / `parseFromBuffers`); wrappable.
     buffer_backed,
     /// Opened from a path for CPU-only host inspection (`openHostReadOnly`); `wrapTensor` /
-    /// `makeResident` return `Error.NotAdmitted`.
+    /// `wire` return `Error.NotAdmitted`.
     path_unadmitted,
 };
 
@@ -369,7 +369,7 @@ pub const SafetensorsFile = struct {
     }
 
     /// CPU-only host read-only open (for offline inspection/quantization tools with no GPU `Device`).
-    /// Marked `.path_unadmitted`: `getBytes` works normally, while `wrapTensor` and `makeResident`
+    /// Marked `.path_unadmitted`: `getBytes` works normally, while `wrapTensor` and `wire`
     /// refuse with `Error.NotAdmitted` (D6).
     pub fn openHostReadOnly(allocator: Allocator, path: []const u8) Error!SafetensorsFile {
         var file = (try openShardFileIfExists(allocator, path)) orelse return Error.BufferWrapFailed;
@@ -449,8 +449,8 @@ pub const SafetensorsFile = struct {
 
     /// Wrap tensor directly into a zero-copy GPU `Tensor` via the bound `Context`'s `WrapCache`
     /// (0 host bytes copied!). Sub-slices the page-window shard buffer in `ctx.wraps` so every
-    /// tensor in the same window shares the exact buffer registered by `makeResident` /
-    /// `makeAllShardsResident`.
+    /// tensor in the same window shares the exact buffer registered by `wire` /
+    /// `wireAll`.
     pub fn wrapTensor(
         self: *const SafetensorsFile,
         name: []const u8,
@@ -522,7 +522,7 @@ pub const SafetensorsFile = struct {
     /// On any partial failure (#395 W06), rolls back via `evictWraps()`, which evicts every
     /// `WrapCache` span overlapping this shard (including any wraps created before the failing
     /// call, matching `deinit()`). Returns the number of wrapped buffer allocations created/reused.
-    pub fn makeResident(
+    pub fn wire(
         self: *const SafetensorsFile,
     ) Error!usize {
         if (self.admission == .path_unadmitted) return Error.NotAdmitted;
@@ -1086,8 +1086,8 @@ pub const ShardedSafetensors = struct {
     /// the bound `Context`. On any partial failure (#395 W06), rolls back via `evictWraps()` across
     /// the failing shard and all previously completed shards (evicting every `WrapCache` span
     /// overlapping those shards, including wraps created before the failing call, matching
-    /// `close()`). Returns total wrapped buffer chunks.
-    pub fn makeAllShardsResident(
+    /// `deinit()`). Returns total wrapped buffer chunks.
+    pub fn wireAll(
         self: *const ShardedSafetensors,
     ) Error!usize {
         var total_wrapped: usize = 0;
@@ -1098,7 +1098,7 @@ pub const ShardedSafetensors = struct {
             }
         }
         for (self.shards) |*sf| {
-            total_wrapped += try sf.makeResident();
+            total_wrapped += try sf.wire();
             done_shards += 1;
         }
         return total_wrapped;
@@ -1145,25 +1145,18 @@ pub const AlignedWeightArena = struct {
     };
 
     allocator: Allocator,
+    ctx: *root.Context,
     alignment: usize = DEFAULT_ALIGNMENT,
     next_slab_bytes: usize = INITIAL_SLAB_BYTES,
     max_slab_bytes: usize = MAX_SLAB_BYTES,
     slabs: std.ArrayListUnmanaged(Slab) = .empty,
     total_copied_bytes: usize = 0,
     copied_tensor_count: usize = 0,
-    residency_dirty: bool = false,
-    hold_ctx: ?*HoldContext = null,
 
-    /// Context-free convenience constructor: slabs attach to the process-wide fallback
-    /// `HoldContext` (which never wires into a `Context` residency set, and whose fault state
-    /// after `CMD_STATUS_NOT_TERMINAL` requires a process restart to clear). Prefer
-    /// `Context.createAlignedWeightArena` or `initWithHoldContext` whenever a `Context` is in scope.
-    pub fn init(allocator: Allocator) AlignedWeightArena {
-        return .{ .allocator = allocator };
-    }
-
-    pub fn initWithHoldContext(allocator: Allocator, hold_ctx: *HoldContext) AlignedWeightArena {
-        return .{ .allocator = allocator, .hold_ctx = hold_ctx };
+    /// Bind an `AlignedWeightArena` to `ctx` (`#1121` P2). Slabs allocate from `ctx.dev`,
+    /// attach to `ctx.holdContext()`, wire on creation, and commit residency automatically.
+    pub fn initWithContext(allocator: Allocator, ctx: *root.Context) AlignedWeightArena {
+        return .{ .allocator = allocator, .ctx = ctx };
     }
 
     pub fn needsAlignment(byte_offset: usize, nbytes: usize, max_bytes: usize) bool {
@@ -1171,12 +1164,11 @@ pub const AlignedWeightArena = struct {
         return (byte_offset & (DEFAULT_ALIGNMENT - 1)) != 0;
     }
 
-    /// Copies `src` into a `self.alignment`-aligned offset inside a unified-memory slab
-    /// (wired through the owning `HoldContext`'s budgeted residency path when available)
-    /// and returns a borrowed `Tensor` pointing to that aligned address.
+    /// Copies `src` into a `self.alignment`-aligned offset inside a GPU slab owned by `self.ctx`
+    /// (direct memcpy on unified memory; DMA upload via `copyFromHost` on discrete VRAM),
+    /// wiring and committing newly created slabs automatically.
     pub fn copyAligned(
         self: *AlignedWeightArena,
-        dev: device.Device,
         src: []const u8,
         shape: []const i32,
         dtype: DType,
@@ -1184,7 +1176,7 @@ pub const AlignedWeightArena = struct {
         var out = try Tensor.initContiguous(null, 0, null, shape, dtype);
         if (out.nbytes() != src.len) return Error.InvalidShape;
         if (src.len == 0) return out;
-        if (!dev.info.has_unified_memory) return Error.UnsupportedOperation;
+        const dev = self.ctx.dev;
         const align_v = if (self.alignment == 0 or !std.math.isPowerOfTwo(self.alignment))
             DEFAULT_ALIGNMENT
         else
@@ -1206,14 +1198,13 @@ pub const AlignedWeightArena = struct {
             const page = try dev.pageSize();
             const needed = types.alignUpChecked(src.len, page) orelse return Error.InvalidShape;
             const slab_len = @max(self.next_slab_bytes, needed);
-            const hc = self.hold_ctx orelse hold_mod.fallbackContext();
-            var buf = try buffer.Buffer.allocWithHoldContext(dev, slab_len, hc);
+            var buf = try self.ctx.allocBuffer(slab_len);
             errdefer buf.deinit();
-            if (buf.ptr == null) return Error.UnsupportedOperation;
+            if (dev.info.has_unified_memory and buf.ptr == null) return Error.UnsupportedOperation;
             self.slabs.append(self.allocator, .{ .buf = buf, .used = 0 }) catch return Error.OutOfMemory;
             const new_idx = self.slabs.items.len - 1;
-            if (self.slabs.items[new_idx].buf.tryMakeResident()) {
-                self.residency_dirty = true;
+            if (self.slabs.items[new_idx].buf.wire()) {
+                self.ctx.hold_ctx.commitResident();
             }
             if (self.next_slab_bytes < self.max_slab_bytes) {
                 self.next_slab_bytes = @min(self.max_slab_bytes, self.next_slab_bytes * 2);
@@ -1223,35 +1214,22 @@ pub const AlignedWeightArena = struct {
         }
 
         const slab = &self.slabs.items[target_slab_idx.?];
-        const dst_ptr = slab.buf.ptr.? + target_off;
-        @memcpy(dst_ptr[0..src.len], src);
+        if (dev.info.has_unified_memory) {
+            const dst_ptr = slab.buf.ptr.? + target_off;
+            @memcpy(dst_ptr[0..src.len], src);
+            out.host_ptr = @ptrCast(dst_ptr);
+        } else {
+            try slab.buf.copyFromHost(self.ctx.queue, target_off, src);
+            out.host_ptr = null;
+        }
         slab.used = target_off + src.len;
         self.total_copied_bytes += src.len;
         self.copied_tensor_count += 1;
 
         out.mtl_buf = slab.buf.raw;
         out.byte_offset = target_off;
-        out.host_ptr = @ptrCast(dst_ptr);
         out.owner = slab.buf.ownerHold();
         return out;
-    }
-
-    pub fn takeResidencyDirty(self: *AlignedWeightArena) bool {
-        const was = self.residency_dirty;
-        self.residency_dirty = false;
-        return was;
-    }
-
-    /// Evicts every resident slab buffer through its owning `HoldContext` residency slot.
-    /// Returns `true` if at least one slab was evicted.
-    pub fn evictFromResidency(self: *AlignedWeightArena) bool {
-        var any_evicted = false;
-        for (self.slabs.items) |*slab| {
-            if (slab.buf.evictResidency()) {
-                any_evicted = true;
-            }
-        }
-        return any_evicted;
     }
 
     /// Drops every slab's arena reference (#395 W08). Each slab's `GpuHold.drop`
@@ -1265,7 +1243,6 @@ pub const AlignedWeightArena = struct {
         self.slabs = .empty;
         self.total_copied_bytes = 0;
         self.copied_tensor_count = 0;
-        self.residency_dirty = false;
     }
 };
 
@@ -1402,7 +1379,7 @@ test "weights: ShardedSafetensors in-memory index, 0-element & 0-D scalar tensor
     );
 }
 
-test "weights: ShardedSafetensors wrapTensor & makeAllShardsResident with mock HAL and chunking" {
+test "weights: ShardedSafetensors wrapTensor & wireAll with mock HAL and chunking" {
     const alloc = std.testing.allocator;
     const hal = @import("backend/backend.zig");
 
@@ -1492,7 +1469,7 @@ test "weights: ShardedSafetensors wrapTensor & makeAllShardsResident with mock H
     defer sharded.deinit();
 
     // Register all shards resident first (1 chunk per shard => 2 wraps, 2 resident calls).
-    const n_res = try sharded.makeAllShardsResident();
+    const n_res = try sharded.wireAll();
     try std.testing.expectEqual(@as(usize, 2), n_res);
     try std.testing.expectEqual(@as(usize, 2), st.wrap_calls);
     try std.testing.expectEqual(@as(usize, 2), st.resident_calls);
@@ -1562,7 +1539,7 @@ test "weights: ShardedSafetensors wrapTensor & makeAllShardsResident with mock H
     var big_sharded = try ShardedSafetensors.parseFromBuffersForContext(alloc, &ctx_small, &big_bufs);
     defer big_sharded.deinit();
 
-    const big_res = try big_sharded.makeAllShardsResident();
+    const big_res = try big_sharded.wireAll();
     // 2 base chunks (or 3 on 4KB-page hosts) + 1 straddling tensor wrap.
     try std.testing.expect(big_res >= 3);
     const wraps_after_res = small_st.wrap_calls;
@@ -1711,15 +1688,20 @@ test "weights: AlignedWeightArena alignment predicate and mock slab rollover" {
             std.testing.allocator.free(b.bytes);
             std.testing.allocator.destroy(b);
         }
-        fn addRes(_: ?*anyopaque, _: *anyopaque) void {
+        var res_commits: usize = 0;
+        fn addRes(_: *anyopaque, _: *anyopaque) void {
             res_adds += 1;
         }
-        fn evictRes(_: ?*anyopaque, _: *anyopaque) void {
+        fn evictRes(_: *anyopaque, _: *anyopaque) void {
             res_evicts += 1;
+        }
+        fn commitRes(_: *anyopaque) void {
+            res_commits += 1;
         }
     };
     Mock.res_adds = 0;
     Mock.res_evicts = 0;
+    Mock.res_commits = 0;
 
     const qd = @import("quickdevice");
     var prof_a: qd.DeviceProfile = .{};
@@ -1730,75 +1712,52 @@ test "weights: AlignedWeightArena alignment predicate and mock slab rollover" {
     const facts_a = try device_facts.initForTest(&prof_a);
     defer device_facts.deinitForTest(facts_a);
 
-    var mock_vt: hal.VTable = undefined;
+    var mock_vt = hal.stubVTable(.metal);
     mock_vt.bufferAlloc = Mock.bufferAlloc;
     mock_vt.bufferRelease = Mock.bufferRelease;
-    var dummy_dev_obj: u8 = 0;
-    const mock_dev: device.Device = .{
-        .vt = &mock_vt,
-        .raw = @ptrCast(&dummy_dev_obj),
-        .info = .{
-            .backend = .metal,
-            .has_unified_memory = true,
-        },
-        .env = try @import("config.zig").snapshot(),
-        .facts = facts_a,
-    };
+    mock_vt.residencyAdd = Mock.addRes;
+    mock_vt.residencyRemove = Mock.evictRes;
+    mock_vt.residencyCommit = Mock.commitRes;
 
-    var dummy_q_obj: u8 = 0;
-    const arena_hc = try HoldContext.createForQueue(
-        @ptrCast(&dummy_q_obj),
-        struct {
-            fn add(_: *anyopaque, _: *anyopaque) void {
-                Mock.res_adds += 1;
-            }
-        }.add,
-        struct {
-            fn rem(_: *anyopaque, _: *anyopaque) void {
-                Mock.res_evicts += 1;
-            }
-        }.rem,
-        struct {
-            fn commit(_: *anyopaque) void {}
-        }.commit,
-        try mock_dev.ledger(),
-    );
-    defer arena_hc.destroy();
+    var ctx = try root.Context.initForTest(alloc, &mock_vt, facts_a);
+    defer ctx.deinit();
 
-    var arena = AlignedWeightArena.initWithHoldContext(alloc, arena_hc);
+    var arena = ctx.createAlignedWeightArena(alloc);
     arena.next_slab_bytes = 16384;
     arena.max_slab_bytes = 16384;
-    defer arena.deinit();
+    {
+        defer arena.deinit();
 
-    const p1 = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
-    const t1 = try arena.copyAligned(mock_dev, &p1, &.{4}, .bfloat16);
-    try std.testing.expectEqual(@as(usize, 0), t1.byte_offset);
-    try std.testing.expect(arena.takeResidencyDirty());
-    try std.testing.expect(!arena.takeResidencyDirty());
+        const p1 = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+        const t1 = try arena.copyAligned(&p1, &.{4}, .bfloat16);
+        try std.testing.expectEqual(@as(usize, 0), t1.byte_offset);
+        try std.testing.expectEqual(@as(usize, 1), Mock.res_adds);
+        try std.testing.expectEqual(@as(usize, 1), Mock.res_commits);
 
-    const p2 = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD };
-    const t2 = try arena.copyAligned(mock_dev, &p2, &.{1}, .float32);
-    try std.testing.expectEqual(@as(usize, 128), t2.byte_offset);
-    try std.testing.expectEqual(t1.mtl_buf, t2.mtl_buf);
-    try std.testing.expectEqualSlices(u8, &p2, @as([*]const u8, @ptrCast(t2.host_ptr.?))[0..p2.len]);
+        const p2 = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD };
+        const t2 = try arena.copyAligned(&p2, &.{1}, .float32);
+        try std.testing.expectEqual(@as(usize, 128), t2.byte_offset);
+        try std.testing.expectEqual(t1.mtl_buf, t2.mtl_buf);
+        try std.testing.expectEqual(@as(usize, 1), Mock.res_commits);
+        try std.testing.expectEqualSlices(u8, &p2, @as([*]const u8, @ptrCast(t2.host_ptr.?))[0..p2.len]);
 
-    // Mismatched shape/src.len must fail cleanly without mutating arena counters.
-    try std.testing.expectError(Error.InvalidShape, arena.copyAligned(mock_dev, &p2, &.{2}, .float32));
-    try std.testing.expectEqual(@as(usize, 2), arena.copied_tensor_count);
+        // Mismatched shape/src.len must fail cleanly without mutating arena counters.
+        try std.testing.expectError(Error.InvalidShape, arena.copyAligned(&p2, &.{2}, .float32));
+        try std.testing.expectEqual(@as(usize, 2), arena.copied_tensor_count);
 
-    // Rollover onto a second slab when remaining capacity < payload size.
-    const p3 = try alloc.alloc(u8, 16384);
-    defer alloc.free(p3);
-    for (p3, 0..) |*b, idx| b.* = @truncate(idx);
-    const t3 = try arena.copyAligned(mock_dev, p3, &.{16384}, .int8);
-    try std.testing.expectEqual(@as(usize, 0), t3.byte_offset);
-    try std.testing.expect(t3.mtl_buf != t1.mtl_buf);
-    try std.testing.expectEqual(@as(usize, 2), arena.slabs.items.len);
-    try std.testing.expectEqual(@as(usize, 2), Mock.res_adds);
-    try std.testing.expectEqual(@as(usize, 3), arena.copied_tensor_count);
-    try std.testing.expectEqual(@as(usize, p1.len + p2.len + p3.len), arena.total_copied_bytes);
-    try std.testing.expectEqualSlices(u8, p3, @as([*]const u8, @ptrCast(t3.host_ptr.?))[0..p3.len]);
-
-    try std.testing.expect(arena.evictFromResidency());
+        // Rollover onto a second slab when remaining capacity < payload size.
+        const p3 = try alloc.alloc(u8, 16384);
+        defer alloc.free(p3);
+        for (p3, 0..) |*b, idx| b.* = @truncate(idx);
+        const t3 = try arena.copyAligned(p3, &.{16384}, .int8);
+        try std.testing.expectEqual(@as(usize, 0), t3.byte_offset);
+        try std.testing.expect(t3.mtl_buf != t1.mtl_buf);
+        try std.testing.expectEqual(@as(usize, 2), arena.slabs.items.len);
+        try std.testing.expectEqual(@as(usize, 2), Mock.res_adds);
+        try std.testing.expectEqual(@as(usize, 2), Mock.res_commits);
+        try std.testing.expectEqual(@as(usize, 3), arena.copied_tensor_count);
+        try std.testing.expectEqual(@as(usize, p1.len + p2.len + p3.len), arena.total_copied_bytes);
+        try std.testing.expectEqualSlices(u8, p3, @as([*]const u8, @ptrCast(t3.host_ptr.?))[0..p3.len]);
+    }
     try std.testing.expectEqual(@as(usize, 2), Mock.res_evicts);
 }

@@ -4,7 +4,7 @@
 //! Every Zig-to-ObjC/Metal C entry point call routes through `objc_pool.Caller(Raw, hot_names)`:
 //! - `.call(.fn_name, args)` pushes an autorelease pool, defers pop, and invokes `Raw.fn_name`.
 //! - `.hot(.fn_name, args)` invokes `Raw.fn_name` without a pool and is comptime-restricted to
-//!   the exact `hot_names` slice (each proven zero-autorelease by the GPU runtime test).
+//!   the exact `hot_names` slice (each checked zero-autorelease by the GPU runtime test).
 //! - On non-macOS targets, no `objc_*` extern declarations are emitted.
 
 const std = @import("std");

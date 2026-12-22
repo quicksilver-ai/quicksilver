@@ -73,15 +73,75 @@ pub fn check(a: Allocator, io: std.Io, home_env: runtime.HomeEnv, token: [64]u8,
         try fsopen.openDir(a, fsopen.CWD, dir, .{ .source = .typed, .max_bytes = 0 });
     defer dir_h.close();
     if (grant) {
-        const exists = if (fsopen.statNoFollow(a, dir_h.fd, &token)) |_| true else |err| switch (err) {
-            fsopen.Error.NotFound => false,
-            else => return err,
+        const already_valid = blk: {
+            const existing = fsopen.readOptional(a, dir_h.fd, &token, .{ .source = .project, .max_bytes = 65 }) catch |err| switch (err) {
+                fsopen.Error.TooLarge => break :blk false,
+                else => return err,
+            };
+            if (existing) |bytes| {
+                defer a.free(bytes);
+                break :blk std.mem.eql(u8, bytes, &token);
+            }
+            break :blk false;
         };
-        if (!exists) {
+        if (!already_valid) {
             try fsopen.replaceFile(a, dir_h.fd, &token, &token, .{ .source = .project, .max_bytes = 0 });
         }
     }
     const got = try fsopen.readAlloc(a, dir_h.fd, &token, .{ .source = .project, .max_bytes = 65 });
     defer a.free(got);
     if (!std.mem.eql(u8, got, &token)) return error.InvalidPermit;
+}
+
+test "error-path: check" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd_path = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(cwd_path);
+    const home = try std.fmt.allocPrint(gpa, "{s}/.zig-cache/tmp/{s}/qpk-home", .{ cwd_path, &tmp.sub_path });
+    defer gpa.free(home);
+    const env: runtime.HomeEnv = .{ .quickpack_home = home };
+    const token: [64]u8 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".*;
+
+    // P16: an empty, truncated, or oversized permit file must be atomically replaced on grant=true.
+    try tmp.dir.createDirPath(io, "qpk-home/approvals");
+    const empty_rel = try std.fmt.allocPrint(gpa, "qpk-home/approvals/{s}", .{&token});
+    defer gpa.free(empty_rel);
+    try tmp.dir.writeFile(io, .{ .sub_path = empty_rel, .data = "" });
+    try std.testing.expectError(error.InvalidPermit, check(gpa, io, env, token, false));
+    try check(gpa, io, env, token, true);
+    try check(gpa, io, env, token, false);
+
+    // Truncated / corrupt permit is replaced on grant=true.
+    try tmp.dir.writeFile(io, .{ .sub_path = empty_rel, .data = "partial" });
+    try std.testing.expectError(error.InvalidPermit, check(gpa, io, env, token, false));
+    try check(gpa, io, env, token, true);
+    try check(gpa, io, env, token, false);
+
+    // Oversized corrupt permit (>65 bytes) is replaced on grant=true.
+    const oversized = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    try tmp.dir.writeFile(io, .{ .sub_path = empty_rel, .data = oversized });
+    try check(gpa, io, env, token, true);
+    try check(gpa, io, env, token, false);
+
+    // Symlink at permit path still fails closed even on grant=true.
+    const sym_token: [64]u8 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".*;
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside-target", .data = &sym_token });
+    const sym_rel = try std.fmt.allocPrint(gpa, "qpk-home/approvals/{s}", .{&sym_token});
+    defer gpa.free(sym_rel);
+    try tmp.dir.symLink(io, "../../outside-target", sym_rel, .{});
+    try std.testing.expectError(fsopen.Error.IsSymlink, check(gpa, io, env, sym_token, true));
+
+    // EP-1 OOM sweep on check(grant=true) and check(grant=false).
+    const runs = try qsgate.run(struct {
+        fn runCheck(a: Allocator, io_h: std.Io, home_env: runtime.HomeEnv, tok: [64]u8) !void {
+            try check(a, io_h, home_env, tok, true);
+            try check(a, io_h, home_env, tok, false);
+        }
+    }.runCheck, .{ io, env, token });
+    try std.testing.expect(runs >= 2);
 }

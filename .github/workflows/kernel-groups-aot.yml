@@ -2,13 +2,9 @@ name: Kernel Groups AOT
 "on":
   pull_request:
     paths:
-      - 'packages/groups/rdna_*/**'
-      - 'packages/groups/**/*.s'
-      - 'packages/groups/**/*.S'
-      - 'packages/groups/**/asm_contracts.tsv'
-      - 'packages/groups/**/backends.tsv'
-      - 'packages/groups/common/**'
-      - 'packages/groups/kernel_groups_check.zig'
+      - 'build.zig'
+      - 'build.zig.zon'
+      - 'packages/groups/**'
       - 'scripts/check-kernel-groups-aot.sh'
       - 'scripts/ci/pins.tsv'
       - 'scripts/ci/fetch-pinned.sh'
