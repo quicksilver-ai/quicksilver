@@ -26,7 +26,6 @@ const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 const metal_units = @import("metal_units");
-const metal_mode = @import("metal_mode.zig");
 
 pub const SOURCE: []const u8 = metal_units.get(.qs_mlx_nax_qmm).source;
 const NAX_OPS_SOURCE: []const u8 = metal_units.get(.qs_nax_ops).source;
@@ -505,7 +504,7 @@ fn getNaxOpsPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Err
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = NAX_OPS_SOURCE,
-        .math_mode = if (dev.isMlxMathOrder()) metal_mode.runtimeMode(.qs_nax_ops) else .fast,
+        .math_mode = if (dev.isMlxMathOrder()) metal_units.primaryMode(.qs_nax_ops) else .fast,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }

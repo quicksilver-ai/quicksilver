@@ -677,7 +677,6 @@ test "PG-V1 (#531, §8.1): QsBackendVTable, enums, init signature, and C ABI str
             return switch (m) {
                 .fast => c_backend.QS_MATH_FAST,
                 .precise => c_backend.QS_MATH_PRECISE,
-                .relaxed => c_backend.QS_MATH_RELAXED,
                 .mlx_safe => c_backend.QS_MATH_MLX_SAFE,
             };
         }

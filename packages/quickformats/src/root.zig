@@ -67,6 +67,8 @@ pub const TensorSpec = gguf.TensorSpec;
 pub const GgufWriter = gguf.GgufWriter;
 pub const tensorByteLen = gguf.tensorByteLen;
 
+pub const f32ToF16Bits = codecs.float_fp8.f32ToF16Bits;
+pub const bitsToF16 = codecs.float_fp8.bitsToF16;
 pub const f32ToBf16 = codecs.float_fp8.f32ToBf16;
 pub const bf16ToF32 = codecs.float_fp8.bf16ToF32;
 pub const FloatDType = codecs.float_fp8.FloatDType;

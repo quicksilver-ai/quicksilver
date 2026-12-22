@@ -43,7 +43,7 @@ pub const FormatSpec = union(enum) {
 
     /// Exact manifest format parser (zero aliases; `"gptq"`, `"fp4"`, `"q4"`, etc. return `null`).
     pub fn parseExactManifest(s: []const u8) ?FormatSpec {
-        if (std.mem.eql(u8, s, "f32")) return .{ .dense = .float32 };
+        if (std.mem.eql(u8, s, "f32") or std.mem.eql(u8, s, "fp32")) return .{ .dense = .float32 };
         if (std.mem.eql(u8, s, "fp16")) return .{ .dense = .float16 };
         if (std.mem.eql(u8, s, "bf16")) return .{ .dense = .bfloat16 };
         if (std.mem.eql(u8, s, "int8_sym")) return .int8_sym;

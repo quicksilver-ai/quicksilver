@@ -85,7 +85,6 @@ pub const GgmlType = enum(u32) {
     pub fn blockSize(self: GgmlType) usize {
         if (self.toQuantFormat()) |fmt| return fmt.blockSize();
         return switch (self) {
-            .f32 => 1,
             .q4_1, .q5_0, .q5_1, .q8_1 => 32,
             .q8_k => 256,
             else => unreachable,
@@ -97,7 +96,6 @@ pub const GgmlType = enum(u32) {
     pub fn blockBytes(self: GgmlType) usize {
         if (self.toQuantFormat()) |fmt| return fmt.blockBytes();
         return switch (self) {
-            .f32 => 4,
             .q4_1 => 20,
             .q5_0 => 22,
             .q5_1 => 24,
@@ -110,6 +108,7 @@ pub const GgmlType = enum(u32) {
     /// Convert to `QuantFormat` if supported.
     pub fn toQuantFormat(self: GgmlType) ?registry.QuantFormat {
         return switch (self) {
+            .f32 => .fp32,
             .f16 => .fp16,
             .bf16 => .bf16,
             .q4_0 => .gguf_q4_0,
@@ -119,13 +118,14 @@ pub const GgmlType = enum(u32) {
             .q4_k => .gguf_q4_k,
             .q5_k => .gguf_q5_k,
             .q6_k => .gguf_q6_k,
-            .f32, .q4_1, .q5_0, .q5_1, .q8_1, .q8_k => null,
+            .q4_1, .q5_0, .q5_1, .q8_1, .q8_k => null,
         };
     }
 
     /// Convert from `QuantFormat` if representable in GGUF.
     pub fn fromQuantFormat(fmt: registry.QuantFormat) ?GgmlType {
         return switch (fmt) {
+            .fp32 => .f32,
             .fp16 => .f16,
             .bf16 => .bf16,
             .gguf_q4_0 => .q4_0,

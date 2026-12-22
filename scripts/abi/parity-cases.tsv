@@ -66,6 +66,7 @@ runtime.error_handler	mlx_set_error_handler+mlx_bitwise_and	error_handler	-	floa
 closure.depends	mlx_closure_new_func_payload+mlx_compile+mlx_closure_free+mlx_vector_array_new_value+mlx_vector_array_new+mlx_closure_apply+mlx_depends+mlx_vector_array_size+mlx_vector_array_get+mlx_vector_array_free	compile_closure	-	float32	2x17	23
 closure.clear_cache_refusal	mlx_detail_compile_clear_cache	compile_clear_cache_refusal	-	-	-	-
 custom.add	mlx_vector_array_new_value+mlx_vector_array_new+mlx_vector_string_new_data+mlx_fast_metal_kernel_new+mlx_fast_metal_kernel_config_new+mlx_fast_metal_kernel_config_add_output_arg+mlx_fast_metal_kernel_config_add_template_arg_bool+mlx_fast_metal_kernel_config_add_template_arg_dtype+mlx_fast_metal_kernel_config_add_template_arg_int+mlx_fast_metal_kernel_config_set_grid+mlx_fast_metal_kernel_config_set_thread_group+mlx_fast_metal_kernel_config_set_init_value+mlx_fast_metal_kernel_config_set_verbose+mlx_fast_metal_kernel_apply+mlx_vector_array_get+mlx_fast_metal_kernel_config_free+mlx_fast_metal_kernel_free+mlx_vector_string_free+mlx_vector_array_free	custom_kernel	-	float32	2	-
+custom.exp_f32	mlx_vector_array_new_value+mlx_vector_array_new+mlx_vector_string_new_data+mlx_fast_metal_kernel_new+mlx_fast_metal_kernel_config_new+mlx_fast_metal_kernel_config_add_output_arg+mlx_fast_metal_kernel_config_set_grid+mlx_fast_metal_kernel_config_set_thread_group+mlx_fast_metal_kernel_config_set_verbose+mlx_fast_metal_kernel_apply+mlx_vector_array_get+mlx_fast_metal_kernel_config_free+mlx_fast_metal_kernel_free+mlx_vector_string_free+mlx_vector_array_free	custom_kernel_exp	-	float32	4096	11
 mlx_from_fp8	mlx_to_fp8+mlx_from_fp8	from_fp8	-	float32	2x17	23
 mlx_clip	mlx_array_new_float+mlx_clip	clip	-	float32	2x17	23
 mlx_array_equal	mlx_array_equal	array_equal	-	float32	2x17	23,13
@@ -193,6 +194,11 @@ transpose.contiguous	mlx_transpose+mlx_contiguous	transpose_contiguous	-	float32
 half	mlx_astype	astype	float16	float32	2x17	23
 bfloat	mlx_astype	astype	bfloat16	float32	2x17	23
 mlx_fast_layer_norm	mlx_fast_layer_norm	layer_norm	-	float32	2x17	23
+layer_norm.f16	mlx_fast_layer_norm	layer_norm	-	float16	3x37	23
+layer_norm.bf16	mlx_fast_layer_norm	layer_norm	-	bfloat16	3x37	23
+layer_norm.affine.f32	mlx_fast_layer_norm	layer_norm_affine	-	float32	3x37	23,29,31
+layer_norm.affine.f16	mlx_fast_layer_norm	layer_norm_affine	-	float16	3x37	23,29,31
+layer_norm.affine.bf16	mlx_fast_layer_norm	layer_norm_affine	-	bfloat16	3x37	23,29,31
 mlx_topk	mlx_topk	topk	-	float32	2x17	23
 mlx_topk_axis	mlx_topk_axis	topk_axis	-	float32	2x17	23
 split.concat	mlx_vector_array_new+mlx_split+mlx_concatenate_axis+mlx_vector_array_free	split_concat	-	float32	2x17	23
@@ -712,6 +718,8 @@ erfinv.int32.2x17	mlx_erfinv	unary	-	int32	2x17	23
 mlx_random_normal	mlx_random_key+mlx_random_normal	random_normal	-	float32	64x64	123
 random_normal.bf16	mlx_random_key+mlx_random_normal	random_normal	-	bfloat16	17x2	123
 random_normal.f16	mlx_random_key+mlx_random_normal	random_normal	-	float16	17x2	123
+random_normal.tail.bf16	mlx_random_key+mlx_random_normal	random_normal	-	bfloat16	64x64	189
+random_normal.tail.f16	mlx_random_key+mlx_random_normal	random_normal	-	float16	64x64	189
 random_normal_affine.bf16	mlx_random_key+mlx_random_normal	random_normal_affine	-	bfloat16	17x2	123
 random_normal_affine.f16	mlx_random_key+mlx_random_normal	random_normal_affine	-	float16	17x2	123
 random_normal.bfloat16.17x2	mlx_random_key+mlx_random_normal	random_normal	-	bfloat16	17x2	123
@@ -823,6 +831,9 @@ softmax_mlx.bf16.fast_row	mlx_softmax_axis	softmax_shifted	0	bfloat16	2x133	23
 softmax_mlx.bf16.fast_looped	mlx_softmax_axis	softmax_shifted	0	bfloat16	2x4103	29
 attention.f32	mlx_fast_scaled_dot_product_attention	sdpa	-	float32	1x1x5x64	11,19,31
 attention.bf16	mlx_fast_scaled_dot_product_attention	sdpa	-	bfloat16	1x1x5x64	11,19,31
+attention.masked.sinks.bf16	mlx_fast_scaled_dot_product_attention	sdpa_masked_sinks	-	bfloat16	1x2x16x64	11,19,31,37
+attention.masked.sinks.f32	mlx_fast_scaled_dot_product_attention	sdpa_masked_sinks	-	float32	1x2x16x64	11,19,31,37
+attention.causal.sinks.2pass.bf16	mlx_fast_scaled_dot_product_attention	sdpa_causal_sinks	-	bfloat16	1x2x4096x64	11,19,31,37
 quantize.packed	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free	quantize	0	bfloat16	32x64	9
 quantize.scales	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free	quantize	1	bfloat16	32x64	9
 quantize.bias	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free	quantize	2	bfloat16	32x64	9
