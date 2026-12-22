@@ -15,6 +15,7 @@ pub const rules = @import("rules.zig");
 pub const ep1 = @import("ep1.zig");
 pub const table = @import("table.zig");
 pub const resolved_graph = @import("resolved_graph.zig");
+pub const tests_reached = @import("tests_reached.zig");
 
 /// Identifies a file and optional dotted declaration path (e.g. `"Ledger.complete"`).
 pub const Site = struct {
@@ -248,6 +249,15 @@ pub const NoMethodOnCallResult = struct {
     forbidden_methods: []const []const u8,
 };
 
+/// Cross-file test-reachability rule (`T-REACH`, #469): every in-scope `.zig` file containing a
+/// `test` declaration must be a root registered via `test_helper` (`addQsTest`) in
+/// `build_zig_path` or transitively reached via relative `@import("...zig")` references in
+/// container-level `test` / `comptime` blocks.
+pub const TestsReached = struct {
+    build_zig_path: []const u8 = "build.zig",
+    test_helper: []const u8 = "addQsTest",
+};
+
 /// Enforces Rule EP-1 (error-path test coverage, test-root listing, and shrink-only uncovered
 /// ratchet) across one package scope.
 pub const ErrorPathCoverage = struct {
@@ -277,6 +287,7 @@ pub const Rule = union(enum) {
     no_inline_asm: void,
     no_error_dropping_handlers: NoErrorDroppingHandlers,
     no_method_on_call_result: NoMethodOnCallResult,
+    tests_reached: TestsReached,
     error_path_coverage: ErrorPathCoverage,
 };
 
@@ -414,16 +425,17 @@ pub fn checkTreeWithOptions(
     var report: Report = .{};
     errdefer report.deinit(allocator);
 
-    var files = try walk.collectZigFiles(allocator, io, root_dir, opts, &report);
-    defer {
-        for (files.items) |*f| f.deinit(allocator);
-        files.deinit(allocator);
-    }
+    var collected = try walk.collectTree(allocator, io, root_dir, opts, &report);
+    defer collected.deinit(allocator);
 
     var state = try rules.RunState.init(allocator, rows, computed_allow);
     defer state.deinit(allocator);
 
-    for (files.items) |f| {
+    if (collected.build_zig_zon) |zon_bytes| {
+        try tests_reached.loadBuildZigZon(allocator, zon_bytes, &state.tests_reached, &report);
+    }
+
+    for (collected.files.items) |f| {
         try rules.checkBytes(allocator, f.rel_path, f.bytes, rows, computed_allow, &state, &report);
     }
     try state.finalize(allocator, rows, computed_allow, &report);

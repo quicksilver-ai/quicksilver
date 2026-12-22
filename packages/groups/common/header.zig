@@ -141,3 +141,7 @@ pub fn assemblePortableUnits(
     }
     return out.toOwnedSlice(allocator);
 }
+
+test {
+    _ = backends_tsv;
+}
