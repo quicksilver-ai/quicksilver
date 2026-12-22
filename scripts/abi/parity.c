@@ -2290,6 +2290,18 @@ static void f_f64_scalars(const row *r) {
     emit(r->id,out);
     release(out); release(sum); release(a); release(b);
 }
+static int g_f64_gpu_msg_hit = 0;
+static void count_f64_gpu_error(const char *msg, void *data) {
+    (void)data;
+    if (msg && strstr(msg, "float64") && (strstr(msg, "GPU") || strstr(msg, "gpu"))) {
+        g_f64_gpu_msg_hit = 1;
+    }
+}
+static int check_f64_gpu_refused(int rc) {
+    int ok = (rc != 0) && (g_f64_gpu_msg_hit != 0);
+    g_f64_gpu_msg_hit = 0;
+    return ok;
+}
 static void f_f64_gpu_refusals(const row *r) {
     mlx_array a=make_f64((int[]){3,4},2,11,false);
     mlx_array b=make_f64((int[]){3,4},2,17,false);
@@ -2299,44 +2311,45 @@ static void f_f64_gpu_refusals(const row *r) {
     mlx_array f32=in(r,0),out=mlx_array_new();
     mlx_array u64_cast=mlx_array_new();
     OK(mlx_astype(&u64_cast,f32,MLX_UINT64,s));
-    mlx_set_error_handler(ignore_error,NULL,NULL);
+    g_f64_gpu_msg_hit=0;
+    mlx_set_error_handler(count_f64_gpu_error,NULL,NULL);
     mlx_vector_array bvin=mlx_vector_array_new_data((mlx_array[]){col,a},2);
     mlx_vector_array bvout=mlx_vector_array_new();
     int32_t refused[34];
-    refused[0]=mlx_add(&out,a,b,s)!=0;
-    refused[1]=mlx_subtract(&out,a,b,s)!=0;
-    refused[2]=mlx_multiply(&out,a,b,s)!=0;
-    refused[3]=mlx_divide(&out,a,b,s)!=0;
-    refused[4]=mlx_power(&out,a,b,s)!=0;
-    refused[5]=mlx_negative(&out,a,s)!=0;
-    refused[6]=mlx_minimum(&out,a,b,s)!=0;
-    refused[7]=mlx_maximum(&out,a,b,s)!=0;
-    refused[8]=mlx_linspace(&out,0.0,1.0,5,MLX_FLOAT64,s)!=0;
-    refused[9]=mlx_zeros_like(&out,a,s)!=0;
-    refused[10]=mlx_astype(&out,f32,MLX_FLOAT64,s)!=0;
-    refused[11]=mlx_astype(&out,a,MLX_FLOAT32,s)!=0;
-    refused[12]=mlx_reshape(&out,a,(int[]){4,3},2,s)!=0;
-    refused[13]=mlx_transpose_axes(&out,a,(int[]){1,0},2,s)!=0;
-    refused[14]=mlx_slice(&out,a,(int[]){0,0},2,(int[]){2,2},2,(int[]){1,1},2,s)!=0;
-    refused[15]=mlx_view(&out,a,MLX_UINT64,s)!=0;
-    refused[16]=mlx_copy(&out,a,s)!=0;
-    refused[17]=mlx_broadcast_to(&out,col,(int[]){3,4},2,s)!=0;
-    refused[18]=mlx_as_strided(&out,a,(int[]){2,2},2,(int64_t[]){4,1},2,0,s)!=0;
-    refused[19]=mlx_squeeze_axes(&out,sq,(int[]){0,2},2,s)!=0;
-    refused[20]=mlx_expand_dims_axes(&out,a,(int[]){0},1,s)!=0;
-    refused[21]=mlx_swapaxes(&out,a,0,1,s)!=0;
-    refused[22]=mlx_flatten(&out,a,0,-1,s)!=0;
-    refused[23]=mlx_contiguous(&out,a,false,s)!=0;
-    refused[24]=mlx_zeros(&out,(int[]){3,4},2,MLX_FLOAT64,s)!=0;
-    refused[25]=mlx_linspace_endpoint(&out,0.0,1.0,5,false,MLX_FLOAT64,s)!=0;
-    refused[26]=mlx_zeros_like_dtype(&out,f32,MLX_FLOAT64,s)!=0;
-    refused[27]=mlx_view(&out,u64_cast,MLX_FLOAT64,s)!=0;
-    refused[28]=mlx_full(&out,(int[]){3,4},2,sc,MLX_FLOAT64,s)!=0;
-    refused[29]=mlx_transpose(&out,a,s)!=0;
-    refused[30]=mlx_expand_dims(&out,a,0,s)!=0;
-    refused[31]=mlx_squeeze(&out,sq,s)!=0;
-    refused[32]=mlx_broadcast_arrays(&bvout,bvin,s)!=0;
-    refused[33]=mlx_stop_gradient(&out,a,s)!=0;
+    refused[0]=check_f64_gpu_refused(mlx_add(&out,a,b,s));
+    refused[1]=check_f64_gpu_refused(mlx_subtract(&out,a,b,s));
+    refused[2]=check_f64_gpu_refused(mlx_multiply(&out,a,b,s));
+    refused[3]=check_f64_gpu_refused(mlx_divide(&out,a,b,s));
+    refused[4]=check_f64_gpu_refused(mlx_power(&out,a,b,s));
+    refused[5]=check_f64_gpu_refused(mlx_negative(&out,a,s));
+    refused[6]=check_f64_gpu_refused(mlx_minimum(&out,a,b,s));
+    refused[7]=check_f64_gpu_refused(mlx_maximum(&out,a,b,s));
+    refused[8]=check_f64_gpu_refused(mlx_linspace(&out,0.0,1.0,5,MLX_FLOAT64,s));
+    refused[9]=check_f64_gpu_refused(mlx_zeros_like(&out,a,s));
+    refused[10]=check_f64_gpu_refused(mlx_astype(&out,f32,MLX_FLOAT64,s));
+    refused[11]=check_f64_gpu_refused(mlx_astype(&out,a,MLX_FLOAT32,s));
+    refused[12]=check_f64_gpu_refused(mlx_reshape(&out,a,(int[]){4,3},2,s));
+    refused[13]=check_f64_gpu_refused(mlx_transpose_axes(&out,a,(int[]){1,0},2,s));
+    refused[14]=check_f64_gpu_refused(mlx_slice(&out,a,(int[]){0,0},2,(int[]){2,2},2,(int[]){1,1},2,s));
+    refused[15]=check_f64_gpu_refused(mlx_view(&out,a,MLX_UINT64,s));
+    refused[16]=check_f64_gpu_refused(mlx_copy(&out,a,s));
+    refused[17]=check_f64_gpu_refused(mlx_broadcast_to(&out,col,(int[]){3,4},2,s));
+    refused[18]=check_f64_gpu_refused(mlx_as_strided(&out,a,(int[]){2,2},2,(int64_t[]){4,1},2,0,s));
+    refused[19]=check_f64_gpu_refused(mlx_squeeze_axes(&out,sq,(int[]){0,2},2,s));
+    refused[20]=check_f64_gpu_refused(mlx_expand_dims_axes(&out,a,(int[]){0},1,s));
+    refused[21]=check_f64_gpu_refused(mlx_swapaxes(&out,a,0,1,s));
+    refused[22]=check_f64_gpu_refused(mlx_flatten(&out,a,0,-1,s));
+    refused[23]=check_f64_gpu_refused(mlx_contiguous(&out,a,false,s));
+    refused[24]=check_f64_gpu_refused(mlx_zeros(&out,(int[]){3,4},2,MLX_FLOAT64,s));
+    refused[25]=check_f64_gpu_refused(mlx_linspace_endpoint(&out,0.0,1.0,5,false,MLX_FLOAT64,s));
+    refused[26]=check_f64_gpu_refused(mlx_zeros_like_dtype(&out,f32,MLX_FLOAT64,s));
+    refused[27]=check_f64_gpu_refused(mlx_view(&out,u64_cast,MLX_FLOAT64,s));
+    refused[28]=check_f64_gpu_refused(mlx_full(&out,(int[]){3,4},2,sc,MLX_FLOAT64,s));
+    refused[29]=check_f64_gpu_refused(mlx_transpose(&out,a,s));
+    refused[30]=check_f64_gpu_refused(mlx_expand_dims(&out,a,0,s));
+    refused[31]=check_f64_gpu_refused(mlx_squeeze(&out,sq,s));
+    refused[32]=check_f64_gpu_refused(mlx_broadcast_arrays(&bvout,bvin,s));
+    refused[33]=check_f64_gpu_refused(mlx_stop_gradient(&out,a,s));
     mlx_set_error_handler(report_error,NULL,NULL);
     emit_ints(r->id,refused,34);
     mlx_vector_array_free(bvout); mlx_vector_array_free(bvin);
@@ -2404,7 +2417,8 @@ static void f_f64_astype_oor(const row *r) {
     note_input(r,MLX_FLOAT64);
     const double vals[18]={
         200.5,-1.5,1e10,-1e10,(double)NAN,40000.0,-40000.0,3e9,-3e9,
-        -3e9,3e9,-40000.0,40000.0,(double)NAN,-1e10,1e10,-1.5,200.5};
+        1e19,-1e19,9223372036854775808.0,-9223372036854777856.0,
+        18446744073709551616.0,(double)INFINITY,-(double)INFINITY,-0.0,0.0};
     mlx_array a=mlx_array_new_data(vals,(int[]){18},1,MLX_FLOAT64);
     RUN(mlx_astype(&y,a,(mlx_dtype)r->param,cpu_s));
     release(a);
@@ -2415,7 +2429,14 @@ static void f_f64_maxmin_tail(const row *r) {
     double av[5]={1.0,1.0,1.0,1.0,0.0};
     double bv[5]={1.0,1.0,1.0,1.0,-0.0};
     if(r->param==1){ av[4]=-0.0; bv[4]=0.0; }
-    else if(r->param==2 || r->param==3){ av[4]=na.d; bv[4]=nb.d; }
+    else if(r->param==2 || r->param==3){
+        // Cover both-NaN pairs at SIMD lanes 0..3 (both sign orders) and tail index 4.
+        av[0]=na.d; bv[0]=nb.d;
+        av[1]=nb.d; bv[1]=na.d;
+        av[2]=na.d; bv[2]=nb.d;
+        av[3]=nb.d; bv[3]=na.d;
+        av[4]=na.d; bv[4]=nb.d;
+    }
     mlx_array a=mlx_array_new_data(av,(int[]){5},1,MLX_FLOAT64);
     mlx_array b=mlx_array_new_data(bv,(int[]){5},1,MLX_FLOAT64);
     if(r->param==0 || r->param==2) RUN(mlx_maximum(&y,a,b,cpu_s));
@@ -2481,8 +2502,8 @@ static void f_f64_power_layout(const row *r) {
 static void f_f64_astype_bf16_round(const row *r) {
     note_input(r,MLX_FLOAT64);
     const double vals[8]={
-        0x1.01p0, 0x1.0100008p0, 0x1.00ffff8p0, -0x1.0100008p0,
-        0x1.03p0, 3.3895313892515355e38, -0.0, (double)NAN};
+        1.0117187490686774, -1.0117187490686774, 0x1.01p0, 0x1.0100008p0,
+        0x1.00ffff8p0, 3.3895313892515355e38, -0.0, (double)NAN};
     mlx_array a=mlx_array_new_data(vals,(int[]){8},1,MLX_FLOAT64);
     RUN(mlx_astype(&y,a,MLX_BFLOAT16,cpu_s));
     release(a);
