@@ -1652,12 +1652,9 @@ pub fn parseShorthandSpec(
             errdefer a.free(lib);
             const symbol = try a.dupe(u8, "qs_backend_plugin_init_v3");
             errdefer a.free(symbol);
-            // Keep compiler caches out of the installed package and its scan.
-            dep.build_cmd = try std.fmt.allocPrint(a, "zig build {s} -Doptimize=ReleaseFast --cache-dir \"$TMPDIR/zig\"", .{entry.lib_name});
             try dep.entrypoints.put(a, ep, .{ .library = lib, .symbol = symbol });
-        } else {
-            dep.build_cmd = try std.fmt.allocPrint(a, "zig build {s} -Doptimize=ReleaseFast", .{entry.lib_name});
         }
+        dep.build_cmd = try std.fmt.allocPrint(a, "zig build {s} -Doptimize=ReleaseFast", .{entry.lib_name});
         dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
         return dep;
     }
