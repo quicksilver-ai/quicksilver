@@ -287,10 +287,11 @@ pub const RunState = struct {
                 .extern_gate => |spec| {
                     for (spec.owner_rows, 0..) |orow, oi| {
                         if (self.extern_owner_hits[ri][oi] == 0) {
+                            const label = orow.plg_row_id orelse if (orow.decl.len > 0) orow.decl else "prefixes";
                             const msg = try std.fmt.allocPrint(
                                 allocator,
                                 "row '{s}' extern owner row for '{s}' ({s}) has 0 hits",
-                                .{ row.id, orow.path, orow.plg_row_id },
+                                .{ row.id, orow.path, label },
                             );
                             defer allocator.free(msg);
                             try report.addFinding(allocator, orow.path, 1, 1, "ZC-STALE", msg, "");
@@ -456,6 +457,7 @@ const Walker = struct {
     has_literal_arg_rule: bool = false,
     has_std_path_gate_rule: bool = false,
     has_extern_gate_rule: bool = false,
+    has_import_member_gate_rule: bool = false,
     has_no_inline_asm_rule: bool = false,
     has_no_error_dropping_handlers_rule: bool = false,
     has_no_method_on_call_result_rule: bool = false,
@@ -471,7 +473,7 @@ const Walker = struct {
     all_fns: std.ArrayListUnmanaged(PubFnDecl) = .empty,
 
     fn needsTokenTables(self: *const Walker) bool {
-        return self.has_name_rule or self.has_untrusted_git_rule or self.has_receiver_calls_rule or self.has_literal_arg_rule or self.has_std_path_gate_rule or self.has_extern_gate_rule or self.has_no_inline_asm_rule or self.has_no_error_dropping_handlers_rule or self.has_no_method_on_call_result_rule;
+        return self.has_name_rule or self.has_untrusted_git_rule or self.has_receiver_calls_rule or self.has_literal_arg_rule or self.has_std_path_gate_rule or self.has_extern_gate_rule or self.has_import_member_gate_rule or self.has_no_inline_asm_rule or self.has_no_error_dropping_handlers_rule or self.has_no_method_on_call_result_rule;
     }
 
     fn tokInTest(self: *const Walker, tok: Ast.TokenIndex) bool {
@@ -860,7 +862,7 @@ const Walker = struct {
                                     }
                                 }
                             },
-                            .names_only_in_owners, .align_only_names, .strings_only_in_owners, .strings_match_only_in_owners, .no_binop_on_field, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result, .error_path_coverage => {},
+                            .names_only_in_owners, .align_only_names, .strings_only_in_owners, .strings_match_only_in_owners, .no_binop_on_field, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result, .error_path_coverage => {},
                         }
                     }
                 }
@@ -928,7 +930,7 @@ const Walker = struct {
                                         try self.emitRowHit(ri, main_tok, decoded, msg);
                                     }
                                 },
-                                .no_builtin, .no_embed_suffixes, .names_only_in_owners, .align_only_names, .no_binop_on_field, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result, .error_path_coverage => {},
+                                .no_builtin, .no_embed_suffixes, .names_only_in_owners, .align_only_names, .no_binop_on_field, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result, .error_path_coverage => {},
                             }
                         }
                     }
@@ -1014,7 +1016,7 @@ const Walker = struct {
                             try self.emitRowHitAtDecl(ri, nt.tok, cur_decl, nt.name, msg);
                         }
                     },
-                    .no_builtin, .no_embed_suffixes, .strings_only_in_owners, .strings_match_only_in_owners, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result, .error_path_coverage => {},
+                    .no_builtin, .no_embed_suffixes, .strings_only_in_owners, .strings_match_only_in_owners, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result, .error_path_coverage => {},
                 }
             }
         }
@@ -1574,41 +1576,81 @@ const Walker = struct {
         }
     }
 
+    fn startsWithAnyPrefix(name: []const u8, prefixes: []const []const u8) bool {
+        for (prefixes) |p| {
+            if (std.mem.startsWith(u8, name, p)) return true;
+        }
+        return false;
+    }
+
+    fn isEnclosingVarDeclPub(
+        scratch: std.mem.Allocator,
+        tree: *const Ast,
+        pm: *const ast.ParentMap,
+        node: Ast.Node.Index,
+        target_decl: []const u8,
+    ) !bool {
+        var cur = node;
+        while (pm.parents[@backingInt(cur)].unwrap()) |p| {
+            if (isVarDeclTag(tree.nodeTag(p))) {
+                if (tree.fullVarDecl(p)) |vd| {
+                    const name_tok = vd.ast.mut_token + 1;
+                    const nm = try ast.decodeIdent(scratch, tree.tokenSlice(name_tok));
+                    if (std.mem.eql(u8, nm, target_decl)) {
+                        return vd.visib_token != null and tree.tokenTag(vd.visib_token.?) == .keyword_pub;
+                    }
+                }
+            }
+            cur = p;
+        }
+        return false;
+    }
+
     fn checkExternSymbol(
         self: *Walker,
         row_i: usize,
         spec: root.ExternGate,
+        pm: *const ast.ParentMap,
+        node: Ast.Node.Index,
         tok: Ast.TokenIndex,
         cur_decl: []const u8,
         sym_name: []const u8,
         is_pub: bool,
     ) !void {
+        if (spec.match_prefixes.len > 0 and !startsWithAnyPrefix(sym_name, spec.match_prefixes)) return;
+
         for (spec.owner_rows, 0..) |orow, oi| {
             if (!sitePathMatches(self.rel_path, orow.path)) continue;
-            const plg_ri = self.findRowIndexById(orow.plg_row_id) orelse {
-                const msg = try std.fmt.allocPrint(
-                    self.allocator,
-                    "extern owner row for '{s}' references unknown row '{s}'",
-                    .{ orow.path, orow.plg_row_id },
-                );
-                defer self.allocator.free(msg);
-                try self.emitUnallowableHit(row_i, tok, cur_decl, msg);
-                return;
-            };
-            const plg_spec = switch (self.rows[plg_ri].rule) {
-                .names_only_in_owners => |ns| ns,
-                else => {
+            if (orow.decl.len > 0 and !declMatches(cur_decl, orow.decl)) continue;
+
+            const name_matched = if (orow.plg_row_id) |plg_id| blk: {
+                const plg_ri = self.findRowIndexById(plg_id) orelse {
                     const msg = try std.fmt.allocPrint(
                         self.allocator,
-                        "extern owner row for '{s}' references non-name row '{s}'",
-                        .{ orow.path, orow.plg_row_id },
+                        "extern owner row for '{s}' references unknown row '{s}'",
+                        .{ orow.path, plg_id },
                     );
                     defer self.allocator.free(msg);
                     try self.emitUnallowableHit(row_i, tok, cur_decl, msg);
                     return;
-                },
-            };
-            if (matchersMatch(plg_spec.names, sym_name) and !matchersMatch(plg_spec.exclude, sym_name)) {
+                };
+                const plg_spec = switch (self.rows[plg_ri].rule) {
+                    .names_only_in_owners => |ns| ns,
+                    else => {
+                        const msg = try std.fmt.allocPrint(
+                            self.allocator,
+                            "extern owner row for '{s}' references non-name row '{s}'",
+                            .{ orow.path, plg_id },
+                        );
+                        defer self.allocator.free(msg);
+                        try self.emitUnallowableHit(row_i, tok, cur_decl, msg);
+                        return;
+                    },
+                };
+                break :blk matchersMatch(plg_spec.names, sym_name) and !matchersMatch(plg_spec.exclude, sym_name);
+            } else startsWithAnyPrefix(sym_name, orow.prefixes);
+
+            if (name_matched) {
                 if (is_pub and !orow.allow_pub) {
                     const msg = try std.fmt.allocPrint(
                         self.allocator,
@@ -1618,6 +1660,18 @@ const Walker = struct {
                     defer self.allocator.free(msg);
                     try self.emitUnallowableHit(row_i, tok, cur_decl, msg);
                     return;
+                }
+                if (orow.forbid_pub_container and orow.decl.len > 0) {
+                    if (try isEnclosingVarDeclPub(self.scratch, self.tree, pm, node, orow.decl)) {
+                        const msg = try std.fmt.allocPrint(
+                            self.allocator,
+                            "extern owner container '{s}' in '{s}' must not be 'pub'",
+                            .{ orow.decl, orow.path },
+                        );
+                        defer self.allocator.free(msg);
+                        try self.emitUnallowableHit(row_i, tok, cur_decl, msg);
+                        return;
+                    }
                 }
                 self.state.extern_owner_hits[row_i][oi] += 1;
                 return;
@@ -1688,7 +1742,7 @@ const Walker = struct {
                             };
                             const sym_name = try ast.decodeIdent(ctx.walker.scratch, tree.tokenSlice(name_tok));
                             const cur_decl = ctx.walker.tokDecl(name_tok);
-                            try ctx.walker.checkExternSymbol(ctx.row_i, ctx.spec, name_tok, cur_decl, sym_name, is_pub);
+                            try ctx.walker.checkExternSymbol(ctx.row_i, ctx.spec, ctx.pm, node, name_tok, cur_decl, sym_name, is_pub);
                         },
                         .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
                             const vd = tree.fullVarDecl(node) orelse return true;
@@ -1698,7 +1752,7 @@ const Walker = struct {
                             const name_tok = vd.ast.mut_token + 1;
                             const sym_name = try ast.decodeIdent(ctx.walker.scratch, tree.tokenSlice(name_tok));
                             const cur_decl = ctx.walker.tokDecl(name_tok);
-                            try ctx.walker.checkExternSymbol(ctx.row_i, ctx.spec, name_tok, cur_decl, sym_name, is_pub);
+                            try ctx.walker.checkExternSymbol(ctx.row_i, ctx.spec, ctx.pm, node, name_tok, cur_decl, sym_name, is_pub);
                         },
                         .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
                             if (!std.mem.eql(u8, tree.tokenSlice(main_tok), "@extern")) return true;
@@ -1717,7 +1771,7 @@ const Walker = struct {
                             switch (try extractExternName(ctx.walker.scratch, tree, params[1])) {
                                 .literal => |lit| {
                                     const is_pub = isPubExternBuiltin(tree, ctx.pm, node);
-                                    try ctx.walker.checkExternSymbol(ctx.row_i, ctx.spec, lit.tok, cur_decl, lit.name, is_pub);
+                                    try ctx.walker.checkExternSymbol(ctx.row_i, ctx.spec, ctx.pm, node, lit.tok, cur_decl, lit.name, is_pub);
                                 },
                                 .non_literal => |tok| {
                                     try ctx.walker.emitUnallowableHit(
@@ -1743,6 +1797,200 @@ const Walker = struct {
                 .pm = pm,
             };
             try ast.walk(self.scratch, self.tree, &cctx, Hooks);
+        }
+    }
+
+    fn evalImportMemberGateRules(self: *Walker, pm: *const ast.ParentMap) !void {
+        if (!self.has_import_member_gate_rule) return;
+
+        for (self.rows, 0..) |row, ri| {
+            const spec = switch (row.rule) {
+                .import_member_gate => |s| s,
+                else => continue,
+            };
+            if (!pathInScope(self.rel_path, row.scope)) continue;
+            if (self.isOwnedHere(row, "")) continue;
+
+            for (spec.import_modules) |mod_name| {
+                const mod_aliases = try analyzeImportAliases(
+                    self.scratch,
+                    self.tree,
+                    pm,
+                    self.tok_in_test,
+                    row.include_tests,
+                    mod_name,
+                    false,
+                );
+                for (mod_aliases.escaped_imports) |esc| {
+                    try self.emitUnallowableHit(ri, esc.tok, self.tokDecl(esc.tok), esc.reason);
+                }
+                for (mod_aliases.shadowed_sites) |sh| {
+                    const msg = try std.fmt.allocPrint(
+                        self.allocator,
+                        "shadowing restricted @import(\"{s}\") alias '{s}' is forbidden",
+                        .{ mod_name, sh.name },
+                    );
+                    defer self.allocator.free(msg);
+                    try self.emitUnallowableHit(ri, sh.tok, self.tokDecl(sh.tok), msg);
+                }
+                if (mod_aliases.alias_names.len == 0 and mod_aliases.direct_import_nodes.len == 0) continue;
+
+                const Ctx = struct {
+                    walker: *Walker,
+                    row_i: usize,
+                    include_tests: bool,
+                    spec: root.ImportMemberGate,
+                    mod_name: []const u8,
+                    mod_aliases: *const ImportAliases,
+                    pm: *const ast.ParentMap,
+
+                    fn matchesRecv(self_ctx: *const @This(), recv: Ast.Node.Index) !bool {
+                        const u = ast.unwrapParens(self_ctx.walker.tree, recv);
+                        return switch (self_ctx.walker.tree.nodeTag(u)) {
+                            .identifier => blk: {
+                                const nm = try ast.decodeIdent(
+                                    self_ctx.walker.scratch,
+                                    self_ctx.walker.tree.tokenSlice(self_ctx.walker.tree.nodeMainToken(u)),
+                                );
+                                break :blk listContains(self_ctx.mod_aliases.alias_names, nm);
+                            },
+                            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => blk: {
+                                const m = (try importModuleName(self_ctx.walker.scratch, self_ctx.walker.tree, u)) orelse break :blk false;
+                                break :blk std.mem.eql(u8, m, self_ctx.mod_name);
+                            },
+                            else => false,
+                        };
+                    }
+
+                    fn isCallCallee(self_ctx: *const @This(), n: Ast.Node.Index) bool {
+                        const step = parentStripping(self_ctx.walker.tree, self_ctx.pm, n, true) orelse return false;
+                        var cbuf: [1]Ast.Node.Index = undefined;
+                        if (self_ctx.walker.tree.fullCall(&cbuf, step.parent)) |fc| {
+                            return fc.ast.fn_expr == step.child;
+                        }
+                        return false;
+                    }
+                };
+                const Hooks = struct {
+                    pub fn enter(ctx: *Ctx, node: Ast.Node.Index) !bool {
+                        const tree = ctx.walker.tree;
+                        const main_tok = tree.nodeMainToken(node);
+                        if (!ctx.include_tests and ctx.walker.tokInTest(main_tok)) return true;
+
+                        switch (tree.nodeTag(node)) {
+                            .identifier => {
+                                const nm = try ast.decodeIdent(ctx.walker.scratch, tree.tokenSlice(main_tok));
+                                if (!listContains(ctx.mod_aliases.alias_names, nm)) return true;
+                                const step = parentStripping(tree, ctx.pm, node, true) orelse {
+                                    const msg = try std.fmt.allocPrint(
+                                        ctx.walker.allocator,
+                                        "restricted @import(\"{s}\") alias '{s}' may not escape member access / @hasDecl / @typeInfo",
+                                        .{ ctx.mod_name, nm },
+                                    );
+                                    defer ctx.walker.allocator.free(msg);
+                                    try ctx.walker.emitUnallowableHit(ctx.row_i, main_tok, ctx.walker.tokDecl(main_tok), msg);
+                                    return true;
+                                };
+                                const allowed_pos = switch (tree.nodeTag(step.parent)) {
+                                    .field_access => tree.nodeData(step.parent).node_and_token[0] == step.child,
+                                    .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => blk: {
+                                        const bname = tree.tokenSlice(tree.nodeMainToken(step.parent));
+                                        var pbuf: [2]Ast.Node.Index = undefined;
+                                        const params = tree.builtinCallParams(&pbuf, step.parent) orelse &.{};
+                                        break :blk params.len >= 1 and params[0] == step.child and
+                                            (std.mem.eql(u8, bname, "@hasDecl") or
+                                                std.mem.eql(u8, bname, "@typeInfo") or
+                                                std.mem.eql(u8, bname, "@field"));
+                                    },
+                                    else => false,
+                                };
+                                if (!allowed_pos) {
+                                    const msg = try std.fmt.allocPrint(
+                                        ctx.walker.allocator,
+                                        "restricted @import(\"{s}\") alias '{s}' may not escape member access / @hasDecl / @typeInfo",
+                                        .{ ctx.mod_name, nm },
+                                    );
+                                    defer ctx.walker.allocator.free(msg);
+                                    try ctx.walker.emitUnallowableHit(ctx.row_i, main_tok, ctx.walker.tokDecl(main_tok), msg);
+                                }
+                            },
+                            .field_access => {
+                                const pair = tree.nodeData(node).node_and_token;
+                                if (!try ctx.matchesRecv(pair[0])) return true;
+                                const field_tok = pair[1];
+                                const field_name = try ast.decodeIdent(ctx.walker.scratch, tree.tokenSlice(field_tok));
+                                const cur_decl = ctx.walker.tokDecl(field_tok);
+                                if (!startsWithAnyPrefix(field_name, ctx.spec.allowed_member_prefixes)) {
+                                    const msg = try std.fmt.allocPrint(
+                                        ctx.walker.allocator,
+                                        "forbidden member '.{s}' on @import(\"{s}\") (types/constants only)",
+                                        .{ field_name, ctx.mod_name },
+                                    );
+                                    defer ctx.walker.allocator.free(msg);
+                                    try ctx.walker.emitUnallowableHit(ctx.row_i, field_tok, cur_decl, msg);
+                                } else if (ctx.isCallCallee(node)) {
+                                    const msg = try std.fmt.allocPrint(
+                                        ctx.walker.allocator,
+                                        "calling member '.{s}' on @import(\"{s}\") is forbidden",
+                                        .{ field_name, ctx.mod_name },
+                                    );
+                                    defer ctx.walker.allocator.free(msg);
+                                    try ctx.walker.emitUnallowableHit(ctx.row_i, field_tok, cur_decl, msg);
+                                }
+                            },
+                            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                                if (!std.mem.eql(u8, tree.tokenSlice(main_tok), "@field")) return true;
+                                var pbuf: [2]Ast.Node.Index = undefined;
+                                const params = tree.builtinCallParams(&pbuf, node) orelse &.{};
+                                if (params.len < 2 or !try ctx.matchesRecv(params[0])) return true;
+                                const name_node = ast.unwrapNameExpr(tree, params[1]);
+                                const tok = tree.nodeMainToken(name_node);
+                                const cur_decl = ctx.walker.tokDecl(tok);
+                                if (try ast.decodeStringNode(ctx.walker.scratch, tree, name_node)) |field_name| {
+                                    if (!startsWithAnyPrefix(field_name, ctx.spec.allowed_member_prefixes)) {
+                                        const msg = try std.fmt.allocPrint(
+                                            ctx.walker.allocator,
+                                            "forbidden @field(..., \"{s}\") on @import(\"{s}\") (types/constants only)",
+                                            .{ field_name, ctx.mod_name },
+                                        );
+                                        defer ctx.walker.allocator.free(msg);
+                                        try ctx.walker.emitUnallowableHit(ctx.row_i, tok, cur_decl, msg);
+                                    } else if (ctx.isCallCallee(node)) {
+                                        const msg = try std.fmt.allocPrint(
+                                            ctx.walker.allocator,
+                                            "calling @field(..., \"{s}\") on @import(\"{s}\") is forbidden",
+                                            .{ field_name, ctx.mod_name },
+                                        );
+                                        defer ctx.walker.allocator.free(msg);
+                                        try ctx.walker.emitUnallowableHit(ctx.row_i, tok, cur_decl, msg);
+                                    }
+                                } else {
+                                    const msg = try std.fmt.allocPrint(
+                                        ctx.walker.allocator,
+                                        "non-literal @field on @import(\"{s}\") is forbidden (fail-closed)",
+                                        .{ctx.mod_name},
+                                    );
+                                    defer ctx.walker.allocator.free(msg);
+                                    try ctx.walker.emitUnallowableHit(ctx.row_i, tok, cur_decl, msg);
+                                }
+                            },
+                            else => {},
+                        }
+                        return true;
+                    }
+                };
+
+                var cctx: Ctx = .{
+                    .walker = self,
+                    .row_i = ri,
+                    .include_tests = row.include_tests,
+                    .spec = spec,
+                    .mod_name = mod_name,
+                    .mod_aliases = &mod_aliases,
+                    .pm = pm,
+                };
+                try ast.walk(self.scratch, self.tree, &cctx, Hooks);
+            }
         }
     }
 
@@ -3634,6 +3882,7 @@ pub fn checkBytes(
     var has_literal_arg_rule = false;
     var has_std_path_gate_rule = false;
     var has_extern_gate_rule = false;
+    var has_import_member_gate_rule = false;
     var has_no_inline_asm_rule = false;
     var has_no_error_dropping_handlers_rule = false;
     var has_no_method_on_call_result_rule = false;
@@ -3670,6 +3919,7 @@ pub fn checkBytes(
             .literal_arg => has_literal_arg_rule = true,
             .std_path_gate => has_std_path_gate_rule = true,
             .extern_gate => has_extern_gate_rule = true,
+            .import_member_gate => has_import_member_gate_rule = true,
             .no_inline_asm => has_no_inline_asm_rule = true,
             .no_error_dropping_handlers => has_no_error_dropping_handlers_rule = true,
             .no_method_on_call_result => has_no_method_on_call_result_rule = true,
@@ -3697,6 +3947,7 @@ pub fn checkBytes(
         .has_literal_arg_rule = has_literal_arg_rule,
         .has_std_path_gate_rule = has_std_path_gate_rule,
         .has_extern_gate_rule = has_extern_gate_rule,
+        .has_import_member_gate_rule = has_import_member_gate_rule,
         .has_no_inline_asm_rule = has_no_inline_asm_rule,
         .has_no_error_dropping_handlers_rule = has_no_error_dropping_handlers_rule,
         .has_no_method_on_call_result_rule = has_no_method_on_call_result_rule,
@@ -3707,7 +3958,7 @@ pub fn checkBytes(
     try walker.initTokenTables();
     try ast.walk(scratch, &tree, &walker, Walker);
 
-    var pm_opt: ?ast.ParentMap = if (has_position_rule or has_receiver_calls_rule or has_literal_arg_rule or has_std_path_gate_rule or has_extern_gate_rule or has_no_error_dropping_handlers_rule)
+    var pm_opt: ?ast.ParentMap = if (has_position_rule or has_receiver_calls_rule or has_literal_arg_rule or has_std_path_gate_rule or has_extern_gate_rule or has_import_member_gate_rule or has_no_error_dropping_handlers_rule)
         try ast.buildParents(scratch, &tree)
     else
         null;
@@ -3719,6 +3970,7 @@ pub fn checkBytes(
         try walker.evalLiteralArgRules(pm);
         try walker.evalStdPathGateRules(pm);
         try walker.evalExternGateRules(pm);
+        try walker.evalImportMemberGateRules(pm);
         try walker.evalNoErrorDroppingHandlersRules(pm);
     }
     try walker.evalNoInlineAsmRules();

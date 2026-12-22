@@ -87,6 +87,7 @@ const CoreModules = struct {
     quickformats: *std.Build.Module,
     cabi_error: *std.Build.Module,
     backend_catalog: *std.Build.Module,
+    objc_pool: *std.Build.Module,
     qd_observe: *std.Build.Module,
     capability: *std.Build.Module,
     op_contract: *std.Build.Module,
@@ -139,6 +140,7 @@ const CoreModules = struct {
             self.quickformats,
             self.cabi_error,
             self.backend_catalog,
+            self.objc_pool,
             self.qd_observe,
             self.capability,
             self.op_contract,
@@ -202,6 +204,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     });
     const cabi_error_mod = qdev_dep.module("cabi_error");
     const backend_catalog_mod = qdev_dep.module("backend_catalog");
+    const objc_pool_mod = qdev_dep.module("objc_pool");
     const qd_observe_mod = qdev_dep.module("qd_observe");
     const capability_mod = qdev_dep.module("capability");
     const devmatch_mod = qdev_dep.module("devmatch");
@@ -557,6 +560,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
             .{ .name = "backend_catalog", .module = backend_catalog_mod },
+            .{ .name = "objc_pool", .module = objc_pool_mod },
             .{ .name = "qd_observe", .module = qd_observe_mod },
             .{ .name = "capability", .module = capability_mod },
             .{ .name = "op_contract", .module = op_contract_mod },
@@ -620,6 +624,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 .{ .name = "quickformats", .module = qf_mod },
                 .{ .name = "cabi_error", .module = cabi_error_mod },
                 .{ .name = "backend_catalog", .module = backend_catalog_mod },
+                .{ .name = "objc_pool", .module = objc_pool_mod },
                 .{ .name = "qd_observe", .module = qd_observe_mod },
                 .{ .name = "capability", .module = capability_mod },
                 .{ .name = "op_contract", .module = op_contract_mod },
@@ -660,6 +665,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .quickformats = qf_mod,
         .cabi_error = cabi_error_mod,
         .backend_catalog = backend_catalog_mod,
+        .objc_pool = objc_pool_mod,
         .qd_observe = qd_observe_mod,
         .capability = capability_mod,
         .op_contract = op_contract_mod,
@@ -2502,15 +2508,103 @@ pub fn build(b: *std.Build) void {
     qdev_test_step.dependOn(&b.addRunArtifact(cabi_error_unit_tests).step);
     {
         const devmatch_unit_tests = addQsTest(b, "devmatch-unit-test", devmatch_mod, filters);
+        const objc_pool_unit_tests = addQsTest(b, "objc-pool-unit-test", core.objc_pool, filters);
         const qd_observe_unit_tests = addQsTest(b, "qd-observe-unit-test", core.qd_observe, filters);
         const capability_unit_tests = addQsTest(b, "capability-unit-test", core.capability, filters);
         const qdev_unit_tests = addQsTest(b, "quickdevice-unit-test", qdev_mod, filters);
         const qdev_tests = addQsTest(b, "quickdevice-test", qdev_dep.module("quickdevice_tests"), filters);
         qdev_test_step.dependOn(&b.addRunArtifact(devmatch_unit_tests).step);
+        qdev_test_step.dependOn(&b.addRunArtifact(objc_pool_unit_tests).step);
         qdev_test_step.dependOn(&b.addRunArtifact(qd_observe_unit_tests).step);
         qdev_test_step.dependOn(&b.addRunArtifact(capability_unit_tests).step);
         qdev_test_step.dependOn(&b.addRunArtifact(qdev_unit_tests).step);
         qdev_test_step.dependOn(&b.addRunArtifact(qdev_tests).step);
+
+        // Comptime negative-compile fixtures for objc_pool.Caller (#906, design.md §6.5).
+        const op_wf = b.addWriteFiles();
+        const op_neg_cases = [_]struct {
+            name: []const u8,
+            src: []const u8,
+            expected: []const u8,
+        }{
+            .{
+                .name = "hot-on-non-hot",
+                .src =
+                \\const objc_pool = @import("objc_pool");
+                \\const Raw = struct {
+                \\    pub fn qs_buffer_alloc() void {}
+                \\    pub fn qs_encoder_set_pso() void {}
+                \\};
+                \\const C = objc_pool.Caller(Raw, &.{"qs_encoder_set_pso"});
+                \\export fn test_fn() void {
+                \\    C.hot(.qs_buffer_alloc, .{});
+                \\}
+                \\
+                ,
+                .expected = "objc_pool.Caller.hot: 'qs_buffer_alloc' is not on hot_names; use .call() instead",
+            },
+            .{
+                .name = "call-on-hot",
+                .src =
+                \\const objc_pool = @import("objc_pool");
+                \\const Raw = struct {
+                \\    pub fn qs_buffer_alloc() void {}
+                \\    pub fn qs_encoder_set_pso() void {}
+                \\};
+                \\const C = objc_pool.Caller(Raw, &.{"qs_encoder_set_pso"});
+                \\export fn test_fn() void {
+                \\    C.call(.qs_encoder_set_pso, .{});
+                \\}
+                \\
+                ,
+                .expected = "objc_pool.Caller.call: 'qs_encoder_set_pso' is on hot_names; use .hot() instead",
+            },
+            .{
+                .name = "unknown-hot-name",
+                .src =
+                \\const objc_pool = @import("objc_pool");
+                \\const Raw = struct {
+                \\    pub fn qs_buffer_alloc() void {}
+                \\};
+                \\const C = objc_pool.Caller(Raw, &.{"qs_missing_fn"});
+                \\export fn test_fn() void {
+                \\    C.call(.qs_buffer_alloc, .{});
+                \\}
+                \\
+                ,
+                .expected = "objc_pool.Caller: hot_names entry 'qs_missing_fn' is not a decl of Raw",
+            },
+            .{
+                .name = "non-fn-decl",
+                .src =
+                \\const objc_pool = @import("objc_pool");
+                \\const Raw = struct {
+                \\    pub const not_a_fn: u32 = 7;
+                \\};
+                \\const C = objc_pool.Caller(Raw, &.{});
+                \\export fn test_fn() void {
+                \\    _ = C.call(.not_a_fn, .{});
+                \\}
+                \\
+                ,
+                .expected = "objc_pool.Caller: 'not_a_fn' is not a function declaration",
+            },
+        };
+        for (op_neg_cases) |tc| {
+            const src_path = op_wf.add(b.fmt("objc_pool_neg_{s}.zig", .{tc.name}), tc.src);
+            const mod = b.createModule(.{
+                .root_source_file = src_path,
+                .target = b.graph.host,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "objc_pool", .module = core_host.objc_pool }},
+            });
+            const obj = b.addObject(.{
+                .name = b.fmt("objc-pool-neg-{s}", .{tc.name}),
+                .root_module = mod,
+            });
+            obj.expect_errors = .{ .contains = tc.expected };
+            qdev_test_step.dependOn(&obj.step);
+        }
     }
     test_step.dependOn(qdev_test_step);
 
@@ -3225,6 +3319,86 @@ pub fn build(b: *std.Build) void {
 
     const gpu_step = b.step("gpu-test", "Run live Apple Silicon Metal + NAX GPU verification tests");
     gpu_step.dependOn(&b.addRunArtifact(gpu_tests).step);
+
+    // §6 GPU runtime autorelease-pool measurement test (#906): 4 isolated processes
+    // (QS_EAGER_V2 in {0, 1} × default / MTL_DEBUG_LAYER=1), coalescing disabled.
+    const objc_pool_gpu_step = b.step("objc-pool-gpu-test", "Run 4-process objc_pool HOT zero-autorelease GPU measurement suite (#906)");
+    if (target.result.os.tag == .macos) {
+        const op_gpu_opts_default = b.addOptions();
+        op_gpu_opts_default.addOption(bool, "expect_debug_layer", false);
+        const op_gpu_opts_dbg = b.addOptions();
+        op_gpu_opts_dbg.addOption(bool, "expect_debug_layer", true);
+
+        const op_gpu_mod = b.createModule(.{
+            .root_source_file = b.path("src/gpu_tests/objc_pool_runtime_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_test_mod },
+                .{ .name = "objc_pool", .module = core.objc_pool },
+                .{ .name = "objc_pool_gpu_opts", .module = op_gpu_opts_default.createModule() },
+            },
+        });
+        const op_gpu_exe = addQsTest(b, "objc-pool-gpu-test", op_gpu_mod, filters);
+        const op_gpu_dbg_mod = b.createModule(.{
+            .root_source_file = b.path("src/gpu_tests/objc_pool_runtime_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_test_mod },
+                .{ .name = "objc_pool", .module = core.objc_pool },
+                .{ .name = "objc_pool_gpu_opts", .module = op_gpu_opts_dbg.createModule() },
+            },
+        });
+        const op_gpu_dbg_exe = addQsTest(b, "objc-pool-gpu-test-dbg", op_gpu_dbg_mod, filters);
+        gpu_build_step.dependOn(&b.addInstallArtifact(op_gpu_exe, .{}).step);
+        gpu_build_step.dependOn(&b.addInstallArtifact(op_gpu_dbg_exe, .{}).step);
+
+        const op_gpu_cfgs = [_]struct {
+            eager_v2: []const u8,
+            debug_layer: ?[]const u8,
+        }{
+            .{ .eager_v2 = "0", .debug_layer = null },
+            .{ .eager_v2 = "1", .debug_layer = null },
+            .{ .eager_v2 = "0", .debug_layer = "1" },
+            .{ .eager_v2 = "1", .debug_layer = "1" },
+        };
+        for (op_gpu_cfgs) |cfg| {
+            const exe = if (cfg.debug_layer != null) op_gpu_dbg_exe else op_gpu_exe;
+            const run = b.addRunArtifact(exe);
+            run.setEnvironmentVariable("OBJC_DISABLE_AUTORELEASE_COALESCING", "YES");
+            run.setEnvironmentVariable("OBJC_DISABLE_AUTORELEASE_COALESCING_LRU", "YES");
+            run.setEnvironmentVariable("QS_EAGER_V2", cfg.eager_v2);
+            if (cfg.debug_layer) |dl| {
+                run.setEnvironmentVariable("MTL_DEBUG_LAYER", dl);
+            }
+            run.has_side_effects = true;
+            objc_pool_gpu_step.dependOn(&run.step);
+        }
+        gpu_step.dependOn(objc_pool_gpu_step);
+
+        // Microbenchmark for pooled vs unpooled `qs_encoder_set_bytes` and `qs_encoder_barrier_buffers` (#906).
+        const objc_pool_bench_step = b.step("objc-pool-bench", "Microbenchmark pooled vs unpooled qs_encoder_set_bytes and qs_encoder_barrier_buffers (#906)");
+        const op_bench_mod = b.createModule(.{
+            .root_source_file = b.path("src/gpu_tests/objc_pool_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_test_mod },
+                .{ .name = "objc_pool", .module = core.objc_pool },
+            },
+        });
+        const op_bench_exe = addQsTest(b, "objc-pool-bench", op_bench_mod, filters);
+        for ([_][]const u8{ "0", "1" }) |ev| {
+            const run = b.addRunArtifact(op_bench_exe);
+            run.setEnvironmentVariable("QS_EAGER_V2", ev);
+            run.has_side_effects = true;
+            objc_pool_bench_step.dependOn(&run.step);
+        }
+    }
 
     // Quantized mlx_* admission rows (#579): one process per row, so a row that panics fails alone.
     const quant_rows_exe = b.addExecutable(.{

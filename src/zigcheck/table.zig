@@ -464,6 +464,13 @@ pub const computed_allow = [_]Allow{
         .remover = "none: quickformats single-owner manifest key mapping (#710)",
     },
     .{
+        .site = .{ .path = "packages/quickdevice/src/objc_pool.zig", .decl = "Caller.Bound" },
+        .name = "@field",
+        .count = 1,
+        .reason = "single-owner comptime dispatch lookup in objc_pool.Caller (#906)",
+        .remover = "none: objc_pool autorelease-pool call boundary (#906)",
+    },
+    .{
         .site = .{ .path = "packages/quickformats/src/layout.zig", .decl = "Declared" },
         .name = "@Struct",
         .count = 1,
@@ -3693,34 +3700,6 @@ pub const rows = [_]Row{
                 .remover = "none: non-filesystem libc process exit hook",
             },
             .{
-                .site = .{ .path = "packages/quickdevice/src/observe.zig", .decl = "c_ffi.qd_observe" },
-                .name = "qd_observe",
-                .count = 1,
-                .reason = "quickdevice C observer FFI entry point",
-                .remover = "none: quickdevice C FFI",
-            },
-            .{
-                .site = .{ .path = "packages/quickdevice/src/observe.zig", .decl = "c_ffi.qd_observe_device" },
-                .name = "qd_observe_device",
-                .count = 1,
-                .reason = "quickdevice C observer FFI entry point",
-                .remover = "none: quickdevice C FFI",
-            },
-            .{
-                .site = .{ .path = "packages/quickdevice/src/observe.zig", .decl = "c_ffi.qd_observe_all" },
-                .name = "qd_observe_all",
-                .count = 1,
-                .reason = "quickdevice C observer FFI entry point",
-                .remover = "none: quickdevice C FFI",
-            },
-            .{
-                .site = .{ .path = "packages/quickdevice/src/observe.zig", .decl = "c_ffi.qd_observe_parse_os_version" },
-                .name = "qd_observe_parse_os_version",
-                .count = 1,
-                .reason = "quickdevice C observer FFI entry point",
-                .remover = "none: quickdevice C FFI",
-            },
-            .{
                 .site = .{ .path = "packages/quickdevice/src/probe.zig", .decl = "macos_ffi.sysctlbyname" },
                 .name = "sysctlbyname",
                 .count = 1,
@@ -3965,6 +3944,8 @@ pub const rows = [_]Row{
                 .exempt_prefixes = &.{"packages/fsopen/"},
                 .owner_rows = &.{
                     .{ .path = "src/backend/metal.zig", .plg_row_id = "PLG-METAL-C", .allow_pub = true },
+                    .{ .path = "packages/quickdevice/src/observe.zig", .decl = "c_ffi", .prefixes = &.{"qd_"}, .allow_pub = true, .forbid_pub_container = true },
+                    .{ .path = "packages/quickdevice/src/objc_pool.zig", .decl = "raw_pool", .prefixes = &.{"objc_"}, .allow_pub = false, .forbid_pub_container = true },
                     .{ .path = "src/plugin_boundary.zig", .plg_row_id = "PLG-DLOPEN", .allow_pub = false },
                 },
             },
@@ -8873,6 +8854,132 @@ pub const rows = [_]Row{
         },
     },
     .{
+        // Single-owner ObjC autorelease-pool call boundary (#906): every extern declaration or
+        // `@extern` matching the Metal / quickdevice / objc runtime symbol prefixes (including
+        // inside `test` blocks) must live inside the private raw containers owned by `objc_pool.Caller`.
+        .id = "OBJC-POOL-1",
+        .added_by = "objc-pool-906",
+        .scope = &.{""},
+        .owners = &.{},
+        .allow = &.{},
+        .include_tests = true,
+        .rule = .{
+            .extern_gate = .{
+                .match_prefixes = &.{
+                    "qs_metal_",
+                    "qs_device_",
+                    "qs_queue_",
+                    "qs_buffer_",
+                    "qs_library_",
+                    "qs_precompiled_",
+                    "qs_pipeline_",
+                    "qs_shared_event_",
+                    "qs_cmdbuf_",
+                    "qs_encoder_",
+                    "qd_",
+                    "objc_",
+                },
+                .owner_rows = &.{
+                    .{
+                        .path = "src/backend/metal.zig",
+                        .decl = "c_raw",
+                        .prefixes = &.{
+                            "qs_metal_",
+                            "qs_device_",
+                            "qs_queue_",
+                            "qs_buffer_",
+                            "qs_library_",
+                            "qs_precompiled_",
+                            "qs_pipeline_",
+                            "qs_shared_event_",
+                            "qs_cmdbuf_",
+                            "qs_encoder_",
+                        },
+                        .allow_pub = true,
+                        .forbid_pub_container = true,
+                    },
+                    .{
+                        .path = "src/backend/metal.zig",
+                        .decl = "c_raw_probes",
+                        .prefixes = &.{
+                            "qs_metal_",
+                            "qs_device_",
+                            "qs_queue_",
+                            "qs_buffer_",
+                            "qs_library_",
+                            "qs_precompiled_",
+                            "qs_pipeline_",
+                            "qs_shared_event_",
+                            "qs_cmdbuf_",
+                            "qs_encoder_",
+                        },
+                        .allow_pub = true,
+                        .forbid_pub_container = true,
+                    },
+                    .{
+                        .path = "packages/quickdevice/src/observe.zig",
+                        .decl = "c_ffi",
+                        .prefixes = &.{"qd_"},
+                        .allow_pub = true,
+                        .forbid_pub_container = true,
+                    },
+                    .{
+                        .path = "packages/quickdevice/src/objc_pool.zig",
+                        .decl = "raw_pool",
+                        .prefixes = &.{"objc_"},
+                        .allow_pub = false,
+                        .forbid_pub_container = true,
+                    },
+                },
+            },
+        },
+    },
+    .{
+        // Single-owner ObjC autorelease-pool call boundary (#906): translate-c modules `qs_metal_c`
+        // and `qd_observe_c` may only be used for types/constants (`Qs*`, `QS_*`, `Qd*`, `QD_*`)
+        // and `@hasDecl`/`@typeInfo`, never for C function member access or alias escape.
+        .id = "OBJC-POOL-2",
+        .added_by = "objc-pool-906",
+        .scope = &.{""},
+        .owners = &.{},
+        .allow = &.{},
+        .include_tests = true,
+        .rule = .{
+            .import_member_gate = .{
+                .import_modules = &.{ "qs_metal_c", "qd_observe_c" },
+                .allowed_member_prefixes = &.{ "Qs", "QS_", "Qd", "QD_" },
+            },
+        },
+    },
+    .{
+        // Single-owner ObjC autorelease-pool call boundary (#906): confine `c_raw`, `c_raw_probes`,
+        // and `c_ffi` identifiers to their own declarations and `objc_pool.Caller` instantiations.
+        .id = "OBJC-POOL-3",
+        .added_by = "objc-pool-906",
+        .scope = &.{ "src/backend/metal.zig", "packages/quickdevice/src/observe.zig" },
+        .owners = &.{
+            .{ .path = "src/backend/metal.zig", .decl = "c_raw" },
+            .{ .path = "src/backend/metal.zig", .decl = "c_raw_probes" },
+            .{ .path = "src/backend/metal.zig", .decl = "C" },
+            .{ .path = "src/backend/metal.zig", .decl = "CP" },
+            .{ .path = "src/backend/metal.zig", .decl = "CP_measure" },
+            .{ .path = "src/backend/metal.zig", .decl = "C_bench" },
+            .{ .path = "packages/quickdevice/src/observe.zig", .decl = "c_ffi" },
+            .{ .path = "packages/quickdevice/src/observe.zig", .decl = "C" },
+        },
+        .allow = &.{},
+        .include_tests = true,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "c_raw" },
+                    .{ .exact = "c_raw_probes" },
+                    .{ .exact = "c_ffi" },
+                },
+            },
+        },
+    },
+    .{
         .id = "EP-1-quickpack",
         .added_by = "#962",
         .scope = &.{"packages/quickpack/src/"},
@@ -8929,6 +9036,7 @@ pub const rows = [_]Row{
                     "packages/quickdevice/src/tests.zig",
                     "packages/quickdevice/src/cabi_error.zig",
                     "packages/quickdevice/src/devmatch.zig",
+                    "packages/quickdevice/src/objc_pool.zig",
                     "packages/quickdevice/src/observe.zig",
                     "packages/quickdevice/src/capability.zig",
                 },

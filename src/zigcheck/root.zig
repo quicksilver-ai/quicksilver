@@ -156,22 +156,40 @@ pub const StdPathGate = struct {
     allowed_paths: []const StdPathEntry,
 };
 
-/// D5 owner row for `ExternGate` (`FS-N5`): allows extern declarations in `path` whose
-/// symbol name matches the `names_only_in_owners` list of `plg_row_id` (and nothing else).
+/// D5 owner row for `ExternGate` (`FS-N5` / `OBJC-POOL-1`): allows extern declarations in `path`
+/// whose symbol name matches either the `names_only_in_owners` list of `plg_row_id` or one of
+/// `prefixes` (and optionally restricted to declarations under `decl`).
 /// An owner row with 0 hits fails with `ZC-STALE`.
 pub const ExternOwnerRow = struct {
     path: []const u8,
-    plg_row_id: []const u8,
-    /// When true, `pub extern` declarations matching `plg_row_id` are permitted (e.g. `metal.zig`).
+    plg_row_id: ?[]const u8 = null,
+    /// Optional declaration path prefix (e.g. `"c_raw"`, `"c_ffi"`, `"raw_pool"`).
+    decl: []const u8 = "",
+    /// Symbol-name prefixes allowed when `plg_row_id` is null.
+    prefixes: []const []const u8 = &.{},
+    /// When true, `pub extern` declarations matching this owner row are permitted (e.g. `metal.zig`).
     allow_pub: bool = false,
+    /// When true and `decl` is non-empty, the enclosing container declaration named `decl` must not be `pub`.
+    forbid_pub_container: bool = false,
 };
 
 /// Whole-repository deny-by-default gate over every `extern` symbol declaration (`extern "..." fn|var|const`,
-/// bare `extern fn|var|const`) and `@extern(...)` (`FS-N5`, #755 rev 2.2).
+/// bare `extern fn|var|const`) and `@extern(...)` (`FS-N5`, #755 rev 2.2; `OBJC-POOL-1`, #906).
 /// `extern struct`, `extern union`, and `extern enum` are layout types and not sites.
 pub const ExternGate = struct {
     exempt_prefixes: []const []const u8 = &.{},
+    /// When non-empty, only extern symbols matching one of these prefixes are checked by this row.
+    /// Unnamed extern fn declarations and non-literal `@extern` `.name` still fail closed.
+    match_prefixes: []const []const u8 = &.{},
     owner_rows: []const ExternOwnerRow = &.{},
+};
+
+/// Restricts member access on `@import(mod)` aliases (and direct `@import(mod).x`) to approved
+/// member-name prefixes (types/constants only, never called), refusing fn-decl access,
+/// non-literal `@field`, and alias escapes outside `@hasDecl` / `@typeInfo` (`OBJC-POOL-2`, #906).
+pub const ImportMemberGate = struct {
+    import_modules: []const []const u8,
+    allowed_member_prefixes: []const []const u8,
 };
 
 /// One callee checked by `LiteralArg` (0-based argument index of the required struct literal).
@@ -255,6 +273,7 @@ pub const Rule = union(enum) {
     literal_arg: LiteralArg,
     std_path_gate: StdPathGate,
     extern_gate: ExternGate,
+    import_member_gate: ImportMemberGate,
     no_inline_asm: void,
     no_error_dropping_handlers: NoErrorDroppingHandlers,
     no_method_on_call_result: NoMethodOnCallResult,
