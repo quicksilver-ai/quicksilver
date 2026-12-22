@@ -1175,6 +1175,21 @@ pub const Manifest = struct {
         }
     }
 
+    /// Builds the single-root manifest view hashed by `requestDigest`, carrying the root
+    /// manifest's `license_policy` so a policy change invalidates retained sibling roots
+    /// until a full install re-checks every package (#466 P19, D-L1).
+    pub fn requestViewForDep(self: *const Manifest, a: Allocator, dep: *const DepSpec, buf: *[1]DepSpec) Manifest {
+        var deps: std.ArrayList(DepSpec) = .initBuffer(buf);
+        deps.appendAssumeCapacity(dep.*);
+        return .{
+            .allocator = a,
+            .name = dep.name,
+            .version = dep.name,
+            .deps = deps,
+            .license_policy = self.license_policy,
+        };
+    }
+
     pub fn serialize(self: *const Manifest, allocator: Allocator) ![]u8 {
         return self.serializeOrder(allocator, true);
     }
