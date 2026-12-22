@@ -29,8 +29,8 @@ pub fn source(comptime name: []const u8) []const u8 {
     @compileError("kernel unit not in KERNEL_UNITS: " ++ name);
 }
 
-pub const EXPECTED_DEV_GRAPH_COUNT: usize = 26;
-pub const EXPECTED_AOT_GRAPH_COUNT: usize = 26;
+pub const EXPECTED_DEV_GRAPH_COUNT: usize = 42;
+pub const EXPECTED_AOT_GRAPH_COUNT: usize = 42;
 
 // Single-owner exports of canonical NAX INT8 nodes and graphs.
 pub const node_int8_dense_act_loader = graphs.node_int8_dense_act_loader;
@@ -227,50 +227,31 @@ test "quickgroup-nax-int8: all NAX INT8 graphs bind .act source_loader, use nax_
         try std.testing.expect(std.mem.eql(u8, second_buf, "w_q") or std.mem.eql(u8, second_buf, "w_gu") or std.mem.eql(u8, second_buf, "w_packed") or std.mem.eql(u8, second_buf, "w_nibbles"));
     }
 
-    // Swappable in-TGP quant, MoE, Wave-31B GEMV, and epilogue graphs belong to KernelGroup.nax_int8.
-    const expected_nax_int8_ids = [_][]const u8{
-        "nax_int8_gemm_hint4l_g16_bf16",
-        "nax_int8_gemm_hint8_packed_bf16",
-        "nax_int8_gemm_q8_0_bf16",
-        "nax_int8_gemm_hint4l_g16_residual_bf16",
-        "nax_int8_gemm_b256f_bias_bf16",
-        "nax_int8_gemm_hint4m_g32_bf16",
-        "nax_int8_gemm_mxfp4_bf16",
-        "nax_int8_gemm_mxfp4_split_bf16",
-        "nax_int8_moe_i8_b256f_bf16",
-        "nax_int8_moe_i8_b256f_scatter_f32",
-        "nax_int8_moe_hint4l_g16_bf16",
-        "nax_int8_moe_hint4l_g16_scatter_f32",
-        "nax_int8_moe_hint4m_g32_bf16",
-        "nax_int8_moe_hint8_packed_bf16",
-        "nax_int8_moe_mxfp4_bf16",
-        "nax_int8_moe_mxfp4_scatter_f32",
-        "nax_int8_moe_mxfp4_split_bf16",
-        "nax_int8_moe_mxfp4_split_scatter_f32",
-        "nax_int8_gemv_i8_b256f_m1_bf16",
-        "nax_int8_gemv_i8_b256f_m4_bf16",
-        "nax_int8_gemv_hint8_packed_m1_bf16",
-        "nax_int8_gemv_hint4l_g16_m1_bf16",
-        "nax_int8_gemv_hint4l_g16_m1_residual_bf16",
-        "nax_int8_gemv_hint4m_g32_m1_bf16",
-        "nax_int8_gemv_mxfp4_m1_bf16",
-        "nax_int8_gemv_mxfp4_split_m1_bf16",
-    };
-    inline for (expected_nax_int8_ids) |gid| {
-        try std.testing.expectEqual(fusion.contract.KernelGroup.nax_int8, graphs.graphGroup(gid));
+    // Every NAX INT8 graph in `DEVICE_SMOKE_GRAPHS` and `PHASE1_AOT_MATRIX` carries the single
+    // canonical `KernelGroup.nax_int8` tag (no split `.qwen4` vs `.nax_int8` tags, #520 MM-1).
+    inline for (NAX_INT8_SINGLE_GRAPHS) |g| {
+        try std.testing.expectEqual(fusion.contract.KernelGroup.nax_int8, graphs.graphGroup(g.single.id()));
     }
+    try std.testing.expectEqual(
+        fusion.contract.KernelGroup.nax_int8,
+        graphs.graphGroup(graphs.graph_nax_gemm_i8_b256f_splitk2.two_stage.id),
+    );
 
     var dev_nax_int8: usize = 0;
     inline for (graphs.DEVICE_SMOKE_GRAPHS) |entry| {
-        if (entry.group == .nax_int8) dev_nax_int8 += 1;
+        try std.testing.expectEqual(fusion.contract.KernelGroup.nax_int8, entry.group);
+        dev_nax_int8 += 1;
     }
     try std.testing.expectEqual(EXPECTED_DEV_GRAPH_COUNT, dev_nax_int8);
+    try std.testing.expectEqual(graphs.DEVICE_SMOKE_GRAPHS.len, dev_nax_int8);
 
     var aot_nax_int8: usize = 0;
     inline for (graphs.PHASE1_AOT_MATRIX) |entry| {
-        if (entry.group == .nax_int8) aot_nax_int8 += 1;
+        try std.testing.expectEqual(fusion.contract.KernelGroup.nax_int8, entry.group);
+        aot_nax_int8 += 1;
     }
     try std.testing.expectEqual(EXPECTED_AOT_GRAPH_COUNT, aot_nax_int8);
+    try std.testing.expectEqual(graphs.PHASE1_AOT_MATRIX.len, aot_nax_int8);
 
     // Two-stage Split-K graph stage 1 also binds .act and uses nax_int8/ headers.
     const s1 = graphs.graph_nax_gemm_i8_b256f_splitk2.two_stage.stage1;

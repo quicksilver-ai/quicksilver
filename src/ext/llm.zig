@@ -31,12 +31,7 @@ const KernelBundle = device.KernelBundle;
 const gate_up_entry = "qs_llm_fused_gate_up_bf16";
 
 fn resolveGroupMathMode(kind: device.BackendKind, declared: kg_llm.UnitMathMode) types.MathMode {
-    return switch (metal_units.llmUnitMathMode(kind == .metal, declared)) {
-        .fast => .fast,
-        .precise => .precise,
-        .relaxed => .relaxed,
-        .mlx_safe => .mlx_safe,
-    };
+    return metal_units.llmUnitMathMode(kind == .metal, declared);
 }
 
 pub fn groupLlmCoreBundle(kind: device.BackendKind, fn_name_z: [:0]const u8) KernelBundle {

@@ -1378,12 +1378,14 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         .{ .src = kg_elem.NN_SDPA_MSL, .fn_z = "qs_elem_rope_bf16", .mode = .precise },
         .{ .src = kg_ops.COPY_MSL, .fn_z = "qs_embed_take_bf16", .mode = .precise },
         .{ .src = kg_ops.LAYOUT_MSL, .fn_z = "qs_elemwise_bf16", .mode = .precise },
-        .{ .src = kg_ops.NORM_REDUCE_MSL, .fn_z = "qs_rms_norm_bf16", .mode = .precise },
+        .{ .src = kg_ops.NORM_REDUCE_MSL, .fn_z = "qs_rms_norm_bf16", .mode = .mlx_safe },
         .{ .src = kg_ops.MATMUL_MLX_MSL, .fn_z = "qs_bf16_mlx_gemv_nt_m1_bf16", .mode = .precise },
         .{ .src = kg_ops.MATMUL_MSL, .fn_z = "qs_bf16_gemm_nt", .mode = .precise },
         .{ .src = kg_ops.MATMUL_MSL, .fn_z = "qs_bf16_gemm_nt", .mode = .fast },
         .{ .src = kg_ops.SDPA_MSL, .fn_z = "qs_dense_sdpa_mlx_bf16", .mode = .precise },
     };
+    const m32_lv = qs.metal_units.MetalStd.metal3_2.langVer();
+    const m40_lv = qs.metal_units.MetalStd.metal4_0.langVer();
     for (ops_checks) |chk| {
         _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = chk.fn_z,
@@ -1394,7 +1396,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
             ctx.dev.raw,
             chk.src.ptr,
             chk.src.len,
-            ctx.dev.info.api_version,
+            m32_lv,
             @intFromEnum(chk.mode),
         }));
         checks_run += 1;
@@ -1411,7 +1413,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         ctx.dev.raw,
         core_b.msl_source.?.ptr,
         core_b.msl_source.?.len,
-        ctx.dev.info.api_version,
+        m32_lv,
         @intFromEnum(qs.types.MathMode.precise),
     }));
     checks_run += 1;
@@ -1425,7 +1427,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         ctx.dev.raw,
         kg_llm.ARGMAX_PARTIALS_MSL.ptr,
         kg_llm.ARGMAX_PARTIALS_MSL.len,
-        ctx.dev.info.api_version,
+        m32_lv,
         @intFromEnum(qs.types.MathMode.precise),
     }));
     checks_run += 1;
@@ -1436,7 +1438,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         ctx.dev.raw,
         tr_b.msl_source.?.ptr,
         tr_b.msl_source.?.len,
-        ctx.dev.info.api_version,
+        m32_lv,
         @intFromEnum(qs.types.MathMode.mlx_safe),
     }));
     checks_run += 1;
@@ -1452,7 +1454,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         ctx.dev.raw,
         kg_fusion.rdna_routing_ref.standalone_msl.MOE_GROUP_DEDUP_MSL.ptr,
         kg_fusion.rdna_routing_ref.standalone_msl.MOE_GROUP_DEDUP_MSL.len,
-        ctx.dev.info.api_version,
+        m32_lv,
         @intFromEnum(qs.types.MathMode.precise),
     }));
     checks_run += 1;
@@ -1466,7 +1468,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         ctx.dev.raw,
         kg_fusion.rdna_routing_ref.standalone_msl.HEAD_PICK_MSL.ptr,
         kg_fusion.rdna_routing_ref.standalone_msl.HEAD_PICK_MSL.len,
-        ctx.dev.info.api_version,
+        m32_lv,
         @intFromEnum(qs.types.MathMode.precise),
     }));
     checks_run += 1;
@@ -1482,7 +1484,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         ctx.dev.raw,
         fmt_msl.ptr,
         fmt_msl.len,
-        ctx.dev.info.api_version,
+        m32_lv,
         @intFromEnum(qs.types.MathMode.precise),
     }));
     checks_run += 1;
@@ -1498,7 +1500,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         ctx.dev.raw,
         fmt_quant_msl.ptr,
         fmt_quant_msl.len,
-        ctx.dev.info.api_version,
+        m32_lv,
         @intFromEnum(qs.types.MathMode.precise),
     }));
     checks_run += 1;
@@ -1514,7 +1516,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         ctx.dev.raw,
         smoke_msl.ptr,
         smoke_msl.len,
-        ctx.dev.info.api_version,
+        m32_lv,
         @intFromEnum(qs.types.MathMode.precise),
     }));
     checks_run += 1;
@@ -1532,7 +1534,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
             ctx.dev.raw,
             accum_src.ptr,
             accum_src.len,
-            ctx.dev.info.api_version,
+            m32_lv,
             @intFromEnum(mode),
         }));
         checks_run += 1;
@@ -1562,7 +1564,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
                     ctx.dev.raw,
                     chk.src.ptr,
                     chk.src.len,
-                    ctx.dev.info.api_version,
+                    m40_lv,
                     @intFromEnum(mode),
                 }));
                 checks_run += 1;
@@ -1577,13 +1579,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         if (!u.is_generated or u.aot != .precompiled) continue;
         if (u.metal_std == .metal4_0 and !has_nax) continue;
         const fn_z = u.fn_name orelse return error.MissingGeneratedFnName;
-        for (u.modes) |mu_mode| {
-            const rt_mode: qs.types.MathMode = switch (mu_mode) {
-                .fast => .fast,
-                .precise => .precise,
-                .relaxed => .relaxed,
-                .mlx_safe => .mlx_safe,
-            };
+        for (u.modes) |rt_mode| {
             _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
                 .fn_name_z = fn_z,
                 .msl_source = u.source,
@@ -1593,7 +1589,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
                 ctx.dev.raw,
                 u.source.ptr,
                 u.source.len,
-                ctx.dev.info.api_version,
+                u.metal_std.langVer(),
                 @intFromEnum(rt_mode),
             }));
             checks_run += 1;
@@ -1608,21 +1604,21 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         ctx.dev.raw,
         fusion_gen.smoke_map_identity_metal_msl.ptr,
         fusion_gen.smoke_map_identity_metal_msl.len,
-        ctx.dev.info.api_version,
+        m32_lv,
         @intFromEnum(fusion_gen.smoke_map_identity_metal_math_mode),
     }));
     try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw,
         fusion_gen.wave2_silu_bf16_metal_msl.ptr,
         fusion_gen.wave2_silu_bf16_metal_msl.len,
-        ctx.dev.info.api_version,
+        m32_lv,
         @intFromEnum(fusion_gen.wave2_silu_bf16_metal_math_mode),
     }));
     try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw,
         fusion_gen.wave2_moe_weighted_gather_reduce_metal_msl.ptr,
         fusion_gen.wave2_moe_weighted_gather_reduce_metal_msl.len,
-        ctx.dev.info.api_version,
+        m32_lv,
         @intFromEnum(fusion_gen.wave2_moe_weighted_gather_reduce_metal_math_mode),
     }));
     if (has_nax) {
@@ -1630,35 +1626,35 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
             ctx.dev.raw,
             fusion_gen.nax_gemm_i8_b256f_bf16_metal_msl.ptr,
             fusion_gen.nax_gemm_i8_b256f_bf16_metal_msl.len,
-            ctx.dev.info.api_version,
+            m40_lv,
             @intFromEnum(fusion_gen.nax_gemm_i8_b256f_bf16_metal_math_mode),
         }));
         try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
             fusion_gen.nax_bf16_gemm_nt_bf16_metal_msl.ptr,
             fusion_gen.nax_bf16_gemm_nt_bf16_metal_msl.len,
-            ctx.dev.info.api_version,
+            m40_lv,
             @intFromEnum(fusion_gen.nax_bf16_gemm_nt_bf16_metal_math_mode),
         }));
         try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
             fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_msl.ptr,
             fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_msl.len,
-            ctx.dev.info.api_version,
+            m40_lv,
             @intFromEnum(fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_math_mode),
         }));
         try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
             fusion_gen.nax_bf16_gemm_mxfp4_split_bf16_metal_msl.ptr,
             fusion_gen.nax_bf16_gemm_mxfp4_split_bf16_metal_msl.len,
-            ctx.dev.info.api_version,
+            m40_lv,
             @intFromEnum(fusion_gen.nax_bf16_gemm_mxfp4_split_bf16_metal_math_mode),
         }));
         try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
             fusion_gen.nax_int8_gemm_mxfp4_split_bf16_metal_msl.ptr,
             fusion_gen.nax_int8_gemm_mxfp4_split_bf16_metal_msl.len,
-            ctx.dev.info.api_version,
+            m40_lv,
             @intFromEnum(fusion_gen.nax_int8_gemm_mxfp4_split_bf16_metal_math_mode),
         }));
     }
@@ -1707,6 +1703,9 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
     const misses_before = mc.C.call(.qs_library_precompiled_miss_count, .{});
     const has_nax = try checkOptionalNaxSection(ctx.dev.info, "metal_units A1 production getters NAX");
 
+    const m32_lv = qs.metal_units.MetalStd.metal3_2.langVer();
+    const m40_lv = qs.metal_units.MetalStd.metal4_0.langVer();
+
     inline for ([_]struct { order: qs.types.MathOrder, mode: qs.types.MathMode }{
         .{ .order = .fast_lossless, .mode = .fast },
         .{ .order = .mlx, .mode = .precise },
@@ -1719,7 +1718,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
             ctx.dev.raw,
             kg_ops.MATMUL_MSL.ptr,
             kg_ops.MATMUL_MSL.len,
-            ctx.dev.info.api_version,
+            m32_lv,
             @intFromEnum(tc.mode),
         }));
 
@@ -1730,7 +1729,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 ctx.dev.raw,
                 qs.ops.NAX_OPS_MSL.ptr,
                 qs.ops.NAX_OPS_MSL.len,
-                ctx.dev.info.api_version,
+                m40_lv,
                 @intFromEnum(tc.mode),
             }));
 
@@ -1740,7 +1739,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 ctx.dev.raw,
                 qs.mlx_nax_gemm.THIN_SOURCE.ptr,
                 qs.mlx_nax_gemm.THIN_SOURCE.len,
-                ctx.dev.info.api_version,
+                m40_lv,
                 @intFromEnum(tc.mode),
             }));
 
@@ -1750,7 +1749,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 ctx.dev.raw,
                 qs.mlx_nax_qmm.SOURCE.ptr,
                 qs.mlx_nax_qmm.SOURCE.len,
-                ctx.dev.info.api_version,
+                m40_lv,
                 @intFromEnum(tc.mode),
             }));
 
@@ -1760,7 +1759,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 ctx.dev.raw,
                 qs.ops.NAX_OPS_MSL.ptr,
                 qs.ops.NAX_OPS_MSL.len,
-                ctx.dev.info.api_version,
+                m40_lv,
                 @intFromEnum(tc.mode),
             }));
 
@@ -1770,7 +1769,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 ctx.dev.raw,
                 qs.mlx_nax_sdpa.SOURCE.ptr,
                 qs.mlx_nax_sdpa.SOURCE.len,
-                ctx.dev.info.api_version,
+                m40_lv,
                 @intFromEnum(tc.mode),
             }));
         }
@@ -1897,11 +1896,33 @@ test "gpu: fc-specialize T1-T5 and function-constant specialization across MSL, 
     );
     try std.testing.expect(std.mem.indexOf(u8, ctx.dev.vt.lastError(), "fc_mul") != null);
 
-    // T5 (P07): Precompiled library registered for `(fc_probe_msl, .fast)`; request a function name
-    // that exists in NEITHER library -> `qs_library_is_precompiled` MUST stay 1 (cache not replaced).
+    // T5 (P07 + #520 MM-1):
+    // 1. Registering for a mismatched `lang_ver` MUST NOT match via wildcard (runtime JIT compiles instead).
+    const mismatch_msl = fc_probe_msl ++ "\n// mismatch_lang_ver_probe\n";
+    const mismatch_sha = qs.metal_units.sourceSha256(mismatch_msl);
+    const mismatch_lv: u32 = if (ctx.dev.info.api_version == 0x00030002) 0x00030001 else 0x00030002;
+    try std.testing.expectEqual(@as(c_int, 0), qs.backend.metal.c.C.call(.qs_library_register_precompiled, .{
+        &mismatch_sha,
+        mismatch_lv,
+        probe_entry.math_mode,
+        probe_entry.metallib.ptr,
+        probe_entry.metallib.len,
+    }));
+    const p_mismatch = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, mismatch_msl, "fc_opt_k", .fast);
+    try std.testing.expectEqual(@as(u32, 15), try RunOne.exec(&ctx, p_mismatch, &out_buf, out_u32, tt));
+    try std.testing.expectEqual(@as(c_int, 0), qs.backend.metal.c.C.call(.qs_library_is_precompiled, .{
+        ctx.dev.raw,
+        mismatch_msl.ptr,
+        mismatch_msl.len,
+        ctx.dev.info.api_version,
+        @intFromEnum(qs.MathMode.fast),
+    }));
+
+    // 2. Exact `lang_ver` hits the precompiled library; requesting a missing function fails closed
+    //    without mixed-path JIT fallback or cache eviction (`qs_library_is_precompiled` stays 1).
     try std.testing.expectEqual(@as(c_int, 0), qs.backend.metal.c.C.call(.qs_library_register_precompiled, .{
         &probe_entry.source_sha256,
-        probe_entry.lang_ver,
+        ctx.dev.info.api_version,
         probe_entry.math_mode,
         probe_entry.metallib.ptr,
         probe_entry.metallib.len,
@@ -1927,4 +1948,149 @@ test "gpu: fc-specialize T1-T5 and function-constant specialization across MSL, 
         ctx.dev.info.api_version,
         @intFromEnum(qs.MathMode.fast),
     }));
+}
+
+test "gpu: #520 MM-1 T4 AOT precompiled vs runtime JIT bit-exact parity and MTLMathFloatingPointFunctionsPrecise" {
+    const precompiled_metallibs = @import("precompiled_metallibs");
+    if (!precompiled_metallibs.precompile_enabled) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const kg_ops = @import("quickgroup_ops");
+    var ctx = qs.Context.init(allocator) catch |err| return common.handleMissingDevice(err);
+    defer ctx.deinit();
+
+    const mc = qs.backend.metal.c;
+    const m32_lv = qs.metal_units.MetalStd.metal3_2.langVer();
+
+    // 1. T4 (design §9.12): compile a cataloged Metal 3.2 unit (`kg_ops_norm_reduce`) as-is
+    //    (AOT precompiled hit) and with one trailing newline appended (different SHA -> runtime JIT),
+    //    run `qs_rms_norm_bf16` on identical inputs, and verify bit-identical BF16 outputs.
+    const aot_src = kg_ops.NORM_REDUCE_MSL;
+    const jit_src = try std.mem.concat(allocator, u8, &.{ aot_src, "\n" });
+    defer allocator.free(jit_src);
+
+    const pso_aot = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, aot_src, "qs_rms_norm_bf16", .mlx_safe);
+    const pso_jit = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_rms_norm_bf16",
+        .msl_source = jit_src,
+        .math_mode = .mlx_safe,
+    });
+    try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
+        ctx.dev.raw, aot_src.ptr, aot_src.len, m32_lv, @intFromEnum(qs.MathMode.mlx_safe),
+    }));
+    try std.testing.expectEqual(@as(c_int, 0), mc.C.call(.qs_library_is_precompiled, .{
+        ctx.dev.raw, jit_src.ptr, jit_src.len, ctx.dev.info.api_version, @intFromEnum(qs.MathMode.mlx_safe),
+    }));
+
+    const rows: u32 = 4;
+    const cols: u32 = 128;
+    const n_elems: usize = rows * cols;
+    var x_buf = try ctx.allocBuffer(n_elems * @sizeOf(u16));
+    defer x_buf.deinit();
+    var w_buf = try ctx.allocBuffer(cols * @sizeOf(u16));
+    defer w_buf.deinit();
+    var out_aot_buf = try ctx.allocBuffer(n_elems * @sizeOf(u16));
+    defer out_aot_buf.deinit();
+    var out_jit_buf = try ctx.allocBuffer(n_elems * @sizeOf(u16));
+    defer out_jit_buf.deinit();
+
+    const x_u16 = x_buf.sliceAs(u16, n_elems).?;
+    const w_u16 = w_buf.sliceAs(u16, cols).?;
+    for (0..n_elems) |i| {
+        const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(i % 29)) - 14)) * 0.1375;
+        x_u16[i] = qs.types.f32ToBf16(v);
+    }
+    for (0..cols) |j| {
+        const w: f32 = 0.75 + @as(f32, @floatFromInt(j % 17)) * 0.03125;
+        w_u16[j] = qs.types.f32ToBf16(w);
+    }
+
+    const RmsParams = extern struct { m: u32, h: u32, eps: f32, has_weight: u32 };
+    const params: RmsParams = .{ .m = rows, .h = cols, .eps = 1e-6, .has_weight = 1 };
+    const tt = qs.op_contract.mintTestTicket();
+
+    inline for (.{ .{ pso_aot, &out_aot_buf }, .{ pso_jit, &out_jit_buf } }) |run| {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try enc.bindPipeline(tt, run[0]);
+        try enc.setBufferHeld(x_buf.raw, x_buf.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(w_buf.raw, w_buf.ownerHold().?, 0, 1);
+        try enc.setBufferHeld(run[1].raw, run[1].ownerHold().?, 0, 2);
+        try enc.setBytes(&params, @sizeOf(RmsParams), 3);
+        try enc.launchThreadgroups(tt, .{ rows, 1, 1 }, .{ 256, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    try std.testing.expectEqualSlices(u16, out_aot_buf.sliceAs(u16, n_elems).?, out_jit_buf.sliceAs(u16, n_elems).?);
+
+    // 2. Hardware proof of `MTLMathFloatingPointFunctionsPrecise` under `.precise` vs
+    //    `MTLMathFloatingPointFunctionsFast` under `.mlx_safe` / `.fast` (design §9.5).
+    //    At x = -14.0f, `metal::precise::exp` and `metal::fast::exp` differ by multiple ULPs
+    //    on Apple Silicon (exact IEEE exp vs exp2(x * log2e)).
+    const fp_probe_src =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void qs_mm1_fp32_fn_probe(
+        \\    device const float* inp [[buffer(0)]],
+        \\    device float* out_default [[buffer(1)]],
+        \\    device float* out_precise [[buffer(2)]],
+        \\    device float* out_fast [[buffer(3)]],
+        \\    uint tid [[thread_position_in_grid]]) {
+        \\    if (tid == 0u) {
+        \\        const float x = inp[0];
+        \\        out_default[0] = exp(x);
+        \\        out_precise[0] = metal::precise::exp(x);
+        \\        out_fast[0] = metal::fast::exp(x);
+        \\    }
+        \\}
+        \\
+    ;
+    const p_fp_prec = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, fp_probe_src, "qs_mm1_fp32_fn_probe", .precise);
+    const p_fp_mlx = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, fp_probe_src, "qs_mm1_fp32_fn_probe", .mlx_safe);
+
+    var inp_b = try ctx.allocBuffer(16);
+    defer inp_b.deinit();
+    var def_b = try ctx.allocBuffer(16);
+    defer def_b.deinit();
+    var prc_b = try ctx.allocBuffer(16);
+    defer prc_b.deinit();
+    var fst_b = try ctx.allocBuffer(16);
+    defer fst_b.deinit();
+    inp_b.sliceAs(f32, 1).?[0] = -14.0;
+
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try enc.bindPipeline(tt, p_fp_prec);
+        try enc.setBufferHeld(inp_b.raw, inp_b.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(def_b.raw, def_b.ownerHold().?, 0, 1);
+        try enc.setBufferHeld(prc_b.raw, prc_b.ownerHold().?, 0, 2);
+        try enc.setBufferHeld(fst_b.raw, fst_b.ownerHold().?, 0, 3);
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    const def_prec_bits: u32 = @bitCast(def_b.sliceAs(f32, 1).?[0]);
+    const ref_prec_bits: u32 = @bitCast(prc_b.sliceAs(f32, 1).?[0]);
+    const ref_fast_bits: u32 = @bitCast(fst_b.sliceAs(f32, 1).?[0]);
+    try std.testing.expect(ref_prec_bits != ref_fast_bits);
+    try std.testing.expectEqual(ref_prec_bits, def_prec_bits);
+
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try enc.bindPipeline(tt, p_fp_mlx);
+        try enc.setBufferHeld(inp_b.raw, inp_b.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(def_b.raw, def_b.ownerHold().?, 0, 1);
+        try enc.setBufferHeld(prc_b.raw, prc_b.ownerHold().?, 0, 2);
+        try enc.setBufferHeld(fst_b.raw, fst_b.ownerHold().?, 0, 3);
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    const def_mlx_bits: u32 = @bitCast(def_b.sliceAs(f32, 1).?[0]);
+    try std.testing.expectEqual(ref_fast_bits, def_mlx_bits);
 }

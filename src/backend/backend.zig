@@ -11,6 +11,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 pub const catalog = @import("backend_catalog");
+pub const math_mode = @import("math_mode");
 pub const quickdevice = @import("quickdevice");
 const qs_config = @import("../config.zig");
 const capability = @import("capability");

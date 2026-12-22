@@ -108,6 +108,7 @@ const CoreModules = struct {
     quickgroup_llm: *std.Build.Module,
     quickgroup_ops: *std.Build.Module,
     quickgroup_nax: *std.Build.Module,
+    math_mode: *std.Build.Module,
     metal_units: *std.Build.Module,
     metal_units_host: ?*std.Build.Module,
     quickgroup_common_header_host: ?*std.Build.Module,
@@ -161,6 +162,7 @@ const CoreModules = struct {
             self.quickgroup_llm,
             self.quickgroup_ops,
             self.quickgroup_nax,
+            self.math_mode,
             self.metal_units,
             self.qs_metal_c,
             self.precompiled_metallibs,
@@ -331,7 +333,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     const fusion_msl_root_lp: std.Build.LazyPath = opts.fusion_metal_units orelse blk: {
         const stub_wf = b.addWriteFiles();
         break :blk stub_wf.add("fusion_metal_units_stub.zig",
-            \\pub const MathMode = enum { fast, precise, relaxed, mlx_safe };
+            \\pub const MathMode = enum { fast, precise, mlx_safe };
             \\pub const MetalStd = enum { metal3_2, metal4_0 };
             \\pub const UnitSpec = struct {
             \\    name: []const u8,
@@ -356,11 +358,22 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod }},
     });
 
+    const math_mode_create: std.Build.Module.CreateOptions = .{
+        .root_source_file = b.path("src/backend/math_mode.zig"),
+        .target = opts.target,
+        .optimize = opts.optimize,
+    };
+    const math_mode_mod = if (opts.export_modules)
+        b.addModule("math_mode", math_mode_create)
+    else
+        b.createModule(math_mode_create);
+
     const metal_units_create: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("src/metal_units.zig"),
         .target = opts.target,
         .optimize = opts.optimize,
         .imports = &.{
+            .{ .name = "math_mode", .module = math_mode_mod },
             .{ .name = "quickgroup_elem", .module = kg_elem_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "quickgroup_ops", .module = kg_ops_mod },
@@ -446,11 +459,17 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .optimize = .ReleaseFast,
             .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
         });
+        const math_mode_host = b.createModule(.{
+            .root_source_file = b.path("src/backend/math_mode.zig"),
+            .target = host,
+            .optimize = .ReleaseFast,
+        });
         const metal_units_host = b.createModule(.{
             .root_source_file = b.path("src/metal_units.zig"),
             .target = host,
             .optimize = .ReleaseFast,
             .imports = &.{
+                .{ .name = "math_mode", .module = math_mode_host },
                 .{ .name = "quickgroup_elem", .module = kg_elem_host },
                 .{ .name = "quickgroup_llm", .module = kg_llm_host },
                 .{ .name = "quickgroup_ops", .module = kg_ops_host },
@@ -484,6 +503,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             kg_attn_msl_host,
             kg_fusion_msl_host,
             kg_fusion_standalone_msl_host,
+            math_mode_host,
             metal_units_host,
             aot_mod,
         }) catch @panic("OOM");
@@ -588,6 +608,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "quickgroup_ops", .module = kg_ops_mod },
             .{ .name = "quickgroup_nax", .module = kg_nax_mod },
+            .{ .name = "math_mode", .module = math_mode_mod },
             .{ .name = "metal_units", .module = metal_units_mod },
             .{ .name = "qs_metal_c", .module = qs_metal_c_mod },
             .{ .name = "precompiled_metallibs", .module = precompiled_mod },
@@ -652,6 +673,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 .{ .name = "quickgroup_llm", .module = kg_llm_mod },
                 .{ .name = "quickgroup_ops", .module = kg_ops_mod },
                 .{ .name = "quickgroup_nax", .module = kg_nax_mod },
+                .{ .name = "math_mode", .module = math_mode_mod },
                 .{ .name = "metal_units", .module = metal_units_mod },
                 .{ .name = "qs_metal_c", .module = qs_metal_c_test },
                 .{ .name = "precompiled_metallibs", .module = precompiled_mod },
@@ -703,6 +725,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .quickgroup_llm = kg_llm_mod,
         .quickgroup_ops = kg_ops_mod,
         .quickgroup_nax = kg_nax_mod,
+        .math_mode = math_mode_mod,
         .metal_units = metal_units_mod,
         .metal_units_host = metal_units_host_opt,
         .quickgroup_common_header_host = kg_hdr_host_opt,
@@ -1688,6 +1711,10 @@ pub fn build(b: *std.Build) void {
     const op_contract_unit_tests = addQsTest(b, "op-contract-unit-test", op_contract_mod, filters);
     const run_op_contract_unit = b.addRunArtifact(op_contract_unit_tests);
     test_step.dependOn(&run_op_contract_unit.step);
+
+    const math_mode_unit_tests = addQsTest(b, "math-mode-unit-test", core.math_mode, filters);
+    const run_math_mode_unit = b.addRunArtifact(math_mode_unit_tests);
+    test_step.dependOn(&run_math_mode_unit.step);
 
     const core_unit_tests = addQsTest(b, "quicksilver-core-unit-test", qs_test_mod, filters);
     const run_core_unit = b.addRunArtifact(core_unit_tests);
@@ -2914,6 +2941,7 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "math_mode", .module = core_host.math_mode },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
             .{ .name = "quickgroup_common", .module = kg_common_host_mod },
             .{ .name = "nax_int8_graphs", .module = kg_nax_int8_graphs_host_mod },

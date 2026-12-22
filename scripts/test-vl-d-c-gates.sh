@@ -221,11 +221,14 @@ env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$mock_dev" \
 rm -f "$mock_state/argv_log_path"
 if [ "$rc" -eq 0 ] \
    && [ -s "$TMP/c06m/out/precompiled_metallibs.zig" ] \
-   && grep -Fq -- "-isysroot $mock_sdk -std=metal3.2 -O2 -fmetal-math-mode=safe -DQS_REQUIRE_PRECISE=1 -c" "$argv_log" \
-   && grep -Fq -- "-isysroot $mock_sdk -std=metal3.2 -O2 -fmetal-math-mode=safe -DQS_REQUIRE_PRECISE=1 -DQS_FP_CONTRACT_ON=1 -c" "$argv_log" \
-   && grep -Fq -- "-isysroot $mock_sdk -std=metal4.0 -O2 -fmetal-math-mode=fast -DQS_FAST_MATH=1 -c" "$argv_log" \
+   && grep -Fq -- "-isysroot $mock_sdk -std=metal3.2 -O2 -fmetal-math-mode=safe -fmetal-math-fp32-functions=precise -DQS_REQUIRE_PRECISE=1 -c" "$argv_log" \
+   && grep -Fq -- "-isysroot $mock_sdk -std=metal3.2 -O2 -fmetal-math-mode=safe -fmetal-math-fp32-functions=fast -DQS_REQUIRE_PRECISE=1 -DQS_FP_CONTRACT_ON=1 -c" "$argv_log" \
+   && grep -Fq -- "-isysroot $mock_sdk -std=metal4.0 -O2 -fmetal-math-mode=fast -fmetal-math-fp32-functions=fast -DQS_FAST_MATH=1 -c" "$argv_log" \
+   && grep -Fq -- ".lang_ver = 0x00030002," "$TMP/c06m/out/precompiled_metallibs.zig" \
+   && grep -Fq -- ".lang_ver = 0x00040000," "$TMP/c06m/out/precompiled_metallibs.zig" \
+   && ! grep -Fq -- ".lang_ver = 0x00000000," "$TMP/c06m/out/precompiled_metallibs.zig" \
    && ! grep -Fq -- "-mmacosx-version-min=" "$argv_log"; then
-  pass "B-T8 qs-aot passes exact compileOptions flags, -isysroot, JIT-matching macros, and omits -mmacosx-version-min downgrade"
+  pass "B-T8 qs-aot passes exact math_mode.zig flags, -isysroot, exact lang_ver (no 0 wildcard), and omits -mmacosx-version-min downgrade"
 else
   fail "B-T8 compileOptions flags/macros" "rc=$rc argv=$(cat "$argv_log" 2>/dev/null) err=$(cat "$TMP/c06m.err" 2>/dev/null)"
 fi
@@ -293,19 +296,17 @@ else
 fi
 reset_mock_state
 
-# C06ab: relaxed mode under legacy_fast_math fallback fails closed (no mislabelled math_mode=2 entry).
+# C06ab: deleted `relaxed` mode fails closed unconditionally in qs-aot (D3 / #520 MM-1).
 mkdir -p "$TMP/c06ab"
-sed 's/^math_flag_kind=.*/math_flag_kind=legacy_fast_math/' "$TMP/c06m/pr.txt" > "$TMP/c06ab/legacy_pr.txt"
 rc_rel=0
 env -u CI -u QS_REQUIRE_METAL_AOT PATH="$empty_bin:/usr/bin:/bin" \
-  "$QS_AOT" "$TMP/c06ab/out" --identity-file "$TMP/c06m/id.txt" --probe-file "$TMP/c06ab/legacy_pr.txt" \
+  "$QS_AOT" "$TMP/c06ab/out" --identity-file "$TMP/c06m/id.txt" --probe-file "$TMP/c06m/pr.txt" \
   --test-unit "rel.metal:relaxed:metal3.2:$TMP/src/good.metal" \
   >"$TMP/c06ab.out" 2>"$TMP/c06ab.err" || rc_rel=$?
-if [ "$rc_rel" -ne 0 ] && grep -Fq "refusing mislabelled entry" "$TMP/c06ab.err" \
-   && [ ! -e "$TMP/c06ab/out/precompiled_metallibs.zig" ]; then
-  pass "C06ab relaxed mode under legacy_fast_math fallback fails closed"
+if [ "$rc_rel" -ne 0 ] && [ ! -e "$TMP/c06ab/out/precompiled_metallibs.zig" ]; then
+  pass "C06ab deleted relaxed mode fails closed unconditionally"
 else
-  fail "C06ab relaxed under legacy_fast_math" "rc=$rc_rel err=$(cat "$TMP/c06ab.err" 2>/dev/null)"
+  fail "C06ab deleted relaxed mode" "rc=$rc_rel err=$(cat "$TMP/c06ab.err" 2>/dev/null)"
 fi
 
 echo "VL-D C / qs-aot gates: ${PASS} passed, ${FAIL} failed"

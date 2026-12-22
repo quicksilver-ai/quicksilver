@@ -38,7 +38,7 @@ extern "C" {
 enum {
     QS_MATH_FAST = 0,
     QS_MATH_PRECISE = 1,
-    QS_MATH_RELAXED = 2,
+    /* Value 2 (formerly QS_MATH_RELAXED) is deleted and never reused. */
     QS_MATH_MLX_SAFE = 3,
 };
 
@@ -102,9 +102,13 @@ QS_HIDDEN uint64_t qs_library_record_precompiled_miss(void);
 QS_HIDDEN uint64_t qs_library_precompiled_miss_count(void);
 
 enum {
-    QS_JIT_MATH_FAST = 0,
-    QS_JIT_MATH_SAFE = 1,
-    QS_JIT_MATH_RELAXED = 2,
+    QS_MTL_MATH_MODE_SAFE = 0,
+    QS_MTL_MATH_MODE_FAST = 2,
+};
+
+enum {
+    QS_MTL_FP_FUNCTIONS_FAST = 0,
+    QS_MTL_FP_FUNCTIONS_PRECISE = 1,
 };
 
 enum {
@@ -120,7 +124,8 @@ QS_HIDDEN void* qs_pipeline_compile(
     const char* fn_name,
     uint32_t lang_ver,
     int math_mode,
-    uint32_t jit_math_mode,
+    uint32_t mtl_math_mode,
+    uint32_t mtl_fp_functions,
     uint32_t macro_mask,
     const QsBackendFnConstant* constants,
     uint32_t n_constants,

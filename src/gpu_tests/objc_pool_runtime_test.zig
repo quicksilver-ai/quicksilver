@@ -105,15 +105,17 @@ test "gpu: objc_pool HOT zero-autorelease measurement (primed bare thread, contr
                 errdefer C.call(.qs_queue_release, .{queue});
                 var max_tg: u32 = 0;
                 var simd_w: u32 = 0;
+                const copts = qs.math_mode.metalCompileOptions(.fast, .metal3_2);
                 const pso = C.call(.qs_pipeline_compile, .{
                     dev,
                     TEST_MSL.ptr,
                     TEST_MSL.len,
                     "qs_objc_pool_noop",
-                    @as(u32, 0x00030002),
-                    @as(c_int, 0),
-                    @as(u32, 0),
-                    @as(u32, 0),
+                    copts.lang_ver,
+                    @as(c_int, @intFromEnum(qs.MathMode.fast)),
+                    @as(u32, @intFromEnum(copts.metal_api_math_mode)),
+                    @as(u32, @intFromEnum(copts.metal_fp_functions)),
+                    copts.macro_mask,
                     null,
                     @as(u32, 0),
                     &max_tg,
