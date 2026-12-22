@@ -3,6 +3,8 @@ name: Kernel Groups AOT
   pull_request:
     paths:
       - 'packages/groups/rdna_*/**'
+      - 'packages/groups/**/*.qk.hpp'
+      - 'packages/groups/**/*.qkh.hpp'
       - 'packages/groups/**/*.s'
       - 'packages/groups/**/*.S'
       - 'packages/groups/**/asm_contracts.tsv'
