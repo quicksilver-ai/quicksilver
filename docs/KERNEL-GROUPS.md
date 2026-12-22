@@ -1,6 +1,6 @@
 # Kernel Groups and DAG Fusion (KGDAG)
 
-Status: living design page for `quicksilver-ai/quicksilver` main, last checked against commit `849042c3` on 2026-12-21. The plan lives in epic [#221](https://github.com/quicksilver-ai/quicksilver/issues/221) (kernel groups) and issue [#223](https://github.com/quicksilver-ai/quicksilver/issues/223) (fusion). This page records what the code does now. The [Gaps](#gaps) section is the one list of what is not done.
+Status: living design page for `quicksilver-ai/quicksilver` main, last checked against commit `849042c3` (the `rdna_sampling` rows against `a071a8cf`) on 2026-12-21. The plan lives in epic [#221](https://github.com/quicksilver-ai/quicksilver/issues/221) (kernel groups) and issue [#223](https://github.com/quicksilver-ai/quicksilver/issues/223) (fusion). This page records what the code does now. The [Gaps](#gaps) section is the one list of what is not done.
 
 Editing rule: this page names the file that owns each set the code grows (cores, loaders, store hooks, graphs, weight formats, counts) and never copies its members. It may list closed enums, such as core kinds, slot names, rule tags and math-mode tags.
 
@@ -67,7 +67,7 @@ Each directory under `packages/groups/` is one group. Each group's `quickpack.ya
 | `ops` | `quickgroup-ops` | Foundation compute kernels, originally moved without change from `src/metal/qs_ops.metal`. | metal | Imported by the runtime; precompiled |
 | `nax` | `quickgroup-nax` | Metal 4.0 NAX GEMM, SDPA and QMM kernels, originally moved without change from `src/metal/`. They are not fusion cores. | metal | Imported by the runtime; precompiled |
 | `elem` | `quickgroup-elem` | Metal elementwise kernels. | metal | Imported by the runtime; precompiled |
-| `rdna_sampling` | `quickgroup-rdna-sampling` | AMD RDNA assembly (`.s`) sampling kernels ported from [ROCm/plasm](https://github.com/ROCm/plasm) for gfx1151, with a CPU reference. `PROVENANCE.tsv` pins each file's source commit and SHA-256. | hip (a package-matching label, not a runtime choice) | Unit tests only, through `zig build test`; no runtime backend runs them |
+| `rdna_sampling` | `quickgroup-rdna-sampling` | AMD RDNA assembly (`.s`) sampling kernels ported from [ROCm/plasm](https://github.com/ROCm/plasm) for gfx1151, with a CPU reference. `PROVENANCE.tsv` pins each file's source commit and SHA-256. | hip (a package-matching label, not a runtime choice) | Kernel Groups AOT assembles and validates each `.s` file ([Checks](#checks)); `zig build test` runs the provenance, ABI and CPU-reference tests. No runtime backend runs them |
 | `qwen4` | (no manifest) | The Qwen4 parity and benchmark suites (`packages/groups/qwen4/src/candidates_*.zig`). It defines no graphs. | not applicable | Qwen4 suites only |
 
 In the diagram, an arrow points from a module to a module that it imports. The edges come from each manifest's `dependencies:` list and from the module imports in `build.zig`.
@@ -87,6 +87,7 @@ flowchart BT
   ops["ops"]
   nax["nax"]
   elem["elem"]
+  rdna["rdna_sampling<br/>AMD assembly"]
   qwen4["qwen4<br/>parity and benchmark suites"]
   core --> common
   core --> qf
@@ -118,6 +119,7 @@ flowchart BT
   attn --> common
   llm --> common
   nax --> common
+  rdna --> common
   qwen4 --> fusion
   qwen4 --> int8
   qwen4 --> core

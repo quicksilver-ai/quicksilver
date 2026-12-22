@@ -19,7 +19,7 @@ This section owns the project scope. The maintainers set it on 2026-12-21:
 
 - Active: Apple Silicon Metal.
 - Deferred: CUDA. The CUDA pages, plans and issues stay open as a record, and no new CUDA work starts.
-- Deferred: AMD. Future AMD support will be based on [ROCm/plasm](https://github.com/ROCm/plasm), an external AMD kernel repository. Porting its kernels into the kernel groups (`packages/groups/`) is tracked in [issue #207](https://github.com/quicksilver-ai/quicksilver/issues/207). The first ported kernels are in the `rdna_sampling` group ([kernel groups](KERNEL-GROUPS.md)). They have unit tests only, and no runtime backend runs them. The AMD runtime backends (`src/backend/hip.zig`, `src/backend/rdna4_hsa.zig`) are still stubs. The AMD pages and issues stay open.
+- Deferred: AMD. Future AMD support will be based on [ROCm/plasm](https://github.com/ROCm/plasm), an external AMD kernel repository. Porting its kernels into the kernel groups (`packages/groups/`) is tracked in [issue #207](https://github.com/quicksilver-ai/quicksilver/issues/207). The first ported kernels are in the `rdna_sampling` group ([kernel groups](KERNEL-GROUPS.md)). CI assembles and validates them, and no runtime backend runs them. The AMD runtime backends (`src/backend/hip.zig`, `src/backend/rdna4_hsa.zig`) are still stubs. The AMD pages and issues stay open.
 - Closed: the Lean proof work, which was a separate track of formal proofs. Its issues are closed.
 
 The track pages in [engine workflows](ENGINE-WORKFLOWS.md#delivery-tracks) keep their criteria. The status line of each CUDA and AMD track page says that the track is deferred.
