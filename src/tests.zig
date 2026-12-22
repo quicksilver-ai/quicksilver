@@ -8301,7 +8301,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     // Single-owner table entry counts hold regardless of -Dprecompile-metal (#723 + #851).
     const kg_fusion_msl = @import("quickgroup_fusion_msl");
     const precompiled_metallibs = @import("precompiled_metallibs");
-    try std.testing.expectEqual(@as(usize, 36), mu.expectedStaticPrecompiledEntryCount());
+    try std.testing.expectEqual(@as(usize, 37), mu.expectedStaticPrecompiledEntryCount());
     try std.testing.expect(mu.generated_fusion_unit_count > 0);
     try std.testing.expectEqual(kg_fusion_msl.units.len, mu.generated_fusion_unit_count);
     try std.testing.expectEqual(

@@ -38,8 +38,8 @@ fn testSnrDb(ref: []const f32, approx: []const f32) f64 {
     return if (mse <= 1e-30) 999.0 else 10.0 * @log10(sig / mse);
 }
 
-test "quickformats.registry: all 27 formats round-trip names, parse aliases, and report block geometry" {
-    try std.testing.expectEqual(@as(usize, 27), qf.QuantFormat.ALL.len);
+test "quickformats.registry: all 28 formats round-trip names, parse aliases, and report block geometry" {
+    try std.testing.expectEqual(@as(usize, 28), qf.QuantFormat.ALL.len);
     for (qf.QuantFormat.ALL) |fmt| {
         try std.testing.expectEqual(fmt, qf.QuantFormat.fromString(fmt.name()).?);
         try std.testing.expect(fmt.blockSize() > 0 and fmt.blockBytes() > 0);
@@ -118,6 +118,10 @@ test "quickformats.gguf: invalid inputs and tensor sizing are rejected fail-clos
     try std.testing.expectEqual(@as(usize, 32), qf.GgmlType.q8_0.blockSize());
     try std.testing.expectEqual(qf.QuantFormat.gguf_q4_k, qf.GgmlType.q4_k.toQuantFormat().?);
     try std.testing.expectEqual(qf.GgmlType.q8_0, qf.GgmlType.fromQuantFormat(.gguf_q8_0).?);
+    try std.testing.expectEqual(@as(usize, 36), qf.GgmlType.q8_1.blockBytes());
+    try std.testing.expectEqual(@as(usize, 40), qf.QuantFormat.q8_1_f32.blockBytes());
+    try std.testing.expect(qf.GgmlType.q8_1.toQuantFormat() == null);
+    try std.testing.expect(qf.GgmlType.fromQuantFormat(.q8_1_f32) == null);
     try std.testing.expect(qf.GgmlType.q4_1.toQuantFormat() == null);
     try std.testing.expect(qf.GgmlType.fromQuantFormat(.nvfp4) == null);
 
@@ -310,6 +314,7 @@ test "quickformats.codecs: ALL 27 formats match pre-move main golden SHA-256 byt
         .{ .fmt = .mlx_q3_g64, .bytes = 224, .q_sha256 = "5d664a734977a97810123f7eb9b5d02c4861d0f51ff9acd51b9c363a94008489".*, .d_sha256 = "5a900ac5ef0d0fd8da2692ae22f787c77c25efc92a1be2b1bd1d23e7763a71c6".* },
         .{ .fmt = .mlx_q2_g64, .bytes = 160, .q_sha256 = "8d853ff451e1f0746a81b0db244f2f4c768aefe7c4b5cfd756664d4cdb911089".*, .d_sha256 = "048ec3a0ad424ccced44008851ddb0308f550c495703f6afce18242bb427bc66".* },
         .{ .fmt = .gguf_q8_0, .bytes = 544, .q_sha256 = "94dddc2ee91883c298c320c1ec7f2dc05b42eff02e4e06c8d0b8bdefad01801b".*, .d_sha256 = "a56480d94e07b88f28ff9a5ff26b8d10b2f4d50fa0ca234a3c616d37fde724da".* },
+        .{ .fmt = .q8_1_f32, .bytes = 640, .q_sha256 = "aa8584ecb571c3d4c417676554011111f3729be708bb632fb089a1e2ab914b2f".*, .d_sha256 = "1111401fadcae1947ff76d3948afaf08ecec84626c8e85c88d58b6a0912054db".* },
         .{ .fmt = .gguf_q6_k, .bytes = 420, .q_sha256 = "37182d84a32f9e58d310f728d2e5b5be21dba9f8fdbe71b964d0f683b9b3cad4".*, .d_sha256 = "4c63ed8b5a1c617b2537aac78f9535eed3e39eb1c984847a25f1df7fedee78c4".* },
         .{ .fmt = .gguf_q5_k, .bytes = 352, .q_sha256 = "15b86c6d2183acf8b2e2bb6801a3d4763ea4d67cc708a897caf56c0550344443".*, .d_sha256 = "b6cdc8b4a4a0a675c855db0dd467fe840fc506df2c68ebc684700bd7f923b3cc".* },
         .{ .fmt = .gguf_q4_k, .bytes = 288, .q_sha256 = "86ee7000c0dc2200c09dd5011505431b15e3e905184e13ee12e5facbc4f58f84".*, .d_sha256 = "8605d9d82418f3a1eb6a4832d2d263879916c9526ec66348e7200091bf2e92d3".* },
@@ -370,7 +375,7 @@ test "quickformats.codecs: ALL 27 formats quantizeRow/dequantizeRow round-trip q
         const cos = testCosineSim(&x, &deq);
 
         const min_cos: f64 = switch (fmt) {
-            .fp16, .bf16, .fp8_e4m3, .fp8_e5m2, .mxfp8_e4m3, .hint8_h256, .mlx_q8_g64, .gguf_q8_0 => 0.995,
+            .fp16, .bf16, .fp8_e4m3, .fp8_e5m2, .mxfp8_e4m3, .hint8_h256, .mlx_q8_g64, .gguf_q8_0, .q8_1_f32 => 0.995,
             .mxfp6_e3m2, .mlx_q6_g64, .gguf_q6_k, .gguf_q5_k => 0.99,
             .hint4l_g16_h256, .hint4m_g32_h256, .nvfp4, .mlx_q4_g64, .mlx_q4_g32, .gguf_q4_k, .gguf_q4_0, .mxfp4, .awq_int4_g128, .nf4_g64 => 0.95,
             .mlx_q3_g64, .gguf_q3_k => 0.90,
@@ -3774,6 +3779,124 @@ test "quickformats.layout: Phase 2 config.json arms emit exact expected Encoding
             try std.testing.expectEqual(pc.want, wd.encoding.precision_sensitive);
             try std.testing.expectEqual(@as(u32, 1), wd.encoding.block_m);
         }
+    }
+}
+
+test "quickformats.q8_1_f32: 40-byte f32 block layout (vs 36-byte GGUF f16 Q8_1), RNE ties, grid parity, and edges" {
+    // 1. Exact ABI size, field offsets, and family (distinct from GGUF's 36-byte f16 Q8_1).
+    try std.testing.expectEqual(@as(usize, 40), @sizeOf(qf.Q8_1F32Block));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(qf.Q8_1F32Block, "d"));
+    try std.testing.expectEqual(@as(usize, 4), @offsetOf(qf.Q8_1F32Block, "s"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(qf.Q8_1F32Block, "qs"));
+    try std.testing.expectEqual(@as(usize, 40), qf.QuantFormat.q8_1_f32.blockBytes());
+    try std.testing.expectEqual(@as(usize, 32), qf.QuantFormat.q8_1_f32.blockSize());
+    try std.testing.expectEqual(qf.QuantFamily.activation, qf.QuantFormat.q8_1_f32.family());
+    try std.testing.expectEqualStrings("Activation", qf.QuantFormat.q8_1_f32.family().label());
+    try std.testing.expectEqual(@as(usize, 36), qf.GgmlType.q8_1.blockBytes());
+    try std.testing.expect(qf.GgmlType.fromQuantFormat(.q8_1_f32) == null);
+    try std.testing.expectEqual(qf.QuantFormat.q8_1_f32, qf.QuantFormat.fromString("q8_1_f32").?);
+    try std.testing.expect(qf.QuantFormat.fromString("q8_1") == null);
+    try std.testing.expect(qf.QuantFormat.fromString("Q8_1") == null);
+
+    // 2. Exact IEEE-754 RNE half-integer tie-to-even rounding (`amax = 127.0 -> inv = 1.0`)
+    //    and bit-exact agreement between `codecs.grid` (GPTQ scalar grid) and `quantizeQ8_1F32`.
+    {
+        var src: [32]f32 = @splat(0.0);
+        src[0] = 127.0;
+        src[1] = 0.5;
+        src[2] = 1.5;
+        src[3] = 2.5;
+        src[4] = 3.5;
+        src[5] = -0.5;
+        src[6] = -1.5;
+        src[7] = -2.5;
+        src[8] = -3.5;
+        src[9] = 126.5;
+        src[10] = -126.5;
+
+        const blk = qf.quantizeQ8_1F32(&src);
+        try std.testing.expectEqual(@as(i8, 127), blk.qs[0]);
+        try std.testing.expectEqual(@as(i8, 0), blk.qs[1]); // 0.5 -> 0 (even)
+        try std.testing.expectEqual(@as(i8, 2), blk.qs[2]); // 1.5 -> 2 (even)
+        try std.testing.expectEqual(@as(i8, 2), blk.qs[3]); // 2.5 -> 2 (even)
+        try std.testing.expectEqual(@as(i8, 4), blk.qs[4]); // 3.5 -> 4 (even)
+        try std.testing.expectEqual(@as(i8, 0), blk.qs[5]); // -0.5 -> 0 (even)
+        try std.testing.expectEqual(@as(i8, -2), blk.qs[6]); // -1.5 -> -2 (even)
+        try std.testing.expectEqual(@as(i8, -2), blk.qs[7]); // -2.5 -> -2 (even)
+        try std.testing.expectEqual(@as(i8, -4), blk.qs[8]); // -3.5 -> -4 (even)
+        try std.testing.expectEqual(@as(i8, 126), blk.qs[9]); // 126.5 -> 126 (even)
+        try std.testing.expectEqual(@as(i8, -126), blk.qs[10]); // -126.5 -> -126 (even)
+        var sum_q: i32 = 0;
+        for (blk.qs) |q| sum_q += q;
+        try std.testing.expectEqual(blk.d * @as(f32, @floatFromInt(sum_q)), blk.s);
+
+        // Grid parity probe (fails if grid uses round-half-away instead of RNE `x * inv`).
+        var deq: [32]f32 = undefined;
+        qf.dequantizeQ8_1F32(blk, &deq);
+        var gp: [1]qf.codecs.grid.GroupParam = undefined;
+        qf.codecs.grid.computeBlockParams(.q8_1_f32, &src, &gp);
+        for (0..32) |i| {
+            try std.testing.expectEqual(deq[i], qf.codecs.grid.quantizeScalar(src[i], gp[0]));
+        }
+    }
+
+    // 3. Quantitative invariants: |deq[i] - x[i]| <= d/2 + eps, max|qs| == 127, s == d * sum(qs).
+    {
+        var src: [32]f32 = undefined;
+        for (0..32) |i| src[i] = (@as(f32, @floatFromInt(i)) - 15.3) * 0.37;
+        const blk = qf.quantizeQ8_1F32(&src);
+        var deq: [32]f32 = undefined;
+        qf.dequantizeQ8_1F32(blk, &deq);
+        var gp: [1]qf.codecs.grid.GroupParam = undefined;
+        qf.codecs.grid.computeBlockParams(.q8_1_f32, &src, &gp);
+        var max_q: i32 = 0;
+        var sum_q: i32 = 0;
+        for (0..32) |i| {
+            const aq: i32 = @intCast(@abs(blk.qs[i]));
+            if (aq > max_q) max_q = aq;
+            sum_q += blk.qs[i];
+            try std.testing.expect(@abs(deq[i] - src[i]) <= blk.d * 0.5 + 1e-6);
+            try std.testing.expectEqual(deq[i], qf.codecs.grid.quantizeScalar(src[i], gp[0]));
+        }
+        try std.testing.expectEqual(@as(i32, 127), max_q);
+        try std.testing.expectEqual(blk.d * @as(f32, @floatFromInt(sum_q)), blk.s);
+
+        // Row serialization matches extern struct byte layout exactly.
+        var raw: [40]u8 = undefined;
+        const written = try qf.quantizeRow(.q8_1_f32, &src, &raw);
+        try std.testing.expectEqual(@as(usize, 40), written);
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&blk), &raw);
+    }
+
+    // 4. Edge blocks: all-zero, subnormal 1e-37 (no inf/NaN), and NaN/Inf sanitization.
+    {
+        const zeros: [32]f32 = @splat(0.0);
+        const zb = qf.quantizeQ8_1F32(&zeros);
+        try std.testing.expectEqual(@as(f32, 0.0), zb.d);
+        try std.testing.expectEqual(@as(f32, 0.0), zb.s);
+        for (zb.qs) |q| try std.testing.expectEqual(@as(i8, 0), q);
+
+        var tiny: [32]f32 = @splat(0.0);
+        tiny[0] = 1e-37;
+        const tb = qf.quantizeQ8_1F32(&tiny);
+        try std.testing.expect(std.math.isFinite(tb.d) and std.math.isFinite(tb.s));
+        var tiny_gp: [1]qf.codecs.grid.GroupParam = undefined;
+        qf.codecs.grid.computeBlockParams(.q8_1_f32, &tiny, &tiny_gp);
+        var tiny_deq: [32]f32 = undefined;
+        qf.dequantizeQ8_1F32(tb, &tiny_deq);
+        for (0..32) |i| {
+            try std.testing.expectEqual(tiny_deq[i], qf.codecs.grid.quantizeScalar(tiny[i], tiny_gp[0]));
+        }
+
+        var bad: [32]f32 = @splat(1.0);
+        bad[0] = std.math.nan(f32);
+        bad[1] = std.math.inf(f32);
+        bad[2] = -std.math.inf(f32);
+        const bb = qf.quantizeQ8_1F32(&bad);
+        try std.testing.expectEqual(@as(i8, 0), bb.qs[0]);
+        try std.testing.expectEqual(@as(i8, 0), bb.qs[1]);
+        try std.testing.expectEqual(@as(i8, 0), bb.qs[2]);
+        try std.testing.expectEqual(@as(i8, 127), bb.qs[3]);
     }
 }
 

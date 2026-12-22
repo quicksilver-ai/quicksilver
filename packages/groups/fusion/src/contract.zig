@@ -336,7 +336,7 @@ pub const ValueType = union(enum) {
             .quant => |q| switch (q) {
                 .fp16 => "qs_f16",
                 .bf16 => "qs_bf16",
-                .hint8_h256, .gguf_q8_0, .bitnet_i2_s => "qs_i8",
+                .hint8_h256, .gguf_q8_0, .q8_1_f32, .bitnet_i2_s => "qs_i8",
                 .fp8_e4m3,
                 .fp8_e5m2,
                 .mxfp8_e4m3,
