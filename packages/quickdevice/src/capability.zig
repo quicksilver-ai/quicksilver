@@ -61,6 +61,21 @@ pub fn archSuffix(obs: QdObservation) u8 {
     return parsed.suffix;
 }
 
+/// Single authoritative Apple Silicon Mac chip family (`"M1"`..`"M5"`) derived strictly from
+/// observed `MTLDevice.architecture.name` via `archGen` / `archSuffix`.
+/// Returns `null` on Apple Paravirtual devices, phone GPUs (`'p'`), and unknown/future generations.
+pub fn appleChipFamily(obs: QdObservation) ?[]const u8 {
+    if (archSuffix(obs) == 'p') return null;
+    return switch (archGen(obs)) {
+        13 => "M1",
+        14 => "M2",
+        15 => "M3",
+        16 => "M4",
+        17 => "M5",
+        else => null,
+    };
+}
+
 /// Single authoritative NAX eligibility rule (D1a, matching MLX `is_nax_available`):
 /// `@available(macOS 26.2, *)` (`obs.os_at_least_macos_26_2 != 0`) AND observed
 /// `MTLDevice.architecture.name` generation >= 17 (>= 18 for phone suffix `'p'`).
@@ -291,4 +306,35 @@ test "capability.archGen and capability.archSuffix: parse valid arch names and r
     const bad = makeTestObs(26, 2, 0, "Apple Paravirtual device", "paravirtual", 0);
     try std.testing.expectEqual(@as(u32, 0), archGen(bad));
     try std.testing.expectEqual(@as(u8, 0), archSuffix(bad));
+}
+
+test "capability.appleChipFamily: classifies M1..M5 strictly from observed arch name" {
+    const cases = [_]struct {
+        arch: []const u8,
+        want: ?[]const u8,
+    }{
+        .{ .arch = "applegpu_g13g", .want = "M1" },
+        .{ .arch = "applegpu_g14g", .want = "M2" },
+        .{ .arch = "applegpu_g15s", .want = "M3" },
+        .{ .arch = "applegpu_g16s", .want = "M4" },
+        .{ .arch = "applegpu_g17g", .want = "M5" },
+        .{ .arch = "applegpu_g17s", .want = "M5" },
+        .{ .arch = "applegpu_g17d", .want = "M5" },
+        .{ .arch = "applegpu_g17c", .want = "M5" },
+        .{ .arch = "applegpu_g17p", .want = null },
+        .{ .arch = "applegpu_g18s", .want = null },
+        .{ .arch = "", .want = null },
+        .{ .arch = "paravirtual", .want = null },
+    };
+    for (cases) |tc| {
+        var obs: QdObservation = .{};
+        obs.setArchName(tc.arch);
+        const got = appleChipFamily(obs);
+        if (tc.want) |w| {
+            try std.testing.expect(got != null);
+            try std.testing.expectEqualStrings(w, got.?);
+        } else {
+            try std.testing.expect(got == null);
+        }
+    }
 }
