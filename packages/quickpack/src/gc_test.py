@@ -155,6 +155,23 @@ class Collection(unittest.TestCase):
         run("gc")
         self.assertFalse(prev_slot.exists())
 
+    def test_t6a_sweep_trash_without_live_store_and_t14_no_slots(self):
+        # T6a: `.qpk-history/.trash-abc123/x` with no `.quickpack` -> gc exits 0 and sweeps trash.
+        t6a = self.root / "t6a"
+        trash = t6a / ".qpk-history" / ".trash-abc123"
+        trash.mkdir(parents=True)
+        (trash / "x").write_text("stale\n")
+        res = subprocess.run([QPK, "gc"], cwd=t6a, capture_output=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(trash.exists())
+
+        # T14: `.quickpack` exists with no `.qpk-previous` and `.qpk-history` exists with no `qpk-*` slots -> gc exits 0.
+        t14 = self.root / "t14"
+        (t14 / ".quickpack").mkdir(parents=True)
+        (t14 / ".qpk-history").mkdir(parents=True)
+        res14 = subprocess.run([QPK, "gc"], cwd=t14, capture_output=True)
+        self.assertEqual(res14.returncode, 0, res14.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
