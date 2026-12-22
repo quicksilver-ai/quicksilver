@@ -579,11 +579,26 @@ pub fn generateSource(
 /// Prevents inactive `#if` branches in multi-kernel `.metal` files (e.g. `QSA_KERNEL == 37` with
 /// `#define QSA_TREE_BATCH_NO_STRIDES 1` at 29 inputs + 2 outputs = 31 Metal buffers) from adding
 /// phantom `_shape`/`_strides`/`_ndim` buffer slots that trigger `Error.BufferSlotOverflow`.
+var g_prelude_macros_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_prelude_macros_ready: std.atomic.Value(bool) = .init(false);
+var g_prelude_macros: MacroTable = .{};
+
 fn seedPreludeMacros(macros: *MacroTable) void {
-    // Derive seed macros directly from `PRELUDE_MSL` (Stock MLX `metal::utils()`) instead of
-    // maintaining a hand-copied list, plus `<metal_stdlib>`'s built-in `METAL_FUNC`.
-    macros.define("METAL_FUNC", null);
-    scanShapeInfosActive(PRELUDE_MSL, &.{}, macros, true, &.{}, false);
+    if (!g_prelude_macros_ready.load(.acquire)) {
+        _ = std.c.pthread_mutex_lock(&g_prelude_macros_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_prelude_macros_mu);
+        if (!g_prelude_macros_ready.load(.monotonic)) {
+            var tbl: MacroTable = .{};
+            // Derive seed macros once from `PRELUDE_MSL` (Stock MLX `metal::utils()`) instead of
+            // maintaining a hand-copied list or re-scanning the 55 KB prelude on every `generateSource`,
+            // plus `<metal_stdlib>`'s built-in `METAL_FUNC`.
+            tbl.define("METAL_FUNC", null);
+            scanShapeInfosActive(PRELUDE_MSL, &.{}, &tbl, true, &.{}, false);
+            g_prelude_macros = tbl;
+            g_prelude_macros_ready.store(true, .release);
+        }
+    }
+    macros.* = g_prelude_macros;
 }
 
 fn isBuiltinCompilerMacro(name: []const u8) bool {
@@ -1554,6 +1569,9 @@ pub fn formatCompileError(buf: []u8, err: Error, dev: Device) []const u8 {
     };
 }
 
+/// Logs a custom-kernel compile failure once per unique `(fn_name, error, detail)` key.
+/// Deduplicates up to 256 distinct failure keys; once the fixed table is full, subsequent
+/// unseen failures fall back to logging directly (never allocating or dropping diagnostics).
 fn logCompileFailureOnce(fn_name: []const u8, err: Error, dev: Device) void {
     const detail = device.lastErrorFor(dev.vt);
     var h = std.hash.Wyhash.init(0x5153_434b_4641_494c);

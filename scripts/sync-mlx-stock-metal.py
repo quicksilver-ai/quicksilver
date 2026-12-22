@@ -67,31 +67,62 @@ def load_libmlx_bytes(src_path: pathlib.Path, expected_wheel_sha: str | None) ->
     return src_path.read_bytes()
 
 
+def check_against_source(source: pathlib.Path, pkg_dir: pathlib.Path, pins_path: pathlib.Path) -> tuple[bool, str]:
+    _, wheel_sha = read_mlx_metal_pin(pins_path)
+    lib_bytes = load_libmlx_bytes(source, wheel_sha if source.suffix == ".whl" else None)
+    utils_bytes = extract_utils_from_bytes(lib_bytes)
+    digest = hashlib.sha256(utils_bytes).hexdigest()
+
+    out_preamble = pkg_dir / "jit" / "utils_preamble.metal"
+    manifest_path = pkg_dir / "MANIFEST.sha256"
+    committed = out_preamble.read_bytes()
+    if committed != utils_bytes:
+        return (
+            False,
+            f"FAIL: {out_preamble} differs from {source} "
+            f"(committed={hashlib.sha256(committed).hexdigest()}, extracted={digest})",
+        )
+    manifest_shas = {}
+    for raw in manifest_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) == 2:
+            manifest_shas[parts[1]] = parts[0]
+    if manifest_shas.get("jit/utils_preamble.metal") != digest:
+        return (
+            False,
+            f"FAIL: {manifest_path} row for jit/utils_preamble.metal "
+            f"({manifest_shas.get('jit/utils_preamble.metal')}) != extracted {digest}",
+        )
+    return (
+        True,
+        f"OK: {out_preamble} matches {source} verbatim ({len(utils_bytes)} bytes, sha256={digest})",
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("source", type=pathlib.Path, help="Path to pinned mlx_metal-*.whl or libmlx.dylib")
     ap.add_argument("--check-only", action="store_true", help="Verify committed file matches source without writing")
+    ap.add_argument("--pkg-dir", type=pathlib.Path, default=PKG_DIR, help="Target mlx_stock_metal package directory")
     args = ap.parse_args()
+
+    if args.check_only:
+        ok, msg = check_against_source(args.source, args.pkg_dir, PINS_TSV)
+        print(msg, file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 1
 
     wheel_url, wheel_sha = read_mlx_metal_pin(PINS_TSV)
     lib_bytes = load_libmlx_bytes(args.source, wheel_sha if args.source.suffix == ".whl" else None)
     utils_bytes = extract_utils_from_bytes(lib_bytes)
     digest = hashlib.sha256(utils_bytes).hexdigest()
 
-    if args.check_only:
-        committed = OUT_PREAMBLE.read_bytes()
-        if committed != utils_bytes:
-            print(
-                f"FAIL: {OUT_PREAMBLE} differs from {args.source} "
-                f"(committed={hashlib.sha256(committed).hexdigest()}, extracted={digest})",
-                file=sys.stderr,
-            )
-            return 1
-        print(f"OK: {OUT_PREAMBLE} matches {args.source} verbatim ({len(utils_bytes)} bytes, sha256={digest})")
-        return 0
-
-    OUT_PREAMBLE.parent.mkdir(parents=True, exist_ok=True)
-    OUT_PREAMBLE.write_bytes(utils_bytes)
+    out_preamble = args.pkg_dir / "jit" / "utils_preamble.metal"
+    manifest_path = args.pkg_dir / "MANIFEST.sha256"
+    out_preamble.parent.mkdir(parents=True, exist_ok=True)
+    out_preamble.write_bytes(utils_bytes)
     manifest_text = (
         "# Stock MLX 0.33.0 Metal files extracted verbatim from the pinned mlx-metal wheel.\n"
         f"# Wheel pin (scripts/ci/pins.tsv): {wheel_url}\n"
@@ -99,8 +130,8 @@ def main() -> int:
         "# License: MIT (Copyright Apple Inc.); see NOTICE.\n"
         f"{digest}  jit/utils_preamble.metal\n"
     )
-    MANIFEST_PATH.write_text(manifest_text, encoding="utf-8")
-    print(f"Wrote {OUT_PREAMBLE} ({len(utils_bytes)} bytes, sha256={digest}) and {MANIFEST_PATH}")
+    manifest_path.write_text(manifest_text, encoding="utf-8")
+    print(f"Wrote {out_preamble} ({len(utils_bytes)} bytes, sha256={digest}) and {manifest_path}")
     return 0
 
 
