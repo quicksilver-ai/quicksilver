@@ -635,7 +635,7 @@ test "gpu: Wave 5 bf16GemmNt MoE router shapes (M=4,8, N=256, K=2048) MathOrder 
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.bf16GemvWideBatchedMlx(
+        try qs.ops.gemvWideBatchedMlx(
             ctx.dev,
             &ctx.pipelines,
             &enc,
@@ -1380,7 +1380,7 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
         var enc = try cb.beginCompute();
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ops.bf16GemvWideBatchedMlx(ctx.dev, &ctx.pipelines, &enc, a_small.tensor, b_small.tensor, y_bad.tensor, 2, @intCast(M_u), @intCast(N_u), @intCast(K_u), @intCast(K_u), @intCast(K_u), 1024, 0, @intCast(M_u * N_u)),
+            qs.ops.gemvWideBatchedMlx(ctx.dev, &ctx.pipelines, &enc, a_small.tensor, b_small.tensor, y_bad.tensor, 2, @intCast(M_u), @intCast(N_u), @intCast(K_u), @intCast(K_u), @intCast(K_u), 1024, 0, @intCast(M_u * N_u)),
         );
         try std.testing.expectError(
             qs.Error.InvalidShape,
@@ -1398,7 +1398,7 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
 
         var cb_ok = try ctx.beginCommandBuffer(true);
         var enc_ok = try cb_ok.beginCompute();
-        try qs.ops.bf16GemvWideBatchedMlx(
+        try qs.ops.gemvWideBatchedMlx(
             ctx.dev,
             &ctx.pipelines,
             &enc_ok,
