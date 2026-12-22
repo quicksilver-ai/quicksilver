@@ -2080,3 +2080,86 @@ test "quickengine e2e (#471): submit refuses invalid Sampling at request boundar
         try std.testing.expectEqual(@as(usize, 2), col.emittedTokens().len);
     }
 }
+
+test "E04 (#409): submit refuses duplicate active (running or waiting) request IDs; reuse after finished succeeds" {
+    ensureMockRegistered();
+
+    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    var th: TestHost = .{};
+    const host = th.host();
+    const o: abi.Open = .{
+        .model_dir = abi.Str.of("mock://e04"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 128,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    var info: abi.Info = undefined;
+    var v: abi.Verdict = .{};
+    const handle = eng.open(&o, &info, &v) orelse return error.OpenFailed;
+    defer eng.close(handle);
+
+    const prompt = [_]u32{ 1, 2 };
+    const req: abi.Request = .{
+        .prompt = abi.span(u32, &prompt),
+        .max_tokens = 4,
+        .sampling = .{ .temperature = 0.0 },
+        .no_drafts = true,
+        .cache = .{ .cold = true, .keep = false },
+    };
+
+    // 1. Hold request id=7 in `.running` via callback gate.
+    var running_col: CollectedReq = .{ .gate_callback = true };
+    defer running_col.gate_release.store(true, .release);
+    try std.testing.expect(eng.submit(handle, 7, &req, running_col.sink()).isOk());
+    while (!running_col.gate_hit.load(.acquire)) {
+        std.atomic.spinLoopHint();
+    }
+
+    // Duplicate id=7 while `.running` MUST be refused with `.unsupported` and zero events delivered.
+    var dup_running: CollectedReq = .{};
+    const v_dup_run = eng.submit(handle, 7, &req, dup_running.sink());
+    try std.testing.expectEqual(abi.Verdict.Code.unsupported, v_dup_run.code);
+    try std.testing.expect(std.mem.indexOf(u8, abi.items(u8, v_dup_run.why), "duplicate") != null);
+    try std.testing.expectEqual(@as(usize, 0), dup_running.n_events);
+
+    // 2. Queue request id=8 in `.waiting` (max_concurrent == 1, so id=8 stays waiting behind id=7).
+    var waiting_col: CollectedReq = .{};
+    try std.testing.expect(eng.submit(handle, 8, &req, waiting_col.sink()).isOk());
+
+    // Duplicate id=8 while `.waiting` MUST be refused with `.unsupported` and zero events delivered.
+    var dup_waiting: CollectedReq = .{};
+    const v_dup_wait = eng.submit(handle, 8, &req, dup_waiting.sink());
+    try std.testing.expectEqual(abi.Verdict.Code.unsupported, v_dup_wait.code);
+    try std.testing.expect(std.mem.indexOf(u8, abi.items(u8, v_dup_wait.why), "duplicate") != null);
+    try std.testing.expectEqual(@as(usize, 0), dup_waiting.n_events);
+
+    // Cancel id=8 while waiting, then release id=7: id=7 completes normally, id=8 finishes cancelled.
+    eng.cancel(handle, 8);
+    running_col.gate_release.store(true, .release);
+    running_col.waitFinished();
+    waiting_col.waitFinished();
+
+    try std.testing.expectEqual(abi.Reason.length, running_col.reason);
+    try std.testing.expectEqual(@as(usize, 4), running_col.emittedTokens().len);
+    try std.testing.expectEqual(abi.Reason.cancelled, waiting_col.reason);
+    try std.testing.expectEqual(@as(usize, 0), dup_running.n_events);
+    try std.testing.expectEqual(@as(usize, 0), dup_waiting.n_events);
+
+    // 3. Reusing id=7 (after normal finish) and id=8 (after cancel) MUST both succeed cleanly.
+    var reused_col: CollectedReq = .{};
+    try std.testing.expect(eng.submit(handle, 7, &req, reused_col.sink()).isOk());
+    reused_col.waitFinished();
+    try std.testing.expectEqual(abi.Reason.length, reused_col.reason);
+    try std.testing.expectEqual(@as(usize, 4), reused_col.emittedTokens().len);
+
+    var reused_cancelled_col: CollectedReq = .{};
+    try std.testing.expect(eng.submit(handle, 8, &req, reused_cancelled_col.sink()).isOk());
+    reused_cancelled_col.waitFinished();
+    try std.testing.expectEqual(abi.Reason.length, reused_cancelled_col.reason);
+    try std.testing.expectEqual(@as(usize, 4), reused_cancelled_col.emittedTokens().len);
+}

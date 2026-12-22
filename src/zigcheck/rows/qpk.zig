@@ -1,0 +1,1029 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Row family `qpk` (QPK-1, QPK-4, QPK-TARGET-1, QPK-LOCK-1, QPK-LOCK-2, QPK-LOCK-3, QPK-STORE-1, QPK-STORE-2, QPK-STORE-3, QPK-ARGV-1) and its tests.
+
+const root = @import("../root.zig");
+const Row = root.Row;
+
+pub const rows = [_]Row{
+    .{
+        .id = "QPK-1",
+        .added_by = "qpk-tag-verify",
+        .scope = &.{"packages/quickpack/src/"},
+        .include_tests = false,
+        .rule = .{
+            .untrusted_git_subcommands = .{
+                .tool_rows = &.{ "git_untrusted_meta", "git_untrusted_fetch" },
+                .allowed_subcommands = &.{
+                    "clone",
+                    "init",
+                    "fetch",
+                    "checkout",
+                    "sparse-checkout",
+                    "update-ref",
+                    "ls-tree",
+                },
+                .verify_owners = &.{
+                    .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "verifyCheckout" },
+                },
+                .verify_subcommands = &.{"rev-parse"},
+                .listing_owners = &.{
+                    .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GitListingCache" },
+                },
+                .listing_subcommands = &.{"ls-remote"},
+                .clone_owners = &.{
+                    .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "fetchCheckout" },
+                },
+                .clone_target_ident = "stage_dir",
+                .excluded_sites = &.{
+                    .{ .path = "packages/quickpack/src/tools.zig" },
+                    .{ .path = "packages/quickpack/src/runtime.zig" },
+                },
+            },
+        },
+    },
+    .{
+        .id = "QPK-4",
+        .added_by = "lockreader-class",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/lock_reader.zig" },
+            .{ .path = "packages/quickpack/src/manifest.zig", .decl = "Lockfile.decodeForReader" },
+            .{ .path = "packages/quickpack/src/manifest.zig", .decl = "Lockfile.decodeForReaderPolicy" },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "decodeForReader" },
+                    .{ .exact = "decodeForReaderPolicy" },
+                },
+            },
+        },
+    },
+    // #953 R5: target triple calculation and host-probe entry points are confined to
+    // `target_context.zig`, `target_triple.zig`, `lookup.zig:tripleFor` (re-export for
+    // `quickserve`), and `recipe.zig`.
+    .{
+        .id = "QPK-TARGET-1",
+        .added_by = "lock-section-select-953",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/target_context.zig" },
+            .{ .path = "packages/quickpack/src/target_triple.zig" },
+            .{ .path = "packages/quickpack/src/lookup.zig", .decl = "tripleFor" },
+            .{ .path = "packages/quickpack/src/recipe.zig" },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "resolveDeclarationWithEnvAlloc" },
+                    .{ .exact = "detectHostProbeAlloc" },
+                    .{ .exact = "detectHostProbeWithIoAlloc" },
+                    .{ .exact = "detectHostProbeForManifestAlloc" },
+                    .{ .exact = "detectHostProbeWithManifestAlloc" },
+                    .{ .exact = "profileOsName" },
+                    .{ .exact = "profileArchName" },
+                    .{ .exact = "hostOsName" },
+                    .{ .exact = "hostArchName" },
+                    .{ .exact = "effectiveTriple" },
+                    .{ .exact = "tripleFor" },
+                },
+            },
+        },
+    },
+    // #953 R6: lock parsing/serialization and section selection receive only `(backend, os, arch)`
+    // triples — never a `DeviceProfile`, `OwnedHostProbe`, `TargetContext`, `MatchProfile`,
+    // profile field, or device predicate call.
+    .{
+        .id = "QPK-LOCK-1",
+        .added_by = "lock-section-select-953",
+        .scope = &.{
+            "packages/quickpack/src/manifest.zig",
+            "packages/quickpack/src/lock_reader.zig",
+            "packages/quickpack/src/patch_command.zig",
+            "packages/quickpack/src/fetcher.zig",
+            "packages/quickpack/src/resolution.zig",
+            "packages/quickpack/src/graph.zig",
+            "packages/quickpack/src/lookup.zig",
+        },
+        .owners = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "DeviceProfile" },
+                    .{ .exact = "MatchProfile" },
+                    .{ .exact = "matchesDevice" },
+                    .{ .exact = "device_profile" },
+                    .{ .exact = "OwnedHostProbe" },
+                    .{ .exact = "HostProbe" },
+                    .{ .exact = "TargetContext" },
+                    .{ .exact = "resolveTargetContext" },
+                    .{ .exact = "probe" },
+                    .{ .exact = "fromDeviceProfile" },
+                    .{ .exact = "accepts" },
+                    .{ .exact = "acceptsWithEndpoint" },
+                    .{ .exact = "isAttestedFeature" },
+                    .{ .exact = "profileOsName" },
+                    .{ .exact = "profileArchName" },
+                    .{ .exact = "gpu_family" },
+                    .{ .exact = "chip" },
+                    .{ .exact = "features" },
+                    .{ .exact = "tags" },
+                    .{ .exact = "device_id" },
+                    .{ .exact = "vendor" },
+                    .{ .exact = "memory_gib" },
+                    .{ .exact = "attested_features" },
+                    .{ .exact = "matched_targets" },
+                },
+            },
+        },
+    },
+    // #953 R6: lock, selection, and host-triple files must not import `quickdevice` or `recipe.zig`.
+    .{
+        .id = "QPK-LOCK-2",
+        .added_by = "lock-section-select-953",
+        .scope = &.{
+            "packages/quickpack/src/manifest.zig",
+            "packages/quickpack/src/lock_reader.zig",
+            "packages/quickpack/src/patch_command.zig",
+            "packages/quickpack/src/fetcher.zig",
+            "packages/quickpack/src/resolution.zig",
+            "packages/quickpack/src/graph.zig",
+            "packages/quickpack/src/lookup.zig",
+            "packages/quickpack/src/target_triple.zig",
+        },
+        .owners = &.{},
+        .include_tests = false,
+        .rule = .{
+            .strings_only_in_owners = &.{
+                "quickdevice",
+                "recipe.zig",
+            },
+        },
+    },
+    // #953 R6: even `recipe.zig` (which bridges host probes for the status line and `QPK_DEVICE_ID`)
+    // may never evaluate dependency target predicates or compute lock-section triples.
+    .{
+        .id = "QPK-LOCK-3",
+        .added_by = "lock-section-select-953",
+        .scope = &.{"packages/quickpack/src/recipe.zig"},
+        .owners = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "MatchProfile" },
+                    .{ .exact = "matchesDevice" },
+                    .{ .exact = "fromDeviceProfile" },
+                    .{ .exact = "accepts" },
+                    .{ .exact = "acceptsWithEndpoint" },
+                    .{ .exact = "isAttestedFeature" },
+                    .{ .exact = "profileOsName" },
+                    .{ .exact = "profileArchName" },
+                    .{ .exact = "attested_features" },
+                    .{ .exact = "matched_targets" },
+                },
+            },
+        },
+    },
+    // #976 / #1086: live store directory access and classification are owned by `store.zig`
+    // (`store.Store.open*`) and `manifest.zig` (`STORE_DIR`). Any new caller touching `STORE_DIR`
+    // must either go through `store.Store` or declare a justified writer/display allow entry.
+    .{
+        .id = "QPK-STORE-1",
+        .added_by = "store-read-owner-976",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/store.zig" },
+            .{ .path = "packages/quickpack/src/manifest.zig" },
+        },
+        .allow = &.{
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "InstallOptions" },
+                .name = "STORE_DIR",
+                .count = 1,
+                .reason = "default store_root option value for install",
+                .remover = "none: install option default",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installTransactional" },
+                .name = "STORE_DIR",
+                .count = 4,
+                .reason = "writer transaction target for live dir ensure, runtime copy, partial copy, and prior-live rollback hash",
+                .remover = "none: transaction publish writer",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "makeUniqueStagingDir" },
+                .name = "STORE_DIR",
+                .count = 1,
+                .reason = "staging directory path under .quickpack/.staging",
+                .remover = "none: writer staging path",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "pkg_journal_cfg" },
+                .name = "STORE_DIR",
+                .count = 1,
+                .reason = "Generation JournalConfig live_rel target name",
+                .remover = "none: Generation journal config",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "extractArchiveSubdir" },
+                .name = "STORE_DIR",
+                .count = 1,
+                .reason = "staging directory path for archive extraction",
+                .remover = "none: writer staging path",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/lookup.zig", .decl = "normalizedStoreRoot" },
+                .name = "STORE_DIR",
+                .count = 4,
+                .reason = "formats canonical store root path string",
+                .remover = "none: path formatter",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdClean" },
+                .name = "STORE_DIR",
+                .count = 1,
+                .reason = "reports removed .quickpack store directory after Generation.clearProject",
+                .remover = "none: store clean display",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdInit" },
+                .name = "STORE_DIR",
+                .count = 4,
+                .reason = "creates initial .quickpack subdirectories during qpk init",
+                .remover = "none: store init writer",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdScan" },
+                .name = "STORE_DIR",
+                .count = 1,
+                .reason = "computes absolute store root path to classify scan target",
+                .remover = "none: scan target classification",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdVerify" },
+                .name = "STORE_DIR",
+                .count = 3,
+                .reason = "diagnostic label and runtimeLibrariesForSectionCmd argument",
+                .remover = "none: verify display and owner helper call",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "hasStoreDirSegment" },
+                .name = "STORE_DIR",
+                .count = 1,
+                .reason = "checks path segment equality against STORE_DIR name",
+                .remover = "none: string path segment predicate",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "runInstallWithGen" },
+                .name = "STORE_DIR",
+                .count = 1,
+                .reason = "passes live store root name to runtimeLibrariesForSectionCmd",
+                .remover = "none: passes store root to owner helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "verifyStoreTrusted" },
+                .name = "STORE_DIR",
+                .count = 1,
+                .reason = "passes store root name to fetcher.verifyGenerationEntries",
+                .remover = "none: passes store root to owner helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/runner.zig", .decl = "runScriptImpl" },
+                .name = "STORE_DIR",
+                .count = 3,
+                .reason = "sets QUICKPACK_ROOT env var and formats user diagnostic hint",
+                .remover = "none: runner env and display",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/runtime.zig", .decl = "preflightUseDestinations" },
+                .name = "STORE_DIR",
+                .count = 1,
+                .reason = "formats .quickpack/runtime diagnostic when preflight refuses pin destination",
+                .remover = "none: runtime pin preflight display",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/runtime.zig", .decl = "resolve" },
+                .name = "STORE_DIR",
+                .count = 1,
+                .reason = "formats store_path display string alongside Store.openOptional",
+                .remover = "none: runtime resolution display string",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/runtime.zig", .decl = "useVersion" },
+                .name = "STORE_DIR",
+                .count = 1,
+                .reason = "formats .quickpack/runtime diagnostic when Generation.setPin fails",
+                .remover = "none: runtime pin error display",
+            },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "STORE_DIR" },
+                },
+            },
+        },
+    },
+    // #976 / #1086: literal ".quickpack" store path forms (`.quickpack`, `.quickpack/...`,
+    // `./.quickpack`, `.../.quickpack`) are confined to `manifest.zig` (`STORE_DIR`) and
+    // `store.zig`, with explicit allow entries for `~/.quickpack` home path and test helpers.
+    .{
+        .id = "QPK-STORE-2",
+        .added_by = "store-read-owner-976",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/store.zig" },
+            .{ .path = "packages/quickpack/src/manifest.zig" },
+        },
+        .allow = &.{
+            .{
+                .site = .{ .path = "packages/quickpack/src/runtime.zig", .decl = "quickpackHomeOptional" },
+                .name = "{s}/.quickpack",
+                .count = 1,
+                .reason = "formats user global ~/.quickpack home directory path",
+                .remover = "none: global user home path",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/tests.zig", .decl = "walkPackagesQuickpackManifests" },
+                .name = ".quickpack",
+                .count = 1,
+                .reason = "test helper skips .quickpack dirs while walking workspace manifests",
+                .remover = "none: test helper directory skip",
+            },
+        },
+        .include_tests = false,
+        .rule = .{
+            .strings_match_only_in_owners = .{
+                .exact = &.{".quickpack"},
+                .prefixes = &.{ ".quickpack/", "./.quickpack" },
+                .suffixes = &.{ "/.quickpack", "/.quickpack/" },
+            },
+        },
+    },
+    // #976 / #1086: ScanView must never cache or expose a second live-store decision (`LiveState`/`live_state`).
+    .{
+        .id = "QPK-STORE-3",
+        .added_by = "store-read-owner-976",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "LiveState" },
+                    .{ .exact = "live_state" },
+                },
+            },
+        },
+    },
+    .{
+        .id = "QPK-ARGV-1",
+        .added_by = "qpk-argv",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/main.zig", .decl = "main" },
+        },
+        .allow = &.{
+            .{
+                .site = .{ .path = "packages/quickpack/src/patch_probe.zig", .decl = "main" },
+                .name = "minimal",
+                .count = 1,
+                .reason = "non-shipped differential-test probe entry point reads its single CLI path arg",
+                .remover = "none: standalone non-shipped test probe binary",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/patch_probe.zig", .decl = "main" },
+                .name = "toSlice",
+                .count = 1,
+                .reason = "non-shipped differential-test probe entry point reads its single CLI path arg",
+                .remover = "none: standalone non-shipped test probe binary",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/git_meta_tests.zig", .decl = "buildTestArchive" },
+                .name = "argv",
+                .count = 1,
+                .reason = "test-only fixture helper constructs child-process argv for tar/zip archive creation",
+                .remover = "none: test-only helper in *_tests.zig",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "EnvPolicy" },
+                .name = "minimal",
+                .count = 1,
+                .reason = "EnvPolicy.minimal enum tag (child-process env policy, not std.process.Init.minimal)",
+                .remover = "none: unrelated enum tag in tools.zig",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "SPEC_TABLE" },
+                .name = "minimal",
+                .count = 5,
+                .reason = "EnvPolicy.minimal enum value in child-process tool table",
+                .remover = "none: unrelated enum tag in tools.zig",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "buildChildEnv" },
+                .name = "minimal",
+                .count = 1,
+                .reason = "EnvPolicy.minimal switch prong in child-process env builder",
+                .remover = "none: unrelated enum tag in tools.zig",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "spawnAndRun" },
+                .name = "argv",
+                .count = 3,
+                .reason = "child-process spawn argv parameter in single subprocess owner tools.zig (TL-1)",
+                .remover = "none: subprocess spawner owned by TL-1",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "openBatch" },
+                .name = "argv",
+                .count = 8,
+                .reason = "child-process spawn argv builder in single subprocess owner tools.zig (TL-1)",
+                .remover = "none: subprocess spawner owned by TL-1",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/tools.zig", .decl = "run" },
+                .name = "argv",
+                .count = 28,
+                .reason = "child-process spawn argv builder in single subprocess owner tools.zig (TL-1)",
+                .remover = "none: subprocess spawner owned by TL-1",
+            },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "argsAlloc" },
+                    .{ .exact = "argsWithAllocator" },
+                    .{ .exact = "argsFree" },
+                    .{ .exact = "ArgIterator" },
+                    .{ .exact = "iterateAllocator" },
+                    .{ .exact = "toSlice" },
+                    .{ .exact = "argv" },
+                    .{ .exact = "minimal" },
+                    .{ .exact = "Minimal" },
+                },
+            },
+        },
+    },
+};
+
+test "QPK-1: untrusted-git subcommand allowlist enforces single commit reader, listing owner, and staging clone" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const NO_ALLOW = th.NO_ALLOW;
+    const hasFindingId = th.hasFindingId;
+    const a = std.testing.allocator;
+    var qpk_row: ?zc.Row = null;
+    for (zc.table.rows) |row| {
+        if (std.mem.eql(u8, row.id, "QPK-1")) qpk_row = row;
+    }
+    const qpk = qpk_row orelse return error.MissingQpkRow;
+    const qpk_rows = [_]zc.Row{qpk};
+
+    const runWithFetcher = struct {
+        fn check(alloc: std.mem.Allocator, fetcher_src: []const u8, extra_path: ?[]const u8, extra_src: ?[]const u8, row_slice: []const zc.Row) !zc.Report {
+            var st = try zc.rules.RunState.init(alloc, row_slice, NO_ALLOW);
+            defer st.deinit(alloc);
+            var rep: zc.Report = .{};
+            errdefer rep.deinit(alloc);
+            try zc.rules.checkBytes(alloc, "packages/quickpack/src/tools.zig", "pub const Tool = enum { git_untrusted_meta, git_untrusted_fetch };\n", row_slice, NO_ALLOW, &st, &rep);
+            try zc.rules.checkBytes(alloc, "packages/quickpack/src/runtime.zig", "pub fn f(t: anytype) void { t.run(.git_untrusted_meta, .{ .git_args = &.{\"rev-parse\", \"HEAD\"} }); }\n", row_slice, NO_ALLOW, &st, &rep);
+            try zc.rules.checkBytes(alloc, "packages/quickpack/src/fetcher.zig", fetcher_src, row_slice, NO_ALLOW, &st, &rep);
+            if (extra_path) |ep| {
+                try zc.rules.checkBytes(alloc, ep, extra_src.?, row_slice, NO_ALLOW, &st, &rep);
+            }
+            try st.finalize(alloc, row_slice, NO_ALLOW, &rep);
+            return rep;
+        }
+    }.check;
+
+    // 1. Clean baseline: verifyCheckout uses rev-parse, GitListingCache uses ls-remote,
+    //    fetchCheckout clones into stage_dir, stageSelection uses dynamic checkout with --literal-pathspecs,
+    //    main.zig uses .git_publish rev-parse (different tool row), runtime.zig excluded per D3.
+    const clean_fetcher =
+        \\pub const GitListingCache = struct {
+        \\    pub fn fetchListing(t: anytype, url: []const u8) void {
+        \\        t.run(.git_untrusted_meta, .{ .git_args = &.{ "ls-remote", "--", url } });
+        \\    }
+        \\};
+        \\fn verifyCheckout(t: anytype) void {
+        \\    t.run(.git_untrusted_meta, .{ .git_args = &.{ "rev-parse", "HEAD^{commit}" } });
+        \\}
+        \\fn fetchCheckout(t: anytype, url: []const u8, stage_dir: []const u8) void {
+        \\    t.runVoid(.git_untrusted_fetch, .{ .git_args = &.{ "clone", "--depth", "1", "--", url, stage_dir } });
+        \\    t.runVoid(.git_untrusted_fetch, .{ .git_args = &.{ "fetch", "--depth", "1", "origin" } });
+        \\    t.runVoid(.git_untrusted_meta, .{ .git_args = &.{ "update-ref", "--no-deref", "HEAD", "FETCH_HEAD^{commit}" } });
+        \\    t.runVoid(.git_untrusted_meta, .{ .git_args = &.{ "ls-tree", "-z", "--name-only", "HEAD" } });
+        \\}
+        \\fn stageSelection(t: anytype, alloc: anytype) !void {
+        \\    var args: @TypeOf(alloc) = .empty;
+        \\    defer args.deinit(alloc);
+        \\    try args.appendSlice(alloc, &.{ "--literal-pathspecs", "checkout", "HEAD", "--" });
+        \\    try args.append(alloc, "a.txt");
+        \\    t.runVoid(.git_untrusted_fetch, .{ .git_args = args.items });
+        \\}
+        \\
+    ;
+    const clean_main =
+        \\fn runPublishGit(t: anytype) void {
+        \\    t.run(.git_publish, .{ .git_args = &.{ "rev-parse", "HEAD" } });
+        \\}
+        \\
+    ;
+    {
+        var r = try runWithFetcher(a, clean_fetcher, "packages/quickpack/src/main.zig", clean_main, &qpk_rows);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
+    }
+
+    // 2. Mutant: route reads commit with its own rev-parse outside verifyCheckout -> QPK-1.
+    {
+        const bad = clean_fetcher ++
+            \\fn rogueRoute(t: anytype) void {
+            \\    t.run(.git_untrusted_meta, .{ .git_args = &.{ "rev-parse", "FETCH_HEAD^{commit}" } });
+            \\}
+            \\
+        ;
+        var r = try runWithFetcher(a, bad, null, null, &qpk_rows);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("QPK-1", r.findings.items[0].row_id);
+        try std.testing.expectEqualStrings("rogueRoute", r.findings.items[0].decl);
+    }
+
+    // 3. Mutant: route reads commit with `log --format=%H` or `show-ref` -> QPK-1.
+    for ([_][]const u8{
+        "fn rogueLog(t: anytype) void { t.run(.git_untrusted_meta, .{ .git_args = &.{ \"log\", \"--format=%H\" } }); }\n",
+        "fn rogueShowRef(t: anytype) void { t.run(.git_untrusted_meta, .{ .git_args = &.{ \"show-ref\", \"HEAD\" } }); }\n",
+    }) |snippet| {
+        const bad = try std.fmt.allocPrint(a, "{s}{s}", .{ clean_fetcher, snippet });
+        defer a.free(bad);
+        var r = try runWithFetcher(a, bad, null, null, &qpk_rows);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("QPK-1", r.findings.items[0].row_id);
+    }
+
+    // 4. Mutant: ls-remote outside GitListingCache -> QPK-1.
+    {
+        const bad = clean_fetcher ++
+            \\fn rogueList(t: anytype, url: []const u8) void {
+            \\    t.run(.git_untrusted_meta, .{ .git_args = &.{ "ls-remote", "--", url } });
+            \\}
+            \\
+        ;
+        var r = try runWithFetcher(a, bad, null, null, &qpk_rows);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("QPK-1", r.findings.items[0].row_id);
+    }
+
+    // 5. Mutant: full route clones into install_rel instead of stage_dir -> QPK-1.
+    {
+        const bad_clone_dst =
+            \\pub const GitListingCache = struct {};
+            \\fn verifyCheckout() void {}
+            \\fn fetchCheckout(t: anytype, url: []const u8, install_rel: []const u8) void {
+            \\    t.runVoid(.git_untrusted_fetch, .{ .git_args = &.{ "clone", "--depth", "1", "--", url, install_rel } });
+            \\}
+            \\
+        ;
+        var r = try runWithFetcher(a, bad_clone_dst, null, null, &qpk_rows);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("QPK-1", r.findings.items[0].row_id);
+    }
+
+    // 6. Mutant: clone outside fetchCheckout -> QPK-1.
+    {
+        const bad = clean_fetcher ++
+            \\fn rogueClone(t: anytype, url: []const u8, stage_dir: []const u8) void {
+            \\    t.runVoid(.git_untrusted_fetch, .{ .git_args = &.{ "clone", "--", url, stage_dir } });
+            \\}
+            \\
+        ;
+        var r = try runWithFetcher(a, bad, null, null, &qpk_rows);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("QPK-1", r.findings.items[0].row_id);
+    }
+
+    // 7. Fail-closed: aliased tool row, non-enum-literal spellings (field access, @field), or computed subcommand -> QPK-1.
+    for ([_][]const u8{
+        "fn aliasRow() void { const r = .git_untrusted_meta; _ = r; }\n",
+        "fn dynSub(t: anytype, sub: []const u8) void { t.run(.git_untrusted_meta, .{ .git_args = &.{ sub, \"HEAD\" } }); }\n",
+        "fn fieldAccessRow(t: anytype) void { t.run(t.Purpose.git_untrusted_meta, .{ .git_args = &.{ \"rev-parse\", \"HEAD\" } }); }\n",
+        "fn fieldAccessEscaped(t: anytype) void { t.run(t.Purpose.@\"git_untrusted_fetch\", .{ .git_args = &.{ \"fetch\", \"origin\" } }); }\n",
+        "fn atFieldRow(t: anytype) void { t.run(@field(t.Purpose, \"git_untrusted_meta\"), .{ .git_args = &.{ \"rev-parse\", \"HEAD\" } }); }\n",
+        "fn atFieldFetchRow(t: anytype) void { t.runVoid(@field(t.Purpose, \"git_untrusted_fetch\"), .{ .git_args = &.{ \"fetch\", \"origin\" } }); }\n",
+    }) |snippet| {
+        const bad = try std.fmt.allocPrint(a, "{s}{s}", .{ clean_fetcher, snippet });
+        defer a.free(bad);
+        var r = try runWithFetcher(a, bad, null, null, &qpk_rows);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("QPK-1", r.findings.items[0].row_id);
+    }
+
+    // 8. Missing owner declaration (e.g. verifyCheckout renamed) -> ZC-SCOPE.
+    {
+        const missing_owner =
+            \\pub const GitListingCache = struct {};
+            \\fn fetchCheckout() void {}
+            \\
+        ;
+        var r = try runWithFetcher(a, missing_owner, null, null, &qpk_rows);
+        defer r.deinit(a);
+        try std.testing.expect(hasFindingId(&r, "ZC-SCOPE"));
+    }
+}
+
+test "QPK-4: Lockfile.decodeForReader is restricted to lock_reader.zig and its manifest.zig definition" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const NO_ALLOW = th.NO_ALLOW;
+    const expectSingleFinding = th.expectSingleFinding;
+    const expectCleanParse = th.expectCleanParse;
+    const a = std.testing.allocator;
+    var qpk4_row: ?zc.Row = null;
+    for (zc.table.rows) |row| {
+        if (std.mem.eql(u8, row.id, "QPK-4")) {
+            qpk4_row = row;
+            break;
+        }
+    }
+    const row = qpk4_row orelse return error.MissingQpk4Row;
+    const single = [_]zc.Row{row};
+
+    const clean_reader =
+        \\pub fn parseBytes(a: anytype, bytes: []const u8) !void {
+        \\    _ = try manifest.Lockfile.decodeForReader(a, bytes);
+        \\}
+        \\
+    ;
+    const clean_manifest =
+        \\pub const Lockfile = struct {
+        \\    pub fn decodeForReader(a: anytype, bytes: []const u8) !void {
+        \\        return decodeForReaderPolicy(a, bytes, false);
+        \\    }
+        \\    pub fn decodeForReaderPolicy(a: anytype, bytes: []const u8, rewrite: bool) !void {
+        \\        _ = a;
+        \\        _ = bytes;
+        \\        _ = rewrite;
+        \\    }
+        \\};
+        \\
+    ;
+
+    const runWithOwners = struct {
+        fn check(
+            alloc: std.mem.Allocator,
+            manifest_src: []const u8,
+            extra_path: ?[]const u8,
+            extra_src: ?[]const u8,
+            row_slice: []const zc.Row,
+        ) !zc.Report {
+            var st = try zc.rules.RunState.init(alloc, row_slice, NO_ALLOW);
+            defer st.deinit(alloc);
+            var rep: zc.Report = .{};
+            errdefer rep.deinit(alloc);
+            try zc.rules.checkBytes(alloc, "packages/quickpack/src/lock_reader.zig", clean_reader, row_slice, NO_ALLOW, &st, &rep);
+            try zc.rules.checkBytes(alloc, "packages/quickpack/src/manifest.zig", manifest_src, row_slice, NO_ALLOW, &st, &rep);
+            if (extra_path) |ep| {
+                try zc.rules.checkBytes(alloc, ep, extra_src.?, row_slice, NO_ALLOW, &st, &rep);
+            }
+            try st.finalize(alloc, row_slice, NO_ALLOW, &rep);
+            return rep;
+        }
+    }.check;
+
+    // 1. Green baseline: owner lock_reader.zig, Lockfile.decodeForReader definition in manifest.zig, and test blocks pass.
+    {
+        try expectCleanParse(a, clean_reader);
+        try expectCleanParse(a, clean_manifest);
+        const good_test =
+            \\test "unit tests may call decodeForReader directly" {
+            \\    _ = try manifest.Lockfile.decodeForReader(a, bytes);
+            \\}
+            \\
+        ;
+        try expectCleanParse(a, good_test);
+        var r = try runWithOwners(a, clean_manifest, "packages/quickpack/src/tests.zig", good_test, &single);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
+    }
+
+    // 2. Red: caller in another quickpack source file is refused.
+    {
+        const bad_caller =
+            \\pub fn bypass(a: anytype, bytes: []const u8) !void {
+            \\    _ = try manifest.Lockfile.decodeForReader(a, bytes);
+            \\}
+            \\
+        ;
+        try expectCleanParse(a, bad_caller);
+        var r = try runWithOwners(a, clean_manifest, "packages/quickpack/src/graph.zig", bad_caller, &single);
+        defer r.deinit(a);
+        try expectSingleFinding(&r, "QPK-4", 2, 31, "bypass");
+    }
+
+    // 3. Red: caller in another decl inside manifest.zig (outside Lockfile.decodeForReader) is refused.
+    {
+        const bad_manifest_decl =
+            \\pub const Lockfile = struct {
+            \\    pub fn decodeForReader(a: anytype, bytes: []const u8) !void {
+            \\        return decodeForReaderPolicy(a, bytes, false);
+            \\    }
+            \\    pub fn decodeForReaderPolicy(a: anytype, bytes: []const u8, rewrite: bool) !void {
+            \\        _ = a;
+            \\        _ = bytes;
+            \\        _ = rewrite;
+            \\    }
+            \\    pub fn sneaky(a: anytype, bytes: []const u8) !void {
+            \\        _ = try Lockfile.decodeForReader(a, bytes);
+            \\    }
+            \\};
+            \\
+        ;
+        try expectCleanParse(a, bad_manifest_decl);
+        var r = try runWithOwners(a, bad_manifest_decl, null, null, &single);
+        defer r.deinit(a);
+        try expectSingleFinding(&r, "QPK-4", 11, 26, "Lockfile.sneaky");
+    }
+
+    // 4. Red: caller under src/ is also refused.
+    {
+        const bad_src =
+            \\pub fn bypassCore(a: anytype, bytes: []const u8) !void {
+            \\    _ = try Lockfile.decodeForReader(a, bytes);
+            \\}
+            \\
+        ;
+        try expectCleanParse(a, bad_src);
+        var r = try runWithOwners(a, clean_manifest, "src/core_lock_probe.zig", bad_src, &single);
+        defer r.deinit(a);
+        try expectSingleFinding(&r, "QPK-4", 2, 22, "bypassCore");
+    }
+
+    // 5. Mutation bite check: without QPK-4, planted caller passes; with QPK-4, it fails.
+    {
+        const planted = "pub fn mutant(a: anytype, b: []const u8) !void { _ = try manifest.Lockfile.decodeForReader(a, b); }\n";
+        const no_rows: []const zc.Row = &.{};
+        var r_off = try runWithOwners(a, clean_manifest, "packages/quickpack/src/graph.zig", planted, no_rows);
+        defer r_off.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_off.findings.items.len);
+
+        var r_on = try runWithOwners(a, clean_manifest, "packages/quickpack/src/graph.zig", planted, &single);
+        defer r_on.deinit(a);
+        try expectSingleFinding(&r_on, "QPK-4", 1, 76, "mutant");
+    }
+}
+
+test "live rows QPK-LOCK-1/2/3, QPK-TARGET-1 (#953 R5/R6): ban device-profile & target-predicate routes in lock/selection files" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const NO_ALLOW = th.NO_ALLOW;
+    const expectCleanParse = th.expectCleanParse;
+    const findLiveRow = th.findLiveRow;
+    const a = std.testing.allocator;
+    const qpk_lock_1 = findLiveRow("QPK-LOCK-1") orelse return error.MissingRow;
+    const qpk_lock_2 = findLiveRow("QPK-LOCK-2") orelse return error.MissingRow;
+    const qpk_lock_3 = findLiveRow("QPK-LOCK-3") orelse return error.MissingRow;
+    const qpk_target_1 = findLiveRow("QPK-TARGET-1") orelse return error.MissingRow;
+    const lock1_scope = [_][]const u8{
+        "packages/quickpack/src/manifest.zig",
+        "packages/quickpack/src/lock_reader.zig",
+        "packages/quickpack/src/patch_command.zig",
+        "packages/quickpack/src/fetcher.zig",
+        "packages/quickpack/src/resolution.zig",
+        "packages/quickpack/src/graph.zig",
+        "packages/quickpack/src/lookup.zig",
+    };
+
+    // R6 negative-run matrix: every single QPK-LOCK-1 banned name must fire alone (findings.len == 1).
+    const lock1_names = [_][]const u8{
+        "DeviceProfile",
+        "MatchProfile",
+        "matchesDevice",
+        "device_profile",
+        "OwnedHostProbe",
+        "HostProbe",
+        "TargetContext",
+        "resolveTargetContext",
+        "probe",
+        "fromDeviceProfile",
+        "accepts",
+        "acceptsWithEndpoint",
+        "isAttestedFeature",
+        "profileOsName",
+        "profileArchName",
+        "gpu_family",
+        "chip",
+        "features",
+        "tags",
+        "device_id",
+        "vendor",
+        "memory_gib",
+        "attested_features",
+        "matched_targets",
+    };
+    {
+        const single = [_]zc.Row{qpk_lock_1};
+        for (lock1_names) |name| {
+            const planted = try std.fmt.allocPrint(a, "pub fn f(x: anytype) usize {{ return @intFromPtr(&x.{s}); }}\n", .{name});
+            defer a.free(planted);
+            try expectCleanParse(a, planted);
+            var r = try zc.checkSource(a, "packages/quickpack/src/resolution.zig", planted, &single, NO_ALLOW);
+            defer r.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+            try std.testing.expectEqualStrings("QPK-LOCK-1", r.findings.items[0].row_id);
+            try std.testing.expectEqualStrings("packages/quickpack/src/resolution.zig", r.findings.items[0].path);
+        }
+        // Every single file in QPK-LOCK-1 scope must fire on a single banned token.
+        for (lock1_scope) |scope_path| {
+            const planted = "pub fn f(x: anytype) usize { return x.features.len; }\n";
+            try expectCleanParse(a, planted);
+            var r = try zc.checkSource(a, scope_path, planted, &single, NO_ALLOW);
+            defer r.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+            try std.testing.expectEqualStrings("QPK-LOCK-1", r.findings.items[0].row_id);
+            try std.testing.expectEqualStrings(scope_path, r.findings.items[0].path);
+        }
+        // Explicit route shapes (parameter, struct field, type alias, anytype field access, direct call):
+        // each carries exactly ONE banned token and asserts findings.len == 1.
+        const route_cases = [_]struct { path: []const u8, src: []const u8 }{
+            .{ .path = "packages/quickpack/src/resolution.zig", .src = "pub fn pick(p: *const DeviceProfile) void { _ = p; }\n" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .src = "pub const Opts = struct { device_profile: usize = 0 };\n" },
+            .{ .path = "packages/quickpack/src/lookup.zig", .src = "const DP = ext.DeviceProfile;\npub fn f(x: DP) void { _ = x; }\n" },
+            .{ .path = "packages/quickpack/src/graph.zig", .src = "pub fn f(p: anytype) bool { return p.features.len > 0; }\n" },
+            .{ .path = "packages/quickpack/src/patch_command.zig", .src = "pub fn f(t: anytype, p: anytype) bool { return devmatch.accepts(t, p); }\n" },
+            .{ .path = "packages/quickpack/src/lock_reader.zig", .src = "pub fn f(p: *const OwnedHostProbe) void { _ = p; }\n" },
+            .{ .path = "packages/quickpack/src/manifest.zig", .src = "pub fn f(x: anytype) []const u8 { return x.chip; }\n" },
+        };
+        for (route_cases) |tc| {
+            try expectCleanParse(a, tc.src);
+            var r = try zc.checkSource(a, tc.path, tc.src, &single, NO_ALLOW);
+            defer r.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+            try std.testing.expectEqualStrings("QPK-LOCK-1", r.findings.items[0].row_id);
+            try std.testing.expectEqualStrings(tc.path, r.findings.items[0].path);
+        }
+    }
+
+    // R6 negative-run matrix: QPK-LOCK-2 fires on BOTH forbidden import strings across EVERY scope file.
+    {
+        const single = [_]zc.Row{qpk_lock_2};
+        const lock2_scope = [_][]const u8{
+            "packages/quickpack/src/manifest.zig",
+            "packages/quickpack/src/lock_reader.zig",
+            "packages/quickpack/src/patch_command.zig",
+            "packages/quickpack/src/fetcher.zig",
+            "packages/quickpack/src/resolution.zig",
+            "packages/quickpack/src/graph.zig",
+            "packages/quickpack/src/lookup.zig",
+            "packages/quickpack/src/target_triple.zig",
+        };
+        const lock2_strings = [_][]const u8{ "quickdevice", "recipe.zig" };
+        for (lock2_scope) |scope_path| {
+            for (lock2_strings) |imp| {
+                const planted = try std.fmt.allocPrint(a, "const mod = @import(\"{s}\");\npub const x = mod;\n", .{imp});
+                defer a.free(planted);
+                try expectCleanParse(a, planted);
+                var r = try zc.checkSource(a, scope_path, planted, &single, NO_ALLOW);
+                defer r.deinit(a);
+                try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+                try std.testing.expectEqualStrings("QPK-LOCK-2", r.findings.items[0].row_id);
+                try std.testing.expectEqualStrings(scope_path, r.findings.items[0].path);
+            }
+        }
+    }
+
+    // R6 negative-run matrix: every single QPK-LOCK-3 banned name fires alone in recipe.zig.
+    {
+        const single = [_]zc.Row{qpk_lock_3};
+        const lock3_names = [_][]const u8{
+            "MatchProfile",
+            "matchesDevice",
+            "fromDeviceProfile",
+            "accepts",
+            "acceptsWithEndpoint",
+            "isAttestedFeature",
+            "profileOsName",
+            "profileArchName",
+            "attested_features",
+            "matched_targets",
+        };
+        for (lock3_names) |name| {
+            const planted = try std.fmt.allocPrint(a, "pub fn f(x: anytype) usize {{ return @intFromPtr(&x.{s}); }}\n", .{name});
+            defer a.free(planted);
+            try expectCleanParse(a, planted);
+            var r = try zc.checkSource(a, "packages/quickpack/src/recipe.zig", planted, &single, NO_ALLOW);
+            defer r.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+            try std.testing.expectEqualStrings("QPK-LOCK-3", r.findings.items[0].row_id);
+            try std.testing.expectEqualStrings("packages/quickpack/src/recipe.zig", r.findings.items[0].path);
+        }
+    }
+
+    // R6: clean triple-only selection code produces zero findings across all lock/selection files + recipe.zig.
+    const lock_rows = [_]zc.Row{ qpk_lock_1, qpk_lock_2, qpk_lock_3 };
+    const clean_src =
+        \\pub fn select(lf: anytype, backend: []const u8, os: []const u8, arch: []const u8) ?usize {
+        \\    return lf.sectionFor(.{ .backend = backend, .os = os, .arch = arch });
+        \\}
+        \\
+    ;
+    try expectCleanParse(a, clean_src);
+    {
+        var rep_ok: zc.Report = .{};
+        defer rep_ok.deinit(a);
+        var st_ok = try zc.rules.RunState.init(a, &lock_rows, NO_ALLOW);
+        defer st_ok.deinit(a);
+        for ([_][]const u8{
+            "packages/quickpack/src/manifest.zig",
+            "packages/quickpack/src/lock_reader.zig",
+            "packages/quickpack/src/patch_command.zig",
+            "packages/quickpack/src/fetcher.zig",
+            "packages/quickpack/src/resolution.zig",
+            "packages/quickpack/src/graph.zig",
+            "packages/quickpack/src/lookup.zig",
+            "packages/quickpack/src/target_triple.zig",
+            "packages/quickpack/src/recipe.zig",
+        }) |p| {
+            try zc.rules.checkBytes(a, p, clean_src, &lock_rows, NO_ALLOW, &st_ok, &rep_ok);
+        }
+        try st_ok.finalize(a, &lock_rows, NO_ALLOW, &rep_ok);
+        try std.testing.expectEqual(@as(usize, 0), rep_ok.findings.items.len);
+    }
+
+    // R5 negative-run matrix: every QPK-TARGET-1 banned name fires alone outside owners and passes inside owners.
+    {
+        const target_rows = [_]zc.Row{qpk_target_1};
+        const target_names = [_][]const u8{
+            "resolveDeclarationWithEnvAlloc",
+            "detectHostProbeAlloc",
+            "detectHostProbeWithIoAlloc",
+            "detectHostProbeForManifestAlloc",
+            "detectHostProbeWithManifestAlloc",
+            "profileOsName",
+            "profileArchName",
+            "hostOsName",
+            "hostArchName",
+            "effectiveTriple",
+            "tripleFor",
+        };
+        const whole_file_owners = [_][]const u8{
+            "packages/quickpack/src/target_context.zig",
+            "packages/quickpack/src/target_triple.zig",
+            "packages/quickpack/src/recipe.zig",
+        };
+        // 3 whole-file owners + 1 narrow decl owner (`lookup.zig:tripleFor`).
+        try std.testing.expectEqual(@as(usize, 4), qpk_target_1.owners.len);
+        const lookup_owner_src = "pub const tripleFor = target_triple.tripleFor;\n";
+        try expectCleanParse(a, lookup_owner_src);
+        for (target_names) |name| {
+            const planted = try std.fmt.allocPrint(a, "pub fn f(x: anytype) usize {{ return @intFromPtr(&x.{s}); }}\n", .{name});
+            defer a.free(planted);
+            try expectCleanParse(a, planted);
+
+            var rep: zc.Report = .{};
+            defer rep.deinit(a);
+            var st = try zc.rules.RunState.init(a, &target_rows, NO_ALLOW);
+            defer st.deinit(a);
+            for (whole_file_owners) |owner_path| {
+                try zc.rules.checkBytes(a, owner_path, planted, &target_rows, NO_ALLOW, &st, &rep);
+            }
+            try zc.rules.checkBytes(a, "packages/quickpack/src/lookup.zig", lookup_owner_src, &target_rows, NO_ALLOW, &st, &rep);
+            try zc.rules.checkBytes(a, "packages/quickpack/src/main.zig", planted, &target_rows, NO_ALLOW, &st, &rep);
+            try st.finalize(a, &target_rows, NO_ALLOW, &rep);
+            try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
+            try std.testing.expectEqualStrings("QPK-TARGET-1", rep.findings.items[0].row_id);
+            try std.testing.expectEqualStrings("packages/quickpack/src/main.zig", rep.findings.items[0].path);
+        }
+        // Calling `tripleFor` from a non-owner decl inside `lookup.zig` also fires QPK-TARGET-1.
+        {
+            const bad_lookup = "pub const tripleFor = target_triple.tripleFor;\npub fn other(x: anytype) usize { return @intFromPtr(&x.tripleFor); }\n";
+            try expectCleanParse(a, bad_lookup);
+            var rep: zc.Report = .{};
+            defer rep.deinit(a);
+            var st = try zc.rules.RunState.init(a, &target_rows, NO_ALLOW);
+            defer st.deinit(a);
+            for (whole_file_owners) |owner_path| {
+                try zc.rules.checkBytes(a, owner_path, "pub fn ok() void {}\n", &target_rows, NO_ALLOW, &st, &rep);
+            }
+            try zc.rules.checkBytes(a, "packages/quickpack/src/lookup.zig", bad_lookup, &target_rows, NO_ALLOW, &st, &rep);
+            try st.finalize(a, &target_rows, NO_ALLOW, &rep);
+            try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
+            try std.testing.expectEqualStrings("QPK-TARGET-1", rep.findings.items[0].row_id);
+            try std.testing.expectEqualStrings("packages/quickpack/src/lookup.zig", rep.findings.items[0].path);
+        }
+    }
+}

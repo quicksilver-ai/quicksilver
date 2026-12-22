@@ -1,9 +1,71 @@
 #!/usr/bin/env bash
-# Native staging rehearsal. Run after package-qpk.sh in a clean checkout.
+# Native staging rehearsal. Run after package-qpk.sh in a clean checkout,
+# or pass `--from-source-only` (E3, #905) to exercise only the source-archive
+# `--from-source` build without requiring a prebuilt binary release tarball.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck source=scripts/ci/test-lib.sh
 source "$PWD/scripts/ci/test-lib.sh"
+
+run_from_source_rehearsal() {
+  local work_dir="$1"
+  local rel_dir="$2"
+  local ver="$3"
+  local dev_ver="$4"
+  local install_dir="$5"
+  local priv_key="$6"
+  local pub_key="$7"
+  local pub_sha="$8"
+  local rev_commit="$9"
+
+  scripts/qpk-source-archive.sh --check-workflow
+  scripts/qpk-source-archive.sh "$rel_dir/qpk-$ver-source.tar.gz"
+  printf '{"repository":"quicksilver-ai/quicksilver","tag":"qpk-v%s","commit":"%s","zig":"0.17.1","quickdevice":"%s"}\n' "$ver" "$rev_commit" "$dev_ver" > "$rel_dir/provenance.json"
+  cp scripts/install-qpk.sh "$rel_dir/install-qpk.sh"
+  cp "$pub_key" "$rel_dir/release.pem"
+  (
+    cd "$rel_dir"
+    shasum -a 256 -- *.tar.gz provenance.json install-qpk.sh release.pem > SHA256SUMS
+    openssl dgst -sha256 -sign "$priv_key" -out SHA256SUMS.sig SHA256SUMS
+    openssl dgst -sha256 -verify release.pem -signature SHA256SUMS.sig SHA256SUMS >/dev/null
+    shasum -a 256 -c SHA256SUMS >/dev/null
+  )
+  QPK_INSTALL_DIR="$install_dir" QPK_RELEASE_KEY="$pub_key" QPK_RELEASE_KEY_SHA256="$pub_sha" \
+    scripts/install-qpk.sh --release-dir "$rel_dir" --version "$ver" --from-source
+  local qpk_out dev_out
+  qpk_out="$("$install_dir/qpk" --version 2>&1)"
+  dev_out="$("$install_dir/quickdevice" --version 2>&1)"
+  grep -Fq "qpk $ver" <<< "$qpk_out"
+  grep -Fq "quickdevice $dev_ver" <<< "$dev_out"
+  mkdir -p "$work_dir/host-rev-check"
+  (
+    cd "$work_dir/host-rev-check"
+    "$install_dir/qpk" init host-rev-check
+    QPK_DEVICE=apple-m4 "$install_dir/qpk" add backend:metal --endpoint metal --no-install
+    grep -Fq "rev: $rev_commit" quickpack.yaml
+    if grep -Fq "rev: main" quickpack.yaml; then
+      echo "from-source qpk resolved backend:metal to main instead of $rev_commit" >&2
+      exit 1
+    fi
+  )
+  echo "PASS E3 --from-source rehearsal: qpk $ver + quickdevice $dev_ver built from source archive ($work_dir)"
+}
+
+if [[ "${1:-}" == "--from-source-only" ]]; then
+  version=$(awk '/^  version: / {print $2; exit}' packages/quickpack/quickpack.yaml)
+  device=$(awk '/^  version: / {print $2; exit}' packages/quickdevice/quickpack.yaml)
+  commit=$(git rev-parse HEAD)
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  release="$work/staged source release"
+  install_dir="$work/bin with spaces"
+  mkdir -p "$release" "$install_dir"
+  openssl genrsa -out "$work/private.pem" 2048 2>/dev/null
+  openssl rsa -in "$work/private.pem" -pubout -out "$work/raw-public.pem" 2>/dev/null
+  openssl pkey -pubin -in "$work/raw-public.pem" -outform PEM -out "$work/public.pem"
+  pub_sha=$(openssl pkey -pubin -in "$work/public.pem" -outform DER | shasum -a 256 | awk '{print $1}')
+  run_from_source_rehearsal "$work" "$release" "$version" "$device" "$install_dir" "$work/private.pem" "$work/public.pem" "$pub_sha" "$commit"
+else
 version=${1:?version}
 target=${2:?target}
 case "$(uname -s)-$(uname -m)/$target" in
@@ -20,7 +82,9 @@ cp "zig-out/packages/$name" "$release/"
 scripts/qpk-source-archive.sh --check-workflow
 scripts/qpk-source-archive.sh "$release/qpk-$version-source.tar.gz"
 device=$(awk '/^  version: / {print $2; exit}' packages/quickdevice/quickpack.yaml)
-printf '{"repository":"quicksilver-ai/quicksilver","tag":"qpk-v%s","zig":"0.17.1","quickdevice":"%s"}\n' "$version" "$device" > "$release/provenance.json"
+commit=$(git rev-parse HEAD)
+printf '{"repository":"quicksilver-ai/quicksilver","tag":"qpk-v%s","commit":"%s","zig":"0.17.1","quickdevice":"%s"}\n' "$version" "$commit" "$device" > "$release/provenance.json"
+cp "$release/provenance.json" "$work/provenance.valid.json"
 openssl genrsa -out "$work/private.pem" 2048
 openssl rsa -in "$work/private.pem" -pubout -out "$work/raw-public.pem"
 openssl pkey -pubin -in "$work/raw-public.pem" -outform PEM -out "$QPK_RELEASE_KEY"
@@ -125,7 +189,15 @@ sign_release
 expect_failure
 case_name=wrong-toolchain
 ZIG=/usr/bin/false expect_failure --from-source
-install_staged --from-source
+case_name=missing-provenance-commit
+printf '{"repository":"quicksilver-ai/quicksilver","tag":"qpk-v%s","zig":"0.17.1","quickdevice":"%s"}\n' "$version" "$device" > "$release/provenance.json"
+sign_release
+expect_failure --from-source
+case_name=malformed-provenance-commit
+printf '{"repository":"quicksilver-ai/quicksilver","tag":"qpk-v%s","commit":"main","zig":"0.17.1","quickdevice":"%s"}\n' "$version" "$device" > "$release/provenance.json"
+sign_release
+expect_failure --from-source
+run_from_source_rehearsal "$work" "$release" "$version" "$device" "$QPK_INSTALL_DIR" "$work/private.pem" "$QPK_RELEASE_KEY" "$QPK_RELEASE_KEY_SHA256" "$commit"
 
 # Restore the valid binary archive (unsafe-archive test above replaced it) before crash tests.
 cp "zig-out/packages/$name" "$release/$name"
@@ -244,3 +316,4 @@ wait "$w2"
 test ! -e "$legacy_dir/.qpk-generations/journal.json"
 test "$(find "$legacy_dir/.qpk-generations" -maxdepth 1 -type d -name 'gen-*' | wc -l | tr -d ' ')" = 1
 check_tool_versions "$legacy_dir"
+fi

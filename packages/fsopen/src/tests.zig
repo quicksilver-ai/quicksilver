@@ -5,7 +5,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 
-
 const c_test = struct {
     extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
     extern "c" fn symlink(target: [*:0]const u8, path: [*:0]const u8) c_int;
@@ -14,6 +13,7 @@ const c_test = struct {
     extern "c" fn socket(domain: c_int, sock_type: c_int, protocol: c_int) c_int;
     extern "c" fn bind(sockfd: c_int, addr: *const anyopaque, addrlen: u32) c_int;
     extern "c" fn usleep(usec: u32) c_int;
+    extern "c" fn geteuid() u32;
 };
 
 fn tmpRoot(a: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {
@@ -722,4 +722,213 @@ test "fsopen: replaceFileChunks writes multiple chunks, skips empty chunks, and 
     const got2 = try fsopen.readAlloc(a, dir.fd, "out.bin", .{ .source = .project, .max_bytes = 1024 });
     defer a.free(got2);
     try std.testing.expectEqualStrings("v2", got2);
+}
+
+test "fsopen (#909): sync, rename, exchange, makeTempDir, symlink, unlink, chmod, changeDirFd, isExecutableFile" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+
+    var root_dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+
+    const expected_sync: fsopen.SyncMethod = if (builtin.os.tag == .macos) .fullfsync else .fsync;
+
+    // makeTempDir + syncDirZ + unlinkAtZ(remove_dir=true)
+    const td = try fsopen.makeTempDir(a, root, "t909-");
+    defer a.free(td);
+    try std.testing.expectEqual(expected_sync, try fsopen.syncDirZ(td));
+    try fsopen.unlinkAtZ(fsopen.CWD, td, true);
+
+    // syncFileZ + renameAtZ + exchangeZ
+    try fsopen.replaceFile(a, root_dir.fd, "a.txt", "alpha", .{ .source = .project, .max_bytes = 0 });
+    try fsopen.replaceFile(a, root_dir.fd, "b.txt", "beta", .{ .source = .project, .max_bytes = 0 });
+    const a_path = try std.fmt.allocPrintSentinel(a, "{s}/a.txt", .{root}, 0);
+    defer a.free(a_path);
+    const b_path = try std.fmt.allocPrintSentinel(a, "{s}/b.txt", .{root}, 0);
+    defer a.free(b_path);
+    try std.testing.expectEqual(expected_sync, try fsopen.syncFileZ(a_path));
+    try fsopen.exchangeZ(a_path, b_path);
+    const after_a = try fsopen.readAlloc(a, root_dir.fd, "a.txt", .{ .source = .project, .max_bytes = 64 });
+    defer a.free(after_a);
+    try std.testing.expectEqualStrings("beta", after_a);
+
+    try fsopen.renameAtZ(root_dir.fd, "b.txt", root_dir.fd, "c.txt");
+    const after_c = try fsopen.readAlloc(a, root_dir.fd, "c.txt", .{ .source = .project, .max_bytes = 64 });
+    defer a.free(after_c);
+    try std.testing.expectEqualStrings("alpha", after_c);
+
+    // createSymlinkAtZ + unlinkAtZ(remove_dir=false)
+    try fsopen.createSymlinkAtZ(root_dir.fd, "c.txt", "link.txt");
+    const link_abs = try std.fmt.allocPrintSentinel(a, "{s}/link.txt", .{root}, 0);
+    defer a.free(link_abs);
+    try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.syncFileZ(link_abs));
+    try fsopen.unlinkAtZ(root_dir.fd, "link.txt", false);
+
+    // chmodAtZ + chmodFd + isExecutableFile
+    const c_abs = try std.fmt.allocPrint(a, "{s}/c.txt", .{root});
+    defer a.free(c_abs);
+    try fsopen.chmodAtZ(root_dir.fd, "c.txt", 0o600);
+    try std.testing.expect(!fsopen.isExecutableFile(a, c_abs));
+    try fsopen.chmodAtZ(root_dir.fd, "c.txt", 0o700);
+    try std.testing.expect(fsopen.isExecutableFile(a, c_abs));
+    try std.testing.expect(!fsopen.isExecutableFile(a, root));
+
+    var c_file = try fsopen.openFile(a, root_dir.fd, "c.txt", .{ .source = .project, .max_bytes = 64 });
+    defer c_file.close();
+    try fsopen.chmodFd(c_file.fd, 0o644);
+    try std.testing.expect(!fsopen.isExecutableFile(a, c_abs));
+
+    // changeDirFd round-trip
+    const canon_root = try fsopen.canonicalPath(a, root);
+    defer a.free(canon_root);
+    var orig = try fsopen.openDir(a, fsopen.CWD, ".", .{ .source = .typed, .max_bytes = 0 });
+    defer orig.close();
+    try fsopen.changeDirFd(root_dir.fd);
+    defer fsopen.changeDirFd(orig.fd) catch {};
+    const cur = try std.process.currentPathAlloc(io, a);
+    defer a.free(cur);
+    try std.testing.expectEqualStrings(canon_root, cur);
+}
+
+test "fsopen (#909): failure, symlink, read-only-parent, absolute chdir, and OOM paths" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+
+    var root_dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+
+    // 1. syncDirZ refuses a symlink to a directory (m03: macOS returns ENOTDIR, Linux returns ELOOP).
+    try tmp.dir.createDirPath(io, "real_dir");
+    try fsopen.createSymlinkAtZ(root_dir.fd, "real_dir", "dir_link");
+    const dir_link_z = try std.fmt.allocPrintSentinel(a, "{s}/dir_link", .{root}, 0);
+    defer a.free(dir_link_z);
+    if (fsopen.syncDirZ(dir_link_z)) |_| {
+        return error.TestUnexpectedResult;
+    } else |err| switch (err) {
+        fsopen.Error.IsSymlink, fsopen.Error.NotDir => {},
+        else => return err,
+    }
+
+    // 2. renameAtZ and exchangeZ propagate errors on missing inputs (m04, m07).
+    try fsopen.replaceFile(a, root_dir.fd, "present.txt", "ok", .{ .source = .project, .max_bytes = 0 });
+    const present_z = try std.fmt.allocPrintSentinel(a, "{s}/present.txt", .{root}, 0);
+    defer a.free(present_z);
+    const missing_z = try std.fmt.allocPrintSentinel(a, "{s}/missing.txt", .{root}, 0);
+    defer a.free(missing_z);
+    try std.testing.expectError(fsopen.Error.NotFound, fsopen.renameAtZ(root_dir.fd, "missing.txt", root_dir.fd, "dest.txt"));
+    try std.testing.expectError(fsopen.Error.NotFound, fsopen.exchangeZ(present_z, missing_z));
+
+    // 3. unlinkOptionalAtZ returns false on ENOENT, true when removed, and propagates other errors (m10).
+    try std.testing.expectEqual(false, try fsopen.unlinkOptionalAtZ(root_dir.fd, "never_existed.txt", false));
+    try fsopen.replaceFile(a, root_dir.fd, "opt.txt", "x", .{ .source = .project, .max_bytes = 0 });
+    try std.testing.expectEqual(true, try fsopen.unlinkOptionalAtZ(root_dir.fd, "opt.txt", false));
+    try std.testing.expectEqual(false, try fsopen.unlinkOptionalAtZ(root_dir.fd, "opt.txt", false));
+    try tmp.dir.createDirPath(io, "nonempty");
+    try tmp.dir.writeFile(io, .{ .sub_path = "nonempty/child.txt", .data = "c" });
+    try std.testing.expect(std.meta.isError(fsopen.unlinkOptionalAtZ(root_dir.fd, "nonempty", true)));
+
+    // 4. unlinkWithWritableParentAtZ retries EACCES by relaxing parent mode with 0o700 and restores it (m12, m13).
+    if (c_test.geteuid() != 0) {
+        try tmp.dir.createDirPath(io, "ro_parent");
+        try tmp.dir.writeFile(io, .{ .sub_path = "ro_parent/locked.txt", .data = "v" });
+        var ro_dir = try fsopen.openDir(a, root_dir.fd, "ro_parent", .{ .source = .project, .max_bytes = 0 });
+        defer ro_dir.close();
+        try fsopen.chmodFd(ro_dir.fd, 0o500);
+        defer fsopen.tryChmodFd(ro_dir.fd, 0o700);
+
+        try fsopen.unlinkWithWritableParentAtZ(ro_dir.fd, "locked.txt", false);
+        try std.testing.expectError(fsopen.Error.NotFound, fsopen.statNoFollow(a, ro_dir.fd, "locked.txt"));
+        const st_after = try fsopen.statNoFollow(a, root_dir.fd, "ro_parent");
+        try std.testing.expectEqual(@as(u32, 0o500), st_after.mode & 0o777);
+    }
+
+    // 5. canonicalPathBestEffort returns null on missing path, resolves existing path, and propagates OOM (m21b).
+    const canon_root = try fsopen.canonicalPath(a, root);
+    defer a.free(canon_root);
+    const best_ok = (try fsopen.canonicalPathBestEffort(a, root)).?;
+    defer a.free(best_ok);
+    try std.testing.expectEqualStrings(canon_root, best_ok);
+    try std.testing.expectEqual(@as(?[]u8, null), try fsopen.canonicalPathBestEffort(a, missing_z));
+    try std.testing.expectError(error.OutOfMemory, fsopen.canonicalPathBestEffort(std.testing.failing_allocator, root));
+
+    // 6. changeDirPath accepts an absolute path (.typed policy, m19).
+    try std.testing.expect(canon_root.len > 0 and canon_root[0] == '/');
+    var orig = try fsopen.openDir(a, fsopen.CWD, ".", .{ .source = .typed, .max_bytes = 0 });
+    defer orig.close();
+    try fsopen.changeDirPath(a, canon_root);
+    defer fsopen.changeDirFd(orig.fd) catch {};
+    const cur = try std.process.currentPathAlloc(io, a);
+    defer a.free(cur);
+    try std.testing.expectEqualStrings(canon_root, cur);
+}
+
+test "fsopen: makeTempDirAt, createUniqueSymlinkAt, and chmodDirNoFollowAtZ" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+
+    var root_dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+
+    // makeTempDirAt creates distinct empty directories under root_dir.fd
+    const d1 = try fsopen.makeTempDirAt(a, root_dir.fd, ".trash-");
+    defer a.free(d1);
+    const d2 = try fsopen.makeTempDirAt(a, root_dir.fd, ".trash-");
+    defer a.free(d2);
+    try std.testing.expect(std.mem.startsWith(u8, d1, ".trash-"));
+    try std.testing.expect(std.mem.startsWith(u8, d2, ".trash-"));
+    try std.testing.expect(!std.mem.eql(u8, d1, d2));
+    const st1 = try fsopen.statNoFollow(a, root_dir.fd, d1);
+    try std.testing.expectEqual(fsopen.Kind.directory, st1.kind);
+
+    // Unsafe prefix refused
+    try std.testing.expectError(fsopen.Error.PathEscape, fsopen.makeTempDirAt(a, root_dir.fd, "../bad-"));
+
+    // createUniqueSymlinkAt creates distinct symlinks pointing to target
+    const l1 = try fsopen.createUniqueSymlinkAt(a, root_dir.fd, ".qpk-tmp-", "/target/v1");
+    defer a.free(l1);
+    const l2 = try fsopen.createUniqueSymlinkAt(a, root_dir.fd, ".qpk-tmp-", "/target/v2");
+    defer a.free(l2);
+    try std.testing.expect(std.mem.startsWith(u8, l1, ".qpk-tmp-"));
+    try std.testing.expect(!std.mem.eql(u8, l1, l2));
+    const t1 = try fsopen.readLinkAt(a, root_dir.fd, l1);
+    defer a.free(t1);
+    try std.testing.expectEqualStrings("/target/v1", t1);
+    try std.testing.expectError(fsopen.Error.PathEscape, fsopen.createUniqueSymlinkAt(a, root_dir.fd, "a/b", "/target"));
+
+    // chmodDirNoFollowAtZ updates mode-000 directory, refuses symlink and regular file
+    try fsopen.chmodDirNoFollowAtZ(root_dir.fd, d1, 0o000);
+    const st_locked = try fsopen.statNoFollow(a, root_dir.fd, d1);
+    try std.testing.expectEqual(@as(u32, 0o000), st_locked.mode & 0o777);
+    try fsopen.chmodDirNoFollowAtZ(root_dir.fd, d1, 0o700);
+    const st_unlocked = try fsopen.statNoFollow(a, root_dir.fd, d1);
+    try std.testing.expectEqual(@as(u32, 0o700), st_unlocked.mode & 0o777);
+
+    // Symlink to directory must be refused with IsSymlink without changing target mode
+    try fsopen.chmodDirNoFollowAtZ(root_dir.fd, d2, 0o500);
+    try fsopen.createSymlinkAtZ(root_dir.fd, d2, "dir-link");
+    try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.chmodDirNoFollowAtZ(root_dir.fd, "dir-link", 0o700));
+    const st_d2 = try fsopen.statNoFollow(a, root_dir.fd, d2);
+    try std.testing.expectEqual(@as(u32, 0o500), st_d2.mode & 0o777);
+    try fsopen.chmodDirNoFollowAtZ(root_dir.fd, d2, 0o700);
+
+    // Regular file must be refused with NotDir
+    try fsopen.replaceFile(a, root_dir.fd, "reg.txt", "ok", .{ .source = .project, .max_bytes = 0 });
+    try std.testing.expectError(fsopen.Error.NotDir, fsopen.chmodDirNoFollowAtZ(root_dir.fd, "reg.txt", 0o700));
+
+    try fsopen.unlinkAtZ(root_dir.fd, l1, false);
+    try fsopen.unlinkAtZ(root_dir.fd, l2, false);
+    try fsopen.unlinkAtZ(root_dir.fd, "dir-link", false);
+    try fsopen.unlinkAtZ(root_dir.fd, d1, true);
+    try fsopen.unlinkAtZ(root_dir.fd, d2, true);
 }

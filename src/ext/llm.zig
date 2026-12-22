@@ -47,6 +47,14 @@ pub fn groupLlmCoreBundle(kind: device.BackendKind, fn_name_z: [:0]const u8) Ker
     };
 }
 
+pub fn groupLlmArgmaxPartialsBundle(kind: device.BackendKind, fn_name_z: [:0]const u8) KernelBundle {
+    return .{
+        .fn_name_z = fn_name_z,
+        .msl_source = kg_llm.ARGMAX_PARTIALS_MSL,
+        .math_mode = resolveGroupMathMode(kind, kg_llm.ARGMAX_PARTIALS_MATH_MODE),
+    };
+}
+
 fn getGroupLlmPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
     const bundle = groupLlmCoreBundle(dev.vt.kind, fn_name_z);
     return cache.getOrCompileBundle(dev, bundle);
@@ -432,7 +440,7 @@ fn ropePagedKvDims(
     facts: *const op_contract.Facts(RopePagedKvArg),
     cfg: RopeConfig,
 ) op_contract.Error!op_contract.Need(RopePagedKvArg, RopePagedKvDims) {
-    if (cfg.hq == 0 or cfg.hkv == 0 or cfg.head_dim == 0 or cfg.head_dim > 256 or
+    if (cfg.hq == 0 or cfg.hkv == 0 or cfg.head_dim == 0 or cfg.head_dim > kg_llm.MAX_HEAD_DIM or
         cfg.rope_dims > cfg.head_dim or (cfg.rope_dims & 1) != 0 or
         !std.math.isFinite(cfg.rope_theta) or cfg.rope_theta <= 0.0 or
         !std.math.isFinite(cfg.pos_scale) or !std.math.isFinite(cfg.eps))
@@ -593,6 +601,12 @@ fn dispatchRopePagedKvMetal(
     v: op_contract.Validated(MetalOnlyRoute, RopePagedKvDims),
 ) Error!void {
     if (v.dims.M == 0) return;
+    const inv_freq_scale_f64: f64 = if (cfg.rope_dims > 0)
+        -2.0 * std.math.log2(cfg.rope_theta) / @as(f64, @floatFromInt(cfg.rope_dims))
+    else
+        0.0;
+    const inv_freq_scale: f32 = @floatCast(inv_freq_scale_f64);
+    const inv_freq_scale_lo: f32 = @floatCast(inv_freq_scale_f64 - @as(f64, inv_freq_scale));
     const params: kg_llm.RopeKvParams = .{
         .M = v.dims.M,
         .HQ = cfg.hq,
@@ -603,9 +617,9 @@ fn dispatchRopePagedKvMetal(
         .has_qk_norm = if (v.dims.has_norm) 1 else 0,
         .total_slots = v.dims.total_slots,
         .eps = cfg.eps,
-        .log_theta = @floatCast(@log(cfg.rope_theta)),
+        .inv_freq_scale = inv_freq_scale,
         .pos_scale = cfg.pos_scale,
-        ._pad = 0,
+        .inv_freq_scale_lo = inv_freq_scale_lo,
     };
     const pso = try getGroupLlmTranscendentalPso(dev, cache, rope_paged_kv_contract.kernels.get(v.route)[0]);
     const ticket = v.ticket();
@@ -703,7 +717,7 @@ fn pagedGqaAttnDims(
     const max_pages = try op_contract.checkedDimU32(btf.shape[1]);
 
     const page_size_i32 = std.math.cast(i32, cfg.page_size) orelse return error.InvalidShape;
-    if (D > 256 or (HQ % HKV) != 0) return error.InvalidShape;
+    if (D > kg_llm.MAX_HEAD_DIM or (HQ % HKV) != 0) return error.InvalidShape;
     if (kcf.shape[1] != page_size_i32 or kcf.shape[3] != qf.shape[3]) return error.InvalidShape;
     if (!std.mem.eql(i32, kcf.shape[0..4], vcf.shape[0..4])) return error.InvalidShape;
     if (!std.mem.eql(i32, qf.shape[0..4], of.shape[0..4])) return error.InvalidShape;
@@ -2277,7 +2291,7 @@ fn denseGqaAttnDims(
     if (kf.strides[3] != 1 or vf.strides[3] != 1) return error.InvalidShape;
     if (kf.strides[0] < 0 or kf.strides[1] < 0 or kf.strides[2] < 0) return error.InvalidShape;
     if (vf.strides[0] < 0 or vf.strides[1] < 0 or vf.strides[2] < 0) return error.InvalidShape;
-    if (sd.HQ == 0 or sd.D == 0 or sd.D > 256) return error.InvalidShape;
+    if (sd.HQ == 0 or sd.D == 0 or sd.D > kg_llm.MAX_HEAD_DIM) return error.InvalidShape;
     if (!cfg.is_causal and cfg.window_size > 0 and sd.SQ > 1) return error.InvalidShape;
 
     return .{

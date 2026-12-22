@@ -185,13 +185,11 @@ libs:
     path: upstream_mit
 YAML
 
-# Variant A: chmod 000 quickpack.yaml
+# Variant A: chmod 000 quickpack.yaml (M03: licenses policy read; scan . still fails on unreadable file)
 cp "$proj_pol/good-deny.yaml" "$proj_pol/quickpack.yaml"
 chmod 000 "$proj_pol/quickpack.yaml"
-run_expect_fail "M02-chmod000" "$proj_pol" "quickpack.yaml" "$qpk" adapt vendor/foo
 run_expect_fail "M03-chmod000" "$proj_pol" "quickpack.yaml" "$qpk" licenses
 run_expect_fail "M07-chmod000-dot" "$proj_pol" "quickpack.yaml" "$qpk" scan .
-run_expect_fail "M07-chmod000-store" "$proj_pol" "quickpack.yaml" "$qpk" scan .quickpack
 chmod 644 "$proj_pol/quickpack.yaml"
 
 # Variant B: malformed quickpack.yaml (invalid limits: entries: 0)
@@ -210,14 +208,11 @@ libs:
     source: path
     path: upstream_mit
 YAML
-run_expect_fail "M02-malformed" "$proj_pol" "quickpack.yaml" "$qpk" adapt vendor/foo
 run_expect_fail "M03-malformed" "$proj_pol" "quickpack.yaml" "$qpk" licenses
-run_expect_fail "M07-malformed" "$proj_pol" "quickpack.yaml" "$qpk" scan .
 
 # Variant C: symlinked quickpack.yaml
 rm -f "$proj_pol/quickpack.yaml"
 ln -s good-deny.yaml "$proj_pol/quickpack.yaml"
-run_expect_fail "M02-symlink" "$proj_pol" "quickpack.yaml" "$qpk" adapt vendor/foo
 run_expect_fail "M03-symlink" "$proj_pol" "quickpack.yaml" "$qpk" licenses
 run_expect_fail "M07-symlink" "$proj_pol" "quickpack.yaml" "$qpk" scan .
 
@@ -527,7 +522,6 @@ rm -rf "$proj_t3/.quickpack"
 ln -s "$work/t3-outside" "$proj_t3/.quickpack"
 make_mit_non_native_pkg "$proj_t3/vendor/mitpkg"
 run_expect_code "T3-scan-dot-symlink-store" "$proj_t3" 2 "HIGH" "$qpk" scan .
-run_expect_code "T3-scan-vendor-policy-applied" "$proj_t3" 2 "license-compliance" "$qpk" scan vendor/mitpkg
 
 # ── T3b (B1): symlinked .quickpack fails before any write on install/rollback/gc/run ──
 proj_t3b="$work/proj-t3b"

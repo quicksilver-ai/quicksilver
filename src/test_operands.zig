@@ -133,10 +133,10 @@ pub const OwnedTensor = struct {
     }
 };
 
-pub fn allocOut(dev: qs.Device, shape: []const i32, dt: qs.DType) !OwnedTensor {
+pub fn allocOut(ctx: *qs.Context, shape: []const i32, dt: qs.DType) !OwnedTensor {
     const n = numElems(shape);
     const nbytes = @max(@as(usize, 16), n * dt.byteSize());
-    var buf = try qs.Buffer.alloc(dev, nbytes);
+    var buf = try ctx.allocBuffer(nbytes);
     errdefer buf.deinit();
     const t = try buf.asTensor(shape, dt);
     return .{ .buf = buf, .tensor = t };
@@ -148,8 +148,8 @@ pub fn metadataTensor(shape: []const i32, dt: qs.DType) !qs.Tensor {
     return qs.Tensor.initContiguous(null, 0, null, shape, dt);
 }
 
-pub fn allocZeroOut(dev: qs.Device, shape: []const i32, dt: qs.DType) !OwnedTensor {
-    var ot = try allocOut(dev, shape, dt);
+pub fn allocZeroOut(ctx: *qs.Context, shape: []const i32, dt: qs.DType) !OwnedTensor {
+    var ot = try allocOut(ctx, shape, dt);
     @memset(ot.bytesMut(), 0);
     return ot;
 }
@@ -159,8 +159,8 @@ pub fn fillBf16(dst: []u16, seed: u64, dist: Dist) void {
     for (dst) |*v| v.* = qs.f32ToBf16(rng.nextF32(dist));
 }
 
-pub fn makeBf16(dev: qs.Device, shape: []const i32, seed: u64, dist: Dist) !OwnedTensor {
-    var ot = try allocOut(dev, shape, .bfloat16);
+pub fn makeBf16(ctx: *qs.Context, shape: []const i32, seed: u64, dist: Dist) !OwnedTensor {
+    var ot = try allocOut(ctx, shape, .bfloat16);
     fillBf16(ot.tensor.hostSlice(u16).?, seed, dist);
     return ot;
 }
@@ -170,8 +170,8 @@ pub fn fillF32(dst: []f32, seed: u64, dist: Dist) void {
     for (dst) |*v| v.* = rng.nextF32(dist);
 }
 
-pub fn makeF32(dev: qs.Device, shape: []const i32, seed: u64, dist: Dist) !OwnedTensor {
-    var ot = try allocOut(dev, shape, .float32);
+pub fn makeF32(ctx: *qs.Context, shape: []const i32, seed: u64, dist: Dist) !OwnedTensor {
+    var ot = try allocOut(ctx, shape, .float32);
     fillF32(ot.tensor.hostSlice(f32).?, seed, dist);
     return ot;
 }
@@ -201,8 +201,8 @@ pub const GOLDEN_WIDE_BF16 = [_]u16{
     0x3e9e, 0x42af, 0x4242, 0x3ef7,
 };
 
-pub fn makePositiveScaleF32(dev: qs.Device, shape: []const i32, seed: u64, dist: Dist) !OwnedTensor {
-    var ot = try allocOut(dev, shape, .float32);
+pub fn makePositiveScaleF32(ctx: *qs.Context, shape: []const i32, seed: u64, dist: Dist) !OwnedTensor {
+    var ot = try allocOut(ctx, shape, .float32);
     var rng = Rng.init(seed);
     const dst = ot.tensor.hostSlice(f32).?;
     for (dst) |*v| {
@@ -212,8 +212,8 @@ pub fn makePositiveScaleF32(dev: qs.Device, shape: []const i32, seed: u64, dist:
     return ot;
 }
 
-pub fn makeInt8(dev: qs.Device, shape: []const i32, seed: u64) !OwnedTensor {
-    var ot = try allocOut(dev, shape, .int8);
+pub fn makeInt8(ctx: *qs.Context, shape: []const i32, seed: u64) !OwnedTensor {
+    var ot = try allocOut(ctx, shape, .int8);
     var rng = Rng.init(seed);
     const dst = ot.tensor.hostSlice(i8).?;
     for (dst) |*v| {
@@ -223,64 +223,64 @@ pub fn makeInt8(dev: qs.Device, shape: []const i32, seed: u64) !OwnedTensor {
     return ot;
 }
 
-pub fn makeU8(dev: qs.Device, shape: []const i32, seed: u64) !OwnedTensor {
-    var ot = try allocOut(dev, shape, .uint8);
+pub fn makeU8(ctx: *qs.Context, shape: []const i32, seed: u64) !OwnedTensor {
+    var ot = try allocOut(ctx, shape, .uint8);
     var rng = Rng.init(seed);
     const dst = ot.tensor.hostSlice(u8).?;
     for (dst) |*v| v.* = @truncate(rng.nextU64());
     return ot;
 }
 
-pub fn makeU64(dev: qs.Device, shape: []const i32, seed: u64) !OwnedTensor {
-    var ot = try allocOut(dev, shape, .uint64);
+pub fn makeU64(ctx: *qs.Context, shape: []const i32, seed: u64) !OwnedTensor {
+    var ot = try allocOut(ctx, shape, .uint64);
     var rng = Rng.init(seed);
     const dst = ot.tensor.hostSlice(u64).?;
     for (dst) |*v| v.* = rng.nextU64();
     return ot;
 }
 
-pub fn makeU32(dev: qs.Device, shape: []const i32, seed: u64) !OwnedTensor {
-    var ot = try allocOut(dev, shape, .uint32);
+pub fn makeU32(ctx: *qs.Context, shape: []const i32, seed: u64) !OwnedTensor {
+    var ot = try allocOut(ctx, shape, .uint32);
     var rng = Rng.init(seed);
     const dst = ot.tensor.hostSlice(u32).?;
     for (dst) |*v| v.* = @truncate(rng.nextU64());
     return ot;
 }
 
-pub fn makeU32Mod(dev: qs.Device, shape: []const i32, mod: u32, seed: u64) !OwnedTensor {
-    var ot = try allocOut(dev, shape, .uint32);
+pub fn makeU32Mod(ctx: *qs.Context, shape: []const i32, mod: u32, seed: u64) !OwnedTensor {
+    var ot = try allocOut(ctx, shape, .uint32);
     var rng = Rng.init(seed);
     const dst = ot.tensor.hostSlice(u32).?;
     for (dst) |*v| v.* = @intCast(rng.nextU64() % mod);
     return ot;
 }
 
-pub fn makeI32Mod(dev: qs.Device, shape: []const i32, mod: u32, seed: u64) !OwnedTensor {
-    var ot = try allocOut(dev, shape, .int32);
+pub fn makeI32Mod(ctx: *qs.Context, shape: []const i32, mod: u32, seed: u64) !OwnedTensor {
+    var ot = try allocOut(ctx, shape, .int32);
     var rng = Rng.init(seed);
     const dst = ot.tensor.hostSlice(i32).?;
     for (dst) |*v| v.* = @intCast(rng.nextU64() % mod);
     return ot;
 }
 
-pub fn makeI32Slice(dev: qs.Device, shape: []const i32, vals: []const i32) !OwnedTensor {
-    var ot = try allocOut(dev, shape, .int32);
+pub fn makeI32Slice(ctx: *qs.Context, shape: []const i32, vals: []const i32) !OwnedTensor {
+    var ot = try allocOut(ctx, shape, .int32);
     const dst = ot.tensor.hostSlice(i32).?;
     std.debug.assert(dst.len == vals.len);
     @memcpy(dst, vals);
     return ot;
 }
 
-pub fn makeF32Slice(dev: qs.Device, shape: []const i32, vals: []const f32) !OwnedTensor {
-    var ot = try allocOut(dev, shape, .float32);
+pub fn makeF32Slice(ctx: *qs.Context, shape: []const i32, vals: []const f32) !OwnedTensor {
+    var ot = try allocOut(ctx, shape, .float32);
     const dst = ot.tensor.hostSlice(f32).?;
     std.debug.assert(dst.len == vals.len);
     @memcpy(dst, vals);
     return ot;
 }
 
-pub fn makeU32Slice(dev: qs.Device, shape: []const i32, vals: []const u32) !OwnedTensor {
-    var ot = try allocOut(dev, shape, .uint32);
+pub fn makeU32Slice(ctx: *qs.Context, shape: []const i32, vals: []const u32) !OwnedTensor {
+    var ot = try allocOut(ctx, shape, .uint32);
     const dst = ot.tensor.hostSlice(u32).?;
     std.debug.assert(dst.len == vals.len);
     @memcpy(dst, vals);
@@ -310,9 +310,9 @@ pub fn fillI32Positions(dst: []i32, lo: i32, hi: i32, seed: u64) Error!void {
     }
 }
 
-pub fn makeI32Positions(dev: qs.Device, len: i32, lo: i32, hi: i32, seed: u64) !OwnedTensor {
+pub fn makeI32Positions(ctx: *qs.Context, len: i32, lo: i32, hi: i32, seed: u64) !OwnedTensor {
     if (len <= 0) return Error.InvalidShape;
-    var ot = try allocOut(dev, &.{len}, .int32);
+    var ot = try allocOut(ctx, &.{len}, .int32);
     errdefer ot.deinit();
     try fillI32Positions(ot.tensor.hostSlice(i32).?, lo, hi, seed);
     return ot;
@@ -356,9 +356,9 @@ pub fn fillI32UniqueRange(dst: []i32, lo: i32, hi: i32, seed: u64) Error!void {
     }
 }
 
-pub fn makeI32UniqueRange(dev: qs.Device, len: i32, lo: i32, hi: i32, seed: u64) !OwnedTensor {
+pub fn makeI32UniqueRange(ctx: *qs.Context, len: i32, lo: i32, hi: i32, seed: u64) !OwnedTensor {
     if (len <= 0) return Error.InvalidShape;
-    var ot = try allocOut(dev, &.{len}, .int32);
+    var ot = try allocOut(ctx, &.{len}, .int32);
     errdefer ot.deinit();
     try fillI32UniqueRange(ot.tensor.hostSlice(i32).?, lo, hi, seed);
     return ot;
@@ -375,8 +375,8 @@ pub fn fillF32Range(dst: []f32, lo: f32, hi: f32, seed: u64) Error!void {
     }
 }
 
-pub fn makeF32Range(dev: qs.Device, shape: []const i32, lo: f32, hi: f32, seed: u64) !OwnedTensor {
-    var ot = try allocOut(dev, shape, .float32);
+pub fn makeF32Range(ctx: *qs.Context, shape: []const i32, lo: f32, hi: f32, seed: u64) !OwnedTensor {
+    var ot = try allocOut(ctx, shape, .float32);
     errdefer ot.deinit();
     try fillF32Range(ot.tensor.hostSlice(f32).?, lo, hi, seed);
     return ot;
@@ -469,6 +469,7 @@ pub const ValueSet = union(enum) {
     order_sensitive,
     /// Explicit literal edge-case values.
     literal_u8: []const u8,
+    literal_i8: []const i8,
     literal_u16: []const u16,
     literal_u32: []const u32,
     literal_i32: []const i32,
@@ -1605,6 +1606,11 @@ pub const Case = struct {
                 if (vals.len != n) return Error.LiteralLengthMismatch;
                 for (vals, 0..) |v, i| raw[op.logicalByteOffset(i)] = v;
             },
+            .literal_i8 => |vals| {
+                if (op.dtype != .int8) return Error.UnsupportedDType;
+                if (vals.len != n) return Error.LiteralLengthMismatch;
+                for (vals, 0..) |v, i| raw[op.logicalByteOffset(i)] = @bitCast(v);
+            },
             .literal_u16 => |vals| {
                 if (op.dtype != .uint16 and op.dtype != .bfloat16 and op.dtype != .float16) return Error.UnsupportedDType;
                 if (vals.len != n) return Error.LiteralLengthMismatch;
@@ -2453,4 +2459,24 @@ test "qs_test_operands: metadataTensor and non-ramp/range qwen4 helpers" {
     }
     try std.testing.expect(!dec_const);
     try std.testing.expectError(Error.InvalidRange, fillF32Range(&dec, 1.0, 0.5, 1));
+}
+
+test "qs_test_operands: literal_i8 round-trip and dtype guard" {
+    var case = try Case.init(null, std.testing.allocator, .{ .seed = 0x5d9a_1808 });
+    defer case.deinit();
+    const vals = [_]i8{ -128, -1, 0, 1, 42, 127 };
+    const op = try case.input("i8_lit", .int8, &.{ 2, 3 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_i8 = &vals },
+    });
+    try std.testing.expectEqualSlices(i8, &vals, try op.logical(i8));
+    try std.testing.expectError(Error.UnsupportedDType, case.input("bad_dt", .uint8, &.{ 2, 3 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_i8 = &vals },
+    }));
+    try std.testing.expectError(Error.LiteralLengthMismatch, case.input("bad_len", .int8, &.{ 2, 2 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_i8 = &vals },
+    }));
+    try case.finish();
 }

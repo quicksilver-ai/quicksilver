@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 856" role="img" aria-labelledby="title desc">
 <title id="title">Qwen4 on Quicksilver Metal</title>
-<desc id="desc">Stock mlx-serve calls the Qwen4 plugin. Qwen4 and TurboNAX share one SDK wrapper. Legacy MLX, selected graph replay and native Quicksilver execution are alternatives. Native execution maps the target weights, holds copies of the drafter weights, and owns replay and per-slot state. The host receives newly constructed output arrays.</desc>
+<desc id="desc">Stock mlx-serve calls the Qwen4 plugin. Qwen4 and TurboNAX share one SDK wrapper. Legacy MLX, selected graph replay and native Quicksilver execution are alternatives. Native execution maps the target weights except small unaligned tensors, which it copies. It holds copies of the drafter weights, and owns replay and per-slot state. The host receives newly constructed output arrays.</desc>
 <defs>
  <marker id="arrow" orient="auto" markerWidth="7" markerHeight="7" refX="6" refY="3.5"><path d="M0 0L7 3.5L0 7Z" fill="#476178"/></marker>
  <style>

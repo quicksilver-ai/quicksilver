@@ -190,12 +190,19 @@ const c_sys = struct {
     extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
     extern "c" fn fsync(fd: c_int) c_int;
     extern "c" fn fchmod(fd: c_int, mode: std.c.mode_t) c_int;
+    extern "c" fn fchmodat(dirfd: c_int, pathname: [*:0]const u8, mode: std.c.mode_t, flags: c_int) c_int;
+    extern "c" fn fchdir(fd: c_int) c_int;
     extern "c" fn mkdirat(dirfd: c_int, pathname: [*:0]const u8, mode: std.c.mode_t) c_int;
     extern "c" fn renameat(olddirfd: c_int, oldpath: [*:0]const u8, newdirfd: c_int, newpath: [*:0]const u8) c_int;
+    extern "c" fn renamex_np(from: [*:0]const u8, to: [*:0]const u8, flags: c_uint) c_int;
+    extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
+    extern "c" fn symlinkat(target: [*:0]const u8, newdirfd: c_int, linkpath: [*:0]const u8) c_int;
     extern "c" fn unlinkat(dirfd: c_int, pathname: [*:0]const u8, flags: c_int) c_int;
     extern "c" fn umask(mask: std.c.mode_t) std.c.mode_t;
     extern "c" fn getpid() c_int;
 };
+
+const AT_REMOVEDIR: c_int = if (builtin.os.tag == .linux) std.os.linux.AT.REMOVEDIR else std.c.AT.REMOVEDIR;
 
 const DARWIN_F_FULLFSYNC: c_int = 51;
 var g_tmp_seq: std.atomic.Value(u64) = .init(1);
@@ -1006,7 +1013,7 @@ fn writeAllFd(fd: Fd, bytes: []const u8) Error!void {
     while (written < bytes.len) {
         const n = std.c.write(fd, bytes.ptr + written, bytes.len - written);
         if (n < 0) {
-            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
             return mapErrno(std.posix.errno(n));
         }
         if (n == 0) return Error.Io;
@@ -1246,4 +1253,213 @@ pub fn removeStaleTemps(allocator: Allocator, parent_fd: Fd, name: []const u8) E
         }
     }
     return removed;
+}
+
+/// Opens `path` read-only with `O_NOFOLLOW | O_CLOEXEC` and flushes it to durable storage.
+pub fn syncFileZ(path: [:0]const u8) Error!SyncMethod {
+    const fd = std.posix.openatZ(CWD, path.ptr, .{
+        .ACCMODE = .RDONLY,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
+    }, 0) catch |err| return mapPosixOpenErr(err);
+    defer _ = std.c.close(fd);
+    return syncFd(fd);
+}
+
+/// Opens directory `path` read-only with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` and flushes it.
+pub fn syncDirZ(path: [:0]const u8) Error!SyncMethod {
+    const fd = std.posix.openatZ(CWD, path.ptr, DIR_NOFOLLOW_FLAGS, 0) catch |err| return mapPosixOpenErr(err);
+    defer _ = std.c.close(fd);
+    return syncFd(fd);
+}
+
+/// Atomically renames `old_path` (under `old_dir_fd`) to `new_path` (under `new_dir_fd`).
+pub fn renameAtZ(old_dir_fd: Fd, old_path: [:0]const u8, new_dir_fd: Fd, new_path: [:0]const u8) Error!void {
+    const rc = c_sys.renameat(old_dir_fd, old_path.ptr, new_dir_fd, new_path.ptr);
+    if (rc != 0) return mapErrno(std.posix.errno(rc));
+}
+
+/// Atomically exchanges two filesystem paths (`renamex_np(RENAME_SWAP)` on macOS,
+/// `renameat2(RENAME_EXCHANGE)` on Linux).
+pub fn exchangeZ(from: [:0]const u8, to: [:0]const u8) Error!void {
+    switch (builtin.os.tag) {
+        .macos => {
+            const rc = c_sys.renamex_np(from.ptr, to.ptr, 2);
+            if (rc != 0) return mapErrno(std.posix.errno(rc));
+        },
+        .linux => {
+            const cwd: usize = @bitCast(@as(isize, CWD));
+            const rc = std.os.linux.syscall5(.renameat2, cwd, @intFromPtr(from.ptr), cwd, @intFromPtr(to.ptr), 2);
+            const e = std.os.linux.errno(rc);
+            if (e != .SUCCESS) return mapErrno(e);
+        },
+        else => return Error.Io,
+    }
+}
+
+/// Creates a unique temporary directory `<parent>/<prefix>XXXXXX` using `mkdtemp(3)`.
+pub fn makeTempDir(allocator: Allocator, parent: []const u8, prefix: []const u8) Error![:0]u8 {
+    const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}XXXXXX", .{ parent, prefix }, 0);
+    errdefer allocator.free(path);
+    _ = c_sys.mkdtemp(path.ptr) orelse return mapErrno(std.posix.errno(@as(c_int, -1)));
+    return path;
+}
+
+/// Creates a unique empty directory `<prefix><6-hex>` directly under `dir_fd` via `mkdirat(2)`
+/// (retrying on `EEXIST`) and returns its leaf name.
+pub fn makeTempDirAt(allocator: Allocator, dir_fd: Fd, prefix: []const u8) Error![:0]u8 {
+    if (!isSafePathComponent(prefix)) return Error.PathEscape;
+    const pid: u32 = @bitCast(c_sys.getpid());
+    var attempt: u32 = 0;
+    while (attempt < 64) : (attempt += 1) {
+        const seq = g_tmp_seq.fetchAdd(1, .monotonic);
+        const tag: u24 = @truncate((seq ^ (@as(u64, pid) << 8)) +% attempt);
+        const candidate = try std.fmt.allocPrintSentinel(allocator, "{s}{x:0>6}", .{ prefix, tag }, 0);
+        const rc = c_sys.mkdirat(dir_fd, candidate.ptr, 0o700);
+        if (rc == 0) return candidate;
+        const e = std.posix.errno(rc);
+        allocator.free(candidate);
+        if (e == .EXIST) continue;
+        return mapErrno(e);
+    }
+    return Error.Io;
+}
+
+/// Creates a symbolic link `link_path` (relative to `dir_fd`) pointing to `target`.
+pub fn createSymlinkAtZ(dir_fd: Fd, target: [:0]const u8, link_path: [:0]const u8) Error!void {
+    const rc = c_sys.symlinkat(target.ptr, dir_fd, link_path.ptr);
+    if (rc != 0) return mapErrno(std.posix.errno(rc));
+}
+
+/// Creates a unique symbolic link `<prefix><6-hex>` directly under `dir_fd` pointing to `target`
+/// (retrying on `EEXIST`) and returns its leaf name.
+pub fn createUniqueSymlinkAt(allocator: Allocator, dir_fd: Fd, prefix: []const u8, target: []const u8) Error![:0]u8 {
+    if (!isSafePathComponent(prefix)) return Error.PathEscape;
+    if (target.len == 0 or std.mem.indexOfScalar(u8, target, 0) != null) return Error.PathEscape;
+    const target_z = try allocator.dupeSentinel(u8, target, 0);
+    defer allocator.free(target_z);
+    const pid: u32 = @bitCast(c_sys.getpid());
+    var attempt: u32 = 0;
+    while (attempt < 64) : (attempt += 1) {
+        const seq = g_tmp_seq.fetchAdd(1, .monotonic);
+        const tag: u24 = @truncate((seq ^ (@as(u64, pid) << 8)) +% attempt);
+        const candidate = try std.fmt.allocPrintSentinel(allocator, "{s}{x:0>6}", .{ prefix, tag }, 0);
+        const rc = c_sys.symlinkat(target_z.ptr, dir_fd, candidate.ptr);
+        if (rc == 0) return candidate;
+        const e = std.posix.errno(rc);
+        allocator.free(candidate);
+        if (e == .EXIST) continue;
+        return mapErrno(e);
+    }
+    return Error.Io;
+}
+
+/// Unlinks a file (`remove_dir = false`) or empty directory (`remove_dir = true`) relative to `dir_fd`.
+pub fn unlinkAtZ(dir_fd: Fd, name: [:0]const u8, remove_dir: bool) Error!void {
+    const flags: c_int = if (remove_dir) AT_REMOVEDIR else 0;
+    const rc = c_sys.unlinkat(dir_fd, name.ptr, flags);
+    if (rc != 0) return mapErrno(std.posix.errno(rc));
+}
+
+/// Unlinks `name` under `dir_fd`, returning `false` ONLY when `ENOENT`; all other errors propagate.
+pub fn unlinkOptionalAtZ(dir_fd: Fd, name: [:0]const u8, remove_dir: bool) Error!bool {
+    const flags: c_int = if (remove_dir) AT_REMOVEDIR else 0;
+    const rc = c_sys.unlinkat(dir_fd, name.ptr, flags);
+    if (rc == 0) return true;
+    const e = std.posix.errno(rc);
+    if (e == .NOENT) return false;
+    return mapErrno(e);
+}
+
+/// Best-effort removal of an empty directory `name` under `dir_fd`; returns `true` if removed.
+pub fn tryRemoveEmptyDirAtZ(dir_fd: Fd, name: [:0]const u8) bool {
+    return c_sys.unlinkat(dir_fd, name.ptr, AT_REMOVEDIR) == 0;
+}
+
+/// Unlinks `name` under `dir_fd`, temporarily relaxing `dir_fd` mode with `0o700` on `EACCES`/`EPERM`.
+pub fn unlinkWithWritableParentAtZ(dir_fd: Fd, name: [:0]const u8, remove_dir: bool) Error!void {
+    const flags: c_int = if (remove_dir) AT_REMOVEDIR else 0;
+    const rc = c_sys.unlinkat(dir_fd, name.ptr, flags);
+    if (rc == 0) return;
+    const e = std.posix.errno(rc);
+    if (e == .ACCES or e == .PERM) {
+        const st = try fstatFd(dir_fd);
+        const orig_mode: std.c.mode_t = @intCast(st.mode & 0o7777);
+        const rc_ch = c_sys.fchmod(dir_fd, orig_mode | 0o700);
+        if (rc_ch != 0) return mapErrno(std.posix.errno(rc_ch));
+        defer _ = c_sys.fchmod(dir_fd, orig_mode);
+        const rc2 = c_sys.unlinkat(dir_fd, name.ptr, flags);
+        if (rc2 == 0) return;
+        return mapErrno(std.posix.errno(rc2));
+    }
+    return mapErrno(e);
+}
+
+/// Updates the permission mode bits of an open file or directory descriptor via `fchmod(2)`.
+pub fn chmodFd(fd: Fd, mode: u32) Error!void {
+    const rc = c_sys.fchmod(fd, @intCast(mode));
+    if (rc != 0) return mapErrno(std.posix.errno(rc));
+}
+
+/// Best-effort permission mode update on an open descriptor (used before recursive staging teardown).
+pub fn tryChmodFd(fd: Fd, mode: u32) void {
+    _ = c_sys.fchmod(fd, @intCast(mode));
+}
+
+/// Updates the permission mode bits of `name` under `dir_fd` via `fchmodat(2)`.
+pub fn chmodAtZ(dir_fd: Fd, name: [:0]const u8, mode: u32) Error!void {
+    const rc = c_sys.fchmodat(dir_fd, name.ptr, @intCast(mode), 0);
+    if (rc != 0) return mapErrno(std.posix.errno(rc));
+}
+
+/// Updates the permission mode bits of directory `name` under `dir_fd` without following symlinks.
+/// Refuses symlinks (`Error.IsSymlink`) and non-directories (`Error.NotDir`).
+pub fn chmodDirNoFollowAtZ(dir_fd: Fd, name: [:0]const u8, mode: u32) Error!void {
+    const st = try statAtZ(dir_fd, name.ptr, false);
+    if (st.kind == .symlink) return Error.IsSymlink;
+    if (st.kind != .directory) return Error.NotDir;
+    const flags: c_int = if (builtin.os.tag == .macos) std.c.AT.SYMLINK_NOFOLLOW else 0;
+    const rc = c_sys.fchmodat(dir_fd, name.ptr, @intCast(mode), flags);
+    if (rc != 0) return mapErrno(std.posix.errno(rc));
+}
+
+/// Opens directory `path` (`.typed` if absolute, `.project` if relative) and applies `fchmod(2)`.
+pub fn chmodDirPath(allocator: Allocator, path: []const u8, mode: u32) Error!void {
+    var dir = if (path.len > 0 and path[0] == '/')
+        try openDir(allocator, CWD, path, .{ .source = .typed, .max_bytes = 0 })
+    else
+        try openDir(allocator, CWD, path, .{ .source = .project, .max_bytes = 0 });
+    defer dir.close();
+    try chmodFd(dir.fd, mode);
+}
+
+/// Changes the process working directory to the already-opened directory descriptor `dir_fd`.
+pub fn changeDirFd(dir_fd: Fd) Error!void {
+    const rc = c_sys.fchdir(dir_fd);
+    if (rc != 0) return mapErrno(std.posix.errno(rc));
+}
+
+/// Opens `path` as a `.typed` directory and switches the process working directory to it via `fchdir(2)`.
+pub fn changeDirPath(allocator: Allocator, path: []const u8) Error!void {
+    var dir = try openDir(allocator, CWD, path, .{ .source = .typed, .max_bytes = 0 });
+    defer dir.close();
+    try changeDirFd(dir.fd);
+}
+
+/// Best-effort `realpath(3)` returning `null` on any non-OOM filesystem failure (for ceiling/display paths).
+pub fn canonicalPathBestEffort(allocator: Allocator, path: []const u8) Allocator.Error!?[]u8 {
+    return canonicalPath(allocator, path) catch |err| switch (err) {
+        Error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+}
+
+/// Returns `true` if `path` (following symlinks, as for PATH lookup) is a regular file
+/// with execute permission for the calling process.
+pub fn isExecutableFile(allocator: Allocator, path: []const u8) bool {
+    const path_z = allocator.dupeSentinel(u8, path, 0) catch return false;
+    defer allocator.free(path_z);
+    if (std.c.access(path_z.ptr, std.c.X_OK) != 0) return false;
+    const st = statFollow(allocator, CWD, path) catch return false;
+    return st.kind == .file;
 }

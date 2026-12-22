@@ -1692,19 +1692,24 @@ else
   fail "QSA1 qpk-source-archive.sh --check-workflow passes on repo release-qpk.yml via qsyaml" "$qsa_out"
 fi
 
+qsa_pkgs=()
+while IFS= read -r pkg_name; do
+  [ -n "$pkg_name" ] && qsa_pkgs+=("$pkg_name")
+done < <("$QSA_SCRIPT" --print-packages)
+if [ "${#qsa_pkgs[@]}" -lt 2 ]; then
+  fail "QSA1b qpk-source-archive.sh --print-packages returned too few packages" "${#qsa_pkgs[@]}"
+else
+  pass "QSA1b qpk-source-archive.sh --print-packages returned ${#qsa_pkgs[@]} packages"
+fi
+
 qsa_unquoted="$TMP/qsa-unquoted-on.yml"
-cat > "$qsa_unquoted" <<'YAML'
-name: Release Quickpack
-on:
-  push:
-    paths:
-      - 'packages/quickpack/**'
-      - 'packages/quickdevice/**'
-      - 'packages/qsyaml/**'
-      - 'packages/fsopen/**'
-      - 'packages/qsenv/**'
-      - 'packages/quickterm/**'
-YAML
+{
+  printf 'name: Release Quickpack\non:\n  push:\n    paths:\n'
+  for pkg_name in "${qsa_pkgs[@]}"; do
+    printf "      - 'packages/%s/**'\n" "$pkg_name"
+  done
+  printf "      - 'scripts/qpk-paths.tsv'\n"
+} > "$qsa_unquoted"
 if qsa_out="$("$QSA_SCRIPT" --check-workflow "$qsa_unquoted" 2>&1)"; then
   fail "QSA2 qpk-source-archive.sh refuses unquoted on: via qsyaml-to-json" "unexpected exit 0"
 elif grep -Fq "qsyaml-to-json: InvalidYaml" <<<"$qsa_out"; then
@@ -1713,32 +1718,49 @@ else
   fail "QSA2 qpk-source-archive.sh refuses unquoted on: via qsyaml-to-json" "$qsa_out"
 fi
 
+qsa_drop="${qsa_pkgs[0]}"
 qsa_missing="$TMP/qsa-missing-pkg.yml"
-cat > "$qsa_missing" <<'YAML'
-name: Release Quickpack
-"on":
-  push:
-    paths:
-      - 'packages/quickpack/**'
-      - 'packages/quickdevice/**'
-      - 'packages/fsopen/**'
-      - 'packages/qsenv/**'
-      - 'packages/quickterm/**'
-YAML
+{
+  printf 'name: Release Quickpack\n"on":\n  push:\n    paths:\n'
+  for pkg_name in "${qsa_pkgs[@]:1}"; do
+    printf "      - 'packages/%s/**'\n" "$pkg_name"
+  done
+  printf "      - 'scripts/qpk-paths.tsv'\n"
+} > "$qsa_missing"
 if qsa_out="$("$QSA_SCRIPT" --check-workflow "$qsa_missing" 2>&1)"; then
   fail "QSA3 qpk-source-archive.sh catches missing package path via qsyaml-to-json" "unexpected exit 0"
-elif grep -Fq "missing 'packages/qsyaml/**'" <<<"$qsa_out"; then
+elif grep -Fq "missing 'packages/${qsa_drop}/**'" <<<"$qsa_out"; then
   pass "QSA3 qpk-source-archive.sh catches missing package path via qsyaml-to-json"
 else
   fail "QSA3 qpk-source-archive.sh catches missing package path via qsyaml-to-json" "$qsa_out"
 fi
 
+qsa_missing_tsv="$TMP/qsa-missing-tsv.yml"
+{
+  printf 'name: Release Quickpack\n"on":\n  push:\n    paths:\n'
+  for pkg_name in "${qsa_pkgs[@]}"; do
+    printf "      - 'packages/%s/**'\n" "$pkg_name"
+  done
+} > "$qsa_missing_tsv"
+if qsa_out="$("$QSA_SCRIPT" --check-workflow "$qsa_missing_tsv" 2>&1)"; then
+  fail "QSA3b qpk-source-archive.sh catches missing scripts/qpk-paths.tsv" "unexpected exit 0"
+elif grep -Fq "missing 'scripts/qpk-paths.tsv'" <<<"$qsa_out"; then
+  pass "QSA3b qpk-source-archive.sh catches missing scripts/qpk-paths.tsv"
+else
+  fail "QSA3b qpk-source-archive.sh catches missing scripts/qpk-paths.tsv" "$qsa_out"
+fi
+
+qsa_flow_items=""
+for pkg_name in "${qsa_pkgs[@]}"; do
+  qsa_flow_items="${qsa_flow_items}'packages/${pkg_name}/**', "
+done
+qsa_flow_items="${qsa_flow_items}'scripts/qpk-paths.tsv'"
 qsa_flow="$TMP/qsa-flow-paths.yml"
-cat > "$qsa_flow" <<'YAML'
+cat > "$qsa_flow" <<YAML
 name: Release Quickpack
 "on":
   push:
-    paths: ['packages/quickpack/**', 'packages/quickdevice/**', 'packages/qsyaml/**', 'packages/fsopen/**', 'packages/qsenv/**', 'packages/qsgate/**', 'packages/quickterm/**']
+    paths: [${qsa_flow_items}]
 YAML
 if qsa_out="$("$QSA_SCRIPT" --check-workflow "$qsa_flow" 2>&1)"; then
   pass "QSA4 qpk-source-archive.sh parses flow-sequence on.push.paths via qsyaml-to-json"
@@ -1751,6 +1773,158 @@ if grep -Eq '\bawk\b' "$QSA_SCRIPT"; then
 else
   pass "QSA5 qpk-source-archive.sh contains no awk workflow parser"
 fi
+
+# ── Trigger path-filter parity (pull_request.paths == push.paths, #1178) ─────
+make_tp_case() {
+  local name="$1"
+  local wf_name="$2"
+  local body="$3"
+  local d="$TMP/tp-${name}"
+  mkdir -p "$d/workflows"
+  printf '%s\n' "$body" > "$d/workflows/${wf_name}"
+  printf '%s' "$d"
+}
+
+d_tp1="$(make_tp_case equal-paths aot.yml 'name: AOT
+"on":
+  pull_request:
+    paths: ["build.zig", "packages/groups/**"]
+  push:
+    branches: [main]
+    paths: ["packages/groups/**", "build.zig"]
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ok')"
+expect_pass "TP1 identical pull_request.paths and push.paths pass (order-independent)" "$d_tp1"
+
+d_tp2="$(make_tp_case pr-omits-push-path aot.yml 'name: AOT
+"on":
+  pull_request:
+    paths: ["packages/groups/common/**"]
+  push:
+    branches: [main]
+    paths: ["build.zig", "packages/groups/**"]
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ok')"
+expect_fail_msg "TP2 pull_request.paths omitting push.paths entries fails closed" "$d_tp2" \
+  "$d_tp2/workflows/aot.yml: on.pull_request.paths omits pattern(s) present in on.push.paths: [\"build.zig\", \"packages/groups/**\"]"
+
+d_tp3="$(make_tp_case pr-extra-path aot.yml 'name: AOT
+"on":
+  pull_request:
+    paths: ["packages/groups/**", "extra/**"]
+  push:
+    branches: [main]
+    paths: ["packages/groups/**"]
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ok')"
+expect_fail_msg "TP3 pull_request.paths with pattern missing from push.paths fails closed" "$d_tp3" \
+  "$d_tp3/workflows/aot.yml: on.pull_request.paths contains pattern(s) missing from on.push.paths: [\"extra/**\"]"
+
+d_tp4="$(make_tp_case asymmetric-paths aot.yml 'name: AOT
+"on":
+  pull_request:
+    paths: ["packages/groups/**"]
+  push:
+    branches: [main]
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ok')"
+expect_fail_msg "TP4 asymmetric pull_request.paths vs push without paths fails closed" "$d_tp4" \
+  "$d_tp4/workflows/aot.yml: on.pull_request.paths and on.push.paths must both be present or both omitted"
+
+d_tp5="$(make_tp_case quicktok-allowed quicktok.yml 'name: Quicktok
+"on":
+  pull_request:
+    paths: ["packages/quicktok/**"]
+  push:
+    branches: [main]
+    paths: ["packages/quicktok/**", "build.zig", "build.zig.zon"]
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ok')"
+expect_pass "TP5 quicktok.yml allowlisted push-only build.zig/build.zig.zon passes" "$d_tp5"
+
+d_tp5b="$(make_tp_case quicktok-extra quicktok.yml 'name: Quicktok
+"on":
+  pull_request:
+    paths: ["packages/quicktok/**"]
+  push:
+    branches: [main]
+    paths: ["packages/quicktok/**", "build.zig", "build.zig.zon", "packages/quickpack/**"]
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ok')"
+expect_fail_msg "TP5b quicktok.yml non-allowlisted push-only path fails closed" "$d_tp5b" \
+  "$d_tp5b/workflows/quicktok.yml: on.pull_request.paths omits pattern(s) present in on.push.paths: [\"packages/quickpack/**\"]"
+
+d_tp5c="$(make_tp_case quicktok-stale quicktok.yml 'name: Quicktok
+"on":
+  pull_request:
+    paths: ["packages/quicktok/**", "build.zig"]
+  push:
+    branches: [main]
+    paths: ["packages/quicktok/**", "build.zig", "build.zig.zon"]
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ok')"
+expect_fail_msg "TP5c stale ALLOWED_PUSH_ONLY_PATHS entry fails closed" "$d_tp5c" \
+  "$d_tp5c/workflows/quicktok.yml: ALLOWED_PUSH_ONLY_PATHS entry for quicktok.yml is stale (not push-only): [\"build.zig\"]"
+
+d_tp6="$(make_tp_case dup-path aot.yml 'name: AOT
+"on":
+  pull_request:
+    paths: ["packages/groups/**", "packages/groups/**"]
+  push:
+    branches: [main]
+    paths: ["packages/groups/**"]
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ok')"
+expect_fail_msg "TP6 duplicate path pattern in pull_request.paths fails closed" "$d_tp6" \
+  "$d_tp6/workflows/aot.yml: on.pull_request.paths: duplicate path pattern \"packages/groups/**\""
 
 echo "VL-D C04 checks: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]

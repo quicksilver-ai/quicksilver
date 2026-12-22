@@ -17,6 +17,37 @@ const root = @import("root.zig");
 
 pub const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 
+pub const ReadFileResult = union(enum) {
+    ok: []u8,
+    too_large,
+    read_err: anyerror,
+};
+
+/// Single-owner bounded file reader shared by `walk.zig` and `resolved_graph.zig` (#467).
+/// Reads up to `MAX_FILE_BYTES + 1` bytes so files of exact size `MAX_FILE_BYTES` (16 MiB)
+/// succeed and only files strictly over `MAX_FILE_BYTES` return `.too_large`.
+pub fn readFileLimited(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+) std.mem.Allocator.Error!ReadFileResult {
+    const raw = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        path,
+        allocator,
+        .limited(MAX_FILE_BYTES + 1),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StreamTooLong => return .too_large,
+        else => return .{ .read_err = err },
+    };
+    if (raw.len > MAX_FILE_BYTES) {
+        allocator.free(raw);
+        return .too_large;
+    }
+    return .{ .ok = raw };
+}
+
 pub const SKIP_ROOT_DIRS = [_][]const u8{
     ".git",
     "zig-out",
@@ -80,6 +111,7 @@ fn walkDir(
     rel_prefix: []const u8,
     opts: WalkOptions,
     out: *std.ArrayListUnmanaged(WalkedFile),
+    out_zon: ?*?[]u8,
     report: *root.Report,
 ) !void {
     const fs_dir = if (rel_prefix.len == 0)
@@ -127,11 +159,15 @@ fn walkDir(
 
         switch (kind) {
             .directory => {
-                try walkDir(allocator, io, root_dir, child_rel, opts, out, report);
+                try walkDir(allocator, io, root_dir, child_rel, opts, out, null, report);
             },
             .sym_link => {
                 if (isZigFilename(entry.name)) {
                     try report.addFinding(allocator, child_rel, 1, 1, "ZC-SYMLINK", "symlinked .zig file is forbidden", "");
+                    continue;
+                }
+                if (out_zon != null and rel_prefix.len == 0 and std.mem.eql(u8, entry.name, "build.zig.zon")) {
+                    try report.addFinding(allocator, child_rel, 1, 1, "ZC-SYMLINK", "symlinked build.zig.zon is forbidden", "");
                     continue;
                 }
                 // Check whether the symlink targets a directory (fail closed on loops/access errors too).
@@ -152,32 +188,27 @@ fn walkDir(
                 }
             },
             .file => {
-                if (!isZigFilename(entry.name)) continue;
-                // Read up to MAX_FILE_BYTES + 1 so files of exact size MAX_FILE_BYTES (16 MiB)
-                // succeed and only files strictly over MAX_FILE_BYTES fail with ZC-BYTES.
-                const raw = std.Io.Dir.cwd().readFileAlloc(
-                    io,
-                    child_fs,
-                    allocator,
-                    .limited(MAX_FILE_BYTES + 1),
-                ) catch |err| switch (err) {
-                    error.StreamTooLong => {
+                const is_root_zon = out_zon != null and rel_prefix.len == 0 and std.mem.eql(u8, entry.name, "build.zig.zon");
+                if (!isZigFilename(entry.name) and !is_root_zon) continue;
+                const raw = switch (try readFileLimited(allocator, io, child_fs)) {
+                    .ok => |b| b,
+                    .too_large => {
                         try report.addFinding(allocator, child_rel, 1, 1, "ZC-BYTES", "file exceeds 16 MiB limit", "");
                         continue;
                     },
-                    else => {
+                    .read_err => |err| {
                         const msg = try std.fmt.allocPrint(allocator, "cannot read file: {s}", .{@errorName(err)});
                         defer allocator.free(msg);
                         try report.addFinding(allocator, child_rel, 1, 1, "ZC-READ", msg, "");
                         continue;
                     },
                 };
-                if (raw.len > MAX_FILE_BYTES) {
-                    allocator.free(raw);
-                    try report.addFinding(allocator, child_rel, 1, 1, "ZC-BYTES", "file exceeds 16 MiB limit", "");
+                errdefer allocator.free(raw);
+                if (is_root_zon) {
+                    if (out_zon.?.*) |prev| allocator.free(prev);
+                    out_zon.?.* = raw;
                     continue;
                 }
-                errdefer allocator.free(raw);
                 const rel_owned = try allocator.dupe(u8, child_rel);
                 errdefer allocator.free(rel_owned);
                 try out.append(allocator, .{ .rel_path = rel_owned, .bytes = raw });
@@ -196,6 +227,34 @@ fn walkDir(
     }
 }
 
+pub const CollectedTree = struct {
+    files: std.ArrayListUnmanaged(WalkedFile) = .empty,
+    build_zig_zon: ?[]u8 = null,
+
+    pub fn deinit(self: *CollectedTree, allocator: std.mem.Allocator) void {
+        for (self.files.items) |*f| f.deinit(allocator);
+        self.files.deinit(allocator);
+        if (self.build_zig_zon) |z| allocator.free(z);
+    }
+};
+
+/// Collects all regular `.zig` files under `root_dir` in deterministic sorted order plus the
+/// optional root `build.zig.zon`, recording `ZC-SYMLINK`, `ZC-READ`, and oversize `ZC-BYTES`.
+pub fn collectTree(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root_dir: []const u8,
+    opts: WalkOptions,
+    report: *root.Report,
+) !CollectedTree {
+    var collected: CollectedTree = .{};
+    errdefer collected.deinit(allocator);
+
+    try walkDir(allocator, io, root_dir, "", opts, &collected.files, &collected.build_zig_zon, report);
+    std.mem.sort(WalkedFile, collected.files.items, {}, lessThanWalkedFile);
+    return collected;
+}
+
 /// Collects all regular `.zig` files under `root_dir` in deterministic sorted order, recording
 /// `ZC-SYMLINK`, `ZC-READ`, and oversize `ZC-BYTES` findings in `report`.
 pub fn collectZigFiles(
@@ -211,7 +270,120 @@ pub fn collectZigFiles(
         files.deinit(allocator);
     }
 
-    try walkDir(allocator, io, root_dir, "", opts, &files, report);
+    try walkDir(allocator, io, root_dir, "", opts, &files, null, report);
     std.mem.sort(WalkedFile, files.items, {}, lessThanWalkedFile);
     return files;
+}
+
+test "error-path: collectTree" {
+    const qsgate = @import("qsgate");
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = ".{ .dependencies = .{} }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/a.zig", .data = "pub const x: u32 = 1;\n" });
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir_path);
+
+    const runs = try qsgate.run(struct {
+        fn runCheck(a: std.mem.Allocator, root_path: []const u8, test_io: std.Io) !void {
+            var rep: root.Report = .{};
+            defer rep.deinit(a);
+            var tree_files = try collectTree(a, test_io, root_path, .{}, &rep);
+            defer tree_files.deinit(a);
+        }
+    }.runCheck, .{ dir_path, io });
+    try std.testing.expect(runs >= 3);
+}
+
+test "error-path: readFileLimited" {
+    const qsgate = @import("qsgate");
+    const setup_alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sample = "pub const ok: u32 = 42;\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "ok.zig", .data = sample });
+    const ok_path = try tmp.dir.realPathFileAlloc(io, "ok.zig", setup_alloc);
+    defer setup_alloc.free(ok_path);
+
+    const over_buf = try setup_alloc.alloc(u8, MAX_FILE_BYTES + 1);
+    defer setup_alloc.free(over_buf);
+    @memset(over_buf, ' ');
+    try tmp.dir.writeFile(io, .{ .sub_path = "over.zig", .data = over_buf });
+    const over_path = try tmp.dir.realPathFileAlloc(io, "over.zig", setup_alloc);
+    defer setup_alloc.free(over_path);
+
+    try tmp.dir.createDir(io, "sub_dir", .default_dir);
+    const dir_path = try tmp.dir.realPathFileAlloc(io, "sub_dir", setup_alloc);
+    defer setup_alloc.free(dir_path);
+
+    const missing_path = try std.fmt.allocPrint(setup_alloc, "{s}/does_not_exist.zig", .{dir_path});
+    defer setup_alloc.free(missing_path);
+
+    const Ctx = struct {
+        io: std.Io,
+        ok_path: []const u8,
+        over_path: []const u8,
+        missing_path: []const u8,
+        dir_path: []const u8,
+    };
+    const ctx: Ctx = .{
+        .io = io,
+        .ok_path = ok_path,
+        .over_path = over_path,
+        .missing_path = missing_path,
+        .dir_path = dir_path,
+    };
+
+    const runs = try qsgate.run(struct {
+        fn f(a: std.mem.Allocator, c: Ctx) !void {
+            for ([_][]const u8{ c.ok_path, c.over_path, c.missing_path, c.dir_path }) |p| {
+                switch (try readFileLimited(a, c.io, p)) {
+                    .ok => |bytes| a.free(bytes),
+                    .too_large, .read_err => {},
+                }
+            }
+        }
+    }.f, .{ctx});
+    try std.testing.expect(runs >= 2);
+
+    // Assert exact results outside qsgate.run (which catches errors from injected OOM runs).
+    switch (try readFileLimited(setup_alloc, io, ok_path)) {
+        .ok => |bytes| {
+            defer setup_alloc.free(bytes);
+            try std.testing.expectEqualStrings(sample, bytes);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    switch (try readFileLimited(setup_alloc, io, over_path)) {
+        .too_large => {},
+        .ok => |bytes| {
+            setup_alloc.free(bytes);
+            return error.TestUnexpectedResult;
+        },
+        .read_err => return error.TestUnexpectedResult,
+    }
+    switch (try readFileLimited(setup_alloc, io, missing_path)) {
+        .read_err => {},
+        .ok => |bytes| {
+            setup_alloc.free(bytes);
+            return error.TestUnexpectedResult;
+        },
+        .too_large => return error.TestUnexpectedResult,
+    }
+    switch (try readFileLimited(setup_alloc, io, dir_path)) {
+        .read_err => {},
+        .ok => |bytes| {
+            setup_alloc.free(bytes);
+            return error.TestUnexpectedResult;
+        },
+        .too_large => return error.TestUnexpectedResult,
+    }
+    var fail_alloc = std.testing.FailingAllocator.init(setup_alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, readFileLimited(fail_alloc.allocator(), io, ok_path));
 }

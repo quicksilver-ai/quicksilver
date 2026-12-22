@@ -35,6 +35,7 @@ class Collection(unittest.TestCase):
     def gc(self, *args, fail=False):
         result = subprocess.run([QPK, "gc", *args], cwd=self.root, capture_output=True)
         self.assertEqual(result.returncode != 0, fail, result.stderr)
+        return result
 
     def test_chain_pins_and_dry_run(self):
         pinned = self.slot("DDDDDD", "EEEEEE")
@@ -99,6 +100,77 @@ class Collection(unittest.TestCase):
         self.assertEqual((project / ".quickpack/libs/fixture/data").read_text(), "two")
         run("rollback")
         self.assertEqual((project / ".quickpack/libs/fixture/data").read_text(), "one")
+
+    def test_pin_marker_location_and_rollback(self):
+        # store/.pin is inside the hashed store and must NOT protect a slot;
+        # both --dry-run and real gc print a notice naming the slot and <slot>/.pin.
+        store_pinned = self.slot("111111")
+        (store_pinned / "store" / ".pin").touch()
+        # <slot>/.pin is outside the hashed store and MUST protect the slot and its chain.
+        slot_pinned = self.slot("222222", "333333")
+        slot_ancestor = self.slot("333333")
+        (slot_pinned / ".pin").touch()
+        dry = self.gc("--dry-run")
+        dry_err = dry.stderr.decode("utf-8", errors="replace")
+        self.assertIn(".qpk-history/qpk-111111/store/.pin", dry_err)
+        self.assertIn(".qpk-history/qpk-111111/.pin", dry_err)
+        self.assertTrue(store_pinned.exists())
+        real = self.gc()
+        real_err = real.stderr.decode("utf-8", errors="replace")
+        self.assertIn(".qpk-history/qpk-111111/store/.pin", real_err)
+        self.assertIn(".qpk-history/qpk-111111/.pin", real_err)
+        self.assertFalse(store_pinned.exists())
+        self.assertTrue(slot_pinned.is_dir())
+        self.assertTrue(slot_ancestor.is_dir())
+
+        # Pinning <slot>/.pin must not break rollback tree verification (no HashMismatch),
+        # and after rollback swaps the slot's store, <slot>/.pin protects the generation
+        # now in that slot.
+        project = self.root / "pinned_rollback"
+        upstream = project / "upstream"
+        upstream.mkdir(parents=True)
+        (upstream / "LICENSE").write_text(
+            "MIT License\nPermission is hereby granted, free of charge, without restriction.\n"
+        )
+        (project / "quickpack.yaml").write_text(
+            "package:\n  name: pin-demo\nlibs:\n  fixture:\n    source: path\n    path: upstream\n"
+        )
+
+        def run(*args):
+            env = os.environ.copy()
+            env.pop("QPK_RECIPES", None)
+            subprocess.run([QPK, *args], cwd=project, env=env, check=True)
+
+        for version in ("one", "two"):
+            (upstream / "data").write_text(version)
+            run("install")
+        prev_slot = project / ".qpk-history" / (project / ".quickpack/.qpk-previous").read_text()
+        (prev_slot / ".pin").touch()
+        run("rollback")
+        self.assertEqual((project / ".quickpack/libs/fixture/data").read_text(), "one")
+        run("gc")
+        self.assertTrue(prev_slot.is_dir())
+        self.assertEqual((prev_slot / "store/libs/fixture/data").read_text(), "two")
+        (prev_slot / ".pin").unlink()
+        run("gc")
+        self.assertFalse(prev_slot.exists())
+
+    def test_t6a_sweep_trash_without_live_store_and_t14_no_slots(self):
+        # T6a: `.qpk-history/.trash-abc123/x` with no `.quickpack` -> gc exits 0 and sweeps trash.
+        t6a = self.root / "t6a"
+        trash = t6a / ".qpk-history" / ".trash-abc123"
+        trash.mkdir(parents=True)
+        (trash / "x").write_text("stale\n")
+        res = subprocess.run([QPK, "gc"], cwd=t6a, capture_output=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(trash.exists())
+
+        # T14: `.quickpack` exists with no `.qpk-previous` and `.qpk-history` exists with no `qpk-*` slots -> gc exits 0.
+        t14 = self.root / "t14"
+        (t14 / ".quickpack").mkdir(parents=True)
+        (t14 / ".qpk-history").mkdir(parents=True)
+        res14 = subprocess.run([QPK, "gc"], cwd=t14, capture_output=True)
+        self.assertEqual(res14.returncode, 0, res14.stderr)
 
 
 if __name__ == "__main__":

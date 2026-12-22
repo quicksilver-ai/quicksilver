@@ -166,8 +166,8 @@ pub const ExtraDep = struct {
     pub fn order(x: *const ExtraDep, y: *const ExtraDep) std.math.Order {
         var o = std.mem.order(u8, x.name, y.name);
         if (o != .eq) return o;
-        if (x.kind != y.kind) return std.math.order(@intFromEnum(x.kind), @intFromEnum(y.kind));
-        if (x.source != y.source) return std.math.order(@intFromEnum(x.source), @intFromEnum(y.source));
+        if (x.kind != y.kind) return std.math.order(@backingInt(x.kind), @backingInt(y.kind));
+        if (x.source != y.source) return std.math.order(@backingInt(x.source), @backingInt(y.source));
         o = orderOptSlice(x.repo, y.repo);
         if (o != .eq) return o;
         o = orderOptSlice(x.url, y.url);
@@ -990,6 +990,7 @@ pub fn detectAndSynthesize(
     dep_kind: manifest.DepKind,
     overlay_opt: ?*const AdapterOverlay,
 ) !AdaptedPackage {
+    _ = io;
     _ = dep_kind;
     const clean_dir = std.mem.trimEnd(u8, pkg_dir, "/");
     if (clean_dir.len == 0) return error.InvalidAdapter;
@@ -1041,8 +1042,8 @@ pub fn detectAndSynthesize(
     const lib_ext = defaultSharedLibExt();
 
     if (acceptsMarker(overlay_opt, .cargo) and
-        try hasRegularMarker(allocator, pkg_dir_h.fd, clean_dir, "Cargo.toml")
-    ) {
+        try hasRegularMarker(allocator, pkg_dir_h.fd, clean_dir, "Cargo.toml"))
+    {
         detected_kind = .cargo;
         const cargo_txt = fsopen.readAlloc(allocator, pkg_dir_h.fd, "Cargo.toml", .{
             .source = .project,
@@ -1071,8 +1072,8 @@ pub fn detectAndSynthesize(
         build_owned = try allocator.dupe(u8, "cargo build --release");
         lib_owned = try std.fmt.allocPrint(allocator, "target/release/lib{s}{s}", .{ crate_snake, ext });
     } else if (acceptsMarker(overlay_opt, .cmake) and
-        try hasRegularMarker(allocator, pkg_dir_h.fd, clean_dir, "CMakeLists.txt")
-    ) {
+        try hasRegularMarker(allocator, pkg_dir_h.fd, clean_dir, "CMakeLists.txt"))
+    {
         detected_kind = .cmake;
         var cm: CmakeMeta = .{};
         defer cm.deinit(allocator);
@@ -1097,8 +1098,8 @@ pub fn detectAndSynthesize(
         lib_owned = try std.fmt.allocPrint(allocator, "build/lib{s}{s}", .{ snake, lib_ext });
     } else if (acceptsMarker(overlay_opt, .zig_pkg) and
         (try hasRegularMarker(allocator, pkg_dir_h.fd, clean_dir, "build.zig") or
-            try hasRegularMarker(allocator, pkg_dir_h.fd, clean_dir, "build.zig.zon"))
-    ) {
+            try hasRegularMarker(allocator, pkg_dir_h.fd, clean_dir, "build.zig.zon")))
+    {
         detected_kind = .zig_pkg;
         var zm: ZigZonMeta = .{};
         defer zm.deinit(allocator);
@@ -1123,8 +1124,8 @@ pub fn detectAndSynthesize(
         lib_owned = try std.fmt.allocPrint(allocator, "zig-out/lib/lib{s}{s}", .{ snake, lib_ext });
     } else if (acceptsMarker(overlay_opt, .make) and
         (try hasRegularMarker(allocator, pkg_dir_h.fd, clean_dir, "Makefile") or
-            try hasRegularMarker(allocator, pkg_dir_h.fd, clean_dir, "GNUmakefile"))
-    ) {
+            try hasRegularMarker(allocator, pkg_dir_h.fd, clean_dir, "GNUmakefile")))
+    {
         detected_kind = .make;
         const snake = try toSnakeLibNameAlloc(allocator, fallback_base);
         defer allocator.free(snake);
@@ -1133,8 +1134,8 @@ pub fn detectAndSynthesize(
         lib_owned = try std.fmt.allocPrint(allocator, "lib{s}{s}", .{ snake, lib_ext });
     } else if (acceptsMarker(overlay_opt, .hf_model) and
         try hasRegularMarker(allocator, pkg_dir_h.fd, clean_dir, "config.json") and
-        (try hasRegularMarker(allocator, pkg_dir_h.fd, clean_dir, "tokenizer.json") or dirHasWeightFile(allocator, pkg_dir_h.fd))
-    ) {
+        (try hasRegularMarker(allocator, pkg_dir_h.fd, clean_dir, "tokenizer.json") or dirHasWeightFile(allocator, pkg_dir_h.fd)))
+    {
         detected_kind = .hf_model;
     }
 
@@ -1203,12 +1204,11 @@ pub fn detectAndSynthesize(
         dep_name
     else
         (pkg_name_owned orelse fallback_base);
-    const final_version = version_owned orelse "0.1.0";
 
     var synth: manifest.Manifest = blk_m: {
         const n_dup = try allocator.dupe(u8, final_name);
         errdefer allocator.free(n_dup);
-        const v_dup = try allocator.dupe(u8, final_version);
+        const v_dup = if (version_owned) |v| try allocator.dupe(u8, v) else null;
         break :blk_m .{
             .allocator = allocator,
             .name = n_dup,
@@ -1281,10 +1281,11 @@ pub fn detectAndSynthesize(
         }
     }
 
-    // Detect SPDX license so synthesized manifests carry accurate `package.license`.
-    var lic_rep = try license.checkPackageLicenseAt(allocator, io, clean_dir, true, null);
-    defer lic_rep.deinit();
-    if (lic_rep.primary_license) |pl| {
+    // Read declared root license label so synthesized manifests carry `package.license`
+    // without running the publish-time license gate.
+    var decl_lic = try license.declaredLicenseAt(allocator, clean_dir);
+    defer decl_lic.deinit();
+    if (decl_lic.primary) |pl| {
         synth.license = try allocator.dupe(u8, pl);
     }
 

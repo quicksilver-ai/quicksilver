@@ -9,19 +9,31 @@
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
+paths_tsv="$repo_root/scripts/qpk-paths.tsv"
 
-paths=(
-  build.zig
-  build.zig.zon
-  packages/quickpack
-  packages/quickdevice
-  packages/qsyaml
-  packages/fsopen
-  packages/qsenv
-  packages/qsgate
-  packages/quickterm
-  scripts/install-qpk.sh
-)
+[[ -f "$paths_tsv" ]] || { echo "qpk-source-archive: missing $paths_tsv" >&2; exit 1; }
+
+paths=()
+qpk_packages=()
+while IFS=$'\t' read -r sec rel extra; do
+  [[ -z "$sec" || "$sec" == \#* ]] && continue
+  if [[ -z "$rel" || -n "$extra" ]]; then
+    echo "qpk-source-archive: malformed row in $paths_tsv: $sec" >&2
+    exit 1
+  fi
+  case "$sec" in
+    metal_files|cuda_files|hip_files|rdna4_files) ;;
+    qpk_archive) paths+=("$rel") ;;
+    qpk_packages) qpk_packages+=("$rel") ;;
+    *)
+      echo "qpk-source-archive: unknown section '$sec' in $paths_tsv" >&2
+      exit 1
+      ;;
+  esac
+done < "$paths_tsv"
+
+[[ "${#paths[@]}" -gt 0 ]] || { echo "qpk-source-archive: no qpk_archive entries in $paths_tsv" >&2; exit 1; }
+[[ "${#qpk_packages[@]}" -gt 0 ]] || { echo "qpk-source-archive: no qpk_packages entries in $paths_tsv" >&2; exit 1; }
 
 usage() {
   echo "usage: scripts/qpk-source-archive.sh [--prefix=<dir/>] <out.tar.gz> | --print-packages | --check-workflow [workflow.yml]" >&2
@@ -32,10 +44,8 @@ usage() {
 
 if [[ "$1" == "--print-packages" ]]; then
   [[ $# -eq 1 ]] || usage
-  for p in "${paths[@]}"; do
-    if [[ "$p" == packages/* ]]; then
-      printf '%s\n' "${p#packages/}"
-    fi
+  for p in "${qpk_packages[@]}"; do
+    printf '%s\n' "${p#packages/}"
   done
   exit 0
 fi
@@ -92,15 +102,17 @@ for item in paths:
     exit 1
   }
   missing=0
-  for p in "${paths[@]}"; do
-    if [[ "$p" == packages/* ]]; then
-      want="${p}/**"
-      if ! grep -Fxq "$want" <<<"$wf_paths"; then
-        echo "qpk-source-archive: workflow $wf on.push.paths missing '$want'" >&2
-        missing=1
-      fi
+  for p in "${qpk_packages[@]}"; do
+    want="${p}/**"
+    if ! grep -Fxq "$want" <<<"$wf_paths"; then
+      echo "qpk-source-archive: workflow $wf on.push.paths missing '$want'" >&2
+      missing=1
     fi
   done
+  if ! grep -Fxq "scripts/qpk-paths.tsv" <<<"$wf_paths"; then
+    echo "qpk-source-archive: workflow $wf on.push.paths missing 'scripts/qpk-paths.tsv'" >&2
+    missing=1
+  fi
   exit "$missing"
 fi
 

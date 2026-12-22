@@ -9,8 +9,10 @@ public enum BackendKind: Int32, CaseIterable, Sendable {
     case rdna4HSA = 3
 }
 
-/// Errors thrown by the Quicksilver Swift wrapper when a C ABI call fails.
+/// Errors thrown by the Quicksilver Swift wrapper when a C ABI or loader call fails.
 public enum QuicksilverError: Error, LocalizedError, Equatable, Sendable {
+    case libraryNotFound(String)
+    case libraryLoadFailed(path: String, message: String)
     case abiMismatch(expected: UInt32, actual: UInt32)
     case backendInitFailed(BackendKind, message: String)
     case backendLoadFailed(path: String, message: String)
@@ -20,6 +22,12 @@ public enum QuicksilverError: Error, LocalizedError, Equatable, Sendable {
 
     public var errorDescription: String? {
         switch self {
+        case let .libraryNotFound(detail):
+            return detail
+        case let .libraryLoadFailed(path, message):
+            return message.isEmpty
+                ? "Failed to load libquicksilver at '\(path)'"
+                : "Failed to load libquicksilver at '\(path)': \(message)"
         case let .abiMismatch(expected, actual):
             return "Quicksilver C ABI mismatch: expected v\(expected), runtime reports v\(actual)"
         case let .backendInitFailed(kind, message):
@@ -46,27 +54,75 @@ public enum QuicksilverError: Error, LocalizedError, Equatable, Sendable {
 public enum QuicksilverRuntime {
     /// Expected C ABI version compiled from `quicksilver.h`.
     public static let expectedABIVersion: UInt32 = UInt32(QUICKSILVER_ABI_VERSION)
+    /// Expected runtime version string compiled from `quicksilver.h`.
+    public static let expectedVersionString: String = QUICKSILVER_VERSION_STRING
+
+    /// Platform shared-library filename (`libquicksilver.dylib` / `libquicksilver.so` / `quicksilver.dll`).
+    public static var libraryFilename: String {
+        RuntimeLibrary.libraryFilename
+    }
+
+    /// Resolve the `libquicksilver` path using the fixed path rule pinned by
+    /// `packages/quickpack/testdata/runtime-resolve.tsv`.
+    public static func findLibrary(explicitPath: String? = nil) throws -> String {
+        try RuntimeLibrary.findLibrary(explicitPath: explicitPath)
+    }
+
+    internal static func findLibrary(
+        explicitPath: String? = nil,
+        environment: [String: String],
+        currentDirectory: String
+    ) throws -> String {
+        try RuntimeLibrary.findLibrary(
+            explicitPath: explicitPath,
+            environment: environment,
+            currentDirectory: currentDirectory
+        )
+    }
+
+    /// Explicitly locate, `dlopen`, bind, and ABI-verify `libquicksilver`.
+    ///
+    /// Loading a second, different path replaces the active symbol table for subsequent calls
+    /// without `dlclose`-ing the earlier library (matching Python's loader); existing `Arena`
+    /// and `ReplayGraph` instances continue using the symbol table they were created with.
+    public static func loadLibrary(at path: String? = nil) throws {
+        _ = try RuntimeLibrary.shared.load(explicitPath: path)
+    }
+
+    /// Filesystem path of the currently loaded `libquicksilver`, or `nil` if not yet loaded.
+    public static var loadedLibraryPath: String? {
+        RuntimeLibrary.shared.loadedPath
+    }
 
     /// Runtime C ABI version reported by `libquicksilver`.
     public static var abiVersion: UInt32 {
-        qs_abi_version()
+        get throws {
+            let lib = try RuntimeLibrary.shared.requireLoaded()
+            return lib.qs_abi_version()
+        }
     }
 
     /// Semantic version string reported by `libquicksilver`.
     public static var version: String {
-        guard let cstr = qs_version_string() else { return "" }
-        return String(cString: cstr)
+        get throws {
+            let lib = try RuntimeLibrary.shared.requireLoaded()
+            guard let cstr = lib.qs_version_string() else { return "" }
+            return String(cString: cstr)
+        }
     }
 
     /// Last error message recorded by `libquicksilver`.
     public static var lastError: String {
-        guard let cstr = qs_ext_last_error() else { return "" }
+        guard let lib = try? RuntimeLibrary.shared.requireLoaded(),
+              let cstr = lib.qs_ext_last_error()
+        else { return "" }
         return String(cString: cstr)
     }
 
-    /// Verify that the linked `libquicksilver` matches the header ABI version.
+    /// Verify that the loaded `libquicksilver` matches the header ABI version.
     public static func verifyABI() throws {
-        let actual = abiVersion
+        let lib = try RuntimeLibrary.shared.requireLoaded()
+        let actual = lib.qs_abi_version()
         guard actual == expectedABIVersion else {
             throw QuicksilverError.abiMismatch(expected: expectedABIVersion, actual: actual)
         }
@@ -74,7 +130,8 @@ public enum QuicksilverRuntime {
 
     /// Select and initialize the active GPU backend.
     public static func initBackend(_ kind: BackendKind) throws {
-        let rc = qs_ext_init_backend(kind.rawValue)
+        let lib = try RuntimeLibrary.shared.requireLoaded()
+        let rc = lib.qs_ext_init_backend(kind.rawValue)
         guard rc == 0 else {
             throw QuicksilverError.backendInitFailed(kind, message: lastError)
         }
@@ -86,7 +143,8 @@ public enum QuicksilverRuntime {
     /// Once shutdown succeeds, the global registry remains permanently closed for the rest
     /// of the process lifetime; subsequent registry calls and repeated `shutdown()` throw.
     public static func shutdown() throws {
-        let rc = qs_ext_shutdown()
+        let lib = try RuntimeLibrary.shared.requireLoaded()
+        let rc = lib.qs_ext_shutdown()
         guard rc == 0 else {
             let detail = lastError
             let suffix = detail.isEmpty ? "" : ": \(detail)"
@@ -96,7 +154,8 @@ public enum QuicksilverRuntime {
 
     /// Dynamically load a modular GPU backend extension (`.dylib` / `.so`).
     public static func loadBackend(at path: String) throws {
-        let rc = path.withCString { qs_backend_load($0) }
+        let lib = try RuntimeLibrary.shared.requireLoaded()
+        let rc = path.withCString { lib.qs_backend_load($0) }
         guard rc == 0 else {
             throw QuicksilverError.backendLoadFailed(path: path, message: lastError)
         }
@@ -104,37 +163,43 @@ public enum QuicksilverRuntime {
 
     /// Discover and load backend extensions from `QUICKSILVER_BACKEND_PATH` and `.quickpack/backends`.
     @discardableResult
-    public static func discoverBackends() -> Int {
-        Int(qs_backend_discover())
+    public static func discoverBackends() throws -> Int {
+        let lib = try RuntimeLibrary.shared.requireLoaded()
+        return Int(lib.qs_backend_discover())
     }
 
     /// Returns `true` if a modular backend extension for `kind` is loaded.
-    public static func isBackendLoaded(_ kind: BackendKind) -> Bool {
-        qs_backend_is_loaded(UInt8(kind.rawValue)) != 0
+    public static func isBackendLoaded(_ kind: BackendKind) throws -> Bool {
+        let lib = try RuntimeLibrary.shared.requireLoaded()
+        return lib.qs_backend_is_loaded(UInt8(kind.rawValue)) != 0
     }
 
     /// Returns the name of the loaded backend extension for `kind`, or `nil` if not loaded.
-    public static func backendName(_ kind: BackendKind) -> String? {
-        guard let cstr = qs_backend_name(UInt8(kind.rawValue)) else { return nil }
+    public static func backendName(_ kind: BackendKind) throws -> String? {
+        let lib = try RuntimeLibrary.shared.requireLoaded()
+        guard let cstr = lib.qs_backend_name(UInt8(kind.rawValue)) else { return nil }
         return String(cString: cstr)
     }
 }
 
 /// Static 256-byte-aligned bump-pointer scratch arena with safe ARC `deinit` cleanup.
 public final class Arena {
+    private let lib: LoadedSymbols
     private var handle: UnsafeMutableRawPointer?
 
     public init(capacityBytes: Int) throws {
         guard capacityBytes > 0 else {
             throw QuicksilverError.allocationFailed("Arena capacityBytes must be > 0")
         }
-        guard let raw = qs_ext_arena_create(capacityBytes) else {
+        let lib = try RuntimeLibrary.shared.requireLoaded()
+        guard let raw = lib.qs_ext_arena_create(capacityBytes) else {
             let detail = QuicksilverRuntime.lastError
             let msg = detail.isEmpty
                 ? "Failed to allocate Arena of \(capacityBytes) bytes"
                 : "Failed to allocate Arena of \(capacityBytes) bytes: \(detail)"
             throw QuicksilverError.allocationFailed(msg)
         }
+        self.lib = lib
         self.handle = raw
     }
 
@@ -146,26 +211,26 @@ public final class Arena {
     public func close() {
         if let h = handle {
             handle = nil
-            qs_ext_arena_destroy(h)
+            lib.qs_ext_arena_destroy(h)
         }
     }
 
     /// Reset the arena bump pointer to zero without freeing backing memory.
     public func reset() {
         guard let h = handle else { return }
-        qs_ext_arena_reset(h)
+        lib.qs_ext_arena_reset(h)
     }
 
     /// Current allocated bytes in the arena.
     public var used: Int {
         guard let h = handle else { return 0 }
-        return Int(qs_ext_arena_used(h))
+        return Int(lib.qs_ext_arena_used(h))
     }
 
     /// Peak allocated bytes observed in the arena.
     public var highWater: Int {
         guard let h = handle else { return 0 }
-        return Int(qs_ext_arena_high_water(h))
+        return Int(lib.qs_ext_arena_high_water(h))
     }
 
     /// Underlying opaque C handle, or `nil` if closed.
@@ -176,16 +241,19 @@ public final class Arena {
 
 /// Zero-allocation command-buffer replay graph with safe ARC `deinit` cleanup.
 public final class ReplayGraph {
+    private let lib: LoadedSymbols
     private var handle: UnsafeMutableRawPointer?
 
     public init() throws {
-        guard let raw = qs_ext_graph_create() else {
+        let lib = try RuntimeLibrary.shared.requireLoaded()
+        guard let raw = lib.qs_ext_graph_create() else {
             let detail = QuicksilverRuntime.lastError
             let msg = detail.isEmpty
                 ? "Failed to create ReplayGraph"
                 : "Failed to create ReplayGraph: \(detail)"
             throw QuicksilverError.allocationFailed(msg)
         }
+        self.lib = lib
         self.handle = raw
     }
 
@@ -197,14 +265,14 @@ public final class ReplayGraph {
     public func close() {
         if let h = handle {
             handle = nil
-            qs_ext_graph_destroy(h)
+            lib.qs_ext_graph_destroy(h)
         }
     }
 
     /// Number of recorded commands in this graph.
     public var cmdCount: Int {
         guard let h = handle else { return 0 }
-        return Int(qs_ext_graph_cmd_count(h))
+        return Int(lib.qs_ext_graph_cmd_count(h))
     }
 
     /// Underlying opaque C handle, or `nil` if closed.
@@ -217,7 +285,8 @@ public final class ReplayGraph {
 public enum PluginRegistry {
     /// Freeze the global registry, committing all registered ops for invocation.
     public static func freeze() throws {
-        let rc = qs_ext_freeze()
+        let lib = try RuntimeLibrary.shared.requireLoaded()
+        let rc = lib.qs_ext_freeze()
         guard rc == 0 else {
             throw QuicksilverError.invalidState("Failed to freeze op registry: \(QuicksilverRuntime.lastError)")
         }
@@ -225,8 +294,9 @@ public enum PluginRegistry {
 
     /// Number of currently registered custom ops.
     public static func opCount() throws -> Int {
+        let lib = try RuntimeLibrary.shared.requireLoaded()
         var count = 0
-        let rc = qs_ext_op_count(&count)
+        let rc = lib.qs_ext_op_count(&count)
         guard rc == 0 else {
             throw QuicksilverError.invalidState("Failed to query op count: \(QuicksilverRuntime.lastError)")
         }
@@ -235,7 +305,8 @@ public enum PluginRegistry {
 
     /// Returns `true` if a custom op named `name` is registered.
     public static func hasOp(_ name: String) throws -> Bool {
-        let rc = name.withCString { qs_ext_has_op($0) }
+        let lib = try RuntimeLibrary.shared.requireLoaded()
+        let rc = name.withCString { lib.qs_ext_has_op($0) }
         guard rc >= 0 else {
             throw QuicksilverError.invalidState("Failed to query op '\(name)': \(QuicksilverRuntime.lastError)")
         }
@@ -244,9 +315,10 @@ public enum PluginRegistry {
 
     /// Returns the list of all currently registered custom op names.
     public static func listOps() throws -> [String] {
+        let lib = try RuntimeLibrary.shared.requireLoaded()
         var total = 0
         var required = 0
-        guard qs_ext_list_ops(nil, 0, &total, &required) == 0 else {
+        guard lib.qs_ext_list_ops(nil, 0, &total, &required) == 0 else {
             throw QuicksilverError.invalidState("Failed to list ops: \(QuicksilverRuntime.lastError)")
         }
         while required > 0 {
@@ -254,7 +326,7 @@ public enum PluginRegistry {
             var count = 0
             var needed = 0
             let rc = buf.withUnsafeMutableBufferPointer { ptr -> Int32 in
-                qs_ext_list_ops(ptr.baseAddress, ptr.count, &count, &needed)
+                lib.qs_ext_list_ops(ptr.baseAddress, ptr.count, &count, &needed)
             }
             guard rc == 0 else {
                 throw QuicksilverError.invalidState("Failed to list ops: \(QuicksilverRuntime.lastError)")

@@ -11,11 +11,11 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
 const qe = @import("quickengine");
-const qst = @import("quickstream");
 const engine_host = @import("engine_host.zig");
 const stream_bridge = @import("stream_bridge.zig");
 const diag = @import("diag.zig");
 const tokenizer = @import("tokenizer.zig");
+const reasoning_mod = @import("reasoning.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -986,15 +986,9 @@ pub fn mapVerdictError(verdict: qe.Verdict) ErrorResponse {
 }
 
 pub fn finishReasonToString(reason: qe.Reason, stopped_by_sequence: bool, overflowed: bool) []const u8 {
-    if (stopped_by_sequence) return qst.FinishReason.stop.toOpenAiString().?;
-    if (overflowed) return qst.FinishReason.error_.toOpenAiString().?;
-    const mapped: qst.FinishReason = switch (reason) {
-        .stop => .stop,
-        .length => .length,
-        .cancelled => .cancelled,
-        .failed => .error_,
-    };
-    return mapped.toOpenAiString().?;
+    if (stopped_by_sequence) return qe.Reason.stop.toOpenAiString();
+    if (overflowed) return qe.Reason.failed.toOpenAiString();
+    return reason.toOpenAiString();
 }
 
 // ── Shared Generation Lifecycle & Drain Helpers (Single Owner) ──────────────
@@ -1208,6 +1202,7 @@ pub const ActiveGeneration = struct {
 };
 
 pub const CollectedGeneration = struct {
+    reasoning: []const u8,
     text: []const u8,
     logprobs: []const stream_bridge.LogprobSnapshot,
     offsets: []const usize,
@@ -1221,15 +1216,17 @@ pub const CollectResult = union(enum) {
     err: ErrorResponse,
 };
 
-/// Single-owner non-streaming drain loop: decodes tokens via stateful `DecodeStream` (P6),
-/// buffers split UTF-8, enforces stop sequences (with engine cancel+drain), and fails closed
-/// on ring overflow, decode failure, or engine failure.
+/// Single-owner non-streaming drain loop: decodes tokens via `reasoning_mod.ChatReasoningSplitter`
+/// (stateful `DecodeStream`, optional `<think>`/`</think>` token-ID split, UTF-8 framing, and
+/// stop-sequence matching with engine cancel+drain), and fails closed on ring overflow, decode
+/// failure, or engine failure.
 pub fn collectNonStreaming(
     arena: Allocator,
     gen: *ActiveGeneration,
     tok: *const tokenizer.Tokenizer,
     stops: []const []const u8,
     prefix_text: []const u8,
+    think_split: ?reasoning_mod.ThinkSplitConfig,
 ) CollectResult {
     // A non-streamed request cannot detect client disconnect during generation; every early
     // server-side error (decode init, stop-matcher init, OOM) logs `finish=failed`.
@@ -1241,16 +1238,17 @@ pub fn collectNonStreaming(
         .err_type = "server_error",
     };
 
-    var decode_stream = tok.newDecodeStream(true) catch return .{ .err = .{
-        .status = .internal_server_error,
-        .message = "failed to initialize decode stream",
-        .err_type = "server_error",
-    } };
-    defer decode_stream.deinit();
+    var splitter = reasoning_mod.ChatReasoningSplitter.init(arena, tok, stops, think_split) catch |err| switch (err) {
+        error.OutOfMemory => return .{ .err = oom_err },
+        else => return .{ .err = .{
+            .status = .internal_server_error,
+            .message = "failed to initialize decode stream",
+            .err_type = "server_error",
+        } },
+    };
+    defer splitter.deinit();
 
-    var utf8_buf = qst.Utf8StreamBuffer.init(arena);
-    var stop_matcher = qst.StopSequenceMatcher.init(arena, stops) catch return .{ .err = oom_err };
-
+    var out_reasoning: std.ArrayList(u8) = .empty;
     var out_text: std.ArrayList(u8) = .empty;
     if (prefix_text.len > 0) {
         out_text.appendSlice(arena, prefix_text) catch return .{ .err = oom_err };
@@ -1272,23 +1270,21 @@ pub fn collectNonStreaming(
                     lp_offsets.append(arena, out_text.items.len) catch return .{ .err = oom_err };
                     lp_snaps.append(arena, lp) catch return .{ .err = oom_err };
                 }
-                const raw = (decode_stream.step(tok_ev.ev.token_id) catch {
-                    decode_failed = true;
-                    terminal = gen.cancelAndDrain();
-                    break;
-                }) orelse "";
-                if (raw.len == 0) continue;
-
-                const valid_utf8 = utf8_buf.push(raw) catch return .{ .err = oom_err };
-                if (valid_utf8.len == 0) continue;
-
-                var chk = stop_matcher.checkAndHold(valid_utf8) catch return .{ .err = oom_err };
-                defer chk.deinit();
-
-                if (chk.emit.len > 0) {
-                    out_text.appendSlice(arena, chk.emit) catch return .{ .err = oom_err };
+                const delta = splitter.stepToken(tok_ev.ev.token_id) catch |err| switch (err) {
+                    error.OutOfMemory => return .{ .err = oom_err },
+                    else => {
+                        decode_failed = true;
+                        terminal = gen.cancelAndDrain();
+                        break;
+                    },
+                };
+                if (delta.reasoning.len > 0) {
+                    out_reasoning.appendSlice(arena, delta.reasoning) catch return .{ .err = oom_err };
                 }
-                if (chk.matched_stop != null) {
+                if (delta.content.len > 0) {
+                    out_text.appendSlice(arena, delta.content) catch return .{ .err = oom_err };
+                }
+                if (delta.stop_matched) {
                     stopped_by_seq = true;
                     terminal = gen.cancelAndDrain();
                     break;
@@ -1327,27 +1323,21 @@ pub fn collectNonStreaming(
     }
 
     if (!stopped_by_seq) {
-        const rem_utf8 = utf8_buf.flushRemainder() catch return .{ .err = oom_err };
-        if (rem_utf8.len > 0) {
-            var chk = stop_matcher.checkAndHold(rem_utf8) catch return .{ .err = oom_err };
-            defer chk.deinit();
-            if (chk.emit.len > 0) {
-                out_text.appendSlice(arena, chk.emit) catch return .{ .err = oom_err };
-            }
-            if (chk.matched_stop != null) stopped_by_seq = true;
+        const tail = splitter.finish() catch return .{ .err = oom_err };
+        if (tail.reasoning.len > 0) {
+            out_reasoning.appendSlice(arena, tail.reasoning) catch return .{ .err = oom_err };
         }
-        if (!stopped_by_seq) {
-            const rem_stop = stop_matcher.flush() catch return .{ .err = oom_err };
-            if (rem_stop.len > 0) {
-                out_text.appendSlice(arena, rem_stop) catch return .{ .err = oom_err };
-            }
+        if (tail.content.len > 0) {
+            out_text.appendSlice(arena, tail.content) catch return .{ .err = oom_err };
         }
+        if (tail.stop_matched) stopped_by_seq = true;
     }
 
     gen.setFinish(finishKindFromTerminal(terminal, stopped_by_seq), terminal);
     const pt = if (terminal.prompt_tokens > 0) terminal.prompt_tokens else gen.prompt_len;
     const fr = finishReasonToString(terminal.reason, stopped_by_seq, terminal.overflowed);
     return .{ .ok = .{
+        .reasoning = out_reasoning.items,
         .text = out_text.items,
         .logprobs = lp_snaps.items,
         .offsets = lp_offsets.items,
@@ -1364,25 +1354,24 @@ pub const StreamSummary = struct {
     finish_reason: []const u8,
 };
 
-/// Single-owner SSE streaming drain loop. `emitter` must expose
-/// `emit(self, text: []const u8, logprob: ?stream_bridge.LogprobSnapshot, text_offset: usize) !void`.
+/// Single-owner SSE streaming drain loop driven by the same `ChatReasoningSplitter` as
+/// `collectNonStreaming`. `emitter` must expose
+/// `emitDelta(self, reasoning: []const u8, content: []const u8, logprob: ?stream_bridge.LogprobSnapshot, text_offset: usize) !void`.
 pub fn drainStream(
     arena: Allocator,
     gen: *ActiveGeneration,
     tok: *const tokenizer.Tokenizer,
     stops: []const []const u8,
     initial_emitted_bytes: usize,
+    think_split: ?reasoning_mod.ThinkSplitConfig,
     emitter: anytype,
 ) !StreamSummary {
-    // Only failed client writes (`emitter.emit`) log `finish=disconnected`; server-side errors
+    // Only failed client writes (`emitter.emitDelta`) log `finish=disconnected`; server-side errors
     // (decode failure, stop-matcher init, OOM) log `finish=failed`.
     gen.finish = .failed;
 
-    var decode_stream = try tok.newDecodeStream(true);
-    defer decode_stream.deinit();
-
-    var utf8_buf = qst.Utf8StreamBuffer.init(arena);
-    var stop_matcher = try qst.StopSequenceMatcher.init(arena, stops);
+    var splitter = try reasoning_mod.ChatReasoningSplitter.init(arena, tok, stops, think_split);
+    defer splitter.deinit();
 
     var emitted_bytes = initial_emitted_bytes;
     var completion_tokens: u32 = 0;
@@ -1394,39 +1383,15 @@ pub fn drainStream(
             .token => |tok_ev| {
                 gen.recordToken();
                 completion_tokens += 1;
-                const raw = (try decode_stream.step(tok_ev.ev.token_id)) orelse "";
-                if (raw.len == 0) {
-                    if (tok_ev.logprob) |lp| {
-                        emitter.emit("", lp, emitted_bytes) catch |err| {
-                            gen.finish = .disconnected;
-                            return err;
-                        };
-                    }
-                    continue;
-                }
-
-                const valid_utf8 = try utf8_buf.push(raw);
-                if (valid_utf8.len == 0) {
-                    if (tok_ev.logprob) |lp| {
-                        emitter.emit("", lp, emitted_bytes) catch |err| {
-                            gen.finish = .disconnected;
-                            return err;
-                        };
-                    }
-                    continue;
-                }
-
-                var chk = try stop_matcher.checkAndHold(valid_utf8);
-                defer chk.deinit();
-
-                if (chk.emit.len > 0 or tok_ev.logprob != null) {
-                    emitter.emit(chk.emit, tok_ev.logprob, emitted_bytes) catch |err| {
+                const delta = try splitter.stepToken(tok_ev.ev.token_id);
+                if (delta.reasoning.len > 0 or delta.content.len > 0 or tok_ev.logprob != null) {
+                    emitter.emitDelta(delta.reasoning, delta.content, tok_ev.logprob, emitted_bytes) catch |err| {
                         gen.finish = .disconnected;
                         return err;
                     };
-                    emitted_bytes += chk.emit.len;
+                    emitted_bytes += delta.content.len;
                 }
-                if (chk.matched_stop != null) {
+                if (delta.stop_matched) {
                     stopped_by_seq = true;
                     terminal = gen.cancelAndDrain();
                     break;
@@ -1440,29 +1405,15 @@ pub fn drainStream(
     }
 
     if (!stopped_by_seq and !terminal.overflowed) {
-        const rem_utf8 = try utf8_buf.flushRemainder();
-        if (rem_utf8.len > 0) {
-            var chk = try stop_matcher.checkAndHold(rem_utf8);
-            defer chk.deinit();
-            if (chk.emit.len > 0) {
-                emitter.emit(chk.emit, null, emitted_bytes) catch |err| {
-                    gen.finish = .disconnected;
-                    return err;
-                };
-                emitted_bytes += chk.emit.len;
-            }
-            if (chk.matched_stop != null) stopped_by_seq = true;
+        const tail = try splitter.finish();
+        if (tail.reasoning.len > 0 or tail.content.len > 0) {
+            emitter.emitDelta(tail.reasoning, tail.content, null, emitted_bytes) catch |err| {
+                gen.finish = .disconnected;
+                return err;
+            };
+            emitted_bytes += tail.content.len;
         }
-        if (!stopped_by_seq) {
-            const rem_stop = try stop_matcher.flush();
-            if (rem_stop.len > 0) {
-                emitter.emit(rem_stop, null, emitted_bytes) catch |err| {
-                    gen.finish = .disconnected;
-                    return err;
-                };
-                emitted_bytes += rem_stop.len;
-            }
-        }
+        if (tail.stop_matched) stopped_by_seq = true;
     }
 
     gen.setFinish(finishKindFromTerminal(terminal, stopped_by_seq), terminal);
@@ -1583,13 +1534,14 @@ const CompletionSseEmitter = struct {
     created: i64,
     model: []const u8,
 
-    pub fn emit(
+    pub fn emitDelta(
         self: @This(),
-        text: []const u8,
+        _: []const u8,
+        content_text: []const u8,
         logprob: ?stream_bridge.LogprobSnapshot,
         text_offset: usize,
     ) !void {
-        try writeCompletionSseChunk(self.arena, self.bw, self.tok, self.id, self.created, self.model, text, logprob, text_offset, null);
+        try writeCompletionSseChunk(self.arena, self.bw, self.tok, self.id, self.created, self.model, content_text, logprob, text_offset, null);
     }
 };
 
@@ -1737,7 +1689,7 @@ pub fn handleCompletions(
             .created = created,
             .model = comp_req.model,
         };
-        const summary = drainStream(arena, &gen, tok, comp_req.sampling.stops, initial_emitted, emitter) catch return;
+        const summary = drainStream(arena, &gen, tok, comp_req.sampling.stops, initial_emitted, null, emitter) catch return;
 
         writeCompletionSseChunk(arena, &bw, tok, cmpl_id, created, comp_req.model, "", null, summary.emitted_bytes, summary.finish_reason) catch {
             gen.finish = .disconnected;
@@ -1761,7 +1713,7 @@ pub fn handleCompletions(
     }
 
     const prefix = if (comp_req.echo) comp_req.prompt else "";
-    const collected = switch (collectNonStreaming(arena, &gen, tok, comp_req.sampling.stops, prefix)) {
+    const collected = switch (collectNonStreaming(arena, &gen, tok, comp_req.sampling.stops, prefix, null)) {
         .ok => |c| c,
         .err => |e| {
             respondError(req, arena, e);

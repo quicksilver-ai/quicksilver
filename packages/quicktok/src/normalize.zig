@@ -109,6 +109,10 @@ fn normalizeMessage(aa: Allocator, item: std.json.Value) NormalizeError!std.json
         return error.InvalidArg;
     }
 
+    const is_assistant = std.mem.eql(u8, role_val.string, "assistant");
+    var reasoning_content: ?[]const u8 = null;
+    var reasoning_fallback: ?[]const u8 = null;
+
     var copy: std.json.ObjectMap = .empty;
     var it = item.object.iterator();
     while (it.next()) |entry| {
@@ -162,9 +166,39 @@ fn normalizeMessage(aa: Allocator, item: std.json.Value) NormalizeError!std.json
                     return error.InvalidArg;
                 },
             }
+        } else if (std.mem.eql(u8, k, "reasoning_content")) {
+            switch (v) {
+                .null => {},
+                .string => |s| if (is_assistant and s.len > 0) {
+                    reasoning_content = s;
+                },
+                else => {
+                    diag.set("message 'reasoning_content' must be a string or null");
+                    return error.InvalidArg;
+                },
+            }
+        } else if (std.mem.eql(u8, k, "reasoning")) {
+            switch (v) {
+                .null => {},
+                .string => |s| if (is_assistant and s.len > 0) {
+                    reasoning_fallback = s;
+                },
+                else => {
+                    diag.set("message 'reasoning' must be a string or null");
+                    return error.InvalidArg;
+                },
+            }
         } else {
             try copy.put(aa, k, v);
         }
+    }
+
+    // Match mlx-serve multi-turn serialization: emit `reasoning_content` on assistant
+    // messages only when non-empty (falling back to `reasoning`); omit both keys when
+    // absent, null, empty, or on non-assistant roles so templates checking
+    // `'reasoning_content' in message` behave identically.
+    if (reasoning_content orelse reasoning_fallback) |rc| {
+        try copy.put(aa, "reasoning_content", .{ .string = rc });
     }
     return .{ .object = copy };
 }

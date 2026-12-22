@@ -1,6 +1,6 @@
 # Quicksilver Architecture and ABI Guide
 
-**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against d69de523 (the qpk recipe sentence against cc360cf3; the Determinism Rules against fd33ab65) on 2026-12-21. It describes the code on main, not plans. "We" is the Quicksilver maintainers.
+**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against c0412d31 on 2026-12-22 (the qpk recipe sentence against cc360cf3, the Determinism Rules against fd33ab65). It describes the code on main, not plans. "We" is the Quicksilver maintainers. We checked the device configuration paragraph and the section 4 license and lock links against b272be84, and the backend status paragraph against 84df38f4, on 2026-12-22.
 
 ## Summary
 
@@ -29,14 +29,14 @@ The diagram names selected types only. The tables below give each layer's parts.
 
 #### Backend status
 
-This table is the one owner of backend status. The [project scope](EPIC.md#scope) says which backends are active. `BackendKind` names the kinds. `packages/quickdevice/src/backend_catalog.zig` owns the package names and whether `qpk add backend:<name>` accepts each one (`qpk_shorthand_supported`).
+This table owns the "Status on main" column. The [project scope](EPIC.md#scope) says which backends are active. `BackendKind` names the kinds. `packages/quickdevice/src/backend_catalog.zig` owns the package names, the `backend:<name>` shorthands and whether qpk accepts each one. The last column mirrors the catalog's `qpk_shorthand_supported` flag. qpk refuses a shorthand marked "No" with `InvalidSpec`, in `qpk add` and in `quickpack.yaml` alike. It refuses the generic `backend:rdna` with `UnsupportedBackendRdna` (`parseShorthandSpec` in `packages/quickpack/src/manifest.zig`).
 
-| Kind | Package | Status on main | `qpk add` |
+| Kind | Package | Status on main | qpk shorthand |
 | --- | --- | --- | --- |
-| `metal` | `quickmetal` | Live. Apple Metal 3.2 and Metal 4.x, including the Neural Accelerator (NAX) matrix units. Built into `libquicksilver`, and also builds as the plugin `libquickmetal.dylib` ([QuickMetal README](../packages/backends/quickmetal/README.md)). | Yes |
-| `cuda` | `quickcuda` | Partial, on 64-bit Linux and WSL (`src/backend/cuda.zig`). Device setup, streams, device and managed buffers, host and device copies, NVRTC compile and event creation work. Host-pinned buffers, zero-copy host wrap, function-constant compiles and the `mlx_safe` math mode return `UnsupportedOperation`. Command buffers cannot commit. `commitAsync` registers a completion handler first, and CUDA has none. So no kernel launch runs through the runtime (`src/encoder.zig`, `src/cuda_driver_test.zig`). The [QuickCUDA README](../packages/backends/quickcuda/README.md) lists the operations that select a CUDA kernel. | Yes |
-| `rdna4_hsa` | `quickrdna4` | Stub for direct AMD RDNA 4 HSA queues (`src/backend/rdna4_hsa.zig`). Device creation returns `UnsupportedOperation`. | No |
-| `hip` | `quickhip` | Stub for AMD ROCm/HIP (`src/backend/hip.zig`). Device creation returns `UnsupportedOperation`. | No |
+| `metal` | `quickmetal` | Live. Apple Metal 3.2 and Metal 4.x, including the Neural Accelerator (NAX) matrix units. Built into `libquicksilver`, and also builds as the plugin `libquickmetal.dylib` ([QuickMetal README](../packages/backends/quickmetal/README.md)). | `backend:metal`: Yes |
+| `cuda` | `quickcuda` | Partial, on 64-bit Linux and WSL (`src/backend/cuda.zig`). Device setup, streams, device and managed buffers, host and device copies, NVRTC compile and event creation work. Host-pinned buffers, zero-copy host wrap, function-constant compiles and the `mlx_safe` math mode return `UnsupportedOperation`. Command buffers cannot commit. `commitAsync` registers a completion handler first, and CUDA has none. So no kernel launch runs through the runtime (`src/encoder.zig`, `src/cuda_driver_test.zig`). The [QuickCUDA README](../packages/backends/quickcuda/README.md) lists the operations that select a CUDA kernel. | `backend:cuda`: Yes |
+| `rdna4_hsa` | `quickrdna4` | Stub for direct AMD RDNA 4 HSA queues (`src/backend/rdna4_hsa.zig`). Device creation returns `UnsupportedOperation`. | `backend:rdna4`: No |
+| `hip` | `quickhip` | Stub for AMD ROCm/HIP (`src/backend/hip.zig`). Device creation returns `UnsupportedOperation`. | `backend:hip`: No |
 
 #### Backend plugins
 
@@ -49,7 +49,7 @@ For each kind, the runtime uses the loaded plugin if there is one, and otherwise
 <details>
 <summary>ABI version, load checks and device configuration</summary>
 
-`QS_BACKEND_ABI_VERSION` (`include/quicksilver_backend.h`) is the plugin ABI version. Any change to the invocation contract must bump it in the same PR. The contract includes call rules, such as who frees what, not only the struct layout. The `abi-facts-test` build step checks only that the Zig and C layouts and constants agree. Reviewers enforce the bump for call-rule changes.
+`QS_BACKEND_ABI_VERSION` (`include/quicksilver_backend.h`) is the plugin ABI version. Any change to the invocation contract must bump it in the same PR. The contract includes call rules, such as who frees what, not only the struct layout. For the plugin ABI, the `abi-facts-test` build step checks only that the Zig and C layouts and constants agree. Reviewers enforce the bump for call-rule changes.
 
 The load fails with `PluginLoadFailed` if `dlopen` fails, or if the library exports neither `qs_backend_plugin_init_v3` nor the legacy `qs_backend_plugin_init`. The loader refuses a plugin with `PluginAbiMismatch` in these cases, among other checks:
 
@@ -57,11 +57,11 @@ The load fails with `PluginLoadFailed` if `dlopen` fails, or if the library expo
 - `qs_backend_plugin_init_v3` returns non-zero or writes `out_written != sizeof(QsBackendVTable)`.
 - The reported ABI version is not `QS_BACKEND_ABI_VERSION`.
 - `struct_size` is not the host's `sizeof(QsBackendVTable)`, or the inline `name` or `version` is empty or has no NUL terminator.
-- The kind is unknown or disagrees with the expected kind, or a mandatory slot is null. A Metal plugin must fill every slot. For every kind, the three residency slots are all or none.
+- The kind is unknown or disagrees with the expected kind, or a mandatory slot is null. A Metal plugin must fill every slot. For every kind, the residency slots (`residency_add`, `residency_remove`, `residency_commit`) are all or none.
 
 The loader never calls `dlclose` on a plugin after `qs_backend_plugin_init_v3` has run, even when it refuses the plugin.
 
-`Device.initWithVTable` (`src/device.zig`) passes a `BackendConfig` to the backend's `deviceInitDefault`. A plugin receives it as the C `QsBackendConfig`. Its only flag is `QS_BACKEND_CONFIG_FLAG_EAGER_V2`, which `QS_EAGER_V2` sets ([ENVIRONMENT.md](ENVIRONMENT.md)). The backend refuses unknown flags. It records the flag for the process only after the device exists, so a failed device creation leaves no setting behind. `QsBackendConfig` also carries `metal_language_version`. The host fills it for Metal, and `0` lets the backend compute it. If the host and plugin values disagree, the load fails with `PluginAbiMismatch`. Non-Metal backends receive `0`.
+`Device.initWithVTable` (`src/device.zig`) passes a `BackendConfig` to the backend's `deviceInitDefault`. A plugin receives it as the C `QsBackendConfig`. Its only flag is `QS_BACKEND_CONFIG_FLAG_EAGER_V2`, which `QS_EAGER_V2` sets ([ENVIRONMENT.md](ENVIRONMENT.md)). The backend refuses unknown flags. It records the flag for the process only after the device exists, so a failed device creation leaves no setting behind. `QsBackendConfig` also carries `metal_language_version`, and `Device.initWithVTable` always passes `0`. An observation is a `QdObservation` (`packages/quickdevice/src/observe.zig`): the raw Metal device and OS facts. `capability.metalLanguageVersion` (`packages/quickdevice/src/capability.zig`) derives a Metal language version from an observation. `DeviceInfo.fromMetalObservation` (`src/backend/backend.zig`) stores that version in `DeviceInfo.api_version`. For a Metal plugin, the runtime replaces `0` with the version that it derives from its own host observation. If the host observation fails, the plugin receives `0` and no comparison runs. Otherwise, the runtime also derives a version from the observation fields that the plugin reports in `QsBackendDeviceInfo`. If the two versions differ, device creation fails with `PluginAbiMismatch` (`callDeviceInitDefault` in `src/backend/registry.zig`). A direct caller of the vtable's `deviceInitDefault` can pass a non-zero `metal_language_version`. The plugin then receives it unchanged, and no comparison runs. The built-in Metal backend uses a non-zero value as given. Otherwise it uses the version that it derives from its own observation (`deviceInitDefault` in `src/backend/metal.zig`). Non-Metal plugins receive `0` from `Device.initWithVTable`.
 
 </details>
 
@@ -74,7 +74,7 @@ Each runtime object that wraps a backend handle (`Device`, `Stream`, `Event`, `P
 <details>
 <summary>How zigcheck keeps this rule</summary>
 
-`zigcheck` (`zig build zigcheck`) is the repository's source rule checker. Two rows in `src/zigcheck/table.zig` keep this rule in place. `PLG-DLOPEN` lets only its owner files name the dynamic loader calls, so no plugin skips the load checks. `PLG-METAL-C` lets only its owner files name the Metal C shim entry points, so all other code goes through a vtable. Each row lists its owners, the names it covers and its exceptions.
+`zigcheck` (`zig build zigcheck`) is the repository's source rule checker. Rows in `src/zigcheck/table.zig`, including `PLG-DLOPEN` and `PLG-METAL-C`, keep this rule in place. `PLG-DLOPEN` lets only its owner files name the dynamic loader calls, so no plugin skips the load checks. `PLG-METAL-C` lets only its owner files name the Metal C shim entry points, so all other code goes through a vtable. Each row lists its owners, the names it covers and its exceptions.
 
 </details>
 
@@ -107,7 +107,7 @@ The core runtime avoids per-step heap allocation and lazy graph construction.
 | :--- | :--- | :--- |
 | `Context` | `src/root.zig` | Owns a `Device`, a `Stream`, a `PipelineCache`, a `WrapCache` and a `HoldContext`. |
 | `Device`, `Stream`, `PipelineCache` | `src/device.zig` | Wrap the backend device and queue, and cache compiled pipelines. |
-| `Tensor` | `src/types.zig` | A view: buffer, byte offset, strides, `DType` and host pointer. |
+| `Tensor` | `src/types.zig` | A non-owning view with fields such as its buffer, byte offset, `DType`, shape, strides and host pointer. |
 | `Buffer`, `WrapCache` | `src/buffer.zig` | Allocate GPU buffers, and wrap page-aligned host memory with no copy. |
 | `SlabPool` | `src/pool.zig` | Recycles GPU buffers. Hold tracking (`isSlabReusable`) decides when a slab may be reused. |
 | `Arena` | `src/arena.zig` | A 256-byte-aligned bump allocator (`mark`, `restore`, `reset`) for scratch tensors. |
@@ -119,11 +119,11 @@ The core runtime avoids per-step heap allocation and lazy graph construction.
 
 ### Layer 3: High-Level Compute and Fused LLM Operations
 
-`src/ops.zig` holds the general tensor operations: GEMM, attention, normalization, RoPE, indexing, fills and elementwise operations. `src/ext/llm.zig` holds fused LLM operations, such as RMSNorm with residual add, fused gate and up activation, paged attention and MoE routing. Read the `pub fn` declarations in each file for the current set. Most operations ship MSL sources only. The [QuickCUDA README](../packages/backends/quickcuda/README.md) lists the operations that also ship CUDA C sources.
+`src/ops.zig` holds the general tensor operations, such as GEMM, attention, normalization, rotary position embedding (RoPE), indexing, fills and elementwise operations. `src/ext/llm.zig` holds fused LLM operations, such as RMSNorm with residual add, fused gate and up activation, paged attention and mixture-of-experts (MoE) routing. Read the `pub fn` declarations in each file for the current set. Most operations ship MSL sources only. The [QuickCUDA README](../packages/backends/quickcuda/README.md) lists the operations that also ship CUDA C sources.
 
 `quicksilver.llm` (`src/llm.zig`) is the native LLM interface. A `Step` records several operations into one command buffer. The [README](../README.md#native-llm-operations) shows its use, and [issue #111](https://github.com/quicksilver-ai/quicksilver/issues/111) tracks it.
 
-`src/ext/` also holds the serving extensions. `KvPool` (`src/ext/kv_pool.zig`) manages paged KV cache blocks. `DoubleBufferedScheduler` (`src/ext/scheduler.zig`) overlaps CPU and GPU decode steps. `Registry` (`src/ext/plugin_registry.zig`) is the custom-op registry. It accepts registrations while it builds, then freezes, and its `shutdown` and `deinit` methods end it. The registry has no unregister, override or unload call.
+`src/ext/` also holds the serving extensions. `KvPool` (`src/ext/kv_pool.zig`) manages the blocks of the paged KV cache, which holds the cached attention keys and values of earlier tokens. `DoubleBufferedScheduler` (`src/ext/scheduler.zig`) overlaps CPU and GPU decode steps. `Registry` (`src/ext/plugin_registry.zig`) is the custom-op registry. It accepts registrations while it builds, then freezes, and its `shutdown` and `deinit` methods end it. The registry has no unregister, override or unload call.
 
 ---
 
@@ -143,7 +143,7 @@ The library always exports the Quicksilver C ABI. `exported_symbols` and `mlx_he
 
 `zig build cabi-audit` checks these exports. It audits the symbol table of the built library, and checks every `qs_*` prototype in `include/quicksilver_ext.h` against the Zig signature. `zig build test` runs the same audit.
 
-With `-Dexport-mlx-abi=true`, the library also exports a partial `mlx_*` C ABI. The flag defaults to `false`, so a plugin loaded into a `libmlxc` host has no duplicate symbols. `src/mlx_compat/exports.zig` owns the `mlx_*` set. `c_abi.zig` adds two local extensions, `mlx_slice_update_inplace` and `mlx_empty`. `scripts/check-mlx-abi.sh` checks the set. After you change native functions, run `python3 scripts/abi/generate.py --write` and review the generated exports against the pinned header manifest.
+With `-Dexport-mlx-abi=true`, the library also exports a partial `mlx_*` C ABI. The flag defaults to `false`, so a plugin loaded into a `libmlxc` host has no duplicate symbols. `src/mlx_compat/exports.zig` owns the `mlx_*` set. `c_abi.zig` adds local extensions, such as `mlx_slice_update_inplace` and `mlx_empty`. `scripts/check-mlx-abi.sh` checks the set. After you change native functions, run `python3 scripts/abi/generate.py --write` and review the generated exports against the pinned header manifest.
 
 `QS_DTYPE_BFLOAT16` is `11` in `include/quicksilver_ext.h`, but `mlx_dtype` gives `bfloat16` the value `12`. The compatibility layer maps between them.
 
@@ -163,7 +163,7 @@ Quicksilver checks numerical accuracy and repeatability before speed tuning.
 
 ### Precision Rules
 
-- Norm, reduction, RoPE and dense SDPA kernels compile with `MathMode.precise`. GEMM, quantized GEMM and NAX kernels compile with `MathMode.fast` under the default `fast_lossless` order. Under `MathOrder.mlx` they compile with a safe mode (`precise`, or `mlx_safe` for MXFP). The `get*Pso` functions in `src/ops.zig` and the `src/mlx_*.zig` files set each mode.
+- Norm, reduction, RoPE and dense scaled dot-product attention (SDPA) kernels compile with `MathMode.precise`. GEMM, quantized GEMM and NAX kernels compile with `MathMode.fast` under the default `fast_lossless` order. Under `MathOrder.mlx` they compile with a safe mode: `precise`, or `mlx_safe` for the microscaling floating-point (MXFP) formats. The `get*Pso` functions in `src/ops.zig` and the `src/mlx_*.zig` files set each mode.
 - Some operations promote `bfloat16` inputs to `float32` inside the kernel. They include `rmsNorm`, `softmaxAxis` (its default precise path), `sdpa` and `sigmoid`. They also include `q4G64Gemm`, `q2G64Gemm`, `bf16GemmNn` and `bf16GemmNt`. These kernels cast back to `bfloat16` on output.
 - `src/metal/qs_prelude.h` defines `bfloat16_t` overloads of common math functions for custom Metal kernels. Each overload computes in `float` and casts back.
 
@@ -192,14 +192,14 @@ Most directories under `packages/` are one package. A package that has a `quickp
 
 Serving recipes live under `recipes/<backend>/*.yaml`. The [Quickdevice README](../packages/quickdevice/README.md#decisions) gives their identity and inheritance rules. `qpk` does not apply recipes. [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#plan-before-changing-files) says when it reads them.
 
-[QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md) owns the manifest and lock design. [QUICKPACK-ADAPTERS.md](QUICKPACK-ADAPTERS.md) explains adapters for repositories that have no `quickpack.yaml`. `qpk notices --write` writes `THIRD_PARTY_NOTICES.md` from the root `licenses:` policy (`packages/quickpack/src/license.zig`). `packages/quickpack/src/patcher.zig` applies `.patch` files and file replacements before a build, and `quickpack.lock` records their SHA-256 digests.
+[QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md) owns the manifest and lock design. [QUICKPACK-ADAPTERS.md](QUICKPACK-ADAPTERS.md) explains adapters for repositories that have no `quickpack.yaml`. `qpk notices --write` writes `THIRD_PARTY_NOTICES.md` (`generateNotices` in `packages/quickpack/src/license.zig`). [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#fetch-scan-and-build) owns which packages it lists and which commands apply the license policy (the root `licenses:` block). `packages/quickpack/src/patcher.zig` applies `.patch` files and file replacements before a build, and `quickpack.lock` records their SHA-256 digests.
 
 <details>
 <summary>Package tags, publishing and the qsrv lock check</summary>
 
 A package in a repository subdirectory resolves by its path and a SemVer Git tag. `qpk publish --check` validates each publishable package at `HEAD`. `qpk publish --apply` also tags each one locally as `<pkg>@X.Y.Z`. `scripts/tag-qpk-packages.sh` runs either mode. The tag parser also accepts `<pkg>/vX.Y.Z` (`packages/quickpack/src/semver.zig`).
 
-In a qpk project, `qsrv` checks the machine's section of the v4 `quickpack.lock` and its fingerprint when it resolves the backend (`resolveProjectBackend` in `packages/quickserve/src/recipes.zig`).
+In a qpk project, `qsrv` checks the machine's [section](QUICKPACK-DESIGN.md#terms) of the v4 `quickpack.lock` and its fingerprint when it resolves the backend (`resolveProjectBackend` in `packages/quickserve/src/recipes.zig`).
 
 </details>
 
@@ -256,6 +256,7 @@ zig build cabi-audit                             # Audit the exported C symbols 
 zig build backends -Doptimize=ReleaseFast        # Build every backend plugin
 zig build quickmetal -Doptimize=ReleaseFast      # Build libquickmetal.dylib only
 zig build metal-plugin-gpu-test                  # Live GPU test through a loaded libquickmetal.dylib
+zig build objc-pool-gpu-test                     # Check that the objc_pool hot calls autorelease nothing (gpu-test runs it)
 zig build precompile-metallibs                   # Run the Metal AOT precompiler alone
 zig build zigcheck                               # Source owner rules
 zig build qpk -Doptimize=ReleaseFast             # Build the Quickpack CLI
@@ -273,16 +274,17 @@ zig build quickdevice-lib -Doptimize=ReleaseFast # Build libquickdevice and zig-
 | --- | --- |
 | ABI | Application binary interface: the symbols, layouts and call rules that compiled code relies on. |
 | AOT | Ahead of time: compiled at build time instead of at run time. |
-| GQA | Grouped-query attention. |
 | HAL | Hardware abstraction layer: the `VTable` that hides each GPU API. |
 | HSA, HSACO | AMD's Heterogeneous System Architecture queue interface, and its GPU code object format. |
 | Image | One loaded binary, such as a host program or a plugin library. |
 | KV cache | The cached attention keys and values of earlier tokens. |
 | MoE | Mixture of experts. |
 | MSL | Metal Shading Language. |
+| MXFP | Microscaling floating point: block formats in which each group of values shares one scale. |
 | NAX | The Neural Accelerator matrix units of Apple M5 GPUs, used through Metal 4. |
 | NVRTC | NVIDIA's runtime compiler for CUDA C. |
 | RoPE | Rotary position embedding. |
+| SDPA | Scaled dot-product attention. |
 | ULP | Unit in the last place. 0 ULP means identical bits. |
 
 ## Related pages

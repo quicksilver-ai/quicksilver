@@ -7,10 +7,19 @@
 //!   retry-on-OOM loops terminate and recovery paths are exercised.
 //! - Every `resize` and `remap` fails so container growth routes through `alloc` and gets
 //!   an indexed failure point.
-//! - Success, `error.OutOfMemory`, and any other error are accepted; leaks fail with
-//!   `error.MemoryLeakDetected`, zero allocations through the gate's allocator fail with
-//!   `error.GateNoAllocation`, double frees abort via `std.testing.allocator`, and unbounded
-//!   allocation loops panic at `max_allocations_per_run`.
+//! - On runs with an induced allocation failure (`fail_once.induced`), `error.OutOfMemory`
+//!   and errors mapped from it are accepted, while `std.testing` assertion errors
+//!   (`TestExpected*`, `TestUnexpected*`, `MemoryLeakDetected`, `NondeterministicMemoryUsage`,
+//!   `SwallowedOutOfMemoryError`) fail the test immediately.
+//!   Usage note for EP-1 authors: a body that asserts `try std.testing.expectError(error.X, f(a))`
+//!   fails on induced-OOM runs if `f` returns `error.OutOfMemory` (because `expectError` returns
+//!   `error.TestExpectedError`); propagate `error.OutOfMemory` before asserting the expected error.
+//! - On the clean run (`!fail_once.induced`), `test_fn` must succeed; any error returned on
+//!   the clean run fails the test.
+//! - Leaks fail with `error.MemoryLeakDetected`, zero allocations through the gate's
+//!   allocator on a succeeding clean run fail with `error.GateNoAllocation`, double frees
+//!   abort via `std.testing.allocator`, and unbounded allocation loops panic at
+//!   `max_allocations_per_run`.
 
 const std = @import("std");
 
@@ -136,14 +145,57 @@ pub const RunError = error{
     GateNoAllocation,
 };
 
+fn RunReturnError(comptime test_fn: anytype) type {
+    const fn_info = @typeInfo(@TypeOf(test_fn)).@"fn";
+    const ret_ty = fn_info.return_type.?;
+    return switch (@typeInfo(ret_ty)) {
+        .error_union => |eu| RunError || eu.error_set,
+        else => RunError,
+    };
+}
+
+fn isTestAssertionError(err: anyerror) bool {
+    return switch (err) {
+        error.TestExpectedApproxEqAbs,
+        error.TestExpectedApproxEqRel,
+        error.TestExpectedEndsWith,
+        error.TestExpectedEqual,
+        error.TestExpectedError,
+        error.TestExpectedStartsWith,
+        error.TestUnexpectedError,
+        error.TestUnexpectedResult,
+        error.MemoryLeakDetected,
+        error.NondeterministicMemoryUsage,
+        error.SwallowedOutOfMemoryError,
+        => true,
+        else => std.mem.startsWith(u8, @errorName(err), "Test"),
+    };
+}
+
 /// Drives `test_fn` across every single-failure allocation index `i = 0, 1, ...` on top of
 /// `std.testing.allocator`. Returns the total number of runs (`N + 1` for `N >= 1` allocations
 /// on the reference run).
-pub fn run(comptime test_fn: anytype, extra_args: anytype) RunError!usize {
+///
+/// The clean run (`!fail_once.induced`) must succeed: any error it returns is propagated.
+/// On induced-failure runs (`fail_once.induced`), `error.OutOfMemory` and errors mapped from
+/// it are accepted, while `std.testing` assertion errors are always propagated.
+pub fn run(comptime test_fn: anytype, extra_args: anytype) RunReturnError(test_fn)!usize {
+    const fn_info = @typeInfo(@TypeOf(test_fn)).@"fn";
+    const ret_info = @typeInfo(fn_info.return_type.?);
+    const has_error_union = ret_info == .error_union;
+    const BodyErr = if (has_error_union) ret_info.error_union.error_set else error{};
+
     var i: usize = 0;
     while (true) : (i += 1) {
         var fail_once = FailOnce.init(std.testing.allocator, i);
-        _ = @call(.auto, test_fn, .{fail_once.allocator()} ++ extra_args) catch {};
+        var body_err: ?BodyErr = null;
+        if (comptime has_error_union) {
+            _ = @call(.auto, test_fn, .{fail_once.allocator()} ++ extra_args) catch |err| {
+                body_err = err;
+            };
+        } else {
+            _ = @call(.auto, test_fn, .{fail_once.allocator()} ++ extra_args);
+        }
         if (fail_once.allocated_bytes != fail_once.freed_bytes) {
             std.debug.print(
                 "qsgate: memory leak in run {d}: allocated_bytes={d} freed_bytes={d}\n",
@@ -154,6 +206,11 @@ pub fn run(comptime test_fn: anytype, extra_args: anytype) RunError!usize {
                 std.debug.dumpStackTrace(&st);
             }
             return error.MemoryLeakDetected;
+        }
+        if (body_err) |err| {
+            if (!fail_once.induced or isTestAssertionError(err)) {
+                return err;
+            }
         }
         if (!fail_once.induced) {
             if (i == 0) return error.GateNoAllocation;
@@ -303,4 +360,50 @@ test "qsgate: ArrayList growth routes through alloc and gets indexed failure poi
     }.f, .{});
     // Initial alloc (8) + growth alloc (covering both appends) + final passing run = 3 runs.
     try std.testing.expectEqual(@as(usize, 3), runs);
+}
+
+test "qsgate: failing assertion in clean run fails (#1169)" {
+    try std.testing.expectError(error.TestExpectedEqual, run(struct {
+        fn f(a: std.mem.Allocator) !void {
+            const buf = try a.dupe(u8, "ok");
+            defer a.free(buf);
+            try std.testing.expectEqualStrings("WRONG", buf);
+        }
+    }.f, .{}));
+}
+
+test "qsgate: failing assertion only after induced allocation failure fails (#1169)" {
+    try std.testing.expectError(error.TestUnexpectedResult, run(struct {
+        fn f(a: std.mem.Allocator) !void {
+            const buf = a.alloc(u8, 16) catch {
+                // Assertion triggered only on the induced-OOM recovery path.
+                try std.testing.expect(false);
+                return;
+            };
+            a.free(buf);
+        }
+    }.f, .{}));
+}
+
+test "qsgate: unexpected error in clean run fails (#1169)" {
+    try std.testing.expectError(error.UnexpectedCleanError, run(struct {
+        fn f(a: std.mem.Allocator) error{ OutOfMemory, UnexpectedCleanError }!void {
+            const buf = try a.alloc(u8, 16);
+            defer a.free(buf);
+            return error.UnexpectedCleanError;
+        }
+    }.f, .{}));
+}
+
+test "qsgate: std.testing.expectError failure on induced-OOM path fails (#1169)" {
+    try std.testing.expectError(error.TestExpectedError, run(struct {
+        fn f(a: std.mem.Allocator) !void {
+            const buf = a.alloc(u8, 16) catch {
+                const ok_res: error{Boom}!void = {};
+                try std.testing.expectError(error.Boom, ok_res);
+                return;
+            };
+            a.free(buf);
+        }
+    }.f, .{}));
 }

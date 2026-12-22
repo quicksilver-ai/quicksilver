@@ -22,6 +22,7 @@ const target_context = @import("target_context.zig");
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const activation = @import("activation.zig");
+const publish_gate = @import("publish_gate.zig");
 const publish_odb = @import("publish_odb.zig");
 const tools = @import("tools.zig");
 const cli_args = @import("cli_args.zig");
@@ -85,10 +86,10 @@ const INIT_ENTRYPOINTS_COMMENT =
     \\# Optional per-endpoint module entrypoints (`qpk resolve [--endpoint <metal|cuda|cpu>]`):
     \\# entrypoints:
     \\#   default:
-    \\#     library: zig-out/lib/libmybackend.dylib
+    \\#     library: zig-out/lib/libquickmetal.dylib
     \\#     symbol: qs_backend_plugin_init_v3
     \\#   metal:
-    \\#     library: zig-out/lib/libmybackend.dylib
+    \\#     library: zig-out/lib/libquickmetal.dylib
     \\#     symbol: qs_backend_plugin_init_v3
     \\#     build: zig build -Doptimize=ReleaseFast
     \\
@@ -621,19 +622,6 @@ fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         loaded_ov = try adapter.AdapterOverlay.loadTypedOverlayFile(allocator, op);
     }
 
-    var gen = try fetcher.openGeneration(allocator, io);
-    defer gen.deinit();
-    var root_m_opt: ?manifest.Manifest = try parseOptionalManifest(allocator, &gen);
-    defer if (root_m_opt) |*rm| rm.deinit();
-    const policy_opt: ?*const license.LicensePolicy = if (root_m_opt) |*rm|
-        (if (rm.license_policy) |*lp| lp else null)
-    else
-        null;
-
-    // Mandatory fail-closed license compliance check on adapted package directory!
-    const detected_lic = try fetcher.runLicenseCheck(allocator, io, dir, explicit_name orelse dir, explicit_kind, policy_opt);
-    defer if (detected_lic) |dl| allocator.free(dl);
-
     var adapted = try adapter.detectAndSynthesize(
         allocator,
         io,
@@ -645,17 +633,15 @@ fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer adapted.deinit(allocator);
 
     if (adapted.kind == .native_quickpack) {
-        std.debug.print("qpk adapt: '{s}' already has a native '{s}' (license={s})\n", .{
+        std.debug.print("qpk adapt: '{s}' already has a native '{s}'\n", .{
             dir,
             manifest.MANIFEST_FILE,
-            detected_lic orelse "UNKNOWN",
         });
         return;
     }
 
     std.debug.print("# qpk adapt: detected adapter={s}", .{adapted.kind.asString()});
     if (adapted.language) |l| std.debug.print(", language={s}", .{l});
-    if (detected_lic) |dl| std.debug.print(", license={s}", .{dl});
     std.debug.print("\n", .{});
 
     if (adapted.synthesized_yaml) |yaml_text| {
@@ -681,6 +667,9 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
     var gen = try fetcher.openGeneration(allocator, io);
     defer gen.deinit();
+
+    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.resolve));
+    defer lf.deinit();
 
     const target_env = ctx.cli_env.targetEnv();
 
@@ -721,7 +710,10 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                             defer opened_pkg.deinit(allocator);
                             switch (opened_pkg) {
                                 .ok => |*p| {
-                                    resolved_opt = dep_manifest.loadDepEntrypointForOs(allocator, io, d, p, triple.backend, triple.os) catch |err| {
+                                    const section_key = try triple.formatKeyAlloc(allocator);
+                                    defer allocator.free(section_key);
+                                    const adapter_kind = dep_manifest.adapterKindForEntry(&lf, section_key, d, d.name);
+                                    resolved_opt = dep_manifest.loadDepEntrypointForOs(allocator, io, d, p, triple.backend, triple.os, adapter_kind) catch |err| {
                                         if (err == error.IoFailed) {
                                             std.debug.print("qpk resolve: package '{s}' ({s}) is not readable\n", .{ d.name, p.path });
                                         } else if (err == error.PathEscape) {
@@ -776,8 +768,9 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                                 return error.IoFailed;
                             },
                         };
+                        const dep_adapter_kind = dep_manifest.adapterKindForEntry(&lf, null, null, dep_name);
                         const ep_for_dep: []const u8 = if (active_endpoint_owned) |ae| ae else blk_dep_ep: {
-                            var pkg_m_opt = dep_manifest.loadDepManifest(allocator, io, pkg) catch |err| {
+                            var pkg_m_opt = dep_manifest.effectiveManifest(allocator, io, pkg, dep_adapter_kind) catch |err| {
                                 if (err == error.IoFailed) {
                                     std.debug.print("qpk resolve: package '{s}' ({s}) is not readable\n", .{ dep_name, pkg.path });
                                 } else if (err == error.PathEscape) {
@@ -801,7 +794,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                             active_os_owned = try allocator.dupe(u8, triple.os);
                             break :blk_dep_ep active_endpoint_owned.?;
                         };
-                        const found_ep_opt = dep_manifest.loadDepEntrypointForOs(allocator, io, null, pkg, ep_for_dep, active_os_owned) catch |err| {
+                        const found_ep_opt = dep_manifest.loadDepEntrypointForOs(allocator, io, null, pkg, ep_for_dep, active_os_owned, dep_adapter_kind) catch |err| {
                             if (err == error.IoFailed) {
                                 std.debug.print("qpk resolve: package '{s}' ({s}) is not readable\n", .{ dep_name, pkg.path });
                             } else if (err == error.PathEscape) {
@@ -1257,9 +1250,6 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         true,
     );
     const entries = sel.entries;
-    std.debug.print("License Compliance & Attribution Audit ({d} locked package(s)):\n", .{entries.len});
-    var blocked_count: usize = 0;
-    var missing_count: usize = 0;
     var opened_st = try store.Store.openOptional(allocator, ".", .live);
     defer opened_st.deinit(allocator);
     const st_opt: ?*const store.Store = switch (opened_st) {
@@ -1274,66 +1264,31 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             return error.IoFailed;
         },
     };
-    for (entries) |*e| {
-        const s = st_opt orelse {
-            std.debug.print("  [{s}] {s} ({s}): NOT INSTALLED\n", .{
-                e.kind.sectionPrefix(),
-                e.name,
-                if (e.isTransitive()) "transitive" else "direct",
-            });
-            missing_count += 1;
-            continue;
-        };
-        var opened_pkg = try s.openPackage(e.kind, e.name);
-        defer opened_pkg.deinit(allocator);
-        const pkg = switch (opened_pkg) {
-            .ok => |*d| d,
-            .missing => {
-                std.debug.print("  [{s}] {s} ({s}): NOT INSTALLED\n", .{
-                    e.kind.sectionPrefix(),
-                    e.name,
-                    if (e.isTransitive()) "transitive" else "direct",
-                });
-                missing_count += 1;
-                continue;
-            },
-            .wrong_type => |issue| {
-                std.debug.print("qpk licenses: FAIL {s}: package folder {s} ({s})\n", .{ e.name, issue.reason, issue.path });
-                return error.PathEscape;
-            },
-            .unreadable => |issue| {
-                std.debug.print("qpk licenses: FAIL {s}: package folder {s} ({s})\n", .{ e.name, issue.reason, issue.path });
-                return error.IoFailed;
-            },
-        };
-        try verifyEntryDigest(allocator, "qpk licenses", sel.section_key, e, pkg);
-        const is_code = e.kind == .backend or e.kind == .kernel or e.kind == .lib;
-        var rep = try license.checkPackageLicense(allocator, io, pkg, is_code, policy_opt);
-        defer rep.deinit();
-        const spdx = rep.primary_license orelse "MISSING";
-        const status = if (rep.blocked) "BLOCKED" else "OK";
-        std.debug.print("  [{s}] {s} ({s}): spdx={s}, category={s}, license_file={s}, notice={s} -> {s}\n", .{
-            e.kind.sectionPrefix(),
-            e.name,
-            if (e.isTransitive()) "transitive" else "direct",
-            spdx,
-            rep.primary_category.asString(),
-            if (rep.has_license_file) "yes" else "no",
-            if (rep.has_notice_file) "yes" else "no",
-            status,
-        });
-        if (rep.blocked) {
-            std.debug.print("    reason ({s}): {s}\n", .{
-                rep.block_path orelse pkg.path,
-                rep.block_reason orelse "disallowed by licenses policy",
-            });
-            blocked_count += 1;
-        }
-    }
+
+    var proj_dir = try store.Dir.openPath(allocator, ".");
+    defer proj_dir.close();
+
+    const proj_name = if (m_opt) |*m| m.name else "quicksilver-app";
+    const proj_ver: ?[]const u8 = if (m_opt) |*m| m.version else null;
+
+    var gate = try publish_gate.publishLicenseGate(allocator, io, .{
+        .project_name = proj_name,
+        .project_version = proj_ver,
+        .project_dir = &proj_dir,
+        .store_opt = st_opt,
+        .entries = entries,
+        .section_key = sel.section_key,
+        .policy = policy_opt,
+        .mode = .report,
+    });
+    defer gate.deinit();
+    gate.print(.report);
 
     if (write_notices) {
-        const proj_name = if (m_opt) |*m| m.name else "quicksilver-app";
-        const proj_ver = if (m_opt) |*m| m.version else "0.1.0";
+        if (gate.store_mismatch) {
+            std.debug.print("qpk licenses: installed store does not match quickpack.lock; no notices written — run `qpk install --frozen`\n", .{});
+            std.process.exit(2);
+        }
         const st = st_opt orelse {
             std.debug.print("qpk licenses: package store not installed; no notices written\n", .{});
             std.process.exit(2);
@@ -1344,12 +1299,16 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         std.debug.print("qpk licenses: wrote attribution notices to '{s}'\n", .{notices_path});
     }
 
-    if (blocked_count > 0) {
-        std.debug.print("qpk licenses: FAIL ({d} package(s) blocked by license policy)\n", .{blocked_count});
+    if (gate.store_mismatch) {
+        std.debug.print("qpk licenses: FAIL (installed store does not match quickpack.lock — run `qpk install --frozen`)\n", .{});
         std.process.exit(2);
     }
-    if (missing_count > 0) {
-        std.debug.print("qpk licenses: FAIL ({d} package(s) not installed)\n", .{missing_count});
+    if (gate.blocked_count > 0) {
+        std.debug.print("qpk licenses: FAIL ({d} package(s) blocked by license policy)\n", .{gate.blocked_count});
+        std.process.exit(2);
+    }
+    if (gate.missing_count > 0) {
+        std.debug.print("qpk licenses: FAIL ({d} package(s) not installed)\n", .{gate.missing_count});
         std.process.exit(2);
     }
 }
@@ -1384,7 +1343,7 @@ fn cmdNotices(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const entries = sel.entries;
 
     const proj_name = if (m_opt) |*m| m.name else "quicksilver-app";
-    const proj_ver = if (m_opt) |*m| m.version else "0.1.0";
+    const proj_ver: ?[]const u8 = if (m_opt) |*m| m.version else null;
     var opened_st = try store.Store.open(allocator, ".", .live);
     defer opened_st.deinit(allocator);
     const st = switch (opened_st) {
@@ -1691,6 +1650,7 @@ fn validatePublishPackage(
     explicit_ep: ?[]const u8,
     explicit_dev: ?[]const u8,
     validate_dir: []const u8,
+    worktree_pkg_dir: []const u8,
     is_subdir: bool,
     is_monorepo_root: bool,
 ) !PublishValidation {
@@ -1739,13 +1699,14 @@ fn validatePublishPackage(
         std.debug.print("qpk publish: invalid package.name '{s}'\n", .{m.name});
         return error.InvalidName;
     }
-    if (!m.has_explicit_version) {
+    if (!m.has_explicit_version or m.version == null) {
         std.debug.print("qpk publish: '{s}' must declare explicit package.version\n", .{mpath});
         return error.InvalidVersion;
     }
 
-    const pv = semver.Version.parse(m.version) catch {
-        std.debug.print("qpk publish: invalid SemVer package.version '{s}'\n", .{m.version});
+    const ver_str = m.version.?;
+    const pv = semver.Version.parse(ver_str) catch {
+        std.debug.print("qpk publish: invalid SemVer package.version '{s}'\n", .{ver_str});
         return error.InvalidVersion;
     };
     const target_ver = try pv.formatAlloc(allocator);
@@ -1772,10 +1733,6 @@ fn validatePublishPackage(
 
     try fetcher.runParanoidScan(allocator, validate_dir, m.name);
 
-    const policy_opt: ?*const license.LicensePolicy = if (m.license_policy) |*lp| lp else null;
-    const pkg_lic = try fetcher.runLicenseCheck(allocator, io, validate_dir, m.name, .lib, policy_opt);
-    if (pkg_lic) |pl| allocator.free(pl);
-
     const lock_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ validate_dir, manifest.LOCK_FILE });
     defer allocator.free(lock_path);
     const resolution = @import("resolution.zig");
@@ -1795,9 +1752,12 @@ fn validatePublishPackage(
     const pub_entries = sel.entries;
     try fetcher.validatePublishLockSection(allocator, &m, &lf, pub_entries);
 
-    var opened_pst = try store.Store.openOptional(allocator, validate_dir, .live);
-    defer opened_pst.deinit(allocator);
-    const pst: ?*const store.Store = switch (opened_pst) {
+    var opened_pst: ?store.Opened(store.Store) = if (pub_entries.len > 0)
+        try store.Store.openOptional(allocator, worktree_pkg_dir, .live)
+    else
+        null;
+    defer if (opened_pst) |*op| op.deinit(allocator);
+    const pst: ?*const store.Store = if (opened_pst) |*op| switch (op.*) {
         .ok => |*s| s,
         .missing => null,
         .wrong_type => |issue| {
@@ -1808,47 +1768,28 @@ fn validatePublishPackage(
             std.debug.print("qpk publish: store path {s} ({s})\n", .{ issue.reason, issue.path });
             return error.IoFailed;
         },
-    };
-    if (pst == null and pub_entries.len > 0) {
-        std.debug.print("qpk publish: package store not installed\n", .{});
-        return error.NotInstalled;
-    }
+    } else null;
 
-    for (pub_entries) |*e| {
-        const s = pst orelse {
-            std.debug.print("qpk publish: package store not installed\n", .{});
-            return error.NotInstalled;
-        };
-        var opened_pkg = try s.openPackage(e.kind, e.name);
-        defer opened_pkg.deinit(allocator);
-        const pkg = switch (opened_pkg) {
-            .ok => |*d| d,
-            .missing => {
-                std.debug.print("qpk publish: package '{s}' not installed\n", .{e.name});
-                return error.NotInstalled;
-            },
-            .wrong_type => |issue| {
-                std.debug.print("qpk publish: package folder for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
-                return error.PathEscape;
-            },
-            .unreadable => |issue| {
-                std.debug.print("qpk publish: package folder for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
-                return error.IoFailed;
-            },
-        };
-        try verifyEntryDigest(allocator, "qpk publish", sel.section_key, e, pkg);
-        const is_code = e.kind == .backend or e.kind == .kernel or e.kind == .lib;
-        var rep = try license.checkPackageLicense(allocator, io, pkg, is_code, policy_opt);
-        defer rep.deinit();
-        if (rep.blocked) {
-            std.debug.print("qpk: [LICENSE BLOCKED] '{s}' ({s}): detected '{s}' — {s}\n", .{
-                e.name,
-                rep.block_path orelse pkg.path,
-                rep.block_spdx orelse "UNKNOWN",
-                rep.block_reason orelse "disallowed license",
-            });
-            return error.LicenseCheckFailed;
-        }
+    const policy_opt: ?*const license.LicensePolicy = if (m.license_policy) |*lp| lp else null;
+    const proj_dir_view: store.Dir = .{
+        .allocator = allocator,
+        .fd = pkg_dir_h.fd,
+        .path = @constCast(validate_dir),
+    };
+    var gate = try publish_gate.publishLicenseGate(allocator, io, .{
+        .project_name = m.name,
+        .project_version = m.version,
+        .project_dir = &proj_dir_view,
+        .store_opt = pst,
+        .entries = pub_entries,
+        .section_key = sel.section_key,
+        .policy = policy_opt,
+        .mode = .publish,
+    });
+    defer gate.deinit();
+    gate.print(.publish);
+    if (gate.isBlocked()) {
+        return error.LicenseCheckFailed;
     }
 
     const lic_s = m.license orelse "";
@@ -2035,6 +1976,12 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             try std.fmt.allocPrint(allocator, "{s}/{s}", .{ inspect_root, rel });
         defer allocator.free(pkg_path);
 
+        const wt_pkg_path = if (std.mem.eql(u8, rel, "."))
+            try allocator.dupe(u8, wt.top)
+        else
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ wt.top, rel });
+        defer allocator.free(wt_pkg_path);
+
         const is_sub = !std.mem.eql(u8, rel, ".");
         const is_mroot = !is_sub and is_monorepo;
 
@@ -2045,6 +1992,7 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             explicit_ep,
             explicit_dev,
             pkg_path,
+            wt_pkg_path,
             is_sub,
             is_mroot,
         ) catch |err| {
@@ -2216,7 +2164,11 @@ fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.list));
     defer lf.deinit();
 
-    std.debug.print("Package: {s}@{s}\n", .{ m.name, m.version });
+    if (m.version) |ver| {
+        std.debug.print("Package: {s}@{s}\n", .{ m.name, ver });
+    } else {
+        std.debug.print("Package: {s}\n", .{m.name});
+    }
     if (m.toolchain) |tc| {
         std.debug.print("Toolchain: quicksilver={s} ({s})\n", .{ tc.quicksilver, tc.repo });
     }
@@ -2349,7 +2301,7 @@ fn cmdRuntimeUse(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             try runtime_mod.checkToolchainPin(tc.quicksilver, ver);
         }
     }
-    try runtime_mod.useVersion(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ver);
+    try runtime_mod.useVersion(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ver, &gen);
 }
 
 fn cmdRuntimeRollback(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
@@ -2407,9 +2359,12 @@ fn cmdRuntimeInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         std.debug.print("Runtime compilation requires --allow-builds and a commit-bound approval (--commit <sha> or `qpk runtime approve <version> --commit <sha>`).\n", .{});
         return error.BuildApprovalRequired;
     }
+    // Order rule step 1: preflight version and both link destinations BEFORE building (T9).
+    if (!manifest.isSafeName(ver) or ver[0] == '.' or !manifest.isSafeGitUrl(repo)) return error.InvalidArgs;
+    _ = try runtime_mod.preflightUseDestinations(allocator, ctx.cli_env.homeEnv());
     const installed_dir = try runtime_mod.installVersion(allocator, io, ctx.cli_env.homeEnv(), ctx.cli_env.buildPath(), ver, repo, expected_commit, ctx.cli_env.toolEnv());
     allocator.free(installed_dir);
-    try runtime_mod.useVersion(allocator, io, ctx.cli_env.homeEnv(), ver);
+    try runtime_mod.useVersion(allocator, io, ctx.cli_env.homeEnv(), ver, &gen);
 }
 
 fn trimTrailingSlashes(path: []const u8) []const u8 {
@@ -2544,15 +2499,14 @@ const ScanEntriesMode = enum {
 
 /// Single owner for scanning locked entries in `qpk scan` (both store-root and project-root).
 /// Checks the store's `store.Opened` outcome and every entry's open outcome and tree digest
-/// without letting one unreadable package suppress digest checks of the remaining entries.
+/// without letting one unreadable package suppress digest checks of the remaining entries
+/// (security scan only; no license gate per D1).
 fn scanLockedEntries(
     gpa: std.mem.Allocator,
-    io: std.Io,
     opened_st: *const store.Opened(store.Store),
     entries: []const manifest.LockEntry,
     section_key: ?[]const u8,
     mode: ScanEntriesMode,
-    policy_opt: ?*const license.LicensePolicy,
 ) !usize {
     var high: usize = 0;
     const st = switch (opened_st.*) {
@@ -2615,18 +2569,6 @@ fn scanLockedEntries(
                 std.debug.print("[HIGH] {s} (store-unreadable): package {s}\n", .{ issue.path, issue.reason });
                 high += 1;
             },
-        }
-        if (mode == .store_root) {
-            var lrep = try license.checkPackageLicense(gpa, io, pkg, true, policy_opt);
-            defer lrep.deinit();
-            if (lrep.blocked) {
-                std.debug.print("[HIGH] {s} (license-compliance): {s} — {s}\n", .{
-                    lrep.block_path orelse pkg.path,
-                    lrep.block_spdx orelse "UNKNOWN",
-                    lrep.block_reason orelse "disallowed license",
-                });
-                high += 1;
-            }
         }
     }
     return high;
@@ -2758,9 +2700,10 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         }
     }
 
-    const proj_z = try gpa.dupeSentinel(u8, proj.root, 0);
-    defer gpa.free(proj_z);
-    if (std.c.chdir(proj_z.ptr) != 0) return error.IoFailed;
+    fsopen.changeDirPath(gpa, proj.root) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        else => return error.IoFailed,
+    };
 
     var proj_view_opt: ?activation.ScanView = if (proj.found)
         try fetcher.openScanView(gpa, io)
@@ -2770,10 +2713,6 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
     var root_m_opt: ?manifest.Manifest = if (proj_view_opt) |*pv| try parseOptionalManifest(gpa, pv) else null;
     defer if (root_m_opt) |*rm| rm.deinit();
-    const policy_opt: ?*const license.LicensePolicy = if (root_m_opt) |*rm|
-        (if (rm.license_policy) |*lp| lp else null)
-    else
-        null;
 
     var total_files: usize = 0;
     var total_bytes: u64 = 0;
@@ -2819,12 +2758,10 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                 if (scan_trust.opened_store) |*opened_st| {
                     total_high += try scanLockedEntries(
                         gpa,
-                        io,
                         opened_st,
                         scan_trust.selected_entries,
                         scan_trust.selected_section_key,
                         if (is_store_root) .store_root else .project_root,
-                        policy_opt,
                     );
                 }
             }
@@ -2844,18 +2781,16 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         total_high += rep.high_count;
         total_medium += rep.medium_count;
 
-        // Fail-closed store digest + license compliance check for the target section:
+        // Fail-closed store digest check for the target section (security scan only; no license gate per D1):
         // single owner (`scanLockedEntries`) for both store-root and project-root scans.
         if (is_store_root) {
             if (scan_trust.opened_store) |*opened_st| {
                 total_high += try scanLockedEntries(
                     gpa,
-                    io,
                     opened_st,
                     scan_trust.selected_entries,
                     scan_trust.selected_section_key,
                     .store_root,
-                    policy_opt,
                 );
             }
         } else if (!rt.is_symlink) {
@@ -2863,29 +2798,11 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                 if (scan_trust.opened_store) |*opened_st| {
                     total_high += try scanLockedEntries(
                         gpa,
-                        io,
                         opened_st,
                         scan_trust.selected_entries,
                         scan_trust.selected_section_key,
                         .project_root,
-                        policy_opt,
                     );
-                }
-            }
-            const is_dir = if (fsopen.statNoFollow(gpa, fsopen.CWD, rt.path)) |st|
-                st.kind == .directory
-            else |_|
-                false;
-            if (is_dir) {
-                var lrep = try license.checkPackageLicenseAt(gpa, io, rt.path, true, policy_opt);
-                defer lrep.deinit();
-                if (lrep.blocked) {
-                    std.debug.print("[HIGH] {s} (license-compliance): {s} — {s}\n", .{
-                        lrep.block_path orelse rt.path,
-                        lrep.block_spdx orelse "UNKNOWN",
-                        lrep.block_reason orelse "disallowed license",
-                    });
-                    total_high += 1;
                 }
             }
         }
@@ -3002,8 +2919,7 @@ fn cmdSkillInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
 fn cmdClean(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     _ = parsed;
-    try fetcher.prepareClean(ctx.gpa, ctx.io);
-    try std.Io.Dir.cwd().deleteTree(ctx.io, manifest.STORE_DIR);
+    try activation.Generation.clearProject(ctx.gpa, ctx.io, fetcher.pkg_journal_cfg);
     std.debug.print("qpk: removed '{s}/'\n", .{manifest.STORE_DIR});
 }
 

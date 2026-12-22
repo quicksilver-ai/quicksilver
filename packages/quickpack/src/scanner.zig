@@ -47,17 +47,8 @@ pub const NativeTrust = struct {
     project_root: ?[]const u8 = null,
 };
 
-const c_sys = struct {
-    extern "c" fn realpath(path: [*:0]const u8, resolved_path: ?[*]u8) ?[*:0]u8;
-    extern "c" fn free(ptr: ?*anyopaque) void;
-};
-
 fn realpathAlloc(allocator: Allocator, path: []const u8) ?[]u8 {
-    const path_z = allocator.dupeSentinel(u8, path, 0) catch return null;
-    defer allocator.free(path_z);
-    const resolved_ptr = c_sys.realpath(path_z.ptr, null) orelse return null;
-    defer c_sys.free(@ptrCast(resolved_ptr));
-    return allocator.dupe(u8, std.mem.span(resolved_ptr)) catch null;
+    return fsopen.canonicalPathBestEffort(allocator, path) catch null;
 }
 
 pub const ScanError = error{

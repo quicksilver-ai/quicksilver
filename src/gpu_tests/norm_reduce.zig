@@ -795,7 +795,7 @@ test "gpu: op_contract rmsNorm refuses strided views on contiguous-only routes" 
     for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |ord| {
         qs.types.setMathOrder(ord);
         const route: qs.ops.RmsNormRoute = if (ord == .mlx) .metal_mlx else .metal_fast;
-        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = @as(u64, 0x5d9a_4730) ^ @as(u64, @intFromEnum(ord)) });
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = @as(u64, 0x5d9a_4730) ^ @as(u64, @backingInt(ord)) });
         defer case.deinit();
 
         const d = try case.dims(.{ .M = 2, .H = 8, .H2 = 16 });
@@ -1524,8 +1524,9 @@ test "gpu: #318 rmsNorm contract, float16, large H, empty input & weight=None" {
         try std.testing.expect(m.mlx_fast_rms_norm(&out_bad, x_i32.mlx_arr.?, empty_opt, 1e-6, s) != 0);
 
         // 0-D scalar x must also be refused.
-        const scalar_x = m.mlx_array_new_float(1.0);
+        var scalar_x = m.mlx_array_new();
         defer _ = m.mlx_array_free(scalar_x);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&scalar_x, null, 0, .float32, s));
         try std.testing.expect(m.mlx_fast_rms_norm(&out_bad, scalar_x, empty_opt, 1e-6, s) != 0);
         try case.finish();
     }

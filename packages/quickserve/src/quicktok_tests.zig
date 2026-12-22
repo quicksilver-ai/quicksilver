@@ -413,6 +413,8 @@ test "quickserve+quicktok: D5/D6 /v1/completions injection guard, D10 /v1/chat/c
         defer r.deinit(gpa);
         try std.testing.expectEqual(@as(u16, 200), r.status);
         try std.testing.expect(std.mem.indexOf(u8, r.body, "\"content\":\"Hi!\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"reasoning_content\"") == null);
+        try std.testing.expectEqual(@as(?qs.tokenizer.ThinkTokenPair, null), tok.thinkTokens());
         try std.testing.expect(std.mem.indexOf(u8, r.body, "\"token\":\"H\"") != null);
 
         cap_state.mu.lockUncancelable(io);
@@ -571,5 +573,971 @@ test "quickserve+quicktok: P6 stateful DecodeStream strips Metaspace leading spa
         try std.testing.expect(std.mem.indexOf(u8, r.body, "\"text\":\"!\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, r.body, "\"text\":\"😀\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, r.body, "data: [DONE]\n\n") != null);
+    }
+}
+
+/// Qwen4-style ByteLevel BPE tokenizer with `<think>` (id=3) and `</think>` (id=4)
+/// flagged `special: true` (matching Qwen4's `tokenizer.json`, where `DecodeStream(true)`
+/// skips `</think>` as a special token).
+const THINK_TOKENIZER_JSON =
+    \\{
+    \\  "version": "1.0",
+    \\  "truncation": null,
+    \\  "padding": null,
+    \\  "added_tokens": [
+    \\    { "id": 0, "content": "<unk>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+    \\    { "id": 1, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+    \\    { "id": 2, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+    \\    { "id": 3, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+    \\    { "id": 4, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true }
+    \\  ],
+    \\  "normalizer": null,
+    \\  "pre_tokenizer": {
+    \\    "type": "ByteLevel",
+    \\    "add_prefix_space": false,
+    \\    "trim_offsets": true,
+    \\    "use_regex": true
+    \\  },
+    \\  "post_processor": null,
+    \\  "decoder": {
+    \\    "type": "ByteLevel",
+    \\    "add_prefix_space": true,
+    \\    "trim_offsets": true,
+    \\    "use_regex": true
+    \\  },
+    \\  "model": {
+    \\    "type": "BPE",
+    \\    "dropout": null,
+    \\    "unk_token": "<unk>",
+    \\    "continuing_subword_prefix": null,
+    \\    "end_of_word_suffix": null,
+    \\    "fuse_unk": false,
+    \\    "byte_fallback": false,
+    \\    "vocab": {
+    \\      "<unk>": 0, "<|im_start|>": 1, "<|im_end|>": 2, "<think>": 3, "</think>": 4,
+    \\      "plan": 5, "Ġfirst": 6, "Paris": 7, "Ġis": 8, "Ġnice": 9,
+    \\      "Ċ": 10, "ĊĊ": 11, "Ġ": 12, "STOP": 13, "more": 14,
+    \\      "second": 15, "Ġthought": 16, "tail": 17,
+    \\      "<": 18, "/": 19, "think": 20, ">": 21,
+    \\      "u": 22, "s": 23, "e": 24, "r": 25, "a": 26, "i": 27, "t": 28, "n": 29,
+    \\      "H": 30, "o": 31, "w": 32, "p": 33, "l": 34, "f": 35, "P": 36, "c": 37,
+    \\      "d": 38, "m": 39, "y": 40, "S": 41, "T": 42, "O": 43, "R": 44, "E": 45,
+    \\      "?": 46, "!": 47, ".": 48, ":": 49, ",": 50, "-": 51, "_": 52, "1": 53, "2": 54
+    \\    },
+    \\    "merges": []
+    \\  }
+    \\}
+;
+
+const QWEN4_THINK_TEMPLATE =
+    "{%- for message in messages -%}" ++
+    "{%- if message.role == 'assistant' -%}" ++
+    "<|im_start|>assistant\n" ++
+    "{%- if 'reasoning_content' in message and message.reasoning_content -%}" ++
+    "<think>\n{{ message.reasoning_content }}\n</think>\n\n" ++
+    "{%- endif -%}" ++
+    "{{ message.content }}<|im_end|>\n" ++
+    "{%- else -%}" ++
+    "<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n" ++
+    "{%- endif -%}" ++
+    "{%- endfor -%}" ++
+    "{%- if add_generation_prompt -%}" ++
+    "<|im_start|>assistant\n" ++
+    "{%- if enable_thinking is defined and enable_thinking is false -%}" ++
+    "<think>\n</think>\n\n" ++
+    "{%- else -%}" ++
+    "<think>\n" ++
+    "{%- endif -%}" ++
+    "{%- endif -%}";
+
+const PLAIN_CHAT_TEMPLATE =
+    "{%- for message in messages -%}" ++
+    "<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n" ++
+    "{%- endfor -%}" ++
+    "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
+
+/// Template that renders `message.reasoning_content` for EVERY role (not only `assistant`),
+/// so live HTTP tests verify that `normalize.zig` itself strips non-assistant
+/// `reasoning_content` / `reasoning` rather than relying on a template role check.
+const ANY_ROLE_REASONING_TEMPLATE =
+    "{%- for message in messages -%}" ++
+    "<|im_start|>{{ message.role }}\n" ++
+    "{%- if 'reasoning_content' in message and message.reasoning_content -%}" ++
+    "<think>{{ message.reasoning_content }}</think>" ++
+    "{%- endif -%}" ++
+    "{{ message.content }}<|im_end|>\n" ++
+    "{%- endfor -%}" ++
+    "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
+
+const ThinkEngineState = struct {
+    gpa: Allocator,
+    io: std.Io,
+    emit_batches: []const []const u32,
+    finish_reason: qe.Reason = .stop,
+    mu: std.Io.Mutex = .init,
+    last_prompt: ?[]u32 = null,
+    cancelled: std.atomic.Value(bool) = .init(false),
+
+    fn deinit(self: *ThinkEngineState) void {
+        if (self.last_prompt) |p| self.gpa.free(p);
+    }
+};
+
+var g_think_state: ?*ThinkEngineState = null;
+
+fn thinkOpen(_: *const qe.Open, info: *qe.Info, out: *qe.Verdict) callconv(.c) ?*anyopaque {
+    const st = g_think_state orelse {
+        out.* = qe.Verdict.refuse(.failed, "missing state");
+        return null;
+    };
+    info.* = .{
+        .name = qe.Str.of("qwen4-test"),
+        .version = qe.Str.of("0.1"),
+        .caps = .{ .logprobs = true },
+        .threading = .own_thread,
+        .context_window = 512,
+        .max_concurrent = 4,
+        .embedding_dims = 0,
+        .eos = .{},
+        .startup = qe.Str.of(""),
+        .vocab_size = 64,
+    };
+    out.* = qe.Verdict.ok;
+    return @ptrCast(st);
+}
+
+fn thinkCancel(e: *anyopaque, _: u64) callconv(.c) void {
+    const st: *ThinkEngineState = @ptrCast(@alignCast(e));
+    st.cancelled.store(true, .release);
+}
+
+fn thinkSubmit(e: *anyopaque, id: u64, req: *const qe.Request, sink: qe.Sink) callconv(.c) qe.Verdict {
+    const st: *ThinkEngineState = @ptrCast(@alignCast(e));
+    const prompt = qe.items(u32, req.prompt);
+
+    st.mu.lockUncancelable(st.io);
+    if (st.last_prompt) |prev| st.gpa.free(prev);
+    st.last_prompt = st.gpa.dupe(u32, prompt) catch null;
+    st.mu.unlock(st.io);
+
+    const prompt_len: u32 = @intCast(prompt.len);
+    const want_lp = req.logprobs > 0;
+    const pref: qe.Event = .{ .kind = .prefilled, .prompt_tokens = prompt_len };
+    if (sink.event(sink.ctx, id, &pref) == .go) {
+        var lp_buf: [32]qe.Logprob = undefined;
+        for (st.emit_batches) |batch| {
+            std.debug.assert(batch.len <= lp_buf.len);
+            if (want_lp) {
+                for (batch, 0..) |tid, idx| {
+                    lp_buf[idx] = .{ .token = tid, .logprob = -0.25, .top = .{} };
+                }
+            }
+            const ev: qe.Event = .{
+                .kind = .tokens,
+                .tokens = qe.span(u32, batch),
+                .logprobs = if (want_lp) qe.span(qe.Logprob, lp_buf[0..batch.len]) else .{},
+            };
+            if (sink.event(sink.ctx, id, &ev) == .stop) break;
+        }
+    }
+    const fin: qe.Event = .{ .kind = .finished, .reason = st.finish_reason, .prompt_tokens = prompt_len };
+    _ = sink.event(sink.ctx, id, &fin);
+    return qe.Verdict.ok;
+}
+
+const think_engine_table: qe.Engine = .{
+    .probe = capProbe,
+    .load_bytes = capLoadBytes,
+    .open = thinkOpen,
+    .close = capClose,
+    .submit = thinkSubmit,
+    .cancel = thinkCancel,
+    .step = null,
+    .status = capStatus,
+    .memory = capMemory,
+    .report_json = null,
+    .trim = null,
+    .media_rows = null,
+    .embed = null,
+    .decide = null,
+    .tokenize = null,
+    .token_bytes = null,
+    .chat_template = null,
+    .render = null,
+    .admission = null,
+    .context_for = null,
+};
+
+const CollectedSseChat = struct {
+    reasoning: []u8,
+    content: []u8,
+    finish_reason: []u8,
+    completion_tokens: ?u32,
+    logprob_count: usize,
+    saw_done: bool,
+
+    fn deinit(self: *CollectedSseChat, gpa: Allocator) void {
+        gpa.free(self.reasoning);
+        gpa.free(self.content);
+        gpa.free(self.finish_reason);
+    }
+};
+
+fn collectChatSse(gpa: Allocator, sse_body: []const u8) !CollectedSseChat {
+    var reasoning: std.ArrayList(u8) = .empty;
+    errdefer reasoning.deinit(gpa);
+    var content: std.ArrayList(u8) = .empty;
+    errdefer content.deinit(gpa);
+    var finish_reason: std.ArrayList(u8) = .empty;
+    errdefer finish_reason.deinit(gpa);
+    var completion_tokens: ?u32 = null;
+    var logprob_count: usize = 0;
+    var saw_done = false;
+
+    var lines = std.mem.splitScalar(u8, sse_body, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (!std.mem.startsWith(u8, line, "data: ")) continue;
+        const payload = line["data: ".len..];
+        if (std.mem.eql(u8, payload, "[DONE]")) {
+            saw_done = true;
+            continue;
+        }
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, payload, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        if (obj.get("usage")) |uv| {
+            if (uv == .object) {
+                if (uv.object.get("completion_tokens")) |ct| {
+                    completion_tokens = @intCast(ct.integer);
+                }
+            }
+        }
+        const choices = obj.get("choices").?.array.items;
+        if (choices.len == 0) continue;
+        const c0 = choices[0].object;
+        if (c0.get("logprobs")) |lpv| {
+            if (lpv == .object) {
+                if (lpv.object.get("content")) |lpc| {
+                    logprob_count += lpc.array.items.len;
+                }
+            }
+        }
+        if (c0.get("finish_reason")) |fr| {
+            if (fr == .string) {
+                finish_reason.clearRetainingCapacity();
+                try finish_reason.appendSlice(gpa, fr.string);
+            }
+        }
+        const delta = c0.get("delta").?.object;
+        if (delta.get("reasoning_content")) |rc| {
+            if (rc == .string) try reasoning.appendSlice(gpa, rc.string);
+        }
+        if (delta.get("content")) |ct| {
+            if (ct == .string) try content.appendSlice(gpa, ct.string);
+        }
+    }
+
+    return .{
+        .reasoning = try reasoning.toOwnedSlice(gpa),
+        .content = try content.toOwnedSlice(gpa),
+        .finish_reason = try finish_reason.toOwnedSlice(gpa),
+        .completion_tokens = completion_tokens,
+        .logprob_count = logprob_count,
+        .saw_done = saw_done,
+    };
+}
+
+test "quickserve+quicktok: #1163 reasoning_content split on special </think> token (non-stream + stream parity)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var qt_tok = try qt.Tokenizer.openJsonBytes(io, gpa, THINK_TOKENIZER_JSON);
+    defer qt_tok.deinit();
+    var qt_tpl = try qt.Template.open(gpa, QWEN4_THINK_TEMPLATE, null);
+    defer qt_tpl.deinit();
+
+    // Emitted tokens: "\n", "plan", " first", "\n", "</think>" (special=true, id=4), "\n\n", "Paris", " is", " nice"
+    const b0 = [_]u32{10};
+    const b1 = [_]u32{5};
+    const b2 = [_]u32{6};
+    const b3 = [_]u32{10};
+    const b4 = [_]u32{4}; // </think>
+    const b5 = [_]u32{11}; // "\n\n"
+    const b6 = [_]u32{7};
+    const b7 = [_]u32{8};
+    const b8 = [_]u32{9};
+    const batches = [_][]const u32{ &b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, &b8 };
+
+    var st: ThinkEngineState = .{ .gpa = gpa, .io = io, .emit_batches = &batches };
+    defer st.deinit();
+    g_think_state = &st;
+    defer g_think_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &think_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "qwen4-test",
+    }, 1700000000, null);
+    defer host.close();
+
+    var tok = qs.Tokenizer.initQuicktok(&qt_tok);
+    defer tok.deinit();
+    const chat_tpl = qs.ChatTemplate.initQuicktok(&qt_tpl, null);
+
+    var quiet_sink = qs.diag.LogSink.discard();
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .chat_template = .{ .available = &chat_tpl },
+        .diag_sink = &quiet_sink,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    // Non-streaming: reasoning_content == "plan first", content == "Paris is nice", usage == 9, logprobs == 9.
+    {
+        const req =
+            \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi"}],"logprobs":true}
+        ;
+        var r = try postJson(gpa, io, port, "/v1/chat/completions", req);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, r.body, .{});
+        defer parsed.deinit();
+        const choice = parsed.value.object.get("choices").?.array.items[0].object;
+        const msg = choice.get("message").?.object;
+        const rc = msg.get("reasoning_content") orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("plan first", rc.string);
+        try std.testing.expectEqualStrings("Paris is nice", msg.get("content").?.string);
+        try std.testing.expectEqual(@as(i64, 9), parsed.value.object.get("usage").?.object.get("completion_tokens").?.integer);
+        try std.testing.expectEqual(@as(usize, 9), choice.get("logprobs").?.object.get("content").?.array.items.len);
+    }
+
+    // Streaming: exact parity with non-streaming.
+    {
+        const req =
+            \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi"}],"stream":true,"stream_options":{"include_usage":true},"logprobs":true}
+        ;
+        var r = try postJson(gpa, io, port, "/v1/chat/completions", req);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        var sse = try collectChatSse(gpa, r.body);
+        defer sse.deinit(gpa);
+        try std.testing.expect(sse.saw_done);
+        try std.testing.expectEqualStrings("plan first", sse.reasoning);
+        try std.testing.expectEqualStrings("Paris is nice", sse.content);
+        try std.testing.expectEqualStrings("stop", sse.finish_reason);
+        try std.testing.expectEqual(@as(?u32, 9), sse.completion_tokens);
+        try std.testing.expectEqual(@as(usize, 9), sse.logprob_count);
+    }
+
+    // 2. `</think>` in the middle of a single multi-token `qe.Event` accept (MTP/speculative batch).
+    {
+        const single_batch = [_]u32{ 5, 6, 4, 11, 7, 8, 9 }; // plan, " first", </think>, \n\n, Paris, " is", " nice"
+        const one = [_][]const u32{&single_batch};
+        st.emit_batches = &one;
+
+        var r_ns = try postJson(gpa, io, port, "/v1/chat/completions",
+            \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi"}]}
+        );
+        defer r_ns.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_ns.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, r_ns.body, .{});
+        defer parsed.deinit();
+        const msg = parsed.value.object.get("choices").?.array.items[0].object.get("message").?.object;
+        try std.testing.expectEqualStrings("plan first", msg.get("reasoning_content").?.string);
+        try std.testing.expectEqualStrings("Paris is nice", msg.get("content").?.string);
+
+        var r_st = try postJson(gpa, io, port, "/v1/chat/completions",
+            \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi"}],"stream":true}
+        );
+        defer r_st.deinit(gpa);
+        var sse = try collectChatSse(gpa, r_st.body);
+        defer sse.deinit(gpa);
+        try std.testing.expectEqualStrings("plan first", sse.reasoning);
+        try std.testing.expectEqualStrings("Paris is nice", sse.content);
+    }
+
+    // 3. Thinking off (`enable_thinking: false` -> template emits `<think>\n</think>\n\n`):
+    //    no `reasoning_content`, all text in `content`, leading space preserved.
+    {
+        const off_batch = [_]u32{ 12, 7, 8, 9 }; // " ", "Paris", " is", " nice"
+        const one = [_][]const u32{&off_batch};
+        st.emit_batches = &one;
+
+        const req_ns =
+            \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"enable_thinking":false}}
+        ;
+        var r_ns = try postJson(gpa, io, port, "/v1/chat/completions", req_ns);
+        defer r_ns.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_ns.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, r_ns.body, .{});
+        defer parsed.deinit();
+        const msg = parsed.value.object.get("choices").?.array.items[0].object.get("message").?.object;
+        try std.testing.expect(msg.get("reasoning_content") == null);
+        try std.testing.expectEqualStrings(" Paris is nice", msg.get("content").?.string);
+
+        const req_st =
+            \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi"}],"stream":true,"chat_template_kwargs":{"enable_thinking":false}}
+        ;
+        var r_st = try postJson(gpa, io, port, "/v1/chat/completions", req_st);
+        defer r_st.deinit(gpa);
+        var sse = try collectChatSse(gpa, r_st.body);
+        defer sse.deinit(gpa);
+        try std.testing.expectEqualStrings("", sse.reasoning);
+        try std.testing.expectEqualStrings(" Paris is nice", sse.content);
+    }
+
+    // 4. `finish_reason: "length"` before `</think>`: all text in `reasoning_content`, `content == ""`.
+    {
+        const trunc_batch = [_]u32{ 10, 5, 6, 10 }; // "\n", "plan", " first", "\n"
+        const one = [_][]const u32{&trunc_batch};
+        st.emit_batches = &one;
+        st.finish_reason = .length;
+        defer st.finish_reason = .stop;
+
+        var r_ns = try postJson(gpa, io, port, "/v1/chat/completions",
+            \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi"}]}
+        );
+        defer r_ns.deinit(gpa);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, r_ns.body, .{});
+        defer parsed.deinit();
+        const c0 = parsed.value.object.get("choices").?.array.items[0].object;
+        try std.testing.expectEqualStrings("length", c0.get("finish_reason").?.string);
+        const msg = c0.get("message").?.object;
+        try std.testing.expectEqualStrings("plan first", msg.get("reasoning_content").?.string);
+        try std.testing.expectEqualStrings("", msg.get("content").?.string);
+
+        var r_st = try postJson(gpa, io, port, "/v1/chat/completions",
+            \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi"}],"stream":true}
+        );
+        defer r_st.deinit(gpa);
+        var sse = try collectChatSse(gpa, r_st.body);
+        defer sse.deinit(gpa);
+        try std.testing.expectEqualStrings("length", sse.finish_reason);
+        try std.testing.expectEqualStrings("plan first", sse.reasoning);
+        try std.testing.expectEqualStrings("", sse.content);
+    }
+
+    // 5. `/v1/completions` stays untouched even when tokenizer has `<think>`/`</think>`.
+    {
+        const raw_batch = [_]u32{ 5, 4, 7 }; // "plan", </think> (special skipped), "Paris"
+        const one = [_][]const u32{&raw_batch};
+        st.emit_batches = &one;
+
+        var r = try postJson(gpa, io, port, "/v1/completions",
+            \\{"model":"qwen4-test","prompt":"Hi"}
+        );
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"text\":\"planParis\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "reasoning_content") == null);
+    }
+
+    // 6. Stop sequence inside reasoning is ignored; stop sequence in content triggers `"stop"`
+    //    and cancels/drains the engine while preserving reasoning_content.
+    {
+        const stop_batch = [_]u32{ 5, 13, 6, 4, 11, 7, 13, 14 }; // plan, STOP, " first", </think>, \n\n, Paris, STOP, more
+        const one = [_][]const u32{&stop_batch};
+        st.emit_batches = &one;
+        st.cancelled.store(false, .release);
+
+        var r_ns = try postJson(gpa, io, port, "/v1/chat/completions",
+            \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi"}],"stop":["STOP"]}
+        );
+        defer r_ns.deinit(gpa);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, r_ns.body, .{});
+        defer parsed.deinit();
+        const c0 = parsed.value.object.get("choices").?.array.items[0].object;
+        try std.testing.expectEqualStrings("stop", c0.get("finish_reason").?.string);
+        try std.testing.expectEqualStrings("planSTOP first", c0.get("message").?.object.get("reasoning_content").?.string);
+        try std.testing.expectEqualStrings("Paris", c0.get("message").?.object.get("content").?.string);
+        try std.testing.expect(st.cancelled.load(.acquire));
+
+        st.cancelled.store(false, .release);
+        var r_st = try postJson(gpa, io, port, "/v1/chat/completions",
+            \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi"}],"stop":["STOP"],"stream":true}
+        );
+        defer r_st.deinit(gpa);
+        var sse = try collectChatSse(gpa, r_st.body);
+        defer sse.deinit(gpa);
+        try std.testing.expectEqualStrings("stop", sse.finish_reason);
+        try std.testing.expectEqualStrings("planSTOP first", sse.reasoning);
+        try std.testing.expectEqualStrings("Paris", sse.content);
+        try std.testing.expect(st.cancelled.load(.acquire));
+    }
+
+    // 7. Second thinking block in one answer stays in content (one-way AtomicThinkRouter parity);
+    //    ordinary BPE subwords spelling `</think>` inside reasoning stay in reasoning.
+    {
+        // a) Two thinking blocks: plan </think> \n\n Paris <think> second </think> tail
+        const two_blocks = [_]u32{ 5, 4, 11, 7, 3, 15, 4, 17 };
+        const one = [_][]const u32{&two_blocks};
+        st.emit_batches = &one;
+
+        var r_ns = try postJson(gpa, io, port, "/v1/chat/completions",
+            \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi"}]}
+        );
+        defer r_ns.deinit(gpa);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, r_ns.body, .{});
+        defer parsed.deinit();
+        const msg = parsed.value.object.get("choices").?.array.items[0].object.get("message").?.object;
+        try std.testing.expectEqualStrings("plan", msg.get("reasoning_content").?.string);
+        try std.testing.expectEqualStrings("Parissecondtail", msg.get("content").?.string);
+
+        var r_st = try postJson(gpa, io, port, "/v1/chat/completions",
+            \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi"}],"stream":true}
+        );
+        defer r_st.deinit(gpa);
+        var sse = try collectChatSse(gpa, r_st.body);
+        defer sse.deinit(gpa);
+        try std.testing.expectEqualStrings("plan", sse.reasoning);
+        try std.testing.expectEqualStrings("Parissecondtail", sse.content);
+
+        // b) Literal BPE "<" "/" "think" ">" (18, 19, 20, 21) inside reasoning is NOT special id 4.
+        const bpe_tag = [_]u32{ 5, 18, 19, 20, 21, 6, 4, 11, 7 };
+        const one_bpe = [_][]const u32{&bpe_tag};
+        st.emit_batches = &one_bpe;
+
+        var r_bpe = try postJson(gpa, io, port, "/v1/chat/completions",
+            \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi"}]}
+        );
+        defer r_bpe.deinit(gpa);
+        const pb = try std.json.parseFromSlice(std.json.Value, gpa, r_bpe.body, .{});
+        defer pb.deinit();
+        const mb = pb.value.object.get("choices").?.array.items[0].object.get("message").?.object;
+        try std.testing.expectEqualStrings("plan</think> first", mb.get("reasoning_content").?.string);
+        try std.testing.expectEqualStrings("Paris", mb.get("content").?.string);
+    }
+
+    // 8. Multi-turn assistant message with `reasoning_content` renders identically to mlx-serve,
+    //    and turn-2 start state comes strictly from turn-2 prompt_ids.
+    {
+        const ans_batch = [_]u32{ 5, 4, 11, 7 };
+        const one = [_][]const u32{&ans_batch};
+        st.emit_batches = &one;
+
+        // Turn 2 with thinking ON + prior assistant reasoning_content:
+        // rendered prompt must contain turn 1's `<think>\nplan\n</think>\n\nParis` and end with `<think>\n`.
+        const mt_on =
+            \\{
+            \\  "model": "qwen4-test",
+            \\  "messages": [
+            \\    {"role": "user", "content": "Hi"},
+            \\    {"role": "assistant", "content": "Paris", "reasoning_content": "plan"},
+            \\    {"role": "user", "content": "more"}
+            \\  ]
+            \\}
+        ;
+        var r_on = try postJson(gpa, io, port, "/v1/chat/completions", mt_on);
+        defer r_on.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_on.status);
+        {
+            const p = try std.json.parseFromSlice(std.json.Value, gpa, r_on.body, .{});
+            defer p.deinit();
+            const m = p.value.object.get("choices").?.array.items[0].object.get("message").?.object;
+            try std.testing.expectEqualStrings("plan", m.get("reasoning_content").?.string);
+            try std.testing.expectEqualStrings("Paris", m.get("content").?.string);
+        }
+        {
+            st.mu.lockUncancelable(io);
+            defer st.mu.unlock(io);
+            const prompt = st.last_prompt orelse return error.TestUnexpectedResult;
+            // Expect 2 `<think>` (id=3: turn 1 history + turn 2 prompt) and 1 `</think>` (id=4: turn 1 history).
+            try std.testing.expectEqual(@as(usize, 2), std.mem.count(u32, prompt, &.{3}));
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u32, prompt, &.{4}));
+        }
+
+        // Turn 2 with thinking OFF + prior assistant reasoning_content=null:
+        // null reasoning_content omitted (no turn-1 <think>), prompt ends with <think>\n</think>\n\n.
+        const off_out = [_]u32{ 7, 8, 9 };
+        const one_off = [_][]const u32{&off_out};
+        st.emit_batches = &one_off;
+        const mt_off =
+            \\{
+            \\  "model": "qwen4-test",
+            \\  "messages": [
+            \\    {"role": "user", "content": "Hi"},
+            \\    {"role": "assistant", "content": "Paris", "reasoning_content": null},
+            \\    {"role": "user", "content": "more"}
+            \\  ],
+            \\  "chat_template_kwargs": {"enable_thinking": false}
+            \\}
+        ;
+        var r_off = try postJson(gpa, io, port, "/v1/chat/completions", mt_off);
+        defer r_off.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_off.status);
+        {
+            const p = try std.json.parseFromSlice(std.json.Value, gpa, r_off.body, .{});
+            defer p.deinit();
+            const m = p.value.object.get("choices").?.array.items[0].object.get("message").?.object;
+            try std.testing.expect(m.get("reasoning_content") == null);
+            try std.testing.expectEqualStrings("Paris is nice", m.get("content").?.string);
+        }
+        {
+            st.mu.lockUncancelable(io);
+            defer st.mu.unlock(io);
+            const prompt = st.last_prompt orelse return error.TestUnexpectedResult;
+            // Only the empty `<think>\n</think>\n\n` at turn 2 prompt tail.
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u32, prompt, &.{3}));
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u32, prompt, &.{4}));
+        }
+    }
+
+    // 9. `bench.runBench` uses the same splitter and hashes `sha256(reasoning + "\x00" + content)`.
+    {
+        const bench_batch = [_]u32{ 10, 5, 6, 10, 4, 11, 7, 8, 9 };
+        const one = [_][]const u32{&bench_batch};
+        st.emit_batches = &one;
+
+        const body_json =
+            \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi"}],"temperature":0}
+        ;
+        var item: qs.bench.WorkloadItem = .{
+            .filename = try gpa.dupe(u8, "p01.json"),
+            .prompt_id = try gpa.dupe(u8, "p01"),
+            .body = try gpa.dupe(u8, body_json),
+            .body_sha256 = @splat('0'),
+        };
+        defer item.deinit(gpa);
+        const wset: qs.bench.WorkloadSet = .{ .items = (&item)[0..1] };
+
+        var bdiag: qs.bench.LoadDiagnostic = .{};
+        var report = try qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &wset, .{
+            .warmup = .none,
+            .diag_sink = &quiet_sink,
+        }, &bdiag);
+        defer report.deinit(gpa);
+
+        const want_hash = qs.bench.outputTextSha256Hex("plan first", "Paris is nice");
+        try std.testing.expectEqualStrings(&want_hash, &report.rows[0].text_sha256);
+    }
+
+    // 10. Model opens `<think>` itself when prompt did NOT open thinking (plain template):
+    //     both at token 0 and after leading whitespace; plus user message quoting `<think>`
+    //     does NOT falsely start in reasoning.
+    {
+        var plain_tpl = try qt.Template.open(gpa, PLAIN_CHAT_TEMPLATE, null);
+        defer plain_tpl.deinit();
+        const plain_chat = qs.ChatTemplate.initQuicktok(&plain_tpl, null);
+
+        var plain_srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &plain_chat },
+            .diag_sink = &quiet_sink,
+        });
+        const plain_port = plain_srv.boundPort();
+        const plain_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&plain_srv});
+        defer {
+            plain_srv.stop();
+            plain_thread.join();
+            plain_srv.deinit();
+        }
+
+        // a) Model emits `<think>` at token 0: [<think>, plan, </think>, \n\n, Paris]
+        const self_open_0 = [_]u32{ 3, 5, 4, 11, 7 };
+        const one_0 = [_][]const u32{&self_open_0};
+        st.emit_batches = &one_0;
+        {
+            var r = try postJson(gpa, io, plain_port, "/v1/chat/completions",
+                \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi"}]}
+            );
+            defer r.deinit(gpa);
+            const p = try std.json.parseFromSlice(std.json.Value, gpa, r.body, .{});
+            defer p.deinit();
+            const m = p.value.object.get("choices").?.array.items[0].object.get("message").?.object;
+            try std.testing.expectEqualStrings("plan", m.get("reasoning_content").?.string);
+            try std.testing.expectEqualStrings("Paris", m.get("content").?.string);
+        }
+
+        // b) Model emits leading `\n` then `<think>`: [\n, <think>, plan, </think>, \n\n, Paris]
+        const self_open_ws = [_]u32{ 10, 3, 5, 4, 11, 7 };
+        const one_ws = [_][]const u32{&self_open_ws};
+        st.emit_batches = &one_ws;
+        {
+            var r_ns = try postJson(gpa, io, plain_port, "/v1/chat/completions",
+                \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi"}]}
+            );
+            defer r_ns.deinit(gpa);
+            const p = try std.json.parseFromSlice(std.json.Value, gpa, r_ns.body, .{});
+            defer p.deinit();
+            const m = p.value.object.get("choices").?.array.items[0].object.get("message").?.object;
+            try std.testing.expectEqualStrings("plan", m.get("reasoning_content").?.string);
+            try std.testing.expectEqualStrings("Paris", m.get("content").?.string);
+
+            var r_st = try postJson(gpa, io, plain_port, "/v1/chat/completions",
+                \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi"}],"stream":true}
+            );
+            defer r_st.deinit(gpa);
+            var sse = try collectChatSse(gpa, r_st.body);
+            defer sse.deinit(gpa);
+            try std.testing.expectEqualStrings("plan", sse.reasoning);
+            try std.testing.expectEqualStrings("Paris", sse.content);
+        }
+
+        // c) User message quotes `<think>` on plain template; model answers directly without thinking.
+        const direct_ans = [_]u32{ 7, 8, 9 };
+        const one_dir = [_][]const u32{&direct_ans};
+        st.emit_batches = &one_dir;
+        {
+            var r = try postJson(gpa, io, plain_port, "/v1/chat/completions",
+                \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi <think>?"}]}
+            );
+            defer r.deinit(gpa);
+            const p = try std.json.parseFromSlice(std.json.Value, gpa, r.body, .{});
+            defer p.deinit();
+            const m = p.value.object.get("choices").?.array.items[0].object.get("message").?.object;
+            try std.testing.expect(m.get("reasoning_content") == null);
+            try std.testing.expectEqualStrings("Paris is nice", m.get("content").?.string);
+        }
+    }
+
+    // 11. Internal reasoning whitespace preserved while empty reasoning block omits `reasoning_content`.
+    {
+        // a) Internal whitespace: ["plan", " ", "\n", " first", "\n", "</think>", "Paris"]
+        const ws_inner = [_]u32{ 5, 12, 10, 6, 10, 4, 7 };
+        const one_ws_in = [_][]const u32{&ws_inner};
+        st.emit_batches = &one_ws_in;
+
+        var r_ns = try postJson(gpa, io, port, "/v1/chat/completions",
+            \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi"}]}
+        );
+        defer r_ns.deinit(gpa);
+        const p = try std.json.parseFromSlice(std.json.Value, gpa, r_ns.body, .{});
+        defer p.deinit();
+        const m = p.value.object.get("choices").?.array.items[0].object.get("message").?.object;
+        try std.testing.expectEqualStrings("plan \n first", m.get("reasoning_content").?.string);
+        try std.testing.expectEqualStrings("Paris", m.get("content").?.string);
+
+        var r_st = try postJson(gpa, io, port, "/v1/chat/completions",
+            \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi"}],"stream":true}
+        );
+        defer r_st.deinit(gpa);
+        var sse = try collectChatSse(gpa, r_st.body);
+        defer sse.deinit(gpa);
+        try std.testing.expectEqualStrings("plan \n first", sse.reasoning);
+        try std.testing.expectEqualStrings("Paris", sse.content);
+
+        // b) Empty reasoning block: ["\n", " ", "</think>", "\n\n", "Paris"] -> reasoning_content omitted.
+        const empty_think = [_]u32{ 10, 12, 4, 11, 7 };
+        const one_empty = [_][]const u32{&empty_think};
+        st.emit_batches = &one_empty;
+
+        var r_empty = try postJson(gpa, io, port, "/v1/chat/completions",
+            \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi"}]}
+        );
+        defer r_empty.deinit(gpa);
+        const pe = try std.json.parseFromSlice(std.json.Value, gpa, r_empty.body, .{});
+        defer pe.deinit();
+        const me = pe.value.object.get("choices").?.array.items[0].object.get("message").?.object;
+        try std.testing.expect(me.get("reasoning_content") == null);
+        try std.testing.expectEqualStrings("Paris", me.get("content").?.string);
+    }
+
+    // 12. EP-1 error-path test for `ChatReasoningSplitter.init` (OOM after `newDecodeStream`
+    //     cleans up `decode_stream` without leaking).
+    {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+        const stops = [_][]const u8{"STOP"};
+        try std.testing.expectError(
+            error.OutOfMemory,
+            qs.reasoning.ChatReasoningSplitter.init(failing.allocator(), &tok, &stops, null),
+        );
+    }
+
+    // 13. Live HTTP regression rows for #1167 review nits:
+    //     a) Think-pair model streaming `logprobs: true` sends `"delta":{}` (no `"content":""`)
+    //        on held/boundary tokens (e.g. `</think>`).
+    //     b) Non-string `reasoning_content` / `reasoning` returns HTTP 400 (`invalid_request_error`).
+    {
+        const lp_batch = [_]u32{ 5, 4, 7 }; // plan, </think>, Paris
+        const one_lp = [_][]const u32{&lp_batch};
+        st.emit_batches = &one_lp;
+
+        var r_think_lp = try postJson(gpa, io, port, "/v1/chat/completions",
+            \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi"}],"stream":true,"logprobs":true}
+        );
+        defer r_think_lp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_think_lp.status);
+        // `</think>` logprob chunk must carry `"delta":{}` (no spurious `"content":""`).
+        try std.testing.expect(std.mem.indexOf(u8, r_think_lp.body, "\"delta\":{},\"logprobs\":{\"content\":[{\"token\":\"</think>\"") != null);
+
+        var r_bad_rc = try postJson(gpa, io, port, "/v1/chat/completions",
+            \\{"model":"qwen4-test","messages":[{"role":"assistant","content":"Hi","reasoning_content":42},{"role":"user","content":"Hi"}]}
+        );
+        defer r_bad_rc.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), r_bad_rc.status);
+        try std.testing.expect(std.mem.indexOf(u8, r_bad_rc.body, "invalid_request_error") != null);
+
+        var r_bad_r = try postJson(gpa, io, port, "/v1/chat/completions",
+            \\{"model":"qwen4-test","messages":[{"role":"assistant","content":"Hi","reasoning":true},{"role":"user","content":"Hi"}]}
+        );
+        defer r_bad_r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 400), r_bad_r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r_bad_r.body, "invalid_request_error") != null);
+
+        // c) Direct promptOpensThink rows pinning trailing whitespace tokens (`\n`, `\n\n`, `" "`)
+        //    after `<think>` (id=3) vs after `</think>` (id=4) vs non-whitespace token (id=7 "Paris").
+        {
+            var arena_state = std.heap.ArenaAllocator.init(gpa);
+            defer arena_state.deinit();
+            const pair = tok.thinkTokens().?;
+            try std.testing.expect(try qs.reasoning.promptOpensThink(arena_state.allocator(), &tok, &.{ 1, 3, 10 }, pair));
+            try std.testing.expect(try qs.reasoning.promptOpensThink(arena_state.allocator(), &tok, &.{ 1, 3, 11, 12 }, pair));
+            try std.testing.expect(!try qs.reasoning.promptOpensThink(arena_state.allocator(), &tok, &.{ 1, 3, 10, 4, 11 }, pair));
+            try std.testing.expect(!try qs.reasoning.promptOpensThink(arena_state.allocator(), &tok, &.{ 1, 3, 7, 10 }, pair));
+        }
+    }
+}
+
+test "quickserve+quicktok: model without think pair preserves delta.content empty string on held logprob SSE chunks" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var qt_tok = try qt.Tokenizer.openJsonBytes(io, gpa, METASPACE_TOKENIZER_JSON);
+    defer qt_tok.deinit();
+    var qt_tpl = try qt.Template.open(gpa, PLAIN_CHAT_TEMPLATE, null);
+    defer qt_tpl.deinit();
+
+    // Emitted tokens: <s> (id=1, skipped special -> held), ▁Hello (15 -> "Hello"),
+    // <0xF0> (21, buffered UTF-8 carry -> held), <0x9F> (22, held), <0x98> (23, held), <0x80> (24 -> "😀")
+    const out_toks = [_]u32{ 1, 15, 21, 22, 23, 24 };
+    var cap_state: CaptureEngineState = .{ .gpa = gpa, .io = io, .emit_tokens = &out_toks };
+    defer cap_state.deinit();
+    g_cap_state = &cap_state;
+    defer g_cap_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &capture_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "qt-test-model",
+    }, 1700000000, null);
+    defer host.close();
+
+    var tok = qs.Tokenizer.initQuicktok(&qt_tok);
+    defer tok.deinit();
+    try std.testing.expectEqual(@as(?qs.tokenizer.ThinkTokenPair, null), tok.thinkTokens());
+    const chat_tpl = qs.ChatTemplate.initQuicktok(&qt_tpl, null);
+
+    var quiet_sink = qs.diag.LogSink.discard();
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .chat_template = .{ .available = &chat_tpl },
+        .diag_sink = &quiet_sink,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    var r = try postJson(gpa, io, port, "/v1/chat/completions",
+        \\{"model":"qt-test-model","messages":[{"role":"user","content":"Hello"}],"stream":true,"logprobs":true}
+    );
+    defer r.deinit(gpa);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    // Held tokens (skipped <s> and the 3 buffered UTF-8 carry bytes <0xF0><0x9F><0x98>)
+    // keep main's `"delta":{"content":""}` wire shape for models without a `<think>`/`</think>` pair.
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "\"delta\":{\"content\":\"\"},\"logprobs\":{\"content\":[{\"token\":\"<s>\"") != null);
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, r.body, "\"delta\":{\"content\":\"\"},\"logprobs\":{\"content\":["));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, r.body, "\"delta\":{},\"logprobs\":{\"content\":["));
+    var sse = try collectChatSse(gpa, r.body);
+    defer sse.deinit(gpa);
+    try std.testing.expectEqualStrings("", sse.reasoning);
+    try std.testing.expectEqualStrings("Hello😀", sse.content);
+    try std.testing.expectEqual(@as(usize, 6), sse.logprob_count);
+}
+
+test "quickserve+quicktok: non-assistant reasoning_content and reasoning are dropped on role-agnostic templates" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var qt_tok = try qt.Tokenizer.openJsonBytes(io, gpa, THINK_TOKENIZER_JSON);
+    defer qt_tok.deinit();
+    var qt_tpl = try qt.Template.open(gpa, ANY_ROLE_REASONING_TEMPLATE, null);
+    defer qt_tpl.deinit();
+
+    const reply_batch = [_]u32{7}; // Paris
+    const one_reply = [_][]const u32{&reply_batch};
+    var st: ThinkEngineState = .{
+        .gpa = gpa,
+        .io = io,
+        .emit_batches = &one_reply,
+    };
+    defer st.deinit();
+    g_think_state = &st;
+    defer g_think_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &think_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "qwen4-test",
+    }, 1700000000, null);
+    defer host.close();
+
+    var tok = qs.Tokenizer.initQuicktok(&qt_tok);
+    defer tok.deinit();
+    const chat_tpl = qs.ChatTemplate.initQuicktok(&qt_tpl, null);
+
+    var quiet_sink = qs.diag.LogSink.discard();
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .chat_template = .{ .available = &chat_tpl },
+        .diag_sink = &quiet_sink,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    // Positive controls: assistant `reasoning_content` and fallback `reasoning` ARE rendered
+    // into `<think>plan</think>` (token ids 3, 5, 4) by ANY_ROLE_REASONING_TEMPLATE.
+    inline for ([_][]const u8{
+        \\{"model":"qwen4-test","messages":[{"role":"assistant","content":"Hi","reasoning_content":"plan"},{"role":"user","content":"Hi"}]}
+        ,
+        \\{"model":"qwen4-test","messages":[{"role":"assistant","content":"Hi","reasoning":"plan"},{"role":"user","content":"Hi"}]}
+        ,
+    }) |body| {
+        var r = try postJson(gpa, io, port, "/v1/chat/completions", body);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        st.mu.lockUncancelable(io);
+        defer st.mu.unlock(io);
+        const prompt = st.last_prompt orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u32, prompt, &.{3}));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u32, prompt, &.{4}));
+    }
+
+    // Negative controls: non-assistant `reasoning_content` and `reasoning` are stripped by
+    // normalize.zig before template rendering, so `<think>` / `</think>` never appear in the
+    // rendered prompt even though ANY_ROLE_REASONING_TEMPLATE renders `reasoning_content`
+    // for every role.
+    inline for ([_][]const u8{
+        \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi","reasoning_content":"plan"}]}
+        ,
+        \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi","reasoning":"plan"}]}
+        ,
+        \\{"model":"qwen4-test","messages":[{"role":"system","content":"Hi","reasoning_content":"plan"},{"role":"user","content":"Hi"}]}
+        ,
+    }) |body| {
+        var r = try postJson(gpa, io, port, "/v1/chat/completions", body);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        st.mu.lockUncancelable(io);
+        defer st.mu.unlock(io);
+        const prompt = st.last_prompt orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u32, prompt, &.{3}));
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u32, prompt, &.{4}));
     }
 }

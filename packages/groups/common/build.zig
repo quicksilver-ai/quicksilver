@@ -62,6 +62,8 @@ pub fn build(b: *std.Build) void {
 
     const hdr_mod = b.addModule("quickgroup_common_header", .{
         .root_source_file = b.path("header.zig"),
+        .target = target,
+        .optimize = optimize,
     });
     const metal_verify_mod = b.addModule("metal_verify_record", .{
         .root_source_file = b.path("src/metal_verify_record.zig"),
@@ -94,6 +96,11 @@ pub fn build(b: *std.Build) void {
         .root_module = mod,
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
+    const hdr_tests = b.addTest(.{
+        .name = "quickgroup-common-header-test",
+        .root_module = hdr_mod,
+    });
+    const run_hdr_tests = b.addRunArtifact(hdr_tests);
     const metal_verify_tests = b.addTest(.{
         .name = "metal-verify-record-test",
         .root_module = metal_verify_mod,
@@ -133,6 +140,7 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run quickgroup-common unit tests");
     test_step.dependOn(&run_unit_tests.step);
+    test_step.dependOn(&run_hdr_tests.step);
     test_step.dependOn(&run_metal_verify_tests.step);
     test_step.dependOn(&b.addRunArtifact(w64_precise_exe).step);
     test_step.dependOn(&b.addRunArtifact(w64_fast_exe).step);

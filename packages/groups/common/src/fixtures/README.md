@@ -71,4 +71,16 @@ mapfile -t FLAGS < <(zig-out/bin/qs-kg-validate readobj-flags)
   -std=c++14 -O2 -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
   -I"$INC" -c "$INC/qs_smoke_kernel.qk.hpp" -o smoke_dyn.o
 "$BIN/llvm-readobj" "${FLAGS[@]}" - < smoke_dyn.o > smoke_et_dyn_gfx1151.readobj.json
+
+# 4. RDNA 4 (`gfx1201`) fixtures (`asm_fixture_gfx1201.readobj.json`,
+#    `smoke_et_rel_gfx1201.readobj.json`, `combined_fixture_smoke_gfx1201.readobj.json`):
+#    Same minimal fixture with `.amdgcn_target "amdgcn-amd-amdhsa--gfx1201"` and without
+#    `.amdhsa_ieee_mode`/`.amdhsa_dx10_clamp` (unsupported on gfx12+), assembled with
+#    `-mcpu=gfx1201` and C++ compiled with `--offload-arch=gfx1201 -cuid=0000000000000000`.
+
+# 5. CDNA 3 (`gfx942`) fixtures (`asm_fixture_gfx942.readobj.json`,
+#    `smoke_et_rel_gfx942.readobj.json`, `combined_fixture_smoke_gfx942.readobj.json`):
+#    Same minimal fixture with `.amdgcn_target "amdgcn-amd-amdhsa--gfx942"`, wave64 (no
+#    `.amdhsa_wavefront_size32`), `.amdhsa_accum_offset 16`, assembled with `-mcpu=gfx942`
+#    and C++ compiled with `--offload-arch=gfx942 -cuid=0000000000000000`.
 ```

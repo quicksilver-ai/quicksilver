@@ -21,6 +21,12 @@ const FIXTURE_SMOKE_ET_REL_JSON = @embedFile("fixtures/smoke_et_rel_gfx1151.read
 const FIXTURE_SMOKE_ET_DYN_JSON = @embedFile("fixtures/smoke_et_dyn_gfx1151.readobj.json");
 const FIXTURE_ASM_HSACO_JSON = @embedFile("fixtures/asm_fixture_gfx1151.readobj.json");
 const FIXTURE_COMBINED_HSACO_JSON = @embedFile("fixtures/combined_fixture_smoke_gfx1151.readobj.json");
+const FIXTURE_SMOKE_ET_REL_GFX1201_JSON = @embedFile("fixtures/smoke_et_rel_gfx1201.readobj.json");
+const FIXTURE_ASM_HSACO_GFX1201_JSON = @embedFile("fixtures/asm_fixture_gfx1201.readobj.json");
+const FIXTURE_COMBINED_HSACO_GFX1201_JSON = @embedFile("fixtures/combined_fixture_smoke_gfx1201.readobj.json");
+const FIXTURE_SMOKE_ET_REL_GFX942_JSON = @embedFile("fixtures/smoke_et_rel_gfx942.readobj.json");
+const FIXTURE_ASM_HSACO_GFX942_JSON = @embedFile("fixtures/asm_fixture_gfx942.readobj.json");
+const FIXTURE_COMBINED_HSACO_GFX942_JSON = @embedFile("fixtures/combined_fixture_smoke_gfx942.readobj.json");
 
 const SMOKE_ENTRIES = [_][]const u8{
     "qs_common_smoke_bf16",
@@ -142,7 +148,8 @@ test "hsaco_validator: claim-table completeness and positive controls on real LL
     const rel = try hsaco.validateRelocatableObjectJson(a, FIXTURE_SMOKE_ET_REL_JSON, "gfx1151");
     try std.testing.expectEqualStrings("EF_AMDGPU_MACH_AMDGCN_GFX1151", rel.chip_flag);
     try std.testing.expectEqual(@as(u64, 4), rel.abi_version);
-    try std.testing.expectError(HsacoError.UnknownChip, hsaco.validateRelocatableObjectJson(a, FIXTURE_SMOKE_ET_REL_JSON, "gfx1201"));
+    try std.testing.expectError(HsacoError.ChipMismatch, hsaco.validateRelocatableObjectJson(a, FIXTURE_SMOKE_ET_REL_JSON, "gfx1201"));
+    try std.testing.expectError(HsacoError.UnknownChip, hsaco.validateRelocatableObjectJson(a, FIXTURE_SMOKE_ET_REL_JSON, "gfx1250"));
     try std.testing.expectError(HsacoError.NotRelocatableObject, hsaco.validateRelocatableObjectJson(a, FIXTURE_SMOKE_ET_DYN_JSON, "gfx1151"));
 
     // 2. Standalone C++ ET_REL object validates through the full claim table (Piece 1b).
@@ -680,52 +687,70 @@ test "hsaco_validator: F1 overflow cap, contract parser (10 cols), and PROVENANC
         );
     }
 
-    // Valid 10-column contract TSV.
+    // Valid 11-column contract TSV (RDNA `-` sgpr_count + CDNA3 explicit sgpr_count).
     const valid_tsv =
         "# comment\n" ++
         hsaco.ASM_CONTRACTS_HEADER ++ "\n" ++
-        "kernels/gfx1151/qs_asm_fixture.s\tgfx1151\tqs_asm_fixture_noop\t4096\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n";
+        "kernels/gfx1151/qs_asm_fixture.s\tgfx1151\tqs_asm_fixture_noop\t4096\t32\t16\t-\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n" ++
+        "kernels/gfx942/qs_asm_fixture.s\tgfx942\tqs_asm_fixture_noop\t4096\t32\t16\t24\t64\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n";
     const c_ok = try hsaco.lookupAsmContract(a, valid_tsv, "kernels/gfx1151/qs_asm_fixture.s");
     try std.testing.expectEqual(@as(u32, 4096), c_ok.lds_bytes);
+    try std.testing.expectEqual(@as(?u32, null), c_ok.sgpr_count);
     try std.testing.expectEqual(@as(u5, 2), c_ok.sgpr_inputs.userSgprCount());
     try std.testing.expect(c_ok.sgpr_inputs.kernarg_ptr and c_ok.sgpr_inputs.wg_id_x);
     try std.testing.expectEqual(hsaco.VgprWorkitemDims.x, c_ok.vgpr_inputs);
 
-    // Malformed contract paths, identifiers, vgpr overflow, sgpr/vgpr specs.
+    const c_942_ok = try hsaco.lookupAsmContract(a, valid_tsv, "kernels/gfx942/qs_asm_fixture.s");
+    try std.testing.expectEqual(@as(?u32, 24), c_942_ok.sgpr_count);
+    try std.testing.expectEqual(@as(u32, 64), c_942_ok.wave_size);
+
+    // Malformed contract paths, identifiers, vgpr overflow, sgpr_count rules, sgpr/vgpr specs.
     const bad_tsvs = [_][]const u8{
-        hsaco.ASM_CONTRACTS_HEADER ++ "\n../../etc/x.s\tgfx1151\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n",
-        hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/-lead.s\tgfx1151\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n",
-        hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/.hidden.s\tgfx1151\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n",
-        hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a..b.s\tgfx1151\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n",
-        hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a$b.s\tgfx1151\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n",
-        hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a.s\tgfx1151\ta b\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n",
-        hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a.s\tgfx1151\t1abc\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n",
-        hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a.s\tgfx1151\tk_a\t0\t32\t4294967295\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n",
+        hsaco.ASM_CONTRACTS_HEADER ++ "\n../../etc/x.s\tgfx1151\tk_a\t0\t32\t16\t-\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n",
+        hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/-lead.s\tgfx1151\tk_a\t0\t32\t16\t-\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n",
+        hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/.hidden.s\tgfx1151\tk_a\t0\t32\t16\t-\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n",
+        hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a..b.s\tgfx1151\tk_a\t0\t32\t16\t-\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n",
+        hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a$b.s\tgfx1151\tk_a\t0\t32\t16\t-\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n",
+        hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a.s\tgfx1151\ta b\t0\t32\t16\t-\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n",
+        hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a.s\tgfx1151\t1abc\t0\t32\t16\t-\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n",
+        hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a.s\tgfx1151\tk_a\t0\t32\t4294967295\t-\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n",
+        // CDNA3 requires explicit sgpr_count in 1..=104; RDNA refuses non-`-` sgpr_count.
+        hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx942/a.s\tgfx942\tk_a\t0\t32\t16\t-\t64\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n",
+        hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx942/a.s\tgfx942\tk_a\t0\t32\t16\t0\t64\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n",
+        hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx942/a.s\tgfx942\tk_a\t0\t32\t16\t105\t64\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n",
+        hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a.s\tgfx1151\tk_a\t0\t32\t16\t24\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n",
     };
     for (bad_tsvs) |bt| {
         try std.testing.expectError(HsacoError.MalformedContract, hsaco.parseAsmContractsAlloc(a, bt));
     }
 
     try std.testing.expectError(
+        HsacoError.UnsupportedWaveSize,
+        hsaco.parseAsmContractsAlloc(
+            a,
+            hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx942/a.s\tgfx942\tk_a\t0\t32\t16\t24\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n",
+        ),
+    );
+    try std.testing.expectError(
         HsacoError.MalformedSgprInputsSpec,
         hsaco.parseAsmContractsAlloc(
             a,
-            hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a.s\tgfx1151\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tbogus_sgpr\tx\n",
+            hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a.s\tgfx1151\tk_a\t0\t32\t16\t-\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tbogus_sgpr\tx\n",
         ),
     );
     try std.testing.expectError(
         HsacoError.MalformedVgprInputsSpec,
         hsaco.parseAsmContractsAlloc(
             a,
-            hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a.s\tgfx1151\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\txyzw\n",
+            hsaco.ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a.s\tgfx1151\tk_a\t0\t32\t16\t-\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\txyzw\n",
         ),
     );
 
     // Duplicate (chip, entry) across two `.s` files in one group fails with DuplicateContractEntry (F-DUP1).
     const dup_entry_tsv =
         hsaco.ASM_CONTRACTS_HEADER ++ "\n" ++
-        "kernels/gfx1151/a.s\tgfx1151\tk_same\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n" ++
-        "kernels/gfx1151/b.s\tgfx1151\tk_same\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n";
+        "kernels/gfx1151/a.s\tgfx1151\tk_same\t0\t32\t16\t-\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n" ++
+        "kernels/gfx1151/b.s\tgfx1151\tk_same\t0\t32\t16\t-\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n";
     try std.testing.expectError(HsacoError.DuplicateContractEntry, hsaco.parseAsmContractsAlloc(a, dup_entry_tsv));
 
     // PROVENANCE.tsv checks.
@@ -975,5 +1000,313 @@ test "hsaco_validator: exact-error coverage for missing symbols, consistent RWX 
             HsacoError.MetadataMismatch,
             hsaco.validateHsacoJson(a, no_args_comb, FIXTURE_CONTRACT, true, FIXTURE_SMOKE_ET_REL_JSON, &SMOKE_ENTRIES),
         );
+    }
+}
+
+test "hsaco_validator: gfx1201 (RDNA 4) claim-table admission, standalone + combined fixtures, and cross-chip rejection" {
+    const a = std.testing.allocator;
+    const contract_1201: hsaco.AsmKernelContract = .{
+        .rel_path = "kernels/gfx1201/qs_asm_fixture.s",
+        .chip = "gfx1201",
+        .entry = "qs_asm_fixture_noop",
+        .lds_bytes = 4096,
+        .kernarg_bytes = 32,
+        .vgpr_count = 16,
+        .wave_size = 32,
+        .fp_mode = .{
+            .round_mode_32 = 0,
+            .round_mode_16_64 = 0,
+            .denorm_mode_32 = 3,
+            .denorm_mode_16_64 = 3,
+            .ieee_mode = false,
+            .dx10_clamp = false,
+        },
+        .sgpr_inputs = .{ .kernarg_ptr = true, .wg_id_x = true },
+        .vgpr_inputs = .x,
+    };
+
+    // Positive: gfx1201 standalone, C++ ET_REL, and combined HSACO all pass full claim-table validation.
+    var cpp_ref_1201 = try hsaco.validateCppRelocatableObjectJson(a, FIXTURE_SMOKE_ET_REL_GFX1201_JSON, "gfx1201", &SMOKE_ENTRIES);
+    defer cpp_ref_1201.deinit(a);
+    try std.testing.expectEqual(@as(usize, 3), cpp_ref_1201.kernels.len);
+    const st_1201 = try hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_GFX1201_JSON, contract_1201, true, null, &.{});
+    try std.testing.expectEqual(@as(u32, 4096), st_1201.kd.group_segment_fixed_size);
+    try std.testing.expectEqual(@as(u32, 32), st_1201.kd.kernarg_size);
+
+    const comb_1201 = try hsaco.validateHsacoJson(
+        a,
+        FIXTURE_COMBINED_HSACO_GFX1201_JSON,
+        contract_1201,
+        true,
+        FIXTURE_SMOKE_ET_REL_GFX1201_JSON,
+        &SMOKE_ENTRIES,
+    );
+    try std.testing.expectEqual(@as(u32, 4096), comb_1201.kd.group_segment_fixed_size);
+
+    // Cross-chip rejection: gfx1201 binary under gfx1151 contract and gfx1151 binary under gfx1201 contract.
+    try std.testing.expectError(
+        HsacoError.ChipMismatch,
+        hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_GFX1201_JSON, FIXTURE_CONTRACT, true, null, &.{}),
+    );
+    // Reserved-zero GFX12 rsrc1 IEEE/DX10 rejection: contract declaring ieee=1 on gfx1201 fails closed.
+    var bad_ieee_1201 = contract_1201;
+    bad_ieee_1201.fp_mode.ieee_mode = true;
+    try std.testing.expectError(
+        HsacoError.FpModeMismatch,
+        hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_GFX1201_JSON, bad_ieee_1201, true, null, &.{}),
+    );
+    try std.testing.expectError(
+        HsacoError.ChipMismatch,
+        hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, contract_1201, true, null, &.{}),
+    );
+    try std.testing.expectError(
+        HsacoError.ChipMismatch,
+        hsaco.validateCppRelocatableObjectJson(a, FIXTURE_SMOKE_ET_REL_GFX1201_JSON, "gfx1151", &SMOKE_ENTRIES),
+    );
+
+    // Unadmitted chip (gfx1250) still fails closed as UnknownChip.
+    var contract_1250 = contract_1201;
+    contract_1250.chip = "gfx1250";
+    try std.testing.expectError(
+        HsacoError.UnknownChip,
+        hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_GFX1201_JSON, contract_1250, true, null, &.{}),
+    );
+}
+
+test "hsaco_validator: gfx942 (CDNA 3) claim-table admission, standalone + combined fixtures, wave32 refusal, and cross-chip rejection" {
+    const a = std.testing.allocator;
+    const contract_942: hsaco.AsmKernelContract = .{
+        .rel_path = "kernels/gfx942/qs_asm_fixture.s",
+        .chip = "gfx942",
+        .entry = "qs_asm_fixture_noop",
+        .lds_bytes = 4096,
+        .kernarg_bytes = 32,
+        .vgpr_count = 16,
+        .sgpr_count = 24,
+        .wave_size = 64,
+        .fp_mode = .{
+            .round_mode_32 = 0,
+            .round_mode_16_64 = 0,
+            .denorm_mode_32 = 3,
+            .denorm_mode_16_64 = 3,
+            .ieee_mode = false,
+            .dx10_clamp = false,
+        },
+        .sgpr_inputs = .{ .kernarg_ptr = true, .wg_id_x = true },
+        .vgpr_inputs = .x,
+    };
+
+    // Positive: gfx942 standalone, C++ ET_REL (wave64 + agpr_count=0 + sgpr/accum granules), and combined HSACO pass.
+    var cpp_ref_942 = try hsaco.validateCppRelocatableObjectJson(a, FIXTURE_SMOKE_ET_REL_GFX942_JSON, "gfx942", &SMOKE_ENTRIES);
+    defer cpp_ref_942.deinit(a);
+    try std.testing.expectEqual(@as(usize, 3), cpp_ref_942.kernels.len);
+    for (cpp_ref_942.kernels) |k| {
+        try std.testing.expect(!k.kd.enable_wavefront_size32);
+        try std.testing.expectEqual(@as(u1, 0), k.kd.wgp_mode);
+        try std.testing.expectEqual(@as(?u32, 0), k.meta.agpr_count);
+    }
+
+    const st_942 = try hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_GFX942_JSON, contract_942, true, null, &.{});
+    try std.testing.expectEqual(@as(u32, 4096), st_942.kd.group_segment_fixed_size);
+    try std.testing.expectEqual(@as(u32, 32), st_942.kd.kernarg_size);
+    try std.testing.expect(!st_942.kd.enable_wavefront_size32);
+    try std.testing.expectEqual(@as(u6, 3), st_942.kd.accum_offset_granule);
+    try std.testing.expectEqual(@as(u4, 2), st_942.kd.sgpr_granule);
+
+    const comb_942 = try hsaco.validateHsacoJson(
+        a,
+        FIXTURE_COMBINED_HSACO_GFX942_JSON,
+        contract_942,
+        true,
+        FIXTURE_SMOKE_ET_REL_GFX942_JSON,
+        &SMOKE_ENTRIES,
+    );
+    try std.testing.expectEqual(@as(u32, 4096), comb_942.kd.group_segment_fixed_size);
+    try std.testing.expectEqual(@as(usize, 3), comb_942.extra_entries_verified);
+
+    // Wave32 refusal: gfx942 is wave64-only, so contract wave_size=32 fails closed.
+    var bad_wave32 = contract_942;
+    bad_wave32.wave_size = 32;
+    try std.testing.expectError(
+        HsacoError.UnsupportedWaveSize,
+        hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_GFX942_JSON, bad_wave32, true, null, &.{}),
+    );
+
+    // SGPR contract discipline: gfx942 requires explicit sgpr_count in 1..=104; gfx1151 rejects non-null sgpr_count.
+    var missing_sgpr = contract_942;
+    missing_sgpr.sgpr_count = null;
+    try std.testing.expectError(
+        HsacoError.MalformedContract,
+        hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_GFX942_JSON, missing_sgpr, true, null, &.{}),
+    );
+    var bad_zero_sgpr = contract_942;
+    bad_zero_sgpr.sgpr_count = 0;
+    try std.testing.expectError(
+        HsacoError.MalformedContract,
+        hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_GFX942_JSON, bad_zero_sgpr, true, null, &.{}),
+    );
+    var bad_hi_sgpr = contract_942;
+    bad_hi_sgpr.sgpr_count = 105;
+    try std.testing.expectError(
+        HsacoError.MalformedContract,
+        hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_GFX942_JSON, bad_hi_sgpr, true, null, &.{}),
+    );
+    var bad_rdna_sgpr = FIXTURE_CONTRACT;
+    bad_rdna_sgpr.sgpr_count = 16;
+    try std.testing.expectError(
+        HsacoError.MalformedContract,
+        hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, bad_rdna_sgpr, true, null, &.{}),
+    );
+
+    // `.agpr_count` is CDNA-only: non-CDNA (gfx1151) metadata carrying `.agpr_count` fails closed
+    // with `UnclaimedField`, and nonzero `.agpr_count` on gfx942 fails closed with `MetadataMismatch`.
+    {
+        const agpr_on_rdna = try replaceOnceAlloc(
+            a,
+            FIXTURE_SMOKE_ET_REL_JSON,
+            "    .vgpr_count:     ",
+            "    .agpr_count:     7\\n    .vgpr_count:     ",
+        );
+        defer a.free(agpr_on_rdna);
+        try std.testing.expectError(
+            HsacoError.UnclaimedField,
+            hsaco.validateCppRelocatableObjectJson(a, agpr_on_rdna, "gfx1151", &SMOKE_ENTRIES),
+        );
+
+        const nonzero_agpr_cdna = try replaceOnceAlloc(
+            a,
+            FIXTURE_SMOKE_ET_REL_GFX942_JSON,
+            "  - .agpr_count:     0\\n",
+            "  - .agpr_count:     1\\n",
+        );
+        defer a.free(nonzero_agpr_cdna);
+        try std.testing.expectError(
+            HsacoError.MetadataMismatch,
+            hsaco.validateCppRelocatableObjectJson(a, nonzero_agpr_cdna, "gfx942", &SMOKE_ENTRIES),
+        );
+
+        // Mismatched `.sgpr_count` vs KD `rsrc1.GRANULATED_WAVEFRONT_SGPR_COUNT` fails closed (kills L6 mutant).
+        const bad_sgpr_meta_cdna = try replaceOnceAlloc(
+            a,
+            FIXTURE_SMOKE_ET_REL_GFX942_JSON,
+            "    .sgpr_count:     36\\n",
+            "    .sgpr_count:     44\\n",
+        );
+        defer a.free(bad_sgpr_meta_cdna);
+        try std.testing.expectError(
+            HsacoError.MetadataMismatch,
+            hsaco.validateCppRelocatableObjectJson(a, bad_sgpr_meta_cdna, "gfx942", &SMOKE_ENTRIES),
+        );
+
+        // Near-u32-max `.sgpr_count` must fail closed with `MetadataMismatch` (never panic in alignForward).
+        const overflow_sgpr_cdna = try replaceOnceAlloc(
+            a,
+            FIXTURE_SMOKE_ET_REL_GFX942_JSON,
+            "    .sgpr_count:     36\\n",
+            "    .sgpr_count:     4294967289\\n",
+        );
+        defer a.free(overflow_sgpr_cdna);
+        try std.testing.expectError(
+            HsacoError.MetadataMismatch,
+            hsaco.validateCppRelocatableObjectJson(a, overflow_sgpr_cdna, "gfx942", &SMOKE_ENTRIES),
+        );
+    }
+
+    // High-VGPR CDNA3 case (`vgpr_count = 68`, `accum_offset_granule = 16`, `rsrc3_mid2 = 1`, `rsrc3_lo4 = 0`):
+    // exercises upper 2 bits of `rsrc3.ACCUM_OFFSET` [5:4] (`rsrc3_mid2`, killing `>> 4 -> 0` mutant).
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, FIXTURE_ASM_HSACO_GFX942_JSON, .{});
+        defer parsed.deinit();
+        const root = &parsed.value.array.items[0].object;
+        const ro_bytes = try findRodataBytesArray(root);
+        // Byte 44 = rsrc3[7:0]: set ACCUM_OFFSET = 16 (0x10: lo4=0, mid2=1).
+        // Byte 48 = rsrc1[7:0]: set vgpr_granule[5:0] = (align8(68)/8)-1 = 8 (72/8 - 1), preserving sgpr_granule[1:0] in bits [7:6].
+        const orig_b44 = ro_bytes.items[44].integer;
+        const orig_b48 = ro_bytes.items[48].integer;
+        ro_bytes.items[44].integer = 0x10;
+        ro_bytes.items[48].integer = (orig_b48 & 0xC0) | 8;
+        defer {
+            ro_bytes.items[44].integer = orig_b44;
+            ro_bytes.items[48].integer = orig_b48;
+        }
+        const hi_vgpr_json = try serializeJson(a, parsed.value);
+        defer a.free(hi_vgpr_json);
+
+        var contract_68 = contract_942;
+        contract_68.vgpr_count = 68;
+        const r68 = try hsaco.validateHsacoJson(a, hi_vgpr_json, contract_68, true, null, &.{});
+        try std.testing.expectEqual(@as(u6, 16), r68.kd.accum_offset_granule);
+        try std.testing.expectEqual(@as(u6, 8), r68.kd.vgpr_granule);
+
+        // Zeroing bit 4 of rsrc3 (`rsrc3_mid2`) while contract expects vgpr_count=68 fails closed.
+        ro_bytes.items[44].integer = 0x00;
+        const bad_mid2_json = try serializeJson(a, parsed.value);
+        defer a.free(bad_mid2_json);
+        try std.testing.expectError(
+            HsacoError.KdRsrc3Mismatch,
+            hsaco.validateHsacoJson(a, bad_mid2_json, contract_68, true, null, &.{}),
+        );
+    }
+
+    // Cross-chip rejection: gfx942 binary under gfx1151/gfx1201 contracts and vice versa.
+    try std.testing.expectError(
+        HsacoError.ChipMismatch,
+        hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_GFX942_JSON, FIXTURE_CONTRACT, true, null, &.{}),
+    );
+    try std.testing.expectError(
+        HsacoError.ChipMismatch,
+        hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, contract_942, true, null, &.{}),
+    );
+    try std.testing.expectError(
+        HsacoError.ChipMismatch,
+        hsaco.validateCppRelocatableObjectJson(a, FIXTURE_SMOKE_ET_REL_GFX942_JSON, "gfx1151", &SMOKE_ENTRIES),
+    );
+
+    // Exhaustive 512-bit KD flip on gfx942 standalone fixture (covers CDNA3 rsrc3.ACCUM_OFFSET,
+    // rsrc1.SGPR_GRANULE, rsrc1.WGP_MODE, props.ENABLE_WAVEFRONT_SIZE32, and all reserved bits).
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, FIXTURE_ASM_HSACO_GFX942_JSON, .{});
+        defer parsed.deinit();
+        const root = &parsed.value.array.items[0].object;
+        const ro_bytes = try findRodataBytesArray(root);
+        try std.testing.expectEqual(@as(usize, 64), ro_bytes.items.len);
+
+        for (0..512) |bit| {
+            const byte_idx = bit >> 3;
+            const mask: i64 = @as(i64, 1) << @intCast(bit & 7);
+            const orig = ro_bytes.items[byte_idx].integer;
+            ro_bytes.items[byte_idx].integer = orig ^ mask;
+            defer ro_bytes.items[byte_idx].integer = orig;
+
+            const mut_json = try serializeJson(a, parsed.value);
+            defer a.free(mut_json);
+
+            const want_err = expectedErrorForKdBit(bit, false);
+            try std.testing.expectError(
+                want_err,
+                hsaco.validateHsacoJson(a, mut_json, contract_942, true, null, &.{}),
+            );
+        }
+    }
+
+    // Exhaustive 32-bit e_flags flip on gfx942 standalone fixture (covers MACH_GFX942, XNACK_V4, SRAMECC_V4).
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, FIXTURE_ASM_HSACO_GFX942_JSON, .{});
+        defer parsed.deinit();
+        const flags_obj = &parsed.value.array.items[0].object.getPtr("ElfHeader").?.object.getPtr("Flags").?.object;
+        const orig_val = flags_obj.get("Value").?.integer;
+
+        for (0..32) |bit| {
+            const mask: i64 = @as(i64, 1) << @intCast(bit);
+            flags_obj.getPtr("Value").?.integer = orig_val ^ mask;
+            defer flags_obj.getPtr("Value").?.integer = orig_val;
+
+            const mut_json = try serializeJson(a, parsed.value);
+            defer a.free(mut_json);
+            try std.testing.expectError(
+                HsacoError.ChipMismatch,
+                hsaco.validateHsacoJson(a, mut_json, contract_942, true, null, &.{}),
+            );
+        }
     }
 }

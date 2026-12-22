@@ -12,6 +12,8 @@ const scanner = @import("scanner.zig");
 const semver = @import("semver.zig");
 const adapter = @import("adapter.zig");
 const license = @import("license.zig");
+const tree_walk = @import("tree_walk.zig");
+const publish_gate = @import("publish_gate.zig");
 const toml = @import("toml.zig");
 const patcher = @import("patcher.zig");
 const patchsrc = @import("patchsrc.zig");
@@ -78,7 +80,7 @@ test "quickpack.yaml: parse sections, nested maps, sequences, JSON flow, comment
     defer m.deinit();
 
     try std.testing.expectEqualStrings("qwen4-serve", m.name);
-    try std.testing.expectEqualStrings("0.3.0", m.version);
+    try std.testing.expectEqualStrings("0.3.0", m.version.?);
     try std.testing.expectEqualStrings("Qwen4 serving stack", m.description.?);
     try std.testing.expectEqualStrings("0.1.0", m.toolchain.?.quicksilver);
     try std.testing.expectEqualStrings("mlx-serve --model $QPK_WEIGHT_QWEN4_HINT4L", m.findScript("serve").?);
@@ -213,7 +215,7 @@ test "quickpack.entrypoints: dep manifest loading, consumer overrides, and build
     defer alloc.free(dep_dir);
 
     // Resolve directly from installed dependency's `quickpack.yaml` (`rdna4-gfx1201` -> `rdna4`).
-    var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, null, dep_dir, "rdna4-gfx1201")).?;
+    var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, null, dep_dir, "rdna4-gfx1201", null)).?;
     defer loaded.deinit(alloc);
     try std.testing.expectEqualStrings("zig-out/lib/libsample_rdna4.so", loaded.library);
     try std.testing.expectEqualStrings("qs_entry_init_rdna4", loaded.symbol.?);
@@ -241,12 +243,12 @@ test "quickpack.entrypoints: dep manifest loading, consumer overrides, and build
     const dep = consumer_m.findDepConst("sample_kernel").?;
 
     // Consumer override wins on `metal`.
-    var ep_metal = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, dep, dep_dir, "metal")).?;
+    var ep_metal = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, dep, dep_dir, "metal", null)).?;
     defer ep_metal.deinit(alloc);
     try std.testing.expectEqualStrings("qs_custom_metal", ep_metal.symbol.?);
 
     // Installed package manifest still resolves on `rdna4`.
-    var ep_rdna4 = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, dep, dep_dir, "rdna4")).?;
+    var ep_rdna4 = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, dep, dep_dir, "rdna4", null)).?;
     defer ep_rdna4.deinit(alloc);
     try std.testing.expectEqualStrings("qs_entry_init_rdna4", ep_rdna4.symbol.?);
 
@@ -322,6 +324,20 @@ test "quickpack.manifest: shorthand specs (Metal and rejected AMD shortcuts) and
     for (d_metal_def.files.items) |f| {
         try std.testing.expect(!std.mem.eql(u8, f, "packages/quickpack"));
     }
+    // #1114: validateQpkPathsSection enforces single-owner TSV invariants.
+    try std.testing.expectEqual(@as(usize, 2), try manifest.validateQpkPathsSection(
+        "# comment\nmetal_files\tbuild.zig\nmetal_files\tsrc\nqpk_archive\tbuild.zig\n",
+        "metal_files",
+    ));
+    try std.testing.expectError(error.InvalidQpkPaths, manifest.validateQpkPathsSection("metal_files build.zig\n", "metal_files"));
+    try std.testing.expectError(error.InvalidQpkPaths, manifest.validateQpkPathsSection("metal_files\tsrc\nmetal_files\tbuild.zig\n", "metal_files"));
+    try std.testing.expectError(error.InvalidQpkPaths, manifest.validateQpkPathsSection("metal_files\tsrc\nmetal_files\tsrc\n", "metal_files"));
+    try std.testing.expectError(error.InvalidQpkPaths, manifest.validateQpkPathsSection("metal_files\tpackages/groups\nmetal_files\tpackages/groups/common\n", "metal_files"));
+    try std.testing.expectError(error.InvalidQpkPaths, manifest.validateQpkPathsSection("metal_files\ta\nmetal_files\ta-b\nmetal_files\ta/c\n", "metal_files"));
+    try std.testing.expectError(error.InvalidQpkPaths, manifest.validateQpkPathsSection("metal_files\tpackages/quickpack\n", "metal_files"));
+    try std.testing.expectError(error.InvalidQpkPaths, manifest.validateQpkPathsSection("metal_files\t../escape\n", "metal_files"));
+    try std.testing.expectError(error.InvalidQpkPaths, manifest.validateQpkPathsSection("qpk_archiv\tbuild.zig\nmetal_files\tbuild.zig\n", "metal_files"));
+    try std.testing.expectError(error.InvalidQpkPaths, manifest.validateQpkPathsSection("# empty\n", "metal_files"));
     // Release input policy still refuses default-filled shorthand refs (`ref_from_default == true`).
     try std.testing.expect(fetcher.releaseInputError(std.testing.allocator, &d_metal_def) != null);
 
@@ -598,12 +614,12 @@ test "quickpack.manifest: strict field types, cross-section duplicate deps, and 
     const dep = consumer.findDepConst("pkg2").?;
 
     // Package's exact `rdna4` must beat consumer's `default`.
-    var ep_r = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, dep, dep_dir, "rdna4")).?;
+    var ep_r = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, dep, dep_dir, "rdna4", null)).?;
     defer ep_r.deinit(alloc);
     try std.testing.expectEqualStrings("qs_pkg_rdna4", ep_r.symbol.?);
 
     // Consumer's `default` beats package's `default` when neither has a specific match.
-    var ep_c = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, dep, dep_dir, "cpu")).?;
+    var ep_c = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, dep, dep_dir, "cpu", null)).?;
     defer ep_c.deinit(alloc);
     try std.testing.expectEqualStrings("qs_consumer_def", ep_c.symbol.?);
 }
@@ -1620,7 +1636,7 @@ test "quickpack.adapter: ROCm/plasm inline adapter, endpoints filter, and YAML r
     try std.testing.expectEqualStrings("cpp", adapted.language.?);
     try std.testing.expectEqualStrings("include/plasm.h", adapted.header.?);
     const synth_m = &adapted.manifest.?;
-    try std.testing.expectEqualStrings("0.9.0", synth_m.version);
+    try std.testing.expectEqualStrings("0.9.0", synth_m.version.?);
     try std.testing.expectEqualStrings("qs_plasm_rdna4_init", synth_m.resolveEntrypoint("rdna4-gfx1201").?.symbol.?);
     try std.testing.expectEqualStrings("qs_plasm_init", synth_m.resolveEntrypoint("hip").?.symbol.?);
     try std.testing.expectEqualStrings("build/libplasm.so", synth_m.resolveEntrypoint("hip").?.library);
@@ -1817,7 +1833,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     var opened_pkg_rust = try st.openPackage(.lib, "rust_tok");
     defer opened_pkg_rust.deinit(alloc);
     const pkg_rust = &opened_pkg_rust.ok;
-    var ep_rust = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("rust_tok"), pkg_rust, "metal")).?;
+    var ep_rust = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("rust_tok"), pkg_rust, "metal", null)).?;
     defer ep_rust.deinit(alloc);
     const exp_rust_lib = try std.fmt.allocPrint(alloc, "target/release/libfast_tok{s}", .{lib_ext});
     defer alloc.free(exp_rust_lib);
@@ -1834,7 +1850,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     var opened_pkg_zig = try st.openPackage(.lib, "zig_ops");
     defer opened_pkg_zig.deinit(alloc);
     const pkg_zig = &opened_pkg_zig.ok;
-    var ep_zig = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("zig_ops"), pkg_zig, "metal")).?;
+    var ep_zig = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("zig_ops"), pkg_zig, "metal", null)).?;
     defer ep_zig.deinit(alloc);
     try std.testing.expectEqualStrings("zig build -Doptimize=ReleaseFast", ep_zig.build.?);
 
@@ -1844,7 +1860,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     var opened_pkg_hf = try st.openPackage(.weight, "hf_weights");
     defer opened_pkg_hf.deinit(alloc);
     const pkg_hf = &opened_pkg_hf.ok;
-    try std.testing.expect((try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("hf_weights"), pkg_hf, "metal")) == null);
+    try std.testing.expect((try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("hf_weights"), pkg_hf, "metal", null)) == null);
 
     // Explicit overlay override (`rust_custom`), shim copy, and synthetic transitive `extra_helper`.
     const le_custom = lf.sections.items[0].findEntry("rust_custom").?;
@@ -1852,7 +1868,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     var opened_pkg_custom = try st.openPackage(.lib, "rust_custom");
     defer opened_pkg_custom.deinit(alloc);
     const pkg_custom = &opened_pkg_custom.ok;
-    var ep_custom = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("rust_custom"), pkg_custom, "metal")).?;
+    var ep_custom = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("rust_custom"), pkg_custom, "metal", null)).?;
     defer ep_custom.deinit(alloc);
     try std.testing.expectEqualStrings("target/release/libcustom_tok.so", ep_custom.library);
     try std.testing.expectEqualStrings("qs_tok_init", ep_custom.symbol.?);
@@ -2139,7 +2155,7 @@ test "quickpack.license: SPDX detection, fail-closed GPL/AGPL/mixed-header/missi
     const store = try std.fmt.allocPrint(alloc, "{s}/store", .{root});
     defer alloc.free(store);
 
-    // A. MIT & Apache-2.0 pass license check (Lock v4 omits `license:` per D2(a)).
+    // A. Install does NOT run the license gate or write `license:` in Lock v4 entries (D1 + D2(a)).
     var dep_mit: manifest.DepSpec = .{
         .name = try alloc.dupe(u8, "mit_pkg"),
         .kind = .lib,
@@ -2160,71 +2176,42 @@ test "quickpack.license: SPDX detection, fail-closed GPL/AGPL/mixed-header/missi
     var le_ap = try fetcher.installDepWithOptions(alloc, std.testing.io, &dep_ap, "metal", .{ .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" }, .store_root = store, .run_builds = false });
     defer le_ap.deinit(alloc);
 
-    // B. GPL-3.0 and AGPL-3.0 are BLOCKED fail-closed (`error.LicenseCheckFailed`).
-    var dep_gpl: manifest.DepSpec = .{
-        .name = try alloc.dupe(u8, "gpl3_pkg"),
-        .kind = .lib,
-        .source = .path,
-        .path = try std.fmt.allocPrint(alloc, "{s}/pkgs/gpl3_pkg", .{root}),
-    };
-    defer dep_gpl.deinit(alloc);
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, &dep_gpl, "metal", .{ .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" }, .store_root = store, .run_builds = false }),
-    );
+    // B. GPL-3.0, AGPL-3.0, mixed GPL source, and unlicensed packages install cleanly (D1)
+    //    and are BLOCKED fail-closed by the license gate (`license.checkPackageTree`).
+    for ([_][]const u8{ "gpl3_pkg", "agpl3_pkg", "mixed_gpl", "unlicensed_pkg" }) |pname| {
+        const pdir = try std.fmt.allocPrint(alloc, "{s}/pkgs/{s}", .{ root, pname });
+        defer alloc.free(pdir);
+        var dep: manifest.DepSpec = .{
+            .name = try alloc.dupe(u8, pname),
+            .kind = .lib,
+            .source = .path,
+            .path = try alloc.dupe(u8, pdir),
+        };
+        defer dep.deinit(alloc);
+        var le = try fetcher.installDepWithOptions(alloc, std.testing.io, &dep, "metal", .{
+            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
+            .store_root = store,
+            .run_builds = false,
+        });
+        defer le.deinit(alloc);
 
-    var dep_agpl: manifest.DepSpec = .{
-        .name = try alloc.dupe(u8, "agpl3_pkg"),
-        .kind = .lib,
-        .source = .path,
-        .path = try std.fmt.allocPrint(alloc, "{s}/pkgs/agpl3_pkg", .{root}),
-    };
-    defer dep_agpl.deinit(alloc);
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, &dep_agpl, "metal", .{ .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" }, .store_root = store, .run_builds = false }),
-    );
-
-    // C. MIT repo containing hidden `SPDX-License-Identifier: GPL-3.0-only` source file is BLOCKED!
-    var dep_mixed: manifest.DepSpec = .{
-        .name = try alloc.dupe(u8, "mixed_gpl"),
-        .kind = .lib,
-        .source = .path,
-        .path = try std.fmt.allocPrint(alloc, "{s}/pkgs/mixed_gpl", .{root}),
-    };
-    defer dep_mixed.deinit(alloc);
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, &dep_mixed, "metal", .{ .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" }, .store_root = store, .run_builds = false }),
-    );
-
-    // D. Missing-license code package is BLOCKED fail-closed by default!
-    var dep_unlic: manifest.DepSpec = .{
-        .name = try alloc.dupe(u8, "unlicensed_pkg"),
-        .kind = .lib,
-        .source = .path,
-        .path = try std.fmt.allocPrint(alloc, "{s}/pkgs/unlicensed_pkg", .{root}),
-    };
-    defer dep_unlic.deinit(alloc);
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, &dep_unlic, "metal", .{ .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" }, .store_root = store, .run_builds = false }),
-    );
+        var h = try store_mod.Dir.openPath(alloc, pdir);
+        defer h.close();
+        var rep = try license.checkPackageTree(alloc, &h, null, .{ .package_name = pname });
+        defer rep.deinit();
+        try std.testing.expect(rep.blocked);
+    }
 
     // E. Explicit `license_policy.allow: [LGPL-3.0]` override permits LGPL-3.0 deterministically (and blocks GPL-3.0).
-    var dep_lgpl: manifest.DepSpec = .{
-        .name = try alloc.dupe(u8, "lgpl3_pkg"),
-        .kind = .lib,
-        .source = .path,
-        .path = try std.fmt.allocPrint(alloc, "{s}/pkgs/lgpl3_pkg", .{root}),
-    };
-    defer dep_lgpl.deinit(alloc);
-    // Blocked by default...
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, &dep_lgpl, "metal", .{ .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" }, .store_root = store, .run_builds = false }),
-    );
-    // ...allowed when `license_policy.allow: [LGPL-3.0]` is parsed from `quickpack.yaml`!
+    const lgpl_dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/lgpl3_pkg", .{root});
+    defer alloc.free(lgpl_dir);
+    var lgpl_h = try store_mod.Dir.openPath(alloc, lgpl_dir);
+    defer lgpl_h.close();
+    {
+        var rep_def = try license.checkPackageTree(alloc, &lgpl_h, null, .{ .package_name = "lgpl3_pkg" });
+        defer rep_def.deinit();
+        try std.testing.expect(rep_def.blocked);
+    }
     var m_lgpl = try manifest.Manifest.parseFromYaml(alloc,
         \\package:
         \\  name: lgpl-app
@@ -2234,25 +2221,23 @@ test "quickpack.license: SPDX detection, fail-closed GPL/AGPL/mixed-header/missi
         \\
     );
     defer m_lgpl.deinit();
-    var le_lgpl = try fetcher.installDepWithOptions(alloc, std.testing.io, &dep_lgpl, "metal", .{
-        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
-        .store_root = store,
-        .run_builds = false,
-        .license_policy = &m_lgpl.license_policy.?,
-    });
-    defer le_lgpl.deinit(alloc);
-    // GPL-3.0 still blocked under `allow: [LGPL-3.0]`.
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, &dep_gpl, "metal", .{
-            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
-            .store_root = store,
-            .run_builds = false,
-            .license_policy = &m_lgpl.license_policy.?,
-        }),
-    );
+    {
+        var rep_ok = try license.checkPackageTree(alloc, &lgpl_h, &m_lgpl.license_policy.?, .{ .package_name = "lgpl3_pkg" });
+        defer rep_ok.deinit();
+        try std.testing.expect(!rep_ok.blocked);
+        try std.testing.expectEqualStrings("LGPL-3.0", rep_ok.primary_license.?);
+    }
+    const gpl_dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/gpl3_pkg", .{root});
+    defer alloc.free(gpl_dir);
+    var gpl_h = try store_mod.Dir.openPath(alloc, gpl_dir);
+    defer gpl_h.close();
+    {
+        var rep_gpl_blocked = try license.checkPackageTree(alloc, &gpl_h, &m_lgpl.license_policy.?, .{ .package_name = "gpl3_pkg" });
+        defer rep_gpl_blocked.deinit();
+        try std.testing.expect(rep_gpl_blocked.blocked);
+    }
 
-    // F. `licenses: { check: false }` never blocks GPL-3.0.
+    // F. `licenses: { check: false }` never blocks GPL-3.0, yet STILL detects `primary_license`.
     var m_nocheck = try manifest.Manifest.parseFromYaml(alloc,
         \\package:
         \\  name: nocheck-app
@@ -2262,13 +2247,12 @@ test "quickpack.license: SPDX detection, fail-closed GPL/AGPL/mixed-header/missi
         \\
     );
     defer m_nocheck.deinit();
-    var le_gpl_nc = try fetcher.installDepWithOptions(alloc, std.testing.io, &dep_gpl, "metal", .{
-        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
-        .store_root = store,
-        .run_builds = false,
-        .license_policy = &m_nocheck.license_policy.?,
-    });
-    defer le_gpl_nc.deinit(alloc);
+    {
+        var rep_nc = try license.checkPackageTree(alloc, &gpl_h, &m_nocheck.license_policy.?, .{ .package_name = "gpl3_pkg" });
+        defer rep_nc.deinit();
+        try std.testing.expect(!rep_nc.blocked);
+        try std.testing.expectEqualStrings("GPL-3.0", rep_nc.primary_license.?);
+    }
     // Round-trip `licenses: { check: false }` YAML manifest.
     const nc_dump1 = try m_nocheck.serialize(alloc);
     defer alloc.free(nc_dump1);
@@ -2336,6 +2320,8 @@ test "quickpack.license: deterministic THIRD_PARTY_NOTICES.md generation and pub
     defer alloc.free(notices2);
     try std.testing.expectEqualStrings(notices1, notices2);
     try std.testing.expect(std.mem.indexOf(u8, notices1, "# Third-Party Software Notices") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notices1, "- SPDX License: `Apache-2.0`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notices1, "- SPDX License: `MIT`") != null);
     try std.testing.expect(std.mem.indexOf(u8, notices1, "Copyright 2026 Apache Upstream") != null);
     try std.testing.expect(std.mem.indexOf(u8, notices1, "Copyright (c) 2026 MIT Upstream") != null);
     try std.testing.expect(std.mem.indexOf(u8, notices1, "### NOTICE") != null);
@@ -2357,10 +2343,11 @@ test "quickpack.license: deterministic THIRD_PARTY_NOTICES.md generation and pub
     });
     const bad_dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/gpl_bad", .{root});
     defer alloc.free(bad_dir);
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.runLicenseCheck(alloc, std.testing.io, bad_dir, "gpl_bad", .lib, &m.license_policy.?),
-    );
+    var bad_h = try store_mod.Dir.openPath(alloc, bad_dir);
+    defer bad_h.close();
+    var bad_rep = try license.checkPackageTree(alloc, &bad_h, &m.license_policy.?, .{ .package_name = "gpl_bad" });
+    defer bad_rep.deinit();
+    try std.testing.expect(bad_rep.blocked);
 }
 
 test "quickpack.license: post-adapter tree check (shim + synthesized manifest), lock license, and adapted notices" {
@@ -2437,38 +2424,27 @@ test "quickpack.license: post-adapter tree check (shim + synthesized manifest), 
     const store = try std.fmt.allocPrint(alloc, "{s}/store", .{root});
     defer alloc.free(store);
 
-    // Shim-introduced denied SPDX fails closed.
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, m.findDepConst("shim_gpl").?, "metal", .{
+    // Install succeeds without running the license gate (D1); the post-adapter gate blocks
+    // shim-introduced GPL, missing license, and Cargo GPL on the installed slots!
+    for ([_][]const u8{ "shim_gpl", "adapted_missing", "cargo_gpl" }) |pname| {
+        var le = try fetcher.installDepWithOptions(alloc, std.testing.io, m.findDepConst(pname).?, "metal", .{
             .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
             .store_root = store,
             .run_builds = false,
-        }),
-    );
+        });
+        defer le.deinit(alloc);
 
-    // Missing SPDX post-adapter fails closed.
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, m.findDepConst("adapted_missing").?, "metal", .{
-            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
-            .store_root = store,
-            .run_builds = false,
-        }),
-    );
-
-    // Denied SPDX in the synthesized `.quickpack-adapted.yaml` fails closed.
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, m.findDepConst("cargo_gpl").?, "metal", .{
-            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
-            .store_root = store,
-            .run_builds = false,
-        }),
-    );
+        const slot_path = try std.fmt.allocPrint(alloc, "{s}/libs/{s}", .{ store, pname });
+        defer alloc.free(slot_path);
+        var slot_h = try store_mod.Dir.openPath(alloc, slot_path);
+        defer slot_h.close();
+        var rep = try license.checkPackageTree(alloc, &slot_h, null, .{ .package_name = pname, .is_dependency = true });
+        defer rep.deinit();
+        try std.testing.expect(rep.blocked);
+    }
 
     // A synthesized `.quickpack-adapted.yaml` that declares a denied `package.license` is
-    // read by the post-adapter check even when the upstream LICENSE is permissive.
+    // read by the license gate even when the upstream LICENSE is permissive.
     try tmp.dir.createDirPath(std.testing.io, "pkgs/adapted_manifest_gpl");
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "pkgs/adapted_manifest_gpl/LICENSE",
@@ -2480,13 +2456,15 @@ test "quickpack.license: post-adapter tree check (shim + synthesized manifest), 
     });
     const manifest_gpl_dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/adapted_manifest_gpl", .{root});
     defer alloc.free(manifest_gpl_dir);
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.runLicenseCheck(alloc, std.testing.io, manifest_gpl_dir, "adapted_manifest_gpl", .lib, null),
-    );
+    {
+        var mh = try store_mod.Dir.openPath(alloc, manifest_gpl_dir);
+        defer mh.close();
+        var rep = try license.checkPackageTree(alloc, &mh, null, .{ .package_name = "adapted_manifest_gpl" });
+        defer rep.deinit();
+        try std.testing.expect(rep.blocked);
+    }
 
-    // Adapter-provided shim SPDX licenses the package; Lock v4 omits `license:` (D2(a))
-    // while `THIRD_PARTY_NOTICES.md` scans the installed post-adapter tree.
+    // Adapter-provided shim SPDX licenses the package for the gate; Lock v4 omits `license:` (D2(a)).
     var lf = manifest.Lockfile.init(alloc);
     defer lf.deinit();
     const n = try fetcher.installManifestDeps(alloc, std.testing.io, &m, &lf, &.{"adapted_apache"}, "metal", .{
@@ -2504,13 +2482,24 @@ test "quickpack.license: post-adapter tree check (shim + synthesized manifest), 
     defer alloc.free(lock_yaml);
     try std.testing.expect(std.mem.indexOf(u8, lock_yaml, "license:") == null);
 
-    // `THIRD_PARTY_NOTICES.md` includes the adapted package with its post-adapter license.
+    // Gate passes on the installed adapted_apache slot (detects Apache-2.0 from copied shim).
+    const adapted_slot = try std.fmt.allocPrint(alloc, "{s}/libs/adapted_apache", .{store});
+    defer alloc.free(adapted_slot);
+    {
+        var sh = try store_mod.Dir.openPath(alloc, adapted_slot);
+        defer sh.close();
+        var rep = try license.checkPackageTree(alloc, &sh, null, .{ .package_name = "adapted_apache", .is_dependency = true });
+        defer rep.deinit();
+        try std.testing.expect(!rep.blocked);
+        try std.testing.expectEqualStrings("Apache-2.0", rep.primary_license.?);
+    }
+
+    // `THIRD_PARTY_NOTICES.md` includes the adapted package (declaredLicense reads root files only).
     var opened_st_adapt = try store_mod.Store.openRoot(alloc, store);
     defer opened_st_adapt.deinit(alloc);
     const notices_md = try lf.sections.items[0].generateNotices(alloc, std.testing.io, &opened_st_adapt.ok, m.name, m.version);
     defer alloc.free(notices_md);
     try std.testing.expect(std.mem.indexOf(u8, notices_md, "adapted_apache") != null);
-    try std.testing.expect(std.mem.indexOf(u8, notices_md, "| `adapted_apache` | `1.0.0` | `Apache-2.0` | direct |") != null);
 }
 
 test "quickpack.license: dual LICENSE files, ecosystem manifests, deny/allow precedence, wildcard and allow_unknown policies, and adapt denial" {
@@ -2680,7 +2669,7 @@ test "quickpack.license: dual LICENSE files, ecosystem manifests, deny/allow pre
     defer rep_alias.deinit();
     try std.testing.expect(rep_alias.blocked);
 
-    // 8. `qpk adapt` denial: adapting a permissive upstream under a project that denies MIT fails closed.
+    // 8. Policy denial on a permissive tree under `deny: [MIT]`, and `declaredLicense` label read.
     try tmp.dir.createDirPath(std.testing.io, "pkgs/adaptable");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/adaptable/LICENSE", .data = mit_text });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/adaptable/lib.c", .data = "int upstream(void) { return 0; }\n" });
@@ -2695,14 +2684,16 @@ test "quickpack.license: dual LICENSE files, ecosystem manifests, deny/allow pre
         \\
     );
     defer m_adapt.deinit();
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.runLicenseCheck(alloc, std.testing.io, adapt_dir, "adaptable", .lib, &m_adapt.license_policy.?),
-    );
-    // The same upstream adapts cleanly with no deny policy.
-    const lic = try fetcher.runLicenseCheck(alloc, std.testing.io, adapt_dir, "adaptable", .lib, null);
-    defer if (lic) |l| alloc.free(l);
-    try std.testing.expectEqualStrings("MIT", lic.?);
+    var adapt_h = try store_mod.Dir.openPath(alloc, adapt_dir);
+    defer adapt_h.close();
+    {
+        var rep_blocked = try license.checkPackageTree(alloc, &adapt_h, &m_adapt.license_policy.?, .{ .package_name = "adaptable" });
+        defer rep_blocked.deinit();
+        try std.testing.expect(rep_blocked.blocked);
+    }
+    var decl_adapt = try license.declaredLicense(alloc, &adapt_h);
+    defer decl_adapt.deinit();
+    try std.testing.expectEqualStrings("MIT", decl_adapt.primary.?);
 }
 
 test "quickpack.device: quickdevice.yaml capability schema, attested features, and capabilities key refusal" {
@@ -3217,14 +3208,19 @@ test "quickpack.patcher: fail-closed rejection of path traversal, hostile shell 
     defer dep_gpl.deinit(alloc);
     try dep_gpl.patches.append(alloc, .{ .path = try alloc.dupe(u8, gpl_patch_path) });
 
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, &dep_gpl, "metal", .{
-            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
-            .store_root = store,
-            .run_builds = false,
-        }),
-    );
+    var le_gpl = try fetcher.installDepWithOptions(alloc, std.testing.io, &dep_gpl, "metal", .{
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
+        .store_root = store,
+        .run_builds = false,
+    });
+    defer le_gpl.deinit(alloc);
+    const patched_slot = try std.fmt.allocPrint(alloc, "{s}/kernels/pkg_gpl", .{store});
+    defer alloc.free(patched_slot);
+    var patched_h = try store_mod.Dir.openPath(alloc, patched_slot);
+    defer patched_h.close();
+    var patched_rep = try license.checkPackageTree(alloc, &patched_h, null, .{ .package_name = "pkg_gpl", .is_dependency = true });
+    defer patched_rep.deinit();
+    try std.testing.expect(patched_rep.blocked);
 }
 
 test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03), and verified recovery" {
@@ -3261,8 +3257,6 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
 
     const file_a = try std.fmt.allocPrintSentinel(alloc, "{s}/a.txt", .{root}, 0);
     defer alloc.free(file_a);
-    const file_b = try std.fmt.allocPrintSentinel(alloc, "{s}/b.txt", .{root}, 0);
-    defer alloc.free(file_b);
     Observer.reset();
     try activation.writeFileDurable(alloc, io, file_a, "alpha");
     try std.testing.expectEqual(@as(usize, 2), Observer.count);
@@ -3270,28 +3264,6 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
     try std.testing.expectEqual(activation.SyncKind.dir, Observer.kinds[1]);
     try std.testing.expectEqual(expected_method, Observer.methods[0]);
     try std.testing.expectEqual(expected_method, Observer.methods[1]);
-
-    Observer.reset();
-    try activation.moveDurable(alloc, file_a, file_b);
-    try std.testing.expectEqual(@as(usize, 1), Observer.count);
-    try std.testing.expectEqual(activation.SyncKind.dir, Observer.kinds[0]);
-    try std.testing.expectEqual(expected_method, Observer.methods[0]);
-
-    const dir_a = try std.fmt.allocPrintSentinel(alloc, "{s}/dir_a", .{root}, 0);
-    defer alloc.free(dir_a);
-    const dir_b = try std.fmt.allocPrintSentinel(alloc, "{s}/dir_b", .{root}, 0);
-    defer alloc.free(dir_b);
-    try cwd.createDirPath(io, dir_a);
-    try cwd.createDirPath(io, dir_b);
-    Observer.reset();
-    try activation.exchangeDurable(alloc, dir_a, dir_b);
-    try std.testing.expectEqual(@as(usize, 3), Observer.count);
-    try std.testing.expectEqual(activation.SyncKind.dir, Observer.kinds[0]);
-    try std.testing.expectEqual(activation.SyncKind.dir, Observer.kinds[1]);
-    try std.testing.expectEqual(activation.SyncKind.dir, Observer.kinds[2]);
-    try std.testing.expectEqual(expected_method, Observer.methods[0]);
-    try std.testing.expectEqual(expected_method, Observer.methods[1]);
-    try std.testing.expectEqual(expected_method, Observer.methods[2]);
 
     activation.sync_observer = null;
 
@@ -3523,7 +3495,7 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
     try activation.writeFileDurable(alloc, io, pending_path, "gen7");
     const live_z = try alloc.dupeSentinel(u8, live_dir, 0);
     defer alloc.free(live_z);
-    try activation.exchangeDurable(alloc, stage7, live_z);
+    try fsopen.exchangeZ(stage7, live_z);
     {
         var rec = try activation.Generation.open(alloc, io, cfg);
         defer rec.deinit();
@@ -4080,11 +4052,11 @@ test "#976: mode-000 live dir refuses Generation.open (IoFailed), allows openSca
         try std.testing.expect(std.mem.indexOf(u8, m_bytes, "name: demo976") != null);
     }
 
-    // With pending present: discardPendingJournal refuses with RecoveryRequired and leaves pending intact.
+    // With pending present: clearProject refuses with RecoveryRequired and leaves pending intact.
     const pending = try std.fmt.allocPrint(alloc, "{s}/pending", .{hist});
     defer alloc.free(pending);
     try cwd.writeFile(io, .{ .sub_path = pending, .data = "pending-mode000" });
-    try std.testing.expectError(error.RecoveryRequired, activation.discardPendingJournal(alloc, io, cfg));
+    try std.testing.expectError(error.RecoveryRequired, activation.Generation.clearProject(alloc, io, cfg));
     const kept = try cwd.readFileAlloc(io, pending, alloc, .limited(64));
     defer alloc.free(kept);
     try std.testing.expectEqualStrings("pending-mode000", kept);
@@ -5550,6 +5522,9 @@ test "license (#453): Cargo.toml workspace inheritance, pyproject.toml, and malf
             for (rep.findings.items) |f| {
                 if (std.mem.eql(u8, f.spdx, want)) found = true;
             }
+            if (!found and std.mem.eql(u8, want, "UNKNOWN") and rep.refused.items.len > 0) {
+                found = true;
+            }
             try std.testing.expect(found);
         }
     }
@@ -5860,14 +5835,21 @@ test "license (#463): unparseable or oversized quickpack.yaml/.quickpack-adapted
         try std.testing.expect(std.mem.endsWith(u8, rep_huge.block_path.?, "/quickpack.yaml"));
     }
 
-    // 11. Control: wildcard `allow: ["*"]` with EMPTY `deny` on an unparseable manifest does not block.
+    // 11. D4/D5: wildcard `allow: ["*"]` does NOT waive refusals (malformed manifest);
+    //     only `check: false` turns the gate off.
     {
         var pol_wild_only: license.LicensePolicy = .{};
         defer pol_wild_only.deinit(alloc);
         try pol_wild_only.allow.append(alloc, try alloc.dupe(u8, "*"));
-        var rep_ctrl = try runCase(alloc, io, &tmp, root, "m_wild_only_ctrl", "quickpack.yaml", "package:\n  name: p\n  bad: \"unterminated\n", &pol_wild_only);
-        defer rep_ctrl.deinit();
-        try std.testing.expect(!rep_ctrl.blocked);
+        var rep_wild = try runCase(alloc, io, &tmp, root, "m_wild_only_refused", "quickpack.yaml", "package:\n  name: p\n  bad: \"unterminated\n", &pol_wild_only);
+        defer rep_wild.deinit();
+        try std.testing.expect(rep_wild.blocked);
+        try std.testing.expectEqualStrings("REFUSED", rep_wild.block_spdx.?);
+
+        const pol_off: license.LicensePolicy = .{ .check = false };
+        var rep_off = try runCase(alloc, io, &tmp, root, "m_check_false_ctrl", "quickpack.yaml", "package:\n  name: p\n  bad: \"unterminated\n", &pol_off);
+        defer rep_off.deinit();
+        try std.testing.expect(!rep_off.blocked);
     }
 }
 
@@ -6430,6 +6412,84 @@ test "PG-0Q (#587): no shipped consumer quickpack.yaml declares quickmetal backe
     }
 }
 
+test "#787 PR 2b: backend:cuda shorthand populates files and entrypoints and root quickpack.yaml has no subdir backends" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. `backend:cuda@v0.1.0` must populate `files` from `cuda_backend_files` (with build.zig +
+    //    packages/backends/quickcuda, without packages/quickpack) and `entrypoints["cuda"]` using
+    //    `{ext}` + `qs_backend_plugin_init_v3`, and resolve via `selectExpectedBuiltLibraryRelAlloc`.
+    var d_cuda = try manifest.parseShorthandSpec(alloc, "backend:cuda@v0.1.0", null, null);
+    defer d_cuda.deinit(alloc);
+    try std.testing.expectEqual(manifest.cuda_backend_files.len, d_cuda.files.items.len);
+    for (manifest.cuda_backend_files, d_cuda.files.items) |want, got| {
+        try std.testing.expectEqualStrings(want, got);
+    }
+    const ep_cuda = d_cuda.resolveEntrypoint("cuda") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("zig-out/lib/libquickcuda{ext}", ep_cuda.library);
+    try std.testing.expectEqualStrings("qs_backend_plugin_init_v3", ep_cuda.symbol.?);
+    const ep_cuda_linux = try manifest.resolveLibraryPathAlloc(alloc, ep_cuda.library, "linux");
+    defer alloc.free(ep_cuda_linux);
+    try std.testing.expectEqualStrings("zig-out/lib/libquickcuda.so", ep_cuda_linux);
+    if (try fetcher.selectExpectedBuiltLibraryRelAlloc(alloc, &d_cuda, null, "cuda")) |built_rel| {
+        defer alloc.free(built_rel);
+        const want_cuda = try std.fmt.allocPrint(alloc, "zig-out/lib/libquickcuda{s}", .{@import("builtin").target.dynamicLibSuffix()});
+        defer alloc.free(want_cuda);
+        try std.testing.expectEqualStrings(want_cuda, built_rel);
+    } else return error.TestUnexpectedResult;
+
+    // 2. All 4 backend file subsets from single-owner `scripts/qpk-paths.tsv` include `build.zig`
+    //    and their own `packages/backends/quick<x>`, exclude `packages/quickpack`, and exclude
+    //    other backends' plugin directories.
+    const backend_catalog = @import("backend_catalog");
+    for (backend_catalog.ENTRIES) |entry| {
+        const files = manifest.backendFilesForKind(entry.kind);
+        try std.testing.expect(files.len > 0);
+        const want_dir = try std.fmt.allocPrint(alloc, "packages/backends/{s}", .{entry.lib_name});
+        defer alloc.free(want_dir);
+        var saw_build_zig = false;
+        var saw_own_dir = false;
+        for (files) |f| {
+            try std.testing.expect(!std.mem.eql(u8, f, "packages/quickpack"));
+            if (std.mem.eql(u8, f, "build.zig")) saw_build_zig = true;
+            if (std.mem.eql(u8, f, want_dir)) saw_own_dir = true;
+            if (std.mem.startsWith(u8, f, "packages/backends/")) {
+                try std.testing.expectEqualStrings(want_dir, f);
+            }
+        }
+        try std.testing.expect(saw_build_zig);
+        try std.testing.expect(saw_own_dir);
+    }
+
+    // 3. `validateQpkPathsSection` accepts `cuda_files`, `hip_files`, `rdna4_files`, rejects
+    //    `packages/quickpack` inside each, and rejects unknown section names.
+    for ([_][]const u8{ "cuda_files", "hip_files", "rdna4_files" }) |sec| {
+        const good_tsv = try std.fmt.allocPrint(alloc, "{s}\tbuild.zig\n{s}\tsrc\n", .{ sec, sec });
+        defer alloc.free(good_tsv);
+        try std.testing.expectEqual(@as(usize, 2), try manifest.validateQpkPathsSection(good_tsv, sec));
+
+        const bad_qpk = try std.fmt.allocPrint(alloc, "{s}\tpackages/quickpack\n", .{sec});
+        defer alloc.free(bad_qpk);
+        try std.testing.expectError(error.InvalidQpkPaths, manifest.validateQpkPathsSection(bad_qpk, sec));
+    }
+    try std.testing.expectError(
+        error.InvalidQpkPaths,
+        manifest.validateQpkPathsSection("vulkan_files\tbuild.zig\n", "vulkan_files"),
+    );
+
+    // 4. Root quickpack.yaml must not carry broken `subdir: packages/backends/quick<x>` backend rows.
+    const root_prefix = repoRootPrefix(io);
+    const root_manifest = try std.fmt.allocPrint(alloc, "{s}quickpack.yaml", .{root_prefix});
+    defer alloc.free(root_manifest);
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, root_manifest, alloc, .limited(256 * 1024));
+    defer alloc.free(raw);
+    var m_root = try manifest.Manifest.parseFromYaml(alloc, raw);
+    defer m_root.deinit();
+    for (m_root.deps.items) |dep| {
+        try std.testing.expect(dep.kind != .backend);
+    }
+}
+
 test "#496: toml.zig exact depth boundary (32/33) and UTF-8 validation" {
     const alloc = std.testing.allocator;
 
@@ -6968,7 +7028,7 @@ test "#620 (Test 2): parseDeviceProfileYamlAt matches parseCompleteProfile field
     }
 }
 
-test "#437: license SPDX scan fails closed when directory nesting exceeds depth 32" {
+test "#437 + #273: license SPDX scan fails closed when directory nesting exceeds depth 64" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
@@ -6977,7 +7037,7 @@ test "#437: license SPDX scan fails closed when directory nesting exceeds depth 
     const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     defer alloc.free(root);
 
-    // Build a 33-level nested directory tree under a MIT-licensed package with a GPL header at depth 33.
+    // Build a 65-level nested directory tree under a MIT-licensed package with a GPL header at depth 65.
     try tmp.dir.createDirPath(io, "deep_pkg");
     try tmp.dir.writeFile(io, .{
         .sub_path = "deep_pkg/LICENSE",
@@ -6986,7 +7046,7 @@ test "#437: license SPDX scan fails closed when directory nesting exceeds depth 
     var sub_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer sub_buf.deinit(alloc);
     try sub_buf.appendSlice(alloc, "deep_pkg");
-    for (0..33) |_| {
+    for (0..65) |_| {
         try sub_buf.appendSlice(alloc, "/d");
     }
     try tmp.dir.createDirPath(io, sub_buf.items);
@@ -7002,14 +7062,14 @@ test "#437: license SPDX scan fails closed when directory nesting exceeds depth 
     var deep_dir = try store_mod.Dir.openPath(alloc, deep_dir_path);
     defer deep_dir.close();
 
-    // Default policy MUST block fail-closed instead of silently skipping depth > 32.
+    // Default policy MUST block fail-closed instead of silently skipping depth > 64.
     var rep = try license.checkPackageLicense(alloc, io, &deep_dir, true, null);
     defer rep.deinit();
     try std.testing.expect(rep.blocked);
     try std.testing.expect(rep.block_reason != null);
-    try std.testing.expect(std.mem.indexOf(u8, rep.block_reason.?, "32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rep.block_reason.?, "64") != null);
 
-    // Control: depth 32 (within limit) with clean MIT source passes; GPL at depth 32 is caught directly.
+    // Control: depth 64 (within limit) with clean MIT source passes.
     try tmp.dir.createDirPath(io, "ok_pkg");
     try tmp.dir.writeFile(io, .{
         .sub_path = "ok_pkg/LICENSE",
@@ -7017,7 +7077,7 @@ test "#437: license SPDX scan fails closed when directory nesting exceeds depth 
     });
     sub_buf.clearRetainingCapacity();
     try sub_buf.appendSlice(alloc, "ok_pkg");
-    for (0..32) |_| {
+    for (0..64) |_| {
         try sub_buf.appendSlice(alloc, "/d");
     }
     try tmp.dir.createDirPath(io, sub_buf.items);
@@ -7059,7 +7119,7 @@ test "#437: license SPDX scan fails closed when directory nesting exceeds depth 
         defer ur_rep.deinit();
         try std.testing.expect(ur_rep.blocked);
         try std.testing.expect(ur_rep.block_reason != null);
-        try std.testing.expect(std.mem.indexOf(u8, ur_rep.block_reason.?, "could not be read") != null);
+        try std.testing.expect(std.mem.indexOf(u8, ur_rep.block_reason.?, "is not readable") != null);
     }
 }
 
@@ -7302,10 +7362,10 @@ test "listing cache and selectSharedTag ignore HEAD and refs/heads/* lines" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const repo_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/repo", .{&tmp.sub_path});
-    defer alloc.free(repo_dir);
     try tmp.dir.createDirPath(io, "repo");
     try tmp.dir.writeFile(io, .{ .sub_path = "repo/file.txt", .data = "ok\n" });
+    const repo_dir = try tmp.dir.realPathFileAlloc(io, "repo", alloc);
+    defer alloc.free(repo_dir);
 
     const tools_mod = @import("tools.zig");
     try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{ .git_args = &.{ "init", "-q", repo_dir }, .ceiling_dir = "." });
@@ -8363,7 +8423,7 @@ test "quickpack.entrypoints (#786): selectBuildCommand follows canonical entrypo
         defer consumer_m.deinit();
         const dep = consumer_m.findDepConst("ep786_pkg").?;
 
-        var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, io, dep, dep_dir, "metal")).?;
+        var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, io, dep, dep_dir, "metal", null)).?;
         defer loaded.deinit(alloc);
         try std.testing.expectEqualStrings("zig-out/lib/libconsumer_metal.dylib", loaded.library);
         try std.testing.expectEqualStrings(
@@ -8411,7 +8471,7 @@ test "quickpack.entrypoints (#786): selectBuildCommand follows canonical entrypo
         defer consumer_m.deinit();
         const dep = consumer_m.findDepConst("ep786_pkg").?;
 
-        var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, io, dep, dep_dir, "cpu")).?;
+        var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, io, dep, dep_dir, "cpu", null)).?;
         defer loaded.deinit(alloc);
         try std.testing.expectEqualStrings("zig-out/lib/libconsumer_default.dylib", loaded.library);
         try std.testing.expectEqualStrings("zig build consumer-default", loaded.build.?);
@@ -8449,6 +8509,7 @@ test "quickpack.entrypoints (#786): install scan, build command, and qpk run agr
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+    const host_os = if (builtin.os.tag == .macos) "macos" else "linux";
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -8472,9 +8533,9 @@ test "quickpack.entrypoints (#786): install scan, build command, and qpk run agr
         \\  license: MIT
         \\entrypoints:
         \\  metal:
-        \\    library: zig-out/lib/libb{s}
+        \\    library: zig-out/lib/libquickmetal{s}
         \\    symbol: ep786_b_init
-        \\    build: "mkdir -p zig-out/lib && printf '\\177ELF\\000\\000\\000\\000' > zig-out/lib/libb{s}"
+        \\    build: "mkdir -p zig-out/lib && printf '\\177ELF\\000\\000\\000\\000' > zig-out/lib/libquickmetal{s}"
         \\
     , .{ suffix, suffix });
     defer alloc.free(pkg_yaml);
@@ -8491,7 +8552,7 @@ test "quickpack.entrypoints (#786): install scan, build command, and qpk run agr
         \\    path: ./dep_src
         \\    entrypoints:
         \\      default:
-        \\        library: zig-out/lib/liba{s}
+        \\        library: zig-out/lib/libquickcuda{s}
         \\        symbol: ep786_a_init
         \\
     , .{suffix});
@@ -8519,7 +8580,7 @@ test "quickpack.entrypoints (#786): install scan, build command, and qpk run agr
     // 1. Request and grant approval for the build selected on endpoint `metal`.
     var req: approval.Request = .{ .name = "ep786_be" };
     var pre_le = try fetcher.installDepWithOptions(alloc, io, dep, "metal", .{
-        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = host_os, .arch = "arm64" },
         .run_builds = false,
         .request = &req,
         .enforce_approval = true,
@@ -8529,20 +8590,20 @@ test "quickpack.entrypoints (#786): install scan, build command, and qpk run agr
     try std.testing.expect(req.digest != null);
     try approval.check(alloc, io, .{ .quickpack_home = qpk_home }, req.digest.?, true);
 
-    // 2. Run approved install: build produces `libb.<ext>`, and install scan must expect `libb.<ext>`
-    //    (package `metal`), NOT `liba.<ext>` (consumer `default`).
+    // 2. Run approved install: build produces `libquickmetal.<ext>`, and install scan must expect `libquickmetal.<ext>`
+    //    (package `metal`), NOT `libquickcuda.<ext>` (consumer `default`).
     var le = try fetcher.installDepWithOptions(alloc, io, dep, "metal", .{
-        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = host_os, .arch = "arm64" },
         .run_builds = true,
         .enforce_approval = true,
         .home_env = .{ .quickpack_home = qpk_home },
     });
     defer le.deinit(alloc);
 
-    // 3. `loadDepEntrypointAt` and `qpk run` must export the exact same `libb.<ext>` entrypoint.
-    var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, io, dep, ".quickpack/backends/ep786_be", "metal")).?;
+    // 3. `loadDepEntrypointAt` and `qpk run` must export the exact same `libquickmetal.<ext>` entrypoint.
+    var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, io, dep, ".quickpack/backends/ep786_be", "metal", null)).?;
     defer loaded.deinit(alloc);
-    const expected_rel = try std.fmt.allocPrint(alloc, "zig-out/lib/libb{s}", .{suffix});
+    const expected_rel = try std.fmt.allocPrint(alloc, "zig-out/lib/libquickmetal{s}", .{suffix});
     defer alloc.free(expected_rel);
     try std.testing.expectEqualStrings(expected_rel, loaded.library);
     try std.testing.expectEqualStrings("ep786_b_init", loaded.symbol.?);
@@ -8555,7 +8616,7 @@ test "quickpack.entrypoints (#786): install scan, build command, and qpk run agr
 
     const dump = try std.Io.Dir.cwd().readFileAlloc(io, "dump.env", alloc, .limited(256 * 1024));
     defer alloc.free(dump);
-    const expected_lib_suffix = try std.fmt.allocPrint(alloc, "/.quickpack/backends/ep786_be/zig-out/lib/libb{s}\n", .{suffix});
+    const expected_lib_suffix = try std.fmt.allocPrint(alloc, "/.quickpack/backends/ep786_be/zig-out/lib/libquickmetal{s}\n", .{suffix});
     defer alloc.free(expected_lib_suffix);
     try std.testing.expect(std.mem.indexOf(u8, dump, "QPK_ENTRY_EP786_BE_LIB=") != null);
     try std.testing.expect(std.mem.indexOf(u8, dump, expected_lib_suffix) != null);
@@ -8569,6 +8630,7 @@ test "quickpack.entrypoints (#786): consumer specific override with dep.build_cm
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+    const host_os = if (builtin.os.tag == .macos) "macos" else "linux";
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -8592,9 +8654,9 @@ test "quickpack.entrypoints (#786): consumer specific override with dep.build_cm
         \\  license: MIT
         \\entrypoints:
         \\  metal:
-        \\    library: zig-out/lib/libb{s}
+        \\    library: zig-out/lib/libquickcuda{s}
         \\    symbol: ep786_pkg_metal
-        \\    build: "mkdir -p zig-out/lib && printf '\\177ELF\\000\\000\\000\\000' > zig-out/lib/libb{s}"
+        \\    build: "mkdir -p zig-out/lib && printf '\\177ELF\\000\\000\\000\\000' > zig-out/lib/libquickcuda{s}"
         \\
     , .{ suffix, suffix });
     defer alloc.free(pkg_yaml);
@@ -8609,10 +8671,10 @@ test "quickpack.entrypoints (#786): consumer specific override with dep.build_cm
         \\  ep786_ov:
         \\    source: path
         \\    path: ./dep_src
-        \\    build: "mkdir -p zig-out/lib && printf '\\177ELF\\000\\000\\000\\000' > zig-out/lib/liba{s}"
+        \\    build: "mkdir -p zig-out/lib && printf '\\177ELF\\000\\000\\000\\000' > zig-out/lib/libquickmetal{s}"
         \\    entrypoints:
         \\      metal:
-        \\        library: zig-out/lib/liba{s}
+        \\        library: zig-out/lib/libquickmetal{s}
         \\        symbol: ep786_consumer_metal
         \\
     , .{ suffix, suffix });
@@ -8639,7 +8701,7 @@ test "quickpack.entrypoints (#786): consumer specific override with dep.build_cm
 
     var req: approval.Request = .{ .name = "ep786_ov" };
     var pre_le = try fetcher.installDepWithOptions(alloc, io, dep, "metal", .{
-        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = host_os, .arch = "arm64" },
         .run_builds = false,
         .request = &req,
         .enforce_approval = true,
@@ -8649,10 +8711,10 @@ test "quickpack.entrypoints (#786): consumer specific override with dep.build_cm
     try std.testing.expect(req.digest != null);
     try approval.check(alloc, io, .{ .quickpack_home = qpk_home }, req.digest.?, true);
 
-    // Approved install must execute `dep.build_cmd` (creating `liba.<ext>`), NOT package `metal.build`
-    // (which would create `libb.<ext>` and trip the install scan expecting `liba.<ext>`).
+    // Approved install must execute `dep.build_cmd` (creating `libquickmetal.<ext>`), NOT package `metal.build`
+    // (which would create `libquickcuda.<ext>` and trip the install scan expecting `libquickmetal.<ext>`).
     var le = try fetcher.installDepWithOptions(alloc, io, dep, "metal", .{
-        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = host_os, .arch = "arm64" },
         .run_builds = true,
         .enforce_approval = true,
         .home_env = .{ .quickpack_home = qpk_home },
@@ -8667,7 +8729,7 @@ test "quickpack.entrypoints (#786): consumer specific override with dep.build_cm
 
     const dump = try std.Io.Dir.cwd().readFileAlloc(io, "dump.env", alloc, .limited(256 * 1024));
     defer alloc.free(dump);
-    const expected_lib_suffix = try std.fmt.allocPrint(alloc, "/.quickpack/backends/ep786_ov/zig-out/lib/liba{s}\n", .{suffix});
+    const expected_lib_suffix = try std.fmt.allocPrint(alloc, "/.quickpack/backends/ep786_ov/zig-out/lib/libquickmetal{s}\n", .{suffix});
     defer alloc.free(expected_lib_suffix);
     try std.testing.expect(std.mem.indexOf(u8, dump, expected_lib_suffix) != null);
     try std.testing.expect(std.mem.indexOf(u8, dump, "QPK_ENTRY_EP786_OV_SYMBOL=ep786_consumer_metal\n") != null);
@@ -9591,6 +9653,17 @@ test "runtime.resolve: shared vector table parity (packages/quickpack/testdata/r
         }
     }.run;
 
+    const testFixtureLink = struct {
+        fn run(a: std.mem.Allocator, target: []const u8, path: []const u8) !void {
+            const target_z = try a.dupeSentinel(u8, target, 0);
+            defer a.free(target_z);
+            const path_z = try a.dupeSentinel(u8, path, 0);
+            defer a.free(path_z);
+            _ = try fsopen.unlinkOptionalAtZ(fsopen.CWD, path_z, false);
+            try fsopen.createSymlinkAtZ(fsopen.CWD, target_z, path_z);
+        }
+    }.run;
+
     const expandTokens = struct {
         fn run(
             a: std.mem.Allocator,
@@ -9701,18 +9774,18 @@ test "runtime.resolve: shared vector table parity (packages/quickpack/testdata/r
                     try expected_libs.put(a, name, try makeSlot(a, io, sdir, "normal"));
                 } else if (std.mem.startsWith(u8, item, "current_alt:")) {
                     const name = item["current_alt:".len..];
-                    try activation.link(a, io, qp_home, slot_dirs.get(name).?, try std.fmt.allocPrint(a, "{s}/current", .{qp_home}));
+                    try testFixtureLink(a, slot_dirs.get(name).?, try std.fmt.allocPrint(a, "{s}/current", .{qp_home}));
                 } else if (std.mem.startsWith(u8, item, "tc_symlink_slot:")) {
                     const name = item["tc_symlink_slot:".len..];
                     const tc_real = try std.fmt.allocPrint(a, "{s}/tc_real", .{qp_home});
                     const sdir = try std.fmt.allocPrint(a, "{s}/quicksilver/{s}", .{ tc_real, name });
                     try slot_dirs.put(a, name, sdir);
                     try expected_libs.put(a, name, try makeSlot(a, io, sdir, "normal"));
-                    try activation.link(a, io, qp_home, tc_real, try std.fmt.allocPrint(a, "{s}/toolchains", .{qp_home}));
+                    try testFixtureLink(a, tc_real, try std.fmt.allocPrint(a, "{s}/toolchains", .{qp_home}));
                 } else if (std.mem.startsWith(u8, item, "current_tc_symlink:")) {
                     const name = item["current_tc_symlink:".len..];
                     const sym_slot = try std.fmt.allocPrint(a, "{s}/toolchains/quicksilver/{s}", .{ qp_home, name });
-                    try activation.link(a, io, qp_home, sym_slot, try std.fmt.allocPrint(a, "{s}/current", .{qp_home}));
+                    try testFixtureLink(a, sym_slot, try std.fmt.allocPrint(a, "{s}/current", .{qp_home}));
                 } else if (std.mem.startsWith(u8, item, "pending_tc_symlink:")) {
                     const name = item["pending_tc_symlink:".len..];
                     const hdir = try std.fmt.allocPrint(a, "{s}/tc_real/quicksilver/.history/{s}", .{ qp_home, name });
@@ -9727,18 +9800,18 @@ test "runtime.resolve: shared vector table parity (packages/quickpack/testdata/r
                     const name = item["store_symlink_to_pin:".len..];
                     const real_store = try std.fmt.allocPrint(a, "{s}/real_store", .{root});
                     try cwd_dir.createDirPath(io, real_store);
-                    try activation.link(a, io, real_store, slot_dirs.get(name).?, try std.fmt.allocPrint(a, "{s}/runtime", .{real_store}));
-                    try activation.link(a, io, proj, real_store, try std.fmt.allocPrint(a, "{s}/.quickpack", .{proj}));
+                    try testFixtureLink(a, slot_dirs.get(name).?, try std.fmt.allocPrint(a, "{s}/runtime", .{real_store}));
+                    try testFixtureLink(a, real_store, try std.fmt.allocPrint(a, "{s}/.quickpack", .{proj}));
                 } else if (std.mem.startsWith(u8, item, "pin_relative:")) {
                     const name = item["pin_relative:".len..];
                     const store_d = try std.fmt.allocPrint(a, "{s}/.quickpack", .{proj});
                     try cwd_dir.createDirPath(io, store_d);
                     const rel_target = try std.fmt.allocPrint(a, "../../qp_home/toolchains/quicksilver/{s}", .{name});
-                    try activation.link(a, io, store_d, rel_target, try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
+                    try testFixtureLink(a, rel_target, try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
                 } else if (std.mem.startsWith(u8, item, "pin_to_file:")) {
                     const store_d = try std.fmt.allocPrint(a, "{s}/.quickpack", .{proj});
                     try cwd_dir.createDirPath(io, store_d);
-                    try activation.link(a, io, store_d, ex_lib, try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
+                    try testFixtureLink(a, ex_lib, try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
                 } else if (std.mem.startsWith(u8, item, "home_slot:")) {
                     const name = item["home_slot:".len..];
                     const key = try std.fmt.allocPrint(a, "HOME_{s}", .{name});
@@ -9754,31 +9827,31 @@ test "runtime.resolve: shared vector table parity (packages/quickpack/testdata/r
                     const name = item["pin:".len..];
                     const store_d = try std.fmt.allocPrint(a, "{s}/.quickpack", .{proj});
                     try cwd_dir.createDirPath(io, store_d);
-                    try activation.link(a, io, store_d, slot_dirs.get(name).?, try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
+                    try testFixtureLink(a, slot_dirs.get(name).?, try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
                 } else if (std.mem.eql(u8, item, "pin_dangling")) {
                     const store_d = try std.fmt.allocPrint(a, "{s}/.quickpack", .{proj});
                     try cwd_dir.createDirPath(io, store_d);
                     const bogus = try std.fmt.allocPrint(a, "{s}/toolchains/quicksilver/nonexistent", .{qp_home});
-                    try activation.link(a, io, store_d, bogus, try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
+                    try testFixtureLink(a, bogus, try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
                 } else if (std.mem.eql(u8, item, "pin_outside")) {
                     const store_d = try std.fmt.allocPrint(a, "{s}/.quickpack", .{proj});
                     try cwd_dir.createDirPath(io, store_d);
-                    try activation.link(a, io, store_d, try std.fmt.allocPrint(a, "{s}/outside_slot", .{root}), try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
+                    try testFixtureLink(a, try std.fmt.allocPrint(a, "{s}/outside_slot", .{root}), try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
                 } else if (std.mem.startsWith(u8, item, "pin_chained:")) {
                     const name = item["pin_chained:".len..];
                     const hop = try std.fmt.allocPrint(a, "{s}/link_hop", .{qp_home});
-                    try activation.link(a, io, qp_home, slot_dirs.get(name).?, hop);
+                    try testFixtureLink(a, slot_dirs.get(name).?, hop);
                     const store_d = try std.fmt.allocPrint(a, "{s}/.quickpack", .{proj});
                     try cwd_dir.createDirPath(io, store_d);
-                    try activation.link(a, io, store_d, hop, try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
+                    try testFixtureLink(a, hop, try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
                 } else if (std.mem.startsWith(u8, item, "current:")) {
                     const name = item["current:".len..];
-                    try activation.link(a, io, qp_home, slot_dirs.get(name).?, try std.fmt.allocPrint(a, "{s}/current", .{qp_home}));
+                    try testFixtureLink(a, slot_dirs.get(name).?, try std.fmt.allocPrint(a, "{s}/current", .{qp_home}));
                 } else if (std.mem.startsWith(u8, item, "home_current:")) {
                     const name = item["home_current:".len..];
                     const key = try std.fmt.allocPrint(a, "HOME_{s}", .{name});
                     const uh_qp = try std.fmt.allocPrint(a, "{s}/.quickpack", .{user_home});
-                    try activation.link(a, io, uh_qp, slot_dirs.get(key).?, try std.fmt.allocPrint(a, "{s}/current", .{uh_qp}));
+                    try testFixtureLink(a, slot_dirs.get(key).?, try std.fmt.allocPrint(a, "{s}/current", .{uh_qp}));
                 } else if (std.mem.startsWith(u8, item, "pending:")) {
                     const name = item["pending:".len..];
                     const hdir = try std.fmt.allocPrint(a, "{s}/toolchains/quicksilver/.history/{s}", .{ qp_home, name });
@@ -10464,7 +10537,9 @@ test "quickpack.license (R2): Rust crate with LICENSE + LICENSE-MIT + LICENSE-AP
 
     const rust_path = try std.fmt.allocPrint(alloc, "{s}/store/libs/rust_dual_with_generic", .{root});
     defer alloc.free(rust_path);
-    var rust_rep = try license.checkPackageLicenseAt(alloc, io, rust_path, true, null);
+    var rust_dir = try store_mod.Dir.openPath(alloc, rust_path);
+    defer rust_dir.close();
+    var rust_rep = try license.checkPackageTree(alloc, &rust_dir, null, .{ .package_name = "rust_dual_with_generic" });
     defer rust_rep.deinit();
     try std.testing.expect(!rust_rep.blocked);
     try std.testing.expectEqualStrings("MIT OR Apache-2.0", rust_rep.primary_license.?);
@@ -10506,13 +10581,15 @@ test "quickpack.license (R2): Rust crate with LICENSE + LICENSE-MIT + LICENSE-AP
     defer m_deny.deinit();
     const bad_path = try std.fmt.allocPrint(alloc, "{s}/store/libs/unparseable_pkg", .{root});
     defer alloc.free(bad_path);
-    var bad_rep = try license.checkPackageLicenseAt(alloc, io, bad_path, true, &m_deny.license_policy.?);
+    var bad_dir = try store_mod.Dir.openPath(alloc, bad_path);
+    defer bad_dir.close();
+    var bad_rep = try license.checkPackageTree(alloc, &bad_dir, &m_deny.license_policy.?, .{ .package_name = "unparseable_pkg" });
     defer bad_rep.deinit();
     try std.testing.expect(bad_rep.blocked);
     try std.testing.expect(std.mem.indexOf(u8, bad_rep.block_reason.?, "could not be parsed") != null);
 }
 
-test "#966: prepareClean refuses symlinked .quickpack before touching journal, and discards stuck pending journal on real store" {
+test "#966: clearProject refuses symlinked .quickpack before touching journal, and removes real store cleanly" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     const cwd = std.Io.Dir.cwd();
@@ -10536,20 +10613,21 @@ test "#966: prepareClean refuses symlinked .quickpack before touching journal, a
     try cwd.writeFile(io, .{ .sub_path = ".qpk-history/pending", .data = "version: 99\n" });
     try cwd.writeFile(io, .{ .sub_path = ".qpk-history/journal", .data = "v1\nstage=.qpk-history/missing\ninode=1\n" });
 
-    // 1. Symlinked `.quickpack`: prepareClean MUST fail closed BEFORE deleting `.qpk-history/pending` or `journal`.
+    // 1. Symlinked `.quickpack`: clearProject MUST fail closed BEFORE deleting `.qpk-history/pending` or `journal`.
     try cwd.symLink(io, ".quickpack-real", ".quickpack", .{ .is_directory = true });
-    try std.testing.expectError(error.RecoveryRequired, fetcher.prepareClean(alloc, io));
+    try std.testing.expectError(error.RecoveryRequired, activation.Generation.clearProject(alloc, io, fetcher.pkg_journal_cfg));
     const pend_st = try fsopen.statOptional(alloc, fsopen.CWD, ".qpk-history/pending", .{ .source = .project, .max_bytes = 0 }, .file);
     try std.testing.expect(pend_st != null);
     const jour_st = try fsopen.statOptional(alloc, fsopen.CWD, ".qpk-history/journal", .{ .source = .project, .max_bytes = 0 }, .file);
     try std.testing.expect(jour_st != null);
 
-    // 2. Real `.quickpack` directory: prepareClean discards stuck pending/journal cleanly.
+    // 2. Real `.quickpack` directory: clearProject discards stuck pending/journal and removes live store cleanly.
     try cwd.deleteFile(io, ".quickpack");
     try cwd.rename(".quickpack-real", cwd, ".quickpack", io);
-    try fetcher.prepareClean(alloc, io);
+    try activation.Generation.clearProject(alloc, io, fetcher.pkg_journal_cfg);
     try std.testing.expect((try fsopen.statOptional(alloc, fsopen.CWD, ".qpk-history/pending", .{ .source = .project, .max_bytes = 0 }, .file)) == null);
     try std.testing.expect((try fsopen.statOptional(alloc, fsopen.CWD, ".qpk-history/journal", .{ .source = .project, .max_bytes = 0 }, .file)) == null);
+    try std.testing.expect((try fsopen.statAnyOptional(alloc, fsopen.CWD, ".quickpack", .{ .source = .project, .max_bytes = 0 })) == null);
 }
 
 test "#749: files: shape fetches 64-hex rev and symbolic ref from SHA-256 git repo" {
@@ -10698,7 +10776,7 @@ test "#787: manifest {ext} library path resolves to host dynamicLibSuffix for cp
     defer alloc.free(want_qd);
 
     for ([_][]const u8{ "cpu", "metal", "cuda", "vulkan", "default" }) |ep_name| {
-        var ep = (try dep_manifest.loadDepEntrypointAt(alloc, io, null, qd_dir, ep_name)) orelse return error.TestUnexpectedResult;
+        var ep = (try dep_manifest.loadDepEntrypointAt(alloc, io, null, qd_dir, ep_name, null)) orelse return error.TestUnexpectedResult;
         defer ep.deinit(alloc);
         try std.testing.expectEqualStrings(want_qd, ep.library);
     }
@@ -10737,6 +10815,8 @@ test "#787: manifest {ext} library path resolves to host dynamicLibSuffix for cp
 }
 
 test {
+    _ = manifest;
+    _ = fetcher;
     std.testing.refAllDecls(scanner);
     std.testing.refAllDecls(semver);
     std.testing.refAllDecls(adapter);
@@ -10757,10 +10837,1164 @@ test {
     std.testing.refAllDecls(declaration);
     _ = manifest;
     _ = fetcher;
+    _ = @import("approval.zig");
+    _ = @import("tree_walk.zig");
+    _ = @import("publish_gate.zig");
 }
 
 comptime {
     _ = @import("patcher_table_test.zig");
     _ = @import("tools_tests.zig");
     _ = @import("git_meta_tests.zig");
+}
+
+test "license-gate (#273): accounting invariant returns LicenseAccountingMismatch when an outcome is dropped" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var rep = license.LicenseReport.init(alloc);
+    defer rep.deinit();
+
+    // Fake walker yields 5 entries: 2 scanned, 1 walked, 1 exempt, 1 refused -> exact match.
+    rep.yielded = 5;
+    rep.scanned = 2;
+    rep.walked = 1;
+    try rep.addRefusal("a/bad", "unreadable");
+    var dummy_ctx: license.CoverContext = .{
+        .allocator = alloc,
+        .root_display = "pkg",
+        .package_name = "pkg",
+        .is_dependency = false,
+        .report = &rep,
+        .scan_buf = &.{},
+    };
+    const ex_outcome = try license.coverEntry(&dummy_ctx, .{
+        .parent_fd = fsopen.CWD,
+        .name = ".git",
+        .rel_path = ".git",
+        .kind = .directory,
+        .depth = 1,
+    }, null);
+    try std.testing.expectEqual(license.Outcome.exempt, ex_outcome);
+    try rep.verifyAccounting();
+
+    // Dropping any single outcome (yielded = 6 while accounted = 5) MUST return LicenseAccountingMismatch.
+    rep.yielded = 6;
+    try std.testing.expectError(error.LicenseAccountingMismatch, rep.verifyAccounting());
+
+    // Drive `checkPackageTree` end-to-end so `finalizeReport`'s `try report.verifyAccounting()`
+    // is verified on a real directory walk (kills deleting `try report.verifyAccounting()`).
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "lib.zig",
+        .data = "pub const ok = 1;\n",
+    });
+    var dir_h = try store_mod.Dir.openPath(alloc, root);
+    defer dir_h.close();
+
+    var ok_rep = try license.checkPackageTree(alloc, &dir_h, null, .{
+        .package_name = "acct",
+    });
+    defer ok_rep.deinit();
+    try std.testing.expect(!ok_rep.blocked);
+    try std.testing.expectEqual(@as(usize, 2), ok_rep.yielded);
+    try std.testing.expectEqual(@as(usize, 2), ok_rep.scanned);
+
+    try std.testing.expectError(
+        error.LicenseAccountingMismatch,
+        license.checkPackageTree(alloc, &dir_h, null, .{
+            .package_name = "acct",
+            .test_drop_first_outcome = true,
+        }),
+    );
+}
+
+test "license-gate (#273): fault-injecting reader fails at open, first chunk, and middle chunk -> refused" {
+    const alloc = std.testing.allocator;
+
+    const FaultReader = struct {
+        data: []const u8,
+        offset: usize = 0,
+        chunk_size: usize = 32,
+        fail_on_call: usize,
+        calls: usize = 0,
+
+        pub fn read(self: *@This(), dst: []u8) error{Io}!usize {
+            self.calls += 1;
+            if (self.calls == self.fail_on_call) return error.Io;
+            if (self.offset >= self.data.len) return 0;
+            const n = @min(@min(dst.len, self.chunk_size), self.data.len - self.offset);
+            @memcpy(dst[0..n], self.data[self.offset .. self.offset + n]);
+            self.offset += n;
+            return n;
+        }
+    };
+
+    const scan_buf = try alloc.alloc(u8, 64 + license.STREAM_TAIL_RESERVE);
+    defer alloc.free(scan_buf);
+
+    // 1. Fail on open (non-existent file in coverEntry -> .refused)
+    {
+        var rep = license.LicenseReport.init(alloc);
+        defer rep.deinit();
+        var ctx: license.CoverContext = .{
+            .allocator = alloc,
+            .root_display = "pkg",
+            .package_name = "pkg",
+            .is_dependency = false,
+            .report = &rep,
+            .scan_buf = scan_buf,
+        };
+        const out = try license.coverEntry(&ctx, .{
+            .parent_fd = fsopen.CWD,
+            .name = "definitely-missing-license-gate-file-xyz",
+            .rel_path = "definitely-missing-license-gate-file-xyz",
+            .kind = .file,
+            .depth = 0,
+        }, null);
+        try std.testing.expectEqual(license.Outcome.refused, out);
+        try std.testing.expectEqual(@as(usize, 1), rep.refused.items.len);
+    }
+
+    // 2. Fail on first chunk (call 1)
+    {
+        var rep = license.LicenseReport.init(alloc);
+        defer rep.deinit();
+        var ctx: license.CoverContext = .{
+            .allocator = alloc,
+            .root_display = "pkg",
+            .package_name = "pkg",
+            .is_dependency = false,
+            .report = &rep,
+            .scan_buf = scan_buf,
+        };
+        var r: FaultReader = .{
+            .data = "// SPDX-License-Identifier: MIT\n// SPDX-License-Identifier: MIT\n// SPDX-License-Identifier: MIT\n// SPDX-License-Identifier: MIT\n",
+            .fail_on_call = 1,
+        };
+        const out = try license.coverRegularFileWithReader(&ctx, .{
+            .parent_fd = fsopen.CWD,
+            .name = "a.c",
+            .rel_path = "a.c",
+            .kind = .file,
+            .depth = 0,
+        }, null, &r);
+        try std.testing.expectEqual(license.Outcome.refused, out);
+        try std.testing.expectEqual(@as(usize, 1), rep.refused.items.len);
+    }
+
+    // 3. Fail on a post-slide read (strictly after fill #1 + slide #1 complete, payload > scan_buf)
+    {
+        var rep = license.LicenseReport.init(alloc);
+        defer rep.deinit();
+        var ctx: license.CoverContext = .{
+            .allocator = alloc,
+            .root_display = "pkg",
+            .package_name = "pkg",
+            .is_dependency = false,
+            .report = &rep,
+            .scan_buf = scan_buf,
+        };
+        const big = try alloc.alloc(u8, scan_buf.len + 1024);
+        defer alloc.free(big);
+        @memset(big, 'a');
+        // Fill #1 consumes ceil(scan_buf.len / 64) calls; the next call runs AFTER the first window slide.
+        const first_post_slide_call = (scan_buf.len + 63) / 64 + 1;
+        var r: FaultReader = .{ .data = big, .chunk_size = 64, .fail_on_call = first_post_slide_call };
+        const out = try license.coverRegularFileWithReader(&ctx, .{
+            .parent_fd = fsopen.CWD,
+            .name = "b.c",
+            .rel_path = "b.c",
+            .kind = .file,
+            .depth = 0,
+        }, null, &r);
+        try std.testing.expect(r.offset >= scan_buf.len);
+        try std.testing.expectEqual(license.Outcome.refused, out);
+        try std.testing.expectEqual(@as(usize, 1), rep.refused.items.len);
+    }
+}
+
+test "license-gate (#273): single-pass ASCII, UTF-16LE, UTF-16BE chunk-boundary overlap and 4 KiB line limit" {
+    const alloc = std.testing.allocator;
+
+    const SmallChunkReader = struct {
+        data: []const u8,
+        offset: usize = 0,
+        step: usize = 17,
+
+        pub fn read(self: *@This(), dst: []u8) error{}!usize {
+            if (self.offset >= self.data.len) return 0;
+            const n = @min(@min(dst.len, self.step), self.data.len - self.offset);
+            @memcpy(dst[0..n], self.data[self.offset .. self.offset + n]);
+            self.offset += n;
+            return n;
+        }
+    };
+
+    // Build a payload LARGER than `scan_buf` (`64 + STREAM_TAIL_RESERVE`) so real window
+    // slides occur with `eof == false`.
+    // Fill #1 reads `scan_buf_len` bytes -> `safe_end = 64`.
+    // Placing UTF-16BE's leading 0x00 at offset 63 (`safe_end - 1`) and 'S' at offset 64 (`safe_end`)
+    // directly exercises `keep_from = safe_end - 1` (mutating to `safe_end` drops 0x00 and fails).
+    var payload: std.ArrayListUnmanaged(u8) = .empty;
+    defer payload.deinit(alloc);
+
+    const scan_buf_len = 64 + license.STREAM_TAIL_RESERVE;
+    const scan_buf = try alloc.alloc(u8, scan_buf_len);
+    defer alloc.free(scan_buf);
+
+    // 1. UTF-16BE marker whose leading 0x00 sits at offset 63 (`safe_end - 1`) and 'S' at 64 (`safe_end`).
+    try payload.appendNTimes(alloc, 'Z', 63);
+    const u16be_line = "SPDX-License-Identifier: AGPL-3.0-only\n";
+    for (u16be_line) |ch| {
+        try payload.append(alloc, 0);
+        try payload.append(alloc, ch);
+    }
+
+    // 2. ASCII marker straddling a later slide boundary (offset 190..228, crossing slide at 64 + 2*63 = 190).
+    try payload.appendNTimes(alloc, 'X', 49);
+    try payload.appendSlice(alloc, "SPDX-License-Identifier: GPL-3.0-only\n");
+
+    // 3. UTF-16LE marker straddling another slide boundary.
+    try payload.appendNTimes(alloc, 'Y', 41);
+    const u16le_line = "SPDX-License-Identifier: LGPL-3.0-only\n";
+    for (u16le_line) |ch| {
+        try payload.append(alloc, ch);
+        try payload.append(alloc, 0);
+    }
+
+    // 4. Pad beyond `scan_buf_len + 512` so earlier windows run with `eof == false` and slide repeatedly.
+    try payload.appendNTimes(alloc, 'P', scan_buf_len + 512);
+
+    var spdx_out: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (spdx_out.items) |s| alloc.free(s);
+        spdx_out.deinit(alloc);
+    }
+    var r: SmallChunkReader = .{ .data = payload.items, .step = 13 };
+    try license.scanStream(alloc, &r, scan_buf, null, null, 0, &spdx_out);
+
+    try std.testing.expectEqual(@as(usize, 3), spdx_out.items.len);
+    try std.testing.expectEqualStrings("AGPL-3.0-only", spdx_out.items[0]);
+    try std.testing.expectEqualStrings("GPL-3.0-only", spdx_out.items[1]);
+    try std.testing.expectEqualStrings("LGPL-3.0-only", spdx_out.items[2]);
+
+    // 5. Empty SPDX values (ASCII, UTF-16LE, UTF-16BE) MUST record "UNKNOWN" (fail-closed, N5).
+    {
+        var empty_payload: std.ArrayListUnmanaged(u8) = .empty;
+        defer empty_payload.deinit(alloc);
+        try empty_payload.appendSlice(alloc, "// SPDX-License-Identifier:\n");
+        for ("SPDX-License-Identifier:\r\n") |ch| {
+            try empty_payload.append(alloc, ch);
+            try empty_payload.append(alloc, 0);
+        }
+        for ("SPDX-License-Identifier:\n") |ch| {
+            try empty_payload.append(alloc, 0);
+            try empty_payload.append(alloc, ch);
+        }
+        var spdx_empty: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (spdx_empty.items) |s| alloc.free(s);
+            spdx_empty.deinit(alloc);
+        }
+        var r_empty: SmallChunkReader = .{ .data = empty_payload.items, .step = 19 };
+        try license.scanStream(alloc, &r_empty, scan_buf, null, null, 0, &spdx_empty);
+        try std.testing.expectEqual(@as(usize, 3), spdx_empty.items.len);
+        for (spdx_empty.items) |s| {
+            try std.testing.expectEqualStrings("UNKNOWN", s);
+        }
+    }
+
+    // 6. Identifier line > 4096 bytes without newline MUST fail with SpdxLineTooLong!
+    var overlong: std.ArrayListUnmanaged(u8) = .empty;
+    defer overlong.deinit(alloc);
+    try overlong.appendSlice(alloc, "SPDX-License-Identifier: ");
+    try overlong.appendNTimes(alloc, 'A', license.MAX_SPDX_LINE_BYTES + 64);
+    try overlong.append(alloc, '\n');
+
+    var spdx_over: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (spdx_over.items) |s| alloc.free(s);
+        spdx_over.deinit(alloc);
+    }
+    var r_over: SmallChunkReader = .{ .data = overlong.items, .step = 31 };
+    try std.testing.expectError(
+        error.SpdxLineTooLong,
+        license.scanStream(alloc, &r_over, scan_buf, null, null, 0, &spdx_over),
+    );
+}
+
+test "license-gate (#273): declaredLicense reads root only and fails on unreadable root file" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    // Root MIT LICENSE + nested GPL COPYING -> declaredLicense returns MIT only (root-only, never blocks).
+    try tmp.dir.createDirPath(io, "pkg/third_party");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "pkg/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "pkg/third_party/COPYING",
+        .data = "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n",
+    });
+
+    const pkg_path = try std.fmt.allocPrint(alloc, "{s}/pkg", .{root});
+    defer alloc.free(pkg_path);
+    var decl = try license.declaredLicenseAt(alloc, pkg_path);
+    defer decl.deinit();
+    try std.testing.expectEqualStrings("MIT", decl.primary.?);
+    try std.testing.expectEqual(@as(usize, 1), decl.findings.items.len);
+
+    // Unreadable (chmod 000) root LICENSE returns error.UnreadableRootLicense (never "none").
+    if (std.c.geteuid() != 0) {
+        const lic_z = try std.fmt.allocPrintSentinel(alloc, "{s}/pkg/LICENSE", .{root}, 0);
+        defer alloc.free(lic_z);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(lic_z.ptr, 0));
+        defer _ = std.c.chmod(lic_z.ptr, 0o644);
+        try std.testing.expectError(error.UnreadableRootLicense, license.declaredLicenseAt(alloc, pkg_path));
+    }
+
+    // Waivers round-trip in LicensePolicy YAML and reject malformed entries.
+    const valid_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    var m = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: demo
+        \\  version: 0.1.0
+        \\licenses:
+        \\  waive:
+        \\    - package: demo
+        \\      path: fixtures/gpl.c
+        \\      sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+        \\      reason: test fixture
+        \\
+    );
+    defer m.deinit();
+    try std.testing.expectEqual(@as(usize, 1), m.license_policy.?.waive.items.len);
+    try std.testing.expect(m.license_policy.?.findMatchingWaiver("demo", "fixtures/gpl.c", valid_sha) != null);
+    const dumped = try m.serialize(alloc);
+    defer alloc.free(dumped);
+    var m2 = try manifest.Manifest.parseFromYaml(alloc, dumped);
+    defer m2.deinit();
+    try std.testing.expectEqual(@as(usize, 1), m2.license_policy.?.waive.items.len);
+    try std.testing.expectEqualStrings("fixtures/gpl.c", m2.license_policy.?.waive.items[0].path);
+
+    // Reject bad sha256 or path traversal in waive.
+    try std.testing.expectError(error.InvalidLicensePolicy, manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: demo
+        \\licenses:
+        \\  waive:
+        \\    - package: demo
+        \\      path: ../escape.c
+        \\      sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+        \\      reason: bad
+        \\
+    ));
+    try std.testing.expectError(error.InvalidLicensePolicy, manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: demo
+        \\licenses:
+        \\  waive:
+        \\    - package: demo
+        \\      path: ok.c
+        \\      sha256: not-64-hex
+        \\      reason: bad
+        \\
+    ));
+}
+
+test "#466 (P13): gc pin marker is <slot>/.pin outside hashed store and survives rollback" {
+    const gc = @import("gc.zig");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(io, "upstream");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "upstream/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "upstream/data", .data = "one" });
+
+    const orig_cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(orig_cwd);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
+    defer alloc.free(root_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(root_z.ptr));
+    defer _ = std.c.chdir(orig_cwd.ptr);
+
+    const yaml =
+        \\package:
+        \\  name: pin-demo
+        \\  version: 0.1.0
+        \\libs:
+        \\  fixture:
+        \\    source: path
+        \\    path: upstream
+        \\
+    ;
+    var m = try manifest.Manifest.parseFromYaml(alloc, yaml);
+    defer m.deinit();
+    var lf = manifest.Lockfile.init(alloc);
+    defer lf.deinit();
+
+    // Two installs produce a rollback history slot holding generation "one".
+    const test_triple: manifest.TargetTriple = .{ .backend = "cpu", .os = "macos", .arch = "arm64" };
+    _ = try fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{ .target_triple = test_triple });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = "upstream/data", .data = "two" });
+    _ = try fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{ .target_triple = test_triple });
+
+    const cwd = std.Io.Dir.cwd();
+    const prev_id = try cwd.readFileAlloc(io, ".quickpack/.qpk-previous", alloc, .limited(128));
+    defer alloc.free(prev_id);
+
+    // 1. An orphan slot with store/.pin MUST NOT be protected by gc.
+    try cwd.createDirPath(io, ".qpk-history/qpk-STOREP/store");
+    const live_lock = try cwd.readFileAlloc(io, ".quickpack/.qpk-lock", alloc, .limited(4 * 1024 * 1024));
+    defer alloc.free(live_lock);
+    try cwd.writeFile(io, .{ .sub_path = ".qpk-history/qpk-STOREP/store/.qpk-lock", .data = live_lock });
+    try cwd.writeFile(io, .{ .sub_path = ".qpk-history/qpk-STOREP/store/.pin", .data = "" });
+
+    // 2. An orphan slot with <slot>/.pin MUST be protected by gc.
+    try cwd.createDirPath(io, ".qpk-history/qpk-SLOTPN/store");
+    try cwd.writeFile(io, .{ .sub_path = ".qpk-history/qpk-SLOTPN/store/.qpk-lock", .data = live_lock });
+    try cwd.writeFile(io, .{ .sub_path = ".qpk-history/qpk-SLOTPN/.pin", .data = "" });
+
+    const rep1 = try gc.collect(alloc, io, false);
+    try std.testing.expectEqual(@as(usize, 1), rep1.removed);
+    try std.testing.expectError(error.FileNotFound, cwd.statFile(io, ".qpk-history/qpk-STOREP", .{}));
+    _ = try cwd.statFile(io, ".qpk-history/qpk-SLOTPN", .{});
+
+    // 3. Pinning <prev_slot>/.pin (outside store/) lets rollback succeed without HashMismatch,
+    //    and after rollback swaps the slot's store, <prev_slot>/.pin protects the displaced generation.
+    const prev_pin = try std.fmt.allocPrint(alloc, ".qpk-history/{s}/.pin", .{prev_id});
+    defer alloc.free(prev_pin);
+    try cwd.writeFile(io, .{ .sub_path = prev_pin, .data = "" });
+
+    try fetcher.rollback(alloc, io);
+    const rolled_data = try cwd.readFileAlloc(io, ".quickpack/libs/fixture/data", alloc, .limited(64));
+    defer alloc.free(rolled_data);
+    try std.testing.expectEqualStrings("one", rolled_data);
+
+    const rep2 = try gc.collect(alloc, io, false);
+    try std.testing.expectEqual(@as(usize, 0), rep2.removed);
+    const displaced_data_path = try std.fmt.allocPrint(alloc, ".qpk-history/{s}/store/libs/fixture/data", .{prev_id});
+    defer alloc.free(displaced_data_path);
+    const displaced_data = try cwd.readFileAlloc(io, displaced_data_path, alloc, .limited(64));
+    defer alloc.free(displaced_data);
+    try std.testing.expectEqualStrings("two", displaced_data);
+
+    // Removing <prev_slot>/.pin allows gc to collect the displaced slot.
+    try cwd.deleteFile(io, prev_pin);
+    const rep3 = try gc.collect(alloc, io, false);
+    try std.testing.expectEqual(@as(usize, 1), rep3.removed);
+}
+
+test "#466 F-P26: missing Manifest.version is null and consumer SemVer range against versionless path dep is refused" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. P26 probe: Manifest without version parses with version == null and omits version on serialize.
+    {
+        var parsed = try manifest.Manifest.parseFromYaml(alloc, "package:\n  name: x\n");
+        defer parsed.deinit();
+        try std.testing.expect(parsed.version == null);
+        const ser = try parsed.serialize(alloc);
+        defer alloc.free(ser);
+        try std.testing.expect(std.mem.indexOf(u8, ser, "version:") == null);
+
+        var def_m = try manifest.Manifest.initDefault(alloc, "x");
+        defer def_m.deinit();
+        try std.testing.expect(def_m.version == null);
+
+        // Notices for a versionless project omit "@0.1.0".
+        const notices_empty = try license.generateNoticesEmpty(alloc, "x", null);
+        defer alloc.free(notices_empty);
+        try std.testing.expect(std.mem.indexOf(u8, notices_empty, "**x**") != null);
+        try std.testing.expect(std.mem.indexOf(u8, notices_empty, "0.1.0") == null);
+    }
+
+    // 2. Consumer SemVer range ^0.1.0 against a versionless path dep is refused.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(cwd);
+    const orig_cwd = try alloc.dupeSentinel(u8, cwd, 0);
+    defer alloc.free(orig_cwd);
+    const root_z = try std.fmt.allocPrintSentinel(alloc, "{s}/.zig-cache/tmp/{s}", .{ cwd, &tmp.sub_path }, 0);
+    defer alloc.free(root_z);
+
+    try tmp.dir.createDirPath(io, "upstream");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "upstream/quickpack.yaml",
+        .data = "package:\n  name: versionless_pkg\n  license: MIT\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "upstream/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    const root_yaml =
+        \\package:
+        \\  name: consumer_app
+        \\libs:
+        \\  versionless_pkg:
+        \\    source: path
+        \\    path: upstream
+        \\    version: "^0.1.0"
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = root_yaml });
+
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(root_z.ptr));
+    defer _ = std.c.chdir(orig_cwd.ptr);
+
+    var m = try manifest.Manifest.parseFromYaml(alloc, root_yaml);
+    defer m.deinit();
+    var lf = manifest.Lockfile.init(alloc);
+    defer lf.deinit();
+    try std.testing.expectError(
+        fetcher.FetchError.VersionResolutionFailed,
+        fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{
+            .target_triple = .{ .backend = "cpu", .os = "macos", .arch = "arm64" },
+        }),
+    );
+}
+
+test "#466 P20: LockEntry.displayVersionAlloc routes through effectiveManifestNoIo and does not fall back on symlinked adapted manifest" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".quickpack/libs/dual_ver");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".quickpack/libs/dual_ver/quickpack.yaml",
+        .data = "package:\n  name: dual_ver\n  version: 1.0.0\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".quickpack/libs/dual_ver/.quickpack-adapted.yaml",
+        .data = "package:\n  name: dual_ver\n  version: 2.0.0\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "outside.yaml",
+        .data = "package:\n  name: dual_ver\n  version: 3.0.0\n",
+    });
+
+    const store_root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/.quickpack", .{&tmp.sub_path});
+    defer alloc.free(store_root);
+    var opened_st = try store_mod.Store.openRoot(alloc, store_root);
+    defer opened_st.deinit(alloc);
+    const st = &opened_st.ok;
+
+    var entry: manifest.LockEntry = .{
+        .name = try alloc.dupe(u8, "dual_ver"),
+        .kind = .lib,
+        .source = .path,
+        .resolved = try alloc.dupe(u8, "path:upstream"),
+        .sha256 = try alloc.dupe(u8, "sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        .adapter = try alloc.dupe(u8, "overlay"),
+    };
+    defer entry.deinit(alloc);
+
+    // 1. Regular `.quickpack-adapted.yaml` wins over `quickpack.yaml` when lock has `adapter: overlay`.
+    {
+        const v = (try entry.displayVersionAlloc(alloc, st)).?;
+        defer alloc.free(v);
+        try std.testing.expectEqualStrings("2.0.0", v);
+    }
+
+    // 2. Symlinked `.quickpack-adapted.yaml` must NOT silently fall back to `quickpack.yaml` ("1.0.0").
+    try tmp.dir.deleteFile(io, ".quickpack/libs/dual_ver/.quickpack-adapted.yaml");
+    try tmp.dir.symLink(io, "../../../outside.yaml", ".quickpack/libs/dual_ver/.quickpack-adapted.yaml", .{});
+    const sym_v = try entry.displayVersionAlloc(alloc, st);
+    if (sym_v) |v| alloc.free(v);
+    try std.testing.expect(sym_v == null);
+}
+
+test "#466 F-P21: backend library names share one rule; unloadable refused, helpers still wired" {
+    const backend_catalog = @import("backend_catalog");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const suffix = if (@import("builtin").os.tag == .macos) ".dylib" else ".so";
+    const host_os = if (@import("builtin").os.tag == .macos) "macos" else "linux";
+
+    // Single shared rule check (owned by `backend_catalog`, delegated by `src/backend/registry.zig`).
+    try std.testing.expect(!backend_catalog.isBackendLibFilename("libmybackend.dylib", ".dylib"));
+    try std.testing.expect(!backend_catalog.isBackendLibFilename("libmybackend.so", ".so"));
+    try std.testing.expect(!backend_catalog.isBackendLibFilename("libquickrdna.dylib", ".dylib"));
+    try std.testing.expect(!backend_catalog.isBackendLibFilename("libquickmetal.so", ".dylib"));
+    try std.testing.expect(!backend_catalog.isBackendLibFilename("sub/libquickmetal.dylib", ".dylib"));
+    try std.testing.expect(backend_catalog.isBackendLibFilename("libquickmetal.dylib", ".dylib"));
+    try std.testing.expect(backend_catalog.isBackendLibFilename("libquickcuda.so", ".so"));
+    try std.testing.expectEqual(@as(?backend_catalog.Kind, .cuda), backend_catalog.kindOfLibName("/opt/lib/libquickcuda.so.1.2"));
+    try std.testing.expectEqual(@as(?backend_catalog.Kind, null), backend_catalog.kindOfLibName("libquickcuda.so.1.bad"));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(cwd);
+    const orig_cwd = try alloc.dupeSentinel(u8, cwd, 0);
+    defer alloc.free(orig_cwd);
+    const root_z = try std.fmt.allocPrintSentinel(alloc, "{s}/.zig-cache/tmp/{s}", .{ cwd, &tmp.sub_path }, 0);
+    defer alloc.free(root_z);
+
+    // Case 1: backend package with unloadable entrypoint `libmybackend` -> refused.
+    try tmp.dir.createDirPath(io, "bad_ep/lib");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "bad_ep/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "bad_ep/lib/libmybackend" ++ suffix,
+        .data = "NOT_LOADABLE\n",
+    });
+
+    // Case 2: backend package without entrypoint whose only library is `libmybackend` -> refused.
+    try tmp.dir.createDirPath(io, "bad_noep/lib");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "bad_noep/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "bad_noep/lib/libmybackend" ++ suffix,
+        .data = "NOT_LOADABLE\n",
+    });
+
+    // Case 3: backend package with recognized `libquickmetal` + helper `libhelper` -> accepted & both wired.
+    try tmp.dir.createDirPath(io, "good_be/lib");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "good_be/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "good_be/lib/libquickmetal" ++ suffix,
+        .data = "LOADABLE_BACKEND\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "good_be/lib/libhelper" ++ suffix,
+        .data = "HELPER_PAYLOAD\n",
+    });
+
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(root_z.ptr));
+    defer _ = std.c.chdir(orig_cwd.ptr);
+
+    const triple = manifest.TargetTriple{ .backend = "metal", .os = host_os, .arch = "arm64" };
+
+    // Case 1 fails with UnsupportedBackendLibrary.
+    {
+        const y = try std.fmt.allocPrint(alloc,
+            \\package:
+            \\  name: app1
+            \\  version: 0.1.0
+            \\backends:
+            \\  mybe:
+            \\    source: path
+            \\    path: bad_ep
+            \\    entrypoints:
+            \\      default:
+            \\        library: lib/libmybackend{s}
+            \\
+        , .{suffix});
+        defer alloc.free(y);
+        var m = try manifest.Manifest.parseFromYaml(alloc, y);
+        defer m.deinit();
+        var lf = manifest.Lockfile.init(alloc);
+        defer lf.deinit();
+        try std.testing.expectError(
+            fetcher.FetchError.UnsupportedBackendLibrary,
+            fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "metal", .{ .target_triple = triple }),
+        );
+    }
+
+    // Case 2 fails with UnsupportedBackendLibrary.
+    {
+        const y =
+            \\package:
+            \\  name: app2
+            \\  version: 0.1.0
+            \\backends:
+            \\  mybe_noep:
+            \\    source: path
+            \\    path: bad_noep
+            \\
+        ;
+        var m = try manifest.Manifest.parseFromYaml(alloc, y);
+        defer m.deinit();
+        var lf = manifest.Lockfile.init(alloc);
+        defer lf.deinit();
+        try std.testing.expectError(
+            fetcher.FetchError.UnsupportedBackendLibrary,
+            fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "metal", .{ .target_triple = triple }),
+        );
+    }
+
+    // Case 3 succeeds (including `{ext}` expansion) and wires BOTH libquickmetal and helper libhelper.
+    {
+        const y =
+            \\package:
+            \\  name: app3
+            \\  version: 0.1.0
+            \\backends:
+            \\  goodbe:
+            \\    source: path
+            \\    path: good_be
+            \\    entrypoints:
+            \\      default:
+            \\        library: lib/libquickmetal{ext}
+            \\
+        ;
+        var m = try manifest.Manifest.parseFromYaml(alloc, y);
+        defer m.deinit();
+        var lf = manifest.Lockfile.init(alloc);
+        defer lf.deinit();
+        _ = try fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "metal", .{ .target_triple = triple });
+
+        const wired_main = try std.Io.Dir.cwd().readFileAlloc(io, ".quickpack/backends/libquickmetal" ++ suffix, alloc, .limited(1024));
+        defer alloc.free(wired_main);
+        try std.testing.expectEqualStrings("LOADABLE_BACKEND\n", wired_main);
+
+        const wired_helper = try std.Io.Dir.cwd().readFileAlloc(io, ".quickpack/backends/libhelper" ++ suffix, alloc, .limited(1024));
+        defer alloc.free(wired_helper);
+        try std.testing.expectEqualStrings("HELPER_PAYLOAD\n", wired_helper);
+    }
+}
+
+test "#466 P19: root license_policy change invalidates retained roots on filtered install and remove" {
+    const resolution = @import("resolution.zig");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const host_os = if (@import("builtin").os.tag == .macos) "macos" else "linux";
+    const triple = manifest.TargetTriple{ .backend = "cpu", .os = host_os, .arch = "arm64" };
+    const sec_key = if (@import("builtin").os.tag == .macos) "cpu/macos/arm64" else "cpu/linux/arm64";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(cwd);
+    const orig_cwd = try alloc.dupeSentinel(u8, cwd, 0);
+    defer alloc.free(orig_cwd);
+    const root_z = try std.fmt.allocPrintSentinel(alloc, "{s}/.zig-cache/tmp/{s}", .{ cwd, &tmp.sub_path }, 0);
+    defer alloc.free(root_z);
+
+    // Three local path dependencies: one GPL-3.0-only (copyleft) and two MIT.
+    try tmp.dir.createDirPath(io, "pkg_gpl");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "pkg_gpl/quickpack.yaml",
+        .data = "package:\n  name: pkg_gpl\n  version: 1.0.0\n  license: GPL-3.0-only\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "pkg_gpl/LICENSE",
+        .data = "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n",
+    });
+
+    try tmp.dir.createDirPath(io, "pkg_mit");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "pkg_mit/quickpack.yaml",
+        .data = "package:\n  name: pkg_mit\n  version: 1.0.0\n  license: MIT\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "pkg_mit/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+
+    try tmp.dir.createDirPath(io, "pkg_extra");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "pkg_extra/quickpack.yaml",
+        .data = "package:\n  name: pkg_extra\n  version: 1.0.0\n  license: MIT\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "pkg_extra/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+
+    const yaml_allow_3 =
+        \\package:
+        \\  name: p19_app
+        \\  version: 0.1.0
+        \\licenses:
+        \\  allow_copyleft: true
+        \\libs:
+        \\  pkg_gpl:
+        \\    source: path
+        \\    path: pkg_gpl
+        \\  pkg_mit:
+        \\    source: path
+        \\    path: pkg_mit
+        \\  pkg_extra:
+        \\    source: path
+        \\    path: pkg_extra
+        \\
+    ;
+    const yaml_strict_3 =
+        \\package:
+        \\  name: p19_app
+        \\  version: 0.1.0
+        \\licenses:
+        \\  allow_copyleft: false
+        \\libs:
+        \\  pkg_gpl:
+        \\    source: path
+        \\    path: pkg_gpl
+        \\  pkg_mit:
+        \\    source: path
+        \\    path: pkg_mit
+        \\  pkg_extra:
+        \\    source: path
+        \\    path: pkg_extra
+        \\
+    ;
+    const yaml_strict_2_after_remove =
+        \\package:
+        \\  name: p19_app
+        \\  version: 0.1.0
+        \\libs:
+        \\  pkg_gpl:
+        \\    source: path
+        \\    path: pkg_gpl
+        \\  pkg_mit:
+        \\    source: path
+        \\    path: pkg_mit
+        \\
+    ;
+
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(root_z.ptr));
+    defer _ = std.c.chdir(orig_cwd.ptr);
+
+    // 1. Full install with allow_copyleft: true produces a complete lock.
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = yaml_allow_3 });
+    var m_allow = try manifest.Manifest.parseFromYaml(alloc, yaml_allow_3);
+    defer m_allow.deinit();
+    const inputs_allow = try resolution.prepare(&m_allow);
+    var lf = manifest.Lockfile.init(alloc);
+    defer lf.deinit();
+    _ = try fetcher.installTransactional(alloc, io, &m_allow, &lf, &.{}, "cpu", .{
+        .target_triple = triple,
+        .inputs_digest = inputs_allow,
+    });
+    try std.testing.expect(lf.findSection(sec_key).?.resolution != null);
+    _ = try resolution.checkFingerprint(&lf, &m_allow, triple, null, "qpk");
+
+    // 2. Control: filtered install of pkg_mit with UNCHANGED policy keeps lock complete.
+    _ = try fetcher.installTransactional(alloc, io, &m_allow, &lf, &.{"pkg_mit"}, "cpu", .{
+        .target_triple = triple,
+        .inputs_digest = inputs_allow,
+    });
+    try std.testing.expect(lf.findSection(sec_key).?.resolution != null);
+    _ = try resolution.checkFingerprint(&lf, &m_allow, triple, null, "qpk");
+
+    // 3. P19 filtered install probe: tighten policy to allow_copyleft: false and run filtered install of pkg_mit.
+    //    Retained sibling pkg_gpl was never re-checked under the new policy, so resolution MUST stay null
+    //    and --frozen (checkFingerprint) MUST refuse with IncompleteResolution.
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = yaml_strict_3 });
+    var m_strict = try manifest.Manifest.parseFromYaml(alloc, yaml_strict_3);
+    defer m_strict.deinit();
+    const inputs_strict = try resolution.prepare(&m_strict);
+    _ = try fetcher.installTransactional(alloc, io, &m_strict, &lf, &.{"pkg_mit"}, "cpu", .{
+        .target_triple = triple,
+        .inputs_digest = inputs_strict,
+    });
+    try std.testing.expect(lf.findSection(sec_key).?.resolution == null);
+    try std.testing.expectError(
+        error.IncompleteResolution,
+        resolution.checkFingerprint(&lf, &m_strict, triple, null, "qpk"),
+    );
+
+    // Control: a full install under the stricter policy refreshes all root digests and completes the lock.
+    _ = try fetcher.installTransactional(alloc, io, &m_strict, &lf, &.{}, "cpu", .{
+        .target_triple = triple,
+        .inputs_digest = inputs_strict,
+    });
+    try std.testing.expect(lf.findSection(sec_key).?.resolution != null);
+    _ = try resolution.checkFingerprint(&lf, &m_strict, triple, null, "qpk");
+
+    // 4. P19 qpk remove probe: re-establish complete lock under allow_copyleft: true, then drop
+    //    `licenses:` (default allow_copyleft = false) and remove pkg_extra; retained roots MUST
+    //    fail requestDigest match so resolution stays null and --frozen refuses.
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = yaml_allow_3 });
+    _ = try fetcher.installTransactional(alloc, io, &m_allow, &lf, &.{}, "cpu", .{
+        .target_triple = triple,
+        .inputs_digest = inputs_allow,
+    });
+    try std.testing.expect(lf.findSection(sec_key).?.resolution != null);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = yaml_strict_2_after_remove });
+    var m_after_rm = try manifest.Manifest.parseFromYaml(alloc, yaml_strict_2_after_remove);
+    defer m_after_rm.deinit();
+    const inputs_rm = try resolution.prepare(&m_after_rm);
+    _ = try fetcher.installTransactional(alloc, io, &m_after_rm, &lf, &.{}, "cpu", .{
+        .target_triple = triple,
+        .inputs_digest = inputs_rm,
+        .remove_root = "pkg_extra",
+    });
+    try std.testing.expect(lf.findSection(sec_key).?.resolution == null);
+    try std.testing.expectError(
+        error.IncompleteResolution,
+        resolution.checkFingerprint(&lf, &m_after_rm, triple, null, "qpk"),
+    );
+}
+
+test "qpk publication class (T7): post-rename fsync fault in setPin returns .committed with error and useVersion does not switch current" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const runtime_mod = @import("runtime.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const old_cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(old_cwd);
+    const old_cwd_z = try alloc.dupeSentinel(u8, old_cwd, 0);
+    defer alloc.free(old_cwd_z);
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(tmp_abs);
+    const tmp_abs_z = try alloc.dupeSentinel(u8, tmp_abs, 0);
+    defer alloc.free(tmp_abs_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(tmp_abs_z.ptr));
+    defer _ = std.c.chdir(old_cwd_z.ptr);
+
+    const qp_home = try std.fmt.allocPrint(alloc, "{s}/qp-home", .{tmp_abs});
+    defer alloc.free(qp_home);
+    const tc_root = try std.fmt.allocPrint(alloc, "{s}/toolchains/quicksilver", .{qp_home});
+    defer alloc.free(tc_root);
+    const lib_name = runtime_mod.libFilename();
+
+    for ([_][]const u8{ "v1", "v2" }) |ver| {
+        const slot = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ tc_root, ver });
+        defer alloc.free(slot);
+        const bin_d = try std.fmt.allocPrint(alloc, "{s}/bin", .{slot});
+        defer alloc.free(bin_d);
+        const lib_d = try std.fmt.allocPrint(alloc, "{s}/lib", .{slot});
+        defer alloc.free(lib_d);
+        try cwd.createDirPath(io, bin_d);
+        try cwd.createDirPath(io, lib_d);
+        const bin_f = try std.fmt.allocPrint(alloc, "{s}/qpk", .{bin_d});
+        defer alloc.free(bin_f);
+        const lib_f = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ lib_d, lib_name });
+        defer alloc.free(lib_f);
+        const bin_bytes = try std.fmt.allocPrint(alloc, "#!/bin/sh\necho {s}\n", .{ver});
+        defer alloc.free(bin_bytes);
+        const lib_bytes = try std.fmt.allocPrint(alloc, "lib-{s}\n", .{ver});
+        defer alloc.free(lib_bytes);
+        try cwd.writeFile(io, .{ .sub_path = bin_f, .data = bin_bytes });
+        try cwd.writeFile(io, .{ .sub_path = lib_f, .data = lib_bytes });
+        const bin_sha = try fetcher.sha256File(alloc, bin_f);
+        const lib_sha = try fetcher.sha256Path(alloc, lib_d);
+        const rec = try runtime_mod.formatRuntimeRecord(
+            alloc,
+            ver,
+            "0000000000000000000000000000000000000000",
+            bin_sha,
+            lib_sha,
+        );
+        defer alloc.free(rec);
+        const marker = try std.fmt.allocPrint(alloc, "{s}/.qpk-runtime", .{slot});
+        defer alloc.free(marker);
+        try cwd.writeFile(io, .{ .sub_path = marker, .data = rec });
+    }
+
+    try cwd.createDirPath(io, ".quickpack");
+    const home_env: runtime_mod.HomeEnv = .{ .quickpack_home = qp_home, .home = null };
+
+    // Select v1 cleanly first.
+    {
+        var gen = try fetcher.openGeneration(alloc, io);
+        defer gen.deinit();
+        try runtime_mod.useVersion(alloc, io, home_env, "v1", &gen);
+    }
+    const v1_target = try std.fmt.allocPrint(alloc, "{s}/v1", .{tc_root});
+    defer alloc.free(v1_target);
+    const v2_target = try std.fmt.allocPrint(alloc, "{s}/v2", .{tc_root});
+    defer alloc.free(v2_target);
+
+    const Hook = struct {
+        var calls: usize = 0;
+        fn failOnPin(_: []const u8, to: []const u8) anyerror!void {
+            calls += 1;
+            if (std.mem.endsWith(u8, to, "/runtime")) return error.SyncFailed;
+        }
+    };
+
+    // 1. Direct Generation.setPin with post-rename fsync fault returns .committed + error.SyncFailed.
+    {
+        var gen = try fetcher.openGeneration(alloc, io);
+        defer gen.deinit();
+        Hook.calls = 0;
+        activation.test_post_move_hook = Hook.failOnPin;
+        defer activation.test_post_move_hook = null;
+        const res = gen.setPin(v2_target);
+        try std.testing.expectEqual(activation.Generation.Outcome.committed, res.outcome);
+        try std.testing.expectEqual(error.SyncFailed, res.err.?);
+        try std.testing.expectEqual(@as(usize, 1), Hook.calls);
+    }
+    // Reset pin back to v1 and exercise full useVersion order rule under post-rename fsync fault.
+    {
+        var gen = try fetcher.openGeneration(alloc, io);
+        defer gen.deinit();
+        const reset_res = gen.setPin(v1_target);
+        try std.testing.expectEqual(activation.Generation.Outcome.committed, reset_res.outcome);
+        try std.testing.expect(reset_res.err == null);
+    }
+
+    // 2. runtime.useVersion v2 under post-rename fsync fault: pin moves to v2, error returned,
+    //    and `~/.quickpack/current` is NOT switched (stays v1; setCurrent not called).
+    {
+        var gen = try fetcher.openGeneration(alloc, io);
+        defer gen.deinit();
+        Hook.calls = 0;
+        activation.test_post_move_hook = Hook.failOnPin;
+        defer activation.test_post_move_hook = null;
+        try std.testing.expectError(error.SyncFailed, runtime_mod.useVersion(alloc, io, home_env, "v2", &gen));
+        try std.testing.expectEqual(@as(usize, 1), Hook.calls);
+    }
+    const pin_after = try fsopen.readLinkAt(alloc, fsopen.CWD, ".quickpack/runtime");
+    defer alloc.free(pin_after);
+    try std.testing.expectEqualStrings(v2_target, pin_after);
+
+    const cur_link_path = try std.fmt.allocPrint(alloc, "{s}/current", .{qp_home});
+    defer alloc.free(cur_link_path);
+    const cur_after = try fsopen.readLinkAt(alloc, fsopen.CWD, cur_link_path);
+    defer alloc.free(cur_after);
+    try std.testing.expectEqualStrings(v1_target, cur_after);
+
+    // 3. Generation.setPin refuses when publish_state == .failed.
+    {
+        var gen = try fetcher.openGeneration(alloc, io);
+        defer gen.deinit();
+        gen.publish_state = .failed;
+        const refused = gen.setPin(v1_target);
+        try std.testing.expectEqual(activation.Generation.Outcome.not_started, refused.outcome);
+        try std.testing.expectEqual(error.PublishNotCommitted, refused.err.?);
+    }
+}
+
+test "qpk publication class (T12): sweepTrash deletes only .trash-* (including mode-000 subdirs without following symlinks)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    const hist = try std.fmt.allocPrint(a, "{s}/.qpk-history", .{root});
+    const outside = try std.fmt.allocPrint(a, "{s}/outside-keep", .{root});
+
+    // Plant non-trash entries that MUST survive: qpk-XXXXXX/store/.qpk-lock, pending, journal, .qpk-other.
+    try cwd.createDirPath(io, try std.fmt.allocPrint(a, "{s}/qpk-abc123/store", .{hist}));
+    try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/qpk-abc123/store/.qpk-lock", .{hist}), .data = "lock\n" });
+    try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/pending", .{hist}), .data = "p\n" });
+    try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/journal", .{hist}), .data = "j\n" });
+    try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/.qpk-other", .{hist}), .data = "o\n" });
+
+    // Plant an external directory with mode 0500 and a secret file, symlinked from inside `.trash-dir`.
+    try cwd.createDirPath(io, outside);
+    const outside_secret = try std.fmt.allocPrint(a, "{s}/secret.txt", .{outside});
+    try cwd.writeFile(io, .{ .sub_path = outside_secret, .data = "must-survive\n" });
+    try fsopen.chmodDirPath(alloc, outside, 0o500);
+    defer fsopen.chmodDirPath(alloc, outside, 0o755) catch {};
+
+    // Plant `.trash-dir` containing a nested mode-000 directory, a mode-0500 directory, and a symlink to `outside`.
+    const trash_dir = try std.fmt.allocPrint(a, "{s}/.trash-dir001", .{hist});
+    const nested_500 = try std.fmt.allocPrint(a, "{s}/sub500", .{trash_dir});
+    const nested_000 = try std.fmt.allocPrint(a, "{s}/sub000", .{nested_500});
+    try cwd.createDirPath(io, nested_000);
+    try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/deep.txt", .{nested_000}), .data = "x\n" });
+    const link_in_trash = try std.fmt.allocPrintSentinel(a, "{s}/ext-link", .{trash_dir}, 0);
+    const outside_z = try a.dupeSentinel(u8, outside, 0);
+    try fsopen.createSymlinkAtZ(fsopen.CWD, outside_z, link_in_trash);
+
+    // Plant a direct symlink `.trash-link01` (as left by crash:pin-staged).
+    const trash_link = try std.fmt.allocPrintSentinel(a, "{s}/.trash-link01", .{hist}, 0);
+    try fsopen.createSymlinkAtZ(fsopen.CWD, outside_z, trash_link);
+
+    // Lock nested directories to 000 and 0500 after populating.
+    try fsopen.chmodDirPath(alloc, nested_000, 0o000);
+    try fsopen.chmodDirPath(alloc, nested_500, 0o500);
+
+    var hdir = try fsopen.openDir(alloc, fsopen.CWD, hist, .{ .source = .project, .max_bytes = 0 });
+    defer hdir.close();
+    const removed = try activation.sweepTrash(alloc, hdir.fd);
+    try std.testing.expectEqual(@as(usize, 2), removed);
+
+    // Both `.trash-*` entries are gone.
+    try std.testing.expect((try fsopen.statAnyOptional(alloc, hdir.fd, ".trash-dir001", .{ .source = .walk, .max_bytes = 0 })) == null);
+    try std.testing.expect((try fsopen.statAnyOptional(alloc, hdir.fd, ".trash-link01", .{ .source = .walk, .max_bytes = 0 })) == null);
+
+    // Every non-trash entry survived.
+    try std.testing.expect((try fsopen.statOptional(alloc, hdir.fd, "qpk-abc123/store/.qpk-lock", .{ .source = .project, .max_bytes = 0 }, .file)) != null);
+    try std.testing.expect((try fsopen.statOptional(alloc, hdir.fd, "pending", .{ .source = .walk, .max_bytes = 0 }, .file)) != null);
+    try std.testing.expect((try fsopen.statOptional(alloc, hdir.fd, "journal", .{ .source = .walk, .max_bytes = 0 }, .file)) != null);
+    try std.testing.expect((try fsopen.statOptional(alloc, hdir.fd, ".qpk-other", .{ .source = .walk, .max_bytes = 0 }, .file)) != null);
+
+    // External symlink target was neither deleted nor chmod'd.
+    const out_st = try fsopen.statNoFollow(alloc, fsopen.CWD, outside);
+    try std.testing.expectEqual(@as(u32, 0o500), out_st.mode & 0o777);
+    const secret_bytes = try fsopen.readAlloc(alloc, fsopen.CWD, outside_secret, .{ .source = .project, .max_bytes = 64 });
+    defer alloc.free(secret_bytes);
+    try std.testing.expectEqualStrings("must-survive\n", secret_bytes);
+}
+
+test "qpk publication class (T13 & setCurrent): clearProject edge cases and setCurrent temp cleanup" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const old_cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(old_cwd);
+    const old_cwd_z = try alloc.dupeSentinel(u8, old_cwd, 0);
+    defer alloc.free(old_cwd_z);
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(tmp_abs);
+    const tmp_abs_z = try alloc.dupeSentinel(u8, tmp_abs, 0);
+    defer alloc.free(tmp_abs_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(tmp_abs_z.ptr));
+    defer _ = std.c.chdir(old_cwd_z.ptr);
+
+    // 1. clearProject with `.quickpack` and NO `.qpk-history` succeeds and removes `.quickpack`.
+    try cwd.createDirPath(io, ".quickpack/sub");
+    try cwd.writeFile(io, .{ .sub_path = ".quickpack/sub/f.txt", .data = "hi\n" });
+    try activation.Generation.clearProject(alloc, io, fetcher.pkg_journal_cfg);
+    try std.testing.expect((try fsopen.statAnyOptional(alloc, fsopen.CWD, ".quickpack", .{ .source = .project, .max_bytes = 0 })) == null);
+
+    // 2. clearProject with NO `.quickpack` succeeds.
+    try activation.Generation.clearProject(alloc, io, fetcher.pkg_journal_cfg);
+
+    // 3. setCurrent refuses directory at `<home>/current` without leaving `.qpk-tmp-*` leftovers.
+    const home = try std.fmt.allocPrint(alloc, "{s}/home", .{tmp_abs});
+    defer alloc.free(home);
+    const cur_dir = try std.fmt.allocPrint(alloc, "{s}/current", .{home});
+    defer alloc.free(cur_dir);
+    try cwd.createDirPath(io, cur_dir);
+    const bad_res = activation.setCurrent(alloc, home, "/some/v1");
+    try std.testing.expectEqual(activation.Generation.Outcome.not_started, bad_res.outcome);
+    try std.testing.expectEqual(error.DestinationNotSymlink, bad_res.err.?);
+
+    var hdir = try fsopen.openDir(alloc, fsopen.CWD, home, .{ .source = .typed, .max_bytes = 0 });
+    defer hdir.close();
+    var it = try fsopen.iterate(alloc, hdir.fd);
+    defer it.deinit();
+    while (try it.next()) |ent| {
+        try std.testing.expect(!std.mem.startsWith(u8, ent.name, ".qpk-tmp-"));
+    }
 }

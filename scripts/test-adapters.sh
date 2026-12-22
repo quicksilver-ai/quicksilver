@@ -541,7 +541,7 @@ test ! -e .quickpack/libs/rdna_only
 "$qpk" install --endpoint rdna4 --device "$root/packages/quickdevice/src/fixtures/gfx1201.yaml" --no-build
 test -f .quickpack/libs/rdna_only/data
 
-# A project `licenses:` policy denies adaptation of an otherwise-permissive package.
+# Under license-gate rev 3 (D1), `qpk adapt` does NOT run the license gate or read `licenses:` policy.
 # shellcheck disable=SC2031
 if ! "$external"; then
   mkdir "$tmp/adapt-deny"
@@ -557,12 +557,12 @@ package:
 licenses:
   deny: [MIT]
 YAML
-  rc=0
-  "$qpk" adapt upstream --name denied_dep --write >deny.log 2>&1 || rc=$?
-  test "$rc" -ne 0 || { cat deny.log; exit 1; }
-  grep -Fq 'LICENSE BLOCKED' deny.log || { cat deny.log; exit 1; }
-  test ! -e upstream/quickpack.yaml
-  ! grep -Eq '^(schema|package):' deny.log || { cat deny.log; exit 1; }
+  "$qpk" adapt upstream --name denied_dep --write >deny.log 2>&1 || { cat deny.log; exit 1; }
+  if grep -Fq 'LICENSE BLOCKED' deny.log; then
+    cat deny.log
+    exit 1
+  fi
+  test -f upstream/quickpack.yaml
 
   # `qpk adapt --overlay` and `qpk install` overlay field policy:
   # - Operator-typed `--overlay` path opens via `.typed` (`/abs`, `../`, and symlinks allowed).
@@ -695,6 +695,41 @@ YAML
     grep -Fq PathEscape bad-shim.log || { echo "Expected PathEscape for project shim $bad_shim" >&2; cat bad-shim.log; exit 1; }
   done
   rm shims/trap.fifo
+
+  # #466 P20: adapter overlay over a package with its own `quickpack.yaml` wins in
+  # both `qpk run` and `qpk resolve`.
+  mkdir -p "$tmp/p20-overlay/upstream" "$tmp/p20-overlay/home"
+  cd "$tmp/p20-overlay"
+  printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
+  cat > upstream/quickpack.yaml <<'YAML'
+package:
+  name: dual_pkg
+  version: 1.0.0
+  license: MIT
+entrypoints:
+  default:
+    library: native.dylib
+YAML
+  cat > quickpack.yaml <<'YAML'
+package:
+  name: overlayapp
+  version: 0.1.0
+  license: MIT
+scripts:
+  show_entry: 'printf "%s\n" "$QPK_ENTRY_DUAL_PKG_LIB"'
+libs:
+  dual_pkg:
+    source: path
+    path: upstream
+    adapter:
+      kind: overlay
+      library: overlay.dylib
+YAML
+  QUICKPACK_HOME="$tmp/p20-overlay/home" "$qpk" install --endpoint cpu --device apple-m4
+  QUICKPACK_HOME="$tmp/p20-overlay/home" "$qpk" run --endpoint cpu --device apple-m4 show_entry >p20-run.log 2>&1 || { echo "FAIL [#466 P20 qpk run]: command failed" >&2; cat p20-run.log >&2; exit 1; }
+  grep -Fq ".quickpack/libs/dual_pkg/overlay.dylib" p20-run.log || { echo "FAIL [#466 P20 qpk run]: expected overlay.dylib" >&2; cat p20-run.log >&2; exit 1; }
+  QUICKPACK_HOME="$tmp/p20-overlay/home" "$qpk" resolve dual_pkg --endpoint cpu --device apple-m4 >p20-resolve.log 2>&1 || { echo "FAIL [#466 P20 qpk resolve]: command failed" >&2; cat p20-resolve.log >&2; exit 1; }
+  grep -Fq "library: overlay.dylib" p20-resolve.log || { echo "FAIL [#466 P20 qpk resolve]: expected overlay.dylib" >&2; cat p20-resolve.log >&2; exit 1; }
 fi
 
 

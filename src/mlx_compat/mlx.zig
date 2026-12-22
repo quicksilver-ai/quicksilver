@@ -306,7 +306,7 @@ pub fn setTestConstRingDestroyHookForTest(hook: ?TestConstRingDestroyHook) void 
 /// Refcounted heap core for pre-registered shared Metal ring buffers (tier 0: <= 256 B,
 /// tier 1: <= 4 KiB). Guarded by `mu` (zero new atomics, Teardown Clause 2):
 /// - `live` starts at 1 for the owning `Runtime` and increments by 1 per checked-out slot.
-/// - Owner teardown (`closeAndRelease`) evicts the buffer from its queue (OG-2), sets `closed`,
+/// - Owner teardown (`deinit`) evicts the buffer via `Buffer.evictAtOwnerTeardown()`, sets `closed`,
 ///   and drops the owner's ref. If any slot is still checked out (e.g. a CPU array surviving
 ///   `mlx.shutdown` or a box bound in a foreign CB), the backing `MTLBuffer` and core stay alive
 ///   until the last `releaseSlot` drops `live` to 0 (closing P07 & P17).
@@ -340,7 +340,7 @@ pub const ConstRingCore = struct {
             b.deinit();
             return null;
         };
-        if (b.tryMakeResident()) {
+        if (b.wire()) {
             ctx.holdContext().commitResident();
         }
         core.* = .{
@@ -357,7 +357,7 @@ pub const ConstRingCore = struct {
             if (g_test_const_ring_destroy_hook.load(.acquire)) |hook| hook();
         }
         if (self.buf) |*b| {
-            // Residency was already evicted on owner teardown (`closeAndRelease`), so this drops
+            // Residency was already evicted on owner teardown (`deinit`), so this drops
             // only the backing buffer without touching any queue.
             b.deinit();
             self.buf = null;
@@ -383,18 +383,14 @@ pub const ConstRingCore = struct {
         return true;
     }
 
-    fn closeAndRelease(self: *ConstRingCore, ctx: *root.Context) void {
+    fn deinit(self: *ConstRingCore, ctx: *root.Context) void {
         std.debug.assert(ctx.holdContext().inflightHandlers() == 0);
         var destroy_now = false;
         {
             _ = std.c.pthread_mutex_lock(&self.mu);
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
             if (self.buf) |*b| {
-                if (b.isResident()) {
-                    ctx.queue.evictBufferResident(b.raw);
-                    ctx.queue.commitResidency();
-                }
-                b.clearResident();
+                b.evictAtOwnerTeardown();
             }
             self.closed = true;
             std.debug.assert(self.live > 0);
@@ -458,7 +454,7 @@ const InflightCb = struct {
 
 /// Single minimum-slab-size helper (Epic #464 Rev 2.8 §4.5.3 `N1`).
 inline fn pooledMinBytes(nbytes: usize) usize {
-    return @max(nbytes, 16);
+    return @max(nbytes, root.types.MIN_METAL_BUFFER_LEN);
 }
 inline fn boxToWaveRef(b: *const ArrayBox, is_write: bool) root.wave_engine.BufferRef {
     const is_inline = (b.tensor.mtl_buf == null and (b.tensor.inline_ptr != null or b.tensor.elemCount() == 0));
@@ -1763,24 +1759,22 @@ const Runtime = struct {
     med_ring: ?*ConstRingCore = null,
     streams: [MAX_GPU_STREAMS]ActiveStream,
     shutting_down: std.atomic.Value(bool),
-    // MLX's allocator limits. Each setter stores the new value and returns the previous one.
+    // MLX's allocator memory limit. Wired residency limit lives solely on `DeviceFacts.ledger` (`#1121` P3).
     memory_limit: std.atomic.Value(usize),
-    wired_limit: std.atomic.Value(usize),
 
     fn initInPlace(self: *Runtime, ctx_val: root.Context) ext.Error!void {
         self.ctx = ctx_val;
         errdefer self.ctx.deinit();
         self.pool = try self.ctx.createPool(std.heap.c_allocator);
-        errdefer self.pool.closeAndRelease();
+        errdefer self.pool.deinit();
         _ = self.pool.warmBufferPool(self.ctx.dev.env.warm_pool_bytes);
         self.tiny_ring = ConstRingCore.create(&self.ctx, TINY_CONST_SLOT_BYTES, TINY_CONST_NUM_SLOTS);
-        errdefer if (self.tiny_ring) |tr| tr.closeAndRelease(&self.ctx);
+        errdefer if (self.tiny_ring) |tr| tr.deinit(&self.ctx);
         self.med_ring = ConstRingCore.create(&self.ctx, MED_CONST_SLOT_BYTES, MED_CONST_NUM_SLOTS);
-        errdefer if (self.med_ring) |mr| mr.closeAndRelease(&self.ctx);
+        errdefer if (self.med_ring) |mr| mr.deinit(&self.ctx);
         self.shutting_down = .init(false);
         const memory_default = defaultMemoryLimit(self.ctx.holdContext().budgetBytes());
         self.memory_limit = .init(memory_default);
-        self.wired_limit = .init(0);
         // MLX's default cache limit is its memory limit (max_pool_size_ = block_limit_).
         _ = self.pool.setCacheLimit(memory_default);
         var stream_ev = try self.ctx.dev.createEvent();
@@ -1829,19 +1823,19 @@ const Runtime = struct {
         // 5. Destroy stream, ring cores, MemPool core, and Context (owner teardown).
         self.streams[0].deinit();
         if (self.med_ring) |mr| {
-            mr.closeAndRelease(&self.ctx);
+            mr.deinit(&self.ctx);
             self.med_ring = null;
         }
         if (self.tiny_ring) |tr| {
-            tr.closeAndRelease(&self.ctx);
+            tr.deinit(&self.ctx);
             self.tiny_ring = null;
         }
-        const wide_freed = self.pool.closeAndReleaseReportingWideFreed();
+        const wide_freed = self.pool.deinitReportingWideFreed();
         if (wide_freed > 0) noteFreeBytes(wide_freed);
-        // Reset the shared per-device ledger's wired_limit back to full budget so a tight
-        // `mlx_set_wired_limit` cannot outlive this Runtime and cap subsequent lifetimes.
+        // Reset the shared per-device ledger's wired_limit back to full budget and clear explicit
+        // history so a tight `mlx_set_wired_limit` cannot outlive this Runtime.
         if (self.ctx.holdContext().ledger) |led| {
-            _ = led.setWiredLimit(led.budgetBytes()) catch {};
+            led.resetWiredLimitToDefault();
         }
         self.ctx.deinit();
     }
@@ -2105,23 +2099,53 @@ const Storage = union(enum) {
     arena_ref: void,
     view_of: *ArrayBox,
     managed_payload: struct {
-        payload: ?*anyopaque,
-        dtor: ?*const fn (?*anyopaque) callconv(.c) void,
-        wrapped_raw: ?*anyopaque,
-        vt: *const ext.backend.VTable,
+        /// Inline `GpuHold` owning the single `Hold`, `ResidencySlot`, and `evict -> commit ->
+        /// bufferRelease -> dtor(payload) -> container destroy` drop order (`#1121` P3).
+        gpu_hold: root.buffer.GpuHold,
         tracked_bytes: usize = 0,
     },
 };
 
 pub const ArrayBox = struct {
-    hold: ext.Hold = ext.Hold.initFallback(ArrayBox.dropHold),
+    /// Active iff `has_hold == true` (`.pooled_buf`, `.tiny_const`, session `.arena_ref`,
+    /// GPU-backed `.view_of`). Unused (`has_hold == false`) for `.managed_payload` (whose single
+    /// `Hold` lives inline in `storage.managed_payload.gpu_hold.hold`) and host-only `.empty` /
+    /// `.arena_ref` boxes (refcounted via `host_refs`, zero `Hold.initFallback`).
+    hold: ext.Hold = undefined,
+    has_hold: bool = false,
+    host_refs: std.atomic.Value(u32) = .init(1),
     use_epochs: [MAX_GPU_STREAMS]std.atomic.Value(u64) = @splat(.init(0)),
     write_epochs: [MAX_GPU_STREAMS]std.atomic.Value(u64) = @splat(.init(0)),
-    residency_slot: root.lifecycle.hold.ResidencySlot = .{},
     tensor: ext.Tensor = .{},
     strides_u: [ext.types.MAX_DIMS]usize = @splat(0),
     storage: Storage = .empty,
     unsupported_dtype: ?mlx_dtype = null,
+
+    inline fn activeHold(self: *ArrayBox) ?*ext.Hold {
+        return switch (self.storage) {
+            .managed_payload => |*m| &m.gpu_hold.hold,
+            else => if (self.has_hold) &self.hold else null,
+        };
+    }
+
+    inline fn activeHoldConst(self: *const ArrayBox) ?*const ext.Hold {
+        return switch (self.storage) {
+            .managed_payload => |*m| &m.gpu_hold.hold,
+            else => if (self.has_hold) &self.hold else null,
+        };
+    }
+
+    inline fn holdContextOrNull(self: *const ArrayBox) ?*root.lifecycle.hold.HoldContext {
+        return if (self.activeHoldConst()) |h| h.ctx else null;
+    }
+
+    inline fn cpuRefCount(self: *const ArrayBox) u32 {
+        return if (self.activeHoldConst()) |h| h.cpuRefCount() else self.host_refs.load(.acquire);
+    }
+
+    inline fn refCount(self: *const ArrayBox) u32 {
+        return if (self.activeHoldConst()) |h| h.refCount() else self.host_refs.load(.acquire);
+    }
 
     fn rootBox(self: *ArrayBox) *ArrayBox {
         var cur = self;
@@ -2159,29 +2183,27 @@ pub const ArrayBox = struct {
     }
 
     /// Lazily wires `.managed_payload` (mmap'd model weights) buffers into the owning queue's
-    /// `MTLResidencySet` through `HoldContext.admitSlot` (owner-gated via `withOwner`, P18,
-    /// and bounded by `DeviceFacts.ledger` `wired_limit` / `budget`) on first GPU touch.
+    /// `MTLResidencySet` through its inline `GpuHold.wireTracked()` (owner-gated via `withOwner`,
+    /// P18, and bounded by `DeviceFacts.ledger` `wired_limit` / `budget`) on first GPU touch.
     /// When idle pooled slabs occupy the residency budget, trims idle pool residency once so model
     /// weights take priority over cached transient slabs. Denied weights stay tracked in
     /// `HoldContext` (for automatic re-wiring on `mlx_set_wired_limit` growth) and stamp
     /// `last_failed_epoch` so subsequent GPU ops skip lock/scan retries until headroom changes.
     fn ensureGpuResident(self: *ArrayBox) void {
-        if (self.residency_slot.resident.load(.acquire)) return;
         switch (self.storage) {
-            .managed_payload => |m| {
-                const raw = m.wrapped_raw orelse return;
-                const nbytes = self.tensor.nbytes();
-                if (nbytes == 0) return;
-                const hc = self.hold.ctx;
+            .managed_payload => |*m| {
+                if (m.gpu_hold.isWired()) return;
+                if (m.gpu_hold.policy == .never or m.gpu_hold.raw == null or m.gpu_hold.len == 0) return;
+                const hc = m.gpu_hold.hold.ctx;
                 if (!hc.hasOwnerResidency()) return;
                 const ep = hc.ledgerEpoch();
-                if (self.residency_slot.last_failed_epoch.load(.acquire) == ep) return;
-                var admitted = hc.admitSlot(&self.residency_slot, raw, nbytes, true, false);
-                if (!admitted and @as(u64, @intCast(nbytes)) <= hc.wiredUnreservedCap()) {
+                if (m.gpu_hold.residency_slot.last_failed_epoch.load(.acquire) == ep) return;
+                var admitted = m.gpu_hold.wireTracked();
+                if (!admitted and @as(u64, @intCast(m.gpu_hold.len)) <= hc.wiredUnreservedCap()) {
                     if (g_rt) |rt| {
                         if (rt.ctx.holdContext() == hc) {
-                            rt.pool.trimResidencyFor(nbytes);
-                            admitted = hc.admitSlot(&self.residency_slot, raw, nbytes, true, false);
+                            rt.pool.trimResidencyFor(m.gpu_hold.len);
+                            admitted = m.gpu_hold.wireTracked();
                         }
                     }
                 }
@@ -2215,19 +2237,32 @@ pub const ArrayBox = struct {
     }
 
     fn retain(self: *ArrayBox) void {
-        self.hold.retain();
+        if (self.activeHold()) |h| {
+            h.retain();
+        } else {
+            _ = self.host_refs.fetchAdd(1, .monotonic);
+        }
     }
 
     fn release(self: *ArrayBox) void {
-        self.hold.release();
+        if (self.activeHold()) |h| {
+            h.release();
+        } else if (self.host_refs.fetchSub(1, .acq_rel) == 1) {
+            self.dropSelf();
+        }
     }
 
-    /// Final resource drop when `hold.refs` reaches 0 (either on the caller thread when GPU-idle,
-    /// or inside a Metal command-buffer completion handler). Takes leaf locks only (`pool.mu`,
-    /// ring `mu`, or owner-gated `withOwner -> rs->mu`; never `hc.mu` and never `g_rt`), holds no
-    /// raw `*Runtime`, and never waits on the GPU.
-    fn dropHold(h: *ext.Hold) void {
-        const self: *ArrayBox = @fieldParentPtr("hold", h);
+    /// Final container teardown invoked by `GpuHold.drop` for inline `.managed_payload` boxes
+    /// strictly after `evict -> commit -> bufferRelease -> dtor(payload)` (`#1121` P3).
+    fn dropManagedContainer(ctx_ptr: ?*anyopaque) void {
+        const self: *ArrayBox = @ptrCast(@alignCast(ctx_ptr.?));
+        if (self.storage.managed_payload.tracked_bytes > 0) {
+            noteFreeBytes(self.storage.managed_payload.tracked_bytes);
+        }
+        std.heap.c_allocator.destroy(self);
+    }
+
+    fn dropSelf(self: *ArrayBox) void {
         switch (self.storage) {
             .empty, .arena_ref => {},
             .view_of => |parent| parent.release(),
@@ -2241,18 +2276,17 @@ pub const ArrayBox = struct {
                 }
             },
             .tiny_const => |tc| tc.ring.releaseSlot(tc.slot_idx),
-            .managed_payload => |m| {
-                _ = self.hold.ctx.evictSlot(&self.residency_slot);
-                if (m.wrapped_raw) |raw| {
-                    m.vt.bufferRelease(raw);
-                }
-                if (m.tracked_bytes > 0) {
-                    noteFreeBytes(m.tracked_bytes);
-                }
-                if (m.dtor) |d| d(m.payload);
-            },
+            .managed_payload => unreachable, // drops through inline `GpuHold.drop` -> `dropManagedContainer`
         }
         std.heap.c_allocator.destroy(self);
+    }
+
+    /// Final resource drop when `hold.refs` reaches 0 (either on the caller thread when GPU-idle,
+    /// or inside a Metal command-buffer completion handler). Takes leaf locks only (`pool.mu`,
+    /// ring `mu`; never `hc.mu` and never `g_rt`), holds no raw `*Runtime`, and never waits on GPU.
+    fn dropHold(h: *ext.Hold) void {
+        const self: *ArrayBox = @fieldParentPtr("hold", h);
+        self.dropSelf();
     }
 };
 
@@ -2334,6 +2368,7 @@ fn wrapPooledBox(
     if (pb.wide_gen == 0) noteAllocBytes(pb.capacity);
     box.* = .{
         .hold = ext.Hold.init(ArrayBox.dropHold, rt.ctx.holdContext()),
+        .has_hold = true,
         .tensor = t,
         .storage = .{ .pooled_buf = .{ .pb = pb, .pool = rt.pool } },
     };
@@ -2363,10 +2398,15 @@ fn allocBoxWithPolicy(dims: []const i32, dt: ext.DType, gpu_only: bool) ext.Erro
             if (sess.capture_allocs) |al_list| {
                 al_list.append(sess.capture_allocator, .{
                     .old_off = t.byte_offset,
-                    .size = @max(t.nbytes(), 16),
+                    .size = pooledMinBytes(t.nbytes()),
                 }) catch return ext.Error.OutOfMemory;
             }
-            box.* = .{ .tensor = t, .storage = .arena_ref };
+            box.* = .{
+                .hold = ext.Hold.init(ArrayBox.dropHold, sess.ctx.holdContext()),
+                .has_hold = true,
+                .tensor = t,
+                .storage = .arena_ref,
+            };
             box.syncStridesU();
             return box;
         }
@@ -2428,7 +2468,7 @@ fn allocHostBox(dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
 fn allocExactHostBox(dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
     const rt = try getRuntime();
     const tmp_t = try ext.Tensor.initContiguous(null, 0, null, dims, dt);
-    const pb = try rt.pool.acquireExactIdle(@max(tmp_t.nbytes(), 16));
+    const pb = try rt.pool.acquireExactIdle(pooledMinBytes(tmp_t.nbytes()));
     return wrapPooledBox(rt, pb, dims, dt);
 }
 
@@ -2438,10 +2478,13 @@ fn makeViewBox(parent: *ArrayBox, t: ext.Tensor) ext.Error!*ArrayBox {
     var vt = t;
     vt.owner = parent.rootBox().tensor.owner;
     box.* = .{
-        .hold = ext.Hold.init(ArrayBox.dropHold, parent.hold.ctx),
         .tensor = vt,
         .storage = .{ .view_of = parent },
     };
+    if (parent.holdContextOrNull()) |hc| {
+        box.hold = ext.Hold.init(ArrayBox.dropHold, hc);
+        box.has_hold = true;
+    }
     box.syncStridesU();
     return box;
 }
@@ -2635,7 +2678,7 @@ fn validateCustomWriteInputs(
             return ext.Error.ImmutableBuffer;
         }
         if (strict_cow) {
-            const leaf_cpu_refs = ib.hold.cpuRefCount();
+            const leaf_cpu_refs = ib.cpuRefCount();
             var direct_ib_in_count: u32 = 0;
             if (caller_retained_inputs) {
                 for (inputs) |other| {
@@ -2653,7 +2696,7 @@ fn validateCustomWriteInputs(
                     else => unreachable,
                 };
                 while (true) {
-                    const anc_cpu_refs = cur.hold.cpuRefCount();
+                    const anc_cpu_refs = cur.cpuRefCount();
                     const anc_cap_ret: u32 = @intFromBool(boxIsCaptureRetained(cur));
                     if (anc_cpu_refs > 1 + anc_cap_ret) {
                         return ext.Error.SharedBufferAlias;
@@ -2993,11 +3036,9 @@ const GraphResources = struct {
         for (self.retained_boxes.items) |rb| rb.release();
         self.retained_boxes.deinit(std.heap.c_allocator);
         if (self.exec_arena) |*ea| {
-            _ = ea.buf.evictResidency();
             ea.deinit();
         }
         if (self.const_arena) |*ca| {
-            _ = ca.buf.evictResidency();
             ca.deinit();
         }
         std.heap.c_allocator.destroy(self);
@@ -3143,7 +3184,7 @@ pub const NativeGraph = struct {
         };
         try cs.rec_enc.attachRecorder(&self.graph);
 
-        _ = cs.const_arena.?.buf.tryMakeResident();
+        _ = cs.const_arena.?.buf.wire();
 
         const const_ar_ptr: *ext.Arena = &cs.const_arena.?;
         cs.session = .{
@@ -3191,7 +3232,12 @@ pub const NativeGraph = struct {
             _ = self.in_specs.pop();
             return ext.Error.OutOfMemory;
         };
-        proxy.* = .{ .tensor = t, .storage = .arena_ref };
+        proxy.* = .{
+            .hold = ext.Hold.init(ArrayBox.dropHold, cs.session.ctx.holdContext()),
+            .has_hold = true,
+            .tensor = t,
+            .storage = .arena_ref,
+        };
         proxy.syncStridesU();
         self.in_count += 1;
         return arrFromBox(proxy);
@@ -3206,7 +3252,6 @@ pub const NativeGraph = struct {
         cs.in_tensors.deinit(self.allocator);
         cs.allocs.deinit(std.heap.c_allocator);
         if (cs.const_arena) |*ca| {
-            _ = ca.buf.evictResidency();
             ca.deinit();
             cs.const_arena = null;
         }
@@ -3239,7 +3284,6 @@ pub const NativeGraph = struct {
             cs.in_tensors.deinit(self.allocator);
             cs.allocs.deinit(std.heap.c_allocator);
             if (cs.const_arena) |*ca| {
-                _ = ca.buf.evictResidency();
                 ca.deinit();
                 cs.const_arena = null;
             }
@@ -3312,7 +3356,7 @@ pub const NativeGraph = struct {
             const ai = ext.replay.findArenaAlloc(cs.allocs.items, os.byte_offset) orelse continue;
             const al = cs.allocs.items[ai];
             if (os.byte_offset != al.old_off) continue;
-            if (@max(os.nbytes(), 16) != al.size) continue;
+            if (pooledMinBytes(os.nbytes()) != al.size) continue;
 
             var shared_out = false;
             for (self.out_specs.items, 0..) |other_os, oj| {
@@ -3399,7 +3443,7 @@ pub const NativeGraph = struct {
             if (comptime @import("builtin").is_test) {
                 self.last_exec_arena_raw_for_test = exec_ar.buf.raw;
             }
-            _ = exec_ar.buf.tryMakeResident();
+            _ = exec_ar.buf.wire();
             gr.hold.ctx.commitResident();
             const real_raw = exec_ar.buf.raw;
             const real_ptr = exec_ar.buf.ptr;
@@ -4322,17 +4366,15 @@ pub fn mlx_set_wired_limit(res: *usize, limit: usize) callconv(.c) c_int {
     const hc = rt.ctx.holdContext();
     const led = hc.ledger orelse return failErr("[metal::set_wired_limit] No device memory ledger.");
     const limit_u64: u64 = @intCast(limit);
-    if (limit_u64 > led.budgetBytes()) {
-        return failErr("[metal::set_wired_limit] Setting a wired limit larger than the maximum working set size is not allowed.");
-    }
-    res.* = rt.wired_limit.swap(limit, .acq_rel);
-    // Update the single device ledger limit first so concurrent admissions cannot exceed `limit`,
-    // then unwire idle pooled slabs FIRST down to `limit` so live weights and arenas are only
-    // unwired if idle pool residency eviction alone cannot reach the new ceiling; finally sync
-    // HoldContext's tracked live allocations to the ledger limit (`#554`, `#1056`).
-    _ = led.setWiredLimit(limit_u64) catch {
+    // Update the single device ledger limit first so concurrent admissions cannot exceed `limit`
+    // (returning the previous explicit limit, or `0` on first call, with zero shadow atomic on
+    // `Runtime`), then unwire idle pooled slabs FIRST down to `limit` so live weights and arenas
+    // are only unwired if idle pool residency eviction alone cannot reach the new ceiling;
+    // finally sync HoldContext's tracked live allocations to the ledger limit (`#554`, `#1056`, `#1121`).
+    const prev_u64 = led.setWiredLimitReturningExplicit(limit_u64) catch {
         return failErr("[metal::set_wired_limit] Setting a wired limit larger than the maximum working set size is not allowed.");
     };
+    res.* = std.math.lossyCast(usize, prev_u64);
     rt.pool.trimResidencyToLimit(limit);
     hc.syncWiredToLedger();
     return 0;
@@ -4423,10 +4465,58 @@ pub fn topUpPoolSpecs(specs: []const root.pool.WarmSpec, budget_bytes: usize) ro
     return rt.pool.topUpSpecs(specs, budget_bytes);
 }
 
-/// C-ABI entrypoint to prewarm `quicksilver.mlx`'s `SlabPool` up to `budget_bytes`.
-/// Initializes the runtime lazily if needed; returns total bytes warmed (or `0` on error).
-pub export fn qs_mlx_prewarm_pool(budget_bytes: usize) callconv(.c) usize {
-    return prewarmPool(budget_bytes);
+/// Inner implementation for the `qs_mlx_prewarm_pool` C-ABI export in `src/mlx_compat/c_abi.zig`.
+/// Initializes the runtime lazily if needed; returns total bytes warmed (`0` when
+/// `budget_bytes == 0`), or an `ext.Error` with a specific `ext.Err` diagnostic explaining
+/// why zero bytes were warmed.
+pub fn qs_mlx_prewarm_pool(budget_bytes: usize) ext.Error!usize {
+    if (budget_bytes == 0) return 0;
+    const rt = getRuntime() catch |err| {
+        if (err == ext.Error.InvalidEnvValue) {
+            const diag = root.lastEnvError();
+            if (diag.len > 0) {
+                ext.Err.setFmtIfEmpty("qs_mlx_prewarm_pool: {s}", .{diag});
+                return err;
+            }
+        }
+        ext.Err.setFmtIfEmpty("qs_mlx_prewarm_pool: runtime init failed ({s})", .{@errorName(err)});
+        return err;
+    };
+    const warmed = rt.pool.warmBufferPool(budget_bytes);
+    if (warmed > 0) return warmed;
+    const cache_limit = rt.pool.cacheLimit();
+    const pooled = rt.pool.pooledBytes();
+    const min_slab_bytes = root.pool.MIN_DEFAULT_WARM_BYTES;
+    if (cache_limit == 0) {
+        ext.Err.set("qs_mlx_prewarm_pool: cache limit is 0 (pool warming disabled)");
+        return ext.Error.MemoryBudgetExceeded;
+    }
+    if (pooled >= cache_limit) {
+        ext.Err.setFmt(
+            "qs_mlx_prewarm_pool: pool already at cache limit ({d}/{d} bytes)",
+            .{ pooled, cache_limit },
+        );
+        return ext.Error.MemoryBudgetExceeded;
+    }
+    if (budget_bytes < min_slab_bytes) {
+        ext.Err.setFmt(
+            "qs_mlx_prewarm_pool: budget_bytes ({d}) is below minimum warm slab ({d} bytes)",
+            .{ budget_bytes, min_slab_bytes },
+        );
+        return ext.Error.InvalidShape;
+    }
+    if (cache_limit - pooled < min_slab_bytes) {
+        ext.Err.setFmt(
+            "qs_mlx_prewarm_pool: remaining cache headroom ({d} bytes) is below minimum warm slab ({d} bytes)",
+            .{ cache_limit - pooled, min_slab_bytes },
+        );
+        return ext.Error.MemoryBudgetExceeded;
+    }
+    ext.Err.setFmt(
+        "qs_mlx_prewarm_pool: failed to allocate warm slabs for budget {d} bytes",
+        .{budget_bytes},
+    );
+    return ext.Error.BufferAllocFailed;
 }
 
 /// Eagerly register an array's underlying `.managed_payload` GPU buffer into Metal's
@@ -4448,8 +4538,8 @@ pub fn commitResidency() void {
     }
 }
 
-/// C-ABI entrypoint to commit pending Metal residency updates on the active runtime queue.
-pub export fn qs_mlx_commit_residency() callconv(.c) void {
+/// Inner implementation for the `qs_mlx_commit_residency` C-ABI export in `src/mlx_compat/c_abi.zig`.
+pub fn qs_mlx_commit_residency() void {
     commitResidency();
 }
 
@@ -4469,8 +4559,11 @@ pub fn setStreamCbDispatches(max_dispatches: u32) u32 {
     return prev;
 }
 
-/// C-ABI entrypoint to tune primary GPU stream eager CB dispatch coalescing.
-pub export fn qs_mlx_set_stream_cb_dispatches(max_dispatches: u32) callconv(.c) u32 {
+/// Inner implementation for the `qs_mlx_set_stream_cb_dispatches` C-ABI export in
+/// `src/mlx_compat/c_abi.zig`. Returns `ext.Error.BackendUnavailable` when called before
+/// runtime init so the C-ABI wrapper returns default `48` with a diagnostic.
+pub fn qs_mlx_set_stream_cb_dispatches(max_dispatches: u32) ext.Error!u32 {
+    if (g_rt == null) return ext.Error.BackendUnavailable;
     return setStreamCbDispatches(max_dispatches);
 }
 
@@ -4620,7 +4713,12 @@ pub fn mlx_array_new_data(
                         }
                     }
                     const box = std.heap.c_allocator.create(ArrayBox) catch return .{ .ctx = null };
-                    box.* = .{ .tensor = ct, .storage = .arena_ref };
+                    box.* = .{
+                        .hold = ext.Hold.init(ArrayBox.dropHold, sess.ctx.holdContext()),
+                        .has_hold = true,
+                        .tensor = ct,
+                        .storage = .arena_ref,
+                    };
                     box.syncStridesU();
                     return arrFromBox(box);
                 } else |_| {
@@ -4651,6 +4749,7 @@ pub fn mlx_array_new_data(
                         };
                         box.* = .{
                             .hold = ext.Hold.init(ArrayBox.dropHold, rt.ctx.holdContext()),
+                            .has_hold = true,
                             .tensor = tt,
                             .storage = .{ .tiny_const = .{ .slot_idx = slot.slot_idx, .tier = tier, .ring = ring } },
                         };
@@ -4746,18 +4845,27 @@ pub fn mlx_array_new_data_managed_payload(
         return .{ .ctx = null };
     };
     const tracked_bytes = t.nbytes();
+    const wired_len = if (tracked_bytes == 0) 0 else view.wrapped_len;
+    const policy: root.lifecycle.hold.ResidencyPolicy = if (tracked_bytes == 0) .never else .allow;
     box.* = .{
-        .hold = ext.Hold.init(ArrayBox.dropHold, rt.ctx.holdContext()),
+        .has_hold = false,
         .tensor = t,
         .storage = .{ .managed_payload = .{
-            .payload = payload,
-            .dtor = dtor,
-            .wrapped_raw = raw,
-            .vt = ctx.dev.vt,
+            .gpu_hold = root.buffer.GpuHold.initExternalInline(
+                ctx.dev.vt,
+                raw,
+                wired_len,
+                ctx.holdContext(),
+                policy,
+                payload,
+                dtor,
+                ArrayBox.dropManagedContainer,
+                @ptrCast(box),
+            ),
             .tracked_bytes = tracked_bytes,
         } },
     };
-    box.tensor.owner = &box.hold;
+    box.tensor.owner = &box.storage.managed_payload.gpu_hold.hold;
     box.syncStridesU();
     if (tracked_bytes > 0) noteAllocBytes(tracked_bytes);
     return arrFromBox(box);
@@ -4803,16 +4911,24 @@ pub fn qsArrayFromHostMmap(
 
     const box = std.heap.c_allocator.create(ArrayBox) catch return .{ .ctx = null };
     box.* = .{
-        .hold = ext.Hold.init(ArrayBox.dropHold, rt.ctx.holdContext()),
+        .has_hold = false,
         .tensor = t,
         .storage = .{ .managed_payload = .{
-            .payload = payload,
-            .dtor = dtor,
-            .wrapped_raw = null,
-            .vt = ctx.dev.vt,
+            .gpu_hold = root.buffer.GpuHold.initExternalInline(
+                ctx.dev.vt,
+                null,
+                0,
+                ctx.holdContext(),
+                .never,
+                payload,
+                dtor,
+                ArrayBox.dropManagedContainer,
+                @ptrCast(box),
+            ),
+            .tracked_bytes = 0,
         } },
     };
-    box.tensor.owner = &box.hold;
+    box.tensor.owner = &box.storage.managed_payload.gpu_hold.hold;
     box.syncStridesU();
     return arrFromBox(box);
 }
@@ -5068,6 +5184,16 @@ pub fn asTensor(arr: mlx_array) ext.Error!ext.Tensor {
 pub fn fromArenaTensor(t: ext.Tensor) ext.Error!mlx_array {
     const box = std.heap.c_allocator.create(ArrayBox) catch return ext.Error.OutOfMemory;
     box.* = .{ .tensor = t, .storage = .arena_ref };
+    const hc_opt: ?*root.lifecycle.hold.HoldContext = if (t.owner) |o|
+        o.ctx
+    else if (g_rt) |rt|
+        rt.ctx.holdContext()
+    else
+        null;
+    if (hc_opt) |hc| {
+        box.hold = ext.Hold.init(ArrayBox.dropHold, hc);
+        box.has_hold = true;
+    }
     box.syncStridesU();
     return arrFromBox(box);
 }
@@ -7152,7 +7278,7 @@ pub fn qsSliceUpdateDonate(
         else
             false;
         const foreign_busy = if (src.tensor.owner) |own| own.foreignCount() > 0 else false;
-        const is_unique_mutable = (src.hold.refCount() == 1) and
+        const is_unique_mutable = (src.refCount() == 1) and
             (src.storage == .pooled_buf) and
             !aliases_update and
             !foreign_busy and
@@ -13403,7 +13529,7 @@ pub const slice_a_test = struct {
     pub fn exerciseConstRingForTest(ctx: *root.Context) bool {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
         const ring = ConstRingCore.create(ctx, 256, 8) orelse return false;
-        ring.closeAndRelease(ctx);
+        ring.deinit(ctx);
         return true;
     }
 
@@ -13425,7 +13551,7 @@ pub const slice_a_test = struct {
 
     pub fn closeConstRingCoreForTest(core: *ConstRingCore, ctx: *root.Context) void {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
-        core.closeAndRelease(ctx);
+        core.deinit(ctx);
     }
 
     pub fn exerciseRuntimeInitResidencyForTest(ctx_val: root.Context) ext.Error!?ext.Stream {
@@ -13720,7 +13846,10 @@ pub fn arrayTensorForTest(arr: mlx_array) ?ext.Tensor {
 pub fn arrayIsResidentForTest(arr: mlx_array) bool {
     if (comptime !@import("builtin").is_test) @compileError("test-only");
     const box = boxFromArr(arr) orelse return false;
-    return box.rootBox().residency_slot.resident.load(.acquire);
+    return switch (box.rootBox().storage) {
+        .managed_payload => |*m| m.gpu_hold.isWired(),
+        else => false,
+    };
 }
 
 /// Test-only helper: reports the active Runtime's tracked `MemoryLedger.wiredBytes()` (`#554`, `#1056`).
@@ -13749,6 +13878,13 @@ pub fn runtimeQueueForTest() ?ext.Stream {
     if (comptime !@import("builtin").is_test) @compileError("test-only");
     const rt = g_rt orelse return null;
     return rt.ctx.queue;
+}
+
+/// Test-only helper: returns the active Runtime's `Device` (for residency capability probes).
+pub fn runtimeDeviceForTest() ?ext.Device {
+    if (comptime !@import("builtin").is_test) @compileError("test-only");
+    const rt = g_rt orelse return null;
+    return rt.ctx.dev;
 }
 
 /// Test-only helper: flushes cached MemPool buckets on the active Runtime.

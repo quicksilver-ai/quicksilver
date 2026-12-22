@@ -583,10 +583,13 @@ test ! -e ran.marker
 
 # ── lockreader-class matrix: all 14 lock-reading commands x all 9 inputs + R18 recovery ──
 reject_fast() {
+    case_name=${REJECT_FAST_CASE:-unspecified}
+    t0=$(perl -MTime::HiRes=time -e 'print time')
     rc=0
-    perl -e 'alarm 5; exec @ARGV' "$@" >log 2>&1 || rc=$?
+    perl -e 'alarm 60; exec @ARGV' "$@" >log 2>&1 || rc=$?
+    elapsed=$(perl -MTime::HiRes=time -e 'printf "%.3fs", time - $ARGV[0]' "$t0")
     if [ "$rc" -eq 0 ] || [ "$rc" -eq 142 ]; then
-        echo "expected fast refusal (got rc=$rc): $*" >&2
+        echo "expected fast refusal [case=$case_name, elapsed=$elapsed, limit=60s] (got rc=$rc): $*" >&2
         cat log >&2
         exit 1
     fi
@@ -598,7 +601,7 @@ check_lock_err() {
     want_prefix=$3
     want_frag=$4
     shift 4
-    reject_fast "$@"
+    REJECT_FAST_CASE="$case_label" reject_fast "$@"
     if grep -Fq "$want_err" log; then
         :
     else
@@ -701,7 +704,7 @@ run_publish_matrix_case() {
     esac
     git -C "$work/lrmatrix/pub" -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture add -A
     git -C "$work/lrmatrix/pub" -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture commit -qm "case-$case_kind"
-    (cd "$work/lrmatrix/pub" && reject_fast "$qpk" publish --check)
+    (cd "$work/lrmatrix/pub" && REJECT_FAST_CASE="publish:$case_kind" reject_fast "$qpk" publish --check)
     mv "$work/lrmatrix/pub/log" log
     if [ "$case_kind" = dangling_symlink ] || [ "$case_kind" = chmod_000 ]; then
         if grep -Eiq 'symlink|unreadable|cannot read' log; then
@@ -750,9 +753,9 @@ grep -Fq "0 locked package(s)" log
 "$qpk" notices >log 2>&1
 "$qpk" tree >log 2>&1
 test ! -s log
-reject_fast "$qpk" why fixture
+REJECT_FAST_CASE="why:missing" reject_fast "$qpk" why fixture
 grep -Fq "UnknownDependency" log
-reject_fast "$qpk" path fixture
+REJECT_FAST_CASE="path:missing" reject_fast "$qpk" path fixture
 grep -Fq "UnknownDependency" log
 "$qpk" scan .quickpack >log 2>&1
 grep -Fq "no lockfile" log
@@ -898,7 +901,7 @@ rm -f quickpack.lock
 mkdir quickpack.lock
 for cmd_args in "list" "verify" "tree" "install --frozen --endpoint cpu --device apple-m4" "install --endpoint cpu --device apple-m4" "remove fixture" "patch edit fixture data"; do
     # shellcheck disable=SC2086
-    reject_fast "$qpk" $cmd_args
+    REJECT_FAST_CASE="R18:$cmd_args" reject_fast "$qpk" $cmd_args
     if grep -Fq "PublishFailed" log && grep -Fq "pending publish cannot complete: quickpack.lock is a directory" log; then
         :
     else

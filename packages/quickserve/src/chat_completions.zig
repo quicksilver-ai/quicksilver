@@ -14,6 +14,7 @@ const qe = @import("quickengine");
 const engine_host = @import("engine_host.zig");
 const stream_bridge = @import("stream_bridge.zig");
 const tokenizer = @import("tokenizer.zig");
+const reasoning = @import("reasoning.zig");
 const openai = @import("openai.zig");
 
 const Allocator = std.mem.Allocator;
@@ -234,6 +235,7 @@ fn writeChatSseChunk(
     created: i64,
     model: []const u8,
     role: ?[]const u8,
+    reasoning_content: ?[]const u8,
     content: ?[]const u8,
     logprob: ?stream_bridge.LogprobSnapshot,
     finish_reason: ?[]const u8,
@@ -248,6 +250,12 @@ fn writeChatSseChunk(
     if (role) |r| {
         try w.writeAll("\"role\":");
         try std.json.Stringify.encodeJsonString(r, .{}, w);
+        need_comma = true;
+    }
+    if (reasoning_content) |rc| {
+        if (need_comma) try w.writeByte(',');
+        try w.writeAll("\"reasoning_content\":");
+        try std.json.Stringify.encodeJsonString(rc, .{}, w);
         need_comma = true;
     }
     if (content) |c| {
@@ -301,14 +309,26 @@ const ChatSseEmitter = struct {
     id: []const u8,
     created: i64,
     model: []const u8,
+    has_think_split: bool,
 
-    pub fn emit(
+    pub fn emitDelta(
         self: @This(),
-        text: []const u8,
+        reasoning_text: []const u8,
+        content_text: []const u8,
         logprob: ?stream_bridge.LogprobSnapshot,
         _: usize,
     ) !void {
-        try writeChatSseChunk(self.arena, self.bw, self.tok, self.id, self.created, self.model, null, text, logprob, null);
+        const rc_opt: ?[]const u8 = if (reasoning_text.len > 0) reasoning_text else null;
+        // Preserve `"delta":{"content":""}` on held logprob chunks for models without a
+        // `<think>`/`</think>` pair; emit `"delta":{}` for think-pair models so boundary
+        // and held-reasoning tokens never inject an empty `"content"` field.
+        const c_opt: ?[]const u8 = if (content_text.len > 0)
+            content_text
+        else if (!self.has_think_split and rc_opt == null)
+            ""
+        else
+            null;
+        try writeChatSseChunk(self.arena, self.bw, self.tok, self.id, self.created, self.model, null, rc_opt, c_opt, logprob, null);
     }
 };
 
@@ -471,6 +491,15 @@ pub fn handleChatCompletions(
     const prompt_tokens = prepared.prompt_tokens;
     const max_tokens = prepared.max_tokens;
 
+    const think_split = reasoning.configForPrompt(arena, tok, prompt_tokens) catch {
+        openai.respondError(req, arena, .{
+            .status = .internal_server_error,
+            .message = "out of memory inspecting chat prompt tokens",
+            .err_type = "server_error",
+        });
+        return;
+    };
+
     const req_logprobs: u8 = if (chat_req.logprobs) @max(chat_req.top_logprobs, 1) else 0;
     var req_diag = diag_ctx;
     req_diag.route = .chat;
@@ -511,7 +540,7 @@ pub fn handleChatCompletions(
         }) catch return;
 
         // OpenAI chat SSE begins with an assistant role delta chunk.
-        writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, "assistant", "", null, null) catch return;
+        writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, "assistant", null, "", null, null) catch return;
 
         const emitter: ChatSseEmitter = .{
             .arena = arena,
@@ -520,10 +549,11 @@ pub fn handleChatCompletions(
             .id = chat_id,
             .created = created,
             .model = chat_req.model,
+            .has_think_split = think_split != null,
         };
-        const summary = openai.drainStream(arena, &gen, tok, chat_req.sampling.stops, 0, emitter) catch return;
+        const summary = openai.drainStream(arena, &gen, tok, chat_req.sampling.stops, 0, think_split, emitter) catch return;
 
-        writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, null, null, null, summary.finish_reason) catch {
+        writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, null, null, null, null, summary.finish_reason) catch {
             gen.finish = .disconnected;
             return;
         };
@@ -544,7 +574,7 @@ pub fn handleChatCompletions(
         return;
     }
 
-    const collected = switch (openai.collectNonStreaming(arena, &gen, tok, chat_req.sampling.stops, "")) {
+    const collected = switch (openai.collectNonStreaming(arena, &gen, tok, chat_req.sampling.stops, "", think_split)) {
         .ok => |c| c,
         .err => |e| {
             openai.respondError(req, arena, e);
@@ -561,6 +591,10 @@ pub fn handleChatCompletions(
         std.json.Stringify.encodeJsonString(chat_req.model, .{}, w) catch break :blk false;
         w.writeAll(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":") catch break :blk false;
         std.json.Stringify.encodeJsonString(collected.text, .{}, w) catch break :blk false;
+        if (collected.reasoning.len > 0) {
+            w.writeAll(",\"reasoning_content\":") catch break :blk false;
+            std.json.Stringify.encodeJsonString(collected.reasoning, .{}, w) catch break :blk false;
+        }
         w.writeAll("},\"logprobs\":") catch break :blk false;
         if (chat_req.logprobs) {
             writeChatLogprobsContent(arena, w, tok, collected.logprobs) catch break :blk false;

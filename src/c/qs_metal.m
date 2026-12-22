@@ -1,7 +1,8 @@
 // Quicksilver Objective-C ARC implementation over public Apple <Metal/Metal.h>.
 // - Hidden symbol visibility (safe inside plugin dylibs).
 // - Zig-to-C entry points are pool-owned by `objc_pool.Caller` (`packages/quickdevice/src/objc_pool.zig`),
-//   except the 6 named HOT per-dispatch functions proven zero-autorelease by the GPU runtime test.
+//   except the named HOT per-dispatch functions listed in `hot_names` (`packages/quickdevice/src/objc_pool.zig`),
+//   checked zero-autorelease by the GPU runtime test.
 // - Blocks run on Metal or GCD threads and wrap their own body in @autoreleasepool.
 // - Strictly lazy MTLCreateSystemDefaultDevice() (never runs at load / headless CI).
 #import <Foundation/Foundation.h>
@@ -1519,7 +1520,7 @@ QS_HIDDEN int qs_encoder_replay_batch(
                 }
                 const size_t len = b->offset_or_len;
                 const size_t off = (size_t)b->bytes_pool_off;
-                if (bytes_pool == NULL || len == 0u || len > 4096u || off > bytes_pool_len || len > bytes_pool_len - off) {
+                if (bytes_pool == NULL || len == 0u || len > QS_METAL_MAX_INLINE_BYTES || off > bytes_pool_len || len > bytes_pool_len - off) {
                     rc = QS_METAL_RC_BAD_SHAPE;
                     goto cleanup;
                 }

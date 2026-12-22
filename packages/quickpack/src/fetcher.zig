@@ -12,6 +12,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
+const backend_catalog = @import("backend_catalog");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
 const scanner = @import("scanner.zig");
@@ -27,18 +28,6 @@ const dep_manifest = @import("dep_manifest.zig");
 const tools = @import("tools.zig");
 
 const Allocator = std.mem.Allocator;
-
-const c_sys = struct {
-    extern "c" fn realpath(path: [*:0]const u8, resolved_path: ?[*]u8) ?[*:0]u8;
-    extern "c" fn free(ptr: ?*anyopaque) void;
-    extern "c" fn rmdir(path: [*:0]const u8) c_int;
-    extern "c" fn rename(oldpath: [*:0]const u8, newpath: [*:0]const u8) c_int;
-    extern "c" fn unlinkat(dirfd: c_int, pathname: [*:0]const u8, flags: c_int) c_int;
-    extern "c" fn fchmod(fd: c_int, mode: std.c.mode_t) c_int;
-    extern "c" fn fchmodat(dirfd: c_int, pathname: [*:0]const u8, mode: std.c.mode_t, flags: c_int) c_int;
-};
-
-const AT_REMOVEDIR: c_int = if (builtin.os.tag == .linux) std.os.linux.AT.REMOVEDIR else std.c.AT.REMOVEDIR;
 
 var staging_counter: u64 = 0;
 
@@ -58,7 +47,6 @@ pub const FetchError = error{
     InvalidTransitiveManifest,
     InvalidAdapter,
     ReservedOutputKey,
-    LicenseCheckFailed,
     PatchFailed,
     CommandFailed,
     ToolNotFound,
@@ -79,6 +67,7 @@ pub const FetchError = error{
     UnsupportedDigestAlgorithm,
     InvalidLockfile,
     UnsupportedArchive,
+    UnsupportedBackendLibrary,
     UnsupportedEndpoint,
     ArchiveTooLarge,
     IoFailed,
@@ -374,8 +363,6 @@ pub const InstallOptions = struct {
     /// lists were sorted, so derived request and identity digests stay valid.
     sort_lists: bool = true,
     inputs_digest: [32]u8 = @splat(0),
-    /// Optional license compliance policy (`licenses:` / `license_policy:` from `quickpack.yaml`).
-    license_policy: ?*const license.LicensePolicy = null,
     /// Parent-environment lookup forwarded to `tools.zig` (tests inject maps).
     tool_env: tools.EnvLookup = .{},
     /// Typed home/path settings resolved once at CLI startup via `qsenv` (for build permits).
@@ -449,17 +436,8 @@ const AdmitChild = struct {
     kind: fsopen.Kind,
 };
 
-fn unlinkatWithWritableParent(dir_fd: fsopen.Fd, name_z: [*:0]const u8, flags: c_int) FetchError!void {
-    if (c_sys.unlinkat(dir_fd, name_z, flags) == 0) return;
-    const err = std.posix.errno(@as(c_int, -1));
-    if (err == .ACCES or err == .PERM) {
-        const st = fsopen.fstatFd(dir_fd) catch return FetchError.IoFailed;
-        const orig_mode: std.c.mode_t = @intCast(st.mode & 0o7777);
-        if (c_sys.fchmod(dir_fd, orig_mode | 0o700) != 0) return FetchError.IoFailed;
-        defer _ = c_sys.fchmod(dir_fd, orig_mode);
-        if (c_sys.unlinkat(dir_fd, name_z, flags) == 0) return;
-    }
-    return FetchError.IoFailed;
+fn unlinkatWithWritableParent(dir_fd: fsopen.Fd, name_z: [:0]const u8, remove_dir: bool) FetchError!void {
+    fsopen.unlinkWithWritableParentAtZ(dir_fd, name_z, remove_dir) catch return FetchError.IoFailed;
 }
 
 fn removeEntryAt(
@@ -473,7 +451,7 @@ fn removeEntryAt(
     const name_z = try allocator.dupeSentinel(u8, name, 0);
     defer allocator.free(name_z);
     if (kind != .directory) {
-        return unlinkatWithWritableParent(dir_fd, name_z.ptr, 0);
+        return unlinkatWithWritableParent(dir_fd, name_z, false);
     }
 
     var sub = fsopen.openDirBeneath(allocator, dir_fd, name) catch |err| switch (err) {
@@ -481,14 +459,14 @@ fn removeEntryAt(
             // Confirm entry is still a non-symlink directory before relaxing mode to remove it.
             const st = fsopen.statNoFollow(allocator, dir_fd, name) catch |e| return hashMapFsErr(e);
             if (st.kind != .directory) return FetchError.PathEscape;
-            if (c_sys.fchmodat(dir_fd, name_z.ptr, 0o700, 0) != 0) return FetchError.IoFailed;
+            fsopen.chmodAtZ(dir_fd, name_z, 0o700) catch return FetchError.IoFailed;
             break :blk_chmod fsopen.openDirBeneath(allocator, dir_fd, name) catch |e| return hashMapFsErr(e);
         },
         else => return hashMapFsErr(err),
     };
     {
         defer sub.close();
-        _ = c_sys.fchmod(sub.fd, 0o700);
+        fsopen.tryChmodFd(sub.fd, 0o700);
         var children: std.ArrayListUnmanaged(AdmitChild) = .empty;
         defer {
             for (children.items) |c| allocator.free(c.name);
@@ -507,7 +485,7 @@ fn removeEntryAt(
             try removeEntryAt(allocator, sub.fd, child.name, child.kind, depth + 1);
         }
     }
-    try unlinkatWithWritableParent(dir_fd, name_z.ptr, AT_REMOVEDIR);
+    try unlinkatWithWritableParent(dir_fd, name_z, true);
 }
 
 fn admitTreeFdRec(
@@ -863,11 +841,10 @@ pub fn pathMode(allocator: Allocator, path: []const u8) ?u32 {
 }
 
 pub fn realpathAlloc(allocator: Allocator, path: []const u8) FetchError![]u8 {
-    const path_z = try allocator.dupeSentinel(u8, path, 0);
-    defer allocator.free(path_z);
-    const resolved_ptr = c_sys.realpath(path_z.ptr, null) orelse return FetchError.PathEscape;
-    defer c_sys.free(@ptrCast(resolved_ptr));
-    return try allocator.dupe(u8, std.mem.span(resolved_ptr));
+    return fsopen.canonicalPath(allocator, path) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return FetchError.OutOfMemory,
+        else => return FetchError.PathEscape,
+    };
 }
 
 fn isStrictlyInside(child: []const u8, parent: []const u8) bool {
@@ -1022,15 +999,16 @@ fn scanPackage(
 }
 
 fn restrictStagingMode(allocator: Allocator, path: []const u8) FetchError!void {
-    const path_z = try allocator.dupeSentinel(u8, path, 0);
-    defer allocator.free(path_z);
-    if (std.c.chmod(path_z.ptr, 0o700) != 0) return FetchError.IoFailed;
+    fsopen.chmodDirPath(allocator, path, 0o700) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return FetchError.OutOfMemory,
+        else => return FetchError.IoFailed,
+    };
 }
 
 fn pruneEmptyDir(allocator: Allocator, path: []const u8) void {
     const path_z = allocator.dupeSentinel(u8, path, 0) catch return;
     defer allocator.free(path_z);
-    _ = c_sys.rmdir(path_z.ptr);
+    _ = fsopen.tryRemoveEmptyDirAtZ(fsopen.CWD, path_z);
 }
 
 /// Atomically writes attribution notices via `fsopen.replaceFile` without following
@@ -1082,38 +1060,6 @@ pub fn makeUniqueStagingDirIn(
 
 fn makeUniqueStagingDir(allocator: Allocator, io: std.Io, prefix: []const u8, dep_name: []const u8) FetchError![]u8 {
     return makeUniqueStagingDirIn(allocator, io, manifest.STORE_DIR ++ "/.staging", prefix, dep_name);
-}
-
-/// Runs the mandatory fail-closed license compliance check over `target_path`, returning the
-/// detected primary SPDX license string (owned) or `FetchError.LicenseCheckFailed` if blocked.
-pub fn runLicenseCheck(
-    allocator: Allocator,
-    io: std.Io,
-    target_path: []const u8,
-    dep_name: []const u8,
-    dep_kind: manifest.DepKind,
-    policy_opt: ?*const license.LicensePolicy,
-) FetchError!?[]u8 {
-    const is_code = dep_kind == .backend or dep_kind == .kernel or dep_kind == .lib;
-    var rep = try license.checkPackageLicenseAt(allocator, io, target_path, is_code, policy_opt);
-    defer rep.deinit();
-
-    for (rep.warnings.items) |wmsg| {
-        std.debug.print("qpk: [LICENSE WARN] {s}: {s}\n", .{ dep_name, wmsg });
-    }
-    if (rep.blocked) {
-        std.debug.print("qpk: [LICENSE BLOCKED] '{s}' ({s}): detected '{s}' — {s}\n", .{
-            dep_name,
-            rep.block_path orelse target_path,
-            rep.block_spdx orelse "UNKNOWN",
-            rep.block_reason orelse "disallowed by license policy",
-        });
-        return FetchError.LicenseCheckFailed;
-    }
-    if (rep.primary_license) |pl| {
-        return try allocator.dupe(u8, pl);
-    }
-    return null;
 }
 
 /// Validates `<staging_root>/<subdir>`, runs the paranoid security scanner over it, copies ONLY
@@ -2015,13 +1961,13 @@ fn moveCheckoutInto(
     defer allocator.free(src_z);
     const dst_z = try allocator.dupeSentinel(u8, install_rel, 0);
     defer allocator.free(dst_z);
-    if (c_sys.rename(src_z.ptr, dst_z.ptr) != 0) return FetchError.IoFailed;
+    fsopen.renameAtZ(fsopen.CWD, src_z, fsopen.CWD, dst_z) catch return FetchError.IoFailed;
     verified.moved = true;
 }
 
 // Local and Git manifests select literal source paths. Keep the selected paths
 // relative to the root so includes still work. No command from upstream runs.
-fn copySelection(a: Allocator, io: std.Io, src: []const u8, dst: []const u8, paths: []const []u8) FetchError!void {
+pub fn copySelection(a: Allocator, io: std.Io, src: []const u8, dst: []const u8, paths: []const []u8) FetchError!void {
     const cwd = std.Io.Dir.cwd();
     cwd.deleteTree(io, dst) catch return FetchError.IoFailed;
     cwd.createDirPath(io, dst) catch return FetchError.IoFailed;
@@ -2609,8 +2555,8 @@ pub fn installDepWithOptions(
     }
 
     // Apply deterministic dependency patches (`.patch` unified diffs or `replace:` file overlays)
-    // BEFORE license check, adapter synthesis, and build. Each patch file is paranoid-scanned BEFORE
-    // applying, and the patched directory is re-scanned + license-checked AFTER applying!
+    // BEFORE adapter synthesis and build. Each patch file is paranoid-scanned BEFORE
+    // applying, and the patched directory is re-scanned AFTER applying.
     var applied_patches: std.ArrayListUnmanaged(manifest.LockedPatch) = .empty;
     errdefer {
         for (applied_patches.items) |*lp| lp.deinit(allocator);
@@ -2635,8 +2581,9 @@ pub fn installDepWithOptions(
     }
 
     // Package Adapter Layer (Tier 1 native -> Tier 2 explicit overlay/recipe -> Tier 3 auto-detection).
-    // Runs AFTER paranoid security scan and pre-build SHA-256 verification; the mandatory license
-    // compliance check runs on the post-adapter tree below, BEFORE any build!
+    // Runs AFTER paranoid security scan and pre-build SHA-256 verification; the post-adapter
+    // paranoid security scan runs below before any build. License policy checks run only in
+    // `qpk licenses` and `qpk publish`.
     var loaded_recipe_overlay: ?adapter.AdapterOverlay = null;
     defer if (loaded_recipe_overlay) |*ov| ov.deinit(allocator);
     const overlay_ptr: ?*const adapter.AdapterOverlay = switch (dep.effectiveAdapter()) {
@@ -2724,7 +2671,7 @@ pub fn installDepWithOptions(
     if (dep.version) |ver_range| {
         if (dep.source != .github and dep.source != .git) {
             const declared_ver: ?[]const u8 = if (effective_pkg_manifest) |pm|
-                (if (semver.Version.parse(pm.version)) |_| pm.version else |_| null)
+                (if (pm.version) |ver| (if (semver.Version.parse(ver)) |_| ver else |_| null) else null)
             else
                 null;
             const got_ver = declared_ver orelse {
@@ -2739,21 +2686,11 @@ pub fn installDepWithOptions(
         }
     }
 
-    if (wrote_adapter_files) try runParanoidScan(allocator, install_rel, dep.name);
+    if (dep.kind == .backend) {
+        try validateBackendEntrypoint(allocator, dep, effective_pkg_manifest, active_endpoint, options.target_triple.os);
+    }
 
-    // Mandatory License Compliance & Attribution check — runs UNCONDITIONALLY on the post-adapter
-    // tree of EVERY package (native Quicksilver, adapted third-party with its copied shim and
-    // synthesized `.quickpack-adapted.yaml`, monorepo subdirs, direct, transitive, and post-patch)
-    // BEFORE any build! Lock v4 omits `license:` (license-gate rev 3 D2(a)).
-    const resolved_license = try runLicenseCheck(
-        allocator,
-        io,
-        install_rel,
-        dep.name,
-        dep.kind,
-        options.license_policy,
-    );
-    if (resolved_license) |rl| allocator.free(rl);
+    if (wrote_adapter_files) try runParanoidScan(allocator, install_rel, dep.name);
 
     const effective_build = selectBuildCommand(dep, effective_pkg_manifest, active_endpoint);
     const prepared = if (wrote_adapter_files or applied_patches.items.len > 0) try sha256Path(allocator, install_rel) else pre_digest;
@@ -2825,6 +2762,9 @@ pub fn installDepWithOptions(
         }
         try scanPackage(allocator, install_rel, dep.name, built_library);
     }
+    if (dep.kind == .backend) {
+        try validateBackendLibraries(allocator, install_rel, dep, effective_pkg_manifest, active_endpoint, options.target_triple.os);
+    }
     // Standalone API callers have no transaction to publish the runtime copies.
     if (!options.defer_wiring) {
         if (dep.kind == .kernel) try wireSharedLibsIn(allocator, io, store_root, install_rel, "plugins");
@@ -2862,13 +2802,12 @@ pub fn installDepWithOptions(
 
 // ── Iterative Transitive Dependency Graph Resolver ───────────────────────────
 
-// Bind each root independently so a filtered install cannot certify a stale sibling.
-fn requestDigest(a: Allocator, dep: *const manifest.DepSpec, endpoint: []const u8, options: InstallOptions) FetchError![64]u8 {
+// Bind each root independently (including the root license policy, #466 P19) so a filtered
+// install or remove cannot certify a stale sibling under a stricter policy.
+fn requestDigest(a: Allocator, root: *const manifest.Manifest, dep: *const manifest.DepSpec, endpoint: []const u8, options: InstallOptions) FetchError![64]u8 {
     _ = endpoint;
     var buf: [1]manifest.DepSpec = undefined;
-    var deps: std.ArrayList(manifest.DepSpec) = .initBuffer(&buf);
-    deps.appendAssumeCapacity(dep.*);
-    const view: manifest.Manifest = .{ .allocator = a, .name = dep.name, .version = dep.name, .deps = deps };
+    const view = root.requestViewForDep(a, dep, &buf);
     const t = options.target_triple;
     const triple = manifest.formatSectionKeyAlloc(
         a,
@@ -3367,7 +3306,7 @@ const GraphResolver = struct {
         list.appendAssumeCapacity(try lowerHexAlloc(a, commit));
     }
 
-    fn readNonGitDeclaredVersionAlloc(self: *const GraphResolver, store_root: []const u8, kind: manifest.DepKind, slot_name: []const u8, prefer_adapted: bool) ?[]u8 {
+    fn readNonGitDeclaredVersionAlloc(self: *const GraphResolver, store_root: []const u8, kind: manifest.DepKind, slot_name: []const u8, adapter_kind: ?[]const u8) ?[]u8 {
         const a = self.allocator;
         var opened_st = store.Store.openRoot(a, store_root) catch return null;
         defer opened_st.deinit(a);
@@ -3381,12 +3320,14 @@ const GraphResolver = struct {
             .ok => |*d| d,
             .missing, .wrong_type, .unreadable => return null,
         };
-        var pm_opt = dep_manifest.loadInstalledManifest(a, self.io, pkg, prefer_adapted) catch return null;
+        var pm_opt = dep_manifest.effectiveManifest(a, self.io, pkg, adapter_kind) catch return null;
         defer if (pm_opt) |*pm| pm.deinit();
         if (pm_opt) |*pm| {
-            if (semver.Version.parse(pm.version)) |_| {
-                return a.dupe(u8, pm.version) catch null;
-            } else |_| {}
+            if (pm.version) |ver| {
+                if (semver.Version.parse(ver)) |_| {
+                    return a.dupe(u8, ver) catch null;
+                } else |_| {}
+            }
         }
         return null;
     }
@@ -3465,7 +3406,7 @@ const GraphResolver = struct {
                 const com_d = if (e.commit) |c| try lowerHexAlloc(a, c) else null;
                 errdefer if (com_d) |c| a.free(c);
                 const non_git_ver = if (e.source != .git and e.source != .github)
-                    self.readNonGitDeclaredVersionAlloc(self.options.store_root, e.kind, e.name, e.adapter != null)
+                    self.readNonGitDeclaredVersionAlloc(self.options.store_root, e.kind, e.name, e.adapter)
                 else
                     null;
                 break :blk_node .{
@@ -3818,7 +3759,7 @@ const GraphResolver = struct {
         };
 
         const req_sha: ?[64]u8 = if (!is_transitive)
-            try requestDigest(a, dep, self.active_endpoint, self.options)
+            try requestDigest(a, self.root_manifest, dep, self.active_endpoint, self.options)
         else
             null;
 
@@ -3913,7 +3854,6 @@ const GraphResolver = struct {
                     .section_key = self.options.section_key,
                     .sort_lists = self.options.sort_lists,
                     .inputs_digest = self.options.inputs_digest,
-                    .license_policy = self.options.license_policy,
                     .tool_env = self.options.tool_env,
                     .home_env = self.options.home_env,
                     .build_path = self.options.build_path,
@@ -3922,7 +3862,12 @@ const GraphResolver = struct {
                 });
                 errdefer staged.deinit(a);
                 const ngv = if (dep.source != .github and dep.source != .git)
-                    self.readNonGitDeclaredVersionAlloc(cache_root, dep.kind, slot_key_hex, dep.effectiveAdapter() != .none)
+                    self.readNonGitDeclaredVersionAlloc(
+                        cache_root,
+                        dep.kind,
+                        slot_key_hex,
+                        staged.adapter orelse dep_manifest.adapterKindForEntry(null, null, dep, dep.name),
+                    )
                 else
                     null;
                 errdefer if (ngv) |v| a.free(v);
@@ -3960,7 +3905,6 @@ const GraphResolver = struct {
                 .section_key = self.options.section_key,
                 .sort_lists = self.options.sort_lists,
                 .inputs_digest = self.options.inputs_digest,
-                .license_policy = self.options.license_policy,
                 .tool_env = self.options.tool_env,
                 .home_env = self.options.home_env,
                 .build_path = self.options.build_path,
@@ -3969,7 +3913,12 @@ const GraphResolver = struct {
             });
             lock_owned = true;
             if (dep.source != .github and dep.source != .git) {
-                non_git_ver = self.readNonGitDeclaredVersionAlloc(self.options.store_root, dep.kind, key, dep.effectiveAdapter() != .none);
+                non_git_ver = self.readNonGitDeclaredVersionAlloc(
+                    self.options.store_root,
+                    dep.kind,
+                    key,
+                    lock_ent.adapter orelse dep_manifest.adapterKindForEntry(null, null, dep, dep.name),
+                );
             }
         }
 
@@ -4043,7 +3992,7 @@ const GraphResolver = struct {
         self.installed_count += 1;
 
         // Inspect staged package's manifest for transitive deps.
-        const prefer_adapted = dep.effectiveAdapter() != .none;
+        const child_adapter_kind = dep_manifest.adapterKindForEntry(&self.walk_lock, null, dep, key);
         var child_manifest_opt: ?manifest.Manifest = blk_cm: {
             var opened_stage = try store.Store.openRoot(a, manifest_store_root);
             defer opened_stage.deinit(a);
@@ -4059,7 +4008,7 @@ const GraphResolver = struct {
                 .wrong_type => return FetchError.PathEscape,
                 .missing, .unreadable => return FetchError.IoFailed,
             };
-            break :blk_cm dep_manifest.loadInstalledManifest(a, self.io, pkg_dir, prefer_adapted) catch |err| switch (err) {
+            break :blk_cm dep_manifest.effectiveManifest(a, self.io, pkg_dir, child_adapter_kind) catch |err| switch (err) {
                 error.OutOfMemory => return FetchError.OutOfMemory,
                 error.InvalidSubdir => return FetchError.InvalidSubdir,
                 error.InvalidVersion => return FetchError.InvalidVersion,
@@ -4500,19 +4449,13 @@ fn runGraphResolution(
     active_endpoint: []const u8,
     options: InstallOptions,
 ) FetchError!GraphRunResult {
-    var eff_opts = options;
-    if (eff_opts.license_policy == null) {
-        if (root_manifest.license_policy) |*lp| {
-            eff_opts.license_policy = lp;
-        }
-    }
     const snap = try lockfile.clone(allocator);
     var resolver: GraphResolver = .{
         .allocator = allocator,
         .io = io,
         .root_manifest = root_manifest,
         .active_endpoint = active_endpoint,
-        .options = eff_opts,
+        .options = options,
         .snapshot = snap,
         .walk_filter = walk_filter,
         .update_filter = update_filter,
@@ -5357,14 +5300,6 @@ pub fn openScanView(a: Allocator, io: std.Io) !activation.ScanView {
     return activation.Generation.openScanView(a, io, pkg_journal_cfg);
 }
 
-/// Discards any pending crash-recovery journal (`.qpk-history/pending`, `journal`, `draft`, `journal.tmp`)
-/// without restoring a prior snapshot and validates store/history safety before `qpk clean` removes `.quickpack/`.
-pub fn prepareClean(allocator: Allocator, io: std.Io) !void {
-    try activation.discardPendingJournal(allocator, io, pkg_journal_cfg);
-    var gen = try openGeneration(allocator, io);
-    defer gen.deinit();
-}
-
 pub fn checkpoint(comptime point: []const u8) !void {
     const root = @import("root");
     if (@hasDecl(root, "inject")) try root.inject(point);
@@ -5991,17 +5926,24 @@ pub fn installTransactional(
     try runtimeLibrariesEntries(allocator, stage, working_lock.entries.items, io, null);
     try verifyGenerationEntries(allocator, stage, working_lock.entries.items, null);
 
-    // Attribute from the stage store, then serialize the lock with derived canonical paths.
-    var opened_stage = try store.Store.openRoot(a, stage);
-    defer opened_stage.deinit(a);
-    const stage_store = switch (opened_stage) {
-        .ok => |*s| s,
-        .missing => return FetchError.IoFailed,
-        .wrong_type => return FetchError.PathEscape,
-        .unreadable => return FetchError.IoFailed,
-    };
-    const notices = try manifest.generateNoticesForEntries(a, io, stage_store, m.name, m.version, working_lock.entries.items);
-    try activation.writeFileDurable(a, io, try childPath(a, stage, "THIRD_PARTY_NOTICES.md"), notices);
+    // Remove any stale `.quickpack/THIRD_PARTY_NOTICES.md` carried over from an older store
+    // (notices are generated at `qpk notices` / `qpk publish`, never written during install).
+    {
+        var opened_stage = try store.Store.openRoot(a, stage);
+        defer opened_stage.deinit(a);
+        const stage_store = switch (opened_stage) {
+            .ok => |*s| s,
+            .missing => return FetchError.IoFailed,
+            .wrong_type => return FetchError.PathEscape,
+            .unreadable => return FetchError.IoFailed,
+        };
+        const stale_notices = fsopen.statOptional(a, stage_store.fd, "THIRD_PARTY_NOTICES.md", .{ .source = .project, .max_bytes = 0 }, .file) catch {
+            return storeErr(store.OpenError.IoFailed);
+        };
+        if (stale_notices != null) {
+            try unlinkatWithWritableParent(stage_store.fd, "THIRD_PARTY_NOTICES.md", false);
+        }
+    }
 
     // A filtered operation can still cover the entire active project.
     const root_from = try manifest.formatRootFromAlloc(a, m.name);
@@ -6026,7 +5968,7 @@ pub fn installTransactional(
                 const redge = e.rootEdge() orelse break false;
                 if (!std.mem.eql(u8, redge.from, root_from)) break false;
                 const request = redge.request_sha256 orelse break false;
-                if (!std.mem.eql(u8, &request, &try requestDigest(a, d, endpoint, probe_opts))) break false;
+                if (!std.mem.eql(u8, &request, &try requestDigest(a, m, d, endpoint, probe_opts))) break false;
                 if (e.kind != d.kind or e.source != d.source) break false;
             } else true;
             if (ok_mode) {
@@ -6193,6 +6135,34 @@ pub fn rollback(allocator: Allocator, io: std.Io) !void {
         pkgPublishHooks(),
     );
     if (pub_res.err) |err| return err;
+
+    // Report any restored runtime pin and warn when it disagrees with manifest toolchain.quicksilver (T10).
+    reportRestoredRuntimePin(a, &gen);
+}
+
+fn reportRestoredRuntimePin(a: Allocator, gen: *const activation.Generation) void {
+    var restored_live = store.Store.open(a, ".", .live) catch return;
+    defer restored_live.deinit(a);
+    if (restored_live != .ok) return;
+    const pin_st = (fsopen.statAnyOptional(a, restored_live.ok.fd, "runtime", .{
+        .source = .walk,
+        .max_bytes = 0,
+    }) catch return) orelse return;
+    if (pin_st.kind != .symlink) return;
+    const pin_target = fsopen.readLinkAt(a, restored_live.ok.fd, "runtime") catch return;
+    const restored_ver = std.fs.path.basename(std.mem.trimEnd(u8, pin_target, "/"));
+    std.debug.print("qpk rollback: restored runtime pin -> {s} ({s})\n", .{ restored_ver, pin_target });
+    const m_bytes = (gen.manifest() catch return) orelse return;
+    var m = manifest.Manifest.parseFromYaml(a, m_bytes) catch return;
+    defer m.deinit();
+    if (m.toolchain) |tc| {
+        if (tc.quicksilver.len > 0 and !std.mem.eql(u8, tc.quicksilver, restored_ver)) {
+            std.debug.print(
+                "qpk rollback: warning: restored runtime pin '{s}' disagrees with quickpack.yaml toolchain.quicksilver '{s}'; run `qpk runtime use {s}`\n",
+                .{ restored_ver, tc.quicksilver, tc.quicksilver },
+            );
+        }
+    }
 }
 
 test "#953 R2: verifyPackagePayload verifies single-section and multi-section v4 locks and refuses corrupt or zero-entry stores" {
@@ -7336,4 +7306,119 @@ test "#962: fetcher installTransactional working_lock seed loops are OOM-safe" {
             try std.testing.expectEqual(std.heap.Check.ok, check);
         }
     }
+}
+
+/// Validates that a backend package's resolved entrypoint library filename matches the
+/// single-owner runtime plugin filename rule (`backend_catalog.isBackendLibFilename`).
+fn validateBackendEntrypoint(
+    allocator: Allocator,
+    dep: *const manifest.DepSpec,
+    effective_pkg_manifest: ?*const manifest.Manifest,
+    active_endpoint: []const u8,
+    target_os: []const u8,
+) FetchError!void {
+    const suffix = manifest.dynamicLibSuffixForOs(target_os);
+    const entry = manifest.resolveDepEntrypoint(dep, effective_pkg_manifest, active_endpoint) orelse return;
+    const resolved_lib = try manifest.resolveLibraryPathAlloc(allocator, entry.library, target_os);
+    defer allocator.free(resolved_lib);
+    const base = std.fs.path.basename(resolved_lib);
+    if (!backend_catalog.isBackendLibFilename(base, suffix)) {
+        std.debug.print(
+            "qpk: backend package '{s}' entrypoint library '{s}' will not be loaded by the runtime\n",
+            .{ dep.name, entry.library },
+        );
+        return FetchError.UnsupportedBackendLibrary;
+    }
+}
+
+/// Validates that a backend package provides at least one runtime-loadable backend plugin
+/// library (reusing `backend_catalog.isBackendLibFilename`). Helper libraries shipped
+/// alongside a recognized backend plugin remain allowed and are still wired.
+fn validateBackendLibraries(
+    allocator: Allocator,
+    install_rel: []const u8,
+    dep: *const manifest.DepSpec,
+    effective_pkg_manifest: ?*const manifest.Manifest,
+    active_endpoint: []const u8,
+    target_os: []const u8,
+) FetchError!void {
+    if (manifest.resolveDepEntrypoint(dep, effective_pkg_manifest, active_endpoint) != null) {
+        return validateBackendEntrypoint(allocator, dep, effective_pkg_manifest, active_endpoint, target_os);
+    }
+    const suffix = manifest.dynamicLibSuffixForOs(target_os);
+    var pkg = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
+    defer pkg.close();
+    var files = try collectFilesInDir(allocator, &pkg);
+    defer {
+        for (files.items) |f| allocator.free(f);
+        files.deinit(allocator);
+    }
+    var found_any = false;
+    var found_loadable = false;
+    for (files.items) |rel| {
+        if (!std.mem.endsWith(u8, rel, suffix)) continue;
+        found_any = true;
+        const base = std.fs.path.basename(rel);
+        if (backend_catalog.isBackendLibFilename(base, suffix)) {
+            found_loadable = true;
+            break;
+        }
+    }
+    if (found_any and !found_loadable) {
+        std.debug.print(
+            "qpk: backend package '{s}' contains no shared library loadable by the runtime\n",
+            .{dep.name},
+        );
+        return FetchError.UnsupportedBackendLibrary;
+    }
+}
+
+test "error-path: validateBackendEntrypoint, validateBackendLibraries" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg/lib");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/lib/libquickmetal.dylib", .data = "ok" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/lib/libhelper.dylib", .data = "helper" });
+
+    const pkg_rel = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/pkg", .{&tmp.sub_path});
+    defer gpa.free(pkg_rel);
+
+    var m_ep = try manifest.Manifest.parseFromYaml(gpa,
+        \\package:
+        \\  name: app
+        \\backends:
+        \\  qm:
+        \\    source: path
+        \\    path: pkg
+        \\    entrypoints:
+        \\      default:
+        \\        library: lib/libquickmetal{ext}
+        \\
+    );
+    defer m_ep.deinit();
+    const dep_ep = m_ep.findDepConst("qm").?;
+
+    var m_noep = try manifest.Manifest.parseFromYaml(gpa,
+        \\package:
+        \\  name: app2
+        \\backends:
+        \\  qm:
+        \\    source: path
+        \\    path: pkg
+        \\
+    );
+    defer m_noep.deinit();
+    const dep_noep = m_noep.findDepConst("qm").?;
+
+    const runs = try qsgate.run(struct {
+        fn runVal(a: Allocator, path: []const u8, d_ep: *const manifest.DepSpec, d_noep: *const manifest.DepSpec) !void {
+            try validateBackendEntrypoint(a, d_ep, null, "metal", "macos");
+            try validateBackendLibraries(a, path, d_noep, null, "metal", "macos");
+        }
+    }.runVal, .{ pkg_rel, dep_ep, dep_noep });
+    try std.testing.expect(runs >= 2);
 }

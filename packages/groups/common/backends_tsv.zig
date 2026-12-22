@@ -162,6 +162,7 @@ pub fn parseAllAlloc(allocator: std.mem.Allocator, manifest: []const u8) (ParseE
 /// Look up `target_rel_path`'s declared `UnitMathMode` in `manifest` (comptime- and runtime-safe).
 /// Validates every row in `manifest` and fails closed on duplicates or missing entry.
 pub fn lookupMathMode(manifest: []const u8, target_rel_path: []const u8) ParseError!UnitMathMode {
+    if (@inComptime()) @setEvalBranchQuota(@max(10_000, manifest.len * 32));
     var found: ?UnitMathMode = null;
     var it = Iterator.init(manifest);
     while (try it.next()) |row| {

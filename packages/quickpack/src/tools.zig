@@ -12,11 +12,6 @@ const declaration = @import("declaration.zig");
 
 const Allocator = std.mem.Allocator;
 
-const c_sys = struct {
-    extern "c" fn realpath(path: [*:0]const u8, resolved_path: ?[*]u8) ?[*:0]u8;
-    extern "c" fn free(ptr: ?*anyopaque) void;
-};
-
 pub const Error = error{
     ToolNotFound,
     Exited,
@@ -522,13 +517,7 @@ const GIT_PUBLISH_ARGV_FLAGS = [_][]const u8{
 };
 
 fn resolveCeilingDirAlloc(allocator: Allocator, raw: []const u8) Error![]u8 {
-    const raw_z = try allocator.dupeSentinel(u8, raw, 0);
-    defer allocator.free(raw_z);
-    if (c_sys.realpath(raw_z.ptr, null)) |rp| {
-        defer c_sys.free(rp);
-        return try allocator.dupe(u8, std.mem.span(rp));
-    }
-    return try allocator.dupe(u8, raw);
+    return (try fsopen.canonicalPathBestEffort(allocator, raw)) orelse try allocator.dupe(u8, raw);
 }
 
 fn copyAllowlistedKeys(env: *std.process.Environ.Map, lookup: EnvLookup, keys: []const [:0]const u8) Error!void {
@@ -698,28 +687,20 @@ fn buildChildEnv(
     return env;
 }
 
-fn isExecutableFile(allocator: Allocator, path: []const u8, path_z: [*:0]const u8) bool {
-    if (std.c.access(path_z, std.c.X_OK) != 0) return false;
-    const st = fsopen.statFollow(allocator, fsopen.CWD, path) catch return false;
-    return st.kind == .file;
-}
-
 /// Resolves `tool` against `child_env["PATH"]` so `std.process.spawn` honors the
 /// allowlisted/test PATH rather than mutating or consulting the ambient process PATH.
 fn resolveExecutableAlloc(allocator: Allocator, tool: []const u8, path_env: []const u8) Error![]u8 {
     if (std.mem.indexOfScalar(u8, tool, '/') != null) {
-        const z = try allocator.dupeSentinel(u8, tool, 0);
-        defer allocator.free(z);
-        if (!isExecutableFile(allocator, tool, z.ptr)) return Error.ToolNotFound;
+        if (!fsopen.isExecutableFile(allocator, tool)) return Error.ToolNotFound;
         return try allocator.dupe(u8, tool);
     }
     var it = std.mem.splitScalar(u8, path_env, ':');
     while (it.next()) |dir| {
         if (dir.len == 0) continue;
-        const candidate_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dir, tool }, 0);
-        defer allocator.free(candidate_z);
-        if (isExecutableFile(allocator, candidate_z, candidate_z.ptr)) {
-            return try allocator.dupe(u8, candidate_z);
+        const candidate = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, tool });
+        defer allocator.free(candidate);
+        if (fsopen.isExecutableFile(allocator, candidate)) {
+            return try allocator.dupe(u8, candidate);
         }
     }
     return Error.ToolNotFound;

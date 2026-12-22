@@ -7,6 +7,10 @@
 #include "qs_kernel.h"
 #include "qs_rope_math.h"
 
+// Single kernel-side mirror of `quickgroup_llm.MAX_HEAD_DIM` (pinned by `src/abi_facts_tests.zig`).
+#define QS_LLM_MAX_HEAD_DIM 256u
+QS_STATIC_ASSERT((QS_LLM_MAX_HEAD_DIM % 32u) == 0u, "QS_LLM_MAX_HEAD_DIM must be a multiple of 32");
+
 // ---------------------------------------------------------------------------
 // ABI Parameter Structs (mirrored by `packages/groups/llm/root.zig` with zero defaults)
 // ---------------------------------------------------------------------------
@@ -53,9 +57,9 @@ struct QsRopeKvParams {
     qs_u32 has_qk_norm;
     qs_u32 total_slots;
     float eps;
-    float log_theta;
+    float inv_freq_scale;
     float pos_scale;
-    qs_u32 _pad;
+    float inv_freq_scale_lo;
 };
 QS_STATIC_ASSERT(sizeof(QsRopeKvParams) == 48, "QsRopeKvParams size mismatch");
 QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, M) == 0, "QsRopeKvParams.M offset");
@@ -67,9 +71,9 @@ QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, traditional) == 20, "QsRopeKvParams
 QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, has_qk_norm) == 24, "QsRopeKvParams.has_qk_norm offset");
 QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, total_slots) == 28, "QsRopeKvParams.total_slots offset");
 QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, eps) == 32, "QsRopeKvParams.eps offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, log_theta) == 36, "QsRopeKvParams.log_theta offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, inv_freq_scale) == 36, "QsRopeKvParams.inv_freq_scale offset");
 QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, pos_scale) == 40, "QsRopeKvParams.pos_scale offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, _pad) == 44, "QsRopeKvParams._pad offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, inv_freq_scale_lo) == 44, "QsRopeKvParams.inv_freq_scale_lo offset");
 
 struct QsRopePositionsParams {
     qs_u32 B;
@@ -449,7 +453,7 @@ QS_KERNEL qs_llm_rope_paged_kv_bf16(
     const qs_u32 D = p.D;
     const qs_u32 row_stride = (p.HQ + 2u * p.HKV) * D;
     QS_GLOBAL_CONST_PTR(qs_native_bf16) row = qkv + (qs_u64)m * (qs_u64)row_stride;
-    const float pos = (float)positions[m] * p.pos_scale;
+    const qs_i32 pos_i = positions[m];
     const qs_u32 half_rot = p.rope_dims >> 1;
 
     const bool is_q = head_idx < p.HQ;
@@ -463,8 +467,8 @@ QS_KERNEL qs_llm_rope_paged_kv_bf16(
         ? (row + (qs_u64)head_idx * (qs_u64)D)
         : (row + (qs_u64)(p.HQ + hkv) * (qs_u64)D);
 
-    // Load up to 256 dims into threadgroup memory for clean norm + paired RoPE.
-    QS_SHARED(float, buf, 256);
+    // Load up to QS_LLM_MAX_HEAD_DIM dims into threadgroup memory for clean norm + paired RoPE.
+    QS_SHARED(float, buf, QS_LLM_MAX_HEAD_DIM);
     float sum_sq = 0.0f;
     for (qs_u32 d = lane; d < D; d += 32u) {
         const float v = qs_nbf16_to_f32(src[d]);
@@ -485,18 +489,15 @@ QS_KERNEL qs_llm_rope_paged_kv_bf16(
         ? (q_out + ((qs_u64)m * p.HQ + head_idx) * D)
         : (k_cache + ((qs_u64)slot * p.HKV + hkv) * D);
 
-    // Apply RoPE to rotary pairs.
+    // Apply deterministic pure IEEE-754 double-float RoPE to rotary pairs.
     for (qs_u32 i = lane; i < half_rot; i += 32u) {
-        const float freq = qs_exp_f32(-p.log_theta * ((float)(2u * i) / (float)p.rope_dims));
-        const float angle = pos * freq;
-        const float c = qs_cos_f32(angle);
-        const float s = qs_sin_f32(angle);
         const qs_u32 d0 = (p.traditional != 0u) ? (2u * i) : i;
         const qs_u32 d1 = (p.traditional != 0u) ? (2u * i + 1u) : (i + half_rot);
         const float x0 = buf[d0];
         const float x1 = buf[d1];
-        dst[d0] = qs_f32_to_nbf16(x0 * c - x1 * s);
-        dst[d1] = qs_f32_to_nbf16(x0 * s + x1 * c);
+        const QsRopeDfPair r = qs_rope_df_rotate_pair(pos_i, p.pos_scale, p.inv_freq_scale, p.inv_freq_scale_lo, i, x0, x1);
+        dst[d0] = qs_rope_df_to_nbf16(r.a);
+        dst[d1] = qs_rope_df_to_nbf16(r.b);
     }
     // Copy pass-through non-rotary dimensions (for partial RoPE).
     for (qs_u32 d = p.rope_dims + lane; d < D; d += 32u) {
@@ -631,8 +632,8 @@ QS_KERNEL qs_llm_paged_gqa_attn_bf16(
     QS_GLOBAL_CONST_PTR(qs_native_bf16) q_ptr = Q + ((((qs_u64)b * p.SQ + sq) * p.HQ + hq) * D);
     QS_GLOBAL_CONST_PTR(qs_i32) bt = block_tables + (qs_u64)b * p.max_pages;
 
-    float q_reg[8];
-    float acc[8];
+    float q_reg[QS_LLM_MAX_HEAD_DIM / 32u];
+    float acc[QS_LLM_MAX_HEAD_DIM / 32u];
     for (qs_u32 i = 0u; i < n_elem; ++i) {
         const qs_u32 d = i * 32u + lane;
         q_reg[i] = (d < D) ? qs_nbf16_to_f32(q_ptr[d]) : 0.0f;
@@ -686,7 +687,7 @@ QS_KERNEL qs_llm_paged_gqa_attn_bf16(
 }
 // ---------------------------------------------------------------------------
 // 6. Dense GQA Attention with Causal, Sliding-Window, and Softcap (`qs_llm_dense_gqa_attn_bf16`)
-//    Q [B, HQ, SQ, D], strided K/V [B, HKV, SK, D] -> O [B, HQ, SQ, D], D <= 256.
+//    Q [B, HQ, SQ, D], strided K/V [B, HKV, SK, D] -> O [B, HQ, SQ, D], D <= QS_LLM_MAX_HEAD_DIM.
 // ---------------------------------------------------------------------------
 
 QS_KERNEL qs_llm_dense_gqa_attn_bf16(
@@ -716,8 +717,8 @@ QS_KERNEL qs_llm_dense_gqa_attn_bf16(
     QS_GLOBAL_CONST_PTR(qs_native_bf16) k_base = K + (qs_u64)b * p.k_sb + (qs_u64)hkv * p.k_sh;
     QS_GLOBAL_CONST_PTR(qs_native_bf16) v_base = V + (qs_u64)b * p.v_sb + (qs_u64)hkv * p.v_sh;
 
-    float q_reg[8];
-    float acc[8];
+    float q_reg[QS_LLM_MAX_HEAD_DIM / 32u];
+    float acc[QS_LLM_MAX_HEAD_DIM / 32u];
     for (qs_u32 i = 0u; i < n_elem; ++i) {
         const qs_u32 d = i * 32u + lane;
         q_reg[i] = (d < D) ? qs_nbf16_to_f32(q_ptr[d]) : 0.0f;

@@ -1,0 +1,11 @@
+# Status: NOT VERIFIED ON HARDWARE (pending live Strix Halo HSA parity run; gfx1201 is build-and-inspect only).
+# `kernels/gfx1151/qsa_topk.s` and `kernels/gfx1151/qsa_score.s` are verbatim from upstream (`sha256` matches upstream).
+# `kernels/gfx1201/qsa_topk.s` (upstream sha256 a638242a1b24cff590d60a69526ae5698fdc469f15130f145a2051d0223eed41) and
+# `kernels/gfx1201/qsa_score.s` (upstream sha256 40c4e486d65c1f042cebd6c73fd0259e152b734809088094e6d2b1de804ffb09) are
+# derived GFX12 ISA translations produced by upstream `arch/gfx1151/engines/qwen4ctx/gfx12_asm.py` at the pinned commit;
+# their `sha256` columns record the local translated file digests.
+local_path	source_repo	commit_sha	source_path	license	sha256
+kernels/gfx1151/qsa_topk.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1151/engines/qwen4ctx/qsa_topk.s	MIT	a638242a1b24cff590d60a69526ae5698fdc469f15130f145a2051d0223eed41
+kernels/gfx1201/qsa_topk.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1151/engines/qwen4ctx/qsa_topk.s	MIT	2a198e4c1aab2f3c9f4aed7535f6b03c39414ad033ea2d2731b19243f46cecaa
+kernels/gfx1151/qsa_score.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1151/engines/qwen4ctx/qsa_score.s	MIT	40c4e486d65c1f042cebd6c73fd0259e152b734809088094e6d2b1de804ffb09
+kernels/gfx1201/qsa_score.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1151/engines/qwen4ctx/qsa_score.s	MIT	cb9da5691179281ed17a0afce9f7ed0f94349d3ff27bda0b2bd29c2b3c5286ca

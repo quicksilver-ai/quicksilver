@@ -11,6 +11,7 @@ const std = @import("std");
 pub const KERNEL_DESCRIPTOR_BYTES: usize = 64;
 pub const KERNEL_DESCRIPTOR_BITS: usize = KERNEL_DESCRIPTOR_BYTES * 8; // 512
 pub const MAX_VGPR_COUNT: u32 = 512;
+pub const MAX_SGPR_COUNT: u32 = 128;
 pub const MAX_EXTRA_ENTRIES: usize = 64;
 
 /// Single-owner pinned `llvm-readobj` 19.1.1 flag list. Exported by `qs-kg-validate readobj-flags`
@@ -300,6 +301,19 @@ pub const ChipSpec = struct {
     mem_ordered: u1,
     /// Pinned `compute_pgm_rsrc1.FWD_PROGRESS` [31].
     fwd_progress: u1,
+    /// Whether `compute_pgm_rsrc1` carries GFX11-style `IEEE_MODE` [23] and `DX10_CLAMP` [21]
+    /// bits (true on GFX11 / `gfx1151` and CDNA3 / `gfx942`; false on GFX12 / `gfx1201`, where
+    /// LLVM 19.1.1 reserves both bits to 0 and rejects `.amdhsa_ieee_mode` / `.amdhsa_dx10_clamp`).
+    has_rsrc1_ieee_dx10: bool,
+    /// Whether the target supports Wave32 (`true` on RDNA `gfx1151`/`gfx1201`; `false` on CDNA3
+    /// `gfx942`, which is Wave64-only).
+    supports_wave32: bool,
+    /// Whether `compute_pgm_rsrc1.GRANULATED_WAVEFRONT_SGPR_COUNT` [9:6] encodes live 8-SGPR
+    /// granules (`true` on CDNA3 `gfx942`; `false` on RDNA `gfx1151`/`gfx1201`, pinned to 0).
+    has_sgpr_granule: bool,
+    /// Whether `compute_pgm_rsrc3` [5:0] encodes CDNA `ACCUM_OFFSET` granules `(align4(vgprs)/4 - 1)`
+    /// (`true` on CDNA3 `gfx942`; `false` on RDNA `gfx1151`/`gfx1201`, which use `INST_PREF_SIZE`).
+    has_cdna_accum_offset: bool,
     vgpr_granule_w32: u32,
     vgpr_granule_w64: u32,
 };
@@ -315,12 +329,56 @@ pub const GFX1151_SPEC: ChipSpec = .{
     .wgp_mode = 1,
     .mem_ordered = 1,
     .fwd_progress = 0,
+    .has_rsrc1_ieee_dx10 = true,
+    .supports_wave32 = true,
+    .has_sgpr_granule = false,
+    .has_cdna_accum_offset = false,
     .vgpr_granule_w32 = 8,
     .vgpr_granule_w64 = 4,
 };
 
+pub const GFX1201_SPEC: ChipSpec = .{
+    .name = "gfx1201",
+    .mach_name = "EF_AMDGPU_MACH_AMDGCN_GFX1201",
+    .mach_value = 0x4e,
+    .xnack_v4 = 0,
+    .sramecc_v4 = 0,
+    .generic_version = 0,
+    .inst_pref_size = 0,
+    .wgp_mode = 1,
+    .mem_ordered = 1,
+    .fwd_progress = 0,
+    .has_rsrc1_ieee_dx10 = false,
+    .supports_wave32 = true,
+    .has_sgpr_granule = false,
+    .has_cdna_accum_offset = false,
+    .vgpr_granule_w32 = 8,
+    .vgpr_granule_w64 = 4,
+};
+
+pub const GFX942_SPEC: ChipSpec = .{
+    .name = "gfx942",
+    .mach_name = "EF_AMDGPU_MACH_AMDGCN_GFX942",
+    .mach_value = 0x4c,
+    .xnack_v4 = 1,
+    .sramecc_v4 = 1,
+    .generic_version = 0,
+    .inst_pref_size = 0,
+    .wgp_mode = 0,
+    .mem_ordered = 0,
+    .fwd_progress = 0,
+    .has_rsrc1_ieee_dx10 = true,
+    .supports_wave32 = false,
+    .has_sgpr_granule = true,
+    .has_cdna_accum_offset = true,
+    .vgpr_granule_w32 = 0,
+    .vgpr_granule_w64 = 8,
+};
+
 pub fn lookupChipSpec(chip: []const u8) HsacoError!ChipSpec {
     if (std.mem.eql(u8, chip, "gfx1151")) return GFX1151_SPEC;
+    if (std.mem.eql(u8, chip, "gfx1201")) return GFX1201_SPEC;
+    if (std.mem.eql(u8, chip, "gfx942")) return GFX942_SPEC;
     return HsacoError.UnknownChip;
 }
 
@@ -356,8 +414,11 @@ pub const KdRule = enum {
     eq_lds_bytes,
     eq_kernarg_bytes,
     derived_entry_offset,
-    chip_inst_pref_size,
+    rsrc3_lo4,
+    rsrc3_mid2,
+    rsrc3_hi4,
     eq_vgpr_granule,
+    eq_sgpr_granule,
     eq_fp_round32,
     eq_fp_round16_64,
     eq_fp_denorm32,
@@ -404,15 +465,16 @@ pub const KD_CLAIMS: []const KdBitClaim = &.{
     .{ .name = "reserved1_mid", .bit_offset = 256, .bit_width = 64, .rule = .zero, .err = HsacoError.ReservedKdBitsNonZero },
     .{ .name = "reserved1_hi", .bit_offset = 320, .bit_width = 32, .rule = .zero, .err = HsacoError.ReservedKdBitsNonZero },
     // 0x2C..0x2F: compute_pgm_rsrc3 (bits 352..384)
-    .{ .name = "rsrc3.SHARED_VGPR_COUNT", .bit_offset = 352, .bit_width = 4, .rule = .zero, .err = HsacoError.KdRsrc3Mismatch },
-    .{ .name = "rsrc3.INST_PREF_SIZE", .bit_offset = 356, .bit_width = 6, .rule = .chip_inst_pref_size, .err = HsacoError.KdRsrc3Mismatch },
+    .{ .name = "rsrc3.SHARED_VGPR_OR_ACCUM_LO4", .bit_offset = 352, .bit_width = 4, .rule = .rsrc3_lo4, .err = HsacoError.KdRsrc3Mismatch },
+    .{ .name = "rsrc3.INST_PREF_LO2_OR_ACCUM_HI2", .bit_offset = 356, .bit_width = 2, .rule = .rsrc3_mid2, .err = HsacoError.KdRsrc3Mismatch },
+    .{ .name = "rsrc3.INST_PREF_HI4", .bit_offset = 358, .bit_width = 4, .rule = .rsrc3_hi4, .err = HsacoError.KdRsrc3Mismatch },
     .{ .name = "rsrc3.TRAP_ON_START", .bit_offset = 362, .bit_width = 1, .rule = .zero, .err = HsacoError.KdRsrc3Mismatch },
     .{ .name = "rsrc3.TRAP_ON_END", .bit_offset = 363, .bit_width = 1, .rule = .zero, .err = HsacoError.KdRsrc3Mismatch },
     .{ .name = "rsrc3.RESERVED_30_12", .bit_offset = 364, .bit_width = 19, .rule = .zero, .err = HsacoError.ReservedKdBitsNonZero },
     .{ .name = "rsrc3.IMAGE_OP", .bit_offset = 383, .bit_width = 1, .rule = .zero, .err = HsacoError.KdRsrc3Mismatch },
     // 0x30..0x33: compute_pgm_rsrc1 (bits 384..416)
     .{ .name = "rsrc1.GRANULATED_WORKITEM_VGPR_COUNT", .bit_offset = 384, .bit_width = 6, .rule = .eq_vgpr_granule, .err = HsacoError.VgprCountMismatch },
-    .{ .name = "rsrc1.GRANULATED_WAVEFRONT_SGPR_COUNT", .bit_offset = 390, .bit_width = 4, .rule = .zero, .err = HsacoError.ReservedKdBitsNonZero },
+    .{ .name = "rsrc1.GRANULATED_WAVEFRONT_SGPR_COUNT", .bit_offset = 390, .bit_width = 4, .rule = .eq_sgpr_granule, .err = HsacoError.KdRsrc1Mismatch },
     .{ .name = "rsrc1.PRIORITY", .bit_offset = 394, .bit_width = 2, .rule = .zero, .err = HsacoError.KdRsrc1Mismatch },
     .{ .name = "rsrc1.FLOAT_ROUND_MODE_32", .bit_offset = 396, .bit_width = 2, .rule = .eq_fp_round32, .err = HsacoError.FpModeMismatch },
     .{ .name = "rsrc1.FLOAT_ROUND_MODE_16_64", .bit_offset = 398, .bit_width = 2, .rule = .eq_fp_round16_64, .err = HsacoError.FpModeMismatch },
@@ -753,6 +815,8 @@ pub const KdExpectation = struct {
     lds_bytes: u32,
     kernarg_bytes: u32,
     vgpr_granule: u6,
+    sgpr_granule: u4 = 0,
+    accum_offset_granule: u6 = 0,
     wave_size: u32,
     fp_mode: FpModeContract,
     sgpr_inputs: SgprInputs,
@@ -766,6 +830,8 @@ pub const DecodedKernelDescriptor = struct {
     kernarg_size: u32,
     kernel_code_entry_byte_offset: i64,
     vgpr_granule: u6,
+    sgpr_granule: u4,
+    accum_offset_granule: u6,
     vgpr_count_hw: u32,
     fp_mode: FpModeContract,
     sgpr_inputs: SgprInputs,
@@ -783,8 +849,21 @@ pub fn evalKdClaims(
     exp: KdExpectation,
 ) HsacoError!DecodedKernelDescriptor {
     if (exp.wave_size != 32 and exp.wave_size != 64) return HsacoError.UnsupportedWaveSize;
+    if (exp.wave_size == 32 and !exp.chip.supports_wave32) return HsacoError.UnsupportedWaveSize;
     if (exp.require_precise and !exp.fp_mode.isPreciseCompatible()) {
         return HsacoError.NonPreciseFpMode;
+    }
+    if (!exp.chip.has_rsrc1_ieee_dx10 and (exp.fp_mode.ieee_mode or exp.fp_mode.dx10_clamp)) {
+        return HsacoError.FpModeMismatch;
+    }
+    if (!exp.chip.has_sgpr_granule and exp.sgpr_granule != 0) {
+        return HsacoError.KdRsrc1Mismatch;
+    }
+    if (exp.chip.has_sgpr_granule and exp.sgpr_granule > 12) {
+        return HsacoError.KdRsrc1Mismatch;
+    }
+    if (!exp.chip.has_cdna_accum_offset and exp.accum_offset_granule != 0) {
+        return HsacoError.KdRsrc3Mismatch;
     }
     if (exp.kernarg_bytes > 0 and !exp.sgpr_inputs.kernarg_ptr) {
         return HsacoError.KernargAbiMismatch;
@@ -797,8 +876,11 @@ pub fn evalKdClaims(
             .eq_lds_bytes => exp.lds_bytes,
             .eq_kernarg_bytes => exp.kernarg_bytes,
             .derived_entry_offset => if (exp.expected_entry_offset) |eo| @bitCast(eo) else 0,
-            .chip_inst_pref_size => exp.chip.inst_pref_size,
+            .rsrc3_lo4 => if (exp.chip.has_cdna_accum_offset) (exp.accum_offset_granule & 0xf) else 0,
+            .rsrc3_mid2 => if (exp.chip.has_cdna_accum_offset) (exp.accum_offset_granule >> 4) else (exp.chip.inst_pref_size & 0x3),
+            .rsrc3_hi4 => if (exp.chip.has_cdna_accum_offset) 0 else (exp.chip.inst_pref_size >> 2),
             .eq_vgpr_granule => exp.vgpr_granule,
+            .eq_sgpr_granule => if (exp.chip.has_sgpr_granule) exp.sgpr_granule else 0,
             .eq_fp_round32 => exp.fp_mode.round_mode_32,
             .eq_fp_round16_64 => exp.fp_mode.round_mode_16_64,
             .eq_fp_denorm32 => exp.fp_mode.denorm_mode_32,
@@ -832,6 +914,8 @@ pub fn evalKdClaims(
         .kernarg_size = exp.kernarg_bytes,
         .kernel_code_entry_byte_offset = @bitCast(eoff_raw),
         .vgpr_granule = exp.vgpr_granule,
+        .sgpr_granule = exp.sgpr_granule,
+        .accum_offset_granule = exp.accum_offset_granule,
         .vgpr_count_hw = (@as(u32, exp.vgpr_granule) + 1) * granule_step,
         .fp_mode = exp.fp_mode,
         .sgpr_inputs = exp.sgpr_inputs,
@@ -844,9 +928,9 @@ pub fn evalKdClaims(
 }
 
 /// Derive a C++ codegen `KdExpectation` from a standalone C++ ET_REL `.kd` + its chip constants
-/// (`ieee=1, dx10=1, r32=0, r16=0, d32=3, d16=3`, `wgp=1`, `mem_ordered=1`, `fwd=0`, `scratch=0`,
-/// `wave32=1`, `vgpr_workitem_id in {x, xy, xyz}`, `user_sgpr_count = derived(props)`), and run
-/// all 512 bits through `evalKdClaims`.
+/// (`r32=0, r16=0, d32=3, d16=3`, `ieee/dx10`, `wgp`, `mem_ordered`, `fwd`, `scratch=0`,
+/// wave32 on RDNA / wave64 on CDNA, `vgpr_workitem_id in {x, xy, xyz}`, `user_sgpr_count = derived(props)`),
+/// and run all 512 bits through `evalKdClaims`.
 pub fn validateCppCodegenKd(
     kd_bytes: *const [KERNEL_DESCRIPTOR_BYTES]u8,
     chip: ChipSpec,
@@ -855,6 +939,8 @@ pub fn validateCppCodegenKd(
     const lds_bytes: u32 = @intCast(extractBitsLe(kd_bytes, 0, 32));
     const kernarg_bytes: u32 = @intCast(extractBitsLe(kd_bytes, 64, 32));
     const vgpr_granule: u6 = @intCast(extractBitsLe(kd_bytes, 384, 6));
+    const sgpr_granule: u4 = if (chip.has_sgpr_granule) @intCast(extractBitsLe(kd_bytes, 390, 4)) else 0;
+    const accum_offset_granule: u6 = if (chip.has_cdna_accum_offset) @intCast(extractBitsLe(kd_bytes, 352, 6)) else 0;
     const vgpr_wi_raw: u2 = @intCast(extractBitsLe(kd_bytes, 427, 2));
     const vgpr_inputs: VgprWorkitemDims = switch (vgpr_wi_raw) {
         0 => .x,
@@ -880,14 +966,16 @@ pub fn validateCppCodegenKd(
         .lds_bytes = lds_bytes,
         .kernarg_bytes = kernarg_bytes,
         .vgpr_granule = vgpr_granule,
-        .wave_size = 32,
+        .sgpr_granule = sgpr_granule,
+        .accum_offset_granule = accum_offset_granule,
+        .wave_size = if (chip.supports_wave32) 32 else 64,
         .fp_mode = .{
             .round_mode_32 = 0,
             .round_mode_16_64 = 0,
             .denorm_mode_32 = 3,
             .denorm_mode_16_64 = 3,
-            .ieee_mode = true,
-            .dx10_clamp = true,
+            .ieee_mode = chip.has_rsrc1_ieee_dx10,
+            .dx10_clamp = chip.has_rsrc1_ieee_dx10,
         },
         .sgpr_inputs = sgpr_inputs,
         .vgpr_inputs = vgpr_inputs,

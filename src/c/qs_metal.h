@@ -11,11 +11,13 @@
 #define QS_HIDDEN __attribute__((visibility("hidden")))
 #endif
 
-// Single source of truth for Metal runtime limits; replay codes, barrier modes, and
-// descriptor structs are defined once in `include/quicksilver_backend.h` and aliased here.
+// Single source of truth for Metal runtime limits; replay codes, barrier modes, math modes
+// (`QsMathMode` / `QS_MATH_*`), and descriptor structs are defined once in
+// `include/quicksilver_backend.h` and inherited/aliased here.
 // Plain C (no ObjC/Metal includes) so Zig imports via `b.addTranslateC` on all targets.
 #define QS_METAL_MAX_BUFFERS 31u
 #define QS_METAL_MIN_BUFFER_LEN 16u
+#define QS_METAL_MAX_INLINE_BYTES 4096u
 
 typedef enum QsMetalReplayRc {
     QS_METAL_RC_OK = QS_BACKEND_RC_OK,
@@ -33,13 +35,6 @@ typedef enum QsMetalBarrierMode {
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-enum {
-    QS_MATH_FAST = 0,
-    QS_MATH_PRECISE = 1,
-    QS_MATH_RELAXED = 2,
-    QS_MATH_MLX_SAFE = 3,
-};
 
 QS_HIDDEN const char* qs_metal_last_error(void);
 QS_HIDDEN int qs_metal_latch_eager_v2(int enabled);

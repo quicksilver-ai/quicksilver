@@ -107,7 +107,7 @@ test "gpu: drop-in quicksilver.mlx ABI + ext.Arena + ext.ReplayGraph auto-captur
     const NoopHold = struct {
         fn drop(_: *ext.Hold) void {}
     };
-    var graph_hold = ext.Hold.init(NoopHold.drop, ctx.hold_ctx.?);
+    var graph_hold = ext.Hold.init(NoopHold.drop, ctx.hold_ctx);
     defer graph_hold.release();
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
@@ -2060,8 +2060,8 @@ test "gpu: #667 qs_elem_slice4b affine quantize_f32 and dequantize_{bf16,f16} al
         const got_sc = try elemSlice4aEvalAndRead(f32, sc_arr, ROWS * ng);
         const got_bi = try elemSlice4aEvalAndRead(f32, bi_arr, ROWS * ng);
         try std.testing.expectEqualSlices(u32, ref_wq[0 .. ROWS * words_per_row], got_wq);
-        try std.testing.expectEqualSlices(f32, ref_sc[0 .. ROWS * ng], got_sc);
-        try std.testing.expectEqualSlices(f32, ref_bi[0 .. ROWS * ng], got_bi);
+        for (ref_sc[0 .. ROWS * ng], got_sc) |w, g| try std.testing.expectEqual(@as(u32, @bitCast(w)), @as(u32, @bitCast(g)));
+        for (ref_bi[0 .. ROWS * ng], got_bi) |w, g| try std.testing.expectEqual(@as(u32, @bitCast(w)), @as(u32, @bitCast(g)));
 
         // Helper to unpack code k from ref_wq row
         const mask: u32 = (@as(u32, 1) << @intCast(cfg.bits)) - 1;
@@ -2303,12 +2303,11 @@ test "gpu: #667 qs_elem_slice4b threefry_gen (bits, uniform, normal, randint) ex
     //    (b) loc=-1.25, scale=2.5, N=64: pins exact stock MLX 0.33.0 f32 bits on native Apple Silicon and pins
     //        bf16/f16 single-rounding divergences (#1187) with expectKnownRed against stock MLX 0.33.0 T-math bits.
     {
-        var has_native_metal_log = false;
-        if (qs.Device.initBackend(.metal)) |dev_val| {
-            var dev = dev_val;
-            has_native_metal_log = dev.info.supportsNax();
-            dev.deinit();
-        } else |_| {}
+        const has_native_metal_log = blk: {
+            var dev = qs.Device.initBackend(.metal) catch |err| return common.handleMissingDevice(err);
+            defer dev.deinit();
+            break :blk try common.checkOptionalNaxSection(dev.info, "#667 qs_elem_slice4b threefry_gen normal (native metal log)");
+        };
 
         const N0: usize = 4096;
         const sh0 = [_]c_int{N0};

@@ -1257,3 +1257,86 @@ test "quicktok: template with {%- generation -%} inside loop, tools, effort, and
         try std.testing.expectError(error.TemplateError, tpl.renderAlloc(gpa, norm, 1700000000));
     }
 }
+
+test "quicktok: tokenToId, DecodeStream.reset, and multi-turn reasoning_content normalization (#1163)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. tokenToId finds both added/special tokens and base vocab tokens, and returns null if absent.
+    {
+        var tok = try qt.Tokenizer.openJsonBytes(io, gpa, SYNTHETIC_BPE_SPECIAL_JSON);
+        defer tok.deinit();
+        try std.testing.expectEqual(@as(?u32, 1), tok.tokenToId("<bos>"));
+        try std.testing.expectEqual(@as(?u32, 2), tok.tokenToId("<|end|>"));
+        try std.testing.expectEqual(@as(?u32, 3), tok.tokenToId("H"));
+        try std.testing.expectEqual(@as(?u32, null), tok.tokenToId("<think>"));
+        try std.testing.expectEqual(@as(?u32, null), tok.tokenToId("</think>"));
+    }
+
+    // 2. DecodeStream.reset clears buffered incomplete ByteFallback UTF-8 bytes and resets Strip state.
+    {
+        var tok = try qt.Tokenizer.openJsonBytes(io, gpa, SYNTHETIC_METASPACE_BYTEFALLBACK_JSON);
+        defer tok.deinit();
+        var ds = try tok.newDecodeStream(true);
+        defer ds.deinit();
+
+        // Feed only the first 2 bytes of a 4-byte emoji (<0xF0> <0x9F> -> buffered, returns null).
+        try std.testing.expectEqual(@as(?[]const u8, null), try ds.step(21));
+        try std.testing.expectEqual(@as(?[]const u8, null), try ds.step(22));
+
+        // Reset discards the incomplete UTF-8 prefix cleanly; next ▁Hello decodes fresh without U+FFFD or leading space.
+        ds.reset();
+        const delta = (try ds.step(15)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("Hello", delta);
+    }
+
+    // 3. Multi-turn reasoning_content normalization matches mlx-serve:
+    //    - Assistant non-empty `reasoning_content` kept.
+    //    - Assistant `reasoning_content: null` or `""` omitted (never leaks null/empty key).
+    //    - Assistant `reasoning` fallback promoted to `reasoning_content`; `reasoning` key omitted.
+    //    - Non-assistant `reasoning_content`/`reasoning` omitted.
+    //    - Non-string/non-null `reasoning_content` or `reasoning` refused with InvalidArg.
+    {
+        const norm = try qt.normalizeChatRequestAlloc(gpa,
+            \\{
+            \\  "messages": [
+            \\    {"role": "user", "content": "q1", "reasoning_content": "ignored-on-user"},
+            \\    {"role": "assistant", "content": "a1", "reasoning_content": "thought-1", "reasoning": "fallback-ignored"},
+            \\    {"role": "assistant", "content": "a2", "reasoning_content": "", "reasoning": "thought-2"},
+            \\    {"role": "assistant", "content": "a3", "reasoning_content": null},
+            \\    {"role": "assistant", "content": "a4", "reasoning_content": ""}
+            \\  ]
+            \\}
+        );
+        defer gpa.free(norm);
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, norm, .{});
+        defer parsed.deinit();
+        const msgs = parsed.value.object.get("messages").?.array.items;
+        try std.testing.expectEqual(@as(usize, 5), msgs.len);
+
+        try std.testing.expect(msgs[0].object.get("reasoning_content") == null);
+        try std.testing.expect(msgs[0].object.get("reasoning") == null);
+
+        try std.testing.expectEqualStrings("thought-1", msgs[1].object.get("reasoning_content").?.string);
+        try std.testing.expect(msgs[1].object.get("reasoning") == null);
+
+        try std.testing.expectEqualStrings("thought-2", msgs[2].object.get("reasoning_content").?.string);
+        try std.testing.expect(msgs[2].object.get("reasoning") == null);
+
+        try std.testing.expect(msgs[3].object.get("reasoning_content") == null);
+        try std.testing.expect(msgs[3].object.get("reasoning") == null);
+
+        try std.testing.expect(msgs[4].object.get("reasoning_content") == null);
+        try std.testing.expect(msgs[4].object.get("reasoning") == null);
+
+        try std.testing.expectError(
+            error.InvalidArg,
+            qt.normalizeChatRequestAlloc(gpa, "{\"messages\":[{\"role\":\"assistant\",\"content\":\"x\",\"reasoning_content\":123}]}"),
+        );
+        try std.testing.expectError(
+            error.InvalidArg,
+            qt.normalizeChatRequestAlloc(gpa, "{\"messages\":[{\"role\":\"assistant\",\"content\":\"x\",\"reasoning\":true}]}"),
+        );
+    }
+}

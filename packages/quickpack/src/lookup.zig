@@ -352,7 +352,14 @@ pub fn resolveEntrypoint(
     }
     defer pkg_dir.close();
 
-    var ep = (dep_manifest.loadDepEntrypoint(a, io, dep_opt, &pkg_dir, endpoint) catch |err| switch (err) {
+    var lf_opt: ?manifest.Lockfile = readLockfileV4(a, &proj_dir) catch |err| switch (err) {
+        error.LockfileMissing => null,
+        else => return err,
+    };
+    defer if (lf_opt) |*lf| lf.deinit();
+
+    const adapter_kind = dep_manifest.adapterKindForEntry(if (lf_opt) |*lf| lf else null, null, dep_opt, name);
+    var ep = (dep_manifest.loadDepEntrypoint(a, io, dep_opt, &pkg_dir, endpoint, adapter_kind) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.FileTooBig => return error.FileTooBig,
         error.PathEscape => return error.PathEscape,
@@ -999,4 +1006,89 @@ test "quickpack_lookup: checkLock and lockProvidedBackends refuse earlier-v4 per
         try std.testing.expectError(error.LockFromEarlierQpk, lockProvidedBackends(a, io, proj));
         try std.testing.expectError(error.LockFromEarlierQpk, checkLock(a, io, proj, metal_triple));
     }
+}
+
+test "quickpack_lookup: resolveEntrypoint #466 P20 honors lock adapter overlay for package absent from root manifest" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const proj = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/proj_p20", .{&tmp.sub_path});
+    defer a.free(proj);
+    try tmp.dir.createDirPath(io, "proj_p20/.quickpack/libs/trans_pkg");
+
+    // Root manifest does NOT list `trans_pkg`; its overlay comes only from quickpack.lock (`adapter: overlay`).
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj_p20/quickpack.yaml",
+        .data =
+        \\package:
+        \\  name: root_app
+        \\  version: 0.1.0
+        \\
+        ,
+    });
+    const fake_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj_p20/quickpack.lock",
+        .data =
+        \\version: 4
+        \\sections:
+        \\  cpu/macos/arm64:
+        \\    backend: cpu
+        \\    os: macos
+        \\    arch: arm64
+        \\    resolution: null
+        \\    packages:
+        \\      trans_pkg:
+        \\        kind: libs
+        \\        source: path
+        \\        resolved: path:upstream
+        \\        base_identity_sha256: "qpk-base-inputs-v1:
+        ++ fake_sha ++
+            \\"
+            \\        install_path: .quickpack/libs/trans_pkg
+            \\        adapter: overlay
+            \\        sha256: "sha256-tree-v2:
+        ++ fake_sha ++
+            \\"
+            \\        edges:
+            \\          - from: "root:root_app"
+            \\            want: head
+            \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj_p20/.quickpack/libs/trans_pkg/quickpack.yaml",
+        .data =
+        \\package:
+        \\  name: trans_pkg
+        \\  version: 1.0.0
+        \\entrypoints:
+        \\  default:
+        \\    library: libnative.so
+        \\    symbol: native_init
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj_p20/.quickpack/libs/trans_pkg/.quickpack-adapted.yaml",
+        .data =
+        \\package:
+        \\  name: trans_pkg
+        \\  version: 2.0.0
+        \\entrypoints:
+        \\  default:
+        \\    library: liboverlay.so
+        \\    symbol: overlay_init
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj_p20/.quickpack/libs/trans_pkg/libnative.so", .data = "native" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj_p20/.quickpack/libs/trans_pkg/liboverlay.so", .data = "overlay" });
+
+    var ep = try resolveEntrypoint(a, io, proj, "trans_pkg", "cpu");
+    defer ep.deinit(a);
+    try std.testing.expect(std.mem.endsWith(u8, ep.library_path, "/.quickpack/libs/trans_pkg/liboverlay.so"));
+    try std.testing.expectEqualStrings("overlay_init", ep.symbol.?);
 }

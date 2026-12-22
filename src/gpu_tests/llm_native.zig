@@ -6,7 +6,63 @@ const qs = @import("quicksilver");
 const test_operands = @import("qs_test_operands");
 const common = @import("common.zig");
 const handleMissingDevice = common.handleMissingDevice;
-const randUniform = common.randUniform;
+
+/// Additive floor for one `ropePagedKvAppend` output element (same derivation as
+/// `llm_ext.zig:ropeOutputFloor` / `ropeDimsFloor`, parameterized by `eps`).
+fn ropePagedFloor(
+    src: []const u16,
+    w: ?[]const u16,
+    dd: usize,
+    rope_dims: usize,
+    traditional: bool,
+    pos: f64,
+    log_theta: f64,
+    eps: f64,
+) f32 {
+    const fp32_u: f64 = 5.960464477539063e-8;
+    var inv: f64 = 1.0;
+    if (w != null) {
+        var sum_sq: f64 = 0.0;
+        for (src) |v| {
+            const fv: f64 = qs.bf16ToF32(v);
+            sum_sq += fv * fv;
+        }
+        inv = 1.0 / @sqrt(sum_sq / @as(f64, @floatFromInt(src.len)) + eps);
+    }
+    const d0 = if (dd >= rope_dims) dd else if (traditional) dd & ~@as(usize, 1) else if (dd < rope_dims / 2) dd else dd - rope_dims / 2;
+    const d1 = if (dd >= rope_dims) dd else if (traditional) d0 + 1 else d0 + rope_dims / 2;
+    const max_angle: f64 = if (dd >= rope_dims)
+        0.0
+    else
+        @abs(pos) * @exp(-log_theta * @as(f64, @floatFromInt(2 * d0)) / @as(f64, @floatFromInt(rope_dims)));
+    const w0: f64 = if (w) |ww| @as(f64, qs.bf16ToF32(ww[d0])) else 1.0;
+    const n0: f64 = @as(f64, qs.bf16ToF32(src[d0])) * inv * w0;
+    const n1: f64 = if (d1 != d0) blk: {
+        const w1: f64 = if (w) |ww| @as(f64, qs.bf16ToF32(ww[d1])) else 1.0;
+        break :blk @as(f64, qs.bf16ToF32(src[d1])) * inv * w1;
+    } else 0.0;
+    const trig: f64 = 8.0 * fp32_u * (1.0 + max_angle);
+    return @floatCast(trig * (@abs(n0) + @abs(n1)) + 4.0 * fp32_u * @abs(n0));
+}
+
+/// Builds a contiguous view into `base` shifted by `byte_delta` bytes with the given `dims`.
+fn offsetContiguousView(base: qs.Tensor, byte_delta: usize, dims: []const i32) qs.Tensor {
+    var t = base;
+    t.byte_offset += byte_delta;
+    if (t.host_ptr) |hp| t.host_ptr = hp + byte_delta;
+    t.ndim = @intCast(dims.len);
+    t.shape = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    t.strides = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    var stride: i64 = 1;
+    var i: usize = dims.len;
+    while (i > 0) {
+        i -= 1;
+        t.shape[i] = dims[i];
+        t.strides[i] = stride;
+        stride *= dims[i];
+    }
+    return t;
+}
 
 test "native llm: feed-forward prefill and decode match direct dispatch" {
     const ref = qs.llm_ref;
@@ -237,51 +293,10 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
 
         try ref.rope(u16, k_log, q_ref, B, HKV, S_new, D, .{ .dims = @intCast(D), .offset = rope_off });
 
-        // Compute per-element host RoPE rounding uncertainty `q_err` (0 everywhere except BF16 midpoints
-        // within `ropePairFloor` where `metal::cos/sin/exp2` vs CPU libm can differ by 1 BF16 ULP),
-        // verify `step.rope` output `q` against it, and fold its propagated logit error into the attention floor.
-        const q_err = try std.testing.allocator.alloc(f64, B * HKV * S_new * D);
-        defer std.testing.allocator.free(q_err);
-        const inv_freq_scale: f32 = @floatCast(-2.0 * std.math.log2(@as(f64, 10000.0)) / @as(f64, @floatFromInt(D)));
-        const half_d = D / 2;
-        for (0..B * HKV) |bh| {
-            for (0..S_new) |si| {
-                const base_o = (bh * S_new + si) * D;
-                const pos: f32 = @floatFromInt(@as(i64, rope_off) + @as(i64, @intCast(si)));
-                for (0..half_d) |i| {
-                    const th: f32 = pos * @exp2(@as(f32, @floatFromInt(i)) * inv_freq_scale);
-                    const cos_th: f32 = @cos(th);
-                    const sin_th: f32 = @sin(th);
-                    const x0: f32 = qs.bf16ToF32(k_log[base_o + i]);
-                    const x1: f32 = qs.bf16ToF32(k_log[base_o + i + half_d]);
-                    // `Step.rope` defaults to `MathOrder.mlx` (`qs_rope_mlx_bf16`, which uses `metal::fast::cos/sin`,
-                    // Metal spec accuracy <= 2^-11). On this test's seeded `rope_off`, fast trig flips a BF16 midpoint
-                    // by 1 ULP (unlike `L1.4 Step.rope`, whose seed/offset avoids midpoints); all non-midpoint elements
-                    // stay `q_err == 0.0` and are verified 0-ULP bit-exact below.
-                    const pair_fl: f64 = @max(
-                        @as(f64, test_operands.ropePairFloor(x0, x1, @abs(@as(f64, th)))),
-                        (1.0 / 2048.0) * (@abs(@as(f64, x0)) + @abs(@as(f64, x1))),
-                    );
-                    for ([_]struct { off: usize, vf: f32 }{
-                        .{ .off = base_o + i, .vf = x0 * cos_th - x1 * sin_th },
-                        .{ .off = base_o + i + half_d, .vf = x0 * sin_th + x1 * cos_th },
-                    }) |el| {
-                        const rounded: f64 = qs.bf16ToF32(q_ref[el.off]);
-                        const ulp: f64 = @as(f64, test_operands.BF16_1ULP_REL) * @max(@abs(rounded), @as(f64, std.math.floatMin(f32)));
-                        const dist_to_mid: f64 = @abs(0.5 * ulp - @abs(@as(f64, el.vf) - rounded));
-                        q_err[el.off] = if (dist_to_mid <= pair_fl) ulp else 0.0;
-                    }
-                }
-            }
-        }
+        // `Step.rope` uses the deterministic double-float kernel (`qs_rope_math.h`) and matches
+        // `llm_ref.rope` 0-ULP bit-exact.
         const q_got = q.hostSlice(u16).?[0 .. B * HKV * S_new * D];
-        for (0..q_got.len) |idx| {
-            if (q_err[idx] == 0.0) {
-                try std.testing.expectEqual(q_ref[idx], q_got[idx]);
-            } else {
-                try std.testing.expect(@abs(@as(f64, qs.bf16ToF32(q_got[idx])) - @as(f64, qs.bf16ToF32(q_ref[idx]))) <= q_err[idx]);
-            }
-        }
+        try std.testing.expectEqualSlices(u16, q_ref, q_got);
 
         // Pack the active [0..ref_len) KV prefix for `llm_ref.attention`.
         const k_pfx = try std.testing.allocator.alloc(u16, B * HKV * ref_len * D);
@@ -306,15 +321,6 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
             for (0..HKV) |hi| {
                 for (0..S_new) |si| {
                     const q_row_off = ((bi * HKV + hi) * S_new + si) * D;
-                    const max_k = @min(ref_len, causal_off + si + 1);
-                    var q_logit_err: f64 = 0.0;
-                    for (0..max_k) |ki| {
-                        const k_row_off = ((bi * HKV + hi) * ref_len + ki) * D;
-                        var dq_dot: f64 = 0.0;
-                        for (0..D) |j| dq_dot += q_err[q_row_off + j] * @abs(@as(f64, qs.bf16ToF32(k_pfx[k_row_off + j])));
-                        if (dq_dot > q_logit_err) q_logit_err = dq_dot;
-                    }
-                    q_logit_err *= @as(f64, attn_scale);
                     for (0..D) |dd| {
                         const floor = test_operands.denseAttentionFloor(
                             q_ref,
@@ -335,17 +341,11 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
                             dd,
                             false,
                         );
-                        var max_abs_v: f64 = 0.0;
-                        for (0..max_k) |ki| {
-                            const av = @abs(@as(f64, qs.bf16ToF32(v_pfx[((bi * HKV + hi) * ref_len + ki) * D + dd])));
-                            if (av > max_abs_v) max_abs_v = av;
-                        }
-                        const rope_q_floor: f64 = 2.0 * q_logit_err * max_abs_v;
                         const idx = q_row_off + dd;
                         const wf = qs.bf16ToF32(y_ref[idx]);
                         const gf = qs.bf16ToF32(y_got[idx]);
                         try std.testing.expect(std.math.isFinite(gf));
-                        try std.testing.expect(@abs(@as(f64, wf) - @as(f64, gf)) <= @as(f64, floor) + rope_q_floor + @as(f64, test_operands.BF16_1ULP_REL) * @abs(@as(f64, wf)));
+                        try std.testing.expect(@abs(@as(f64, wf) - @as(f64, gf)) <= @as(f64, floor) + @as(f64, test_operands.BF16_1ULP_REL) * @abs(@as(f64, wf)));
                     }
                 }
             }
@@ -926,29 +926,27 @@ test "native llm: sliding-window and soft-capped dense attention match CPU ref (
 }
 
 test "gpu: quickgroup-llm Slice 1 single-owner parity (greedyArgmax bf16/f32, gdnStep, combine)" {
+    const LS = test_operands.LayoutSpec;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var arena = try ctx.createArena(16 * 1024 * 1024);
-    defer arena.deinit();
-
-    var rng: u64 = 0x51A7_1111_2222_3333;
 
     // 1. greedyArgmax BF16 + F32 (B=3, V=1025 non-multiple of 256, with explicit ties & all-negative row).
     {
-        const B: usize = 3;
-        const V: usize = 1025;
-        const logits_bf = try arena.allocTensor(&.{ @intCast(B), @intCast(V) }, .bfloat16);
-        const logits_f32 = try arena.allocTensor(&.{ @intCast(B), @intCast(V) }, .float32);
-        const ids_bf = try arena.allocTensor(&.{@intCast(B)}, .int32);
-        const vals_bf = try arena.allocTensor(&.{@intCast(B)}, .float32);
-        const ids_f32 = try arena.allocTensor(&.{@intCast(B)}, .int32);
-        const vals_f32 = try arena.allocTensor(&.{@intCast(B)}, .float32);
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_8201 });
+        defer case.deinit();
+        const d = try case.dims(.{ .B = 3, .V = 1025 });
+        const B: usize = @intCast(d.B);
+        const V: usize = @intCast(d.V);
 
-        const bf_s = logits_bf.hostSlice(u16).?;
-        const f32_s = logits_f32.hostSlice(f32).?;
+        var rng = test_operands.Rng.init(0x5d9a_8202);
+        const bf_s = try std.testing.allocator.alloc(u16, B * V);
+        defer std.testing.allocator.free(bf_s);
+        const f32_s = try std.testing.allocator.alloc(f32, B * V);
+        defer std.testing.allocator.free(f32_s);
         for (0..B) |b| {
             for (0..V) |v| {
-                const val = if (b == 2) randUniform(&rng, -8.0, -0.5) else randUniform(&rng, -4.0, 4.0);
+                const u = rng.nextUnitF32();
+                const val: f32 = if (b == 2) -8.0 + (u + 1.0) * 3.75 else u * 4.0;
                 bf_s[b * V + v] = qs.f32ToBf16(val);
                 f32_s[b * V + v] = val;
             }
@@ -963,334 +961,387 @@ test "gpu: quickgroup-llm Slice 1 single-owner parity (greedyArgmax bf16/f32, gd
         f32_s[V + 511] = 6.25;
         f32_s[V + 1024] = 6.25;
 
+        const logits_bf = try case.input("logits_bf", .bfloat16, &.{ d.B, d.V }, .{
+            .layout = LS.fromContract(qs.ext.llm.greedy_argmax_contract, .logits, .metal_bf16),
+            .set = .{ .literal_u16 = bf_s },
+        });
+        const logits_f32 = try case.input("logits_f32", .float32, &.{ d.B, d.V }, .{
+            .layout = LS.fromContract(qs.ext.llm.greedy_argmax_contract, .logits, .metal_f32),
+            .set = .{ .literal_f32 = f32_s },
+        });
+        const ids_bf = try case.output("ids_bf", .int32, &.{d.B}, .{ .layout = LS.fromContract(qs.ext.llm.greedy_argmax_contract, .out_ids, .metal_bf16) });
+        const vals_bf = try case.output("vals_bf", .float32, &.{d.B}, .{ .layout = LS.fromContract(qs.ext.llm.greedy_argmax_contract, .out_vals, .metal_bf16) });
+        const ids_f32 = try case.output("ids_f32", .int32, &.{d.B}, .{ .layout = LS.fromContract(qs.ext.llm.greedy_argmax_contract, .out_ids, .metal_f32) });
+        const vals_f32 = try case.output("vals_f32", .float32, &.{d.B}, .{ .layout = LS.fromContract(qs.ext.llm.greedy_argmax_contract, .out_vals, .metal_f32) });
+
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.greedyArgmax(ctx.dev, &ctx.pipelines, &enc, logits_bf, ids_bf, vals_bf);
-        try qs.ext.llm.greedyArgmax(ctx.dev, &ctx.pipelines, &enc, logits_f32, ids_f32, vals_f32);
+        try qs.ext.llm.greedyArgmax(ctx.dev, &ctx.pipelines, &enc, logits_bf.tensor, ids_bf.tensor, vals_bf.tensor);
+        try qs.ext.llm.greedyArgmax(ctx.dev, &ctx.pipelines, &enc, logits_f32.tensor, ids_f32.tensor, vals_f32.tensor);
         enc.end();
         _ = try cb.commitAndWait();
 
-        var ref_ids: [B]i32 = undefined;
-        var ref_vals: [B]f32 = undefined;
+        var ref_ids: [3]i32 = undefined;
+        var ref_vals: [3]f32 = undefined;
         try qs.llm_ref.greedyArgmax(u16, bf_s, &ref_ids, &ref_vals, B, V);
-        try std.testing.expectEqualSlices(i32, &ref_ids, ids_bf.hostSlice(i32).?);
-        try std.testing.expectEqualSlices(f32, &ref_vals, vals_bf.hostSlice(f32).?);
+        try ids_bf.expectEqual(i32, &ref_ids);
+        try vals_bf.expectEqual(f32, &ref_vals);
 
         try qs.llm_ref.greedyArgmax(f32, f32_s, &ref_ids, &ref_vals, B, V);
-        try std.testing.expectEqualSlices(i32, &ref_ids, ids_f32.hostSlice(i32).?);
-        try std.testing.expectEqualSlices(f32, &ref_vals, vals_f32.hostSlice(f32).?);
+        try ids_f32.expectEqual(i32, &ref_ids);
+        try vals_f32.expectEqual(f32, &ref_vals);
+        try case.finish();
     }
 
     // 2. gdnStep (B=2, H=4, DK=128, DV=64): verify against qs.llm_ref and repeat determinism.
     {
-        const B: usize = 2;
-        const H: usize = 4;
-        const DK: usize = 128;
-        const DV: usize = 64;
-        const q = try arena.allocTensor(&.{ @intCast(B), @intCast(H), @intCast(DK) }, .bfloat16);
-        const k = try arena.allocTensor(&.{ @intCast(B), @intCast(H), @intCast(DK) }, .bfloat16);
-        const v = try arena.allocTensor(&.{ @intCast(B), @intCast(H), @intCast(DV) }, .bfloat16);
-        const decay = try arena.allocTensor(&.{ @intCast(B), @intCast(H) }, .float32);
-        const beta = try arena.allocTensor(&.{ @intCast(B), @intCast(H) }, .float32);
-        const state = try arena.allocTensor(&.{ @intCast(B), @intCast(H), @intCast(DV), @intCast(DK) }, .float32);
-        const out = try arena.allocTensor(&.{ @intCast(B), @intCast(H), @intCast(DV) }, .bfloat16);
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_8210 });
+        defer case.deinit();
+        const d = try case.dims(.{ .B = 2, .H = 4, .DK = 128, .DV = 64 });
+        const B: usize = @intCast(d.B);
+        const H: usize = @intCast(d.H);
+        const DK: usize = @intCast(d.DK);
+        const DV: usize = @intCast(d.DV);
 
-        for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
-        for (k.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
-        for (v.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
-        for (decay.hostSlice(f32).?) |*x| x.* = randUniform(&rng, 0.25, 0.95);
-        for (beta.hostSlice(f32).?) |*x| x.* = randUniform(&rng, 0.1, 0.9);
-        for (state.hostSlice(f32).?) |*x| x.* = randUniform(&rng, -0.25, 0.25);
+        var rng = test_operands.Rng.init(0x5d9a_8211);
+        var dec_h: [2 * 4]f32 = undefined;
+        var beta_h: [2 * 4]f32 = undefined;
+        for (&dec_h, &beta_h) |*dv, *bv| {
+            dv.* = 0.25 + (rng.nextUnitF32() + 1.0) * 0.35;
+            bv.* = 0.10 + (rng.nextUnitF32() + 1.0) * 0.40;
+        }
 
-        const init_state = try std.testing.allocator.dupe(f32, state.hostSlice(f32).?);
+        const q = try case.input("q", .bfloat16, &.{ d.B, d.H, d.DK }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .q, .metal) });
+        const k = try case.input("k", .bfloat16, &.{ d.B, d.H, d.DK }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .k, .metal) });
+        const v = try case.input("v", .bfloat16, &.{ d.B, d.H, d.DV }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .v, .metal) });
+        const decay = try case.input("decay", .float32, &.{ d.B, d.H }, .{
+            .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .decay, .metal),
+            .set = .{ .literal_f32 = &dec_h },
+        });
+        const beta = try case.input("beta", .float32, &.{ d.B, d.H }, .{
+            .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .beta, .metal),
+            .set = .{ .literal_f32 = &beta_h },
+        });
+        const state1 = try case.inout("state1", .float32, &.{ d.B, d.H, d.DV, d.DK }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .state, .metal) });
+        const init_state = try std.testing.allocator.dupe(f32, try state1.logical(f32));
         defer std.testing.allocator.free(init_state);
+        const state2 = try case.inout("state2", .float32, &.{ d.B, d.H, d.DV, d.DK }, .{
+            .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .state, .metal),
+            .set = .{ .literal_f32 = init_state },
+        });
+        const out1 = try case.output("out1", .bfloat16, &.{ d.B, d.H, d.DV }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .out, .metal) });
+        const out2 = try case.output("out2", .bfloat16, &.{ d.B, d.H, d.DV }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .out, .metal) });
+
+        const q_s = try q.logical(u16);
+        const k_s = try k.logical(u16);
+        const v_s = try v.logical(u16);
         const ref_state = try std.testing.allocator.dupe(f32, init_state);
         defer std.testing.allocator.free(ref_state);
+        const state_err = try std.testing.allocator.alloc(f64, B * H * DV * DK);
+        defer std.testing.allocator.free(state_err);
+        @memset(state_err, 0.0);
         const ref_out = try std.testing.allocator.alloc(u16, B * H * DV);
         defer std.testing.allocator.free(ref_out);
-        try qs.llm_ref.gdnStep(
-            q.hostSlice(u16).?,
-            k.hostSlice(u16).?,
-            v.hostSlice(u16).?,
-            decay.hostSlice(f32).?,
-            beta.hostSlice(f32).?,
-            ref_state,
-            ref_out,
-            B,
-            H,
-            DK,
-            DV,
-        );
+        const out_floors = try std.testing.allocator.alloc(f32, B * H * DV);
+        defer std.testing.allocator.free(out_floors);
+        const state_floors = try std.testing.allocator.alloc(f32, B * H * DV * DK);
+        defer std.testing.allocator.free(state_floors);
+
+        try qs.llm_ref.gdnStep(q_s, k_s, v_s, &dec_h, &beta_h, ref_state, ref_out, B, H, DK, DV);
+        test_operands.gdnStepFloors(q_s, k_s, v_s, &dec_h, &beta_h, init_state, state_err, out_floors, state_floors, B, H, DK, DV);
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc, q, k, v, decay, beta, state, out);
+        try qs.ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, decay.tensor, beta.tensor, state1.tensor, out1.tensor);
+        try qs.ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, decay.tensor, beta.tensor, state2.tensor, out2.tensor);
         enc.end();
         _ = try cb.commitAndWait();
 
-        const first_state_bits = try std.testing.allocator.alloc(u32, init_state.len);
-        defer std.testing.allocator.free(first_state_bits);
-        for (state.hostSlice(f32).?, first_state_bits) |v_f32, *dst| dst.* = @bitCast(v_f32);
-        const first_out = try std.testing.allocator.dupe(u16, out.hostSlice(u16).?);
-        defer std.testing.allocator.free(first_out);
-
-        var max_state_err: f32 = 0.0;
-        for (ref_state, state.hostSlice(f32).?) |e, g| {
-            max_state_err = @max(max_state_err, @abs(e - g));
-        }
-        try std.testing.expect(max_state_err <= 1e-4);
-
-        var max_out_err: f32 = 0.0;
-        for (ref_out, out.hostSlice(u16).?) |e, g| {
-            max_out_err = @max(max_out_err, @abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)));
-        }
-        try std.testing.expect(max_out_err <= 2e-2);
-
-        // Repeat from identical initial state and confirm bit-exact determinism.
-        @memcpy(state.hostSlice(f32).?, init_state);
-        @memset(out.hostSlice(u16).?, 0);
-        var cb2 = try ctx.beginCommandBuffer(true);
-        var enc2 = try cb2.beginCompute();
-        try qs.ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc2, q, k, v, decay, beta, state, out);
-        enc2.end();
-        _ = try cb2.commitAndWait();
-        for (state.hostSlice(f32).?, first_state_bits) |v_f32, expected_bits| {
-            try std.testing.expectEqual(expected_bits, @as(u32, @bitCast(v_f32)));
-        }
-        try std.testing.expectEqualSlices(u16, first_out, out.hostSlice(u16).?);
+        try state1.expectSameAs(f32, state2);
+        try out1.expectSameAs(u16, out2);
+        try state1.expectF32Floors(ref_state, state_floors, 0.0);
+        try state2.expectF32Floors(ref_state, state_floors, 0.0);
+        try out1.expectBf16Floors(ref_out, out_floors, test_operands.BF16_1ULP_REL);
+        try out2.expectBf16Floors(ref_out, out_floors, test_operands.BF16_1ULP_REL);
+        try case.finish();
     }
 
-    // 3. dispatchCombine (tokens=4, routes=8, width=300 non-multiple of 256): 0-ULP bit-exact vs qs.llm_ref.
+    // 3. dispatchCombine (tokens=4, routes=8, width=300 non-multiple of 256): parity vs qs.llm_ref.
     {
-        const tokens: usize = 4;
-        const routes: usize = 8;
-        const width: usize = 300;
-        const x = try arena.allocTensor(&.{ @intCast(tokens), @intCast(routes), @intCast(width) }, .bfloat16);
-        const w = try arena.allocTensor(&.{ @intCast(tokens), @intCast(routes) }, .float32);
-        const out = try arena.allocTensor(&.{ @intCast(tokens), @intCast(width) }, .bfloat16);
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_8220 });
+        defer case.deinit();
+        const d = try case.dims(.{ .T = 4, .R = 8, .W = 300 });
+        const tokens: usize = @intCast(d.T);
+        const routes: usize = @intCast(d.R);
+        const width: usize = @intCast(d.W);
 
-        for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
-        for (w.hostSlice(f32).?) |*v| v.* = randUniform(&rng, 0.05, 0.5);
+        const x = try case.input("x", .bfloat16, &.{ d.T, d.R, d.W }, .{ .layout = LS.fromContract(qs.ext.llm.combine_contract, .x, .metal) });
+        const w = try case.input("w", .float32, &.{ d.T, d.R }, .{ .layout = LS.fromContract(qs.ext.llm.combine_contract, .weights, .metal) });
+        const out = try case.output("out", .bfloat16, &.{ d.T, d.W }, .{ .layout = LS.fromContract(qs.ext.llm.combine_contract, .out, .metal) });
 
+        const x_s = try x.logical(u16);
+        const w_s = try w.logical(f32);
         const ref_out = try std.testing.allocator.alloc(u16, tokens * width);
         defer std.testing.allocator.free(ref_out);
-        try qs.llm_ref.combine(x.hostSlice(u16).?, w.hostSlice(f32).?, ref_out, tokens, routes, width);
+        try qs.llm_ref.combine(x_s, w_s, ref_out, tokens, routes, width);
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.dispatchCombine(ctx.dev, &ctx.pipelines, &enc, x, w, out);
+        try qs.ext.llm.dispatchCombine(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, out.tensor);
         enc.end();
         _ = try cb.commitAndWait();
 
-        try std.testing.expectEqualSlices(u16, ref_out, out.hostSlice(u16).?);
+        try out.expectEqual(u16, ref_out);
+        try case.finish();
     }
 }
 
 test "gpu: quickgroup-llm Slice 2 single-owner parity (fusedSwiglu, fusedGeglu, moeRouteTopK)" {
+    const LS = test_operands.LayoutSpec;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var arena = try ctx.createArena(16 * 1024 * 1024);
-    defer arena.deinit();
-    var rng: u64 = 0x5152_0002;
 
     // 1. fusedSwiglu & fusedGeglu (M=5, I=300 non-multiple of 256): parity vs qs.llm_ref + repeat determinism.
     {
-        const M: usize = 5;
-        const I: usize = 300;
-        const gate_up = try arena.allocTensor(&.{ @intCast(M), @intCast(2 * I) }, .bfloat16);
-        const out_sw = try arena.allocTensor(&.{ @intCast(M), @intCast(I) }, .bfloat16);
-        const out_ge = try arena.allocTensor(&.{ @intCast(M), @intCast(I) }, .bfloat16);
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_8230 });
+        defer case.deinit();
+        const d = try case.dims(.{ .M = 5, .I = 300, .I2 = 600 });
+        const M: usize = @intCast(d.M);
+        const I: usize = @intCast(d.I);
 
-        for (gate_up.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -4.0, 4.0));
+        var rng = test_operands.Rng.init(0x5d9a_8231);
+        const gu_host = try std.testing.allocator.alloc(u16, M * 2 * I);
+        defer std.testing.allocator.free(gu_host);
+        for (gu_host) |*v| v.* = qs.f32ToBf16(rng.nextUnitF32() * 4.0);
         // Pin extreme negative gate value to verify the `g < -80.0f` clamp path.
-        gate_up.hostSlice(u16).?[0] = qs.f32ToBf16(-90.0);
+        gu_host[0] = qs.f32ToBf16(-90.0);
+
+        const gate_up = try case.input("gate_up", .bfloat16, &.{ d.M, d.I2 }, .{
+            .layout = LS.fromContract(qs.ext.llm.fused_gate_up_contract, .gate_up, .metal),
+            .set = .{ .literal_u16 = gu_host },
+        });
+        const out_sw1 = try case.output("out_sw1", .bfloat16, &.{ d.M, d.I }, .{ .layout = LS.fromContract(qs.ext.llm.fused_gate_up_contract, .out, .metal) });
+        const out_sw2 = try case.output("out_sw2", .bfloat16, &.{ d.M, d.I }, .{ .layout = LS.fromContract(qs.ext.llm.fused_gate_up_contract, .out, .metal) });
+        const out_ge1 = try case.output("out_ge1", .bfloat16, &.{ d.M, d.I }, .{ .layout = LS.fromContract(qs.ext.llm.fused_gate_up_contract, .out, .metal) });
+        const out_ge2 = try case.output("out_ge2", .bfloat16, &.{ d.M, d.I }, .{ .layout = LS.fromContract(qs.ext.llm.fused_gate_up_contract, .out, .metal) });
 
         const ref_sw = try std.testing.allocator.alloc(u16, M * I);
         defer std.testing.allocator.free(ref_sw);
         const ref_ge = try std.testing.allocator.alloc(u16, M * I);
         defer std.testing.allocator.free(ref_ge);
-        try qs.llm_ref.gated(gate_up.hostSlice(u16).?, ref_sw, M, I, .silu);
-        try qs.llm_ref.gated(gate_up.hostSlice(u16).?, ref_ge, M, I, .geglu);
+        try qs.llm_ref.gated(gu_host, ref_sw, M, I, .silu);
+        try qs.llm_ref.gated(gu_host, ref_ge, M, I, .geglu);
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc, gate_up, out_sw);
-        try qs.ext.llm.fusedGeglu(ctx.dev, &ctx.pipelines, &enc, gate_up, out_ge);
+        try qs.ext.llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc, gate_up.tensor, out_sw1.tensor);
+        try qs.ext.llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc, gate_up.tensor, out_sw2.tensor);
+        try qs.ext.llm.fusedGeglu(ctx.dev, &ctx.pipelines, &enc, gate_up.tensor, out_ge1.tensor);
+        try qs.ext.llm.fusedGeglu(ctx.dev, &ctx.pipelines, &enc, gate_up.tensor, out_ge2.tensor);
         enc.end();
         _ = try cb.commitAndWait();
 
-        try std.testing.expectEqual(qs.f32ToBf16(0.0), out_sw.hostSlice(u16).?[0]);
-        for (ref_sw, out_sw.hostSlice(u16).?) |e, g| {
-            try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 5e-2);
-        }
-        for (ref_ge, out_ge.hostSlice(u16).?) |e, g| {
-            try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 5e-2);
-        }
+        try std.testing.expectEqual(qs.f32ToBf16(0.0), (try out_sw1.logical(u16))[0]);
+        try out_sw1.expectSameAs(u16, out_sw2);
+        try out_ge1.expectSameAs(u16, out_ge2);
 
-        const first_sw = try std.testing.allocator.dupe(u16, out_sw.hostSlice(u16).?);
-        defer std.testing.allocator.free(first_sw);
-        const first_ge = try std.testing.allocator.dupe(u16, out_ge.hostSlice(u16).?);
-        defer std.testing.allocator.free(first_ge);
-        @memset(out_sw.hostSlice(u16).?, 0);
-        @memset(out_ge.hostSlice(u16).?, 0);
-        var cb2 = try ctx.beginCommandBuffer(true);
-        var enc2 = try cb2.beginCompute();
-        try qs.ext.llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc2, gate_up, out_sw);
-        try qs.ext.llm.fusedGeglu(ctx.dev, &ctx.pipelines, &enc2, gate_up, out_ge);
-        enc2.end();
-        _ = try cb2.commitAndWait();
-        try std.testing.expectEqualSlices(u16, first_sw, out_sw.hostSlice(u16).?);
-        try std.testing.expectEqualSlices(u16, first_ge, out_ge.hostSlice(u16).?);
+        const sw_floors = try std.testing.allocator.alloc(f32, M * I);
+        defer std.testing.allocator.free(sw_floors);
+        const ge_floors = try std.testing.allocator.alloc(f32, M * I);
+        defer std.testing.allocator.free(ge_floors);
+        for (0..M) |m| {
+            for (0..I) |c| {
+                const gv: f64 = qs.bf16ToF32(gu_host[m * 2 * I + c]);
+                const uv: f64 = qs.bf16ToF32(gu_host[m * 2 * I + I + c]);
+                sw_floors[m * I + c] = @floatCast(5.0 * test_operands.FP32_U * @abs(gv * uv));
+                const gc = std.math.clamp(gv, -20.0, 20.0);
+                const cval = std.math.clamp(0.7978845608 * (gc + 0.044715 * gc * gc * gc), -15.0, 15.0);
+                ge_floors[m * I + c] = @floatCast(0.5 * @abs(gv * uv) * 8.0 * test_operands.FP32_U * (1.0 + @abs(cval)));
+            }
+        }
+        try out_sw1.expectBf16Floors(ref_sw, sw_floors, test_operands.BF16_1ULP_REL);
+        try out_sw2.expectBf16Floors(ref_sw, sw_floors, test_operands.BF16_1ULP_REL);
+        try out_ge1.expectBf16Floors(ref_ge, ge_floors, test_operands.BF16_1ULP_REL);
+        try out_ge2.expectBf16Floors(ref_ge, ge_floors, test_operands.BF16_1ULP_REL);
+        try case.finish();
     }
 
     // 2. moeRouteTopK (softmax f32, sigmoid+bias f32, softmax bf16_out): exact IDs, weight parity, repeat determinism.
     {
-        const M: usize = 4;
-        const E: usize = 128;
-        const K: usize = 8;
-        const logits = try arena.allocTensor(&.{ @intCast(M), @intCast(E) }, .bfloat16);
-        const bias = try arena.allocTensor(&.{@intCast(E)}, .float32);
-        const ids_f32 = try arena.allocTensor(&.{ @intCast(M), @intCast(K) }, .int32);
-        const w_f32 = try arena.allocTensor(&.{ @intCast(M), @intCast(K) }, .float32);
-        const ids_sig = try arena.allocTensor(&.{ @intCast(M), @intCast(K) }, .int32);
-        const w_sig = try arena.allocTensor(&.{ @intCast(M), @intCast(K) }, .float32);
-        const ids_bf16 = try arena.allocTensor(&.{ @intCast(M), @intCast(K) }, .int32);
-        const w_bf16 = try arena.allocTensor(&.{ @intCast(M), @intCast(K) }, .bfloat16);
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_8240 });
+        defer case.deinit();
+        const d = try case.dims(.{ .M = 4, .E = 128, .K = 8 });
+        const M: usize = @intCast(d.M);
+        const E: usize = @intCast(d.E);
+        const K: usize = @intCast(d.K);
 
-        // Distinct spaced logits per row so top-K ordering is unambiguous, plus one exact tie on row 0.
+        var logits_h: [4 * 128]u16 = undefined;
         for (0..M) |m| {
             for (0..E) |e| {
                 const v = @as(f32, @floatFromInt(@as(i32, @intCast((e * 37 + m * 13) % E)) - 64)) * 0.125;
-                logits.hostSlice(u16).?[m * E + e] = qs.f32ToBf16(v);
+                logits_h[m * E + e] = qs.f32ToBf16(v);
             }
         }
         // Row 0: cross-lane exact tie (lane 5 slot 0 vs lane 6 slot 2).
-        logits.hostSlice(u16).?[5] = qs.f32ToBf16(10.0);
-        logits.hostSlice(u16).?[70] = qs.f32ToBf16(10.0);
+        logits_h[5] = qs.f32ToBf16(10.0);
+        logits_h[70] = qs.f32ToBf16(10.0);
         // Row 1: same-lane exact tie (lane 3 slot 0 = id 3 vs lane 3 slot 1 = id 35).
-        logits.hostSlice(u16).?[1 * E + 3] = qs.f32ToBf16(10.0);
-        logits.hostSlice(u16).?[1 * E + 35] = qs.f32ToBf16(10.0);
-        for (bias.hostSlice(f32).?, 0..) |*b, e| b.* = @as(f32, @floatFromInt(@as(i32, @intCast(e % 11)) - 5)) * 0.05;
+        logits_h[1 * E + 3] = qs.f32ToBf16(10.0);
+        logits_h[1 * E + 35] = qs.f32ToBf16(10.0);
+
+        var bias_h: [128]f32 = undefined;
+        for (&bias_h, 0..) |*b, e| b.* = @as(f32, @floatFromInt(@as(i32, @intCast(e % 11)) - 5)) * 0.05;
+
+        const logits = try case.input("logits", .bfloat16, &.{ d.M, d.E }, .{
+            .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .logits, .metal_f32),
+            .set = .{ .literal_u16 = &logits_h },
+        });
+        const bias = try case.input("bias", .float32, &.{d.E}, .{
+            .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .bias, .metal_f32),
+            .set = .{ .literal_f32 = &bias_h },
+        });
+        const ids_f32_1 = try case.output("ids_f32_1", .int32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_ids, .metal_f32) });
+        const w_f32_1 = try case.output("w_f32_1", .float32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_weights, .metal_f32) });
+        const ids_sig_1 = try case.output("ids_sig_1", .int32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_ids, .metal_f32) });
+        const w_sig_1 = try case.output("w_sig_1", .float32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_weights, .metal_f32) });
+        const ids_bf16_1 = try case.output("ids_bf16_1", .int32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_ids, .metal_bf16) });
+        const w_bf16_1 = try case.output("w_bf16_1", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_weights, .metal_bf16) });
+
+        const ids_f32_2 = try case.output("ids_f32_2", .int32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_ids, .metal_f32) });
+        const w_f32_2 = try case.output("w_f32_2", .float32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_weights, .metal_f32) });
+        const ids_sig_2 = try case.output("ids_sig_2", .int32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_ids, .metal_f32) });
+        const w_sig_2 = try case.output("w_sig_2", .float32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_weights, .metal_f32) });
+        const ids_bf16_2 = try case.output("ids_bf16_2", .int32, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_ids, .metal_bf16) });
+        const w_bf16_2 = try case.output("w_bf16_2", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ext.llm.moe_route_topk_contract, .out_weights, .metal_bf16) });
 
         const cfg_sm: qs.ext.llm.MoeRouteConfig = .{ .top_k = K, .use_sigmoid = false, .renorm = true, .route_scale = 1.0 };
         const cfg_sig: qs.ext.llm.MoeRouteConfig = .{ .top_k = K, .use_sigmoid = true, .renorm = true, .route_scale = 2.5 };
         const ref_cfg_sm: qs.llm_ref.MoeRouteConfig = .{ .top_k = K, .use_sigmoid = false, .renorm = true, .route_scale = 1.0 };
         const ref_cfg_sig: qs.llm_ref.MoeRouteConfig = .{ .top_k = K, .use_sigmoid = true, .renorm = true, .route_scale = 2.5 };
 
-        var ref_ids_sm: [M * K]i32 = undefined;
-        var ref_w_sm: [M * K]f32 = undefined;
-        try qs.llm_ref.moeRouteTopK(logits.hostSlice(u16).?, null, &ref_ids_sm, &ref_w_sm, M, E, ref_cfg_sm);
+        var ref_ids_sm: [4 * 8]i32 = undefined;
+        var ref_w_sm: [4 * 8]f32 = undefined;
+        try qs.llm_ref.moeRouteTopK(&logits_h, null, &ref_ids_sm, &ref_w_sm, M, E, ref_cfg_sm);
 
-        var ref_ids_sig: [M * K]i32 = undefined;
-        var ref_w_sig: [M * K]f32 = undefined;
-        try qs.llm_ref.moeRouteTopK(logits.hostSlice(u16).?, bias.hostSlice(f32).?, &ref_ids_sig, &ref_w_sig, M, E, ref_cfg_sig);
+        var ref_ids_sig: [4 * 8]i32 = undefined;
+        var ref_w_sig: [4 * 8]f32 = undefined;
+        try qs.llm_ref.moeRouteTopK(&logits_h, &bias_h, &ref_ids_sig, &ref_w_sig, M, E, ref_cfg_sig);
 
-        var ref_ids_bf: [M * K]i32 = undefined;
-        var ref_w_bf: [M * K]u16 = undefined;
-        try qs.llm_ref.moeRouteTopKBf16Weights(logits.hostSlice(u16).?, null, &ref_ids_bf, &ref_w_bf, M, E, ref_cfg_sm);
+        var ref_ids_bf: [4 * 8]i32 = undefined;
+        var ref_w_bf: [4 * 8]u16 = undefined;
+        try qs.llm_ref.moeRouteTopKBf16Weights(&logits_h, null, &ref_ids_bf, &ref_w_bf, M, E, ref_cfg_sm);
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits, null, ids_f32, w_f32, cfg_sm);
-        try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits, bias, ids_sig, w_sig, cfg_sig);
-        try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits, null, ids_bf16, w_bf16, cfg_sm);
+        try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits.tensor, null, ids_f32_1.tensor, w_f32_1.tensor, cfg_sm);
+        try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits.tensor, bias.tensor, ids_sig_1.tensor, w_sig_1.tensor, cfg_sig);
+        try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits.tensor, null, ids_bf16_1.tensor, w_bf16_1.tensor, cfg_sm);
+        try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits.tensor, null, ids_f32_2.tensor, w_f32_2.tensor, cfg_sm);
+        try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits.tensor, bias.tensor, ids_sig_2.tensor, w_sig_2.tensor, cfg_sig);
+        try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc, logits.tensor, null, ids_bf16_2.tensor, w_bf16_2.tensor, cfg_sm);
         enc.end();
         _ = try cb.commitAndWait();
 
-        try std.testing.expectEqualSlices(i32, &ref_ids_sm, ids_f32.hostSlice(i32).?);
-        try std.testing.expectEqual(@as(i32, 5), ids_f32.hostSlice(i32).?[0]);
-        try std.testing.expectEqual(@as(i32, 70), ids_f32.hostSlice(i32).?[1]);
-        try std.testing.expectEqual(@as(i32, 3), ids_f32.hostSlice(i32).?[1 * K + 0]);
-        try std.testing.expectEqual(@as(i32, 35), ids_f32.hostSlice(i32).?[1 * K + 1]);
-        for (ref_w_sm, w_f32.hostSlice(f32).?) |e, g| {
-            try std.testing.expect(@abs(e - g) <= 1e-4);
-        }
+        try w_f32_1.expectSameAs(f32, w_f32_2);
+        try w_sig_1.expectSameAs(f32, w_sig_2);
+        try w_bf16_1.expectSameAs(u16, w_bf16_2);
 
-        try std.testing.expectEqualSlices(i32, &ref_ids_sig, ids_sig.hostSlice(i32).?);
-        for (ref_w_sig, w_sig.hostSlice(f32).?) |e, g| {
-            try std.testing.expect(@abs(e - g) <= 1e-4);
-        }
+        const route_rel: f32 = @floatCast(2.0 * @as(f64, test_operands.fp32Gamma(E)) + 10.0 * test_operands.FP32_U);
+        try ids_f32_1.expectEqual(i32, &ref_ids_sm);
+        try ids_f32_2.expectEqual(i32, &ref_ids_sm);
+        const ids1_s = try ids_f32_1.logical(i32);
+        try std.testing.expectEqual(@as(i32, 5), ids1_s[0]);
+        try std.testing.expectEqual(@as(i32, 70), ids1_s[1]);
+        try std.testing.expectEqual(@as(i32, 3), ids1_s[1 * K + 0]);
+        try std.testing.expectEqual(@as(i32, 35), ids1_s[1 * K + 1]);
+        try w_f32_1.expectF32Rel(&ref_w_sm, route_rel);
+        try w_f32_2.expectF32Rel(&ref_w_sm, route_rel);
 
-        try std.testing.expectEqualSlices(i32, &ref_ids_bf, ids_bf16.hostSlice(i32).?);
-        try std.testing.expectEqual(@as(i32, 3), ids_bf16.hostSlice(i32).?[1 * K + 0]);
-        try std.testing.expectEqual(@as(i32, 35), ids_bf16.hostSlice(i32).?[1 * K + 1]);
-        try std.testing.expectEqualSlices(u16, &ref_w_bf, w_bf16.hostSlice(u16).?);
+        try ids_sig_1.expectEqual(i32, &ref_ids_sig);
+        try ids_sig_2.expectEqual(i32, &ref_ids_sig);
+        try w_sig_1.expectF32Rel(&ref_w_sig, route_rel);
+        try w_sig_2.expectF32Rel(&ref_w_sig, route_rel);
 
-        // Repeat determinism across all 3 MoE router dispatches (softmax f32, sigmoid+bias f32, softmax bf16).
-        const first_w_sm = try std.testing.allocator.alloc(u32, M * K);
-        defer std.testing.allocator.free(first_w_sm);
-        for (w_f32.hostSlice(f32).?, first_w_sm) |v, *dst| dst.* = @bitCast(v);
-        const first_w_sig = try std.testing.allocator.alloc(u32, M * K);
-        defer std.testing.allocator.free(first_w_sig);
-        for (w_sig.hostSlice(f32).?, first_w_sig) |v, *dst| dst.* = @bitCast(v);
-        const first_w_bf = try std.testing.allocator.dupe(u16, w_bf16.hostSlice(u16).?);
-        defer std.testing.allocator.free(first_w_bf);
-        @memset(w_f32.hostSlice(f32).?, 0);
-        @memset(w_sig.hostSlice(f32).?, 0);
-        @memset(w_bf16.hostSlice(u16).?, 0);
-        var cb2 = try ctx.beginCommandBuffer(true);
-        var enc2 = try cb2.beginCompute();
-        try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc2, logits, null, ids_f32, w_f32, cfg_sm);
-        try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc2, logits, bias, ids_sig, w_sig, cfg_sig);
-        try qs.ext.llm.moeRouteTopK(ctx.dev, &ctx.pipelines, &enc2, logits, null, ids_bf16, w_bf16, cfg_sm);
-        enc2.end();
-        _ = try cb2.commitAndWait();
-        for (w_f32.hostSlice(f32).?, first_w_sm) |v, exp_bits| {
-            try std.testing.expectEqual(exp_bits, @as(u32, @bitCast(v)));
-        }
-        for (w_sig.hostSlice(f32).?, first_w_sig) |v, exp_bits| {
-            try std.testing.expectEqual(exp_bits, @as(u32, @bitCast(v)));
-        }
-        try std.testing.expectEqualSlices(u16, first_w_bf, w_bf16.hostSlice(u16).?);
+        try ids_bf16_1.expectEqual(i32, &ref_ids_bf);
+        try ids_bf16_2.expectEqual(i32, &ref_ids_bf);
+        const ids_bf_s = try ids_bf16_1.logical(i32);
+        try std.testing.expectEqual(@as(i32, 3), ids_bf_s[1 * K + 0]);
+        try std.testing.expectEqual(@as(i32, 35), ids_bf_s[1 * K + 1]);
+        try w_bf16_1.expectEqual(u16, &ref_w_bf);
+        try w_bf16_2.expectEqual(u16, &ref_w_bf);
+        try case.finish();
     }
 }
 
 test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePositions bf16/f32)" {
+    const LS = test_operands.LayoutSpec;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var arena = try ctx.createArena(16 * 1024 * 1024);
-    defer arena.deinit();
-    var rng: u64 = 0x5152_0003;
 
     // 1. ropePagedKvAppend (M=3, HQ=4, HKV=2, D=96, partial rope_dims=64, QK-norm, negative slot skip): parity + repeat determinism.
     {
-        const M: usize = 3;
-        const HQ: usize = 4;
-        const HKV: usize = 2;
-        const D: usize = 96;
-        const total_slots: usize = 8;
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_8250 });
+        defer case.deinit();
+        const d = try case.dims(.{ .M = 3, .HQ = 4, .HKV = 2, .D = 96, .TS = 8 });
+        const M: usize = @intCast(d.M);
+        const HQ: usize = @intCast(d.HQ);
+        const HKV: usize = @intCast(d.HKV);
+        const D: usize = @intCast(d.D);
+        const total_slots: usize = @intCast(d.TS);
         const row_stride = (HQ + 2 * HKV) * D;
 
-        const qkv = try arena.allocTensor(&.{ @intCast(M), @intCast(row_stride) }, .bfloat16);
-        const qw = try arena.allocTensor(&.{@intCast(D)}, .bfloat16);
-        const kw = try arena.allocTensor(&.{@intCast(D)}, .bfloat16);
-        const positions = try arena.allocTensor(&.{@intCast(M)}, .int32);
-        const slots = try arena.allocTensor(&.{@intCast(M)}, .int32);
-        const q_out = try arena.allocTensor(&.{ @intCast(M), @intCast(HQ), @intCast(D) }, .bfloat16);
-        const k_cache = try arena.allocTensor(&.{ @intCast(total_slots), @intCast(HKV), @intCast(D) }, .bfloat16);
-        const v_cache = try arena.allocTensor(&.{ @intCast(total_slots), @intCast(HKV), @intCast(D) }, .bfloat16);
+        const qkv = try case.input("qkv", .bfloat16, &.{ d.M, @intCast(row_stride) }, .{ .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .qkv, .metal) });
+        const qw = try case.input("qw", .bfloat16, &.{d.D}, .{ .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .q_norm_w, .metal) });
+        const kw = try case.input("kw", .bfloat16, &.{d.D}, .{ .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .k_norm_w, .metal) });
+        const pos_vals = [_]i32{ 0, 7, 15 };
+        const slot_vals = [_]i32{ 1, -1, 5 };
+        const positions = try case.indices("positions", &.{d.M}, .{
+            .lo = 0,
+            .hi = 20,
+            .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .positions, .metal),
+            .map = .{ .literal = &pos_vals },
+        });
+        const slots = try case.indices("slots", &.{d.M}, .{
+            .lo = 0,
+            .hi = d.TS,
+            .negative = true,
+            .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .slot_mapping, .metal),
+            .map = .{ .literal = &slot_vals },
+        });
 
-        for (qkv.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
-        for (qw.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.5, 1.5));
-        for (kw.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.5, 1.5));
-        @memcpy(positions.hostSlice(i32).?, &[_]i32{ 0, 7, 15 });
-        @memcpy(slots.hostSlice(i32).?, &[_]i32{ 1, -1, 5 });
-        @memset(k_cache.hostSlice(u16).?, qs.f32ToBf16(7.0));
-        @memset(v_cache.hostSlice(u16).?, qs.f32ToBf16(7.0));
+        const q_out1 = try case.output("q_out1", .bfloat16, &.{ d.M, d.HQ, d.D }, .{ .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .q_out, .metal) });
+        const q_out2 = try case.output("q_out2", .bfloat16, &.{ d.M, d.HQ, d.D }, .{ .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .q_out, .metal) });
+        const k_cache1 = try case.inout("k_cache1", .bfloat16, &.{ d.TS, d.HKV, d.D }, .{ .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .k_cache, .metal) });
+        const k_init = try std.testing.allocator.dupe(u16, try k_cache1.logical(u16));
+        defer std.testing.allocator.free(k_init);
+        const k_cache2 = try case.inout("k_cache2", .bfloat16, &.{ d.TS, d.HKV, d.D }, .{
+            .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .k_cache, .metal),
+            .set = .{ .literal_u16 = k_init },
+        });
+        const v_cache1 = try case.inout("v_cache1", .bfloat16, &.{ d.TS, d.HKV, d.D }, .{ .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .v_cache, .metal) });
+        const v_init = try std.testing.allocator.dupe(u16, try v_cache1.logical(u16));
+        defer std.testing.allocator.free(v_init);
+        const v_cache2 = try case.inout("v_cache2", .bfloat16, &.{ d.TS, d.HKV, d.D }, .{
+            .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .v_cache, .metal),
+            .set = .{ .literal_u16 = v_init },
+        });
 
         const ref_q = try std.testing.allocator.alloc(u16, M * HQ * D);
         defer std.testing.allocator.free(ref_q);
-        const ref_k = try std.testing.allocator.dupe(u16, k_cache.hostSlice(u16).?);
+        const ref_k = try std.testing.allocator.dupe(u16, k_init);
         defer std.testing.allocator.free(ref_k);
-        const ref_v = try std.testing.allocator.dupe(u16, v_cache.hostSlice(u16).?);
+        const ref_v = try std.testing.allocator.dupe(u16, v_init);
         defer std.testing.allocator.free(ref_v);
 
+        const qkv_s = try qkv.logical(u16);
+        const qw_s = try qw.logical(u16);
+        const kw_s = try kw.logical(u16);
         try qs.llm_ref.ropePagedKvAppend(
-            qkv.hostSlice(u16).?,
-            qw.hostSlice(u16).?,
-            kw.hostSlice(u16).?,
-            positions.hostSlice(i32).?,
-            slots.hostSlice(i32).?,
+            qkv_s,
+            qw_s,
+            kw_s,
+            &pos_vals,
+            &slot_vals,
             ref_q,
             ref_k,
             ref_v,
@@ -1302,76 +1353,117 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
         const cfg_rk: qs.ext.llm.RopeConfig = .{ .hq = HQ, .hkv = HKV, .head_dim = D, .rope_dims = 64, .rope_theta = 10000.0, .traditional = false, .pos_scale = 1.0, .eps = 1e-6 };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.ropePagedKvAppend(ctx.dev, &ctx.pipelines, &enc, qkv, qw, kw, positions, slots, q_out, k_cache, v_cache, cfg_rk);
+        try qs.ext.llm.ropePagedKvAppend(ctx.dev, &ctx.pipelines, &enc, qkv.tensor, qw.tensor, kw.tensor, positions.tensor, slots.tensor, q_out1.tensor, k_cache1.tensor, v_cache1.tensor, cfg_rk);
+        try qs.ext.llm.ropePagedKvAppend(ctx.dev, &ctx.pipelines, &enc, qkv.tensor, qw.tensor, kw.tensor, positions.tensor, slots.tensor, q_out2.tensor, k_cache2.tensor, v_cache2.tensor, cfg_rk);
         enc.end();
         _ = try cb.commitAndWait();
 
-        try std.testing.expectEqualSlices(u16, ref_v, v_cache.hostSlice(u16).?);
-        for (ref_q, q_out.hostSlice(u16).?) |e, g| {
-            try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 3e-2);
-        }
-        for (ref_k, k_cache.hostSlice(u16).?) |e, g| {
-            try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 3e-2);
+        const q_floors = try std.testing.allocator.alloc(f32, M * HQ * D);
+        defer std.testing.allocator.free(q_floors);
+        const k_floors = try std.testing.allocator.alloc(f32, total_slots * HKV * D);
+        defer std.testing.allocator.free(k_floors);
+        @memset(k_floors, 0.0);
+        const log_theta: f64 = @log(@as(f64, 10000.0));
+        for (0..M) |mi| {
+            const row = qkv_s[mi * row_stride ..][0..row_stride];
+            const pos_f: f64 = @floatFromInt(pos_vals[mi]);
+            for (0..HQ) |hi| {
+                const src = row[hi * D ..][0..D];
+                for (0..D) |dd| {
+                    q_floors[(mi * HQ + hi) * D + dd] = ropePagedFloor(src, qw_s, dd, 64, false, pos_f, log_theta, 1e-6);
+                }
+            }
+            const slot = slot_vals[mi];
+            if (slot >= 0 and slot < total_slots) {
+                for (0..HKV) |hi| {
+                    const src = row[(HQ + hi) * D ..][0..D];
+                    for (0..D) |dd| {
+                        k_floors[(@as(usize, @intCast(slot)) * HKV + hi) * D + dd] = ropePagedFloor(src, kw_s, dd, 64, false, pos_f, log_theta, 1e-6);
+                    }
+                }
+            }
         }
 
-        const first_q = try std.testing.allocator.dupe(u16, q_out.hostSlice(u16).?);
-        defer std.testing.allocator.free(first_q);
-        const first_k = try std.testing.allocator.dupe(u16, k_cache.hostSlice(u16).?);
-        defer std.testing.allocator.free(first_k);
-        @memset(q_out.hostSlice(u16).?, 0);
-        @memset(k_cache.hostSlice(u16).?, qs.f32ToBf16(7.0));
-        @memset(v_cache.hostSlice(u16).?, qs.f32ToBf16(7.0));
-        var cb2 = try ctx.beginCommandBuffer(true);
-        var enc2 = try cb2.beginCompute();
-        try qs.ext.llm.ropePagedKvAppend(ctx.dev, &ctx.pipelines, &enc2, qkv, qw, kw, positions, slots, q_out, k_cache, v_cache, cfg_rk);
-        enc2.end();
-        _ = try cb2.commitAndWait();
-        try std.testing.expectEqualSlices(u16, first_q, q_out.hostSlice(u16).?);
-        try std.testing.expectEqualSlices(u16, first_k, k_cache.hostSlice(u16).?);
+        try q_out1.expectSameAs(u16, q_out2);
+        try k_cache1.expectSameAs(u16, k_cache2);
+        try v_cache1.expectSameAs(u16, v_cache2);
+        try v_cache1.expectEqual(u16, ref_v);
+        try v_cache2.expectEqual(u16, ref_v);
+        try q_out1.expectBf16Floors(ref_q, q_floors, test_operands.BF16_2ULP_REL);
+        try q_out2.expectBf16Floors(ref_q, q_floors, test_operands.BF16_2ULP_REL);
+        try k_cache1.expectBf16Floors(ref_k, k_floors, test_operands.BF16_2ULP_REL);
+        try k_cache2.expectBf16Floors(ref_k, k_floors, test_operands.BF16_2ULP_REL);
+        try q_out1.expectNear(u16, ref_q, 3e-2, 0.0);
+        try q_out2.expectNear(u16, ref_q, 3e-2, 0.0);
+        try k_cache1.expectNear(u16, ref_k, 3e-2, 0.0);
+        try k_cache2.expectNear(u16, ref_k, 3e-2, 0.0);
+        try case.finish();
     }
 
     // 7b. ropePagedKvAppend at prefill batch scale (M=64, HQ=32, HKV=8, D=128, rope_dims=128): parity + repeat determinism.
     {
-        var arena64 = try ctx.createArena(32 * 1024 * 1024);
-        defer arena64.deinit();
-
-        const M: usize = 64;
-        const HQ: usize = 32;
-        const HKV: usize = 8;
-        const D: usize = 128;
-        const total_slots: usize = 72;
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_8260 });
+        defer case.deinit();
+        const d = try case.dims(.{ .M = 64, .HQ = 32, .HKV = 8, .D = 128, .TS = 72 });
+        const M: usize = @intCast(d.M);
+        const HQ: usize = @intCast(d.HQ);
+        const HKV: usize = @intCast(d.HKV);
+        const D: usize = @intCast(d.D);
+        const total_slots: usize = @intCast(d.TS);
         const row_stride = (HQ + 2 * HKV) * D;
 
-        const qkv = try arena64.allocTensor(&.{ @intCast(M), @intCast(row_stride) }, .bfloat16);
-        const qw = try arena64.allocTensor(&.{@intCast(D)}, .bfloat16);
-        const kw = try arena64.allocTensor(&.{@intCast(D)}, .bfloat16);
-        const positions = try arena64.allocTensor(&.{@intCast(M)}, .int32);
-        const slots = try arena64.allocTensor(&.{@intCast(M)}, .int32);
-        const q_out = try arena64.allocTensor(&.{ @intCast(M), @intCast(HQ), @intCast(D) }, .bfloat16);
-        const k_cache = try arena64.allocTensor(&.{ @intCast(total_slots), @intCast(HKV), @intCast(D) }, .bfloat16);
-        const v_cache = try arena64.allocTensor(&.{ @intCast(total_slots), @intCast(HKV), @intCast(D) }, .bfloat16);
-
-        for (qkv.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
-        for (qw.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.5, 1.5));
-        for (kw.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.5, 1.5));
-        for (positions.hostSlice(i32).?, 0..) |*p, i| p.* = @intCast(i * 5 + 3);
-        for (slots.hostSlice(i32).?, 0..) |*s, i| s.* = @intCast(i + 2);
-        @memset(k_cache.hostSlice(u16).?, 0);
-        @memset(v_cache.hostSlice(u16).?, 0);
+        const qkv = try case.input("qkv", .bfloat16, &.{ d.M, @intCast(row_stride) }, .{ .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .qkv, .metal) });
+        const qw = try case.input("qw", .bfloat16, &.{d.D}, .{ .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .q_norm_w, .metal) });
+        const kw = try case.input("kw", .bfloat16, &.{d.D}, .{ .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .k_norm_w, .metal) });
+        var pos_vals: [64]i32 = undefined;
+        var slot_vals: [64]i32 = undefined;
+        for (&pos_vals, 0..) |*p, i| p.* = @intCast(i * 5 + 3);
+        for (&slot_vals, 0..) |*s, i| s.* = @intCast(i + 2);
+        const positions = try case.indices("positions", &.{d.M}, .{
+            .lo = 0,
+            .hi = 400,
+            .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .positions, .metal),
+            .map = .{ .literal = &pos_vals },
+        });
+        const slots = try case.indices("slots", &.{d.M}, .{
+            .lo = 0,
+            .hi = d.TS,
+            .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .slot_mapping, .metal),
+            .map = .{ .literal = &slot_vals },
+        });
+        const q_out1 = try case.output("q_out1", .bfloat16, &.{ d.M, d.HQ, d.D }, .{ .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .q_out, .metal) });
+        const q_out2 = try case.output("q_out2", .bfloat16, &.{ d.M, d.HQ, d.D }, .{ .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .q_out, .metal) });
+        const k_cache1 = try case.inout("k_cache1", .bfloat16, &.{ d.TS, d.HKV, d.D }, .{ .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .k_cache, .metal) });
+        const k_init = try std.testing.allocator.dupe(u16, try k_cache1.logical(u16));
+        defer std.testing.allocator.free(k_init);
+        const k_cache2 = try case.inout("k_cache2", .bfloat16, &.{ d.TS, d.HKV, d.D }, .{
+            .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .k_cache, .metal),
+            .set = .{ .literal_u16 = k_init },
+        });
+        const v_cache1 = try case.inout("v_cache1", .bfloat16, &.{ d.TS, d.HKV, d.D }, .{ .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .v_cache, .metal) });
+        const v_init = try std.testing.allocator.dupe(u16, try v_cache1.logical(u16));
+        defer std.testing.allocator.free(v_init);
+        const v_cache2 = try case.inout("v_cache2", .bfloat16, &.{ d.TS, d.HKV, d.D }, .{
+            .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .v_cache, .metal),
+            .set = .{ .literal_u16 = v_init },
+        });
 
         const ref_q = try std.testing.allocator.alloc(u16, M * HQ * D);
         defer std.testing.allocator.free(ref_q);
-        const ref_k = try std.testing.allocator.dupe(u16, k_cache.hostSlice(u16).?);
+        const ref_k = try std.testing.allocator.dupe(u16, k_init);
         defer std.testing.allocator.free(ref_k);
-        const ref_v = try std.testing.allocator.dupe(u16, v_cache.hostSlice(u16).?);
+        const ref_v = try std.testing.allocator.dupe(u16, v_init);
         defer std.testing.allocator.free(ref_v);
 
+        const qkv_s = try qkv.logical(u16);
+        const qw_s = try qw.logical(u16);
+        const kw_s = try kw.logical(u16);
         try qs.llm_ref.ropePagedKvAppend(
-            qkv.hostSlice(u16).?,
-            qw.hostSlice(u16).?,
-            kw.hostSlice(u16).?,
-            positions.hostSlice(i32).?,
-            slots.hostSlice(i32).?,
+            qkv_s,
+            qw_s,
+            kw_s,
+            &pos_vals,
+            &slot_vals,
             ref_q,
             ref_k,
             ref_v,
@@ -1383,32 +1475,51 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
         const cfg_rk: qs.ext.llm.RopeConfig = .{ .hq = HQ, .hkv = HKV, .head_dim = D, .rope_dims = D, .rope_theta = 10000.0, .traditional = false, .pos_scale = 1.0, .eps = 1e-6 };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.ropePagedKvAppend(ctx.dev, &ctx.pipelines, &enc, qkv, qw, kw, positions, slots, q_out, k_cache, v_cache, cfg_rk);
+        try qs.ext.llm.ropePagedKvAppend(ctx.dev, &ctx.pipelines, &enc, qkv.tensor, qw.tensor, kw.tensor, positions.tensor, slots.tensor, q_out1.tensor, k_cache1.tensor, v_cache1.tensor, cfg_rk);
+        try qs.ext.llm.ropePagedKvAppend(ctx.dev, &ctx.pipelines, &enc, qkv.tensor, qw.tensor, kw.tensor, positions.tensor, slots.tensor, q_out2.tensor, k_cache2.tensor, v_cache2.tensor, cfg_rk);
         enc.end();
         _ = try cb.commitAndWait();
 
-        try std.testing.expectEqualSlices(u16, ref_v, v_cache.hostSlice(u16).?);
-        for (ref_q, q_out.hostSlice(u16).?) |e, g| {
-            try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 3e-2);
-        }
-        for (ref_k, k_cache.hostSlice(u16).?) |e, g| {
-            try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 3e-2);
+        const q_floors = try std.testing.allocator.alloc(f32, M * HQ * D);
+        defer std.testing.allocator.free(q_floors);
+        const k_floors = try std.testing.allocator.alloc(f32, total_slots * HKV * D);
+        defer std.testing.allocator.free(k_floors);
+        @memset(k_floors, 0.0);
+        const log_theta: f64 = @log(@as(f64, 10000.0));
+        for (0..M) |mi| {
+            const row = qkv_s[mi * row_stride ..][0..row_stride];
+            const pos_f: f64 = @floatFromInt(pos_vals[mi]);
+            for (0..HQ) |hi| {
+                const src = row[hi * D ..][0..D];
+                for (0..D) |dd| {
+                    q_floors[(mi * HQ + hi) * D + dd] = ropePagedFloor(src, qw_s, dd, D, false, pos_f, log_theta, 1e-6);
+                }
+            }
+            const slot = slot_vals[mi];
+            if (slot >= 0 and slot < total_slots) {
+                for (0..HKV) |hi| {
+                    const src = row[(HQ + hi) * D ..][0..D];
+                    for (0..D) |dd| {
+                        k_floors[(@as(usize, @intCast(slot)) * HKV + hi) * D + dd] = ropePagedFloor(src, kw_s, dd, D, false, pos_f, log_theta, 1e-6);
+                    }
+                }
+            }
         }
 
-        const first_q = try std.testing.allocator.dupe(u16, q_out.hostSlice(u16).?);
-        defer std.testing.allocator.free(first_q);
-        const first_k = try std.testing.allocator.dupe(u16, k_cache.hostSlice(u16).?);
-        defer std.testing.allocator.free(first_k);
-        @memset(q_out.hostSlice(u16).?, 0);
-        @memset(k_cache.hostSlice(u16).?, 0);
-        @memset(v_cache.hostSlice(u16).?, 0);
-        var cb2 = try ctx.beginCommandBuffer(true);
-        var enc2 = try cb2.beginCompute();
-        try qs.ext.llm.ropePagedKvAppend(ctx.dev, &ctx.pipelines, &enc2, qkv, qw, kw, positions, slots, q_out, k_cache, v_cache, cfg_rk);
-        enc2.end();
-        _ = try cb2.commitAndWait();
-        try std.testing.expectEqualSlices(u16, first_q, q_out.hostSlice(u16).?);
-        try std.testing.expectEqualSlices(u16, first_k, k_cache.hostSlice(u16).?);
+        try q_out1.expectSameAs(u16, q_out2);
+        try k_cache1.expectSameAs(u16, k_cache2);
+        try v_cache1.expectSameAs(u16, v_cache2);
+        try v_cache1.expectEqual(u16, ref_v);
+        try v_cache2.expectEqual(u16, ref_v);
+        try q_out1.expectBf16Floors(ref_q, q_floors, test_operands.BF16_2ULP_REL);
+        try q_out2.expectBf16Floors(ref_q, q_floors, test_operands.BF16_2ULP_REL);
+        try k_cache1.expectBf16Floors(ref_k, k_floors, test_operands.BF16_2ULP_REL);
+        try k_cache2.expectBf16Floors(ref_k, k_floors, test_operands.BF16_2ULP_REL);
+        try q_out1.expectNear(u16, ref_q, 3e-2, 0.0);
+        try q_out2.expectNear(u16, ref_q, 3e-2, 0.0);
+        try k_cache1.expectNear(u16, ref_k, 3e-2, 0.0);
+        try k_cache2.expectNear(u16, ref_k, 3e-2, 0.0);
+        try case.finish();
     }
 
     // 8. ropePositions (bf16 & f32, padded `.inner_unit` x strides, bhsd + bshd, non-multiple D=160/dims=64): parity + repeat determinism.
@@ -1534,46 +1645,58 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
 }
 
 test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqaAttention, denseGqaAttention)" {
+    const LS = test_operands.LayoutSpec;
     var ctx = qs.Context.init(std.testing.allocator) catch |err| {
         return handleMissingDevice(err);
     };
     defer ctx.deinit();
 
-    var arena = try ctx.createArena(128 * 1024 * 1024);
-    defer arena.deinit();
-    var rng: u64 = 0x5153_0004;
-
     // 9. rmsNormResidual covering all 3 paths: vec8 H<=2048 (weighted + in-place), vec8 H>2048 (weighted + unweighted),
     //    and scalar H%8!=0 (weighted + unweighted), compared against `qs.llm_ref.rmsNormResidual`.
     inline for (.{
-        .{ .M = 4, .H = 1024, .has_w = true, .in_place = false },
-        .{ .M = 4, .H = 1024, .has_w = true, .in_place = true },
-        .{ .M = 2, .H = 2560, .has_w = true, .in_place = false },
-        .{ .M = 2, .H = 2560, .has_w = false, .in_place = false },
-        .{ .M = 3, .H = 300, .has_w = true, .in_place = false },
-        .{ .M = 3, .H = 300, .has_w = false, .in_place = false },
+        .{ .M = 4, .H = 1024, .has_w = true, .in_place = false, .seed = 0x5d9a_8270 },
+        .{ .M = 4, .H = 1024, .has_w = true, .in_place = true, .seed = 0x5d9a_8272 },
+        .{ .M = 2, .H = 2560, .has_w = true, .in_place = false, .seed = 0x5d9a_8274 },
+        .{ .M = 2, .H = 2560, .has_w = false, .in_place = false, .seed = 0x5d9a_8276 },
+        .{ .M = 3, .H = 300, .has_w = true, .in_place = false, .seed = 0x5d9a_8278 },
+        .{ .M = 3, .H = 300, .has_w = false, .in_place = false, .seed = 0x5d9a_827a },
     }) |cfg| {
-        try arena.reset();
-        const M: usize = cfg.M;
-        const H: usize = cfg.H;
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = cfg.seed });
+        defer case.deinit();
+        const d = try case.dims(.{ .M = cfg.M, .H = cfg.H });
+        const M: usize = @intCast(d.M);
+        const H: usize = @intCast(d.H);
         const eps: f32 = 1e-5;
-        const x = try arena.allocTensor(&.{ M, H }, .bfloat16);
-        const residual = try arena.allocTensor(&.{ M, H }, .bfloat16);
-        const weight: ?qs.Tensor = if (cfg.has_w) try arena.allocTensor(&.{H}, .bfloat16) else null;
-        const x_out = if (cfg.in_place) x else try arena.allocTensor(&.{ M, H }, .bfloat16);
-        const normed = try arena.allocTensor(&.{ M, H }, .bfloat16);
 
-        const x_orig = try std.testing.allocator.alloc(u16, M * H);
+        const x1 = if (cfg.in_place)
+            try case.inout("x1", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .x, .metal) })
+        else
+            try case.input("x1", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .x, .metal) });
+        const x_orig = try std.testing.allocator.dupe(u16, try x1.logical(u16));
         defer std.testing.allocator.free(x_orig);
-        for (x.hostSlice(u16).?, x_orig) |*v, *orig| {
-            const bf = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
-            v.* = bf;
-            orig.* = bf;
-        }
-        for (residual.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
-        if (weight) |w_t| {
-            for (w_t.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.5, 1.5));
-        }
+        const x2 = if (cfg.in_place)
+            try case.inout("x2", .bfloat16, &.{ d.M, d.H }, .{
+                .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .x, .metal),
+                .set = .{ .literal_u16 = x_orig },
+            })
+        else
+            x1;
+
+        const residual = try case.input("residual", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .residual, .metal) });
+        const weight_op: ?*test_operands.Operand = if (cfg.has_w)
+            try case.input("weight", .bfloat16, &.{d.H}, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .weight, .metal) })
+        else
+            null;
+        const x_out1 = if (cfg.in_place)
+            x1
+        else
+            try case.output("x_out1", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .x_out, .metal) });
+        const x_out2 = if (cfg.in_place)
+            x2
+        else
+            try case.output("x_out2", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .x_out, .metal) });
+        const normed1 = try case.output("normed1", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .normed, .metal) });
+        const normed2 = try case.output("normed2", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .normed, .metal) });
 
         const ref_xout = try std.testing.allocator.alloc(u16, M * H);
         defer std.testing.allocator.free(ref_xout);
@@ -1581,8 +1704,8 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
         defer std.testing.allocator.free(ref_normed);
         try qs.llm_ref.rmsNormResidual(
             x_orig,
-            residual.hostSlice(u16).?,
-            if (weight) |w_t| w_t.hostSlice(u16).? else null,
+            try residual.logical(u16),
+            if (weight_op) |w_op| try w_op.logical(u16) else null,
             ref_xout,
             ref_normed,
             M,
@@ -1590,64 +1713,68 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
             eps,
         );
 
+        const weight_t: ?qs.Tensor = if (weight_op) |w_op| w_op.tensor else null;
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x, residual, weight, x_out, normed, eps);
+        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x1.tensor, residual.tensor, weight_t, x_out1.tensor, normed1.tensor, eps);
+        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x2.tensor, residual.tensor, weight_t, x_out2.tensor, normed2.tensor, eps);
         enc.end();
         _ = try cb.commitAndWait();
 
-        // Residual sum is exact BF16 addition.
-        try std.testing.expectEqualSlices(u16, ref_xout, x_out.hostSlice(u16).?);
-        for (ref_normed, normed.hostSlice(u16).?) |e, g| {
-            try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 2e-2);
-        }
-
-        // Repeat determinism.
-        const first_normed = try std.testing.allocator.dupe(u16, normed.hostSlice(u16).?);
-        defer std.testing.allocator.free(first_normed);
-        if (cfg.in_place) @memcpy(x.hostSlice(u16).?, x_orig);
-        @memset(normed.hostSlice(u16).?, 0);
-        var cb2 = try ctx.beginCommandBuffer(true);
-        var enc2 = try cb2.beginCompute();
-        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc2, x, residual, weight, x_out, normed, eps);
-        enc2.end();
-        _ = try cb2.commitAndWait();
-        try std.testing.expectEqualSlices(u16, first_normed, normed.hostSlice(u16).?);
+        try normed1.expectSameAs(u16, normed2);
+        try x_out1.expectEqual(u16, ref_xout);
+        try x_out2.expectEqual(u16, ref_xout);
+        try normed1.expectBf16Rel(ref_normed, test_operands.BF16_2ULP_REL);
+        try normed2.expectBf16Rel(ref_normed, test_operands.BF16_2ULP_REL);
+        try case.finish();
     }
 
     // 10. pagedGqaAttention (B=2, SQ=3, HQ=4, HKV=2, D=64, causal + sliding window + active softcap + seq_len=0): parity + repeat determinism.
     {
-        try arena.reset();
-        const B: usize = 2;
-        const SQ: usize = 3;
-        const HQ: usize = 4;
-        const HKV: usize = 2;
-        const D: usize = 64;
-        const page_size: usize = 4;
-        const num_pages: usize = 6;
-        const max_pages: usize = 4;
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_8280 });
+        defer case.deinit();
+        const d = try case.dimsAllow(
+            .{ .B = 2, .SQ = 3, .HQ = 4, .HKV = 2, .D = 64, .PS = 4, .NP = 6, .MP = 4 },
+            .{ .equal = &.{ .{ .B, .HKV }, .{ .HQ, .PS }, .{ .HQ, .MP }, .{ .PS, .MP } } },
+        );
+        const B: usize = @intCast(d.B);
+        const SQ: usize = @intCast(d.SQ);
+        const HQ: usize = @intCast(d.HQ);
+        const HKV: usize = @intCast(d.HKV);
+        const D: usize = @intCast(d.D);
+        const page_size: usize = @intCast(d.PS);
+        const num_pages: usize = @intCast(d.NP);
+        const max_pages: usize = @intCast(d.MP);
 
-        const q = try arena.allocTensor(&.{ @intCast(B), @intCast(SQ), @intCast(HQ), @intCast(D) }, .bfloat16);
-        const kc = try arena.allocTensor(&.{ @intCast(num_pages), @intCast(page_size), @intCast(HKV), @intCast(D) }, .bfloat16);
-        const vc = try arena.allocTensor(&.{ @intCast(num_pages), @intCast(page_size), @intCast(HKV), @intCast(D) }, .bfloat16);
-        const bt = try arena.allocTensor(&.{ @intCast(B), @intCast(max_pages) }, .int32);
-        const sl = try arena.allocTensor(&.{@intCast(B)}, .int32);
-        const out = try arena.allocTensor(&.{ @intCast(B), @intCast(SQ), @intCast(HQ), @intCast(D) }, .bfloat16);
-
-        for (q.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.5, 2.5));
-        for (kc.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.5, 2.5));
-        for (vc.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
-        @memcpy(bt.hostSlice(i32).?, &[_]i32{ 3, 1, 5, 0, 2, 4, -1, -1 });
-        @memcpy(sl.hostSlice(i32).?, &[_]i32{ 10, 0 });
+        const q = try case.input("q", .bfloat16, &.{ d.B, d.SQ, d.HQ, d.D }, .{ .layout = LS.fromContract(qs.ext.llm.paged_gqa_attn_contract, .q, .metal) });
+        const kc = try case.input("kc", .bfloat16, &.{ d.NP, d.PS, d.HKV, d.D }, .{ .layout = LS.fromContract(qs.ext.llm.paged_gqa_attn_contract, .k_cache, .metal) });
+        const vc = try case.input("vc", .bfloat16, &.{ d.NP, d.PS, d.HKV, d.D }, .{ .layout = LS.fromContract(qs.ext.llm.paged_gqa_attn_contract, .v_cache, .metal) });
+        const bt_vals = [_]i32{ 3, 1, 5, 0, 2, 4, -1, -1 };
+        const sl_vals = [_]i32{ 10, 0 };
+        const bt = try case.indices("bt", &.{ d.B, d.MP }, .{
+            .lo = 0,
+            .hi = d.NP,
+            .negative = true,
+            .layout = LS.fromContract(qs.ext.llm.paged_gqa_attn_contract, .block_tables, .metal),
+            .map = .{ .literal = &bt_vals },
+        });
+        const sl = try case.indices("sl", &.{d.B}, .{
+            .lo = 0,
+            .hi = 16,
+            .layout = LS.fromContract(qs.ext.llm.paged_gqa_attn_contract, .seq_lens, .metal),
+            .map = .{ .literal = &sl_vals },
+        });
+        const out1 = try case.output("out1", .bfloat16, &.{ d.B, d.SQ, d.HQ, d.D }, .{ .layout = LS.fromContract(qs.ext.llm.paged_gqa_attn_contract, .out, .metal) });
+        const out2 = try case.output("out2", .bfloat16, &.{ d.B, d.SQ, d.HQ, d.D }, .{ .layout = LS.fromContract(qs.ext.llm.paged_gqa_attn_contract, .out, .metal) });
 
         const ref_out = try std.testing.allocator.alloc(u16, B * SQ * HQ * D);
         defer std.testing.allocator.free(ref_out);
         try qs.llm_ref.pagedGqaAttention(
-            q.hostSlice(u16).?,
-            kc.hostSlice(u16).?,
-            vc.hostSlice(u16).?,
-            bt.hostSlice(i32).?,
-            sl.hostSlice(i32).?,
+            try q.logical(u16),
+            try kc.logical(u16),
+            try vc.logical(u16),
+            &bt_vals,
+            &sl_vals,
             ref_out,
             B,
             SQ,
@@ -1668,25 +1795,17 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
         };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.pagedGqaAttention(ctx.dev, &ctx.pipelines, &enc, q, kc, vc, bt, sl, out, cfg_pa);
+        try qs.ext.llm.pagedGqaAttention(ctx.dev, &ctx.pipelines, &enc, q.tensor, kc.tensor, vc.tensor, bt.tensor, sl.tensor, out1.tensor, cfg_pa);
+        try qs.ext.llm.pagedGqaAttention(ctx.dev, &ctx.pipelines, &enc, q.tensor, kc.tensor, vc.tensor, bt.tensor, sl.tensor, out2.tensor, cfg_pa);
         enc.end();
         _ = try cb.commitAndWait();
 
-        for (ref_out, out.hostSlice(u16).?) |e, g| {
-            try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 3e-2);
-        }
+        try out1.expectSameAs(u16, out2);
+        try out1.expectNear(u16, ref_out, 3e-2, 0.0);
+        try out2.expectNear(u16, ref_out, 3e-2, 0.0);
         // Batch 1 (seq_len == 0) must be exact 0.0.
-        for (out.hostSlice(u16).?[SQ * HQ * D ..]) |g| try std.testing.expectEqual(qs.f32ToBf16(0.0), g);
-
-        const first_pa = try std.testing.allocator.dupe(u16, out.hostSlice(u16).?);
-        defer std.testing.allocator.free(first_pa);
-        @memset(out.hostSlice(u16).?, 0);
-        var cb2 = try ctx.beginCommandBuffer(true);
-        var enc2 = try cb2.beginCompute();
-        try qs.ext.llm.pagedGqaAttention(ctx.dev, &ctx.pipelines, &enc2, q, kc, vc, bt, sl, out, cfg_pa);
-        enc2.end();
-        _ = try cb2.commitAndWait();
-        try std.testing.expectEqualSlices(u16, first_pa, out.hostSlice(u16).?);
+        for ((try out1.logical(u16))[SQ * HQ * D ..]) |g| try std.testing.expectEqual(qs.f32ToBf16(0.0), g);
+        try case.finish();
     }
 
     // 11. denseGqaAttention (B=2, HQ=6, HKV=3, SQ=4, SK=9, D=64, padded `.inner_unit` K/V (`k_ss > D`),
@@ -1786,96 +1905,120 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
     //     offset x/residual by 2 bytes so `(xr & 15) != 0` while outputs/w stay 16-byte aligned;
     //     must be 0-ULP bit-identical to aligned rmsNormResidual.
     {
-        try arena.reset();
-        const M: usize = 3;
-        const H: usize = 64;
-        const x_al = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
-        const r_al = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
-        const w = try arena.allocTensor(&.{@intCast(H)}, .bfloat16);
-        const xout_al = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
-        const norm_al = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
-        const xout_mis = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
-        const norm_mis = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_8290 });
+        defer case.deinit();
+        const d = try case.dims(.{ .M = 3, .H = 64 });
+        const M: usize = @intCast(d.M);
+        const H: usize = @intCast(d.H);
 
-        var bx_pad = try qs.Buffer.alloc(ctx.dev, (M * H + 8) * 2);
-        defer bx_pad.deinit();
-        var br_pad = try qs.Buffer.alloc(ctx.dev, (M * H + 8) * 2);
-        defer br_pad.deinit();
+        const x_al = try case.input("x_al", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .x, .metal) });
+        const r_al = try case.input("r_al", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .residual, .metal) });
+        const w = try case.input("w", .bfloat16, &.{d.H}, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .weight, .metal) });
+        const xout_al = try case.output("xout_al", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .x_out, .metal) });
+        const norm_al = try case.output("norm_al", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .normed, .metal) });
+        const xout_mis = try case.output("xout_mis", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .x_out, .metal) });
+        const norm_mis = try case.output("norm_mis", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .normed, .metal) });
 
-        const x_al_s = x_al.hostSlice(u16).?;
-        const r_al_s = r_al.hostSlice(u16).?;
-        const bx_s = bx_pad.sliceAs(u16, M * H + 8).?;
-        const br_s = br_pad.sliceAs(u16, M * H + 8).?;
-        for (0..M * H) |i| {
-            const xv = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
-            const rv = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
-            x_al_s[i] = xv;
-            r_al_s[i] = rv;
-            bx_s[i + 1] = xv; // +2 byte offset -> misaligned for uint4
-            br_s[i + 1] = rv;
-        }
-        for (w.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.5, 1.5));
+        const x_al_s = try x_al.logical(u16);
+        const r_al_s = try r_al.logical(u16);
+        const bx_vals = try std.testing.allocator.alloc(u16, M * H + 8);
+        defer std.testing.allocator.free(bx_vals);
+        const br_vals = try std.testing.allocator.alloc(u16, M * H + 8);
+        defer std.testing.allocator.free(br_vals);
+        @memset(bx_vals, 0);
+        @memset(br_vals, 0);
+        @memcpy(bx_vals[1 .. 1 + M * H], x_al_s);
+        @memcpy(br_vals[1 .. 1 + M * H], r_al_s);
 
-        var x_mis = try bx_pad.asTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
-        x_mis.byte_offset = 2;
-        var r_mis = try br_pad.asTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
-        r_mis.byte_offset = 2;
+        const x_pad = try case.input("x_pad", .bfloat16, &.{@intCast(M * H + 8)}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = bx_vals } });
+        const r_pad = try case.input("r_pad", .bfloat16, &.{@intCast(M * H + 8)}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = br_vals } });
+        const x_mis = offsetContiguousView(x_pad.tensor, 2, &.{ d.M, d.H });
+        const r_mis = offsetContiguousView(r_pad.tensor, 2, &.{ d.M, d.H });
+
+        const ref_xout = try std.testing.allocator.alloc(u16, M * H);
+        defer std.testing.allocator.free(ref_xout);
+        const ref_norm = try std.testing.allocator.alloc(u16, M * H);
+        defer std.testing.allocator.free(ref_norm);
+        try qs.llm_ref.rmsNormResidual(x_al_s, r_al_s, try w.logical(u16), ref_xout, ref_norm, M, H, 1e-6);
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x_al, r_al, w, xout_al, norm_al, 1e-6);
-        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x_mis, r_mis, w, xout_mis, norm_mis, 1e-6);
+        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x_al.tensor, r_al.tensor, w.tensor, xout_al.tensor, norm_al.tensor, 1e-6);
+        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x_mis, r_mis, w.tensor, xout_mis.tensor, norm_mis.tensor, 1e-6);
         enc.end();
         _ = try cb.commitAndWait();
 
-        try std.testing.expectEqualSlices(u16, xout_al.hostSlice(u16).?, xout_mis.hostSlice(u16).?);
-        try std.testing.expectEqualSlices(u16, norm_al.hostSlice(u16).?, norm_mis.hostSlice(u16).?);
+        try xout_al.expectSameAs(u16, xout_mis);
+        try norm_al.expectSameAs(u16, norm_mis);
+        try xout_al.expectEqual(u16, ref_xout);
+        try xout_mis.expectEqual(u16, ref_xout);
+        try norm_al.expectBf16Rel(ref_norm, test_operands.BF16_2ULP_REL);
+        try norm_mis.expectBf16Rel(ref_norm, test_operands.BF16_2ULP_REL);
+        try case.finish();
     }
 
     // 13. pagedGqaAttention at served head dim D=128 with multi-batch distinct block_tables + OOB page_idx guard.
     {
-        try arena.reset();
-        const B: usize = 3;
-        const SQ: usize = 2;
-        const HQ: usize = 4;
-        const HKV: usize = 2;
-        const D: usize = 128;
-        const page_size: usize = 4;
-        const num_pages: usize = 5;
-        const max_pages: usize = 3;
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_82a0 });
+        defer case.deinit();
+        const d = try case.dimsAllow(
+            .{ .B = 3, .SQ = 2, .HQ = 4, .HKV = 2, .D = 128, .PS = 4, .NP = 5, .MP = 3 },
+            .{ .equal = &.{ .{ .B, .MP }, .{ .SQ, .HKV }, .{ .HQ, .PS } } },
+        );
+        const B: usize = @intCast(d.B);
+        const SQ: usize = @intCast(d.SQ);
+        const HQ: usize = @intCast(d.HQ);
+        const HKV: usize = @intCast(d.HKV);
+        const D: usize = @intCast(d.D);
+        const page_size: usize = @intCast(d.PS);
+        const num_pages: usize = @intCast(d.NP);
+        const max_pages: usize = @intCast(d.MP);
 
-        const q = try arena.allocTensor(&.{ @intCast(B), @intCast(SQ), @intCast(HQ), @intCast(D) }, .bfloat16);
-        const kc = try arena.allocTensor(&.{ @intCast(num_pages), @intCast(page_size), @intCast(HKV), @intCast(D) }, .bfloat16);
-        const vc = try arena.allocTensor(&.{ @intCast(num_pages), @intCast(page_size), @intCast(HKV), @intCast(D) }, .bfloat16);
-        const bt = try arena.allocTensor(&.{ @intCast(B), @intCast(max_pages) }, .int32);
-        const sl = try arena.allocTensor(&.{@intCast(B)}, .int32);
-        const out = try arena.allocTensor(&.{ @intCast(B), @intCast(SQ), @intCast(HQ), @intCast(D) }, .bfloat16);
-
-        for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
-        for (kc.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
+        var rng = test_operands.Rng.init(0x5d9a_82a1);
         // Give each physical page a distinct V offset so reading another batch's block table is immediately caught.
-        const vc_s = vc.hostSlice(u16).?;
         const page_elems = page_size * HKV * D;
+        const vc_h = try std.testing.allocator.alloc(u16, num_pages * page_elems);
+        defer std.testing.allocator.free(vc_h);
         for (0..num_pages) |pg| {
             const bias: f32 = (@as(f32, @floatFromInt(pg)) - 2.0) * 1.5;
             for (0..page_elems) |k| {
-                vc_s[pg * page_elems + k] = qs.f32ToBf16(bias + randUniform(&rng, -0.3, 0.3));
+                vc_h[pg * page_elems + k] = qs.f32ToBf16(bias + rng.nextUnitF32() * 0.3);
             }
         }
+
+        const q = try case.input("q", .bfloat16, &.{ d.B, d.SQ, d.HQ, d.D }, .{ .layout = LS.fromContract(qs.ext.llm.paged_gqa_attn_contract, .q, .metal) });
+        const kc = try case.input("kc", .bfloat16, &.{ d.NP, d.PS, d.HKV, d.D }, .{ .layout = LS.fromContract(qs.ext.llm.paged_gqa_attn_contract, .k_cache, .metal) });
+        const vc = try case.input("vc", .bfloat16, &.{ d.NP, d.PS, d.HKV, d.D }, .{
+            .layout = LS.fromContract(qs.ext.llm.paged_gqa_attn_contract, .v_cache, .metal),
+            .set = .{ .literal_u16 = vc_h },
+        });
         // Batch 0: valid non-monotonic pages {4, 1, 3} with seq_len=10 (spans 3 pages).
         // Batch 1: valid distinct pages {0, 2, 1} with seq_len=7 (spans 2 pages) -> pins block_tables batch axis.
         // Batch 2: invalid/OOB mid-sequence page entry {2, -1, 99} with seq_len=9 -> kernel must skip OOB pages safely.
-        @memcpy(bt.hostSlice(i32).?, &[_]i32{ 4, 1, 3, 0, 2, 1, 2, -1, 99 });
-        @memcpy(sl.hostSlice(i32).?, &[_]i32{ 10, 7, 9 });
+        const bt_vals = [_]i32{ 4, 1, 3, 0, 2, 1, 2, -1, 99 };
+        const sl_vals = [_]i32{ 10, 7, 9 };
+        const bt = try case.indices("bt", &.{ d.B, d.MP }, .{
+            .lo = -1,
+            .hi = 100,
+            .layout = LS.fromContract(qs.ext.llm.paged_gqa_attn_contract, .block_tables, .metal),
+            .map = .{ .literal = &bt_vals },
+        });
+        const sl = try case.indices("sl", &.{d.B}, .{
+            .lo = 1,
+            .hi = 16,
+            .layout = LS.fromContract(qs.ext.llm.paged_gqa_attn_contract, .seq_lens, .metal),
+            .map = .{ .literal = &sl_vals },
+        });
+        const out = try case.output("out", .bfloat16, &.{ d.B, d.SQ, d.HQ, d.D }, .{ .layout = LS.fromContract(qs.ext.llm.paged_gqa_attn_contract, .out, .metal) });
 
         const ref_out = try std.testing.allocator.alloc(u16, B * SQ * HQ * D);
         defer std.testing.allocator.free(ref_out);
         try qs.llm_ref.pagedGqaAttention(
-            q.hostSlice(u16).?,
-            kc.hostSlice(u16).?,
-            vc.hostSlice(u16).?,
-            bt.hostSlice(i32).?,
-            sl.hostSlice(i32).?,
+            try q.logical(u16),
+            try kc.logical(u16),
+            vc_h,
+            &bt_vals,
+            &sl_vals,
             ref_out,
             B,
             SQ,
@@ -1896,74 +2039,45 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
         };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.pagedGqaAttention(ctx.dev, &ctx.pipelines, &enc, q, kc, vc, bt, sl, out, cfg_pa);
+        try qs.ext.llm.pagedGqaAttention(ctx.dev, &ctx.pipelines, &enc, q.tensor, kc.tensor, vc.tensor, bt.tensor, sl.tensor, out.tensor, cfg_pa);
         enc.end();
         _ = try cb.commitAndWait();
 
-        const b01_elems = 2 * SQ * HQ * D;
-        for (ref_out[0..b01_elems], out.hostSlice(u16).?[0..b01_elems]) |e, g| {
-            try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 3e-2);
-        }
+        try out.expectNear(u16, ref_out, 3e-2, 0.0);
         // Batch 2 (with mid-sequence invalid pages) must produce finite outputs without faulting.
-        for (out.hostSlice(u16).?[b01_elems..]) |g| {
+        const b01_elems = 2 * SQ * HQ * D;
+        for ((try out.logical(u16))[b01_elems..]) |g| {
             try std.testing.expect(std.math.isFinite(qs.bf16ToF32(g)));
         }
+        try case.finish();
     }
 
-    // 14. denseGqaAttention at served head dim D=128 with strided K/V (`SK_alloc=16`, logical `SK=9`).
+    // 14. denseGqaAttention at served head dim D=128 with padded strided K/V (fromContract `.inner_unit`).
     {
-        try arena.reset();
-        const B: usize = 2;
-        const HQ: usize = 4;
-        const HKV: usize = 2;
-        const SQ: usize = 3;
-        const SK: usize = 9;
-        const SK_ALLOC: usize = 16;
-        const D: usize = 128;
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_82b0 });
+        defer case.deinit();
+        const d = try case.dimsAllow(.{ .B = 2, .HQ = 4, .HKV = 2, .SQ = 3, .SK = 9, .D = 128 }, .{ .equal = &.{.{ .B, .HKV }} });
+        const B: usize = @intCast(d.B);
+        const HQ: usize = @intCast(d.HQ);
+        const HKV: usize = @intCast(d.HKV);
+        const SQ: usize = @intCast(d.SQ);
+        const SK: usize = @intCast(d.SK);
+        const D: usize = @intCast(d.D);
 
-        const q = try arena.allocTensor(&.{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(D) }, .bfloat16);
-        const k_full = try arena.allocTensor(&.{ @intCast(B), @intCast(HKV), @intCast(SK_ALLOC), @intCast(D) }, .bfloat16);
-        const v_full = try arena.allocTensor(&.{ @intCast(B), @intCast(HKV), @intCast(SK_ALLOC), @intCast(D) }, .bfloat16);
-        const out = try arena.allocTensor(&.{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(D) }, .bfloat16);
+        const q = try case.input("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{ .layout = LS.fromContract(qs.ext.llm.dense_gqa_attn_contract, .q, .metal) });
+        const k = try case.input("k", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{ .layout = LS.fromContract(qs.ext.llm.dense_gqa_attn_contract, .k, .metal) });
+        const v = try case.input("v", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{ .layout = LS.fromContract(qs.ext.llm.dense_gqa_attn_contract, .v, .metal) });
+        const out = try case.output("out", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{ .layout = LS.fromContract(qs.ext.llm.dense_gqa_attn_contract, .out, .metal) });
 
-        for (q.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
-        // Poison unused tail slots [SK..SK_ALLOC) with large values so any stride bug immediately explodes output.
-        for (k_full.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(100.0);
-        for (v_full.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(100.0);
-
-        const k_packed = try std.testing.allocator.alloc(u16, B * HKV * SK * D);
-        defer std.testing.allocator.free(k_packed);
-        const v_packed = try std.testing.allocator.alloc(u16, B * HKV * SK * D);
-        defer std.testing.allocator.free(v_packed);
-        const kf_s = k_full.hostSlice(u16).?;
-        const vf_s = v_full.hostSlice(u16).?;
-        for (0..B) |bi| {
-            for (0..HKV) |hi| {
-                for (0..SK) |ki| {
-                    for (0..D) |di| {
-                        const kv = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
-                        const vv = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
-                        kf_s[(((bi * HKV + hi) * SK_ALLOC + ki) * D + di)] = kv;
-                        vf_s[(((bi * HKV + hi) * SK_ALLOC + ki) * D + di)] = vv;
-                        k_packed[(((bi * HKV + hi) * SK + ki) * D + di)] = kv;
-                        v_packed[(((bi * HKV + hi) * SK + ki) * D + di)] = vv;
-                    }
-                }
-            }
-        }
-
-        // Strided view over [B, HKV, SK, D] keeping SK_ALLOC stride on axis 1 (head) and axis 0 (batch).
-        var k_strided = k_full;
-        k_strided.shape[2] = @intCast(SK);
-        var v_strided = v_full;
-        v_strided.shape[2] = @intCast(SK);
-
+        const q_l = try q.logical(u16);
+        const k_l = try k.logical(u16);
+        const v_l = try v.logical(u16);
         const ref_out = try std.testing.allocator.alloc(u16, B * HQ * SQ * D);
         defer std.testing.allocator.free(ref_out);
         try qs.llm_ref.attention(
-            q.hostSlice(u16).?,
-            k_packed,
-            v_packed,
+            q_l,
+            k_l,
+            v_l,
             ref_out,
             B,
             HQ,
@@ -1976,7 +2090,7 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.denseGqaAttention(ctx.dev, &ctx.pipelines, &enc, q, k_strided, v_strided, out, .{
+        try qs.ext.llm.denseGqaAttention(ctx.dev, &ctx.pipelines, &enc, q.tensor, k.tensor, v.tensor, out.tensor, .{
             .scale = 0.08838835,
             .is_causal = true,
             .causal_offset = 4,
@@ -1986,9 +2100,31 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
         enc.end();
         _ = try cb.commitAndWait();
 
-        for (ref_out, out.hostSlice(u16).?) |e, g| {
-            try std.testing.expect(@abs(qs.bf16ToF32(e) - qs.bf16ToF32(g)) <= 3e-2);
-        }
+        const da_floors = try std.testing.allocator.alloc(f32, B * HQ * SQ * D);
+        defer std.testing.allocator.free(da_floors);
+        for (0..B) |bi| for (0..HQ) |hi| for (0..SQ) |si| for (0..D) |di| {
+            da_floors[((bi * HQ + hi) * SQ + si) * D + di] = test_operands.denseAttentionFloor(
+                q_l,
+                k_l,
+                v_l,
+                HQ,
+                HKV,
+                SQ,
+                SK,
+                D,
+                0.08838835,
+                true,
+                4,
+                0,
+                bi,
+                hi,
+                si,
+                di,
+                false,
+            );
+        };
+        try out.expectBf16Floors(ref_out, da_floors, test_operands.BF16_1ULP_REL);
+        try case.finish();
     }
 }
 
@@ -1996,34 +2132,31 @@ test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bi
     defer qs.types.setMathOrder(null);
     qs.types.setMathOrder(.fast_lossless);
 
+    const step_pack: test_operands.LayoutSpec = .packed_no_contract;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var arena_in = try ctx.createArena(32 * 1024 * 1024);
-    defer arena_in.deinit();
-    var arena_unfused = try ctx.createArena(32 * 1024 * 1024);
-    defer arena_unfused.deinit();
-    var arena_fused = try ctx.createArena(32 * 1024 * 1024);
-    defer arena_fused.deinit();
-    var arena_map = try ctx.createArena(32 * 1024 * 1024);
-    defer arena_map.deinit();
-
-    var rng: u64 = 0x51A7_C0DE_1234_5678;
 
     // 1. Compare Layer 2 `beginFused` (`add -> rmsNorm`), Layer 1 `rmsNormResidual`, and Layer 1 `map`
     //    directly against UNFUSED `Step.begin` (`add` + `rmsNorm`) — 0-ULP bit-for-bit across
     //    H in {2048, 4096, 4095, 8}, both 16-byte aligned and 2-byte unaligned, weighted and unweighted.
     const hidden_sizes = [_]i32{ 2048, 4096, 4095, 8 };
     const m_rows: i32 = 4;
-    for (hidden_sizes) |h_dim| {
+    for (hidden_sizes, 0..) |h_dim, hi| {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_82c0 + @as(u64, hi) * 16 });
+        defer case.deinit();
+        var arena_unfused = try case.stepScratch(16 * 1024 * 1024);
+        defer arena_unfused.deinit();
+        var arena_fused = try case.stepScratch(16 * 1024 * 1024);
+        defer arena_fused.deinit();
+        var arena_map = try case.stepScratch(16 * 1024 * 1024);
+        defer arena_map.deinit();
+
         const elems: usize = @intCast(m_rows * h_dim);
         const h_u: usize = @intCast(h_dim);
-        // Allocate with +8 bf16 padding so we can test both byte_offset aligned (0) and unaligned (+2 bytes).
-        const x_backing = try arena_in.allocTensor(&.{@intCast(elems + 8)}, .bfloat16);
-        const r_backing = try arena_in.allocTensor(&.{@intCast(elems + 8)}, .bfloat16);
-        const w_backing = try arena_in.allocTensor(&.{@intCast(h_u + 8)}, .bfloat16);
-        for (x_backing.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
-        for (r_backing.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
-        for (w_backing.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.5, 1.5));
+        // Allocate with +8 bf16 padding so we can test both byte_offset aligned (+0) and unaligned (+2 bytes).
+        const x_backing = try case.input("x_back", .bfloat16, &.{@intCast(elems + 8)}, .{ .layout = step_pack });
+        const r_backing = try case.input("r_back", .bfloat16, &.{@intCast(elems + 8)}, .{ .layout = step_pack });
+        const w_backing = try case.input("w_back", .bfloat16, &.{@intCast(h_u + 8)}, .{ .layout = step_pack });
 
         const ref_sum = try std.testing.allocator.alloc(u16, elems);
         defer std.testing.allocator.free(ref_sum);
@@ -2031,30 +2164,9 @@ test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bi
         defer std.testing.allocator.free(ref_norm);
 
         for ([_]usize{ 0, 2 }) |byte_off| {
-            var x = try qs.Tensor.initContiguous(
-                x_backing.mtl_buf,
-                x_backing.byte_offset + byte_off,
-                if (x_backing.host_ptr) |hp| hp + byte_off else null,
-                &.{ m_rows, h_dim },
-                .bfloat16,
-            );
-            x.owner = x_backing.owner;
-            var r = try qs.Tensor.initContiguous(
-                r_backing.mtl_buf,
-                r_backing.byte_offset + byte_off,
-                if (r_backing.host_ptr) |hp| hp + byte_off else null,
-                &.{ m_rows, h_dim },
-                .bfloat16,
-            );
-            r.owner = r_backing.owner;
-            var w = try qs.Tensor.initContiguous(
-                w_backing.mtl_buf,
-                w_backing.byte_offset + byte_off,
-                if (w_backing.host_ptr) |hp| hp + byte_off else null,
-                &.{h_dim},
-                .bfloat16,
-            );
-            w.owner = w_backing.owner;
+            const x = offsetContiguousView(x_backing.tensor, byte_off, &.{ m_rows, h_dim });
+            const r = offsetContiguousView(r_backing.tensor, byte_off, &.{ m_rows, h_dim });
+            const w = offsetContiguousView(w_backing.tensor, byte_off, &.{h_dim});
 
             for ([_]?qs.Tensor{ w, null }) |maybe_w| {
                 // Ground truth: UNFUSED `Step.begin` (`add`, then `rmsNorm`).
@@ -2100,43 +2212,41 @@ test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bi
                 }
             }
         }
+        try case.finish();
     }
 
     // 2. Also verify unaligned output buffers (`xo` and `no` offset by +2 bytes) directly on
     //    `qs.ext.llm.rmsNormResidual` vs unfused `ops.elemwiseBf16(.add)` + `ops.rmsNorm` at H=2048 & H=4096.
-    for ([_]i32{ 2048, 4096 }) |h_dim| {
+    for ([_]i32{ 2048, 4096 }, 0..) |h_dim, hi| {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_82f0 + @as(u64, hi) * 16 });
+        defer case.deinit();
         const elems: usize = @intCast(m_rows * h_dim);
-        const x = try arena_in.allocTensor(&.{ m_rows, h_dim }, .bfloat16);
-        const r = try arena_in.allocTensor(&.{ m_rows, h_dim }, .bfloat16);
-        const w = try arena_in.allocTensor(&.{h_dim}, .bfloat16);
-        for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
-        for (r.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
-        for (w.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.5, 1.5));
+        const x = try case.input("x", .bfloat16, &.{ m_rows, h_dim }, .{ .layout = step_pack });
+        const r = try case.input("r", .bfloat16, &.{ m_rows, h_dim }, .{ .layout = step_pack });
+        const w = try case.input("w", .bfloat16, &.{h_dim}, .{ .layout = step_pack });
 
-        const s_un_b = try arena_unfused.allocTensor(&.{@intCast(elems + 8)}, .bfloat16);
-        const n_un_b = try arena_unfused.allocTensor(&.{@intCast(elems + 8)}, .bfloat16);
-        const s_fu_b = try arena_fused.allocTensor(&.{@intCast(elems + 8)}, .bfloat16);
-        const n_fu_b = try arena_fused.allocTensor(&.{@intCast(elems + 8)}, .bfloat16);
-        var s_un = try qs.Tensor.initContiguous(s_un_b.mtl_buf, s_un_b.byte_offset + 2, s_un_b.host_ptr.? + 2, &.{ m_rows, h_dim }, .bfloat16);
-        s_un.owner = s_un_b.owner;
-        var n_un = try qs.Tensor.initContiguous(n_un_b.mtl_buf, n_un_b.byte_offset + 2, n_un_b.host_ptr.? + 2, &.{ m_rows, h_dim }, .bfloat16);
-        n_un.owner = n_un_b.owner;
-        var s_fu = try qs.Tensor.initContiguous(s_fu_b.mtl_buf, s_fu_b.byte_offset + 2, s_fu_b.host_ptr.? + 2, &.{ m_rows, h_dim }, .bfloat16);
-        s_fu.owner = s_fu_b.owner;
-        var n_fu = try qs.Tensor.initContiguous(n_fu_b.mtl_buf, n_fu_b.byte_offset + 2, n_fu_b.host_ptr.? + 2, &.{ m_rows, h_dim }, .bfloat16);
-        n_fu.owner = n_fu_b.owner;
+        const s_un_b = try case.scratch("s_un_b", .bfloat16, &.{@intCast(elems + 8)}, .{ .layout = step_pack });
+        const n_un_b = try case.scratch("n_un_b", .bfloat16, &.{@intCast(elems + 8)}, .{ .layout = step_pack });
+        const s_fu_b = try case.scratch("s_fu_b", .bfloat16, &.{@intCast(elems + 8)}, .{ .layout = step_pack });
+        const n_fu_b = try case.scratch("n_fu_b", .bfloat16, &.{@intCast(elems + 8)}, .{ .layout = step_pack });
+
+        const s_un = offsetContiguousView(s_un_b.tensor, 2, &.{ m_rows, h_dim });
+        const n_un = offsetContiguousView(n_un_b.tensor, 2, &.{ m_rows, h_dim });
+        const s_fu = offsetContiguousView(s_fu_b.tensor, 2, &.{ m_rows, h_dim });
+        const n_fu = offsetContiguousView(n_fu_b.tensor, 2, &.{ m_rows, h_dim });
 
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
         var enc = try cb.beginCompute();
-        try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x, r, s_un, .add);
-        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, s_un, w, n_un, 1e-6);
-        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x, r, w, s_fu, n_fu, 1e-6);
+        try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x.tensor, r.tensor, s_un, .add);
+        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, s_un, w.tensor, n_un, 1e-6);
+        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x.tensor, r.tensor, w.tensor, s_fu, n_fu, 1e-6);
         enc.end();
         _ = try cb.commitAndWait();
 
         try std.testing.expectEqualSlices(u16, s_un.hostSlice(u16).?, s_fu.hostSlice(u16).?);
         try std.testing.expectEqualSlices(u16, n_un.hostSlice(u16).?, n_fu.hostSlice(u16).?);
+        try case.finish();
     }
 
     // 3. Discriminating reduction-tree parity fixtures at H=2048 and H=4096:
@@ -2154,19 +2264,32 @@ test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bi
         .{ .h = 4096, .n_big = 8, .big_bits = 0x42c6, .small_bits = 0x3cac },
     };
     var total_disc_diff: usize = 0;
-    for (disc_cases) |dc| {
+    for (disc_cases, 0..) |dc, di| {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_8310 + @as(u64, di) * 16 });
+        defer case.deinit();
+        var arena_unfused = try case.stepScratch(4 * 1024 * 1024);
+        defer arena_unfused.deinit();
+        var arena_fused = try case.stepScratch(4 * 1024 * 1024);
+        defer arena_fused.deinit();
+        var arena_map = try case.stepScratch(4 * 1024 * 1024);
+        defer arena_map.deinit();
+
         const h_u: usize = @intCast(dc.h);
-        const x = try arena_in.allocTensor(&.{ 1, dc.h }, .bfloat16);
-        const r = try arena_in.allocTensor(&.{ 1, dc.h }, .bfloat16);
-        const w = try arena_in.allocTensor(&.{dc.h}, .bfloat16);
-        const xs = x.hostSlice(u16).?;
-        const rs = r.hostSlice(u16).?;
-        const ws = w.hostSlice(u16).?;
+        const xs = try std.testing.allocator.alloc(u16, h_u);
+        defer std.testing.allocator.free(xs);
+        const rs = try std.testing.allocator.alloc(u16, h_u);
+        defer std.testing.allocator.free(rs);
+        const ws = try std.testing.allocator.alloc(u16, h_u);
+        defer std.testing.allocator.free(ws);
         for (0..h_u) |h| {
             xs[h] = if (h < dc.n_big) dc.big_bits else dc.small_bits;
             rs[h] = 0;
             ws[h] = 0x3f80 + @as(u16, @intCast(h & 0x7f));
         }
+        const dd = try case.dimsAllow(.{ .M = 1, .H = dc.h }, .{ .one = &.{.M} });
+        const x = try case.input("x", .bfloat16, &.{ dd.M, dd.H }, .{ .layout = step_pack, .set = .{ .literal_u16 = xs } });
+        const r = try case.input("r", .bfloat16, &.{ dd.M, dd.H }, .{ .layout = step_pack, .set = .{ .literal_u16 = rs } });
+        const w = try case.input("w", .bfloat16, &.{dd.H}, .{ .layout = step_pack, .set = .{ .literal_u16 = ws } });
 
         const ref_sum = try std.testing.allocator.alloc(u16, h_u);
         defer std.testing.allocator.free(ref_sum);
@@ -2176,8 +2299,8 @@ test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bi
         {
             var sa = try qs.llm.Step.begin(&ctx, &arena_unfused);
             defer sa.deinit();
-            const s = try sa.add(x, r);
-            const n = try sa.rmsNorm(s, w, 1e-6);
+            const s = try sa.add(x.tensor, r.tensor);
+            const n = try sa.rmsNorm(s, w.tensor, 1e-6);
             try sa.submit();
             _ = try sa.wait();
             @memcpy(ref_sum, s.hostSlice(u16).?);
@@ -2186,8 +2309,8 @@ test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bi
         {
             var sb = try qs.llm.Step.beginFused(&ctx, &arena_fused);
             defer sb.deinit();
-            const s = try sb.add(x, r);
-            const n = try sb.rmsNorm(s, w, 1e-6);
+            const s = try sb.add(x.tensor, r.tensor);
+            const n = try sb.rmsNorm(s, w.tensor, 1e-6);
             try sb.submit();
             _ = try sb.wait();
             try std.testing.expectEqual(@as(u32, 1), sb.fusionStats().fusions_applied);
@@ -2204,7 +2327,7 @@ test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bi
         {
             var sm = try qs.llm.Step.begin(&ctx, &arena_map);
             defer sm.deinit();
-            const n = try sm.map(x, &.{ .{ .add = r }, .{ .rms_norm = .{ .weight = w, .eps = 1e-6 } } });
+            const n = try sm.map(x.tensor, &.{ .{ .add = r.tensor }, .{ .rms_norm = .{ .weight = w.tensor, .eps = 1e-6 } } });
             try sm.submit();
             _ = try sm.wait();
             try std.testing.expectEqual(@as(u32, 1), sm.fusionStats().fusions_applied);
@@ -2214,6 +2337,210 @@ test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bi
             }
             total_disc_diff += m_diff;
         }
+        try case.finish();
     }
     try std.testing.expectEqual(@as(usize, 0), total_disc_diff);
+}
+
+test "gpu: #1123 qs_llm_rope_paged_kv_bf16 exact 0-ULP parity vs f64 llm_ref" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    const LS = test_operands.LayoutSpec;
+
+    const pos_vals = [_]i32{ 0, 5, 13, 37, 128, 511, 1308, 4095, 8192, 16384, 32767, 65535 };
+    const slot_vals = [_]i32{ 0, 2, -1, 4, 6, 8, 9, 10, 19, 12, 14, 15 };
+
+    for ([_]bool{ false, true }, 0..) |traditional, ti| {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1123_5566 + @as(u64, ti) * 16 });
+        defer case.deinit();
+        const d = try case.dims(.{ .M = 12, .HQ = 4, .HKV = 2, .D = 72, .TS = 16 });
+        const M: usize = @intCast(d.M);
+        const HQ: usize = @intCast(d.HQ);
+        const HKV: usize = @intCast(d.HKV);
+        const D: usize = @intCast(d.D);
+        const rope_dims: u32 = 64;
+        const total_slots: usize = @intCast(d.TS);
+        const row_stride = (HQ + 2 * HKV) * D;
+
+        const qkv = try case.input("qkv", .bfloat16, &.{ d.M, @intCast(row_stride) }, .{
+            .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .qkv, .metal),
+        });
+        const positions = try case.indices("positions", &.{d.M}, .{
+            .lo = 0,
+            .hi = 65536,
+            .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .positions, .metal),
+            .map = .{ .literal = &pos_vals },
+        });
+        const slots = try case.indices("slots", &.{d.M}, .{
+            .lo = -1,
+            .hi = 20,
+            .negative = true,
+            .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .slot_mapping, .metal),
+            .map = .{ .literal = &slot_vals },
+        });
+
+        const init_kv = try std.testing.allocator.alloc(u16, total_slots * HKV * D);
+        defer std.testing.allocator.free(init_kv);
+        @memset(init_kv, qs.f32ToBf16(7.0));
+
+        const q_out = try case.output("q_out", .bfloat16, &.{ d.M, d.HQ, d.D }, .{
+            .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .q_out, .metal),
+        });
+        const k_cache = try case.inout("k_cache", .bfloat16, &.{ d.TS, d.HKV, d.D }, .{
+            .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .k_cache, .metal),
+            .set = .{ .literal_u16 = init_kv },
+        });
+        const v_cache = try case.inout("v_cache", .bfloat16, &.{ d.TS, d.HKV, d.D }, .{
+            .layout = LS.fromContract(qs.ext.llm.rope_paged_kv_contract, .v_cache, .metal),
+            .set = .{ .literal_u16 = init_kv },
+        });
+
+        const ref_q = try std.testing.allocator.alloc(u16, M * HQ * D);
+        defer std.testing.allocator.free(ref_q);
+        const ref_k = try std.testing.allocator.dupe(u16, init_kv);
+        defer std.testing.allocator.free(ref_k);
+        const ref_v = try std.testing.allocator.dupe(u16, init_kv);
+        defer std.testing.allocator.free(ref_v);
+
+        const cfg: qs.ext.llm.RopeConfig = .{
+            .hq = HQ,
+            .hkv = HKV,
+            .head_dim = D,
+            .rope_dims = rope_dims,
+            .rope_theta = 10000.0,
+            .traditional = traditional,
+            .pos_scale = 1.0,
+            .eps = 1e-6,
+        };
+        try qs.llm_ref.ropePagedKvAppend(
+            try qkv.logical(u16),
+            null,
+            null,
+            &pos_vals,
+            &slot_vals,
+            ref_q,
+            ref_k,
+            ref_v,
+            M,
+            total_slots,
+            .{
+                .hq = cfg.hq,
+                .hkv = cfg.hkv,
+                .head_dim = cfg.head_dim,
+                .rope_dims = cfg.rope_dims,
+                .rope_theta = cfg.rope_theta,
+                .traditional = cfg.traditional,
+                .pos_scale = cfg.pos_scale,
+                .eps = cfg.eps,
+            },
+        );
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ext.llm.ropePagedKvAppend(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            qkv.tensor,
+            null,
+            null,
+            positions.tensor,
+            slots.tensor,
+            q_out.tensor,
+            k_cache.tensor,
+            v_cache.tensor,
+            cfg,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try q_out.expectEqual(u16, ref_q);
+        try k_cache.expectEqual(u16, ref_k);
+        try v_cache.expectEqual(u16, ref_v);
+        try case.finish();
+    }
+}
+
+test "gpu: #1123 qs_rope_math.h bf16 sin/cos exact 0-ULP across all 65,536 patterns (precise & fast)" {
+    const kg_common = @import("quickgroup_common");
+    const msl_src = comptime kg_common.assembleStaticMsl(kg_common.QS_KERNEL_HEADER,
+        \\#include "qs_kernel.h"
+        \\#include "qs_rope_math.h"
+        \\extern "C" kernel void qs_test_rope_bf16_sincos(
+        \\    const device bfloat* x [[buffer(0)]],
+        \\    device bfloat* y_sin [[buffer(1)]],
+        \\    device bfloat* y_cos [[buffer(2)]],
+        \\    uint i [[thread_position_in_grid]])
+        \\{
+        \\    if (i < 65536u) {
+        \\        const bfloat v = x[i];
+        \\        y_sin[i] = qs_rope_bf16_sin(v);
+        \\        y_cos[i] = qs_rope_bf16_cos(v);
+        \\    }
+        \\}
+        \\
+    );
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const N: usize = 65536;
+    const all_bits = try std.testing.allocator.alloc(u16, N);
+    defer std.testing.allocator.free(all_bits);
+    const want_sin = try std.testing.allocator.alloc(u16, N);
+    defer std.testing.allocator.free(want_sin);
+    const want_cos = try std.testing.allocator.alloc(u16, N);
+    defer std.testing.allocator.free(want_cos);
+
+    for (0..N) |i| {
+        const bits: u16 = @intCast(i);
+        all_bits[i] = bits;
+        const xf: f64 = qs.bf16ToF32(bits);
+        if (std.math.isNan(xf) or std.math.isInf(xf)) {
+            want_sin[i] = 0x7fc0;
+            want_cos[i] = 0x7fc0;
+        } else {
+            want_sin[i] = qs.llm_ref.f64ToBf16(@sin(xf));
+            want_cos[i] = qs.llm_ref.f64ToBf16(@cos(xf));
+        }
+    }
+
+    inline for ([_]qs.MathMode{ .precise, .fast }, 0..) |mode, mi| {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1123_6600 + @as(u64, mi) * 16 });
+        defer case.deinit();
+        const d = try case.dims(.{ .N = @as(i32, N) });
+        const x = try case.input("x", .bfloat16, &.{d.N}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = all_bits },
+        });
+        const out_sin = try case.output("out_sin", .bfloat16, &.{d.N}, .{ .layout = .packed_no_contract });
+        const out_cos = try case.output("out_cos", .bfloat16, &.{d.N}, .{ .layout = .packed_no_contract });
+
+        const pso = try ctx.pipelines.getOrCompile(ctx.dev, msl_src, "qs_test_rope_bf16_sincos", mode);
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso);
+        try enc.setTensor(x.tensor, 0);
+        try enc.setTensor(out_sin.tensor, 1);
+        try enc.setTensor(out_cos.tensor, 2);
+        try enc.dispatchThreads(.{ @intCast(N), 1, 1 }, .{ 256, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const got_sin = try out_sin.logical(u16);
+        const got_cos = try out_cos.logical(u16);
+        for (0..N) |i| {
+            const bits: u16 = @intCast(i);
+            const xf: f64 = qs.bf16ToF32(bits);
+            if (std.math.isNan(xf) or std.math.isInf(xf)) {
+                try std.testing.expect((got_sin[i] & 0x7fff) > 0x7f80);
+                try std.testing.expect((got_cos[i] & 0x7fff) > 0x7f80);
+                want_sin[i] = got_sin[i];
+                want_cos[i] = got_cos[i];
+            }
+        }
+        try out_sin.expectEqual(u16, want_sin);
+        try out_cos.expectEqual(u16, want_cos);
+        try case.finish();
+    }
 }

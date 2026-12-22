@@ -168,9 +168,10 @@ test "gpu: objc_pool HOT zero-autorelease measurement (primed bare thread, contr
                 C.call(.qs_cmdbuf_begin_compute, .{cb}) orelse return error.EncoderCreateFailed;
 
             // Interleaved full-encoder-lifetime window: 64 dispatches x up to 4 KiB set_bytes
-            // forces Metal to grow its encoder storage buffer while exercising all 6 HOT calls
-            // (plus pooled set_bytes and barrier_buffers), including both divisible and
-            // non-uniform dispatch_threads branches.
+            // forces Metal to grow its encoder storage buffer while exercising every HOT call
+            // listed in `hot_names` (`packages/quickdevice/src/objc_pool.zig`), plus pooled
+            // set_bytes and barrier_buffers, including both divisible and non-uniform
+            // dispatch_threads branches.
             const InterleavedCtx = struct {
                 h: *const Harness,
                 enc: *anyopaque,

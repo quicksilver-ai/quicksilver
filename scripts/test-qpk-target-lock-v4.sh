@@ -936,8 +936,13 @@ sections:
           - from: "root:r3-publish-multi"
             want: "rev:${PIN_SHA}"
 YAML
+  # Mirror installed store digest in `.quickpack/.qpk-lock` (both sections match on-disk
+  # `common_lib` while `quickpack.lock` pins `OTHER_TREE_SHA` under cuda) and commit
+  # generated `THIRD_PARTY_NOTICES.md` for metal so publish's notices parity check passes.
+  sed "s|${OTHER_TREE_SHA}|${COMMON_TREE_SHA}|g" quickpack.lock > .quickpack/.qpk-lock
+  "$qpk" notices --device "$work/profiles/apple9.yaml" --write=THIRD_PARTY_NOTICES.md >/dev/null 2>&1
   git init -q .
-  git -c user.name=fixture -c user.email=fixture@example.invalid add quickpack.yaml quickpack.lock LICENSE .quickpack/libs/common_lib/LICENSE .quickpack/kernels/metal_kernel/LICENSE
+  git -c user.name=fixture -c user.email=fixture@example.invalid add quickpack.yaml quickpack.lock LICENSE THIRD_PARTY_NOTICES.md .quickpack/.qpk-lock .quickpack/libs/common_lib/LICENSE .quickpack/kernels/metal_kernel/LICENSE
   git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm init
 
   "$qpk" publish --check --device "$work/profiles/apple9.yaml" >"$work/cmd.log" 2>&1

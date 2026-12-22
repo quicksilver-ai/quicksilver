@@ -1,6 +1,6 @@
 # Quicksilver engineering tracks
 
-**Status:** roadmap page for quicksilver-ai/quicksilver main, checked against b1cdfb51 on 2026-12-21.
+**Status:** roadmap page for quicksilver-ai/quicksilver main, checked against b1cdfb51 on 2026-12-21 (the AMD harness sentence against 740b80d5). "We" is the Quicksilver maintainers. We checked the Shared boundary's first two sentences against c0412d31 on 2026-12-22, and its ABI term against b272be84.
 
 Each track ships on its own schedule. Each track page describes proposed behavior. The [architecture guide](ARCHITECTURE.md) describes the implementation on main. Quickpack is the package manager, and `qpk` is its command-line tool. It resolves and installs artifacts for a target. Quickdevice probes a host and writes its device profile. mlx-serve is the MLX serving host that loads the Qwen4 plugin ([Qwen4 port](QWEN4-PORT.md)).
 
@@ -19,7 +19,7 @@ This section owns the project scope. The maintainers set it on 2026-12-21:
 
 - Active: Apple Silicon Metal.
 - Deferred: CUDA. The CUDA pages, plans and issues stay open as a record, and no new CUDA work starts.
-- Deferred: AMD. Future AMD support will be based on [ROCm/plasm](https://github.com/ROCm/plasm), an external AMD kernel repository. Porting its kernels into the kernel groups (`packages/groups/`) is tracked in [issue #207](https://github.com/quicksilver-ai/quicksilver/issues/207). The first ported kernels are in the `rdna_sampling` group ([kernel groups](KERNEL-GROUPS.md)). CI assembles and validates them, and no runtime backend runs them. The AMD runtime backends (`src/backend/hip.zig`, `src/backend/rdna4_hsa.zig`) are still stubs. The AMD pages and issues stay open.
+- Deferred: AMD. Future AMD support will be based on [ROCm/plasm](https://github.com/ROCm/plasm), an external AMD kernel repository. Porting its kernels into the kernel groups (`packages/groups/`) is tracked in [issue #207](https://github.com/quicksilver-ai/quicksilver/issues/207). The first ported kernels are in the `rdna_sampling` group ([kernel groups](KERNEL-GROUPS.md)). CI assembles and validates them, and no runtime backend runs them. A harness that runs only by hand dispatches ported kernels through ROCr HSA on `gfx1151` ([checks](KERNEL-GROUPS.md#checks)). The AMD runtime backends (`src/backend/hip.zig`, `src/backend/rdna4_hsa.zig`) are still stubs. The AMD pages and issues stay open.
 - Closed: the Lean proof work, which was a separate track of formal proofs. Its issues are closed.
 - Not in scope: Vulkan. The maintainers decided on 2026-12-21 not to plan Vulkan work, and its epic ([issue #117](https://github.com/quicksilver-ai/quicksilver/issues/117)) is closed as not planned.
 
@@ -27,7 +27,7 @@ The track pages in [engine workflows](ENGINE-WORKFLOWS.md#delivery-tracks) keep 
 
 ## Shared boundary
 
-Every backend implements one table of functions, `backend.VTable` (`src/backend/backend.zig`). A backend plugin is built for one backend ABI version, the version of that C interface (`QS_BACKEND_ABI_VERSION` in `src/backend/registry.zig`). An endpoint is a backend name that a device profile lists, such as `metal`, `cuda`, `hip` or `rdna4`. A recipe tunes the runtime for one device ([engine workflows](ENGINE-WORKFLOWS.md)). The base configuration is a run with no recipe, so the runtime uses its default settings.
+Every backend implements one table of functions (`VTable`), and a backend plugin is built for one version of the backend ABI (application binary interface). The [architecture guide](ARCHITECTURE.md#layer-1-multi-backend-hardware-abstraction-layer-srcbackend) owns the table, and its [backend plugins](ARCHITECTURE.md#backend-plugins) section owns the ABI version. An endpoint is a backend name that a device profile lists, such as `metal`, `cuda`, `hip` or `rdna4`. A recipe tunes the runtime for one device ([engine workflows](ENGINE-WORKFLOWS.md)). The base configuration is a run with no recipe, so the runtime uses its default settings.
 
 Quickdevice reports observed capabilities and unknowns. Quickpack resolves a target and installs immutable artifacts. The runtime checks the actual device and backend ABI before it loads or schedules work, and the runtime owns kernel selection. Memory admission belongs to the quickbatch scheduler (`packages/quickbatch/src/scheduler.zig`), and `SlabPool` applies memory backpressure (`src/pool.zig`). A recipe cannot grant a missing hardware capability. Running a model must not trigger a package download or build.
 
