@@ -240,6 +240,7 @@ const MathModeMask = struct {
             .fast => .{ .fast = true },
             .precise => .{ .precise = true },
             .mlx_safe => .{ .mlx_safe = true },
+            .mlx_stock => unreachable,
         };
     }
 

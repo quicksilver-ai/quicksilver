@@ -2,8 +2,6 @@
 # quicksilver's output (dtype and shape included); a row whose bytes differ by host cannot be listed
 # and stays a real failure. The PR that turns a row green deletes its line.
 id	issue	quicksilver_sha256
-mxfp8.qmm.tile128x64_bk64	#1000	f27d593ab0b65088fbe462f630bd0f2dc739670ea2befaedb34aa6aadeadcea2
-mxfp8.qmm.tile64x128	#1000	2cfa6d0d78868fe5d1c26f0cbdfc4a8fb49f4b6e18727d22fd62678e11c5d9a8
 sum_axes.case2.float32.33x7x300	#992	1786b7c720c2c8a8c3f4c4d88cbee3fa7feeec182560a39109f915607c5afb78
 sum_axes.case3.float32.33x7x300	#992	e16bf34594d6a05f14d98bc43b619b8c8196a713508e0676cbfc03beabf4312a
 sum_axes.case7.float32.33x7x300	#992	df28be37667df6dd16abf83ce5ca65251edc995bb044077b10167f37ebc56b05

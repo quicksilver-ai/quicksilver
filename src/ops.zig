@@ -260,49 +260,64 @@ fn unitPrimaryMathMode(id: metal_units.UnitId) types.MathMode {
     return metal_units.primaryMode(id);
 }
 
-fn getGroupOpsCopyPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
+pub fn groupOpsCopyBundle(order: types.MathOrder, fn_name_z: [:0]const u8) KernelBundle {
+    return .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_ops.COPY_MSL,
-        .math_mode = unitPrimaryMathMode(.kg_ops_copy),
+        .math_mode = types.mlxOrderMode(order, unitPrimaryMathMode(.kg_ops_copy)),
     };
-    return cache.getOrCompileBundle(dev, bundle);
+}
+
+fn getGroupOpsCopyPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    return cache.getOrCompileBundle(dev, groupOpsCopyBundle(dev.mathOrder(), fn_name_z));
+}
+
+pub fn groupOpsLayoutBundle(order: types.MathOrder, fn_name_z: [:0]const u8) KernelBundle {
+    return .{
+        .fn_name_z = fn_name_z,
+        .msl_source = kg_ops.LAYOUT_MSL,
+        .math_mode = types.mlxOrderMode(order, unitPrimaryMathMode(.kg_ops_layout)),
+    };
 }
 
 fn getGroupOpsLayoutPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
+    return cache.getOrCompileBundle(dev, groupOpsLayoutBundle(dev.mathOrder(), fn_name_z));
+}
+
+pub fn groupOpsNormReduceBundle(order: types.MathOrder, fn_name_z: [:0]const u8) KernelBundle {
+    return .{
         .fn_name_z = fn_name_z,
-        .msl_source = kg_ops.LAYOUT_MSL,
-        .math_mode = unitPrimaryMathMode(.kg_ops_layout),
+        .msl_source = kg_ops.NORM_REDUCE_MSL,
+        .math_mode = types.mlxOrderMode(order, unitPrimaryMathMode(.kg_ops_norm_reduce)),
     };
-    return cache.getOrCompileBundle(dev, bundle);
 }
 
 fn getGroupOpsNormReducePso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
+    return cache.getOrCompileBundle(dev, groupOpsNormReduceBundle(dev.mathOrder(), fn_name_z));
+}
+
+pub fn groupOpsMatmulMlxBundle(order: types.MathOrder, fn_name_z: [:0]const u8) KernelBundle {
+    return .{
         .fn_name_z = fn_name_z,
-        .msl_source = kg_ops.NORM_REDUCE_MSL,
-        .math_mode = unitPrimaryMathMode(.kg_ops_norm_reduce),
+        .msl_source = kg_ops.MATMUL_MLX_MSL,
+        .math_mode = types.mlxOrderMode(order, unitPrimaryMathMode(.kg_ops_matmul_mlx)),
     };
-    return cache.getOrCompileBundle(dev, bundle);
 }
 
 fn getGroupOpsMatmulMlxPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
+    return cache.getOrCompileBundle(dev, groupOpsMatmulMlxBundle(dev.mathOrder(), fn_name_z));
+}
+
+pub fn groupOpsMatmulFastBundle(order: types.MathOrder, fn_name_z: [:0]const u8) KernelBundle {
+    return .{
         .fn_name_z = fn_name_z,
-        .msl_source = kg_ops.MATMUL_MLX_MSL,
-        .math_mode = unitPrimaryMathMode(.kg_ops_matmul_mlx),
+        .msl_source = kg_ops.MATMUL_MSL,
+        .math_mode = types.mlxOrderMode(order, .fast),
     };
-    return cache.getOrCompileBundle(dev, bundle);
 }
 
 fn getGroupOpsMatmulFastPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
-        .fn_name_z = fn_name_z,
-        .msl_source = kg_ops.MATMUL_MSL,
-        .math_mode = if (dev.isMlxMathOrder()) unitPrimaryMathMode(.kg_ops_matmul) else .fast,
-    };
-    return cache.getOrCompileBundle(dev, bundle);
+    return cache.getOrCompileBundle(dev, groupOpsMatmulFastBundle(dev.mathOrder(), fn_name_z));
 }
 
 pub fn getGroupOpsMatmulFastPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
@@ -310,22 +325,28 @@ pub fn getGroupOpsMatmulFastPsoForTest(dev: Device, cache: *PipelineCache, fn_na
     return getGroupOpsMatmulFastPso(dev, cache, fn_name_z);
 }
 
-fn getGroupOpsSdpaPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
+pub fn groupOpsSdpaBundle(order: types.MathOrder, fn_name_z: [:0]const u8) KernelBundle {
+    return .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_ops.SDPA_MSL,
-        .math_mode = unitPrimaryMathMode(.kg_ops_sdpa),
+        .math_mode = types.mlxOrderMode(order, unitPrimaryMathMode(.kg_ops_sdpa)),
     };
-    return cache.getOrCompileBundle(dev, bundle);
+}
+
+fn getGroupOpsSdpaPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    return cache.getOrCompileBundle(dev, groupOpsSdpaBundle(dev.mathOrder(), fn_name_z));
+}
+
+pub fn naxOpBundle(order: types.MathOrder, fn_name_z: [:0]const u8) KernelBundle {
+    return .{
+        .fn_name_z = fn_name_z,
+        .msl_source = NAX_OPS_MSL,
+        .math_mode = types.mlxOrderMode(order, .fast),
+    };
 }
 
 fn getNaxOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
-        .fn_name_z = fn_name_z,
-        .msl_source = NAX_OPS_MSL,
-        .math_mode = if (dev.isMlxMathOrder()) unitPrimaryMathMode(.qs_nax_ops) else .fast,
-    };
-    return cache.getOrCompileBundle(dev, bundle);
+    return cache.getOrCompileBundle(dev, naxOpBundle(dev.mathOrder(), fn_name_z));
 }
 
 pub fn getNaxOpPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {

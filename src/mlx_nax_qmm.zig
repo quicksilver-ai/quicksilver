@@ -9,8 +9,8 @@
 //!   - `qmv_wide_vec`: vectorized `uint32_t` / `uint16_t` + `uint4` exact MLX `affine_qmv_wide`
 //!   - `qmv_fast`: exact MLX `affine_qmv_fast` for `Q2-G64 M=1`
 //!
-//! Pipelines compile with `.math_mode = .precise` (`MTLMathModeSafe`) under `MathOrder.mlx`
-//! and `.math_mode = .fast` (`MTLMathModeFast`) under default `MathOrder.fast_lossless`.
+//! Pipelines compile with `.math_mode = .mlx_stock` (`MTLMathModeSafe` + precise fp32 functions)
+//! under `MathOrder.mlx` and `.math_mode = .fast` (`MTLMathModeFast`) under default `MathOrder.fast_lossless`.
 
 const std = @import("std");
 const op_contract = @import("op_contract");
@@ -486,13 +486,16 @@ pub fn scratchBytesNeeded(
     );
 }
 
-fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
+pub fn bundle(order: types.MathOrder, fn_name_z: [:0]const u8) KernelBundle {
+    return .{
         .fn_name_z = fn_name_z,
         .msl_source = SOURCE,
-        .math_mode = if (dev.isMlxMathOrder()) .precise else .fast,
+        .math_mode = types.mlxOrderMode(order, .fast),
     };
-    return cache.getOrCompileBundle(dev, bundle);
+}
+
+fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    return cache.getOrCompileBundle(dev, bundle(dev.mathOrder(), fn_name_z));
 }
 
 pub fn getPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
@@ -500,13 +503,16 @@ pub fn getPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8
     return getPso(dev, cache, fn_name_z);
 }
 
-fn getNaxOpsPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
+pub fn naxOpsBundle(order: types.MathOrder, fn_name_z: [:0]const u8) KernelBundle {
+    return .{
         .fn_name_z = fn_name_z,
         .msl_source = NAX_OPS_SOURCE,
-        .math_mode = if (dev.isMlxMathOrder()) metal_units.primaryMode(.qs_nax_ops) else .fast,
+        .math_mode = types.mlxOrderMode(order, .fast),
     };
-    return cache.getOrCompileBundle(dev, bundle);
+}
+
+fn getNaxOpsPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    return cache.getOrCompileBundle(dev, naxOpsBundle(dev.mathOrder(), fn_name_z));
 }
 
 pub fn getNaxOpsPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {

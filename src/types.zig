@@ -62,6 +62,8 @@ pub const Error = error{
 /// Single-owner re-exports from `src/backend/math_mode.zig` (#520 MM-1).
 pub const MathMode = math_mode.MathMode;
 pub const MathOrder = math_mode.MathOrder;
+pub const mlxOrderMode = math_mode.mlxOrderMode;
+pub const customKernelMode = math_mode.customKernelMode;
 
 var g_math_order_override: std.atomic.Value(i8) = .init(-1);
 

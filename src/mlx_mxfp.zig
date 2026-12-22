@@ -5,8 +5,8 @@
 //! Zero dependency on MLX or vendored MLX `steel/` headers. All kernels live in
 //! `packages/groups/nax/kernels/qs_mxfp.metal` (single-owner `quickgroup-nax` unit,
 //! AOT-precompiled via `precompiled_metallibs` when Metal 4 is available, with transparent
-//! runtime compilation fallback) and compile with `.math_mode = .precise` (`MTLMathModeSafe`)
-//! when `QUICKSILVER_MATH_ORDER=mlx` or `.fast` otherwise.
+//! runtime compilation fallback) and compile with `.math_mode = .mlx_stock` (`MTLMathModeSafe`
+//! + precise fp32 functions) when `QUICKSILVER_MATH_ORDER=mlx` or `.fast` otherwise.
 
 const std = @import("std");
 const types = @import("types.zig");
@@ -157,13 +157,16 @@ inline fn ceilDiv(a: u32, b: u32) u32 {
     return if (a == 0) 0 else (a - 1) / b + 1;
 }
 
-fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
+pub fn bundle(order: types.MathOrder, fn_name_z: [:0]const u8) KernelBundle {
+    return .{
         .fn_name_z = fn_name_z,
         .msl_source = SOURCE,
-        .math_mode = if (dev.isMlxMathOrder()) .mlx_safe else .fast,
+        .math_mode = types.mlxOrderMode(order, .fast),
     };
-    return cache.getOrCompileBundle(dev, bundle);
+}
+
+fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    return cache.getOrCompileBundle(dev, bundle(dev.mathOrder(), fn_name_z));
 }
 
 fn resolveSwizzleLog(tiles_m: u32, tiles_n: u32) u32 {

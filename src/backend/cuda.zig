@@ -225,10 +225,10 @@ fn loadPtxModule(d: *Device, ptx: [*:0]const u8, name: [:0]const u8) Error!hal.C
 }
 
 fn compile(p: H, lang: hal.KernelLanguage, source: []const u8, name: [:0]const u8, mode: types.MathMode) Error!hal.CompiledKernel {
-    if (mode == .mlx_safe) return error.UnsupportedOperation;
+    if (mode.isMetalOnly()) return error.UnsupportedOperation;
     const d = as(Device, p);
     if (lang == .ptx) {
-        if (mode == .precise) return error.PipelineCompileFailed;
+        if (mode.forbidsPrebuilt()) return error.PipelineCompileFailed;
         if (source.len == 0 or std.mem.indexOfScalar(u8, source, 0) != null) return error.PipelineCompileFailed;
         const ptx_z = try alloc.dupeSentinel(u8, source, 0);
         defer alloc.free(ptx_z);

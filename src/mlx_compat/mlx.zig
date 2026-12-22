@@ -4464,14 +4464,23 @@ inline fn ceilDiv(a: u32, b: u32) u32 {
     return (a + b - 1) / b;
 }
 
-fn getElemPso(dev: ext.Device, cache: *ext.PipelineCache, fn_name_z: [:0]const u8) ext.Error!ext.Pipeline {
+/// Single-owner elem kernel bundle pure in `MathOrder` (asserted by CPU test `mlx_* binding sites`).
+pub fn elemBundle(order: root.types.MathOrder, fn_name_z: [:0]const u8) error{FunctionNotFound}!ext.KernelBundle {
     const u = root.metal_units.elemUnitFor(fn_name_z) orelse return error.FunctionNotFound;
-    const bundle: ext.KernelBundle = .{
+    return .{
         .fn_name_z = fn_name_z,
         .msl_source = u.source,
-        .math_mode = u.modes[0],
+        .math_mode = root.types.mlxOrderMode(order, u.modes[0]),
     };
-    return cache.getOrCompileBundle(dev, bundle);
+}
+
+fn getElemPso(dev: ext.Device, cache: *ext.PipelineCache, fn_name_z: [:0]const u8) ext.Error!ext.Pipeline {
+    return cache.getOrCompileBundle(dev, try elemBundle(dev.mathOrder(), fn_name_z));
+}
+
+/// Single-owner custom Metal kernel math policy pure in `MathOrder` (delegates to `math_mode.customKernelMode`).
+pub fn customKernelMathMode(order: root.types.MathOrder) root.types.MathMode {
+    return root.types.customKernelMode(order);
 }
 
 // ── Device, DeviceInfo, Stream, Memory & Cache API ───────────────────────────
@@ -14088,7 +14097,7 @@ pub fn mlx_fast_metal_kernel_apply(
         .source = kb.source,
         .header = kb.header,
         .atomic_outputs = kb.atomic_outputs,
-        .math_mode = .mlx_safe,
+        .math_mode = customKernelMathMode(rt_ck.ctx.dev.mathOrder()),
         .write_inputs = write_inputs,
     };
 

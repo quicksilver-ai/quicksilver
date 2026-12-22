@@ -2414,12 +2414,17 @@ pub fn checkTree(
             continue;
         }
         const primary_ok = mu.modes.len >= 1 and std.mem.eql(u8, mu.modes[0], expected_mode.name());
-        const extra_ok = mu.modes.len == 1 or (mu.modes.len == 2 and std.mem.eql(u8, mu.modes[1], "fast"));
+        // After the declared mode: an optional 'fast', then an optional 'mlx_stock' (the mlx_*
+        // binding's Stock MLX mode, #562 D1 / #919; metal_units ties it to mlx_reachable).
+        var next: usize = 1;
+        if (next < mu.modes.len and std.mem.eql(u8, mu.modes[next], "fast")) next += 1;
+        if (next < mu.modes.len and std.mem.eql(u8, mu.modes[next], "mlx_stock")) next += 1;
+        const extra_ok = next == mu.modes.len;
         if (!primary_ok or !extra_ok) {
             const actual = if (mu.modes.len > 0) mu.modes[0] else "<empty>";
             logFail(
                 q,
-                "[kernel-groups-check] R2b FAIL src/metal_units.zig: unit '{s}' (group '{s}') has mode '{s}' (count={d}), expected '{s}' (optional secondary 'fast' only)\n",
+                "[kernel-groups-check] R2b FAIL src/metal_units.zig: unit '{s}' (group '{s}') has mode '{s}' (count={d}), expected '{s}' (optional 'fast', then optional 'mlx_stock' only)\n",
                 .{ mu.name, matched_src, actual, mu.modes.len, expected_mode.name() },
             );
             recordErr(&first_err, error.MetalUnitMathModeMismatch);
@@ -3265,10 +3270,22 @@ test "kernel-groups-check: R2b rejects metal_units math mode drift and R3 reject
         };
         try runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &ok_dual_mu, FIXTURE_ALLOWLIST);
 
+        // #562 D1 / #919: an mlx_* reachable unit may carry a trailing `mlx_stock`.
+        const ok_stock_mu = [_]MetalUnitSpec{
+            .{ .name = "qs_llm_core.qk.hpp", .modes = &.{ "precise", "fast", "mlx_stock" } },
+            .{ .name = "qs_llm_trans.qk.hpp", .modes = &.{"mlx_safe"} },
+            .{ .name = "qs_formats_decode.qk.hpp", .modes = &.{ "precise", "mlx_stock" } },
+            .{ .name = "qs_smoke_kernel.qk.hpp", .modes = &.{"precise"} },
+            .{ .name = "smoke_metal.metal", .modes = &.{"fast"}, .metal_std = "metal3.2" },
+        };
+        try runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &ok_stock_mu, FIXTURE_ALLOWLIST);
+
         const bad_secondary_modes = [_][]const []const u8{
             &.{ "precise", "mlx_safe" },
             &.{ "fast", "precise" },
             &.{ "precise", "fast", "fast" },
+            &.{ "precise", "mlx_stock", "fast" },
+            &.{ "mlx_stock", "precise" },
         };
         for (bad_secondary_modes) |modes| {
             const bad_mu = [_]MetalUnitSpec{

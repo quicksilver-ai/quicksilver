@@ -6,8 +6,8 @@
 //!   - Case 3 (`splitk`): `gemm_splitk_nax` (`64x64x256_2x2`) + `gemm_splitk_accum` (`f32 -> bf16`)
 //!   - Case 4 (`fused`):  `gemm_fused_nax` (M5 Ultra `128x64x512` / `64x128x512`; Max/Pro `64x128x256`)
 //!
-//! Pipelines compile with `.math_mode = .precise` (`MTLMathModeSafe`) under `MathOrder.mlx`
-//! and `.math_mode = .fast` (`MTLMathModeFast`) under default `MathOrder.fast_lossless`, and
+//! Pipelines compile with `.math_mode = .mlx_stock` (`MTLMathModeSafe` + precise fp32 functions)
+//! under `MathOrder.mlx` and `.math_mode = .fast` (`MTLMathModeFast`) under default `MathOrder.fast_lossless`, and
 //! require `dev.info.supportsNax()` (Metal 4.0 / Apple9+ / M5 NAX MPP).
 
 const std = @import("std");
@@ -344,13 +344,16 @@ pub fn splitKScratchElemsFor(M: u32, N: u32, K: u32, transpose_b: bool) usize {
     return splitKScratchElems(M, N, K);
 }
 
-fn getPsoFrom(dev: Device, cache: *PipelineCache, src: []const u8, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
+pub fn bundleFrom(order: types.MathOrder, src: []const u8, fn_name_z: [:0]const u8) KernelBundle {
+    return .{
         .fn_name_z = fn_name_z,
         .msl_source = src,
-        .math_mode = if (dev.isMlxMathOrder()) .precise else .fast,
+        .math_mode = types.mlxOrderMode(order, .fast),
     };
-    return cache.getOrCompileBundle(dev, bundle);
+}
+
+fn getPsoFrom(dev: Device, cache: *PipelineCache, src: []const u8, fn_name_z: [:0]const u8) Error!Pipeline {
+    return cache.getOrCompileBundle(dev, bundleFrom(dev.mathOrder(), src, fn_name_z));
 }
 
 pub fn getThinPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {

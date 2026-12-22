@@ -739,7 +739,7 @@ fn compileWithConstants(
             break :blk compiled;
         },
         .metallib => blk: {
-            if (math_mode == .precise or math_mode == .mlx_safe) return Error.PipelineCompileFailed;
+            if (math_mode.forbidsPrebuilt()) return Error.PipelineCompileFailed;
             break :blk C.call(.qs_pipeline_compile_metallib, .{
                 dev,
                 source.ptr,
@@ -892,9 +892,11 @@ comptime {
     if (qs_metal_c.QS_MATH_FAST != @intFromEnum(types.MathMode.fast) or
         qs_metal_c.QS_MATH_PRECISE != @intFromEnum(types.MathMode.precise) or
         qs_metal_c.QS_MATH_MLX_SAFE != @intFromEnum(types.MathMode.mlx_safe) or
+        qs_metal_c.QS_MATH_MLX_STOCK != @intFromEnum(types.MathMode.mlx_stock) or
         qs_metal_c.QS_MATH_FAST != @intFromEnum(math_mode_mod.MathMode.fast) or
         qs_metal_c.QS_MATH_PRECISE != @intFromEnum(math_mode_mod.MathMode.precise) or
-        qs_metal_c.QS_MATH_MLX_SAFE != @intFromEnum(math_mode_mod.MathMode.mlx_safe))
+        qs_metal_c.QS_MATH_MLX_SAFE != @intFromEnum(math_mode_mod.MathMode.mlx_safe) or
+        qs_metal_c.QS_MATH_MLX_STOCK != @intFromEnum(math_mode_mod.MathMode.mlx_stock))
     {
         @compileError("QS_MATH_* mismatch with types.MathMode / math_mode.MathMode");
     }
@@ -935,7 +937,8 @@ comptime {
         if (std.mem.startsWith(u8, dname, "QS_MATH_")) {
             const known = std.mem.eql(u8, dname, "QS_MATH_FAST") or
                 std.mem.eql(u8, dname, "QS_MATH_PRECISE") or
-                std.mem.eql(u8, dname, "QS_MATH_MLX_SAFE");
+                std.mem.eql(u8, dname, "QS_MATH_MLX_SAFE") or
+                std.mem.eql(u8, dname, "QS_MATH_MLX_STOCK");
             if (!known) @compileError("unmapped QS_MATH_* enumerator in qs_metal.h: " ++ dname);
         }
         if (std.mem.startsWith(u8, dname, "QS_METAL_RC_")) {
@@ -1399,6 +1402,25 @@ test "metal.compileMslWith: forwards declared unit lang_ver (or latched device v
     try std.testing.expectEqual(@as(u32, 0x00030002), Spy.captured_lang_ver);
     try std.testing.expectEqual(@as(u32, @intFromEnum(math_mode_mod.MetalApiMathMode.safe)), Spy.captured_mtl_math_mode);
     try std.testing.expectEqual(@as(u32, @intFromEnum(math_mode_mod.MetalFpFunctions.fast)), Spy.captured_mtl_fp_fn);
+    try std.testing.expectEqual(math_mode_mod.MACRO_REQUIRE_PRECISE | math_mode_mod.MACRO_FP_CONTRACT_ON, Spy.captured_macro_mask);
+
+    // `.mlx_stock` forwards safe math + precise fp32 functions + FP_CONTRACT_ON.
+    _ = try compileMslWith(
+        Spy.compile,
+        @ptrCast(&dummy_dev),
+        metal_units.get(.kg_ops_copy).source,
+        "qs_embed_take_bf16",
+        .mlx_stock,
+        &.{},
+        &max_tg,
+        &simd_w,
+        &written,
+        &has_written,
+    );
+    try std.testing.expectEqual(@as(u32, 0x00030002), Spy.captured_lang_ver);
+    try std.testing.expectEqual(@as(c_int, @intFromEnum(MathMode.mlx_stock)), Spy.captured_math_mode);
+    try std.testing.expectEqual(@as(u32, @intFromEnum(math_mode_mod.MetalApiMathMode.safe)), Spy.captured_mtl_math_mode);
+    try std.testing.expectEqual(@as(u32, @intFromEnum(math_mode_mod.MetalFpFunctions.precise)), Spy.captured_mtl_fp_fn);
     try std.testing.expectEqual(math_mode_mod.MACRO_REQUIRE_PRECISE | math_mode_mod.MACRO_FP_CONTRACT_ON, Spy.captured_macro_mask);
 
     // Cataloged Metal 4.0 unit pins to declared 0x00040000 even when device reports 4.1.

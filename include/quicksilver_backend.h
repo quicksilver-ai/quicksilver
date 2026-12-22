@@ -109,12 +109,14 @@ typedef enum QsKernelLang {
 
 // Kernel compilation math policy passed to `kernel_compile` / `kernel_compile_fc`.
 // Single C owner mirrored by `quicksilver.MathMode` (`src/backend/math_mode.zig`).
-// Value 2 (formerly the deleted relaxed mode) is reserved and never reused; `QS_MATH_MLX_SAFE` (3) is Metal-only.
+// Value 2 (formerly the deleted relaxed mode) is reserved and never reused;
+// `QS_MATH_MLX_SAFE` (3) and `QS_MATH_MLX_STOCK` (4) are Metal-only.
 typedef enum QsMathMode {
     QS_MATH_FAST = 0,
     QS_MATH_PRECISE = 1,
     /* 2 reserved (deleted relaxed mode; never reused) */
     QS_MATH_MLX_SAFE = 3,
+    QS_MATH_MLX_STOCK = 4,
 } QsMathMode;
 
 typedef struct QsBackendDeviceInfo {

@@ -83,6 +83,9 @@ pub const Unit = struct {
     aot: AotPolicy = .precompiled,
     jit_reason: ?[]const u8 = null,
     is_generated: bool = false,
+    /// True iff an `mlx_*` export reaches this unit under `MathOrder.mlx` (#562 D1 / #919).
+    /// Tied at comptime to `.mlx_stock` membership in `modes`.
+    mlx_reachable: bool = false,
 };
 
 /// Single-owner mapping from `quickgroup_llm.UnitMathMode` to `MathMode`.
@@ -187,141 +190,161 @@ const nax_gemm_fused_all_msl = buildCollapsedNaxUnit(
 
 const nax_splitk_accum_msl: []const u8 = kg_nax.SPLITK_ACCUM_MSL;
 
-/// Static Metal compilation units (36 entries across 27 units, including Tier 2 collapsed
-/// NAX split-K and fused specializations, `qs_mlx_nax_splitk_accum`, and `qs_mxfp`).
+/// Static Metal compilation units (including Tier 2 collapsed NAX split-K and fused
+/// specializations, `qs_mlx_nax_splitk_accum`, `qs_mxfp`, and `.mlx_stock` entries for
+/// the 19 `mlx_*`-reachable units under `#562` D1 / `#919`).
 pub const static_units = [_]Unit{
     .{
         .id = .qs_nax_ops,
         .name = "qs_nax_ops.metal",
         .source = kg_nax.NAX_OPS_MSL,
-        .modes = &.{ .mlx_safe, .fast },
+        .modes = &.{ .mlx_safe, .fast, .mlx_stock },
         .metal_std = .metal4_0,
+        .mlx_reachable = true,
     },
     .{
         .id = .qs_mlx_nax_qmm,
         .name = "qs_mlx_nax_qmm.metal",
         .source = kg_nax.QMM_MSL,
-        .modes = &.{ .precise, .fast },
+        .modes = &.{ .precise, .fast, .mlx_stock },
         .metal_std = .metal4_0,
+        .mlx_reachable = true,
     },
     .{
         .id = .qs_mlx_nax_sdpa,
         .name = "qs_mlx_nax_sdpa.metal",
         .source = kg_nax.SDPA_MSL,
-        .modes = &.{ .precise, .fast },
+        .modes = &.{ .precise, .fast, .mlx_stock },
         .metal_std = .metal4_0,
+        .mlx_reachable = true,
     },
     .{
         .id = .qs_mlx_nax_gemm_thin,
         .name = "qs_mlx_nax_gemm_thin.metal",
         .source = kg_nax.GEMM_THIN_MSL,
-        .modes = &.{ .precise, .fast },
+        .modes = &.{ .precise, .fast, .mlx_stock },
         .metal_std = .metal4_0,
+        .mlx_reachable = true,
     },
     .{
         .id = .qs_mlx_nax_gemm_splitk,
         .name = "qs_mlx_nax_gemm_splitk.metal",
         .source = nax_gemm_splitk_all_msl,
-        .modes = &.{ .precise, .fast },
+        .modes = &.{ .precise, .fast, .mlx_stock },
         .metal_std = .metal4_0,
+        .mlx_reachable = true,
     },
     .{
         .id = .qs_mlx_nax_gemm_fused,
         .name = "qs_mlx_nax_gemm_fused.metal",
         .source = nax_gemm_fused_all_msl,
-        .modes = &.{ .precise, .fast },
+        .modes = &.{ .precise, .fast, .mlx_stock },
         .metal_std = .metal4_0,
+        .mlx_reachable = true,
     },
     .{
         .id = .qs_mlx_nax_splitk_accum,
         .name = "qs_mlx_nax_splitk_accum.metal",
         .source = nax_splitk_accum_msl,
-        .modes = &.{ .precise, .fast },
+        .modes = &.{ .precise, .fast, .mlx_stock },
         .metal_std = .metal3_2,
+        .mlx_reachable = true,
     },
     .{
         .id = .qs_mxfp,
         .name = "qs_mxfp.metal",
         .source = kg_nax.MXFP_MSL,
-        .modes = &.{ .mlx_safe, .fast },
+        .modes = &.{ .mlx_safe, .fast, .mlx_stock },
         .metal_std = .metal4_0,
+        .mlx_reachable = true,
     },
     .{
         .id = .kg_elem_unary_binary,
         .name = "qs_elem_unary_binary.qk.hpp",
         .source = kg_elem.UNARY_BINARY_MSL,
-        .modes = &.{.mlx_safe},
+        .modes = &.{ .mlx_safe, .mlx_stock },
         .metal_std = .metal3_2,
+        .mlx_reachable = true,
     },
     .{
         .id = .kg_elem_movement,
         .name = "qs_elem_movement.qk.hpp",
         .source = kg_elem.MOVEMENT_MSL,
-        .modes = &.{.mlx_safe},
+        .modes = &.{ .mlx_safe, .mlx_stock },
         .metal_std = .metal3_2,
+        .mlx_reachable = true,
     },
     .{
         .id = .kg_elem_reduce_tile,
         .name = "qs_elem_reduce_tile.qk.hpp",
         .source = kg_elem.REDUCE_TILE_MSL,
-        .modes = &.{.precise},
+        .modes = &.{ .precise, .mlx_stock },
         .metal_std = .metal3_2,
+        .mlx_reachable = true,
     },
     .{
         .id = .kg_elem_index_sort_quant,
         .name = "qs_elem_index_sort_quant.qk.hpp",
         .source = kg_elem.INDEX_SORT_QUANT_MSL,
-        .modes = &.{.mlx_safe},
+        .modes = &.{ .mlx_safe, .mlx_stock },
         .metal_std = .metal3_2,
+        .mlx_reachable = true,
     },
     .{
         .id = .kg_elem_nn_sdpa,
         .name = "qs_elem_nn_sdpa.qk.hpp",
         .source = kg_elem.NN_SDPA_MSL,
-        .modes = &.{.mlx_safe},
+        .modes = &.{ .mlx_safe, .mlx_stock },
         .metal_std = .metal3_2,
+        .mlx_reachable = true,
     },
     .{
         .id = .kg_ops_copy,
         .name = "qs_ops_copy.qk.hpp",
         .source = kg_ops.COPY_MSL,
-        .modes = &.{.precise},
+        .modes = &.{ .precise, .mlx_stock },
         .metal_std = .metal3_2,
+        .mlx_reachable = true,
     },
     .{
         .id = .kg_ops_layout,
         .name = "qs_ops_layout.qk.hpp",
         .source = kg_ops.LAYOUT_MSL,
-        .modes = &.{.precise},
+        .modes = &.{ .precise, .mlx_stock },
         .metal_std = .metal3_2,
+        .mlx_reachable = true,
     },
     .{
         .id = .kg_ops_norm_reduce,
         .name = "qs_ops_norm_reduce.qk.hpp",
         .source = kg_ops.NORM_REDUCE_MSL,
-        .modes = &.{.mlx_safe},
+        .modes = &.{ .mlx_safe, .mlx_stock },
         .metal_std = .metal3_2,
+        .mlx_reachable = true,
     },
     .{
         .id = .kg_ops_matmul_mlx,
         .name = "qs_ops_matmul_mlx.qk.hpp",
         .source = kg_ops.MATMUL_MLX_MSL,
-        .modes = &.{.mlx_safe},
+        .modes = &.{ .mlx_safe, .mlx_stock },
         .metal_std = .metal3_2,
+        .mlx_reachable = true,
     },
     .{
         .id = .kg_ops_matmul,
         .name = "qs_ops_matmul.qk.hpp",
         .source = kg_ops.MATMUL_MSL,
-        .modes = &.{ .precise, .fast },
+        .modes = &.{ .precise, .fast, .mlx_stock },
         .metal_std = .metal3_2,
+        .mlx_reachable = true,
     },
     .{
         .id = .kg_ops_sdpa,
         .name = "qs_ops_sdpa.qk.hpp",
         .source = kg_ops.SDPA_MSL,
-        .modes = &.{.mlx_safe},
+        .modes = &.{ .mlx_safe, .mlx_stock },
         .metal_std = .metal3_2,
+        .mlx_reachable = true,
     },
     .{
         .id = .kg_llm_core,
@@ -475,6 +498,9 @@ comptime {
     @setEvalBranchQuota(2_000_000);
     for (units, 0..) |u, idx| {
         if (u.modes.len == 0) @compileError("metal_units: unit '" ++ u.name ++ "' has empty modes list");
+        if (u.mlx_reachable != unitSupportsMode(u, .mlx_stock)) {
+            @compileError("metal_units: unit '" ++ u.name ++ "' mlx_reachable disagrees with .mlx_stock in modes");
+        }
         var matched = false;
         for (METAL_SOURCE_SUFFIXES) |suf| {
             if (std.mem.endsWith(u8, u.name, suf)) {

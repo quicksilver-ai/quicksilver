@@ -3,8 +3,8 @@
 //!
 //! Ported from Apple MLX `scaled_dot_product_attention.cpp` + `steel_attention_nax.h` +
 //! `sdpa_vector.h` (`sdpa_split_reduce`), MIT License.
-//! Pipelines compile with `.math_mode = .precise` (`MTLMathModeSafe`) under `MathOrder.mlx`
-//! and `.math_mode = .fast` (`MTLMathModeFast`) under default `MathOrder.fast_lossless`.
+//! Pipelines compile with `.math_mode = .mlx_stock` (`MTLMathModeSafe` + precise fp32 functions)
+//! under `MathOrder.mlx` and `.math_mode = .fast` (`MTLMathModeFast`) under default `MathOrder.fast_lossless`.
 
 const std = @import("std");
 const op_contract = @import("op_contract");
@@ -75,13 +75,16 @@ comptime {
 
 const ceilDiv = types.ceilDiv;
 
-fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
+pub fn bundle(order: types.MathOrder, fn_name_z: [:0]const u8) KernelBundle {
+    return .{
         .fn_name_z = fn_name_z,
         .msl_source = SOURCE,
-        .math_mode = if (dev.isMlxMathOrder()) .precise else .fast,
+        .math_mode = types.mlxOrderMode(order, .fast),
     };
-    return cache.getOrCompileBundle(dev, bundle);
+}
+
+fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    return cache.getOrCompileBundle(dev, bundle(dev.mathOrder(), fn_name_z));
 }
 
 pub fn getPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {

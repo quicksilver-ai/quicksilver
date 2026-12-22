@@ -1015,7 +1015,7 @@ inline void qs_reduce_small_float_impl(
         } else {
             float s = 0.0f;
             for (uint r = 0; r < R; ++r) {
-                s += metal::exp(float(src[base + size_t(r) * step]) - m);
+                s += metal::fast::exp(float(src[base + size_t(r) * step]) - m); // mlx logsumexp.h:60
             }
             res = m + metal::log(s);
         }
@@ -1103,7 +1103,7 @@ inline void qs_reduce_tree_float_impl(
         }
         float acc_s = 0.0f;
         for (uint r = tid; r < R; r += 256u) {
-            acc_s += metal::exp(float(src[base + size_t(r) * step]) - m_tot);
+            acc_s += metal::fast::exp(float(src[base + size_t(r) * step]) - m_tot); // mlx logsumexp.h:116
         }
         const float sg_s = simd_sum(acc_s);
         if (lane == 0u) sg_buf[sgi] = sg_s;
