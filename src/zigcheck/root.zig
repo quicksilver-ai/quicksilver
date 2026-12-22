@@ -417,13 +417,16 @@ pub fn checkTreeWithOptions(
     var report: Report = .{};
     errdefer report.deinit(allocator);
 
-    var collected = try walk.collectTree(allocator, io, root_dir, opts, &report);
-    defer collected.deinit(allocator);
+    var files = try walk.collectZigFiles(allocator, io, root_dir, opts, &report);
+    defer {
+        for (files.items) |*f| f.deinit(allocator);
+        files.deinit(allocator);
+    }
 
     var state = try rules.RunState.init(allocator, rows, computed_allow);
     defer state.deinit(allocator);
 
-    for (collected.files.items) |f| {
+    for (files.items) |f| {
         try rules.checkBytes(allocator, f.rel_path, f.bytes, rows, computed_allow, &state, &report);
     }
     try state.finalize(allocator, rows, computed_allow, &report);

@@ -444,7 +444,6 @@ const TestReachManifest = struct {
     repo_root_real: []const u8,
     skip_root_dir: ?[]const u8 = null,
     test_root_rows: []const []const u8,
-    test_mod_import_rows: []const []const u8,
     unconfigured_paths: []const []const u8,
     unconfigured_filter_rows: []const []const u8,
 };
@@ -484,10 +483,6 @@ fn writeManifestAndRunZigcheck(
             buf.appendSlice(b.allocator, row) catch @panic("OOM");
             buf.append(b.allocator, '\n') catch @panic("OOM");
         }
-        for (tr.test_mod_import_rows) |row| {
-            buf.appendSlice(b.allocator, row) catch @panic("OOM");
-            buf.append(b.allocator, '\n') catch @panic("OOM");
-        }
         for (tr.unconfigured_paths) |p| {
             buf.appendSlice(b.allocator, "TEST_UNCONFIGURED\t") catch @panic("OOM");
             buf.appendSlice(b.allocator, p) catch @panic("OOM");
@@ -522,10 +517,8 @@ fn collectTestReachManifest(
     core_root_real: []const u8,
 ) TestReachManifest {
     var test_root_set: std.StringHashMapUnmanaged(void) = .empty;
-    var mod_import_set: std.StringHashMapUnmanaged(void) = .empty;
     var unconfigured_set: std.StringHashMapUnmanaged(void) = .empty;
     var unconfigured_filter_set: std.StringHashMapUnmanaged(void) = .empty;
-    var walked_mod_imports: std.AutoHashMapUnmanaged(*Module, void) = .empty;
 
     for (auth.unconfigured_test_paths) |p| {
         if (p.len == 0 or std.mem.indexOfAny(u8, p, "\t\r\n") != null) {
@@ -624,50 +617,6 @@ fn collectTestReachManifest(
                         }
                     }
                     test_root_set.put(b.allocator, row_buf.items, {}) catch @panic("OOM");
-
-                    // Walk Module.import_table transitively to emit resolved named `@import("mod")` edges.
-                    var mq: std.ArrayListUnmanaged(*Module) = .empty;
-                    if (!walked_mod_imports.contains(c.root_module)) {
-                        walked_mod_imports.put(b.allocator, c.root_module, {}) catch @panic("OOM");
-                        mq.append(b.allocator, c.root_module) catch @panic("OOM");
-                    }
-                    var mi: usize = 0;
-                    while (mi < mq.items.len) : (mi += 1) {
-                        const mod = mq.items[mi];
-                        const mod_rsf = mod.root_source_file orelse continue;
-                        var mtr: TraceResult = .{};
-                        var msg: std.AutoHashMapUnmanaged(usize, void) = .empty;
-                        col.traceLazyPath(mod_rsf, mod.owner, .source, "test.mod.root_source_file", &mtr, &msg, false);
-                        var mod_real: ?[]const u8 = null;
-                        for (mtr.origins.items) |o| {
-                            if (std.mem.endsWith(u8, o.path, ".zig") and isPathUnderRoot(o.path, core_root_real)) {
-                                mod_real = o.path;
-                                break;
-                            }
-                        }
-                        const src_root = mod_real orelse continue;
-
-                        var it = mod.import_table.iterator();
-                        while (it.next()) |entry| {
-                            const imp_name = entry.key_ptr.*;
-                            const target_mod = entry.value_ptr.*;
-                            if (!walked_mod_imports.contains(target_mod)) {
-                                walked_mod_imports.put(b.allocator, target_mod, {}) catch @panic("OOM");
-                                mq.append(b.allocator, target_mod) catch @panic("OOM");
-                            }
-                            const trsf = target_mod.root_source_file orelse continue;
-                            var ttr: TraceResult = .{};
-                            var tsg: std.AutoHashMapUnmanaged(usize, void) = .empty;
-                            col.traceLazyPath(trsf, target_mod.owner, .source, "test.import.root_source_file", &ttr, &tsg, false);
-                            for (ttr.origins.items) |o| {
-                                if (std.mem.endsWith(u8, o.path, ".zig") and isPathUnderRoot(o.path, core_root_real)) {
-                                    const line = b.fmt("TEST_MOD_IMPORT\t{s}\t{s}\t{s}", .{ src_root, imp_name, o.path });
-                                    mod_import_set.put(b.allocator, line, {}) catch @panic("OOM");
-                                    break;
-                                }
-                            }
-                        }
-                    }
                 }
             }
             for (st.dependencies.items) |dep| {
@@ -683,7 +632,6 @@ fn collectTestReachManifest(
         .repo_root_real = core_root_real,
         .skip_root_dir = auth.skip_root_dir,
         .test_root_rows = sortUniqueStrings(b.allocator, &test_root_set),
-        .test_mod_import_rows = sortUniqueStrings(b.allocator, &mod_import_set),
         .unconfigured_paths = sortUniqueStrings(b.allocator, &unconfigured_set),
         .unconfigured_filter_rows = sortUniqueStrings(b.allocator, &unconfigured_filter_set),
     };

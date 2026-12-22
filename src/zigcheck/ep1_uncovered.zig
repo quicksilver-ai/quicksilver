@@ -734,5 +734,4 @@ pub const zigcheck = [_]root.Site{
     .{ .path = "src/zigcheck/rules.zig", .decl = "isPureErrorTypeNode" },
     .{ .path = "src/zigcheck/rules.zig", .decl = "isTrustedImportReceiver" },
     .{ .path = "src/zigcheck/rules.zig", .decl = "isVtableFieldAccess" },
-    .{ .path = "src/zigcheck/walk.zig", .decl = "collectZigFiles" },
 };

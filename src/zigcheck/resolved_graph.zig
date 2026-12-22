@@ -8,7 +8,6 @@
 //!   REPO_ROOT\t<canonical_abs_path>                                       (enables T-REACH)
 //!   SKIP_ROOT_DIR\t<single_dir_name>                                       (optional)
 //!   TEST_ROOT\t<gate_step>\t<module_label>\t<canonical_zig>\t<unfiltered|fixed>[\t<filter>...]
-//!   TEST_MOD_IMPORT\t<canonical_mod_root>\t<import_name>\t<canonical_target_zig>
 //!   TEST_UNCONFIGURED\t<repo_rel_path_or_dir_prefix>
 //!   TEST_UNCONFIGURED_FILTER\t<repo_rel_path>\t<filter_substring>
 //!
@@ -22,22 +21,28 @@
 //!
 //! T-REACH (enabled when `REPO_ROOT` is present):
 //! 1. Walks all in-repo `.zig` files (via `walk.collectZigFiles`) and parses every file's `test`
-//!    declarations plus container-level relative/module `@import` bindings and container-level
-//!    `test` / `comptime` references (`_ = x;`, `_ = @import(...);`, `_ = a.b;`,
+//!    declarations plus container-level relative `@import("...zig")` bindings and container-level
+//!    `test` / `comptime` references (`_ = x;`, `_ = @import("...zig");`, `_ = a.b;`,
 //!    `std.testing.refAllDecls[Recursive](...)`).
 //! 2. Seeds from every configured `TEST_ROOT` reached through a gate step's `Step.Run` ->
 //!    `Step.Compile(.@"test")`, propagating either `unfiltered` coverage or the union of `fixed`
-//!    filter substrings along test/comptime reference edges (including `TEST_MOD_IMPORT` edges).
+//!    filter substrings strictly along relative `@import("...zig")` edges within that module
+//!    (Zig 0.17.1 never runs tests in another named module imported via `@import("pkg")`).
 //! 3. Reports `T-REACH` for every repo file with a `test` block that is neither covered by an
 //!    `unfiltered` root, matched by a `fixed` filter (unnamed `test {}` always runs under Zig's
-//!    test runner), marked `TEST_UNCONFIGURED` for an inactive branch of this configure invocation,
-//!    nor matched by a shrink-only allow entry. Stale allow entries fail with `ZC-STALE`.
+//!    test runner), marked `TEST_UNCONFIGURED` / `TEST_UNCONFIGURED_FILTER` for an inactive branch
+//!    of this configure invocation, nor matched by a shrink-only allow entry. Stale allow entries
+//!    fail with `ZC-STALE`.
 //!
 //! What `T-REACH` still cannot see:
 //! - Tests gated behind compile-time `build.zig` `-D` options, target-OS guards, or optional
 //!   vendor adapters that are inactive in the audited configure invocation (e.g. `-Dmicrobench`,
 //!   `-Dquicktok-golden-manifest`, macOS-only `objc-pool-*` on Linux, or `quicktok`/`quickserve`
 //!   when the adapter is absent) unless audited under that configuration.
+//! - Gate steps registered in `build.zig` for manual or hardware-only runs that no CI workflow
+//!   executes (`qwen4-fus-parity`, `cuda-driver-test`, `objc-pool-bench`).
+//! - Tests inside nested containers (`const S = struct { test "x" {} };`), which are counted at
+//!   file level even though Zig runs them only when `S` is referenced from a test.
 //! - Tests skipped at runtime (`return error.SkipZigTest`, environment-variable guards, or
 //!   OS/arch early returns inside a `test` body).
 //! - Standalone sub-packages with their own independent `build.zig` not wired into root
@@ -249,24 +254,13 @@ const TestRootEntry = struct {
     line_no: u32,
 };
 
-const ModImportEntry = struct {
-    owner_root_abs: []const u8,
-    import_name: []const u8,
-    target_root_abs: []const u8,
-};
-
 const UnconfiguredFilterEntry = struct {
     rel_path: []const u8,
     filter: []const u8,
 };
 
-const ImportTarget = union(enum) {
-    rel_file: []const u8,
-    named_mod: []const u8,
-};
-
 const RefKind = union(enum) {
-    direct: ImportTarget,
+    direct: []const u8,
     symbol_path: []const []const u8,
 };
 
@@ -280,10 +274,10 @@ const TestFileInfo = struct {
     rel_path: []const u8,
     abs_path: []const u8,
     tests: std.ArrayListUnmanaged(TestDeclInfo) = .empty,
-    /// Top-level `const x = @import("...");`
-    imports: std.StringHashMapUnmanaged(ImportTarget) = .empty,
-    /// Top-level `const a = struct { const b = @import("..."); };` keyed by `"a\x00b"`.
-    nested_imports: std.StringHashMapUnmanaged(ImportTarget) = .empty,
+    /// Top-level `const x = @import("rel.zig");`
+    imports: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// Top-level `const a = struct { const b = @import("rel.zig"); };` keyed by `"a\x00b"`.
+    nested_imports: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// Top-level `const x = a.b...;`
     reexports: std.StringHashMapUnmanaged([]const []const u8) = .empty,
     /// Test-reaching references inside container-level `test` or `comptime` blocks.
@@ -300,13 +294,16 @@ fn tokenLineCol(tree: *const Ast, tok: Ast.TokenIndex) struct { line: u32, col: 
     };
 }
 
-fn extractImportTarget(
+/// Resolves relative `@import("...zig")` within the same module. Named-module imports
+/// (`@import("pkg")`) intentionally return `null`: Zig only executes tests in the root module
+/// of a `Step.Compile`, never across named-module boundaries.
+fn extractRelativeImportTarget(
     a: std.mem.Allocator,
     io: std.Io,
     tree: *const Ast,
     file_dir: []const u8,
     expr: Ast.Node.Index,
-) !?ImportTarget {
+) !?[]const u8 {
     const cur = ast.unwrapNameExpr(tree, expr);
     switch (tree.nodeTag(cur)) {
         .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
@@ -315,18 +312,8 @@ fn extractImportTarget(
             const params = tree.builtinCallParams(&pbuf, cur) orelse return null;
             if (params.len != 1) return null;
             const raw = try ast.decodeStringNode(a, tree, ast.unwrapNameExpr(tree, params[0])) orelse return null;
-            if (walk.isZigFilename(raw)) {
-                const resolved = try resolveImportTarget(a, io, file_dir, raw);
-                return .{ .rel_file = resolved };
-            }
-            if (raw.len > 0 and
-                !std.mem.eql(u8, raw, "std") and
-                !std.mem.eql(u8, raw, "builtin") and
-                !std.mem.eql(u8, raw, "root"))
-            {
-                return .{ .named_mod = raw };
-            }
-            return null;
+            if (!walk.isZigFilename(raw)) return null;
+            return try resolveImportTarget(a, io, file_dir, raw);
         },
         else => return null,
     }
@@ -380,10 +367,10 @@ fn recordRefExpr(
     tree: *const Ast,
     file_dir: []const u8,
     expr: Ast.Node.Index,
-    local_imports: *const std.StringHashMapUnmanaged(ImportTarget),
+    local_imports: *const std.StringHashMapUnmanaged([]const u8),
     info: *TestFileInfo,
 ) !void {
-    if (try extractImportTarget(a, io, tree, file_dir, expr)) |target| {
+    if (try extractRelativeImportTarget(a, io, tree, file_dir, expr)) |target| {
         try info.refs.append(a, .{ .direct = target });
         return;
     }
@@ -404,7 +391,7 @@ fn collectBlockRefs(
     tree: *const Ast,
     file_dir: []const u8,
     node: Ast.Node.Index,
-    local_imports: *std.StringHashMapUnmanaged(ImportTarget),
+    local_imports: *std.StringHashMapUnmanaged([]const u8),
     info: *TestFileInfo,
 ) anyerror!void {
     switch (tree.nodeTag(node)) {
@@ -418,7 +405,7 @@ fn collectBlockRefs(
         .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
             const vd = tree.fullVarDecl(node).?;
             const init_n = vd.ast.init_node.unwrap() orelse return;
-            if (try extractImportTarget(a, io, tree, file_dir, init_n)) |target| {
+            if (try extractRelativeImportTarget(a, io, tree, file_dir, init_n)) |target| {
                 const vname = try ast.decodeIdent(a, tree.tokenSlice(vd.ast.mut_token + 1));
                 try local_imports.put(a, vname, target);
             }
@@ -508,7 +495,7 @@ fn extractTestFileInfo(
                 const init_n = vd.ast.init_node.unwrap() orelse continue;
                 const vname = try ast.decodeIdent(a, tree.tokenSlice(vd.ast.mut_token + 1));
 
-                if (try extractImportTarget(a, io, &tree, file_dir, init_n)) |target| {
+                if (try extractRelativeImportTarget(a, io, &tree, file_dir, init_n)) |target| {
                     try info.imports.put(a, vname, target);
                     continue;
                 }
@@ -520,7 +507,7 @@ fn extractTestFileInfo(
                             .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
                                 const mvd = tree.fullVarDecl(mem).?;
                                 const minit = mvd.ast.init_node.unwrap() orelse continue;
-                                if (try extractImportTarget(a, io, &tree, file_dir, minit)) |target| {
+                                if (try extractRelativeImportTarget(a, io, &tree, file_dir, minit)) |target| {
                                     const mname = try ast.decodeIdent(a, tree.tokenSlice(mvd.ast.mut_token + 1));
                                     const key = try std.fmt.allocPrint(a, "{s}\x00{s}", .{ vname, mname });
                                     try info.nested_imports.put(a, key, target);
@@ -538,12 +525,12 @@ fn extractTestFileInfo(
             },
             .test_decl => {
                 const body = tree.nodeData(decl).opt_token_and_node[1];
-                var local_imports: std.StringHashMapUnmanaged(ImportTarget) = .empty;
+                var local_imports: std.StringHashMapUnmanaged([]const u8) = .empty;
                 try collectBlockRefs(a, io, &tree, file_dir, body, &local_imports, &info);
             },
             .@"comptime" => {
                 const body = tree.nodeData(decl).node;
-                var local_imports: std.StringHashMapUnmanaged(ImportTarget) = .empty;
+                var local_imports: std.StringHashMapUnmanaged([]const u8) = .empty;
                 try collectBlockRefs(a, io, &tree, file_dir, body, &local_imports, &info);
             },
             else => {},
@@ -553,60 +540,35 @@ fn extractTestFileInfo(
     return info;
 }
 
-const ResolvedEdge = struct {
-    file_abs: []const u8,
-    mod_root_abs: []const u8,
-};
-
-fn resolveImportEdge(
-    a: std.mem.Allocator,
-    target: ImportTarget,
-    cur_mod_root: []const u8,
-    mod_imports: *const std.StringHashMapUnmanaged([]const u8),
-) !?ResolvedEdge {
-    return switch (target) {
-        .rel_file => |p| .{ .file_abs = p, .mod_root_abs = cur_mod_root },
-        .named_mod => |mname| blk: {
-            const key = try std.fmt.allocPrint(a, "{s}\x00{s}", .{ cur_mod_root, mname });
-            const tgt = mod_imports.get(key) orelse break :blk null;
-            break :blk .{ .file_abs = tgt, .mod_root_abs = tgt };
-        },
-    };
-}
-
-fn resolveSymbolEdge(
+fn resolveSymbolTarget(
     a: std.mem.Allocator,
     files: []const TestFileInfo,
     abs_to_idx: *const std.StringHashMapUnmanaged(usize),
-    mod_imports: *const std.StringHashMapUnmanaged([]const u8),
     start_file_abs: []const u8,
-    cur_mod_root: []const u8,
     sym_path: []const []const u8,
     depth: u8,
-) !?ResolvedEdge {
+) !?[]const u8 {
     if (depth > 16 or sym_path.len == 0) return null;
     const idx = abs_to_idx.get(start_file_abs) orelse return null;
     const finfo = &files[idx];
 
     if (finfo.imports.get(sym_path[0])) |target| {
-        const edge = (try resolveImportEdge(a, target, cur_mod_root, mod_imports)) orelse return null;
-        if (sym_path.len == 1) return edge;
-        return try resolveSymbolEdge(a, files, abs_to_idx, mod_imports, edge.file_abs, edge.mod_root_abs, sym_path[1..], depth + 1);
+        if (sym_path.len == 1) return target;
+        return try resolveSymbolTarget(a, files, abs_to_idx, target, sym_path[1..], depth + 1);
     }
 
     if (sym_path.len >= 2) {
         const key = try std.fmt.allocPrint(a, "{s}\x00{s}", .{ sym_path[0], sym_path[1] });
         if (finfo.nested_imports.get(key)) |target| {
-            const edge = (try resolveImportEdge(a, target, cur_mod_root, mod_imports)) orelse return null;
-            if (sym_path.len == 2) return edge;
-            return try resolveSymbolEdge(a, files, abs_to_idx, mod_imports, edge.file_abs, edge.mod_root_abs, sym_path[2..], depth + 1);
+            if (sym_path.len == 2) return target;
+            return try resolveSymbolTarget(a, files, abs_to_idx, target, sym_path[2..], depth + 1);
         }
     }
 
     if (finfo.reexports.get(sym_path[0])) |rhs| {
-        const edge = (try resolveSymbolEdge(a, files, abs_to_idx, mod_imports, start_file_abs, cur_mod_root, rhs, depth + 1)) orelse return null;
-        if (sym_path.len == 1) return edge;
-        return try resolveSymbolEdge(a, files, abs_to_idx, mod_imports, edge.file_abs, edge.mod_root_abs, sym_path[1..], depth + 1);
+        const target = (try resolveSymbolTarget(a, files, abs_to_idx, start_file_abs, rhs, depth + 1)) orelse return null;
+        if (sym_path.len == 1) return target;
+        return try resolveSymbolTarget(a, files, abs_to_idx, target, sym_path[1..], depth + 1);
     }
 
     return null;
@@ -639,7 +601,6 @@ fn checkTestReachability(
     repo_root: []const u8,
     skip_root_dir: ?[]const u8,
     test_roots: []const TestRootEntry,
-    mod_import_entries: []const ModImportEntry,
     unconfigured_paths: []const []const u8,
     unconfigured_filters: []const UnconfiguredFilterEntry,
     allow_list: []const TReachAllow,
@@ -663,25 +624,12 @@ fn checkTestReachability(
     var files: std.ArrayListUnmanaged(TestFileInfo) = .empty;
     var abs_to_idx: std.StringHashMapUnmanaged(usize) = .empty;
     for (walked.items) |wf| {
-        const joined = try std.fs.path.join(a, &.{ repo_root, wf.rel_path });
         const abs_path = try resolveImportTarget(a, io, repo_root, wf.rel_path);
-        _ = joined;
         const info = (try extractTestFileInfo(a, io, wf.rel_path, abs_path, wf.bytes, allocator, report)) orelse continue;
         const idx = files.items.len;
         try files.append(a, info);
         try abs_to_idx.put(a, info.abs_path, idx);
     }
-
-    var mod_imports: std.StringHashMapUnmanaged([]const u8) = .empty;
-    for (mod_import_entries) |mi| {
-        const key = try std.fmt.allocPrint(a, "{s}\x00{s}", .{ mi.owner_root_abs, mi.import_name });
-        try mod_imports.put(a, key, mi.target_root_abs);
-    }
-
-    const BfsNode = struct {
-        file_idx: usize,
-        mod_root_abs: []const u8,
-    };
 
     for (test_roots) |tr| {
         const start_idx = abs_to_idx.get(tr.root_abs) orelse {
@@ -695,16 +643,15 @@ fn checkTestReachability(
             continue;
         };
 
-        var visited: std.StringHashMapUnmanaged(void) = .empty;
-        var queue: std.ArrayListUnmanaged(BfsNode) = .empty;
-        const start_key = try std.fmt.allocPrint(a, "{d}\x00{s}", .{ start_idx, tr.root_abs });
-        try visited.put(a, start_key, {});
-        try queue.append(a, .{ .file_idx = start_idx, .mod_root_abs = tr.root_abs });
+        var visited: std.AutoHashMapUnmanaged(usize, void) = .empty;
+        var queue: std.ArrayListUnmanaged(usize) = .empty;
+        try visited.put(a, start_idx, {});
+        try queue.append(a, start_idx);
 
         var qi: usize = 0;
         while (qi < queue.items.len) : (qi += 1) {
-            const cur = queue.items[qi];
-            const finfo = &files.items[cur.file_idx];
+            const cur_idx = queue.items[qi];
+            const finfo = &files.items[cur_idx];
             if (tr.fixed_filters.len == 0) {
                 finfo.covered_unfiltered = true;
             } else {
@@ -713,16 +660,15 @@ fn checkTestReachability(
                 }
             }
             for (finfo.refs.items) |ref| {
-                const next_edge: ?ResolvedEdge = switch (ref) {
-                    .direct => |tgt| try resolveImportEdge(a, tgt, cur.mod_root_abs, &mod_imports),
-                    .symbol_path => |sp| try resolveSymbolEdge(a, files.items, &abs_to_idx, &mod_imports, finfo.abs_path, cur.mod_root_abs, sp, 0),
+                const next_abs: ?[]const u8 = switch (ref) {
+                    .direct => |tgt| tgt,
+                    .symbol_path => |sp| try resolveSymbolTarget(a, files.items, &abs_to_idx, finfo.abs_path, sp, 0),
                 };
-                if (next_edge) |ne| {
-                    const next_idx = abs_to_idx.get(ne.file_abs) orelse continue;
-                    const vkey = try std.fmt.allocPrint(a, "{d}\x00{s}", .{ next_idx, ne.mod_root_abs });
-                    const gop = try visited.getOrPut(a, vkey);
+                if (next_abs) |na| {
+                    const next_idx = abs_to_idx.get(na) orelse continue;
+                    const gop = try visited.getOrPut(a, next_idx);
                     if (!gop.found_existing) {
-                        try queue.append(a, .{ .file_idx = next_idx, .mod_root_abs = ne.mod_root_abs });
+                        try queue.append(a, next_idx);
                     }
                 }
             }
@@ -877,7 +823,6 @@ fn checkManifestBytesInto(
     var repo_root: ?[]const u8 = null;
     var skip_root_dir: ?[]const u8 = null;
     var test_roots: std.ArrayListUnmanaged(TestRootEntry) = .empty;
-    var mod_imports: std.ArrayListUnmanaged(ModImportEntry) = .empty;
     var unconfigured_paths: std.ArrayListUnmanaged([]const u8) = .empty;
     var unconfigured_filters: std.ArrayListUnmanaged(UnconfiguredFilterEntry) = .empty;
 
@@ -923,20 +868,6 @@ fn checkManifestBytesInto(
                 continue;
             }
             try unconfigured_filters.append(pa, .{ .rel_path = rel_p, .filter = flt });
-        } else if (std.mem.eql(u8, kind, "TEST_MOD_IMPORT")) {
-            var fit = std.mem.splitScalar(u8, rest, '\t');
-            const owner_root = fit.next() orelse "";
-            const imp_name = fit.next() orelse "";
-            const target_root = fit.next() orelse "";
-            if (owner_root.len == 0 or imp_name.len == 0 or target_root.len == 0 or fit.next() != null) {
-                try report.addFinding(allocator, manifest_label, line_no, 1, "ZC-PARSE", "malformed TEST_MOD_IMPORT row", "");
-                continue;
-            }
-            try mod_imports.append(pa, .{
-                .owner_root_abs = owner_root,
-                .import_name = imp_name,
-                .target_root_abs = target_root,
-            });
         } else if (std.mem.eql(u8, kind, "TEST_ROOT")) {
             var fit = std.mem.splitScalar(u8, rest, '\t');
             const gate = fit.next() orelse "";
@@ -1088,7 +1019,6 @@ fn checkManifestBytesInto(
             rr,
             skip_root_dir,
             test_roots.items,
-            mod_imports.items,
             unconfigured_paths.items,
             unconfigured_filters.items,
             allow_list,
@@ -1157,41 +1087,59 @@ test "T-REACH resolved graph: reachability, non-test import refusal, fixed filte
     const filtered_abs = try std.fs.path.join(a, &.{ repo_real, "src/filtered.zig" });
     defer a.free(filtered_abs);
 
-    // 1. Red: `only_runtime.zig` (imported only in non-test fn) and uncovered `L2: beta` in `filtered.zig` fail `T-REACH`,
-    //    while `sub.zig`, `deep.zig` (nested + reexport + refAllDecls), `pkg/src/lib.zig` (TEST_MOD_IMPORT),
-    //    unnamed `test {}` in `filtered.zig`, and `unconfigured.zig` (TEST_UNCONFIGURED) all pass.
+    // 1. Red: `only_runtime.zig` (imported only in non-test fn), `pkg/src/lib.zig` (referenced only
+    //    via named `@import("pkg_mod")`, which Zig never executes tests in), and uncovered `L2: beta`
+    //    in `filtered.zig` all fail `T-REACH`; while `sub.zig`, `deep.zig` (nested + reexport +
+    //    refAllDecls), unnamed `test {}` in `filtered.zig`, and `unconfigured.zig` all pass.
     {
         const m = try std.fmt.allocPrint(
             a,
-            "CORE_ROOT\t{s}\nREPO_ROOT\t{s}\nTEST_ROOT\ttest\t.:root\t{s}\tunfiltered\nTEST_ROOT\ttest\t.:flt\t{s}\tfixed\tL1: alpha\nTEST_MOD_IMPORT\t{s}\tpkg_mod\t{s}\nTEST_UNCONFIGURED\tsrc/unconfigured.zig\n",
-            .{ root_abs, repo_real, root_abs, filtered_abs, root_abs, pkg_abs },
+            "CORE_ROOT\t{s}\nREPO_ROOT\t{s}\nTEST_ROOT\ttest\t.:root\t{s}\tunfiltered\nTEST_ROOT\ttest\t.:flt\t{s}\tfixed\tL1: alpha\nTEST_UNCONFIGURED\tsrc/unconfigured.zig\n",
+            .{ root_abs, repo_real, root_abs, filtered_abs },
         );
         defer a.free(m);
         var rep = try checkManifestBytesWithAllow(a, io, "red.tsv", m, &.{});
         defer rep.deinit(a);
-        try std.testing.expectEqual(@as(usize, 2), rep.findings.items.len);
+        try std.testing.expectEqual(@as(usize, 3), rep.findings.items.len);
         var saw_runtime = false;
+        var saw_pkg = false;
         var saw_beta = false;
         for (rep.findings.items) |f| {
             try std.testing.expectEqualStrings("T-REACH", f.row_id);
             if (std.mem.eql(u8, f.path, "src/only_runtime.zig")) saw_runtime = true;
+            if (std.mem.eql(u8, f.path, "pkg/src/lib.zig")) saw_pkg = true;
             if (std.mem.eql(u8, f.path, "src/filtered.zig") and f.line == 3) saw_beta = true;
         }
         try std.testing.expect(saw_runtime);
+        try std.testing.expect(saw_pkg);
         try std.testing.expect(saw_beta);
     }
 
-    // 2. Green: adding L2 filter + allowlisting `only_runtime.zig` with count=1 -> 0 findings.
+    // 2. Green: registering `pkg/src/lib.zig` as its own TEST_ROOT + adding L2 filter (or
+    //    TEST_UNCONFIGURED_FILTER) + allowlisting `only_runtime.zig` with count=1 -> 0 findings.
     //    Unnamed `test {}` on line 2 of `filtered.zig` passes with only named filters!
     const m_green = try std.fmt.allocPrint(
         a,
-        "CORE_ROOT\t{s}\nREPO_ROOT\t{s}\nTEST_ROOT\ttest\t.:root\t{s}\tunfiltered\nTEST_ROOT\ttest\t.:flt1\t{s}\tfixed\tL1: alpha\nTEST_ROOT\ttest\t.:flt2\t{s}\tfixed\tL2: beta\nTEST_MOD_IMPORT\t{s}\tpkg_mod\t{s}\nTEST_UNCONFIGURED\tsrc/unconfigured.zig\n",
-        .{ root_abs, repo_real, root_abs, filtered_abs, filtered_abs, root_abs, pkg_abs },
+        "CORE_ROOT\t{s}\nREPO_ROOT\t{s}\nTEST_ROOT\ttest\t.:root\t{s}\tunfiltered\nTEST_ROOT\ttest\tpkg:lib\t{s}\tunfiltered\nTEST_ROOT\ttest\t.:flt1\t{s}\tfixed\tL1: alpha\nTEST_ROOT\ttest\t.:flt2\t{s}\tfixed\tL2: beta\nTEST_UNCONFIGURED\tsrc/unconfigured.zig\n",
+        .{ root_abs, repo_real, root_abs, pkg_abs, filtered_abs, filtered_abs },
     );
     defer a.free(m_green);
     {
         const allow_one = [_]TReachAllow{.{ .path = "src/only_runtime.zig", .count = 1, .reason = "unit", .remover = "unit" }};
         var rep = try checkManifestBytesWithAllow(a, io, "green.tsv", m_green, &allow_one);
+        defer rep.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
+    }
+    // 2b. TEST_UNCONFIGURED_FILTER skips only the named inactive filter case.
+    {
+        const m_uf = try std.fmt.allocPrint(
+            a,
+            "CORE_ROOT\t{s}\nREPO_ROOT\t{s}\nTEST_ROOT\ttest\t.:root\t{s}\tunfiltered\nTEST_ROOT\ttest\tpkg:lib\t{s}\tunfiltered\nTEST_ROOT\ttest\t.:flt1\t{s}\tfixed\tL1: alpha\nTEST_UNCONFIGURED\tsrc/unconfigured.zig\nTEST_UNCONFIGURED_FILTER\tsrc/filtered.zig\tL2: beta\n",
+            .{ root_abs, repo_real, root_abs, pkg_abs, filtered_abs },
+        );
+        defer a.free(m_uf);
+        const allow_one = [_]TReachAllow{.{ .path = "src/only_runtime.zig", .count = 1, .reason = "unit", .remover = "unit" }};
+        var rep = try checkManifestBytesWithAllow(a, io, "uf.tsv", m_uf, &allow_one);
         defer rep.deinit(a);
         try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
     }
@@ -1242,12 +1190,10 @@ test "error-path: checkManifestFile, checkManifestBytes, checkManifestBytesWithA
         .data =
         \\const std = @import("std");
         \\const sub = @import("sub.zig");
-        \\const ext = @import("ext_mod");
         \\pub const ns = struct { pub const leaf = @import("leaf.zig"); };
         \\pub const alias = ns.leaf;
         \\test "ep" {
         \\    _ = sub;
-        \\    _ = ext;
         \\    std.testing.refAllDecls(alias);
         \\}
         \\
@@ -1261,14 +1207,12 @@ test "error-path: checkManifestFile, checkManifestBytes, checkManifestBytesWithA
     defer a.free(repo_real);
     const root_abs = try std.fs.path.join(a, &.{ repo_real, "src/root.zig" });
     defer a.free(root_abs);
-    const leaf_abs = try std.fs.path.join(a, &.{ repo_real, "src/leaf.zig" });
-    defer a.free(leaf_abs);
     const other_abs = try std.fs.path.join(a, &.{ repo_real, "src/other.zig" });
     defer a.free(other_abs);
     const manifest = try std.fmt.allocPrint(
         a,
-        "CORE_ROOT\t{s}\nNON_CORE_ROOT\t{s}\nREPO_ROOT\t{s}\nTEST_ROOT\ttest\t.:root\t{s}\tunfiltered\nTEST_MOD_IMPORT\t{s}\text_mod\t{s}\n",
-        .{ root_abs, other_abs, repo_real, root_abs, root_abs, leaf_abs },
+        "CORE_ROOT\t{s}\nNON_CORE_ROOT\t{s}\nREPO_ROOT\t{s}\nTEST_ROOT\ttest\t.:root\t{s}\tunfiltered\n",
+        .{ root_abs, other_abs, repo_real, root_abs },
     );
     defer a.free(manifest);
     try tmp.dir.writeFile(io, .{ .sub_path = "manifest.tsv", .data = manifest });
