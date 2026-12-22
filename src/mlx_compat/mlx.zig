@@ -4521,14 +4521,8 @@ pub fn setStreamCbDispatches(max_dispatches: u32) u32 {
 /// `src/mlx_compat/c_abi.zig`. Returns `ext.Error.BackendUnavailable` when called before
 /// runtime init so the C-ABI wrapper returns default `48` with a diagnostic.
 pub fn qs_mlx_set_stream_cb_dispatches(max_dispatches: u32) ext.Error!u32 {
-    const rt = g_rt orelse return ext.Error.BackendUnavailable;
-    const st = &rt.streams[0];
-    _ = std.c.pthread_mutex_lock(&st.mu);
-    defer _ = std.c.pthread_mutex_unlock(&st.mu);
-    const prev = st.flush_policy.decode_dispatches;
-    const next = st.flush_policy.withDecodeOverride(max_dispatches) catch unreachable;
-    st.flush_policy = next;
-    return prev;
+    if (g_rt == null) return ext.Error.BackendUnavailable;
+    return setStreamCbDispatches(max_dispatches);
 }
 
 // ── String & Version API ─────────────────────────────────────────────────────
