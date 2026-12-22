@@ -267,6 +267,9 @@ pub const Rule = union(enum) {
     no_inline_asm: void,
     no_error_dropping_handlers: NoErrorDroppingHandlers,
     no_method_on_call_result: NoMethodOnCallResult,
+    /// Forbids raw `*` / `*%` / `*|*` inside `.len` comparisons and `for (a..b)` range bounds
+    /// outside owners so shape-product guards go through a checked helper (#1140).
+    no_raw_mul_in_len_guard: void,
 };
 
 /// One owner-rule row in `table.zig`.

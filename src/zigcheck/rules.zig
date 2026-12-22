@@ -454,6 +454,7 @@ const Walker = struct {
     has_no_inline_asm_rule: bool = false,
     has_no_error_dropping_handlers_rule: bool = false,
     has_no_method_on_call_result_rule: bool = false,
+    has_no_raw_mul_in_len_guard_rule: bool = false,
     has_decl_owners: bool = false,
     decl_stack: std.ArrayListUnmanaged([]const u8) = .empty,
     frame_stack: std.ArrayListUnmanaged(FrameAction) = .empty,
@@ -466,7 +467,7 @@ const Walker = struct {
     all_fns: std.ArrayListUnmanaged(PubFnDecl) = .empty,
 
     fn needsTokenTables(self: *const Walker) bool {
-        return self.has_name_rule or self.has_untrusted_git_rule or self.has_receiver_calls_rule or self.has_literal_arg_rule or self.has_std_path_gate_rule or self.has_extern_gate_rule or self.has_import_member_gate_rule or self.has_no_inline_asm_rule or self.has_no_error_dropping_handlers_rule or self.has_no_method_on_call_result_rule;
+        return self.has_name_rule or self.has_untrusted_git_rule or self.has_receiver_calls_rule or self.has_literal_arg_rule or self.has_std_path_gate_rule or self.has_extern_gate_rule or self.has_import_member_gate_rule or self.has_no_inline_asm_rule or self.has_no_error_dropping_handlers_rule or self.has_no_method_on_call_result_rule or self.has_no_raw_mul_in_len_guard_rule;
     }
 
     fn tokInTest(self: *const Walker, tok: Ast.TokenIndex) bool {
@@ -855,7 +856,7 @@ const Walker = struct {
                                     }
                                 }
                             },
-                            .names_only_in_owners, .align_only_names, .strings_only_in_owners, .strings_match_only_in_owners, .no_binop_on_field, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result => {},
+                            .names_only_in_owners, .align_only_names, .strings_only_in_owners, .strings_match_only_in_owners, .no_binop_on_field, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result, .no_raw_mul_in_len_guard => {},
                         }
                     }
                 }
@@ -923,7 +924,7 @@ const Walker = struct {
                                         try self.emitRowHit(ri, main_tok, decoded, msg);
                                     }
                                 },
-                                .no_builtin, .no_embed_suffixes, .names_only_in_owners, .align_only_names, .no_binop_on_field, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result => {},
+                                .no_builtin, .no_embed_suffixes, .names_only_in_owners, .align_only_names, .no_binop_on_field, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result, .no_raw_mul_in_len_guard => {},
                             }
                         }
                     }
@@ -1009,7 +1010,7 @@ const Walker = struct {
                             try self.emitRowHitAtDecl(ri, nt.tok, cur_decl, nt.name, msg);
                         }
                     },
-                    .no_builtin, .no_embed_suffixes, .strings_only_in_owners, .strings_match_only_in_owners, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result => {},
+                    .no_builtin, .no_embed_suffixes, .strings_only_in_owners, .strings_match_only_in_owners, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result, .no_raw_mul_in_len_guard => {},
                 }
             }
         }
@@ -2018,6 +2019,103 @@ const Walker = struct {
                                 "asm",
                                 "inline asm requires a per-site allow row (FS-N6)",
                             );
+                        },
+                        else => {},
+                    }
+                    return true;
+                }
+            };
+
+            var cctx: Ctx = .{
+                .walker = self,
+                .row_i = ri,
+                .include_tests = row.include_tests,
+            };
+            try ast.walk(self.scratch, self.tree, &cctx, Hooks);
+        }
+    }
+
+    fn isLenFieldAccess(tree: *const Ast, node: Ast.Node.Index) bool {
+        var cur = node;
+        while (tree.nodeTag(cur) == .grouped_expression) {
+            cur = tree.nodeData(cur).node_and_token[0];
+        }
+        if (tree.nodeTag(cur) != .field_access) return false;
+        const field_tok = tree.nodeData(cur).node_and_token[1];
+        return std.mem.eql(u8, tree.tokenSlice(field_tok), "len");
+    }
+
+    fn reportRawMulsInExpr(self: *Walker, row_i: usize, expr: Ast.Node.Index, where: []const u8) !void {
+        var stack: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
+        defer stack.deinit(self.scratch);
+        try stack.append(self.scratch, expr);
+        var kids: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
+        defer kids.deinit(self.scratch);
+
+        while (stack.pop()) |cur| {
+            switch (self.tree.nodeTag(cur)) {
+                .mul, .mul_wrap, .mul_sat => {
+                    const tok = self.tree.nodeMainToken(cur);
+                    const cur_decl = self.tokDecl(tok);
+                    const msg = try std.fmt.allocPrint(
+                        self.allocator,
+                        "raw multiplication in {s}; compute shape products through checkedProduct (#1140)",
+                        .{where},
+                    );
+                    defer self.allocator.free(msg);
+                    try self.emitRowHitAtDecl(row_i, tok, cur_decl, "*", msg);
+                },
+                else => {},
+            }
+            kids.clearRetainingCapacity();
+            const child_slice = try ast.children(self.tree, cur, &kids, self.scratch);
+            for (child_slice) |kid| try stack.append(self.scratch, kid);
+        }
+    }
+
+    fn evalNoRawMulInLenGuardRules(self: *Walker) !void {
+        if (!self.has_no_raw_mul_in_len_guard_rule) return;
+
+        for (self.rows, 0..) |row, ri| {
+            switch (row.rule) {
+                .no_raw_mul_in_len_guard => {},
+                else => continue,
+            }
+            if (!pathInScope(self.rel_path, row.scope)) continue;
+
+            const Ctx = struct {
+                walker: *Walker,
+                row_i: usize,
+                include_tests: bool,
+            };
+            const Hooks = struct {
+                pub fn enter(ctx: *Ctx, node: Ast.Node.Index) !bool {
+                    const tree = ctx.walker.tree;
+                    const main_tok = tree.nodeMainToken(node);
+                    if (!ctx.include_tests and ctx.walker.tokInTest(main_tok)) return true;
+
+                    switch (tree.nodeTag(node)) {
+                        .less_than,
+                        .less_or_equal,
+                        .greater_than,
+                        .greater_or_equal,
+                        .equal_equal,
+                        .bang_equal,
+                        => {
+                            const pair = tree.nodeData(node).node_and_node;
+                            if (isLenFieldAccess(tree, pair[0])) {
+                                try ctx.walker.reportRawMulsInExpr(ctx.row_i, pair[1], ".len comparison");
+                            }
+                            if (isLenFieldAccess(tree, pair[1])) {
+                                try ctx.walker.reportRawMulsInExpr(ctx.row_i, pair[0], ".len comparison");
+                            }
+                        },
+                        .for_range => {
+                            const pair = tree.nodeData(node).node_and_opt_node;
+                            try ctx.walker.reportRawMulsInExpr(ctx.row_i, pair[0], "for range bound");
+                            if (pair[1].unwrap()) |end_node| {
+                                try ctx.walker.reportRawMulsInExpr(ctx.row_i, end_node, "for range bound");
+                            }
                         },
                         else => {},
                     }
@@ -3879,6 +3977,7 @@ pub fn checkBytes(
     var has_no_inline_asm_rule = false;
     var has_no_error_dropping_handlers_rule = false;
     var has_no_method_on_call_result_rule = false;
+    var has_no_raw_mul_in_len_guard_rule = false;
     var has_decl_owners = false;
     for (rows) |row| {
         for (row.owners) |owner| {
@@ -3915,6 +4014,7 @@ pub fn checkBytes(
             .no_inline_asm => has_no_inline_asm_rule = true,
             .no_error_dropping_handlers => has_no_error_dropping_handlers_rule = true,
             .no_method_on_call_result => has_no_method_on_call_result_rule = true,
+            .no_raw_mul_in_len_guard => has_no_raw_mul_in_len_guard_rule = true,
         }
     }
 
@@ -3942,6 +4042,7 @@ pub fn checkBytes(
         .has_no_inline_asm_rule = has_no_inline_asm_rule,
         .has_no_error_dropping_handlers_rule = has_no_error_dropping_handlers_rule,
         .has_no_method_on_call_result_rule = has_no_method_on_call_result_rule,
+        .has_no_raw_mul_in_len_guard_rule = has_no_raw_mul_in_len_guard_rule,
         .has_decl_owners = has_decl_owners,
     };
     defer walker.deinit();
@@ -3965,6 +4066,7 @@ pub fn checkBytes(
         try walker.evalNoErrorDroppingHandlersRules(pm);
     }
     try walker.evalNoInlineAsmRules();
+    try walker.evalNoRawMulInLenGuardRules();
     try walker.evalNoMethodOnCallResultRules();
     try walker.evalNoSelfAfterRmwRules();
     try walker.evalUntrustedGitRules();
