@@ -41,6 +41,8 @@ qpk runs no build until you approve it. The QuickMetal README gives the [tested 
 
 qpk copies the built library to `.quickpack/backends/`, where the runtime finds it. `qpk run` adds that directory to `QUICKSILVER_BACKEND_PATH` for its child process. [Upgrade and recover](../../docs/QUICKPACK-SUPPORT.md#upgrade-and-recover) owns the approval rules.
 
-## Roadmap
+## Not done yet
 
-Issue [#896](https://github.com/quicksilver-ai/quicksilver/issues/896) moves every plugin boundary to one rule: the host reads no plugin memory that it did not copy. Phase 1 did this for the backend plugin ABI. Phase 2, still open, does it for the custom-op, model and engine plugin ABIs.
+- Issue [#896](https://github.com/quicksilver-ai/quicksilver/issues/896) moves every plugin boundary to one rule: the host reads no plugin memory that it did not copy. Phase 1 did this for the backend plugin ABI. Phase 2, for the custom-op, model and engine plugin ABIs, is not done.
+- The HIP and RDNA 4 backends are stubs. No test has run either one on AMD hardware.
+- The CUDA backend cannot submit command buffers, so no kernel runs through it yet ([backend status](../../docs/ARCHITECTURE.md#backend-status)).
