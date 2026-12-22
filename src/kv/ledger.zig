@@ -7,8 +7,9 @@
 //! - Per-page reference count (`refs`, `radix_refs`), GPU `pins`, lifecycle (`free`/`held`/`draining`),
 //!   and committed full-page token records for verified prefix reuse
 //! - Copy-on-write decisions when appending into a shared (`refs > 1`) page
-//! - Execution leases (`LeaseId: u64`, monotonic, never reused, idempotent completion) owning derived
-//!   `block_tables`, `slot_mapping`, `seq_lens`, and `cow_copies`
+//! - Execution leases (`LeaseToken` wrapping monotonic `LeaseId: u64`, never reused, idempotent
+//!   completion, fault-quarantine via `abandonFaulted`) owning derived `block_tables`,
+//!   `slot_mapping`, `seq_lens`, and `cow_copies`
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -18,6 +19,23 @@ const Allocator = std.mem.Allocator;
 
 pub const LeaseId = u64;
 pub const invalid_lease: LeaseId = 0;
+
+/// Linear capability token returned by `Ledger.bind` ("the binder completes", `#225`).
+/// `Ledger.complete` accepts only a `LeaseToken`; read-only inspection via `leaseView(token.id)`
+/// takes the plain `LeaseId`.
+pub const LeaseToken = struct {
+    id: LeaseId,
+
+    pub const invalid: LeaseToken = .{ .id = invalid_lease };
+
+    pub inline fn isValid(self: LeaseToken) bool {
+        return self.id != invalid_lease;
+    }
+
+    pub inline fn eql(a: LeaseToken, b: LeaseToken) bool {
+        return a.id == b.id;
+    }
+};
 
 pub const Error = error{
     InvalidConfig,
@@ -290,6 +308,7 @@ pub const Ledger = struct {
     queue_bound: bool = false,
     bound_queue_id: u64 = 0,
     closed: bool = false,
+    faulted: bool = false,
 
     slots: []SeqRecord,
     free_slots: []u32,
@@ -372,6 +391,11 @@ pub const Ledger = struct {
         return self.cfg;
     }
 
+    /// True once `abandonFaulted()` has quarantined this ledger after an unproven GPU fault.
+    pub fn isFaulted(self: *const Ledger) bool {
+        return self.faulted;
+    }
+
     /// Check owner-thread discipline on mutating operations (T01).
     pub fn checkOwnerThread(self: *const Ledger) Error!void {
         if (!self.cfg.enforce_owner_thread) return;
@@ -403,7 +427,7 @@ pub const Ledger = struct {
     /// Note: the first successful `bind(queue_id, ...)` also binds the ledger to `queue_id` automatically.
     pub fn bindQueue(self: *Ledger, queue_id: u64) Error!void {
         try self.checkOwnerThread();
-        if (self.closed) return Error.InvalidState;
+        if (self.closed or self.faulted) return Error.InvalidState;
         if (queue_id == 0) return Error.InvalidArgument;
         if (self.queue_bound and self.bound_queue_id != queue_id) return Error.WrongQueue;
         self.queue_bound = true;
@@ -417,10 +441,45 @@ pub const Ledger = struct {
         self.closed = true;
     }
 
+    /// Quarantine the ledger after an unproven GPU fault (e.g. `CMD_STATUS_NOT_TERMINAL`):
+    /// - Marks `self.faulted = true` so subsequent `open`/`bind`/`planBind`/`rewind`/
+    ///   `attachPrefix`/`bindQueue`/radix-retain calls fail closed with `Error.InvalidState`.
+    /// - Transitions every live sequence in any active lease to `.failed` (and finalizes any
+    ///   `.ending` sequence whose open leases are cleared), frees pending token slices and
+    ///   lease dispatch tables, and clears `active_leases` WITHOUT decrementing `page.pins`
+    ///   or returning pinned pages to `free_pages`.
+    /// - Idempotent once faulted; allows subsequent `end(..., 0, null)`, `releaseRadixPage`,
+    ///   `complete(previously_issued_token, ...)`, `close()`, and `deinit()` to succeed cleanly.
+    pub fn abandonFaulted(self: *Ledger) Error!void {
+        try self.checkOwnerThread();
+        if (self.faulted) return;
+        self.faulted = true;
+
+        for (self.active_leases.items) |*lease| {
+            for (lease.entries) |entry| {
+                const seq = &self.slots[entry.seq.slot];
+                if (seq.generation != entry.seq.generation) continue;
+                for (seq.open_leases.items) |p| {
+                    if (p.tokens.len > 0) self.allocator.free(p.tokens);
+                }
+                seq.open_leases.clearRetainingCapacity();
+                seq.pending_len = seq.len;
+                if (seq.state == .live) {
+                    self.transitionLiveToFailed(seq);
+                } else if (seq.state == .ending) {
+                    self.finalizeEndingSeq(seq);
+                }
+            }
+            lease.deinit(self.allocator);
+        }
+        self.active_leases.clearRetainingCapacity();
+        self.publishAtomicStats();
+    }
+
     /// Open a new sequence (`free -> live`).
     pub fn open(self: *Ledger) Error!SeqHandle {
         try self.checkOwnerThread();
-        if (self.closed) return Error.InvalidState;
+        if (self.closed or self.faulted) return Error.InvalidState;
         if (self.free_slot_top == 0) return Error.PoolExhausted;
 
         const slot_idx = self.free_slots[self.free_slot_top - 1];
@@ -451,7 +510,7 @@ pub const Ledger = struct {
         opts: BindOptions,
         out_needs_cow: ?[]bool,
     ) Error!BindPlan {
-        if (self.closed) return Error.InvalidState;
+        if (self.closed or self.faulted) return Error.InvalidState;
         if (items.len == 0 or items.len > std.math.maxInt(i32)) return Error.InvalidArgument;
         if (out_needs_cow) |dst| {
             if (dst.len < items.len) return Error.InvalidArgument;
@@ -534,9 +593,9 @@ pub const Ledger = struct {
         queue_id: u64,
         items: []const BindItem,
         opts: BindOptions,
-    ) Error!LeaseId {
+    ) Error!LeaseToken {
         try self.checkOwnerThread();
-        if (self.closed) return Error.InvalidState;
+        if (self.closed or self.faulted) return Error.InvalidState;
         if (queue_id == 0) return Error.InvalidArgument;
         if (self.queue_bound and self.bound_queue_id != queue_id) return Error.WrongQueue;
         if (self.next_lease_id == std.math.maxInt(LeaseId)) return Error.InvalidLease;
@@ -702,7 +761,7 @@ pub const Ledger = struct {
         self.bound_queue_id = queue_id;
         self.next_lease_id += 1;
         self.publishAtomicStats();
-        return lease_id;
+        return .{ .id = lease_id };
     }
 
     /// Borrow read-only dispatch tables and COW plan for an active lease.
@@ -724,14 +783,17 @@ pub const Ledger = struct {
         return null;
     }
 
-    /// Complete a lease. Idempotent per `lease_id` (re-completing an already completed
-    /// `1 <= lease_id < next_lease_id` is a no-op).
+    /// Complete a lease using the `LeaseToken` returned by `bind`. Idempotent per issued
+    /// token (re-completing an already completed token, or completing a previously issued token
+    /// after `abandonFaulted()`, is a no-op).
     /// Advances each sequence's committed `len` strictly over a contiguous run of `.ok`
     /// completions in bind order (D02). Any writing lease that completes `.failed` transitions
     /// the sequence to `.failed` so subsequent leases add nothing to `len`.
-    pub fn complete(self: *Ledger, lease_id: LeaseId, outcome: LeaseOutcome) Error!void {
+    pub fn complete(self: *Ledger, token: LeaseToken, outcome: LeaseOutcome) Error!void {
         try self.checkOwnerThread();
+        const lease_id = token.id;
         if (lease_id == invalid_lease or lease_id >= self.next_lease_id) return Error.InvalidLease;
+        if (self.faulted) return; // Faulted ledger: active leases were abandoned; issued tokens are idempotent no-ops.
 
         var found_idx: ?usize = null;
         for (self.active_leases.items, 0..) |*l, idx| {
@@ -801,7 +863,7 @@ pub const Ledger = struct {
     /// Refuses while any open lease exists on the sequence.
     pub fn rewind(self: *Ledger, handle: SeqHandle, target_len: u32) Error!RewindResult {
         try self.checkOwnerThread();
-        if (self.closed) return Error.InvalidState;
+        if (self.closed or self.faulted) return Error.InvalidState;
         const seq = try self.resolveLiveSeq(handle);
         if (seq.open_leases.items.len != 0) return Error.ActiveLease;
         if (target_len > seq.len) return Error.InvalidRewind;
@@ -846,7 +908,7 @@ pub const Ledger = struct {
         request_tokens: []const i32,
     ) Error!u32 {
         try self.checkOwnerThread();
-        if (self.closed) return Error.InvalidState;
+        if (self.closed or self.faulted) return Error.InvalidState;
         const seq = try self.resolveLiveSeq(handle);
         if (seq.open_leases.items.len != 0) return Error.ActiveLease;
         if (seq.len != 0 or seq.pages.items.len != 0) return Error.InvalidState;
@@ -901,7 +963,7 @@ pub const Ledger = struct {
         out_pages: []u32,
     ) Error!u32 {
         try self.checkOwnerThread();
-        if (self.closed) return Error.InvalidState;
+        if (self.closed or self.faulted) return Error.InvalidState;
         const seq = try self.resolveLiveSeq(handle);
         if (seq.open_leases.items.len != 0) return Error.ActiveLease;
         const n = try self.donateFullPagesInternal(seq, max_tokens, out_pages);
@@ -912,7 +974,7 @@ pub const Ledger = struct {
     /// Retain an additional radix reference on an already committed, held page (B11).
     pub fn retainRadixPage(self: *Ledger, page_id: u32) Error!void {
         try self.checkOwnerThread();
-        if (self.closed) return Error.InvalidState;
+        if (self.closed or self.faulted) return Error.InvalidState;
         if (page_id >= self.cfg.num_pages) return Error.InvalidPage;
         const p = &self.pages[page_id];
         if (p.state != .held or p.refs == 0 or p.committed_tokens == null) return Error.InvalidPage;
@@ -952,7 +1014,7 @@ pub const Ledger = struct {
 
         var donated_pages: u32 = 0;
         if (keep_len > 0) {
-            if (seq.state != .live) return Error.InvalidState;
+            if (self.faulted or seq.state != .live) return Error.InvalidState;
             if (seq.open_leases.items.len != 0) return Error.ActiveLease;
             const dst = out_donated_pages orelse return Error.InvalidArgument;
             donated_pages = try self.donateFullPagesInternal(seq, keep_len, dst);
