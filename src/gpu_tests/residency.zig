@@ -689,9 +689,11 @@ test "gpu: residency #528 Metal handler runs on queue-released CB with residency
     enc.end();
     try cb.commitAsync();
 
-    // Drop CPU ref on `ph`, release CB handle, AND release `q_cb` while CB is in flight!
+    // Drop CPU ref on `ph`, release CB handle, close `hc`'s owner gate (S1/T01 order), AND release
+    // `q_cb` while CB is in flight!
     ph.hold.release();
     cb.release();
+    hc.closeOwner();
     q_cb.deinit();
 
     // `hc.waitForInflightHandlers()` waits until Metal delivers the completed handler and drops `ph`.
@@ -2233,4 +2235,49 @@ test "gpu: #554 mlx_set_wired_limit and mlx_set_memory_limit enforce residency b
             }
         }
     }
+}
+
+test "gpu: #1056 Runtime shutdown resets device ledger wired_limit back to budget" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const m = qs.mlx;
+    defer m.shutdown();
+
+    var dev = try qs.Device.initBackend(.metal);
+    defer dev.deinit();
+    const led = try dev.ledger();
+    const budget = led.budgetBytes();
+    const tight: u64 = 4 * 1024 * 1024;
+    if (budget <= tight * 2) return error.SkipZigTest;
+
+    // 1. Start Runtime #1 and tighten wired_limit well below budget.
+    const gs1 = m.gpuStream();
+    const sh = [_]c_int{256};
+    {
+        var a = m.mlx_array_new();
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_empty(&a, &sh, 1, .float32, gs1));
+        _ = m.mlx_array_free(a);
+    }
+    var prev1: usize = 999;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_wired_limit(&prev1, @intCast(tight)));
+    try std.testing.expectEqual(@as(usize, 0), prev1);
+    try std.testing.expectEqual(tight, led.wiredLimit());
+
+    // 2. Shut down Runtime #1; device ledger wired_limit MUST reset back to full budget so
+    //    subsequent Runtime / Context lifetimes in the same process are not capped at `tight`.
+    m.shutdown();
+    try std.testing.expectEqual(budget, led.wiredLimit());
+
+    // 3. Start Runtime #2: wired_limit is full budget and mlx_set_wired_limit sees prev == 0.
+    const gs2 = m.gpuStream();
+    {
+        var b = m.mlx_array_new();
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_empty(&b, &sh, 1, .float32, gs2));
+        _ = m.mlx_array_free(b);
+    }
+    try std.testing.expectEqual(budget, led.wiredLimit());
+    try std.testing.expectEqual(@as(usize, @intCast(budget)), m.runtimeResidencyBudgetForTest());
+    var prev2: usize = 999;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_wired_limit(&prev2, @intCast(budget)));
+    try std.testing.expectEqual(@as(usize, 0), prev2);
+    try std.testing.expectEqual(budget, led.wiredLimit());
 }

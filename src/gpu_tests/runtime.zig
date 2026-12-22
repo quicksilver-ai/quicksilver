@@ -1226,9 +1226,12 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
     try std.testing.expectEqual(commits_before + 1, st_after_commit.commits);
     try std.testing.expect(!st_after_commit.dirty);
 
-    // Wait for GPU completion, then release the queue (which never detaches the residency set).
+    // Wait for GPU completion, close the queue-bound HoldContext gate before releasing the queue
+    // (S1/T01 teardown order so `defer b2.deinit()` releases its wired accounting without calling
+    // into a freed queue), then release the queue (which never detaches the residency set).
     _ = try cb.wait();
     try std.testing.expectEqual(@as(u32, 0xCAFEBABE), out_u32[0]);
+    hc_primary.closeOwner();
     q_primary_released = true;
     q_primary.deinit();
 

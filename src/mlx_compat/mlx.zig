@@ -1838,6 +1838,11 @@ const Runtime = struct {
         }
         const wide_freed = self.pool.closeAndReleaseReportingWideFreed();
         if (wide_freed > 0) noteFreeBytes(wide_freed);
+        // Reset the shared per-device ledger's wired_limit back to full budget so a tight
+        // `mlx_set_wired_limit` cannot outlive this Runtime and cap subsequent lifetimes.
+        if (self.ctx.holdContext().ledger) |led| {
+            _ = led.setWiredLimit(led.budgetBytes()) catch {};
+        }
         self.ctx.deinit();
     }
 
