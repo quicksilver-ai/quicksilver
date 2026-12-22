@@ -1,6 +1,6 @@
 # Quickpack package manager design
 
-**Status:** proposal page for quicksilver-ai/quicksilver main, checked against ad28b44c on 2026-12-21. It describes qpk 0.6.0 (`packages/quickpack/build.zig.zon`) and proposes changes to it. "We" is the Quicksilver maintainers.
+**Status:** proposal page for quicksilver-ai/quicksilver main, checked against ad28b44c (declared-device target selection against 5d048637) on 2026-12-21. It describes qpk 0.6.0 (`packages/quickpack/build.zig.zon`) and proposes changes to it. "We" is the Quicksilver maintainers.
 
 ## Summary
 
@@ -19,7 +19,7 @@ Each section below says first what ships, then what we propose. The [Terms](#ter
 
 **Ships.** `qpk install`, `add`, `lock`, `update` and `approve` share one function, `runInstallWithGen` in [main.zig](../packages/quickpack/src/main.zig). It reads `quickpack.yaml` and the lock once, through the `Generation` owner. `qpk resolve` (`cmdResolve`) has its own path. It prints the entrypoint that it selects for the endpoint and installs nothing.
 
-qpk does not read or apply serving recipes ([recipe.zig](../packages/quickpack/src/recipe.zig) header). Serving recipes live under `recipes/<backend>/*.yaml`, and `quickdevice` and `qsrv` select them.
+qpk does not apply serving recipes. It reads them only to list target candidates for a declared device (`buildTargetChoicePlan` in [target_context.zig](../packages/quickpack/src/target_context.zig)). Serving recipes live under `recipes/<backend>/*.yaml`, and `quickdevice` and `qsrv` select them.
 
 Entrypoint lookup tries the exact endpoint first. It then tries shorter hyphen prefixes, and finally `default` (`resolveEntrypointFromMap` in [manifest.zig](../packages/quickpack/src/manifest.zig)). qpk installs every dependency for the backend. It refuses `target:` on a dependency with `DependencyTargetUnsupported` (`parseDepFromMap`). Device-specific choices go in a serving recipe instead. qpk parses the entrypoint keys `target` and `arch` and then ignores them.
 
@@ -38,6 +38,8 @@ qpk resolves direct and transitive requirements together. A plain install reuses
 ## The lock
 
 **Ships.** The lock is the file `quickpack.lock`, version 4 (`LOCK_MAX_VERSION`). It has one section per target, the `(backend, os, arch)` triple. The section key is `<backend>/<os>/<arch>` (`formatSectionKeyAlloc`). `--endpoint` or `QUICKSILVER_ENDPOINT` sets the backend. `--device` or `QPK_DEVICE` names a device profile that sets the target. Without them, qpk probes the host ([target_context.zig](../packages/quickpack/src/target_context.zig)). An install rewrites only the section of the current target and keeps the other sections unchanged.
+
+A declared device never takes the host OS or architecture. If its profile does not give them, qpk lists candidates from the lock sections, the recipes and the backend's platforms. When stdin and stderr are terminals, qpk asks you to pick one. It uses the pick for this command only. Otherwise it prints the candidates and `quickdevice declare` commands, and exits with status 2 (`UnknownTargetTriple`). `qpk run` puts the target OS and architecture of a declared device in `QPK_TARGET_OS` and `QPK_TARGET_ARCH` for its child processes (`exportTo` in [declaration.zig](../packages/quickpack/src/declaration.zig)). A nested `qpk` call that takes its device from `QPK_DEVICE` then uses the same target without a prompt ([ENVIRONMENT.md](ENVIRONMENT.md)).
 
 qpk refuses a lock with an unknown newer version. `qpk lock` migrates a version 1, 2 or 3 lock, and `qpk install` refuses one ([lock_reader.zig](../packages/quickpack/src/lock_reader.zig)). An earlier qpk wrote version 4 sections per device. Commands that write the lock drop every section of such a lock and print the triples that they dropped. Commands that only read the lock refuse it and tell you to run `qpk lock`.
 
