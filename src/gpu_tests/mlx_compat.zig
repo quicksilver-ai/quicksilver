@@ -4253,6 +4253,8 @@ test "gpu: #1059 PR B lazy init ops allocate zero active memory until read and p
         const full_bytes = sf.getBytes("full") orelse return error.TestUnexpectedResult;
         const strided_bytes = sf.getBytes("strided") orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(@as(usize, 16 * 4), full_bytes.len);
+        const expected_full = [_]f32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&expected_full), full_bytes);
         try std.testing.expectEqual(@as(usize, 4 * 4), strided_bytes.len);
         const expected_strided = [_]f32{ 2.0, 5.0, 8.0, 11.0 };
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&expected_strided), strided_bytes);
@@ -4305,5 +4307,144 @@ test "gpu: #1059 PR B lazy init ops allocate zero active memory until read and p
         try std.testing.expect(!m.arrayIsAvailable(full_from_lazy));
         const fp = m.mlx_array_data_float32(full_from_lazy).?;
         for (0..16) |i| try std.testing.expectEqual(@as(f32, 1.0), fp[i]);
+    }
+}
+
+test "gpu: #1059 PR B slice and as_strided of a pre-materialization view after root eval" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+
+    var root = m.mlx_array_new();
+    defer _ = m.mlx_array_free(root);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&root, 0.0, 64.0, 1.0, .float32, gs));
+    var v = m.mlx_array_new();
+    defer _ = m.mlx_array_free(v);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&v, root, &[_]c_int{ 8, 8 }, 2, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(root));
+
+    var s = m.mlx_array_new();
+    defer _ = m.mlx_array_free(s);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&s, v, &[_]c_int{ 2, 0 }, 2, &[_]c_int{ 8, 8 }, 2, &[_]c_int{ 1, 1 }, 2, gs));
+    var sc = m.mlx_array_new();
+    defer _ = m.mlx_array_free(sc);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&sc, s, gs));
+    const sp = m.mlx_array_data_float32(sc).?;
+    for (0..48) |i| try std.testing.expectEqual(@as(f32, @floatFromInt(16 + i)), sp[i]);
+
+    var root2 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(root2);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&root2, 0.0, 64.0, 1.0, .float32, gs));
+    var v3 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(v3);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&v3, root2, &[_]c_int{ 8, 8 }, 2, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(root2));
+    var st = m.mlx_array_new();
+    defer _ = m.mlx_array_free(st);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_as_strided(&st, v3, &[_]c_int{ 3, 4 }, 2, &[_]i64{ 5, 1 }, 2, 7, gs));
+    var stc = m.mlx_array_new();
+    defer _ = m.mlx_array_free(stc);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&stc, st, gs));
+    const stp = m.mlx_array_data_float32(stc).?;
+    for (0..3) |r| {
+        for (0..4) |c| {
+            try std.testing.expectEqual(@as(f32, @floatFromInt(7 + r * 5 + c)), stp[r * 4 + c]);
+        }
+    }
+}
+
+test "gpu: #1059 PR B mlx_full scalar from a pre-materialization view after root eval" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+
+    var one = m.mlx_array_new();
+    defer _ = m.mlx_array_free(one);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&one, &[_]c_int{ 1, 1 }, 2, .float32, gs));
+    var v = m.mlx_array_new();
+    defer _ = m.mlx_array_free(v);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&v, one, &[_]c_int{1}, 1, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(one));
+
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_full(&out, &[_]c_int{4}, 1, v, .float32, gs));
+    const p = m.mlx_array_data_float32(out).?;
+    for (0..4) |i| try std.testing.expectEqual(@as(f32, 1.0), p[i]);
+}
+
+test "gpu: #1059 PR B mlx_pad and slice_update with a pre-materialization view after root eval" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+
+    // 1. `mlx_pad` with pad_value from a pre-materialization view after root eval.
+    {
+        const pv_in = m.mlx_array_new_float(7.5);
+        defer _ = m.mlx_array_free(pv_in);
+        var pv_root = m.mlx_array_new();
+        defer _ = m.mlx_array_free(pv_root);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_full(&pv_root, &[_]c_int{ 1, 1 }, 2, pv_in, .float32, gs));
+        var pv_view = m.mlx_array_new();
+        defer _ = m.mlx_array_free(pv_view);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&pv_view, pv_root, &[_]c_int{1}, 1, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(pv_root));
+
+        var base = m.mlx_array_new();
+        defer _ = m.mlx_array_free(base);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&base, 1.0, 5.0, 1.0, .float32, gs));
+        var padded = m.mlx_array_new();
+        defer _ = m.mlx_array_free(padded);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(
+            &padded,
+            base,
+            &[_]c_int{0},
+            1,
+            &[_]c_int{1},
+            1,
+            &[_]c_int{2},
+            1,
+            pv_view,
+            "constant",
+            gs,
+        ));
+        const pp = m.mlx_array_data_float32(padded).?;
+        try std.testing.expectEqualSlices(f32, &[_]f32{ 7.5, 1.0, 2.0, 3.0, 4.0, 7.5, 7.5 }, pp[0..7]);
+    }
+
+    // 2. `qsSliceUpdateDonate` + `mlx_slice_update` with an update from a pre-materialization view after root eval.
+    {
+        var upd_root = m.mlx_array_new();
+        defer _ = m.mlx_array_free(upd_root);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&upd_root, 10.0, 14.0, 1.0, .float32, gs));
+        var upd_view = m.mlx_array_new();
+        defer _ = m.mlx_array_free(upd_view);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&upd_view, upd_root, &[_]c_int{ 2, 2 }, 2, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(upd_root));
+
+        // Sole-owner pooled buffer destination so `qsSliceUpdateDonate` enters its alias check.
+        var dst_lazy = m.mlx_array_new();
+        defer _ = m.mlx_array_free(dst_lazy);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&dst_lazy, &[_]c_int{ 4, 2 }, 2, .float32, gs));
+        var dst = m.mlx_array_new();
+        defer _ = m.mlx_array_free(dst);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&dst, dst_lazy, gs));
+
+        var donated = m.mlx_array_new();
+        defer _ = m.mlx_array_free(donated);
+        try std.testing.expectEqual(@as(c_int, 0), m.qsSliceUpdateDonate(
+            &donated,
+            dst,
+            upd_view,
+            &[_]c_int{ 1, 0 },
+            2,
+            &[_]c_int{ 3, 2 },
+            2,
+            &[_]c_int{ 1, 1 },
+            2,
+            gs,
+        ));
+        const dp = m.mlx_array_data_float32(donated).?;
+        try std.testing.expectEqualSlices(f32, &[_]f32{ 0, 0, 10, 11, 12, 13, 0, 0 }, dp[0..8]);
     }
 }

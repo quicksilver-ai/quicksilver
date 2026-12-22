@@ -2326,7 +2326,7 @@ pub const ArrayBox = struct {
             while (true) {
                 switch (cur.storage) {
                     .view_of => |v| {
-                        total_rel_offset += v.rel_byte_offset;
+                        total_rel_offset = std.math.add(usize, total_rel_offset, v.rel_byte_offset) catch return ext.Error.InvalidShape;
                         cur = v.parent;
                     },
                     else => break,
@@ -2392,24 +2392,29 @@ pub const ArrayBox = struct {
                     continue;
                 },
                 else => {
-                    // Root is now materialized; sync this view (if any) from `rb` + `total_rel_offset`.
-                    if (self != rb) {
-                        const rb_t = rb._tensor_raw;
-                        if (rb_t.mtlBuf()) |buf| {
-                            const base_t = try self._tensor_raw.rebindBuffer(buf, rb_t.hostPtr(), rb_t.byteOffset(), rb_t.owner);
-                            self._tensor_raw = try base_t.advanceBytes(total_rel_offset);
-                        } else if (rb_t.inlineBytes()) |ib| {
-                            const base_t = try self._tensor_raw.withInline(ib);
-                            self._tensor_raw = try base_t.advanceBytes(total_rel_offset);
-                        } else {
-                            self._tensor_raw = self._tensor_raw.clearBacking();
-                        }
-                    }
-                    self.mat_state.store(0, .release);
+                    try self.syncViewFromMaterializedRootLocked(rb, total_rel_offset);
                     return;
                 },
             }
         }
+    }
+
+    /// Requires `g_lazy_mat_mu` held. Syncs `self._tensor_raw` from materialized root `rb`
+    /// plus `total_rel_offset` and publishes `self.mat_state = 0`.
+    fn syncViewFromMaterializedRootLocked(self: *ArrayBox, rb: *const ArrayBox, total_rel_offset: usize) ext.Error!void {
+        if (self != rb) {
+            const rb_t = rb._tensor_raw;
+            if (rb_t.mtlBuf()) |buf| {
+                const base_t = try self._tensor_raw.rebindBuffer(buf, rb_t.hostPtr(), rb_t.byteOffset(), rb_t.owner);
+                self._tensor_raw = try base_t.advanceBytes(total_rel_offset);
+            } else if (rb_t.inlineBytes()) |ib| {
+                const base_t = try self._tensor_raw.withInline(ib);
+                self._tensor_raw = try base_t.advanceBytes(total_rel_offset);
+            } else {
+                self._tensor_raw = self._tensor_raw.clearBacking();
+            }
+        }
+        self.mat_state.store(0, .release);
     }
 
     inline fn gpuTensor(self: *ArrayBox) ext.Error!ext.Tensor {
@@ -2427,18 +2432,33 @@ pub const ArrayBox = struct {
         return self._tensor_raw.hostPtr();
     }
 
-    inline fn isLazy(self: *const ArrayBox) bool {
+    /// Single-owner readiness/laziness query (`#1059` PR B).
+    /// Returns `true` iff the root is still `.lazy_init` (or view sync failed, leaving
+    /// `mat_state == 1` so the next `materializeIfLazy()` surfaces the error). Whenever this
+    /// returns `false`, `self.mat_state == 0` and `self._tensor_raw` holds the synced backing.
+    inline fn isLazy(self: *ArrayBox) bool {
         if (self.mat_state.load(.acquire) == 0) return false;
+        return self.isLazySlow();
+    }
+
+    fn isLazySlow(self: *ArrayBox) bool {
         _ = std.c.pthread_mutex_lock(&g_lazy_mat_mu);
         defer _ = std.c.pthread_mutex_unlock(&g_lazy_mat_mu);
+        if (self.mat_state.load(.acquire) == 0) return false;
         var cur = self;
+        var total_rel_offset: usize = 0;
         while (true) {
             switch (cur.storage) {
-                .view_of => |v| cur = v.parent,
+                .view_of => |v| {
+                    total_rel_offset = std.math.add(usize, total_rel_offset, v.rel_byte_offset) catch return true;
+                    cur = v.parent;
+                },
                 .lazy_init => return true,
-                else => return false,
+                else => break,
             }
         }
+        self.syncViewFromMaterializedRootLocked(cur, total_rel_offset) catch return true;
+        return false;
     }
 
     fn rootBox(self: *ArrayBox) *ArrayBox {
@@ -2794,10 +2814,16 @@ fn makeViewBox(parent: *ArrayBox, t: ext.Tensor) ext.Error!*ArrayBox {
     return makeViewBoxWithOffset(parent, t, 0);
 }
 
+inline fn hasNoBacking(t: ext.Tensor) bool {
+    return t.mtlBuf() == null and t.hostPtr() == null and t.inlineBytes() == null and t.patchId() == null;
+}
+
 fn makeViewBoxWithOffset(parent: *ArrayBox, t: ext.Tensor, rel_byte_offset: usize) ext.Error!*ArrayBox {
     const box = std.heap.c_allocator.create(ArrayBox) catch return ext.Error.OutOfMemory;
     parent.retain();
-    const needs_sync: u8 = if (parent.mat_state.load(.acquire) != 0) 1 else 0;
+    const parent_needs_sync = (parent.mat_state.load(.acquire) != 0);
+    const stale_none = (!parent_needs_sync and hasNoBacking(t) and !hasNoBacking(parent._tensor_raw));
+    const needs_sync: u8 = if (parent_needs_sync or stale_none) 1 else 0;
     var vt = t;
     vt.owner = if (needs_sync == 0) parent.rootBox()._tensor_raw.owner else null;
     box.* = .{
@@ -6850,9 +6876,10 @@ pub fn mlx_as_strided(
     if (src.storage == .empty or shape_num > ext.types.MAX_DIMS or strides_num != shape_num) return -1;
     const base_box = ensureContiguousBox(src) catch return -1;
     defer base_box.release();
+    const base_lazy = base_box.isLazy();
     var t = base_box.viewBaseTensor();
     const delta_bytes = std.math.mul(usize, offset, t.dtype.byteSize()) catch return -1;
-    if (!base_box.isLazy()) {
+    if (!base_lazy) {
         t = t.advanceBytes(delta_bytes) catch return -1;
     }
     t.ndim = @intCast(shape_num);
@@ -6965,6 +6992,7 @@ pub fn mlx_slice(
     const sp_p = stop orelse return -1;
     const sr_p = strides orelse return -1;
 
+    const src_lazy = src.isLazy();
     var t = src.viewBaseTensor();
     var elem_off: i64 = 0;
     var any_neg_step = false;
@@ -7008,7 +7036,7 @@ pub fn mlx_slice(
     if (!is_empty) {
         if (elem_off < 0) return -1;
         byte_delta = std.math.mul(usize, @as(usize, @intCast(elem_off)), t.dtype.byteSize()) catch return -1;
-        if (!src.isLazy()) {
+        if (!src_lazy) {
             t = t.advanceBytes(byte_delta) catch return -1;
         }
     }
@@ -12588,7 +12616,7 @@ fn captureRandomKey(key: mlx_array) ext.Error!LazyKey {
         if (kb.storage != .empty) {
             const km = kb.meta();
             if (km.dtype != .uint32 or km.ndim != 1 or km.shape[0] != 2) return ext.Error.InvalidShape;
-            if (kb.mat_state.load(.acquire) == 0 and km.isRowContiguous() and !kb.rootBox().hasAnyWriteEpoch()) {
+            if (!kb.isLazy() and km.isRowContiguous() and !kb.rootBox().hasAnyWriteEpoch()) {
                 if (kb.hostPtrAfterEnsure()) |p| {
                     return .{ .words = .{
                         std.mem.readInt(u32, p[0..4], .little),
@@ -12623,7 +12651,7 @@ fn canBroadcastInto(src_meta: TensorMeta, target_dims: []const i32) bool {
 fn captureUniformBound(bound: *ArrayBox, target_dt: ext.DType, target_ndim: usize) ext.Error!LazyUniformBound {
     if (bound.meta().elemCount() == 1 and
         bound.meta().ndim <= target_ndim and
-        bound.mat_state.load(.acquire) == 0 and
+        !bound.isLazy() and
         !bound.rootBox().hasAnyWriteEpoch() and
         bound.hostPtrAfterEnsure() != null)
     {
