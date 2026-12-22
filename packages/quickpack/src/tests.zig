@@ -7386,10 +7386,10 @@ test "listing cache and selectSharedTag ignore HEAD and refs/heads/* lines" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const repo_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/repo", .{&tmp.sub_path});
-    defer alloc.free(repo_dir);
     try tmp.dir.createDirPath(io, "repo");
     try tmp.dir.writeFile(io, .{ .sub_path = "repo/file.txt", .data = "ok\n" });
+    const repo_dir = try tmp.dir.realPathFileAlloc(io, "repo", alloc);
+    defer alloc.free(repo_dir);
 
     const tools_mod = @import("tools.zig");
     try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{ .git_args = &.{ "init", "-q", repo_dir }, .ceiling_dir = "." });

@@ -792,13 +792,6 @@ pub const rows = [_]Row{
                 .remover = "#369: route SafetensorsWriter.writeToFile via fsopen.replaceFile",
             },
             .{
-                .site = .{ .path = "src/abi_facts_tests.zig", .decl = "expectManifestScript" },
-                .name = "readFileAlloc",
-                .count = 1,
-                .reason = "test helper outside test block in test suite file",
-                .remover = "none: test-only helper",
-            },
-            .{
                 .site = .{ .path = "src/abi_facts_tests.zig", .decl = "readManifestVersion" },
                 .name = "readFileAlloc",
                 .count = 1,
@@ -1010,6 +1003,13 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "test helper outside test block in test suite file",
                 .remover = "none: test-only helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/build.zig", .decl = "build" },
+                .name = "openDir",
+                .count = 1,
+                .reason = "build.zig configure-time scan of recipes/<backend>/*.{yaml,yml} matching root addBuiltinRecipesModule",
+                .remover = "none: build.zig configure-time recipe directory scan",
             },
             .{
                 .site = .{ .path = "src/abi_facts_tests.zig", .decl = "collectManifests" },
@@ -2539,13 +2539,6 @@ pub const rows = [_]Row{
                 .name = "std.Io.Dir",
                 .count = 1,
                 .allow_type = true,
-                .reason = "test helper outside test block in test suite file",
-                .remover = "none: test-only helper",
-            },
-            .{
-                .site = .{ .path = "src/abi_facts_tests.zig", .decl = "expectManifestScript" },
-                .name = "std.Io.Dir.cwd",
-                .count = 1,
                 .reason = "test helper outside test block in test suite file",
                 .remover = "none: test-only helper",
             },

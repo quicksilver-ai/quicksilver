@@ -1,0 +1,2030 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Repo-wide package-graph static checker (A1 + A2, #905 rev 5).
+//!
+//! Invoked by `packages/groups/kernel_groups_check.zig` (`zig build package-deps-check`)
+//! with the configured build-graph import map (`--imports <imports.tsv>` produced by
+//! `scripts/build_graph_audit.zig` `package-graph-imports`).
+//!
+//! Enforces:
+//! - A1: Global Zig `@import` name -> single owning package resolution (fail closed on
+//!       conflicts except group-local `units`, and on unknown names); asymmetric test-ness
+//!       rule across every `packages/**/quickpack.yaml` (missing checks non-test imports;
+//!       unused checks all imports + kernel-group `#include`/`.cpp_header` refs); no-manifest
+//!       target refusal; SemVer range satisfaction via `packages/quickpack/src/semver.zig`;
+//!       root `quickpack.yaml` in-tree refusal (D4(b), exempting `files:`-staged entries);
+//!       and `build.zig.zon` unused `.dependencies` check via `std.zig.Ast`.
+//! - A2: Build command step resolution via cached `zig build -l`:
+//!       `scripts:` resolves against the nearest upward `build.zig`;
+//!       `entrypoints.*.build` and dep `build:` resolve against the package's own `build.zig`
+//!       (or root `build.zig` when a dep has `files:`), with a stale-checked D8 allow table.
+
+const std = @import("std");
+const fsopen = @import("fsopen");
+const qsyaml = @import("qsyaml");
+const semver = @import("semver");
+const manifest_schema = @import("manifest_schema");
+
+pub const OwnedAuxModule = struct {
+    mod: []const u8,
+    pkg: []const u8,
+};
+
+pub const D8AllowEntry = struct {
+    manifest_rel: []const u8,
+    entry_key: []const u8,
+    issue: []const u8,
+};
+
+/// Multi-package generated modules whose producing step reads inputs spanning more than one
+/// package. Single-package generated modules (like `qd_observe_c`) resolve automatically from
+/// `imports.tsv` and must NOT appear here (stale entries fail closed).
+pub const OWNED_AUX_MODULES = [_]OwnedAuxModule{
+    .{ .mod = "qs_fusion_generated", .pkg = "quickgroup-fusion" },
+};
+
+/// D8 allowlist for A2 store-model entries pending user decision. Empty on clean main after
+/// D8 cleanups; any stale row fails closed with `error.StaleAllowlistEntry`.
+pub const D8_BUILD_ALLOWLIST = [_]D8AllowEntry{};
+
+pub const PackageDepsError = error{
+    InvalidImportsTsv,
+    ImportNameConflict,
+    InvalidManifest,
+    InvalidZigSource,
+    UnknownZigImport,
+    MissingManifestDependency,
+    UnusedManifestDependency,
+    DepTargetMissingManifest,
+    DepVersionRangeMismatch,
+    RootInTreeDep,
+    UnusedZonDependency,
+    MissingStoreBuildZig,
+    UnknownBuildStep,
+    BuildListFailed,
+    StaleAllowlistEntry,
+    OutOfMemory,
+};
+
+pub const StepLookupOverride = struct {
+    /// Map from repo-relative build dir (`"."`, `"packages/quickterm"`, ...) to allowed step names.
+    entries: []const Entry,
+
+    pub const Entry = struct {
+        dir_rel: []const u8,
+        steps: []const []const u8,
+    };
+
+    pub fn find(self: StepLookupOverride, dir_rel: []const u8) ?[]const []const u8 {
+        for (self.entries) |e| {
+            if (std.mem.eql(u8, e.dir_rel, dir_rel)) return e.steps;
+        }
+        return null;
+    }
+};
+
+pub const GroupExtraRef = struct {
+    pkg_name: []const u8,
+    target_pkg: []const u8,
+};
+
+pub const CheckOptions = struct {
+    owned_aux_modules: []const OwnedAuxModule = &OWNED_AUX_MODULES,
+    d8_allowlist: []const D8AllowEntry = &D8_BUILD_ALLOWLIST,
+    /// Additional target package names referenced by non-Zig channels (e.g., kernel-group
+    /// C++ `#include` / `.cpp_header` refs already verified by R4) so A1's unused check
+    /// recognizes them as live dependencies.
+    extra_used_refs: []const GroupExtraRef = &.{},
+    /// Composable kernel-group directory names (e.g., `"nax_int8"`, `"nax_bf16"`) where
+    /// `@import("units")` is group-local.
+    tabled_group_dirs: []const []const u8 = &.{},
+    /// Path to `zig` executable for running `zig build -l` in A2.
+    zig_exe: ?[]const u8 = null,
+    /// Scratch cache dir for `zig build -l` (managed by build.zig so package dirs stay clean).
+    zig_cache_dir: ?[]const u8 = null,
+    /// Absolute path to repo root (required when running real `zig build -l`).
+    repo_abs_path: ?[]const u8 = null,
+    /// Optional deterministic step-list override for unit tests (skips spawning `zig build -l`).
+    step_override: ?StepLookupOverride = null,
+    check_stale: bool = true,
+    quiet: bool = false,
+};
+
+fn logFail(quiet: bool, comptime fmt: []const u8, args: anytype) void {
+    if (!quiet) std.debug.print(fmt, args);
+}
+
+fn recordErr(first: *?anyerror, err: anyerror) void {
+    if (first.* == null) first.* = err;
+}
+
+fn fileExistsBeneath(a: std.mem.Allocator, root_fd: fsopen.Fd, dir_rel: []const u8, file_name: []const u8) bool {
+    const joined = if (std.mem.eql(u8, dir_rel, ".") or dir_rel.len == 0)
+        a.dupe(u8, file_name) catch return false
+    else
+        std.fmt.allocPrint(a, "{s}/{s}", .{ dir_rel, file_name }) catch return false;
+    defer a.free(joined);
+    var h = fsopen.openFile(a, root_fd, joined, .{ .source = .project, .max_bytes = std.math.maxInt(u64) }) catch return false;
+    h.close();
+    return true;
+}
+
+fn isDirBeneath(a: std.mem.Allocator, root_fd: fsopen.Fd, rel: []const u8) bool {
+    if (std.mem.eql(u8, rel, ".") or rel.len == 0) return true;
+    var dh = fsopen.openDirBeneath(a, root_fd, rel) catch return false;
+    dh.close();
+    return true;
+}
+
+fn isPackageBoundaryDir(a: std.mem.Allocator, repo_fd: fsopen.Fd, dir_rel: []const u8) bool {
+    if (std.mem.eql(u8, dir_rel, ".") or dir_rel.len == 0) return false;
+    return fileExistsBeneath(a, repo_fd, dir_rel, "quickpack.yaml") or
+        fileExistsBeneath(a, repo_fd, dir_rel, "build.zig.zon") or
+        fileExistsBeneath(a, repo_fd, dir_rel, "build.zig");
+}
+
+/// Resolves a repo-relative file or directory path to its nearest owning package directory
+/// (containing `quickpack.yaml`, `build.zig.zon`, or `build.zig`), or `"."` for root-owned files.
+pub fn owningPackageDir(a: std.mem.Allocator, repo_fd: fsopen.Fd, rel_path: []const u8) ![]u8 {
+    if (std.mem.eql(u8, rel_path, ".") or rel_path.len == 0) return a.dupe(u8, ".");
+    var cur: []const u8 = if (isDirBeneath(a, repo_fd, rel_path))
+        rel_path
+    else
+        (std.fs.path.dirname(rel_path) orelse ".");
+
+    while (cur.len > 0 and !std.mem.eql(u8, cur, ".")) {
+        if (isPackageBoundaryDir(a, repo_fd, cur)) {
+            return a.dupe(u8, cur);
+        }
+        cur = std.fs.path.dirname(cur) orelse ".";
+    }
+    return a.dupe(u8, ".");
+}
+
+pub const ResolvedImportEntry = union(enum) {
+    options,
+    external,
+    single_dir: []u8,
+    multi_generated,
+};
+
+pub const ImportMap = struct {
+    entries: std.StringHashMapUnmanaged(ResolvedImportEntry) = .empty,
+
+    pub fn deinit(self: *ImportMap, a: std.mem.Allocator) void {
+        var it = self.entries.iterator();
+        while (it.next()) |kv| {
+            a.free(kv.key_ptr.*);
+            switch (kv.value_ptr.*) {
+                .single_dir => |d| a.free(d),
+                else => {},
+            }
+        }
+        self.entries.deinit(a);
+    }
+
+    pub fn parseAndValidate(
+        a: std.mem.Allocator,
+        repo_fd: fsopen.Fd,
+        tsv_bytes: []const u8,
+        quiet: bool,
+    ) !ImportMap {
+        const Accum = struct {
+            has_options: bool = false,
+            has_external: bool = false,
+            has_non_generated: bool = false,
+            dirs: std.ArrayListUnmanaged([]u8) = .empty,
+
+            fn addDir(self: *@This(), alloc: std.mem.Allocator, d: []const u8) !void {
+                for (self.dirs.items) |existing| {
+                    if (std.mem.eql(u8, existing, d)) return;
+                }
+                try self.dirs.append(alloc, try alloc.dupe(u8, d));
+            }
+
+            fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+                for (self.dirs.items) |d| alloc.free(d);
+                self.dirs.deinit(alloc);
+            }
+        };
+
+        var accums: std.StringHashMapUnmanaged(Accum) = .empty;
+        defer {
+            var it = accums.iterator();
+            while (it.next()) |kv| {
+                a.free(kv.key_ptr.*);
+                kv.value_ptr.deinit(a);
+            }
+            accums.deinit(a);
+        }
+
+        var line_it = std.mem.splitScalar(u8, tsv_bytes, '\n');
+        while (line_it.next()) |raw_line| {
+            const line = std.mem.trimEnd(u8, raw_line, "\r");
+            if (line.len == 0 or line[0] == '#') continue;
+            var cols = std.mem.splitScalar(u8, line, '\t');
+            const name = cols.next() orelse return error.InvalidImportsTsv;
+            const target = cols.next() orelse return error.InvalidImportsTsv;
+            const gen_s = cols.next() orelse return error.InvalidImportsTsv;
+            if (cols.next() != null or name.len == 0 or target.len == 0) return error.InvalidImportsTsv;
+            const from_gen = if (std.mem.eql(u8, gen_s, "1"))
+                true
+            else if (std.mem.eql(u8, gen_s, "0"))
+                false
+            else
+                return error.InvalidImportsTsv;
+
+            const gop = try accums.getOrPut(a, name);
+            if (!gop.found_existing) {
+                gop.key_ptr.* = try a.dupe(u8, name);
+                gop.value_ptr.* = .{};
+            }
+            if (!from_gen) gop.value_ptr.has_non_generated = true;
+            if (std.mem.eql(u8, target, "<options>")) {
+                gop.value_ptr.has_options = true;
+            } else if (std.mem.eql(u8, target, "<external>")) {
+                gop.value_ptr.has_external = true;
+            } else {
+                const owner_dir = try owningPackageDir(a, repo_fd, target);
+                defer a.free(owner_dir);
+                try gop.value_ptr.addDir(a, owner_dir);
+            }
+        }
+
+        var map: ImportMap = .{};
+        errdefer map.deinit(a);
+
+        var first_err: ?anyerror = null;
+        var it = accums.iterator();
+        while (it.next()) |kv| {
+            const name = kv.key_ptr.*;
+            const acc = kv.value_ptr.*;
+            // `units` keeps R4's group-local rule.
+            if (std.mem.eql(u8, name, "units")) continue;
+
+            const distinct_targets: usize = acc.dirs.items.len +
+                @as(usize, if (acc.has_options) 1 else 0) +
+                @as(usize, if (acc.has_external) 1 else 0);
+
+            if (!acc.has_non_generated) {
+                const val: ResolvedImportEntry = if (acc.has_options and distinct_targets == 1)
+                    .options
+                else if (acc.has_external and distinct_targets == 1)
+                    .external
+                else if (acc.dirs.items.len == 1 and distinct_targets == 1)
+                    .{ .single_dir = try a.dupe(u8, acc.dirs.items[0]) }
+                else
+                    .multi_generated;
+                const k = try a.dupe(u8, name);
+                errdefer a.free(k);
+                try map.entries.put(a, k, val);
+            } else {
+                if (distinct_targets > 1) {
+                    logFail(
+                        quiet,
+                        "[package-deps-check] A1 FAIL import name conflict: '{s}' maps to {d} owners (first='{s}', second='{s}')\n",
+                        .{
+                            name,
+                            distinct_targets,
+                            if (acc.dirs.items.len > 0) acc.dirs.items[0] else "<special>",
+                            if (acc.dirs.items.len > 1) acc.dirs.items[1] else "<special>",
+                        },
+                    );
+                    recordErr(&first_err, error.ImportNameConflict);
+                    continue;
+                }
+                if (acc.dirs.items.len == 1) {
+                    const k = try a.dupe(u8, name);
+                    errdefer a.free(k);
+                    try map.entries.put(a, k, .{ .single_dir = try a.dupe(u8, acc.dirs.items[0]) });
+                } else if (acc.has_external) {
+                    const k = try a.dupe(u8, name);
+                    errdefer a.free(k);
+                    try map.entries.put(a, k, .external);
+                } else if (acc.has_options) {
+                    const k = try a.dupe(u8, name);
+                    errdefer a.free(k);
+                    try map.entries.put(a, k, .options);
+                }
+            }
+        }
+        if (first_err) |e| return e;
+        return map;
+    }
+};
+
+pub fn isTestRelPath(pkg_rel_file: []const u8) bool {
+    if (std.mem.startsWith(u8, pkg_rel_file, "test/") or
+        std.mem.indexOf(u8, pkg_rel_file, "/test/") != null)
+    {
+        return true;
+    }
+    if (std.mem.endsWith(u8, pkg_rel_file, "_test.zig") or
+        std.mem.endsWith(u8, pkg_rel_file, "_tests.zig") or
+        std.mem.eql(u8, pkg_rel_file, "tests.zig") or
+        std.mem.endsWith(u8, pkg_rel_file, "/tests.zig"))
+    {
+        return true;
+    }
+    return false;
+}
+
+const DepEntry = struct {
+    section: []u8,
+    key: []u8,
+    repo: ?[]u8 = null,
+    url: ?[]u8 = null,
+    subdir: ?[]u8 = null,
+    path: ?[]u8 = null,
+    version: ?[]u8 = null,
+    build_cmd: ?[]u8 = null,
+    has_files: bool = false,
+
+    fn deinit(self: *DepEntry, a: std.mem.Allocator) void {
+        a.free(self.section);
+        a.free(self.key);
+        if (self.repo) |s| a.free(s);
+        if (self.url) |s| a.free(s);
+        if (self.subdir) |s| a.free(s);
+        if (self.path) |s| a.free(s);
+        if (self.version) |s| a.free(s);
+        if (self.build_cmd) |s| a.free(s);
+    }
+
+    fn isInTree(self: *const DepEntry) bool {
+        if (self.repo) |r| {
+            return manifest_schema.isQuicksilverRepo(r);
+        }
+        if (self.url) |u| {
+            return manifest_schema.isQuicksilverRepo(u);
+        }
+        if (self.path) |p| {
+            return !std.mem.startsWith(u8, p, "/") and !std.mem.startsWith(u8, p, "..");
+        }
+        if (self.subdir != null) return true;
+        return false;
+    }
+
+    fn inTreeTargetDir(self: *const DepEntry) ?[]const u8 {
+        if (!self.isInTree()) return null;
+        if (self.subdir) |sub| return sub;
+        if (self.path) |p| {
+            var s = p;
+            if (std.mem.startsWith(u8, s, "./")) s = s[2..];
+            return std.mem.trimEnd(u8, s, "/");
+        }
+        return null;
+    }
+};
+
+const NamedCmd = struct {
+    key: []u8,
+    cmd: []u8,
+
+    fn deinit(self: *NamedCmd, a: std.mem.Allocator) void {
+        a.free(self.key);
+        a.free(self.cmd);
+    }
+};
+
+const ManifestRecord = struct {
+    dir_rel: []u8, // "." for root, else "packages/..."
+    manifest_rel: []u8, // "quickpack.yaml" or "packages/.../quickpack.yaml"
+    pkg_name: []u8,
+    pkg_version: []u8,
+    deps: std.ArrayListUnmanaged(DepEntry) = .empty,
+    scripts: std.ArrayListUnmanaged(NamedCmd) = .empty,
+    entrypoint_builds: std.ArrayListUnmanaged(NamedCmd) = .empty,
+    non_test_refs: std.StringHashMapUnmanaged([]u8) = .empty, // target_pkg_name -> example file
+    all_refs: std.StringHashMapUnmanaged(void) = .empty, // target_pkg_name (includes test + extra)
+
+    fn deinit(self: *ManifestRecord, a: std.mem.Allocator) void {
+        a.free(self.dir_rel);
+        a.free(self.manifest_rel);
+        a.free(self.pkg_name);
+        a.free(self.pkg_version);
+        for (self.deps.items) |*d| d.deinit(a);
+        self.deps.deinit(a);
+        for (self.scripts.items) |*s| s.deinit(a);
+        self.scripts.deinit(a);
+        for (self.entrypoint_builds.items) |*e| e.deinit(a);
+        self.entrypoint_builds.deinit(a);
+        {
+            var it = self.non_test_refs.iterator();
+            while (it.next()) |kv| {
+                a.free(kv.key_ptr.*);
+                a.free(kv.value_ptr.*);
+            }
+            self.non_test_refs.deinit(a);
+        }
+        {
+            var it = self.all_refs.keyIterator();
+            while (it.next()) |k| a.free(k.*);
+            self.all_refs.deinit(a);
+        }
+    }
+
+    fn recordRef(self: *ManifestRecord, a: std.mem.Allocator, target_pkg: []const u8, file: []const u8, is_test: bool) !void {
+        if (std.mem.eql(u8, target_pkg, self.pkg_name)) return;
+        const gop_all = try self.all_refs.getOrPut(a, target_pkg);
+        if (!gop_all.found_existing) {
+            gop_all.key_ptr.* = try a.dupe(u8, target_pkg);
+        }
+        if (!is_test) {
+            const gop_nt = try self.non_test_refs.getOrPut(a, target_pkg);
+            if (!gop_nt.found_existing) {
+                gop_nt.key_ptr.* = try a.dupe(u8, target_pkg);
+                gop_nt.value_ptr.* = try a.dupe(u8, file);
+            }
+        }
+    }
+
+    fn hasDeclaredDepName(self: *const ManifestRecord, target_pkg: []const u8) bool {
+        for (self.deps.items) |d| {
+            if (std.mem.eql(u8, d.key, target_pkg)) return true;
+        }
+        return false;
+    }
+};
+
+fn parseManifestRecord(
+    a: std.mem.Allocator,
+    dir_rel: []const u8,
+    manifest_rel: []const u8,
+    yaml_bytes: []const u8,
+) !ManifestRecord {
+    var doc = qsyaml.parse(a, yaml_bytes, .{}) catch return error.InvalidManifest;
+    defer doc.deinit();
+
+    const root_map = doc.asMap(null) catch return error.InvalidManifest;
+    const pkg_map = (root_map.getOptionalMap("package", null) catch return error.InvalidManifest) orelse
+        return error.InvalidManifest;
+    const pkg_name = (pkg_map.getOptionalString("name", null) catch return error.InvalidManifest) orelse
+        return error.InvalidManifest;
+    const pkg_version = (pkg_map.getOptionalString("version", null) catch return error.InvalidManifest) orelse
+        "0.0.0";
+
+    var rec: ManifestRecord = .{
+        .dir_rel = try a.dupe(u8, dir_rel),
+        .manifest_rel = try a.dupe(u8, manifest_rel),
+        .pkg_name = try a.dupe(u8, pkg_name),
+        .pkg_version = try a.dupe(u8, pkg_version),
+    };
+    errdefer rec.deinit(a);
+
+    for (manifest_schema.DEP_SECTION_KEYS) |sec_name| {
+        if (root_map.entries.get(sec_name)) |sec_node| {
+            if (sec_node.isNull()) continue;
+            const sec_map = switch (sec_node) {
+                .map => |m| m,
+                else => return error.InvalidManifest,
+            };
+            var it = sec_map.entries.iterator();
+            while (it.next()) |kv| {
+                var dep: DepEntry = .{
+                    .section = try a.dupe(u8, sec_name),
+                    .key = try a.dupe(u8, kv.key_ptr.*),
+                };
+                errdefer dep.deinit(a);
+
+                if (kv.value_ptr.* == .map) {
+                    const dm = kv.value_ptr.map;
+                    if (dm.getOptionalString("repo", null) catch return error.InvalidManifest) |s| {
+                        dep.repo = try a.dupe(u8, s);
+                    }
+                    if (dm.getOptionalString("url", null) catch return error.InvalidManifest) |s| {
+                        dep.url = try a.dupe(u8, s);
+                    }
+                    if (dm.getOptionalString("subdir", null) catch return error.InvalidManifest) |s| {
+                        dep.subdir = try a.dupe(u8, s);
+                    }
+                    if (dm.getOptionalString("path", null) catch return error.InvalidManifest) |s| {
+                        dep.path = try a.dupe(u8, s);
+                    }
+                    if (dm.getOptionalString("version", null) catch return error.InvalidManifest) |s| {
+                        dep.version = try a.dupe(u8, s);
+                    }
+                    if (dm.getOptionalString("build", null) catch return error.InvalidManifest) |s| {
+                        dep.build_cmd = try a.dupe(u8, s);
+                    }
+                    if (dm.getOptionalList("files", null) catch null) |flist| {
+                        if (flist.len > 0) dep.has_files = true;
+                    }
+                } else if (kv.value_ptr.* == .scalar) {
+                    if (kv.value_ptr.asString(kv.key_ptr.*, null) catch null) |shorthand| {
+                        if (manifest_schema.isQuicksilverRepo(shorthand)) {
+                            dep.repo = try a.dupe(u8, shorthand);
+                            if (std.mem.indexOf(u8, shorthand, "//")) |dbl| {
+                                var sub = shorthand[dbl + 2 ..];
+                                if (std.mem.indexOfScalar(u8, sub, '@')) |at| {
+                                    const ver_part = sub[at + 1 ..];
+                                    if (ver_part.len > 0 and (ver_part[0] == '^' or ver_part[0] == '~' or std.ascii.isDigit(ver_part[0]))) {
+                                        dep.version = try a.dupe(u8, ver_part);
+                                    }
+                                    sub = sub[0..at];
+                                }
+                                if (sub.len > 0) dep.subdir = try a.dupe(u8, sub);
+                            }
+                        } else if (std.mem.startsWith(u8, shorthand, "path:")) {
+                            dep.path = try a.dupe(u8, shorthand["path:".len..]);
+                        }
+                    }
+                }
+                try rec.deps.append(a, dep);
+            }
+        }
+    }
+
+    if (root_map.entries.get("scripts")) |snode| {
+        if (!snode.isNull()) {
+            const smap = switch (snode) {
+                .map => |m| m,
+                else => return error.InvalidManifest,
+            };
+            var it = smap.entries.iterator();
+            while (it.next()) |kv| {
+                const cmd = kv.value_ptr.asString(kv.key_ptr.*, null) catch continue;
+                try rec.scripts.append(a, .{
+                    .key = try a.dupe(u8, kv.key_ptr.*),
+                    .cmd = try a.dupe(u8, cmd),
+                });
+            }
+        }
+    }
+
+    if (root_map.entries.get("entrypoints")) |enode| {
+        if (!enode.isNull()) {
+            const emap = switch (enode) {
+                .map => |m| m,
+                else => return error.InvalidManifest,
+            };
+            var it = emap.entries.iterator();
+            while (it.next()) |kv| {
+                if (kv.value_ptr.* != .map) continue;
+                const em = kv.value_ptr.map;
+                if (em.getOptionalString("build", null) catch return error.InvalidManifest) |bcmd| {
+                    try rec.entrypoint_builds.append(a, .{
+                        .key = try a.dupe(u8, kv.key_ptr.*),
+                        .cmd = try a.dupe(u8, bcmd),
+                    });
+                }
+            }
+        }
+    }
+
+    return rec;
+}
+
+fn shouldSkipWalkDir(name: []const u8) bool {
+    return std.mem.eql(u8, name, ".git") or
+        std.mem.eql(u8, name, ".zig-cache") or
+        std.mem.eql(u8, name, "zig-out") or
+        std.mem.eql(u8, name, ".quickpack") or
+        std.mem.eql(u8, name, "zig-pkg");
+}
+
+fn discoverFiles(
+    a: std.mem.Allocator,
+    dir_fd: fsopen.Fd,
+    prefix: []const u8,
+    target_filename: []const u8,
+    out_dirs: *std.ArrayListUnmanaged([]u8),
+) !void {
+    var it = try fsopen.iterate(a, dir_fd);
+    defer it.deinit();
+    while (try it.next()) |ent| {
+        if (shouldSkipWalkDir(ent.name)) continue;
+        if (ent.kind == .file and std.mem.eql(u8, ent.name, target_filename)) {
+            const dir_str = if (prefix.len == 0) "." else prefix;
+            try out_dirs.append(a, try a.dupe(u8, dir_str));
+        } else if (ent.kind == .directory) {
+            const child_rel = if (prefix.len == 0)
+                try a.dupe(u8, ent.name)
+            else
+                try std.fmt.allocPrint(a, "{s}/{s}", .{ prefix, ent.name });
+            defer a.free(child_rel);
+            var sub = fsopen.openDirBeneath(a, dir_fd, ent.name) catch continue;
+            defer sub.close();
+            try discoverFiles(a, sub.fd, child_rel, target_filename, out_dirs);
+        }
+    }
+}
+
+const TokenSpan = struct { start: u32, end: u32 };
+
+fn inSpans(spans: []const TokenSpan, tok: u32) bool {
+    for (spans) |sp| {
+        if (tok >= sp.start and tok <= sp.end) return true;
+    }
+    return false;
+}
+
+fn parseZigAst(a: std.mem.Allocator, bytes: []const u8) !struct { src_z: [:0]u8, tree: std.zig.Ast } {
+    const src_z = try a.allocSentinel(u8, bytes.len, 0);
+    errdefer a.free(src_z);
+    @memcpy(src_z, bytes);
+    var tree = try std.zig.Ast.parse(a, src_z, .{ .mode = .zig });
+    errdefer tree.deinit(a);
+    if (tree.errors.len != 0) return error.InvalidZigSource;
+    return .{ .src_z = src_z, .tree = tree };
+}
+
+fn collectTestSpans(a: std.mem.Allocator, tree: *const std.zig.Ast) !std.ArrayListUnmanaged(TokenSpan) {
+    var spans: std.ArrayListUnmanaged(TokenSpan) = .empty;
+    errdefer spans.deinit(a);
+    const n_toks = tree.tokens.len;
+    var ti: usize = 0;
+    while (ti < n_toks) : (ti += 1) {
+        const tok: u32 = @intCast(ti);
+        if (tree.tokenTag(tok) != .keyword_test) continue;
+        var j: usize = ti + 1;
+        while (j < n_toks and tree.tokenTag(@intCast(j)) != .l_brace) : (j += 1) {}
+        if (j >= n_toks) break;
+        var depth: usize = 1;
+        j += 1;
+        while (j < n_toks and depth > 0) : (j += 1) {
+            const jt = tree.tokenTag(@intCast(j));
+            if (jt == .l_brace) depth += 1 else if (jt == .r_brace) depth -= 1;
+        }
+        const end_tok: u32 = @intCast(if (j > 0) j - 1 else ti);
+        try spans.append(a, .{ .start = tok, .end = end_tok });
+        ti = end_tok;
+    }
+    return spans;
+}
+
+fn scanPackageZigFiles(
+    a: std.mem.Allocator,
+    dir_fd: fsopen.Fd,
+    pkg_rel_prefix: []const u8,
+    rec: *ManifestRecord,
+    dir_to_pkg_name: *const std.StringHashMapUnmanaged([]const u8),
+    import_map: *const ImportMap,
+    opts: CheckOptions,
+    aux_hits: []usize,
+    first_err: *?anyerror,
+) !void {
+    var it = try fsopen.iterate(a, dir_fd);
+    defer it.deinit();
+    while (try it.next()) |ent| {
+        if (shouldSkipWalkDir(ent.name)) continue;
+        const rel = if (pkg_rel_prefix.len == 0)
+            try a.dupe(u8, ent.name)
+        else
+            try std.fmt.allocPrint(a, "{s}/{s}", .{ pkg_rel_prefix, ent.name });
+        defer a.free(rel);
+
+        if (ent.kind == .directory) {
+            var sub = fsopen.openDirBeneath(a, dir_fd, ent.name) catch continue;
+            defer sub.close();
+            // Do not descend into nested packages that have their own quickpack.yaml.
+            if (fileExistsBeneath(a, sub.fd, ".", "quickpack.yaml")) continue;
+            try scanPackageZigFiles(a, sub.fd, rel, rec, dir_to_pkg_name, import_map, opts, aux_hits, first_err);
+            continue;
+        }
+        if (ent.kind != .file or !std.mem.endsWith(u8, ent.name, ".zig")) continue;
+        // Skip package's own `build.zig` (checked separately by A1 zon-unused).
+        if (std.mem.eql(u8, rel, "build.zig")) continue;
+
+        const bytes = try fsopen.readAlloc(a, dir_fd, ent.name, .{ .source = .project, .max_bytes = 4 * 1024 * 1024 });
+        defer a.free(bytes);
+
+        var parsed = parseZigAst(a, bytes) catch |err| {
+            logFail(opts.quiet, "[package-deps-check] A1 FAIL {s}/{s}: invalid Zig syntax\n", .{ rec.dir_rel, rel });
+            recordErr(first_err, err);
+            continue;
+        };
+        defer {
+            parsed.tree.deinit(a);
+            a.free(parsed.src_z);
+        }
+        const tree = &parsed.tree;
+        var test_spans = try collectTestSpans(a, tree);
+        defer test_spans.deinit(a);
+
+        const file_is_test = isTestRelPath(rel);
+        const n_toks = tree.tokens.len;
+        var ti: usize = 0;
+        while (ti < n_toks) : (ti += 1) {
+            const tok: u32 = @intCast(ti);
+            if (tree.tokenTag(tok) != .builtin or !std.mem.eql(u8, tree.tokenSlice(tok), "@import")) continue;
+            if (ti + 3 >= n_toks or tree.tokenTag(tok + 1) != .l_paren or tree.tokenTag(tok + 2) != .string_literal) continue;
+            if (!(tree.tokenTag(tok + 3) == .r_paren or
+                (ti + 4 < n_toks and tree.tokenTag(tok + 3) == .comma and tree.tokenTag(tok + 4) == .r_paren)))
+            {
+                continue;
+            }
+            const raw = tree.tokenSlice(tok + 2);
+            const mod_name = std.zig.string_literal.parseAlloc(a, raw) catch {
+                recordErr(first_err, error.InvalidZigSource);
+                continue;
+            };
+            defer a.free(mod_name);
+
+            const is_test_import = file_is_test or inSpans(test_spans.items, tok);
+            const full_rel = try std.fmt.allocPrint(a, "{s}/{s}", .{ rec.dir_rel, rel });
+            defer a.free(full_rel);
+
+            // Builtins and relative `.zig` files.
+            if (std.mem.eql(u8, mod_name, "std") or
+                std.mem.eql(u8, mod_name, "builtin") or
+                std.mem.eql(u8, mod_name, "root") or
+                std.mem.eql(u8, mod_name, "quicksilver") or
+                std.mem.endsWith(u8, mod_name, ".zig"))
+            {
+                ti += 3;
+                continue;
+            }
+            // Group-local `units`.
+            if (std.mem.eql(u8, mod_name, "units")) {
+                var is_tabled = false;
+                if (std.mem.startsWith(u8, rec.dir_rel, "packages/groups/")) {
+                    const gdir = rec.dir_rel["packages/groups/".len..];
+                    for (opts.tabled_group_dirs) |tg| {
+                        if (std.mem.eql(u8, gdir, tg)) {
+                            is_tabled = true;
+                            break;
+                        }
+                    }
+                }
+                if (is_tabled) {
+                    ti += 3;
+                    continue;
+                }
+            }
+
+            if (import_map.entries.get(mod_name)) |resolved| {
+                switch (resolved) {
+                    .options => {},
+                    .external => {
+                        try rec.recordRef(a, mod_name, full_rel, is_test_import);
+                    },
+                    .single_dir => |owner_dir| {
+                        if (std.mem.eql(u8, owner_dir, ".") or std.mem.eql(u8, owner_dir, rec.dir_rel)) {
+                            // Root-owned or self-import.
+                        } else if (dir_to_pkg_name.get(owner_dir)) |target_pkg_name| {
+                            try rec.recordRef(a, target_pkg_name, full_rel, is_test_import);
+                        } else {
+                            // Owned by a Zig-only package with no quickpack.yaml (e.g. fsopen, qsenv, qsyaml).
+                        }
+                    },
+                    .multi_generated => {
+                        var found_aux = false;
+                        for (opts.owned_aux_modules, 0..) |aux, ai| {
+                            if (std.mem.eql(u8, mod_name, aux.mod)) {
+                                aux_hits[ai] += 1;
+                                try rec.recordRef(a, aux.pkg, full_rel, is_test_import);
+                                found_aux = true;
+                                break;
+                            }
+                        }
+                        if (!found_aux) {
+                            logFail(
+                                opts.quiet,
+                                "[package-deps-check] A1 FAIL {s}: multi-package generated @import(\"{s}\") has no OWNED_AUX_MODULES row\n",
+                                .{ full_rel, mod_name },
+                            );
+                            recordErr(first_err, error.UnknownZigImport);
+                        }
+                    },
+                }
+            } else {
+                logFail(
+                    opts.quiet,
+                    "[package-deps-check] A1 FAIL {s}: unknown @import(\"{s}\") not in configured build graph\n",
+                    .{ full_rel, mod_name },
+                );
+                recordErr(first_err, error.UnknownZigImport);
+            }
+            ti += 3;
+        }
+    }
+}
+
+/// Parse `.dependencies = .{ .<name> = ... }` keys from a `build.zig.zon` file using `std.zig.Ast`.
+pub fn parseZonDepKeys(a: std.mem.Allocator, zon_bytes: []const u8) ![][]u8 {
+    const src_z = try a.allocSentinel(u8, zon_bytes.len, 0);
+    defer a.free(src_z);
+    @memcpy(src_z, zon_bytes);
+    var tree = try std.zig.Ast.parse(a, src_z, .{ .mode = .zon });
+    defer tree.deinit(a);
+    if (tree.errors.len != 0) return error.InvalidZigSource;
+
+    var keys: std.ArrayListUnmanaged([]u8) = .empty;
+    errdefer {
+        for (keys.items) |k| a.free(k);
+        keys.deinit(a);
+    }
+
+    const n_toks = tree.tokens.len;
+    var ti: usize = 0;
+    while (ti + 4 < n_toks) : (ti += 1) {
+        const tok: u32 = @intCast(ti);
+        if (tree.tokenTag(tok) == .period and
+            tree.tokenTag(tok + 1) == .identifier and
+            std.mem.eql(u8, tree.tokenSlice(tok + 1), "dependencies") and
+            tree.tokenTag(tok + 2) == .equal and
+            tree.tokenTag(tok + 3) == .period and
+            tree.tokenTag(tok + 4) == .l_brace)
+        {
+            var j: usize = ti + 5;
+            var depth: usize = 1;
+            while (j < n_toks and depth > 0) : (j += 1) {
+                const jt = tree.tokenTag(@intCast(j));
+                if (jt == .l_brace) {
+                    depth += 1;
+                } else if (jt == .r_brace) {
+                    depth -= 1;
+                } else if (depth == 1 and jt == .period and j + 2 < n_toks and
+                    tree.tokenTag(@intCast(j + 1)) == .identifier and
+                    tree.tokenTag(@intCast(j + 2)) == .equal)
+                {
+                    const raw_ident = tree.tokenSlice(@intCast(j + 1));
+                    const unquoted = if (std.mem.startsWith(u8, raw_ident, "@\"") and raw_ident.len >= 3)
+                        std.zig.string_literal.parseAlloc(a, raw_ident[1..]) catch return error.InvalidZigSource
+                    else
+                        try a.dupe(u8, raw_ident);
+                    try keys.append(a, unquoted);
+                }
+            }
+            break;
+        }
+    }
+    return keys.toOwnedSlice(a);
+}
+
+/// Scan a `build.zig` file via `std.zig.Ast` for dependency names used in
+/// `*.dependency("name", ...)`, `*.lazyDependency("name", ...)`, or `@import("name")`.
+pub fn collectBuildZigUsedDeps(a: std.mem.Allocator, build_bytes: []const u8) !std.StringHashMapUnmanaged(void) {
+    var parsed = try parseZigAst(a, build_bytes);
+    defer {
+        parsed.tree.deinit(a);
+        a.free(parsed.src_z);
+    }
+    const tree = &parsed.tree;
+    const n_toks = tree.tokens.len;
+
+    var used: std.StringHashMapUnmanaged(void) = .empty;
+    errdefer {
+        var it = used.keyIterator();
+        while (it.next()) |k| a.free(k.*);
+        used.deinit(a);
+    }
+
+    var ti: usize = 0;
+    while (ti + 3 < n_toks) : (ti += 1) {
+        const tok: u32 = @intCast(ti);
+        const tag = tree.tokenTag(tok);
+        const is_dep_call = (tag == .period and
+            tree.tokenTag(tok + 1) == .identifier and
+            (std.mem.eql(u8, tree.tokenSlice(tok + 1), "dependency") or
+                std.mem.eql(u8, tree.tokenSlice(tok + 1), "lazyDependency")) and
+            ti + 4 < n_toks and
+            tree.tokenTag(tok + 2) == .l_paren and
+            tree.tokenTag(tok + 3) == .string_literal);
+
+        if (is_dep_call) {
+            const name = std.zig.string_literal.parseAlloc(a, tree.tokenSlice(tok + 3)) catch continue;
+            const gop = try used.getOrPut(a, name);
+            if (gop.found_existing) a.free(name) else gop.key_ptr.* = name;
+            ti += 3;
+            continue;
+        }
+
+        const is_import = (tag == .builtin and
+            std.mem.eql(u8, tree.tokenSlice(tok), "@import") and
+            tree.tokenTag(tok + 1) == .l_paren and
+            tree.tokenTag(tok + 2) == .string_literal);
+        if (is_import) {
+            const name = std.zig.string_literal.parseAlloc(a, tree.tokenSlice(tok + 2)) catch continue;
+            const gop = try used.getOrPut(a, name);
+            if (gop.found_existing) a.free(name) else gop.key_ptr.* = name;
+            ti += 2;
+        }
+    }
+    return used;
+}
+
+/// Extract step names from a `zig build ...` command string.
+/// Returns `null` if `cmd` does not invoke `zig build`.
+/// Returns an empty slice when `zig build` targets only the default `install` step.
+pub fn extractZigBuildSteps(a: std.mem.Allocator, cmd: []const u8) !?[][]u8 {
+    var it = std.mem.tokenizeAny(u8, cmd, " \t");
+    const first = it.next() orelse return null;
+    if (!std.mem.eql(u8, first, "zig")) return null;
+    const second = it.next() orelse return null;
+    if (!std.mem.eql(u8, second, "build")) return null;
+
+    var steps: std.ArrayListUnmanaged([]u8) = .empty;
+    errdefer {
+        for (steps.items) |s| a.free(s);
+        steps.deinit(a);
+    }
+
+    var skip_next = false;
+    while (it.next()) |tok| {
+        if (skip_next) {
+            skip_next = false;
+            continue;
+        }
+        if (std.mem.eql(u8, tok, "--") or
+            std.mem.eql(u8, tok, "&&") or
+            std.mem.eql(u8, tok, "||") or
+            std.mem.eql(u8, tok, ";") or
+            std.mem.eql(u8, tok, "|"))
+        {
+            break;
+        }
+        if (tok.len > 0 and tok[0] == '-') {
+            // Options taking a separate following argument.
+            if (std.mem.eql(u8, tok, "--cache-dir") or
+                std.mem.eql(u8, tok, "--global-cache-dir") or
+                std.mem.eql(u8, tok, "--prefix") or
+                std.mem.eql(u8, tok, "--build-file") or
+                std.mem.eql(u8, tok, "--summary") or
+                std.mem.eql(u8, tok, "-p"))
+            {
+                skip_next = true;
+            }
+            continue;
+        }
+        try steps.append(a, try a.dupe(u8, tok));
+    }
+    return try steps.toOwnedSlice(a);
+}
+
+/// Parse the output of `zig build -l` into a list of step names.
+pub fn parseZigBuildListOutput(a: std.mem.Allocator, stdout: []const u8) ![][]u8 {
+    var steps: std.ArrayListUnmanaged([]u8) = .empty;
+    errdefer {
+        for (steps.items) |s| a.free(s);
+        steps.deinit(a);
+    }
+    var it = std.mem.splitScalar(u8, stdout, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (line.len < 3) continue;
+        // `zig build -l` indents every step line with two leading spaces:
+        //   install (default)            Copy build artifacts to prefix path
+        //   test                         Run unit tests
+        if (line[0] != ' ' or line[1] != ' ' or line[2] == ' ') continue;
+        const rest = line[2..];
+        const end = std.mem.indexOfAny(u8, rest, " \t") orelse rest.len;
+        if (end == 0) continue;
+        try steps.append(a, try a.dupe(u8, rest[0..end]));
+    }
+    return steps.toOwnedSlice(a);
+}
+
+const StepCache = struct {
+    map: std.StringHashMapUnmanaged([][]u8) = .empty,
+
+    fn deinit(self: *StepCache, a: std.mem.Allocator) void {
+        var it = self.map.iterator();
+        while (it.next()) |kv| {
+            a.free(kv.key_ptr.*);
+            for (kv.value_ptr.*) |s| a.free(s);
+            a.free(kv.value_ptr.*);
+        }
+        self.map.deinit(a);
+    }
+
+    fn hasStep(
+        self: *StepCache,
+        a: std.mem.Allocator,
+        io: std.Io,
+        dir_rel: []const u8,
+        step_name: []const u8,
+        opts: CheckOptions,
+    ) !bool {
+        if (opts.step_override) |ov| {
+            const list = ov.find(dir_rel) orelse return false;
+            for (list) |s| {
+                if (std.mem.eql(u8, s, step_name)) return true;
+            }
+            return false;
+        }
+
+        const cached = self.map.get(dir_rel) orelse blk: {
+            const zig_exe = opts.zig_exe orelse "zig";
+            const repo_abs = opts.repo_abs_path orelse ".";
+            const target_dir = if (std.mem.eql(u8, dir_rel, "."))
+                try a.dupe(u8, repo_abs)
+            else
+                try std.fmt.allocPrint(a, "{s}/{s}", .{ repo_abs, dir_rel });
+            defer a.free(target_dir);
+
+            const build_file = try std.fmt.allocPrint(a, "{s}/build.zig", .{target_dir});
+            defer a.free(build_file);
+
+            var cmd_args: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer cmd_args.deinit(a);
+            try cmd_args.appendSlice(a, &.{ zig_exe, "build", "--build-file", build_file });
+            if (opts.zig_cache_dir) |cdir| {
+                try cmd_args.appendSlice(a, &.{ "--cache-dir", cdir });
+            }
+            try cmd_args.append(a, "-l");
+            if (std.mem.eql(u8, dir_rel, ".")) {
+                try cmd_args.append(a, "-Dprecompile-metal=false");
+            }
+
+            const res = std.process.run(a, io, .{
+                .argv = cmd_args.items,
+                .stdout_limit = .limited(2 * 1024 * 1024),
+                .stderr_limit = .limited(1024 * 1024),
+            }) catch return error.BuildListFailed;
+            defer a.free(res.stdout);
+            defer a.free(res.stderr);
+
+            if (res.term != .exited or res.term.exited != 0) {
+                logFail(
+                    opts.quiet,
+                    "[package-deps-check] A2 FAIL `zig build -l` in '{s}' failed:\n{s}\n",
+                    .{ dir_rel, res.stderr },
+                );
+                return error.BuildListFailed;
+            }
+            const parsed = try parseZigBuildListOutput(a, res.stdout);
+            errdefer {
+                for (parsed) |s| a.free(s);
+                a.free(parsed);
+            }
+            const k = try a.dupe(u8, dir_rel);
+            errdefer a.free(k);
+            try self.map.put(a, k, parsed);
+            break :blk parsed;
+        };
+
+        for (cached) |s| {
+            if (std.mem.eql(u8, s, step_name)) return true;
+        }
+        return false;
+    }
+};
+
+fn nearestUpwardBuildDir(a: std.mem.Allocator, repo_fd: fsopen.Fd, start_dir_rel: []const u8) !?[]u8 {
+    var cur: []const u8 = start_dir_rel;
+    while (true) {
+        if (fileExistsBeneath(a, repo_fd, cur, "build.zig")) {
+            return try a.dupe(u8, cur);
+        }
+        if (std.mem.eql(u8, cur, ".") or cur.len == 0) break;
+        cur = std.fs.path.dirname(cur) orelse ".";
+    }
+    return null;
+}
+
+fn matchD8Allow(d8: []const D8AllowEntry, hits: []usize, manifest_rel: []const u8, entry_key: []const u8) bool {
+    for (d8, 0..) |row, i| {
+        if (std.mem.eql(u8, row.manifest_rel, manifest_rel) and std.mem.eql(u8, row.entry_key, entry_key)) {
+            hits[i] += 1;
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn checkRepoPackageDeps(
+    a: std.mem.Allocator,
+    io: std.Io,
+    repo_fd: fsopen.Fd,
+    imports_tsv_bytes: []const u8,
+    opts: CheckOptions,
+) !void {
+    var first_err: ?anyerror = null;
+
+    // 1. Parse and validate global import map (including global conflict check).
+    var import_map = ImportMap.parseAndValidate(a, repo_fd, imports_tsv_bytes, opts.quiet) catch |err| {
+        return err;
+    };
+    defer import_map.deinit(a);
+
+    // 2. Discover root + all `packages/**/quickpack.yaml`.
+    var manifest_dirs: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (manifest_dirs.items) |d| a.free(d);
+        manifest_dirs.deinit(a);
+    }
+    if (fileExistsBeneath(a, repo_fd, ".", "quickpack.yaml")) {
+        try manifest_dirs.append(a, try a.dupe(u8, "."));
+    }
+    if (isDirBeneath(a, repo_fd, "packages")) {
+        var pkg_root = try fsopen.openDirBeneath(a, repo_fd, "packages");
+        defer pkg_root.close();
+        try discoverFiles(a, pkg_root.fd, "packages", "quickpack.yaml", &manifest_dirs);
+    }
+
+    std.mem.sort([]u8, manifest_dirs.items, {}, struct {
+        fn less(_: void, x: []u8, y: []u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.less);
+
+    var manifests: std.ArrayListUnmanaged(ManifestRecord) = .empty;
+    defer {
+        for (manifests.items) |*m| m.deinit(a);
+        manifests.deinit(a);
+    }
+    var dir_to_pkg_name: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer dir_to_pkg_name.deinit(a);
+    var pkg_name_to_idx: std.StringHashMapUnmanaged(usize) = .empty;
+    defer pkg_name_to_idx.deinit(a);
+
+    for (manifest_dirs.items) |dir_rel| {
+        const m_rel = if (std.mem.eql(u8, dir_rel, "."))
+            try a.dupe(u8, "quickpack.yaml")
+        else
+            try std.fmt.allocPrint(a, "{s}/quickpack.yaml", .{dir_rel});
+        defer a.free(m_rel);
+
+        const yaml_bytes = try fsopen.readAlloc(a, repo_fd, m_rel, .{ .source = .project, .max_bytes = 1024 * 1024 });
+        defer a.free(yaml_bytes);
+
+        const rec = parseManifestRecord(a, dir_rel, m_rel, yaml_bytes) catch |err| {
+            logFail(opts.quiet, "[package-deps-check] A1 FAIL {s}: invalid quickpack.yaml ({s})\n", .{ m_rel, @errorName(err) });
+            return err;
+        };
+        const idx = manifests.items.len;
+        try manifests.append(a, rec);
+        try dir_to_pkg_name.put(a, manifests.items[idx].dir_rel, manifests.items[idx].pkg_name);
+        try pkg_name_to_idx.put(a, manifests.items[idx].pkg_name, idx);
+    }
+
+    // Seed extra non-Zig refs (e.g. R4 C++ `#include` and `.cpp_header` refs for kernel groups).
+    for (opts.extra_used_refs) |er| {
+        if (pkg_name_to_idx.get(er.pkg_name)) |idx| {
+            try manifests.items[idx].recordRef(a, er.target_pkg, "<r4-non-zig>", false);
+        }
+    }
+
+    const aux_hits = try a.alloc(usize, opts.owned_aux_modules.len);
+    defer a.free(aux_hits);
+    @memset(aux_hits, 0);
+
+    const d8_hits = try a.alloc(usize, opts.d8_allowlist.len);
+    defer a.free(d8_hits);
+    @memset(d8_hits, 0);
+
+    // 3. A1 scan of Zig sources inside every package under `packages/` that has `quickpack.yaml`.
+    for (manifests.items) |*rec| {
+        if (std.mem.eql(u8, rec.dir_rel, ".")) continue;
+        var pdir = try fsopen.openDirBeneath(a, repo_fd, rec.dir_rel);
+        defer pdir.close();
+        try scanPackageZigFiles(a, pdir.fd, "", rec, &dir_to_pkg_name, &import_map, opts, aux_hits, &first_err);
+    }
+
+    // 4. A1 manifest edge validation (root rule, no-manifest, semver range, missing, unused).
+    for (manifests.items) |*rec| {
+        const is_root = std.mem.eql(u8, rec.dir_rel, ".");
+
+        for (rec.deps.items) |dep| {
+            // 4a. Root in-tree rule (D4(b)).
+            if (is_root) {
+                if (dep.isInTree()) {
+                    if (dep.has_files) {
+                        // Staged in-tree dep (`files:`), covered by E4.
+                    } else if (matchD8Allow(opts.d8_allowlist, d8_hits, rec.manifest_rel, dep.key)) {
+                        // Waived by D8 allow row.
+                    } else {
+                        logFail(
+                            opts.quiet,
+                            "[package-deps-check] A1 FAIL {s}: root in-tree dependency '{s}.{s}' is forbidden under D4(b) (add files: stage or remove)\n",
+                            .{ rec.manifest_rel, dep.section, dep.key },
+                        );
+                        recordErr(&first_err, error.RootInTreeDep);
+                    }
+                }
+                continue;
+            }
+
+            // 4b. Target manifest existence & SemVer range check for in-tree deps.
+            if (dep.inTreeTargetDir()) |target_dir| {
+                const target_pkg_name = dir_to_pkg_name.get(target_dir);
+                if (target_pkg_name == null) {
+                    logFail(
+                        opts.quiet,
+                        "[package-deps-check] A1 FAIL {s}: dependency '{s}.{s}' targets '{s}' which has no quickpack.yaml (no-manifest)\n",
+                        .{ rec.manifest_rel, dep.section, dep.key, target_dir },
+                    );
+                    recordErr(&first_err, error.DepTargetMissingManifest);
+                } else if (dep.version) |ver_range| {
+                    const target_idx = pkg_name_to_idx.get(target_pkg_name.?).?;
+                    const target_ver = manifests.items[target_idx].pkg_version;
+                    const ok = semver.satisfies(a, target_ver, ver_range) catch false;
+                    if (!ok) {
+                        logFail(
+                            opts.quiet,
+                            "[package-deps-check] A1 FAIL {s}: dependency '{s}.{s}' range '{s}' excludes target version '{s}'\n",
+                            .{ rec.manifest_rel, dep.section, dep.key, ver_range, target_ver },
+                        );
+                        recordErr(&first_err, error.DepVersionRangeMismatch);
+                    }
+                }
+            }
+
+            // 4c. Unused check (must match at least one import, test imports included, or R4 ref).
+            if (!rec.all_refs.contains(dep.key)) {
+                logFail(
+                    opts.quiet,
+                    "[package-deps-check] A1 FAIL {s}: unused dependency '{s}.{s}' (never imported or included by package)\n",
+                    .{ rec.manifest_rel, dep.section, dep.key },
+                );
+                recordErr(&first_err, error.UnusedManifestDependency);
+            }
+        }
+
+        // 4d. Missing check (non-test imports only).
+        if (!is_root) {
+            var it = rec.non_test_refs.iterator();
+            while (it.next()) |kv| {
+                const target_pkg = kv.key_ptr.*;
+                const src_file = kv.value_ptr.*;
+                if (!rec.hasDeclaredDepName(target_pkg)) {
+                    logFail(
+                        opts.quiet,
+                        "[package-deps-check] A1 FAIL {s}: missing dependency '{s}' imported by non-test source {s}\n",
+                        .{ rec.manifest_rel, target_pkg, src_file },
+                    );
+                    recordErr(&first_err, error.MissingManifestDependency);
+                }
+            }
+        }
+    }
+
+    // 5. A1 `build.zig.zon` unused dependency check (root + all packages/**).
+    {
+        var zon_dirs: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (zon_dirs.items) |d| a.free(d);
+            zon_dirs.deinit(a);
+        }
+        if (fileExistsBeneath(a, repo_fd, ".", "build.zig.zon")) {
+            try zon_dirs.append(a, try a.dupe(u8, "."));
+        }
+        if (isDirBeneath(a, repo_fd, "packages")) {
+            var pkg_root = try fsopen.openDirBeneath(a, repo_fd, "packages");
+            defer pkg_root.close();
+            try discoverFiles(a, pkg_root.fd, "packages", "build.zig.zon", &zon_dirs);
+        }
+        for (zon_dirs.items) |zdir| {
+            const zon_rel = if (std.mem.eql(u8, zdir, "."))
+                try a.dupe(u8, "build.zig.zon")
+            else
+                try std.fmt.allocPrint(a, "{s}/build.zig.zon", .{zdir});
+            defer a.free(zon_rel);
+            const build_rel = if (std.mem.eql(u8, zdir, "."))
+                try a.dupe(u8, "build.zig")
+            else
+                try std.fmt.allocPrint(a, "{s}/build.zig", .{zdir});
+            defer a.free(build_rel);
+
+            const zon_bytes = try fsopen.readAlloc(a, repo_fd, zon_rel, .{ .source = .project, .max_bytes = 1024 * 1024 });
+            defer a.free(zon_bytes);
+            const dep_keys = parseZonDepKeys(a, zon_bytes) catch |err| {
+                logFail(opts.quiet, "[package-deps-check] A1 FAIL {s}: invalid zon ({s})\n", .{ zon_rel, @errorName(err) });
+                recordErr(&first_err, err);
+                continue;
+            };
+            defer {
+                for (dep_keys) |k| a.free(k);
+                a.free(dep_keys);
+            }
+            if (dep_keys.len == 0) continue;
+
+            const build_bytes = fsopen.readAlloc(a, repo_fd, build_rel, .{ .source = .project, .max_bytes = 4 * 1024 * 1024 }) catch {
+                logFail(opts.quiet, "[package-deps-check] A1 FAIL {s}: declares dependencies but sibling {s} is missing\n", .{ zon_rel, build_rel });
+                recordErr(&first_err, error.UnusedZonDependency);
+                continue;
+            };
+            defer a.free(build_bytes);
+
+            var used = collectBuildZigUsedDeps(a, build_bytes) catch |err| {
+                recordErr(&first_err, err);
+                continue;
+            };
+            defer {
+                var kit = used.keyIterator();
+                while (kit.next()) |k| a.free(k.*);
+                used.deinit(a);
+            }
+
+            for (dep_keys) |dk| {
+                if (!used.contains(dk)) {
+                    logFail(
+                        opts.quiet,
+                        "[package-deps-check] A1 FAIL {s}: unused build.zig.zon dependency '{s}' (not referenced in {s})\n",
+                        .{ zon_rel, dk, build_rel },
+                    );
+                    recordErr(&first_err, error.UnusedZonDependency);
+                }
+            }
+        }
+    }
+
+    // 6. A2 Build command resolution (`scripts:` upward model + `entrypoints.build` / dep `build:` store model).
+    {
+        var step_cache: StepCache = .{};
+        defer step_cache.deinit(a);
+
+        for (manifests.items) |*rec| {
+            // 6a. `scripts:` -> nearest upward `build.zig`.
+            if (rec.scripts.items.len > 0) {
+                const build_dir_opt = try nearestUpwardBuildDir(a, repo_fd, rec.dir_rel);
+                defer if (build_dir_opt) |d| a.free(d);
+
+                for (rec.scripts.items) |sc| {
+                    const steps_opt = try extractZigBuildSteps(a, sc.cmd);
+                    defer if (steps_opt) |ss| {
+                        for (ss) |s| a.free(s);
+                        a.free(ss);
+                    };
+                    const steps = steps_opt orelse continue;
+                    const build_dir = build_dir_opt orelse {
+                        logFail(
+                            opts.quiet,
+                            "[package-deps-check] A2 FAIL {s} scripts.{s}: no upward build.zig found\n",
+                            .{ rec.manifest_rel, sc.key },
+                        );
+                        recordErr(&first_err, error.MissingStoreBuildZig);
+                        continue;
+                    };
+                    for (steps) |st| {
+                        const ok = step_cache.hasStep(a, io, build_dir, st, opts) catch |err| {
+                            recordErr(&first_err, err);
+                            continue;
+                        };
+                        if (!ok) {
+                            logFail(
+                                opts.quiet,
+                                "[package-deps-check] A2 FAIL {s} scripts.{s}: step '{s}' not found in '{s}/build.zig'\n",
+                                .{ rec.manifest_rel, sc.key, st, build_dir },
+                            );
+                            recordErr(&first_err, error.UnknownBuildStep);
+                        }
+                    }
+                }
+            }
+
+            // 6b. `entrypoints.<ep>.build` -> store cwd model (package's OWN `build.zig`).
+            for (rec.entrypoint_builds.items) |ep| {
+                const steps_opt = try extractZigBuildSteps(a, ep.cmd);
+                defer if (steps_opt) |ss| {
+                    for (ss) |s| a.free(s);
+                    a.free(ss);
+                };
+                const steps = steps_opt orelse continue;
+                const entry_label = try std.fmt.allocPrint(a, "entrypoints.{s}.build", .{ep.key});
+                defer a.free(entry_label);
+
+                if (!fileExistsBeneath(a, repo_fd, rec.dir_rel, "build.zig")) {
+                    if (!matchD8Allow(opts.d8_allowlist, d8_hits, rec.manifest_rel, entry_label)) {
+                        logFail(
+                            opts.quiet,
+                            "[package-deps-check] A2 FAIL {s} {s}: store model requires '{s}/build.zig' (not found)\n",
+                            .{ rec.manifest_rel, entry_label, rec.dir_rel },
+                        );
+                        recordErr(&first_err, error.MissingStoreBuildZig);
+                    }
+                    continue;
+                }
+                for (steps) |st| {
+                    const ok = step_cache.hasStep(a, io, rec.dir_rel, st, opts) catch |err| {
+                        recordErr(&first_err, err);
+                        continue;
+                    };
+                    if (!ok) {
+                        if (!matchD8Allow(opts.d8_allowlist, d8_hits, rec.manifest_rel, entry_label)) {
+                            logFail(
+                                opts.quiet,
+                                "[package-deps-check] A2 FAIL {s} {s}: step '{s}' not found in '{s}/build.zig' (store model)\n",
+                                .{ rec.manifest_rel, entry_label, st, rec.dir_rel },
+                            );
+                            recordErr(&first_err, error.UnknownBuildStep);
+                        }
+                    }
+                }
+            }
+
+            // 6c. Dependency `build:` -> staged root when `files:` present, else target subdir's own `build.zig`.
+            for (rec.deps.items) |dep| {
+                const bcmd = dep.build_cmd orelse continue;
+                const steps_opt = try extractZigBuildSteps(a, bcmd);
+                defer if (steps_opt) |ss| {
+                    for (ss) |s| a.free(s);
+                    a.free(ss);
+                };
+                const steps = steps_opt orelse continue;
+                if (!dep.isInTree()) continue;
+
+                const target_dir = if (dep.has_files) "." else (dep.inTreeTargetDir() orelse continue);
+                const entry_label = try std.fmt.allocPrint(a, "{s}.{s}.build", .{ dep.section, dep.key });
+                defer a.free(entry_label);
+
+                if (!fileExistsBeneath(a, repo_fd, target_dir, "build.zig")) {
+                    if (!matchD8Allow(opts.d8_allowlist, d8_hits, rec.manifest_rel, entry_label)) {
+                        logFail(
+                            opts.quiet,
+                            "[package-deps-check] A2 FAIL {s} {s}: store model requires '{s}/build.zig' (not found)\n",
+                            .{ rec.manifest_rel, entry_label, target_dir },
+                        );
+                        recordErr(&first_err, error.MissingStoreBuildZig);
+                    }
+                    continue;
+                }
+                for (steps) |st| {
+                    const ok = step_cache.hasStep(a, io, target_dir, st, opts) catch |err| {
+                        recordErr(&first_err, err);
+                        continue;
+                    };
+                    if (!ok) {
+                        if (!matchD8Allow(opts.d8_allowlist, d8_hits, rec.manifest_rel, entry_label)) {
+                            logFail(
+                                opts.quiet,
+                                "[package-deps-check] A2 FAIL {s} {s}: step '{s}' not found in '{s}/build.zig'\n",
+                                .{ rec.manifest_rel, entry_label, st, target_dir },
+                            );
+                            recordErr(&first_err, error.UnknownBuildStep);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 7. Stale allowlist checks (Cases 11b & 11c).
+    if (opts.check_stale) {
+        for (opts.owned_aux_modules, 0..) |aux, i| {
+            if (aux_hits[i] == 0) {
+                logFail(
+                    opts.quiet,
+                    "[package-deps-check] A1 FAIL stale OWNED_AUX_MODULES entry '{s}' ({s})\n",
+                    .{ aux.mod, aux.pkg },
+                );
+                recordErr(&first_err, error.StaleAllowlistEntry);
+            }
+        }
+        for (opts.d8_allowlist, 0..) |row, i| {
+            if (d8_hits[i] == 0) {
+                logFail(
+                    opts.quiet,
+                    "[package-deps-check] A2 FAIL stale D8 allow row '{s}' '{s}' ({s})\n",
+                    .{ row.manifest_rel, row.entry_key, row.issue },
+                );
+                recordErr(&first_err, error.StaleAllowlistEntry);
+            }
+        }
+    }
+
+    if (first_err) |e| return e;
+}
+
+// ============================================================================
+// Unit tests covering EVERY A1 / A2 rule and design.md §7 mutant case
+// ============================================================================
+
+fn writeFixture(a: std.mem.Allocator, root_fd: fsopen.Fd, sub_path: []const u8, data: []const u8) !void {
+    if (std.mem.lastIndexOfScalar(u8, sub_path, '/')) |slash| {
+        var d = try fsopen.makeDirBeneath(a, root_fd, sub_path[0..slash], .{ .source = .project, .max_bytes = 0 });
+        d.close();
+    }
+    try fsopen.replaceFile(a, root_fd, sub_path, data, .{ .source = .project, .max_bytes = 0 });
+}
+
+fn seedA1A2Fixture(a: std.mem.Allocator, root_fd: fsopen.Fd) !void {
+    try writeFixture(a, root_fd, "repo/build.zig",
+        \\const std = @import("std");
+        \\pub fn build(b: *std.Build) void {
+        \\    _ = b.dependency("fsopen", .{});
+        \\}
+        \\
+    );
+    try writeFixture(a, root_fd, "repo/build.zig.zon",
+        \\.{
+        \\    .name = .quicksilver,
+        \\    .version = "0.1.0",
+        \\    .dependencies = .{
+        \\        .fsopen = .{ .path = "packages/fsopen" },
+        \\    },
+        \\}
+        \\
+    );
+    try writeFixture(a, root_fd, "repo/quickpack.yaml",
+        \\package:
+        \\  name: quicksilver
+        \\  version: 0.1.0
+        \\scripts:
+        \\  test: zig build test
+        \\kernels:
+        \\  ext_k:
+        \\    source: github
+        \\    repo: example/ext-k
+        \\    rev: abc
+        \\
+    );
+    try writeFixture(a, root_fd, "repo/packages/fsopen/build.zig", "pub fn build(_: anytype) void {}\n");
+    try writeFixture(a, root_fd, "repo/packages/fsopen/src/fsopen.zig", "pub const ok = true;\n");
+
+    try writeFixture(a, root_fd, "repo/packages/quickformats/quickpack.yaml",
+        \\package:
+        \\  name: quickformats
+        \\  version: 0.1.0
+        \\scripts:
+        \\  test: zig build test
+        \\
+    );
+    try writeFixture(a, root_fd, "repo/packages/quickformats/src/root.zig",
+        \\const fsopen = @import("fsopen");
+        \\pub const x = fsopen.ok;
+        \\
+    );
+
+    try writeFixture(a, root_fd, "repo/packages/quickterm/build.zig", "pub fn build(_: anytype) void {}\n");
+    try writeFixture(a, root_fd, "repo/packages/quickterm/quickpack.yaml",
+        \\package:
+        \\  name: quickterm
+        \\  version: 0.2.0
+        \\scripts:
+        \\  test: zig build test
+        \\
+    );
+    try writeFixture(a, root_fd, "repo/packages/quickterm/src/root.zig", "pub const y = 1;\n");
+
+    try writeFixture(a, root_fd, "repo/packages/quickquant/quickpack.yaml",
+        \\package:
+        \\  name: quickquant
+        \\  version: 0.1.0
+        \\scripts:
+        \\  test: zig build test
+        \\libs:
+        \\  quickformats:
+        \\    source: github
+        \\    repo: quicksilver-ai/quicksilver
+        \\    subdir: packages/quickformats
+        \\    version: "^0.1.0"
+        \\
+    );
+    try writeFixture(a, root_fd, "repo/packages/quickquant/src/root.zig",
+        \\const qf = @import("quickformats");
+        \\const root_mod = @import("root");
+        \\pub const z = qf.x;
+        \\pub const r = root_mod;
+        \\
+    );
+
+    try writeFixture(a, root_fd, "repo/packages/groups/common/quickpack.yaml",
+        \\package:
+        \\  name: quickgroup-common
+        \\  version: 0.1.0
+        \\
+    );
+    try writeFixture(a, root_fd, "repo/packages/groups/common/src/root.zig", "pub const c = 1;\n");
+
+    try writeFixture(a, root_fd, "repo/packages/groups/attn/quickpack.yaml",
+        \\package:
+        \\  name: quickgroup-attn
+        \\  version: 0.1.0
+        \\scripts:
+        \\  test: zig build quickgroup-attn-test
+        \\dependencies:
+        \\  quickgroup-common:
+        \\    source: github
+        \\    repo: quicksilver-ai/quicksilver
+        \\    subdir: packages/groups/common
+        \\    version: "^0.1.0"
+        \\
+    );
+    try writeFixture(a, root_fd, "repo/packages/groups/attn/src/root.zig", "pub const a = 1;\n");
+    try writeFixture(a, root_fd, "repo/packages/groups/attn/test/conformance_tests.zig",
+        \\const c = @import("quickgroup_common");
+        \\test "t" { _ = c; }
+        \\
+    );
+}
+
+const FIXTURE_IMPORTS_TSV =
+    "# import_name\ttarget_path\tfrom_generated\n" ++
+    "fsopen\tpackages/fsopen/src/fsopen.zig\t0\n" ++
+    "quickformats\tpackages/quickformats/src/root.zig\t0\n" ++
+    "quickterm\tpackages/quickterm/src/root.zig\t0\n" ++
+    "quickquant\tpackages/quickquant/src/root.zig\t0\n" ++
+    "quickgroup_common\tpackages/groups/common/src/root.zig\t0\n" ++
+    "quickgroup_attn\tpackages/groups/attn/src/root.zig\t0\n";
+
+const FIXTURE_STEPS = StepLookupOverride{
+    .entries = &.{
+        .{ .dir_rel = ".", .steps = &.{ "install", "test", "quickgroup-attn-test" } },
+        .{ .dir_rel = "packages/quickterm", .steps = &.{ "install", "test" } },
+    },
+};
+
+test "package-deps-check: baseline fixture passes (case 17)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try seedA1A2Fixture(a, tmp.dir.handle);
+    var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+    defer repo.close();
+    try checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, .{
+        .owned_aux_modules = &.{},
+        .d8_allowlist = &.{},
+        .step_override = FIXTURE_STEPS,
+        .quiet = true,
+    });
+}
+
+test "package-deps-check: A1 missing, unused, no-manifest, range, zon-unused (cases 3b, 7a, 7b, 8, 9)" {
+    const a = std.testing.allocator;
+    const base_opts: CheckOptions = .{
+        .owned_aux_modules = &.{},
+        .d8_allowlist = &.{},
+        .step_override = FIXTURE_STEPS,
+        .quiet = true,
+    };
+
+    // Case 8: missing dependency.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedA1A2Fixture(a, tmp.dir.handle);
+        try writeFixture(a, tmp.dir.handle, "repo/packages/quickquant/quickpack.yaml",
+            \\package:
+            \\  name: quickquant
+            \\  version: 0.1.0
+            \\
+        );
+        var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+        defer repo.close();
+        try std.testing.expectError(error.MissingManifestDependency, checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, base_opts));
+    }
+
+    // Case 7a: unused dependency.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedA1A2Fixture(a, tmp.dir.handle);
+        try writeFixture(a, tmp.dir.handle, "repo/packages/quickterm/quickpack.yaml",
+            \\package:
+            \\  name: quickterm
+            \\  version: 0.2.0
+            \\libs:
+            \\  quickformats:
+            \\    source: github
+            \\    repo: quicksilver-ai/quicksilver
+            \\    subdir: packages/quickformats
+            \\    version: "^0.1.0"
+            \\
+        );
+        var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+        defer repo.close();
+        try std.testing.expectError(error.UnusedManifestDependency, checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, base_opts));
+    }
+
+    // Case 7b: no-manifest target.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedA1A2Fixture(a, tmp.dir.handle);
+        try writeFixture(a, tmp.dir.handle, "repo/packages/quickformats/quickpack.yaml",
+            \\package:
+            \\  name: quickformats
+            \\  version: 0.1.0
+            \\libs:
+            \\  fsopen:
+            \\    source: github
+            \\    repo: quicksilver-ai/quicksilver
+            \\    subdir: packages/fsopen
+            \\    version: "^0.1.0"
+            \\
+        );
+        var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+        defer repo.close();
+        try std.testing.expectError(error.DepTargetMissingManifest, checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, base_opts));
+    }
+
+    // Case 9: version range excludes target version.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedA1A2Fixture(a, tmp.dir.handle);
+        try writeFixture(a, tmp.dir.handle, "repo/packages/quickquant/quickpack.yaml",
+            \\package:
+            \\  name: quickquant
+            \\  version: 0.1.0
+            \\libs:
+            \\  quickformats:
+            \\    source: github
+            \\    repo: quicksilver-ai/quicksilver
+            \\    subdir: packages/quickformats
+            \\    version: "^0.2.0"
+            \\
+        );
+        var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+        defer repo.close();
+        try std.testing.expectError(error.DepVersionRangeMismatch, checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, base_opts));
+    }
+
+    // Case 3b: unused zon dependency.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedA1A2Fixture(a, tmp.dir.handle);
+        try writeFixture(a, tmp.dir.handle, "repo/build.zig.zon",
+            \\.{
+            \\    .name = .quicksilver,
+            \\    .version = "0.1.0",
+            \\    .dependencies = .{
+            \\        .fsopen = .{ .path = "packages/fsopen" },
+            \\        .unused_dep = .{ .path = "packages/quickterm" },
+            \\    },
+            \\}
+            \\
+        );
+        var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+        defer repo.close();
+        try std.testing.expectError(error.UnusedZonDependency, checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, base_opts));
+    }
+}
+
+test "package-deps-check: A1 root rule, unknown name, conflict, files exemption, test-only import (cases 13, 14, 15, 15b, 16)" {
+    const a = std.testing.allocator;
+    const base_opts: CheckOptions = .{
+        .owned_aux_modules = &.{},
+        .d8_allowlist = &.{},
+        .step_override = FIXTURE_STEPS,
+        .quiet = true,
+    };
+
+    // Case 13: root in-tree dep forbidden.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedA1A2Fixture(a, tmp.dir.handle);
+        try writeFixture(a, tmp.dir.handle, "repo/quickpack.yaml",
+            \\package:
+            \\  name: quicksilver
+            \\  version: 0.1.0
+            \\libs:
+            \\  quickterm:
+            \\    source: github
+            \\    repo: quicksilver-ai/quicksilver
+            \\    subdir: packages/quickterm
+            \\    version: "^0.2.0"
+            \\
+        );
+        var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+        defer repo.close();
+        try std.testing.expectError(error.RootInTreeDep, checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, base_opts));
+    }
+
+    // Case 15b: root in-tree dep with `files:` stage passes.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedA1A2Fixture(a, tmp.dir.handle);
+        try writeFixture(a, tmp.dir.handle, "repo/quickpack.yaml",
+            \\package:
+            \\  name: quicksilver
+            \\  version: 0.1.0
+            \\backends:
+            \\  quickmetal:
+            \\    source: github
+            \\    repo: quicksilver-ai/quicksilver
+            \\    files:
+            \\      - build.zig
+            \\    build: zig build test
+            \\
+        );
+        var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+        defer repo.close();
+        try checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, base_opts);
+    }
+
+    // Case 14: unknown @import name fails closed.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedA1A2Fixture(a, tmp.dir.handle);
+        try writeFixture(a, tmp.dir.handle, "repo/packages/quickterm/src/root.zig",
+            \\const x = @import("no_such_module");
+            \\pub const y = x;
+            \\
+        );
+        var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+        defer repo.close();
+        try std.testing.expectError(error.UnknownZigImport, checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, base_opts));
+    }
+
+    // Case 15: global name conflict fails closed.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedA1A2Fixture(a, tmp.dir.handle);
+        var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+        defer repo.close();
+        const conflict_tsv = FIXTURE_IMPORTS_TSV ++ "fsopen\tpackages/quickterm/src/root.zig\t0\n";
+        try std.testing.expectError(error.ImportNameConflict, checkRepoPackageDeps(a, std.testing.io, repo.fd, conflict_tsv, base_opts));
+    }
+
+    // Case 16: test-only import with no declared edge passes (missing ignores test imports).
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedA1A2Fixture(a, tmp.dir.handle);
+        try writeFixture(a, tmp.dir.handle, "repo/packages/groups/attn/quickpack.yaml",
+            \\package:
+            \\  name: quickgroup-attn
+            \\  version: 0.1.0
+            \\scripts:
+            \\  test: zig build quickgroup-attn-test
+            \\
+        );
+        var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+        defer repo.close();
+        try checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, base_opts);
+    }
+}
+
+test "package-deps-check: A2 store/scripts lookup and stale allowlists (cases 10a, 10b, 11b, 11c)" {
+    const a = std.testing.allocator;
+    const base_opts: CheckOptions = .{
+        .owned_aux_modules = &.{},
+        .d8_allowlist = &.{},
+        .step_override = FIXTURE_STEPS,
+        .quiet = true,
+    };
+
+    // Case 10a: store model entrypoint build step missing in package's own build.zig.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedA1A2Fixture(a, tmp.dir.handle);
+        try writeFixture(a, tmp.dir.handle, "repo/packages/quickterm/quickpack.yaml",
+            \\package:
+            \\  name: quickterm
+            \\  version: 0.2.0
+            \\entrypoints:
+            \\  default:
+            \\    library: zig-out/lib/libquickterm{ext}
+            \\    build: zig build no_such_step
+            \\
+        );
+        var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+        defer repo.close();
+        try std.testing.expectError(error.UnknownBuildStep, checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, base_opts));
+    }
+
+    // Case 10b: scripts model step missing in nearest upward build.zig.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedA1A2Fixture(a, tmp.dir.handle);
+        try writeFixture(a, tmp.dir.handle, "repo/packages/groups/attn/quickpack.yaml",
+            \\package:
+            \\  name: quickgroup-attn
+            \\  version: 0.1.0
+            \\scripts:
+            \\  test: zig build no_such_group_step
+            \\
+        );
+        var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+        defer repo.close();
+        try std.testing.expectError(error.UnknownBuildStep, checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, base_opts));
+    }
+
+    // Case 11b: stale D8 allow row fails closed.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedA1A2Fixture(a, tmp.dir.handle);
+        var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+        defer repo.close();
+        const opts_stale_d8: CheckOptions = .{
+            .owned_aux_modules = &.{},
+            .d8_allowlist = &.{.{ .manifest_rel = "packages/quickterm/quickpack.yaml", .entry_key = "entrypoints.default.build", .issue = "#905" }},
+            .step_override = FIXTURE_STEPS,
+            .check_stale = true,
+            .quiet = true,
+        };
+        try std.testing.expectError(error.StaleAllowlistEntry, checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, opts_stale_d8));
+    }
+
+    // Case 11c: stale OWNED_AUX_MODULES row fails closed.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedA1A2Fixture(a, tmp.dir.handle);
+        var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+        defer repo.close();
+        const opts_stale_aux: CheckOptions = .{
+            .owned_aux_modules = &.{.{ .mod = "unused_aux_mod", .pkg = "quickgroup-attn" }},
+            .d8_allowlist = &.{},
+            .step_override = FIXTURE_STEPS,
+            .check_stale = true,
+            .quiet = true,
+        };
+        try std.testing.expectError(error.StaleAllowlistEntry, checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, opts_stale_aux));
+    }
+}
+
+test "package-deps-check: qpk schema sections, https repo normalization, and multi-owner generated import without aux row" {
+    const a = std.testing.allocator;
+    const base_opts: CheckOptions = .{
+        .owned_aux_modules = &.{},
+        .d8_allowlist = &.{},
+        .step_override = FIXTURE_STEPS,
+        .quiet = true,
+    };
+
+    // 1. HTTPS-form in-tree repo (and url:) with unused dep or wrong range must NOT bypass A1.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedA1A2Fixture(a, tmp.dir.handle);
+        try writeFixture(a, tmp.dir.handle, "repo/packages/quickquant/quickpack.yaml",
+            \\package:
+            \\  name: quickquant
+            \\  version: 0.1.0
+            \\libs:
+            \\  quickformats:
+            \\    source: github
+            \\    repo: https://github.com/quicksilver-ai/quicksilver
+            \\    subdir: packages/quickformats
+            \\    version: "^9.0.0"
+            \\  quickterm:
+            \\    source: git
+            \\    url: https://github.com/Quicksilver-AI/QuickSilver.git
+            \\    subdir: packages/quickterm
+            \\    version: "^0.2.0"
+            \\
+        );
+        var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+        defer repo.close();
+        try std.testing.expectError(error.DepVersionRangeMismatch, checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, base_opts));
+    }
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedA1A2Fixture(a, tmp.dir.handle);
+        try writeFixture(a, tmp.dir.handle, "repo/packages/quickquant/quickpack.yaml",
+            \\package:
+            \\  name: quickquant
+            \\  version: 0.1.0
+            \\libs:
+            \\  quickformats:
+            \\    source: github
+            \\    repo: https://github.com/quicksilver-ai/quicksilver
+            \\    subdir: packages/quickformats
+            \\    version: "^0.1.0"
+            \\  quickterm:
+            \\    source: github
+            \\    repo: https://github.com/quicksilver-ai/quicksilver.git
+            \\    subdir: packages/quickterm
+            \\    version: "^0.2.0"
+            \\
+        );
+        var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+        defer repo.close();
+        try std.testing.expectError(error.UnusedManifestDependency, checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, base_opts));
+    }
+
+    // 2. All qpk DepKind.SECTION_KEYS (weights, models, assets) are enforced for root in-tree and package checks.
+    for ([_][]const u8{ "weights", "models", "assets" }) |sec| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedA1A2Fixture(a, tmp.dir.handle);
+        const yaml = try std.fmt.allocPrint(a,
+            \\package:
+            \\  name: quicksilver
+            \\  version: 0.1.0
+            \\{s}:
+            \\  quickterm:
+            \\    source: github
+            \\    repo: https://github.com/quicksilver-ai/quicksilver
+            \\    subdir: packages/quickterm
+            \\    version: "^0.2.0"
+            \\
+        , .{sec});
+        defer a.free(yaml);
+        try writeFixture(a, tmp.dir.handle, "repo/quickpack.yaml", yaml);
+        var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+        defer repo.close();
+        try std.testing.expectError(error.RootInTreeDep, checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, base_opts));
+    }
+
+    // 3. Multi-owner generated import (`from_generated=1`, two owner dirs) with no OWNED_AUX_MODULES row -> UnknownZigImport.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedA1A2Fixture(a, tmp.dir.handle);
+        try writeFixture(a, tmp.dir.handle, "repo/packages/quickterm/src/root.zig",
+            \\const gen = @import("multi_gen_mod");
+            \\pub const y = gen;
+            \\
+        );
+        var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+        defer repo.close();
+        const multi_gen_tsv = FIXTURE_IMPORTS_TSV ++
+            "multi_gen_mod\tpackages/quickformats/src/root.zig\t1\n" ++
+            "multi_gen_mod\tpackages/quickquant/src/root.zig\t1\n";
+        try std.testing.expectError(error.UnknownZigImport, checkRepoPackageDeps(a, std.testing.io, repo.fd, multi_gen_tsv, base_opts));
+    }
+}

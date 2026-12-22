@@ -14,3 +14,15 @@ scripts:
   qpk: zig build qpk -Doptimize=ReleaseFast
   quickdevice: zig build quickdevice -Doptimize=ReleaseFast
   test: zig build test
+
+libs:
+  quickdevice:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickdevice
+    version: "^0.1.0"
+  quickterm:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickterm
+    version: "^0.1.0"
