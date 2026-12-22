@@ -235,3 +235,88 @@ pub fn collectZigFiles(
     std.mem.sort(WalkedFile, files.items, {}, lessThanWalkedFile);
     return files;
 }
+
+test "error-path: readFileLimited" {
+    const qsgate = @import("qsgate");
+    const setup_alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sample = "pub const ok: u32 = 42;\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "ok.zig", .data = sample });
+    const ok_path = try tmp.dir.realPathFileAlloc(io, "ok.zig", setup_alloc);
+    defer setup_alloc.free(ok_path);
+
+    const over_buf = try setup_alloc.alloc(u8, MAX_FILE_BYTES + 1);
+    defer setup_alloc.free(over_buf);
+    @memset(over_buf, ' ');
+    try tmp.dir.writeFile(io, .{ .sub_path = "over.zig", .data = over_buf });
+    const over_path = try tmp.dir.realPathFileAlloc(io, "over.zig", setup_alloc);
+    defer setup_alloc.free(over_path);
+
+    try tmp.dir.createDir(io, "sub_dir", .default_dir);
+    const dir_path = try tmp.dir.realPathFileAlloc(io, "sub_dir", setup_alloc);
+    defer setup_alloc.free(dir_path);
+
+    const missing_path = try std.fmt.allocPrint(setup_alloc, "{s}/does_not_exist.zig", .{dir_path});
+    defer setup_alloc.free(missing_path);
+
+    const Ctx = struct {
+        io: std.Io,
+        ok_path: []const u8,
+        over_path: []const u8,
+        missing_path: []const u8,
+        dir_path: []const u8,
+    };
+    const ctx: Ctx = .{
+        .io = io,
+        .ok_path = ok_path,
+        .over_path = over_path,
+        .missing_path = missing_path,
+        .dir_path = dir_path,
+    };
+
+    const runs = try qsgate.run(struct {
+        fn f(a: std.mem.Allocator, c: Ctx) !void {
+            // 1. Valid file: OOM injects cleanly with zero leaks; final run returns exact bytes.
+            switch (try readFileLimited(a, c.io, c.ok_path)) {
+                .ok => |bytes| {
+                    defer a.free(bytes);
+                    try std.testing.expectEqualStrings(sample, bytes);
+                },
+                else => return error.TestUnexpectedResult,
+            }
+
+            // 2. Oversized file (MAX_FILE_BYTES + 1): frees buffer and returns .too_large.
+            switch (try readFileLimited(a, c.io, c.over_path)) {
+                .too_large => {},
+                .ok => |bytes| {
+                    a.free(bytes);
+                    return error.TestUnexpectedResult;
+                },
+                .read_err => return error.TestUnexpectedResult,
+            }
+
+            // 3. Missing path & directory path: return .read_err without leaking.
+            switch (try readFileLimited(a, c.io, c.missing_path)) {
+                .read_err => {},
+                .ok => |bytes| {
+                    a.free(bytes);
+                    return error.TestUnexpectedResult;
+                },
+                .too_large => return error.TestUnexpectedResult,
+            }
+            switch (try readFileLimited(a, c.io, c.dir_path)) {
+                .read_err => {},
+                .ok => |bytes| {
+                    a.free(bytes);
+                    return error.TestUnexpectedResult;
+                },
+                .too_large => return error.TestUnexpectedResult,
+            }
+        }
+    }.f, .{ctx});
+    try std.testing.expect(runs >= 2);
+}

@@ -7307,4 +7307,5 @@ test "OBJC-POOL-1/2/3: extern prefix gate, translate-c alias gate, and raw conta
 test {
     _ = @import("ep1.zig");
     _ = @import("root.zig");
+    _ = @import("walk.zig");
 }
