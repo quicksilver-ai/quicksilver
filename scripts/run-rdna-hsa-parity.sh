@@ -98,7 +98,7 @@ TOPK_WRONG_SHA="$(sha256sum "${TMP_DIR}/topk_wrong.hsaco" | awk '{print $1}')"
     -I"$INC_DIR" "$Q8_SRC" -o "${TMP_DIR}/q8.hsaco"
 
 Q8_WRONG_SRC="${TMP_DIR}/qs_formats_quant_wrong.qk.hpp"
-sed 's/hdr\[1\] = d \* ssum\[0\];/hdr[1] = 0.0f;/' "$Q8_SRC" > "$Q8_WRONG_SRC"
+sed 's/hdr\[1\] = qs_q8_1_f32_compute_sum(sc\.d, ssum\[0\]);/hdr[1] = 0.0f;/' "$Q8_SRC" > "$Q8_WRONG_SRC"
 if cmp -s "$Q8_SRC" "$Q8_WRONG_SRC"; then
     echo "[run-rdna-hsa-parity] ERROR: planted wrong mutation did not alter qs_formats_quant.qk.hpp" >&2
     exit 1

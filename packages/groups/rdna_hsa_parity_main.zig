@@ -1052,10 +1052,10 @@ test "rdna_hsa_parity: qs_fmt_quant_q8_1_f32 green path, 1-byte mismatch failure
     );
 }
 
-test "rdna_hsa_parity: every q8_1_f32 case (full and compact) stays finite and inside agreed [127/FLT_MAX, 2^126] amax range" {
+test "rdna_hsa_parity: every q8_1_f32 case (full and compact) stays finite and inside agreed single-owner amax range" {
     const a = std.testing.allocator;
-    const min_agreed_amax: f32 = 127.0 / std.math.floatMax(f32);
-    const max_agreed_amax: f32 = @as(f32, 0x1p126);
+    const min_agreed_amax: f32 = qf.codecs.gguf_codecs.Q8_1_F32_MIN_NORMAL_AMAX;
+    const max_agreed_amax: f32 = qf.codecs.gguf_codecs.Q8_1_F32_MAX_FINITE_SUM_AMAX;
 
     for ([_][]const Q8CaseSpec{ &Q8_FULL_CASES, &Q8_COMPACT_CASES }) |case_list| {
         var prng = std.Random.DefaultPrng.init(DEFAULT_SEED);
