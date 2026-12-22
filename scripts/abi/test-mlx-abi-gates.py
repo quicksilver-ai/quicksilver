@@ -137,14 +137,23 @@ class MlxAbiGatesTests(unittest.TestCase):
         assert m_step is not None
         step_body = m_step.group(1)
         lines = [line.strip() for line in step_body.splitlines()]
-        oracle_idx = next((i for i, l in enumerate(lines) if "scripts/abi/oracle.sh" in l), -1)
-        parity_idx = next((i for i, l in enumerate(lines) if "scripts/abi/parity.py" in l), -1)
+        run_idx = next((i for i, l in enumerate(lines) if l == "run: |"), -1)
+        self.assertGreaterEqual(run_idx, 0, "MLX parity step must use a block run: |")
+        cmd_lines = lines[run_idx + 1 :]
+        oracle_idx = next(
+            (i for i, l in enumerate(cmd_lines) if l == 'bash scripts/abi/oracle.sh "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle"'),
+            -1,
+        )
+        parity_idx = next(
+            (i for i, l in enumerate(cmd_lines) if l == 'python3 scripts/abi/parity.py "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle"'),
+            -1,
+        )
         gen_api_idx = next(
-            (i for i, l in enumerate(lines) if 'python3 -I bindings/mlx/tools/gen_api.py "$RUNNER_TEMP/oracle" --check' in l),
+            (i for i, l in enumerate(cmd_lines) if l == 'python3 -I bindings/mlx/tools/gen_api.py "$RUNNER_TEMP/oracle" --check'),
             -1,
         )
         unexp_idx = next(
-            (i for i, l in enumerate(lines) if "python3 -I bindings/mlx/tools/unexported.py --check" in l),
+            (i for i, l in enumerate(cmd_lines) if l == "python3 -I bindings/mlx/tools/unexported.py --check"),
             -1,
         )
         self.assertGreaterEqual(oracle_idx, 0, "oracle.sh missing from MLX parity step")
