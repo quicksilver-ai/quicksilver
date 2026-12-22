@@ -1398,6 +1398,10 @@ inline T qs_mlx_row_chunk_reduce(
 }
 
 // Exact MathOrder.mlx Sum/Mean contiguous row reduction and 1D `all_reduce` (executes host `plan_kind` 6, 7, 8).
+// - `plan_kind == 8` (`all_2pass` pass 1): multi-threadgroup grid `(1, outer_blocks, 1)` where each
+//   threadgroup `b = tgid.y` reduces its `chunk_len` slice of `src` and writes `dst[b]` (scratch).
+// - `plan_kind == 6` (`row_chunk`) or `7` (`all_1pass` / `all_2pass` pass 2): each threadgroup
+//   `o = tgid.y` reduces row `o` of length `reduce_len` and divides by `chunk_len` when `op == 1` (`mean`).
 template <typename T>
 inline void qs_reduce_mlx_row_impl(
     const device T* src,
@@ -1410,57 +1414,34 @@ inline void qs_reduce_mlx_row_impl(
     uint sgi,
     uint simds_per_tg,
     threadgroup T* shared_vals) {
+    if (p.plan_kind == 8u) {
+        const uint b = tgid.y;
+        if (b >= p.outer_blocks) return;
+        const size_t R = size_t(p.reduce_len);
+        const size_t row_size = size_t(p.chunk_len);
+        const size_t start_idx = size_t(b) * row_size;
+        const size_t actual_row = (start_idx < R) ? min(row_size, R - start_idx) : 0ul;
+        const size_t stride = size_t(lsize.x) * 4ul;
+        const size_t c_blocks = (actual_row == row_size) ? size_t(p.blocks) : (actual_row / stride);
+        const size_t c_extra = (actual_row == row_size) ? size_t(p.extra) : (actual_row - c_blocks * stride);
+        const T total = qs_mlx_row_chunk_reduce(
+            src + start_idx, c_blocks, c_extra, tid, lsize.x, lane, sgi, simds_per_tg, shared_vals);
+        if (tid == 0u) {
+            dst[b] = total;
+        }
+        return;
+    }
+
     const uint o = tgid.y;
     if (o >= p.outer) return;
 
-    const uint R = p.reduce_len;
-
-    T total;
-    if (p.plan_kind == 8u) {
-        const uint n_rows = p.outer_blocks;
-        const size_t row_size = size_t(p.chunk_len);
-        const size_t stride = size_t(lsize.x) * 4ul;
-        const uint tg2 = p.tg2;
-        T pass2_local = T(0.0f);
-
-        for (uint b = 0u; b < n_rows; ++b) {
-            const size_t start_idx = size_t(b) * row_size;
-            const size_t actual_row = (start_idx < size_t(R)) ? min(row_size, size_t(R) - start_idx) : 0ul;
-            const size_t c_blocks = (actual_row == row_size) ? size_t(p.blocks) : (actual_row / stride);
-            const size_t c_extra = (actual_row == row_size) ? size_t(p.extra) : (actual_row - c_blocks * stride);
-            const T chunk_tot = qs_mlx_row_chunk_reduce(
-                src + start_idx, c_blocks, c_extra, tid, lsize.x, lane, sgi, simds_per_tg, shared_vals);
-            if (simds_per_tg > 1u) {
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-            if (tid == 0u) shared_vals[0] = chunk_tot;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid == (b >> 2u)) {
-                pass2_local = qs_mlx_reduce_add(shared_vals[0], pass2_local);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-
-        if (tg2 == 32u) {
-            total = (sgi == 0u) ? qs_mlx_reduce_simd_sum(pass2_local) : T(0.0f);
-        } else {
-            total = qs_mlx_reduce_simd_sum(pass2_local);
-            if (simds_per_tg > 1u) {
-                if (lane == 0u) shared_vals[sgi] = total;
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                const T v = (tid < simds_per_tg) ? shared_vals[tid] : T(0.0f);
-                total = qs_mlx_reduce_simd_sum(v);
-            }
-        }
-    } else {
-        const device T* row = src + size_t(o) * size_t(R);
-        total = qs_mlx_row_chunk_reduce(
-            row, size_t(p.blocks), size_t(p.extra), tid, lsize.x, lane, sgi, simds_per_tg, shared_vals);
-    }
+    const device T* row = src + size_t(o) * size_t(p.reduce_len);
+    T total = qs_mlx_row_chunk_reduce(
+        row, size_t(p.blocks), size_t(p.extra), tid, lsize.x, lane, sgi, simds_per_tg, shared_vals);
 
     if (tid == 0u) {
         if (p.op == 1u) {
-            const T inv = T(1.0f / float(R));
+            const T inv = T(1.0f / float(p.chunk_len));
             total = qs_mlx_reduce_mul(total, inv);
         }
         dst[o] = total;

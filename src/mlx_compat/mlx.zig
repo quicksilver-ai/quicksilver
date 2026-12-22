@@ -8711,15 +8711,30 @@ fn runReduceAxis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, op:
         return 0;
     }
 
-    // Fast path via Lane 0C `ext.ops.reduceAxis` (1-thread unrolled path for reduce_len <= 32, 256T tree for > 32)
+    // Fast path via Lane 0C `ext.ops.reduceAxisWithScratch` (allocates scratch when Stock MLX
+    // `all_2pass` spreads Pass 1 across `128`/`4096` threadgroups).
     if (op <= 4 and (work_dt == .bfloat16 or work_dt == .float32 or (work_dt == .int32 and op != 4))) {
         const rop: ext.ops.ReduceOp = @enumFromInt(op);
+        const ctx_r = getContext() catch return -1;
+        const out_spec: OutputSpec = .{ .dims = out_dims[0..out_nd], .dt = work_dt };
+        const out_tmp = ext.Tensor.initContiguous(null, 0, null, out_dims[0..out_nd], work_dt) catch return -1;
+        const scratch_elems = ext.ops.reduceAxisScratchElems(ctx_r.dev, src.tensor, out_tmp, ax, rop) catch 0;
         const RunnerFastRed = struct {
             fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, ax_u: usize, r_op: ext.ops.ReduceOp) ext.Error!void {
-                return ext.ops.reduceAxis(ctx.dev, &ctx.pipelines, enc, st, outs[0].tensor, ax_u, r_op);
+                const ot = if (outs.len == 2) outs[1].tensor else outs[0].tensor;
+                const sc: ?ext.Tensor = if (outs.len == 2) outs[0].tensor else null;
+                return ext.ops.reduceAxisWithScratch(ctx.dev, &ctx.pipelines, enc, st, ot, ax_u, r_op, sc);
             }
         };
-        const out = encodeOpAlloc1(&.{src}, .{ .dims = out_dims[0..out_nd], .dt = work_dt }, RunnerFastRed.run, .{ src.tensor, ax, rop }) catch return -1;
+        const out: *ArrayBox = if (scratch_elems > 0) blk_sc: {
+            const s_dims = [_]i32{@intCast(scratch_elems)};
+            const outs = encodeOpAllocN(2, &.{src}, .{
+                .{ .dims = &s_dims, .dt = work_dt },
+                out_spec,
+            }, RunnerFastRed.run, .{ src.tensor, ax, rop }) catch return -1;
+            outs[0].release();
+            break :blk_sc outs[1];
+        } else encodeOpAlloc1(&.{src}, out_spec, RunnerFastRed.run, .{ src.tensor, ax, rop }) catch return -1;
         defer out.release();
         if (work_dt != out_dt) {
             const final_out = castBox(out, out_dt) catch return -1;

@@ -3498,6 +3498,7 @@ test "stockMlxReducePlan: single-owner Stock MLX 0.33.0 boundary splits (#1209, 
         try std.testing.expectEqual(@as(u32, 1024), a4096.tg_x);
         try std.testing.expectEqual(@as(u32, 1), a4096.blocks);
         try std.testing.expectEqual(@as(u32, 0), a4096.extra);
+        try std.testing.expectEqual(@as(u32, 0), a4096.scratchElems());
 
         const a5000 = qs.ops.stockMlxReducePlan(.{ .outer = 1, .reduce_len = 5000, .inner = 1, .all_reduce = true }, 2);
         try std.testing.expectEqual(qs.ops.StockMlxReduceKind.all_2pass, a5000.kind);
@@ -3505,11 +3506,58 @@ test "stockMlxReducePlan: single-owner Stock MLX 0.33.0 boundary splits (#1209, 
         try std.testing.expectEqual(@as(u32, 40), a5000.chunk_len);
         try std.testing.expectEqual(@as(u32, 32), a5000.tg_x);
         try std.testing.expectEqual(@as(u32, 32), a5000.tg2);
+        try std.testing.expectEqual(@as(u32, 128), a5000.scratchElems());
+        const p2_5000 = a5000.pass2Params(5000, .mean);
+        try std.testing.expectEqual(@as(u32, 7), p2_5000.plan_kind);
+        try std.testing.expectEqual(@as(u32, 128), p2_5000.reduce_len);
+        try std.testing.expectEqual(@as(u32, 5000), p2_5000.chunk_len);
+        try std.testing.expectEqual(@as(u32, 1), p2_5000.blocks);
+        try std.testing.expectEqual(@as(u32, 0), p2_5000.extra);
 
         const a_big_f32 = qs.ops.stockMlxReducePlan(.{ .outer = 1, .reduce_len = 16_777_217, .inner = 1, .all_reduce = true }, 4);
         try std.testing.expectEqual(qs.ops.StockMlxReduceKind.all_2pass, a_big_f32.kind);
         try std.testing.expectEqual(@as(u32, 4096), a_big_f32.outer_blocks);
         try std.testing.expectEqual(@as(u32, 1024), a_big_f32.tg_x);
         try std.testing.expectEqual(@as(u32, 1024), a_big_f32.tg2);
+        try std.testing.expectEqual(@as(u32, 4096), a_big_f32.scratchElems());
+        const p2_big = a_big_f32.pass2Params(16_777_217, .sum);
+        try std.testing.expectEqual(@as(u32, 4096), p2_big.reduce_len);
+        try std.testing.expectEqual(@as(u32, 16_777_217), p2_big.chunk_len);
+    }
+
+    // Contract + multi-TG 2-pass dispatch check for all_2pass scratch enforcement.
+    {
+        const vt = CountingMock.makeVTable(.metal);
+        const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
+        const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+        var cache = qs.PipelineCache.init(std.testing.allocator);
+        defer cache.deinit();
+        var cb = try qs.CommandBuffer.begin(stream, true);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        defer enc.end();
+        qs.types.setMathOrder(.mlx);
+        defer qs.types.setMathOrder(null);
+
+        const src_5000 = makeBufTensor(0x10000, 0, &.{5000}, .float32);
+        const dst_1 = makeBufTensor(0x20000, 0, &.{1}, .float32);
+        const sc_ok = makeBufTensor(0x30000, 0, &.{128}, .float32);
+        const sc_short = makeBufTensor(0x30000, 0, &.{127}, .float32);
+        const sc_bad_dt = makeBufTensor(0x30000, 0, &.{128}, .bfloat16);
+        const sc_alias = makeBufTensor(0x20000, 0, &.{128}, .float32);
+
+        try std.testing.expectEqual(@as(u32, 128), try qs.ops.reduceAxisScratchElems(dev, src_5000, dst_1, 0, .sum));
+        try std.testing.expectEqual(@as(u32, 0), try qs.ops.reduceAxisScratchElems(dev, makeBufTensor(0x10000, 0, &.{4096}, .float32), dst_1, 0, .sum));
+        try std.testing.expectEqual(@as(u32, 4096), try qs.ops.reduceAxisScratchElems(dev, makeBufTensor(0x10000, 0, &.{16_777_217}, .float32), dst_1, 0, .sum));
+
+        try std.testing.expectError(Error.InvalidShape, qs.ops.reduceAxis(dev, &cache, &enc, src_5000, dst_1, 0, .sum));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.reduceAxisWithScratch(dev, &cache, &enc, src_5000, dst_1, 0, .sum, sc_short));
+        try std.testing.expectError(Error.InvalidDType, qs.ops.reduceAxisWithScratch(dev, &cache, &enc, src_5000, dst_1, 0, .sum, sc_bad_dt));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.reduceAxisWithScratch(dev, &cache, &enc, src_5000, dst_1, 0, .sum, sc_alias));
+
+        CountingMock.resetCounts();
+        try qs.ops.reduceAxisWithScratch(dev, &cache, &enc, src_5000, dst_1, 0, .mean, sc_ok);
+        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatchedPipelines().len);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .mlx_row_f32, CountingMock.dispatchedPipelines());
     }
 }
