@@ -2267,6 +2267,81 @@ test "gpu: #1190 PR A float ordering exact (cummax, reduce max/min, binary max/m
         }
     }
 
+    // 3b. R=2048 4-way unroll-slot coverage: lone NaN, lone +inf, and lone -inf in each of v0/v1/v2/v3
+    //     (cols 0+k, 256+k, 512+k, 768+k) for both max and min across f32, bf16, and f16.
+    //     Kills deleting any individual `nan_chk = metal::fma(v{0..3}, 0.0f, nan_chk)` line.
+    {
+        const R: usize = 2048;
+        const urows: usize = 12;
+        const data_f32 = try std.testing.allocator.alloc(u32, urows * R);
+        defer std.testing.allocator.free(data_f32);
+        const slot_k: usize = 3;
+        for (0..4) |slot| {
+            const col = slot * 256 + slot_k;
+            // Rows 0..3: lone NaN in v0/v1/v2/v3 amidst finite +1.0
+            for (0..R) |c| data_f32[slot * R + c] = POS1;
+            data_f32[slot * R + col] = QNAN;
+            // Rows 4..7: lone +inf in v0/v1/v2/v3 amidst finite +1.0
+            for (0..R) |c| data_f32[(4 + slot) * R + c] = POS1;
+            data_f32[(4 + slot) * R + col] = PINF;
+            // Rows 8..11: lone -inf in v0/v1/v2/v3 amidst finite -1.0
+            for (0..R) |c| data_f32[(8 + slot) * R + c] = NEG1;
+            data_f32[(8 + slot) * R + col] = NINF;
+        }
+        var want_umax: [urows]u32 = undefined;
+        var want_umin: [urows]u32 = undefined;
+        for (0..urows) |r| {
+            var mx = data_f32[r * R + 0];
+            var mn = data_f32[r * R + 0];
+            for (1..R) |c| {
+                mx = orderFmaxGe(mx, data_f32[r * R + c]);
+                mn = orderFminLe(mn, data_f32[r * R + c]);
+            }
+            want_umax[r] = mx;
+            want_umin[r] = mn;
+        }
+        const dims = [_]c_int{ @intCast(urows), @intCast(R) };
+        const ax_f32 = m.mlx_array_new_data(data_f32.ptr, &dims, 2, .float32);
+        defer _ = m.mlx_array_free(ax_f32);
+        var omax = m.mlx_array_new();
+        defer _ = m.mlx_array_free(omax);
+        var omin = m.mlx_array_new();
+        defer _ = m.mlx_array_free(omin);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_max_axis(&omax, ax_f32, 1, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_min_axis(&omin, ax_f32, 1, false, s));
+        const gmax = try evalAndReadU32(omax, urows);
+        defer std.testing.allocator.free(gmax);
+        const gmin = try evalAndReadU32(omin, urows);
+        defer std.testing.allocator.free(gmin);
+        try std.testing.expectEqualSlices(u32, &want_umax, gmax);
+        try std.testing.expectEqualSlices(u32, &want_umin, gmin);
+
+        for ([_]bool{ true, false }) |is_bf16| {
+            const dt: m.mlx_dtype = if (is_bf16) .bfloat16 else .float16;
+            const d16 = try std.testing.allocator.alloc(u16, urows * R);
+            defer std.testing.allocator.free(d16);
+            for (0..urows * R) |i| d16[i] = if (is_bf16) f32BitsToBf16Bits(data_f32[i]) else f32BitsToF16Bits(data_f32[i]);
+            const ax16 = m.mlx_array_new_data(d16.ptr, &dims, 2, dt);
+            defer _ = m.mlx_array_free(ax16);
+            var om16 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(om16);
+            var on16 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(on16);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_max_axis(&om16, ax16, 1, false, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_min_axis(&on16, ax16, 1, false, s));
+            const gm16 = try evalAndReadU16(om16, urows, is_bf16);
+            defer std.testing.allocator.free(gm16);
+            const gn16 = try evalAndReadU16(on16, urows, is_bf16);
+            defer std.testing.allocator.free(gn16);
+            for (0..urows) |r| {
+                const wm = if (is_bf16) f32BitsToBf16Bits(want_umax[r]) else f32BitsToF16Bits(want_umax[r]);
+                const wn = if (is_bf16) f32BitsToBf16Bits(want_umin[r]) else f32BitsToF16Bits(want_umin[r]);
+                try std.testing.expectEqual(wm, gm16[r]);
+                try std.testing.expectEqual(wn, gn16[r]);
+            }
+        }
+    }
+
     // 4. CumMax: single-block (R=8) + multi-block (R=300 > 256) across all 4 (reverse, inclusive) modes in f32, bf16, f16.
     for ([_]usize{ 8, 300 }) |R| {
         const rows: usize = 4;
