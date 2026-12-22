@@ -1,5 +1,13 @@
-// Quickdraft Public C ABI — Speculative Decoding, Tree Drafting, EV Width Planning & B=64 Pool (`libquickdraft`).
+// SPDX-License-Identifier: Apache-2.0
+//
+// Quickdraft Public C ABI v2 — Speculative Decoding, Tree Drafting, EV Width Planning & B=64 Pool (`libquickdraft`).
 // 100% deterministic, zero-UB, pinned struct layouts usable from C, C++, Zig, Rust, Python (ctypes/cffi), and Swift.
+//
+// Handle & Error Contract:
+// - Pool slot handles are opaque generation-tagged `uint64_t` values (`QD_HANDLE_INVALID` = invalid sentinel;
+//   generation 0 is always invalid).
+// - Every failing C call records a non-empty thread-local diagnostic readable via `qd_last_error()`;
+//   every succeeding call clears the calling thread's last-error slot.
 #ifndef QUICKDRAFT_H
 #define QUICKDRAFT_H
 
@@ -11,10 +19,11 @@
 extern "C" {
 #endif
 
-#define QD_ABI_VERSION        1u
+#define QD_ABI_VERSION        2u
 #define QD_MAX_TREE_NODES     512u
 #define QD_MAX_TRACKED_DEPTH  16u
 #define QD_MAX_POOL_SLOTS     64u
+#define QD_HANDLE_INVALID     UINT64_C(0x00000000FFFFFFFF)
 
 // Status codes returned by `qd_*` functions.
 #define QD_OK                 0
@@ -25,6 +34,8 @@ extern "C" {
 #define QD_ERR_ALLOC         (-5)
 #define QD_ERR_NOT_FOUND     (-6)
 #define QD_ERR_INVALID_TREE  (-7)
+#define QD_ERR_INVALID_STATE (-8)
+#define QD_ERR_STALE_SLOT    (-9)
 
 typedef enum QdDrafterKind {
     QD_DRAFTER_DFLASH2 = 0,
@@ -40,7 +51,7 @@ typedef struct QdBatchPool QdBatchPool;
 
 // ── Pinned ABI Struct Layouts (Zero Implicit Padding) ────────────────────────
 
-// Size: 3088 bytes, Align: 4.
+// Size: 3104 bytes, Align: 8.
 typedef struct QdVerifyResult {
     uint32_t accepted_nodes_len;
     uint32_t emitted_len;
@@ -50,6 +61,9 @@ typedef struct QdVerifyResult {
     uint8_t  stopped_on_eos;
     uint16_t accepted_nodes[QD_MAX_TREE_NODES];
     int32_t  emitted_tokens[QD_MAX_TREE_NODES];
+    uint64_t slot_handle; // offset 3088 (copied from QdPackedBatchInfo.slot_handles[i])
+    uint32_t round;       // offset 3096 (copied from QdPackedBatchInfo.slot_rounds[i])
+    uint32_t _pad_end;    // offset 3100
 } QdVerifyResult;
 
 // Size: 28 bytes, Align: 4.
@@ -91,9 +105,8 @@ typedef struct QdSplashBudgetResult {
     float    reach_prob[QD_MAX_TREE_NODES];
 } QdSplashBudgetResult;
 
-// Size: 20 bytes, Align: 4.
+// Size: 16 bytes, Align: 4.
 typedef struct QdSlotConfig {
-    uint32_t slot_id;
     uint32_t initial_kv_pos;
     uint32_t max_new_tokens;
     int32_t  anchor_token;
@@ -101,49 +114,52 @@ typedef struct QdSlotConfig {
     uint8_t  _pad[3];
 } QdSlotConfig;
 
-// Size: 12 bytes, Align: 4.
+// Size: 784 bytes, Align: 8.
 typedef struct QdPackedBatchInfo {
-    uint32_t slot_count;
-    uint32_t total_tokens;
-    uint16_t uniform_width;
-    uint16_t _pad;
+    uint64_t slot_handles[QD_MAX_POOL_SLOTS]; // offset 0
+    uint32_t slot_rounds[QD_MAX_POOL_SLOTS];  // offset 512
+    uint32_t slot_count;                      // offset 768
+    uint32_t total_tokens;                    // offset 772
+    uint16_t uniform_width;                   // offset 776
+    uint8_t  _pad[6];                         // offset 778
 } QdPackedBatchInfo;
 
-// Size: 1052 bytes, Align: 4.
+// Size: 1056 bytes, Align: 8.
 typedef struct QdSlotKvOp {
-    uint32_t slot_id;
-    uint32_t kv_anchor_pos;
-    uint32_t kv_new_pos;
-    uint32_t kv_rewind_from;
-    uint32_t kv_rewind_to;
-    uint16_t accepted_drafts;
-    uint16_t emitted_len;
-    uint16_t compact_len;
-    uint8_t  kv_compact_needed;
-    uint8_t  finished;
-    uint16_t compact_src_rows[QD_MAX_TREE_NODES];
+    uint64_t slot_handle;                     // offset 0
+    uint32_t kv_anchor_pos;                   // offset 8
+    uint32_t kv_new_pos;                      // offset 12
+    uint32_t kv_rewind_from;                  // offset 16
+    uint32_t kv_rewind_to;                    // offset 20
+    uint16_t accepted_drafts;                 // offset 24
+    uint16_t emitted_len;                     // offset 26
+    uint16_t compact_len;                     // offset 28
+    uint8_t  kv_compact_needed;               // offset 30
+    uint8_t  finished;                        // offset 31
+    uint16_t compact_src_rows[QD_MAX_TREE_NODES]; // offset 32
 } QdSlotKvOp;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(QdVerifyResult)       == 3088, "QdVerifyResult ABI size mismatch");
+_Static_assert(sizeof(QdVerifyResult)       == 3104, "QdVerifyResult ABI size mismatch");
 _Static_assert(sizeof(QdPlannerConfig)      == 28,   "QdPlannerConfig ABI size mismatch");
 _Static_assert(sizeof(QdWidthDecision)      == 24,   "QdWidthDecision ABI size mismatch");
 _Static_assert(sizeof(QdSplashBudgetResult) == 6184, "QdSplashBudgetResult ABI size mismatch");
-_Static_assert(sizeof(QdSlotConfig)         == 20,   "QdSlotConfig ABI size mismatch");
-_Static_assert(sizeof(QdPackedBatchInfo)    == 12,   "QdPackedBatchInfo ABI size mismatch");
-_Static_assert(sizeof(QdSlotKvOp)           == 1052, "QdSlotKvOp ABI size mismatch");
+_Static_assert(sizeof(QdSlotConfig)         == 16,   "QdSlotConfig ABI size mismatch");
+_Static_assert(sizeof(QdPackedBatchInfo)    == 784,  "QdPackedBatchInfo ABI size mismatch");
+_Static_assert(sizeof(QdSlotKvOp)           == 1056, "QdSlotKvOp ABI size mismatch");
 #elif defined(__cplusplus) && __cplusplus >= 201103L
-static_assert(sizeof(QdVerifyResult)       == 3088, "QdVerifyResult ABI size mismatch");
+static_assert(sizeof(QdVerifyResult)       == 3104, "QdVerifyResult ABI size mismatch");
 static_assert(sizeof(QdPlannerConfig)      == 28,   "QdPlannerConfig ABI size mismatch");
 static_assert(sizeof(QdWidthDecision)      == 24,   "QdWidthDecision ABI size mismatch");
 static_assert(sizeof(QdSplashBudgetResult) == 6184, "QdSplashBudgetResult ABI size mismatch");
-static_assert(sizeof(QdSlotConfig)         == 20,   "QdSlotConfig ABI size mismatch");
-static_assert(sizeof(QdPackedBatchInfo)    == 12,   "QdPackedBatchInfo ABI size mismatch");
-static_assert(sizeof(QdSlotKvOp)           == 1052, "QdSlotKvOp ABI size mismatch");
+static_assert(sizeof(QdSlotConfig)         == 16,   "QdSlotConfig ABI size mismatch");
+static_assert(sizeof(QdPackedBatchInfo)    == 784,  "QdPackedBatchInfo ABI size mismatch");
+static_assert(sizeof(QdSlotKvOp)           == 1056, "QdSlotKvOp ABI size mismatch");
 #endif
 
-// ── Version ──────────────────────────────────────────────────────────────────
+// ── Error & Version ──────────────────────────────────────────────────────────
 
+const char* qd_last_error(void);
 uint32_t    qd_version(void);
 uint32_t    qd_abi_version(void);
 const char* qd_version_string(void);
@@ -223,7 +239,7 @@ int32_t    qd_planner_record_round(
 );
 int32_t    qd_planner_record_draft_outcome(
     QdPlanner*   planner,
-    uint32_t     slot_idx,
+    uint64_t     slot_handle,
     const float* raw_probs,
     size_t       prob_len,
     size_t       accepted_drafts,
@@ -270,29 +286,30 @@ int32_t  qd_ngram_lookup(
 
 QdBatchPool* qd_batch_pool_create(uint16_t max_slots);
 void         qd_batch_pool_destroy(QdBatchPool* pool);
-int32_t      qd_batch_pool_register_slot(QdBatchPool* pool, const QdSlotConfig* cfg);
-int32_t      qd_batch_pool_remove_slot(QdBatchPool* pool, uint32_t slot_id);
+int32_t      qd_batch_pool_register_slot(QdBatchPool* pool, const QdSlotConfig* cfg, uint64_t* out_handle);
+int32_t      qd_batch_pool_remove_slot(QdBatchPool* pool, uint64_t slot_handle);
 uint16_t     qd_batch_pool_active_count(const QdBatchPool* pool);
 int32_t      qd_batch_pool_pack_trees(
-    QdBatchPool*        pool,
-    const uint32_t*     slot_ids,
+    QdBatchPool*         pool,
+    const uint64_t*      slot_handles,
     const QdTree* const* trees,
-    size_t              num_slots,
-    bool                pad_uniform,
-    int32_t*            out_tokens,
-    int32_t*            out_positions,
-    int32_t*            out_parents,
-    uint32_t*           out_slot_offsets,
-    uint16_t*           out_slot_widths,
-    size_t              out_cap,
-    QdPackedBatchInfo*  out_info
+    size_t               num_slots,
+    bool                 pad_uniform,
+    int32_t*             out_tokens,
+    int32_t*             out_positions,
+    int32_t*             out_parents,
+    uint32_t*            out_slot_offsets,
+    uint16_t*            out_slot_widths,
+    size_t               out_cap,
+    QdPackedBatchInfo*   out_info
 );
+/* Callers must copy slot_handle and round from QdPackedBatchInfo into verify_res before calling. */
 int32_t      qd_batch_pool_commit_slot(
     QdBatchPool*          pool,
-    uint32_t              slot_id,
     const QdVerifyResult* verify_res,
     QdSlotKvOp*           out_kv_op
 );
+int32_t      qd_batch_pool_abort_slot(QdBatchPool* pool, uint64_t slot_handle, uint32_t round);
 
 #ifdef __cplusplus
 }

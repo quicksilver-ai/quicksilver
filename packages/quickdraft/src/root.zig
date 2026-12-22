@@ -1,17 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! `quickdraft` — Production Deterministic Speculative Decoding & Tree-Drafting Library
 //! for the Quicksilver Ecosystem (`quicksilver-ai/quicksilver`).
 //!
-//! Pure-Zig, zero-server-bloat, 100% deterministic library with a pinned C ABI (`include/quickdraft.h`):
+//! Pure-Zig, zero-server-bloat, 100% deterministic library with a pinned C ABI v2 (`include/quickdraft.h`):
 //! - `tree`: 512-node `TreeDraft`, topological & preorder flattening, causal attention masks (`u8`/`bool`/bitset/`f32`),
 //!   ancestor path tables, path extraction, and longest-accepted-path + bonus-token resolution
 //! - `verify`: Greedy & exact Leviathan/SpecInfer stochastic rejection sampling with `Philox4x32` (4x32-10) PRNG,
-//!   exact `f64` residual distribution `norm(max(0, p - q))`, and batched `B=1..64` verification
-//! - `planner`: Online EMA `AcceptanceTracker`, IRLS `VerifyBudget`, exact-shape `StepCosts`, compute-knee guard,
-//!   `AdaptiveWidthPlan`, `SplashGroupPlanner`, and best-first marginal-EV `allocateSplashTreeBudget`
+//!   exact `f64` residual distribution `norm(max(0, p - q))`, and batched `B=1..64` verification carrying `(Handle, round)`
+//! - `planner`: Online EMA `AcceptanceTracker` (keyed by full `Handle`), IRLS `VerifyBudget`, exact-shape `StepCosts`,
+//!   compute-knee guard, `AdaptiveWidthPlan`, `SplashGroupPlanner`, and best-first marginal-EV `allocateSplashTreeBudget`
 //! - `drafters`: `Drafter` interface + `DFlash2Controller`, `MtpController`, O(1) rolling-hash `NgramDrafter`,
-//!   and `BatchDraftPool` (`B=1..64` pack/unpack/KV-rewind coordinator)
-//! - `c_abi`: Pinned `extern struct` + `callconv(.c)` FFI exports (`qd_version`, `qd_tree_*`, `qd_verify_*`,
+//!   and heap-owned `BatchDraftPool` (`B=1..64` generation-tagged slot state machine, round tokens, `abort`,
+//!   validate-then-mutate pack/unpack/commit, and controller `ext` hooks)
+//! - `c_abi`: Pinned `extern struct` + `callconv(.c)` FFI exports routed through `cabi_error`
+//!   (`qd_last_error`, `qd_version`, `qd_abi_version`, `qd_version_string`, `qd_tree_*`, `qd_verify_*`,
 //!   `qd_planner_*`, `qd_ngram_*`, `qd_batch_pool_*`)
+
+const lifecycle = @import("qslifecycle");
 
 pub const tree = @import("tree.zig");
 pub const verify = @import("verify.zig");
@@ -27,6 +33,7 @@ comptime {
 
 // ── Top-Level Re-Exports ─────────────────────────────────────────────────────
 
+pub const Handle = lifecycle.Handle;
 pub const MAX_TREE_NODES = tree.MAX_TREE_NODES;
 pub const MAX_BATCH_SLOTS = verify.MAX_BATCH_SLOTS;
 pub const MAX_POOL_SLOTS = drafters.MAX_POOL_SLOTS;
@@ -73,11 +80,15 @@ pub const SpecPlanner = planner.SpecPlanner;
 
 pub const DrafterError = drafters.DrafterError;
 pub const DrafterKind = drafters.DrafterKind;
+pub const SlotState = drafters.SlotState;
+pub const DFlash2Ext = drafters.DFlash2Ext;
+pub const MtpExt = drafters.MtpExt;
+pub const SlotExt = drafters.SlotExt;
+pub const PoolSlot = drafters.PoolSlot;
+pub const ControllerHooks = drafters.ControllerHooks;
 pub const DraftRequest = drafters.DraftRequest;
-pub const CommitFeedback = drafters.CommitFeedback;
 pub const Drafter = drafters.Drafter;
 pub const DFlash2Config = drafters.DFlash2Config;
-pub const DFlash2CommitPlan = drafters.DFlash2CommitPlan;
 pub const DFlash2Controller = drafters.DFlash2Controller;
 pub const MtpConfig = drafters.MtpConfig;
 pub const MtpStepCandidates = drafters.MtpStepCandidates;

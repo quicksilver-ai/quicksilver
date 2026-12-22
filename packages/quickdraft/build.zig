@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Standalone Zig 0.17.1 build for `quickdraft`.
 //!
 //! Artifacts:
@@ -12,11 +14,27 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const qslifecycle_dep = b.dependency("qslifecycle", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const qslifecycle_mod = qslifecycle_dep.module("qslifecycle");
+
+    const qdev_dep = b.dependency("quickdevice", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const cabi_error_mod = qdev_dep.module("cabi_error");
+
     const qd_mod = b.addModule("quickdraft", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{
+            .{ .name = "qslifecycle", .module = qslifecycle_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+        },
     });
 
     const shared_lib = b.addLibrary(.{
@@ -57,7 +75,14 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quickdraft", .module = qd_mod }},
+        .imports = &.{
+            .{ .name = "quickdraft", .module = qd_mod },
+            .{ .name = "qslifecycle", .module = qslifecycle_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+        },
+    });
+    suite_mod.addAnonymousImport("quickdraft_header", .{
+        .root_source_file = b.path("include/quickdraft.h"),
     });
     const suite_tests = b.addTest(.{
         .name = "quickdraft-test",
