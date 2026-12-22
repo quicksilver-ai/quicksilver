@@ -5,8 +5,9 @@
 //! `plugin_boundary`, zero HIP / `libamdhip64`, zero ROCm SDK compile-time headers), verifies the
 //! exact CI-printed HSACO SHA-256 BEFORE loading, dispatches every test case against the
 //! single-owner Zig CPU reference, runs a mandatory planted wrong-kernel negative check (which
-//! MUST fail comparison), and logs the command plus all four audit SHA-256 digests:
+//! MUST fail comparison), and logs the command plus all five audit SHA-256 digests:
 //!   - `hsaco_sha256`
+//!   - `wrong_hsaco_sha256`
 //!   - `inputs_sha256`
 //!   - `expected_outputs_sha256`
 //!   - `script_sha256`
