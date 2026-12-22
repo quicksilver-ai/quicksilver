@@ -1143,10 +1143,12 @@ else
                 HSACO_OUT="${TMP_DIR}/${KTAG}_${KMM}_${ARCH}_${TAG}.hsaco"
                 "$CLANG_BIN" -x hip --offload-arch="$ARCH" -mcode-object-version=6 ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
                     --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
+                    -cuid=0000000000000000 \
                     -std=c++14 -O2 ${PORTABLE_MM_FLAGS[@]+"${PORTABLE_MM_FLAGS[@]}"} \
                     -I"$INC_DIR" -I"$KDIR" "$KSRC" -o "$HSACO_OUT"
                 test -s "$HSACO_OUT"
-                echo "[kg-aot] compiled target=amdgpu_hsaco arch=${ARCH}_${TAG} kernel=${KTAG} math_mode=${KMM}"
+                HSACO_SHA="$(sha256sum "$HSACO_OUT" | awk '{print $1}')"
+                echo "[kg-aot] compiled target=amdgpu_hsaco arch=${ARCH}_${TAG} kernel=${KTAG} math_mode=${KMM} sha256=${HSACO_SHA}"
 
                 LL_HIP_O2="${TMP_DIR}/${KTAG}_${KMM}_${ARCH}_${TAG}_o2.ll"
                 "$CLANG_BIN" -x hip --offload-arch="$ARCH" -mcode-object-version=6 ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
@@ -1280,9 +1282,35 @@ EOF
     "$LLVM_READOBJ_BIN" "${READOBJ_FLAGS[@]}" - < "$FIX_HSACO" > "$FIX_HSACO_JSON"
     "$VALIDATOR_BIN" hsaco qs_asm_fixture_noop gfx1151 4096 32 16 32 precise r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0 kernarg_ptr,wg_id_x x < "$FIX_HSACO_JSON"
 
+    # Reproducibility self-check (P7): compiling the same portable HIP unit from two distinct paths
+    # with `-cuid=0000000000000000` must produce byte-identical HSACOs (same SHA-256 across hosts).
+    REPRO_DIR_A="${TMP_DIR}/repro_a"
+    REPRO_DIR_B="${TMP_DIR}/repro_b"
+    mkdir -p "$REPRO_DIR_A" "$REPRO_DIR_B"
+    cp "${INC_DIR}/qs_kernel.h" "${INC_DIR}/qs_smoke_kernel.qk.hpp" "$REPRO_DIR_A/"
+    cp "${INC_DIR}/qs_kernel.h" "${INC_DIR}/qs_smoke_kernel.qk.hpp" "$REPRO_DIR_B/"
+    "$CLANG_BIN" -x hip --offload-arch=gfx1151 -mcode-object-version=6 \
+        --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
+        -cuid=0000000000000000 \
+        -std=c++14 -O2 -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
+        -I"$REPRO_DIR_A" "${REPRO_DIR_A}/qs_smoke_kernel.qk.hpp" -o "${TMP_DIR}/repro_a.hsaco"
+    "$CLANG_BIN" -x hip --offload-arch=gfx1151 -mcode-object-version=6 \
+        --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
+        -cuid=0000000000000000 \
+        -std=c++14 -O2 -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
+        -I"$REPRO_DIR_B" "${REPRO_DIR_B}/qs_smoke_kernel.qk.hpp" -o "${TMP_DIR}/repro_b.hsaco"
+    REPRO_SHA_A="$(sha256sum "${TMP_DIR}/repro_a.hsaco" | awk '{print $1}')"
+    REPRO_SHA_B="$(sha256sum "${TMP_DIR}/repro_b.hsaco" | awk '{print $1}')"
+    if [ "$REPRO_SHA_A" != "$REPRO_SHA_B" ]; then
+        echo "[kg-aot] ERROR: portable HSACO build is non-deterministic across paths (${REPRO_SHA_A} != ${REPRO_SHA_B})" >&2
+        exit 1
+    fi
+    echo "[kg-aot] reproducible portable HSACO self-check PASS (sha256=${REPRO_SHA_A})"
+
     FIX_CPP_JSON="${TMP_DIR}/smoke_rel_gfx1151.json"
     "$CLANG_BIN" -x hip --offload-arch=gfx1151 -mcode-object-version=6 \
         --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
+        -cuid=0000000000000000 \
         -std=c++14 -O2 -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
         -I"$INC_DIR" -S "${INC_DIR}/qs_smoke_kernel.qk.hpp" -o "$FIX_CPP_ASM"
     "$CLANG_C_BIN" --target=amdgcn-amd-amdhsa -mcpu=gfx1151 -mcode-object-version=6 -c -o "$FIX_CPP_OBJ" -- "$FIX_CPP_ASM"
@@ -1455,6 +1483,7 @@ EOF
             if [ ! -f "$CPP_OBJ_JSON" ]; then
                 "$CLANG_BIN" -x hip --offload-arch="$C_CHIP" -mcode-object-version=6 \
                     --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
+                    -cuid=0000000000000000 \
                     -std=c++14 -O2 -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
                     -I"$INC_DIR" -S "${INC_DIR}/qs_smoke_kernel.qk.hpp" -o "$CPP_ASM"
                 "$CLANG_C_BIN" --target=amdgcn-amd-amdhsa -mcpu="$C_CHIP" -mcode-object-version=6 -c -o "$CPP_OBJ" -- "$CPP_ASM"

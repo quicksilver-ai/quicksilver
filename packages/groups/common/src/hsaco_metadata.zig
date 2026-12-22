@@ -432,6 +432,7 @@ const KernelBuilder = struct {
         const sgpr = self.sgpr_count orelse return HsacoError.MetadataMismatch;
         const vgpr = self.vgpr_count orelse return HsacoError.MetadataMismatch;
         const max_wg = self.max_flat_workgroup_size orelse return HsacoError.MetadataMismatch;
+        if (!self.saw_args) return HsacoError.MetadataMismatch;
 
         // Required value invariants per AMDHSA COv6 spec.
         if (priv != 0) return HsacoError.ScratchSizeMismatch;
