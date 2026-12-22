@@ -31,7 +31,7 @@ Entrypoint lookup tries the exact endpoint first. It then tries shorter hyphen p
 
 qpk resolves direct and transitive requirements together. A plain install reuses the commits recorded in the lock (`bindEdge` in [fetcher.zig](../packages/quickpack/src/fetcher.zig)). A named update unlocks the named packages and keeps the edges of untouched roots (`detachRoots`). When two requirements on one package conflict, qpk prints each requester with its range and stops with `DependencyVersionConflict`. [QUICKPACK-GRAPH.md](QUICKPACK-GRAPH.md) owns the rules for tag selection and shared package directories.
 
-**Proposed.** On a named update, report every package that changes besides the named ones. Today qpk prints only the update count.
+**Proposed.** On a named update, report every package that changes besides the named ones. Today qpk prints a line for each package it walks and the total at the end.
 
 **Needs a ruling.** The first version of this proposal rejected dependency cycles. qpk 0.6.0 installs a cycle without error, and `scripts/test-qpk-graph.sh` tests a long one. `qpk list` marks a repeated package with `cycle`. Either keep cycles as supported, or reject them and print the chain that formed each one.
 
@@ -100,12 +100,10 @@ qpk does not detect two commands that run at once. [QUICKPACK-SUPPORT.md](QUICKP
 - Unit tests in [tests.zig](../packages/quickpack/src/tests.zig) and [lookup.zig](../packages/quickpack/src/lookup.zig) lock sections for two triples. A third triple then fails in qpk with `NoSectionForBackend` and in `quickpack_lookup` with `LockSectionMissing`.
 - `scripts/check-qpk-recovery.sh` builds a fault-injection qpk and runs [test-qpk-recovery.sh](../scripts/test-qpk-recovery.sh). That script interrupts each activation step and injects a full disk. It then checks recovery, slot retention, rollback and `qpk gc --dry-run`.
 - `scripts/test-qpk-installer.sh` rejects a release with a bad signature or an untrusted publisher, and keeps the installed tools.
+- [test-qpk-patches.sh](../scripts/test-qpk-patches.sh) overwrites a locked patch file. `qpk verify` and `qpk install --frozen --offline` then fail with a patch mismatch before any code runs.
 - `qpk verify` detects a changed package tree by its digest and repairs nothing.
 
-**Proposed.** Add tests for two more changes against an existing lock. Each must report a specific mismatch before any code runs:
-
-- a patch file whose contents change;
-- a device profile whose runtime ABI changes.
+**Proposed.** Add a check for a device profile whose runtime ABI changes. The lock fingerprint does not cover the device profile, so this check belongs to the runtime or the serving recipe, not the lock.
 
 ## Terms
 
