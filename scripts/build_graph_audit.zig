@@ -1115,3 +1115,981 @@ fn checkConsumerOrigin(
         .{ what, origin.path, owner_root_real },
     );
 }
+
+// ── Single-Owner Quickpack Path Generator & Checker (#1114) ──────────────────
+
+pub const QpkPathsOptions = struct {
+    /// Top-level step name for the Metal backend extension (derived from `backend_catalog.ENTRIES`).
+    metal_step_name: []const u8,
+    /// Repo-relative path to the single root-owned generated TSV file.
+    output_rel: []const u8 = "scripts/qpk-paths.tsv",
+    /// Top-level step that writes `output_rel`.
+    gen_step_name: []const u8 = "qpk-paths-gen",
+    /// Top-level step that verifies `output_rel` matches the live build graph.
+    check_step_name: []const u8 = "qpk-paths-check",
+};
+
+const QPK_PATHS_REGEN_CMD = "zig build qpk-paths-gen -Dtarget=aarch64-macos -Dprecompile-metal=true -Doptimize=ReleaseFast";
+
+/// Fixed root-level policy entries that cannot be discovered from the build graph or `.zon` deps:
+/// the root build files themselves and the license-policy third-party attribution notice.
+const FIXED_METAL_ROOT_FILES = [_][]const u8{
+    "build.zig",
+    "build.zig.zon",
+    "THIRD-PARTY-MLX.txt",
+};
+
+const QpkPathsCollector = struct {
+    b: *std.Build,
+    arena: std.mem.Allocator,
+    io: std.Io,
+    repo_root_real: []const u8,
+
+    step_queue: std.ArrayListUnmanaged(*Step) = .empty,
+    visited_steps: std.AutoHashMapUnmanaged(*Step, void) = .empty,
+    mod_queue: std.ArrayListUnmanaged(*Module) = .empty,
+    visited_modules: std.AutoHashMapUnmanaged(*Module, void) = .empty,
+    seen_gen: std.AutoHashMapUnmanaged(usize, void) = .empty,
+    scanned_c_files: std.StringHashMapUnmanaged(void) = .empty,
+    scanned_zig_files: std.StringHashMapUnmanaged(void) = .empty,
+
+    /// Canonical absolute paths observed inside `repo_root_real` (files and directories).
+    observed_files: std.StringHashMapUnmanaged(void) = .empty,
+    /// Repo-relative paths that must be covered by the final `metal_files` set.
+    required_rel_paths: std.StringHashMapUnmanaged(void) = .empty,
+    /// Repo-relative directories (e.g. `dirname(root_source_file)`, `dirname(c_source)`) that
+    /// must be covered by a directory entry in `metal_files`.
+    required_rel_dirs: std.StringHashMapUnmanaged(void) = .empty,
+
+    errors: std.ArrayListUnmanaged([]const u8) = .empty,
+
+    fn failf(self: *QpkPathsCollector, comptime fmt: []const u8, args: anytype) void {
+        const msg = std.fmt.allocPrint(self.arena, fmt, args) catch @panic("OOM");
+        self.errors.append(self.arena, msg) catch @panic("OOM");
+    }
+
+    fn enqueueStep(self: *QpkPathsCollector, st: *Step) void {
+        const gop = self.visited_steps.getOrPut(self.arena, st) catch @panic("OOM");
+        if (!gop.found_existing) {
+            self.step_queue.append(self.arena, st) catch @panic("OOM");
+        }
+    }
+
+    fn enqueueModule(self: *QpkPathsCollector, mod: *Module) void {
+        const gop = self.visited_modules.getOrPut(self.arena, mod) catch @panic("OOM");
+        if (!gop.found_existing) {
+            self.mod_queue.append(self.arena, mod) catch @panic("OOM");
+        }
+    }
+
+    fn canonicalizeCachePath(self: *QpkPathsCollector, root: std.Build.Cache.Path, sub_path: []const u8) ?[]const u8 {
+        const joined = root.join(self.arena, sub_path) catch @panic("OOM");
+        const rel = if (joined.sub_path.len == 0) "." else joined.sub_path;
+        return joined.root_dir.handle.realPathFileAlloc(self.io, rel, self.arena) catch null;
+    }
+
+    fn canonicalizeCwdPath(self: *QpkPathsCollector, raw_path: []const u8) ?[]const u8 {
+        const p = if (raw_path.len == 0) "." else raw_path;
+        return std.Io.Dir.cwd().realPathFileAlloc(self.io, p, self.arena) catch null;
+    }
+
+    fn repoRelFromReal(self: *QpkPathsCollector, real_path: []const u8) ?[]const u8 {
+        if (!pathIsInside(real_path, self.repo_root_real)) return null;
+        if (std.mem.eql(u8, real_path, self.repo_root_real)) return "";
+        const prefix_len = if (self.repo_root_real[self.repo_root_real.len - 1] == '/')
+            self.repo_root_real.len
+        else
+            self.repo_root_real.len + 1;
+        if (real_path.len <= prefix_len) return "";
+        return real_path[prefix_len..];
+    }
+
+    fn recordRealPath(self: *QpkPathsCollector, real_path: []const u8, require_parent_dir: bool) void {
+        const rel = self.repoRelFromReal(real_path) orelse return;
+        if (rel.len == 0) return;
+        // Generated artifacts inside `.zig-cache` or `zig-out` are build outputs, not source inputs.
+        if (std.mem.startsWith(u8, rel, ".zig-cache/") or std.mem.eql(u8, rel, ".zig-cache") or
+            std.mem.startsWith(u8, rel, "zig-out/") or std.mem.eql(u8, rel, "zig-out"))
+        {
+            return;
+        }
+        self.observed_files.put(self.arena, rel, {}) catch @panic("OOM");
+        self.required_rel_paths.put(self.arena, rel, {}) catch @panic("OOM");
+        if (require_parent_dir) {
+            if (std.fs.path.dirname(rel)) |dir| {
+                if (dir.len > 0) {
+                    self.required_rel_dirs.put(self.arena, dir, {}) catch @panic("OOM");
+                }
+            }
+        }
+    }
+
+    fn traceLazyPath(
+        self: *QpkPathsCollector,
+        lp: LazyPath,
+        owner: *std.Build,
+        context_label: []const u8,
+        require_parent_dir: bool,
+        scan_c_includes: bool,
+    ) void {
+        switch (lp) {
+            .src_path => |sp| {
+                if (self.canonicalizeCachePath(sp.owner.root, sp.sub_path)) |real| {
+                    self.recordRealPath(real, require_parent_dir);
+                    if (scan_c_includes) self.scanCQuoteIncludes(real);
+                } else {
+                    self.failf("INCOMPLETE: {s}: cannot resolve src_path '{s}'", .{ context_label, sp.sub_path });
+                }
+            },
+            .dependency => |dep| {
+                if (self.canonicalizeCachePath(dep.dependency.builder.root, dep.sub_path)) |real| {
+                    self.recordRealPath(real, require_parent_dir);
+                    if (scan_c_includes) self.scanCQuoteIncludes(real);
+                } else {
+                    self.failf("INCOMPLETE: {s}: cannot resolve dependency path '{s}'", .{ context_label, dep.sub_path });
+                }
+            },
+            .cwd_relative => |rel| {
+                if (self.canonicalizeCwdPath(rel)) |real| {
+                    self.recordRealPath(real, require_parent_dir);
+                    if (scan_c_includes) self.scanCQuoteIncludes(real);
+                } else {
+                    // External SDK paths on non-macOS hosts are outside the repo; fail closed if
+                    // it points inside the repo or is relative.
+                    if (!std.fs.path.isAbsolute(rel) or pathIsInside(rel, self.repo_root_real)) {
+                        self.failf("INCOMPLETE: {s}: cannot resolve cwd_relative path '{s}'", .{ context_label, rel });
+                    }
+                }
+            },
+            .relative => |r| switch (r.base) {
+                .cwd => {
+                    if (self.canonicalizeCwdPath(r.sub_path)) |real| {
+                        self.recordRealPath(real, require_parent_dir);
+                        if (scan_c_includes) self.scanCQuoteIncludes(real);
+                    } else {
+                        self.failf("INCOMPLETE: {s}: cannot resolve relative cwd path '{s}'", .{ context_label, r.sub_path });
+                    }
+                },
+                .build_root => {
+                    if (self.canonicalizeCachePath(owner.root, r.sub_path)) |real| {
+                        self.recordRealPath(real, require_parent_dir);
+                        if (scan_c_includes) self.scanCQuoteIncludes(real);
+                    } else {
+                        self.failf("INCOMPLETE: {s}: cannot resolve relative build_root path '{s}'", .{ context_label, r.sub_path });
+                    }
+                },
+                .zig_lib, .zig_exe, .libc_runtimes => {},
+                .local_cache,
+                .global_cache,
+                .install_prefix,
+                .install_lib,
+                .install_bin,
+                .install_include,
+                .deployed_prefix,
+                .deployed_lib,
+                .deployed_bin,
+                .deployed_include,
+                => {
+                    self.failf("INCOMPLETE: {s}: untraceable relative path (base={s}, sub='{s}')", .{ context_label, @tagName(r.base), r.sub_path });
+                },
+            },
+            .generated => |g| {
+                const idx: usize = @intFromEnum(g.index);
+                if (idx >= self.b.graph.generated_files.items.len) {
+                    self.failf("INCOMPLETE: {s}: generated file index {d} out of range", .{ context_label, idx });
+                    return;
+                }
+                // Always enqueue the producer step into the step worklist so post-build()
+                // module-implied dependencies (Zig 0.17 Serialize.zig) are walked too.
+                const producer: *Step = self.b.graph.generated_files.items[idx];
+                self.enqueueStep(producer);
+                const gop = self.seen_gen.getOrPut(self.arena, idx) catch @panic("OOM");
+                if (gop.found_existing) return;
+                switch (producer.tag) {
+                    .write_file, .options, .translate_c, .run => {},
+                    else => {
+                        self.failf(
+                            "INCOMPLETE: {s}: untraceable generated producer '{s}' (tag={s})",
+                            .{ context_label, producer.name, @tagName(producer.tag) },
+                        );
+                    },
+                }
+            },
+        }
+    }
+
+    fn scanCFlags(self: *QpkPathsCollector, flags: []const []const u8) void {
+        var i: usize = 0;
+        while (i < flags.len) : (i += 1) {
+            const fl = flags[i];
+            var candidate: ?[]const u8 = null;
+            if ((std.mem.eql(u8, fl, "-include") or std.mem.eql(u8, fl, "-I") or std.mem.eql(u8, fl, "-isystem")) and i + 1 < flags.len) {
+                candidate = flags[i + 1];
+                i += 1;
+            } else if (std.mem.startsWith(u8, fl, "-I") and fl.len > 2) {
+                candidate = fl[2..];
+            } else if (std.mem.startsWith(u8, fl, "-isystem") and fl.len > "-isystem".len) {
+                candidate = fl["-isystem".len..];
+            } else if (std.mem.startsWith(u8, fl, "-include") and fl.len > "-include".len) {
+                candidate = fl["-include".len..];
+            }
+            if (candidate) |raw| {
+                if (self.canonicalizeCwdPath(raw)) |real| {
+                    if (pathIsInside(real, self.repo_root_real)) {
+                        self.recordRealPath(real, false);
+                        if (std.mem.endsWith(u8, real, ".h") or std.mem.endsWith(u8, real, ".hpp")) {
+                            self.scanCQuoteIncludes(real);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn scanCQuoteIncludes(self: *QpkPathsCollector, real_file: []const u8) void {
+        if (!pathIsInside(real_file, self.repo_root_real)) return;
+        const gop = self.scanned_c_files.getOrPut(self.arena, real_file) catch @panic("OOM");
+        if (gop.found_existing) return;
+        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, real_file, self.arena, .limited(2 * 1024 * 1024)) catch return;
+        const base_dir = std.fs.path.dirname(real_file) orelse return;
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \t\r");
+            if (!std.mem.startsWith(u8, trimmed, "#")) continue;
+            const after_hash = std.mem.trimStart(u8, trimmed[1..], " \t");
+            if (!std.mem.startsWith(u8, after_hash, "include")) continue;
+            const after_inc = after_hash["include".len..];
+            if (after_inc.len == 0 or (after_inc[0] != ' ' and after_inc[0] != '\t' and after_inc[0] != '"')) continue;
+            const rest = std.mem.trimStart(u8, after_inc, " \t");
+            if (rest.len < 3 or rest[0] != '"') continue;
+            const end_q = std.mem.indexOfScalarPos(u8, rest, 1, '"') orelse continue;
+            const inc_rel = rest[1..end_q];
+            if (inc_rel.len == 0) continue;
+            const joined = std.fs.path.join(self.arena, &.{ base_dir, inc_rel }) catch @panic("OOM");
+            if (self.canonicalizeCwdPath(joined)) |inc_real| {
+                if (pathIsInside(inc_real, self.repo_root_real)) {
+                    self.recordRealPath(inc_real, true);
+                    self.scanCQuoteIncludes(inc_real);
+                }
+            }
+        }
+    }
+
+    fn drain(self: *QpkPathsCollector) void {
+        var si: usize = 0;
+        var mi: usize = 0;
+        while (si < self.step_queue.items.len or mi < self.mod_queue.items.len) {
+            while (si < self.step_queue.items.len) : (si += 1) {
+                const st = self.step_queue.items[si];
+                self.processStep(st);
+            }
+            while (mi < self.mod_queue.items.len) : (mi += 1) {
+                const mod = self.mod_queue.items[mi];
+                self.processModule(mod);
+            }
+        }
+    }
+
+    fn processStep(self: *QpkPathsCollector, st: *Step) void {
+        switch (st.tag) {
+            .compile => {
+                const c: *Step.Compile = @fieldParentPtr("step", st);
+                self.enqueueModule(c.root_module);
+            },
+            .translate_c => {
+                const tc: *Step.TranslateC = @fieldParentPtr("step", st);
+                self.traceLazyPath(tc.source, tc.step.owner, "translate_c.source", true, true);
+                for (tc.include_dirs.items) |inc| {
+                    switch (inc) {
+                        .path, .path_system, .path_after, .embed_path => |p| {
+                            self.traceLazyPath(p, tc.step.owner, "translate_c.include_dir", false, false);
+                        },
+                        .other_step => |other| self.enqueueModule(other.root_module),
+                        else => {},
+                    }
+                }
+            },
+            .run => {
+                const run: *Step.Run = @fieldParentPtr("step", st);
+                // Walk ALL argv entries including argv[0] `.artifact` (e.g. `qs-aot`, `qs-fusion-gen`).
+                for (run.argv.items) |arg| {
+                    switch (arg) {
+                        .artifact => |art| {
+                            self.enqueueModule(art.artifact.root_module);
+                        },
+                        .lazy_path => |dlp| {
+                            self.traceLazyPath(dlp.lazy_path, run.step.owner, "run.argv.lazy_path", false, false);
+                        },
+                        .decorated_directory => |dd| {
+                            if (run.step.owner == self.b and
+                                dd.lazy_path == .relative and
+                                dd.lazy_path.relative.base == .local_cache and
+                                dd.lazy_path.relative.sub_path.len == 0)
+                            {
+                                continue;
+                            }
+                            self.traceLazyPath(dd.lazy_path, run.step.owner, "run.argv.decorated_directory", false, false);
+                        },
+                        .file_content => |fc| {
+                            self.traceLazyPath(fc.lazy_path, run.step.owner, "run.argv.file_content", false, false);
+                        },
+                        else => {},
+                    }
+                }
+                // Trace explicit `addFileInput` dependencies (e.g. `scripts/ci/pins.tsv`).
+                for (run.file_inputs.items) |fi| {
+                    self.traceLazyPath(fi, run.step.owner, "run.file_inputs", false, false);
+                }
+            },
+            .write_file => {
+                const wf: *Step.WriteFile = @fieldParentPtr("step", st);
+                for (wf.copies.items) |cp| {
+                    self.traceLazyPath(cp.src_file, wf.step.owner, "write_file.copy", false, false);
+                }
+                for (wf.directories.items) |dir| {
+                    self.traceLazyPath(dir.src_path, wf.step.owner, "write_file.directory", false, false);
+                }
+                if (wf.copies.items.len == 0 and wf.directories.items.len == 0) {
+                    if (wf.embeds.items.len == 0) {
+                        self.failf("INCOMPLETE: WriteFile step '{s}' has no traceable inputs or embeds", .{wf.step.name});
+                    } else {
+                        const sb = wf.step.owner.graph.wip_configuration.string_bytes.items;
+                        for (wf.embeds.items) |emb| {
+                            const emb_bytes = sb[emb.contents.index..][0..emb.contents.len];
+                            if (std.mem.indexOf(u8, emb_bytes, self.repo_root_real) != null) {
+                                self.failf(
+                                    "INCOMPLETE: WriteFile step '{s}' embeds a raw repo path string (use LazyPath instead)",
+                                    .{wf.step.name},
+                                );
+                            }
+                        }
+                    }
+                }
+            },
+            .options => {
+                const opt: *Step.Options = @fieldParentPtr("step", st);
+                for (opt.files.items) |nf| {
+                    self.traceLazyPath(nf.path, opt.step.owner, "options.files", false, false);
+                }
+                for (opt.directories.items) |nd| {
+                    self.traceLazyPath(nd.path, opt.step.owner, "options.directories", false, false);
+                }
+                for (opt.untracked_paths.items) |np| {
+                    self.traceLazyPath(np.path, opt.step.owner, "options.untracked_paths", false, false);
+                }
+                if (std.mem.indexOf(u8, opt.contents.items, self.repo_root_real) != null) {
+                    self.failf(
+                        "INCOMPLETE: Options step '{s}' bakes a raw repo path string into generated Zig options",
+                        .{opt.step.name},
+                    );
+                }
+            },
+            else => {},
+        }
+        for (st.dependencies.items) |dep| {
+            self.enqueueStep(dep);
+        }
+    }
+
+    fn processModule(self: *QpkPathsCollector, mod: *Module) void {
+        if (mod.root_source_file) |rsf| {
+            // `scripts/*.zig` root modules (like `scripts/qs_aot.zig`) are traced file-by-file
+            // (recursively following relative `@import("*.zig")` and `@embedFile(...)`) so
+            // sibling imports are captured without pulling in all of `scripts/`.
+            const is_scripts_root = switch (rsf) {
+                .src_path => |sp| std.mem.startsWith(u8, sp.sub_path, "scripts/"),
+                else => false,
+            };
+            self.traceLazyPath(rsf, mod.owner, "module.root_source_file", !is_scripts_root, false);
+            if (is_scripts_root) {
+                if (self.canonicalizeCachePath(rsf.src_path.owner.root, rsf.src_path.sub_path)) |real_root| {
+                    scanZigImportsRecursive(self, real_root);
+                }
+            }
+        }
+        for (mod.import_table.values()) |child| {
+            self.enqueueModule(child);
+        }
+        for (mod.link_objects.items) |lo| {
+            switch (lo) {
+                .c_source_file => |csf| {
+                    self.traceLazyPath(csf.file, mod.owner, "module.c_source_file", true, true);
+                    self.scanCFlags(csf.flags);
+                },
+                .c_source_files => |csfs| {
+                    for (csfs.files) |rel_f| {
+                        const joined = csfs.root.join(self.arena, rel_f) catch @panic("OOM");
+                        self.traceLazyPath(joined, mod.owner, "module.c_source_files", true, true);
+                    }
+                    self.scanCFlags(csfs.flags);
+                },
+                .other_step => |other| self.enqueueModule(other.root_module),
+                .system_lib => {},
+                .static_path, .assembly_file, .win32_resource_file => {
+                    self.failf("INCOMPLETE: unsupported link_object kind '{s}' on quickmetal graph", .{@tagName(lo)});
+                },
+            }
+        }
+        for (mod.include_dirs.items) |inc| {
+            switch (inc) {
+                .path, .path_system, .path_after, .embed_path => |p| {
+                    self.traceLazyPath(p, mod.owner, "module.include_dir", false, false);
+                },
+                .other_step => |other| self.enqueueModule(other.root_module),
+                .config_header_step => |ch| self.enqueueStep(&ch.step),
+                else => {},
+            }
+        }
+    }
+};
+
+fn isSafeRelSubdir(rel: []const u8) bool {
+    if (rel.len == 0 or rel[0] == '/' or rel[0] == '-') return false;
+    for (rel) |c| {
+        if (c == 0 or c == '\\' or c == ':' or c < 0x20 or c == 0x7f) return false;
+    }
+    var it = std.mem.splitScalar(u8, rel, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+        const trimmed = std.mem.trimEnd(u8, seg, ". ");
+        if (std.ascii.eqlIgnoreCase(trimmed, ".git")) return false;
+    }
+    return true;
+}
+
+fn normalizeJoinedRelPath(arena: std.mem.Allocator, base_dir: []const u8, rel: []const u8) ?[]const u8 {
+    if (rel.len == 0 or rel[0] == '/') return null;
+    var parts: std.ArrayListUnmanaged([]const u8) = .empty;
+    if (base_dir.len > 0) {
+        var bit = std.mem.splitScalar(u8, base_dir, '/');
+        while (bit.next()) |seg| {
+            if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+            parts.append(arena, seg) catch @panic("OOM");
+        }
+    }
+    var rit = std.mem.splitScalar(u8, rel, '/');
+    while (rit.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (parts.items.len == 0) return null; // Escapes repo root.
+            _ = parts.pop();
+        } else {
+            parts.append(arena, seg) catch @panic("OOM");
+        }
+    }
+    if (parts.items.len == 0) return null;
+    const joined = std.mem.join(arena, "/", parts.items) catch @panic("OOM");
+    if (!isSafeRelSubdir(joined)) return null;
+    return joined;
+}
+
+fn collectZonClosure(
+    col: *QpkPathsCollector,
+    start_zon_rel: []const u8,
+    include_start_dir: bool,
+    check_root_paths: bool,
+    out_dirs: *std.StringHashMapUnmanaged(void),
+) void {
+    var active: std.StringHashMapUnmanaged(void) = .empty;
+    var visited: std.StringHashMapUnmanaged(void) = .empty;
+    if (include_start_dir) {
+        if (std.fs.path.dirname(start_zon_rel)) |sd| {
+            if (sd.len > 0) {
+                out_dirs.put(col.arena, sd, {}) catch @panic("OOM");
+            }
+        }
+    }
+    walkZonRecursive(col, start_zon_rel, check_root_paths, &active, &visited, out_dirs);
+}
+
+fn walkZonRecursive(
+    col: *QpkPathsCollector,
+    zon_rel: []const u8,
+    check_root_paths: bool,
+    active: *std.StringHashMapUnmanaged(void),
+    visited: *std.StringHashMapUnmanaged(void),
+    out_dirs: *std.StringHashMapUnmanaged(void),
+) void {
+    if (active.contains(zon_rel)) {
+        col.failf("qpk-paths: cycle detected in build.zig.zon dependencies at '{s}'", .{zon_rel});
+        return;
+    }
+    if (visited.contains(zon_rel)) return;
+
+    const real_zon = col.canonicalizeCachePath(col.b.root, zon_rel) orelse {
+        col.failf("qpk-paths: cannot resolve '{s}'", .{zon_rel});
+        return;
+    };
+    if (!pathIsInside(real_zon, col.repo_root_real)) {
+        col.failf("qpk-paths: '{s}' escapes repo root ('{s}')", .{ zon_rel, real_zon });
+        return;
+    }
+
+    const bytes = std.Io.Dir.cwd().readFileAlloc(col.io, real_zon, col.arena, .limited(512 * 1024)) catch {
+        col.failf("qpk-paths: failed to read '{s}'", .{zon_rel});
+        return;
+    };
+    if (std.mem.indexOfScalar(u8, bytes, 0) != null) {
+        col.failf("qpk-paths: NUL byte in '{s}'", .{zon_rel});
+        return;
+    }
+    const bytes_z = col.arena.dupeSentinel(u8, bytes, 0) catch @panic("OOM");
+    var ast = std.zig.Ast.parse(col.arena, bytes_z, .{ .mode = .zon }) catch @panic("OOM");
+    defer ast.deinit(col.arena);
+    var zoir = std.zig.ZonGen.generate(col.arena, ast, .{ .parse_str_lits = true }) catch @panic("OOM");
+    defer zoir.deinit(col.arena);
+    if (zoir.hasCompileErrors()) {
+        col.failf("qpk-paths: ZON parse error in '{s}'", .{zon_rel});
+        return;
+    }
+
+    active.put(col.arena, zon_rel, {}) catch @panic("OOM");
+    defer _ = active.remove(zon_rel);
+    visited.put(col.arena, zon_rel, {}) catch @panic("OOM");
+
+    const base_dir = std.fs.path.dirname(zon_rel) orelse "";
+    var direct_eager_deps: std.ArrayListUnmanaged([]const u8) = .empty;
+    var root_paths_list: std.ArrayListUnmanaged([]const u8) = .empty;
+
+    const root_node = std.zig.Zoir.Node.Index.root.get(&zoir);
+    if (root_node != .struct_literal) {
+        col.failf("qpk-paths: '{s}' root must be a struct literal", .{zon_rel});
+        return;
+    }
+    const sl = root_node.struct_literal;
+    for (sl.names, 0..) |name_nt, idx| {
+        const fname = name_nt.get(&zoir);
+        const val_node = sl.vals.at(@intCast(idx)).get(&zoir);
+        if (check_root_paths and std.mem.eql(u8, fname, "paths")) {
+            switch (val_node) {
+                .array_literal => |arr| {
+                    for (0..arr.len) |pi| {
+                        const elem = arr.at(@intCast(pi)).get(&zoir);
+                        if (elem == .string_literal) {
+                            root_paths_list.append(col.arena, col.arena.dupe(u8, elem.string_literal) catch @panic("OOM")) catch @panic("OOM");
+                        }
+                    }
+                },
+                else => {},
+            }
+        } else if (std.mem.eql(u8, fname, "dependencies")) {
+            switch (val_node) {
+                .empty_literal => {},
+                .struct_literal => |deps_sl| {
+                    for (deps_sl.names, 0..) |dep_nt, di| {
+                        const dep_name = dep_nt.get(&zoir);
+                        const dep_val = deps_sl.vals.at(@intCast(di)).get(&zoir);
+                        if (dep_val != .struct_literal) {
+                            col.failf("qpk-paths: dependency '{s}' in '{s}' must be a struct literal", .{ dep_name, zon_rel });
+                            continue;
+                        }
+                        var is_lazy = false;
+                        var dep_path: ?[]const u8 = null;
+                        for (dep_val.struct_literal.names, 0..) |k_nt, ki| {
+                            const k = k_nt.get(&zoir);
+                            const v = dep_val.struct_literal.vals.at(@intCast(ki)).get(&zoir);
+                            if (std.mem.eql(u8, k, "lazy") and v == .true) {
+                                is_lazy = true;
+                            } else if (std.mem.eql(u8, k, "path") and v == .string_literal) {
+                                dep_path = v.string_literal;
+                            }
+                        }
+                        if (is_lazy) continue;
+                        const raw_p = dep_path orelse continue; // `.url`-only dep needs no repo files.
+                        const norm = normalizeJoinedRelPath(col.arena, base_dir, raw_p) orelse {
+                            col.failf("qpk-paths: unsafe or escaping path '{s}' for dep '{s}' in '{s}'", .{ raw_p, dep_name, zon_rel });
+                            continue;
+                        };
+                        const real_dep_dir = col.canonicalizeCachePath(col.b.root, norm) orelse {
+                            col.failf("qpk-paths: missing path dependency directory '{s}' (from '{s}')", .{ norm, zon_rel });
+                            continue;
+                        };
+                        if (!pathIsInside(real_dep_dir, col.repo_root_real)) {
+                            col.failf("qpk-paths: dependency '{s}' resolves outside repo root ('{s}')", .{ norm, real_dep_dir });
+                            continue;
+                        }
+                        out_dirs.put(col.arena, norm, {}) catch @panic("OOM");
+                        direct_eager_deps.append(col.arena, norm) catch @panic("OOM");
+
+                        const child_zon = std.fmt.allocPrint(col.arena, "{s}/build.zig.zon", .{norm}) catch @panic("OOM");
+                        if (col.canonicalizeCachePath(col.b.root, child_zon) != null) {
+                            walkZonRecursive(col, child_zon, false, active, visited, out_dirs);
+                        }
+                    }
+                },
+                else => {
+                    col.failf("qpk-paths: .dependencies in '{s}' must be a struct literal", .{zon_rel});
+                },
+            }
+        }
+    }
+
+    if (check_root_paths) {
+        for (direct_eager_deps.items) |dep_rel| {
+            var covered = false;
+            for (root_paths_list.items) |rp| {
+                const trimmed = std.mem.trimEnd(u8, rp, "/");
+                if (pathIsInside(dep_rel, trimmed)) {
+                    covered = true;
+                    break;
+                }
+            }
+            if (!covered) {
+                col.failf("qpk-paths: eager root dep '{s}' is not covered by build.zig.zon .paths", .{dep_rel});
+            }
+        }
+    }
+}
+
+fn scanZigImportsRecursive(col: *QpkPathsCollector, real_file: []const u8) void {
+    if (!pathIsInside(real_file, col.repo_root_real)) return;
+    const gop = col.scanned_zig_files.getOrPut(col.arena, real_file) catch @panic("OOM");
+    if (gop.found_existing) return;
+
+    const bytes = std.Io.Dir.cwd().readFileAlloc(col.io, real_file, col.arena, .limited(2 * 1024 * 1024)) catch {
+        col.failf("INCOMPLETE: failed to read Zig file '{s}'", .{real_file});
+        return;
+    };
+    const bytes_z = col.arena.dupeSentinel(u8, bytes, 0) catch @panic("OOM");
+    var ast = std.zig.Ast.parse(col.arena, bytes_z, .{ .mode = .zig }) catch @panic("OOM");
+    defer ast.deinit(col.arena);
+    if (ast.errors.len > 0) {
+        col.failf("INCOMPLETE: AST parse errors in '{s}'", .{real_file});
+        return;
+    }
+    const base_dir = std.fs.path.dirname(real_file) orelse return;
+    const tok_tags = ast.tokens.items(.tag);
+    var ti: usize = 0;
+    while (ti + 3 < tok_tags.len) : (ti += 1) {
+        if (tok_tags[ti] != .builtin) continue;
+        const bname = ast.tokenSlice(@intCast(ti));
+        const is_import = std.mem.eql(u8, bname, "@import");
+        const is_embed = !is_import and std.mem.eql(u8, bname, "@embedFile");
+        if (!is_import and !is_embed) continue;
+        if (tok_tags[ti + 1] != .l_paren or tok_tags[ti + 2] != .string_literal) continue;
+        const lit_slice = ast.tokenSlice(@intCast(ti + 2));
+        const parsed = std.zig.string_literal.parseAlloc(col.arena, lit_slice) catch continue;
+        if (parsed.len == 0) continue;
+
+        if (is_import) {
+            if (!std.mem.endsWith(u8, parsed, ".zig")) continue;
+            const joined = std.fs.path.join(col.arena, &.{ base_dir, parsed }) catch @panic("OOM");
+            const target_real = col.canonicalizeCwdPath(joined) orelse {
+                col.failf("INCOMPLETE: {s}: @import(\"{s}\") cannot be resolved", .{ real_file, parsed });
+                continue;
+            };
+            if (!pathIsInside(target_real, col.repo_root_real)) {
+                col.failf("INCOMPLETE: {s}: @import(\"{s}\") escapes repo root", .{ real_file, parsed });
+                continue;
+            }
+            const target_rel = col.repoRelFromReal(target_real) orelse continue;
+            const under_scripts = std.mem.startsWith(u8, target_rel, "scripts/");
+            col.recordRealPath(target_real, !under_scripts);
+            if (under_scripts) {
+                scanZigImportsRecursive(col, target_real);
+            }
+        } else {
+            // @embedFile("<path>"): follow relative files inside repo_root (named anonymous
+            // imports like `@embedFile("qpk_paths_tsv")` have no path separator or dot).
+            const joined = std.fs.path.join(col.arena, &.{ base_dir, parsed }) catch @panic("OOM");
+            if (col.canonicalizeCwdPath(joined)) |target_real| {
+                if (!pathIsInside(target_real, col.repo_root_real)) {
+                    col.failf("INCOMPLETE: {s}: @embedFile(\"{s}\") escapes repo root", .{ real_file, parsed });
+                    continue;
+                }
+                col.recordRealPath(target_real, false);
+            } else if (std.mem.indexOfAny(u8, parsed, "/.") != null) {
+                col.failf("INCOMPLETE: {s}: @embedFile(\"{s}\") cannot be resolved", .{ real_file, parsed });
+            }
+        }
+    }
+}
+
+fn collectBuildZigImports(col: *QpkPathsCollector) void {
+    const real_bz = col.canonicalizeCachePath(col.b.root, "build.zig") orelse {
+        col.failf("INCOMPLETE: cannot resolve root build.zig", .{});
+        return;
+    };
+    scanZigImportsRecursive(col, real_bz);
+}
+
+fn collapseMetalEntry(col: *QpkPathsCollector, rel: []const u8) ?[]const u8 {
+    for (FIXED_METAL_ROOT_FILES) |fixed| {
+        if (std.mem.eql(u8, rel, fixed)) return fixed;
+    }
+    if (std.mem.eql(u8, rel, "src") or std.mem.startsWith(u8, rel, "src/")) return "src";
+    if (std.mem.eql(u8, rel, "include") or std.mem.startsWith(u8, rel, "include/")) return "include";
+    if (std.mem.eql(u8, rel, "packages/groups") or std.mem.startsWith(u8, rel, "packages/groups/")) return "packages/groups";
+    if (std.mem.startsWith(u8, rel, "packages/backends/")) {
+        const rest = rel["packages/backends/".len..];
+        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+        if (slash == 0) {
+            col.failf("qpk-paths: unexpected bare packages/backends/ path '{s}'", .{rel});
+            return null;
+        }
+        return rel[0 .. "packages/backends/".len + slash];
+    }
+    if (std.mem.startsWith(u8, rel, "packages/")) {
+        const rest = rel["packages/".len..];
+        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+        if (slash == 0) {
+            col.failf("qpk-paths: unexpected bare packages/ path '{s}'", .{rel});
+            return null;
+        }
+        return rel[0 .. "packages/".len + slash];
+    }
+    if (std.mem.startsWith(u8, rel, "scripts/") and rel.len > "scripts/".len) {
+        return rel;
+    }
+    col.failf("qpk-paths: traced repo path '{s}' is outside {{src, include, packages, scripts}}", .{rel});
+    return null;
+}
+
+fn isStrictlyInsideRel(child: []const u8, parent: []const u8) bool {
+    return child.len > parent.len and std.mem.startsWith(u8, child, parent) and child[parent.len] == '/';
+}
+
+fn collapseNestedAndSort(arena: std.mem.Allocator, set: *const std.StringHashMapUnmanaged(void)) [][]const u8 {
+    const sorted = sortUniqueStrings(arena, set);
+    var out: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (sorted) |cand| {
+        var nested = false;
+        for (out.items) |prev| {
+            if (isStrictlyInsideRel(cand, prev)) {
+                nested = true;
+                break;
+            }
+        }
+        if (!nested) out.append(arena, cand) catch @panic("OOM");
+    }
+    return out.items;
+}
+
+fn renderQpkPathsTsv(
+    arena: std.mem.Allocator,
+    metal_files: []const []const u8,
+    qpk_packages: []const []const u8,
+    qpk_archive: []const []const u8,
+) []const u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    out.appendSlice(arena,
+        \\# Generated by: zig build qpk-paths-gen -Dtarget=aarch64-macos -Dprecompile-metal=true -Doptimize=ReleaseFast
+        \\# Single owner: scripts/build_graph_audit.zig (do not edit by hand).
+        \\# Columns: section<TAB>path
+        \\
+    ) catch @panic("OOM");
+    for (metal_files) |p| {
+        out.appendSlice(arena, "metal_files\t") catch @panic("OOM");
+        out.appendSlice(arena, p) catch @panic("OOM");
+        out.append(arena, '\n') catch @panic("OOM");
+    }
+    for (qpk_packages) |p| {
+        out.appendSlice(arena, "qpk_packages\t") catch @panic("OOM");
+        out.appendSlice(arena, p) catch @panic("OOM");
+        out.append(arena, '\n') catch @panic("OOM");
+    }
+    for (qpk_archive) |p| {
+        out.appendSlice(arena, "qpk_archive\t") catch @panic("OOM");
+        out.appendSlice(arena, p) catch @panic("OOM");
+        out.append(arena, '\n') catch @panic("OOM");
+    }
+    return out.items;
+}
+
+fn formatTsvDiff(arena: std.mem.Allocator, output_rel: []const u8, expected: []const u8, actual: []const u8) []const u8 {
+    var exp_set: std.StringHashMapUnmanaged(void) = .empty;
+    var act_set: std.StringHashMapUnmanaged(void) = .empty;
+    var eit = std.mem.splitScalar(u8, expected, '\n');
+    while (eit.next()) |line| {
+        if (line.len > 0) exp_set.put(arena, line, {}) catch @panic("OOM");
+    }
+    var ait = std.mem.splitScalar(u8, actual, '\n');
+    while (ait.next()) |line| {
+        if (line.len > 0) act_set.put(arena, line, {}) catch @panic("OOM");
+    }
+    var msg: std.ArrayListUnmanaged(u8) = .empty;
+    msg.appendSlice(arena, "qpk-paths-check: ") catch @panic("OOM");
+    msg.appendSlice(arena, output_rel) catch @panic("OOM");
+    msg.appendSlice(arena, " is out of date with the configured build graph.\nRun:\n  ") catch @panic("OOM");
+    msg.appendSlice(arena, QPK_PATHS_REGEN_CMD) catch @panic("OOM");
+    msg.appendSlice(arena, "\n") catch @panic("OOM");
+    for (sortUniqueStrings(arena, &exp_set)) |line| {
+        if (!act_set.contains(line)) {
+            msg.appendSlice(arena, "  + ") catch @panic("OOM");
+            msg.appendSlice(arena, line) catch @panic("OOM");
+            msg.append(arena, '\n') catch @panic("OOM");
+        }
+    }
+    for (sortUniqueStrings(arena, &act_set)) |line| {
+        if (!exp_set.contains(line)) {
+            msg.appendSlice(arena, "  - ") catch @panic("OOM");
+            msg.appendSlice(arena, line) catch @panic("OOM");
+            msg.append(arena, '\n') catch @panic("OOM");
+        }
+    }
+    return msg.items;
+}
+
+/// Registers `qpk-paths-gen` and `qpk-paths-check` on the root build.
+///
+/// Limitations (documented per #1114 design):
+/// - Configure-time filesystem reads that fall back silently when absent (`hasLocalFile`,
+///   `addBuiltinRecipesModule`'s `catch continue`, `realPathFileAlloc ... catch ""`) are not
+///   edges in the `std.Build` graph and remain checked by the staged `zig build --help` pass.
+pub fn addQpkPathsSteps(b: *std.Build, opts: QpkPathsOptions) void {
+    const gen_step = b.step(opts.gen_step_name, "Regenerate scripts/qpk-paths.tsv from the build graph and build.zig.zon closures");
+    const check_step = b.step(opts.check_step_name, "Verify scripts/qpk-paths.tsv matches the configured build graph and build.zig.zon closures");
+
+    const repo_root_real = blk: {
+        const joined = b.root.join(b.allocator, "") catch @panic("OOM");
+        const rel = if (joined.sub_path.len == 0) "." else joined.sub_path;
+        break :blk joined.root_dir.handle.realPathFileAlloc(b.graph.io, rel, b.allocator) catch null;
+    };
+    if (repo_root_real == null) {
+        const fail = b.addFail("INCOMPLETE: qpk-paths cannot resolve core repo root");
+        gen_step.dependOn(&fail.step);
+        check_step.dependOn(&fail.step);
+        return;
+    }
+
+    var col: QpkPathsCollector = .{
+        .b = b,
+        .arena = b.allocator,
+        .io = b.graph.io,
+        .repo_root_real = repo_root_real.?,
+    };
+
+    // 1. Seeded build-graph walk from the Metal backend top-level step (no `b.modules` sweep).
+    if (b.top_level_steps.get(opts.metal_step_name)) |tls| {
+        col.enqueueStep(&tls.step);
+        col.drain();
+    } else {
+        col.failf("INCOMPLETE: metal top-level step '{s}' not found in build graph", .{opts.metal_step_name});
+    }
+
+    // 2. Positive canaries: fail closed as INCOMPLETE if run without macOS precompile graph
+    //    (e.g. missing `-Dtarget=aarch64-macos -Dprecompile-metal=true`) or if traversal misses a class.
+    const required_canaries = [_][]const u8{
+        "scripts/qs_aot.zig",
+        "scripts/ci/pins.tsv",
+        "scripts/ci/fetch-pinned.sh",
+        "packages/quickformats/src/root.zig",
+        "packages/backends/quickmetal/src/plugin.zig",
+        "src/root.zig",
+        "src/c/qs_metal.m",
+        "include/quicksilver_backend.h",
+    };
+    for (required_canaries) |canary| {
+        if (!col.observed_files.contains(canary)) {
+            col.failf(
+                "INCOMPLETE: qpk-paths canary '{s}' not observed on '{s}' graph (run with -Dtarget=aarch64-macos -Dprecompile-metal=true -Doptimize=ReleaseFast)",
+                .{ canary, opts.metal_step_name },
+            );
+        }
+    }
+
+    // 3. Root build.zig top-level `@import("*.zig")` AST scan.
+    collectBuildZigImports(&col);
+
+    // 4. Transitive non-lazy `.zon` closure of root `build.zig.zon` (+ root `.paths` check).
+    var root_zon_dirs: std.StringHashMapUnmanaged(void) = .empty;
+    collectZonClosure(&col, "build.zig.zon", false, true, &root_zon_dirs);
+    {
+        var it = root_zon_dirs.keyIterator();
+        while (it.next()) |k| {
+            col.required_rel_paths.put(b.allocator, k.*, {}) catch @panic("OOM");
+        }
+    }
+
+    // 5. Collapse traced paths + fixed 3-entry root policy set into `metal_files`.
+    var metal_set: std.StringHashMapUnmanaged(void) = .empty;
+    for (FIXED_METAL_ROOT_FILES) |fixed| {
+        if (col.canonicalizeCachePath(b.root, fixed) == null) {
+            col.failf("qpk-paths: missing fixed root file '{s}'", .{fixed});
+        }
+        metal_set.put(b.allocator, fixed, {}) catch @panic("OOM");
+    }
+    {
+        var it = col.required_rel_paths.keyIterator();
+        while (it.next()) |k| {
+            if (collapseMetalEntry(&col, k.*)) |collapsed| {
+                metal_set.put(b.allocator, collapsed, {}) catch @panic("OOM");
+            }
+        }
+    }
+    const metal_files = collapseNestedAndSort(b.allocator, &metal_set);
+
+    // Assert every entry exists, passes safe-subdir, excludes `packages/quickpack`, and covers
+    // every required source directory (`dirname` of Zig/C sources).
+    for (metal_files) |entry| {
+        if (!isSafeRelSubdir(entry)) {
+            col.failf("qpk-paths: unsafe metal_files entry '{s}'", .{entry});
+        }
+        if (std.mem.eql(u8, entry, "packages/quickpack")) {
+            col.failf("qpk-paths: packages/quickpack must not appear in metal_files", .{});
+        }
+        if (col.canonicalizeCachePath(b.root, entry) == null) {
+            col.failf("qpk-paths: metal_files entry '{s}' does not exist on disk", .{entry});
+        }
+    }
+    {
+        var dit = col.required_rel_dirs.keyIterator();
+        while (dit.next()) |dir_ptr| {
+            var covered = false;
+            for (metal_files) |entry| {
+                if (pathIsInside(dir_ptr.*, entry)) {
+                    covered = true;
+                    break;
+                }
+            }
+            if (!covered) {
+                col.failf("qpk-paths: required source directory '{s}' is not covered by metal_files", .{dir_ptr.*});
+            }
+        }
+    }
+
+    // 6. Transitive non-lazy `.zon` closure of `packages/quickpack/build.zig.zon`.
+    var qpk_pkg_set: std.StringHashMapUnmanaged(void) = .empty;
+    collectZonClosure(&col, "packages/quickpack/build.zig.zon", true, false, &qpk_pkg_set);
+    const qpk_packages = collapseNestedAndSort(b.allocator, &qpk_pkg_set);
+
+    var qpk_arch_set: std.StringHashMapUnmanaged(void) = .empty;
+    for ([_][]const u8{ "build.zig", "build.zig.zon", "scripts/install-qpk.sh", opts.output_rel }) |p| {
+        qpk_arch_set.put(b.allocator, p, {}) catch @panic("OOM");
+    }
+    for (qpk_packages) |p| {
+        qpk_arch_set.put(b.allocator, p, {}) catch @panic("OOM");
+    }
+    const qpk_archive = collapseNestedAndSort(b.allocator, &qpk_arch_set);
+
+    if (col.errors.items.len > 0) {
+        const fail_step = formatErrorsAndFailStep(b, "qpk-paths audit failed:", col.errors.items);
+        gen_step.dependOn(fail_step);
+        check_step.dependOn(fail_step);
+        return;
+    }
+
+    const rendered = renderQpkPathsTsv(b.allocator, metal_files, qpk_packages, qpk_archive);
+
+    // Wire `qpk-paths-gen`: writes `scripts/qpk-paths.tsv` only when explicitly invoked.
+    const wf = b.addWriteFiles();
+    const gen_lp = wf.add("qpk-paths.tsv", rendered);
+    const upd = b.addUpdateSourceFiles();
+    upd.addCopyFileToSource(gen_lp, opts.output_rel);
+    gen_step.dependOn(&upd.step);
+
+    // Wire `qpk-paths-check`: fails closed on missing file or any byte diff.
+    const disk_bytes = b.root.root_dir.handle.readFileAlloc(b.graph.io, opts.output_rel, b.allocator, .limited(256 * 1024)) catch {
+        const msg = std.fmt.allocPrint(
+            b.allocator,
+            "qpk-paths-check: missing {s}. Run:\n  {s}",
+            .{ opts.output_rel, QPK_PATHS_REGEN_CMD },
+        ) catch @panic("OOM");
+        check_step.dependOn(&b.addFail(msg).step);
+        return;
+    };
+    if (!std.mem.eql(u8, disk_bytes, rendered)) {
+        const msg = formatTsvDiff(b.allocator, opts.output_rel, rendered, disk_bytes);
+        check_step.dependOn(&b.addFail(msg).step);
+    }
+}
