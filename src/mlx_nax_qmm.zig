@@ -21,12 +21,12 @@ const encoder = @import("encoder.zig");
 const Error = types.Error;
 const Tensor = types.Tensor;
 const Device = device.Device;
+const MathOrder = types.MathOrder;
 const Pipeline = device.Pipeline;
 const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 const metal_units = @import("metal_units");
-const metal_mode = @import("metal_mode.zig");
 
 pub const SOURCE: []const u8 = metal_units.get(.qs_mlx_nax_qmm).source;
 const NAX_OPS_SOURCE: []const u8 = metal_units.get(.qs_nax_ops).source;
@@ -487,32 +487,32 @@ pub fn scratchBytesNeeded(
     );
 }
 
-fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = SOURCE,
-        .math_mode = if (dev.isMlxMathOrder()) .precise else .fast,
+        .math_mode = if (order == .mlx) .precise else .fast,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
 
-pub fn getPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+pub fn getPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {
     if (comptime !@import("builtin").is_test) @compileError("getPsoForTest is test-only");
-    return getPso(dev, cache, fn_name_z);
+    return getPso(dev, cache, fn_name_z, order);
 }
 
-fn getNaxOpsPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+fn getNaxOpsPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = NAX_OPS_SOURCE,
-        .math_mode = if (dev.isMlxMathOrder()) metal_mode.runtimeMode(.qs_nax_ops) else .fast,
+        .math_mode = if (order == .mlx) metal_units.primaryMode(.qs_nax_ops) else .fast,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
 
-pub fn getNaxOpsPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+pub fn getNaxOpsPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {
     if (comptime !@import("builtin").is_test) @compileError("getNaxOpsPsoForTest is test-only");
-    return getNaxOpsPso(dev, cache, fn_name_z);
+    return getNaxOpsPso(dev, cache, fn_name_z, order);
 }
 
 pub const Q4_QMV_QUAD_KERNELS = [_][:0]const u8{
@@ -986,11 +986,12 @@ fn dispatchCopyXAligned(
     x: Tensor,
     dst_view: Tensor,
     v: op_contract.Validated(Route, MlxQmmDims),
+    order: MathOrder,
 ) Error!void {
     const ticket = v.ticket();
     const count = std.math.mul(usize, @as(usize, v.dims.M), @as(usize, v.dims.K)) catch return Error.InvalidShape;
     const count_u32 = std.math.cast(u32, count) orelse return Error.InvalidShape;
-    const pso = try getPso(dev, cache, "qs_mlx_bf16_copy");
+    const pso = try getPso(dev, cache, "qs_mlx_bf16_copy", order);
     const params: QsMlxCopyParams = .{ .count = count };
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
@@ -1026,12 +1027,13 @@ fn dispatchSplitKAccum(
     inter_view: Tensor,
     y: Tensor,
     v: op_contract.Validated(Route, MlxQmmDims),
+    order: MathOrder,
 ) Error!void {
     const M = v.dims.M;
     const N = v.dims.N;
     const split_k = v.dims.split_k;
     const ticket = v.ticket();
-    const accum_pso = try getPso(dev, cache, "qs_mlx_qmm_splitk_accum_bf16_f32");
+    const accum_pso = try getPso(dev, cache, "qs_mlx_qmm_splitk_accum_bf16_f32", order);
     const accum_params: QsMlxQmmSplitKAccumParams = .{
         .k_partitions = @intCast(split_k),
         .ldd = @intCast(N),
@@ -1058,6 +1060,7 @@ fn dispatchQmvFast(
     y: Tensor,
     comptime bits: u32,
     v: op_contract.Validated(Route, MlxQmmDims),
+    order: MathOrder,
 ) Error!void {
     const M = v.dims.M;
     const N = v.dims.N;
@@ -1068,7 +1071,7 @@ fn dispatchQmvFast(
         "qs_q4_g64_mlx_qmv_fast_bf16"
     else
         "qs_q2_g64_mlx_qmv_fast_bf16";
-    const pso = try getPso(dev, cache, fn_name);
+    const pso = try getPso(dev, cache, fn_name, order);
     const params: QsMlxQmvParams = .{ .M = M, .N = N, .K = K };
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
@@ -1092,6 +1095,7 @@ fn dispatchQmvGeneral(
     y: Tensor,
     comptime bits: u32,
     v: op_contract.Validated(Route, MlxQmmDims),
+    order: MathOrder,
 ) Error!void {
     const M = v.dims.M;
     const N = v.dims.N;
@@ -1102,7 +1106,7 @@ fn dispatchQmvGeneral(
         "qs_q4_g64_mlx_qmv_general_bf16"
     else
         "qs_q2_g64_mlx_qmv_general_bf16";
-    const pso = try getPso(dev, cache, fn_name);
+    const pso = try getPso(dev, cache, fn_name, order);
     const params: QsMlxQmvParams = .{ .M = M, .N = N, .K = K };
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
@@ -1126,6 +1130,7 @@ fn dispatchQmvQuad(
     y: Tensor,
     comptime bits: u32,
     v: op_contract.Validated(Route, MlxQmmDims),
+    order: MathOrder,
 ) Error!void {
     const M = v.dims.M;
     const N = v.dims.N;
@@ -1136,7 +1141,7 @@ fn dispatchQmvQuad(
         (if (K == 64) "qs_q4_g64_mlx_qmv_quad_d64_bf16" else "qs_q4_g64_mlx_qmv_quad_d128_bf16")
     else
         (if (K == 64) "qs_q2_g64_mlx_qmv_quad_d64_bf16" else "qs_q2_g64_mlx_qmv_quad_d128_bf16");
-    const pso = try getPso(dev, cache, fn_name);
+    const pso = try getPso(dev, cache, fn_name, order);
     const params: QsMlxQmvParams = .{ .M = M, .N = N, .K = K };
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
@@ -1158,6 +1163,7 @@ fn dispatchQ4QmvNax(
     biases: Tensor,
     y: Tensor,
     v: op_contract.Validated(Q4G64MlxRoute, MlxQmmDims),
+    order: MathOrder,
 ) Error!void {
     const M = v.dims.M;
     const N = v.dims.N;
@@ -1165,7 +1171,7 @@ fn dispatchQ4QmvNax(
     if (M == 0 or N == 0) return;
     const ticket = v.ticket();
     const fn_name: [:0]const u8 = if (M <= 8) "qs_q4_g64_mlx_qmv_nax_m8_bf16" else "qs_q4_g64_mlx_qmv_nax_bf16";
-    const pso = try getNaxOpsPso(dev, cache, fn_name);
+    const pso = try getNaxOpsPso(dev, cache, fn_name, order);
     const params: QsMlxQmvParams = .{ .M = M, .N = N, .K = K };
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
@@ -1189,6 +1195,7 @@ fn dispatchQmvWide(
     y: Tensor,
     comptime bits: u32,
     v: op_contract.Validated(Route, MlxQmmDims),
+    order: MathOrder,
 ) Error!void {
     const M = v.dims.M;
     const N = v.dims.N;
@@ -1221,7 +1228,7 @@ fn dispatchQmvWide(
             else => "qs_q2_g64_mlx_qmv_wide_nv8_bf16",
         };
     };
-    const pso = try getPso(dev, cache, fn_name);
+    const pso = try getPso(dev, cache, fn_name, order);
     const params: QsMlxQmvParams = .{ .M = M, .N = N, .K = K, .vecs_per_tg = vecs_per_tg };
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
@@ -1241,11 +1248,12 @@ fn prepareEffX(
     x: Tensor,
     scratch_opt: ?Tensor,
     v: op_contract.Validated(Route, MlxQmmDims),
+    order: MathOrder,
 ) Error!Tensor {
     if (!v.dims.copy_x) return x;
     const scratch = scratch_opt orelse return Error.InvalidShape;
     const x_copy_view = try scratch.subviewBytes(0, v.dims.x_bytes);
-    try dispatchCopyXAligned(Route, dev, cache, enc, x, x_copy_view, v);
+    try dispatchCopyXAligned(Route, dev, cache, enc, x, x_copy_view, v, order);
     return x_copy_view;
 }
 
@@ -1262,18 +1270,19 @@ fn dispatchQmmNaxStaged(
     scratch_opt: ?Tensor,
     comptime bits: u32,
     v: op_contract.Validated(Route, MlxQmmDims),
+    order: MathOrder,
 ) Error!void {
     const M = v.dims.M;
     const N = v.dims.N;
     const K = v.dims.K;
     if (M == 0 or N == 0) return;
-    const eff_x = try prepareEffX(Route, dev, cache, enc, x, scratch_opt, v);
+    const eff_x = try prepareEffX(Route, dev, cache, enc, x, scratch_opt, v, order);
     const ticket = v.ticket();
     const fn_name: [:0]const u8 = if (bits == 4)
         "qs_q4_g64_mlx_qmm_t_nax_staged_bf16"
     else
         "qs_q2_g64_mlx_qmm_t_nax_staged_bf16";
-    const pso = try getPso(dev, cache, fn_name);
+    const pso = try getPso(dev, cache, fn_name, order);
     const tiles_n: u32 = N / 64;
     const tiles_m: u32 = ceilDiv(M, 64);
     const params: QsMlxQmmParams = .{
@@ -1306,6 +1315,7 @@ fn dispatchQmmNaxSplitK(
     scratch_opt: ?Tensor,
     comptime bits: u32,
     v: op_contract.Validated(Route, MlxQmmDims),
+    order: MathOrder,
 ) Error!void {
     const M = v.dims.M;
     const N = v.dims.N;
@@ -1313,7 +1323,7 @@ fn dispatchQmmNaxSplitK(
     const split_k = v.dims.split_k;
     if (M == 0 or N == 0) return;
     const scratch = scratch_opt orelse return Error.InvalidShape;
-    const eff_x = try prepareEffX(Route, dev, cache, enc, x, scratch_opt, v);
+    const eff_x = try prepareEffX(Route, dev, cache, enc, x, scratch_opt, v, order);
     const ticket = v.ticket();
     const mn = std.math.mul(usize, @as(usize, M), @as(usize, N)) catch return Error.InvalidShape;
     const inter_elems = std.math.mul(usize, @as(usize, split_k), mn) catch return Error.InvalidShape;
@@ -1324,7 +1334,7 @@ fn dispatchQmmNaxSplitK(
         "qs_q4_g64_mlx_qmm_t_nax_staged_splitk_bf16"
     else
         "qs_q2_g64_mlx_qmm_t_nax_staged_splitk_bf16";
-    const pso = try getPso(dev, cache, fn_name);
+    const pso = try getPso(dev, cache, fn_name, order);
     const tiles_n: u32 = N / 64;
     const tiles_m: u32 = ceilDiv(M, 64);
     const params: QsMlxQmmParams = .{
@@ -1348,7 +1358,7 @@ fn dispatchQmmNaxSplitK(
     // During ReplayGraph capture (`enc.recorder != null`), `replay.zig` tracks RAW dependency
     // on `inter_view` (written here, read-only in `dispatchSplitKAccum`) without a global fence.
     if (enc.recorder == null) enc.memoryBarrierBuffers();
-    try dispatchSplitKAccum(Route, dev, cache, enc, inter_view, y, v);
+    try dispatchSplitKAccum(Route, dev, cache, enc, inter_view, y, v, order);
 }
 
 fn dispatchQmmNaxTgp(
@@ -1363,6 +1373,7 @@ fn dispatchQmmNaxTgp(
     y: Tensor,
     comptime bits: u32,
     v: op_contract.Validated(Route, MlxQmmDims),
+    order: MathOrder,
 ) Error!void {
     const M = v.dims.M;
     const N = v.dims.N;
@@ -1379,7 +1390,7 @@ fn dispatchQmmNaxTgp(
     else
         (if (aligned_n) "qs_q2_g64_mlx_qmm_t_nax_tgp_bm64_aln1_bf16" else "qs_q2_g64_mlx_qmm_t_nax_tgp_bm64_aln0_bf16"));
 
-    const pso = try getPso(dev, cache, fn_name);
+    const pso = try getPso(dev, cache, fn_name, order);
     const tiles_n: u32 = ceilDiv(N, 64);
     const tiles_m: u32 = ceilDiv(M, bm);
     const params: QsMlxQmmParams = .{
@@ -1411,6 +1422,7 @@ fn dispatchQ4IntNax(
     scratch_opt: ?Tensor,
     mode: QmmDispatchMode,
     v: op_contract.Validated(Q4G64MlxRoute, MlxQmmDims),
+    order: MathOrder,
 ) Error!void {
     const M = v.dims.M;
     const N = v.dims.N;
@@ -1437,7 +1449,7 @@ fn dispatchQ4IntNax(
     const xs_view = try scratch.subviewBytes(off_xs, xs_raw);
 
     // Stage 1: quantize BF16 activations to int8 + per-group float scales & BF16 hi/lo sums.
-    const q_pso = try getPso(dev, cache, "qs_q4_g64_mlx_quantize_rows_bf16");
+    const q_pso = try getPso(dev, cache, "qs_q4_g64_mlx_quantize_rows_bf16", order);
     const q_params: QsMlxQuantizeRowsParams = .{ .K = @intCast(K), .M = @intCast(M) };
     const tx: u32 = ceilDiv(K / 8, 32) * 32;
     try enc.bindPipeline(ticket, q_pso);
@@ -1460,7 +1472,7 @@ fn dispatchQ4IntNax(
             .int8_bm128 => true,
         };
         const tiles_m: u32 = if (use_bm128) tiles_m128 else ceilDiv(M, 64);
-        const pso = try getPso(dev, cache, if (use_bm128) "qs_q4_g64_mlx_qmm_t_int_nax_bm128_bf16" else "qs_q4_g64_mlx_qmm_t_int_nax_bf16");
+        const pso = try getPso(dev, cache, if (use_bm128) "qs_q4_g64_mlx_qmm_t_int_nax_bm128_bf16" else "qs_q4_g64_mlx_qmm_t_int_nax_bf16", order);
         const params: QsMlxQmmParams = .{
             .K = @intCast(K),
             .N = @intCast(N),
@@ -1483,7 +1495,7 @@ fn dispatchQ4IntNax(
     const tiles_m: u32 = ceilDiv(M, 64);
 
     const inter_view = try scratch.subviewBytes(off_inter, inter_raw);
-    const pso = try getPso(dev, cache, "qs_q4_g64_mlx_qmm_t_int_nax_splitk_bf16");
+    const pso = try getPso(dev, cache, "qs_q4_g64_mlx_qmm_t_int_nax_splitk_bf16", order);
     const params: QsMlxQmmParams = .{
         .K = @intCast(K),
         .N = @intCast(N),
@@ -1504,7 +1516,7 @@ fn dispatchQ4IntNax(
     try enc.launchThreadgroups(ticket, .{ tiles_n, tiles_m, split_k }, .{ 128, 1, 1 });
 
     if (enc.recorder == null) enc.memoryBarrierBuffers();
-    try dispatchSplitKAccum(Q4G64MlxRoute, dev, cache, enc, inter_view, y, v);
+    try dispatchSplitKAccum(Q4G64MlxRoute, dev, cache, enc, inter_view, y, v, order);
 }
 
 /// Exact `MathOrder.mlx` Q4-G64 dispatcher for ALL `M >= 1` (`qmv_quad`, `qmv_general`,
@@ -1524,6 +1536,7 @@ pub fn q4G64Mlx(
     K: u32,
     scratch_opt: ?Tensor,
     mode: QmmDispatchMode,
+    order: MathOrder,
 ) Error!void {
     const r = try q4G64MlxRoute(dev, x, w_q, scales, M, N, K, mode);
     const facts: op_contract.Facts(MlxQmmArg) = .init(.{
@@ -1543,15 +1556,15 @@ pub fn q4G64Mlx(
     };
     const v = try op_contract.validate(&q4_g64_mlx_contract, r, &facts, scalars);
     switch (v.route) {
-        .qmv_quad => try dispatchQmvQuad(Q4G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 4, v),
-        .qmv_general => try dispatchQmvGeneral(Q4G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 4, v),
-        .qmv_fast => try dispatchQmvFast(Q4G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 4, v),
-        .qmv_wide => try dispatchQmvWide(Q4G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 4, v),
-        .qmv_nax => try dispatchQ4QmvNax(dev, cache, enc, x, w_q, scales, biases, y, v),
-        .qmm_int_nax => try dispatchQ4IntNax(dev, cache, enc, x, w_q, scales, biases, y, scratch_opt, mode, v),
-        .qmm_splitk_nax => try dispatchQmmNaxSplitK(Q4G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, scratch_opt, 4, v),
-        .qmm_nax_staged => try dispatchQmmNaxStaged(Q4G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, scratch_opt, 4, v),
-        .qmm_nax_tgp => try dispatchQmmNaxTgp(Q4G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 4, v),
+        .qmv_quad => try dispatchQmvQuad(Q4G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 4, v, order),
+        .qmv_general => try dispatchQmvGeneral(Q4G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 4, v, order),
+        .qmv_fast => try dispatchQmvFast(Q4G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 4, v, order),
+        .qmv_wide => try dispatchQmvWide(Q4G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 4, v, order),
+        .qmv_nax => try dispatchQ4QmvNax(dev, cache, enc, x, w_q, scales, biases, y, v, order),
+        .qmm_int_nax => try dispatchQ4IntNax(dev, cache, enc, x, w_q, scales, biases, y, scratch_opt, mode, v, order),
+        .qmm_splitk_nax => try dispatchQmmNaxSplitK(Q4G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, scratch_opt, 4, v, order),
+        .qmm_nax_staged => try dispatchQmmNaxStaged(Q4G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, scratch_opt, 4, v, order),
+        .qmm_nax_tgp => try dispatchQmmNaxTgp(Q4G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 4, v, order),
     }
 }
 
@@ -1571,6 +1584,7 @@ pub fn q2G64Mlx(
     N: u32,
     K: u32,
     scratch_opt: ?Tensor,
+    order: MathOrder,
 ) Error!void {
     const r = try q2G64MlxRoute(dev, x, w_q, scales, M, N, K);
     const facts: op_contract.Facts(MlxQmmArg) = .init(.{
@@ -1590,13 +1604,13 @@ pub fn q2G64Mlx(
     };
     const v = try op_contract.validate(&q2_g64_mlx_contract, r, &facts, scalars);
     switch (v.route) {
-        .qmv_quad => try dispatchQmvQuad(Q2G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 2, v),
-        .qmv_general => try dispatchQmvGeneral(Q2G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 2, v),
-        .qmv_fast => try dispatchQmvFast(Q2G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 2, v),
-        .qmv_wide => try dispatchQmvWide(Q2G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 2, v),
-        .qmm_splitk_nax => try dispatchQmmNaxSplitK(Q2G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, scratch_opt, 2, v),
-        .qmm_nax_staged => try dispatchQmmNaxStaged(Q2G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, scratch_opt, 2, v),
-        .qmm_nax_tgp => try dispatchQmmNaxTgp(Q2G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 2, v),
+        .qmv_quad => try dispatchQmvQuad(Q2G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 2, v, order),
+        .qmv_general => try dispatchQmvGeneral(Q2G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 2, v, order),
+        .qmv_fast => try dispatchQmvFast(Q2G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 2, v, order),
+        .qmv_wide => try dispatchQmvWide(Q2G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 2, v, order),
+        .qmm_splitk_nax => try dispatchQmmNaxSplitK(Q2G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, scratch_opt, 2, v, order),
+        .qmm_nax_staged => try dispatchQmmNaxStaged(Q2G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, scratch_opt, 2, v, order),
+        .qmm_nax_tgp => try dispatchQmmNaxTgp(Q2G64MlxRoute, dev, cache, enc, x, w_q, scales, biases, y, 2, v, order),
     }
 }
 

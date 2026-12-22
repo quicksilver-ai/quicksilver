@@ -483,6 +483,10 @@ pub const InputOpts = struct {
     set: ValueSet = .seeded,
     /// Optional element-alignment requirement for outer strides on `.inner_unit` layouts (e.g. `4` for `bfloat4`).
     stride_align: u32 = 1,
+    /// `mlxInput` only: back the array with an allocating copy, so GPU writes into it are allowed.
+    /// Set it on an in-place destination: host-created bytes of up to 4 KiB live in the shared
+    /// constant ring, which takes no GPU writes (#875).
+    gpu_writable: bool = false,
 };
 
 pub const OutputOpts = struct {
@@ -1779,10 +1783,14 @@ pub const Case = struct {
             for (0..op.layout.ndim) |i| c_shape[i] = @intCast(op.layout.shape[i]);
             const stream = qs.mlx.mlx_default_gpu_stream_new();
             defer _ = qs.mlx.mlx_stream_free(stream);
+            var copy = qs.mlx.mlx_array_new();
+            defer _ = qs.mlx.mlx_array_free(copy);
+            if (opts.gpu_writable and qs.mlx.mlx_copy(&copy, flat, stream) != 0) return Error.MlxCreateFailed;
+            const root = if (opts.gpu_writable) copy else flat;
             var view = qs.mlx.mlx_array_new();
             const rc = qs.mlx.mlx_as_strided(
                 &view,
-                flat,
+                root,
                 &c_shape,
                 op.layout.ndim,
                 &op.layout.strides,

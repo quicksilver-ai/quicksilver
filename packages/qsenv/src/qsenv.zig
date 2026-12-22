@@ -168,8 +168,8 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .libquicksilver = true },
         .default_math_order = .fast_lossless,
         .grammar_hint = "`fast_lossless` \\| `mlx`",
-        .consumer = "src/types.zig (getMathOrder)",
-        .doc = "Default floating-point reduction order policy for deterministic kernels.",
+        .consumer = "src/types.zig (defaultOrder)",
+        .doc = "Default floating-point reduction order of the native API (`qs_*`, `llm.Step`). The `mlx_*` ABI ignores it and always runs MLX's order.",
     },
     .{
         .id = .warm_pool_mb,
@@ -179,7 +179,7 @@ pub const TABLE = [_]VarSpec{
         .default_uint = 64,
         .min_uint = 0,
         .max_uint = MAX_WARM_POOL_MB,
-        .consumer = "src/mlx_compat/mlx.zig (Runtime.init, warmBufferPool)",
+        .consumer = "src/mlx_compat/mlx.zig (Runtime.initInPlace, warmBufferPool)",
         .doc = "Warmbuffer pool pre-allocation budget in MiB at MLX runtime startup; `0` disables it.",
     },
     .{
@@ -287,7 +287,7 @@ pub const TABLE = [_]VarSpec{
         .default_path = null,
         .grammar_hint = "endpoint name",
         .consumer = "src/backend/backend.zig, packages/quickdevice/src/main.zig, packages/quickpack/src/declaration.zig, packages/quickserve/src/main.zig",
-        .doc = "Default backend endpoint for `libquicksilver`, `quickdevice`, `qpk`, and `qsrv`. Common values: `metal`, `metal4`, `cuda`, `rdna4`, `rdna4-gfx1201`, `hip`, `cpu`. `qpk` trims and lowercases the name; an unsafe name fails with `InvalidEndpoint`.",
+        .doc = "Default backend endpoint for `libquicksilver`, `quickdevice`, `qpk`, and `qsrv`. Accepted values: `metal`, `cuda`, `rdna4`, `hip`, `cpu`. Device profile endpoint names such as `metal4` are not accepted. `qpk` trims and lowercases the name; an unsafe name fails with `InvalidEndpoint`.",
     },
     .{
         .id = .quickpack_home,
@@ -329,7 +329,7 @@ pub const TABLE = [_]VarSpec{
         .default_path = null,
         .grammar_hint = "non-empty path",
         .consumer = "packages/quickpack/src/runtime.zig + bindings/python",
-        .doc = "Explicit path to `libquicksilver.{dylib,so}` (explicit user override for `qpk runtime.resolve` and the Python binding; below `QPK_RUNTIME_LIB` there).",
+        .doc = "Explicit path to `libquicksilver.{dylib,so}` or `quicksilver.dll` (explicit user override for `qpk runtime.resolve` and the Python binding; below `QPK_RUNTIME_LIB` there).",
     },
     .{
         .id = .qpk_device_id,
@@ -373,7 +373,7 @@ pub const TABLE = [_]VarSpec{
         .default_path = null,
         .grammar_hint = "resolved libquicksilver path",
         .consumer = "child processes of qpk run + bindings/python",
-        .doc = "Resolved `libquicksilver.{dylib,so}` path exported to child processes by `qpk run` (highest priority in `bindings/python`; reserved: no env or adapter override).",
+        .doc = "Resolved `libquicksilver.{dylib,so}` or `quicksilver.dll` path exported to child processes by `qpk run` (highest priority in `bindings/python`; reserved: no env or adapter override).",
     },
     .{
         .id = .qpk_output_keys,
@@ -382,9 +382,9 @@ pub const TABLE = [_]VarSpec{
         .direction = .@"export",
         .images = .{ .qpk = true },
         .default_path = null,
-        .grammar_hint = "comma-separated env key list",
+        .grammar_hint = "colon-separated env key list",
         .consumer = "child processes of qpk run",
-        .doc = "Comma-separated list of non-target runner output keys scrubbed on nested `qpk run` invocations.",
+        .doc = "Colon-separated list of non-target runner output keys scrubbed on nested `qpk run` invocations. Commas are also accepted on read.",
     },
     .{
         .id = .qsrv_recipe,
@@ -802,7 +802,7 @@ pub fn formatDocs(allocator: std.mem.Allocator) ![]u8 {
         \\
         \\An image is a shipped binary that reads its own subset of this table: `libquicksilver`, `qpk`, `qsrv`, `quickdevice`, or the Python binding (`bindings/python`).
         \\
-        \\Single-owner environment table (`packages/qsenv/src/qsenv.zig`). Each shipped image reads the readable variables it owns at most once into an immutable `qsenv.Config`: `libquicksilver` on first configuration use, `qpk`, `qsrv`, and `quickdevice` at process start, and `quickdevice` C ABI on first probe. The Python binding (`bindings/python`) reads `QPK_RUNTIME_LIB`, `QUICKSILVER_LIB`, `QUICKPACK_HOME`, and `HOME` from the process environment directly. Rows with direction `export` are written to child processes by `qpk run` (outputs, not settings).
+        \\Single-owner environment table (`packages/qsenv/src/qsenv.zig`). Each shipped image reads the readable variables it owns at most once into an immutable `qsenv.Config`. `libquicksilver` reads them on first configuration use, `qpk`, `qsrv`, and `quickdevice` at process start, and the `quickdevice` C ABI on first probe. The Python binding (`bindings/python`) and the Swift binding (`bindings/swift`) read `QPK_RUNTIME_LIB`, `QUICKSILVER_LIB`, `QUICKPACK_HOME`, and `HOME` from the process environment directly. `qpk run` writes the rows with direction `export` to child processes when they have a value. These rows are outputs, not settings.
         \\
         \\## Grammar
         \\
@@ -826,7 +826,7 @@ pub fn formatDocs(allocator: std.mem.Allocator) ![]u8 {
         if (comptime !row.direction.isReadable()) {
             try out.print(
                 allocator,
-                "| `{s}` | {s} | {s} | {s} | — | `{s}` | {s} |\n",
+                "| `{s}` | {s} | {s} | {s} | not set | `{s}` | {s} |\n",
                 .{ row.name, dir_str, imgs, grammar_str, row.consumer, row.doc },
             );
         } else switch (row.kind) {

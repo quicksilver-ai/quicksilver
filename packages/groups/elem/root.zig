@@ -4,12 +4,25 @@
 const std = @import("std");
 const common_header = @import("quickgroup_common_header");
 
-pub const UNARY_BINARY_MSL: []const u8 = @embedFile("kernels/qs_elem_unary_binary.qk.hpp");
+const ERFINV_HEADER: []const u8 = @embedFile("kernels/qs_erfinv.h");
+const ERFINV_INCLUDE_MARKER: []const u8 = "#include \"qs_erfinv.h\"";
+
+fn inlineErfinv(comptime src: []const u8) []const u8 {
+    comptime {
+        @setEvalBranchQuota(1_000_000);
+        if (std.mem.indexOf(u8, src, ERFINV_INCLUDE_MARKER) == null) return src;
+        const parts = common_header.splitOnMarker(src, ERFINV_INCLUDE_MARKER);
+        return parts.prefix ++ ERFINV_HEADER ++ "\n" ++ parts.suffix;
+    }
+}
+
+pub const UNARY_BINARY_SOURCE: []const u8 = @embedFile("kernels/qs_elem_unary_binary.qk.hpp");
+pub const UNARY_BINARY_MSL: []const u8 = inlineErfinv(UNARY_BINARY_SOURCE);
 pub const MOVEMENT_SOURCE: []const u8 = @embedFile("kernels/qs_elem_movement.qk.hpp");
 pub const MOVEMENT_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, MOVEMENT_SOURCE);
 pub const REDUCE_TILE_MSL: []const u8 = @embedFile("kernels/qs_elem_reduce_tile.qk.hpp");
 pub const INDEX_SORT_QUANT_SOURCE: []const u8 = @embedFile("kernels/qs_elem_index_sort_quant.qk.hpp");
-pub const INDEX_SORT_QUANT_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, INDEX_SORT_QUANT_SOURCE);
+pub const INDEX_SORT_QUANT_MSL: []const u8 = inlineErfinv(common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, INDEX_SORT_QUANT_SOURCE));
 pub const NN_SDPA_SOURCE: []const u8 = @embedFile("kernels/qs_elem_nn_sdpa.qk.hpp");
 pub const NN_SDPA_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, NN_SDPA_SOURCE);
 pub const BACKENDS_MANIFEST: []const u8 = @embedFile("backends.tsv");
@@ -19,8 +32,14 @@ pub const UNARY_BINARY_ENTRIES = [_][:0]const u8{
     "qs_unary_bf16",
     "qs_unary_f32",
     "qs_unary_f16",
+    "qs_unary_u8",
+    "qs_unary_i8",
+    "qs_unary_u16",
+    "qs_unary_i16",
     "qs_unary_i32",
     "qs_unary_u32",
+    "qs_unary_i64",
+    "qs_unary_u64",
     "qs_unary_bool",
     "qs_isfinite_bf16",
     "qs_isfinite_f32",
@@ -105,7 +124,9 @@ pub const REDUCE_TILE_ENTRIES = [_][:0]const u8{
     "qs_argmax_axis_i32",
     "qs_cum_axis_f32",
     "qs_cum_axis_bf16",
+    "qs_cum_axis_f16",
     "qs_cum_axis_i32",
+    "qs_cum_axis_u64",
 };
 
 pub const INDEX_SORT_QUANT_ENTRIES = [_][:0]const u8{
@@ -117,6 +138,12 @@ pub const INDEX_SORT_QUANT_ENTRIES = [_][:0]const u8{
     "qs_take_along_u16",
     "qs_take_along_u32",
     "qs_take_along_u64",
+    "qs_gather_u8",
+    "qs_gather_u16",
+    "qs_gather_u32",
+    "qs_gather_u64",
+    "qs_put_along_clear",
+    "qs_put_along_claim",
     "qs_put_along_u8",
     "qs_put_along_u16",
     "qs_put_along_u32",
@@ -128,6 +155,10 @@ pub const INDEX_SORT_QUANT_ENTRIES = [_][:0]const u8{
     "qs_bitonic_step_global",
     "qs_bitonic_local_block",
     "qs_bitonic_extract",
+    "qs_argsort_small_64",
+    "qs_bitonic_init_64",
+    "qs_bitonic_step_global_64",
+    "qs_bitonic_local_block_64",
     "qs_quantize_affine_f32",
     "qs_dequantize_affine_bf16",
     "qs_dequantize_affine_f32",

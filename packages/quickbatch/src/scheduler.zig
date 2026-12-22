@@ -18,12 +18,14 @@
 
 const std = @import("std");
 const lifecycle = @import("qslifecycle");
+const restore_point = @import("quickcache").restore_point;
 const radix_mod = @import("radix_cache.zig");
 const slot_mod = @import("slot_pool.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const Handle = lifecycle.Handle;
+pub const StateKinds = restore_point.StateKinds;
 pub const RadixPrefixCache = radix_mod.RadixPrefixCache;
 pub const SlotPool = slot_mod.SlotPool;
 pub const Slot = slot_mod.Slot;
@@ -130,6 +132,10 @@ pub const SchedulerConfig = extern struct {
     memory_budget_bytes: u64 = 0,
     /// Optional soft cap on radix prefix cache residency (0 = share `memory_budget_bytes`).
     radix_max_bytes: u64 = 0,
+    /// Declared model state kinds (required; no default; `.attention_only` or `.hybrid`, #1023).
+    state_kinds: StateKinds,
+    /// Pinned C ABI version (populated by `qb_scheduler_config_default` and checked once in `c_abi.zig`).
+    abi_version: u32 = 0,
 };
 
 pub const SubmitRequest = struct {
@@ -229,7 +235,8 @@ pub const Scheduler = struct {
     decode_spent_ns: u64 = 0,
 
     pub fn init(allocator: Allocator, cfg: SchedulerConfig) Error!Scheduler {
-        if (cfg.max_batch_size == 0 or cfg.max_batch_size > MAX_BATCH_SIZE or
+        if (!cfg.state_kinds.isValid() or
+            cfg.max_batch_size == 0 or cfg.max_batch_size > MAX_BATCH_SIZE or
             cfg.total_kv_pages == 0 or cfg.page_size == 0 or
             cfg.max_prefill_chunk_tokens == 0 or cfg.interleave_prefill_chunk_tokens == 0 or
             cfg.bytes_per_page == 0 or cfg.decode_share_bps > MAX_DECODE_SHARE_BPS)
@@ -242,6 +249,7 @@ pub const Scheduler = struct {
             .total_pages = cfg.total_kv_pages,
             .page_size = cfg.page_size,
             .bytes_per_page = cfg.bytes_per_page,
+            .state_kinds = cfg.state_kinds,
         }) catch |err| return switch (err) {
             error.OutOfMemory => Error.OutOfMemory,
             else => Error.InvalidConfig,
@@ -253,6 +261,7 @@ pub const Scheduler = struct {
             cfg.page_size,
             cfg.bytes_per_page,
             cfg.radix_max_bytes,
+            cfg.state_kinds,
         ) catch |err| return switch (err) {
             error.OutOfMemory => Error.OutOfMemory,
             else => Error.InvalidConfig,
@@ -987,6 +996,7 @@ pub const Scheduler = struct {
 
         self.slot_pool.advancePrefill(slot_handle, tokens_processed, ssm_handle) catch |err| return switch (err) {
             error.StaleHandle => Error.StaleHandle,
+            error.InvalidConfig => Error.InvalidConfig,
             error.OutOfKvPages => Error.OutOfKvPages,
             error.OutOfMemory => Error.OutOfMemory,
             else => Error.InvalidPhase,
@@ -1028,6 +1038,7 @@ pub const Scheduler = struct {
 
         self.slot_pool.appendDecodedTokens(slot_handle, accepted_tokens, ssm_handle) catch |err| return switch (err) {
             error.StaleHandle => Error.StaleHandle,
+            error.InvalidConfig => Error.InvalidConfig,
             error.OutOfKvPages => Error.OutOfKvPages,
             error.OutOfMemory => Error.OutOfMemory,
             else => Error.InvalidPhase,

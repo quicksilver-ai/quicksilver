@@ -11,8 +11,8 @@ const capability = @import("capability");
 const types = @import("../types.zig");
 const hal = @import("backend.zig");
 const precompiled_metallibs = @import("precompiled_metallibs");
+const math_mode_mod = @import("math_mode");
 const metal_units = @import("metal_units");
-const metal_mode = @import("../metal_mode.zig");
 const Error = types.Error;
 const MathMode = types.MathMode;
 
@@ -64,7 +64,6 @@ const c_raw = struct {
     pub extern "c" fn qs_buffer_alloc(dev: ?*anyopaque, length: usize) ?*anyopaque;
     pub extern "c" fn qs_buffer_wrap_nocopy(dev: ?*anyopaque, page_aligned_ptr: ?*anyopaque, page_aligned_len: usize) ?*anyopaque;
     pub extern "c" fn qs_buffer_retain(buf: ?*anyopaque) ?*anyopaque;
-    pub extern "c" fn qs_buffer_purge(buf: ?*anyopaque) void;
     pub extern "c" fn qs_buffer_release(buf: ?*anyopaque) void;
     pub extern "c" fn qs_buffer_contents(buf: ?*anyopaque) ?*anyopaque;
     pub extern "c" fn qs_buffer_length(buf: ?*anyopaque) usize;
@@ -96,7 +95,8 @@ const c_raw = struct {
         fn_name: [*:0]const u8,
         lang_ver: u32,
         math_mode: c_int,
-        jit_math_mode: u32,
+        mtl_math_mode: u32,
+        mtl_fp_functions: u32,
         macro_mask: u32,
         constants: ?[*]const hal.FnConstant,
         n_constants: u32,
@@ -172,8 +172,8 @@ const c_raw = struct {
     pub extern "c" fn qs_metal_map_cmdbuf_status(mtl_status: c_int) c_int;
     pub extern "c" fn qs_cmdbuf_add_completed_handler(cb: ?*anyopaque, fn_ptr: QsCmdBufCompletedFn, ctx: ?*anyopaque) c_int;
     pub extern "c" fn qs_cmdbuf_commit(cb: ?*anyopaque) c_int;
-    pub extern "c" fn qs_cmdbuf_wait(cb: ?*anyopaque, out_gpu_start_s: ?*f64, out_gpu_end_s: ?*f64) c_int;
-    pub extern "c" fn qs_cmdbuf_commit_and_wait(cb: ?*anyopaque, out_gpu_start_s: ?*f64, out_gpu_end_s: ?*f64) c_int;
+    pub extern "c" fn qs_cmdbuf_wait(cb: ?*anyopaque, spin_ns: u64, out_gpu_start_s: ?*f64, out_gpu_end_s: ?*f64) c_int;
+    pub extern "c" fn qs_cmdbuf_commit_and_wait(cb: ?*anyopaque, spin_ns: u64, out_gpu_start_s: ?*f64, out_gpu_end_s: ?*f64) c_int;
     pub extern "c" fn qs_cmdbuf_release(cb: ?*anyopaque) void;
 };
 
@@ -373,12 +373,6 @@ fn deviceArchName(dev_raw: *anyopaque, out: []u8) []const u8 {
 fn makeBufferResident(stream_raw: *anyopaque, buf_raw: *anyopaque) void {
     if (comptime is_macos) {
         C.call(.qs_queue_make_resident, .{ stream_raw, buf_raw });
-    }
-}
-
-fn purgeBuffer(buf_raw: *anyopaque) void {
-    if (comptime is_macos) {
-        C.call(.qs_buffer_purge, .{ buf_raw });
     }
 }
 
@@ -592,6 +586,49 @@ fn checkPrecompiledHitOrMiss(
     return true;
 }
 
+fn compileMslResolved(
+    comptime compile_fn: anytype,
+    dev: *anyopaque,
+    source: []const u8,
+    fn_name_z: [:0]const u8,
+    resolved: ResolvedSourceLangVer,
+    math_mode: MathMode,
+    constants: []const hal.FnConstant,
+    out_max_tg: *u32,
+    out_simd_w: *u32,
+    out_written_slots: *u32,
+    out_has_written_slots: *u8,
+) ?*anyopaque {
+    const co = math_mode_mod.metalCompileOptions(math_mode, resolved.metal_std);
+    const cs_ptr: ?[*]const hal.FnConstant = if (constants.len == 0) null else constants.ptr;
+    return compile_fn(
+        dev,
+        source.ptr,
+        source.len,
+        fn_name_z.ptr,
+        resolved.lang_ver,
+        @intFromEnum(math_mode),
+        @intFromEnum(co.metal_api_math_mode),
+        @intFromEnum(co.metal_fp_functions),
+        co.macro_mask,
+        cs_ptr,
+        @intCast(constants.len),
+        out_max_tg,
+        out_simd_w,
+        out_written_slots,
+        out_has_written_slots,
+    );
+}
+
+const ResolvedSourceLangVer = struct { lang_ver: u32, metal_std: metal_units.MetalStd };
+
+fn resolveSourceLangVer(dev: *anyopaque, source: []const u8) Error!ResolvedSourceLangVer {
+    if (metal_units.declaredMetalStd(source)) |ms| {
+        return .{ .lang_ver = ms.langVer(), .metal_std = ms };
+    }
+    return .{ .lang_ver = try resolveMetalLangVer(dev), .metal_std = .metal3_2 };
+}
+
 fn compileMslWith(
     comptime compile_fn: anytype,
     dev: *anyopaque,
@@ -605,20 +642,15 @@ fn compileMslWith(
     out_has_written_slots: *u8,
 ) Error!?*anyopaque {
     registerPrecompiledLibraries();
-    const lang_ver = try resolveMetalLangVer(dev);
-    const co = metal_units.compileOptions(metal_mode.fromRuntime(math_mode), .metal3_2);
-    const cs_ptr: ?[*]const hal.FnConstant = if (constants.len == 0) null else constants.ptr;
-    return compile_fn(
+    const resolved = try resolveSourceLangVer(dev, source);
+    return compileMslResolved(
+        compile_fn,
         dev,
-        source.ptr,
-        source.len,
-        fn_name_z.ptr,
-        lang_ver,
-        @intFromEnum(math_mode),
-        @intFromEnum(co.jit_math_mode),
-        co.macro_mask,
-        cs_ptr,
-        @intCast(constants.len),
+        source,
+        fn_name_z,
+        resolved,
+        math_mode,
+        constants,
         out_max_tg,
         out_simd_w,
         out_written_slots,
@@ -633,7 +665,8 @@ fn compileMslPooled(
     fn_name: [*:0]const u8,
     lang_ver: u32,
     math_mode: c_int,
-    jit_math_mode: u32,
+    mtl_math_mode: u32,
+    mtl_fp_functions: u32,
     macro_mask: u32,
     constants: ?[*]const hal.FnConstant,
     n_constants: u32,
@@ -649,7 +682,8 @@ fn compileMslPooled(
         fn_name,
         lang_ver,
         math_mode,
-        jit_math_mode,
+        mtl_math_mode,
+        mtl_fp_functions,
         macro_mask,
         constants,
         n_constants,
@@ -676,11 +710,14 @@ fn compileWithConstants(
     var has_written_slots: u8 = 0;
     const pso = switch (lang) {
         .msl => blk: {
-            const compiled = try compileMslWith(
+            registerPrecompiledLibraries();
+            const resolved = try resolveSourceLangVer(dev, source);
+            const compiled = compileMslResolved(
                 compileMslPooled,
                 dev,
                 source,
                 fn_name_z,
+                resolved,
                 math_mode,
                 constants,
                 &max_tg,
@@ -689,10 +726,8 @@ fn compileWithConstants(
                 &has_written_slots,
             );
             if (compiled != null and comptime precompiled_metallibs.precompile_enabled) {
-                const lang_ver = try resolveMetalLangVer(dev);
-                const mu_mode = metal_mode.fromRuntime(math_mode);
-                const hit = C.call(.qs_library_is_precompiled, .{ dev, source.ptr, source.len, lang_ver, @intFromEnum(math_mode) }) == 1;
-                _ = checkPrecompiledHitOrMiss(true, source, mu_mode, hit, fn_name_z, comptime builtin.mode == .debug);
+                const hit = C.call(.qs_library_is_precompiled, .{ dev, source.ptr, source.len, resolved.lang_ver, @intFromEnum(math_mode) }) == 1;
+                _ = checkPrecompiledHitOrMiss(true, source, math_mode, hit, fn_name_z, comptime builtin.mode == .debug);
             }
             break :blk compiled;
         },
@@ -849,34 +884,40 @@ comptime {
     }
     if (qs_metal_c.QS_MATH_FAST != @intFromEnum(types.MathMode.fast) or
         qs_metal_c.QS_MATH_PRECISE != @intFromEnum(types.MathMode.precise) or
-        qs_metal_c.QS_MATH_RELAXED != @intFromEnum(types.MathMode.relaxed) or
         qs_metal_c.QS_MATH_MLX_SAFE != @intFromEnum(types.MathMode.mlx_safe) or
-        qs_metal_c.QS_MATH_FAST != @intFromEnum(metal_units.MathMode.fast) or
-        qs_metal_c.QS_MATH_PRECISE != @intFromEnum(metal_units.MathMode.precise) or
-        qs_metal_c.QS_MATH_RELAXED != @intFromEnum(metal_units.MathMode.relaxed) or
-        qs_metal_c.QS_MATH_MLX_SAFE != @intFromEnum(metal_units.MathMode.mlx_safe))
+        qs_metal_c.QS_MATH_FAST != @intFromEnum(math_mode_mod.MathMode.fast) or
+        qs_metal_c.QS_MATH_PRECISE != @intFromEnum(math_mode_mod.MathMode.precise) or
+        qs_metal_c.QS_MATH_MLX_SAFE != @intFromEnum(math_mode_mod.MathMode.mlx_safe))
     {
-        @compileError("QS_MATH_* mismatch with types.MathMode / metal_units.MathMode");
+        @compileError("QS_MATH_* mismatch with types.MathMode / math_mode.MathMode");
     }
-    if (qs_metal_c.QS_JIT_MATH_FAST != @intFromEnum(metal_units.JitMathMode.fast) or
-        qs_metal_c.QS_JIT_MATH_SAFE != @intFromEnum(metal_units.JitMathMode.safe) or
-        qs_metal_c.QS_JIT_MATH_RELAXED != @intFromEnum(metal_units.JitMathMode.relaxed))
+    if (qs_metal_c.QS_MTL_MATH_MODE_SAFE != @intFromEnum(math_mode_mod.MetalApiMathMode.safe) or
+        qs_metal_c.QS_MTL_MATH_MODE_FAST != @intFromEnum(math_mode_mod.MetalApiMathMode.fast))
     {
-        @compileError("QS_JIT_MATH_* mismatch with metal_units.JitMathMode");
+        @compileError("QS_MTL_MATH_MODE_* mismatch with math_mode.MetalApiMathMode");
     }
-    if (qs_metal_c.QS_MACRO_REQUIRE_PRECISE != metal_units.MACRO_REQUIRE_PRECISE or
-        qs_metal_c.QS_MACRO_FP_CONTRACT_ON != metal_units.MACRO_FP_CONTRACT_ON or
-        qs_metal_c.QS_MACRO_FAST_MATH != metal_units.MACRO_FAST_MATH)
+    if (qs_metal_c.QS_MTL_FP_FUNCTIONS_FAST != @intFromEnum(math_mode_mod.MetalFpFunctions.fast) or
+        qs_metal_c.QS_MTL_FP_FUNCTIONS_PRECISE != @intFromEnum(math_mode_mod.MetalFpFunctions.precise))
     {
-        @compileError("QS_MACRO_* mismatch with metal_units.MACRO_*");
+        @compileError("QS_MTL_FP_FUNCTIONS_* mismatch with math_mode.MetalFpFunctions");
+    }
+    if (qs_metal_c.QS_MACRO_REQUIRE_PRECISE != math_mode_mod.MACRO_REQUIRE_PRECISE or
+        qs_metal_c.QS_MACRO_FP_CONTRACT_ON != math_mode_mod.MACRO_FP_CONTRACT_ON or
+        qs_metal_c.QS_MACRO_FAST_MATH != math_mode_mod.MACRO_FAST_MATH)
+    {
+        @compileError("QS_MACRO_* mismatch with math_mode.MACRO_*");
     }
 
     for (@typeInfo(qs_metal_c).@"struct".decl_names) |dname| {
-        if (std.mem.startsWith(u8, dname, "QS_JIT_MATH_")) {
-            const known = std.mem.eql(u8, dname, "QS_JIT_MATH_FAST") or
-                std.mem.eql(u8, dname, "QS_JIT_MATH_SAFE") or
-                std.mem.eql(u8, dname, "QS_JIT_MATH_RELAXED");
-            if (!known) @compileError("unmapped QS_JIT_MATH_* enumerator in qs_metal.h: " ++ dname);
+        if (std.mem.startsWith(u8, dname, "QS_MTL_MATH_MODE_")) {
+            const known = std.mem.eql(u8, dname, "QS_MTL_MATH_MODE_SAFE") or
+                std.mem.eql(u8, dname, "QS_MTL_MATH_MODE_FAST");
+            if (!known) @compileError("unmapped QS_MTL_MATH_MODE_* enumerator in qs_metal.h: " ++ dname);
+        }
+        if (std.mem.startsWith(u8, dname, "QS_MTL_FP_FUNCTIONS_")) {
+            const known = std.mem.eql(u8, dname, "QS_MTL_FP_FUNCTIONS_FAST") or
+                std.mem.eql(u8, dname, "QS_MTL_FP_FUNCTIONS_PRECISE");
+            if (!known) @compileError("unmapped QS_MTL_FP_FUNCTIONS_* enumerator in qs_metal.h: " ++ dname);
         }
         if (std.mem.startsWith(u8, dname, "QS_MACRO_")) {
             const known = std.mem.eql(u8, dname, "QS_MACRO_REQUIRE_PRECISE") or
@@ -887,7 +928,6 @@ comptime {
         if (std.mem.startsWith(u8, dname, "QS_MATH_")) {
             const known = std.mem.eql(u8, dname, "QS_MATH_FAST") or
                 std.mem.eql(u8, dname, "QS_MATH_PRECISE") or
-                std.mem.eql(u8, dname, "QS_MATH_RELAXED") or
                 std.mem.eql(u8, dname, "QS_MATH_MLX_SAFE");
             if (!known) @compileError("unmapped QS_MATH_* enumerator in qs_metal.h: " ++ dname);
         }
@@ -980,15 +1020,15 @@ fn cmdCommitAsync(cmd: *anyopaque) Error!void {
     if (C.call(.qs_cmdbuf_commit, .{ cmd }) != 0) return Error.CommandBufferCommitFailed;
 }
 
-fn cmdWait(cmd: *anyopaque) Error!hal.Timing {
+fn cmdWait(cmd: *anyopaque, spin_ns: u64) Error!hal.Timing {
     var t: hal.Timing = .{};
-    if (C.call(.qs_cmdbuf_wait, .{ cmd, &t.start_s, &t.end_s }) != 0) return Error.CommandBufferExecutionFailed;
+    if (C.call(.qs_cmdbuf_wait, .{ cmd, spin_ns, &t.start_s, &t.end_s }) != 0) return Error.CommandBufferExecutionFailed;
     return t;
 }
 
-fn cmdCommitAndWait(cmd: *anyopaque) Error!hal.Timing {
+fn cmdCommitAndWait(cmd: *anyopaque, spin_ns: u64) Error!hal.Timing {
     var t: hal.Timing = .{};
-    if (C.call(.qs_cmdbuf_commit_and_wait, .{ cmd, &t.start_s, &t.end_s }) != 0) return Error.CommandBufferExecutionFailed;
+    if (C.call(.qs_cmdbuf_commit_and_wait, .{ cmd, spin_ns, &t.start_s, &t.end_s }) != 0) return Error.CommandBufferExecutionFailed;
     return t;
 }
 
@@ -1014,7 +1054,6 @@ pub const vtable: hal.VTable = if (is_macos) .{
     .bufferAlloc = bufferAlloc,
     .bufferWrapHostNoCopy = bufferWrapHostNoCopy,
     .bufferRetain = bufferRetain,
-    .bufferPurge = purgeBuffer,
     .bufferRelease = bufferRelease,
     .copyH2D = copyH2D,
     .copyD2H = copyD2H,
@@ -1099,7 +1138,7 @@ fn stubLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
 fn stubCommit(_: *anyopaque) Error!void {
     return Error.UnsupportedOperation;
 }
-fn stubWait(_: *anyopaque) Error!hal.Timing {
+fn stubWait(_: *anyopaque, _: u64) Error!hal.Timing {
     return Error.UnsupportedOperation;
 }
 fn stubAddCompletedHandler(_: *anyopaque, _: hal.CmdCompletedFn, _: ?*anyopaque) Error!void {
@@ -1122,7 +1161,6 @@ const stub_vtable: hal.VTable = .{
     .bufferAlloc = stubBufAlloc,
     .bufferWrapHostNoCopy = stubWrap,
     .bufferRetain = stubRetain,
-    .bufferPurge = null,
     .bufferRelease = stubRelease,
     .copyH2D = stubCopyH2D,
     .copyD2H = stubCopyD2H,
@@ -1266,10 +1304,13 @@ test "metal.deviceInfoFromObservation: shares QdObservation and capability.zig r
     try std.testing.expect(!info_m4.supportsNax());
 }
 
-test "metal.compileMslWith: forwards latched metal language version to C compile entry point" {
+test "metal.compileMslWith: forwards declared unit lang_ver (or latched device version for custom kernels) and math_mode spec" {
     const Spy = struct {
         var captured_lang_ver: u32 = 0;
         var captured_math_mode: c_int = -1;
+        var captured_mtl_math_mode: u32 = 99;
+        var captured_mtl_fp_fn: u32 = 99;
+        var captured_macro_mask: u32 = 99;
         var dummy_pso: u8 = 0;
 
         fn compile(
@@ -1279,8 +1320,9 @@ test "metal.compileMslWith: forwards latched metal language version to C compile
             _: [*:0]const u8,
             lang_ver: u32,
             math_mode: c_int,
-            _: u32,
-            _: u32,
+            mtl_math_mode: u32,
+            mtl_fp_functions: u32,
+            macro_mask: u32,
             _: ?[*]const hal.FnConstant,
             _: u32,
             out_max_tg: ?*u32,
@@ -1290,6 +1332,9 @@ test "metal.compileMslWith: forwards latched metal language version to C compile
         ) ?*anyopaque {
             captured_lang_ver = lang_ver;
             captured_math_mode = math_mode;
+            captured_mtl_math_mode = mtl_math_mode;
+            captured_mtl_fp_fn = mtl_fp_functions;
+            captured_macro_mask = macro_mask;
             if (out_max_tg) |p| p.* = 1024;
             if (out_simd_w) |p| p.* = 32;
             if (out_written) |p| p.* = 0;
@@ -1306,6 +1351,7 @@ test "metal.compileMslWith: forwards latched metal language version to C compile
     var simd_w: u32 = 0;
     var written: u32 = 0;
     var has_written: u8 = 0;
+    // Undeclared custom kernel uses latched device language version and precise fp32 functions.
     const pso = try compileMslWith(
         Spy.compile,
         @ptrCast(&dummy_dev),
@@ -1321,11 +1367,50 @@ test "metal.compileMslWith: forwards latched metal language version to C compile
     try std.testing.expect(pso != null);
     try std.testing.expectEqual(@as(u32, (4 << 16) | 1), Spy.captured_lang_ver);
     try std.testing.expectEqual(@as(c_int, @intFromEnum(MathMode.precise)), Spy.captured_math_mode);
+    try std.testing.expectEqual(@as(u32, @intFromEnum(math_mode_mod.MetalApiMathMode.safe)), Spy.captured_mtl_math_mode);
+    try std.testing.expectEqual(@as(u32, @intFromEnum(math_mode_mod.MetalFpFunctions.precise)), Spy.captured_mtl_fp_fn);
+    try std.testing.expectEqual(math_mode_mod.MACRO_REQUIRE_PRECISE, Spy.captured_macro_mask);
     try std.testing.expectEqual(@as(u32, 1024), max_tg);
     try std.testing.expectEqual(@as(u32, 32), simd_w);
     try std.testing.expectEqual(@as(u8, 1), has_written);
 
-    // Also verify a distinct non-4.0 version (Metal 3.2) propagates identically.
+    // Cataloged Metal 3.2 unit pins to declared 0x00030002 even on a Metal 4.1 device.
+    _ = try compileMslWith(
+        Spy.compile,
+        @ptrCast(&dummy_dev),
+        metal_units.get(.kg_ops_copy).source,
+        "qs_embed_take_bf16",
+        .mlx_safe,
+        &.{},
+        &max_tg,
+        &simd_w,
+        &written,
+        &has_written,
+    );
+    try std.testing.expectEqual(@as(u32, 0x00030002), Spy.captured_lang_ver);
+    try std.testing.expectEqual(@as(u32, @intFromEnum(math_mode_mod.MetalApiMathMode.safe)), Spy.captured_mtl_math_mode);
+    try std.testing.expectEqual(@as(u32, @intFromEnum(math_mode_mod.MetalFpFunctions.fast)), Spy.captured_mtl_fp_fn);
+    try std.testing.expectEqual(math_mode_mod.MACRO_REQUIRE_PRECISE | math_mode_mod.MACRO_FP_CONTRACT_ON, Spy.captured_macro_mask);
+
+    // Cataloged Metal 4.0 unit pins to declared 0x00040000 even when device reports 4.1.
+    _ = try compileMslWith(
+        Spy.compile,
+        @ptrCast(&dummy_dev),
+        metal_units.get(.qs_nax_ops).source,
+        "qs_bf16_gemm_nt_nax",
+        .fast,
+        &.{},
+        &max_tg,
+        &simd_w,
+        &written,
+        &has_written,
+    );
+    try std.testing.expectEqual(@as(u32, 0x00040000), Spy.captured_lang_ver);
+    try std.testing.expectEqual(@as(u32, @intFromEnum(math_mode_mod.MetalApiMathMode.fast)), Spy.captured_mtl_math_mode);
+    try std.testing.expectEqual(@as(u32, @intFromEnum(math_mode_mod.MetalFpFunctions.fast)), Spy.captured_mtl_fp_fn);
+    try std.testing.expectEqual(math_mode_mod.MACRO_FAST_MATH, Spy.captured_macro_mask);
+
+    // Also verify a distinct non-4.0 version (Metal 3.2) propagates for undeclared custom kernels.
     g_metal_lang_ver.store((3 << 16) | 2, .release);
     _ = try compileMslWith(
         Spy.compile,

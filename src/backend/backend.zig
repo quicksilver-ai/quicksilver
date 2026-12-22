@@ -11,6 +11,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 pub const catalog = @import("backend_catalog");
+pub const math_mode = @import("math_mode");
 pub const quickdevice = @import("quickdevice");
 const qs_config = @import("../config.zig");
 const capability = @import("capability");
@@ -207,6 +208,13 @@ pub const DeviceInfo = struct {
         }
         return capability.skuTier(obs);
     }
+
+    /// Single-owner Apple Silicon Mac chip family (`"M1"`..`"M5"`) delegating strictly to
+    /// `capability.appleChipFamily`. Returns `null` on non-Metal backends.
+    pub fn appleChipFamily(self: DeviceInfo) ?[]const u8 {
+        if (self.backend != .metal) return null;
+        return capability.appleChipFamily(self.observation);
+    }
 };
 
 pub const CompiledKernel = struct {
@@ -371,7 +379,6 @@ pub const VTable = struct {
     bufferAlloc: *const fn (dev: *anyopaque, len: usize, domain: MemoryDomain) Error!RawBuffer,
     bufferWrapHostNoCopy: *const fn (dev: *anyopaque, aligned_ptr: *anyopaque, aligned_len: usize) Error!*anyopaque,
     bufferRetain: *const fn (buf: *anyopaque) ?*anyopaque,
-    bufferPurge: ?*const fn (buf: *anyopaque) void,
     bufferRelease: *const fn (buf: *anyopaque) void,
     copyH2D: *const fn (stream: *anyopaque, dst_buf: *anyopaque, dst_host_ptr: ?[*]u8, dst_len: usize, dst_off: usize, src: []const u8) Error!void,
     copyD2H: *const fn (stream: *anyopaque, dst: []u8, src_buf: *anyopaque, src_host_ptr: ?[*]const u8, src_len: usize, src_off: usize) Error!void,
@@ -430,11 +437,13 @@ pub const VTable = struct {
     encEnd: *const fn (enc: *anyopaque) void,
     cmdAddCompletedHandler: *const fn (cmd: *anyopaque, fn_ptr: CmdCompletedFn, ctx: ?*anyopaque) Error!void,
     cmdCommitAsync: *const fn (cmd: *anyopaque) Error!void,
-    cmdWait: *const fn (cmd: *anyopaque) Error!Timing,
+    /// Polls for at most `spin_ns` before it blocks; 0 blocks at once. The caller owns the policy
+    /// (`CommandBuffer.wait_spin_ns`); a backend may ignore it.
+    cmdWait: *const fn (cmd: *anyopaque, spin_ns: u64) Error!Timing,
     /// Unused by the runtime (`CommandBuffer.commitAndWait` delegates to `commitAsync` + `wait`
     /// so every committed command buffer completes through the mandatory completion hook).
     /// Retained for C ABI v2 `QsBackendVTable` layout stability.
-    cmdCommitAndWait: *const fn (cmd: *anyopaque) Error!Timing,
+    cmdCommitAndWait: *const fn (cmd: *anyopaque, spin_ns: u64) Error!Timing,
     cmdRelease: *const fn (cmd: *anyopaque) void,
 
     lastError: *const fn () []const u8,
@@ -813,7 +822,7 @@ pub fn stubVTable(kind: BackendKind) VTable {
         fn cmdCommitAsync(_: *anyopaque) Error!void {
             return Error.UnsupportedOperation;
         }
-        fn cmdTiming(_: *anyopaque) Error!Timing {
+        fn cmdTiming(_: *anyopaque, _: u64) Error!Timing {
             return Error.UnsupportedOperation;
         }
         fn cmdRelease(_: *anyopaque) void {}
@@ -839,7 +848,6 @@ pub fn stubVTable(kind: BackendKind) VTable {
         .bufferAlloc = &Stub.bufferAlloc,
         .bufferWrapHostNoCopy = &Stub.bufferWrapHostNoCopy,
         .bufferRetain = &Stub.bufferRetain,
-        .bufferPurge = null,
         .bufferRelease = &Stub.bufferRelease,
         .copyH2D = &Stub.copyH2D,
         .copyD2H = &Stub.copyD2H,

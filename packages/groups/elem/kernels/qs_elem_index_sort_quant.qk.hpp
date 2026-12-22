@@ -117,42 +117,135 @@ kernel void qs_take_along_u64(const device uint64_t* src [[buffer(0)]], const de
     out[tid] = src[(size_t(o) * size_t(p.src_axis) + size_t(ax)) * size_t(p.inner) + size_t(inn)];
 }
 
-// Deterministic Put Along Axis: 1 thread per (outer, inner) lane processes k = 0..idx_axis-1 in order.
-kernel void qs_put_along_u8(const device uint* idx [[buffer(0)]], const device uchar* vals [[buffer(1)]], device uchar* out [[buffer(2)]], constant QsAlongAxisParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
-    const uint lanes = p.outer * p.inner;
-    if (tid >= lanes) return;
-    const uint o = tid / p.inner;
-    const uint inn = tid - o * p.inner;
-    for (uint k = 0u; k < p.idx_axis; ++k) {
-        const size_t i_off = (size_t(o) * size_t(p.idx_axis) + size_t(k)) * size_t(p.inner) + size_t(inn);
-        const uint ax = qs_read_idx(idx, uint(i_off), p.src_axis, p.idx_is_u32);
-        const size_t o_off = (size_t(o) * size_t(p.src_axis) + size_t(ax)) * size_t(p.inner) + size_t(inn);
-        out[o_off] = (p.val_is_scalar != 0u) ? vals[0] : vals[i_off];
+// ---------------------------------------------------------------------------
+// Gather with any number of index arrays, one dispatch per call. The index arithmetic is stock MLX 0.33.0's
+// gather_impl (kernels/indexing/gather.h, MIT), copying by element width. Reads all 8 integer index dtypes
+// directly with 64-bit signed strides. An index outside its axis reads element 0, as in take_axis; stock
+// leaves it undefined.
+// ---------------------------------------------------------------------------
+struct QsGatherParams {
+    int64_t src_strides[8];
+    int64_t idx_strides[64]; // [index array][batch dim]
+    int64_t ax_stride[8];
+    int b_dims[8];
+    int slice_sizes[8];
+    int ax_size[8];
+    uint idx_kind[8]; // 0: i32, 1: u32, 2: i64, 3: u64, 4: i8, 5: u8, 6: i16, 7: u16
+    int n_idx;
+    int b_nd;
+    int nd;
+    uint slice_total;
+    uint batch_total;
+    uint _pad0;
+};
+
+inline uint qs_read_gather_idx(const device uchar* buf, int64_t loc, int axis_len, uint kind) {
+    if (axis_len <= 0) return 0u;
+    const uint64_t ulen = uint64_t(axis_len);
+    if ((kind & 1u) != 0u) {
+        uint64_t v = 0;
+        if (kind == 1u) v = ((const device uint*)buf)[loc];
+        else if (kind == 3u) v = ((const device uint64_t*)buf)[loc];
+        else if (kind == 5u) v = buf[loc];
+        else v = ((const device ushort*)buf)[loc];
+        return (v < ulen) ? uint(v) : 0u;
+    } else {
+        int64_t v = 0;
+        if (kind == 0u) v = ((const device int*)buf)[loc];
+        else if (kind == 2u) v = ((const device int64_t*)buf)[loc];
+        else if (kind == 4u) v = ((const device char*)buf)[loc];
+        else v = ((const device short*)buf)[loc];
+        if (v < 0) v += int64_t(axis_len);
+        return (v >= 0 && uint64_t(v) < ulen) ? uint(v) : 0u;
     }
 }
-kernel void qs_put_along_u16(const device uint* idx [[buffer(0)]], const device ushort* vals [[buffer(1)]], device ushort* out [[buffer(2)]], constant QsAlongAxisParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
-    const uint lanes = p.outer * p.inner;
-    if (tid >= lanes) return;
-    const uint o = tid / p.inner;
-    const uint inn = tid - o * p.inner;
-    for (uint k = 0u; k < p.idx_axis; ++k) {
-        const size_t i_off = (size_t(o) * size_t(p.idx_axis) + size_t(k)) * size_t(p.inner) + size_t(inn);
-        const uint ax = qs_read_idx(idx, uint(i_off), p.src_axis, p.idx_is_u32);
-        const size_t o_off = (size_t(o) * size_t(p.src_axis) + size_t(ax)) * size_t(p.inner) + size_t(inn);
-        out[o_off] = (p.val_is_scalar != 0u) ? vals[0] : vals[i_off];
+
+template <typename T>
+inline void qs_gather_impl(const device T* src, device T* out, constant QsGatherParams& p, const thread array<const device uchar*, 8>& idx, uint2 tid) {
+    if (tid.x >= p.slice_total || tid.y >= p.batch_total) return;
+    int64_t at = 0;
+    for (int i = 0; i < p.n_idx; ++i) {
+        int64_t loc = 0;
+        uint rem = tid.y;
+        for (int d = p.b_nd - 1; d >= 0; --d) {
+            const uint dim = uint(p.b_dims[d]);
+            loc += int64_t(rem % dim) * p.idx_strides[i * 8 + d];
+            rem /= dim;
+        }
+        const uint ax_idx = qs_read_gather_idx(idx[i], loc, p.ax_size[i], p.idx_kind[i]);
+        at += int64_t(ax_idx) * p.ax_stride[i];
     }
+    uint rem = tid.x;
+    for (int d = p.nd - 1; d >= 0; --d) {
+        const uint dim = uint(p.slice_sizes[d]);
+        at += int64_t(rem % dim) * p.src_strides[d];
+        rem /= dim;
+    }
+    out[size_t(tid.y) * size_t(p.slice_total) + size_t(tid.x)] = src[at];
 }
-kernel void qs_put_along_u32(const device uint* idx [[buffer(0)]], const device uint* vals [[buffer(1)]], device uint* out [[buffer(2)]], constant QsAlongAxisParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
-    const uint lanes = p.outer * p.inner;
-    if (tid >= lanes) return;
-    const uint o = tid / p.inner;
-    const uint inn = tid - o * p.inner;
-    for (uint k = 0u; k < p.idx_axis; ++k) {
-        const size_t i_off = (size_t(o) * size_t(p.idx_axis) + size_t(k)) * size_t(p.inner) + size_t(inn);
-        const uint ax = qs_read_idx(idx, uint(i_off), p.src_axis, p.idx_is_u32);
-        const size_t o_off = (size_t(o) * size_t(p.src_axis) + size_t(ax)) * size_t(p.inner) + size_t(inn);
-        out[o_off] = (p.val_is_scalar != 0u) ? vals[0] : vals[i_off];
-    }
+
+kernel void qs_gather_u8(const device uchar* src [[buffer(0)]], device uchar* out [[buffer(1)]], constant QsGatherParams& p [[buffer(2)]],
+    const device uchar* i0 [[buffer(3)]], const device uchar* i1 [[buffer(4)]], const device uchar* i2 [[buffer(5)]], const device uchar* i3 [[buffer(6)]],
+    const device uchar* i4 [[buffer(7)]], const device uchar* i5 [[buffer(8)]], const device uchar* i6 [[buffer(9)]], const device uchar* i7 [[buffer(10)]],
+    uint2 tid [[thread_position_in_grid]]) {
+    const array<const device uchar*, 8> idx = {{i0, i1, i2, i3, i4, i5, i6, i7}};
+    qs_gather_impl<uchar>(src, out, p, idx, tid);
+}
+kernel void qs_gather_u16(const device ushort* src [[buffer(0)]], device ushort* out [[buffer(1)]], constant QsGatherParams& p [[buffer(2)]],
+    const device uchar* i0 [[buffer(3)]], const device uchar* i1 [[buffer(4)]], const device uchar* i2 [[buffer(5)]], const device uchar* i3 [[buffer(6)]],
+    const device uchar* i4 [[buffer(7)]], const device uchar* i5 [[buffer(8)]], const device uchar* i6 [[buffer(9)]], const device uchar* i7 [[buffer(10)]],
+    uint2 tid [[thread_position_in_grid]]) {
+    const array<const device uchar*, 8> idx = {{i0, i1, i2, i3, i4, i5, i6, i7}};
+    qs_gather_impl<ushort>(src, out, p, idx, tid);
+}
+kernel void qs_gather_u32(const device uint* src [[buffer(0)]], device uint* out [[buffer(1)]], constant QsGatherParams& p [[buffer(2)]],
+    const device uchar* i0 [[buffer(3)]], const device uchar* i1 [[buffer(4)]], const device uchar* i2 [[buffer(5)]], const device uchar* i3 [[buffer(6)]],
+    const device uchar* i4 [[buffer(7)]], const device uchar* i5 [[buffer(8)]], const device uchar* i6 [[buffer(9)]], const device uchar* i7 [[buffer(10)]],
+    uint2 tid [[thread_position_in_grid]]) {
+    const array<const device uchar*, 8> idx = {{i0, i1, i2, i3, i4, i5, i6, i7}};
+    qs_gather_impl<uint>(src, out, p, idx, tid);
+}
+kernel void qs_gather_u64(const device uint64_t* src [[buffer(0)]], device uint64_t* out [[buffer(1)]], constant QsGatherParams& p [[buffer(2)]],
+    const device uchar* i0 [[buffer(3)]], const device uchar* i1 [[buffer(4)]], const device uchar* i2 [[buffer(5)]], const device uchar* i3 [[buffer(6)]],
+    const device uchar* i4 [[buffer(7)]], const device uchar* i5 [[buffer(8)]], const device uchar* i6 [[buffer(9)]], const device uchar* i7 [[buffer(10)]],
+    uint2 tid [[thread_position_in_grid]]) {
+    const array<const device uchar*, 8> idx = {{i0, i1, i2, i3, i4, i5, i6, i7}};
+    qs_gather_impl<uint64_t>(src, out, p, idx, tid);
+}
+
+// Deterministic Put Along Axis: one thread per index element. Where an index repeats in a lane, the write
+// with the highest position along the axis wins, so the result does not depend on thread order:
+//   clear: claim[dst] = 0;  claim: claim[dst] = max(k + 1);  put: only the thread holding the claim writes.
+// A scalar value needs no claim: every thread that hits one destination writes the same bits.
+struct QsPutAlongAt { uint k; size_t dst; };
+static inline QsPutAlongAt qs_put_along_at(const device uint* idx, constant QsAlongAxisParams& p, uint tid) {
+    const uint row = tid / p.inner;
+    const uint inn = tid - row * p.inner;
+    const uint o = row / p.idx_axis;
+    const uint ax = qs_read_idx(idx, tid, p.src_axis, p.idx_is_u32);
+    return { row - o * p.idx_axis, (size_t(o) * size_t(p.src_axis) + size_t(ax)) * size_t(p.inner) + size_t(inn) };
+}
+kernel void qs_put_along_clear(device uint* claim [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
+    claim[tid] = 0u;
+}
+kernel void qs_put_along_claim(const device uint* idx [[buffer(0)]], device atomic_uint* claim [[buffer(1)]], constant QsAlongAxisParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
+    const QsPutAlongAt at = qs_put_along_at(idx, p, tid);
+    atomic_fetch_max_explicit(&claim[at.dst], at.k + 1u, memory_order_relaxed);
+}
+kernel void qs_put_along_u8(const device uint* idx [[buffer(0)]], const device uchar* vals [[buffer(1)]], device uchar* out [[buffer(2)]], constant QsAlongAxisParams& p [[buffer(3)]], const device uint* claim [[buffer(4)]], uint tid [[thread_position_in_grid]]) {
+    const QsPutAlongAt at = qs_put_along_at(idx, p, tid);
+    if (p.val_is_scalar != 0u) out[at.dst] = vals[0];
+    else if (claim[at.dst] == at.k + 1u) out[at.dst] = vals[tid];
+}
+kernel void qs_put_along_u16(const device uint* idx [[buffer(0)]], const device ushort* vals [[buffer(1)]], device ushort* out [[buffer(2)]], constant QsAlongAxisParams& p [[buffer(3)]], const device uint* claim [[buffer(4)]], uint tid [[thread_position_in_grid]]) {
+    const QsPutAlongAt at = qs_put_along_at(idx, p, tid);
+    if (p.val_is_scalar != 0u) out[at.dst] = vals[0];
+    else if (claim[at.dst] == at.k + 1u) out[at.dst] = vals[tid];
+}
+kernel void qs_put_along_u32(const device uint* idx [[buffer(0)]], const device uint* vals [[buffer(1)]], device uint* out [[buffer(2)]], constant QsAlongAxisParams& p [[buffer(3)]], const device uint* claim [[buffer(4)]], uint tid [[thread_position_in_grid]]) {
+    const QsPutAlongAt at = qs_put_along_at(idx, p, tid);
+    if (p.val_is_scalar != 0u) out[at.dst] = vals[0];
+    else if (claim[at.dst] == at.k + 1u) out[at.dst] = vals[tid];
 }
 
 // Deterministic Scatter-Add Along Axis (ZERO float atomics!)
@@ -215,7 +308,7 @@ struct QsBitonicParams {
     uint p2;
     uint j;
     uint k;
-    uint dtype; // 0=f32, 1=bf16, 2=f16, 3=i32, 4=u32
+    uint dtype; // 0=f32, 1=bf16, 2=f16, 3=i32, 4=u32, 5=bool, 6=u8, 7=i8, 8=u16, 9=i16, 10=i64, 11=u64
 };
 
 inline uint qs_load_sort_key(const device uchar* src, size_t idx, uint dtype) {
@@ -225,8 +318,20 @@ inline uint qs_load_sort_key(const device uchar* src, size_t idx, uint dtype) {
         case 2u: return qs_float_to_sort_key(float((reinterpret_cast<const device half*>(src))[idx]));
         case 3u: return qs_i32_to_sort_key((reinterpret_cast<const device int*>(src))[idx]);
         case 4u: return (reinterpret_cast<const device uint*>(src))[idx];
+        case 5u: return uint((reinterpret_cast<const device uchar*>(src))[idx] != 0u);
+        case 6u: return uint((reinterpret_cast<const device uchar*>(src))[idx]);
+        case 7u: return qs_i32_to_sort_key(int((reinterpret_cast<const device char*>(src))[idx]));
+        case 8u: return uint((reinterpret_cast<const device ushort*>(src))[idx]);
+        case 9u: return qs_i32_to_sort_key(int((reinterpret_cast<const device short*>(src))[idx]));
         default: return 0u;
     }
+}
+
+inline ulong qs_load_sort_key_64(const device uchar* src, size_t idx, uint dtype) {
+    if (dtype == 10u) {
+        return as_type<ulong>((reinterpret_cast<const device long*>(src))[idx]) ^ 0x8000000000000000ul;
+    }
+    return (reinterpret_cast<const device ulong*>(src))[idx];
 }
 
 // Single-dispatch threadgroup bitonic sort for n <= 1024 (p2 <= 1024).
@@ -397,6 +502,161 @@ kernel void qs_bitonic_extract(
     const uint col = gid.x;
     if (row >= p.n_rows || col >= p.n) return;
     out_idx[size_t(row) * size_t(p.n) + size_t(col)] = idxs[size_t(row) * size_t(p.p2) + size_t(col)];
+}
+
+// 64-bit key variants for int64/uint64 bitonic sort & argsort (identical stable tie-break).
+kernel void qs_argsort_small_64(
+    const device uchar* src     [[buffer(0)]],
+    device uint* out_idx        [[buffer(1)]],
+    constant QsBitonicParams& p [[buffer(2)]],
+    uint tgid                   [[threadgroup_position_in_grid]],
+    uint tid                    [[thread_index_in_threadgroup]],
+    uint tg_size                [[threads_per_threadgroup]]) {
+    if (tgid >= p.n_rows) return;
+    threadgroup ulong s_key[1024];
+    threadgroup uint s_idx[1024];
+    const size_t row_base = size_t(tgid) * size_t(p.n);
+
+    for (uint i = tid; i < p.p2; i += tg_size) {
+        if (i < p.n) {
+            s_key[i] = qs_load_sort_key_64(src, row_base + size_t(i), p.dtype);
+            s_idx[i] = i;
+        } else {
+            s_key[i] = 0xFFFFFFFFFFFFFFFFul;
+            s_idx[i] = 0xFFFFFFFFu;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint k = 2u; k <= p.p2; k <<= 1) {
+        for (uint j = k >> 1; j > 0u; j >>= 1) {
+            for (uint i = tid; i < p.p2; i += tg_size) {
+                const uint ixj = i ^ j;
+                if (ixj > i) {
+                    const bool asc = ((i & k) == 0u);
+                    const ulong ka = s_key[i], kb = s_key[ixj];
+                    const uint ia = s_idx[i], ib = s_idx[ixj];
+                    const bool gt = (ka > kb) || (ka == kb && ia > ib);
+                    if (asc ? gt : !gt) {
+                        s_key[i] = kb; s_idx[i] = ib;
+                        s_key[ixj] = ka; s_idx[ixj] = ia;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    for (uint i = tid; i < p.n; i += tg_size) {
+        out_idx[row_base + size_t(i)] = s_idx[i];
+    }
+}
+
+kernel void qs_bitonic_init_64(
+    const device uchar* src     [[buffer(0)]],
+    device ulong* keys          [[buffer(1)]],
+    device uint* idxs           [[buffer(2)]],
+    constant QsBitonicParams& p [[buffer(3)]],
+    uint2 gid                   [[thread_position_in_grid]]) {
+    const uint row = gid.y;
+    const uint col = gid.x;
+    if (row >= p.n_rows || col >= p.p2) return;
+    const size_t dst_off = size_t(row) * size_t(p.p2) + size_t(col);
+    if (col < p.n) {
+        keys[dst_off] = qs_load_sort_key_64(src, size_t(row) * size_t(p.n) + size_t(col), p.dtype);
+        idxs[dst_off] = col;
+    } else {
+        keys[dst_off] = 0xFFFFFFFFFFFFFFFFul;
+        idxs[dst_off] = 0xFFFFFFFFu;
+    }
+}
+
+kernel void qs_bitonic_step_global_64(
+    device ulong* keys          [[buffer(0)]],
+    device uint* idxs           [[buffer(1)]],
+    constant QsBitonicParams& p [[buffer(2)]],
+    uint2 gid                   [[thread_position_in_grid]]) {
+    const uint row = gid.y;
+    const uint i = gid.x;
+    if (row >= p.n_rows || i >= p.p2) return;
+    const uint ixj = i ^ p.j;
+    if (ixj <= i) return;
+    const size_t base = size_t(row) * size_t(p.p2);
+    const ulong ka = keys[base + i], kb = keys[base + ixj];
+    const uint ia = idxs[base + i], ib = idxs[base + ixj];
+    const bool asc = ((i & p.k) == 0u);
+    const bool gt = (ka > kb) || (ka == kb && ia > ib);
+    if (asc ? gt : !gt) {
+        keys[base + i] = kb; idxs[base + i] = ib;
+        keys[base + ixj] = ka; idxs[base + ixj] = ia;
+    }
+}
+
+kernel void qs_bitonic_local_block_64(
+    device ulong* keys          [[buffer(0)]],
+    device uint* idxs           [[buffer(1)]],
+    constant QsBitonicParams& p [[buffer(2)]],
+    uint2 tgid                  [[threadgroup_position_in_grid]],
+    uint tid                    [[thread_index_in_threadgroup]]) {
+    const uint row = tgid.y;
+    const uint blk_start = tgid.x * 512u;
+    if (row >= p.n_rows || blk_start >= p.p2) return;
+    const size_t base = size_t(row) * size_t(p.p2) + size_t(blk_start);
+    threadgroup ulong s_key[512];
+    threadgroup uint s_idx[512];
+
+    s_key[tid] = keys[base + tid];
+    s_idx[tid] = idxs[base + tid];
+    s_key[tid + 256u] = keys[base + tid + 256u];
+    s_idx[tid + 256u] = idxs[base + tid + 256u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (p.k == 0u) {
+        for (uint k = 2u; k <= 512u; k <<= 1) {
+            for (uint j = k >> 1; j > 0u; j >>= 1) {
+                for (uint pass = 0u; pass < 2u; ++pass) {
+                    const uint i = tid + pass * 256u;
+                    const uint ixj = i ^ j;
+                    if (ixj > i) {
+                        const uint gi = blk_start + i;
+                        const bool asc = ((gi & k) == 0u);
+                        const ulong ka = s_key[i], kb = s_key[ixj];
+                        const uint ia = s_idx[i], ib = s_idx[ixj];
+                        const bool gt = (ka > kb) || (ka == kb && ia > ib);
+                        if (asc ? gt : !gt) {
+                            s_key[i] = kb; s_idx[i] = ib;
+                            s_key[ixj] = ka; s_idx[ixj] = ia;
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    } else {
+        for (uint j = 256u; j > 0u; j >>= 1) {
+            for (uint pass = 0u; pass < 2u; ++pass) {
+                const uint i = tid + pass * 256u;
+                const uint ixj = i ^ j;
+                if (ixj > i) {
+                    const uint gi = blk_start + i;
+                    const bool asc = ((gi & p.k) == 0u);
+                    const ulong ka = s_key[i], kb = s_key[ixj];
+                    const uint ia = s_idx[i], ib = s_idx[ixj];
+                    const bool gt = (ka > kb) || (ka == kb && ia > ib);
+                    if (asc ? gt : !gt) {
+                        s_key[i] = kb; s_idx[i] = ib;
+                        s_key[ixj] = ka; s_idx[ixj] = ia;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    keys[base + tid] = s_key[tid];
+    idxs[base + tid] = s_idx[tid];
+    keys[base + tid + 256u] = s_key[tid + 256u];
+    idxs[base + tid + 256u] = s_idx[tid + 256u];
 }
 
 // ---------------------------------------------------------------------------
@@ -626,35 +886,7 @@ inline T qs_normal_narrow(float sample_f, float loc_t_f32, float applied_scale_t
     return ((flags & 1u) != 0u) ? T(loc_t_f32 + float(scaled)) : scaled;
 }
 
-// MLX erf.h, covered by the license above.
-inline float qs_erfinv(float a) {
-  auto t = metal::fma(a, 0.0f - a, 1.0f);
-  t = metal::precise::log(t);
-  float p;
-  if (metal::abs(t) > 6.125f) { // maximum ulp error = 2.35793
-    p = 3.03697567e-10f; //  0x1.4deb44p-32
-    p = metal::fma(p, t, 2.93243101e-8f); //  0x1.f7c9aep-26
-    p = metal::fma(p, t, 1.22150334e-6f); //  0x1.47e512p-20
-    p = metal::fma(p, t, 2.84108955e-5f); //  0x1.dca7dep-16
-    p = metal::fma(p, t, 3.93552968e-4f); //  0x1.9cab92p-12
-    p = metal::fma(p, t, 3.02698812e-3f); //  0x1.8cc0dep-9
-    p = metal::fma(p, t, 4.83185798e-3f); //  0x1.3ca920p-8
-    p = metal::fma(p, t, -2.64646143e-1f); // -0x1.0eff66p-2
-    p = metal::fma(p, t, 8.40016484e-1f); //  0x1.ae16a4p-1
-  } else { // maximum ulp error = 2.35002
-    p = 5.43877832e-9f; //  0x1.75c000p-28
-    p = metal::fma(p, t, 1.43285448e-7f); //  0x1.33b402p-23
-    p = metal::fma(p, t, 1.22774793e-6f); //  0x1.499232p-20
-    p = metal::fma(p, t, 1.12963626e-7f); //  0x1.e52cd2p-24
-    p = metal::fma(p, t, -5.61530760e-5f); // -0x1.d70bd0p-15
-    p = metal::fma(p, t, -1.47697632e-4f); // -0x1.35be90p-13
-    p = metal::fma(p, t, 2.31468678e-3f); //  0x1.2f6400p-9
-    p = metal::fma(p, t, 1.15392581e-2f); //  0x1.7a1e50p-7
-    p = metal::fma(p, t, -2.32015476e-1f); // -0x1.db2aeep-3
-    p = metal::fma(p, t, 8.86226892e-1f); //  0x1.c5bf88p-1
-  }
-  return a * p;
-}
+#include "qs_erfinv.h"
 
 struct QsRandomParams {
     uint total;

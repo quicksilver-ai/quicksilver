@@ -71,7 +71,6 @@ QS_HIDDEN size_t qs_buffer_retain_count(void* buf);
 QS_HIDDEN void* qs_buffer_alloc(void* dev, size_t length);
 QS_HIDDEN void* qs_buffer_wrap_nocopy(void* dev, void* page_aligned_ptr, size_t page_aligned_len);
 QS_HIDDEN void* qs_buffer_retain(void* buf);
-QS_HIDDEN void qs_buffer_purge(void* buf);
 QS_HIDDEN void qs_buffer_release(void* buf);
 QS_HIDDEN void* qs_buffer_contents(void* buf);
 QS_HIDDEN size_t qs_buffer_length(void* buf);
@@ -96,9 +95,13 @@ QS_HIDDEN uint64_t qs_library_record_precompiled_miss(void);
 QS_HIDDEN uint64_t qs_library_precompiled_miss_count(void);
 
 enum {
-    QS_JIT_MATH_FAST = 0,
-    QS_JIT_MATH_SAFE = 1,
-    QS_JIT_MATH_RELAXED = 2,
+    QS_MTL_MATH_MODE_SAFE = 0,
+    QS_MTL_MATH_MODE_FAST = 2,
+};
+
+enum {
+    QS_MTL_FP_FUNCTIONS_FAST = 0,
+    QS_MTL_FP_FUNCTIONS_PRECISE = 1,
 };
 
 enum {
@@ -114,7 +117,8 @@ QS_HIDDEN void* qs_pipeline_compile(
     const char* fn_name,
     uint32_t lang_ver,
     int math_mode,
-    uint32_t jit_math_mode,
+    uint32_t mtl_math_mode,
+    uint32_t mtl_fp_functions,
     uint32_t macro_mask,
     const QsBackendFnConstant* constants,
     uint32_t n_constants,
@@ -183,8 +187,9 @@ typedef QsBackendCmdCompletedFn QsCmdBufCompletedFn;
 QS_HIDDEN int qs_metal_map_cmdbuf_status(int mtl_status);
 QS_HIDDEN int qs_cmdbuf_add_completed_handler(void* cb, QsCmdBufCompletedFn fn, void* ctx);
 QS_HIDDEN int qs_cmdbuf_commit(void* cb);
-QS_HIDDEN int qs_cmdbuf_wait(void* cb, double* out_gpu_start_s, double* out_gpu_end_s);
-QS_HIDDEN int qs_cmdbuf_commit_and_wait(void* cb, double* out_gpu_start_s, double* out_gpu_end_s);
+// Spins for at most spin_ns, then blocks. 0 blocks at once.
+QS_HIDDEN int qs_cmdbuf_wait(void* cb, uint64_t spin_ns, double* out_gpu_start_s, double* out_gpu_end_s);
+QS_HIDDEN int qs_cmdbuf_commit_and_wait(void* cb, uint64_t spin_ns, double* out_gpu_start_s, double* out_gpu_end_s);
 QS_HIDDEN void qs_cmdbuf_release(void* cb);
 
 #ifdef __cplusplus

@@ -157,9 +157,6 @@ fn runWideCase(
     head: []const u16,
     tail: []const u16,
 ) !void {
-    defer qs.types.setMathOrder(null);
-    qs.types.setMathOrder(.mlx);
-
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
@@ -221,9 +218,6 @@ fn runGemvNoTransCase(
     head: []const u16,
     tail: []const u16,
 ) !void {
-    defer qs.types.setMathOrder(null);
-    qs.types.setMathOrder(.mlx);
-
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
@@ -301,9 +295,6 @@ fn runGemvTransCase(
     head: []const u16,
     tail: []const u16,
 ) !void {
-    defer qs.types.setMathOrder(null);
-    qs.types.setMathOrder(.mlx);
-
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
@@ -372,9 +363,6 @@ fn runGemvTransCase(
 }
 
 test "gpu: #667 qs_ops_matmul_mlx15 dot_product (K=1031) bit-exact vs Stock MLX 0.33.0" {
-    defer qs.types.setMathOrder(null);
-    qs.types.setMathOrder(.mlx);
-
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 

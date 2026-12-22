@@ -56,6 +56,7 @@ const FakeGpuBackend = struct {
     cpu_signals: [64]u64 = @splat(0),
     cpu_signals_len: usize = 0,
     wait_calls: u32 = 0,
+    last_wait_spin_ns: ?u64 = null,
     begin_calls: u32 = 0,
     residency_commit_calls: u32 = 0,
     last_residency_commit_stream: ?*anyopaque = null,
@@ -405,12 +406,13 @@ const FakeGpuBackend = struct {
         }
     }
 
-    fn cmdWait(cmd: *anyopaque) ext.Error!hal.Timing {
+    fn cmdWait(cmd: *anyopaque, spin_ns: u64) ext.Error!hal.Timing {
         const cb: *FakeCmdBuf = @ptrCast(@alignCast(cmd));
         const self = cb.backend;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         self.wait_calls += 1;
+        self.last_wait_spin_ns = spin_ns;
         if (cb.inject_wait_fail) {
             // Simulate a backend wait error while the GPU CB is STILL running (handler pending).
             return ext.Error.CommandBufferExecutionFailed;
@@ -422,9 +424,9 @@ const FakeGpuBackend = struct {
         return .{};
     }
 
-    fn cmdCommitAndWait(cmd: *anyopaque) ext.Error!hal.Timing {
+    fn cmdCommitAndWait(cmd: *anyopaque, spin_ns: u64) ext.Error!hal.Timing {
         try cmdCommitAsync(cmd);
-        return cmdWait(cmd);
+        return cmdWait(cmd, spin_ns);
     }
 
     fn cmdRelease(cmd: *anyopaque) void {
@@ -466,7 +468,6 @@ const FakeGpuBackend = struct {
         .bufferAlloc = bufferAlloc,
         .bufferWrapHostNoCopy = bufferWrapHostNoCopy,
         .bufferRetain = bufferRetain,
-        .bufferPurge = null,
         .bufferRelease = bufferRelease,
         .copyH2D = copyH2D,
         .copyD2H = copyD2H,
@@ -680,6 +681,8 @@ test "slice A: wait table covers every (target state, caller) row" {
     t_fin2.join();
     try std.testing.expectEqual(.none, sa.openTag(&st));
     try std.testing.expect(sa.isSucceeded(&st, 2));
+    // An MLX operation's command buffer blocks at once (#1244).
+    try std.testing.expectEqual(@as(?u64, 0), fake.last_wait_spin_ns);
 
     // Row 4: open external(3, me) by same thread -> waitForEpoch(3) triggers flushInSession (opens 4).
     const ext3 = try sa.openExternal(&st, .session, 0);
@@ -688,6 +691,8 @@ test "slice A: wait table covers every (target state, caller) row" {
     try sa.waitForEpoch(&st, 3);
     t_fin3.join();
     try std.testing.expect(sa.isSucceeded(&st, 3));
+    // A native session on the same stream keeps the bounded spin.
+    try std.testing.expectEqual(@as(?u64, ext.CommandBuffer.DEFAULT_WAIT_SPIN_NS), fake.last_wait_spin_ns);
     try std.testing.expectEqual(.external, sa.openTag(&st));
     try std.testing.expectEqual(@as(u64, 4), sa.currentOpenEpoch(&st));
 

@@ -18,6 +18,16 @@
 #include "qs_metal.h"
 #include "qd_observe.h"
 
+/* Pin C/Zig raw Apple SDK math-mode values directly against <Metal/Metal.h> (#520 MM-1). */
+_Static_assert(QS_MTL_MATH_MODE_SAFE == (uint32_t)MTLMathModeSafe,
+               "QS_MTL_MATH_MODE_SAFE must equal MTLMathModeSafe");
+_Static_assert(QS_MTL_MATH_MODE_FAST == (uint32_t)MTLMathModeFast,
+               "QS_MTL_MATH_MODE_FAST must equal MTLMathModeFast");
+_Static_assert(QS_MTL_FP_FUNCTIONS_FAST == (uint32_t)MTLMathFloatingPointFunctionsFast,
+               "QS_MTL_FP_FUNCTIONS_FAST must equal MTLMathFloatingPointFunctionsFast");
+_Static_assert(QS_MTL_FP_FUNCTIONS_PRECISE == (uint32_t)MTLMathFloatingPointFunctionsPrecise,
+               "QS_MTL_FP_FUNCTIONS_PRECISE must equal MTLMathFloatingPointFunctionsPrecise");
+
 #include <stdio.h>
 #include <string.h>
 
@@ -655,19 +665,6 @@ QS_HIDDEN void* qs_buffer_retain(void* buf) {
     }
 }
 
-QS_HIDDEN void qs_buffer_purge(void* buf) {
-    if (buf == NULL) return;
-    if (qs_eager_v2_enabled()) {
-        id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
-        [b setPurgeableState:MTLPurgeableStateEmpty];
-        return;
-    }
-    @autoreleasepool {
-        id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
-        [b setPurgeableState:MTLPurgeableStateEmpty];
-    }
-}
-
 QS_HIDDEN void qs_buffer_release(void* buf) {
     if (buf == NULL) return;
     if (qs_eager_v2_enabled()) {
@@ -734,7 +731,7 @@ QS_HIDDEN int qs_buffer_copy_to_host(void* queue, void* buf, void* dst, size_t l
 
 typedef struct QsPrecompiledLibEntry {
     uint8_t sha[CC_SHA256_DIGEST_LENGTH];
-    uint32_t lang_ver; // 0 = language-version agnostic (Metal 3.2), else minimum MTLLanguageVersion (e.g. 0x00040000)
+    uint32_t lang_ver; // exact MTLLanguageVersion (e.g. 0x00030002 or 0x00040000); 0 is invalid
     int32_t math_mode;
     const void* bytes;
     size_t len;
@@ -747,7 +744,7 @@ static int g_precompiled_lib_cap = 0;
 static _Atomic uint64_t g_precompiled_miss_count = 0;
 
 QS_HIDDEN int qs_precompiled_lang_ver_matches(uint32_t entry_lang_ver, uint32_t runtime_lang_ver) {
-    return (entry_lang_ver == 0u || entry_lang_ver <= runtime_lang_ver) ? 1 : 0;
+    return (entry_lang_ver != 0u && entry_lang_ver == runtime_lang_ver) ? 1 : 0;
 }
 
 QS_HIDDEN uint64_t qs_library_record_precompiled_miss(void) {
@@ -764,7 +761,7 @@ QS_HIDDEN int qs_library_register_precompiled(
     int math_mode,
     const void* metallib_bytes,
     size_t metallib_len) {
-    if (source_sha256 == NULL || metallib_bytes == NULL || metallib_len == 0) {
+    if (source_sha256 == NULL || metallib_bytes == NULL || metallib_len == 0 || lang_ver == 0u) {
         set_err("qs_library_register_precompiled: invalid argument");
         return -1;
     }
@@ -825,7 +822,8 @@ static int g_lib_cache_count = 0;
 static id<MTLLibrary> compile_library_from_source(
     id<MTLDevice> d,
     MTLLanguageVersion lang_ver,
-    uint32_t jit_math_mode,
+    uint32_t mtl_math_mode,
+    uint32_t mtl_fp_functions,
     uint32_t macro_mask,
     const char* source,
     size_t source_len,
@@ -838,18 +836,12 @@ static id<MTLLibrary> compile_library_from_source(
     MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
     opts.languageVersion = lang_ver;
     if (@available(macOS 15, *)) {
-        if (jit_math_mode == QS_JIT_MATH_SAFE) {
-            opts.mathMode = MTLMathModeSafe;
-        } else if (jit_math_mode == QS_JIT_MATH_RELAXED) {
-            opts.mathMode = MTLMathModeRelaxed;
-        } else {
-            opts.mathMode = MTLMathModeFast;
-        }
+        /* Raw Apple SDK values come from single owner `src/backend/math_mode.zig` (pinned by _Static_assert). */
+        opts.mathMode = (MTLMathMode)mtl_math_mode;
+        opts.mathFloatingPointFunctions = (MTLMathFloatingPointFunctions)mtl_fp_functions;
     } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        opts.fastMathEnabled = (jit_math_mode == QS_JIT_MATH_FAST) ? YES : NO;
-#pragma clang diagnostic pop
+        set_err("qs_pipeline_compile: macOS 15+ is required for MTLCompileOptions.mathMode");
+        return nil;
     }
     if (macro_mask != 0u) {
         NSMutableDictionary<NSString*, NSObject*>* macros = [NSMutableDictionary dictionaryWithCapacity:3];
@@ -867,20 +859,13 @@ static void lib_cache_put(
     int32_t math_mode,
     const uint8_t src_sha[CC_SHA256_DIGEST_LENGTH],
     id<MTLLibrary> lib,
-    uint8_t is_precompiled,
-    int replace_existing) {
+    uint8_t is_precompiled) {
     pthread_mutex_lock(&g_lib_cache_mu);
     for (int i = 0; i < g_lib_cache_count; ++i) {
         if (g_lib_cache[i].dev == dev &&
             g_lib_cache[i].lang_ver == lang_ver &&
             g_lib_cache[i].math_mode == math_mode &&
             memcmp(g_lib_cache[i].sha, src_sha, CC_SHA256_DIGEST_LENGTH) == 0) {
-            if (replace_existing) {
-                id<MTLLibrary> old_lib = (id<MTLLibrary>)CFBridgingRelease(g_lib_cache[i].lib);
-                (void)old_lib;
-                g_lib_cache[i].lib = (void*)CFBridgingRetain(lib);
-                g_lib_cache[i].is_precompiled = is_precompiled;
-            }
             pthread_mutex_unlock(&g_lib_cache_mu);
             return;
         }
@@ -942,7 +927,8 @@ QS_HIDDEN void* qs_pipeline_compile(
     const char* fn_name,
     uint32_t lang_ver_u32,
     int math_mode,
-    uint32_t jit_math_mode,
+    uint32_t mtl_math_mode,
+    uint32_t mtl_fp_functions,
     uint32_t macro_mask,
     const QsBackendFnConstant* constants,
     uint32_t n_constants,
@@ -979,7 +965,7 @@ QS_HIDDEN void* qs_pipeline_compile(
 
         NSError* err = nil;
         if (lib == nil) {
-            // Fast path: load AOT precompiled .metallib registered for (src_sha, math_mode)
+            // Fast path: load AOT precompiled .metallib registered for exact (src_sha, lang_ver, math_mode)
             // BEFORE invoking runtime MSL Clang compilation (zero JIT on static shaders).
             const void* pre_bytes = NULL;
             size_t pre_len = 0;
@@ -1008,7 +994,8 @@ QS_HIDDEN void* qs_pipeline_compile(
 
             if (lib == nil) {
                 set_err(NULL);
-                lib = compile_library_from_source(d, lang_ver, jit_math_mode, macro_mask, source, source_len, &err);
+                lib = compile_library_from_source(
+                    d, lang_ver, mtl_math_mode, mtl_fp_functions, macro_mask, source, source_len, &err);
                 if (lib == nil) {
                     if (g_qs_err[0] == '\0' || err != nil) {
                         set_err_ns("MSL compile failed", err);
@@ -1016,7 +1003,7 @@ QS_HIDDEN void* qs_pipeline_compile(
                     return NULL;
                 }
             }
-            lib_cache_put(dev, (uint32_t)lang_ver, (int32_t)math_mode, src_sha, lib, (uint8_t)loaded_from_precompiled, 0);
+            lib_cache_put(dev, (uint32_t)lang_ver, (int32_t)math_mode, src_sha, lib, (uint8_t)loaded_from_precompiled);
         }
 
         NSString* ns_fn = [NSString stringWithUTF8String:fn_name];
@@ -1028,34 +1015,11 @@ QS_HIDDEN void* qs_pipeline_compile(
         int fn_missing = 0;
         const char* lib_kind = loaded_from_precompiled ? "precompiled" : "runtime-compiled";
         id<MTLFunction> fn = qs_specialize(lib, ns_fn, lib_kind, constants, n_constants, &fn_missing, &err);
-        if (fn == nil && fn_missing && loaded_from_precompiled) {
-            // Graceful degradation if a precompiled .metallib lacks a function gated on a newer
-            // Metal version: compile from source, verify the function exists via `qs_specialize`,
-            // and replace the precompiled cache entry ONLY when the function exists in `src_lib`
-            // (P07: a function in neither library must not evict the precompiled cache entry).
-            err = nil;
-            set_err(NULL);
-            id<MTLLibrary> src_lib = compile_library_from_source(d, lang_ver, jit_math_mode, macro_mask, source, source_len, &err);
-            if (src_lib != nil) {
-                int src_missing = 0;
-                fn = qs_specialize(src_lib, ns_fn, "runtime-compiled", constants, n_constants, &src_missing, &err);
-                if (!src_missing) {
-                    lib = src_lib;
-                    loaded_from_precompiled = 0;
-                    lib_cache_put(dev, (uint32_t)lang_ver, (int32_t)math_mode, src_sha, lib, 0, 1);
-                }
-            } else {
-                if (g_qs_err[0] == '\0' || err != nil) {
-                    set_err_ns("MSL compile failed", err);
-                }
-                return NULL;
-            }
-        }
         if (fn == nil) {
             if (err != nil) {
                 set_err_ns("newFunctionWithName:constantValues: failed", err);
             } else if (g_qs_err[0] == '\0') {
-                snprintf(g_qs_err, sizeof(g_qs_err), "MSL function '%s' not found in compiled library", fn_name);
+                snprintf(g_qs_err, sizeof(g_qs_err), "MSL function '%s' not found in %s library", fn_name, lib_kind);
             }
             return NULL;
         }
@@ -1733,7 +1697,7 @@ QS_HIDDEN int qs_cmdbuf_commit(void* cb) {
     }
 }
 
-QS_HIDDEN int qs_cmdbuf_wait(void* cb, double* out_gpu_start_s, double* out_gpu_end_s) {
+QS_HIDDEN int qs_cmdbuf_wait(void* cb, uint64_t spin_ns, double* out_gpu_start_s, double* out_gpu_end_s) {
     if (out_gpu_start_s != NULL) *out_gpu_start_s = 0.0;
     if (out_gpu_end_s != NULL) *out_gpu_end_s = 0.0;
     if (cb == NULL) {
@@ -1746,24 +1710,19 @@ QS_HIDDEN int qs_cmdbuf_wait(void* cb, double* out_gpu_start_s, double* out_gpu_
     int rc = 0;
     @autoreleasepool {
         id<MTLCommandBuffer> b = (id<MTLCommandBuffer>)CFBridgingRelease(raw_cb);
-        // Keep the calling P-core awake during synchronous GPU waits so macOS does not
-        // downclock the memory fabric mid-prefill (~320 ms penalty on 18K prompts)
-        // and avoid ~80-150 us kernel thread-wakeup latency per decode round. Capped at 2 s
-        // before falling through to blocking waitUntilCompleted.
-        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        MTLCommandBufferStatus st = b.status;
-        while (st >= MTLCommandBufferStatusEnqueued && st < MTLCommandBufferStatusCompleted) {
-            for (int i = 0; i < 64; ++i) {
+        // Polling saves the 80-150 us it takes to wake a blocked thread. The caller bounds it: a longer spin
+        // burns a core, and under some loads macOS then holds the GPU at its low clock (#1244).
+        if (spin_ns > 0) {
+            const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            while (b.status < MTLCommandBufferStatusCompleted && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0 < spin_ns) {
+                for (int i = 0; i < 64; ++i) {
 #if defined(__aarch64__) || defined(__arm64__)
-                __asm__ __volatile__("yield");
+                    __asm__ __volatile__("yield");
 #else
-                __asm__ __volatile__("pause");
+                    __asm__ __volatile__("pause");
 #endif
+                }
             }
-            if ((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) >= 2000000000ULL) {
-                break;
-            }
-            st = b.status;
         }
         [b waitUntilCompleted];
         if (out_gpu_start_s != NULL) *out_gpu_start_s = b.GPUStartTime;
@@ -1776,12 +1735,12 @@ QS_HIDDEN int qs_cmdbuf_wait(void* cb, double* out_gpu_start_s, double* out_gpu_
     return rc;
 }
 
-QS_HIDDEN int qs_cmdbuf_commit_and_wait(void* cb, double* out_gpu_start_s, double* out_gpu_end_s) {
+QS_HIDDEN int qs_cmdbuf_commit_and_wait(void* cb, uint64_t spin_ns, double* out_gpu_start_s, double* out_gpu_end_s) {
     if (qs_cmdbuf_commit(cb) != 0) {
         qs_cmdbuf_release(cb);
         return -1;
     }
-    return qs_cmdbuf_wait(cb, out_gpu_start_s, out_gpu_end_s);
+    return qs_cmdbuf_wait(cb, spin_ns, out_gpu_start_s, out_gpu_end_s);
 }
 
 QS_HIDDEN void qs_cmdbuf_release(void* cb) {

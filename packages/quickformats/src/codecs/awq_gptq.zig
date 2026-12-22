@@ -21,7 +21,7 @@ pub fn quantizeAwqInt4G128(src: *const [128]f32) AwqInt4G128Block {
     const adj_lo = @min(mm.lo, 0.0);
     const adj_hi = @max(mm.hi, 0.0);
     const span = adj_hi - adj_lo;
-    const s_bits = common.f16ToBits(if (span > 0.0) span / 15.0 else 0.0);
+    const s_bits = common.f16ScaleToBits(if (span > 0.0) span / 15.0 else 0.0);
     const eff_s = common.bitsToF16(s_bits);
     const zp: u8 = @intFromFloat(common.safeDivRoundClamp(-adj_lo, eff_s, 0.0, 15.0));
     const zp_f: f32 = @floatFromInt(zp);

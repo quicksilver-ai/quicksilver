@@ -277,9 +277,113 @@ fn decodeFloatTensorToF32(allocator: Allocator, dtype: qs.DType, raw: []const u8
     return out;
 }
 
+const FloatConvertResult = struct {
+    bytes: []u8,
+    snr_db: ?f64,
+};
+
+fn targetFloatDType(fmt: qf.QuantFormat) ?qs.DType {
+    return switch (fmt) {
+        .fp32 => .float32,
+        .fp16 => .float16,
+        .bf16 => .bfloat16,
+        else => null,
+    };
+}
+
+fn toQuickformatsFloatDType(dt: qs.DType) qf.FloatDType {
+    return switch (dt) {
+        .float32 => .float32,
+        .float16 => .float16,
+        .bfloat16 => .bfloat16,
+        else => unreachable,
+    };
+}
+
+/// Shared IEEE float-to-float tensor converter used by both GGUF and Safetensors paths.
+/// Delegates `.float16` to the single IEEE `qf.f32ToF16Bits` owner, `.bfloat16` to `qf.f32ToBf16`,
+/// and `.float32` to exact little-endian IEEE binary32 bits (preserving NaN, +-inf, overflow, -0.0,
+/// and subnormals).
+fn convertFloatBytes(
+    allocator: Allocator,
+    src_dt: qs.DType,
+    dst_dt: qs.DType,
+    raw: []const u8,
+    elems: usize,
+) !FloatConvertResult {
+    const src_elem_bytes: usize = if (src_dt == .float32) 4 else 2;
+    const dst_elem_bytes: usize = if (dst_dt == .float32) 4 else 2;
+    const need_src_bytes = std.math.mul(usize, elems, src_elem_bytes) catch return error.InvalidShape;
+    if (raw.len < need_src_bytes) return error.InvalidShape;
+    const out_len = std.math.mul(usize, elems, dst_elem_bytes) catch return error.InvalidShape;
+    const out_buf = try allocator.alloc(u8, out_len);
+    errdefer allocator.free(out_buf);
+
+    if (src_dt == dst_dt) {
+        @memcpy(out_buf, raw[0..out_len]);
+        return .{ .bytes = out_buf, .snr_db = null };
+    }
+
+    const src_fdt = toQuickformatsFloatDType(src_dt);
+    const chunk_cap: usize = 4096;
+    var f32_chunk: [chunk_cap]f32 = undefined;
+    var offset: usize = 0;
+    var tensor_sig: f64 = 0.0;
+    var tensor_mse: f64 = 0.0;
+    var all_finite = true;
+    while (offset < elems) {
+        const n = @min(chunk_cap, elems - offset);
+        try qf.decodeFloatBytesToF32(
+            src_fdt,
+            raw[offset * src_elem_bytes .. (offset + n) * src_elem_bytes],
+            f32_chunk[0..n],
+        );
+        const dst_chunk = out_buf[offset * dst_elem_bytes .. (offset + n) * dst_elem_bytes];
+        for (0..n) |i| {
+            const src_v = f32_chunk[i];
+            const deq_v: f32 = switch (dst_dt) {
+                .float32 => blk: {
+                    std.mem.writeInt(u32, dst_chunk[i * 4 ..][0..4], @bitCast(src_v), .little);
+                    break :blk src_v;
+                },
+                .float16 => blk: {
+                    const bits = qf.f32ToF16Bits(src_v);
+                    std.mem.writeInt(u16, dst_chunk[i * 2 ..][0..2], bits, .little);
+                    break :blk qf.bitsToF16(bits);
+                },
+                .bfloat16 => blk: {
+                    const bits = qf.f32ToBf16(src_v);
+                    std.mem.writeInt(u16, dst_chunk[i * 2 ..][0..2], bits, .little);
+                    break :blk qf.bf16ToF32(bits);
+                },
+                else => unreachable,
+            };
+            if (all_finite) {
+                if (std.math.isFinite(src_v) and std.math.isFinite(deq_v)) {
+                    const r: f64 = src_v;
+                    const d: f64 = r - @as(f64, deq_v);
+                    tensor_sig += r * r;
+                    tensor_mse += d * d;
+                } else {
+                    all_finite = false;
+                }
+            }
+        }
+        offset += n;
+    }
+
+    var snr_opt: ?f64 = null;
+    if (all_finite and elems > 0 and tensor_mse > 1e-30) {
+        const snr = 10.0 * @log10(tensor_sig / tensor_mse);
+        if (std.math.isFinite(snr) and snr < 900.0) snr_opt = snr;
+    }
+    return .{ .bytes = out_buf, .snr_db = snr_opt };
+}
+
 /// Convert a mapped `SafetensorsFile` into a quantized GGUF v3 binary buffer using `target_fmt`
-/// (must be a GGUF-native format: `fp16`, `bf16`, `gguf_q8_0`, `gguf_q6_k`, `gguf_q5_k`, `gguf_q4_k`,
-/// `gguf_q4_0`, `gguf_q3_k`, `gguf_q2_k`). Non-2D or unaligned float tensors are preserved as F32/F16/BF16.
+/// (must be a GGUF-native format: `fp32`, `fp16`, `bf16`, `gguf_q8_0`, `gguf_q6_k`, `gguf_q5_k`,
+/// `gguf_q4_k`, `gguf_q4_0`, `gguf_q3_k`, `gguf_q2_k`). Non-2D or unaligned float tensors keep
+/// their source dtype (F32/F16/BF16) verbatim.
 /// Fails closed with `InvalidShape` for 0-D or >4-D tensors and `UnsupportedDType` for non-float tensors.
 pub fn convertSafetensorsToGgufBytes(
     allocator: Allocator,
@@ -336,39 +440,69 @@ pub fn convertSafetensorsToGgufBytes(
         const is_float = (dt == .bfloat16 or dt == .float16 or dt == .float32);
         const can_quant = is_float and m.ndim == 2 and m.shape[0] > 0 and cols > 0 and (cols % target_fmt.blockSize()) == 0;
         if (can_quant) {
-            const f32_vals = try decodeFloatTensorToF32(allocator, dt, raw, elems);
-            defer allocator.free(f32_vals);
-            const rows: usize = @intCast(m.shape[0]);
-            const row_bytes = try qf.serializedBytes(target_fmt, cols);
-            const packed_len = std.math.mul(usize, rows, row_bytes) catch return error.InvalidShape;
-            const packed_buf = try allocator.alloc(u8, packed_len);
-            errdefer allocator.free(packed_buf);
-
-            const deq_row = try allocator.alloc(f32, cols);
-            defer allocator.free(deq_row);
-            for (0..rows) |r| {
-                const sr = f32_vals[r * cols .. (r + 1) * cols];
-                const dr = packed_buf[r * row_bytes .. (r + 1) * row_bytes];
-                _ = try qf.quantizeRow(target_fmt, sr, dr);
-                if (r == 0) {
-                    try qf.dequantizeRow(target_fmt, dr, deq_row);
-                    const em = eval_metrics.computeErrorMetrics(sr, deq_row);
-                    if (std.math.isFinite(em.snr_db) and em.snr_db < 900.0) {
-                        snr_sum += em.snr_db;
+            if (targetFloatDType(target_fmt)) |out_dt| {
+                if (dt == out_dt) {
+                    try gw.addTensor(.{
+                        .name = tname,
+                        .dims = gdims[0..m.ndim],
+                        .ggml_type = target_ggml,
+                        .data = raw,
+                    });
+                    rep.tensors_copied += 1;
+                    rep.dst_bytes +|= raw.len;
+                } else {
+                    const conv = try convertFloatBytes(allocator, dt, out_dt, raw, elems);
+                    errdefer allocator.free(conv.bytes);
+                    if (conv.snr_db) |snr| {
+                        snr_sum += snr;
                         snr_cnt += 1;
                     }
+                    try owned_bufs.ensureUnusedCapacity(allocator, 1);
+                    try gw.addTensor(.{
+                        .name = tname,
+                        .dims = gdims[0..m.ndim],
+                        .ggml_type = target_ggml,
+                        .data = conv.bytes,
+                    });
+                    owned_bufs.appendAssumeCapacity(conv.bytes);
+                    rep.tensors_converted += 1;
+                    rep.dst_bytes +|= conv.bytes.len;
                 }
+            } else {
+                const f32_vals = try decodeFloatTensorToF32(allocator, dt, raw, elems);
+                defer allocator.free(f32_vals);
+                const rows: usize = @intCast(m.shape[0]);
+                const row_bytes = try qf.serializedBytes(target_fmt, cols);
+                const packed_len = std.math.mul(usize, rows, row_bytes) catch return error.InvalidShape;
+                const packed_buf = try allocator.alloc(u8, packed_len);
+                errdefer allocator.free(packed_buf);
+
+                const deq_row = try allocator.alloc(f32, cols);
+                defer allocator.free(deq_row);
+                for (0..rows) |r| {
+                    const sr = f32_vals[r * cols .. (r + 1) * cols];
+                    const dr = packed_buf[r * row_bytes .. (r + 1) * row_bytes];
+                    _ = try qf.quantizeRow(target_fmt, sr, dr);
+                    if (r == 0) {
+                        try qf.dequantizeRow(target_fmt, dr, deq_row);
+                        const em = eval_metrics.computeErrorMetrics(sr, deq_row);
+                        if (std.math.isFinite(em.snr_db) and em.snr_db < 900.0) {
+                            snr_sum += em.snr_db;
+                            snr_cnt += 1;
+                        }
+                    }
+                }
+                try owned_bufs.ensureUnusedCapacity(allocator, 1);
+                try gw.addTensor(.{
+                    .name = tname,
+                    .dims = gdims[0..m.ndim],
+                    .ggml_type = target_ggml,
+                    .data = packed_buf,
+                });
+                owned_bufs.appendAssumeCapacity(packed_buf);
+                rep.tensors_converted += 1;
+                rep.dst_bytes +|= packed_buf.len;
             }
-            try owned_bufs.ensureUnusedCapacity(allocator, 1);
-            try gw.addTensor(.{
-                .name = tname,
-                .dims = gdims[0..m.ndim],
-                .ggml_type = target_ggml,
-                .data = packed_buf,
-            });
-            owned_bufs.appendAssumeCapacity(packed_buf);
-            rep.tensors_converted += 1;
-            rep.dst_bytes +|= packed_buf.len;
         } else if (is_float) {
             const keep_ggml: gguf.GgmlType = switch (dt) {
                 .float32 => .f32,
@@ -440,11 +574,7 @@ pub fn convertSafetensorsBytes(
         else
             .bf16;
 
-        const target_float_dt: ?qs.DType = if (is_float) switch (chosen_fmt) {
-            .fp16 => .float16,
-            .bf16 => .bfloat16,
-            else => null,
-        } else null;
+        const target_float_dt: ?qs.DType = if (is_float) targetFloatDType(chosen_fmt) else null;
 
         const do_quant = is_float and m.ndim == 2 and shape_u[0] > 0 and shape_u[1] > 0 and
             target_float_dt == null and
@@ -482,72 +612,17 @@ pub fn convertSafetensorsBytes(
             rep.dst_bytes +|= packed_buf.len;
         } else if (target_float_dt != null and target_float_dt.? != dt) {
             const out_dt = target_float_dt.?;
-            const src_float_dt: qf.FloatDType = switch (dt) {
-                .bfloat16 => .bfloat16,
-                .float16 => .float16,
-                .float32 => .float32,
-                else => unreachable,
-            };
-            const src_elem_bytes: usize = if (dt == .float32) 4 else 2;
-            const need_src_bytes = std.math.mul(usize, elems, src_elem_bytes) catch return error.InvalidShape;
-            if (raw.len < need_src_bytes) return error.InvalidShape;
-            const out_len = std.math.mul(usize, elems, 2) catch return error.InvalidShape;
-            const out_buf = try allocator.alloc(u8, out_len);
-            errdefer allocator.free(out_buf);
-
-            const chunk_cap: usize = 4096;
-            var f32_chunk: [chunk_cap]f32 = undefined;
-            var offset: usize = 0;
-            var tensor_sig: f64 = 0.0;
-            var tensor_mse: f64 = 0.0;
-            var all_finite = true;
-            while (offset < elems) {
-                const n = @min(chunk_cap, elems - offset);
-                try qf.decodeFloatBytesToF32(
-                    src_float_dt,
-                    raw[offset * src_elem_bytes .. (offset + n) * src_elem_bytes],
-                    f32_chunk[0..n],
-                );
-                const dst_chunk = out_buf[offset * 2 .. (offset + n) * 2];
-                for (0..n) |i| {
-                    const src_v = f32_chunk[i];
-                    const bits: u16 = switch (out_dt) {
-                        // Plain IEEE-754 half cast: preserves NaN and overflows to +-inf.
-                        .float16 => @bitCast(@as(f16, @floatCast(src_v))),
-                        .bfloat16 => qf.f32ToBf16(src_v),
-                        else => unreachable,
-                    };
-                    std.mem.writeInt(u16, dst_chunk[i * 2 ..][0..2], bits, .little);
-                    if (all_finite) {
-                        const deq_v: f32 = switch (out_dt) {
-                            .float16 => @floatCast(@as(f16, @bitCast(bits))),
-                            .bfloat16 => qf.bf16ToF32(bits),
-                            else => unreachable,
-                        };
-                        if (std.math.isFinite(src_v) and std.math.isFinite(deq_v)) {
-                            const r: f64 = src_v;
-                            const d: f64 = r - @as(f64, deq_v);
-                            tensor_sig += r * r;
-                            tensor_mse += d * d;
-                        } else {
-                            all_finite = false;
-                        }
-                    }
-                }
-                offset += n;
-            }
-            if (all_finite and elems > 0 and tensor_mse > 1e-30) {
-                const snr = 10.0 * @log10(tensor_sig / tensor_mse);
-                if (std.math.isFinite(snr) and snr < 900.0) {
-                    snr_sum += snr;
-                    snr_cnt += 1;
-                }
+            const conv = try convertFloatBytes(allocator, dt, out_dt, raw, elems);
+            errdefer allocator.free(conv.bytes);
+            if (conv.snr_db) |snr| {
+                snr_sum += snr;
+                snr_cnt += 1;
             }
             try owned_bufs.ensureUnusedCapacity(allocator, 1);
-            try sw.addTensor(m.name, qs.types.dtypeToTag(out_dt).name(), shape_u[0..m.ndim], out_buf);
-            owned_bufs.appendAssumeCapacity(out_buf);
+            try sw.addTensor(m.name, qs.types.dtypeToTag(out_dt).name(), shape_u[0..m.ndim], conv.bytes);
+            owned_bufs.appendAssumeCapacity(conv.bytes);
             rep.tensors_converted += 1;
-            rep.dst_bytes +|= out_buf.len;
+            rep.dst_bytes +|= conv.bytes.len;
         } else {
             const dt_s = qs.types.dtypeToTag(dt).name();
             try sw.addTensor(m.name, dt_s, shape_u[0..m.ndim], raw);

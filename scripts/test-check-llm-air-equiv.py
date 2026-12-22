@@ -109,6 +109,7 @@ class CheckLlmAirEquivTests(unittest.TestCase):
             "packages/groups/llm/kernels/qs_llm_core.qk.hpp",
             "packages/groups/llm/kernels/qs_llm_transcendental.qk.hpp",
             "src/ext/llm.zig",
+            "src/metal_units.zig",
             "src/c/qs_metal.m",
         ):
             shutil.copy2(REPO_ROOT / rel, repo / rel)

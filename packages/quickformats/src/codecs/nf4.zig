@@ -51,7 +51,7 @@ pub const Nf4Block = struct {
 
 pub fn quantizeNf4G64(src: *const [64]f32) Nf4Block {
     const amax = common.finiteAmax(src);
-    const am_bits = common.f16ToBits(amax);
+    const am_bits = common.f16ScaleToBits(amax);
     const eff_am = common.bitsToF16(am_bits);
     const inv = common.safeInvScale(eff_am);
     var out: Nf4Block = .{ .packed_bytes = @splat(0), .absmax_f16 = am_bits };

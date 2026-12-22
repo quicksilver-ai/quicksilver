@@ -132,7 +132,7 @@ validate_manifest_math_modes_list() {
     IFS=','
     for tok in $list; do
         case "$tok" in
-            fast|relaxed|precise|mlx_safe) ;;
+            fast|precise|mlx_safe) ;;
             *)
                 IFS="$old_ifs"
                 return 1
@@ -465,8 +465,6 @@ rc = nvrtc.nvrtcCreateProgram(ctypes.byref(prog), src.encode(), b"qs_kernel.cu",
 assert rc == 0, f"nvrtcCreateProgram failed: {rc}"
 if mode == "fast":
     raw_opts = [b"--gpu-architecture=compute_86", b"--use_fast_math", b"-DQS_FAST_MATH=1"]
-elif mode == "relaxed":
-    raw_opts = [b"--gpu-architecture=compute_86"]
 elif mode == "precise":
     raw_opts = [
         b"--gpu-architecture=compute_86",
@@ -578,23 +576,24 @@ if validate_manifest_math_modes_list "mlx_safe" "cuda" 2>/dev/null; then
     echo "[kg-aot] ERROR: negative fixture (non-Metal mlx_safe in manifest) unexpectedly passed!" >&2
     exit 1
 fi
-echo "[kg-aot] negative fixture PASS: malformed manifest.tsv math_modes (empty / invalid / duplicate / non-Metal mlx_safe) rejected"
+if validate_manifest_math_modes_list "relaxed" "metal" 2>/dev/null; then
+    echo "[kg-aot] ERROR: negative fixture (deleted relaxed math_mode in manifest) unexpectedly passed!" >&2
+    exit 1
+fi
+echo "[kg-aot] negative fixture PASS: malformed manifest.tsv math_modes (empty / invalid / duplicate / relaxed / non-Metal mlx_safe) rejected"
 
-# Single flag mapping matching `src/types.zig`/`src/metal_units.zig` and `zero_overhead_check.zig`.
+# Flag mapping matching `src/backend/math_mode.zig` (single owner).
 metal_mm_flags_for_mode() {
     local mode="$1"
     case "$mode" in
         fast)
-            METAL_MM_FLAGS=(-fmetal-math-mode=fast -DQS_FAST_MATH=1)
-            ;;
-        relaxed)
-            METAL_MM_FLAGS=(-fmetal-math-mode=relaxed)
+            METAL_MM_FLAGS=(-fmetal-math-mode=fast -fmetal-math-fp32-functions=fast -DQS_FAST_MATH=1)
             ;;
         precise)
-            METAL_MM_FLAGS=(-fmetal-math-mode=safe -DQS_REQUIRE_PRECISE=1)
+            METAL_MM_FLAGS=(-fmetal-math-mode=safe -fmetal-math-fp32-functions=precise -DQS_REQUIRE_PRECISE=1)
             ;;
         mlx_safe)
-            METAL_MM_FLAGS=(-fmetal-math-mode=safe -DQS_REQUIRE_PRECISE=1 -DQS_FP_CONTRACT_ON=1)
+            METAL_MM_FLAGS=(-fmetal-math-mode=safe -fmetal-math-fp32-functions=fast -DQS_REQUIRE_PRECISE=1 -DQS_FP_CONTRACT_ON=1)
             ;;
         *)
             echo "[kg-aot] ERROR: unsupported Metal math_mode '${mode}'" >&2
@@ -661,9 +660,6 @@ portable_clang_mm_flags_for_mode() {
         fast)
             PORTABLE_MM_FLAGS=(-DQS_FAST_MATH=1)
             ;;
-        relaxed)
-            PORTABLE_MM_FLAGS=()
-            ;;
         precise)
             PORTABLE_MM_FLAGS=(-fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1)
             ;;
@@ -690,15 +686,6 @@ verify_metal_math_mode_probe() {
 #endif
 #if defined(QS_REQUIRE_PRECISE) || defined(QS_FP_CONTRACT_ON)
 #error "fast AOT compile must not define QS_REQUIRE_PRECISE or QS_FP_CONTRACT_ON"
-#endif
-QS_KERNEL qs_mm_probe(QS_BUF_OUT(float, o, 0) QS_METAL_ATTRS) { o[0] = 1.0f; }
-EOF
-            ;;
-        relaxed)
-            cat > "$probe_file" <<'EOF'
-#include "qs_kernel.h"
-#if defined(QS_FAST_MATH) || defined(QS_REQUIRE_PRECISE) || defined(QS_FP_CONTRACT_ON)
-#error "relaxed AOT compile must not define QS_FAST_MATH, QS_REQUIRE_PRECISE, or QS_FP_CONTRACT_ON"
 #endif
 QS_KERNEL qs_mm_probe(QS_BUF_OUT(float, o, 0) QS_METAL_ATTRS) { o[0] = 1.0f; }
 EOF

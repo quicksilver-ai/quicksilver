@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import errno
+import importlib.util
 import os
 import pathlib
 import re
@@ -13,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 RUNNER = REPO_ROOT / "scripts" / "ci" / "run-gpu-tests.py"
@@ -72,6 +75,10 @@ while True:
         if action == "crash":
             os._exit(134)
         if action == "hang":
+            time.sleep(60)
+        if action == "close_stdout_and_hang":
+            sys.stdout.flush()
+            os.close(1)
             time.sleep(60)
         status, log_errs, leaks = action
         flags = (status & 0x3) | ((log_errs & ((1 << 30) - 1)) << 3) | ((leaks & ((1 << 31) - 1)) << 33)
@@ -504,10 +511,19 @@ class RunGpuTestsUnit(unittest.TestCase):
         )
         tokens = shlex.split(verify_runner_lines[0])
         self.assertIn("--allowlist", tokens)
+        self.assertIn("--host-dependent-tsv", tokens)
         req_tests: list[str] = []
         for idx, tok in enumerate(tokens):
             if tok == "--require-test" and idx + 1 < len(tokens):
                 req_tests.append(tokens[idx + 1])
+
+        lane_a_runner_lines = [
+            line.strip()
+            for line in joined.splitlines()
+            if "scripts/ci/run-gpu-tests.py" in line and "--require-test" not in line
+        ]
+        self.assertEqual(len(lane_a_runner_lines), 1, f"expected one Lane A run-gpu-tests.py line, found {lane_a_runner_lines}")
+        self.assertIn("--host-dependent-tsv", shlex.split(lane_a_runner_lines[0]))
 
         expected_required = {
             "gpu_tests.runtime.test.gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayGraph + SharedEvent",
@@ -530,6 +546,165 @@ class RunGpuTestsUnit(unittest.TestCase):
             src_path = REPO_ROOT / "src" / ("/".join(parts) + ".zig")
             self.assertTrue(src_path.is_file(), f"required test names no file: {entry}")
             self.assertIn(f'test "{test_name}"', src_path.read_text(encoding="utf-8"), f"stale required test: {entry}")
+
+    def _load_runner_module(self):
+        spec = importlib.util.spec_from_file_location("run_gpu_tests_under_test", RUNNER)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_killpg_eperm_on_crash_still_reports_crashing_test(self) -> None:
+        # Regression test for #1245: if the binary crashes and _kill_proc_group sees poll()==None
+        # while macOS killpg raises PermissionError (EPERM on an unreaped/dying process group),
+        # run_suite must still reap the process and return the summary naming the crashed test.
+        mod = self._load_runner_module()
+        mock_bin = write_mock_binary(
+            self.td,
+            "mock-crash-eperm",
+            ["t_ok", "t_boom", "t_never"],
+            [(0, 0, 0), "crash", (0, 0, 0)],
+        )
+        log_out = self.td / "crash.log"
+        orig_poll = subprocess.Popen.poll
+        killpg_calls: list[tuple[int, int]] = []
+
+        def fake_poll(proc_self):
+            if not killpg_calls:
+                return None
+            return orig_poll(proc_self)
+
+        def fake_killpg(pgid: int, sig: int) -> None:
+            killpg_calls.append((pgid, sig))
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+
+        with mock.patch.object(subprocess.Popen, "poll", autospec=True, side_effect=fake_poll), \
+             mock.patch.object(mod.os, "killpg", side_effect=fake_killpg):
+            rc, summary = mod.run_suite(
+                binary=mock_bin,
+                allowlist=set(),
+                expected_zig_version="0.17.1",
+                timeout_secs=10.0,
+                probe_mode=False,
+                log_out=log_out,
+            )
+
+        self.assertEqual(rc, 1)
+        self.assertGreaterEqual(len(killpg_calls), 1, "expected _kill_proc_group to invoke os.killpg")
+        self.assertIn("FAIL: t_boom [crashed/exited early", summary)
+        self.assertTrue(log_out.is_file())
+
+    def test_killpg_eperm_on_live_child_falls_back_to_terminate_and_reports(self) -> None:
+        # When stdout hits EOF while the child is still alive and killpg raises PermissionError,
+        # _kill_proc_group must fall back to proc.terminate()/kill(), reap it, and still report.
+        mod = self._load_runner_module()
+        mock_bin = write_mock_binary(
+            self.td,
+            "mock-eof-live",
+            ["t_ok", "t_eof_live"],
+            [(0, 0, 0), "close_stdout_and_hang"],
+        )
+        spawned: list[subprocess.Popen] = []
+        orig_popen = subprocess.Popen
+
+        def capture_popen(*args, **kwargs):
+            p = orig_popen(*args, **kwargs)
+            spawned.append(p)
+            return p
+
+        def fake_killpg(pgid: int, sig: int) -> None:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+
+        with mock.patch.object(mod.subprocess, "Popen", side_effect=capture_popen), \
+             mock.patch.object(mod.os, "killpg", side_effect=fake_killpg):
+            rc, summary = mod.run_suite(
+                binary=mock_bin,
+                allowlist=set(),
+                expected_zig_version="0.17.1",
+                timeout_secs=10.0,
+                probe_mode=False,
+                log_out=None,
+            )
+
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL: t_eof_live [crashed/exited early", summary)
+        self.assertEqual(len(spawned), 1)
+        self.assertIsNotNone(spawned[0].poll(), "live child must be terminated and reaped")
+
+    def test_host_dependent_tsv_allows_gpu_test_skips_and_rejects_overlap_and_bad_format(self) -> None:
+        mock = write_mock_binary(
+            self.td,
+            "mock-hd",
+            ["gpu_tests.sdpa.test.a", "gpu_tests.sdpa.test.hd_skip", "gpu_tests.sdpa.test.allow_skip"],
+            [(0, 0, 0), (2, 0, 0), (2, 0, 0)],
+        )
+        allow = self.td / "allow.txt"
+        allow.write_text("gpu_tests.sdpa.test.allow_skip\n", encoding="utf-8")
+        tsv = self.td / "hd.tsv"
+        tsv.write_text(
+            "# comment\n"
+            "kind\tid\tdevice\tremover\n"
+            "parity\tmlx_log2\tApple Paravirtual device\t#919\n"
+            "gpu_test\tgpu_tests.sdpa.test.hd_skip\tM5\t#667\n",
+            encoding="utf-8",
+        )
+        res = self._run("--binary", str(mock), "--allowlist", str(allow), "--host-dependent-tsv", str(tsv))
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        parsed = parse_summary(res.stdout)
+        self.assertEqual(parsed["passed"], 1)
+        self.assertEqual(parsed["skipped_allowed_count"], 2)
+        self.assertEqual(parsed["skipped_disallowed_count"], 0)
+
+        # A parity row id must NOT be allowed as a GPU test skip.
+        mock_parity = write_mock_binary(self.td, "mock-hd-parity", ["mlx_log2"], [(2, 0, 0)])
+        res_p = self._run("--binary", str(mock_parity), "--allowlist", str(allow), "--host-dependent-tsv", str(tsv))
+        self.assertEqual(res_p.returncode, 1)
+        self.assertIn("SKIP (DISALLOWED): mlx_log2", res_p.stdout)
+
+        # Overlap between --allowlist and --host-dependent-tsv must fail closed (rc 2).
+        allow_dup = self.td / "allow-dup.txt"
+        allow_dup.write_text("gpu_tests.sdpa.test.hd_skip\n", encoding="utf-8")
+        res_ov = self._run("--binary", str(mock), "--allowlist", str(allow_dup), "--host-dependent-tsv", str(tsv))
+        self.assertEqual(res_ov.returncode, 2)
+        self.assertIn("duplicate skip entries", res_ov.stderr)
+
+        # Symlink / bad header / unknown kind / duplicate gpu_test row must fail closed (rc 2).
+        sym_tsv = self.td / "sym.tsv"
+        sym_tsv.symlink_to(tsv)
+        self.assertEqual(self._run("--binary", str(mock), "--allowlist", str(allow), "--host-dependent-tsv", str(sym_tsv)).returncode, 2)
+        bad_hdr = self.td / "bad-hdr.tsv"
+        bad_hdr.write_text("id\tdevice\tremover\n", encoding="utf-8")
+        self.assertEqual(self._run("--binary", str(mock), "--allowlist", str(allow), "--host-dependent-tsv", str(bad_hdr)).returncode, 2)
+        bad_kind = self.td / "bad-kind.tsv"
+        bad_kind.write_text("kind\tid\tdevice\tremover\nweird\tgpu_tests.sdpa.test.hd_skip\tM5\t#667\n", encoding="utf-8")
+        self.assertEqual(self._run("--binary", str(mock), "--allowlist", str(allow), "--host-dependent-tsv", str(bad_kind)).returncode, 2)
+
+    def test_checked_in_host_dependent_tsv_matches_gpu_tests_and_disjoint_from_allowlist(self) -> None:
+        allow_path = REPO_ROOT / "src" / "gpu_tests_skip_allowlist.txt"
+        allow_entries = {
+            line.strip()
+            for line in allow_path.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        }
+        tsv_path = REPO_ROOT / "scripts" / "abi" / "parity-host-dependent.tsv"
+        lines = [line for line in tsv_path.read_text(encoding="utf-8").splitlines() if line and not line.startswith("#")]
+        self.assertEqual(lines[0].split("\t"), ["kind", "id", "device", "remover"])
+        gpu_entries = []
+        for line in lines[1:]:
+            kind, rid, device, remover = line.split("\t")
+            if kind != "gpu_test":
+                continue
+            self.assertNotIn(rid, allow_entries, f"duplicate across allowlist and host-dependent TSV: {rid}")
+            self.assertIn(device, {"M1", "M2", "M3", "M4", "M5"}, f"unexpected chip family: {device}")
+            self.assertRegex(remover, r"^#[1-9][0-9]*$")
+            module, sep, test_name = rid.partition(".test.")
+            parts = module.split(".")
+            self.assertTrue(sep and parts[0] == "gpu_tests" and len(parts) <= 2, f"unexpected prefix: {rid}")
+            src_path = REPO_ROOT / "src" / ("/".join(parts) + ".zig")
+            self.assertTrue(src_path.is_file(), f"host-dependent entry names no file: {rid}")
+            self.assertIn(f'test "{test_name}"', src_path.read_text(encoding="utf-8"), f"stale host-dependent entry: {rid}")
+            gpu_entries.append(rid)
+        self.assertGreater(len(gpu_entries), 0)
 
 
 if __name__ == "__main__":

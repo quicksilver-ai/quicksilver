@@ -1,9 +1,12 @@
-//! `quicksilver.kv.Ledger` — Single Host Owner of KV-Cache Validity.
+//! `quickcache.Ledger` — Single Host Owner of KV & Recurrent Cache Validity.
 //!
 //! Pure host state machine (zero GPU dependencies) borrowed by `KvPool`, `Scheduler`,
 //! `RadixPrefixCache`, and C-ABI executors. Owns:
 //! - `SeqHandle` (`slot: u32`, `generation: u32`, packed `u64`; retires at `maxInt(u32)`, never wraps)
-//! - Per-sequence committed `len`, `pending_len`, open leases in bind order, page list, and token history `[0, len)`
+//! - Declared `StateKinds` (`.attention_only` or `.hybrid`; no default, never inferred)
+//! - Per-sequence committed `len`, `pending_len`, open leases in bind order, page list,
+//!   token history `[0, len)`, and monotonic recurrent checkpoints (`RecurrentCheckpoint`)
+//! - Unified restore position (`restorePoint`) shared across prefix attach and sequence rewind
 //! - Per-page reference count (`refs`, `radix_refs`), GPU `pins`, lifecycle (`free`/`held`/`draining`),
 //!   and committed full-page token records for verified prefix reuse
 //! - Copy-on-write decisions when appending into a shared (`refs > 1`) page
@@ -13,9 +16,12 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const types = @import("../types.zig");
+const restore_point = @import("restore_point.zig");
 
 const Allocator = std.mem.Allocator;
+pub const StateKinds = restore_point.StateKinds;
+pub const RecurrentCheckpoint = restore_point.RecurrentCheckpoint;
+pub const RestorePoint = restore_point.RestorePoint;
 
 pub const LeaseId = u64;
 pub const invalid_lease: LeaseId = 0;
@@ -107,6 +113,8 @@ pub const LedgerConfig = struct {
     num_pages: u32,
     page_size: u32,
     bytes_per_page: u64,
+    /// Declared model state kinds (`.attention_only` or `.hybrid`; required, no default, #1023).
+    state_kinds: StateKinds,
     /// Contiguous pool mode: each sequence holds at most one page (`page_size == capacity`).
     contiguous_mode: bool = false,
     /// Enforce single-owner thread access on every mutation (debug/safe check + `WrongThread` error).
@@ -182,6 +190,8 @@ pub const RewindResult = struct {
     new_len: u32,
     rewound_tokens: u32,
     freed_pages: u32,
+    /// Restored recurrent checkpoint handle valid at `new_len` (0 for `.attention_only` or position 0).
+    recurrent_handle: u64 = 0,
 };
 
 pub const EndResult = struct {
@@ -245,6 +255,10 @@ const SeqRecord = struct {
     tokens: std.ArrayListUnmanaged(i32) = .empty,
     /// Open leases touching this sequence, in strict bind order.
     open_leases: std.ArrayListUnmanaged(PendingLease) = .empty,
+    /// Monotonic recurrent (SSM/GDN) checkpoints recorded for hybrid sequences.
+    recurrent_checkpoints: std.ArrayListUnmanaged(RecurrentCheckpoint) = .empty,
+    /// Latest recurrent state handle valid for this sequence (0 when attention-only or none).
+    recurrent_handle: u64 = 0,
 
     fn deinit(self: *SeqRecord, allocator: Allocator) void {
         for (self.open_leases.items) |p| {
@@ -253,6 +267,7 @@ const SeqRecord = struct {
         self.open_leases.deinit(allocator);
         self.pages.deinit(allocator);
         self.tokens.deinit(allocator);
+        self.recurrent_checkpoints.deinit(allocator);
     }
 };
 
@@ -298,7 +313,10 @@ const AtomicSnapshot = struct {
     active_leases: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 };
 
-const ceilDiv = types.ceilDiv;
+fn ceilDiv(a: u32, b: u32) u32 {
+    if (a == 0) return 0;
+    return (a - 1) / b + 1;
+}
 
 pub const Ledger = struct {
     allocator: Allocator,
@@ -332,7 +350,9 @@ pub const Ledger = struct {
     atomic_stats: AtomicSnapshot = .{},
 
     pub fn init(allocator: Allocator, cfg: LedgerConfig) Error!Ledger {
-        if (cfg.max_slots == 0 or cfg.num_pages == 0 or cfg.page_size == 0 or cfg.bytes_per_page == 0) {
+        if (!cfg.state_kinds.isValid() or
+            cfg.max_slots == 0 or cfg.num_pages == 0 or cfg.page_size == 0 or cfg.bytes_per_page == 0)
+        {
             return Error.InvalidConfig;
         }
         if (cfg.num_pages > std.math.maxInt(i32) or cfg.page_size > std.math.maxInt(i32)) {
@@ -859,7 +879,49 @@ pub const Ledger = struct {
         self.publishAtomicStats();
     }
 
+    /// Record (or update) a recurrent (SSM/GDN) checkpoint at committed `token_pos` (`<= seq.len`)
+    /// for a `.hybrid` ledger. Refused with `InvalidConfig` on `.attention_only` ledgers.
+    pub fn recordRecurrentCheckpoint(
+        self: *Ledger,
+        handle: SeqHandle,
+        token_pos: u32,
+        state_handle: u64,
+    ) Error!void {
+        try self.checkOwnerThread();
+        if (self.closed or self.faulted) return Error.InvalidState;
+        if (!self.cfg.state_kinds.hasRecurrent()) return Error.InvalidConfig;
+        if (state_handle == 0) return Error.InvalidArgument;
+        const seq = try self.resolveLiveSeq(handle);
+        if (seq.open_leases.items.len != 0) return Error.ActiveLease;
+        if (token_pos > seq.len) return Error.InvalidArgument;
+
+        var i: usize = seq.recurrent_checkpoints.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (seq.recurrent_checkpoints.items[i].token_pos == token_pos) {
+                seq.recurrent_checkpoints.items[i].state_handle = state_handle;
+                seq.recurrent_handle = seq.recurrent_checkpoints.items[seq.recurrent_checkpoints.items.len - 1].state_handle;
+                return;
+            }
+            if (seq.recurrent_checkpoints.items[i].token_pos < token_pos) {
+                seq.recurrent_checkpoints.insert(self.allocator, i + 1, .{
+                    .token_pos = token_pos,
+                    .state_handle = state_handle,
+                }) catch return Error.OutOfMemory;
+                seq.recurrent_handle = seq.recurrent_checkpoints.items[seq.recurrent_checkpoints.items.len - 1].state_handle;
+                return;
+            }
+        }
+        seq.recurrent_checkpoints.insert(self.allocator, 0, .{
+            .token_pos = token_pos,
+            .state_handle = state_handle,
+        }) catch return Error.OutOfMemory;
+        seq.recurrent_handle = seq.recurrent_checkpoints.items[seq.recurrent_checkpoints.items.len - 1].state_handle;
+    }
+
     /// Shrink-only rewind of a live sequence (also serves speculative reject and restore, S05).
+    /// Delegates final restored position to `restore_point.restorePoint` so hybrid KV length and
+    /// recurrent checkpoint position always land on the same token offset.
     /// Refuses while any open lease exists on the sequence.
     pub fn rewind(self: *Ledger, handle: SeqHandle, target_len: u32) Error!RewindResult {
         try self.checkOwnerThread();
@@ -868,8 +930,15 @@ pub const Ledger = struct {
         if (seq.open_leases.items.len != 0) return Error.ActiveLease;
         if (target_len > seq.len) return Error.InvalidRewind;
 
+        const rp = restore_point.restorePoint(
+            self.cfg.state_kinds,
+            target_len,
+            seq.recurrent_checkpoints.items,
+        );
+        const restored_len = rp.token_pos;
+
         const old_len = seq.len;
-        const needed_pages = ceilDiv(target_len, self.cfg.page_size);
+        const needed_pages = ceilDiv(restored_len, self.cfg.page_size);
         var freed_pages: u32 = 0;
         while (seq.pages.items.len > needed_pages) {
             const pid = seq.pages.pop().?;
@@ -877,7 +946,7 @@ pub const Ledger = struct {
             self.decrementPageRef(pid);
             if (self.free_page_top > was_free) freed_pages += 1;
         }
-        if (needed_pages > 0 and (target_len % self.cfg.page_size) != 0) {
+        if (needed_pages > 0 and (restored_len % self.cfg.page_size) != 0) {
             const tail_pid = seq.pages.items[needed_pages - 1];
             if (self.pages[tail_pid].refs == 1) {
                 if (self.pages[tail_pid].committed_tokens) |toks| {
@@ -886,29 +955,49 @@ pub const Ledger = struct {
                 }
             }
         }
-        seq.len = target_len;
-        seq.pending_len = target_len;
-        seq.tokens.shrinkRetainingCapacity(target_len);
+        seq.len = restored_len;
+        seq.pending_len = restored_len;
+        seq.tokens.shrinkRetainingCapacity(restored_len);
+
+        while (seq.recurrent_checkpoints.items.len > 0 and
+            seq.recurrent_checkpoints.items[seq.recurrent_checkpoints.items.len - 1].token_pos > restored_len)
+        {
+            _ = seq.recurrent_checkpoints.pop();
+        }
+        seq.recurrent_handle = rp.recurrent_handle;
         self.publishAtomicStats();
 
         return .{
-            .new_len = target_len,
-            .rewound_tokens = old_len - target_len,
+            .new_len = restored_len,
+            .rewound_tokens = old_len - restored_len,
             .freed_pages = freed_pages,
+            .recurrent_handle = rp.recurrent_handle,
         };
     }
 
-    /// Attach full committed pages to a fresh sequence (`len == 0`, no open leases).
-    /// Compares EVERY position's `request_tokens` against the ledger's committed tokens for each
-    /// candidate page and stops at the first mismatch (E07). Returns attached token count.
-    pub fn attachPrefix(
+    /// Attach full committed pages to a fresh sequence (`len == 0`, no open leases) using the
+    /// single `restore_point.restorePoint` owner.
+    /// - Compares EVERY position's `request_tokens` against the ledger's committed tokens for each
+    ///   candidate page and stops at the first mismatch (E07).
+    /// - For `.attention_only`: refuses any non-zero `checkpoint` with `InvalidConfig` and attaches
+    ///   all token-verified pages.
+    /// - For `.hybrid`: clamps the attached prefix to `checkpoint.token_pos` (or `0` when no
+    ///   checkpoint is supplied), refusing non-page-aligned checkpoints with `InvalidArgument`, and
+    ///   records the restored checkpoint on the sequence so KV and recurrent state always agree.
+    pub fn attachPrefixWithCheckpoint(
         self: *Ledger,
         handle: SeqHandle,
         page_ids: []const u32,
         request_tokens: []const i32,
-    ) Error!u32 {
+        checkpoint: ?RecurrentCheckpoint,
+    ) Error!RestorePoint {
         try self.checkOwnerThread();
         if (self.closed or self.faulted) return Error.InvalidState;
+        if (!self.cfg.state_kinds.hasRecurrent()) {
+            if (checkpoint) |cp| {
+                if (cp.state_handle != 0) return Error.InvalidConfig;
+            }
+        }
         const seq = try self.resolveLiveSeq(handle);
         if (seq.open_leases.items.len != 0) return Error.ActiveLease;
         if (seq.len != 0 or seq.pages.items.len != 0) return Error.InvalidState;
@@ -916,7 +1005,7 @@ pub const Ledger = struct {
         const ps = self.cfg.page_size;
         const max_candidate_pages = @min(page_ids.len, request_tokens.len / ps);
         if (self.cfg.contiguous_mode and max_candidate_pages > 1) return Error.SequenceTooLong;
-        if (max_candidate_pages == 0) return 0;
+        if (max_candidate_pages == 0) return .{};
 
         // Validate candidate pages and find longest token-verified prefix before mutating anything.
         var match_pages: usize = 0;
@@ -934,24 +1023,53 @@ pub const Ledger = struct {
             if (!std.mem.eql(i32, ledger_toks, req_slice)) break;
             match_pages = i + 1;
         }
-        if (match_pages == 0) return 0;
+        if (match_pages == 0) return .{};
 
-        const matched_tokens_u64 = std.math.mul(u64, match_pages, ps) catch return Error.SequenceTooLong;
-        if (matched_tokens_u64 > std.math.maxInt(i32)) return Error.SequenceTooLong;
-        const matched_tokens: u32 = @intCast(matched_tokens_u64);
+        const verified_tokens_u64 = std.math.mul(u64, match_pages, ps) catch return Error.SequenceTooLong;
+        if (verified_tokens_u64 > std.math.maxInt(i32)) return Error.SequenceTooLong;
+        const verified_tokens: u32 = @intCast(verified_tokens_u64);
 
-        seq.pages.ensureTotalCapacity(self.allocator, match_pages) catch return Error.OutOfMemory;
-        seq.tokens.ensureTotalCapacity(self.allocator, matched_tokens) catch return Error.OutOfMemory;
+        const cp_buf = [_]RecurrentCheckpoint{checkpoint orelse .{ .token_pos = 0, .state_handle = 0 }};
+        const cps: []const RecurrentCheckpoint = if (checkpoint != null) &cp_buf else &.{};
+        const rp = restore_point.restorePoint(self.cfg.state_kinds, verified_tokens, cps);
+        if (rp.token_pos == 0) return .{};
+        if ((rp.token_pos % ps) != 0) return Error.InvalidArgument;
 
-        for (page_ids[0..match_pages]) |pid| {
+        const attach_pages: usize = rp.token_pos / ps;
+        seq.pages.ensureTotalCapacity(self.allocator, attach_pages) catch return Error.OutOfMemory;
+        seq.tokens.ensureTotalCapacity(self.allocator, rp.token_pos) catch return Error.OutOfMemory;
+        if (rp.recurrent_handle != 0) {
+            seq.recurrent_checkpoints.ensureUnusedCapacity(self.allocator, 1) catch return Error.OutOfMemory;
+        }
+
+        for (page_ids[0..attach_pages]) |pid| {
             self.incrementPageRef(pid);
             seq.pages.appendAssumeCapacity(pid);
             seq.tokens.appendSliceAssumeCapacity(self.pages[pid].committed_tokens.?);
         }
-        seq.len = matched_tokens;
-        seq.pending_len = matched_tokens;
+        seq.len = rp.token_pos;
+        seq.pending_len = rp.token_pos;
+        if (rp.recurrent_handle != 0) {
+            seq.recurrent_checkpoints.appendAssumeCapacity(.{
+                .token_pos = rp.token_pos,
+                .state_handle = rp.recurrent_handle,
+            });
+            seq.recurrent_handle = rp.recurrent_handle;
+        }
         self.publishAtomicStats();
-        return matched_tokens;
+        return rp;
+    }
+
+    /// Attach full committed pages to a fresh sequence without a recurrent checkpoint.
+    /// Delegates to `attachPrefixWithCheckpoint(..., null)` (returns `0` on `.hybrid` ledgers).
+    pub fn attachPrefix(
+        self: *Ledger,
+        handle: SeqHandle,
+        page_ids: []const u32,
+        request_tokens: []const i32,
+    ) Error!u32 {
+        const rp = try self.attachPrefixWithCheckpoint(handle, page_ids, request_tokens, null);
+        return rp.token_pos;
     }
 
     /// Retain radix references on full committed pages under `min(max_tokens, seq.len)` for a live
@@ -1082,6 +1200,24 @@ pub const Ledger = struct {
     pub fn seqPages(self: *const Ledger, handle: SeqHandle) Error![]const u32 {
         const seq = try self.resolveAnyHandle(handle);
         return seq.pages.items;
+    }
+
+    pub fn seqRecurrentHandle(self: *const Ledger, handle: SeqHandle) Error!u64 {
+        const seq = try self.resolveAnyHandle(handle);
+        return seq.recurrent_handle;
+    }
+
+    pub fn seqRecurrentHandleAt(self: *const Ledger, handle: SeqHandle, token_pos: u32) Error!u64 {
+        const seq = try self.resolveAnyHandle(handle);
+        for (seq.recurrent_checkpoints.items) |cp| {
+            if (cp.token_pos == token_pos) return cp.state_handle;
+        }
+        return 0;
+    }
+
+    pub fn seqRecurrentCheckpoints(self: *const Ledger, handle: SeqHandle) Error![]const RecurrentCheckpoint {
+        const seq = try self.resolveAnyHandle(handle);
+        return seq.recurrent_checkpoints.items;
     }
 
     pub fn pageState(self: *const Ledger, page_id: u32) Error!PageState {
@@ -1350,6 +1486,8 @@ pub const Ledger = struct {
         seq.len = 0;
         seq.pending_len = 0;
         seq.tokens.clearRetainingCapacity();
+        seq.recurrent_checkpoints.clearRetainingCapacity();
+        seq.recurrent_handle = 0;
 
         if (seq.generation == std.math.maxInt(u32)) {
             seq.state = .retired;

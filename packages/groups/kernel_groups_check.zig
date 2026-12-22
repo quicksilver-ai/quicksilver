@@ -112,7 +112,7 @@ pub const HW_TRIG_ALLOWLIST = [_]HwTrigAllowlistEntry{
     .{
         .rel_path = "packages/groups/ops/kernels/qs_ops_sdpa.qk.hpp",
         .sincos_calls = 0,
-        .exp2_calls = 8,
+        .exp2_calls = 2,
         .reason = "attention softmax exp2 only",
     },
     .{
@@ -1798,7 +1798,6 @@ fn parseMathModesCsv(a: std.mem.Allocator, csv: []const u8) ![][]u8 {
     while (it.next()) |tok| {
         if (!std.mem.eql(u8, tok, "fast") and
             !std.mem.eql(u8, tok, "precise") and
-            !std.mem.eql(u8, tok, "relaxed") and
             !std.mem.eql(u8, tok, "mlx_safe"))
         {
             return error.InvalidGeneratedManifest;

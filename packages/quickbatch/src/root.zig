@@ -2,7 +2,7 @@
 
 //! `quickbatch` — Production Continuous Batching Scheduler, KV/SSM Slot Pool & Radix Prefix Cache.
 //!
-//! Standalone serving scheduler package with zero GPU/runtime dependencies and a pinned C ABI v2
+//! Standalone serving scheduler package with zero GPU/runtime dependencies and a pinned C ABI v3
 //! (`include/quickbatch.h`) backed by `qslifecycle.Handle` / `SlotTable` and `cabi_error`:
 //! - `radix_cache`: compressed-edge token-sequence radix tree with generation-tagged node handles,
 //!   per-holder pin handles (preventing double-unpin and stale-node unpin), exact `evictable` vs
@@ -18,7 +18,9 @@
 //!   `qb_radix_*`, `qb_slot_*`, `qb_scheduler_*`).
 
 const lifecycle = @import("qslifecycle");
+const quickcache = @import("quickcache");
 
+pub const restore_point = quickcache.restore_point;
 pub const radix_cache = @import("radix_cache.zig");
 pub const slot_pool = @import("slot_pool.zig");
 pub const scheduler = @import("scheduler.zig");
@@ -29,8 +31,12 @@ comptime {
     _ = c_abi;
 }
 
-// Shared generational handle type.
+// Shared generational handle & pure restore-point policy exports.
 pub const Handle = lifecycle.Handle;
+pub const StateKinds = restore_point.StateKinds;
+pub const RecurrentCheckpoint = restore_point.RecurrentCheckpoint;
+pub const RestorePoint = restore_point.RestorePoint;
+pub const restorePoint = restore_point.restorePoint;
 
 // Radix prefix cache exports.
 pub const RadixPrefixCache = radix_cache.RadixPrefixCache;
