@@ -50,7 +50,7 @@ The release workflow, [release-qpk.yml](../.github/workflows/release-qpk.yml), a
 Verify `release.pem` independently against the pinned `quicksilver-ai/quicksilver` release public key before you trust release assets:
 
 - Public key SPKI DER SHA-256 (pinned in `scripts/install-qpk.sh`): `7b1855a75b5fce05ee98f6effcc7746973a9a70f287806249dbd0a70ec69d97f`
-- Canonical `release.pem` file SHA-256 (matching `SHA256SUMS` and the release asset digest): `6ea72ddc5dfa88e57007b3ec12f7fa9751f3f1d477056748c5b85249824fcf57`
+- Canonical `release.pem` file SHA-256 (the release asset digest; the 0.6.0 `SHA256SUMS` does not list `release.pem`): `6ea72ddc5dfa88e57007b3ec12f7fa9751f3f1d477056748c5b85249824fcf57`
 
 ```sh
 openssl pkey -pubin -in release.pem -outform DER | shasum -a 256
@@ -64,7 +64,7 @@ shasum -a 256 release.pem
 openssl dgst -sha256 -verify release.pem -signature SHA256SUMS.sig SHA256SUMS
 grep -E '  (install-qpk\.sh|release\.pem)$' SHA256SUMS | shasum -a 256 -c -
 
-# VERSION is the release version, for example 0.6.0 for the tag qpk-v0.6.0.
+# VERSION is the release version: the tag without the qpk-v prefix.
 QPK_RELEASE_KEY=./release.pem bash ./install-qpk.sh --version "$VERSION"
 ```
 
@@ -78,7 +78,7 @@ QPK_RELEASE_KEY=./release.pem bash ./install-qpk.sh --version "$VERSION"
 - `--from-source` builds from `packages/quickpack` inside the unpacked source archive. It needs the Zig version that the installer names (`zig_version`).
 - It needs Python 3 and OpenSSL, plus curl for remote downloads.
 
-Always use the `install-qpk.sh` from the release tag that you install. The installer on main refuses a source archive without `packages/quickpack/build.zig`, which includes the 0.6.0 source archive. To build 0.6.0 from source, use the signed `install-qpk.sh` of the `qpk-v0.6.0` release.
+Always use the `install-qpk.sh` from the release tag that you install. The installer on main refuses any source archive without `packages/quickpack/build.zig`. The 0.6.0 source archive has no such file. To build 0.6.0 from source, use the `install-qpk.sh` of the `qpk-v0.6.0` release. That release does not sign its installer, so compare it with `scripts/install-qpk.sh` at the tag `qpk-v0.6.0` before you run it.
 
 ## Upgrade and recover
 
