@@ -72,7 +72,9 @@ if [[ ${QS_METAL_TESTS:-0} == 1 ]]; then
   # Stock MLX 0.33.0 from the pinned mlx-metal wheel plus the pinned mlx-c (scripts/abi/oracle.sh);
   # no MLX source build.
   bash scripts/abi/oracle.sh "$headers" "$tmp/oracle"
-  python3 scripts/abi/parity.py "$headers" "$tmp/oracle"
+  # The AOT-off arms of parity.py run against a build that compiles every kernel from source.
+  zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true -Dprecompile-metal=false --prefix "$tmp/qs-jit"
+  python3 scripts/abi/parity.py "$headers" "$tmp/oracle" "$tmp/qs-jit/lib"
   scripts/ci/run-test scripts/check-math-order.sh "$headers" "$tmp/oracle/lib"
 fi
 print_abi_status
