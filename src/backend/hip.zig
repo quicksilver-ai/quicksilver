@@ -103,7 +103,6 @@ pub const vtable: hal.VTable = .{
     .bufferAlloc = unimplBufAlloc,
     .bufferWrapHostNoCopy = unimplWrap,
     .bufferRetain = nullRetain,
-    .bufferPurge = null,
     .bufferRelease = noopRelease,
     .copyH2D = unimplCopyH2D,
     .copyD2H = unimplCopyD2H,
