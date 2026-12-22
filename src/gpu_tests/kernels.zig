@@ -2115,6 +2115,11 @@ test "gpu: #520 MM-1 T4 AOT precompiled vs runtime JIT bit-exact parity and MTLM
         .msl_source = layout_jit_src,
         .math_mode = .precise,
     });
+    const pso_lay_fast = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_ops_sigmoid_f32",
+        .msl_source = layout_jit_src,
+        .math_mode = .fast,
+    });
     try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw, layout_aot_src.ptr, layout_aot_src.len, m32_lv, @intFromEnum(qs.MathMode.precise),
     }));
@@ -2129,12 +2134,14 @@ test "gpu: #520 MM-1 T4 AOT precompiled vs runtime JIT bit-exact parity and MTLM
     defer sig_aot_b.deinit();
     var sig_jit_b = try ctx.allocBuffer(sig_n * @sizeOf(f32));
     defer sig_jit_b.deinit();
+    var sig_fast_b = try ctx.allocBuffer(sig_n * @sizeOf(f32));
+    defer sig_fast_b.deinit();
     const sig_inputs = [_]f32{ -14.0, -13.72, -10.5, -1.25, 0.0, 1.25, 10.5, 14.0 };
     @memcpy(sig_in_b.sliceAs(f32, sig_n).?, &sig_inputs);
 
     const ElemParams = extern struct { count: u32, op: u32, val_f: f32, val_u: u32 };
     const ep: ElemParams = .{ .count = sig_n, .op = 0, .val_f = 0.0, .val_u = 0 };
-    inline for (.{ .{ pso_lay_aot, &sig_aot_b }, .{ pso_lay_jit, &sig_jit_b } }) |run| {
+    inline for (.{ .{ pso_lay_aot, &sig_aot_b }, .{ pso_lay_jit, &sig_jit_b }, .{ pso_lay_fast, &sig_fast_b } }) |run| {
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
         var enc = try cb.beginCompute();
@@ -2146,13 +2153,18 @@ test "gpu: #520 MM-1 T4 AOT precompiled vs runtime JIT bit-exact parity and MTLM
         enc.end();
         _ = try cb.commitAndWait();
     }
-    try std.testing.expectEqualSlices(u32, sig_aot_b.sliceAs(u32, sig_n).?, sig_jit_b.sliceAs(u32, sig_n).?);
-    try std.testing.expectEqual(@as(u32, 0x355F_362D), sig_aot_b.sliceAs(u32, sig_n).?[0]);
+    const sig_aot_bits = sig_aot_b.sliceAs(u32, sig_n).?;
+    const sig_jit_bits = sig_jit_b.sliceAs(u32, sig_n).?;
+    const sig_fast_bits = sig_fast_b.sliceAs(u32, sig_n).?;
+    try std.testing.expectEqualSlices(u32, sig_aot_bits, sig_jit_bits);
+    try std.testing.expect(sig_aot_bits[0] != sig_fast_bits[0]);
 
     // 2. Hardware proof of `MTLMathFloatingPointFunctionsPrecise` under `.precise` vs
     //    `MTLMathFloatingPointFunctionsFast` under `.mlx_safe` / `.fast` (design §9.5).
     //    At x = -14.0f, `metal::precise::exp` and `metal::fast::exp` differ by multiple ULPs
-    //    on Apple Silicon (exact IEEE exp vs exp2(x * log2e)).
+    //    on Apple Silicon (exact IEEE exp vs exp2(x * log2e)). Also computes same-GPU
+    //    explicit `metal::precise::exp` sigmoid so `sig_aot_bits[0]` is pinned bit-exact
+    //    to `.precise` on every GPU without a host-recorded literal.
     const fp_probe_src =
         \\#include <metal_stdlib>
         \\using namespace metal;
@@ -2161,12 +2173,15 @@ test "gpu: #520 MM-1 T4 AOT precompiled vs runtime JIT bit-exact parity and MTLM
         \\    device float* out_default [[buffer(1)]],
         \\    device float* out_precise [[buffer(2)]],
         \\    device float* out_fast [[buffer(3)]],
+        \\    device float* out_sig_precise [[buffer(4)]],
         \\    uint tid [[thread_position_in_grid]]) {
         \\    if (tid == 0u) {
         \\        const float x = inp[0];
+        \\        const float ep = metal::precise::exp(x);
         \\        out_default[0] = exp(x);
-        \\        out_precise[0] = metal::precise::exp(x);
+        \\        out_precise[0] = ep;
         \\        out_fast[0] = metal::fast::exp(x);
+        \\        out_sig_precise[0] = ep / (1.0f + ep);
         \\    }
         \\}
         \\
@@ -2182,6 +2197,8 @@ test "gpu: #520 MM-1 T4 AOT precompiled vs runtime JIT bit-exact parity and MTLM
     defer prc_b.deinit();
     var fst_b = try ctx.allocBuffer(16);
     defer fst_b.deinit();
+    var sig_prc_b = try ctx.allocBuffer(16);
+    defer sig_prc_b.deinit();
     inp_b.sliceAs(f32, 1).?[0] = -14.0;
 
     {
@@ -2193,6 +2210,7 @@ test "gpu: #520 MM-1 T4 AOT precompiled vs runtime JIT bit-exact parity and MTLM
         try enc.setBufferHeld(def_b.raw, def_b.ownerHold().?, 0, 1);
         try enc.setBufferHeld(prc_b.raw, prc_b.ownerHold().?, 0, 2);
         try enc.setBufferHeld(fst_b.raw, fst_b.ownerHold().?, 0, 3);
+        try enc.setBufferHeld(sig_prc_b.raw, sig_prc_b.ownerHold().?, 0, 4);
         try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
@@ -2200,8 +2218,11 @@ test "gpu: #520 MM-1 T4 AOT precompiled vs runtime JIT bit-exact parity and MTLM
     const def_prec_bits: u32 = @bitCast(def_b.sliceAs(f32, 1).?[0]);
     const ref_prec_bits: u32 = @bitCast(prc_b.sliceAs(f32, 1).?[0]);
     const ref_fast_bits: u32 = @bitCast(fst_b.sliceAs(f32, 1).?[0]);
+    const ref_sig_prec_bits: u32 = @bitCast(sig_prc_b.sliceAs(f32, 1).?[0]);
     try std.testing.expect(ref_prec_bits != ref_fast_bits);
     try std.testing.expectEqual(ref_prec_bits, def_prec_bits);
+    try std.testing.expectEqual(ref_sig_prec_bits, sig_aot_bits[0]);
+    try std.testing.expect(ref_sig_prec_bits != sig_fast_bits[0]);
 
     {
         var cb = try ctx.beginCommandBuffer(false);
@@ -2212,10 +2233,82 @@ test "gpu: #520 MM-1 T4 AOT precompiled vs runtime JIT bit-exact parity and MTLM
         try enc.setBufferHeld(def_b.raw, def_b.ownerHold().?, 0, 1);
         try enc.setBufferHeld(prc_b.raw, prc_b.ownerHold().?, 0, 2);
         try enc.setBufferHeld(fst_b.raw, fst_b.ownerHold().?, 0, 3);
+        try enc.setBufferHeld(sig_prc_b.raw, sig_prc_b.ownerHold().?, 0, 4);
         try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
     }
     const def_mlx_bits: u32 = @bitCast(def_b.sliceAs(f32, 1).?[0]);
     try std.testing.expectEqual(ref_fast_bits, def_mlx_bits);
+}
+
+test "gpu: #562 D1 custom kernel compiles .mlx_safe under both fast_lossless and mlx math orders" {
+    const m = qs.mlx;
+    defer qs.types.setMathOrder(null);
+
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const in_names = [_][*:0]const u8{"inp"};
+    const out_names = [_][*:0]const u8{"out"};
+    const iv = m.mlx_vector_string_new_data(&in_names, 1);
+    defer _ = m.mlx_vector_string_free(iv);
+    const ov = m.mlx_vector_string_new_data(&out_names, 1);
+    defer _ = m.mlx_vector_string_free(ov);
+
+    const src: [*:0]const u8 =
+        \\uint tid = thread_position_in_grid.x;
+        \\if (tid == 0u) {
+        \\    const float x = inp[0];
+        \\#ifdef __FAST_MATH__
+        \\    out[0] = 1u;
+        \\#else
+        \\    out[0] = 0u;
+        \\#endif
+        \\    out[1] = as_type<uint>(exp(x));
+        \\    out[2] = as_type<uint>(metal::precise::exp(x));
+        \\    out[3] = as_type<uint>(metal::fast::exp(x));
+        \\}
+    ;
+
+    const k = m.mlx_fast_metal_kernel_new("qs_ck_mlx_safe_probe", iv, ov, src, "", true, false);
+    try std.testing.expect(k.ctx != null);
+    defer _ = m.mlx_fast_metal_kernel_free(k);
+
+    const cfg = m.mlx_fast_metal_kernel_config_new();
+    try std.testing.expect(cfg.ctx != null);
+    defer _ = m.mlx_fast_metal_kernel_config_free(cfg);
+
+    const out_shape = [_]c_int{4};
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_shape, 1, .uint32));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_grid(cfg, 1, 1, 1));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_thread_group(cfg, 1, 1, 1));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_verbose(cfg, false));
+
+    const inp_val = [_]f32{-14.0};
+    const inp_shape = [_]c_int{1};
+    const inp_arr = m.mlx_array_new_data(@ptrCast(&inp_val), &inp_shape, 1, .float32);
+    defer _ = m.mlx_array_free(inp_arr);
+
+    const inputs = m.mlx_vector_array_new_value(inp_arr);
+    defer _ = m.mlx_vector_array_free(inputs);
+
+    inline for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |order| {
+        qs.types.setMathOrder(order);
+        var outputs = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(outputs);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&outputs, k, inputs, cfg, s));
+        var out_arr = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_arr);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&out_arr, outputs, 0));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_arr));
+        const p = m.mlx_array_data_uint32(out_arr).?;
+        // 1. Safe math (MTLMathModeSafe): __FAST_MATH__ must NOT be defined (refuses .fast).
+        try std.testing.expectEqual(@as(u32, 0), p[0]);
+        // 2. Fast fp32 functions (MTLMathFloatingPointFunctionsFast): unqualified exp(-14.0f)
+        //    must match metal::fast::exp(-14.0f) and differ from metal::precise::exp(-14.0f)
+        //    (refuses .precise, matching Stock MLX fast::metal_kernel JIT).
+        try std.testing.expect(p[2] != p[3]);
+        try std.testing.expectEqual(p[3], p[1]);
+    }
 }

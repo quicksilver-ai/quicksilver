@@ -38,8 +38,8 @@ fn testSnrDb(ref: []const f32, approx: []const f32) f64 {
     return if (mse <= 1e-30) 999.0 else 10.0 * @log10(sig / mse);
 }
 
-test "quickformats.registry: all 28 formats round-trip names, parse aliases, and report block geometry" {
-    try std.testing.expectEqual(@as(usize, 28), qf.QuantFormat.ALL.len);
+test "quickformats.registry: all 29 formats round-trip names, parse aliases, and report block geometry" {
+    try std.testing.expectEqual(@as(usize, 29), qf.QuantFormat.ALL.len);
     for (qf.QuantFormat.ALL) |fmt| {
         try std.testing.expectEqual(fmt, qf.QuantFormat.fromString(fmt.name()).?);
         try std.testing.expect(fmt.blockSize() > 0 and fmt.blockBytes() > 0);
@@ -116,6 +116,8 @@ test "quickformats.gguf: invalid inputs and tensor sizing are rejected fail-clos
     try std.testing.expectError(error.InvalidTensorDims, qf.tensorByteLen(.f32, &.{}));
     try std.testing.expectEqual(@as(usize, 34), qf.GgmlType.q8_0.blockBytes());
     try std.testing.expectEqual(@as(usize, 32), qf.GgmlType.q8_0.blockSize());
+    try std.testing.expectEqual(qf.QuantFormat.fp32, qf.GgmlType.f32.toQuantFormat().?);
+    try std.testing.expectEqual(qf.GgmlType.f32, qf.GgmlType.fromQuantFormat(.fp32).?);
     try std.testing.expectEqual(qf.QuantFormat.gguf_q4_k, qf.GgmlType.q4_k.toQuantFormat().?);
     try std.testing.expectEqual(qf.GgmlType.q8_0, qf.GgmlType.fromQuantFormat(.gguf_q8_0).?);
     try std.testing.expectEqual(@as(usize, 36), qf.GgmlType.q8_1.blockBytes());
@@ -146,7 +148,7 @@ test "quickformats.gguf: invalid inputs and tensor sizing are rejected fail-clos
         }
     }
     try std.testing.expectEqual(mapped_count, reverse_count);
-    try std.testing.expectEqual(@as(usize, 9), mapped_count);
+    try std.testing.expectEqual(@as(usize, 10), mapped_count);
 }
 
 test "quickformats.codecs: canonical BF16 RNE ties-to-even, signed zeros, Inf, and NaN" {
@@ -296,6 +298,7 @@ test "quickformats.codecs: ALL 27 formats match pre-move main golden SHA-256 byt
         d_sha256: [64]u8,
     };
     const golden = [_]Golden{
+        .{ .fmt = .fp32, .bytes = 2048, .q_sha256 = "25c098e833c20f6730f9b5c978c07a538588dadadaae551b59451be5acf12a21".*, .d_sha256 = "25c098e833c20f6730f9b5c978c07a538588dadadaae551b59451be5acf12a21".* },
         .{ .fmt = .fp16, .bytes = 1024, .q_sha256 = "80a4239d84504b645e78f3a900883a0f6095362961fe9fdc8496cb97993d0e28".*, .d_sha256 = "fea1b67ba9f17300d6182a31448ba510c4cc2ed6430b554a1e4b7cf9d4061428".* },
         .{ .fmt = .bf16, .bytes = 1024, .q_sha256 = "57a6152b6a58428cb9701ad09952d6336df43d8ab06840c6c0fe3a1baefc7e51".*, .d_sha256 = "46a50c8274cc1cc0823f8f9f68479dc2f6aae7db06b4ac4b1872bb340bbe7d28".* },
         .{ .fmt = .fp8_e4m3, .bytes = 528, .q_sha256 = "6ead6d86b1ee84e372903aa006e9327de8d10b12385938262a635565c5c299bf".*, .d_sha256 = "ac329a012eebaada015147dcdfb419ea8b118ef76f237fa36f322fd0e5e73056".* },
@@ -376,7 +379,7 @@ test "quickformats.codecs: ALL 27 formats quantizeRow/dequantizeRow round-trip q
         const cos = testCosineSim(&x, &deq);
 
         const min_cos: f64 = switch (fmt) {
-            .fp16, .bf16, .fp8_e4m3, .fp8_e5m2, .mxfp8_e4m3, .hint8_h256, .mlx_q8_g64, .gguf_q8_0, .q8_1_f32 => 0.995,
+            .fp32, .fp16, .bf16, .fp8_e4m3, .fp8_e5m2, .mxfp8_e4m3, .hint8_h256, .mlx_q8_g64, .gguf_q8_0, .q8_1_f32 => 0.995,
             .mxfp6_e3m2, .mlx_q6_g64, .gguf_q6_k, .gguf_q5_k => 0.99,
             .hint4l_g16_h256, .hint4m_g32_h256, .nvfp4, .mlx_q4_g64, .mlx_q4_g32, .gguf_q4_k, .gguf_q4_0, .mxfp4, .awq_int4_g128, .nf4_g64 => 0.95,
             .mlx_q3_g64, .gguf_q3_k => 0.90,
@@ -2943,8 +2946,8 @@ test "quickformats.layout: comptime CPU pair rules and canDecodeCpu parity" {
         }
     }
 
-    // A5: interleaved fp16/bf16 have owner rules with canDecodeCpu == true; mutating any fixed field fails.
-    for ([_]qf.QuantFormat{ .fp16, .bf16 }) |qfmt| {
+    // A5: interleaved fp32/fp16/bf16 have owner rules with canDecodeCpu == true; mutating any fixed field fails.
+    for ([_]qf.QuantFormat{ .fp32, .fp16, .bf16 }) |qfmt| {
         const r = qf.layout.rule(.{ .quant = qfmt }, .interleaved_blocks).?;
         var enc = switch (qf.layout.admit(r, .{}, .{})) {
             .ok => |e| e,
@@ -4061,5 +4064,86 @@ test "quickformats.codecs (#401): RNE ties-to-even for FP8 E4M3/E5M2 subnormals,
         const want: u6 = if ((c & 1) == 0) c else c + 1;
         try std.testing.expectEqual(want, qf.encodeFp6E3M2(mid));
         try std.testing.expectEqual(want | 0x20, qf.encodeFp6E3M2(-mid));
+    }
+}
+
+test "quickformats.codecs (#1149): IEEE f32ToF16Bits owner, unified finite-only block-scale owner, and fp32 bitwise identity" {
+    const common = qf.codecs.common;
+    const pos_qnan: f32 = @bitCast(@as(u32, 0x7FC0_0000));
+    const payload_nan: f32 = @bitCast(@as(u32, 0x7FC0_1234));
+    const neg_zero: f32 = @bitCast(@as(u32, 0x8000_0000));
+    const f16_min_sub: f32 = std.math.ldexp(@as(f32, 1.0), -24);
+    const f16_min_norm: f32 = std.math.ldexp(@as(f32, 1.0), -14);
+    const f32_sub: f32 = @bitCast(@as(u32, 0x0000_0001));
+
+    // 1. Single IEEE f32->f16 owner and quantizeRow(.fp16) agree bit-for-bit on specials, overflow, subnormals.
+    const f16_inputs = [_]f32{
+        pos_qnan,
+        std.math.inf(f32),
+        -std.math.inf(f32),
+        1.0e5,
+        -1.0e5,
+        65504.0,
+        -65504.0,
+        65520.0,
+        65519.0,
+        neg_zero,
+        0.0,
+        f16_min_sub,
+        -f16_min_sub,
+        f16_min_norm,
+        1.5,
+        -3.25,
+    };
+    const f16_want = [_]u16{
+        0x7e00, 0x7c00, 0xfc00, 0x7c00, 0xfc00, 0x7bff, 0xfbff, 0x7c00,
+        0x7bff, 0x8000, 0x0000, 0x0001, 0x8001, 0x0400, 0x3e00, 0xc280,
+    };
+    var f16_bytes: [f16_inputs.len * 2]u8 = undefined;
+    try std.testing.expectEqual(f16_bytes.len, try qf.quantizeRow(.fp16, &f16_inputs, &f16_bytes));
+    for (f16_inputs, f16_want, 0..) |v, want, i| {
+        const direct = qf.f32ToF16Bits(v);
+        const row_b = std.mem.readInt(u16, f16_bytes[i * 2 ..][0..2], .little);
+        try std.testing.expectEqual(direct, row_b);
+        if (i == 0) {
+            try std.testing.expect((direct & 0x7fff) > 0x7c00);
+        } else {
+            try std.testing.expectEqual(want, direct);
+        }
+    }
+
+    // 2. Unified finite-only block-scale owner: !isFinite -> 0x0000, finite |v| > 65504 -> +-0x7bff,
+    //    and roundScaleToF16(v) == bitsToF16(f16ScaleToBits(v)) for every input.
+    const scale_cases = [_]struct { v: f32, want_bits: u16 }{
+        .{ .v = pos_qnan, .want_bits = 0x0000 },
+        .{ .v = payload_nan, .want_bits = 0x0000 },
+        .{ .v = std.math.inf(f32), .want_bits = 0x0000 },
+        .{ .v = -std.math.inf(f32), .want_bits = 0x0000 },
+        .{ .v = 1.0e5, .want_bits = 0x7bff },
+        .{ .v = -1.0e5, .want_bits = 0xfbff },
+        .{ .v = 65520.0, .want_bits = 0x7bff },
+        .{ .v = 65504.0, .want_bits = 0x7bff },
+        .{ .v = -65504.0, .want_bits = 0xfbff },
+        .{ .v = 0.0, .want_bits = 0x0000 },
+        .{ .v = neg_zero, .want_bits = 0x8000 },
+        .{ .v = f16_min_sub, .want_bits = 0x0001 },
+        .{ .v = f16_min_norm, .want_bits = 0x0400 },
+        .{ .v = 0.125, .want_bits = 0x3000 },
+    };
+    for (scale_cases) |tc| {
+        const b = common.f16ScaleToBits(tc.v);
+        try std.testing.expectEqual(tc.want_bits, b);
+        const r = common.roundScaleToF16(tc.v);
+        try std.testing.expectEqual(@as(u32, @bitCast(common.bitsToF16(b))), @as(u32, @bitCast(r)));
+    }
+
+    // 3. QuantFormat.fp32 bitwise round-trip preserves NaN payload, +-inf, subnormals, -0.0, and large normals.
+    const f32_inputs = [_]f32{ pos_qnan, payload_nan, std.math.inf(f32), -std.math.inf(f32), 1.0e30, -1.0e30, f32_sub, neg_zero, 0.0, 3.1415927 };
+    var f32_bytes: [f32_inputs.len * 4]u8 = undefined;
+    var f32_deq: [f32_inputs.len]f32 = undefined;
+    try std.testing.expectEqual(f32_bytes.len, try qf.quantizeRow(.fp32, &f32_inputs, &f32_bytes));
+    try qf.dequantizeRow(.fp32, &f32_bytes, &f32_deq);
+    for (f32_inputs, f32_deq) |want, got| {
+        try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
     }
 }

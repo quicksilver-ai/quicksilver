@@ -2,6 +2,7 @@
 //! Keep the context, inputs and exclusive scratch arena alive through completion.
 const std = @import("std");
 const qs = @import("root.zig");
+const kv = qs.kv;
 const ops = qs.ops;
 const fused = qs.ext.llm;
 const Tensor = qs.Tensor;
@@ -177,6 +178,11 @@ pub const RmsNormResidualOut = struct {
     normed: Tensor,
 };
 
+const StepKvLease = struct {
+    ledger: *kv.Ledger,
+    token: kv.LeaseToken,
+};
+
 pub const Step = struct {
     ctx: *qs.Context,
     scratch: *qs.Arena,
@@ -186,6 +192,7 @@ pub const Step = struct {
     fusion_enabled: bool,
     pending: PendingOp,
     stats: FusionStats,
+    kv_lease: ?StepKvLease = null,
 
     pub fn begin(ctx: *qs.Context, scratch: *qs.Arena) Error!Step {
         if (ctx.dev.vt != scratch.buf.vt) return error.UnsupportedOperation;
@@ -203,6 +210,7 @@ pub const Step = struct {
             .fusion_enabled = false,
             .pending = .none,
             .stats = FusionStats.empty,
+            .kv_lease = null,
         };
     }
 
@@ -218,10 +226,59 @@ pub const Step = struct {
         return self.stats;
     }
 
+    /// Bind a KV ledger execution lease to this `Step` (`#225` Phase 2 Part 3).
+    /// A `Step` holds at most one lease `{ledger, token}` and is its sole owner: the lease
+    /// completes on the ledger's owner thread in `wait()`, `finish()`, or `abortRecording()`.
+    pub fn bindKv(
+        self: *Step,
+        ledger: *kv.Ledger,
+        items: []const kv.BindItem,
+        opts: kv.BindOptions,
+    ) (Error || kv.Error)!kv.LeaseView {
+        if (self.cmd.phase() != .encoding) return error.EncoderBeginFailed;
+        if (self.kv_lease != null) return kv.Error.ActiveLease;
+        const token = try ledger.bind(self.ctx.queueId(), items, opts);
+        self.kv_lease = .{ .ledger = ledger, .token = token };
+        return ledger.leaseView(token.id).?;
+    }
+
+    /// Borrow read-only dispatch tables for this step's currently active KV lease, if any.
+    pub fn kvLeaseView(self: *const Step) ?kv.LeaseView {
+        const kl = self.kv_lease orelse return null;
+        return kl.ledger.leaseView(kl.token.id);
+    }
+
+    /// True while this step holds an uncompleted KV lease token.
+    pub fn hasKvLease(self: *const Step) bool {
+        return self.kv_lease != null;
+    }
+
+    fn completeKvLease(self: *Step, wait_res: ?(Error!qs.GpuTiming)) kv.Error!void {
+        const kl = self.kv_lease orelse return;
+        const res: kv.Error!void = if (wait_res) |wr| blk: {
+            if (wr) |_| {
+                break :blk kl.ledger.complete(kl.token, .ok);
+            } else |_| {
+                self.ctx.holdContext().waitForInflightHandlers();
+                if (self.ctx.holdContext().isFaulted()) {
+                    break :blk kl.ledger.abandonFaulted();
+                }
+                break :blk kl.ledger.complete(kl.token, .failed);
+            }
+        } else kl.ledger.complete(kl.token, .cancelled);
+        try res;
+        self.kv_lease = null;
+    }
+
     fn abortRecording(self: *Step) void {
         self.pending = .none;
         self.enc.end();
         self.cmd.release();
+        self.completeKvLease(null) catch |err| {
+            if (std.debug.runtime_safety) {
+                std.debug.panic("llm.Step.abortRecording: KV lease cancel failed ({s})", .{@errorName(err)});
+            }
+        };
     }
 
     /// Flush any deferred peephole op into the command encoder in exact program order.
@@ -246,17 +303,44 @@ pub const Step = struct {
     }
 
     pub fn wait(self: *Step) Error!qs.GpuTiming {
-        return self.cmd.wait();
+        if (self.cmd.phase() != .committed) return error.CommandBufferExecutionFailed;
+        if (self.kv_lease) |kl| {
+            kl.ledger.checkOwnerThread() catch return error.Busy;
+        }
+        const wait_res = self.cmd.wait();
+        self.completeKvLease(wait_res) catch |err| switch (err) {
+            error.WrongThread => return error.Busy,
+            else => {
+                if (std.debug.runtime_safety) {
+                    std.debug.panic("llm.Step.wait: KV lease completion failed ({s})", .{@errorName(err)});
+                }
+            },
+        };
+        return wait_res;
     }
 
     /// Checked teardown: drains any submitted command buffer, ends/releases the step's
-    /// encoder and command buffer, and restores the scratch arena mark. Returns `Error.Busy`
-    /// (preserving `self.mark`) if another uncommitted command buffer still holds `scratch`.
+    /// encoder and command buffer, completes any held KV lease on the owner thread, and
+    /// restores the scratch arena mark. Returns `Error.Busy` (preserving `self.mark` and
+    /// `self.kv_lease`) if called off the ledger's owner thread or if another uncommitted
+    /// command buffer still holds `scratch`.
     pub fn finish(self: *Step) Error!void {
+        if (self.kv_lease) |kl| {
+            kl.ledger.checkOwnerThread() catch return error.Busy;
+        }
         self.pending = .none;
-        if (self.cmd.phase() == .committed) _ = self.cmd.wait() catch {};
+        const was_committed = (self.cmd.phase() == .committed);
+        const wait_res: ?(Error!qs.GpuTiming) = if (was_committed) self.cmd.wait() else null;
         self.enc.end();
         self.cmd.release();
+        self.completeKvLease(wait_res) catch |err| switch (err) {
+            error.WrongThread => return error.Busy,
+            else => {
+                if (std.debug.runtime_safety) {
+                    std.debug.panic("llm.Step.finish: KV lease completion failed ({s})", .{@errorName(err)});
+                }
+            },
+        };
         if (self.mark) |m| {
             try self.scratch.restore(m);
             self.mark = null;
@@ -264,15 +348,15 @@ pub const Step = struct {
     }
 
     /// Cancels unsubmitted work. A submitted step must drain before arena reuse.
-    /// Panics in safety builds only on `Error.Busy` (caller bug: restoring while an uncommitted
-    /// command buffer still holds `scratch`). Swallows `Error.CommandBufferExecutionFailed`
-    /// because teardown of a lost context is best-effort (call `finish()` when explicit error
-    /// reporting is needed).
+    /// Panics in safety builds on `Error.Busy` (caller bug: off-owner-thread KV lease
+    /// teardown or restoring while an uncommitted command buffer still holds `scratch`).
+    /// Swallows `Error.CommandBufferExecutionFailed` because teardown of a lost context
+    /// is best-effort (call `finish()` when explicit error reporting is needed).
     pub fn deinit(self: *Step) void {
         self.finish() catch |err| switch (err) {
             error.Busy => {
                 if (std.debug.runtime_safety) {
-                    std.debug.panic("llm.Step.deinit: scratch Arena restore failed (Busy)", .{});
+                    std.debug.panic("llm.Step.deinit: finish failed (Busy: off-owner KV lease or scratch arena held)", .{});
                 }
             },
             else => {},

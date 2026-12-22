@@ -1019,19 +1019,19 @@ inline void qs_reduce_small_float_impl(
         }
         res = acc;
     } else {
-        // op == 4: logsumexp
-        float m = -INFINITY;
+        // op == 4: logsumexp (matches stock logsumexp.h: finite_min max, fast::exp, precise log)
+        float m = -3.402823466e+38f;
         for (uint r = 0; r < R; ++r) {
             m = metal::max(m, float(src[base + size_t(r) * step]));
         }
-        if (!metal::isfinite(m)) {
+        if (metal::isinf(m)) {
             res = m;
         } else {
             float s = 0.0f;
             for (uint r = 0; r < R; ++r) {
-                s += metal::exp(float(src[base + size_t(r) * step]) - m);
+                s += metal::fast::exp(float(src[base + size_t(r) * step]) - m);
             }
-            res = m + metal::log(s);
+            res = m + metal::precise::log(s);
         }
     }
     dst[size_t(o) * size_t(p.inner) + size_t(i)] = OutT(res);
@@ -1150,8 +1150,8 @@ inline void qs_reduce_tree_float_impl(
             dst[size_t(o) * size_t(p.inner) + size_t(i)] = OutT(tot);
         }
     } else {
-        // op == 4: logsumexp (2-pass numerically stable deterministic reduction)
-        float acc_m = -INFINITY;
+        // op == 4: logsumexp (2-pass numerically stable deterministic reduction matching stock logsumexp.h)
+        float acc_m = -3.402823466e+38f;
         for (uint r = tid; r < R; r += 256u) {
             acc_m = metal::max(acc_m, float(src[base + size_t(r) * step]));
         }
@@ -1165,13 +1165,13 @@ inline void qs_reduce_tree_float_impl(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float m_tot = sg_buf[0];
-        if (!metal::isfinite(m_tot)) {
+        if (metal::isinf(m_tot)) {
             if (tid == 0u) dst[size_t(o) * size_t(p.inner) + size_t(i)] = OutT(m_tot);
             return;
         }
         float acc_s = 0.0f;
         for (uint r = tid; r < R; r += 256u) {
-            acc_s += metal::exp(float(src[base + size_t(r) * step]) - m_tot);
+            acc_s += metal::fast::exp(float(src[base + size_t(r) * step]) - m_tot);
         }
         const float sg_s = simd_sum(acc_s);
         if (lane == 0u) sg_buf[sgi] = sg_s;
@@ -1179,7 +1179,7 @@ inline void qs_reduce_tree_float_impl(
         if (tid == 0u) {
             float tot = 0.0f;
             for (uint s = 0; s < 8u; ++s) tot += sg_buf[s];
-            dst[size_t(o) * size_t(p.inner) + size_t(i)] = OutT(m_tot + metal::log(tot));
+            dst[size_t(o) * size_t(p.inner) + size_t(i)] = OutT(m_tot + metal::precise::log(tot));
         }
     }
 }

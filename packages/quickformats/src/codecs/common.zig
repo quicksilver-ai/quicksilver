@@ -161,9 +161,10 @@ pub inline fn e8m0Scale(amax: f32, max_code_val: f32) f32 {
     return decodeE8M0(chooseE8M0(amax, max_code_val));
 }
 
-pub fn f16ToBits(v: f32) u16 {
-    if (std.math.isNan(v)) return 0;
-    const h: f16 = @floatCast(std.math.clamp(v, -65504.0, 65504.0));
+/// IEEE-754 binary32 -> binary16 conversion: preserves NaN, +-inf, -0.0, subnormals,
+/// and overflows |v| > 65504 to +-inf. Single owner for dense F16 weight/tensor storage.
+pub inline fn f32ToF16Bits(v: f32) u16 {
+    const h: f16 = @floatCast(v);
     return @bitCast(h);
 }
 
@@ -172,10 +173,17 @@ pub fn bitsToF16(bits: u16) f32 {
     return @floatCast(h);
 }
 
-pub inline fn roundToF16(v: f32) f32 {
-    if (!std.math.isFinite(v)) return 0.0;
+/// Finite-only f16 block-scale encoder (GGUF / AWQ / NF4 scale factors):
+/// maps non-finite inputs (NaN, +-inf) to 0.0 (0x0000) and clamps finite |v| > 65504 to +-65504.
+pub fn f16ScaleToBits(v: f32) u16 {
+    if (!std.math.isFinite(v)) return 0;
     const h: f16 = @floatCast(std.math.clamp(v, -65504.0, 65504.0));
-    return @floatCast(h);
+    return @bitCast(h);
+}
+
+/// Finite-only f16 block-scale rounding helper (`roundScaleToF16(v) == bitsToF16(f16ScaleToBits(v))`).
+pub inline fn roundScaleToF16(v: f32) f32 {
+    return bitsToF16(f16ScaleToBits(v));
 }
 
 pub inline fn roundToBf16(v: f32) f32 {

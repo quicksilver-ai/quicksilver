@@ -1,6 +1,8 @@
 # QuickCUDA RMSNorm
 
-**Status:** backend package README for quicksilver-ai/quicksilver main, checked against ded921f7 (the `QS_TRACE_CUDA` sentence against cc360cf3) on 2026-12-21. CUDA is deferred ([scope](../../../docs/EPIC.md#scope)).
+**Status:** backend package README for quicksilver-ai/quicksilver main, checked against ded921f7 (the `QS_TRACE_CUDA` sentence against cc360cf3) on 2026-12-21. CUDA is deferred ([scope](../../../docs/EPIC.md#scope)). We checked the overview link against 994d1177 on 2026-12-22.
+
+The [backend plugin overview](../README.md) lists every in-tree backend package and shows the install, load and run flow in a [diagram](../../../docs/diagrams/backend-plugins.svg).
 
 From this directory on a 64-bit Windows or Linux host with Python 3.9+, a
 CUDA Toolkit with NVRTC and a compatible NVIDIA driver, run
