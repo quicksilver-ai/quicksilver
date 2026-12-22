@@ -8,7 +8,7 @@ pub const COPY_MSL: []const u8 = common_header.assembleStaticMsl(common_header.Q
 pub const LAYOUT_SOURCE: []const u8 = @embedFile("kernels/qs_ops_layout.qk.hpp");
 pub const LAYOUT_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, LAYOUT_SOURCE);
 pub const NORM_REDUCE_SOURCE: []const u8 = @embedFile("kernels/qs_ops_norm_reduce.qk.hpp");
-pub const NORM_REDUCE_MSL: []const u8 = common_header.inlineRopeMathStatic(NORM_REDUCE_SOURCE);
+pub const NORM_REDUCE_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, NORM_REDUCE_SOURCE);
 pub const MATMUL_MLX_SOURCE: []const u8 = @embedFile("kernels/qs_ops_matmul_mlx.qk.hpp");
 pub const MATMUL_MLX_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, MATMUL_MLX_SOURCE);
 pub const MATMUL_SOURCE: []const u8 = @embedFile("kernels/qs_ops_matmul.qk.hpp");
@@ -161,7 +161,5 @@ pub const SDPA_ENTRIES = [_][:0]const u8{
     "qs_dense_sdpa_mlx_bf16",
     "qs_dense_sdpa_mlx_2pass_1_bf16",
     "qs_dense_sdpa_mlx_2pass_2_bf16",
-    "qs_dense_sdpa_splitk_bf16",
-    "qs_dense_sdpa_merge_bf16",
     "qs_flash_sdpa_prefill_portable_bf16",
 };

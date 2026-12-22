@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Single-owner foundation RMSNorm/RoPE/Reduce/Softmax kernels
 // (migrated verbatim from src/metal/qs_ops.metal).
-#include <metal_stdlib>
-#include <metal_math>
-#include <metal_simdgroup>
-
-using namespace metal;
+#include "qs_kernel.h"
 
 typedef bfloat bfloat16_t;
 typedef half float16_t;
@@ -994,14 +990,32 @@ inline void qs_reduce_small_float_impl(
         if (p.op == 1u) res /= float(R);
     } else if (p.op == 2u) {
         float acc = -INFINITY;
+        float nan_chk = 0.0f;
         for (uint r = 0; r < R; ++r) {
-            acc = metal::max(acc, float(src[base + size_t(r) * step]));
+            const float v = float(src[base + size_t(r) * step]);
+            acc = metal::fmax(acc, v);
+            nan_chk = metal::fma(v, 0.0f, nan_chk);
+        }
+        if (qs_isnan_f32(nan_chk) || acc == 0.0f) {
+            acc = -INFINITY;
+            for (uint r = 0; r < R; ++r) {
+                acc = qs_fmax_mlx_ge(acc, float(src[base + size_t(r) * step]));
+            }
         }
         res = acc;
     } else if (p.op == 3u) {
         float acc = INFINITY;
+        float nan_chk = 0.0f;
         for (uint r = 0; r < R; ++r) {
-            acc = metal::min(acc, float(src[base + size_t(r) * step]));
+            const float v = float(src[base + size_t(r) * step]);
+            acc = metal::fmin(acc, v);
+            nan_chk = metal::fma(v, 0.0f, nan_chk);
+        }
+        if (qs_isnan_f32(nan_chk) || acc == 0.0f) {
+            acc = INFINITY;
+            for (uint r = 0; r < R; ++r) {
+                acc = qs_fmin_mlx_le(acc, float(src[base + size_t(r) * step]));
+            }
         }
         res = acc;
     } else {
@@ -1056,29 +1070,83 @@ inline void qs_reduce_tree_float_impl(
             dst[size_t(o) * size_t(p.inner) + size_t(i)] = OutT(tot);
         }
     } else if (p.op == 2u) {
-        float acc = -INFINITY;
-        for (uint r = tid; r < R; r += 256u) {
-            acc = metal::max(acc, float(src[base + size_t(r) * step]));
+        // Fast branchless inner loop: 4-way unrolled hardware fmax + FMA NaN/inf probe.
+        // For any finite non-zero maximum, max is associative and identical to `qs_fmax_mlx_ge`.
+        // Only rows with NaN, +-inf (`nan_chk` becomes NaN), or +-0 max (`acc == 0.0f`) re-scan
+        // with exact `qs_fmax_mlx_ge` to preserve MLX NaN propagation and earliest-element +-0 ties.
+        float a0 = -INFINITY, a1 = -INFINITY, a2 = -INFINITY, a3 = -INFINITY;
+        float nan_chk = 0.0f;
+        uint r = tid;
+        for (; r + 768u < R; r += 1024u) {
+            const float v0 = float(src[base + size_t(r) * step]);
+            const float v1 = float(src[base + size_t(r + 256u) * step]);
+            const float v2 = float(src[base + size_t(r + 512u) * step]);
+            const float v3 = float(src[base + size_t(r + 768u) * step]);
+            a0 = metal::fmax(a0, v0);
+            a1 = metal::fmax(a1, v1);
+            a2 = metal::fmax(a2, v2);
+            a3 = metal::fmax(a3, v3);
+            nan_chk = metal::fma(v0, 0.0f, nan_chk);
+            nan_chk = metal::fma(v1, 0.0f, nan_chk);
+            nan_chk = metal::fma(v2, 0.0f, nan_chk);
+            nan_chk = metal::fma(v3, 0.0f, nan_chk);
         }
-        const float sg = simd_max(acc);
+        float acc = metal::fmax(metal::fmax(a0, a1), metal::fmax(a2, a3));
+        for (; r < R; r += 256u) {
+            const float v = float(src[base + size_t(r) * step]);
+            acc = metal::fmax(acc, v);
+            nan_chk = metal::fma(v, 0.0f, nan_chk);
+        }
+        if (qs_isnan_f32(nan_chk) || acc == 0.0f) {
+            acc = -INFINITY;
+            for (uint rk = tid; rk < R; rk += 256u) {
+                acc = qs_fmax_mlx_ge(acc, float(src[base + size_t(rk) * step]));
+            }
+        }
+        const float sg = qs_simd32_max_mlx_f32(acc);
         if (lane == 0u) sg_buf[sgi] = sg;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0u) {
             float tot = sg_buf[0];
-            for (uint s = 1u; s < 8u; ++s) tot = metal::max(tot, sg_buf[s]);
+            for (uint s = 1u; s < 8u; ++s) tot = qs_fmax_mlx_ge(tot, sg_buf[s]);
             dst[size_t(o) * size_t(p.inner) + size_t(i)] = OutT(tot);
         }
     } else if (p.op == 3u) {
-        float acc = INFINITY;
-        for (uint r = tid; r < R; r += 256u) {
-            acc = metal::min(acc, float(src[base + size_t(r) * step]));
+        float a0 = INFINITY, a1 = INFINITY, a2 = INFINITY, a3 = INFINITY;
+        float nan_chk = 0.0f;
+        uint r = tid;
+        for (; r + 768u < R; r += 1024u) {
+            const float v0 = float(src[base + size_t(r) * step]);
+            const float v1 = float(src[base + size_t(r + 256u) * step]);
+            const float v2 = float(src[base + size_t(r + 512u) * step]);
+            const float v3 = float(src[base + size_t(r + 768u) * step]);
+            a0 = metal::fmin(a0, v0);
+            a1 = metal::fmin(a1, v1);
+            a2 = metal::fmin(a2, v2);
+            a3 = metal::fmin(a3, v3);
+            nan_chk = metal::fma(v0, 0.0f, nan_chk);
+            nan_chk = metal::fma(v1, 0.0f, nan_chk);
+            nan_chk = metal::fma(v2, 0.0f, nan_chk);
+            nan_chk = metal::fma(v3, 0.0f, nan_chk);
         }
-        const float sg = simd_min(acc);
+        float acc = metal::fmin(metal::fmin(a0, a1), metal::fmin(a2, a3));
+        for (; r < R; r += 256u) {
+            const float v = float(src[base + size_t(r) * step]);
+            acc = metal::fmin(acc, v);
+            nan_chk = metal::fma(v, 0.0f, nan_chk);
+        }
+        if (qs_isnan_f32(nan_chk) || acc == 0.0f) {
+            acc = INFINITY;
+            for (uint rk = tid; rk < R; rk += 256u) {
+                acc = qs_fmin_mlx_le(acc, float(src[base + size_t(rk) * step]));
+            }
+        }
+        const float sg = qs_simd32_min_mlx_f32(acc);
         if (lane == 0u) sg_buf[sgi] = sg;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0u) {
             float tot = sg_buf[0];
-            for (uint s = 1u; s < 8u; ++s) tot = metal::min(tot, sg_buf[s]);
+            for (uint s = 1u; s < 8u; ++s) tot = qs_fmin_mlx_le(tot, sg_buf[s]);
             dst[size_t(o) * size_t(p.inner) + size_t(i)] = OutT(tot);
         }
     } else {

@@ -395,25 +395,6 @@ pub const Buffer = struct {
         self.ptr = null;
     }
 
-    /// Synchronously evict residency (via the single `GpuHold.evictOnce` owner),
-    /// purge backing pages if supported (strictly after residency commit; skipped if `evictResident`
-    /// was refused by a closed owner gate so a buffer still in a live residency set is never purged),
-    /// and drop the sole ref.
-    /// Caller MUST have verified sole-idle ownership (`refCount() == 1 and isIdle()`).
-    pub fn deinitSoleIdlePurge(self: *Buffer) void {
-        var can_purge = true;
-        if (self.hold) |gh| {
-            std.debug.assert(gh.hold.refCount() == 1 and gh.hold.isIdle());
-            can_purge = gh.evictOnce().safe_to_purge;
-        }
-        if (can_purge) {
-            if (self.vt.bufferPurge) |purge| {
-                purge(self.raw);
-            }
-        }
-        self.deinit();
-    }
-
     pub fn retainRaw(self: Buffer) ?*anyopaque {
         return self.vt.bufferRetain(self.raw);
     }

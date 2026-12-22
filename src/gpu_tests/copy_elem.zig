@@ -212,10 +212,6 @@ fn refSigmoidMlxBf16(bits: u16) u16 {
 }
 
 test "gpu: Wave 5 sigmoid MathOrder.mlx exact across all 65,536 BF16 bit patterns" {
-    defer qs.types.setMathOrder(null);
-    qs.types.setMathOrder(.mlx);
-    try std.testing.expect(try qs.types.isMlxMathOrder());
-
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_5101 });
@@ -241,7 +237,7 @@ test "gpu: Wave 5 sigmoid MathOrder.mlx exact across all 65,536 BF16 bit pattern
     inline for (.{ dst1, dst2 }) |dst| {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.sigmoid(ctx.dev, &ctx.pipelines, &enc, src.tensor, dst.tensor);
+        try qs.ops.sigmoid(ctx.dev, &ctx.pipelines, &enc, src.tensor, dst.tensor, .mlx);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -772,8 +768,6 @@ fn refSafeSigmoidF32(x: f32) f32 {
 }
 
 test "gpu: #667 qs_ops_layout sigmoid fast_lossless (bf16 + f32) exact + guard tail" {
-    defer qs.types.setMathOrder(null);
-
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
     defer ctx.deinit();
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_5801 });
@@ -800,11 +794,10 @@ test "gpu: #667 qs_ops_layout sigmoid fast_lossless (bf16 + f32) exact + guard t
         .layout = LS.fromContract(qs.ops.sigmoid_contract, .dst, .metal_fast_f32),
     });
 
-    qs.types.setMathOrder(.fast_lossless);
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ops.sigmoid(ctx.dev, &ctx.pipelines, &enc, bf16_src.tensor, bf16_fl.tensor);
-    try qs.ops.sigmoid(ctx.dev, &ctx.pipelines, &enc, f32_src.tensor, f32_fl.tensor);
+    try qs.ops.sigmoid(ctx.dev, &ctx.pipelines, &enc, bf16_src.tensor, bf16_fl.tensor, .fast_lossless);
+    try qs.ops.sigmoid(ctx.dev, &ctx.pipelines, &enc, f32_src.tensor, f32_fl.tensor, .fast_lossless);
     enc.end();
     _ = try cb.commitAndWait();
 
@@ -2150,10 +2143,8 @@ test "gpu: #667 qs_elem_slice1 copy_strided_u64 (uint64 + int64) padded 3D trans
 test "gpu: op_contract embedTakeTile refuses strided views on contiguous-only routes" {
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
     defer ctx.deinit();
-    defer qs.types.setMathOrder(null);
     const LS = test_operands.LayoutSpec;
 
-    qs.types.setMathOrder(.fast_lossless);
     {
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_5b01 });
         defer case.deinit();
@@ -2950,16 +2941,6 @@ fn elemTailRead(comptime T: type, arr: qs.mlx.mlx_array, n: usize) ![]const T {
     return (ptr orelse return error.TestUnexpectedResult)[0..n];
 }
 
-fn elemTailExpectKnownRed(comptime T: type, want_mlx: T, observed_red: T, got: T) !void {
-    if (got == want_mlx) return error.UnexpectedPassFlipToExpectEqual;
-    try std.testing.expectEqual(observed_red, got);
-}
-
-fn elemTailExpectKnownRedNan(observed_red: u32, got: f32) !void {
-    if (std.math.isNan(got)) return error.UnexpectedPassFlipToExpectEqual;
-    try std.testing.expectEqual(observed_red, @as(u32, @bitCast(got)));
-}
-
 test "gpu: #667 qs_elem_tail arange (i8, i16, i64, u8, u16, u64) positive/negative/stepped exact" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
@@ -3136,8 +3117,9 @@ test "gpu: #667 qs_elem_tail cum_axis_f32 (cumsum + cummax, all 4 reverse/inclus
             return if (cur >= prev) cur else prev;
         }
     }.combine;
-    // Current qs_cum_axis_f32 uses metal::fmax(prev, cur): drops NaN and keeps prev on == tie (#1190).
-    const kernelFmax = struct {
+    // Legacy metal::fmax(prev, cur) model (pre-#1190) used solely to verify that the NaN and +-0
+    // divergence lanes remain covered by the exact assertions below.
+    const legacyFmax = struct {
         fn combine(prev: f32, cur: f32) f32 {
             if (std.math.isNan(prev)) return cur;
             if (std.math.isNan(cur)) return prev;
@@ -3145,8 +3127,8 @@ test "gpu: #667 qs_elem_tail cum_axis_f32 (cumsum + cummax, all 4 reverse/inclus
         }
     }.combine;
 
-    var nan_red_hits: usize = 0;
-    var zero_red_hits: usize = 0;
+    var nan_exact_hits: usize = 0;
+    var zero_exact_hits: usize = 0;
     for ([_]bool{ false, true }) |rev| {
         for ([_]bool{ true, false }) |incl| {
             // cumsum: bit-exact on finite outputs, isNan on NaN outputs (#922).
@@ -3176,7 +3158,7 @@ test "gpu: #667 qs_elem_tail cum_axis_f32 (cumsum + cummax, all 4 reverse/inclus
                     }
                 };
             }
-            // cummax: bit-exact against stock MLX 0.33.0 CumMax::combine; #1190 NaN / +-0 divergences pinned with expectKnownRed.
+            // cummax: bit-exact against stock MLX 0.33.0 CumMax::combine (including NaN and +-0 ties, #1190).
             {
                 var out = m.mlx_array_new();
                 defer _ = m.mlx_array_free(out);
@@ -3184,7 +3166,7 @@ test "gpu: #667 qs_elem_tail cum_axis_f32 (cumsum + cummax, all 4 reverse/inclus
                 const got = try elemTailRead(f32, out, O * A * I);
                 for (0..O) |o| for (0..I) |inn| {
                     var acc_mlx: f32 = -std.math.inf(f32);
-                    var acc_obs: f32 = -std.math.inf(f32);
+                    var acc_legacy: f32 = -std.math.inf(f32);
                     for (0..A) |step| {
                         const k = if (rev) (A - 1 - step) else step;
                         const off = (o * A + k) * I + inn;
@@ -3196,39 +3178,31 @@ test "gpu: #667 qs_elem_tail cum_axis_f32 (cumsum + cummax, all 4 reverse/inclus
                             acc_mlx = mlxCumMax(src_h[off], acc_mlx);
                             break :blk prev;
                         };
-                        const obs_red = if (incl) blk: {
-                            acc_obs = kernelFmax(acc_obs, src_h[off]);
-                            break :blk acc_obs;
+                        const obs_legacy = if (incl) blk: {
+                            acc_legacy = legacyFmax(acc_legacy, src_h[off]);
+                            break :blk acc_legacy;
                         } else blk: {
-                            const prev = acc_obs;
-                            acc_obs = kernelFmax(acc_obs, src_h[off]);
+                            const prev = acc_legacy;
+                            acc_legacy = legacyFmax(acc_legacy, src_h[off]);
                             break :blk prev;
                         };
                         if (std.math.isNan(want_mlx)) {
-                            if (std.math.isNan(obs_red)) {
-                                try std.testing.expect(std.math.isNan(got[off]));
-                            } else {
-                                try elemTailExpectKnownRedNan(@bitCast(obs_red), got[off]);
-                                nan_red_hits += 1;
-                            }
+                            try std.testing.expectEqual(@as(u32, @bitCast(qnan)), @as(u32, @bitCast(got[off])));
+                            if (!std.math.isNan(obs_legacy)) nan_exact_hits += 1;
                         } else {
                             const want_bits: u32 = @bitCast(want_mlx);
-                            const obs_bits: u32 = @bitCast(obs_red);
+                            const legacy_bits: u32 = @bitCast(obs_legacy);
                             const got_bits: u32 = @bitCast(got[off]);
-                            if (want_bits == obs_bits) {
-                                try std.testing.expectEqual(want_bits, got_bits);
-                            } else {
-                                try elemTailExpectKnownRed(u32, want_bits, obs_bits, got_bits);
-                                zero_red_hits += 1;
-                            }
+                            try std.testing.expectEqual(want_bits, got_bits);
+                            if (want_bits != legacy_bits) zero_exact_hits += 1;
                         }
                     }
                 };
             }
         }
     }
-    try std.testing.expect(nan_red_hits > 0);
-    try std.testing.expect(zero_red_hits > 0);
+    try std.testing.expect(nan_exact_hits > 0);
+    try std.testing.expect(zero_exact_hits > 0);
     try case.finish();
 }
 

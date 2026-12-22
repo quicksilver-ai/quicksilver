@@ -93,6 +93,7 @@ const CoreModules = struct {
     op_contract: *std.Build.Module,
     qslifecycle: *std.Build.Module,
     lifecycle_handle: *std.Build.Module,
+    quickcache: *std.Build.Module,
     qsyaml: *std.Build.Module,
     devmatch: *std.Build.Module,
     quickdevice: *std.Build.Module,
@@ -148,6 +149,7 @@ const CoreModules = struct {
             self.op_contract,
             self.qslifecycle,
             self.lifecycle_handle,
+            self.quickcache,
             self.qsyaml,
             self.devmatch,
             self.quickdevice,
@@ -233,6 +235,15 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     if (opts.export_modules) {
         b.modules.put(b.allocator, b.dupe("qslifecycle"), qslifecycle_mod) catch @panic("OOM");
         b.modules.put(b.allocator, b.dupe("lifecycle_handle"), lifecycle_handle_mod) catch @panic("OOM");
+    }
+
+    const quickcache_dep = b.dependency("quickcache", .{
+        .target = opts.target,
+        .optimize = opts.optimize,
+    });
+    const quickcache_mod = quickcache_dep.module("quickcache");
+    if (opts.export_modules) {
+        b.modules.put(b.allocator, b.dupe("quickcache"), quickcache_mod) catch @panic("OOM");
     }
 
     const qsenv_dep = b.dependency("qsenv", .{
@@ -606,6 +617,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "capability", .module = capability_mod },
             .{ .name = "op_contract", .module = op_contract_mod },
             .{ .name = "lifecycle_handle", .module = lifecycle_handle_mod },
+            .{ .name = "quickcache", .module = quickcache_mod },
             .{ .name = "quickdevice", .module = qdev_mod },
             .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
             .{ .name = "quickgroup_elem", .module = kg_elem_mod },
@@ -671,6 +683,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 .{ .name = "capability", .module = capability_mod },
                 .{ .name = "op_contract", .module = op_contract_mod },
                 .{ .name = "lifecycle_handle", .module = lifecycle_handle_mod },
+                .{ .name = "quickcache", .module = quickcache_mod },
                 .{ .name = "quickdevice", .module = qdev_mod },
                 .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
                 .{ .name = "quickgroup_elem", .module = kg_elem_mod },
@@ -714,6 +727,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .op_contract = op_contract_mod,
         .qslifecycle = qslifecycle_mod,
         .lifecycle_handle = lifecycle_handle_mod,
+        .quickcache = quickcache_mod,
         .qsyaml = qsyaml_mod,
         .devmatch = devmatch_mod,
         .quickdevice = qdev_mod,
@@ -1506,6 +1520,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
+            .{ .name = "quickcache", .module = core.quickcache },
             .{ .name = "cabi_error", .module = cabi_error_mod },
         },
     });
@@ -1517,6 +1532,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
+            .{ .name = "quickcache", .module = core.quickcache },
             .{ .name = "cabi_error", .module = cabi_error_mod },
         },
     });
@@ -1700,6 +1716,20 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_qslifecycle.step);
     b.step("qslifecycle-test", "Run qslifecycle (Handle, SlotTable, Issuer, KillableRef) unit tests").dependOn(&run_qslifecycle.step);
 
+    const quickcache_suite_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickcache/src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickcache", .module = core.quickcache },
+            .{ .name = "qslifecycle", .module = qslifecycle_mod },
+        },
+    });
+    const quickcache_tests = addQsTest(b, "quickcache-test", quickcache_suite_mod, filters);
+    const run_quickcache = b.addRunArtifact(quickcache_tests);
+    test_step.dependOn(&run_quickcache.step);
+    b.step("quickcache-test", "Run quickcache (Ledger, RecurrentStateSlot, restorePoint) unit tests").dependOn(&run_quickcache.step);
+
     const op_contract_unit_tests = addQsTest(b, "op-contract-unit-test", op_contract_mod, filters);
     const run_op_contract_unit = b.addRunArtifact(op_contract_unit_tests);
     test_step.dependOn(&run_op_contract_unit.step);
@@ -1814,6 +1844,7 @@ pub fn build(b: *std.Build) void {
     qs_test_step.dependOn(&run_core_unit.step);
     qs_test_step.dependOn(&run_lifecycle_handle.step);
     qs_test_step.dependOn(&run_qslifecycle.step);
+    qs_test_step.dependOn(&run_quickcache.step);
     qs_test_step.dependOn(&run_op_contract_unit.step);
     qs_test_step.dependOn(&run_op_contract.step);
     qs_test_step.dependOn(op_contract_neg_step);
@@ -1980,6 +2011,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quickbatch", .module = qb_test_pkg_mod },
+            .{ .name = "quickcache", .module = core.quickcache },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
         },
@@ -3523,6 +3555,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_nax_bf16", .module = kg_nax_bf16_test_mod },
             .{ .name = "quickgroup_nax_int8", .module = kg_nax_int8_test_mod },
             .{ .name = "quickformats", .module = qf_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
             .{ .name = "precompiled_metallibs", .module = core.precompiled_metallibs },
             .{ .name = "fc_probe_metallib", .module = fc_probe_metallib_mod },
@@ -4461,13 +4494,13 @@ pub fn build(b: *std.Build) void {
             },
             .{
                 .name = "env-load-order-l4",
-                .filter = "ENV-O L4: getMathOrder first call honors QUICKSILVER_MATH_ORDER=mlx",
+                .filter = "ENV-O L4: defaultOrder first call honors QUICKSILVER_MATH_ORDER=mlx",
                 .env_name = "QUICKSILVER_MATH_ORDER",
                 .env_val = "mlx",
             },
             .{
                 .name = "env-load-order-l5",
-                .filter = "ENV-O L5: invalid env fails Context.init then getMathOrder returns InvalidEnvValue without panic",
+                .filter = "ENV-O L5: invalid env fails Context.init then defaultOrder returns InvalidEnvValue without panic",
                 .env_name = "QS_EAGER_V2",
                 .env_val = "yes",
             },

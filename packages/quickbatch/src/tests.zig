@@ -19,6 +19,7 @@
 const std = @import("std");
 const cabi_error = @import("cabi_error");
 const qb = @import("quickbatch");
+const qc = @import("quickcache");
 const c_abi = qb.c_abi;
 const Handle = qb.Handle;
 
@@ -766,7 +767,6 @@ test "quickbatch.c_abi: cabi_error auditExports, auditNonExportModule, and audit
     try std.testing.expect(report.getter_found);
     try std.testing.expectEqual(c_abi.exported_symbols.len, report.export_count);
 
-    try cabi_error.auditNonExportModule(@embedFile("restore_point.zig"));
     try cabi_error.auditNonExportModule(@embedFile("radix_cache.zig"));
     try cabi_error.auditNonExportModule(@embedFile("slot_pool.zig"));
     try cabi_error.auditNonExportModule(@embedFile("scheduler.zig"));
@@ -1533,4 +1533,9 @@ test "quickbatch (#1023): attention_only refuses non-zero SSM ids on all 4 entry
     try std.testing.expectEqual(@as(u32, 0), (try hpool.getConst(hh)).kv_len);
     try std.testing.expectEqual(@as(u32, 1), hpool.pageRefCount(hpid));
     try hpool.releaseImmediate(hh);
+
+    // 3. Single owner of StateKinds / restorePoint across quickbatch and quickcache (#409 Step 2A).
+    try std.testing.expect(qb.StateKinds == qc.StateKinds);
+    try std.testing.expect(qb.RecurrentCheckpoint == qc.RecurrentCheckpoint);
+    try std.testing.expect(qb.RestorePoint == qc.RestorePoint);
 }

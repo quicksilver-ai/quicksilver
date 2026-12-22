@@ -18,8 +18,9 @@
 //!   `qb_radix_*`, `qb_slot_*`, `qb_scheduler_*`).
 
 const lifecycle = @import("qslifecycle");
+const quickcache = @import("quickcache");
 
-pub const restore_point = @import("restore_point.zig");
+pub const restore_point = quickcache.restore_point;
 pub const radix_cache = @import("radix_cache.zig");
 pub const slot_pool = @import("slot_pool.zig");
 pub const scheduler = @import("scheduler.zig");

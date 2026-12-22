@@ -89,6 +89,42 @@ QS_KERNEL qs_probe_quant_i8_elem(
     out_q[idx] = qs_fwht::quant_i8_elem(qs_bits_to_f32(in_bits[idx]));
 }
 
+QS_KERNEL qs_probe_float_order_f32(
+    QS_BUF_IN(qs_u32, in_a, 0),
+    QS_BUF_IN(qs_u32, in_b, 1),
+    QS_BUF_OUT(qs_u32, out_4, 2),
+    QS_PARAM(QsOwnerProbeParams, p, 3)
+    QS_METAL_GRID2_ATTRS
+) {
+    const qs_u32 idx = QS_GRID2_X();
+    if (idx >= p.count) return;
+    const float a = qs_bits_to_f32(in_a[idx]);
+    const float b = qs_bits_to_f32(in_b[idx]);
+    const qs_u32 base = idx * 4u;
+    out_4[base + 0u] = qs_f32_to_bits(qs_fmax_mlx_ge(a, b));
+    out_4[base + 1u] = qs_f32_to_bits(qs_fmin_mlx_le(a, b));
+    out_4[base + 2u] = qs_f32_to_bits(qs_fmax_mlx_gt(a, b));
+    out_4[base + 3u] = qs_f32_to_bits(qs_fmin_mlx_lt(a, b));
+}
+
+QS_KERNEL qs_probe_simd32_minmax_mlx_f32(
+    QS_BUF_IN(qs_u32, in_rows, 0),
+    QS_BUF_OUT(qs_u32, out_2, 1),
+    QS_PARAM(QsOwnerProbeParams, p, 2)
+    QS_METAL_ATTRS
+) {
+    const qs_u32 row = QS_BLOCK_IDX_X();
+    const qs_u32 lane = QS_THREAD_IDX_X();
+    if (row >= p.count || lane >= 32u) return;
+    const float v = qs_bits_to_f32(in_rows[row * 32u + lane]);
+    const float mx = qs_simd32_max_mlx_f32(v);
+    const float mn = qs_simd32_min_mlx_f32(v);
+    if (lane == 0u) {
+        out_2[row * 2u + 0u] = qs_f32_to_bits(mx);
+        out_2[row * 2u + 1u] = qs_f32_to_bits(mn);
+    }
+}
+
 QS_KERNEL qs_probe_fp8_e4m3_encode(
     QS_BUF_IN(qs_u32, in_bits, 0),
     QS_BUF_OUT(qs_u8, out_codes, 1),

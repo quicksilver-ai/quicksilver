@@ -1,6 +1,6 @@
 # Quicksilver Architecture and ABI Guide
 
-**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against c0412d31 on 2026-12-22 (the qpk recipe sentence against cc360cf3, the Determinism Rules against fd33ab65). It describes the code on main, not plans. "We" is the Quicksilver maintainers. We checked the device configuration paragraph and the section 4 license and lock links against b272be84, and the backend status paragraph against 84df38f4, on 2026-12-22. We checked the `Tensor` row, the math mode rule in Precision Rules and the HSA term against da63d42b on 2026-12-22. We checked the Layer 3 operation paragraphs against 8b0c2aa6 on 2026-12-22. We checked the backend plugins diagram link and the load checks against 994d1177 on 2026-12-22. We checked the discovery file-check sentences against d19347a2 on 2026-12-22.
+**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against c0412d31 on 2026-12-22 (the qpk recipe sentence against cc360cf3, the Determinism Rules against fd33ab65). It describes the code on main, not plans. "We" is the Quicksilver maintainers. We checked the device configuration paragraph and the section 4 license and lock links against b272be84, and the backend status paragraph against 84df38f4, on 2026-12-22. We checked the `Tensor` row, the math mode rule in Precision Rules and the HSA term against da63d42b on 2026-12-22. We checked the Layer 3 operation paragraphs against 8b0c2aa6 on 2026-12-22. We checked the backend plugins diagram link and the load checks against 994d1177 on 2026-12-22. We checked the discovery file-check sentences against d19347a2 on 2026-12-22. We checked the `CommandBuffer` entry in the runtime object list and the backend plugins diagram against cbcb65dc on 2026-12-22.
 
 ## Summary
 
@@ -75,7 +75,7 @@ The loader never calls `dlclose` on a plugin after `qs_backend_plugin_init_v3` h
 
 An image is one loaded binary, such as a host program that links `libquicksilver`, or `libquickmetal.dylib`. Each image keeps its own copy of the Metal backend's C globals. Code in one image does not know the handles that another image created. So every operation on a backend handle must go through the vtable of the backend that created it. A native object, such as an external `MTLSharedEvent`, may cross images only when a caller passes it explicitly.
 
-Each runtime object that wraps a backend handle (`Device`, `Stream`, `Event`, `Pipeline`, `Buffer`, `Encoder`) stores the vtable that created it, and calls only that vtable. This holds for the native API and for `src/mlx_compat/mlx.zig`, which the `mlx_*` C exports use.
+Each runtime object that wraps a backend handle (`Device`, `Stream`, `Event`, `Pipeline`, `Buffer`, `CommandBuffer`, `Encoder`) stores the vtable that created it, and calls only that vtable. This holds for the native API and for `src/mlx_compat/mlx.zig`, which the `mlx_*` C exports use.
 
 <details>
 <summary>How zigcheck keeps this rule</summary>
@@ -129,7 +129,7 @@ The core runtime avoids per-step heap allocation and lazy graph construction.
 
 `quicksilver.llm` (`src/llm.zig`) is the native LLM interface. A `Step` records several operations into one command buffer. The [README](../README.md#native-llm-operations) shows its use, and [issue #111](https://github.com/quicksilver-ai/quicksilver/issues/111) tracks it.
 
-`src/ext/` also holds the serving extensions. `DoubleBufferedScheduler` (`src/ext/scheduler.zig`) overlaps CPU and GPU decode steps. `Registry` (`src/ext/plugin_registry.zig`) is the custom-op registry. It accepts registrations while it builds, then freezes, and its `shutdown` and `deinit` methods end it. The registry has no unregister, override or unload call. Host KV-cache state ownership lives in `src/kv/ledger.zig` (`quicksilver.kv.Ledger`).
+`src/ext/` also holds the serving extensions. `DoubleBufferedScheduler` (`src/ext/scheduler.zig`) overlaps CPU and GPU decode steps. `Registry` (`src/ext/plugin_registry.zig`) is the custom-op registry. It accepts registrations while it builds, then freezes, and its `shutdown` and `deinit` methods end it. The registry has no unregister, override or unload call. Host KV & recurrent cache ownership lives in `packages/quickcache` (`quickcache.Ledger`, re-exported as `quicksilver.kv.Ledger`).
 
 ---
 
@@ -181,7 +181,13 @@ Quicksilver checks numerical accuracy and repeatability before speed tuning.
 
 ### Math Order Selection
 
-`MathOrder` (`quicksilver.MathOrder`, `QsMathOrder`) selects one of two fixed reduction orders. The default, `fast_lossless`, uses Quicksilver's own order. The `mlx` order matches MLX, for parity checks against MLX. `QUICKSILVER_MATH_ORDER` sets the default ([ENVIRONMENT.md](ENVIRONMENT.md)). `setMathOrder` (`qs_ext_set_math_order`) overrides it at run time, and `null` (`-1` in C) restores it.
+`MathOrder` (`quicksilver.MathOrder`, `QsMathOrder`) selects one of two fixed reduction orders. The default, `fast_lossless` (`0`), uses Quicksilver's own order. The `mlx` order (`1`) matches stock MLX.
+
+Every op takes the order as a parameter (`order: MathOrder`); no op reads a process setting.
+
+- The `mlx_*` ABI always passes `.mlx` (`abi_order` in `src/mlx_compat/mlx.zig`), so it gives stock MLX 0.33.0's bits whatever the process default is (#562).
+- The native API has a process default: `fast_lossless` unless `QUICKSILVER_MATH_ORDER=mlx` is set ([ENVIRONMENT.md](ENVIRONMENT.md)). `setMathOrder` (`qs_ext_set_math_order`) overrides it at run time, and `null` (`-1` in C) restores it. `llm.Step` reads the default once in `Step.begin` and passes it to every op of the step.
+- `zigcheck` rows MO-1 and MO-2 hold this: only the owners read the default, and `mlx.zig` cannot name `fast_lossless` or the `fast` compile mode.
 
 ---
 

@@ -1569,6 +1569,7 @@ pub fn quantLinear(
     x: Tensor,
     w: QuantWeight,
     y: Tensor,
+    order: types.MathOrder,
 ) Error!void {
     const r = try quantLinearRoute(dev, w);
     const facts: op_contract.Facts(QuantLinearArg) = .init(.{
@@ -1580,9 +1581,9 @@ pub fn quantLinear(
     });
     const v = try op_contract.validate(&quant_linear_contract, r, &facts, w.format);
     switch (v.route) {
-        .bf16_nt => try ops.bf16GemmNt(dev, cache, enc, x, w.weight, y),
-        .bf16_nn => try ops.bf16GemmNn(dev, cache, enc, x, w.weight, y),
-        .q4_g64_affine => try ops.q4G64Gemm(dev, cache, enc, x, w.weight, w.scales.?, w.biases.?, y),
+        .bf16_nt => try ops.bf16GemmNt(dev, cache, enc, x, w.weight, y, order),
+        .bf16_nn => try ops.bf16GemmNn(dev, cache, enc, x, w.weight, y, order),
+        .q4_g64_affine => try ops.q4G64Gemm(dev, cache, enc, x, w.weight, w.scales.?, w.biases.?, y, order),
     }
 }
 
