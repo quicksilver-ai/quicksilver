@@ -25,6 +25,7 @@ OUTCOMES = {outcomes!r}
 STDERR_MSGS = {stderr_msgs!r}
 EXIT_CODE = {exit_code!r}
 ZIG_VERSION = {zig_version!r}
+STARTUP_DELAY_SECS = {startup_delay_secs!r}
 
 def send(tag, body=b""):
     sys.stdout.buffer.write(struct.pack("<II", tag, len(body)) + body)
@@ -39,6 +40,8 @@ def recv():
     return tag, body
 
 assert sys.argv[1:] == ["--listen=-"], f"bad args: {{sys.argv}}"
+if STARTUP_DELAY_SECS > 0:
+    time.sleep(STARTUP_DELAY_SECS)
 send(0, ZIG_VERSION.encode("utf-8"))
 
 while True:
@@ -68,7 +71,7 @@ while True:
         if action == "crash":
             os._exit(134)
         if action == "hang":
-            time.sleep(30)
+            time.sleep(60)
         status, log_errs, leaks = action
         flags = (status & 0x3) | ((log_errs & ((1 << 30) - 1)) << 3) | ((leaks & ((1 << 31) - 1)) << 33)
         send(4, struct.pack("<IQ", idx, flags))
@@ -83,6 +86,7 @@ def write_mock_binary(
     stderr_msgs: dict[int, str] | None = None,
     exit_code: int = 0,
     zig_version: str = "0.17.1",
+    startup_delay_secs: float = 0.0,
 ) -> pathlib.Path:
     p = td / name
     p.write_text(
@@ -92,6 +96,7 @@ def write_mock_binary(
             stderr_msgs=stderr_msgs or {},
             exit_code=exit_code,
             zig_version=zig_version,
+            startup_delay_secs=startup_delay_secs,
         ),
         encoding="utf-8",
     )
@@ -212,10 +217,14 @@ class RunGpuTestsUnit(unittest.TestCase):
         self.assertIn("FAIL: t_boom [crashed/exited early", res.stdout)
 
     def test_timeout_kills_hung_binary(self) -> None:
-        mock = write_mock_binary(self.td, "mock-hang", ["t_hang"], ["hang"])
+        # Simulate a slow mock startup (2 s) so a tight --timeout-secs that starves
+        # startup fails on <startup> instead of reaching t_hang.
+        mock = write_mock_binary(
+            self.td, "mock-hang", ["t_hang"], ["hang"], startup_delay_secs=2.0
+        )
         allow = self.td / "allow.txt"
         allow.write_text("", encoding="utf-8")
-        res = self._run("--binary", str(mock), "--allowlist", str(allow), "--timeout-secs", "1")
+        res = self._run("--binary", str(mock), "--allowlist", str(allow), "--timeout-secs", "10")
         self.assertEqual(res.returncode, 1)
         self.assertIn("FAIL: t_hang [timeout", res.stdout)
 
