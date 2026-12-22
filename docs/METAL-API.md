@@ -62,7 +62,7 @@ Inside Quicksilver, the `mlx_*` exports and the native operations call the same 
 
 ## Evidence and limits
 
-METAL-API.tsv comes from the pinned MLX-C header manifest, a Qwen4 plugin checkout and the TurboNAX commit from the plugin manifest (`aa0091957f28c48d1923234ad29e6eeda053dca2`). The plugin checkout is external and not pinned in this repository. To regenerate METAL-API.tsv, run this command from Quicksilver.
+METAL-API.tsv comes from the pinned MLX-C header manifest, a Qwen4 plugin checkout and the TurboNAX commit from the plugin manifest (`aa0091957f28c48d1923234ad29e6eeda053dca2`). The plugin checkout is external. This repository does not record which plugin revision produced the current METAL-API.tsv. To regenerate METAL-API.tsv, run this command from Quicksilver.
 
 ```sh
 python3 scripts/abi/scope.py <plugins-checkout>/plugins/qwen4_hint8 <turbonax-checkout> > docs/METAL-API.tsv
