@@ -249,7 +249,7 @@ kernel void qs_rms_norm_mlx_bf16(
             } else {
                 #pragma clang loop unroll(full)
                 for (uint i = 0u; i < 4u; ++i) {
-                    ov[i] = bfloat16_t(float(cached_x[i]) * inv_rms);
+                    ov[i] = bfloat16_t(1.0f) * bfloat16_t(float(cached_x[i]) * inv_rms);
                 }
             }
             *(device vec<bfloat16_t, 4>*)(o_row + base) = ov;
@@ -270,7 +270,124 @@ kernel void qs_rms_norm_mlx_bf16(
             for (uint i = 0u; i < 4u; ++i) {
                 const uint h = base + i;
                 if (h < p.H) {
-                    o_row[h] = bfloat16_t(float(x_row[h]) * inv_rms);
+                    o_row[h] = bfloat16_t(1.0f) * bfloat16_t(float(x_row[h]) * inv_rms);
+                }
+            }
+        }
+    }
+}
+
+kernel void qs_rms_norm_f16(
+    const device float16_t* x   [[buffer(0)]],
+    const device float16_t* w   [[buffer(1)]],
+    device float16_t* out       [[buffer(2)]],
+    constant QsRmsNormParams& p [[buffer(3)]],
+    uint tgid                   [[threadgroup_position_in_grid]],
+    uint tid                    [[thread_index_in_threadgroup]],
+    uint lane                   [[thread_index_in_simdgroup]],
+    uint sgi                    [[simdgroup_index_in_threadgroup]]) {
+    if (tgid >= p.M) return;
+    const device float16_t* x_row = x + size_t(tgid) * size_t(p.H);
+    device float16_t* o_row = out + size_t(tgid) * size_t(p.H);
+
+    threadgroup float sg_sums[8];
+    float sum_sq = 0.0f;
+    for (uint h = tid; h < p.H; h += 256u) {
+        const float v = float(x_row[h]);
+        sum_sq = metal::fma(v, v, sum_sq);
+    }
+    const float sg = simd_sum(sum_sq);
+    if (lane == 0u) sg_sums[sgi] = sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float total = 0.0f;
+        for (uint s = 0u; s < 8u; ++s) total += sg_sums[s];
+        sg_sums[0] = metal::rsqrt(total / float(p.H) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_rms = sg_sums[0];
+
+    if (p.has_weight != 0u) {
+        for (uint h = tid; h < p.H; h += 256u) {
+            o_row[h] = float16_t(float(x_row[h]) * inv_rms * float(w[h]));
+        }
+    } else {
+        for (uint h = tid; h < p.H; h += 256u) {
+            o_row[h] = float16_t(float(x_row[h]) * inv_rms);
+        }
+    }
+}
+
+// Exact MLX-order RMSNorm for FP16 (`QUICKSILVER_MATH_ORDER=mlx`):
+// matches MLX `rms_norm.metal` (`N_READS=4`, contiguous lane reads, non-FMA `acc += v * v`,
+// `simd_sum` reduction tree, `metal::precise::rsqrt`, and FP16 cast before weight multiply;
+// when `has_weight == 0`, multiplies by `float16_t(1.0f)` matching MLX's scalar-1 weight).
+kernel void qs_rms_norm_mlx_f16(
+    const device float16_t* x   [[buffer(0)]],
+    const device float16_t* w   [[buffer(1)]],
+    device float16_t* out       [[buffer(2)]],
+    constant QsRmsNormParams& p [[buffer(3)]],
+    uint tgid                   [[threadgroup_position_in_grid]],
+    uint tid                    [[thread_index_in_threadgroup]],
+    uint lsize                  [[threads_per_threadgroup]],
+    uint lane                   [[thread_index_in_simdgroup]],
+    uint sgi                    [[simdgroup_index_in_threadgroup]]) {
+    if (tgid >= p.M) return;
+    const device float16_t* x_row = x + size_t(tgid) * size_t(p.H);
+    device float16_t* o_row = out + size_t(tgid) * size_t(p.H);
+
+    threadgroup float local_sums[32];
+    threadgroup float local_inv_rms[1];
+
+    const uint stride = lsize * 4u;
+    float acc = 0.0f;
+    for (uint base = tid * 4u; base < p.H; base += stride) {
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint h = base + i;
+            if (h < p.H) {
+                const float v = float(x_row[h]);
+                acc += v * v;
+            }
+        }
+    }
+    acc = simd_sum(acc);
+    float inv_rms;
+    if (lsize <= 32u) {
+        inv_rms = simd_broadcast(metal::precise::rsqrt(acc / float(p.H) + p.eps), 0u);
+    } else {
+        if (sgi == 0u) local_sums[lane] = 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) local_sums[sgi] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgi == 0u) {
+            const float total = simd_sum(local_sums[lane]);
+            if (lane == 0u) {
+                local_inv_rms[0] = metal::precise::rsqrt(total / float(p.H) + p.eps);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        inv_rms = local_inv_rms[0];
+    }
+
+    if (p.has_weight != 0u) {
+        for (uint base = tid * 4u; base < p.H; base += stride) {
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                const uint h = base + i;
+                if (h < p.H) {
+                    o_row[h] = w[h] * float16_t(float(x_row[h]) * inv_rms);
+                }
+            }
+        }
+    } else {
+        for (uint base = tid * 4u; base < p.H; base += stride) {
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                const uint h = base + i;
+                if (h < p.H) {
+                    o_row[h] = float16_t(1.0f) * float16_t(float(x_row[h]) * inv_rms);
                 }
             }
         }
@@ -381,7 +498,7 @@ kernel void qs_rms_norm_mlx_f32(
             for (uint i = 0u; i < 4u; ++i) {
                 const uint h = base + i;
                 if (h < p.H) {
-                    o_row[h] = x_row[h] * inv_rms;
+                    o_row[h] = 1.0f * (x_row[h] * inv_rms);
                 }
             }
         }

@@ -753,7 +753,7 @@ pub const rms_norm_contract: op_contract.OpContract(
             .role = .buffer_ro,
             .required = true,
             .rank = op_contract.Rank.at_least_1,
-            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16, .float32 }),
             .dtype_as = null,
             .layout = .init(.{
                 .metal_fast = .row_contiguous,
@@ -766,22 +766,22 @@ pub const rms_norm_contract: op_contract.OpContract(
         .weight = .{
             .role = .buffer_ro,
             .required = false,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
+            .rank = op_contract.Rank.exact(1),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16, .float32 }),
             .dtype_as = @intFromEnum(RmsNormArg.x),
             .layout = .init(.{
                 .metal_fast = .row_contiguous,
                 .metal_mlx = .row_contiguous,
                 .cuda = .row_contiguous,
             }),
-            .extent = .at_least,
+            .extent = .exact,
             .in_place_with = null,
         },
         .out = .{
             .role = .buffer_rw,
             .required = true,
             .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16, .float32 }),
             .dtype_as = @intFromEnum(RmsNormArg.x),
             .layout = .init(.{
                 .metal_fast = .row_contiguous,
@@ -793,17 +793,17 @@ pub const rms_norm_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal_fast = &.{ "qs_rms_norm_bf16", "qs_rms_norm_f32" },
-        .metal_mlx = &.{ "qs_rms_norm_mlx_bf16", "qs_rms_norm_mlx_f32" },
+        .metal_fast = &.{ "qs_rms_norm_bf16", "qs_rms_norm_f16", "qs_rms_norm_f32" },
+        .metal_mlx = &.{ "qs_rms_norm_mlx_bf16", "qs_rms_norm_mlx_f16", "qs_rms_norm_mlx_f32" },
         .cuda = &.{ "qs_rms_norm_bf16", "qs_rms_norm_f32" },
     }),
     .dims = rmsNormDims,
 };
 
-fn rmsNormRoute(dev: Device) Error!RmsNormRoute {
+fn rmsNormRoute(dev: Device, x: Tensor) Error!RmsNormRoute {
     return switch (dev.vt.kind) {
         .metal => if (dev.isMlxMathOrder()) .metal_mlx else .metal_fast,
-        .cuda => if (dev.isMlxMathOrder()) Error.UnsupportedOperation else .cuda,
+        .cuda => if (dev.isMlxMathOrder()) Error.UnsupportedOperation else if (x.dtype == .float16) Error.InvalidDType else .cuda,
         .hip, .rdna4_hsa => Error.UnsupportedOperation,
     };
 }
@@ -828,6 +828,7 @@ fn dispatchRmsNormMetal(
     const is_mlx = v.route == .metal_mlx;
     const fn_name: [:0]const u8 = switch (x.dtype) {
         .bfloat16 => if (is_mlx) "qs_rms_norm_mlx_bf16" else "qs_rms_norm_bf16",
+        .float16 => if (is_mlx) "qs_rms_norm_mlx_f16" else "qs_rms_norm_f16",
         .float32 => if (is_mlx) "qs_rms_norm_mlx_f32" else "qs_rms_norm_f32",
         else => unreachable,
     };
@@ -839,9 +840,14 @@ fn dispatchRmsNormMetal(
     try enc.setTensor(out, 2);
     try enc.setValue(QsRmsNormParams, &params, 3);
     const tg_x: u32 = if (is_mlx) blk: {
+        // Match stock MLX normalization.cpp:74-81 (RMS_N_READS=4, RMS_LOOPED_LIMIT=4096):
+        // cap at pso.maxTotalThreadsPerThreadgroup() (never hardcoded 1024), aligned to
+        // 32-lane simdgroups and bounded by local_sums[32] (1024 threads).
+        const simd_cap: u32 = @min(@max((pso.maxTotalThreadsPerThreadgroup() / 32) * 32, 32), 1024);
+        if (v.dims.H > 4096) break :blk simd_cap;
         const needed = ceilDiv(v.dims.H, 4);
-        const simd_rounded = ceilDiv(needed, 32) * 32;
-        break :blk @min(@max(simd_rounded, 32), 1024);
+        const simd_rounded = @max(ceilDiv(needed, 32) * 32, 32);
+        break :blk @min(simd_rounded, simd_cap);
     } else 256;
     try enc.launchThreadgroups(ticket, .{ v.dims.M, 1, 1 }, .{ tg_x, 1, 1 });
 }
@@ -902,7 +908,7 @@ pub fn rmsNorm(
     out: Tensor,
     eps: f32,
 ) Error!void {
-    const r = try rmsNormRoute(dev);
+    const r = try rmsNormRoute(dev, x);
     const facts: op_contract.Facts(RmsNormArg) = .init(.{
         .x = x.facts(),
         .weight = if (weight) |w| w.facts() else null,
