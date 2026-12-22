@@ -10,7 +10,6 @@ const mv = qe.model_vtable;
 const sampler = qe.sampler;
 const runtime = qe.runtime;
 
-
 // ── Deterministic Mock Model Backend (`QsModelVtable`) ───────────────────────
 
 const MockSlot = struct {
@@ -1961,5 +1960,123 @@ test "quickengine R12: open, load_bytes, and context_for fail closed on non-empt
             try std.testing.expectEqual(abi.Verdict.Code.unsupported, cv.code);
             try std.testing.expect(std.mem.indexOf(u8, abi.items(u8, cv.why), "cuda_rms_threads") != null);
         }
+    }
+}
+
+test "quickengine e2e (#471): submit refuses invalid Sampling at request boundary with zero events" {
+    ensureMockRegistered();
+
+    const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
+    var th: TestHost = .{};
+    const host = th.host();
+    const o: abi.Open = .{
+        .model_dir = abi.Str.of("mock://nodraft"),
+        .model_type = .{},
+        .config_json = .{},
+        .context = 64,
+        .max_concurrent = 2,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    var info: abi.Info = undefined;
+    var v: abi.Verdict = .{};
+    const handle = eng.open(&o, &info, &v) orelse return error.OpenFailed;
+    defer eng.close(handle);
+
+    const prompt = [_]u32{ 1, 2 };
+    const nan = std.math.nan(f32);
+    const pos_inf = std.math.inf(f32);
+    const neg_inf = -std.math.inf(f32);
+    const bad_bias_nan = [_]abi.Bias{ .{ .token = 0, .bias = 1.0 }, .{ .token = 1, .bias = nan } };
+    const bad_bias_pos_inf = [_]abi.Bias{ .{ .token = 0, .bias = 1.0 }, .{ .token = 1, .bias = pos_inf } };
+    const bad_bias_neg_inf = [_]abi.Bias{ .{ .token = 0, .bias = 1.0 }, .{ .token = 1, .bias = neg_inf } };
+
+    const Case = struct {
+        sampling: abi.Sampling,
+        expected_field: []const u8,
+    };
+    const bad_cases = [_]Case{
+        // temperature: finite and >= 0
+        .{ .sampling = .{ .temperature = nan }, .expected_field = "temperature" },
+        .{ .sampling = .{ .temperature = pos_inf }, .expected_field = "temperature" },
+        .{ .sampling = .{ .temperature = neg_inf }, .expected_field = "temperature" },
+        .{ .sampling = .{ .temperature = -0.1 }, .expected_field = "temperature" },
+        // top_p: finite and in (0, 1]
+        .{ .sampling = .{ .top_p = nan }, .expected_field = "top_p" },
+        .{ .sampling = .{ .top_p = pos_inf }, .expected_field = "top_p" },
+        .{ .sampling = .{ .top_p = neg_inf }, .expected_field = "top_p" },
+        .{ .sampling = .{ .top_p = 0.0 }, .expected_field = "top_p" },
+        .{ .sampling = .{ .top_p = -0.5 }, .expected_field = "top_p" },
+        .{ .sampling = .{ .top_p = 1.01 }, .expected_field = "top_p" },
+        // Greedy temperature=0 must NOT bypass validation of other fields.
+        .{ .sampling = .{ .temperature = 0.0, .top_p = nan }, .expected_field = "top_p" },
+        // min_p: finite and in [0, 1]
+        .{ .sampling = .{ .min_p = nan }, .expected_field = "min_p" },
+        .{ .sampling = .{ .min_p = pos_inf }, .expected_field = "min_p" },
+        .{ .sampling = .{ .min_p = neg_inf }, .expected_field = "min_p" },
+        .{ .sampling = .{ .min_p = -0.01 }, .expected_field = "min_p" },
+        .{ .sampling = .{ .min_p = 1.01 }, .expected_field = "min_p" },
+        // repeat_penalty: finite and > 0
+        .{ .sampling = .{ .repeat_penalty = nan }, .expected_field = "repeat_penalty" },
+        .{ .sampling = .{ .repeat_penalty = pos_inf }, .expected_field = "repeat_penalty" },
+        .{ .sampling = .{ .repeat_penalty = neg_inf }, .expected_field = "repeat_penalty" },
+        .{ .sampling = .{ .repeat_penalty = 0.0 }, .expected_field = "repeat_penalty" },
+        .{ .sampling = .{ .repeat_penalty = -1.0 }, .expected_field = "repeat_penalty" },
+        // frequency_penalty & presence_penalty: finite
+        .{ .sampling = .{ .frequency_penalty = nan }, .expected_field = "frequency_penalty" },
+        .{ .sampling = .{ .frequency_penalty = pos_inf }, .expected_field = "frequency_penalty" },
+        .{ .sampling = .{ .frequency_penalty = neg_inf }, .expected_field = "frequency_penalty" },
+        .{ .sampling = .{ .presence_penalty = nan }, .expected_field = "presence_penalty" },
+        .{ .sampling = .{ .presence_penalty = pos_inf }, .expected_field = "presence_penalty" },
+        .{ .sampling = .{ .presence_penalty = neg_inf }, .expected_field = "presence_penalty" },
+        // logit_bias: non-null ptr when len > 0, and finite entries
+        .{ .sampling = .{ .logit_bias = .{ .ptr = null, .len = 1 } }, .expected_field = "logit_bias" },
+        .{ .sampling = .{ .logit_bias = abi.span(abi.Bias, &bad_bias_nan) }, .expected_field = "logit_bias" },
+        .{ .sampling = .{ .logit_bias = abi.span(abi.Bias, &bad_bias_pos_inf) }, .expected_field = "logit_bias" },
+        .{ .sampling = .{ .logit_bias = abi.span(abi.Bias, &bad_bias_neg_inf) }, .expected_field = "logit_bias" },
+    };
+
+    for (bad_cases, 0..) |tc, idx| {
+        var col: CollectedReq = .{};
+        const req: abi.Request = .{
+            .prompt = abi.span(u32, &prompt),
+            .max_tokens = 2,
+            .sampling = tc.sampling,
+        };
+        const rv = eng.submit(handle, @intCast(500 + idx), &req, col.sink());
+        try std.testing.expectEqual(abi.Verdict.Code.unsupported, rv.code);
+        try std.testing.expect(std.mem.indexOf(u8, abi.items(u8, rv.why), tc.expected_field) != null);
+        try std.testing.expectEqual(@as(usize, 0), col.n_events);
+    }
+
+    // Valid boundary values (including greedy 0.0, tiny positive 1e-45, min_p=1.0, finite bias) succeed.
+    const ok_bias = [_]abi.Bias{.{ .token = 3, .bias = 0.5 }};
+    const good_cases = [_]abi.Sampling{
+        .{ .temperature = 0.0 },
+        .{ .temperature = 1e-45 },
+        .{ .temperature = 1.0, .top_p = 1e-6, .min_p = 0.0 },
+        .{ .temperature = 1.0, .top_p = 1.0, .min_p = 1.0 },
+        .{
+            .temperature = 0.8,
+            .repeat_penalty = 0.5,
+            .frequency_penalty = -2.5,
+            .presence_penalty = 2.5,
+            .logit_bias = abi.span(abi.Bias, &ok_bias),
+        },
+    };
+    for (good_cases, 0..) |cfg, idx| {
+        var col: CollectedReq = .{};
+        const req: abi.Request = .{
+            .prompt = abi.span(u32, &prompt),
+            .max_tokens = 2,
+            .sampling = cfg,
+            .cache = .{ .cold = true, .keep = false },
+        };
+        try std.testing.expect(eng.submit(handle, @intCast(600 + idx), &req, col.sink()).isOk());
+        col.waitFinished();
+        try std.testing.expectEqual(abi.Reason.length, col.reason);
+        try std.testing.expectEqual(@as(usize, 2), col.emittedTokens().len);
     }
 }
