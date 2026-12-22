@@ -4729,3 +4729,142 @@ test "B18: completion-ID table exhaustion at 2048 in-flight CBs returns OutOfMem
     const ustatus: u32 = @bitCast(status);
     try std.testing.expect(std.c.W.IFEXITED(ustatus) and std.c.W.EXITSTATUS(ustatus) == 0);
 }
+
+test "#744: HoldList.appendOpen returns Error.Busy at MAX_OPEN / MAX_FOREIGN instead of panicking" {
+    const HoldList = qs.lifecycle.hold.HoldList;
+    const alloc = std.testing.allocator;
+
+    const NoopDrop = struct {
+        fn drop(_: *Hold) void {}
+    };
+
+    var led = qs.MemoryLedger.init(std.math.maxInt(u64));
+    defer led.deinit();
+    var dummy_q: u8 = 0;
+    const hc = try qs.HoldContext.createForQueue(@ptrCast(&dummy_q), null, null, null, &led);
+    defer hc.destroy();
+
+    // 1. Foreign HoldList cap: 511 distinct uncommitted CBs succeed, 512th returns Error.Busy
+    //    leaving both the Hold counters and the 512th HoldList unchanged; releasing one allows reuse.
+    {
+        var h = Hold.init(NoopDrop.drop, hc);
+        defer h.release();
+
+        const lists = try alloc.alloc(HoldList, Hold.MAX_OPEN);
+        defer {
+            for (lists) |*l| l.releaseAllOpen();
+            alloc.free(lists);
+        }
+        for (lists) |*l| {
+            l.* = .{};
+            try l.appendOpen(&h);
+        }
+        try std.testing.expectEqual(Hold.MAX_OPEN, h.openCount());
+        try std.testing.expectEqual(Hold.MAX_FOREIGN, h.foreignCount());
+        try std.testing.expectEqual(@as(u32, Hold.MAX_OPEN + 1), h.refCount());
+
+        // Deduplicated re-bind into an already-holding list still succeeds at cap.
+        try lists[0].appendOpen(&h);
+        try std.testing.expectEqual(Hold.MAX_OPEN, h.openCount());
+
+        // 512th distinct uncommitted CB must return Error.Busy without modifying h or extra_list.
+        var extra_list: HoldList = .{};
+        defer extra_list.releaseAllOpen();
+        try std.testing.expectError(qs.Error.Busy, extra_list.appendOpen(&h));
+        try std.testing.expectEqual(@as(usize, 0), extra_list.count());
+        try std.testing.expect(!extra_list.contains(&h));
+        try std.testing.expectEqual(Hold.MAX_OPEN, h.openCount());
+        try std.testing.expectEqual(Hold.MAX_FOREIGN, h.foreignCount());
+        try std.testing.expectEqual(@as(u32, Hold.MAX_OPEN + 1), h.refCount());
+
+        // Overflow-storage HoldList branch must also fail atomically without mutating overflow.
+        var dummy_holds: [20]Hold = undefined;
+        for (&dummy_holds) |*dh| dh.* = Hold.init(NoopDrop.drop, hc);
+        defer for (&dummy_holds) |*dh| dh.release();
+        var overflow_list: HoldList = .{};
+        defer overflow_list.releaseAllOpen();
+        for (&dummy_holds) |*dh| try overflow_list.appendOpen(dh);
+        const before_overflow = overflow_list.count();
+        try std.testing.expectError(qs.Error.Busy, overflow_list.appendOpen(&h));
+        try std.testing.expectEqual(before_overflow, overflow_list.count());
+        try std.testing.expect(!overflow_list.contains(&h));
+
+        // Releasing one open hold drops open_holds to 510, allowing extra_list to bind cleanly.
+        lists[0].releaseAllOpen();
+        try std.testing.expectEqual(@as(u32, Hold.MAX_OPEN - 1), h.openCount());
+        try extra_list.appendOpen(&h);
+        try std.testing.expectEqual(Hold.MAX_OPEN, h.openCount());
+        try std.testing.expect(extra_list.contains(&h));
+    }
+
+    // 2. Timeline HoldList cap: 511 distinct timeline CBs succeed (foreign == 0), 512th returns Error.Busy.
+    {
+        var h = Hold.init(NoopDrop.drop, hc);
+        defer h.release();
+
+        const lists = try alloc.alloc(HoldList, Hold.MAX_OPEN);
+        defer {
+            for (lists) |*l| l.releaseAllOpen();
+            alloc.free(lists);
+        }
+        for (lists) |*l| {
+            l.* = .{ .is_timeline = true };
+            try l.appendOpen(&h);
+        }
+        try std.testing.expectEqual(Hold.MAX_OPEN, h.openCount());
+        try std.testing.expectEqual(@as(u32, 0), h.foreignCount());
+
+        var extra_tl: HoldList = .{ .is_timeline = true };
+        defer extra_tl.releaseAllOpen();
+        try std.testing.expectError(qs.Error.Busy, extra_tl.appendOpen(&h));
+        try std.testing.expectEqual(@as(usize, 0), extra_tl.count());
+        try std.testing.expectEqual(Hold.MAX_OPEN, h.openCount());
+    }
+
+    // 3. Independent MAX_FOREIGN cap: 100 in-flight committed foreign CBs + 411 open foreign CBs
+    //    saturates foreign_holds (511) while open_holds is only 411; 412th open foreign CB returns
+    //    Error.Busy, while a timeline CB (which does not increment foreign_holds) still succeeds.
+    {
+        var h = Hold.init(NoopDrop.drop, hc);
+        defer h.release();
+
+        const committed_n: usize = 100;
+        const committed = try alloc.alloc(HoldList, committed_n);
+        defer {
+            for (committed) |*l| l.releaseAllGpu(hc);
+            alloc.free(committed);
+        }
+        for (committed) |*l| {
+            l.* = .{};
+            try l.appendOpen(&h);
+            l.promoteAllOpenToGpu();
+        }
+        try std.testing.expectEqual(@as(u32, 0), h.openCount());
+        try std.testing.expectEqual(@as(u32, committed_n), h.gpuCount());
+        try std.testing.expectEqual(@as(u32, committed_n), h.foreignCount());
+
+        const rem_foreign: usize = Hold.MAX_FOREIGN - committed_n;
+        const open_foreign = try alloc.alloc(HoldList, rem_foreign);
+        defer {
+            for (open_foreign) |*l| l.releaseAllOpen();
+            alloc.free(open_foreign);
+        }
+        for (open_foreign) |*l| {
+            l.* = .{};
+            try l.appendOpen(&h);
+        }
+        try std.testing.expectEqual(@as(u32, rem_foreign), h.openCount());
+        try std.testing.expectEqual(Hold.MAX_FOREIGN, h.foreignCount());
+
+        var extra_foreign: HoldList = .{};
+        defer extra_foreign.releaseAllOpen();
+        try std.testing.expectError(qs.Error.Busy, extra_foreign.appendOpen(&h));
+        try std.testing.expectEqual(@as(usize, 0), extra_foreign.count());
+
+        var tl_ok: HoldList = .{ .is_timeline = true };
+        defer tl_ok.releaseAllOpen();
+        try tl_ok.appendOpen(&h);
+        try std.testing.expectEqual(@as(u32, rem_foreign + 1), h.openCount());
+        try std.testing.expectEqual(Hold.MAX_FOREIGN, h.foreignCount());
+    }
+}
