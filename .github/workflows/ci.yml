@@ -396,6 +396,7 @@ jobs:
           python3 -I scripts/ci/run-gpu-tests.py \
             --binary ./zig-out/bin/quicksilver-gpu-test \
             --allowlist src/gpu_tests_skip_allowlist.txt \
+            --host-dependent-tsv scripts/abi/parity-host-dependent.tsv \
             --summary-out "$RUNNER_TEMP/gpu-test-summary.txt" \
             --log-out "$RUNNER_TEMP/gpu-test.log"
 
@@ -413,6 +414,7 @@ jobs:
           python3 -I scripts/ci/run-gpu-tests.py \
             --binary ./zig-out/bin/quicksilver-gpu-test \
             --allowlist src/gpu_tests_skip_allowlist.txt \
+            --host-dependent-tsv scripts/abi/parity-host-dependent.tsv \
             --require-test "gpu_tests.runtime.test.gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayGraph + SharedEvent" \
             --require-test "gpu_tests.runtime.test.gpu: Wave 3B NativeGraph multi-round output lifetime & self-feedback 0-ULP vs PG=0" \
             --require-test "gpu_tests.runtime.test.gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse convergence, raw dual-handle refusal)" \
