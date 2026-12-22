@@ -1,26 +1,25 @@
 # Metal API scope after the Qwen4 port
 
-**Status:** scope page for quicksilver-ai/quicksilver main, checked against 300a6b5e on 2026-12-21.
+**Status:** scope page for quicksilver-ai/quicksilver main, checked against 0014d114 on 2026-12-21.
 
 **Release decision:** protect the Qwen4 path and keep the current native API stable. Add new inference operations when a model or application needs them. Inference needs no additional package or runtime dependency. The [Metal backend policy](QWEN4-PORT.md#metal-backend-policy) owns the fallback rule.
 
-[Coverage table](MLX-COVERAGE.tsv) · [Scope scan](METAL-API.tsv) · [Qwen4 architecture](QWEN4-PORT.md) · [Metal epic](METAL-EPIC.md)
+[Coverage table](MLX-COVERAGE.tsv) · [Qwen4 architecture](QWEN4-PORT.md) · [Metal epic](METAL-EPIC.md)
 
 ## Symbol tables
 
-[exports.zig](../src/mlx_compat/exports.zig), which `scripts/abi/generate.py` writes, owns the list of names that Quicksilver exports. [MLX-COVERAGE.tsv](MLX-COVERAGE.tsv) owns the scope, signatures, tests and parity kind of each upstream name. The other two tables are inputs or snapshots:
+[exports.zig](../src/mlx_compat/exports.zig), which `scripts/abi/generate.py` writes, owns the list of names that Quicksilver exports. [MLX-COVERAGE.tsv](MLX-COVERAGE.tsv) owns the scope, signatures, tests and parity kind of each upstream name. Both tables are checked in CI:
 
 | Table | What it holds | CI check |
 |---|---|---|
 | [MLX-COVERAGE.tsv](MLX-COVERAGE.tsv) (owner) | Scope, signatures, tests and parity kind for each upstream name, plus a copy of the export status | [check-mlx-abi.sh](../scripts/check-mlx-abi.sh) fails when its export column differs from the exports. |
 | [METAL-TESTS.tsv](METAL-TESTS.tsv) | The test sources and parity cases for each export | `parity.py --check` fails on a stale test map or an export with no test call. |
-| [METAL-API.tsv](METAL-API.tsv) | A dated planning snapshot (2026-12-15) of the scope scan from the Qwen4 plugin and TurboNAX. It has no export column and is not kept current. | None. |
 
 CI runs both checks in the macOS CI job ([METAL-EPIC.md](METAL-EPIC.md#outcome-and-evidence-status) says when it runs).
 
 ## Scope actions
 
-METAL-API.tsv has one row for each name in the pinned MLX-C header manifest ([mlx-c.tsv](../scripts/abi/mlx-c.tsv)). The Action column uses the `action()` values of [scope.py](../scripts/abi/scope.py). To count the rows for each action, run `tail -n +2 docs/METAL-API.tsv | cut -f2 | sort | uniq -c`.
+[scope.py](../scripts/abi/scope.py) classifies each name in the pinned MLX-C header manifest ([mlx-c.tsv](../scripts/abi/mlx-c.tsv)) using the `action()` values below. No static snapshot TSV is checked into the repository because the plugin and TurboNAX inputs live in external checkouts.
 
 TurboNAX is the external library of Metal kernels that the Qwen4 plugin uses. Its commit comes from the plugin manifest.
 
@@ -28,7 +27,7 @@ TurboNAX is the external library of Metal kernels that the Qwen4 plugin uses. It
 |---|---|
 | protect-qwen | The Qwen4 plugin calls the name, Quicksilver exports it natively and the SDK wrapper delegates it to Quicksilver. Require wrapper coverage and regression evidence. |
 | review-qwen | The Qwen4 plugin calls the name, but Quicksilver does not export it or the SDK wrapper does not delegate it. Review it before the model ships. |
-| retain-native | Keep the existing exports. The `turbonax_files` and `sdk_direct` columns show which rows have TurboNAX references, SDK references or neither. Check external C callers before you consider a removal. |
+| retain-native | Keep the existing exports. In `scope.py` output, the `turbonax_files` and `sdk_direct` columns show which rows have TurboNAX references, SDK references or neither. Check external C callers before you consider a removal. |
 | inference-extension | Native entry points with targeted Metal tests. |
 | next-model | An inference name that a later model may need. Quicksilver does not export it yet. |
 | mlx-non-llm | Leave FFT, general linear algebra, signal windows and training transforms with upstream MLX for non-LLM callers. This is a candidate list, not automatic dispatch. |
@@ -47,7 +46,7 @@ python3 scripts/abi/check-model.py --exports-lib zig-out/lib/libquicksilver.dyli
 
 [check-model.py](../scripts/abi/check-model.py) prints `missing native <name>` for each link-time `mlx_*` reference that the library does not export. The checker fails closed on missing tools, source files as input, binaries with no `mlx_*` symbols and dynamic-loader symbols. It does not see runtime name lookups inside other libraries. You must review aliases, wrapper branches, inline tests and indirect dispatch separately. Run the native checks below before you approve a new use. Keep the Qwen4 plugin and its existing optimized paths independent of these additions.
 
-The plugin SDK wrapper (`sdk_mlx_wrap.zig` in the Qwen4 plugin) returns an explicit error for some names in zero-MLX mode. The `sdk_rejects_zero_mode` column marks these names. None of them is in the direct Qwen4 call inventory. At the snapshot, Quicksilver exported some of them, for example layer norm and both FP8 conversions, but the SDK still rejected them. Keep explicit failures visible. A rejected `mlx_load_safetensors` call agrees with the port's native weight source.
+The plugin SDK wrapper (`sdk_mlx_wrap.zig` in the Qwen4 plugin) returns an explicit error for some names in zero-MLX mode. An on-demand `scope.py` scan reports those names in its `sdk_rejects_zero_mode` column; this repository does not check in or assert a scan result. Keep explicit failures visible. A rejected `mlx_load_safetensors` call agrees with the port's native weight source.
 
 ## Fallback rules for this API
 
@@ -62,13 +61,13 @@ Inside Quicksilver, the `mlx_*` exports and the native operations call the same 
 
 ## Evidence and limits
 
-METAL-API.tsv comes from the pinned MLX-C header manifest, a Qwen4 plugin checkout and the TurboNAX commit from the plugin manifest (`aa0091957f28c48d1923234ad29e6eeda053dca2`). The plugin checkout is external. This repository does not record which plugin revision produced the current METAL-API.tsv. To regenerate METAL-API.tsv, run this command from Quicksilver.
+`scripts/abi/scope.py` prints an on-demand TSV to standard output with one row for each pinned MLX-C header manifest name and the columns `symbol`, `action`, `sdk_direct`, `sdk_rejects_zero_mode`, `qwen_files`, and `turbonax_files`. Run it against external Qwen4 plugin and TurboNAX checkouts with the command below.
 
 ```sh
-python3 scripts/abi/scope.py <plugins-checkout>/plugins/qwen4_hint8 <turbonax-checkout> > docs/METAL-API.tsv
+python3 scripts/abi/scope.py <plugins-checkout>/plugins/qwen4_hint8 <turbonax-checkout>
 ```
 
-The scan counts direct Zig calls through `mlx.` and `qs_mlx.` in the plugin sources. It also finds wrapper delegation, explicit refusals and TurboNAX references. For the plugin column, the scan skips test files, the SDK wrapper, host Metal launch and bridge internals. Inline tests and inactive paths can still appear. Indirect dispatch, aliases and runtime frequencies need tracing. The TurboNAX column covers the whole library, including code outside Qwen4. A `-` in a file column or a `0` in a flag column means that the scan found no matching pattern.
+The scan counts direct Zig calls through `mlx.` and `qs_mlx.` in the plugin sources. It also finds wrapper delegation (`sdk_direct`), explicit refusals (`sdk_rejects_zero_mode`) and TurboNAX references (`turbonax_files`). For the `qwen_files` column, the scan skips test files, the SDK wrapper, host Metal launch and bridge internals. Inline tests and inactive paths can still appear. Indirect dispatch, aliases and runtime frequencies need tracing. The `turbonax_files` column covers the whole library, including code outside Qwen4. A `-` in `qwen_files` or `turbonax_files`, or a `0` in `sdk_direct` or `sdk_rejects_zero_mode`, means that the scan found no matching pattern.
 
 ## Native verification
 

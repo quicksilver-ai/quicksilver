@@ -36,8 +36,8 @@ This page covers qpk 0.6.0 (`packages/quickpack/quickpack.yaml`) and Quickdevice
 The release workflow, [release-qpk.yml](../.github/workflows/release-qpk.yml), applies these rules:
 
 - A release needs passing receipts from the same run, attempt and commit (`scripts/verify-qpk-receipts.py`). Rerun all jobs together when you repeat qualification.
-- The `qualify` job and the `publish` job both run `scripts/verify-qpk-receipts.py`. The `publish` job records its result in `provenance.json`.
-- The Zig distribution hashes are pinned in `scripts/ci/pins.tsv`. If you set the repository variables `QPK_ZIG_MAC_ARM64_SHA256`, `QPK_ZIG_LINUX_X64_SHA256` and `QPK_ZIG_LINUX_ARM64_SHA256`, each must match its pin.
+- The `qualify` job and the `publish` job both run `scripts/verify-qpk-receipts.py`. The `publish` job records that output in `provenance.json`.
+- `scripts/ci/pins.tsv` pins the Zig distribution hashes. If you set the repository variables `QPK_ZIG_MAC_ARM64_SHA256`, `QPK_ZIG_LINUX_X64_SHA256` and `QPK_ZIG_LINUX_ARM64_SHA256`, each must match its pin.
 - Set the secret `QPK_SIGNING_KEY_PEM` and the variable `QPK_RELEASE_PUBLIC_PEM` on the protected `qpk-release` environment.
 - The signing step of the `publish` job writes `dist/release.pem` from `QPK_RELEASE_PUBLIC_PEM`. It checks the key's SPKI SHA-256 against the pin in `scripts/install-qpk.sh`.
 - The same step writes `SHA256SUMS` and signs it. `SHA256SUMS` covers each native archive, the source archive, `provenance.json`, `install-qpk.sh` and `release.pem`. The step then checks `SHA256SUMS.sig` with `openssl dgst -verify`.
@@ -87,16 +87,17 @@ Always use the `install-qpk.sh` from the release tag that you install. The insta
    - Review the build script and its source.
    - Run `qpk approve <name>` with the same `--endpoint` or `--device` as the install. Use the name that the refusal message prints. The command writes a permit and stages the inputs. It runs no build and activates nothing.
    - Run `qpk install --allow-builds` to run the approved builds.
-3. These approval rules apply:
+
+   These approval rules apply:
    - Each direct or transitive package that has a build needs its own permit.
    - A permit is a machine-local file. qpk never takes a permit from a downloaded lock, manifest or package (`packages/quickpack/src/approval.zig`).
-   - A change to the build command, a patch, the source, the target, the prepared files, `PATH` or the declared adapter variables needs a new approval (`digest` in `approval.zig`).
+   - A permit covers the build command, the patches, the source, the prepared files and the target (`digest` in `approval.zig`). It also covers the project directory, `PATH` and the declared adapter variables. A change to any of these inputs, for example a moved project, needs a new approval.
    - A build runs with the operating-system permissions of the calling user. [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#fetch-scan-and-build) says where qpk stores permits and describes the build environment.
-4. Run `qpk tree` and `qpk verify`. `qpk install --frozen` reproduces a complete lock and fails if the result changes it. `qpk install --offline` uses only the populated store and makes no network request. A store miss fails.
-5. If an upgrade fails, run `qpk verify` and `qpk tree` before you change anything. `qpk rollback` restores the previous complete install and lock without network access. Then restore the matching manifest and patch files from version control and run `qpk verify` again. `qpk runtime rollback <version>` rolls back runtime versions separately.
-6. Run one `qpk` command at a time per project and store. qpk does not detect two commands that run at once. Every command that opens the project generation runs crash recovery first (`openGeneration` in `packages/quickpack/src/fetcher.zig`). `qpk scan` runs the same recovery through a read-only view. A failed or interrupted `add`, `remove` or `install <spec>` does not change `quickpack.yaml`.
+3. Run `qpk tree` and `qpk verify`. `qpk install --frozen` reproduces a complete lock and fails if the result changes it. `qpk install --offline` uses only the populated store and makes no network request. A store miss fails.
+4. If an upgrade fails, run `qpk verify` and `qpk tree` before you change anything. `qpk rollback` restores the previous complete install and lock without network access. Then restore the matching manifest and patch files from version control and run `qpk verify` again. `qpk runtime rollback <version>` rolls back runtime versions separately.
+5. Run one `qpk` command at a time per project and store. qpk does not detect two commands that run at once. Every command that opens the project generation runs crash recovery first (`openGeneration` in `packages/quickpack/src/fetcher.zig`). `qpk scan` runs the same recovery through a read-only view. A failed or interrupted `add`, `remove` or `install <spec>` does not change `quickpack.yaml`.
 
-These checks do not certify execution of arbitrary upstream builds, native AMD or NVIDIA hardware, or isolation between incompatible native libraries in the same process.
+Run `qpk gc --dry-run` to see which history slots `qpk gc` would remove. `qpk gc` keeps the active rollback chain. To keep another slot, create a `.pin` file in its `store/` directory (`.qpk-history/<id>/store/.pin`, `packages/quickpack/src/gc.zig`).
 
 Patches use strict `git apply -p1` rules. The [patching guide](QUICKPACK-PATCHES.md#unified-diff-format) owns those rules and the command that regenerates a refused patch.
 
@@ -113,7 +114,7 @@ qpk add "https://example.org/LICENSE#sha256=$LICENSE_SHA256" --name terms
 ```
 
 - A direct URL must use HTTPS (`classifyCurlUrl` in `packages/quickpack/src/tools.zig`). qpk also accepts plain HTTP to `127.0.0.1`, for local test fixtures.
-- Each direct URL needs a 64-digit SHA-256 from the publisher in its `#sha256=` fragment.
+- Each direct URL needs a 64-digit SHA-256 from the publisher (`requireContentPin` in `fetcher.zig`). Give it in the `#sha256=` fragment, with `qpk add --sha256`, or as `sha256:` in `quickpack.yaml`.
 - For an archive, the SHA-256 is the digest of the downloaded archive file, and qpk checks it before extraction. A pin of the extracted tree fails this check. Replace it with the publisher's archive digest.
 - A direct file needs license evidence, for example an SPDX header in a supported text file.
 - The archive form (`archive//subdir`) extracts only the named subdirectory.
@@ -121,7 +122,7 @@ qpk add "https://example.org/LICENSE#sha256=$LICENSE_SHA256" --name terms
 - That failure comes after the download staging directory exists, but before qpk creates any extraction staging directory.
 - When a source needs other bounds, set `limits: {entries: N, bytes: N}` on the dependency in `quickpack.yaml`. qpk validates the values and records them in `quickpack.lock`.
 - qpk copies local directories, so edits to the installed copy do not change the source.
-- After `qpk install <name>`, run an unfiltered `qpk install` before a frozen replay.
+- After `qpk install <name>`, complete the lock as step 1 of [Upgrade and recover](#upgrade-and-recover) says before a frozen replay.
 
 ## Reproduce acceptance
 
@@ -134,4 +135,6 @@ After you build both tools, run `scripts/ci/run-test scripts/test-qpk-acceptance
 
 The CI rehearsal uploads one receipt per platform. The installer test, `scripts/test-qpk-installer.sh`, signs its staged release with throwaway keys and never publishes a release.
 
-Run `qpk gc --dry-run` to see which history slots `qpk gc` would remove. `qpk gc` keeps the active rollback chain. To keep another slot, create a `.pin` file in its `store/` directory (`.qpk-history/<id>/store/.pin`, `packages/quickpack/src/gc.zig`). To test crash and full-disk handling, run `scripts/ci/run-test scripts/check-qpk-recovery.sh`. It builds a separate qpk with fault injection.
+To test crash and full-disk handling, run `scripts/ci/run-test scripts/check-qpk-recovery.sh`. It builds a separate qpk with fault injection.
+
+The rehearsal and these acceptance tests do not certify execution of arbitrary upstream builds, native AMD or NVIDIA hardware, or isolation between incompatible native libraries in the same process.

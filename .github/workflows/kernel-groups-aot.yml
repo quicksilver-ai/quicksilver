@@ -1,5 +1,5 @@
 name: Kernel Groups AOT
-on:
+"on":
   pull_request:
     paths:
       - 'packages/groups/rdna_*/**'

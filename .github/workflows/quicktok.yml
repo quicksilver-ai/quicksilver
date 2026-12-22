@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 name: Quicktok
 
-on:
+"on":
   pull_request:
     paths:
       - 'packages/quicktok/**'

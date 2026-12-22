@@ -910,9 +910,15 @@ test "registry_lifecycle: P38 write-once backend plugin slot returns AlreadyLoad
         \\
     ++ FAKE_COPYOUT_INIT;
 
-    const path_a = try compileSharedC(allocator, &tmp, root, "fake_backend_hip_a", backend_a_src);
+    try tmp.dir.createDirPath(std.testing.io, "fake_backend_hip_a");
+    try tmp.dir.createDirPath(std.testing.io, "fake_backend_hip_b");
+    const rel_a = try std.fmt.allocPrint(allocator, "fake_backend_hip_a/libquickhip{s}", .{dylibSuffix()});
+    defer allocator.free(rel_a);
+    const rel_b = try std.fmt.allocPrint(allocator, "fake_backend_hip_b/libquickhip{s}", .{dylibSuffix()});
+    defer allocator.free(rel_b);
+    const path_a = try compileSharedCWithFilename(allocator, &tmp, root, "fake_backend_hip_a.c", rel_a, backend_a_src);
     defer allocator.free(path_a);
-    const path_b = try compileSharedC(allocator, &tmp, root, "fake_backend_hip_b", backend_b_src);
+    const path_b = try compileSharedCWithFilename(allocator, &tmp, root, "fake_backend_hip_b.c", rel_b, backend_b_src);
     defer allocator.free(path_b);
 
     const first_kind = try qs.BackendRegistry.loadBackendPlugin(path_a);
@@ -1019,7 +1025,10 @@ test "registry_lifecycle (#427): real dlopen loadBackendPluginRecorded supersede
         \\};
         \\
     ++ FAKE_COPYOUT_INIT;
-    const path = try compileSharedC(allocator, &tmp, root, "fake_backend_cuda_427", cuda_src);
+    try tmp.dir.createDirPath(std.testing.io, "fake_backend_cuda_427");
+    const cuda_427_rel = try std.fmt.allocPrint(allocator, "fake_backend_cuda_427/libquickcuda{s}", .{dylibSuffix()});
+    defer allocator.free(cuda_427_rel);
+    const path = try compileSharedCWithFilename(allocator, &tmp, root, "fake_backend_cuda_427.c", cuda_427_rel, cuda_src);
     defer allocator.free(path);
 
     const loaded_kind = try reg.loadBackendPluginRecorded(path);
@@ -1431,7 +1440,10 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-4; incomplete/bad-ABI
             \\};
             \\
         ++ FAKE_COPYOUT_INIT;
-        const metal_bad_size_path = try compileSharedC(allocator, &tmp, root, "opaque_metal_bad_size", metal_bad_size_src);
+        try tmp.dir.createDirPath(std.testing.io, "opaque_metal_bad_size");
+        const bad_size_out = try std.fmt.allocPrint(allocator, "opaque_metal_bad_size/libquickmetal{s}", .{dylibSuffix()});
+        defer allocator.free(bad_size_out);
+        const metal_bad_size_path = try compileSharedCWithFilename(allocator, &tmp, root, "opaque_metal_bad_size.c", bad_size_out, metal_bad_size_src);
         defer allocator.free(metal_bad_size_path);
         try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPluginRecorded(metal_bad_size_path));
         try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginAbiMismatch), reg.loadFailureError(.metal));
@@ -1486,7 +1498,10 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-4; incomplete/bad-ABI
             \\    return 0;
             \\}
         ;
-        const bad_abi_path = try compileSharedC(allocator, &tmp, root, "pg0_bad_abi", bad_abi_src);
+        try tmp.dir.createDirPath(std.testing.io, "pg0_bad_abi");
+        const bad_abi_rel = try std.fmt.allocPrint(allocator, "pg0_bad_abi/libquickcuda{s}", .{dylibSuffix()});
+        defer allocator.free(bad_abi_rel);
+        const bad_abi_path = try compileSharedCWithFilename(allocator, &tmp, root, "pg0_bad_abi.c", bad_abi_rel, bad_abi_src);
         defer allocator.free(bad_abi_path);
 
         const cuda_loaded_before = reg.isDynamicallyLoaded(.cuda);
@@ -1522,7 +1537,10 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-4; incomplete/bad-ABI
             \\    return 0;
             \\}
         ;
-        const abi3_path = try compileSharedC(allocator, &tmp, root, "pg_v1_legacy_abi3", abi3_src);
+        try tmp.dir.createDirPath(std.testing.io, "pg_v1_legacy_abi3");
+        const abi3_rel = try std.fmt.allocPrint(allocator, "pg_v1_legacy_abi3/libquickcuda{s}", .{dylibSuffix()});
+        defer allocator.free(abi3_rel);
+        const abi3_path = try compileSharedCWithFilename(allocator, &tmp, root, "pg_v1_legacy_abi3.c", abi3_rel, abi3_src);
         defer allocator.free(abi3_path);
 
         try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPluginRecorded(abi3_path));
@@ -1546,7 +1564,10 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-4; incomplete/bad-ABI
             \\};
             \\
         ++ FAKE_COPYOUT_INIT;
-        const bad_size_path = try compileSharedC(allocator, &tmp, root, "pg0_bad_size", bad_size_src);
+        try tmp.dir.createDirPath(std.testing.io, "pg0_bad_size");
+        const bad_size_rel = try std.fmt.allocPrint(allocator, "pg0_bad_size/libquickcuda{s}", .{dylibSuffix()});
+        defer allocator.free(bad_size_rel);
+        const bad_size_path = try compileSharedCWithFilename(allocator, &tmp, root, "pg0_bad_size.c", bad_size_rel, bad_size_src);
         defer allocator.free(bad_size_path);
 
         try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPluginRecorded(bad_size_path));
@@ -1674,7 +1695,10 @@ test "PG-V1 T2 (#531): missing mandatory C slot refused with PluginAbiMismatch n
         \\};
         \\
     ++ FAKE_COPYOUT_INIT;
-    const missing_path = try compileSharedC(allocator, &tmp, root, "pgv1_t2_missing_slot", missing_slot_src);
+    try tmp.dir.createDirPath(std.testing.io, "pgv1_t2_missing_slot");
+    const missing_rel = try std.fmt.allocPrint(allocator, "pgv1_t2_missing_slot/libquickcuda{s}", .{dylibSuffix()});
+    defer allocator.free(missing_rel);
+    const missing_path = try compileSharedCWithFilename(allocator, &tmp, root, "pgv1_t2_missing_slot.c", missing_rel, missing_slot_src);
     defer allocator.free(missing_path);
 
     try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPlugin(missing_path));
@@ -1733,7 +1757,10 @@ test "PG-V1 T2 (#531): missing mandatory C slot refused with PluginAbiMismatch n
         \\};
         \\
     ++ FAKE_COPYOUT_INIT;
-    const hookless_path = try compileSharedC(allocator, &tmp, root, "pgv1_t2_hookless", hookless_src);
+    try tmp.dir.createDirPath(std.testing.io, "pgv1_t2_hookless");
+    const hookless_rel = try std.fmt.allocPrint(allocator, "pgv1_t2_hookless/libquickcuda{s}", .{dylibSuffix()});
+    defer allocator.free(hookless_rel);
+    const hookless_path = try compileSharedCWithFilename(allocator, &tmp, root, "pgv1_t2_hookless.c", hookless_rel, hookless_src);
     defer allocator.free(hookless_path);
 
     try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPlugin(hookless_path));
@@ -2948,7 +2975,10 @@ test "plugin-vtable §8 (B09): slot pointing at writable data, unmapped page, li
         \\    return 0;
         \\}
     ;
-    const data_path = try compileSharedC(allocator, &tmp, root, "b09_data_slot", data_slot_src);
+    try tmp.dir.createDirPath(std.testing.io, "b09_data_slot");
+    const data_rel = try std.fmt.allocPrint(allocator, "b09_data_slot/libquickcuda{s}", .{dylibSuffix()});
+    defer allocator.free(data_rel);
+    const data_path = try compileSharedCWithFilename(allocator, &tmp, root, "b09_data_slot.c", data_rel, data_slot_src);
     defer allocator.free(data_path);
     try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPlugin(data_path));
     try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "device_release") != null);
@@ -2981,7 +3011,10 @@ test "plugin-vtable §8 (B09): slot pointing at writable data, unmapped page, li
         \\    return 0;
         \\}
     ;
-    const unmapped_path = try compileSharedC(allocator, &tmp, root, "b09_unmapped_slot", unmapped_slot_src);
+    try tmp.dir.createDirPath(std.testing.io, "b09_unmapped_slot");
+    const unmapped_rel = try std.fmt.allocPrint(allocator, "b09_unmapped_slot/libquickcuda{s}", .{dylibSuffix()});
+    defer allocator.free(unmapped_rel);
+    const unmapped_path = try compileSharedCWithFilename(allocator, &tmp, root, "b09_unmapped_slot.c", unmapped_rel, unmapped_slot_src);
     defer allocator.free(unmapped_path);
     try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPlugin(unmapped_path));
     try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "stream_release") != null);
@@ -3009,7 +3042,10 @@ test "plugin-vtable §8 (B09): slot pointing at writable data, unmapped page, li
         \\    return 0;
         \\}
     ;
-    const puts_path = try compileSharedC(allocator, &tmp, root, "b09_puts_slot", puts_slot_src);
+    try tmp.dir.createDirPath(std.testing.io, "b09_puts_slot");
+    const puts_rel = try std.fmt.allocPrint(allocator, "b09_puts_slot/libquickcuda{s}", .{dylibSuffix()});
+    defer allocator.free(puts_rel);
+    const puts_path = try compileSharedCWithFilename(allocator, &tmp, root, "b09_puts_slot.c", puts_rel, puts_slot_src);
     defer allocator.free(puts_path);
     try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPlugin(puts_path));
     try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "kernel_release") != null);
@@ -3039,7 +3075,10 @@ test "plugin-vtable §8 (B09): slot pointing at writable data, unmapped page, li
             \\    return 0;
             \\}
         ;
-        const ro_path = try compileSharedC(allocator, &tmp, root, "b09_ro_slot", ro_slot_src);
+        try tmp.dir.createDirPath(std.testing.io, "b09_ro_slot");
+        const ro_rel = try std.fmt.allocPrint(allocator, "b09_ro_slot/libquickcuda{s}", .{dylibSuffix()});
+        defer allocator.free(ro_rel);
+        const ro_path = try compileSharedCWithFilename(allocator, &tmp, root, "b09_ro_slot.c", ro_rel, ro_slot_src);
         defer allocator.free(ro_path);
         try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPlugin(ro_path));
         try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "event_release") != null);
@@ -3178,7 +3217,10 @@ test "plugin-vtable §8 (B13) & §8.1: buffer_alloc and device_init_default retu
         \\};
         \\
     ++ FAKE_COPYOUT_INIT;
-    const adv_path = try compileSharedC(allocator, &tmp, root, "adv_b13_s81", adv_src);
+    try tmp.dir.createDirPath(std.testing.io, "adv_b13_s81");
+    const adv_rel = try std.fmt.allocPrint(allocator, "adv_b13_s81/libquickcuda{s}", .{dylibSuffix()});
+    defer allocator.free(adv_rel);
+    const adv_path = try compileSharedCWithFilename(allocator, &tmp, root, "adv_b13_s81.c", adv_rel, adv_src);
     defer allocator.free(adv_path);
 
     const pid = fork();
@@ -3731,4 +3773,362 @@ test "NAX PR2 B3 (#858): production cfg.metal_language_version == 0 computes hos
     try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "host_lang_ver=") != null);
     try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "plugin_api_version=") != null);
     try std.testing.expectEqual(@as(usize, 2), MockB3.releases);
+}
+
+fn k06NestedLoadBridge(path_z: [*:0]const u8) callconv(.c) c_int {
+    return qs.BackendRegistry.cBackendLoad(path_z);
+}
+
+test "#943 (K08/K17/K05/K26/K27/K29): file name declares backend kind across direct load, symlink, and discovery" {
+    const allocator = std.testing.allocator;
+    const reg = qs.BackendRegistry;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer allocator.free(root);
+    try tmp.dir.createDirPath(std.testing.io, "k08_dir");
+    try tmp.dir.createDirPath(std.testing.io, "k05_hip_dir");
+    try tmp.dir.createDirPath(std.testing.io, "k26_cuda_bad");
+    try tmp.dir.createDirPath(std.testing.io, "k26_hip_spoof");
+    try tmp.dir.createDirPath(std.testing.io, "k27_dir");
+
+    reg.clearDiscoveryFailuresForTest();
+    reg.registerCBridgeForTest(.cuda, null);
+    reg.registerCBridgeForTest(.hip, null);
+    defer {
+        reg.clearDiscoveryFailuresForTest();
+        reg.registerCBridgeForTest(.cuda, null);
+        reg.registerCBridgeForTest(.hip, null);
+    }
+
+    // Valid ABI-4 plugin reporting QS_BACKEND_HIP, named libquickcuda.<ext>.
+    const hip_as_cuda_src =
+        \\#include <stddef.h>
+        \\#include <stdint.h>
+        \\#include "quicksilver_backend.h"
+        \\
+    ++ FAKE_CORE_C_DEFS ++
+        \\static const QsBackendVTable g_vt = {
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_HIP,
+        \\    .name = "hip_named_as_cuda",
+        \\    .version = "0.1.0",
+        \\
+    ++ FAKE_CORE_C_FIELDS ++
+        \\};
+        \\
+    ++ FAKE_COPYOUT_INIT;
+    const k08_rel = try std.fmt.allocPrint(allocator, "k08_dir/libquickcuda{s}", .{dylibSuffix()});
+    defer allocator.free(k08_rel);
+    const k08_path = try compileSharedCWithFilename(allocator, &tmp, root, "k08_hip_as_cuda.c", k08_rel, hip_as_cuda_src);
+    defer allocator.free(k08_path);
+
+    // K08 / K17: direct load refuses kind mismatch, records failure under declared kind (.cuda), leaves .hip untouched.
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(k08_path));
+    try std.testing.expect(!reg.isDynamicallyLoaded(.cuda));
+    try std.testing.expect(!reg.isDynamicallyLoaded(.hip));
+    try std.testing.expect(reg.hasLoadFailure(.cuda));
+    try std.testing.expect(!reg.hasLoadFailure(.hip));
+    try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginAbiMismatch), reg.loadFailureError(.cuda));
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "expected_kind=cuda") != null);
+
+    // K29: lastDiscoveryErrorFor(.hip) must NOT fall back to .cuda's diagnostic.
+    try std.testing.expect(reg.lastDiscoveryErrorFor(.cuda).len > 0);
+    try std.testing.expectEqualStrings("", reg.lastDiscoveryErrorFor(.hip));
+
+    // K05: because K08 did not steal the .hip slot, discovery loads the real libquickhip cleanly.
+    const real_hip_src =
+        \\#include <stddef.h>
+        \\#include <stdint.h>
+        \\#include "quicksilver_backend.h"
+        \\
+    ++ FAKE_CORE_C_DEFS ++
+        \\static const QsBackendVTable g_vt = {
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_HIP,
+        \\    .name = "real_quickhip",
+        \\    .version = "0.1.0",
+        \\
+    ++ FAKE_CORE_C_FIELDS ++
+        \\};
+        \\
+    ++ FAKE_COPYOUT_INIT;
+    const k05_rel = try std.fmt.allocPrint(allocator, "k05_hip_dir/libquickhip{s}", .{dylibSuffix()});
+    defer allocator.free(k05_rel);
+    const k05_path = try compileSharedCWithFilename(allocator, &tmp, root, "k05_real_hip.c", k05_rel, real_hip_src);
+    defer allocator.free(k05_path);
+    const k05_dir = std.fs.path.dirname(k05_path).?;
+
+    try std.testing.expectEqual(@as(usize, 1), reg.scanBackendDirForTest(k05_dir));
+    try std.testing.expect(reg.isDynamicallyLoaded(.hip));
+    try std.testing.expectEqualStrings("real_quickhip", reg.loadedBackendName(.hip).?);
+
+    // K27: symlink libquickcuda -> real libquickhip (already loaded as .hip) must fail with
+    // PluginAbiMismatch recorded under .cuda (not AlreadyLoaded!).
+    reg.clearDiscoveryFailuresForTest();
+    const k27_link_path = try std.fmt.allocPrintSentinel(allocator, "{s}/k27_dir/libquickcuda{s}", .{ root, dylibSuffix() }, 0);
+    defer allocator.free(k27_link_path);
+    const c_sym = struct {
+        extern "c" fn symlink(target: [*:0]const u8, linkpath: [*:0]const u8) c_int;
+    };
+    const k05_abs_or_rel = try std.fmt.allocPrintSentinel(allocator, "../k05_hip_dir/libquickhip{s}", .{dylibSuffix()}, 0);
+    defer allocator.free(k05_abs_or_rel);
+    try std.testing.expectEqual(@as(c_int, 0), c_sym.symlink(k05_abs_or_rel.ptr, k27_link_path.ptr));
+
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(k27_link_path));
+    try std.testing.expect(reg.hasLoadFailure(.cuda));
+    try std.testing.expect(!reg.isDynamicallyLoaded(.cuda));
+
+    // K26: a misnamed libquickhip reporting QS_BACKEND_CUDA must NOT clear .cuda's recorded failure.
+    reg.clearDiscoveryFailuresForTest();
+    reg.registerCBridgeForTest(.hip, null);
+    const bad_abi3_src =
+        \\#include "quicksilver_backend.h"
+        \\#include <stdint.h>
+        \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+        \\    (void)out_vt; (void)out_cap;
+        \\    if (out_written) *out_written = sizeof(QsBackendVTable);
+        \\    if (out_abi) *out_abi = 3u;
+        \\    return 0;
+        \\}
+    ;
+    const k26_bad_rel = try std.fmt.allocPrint(allocator, "k26_cuda_bad/libquickcuda{s}", .{dylibSuffix()});
+    defer allocator.free(k26_bad_rel);
+    const k26_bad_path = try compileSharedCWithFilename(allocator, &tmp, root, "k26_bad_cuda.c", k26_bad_rel, bad_abi3_src);
+    defer allocator.free(k26_bad_path);
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(k26_bad_path));
+    try std.testing.expect(reg.hasLoadFailure(.cuda));
+
+    const cuda_as_hip_src =
+        \\#include <stddef.h>
+        \\#include <stdint.h>
+        \\#include "quicksilver_backend.h"
+        \\
+    ++ FAKE_CORE_C_DEFS ++
+        \\static const QsBackendVTable g_vt = {
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_CUDA,
+        \\    .name = "cuda_named_as_hip",
+        \\    .version = "0.1.0",
+        \\
+    ++ FAKE_CORE_C_FIELDS ++
+        \\};
+        \\
+    ++ FAKE_COPYOUT_INIT;
+    const k26_spoof_rel = try std.fmt.allocPrint(allocator, "k26_hip_spoof/libquickhip{s}", .{dylibSuffix()});
+    defer allocator.free(k26_spoof_rel);
+    const k26_spoof_path = try compileSharedCWithFilename(allocator, &tmp, root, "k26_cuda_as_hip.c", k26_spoof_rel, cuda_as_hip_src);
+    defer allocator.free(k26_spoof_path);
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(k26_spoof_path));
+    try std.testing.expect(reg.hasLoadFailure(.cuda));
+    try std.testing.expect(reg.hasLoadFailure(.hip));
+    try std.testing.expect(!reg.isDynamicallyLoaded(.cuda));
+}
+
+test "#943 (K06): nested direct load inside plugin init declares its own kind and never leaks diagnostics" {
+    const allocator = std.testing.allocator;
+    const reg = qs.BackendRegistry;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer allocator.free(root);
+    try tmp.dir.createDirPath(std.testing.io, "k06_outer");
+    try tmp.dir.createDirPath(std.testing.io, "k06_inner_ok");
+    try tmp.dir.createDirPath(std.testing.io, "k06_inner_bad");
+
+    reg.clearDiscoveryFailuresForTest();
+    reg.registerCBridgeForTest(.rdna4_hsa, null);
+    reg.registerCBridgeForTest(.cuda, null);
+    reg.registerCBridgeForTest(.hip, null);
+    defer {
+        reg.clearDiscoveryFailuresForTest();
+        reg.registerCBridgeForTest(.rdna4_hsa, null);
+        reg.registerCBridgeForTest(.cuda, null);
+        reg.registerCBridgeForTest(.hip, null);
+    }
+
+    const inner_ok_src =
+        \\#include <stddef.h>
+        \\#include <stdint.h>
+        \\#include "quicksilver_backend.h"
+        \\
+    ++ FAKE_CORE_C_DEFS ++
+        \\static const QsBackendVTable g_vt = {
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_CUDA,
+        \\    .name = "k06_inner_cuda",
+        \\    .version = "0.1.0",
+        \\
+    ++ FAKE_CORE_C_FIELDS ++
+        \\};
+        \\
+    ++ FAKE_COPYOUT_INIT;
+    const inner_ok_rel = try std.fmt.allocPrint(allocator, "k06_inner_ok/libquickcuda{s}", .{dylibSuffix()});
+    defer allocator.free(inner_ok_rel);
+    const inner_ok_path = try compileSharedCWithFilename(allocator, &tmp, root, "k06_inner_ok.c", inner_ok_rel, inner_ok_src);
+    defer allocator.free(inner_ok_path);
+
+    const inner_bad_src =
+        \\#include "quicksilver_backend.h"
+        \\#include <stdint.h>
+        \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+        \\    (void)out_vt; (void)out_cap;
+        \\    if (out_written) *out_written = sizeof(QsBackendVTable);
+        \\    if (out_abi) *out_abi = 3u;
+        \\    return 0;
+        \\}
+    ;
+    const inner_bad_rel = try std.fmt.allocPrint(allocator, "k06_inner_bad/libquickhip{s}", .{dylibSuffix()});
+    defer allocator.free(inner_bad_rel);
+    const inner_bad_path = try compileSharedCWithFilename(allocator, &tmp, root, "k06_inner_bad.c", inner_bad_rel, inner_bad_src);
+    defer allocator.free(inner_bad_path);
+
+    // Outer libquickrdna4 calls nested loads for both a valid libquickcuda and a broken libquickhip
+    // (function pointer & paths baked directly into the test C source; zero env mutation).
+    const outer_src = try std.fmt.allocPrint(allocator,
+        \\#include <stddef.h>
+        \\#include <stdint.h>
+        \\#include "quicksilver_backend.h"
+        \\{s}
+        \\static const QsBackendVTable g_vt = {{
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_RDNA4_HSA,
+        \\    .name = "k06_outer_rdna4",
+        \\    .version = "0.1.0",
+        \\{s}
+        \\}};
+        \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {{
+        \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
+        \\    typedef int (*LoadFn)(const char*);
+        \\    LoadFn fn = (LoadFn)(uintptr_t)0x{x}ULL;
+        \\    fn("{s}");
+        \\    fn("{s}");
+        \\    *out_vt = g_vt;
+        \\    *out_written = sizeof(QsBackendVTable);
+        \\    *out_abi = QS_BACKEND_ABI_VERSION;
+        \\    return 0;
+        \\}}
+        \\
+    , .{ FAKE_CORE_C_DEFS, FAKE_CORE_C_FIELDS, @intFromPtr(&k06NestedLoadBridge), inner_ok_path, inner_bad_path });
+    defer allocator.free(outer_src);
+    const outer_rel = try std.fmt.allocPrint(allocator, "k06_outer/libquickrdna4{s}", .{dylibSuffix()});
+    defer allocator.free(outer_rel);
+    const outer_path = try compileSharedCWithFilename(allocator, &tmp, root, "k06_outer.c", outer_rel, outer_src);
+    defer allocator.free(outer_path);
+    const outer_dir = std.fs.path.dirname(outer_path).?;
+
+    // Outer scan loads rdna4; nested ok loads cuda (not rejected as rdna4 mismatch!);
+    // nested bad records failure under hip (not erased when rdna4 commits!).
+    try std.testing.expectEqual(@as(usize, 1), reg.scanBackendDirForTest(outer_dir));
+    try std.testing.expect(reg.isDynamicallyLoaded(.rdna4_hsa));
+    try std.testing.expect(reg.isDynamicallyLoaded(.cuda));
+    try std.testing.expect(reg.hasLoadFailure(.hip));
+    try std.testing.expect(!reg.hasLoadFailure(.rdna4_hsa));
+    // Local diag buffer: outer success must NOT leak inner bad's diagnostic into lastLoadError().
+    try std.testing.expectEqualStrings("", reg.lastLoadError());
+
+    // Calling outer directly when rdna4 is AlreadyLoaded must also NOT leak inner bad's diagnostic.
+    try std.testing.expectError(qs.Error.AlreadyLoaded, reg.loadBackendPlugin(outer_path));
+    try std.testing.expectEqualStrings("", reg.lastLoadError());
+}
+
+test "#943 (K14/K15): unknown library names refused without poisoning discovery, and .so.N versioned names attribute to declared kind" {
+    const allocator = std.testing.allocator;
+    const reg = qs.BackendRegistry;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer allocator.free(root);
+    try tmp.dir.createDirPath(std.testing.io, "k14_dir");
+    try tmp.dir.createDirPath(std.testing.io, "k15_dir");
+
+    reg.clearDiscoveryFailuresForTest();
+    reg.registerCBridgeForTest(.cuda, null);
+    defer {
+        reg.clearDiscoveryFailuresForTest();
+        reg.registerCBridgeForTest(.cuda, null);
+    }
+
+    // K14: unknown library name reporting QS_BACKEND_CUDA with missing mandatory slot must NOT
+    // poison .cuda or record a discovery failure.
+    const k14_bad_src =
+        \\#include <stddef.h>
+        \\#include <stdint.h>
+        \\#include "quicksilver_backend.h"
+        \\
+    ++ FAKE_CORE_C_DEFS ++
+        \\static const QsBackendVTable g_vt = {
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_CUDA,
+        \\    .name = "vendor_bad",
+        \\    .version = "0.1.0",
+        \\
+    ++ FAKE_CORE_C_FIELDS ++
+        \\    .cmd_begin = NULL,
+        \\};
+        \\
+    ++ FAKE_COPYOUT_INIT;
+    const k14_rel = try std.fmt.allocPrint(allocator, "k14_dir/libvendor{s}", .{dylibSuffix()});
+    defer allocator.free(k14_rel);
+    const k14_path = try compileSharedCWithFilename(allocator, &tmp, root, "k14_vendor_bad.c", k14_rel, k14_bad_src);
+    defer allocator.free(k14_path);
+
+    try std.testing.expectError(qs.Error.UnknownBackendLibrary, qs.loadBackendPlugin(k14_path));
+    try std.testing.expect(!reg.hasLoadFailure(.cuda));
+    try std.testing.expectEqual(@as(usize, 0), reg.discoveryFailureCount());
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "UnknownBackendLibrary") != null);
+
+    // Unknown name refusal must leave discoverBackendsChecked() green.
+    try tmp.dir.createDirPath(std.testing.io, "k14_empty_scan");
+    const empty_scan_dir = try std.fmt.allocPrint(allocator, "{s}/k14_empty_scan", .{root});
+    defer allocator.free(empty_scan_dir);
+    try qs.config.setForTest((qs.EnvConfig{}).withOverride(.backend_path, empty_scan_dir));
+    defer qs.config.resetForTest();
+    reg.resetDiscoveryForTest();
+    defer reg.resetDiscoveryForTest();
+    try std.testing.expectEqual(@as(usize, 0), try reg.discoverBackendsChecked());
+
+    // Single parser kindOfLibName covers .dylib, .so, and .so.N[.M...] on every OS, while
+    // scanBackendDir's isBackendLibFilename filter keeps exact platform suffix only.
+    try std.testing.expectEqual(@as(?qs.BackendKind, .cuda), reg.kindOfLibName("/usr/lib/libquickcuda.so.1"));
+    try std.testing.expectEqual(@as(?qs.BackendKind, .cuda), reg.kindOfLibName("/usr/lib/libquickcuda.so.1.2.3"));
+    try std.testing.expectEqual(@as(?qs.BackendKind, .metal), reg.kindOfLibName("libquickmetal.dylib"));
+    try std.testing.expectEqual(@as(?qs.BackendKind, .hip), reg.kindOfLibName("/opt/libquickhip.so"));
+    try std.testing.expectEqual(@as(?qs.BackendKind, .rdna4_hsa), reg.kindOfLibName("quickrdna4.so.0"));
+    try std.testing.expectEqual(@as(?qs.BackendKind, null), reg.kindOfLibName("libquickcuda.so."));
+    try std.testing.expectEqual(@as(?qs.BackendKind, null), reg.kindOfLibName("libquickcuda.so.1."));
+    try std.testing.expectEqual(@as(?qs.BackendKind, null), reg.kindOfLibName("libquickcuda.so..1"));
+    try std.testing.expectEqual(@as(?qs.BackendKind, null), reg.kindOfLibName("libquickcuda.so.foo"));
+    try std.testing.expectEqual(@as(?qs.BackendKind, null), reg.kindOfLibName("libquickcuda-1.so"));
+    try std.testing.expectEqual(@as(?qs.BackendKind, null), reg.kindOfLibName("libquickrdna.dylib"));
+    try std.testing.expect(!reg.isBackendLibFilename("libquickcuda.so.1", ".so"));
+    try std.testing.expect(!reg.isBackendLibFilename("libquickcuda.dylib", ".so"));
+    try std.testing.expect(!reg.isBackendLibFilename("libquickcuda.so", ".dylib"));
+
+    // K15: versioned catalog library `libquickcuda.so.1` with ABI 3 failure MUST attribute to .cuda
+    // (blocking built-in fallback via resolveVTable), while scanBackendDir ignores it.
+    const k15_abi3_src =
+        \\#include "quicksilver_backend.h"
+        \\#include <stdint.h>
+        \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+        \\    (void)out_vt; (void)out_cap;
+        \\    if (out_written) *out_written = sizeof(QsBackendVTable);
+        \\    if (out_abi) *out_abi = 3u;
+        \\    return 0;
+        \\}
+    ;
+    const k15_path = try compileSharedCWithFilename(allocator, &tmp, root, "k15_abi3.c", "k15_dir/libquickcuda.so.1", k15_abi3_src);
+    defer allocator.free(k15_path);
+    const k15_dir = std.fs.path.dirname(k15_path).?;
+    // Scan ignores non-exact suffix `libquickcuda.so.1` (0 loaded, 0 failures recorded).
+    try std.testing.expectEqual(@as(usize, 0), reg.scanBackendDirForTest(k15_dir));
+    try std.testing.expectEqual(@as(usize, 0), reg.discoveryFailureCount());
+    // Direct load parses `libquickcuda.so.1` as .cuda and records ABI-3 refusal under .cuda.
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(k15_path));
+    try std.testing.expect(reg.hasLoadFailure(.cuda));
+    try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginAbiMismatch), reg.loadFailureError(.cuda));
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.resolveVTable(.cuda));
 }

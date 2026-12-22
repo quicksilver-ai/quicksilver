@@ -1,5 +1,5 @@
 name: Release Quickpack
-on:
+"on":
   push:
     branches: [main]
     tags: ['qpk-v*']

@@ -362,6 +362,13 @@ typedef int (*QsBackendPluginInitFn)(
     uint32_t* out_abi_version);
 
 // Core runtime C ABI for loading & querying backend extensions.
+// Naming rule: `path_z`'s basename declares the backend kind before the library is opened.
+// Recognized names are the catalog stems (`libquick<kind>`, `quick<kind>`, or
+// `libquicksilver_backend_<kind>` for kind in {metal, cuda, hip, rdna4}) with suffix
+// `.dylib`, `.so`, or `.so.N[.M...]`. Unrecognized names are refused before `dlopen`
+// (returning -1 with a caller diagnostic, without recording a discovery failure).
+// A library whose `QsBackendVTable.kind` disagrees with its filename's declared kind is
+// refused with `PluginAbiMismatch` and recorded as a load failure under the declared kind.
 int qs_backend_load(const char* path_z);
 int qs_backend_discover(void);
 int qs_backend_is_loaded(uint8_t backend_kind);

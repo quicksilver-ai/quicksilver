@@ -798,9 +798,14 @@ test "backend_catalog (#787): single-owner backend names match manifests, plugin
             for ([_][]const u8{ entry.lib_stem, entry.lib_name, entry.legacy_stem }) |stem| {
                 const fname = try std.fmt.allocPrint(allocator, "{s}{s}", .{ stem, ext });
                 defer allocator.free(fname);
-                try std.testing.expectEqual(bk, reg.backendKindForLibFilename(fname, ext).?);
+                try std.testing.expectEqual(bk, reg.kindOfLibName(fname).?);
+                try std.testing.expect(reg.isBackendLibFilename(fname, ext));
             }
         }
+        const so_ver = try std.fmt.allocPrint(allocator, "{s}.so.1", .{entry.lib_stem});
+        defer allocator.free(so_ver);
+        try std.testing.expectEqual(bk, reg.kindOfLibName(so_ver).?);
+        try std.testing.expect(!reg.isBackendLibFilename(so_ver, ".so"));
 
         // 3. `packages/backends/<lib_name>/quickpack.yaml` matches package.name, library stem,
         //    and build step name from the single-owner catalog.
@@ -851,7 +856,8 @@ test "backend_catalog (#787): single-owner backend names match manifests, plugin
     }
 
     // Generic `libquickrdna.so` remains explicitly rejected.
-    try std.testing.expectEqual(@as(?qs.BackendKind, null), reg.backendKindForLibFilename("libquickrdna.so", ".so"));
+    try std.testing.expectEqual(@as(?qs.BackendKind, null), reg.kindOfLibName("libquickrdna.so"));
+    try std.testing.expect(!reg.isBackendLibFilename("libquickrdna.so", ".so"));
 }
 
 test "abi-facts (#962): collectManifests checkAllAllocationFailures has no leak" {
