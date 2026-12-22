@@ -50,71 +50,96 @@ pub fn effectiveBudget(profile: *const quickdevice.DeviceProfile) u64 {
     return ws;
 }
 
+/// Computes the host-mapped backing ceiling (`host_mapped_budget`, `#1121` D5):
+/// - On unified-memory devices (or synthetic profiles without `unified_memory` set): aliases
+///   `effectiveBudget(profile)`.
+/// - On discrete GPUs (`unified_memory == false`): uses `host_memory_bytes` (when > 0) minus
+///   OS headroom `min(32 GiB, total / 8)` (clamped by `min(total, 512 MiB)` floor); falls back
+///   to `profile.total_memory_bytes` (same headroom formula) or `effectiveBudget(profile)` if
+///   host RAM was not probed.
+pub fn effectiveHostMappedBudget(profile: *const quickdevice.DeviceProfile, host_memory_bytes: u64) u64 {
+    const is_discrete = profile.present(.unified_memory) and !profile.unified_memory;
+    if (!is_discrete) return effectiveBudget(profile);
+    const total: u64 = if (host_memory_bytes > 0)
+        host_memory_bytes
+    else if (profile.present(.total_memory_bytes) and profile.total_memory_bytes > 0)
+        profile.total_memory_bytes
+    else
+        return effectiveBudget(profile);
+    const headroom = @min(MAX_MACOS_OS_HEADROOM_BYTES, total / 8);
+    const floor = @min(total, MIN_MACOS_BUDGET_FLOOR_BYTES);
+    return @max(total -| headroom, floor);
+}
+
+/// Accounting domain for a `MemoryLedger` backing lease (`#1121` D5).
+pub const LeaseDomain = enum {
+    /// GPU-accessible memory (discrete VRAM on discrete GPUs; unified RAM on UMA).
+    device,
+    /// Host-mapped backing memory (e.g. mmap'd safetensors on discrete GPUs).
+    /// Aliased to `device` on unified-memory devices; bounded by `host_mapped_budget`
+    /// independently of VRAM on discrete GPUs.
+    host_mapped,
+};
+
 pub const LedgerSnapshot = struct {
     budget: u64 = 0,
     reserved: u64 = 0,
+    host_mapped_budget: u64 = 0,
+    host_mapped_reserved: u64 = 0,
     wired: u64 = 0,
     wired_unreserved: u64 = 0,
     wired_limit: u64 = 0,
     epoch: u64 = 1,
 };
 
-/// Charge transferred from a `Reservation` onto an individual `Buffer` (`Buffer.allocCovered`).
-/// Released idempotently in `BufferHold.drop` / `Buffer.deinit` (Appendix D).
-pub const BufferCharge = struct {
+/// Single backing-budget admission token returned by `MemoryLedger.lease` (`#1121` D1/D2/D5).
+/// Replaces both `Reservation` and `BufferCharge`. Releasing twice is a no-op; `errdefer l.release()`
+/// cleans up on any partial failure.
+pub const Lease = struct {
     ledger: ?*MemoryLedger = null,
-    bytes: u64 = 0,
+    domain: LeaseDomain = .device,
+    reserved: u64 = 0,
 
-    pub fn release(self: *BufferCharge) void {
+    pub fn release(self: *Lease) void {
         const l = self.ledger orelse return;
-        const n = self.bytes;
+        const n = self.reserved;
+        const dom = self.domain;
         self.ledger = null;
-        self.bytes = 0;
-        l.releaseReserved(n);
-    }
-};
-
-/// Admitted byte reservation returned by `MemoryLedger.admit`.
-/// Releasing twice is a no-op; `errdefer res.release()` cleans up on any partial failure.
-pub const Reservation = struct {
-    ledger: ?*MemoryLedger = null,
-    bytes: u64 = 0,
-
-    pub fn release(self: *Reservation) void {
-        const l = self.ledger orelse return;
-        const n = self.bytes;
-        self.ledger = null;
-        self.bytes = 0;
-        if (n > 0) l.releaseReserved(n);
+        self.reserved = 0;
+        if (n > 0) l.releaseReserved(n, dom);
     }
 
-    /// Draws `covered_bytes` (`alignUp(requested_len, page)`) from this reservation for one
-    /// `Buffer.allocCovered` allocation and returns a `BufferCharge` owning `actual_bytes`.
+    /// Draws `covered_bytes` (`alignUp(requested_len, page)`) from this lease for one
+    /// `Buffer.allocCovered` allocation and returns a child `Lease` owning `actual_bytes`.
     /// If the backend rounded up past `covered_bytes`, the excess `actual_bytes - covered_bytes`
-    /// is added to `ledger.reserved` in every build mode (P1-4, R6); `allocCovered` never refuses
+    /// is added to the ledger in every build mode (P1-4, R6); `allocCovered` never refuses
     /// an already-allocated buffer.
-    pub fn draw(self: *Reservation, covered_bytes: u64, actual_bytes: u64) Error!BufferCharge {
+    pub fn draw(self: *Lease, covered_bytes: u64, actual_bytes: u64) Error!Lease {
         const l = self.ledger orelse return Error.NotAdmitted;
-        if (covered_bytes > self.bytes) return Error.MemoryBudgetExceeded;
-        self.bytes -= covered_bytes;
+        if (covered_bytes > self.reserved) return Error.MemoryBudgetExceeded;
+        self.reserved -= covered_bytes;
         if (actual_bytes > covered_bytes) {
-            l.addReservedUnchecked(actual_bytes - covered_bytes);
+            l.addReservedUnchecked(actual_bytes - covered_bytes, self.domain);
         } else if (actual_bytes < covered_bytes) {
-            l.releaseReserved(covered_bytes - actual_bytes);
+            l.releaseReserved(covered_bytes - actual_bytes, self.domain);
         }
-        return .{ .ledger = l, .bytes = actual_bytes };
+        return .{ .ledger = l, .domain = self.domain, .reserved = actual_bytes };
     }
 };
 
 /// Single per-device owner of both reserved backing admissions and Metal wired residency
-/// (`#1056` D1/D4). Enforces the single total inequality `reserved + wired_unreserved <= budget`
-/// alongside `wired <= wired_limit <= budget` under one strict leaf mutex `mu`
-/// (lock order: `SlabPool.mu -> HoldContext.residency_mu -> MemoryLedger.mu`).
+/// (`#1056` D1/D4, `#1121` D1/D2/D5). Enforces the single total inequality
+/// `reserved + wired_unreserved <= budget` alongside `wired <= wired_limit <= budget`
+/// (and `host_mapped_reserved <= host_mapped_budget` on discrete GPUs) under one strict leaf
+/// mutex `mu` (lock order: `SlabPool.mu -> HoldContext.residency_mu -> MemoryLedger.mu`).
 /// Nothing external is ever called while `mu` is held.
 pub const MemoryLedger = struct {
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     budget: u64 = 0,
     reserved: u64 = 0,
+    host_mapped_budget: u64 = 0,
+    host_mapped_reserved: u64 = 0,
+    discrete_domains: bool = false,
     wired: u64 = 0,
     wired_unreserved: u64 = 0,
     wired_limit: u64 = 0,
@@ -123,9 +148,15 @@ pub const MemoryLedger = struct {
     epoch: std.atomic.Value(u64) = .init(1),
 
     pub fn init(budget_bytes: u64) MemoryLedger {
+        return initWithDomains(budget_bytes, budget_bytes, false);
+    }
+
+    pub fn initWithDomains(device_budget: u64, host_mapped_budget: u64, discrete_domains: bool) MemoryLedger {
         return .{
-            .budget = budget_bytes,
-            .wired_limit = budget_bytes,
+            .budget = device_budget,
+            .host_mapped_budget = if (discrete_domains) host_mapped_budget else device_budget,
+            .discrete_domains = discrete_domains,
+            .wired_limit = device_budget,
             .epoch = .init(1),
         };
     }
@@ -140,6 +171,8 @@ pub const MemoryLedger = struct {
         return .{
             .budget = self.budget,
             .reserved = self.reserved,
+            .host_mapped_budget = if (self.discrete_domains) self.host_mapped_budget else self.budget,
+            .host_mapped_reserved = if (self.discrete_domains) self.host_mapped_reserved else self.reserved,
             .wired = self.wired,
             .wired_unreserved = self.wired_unreserved,
             .wired_limit = self.wired_limit,
@@ -157,6 +190,18 @@ pub const MemoryLedger = struct {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         return self.reserved;
+    }
+
+    pub fn hostMappedBudgetBytes(self: *MemoryLedger) u64 {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return if (self.discrete_domains) self.host_mapped_budget else self.budget;
+    }
+
+    pub fn hostMappedReservedBytes(self: *MemoryLedger) u64 {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return if (self.discrete_domains) self.host_mapped_reserved else self.reserved;
     }
 
     pub fn wiredBytes(self: *MemoryLedger) u64 {
@@ -199,23 +244,32 @@ pub const MemoryLedger = struct {
         return @min(by_limit, by_budget);
     }
 
-    /// Hard admission against `budget`: enforces `reserved + wired_unreserved + bytes <= budget`.
-    /// Unknown budget (`0`) refuses (`#306` D5).
-    pub fn admit(self: *MemoryLedger, bytes: u64) Error!Reservation {
+    /// Hard backing admission (`#1056` D1, `#1121` D2/D5):
+    /// - On `.device` (and `.host_mapped` on unified-memory devices): enforces
+    ///   `reserved + wired_unreserved + bytes <= budget`. Unknown budget (`0`) refuses (`#306` D5).
+    /// - On `.host_mapped` on discrete GPUs: enforces `host_mapped_reserved + bytes <= host_mapped_budget`.
+    pub fn lease(self: *MemoryLedger, bytes: u64, domain: LeaseDomain) Error!Lease {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (domain == .host_mapped and self.discrete_domains) {
+            if (self.host_mapped_budget == 0) return Error.MemoryBudgetExceeded;
+            const next_hm = std.math.add(u64, self.host_mapped_reserved, bytes) catch return Error.MemoryBudgetExceeded;
+            if (next_hm > self.host_mapped_budget) return Error.MemoryBudgetExceeded;
+            self.host_mapped_reserved = next_hm;
+            return .{ .ledger = self, .domain = .host_mapped, .reserved = bytes };
+        }
         if (self.budget == 0) return Error.MemoryBudgetExceeded;
         const next_res = std.math.add(u64, self.reserved, bytes) catch return Error.MemoryBudgetExceeded;
         const next_total = std.math.add(u64, next_res, self.wired_unreserved) catch return Error.MemoryBudgetExceeded;
         if (next_total > self.budget) return Error.MemoryBudgetExceeded;
         self.reserved = next_res;
-        return .{ .ledger = self, .bytes = bytes };
+        return .{ .ledger = self, .domain = domain, .reserved = bytes };
     }
 
     /// Reserves `bytes` for Metal residency wiring (`HoldContext.admitSlot`):
     /// - When `charged == false` (unreserved slabs, arenas, `.managed_payload` weights):
     ///   requires `reserved + wired_unreserved + bytes <= budget` AND `wired + bytes <= wired_limit`.
-    /// - When `charged == true` (`WrapEntry` windows of a shard already counted in `reserved`, N1):
+    /// - When `charged == true` (wrapped windows of a shard already counted in `reserved`, N1):
     ///   requires `wired + bytes <= wired_limit` (no double-count against `reserved`).
     pub fn tryReserveWired(self: *MemoryLedger, bytes: u64, charged: bool) bool {
         if (bytes == 0) return false;
@@ -262,23 +316,32 @@ pub const MemoryLedger = struct {
     }
 
     /// Adds backend rounding excess to `reserved` in all build modes (P1-4, R6).
-    fn addReservedUnchecked(self: *MemoryLedger, excess: u64) void {
+    fn addReservedUnchecked(self: *MemoryLedger, excess: u64, domain: LeaseDomain) void {
         if (excess == 0) return;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        self.reserved +|= excess;
+        if (domain == .host_mapped and self.discrete_domains) {
+            self.host_mapped_reserved +|= excess;
+        } else {
+            self.reserved +|= excess;
+        }
     }
 
-    /// Releases `bytes` from `reserved`: asserts in debug/safe builds if `bytes > reserved` and
-    /// saturates in release builds (Appendix D). Bumps `epoch` so denied wired allocations
-    /// re-probe newly freed headroom.
-    fn releaseReserved(self: *MemoryLedger, bytes: u64) void {
+    /// Releases `bytes` from `reserved` (or `host_mapped_reserved` on discrete GPUs): asserts in
+    /// debug/safe builds if `bytes > reserved` and saturates in release builds (Appendix D).
+    /// Bumps `epoch` so denied wired allocations re-probe newly freed headroom.
+    fn releaseReserved(self: *MemoryLedger, bytes: u64, domain: LeaseDomain) void {
         if (bytes == 0) return;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        std.debug.assert(self.reserved >= bytes);
-        self.reserved -|= bytes;
-        _ = self.epoch.fetchAdd(1, .release);
+        if (domain == .host_mapped and self.discrete_domains) {
+            std.debug.assert(self.host_mapped_reserved >= bytes);
+            self.host_mapped_reserved -|= bytes;
+        } else {
+            std.debug.assert(self.reserved >= bytes);
+            self.reserved -|= bytes;
+            _ = self.epoch.fetchAdd(1, .release);
+        }
     }
 };
 
@@ -376,7 +439,12 @@ fn findCached(join_key: []const u8) ?*DeviceFacts {
     return findCachedLocked(join_key);
 }
 
-fn createFactsHeap(join_key: []const u8, profile_owned: quickdevice.DeviceProfile, is_test: bool) Error!*DeviceFacts {
+fn createFactsHeap(
+    join_key: []const u8,
+    profile_owned: quickdevice.DeviceProfile,
+    host_memory_bytes: u64,
+    is_test: bool,
+) Error!*DeviceFacts {
     if (profile_owned.standalone) {
         var tmp = profile_owned;
         tmp.deinit(std.heap.c_allocator);
@@ -390,17 +458,23 @@ fn createFactsHeap(join_key: []const u8, profile_owned: quickdevice.DeviceProfil
     };
     const klen = @min(join_key.len, ent.join_key_buf.len);
     const budget = effectiveBudget(&profile_owned);
+    const is_discrete = profile_owned.present(.unified_memory) and !profile_owned.unified_memory;
+    const hm_budget = effectiveHostMappedBudget(&profile_owned, host_memory_bytes);
     ent.* = .{
         .join_key_len = klen,
         .profile = profile_owned,
-        .ledger = MemoryLedger.init(budget),
+        .ledger = MemoryLedger.initWithDomains(budget, hm_budget, is_discrete),
         .is_test = is_test,
     };
     @memcpy(ent.join_key_buf[0..klen], join_key[0..klen]);
     return ent;
 }
 
-fn insertOrReuseCached(join_key: []const u8, profile_owned: quickdevice.DeviceProfile) Error!*DeviceFacts {
+fn insertOrReuseCached(
+    join_key: []const u8,
+    profile_owned: quickdevice.DeviceProfile,
+    host_memory_bytes: u64,
+) Error!*DeviceFacts {
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
     if (findCachedLocked(join_key)) |existing| {
@@ -414,7 +488,7 @@ fn insertOrReuseCached(join_key: []const u8, profile_owned: quickdevice.DevicePr
         setJoinDiag("device_facts registry full (max {d} devices)", .{MAX_ENTRIES});
         return Error.DeviceProfileMismatch;
     }
-    const ent = try createFactsHeap(join_key, profile_owned, false);
+    const ent = try createFactsHeap(join_key, profile_owned, host_memory_bytes, false);
     g_entries[g_entry_count] = ent;
     g_entry_count += 1;
     return ent;
@@ -599,7 +673,7 @@ pub fn joinForDevice(
         defer host.deinit(std.heap.c_allocator);
 
         const matched_profile = try matchBuiltInProfile(std.heap.c_allocator, &host, join_key, report);
-        return insertOrReuseCached(join_key, matched_profile);
+        return insertOrReuseCached(join_key, matched_profile, host.host_memory_bytes);
     }
 
     // Dynamic plugin path (P1-1, B-1): probe outside g_mu and join the sole vendor GPU.
@@ -614,12 +688,21 @@ pub fn joinForDevice(
     defer host.deinit(std.heap.c_allocator);
 
     const matched = try matchPluginProfile(std.heap.c_allocator, &host, info.backend, report, cuda_cnt);
-    return insertOrReuseCached(matched.join_key_buf[0..matched.join_key_len], matched.profile);
+    return insertOrReuseCached(matched.join_key_buf[0..matched.join_key_len], matched.profile, host.host_memory_bytes);
 }
 
 /// Test-only `DeviceFacts` constructor taking NO slot in the process registry (compile error
 /// outside `builtin.is_test`). Clones `profile`; caller frees via `deinitForTest`.
 pub fn initForTest(profile: *const quickdevice.DeviceProfile) Error!*DeviceFacts {
+    return initForTestWithHostMemory(profile, 0);
+}
+
+/// Test-only `DeviceFacts` constructor with explicit host RAM bytes (for testing discrete GPU
+/// `LeaseDomain.host_mapped` budgets). Compile error outside `builtin.is_test`.
+pub fn initForTestWithHostMemory(
+    profile: *const quickdevice.DeviceProfile,
+    host_memory_bytes: u64,
+) Error!*DeviceFacts {
     comptime {
         if (qs_image_opts.is_plugin) {
             @compileError("backend plugin dylibs must never access the host DeviceFacts registry");
@@ -634,7 +717,7 @@ pub fn initForTest(profile: *const quickdevice.DeviceProfile) Error!*DeviceFacts
         return Error.DeviceProfileMismatch;
     }
     const cloned = profile.clone(std.heap.c_allocator) catch return Error.OutOfMemory;
-    return createFactsHeap("test:device", cloned, true);
+    return createFactsHeap("test:device", cloned, host_memory_bytes, true);
 }
 
 /// Frees a test-only `DeviceFacts` created by `initForTest`.

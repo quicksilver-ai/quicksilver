@@ -230,7 +230,9 @@ pub const SafetensorsFile = struct {
     /// String key/value pairs from the Safetensors header `"__metadata__"` object.
     metadata: std.StringHashMapUnmanaged([]u8) = .empty,
     admission: AdmissionKind = .buffer_backed,
-    reservation: device_facts.Reservation = .{},
+    /// Shared refcounted owner of mmap slice(s) + ledger `Lease` (`#1121` G2/M33); `null` for
+    /// caller-owned in-memory buffers (`parseBuffer`) and CPU-only `openHostReadOnly` loads.
+    backing: ?*buffer.MappedBacking = null,
     /// Single owning `Context` for GPU wraps and residency teardown (#395); `null` for CPU-only loads.
     ctx: ?*root.Context = null,
 
@@ -322,7 +324,7 @@ pub const SafetensorsFile = struct {
     ) Error!SafetensorsFile {
         var sf = try parseBuffer(allocator, buf, is_mmap);
         sf.ctx = ctx;
-        errdefer sf.close();
+        errdefer sf.deinit();
         try sf.validateTensorSpans(ctx.dev);
         return sf;
     }
@@ -332,10 +334,12 @@ pub const SafetensorsFile = struct {
         defer file.close();
         if (file.size < 8) return Error.InvalidShape;
 
-        const admit_bytes = effectiveShardSize(0, @as(u64, file.size));
+        const host_page = try ctx.dev.pageSize();
+        const raw_bytes = effectiveShardSize(0, @as(u64, file.size));
+        const admit_bytes = types.alignUpChecked(raw_bytes, host_page) orelse return Error.MemoryBudgetExceeded;
         const led = try ctx.dev.ledger();
-        var res = try led.admit(admit_bytes);
-        errdefer res.release();
+        var lease = try led.lease(admit_bytes, .host_mapped);
+        errdefer lease.release();
 
         runAfterAdmitHook();
 
@@ -343,13 +347,15 @@ pub const SafetensorsFile = struct {
         errdefer mapped.close();
 
         var sf = try parseBuffer(allocator, mapped.data, true);
-        // Transfer mapping ownership to `sf`; `sf.close()` evicts wraps, unmaps, and releases `res`.
+        errdefer sf.deinitEntriesOnly();
+        const backing = try buffer.MappedBacking.createSingle(mapped.data, true, lease);
+        // Transfer mapping & lease ownership to `backing`; `sf.deinit()` evicts wraps and drops its ref.
         mapped.data = &.{};
+        lease = .{};
         sf.admission = .admitted;
-        sf.reservation = res;
+        sf.backing = backing;
         sf.ctx = ctx;
-        res = .{};
-        errdefer sf.close();
+        errdefer sf.deinit();
 
         try sf.validateTensorSpans(ctx.dev);
         return sf;
@@ -398,20 +404,24 @@ pub const SafetensorsFile = struct {
         }
     }
 
-    /// Single-owner teardown (#395): evicts every cached `WrapCache` entry referencing this
-    /// mapping on its bound `Context` (each `WrapEntry.drop` evicts residency and commits
-    /// strictly before releasing backend handles), frees header metadata, `munmap`s the shard,
-    /// and releases any owned ledger reservation. Idempotent.
-    pub fn close(self: *SafetensorsFile) void {
+    /// Single-owner teardown (#395, #1121 D4/M33): evicts every cached `WrapCache` entry
+    /// referencing this mapping on its bound `Context` (each `GpuHold.drop` evicts residency and
+    /// commits strictly before releasing backend handles), frees header metadata, and releases
+    /// this file's `MappedBacking` reference (synchronously `munmap`ping and releasing the ledger
+    /// `Lease` when idle, or deferring to the last in-flight GPU completion if closed while a CB
+    /// still reads a wrapped window). Idempotent.
+    pub fn deinit(self: *SafetensorsFile) void {
         self.evictWraps();
         self.deinitEntriesOnly();
-        if (self.is_mmap and self.data.len > 0) {
+        if (self.backing) |mb| {
+            self.backing = null;
+            mb.release();
+        } else if (self.is_mmap and self.data.len > 0) {
             std.posix.munmap(self.data);
         }
         self.data = &.{};
         self.is_mmap = false;
         self.ctx = null;
-        self.reservation.release();
     }
 
     pub fn tensorCount(self: *const SafetensorsFile) usize {
@@ -469,20 +479,27 @@ pub const SafetensorsFile = struct {
         if (t_end_addr <= win_hi) {
             const slice_lo = @max(data_start_addr, win_lo);
             const slice_hi = @min(data_end_addr, win_hi);
-            const view = try ctx.wraps.wrapExternal(ctx.dev, @ptrFromInt(slice_lo), slice_hi - slice_lo);
+            const res = try ctx.wraps.wrapWithBacking(ctx.dev, @ptrFromInt(slice_lo), slice_hi - slice_lo, self.backing, false);
             var t = try Tensor.initContiguous(
-                view.mtl_buf,
-                view.byte_offset + (t_start_addr - slice_lo),
+                res.view.mtl_buf,
+                res.view.byte_offset + (t_start_addr - slice_lo),
                 @ptrCast(@constCast(raw_bytes.ptr)),
                 m.shape[0..m.ndim],
                 dt,
             );
-            t.owner = view.owner;
+            t.owner = res.view.owner;
             return t;
         }
 
-        // Tensor straddles a page-window boundary: wrap it alone via `wrapHostRange`.
-        return ctx.wraps.wrapTensor(ctx.dev, @ptrCast(raw_bytes.ptr), m.shape[0..m.ndim], dt);
+        // Tensor straddles a page-window boundary: wrap it alone with retained `MappedBacking`.
+        var t = try Tensor.initContiguous(null, 0, null, m.shape[0..m.ndim], dt);
+        const nb = t.nbytes();
+        const res = try ctx.wraps.wrapWithBacking(ctx.dev, @ptrCast(raw_bytes.ptr), nb, self.backing, false);
+        t.mtl_buf = res.view.mtl_buf;
+        t.byte_offset = res.view.byte_offset;
+        t.host_ptr = @ptrCast(@constCast(raw_bytes.ptr));
+        t.owner = res.view.owner;
+        return t;
     }
 
     /// Alias for `wrapTensor` (preserved for existing callers).
@@ -496,11 +513,11 @@ pub const SafetensorsFile = struct {
     /// Wraps this shard's entire mapped region into the bound `Context`'s `WrapCache` as page
     /// windows from `alignDown(data.ptr, page)` of length `alignDown(max_buffer_bytes, page)`
     /// and attempts budgeted residency registration through `ctx.wraps.hold_ctx`. Windows of
-    /// `.admitted` shards are marked `charged = true` so they count against `wired_limit`
-    /// without double-counting against `MemoryLedger.reserved`.
+    /// `.admitted` shards retain `self.backing` and derive reserved status structurally from its
+    /// `Lease`, counting against `wired_limit` without double-counting against `reserved`.
     /// On any partial failure (#395 W06), rolls back via `evictWraps()`, which evicts every
     /// `WrapCache` span overlapping this shard (including any wraps created before the failing
-    /// call, matching `close()`). Returns the number of wrapped buffer allocations created/reused.
+    /// call, matching `deinit()`). Returns the number of wrapped buffer allocations created/reused.
     pub fn makeResident(
         self: *const SafetensorsFile,
     ) Error!usize {
@@ -511,7 +528,6 @@ pub const SafetensorsFile = struct {
         const data_start_addr = @intFromPtr(self.data.ptr);
         const data_end_addr = data_start_addr + self.data.len;
         const base_addr = types.alignDown(data_start_addr, params.page);
-        const already_charged = (self.admission == .admitted);
 
         errdefer self.evictWraps();
 
@@ -522,7 +538,7 @@ pub const SafetensorsFile = struct {
             const win_hi = win_lo + params.window_len;
             const slice_lo = @max(data_start_addr, win_lo);
             const slice_hi = @min(data_end_addr, win_hi);
-            const res = try ctx.wraps.wrapExternalResident(ctx.dev, @ptrFromInt(slice_lo), slice_hi - slice_lo, already_charged);
+            const res = try ctx.wraps.wrapWithBacking(ctx.dev, @ptrFromInt(slice_lo), slice_hi - slice_lo, self.backing, true);
             if (res.wired) any_wired = true;
             wrapped_count += 1;
             if (win_hi <= win_lo) break;
@@ -539,7 +555,7 @@ pub const SafetensorsFile = struct {
                 const t_end_addr = data_start_addr + self.data_base_offset + m.data_end;
                 if (((t_start_addr - base_addr) / params.window_len) != ((t_end_addr - 1 - base_addr) / params.window_len)) {
                     const ptr: *const anyopaque = @ptrFromInt(t_start_addr);
-                    const res = try ctx.wraps.wrapExternalResident(ctx.dev, ptr, t_end_addr - t_start_addr, already_charged);
+                    const res = try ctx.wraps.wrapWithBacking(ctx.dev, ptr, t_end_addr - t_start_addr, self.backing, true);
                     if (res.wired) any_wired = true;
                     wrapped_count += 1;
                 }
@@ -570,7 +586,6 @@ pub const ShardedSafetensors = struct {
     allocator: Allocator,
     shards: []SafetensorsFile = &.{},
     index: std.StringHashMapUnmanaged(Entry) = .empty,
-    reservation: device_facts.Reservation = .{},
 
     /// Open a model directory against `ctx.dev.ledger()` (I-3) and bind `ctx` as the single
     /// wrap/residency teardown owner (#395):
@@ -599,7 +614,7 @@ pub const ShardedSafetensors = struct {
         defer allocator.free(model_path);
         if (try SafetensorsFile.openIfExists(allocator, ctx, model_path)) |single_sf| {
             var owned_sf = single_sf;
-            errdefer owned_sf.close();
+            errdefer owned_sf.deinit();
             return fromSingleShard(allocator, owned_sf);
         }
 
@@ -641,7 +656,7 @@ pub const ShardedSafetensors = struct {
     /// Open a single `.safetensors` file directly against `ctx.dev.ledger()`, bound to `ctx`.
     pub fn openSingleFile(allocator: Allocator, ctx: *root.Context, file_path: []const u8) Error!ShardedSafetensors {
         var sf = try SafetensorsFile.open(allocator, ctx, file_path);
-        errdefer sf.close();
+        errdefer sf.deinit();
         return fromSingleShard(allocator, sf);
     }
 
@@ -661,7 +676,7 @@ pub const ShardedSafetensors = struct {
     ) Error!ShardedSafetensors {
         var sharded = try parseFromBuffers(allocator, bufs);
         for (sharded.shards) |*sf| sf.ctx = ctx;
-        errdefer sharded.close();
+        errdefer sharded.deinit();
         try sharded.validateTensorSpans(ctx.dev);
         return sharded;
     }
@@ -676,7 +691,7 @@ pub const ShardedSafetensors = struct {
 
         var shards_list: std.ArrayListUnmanaged(SafetensorsFile) = .empty;
         errdefer {
-            for (shards_list.items) |*s| s.close();
+            for (shards_list.items) |*s| s.deinit();
             shards_list.deinit(allocator);
         }
         shards_list.ensureTotalCapacity(allocator, bufs.len) catch return Error.OutOfMemory;
@@ -800,30 +815,39 @@ pub const ShardedSafetensors = struct {
         defer sizes.deinit(allocator);
         sizes.ensureTotalCapacity(allocator, unique_names.items.len) catch return Error.OutOfMemory;
 
+        const host_page = try ctx.dev.pageSize();
+
         for (unique_names.items, 0..) |shard_name, i| {
             const shard_path = try joinDirFile(allocator, dir_path, shard_name);
             defer allocator.free(shard_path);
             const f = (try openShardFileIfExists(allocator, shard_path)) orelse return Error.BufferWrapFailed;
             open_files.appendAssumeCapacity(f);
             if (f.size < 8) return Error.InvalidShape;
-            sizes.appendAssumeCapacity(effectiveShardSize(i, @as(u64, f.size)));
+            const raw_sz = effectiveShardSize(i, @as(u64, f.size));
+            const rounded_sz = types.alignUpChecked(raw_sz, host_page) orelse return Error.MemoryBudgetExceeded;
+            sizes.appendAssumeCapacity(rounded_sz);
         }
 
-        // Step 2: checked sum of all shard sizes (R06) and single cumulative admission BEFORE any mmap (R05).
+        // Step 2: checked sum of page-rounded shard sizes (R06, #1121 N1) and single cumulative
+        // admission BEFORE any mmap (R05).
         const total_bytes = try sumShardSizesChecked(sizes.items);
         const led = try ctx.dev.ledger();
-        var res = try led.admit(total_bytes);
-        errdefer res.release();
+        var lease = try led.lease(total_bytes, .host_mapped);
+        errdefer lease.release();
 
         runAfterAdmitHook();
 
         // Step 3: map the exact already-opened fds at their admitted fstat lengths (N02), parse, and span-check.
         var shards_list: std.ArrayListUnmanaged(SafetensorsFile) = .empty;
         errdefer {
-            for (shards_list.items) |*s| s.close();
+            for (shards_list.items) |*s| s.deinit();
             shards_list.deinit(allocator);
         }
         shards_list.ensureTotalCapacity(allocator, open_files.items.len) catch return Error.OutOfMemory;
+
+        var mapped_slices: std.ArrayListUnmanaged([]align(std.heap.page_size_min) const u8) = .empty;
+        defer mapped_slices.deinit(allocator);
+        mapped_slices.ensureTotalCapacity(allocator, open_files.items.len) catch return Error.OutOfMemory;
 
         for (open_files.items) |*f| {
             var mapped = try mapOpenedShardFile(f, f.size);
@@ -832,8 +856,9 @@ pub const ShardedSafetensors = struct {
             mapped.data = &.{};
             sf.admission = .admitted;
             sf.ctx = ctx;
-            errdefer sf.close();
+            errdefer sf.deinit();
             try sf.validateTensorSpans(ctx.dev);
+            mapped_slices.appendAssumeCapacity(sf.data);
             shards_list.appendAssumeCapacity(sf);
         }
 
@@ -855,14 +880,24 @@ pub const ShardedSafetensors = struct {
             gop.value_ptr.* = .{ .shard_idx = shard_idx, .meta = meta };
         }
 
+        // Transfer all mapped slices and the cumulative lease into one shared `MappedBacking`
+        // (allocated from `c_allocator` for completion-thread safety, #1121 M33). Each shard holds
+        // one ref; wrapped windows retain additional refs.
         const owned_shards = shards_list.toOwnedSlice(allocator) catch return Error.OutOfMemory;
-        const owned_res = res;
-        res = .{};
+        errdefer {
+            for (owned_shards) |*s| s.deinit();
+            allocator.free(owned_shards);
+        }
+        const shared_backing = try buffer.MappedBacking.createMulti(mapped_slices.items, true, lease);
+        lease = .{};
+        for (owned_shards, 0..) |*s, si| {
+            if (si > 0) shared_backing.retain();
+            s.backing = shared_backing;
+        }
         return .{
             .allocator = allocator,
             .shards = owned_shards,
             .index = idx,
-            .reservation = owned_res,
         };
     }
 
@@ -914,7 +949,7 @@ pub const ShardedSafetensors = struct {
         // Open every unique shard once; errdefer unmaps all opened shards on any failure.
         var shards_list: std.ArrayListUnmanaged(SafetensorsFile) = .empty;
         errdefer {
-            for (shards_list.items) |*s| s.close();
+            for (shards_list.items) |*s| s.deinit();
             shards_list.deinit(allocator);
         }
         shards_list.ensureTotalCapacity(allocator, unique_names.items.len) catch return Error.OutOfMemory;
@@ -975,20 +1010,21 @@ pub const ShardedSafetensors = struct {
         };
     }
 
-    /// Single-owner teardown (#395): closes every shard (evicting cached wraps and committing
-    /// residency removal on the bound `Context` before unmapping), frees owned index/shard
-    /// allocations, and releases any owned ledger reservation. Idempotent.
-    pub fn close(self: *ShardedSafetensors) void {
+    /// Single-owner teardown (#395, #1121 D4/M33): tears down every shard (evicting cached wraps
+    /// and committing residency removal on the bound `Context` before dropping its `MappedBacking`
+    /// reference), freeing owned index/shard allocations. When idle, all shard mappings `munmap`
+    /// and the cumulative `Lease` releases before `deinit()` returns; if a GPU CB still holds a
+    /// wrapped window, `munmap` and `Lease.release()` defer safely until completion. Idempotent.
+    pub fn deinit(self: *ShardedSafetensors) void {
         self.index.deinit(self.allocator);
         self.index = .empty;
         for (self.shards) |*s| {
-            s.close();
+            s.deinit();
         }
         if (self.shards.len > 0) {
             self.allocator.free(self.shards);
         }
         self.shards = &.{};
-        self.reservation.release();
     }
 
     pub fn count(self: *const ShardedSafetensors) usize {
@@ -1210,7 +1246,7 @@ pub const AlignedWeightArena = struct {
         return any_evicted;
     }
 
-    /// Drops every slab's arena reference (#395 W08). Each slab's `BufferHold.drop`
+    /// Drops every slab's arena reference (#395 W08). Each slab's `GpuHold.drop`
     /// automatically evicts residency and commits via its bound `HoldContext` strictly before
     /// `bufferRelease` (safely deferred if an in-flight GPU command buffer still holds a ref).
     pub fn deinit(self: *AlignedWeightArena) void {
@@ -1297,7 +1333,7 @@ test "weights: ShardedSafetensors in-memory index, 0-element & 0-D scalar tensor
         &shard_names,
         &shard_bufs,
     );
-    defer sharded.close();
+    defer sharded.deinit();
 
     try std.testing.expectEqual(@as(usize, 2), sharded.shardCount());
     try std.testing.expectEqual(@as(usize, 4), sharded.count());
@@ -1445,7 +1481,7 @@ test "weights: ShardedSafetensors wrapTensor & makeAllShardsResident with mock H
 
     const bufs = [_][]align(std.heap.page_size_min) const u8{ buf0, buf1 };
     var sharded = try ShardedSafetensors.parseFromBuffersForContext(alloc, &ctx_big, &bufs);
-    defer sharded.close();
+    defer sharded.deinit();
 
     // Register all shards resident first (1 chunk per shard => 2 wraps, 2 resident calls).
     const n_res = try sharded.makeAllShardsResident();
@@ -1473,8 +1509,8 @@ test "weights: ShardedSafetensors wrapTensor & makeAllShardsResident with mock H
     // Unknown tensor returns FunctionNotFound.
     try std.testing.expectError(Error.FunctionNotFound, sharded.wrapTensor("no_such_tensor"));
 
-    // Closing via close() must evict WrapCache entries and residency cleanly without passing a cache.
-    sharded.close();
+    // Tearing down via deinit() must evict WrapCache entries and residency cleanly without passing a cache.
+    sharded.deinit();
     try std.testing.expectEqual(@as(usize, 0), ctx_big.wraps.count());
     try std.testing.expectEqual(@as(usize, 2), st.remove_calls);
 
@@ -1516,7 +1552,7 @@ test "weights: ShardedSafetensors wrapTensor & makeAllShardsResident with mock H
 
     const big_bufs = [_][]align(std.heap.page_size_min) const u8{big_buf};
     var big_sharded = try ShardedSafetensors.parseFromBuffersForContext(alloc, &ctx_small, &big_bufs);
-    defer big_sharded.close();
+    defer big_sharded.deinit();
 
     const big_res = try big_sharded.makeAllShardsResident();
     // 2 base chunks (or 3 on 4KB-page hosts) + 1 straddling tensor wrap.
@@ -1580,7 +1616,7 @@ test "weights: ShardedSafetensors.openDir (indexed, model.safetensors, single *.
     const sharded_dir = try std.fmt.allocPrint(alloc, "{s}/sharded", .{root_dir});
     defer alloc.free(sharded_dir);
     var m1 = try ShardedSafetensors.openDir(alloc, &mock_ctx, sharded_dir);
-    defer m1.close();
+    defer m1.deinit();
     try std.testing.expectEqual(@as(usize, 2), m1.shardCount());
     try std.testing.expectEqual(@as(usize, 2), m1.count());
     try std.testing.expectEqualSlices(u8, &pay_a, m1.getBytes("layer0.w").?);
@@ -1592,7 +1628,7 @@ test "weights: ShardedSafetensors.openDir (indexed, model.safetensors, single *.
     const default_dir = try std.fmt.allocPrint(alloc, "{s}/single_default", .{root_dir});
     defer alloc.free(default_dir);
     var m2 = try ShardedSafetensors.openDir(alloc, &mock_ctx, default_dir);
-    defer m2.close();
+    defer m2.deinit();
     try std.testing.expectEqual(@as(usize, 1), m2.shardCount());
     try std.testing.expectEqualSlices(u8, &pay_a, m2.getBytes("layer0.w").?);
 
@@ -1602,7 +1638,7 @@ test "weights: ShardedSafetensors.openDir (indexed, model.safetensors, single *.
     const custom_dir = try std.fmt.allocPrint(alloc, "{s}/single_custom", .{root_dir});
     defer alloc.free(custom_dir);
     var m3 = try ShardedSafetensors.openDir(alloc, &mock_ctx, custom_dir);
-    defer m3.close();
+    defer m3.deinit();
     try std.testing.expectEqual(@as(usize, 1), m3.shardCount());
     try std.testing.expectEqualSlices(u8, &pay_b, m3.getBytes("layer1.w").?);
 
@@ -1610,7 +1646,7 @@ test "weights: ShardedSafetensors.openDir (indexed, model.safetensors, single *.
     const single_file = try std.fmt.allocPrint(alloc, "{s}/single_custom/dflash2.safetensors", .{root_dir});
     defer alloc.free(single_file);
     var m4 = try ShardedSafetensors.openSingleFile(alloc, &mock_ctx, single_file);
-    defer m4.close();
+    defer m4.deinit();
     try std.testing.expectEqual(@as(usize, 1), m4.count());
     try std.testing.expectEqualSlices(u8, &pay_b, m4.getBytes("layer1.w").?);
 

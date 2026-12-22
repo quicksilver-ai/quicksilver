@@ -57,6 +57,9 @@ pub const lifecycle = struct {
 };
 pub const Hold = lifecycle.hold.Hold;
 pub const HoldContext = lifecycle.hold.HoldContext;
+pub const ResidencyPolicy = lifecycle.hold.ResidencyPolicy;
+pub const ResidencyState = lifecycle.hold.ResidencyState;
+pub const EvictResult = lifecycle.hold.EvictResult;
 pub const custom_kernel = @import("custom_kernel.zig");
 pub const ops = @import("ops.zig");
 pub const kv = @import("kv/root.zig");
@@ -95,8 +98,8 @@ pub const isMlxMathOrder = types.isMlxMathOrder;
 pub const Tensor = types.Tensor;
 pub const DeviceFacts = device_facts.DeviceFacts;
 pub const MemoryLedger = device_facts.MemoryLedger;
-pub const Reservation = device_facts.Reservation;
-pub const BufferCharge = device_facts.BufferCharge;
+pub const Lease = device_facts.Lease;
+pub const LeaseDomain = device_facts.LeaseDomain;
 pub const LedgerSnapshot = device_facts.LedgerSnapshot;
 pub const Device = device.Device;
 pub const DeviceInfo = device.DeviceInfo;
@@ -108,6 +111,8 @@ pub const Pipeline = device.Pipeline;
 pub const PipelineCache = device.PipelineCache;
 pub const EnvConfig = qsenv.Config;
 pub const Buffer = buffer.Buffer;
+pub const GpuHold = buffer.GpuHold;
+pub const MappedBacking = buffer.MappedBacking;
 pub const WrapCache = buffer.WrapCache;
 pub const SlabPool = pool.SlabPool;
 pub const PooledBuf = pool.PooledBuf;
@@ -200,14 +205,17 @@ pub const Context = struct {
     }
 
     pub fn deinit(self: *Context) void {
-        // Teardown order (S1): close owner gate FIRST (refusing new commits & draining active
-        // `withOwner` sections), wait for all admitted completion handlers, then free wraps,
-        // pipelines, queue, device, and finally drop the Context's HoldContext ref.
+        // Teardown order (S1 / #1121 M18): close owner gate FIRST (refusing new commits & draining
+        // active `withOwner` sections), wait for all admitted completion handlers, then evict &
+        // commit cached resident wraps directly on the idle queue before releasing wraps,
+        // pipelines, queue, device, and finally dropping the Context's HoldContext ref.
         if (self.hold_ctx) |hc| {
             hc.closeOwner();
             hc.waitForInflightHandlers();
+            self.wraps.deinitAtOwnerTeardown();
+        } else {
+            self.wraps.deinit();
         }
-        self.wraps.deinit();
         self.pipelines.deinit();
         self.queue.deinit();
         self.dev.deinit();

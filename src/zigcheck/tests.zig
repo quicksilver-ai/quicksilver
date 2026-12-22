@@ -2279,8 +2279,7 @@ test "OG-1..OG-4 enforce owner gate, residency ownership, commit path, and Hold 
             \\
         ;
         const ok_buf =
-            \\const BufferHold = struct { x: u32 };
-            \\const WrapEntry = struct { x: u32 };
+            \\const GpuHold = struct { x: u32 };
             \\
         ;
         try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", bad_mlx, &rows, NO_ALLOW, &st, &r);
@@ -2301,8 +2300,7 @@ test "OG-1..OG-4 enforce owner gate, residency ownership, commit path, and Hold 
             \\
         ;
         const ok_buf =
-            \\const BufferHold = struct { x: u32 };
-            \\const WrapEntry = struct { x: u32 };
+            \\const GpuHold = struct { x: u32 };
             \\
         ;
         try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", renamed_mlx, &rows, NO_ALLOW, &st, &r);

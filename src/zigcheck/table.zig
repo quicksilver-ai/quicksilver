@@ -5361,8 +5361,7 @@ pub const rows = [_]Row{
                 "Storage",
                 "ArrayBox",
                 "GraphResources",
-                "BufferHold",
-                "WrapEntry",
+                "GpuHold",
             },
             .names = &.{
                 .{ .exact = "Runtime" },
@@ -9222,6 +9221,27 @@ pub const rows = [_]Row{
             .names_only_in_owners = .{
                 .names = &.{
                     .{ .exact = "recommended_working_set_bytes" },
+                },
+            },
+        },
+    },
+    .{
+        // Retired Phase 1 GPU memory names (#1121 P1): `BufferHold`/`WrapEntry` unified into
+        // `GpuHold`, `BufferCharge`/`Reservation` unified into `Lease`, un-gated `markResident` deleted.
+        .id = "MEM-P1",
+        .added_by = "gpu-memory-class-1121-p1",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{},
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "BufferHold" },
+                    .{ .exact = "WrapEntry" },
+                    .{ .exact = "BufferCharge" },
+                    .{ .exact = "Reservation" },
+                    .{ .exact = "markResident" },
                 },
             },
         },

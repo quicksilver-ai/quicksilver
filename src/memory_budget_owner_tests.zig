@@ -67,7 +67,7 @@ test "#1056 (D1): single inequality reserved + wired_unreserved <= budget (never
     defer led.deinit();
 
     // 1. Reserving 60% caps unreserved wiring at 40%.
-    var r60 = try led.admit(60 * UNIT);
+    var r60 = try led.lease(60 * UNIT, .device);
     try std.testing.expectEqual(@as(u64, 40 * UNIT), led.wiredHeadroom());
     try std.testing.expect(!led.tryReserveWired(40 * UNIT + 1, false));
     try std.testing.expect(led.tryReserveWired(40 * UNIT, false));
@@ -88,10 +88,10 @@ test "#1056 (D1): single inequality reserved + wired_unreserved <= budget (never
     led.releaseWired(40 * UNIT, false);
     try std.testing.expectEqual(BUDGET, led.wiredHeadroom());
 
-    // 2. Symmetric direction: wiring 60% unreserved caps `admit` at 40%.
+    // 2. Symmetric direction: wiring 60% unreserved caps `lease` at 40%.
     try std.testing.expect(led.tryReserveWired(60 * UNIT, false));
-    try std.testing.expectError(Error.MemoryBudgetExceeded, led.admit(40 * UNIT + 1));
-    var r40 = try led.admit(40 * UNIT);
+    try std.testing.expectError(Error.MemoryBudgetExceeded, led.lease(40 * UNIT + 1, .device));
+    var r40 = try led.lease(40 * UNIT, .device);
     try std.testing.expectEqual(@as(u64, 0), led.wiredHeadroom());
     r40.release();
     led.releaseWired(60 * UNIT, false);
@@ -170,7 +170,7 @@ test "#1056 (D4 + N2): macOS unified OS headroom floor and setWiredLimit consist
         const f = try qs.device_facts.initForTest(&p);
         defer qs.device_facts.deinitForTest(f);
         try std.testing.expectEqual(@as(u64, 0), f.ledger.budgetBytes());
-        try std.testing.expectError(Error.MemoryBudgetExceeded, f.ledger.admit(1));
+        try std.testing.expectError(Error.MemoryBudgetExceeded, f.ledger.lease(1, .device));
         try std.testing.expect(!f.ledger.tryReserveWired(1, false));
     }
 }
@@ -253,12 +253,12 @@ test "#1056 (N1): charged=true wrapped shard wiring has zero double-count, honor
     var ctx_deinited = false;
     defer if (!ctx_deinited) ctx.deinit();
 
-    // 1. Admitted shard wires both 16 KiB windows with charged=true (no double-count!).
+    // 1. Admitted shard rounds to 2 * PG (#1121 N1) and wires both 16 KiB windows without double-count!
     var sf = try qs.SafetensorsFile.open(alloc, &ctx, path);
     var sf_deinited = false;
-    defer if (!sf_deinited) sf.close();
+    defer if (!sf_deinited) sf.deinit();
     const admitted_bytes = facts.ledger.reservedBytes();
-    try std.testing.expectEqual(@as(u64, sf_bytes.len), admitted_bytes);
+    try std.testing.expectEqual(@as(u64, 2 * PG), admitted_bytes);
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredBytes());
 
     const n_wrapped = try sf.makeResident();
@@ -274,8 +274,9 @@ test "#1056 (N1): charged=true wrapped shard wiring has zero double-count, honor
     try std.testing.expectEqual(@as(u64, PG), facts.ledger.wiredBytes());
     try std.testing.expectEqual(@as(usize, 1), spy.rems);
 
-    // 3. Retain in-flight GPU refs to both wrapped windows across `sf.close()` so the
-    //    SafetensorsFile releases `reserved` BEFORE the last surviving `WrapEntry` drops -> zero underflow!
+    // 3. Retain in-flight GPU refs to both wrapped windows across `sf.deinit()` (#1121 M33):
+    //    `MappedBacking` keeps the mmap AND `reserved` (`2 * PG`) alive until the last in-flight
+    //    `GpuHold` drops (preventing use-after-munmap and premature budget reuse), then releases both!
     const t0_inflight = try sf.wrapTensor("w0");
     const t1_inflight = try sf.wrapTensor("w1");
     const h0 = t0_inflight.owner.?;
@@ -283,14 +284,15 @@ test "#1056 (N1): charged=true wrapped shard wiring has zero double-count, honor
     h0.retain();
     h1.retain();
 
-    sf.close();
+    sf.deinit();
     sf_deinited = true;
-    try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
+    try std.testing.expectEqual(@as(u64, 2 * PG), facts.ledger.reservedBytes());
     try std.testing.expectEqual(@as(u64, PG), facts.ledger.wiredBytes());
     h0.release();
     h1.release();
     ctx.deinit();
     ctx_deinited = true;
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredBytes());
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.snapshot().wired_unreserved);
     try std.testing.expectEqual(@as(usize, 2), spy.rems);
@@ -299,7 +301,7 @@ test "#1056 (N1): charged=true wrapped shard wiring has zero double-count, honor
     var ctx2 = try qs.Context.initFromDeviceAndStream(alloc, dev, queue);
     defer ctx2.deinit();
     var sf2 = try qs.SafetensorsFile.open(alloc, &ctx2, path);
-    defer sf2.close();
+    defer sf2.deinit();
     const adds_before = spy.adds;
     const n2 = try sf2.makeResident();
     try std.testing.expectEqual(@as(usize, 2), n2);
@@ -368,7 +370,7 @@ test "#1056 (N3): wiredHeadroom prevents futile SlabPool trim when reserved fill
     pool.release(pb1);
 
     // Reserve 9 * SLAB -> only 1 * SLAB of budget remains for unreserved wiring (`wiredHeadroom == 0`).
-    var res9 = try facts.ledger.admit(9 * SLAB);
+    var res9 = try facts.ledger.lease(9 * SLAB, .device);
     defer res9.release();
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredHeadroom());
 
@@ -583,15 +585,34 @@ const WeightsCloseSpy = struct {
     var g_spy: ?*@This() = null;
 };
 
-test "#395: comptime API surface locks single-owner close() and removes caller-chosen deinit" {
+test "#395/#1121 P1: comptime API surface locks single-owner deinit() and unified GpuHold/Lease" {
     comptime {
-        if (@hasDecl(qs.SafetensorsFile, "deinit")) @compileError("SafetensorsFile.deinit must be replaced by close()");
+        if (@hasDecl(qs.SafetensorsFile, "close")) @compileError("SafetensorsFile.close must be renamed to deinit() (#1121 D4)");
         if (@hasDecl(qs.SafetensorsFile, "parseBufferForDevice")) @compileError("SafetensorsFile.parseBufferForDevice must be replaced by parseBufferForContext()");
-        if (@hasDecl(qs.ShardedSafetensors, "deinit")) @compileError("ShardedSafetensors.deinit must be replaced by close()");
-        if (@hasDecl(qs.ShardedSafetensors, "deinitWithWraps")) @compileError("ShardedSafetensors.deinitWithWraps must be replaced by close()");
+        if (@hasDecl(qs.ShardedSafetensors, "close")) @compileError("ShardedSafetensors.close must be renamed to deinit() (#1121 D4)");
+        if (@hasDecl(qs.ShardedSafetensors, "deinitWithWraps")) @compileError("ShardedSafetensors.deinitWithWraps must be replaced by deinit()");
         if (@hasDecl(qs.ShardedSafetensors, "parseFromBuffersForDevice")) @compileError("ShardedSafetensors.parseFromBuffersForDevice must be replaced by parseFromBuffersForContext()");
-        if (!@hasDecl(qs.SafetensorsFile, "close")) @compileError("SafetensorsFile.close must exist");
-        if (!@hasDecl(qs.ShardedSafetensors, "close")) @compileError("ShardedSafetensors.close must exist");
+        if (!@hasDecl(qs.SafetensorsFile, "deinit")) @compileError("SafetensorsFile.deinit must exist");
+        if (!@hasDecl(qs.ShardedSafetensors, "deinit")) @compileError("ShardedSafetensors.deinit must exist");
+
+        // #1121 P1 retired names must not exist on public surfaces.
+        if (@hasDecl(qs, "Reservation")) @compileError("qs.Reservation must be replaced by qs.Lease");
+        if (@hasDecl(qs, "BufferCharge")) @compileError("qs.BufferCharge must be replaced by qs.Lease");
+        if (@hasDecl(qs.device_facts, "Reservation")) @compileError("device_facts.Reservation must be replaced by Lease");
+        if (@hasDecl(qs.device_facts, "BufferCharge")) @compileError("device_facts.BufferCharge must be replaced by Lease");
+        if (@hasDecl(qs.buffer, "BufferHold")) @compileError("buffer.BufferHold must be unified into GpuHold");
+        if (@hasDecl(qs.buffer, "WrapEntry")) @compileError("buffer.WrapEntry must be unified into GpuHold");
+        if (@hasDecl(qs.Buffer, "markResident")) @compileError("Buffer.markResident must be deleted");
+
+        // #1121 P1 canonical primitives must be exported.
+        if (!@hasDecl(qs, "Lease")) @compileError("qs.Lease must exist");
+        if (!@hasDecl(qs, "LeaseDomain")) @compileError("qs.LeaseDomain must exist");
+        if (!@hasDecl(qs, "GpuHold")) @compileError("qs.GpuHold must exist");
+        if (!@hasDecl(qs, "MappedBacking")) @compileError("qs.MappedBacking must exist");
+        if (!@hasDecl(qs, "ResidencyPolicy")) @compileError("qs.ResidencyPolicy must exist");
+        if (!@hasDecl(qs, "ResidencyState")) @compileError("qs.ResidencyState must exist");
+        if (!@hasDecl(qs, "EvictResult")) @compileError("qs.EvictResult must exist");
+        if (!@hasDecl(qs.Buffer, "evict")) @compileError("Buffer.evict must exist");
     }
 }
 
@@ -650,8 +671,8 @@ test "#395 (W02/W04): Context-bound close() evicts wraps, commits residency befo
     try std.testing.expectEqual(@as(usize, 2), spy.adds);
     try std.testing.expectEqual(@as(usize, 0), spy.rems);
 
-    sharded.close();
-    sharded.close(); // idempotent
+    sharded.deinit();
+    sharded.deinit(); // idempotent
 
     try std.testing.expectEqual(@as(usize, 0), ctx.wraps.count());
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredBytes());
@@ -663,7 +684,7 @@ test "#395 (W02/W04): Context-bound close() evicts wraps, commits residency befo
 
     // W04: re-mounting a mapping at the EXACT same host addresses must wrap fresh (no stale WrapCache hit).
     var sharded2 = try qs.ShardedSafetensors.parseFromBuffersForContext(alloc, &ctx, &bufs);
-    defer sharded2.close();
+    defer sharded2.deinit();
     const wraps_before = spy.wrap_calls;
     _ = try sharded2.wrapTensor("w0");
     try std.testing.expectEqual(wraps_before + 1, spy.wrap_calls);
@@ -718,7 +739,7 @@ test "#395 (W06): partial failure in makeAllShardsResident and multi-window make
 
     const bufs = [_][]align(std.heap.page_size_min) const u8{ buf0, buf1 };
     var sharded = try qs.ShardedSafetensors.parseFromBuffersForContext(alloc, &ctx, &bufs);
-    defer sharded.close();
+    defer sharded.deinit();
 
     try std.testing.expectError(Error.BufferWrapFailed, sharded.makeAllShardsResident());
     try std.testing.expectEqual(@as(usize, 0), ctx.wraps.count());
@@ -748,7 +769,7 @@ test "#395 (W06): partial failure in makeAllShardsResident and multi-window make
     spy.last_event_was_commit = false;
 
     var sf_multi = try qs.SafetensorsFile.parseBufferForContext(alloc, &ctx, buf_multi, false);
-    defer sf_multi.close();
+    defer sf_multi.deinit();
 
     try std.testing.expectError(Error.BufferWrapFailed, sf_multi.makeResident());
     try std.testing.expectEqual(@as(usize, 0), ctx.wraps.count());
@@ -832,4 +853,402 @@ test "#395 (W08): AlignedWeightArena.deinit() automatically evicts residency and
     try std.testing.expectEqual(@as(usize, 0), spy.released_before_commit);
     try std.testing.expect(spy.last_event_was_commit);
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredBytes());
+}
+
+test "#1121 P1 (M18): Context.deinit evicts cached resident wraps before bufferRelease" {
+    const alloc = std.testing.allocator;
+    const PG: usize = 16384;
+
+    var spy: WeightsCloseSpy = .{};
+    defer spy.deinit(alloc);
+    WeightsCloseSpy.g_spy = &spy;
+    defer WeightsCloseSpy.g_spy = null;
+
+    var prof = try makeUnifiedProfile(alloc, PG, 64 * 1024 * 1024, 64 * 1024 * 1024, 64 * 1024 * 1024);
+    defer prof.deinit(alloc);
+    const facts = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(facts);
+
+    var vt = hal.stubVTable(.metal);
+    vt.deviceRelease = WeightsCloseSpy.noopRel;
+    vt.streamRelease = WeightsCloseSpy.noopRel;
+    vt.bufferWrapHostNoCopy = WeightsCloseSpy.wrapNoCopy;
+    vt.bufferRelease = WeightsCloseSpy.bufRelease;
+    vt.residencyAdd = WeightsCloseSpy.resAdd;
+    vt.residencyRemove = WeightsCloseSpy.resRem;
+    vt.residencyCommit = WeightsCloseSpy.resCommit;
+    const dev: qs.Device = .{
+        .vt = &vt,
+        .raw = @ptrCast(&spy),
+        .info = .{ .backend = .metal, .has_unified_memory = true, .max_buffer_bytes = 64 * 1024 * 1024 },
+        .env = try qs.config.snapshot(),
+        .facts = facts,
+    };
+    const queue: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&spy) };
+    var ctx = try qs.Context.initFromDeviceAndStream(alloc, dev, queue);
+
+    const page_mem = try alloc.alignedAlloc(u8, .fromByteUnits(PG), PG);
+    defer alloc.free(page_mem);
+    @memset(page_mem, 0);
+
+    const res = try ctx.wraps.wrapExternalResident(dev, page_mem.ptr, PG, false);
+    try std.testing.expect(res.wired);
+    ctx.commitResidency();
+    try std.testing.expectEqual(@as(usize, 1), spy.adds);
+    try std.testing.expectEqual(@as(u64, PG), facts.ledger.wiredBytes());
+
+    // Context.deinit() MUST evict cached resident wraps and commit strictly before bufferRelease.
+    ctx.deinit();
+    try std.testing.expectEqual(@as(usize, 1), spy.rems);
+    try std.testing.expectEqual(@as(usize, 1), spy.release_calls);
+    try std.testing.expectEqual(@as(usize, 0), spy.released_while_resident);
+    try std.testing.expectEqual(@as(usize, 0), spy.released_before_commit);
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredBytes());
+}
+
+test "#1121 P1 (M33): MappedBacking defers munmap and Lease release across in-flight holds (single and sharded)" {
+    const alloc = std.testing.allocator;
+    const PG: usize = 16384;
+
+    var spy: WeightsCloseSpy = .{};
+    defer spy.deinit(alloc);
+    WeightsCloseSpy.g_spy = &spy;
+    defer WeightsCloseSpy.g_spy = null;
+
+    var vt = hal.stubVTable(.metal);
+    vt.deviceRelease = WeightsCloseSpy.noopRel;
+    vt.streamRelease = WeightsCloseSpy.noopRel;
+    vt.bufferWrapHostNoCopy = WeightsCloseSpy.wrapNoCopy;
+    vt.bufferRelease = WeightsCloseSpy.bufRelease;
+    vt.residencyAdd = WeightsCloseSpy.resAdd;
+    vt.residencyRemove = WeightsCloseSpy.resRem;
+    vt.residencyCommit = WeightsCloseSpy.resCommit;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pay0 = [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
+    const pay1 = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01, 0x02 };
+    const hdr0 =
+        \\{"w0":{"dtype":"U8","shape":[8],"data_offsets":[0,8]}}
+    ;
+    const hdr1 =
+        \\{"w1":{"dtype":"U8","shape":[8],"data_offsets":[0,8]}}
+    ;
+    const b0 = try buildSafetensors(alloc, hdr0, &pay0);
+    defer alloc.free(b0);
+    const b1 = try buildSafetensors(alloc, hdr1, &pay1);
+    defer alloc.free(b1);
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "single.safetensors", .data = b0 });
+    try tmp.dir.createDirPath(std.testing.io, "sharded");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sharded/s0.safetensors", .data = b0 });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sharded/s1.safetensors", .data = b1 });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sharded/model.safetensors.index.json",
+        .data =
+        \\{"weight_map":{"w0":"s0.safetensors","w1":"s1.safetensors"}}
+        ,
+    });
+    const single_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/single.safetensors", .{&tmp.sub_path});
+    defer alloc.free(single_path);
+    const sharded_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/sharded", .{&tmp.sub_path});
+    defer alloc.free(sharded_dir);
+
+    // 1. Single-file reload while CB holds wrapped window:
+    //    Budget = exact 1 * PG. In-flight hold keeps mmap + Lease alive across sf.deinit(),
+    //    so immediate reload returns MemoryBudgetExceeded; dropping hold unmaps & releases Lease,
+    //    allowing reload to succeed.
+    {
+        var prof = try makeUnifiedProfile(alloc, PG, 64 * 1024 * 1024, null, PG);
+        defer prof.deinit(alloc);
+        const facts = try qs.device_facts.initForTest(&prof);
+        defer qs.device_facts.deinitForTest(facts);
+        const dev: qs.Device = .{
+            .vt = &vt,
+            .raw = @ptrCast(&spy),
+            .info = .{ .backend = .metal, .has_unified_memory = true, .max_buffer_bytes = 64 * 1024 * 1024 },
+            .env = try qs.config.snapshot(),
+            .facts = facts,
+        };
+        var ctx = try qs.Context.initFromDeviceAndStream(alloc, dev, .{ .vt = &vt, .raw = @ptrCast(&spy) });
+        defer ctx.deinit();
+
+        var sf = try qs.SafetensorsFile.open(alloc, &ctx, single_path);
+        try std.testing.expectEqual(@as(u64, PG), facts.ledger.reservedBytes());
+        // Simulate prior unbacked WrapCache hit on the same address, then SafetensorsFile.wrapTensor
+        // attaches MappedBacking onto the cached entry!
+        _ = try ctx.wraps.wrapExternal(dev, @ptrCast(sf.data.ptr), sf.data.len);
+        const t0 = try sf.wrapTensor("w0");
+        const in_flight = t0.owner.?;
+        in_flight.retain();
+
+        sf.deinit();
+        // Mapping and Lease remain live while in_flight holds the wrapped window.
+        try std.testing.expectEqual(@as(u64, PG), facts.ledger.reservedBytes());
+        try std.testing.expectEqualSlices(u8, &pay0, @as([*]const u8, @ptrCast(t0.host_ptr.?))[0..pay0.len]);
+        // Reload while in-flight refuses cleanly with MemoryBudgetExceeded.
+        try std.testing.expectError(Error.MemoryBudgetExceeded, qs.SafetensorsFile.open(alloc, &ctx, single_path));
+
+        // Dropping the in-flight GPU hold unmaps and releases Lease -> reload succeeds.
+        in_flight.release();
+        try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
+        var reloaded = try qs.SafetensorsFile.open(alloc, &ctx, single_path);
+        defer reloaded.deinit();
+        try std.testing.expectEqualSlices(u8, &pay0, reloaded.getBytes("w0").?);
+    }
+
+    // 2. Multi-shard ShardedSafetensors: in-flight hold on shard 0 keeps shared MappedBacking
+    //    (both shards + cumulative 2 * PG Lease) alive until completion.
+    {
+        var prof = try makeUnifiedProfile(alloc, PG, 64 * 1024 * 1024, null, 2 * PG);
+        defer prof.deinit(alloc);
+        const facts = try qs.device_facts.initForTest(&prof);
+        defer qs.device_facts.deinitForTest(facts);
+        const dev: qs.Device = .{
+            .vt = &vt,
+            .raw = @ptrCast(&spy),
+            .info = .{ .backend = .metal, .has_unified_memory = true, .max_buffer_bytes = 64 * 1024 * 1024 },
+            .env = try qs.config.snapshot(),
+            .facts = facts,
+        };
+        var ctx = try qs.Context.initFromDeviceAndStream(alloc, dev, .{ .vt = &vt, .raw = @ptrCast(&spy) });
+        defer ctx.deinit();
+
+        var sharded = try qs.ShardedSafetensors.openDir(alloc, &ctx, sharded_dir);
+        try std.testing.expectEqual(@as(u64, 2 * PG), facts.ledger.reservedBytes());
+        const t0 = try sharded.wrapTensor("w0");
+        const h0 = t0.owner.?;
+        h0.retain();
+
+        sharded.deinit();
+        try std.testing.expectEqual(@as(u64, 2 * PG), facts.ledger.reservedBytes());
+        try std.testing.expectEqualSlices(u8, &pay0, @as([*]const u8, @ptrCast(t0.host_ptr.?))[0..pay0.len]);
+        try std.testing.expectError(Error.MemoryBudgetExceeded, qs.ShardedSafetensors.openDir(alloc, &ctx, sharded_dir));
+
+        h0.release();
+        try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
+        var reloaded = try qs.ShardedSafetensors.openDir(alloc, &ctx, sharded_dir);
+        defer reloaded.deinit();
+        try std.testing.expectEqualSlices(u8, &pay1, reloaded.getBytes("w1").?);
+    }
+}
+
+test "#1121 P1 (N1): page-rounded admission overflow maps to MemoryBudgetExceeded with 0 mmaps" {
+    const alloc = std.testing.allocator;
+    const PG: usize = 16384;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const hdr =
+        \\{"w":{"dtype":"U8","shape":[8],"data_offsets":[0,8]}}
+    ;
+    const pay = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const st_bytes = try buildSafetensors(alloc, hdr, &pay);
+    defer alloc.free(st_bytes);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ovf.safetensors", .data = st_bytes });
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/ovf.safetensors", .{&tmp.sub_path});
+    defer alloc.free(path);
+
+    var prof = try makeUnifiedProfile(alloc, PG, 64 * 1024 * 1024, null, 64 * 1024 * 1024);
+    defer prof.deinit(alloc);
+    const facts = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(facts);
+
+    const vt = hal.stubVTable(.metal);
+    var ctx = try qs.Context.initForTest(alloc, &vt, facts);
+    defer ctx.deinit();
+
+    const OvfHooks = struct {
+        var map_calls: usize = 0;
+        fn mapFn(_: *const @import("fsopen").File, _: usize) @import("fsopen").Error!@import("fsopen").MappedFile {
+            map_calls += 1;
+            return error.Io;
+        }
+        fn sizeOvf(_: ?*anyopaque, _: usize, _: u64) u64 {
+            return std.math.maxInt(u64) - 4;
+        }
+    };
+    OvfHooks.map_calls = 0;
+    qs.weights.setTestHooks(.{ .map_fn = OvfHooks.mapFn, .size_override_fn = OvfHooks.sizeOvf });
+    defer qs.weights.resetTestHooks();
+
+    try std.testing.expectError(Error.MemoryBudgetExceeded, qs.SafetensorsFile.open(alloc, &ctx, path));
+    try std.testing.expectEqual(@as(usize, 0), OvfHooks.map_calls);
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
+}
+
+test "#1121 P1 (D5): discrete LeaseDomain.host_mapped is independent of VRAM and residencyAdd==null is 0-charge no-op" {
+    const alloc = std.testing.allocator;
+    const PG: usize = 16384;
+    const gib: u64 = 1024 * 1024 * 1024;
+
+    var prof: qd.DeviceProfile = .{};
+    defer prof.deinit(alloc);
+    try prof.setField(alloc, .os, .linux, .host);
+    try prof.setField(alloc, .vendor, .nvidia, .host);
+    try prof.setField(alloc, .unified_memory, false, .host);
+    try prof.setField(alloc, .page_size, PG, .host);
+    try prof.setField(alloc, .max_buffer_bytes, 24 * gib, .host);
+    try prof.setField(alloc, .total_memory_bytes, 24 * gib, .host);
+    try prof.setField(alloc, .recommended_working_set_bytes, 21 * gib, .host);
+
+    // 128 GiB host RAM -> host_mapped_budget = 128 - 16 = 112 GiB, distinct from 21 GiB VRAM budget.
+    const facts = try qs.device_facts.initForTestWithHostMemory(&prof, 128 * gib);
+    defer qs.device_facts.deinitForTest(facts);
+
+    try std.testing.expectEqual(@as(u64, 21 * gib), facts.ledger.budgetBytes());
+    try std.testing.expectEqual(@as(u64, 112 * gib), facts.ledger.hostMappedBudgetBytes());
+
+    const MockDiscrete = struct {
+        var seq: usize = 0;
+        fn noopRel(_: *anyopaque) void {}
+        fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) Error!hal.RawBuffer {
+            seq += 1;
+            return .{ .raw = @ptrFromInt(0x40000 + seq * 64), .host_ptr = null, .len = len, .domain = domain };
+        }
+    };
+    MockDiscrete.seq = 0;
+
+    var vt = hal.stubVTable(.cuda);
+    vt.deviceRelease = MockDiscrete.noopRel;
+    vt.streamRelease = MockDiscrete.noopRel;
+    vt.bufferAlloc = MockDiscrete.bufAlloc;
+    vt.bufferRelease = MockDiscrete.noopRel;
+    // Discrete CUDA: residencyAdd == null -> wire is 0-charge no-op.
+    try std.testing.expect(vt.residencyAdd == null);
+
+    var dummy: u8 = 0;
+    const dev: qs.Device = .{
+        .vt = &vt,
+        .raw = @ptrCast(&dummy),
+        .info = .{ .backend = .cuda, .has_unified_memory = false, .max_buffer_bytes = 24 * gib },
+        .env = try qs.config.snapshot(),
+        .facts = facts,
+    };
+    var ctx = try qs.Context.initFromDeviceAndStream(alloc, dev, .{ .vt = &vt, .raw = @ptrCast(&dummy) });
+    defer ctx.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const hdr =
+        \\{"w":{"dtype":"U8","shape":[8],"data_offsets":[0,8]}}
+    ;
+    const pay = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const st_bytes = try buildSafetensors(alloc, hdr, &pay);
+    defer alloc.free(st_bytes);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "disc.safetensors", .data = st_bytes });
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/disc.safetensors", .{&tmp.sub_path});
+    defer alloc.free(path);
+
+    // 1. SafetensorsFile.open charges host_mapped_reserved ONLY (0 VRAM reserved).
+    var sf = try qs.SafetensorsFile.open(alloc, &ctx, path);
+    var sf_closed = false;
+    defer if (!sf_closed) sf.deinit();
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
+    try std.testing.expectEqual(@as(u64, PG), facts.ledger.hostMappedReservedBytes());
+
+    // 2. KvPool.init charges VRAM reserved ONLY (host_mapped_reserved unchanged).
+    //    4 pages * 16 slots * 2 heads * 8 dim * 2 B = 2048 B per K/V buffer (4096 B actual).
+    var kv = try qs.ext.KvPool.init(alloc, dev, .{
+        .num_layers = 1,
+        .num_pages = 4,
+        .page_size = 16,
+        .num_kv_heads = 2,
+        .head_dim = 8,
+        .dtype = .bfloat16,
+    });
+    var kv_closed = false;
+    defer if (!kv_closed) kv.deinit();
+    try std.testing.expectEqual(@as(u64, 4096), facts.ledger.reservedBytes());
+    try std.testing.expectEqual(@as(u64, PG), facts.ledger.hostMappedReservedBytes());
+
+    // 3. Buffer wire on residencyAdd == null is a 0-charge no-op.
+    var b = try ctx.allocBuffer(PG);
+    defer b.deinit();
+    try std.testing.expect(!b.tryMakeResident());
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredBytes());
+    const ev = b.evict();
+    try std.testing.expect(!ev.was_wired);
+    try std.testing.expect(ev.safe_to_purge);
+
+    kv.deinit();
+    kv_closed = true;
+    sf.deinit();
+    sf_closed = true;
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.hostMappedReservedBytes());
+}
+
+test "#1121 P1 (M06/G2): Buffer.evict EvictResult, ResidencyPolicy.never, and ResidencyState.denied_tracked" {
+    const alloc = std.testing.allocator;
+    const PG: usize = 16384;
+
+    var spy: WeightsCloseSpy = .{};
+    defer spy.deinit(alloc);
+    WeightsCloseSpy.g_spy = &spy;
+    defer WeightsCloseSpy.g_spy = null;
+
+    var prof = try makeUnifiedProfile(alloc, PG, 64 * 1024 * 1024, 64 * 1024 * 1024, 64 * 1024 * 1024);
+    defer prof.deinit(alloc);
+    const facts = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(facts);
+
+    var vt = hal.stubVTable(.metal);
+    vt.deviceRelease = WeightsCloseSpy.noopRel;
+    vt.streamRelease = WeightsCloseSpy.noopRel;
+    vt.bufferAlloc = WeightsCloseSpy.bufAlloc;
+    vt.bufferRelease = WeightsCloseSpy.bufRelease;
+    vt.residencyAdd = WeightsCloseSpy.resAdd;
+    vt.residencyRemove = WeightsCloseSpy.resRem;
+    vt.residencyCommit = WeightsCloseSpy.resCommit;
+    const dev: qs.Device = .{
+        .vt = &vt,
+        .raw = @ptrCast(&spy),
+        .info = .{ .backend = .metal, .has_unified_memory = true, .max_buffer_bytes = 64 * 1024 * 1024 },
+        .env = try qs.config.snapshot(),
+        .facts = facts,
+    };
+    var ctx = try qs.Context.initFromDeviceAndStream(alloc, dev, .{ .vt = &vt, .raw = @ptrCast(&spy) });
+    defer ctx.deinit();
+
+    // 1. Unwired buffer -> was_wired=false, safe_to_purge=true.
+    var b1 = try ctx.allocBuffer(PG);
+    defer b1.deinit();
+    try std.testing.expectEqual(qs.EvictResult{ .was_wired = false, .safe_to_purge = true }, b1.evict());
+
+    // 2. Wired buffer while owner open -> was_wired=true, safe_to_purge=true; idempotent second call -> was_wired=false.
+    try std.testing.expect(b1.tryMakeResident());
+    try std.testing.expectEqual(qs.ResidencyState.wired, b1.hold.?.residency_slot.state.load(.acquire));
+    try std.testing.expectEqual(qs.EvictResult{ .was_wired = true, .safe_to_purge = true }, b1.evict());
+    try std.testing.expectEqual(qs.ResidencyState.unwired, b1.hold.?.residency_slot.state.load(.acquire));
+    try std.testing.expectEqual(qs.EvictResult{ .was_wired = false, .safe_to_purge = true }, b1.evict());
+
+    // 3. syncWiredToLedger LIFO unwire transitions .wired -> .denied_tracked, and grow transitions back -> .wired.
+    try std.testing.expect(b1.tryMakeResident());
+    _ = try facts.ledger.setWiredLimit(0);
+    ctx.holdContext().syncWiredToLedger();
+    try std.testing.expectEqual(qs.ResidencyState.denied_tracked, b1.hold.?.residency_slot.state.load(.acquire));
+    try std.testing.expect(!b1.isResident());
+    _ = try facts.ledger.setWiredLimit(64 * 1024 * 1024);
+    ctx.holdContext().syncWiredToLedger();
+    try std.testing.expectEqual(qs.ResidencyState.wired, b1.hold.?.residency_slot.state.load(.acquire));
+    try std.testing.expect(b1.isResident());
+
+    // 4. ResidencyPolicy.never on allocCovered refuses wiring unconditionally.
+    var lease = try facts.ledger.lease(PG, .device);
+    defer lease.release();
+    var cov = try qs.Buffer.allocCovered(dev, PG, &lease);
+    defer cov.deinit();
+    try std.testing.expectEqual(qs.ResidencyPolicy.never, cov.hold.?.policy);
+    try std.testing.expect(!cov.tryMakeResident());
+    try std.testing.expectEqual(@as(u64, PG), facts.ledger.wiredBytes()); // only b1
+
+    // 5. Wired buffer evicted AFTER closeOwner() -> was_wired=true, safe_to_purge=false (compat evictResidency == false).
+    var ctx2 = try qs.Context.initFromDeviceAndStream(alloc, dev, .{ .vt = &vt, .raw = @ptrCast(&spy) });
+    defer ctx2.deinit();
+    var b2 = try ctx2.allocBuffer(PG);
+    defer b2.deinit();
+    try std.testing.expect(b2.tryMakeResident());
+    ctx2.holdContext().closeOwner();
+    try std.testing.expectEqual(qs.EvictResult{ .was_wired = true, .safe_to_purge = false }, b2.evict());
 }
