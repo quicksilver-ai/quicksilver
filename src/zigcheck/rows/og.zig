@@ -94,11 +94,16 @@ pub const rows = [_]Row{
                 "Storage",
                 "ArrayBox",
                 "GraphResources",
+                "NativeGraph",
+                "NativeDirectSession",
+                "ActiveSession",
                 "GpuHold",
                 "MappedBacking",
             },
             .names = &.{
                 .{ .exact = "Runtime" },
+                .{ .exact = "ActiveStream" },
+                .{ .exact = "g_rt_owner" },
             },
         } },
     },
@@ -257,6 +262,9 @@ test "OG-1..OG-4 enforce owner gate, residency ownership, commit path, and Hold 
             \\const GraphResources = struct {
             \\    rt: *Runtime,
             \\};
+            \\const NativeGraph = struct { rt_id: u64 = 0 };
+            \\const NativeDirectSession = struct { rt_id: u64 = 0 };
+            \\const ActiveSession = struct { owner_rt_id: u64 = 0 };
             \\
         ;
         const ok_buf =
@@ -279,6 +287,9 @@ test "OG-1..OG-4 enforce owner gate, residency ownership, commit path, and Hold 
             \\const Storage = union(enum) { empty: void };
             \\const ArrayBox = struct { x: u32 };
             \\const GraphResourcesRenamed = struct { rt: *Runtime };
+            \\const NativeGraph = struct { rt_id: u64 = 0 };
+            \\const NativeDirectSession = struct { rt_id: u64 = 0 };
+            \\const ActiveSession = struct { owner_rt_id: u64 = 0 };
             \\
         ;
         const ok_buf =
@@ -460,6 +471,9 @@ test "OG-2b MappedBacking: bans completion-thread Runtime refs (#1121)" {
             \\const Storage = union(enum) { empty: void };
             \\const ArrayBox = struct { x: u32 };
             \\const GraphResources = struct { x: u32 };
+            \\const NativeGraph = struct { rt_id: u64 = 0 };
+            \\const NativeDirectSession = struct { rt_id: u64 = 0 };
+            \\const ActiveSession = struct { owner_rt_id: u64 = 0 };
             \\
         ;
         const bad_buf =
@@ -473,5 +487,37 @@ test "OG-2b MappedBacking: bans completion-thread Runtime refs (#1121)" {
         try zc.rules.checkBytes(a, "src/buffer.zig", bad_buf, &test_rows, NO_ALLOW, &st, &rep);
         try st.finalize(a, &test_rows, NO_ALLOW, &rep);
         try expectSingleFinding(&rep, "OG-2b", 3, 44, "MappedBacking.release");
+    }
+
+    // 5. OG-2b tightened (#777 D5): forbids Runtime/ActiveStream/g_rt_owner in NativeGraph,
+    //    NativeDirectSession, ActiveSession, and ArrayBox.
+    {
+        const test_rows = [_]zc.Row{og2b_row};
+        var st = try zc.rules.RunState.init(a, &test_rows, NO_ALLOW);
+        defer st.deinit(a);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        const bad_mlx =
+            \\const Storage = union(enum) { empty: void };
+            \\const ArrayBox = struct { fn f() void { _ = g_rt_owner; } };
+            \\const GraphResources = struct { x: u32 };
+            \\const NativeGraph = struct { rt: ?*Runtime = null };
+            \\const NativeDirectSession = struct { s: ?*ActiveStream = null };
+            \\const ActiveSession = struct { s: ?*ActiveStream = null };
+            \\
+        ;
+        const ok_buf =
+            \\const GpuHold = struct { x: u32 };
+            \\const MappedBacking = struct { x: u32 };
+            \\
+        ;
+        try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", bad_mlx, &test_rows, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "src/buffer.zig", ok_buf, &test_rows, NO_ALLOW, &st, &rep);
+        try st.finalize(a, &test_rows, NO_ALLOW, &rep);
+        try std.testing.expectEqual(@as(usize, 4), rep.findings.items.len);
+        try std.testing.expectEqualStrings("OG-2b", rep.findings.items[0].row_id);
+        try std.testing.expectEqualStrings("OG-2b", rep.findings.items[1].row_id);
+        try std.testing.expectEqualStrings("OG-2b", rep.findings.items[2].row_id);
+        try std.testing.expectEqualStrings("OG-2b", rep.findings.items[3].row_id);
     }
 }
