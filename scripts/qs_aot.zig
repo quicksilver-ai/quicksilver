@@ -321,8 +321,8 @@ fn runProcess(
 fn parseMode(s: []const u8) !metal_units.MathMode {
     if (std.mem.eql(u8, s, "fast")) return .fast;
     if (std.mem.eql(u8, s, "precise")) return .precise;
-    if (std.mem.eql(u8, s, "relaxed")) return .relaxed;
     if (std.mem.eql(u8, s, "mlx_safe")) return .mlx_safe;
+    std.debug.print("[qs-aot] ERROR: unknown mode '{s}' (expected fast|precise|mlx_safe)\n", .{s});
     return error.InvalidMathMode;
 }
 
@@ -1436,11 +1436,12 @@ fn runProbeMode(
         metal32_needs_min_os = true;
     }
 
-    // Probe 2: math mode flag (-fmetal-math-mode=safe -> -fmath-mode=safe -> -fno-fast-math)
+    // Probe 2: math mode + fp32-functions flags from `math_mode.zig` (-fmetal-math-mode=safe -fmetal-math-fp32-functions=precise -> -fmath-mode=safe -> -fno-fast-math)
+    const prec_opts = metal_units.compileOptions(.precise, .metal3_2);
     const m32_fmetal: []const []const u8 = if (metal32_needs_min_os)
-        &.{ m32_std, m32_min_os, "-O2", "-fmetal-math-mode=safe" }
+        &.{ m32_std, m32_min_os, "-O2", prec_opts.metal_math_mode_flag, prec_opts.metal_fp32_functions_flag }
     else
-        &.{ m32_std, "-O2", "-fmetal-math-mode=safe" };
+        &.{ m32_std, "-O2", prec_opts.metal_math_mode_flag, prec_opts.metal_fp32_functions_flag };
     const r_fmetal = try runClassifiedProbe(
         gpa,
         io,
@@ -1683,16 +1684,27 @@ fn compileOneJob(ctx: *WorkerCtx, idx: usize) void {
         },
     }
     argv.append(ctx.allocator, "-O2") catch return;
-    if (ctx.probe.math_flag_kind == .legacy_fast_math and job.mode == .relaxed) {
-        job.err_msg = "failed to compile relaxed math mode under legacy -fno-fast-math fallback (refusing mislabelled entry)";
-        return;
+    switch (ctx.probe.math_flag_kind) {
+        .fmetal_math_mode => {
+            argv.append(ctx.allocator, opts.metal_math_mode_flag) catch return;
+            argv.append(ctx.allocator, opts.metal_fp32_functions_flag) catch return;
+        },
+        .fmath_mode, .legacy_fast_math => {
+            if (job.mode == .precise or job.mode == .mlx_safe) {
+                job.err_msg = std.fmt.allocPrint(
+                    ctx.allocator,
+                    "refusing mislabelled entry for '{s}' mode '{s}': legacy math flag kind '{s}' cannot express '{s}'",
+                    .{ job.name, job.mode.name(), @tagName(ctx.probe.math_flag_kind), opts.metal_fp32_functions_flag },
+                ) catch "oom";
+                return;
+            }
+            const legacy_flag = if (ctx.probe.math_flag_kind == .fmath_mode)
+                opts.legacy_math_mode_flag
+            else
+                opts.fallback_fast_math_flag;
+            argv.append(ctx.allocator, legacy_flag) catch return;
+        },
     }
-    const math_flag = switch (ctx.probe.math_flag_kind) {
-        .fmetal_math_mode => opts.metal_math_mode_flag,
-        .fmath_mode => opts.legacy_math_mode_flag,
-        .legacy_fast_math => opts.fallback_fast_math_flag,
-    };
-    argv.append(ctx.allocator, math_flag) catch return;
     argv.appendSlice(ctx.allocator, opts.macros) catch return;
     argv.appendSlice(ctx.allocator, &.{ "-c", src_path, "-o", air_path }) catch return;
 

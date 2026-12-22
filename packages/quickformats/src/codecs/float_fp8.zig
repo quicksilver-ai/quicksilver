@@ -6,9 +6,18 @@ const safetensors_meta = @import("../containers/safetensors_meta.zig");
 const manifest = @import("../containers/manifest.zig");
 const common = @import("common.zig");
 
+pub const f32ToF16Bits = common.f32ToF16Bits;
+pub const bitsToF16 = common.bitsToF16;
 pub const f32ToBf16 = common.f32ToBf16;
 pub const bf16ToF32 = common.bf16ToF32;
 
+pub const FP32_LAYOUT: common.CodecLayout = .{
+    .group_size = 1,
+    .scale_dtype = .none,
+    .zero_point = .none,
+    .transform = .none,
+    .is_dense_float = true,
+};
 pub const FP16_LAYOUT: common.CodecLayout = .{
     .group_size = 1,
     .scale_dtype = .none,

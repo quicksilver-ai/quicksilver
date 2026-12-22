@@ -1128,15 +1128,15 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
     try std.testing.expectEqual(@as(?contract.MathMode, null), contract.groupMathMode(.smoke));
     try std.testing.expectEqual(@as(?contract.MathMode, .mlx_safe), contract.groupMathMode(.qwen4));
     try std.testing.expectEqual(@as(?contract.MathMode, null), contract.groupMathMode(.nax_bf16));
-    try std.testing.expectEqual(@as(?contract.MathMode, null), contract.groupMathMode(.nax_int8));
+    try std.testing.expectEqual(@as(?contract.MathMode, .mlx_safe), contract.groupMathMode(.nax_int8));
 
     // Global MathOrder default unchanged (D5/MM-2 owns any global fast_lossless flip).
     try std.testing.expectEqual(contract.MathMode.fast, contract.pipelineMathMode(.fast_lossless, .smoke));
     try std.testing.expectEqual(contract.MathMode.precise, contract.pipelineMathMode(.mlx, .smoke));
     try std.testing.expectEqual(contract.MathMode.fast, contract.pipelineMathMode(.fast_lossless, .nax_bf16));
     try std.testing.expectEqual(contract.MathMode.precise, contract.pipelineMathMode(.mlx, .nax_bf16));
-    try std.testing.expectEqual(contract.MathMode.fast, contract.pipelineMathMode(.fast_lossless, .nax_int8));
-    try std.testing.expectEqual(contract.MathMode.precise, contract.pipelineMathMode(.mlx, .nax_int8));
+    try std.testing.expectEqual(contract.MathMode.mlx_safe, contract.pipelineMathMode(.fast_lossless, .nax_int8));
+    try std.testing.expectEqual(contract.MathMode.mlx_safe, contract.pipelineMathMode(.mlx, .nax_int8));
     try std.testing.expectEqual(contract.MathMode.mlx_safe, contract.pipelineMathMode(.fast_lossless, .qwen4));
     try std.testing.expectEqual(contract.MathMode.mlx_safe, contract.pipelineMathMode(.mlx, .qwen4));
 

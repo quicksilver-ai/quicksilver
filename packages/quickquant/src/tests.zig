@@ -558,6 +558,297 @@ test "quickquant.converter (#370): validateConvertOptions refuses --plan for .gg
     try qq.converter.validateConvertOptions("out.safetensors", null);
 }
 
+test "quickquant.converter (#1149): GGUF --format fp16 uses IEEE f32->f16 and keeps non-2D source dtype" {
+    const a = std.testing.allocator;
+    const pos_qnan: f32 = @bitCast(@as(u32, 0x7FC0_0000));
+    const neg_zero: f32 = @bitCast(@as(u32, 0x8000_0000));
+    const f16_min_sub: f32 = std.math.ldexp(@as(f32, 1.0), -24);
+    const f16_min_norm: f32 = std.math.ldexp(@as(f32, 1.0), -14);
+    const specials = [_]f32{
+        pos_qnan,
+        std.math.inf(f32),
+        -std.math.inf(f32),
+        1.0e5,
+        -1.0e5,
+        65504.0,
+        -65504.0,
+        65520.0,
+        65519.0,
+        neg_zero,
+        0.0,
+        f16_min_sub,
+        -f16_min_sub,
+        f16_min_norm,
+        1.5,
+        -3.25,
+    };
+    const bf16_2d = [_]u16{
+        qq.formats.f32ToBf16(pos_qnan),
+        qq.formats.f32ToBf16(std.math.inf(f32)),
+        qq.formats.f32ToBf16(-std.math.inf(f32)),
+        qq.formats.f32ToBf16(1.0e5),
+        qq.formats.f32ToBf16(-1.0e5),
+        qq.formats.f32ToBf16(neg_zero),
+        qq.formats.f32ToBf16(1.0),
+        qq.formats.f32ToBf16(-2.5),
+    };
+    const norm_1d = [_]f32{ 1.0, 1.0e5, std.math.inf(f32), neg_zero };
+    const bias_1d = [_]u16{ qq.formats.f32ToBf16(0.5), qq.formats.f32ToBf16(-0.25), qq.formats.f32ToBf16(1.0e5), 0x8000 };
+
+    var sw = qq.SafetensorsWriter.init(a);
+    defer sw.deinit();
+    try sw.addTensor("w.f32", "F32", &.{ 1, specials.len }, std.mem.sliceAsBytes(&specials));
+    try sw.addTensor("w.bf16", "BF16", &.{ 1, bf16_2d.len }, std.mem.sliceAsBytes(&bf16_2d));
+    try sw.addTensor("norm.f32", "F32", &.{norm_1d.len}, std.mem.sliceAsBytes(&norm_1d));
+    try sw.addTensor("bias.bf16", "BF16", &.{bias_1d.len}, std.mem.sliceAsBytes(&bias_1d));
+
+    const st_bytes = try sw.toBytes(a);
+    defer a.free(st_bytes);
+    const page = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), st_bytes.len);
+    defer a.free(page);
+    @memcpy(page, st_bytes);
+    var sf = try qs.SafetensorsFile.parseBuffer(a, page, false);
+    defer sf.deinit();
+
+    const gguf_res = try qq.converter.convertSafetensorsToGgufBytes(a, &sf, .fp16, "in.safetensors");
+    defer a.free(gguf_res.bytes);
+    try std.testing.expectEqual(@as(usize, 2), gguf_res.report.tensors_converted);
+    try std.testing.expectEqual(@as(usize, 2), gguf_res.report.tensors_copied);
+
+    var gf = try qq.GgufFile.parseBuffer(a, gguf_res.bytes);
+    defer gf.deinit();
+
+    // llama.cpp-readable header types: 2D -> GGML_TYPE_F16 (1); non-2D keep source dtype (F32=0, BF16=30).
+    try std.testing.expectEqual(@as(u32, 1), @intFromEnum(gf.getTensor("w.f32").?.ggml_type));
+    try std.testing.expectEqual(@as(u32, 1), @intFromEnum(gf.getTensor("w.bf16").?.ggml_type));
+    try std.testing.expectEqual(@as(u32, 0), @intFromEnum(gf.getTensor("norm.f32").?.ggml_type));
+    try std.testing.expectEqual(@as(u32, 30), @intFromEnum(gf.getTensor("bias.bf16").?.ggml_type));
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&norm_1d), gf.tensorBytes("norm.f32").?);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&bias_1d), gf.tensorBytes("bias.bf16").?);
+
+    // Every 2D element matches plain IEEE f32->f16 bits AND matches Safetensors --format fp16 bit-for-bit.
+    const st_res = try qq.converter.convertSafetensorsBytes(a, &sf, null, .fp16);
+    defer a.free(st_res.bytes);
+    const st_out_page = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), st_res.bytes.len);
+    defer a.free(st_out_page);
+    @memcpy(st_out_page, st_res.bytes);
+    var st_out = try qs.SafetensorsFile.parseBuffer(a, st_out_page, false);
+    defer st_out.deinit();
+
+    const got_f32 = gf.tensorBytes("w.f32").?;
+    try std.testing.expectEqualSlices(u8, st_out.getBytes("w.f32").?, got_f32);
+    const expected_bits = [_]u16{
+        0x7e00, // +qNaN
+        0x7c00, // +inf
+        0xfc00, // -inf
+        0x7c00, // 1e5 overflow -> +inf
+        0xfc00, // -1e5 overflow -> -inf
+        0x7bff, // 65504 max normal
+        0xfbff, // -65504
+        0x7c00, // 65520 overflow threshold -> +inf
+        0x7bff, // 65519 rounds to 65504
+        0x8000, // -0.0
+        0x0000, // +0.0
+        0x0001, // 2^-24 smallest f16 subnormal
+        0x8001, // -2^-24
+        0x0400, // 2^-14 smallest f16 normal
+        0x3e00, // 1.5
+        0xc280, // -3.25
+    };
+    for (expected_bits, 0..) |want, i| {
+        const got = std.mem.readInt(u16, got_f32[i * 2 ..][0..2], .little);
+        if (i == 0) {
+            try std.testing.expect((got & 0x7fff) > 0x7c00);
+        } else {
+            try std.testing.expectEqual(want, got);
+        }
+    }
+    try std.testing.expectEqualSlices(u8, st_out.getBytes("w.bf16").?, gf.tensorBytes("w.bf16").?);
+
+    // Round-trip through GGUF WeightPlan + dequantizeRow.
+    var deq: [specials.len]f32 = undefined;
+    try qq.dequantizeRow(.fp16, got_f32, &deq);
+    try std.testing.expect(std.math.isNan(deq[0]));
+    try std.testing.expect(std.math.isPositiveInf(deq[1]));
+    try std.testing.expect(std.math.isNegativeInf(deq[2]));
+    try std.testing.expect(std.math.isPositiveInf(deq[3]));
+    try std.testing.expect(std.math.isNegativeInf(deq[4]));
+    try std.testing.expectEqual(@as(f32, 65504.0), deq[5]);
+    try std.testing.expectEqual(@as(u32, 0x8000_0000), @as(u32, @bitCast(deq[9])));
+    try std.testing.expectEqual(f16_min_sub, deq[11]);
+    try std.testing.expectEqual(f16_min_norm, deq[13]);
+    try std.testing.expectEqual(@as(f32, 1.5), deq[14]);
+}
+
+test "quickquant.converter (#1149): GGUF --format fp32 full-precision recipe, round-trip, and non-2D source preservation" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqual(qq.QuantFormat.fp32, qq.QuantFormat.fromString("fp32").?);
+    try std.testing.expectEqual(qq.QuantFormat.fp32, qq.QuantFormat.fromString("f32").?);
+
+    const pos_qnan: f32 = @bitCast(@as(u32, 0x7FC0_0000));
+    const payload_nan: f32 = @bitCast(@as(u32, 0x7FC0_1234));
+    const neg_zero: f32 = @bitCast(@as(u32, 0x8000_0000));
+    const f32_sub: f32 = @bitCast(@as(u32, 0x0000_0001));
+    const f16_min_sub: f32 = std.math.ldexp(@as(f32, 1.0), -24);
+    const bf16_min_sub: u16 = 0x0001;
+
+    const w_f32 = [_]f32{
+        pos_qnan,
+        payload_nan,
+        std.math.inf(f32),
+        -std.math.inf(f32),
+        1.0e30,
+        -1.0e30,
+        f32_sub,
+        neg_zero,
+        0.0,
+        3.1415927,
+        65520.0,
+        -1.0e5,
+    };
+    const w_bf16 = [_]u16{
+        qq.formats.f32ToBf16(pos_qnan),
+        qq.formats.f32ToBf16(std.math.inf(f32)),
+        qq.formats.f32ToBf16(-std.math.inf(f32)),
+        qq.formats.f32ToBf16(1.0e5),
+        qq.formats.f32ToBf16(-1.0e5),
+        0x8000, // -0.0
+        bf16_min_sub,
+        qq.formats.f32ToBf16(1.5),
+    };
+    const w_f16 = [_]u16{
+        0x7e00, // +qNaN
+        0x7c00, // +inf
+        0xfc00, // -inf
+        0x7bff, // 65504
+        0x0001, // 2^-24 subnormal
+        0x8000, // -0.0
+        0x3c00, // 1.0
+        0xc000, // -2.0
+    };
+    const norm_1d_f16 = [_]u16{ 0x3c00, 0x4000, 0x7bff, 0x8000 };
+
+    var sw = qq.SafetensorsWriter.init(a);
+    defer sw.deinit();
+    try sw.addTensor("w.f32", "F32", &.{ 1, w_f32.len }, std.mem.sliceAsBytes(&w_f32));
+    try sw.addTensor("w.bf16", "BF16", &.{ 1, w_bf16.len }, std.mem.sliceAsBytes(&w_bf16));
+    try sw.addTensor("w.f16", "F16", &.{ 1, w_f16.len }, std.mem.sliceAsBytes(&w_f16));
+    try sw.addTensor("norm.f16", "F16", &.{norm_1d_f16.len}, std.mem.sliceAsBytes(&norm_1d_f16));
+
+    const st_bytes = try sw.toBytes(a);
+    defer a.free(st_bytes);
+    const page = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), st_bytes.len);
+    defer a.free(page);
+    @memcpy(page, st_bytes);
+    var sf = try qs.SafetensorsFile.parseBuffer(a, page, false);
+    defer sf.deinit();
+
+    const gguf_res = try qq.converter.convertSafetensorsToGgufBytes(a, &sf, .fp32, "in.safetensors");
+    defer a.free(gguf_res.bytes);
+    // w.bf16 and w.f16 converted; w.f32 (same dtype) and norm.f16 (non-2D) copied verbatim.
+    try std.testing.expectEqual(@as(usize, 2), gguf_res.report.tensors_converted);
+    try std.testing.expectEqual(@as(usize, 2), gguf_res.report.tensors_copied);
+
+    var gf = try qq.GgufFile.parseBuffer(a, gguf_res.bytes);
+    defer gf.deinit();
+    try std.testing.expectEqualStrings("fp32", gf.getMetadataString("quickquant.format").?);
+
+    // llama.cpp-readable header types: 2D tensors -> GGML_TYPE_F32 (0); 1D norm keeps GGML_TYPE_F16 (1).
+    try std.testing.expectEqual(@as(u32, 0), @intFromEnum(gf.getTensor("w.f32").?.ggml_type));
+    try std.testing.expectEqual(@as(u32, 0), @intFromEnum(gf.getTensor("w.bf16").?.ggml_type));
+    try std.testing.expectEqual(@as(u32, 0), @intFromEnum(gf.getTensor("w.f16").?.ggml_type));
+    try std.testing.expectEqual(@as(u32, 1), @intFromEnum(gf.getTensor("norm.f16").?.ggml_type));
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&norm_1d_f16), gf.tensorBytes("norm.f16").?);
+
+    // 1. 2D F32 -> GGUF F32 is bitwise-identical (preserves NaN payload, +-inf, +-1e30, f32 subnormal, -0.0).
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&w_f32), gf.tensorBytes("w.f32").?);
+
+    // 2. 2D BF16 -> GGUF F32 matches exact bf16ToF32 widening for every element.
+    const got_bf16 = gf.tensorBytes("w.bf16").?;
+    try std.testing.expectEqual(@as(usize, w_bf16.len * 4), got_bf16.len);
+    for (w_bf16, 0..) |b16, i| {
+        const got_u32 = std.mem.readInt(u32, got_bf16[i * 4 ..][0..4], .little);
+        const want_u32: u32 = @bitCast(qq.formats.bf16ToF32(b16));
+        if (i == 0) {
+            try std.testing.expect(std.math.isNan(@as(f32, @bitCast(got_u32))));
+        } else {
+            try std.testing.expectEqual(want_u32, got_u32);
+        }
+    }
+
+    // 3. 2D F16 -> GGUF F32 matches exact bitsToF16 widening (incl. NaN, +-inf, 65504, 2^-24 subnormal, -0.0).
+    const got_f16 = gf.tensorBytes("w.f16").?;
+    try std.testing.expectEqual(@as(usize, w_f16.len * 4), got_f16.len);
+    var deq_f16: [w_f16.len]f32 = undefined;
+    try qq.dequantizeRow(.fp32, got_f16, &deq_f16);
+    try std.testing.expect(std.math.isNan(deq_f16[0]));
+    try std.testing.expect(std.math.isPositiveInf(deq_f16[1]));
+    try std.testing.expect(std.math.isNegativeInf(deq_f16[2]));
+    try std.testing.expectEqual(@as(f32, 65504.0), deq_f16[3]);
+    try std.testing.expectEqual(f16_min_sub, deq_f16[4]);
+    try std.testing.expectEqual(@as(u32, 0x8000_0000), @as(u32, @bitCast(deq_f16[5])));
+    try std.testing.expectEqual(@as(f32, 1.0), deq_f16[6]);
+    try std.testing.expectEqual(@as(f32, -2.0), deq_f16[7]);
+
+    // 4. Round-trip through WeightPlan.fromGguf + Safetensors --format fp32 parity on 2D tensors.
+    const plan_f32 = try qq.formats.decode_cpu.WeightPlan.fromGguf(&gf, "w.f16");
+    try std.testing.expectEqual(@as(usize, 1), plan_f32.rows);
+    try std.testing.expectEqual(@as(usize, w_f16.len), plan_f32.width);
+    const st_res = try qq.converter.convertSafetensorsBytes(a, &sf, null, .fp32);
+    defer a.free(st_res.bytes);
+    const st_out_page = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), st_res.bytes.len);
+    defer a.free(st_out_page);
+    @memcpy(st_out_page, st_res.bytes);
+    var st_out = try qs.SafetensorsFile.parseBuffer(a, st_out_page, false);
+    defer st_out.deinit();
+    try std.testing.expectEqual(qs.DType.float32, st_out.getMeta("w.f16").?.dtype.?);
+    try std.testing.expectEqualSlices(u8, st_out.getBytes("w.f16").?, got_f16);
+    try std.testing.expectEqualSlices(u8, st_out.getBytes("w.bf16").?, got_bf16);
+}
+
+test "quickquant.awq (#1149): searchAwqScales(.fp16) rejects overflowing scale candidates via IEEE inf" {
+    const a = std.testing.allocator;
+    // 1. Channel 0 weight 65536.0 overflows IEEE f16 at alpha=0 (scale=1.0 -> +inf -> non-finite base_mse),
+    //    whereas alpha > 0 scales channel 0 down into <= 65504 and yields finite best_mse.
+    //    Under old clamped f16ToBits, alpha=0 would silently clamp 65536 -> 65504 with finite base_mse.
+    {
+        const weights = [_]f32{ 65536.0, 1.0, 1.0, 1.0 };
+        const calib_x = [_]f32{
+            1.0, 16.0, 16.0, 16.0,
+            1.0, 16.0, 16.0, 16.0,
+        };
+        const act_mean = [_]f32{ 1.0, 16.0, 16.0, 16.0 };
+
+        var res = try qq.awq.searchAwqScales(a, &weights, 1, 4, &act_mean, &calib_x, 2, .{
+            .format = .fp16,
+            .n_grid = 20,
+        });
+        defer res.deinit(a);
+
+        try std.testing.expect(!std.math.isFinite(res.base_output_mse));
+        try std.testing.expect(std.math.isFinite(res.scaled_output_mse));
+        try std.testing.expect(res.best_alpha > 0.0);
+        try std.testing.expect(weights[0] * res.scales[0] <= 65504.0);
+    }
+
+    // 2. Uniform overflowing row (every candidate overflows IEEE f16) produces non-finite scaled_output_mse
+    //    rather than silently clamping to +-65504.
+    {
+        const weights = [_]f32{ 1.0e5, 1.0e5, 1.0e5, 1.0e5 };
+        const calib_x = [_]f32{ 1.0, 1.0, 1.0, 1.0 };
+        const act_mean = [_]f32{ 1.0, 1.0, 1.0, 1.0 };
+
+        var res = try qq.awq.searchAwqScales(a, &weights, 1, 4, &act_mean, &calib_x, 1, .{
+            .format = .fp16,
+            .n_grid = 4,
+        });
+        defer res.deinit(a);
+
+        try std.testing.expect(!std.math.isFinite(res.base_output_mse));
+        try std.testing.expect(!std.math.isFinite(res.scaled_output_mse));
+    }
+}
+
 test "quickquant (#395): safetensors constants and dtype facts match quickformats single owner" {
     const meta = qq.formats.safetensors_meta;
 

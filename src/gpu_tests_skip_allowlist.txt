@@ -22,26 +22,13 @@ gpu_tests.fusion.test.gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R,
 gpu_tests.attn.test.gpu: quickgroup-attn BF16 dense NAX SDPA f64 parity + 2-pass bit-exact handoff + non-causal kL<qL
 gpu_tests.attn.test.gpu: quickgroup-attn BF16 lane D=256 split-KV strided chain + verify tree + W=16 vs W=1 row invariance
 gpu_tests.attn.test.gpu: quickgroup-attn BF16 QKV packed-page affine 4/8-bit KV f64 parity + planted control
-# #922 red-first codec/activation tests pinning native Apple Silicon bfloat/FTZ/exp bits
-# (paravirtual GPUs without native BF16/NAX diverge on bfloat NaN payload, e8m0=1 FTZ, and exp ULP;
-# Lane B NAX hardware executes all four unconditionally):
-# Remover: #922 PR 1a (FP8 decode unification):
-gpu_tests.codec_edge_red.test.gpu: #922 PR R D02 red-first: mlx_from_fp8(0xFF) diverges from stock MLX 0.33.0 +qNaN
-# Remover: #922 PR 1b (MXFP4 chooseE8M0/FTZ unification):
-gpu_tests.codec_edge_red.test.gpu: #922 PR R P1/D14/D16 red-first: mlx_qqmm MXFP4 e8m0=0,1,2 FTZ and chooseE8M0 round-up
-# Remover: #922 PR 3 (sigmoid/SwiGLU/GeGLU activation unification):
-gpu_tests.codec_edge_red.test.gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU, and GeGLU vs stock MLX 0.33.0
+# #922 red-first NAX execution test (executes nax_int8 MXFP4 kernel; requires Metal 4.0 NAX):
 # Remover: #922 PR 1a (PD5 replaces NAX execution test with non-NAX weight-admission refusal):
 gpu_tests.codec_edge_red.test.gpu: #922 PR R D12 red-first: nax_int8 MXFP4 e8m0=254 yields finite instead of +-inf / admission refusal
 
 # Metal 3 MTLResidencySet tests (unsupported on Apple Paravirtual Apple5 GPU):
 gpu_tests.runtime.test.gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue release and concurrent commits
 gpu_tests.residency.test.gpu: residency rev3.0 T13 (#668): failed NativeGraph.finalizeCapture evicts exec_arena from Metal residency set
-
-# Host-dependent @llvm.fmuladd contraction in JIT-compiled qs_qq_dot on Apple Paravirtual GPUs
-# (owning issue: #667, introduced in #854; removed once the fp32-precise/contraction option-A PR
-# lands and qs_qq_* parity runs against stock MLX 0.33.0 on the same runner, #544):
-gpu_tests.matmul.test.gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + gather 0-ULP
 
 # #1009 Wave 2 KGDAG model ops: every test calls requireNax (NAX=false on the paravirtual runner).
 gpu_tests.fusion_wave2.test.gpu: wave2 family1 elementwise/gating MapCore parity (9 KGDAG graphs, 10 legacy helpers)
