@@ -214,6 +214,7 @@ pub const HsaError = error{
     KernelSymbolNotFound,
     KernelSymbolQueryFailed,
     NonZeroPrivateSegment,
+    KernargSizeMismatch,
     MemoryAllocateFailed,
     AllowAccessFailed,
     InvalidDispatchGeometry,
@@ -545,13 +546,20 @@ pub const HsaSession = struct {
         const gy = std.math.mul(u32, dims.workgroups_y, dims.workgroup_size_y) catch return HsaError.InvalidDispatchGeometry;
         const gz = std.math.mul(u32, dims.workgroups_z, dims.workgroup_size_z) catch return HsaError.InvalidDispatchGeometry;
 
+        if (kernel.kernarg_segment_size > 0 and kernarg_bytes.len > kernel.kernarg_segment_size) {
+            return HsaError.KernargSizeMismatch;
+        }
         const ka_alloc_sz = @max(@max(kernarg_bytes.len, kernel.kernarg_segment_size), 64);
         var ka_opt: ?*anyopaque = null;
         if (self.rt.hsa_memory_allocate(self.kernarg_region, ka_alloc_sz, &ka_opt) != .success or ka_opt == null) {
             return HsaError.MemoryAllocateFailed;
         }
         const ka_ptr = ka_opt.?;
-        defer _ = self.rt.hsa_memory_free(ka_ptr);
+        // On DispatchTimeout the GPU kernel may still be reading kernargs; leak rather than UAF.
+        var timed_out = false;
+        defer if (!timed_out) {
+            _ = self.rt.hsa_memory_free(ka_ptr);
+        };
 
         const ka_dst: [*]u8 = @ptrCast(ka_ptr);
         @memset(ka_dst[0..ka_alloc_sz], 0);
@@ -588,7 +596,10 @@ pub const HsaSession = struct {
         self.rt.hsa_signal_store_screlease(self.queue.doorbell_signal, @intCast(pkt_idx));
 
         const done = self.rt.hsa_signal_wait_scacquire(self.signal, .lt, 1, timeout_ns, .blocked);
-        if (done != 0) return HsaError.DispatchTimeout;
+        if (done != 0) {
+            timed_out = true;
+            return HsaError.DispatchTimeout;
+        }
     }
 };
 
@@ -979,11 +990,20 @@ test "hsa_loader: agent ISA mismatch, missing regions, private_segment, AQL pack
             sess.dispatchSync(k, .{ .workgroups_x = std.math.maxInt(u32), .workgroup_size_x = 2 }, &ka, 1_000),
         );
 
-        // Timeout fails closed.
+        // Oversized kernarg buffer fails closed before allocation/dispatch.
+        const big_ka: [33]u8 = @splat(0);
+        try std.testing.expectError(
+            HsaError.KernargSizeMismatch,
+            sess.dispatchSync(k, .{ .workgroups_x = 1, .workgroup_size_x = 1024 }, &big_ka, 1_000),
+        );
+
+        // Timeout fails closed and leaves kernarg allocated (never frees while GPU may still run).
+        const allocs_before = mock.allocs.items.len;
         mock.simulate_timeout = true;
         try std.testing.expectError(
             HsaError.DispatchTimeout,
             sess.dispatchSync(k, .{ .workgroups_x = 1, .workgroup_size_x = 1024 }, &ka, 1_000),
         );
+        try std.testing.expectEqual(allocs_before + 1, mock.allocs.items.len);
     }
 }

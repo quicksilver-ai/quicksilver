@@ -1235,7 +1235,8 @@ fn createMlxServeTextModule(
         "mlx_serve/src/sdk/util/err_name.zig",
         "// Unused test-only stub for mlx-serve shared.zig.\n",
     );
-    const entry = wf.add("mlx_serve_text.zig",
+    const entry = wf.add(
+        "mlx_serve_text.zig",
         \\pub const tokenizer = @import("mlx_serve/src/sdk/tokenizer/tokenizer.zig");
         \\pub const load = @import("mlx_serve/src/sdk/tokenizer/load.zig");
         \\pub const nfc = @import("mlx_serve/src/sdk/tokenizer/nfc.zig");
@@ -3824,7 +3825,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_ext_hdr_stale_neg.step);
     cabi_audit_step.dependOn(&run_ext_hdr_stale_neg.step);
 
-    const missing_qs_mlx_h = ext_hdr_neg_wf.add("quicksilver_ext_missing.h",
+    const missing_qs_mlx_h = ext_hdr_neg_wf.add(
+        "quicksilver_ext_missing.h",
         \\int qs_ext_init_backend(int backend_kind);
         \\int qs_ext_shutdown(void);
         \\const char* qs_ext_last_error(void);

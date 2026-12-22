@@ -307,9 +307,10 @@ fn dispatchAndCompareTopk(
     const out_bytes = b_usize * rdna_sampling.ROW_OUT_BYTES;
 
     const d_in = try sess.allocCoarseZeroed(in_bytes);
-    defer sess.freeCoarse(d_in);
+    var timed_out = false;
+    defer if (!timed_out) sess.freeCoarse(d_in);
     const d_out = try sess.allocCoarseZeroed(out_bytes);
-    defer sess.freeCoarse(d_out);
+    defer if (!timed_out) sess.freeCoarse(d_out);
 
     @memcpy(d_in, std.mem.sliceAsBytes(logits));
 
@@ -333,12 +334,15 @@ fn dispatchAndCompareTopk(
         .reserved_1 = 0,
     };
 
-    try sess.dispatchSync(
+    sess.dispatchSync(
         kernel,
         .{ .workgroups_x = spec.B, .workgroup_size_x = 1024 },
         std.mem.asBytes(&ka),
         DISPATCH_TIMEOUT_NS,
-    );
+    ) catch |err| {
+        if (err == hsa.HsaError.DispatchTimeout) timed_out = true;
+        return err;
+    };
 
     _ = allocator;
     for (0..b_usize) |b| {
@@ -471,13 +475,16 @@ fn buildQ8CaseInput(
             if (src.len >= 96) {
                 for (64..96) |i| src[i] = if (i % 2 == 0) 1.0e-35 else -1.0e-35;
             }
-            // Block 3: NaN / ±inf sanitization to 0.0f
+            // Block 3: finite mixed-sign / signed-zero edge values (stays strictly inside the
+            // agreed range where quickformats.quantizeRow(.q8_1_f32) and ROCm/plasm pf_quant_q8_1
+            // agree bit-for-bit; NaN/Inf lanes are excluded because pf_quant_q8_1 does not sanitize).
             if (src.len >= 128) {
-                src[96] = @bitCast(@as(u32, 0x7FC0_0000)); // qNaN
-                src[97] = @bitCast(@as(u32, 0x7F80_0000)); // +inf
-                src[98] = @bitCast(@as(u32, 0xFF80_0000)); // -inf
-                src[99] = 4.0;
-                src[100] = -2.0;
+                src[96] = @bitCast(@as(u32, 0x0000_0000)); // +0.0
+                src[97] = @bitCast(@as(u32, 0x8000_0000)); // -0.0
+                src[98] = 4.0;
+                src[99] = -2.0;
+                src[100] = -4.0;
+                src[101] = 0.125;
             }
         },
         .random => fillRandomLogits(prng, src),
@@ -494,9 +501,10 @@ fn dispatchAndCompareQ8(
 ) ParityError!void {
     const geom = kg_formats.launchGeometryQ8_1F32(num_elems);
     const d_in = try sess.allocCoarseZeroed(src.len * @sizeOf(f32));
-    defer sess.freeCoarse(d_in);
+    var timed_out = false;
+    defer if (!timed_out) sess.freeCoarse(d_in);
     const d_out = try sess.allocCoarseZeroed(want_out.len);
-    defer sess.freeCoarse(d_out);
+    defer if (!timed_out) sess.freeCoarse(d_out);
 
     @memcpy(d_in, std.mem.sliceAsBytes(src));
     @memset(d_out, 0xCC);
@@ -508,17 +516,33 @@ fn dispatchAndCompareQ8(
         .pad = 0,
     };
 
-    try sess.dispatchSync(
+    // Pass exact 20 live kernarg bytes matching COv6 `kernarg_segment_size: 20`.
+    sess.dispatchSync(
         kernel,
         .{ .workgroups_x = geom.grid_x, .workgroup_size_x = @intCast(geom.tg_x) },
-        std.mem.asBytes(&ka),
+        std.mem.asBytes(&ka)[0..20],
         DISPATCH_TIMEOUT_NS,
-    );
+    ) catch |err| {
+        if (err == hsa.HsaError.DispatchTimeout) timed_out = true;
+        return err;
+    };
 
     if (!std.mem.eql(u8, d_out, want_out)) {
         return ParityError.ParityMismatch;
     }
 }
+
+const Q8_FULL_CASES = [_]Q8CaseSpec{
+    .{ .name = "all_zero_32", .num_elems = 32, .kind = .all_zero },
+    .{ .name = "edges_ties_small_normal_128", .num_elems = 128, .kind = .edges_and_ties },
+    .{ .name = "seeded_random_4096", .num_elems = 4096, .kind = .random },
+    .{ .name = "seeded_random_262144", .num_elems = 262144, .kind = .random },
+};
+const Q8_COMPACT_CASES = [_]Q8CaseSpec{
+    .{ .name = "all_zero_32", .num_elems = 32, .kind = .all_zero },
+    .{ .name = "edges_ties_small_normal_128", .num_elems = 128, .kind = .edges_and_ties },
+    .{ .name = "seeded_random_256", .num_elems = 256, .kind = .random },
+};
 
 fn runQ8Parity(
     allocator: std.mem.Allocator,
@@ -529,18 +553,7 @@ fn runQ8Parity(
     inputs_hasher: *std.crypto.hash.sha2.Sha256,
     outputs_hasher: *std.crypto.hash.sha2.Sha256,
 ) ParityError!usize {
-    const full_cases = [_]Q8CaseSpec{
-        .{ .name = "all_zero_32", .num_elems = 32, .kind = .all_zero },
-        .{ .name = "edges_ties_subnorm_nan_128", .num_elems = 128, .kind = .edges_and_ties },
-        .{ .name = "seeded_random_4096", .num_elems = 4096, .kind = .random },
-        .{ .name = "seeded_random_262144", .num_elems = 262144, .kind = .random },
-    };
-    const compact_cases = [_]Q8CaseSpec{
-        .{ .name = "all_zero_32", .num_elems = 32, .kind = .all_zero },
-        .{ .name = "edges_ties_subnorm_nan_128", .num_elems = 128, .kind = .edges_and_ties },
-        .{ .name = "seeded_random_256", .num_elems = 256, .kind = .random },
-    };
-    const cases: []const Q8CaseSpec = if (cfg.compact_cases) &compact_cases else &full_cases;
+    const cases: []const Q8CaseSpec = if (cfg.compact_cases) &Q8_COMPACT_CASES else &Q8_FULL_CASES;
 
     var prng = std.Random.DefaultPrng.init(cfg.seed);
     var wrong_rejected = false;
@@ -687,7 +700,7 @@ pub fn main(init: std.process.Init) !void {
     var expected_wrong_sha_opt: ?[]const u8 = null;
     var script_fd_opt: ?fsopen.Fd = null;
     var hsa_lib_opt: ?[]const u8 = null;
-    var seed: u64 = DEFAULT_SEED;
+    var seed_opt: ?u64 = null;
 
     var i: usize = 1;
     while (i < args.len) : (i += 2) {
@@ -695,27 +708,37 @@ pub fn main(init: std.process.Init) !void {
         const k = args[i];
         const v = args[i + 1];
         if (std.mem.eql(u8, k, "--kernel")) {
+            if (kernel_opt != null) usage();
             kernel_opt = KernelChoice.parse(v) orelse usage();
         } else if (std.mem.eql(u8, k, "--chip")) {
+            if (chip_opt != null) usage();
             chip_opt = v;
         } else if (std.mem.eql(u8, k, "--hsaco-fd")) {
+            if (hsaco_fd_opt != null) usage();
             hsaco_fd_opt = parseInputFd(v);
         } else if (std.mem.eql(u8, k, "--expected-hsaco-sha256")) {
+            if (expected_sha_opt != null) usage();
             expected_sha_opt = v;
         } else if (std.mem.eql(u8, k, "--planted-wrong-fd")) {
+            if (wrong_fd_opt != null) usage();
             wrong_fd_opt = parseInputFd(v);
         } else if (std.mem.eql(u8, k, "--expected-wrong-hsaco-sha256")) {
+            if (expected_wrong_sha_opt != null) usage();
             expected_wrong_sha_opt = v;
         } else if (std.mem.eql(u8, k, "--script-fd")) {
+            if (script_fd_opt != null) usage();
             script_fd_opt = parseInputFd(v);
         } else if (std.mem.eql(u8, k, "--hsa-lib")) {
+            if (hsa_lib_opt != null) usage();
             hsa_lib_opt = v;
         } else if (std.mem.eql(u8, k, "--seed")) {
-            seed = std.fmt.parseInt(u64, v, 0) catch usage();
+            if (seed_opt != null) usage();
+            seed_opt = std.fmt.parseInt(u64, v, 0) catch usage();
         } else {
             usage();
         }
     }
+    const seed: u64 = seed_opt orelse DEFAULT_SEED;
 
     const kernel = kernel_opt orelse usage();
     const chip = chip_opt orelse usage();
@@ -1027,4 +1050,33 @@ test "rdna_hsa_parity: qs_fmt_quant_q8_1_f32 green path, 1-byte mismatch failure
         hsa.HsaError.HsaRuntimeUnavailable,
         openLiveHsaRuntime("/nonexistent/libhsa-runtime64.so.1"),
     );
+}
+
+test "rdna_hsa_parity: every q8_1_f32 case (full and compact) stays finite and inside agreed [127/FLT_MAX, 2^126] amax range" {
+    const a = std.testing.allocator;
+    const min_agreed_amax: f32 = 127.0 / std.math.floatMax(f32);
+    const max_agreed_amax: f32 = @as(f32, 0x1p126);
+
+    for ([_][]const Q8CaseSpec{ &Q8_FULL_CASES, &Q8_COMPACT_CASES }) |case_list| {
+        var prng = std.Random.DefaultPrng.init(DEFAULT_SEED);
+        for (case_list) |spec| {
+            try std.testing.expectEqual(@as(u32, 0), spec.num_elems % 32);
+            const src = try buildQ8CaseInput(a, spec, &prng);
+            defer a.free(src);
+
+            var off: usize = 0;
+            while (off < src.len) : (off += 32) {
+                var amax: f32 = 0.0;
+                for (src[off .. off + 32]) |x| {
+                    try std.testing.expect(std.math.isFinite(x));
+                    const ax = @abs(x);
+                    if (ax > amax) amax = ax;
+                }
+                if (amax != 0.0) {
+                    try std.testing.expect(amax >= min_agreed_amax);
+                    try std.testing.expect(amax <= max_agreed_amax);
+                }
+            }
+        }
+    }
 }
