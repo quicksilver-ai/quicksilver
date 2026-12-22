@@ -1,4 +1,4 @@
-"""Generate the Metal API scope inventory from a plugin tree and a TurboNAX Git clone."""
+"""Print an on-demand Metal API scope TSV from external plugin and TurboNAX checkouts."""
 import argparse
 from collections import Counter, defaultdict
 from datetime import date
@@ -75,8 +75,8 @@ def action(name):
 if len(headers) != 676 or not native <= headers or not qwen or not turbo:
     raise SystemExit('Unexpected inventory inputs')
 plugin_rev = subprocess.check_output(['git', '-C', str(plugin), 'describe', '--always', '--dirty'], text=True).strip()
-print(f'Dated planning output ({date.today()}, plugin {plugin_rev}, TurboNAX {pin}); record these in '
-      'docs/METAL-API.md. src/mlx_compat/exports.zig owns which names Quicksilver exports.', file=sys.stderr)
+print(f'On-demand scope scan ({date.today()}, plugin {plugin_rev}, TurboNAX {pin}); '
+      'src/mlx_compat/exports.zig owns which names Quicksilver exports.', file=sys.stderr)
 print('symbol\taction\tsdk_direct\tsdk_rejects_zero_mode\tqwen_files\tturbonax_files')
 for name in sorted(headers):
     print(name, action(name), int(name in delegates), int(name in rejects),
