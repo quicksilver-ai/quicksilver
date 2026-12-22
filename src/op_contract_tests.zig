@@ -1565,7 +1565,7 @@ test "op_contract GEMM/QMM: single-clause failures, strided refusals, at_least e
         try expectDispatchedInList(CountingMock.dispatchedPipelines(), qs.ops.bf16_dot_product_mlx_contract.kernels.get(.metal));
     }
 
-    // 2. bf16GemvWideBatchedMlx: dtype, canUse checks, ld < K, raw-stride OOB, alias, batch==0.
+    // 2. gemvWideBatchedMlx: dtype, canUse checks, ld < K, raw-stride OOB, alias, batch==0.
     {
         const a = makeBufTensor(0x10000, 0, &.{ 2, 64 }, .bfloat16);
         const b = makeBufTensor(0x20000, 0, &.{ 8, 64 }, .bfloat16);
@@ -1574,24 +1574,24 @@ test "op_contract GEMM/QMM: single-clause failures, strided refusals, at_least e
         const a_bad_inner = makeStridedTensor(0x10000, 0, &.{ 2, 64 }, &.{ 128, 2 }, .bfloat16);
 
         CountingMock.resetCounts();
-        try std.testing.expectError(Error.InvalidDType, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 64 }, .float16), b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
-        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a_unaligned, b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
-        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 1, 2, 8, 64, 60, 64, 0, 0, 0));
-        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 1024, 0, 16));
-        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a_bad_inner, b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
-        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), 1, 2, 8, 64, 64, 64, 0, 0, 0));
-        try std.testing.expectError(Error.UnsupportedOperation, qs.ops.bf16GemvWideBatchedMlx(cuda_dev, &cache, &enc, a, b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
+        try std.testing.expectError(Error.InvalidDType, qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 64 }, .float16), b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a_unaligned, b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 1, 2, 8, 64, 60, 64, 0, 0, 0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 1024, 0, 16));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a_bad_inner, b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), 1, 2, 8, 64, 64, 64, 0, 0, 0));
+        try std.testing.expectError(Error.UnsupportedOperation, qs.ops.gemvWideBatchedMlx(cuda_dev, &cache, &enc, a, b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
         // batch == 0 returns cleanly with 0 dispatches.
-        try qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 0, 2, 8, 64, 64, 64, 0, 0, 0);
+        try qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 0, 2, 8, 64, 64, 64, 0, 0, 0);
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         // Valid broadcast batch_stride == 0 and strided transposed b succeed.
         const b_trans = makeStridedTensor(0x20000, 0, &.{ 64, 8 }, &.{ 1, 64 }, .bfloat16);
         const out_b2 = makeBufTensor(0x30000, 0, &.{ 2, 2, 8 }, .bfloat16);
         CountingMock.resetCounts();
-        try qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b_trans, out_b2, 2, 2, 8, 64, 64, 64, 0, 0, 16);
+        try qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b_trans, out_b2, 2, 2, 8, 64, 64, 64, 0, 0, 16);
         try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
-        try expectDispatchedInList(CountingMock.dispatchedPipelines(), qs.ops.bf16_gemv_wide_batched_mlx_contract.kernels.get(.metal));
+        try expectDispatchedInList(CountingMock.dispatchedPipelines(), qs.ops.gemv_wide_batched_mlx_contract.kernels.get(.metal));
     }
 
     // 3. bf16GemvMlx: dtype, ld < cols, OOB mat_ld / batch_stride, non-unit vec inner stride, alias.
@@ -2254,23 +2254,23 @@ test "op_contract GEMM/GEMV strided access: isolated per-argument OOB checks ref
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
-    // 2. bf16GemvWideBatchedMlx: isolate a, b, and out OOB one at a time.
+    // 2. gemvWideBatchedMlx: isolate a, b, and out OOB one at a time.
     {
         const a = makeBufTensor(0x10000, 0, &.{ 2, 2, 64 }, .bfloat16);
         const b = makeBufTensor(0x20000, 0, &.{ 2, 8, 64 }, .bfloat16);
         const out = makeBufTensor(0x30000, 0, &.{ 2, 2, 8 }, .bfloat16);
 
         CountingMock.resetCounts();
-        try qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 512, 16);
+        try qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 512, 16);
         try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
         // a OOB only (a_batch_stride = 132 -> 260 > 256; remains 4-aligned for eligibility).
-        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 132, 512, 16));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 132, 512, 16));
         // b OOB only (b_batch_stride = 516 -> 1028 > 1024; remains 4-aligned for eligibility).
-        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 516, 16));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 516, 16));
         // out OOB only (out_batch_stride = 17 -> 33 > 32).
-        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 512, 17));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 512, 17));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 

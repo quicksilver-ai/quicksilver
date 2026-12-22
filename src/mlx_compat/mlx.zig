@@ -11341,6 +11341,51 @@ pub fn mlx_quantized_matmul(
     return 0;
 }
 
+const GemvWideArgs = struct { ext.Tensor, ext.Tensor, u32, u32, u32, u32, u32, u32, i64, i64, i64 };
+
+fn encodeGemvWide(a: *ArrayBox, b: *ArrayBox, spec: OutputSpec, args: GemvWideArgs) ext.Error!*ArrayBox {
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, g: GemvWideArgs) ext.Error!void {
+            return ext.ops.gemvWideBatchedMlx(ctx.dev, &ctx.pipelines, enc, g[0], g[1], outs[0].outputTensor(), g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9], g[10]);
+        }
+    };
+    return encodeOpAlloc1(&.{ a, b }, spec, Runner.run, .{args});
+}
+
+/// f32 `a @ b^T` through stock's `gemv_wide` (`matmul.cpp:1655-1720`): MLX order, GPU generation 15 and later.
+/// Null when stock takes another kernel. Makes `a_work` contiguous where stock's `check_transpose` copies it.
+fn f32GemvWide(a_work: **ArrayBox, b: *ArrayBox, spec: OutputSpec, batch: u32, M: u32, N: u32, K: u32, a_sb_in: i64, b_sb: i64) ext.Error!?*ArrayBox {
+    const dev = (try getRuntime()).ctx.dev;
+    if (!dev.isMlxMathOrder() or root.capability.archGen(dev.info.observation) < 15) return null;
+    const k: i64 = K;
+    const b_t = try b.gpuTensor();
+    const b_ld = b_t.strides[b_t.ndim - 1];
+    if (N < 2 or K < 2 or b_t.strides[b_t.ndim - 2] != 1 or b_ld < k) return null;
+
+    var a_sb = a_sb_in;
+    var a_t = try a_work.*.gpuTensor();
+    var a_ld = a_t.strides[a_t.ndim - 2];
+    const a_inner = a_t.strides[a_t.ndim - 1];
+    if (M > 1 and a_inner != 1 and a_ld == 1) return null; // a is transposed
+    if (a_inner != 1 or a_ld < k or (M == 1 and a_ld != k)) {
+        const a_c = try ensureContiguousBox(a_work.*);
+        a_work.*.release();
+        a_work.* = a_c;
+        a_t = try a_c.gpuTensor();
+        a_ld = k;
+        if (a_sb != 0) a_sb = @as(i64, M) * k;
+    }
+    // Rows of `a` that follow each other over the batch become rows of one product when `b` is shared.
+    const fold = batch > 1 and a_ld == k and a_sb == @as(i64, M) * k and b_sb == 0;
+    const rows = if (fold) M * batch else M;
+    const batches = if (fold) 1 else batch;
+    if (fold) a_sb = 0;
+    const a_ld_u = std.math.cast(u32, a_ld) orelse return null;
+    const b_ld_u = std.math.cast(u32, b_ld) orelse return null;
+    if (!ext.ops.canUseGemvWideMlx(.float32, rows, N, K, a_t.byteOffset(), b_t.byteOffset(), a_ld_u, b_ld_u, a_sb, b_sb)) return null;
+    return try encodeGemvWide(a_work.*, b, spec, .{ a_t, b_t, batches, rows, N, K, a_ld_u, b_ld_u, a_sb, b_sb, @as(i64, rows) * N });
+}
+
 fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array, alpha: f32, beta: f32) c_int {
     const ab_raw = boxFromArr(a) orelse return -1;
     const bb_raw = boxFromArr(b) orelse return -1;
@@ -11420,7 +11465,7 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
                 const bb_t = bb.gpuTensor() catch return -1;
                 const use_mlx_nax = (rt.ctx.dev.isMlxMathOrder() or rt.ctx.dev.vt.kind == .metal) and rt.ctx.dev.info.supportsNax() and
                     total_m > 1 and N > 1 and
-                    !(b_is_nt and !a_was_transposed and ext.ops.canUseBf16GemvWideMlx(total_m, N, K, ab_fast_t.byteOffset(), bb_t.byteOffset(), K, K, 0, 0));
+                    !(b_is_nt and !a_was_transposed and ext.ops.canUseGemvWideMlx(.bfloat16, total_m, N, K, ab_fast_t.byteOffset(), bb_t.byteOffset(), K, K, 0, 0));
                 if (use_mlx_nax) {
                     var w_arg = bb_t;
                     w_arg.ndim = 2;
@@ -11656,9 +11701,16 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
         }
     }
 
+    if (dt == .float32 and c_box == null and alpha == 1.0) {
+        if (f32GemvWide(&a_work, b_work, gen_out_spec, batch, M, N, K, a_sb, b_sb) catch return -1) |out| {
+            assignResult(res, out);
+            return 0;
+        }
+    }
+
     // Exact MLX MathOrder batched BF16 dispatch matching Stock MLX `matmul.cpp:1621-1683`:
     // 1) `dot_product` (`M == 1 && N == 1 && batch == 1`)
-    // 2) `gemv_wide` (`!a_nt && b_nt && canUseBf16GemvWideMlx(...)`, critical for unfused SDPA `Q @ K^T`!)
+    // 2) `gemv_wide` (`!a_nt && b_nt && canUseGemvWideMlx(...)`, critical for unfused SDPA `Q @ K^T`!)
     // 3) `gemv` (`M == 1 || N == 1`)
     // 4) `steel_matmul_regular_axpby_nax` (`M > 1 && N > 1` on NAX GPUs)
     const use_bf16_fast_path = blk_mn: {
@@ -11715,30 +11767,8 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
             return 0;
         }
 
-        if (!a_nt and b_nt and ext.ops.canUseBf16GemvWideMlx(M, N, K, a_t0.byteOffset(), b_t0.byteOffset(), a_ld_u, b_ld_u, a_sb, b_sb)) {
-            const RunnerGemvWideB = struct {
-                fn run(
-                    ctx: *root.Context,
-                    enc: *ext.Encoder,
-                    outs: []const *ArrayBox,
-                    at: ext.Tensor,
-                    bt: ext.Tensor,
-                    b_cnt: u32,
-                    m_v: u32,
-                    n_v: u32,
-                    k_v: u32,
-                    ald: u32,
-                    bld: u32,
-                    asb: i64,
-                    bsb: i64,
-                    dsb: i64,
-                ) ext.Error!void {
-                    return ext.ops.bf16GemvWideBatchedMlx(ctx.dev, &ctx.pipelines, enc, at, bt, outs[0].outputTensor(), b_cnt, m_v, n_v, k_v, ald, bld, asb, bsb, dsb);
-                }
-            };
-            const out = encodeOpAlloc1(&.{ a_work, b_work }, gen_out_spec, RunnerGemvWideB.run, .{
-                a_t0, b_t0, batch, M, N, K, a_ld_u, b_ld_u, a_sb, b_sb, d_sb,
-            }) catch return -1;
+        if (!a_nt and b_nt and ext.ops.canUseGemvWideMlx(dt, M, N, K, a_t0.byteOffset(), b_t0.byteOffset(), a_ld_u, b_ld_u, a_sb, b_sb)) {
+            const out = encodeGemvWide(a_work, b_work, gen_out_spec, .{ a_t0, b_t0, batch, M, N, K, a_ld_u, b_ld_u, a_sb, b_sb, d_sb }) catch return -1;
             assignResult(res, out);
             return 0;
         }

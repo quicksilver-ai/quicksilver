@@ -767,6 +767,26 @@ static void f_matmul_mlx_nt(const row *r) {
     RUN(mlx_matmul(&y,a,wt,s));
     release(a); release(w); release(wt);
 }
+// Host f32 values with full mantissas, so that two orders of summation give different bits.
+static mlx_array make_f32_mixed(const int *dims,int rank,int seed) {
+    size_t n=1;
+    for(int i=0;i<rank;i++) n*=(size_t)dims[i];
+    float *data=malloc(n*sizeof(float));
+    uint32_t v=(uint32_t)seed*2654435761u+1u;
+    for(size_t i=0;i<n;i++) { v=v*1664525u+1013904223u; data[i]=(float)(int32_t)v/1073741824.f; }
+    mlx_array x=mlx_array_new_data(data,dims,rank,MLX_FLOAT32);
+    free(data);
+    return x;
+}
+// a: (1,B,M,K) seeds[0]; w: (1,1,param=N,K) seeds[1], shared by the batch, used transposed. f32 gemv_wide.
+static void f_matmul_f32_wide(const row *r) {
+    int adims[4]={1,r->dims[0],r->dims[1],r->dims[2]},wdims[4]={1,1,r->param,r->dims[2]};
+    note_input(r,r->dt);
+    mlx_array a=make_f32_mixed(adims,4,r->seeds[0]),w=make_f32_mixed(wdims,4,r->seeds[1]),wt=mlx_array_new();
+    OK(mlx_transpose_axes(&wt,w,(int[]){0,1,3,2},4,s));
+    RUN(mlx_matmul(&y,a,wt,s));
+    release(a); release(w); release(wt);
+}
 // a: (M,K) seeds[0]; b: (K,param=N) seeds[1] contiguous. Covers dot_product (M=1,N=1) and gemv_t (transpose_mat=true).
 static void f_matmul_mlx_nn(const row *r) {
     note_input(r,r->dt);

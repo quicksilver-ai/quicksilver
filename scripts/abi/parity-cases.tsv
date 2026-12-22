@@ -785,6 +785,16 @@ matmul_mlx.bf16.gemv_t_bn16_sn4	mlx_matmul	matmul_mlx_nn	2051	bfloat16	1x133	19,
 matmul_mlx.bf16.gemv_t_bn4	mlx_matmul	matmul_mlx_nn	515	bfloat16	1x133	23,29
 matmul_mlx.bf16.gemv_t_bn2_tn1	mlx_matmul	matmul_mlx_nn	3	bfloat16	1x133	29,31
 matmul_mlx.bf16.gemv_t_bn2_tn4	mlx_matmul	matmul_mlx_nn	37	bfloat16	1x133	31,37
+matmul_f32.wide_served_heads	mlx_transpose_axes+mlx_matmul	matmul_f32_wide	4461	float32	4x1x128	11,17
+matmul_f32.wide_nv2_kl32	mlx_transpose_axes+mlx_matmul	matmul_f32_wide	515	float32	1x2x128	13,19
+matmul_f32.wide_nv3_kl32_tail	mlx_transpose_axes+mlx_matmul	matmul_f32_wide	515	float32	1x3x132	15,21
+matmul_f32.wide_nv4_kl32	mlx_transpose_axes+mlx_matmul	matmul_f32_wide	37	float32	1x4x2048	17,23
+matmul_f32.wide_nv3_kl16	mlx_transpose_axes+mlx_matmul	matmul_f32_wide	515	float32	1x5x260	19,25
+matmul_f32.wide_nv4_kl16	mlx_transpose_axes+mlx_matmul	matmul_f32_wide	515	float32	1x8x260	21,27
+matmul_f32.wide_nv4_kl16_3pass	mlx_transpose_axes+mlx_matmul	matmul_f32_wide	515	float32	1x12x128	23,29
+matmul_f32.wide_nv4_kl32_2pass	mlx_transpose_axes+mlx_matmul	matmul_f32_wide	37	float32	1x8x128	25,31
+matmul_f32.wide_nv4_vocab	mlx_transpose_axes+mlx_matmul	matmul_f32_wide	65540	float32	1x8x32	27,33
+matmul_f32.wide_fold_2x3	mlx_transpose_axes+mlx_matmul	matmul_f32_wide	515	float32	2x3x128	29,35
 addmm.f32	mlx_addmm	addmm	-	float32	1x64	17,5
 addmm.bf16	mlx_addmm	addmm	-	bfloat16	1x64	17,5
 rms.f32	mlx_fast_rms_norm	rms_norm	-	float32	1x1x5x64	11,13
