@@ -706,10 +706,10 @@ static void f_gated_delta(const row *r) {
     OK(mlx_vector_array_free(out));
     release(qk); release(v); release(gate); release(beta);
 }
-// x: (1,K) seeds[0]; w: (32,K) seeds[1].
+// x: (1,K) seeds[0]; w: (N,K) seeds[1], N = 32, or param for block_masked_mm.
 static void matmul_form(const row *r,int which) {
-    int k=r->dims[1];
-    mlx_array x=in(r,0),w=RAMP(r->dt,r->seeds[1],32,k),wt=mlx_array_new();
+    int k=r->dims[1],n=which==1?r->param:32;
+    mlx_array x=in(r,0),w=RAMP(r->dt,r->seeds[1],n,k),wt=mlx_array_new();
     mlx_optional_int def={0};
     if(which<2) OK(mlx_transpose(&wt,w,s));
     if(which==0) {
@@ -856,8 +856,9 @@ static void f_rms_norm_mlx_nw(const row *r) { rms_mlx(r,false,r->dt); }
 static void f_rms_norm_w32(const row *r) { rms_mlx(r,true,MLX_FLOAT32); }
 static const mlx_optional_float rope_base={10000,true};
 X_FORM(f_rope,mlx_fast_rope(&y,x,r->dims[3],false,rope_base,1,13,none,s))
+// param: the position offset.
 static void f_rope_dynamic(const row *r) {
-    mlx_array x=in(r,0),offset=mlx_array_new_int(13);
+    mlx_array x=in(r,0),offset=mlx_array_new_int(r->param);
     RUN(mlx_fast_rope_dynamic(&y,x,r->dims[3],false,rope_base,1,offset,none,s));
     release(x); release(offset);
 }
@@ -2575,8 +2576,16 @@ static void memory_checks(void) {
     release(live);
 }
 
+#ifdef PARITY_NATIVE_ORDER
+int qs_ext_set_math_order(int math_order); // quicksilver_ext.h: the native API's process default
+#endif
+
 int main(void) {
     setbuf(stdout,NULL);
+#ifdef PARITY_NATIVE_ORDER
+    // The native API changes the process default before any mlx_* call; mlx_* must ignore it.
+    OK(qs_ext_set_math_order(PARITY_NATIVE_ORDER));
+#endif
     s=mlx_default_gpu_stream_new();
     y=mlx_array_new();
     mlx_set_error_handler(report_error,NULL,NULL);

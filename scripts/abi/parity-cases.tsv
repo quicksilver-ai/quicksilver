@@ -869,7 +869,7 @@ mlx_conv1d	mlx_conv1d	conv1d	-	bfloat16	1x7x4	7,7
 gated.output	mlx_vector_array_new+mlx_fast_gated_delta_update+mlx_vector_array_get+mlx_vector_array_free	gated_delta	0	float32	1x2x1x64	13,3,13,7
 gated.state	mlx_vector_array_new+mlx_fast_gated_delta_update+mlx_vector_array_get+mlx_vector_array_free	gated_delta	1	float32	1x2x1x64	13,3,13,7
 mlx_segmented_mm	mlx_transpose+mlx_segmented_mm	segmented_mm	-	float32	1x64	7,11
-mlx_block_masked_mm	mlx_transpose+mlx_block_masked_mm	block_masked_mm	-	float32	1x64	7,11
+mlx_block_masked_mm	mlx_transpose+mlx_block_masked_mm	block_masked_mm	32	float32	1x64	7,11
 mlx_qqmm	mlx_qqmm	qqmm	-	float32	1x64	7,11
 mlx_gather_qqmm	mlx_gather_qqmm	gather_qqmm	-	bfloat16	2x1x64	13,13
 gemv.f32	mlx_transpose+mlx_matmul	gemv	-	float32	1x64	17,9
@@ -941,8 +941,8 @@ rope.f32	mlx_fast_rope	rope	-	float32	1x1x5x64	11
 rope.bf16	mlx_fast_rope	rope	-	bfloat16	1x1x5x64	11
 rope_mlx.bf16.neox_partial	mlx_fast_rope	rope_partial	0	bfloat16	1x2x5x22	11
 rope_mlx.bf16.trad_partial	mlx_fast_rope	rope_partial	1	bfloat16	1x2x5x22	13
-dynamic.f32	mlx_array_new_int+mlx_fast_rope_dynamic	rope_dynamic	-	float32	1x1x5x64	11
-dynamic.bf16	mlx_array_new_int+mlx_fast_rope_dynamic	rope_dynamic	-	bfloat16	1x1x5x64	11
+dynamic.f32	mlx_array_new_int+mlx_fast_rope_dynamic	rope_dynamic	13	float32	1x1x5x64	11
+dynamic.bf16	mlx_array_new_int+mlx_fast_rope_dynamic	rope_dynamic	13	bfloat16	1x1x5x64	11
 rope_dyn_mlx.bf16.neox_bcast	mlx_array_new_int+mlx_fast_rope_dynamic	rope_dynamic_partial	0	bfloat16	2x2x5x22	11
 rope_dyn_mlx.bf16.trad_bcast	mlx_array_new_int+mlx_fast_rope_dynamic	rope_dynamic_partial	1	bfloat16	2x2x5x22	13
 rope_dyn_mlx.bf16.neox_batch	mlx_fast_rope_dynamic	rope_dynamic_partial	2	bfloat16	2x2x5x22	17
@@ -1116,6 +1116,17 @@ save_safetensors.invalid_utf8.float32.2x3	mlx_set_error_handler+mlx_map_string_t
 save_safetensors.metadata_tensor_name.float32.2x3	mlx_set_error_handler+mlx_map_string_to_array_new+mlx_map_string_to_string_new+mlx_map_string_to_array_insert+mlx_map_string_to_string_insert+mlx_save_safetensors+mlx_map_string_to_string_free+mlx_map_string_to_array_free	save_safetensors_metadata_tensor_name	-	float32	2x3	23
 save_safetensors.empty_map	mlx_map_string_to_array_new+mlx_map_string_to_string_new+mlx_save_safetensors+mlx_map_string_to_string_free+mlx_map_string_to_array_free	save_safetensors_empty_map	-	-	-	-
 save_safetensors.error_handler_current.float32.2x3	mlx_set_error_handler+mlx_bitwise_and+mlx_map_string_to_string_new+mlx_save_safetensors+mlx_map_string_to_string_free	save_safetensors_error_handler_current	-	float32	2x3	23
+order.sum_axis.bf16	mlx_sum_axis	axis_keepdims	-	bfloat16	2x1025	23
+order.mean_axis.bf16	mlx_mean_axis	axis_keepdims	-	bfloat16	2x1025	23
+order.sum.bf16	mlx_sum	flag	-	bfloat16	2x1025	23
+order.mean.bf16	mlx_mean	flag	-	bfloat16	2x17	23
+order.softmax_axis.bf16	mlx_softmax_axis	axis_keepdims	-	bfloat16	2x17	23
+order.softmax_axes.bf16	mlx_softmax_axes	softmax_axes	-	bfloat16	2x17	23
+order.dynamic_far.bf16	mlx_array_new_int+mlx_fast_rope_dynamic	rope_dynamic	4097	bfloat16	1x1x5x64	11
+order.dynamic_long.bf16	mlx_array_new_int+mlx_fast_rope_dynamic	rope_dynamic	13	bfloat16	1x4x33x64	11
+order.dynamic_1e5.bf16	mlx_array_new_int+mlx_fast_rope_dynamic	rope_dynamic	100003	bfloat16	1x1x5x64	11
+order.dynamic_1e6.bf16	mlx_array_new_int+mlx_fast_rope_dynamic	rope_dynamic	1000003	bfloat16	1x1x5x128	11
+order.block_masked_dot.bf16	mlx_transpose+mlx_block_masked_mm	block_masked_mm	1	bfloat16	1x64	7,11
 omlx.qmm.n8192_k2048_b8g64.prefill	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	8192	bfloat16	8192x2048	9,17
 omlx.qmm.n8192_k2048_b8g64.last_r2	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	8192	bfloat16	2x2048	9,17
 omlx.qmm.n8192_k2048_b8g64.last_r17	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	8192	bfloat16	17x2048	9,17

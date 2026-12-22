@@ -112,7 +112,7 @@ pub const HW_TRIG_ALLOWLIST = [_]HwTrigAllowlistEntry{
     .{
         .rel_path = "packages/groups/ops/kernels/qs_ops_sdpa.qk.hpp",
         .sincos_calls = 0,
-        .exp2_calls = 8,
+        .exp2_calls = 2,
         .reason = "attention softmax exp2 only",
     },
     .{
