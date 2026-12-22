@@ -131,7 +131,7 @@ The core runtime avoids per-step heap allocation and lazy graph construction.
 
 `src/ext/` also holds the serving extensions. `DoubleBufferedScheduler` (`src/ext/scheduler.zig`) overlaps CPU and GPU decode steps. `Registry` (`src/ext/plugin_registry.zig`) is the custom-op registry. It accepts registrations while it builds, then freezes, and its `shutdown` and `deinit` methods end it. The registry has no unregister, override or unload call.
 
-`packages/quickcache` owns the host KV-cache and recurrent state (`quickcache.Ledger`, re-exported as `quicksilver.kv.Ledger`).
+`packages/quickcache` owns the validity of the KV cache and the recurrent state, as a host-only ledger (`quickcache.Ledger`, re-exported as `quicksilver.kv.Ledger`). The K/V data itself stays in GPU buffers.
 
 ---
 
