@@ -11,3 +11,17 @@ pub const nf4 = @import("nf4.zig");
 pub const bitnet = @import("bitnet.zig");
 pub const row_codec = @import("row_codec.zig");
 pub const grid = @import("grid.zig");
+
+test {
+    _ = common;
+    _ = float_fp8;
+    _ = ocp_mx;
+    _ = hint;
+    _ = mlx_affine;
+    _ = gguf_codecs;
+    _ = awq_gptq;
+    _ = nf4;
+    _ = bitnet;
+    _ = row_codec;
+    _ = grid;
+}
