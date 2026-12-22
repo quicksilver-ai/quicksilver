@@ -2927,7 +2927,29 @@ test "plugin-vtable §5.1 B03 (B1): legacy 2-arg ABI-2 qs_backend_plugin_init is
 
     try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(legacy_path));
     try std.testing.expect(reg.hasLoadFailure(.metal));
-    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "ABI 2 plugin: rebuild against QS_BACKEND_ABI_VERSION 4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "ABI 2 plugin: rebuild against QS_BACKEND_ABI_VERSION 5") != null);
+
+    // 1b. ABI 4 plugin (pre-buffer_purge removal) must be refused with PluginAbiMismatch naming
+    //     both plugin_abi=4 and host_abi=5.
+    reg.clearDiscoveryFailuresForTest();
+    const abi4_src =
+        \\#include <stdint.h>
+        \\int qs_backend_plugin_init_v3(void* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+        \\    (void)out_vt;
+        \\    (void)out_cap;
+        \\    if (out_written) *out_written = 0;
+        \\    if (out_abi) *out_abi = 4u;
+        \\    return 0;
+        \\}
+    ;
+    const abi4_out = try std.fmt.allocPrint(allocator, "b1_legacy_abi4_dir/libquickmetal{s}", .{dylibSuffix()});
+    defer allocator.free(abi4_out);
+    const abi4_path = try compileSharedCWithFilename(allocator, &tmp, root, "b1_legacy_abi4.c", abi4_out, abi4_src);
+    defer allocator.free(abi4_path);
+
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(abi4_path));
+    try std.testing.expect(reg.hasLoadFailure(.metal));
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "plugin_abi=4 host_abi=5") != null);
 
     // 2. Shared library with NEITHER `qs_backend_plugin_init_v3` nor `qs_backend_plugin_init`
     //    must keep existing `PluginLoadFailed` behavior (not `PluginAbiMismatch`).
@@ -3528,7 +3550,6 @@ test "NAX PR2 (#858/#579): host derives Metal capabilities from raw plugin facts
         \\    .buffer_alloc = s_buf_alloc,
         \\    .buffer_wrap_host_nocopy = s_buf_wrap,
         \\    .buffer_retain = s_buf_ret,
-        \\    .buffer_purge = s_rel,
         \\    .buffer_release = s_rel,
         \\    .copy_h2d = s_h2d,
         \\    .copy_d2h = s_d2h,
