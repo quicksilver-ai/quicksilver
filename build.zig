@@ -2018,7 +2018,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "qsgate", .module = qsgate_mod }},
     });
-    const qsgate_df_test = addQsTest(b, "qsgate-panic-double-free", qsgate_df_mod, filters);
+    const qsgate_df_test = addQsTest(b, "qsgate-panic-double-free", qsgate_df_mod, &.{});
     const run_qsgate_df = std.Build.Step.Run.create(b, "run qsgate-panic-double-free");
     run_qsgate_df.addArtifactArg(qsgate_df_test);
     run_qsgate_df.addCheck(.{ .expect_term = .{ .signal = .ABRT } });
@@ -2030,7 +2030,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "qsgate", .module = qsgate_mod }},
     });
-    const qsgate_cap_test = addQsTest(b, "qsgate-panic-alloc-cap", qsgate_cap_mod, filters);
+    const qsgate_cap_test = addQsTest(b, "qsgate-panic-alloc-cap", qsgate_cap_mod, &.{});
     const run_qsgate_cap = std.Build.Step.Run.create(b, "run qsgate-panic-alloc-cap");
     run_qsgate_cap.addArtifactArg(qsgate_cap_test);
     run_qsgate_cap.addCheck(.{ .expect_term = .{ .signal = .ABRT } });
