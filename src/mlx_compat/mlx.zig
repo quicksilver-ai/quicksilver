@@ -12597,16 +12597,30 @@ pub fn mlx_random_uniform(
     return 0;
 }
 
-/// Stock normal's float32 samples: erfinv(uniform(nextafter(-1, 0), 1, shape, float32, key)).
-fn normalSamplesF32(res: *mlx_array, dims: []const i32, key: mlx_array, s: mlx_stream) c_int {
-    const low = mlx_array_new_float(-0x1.fffffep-1); // std::nextafter(-1.0f, 0.0f)
-    defer _ = mlx_array_free(low);
-    const high = mlx_array_new_float(1.0);
-    defer _ = mlx_array_free(high);
-    var u = mlx_array_new();
-    defer _ = mlx_array_free(u);
-    if (mlx_random_uniform(&u, low, high, dims.ptr, dims.len, .float32, key, s) != 0) return -1;
-    return mlx_erfinv(res, u, s);
+/// Stock normal's float32 erfinv samples via main's qs_threefry_gen mode 2 (scale=1, flags=0).
+fn normalSamplesF32(res: *mlx_array, dims: []const i32, key: mlx_array) c_int {
+    const kb = resolveRandomKey(key) catch return -1;
+    defer kb.release();
+    const out_tmp = ext.Tensor.initContiguous(null, 0, null, dims, .float32) catch return -1;
+    const total: u32 = std.math.cast(u32, out_tmp.elemCount()) orelse return -1;
+    const out: *ArrayBox = if (total > 0) blk: {
+        const params: QsRandomParams = .{ .total = total, .mode = 2, .dt = @intFromEnum(ext.DType.float32), .flags = 0, .loc = 0.0, .scale = 1.0 };
+        const Runner = struct {
+            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, kt: ext.Tensor, p: QsRandomParams) ext.Error!void {
+                const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_threefry_gen");
+                enc.setPipeline(pso);
+                try enc.setTensorReadOnly(kt, 0);
+                try enc.setTensorReadOnly(kt, 1);
+                try enc.setTensorReadOnly(kt, 2);
+                try enc.setTensor(outs[0].tensor, 3);
+                try enc.setValue(QsRandomParams, &p, 4);
+                try enc.dispatchThreads(.{ p.total, 1, 1 }, .{ @min(p.total, 256), 1, 1 });
+            }
+        };
+        break :blk encodeOpAlloc1(&.{kb}, .{ .dims = dims, .dt = .float32 }, Runner.run, .{ kb.tensor, params }) catch return -1;
+    } else allocOutputBox(dims, .float32) catch return -1;
+    assignResult(res, out);
+    return 0;
 }
 
 /// A 0-d array of v in a float dtype, rounded as stock's array(v, dtype) rounds (bfloat16 through
@@ -12671,9 +12685,13 @@ pub fn mlx_random_normal_broadcast(
     if (loc_box) |b| if (!broadcastsInto(b, dims[0..shape_num])) return failErr("[normal] Cannot generate random values of the shape from the broadcasted shape of loc");
     if (scale_box) |b| if (!broadcastsInto(b, dims[0..shape_num])) return failErr("[normal] Cannot generate random values of the shape from the broadcasted shape of scale");
 
+    if (loc_box == null and scale_box == null) {
+        return mlx_random_normal(res, shape, shape_num, dtype, 0.0, 1.0, key, s);
+    }
+
     var raw = mlx_array_new();
     defer _ = mlx_array_free(raw);
-    if (normalSamplesF32(&raw, dims[0..shape_num], key, s) != 0) return -1;
+    if (normalSamplesF32(&raw, dims[0..shape_num], key) != 0) return -1;
     var samples = mlx_array_new();
     defer _ = mlx_array_free(samples);
     if (mlx_astype(&samples, raw, dtype, s) != 0) return -1;
