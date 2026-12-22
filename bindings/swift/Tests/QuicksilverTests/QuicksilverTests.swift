@@ -434,15 +434,15 @@ final class QuicksilverTests: XCTestCase {
 
     func testVersionAndABI() throws {
         try QuicksilverRuntime.verifyABI()
-        XCTAssertEqual(try QuicksilverRuntime.abiVersion, 2)
-        XCTAssertEqual(try QuicksilverRuntime.version, "0.1.0")
+        XCTAssertEqual(try QuicksilverRuntime.abiVersion, QuicksilverRuntime.expectedABIVersion)
+        XCTAssertEqual(try QuicksilverRuntime.version, QuicksilverRuntime.expectedVersionString)
     }
 
     func testBackendDiscovery() throws {
-        XCTAssertEqual(BackendKind.metal.rawValue, 0)
-        XCTAssertEqual(BackendKind.cuda.rawValue, 1)
-        XCTAssertEqual(BackendKind.hip.rawValue, 2)
-        XCTAssertEqual(BackendKind.rdna4HSA.rawValue, 3)
+        XCTAssertEqual(BackendKind.metal.rawValue, Int32(QS_BACKEND_METAL.rawValue))
+        XCTAssertEqual(BackendKind.cuda.rawValue, Int32(QS_BACKEND_CUDA.rawValue))
+        XCTAssertEqual(BackendKind.hip.rawValue, Int32(QS_BACKEND_HIP.rawValue))
+        XCTAssertEqual(BackendKind.rdna4HSA.rawValue, Int32(QS_BACKEND_RDNA4_HSA.rawValue))
 
         let count = try QuicksilverRuntime.discoverBackends()
         XCTAssertGreaterThanOrEqual(count, 0)
