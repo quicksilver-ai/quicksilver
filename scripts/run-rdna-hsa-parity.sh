@@ -190,6 +190,10 @@ parse_args() {
         echo "[run-rdna-hsa-parity] ERROR: --build-bundle and --prebuilt-dir are mutually exclusive" >&2
         exit 2
     fi
+    if [ -n "$PREBUILT_DIR" ] && [ "$PARITY_BIN_EXPLICIT" -eq 1 ]; then
+        echo "[run-rdna-hsa-parity] ERROR: --parity-bin cannot be combined with --prebuilt-dir (prebuilt mode executes only the bundle-verified binary)" >&2
+        exit 2
+    fi
     if [ -n "$BUILD_BUNDLE_DIR" ] && [ "$PREFLIGHT_ONLY" -eq 1 ]; then
         echo "[run-rdna-hsa-parity] ERROR: --build-bundle cannot be combined with --preflight-only" >&2
         exit 2
@@ -212,6 +216,10 @@ parse_args() {
         validate_sha64 "$EXPECTED_SAMP_TOPK_FLAG" "$EXPECTED_SAMP_TOPK_SHA"
         validate_sha64 "--expected-q8-sha256" "$EXPECTED_Q8_SHA"
         validate_sha64 "--expected-attn-topk-sha256" "$EXPECTED_ATTN_TOPK_SHA"
+    else
+        if [ -n "$EXPECTED_SAMP_TOPK_SHA" ]; then validate_sha64 "$EXPECTED_SAMP_TOPK_FLAG" "$EXPECTED_SAMP_TOPK_SHA"; fi
+        if [ -n "$EXPECTED_Q8_SHA" ]; then validate_sha64 "--expected-q8-sha256" "$EXPECTED_Q8_SHA"; fi
+        if [ -n "$EXPECTED_ATTN_TOPK_SHA" ]; then validate_sha64 "--expected-attn-topk-sha256" "$EXPECTED_ATTN_TOPK_SHA"; fi
     fi
 
     case "$CHIP" in
@@ -229,9 +237,7 @@ parse_args() {
             exit 1
         fi
         PREBUILT_DIR="$(cd "$PREBUILT_DIR" && pwd)"
-        if [ "$PARITY_BIN_EXPLICIT" -eq 0 ]; then
-            PARITY_BIN="${PREBUILT_DIR}/bin/qs-rdna-hsa-parity"
-        fi
+        PARITY_BIN="${PREBUILT_DIR}/bin/qs-rdna-hsa-parity"
         if [ -z "$OUT_DIR" ]; then
             OUT_DIR="${PREBUILT_DIR}/results/${RUN_TS}-${CHIP}"
         fi
@@ -368,19 +374,17 @@ verify_prebuilt_bundle() {
     Q8_WRONG_SHA="$(file_sha256 "${HSACO_DIR}/q8_wrong.hsaco")"
     ATTN_TOPK_WRONG_SHA="$(file_sha256 "${HSACO_DIR}/attn_topk_wrong.hsaco")"
 
-    if [ "$PREFLIGHT_ONLY" -eq 0 ]; then
-        if [ "$actual_samp" != "$EXPECTED_SAMP_TOPK_SHA" ]; then
-            echo "[run-rdna-hsa-parity] PREFLIGHT FAIL: prebuilt samp_topk.hsaco sha256 mismatch (got ${actual_samp}, expected ${EXPECTED_SAMP_TOPK_SHA})" >&2
-            exit 1
-        fi
-        if [ "$actual_q8" != "$EXPECTED_Q8_SHA" ]; then
-            echo "[run-rdna-hsa-parity] PREFLIGHT FAIL: prebuilt q8.hsaco sha256 mismatch (got ${actual_q8}, expected ${EXPECTED_Q8_SHA})" >&2
-            exit 1
-        fi
-        if [ "$actual_attn" != "$EXPECTED_ATTN_TOPK_SHA" ]; then
-            echo "[run-rdna-hsa-parity] PREFLIGHT FAIL: prebuilt attn_topk.hsaco sha256 mismatch (got ${actual_attn}, expected ${EXPECTED_ATTN_TOPK_SHA})" >&2
-            exit 1
-        fi
+    if [ -n "$EXPECTED_SAMP_TOPK_SHA" ] && [ "$actual_samp" != "$EXPECTED_SAMP_TOPK_SHA" ]; then
+        echo "[run-rdna-hsa-parity] PREFLIGHT FAIL: prebuilt samp_topk.hsaco sha256 mismatch (got ${actual_samp}, expected ${EXPECTED_SAMP_TOPK_SHA})" >&2
+        exit 1
+    fi
+    if [ -n "$EXPECTED_Q8_SHA" ] && [ "$actual_q8" != "$EXPECTED_Q8_SHA" ]; then
+        echo "[run-rdna-hsa-parity] PREFLIGHT FAIL: prebuilt q8.hsaco sha256 mismatch (got ${actual_q8}, expected ${EXPECTED_Q8_SHA})" >&2
+        exit 1
+    fi
+    if [ -n "$EXPECTED_ATTN_TOPK_SHA" ] && [ "$actual_attn" != "$EXPECTED_ATTN_TOPK_SHA" ]; then
+        echo "[run-rdna-hsa-parity] PREFLIGHT FAIL: prebuilt attn_topk.hsaco sha256 mismatch (got ${actual_attn}, expected ${EXPECTED_ATTN_TOPK_SHA})" >&2
+        exit 1
     fi
 
     if [ "$SAMP_TOPK_WRONG_SHA" = "$actual_samp" ] || [ "$Q8_WRONG_SHA" = "$actual_q8" ] || [ "$ATTN_TOPK_WRONG_SHA" = "$actual_attn" ]; then
@@ -389,6 +393,7 @@ verify_prebuilt_bundle() {
     fi
 
     BUNDLE_MANIFEST_SHA256="$(file_sha256 "$manifest")"
+    PREBUILT_PARITY_BIN_SHA256="$(file_sha256 "${PREBUILT_DIR}/bin/qs-rdna-hsa-parity")"
 }
 
 preflight_check() {
@@ -447,6 +452,10 @@ preflight_check() {
         if [ -n "$PREBUILT_DIR" ]; then
             echo "prebuilt_dir=${PREBUILT_DIR}"
             echo "bundle_manifest_sha256=${BUNDLE_MANIFEST_SHA256}"
+            echo "parity_bin_sha256=${PREBUILT_PARITY_BIN_SHA256}"
+            echo "samp_topk_wrong_hsaco_sha256=${SAMP_TOPK_WRONG_SHA}"
+            echo "q8_wrong_hsaco_sha256=${Q8_WRONG_SHA}"
+            echo "attn_topk_wrong_hsaco_sha256=${ATTN_TOPK_WRONG_SHA}"
         fi
         echo "inner_dispatch_timeout_sec=10"
         echo "outer_kernel_timeout_sec=${KERNEL_TIMEOUT_SEC}"
