@@ -1823,11 +1823,11 @@ fn stageSelection(
     files: []const []u8,
     tool_env: tools.EnvLookup,
 ) FetchError!Staged {
-    const init_args: []const []const u8 = if (expected.len == 64)
-        &.{ "init", "-q", "--object-format=sha256", stage_dir }
-    else
-        &.{ "init", "-q", stage_dir };
-    try tools.runVoid(a, io, .git_untrusted_meta, .{ .git_args = init_args, .ceiling_dir = ceil, .env_lookup = tool_env });
+    if (expected.len == 64) {
+        try tools.runVoid(a, io, .git_untrusted_meta, .{ .git_args = &.{ "init", "-q", "--object-format=sha256", stage_dir }, .ceiling_dir = ceil, .env_lookup = tool_env });
+    } else {
+        try tools.runVoid(a, io, .git_untrusted_meta, .{ .git_args = &.{ "init", "-q", stage_dir }, .ceiling_dir = ceil, .env_lookup = tool_env });
+    }
     try tools.runVoid(a, io, .git_untrusted_fetch, .{ .git_dir = stage_dir, .git_args = &.{ "fetch", "--depth=1", "--", url, ref }, .ceiling_dir = ceil, .env_lookup = tool_env });
     try tools.runVoid(a, io, .git_untrusted_meta, .{ .git_dir = stage_dir, .git_args = &.{ "update-ref", "--no-deref", "HEAD", "FETCH_HEAD^{commit}" }, .ceiling_dir = ceil, .env_lookup = tool_env });
     var names_res = try tools.run(a, io, .git_untrusted_meta, .{ .git_dir = stage_dir, .git_args = &.{ "ls-tree", "-z", "--name-only", "HEAD" }, .ceiling_dir = ceil, .env_lookup = tool_env });

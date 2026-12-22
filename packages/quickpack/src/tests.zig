@@ -7465,6 +7465,13 @@ test "qpk-tag-verify: HEAD is exact-only and never falls back to refs/tags/HEAD 
     }
 }
 
+fn hostPathForTest() ![]const u8 {
+    const qsenv = @import("qsenv");
+    var diag: qsenv.ParseDiagnostic = .{};
+    const cfg = try qsenv.Config.initForImageFromEnv(.qpk, &diag);
+    return cfg.get(.path);
+}
+
 test "qpk-tag-verify: full-SHA rev naming annotated tag object is refused with RevNotCommit" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -7523,13 +7530,7 @@ test "qpk-tag-verify: full-SHA rev naming annotated tag object is refused with R
 
     var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
     defer env_map.deinit(alloc);
-    const qsenv = @import("qsenv");
-    const host_path: []const u8 = blk_p: {
-        var diag: qsenv.ParseDiagnostic = .{};
-        const cfg = qsenv.Config.initForImageFromEnv(.qpk, &diag) catch break :blk_p "/usr/bin:/bin";
-        break :blk_p cfg.get(.path);
-    };
-    try env_map.put(alloc, "PATH", host_path);
+    try env_map.put(alloc, "PATH", try hostPathForTest());
     try env_map.put(alloc, "GIT_CONFIG_COUNT", "1");
     try env_map.put(alloc, "GIT_CONFIG_KEY_0", instead_key);
     try env_map.put(alloc, "GIT_CONFIG_VALUE_0", "https://github.com/fixture/ann.git");
@@ -10550,13 +10551,7 @@ test "#749: files: shape fetches 64-hex rev and symbolic ref from SHA-256 git re
 
     var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
     defer env_map.deinit(alloc);
-    const qsenv = @import("qsenv");
-    const host_path: []const u8 = blk_p: {
-        var diag: qsenv.ParseDiagnostic = .{};
-        const cfg = qsenv.Config.initForImageFromEnv(.qpk, &diag) catch break :blk_p "/usr/bin:/bin";
-        break :blk_p cfg.get(.path);
-    };
-    try env_map.put(alloc, "PATH", host_path);
+    try env_map.put(alloc, "PATH", try hostPathForTest());
     try env_map.put(alloc, "GIT_CONFIG_COUNT", "2");
     try env_map.put(alloc, "GIT_CONFIG_KEY_0", instead_256);
     try env_map.put(alloc, "GIT_CONFIG_VALUE_0", "https://github.com/fixture/sha256repo.git");
