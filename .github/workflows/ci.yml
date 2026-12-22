@@ -228,8 +228,10 @@ jobs:
           "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
           bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
 
-      - name: Darwin pinned-toolchain checks (`test-fetch-pinned.sh`)
-        run: scripts/ci/run-test scripts/ci/test-fetch-pinned.sh
+      - name: Darwin pinned-toolchain & bash-3.2 run-test checks
+        run: |
+          scripts/ci/run-test scripts/ci/test-fetch-pinned.sh
+          scripts/ci/run-test scripts/ci/test-run-test.sh
 
       - name: Materialize pinned quicktok vendor adapter via qpk
         run: |
@@ -238,9 +240,14 @@ jobs:
 
       - name: macOS/Metal Quickpack & Quickquant checks
         run: |
+          scripts/ci/run-test scripts/test-package-qpk.sh
           scripts/ci/run-test scripts/test-package-qpk.sh --native
-          scripts/ci/run-test scripts/test-qpk-metal.sh
           (cd packages/quickdevice && zig build test cli && python3 test-selection.py)
+          scripts/ci/run-test scripts/test-qpk-device-profile.sh
+          scripts/ci/run-test packages/quickpack/src/transaction_test.sh "$PWD/zig-out/bin/qpk"
+          scripts/ci/run-test packages/quickpack/src/store_policy_test.sh "$PWD/zig-out/bin/qpk"
+          scripts/ci/run-test scripts/test-qpk-selection.sh
+          scripts/ci/run-test scripts/test-qpk-metal.sh
           skill_out=$(./zig-out/bin/qpk skill print)
           test -n "$skill_out"
           printf '%s\n' "$skill_out" | sed -n '1,5p'
@@ -253,6 +260,12 @@ jobs:
           ./zig-out/bin/qquant formats
           ./zig-out/bin/qquant plans
           ./zig-out/bin/qquant bench
+
+      - name: Heavy macOS `.dylib` Quickpack suites (main push only; full Linux suites run on every PR)
+        if: github.event_name == 'push'
+        run: |
+          scripts/ci/run-test scripts/test-qpk-zig-build-cache.sh "$PWD/zig-out/bin/qpk"
+          scripts/ci/run-test scripts/check-qpk-recovery.sh
 
       - name: Headless unit tests & TSan (`QS_EAGER_V2=0` default and `QS_EAGER_V2=1`)
         run: |
@@ -492,6 +505,8 @@ jobs:
           done
           exit "$failed"
 
+  # Runs on both PR and push/merge_group so host static checks (which pr-fast-gate runs only on PRs)
+  # and test-vl-d-c04.sh stay enforced on main without blocking pr-fast-gate.
   static-checks-linux:
     name: Host static checks (Linux)
     needs: [ci-plan]
