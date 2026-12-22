@@ -93,7 +93,7 @@ pub const LicensePolicy = struct {
             for (arr) |item| {
                 const s = item.asString("allow", null) catch return error.InvalidLicensePolicy;
                 const trimmed = std.mem.trim(u8, s, " \t");
-                if (trimmed.len == 0) return error.InvalidLicensePolicy;
+                if (trimmed.len == 0 or SpdxParser.parsePolicyRule(trimmed) == null) return error.InvalidLicensePolicy;
                 const dup = try a.dupe(u8, trimmed);
                 errdefer a.free(dup);
                 try pol.allow.append(a, dup);
@@ -103,7 +103,7 @@ pub const LicensePolicy = struct {
             for (arr) |item| {
                 const s = item.asString("deny", null) catch return error.InvalidLicensePolicy;
                 const trimmed = std.mem.trim(u8, s, " \t");
-                if (trimmed.len == 0) return error.InvalidLicensePolicy;
+                if (trimmed.len == 0 or SpdxParser.parsePolicyRule(trimmed) == null) return error.InvalidLicensePolicy;
                 const dup = try a.dupe(u8, trimmed);
                 errdefer a.free(dup);
                 try pol.deny.append(a, dup);
@@ -173,10 +173,7 @@ pub const LicensePolicy = struct {
 };
 
 fn stripSpdxModifiers(raw: []const u8) []const u8 {
-    var s = std.mem.trim(u8, raw, " \t\r\n()");
-    if (indexOfIgnoreCase(s, " WITH ")) |w_idx| {
-        s = std.mem.trimEnd(u8, s[0..w_idx], " \t");
-    }
+    var s = std.mem.trim(u8, raw, " \t\r\n");
     if (std.ascii.endsWithIgnoreCase(s, "-only")) {
         s = s[0 .. s.len - "-only".len];
     } else if (std.ascii.endsWithIgnoreCase(s, "-or-later")) {
@@ -187,49 +184,232 @@ fn stripSpdxModifiers(raw: []const u8) []const u8 {
     return s;
 }
 
-fn spdxAtomMatchesRule(atom: []const u8, rule: []const u8) bool {
-    const a_trim = std.mem.trim(u8, atom, " \t()");
-    const r_trim = std.mem.trim(u8, rule, " \t()");
-    if (std.mem.eql(u8, r_trim, "*")) return true;
-    if (std.ascii.eqlIgnoreCase(a_trim, r_trim)) return true;
-    return std.ascii.eqlIgnoreCase(stripSpdxModifiers(a_trim), stripSpdxModifiers(r_trim));
+/// Single parser owner for SPDX license expressions and `licenses.{allow,deny}` rules (#1021).
+/// Precedence: parentheses > `WITH` > `AND` > `OR` / legacy `/`.
+/// Operators (`AND`, `OR`, `WITH`) are matched case-insensitively to handle legacy manifests
+/// while still failing closed on any malformed expression.
+/// Malformed expressions (unbalanced parens, empty parens, dangling operators, trailing tokens,
+/// or depth > `max_depth`) return `null` so every caller fails closed.
+const SpdxParser = struct {
+    input: []const u8,
+    pos: usize = 0,
+    depth: usize = 0,
+
+    const max_depth: usize = 64;
+
+    const PolicyRule = union(enum) {
+        wildcard,
+        atom: struct {
+            base: []const u8,
+            exc: ?[]const u8,
+        },
+    };
+
+    const TokenKind = enum {
+        lparen,
+        rparen,
+        slash,
+        kw_and,
+        kw_or,
+        kw_with,
+        ident,
+        eof,
+    };
+
+    const Token = struct {
+        kind: TokenKind,
+        slice: []const u8,
+    };
+
+    fn skipWs(self: *SpdxParser) void {
+        while (self.pos < self.input.len and std.ascii.isWhitespace(self.input[self.pos])) : (self.pos += 1) {}
+    }
+
+    fn nextToken(self: *SpdxParser) Token {
+        self.skipWs();
+        if (self.pos >= self.input.len) return .{ .kind = .eof, .slice = "" };
+        const c = self.input[self.pos];
+        if (c == '(') {
+            self.pos += 1;
+            return .{ .kind = .lparen, .slice = self.input[self.pos - 1 .. self.pos] };
+        }
+        if (c == ')') {
+            self.pos += 1;
+            return .{ .kind = .rparen, .slice = self.input[self.pos - 1 .. self.pos] };
+        }
+        if (c == '/') {
+            self.pos += 1;
+            return .{ .kind = .slash, .slice = self.input[self.pos - 1 .. self.pos] };
+        }
+        const start = self.pos;
+        while (self.pos < self.input.len) : (self.pos += 1) {
+            const ch = self.input[self.pos];
+            if (std.ascii.isWhitespace(ch) or ch == '(' or ch == ')' or ch == '/') break;
+        }
+        const tok = self.input[start..self.pos];
+        if (std.ascii.eqlIgnoreCase(tok, "AND")) return .{ .kind = .kw_and, .slice = tok };
+        if (std.ascii.eqlIgnoreCase(tok, "OR")) return .{ .kind = .kw_or, .slice = tok };
+        if (std.ascii.eqlIgnoreCase(tok, "WITH")) return .{ .kind = .kw_with, .slice = tok };
+        return .{ .kind = .ident, .slice = tok };
+    }
+
+    fn peekToken(self: *const SpdxParser) Token {
+        var copy = self.*;
+        return copy.nextToken();
+    }
+
+    fn eval(
+        comptime T: type,
+        input: []const u8,
+        ctx: anytype,
+        comptime evalAtom: fn (@TypeOf(ctx), []const u8, ?[]const u8) T,
+        comptime combineAnd: fn (T, T) T,
+        comptime combineOr: fn (T, T) T,
+    ) ?T {
+        var p: SpdxParser = .{ .input = input };
+        const val = p.parseOr(T, ctx, evalAtom, combineAnd, combineOr) orelse return null;
+        if (p.nextToken().kind != .eof) return null;
+        return val;
+    }
+
+    fn isValid(input: []const u8) bool {
+        const ok = struct {
+            fn atom(_: void, _: []const u8, _: ?[]const u8) bool {
+                return true;
+            }
+            fn comb(_: bool, _: bool) bool {
+                return true;
+            }
+        };
+        return eval(bool, input, {}, ok.atom, ok.comb, ok.comb) != null;
+    }
+
+    fn parsePolicyRule(input: []const u8) ?PolicyRule {
+        var p: SpdxParser = .{ .input = input };
+        const first = p.nextToken();
+        if (first.kind != .ident) return null;
+        if (std.mem.eql(u8, first.slice, "*")) {
+            return if (p.nextToken().kind == .eof) .wildcard else null;
+        }
+        const second = p.nextToken();
+        if (second.kind == .eof) {
+            return .{ .atom = .{ .base = first.slice, .exc = null } };
+        }
+        if (second.kind == .kw_with) {
+            const exc = p.nextToken();
+            if (exc.kind != .ident) return null;
+            if (p.nextToken().kind != .eof) return null;
+            return .{ .atom = .{ .base = first.slice, .exc = exc.slice } };
+        }
+        return null;
+    }
+
+    fn parseOr(
+        self: *SpdxParser,
+        comptime T: type,
+        ctx: anytype,
+        comptime evalAtom: fn (@TypeOf(ctx), []const u8, ?[]const u8) T,
+        comptime combineAnd: fn (T, T) T,
+        comptime combineOr: fn (T, T) T,
+    ) ?T {
+        var acc = self.parseAnd(T, ctx, evalAtom, combineAnd, combineOr) orelse return null;
+        while (true) {
+            const pk = self.peekToken().kind;
+            if (pk != .kw_or and pk != .slash) break;
+            _ = self.nextToken();
+            const rhs = self.parseAnd(T, ctx, evalAtom, combineAnd, combineOr) orelse return null;
+            acc = combineOr(acc, rhs);
+        }
+        return acc;
+    }
+
+    fn parseAnd(
+        self: *SpdxParser,
+        comptime T: type,
+        ctx: anytype,
+        comptime evalAtom: fn (@TypeOf(ctx), []const u8, ?[]const u8) T,
+        comptime combineAnd: fn (T, T) T,
+        comptime combineOr: fn (T, T) T,
+    ) ?T {
+        var acc = self.parsePrimary(T, ctx, evalAtom, combineAnd, combineOr) orelse return null;
+        while (self.peekToken().kind == .kw_and) {
+            _ = self.nextToken();
+            const rhs = self.parsePrimary(T, ctx, evalAtom, combineAnd, combineOr) orelse return null;
+            acc = combineAnd(acc, rhs);
+        }
+        return acc;
+    }
+
+    fn parsePrimary(
+        self: *SpdxParser,
+        comptime T: type,
+        ctx: anytype,
+        comptime evalAtom: fn (@TypeOf(ctx), []const u8, ?[]const u8) T,
+        comptime combineAnd: fn (T, T) T,
+        comptime combineOr: fn (T, T) T,
+    ) ?T {
+        const tok = self.nextToken();
+        switch (tok.kind) {
+            .lparen => {
+                if (self.depth >= max_depth) return null;
+                self.depth += 1;
+                defer self.depth -= 1;
+                const inner = self.parseOr(T, ctx, evalAtom, combineAnd, combineOr) orelse return null;
+                if (self.nextToken().kind != .rparen) return null;
+                return inner;
+            },
+            .ident => {
+                if (self.peekToken().kind == .kw_with) {
+                    _ = self.nextToken();
+                    const exc = self.nextToken();
+                    if (exc.kind != .ident) return null;
+                    return evalAtom(ctx, tok.slice, exc.slice);
+                }
+                return evalAtom(ctx, tok.slice, null);
+            },
+            else => return null,
+        }
+    }
+};
+
+fn spdxAtomMatchesRule(base: []const u8, exc: ?[]const u8, rule: []const u8) bool {
+    const parsed = SpdxParser.parsePolicyRule(rule) orelse return false;
+    return switch (parsed) {
+        .wildcard => true,
+        .atom => |r| {
+            if (r.exc) |r_exc| {
+                const e = exc orelse return false;
+                if (!std.ascii.eqlIgnoreCase(e, r_exc)) return false;
+            }
+            if (std.ascii.eqlIgnoreCase(base, r.base)) return true;
+            return std.ascii.eqlIgnoreCase(stripSpdxModifiers(base), stripSpdxModifiers(r.base));
+        },
+    };
+}
+
+fn evalAtomInList(list: []const []u8, base: []const u8, exc: ?[]const u8) bool {
+    for (list) |entry| {
+        if (spdxAtomMatchesRule(base, exc, entry)) return true;
+    }
+    return false;
+}
+
+fn boolAnd(a: bool, b: bool) bool {
+    return a and b;
+}
+
+fn boolOr(a: bool, b: bool) bool {
+    return a or b;
 }
 
 fn spdxAllowedByList(spdx: []const u8, list: []const []u8) bool {
     if (list.len == 0) return false;
-    const trimmed = std.mem.trim(u8, spdx, " \t\r\n()");
-    if (indexOfIgnoreCase(trimmed, " OR ")) |or_idx| {
-        return spdxAllowedByList(trimmed[0..or_idx], list) or spdxAllowedByList(trimmed[or_idx + 4 ..], list);
-    }
-    if (indexOfIgnoreCase(trimmed, " AND ")) |and_idx| {
-        return spdxAllowedByList(trimmed[0..and_idx], list) and spdxAllowedByList(trimmed[and_idx + 5 ..], list);
-    }
-    if (std.mem.indexOfScalar(u8, trimmed, '/')) |sl| {
-        const lhs = trimmed[0..sl];
-        const rhs = trimmed[sl + 1 ..];
-        if (classifySingleSpdx(lhs) != .unknown_or_missing and classifySingleSpdx(rhs) != .unknown_or_missing) {
-            return spdxAllowedByList(lhs, list) or spdxAllowedByList(rhs, list);
-        }
-    }
-    for (list) |entry| {
-        if (spdxAtomMatchesRule(trimmed, entry)) return true;
-    }
-    return false;
+    return SpdxParser.eval(bool, spdx, list, evalAtomInList, boolAnd, boolOr) orelse false;
 }
 
 fn spdxDeniedByList(spdx: []const u8, list: []const []u8) bool {
     if (list.len == 0) return false;
-    const trimmed = std.mem.trim(u8, spdx, " \t\r\n()");
-    if (indexOfIgnoreCase(trimmed, " OR ")) |or_idx| {
-        return spdxDeniedByList(trimmed[0..or_idx], list) and spdxDeniedByList(trimmed[or_idx + 4 ..], list);
-    }
-    if (indexOfIgnoreCase(trimmed, " AND ")) |and_idx| {
-        return spdxDeniedByList(trimmed[0..and_idx], list) or spdxDeniedByList(trimmed[and_idx + 5 ..], list);
-    }
-    for (list) |entry| {
-        if (spdxAtomMatchesRule(trimmed, entry)) return true;
-    }
-    return false;
+    return SpdxParser.eval(bool, spdx, list, evalAtomInList, boolOr, boolAnd) orelse true;
 }
 
 fn indexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
@@ -321,36 +501,28 @@ fn classifySingleSpdx(raw: []const u8) LicenseCategory {
     return .unknown_or_missing;
 }
 
-/// Classifies an SPDX license ID or compound SPDX expression (`A OR B`, `A AND B`, `A WITH Exc`).
-/// - `A OR B` (dual-licensed): least restrictive alternative (consumer may choose the permissive license).
-/// - `A AND B` (mixed/conjunctive): most restrictive term (consumer must comply with all terms).
-pub fn classifySpdx(expr: []const u8) LicenseCategory {
-    const trimmed = std.mem.trim(u8, expr, " \t\r\n()");
-    if (trimmed.len == 0) return .unknown_or_missing;
-
-    if (indexOfIgnoreCase(trimmed, " OR ")) |or_idx| {
-        const lhs = classifySpdx(trimmed[0..or_idx]);
-        const rhs = classifySpdx(trimmed[or_idx + 4 ..]);
-        return if (lhs.restrictivenessRank() <= rhs.restrictivenessRank()) lhs else rhs;
-    }
-    if (indexOfIgnoreCase(trimmed, " AND ")) |and_idx| {
-        const lhs = classifySpdx(trimmed[0..and_idx]);
-        const rhs = classifySpdx(trimmed[and_idx + 5 ..]);
-        return if (lhs.restrictivenessRank() >= rhs.restrictivenessRank()) lhs else rhs;
-    }
-    // Also handle slash-separated dual licenses found in legacy Cargo.toml (`MIT/Apache-2.0`).
-    if (std.mem.indexOfScalar(u8, trimmed, '/')) |sl| {
-        const lhs = classifySpdx(trimmed[0..sl]);
-        const rhs = classifySpdx(trimmed[sl + 1 ..]);
-        if (lhs != .unknown_or_missing and rhs != .unknown_or_missing) {
-            return if (lhs.restrictivenessRank() <= rhs.restrictivenessRank()) lhs else rhs;
-        }
-    }
-    return classifySingleSpdx(trimmed);
+fn evalAtomCategory(_: void, base: []const u8, _: ?[]const u8) LicenseCategory {
+    return classifySingleSpdx(base);
 }
 
-pub fn spdxRequiresAttribution(spdx: []const u8) bool {
-    const base = stripSpdxModifiers(spdx);
+fn categoryAnd(lhs: LicenseCategory, rhs: LicenseCategory) LicenseCategory {
+    return if (lhs.restrictivenessRank() >= rhs.restrictivenessRank()) lhs else rhs;
+}
+
+fn categoryOr(lhs: LicenseCategory, rhs: LicenseCategory) LicenseCategory {
+    return if (lhs.restrictivenessRank() <= rhs.restrictivenessRank()) lhs else rhs;
+}
+
+/// Classifies an SPDX license ID or compound SPDX expression (`A OR B`, `A AND B`, `A WITH Exc`).
+/// Uses the single `SpdxParser` owner: parentheses group, `AND` binds tighter than `OR`,
+/// `A OR B` picks the least restrictive alternative, `A AND B` picks the most restrictive term,
+/// and malformed expressions fail closed as `.unknown_or_missing`.
+pub fn classifySpdx(expr: []const u8) LicenseCategory {
+    return SpdxParser.eval(LicenseCategory, expr, {}, evalAtomCategory, categoryAnd, categoryOr) orelse .unknown_or_missing;
+}
+
+fn evalAtomAttribution(_: void, base_raw: []const u8, _: ?[]const u8) bool {
+    const base = stripSpdxModifiers(base_raw);
     if (std.ascii.eqlIgnoreCase(base, "Unlicense") or
         std.ascii.eqlIgnoreCase(base, "CC0-1.0") or
         std.ascii.eqlIgnoreCase(base, "0BSD") or
@@ -362,7 +534,23 @@ pub fn spdxRequiresAttribution(spdx: []const u8) bool {
     return base.len > 0;
 }
 
+pub fn spdxRequiresAttribution(spdx: []const u8) bool {
+    if (std.mem.trim(u8, spdx, " \t\r\n").len == 0) return false;
+    return SpdxParser.eval(bool, spdx, {}, evalAtomAttribution, boolOr, boolAnd) orelse true;
+}
+
+fn earliestOptPos(a: ?usize, b: ?usize) ?usize {
+    if (a) |av| {
+        if (b) |bv| return @min(av, bv);
+        return av;
+    }
+    return b;
+}
+
 /// Fingerprints common LICENSE / COPYING file text into a canonical SPDX identifier.
+/// Copyleft licenses are checked fail-closed first; among permissive licenses, the
+/// earliest occurrence in the file wins so a primary MIT `LICENSE` that cross-references
+/// Apache-2.0 for third-party components classifies as `MIT` rather than `Apache-2.0`.
 pub fn fingerprintLicenseText(text: []const u8) ?[]const u8 {
     // Check explicit SPDX identifier inside license file first.
     if (extractSpdxFromHeader(text)) |id| {
@@ -386,47 +574,93 @@ pub fn fingerprintLicenseText(text: []const u8) ?[]const u8 {
     {
         return "MPL-2.0";
     }
-    if ((containsIgnoreCase(text, "Apache License") and containsIgnoreCase(text, "Version 2.0")) or
-        containsIgnoreCase(text, "www.apache.org/licenses/LICENSE-2.0"))
-    {
-        return "Apache-2.0";
-    }
-    if (containsIgnoreCase(text, "Boost Software License")) return "BSL-1.0";
-    if (containsIgnoreCase(text, "free and unencumbered software released into the public domain") or
-        containsIgnoreCase(text, "unlicense.org"))
-    {
-        return "Unlicense";
-    }
-    if (containsIgnoreCase(text, "Zero-Clause BSD") or
-        (containsIgnoreCase(text, "Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted") and
-            !containsIgnoreCase(text, "above copyright notice")))
-    {
-        return "0BSD";
-    }
-    if (containsIgnoreCase(text, "ISC License") or
-        containsIgnoreCase(text, "Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above copyright notice"))
-    {
-        return "ISC";
-    }
-    if (containsIgnoreCase(text, "zlib License") or
-        (containsIgnoreCase(text, "This software is provided 'as-is'") and containsIgnoreCase(text, "Altered source versions must be plainly marked")))
-    {
-        return "Zlib";
-    }
-    if (containsIgnoreCase(text, "MIT License") or
-        (containsIgnoreCase(text, "Permission is hereby granted, free of charge") and containsIgnoreCase(text, "without restriction")))
-    {
-        return "MIT";
-    }
-    if (containsIgnoreCase(text, "Redistribution and use in source and binary forms")) {
-        if (containsIgnoreCase(text, "Neither the name of") or containsIgnoreCase(text, "nor the names of its contributors")) {
-            return "BSD-3-Clause";
+
+    // Permissive licenses: select the earliest match in the file so trailing cross-references
+    // (e.g., an MIT `LICENSE` noting third-party Apache-2.0 components) do not override the
+    // document's primary license.
+    var best_pos: ?usize = null;
+    var best_spdx: ?[]const u8 = null;
+
+    const consider = struct {
+        fn update(pos_opt: ?usize, spdx: []const u8, cur_pos: *?usize, cur_spdx: *?[]const u8) void {
+            const p = pos_opt orelse return;
+            if (cur_pos.* == null or p < cur_pos.*.?) {
+                cur_pos.* = p;
+                cur_spdx.* = spdx;
+            }
         }
-        return "BSD-2-Clause";
+    }.update;
+
+    const apache_pos: ?usize = blk_ap: {
+        const hdr = if (containsIgnoreCase(text, "Version 2.0")) indexOfIgnoreCase(text, "Apache License") else null;
+        const url = indexOfIgnoreCase(text, "www.apache.org/licenses/LICENSE-2.0");
+        break :blk_ap earliestOptPos(hdr, url);
+    };
+    consider(apache_pos, "Apache-2.0", &best_pos, &best_spdx);
+    consider(indexOfIgnoreCase(text, "Boost Software License"), "BSL-1.0", &best_pos, &best_spdx);
+    consider(
+        earliestOptPos(
+            indexOfIgnoreCase(text, "free and unencumbered software released into the public domain"),
+            indexOfIgnoreCase(text, "unlicense.org"),
+        ),
+        "Unlicense",
+        &best_pos,
+        &best_spdx,
+    );
+    const bsd0_pos: ?usize = blk_0bsd: {
+        const named = indexOfIgnoreCase(text, "Zero-Clause BSD");
+        const body = if (!containsIgnoreCase(text, "above copyright notice"))
+            indexOfIgnoreCase(text, "Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted")
+        else
+            null;
+        break :blk_0bsd earliestOptPos(named, body);
+    };
+    consider(bsd0_pos, "0BSD", &best_pos, &best_spdx);
+    consider(
+        earliestOptPos(
+            indexOfIgnoreCase(text, "ISC License"),
+            indexOfIgnoreCase(text, "Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above copyright notice"),
+        ),
+        "ISC",
+        &best_pos,
+        &best_spdx,
+    );
+    const zlib_pos: ?usize = blk_zlib: {
+        const named = indexOfIgnoreCase(text, "zlib License");
+        const body = if (containsIgnoreCase(text, "Altered source versions must be plainly marked"))
+            indexOfIgnoreCase(text, "This software is provided 'as-is'")
+        else
+            null;
+        break :blk_zlib earliestOptPos(named, body);
+    };
+    consider(zlib_pos, "Zlib", &best_pos, &best_spdx);
+    const mit_pos: ?usize = blk_mit: {
+        const named = indexOfIgnoreCase(text, "MIT License");
+        const body = if (containsIgnoreCase(text, "without restriction"))
+            indexOfIgnoreCase(text, "Permission is hereby granted, free of charge")
+        else
+            null;
+        break :blk_mit earliestOptPos(named, body);
+    };
+    consider(mit_pos, "MIT", &best_pos, &best_spdx);
+    if (indexOfIgnoreCase(text, "Redistribution and use in source and binary forms")) |bsd_pos| {
+        const bsd_id = if (containsIgnoreCase(text, "Neither the name of") or containsIgnoreCase(text, "nor the names of its contributors"))
+            "BSD-3-Clause"
+        else
+            "BSD-2-Clause";
+        consider(bsd_pos, bsd_id, &best_pos, &best_spdx);
     }
-    if (containsIgnoreCase(text, "CC0 1.0 Universal") or containsIgnoreCase(text, "Creative Commons Zero")) {
-        return "CC0-1.0";
-    }
+    consider(
+        earliestOptPos(
+            indexOfIgnoreCase(text, "CC0 1.0 Universal"),
+            indexOfIgnoreCase(text, "Creative Commons Zero"),
+        ),
+        "CC0-1.0",
+        &best_pos,
+        &best_spdx,
+    );
+    if (best_spdx) |spdx| return spdx;
+
     if (containsIgnoreCase(text, "NonCommercial") or
         containsIgnoreCase(text, "non-commercial use only") or
         containsIgnoreCase(text, "Non-Commercial"))
@@ -498,9 +732,9 @@ pub fn isNoticeFileName(name: []const u8) bool {
 
 fn isSourceFileForSpdxScan(name: []const u8) bool {
     const exts = [_][]const u8{
-        ".zig", ".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx",
-        ".m", ".mm", ".metal", ".rs", ".py", ".js", ".ts", ".mjs", ".cjs",
-        ".sh", ".bash", ".cu", ".cuh", ".hip", ".swift", ".cmake", ".mk", ".txt",
+        ".zig", ".c",    ".h",     ".cpp", ".cc",  ".cxx",   ".hpp",   ".hh",  ".hxx",
+        ".m",   ".mm",   ".metal", ".rs",  ".py",  ".js",    ".ts",    ".mjs", ".cjs",
+        ".sh",  ".bash", ".cu",    ".cuh", ".hip", ".swift", ".cmake", ".mk",  ".txt",
     };
     if (std.ascii.eqlIgnoreCase(name, "CMakeLists.txt") or std.ascii.eqlIgnoreCase(name, "Makefile")) return true;
     for (exts) |ext| {
@@ -982,6 +1216,8 @@ pub fn checkPackageLicense(
     // 2. Scan top-level directory for `LICENSE*`, `COPYING*`, `UNLICENSE*`, `NOTICE*`, and ecosystem manifests.
     var root_has_mit = false;
     var root_has_apache = false;
+    var root_has_named_mit = false;
+    var root_has_named_apache = false;
 
     if (dir.iterate()) |it_val| {
         var it = it_val;
@@ -1002,8 +1238,18 @@ pub fn checkPackageLicense(
                     defer allocator.free(ltxt);
                     const fp = fingerprintLicenseText(ltxt) orelse "UNKNOWN";
                     try report.addFinding(child, fp, false);
-                    if (std.ascii.eqlIgnoreCase(fp, "MIT")) root_has_mit = true;
-                    if (std.ascii.eqlIgnoreCase(fp, "Apache-2.0")) root_has_apache = true;
+                    if (std.ascii.eqlIgnoreCase(fp, "MIT")) {
+                        root_has_mit = true;
+                        if (std.ascii.eqlIgnoreCase(name, "LICENSE-MIT")) root_has_named_mit = true;
+                    }
+                    if (std.ascii.eqlIgnoreCase(fp, "Apache-2.0")) {
+                        root_has_apache = true;
+                        if (std.ascii.eqlIgnoreCase(name, "LICENSE-APACHE") or
+                            std.ascii.eqlIgnoreCase(name, "LICENSE-APACHE-2.0"))
+                        {
+                            root_has_named_apache = true;
+                        }
+                    }
                 } else |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                 }
@@ -1058,9 +1304,14 @@ pub fn checkPackageLicense(
     // 3. Scan all source files recursively for `SPDX-License-Identifier:` headers.
     try scanSourceSpdxHeadersRec(allocator, &report, &manifest_err_path, &manifest_err_reason, dir, 0);
 
-    // 4. Determine primary license summary (handling dual-license `LICENSE-MIT` + `LICENSE-APACHE` cleanly).
+    // 4. Determine primary license summary:
+    //    - Rust-style `LICENSE-MIT` + `LICENSE-APACHE*` (with or without a generic `LICENSE`
+    //      explaining the dual license) is dual-licensed (`MIT OR Apache-2.0`).
+    //    - A primary `LICENSE` (MIT) alongside `LICENSE-APACHE*` without `LICENSE-MIT`
+    //      (e.g. third-party components) is conjunctive (`MIT AND Apache-2.0`).
     if (root_has_mit and root_has_apache) {
-        report.primary_license = try allocator.dupe(u8, "MIT OR Apache-2.0");
+        const is_rust_dual = root_has_named_mit and root_has_named_apache;
+        report.primary_license = try allocator.dupe(u8, if (is_rust_dual) "MIT OR Apache-2.0" else "MIT AND Apache-2.0");
         report.primary_category = .permissive;
     }
     if (report.primary_license == null) {
@@ -1099,7 +1350,11 @@ pub fn checkPackageLicense(
         }
         for (report.findings.items) |f| {
             if (pol.isExplicitlyDenied(f.spdx)) {
-                try report.setBlocked(f.path, f.spdx, "explicitly denied by licenses.deny");
+                const reason = if (SpdxParser.isValid(f.spdx))
+                    "explicitly denied by licenses.deny"
+                else
+                    "license expression could not be parsed for licenses.deny verification (fail-closed)";
+                try report.setBlocked(f.path, f.spdx, reason);
                 break;
             }
             if (allow_all) continue;
@@ -1295,19 +1550,58 @@ fn collectMatchingFilesSorted(
     return names;
 }
 
-fn writeCopyrightLines(w: *std.Io.Writer, text: []const u8) !void {
-    var wrote_any = false;
+fn isAttributionCopyrightLine(line: []const u8) bool {
+    if (line.len == 0 or line.len > 200) return false;
+    // Exclude Apache-2.0 appendix and generic template placeholders.
+    if (containsIgnoreCase(line, "[yyyy]") or
+        containsIgnoreCase(line, "[name of copyright owner]") or
+        containsIgnoreCase(line, "[year]") or
+        containsIgnoreCase(line, "[fullname]"))
+    {
+        return false;
+    }
+    var s = line;
+    while (s.len > 0) {
+        if (std.mem.startsWith(u8, s, "//") or std.mem.startsWith(u8, s, "/*")) {
+            s = std.mem.trimStart(u8, s[2..], " \t");
+        } else if (std.ascii.startsWithIgnoreCase(s, "(c)")) {
+            s = std.mem.trimStart(u8, s[3..], " \t");
+        } else if (std.mem.startsWith(u8, s, "\xC2\xA9")) {
+            s = std.mem.trimStart(u8, s[2..], " \t");
+        } else if (s[0] == '-' or s[0] == '*' or s[0] == '#') {
+            s = std.mem.trimStart(u8, s[1..], " \t");
+        } else break;
+    }
+    if (s.len == 0) return false;
+    const is_cp = std.ascii.startsWithIgnoreCase(s, "Copyright") or
+        std.ascii.startsWithIgnoreCase(s, "Portions Copyright");
+    if (!is_cp) return false;
+    // Exclude Apache/MIT license prose headings that begin with "Copyright License/Owner/notice".
+    if (std.ascii.startsWithIgnoreCase(s, "Copyright License") or
+        std.ascii.startsWithIgnoreCase(s, "Copyright Owner") or
+        std.ascii.startsWithIgnoreCase(s, "Copyright notice"))
+    {
+        return false;
+    }
+    return true;
+}
+
+fn collectCopyrightLines(
+    allocator: Allocator,
+    text: []const u8,
+    seen: *std.StringHashMapUnmanaged(void),
+    out: *std.ArrayListUnmanaged([]u8),
+) Allocator.Error!void {
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw_line| {
         const line = std.mem.trim(u8, raw_line, " \t\r");
-        if (line.len == 0 or line.len > 200) continue;
-        if (containsIgnoreCase(line, "Copyright")) {
-            if (!wrote_any) {
-                try w.writeAll("- Attribution:\n");
-                wrote_any = true;
-            }
-            try w.print("  - {s}\n", .{line});
-        }
+        if (!isAttributionCopyrightLine(line)) continue;
+        if (seen.contains(line)) continue;
+        try out.ensureUnusedCapacity(allocator, 1);
+        const owned = try allocator.dupe(u8, line);
+        errdefer allocator.free(owned);
+        try seen.put(allocator, owned, {});
+        out.appendAssumeCapacity(owned);
     }
 }
 
@@ -1457,11 +1751,18 @@ pub fn generateNotices(
             license_files.deinit(allocator);
         }
 
-        // Emit extracted copyright lines from license/notice files.
+        // Emit one deduplicated `- Attribution:` section across all LICENSE and NOTICE files.
+        var attribution_lines: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (attribution_lines.items) |l| allocator.free(l);
+            attribution_lines.deinit(allocator);
+        }
+        var attribution_seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer attribution_seen.deinit(allocator);
         for (license_files.items) |fname| {
             if (d.readRegularPrefix(fname, 64 * 1024)) |txt| {
                 defer allocator.free(txt);
-                try writeCopyrightLines(w, txt);
+                try collectCopyrightLines(allocator, txt, &attribution_seen, &attribution_lines);
             } else |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
             }
@@ -1469,9 +1770,15 @@ pub fn generateNotices(
         for (notice_files.items) |fname| {
             if (d.readRegularPrefix(fname, 64 * 1024)) |txt| {
                 defer allocator.free(txt);
-                try writeCopyrightLines(w, txt);
+                try collectCopyrightLines(allocator, txt, &attribution_seen, &attribution_lines);
             } else |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
+            }
+        }
+        if (attribution_lines.items.len > 0) {
+            try w.writeAll("- Attribution:\n");
+            for (attribution_lines.items) |line| {
+                try w.print("  - {s}\n", .{line});
             }
         }
 
