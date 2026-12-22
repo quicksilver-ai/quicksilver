@@ -115,11 +115,12 @@ int qs_backend_plugin_init(const LegacyVTable **out_vtable, uint32_t *out_abi_ve
     return 0;
 }
 EOF
+mkdir -p "$tmp/fake_abi2"
 "$CC" -shared -fPIC -std=c11 -Wall -Wextra -Werror \
-  "$tmp/fake_abi2_metal.c" -o "$tmp/libfake_abi2_metal$dylib_ext"
-env -u QUICKSILVER_BACKEND_PATH "$guard" --expect-abi-mismatch "$tmp/libfake_abi2_metal$dylib_ext"
+  "$tmp/fake_abi2_metal.c" -o "$tmp/fake_abi2/libquickmetal$dylib_ext"
+env -u QUICKSILVER_BACKEND_PATH "$guard" --expect-abi-mismatch "$tmp/fake_abi2/libquickmetal$dylib_ext"
 # Verify `--` end-of-options separator works (fails with exit 2 without `--` handling).
-env -u QUICKSILVER_BACKEND_PATH "$guard" --expect-abi-mismatch -- "$tmp/libfake_abi2_metal$dylib_ext"
+env -u QUICKSILVER_BACKEND_PATH "$guard" --expect-abi-mismatch -- "$tmp/fake_abi2/libquickmetal$dylib_ext"
 if env -u QUICKSILVER_BACKEND_PATH "$guard" --expect-abi-mismatch "$tmp/does-not-exist$dylib_ext" >/dev/null 2>&1; then
   echo "metal-plugin-abi-guard --expect-abi-mismatch accepted a non-PluginAbiMismatch error" >&2
   exit 1
