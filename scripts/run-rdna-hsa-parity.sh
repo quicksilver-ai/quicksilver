@@ -33,7 +33,9 @@ SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SO
 CHIP="gfx1151"
 PARITY_BIN="${ROOT_DIR}/zig-out/bin/qs-rdna-hsa-parity"
 HSA_LIB=""
+RESOLVED_HSA_LIB=""
 EXPECTED_SAMP_TOPK_SHA=""
+EXPECTED_SAMP_TOPK_FLAG=""
 EXPECTED_Q8_SHA=""
 EXPECTED_ATTN_TOPK_SHA=""
 OUT_DIR=""
@@ -58,11 +60,13 @@ usage: scripts/run-rdna-hsa-parity.sh \
   [--preflight-only]
 
 Notes:
-  --expected-topk-sha256 is accepted as an alias for --expected-samp-topk-sha256.
+  --expected-topk-sha256 is accepted as an alias for --expected-samp-topk-sha256
+  (supplying both flags is rejected).
   --kernel-timeout-sec sets the outer per-kernel `timeout` limit in seconds (default: 60).
-  --preflight-only checks host OS, /dev/kfd, KFD GPU topology, direct ROCr HSA library,
-  `timeout`, pinned LLVM AOT toolchain, parity binary, kernel sources, and output directory,
-  then exits without compiling or dispatching any GPU work.
+  --preflight-only checks host OS, /dev/kfd access, direct ROCr HSA library, `timeout`,
+  pinned LLVM AOT toolchain, parity binary, kernel sources, and output directory, then exits
+  without compiling or dispatching any GPU work. GPU ISA matching is owned by the HSA
+  runtime inside `qs-rdna-hsa-parity` (`UnexpectedGpuIsa`).
 EOF
     exit 2
 }
@@ -82,9 +86,31 @@ parse_args() {
             --chip) CHIP="$2"; shift 2 ;;
             --parity-bin) PARITY_BIN="$2"; shift 2 ;;
             --hsa-lib) HSA_LIB="$2"; shift 2 ;;
-            --expected-samp-topk-sha256|--expected-topk-sha256) EXPECTED_SAMP_TOPK_SHA="$2"; shift 2 ;;
-            --expected-q8-sha256) EXPECTED_Q8_SHA="$2"; shift 2 ;;
-            --expected-attn-topk-sha256) EXPECTED_ATTN_TOPK_SHA="$2"; shift 2 ;;
+            --expected-samp-topk-sha256|--expected-topk-sha256)
+                if [ -n "$EXPECTED_SAMP_TOPK_FLAG" ]; then
+                    echo "[run-rdna-hsa-parity] ERROR: duplicate/conflicting flag '$1' (already set by '${EXPECTED_SAMP_TOPK_FLAG}')" >&2
+                    exit 2
+                fi
+                EXPECTED_SAMP_TOPK_FLAG="$1"
+                EXPECTED_SAMP_TOPK_SHA="$2"
+                shift 2
+                ;;
+            --expected-q8-sha256)
+                if [ -n "$EXPECTED_Q8_SHA" ]; then
+                    echo "[run-rdna-hsa-parity] ERROR: duplicate flag '--expected-q8-sha256'" >&2
+                    exit 2
+                fi
+                EXPECTED_Q8_SHA="$2"
+                shift 2
+                ;;
+            --expected-attn-topk-sha256)
+                if [ -n "$EXPECTED_ATTN_TOPK_SHA" ]; then
+                    echo "[run-rdna-hsa-parity] ERROR: duplicate flag '--expected-attn-topk-sha256'" >&2
+                    exit 2
+                fi
+                EXPECTED_ATTN_TOPK_SHA="$2"
+                shift 2
+                ;;
             --seed) SEED="$2"; shift 2 ;;
             --kernel-timeout-sec) KERNEL_TIMEOUT_SEC="$2"; shift 2 ;;
             --out-dir) OUT_DIR="$2"; shift 2 ;;
@@ -99,20 +125,24 @@ parse_args() {
         exit 2
     fi
 
+    if [ -n "$HSA_LIB" ] && [[ "$HSA_LIB" != /* ]]; then
+        echo "[run-rdna-hsa-parity] ERROR: --hsa-lib must be an absolute path (got '${HSA_LIB}')" >&2
+        exit 2
+    fi
+
     if [ "$PREFLIGHT_ONLY" -eq 0 ]; then
         if [ -z "$EXPECTED_SAMP_TOPK_SHA" ] || [ -z "$EXPECTED_Q8_SHA" ] || [ -z "$EXPECTED_ATTN_TOPK_SHA" ]; then
             usage
         fi
-        validate_sha64 "--expected-samp-topk-sha256" "$EXPECTED_SAMP_TOPK_SHA"
+        validate_sha64 "$EXPECTED_SAMP_TOPK_FLAG" "$EXPECTED_SAMP_TOPK_SHA"
         validate_sha64 "--expected-q8-sha256" "$EXPECTED_Q8_SHA"
         validate_sha64 "--expected-attn-topk-sha256" "$EXPECTED_ATTN_TOPK_SHA"
     fi
 
     case "$CHIP" in
-        gfx1151) EXPECTED_KFD_GFX_VER="110501" ;;
-        gfx1201) EXPECTED_KFD_GFX_VER="120001" ;;
+        gfx1151) ;;
         *)
-            echo "[run-rdna-hsa-parity] ERROR: unsupported chip '${CHIP}' (supported: gfx1151, gfx1201)" >&2
+            echo "[run-rdna-hsa-parity] ERROR: unsupported chip '${CHIP}' (supported: gfx1151)" >&2
             exit 2
             ;;
     esac
@@ -186,22 +216,7 @@ preflight_check() {
         exit 3
     fi
 
-    local found_gfx_node=""
-    local prop
-    for prop in /sys/class/kfd/kfd/topology/nodes/*/properties; do
-        [ -r "$prop" ] || continue
-        if grep -Eq "^gfx_target_version[[:space:]]+${EXPECTED_KFD_GFX_VER}$" "$prop"; then
-            found_gfx_node="$(dirname "$prop")"
-            break
-        fi
-    done
-    if [ -z "$found_gfx_node" ]; then
-        echo "[run-rdna-hsa-parity] PREFLIGHT FAIL: no KFD GPU node with gfx_target_version=${EXPECTED_KFD_GFX_VER} (${CHIP}) found under /sys/class/kfd/kfd/topology/nodes" >&2
-        exit 3
-    fi
-
-    local resolved_hsa=""
-    if ! resolved_hsa="$(resolve_hsa_lib)"; then
+    if ! RESOLVED_HSA_LIB="$(resolve_hsa_lib)"; then
         echo "[run-rdna-hsa-parity] PREFLIGHT FAIL: direct ROCr libhsa-runtime64.so not found (pass --hsa-lib; HIP runtime is not used)" >&2
         exit 3
     fi
@@ -244,10 +259,8 @@ preflight_check() {
         echo "status=PASS"
         echo "timestamp_utc=${RUN_TS}"
         echo "chip=${CHIP}"
-        echo "kfd_gfx_target_version=${EXPECTED_KFD_GFX_VER}"
-        echo "kfd_node=${found_gfx_node}"
         echo "kernel_release=$(uname -r)"
-        echo "hsa_lib=${resolved_hsa}"
+        echo "hsa_lib=${RESOLVED_HSA_LIB}"
         echo "loader=direct_rocr_hsa_no_hip"
         echo "clang_version=${CLANG_VER}"
         echo "parity_bin=${PARITY_BIN}"
@@ -259,7 +272,7 @@ preflight_check() {
         echo "batch_kernels=k_qsa_samp_topk,qs_fmt_quant_q8_1_f32,k_qsa_topk"
     } > "$PREFLIGHT_FILE"
 
-    echo "[run-rdna-hsa-parity] preflight=PASS chip=${CHIP} kfd_node=${found_gfx_node} hsa_lib=${resolved_hsa} clang_version=${CLANG_VER} kernel_timeout_sec=${KERNEL_TIMEOUT_SEC} out_dir=${OUT_DIR}"
+    echo "[run-rdna-hsa-parity] preflight=PASS chip=${CHIP} hsa_lib=${RESOLVED_HSA_LIB} clang_version=${CLANG_VER} kernel_timeout_sec=${KERNEL_TIMEOUT_SEC} out_dir=${OUT_DIR}"
 }
 
 build_batch_hsacos() {
@@ -360,8 +373,11 @@ run_one() {
 }
 
 run_batch() {
-    EXTRA_ARGS=()
-    if [ -n "$HSA_LIB" ]; then EXTRA_ARGS+=(--hsa-lib "$HSA_LIB"); fi
+    if [ -z "$RESOLVED_HSA_LIB" ]; then
+        echo "[run-rdna-hsa-parity] ERROR: RESOLVED_HSA_LIB is unset (preflight_check must run first)" >&2
+        exit 1
+    fi
+    EXTRA_ARGS=(--hsa-lib "$RESOLVED_HSA_LIB")
     if [ -n "$SEED" ]; then EXTRA_ARGS+=(--seed "$SEED"); fi
 
     mkdir -p "$OUT_DIR"
