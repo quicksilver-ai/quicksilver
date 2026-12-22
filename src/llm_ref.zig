@@ -645,6 +645,72 @@ pub fn greedyArgmax(comptime T: type, logits: []const T, ids: []i32, vals: []f32
     }
 }
 
+/// Total order key for an IEEE-754 `f32` bit pattern used by `greedyArgmaxPartials`
+/// (single-owner match for `qs_llm_argmax_partials_f32`):
+/// - Every `NaN` maps to `0` (loses to every non-NaN, including `-inf` = `0x007fffff`).
+/// - `-0.0` and `+0.0` both map to `0x80000000` (tie on value).
+/// - All other finite and infinite values preserve exact IEEE-754 numerical order,
+///   including subnormals.
+pub fn argmaxPartialsOrd(bits: u32) u32 {
+    const mag = bits & 0x7fff_ffff;
+    if (mag > 0x7f80_0000) return 0;
+    if (mag == 0) return 0x8000_0000;
+    return if ((bits & 0x8000_0000) != 0) ~bits else (bits ^ 0x8000_0000);
+}
+
+/// Strict total order on `(ord, id, raw_bits)` for `greedyArgmaxPartials`:
+/// higher `ord` wins; value ties break to lowest `id`; duplicate-`id` ties (`+0.0` vs `-0.0`,
+/// or distinct NaN payloads with identical `id`) break to lowest raw `u32` bit pattern
+/// (`+0.0` = `0x00000000` beats `-0.0` = `0x80000000`).
+pub fn argmaxPartialsBeats(
+    ord_a: u32,
+    id_a: u32,
+    bits_a: u32,
+    ord_b: u32,
+    id_b: u32,
+    bits_b: u32,
+) bool {
+    if (ord_a != ord_b) return ord_a > ord_b;
+    if (id_a != id_b) return id_a < id_b;
+    return bits_a < bits_b;
+}
+
+/// Deterministic reduction of `[b, n]` `(f32 val, u32 id)` argmax partials into
+/// `out_id[b]` and `out_val[b]` matching `qs_llm_argmax_partials_f32`.
+/// Total, associative, and commutative across ties, `-0.0/+0.0`, `NaN`, and `±inf`.
+pub fn greedyArgmaxPartials(
+    pval: []const f32,
+    pid: []const u32,
+    out_id: []u32,
+    out_val: []f32,
+    b: usize,
+    n: usize,
+) Error!void {
+    if (n == 0) return Error.InvalidShape;
+    const total = std.math.mul(usize, b, n) catch return Error.InvalidShape;
+    if (pval.len < total or pid.len < total or out_id.len < b or out_val.len < b) {
+        return Error.InvalidShape;
+    }
+    for (0..b) |bi| {
+        const base = bi * n;
+        var best_bits: u32 = @bitCast(pval[base]);
+        var best_ord: u32 = argmaxPartialsOrd(best_bits);
+        var best_id: u32 = pid[base];
+        for (1..n) |ni| {
+            const bits: u32 = @bitCast(pval[base + ni]);
+            const ord: u32 = argmaxPartialsOrd(bits);
+            const id: u32 = pid[base + ni];
+            if (argmaxPartialsBeats(ord, id, bits, best_ord, best_id, best_bits)) {
+                best_ord = ord;
+                best_id = id;
+                best_bits = bits;
+            }
+        }
+        out_id[bi] = best_id;
+        out_val[bi] = @bitCast(best_bits);
+    }
+}
+
 pub const MoeRouteConfig = struct {
     top_k: u32,
     use_sigmoid: bool = false,
