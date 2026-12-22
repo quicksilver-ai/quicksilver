@@ -5763,3 +5763,83 @@ test "#225 Part 3: off-owner-thread Step.wait() and Step.finish() return Busy an
     _ = try ledger.end(seq, 0, null);
     try ledger.close();
 }
+
+test "runtime lifetime #777 (D2): Context.id is strictly monotonic and non-zero" {
+    const id1 = qs.Context.nextId();
+    const id2 = qs.Context.nextId();
+    const id3 = qs.Context.nextId();
+    try std.testing.expect(id1 != 0);
+    try std.testing.expect(id2 > id1);
+    try std.testing.expect(id3 > id2);
+
+    var dev_vt = FakeBackend.vt_with_handler;
+    const DevMock = struct {
+        fn devInit(_: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*anyopaque {
+            out_info.* = .{
+                .max_buffer_bytes = 64 * 1024 * 1024,
+                .recommended_working_set_bytes = 64 * 1024 * 1024,
+                .has_unified_memory = true,
+            };
+            return @ptrFromInt(0x3000);
+        }
+        fn devRelease(_: *anyopaque) void {}
+        fn streamCreate(_: *anyopaque) Error!*anyopaque {
+            return @ptrFromInt(0x3100);
+        }
+        fn streamRelease(_: *anyopaque) void {}
+    };
+    dev_vt.deviceInitDefault = DevMock.devInit;
+    dev_vt.deviceRelease = DevMock.devRelease;
+    dev_vt.streamCreate = DevMock.streamCreate;
+    dev_vt.streamRelease = DevMock.streamRelease;
+
+    const facts = try sharedFakeFacts();
+    var c1 = try qs.Context.initForTest(std.testing.allocator, &dev_vt, facts);
+    defer c1.deinit();
+    var c2 = try qs.Context.initForTest(std.testing.allocator, &dev_vt, facts);
+    defer c2.deinit();
+    try std.testing.expect(c1.id > id3);
+    try std.testing.expect(c2.id > c1.id);
+}
+
+test "runtime lifetime #777 (D2/T4): SlabPool.acquireImpl pins heap core and HoldContext across flush unlock" {
+    FakeBackend.reset();
+    const dev: qs.Device = .{
+        .vt = &FakeBackend.vt_with_handler,
+        .raw = @ptrFromInt(0x1000),
+        .info = .{ .backend = .metal },
+        .env = try qs.config.snapshot(),
+        .facts = try sharedFakeFacts(),
+    };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+    const hc = try createQueueHc(stream);
+    defer hc.destroy();
+
+    const pool = try qs.pool.SlabPool.createHeapForTest(std.testing.allocator, dev, stream, hc);
+
+    var active_bytes: std.atomic.Value(usize) = .init(32 * 1024 * 1024);
+    var mem_limit: std.atomic.Value(usize) = .init(16 * 1024 * 1024);
+    const FlushCtx = struct {
+        pool: *qs.pool.SlabPool,
+        flush_called: bool = false,
+        poisoned_in_flush: bool = true,
+        fn onFlush(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.flush_called = true;
+            // Trigger teardown while acquireImpl has unlocked `self.mu`.
+            // With #777 D2 (`checked_out += 1` held across unlock), deinit marks `closed`
+            // without freeing/poisoning `pool`; without it, `pool` is destroyed mid-call!
+            self.pool.deinit();
+            self.poisoned_in_flush = self.pool.isPoisonedForTest();
+        }
+    };
+    var fctx: FlushCtx = .{ .pool = pool };
+    pool.setBackpressure(&active_bytes, &mem_limit, @ptrCast(&fctx), FlushCtx.onFlush);
+
+    // 16 MiB miss triggers backpressure -> flush_fn -> pool.deinit() while unlocked.
+    try std.testing.expectError(Error.OutOfMemory, pool.acquireForGpu(16 * 1024 * 1024));
+    try std.testing.expect(fctx.flush_called);
+    try std.testing.expect(!fctx.poisoned_in_flush);
+    // After acquireImpl unwinds, decrements checked_out to 0, unlocks, and destroys core:
+    try std.testing.expect(pool.isPoisonedForTest());
+}

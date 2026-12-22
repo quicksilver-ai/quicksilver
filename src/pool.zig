@@ -432,8 +432,10 @@ pub const SlabPool = struct {
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
             if (self.closed) return types.Error.OutOfMemory;
             alloc_hc = self.alloc_hold_ctx;
+            alloc_hc.retain();
             self.checked_out += 1;
         }
+        defer alloc_hc.unref();
         errdefer {
             var destroy_core = false;
             {
@@ -594,19 +596,27 @@ pub const SlabPool = struct {
         mode: AcquireMode,
     ) types.Error!PooledBuf {
         const class_opt = sizeClassFor(min_bytes);
-        var alloc_hc: *hold.HoldContext = undefined;
+        var alloc_hc: ?*hold.HoldContext = null;
+        defer if (alloc_hc) |hc| hc.unref();
+
+        var destroy_core_on_exit = false;
+        defer if (destroy_core_on_exit) self.destroyCore();
 
         {
             _ = std.c.pthread_mutex_lock(&self.mu);
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
 
             if (self.closed) return types.Error.OutOfMemory;
-            alloc_hc = self.alloc_hold_ctx;
-            const is_faulted = alloc_hc.isFaulted();
+            const hc = self.alloc_hold_ctx;
+            hc.retain();
+            alloc_hc = hc;
+            // Pin `self` against concurrent `closeAndRelease()` (`#777` D2) across any unlock
+            // window (`ffn`, `waitForDropAfter`, and backend `Buffer.alloc*`).
+            self.checked_out += 1;
+            const is_faulted = hc.isFaulted();
 
             if (class_opt) |cidx| {
                 if (self.tryPopFromBucketLocked(cidx, mode, is_faulted)) |hit| {
-                    self.checked_out += 1;
                     return hit;
                 }
             }
@@ -615,7 +625,6 @@ pub const SlabPool = struct {
             const is_wide_req = (self.wide_floor > 0 and min_bytes >= self.wide_floor);
             if (is_wide_req) {
                 if (self.tryAcquireWideLocked(min_bytes, mode, is_faulted)) |hit| {
-                    self.checked_out += 1;
                     return hit;
                 }
             }
@@ -626,7 +635,7 @@ pub const SlabPool = struct {
             const miss_bytes = if (class_opt) |cidx| CLASS_SIZES[cidx] else min_bytes;
             var target = self.computeMissEvictTargetLocked(class_opt, miss_bytes);
 
-            const evict_target0 = target -| alloc_hc.inflightDeadBytes();
+            const evict_target0 = target -| hc.inflightDeadBytes();
             if (self.live_pooled_bytes > evict_target0) {
                 self.evictToLimitLocked(evict_target0);
             }
@@ -641,9 +650,8 @@ pub const SlabPool = struct {
                     self.backpressure_enabled and
                     !self.closed and
                     (self.overMemoryPressureLocked(miss_bytes) or
-                        (self.live_pooled_bytes +| alloc_hc.inflightDeadBytes()) > target))
+                        (self.live_pooled_bytes +| hc.inflightDeadBytes()) > target))
                 {
-                    const hc = self.alloc_hold_ctx;
                     if (hc.inflightHandlers() == 0) {
                         if (!flushed_once) {
                             if (self.flush_fn) |ffn| {
@@ -652,16 +660,18 @@ pub const SlabPool = struct {
                                     _ = std.c.pthread_mutex_unlock(&self.mu);
                                     ffn(fctx);
                                     _ = std.c.pthread_mutex_lock(&self.mu);
-                                    if (self.closed) return types.Error.OutOfMemory;
+                                    if (self.closed) {
+                                        self.checked_out -= 1;
+                                        destroy_core_on_exit = self.is_heap_core and (self.checked_out == 0);
+                                        return types.Error.OutOfMemory;
+                                    }
                                     if (class_opt) |cidx| {
                                         if (self.tryPopFromBucketLocked(cidx, mode, hc.isFaulted())) |hit| {
-                                            self.checked_out += 1;
                                             return hit;
                                         }
                                     }
                                     if (is_wide_req and self.wide_floor > 0 and min_bytes >= self.wide_floor) {
                                         if (self.tryAcquireWideLocked(min_bytes, mode, hc.isFaulted())) |hit| {
-                                            self.checked_out += 1;
                                             return hit;
                                         }
                                     }
@@ -673,12 +683,14 @@ pub const SlabPool = struct {
                     }
 
                     const seen = hc.dropEpoch();
-                    hc.retain();
                     _ = std.c.pthread_mutex_unlock(&self.mu);
                     const dropped = hc.waitForDropAfter(seen);
-                    hc.unref();
                     _ = std.c.pthread_mutex_lock(&self.mu);
-                    if (self.closed) return types.Error.OutOfMemory;
+                    if (self.closed) {
+                        self.checked_out -= 1;
+                        destroy_core_on_exit = self.is_heap_core and (self.checked_out == 0);
+                        return types.Error.OutOfMemory;
+                    }
 
                     waits += 1;
                     if (dropped) {
@@ -688,18 +700,16 @@ pub const SlabPool = struct {
                     target = self.computeMissEvictTargetLocked(class_opt, miss_bytes);
 
                     if (class_opt) |cidx| {
-                        if (self.tryPopFromBucketLocked(cidx, mode, alloc_hc.isFaulted())) |hit| {
-                            self.checked_out += 1;
+                        if (self.tryPopFromBucketLocked(cidx, mode, hc.isFaulted())) |hit| {
                             return hit;
                         }
                     }
                     if (is_wide_req and self.wide_floor > 0 and min_bytes >= self.wide_floor) {
-                        if (self.tryAcquireWideLocked(min_bytes, mode, alloc_hc.isFaulted())) |hit| {
-                            self.checked_out += 1;
+                        if (self.tryAcquireWideLocked(min_bytes, mode, hc.isFaulted())) |hit| {
                             return hit;
                         }
                     }
-                    const et = target -| alloc_hc.inflightDeadBytes();
+                    const et = target -| hc.inflightDeadBytes();
                     if (self.live_pooled_bytes > et) {
                         self.evictToLimitLocked(et);
                     }
@@ -707,13 +717,11 @@ pub const SlabPool = struct {
                 }
             }
 
-            // Account for the fresh checkout while still holding `mu` (zero second mutex acquire;
-            // rolled back in `errdefer` if allocation fails).
+            // Account for wide-reserve miss telemetry while still holding `mu`.
             if (is_wide_req and self.wide_floor > 0 and min_bytes >= self.wide_floor) {
                 self.wide_misses += 1;
                 self.wide_missed_bytes += min_bytes;
             }
-            self.checked_out += 1;
         }
         errdefer {
             var destroy_core = false;
@@ -732,9 +740,9 @@ pub const SlabPool = struct {
         // Keep ordinary discrete buffers device-local outside MemPool.
         // Rule 6 (V3): slabs belong to the Runtime/Context's `HoldContext`, never the fallback.
         var buf = if (self.dev.info.backend == .cuda)
-            try buffer.Buffer.allocDomainWithHoldContext(self.dev, alloc_size, .unified_shared, alloc_hc)
+            try buffer.Buffer.allocDomainWithHoldContext(self.dev, alloc_size, .unified_shared, alloc_hc.?)
         else
-            try buffer.Buffer.allocWithHoldContext(self.dev, alloc_size, alloc_hc);
+            try buffer.Buffer.allocWithHoldContext(self.dev, alloc_size, alloc_hc.?);
         // Mark residency dirty only — qs_cmdbuf_commit commits the MTLResidencySet
         // once per command buffer instead of issuing an IOGPU ioctl per alloc.
         _ = self.tryRegisterSlabResidency(&buf);
