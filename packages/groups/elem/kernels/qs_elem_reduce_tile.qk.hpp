@@ -349,20 +349,175 @@ kernel void qs_argmax_axis_i32(
     if (tid == 0u) out[tgid] = (tg_idx[0] == 0xFFFFFFFFu) ? 0u : tg_idx[0];
 }
 
-// Deterministic CumSum / CumMax (1 TG = 256 threads per (outer, inner) lane, chunked parallel prefix scan)
+// Deterministic CumSum / CumMax / CumProd (1 TG per lane)
 struct QsCumParams {
     uint outer;
     uint axis_len;
     uint inner;
-    uint flags; // bit0=reverse, bit1=inclusive, bit2=is_max
+    uint flags; // bit0=reverse, bit1=inclusive, bit2=is_max, bit3=is_prod
 };
+
+// Matches stock scan.h contiguous_scan (N_READS=4, simd_prefix_exclusive_product) for floating-point cumprod.
+inline float qs_simd_prefix_incl_prod(float v) { return simd_prefix_inclusive_product(v); }
+inline half qs_simd_prefix_incl_prod(half v) { return simd_prefix_inclusive_product(v); }
+inline bfloat16_t qs_simd_prefix_incl_prod(bfloat16_t v) { return bfloat16_t(simd_prefix_inclusive_product(float(v))); }
+
+inline float qs_simd_prefix_excl_prod(float v) { return simd_prefix_exclusive_product(v); }
+inline half qs_simd_prefix_excl_prod(half v) { return simd_prefix_exclusive_product(v); }
+inline bfloat16_t qs_simd_prefix_excl_prod(bfloat16_t v) { return bfloat16_t(simd_prefix_exclusive_product(float(v))); }
+
+inline float qs_simd_shuffle(float v, ushort lane) { return simd_shuffle(v, lane); }
+inline half qs_simd_shuffle(half v, ushort lane) { return simd_shuffle(v, lane); }
+inline bfloat16_t qs_simd_shuffle(bfloat16_t v, ushort lane) { return as_type<bfloat16_t>(simd_shuffle(as_type<ushort>(v), lane)); }
+
+inline float qs_simd_shuffle_fill_up(float v, float fill, ushort delta) { return simd_shuffle_and_fill_up(v, fill, delta); }
+inline half qs_simd_shuffle_fill_up(half v, half fill, ushort delta) { return simd_shuffle_and_fill_up(v, fill, delta); }
+inline bfloat16_t qs_simd_shuffle_fill_up(bfloat16_t v, bfloat16_t fill, ushort delta) {
+    return as_type<bfloat16_t>(simd_shuffle_and_fill_up(as_type<ushort>(v), as_type<ushort>(fill), delta));
+}
+
+template <typename T>
+inline void qs_cumprod_float_contig(
+    const device T* x,
+    device T* out,
+    constant QsCumParams& p,
+    threadgroup T* simdgroup_prods,
+    uint tgid,
+    uint lid,
+    uint lsize,
+    uint lane,
+    uint sgi) {
+    if (tgid >= p.outer) return;
+    const bool rev = (p.flags & 1u) != 0u;
+    const bool incl = (p.flags & 2u) != 0u;
+    const size_t base = size_t(tgid) * size_t(p.axis_len);
+    const device T* in_row = x + base;
+    device T* out_row = out + base;
+    const uint simd_groups = lsize / 32u;
+    const T ident = T(1.0f);
+    T prefix = ident;
+    T values[4];
+
+    const uint block_elems = 4u * lsize;
+    const uint n_blocks = (p.axis_len + block_elems - 1u) / block_elems;
+    for (uint r = 0u; r < n_blocks; ++r) {
+        const uint off = r * block_elems + lid * 4u;
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint pos = off + i;
+            if (pos < p.axis_len) {
+                const uint src_k = rev ? (p.axis_len - 1u - pos) : pos;
+                values[i] = in_row[src_k];
+            } else {
+                values[i] = ident;
+            }
+        }
+        for (uint i = 1u; i < 4u; ++i) {
+            values[i] = values[i] * values[i - 1u];
+        }
+        const T prev_thread = qs_simd_prefix_excl_prod(values[3]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 31u) {
+            simdgroup_prods[sgi] = prev_thread * values[3];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgi == 0u) {
+            const T sg_in = (lane < simd_groups) ? simdgroup_prods[lane] : ident;
+            simdgroup_prods[lane] = qs_simd_prefix_excl_prod(sg_in);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const T sg_prefix = simdgroup_prods[sgi];
+        for (uint i = 0u; i < 4u; ++i) {
+            values[i] = values[i] * prefix;
+            values[i] = values[i] * sg_prefix;
+            values[i] = values[i] * prev_thread;
+        }
+        const uint block_start = r * block_elems;
+        const uint block_end = min(block_start + block_elems, p.axis_len);
+        if (incl) {
+            for (uint i = 0u; i < 4u; ++i) {
+                const uint pos = off + i;
+                if (pos < p.axis_len) {
+                    const uint dst_k = rev ? (p.axis_len - 1u - pos) : pos;
+                    out_row[dst_k] = values[i];
+                }
+            }
+        } else {
+            if (lid == 0u && block_start < p.axis_len) {
+                const uint dst_k = rev ? (p.axis_len - 1u - block_start) : block_start;
+                out_row[dst_k] = prefix;
+            }
+            for (uint i = 0u; i < 4u; ++i) {
+                const uint pos = off + i + 1u;
+                if (pos < block_end) {
+                    const uint dst_k = rev ? (p.axis_len - 1u - pos) : pos;
+                    out_row[dst_k] = values[i];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgi == simd_groups - 1u && lane == 31u) {
+            simdgroup_prods[0] = values[3];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix = simdgroup_prods[0];
+    }
+}
+
+// Matches stock scan.h strided_scan (32-lane simd_prefix_inclusive_product) for floating-point cumprod.
+template <typename T>
+inline void qs_cumprod_float_strided(
+    const device T* x,
+    device T* out,
+    constant QsCumParams& p,
+    uint tgid,
+    uint lane) {
+    const uint total_lanes = p.outer * p.inner;
+    if (tgid >= total_lanes) return;
+    const uint o = tgid / p.inner;
+    const uint inn = tgid - o * p.inner;
+    const size_t base = size_t(o) * size_t(p.axis_len) * size_t(p.inner) + size_t(inn);
+    const size_t stride = size_t(p.inner);
+    const bool rev = (p.flags & 1u) != 0u;
+    const bool incl = (p.flags & 2u) != 0u;
+    const T ident = T(1.0f);
+    T prefix = ident;
+
+    for (uint j = 0u; j < p.axis_len; j += 32u) {
+        const uint pos = j + lane;
+        const bool active = pos < p.axis_len;
+        const uint k = rev ? (p.axis_len - 1u - pos) : pos;
+        T val = active ? x[base + size_t(k) * stride] : ident;
+        val = qs_simd_prefix_incl_prod(val);
+        val = val * prefix;
+        const T total = qs_simd_shuffle(val, 31u);
+        if (!incl) {
+            val = qs_simd_shuffle_fill_up(val, prefix, 1u);
+        }
+        prefix = total;
+        if (active) {
+            out[base + size_t(k) * stride] = val;
+        }
+    }
+}
 
 kernel void qs_cum_axis_f32(
     const device float* x   [[buffer(0)]],
     device float* out       [[buffer(1)]],
     constant QsCumParams& p [[buffer(2)]],
     uint tgid               [[threadgroup_position_in_grid]],
-    uint tid                [[thread_index_in_threadgroup]]) {
+    uint tid                [[thread_index_in_threadgroup]],
+    uint tg_size            [[threads_per_threadgroup]],
+    uint lane               [[thread_index_in_simdgroup]],
+    uint sgi                [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float scratch[256];
+    if ((p.flags & 8u) != 0u) {
+        if (p.inner == 1u) {
+            qs_cumprod_float_contig<float>(x, out, p, scratch, tgid, tid, tg_size, lane, sgi);
+        } else {
+            qs_cumprod_float_strided<float>(x, out, p, tgid, lane);
+        }
+        return;
+    }
     const uint total_lanes = p.outer * p.inner;
     if (tgid >= total_lanes) return;
     const uint o = tgid / p.inner;
@@ -374,7 +529,6 @@ kernel void qs_cum_axis_f32(
     const bool is_max = (p.flags & 4u) != 0u;
     const float ident = is_max ? -INFINITY : 0.0f;
 
-    threadgroup float scratch[256];
     float carry = ident;
 
     for (uint blk = 0u; blk < p.axis_len; blk += 256u) {
@@ -416,7 +570,20 @@ kernel void qs_cum_axis_bf16(
     device bfloat16_t* out     [[buffer(1)]],
     constant QsCumParams& p    [[buffer(2)]],
     uint tgid                  [[threadgroup_position_in_grid]],
-    uint tid                   [[thread_index_in_threadgroup]]) {
+    uint tid                   [[thread_index_in_threadgroup]],
+    uint tg_size               [[threads_per_threadgroup]],
+    uint lane                  [[thread_index_in_simdgroup]],
+    uint sgi                   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float scratch[256];
+    threadgroup bfloat16_t sg_bf16[32];
+    if ((p.flags & 8u) != 0u) {
+        if (p.inner == 1u) {
+            qs_cumprod_float_contig<bfloat16_t>(x, out, p, sg_bf16, tgid, tid, tg_size, lane, sgi);
+        } else {
+            qs_cumprod_float_strided<bfloat16_t>(x, out, p, tgid, lane);
+        }
+        return;
+    }
     const uint total_lanes = p.outer * p.inner;
     if (tgid >= total_lanes) return;
     const uint o = tgid / p.inner;
@@ -428,7 +595,6 @@ kernel void qs_cum_axis_bf16(
     const bool is_max = (p.flags & 4u) != 0u;
     const float ident = is_max ? -INFINITY : 0.0f;
 
-    threadgroup float scratch[256];
     float carry = ident;
 
     for (uint blk = 0u; blk < p.axis_len; blk += 256u) {
@@ -462,6 +628,23 @@ kernel void qs_cum_axis_bf16(
     }
 }
 
+kernel void qs_cum_axis_f16(
+    const device half* x       [[buffer(0)]],
+    device half* out           [[buffer(1)]],
+    constant QsCumParams& p    [[buffer(2)]],
+    uint tgid                  [[threadgroup_position_in_grid]],
+    uint tid                   [[thread_index_in_threadgroup]],
+    uint tg_size               [[threads_per_threadgroup]],
+    uint lane                  [[thread_index_in_simdgroup]],
+    uint sgi                   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half sg_f16[32];
+    if (p.inner == 1u) {
+        qs_cumprod_float_contig<half>(x, out, p, sg_f16, tgid, tid, tg_size, lane, sgi);
+    } else {
+        qs_cumprod_float_strided<half>(x, out, p, tgid, lane);
+    }
+}
+
 kernel void qs_cum_axis_i32(
     const device int* x     [[buffer(0)]],
     device int* out         [[buffer(1)]],
@@ -477,7 +660,8 @@ kernel void qs_cum_axis_i32(
     const bool rev = (p.flags & 1u) != 0u;
     const bool incl = (p.flags & 2u) != 0u;
     const bool is_max = (p.flags & 4u) != 0u;
-    const int ident = is_max ? metal::numeric_limits<int>::min() : 0;
+    const bool is_prod = (p.flags & 8u) != 0u;
+    const int ident = is_prod ? 1 : (is_max ? metal::numeric_limits<int>::min() : 0);
 
     threadgroup int scratch[256];
     int carry = ident;
@@ -493,7 +677,8 @@ kernel void qs_cum_axis_i32(
             const int prev = (tid >= off) ? scratch[tid - off] : ident;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid >= off) {
-                scratch[tid] = is_max ? max(scratch[tid], prev) : (scratch[tid] + prev);
+                scratch[tid] = is_prod ? int(uint(scratch[tid]) * uint(prev))
+                             : (is_max ? max(scratch[tid], prev) : int(uint(scratch[tid]) + uint(prev)));
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -501,14 +686,68 @@ kernel void qs_cum_axis_i32(
         if (active) {
             int val;
             if (incl) {
-                val = is_max ? max(carry, scratch[tid]) : (carry + scratch[tid]);
+                val = is_prod ? int(uint(carry) * uint(scratch[tid]))
+                    : (is_max ? max(carry, scratch[tid]) : int(uint(carry) + uint(scratch[tid])));
             } else {
                 const int excl_local = (tid == 0u) ? ident : scratch[tid - 1u];
-                val = is_max ? max(carry, excl_local) : (carry + excl_local);
+                val = is_prod ? int(uint(carry) * uint(excl_local))
+                    : (is_max ? max(carry, excl_local) : int(uint(carry) + uint(excl_local)));
             }
             out[base + size_t(k) * stride] = val;
         }
-        carry = is_max ? max(carry, scratch[255]) : (carry + scratch[255]);
+        carry = is_prod ? int(uint(carry) * uint(scratch[255]))
+              : (is_max ? max(carry, scratch[255]) : int(uint(carry) + uint(scratch[255])));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void qs_cum_axis_u64(
+    const device uint64_t* x [[buffer(0)]],
+    device uint64_t* out     [[buffer(1)]],
+    constant QsCumParams& p  [[buffer(2)]],
+    uint tgid                [[threadgroup_position_in_grid]],
+    uint tid                 [[thread_index_in_threadgroup]]) {
+    const uint total_lanes = p.outer * p.inner;
+    if (tgid >= total_lanes) return;
+    const uint o = tgid / p.inner;
+    const uint inn = tgid - o * p.inner;
+    const size_t base = size_t(o) * size_t(p.axis_len) * size_t(p.inner) + size_t(inn);
+    const size_t stride = size_t(p.inner);
+    const bool rev = (p.flags & 1u) != 0u;
+    const bool incl = (p.flags & 2u) != 0u;
+    const bool is_prod = (p.flags & 8u) != 0u;
+    const uint64_t ident = is_prod ? 1ul : 0ul;
+
+    threadgroup uint64_t scratch[256];
+    uint64_t carry = ident;
+
+    for (uint blk = 0u; blk < p.axis_len; blk += 256u) {
+        const uint idx_in_dir = blk + tid;
+        const bool active = idx_in_dir < p.axis_len;
+        const uint k = rev ? (p.axis_len - 1u - idx_in_dir) : idx_in_dir;
+        scratch[tid] = active ? x[base + size_t(k) * stride] : ident;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint off = 1u; off < 256u; off <<= 1) {
+            const uint64_t prev = (tid >= off) ? scratch[tid - off] : ident;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid >= off) {
+                scratch[tid] = is_prod ? (scratch[tid] * prev) : (scratch[tid] + prev);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (active) {
+            uint64_t val;
+            if (incl) {
+                val = is_prod ? (carry * scratch[tid]) : (carry + scratch[tid]);
+            } else {
+                const uint64_t excl_local = (tid == 0u) ? ident : scratch[tid - 1u];
+                val = is_prod ? (carry * excl_local) : (carry + excl_local);
+            }
+            out[base + size_t(k) * stride] = val;
+        }
+        carry = is_prod ? (carry * scratch[255]) : (carry + scratch[255]);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
