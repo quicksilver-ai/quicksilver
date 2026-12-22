@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Row family `oa` (OA-V1, OA-V1-BO, OA-V1-T, OA-V1-TM, OA-V1-TR, OA-V1-TU, OA-V1-W, OA-V1-OLD, OA-V1-Z2) and its tests.
+//! Row family `oa` (OA-V1, OA-V1-BO, OA-V1-BO-M, OA-V1-T, OA-V1-TM, OA-V1-TR, OA-V1-TU, OA-V1-W, OA-V1-OLD, OA-V1-Z2) and its tests.
 
 const root = @import("../root.zig");
 const Row = root.Row;
@@ -207,6 +207,40 @@ pub const rows = [_]Row{
         .rule = .{
             .no_binop_on_field = .{
                 .fields = &.{"byte_offset"},
+            },
+        },
+    },
+    .{
+        // Tensor.byteOffset() companion to OA-V1-BO (#1155): allows `op_contract.byteOffset(...)`
+        // directly on `@import("op_contract")` while forbidding direct `Tensor.byteOffset()`
+        // arithmetic/reads in op_args_scope outside `src/op_contract/root.zig`.
+        .id = "OA-V1-BO-M",
+        .added_by = "tensor-loc-owner-1155",
+        .scope = &op_args_scope,
+        .owners = &.{
+            .{ .path = "src/op_contract/root.zig" },
+        },
+        .allow = &.{
+            .{
+                .site = .{ .path = "src/ext/plugin_registry.zig", .decl = "QsTensorView.fromTensor" },
+                .name = "byteOffset",
+                .count = 1,
+                .reason = "copies Tensor.byteOffset() into QsTensorView",
+                .remover = "none: QsTensorView byteOffset copy",
+            },
+            .{
+                .site = .{ .path = "src/llm.zig", .decl = "overlap" },
+                .name = "byteOffset",
+                .count = 4,
+                .reason = "legacy byteOffset() overlap/alignment arithmetic prior to op_contract migration",
+                .remover = "area 6 follow-up",
+            },
+        },
+        .include_tests = false,
+        .rule = .{
+            .receiver_aware_calls = .{
+                .allowed_import_module = "op_contract",
+                .owner_module_methods = &.{"byteOffset"},
             },
         },
     },
@@ -866,5 +900,53 @@ test "OA-V1, OA-V1-W, OA-V1-OLD, OA-V1-Z2: validate* camel_prefix semantics, wit
             try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
             try std.testing.expectEqualStrings("ZC-STALE", r.findings.items[0].row_id);
         }
+    }
+}
+
+test "OA-V1-BO-M (#1155): forbids direct t.byteOffset() arithmetic in op_args_scope while allowing op_contract.byteOffset" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const NO_ALLOW = th.NO_ALLOW;
+    const expectCleanParse = th.expectCleanParse;
+    const hasFindingId = th.hasFindingId;
+    const findLiveRow = th.findLiveRow;
+
+    const a = std.testing.allocator;
+    var row = findLiveRow("OA-V1-BO-M") orelse return error.MissingOaV1BoMRow;
+    try std.testing.expect(!row.include_tests);
+    row.allow = &.{};
+    const single = [_]zc.Row{row};
+
+    // Negative: direct `t.byteOffset() + n` in src/ops.zig is rejected by OA-V1-BO-M.
+    {
+        const bad = "pub fn badOp(t: anytype, n: usize) usize { return t.byteOffset() + n; }\n";
+        try expectCleanParse(a, bad);
+        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st.deinit(a);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub fn byteOffset(f: anytype) usize { return f.byte_offset; }\n", &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "src/ops.zig", bad, &single, NO_ALLOW, &st, &rep);
+        try st.finalize(a, &single, NO_ALLOW, &rep);
+        try std.testing.expect(hasFindingId(&rep, "OA-V1-BO-M"));
+    }
+
+    // Positive: `op_contract.byteOffset(f)` via `@import("op_contract")` in src/ops.zig passes.
+    {
+        const ok =
+            \\const op_contract = @import("op_contract");
+            \\pub fn okOp(f: anytype) usize { return op_contract.byteOffset(f); }
+            \\
+        ;
+        try expectCleanParse(a, ok);
+        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st.deinit(a);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        try zc.rules.checkBytes(a, "src/op_contract/root.zig", "pub fn byteOffset(f: anytype) usize { return f.byte_offset; }\n", &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "src/ops.zig", ok, &single, NO_ALLOW, &st, &rep);
+        try st.finalize(a, &single, NO_ALLOW, &rep);
+        try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
     }
 }

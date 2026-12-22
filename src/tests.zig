@@ -8606,13 +8606,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
                 found = true;
                 try std.testing.expectEqualStrings(fu.source, u.source);
                 for (fu.modes) |fm| {
-                    const m: mu.MathMode = switch (fm) {
-                        .fast => .fast,
-                        .precise => .precise,
-                        .relaxed => .relaxed,
-                        .mlx_safe => .mlx_safe,
-                    };
-                    try std.testing.expect(mu.expectsPrecompiled(fu.source, m));
+                    try std.testing.expect(mu.expectsPrecompiled(fu.source, mu.fusionMathMode(fm)));
                 }
                 break;
             }
@@ -8654,12 +8648,61 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     // expectsPrecompiled recognizes static .rodata slices for declared modes and rejects undeclared modes / inline MSL.
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_unary_binary).source, .precise));
     try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_elem_unary_binary).source, .relaxed));
-    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_movement).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_movement).source, .mlx_safe));
+    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_elem_movement).source, .precise));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_reduce_tile).source, .precise));
-    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_index_sort_quant).source, .precise));
-    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_nn_sdpa).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_index_sort_quant).source, .mlx_safe));
+    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_elem_index_sort_quant).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_nn_sdpa).source, .mlx_safe));
+    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_elem_nn_sdpa).source, .precise));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_copy).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_layout).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_matmul_mlx).source, .mlx_safe));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_sdpa).source, .mlx_safe));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_nax_ops).source, .mlx_safe));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_nax_ops).source, .fast));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_attn_merge).source, .mlx_safe));
+
+    // Single-owner metal_mode bridge round-trips every MathMode and runtimeMode matches primaryMode.
+    for (std.enums.values(mu.MathMode)) |m| {
+        try std.testing.expectEqual(m, qs.metal_mode.fromRuntime(qs.metal_mode.toRuntime(m)));
+    }
+    for (std.enums.values(mu.UnitId)) |id| {
+        try std.testing.expectEqual(qs.metal_mode.toRuntime(mu.primaryMode(id)), qs.runtimeMode(id));
+    }
+    try std.testing.expect(mu.elemUnitFor("qs_nonexistent_elem_kernel") == null);
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_attn_dense_nax_bf16).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_attn_lane_bf16).source, .mlx_safe));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_attn_qkv_packed_bf16).source, .mlx_safe));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source, .mlx_safe));
+
+    // PR 0b (#922): every migrated Metal unit inlines qs_kernel.h with no unexpanded include marker,
+    // and elemUnitFor resolves every quickgroup-elem entry to its single-owner Unit.
+    for ([_]mu.UnitId{
+        .kg_elem_movement,
+        .kg_elem_index_sort_quant,
+        .kg_elem_nn_sdpa,
+        .kg_ops_copy,
+        .kg_ops_layout,
+        .kg_ops_matmul,
+        .kg_ops_matmul_mlx,
+        .kg_ops_sdpa,
+        .kg_attn_merge,
+        .kg_attn_dense_nax_bf16,
+        .kg_attn_lane_bf16,
+        .kg_attn_qkv_packed_bf16,
+        .qs_nax_ops,
+        .qs_mlx_nax_splitk_accum,
+    }) |uid| {
+        const src = mu.get(uid).source;
+        try std.testing.expect(std.mem.indexOf(u8, src, "QS_KERNEL_H") != null);
+        try std.testing.expect(std.mem.indexOf(u8, src, "#include \"qs_kernel.h\"") == null);
+    }
+    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_where_u8").?.modes[0]);
+    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_take_axis_u8").?.modes[0]);
+    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_elem_rope_bf16").?.modes[0]);
+    try std.testing.expectEqual(mu.MathMode.precise, mu.elemUnitFor("qs_unary_bf16").?.modes[0]);
+    try std.testing.expect(mu.elemUnitFor("qs_nonexistent_elem_entry") == null);
     try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source, .precise));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_mlx_nax_gemm_splitk).source, .precise));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_mlx_nax_gemm_splitk).source, .fast));

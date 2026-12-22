@@ -109,6 +109,7 @@ FORMS = {
     'slice_update_dynamic': (2, (2, 2), None),
     'random_bits_default': (1, ANY, (1, 2, 4)), 'random_split': (1, (1, 1), (0, 1)),
     'random_bits': (1, ANY, (1, 2, 4)), 'random_uniform': (1, ANY, None), 'random_normal': (1, ANY, None),
+    'random_normal_affine': (1, ANY, None),
     'random_randint': (1, ANY, None), 'random_categorical': (2, (2, 2), None),
     'random_categorical_shape': (2, (2, 2), None), 'random_categorical_num_samples': (2, (2, 2), None),
     'gather_mm': (2, (3, 3), None), 'conv1d': (2, (3, 3), None), 'gated_delta': (4, (4, 4), (0, 1)),

@@ -2098,7 +2098,7 @@ const LazyKey = union(enum) {
 };
 
 const LazyUniformBound = union(enum) {
-    scalar: f32,
+    scalar_bits: u64,
     box: *ArrayBox,
 
     fn deinit(self: LazyUniformBound) void {
@@ -4426,11 +4426,11 @@ inline fn ceilDiv(a: u32, b: u32) u32 {
 }
 
 fn getElemPso(dev: ext.Device, cache: *ext.PipelineCache, fn_name_z: [:0]const u8) ext.Error!ext.Pipeline {
-    const msl_source = kg_elem.sourceFor(fn_name_z) orelse return error.FunctionNotFound;
+    const u = root.metal_units.elemUnitFor(fn_name_z) orelse return error.FunctionNotFound;
     const bundle: ext.KernelBundle = .{
         .fn_name_z = fn_name_z,
-        .msl_source = msl_source,
-        .math_mode = .precise,
+        .msl_source = u.source,
+        .math_mode = root.metal_mode.toRuntime(u.modes[0]),
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -12609,14 +12609,26 @@ fn captureRandomKey(key: mlx_array) ext.Error!LazyKey {
     return .{ .words = words };
 }
 
-fn captureUniformBound(bound: *ArrayBox) ext.Error!LazyUniformBound {
+fn canBroadcastInto(src_meta: TensorMeta, target_dims: []const i32) bool {
+    if (src_meta.ndim > target_dims.len) return false;
+    const lead = target_dims.len - src_meta.ndim;
+    for (0..src_meta.ndim) |i| {
+        const sd = src_meta.shape[i];
+        const td = target_dims[lead + i];
+        if (sd != td and sd != 1) return false;
+    }
+    return true;
+}
+
+fn captureUniformBound(bound: *ArrayBox, target_dt: ext.DType, target_ndim: usize) ext.Error!LazyUniformBound {
     if (bound.meta().elemCount() == 1 and
+        bound.meta().ndim <= target_ndim and
         bound.mat_state.load(.acquire) == 0 and
         !bound.rootBox().hasAnyWriteEpoch() and
         bound.hostPtrAfterEnsure() != null)
     {
-        const bits = try readScalarBitsAsDType(bound, .float32);
-        return .{ .scalar = @bitCast(@as(u32, @truncate(bits))) };
+        const bits = try readScalarBitsAsDType(bound, target_dt);
+        return .{ .scalar_bits = bits };
     }
     bound.retain();
     return .{ .box = bound };
@@ -12633,16 +12645,31 @@ fn materializeLazyKeyBox(key: LazyKey) ext.Error!*ArrayBox {
     }
 }
 
-fn materializeUniformBoundBox(bound: LazyUniformBound) ext.Error!*ArrayBox {
+fn materializeUniformBoundBox(
+    bound: LazyUniformBound,
+    dims: []const i32,
+    dt: ext.DType,
+    scalar_flag: u32,
+    flags: *u32,
+) ext.Error!*ArrayBox {
     switch (bound) {
-        .scalar => |v| {
-            const a = mlx_array_new_data(&v, null, 0, .float32);
-            return boxFromArr(a) orelse ext.Error.OutOfMemory;
+        .scalar_bits => |bits| {
+            flags.* |= scalar_flag;
+            return allocFillBoxConstant(&.{}, dt, 0.0, bits);
         },
         .box => |b| {
-            const b_f32 = try castBox(b, .float32);
-            defer b_f32.release();
-            return ensureContiguousBox(b_f32);
+            const b_t = try castBox(b, dt);
+            defer b_t.release();
+            if (b_t.meta().elemCount() == 1 and b_t.meta().ndim <= dims.len) {
+                flags.* |= scalar_flag;
+                return ensureContiguousBox(b_t);
+            }
+            var b_b = mlx_array_new();
+            defer _ = mlx_array_free(b_b);
+            if (mlx_broadcast_to(&b_b, arrFromBox(b_t), @ptrCast(dims.ptr), dims.len, gpuStream()) != 0) {
+                return ext.Error.InvalidShape;
+            }
+            return ensureContiguousBox(boxFromArr(b_b).?);
         },
     }
 }
@@ -12660,19 +12687,12 @@ fn materializeRandomUniform(
 
     const kb = try materializeLazyKeyBox(key);
     defer kb.release();
-    const lo_c = try materializeUniformBoundBox(low);
+    var flags: u32 = 0;
+    const lo_c = try materializeUniformBoundBox(low, dims, dt, 1, &flags);
     defer lo_c.release();
-    const hi_c = try materializeUniformBoundBox(high);
+    const hi_c = try materializeUniformBoundBox(high, dims, dt, 2, &flags);
     defer hi_c.release();
 
-    if ((lo_c.meta().elemCount() != 1 and lo_c.meta().elemCount() != total) or
-        (hi_c.meta().elemCount() != 1 and hi_c.meta().elemCount() != total))
-    {
-        return ext.Error.InvalidShape;
-    }
-    var flags: u32 = 0;
-    if (lo_c.meta().elemCount() == 1) flags |= 1;
-    if (hi_c.meta().elemCount() == 1) flags |= 2;
     const params: QsRandomParams = .{ .total = total, .mode = 1, .dt = @intFromEnum(dt), .flags = flags };
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, kt: ext.Tensor, lot: ext.Tensor, hit: ext.Tensor, p: QsRandomParams) ext.Error!void {
@@ -12708,7 +12728,39 @@ fn materializeRandomNormal(
     const kb = try materializeLazyKeyBox(key);
     defer kb.release();
 
-    const params: QsRandomParams = .{ .total = total, .mode = 2, .dt = @intFromEnum(dt), .flags = 0, .loc = loc, .scale = scale };
+    const sqrt2_f32: f32 = 1.4142135623730951;
+    const has_loc: bool = (loc != 0.0);
+    const has_scale: bool = (scale != 1.0);
+    // Stock MLX random.h:107-110 + random.cpp:222-230:
+    // Round loc and scale in target dtype T and compute applied_scale = T(sqrt(2)) * T(scale) in T.
+    const loc_t: f32 = switch (dt) {
+        .bfloat16 => ext.types.bf16ToF32(ext.types.f32ToBf16(loc)),
+        .float16 => @floatCast(@as(f16, @floatCast(loc))),
+        else => loc,
+    };
+    const applied_scale_t: f32 = switch (dt) {
+        .bfloat16 => blk_s: {
+            const s2 = ext.types.bf16ToF32(ext.types.f32ToBf16(sqrt2_f32));
+            if (!has_scale) break :blk_s s2;
+            const sc = ext.types.bf16ToF32(ext.types.f32ToBf16(scale));
+            break :blk_s ext.types.bf16ToF32(ext.types.f32ToBf16(s2 * sc));
+        },
+        .float16 => blk_s: {
+            const s2: f16 = @floatCast(sqrt2_f32);
+            if (!has_scale) break :blk_s @floatCast(s2);
+            const sc: f16 = @floatCast(scale);
+            break :blk_s @floatCast(@as(f16, @floatCast(@as(f32, @floatCast(s2)) * @as(f32, @floatCast(sc)))));
+        },
+        else => if (has_scale) sqrt2_f32 * scale else sqrt2_f32,
+    };
+    const params: QsRandomParams = .{
+        .total = total,
+        .mode = 2,
+        .dt = @intFromEnum(dt),
+        .flags = if (has_loc) 1 else 0,
+        .loc = loc_t,
+        .scale = applied_scale_t,
+    };
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, kt: ext.Tensor, p: QsRandomParams, n_samples: u32) ext.Error!void {
             const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_threefry_gen");
@@ -12750,18 +12802,18 @@ pub fn mlx_random_uniform(
     if (lo_raw.storage == .empty or hi_raw.storage == .empty) return -1;
     const out_tmp = ext.Tensor.initContiguous(null, 0, null, dims[0..shape_num], dt) catch return -1;
     const total: u32 = std.math.cast(u32, out_tmp.elemCount()) orelse return -1;
-    if (total > 0 and ((lo_raw.meta().elemCount() != 1 and lo_raw.meta().elemCount() != total) or
-        (hi_raw.meta().elemCount() != 1 and hi_raw.meta().elemCount() != total)))
+    if (total > 0 and (!canBroadcastInto(lo_raw.meta(), dims[0..shape_num]) or
+        !canBroadcastInto(hi_raw.meta(), dims[0..shape_num])))
     {
         return -1;
     }
 
     const key_cap = captureRandomKey(key) catch return -1;
-    const lo_cap = captureUniformBound(lo_raw) catch {
+    const lo_cap = captureUniformBound(lo_raw, dt, shape_num) catch {
         key_cap.deinit();
         return -1;
     };
-    const hi_cap = captureUniformBound(hi_raw) catch {
+    const hi_cap = captureUniformBound(hi_raw, dt, shape_num) catch {
         lo_cap.deinit();
         key_cap.deinit();
         return -1;

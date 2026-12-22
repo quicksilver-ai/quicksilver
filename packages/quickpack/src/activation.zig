@@ -59,11 +59,11 @@ pub fn temporary(a: Allocator, parent: []const u8) ![:0]u8 {
     };
 }
 
-pub fn move(from: [:0]const u8, to: [:0]const u8) !void {
+fn move(from: [:0]const u8, to: [:0]const u8) !void {
     fsopen.renameAtZ(fsopen.CWD, from, fsopen.CWD, to) catch return error.PublishFailed;
 }
 
-pub fn exchange(from: [:0]const u8, to: [:0]const u8) !void {
+fn exchange(from: [:0]const u8, to: [:0]const u8) !void {
     if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.UnsupportedPlatform;
     fsopen.exchangeZ(from, to) catch return error.SwapFailed;
 }
@@ -120,7 +120,7 @@ pub fn writeFileDurable(a: Allocator, io: std.Io, path: []const u8, data: []cons
     }
 }
 
-pub fn moveDurable(a: Allocator, from: [:0]const u8, to: [:0]const u8) !void {
+fn moveDurable(a: Allocator, from: [:0]const u8, to: [:0]const u8) !void {
     try move(from, to);
     if (test_post_move_hook) |f| try f(from, to);
     if (std.mem.endsWith(u8, from, "/pending")) try checkpoint("fail:after-commit");
@@ -132,7 +132,7 @@ pub fn moveDurable(a: Allocator, from: [:0]const u8, to: [:0]const u8) !void {
     }
 }
 
-pub fn exchangeDurable(a: Allocator, from: [:0]const u8, to: [:0]const u8) !void {
+fn exchangeDurable(a: Allocator, from: [:0]const u8, to: [:0]const u8) !void {
     try syncDir(from);
     try syncDir(to);
     try exchange(from, to);
@@ -146,25 +146,271 @@ pub fn exchangeDurable(a: Allocator, from: [:0]const u8, to: [:0]const u8) !void
     }
 }
 
-pub fn deleteFileDurable(a: Allocator, io: std.Io, path: []const u8) !void {
+fn deleteFileDurable(a: Allocator, io: std.Io, path: []const u8) !void {
     try std.Io.Dir.cwd().deleteFile(io, path);
     if (test_post_delete_hook) |f| try f(path);
     if (std.mem.endsWith(u8, path, "/pending")) try checkpoint("fail:after-commit");
     try syncParent(a, path);
 }
 
-pub fn link(a: Allocator, io: std.Io, parent: []const u8, target: []const u8, path: []const u8) !void {
-    const tmp = try temporary(a, parent);
-    defer a.free(tmp);
-    defer std.Io.Dir.cwd().deleteTree(io, tmp) catch {};
-    const src = try std.fmt.allocPrintSentinel(a, "{s}/link", .{tmp}, 0);
-    defer a.free(src);
-    const dst = try a.dupeSentinel(u8, path, 0);
-    defer a.free(dst);
-    const value = try a.dupeSentinel(u8, target, 0);
-    defer a.free(value);
-    fsopen.createSymlinkAtZ(fsopen.CWD, value, src) catch return error.LinkFailed;
-    try moveDurable(a, src, dst);
+fn syncOpenDir(fd: fsopen.Fd, display_path: []const u8) !void {
+    const method = mapSyncMethod(try fsopen.syncFd(fd));
+    if (sync_observer) |obs| obs(.dir, method, display_path);
+}
+
+/// Refuses an existing destination entry that is not a symlink (and not missing).
+/// Used by `replaceSymlinkDurable` and `runtime.preflightUseDestinations`.
+pub fn checkSymlinkSlot(allocator: Allocator, dir_fd: fsopen.Fd, name: []const u8) !void {
+    const st_opt = try fsopen.statAnyOptional(allocator, dir_fd, name, .{
+        .source = .walk,
+        .max_bytes = 0,
+    });
+    if (st_opt) |st| {
+        if (st.kind != .symlink) return error.DestinationNotSymlink;
+    }
+}
+
+fn symlinkOutcomeFromFs(
+    a: Allocator,
+    dst_dir_fd: fsopen.Fd,
+    dst_name: []const u8,
+    target: []const u8,
+    post_err: ?anyerror,
+) Generation.PublishResult {
+    const actual = fsopen.readLinkAt(a, dst_dir_fd, dst_name) catch |err| {
+        return .{ .outcome = .not_started, .err = post_err orelse err };
+    };
+    if (std.mem.eql(u8, actual, target)) {
+        return .{ .outcome = .committed, .err = post_err };
+    }
+    return .{ .outcome = .not_started, .err = post_err orelse error.PublishFailed };
+}
+
+/// Private primitive shared by `Generation.setPin` and `setCurrent`:
+/// 1. Refuses, before any change, a destination that is not a symlink and not missing.
+/// 2. Stages the temp link in `stage_dir_fd` under `<stage_prefix>XXXXXX`.
+/// 3. Renames the temp link onto `dst_name` in `dst_dir_fd` and fsyncs both parent directories.
+/// 4. Reads the outcome back from the filesystem (`readlink` compared with `target`);
+///    a failed fsync after the rename returns `.committed` together with the error.
+fn replaceSymlinkDurable(
+    allocator: Allocator,
+    stage_dir_fd: fsopen.Fd,
+    stage_dir_display: []const u8,
+    stage_prefix: []const u8,
+    dst_dir_fd: fsopen.Fd,
+    dst_dir_display: []const u8,
+    dst_name: [:0]const u8,
+    target: []const u8,
+    same_dir: bool,
+    stage_checkpoint: ?[]const u8,
+) Generation.PublishResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Refuse a destination that is not a symlink and not missing before any change.
+    checkSymlinkSlot(a, dst_dir_fd, dst_name) catch |err| {
+        return .{ .outcome = .not_started, .err = err };
+    };
+
+    // 2. Stage temp symlink.
+    const tmp_name = fsopen.createUniqueSymlinkAt(a, stage_dir_fd, stage_prefix, target) catch |err| {
+        return .{ .outcome = .not_started, .err = err };
+    };
+    var renamed = false;
+    defer if (!renamed) {
+        _ = fsopen.unlinkOptionalAtZ(stage_dir_fd, tmp_name, false) catch {};
+    };
+
+    if (stage_checkpoint) |cp| {
+        checkpoint(cp) catch |err| return .{ .outcome = .not_started, .err = err };
+    }
+
+    // 3. Rename temp link onto destination and fsync both parent directories.
+    fsopen.renameAtZ(stage_dir_fd, tmp_name, dst_dir_fd, dst_name) catch |err| {
+        return .{ .outcome = .not_started, .err = err };
+    };
+    renamed = true;
+
+    const from_display = joinPathZ(a, stage_dir_display, tmp_name) catch |err|
+        return symlinkOutcomeFromFs(a, dst_dir_fd, dst_name, target, err);
+    const to_display = joinPathZ(a, dst_dir_display, dst_name) catch |err|
+        return symlinkOutcomeFromFs(a, dst_dir_fd, dst_name, target, err);
+
+    const durability_err: ?anyerror = blk_sync: {
+        if (test_post_move_hook) |f| {
+            f(from_display, to_display) catch |err| break :blk_sync err;
+        }
+        syncOpenDir(dst_dir_fd, dst_dir_display) catch |err| break :blk_sync err;
+        if (!same_dir) {
+            syncOpenDir(stage_dir_fd, stage_dir_display) catch |err| break :blk_sync err;
+        }
+        break :blk_sync null;
+    };
+
+    // 4. Read outcome back from the filesystem (`readlink` compared with `target`).
+    return symlinkOutcomeFromFs(a, dst_dir_fd, dst_name, target, durability_err);
+}
+
+/// Single owner of `<home>/current`.
+/// Stages `<home>/.qpk-tmp-XXXXXX` in `<home>` (same directory -> no EXDEV), renames
+/// onto `current`, fsyncs `<home>`, and removes its own temp link on every return path.
+pub fn setCurrent(allocator: Allocator, home: []const u8, target: []const u8) Generation.PublishResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var home_dir = fsopen.openDir(a, fsopen.CWD, home, .{
+        .source = .typed,
+        .max_bytes = 0,
+    }) catch |err| return .{ .outcome = .not_started, .err = err };
+    defer home_dir.close();
+
+    checkSymlinkSlot(a, home_dir.fd, "current") catch |err| {
+        return .{ .outcome = .not_started, .err = err };
+    };
+    checkpoint("enospc:before-current") catch |err| {
+        return .{ .outcome = .not_started, .err = err };
+    };
+
+    return replaceSymlinkDurable(
+        a,
+        home_dir.fd,
+        home,
+        ".qpk-tmp-",
+        home_dir.fd,
+        home,
+        "current",
+        target,
+        true,
+        null,
+    );
+}
+
+/// Atomically moves an existing directory `src_name` (below `src_dir_fd`) into
+/// `history_fd` under a unique `.trash-XXXXXX` name and fsyncs parent directories.
+/// Single owner of trashing live stores (`Generation.clearProject`) and history slots (`gc.collect`).
+pub fn trashSlot(
+    allocator: Allocator,
+    src_dir_fd: fsopen.Fd,
+    src_name: []const u8,
+    history_fd: fsopen.Fd,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const src_z = try a.dupeSentinel(u8, src_name, 0);
+    const st = try fsopen.statNoFollow(a, src_dir_fd, src_name);
+    if (st.kind == .symlink) return error.PathEscape;
+    if (st.kind != .directory) return error.InvalidSlot;
+
+    const trash_name = try fsopen.makeTempDirAt(a, history_fd, ".trash-");
+    var renamed = false;
+    defer if (!renamed) {
+        _ = fsopen.unlinkOptionalAtZ(history_fd, trash_name, true) catch {};
+    };
+
+    try fsopen.renameAtZ(src_dir_fd, src_z, history_fd, trash_name);
+    renamed = true;
+
+    _ = try fsopen.syncFd(history_fd);
+    if (src_dir_fd != history_fd) {
+        if (src_dir_fd == fsopen.CWD) {
+            _ = try fsopen.syncDirZ(".");
+        } else {
+            _ = try fsopen.syncFd(src_dir_fd);
+        }
+    }
+}
+
+fn removeEntryRecursiveNoFollow(allocator: Allocator, parent_fd: fsopen.Fd, name: []const u8) !void {
+    const name_z = try allocator.dupeSentinel(u8, name, 0);
+    defer allocator.free(name_z);
+
+    const st = (try fsopen.statAnyOptional(allocator, parent_fd, name, .{
+        .source = .walk,
+        .max_bytes = 0,
+    })) orelse return;
+    if (st.kind != .directory) {
+        _ = try fsopen.unlinkOptionalAtZ(parent_fd, name_z, false);
+        return;
+    }
+
+    {
+        var child_dir = fsopen.openDirBeneath(allocator, parent_fd, name) catch |err| switch (err) {
+            fsopen.Error.AccessDenied => blk_ch: {
+                try fsopen.chmodDirNoFollowAtZ(parent_fd, name_z, (st.mode & 0o7777) | 0o700);
+                break :blk_ch try fsopen.openDirBeneath(allocator, parent_fd, name);
+            },
+            else => return err,
+        };
+        defer child_dir.close();
+
+        const cur_st = try fsopen.fstatFd(child_dir.fd);
+        if ((cur_st.mode & 0o700) != 0o700) {
+            try fsopen.chmodFd(child_dir.fd, (cur_st.mode & 0o7777) | 0o700);
+        }
+
+        var child_names: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (child_names.items) |cn| allocator.free(cn);
+            child_names.deinit(allocator);
+        }
+        {
+            var it = try fsopen.iterate(allocator, child_dir.fd);
+            defer it.deinit();
+            while (try it.next()) |ent| {
+                try child_names.ensureUnusedCapacity(allocator, 1);
+                child_names.appendAssumeCapacity(try allocator.dupe(u8, ent.name));
+            }
+        }
+
+        for (child_names.items) |cn| {
+            try removeEntryRecursiveNoFollow(allocator, child_dir.fd, cn);
+        }
+    }
+
+    _ = try fsopen.unlinkOptionalAtZ(parent_fd, name_z, true);
+}
+
+/// Deletes ONLY `.trash-*` entries relative to `history_fd` (opened without following
+/// symlinks by the caller). Before deleting a trashed directory, runs recursive no-follow
+/// `chmod u+rwx` on directories inside it so mode-0500/000 subtrees are cleanly removed
+/// without ever following or modifying symlink targets.
+pub fn sweepTrash(allocator: Allocator, history_fd: fsopen.Fd) !usize {
+    var trash_names: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (trash_names.items) |n| allocator.free(n);
+        trash_names.deinit(allocator);
+    }
+    {
+        var it = try fsopen.iterate(allocator, history_fd);
+        defer it.deinit();
+        while (try it.next()) |ent| {
+            if (std.mem.startsWith(u8, ent.name, ".trash-")) {
+                try trash_names.ensureUnusedCapacity(allocator, 1);
+                trash_names.appendAssumeCapacity(try allocator.dupe(u8, ent.name));
+            }
+        }
+    }
+
+    var removed: usize = 0;
+    var first_err: ?anyerror = null;
+    for (trash_names.items) |name| {
+        removeEntryRecursiveNoFollow(allocator, history_fd, name) catch |err| {
+            if (first_err == null) first_err = err;
+            continue;
+        };
+        removed += 1;
+    }
+    if (removed > 0) {
+        _ = fsopen.syncFd(history_fd) catch |err| {
+            if (first_err == null) first_err = err;
+        };
+    }
+    if (first_err) |err| return err;
+    return removed;
 }
 
 // ── Unified Generation Owner, Journaled Publication & Recovery ───────────────
@@ -482,7 +728,7 @@ fn commitExternal(a: Allocator, io: std.Io, pending_z: [:0]const u8, external_ta
 /// Validates both `cfg.history_rel` and `cfg.live_rel` safety (matching `openCommon`) BEFORE
 /// deleting any journal files so a refused/symlinked live store fails closed without touching the journal.
 /// Used by `qpk clean` as an escape hatch when an interrupted publish cannot recover.
-pub fn discardPendingJournal(allocator: Allocator, io: std.Io, cfg: JournalConfig) !void {
+fn discardPendingJournal(allocator: Allocator, io: std.Io, cfg: JournalConfig) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1231,4 +1477,242 @@ pub const Generation = struct {
             .max_bytes = 4 * 1024 * 1024,
         });
     }
+
+    /// Single owner of `<live_rel>/runtime` pin updates.
+    /// Concurrency: only one `qpk` command may run at a time per project (the #466 lease
+    /// goes here).
+    /// Named exception to "live changes only by exchange": replaces `<live_rel>/runtime`
+    /// in place with one atomic rename from `<history_rel>/.trash-XXXXXX`.
+    pub fn setPin(self: *Generation, target: []const u8) PublishResult {
+        if (self.publish_state == .failed) {
+            return .{ .outcome = .not_started, .err = error.PublishNotCommitted };
+        }
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const cfg = self.cfg;
+
+        const history_path = cfg.historyPathAlloc(a) catch |err|
+            return .{ .outcome = .not_started, .err = err };
+        const live_path = cfg.livePathAlloc(a) catch |err|
+            return .{ .outcome = .not_started, .err = err };
+
+        var live_dir = fsopen.openDir(a, cfg.anchor_fd, cfg.live_rel, .{
+            .source = .project,
+            .max_bytes = 0,
+        }) catch |err| return .{ .outcome = .not_started, .err = mapDirOpenErr(err) };
+        defer live_dir.close();
+
+        // Pre-check destination kind before creating history or staging anything.
+        checkSymlinkSlot(a, live_dir.fd, "runtime") catch |err| {
+            return .{ .outcome = .not_started, .err = err };
+        };
+
+        var hdir = fsopen.makeDirBeneath(a, cfg.anchor_fd, cfg.history_rel, .{
+            .source = .project,
+            .max_bytes = 0,
+        }) catch |err| return .{ .outcome = .not_started, .err = mapDirOpenErr(err) };
+        defer hdir.close();
+
+        sweepTrashBestEffort(a, hdir.fd);
+
+        return replaceSymlinkDurable(
+            a,
+            hdir.fd,
+            history_path,
+            ".trash-",
+            live_dir.fd,
+            live_path,
+            "runtime",
+            target,
+            false,
+            "crash:pin-staged",
+        );
+    }
+
+    /// Single owner of project store removal (`qpk clean`).
+    /// Concurrency: only one `qpk` command may run at a time per project (the #466 lease
+    /// goes here).
+    /// Named exception to "live changes only by exchange": moves `cfg.live_rel` into
+    /// `<history_rel>/.trash-XXXXXX` and sweeps `.trash-*`.
+    /// Order (#966 escape hatch): discard pending journal, open generation, trash live, sweep.
+    /// Edge cases: creates `cfg.history_rel` if missing when live exists; absent live counts as success.
+    pub fn clearProject(allocator: Allocator, io: std.Io, cfg: JournalConfig) !void {
+        try discardPendingJournal(allocator, io, cfg);
+        var gen = try Generation.open(allocator, io, cfg);
+        defer gen.deinit();
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        const live_st = try fsopen.statOptional(a, cfg.anchor_fd, cfg.live_rel, .{
+            .source = .project,
+            .max_bytes = 0,
+        }, .directory);
+        if (live_st == null) {
+            if (try fsopen.statOptional(a, cfg.anchor_fd, cfg.history_rel, .{
+                .source = .project,
+                .max_bytes = 0,
+            }, .directory) != null) {
+                var existing_hdir = try fsopen.openDir(a, cfg.anchor_fd, cfg.history_rel, .{
+                    .source = .project,
+                    .max_bytes = 0,
+                });
+                defer existing_hdir.close();
+                sweepTrashBestEffort(a, existing_hdir.fd);
+            }
+            return;
+        }
+
+        var hdir = try fsopen.makeDirBeneath(a, cfg.anchor_fd, cfg.history_rel, .{
+            .source = .project,
+            .max_bytes = 0,
+        });
+        defer hdir.close();
+
+        try trashSlot(a, cfg.anchor_fd, cfg.live_rel, hdir.fd);
+        sweepTrashBestEffort(a, hdir.fd);
+    }
 };
+
+fn sweepTrashBestEffort(allocator: Allocator, history_fd: fsopen.Fd) void {
+    _ = sweepTrash(allocator, history_fd) catch {};
+}
+
+test "activation: durability barrier ordering for private moveDurable and exchangeDurable" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    const expected_method: SyncMethod = if (builtin.os.tag == .macos) .fullfsync else .fsync;
+    const Observer = struct {
+        var kinds: [32]SyncKind = undefined;
+        var methods: [32]SyncMethod = undefined;
+        var count: usize = 0;
+
+        fn reset() void {
+            count = 0;
+        }
+
+        fn record(kind: SyncKind, method: SyncMethod, _: []const u8) void {
+            if (count < kinds.len) {
+                kinds[count] = kind;
+                methods[count] = method;
+                count += 1;
+            }
+        }
+    };
+
+    sync_observer = Observer.record;
+    defer sync_observer = null;
+
+    const file_a = try std.fmt.allocPrintSentinel(alloc, "{s}/a.txt", .{root}, 0);
+    defer alloc.free(file_a);
+    const file_b = try std.fmt.allocPrintSentinel(alloc, "{s}/b.txt", .{root}, 0);
+    defer alloc.free(file_b);
+    try writeFileDurable(alloc, io, file_a, "alpha");
+
+    Observer.reset();
+    try moveDurable(alloc, file_a, file_b);
+    try std.testing.expectEqual(@as(usize, 1), Observer.count);
+    try std.testing.expectEqual(SyncKind.dir, Observer.kinds[0]);
+    try std.testing.expectEqual(expected_method, Observer.methods[0]);
+
+    const dir_a = try std.fmt.allocPrintSentinel(alloc, "{s}/dir_a", .{root}, 0);
+    defer alloc.free(dir_a);
+    const dir_b = try std.fmt.allocPrintSentinel(alloc, "{s}/dir_b", .{root}, 0);
+    defer alloc.free(dir_b);
+    try cwd.createDirPath(io, dir_a);
+    try cwd.createDirPath(io, dir_b);
+    Observer.reset();
+    try exchangeDurable(alloc, dir_a, dir_b);
+    try std.testing.expectEqual(@as(usize, 3), Observer.count);
+    try std.testing.expectEqual(SyncKind.dir, Observer.kinds[0]);
+    try std.testing.expectEqual(SyncKind.dir, Observer.kinds[1]);
+    try std.testing.expectEqual(SyncKind.dir, Observer.kinds[2]);
+    try std.testing.expectEqual(expected_method, Observer.methods[0]);
+    try std.testing.expectEqual(expected_method, Observer.methods[1]);
+    try std.testing.expectEqual(expected_method, Observer.methods[2]);
+}
+
+test "error-path: checkSymlinkSlot, trashSlot, sweepTrash, Generation.clearProject" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(root);
+
+    var root_dir = try fsopen.openDir(gpa, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+
+    // Direct error-path checks first:
+    try tmp.dir.createDirPath(io, "not-a-link-dir");
+    try std.testing.expectError(error.DestinationNotSymlink, checkSymlinkSlot(gpa, root_dir.fd, "not-a-link-dir"));
+    try fsopen.createSymlinkAtZ(root_dir.fd, "not-a-link-dir", "sym-slot");
+    try tmp.dir.createDirPath(io, "hist");
+    var hist_dir = try fsopen.openDir(gpa, root_dir.fd, "hist", .{ .source = .project, .max_bytes = 0 });
+    defer hist_dir.close();
+    try std.testing.expectError(error.PathEscape, trashSlot(gpa, root_dir.fd, "sym-slot", hist_dir.fd));
+
+    // EP-1 OOM sweep across checkSymlinkSlot, trashSlot, sweepTrash (and removeEntryRecursiveNoFollow), clearProject.
+    const runs = try qsgate.run(struct {
+        fn runAll(a: Allocator, io_h: std.Io, rdir_fd: fsopen.Fd, hdir_fd: fsopen.Fd, base_root: []const u8) !void {
+            // 1. checkSymlinkSlot on missing entry
+            try checkSymlinkSlot(a, rdir_fd, "absent-link");
+
+            // 2. trashSlot + sweepTrash (with nested directory -> exercises removeEntryRecursiveNoFollow)
+            {
+                const slot_rel = "ep1-slot";
+                var slot_d = try fsopen.makeDirBeneath(std.testing.allocator, rdir_fd, "ep1-slot/sub", .{
+                    .source = .project,
+                    .max_bytes = 0,
+                });
+                slot_d.close();
+                defer {
+                    _ = sweepTrash(std.testing.allocator, hdir_fd) catch {};
+                    if (fsopen.statOptional(std.testing.allocator, rdir_fd, slot_rel, .{ .source = .project, .max_bytes = 0 }, .directory) catch null != null) {
+                        trashSlot(std.testing.allocator, rdir_fd, slot_rel, hdir_fd) catch {};
+                        _ = sweepTrash(std.testing.allocator, hdir_fd) catch {};
+                    }
+                }
+                try trashSlot(a, rdir_fd, slot_rel, hdir_fd);
+                _ = try sweepTrash(a, hdir_fd);
+            }
+
+            // 3. Generation.clearProject on a tiny project live dir
+            {
+                const proj_live = try std.fmt.allocPrint(std.testing.allocator, "{s}/ep1-live", .{base_root});
+                defer std.testing.allocator.free(proj_live);
+                const proj_hist = try std.fmt.allocPrint(std.testing.allocator, "{s}/ep1-hist", .{base_root});
+                defer std.testing.allocator.free(proj_hist);
+                var ld = try fsopen.makeDirBeneath(std.testing.allocator, fsopen.CWD, proj_live, .{
+                    .source = .project,
+                    .max_bytes = 0,
+                });
+                ld.close();
+                const Dummy = struct {
+                    fn verify(_: Allocator, _: std.Io, _: []const u8, _: []const u8) !void {}
+                };
+                const cfg: JournalConfig = .{
+                    .anchor_fd = fsopen.CWD,
+                    .anchor_path = ".",
+                    .history_rel = proj_hist,
+                    .live_rel = proj_live,
+                    .marker_name = ".qpk-lock",
+                    .verify_fn = Dummy.verify,
+                };
+                try Generation.clearProject(a, io_h, cfg);
+            }
+        }
+    }.runAll, .{ io, root_dir.fd, hist_dir.fd, root });
+    try std.testing.expect(runs >= 2);
+}

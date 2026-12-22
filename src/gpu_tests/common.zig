@@ -118,40 +118,6 @@ pub fn randUniform(state: *u64, lo: f32, hi: f32) f32 {
     return lo + (hi - lo) * u;
 }
 
-pub const GuardedOutTensor = struct {
-    pub const GUARD_BYTES: usize = 64;
-    pub const SENTINEL: u8 = 0xA5;
-
-    buf: qs.Buffer,
-    tensor: qs.Tensor,
-    out_bytes: usize,
-
-    pub fn init(ctx: *qs.Context, dims: []const i32, dtype: qs.DType) !GuardedOutTensor {
-        var elems: usize = 1;
-        for (dims) |d| {
-            try std.testing.expect(d >= 0);
-            elems *= @intCast(d);
-        }
-        const out_bytes = elems * dtype.byteSize();
-        var buf = try ctx.allocBuffer(out_bytes + GUARD_BYTES);
-        errdefer buf.deinit();
-        @memset(buf.bytes().?, SENTINEL);
-        const tensor = try buf.asTensor(dims, dtype);
-        return .{ .buf = buf, .tensor = tensor, .out_bytes = out_bytes };
-    }
-
-    pub fn deinit(self: *GuardedOutTensor) void {
-        self.buf.deinit();
-    }
-
-    pub fn expectGuardIntact(self: *const GuardedOutTensor) !void {
-        const tail = self.buf.bytes().?[self.out_bytes .. self.out_bytes + GUARD_BYTES];
-        for (tail) |b| {
-            try std.testing.expectEqual(SENTINEL, b);
-        }
-    }
-};
-
 pub fn fusionBufSlot(comptime root: anytype, comptime name: []const u8) u32 {
     return comptime blk: {
         const kg_fusion = @import("quickgroup_fusion");

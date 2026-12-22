@@ -815,7 +815,7 @@ test "gpu: #667 qs_ops_layout sigmoid fast_lossless (bf16 + f32) exact + guard t
         want_f32[i] = if (v <= -88.0) 0.0 else if (v >= 88.0) 1.0 else refSafeSigmoidF32(v);
     }
     try bf16_fl.expectEqual(u16, &want_bf);
-    // qs_sigmoid_f32 compiles with `.precise` using `metal::exp` (<= 3 f32 ULP vs CPU libm `@exp`).
+    // qs_ops_sigmoid_f32 compiles with `.precise` using `metal::exp` (<= 3 f32 ULP vs CPU libm `@exp`).
     // Keep saturated extremes (`v <= -88` -> exact `0.0`, `v >= 88` -> exact `1.0`) bit-exact.
     try f32_fl.expectUlp(f32, &want_f32, 3);
     const got_f32 = try f32_fl.logical(f32);

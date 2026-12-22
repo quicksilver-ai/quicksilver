@@ -81,8 +81,8 @@ if [ "$os_name" = "Darwin" ]; then
       echo "metal-plugin-abi-guard unexpectedly triggered ambient discovery: $guard_out" >&2
       exit 1
     fi
-  elif [ "${GITHUB_JOB:-}" = "build-and-test-macos" ]; then
-    echo "FAIL T10: pinned Metal toolchain missing in build-and-test-macos" >&2
+  elif [ "${GITHUB_JOB:-}" = "build-and-test-macos" ] || [ "${GITHUB_JOB:-}" = "macos-qpk" ]; then
+    echo "FAIL T10: pinned Metal toolchain missing in ${GITHUB_JOB}" >&2
     exit 1
   else
     echo "SKIP T10 plugin build: pinned Metal toolchain absent"

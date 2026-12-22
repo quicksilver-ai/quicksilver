@@ -3,11 +3,45 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const test_operands = @import("qs_test_operands");
 const common = @import("common.zig");
 const checkOptionalNaxSection = common.checkOptionalNaxSection;
-const randUniform = common.randUniform;
 const fusionBufSlot = common.fusionBufSlot;
 const fusionParamsSlot = common.fusionParamsSlot;
+
+fn rngU64(rng: *test_operands.Rng) u64 {
+    return rng.nextU64();
+}
+
+fn rngByte(rng: *test_operands.Rng) u8 {
+    return @truncate(rng.nextU64() >> 56);
+}
+
+fn rngUniform(rng: *test_operands.Rng, lo: f32, hi: f32) f32 {
+    const unit = (rng.nextUnitF32() + 1.0) * 0.5;
+    return lo + (hi - lo) * unit;
+}
+
+fn allowUnitDims(case: *test_operands.Case, count: usize) !void {
+    if (count >= 2) {
+        _ = try case.dimsAllow(.{ .ONE_A = 1, .ONE_B = 1 }, .{
+            .one = &.{ .ONE_A, .ONE_B },
+            .equal = &.{.{ .ONE_A, .ONE_B }},
+        });
+    } else if (count == 1) {
+        _ = try case.dimsAllow(.{ .ONE = 1 }, .{ .one = &.{.ONE} });
+    }
+}
+
+fn liveSlice(op: *test_operands.Operand, comptime T: type) []T {
+    const bytes = op.rawBytes()[op.layout.byte_offset .. op.layout.byte_offset + op.layout.logical_elems * @sizeOf(T)];
+    return @alignCast(std.mem.bytesAsSlice(T, bytes));
+}
+
+fn markChecked(op: *test_operands.Operand) !void {
+    try op.checkPads();
+    op.checked = true;
+}
 
 test "gpu: nax_int8 swappable in-TGP HINT4L_G16 loader bit-exact vs 2-pass unpack + INT8 NAX GEMM" {
     const g = @import("quickgroup_nax_int8").graphs;
@@ -55,62 +89,61 @@ test "gpu: nax_int8 swappable in-TGP HINT4L_G16 loader bit-exact vs 2-pass unpac
         .{ .m = 200, .n = 130, .k = 1280 }, // multi-tile M > 64 (m0 > 0) + multi-chunk K (NB=5)
     };
 
-    var st: u64 = 0x4147_16A0;
+    const a = std.testing.allocator;
+    var rng = test_operands.Rng.init(0x4147_16A0);
     const unpack_root = @import("quickgroup_fusion").graphs.graph_qwen4_moe19_unpack_hint4l_g16_v4_3.single;
     const ref_root = g.graph_nax_gemm_i8_b256f_bf16.single;
     const hint4l_root = g.graph_nax_int8_gemm_hint4l_g16_bf16.single;
 
-    for (shapes) |sh| {
+    for (shapes, 0..) |sh, si| {
         const M = sh.m;
         const N = sh.n;
         const K = sh.k;
         const NB = K / 256;
 
-        var bx_q = try ctx.allocBuffer(M * K);
-        defer bx_q.deinit();
-        var bw_packed = try ctx.allocBuffer(N * (K / 2));
-        defer bw_packed.deinit();
-        var bmscales = try ctx.allocBuffer(N * NB * 8);
-        defer bmscales.deinit();
-        var bx_s = try ctx.allocBuffer(NB * M * 4);
-        defer bx_s.deinit();
-        var bw_s = try ctx.allocBuffer(NB * N * 4);
-        defer bw_s.deinit();
-        var bw_unpacked = try ctx.allocBuffer(N * K);
-        defer bw_unpacked.deinit();
-        var by_ref = try ctx.allocBuffer(M * N * 2);
-        defer by_ref.deinit();
-        var by_tgp = try ctx.allocBuffer(M * N * 2);
-        defer by_tgp.deinit();
-        var by_det = try ctx.allocBuffer(M * N * 2);
-        defer by_det.deinit();
+        const xq = try a.alloc(i8, M * K);
+        defer a.free(xq);
+        const wp = try a.alloc(u8, N * (K / 2));
+        defer a.free(wp);
+        const ms = try a.alloc(u64, N * NB);
+        defer a.free(ms);
+        const xs = try a.alloc(f32, NB * M);
+        defer a.free(xs);
+        const ws = try a.alloc(f32, NB * N);
+        defer a.free(ws);
+        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(rngUniform(&rng, -127.0, 127.0))));
+        for (wp) |*v| v.* = rngByte(&rng);
+        for (ms) |*v| v.* = rngU64(&rng);
+        for (xs) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
+        for (ws) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
 
-        const xq = bx_q.sliceAs(i8, M * K).?;
-        const wp = bw_packed.sliceAs(u8, N * (K / 2)).?;
-        const ms = bmscales.sliceAs(u64, N * NB).?;
-        const xs = bx_s.sliceAs(f32, NB * M).?;
-        const ws = bw_s.sliceAs(f32, NB * N).?;
-        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (wp) |*v| {
-            st = st *% 6364136223846793005 +% 1442695040888963407;
-            v.* = @truncate(st >> 56);
-        }
-        for (ms) |*v| {
-            st = st *% 6364136223846793005 +% 1442695040888963407;
-            v.* = st;
-        }
-        for (xs) |*v| v.* = randUniform(&st, 0.002, 0.04);
-        for (ws) |*v| v.* = randUniform(&st, 0.002, 0.04);
-
-        const tx_q = try bx_q.asTensor(&.{ @intCast(M), @intCast(K) }, .int8);
-        const tw_packed = try bw_packed.asTensor(&.{ @intCast(N), @intCast(K / 2) }, .uint8);
-        const tmscales = try bmscales.asTensor(&.{ @intCast(N), @intCast(NB) }, .uint64);
-        const tx_s = try bx_s.asTensor(&.{ @intCast(NB), @intCast(M) }, .float32);
-        const tw_s = try bw_s.asTensor(&.{ @intCast(NB), @intCast(N) }, .float32);
-        const tw_unpacked = try bw_unpacked.asTensor(&.{ @intCast(N), @intCast(K) }, .int8);
-        const ty_ref = try by_ref.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
-        const ty_tgp = try by_tgp.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
-        const ty_det = try by_det.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+        var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1801_0000 + @as(u64, si) });
+        defer case.deinit();
+        try allowUnitDims(&case, @as(usize, @intFromBool(M == 1)) + @as(usize, @intFromBool(NB == 1)));
+        const op_xq = try case.input("x_q", .int8, &.{ @intCast(M), @intCast(K) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i8 = xq },
+        });
+        const op_wp = try case.input("w_packed", .uint8, &.{ @intCast(N), @intCast(K / 2) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = wp },
+        });
+        const op_ms = try case.input("mscales", .uint64, &.{ @intCast(N), @intCast(NB) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u64 = ms },
+        });
+        const op_xs = try case.input("x_s", .float32, &.{ @intCast(NB), @intCast(M) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = xs },
+        });
+        const op_ws = try case.input("w_s", .float32, &.{ @intCast(NB), @intCast(N) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = ws },
+        });
+        const op_wu = try case.output("w_unpacked", .int8, &.{ @intCast(N), @intCast(K) }, .{ .layout = .packed_no_contract });
+        const op_y_ref = try case.output("y_ref", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const op_y_tgp = try case.output("y_tgp", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const op_y_det = try case.output("y_det", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
 
         // Pass 1: 2-pass DRAM reference (HINT4L unpack -> INT8 NAX GEMM).
         {
@@ -122,9 +155,9 @@ test "gpu: nax_int8 swappable in-TGP HINT4L_G16 loader bit-exact vs 2-pass unpac
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso_unpack);
-            try enc.setTensorReadOnly(tw_packed, fusionBufSlot(unpack_root, "w_packed"));
-            try enc.setTensorReadOnly(tmscales, fusionBufSlot(unpack_root, "mscales"));
-            try enc.setTensor(tw_unpacked, fusionBufSlot(unpack_root, "q_out"));
+            try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(unpack_root, "w_packed"));
+            try enc.setTensorReadOnly(op_ms.tensor, fusionBufSlot(unpack_root, "mscales"));
+            try enc.setTensor(op_wu.tensor, fusionBufSlot(unpack_root, "q_out"));
             try enc.setValue(@import("quickgroup_fusion").graphs.Qwen4Moe19UnpackHint4lG16V43Params, &p_unpack, fusionParamsSlot(unpack_root));
             try enc.dispatchThreadgroups(.{ unpack_tgs, 1, 1 }, .{ 256, 1, 1 });
             enc.end();
@@ -133,11 +166,11 @@ test "gpu: nax_int8 swappable in-TGP HINT4L_G16 loader bit-exact vs 2-pass unpac
             var cb2 = try ctx.beginCommandBuffer(true);
             var enc2 = try cb2.beginCompute();
             enc2.setPipeline(pso_ref_gemm);
-            try enc2.setTensorReadOnly(tx_q, fusionBufSlot(ref_root, "x_q"));
-            try enc2.setTensorReadOnly(tw_unpacked, fusionBufSlot(ref_root, "w_q"));
-            try enc2.setTensorReadOnly(tx_s, fusionBufSlot(ref_root, "x_s"));
-            try enc2.setTensorReadOnly(tw_s, fusionBufSlot(ref_root, "w_s"));
-            try enc2.setTensor(ty_ref, fusionBufSlot(ref_root, "y_out"));
+            try enc2.setTensorReadOnly(op_xq.tensor, fusionBufSlot(ref_root, "x_q"));
+            try enc2.setTensorReadOnly(op_wu.tensor, fusionBufSlot(ref_root, "w_q"));
+            try enc2.setTensorReadOnly(op_xs.tensor, fusionBufSlot(ref_root, "x_s"));
+            try enc2.setTensorReadOnly(op_ws.tensor, fusionBufSlot(ref_root, "w_s"));
+            try enc2.setTensor(op_y_ref.tensor, fusionBufSlot(ref_root, "y_out"));
             try enc2.setValue(g.NaxGemmI8B256fBf16Params, &p_ref, fusionParamsSlot(ref_root));
             const ref_tiles = ((M + 63) / 64) * ((N + 127) / 128);
             try enc2.dispatchThreadgroups(.{ @intCast(ref_tiles), 1, 1 }, .{ 256, 1, 1 });
@@ -150,15 +183,15 @@ test "gpu: nax_int8 swappable in-TGP HINT4L_G16 loader bit-exact vs 2-pass unpac
             const p_tgp: g.NaxInt8GemmHint4lG16Bf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
             const tgp_tiles = ((M + 63) / 64) * ((N + 63) / 64);
 
-            for ([_]qs.Tensor{ ty_tgp, ty_det }) |dst_y| {
+            for ([_]qs.Tensor{ op_y_tgp.tensor, op_y_det.tensor }) |dst_y| {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
                 enc.setPipeline(pso_hint4l);
-                try enc.setTensorReadOnly(tx_q, fusionBufSlot(hint4l_root, "x_q"));
-                try enc.setTensorReadOnly(tw_packed, fusionBufSlot(hint4l_root, "w_packed"));
-                try enc.setTensorReadOnly(tmscales, fusionBufSlot(hint4l_root, "mscales"));
-                try enc.setTensorReadOnly(tx_s, fusionBufSlot(hint4l_root, "x_s"));
-                try enc.setTensorReadOnly(tw_s, fusionBufSlot(hint4l_root, "w_s"));
+                try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(hint4l_root, "x_q"));
+                try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(hint4l_root, "w_packed"));
+                try enc.setTensorReadOnly(op_ms.tensor, fusionBufSlot(hint4l_root, "mscales"));
+                try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(hint4l_root, "x_s"));
+                try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(hint4l_root, "w_s"));
                 try enc.setTensor(dst_y, fusionBufSlot(hint4l_root, "y_out"));
                 try enc.setValue(g.NaxInt8GemmHint4lG16Bf16Params, &p_tgp, fusionParamsSlot(hint4l_root));
                 try enc.dispatchThreadgroups(.{ @intCast(tgp_tiles), 1, 1 }, .{ 128, 1, 1 });
@@ -167,55 +200,59 @@ test "gpu: nax_int8 swappable in-TGP HINT4L_G16 loader bit-exact vs 2-pass unpac
             }
         }
 
-        const got_ref = by_ref.sliceAs(u16, M * N).?;
-        const got_tgp = by_tgp.sliceAs(u16, M * N).?;
-        const got_det = by_det.sliceAs(u16, M * N).?;
+        const got_ref = try op_y_ref.logical(u16);
+        const got_tgp = try op_y_tgp.logical(u16);
+        const got_det = try op_y_det.logical(u16);
         var mismatches: usize = 0;
         for (0..M * N) |idx| {
             if (got_tgp[idx] != got_ref[idx]) mismatches += 1;
             try std.testing.expectEqual(got_tgp[idx], got_det[idx]);
         }
         try std.testing.expectEqual(@as(usize, 0), mismatches);
+        try markChecked(op_wu);
+        try markChecked(op_y_ref);
+        try markChecked(op_y_tgp);
+        try markChecked(op_y_det);
+        try case.finish();
     }
 
     // Empty-shape safety: M=0, N=0, K=0 must early-return without touching output.
     {
-        var bx_q = try ctx.allocBuffer(256);
-        defer bx_q.deinit();
-        var bw_packed = try ctx.allocBuffer(128);
-        defer bw_packed.deinit();
-        var bmscales = try ctx.allocBuffer(8);
-        defer bmscales.deinit();
-        var bx_s = try ctx.allocBuffer(4);
-        defer bx_s.deinit();
-        var bw_s = try ctx.allocBuffer(4);
-        defer bw_s.deinit();
-        var by_out = try ctx.allocBuffer(64 * 2);
-        defer by_out.deinit();
+        var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1801_00FF });
+        defer case.deinit();
+        try allowUnitDims(&case, 1);
+        const op_xq = try case.input("x_q", .int8, &.{256}, .{ .layout = .packed_no_contract });
+        const op_wp = try case.input("w_packed", .uint8, &.{128}, .{ .layout = .packed_no_contract });
+        const op_ms = try case.input("mscales", .uint64, &.{1}, .{ .layout = .packed_no_contract });
+        const op_xs = try case.input("x_s", .float32, &.{1}, .{ .layout = .packed_no_contract });
+        const op_ws = try case.input("w_s", .float32, &.{1}, .{ .layout = .packed_no_contract });
+        const op_y = try case.output("y_out", .bfloat16, &.{64}, .{ .layout = .packed_no_contract });
 
-        const y_h = by_out.sliceAs(u16, 64).?;
         const sentinel: u16 = qs.f32ToBf16(-77.0);
         for ([_]g.NaxInt8GemmHint4lG16Bf16Params{
             .{ .m_dim = 0, .n_dim = 64, .k_dim = 256 },
             .{ .m_dim = 64, .n_dim = 0, .k_dim = 256 },
             .{ .m_dim = 64, .n_dim = 64, .k_dim = 0 },
         }) |empty_p| {
-            @memset(y_h, sentinel);
+            @memset(liveSlice(op_y, u16), sentinel);
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso_hint4l);
-            try enc.setBufferHeld(bx_q.raw, bx_q.ownerHold().?, 0, fusionBufSlot(hint4l_root, "x_q"));
-            try enc.setBufferHeld(bw_packed.raw, bw_packed.ownerHold().?, 0, fusionBufSlot(hint4l_root, "w_packed"));
-            try enc.setBufferHeld(bmscales.raw, bmscales.ownerHold().?, 0, fusionBufSlot(hint4l_root, "mscales"));
-            try enc.setBufferHeld(bx_s.raw, bx_s.ownerHold().?, 0, fusionBufSlot(hint4l_root, "x_s"));
-            try enc.setBufferHeld(bw_s.raw, bw_s.ownerHold().?, 0, fusionBufSlot(hint4l_root, "w_s"));
-            try enc.setBufferHeld(by_out.raw, by_out.ownerHold().?, 0, fusionBufSlot(hint4l_root, "y_out"));
+            try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(hint4l_root, "x_q"));
+            try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(hint4l_root, "w_packed"));
+            try enc.setTensorReadOnly(op_ms.tensor, fusionBufSlot(hint4l_root, "mscales"));
+            try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(hint4l_root, "x_s"));
+            try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(hint4l_root, "w_s"));
+            try enc.setTensor(op_y.tensor, fusionBufSlot(hint4l_root, "y_out"));
             try enc.setValue(g.NaxInt8GemmHint4lG16Bf16Params, &empty_p, fusionParamsSlot(hint4l_root));
             try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
-            for (y_h) |v| try std.testing.expectEqual(sentinel, v);
+            const got_y = try op_y.logical(u16);
+            for (got_y) |v| try std.testing.expectEqual(sentinel, v);
         }
+        try markChecked(op_y);
+        try case.finish();
     }
 }
 
@@ -257,43 +294,32 @@ test "gpu: nax_int8 swappable in-TGP HINT8_H256 packed loader bit-exact vs unpac
         .{ .m = 200, .n = 130, .k = 1280 }, // multi-tile M > 64 (m0 > 0) + multi-chunk K (NB=5)
     };
 
-    var st: u64 = 0x8256_C0DE;
+    const a = std.testing.allocator;
+    var rng = test_operands.Rng.init(0x8256_C0DE);
     const ref_root = g.graph_nax_gemm_i8_b256f_bf16.single;
     const hint8_root = g.graph_nax_int8_gemm_hint8_packed_bf16.single;
 
-    for (shapes) |sh| {
+    for (shapes, 0..) |sh, si| {
         const M = sh.m;
         const N = sh.n;
         const K = sh.k;
         const NB = K / 256;
         const packed_bytes = N * NB * 260;
 
-        var bx_q = try ctx.allocBuffer(M * K);
-        defer bx_q.deinit();
-        var bw_q = try ctx.allocBuffer(N * K);
-        defer bw_q.deinit();
-        var bx_s = try ctx.allocBuffer(NB * M * 4);
-        defer bx_s.deinit();
-        var bw_s = try ctx.allocBuffer(NB * N * 4);
-        defer bw_s.deinit();
-        var bw_packed = try ctx.allocBuffer(packed_bytes);
-        defer bw_packed.deinit();
-        var by_ref = try ctx.allocBuffer(M * N * 2);
-        defer by_ref.deinit();
-        var by_tgp = try ctx.allocBuffer(M * N * 2);
-        defer by_tgp.deinit();
-        var by_det = try ctx.allocBuffer(M * N * 2);
-        defer by_det.deinit();
-
-        const xq = bx_q.sliceAs(i8, M * K).?;
-        const wq = bw_q.sliceAs(i8, N * K).?;
-        const xs = bx_s.sliceAs(f32, NB * M).?;
-        const ws = bw_s.sliceAs(f32, NB * N).?;
-        const wp = bw_packed.sliceAs(u8, packed_bytes).?;
-        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (wq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (xs) |*v| v.* = randUniform(&st, 0.002, 0.04);
-        for (ws) |*v| v.* = randUniform(&st, 0.002, 0.04);
+        const xq = try a.alloc(i8, M * K);
+        defer a.free(xq);
+        const wq = try a.alloc(i8, N * K);
+        defer a.free(wq);
+        const xs = try a.alloc(f32, NB * M);
+        defer a.free(xs);
+        const ws = try a.alloc(f32, NB * N);
+        defer a.free(ws);
+        const wp = try a.alloc(u8, packed_bytes);
+        defer a.free(wp);
+        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(rngUniform(&rng, -127.0, 127.0))));
+        for (wq) |*v| v.* = @intCast(@as(i32, @intFromFloat(rngUniform(&rng, -127.0, 127.0))));
+        for (xs) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
+        for (ws) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
 
         // Pack into 260-byte HINT8_H256 blocks: [N, K/256] x (256B i8 + 4B LE f32 scale).
         for (0..N) |n| {
@@ -308,14 +334,32 @@ test "gpu: nax_int8 swappable in-TGP HINT8_H256 packed loader bit-exact vs unpac
             }
         }
 
-        const tx_q = try bx_q.asTensor(&.{ @intCast(M), @intCast(K) }, .int8);
-        const tw_q = try bw_q.asTensor(&.{ @intCast(N), @intCast(K) }, .int8);
-        const tx_s = try bx_s.asTensor(&.{ @intCast(NB), @intCast(M) }, .float32);
-        const tw_s = try bw_s.asTensor(&.{ @intCast(NB), @intCast(N) }, .float32);
-        const tw_packed = try bw_packed.asTensor(&.{@intCast(packed_bytes)}, .int8);
-        const ty_ref = try by_ref.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
-        const ty_tgp = try by_tgp.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
-        const ty_det = try by_det.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+        var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1802_0000 + @as(u64, si) });
+        defer case.deinit();
+        try allowUnitDims(&case, @as(usize, @intFromBool(M == 1)) + @as(usize, @intFromBool(NB == 1)));
+        const op_xq = try case.input("x_q", .int8, &.{ @intCast(M), @intCast(K) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i8 = xq },
+        });
+        const op_wq = try case.input("w_q", .int8, &.{ @intCast(N), @intCast(K) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i8 = wq },
+        });
+        const op_xs = try case.input("x_s", .float32, &.{ @intCast(NB), @intCast(M) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = xs },
+        });
+        const op_ws = try case.input("w_s", .float32, &.{ @intCast(NB), @intCast(N) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = ws },
+        });
+        const op_wp = try case.input("w_packed", .int8, &.{@intCast(packed_bytes)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i8 = @ptrCast(wp) },
+        });
+        const op_y_ref = try case.output("y_ref", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const op_y_tgp = try case.output("y_tgp", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const op_y_det = try case.output("y_det", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
 
         // Reference: unpacked INT8 NAX GEMM.
         {
@@ -324,11 +368,11 @@ test "gpu: nax_int8 swappable in-TGP HINT8_H256 packed loader bit-exact vs unpac
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso_ref_gemm);
-            try enc.setTensorReadOnly(tx_q, fusionBufSlot(ref_root, "x_q"));
-            try enc.setTensorReadOnly(tw_q, fusionBufSlot(ref_root, "w_q"));
-            try enc.setTensorReadOnly(tx_s, fusionBufSlot(ref_root, "x_s"));
-            try enc.setTensorReadOnly(tw_s, fusionBufSlot(ref_root, "w_s"));
-            try enc.setTensor(ty_ref, fusionBufSlot(ref_root, "y_out"));
+            try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(ref_root, "x_q"));
+            try enc.setTensorReadOnly(op_wq.tensor, fusionBufSlot(ref_root, "w_q"));
+            try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(ref_root, "x_s"));
+            try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(ref_root, "w_s"));
+            try enc.setTensor(op_y_ref.tensor, fusionBufSlot(ref_root, "y_out"));
             try enc.setValue(g.NaxGemmI8B256fBf16Params, &p_ref, fusionParamsSlot(ref_root));
             try enc.dispatchThreadgroups(.{ @intCast(ref_tiles), 1, 1 }, .{ 256, 1, 1 });
             enc.end();
@@ -340,13 +384,13 @@ test "gpu: nax_int8 swappable in-TGP HINT8_H256 packed loader bit-exact vs unpac
             const p_tgp: g.NaxInt8GemmHint8PackedBf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
             const tgp_tiles = ((M + 63) / 64) * ((N + 63) / 64);
 
-            for ([_]qs.Tensor{ ty_tgp, ty_det }) |dst_y| {
+            for ([_]qs.Tensor{ op_y_tgp.tensor, op_y_det.tensor }) |dst_y| {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
                 enc.setPipeline(pso_hint8);
-                try enc.setTensorReadOnly(tx_q, fusionBufSlot(hint8_root, "x_q"));
-                try enc.setTensorReadOnly(tw_packed, fusionBufSlot(hint8_root, "w_packed"));
-                try enc.setTensorReadOnly(tx_s, fusionBufSlot(hint8_root, "x_s"));
+                try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(hint8_root, "x_q"));
+                try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(hint8_root, "w_packed"));
+                try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(hint8_root, "x_s"));
                 try enc.setTensor(dst_y, fusionBufSlot(hint8_root, "y_out"));
                 try enc.setValue(g.NaxInt8GemmHint8PackedBf16Params, &p_tgp, fusionParamsSlot(hint8_root));
                 try enc.dispatchThreadgroups(.{ @intCast(tgp_tiles), 1, 1 }, .{ 128, 1, 1 });
@@ -355,49 +399,54 @@ test "gpu: nax_int8 swappable in-TGP HINT8_H256 packed loader bit-exact vs unpac
             }
         }
 
-        const got_ref = by_ref.sliceAs(u16, M * N).?;
-        const got_tgp = by_tgp.sliceAs(u16, M * N).?;
-        const got_det = by_det.sliceAs(u16, M * N).?;
+        const got_ref = try op_y_ref.logical(u16);
+        const got_tgp = try op_y_tgp.logical(u16);
+        const got_det = try op_y_det.logical(u16);
         var mismatches: usize = 0;
         for (0..M * N) |idx| {
             if (got_tgp[idx] != got_ref[idx]) mismatches += 1;
             try std.testing.expectEqual(got_tgp[idx], got_det[idx]);
         }
         try std.testing.expectEqual(@as(usize, 0), mismatches);
+        try markChecked(op_y_ref);
+        try markChecked(op_y_tgp);
+        try markChecked(op_y_det);
+        try case.finish();
     }
 
     // Empty-shape safety: M=0, N=0, K=0 must early-return without touching output.
     {
-        var bx_q = try ctx.allocBuffer(256);
-        defer bx_q.deinit();
-        var bw_packed = try ctx.allocBuffer(260);
-        defer bw_packed.deinit();
-        var bx_s = try ctx.allocBuffer(4);
-        defer bx_s.deinit();
-        var by_out = try ctx.allocBuffer(64 * 2);
-        defer by_out.deinit();
+        var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1802_00FF });
+        defer case.deinit();
+        try allowUnitDims(&case, 1);
+        const op_xq = try case.input("x_q", .int8, &.{256}, .{ .layout = .packed_no_contract });
+        const op_wp = try case.input("w_packed", .int8, &.{260}, .{ .layout = .packed_no_contract });
+        const op_xs = try case.input("x_s", .float32, &.{1}, .{ .layout = .packed_no_contract });
+        const op_y = try case.output("y_out", .bfloat16, &.{64}, .{ .layout = .packed_no_contract });
 
-        const y_h = by_out.sliceAs(u16, 64).?;
         const sentinel: u16 = qs.f32ToBf16(-77.0);
         for ([_]g.NaxInt8GemmHint8PackedBf16Params{
             .{ .m_dim = 0, .n_dim = 64, .k_dim = 256 },
             .{ .m_dim = 64, .n_dim = 0, .k_dim = 256 },
             .{ .m_dim = 64, .n_dim = 64, .k_dim = 0 },
         }) |empty_p| {
-            @memset(y_h, sentinel);
+            @memset(liveSlice(op_y, u16), sentinel);
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso_hint8);
-            try enc.setBufferHeld(bx_q.raw, bx_q.ownerHold().?, 0, fusionBufSlot(hint8_root, "x_q"));
-            try enc.setBufferHeld(bw_packed.raw, bw_packed.ownerHold().?, 0, fusionBufSlot(hint8_root, "w_packed"));
-            try enc.setBufferHeld(bx_s.raw, bx_s.ownerHold().?, 0, fusionBufSlot(hint8_root, "x_s"));
-            try enc.setBufferHeld(by_out.raw, by_out.ownerHold().?, 0, fusionBufSlot(hint8_root, "y_out"));
+            try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(hint8_root, "x_q"));
+            try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(hint8_root, "w_packed"));
+            try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(hint8_root, "x_s"));
+            try enc.setTensor(op_y.tensor, fusionBufSlot(hint8_root, "y_out"));
             try enc.setValue(g.NaxInt8GemmHint8PackedBf16Params, &empty_p, fusionParamsSlot(hint8_root));
             try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
-            for (y_h) |v| try std.testing.expectEqual(sentinel, v);
+            const got_y = try op_y.logical(u16);
+            for (got_y) |v| try std.testing.expectEqual(sentinel, v);
         }
+        try markChecked(op_y);
+        try case.finish();
     }
 }
 
@@ -443,69 +492,74 @@ test "gpu: nax_int8 native INT8 GGUF Q8_0 (FG=32) loader vs f64 reference" {
         .{ .m = 200, .n = 130, .k = 512 }, // multi-tile M > 64 (m0 > 0) + multi-chunk K (NB=16)
     };
 
-    var st: u64 = 0x0080_3412;
+    const a = std.testing.allocator;
+    var rng = test_operands.Rng.init(0x0080_3412);
     const q80_root = g.graph_nax_int8_gemm_q8_0_bf16.single;
 
-    for (shapes) |sh| {
+    for (shapes, 0..) |sh, si| {
         const M = sh.m;
         const N = sh.n;
         const K = sh.k;
         const NB = K / 32;
         const packed_bytes = N * NB * 34;
 
-        var bx_q = try ctx.allocBuffer(M * K);
-        defer bx_q.deinit();
-        var bw_packed = try ctx.allocBuffer(packed_bytes);
-        defer bw_packed.deinit();
-        var bx_scale = try ctx.allocBuffer(M * NB * 4);
-        defer bx_scale.deinit();
-        var by_out = try ctx.allocBuffer(M * N * 2);
-        defer by_out.deinit();
-        var by_det = try ctx.allocBuffer(M * N * 2);
-        defer by_det.deinit();
+        const xq = try a.alloc(i8, M * K);
+        defer a.free(xq);
+        const wp = try a.alloc(u8, packed_bytes);
+        defer a.free(wp);
+        const xs = try a.alloc(f32, M * NB);
+        defer a.free(xs);
+        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(rngUniform(&rng, -127.0, 127.0))));
+        for (xs) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
 
-        const xq = bx_q.sliceAs(i8, M * K).?;
-        const wp = bw_packed.sliceAs(u8, packed_bytes).?;
-        const xs = bx_scale.sliceAs(f32, M * NB).?;
-        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (xs) |*v| v.* = randUniform(&st, 0.002, 0.04);
-
-        const dw_host = try std.testing.allocator.alloc(f16, N * NB);
-        defer std.testing.allocator.free(dw_host);
-        const wq_host = try std.testing.allocator.alloc(i8, N * K);
-        defer std.testing.allocator.free(wq_host);
+        const dw_host = try a.alloc(f16, N * NB);
+        defer a.free(dw_host);
+        const wq_host = try a.alloc(i8, N * K);
+        defer a.free(wq_host);
 
         for (0..N) |n| {
             for (0..NB) |grp| {
-                const d_f16: f16 = @floatCast(randUniform(&st, 0.002, 0.04));
+                const d_f16: f16 = @floatCast(rngUniform(&rng, 0.002, 0.04));
                 dw_host[n * NB + grp] = d_f16;
                 const d_bits: u16 = @bitCast(d_f16);
                 const off = (n * NB + grp) * 34;
                 std.mem.writeInt(u16, wp[off..][0..2], d_bits, .little);
                 for (0..32) |j| {
-                    const qv: i8 = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
+                    const qv: i8 = @intCast(@as(i32, @intFromFloat(rngUniform(&rng, -127.0, 127.0))));
                     wq_host[n * K + grp * 32 + j] = qv;
                     wp[off + 2 + j] = @bitCast(qv);
                 }
             }
         }
 
-        const tx_q = try bx_q.asTensor(&.{ @intCast(M), @intCast(K) }, .int8);
-        const tw_packed = try bw_packed.asTensor(&.{@intCast(packed_bytes)}, .int8);
-        const tx_scale = try bx_scale.asTensor(&.{ @intCast(M), @intCast(NB) }, .float32);
-        const ty_out = try by_out.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
-        const ty_det = try by_det.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+        var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1803_0000 + @as(u64, si) });
+        defer case.deinit();
+        try allowUnitDims(&case, @as(usize, @intFromBool(M == 1)) + @as(usize, @intFromBool(NB == 1)));
+        const op_xq = try case.input("x_q", .int8, &.{ @intCast(M), @intCast(K) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i8 = xq },
+        });
+        const op_wp = try case.input("w_packed", .int8, &.{@intCast(packed_bytes)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i8 = @ptrCast(wp) },
+        });
+        const op_xs = try case.input("x_scale", .float32, &.{ @intCast(M), @intCast(NB) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = xs },
+        });
+        const op_y = try case.output("y_out", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const op_det = try case.output("y_det", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
 
         const p_q80: g.NaxInt8GemmQ80Bf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
         const tgp_tiles = ((M + 63) / 64) * ((N + 63) / 64);
 
-        for ([_]qs.Tensor{ ty_out, ty_det }) |dst_y| {
+        for ([_]qs.Tensor{ op_y.tensor, op_det.tensor }) |dst_y| {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso_q80);
-            try enc.setTensorReadOnly(tx_q, fusionBufSlot(q80_root, "x_q"));
-            try enc.setTensorReadOnly(tw_packed, fusionBufSlot(q80_root, "w_packed"));
-            try enc.setTensorReadOnly(tx_scale, fusionBufSlot(q80_root, "x_scale"));
+            try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(q80_root, "x_q"));
+            try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(q80_root, "w_packed"));
+            try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(q80_root, "x_scale"));
             try enc.setTensor(dst_y, fusionBufSlot(q80_root, "y_out"));
             try enc.setValue(g.NaxInt8GemmQ80Bf16Params, &p_q80, fusionParamsSlot(q80_root));
             try enc.dispatchThreadgroups(.{ @intCast(tgp_tiles), 1, 1 }, .{ 128, 1, 1 });
@@ -513,8 +567,8 @@ test "gpu: nax_int8 native INT8 GGUF Q8_0 (FG=32) loader vs f64 reference" {
             _ = try cb.commitAndWait();
         }
 
-        const got = by_out.sliceAs(u16, M * N).?;
-        const det = by_det.sliceAs(u16, M * N).?;
+        const got = try op_y.logical(u16);
+        const det = try op_det.logical(u16);
         var max_ulp: u32 = 0;
         var nonzero_ulp: usize = 0;
         for (0..M) |m| {
@@ -542,40 +596,44 @@ test "gpu: nax_int8 native INT8 GGUF Q8_0 (FG=32) loader vs f64 reference" {
         }
         try std.testing.expect(max_ulp <= 1);
         try std.testing.expect(nonzero_ulp <= @max(@as(usize, 2), (M * N) / 100));
+        try markChecked(op_y);
+        try markChecked(op_det);
+        try case.finish();
     }
 
     // Empty-shape safety: M=0, N=0, K=0 must early-return without touching output.
     {
-        var bx_q = try ctx.allocBuffer(32);
-        defer bx_q.deinit();
-        var bw_packed = try ctx.allocBuffer(34);
-        defer bw_packed.deinit();
-        var bx_scale = try ctx.allocBuffer(4);
-        defer bx_scale.deinit();
-        var by_out = try ctx.allocBuffer(64 * 2);
-        defer by_out.deinit();
+        var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1803_00FF });
+        defer case.deinit();
+        try allowUnitDims(&case, 1);
+        const op_xq = try case.input("x_q", .int8, &.{32}, .{ .layout = .packed_no_contract });
+        const op_wp = try case.input("w_packed", .int8, &.{34}, .{ .layout = .packed_no_contract });
+        const op_xs = try case.input("x_scale", .float32, &.{1}, .{ .layout = .packed_no_contract });
+        const op_y = try case.output("y_out", .bfloat16, &.{64}, .{ .layout = .packed_no_contract });
 
-        const y_h = by_out.sliceAs(u16, 64).?;
         const sentinel: u16 = qs.f32ToBf16(-77.0);
         for ([_]g.NaxInt8GemmQ80Bf16Params{
             .{ .m_dim = 0, .n_dim = 64, .k_dim = 128 },
             .{ .m_dim = 64, .n_dim = 0, .k_dim = 128 },
             .{ .m_dim = 64, .n_dim = 64, .k_dim = 0 },
         }) |empty_p| {
-            @memset(y_h, sentinel);
+            @memset(liveSlice(op_y, u16), sentinel);
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso_q80);
-            try enc.setBufferHeld(bx_q.raw, bx_q.ownerHold().?, 0, fusionBufSlot(q80_root, "x_q"));
-            try enc.setBufferHeld(bw_packed.raw, bw_packed.ownerHold().?, 0, fusionBufSlot(q80_root, "w_packed"));
-            try enc.setBufferHeld(bx_scale.raw, bx_scale.ownerHold().?, 0, fusionBufSlot(q80_root, "x_scale"));
-            try enc.setBufferHeld(by_out.raw, by_out.ownerHold().?, 0, fusionBufSlot(q80_root, "y_out"));
+            try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(q80_root, "x_q"));
+            try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(q80_root, "w_packed"));
+            try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(q80_root, "x_scale"));
+            try enc.setTensor(op_y.tensor, fusionBufSlot(q80_root, "y_out"));
             try enc.setValue(g.NaxInt8GemmQ80Bf16Params, &empty_p, fusionParamsSlot(q80_root));
             try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
-            for (y_h) |v| try std.testing.expectEqual(sentinel, v);
+            const got_y = try op_y.logical(u16);
+            for (got_y) |v| try std.testing.expectEqual(sentinel, v);
         }
+        try markChecked(op_y);
+        try case.finish();
     }
 }
 
@@ -618,63 +676,66 @@ test "gpu: nax_int8 swappable residual-add epilogue on HINT4L_G16 vs f64 referen
         .{ .m = 200, .n = 130, .k = 512 }, // multi-tile M > 64 (m0 > 0) + multi-chunk K (NB=2)
     };
 
-    var st: u64 = 0x5E51_D0A1;
+    const a = std.testing.allocator;
+    var rng = test_operands.Rng.init(0x5E51_D0A1);
     const unpack_root = @import("quickgroup_fusion").graphs.graph_qwen4_moe19_unpack_hint4l_g16_v4_3.single;
     const res_root = g.graph_nax_int8_gemm_hint4l_g16_residual_bf16.single;
 
-    for (shapes) |sh| {
+    for (shapes, 0..) |sh, si| {
         const M = sh.m;
         const N = sh.n;
         const K = sh.k;
         const NB = K / 256;
 
-        var bx_q = try ctx.allocBuffer(M * K);
-        defer bx_q.deinit();
-        var bw_packed = try ctx.allocBuffer(N * (K / 2));
-        defer bw_packed.deinit();
-        var bmscales = try ctx.allocBuffer(N * NB * 8);
-        defer bmscales.deinit();
-        var bx_s = try ctx.allocBuffer(NB * M * 4);
-        defer bx_s.deinit();
-        var bw_s = try ctx.allocBuffer(NB * N * 4);
-        defer bw_s.deinit();
-        var bres = try ctx.allocBuffer(M * N * 2);
-        defer bres.deinit();
-        var bw_unpacked = try ctx.allocBuffer(N * K);
-        defer bw_unpacked.deinit();
-        var by_out = try ctx.allocBuffer(M * N * 2);
-        defer by_out.deinit();
-        var by_det = try ctx.allocBuffer(M * N * 2);
-        defer by_det.deinit();
+        const xq = try a.alloc(i8, M * K);
+        defer a.free(xq);
+        const wp = try a.alloc(u8, N * (K / 2));
+        defer a.free(wp);
+        const ms = try a.alloc(u64, N * NB);
+        defer a.free(ms);
+        const xs = try a.alloc(f32, NB * M);
+        defer a.free(xs);
+        const ws = try a.alloc(f32, NB * N);
+        defer a.free(ws);
+        const res_h = try a.alloc(u16, M * N);
+        defer a.free(res_h);
+        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(rngUniform(&rng, -127.0, 127.0))));
+        for (wp) |*v| v.* = rngByte(&rng);
+        for (ms) |*v| v.* = rngU64(&rng);
+        for (xs) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
+        for (ws) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
+        for (res_h) |*v| v.* = qs.f32ToBf16(rngUniform(&rng, -4.0, 4.0));
 
-        const xq = bx_q.sliceAs(i8, M * K).?;
-        const wp = bw_packed.sliceAs(u8, N * (K / 2)).?;
-        const ms = bmscales.sliceAs(u64, N * NB).?;
-        const xs = bx_s.sliceAs(f32, NB * M).?;
-        const ws = bw_s.sliceAs(f32, NB * N).?;
-        const res_h = bres.sliceAs(u16, M * N).?;
-        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (wp) |*v| {
-            st = st *% 6364136223846793005 +% 1442695040888963407;
-            v.* = @truncate(st >> 56);
-        }
-        for (ms) |*v| {
-            st = st *% 6364136223846793005 +% 1442695040888963407;
-            v.* = st;
-        }
-        for (xs) |*v| v.* = randUniform(&st, 0.002, 0.04);
-        for (ws) |*v| v.* = randUniform(&st, 0.002, 0.04);
-        for (res_h) |*v| v.* = qs.f32ToBf16(randUniform(&st, -4.0, 4.0));
-
-        const tx_q = try bx_q.asTensor(&.{ @intCast(M), @intCast(K) }, .int8);
-        const tw_packed = try bw_packed.asTensor(&.{ @intCast(N), @intCast(K / 2) }, .uint8);
-        const tmscales = try bmscales.asTensor(&.{ @intCast(N), @intCast(NB) }, .uint64);
-        const tx_s = try bx_s.asTensor(&.{ @intCast(NB), @intCast(M) }, .float32);
-        const tw_s = try bw_s.asTensor(&.{ @intCast(NB), @intCast(N) }, .float32);
-        const tres = try bres.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
-        const tw_unpacked = try bw_unpacked.asTensor(&.{ @intCast(N), @intCast(K) }, .int8);
-        const ty_out = try by_out.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
-        const ty_det = try by_det.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+        var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1804_0000 + @as(u64, si) });
+        defer case.deinit();
+        try allowUnitDims(&case, @as(usize, @intFromBool(M == 1)) + @as(usize, @intFromBool(NB == 1)));
+        const op_xq = try case.input("x_q", .int8, &.{ @intCast(M), @intCast(K) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i8 = xq },
+        });
+        const op_wp = try case.input("w_packed", .uint8, &.{ @intCast(N), @intCast(K / 2) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = wp },
+        });
+        const op_ms = try case.input("mscales", .uint64, &.{ @intCast(N), @intCast(NB) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u64 = ms },
+        });
+        const op_xs = try case.input("x_s", .float32, &.{ @intCast(NB), @intCast(M) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = xs },
+        });
+        const op_ws = try case.input("w_s", .float32, &.{ @intCast(NB), @intCast(N) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = ws },
+        });
+        const op_res = try case.input("residual", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = res_h },
+        });
+        const op_wu = try case.output("w_unpacked", .int8, &.{ @intCast(N), @intCast(K) }, .{ .layout = .packed_no_contract });
+        const op_y = try case.output("y_out", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const op_det = try case.output("y_det", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
 
         // Unpack HINT4L_G16 weights once for CPU f64 reference calculation.
         {
@@ -684,9 +745,9 @@ test "gpu: nax_int8 swappable residual-add epilogue on HINT4L_G16 vs f64 referen
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso_unpack);
-            try enc.setTensorReadOnly(tw_packed, fusionBufSlot(unpack_root, "w_packed"));
-            try enc.setTensorReadOnly(tmscales, fusionBufSlot(unpack_root, "mscales"));
-            try enc.setTensor(tw_unpacked, fusionBufSlot(unpack_root, "q_out"));
+            try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(unpack_root, "w_packed"));
+            try enc.setTensorReadOnly(op_ms.tensor, fusionBufSlot(unpack_root, "mscales"));
+            try enc.setTensor(op_wu.tensor, fusionBufSlot(unpack_root, "q_out"));
             try enc.setValue(@import("quickgroup_fusion").graphs.Qwen4Moe19UnpackHint4lG16V43Params, &p_unpack, fusionParamsSlot(unpack_root));
             try enc.dispatchThreadgroups(.{ unpack_tgs, 1, 1 }, .{ 256, 1, 1 });
             enc.end();
@@ -698,16 +759,16 @@ test "gpu: nax_int8 swappable residual-add epilogue on HINT4L_G16 vs f64 referen
             const p_res: g.NaxInt8GemmHint4lG16ResidualBf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
             const tgp_tiles = ((M + 63) / 64) * ((N + 63) / 64);
 
-            for ([_]qs.Tensor{ ty_out, ty_det }) |dst_y| {
+            for ([_]qs.Tensor{ op_y.tensor, op_det.tensor }) |dst_y| {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
                 enc.setPipeline(pso_res);
-                try enc.setTensorReadOnly(tx_q, fusionBufSlot(res_root, "x_q"));
-                try enc.setTensorReadOnly(tw_packed, fusionBufSlot(res_root, "w_packed"));
-                try enc.setTensorReadOnly(tmscales, fusionBufSlot(res_root, "mscales"));
-                try enc.setTensorReadOnly(tx_s, fusionBufSlot(res_root, "x_s"));
-                try enc.setTensorReadOnly(tw_s, fusionBufSlot(res_root, "w_s"));
-                try enc.setTensorReadOnly(tres, fusionBufSlot(res_root, "residual"));
+                try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(res_root, "x_q"));
+                try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(res_root, "w_packed"));
+                try enc.setTensorReadOnly(op_ms.tensor, fusionBufSlot(res_root, "mscales"));
+                try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(res_root, "x_s"));
+                try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(res_root, "w_s"));
+                try enc.setTensorReadOnly(op_res.tensor, fusionBufSlot(res_root, "residual"));
                 try enc.setTensor(dst_y, fusionBufSlot(res_root, "y_out"));
                 try enc.setValue(g.NaxInt8GemmHint4lG16ResidualBf16Params, &p_res, fusionParamsSlot(res_root));
                 try enc.dispatchThreadgroups(.{ @intCast(tgp_tiles), 1, 1 }, .{ 128, 1, 1 });
@@ -716,9 +777,9 @@ test "gpu: nax_int8 swappable residual-add epilogue on HINT4L_G16 vs f64 referen
             }
         }
 
-        const wq = bw_unpacked.sliceAs(i8, N * K).?;
-        const got = by_out.sliceAs(u16, M * N).?;
-        const det = by_det.sliceAs(u16, M * N).?;
+        const wq = try op_wu.logical(i8);
+        const got = try op_y.logical(u16);
+        const det = try op_det.logical(u16);
         var max_ulp: u32 = 0;
         var nonzero_ulp: usize = 0;
         for (0..M) |m| {
@@ -745,49 +806,51 @@ test "gpu: nax_int8 swappable residual-add epilogue on HINT4L_G16 vs f64 referen
         }
         try std.testing.expect(max_ulp <= 1);
         try std.testing.expect(nonzero_ulp <= @max(@as(usize, 2), (M * N) / 100));
+        try markChecked(op_wu);
+        try markChecked(op_y);
+        try markChecked(op_det);
+        try case.finish();
     }
 
     // Empty-shape safety: M=0, N=0, K=0 must early-return without touching output.
     {
-        var bx_q = try ctx.allocBuffer(256);
-        defer bx_q.deinit();
-        var bw_packed = try ctx.allocBuffer(128);
-        defer bw_packed.deinit();
-        var bmscales = try ctx.allocBuffer(8);
-        defer bmscales.deinit();
-        var bx_s = try ctx.allocBuffer(4);
-        defer bx_s.deinit();
-        var bw_s = try ctx.allocBuffer(4);
-        defer bw_s.deinit();
-        var bres = try ctx.allocBuffer(64 * 2);
-        defer bres.deinit();
-        var by_out = try ctx.allocBuffer(64 * 2);
-        defer by_out.deinit();
+        var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1804_00FF });
+        defer case.deinit();
+        try allowUnitDims(&case, 1);
+        const op_xq = try case.input("x_q", .int8, &.{256}, .{ .layout = .packed_no_contract });
+        const op_wp = try case.input("w_packed", .uint8, &.{128}, .{ .layout = .packed_no_contract });
+        const op_ms = try case.input("mscales", .uint64, &.{1}, .{ .layout = .packed_no_contract });
+        const op_xs = try case.input("x_s", .float32, &.{1}, .{ .layout = .packed_no_contract });
+        const op_ws = try case.input("w_s", .float32, &.{1}, .{ .layout = .packed_no_contract });
+        const op_res = try case.input("residual", .bfloat16, &.{64}, .{ .layout = .packed_no_contract });
+        const op_y = try case.output("y_out", .bfloat16, &.{64}, .{ .layout = .packed_no_contract });
 
-        const y_h = by_out.sliceAs(u16, 64).?;
         const sentinel: u16 = qs.f32ToBf16(-77.0);
         for ([_]g.NaxInt8GemmHint4lG16ResidualBf16Params{
             .{ .m_dim = 0, .n_dim = 64, .k_dim = 256 },
             .{ .m_dim = 64, .n_dim = 0, .k_dim = 256 },
             .{ .m_dim = 64, .n_dim = 64, .k_dim = 0 },
         }) |empty_p| {
-            @memset(y_h, sentinel);
+            @memset(liveSlice(op_y, u16), sentinel);
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso_res);
-            try enc.setBufferHeld(bx_q.raw, bx_q.ownerHold().?, 0, fusionBufSlot(res_root, "x_q"));
-            try enc.setBufferHeld(bw_packed.raw, bw_packed.ownerHold().?, 0, fusionBufSlot(res_root, "w_packed"));
-            try enc.setBufferHeld(bmscales.raw, bmscales.ownerHold().?, 0, fusionBufSlot(res_root, "mscales"));
-            try enc.setBufferHeld(bx_s.raw, bx_s.ownerHold().?, 0, fusionBufSlot(res_root, "x_s"));
-            try enc.setBufferHeld(bw_s.raw, bw_s.ownerHold().?, 0, fusionBufSlot(res_root, "w_s"));
-            try enc.setBufferHeld(bres.raw, bres.ownerHold().?, 0, fusionBufSlot(res_root, "residual"));
-            try enc.setBufferHeld(by_out.raw, by_out.ownerHold().?, 0, fusionBufSlot(res_root, "y_out"));
+            try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(res_root, "x_q"));
+            try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(res_root, "w_packed"));
+            try enc.setTensorReadOnly(op_ms.tensor, fusionBufSlot(res_root, "mscales"));
+            try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(res_root, "x_s"));
+            try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(res_root, "w_s"));
+            try enc.setTensorReadOnly(op_res.tensor, fusionBufSlot(res_root, "residual"));
+            try enc.setTensor(op_y.tensor, fusionBufSlot(res_root, "y_out"));
             try enc.setValue(g.NaxInt8GemmHint4lG16ResidualBf16Params, &empty_p, fusionParamsSlot(res_root));
             try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
-            for (y_h) |v| try std.testing.expectEqual(sentinel, v);
+            const got_y = try op_y.logical(u16);
+            for (got_y) |v| try std.testing.expectEqual(sentinel, v);
         }
+        try markChecked(op_y);
+        try case.finish();
     }
 }
 
@@ -822,61 +885,70 @@ test "gpu: nax_int8 swappable bias-add epilogue on direct B256f vs f64 reference
         .{ .m = 200, .n = 130, .k = 512 }, // multi-tile M > 64 (m0 > 0) + multi-chunk K (NB=2)
     };
 
-    var st: u64 = 0xB1A5_256F;
+    const a = std.testing.allocator;
+    var rng = test_operands.Rng.init(0xB1A5_256F);
     const bias_root = g.graph_nax_int8_gemm_b256f_bias_bf16.single;
 
-    for (shapes) |sh| {
+    for (shapes, 0..) |sh, si| {
         const M = sh.m;
         const N = sh.n;
         const K = sh.k;
         const NB = K / 256;
 
-        var bx_q = try ctx.allocBuffer(M * K);
-        defer bx_q.deinit();
-        var bw_q = try ctx.allocBuffer(N * K);
-        defer bw_q.deinit();
-        var bx_s = try ctx.allocBuffer(NB * M * 4);
-        defer bx_s.deinit();
-        var bw_s = try ctx.allocBuffer(NB * N * 4);
-        defer bw_s.deinit();
-        var bbias = try ctx.allocBuffer(N * 2);
-        defer bbias.deinit();
-        var by_out = try ctx.allocBuffer(M * N * 2);
-        defer by_out.deinit();
-        var by_det = try ctx.allocBuffer(M * N * 2);
-        defer by_det.deinit();
+        const xq = try a.alloc(i8, M * K);
+        defer a.free(xq);
+        const wq = try a.alloc(i8, N * K);
+        defer a.free(wq);
+        const xs = try a.alloc(f32, NB * M);
+        defer a.free(xs);
+        const ws = try a.alloc(f32, NB * N);
+        defer a.free(ws);
+        const bias_h = try a.alloc(u16, N);
+        defer a.free(bias_h);
+        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(rngUniform(&rng, -127.0, 127.0))));
+        for (wq) |*v| v.* = @intCast(@as(i32, @intFromFloat(rngUniform(&rng, -127.0, 127.0))));
+        for (xs) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
+        for (ws) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
+        for (bias_h) |*v| v.* = qs.f32ToBf16(rngUniform(&rng, -4.0, 4.0));
 
-        const xq = bx_q.sliceAs(i8, M * K).?;
-        const wq = bw_q.sliceAs(i8, N * K).?;
-        const xs = bx_s.sliceAs(f32, NB * M).?;
-        const ws = bw_s.sliceAs(f32, NB * N).?;
-        const bias_h = bbias.sliceAs(u16, N).?;
-        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (wq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (xs) |*v| v.* = randUniform(&st, 0.002, 0.04);
-        for (ws) |*v| v.* = randUniform(&st, 0.002, 0.04);
-        for (bias_h) |*v| v.* = qs.f32ToBf16(randUniform(&st, -4.0, 4.0));
-
-        const tx_q = try bx_q.asTensor(&.{ @intCast(M), @intCast(K) }, .int8);
-        const tw_q = try bw_q.asTensor(&.{ @intCast(N), @intCast(K) }, .int8);
-        const tx_s = try bx_s.asTensor(&.{ @intCast(NB), @intCast(M) }, .float32);
-        const tw_s = try bw_s.asTensor(&.{ @intCast(NB), @intCast(N) }, .float32);
-        const tbias = try bbias.asTensor(&.{@intCast(N)}, .bfloat16);
-        const ty_out = try by_out.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
-        const ty_det = try by_det.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+        var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1805_0000 + @as(u64, si) });
+        defer case.deinit();
+        try allowUnitDims(&case, @as(usize, @intFromBool(M == 1)) + @as(usize, @intFromBool(NB == 1)));
+        const op_xq = try case.input("x_q", .int8, &.{ @intCast(M), @intCast(K) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i8 = xq },
+        });
+        const op_wq = try case.input("w_q", .int8, &.{ @intCast(N), @intCast(K) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i8 = wq },
+        });
+        const op_xs = try case.input("x_s", .float32, &.{ @intCast(NB), @intCast(M) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = xs },
+        });
+        const op_ws = try case.input("w_s", .float32, &.{ @intCast(NB), @intCast(N) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = ws },
+        });
+        const op_bias = try case.input("bias", .bfloat16, &.{@intCast(N)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = bias_h },
+        });
+        const op_y = try case.output("y_out", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const op_det = try case.output("y_det", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
 
         const p_bias: g.NaxInt8GemmB256fBiasBf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
         const tiles = ((M + 63) / 64) * ((N + 63) / 64);
 
-        for ([_]qs.Tensor{ ty_out, ty_det }) |dst_y| {
+        for ([_]qs.Tensor{ op_y.tensor, op_det.tensor }) |dst_y| {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso_bias);
-            try enc.setTensorReadOnly(tx_q, fusionBufSlot(bias_root, "x_q"));
-            try enc.setTensorReadOnly(tw_q, fusionBufSlot(bias_root, "w_q"));
-            try enc.setTensorReadOnly(tx_s, fusionBufSlot(bias_root, "x_s"));
-            try enc.setTensorReadOnly(tw_s, fusionBufSlot(bias_root, "w_s"));
-            try enc.setTensorReadOnly(tbias, fusionBufSlot(bias_root, "bias"));
+            try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(bias_root, "x_q"));
+            try enc.setTensorReadOnly(op_wq.tensor, fusionBufSlot(bias_root, "w_q"));
+            try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(bias_root, "x_s"));
+            try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(bias_root, "w_s"));
+            try enc.setTensorReadOnly(op_bias.tensor, fusionBufSlot(bias_root, "bias"));
             try enc.setTensor(dst_y, fusionBufSlot(bias_root, "y_out"));
             try enc.setValue(g.NaxInt8GemmB256fBiasBf16Params, &p_bias, fusionParamsSlot(bias_root));
             try enc.dispatchThreadgroups(.{ @intCast(tiles), 1, 1 }, .{ 128, 1, 1 });
@@ -884,8 +956,8 @@ test "gpu: nax_int8 swappable bias-add epilogue on direct B256f vs f64 reference
             _ = try cb.commitAndWait();
         }
 
-        const got = by_out.sliceAs(u16, M * N).?;
-        const det = by_det.sliceAs(u16, M * N).?;
+        const got = try op_y.logical(u16);
+        const det = try op_det.logical(u16);
         var max_ulp: u32 = 0;
         var nonzero_ulp: usize = 0;
         for (0..M) |m| {
@@ -912,99 +984,96 @@ test "gpu: nax_int8 swappable bias-add epilogue on direct B256f vs f64 reference
         }
         try std.testing.expect(max_ulp <= 1);
         try std.testing.expect(nonzero_ulp <= @max(@as(usize, 2), (M * N) / 100));
+        try markChecked(op_y);
+        try markChecked(op_det);
+        try case.finish();
     }
 
     // Empty-shape safety: M=0, N=0, K=0 must early-return without touching output.
     {
-        var bx_q = try ctx.allocBuffer(256);
-        defer bx_q.deinit();
-        var bw_q = try ctx.allocBuffer(256);
-        defer bw_q.deinit();
-        var bx_s = try ctx.allocBuffer(4);
-        defer bx_s.deinit();
-        var bw_s = try ctx.allocBuffer(4);
-        defer bw_s.deinit();
-        var bbias = try ctx.allocBuffer(64 * 2);
-        defer bbias.deinit();
-        var by_out = try ctx.allocBuffer(64 * 2);
-        defer by_out.deinit();
+        var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1805_00FF });
+        defer case.deinit();
+        try allowUnitDims(&case, 1);
+        const op_xq = try case.input("x_q", .int8, &.{256}, .{ .layout = .packed_no_contract });
+        const op_wq = try case.input("w_q", .int8, &.{256}, .{ .layout = .packed_no_contract });
+        const op_xs = try case.input("x_s", .float32, &.{1}, .{ .layout = .packed_no_contract });
+        const op_ws = try case.input("w_s", .float32, &.{1}, .{ .layout = .packed_no_contract });
+        const op_bias = try case.input("bias", .bfloat16, &.{64}, .{ .layout = .packed_no_contract });
+        const op_y = try case.output("y_out", .bfloat16, &.{64}, .{ .layout = .packed_no_contract });
 
-        const y_h = by_out.sliceAs(u16, 64).?;
         const sentinel: u16 = qs.f32ToBf16(-77.0);
         for ([_]g.NaxInt8GemmB256fBiasBf16Params{
             .{ .m_dim = 0, .n_dim = 64, .k_dim = 256 },
             .{ .m_dim = 64, .n_dim = 0, .k_dim = 256 },
             .{ .m_dim = 64, .n_dim = 64, .k_dim = 0 },
         }) |empty_p| {
-            @memset(y_h, sentinel);
+            @memset(liveSlice(op_y, u16), sentinel);
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso_bias);
-            try enc.setBufferHeld(bx_q.raw, bx_q.ownerHold().?, 0, fusionBufSlot(bias_root, "x_q"));
-            try enc.setBufferHeld(bw_q.raw, bw_q.ownerHold().?, 0, fusionBufSlot(bias_root, "w_q"));
-            try enc.setBufferHeld(bx_s.raw, bx_s.ownerHold().?, 0, fusionBufSlot(bias_root, "x_s"));
-            try enc.setBufferHeld(bw_s.raw, bw_s.ownerHold().?, 0, fusionBufSlot(bias_root, "w_s"));
-            try enc.setBufferHeld(bbias.raw, bbias.ownerHold().?, 0, fusionBufSlot(bias_root, "bias"));
-            try enc.setBufferHeld(by_out.raw, by_out.ownerHold().?, 0, fusionBufSlot(bias_root, "y_out"));
+            try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(bias_root, "x_q"));
+            try enc.setTensorReadOnly(op_wq.tensor, fusionBufSlot(bias_root, "w_q"));
+            try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(bias_root, "x_s"));
+            try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(bias_root, "w_s"));
+            try enc.setTensorReadOnly(op_bias.tensor, fusionBufSlot(bias_root, "bias"));
+            try enc.setTensor(op_y.tensor, fusionBufSlot(bias_root, "y_out"));
             try enc.setValue(g.NaxInt8GemmB256fBiasBf16Params, &empty_p, fusionParamsSlot(bias_root));
             try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
-            for (y_h) |v| try std.testing.expectEqual(sentinel, v);
+            const got_y = try op_y.logical(u16);
+            for (got_y) |v| try std.testing.expectEqual(sentinel, v);
         }
+        try markChecked(op_y);
+        try case.finish();
     }
 }
 
 const HINT4_LUT_G16 = [256]i8{
-    -36,  -27, -21, -16, -12, -9,  -5,  -2,  2,  5,  9,  12, 16, 21, 27, 36,
-    -42,  -32, -25, -19, -14, -10, -6,  -2,  2,  6,  10, 14, 19, 25, 32, 42,
-    -48,  -36, -28, -22, -16, -11, -7,  -2,  2,  7,  11, 16, 22, 28, 36, 48,
-    -54,  -41, -32, -25, -19, -13, -8,  -3,  3,  8,  13, 19, 25, 32, 41, 54,
-    -60,  -45, -35, -28, -21, -14, -9,  -3,  3,  9,  14, 21, 28, 35, 45, 60,
-    -66,  -50, -39, -30, -23, -16, -9,  -3,  3,  9,  16, 23, 30, 39, 50, 66,
-    -72,  -55, -43, -33, -25, -17, -10, -3,  3,  10, 17, 25, 33, 43, 55, 72,
-    -78,  -59, -46, -36, -27, -19, -11, -4,  4,  11, 19, 27, 36, 46, 59, 78,
-    -83,  -64, -50, -39, -29, -20, -12, -4,  4,  12, 20, 29, 39, 50, 64, 83,
-    -90,  -68, -54, -42, -31, -22, -13, -4,  4,  13, 22, 31, 42, 54, 68, 90,
-    -100, -71, -57, -44, -33, -23, -14, -5,  5,  14, 23, 33, 44, 57, 71, 100,
-    -94,  -78, -61, -47, -35, -25, -15, -5,  5,  15, 25, 35, 47, 61, 78, 94,
-    -110, -76, -64, -50, -37, -26, -15, -5,  5,  15, 26, 37, 50, 64, 76, 110,
-    -104, -84, -68, -53, -40, -28, -16, -5,  5,  16, 28, 40, 53, 68, 84, 104,
-    -117, -88, -73, -56, -42, -29, -17, -6,  6,  17, 29, 42, 56, 73, 88, 117,
-    -127, -91, -75, -58, -44, -31, -18, -6,  6,  18, 31, 44, 58, 75, 91, 127,
+    -36,  -27, -21, -16, -12, -9,  -5,  -2, 2, 5,  9,  12, 16, 21, 27, 36,
+    -42,  -32, -25, -19, -14, -10, -6,  -2, 2, 6,  10, 14, 19, 25, 32, 42,
+    -48,  -36, -28, -22, -16, -11, -7,  -2, 2, 7,  11, 16, 22, 28, 36, 48,
+    -54,  -41, -32, -25, -19, -13, -8,  -3, 3, 8,  13, 19, 25, 32, 41, 54,
+    -60,  -45, -35, -28, -21, -14, -9,  -3, 3, 9,  14, 21, 28, 35, 45, 60,
+    -66,  -50, -39, -30, -23, -16, -9,  -3, 3, 9,  16, 23, 30, 39, 50, 66,
+    -72,  -55, -43, -33, -25, -17, -10, -3, 3, 10, 17, 25, 33, 43, 55, 72,
+    -78,  -59, -46, -36, -27, -19, -11, -4, 4, 11, 19, 27, 36, 46, 59, 78,
+    -83,  -64, -50, -39, -29, -20, -12, -4, 4, 12, 20, 29, 39, 50, 64, 83,
+    -90,  -68, -54, -42, -31, -22, -13, -4, 4, 13, 22, 31, 42, 54, 68, 90,
+    -100, -71, -57, -44, -33, -23, -14, -5, 5, 14, 23, 33, 44, 57, 71, 100,
+    -94,  -78, -61, -47, -35, -25, -15, -5, 5, 15, 25, 35, 47, 61, 78, 94,
+    -110, -76, -64, -50, -37, -26, -15, -5, 5, 15, 26, 37, 50, 64, 76, 110,
+    -104, -84, -68, -53, -40, -28, -16, -5, 5, 16, 28, 40, 53, 68, 84, 104,
+    -117, -88, -73, -56, -42, -29, -17, -6, 6, 17, 29, 42, 56, 73, 88, 117,
+    -127, -91, -75, -58, -44, -31, -18, -6, 6, 18, 31, 44, 58, 75, 91, 127,
 };
 
 const HINT4_LUT_G32 = [256]i8{
-    -56,  -42, -33, -26, -19, -13, -8,  -3,  3,  8,  13, 19, 26, 33, 42, 56,
-    -61,  -46, -36, -28, -21, -15, -9,  -3,  3,  9,  15, 21, 28, 36, 46, 61,
-    -65,  -49, -39, -30, -23, -16, -9,  -3,  3,  9,  16, 23, 30, 39, 49, 65,
-    -70,  -53, -42, -32, -24, -17, -10, -3,  3,  10, 17, 24, 32, 42, 53, 70,
-    -74,  -57, -44, -34, -26, -18, -11, -4,  4,  11, 18, 26, 34, 44, 57, 74,
-    -80,  -60, -47, -37, -27, -19, -11, -4,  4,  11, 19, 27, 37, 47, 60, 80,
-    -82,  -64, -50, -39, -29, -20, -12, -4,  4,  12, 20, 29, 39, 50, 64, 82,
-    -89,  -67, -53, -41, -31, -21, -13, -4,  4,  13, 21, 31, 41, 53, 67, 89,
-    -92,  -71, -56, -43, -32, -23, -13, -4,  4,  13, 23, 32, 43, 56, 71, 92,
-    -98,  -75, -58, -45, -34, -24, -14, -5,  5,  14, 24, 34, 45, 58, 75, 98,
-    -103, -78, -61, -47, -36, -25, -15, -5,  5,  15, 25, 36, 47, 61, 78, 103,
-    -108, -82, -64, -50, -37, -26, -15, -5,  5,  15, 26, 37, 50, 64, 82, 108,
-    -111, -88, -67, -52, -39, -27, -16, -5,  5,  16, 27, 39, 52, 67, 88, 111,
-    -127, -83, -68, -54, -41, -28, -17, -6,  6,  17, 28, 41, 54, 68, 83, 127,
-    -116, -92, -72, -56, -42, -29, -17, -6,  6,  17, 29, 42, 56, 72, 92, 116,
-    -127, -97, -73, -58, -44, -31, -18, -6,  6,  18, 31, 44, 58, 73, 97, 127,
+    -56,  -42, -33, -26, -19, -13, -8,  -3, 3, 8,  13, 19, 26, 33, 42, 56,
+    -61,  -46, -36, -28, -21, -15, -9,  -3, 3, 9,  15, 21, 28, 36, 46, 61,
+    -65,  -49, -39, -30, -23, -16, -9,  -3, 3, 9,  16, 23, 30, 39, 49, 65,
+    -70,  -53, -42, -32, -24, -17, -10, -3, 3, 10, 17, 24, 32, 42, 53, 70,
+    -74,  -57, -44, -34, -26, -18, -11, -4, 4, 11, 18, 26, 34, 44, 57, 74,
+    -80,  -60, -47, -37, -27, -19, -11, -4, 4, 11, 19, 27, 37, 47, 60, 80,
+    -82,  -64, -50, -39, -29, -20, -12, -4, 4, 12, 20, 29, 39, 50, 64, 82,
+    -89,  -67, -53, -41, -31, -21, -13, -4, 4, 13, 21, 31, 41, 53, 67, 89,
+    -92,  -71, -56, -43, -32, -23, -13, -4, 4, 13, 23, 32, 43, 56, 71, 92,
+    -98,  -75, -58, -45, -34, -24, -14, -5, 5, 14, 24, 34, 45, 58, 75, 98,
+    -103, -78, -61, -47, -36, -25, -15, -5, 5, 15, 25, 36, 47, 61, 78, 103,
+    -108, -82, -64, -50, -37, -26, -15, -5, 5, 15, 26, 37, 50, 64, 82, 108,
+    -111, -88, -67, -52, -39, -27, -16, -5, 5, 16, 27, 39, 52, 67, 88, 111,
+    -127, -83, -68, -54, -41, -28, -17, -6, 6, 17, 28, 41, 54, 68, 83, 127,
+    -116, -92, -72, -56, -42, -29, -17, -6, 6, 17, 29, 42, 56, 72, 92, 116,
+    -127, -97, -73, -58, -44, -31, -18, -6, 6, 18, 31, 44, 58, 73, 97, 127,
 };
 
 const MXFP4_E2M1_X2_I8 = [16]i8{
-    0, 1, 2, 3, 4, 6, 8, 12,
+    0, 1,  2,  3,  4,  6,  8,  12,
     0, -1, -2, -3, -4, -6, -8, -12,
 };
 
 fn mxfp4E8m0HalfF64(e8m0: u8) f64 {
     return std.math.ldexp(@as(f64, 0.5), @as(i32, e8m0) - 127);
-}
-
-fn nextRandByte(st: *u64) u8 {
-    st.* = st.* *% 6364136223846793005 +% 1442695040888963407;
-    return @truncate(st.* >> 56);
 }
 
 test "gpu: nax_int8 swappable in-TGP HINT4M_G32 loader vs f64 reference" {
@@ -1037,68 +1106,77 @@ test "gpu: nax_int8 swappable in-TGP HINT4M_G32 loader vs f64 reference" {
         .{ .m = 200, .n = 130, .k = 1280 }, // multi-tile M > 64 + NB=5
     };
 
-    var st: u64 = 0x414D_3200;
+    const a = std.testing.allocator;
+    var rng = test_operands.Rng.init(0x414D_3200);
     const root = g.graph_nax_int8_gemm_hint4m_g32_bf16.single;
 
-    for (shapes) |sh| {
+    for (shapes, 0..) |sh, si| {
         const M = sh.m;
         const N = sh.n;
         const K = sh.k;
         const NB = K / 256;
 
-        var bx_q = try ctx.allocBuffer(M * K);
-        defer bx_q.deinit();
-        var bw_packed = try ctx.allocBuffer(N * (K / 2));
-        defer bw_packed.deinit();
-        var bmscales = try ctx.allocBuffer(N * NB * 4);
-        defer bmscales.deinit();
-        var bx_s = try ctx.allocBuffer(NB * M * 4);
-        defer bx_s.deinit();
-        var bw_s = try ctx.allocBuffer(NB * N * 4);
-        defer bw_s.deinit();
-        var by_out = try ctx.allocBuffer(M * N * 2);
-        defer by_out.deinit();
-        var by_det = try ctx.allocBuffer(M * N * 2);
-        defer by_det.deinit();
-
-        const xq = bx_q.sliceAs(i8, M * K).?;
-        const wp = bw_packed.sliceAs(u8, N * (K / 2)).?;
-        const ms = bmscales.sliceAs(u32, N * NB).?;
-        const xs = bx_s.sliceAs(f32, NB * M).?;
-        const ws = bw_s.sliceAs(f32, NB * N).?;
-        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (wp) |*v| v.* = nextRandByte(&st);
+        const xq = try a.alloc(i8, M * K);
+        defer a.free(xq);
+        const wp = try a.alloc(u8, N * (K / 2));
+        defer a.free(wp);
+        const ms = try a.alloc(u32, N * NB);
+        defer a.free(ms);
+        const xs = try a.alloc(f32, NB * M);
+        defer a.free(xs);
+        const ws = try a.alloc(f32, NB * N);
+        defer a.free(ws);
+        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(rngUniform(&rng, -127.0, 127.0))));
+        for (wp) |*v| v.* = rngByte(&rng);
         for (ms) |*v| {
             var m32: u32 = 0;
             for (0..8) |g32| {
-                const nib: u32 = nextRandByte(&st) & 0xF;
+                const nib: u32 = rngByte(&rng) & 0xF;
                 m32 |= nib << @intCast(g32 * 4);
             }
             v.* = m32;
         }
-        for (xs) |*v| v.* = randUniform(&st, 0.002, 0.04);
-        for (ws) |*v| v.* = randUniform(&st, 0.002, 0.04);
+        for (xs) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
+        for (ws) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
 
-        const tx_q = try bx_q.asTensor(&.{ @intCast(M), @intCast(K) }, .int8);
-        const tw_p = try bw_packed.asTensor(&.{ @intCast(N), @intCast(K / 2) }, .uint8);
-        const tms = try bmscales.asTensor(&.{ @intCast(N), @intCast(NB) }, .uint32);
-        const tx_s = try bx_s.asTensor(&.{ @intCast(NB), @intCast(M) }, .float32);
-        const tw_s = try bw_s.asTensor(&.{ @intCast(NB), @intCast(N) }, .float32);
-        const ty_out = try by_out.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
-        const ty_det = try by_det.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+        var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1806_0000 + @as(u64, si) });
+        defer case.deinit();
+        try allowUnitDims(&case, @as(usize, @intFromBool(M == 1)) + @as(usize, @intFromBool(NB == 1)));
+        const op_xq = try case.input("x_q", .int8, &.{ @intCast(M), @intCast(K) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i8 = xq },
+        });
+        const op_wp = try case.input("w_packed", .uint8, &.{ @intCast(N), @intCast(K / 2) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = wp },
+        });
+        const op_ms = try case.input("mscales", .uint32, &.{ @intCast(N), @intCast(NB) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = ms },
+        });
+        const op_xs = try case.input("x_s", .float32, &.{ @intCast(NB), @intCast(M) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = xs },
+        });
+        const op_ws = try case.input("w_s", .float32, &.{ @intCast(NB), @intCast(N) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = ws },
+        });
+        const op_y = try case.output("y_out", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const op_det = try case.output("y_det", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
 
         const p: g.NaxInt8GemmHint4mG32Bf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
         const tiles = ((M + 63) / 64) * ((N + 63) / 64);
 
-        for ([_]qs.Tensor{ ty_out, ty_det }) |dst_y| {
+        for ([_]qs.Tensor{ op_y.tensor, op_det.tensor }) |dst_y| {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso);
-            try enc.setTensorReadOnly(tx_q, fusionBufSlot(root, "x_q"));
-            try enc.setTensorReadOnly(tw_p, fusionBufSlot(root, "w_packed"));
-            try enc.setTensorReadOnly(tms, fusionBufSlot(root, "mscales"));
-            try enc.setTensorReadOnly(tx_s, fusionBufSlot(root, "x_s"));
-            try enc.setTensorReadOnly(tw_s, fusionBufSlot(root, "w_s"));
+            try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(root, "x_q"));
+            try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(root, "w_packed"));
+            try enc.setTensorReadOnly(op_ms.tensor, fusionBufSlot(root, "mscales"));
+            try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(root, "x_s"));
+            try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(root, "w_s"));
             try enc.setTensor(dst_y, fusionBufSlot(root, "y_out"));
             try enc.setValue(g.NaxInt8GemmHint4mG32Bf16Params, &p, fusionParamsSlot(root));
             try enc.dispatchThreadgroups(.{ @intCast(tiles), 1, 1 }, .{ 128, 1, 1 });
@@ -1106,8 +1184,8 @@ test "gpu: nax_int8 swappable in-TGP HINT4M_G32 loader vs f64 reference" {
             _ = try cb.commitAndWait();
         }
 
-        const got = by_out.sliceAs(u16, M * N).?;
-        const det = by_det.sliceAs(u16, M * N).?;
+        const got = try op_y.logical(u16);
+        const det = try op_det.logical(u16);
         var max_ulp: u32 = 0;
         var nonzero_ulp: usize = 0;
         for (0..M) |m| {
@@ -1137,46 +1215,48 @@ test "gpu: nax_int8 swappable in-TGP HINT4M_G32 loader vs f64 reference" {
         }
         try std.testing.expect(max_ulp <= 1);
         try std.testing.expect(nonzero_ulp <= @max(@as(usize, 2), (M * N) / 100));
+        try markChecked(op_y);
+        try markChecked(op_det);
+        try case.finish();
     }
 
     // Empty-shape safety.
     {
-        var bx_q = try ctx.allocBuffer(256);
-        defer bx_q.deinit();
-        var bw_p = try ctx.allocBuffer(128);
-        defer bw_p.deinit();
-        var bms = try ctx.allocBuffer(4);
-        defer bms.deinit();
-        var bx_s = try ctx.allocBuffer(4);
-        defer bx_s.deinit();
-        var bw_s = try ctx.allocBuffer(4);
-        defer bw_s.deinit();
-        var by_out = try ctx.allocBuffer(64 * 2);
-        defer by_out.deinit();
+        var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1806_00FF });
+        defer case.deinit();
+        try allowUnitDims(&case, 1);
+        const op_xq = try case.input("x_q", .int8, &.{256}, .{ .layout = .packed_no_contract });
+        const op_wp = try case.input("w_packed", .uint8, &.{128}, .{ .layout = .packed_no_contract });
+        const op_ms = try case.input("mscales", .uint32, &.{1}, .{ .layout = .packed_no_contract });
+        const op_xs = try case.input("x_s", .float32, &.{1}, .{ .layout = .packed_no_contract });
+        const op_ws = try case.input("w_s", .float32, &.{1}, .{ .layout = .packed_no_contract });
+        const op_y = try case.output("y_out", .bfloat16, &.{64}, .{ .layout = .packed_no_contract });
 
-        const y_h = by_out.sliceAs(u16, 64).?;
         const sentinel: u16 = qs.f32ToBf16(-41.0);
         for ([_]g.NaxInt8GemmHint4mG32Bf16Params{
             .{ .m_dim = 0, .n_dim = 64, .k_dim = 256 },
             .{ .m_dim = 64, .n_dim = 0, .k_dim = 256 },
             .{ .m_dim = 64, .n_dim = 64, .k_dim = 0 },
         }) |empty_p| {
-            @memset(y_h, sentinel);
+            @memset(liveSlice(op_y, u16), sentinel);
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso);
-            try enc.setBufferHeld(bx_q.raw, bx_q.ownerHold().?, 0, fusionBufSlot(root, "x_q"));
-            try enc.setBufferHeld(bw_p.raw, bw_p.ownerHold().?, 0, fusionBufSlot(root, "w_packed"));
-            try enc.setBufferHeld(bms.raw, bms.ownerHold().?, 0, fusionBufSlot(root, "mscales"));
-            try enc.setBufferHeld(bx_s.raw, bx_s.ownerHold().?, 0, fusionBufSlot(root, "x_s"));
-            try enc.setBufferHeld(bw_s.raw, bw_s.ownerHold().?, 0, fusionBufSlot(root, "w_s"));
-            try enc.setBufferHeld(by_out.raw, by_out.ownerHold().?, 0, fusionBufSlot(root, "y_out"));
+            try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(root, "x_q"));
+            try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(root, "w_packed"));
+            try enc.setTensorReadOnly(op_ms.tensor, fusionBufSlot(root, "mscales"));
+            try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(root, "x_s"));
+            try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(root, "w_s"));
+            try enc.setTensor(op_y.tensor, fusionBufSlot(root, "y_out"));
             try enc.setValue(g.NaxInt8GemmHint4mG32Bf16Params, &empty_p, fusionParamsSlot(root));
             try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
-            for (y_h) |v| try std.testing.expectEqual(sentinel, v);
+            const got_y = try op_y.logical(u16);
+            for (got_y) |v| try std.testing.expectEqual(sentinel, v);
         }
+        try markChecked(op_y);
+        try case.finish();
     }
 }
 
@@ -1211,60 +1291,65 @@ test "gpu: nax_int8 vectorized 17B OCP MXFP4->INT8 loader (incl. e8m0=0,1 FTZ & 
         .{ .m = 16, .n = 33, .k = 64, .ftz_test = true }, // explicit e8m0=0 and e8m0=1 FTZ-safe check
     };
 
-    var st: u64 = 0xAF40_17B0;
+    const a = std.testing.allocator;
+    var rng = test_operands.Rng.init(0xAF40_17B0);
     const root = g.graph_nax_int8_gemm_mxfp4_bf16.single;
 
-    for (shapes) |sh| {
+    for (shapes, 0..) |sh, si| {
         const M = sh.m;
         const N = sh.n;
         const K = sh.k;
         const NB = K / 32;
         const packed_bytes = N * NB * 17;
 
-        var bx_q = try ctx.allocBuffer(M * K);
-        defer bx_q.deinit();
-        var bw_packed = try ctx.allocBuffer(packed_bytes);
-        defer bw_packed.deinit();
-        var bx_scale = try ctx.allocBuffer(M * NB * 4);
-        defer bx_scale.deinit();
-        var by_out = try ctx.allocBuffer(M * N * 2);
-        defer by_out.deinit();
-        var by_det = try ctx.allocBuffer(M * N * 2);
-        defer by_det.deinit();
-
-        const xq = bx_q.sliceAs(i8, M * K).?;
-        const wp = bw_packed.sliceAs(u8, packed_bytes).?;
-        const xs = bx_scale.sliceAs(f32, M * NB).?;
-        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (xs) |*v| v.* = if (sh.ftz_test) @as(f32, @floatCast(std.math.ldexp(@as(f64, 1.0), 100))) else randUniform(&st, 0.002, 0.04);
+        const xq = try a.alloc(i8, M * K);
+        defer a.free(xq);
+        const wp = try a.alloc(u8, packed_bytes);
+        defer a.free(wp);
+        const xs = try a.alloc(f32, M * NB);
+        defer a.free(xs);
+        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(rngUniform(&rng, -127.0, 127.0))));
+        for (xs) |*v| v.* = if (sh.ftz_test) @as(f32, @floatCast(std.math.ldexp(@as(f64, 1.0), 100))) else rngUniform(&rng, 0.002, 0.04);
 
         for (0..N) |n| {
             for (0..NB) |grp| {
                 const off = (n * NB + grp) * 17;
-                for (0..16) |bi| wp[off + bi] = nextRandByte(&st);
+                for (0..16) |bi| wp[off + bi] = rngByte(&rng);
                 wp[off + 16] = if (sh.ftz_test)
                     @as(u8, @intCast((n + grp) & 1)) // e8m0 in {0, 1}
                 else
-                    @as(u8, 123 + (nextRandByte(&st) % 7));
+                    @as(u8, 123 + (rngByte(&rng) % 7));
             }
         }
 
-        const tx_q = try bx_q.asTensor(&.{ @intCast(M), @intCast(K) }, .int8);
-        const tw_p = try bw_packed.asTensor(&.{@intCast(packed_bytes)}, .uint8);
-        const tx_scale = try bx_scale.asTensor(&.{ @intCast(M), @intCast(NB) }, .float32);
-        const ty_out = try by_out.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
-        const ty_det = try by_det.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+        var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1807_0000 + @as(u64, si) });
+        defer case.deinit();
+        try allowUnitDims(&case, @as(usize, @intFromBool(M == 1)) + @as(usize, @intFromBool(NB == 1)));
+        const op_xq = try case.input("x_q", .int8, &.{ @intCast(M), @intCast(K) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i8 = xq },
+        });
+        const op_wp = try case.input("w_packed", .uint8, &.{@intCast(packed_bytes)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = wp },
+        });
+        const op_xs = try case.input("x_scale", .float32, &.{ @intCast(M), @intCast(NB) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = xs },
+        });
+        const op_y = try case.output("y_out", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const op_det = try case.output("y_det", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
 
         const p: g.NaxInt8GemmMxfp4Bf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
         const tiles = ((M + 63) / 64) * ((N + 63) / 64);
 
-        for ([_]qs.Tensor{ ty_out, ty_det }) |dst_y| {
+        for ([_]qs.Tensor{ op_y.tensor, op_det.tensor }) |dst_y| {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso);
-            try enc.setTensorReadOnly(tx_q, fusionBufSlot(root, "x_q"));
-            try enc.setTensorReadOnly(tw_p, fusionBufSlot(root, "w_packed"));
-            try enc.setTensorReadOnly(tx_scale, fusionBufSlot(root, "x_scale"));
+            try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(root, "x_q"));
+            try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(root, "w_packed"));
+            try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(root, "x_scale"));
             try enc.setTensor(dst_y, fusionBufSlot(root, "y_out"));
             try enc.setValue(g.NaxInt8GemmMxfp4Bf16Params, &p, fusionParamsSlot(root));
             try enc.dispatchThreadgroups(.{ @intCast(tiles), 1, 1 }, .{ 128, 1, 1 });
@@ -1272,8 +1357,8 @@ test "gpu: nax_int8 vectorized 17B OCP MXFP4->INT8 loader (incl. e8m0=0,1 FTZ & 
             _ = try cb.commitAndWait();
         }
 
-        const got = by_out.sliceAs(u16, M * N).?;
-        const det = by_det.sliceAs(u16, M * N).?;
+        const got = try op_y.logical(u16);
+        const det = try op_det.logical(u16);
         var max_ulp: u32 = 0;
         var nonzero_ulp: usize = 0;
         var nonzero_ftz_vals: usize = 0;
@@ -1303,6 +1388,9 @@ test "gpu: nax_int8 vectorized 17B OCP MXFP4->INT8 loader (incl. e8m0=0,1 FTZ & 
         try std.testing.expect(max_ulp <= 1);
         try std.testing.expect(nonzero_ulp <= @max(@as(usize, 2), (M * N) / 100));
         if (sh.ftz_test) try std.testing.expect(nonzero_ftz_vals > (M * N) / 2);
+        try markChecked(op_y);
+        try markChecked(op_det);
+        try case.finish();
     }
 
     // Explicit e8m0=255 (NaN propagation) and e8m0=254 (FLT_MAX finite BF16 parity) checks.
@@ -1313,19 +1401,13 @@ test "gpu: nax_int8 vectorized 17B OCP MXFP4->INT8 loader (incl. e8m0=0,1 FTZ & 
         const NB: usize = K / 32;
         const packed_bytes = N * NB * 17;
 
-        var bx_q = try ctx.allocBuffer(M * K);
-        defer bx_q.deinit();
-        var bw_packed = try ctx.allocBuffer(packed_bytes);
-        defer bw_packed.deinit();
-        var bx_scale = try ctx.allocBuffer(M * NB * 4);
-        defer bx_scale.deinit();
-        var by_out = try ctx.allocBuffer(M * N * 2);
-        defer by_out.deinit();
-
-        const xq = bx_q.sliceAs(i8, M * K).?;
-        const wp = bw_packed.sliceAs(u8, packed_bytes).?;
-        const xs = bx_scale.sliceAs(f32, M * NB).?;
-        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, 10.0, 100.0))));
+        const xq = try a.alloc(i8, M * K);
+        defer a.free(xq);
+        const wp = try a.alloc(u8, packed_bytes);
+        defer a.free(wp);
+        const xs = try a.alloc(f32, M * NB);
+        defer a.free(xs);
+        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(rngUniform(&rng, 10.0, 100.0))));
         // Small activation scale keeps sx = x_scale * 0.25f normal (>= 2^-126) and e8m0=254 product finite in BF16.
         for (xs) |*v| v.* = @as(f32, @floatCast(std.math.ldexp(@as(f64, 1.0), -120)));
 
@@ -1338,25 +1420,37 @@ test "gpu: nax_int8 vectorized 17B OCP MXFP4->INT8 loader (incl. e8m0=0,1 FTZ & 
             }
         }
 
-        const tx_q = try bx_q.asTensor(&.{ @intCast(M), @intCast(K) }, .int8);
-        const tw_p = try bw_packed.asTensor(&.{@intCast(packed_bytes)}, .uint8);
-        const tx_scale = try bx_scale.asTensor(&.{ @intCast(M), @intCast(NB) }, .float32);
-        const ty_out = try by_out.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+        var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1807_00F0 });
+        defer case.deinit();
+        try allowUnitDims(&case, @as(usize, @intFromBool(M == 1)) + @as(usize, @intFromBool(NB == 1)));
+        const op_xq = try case.input("x_q", .int8, &.{ @intCast(M), @intCast(K) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i8 = xq },
+        });
+        const op_wp = try case.input("w_packed", .uint8, &.{@intCast(packed_bytes)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = wp },
+        });
+        const op_xs = try case.input("x_scale", .float32, &.{ @intCast(M), @intCast(NB) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = xs },
+        });
+        const op_y = try case.output("y_out", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
         const p: g.NaxInt8GemmMxfp4Bf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         enc.setPipeline(pso);
-        try enc.setTensorReadOnly(tx_q, fusionBufSlot(root, "x_q"));
-        try enc.setTensorReadOnly(tw_p, fusionBufSlot(root, "w_packed"));
-        try enc.setTensorReadOnly(tx_scale, fusionBufSlot(root, "x_scale"));
-        try enc.setTensor(ty_out, fusionBufSlot(root, "y_out"));
+        try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(root, "x_q"));
+        try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(root, "w_packed"));
+        try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(root, "x_scale"));
+        try enc.setTensor(op_y.tensor, fusionBufSlot(root, "y_out"));
         try enc.setValue(g.NaxInt8GemmMxfp4Bf16Params, &p, fusionParamsSlot(root));
         try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 128, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
-        const got = by_out.sliceAs(u16, M * N).?;
+        const got = try op_y.logical(u16);
         for (0..M) |m| {
             for (0..N) |n| {
                 const idx = m * N + n;
@@ -1376,40 +1470,43 @@ test "gpu: nax_int8 vectorized 17B OCP MXFP4->INT8 loader (incl. e8m0=0,1 FTZ & 
                 }
             }
         }
+        try markChecked(op_y);
+        try case.finish();
     }
 
     // Empty-shape safety.
     {
-        var bx_q = try ctx.allocBuffer(32);
-        defer bx_q.deinit();
-        var bw_p = try ctx.allocBuffer(17);
-        defer bw_p.deinit();
-        var bx_scale = try ctx.allocBuffer(4);
-        defer bx_scale.deinit();
-        var by_out = try ctx.allocBuffer(64 * 2);
-        defer by_out.deinit();
+        var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1807_00FF });
+        defer case.deinit();
+        try allowUnitDims(&case, 1);
+        const op_xq = try case.input("x_q", .int8, &.{32}, .{ .layout = .packed_no_contract });
+        const op_wp = try case.input("w_packed", .uint8, &.{17}, .{ .layout = .packed_no_contract });
+        const op_xs = try case.input("x_scale", .float32, &.{1}, .{ .layout = .packed_no_contract });
+        const op_y = try case.output("y_out", .bfloat16, &.{64}, .{ .layout = .packed_no_contract });
 
-        const y_h = by_out.sliceAs(u16, 64).?;
         const sentinel: u16 = qs.f32ToBf16(-55.0);
         for ([_]g.NaxInt8GemmMxfp4Bf16Params{
             .{ .m_dim = 0, .n_dim = 64, .k_dim = 32 },
             .{ .m_dim = 64, .n_dim = 0, .k_dim = 32 },
             .{ .m_dim = 64, .n_dim = 64, .k_dim = 0 },
         }) |empty_p| {
-            @memset(y_h, sentinel);
+            @memset(liveSlice(op_y, u16), sentinel);
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso);
-            try enc.setBufferHeld(bx_q.raw, bx_q.ownerHold().?, 0, fusionBufSlot(root, "x_q"));
-            try enc.setBufferHeld(bw_p.raw, bw_p.ownerHold().?, 0, fusionBufSlot(root, "w_packed"));
-            try enc.setBufferHeld(bx_scale.raw, bx_scale.ownerHold().?, 0, fusionBufSlot(root, "x_scale"));
-            try enc.setBufferHeld(by_out.raw, by_out.ownerHold().?, 0, fusionBufSlot(root, "y_out"));
+            try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(root, "x_q"));
+            try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(root, "w_packed"));
+            try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(root, "x_scale"));
+            try enc.setTensor(op_y.tensor, fusionBufSlot(root, "y_out"));
             try enc.setValue(g.NaxInt8GemmMxfp4Bf16Params, &empty_p, fusionParamsSlot(root));
             try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
-            for (y_h) |v| try std.testing.expectEqual(sentinel, v);
+            const got_y = try op_y.logical(u16);
+            for (got_y) |v| try std.testing.expectEqual(sentinel, v);
         }
+        try markChecked(op_y);
+        try case.finish();
     }
 }
 
@@ -1429,42 +1526,67 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
     const max_m_tiles: u32 = (71 + 31) / 32; // 3
     const N: usize = 71; // unaligned N (> BN=64)
 
-    var st: u64 = 0xA0E8_1780;
+    const a = std.testing.allocator;
+    var rng = test_operands.Rng.init(0xA0E8_1780);
 
-    var bexp_off = try ctx.allocBuffer((num_experts + 1) * 4);
-    defer bexp_off.deinit();
-    @memcpy(bexp_off.sliceAs(u32, num_experts + 1).?, &exp_offsets_vals);
-
-    var btok_idx = try ctx.allocBuffer(total_assignments * 4);
-    defer btok_idx.deinit();
-    const tok_idx = btok_idx.sliceAs(u32, total_assignments).?;
-    var bscat_idx = try ctx.allocBuffer(total_assignments * 4);
-    defer bscat_idx.deinit();
-    const scat_idx = bscat_idx.sliceAs(u32, total_assignments).?;
-    var broute_w = try ctx.allocBuffer(total_assignments * 4);
-    defer broute_w.deinit();
-    const route_w = broute_w.sliceAs(f32, total_assignments).?;
+    const tok_idx = try a.alloc(u32, total_assignments);
+    defer a.free(tok_idx);
+    const scat_idx = try a.alloc(u32, total_assignments);
+    defer a.free(scat_idx);
+    const route_w = try a.alloc(f32, total_assignments);
+    defer a.free(route_w);
+    const scat_zeros = try a.alloc(f32, num_tokens * N);
+    defer a.free(scat_zeros);
+    @memset(scat_zeros, 0.0);
 
     for (0..total_assignments) |row| {
         tok_idx[row] = @intCast((row * 7 + 3) % num_tokens);
         // Deliberately collide scatter destinations across experts.
         scat_idx[row] = @intCast((row * 5 + 1) % num_tokens);
-        route_w[row] = randUniform(&st, 0.1, 0.9);
+        route_w[row] = rngUniform(&rng, 0.1, 0.9);
     }
+
+    var shared_case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1808_0000 });
+    defer shared_case.deinit();
+    const op_exp_off = try shared_case.input("expert_offsets", .uint32, &.{@intCast(num_experts + 1)}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u32 = &exp_offsets_vals },
+    });
+    const op_tok_idx = try shared_case.input("token_indices", .uint32, &.{@intCast(total_assignments)}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u32 = tok_idx },
+    });
+    const op_scat_idx = try shared_case.input("scatter_indices", .uint32, &.{@intCast(total_assignments)}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u32 = scat_idx },
+    });
+    const op_route_w = try shared_case.input("route_weights", .float32, &.{@intCast(total_assignments)}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = route_w },
+    });
 
     // ── FG=256 MoE graphs (6): i8_b256f (+scatter), hint4l_g16 (+scatter), hint4m_g32, hint8_packed ──
     {
         const K: usize = 512;
         const NB: usize = K / 256;
 
-        var bx_q = try ctx.allocBuffer(num_tokens * K);
-        defer bx_q.deinit();
-        var bx_s = try ctx.allocBuffer(NB * num_tokens * 4);
-        defer bx_s.deinit();
-        const xq = bx_q.sliceAs(i8, num_tokens * K).?;
-        const xs = bx_s.sliceAs(f32, NB * num_tokens).?;
-        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (xs) |*v| v.* = randUniform(&st, 0.002, 0.04);
+        const xq = try a.alloc(i8, num_tokens * K);
+        defer a.free(xq);
+        const xs = try a.alloc(f32, NB * num_tokens);
+        defer a.free(xs);
+        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(rngUniform(&rng, -127.0, 127.0))));
+        for (xs) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
+
+        var x_case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1808_0010 });
+        defer x_case.deinit();
+        const op_xq = try x_case.input("x_q", .int8, &.{ @intCast(num_tokens), @intCast(K) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i8 = xq },
+        });
+        const op_xs = try x_case.input("x_s", .float32, &.{ @intCast(NB), @intCast(num_tokens) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = xs },
+        });
 
         const p_moe: g.NaxInt8MoeParams = .{
             .num_experts = num_experts,
@@ -1478,21 +1600,29 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
 
         // 1 & 2: Int8 B256f grouped BF16 + weighted atomic scatter f32
         {
-            var bw_q = try ctx.allocBuffer(num_experts * N * K);
-            defer bw_q.deinit();
-            var bw_s = try ctx.allocBuffer(num_experts * NB * N * 4);
-            defer bw_s.deinit();
-            var by_grp = try ctx.allocBuffer(total_assignments * N * 2);
-            defer by_grp.deinit();
-            var by_det = try ctx.allocBuffer(total_assignments * N * 2);
-            defer by_det.deinit();
-            var by_scat = try ctx.allocBuffer(num_tokens * N * 4);
-            defer by_scat.deinit();
+            const wq = try a.alloc(i8, num_experts * N * K);
+            defer a.free(wq);
+            const ws = try a.alloc(f32, num_experts * NB * N);
+            defer a.free(ws);
+            for (wq) |*v| v.* = @intCast(@as(i32, @intFromFloat(rngUniform(&rng, -127.0, 127.0))));
+            for (ws) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
 
-            const wq = bw_q.sliceAs(i8, num_experts * N * K).?;
-            const ws = bw_s.sliceAs(f32, num_experts * NB * N).?;
-            for (wq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-            for (ws) |*v| v.* = randUniform(&st, 0.002, 0.04);
+            var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1808_0011 });
+            defer case.deinit();
+            const op_wq = try case.input("w_q", .int8, &.{ @intCast(num_experts * N), @intCast(K) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_i8 = wq },
+            });
+            const op_ws = try case.input("w_s", .float32, &.{ @intCast(num_experts * NB), @intCast(N) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_f32 = ws },
+            });
+            const op_y_grp = try case.output("y_grp", .bfloat16, &.{ @intCast(total_assignments), @intCast(N) }, .{ .layout = .packed_no_contract });
+            const op_y_det = try case.output("y_det", .bfloat16, &.{ @intCast(total_assignments), @intCast(N) }, .{ .layout = .packed_no_contract });
+            const op_y_scat = try case.inout("y_scat", .float32, &.{ @intCast(num_tokens), @intCast(N) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_f32 = scat_zeros },
+            });
 
             const pso_grp = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
                 .fn_name_z = fusion_gen.nax_int8_moe_i8_b256f_bf16_metal_fn,
@@ -1507,50 +1637,49 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
             const r_grp = g.graph_nax_int8_moe_i8_b256f_bf16.single;
             const r_scat = g.graph_nax_int8_moe_i8_b256f_scatter_f32.single;
 
-            for ([_]*qs.Buffer{ &by_grp, &by_det }) |dst| {
+            for ([_]qs.Tensor{ op_y_grp.tensor, op_y_det.tensor }) |dst| {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
                 enc.setPipeline(pso_grp);
-                try enc.setBufferHeld(bexp_off.raw, bexp_off.ownerHold().?, 0, fusionBufSlot(r_grp, "expert_offsets"));
-                try enc.setBufferHeld(btok_idx.raw, btok_idx.ownerHold().?, 0, fusionBufSlot(r_grp, "token_indices"));
-                try enc.setBufferHeld(bx_q.raw, bx_q.ownerHold().?, 0, fusionBufSlot(r_grp, "x_q"));
-                try enc.setBufferHeld(bw_q.raw, bw_q.ownerHold().?, 0, fusionBufSlot(r_grp, "w_q"));
-                try enc.setBufferHeld(bx_s.raw, bx_s.ownerHold().?, 0, fusionBufSlot(r_grp, "x_s"));
-                try enc.setBufferHeld(bw_s.raw, bw_s.ownerHold().?, 0, fusionBufSlot(r_grp, "w_s"));
-                try enc.setBufferHeld(dst.raw, dst.ownerHold().?, 0, fusionBufSlot(r_grp, "y_out"));
+                try enc.setTensorReadOnly(op_exp_off.tensor, fusionBufSlot(r_grp, "expert_offsets"));
+                try enc.setTensorReadOnly(op_tok_idx.tensor, fusionBufSlot(r_grp, "token_indices"));
+                try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(r_grp, "x_q"));
+                try enc.setTensorReadOnly(op_wq.tensor, fusionBufSlot(r_grp, "w_q"));
+                try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(r_grp, "x_s"));
+                try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(r_grp, "w_s"));
+                try enc.setTensor(dst, fusionBufSlot(r_grp, "y_out"));
                 try enc.setValue(g.NaxInt8MoeParams, &p_moe, fusionParamsSlot(r_grp));
                 try enc.dispatchThreadgroups(grid, tg);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
 
-            const y_scat_f32 = by_scat.sliceAs(f32, num_tokens * N).?;
-            @memset(y_scat_f32, 0.0);
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
                 enc.setPipeline(pso_scat);
-                try enc.setBufferHeld(bexp_off.raw, bexp_off.ownerHold().?, 0, fusionBufSlot(r_scat, "expert_offsets"));
-                try enc.setBufferHeld(btok_idx.raw, btok_idx.ownerHold().?, 0, fusionBufSlot(r_scat, "token_indices"));
-                try enc.setBufferHeld(bx_q.raw, bx_q.ownerHold().?, 0, fusionBufSlot(r_scat, "x_q"));
-                try enc.setBufferHeld(bw_q.raw, bw_q.ownerHold().?, 0, fusionBufSlot(r_scat, "w_q"));
-                try enc.setBufferHeld(bx_s.raw, bx_s.ownerHold().?, 0, fusionBufSlot(r_scat, "x_s"));
-                try enc.setBufferHeld(bw_s.raw, bw_s.ownerHold().?, 0, fusionBufSlot(r_scat, "w_s"));
-                try enc.setBufferHeld(bscat_idx.raw, bscat_idx.ownerHold().?, 0, fusionBufSlot(r_scat, "scatter_indices"));
-                try enc.setBufferHeld(broute_w.raw, broute_w.ownerHold().?, 0, fusionBufSlot(r_scat, "route_weights"));
-                try enc.setBufferHeld(by_scat.raw, by_scat.ownerHold().?, 0, fusionBufSlot(r_scat, "y_out"));
+                try enc.setTensorReadOnly(op_exp_off.tensor, fusionBufSlot(r_scat, "expert_offsets"));
+                try enc.setTensorReadOnly(op_tok_idx.tensor, fusionBufSlot(r_scat, "token_indices"));
+                try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(r_scat, "x_q"));
+                try enc.setTensorReadOnly(op_wq.tensor, fusionBufSlot(r_scat, "w_q"));
+                try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(r_scat, "x_s"));
+                try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(r_scat, "w_s"));
+                try enc.setTensorReadOnly(op_scat_idx.tensor, fusionBufSlot(r_scat, "scatter_indices"));
+                try enc.setTensorReadOnly(op_route_w.tensor, fusionBufSlot(r_scat, "route_weights"));
+                try enc.setTensor(op_y_scat.tensor, fusionBufSlot(r_scat, "y_out"));
                 try enc.setValue(g.NaxInt8MoeParams, &p_moe, fusionParamsSlot(r_scat));
                 try enc.dispatchThreadgroups(grid, tg);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
 
-            const ref_scat = try std.testing.allocator.alloc(f64, num_tokens * N);
-            defer std.testing.allocator.free(ref_scat);
+            const ref_scat = try a.alloc(f64, num_tokens * N);
+            defer a.free(ref_scat);
             @memset(ref_scat, 0.0);
 
-            const got = by_grp.sliceAs(u16, total_assignments * N).?;
-            const det = by_det.sliceAs(u16, total_assignments * N).?;
+            const got = try op_y_grp.logical(u16);
+            const det = try op_y_det.logical(u16);
+            const y_scat_f32 = try op_y_scat.logical(f32);
             for (0..num_experts) |e| {
                 for (exp_offsets_vals[e]..exp_offsets_vals[e + 1]) |row| {
                     const tok = tok_idx[row];
@@ -1578,31 +1707,47 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
                 const tol = @max(@as(f64, 1e-4), @abs(ref_scat[i]) * 1e-4);
                 try std.testing.expect(diff <= tol);
             }
+            try markChecked(op_y_grp);
+            try markChecked(op_y_det);
+            try markChecked(op_y_scat);
+            try case.finish();
         }
 
         // 3 & 4: HINT4L_G16 grouped BF16 + weighted atomic scatter f32
         {
-            var bw_p = try ctx.allocBuffer(num_experts * N * (K / 2));
-            defer bw_p.deinit();
-            var bms = try ctx.allocBuffer(num_experts * N * NB * 8);
-            defer bms.deinit();
-            var bw_s = try ctx.allocBuffer(num_experts * NB * N * 4);
-            defer bw_s.deinit();
-            var by_grp = try ctx.allocBuffer(total_assignments * N * 2);
-            defer by_grp.deinit();
-            var by_scat = try ctx.allocBuffer(num_tokens * N * 4);
-            defer by_scat.deinit();
-
-            const wp = bw_p.sliceAs(u8, num_experts * N * (K / 2)).?;
-            const ms = bms.sliceAs(u64, num_experts * N * NB).?;
-            const ws = bw_s.sliceAs(f32, num_experts * NB * N).?;
-            for (wp) |*v| v.* = nextRandByte(&st);
+            const wp = try a.alloc(u8, num_experts * N * (K / 2));
+            defer a.free(wp);
+            const ms = try a.alloc(u64, num_experts * N * NB);
+            defer a.free(ms);
+            const ws = try a.alloc(f32, num_experts * NB * N);
+            defer a.free(ws);
+            for (wp) |*v| v.* = rngByte(&rng);
             for (ms) |*v| {
                 var m64: u64 = 0;
-                for (0..16) |g16| m64 |= (@as(u64, nextRandByte(&st) & 0xF)) << @intCast(g16 * 4);
+                for (0..16) |g16| m64 |= (@as(u64, rngByte(&rng) & 0xF)) << @intCast(g16 * 4);
                 v.* = m64;
             }
-            for (ws) |*v| v.* = randUniform(&st, 0.002, 0.04);
+            for (ws) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
+
+            var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1808_0012 });
+            defer case.deinit();
+            const op_wp = try case.input("w_packed", .uint8, &.{ @intCast(num_experts * N), @intCast(K / 2) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u8 = wp },
+            });
+            const op_ms = try case.input("mscales", .uint64, &.{ @intCast(num_experts * N), @intCast(NB) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u64 = ms },
+            });
+            const op_ws = try case.input("w_s", .float32, &.{ @intCast(num_experts * NB), @intCast(N) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_f32 = ws },
+            });
+            const op_y_grp = try case.output("y_grp", .bfloat16, &.{ @intCast(total_assignments), @intCast(N) }, .{ .layout = .packed_no_contract });
+            const op_y_scat = try case.inout("y_scat", .float32, &.{ @intCast(num_tokens), @intCast(N) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_f32 = scat_zeros },
+            });
 
             const pso_grp = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
                 .fn_name_z = fusion_gen.nax_int8_moe_hint4l_g16_bf16_metal_fn,
@@ -1621,46 +1766,45 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
                 enc.setPipeline(pso_grp);
-                try enc.setBufferHeld(bexp_off.raw, bexp_off.ownerHold().?, 0, fusionBufSlot(r_grp, "expert_offsets"));
-                try enc.setBufferHeld(btok_idx.raw, btok_idx.ownerHold().?, 0, fusionBufSlot(r_grp, "token_indices"));
-                try enc.setBufferHeld(bx_q.raw, bx_q.ownerHold().?, 0, fusionBufSlot(r_grp, "x_q"));
-                try enc.setBufferHeld(bw_p.raw, bw_p.ownerHold().?, 0, fusionBufSlot(r_grp, "w_packed"));
-                try enc.setBufferHeld(bms.raw, bms.ownerHold().?, 0, fusionBufSlot(r_grp, "mscales"));
-                try enc.setBufferHeld(bx_s.raw, bx_s.ownerHold().?, 0, fusionBufSlot(r_grp, "x_s"));
-                try enc.setBufferHeld(bw_s.raw, bw_s.ownerHold().?, 0, fusionBufSlot(r_grp, "w_s"));
-                try enc.setBufferHeld(by_grp.raw, by_grp.ownerHold().?, 0, fusionBufSlot(r_grp, "y_out"));
+                try enc.setTensorReadOnly(op_exp_off.tensor, fusionBufSlot(r_grp, "expert_offsets"));
+                try enc.setTensorReadOnly(op_tok_idx.tensor, fusionBufSlot(r_grp, "token_indices"));
+                try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(r_grp, "x_q"));
+                try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(r_grp, "w_packed"));
+                try enc.setTensorReadOnly(op_ms.tensor, fusionBufSlot(r_grp, "mscales"));
+                try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(r_grp, "x_s"));
+                try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(r_grp, "w_s"));
+                try enc.setTensor(op_y_grp.tensor, fusionBufSlot(r_grp, "y_out"));
                 try enc.setValue(g.NaxInt8MoeParams, &p_moe, fusionParamsSlot(r_grp));
                 try enc.dispatchThreadgroups(grid, tg);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
 
-            const y_scat_f32 = by_scat.sliceAs(f32, num_tokens * N).?;
-            @memset(y_scat_f32, 0.0);
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
                 enc.setPipeline(pso_scat);
-                try enc.setBufferHeld(bexp_off.raw, bexp_off.ownerHold().?, 0, fusionBufSlot(r_scat, "expert_offsets"));
-                try enc.setBufferHeld(btok_idx.raw, btok_idx.ownerHold().?, 0, fusionBufSlot(r_scat, "token_indices"));
-                try enc.setBufferHeld(bx_q.raw, bx_q.ownerHold().?, 0, fusionBufSlot(r_scat, "x_q"));
-                try enc.setBufferHeld(bw_p.raw, bw_p.ownerHold().?, 0, fusionBufSlot(r_scat, "w_packed"));
-                try enc.setBufferHeld(bms.raw, bms.ownerHold().?, 0, fusionBufSlot(r_scat, "mscales"));
-                try enc.setBufferHeld(bx_s.raw, bx_s.ownerHold().?, 0, fusionBufSlot(r_scat, "x_s"));
-                try enc.setBufferHeld(bw_s.raw, bw_s.ownerHold().?, 0, fusionBufSlot(r_scat, "w_s"));
-                try enc.setBufferHeld(bscat_idx.raw, bscat_idx.ownerHold().?, 0, fusionBufSlot(r_scat, "scatter_indices"));
-                try enc.setBufferHeld(broute_w.raw, broute_w.ownerHold().?, 0, fusionBufSlot(r_scat, "route_weights"));
-                try enc.setBufferHeld(by_scat.raw, by_scat.ownerHold().?, 0, fusionBufSlot(r_scat, "y_out"));
+                try enc.setTensorReadOnly(op_exp_off.tensor, fusionBufSlot(r_scat, "expert_offsets"));
+                try enc.setTensorReadOnly(op_tok_idx.tensor, fusionBufSlot(r_scat, "token_indices"));
+                try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(r_scat, "x_q"));
+                try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(r_scat, "w_packed"));
+                try enc.setTensorReadOnly(op_ms.tensor, fusionBufSlot(r_scat, "mscales"));
+                try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(r_scat, "x_s"));
+                try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(r_scat, "w_s"));
+                try enc.setTensorReadOnly(op_scat_idx.tensor, fusionBufSlot(r_scat, "scatter_indices"));
+                try enc.setTensorReadOnly(op_route_w.tensor, fusionBufSlot(r_scat, "route_weights"));
+                try enc.setTensor(op_y_scat.tensor, fusionBufSlot(r_scat, "y_out"));
                 try enc.setValue(g.NaxInt8MoeParams, &p_moe, fusionParamsSlot(r_scat));
                 try enc.dispatchThreadgroups(grid, tg);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
 
-            const ref_scat = try std.testing.allocator.alloc(f64, num_tokens * N);
-            defer std.testing.allocator.free(ref_scat);
+            const ref_scat = try a.alloc(f64, num_tokens * N);
+            defer a.free(ref_scat);
             @memset(ref_scat, 0.0);
-            const got = by_grp.sliceAs(u16, total_assignments * N).?;
+            const got = try op_y_grp.logical(u16);
+            const y_scat_f32 = try op_y_scat.logical(f32);
             for (0..num_experts) |e| {
                 for (exp_offsets_vals[e]..exp_offsets_vals[e + 1]) |row| {
                     const tok = tok_idx[row];
@@ -1690,29 +1834,42 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
                 const diff = @abs(@as(f64, y_scat_f32[i]) - ref_scat[i]);
                 try std.testing.expect(diff <= @max(@as(f64, 1e-4), @abs(ref_scat[i]) * 1e-4));
             }
+            try markChecked(op_y_grp);
+            try markChecked(op_y_scat);
+            try case.finish();
         }
 
         // 5: HINT4M_G32 grouped BF16
         {
-            var bw_p = try ctx.allocBuffer(num_experts * N * (K / 2));
-            defer bw_p.deinit();
-            var bms = try ctx.allocBuffer(num_experts * N * NB * 4);
-            defer bms.deinit();
-            var bw_s = try ctx.allocBuffer(num_experts * NB * N * 4);
-            defer bw_s.deinit();
-            var by_grp = try ctx.allocBuffer(total_assignments * N * 2);
-            defer by_grp.deinit();
-
-            const wp = bw_p.sliceAs(u8, num_experts * N * (K / 2)).?;
-            const ms = bms.sliceAs(u32, num_experts * N * NB).?;
-            const ws = bw_s.sliceAs(f32, num_experts * NB * N).?;
-            for (wp) |*v| v.* = nextRandByte(&st);
+            const wp = try a.alloc(u8, num_experts * N * (K / 2));
+            defer a.free(wp);
+            const ms = try a.alloc(u32, num_experts * N * NB);
+            defer a.free(ms);
+            const ws = try a.alloc(f32, num_experts * NB * N);
+            defer a.free(ws);
+            for (wp) |*v| v.* = rngByte(&rng);
             for (ms) |*v| {
                 var m32: u32 = 0;
-                for (0..8) |g32| m32 |= (@as(u32, nextRandByte(&st) & 0xF)) << @intCast(g32 * 4);
+                for (0..8) |g32| m32 |= (@as(u32, rngByte(&rng) & 0xF)) << @intCast(g32 * 4);
                 v.* = m32;
             }
-            for (ws) |*v| v.* = randUniform(&st, 0.002, 0.04);
+            for (ws) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
+
+            var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1808_0013 });
+            defer case.deinit();
+            const op_wp = try case.input("w_packed", .uint8, &.{ @intCast(num_experts * N), @intCast(K / 2) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u8 = wp },
+            });
+            const op_ms = try case.input("mscales", .uint32, &.{ @intCast(num_experts * N), @intCast(NB) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u32 = ms },
+            });
+            const op_ws = try case.input("w_s", .float32, &.{ @intCast(num_experts * NB), @intCast(N) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_f32 = ws },
+            });
+            const op_y_grp = try case.output("y_grp", .bfloat16, &.{ @intCast(total_assignments), @intCast(N) }, .{ .layout = .packed_no_contract });
 
             const pso_grp = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
                 .fn_name_z = fusion_gen.nax_int8_moe_hint4m_g32_bf16_metal_fn,
@@ -1724,20 +1881,20 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso_grp);
-            try enc.setBufferHeld(bexp_off.raw, bexp_off.ownerHold().?, 0, fusionBufSlot(r_grp, "expert_offsets"));
-            try enc.setBufferHeld(btok_idx.raw, btok_idx.ownerHold().?, 0, fusionBufSlot(r_grp, "token_indices"));
-            try enc.setBufferHeld(bx_q.raw, bx_q.ownerHold().?, 0, fusionBufSlot(r_grp, "x_q"));
-            try enc.setBufferHeld(bw_p.raw, bw_p.ownerHold().?, 0, fusionBufSlot(r_grp, "w_packed"));
-            try enc.setBufferHeld(bms.raw, bms.ownerHold().?, 0, fusionBufSlot(r_grp, "mscales"));
-            try enc.setBufferHeld(bx_s.raw, bx_s.ownerHold().?, 0, fusionBufSlot(r_grp, "x_s"));
-            try enc.setBufferHeld(bw_s.raw, bw_s.ownerHold().?, 0, fusionBufSlot(r_grp, "w_s"));
-            try enc.setBufferHeld(by_grp.raw, by_grp.ownerHold().?, 0, fusionBufSlot(r_grp, "y_out"));
+            try enc.setTensorReadOnly(op_exp_off.tensor, fusionBufSlot(r_grp, "expert_offsets"));
+            try enc.setTensorReadOnly(op_tok_idx.tensor, fusionBufSlot(r_grp, "token_indices"));
+            try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(r_grp, "x_q"));
+            try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(r_grp, "w_packed"));
+            try enc.setTensorReadOnly(op_ms.tensor, fusionBufSlot(r_grp, "mscales"));
+            try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(r_grp, "x_s"));
+            try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(r_grp, "w_s"));
+            try enc.setTensor(op_y_grp.tensor, fusionBufSlot(r_grp, "y_out"));
             try enc.setValue(g.NaxInt8MoeParams, &p_moe, fusionParamsSlot(r_grp));
             try enc.dispatchThreadgroups(grid, tg);
             enc.end();
             _ = try cb.commitAndWait();
 
-            const got = by_grp.sliceAs(u16, total_assignments * N).?;
+            const got = try op_y_grp.logical(u16);
             for (0..num_experts) |e| {
                 for (exp_offsets_vals[e]..exp_offsets_vals[e + 1]) |row| {
                     const tok = tok_idx[row];
@@ -1760,26 +1917,32 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
                     }
                 }
             }
+            try markChecked(op_y_grp);
+            try case.finish();
         }
 
         // 6: HINT8_H256 packed (260B/block) grouped BF16
         {
             const packed_bytes = num_experts * N * NB * 260;
-            var bw_p = try ctx.allocBuffer(packed_bytes);
-            defer bw_p.deinit();
-            var by_grp = try ctx.allocBuffer(total_assignments * N * 2);
-            defer by_grp.deinit();
-
-            const wp = bw_p.sliceAs(u8, packed_bytes).?;
+            const wp = try a.alloc(u8, packed_bytes);
+            defer a.free(wp);
             for (0..num_experts * N * NB) |bidx| {
                 const off = bidx * 260;
                 for (0..256) |j| {
-                    const qv: i8 = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
+                    const qv: i8 = @intCast(@as(i32, @intFromFloat(rngUniform(&rng, -127.0, 127.0))));
                     wp[off + j] = @bitCast(qv);
                 }
-                const wsv: f32 = randUniform(&st, 0.002, 0.04);
+                const wsv: f32 = rngUniform(&rng, 0.002, 0.04);
                 std.mem.writeInt(u32, wp[off + 256 ..][0..4], @bitCast(wsv), .little);
             }
+
+            var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1808_0014 });
+            defer case.deinit();
+            const op_wp = try case.input("w_packed", .uint8, &.{@intCast(packed_bytes)}, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u8 = wp },
+            });
+            const op_y_grp = try case.output("y_grp", .bfloat16, &.{ @intCast(total_assignments), @intCast(N) }, .{ .layout = .packed_no_contract });
 
             const pso_grp = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
                 .fn_name_z = fusion_gen.nax_int8_moe_hint8_packed_bf16_metal_fn,
@@ -1791,18 +1954,18 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso_grp);
-            try enc.setBufferHeld(bexp_off.raw, bexp_off.ownerHold().?, 0, fusionBufSlot(r_grp, "expert_offsets"));
-            try enc.setBufferHeld(btok_idx.raw, btok_idx.ownerHold().?, 0, fusionBufSlot(r_grp, "token_indices"));
-            try enc.setBufferHeld(bx_q.raw, bx_q.ownerHold().?, 0, fusionBufSlot(r_grp, "x_q"));
-            try enc.setBufferHeld(bw_p.raw, bw_p.ownerHold().?, 0, fusionBufSlot(r_grp, "w_packed"));
-            try enc.setBufferHeld(bx_s.raw, bx_s.ownerHold().?, 0, fusionBufSlot(r_grp, "x_s"));
-            try enc.setBufferHeld(by_grp.raw, by_grp.ownerHold().?, 0, fusionBufSlot(r_grp, "y_out"));
+            try enc.setTensorReadOnly(op_exp_off.tensor, fusionBufSlot(r_grp, "expert_offsets"));
+            try enc.setTensorReadOnly(op_tok_idx.tensor, fusionBufSlot(r_grp, "token_indices"));
+            try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(r_grp, "x_q"));
+            try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(r_grp, "w_packed"));
+            try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(r_grp, "x_s"));
+            try enc.setTensor(op_y_grp.tensor, fusionBufSlot(r_grp, "y_out"));
             try enc.setValue(g.NaxInt8MoeParams, &p_moe, fusionParamsSlot(r_grp));
             try enc.dispatchThreadgroups(grid, tg);
             enc.end();
             _ = try cb.commitAndWait();
 
-            const got = by_grp.sliceAs(u16, total_assignments * N).?;
+            const got = try op_y_grp.logical(u16);
             for (0..num_experts) |e| {
                 for (exp_offsets_vals[e]..exp_offsets_vals[e + 1]) |row| {
                     const tok = tok_idx[row];
@@ -1823,7 +1986,10 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
                     }
                 }
             }
+            try markChecked(op_y_grp);
+            try case.finish();
         }
+        try x_case.finish();
     }
 
     // ── FG=32 MoE graphs (2): MXFP4->INT8 grouped BF16 + weighted scatter f32 (NB=5 > SG_B=4) ──
@@ -1832,27 +1998,39 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
         const NB: usize = K / 32; // 5 (tests SG_B=4 main chunk + 1-block tail)
         const packed_bytes = num_experts * N * NB * 17;
 
-        var bx_q = try ctx.allocBuffer(num_tokens * K);
-        defer bx_q.deinit();
-        var bx_scale = try ctx.allocBuffer(num_tokens * NB * 4);
-        defer bx_scale.deinit();
-        var bw_p = try ctx.allocBuffer(packed_bytes);
-        defer bw_p.deinit();
-        var by_grp = try ctx.allocBuffer(total_assignments * N * 2);
-        defer by_grp.deinit();
-        var by_scat = try ctx.allocBuffer(num_tokens * N * 4);
-        defer by_scat.deinit();
-
-        const xq = bx_q.sliceAs(i8, num_tokens * K).?;
-        const xs = bx_scale.sliceAs(f32, num_tokens * NB).?;
-        const wp = bw_p.sliceAs(u8, packed_bytes).?;
-        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (xs) |*v| v.* = randUniform(&st, 0.002, 0.04);
+        const xq = try a.alloc(i8, num_tokens * K);
+        defer a.free(xq);
+        const xs = try a.alloc(f32, num_tokens * NB);
+        defer a.free(xs);
+        const wp = try a.alloc(u8, packed_bytes);
+        defer a.free(wp);
+        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(rngUniform(&rng, -127.0, 127.0))));
+        for (xs) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
         for (0..num_experts * N * NB) |bidx| {
             const off = bidx * 17;
-            for (0..16) |bi| wp[off + bi] = nextRandByte(&st);
-            wp[off + 16] = @as(u8, 123 + (nextRandByte(&st) % 7));
+            for (0..16) |bi| wp[off + bi] = rngByte(&rng);
+            wp[off + 16] = @as(u8, 123 + (rngByte(&rng) % 7));
         }
+
+        var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1808_0020 });
+        defer case.deinit();
+        const op_xq = try case.input("x_q", .int8, &.{ @intCast(num_tokens), @intCast(K) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i8 = xq },
+        });
+        const op_xs = try case.input("x_scale", .float32, &.{ @intCast(num_tokens), @intCast(NB) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = xs },
+        });
+        const op_wp = try case.input("w_packed", .uint8, &.{@intCast(packed_bytes)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = wp },
+        });
+        const op_y_grp = try case.output("y_grp", .bfloat16, &.{ @intCast(total_assignments), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const op_y_scat = try case.inout("y_scat", .float32, &.{ @intCast(num_tokens), @intCast(N) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = scat_zeros },
+        });
 
         const p_moe: g.NaxInt8MoeParams = .{
             .num_experts = num_experts,
@@ -1881,42 +2059,41 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso_grp);
-            try enc.setBufferHeld(bexp_off.raw, bexp_off.ownerHold().?, 0, fusionBufSlot(r_grp, "expert_offsets"));
-            try enc.setBufferHeld(btok_idx.raw, btok_idx.ownerHold().?, 0, fusionBufSlot(r_grp, "token_indices"));
-            try enc.setBufferHeld(bx_q.raw, bx_q.ownerHold().?, 0, fusionBufSlot(r_grp, "x_q"));
-            try enc.setBufferHeld(bw_p.raw, bw_p.ownerHold().?, 0, fusionBufSlot(r_grp, "w_packed"));
-            try enc.setBufferHeld(bx_scale.raw, bx_scale.ownerHold().?, 0, fusionBufSlot(r_grp, "x_scale"));
-            try enc.setBufferHeld(by_grp.raw, by_grp.ownerHold().?, 0, fusionBufSlot(r_grp, "y_out"));
+            try enc.setTensorReadOnly(op_exp_off.tensor, fusionBufSlot(r_grp, "expert_offsets"));
+            try enc.setTensorReadOnly(op_tok_idx.tensor, fusionBufSlot(r_grp, "token_indices"));
+            try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(r_grp, "x_q"));
+            try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(r_grp, "w_packed"));
+            try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(r_grp, "x_scale"));
+            try enc.setTensor(op_y_grp.tensor, fusionBufSlot(r_grp, "y_out"));
             try enc.setValue(g.NaxInt8MoeParams, &p_moe, fusionParamsSlot(r_grp));
             try enc.dispatchThreadgroups(grid, tg);
             enc.end();
             _ = try cb.commitAndWait();
         }
 
-        const y_scat_f32 = by_scat.sliceAs(f32, num_tokens * N).?;
-        @memset(y_scat_f32, 0.0);
         {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso_scat);
-            try enc.setBufferHeld(bexp_off.raw, bexp_off.ownerHold().?, 0, fusionBufSlot(r_scat, "expert_offsets"));
-            try enc.setBufferHeld(btok_idx.raw, btok_idx.ownerHold().?, 0, fusionBufSlot(r_scat, "token_indices"));
-            try enc.setBufferHeld(bx_q.raw, bx_q.ownerHold().?, 0, fusionBufSlot(r_scat, "x_q"));
-            try enc.setBufferHeld(bw_p.raw, bw_p.ownerHold().?, 0, fusionBufSlot(r_scat, "w_packed"));
-            try enc.setBufferHeld(bx_scale.raw, bx_scale.ownerHold().?, 0, fusionBufSlot(r_scat, "x_scale"));
-            try enc.setBufferHeld(bscat_idx.raw, bscat_idx.ownerHold().?, 0, fusionBufSlot(r_scat, "scatter_indices"));
-            try enc.setBufferHeld(broute_w.raw, broute_w.ownerHold().?, 0, fusionBufSlot(r_scat, "route_weights"));
-            try enc.setBufferHeld(by_scat.raw, by_scat.ownerHold().?, 0, fusionBufSlot(r_scat, "y_out"));
+            try enc.setTensorReadOnly(op_exp_off.tensor, fusionBufSlot(r_scat, "expert_offsets"));
+            try enc.setTensorReadOnly(op_tok_idx.tensor, fusionBufSlot(r_scat, "token_indices"));
+            try enc.setTensorReadOnly(op_xq.tensor, fusionBufSlot(r_scat, "x_q"));
+            try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(r_scat, "w_packed"));
+            try enc.setTensorReadOnly(op_xs.tensor, fusionBufSlot(r_scat, "x_scale"));
+            try enc.setTensorReadOnly(op_scat_idx.tensor, fusionBufSlot(r_scat, "scatter_indices"));
+            try enc.setTensorReadOnly(op_route_w.tensor, fusionBufSlot(r_scat, "route_weights"));
+            try enc.setTensor(op_y_scat.tensor, fusionBufSlot(r_scat, "y_out"));
             try enc.setValue(g.NaxInt8MoeParams, &p_moe, fusionParamsSlot(r_scat));
             try enc.dispatchThreadgroups(grid, tg);
             enc.end();
             _ = try cb.commitAndWait();
         }
 
-        const ref_scat = try std.testing.allocator.alloc(f64, num_tokens * N);
-        defer std.testing.allocator.free(ref_scat);
+        const ref_scat = try a.alloc(f64, num_tokens * N);
+        defer a.free(ref_scat);
         @memset(ref_scat, 0.0);
-        const got = by_grp.sliceAs(u16, total_assignments * N).?;
+        const got = try op_y_grp.logical(u16);
+        const y_scat_f32 = try op_y_scat.logical(f32);
         for (0..num_experts) |e| {
             for (exp_offsets_vals[e]..exp_offsets_vals[e + 1]) |row| {
                 const tok = tok_idx[row];
@@ -1944,7 +2121,11 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
             const diff = @abs(@as(f64, y_scat_f32[i]) - ref_scat[i]);
             try std.testing.expect(diff <= @max(@as(f64, 1e-4), @abs(ref_scat[i]) * 1e-4));
         }
+        try markChecked(op_y_grp);
+        try markChecked(op_y_scat);
+        try case.finish();
     }
+    try shared_case.finish();
 }
 
 test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV graphs) vs f64 reference" {
@@ -1955,7 +2136,8 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
     defer ctx.deinit();
     if (!try checkOptionalNaxSection(ctx.dev.info, "nax_int8 Wave-31B NaxInt8GemvCore GPU parity")) return;
 
-    var st: u64 = 0x31B0_DECD;
+    const a = std.testing.allocator;
+    var rng = test_operands.Rng.init(0x31B0_DECD);
 
     // ── 1 & 2: Int8 B256f GEMV M=1 and M=4 (aligned + unaligned N, odd & even NB, partial batch M=3) ──
     {
@@ -1983,29 +2165,48 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
             .{ .m = 5, .n = 71, .k = 768, .use_m4 = true }, // M > gemv_bm=4 (partial 2nd M-tile)
             .{ .m = 7, .n = 71, .k = 768, .use_m4 = true }, // M > gemv_bm=4 (3 rows in 2nd M-tile)
         };
-        inline for (cases) |cs| {
+        inline for (cases, 0..) |cs, ci| {
             const M = cs.m;
             const N = cs.n;
             const K = cs.k;
             const NB = K / 256;
 
-            var bx = try ctx.allocBuffer(M * K * 2);
-            defer bx.deinit();
-            var bw = try ctx.allocBuffer(N * K);
-            defer bw.deinit();
-            var bws = try ctx.allocBuffer(NB * N * 4);
-            defer bws.deinit();
-            var by = try ctx.allocBuffer(M * N * 2);
-            defer by.deinit();
-            var by_det = try ctx.allocBuffer(M * N * 2);
-            defer by_det.deinit();
+            const xh = try a.alloc(u16, M * K);
+            defer a.free(xh);
+            const wq = try a.alloc(i8, N * K);
+            defer a.free(wq);
+            const ws = try a.alloc(f32, NB * N);
+            defer a.free(ws);
+            const stale_init = try a.alloc(u16, M * N);
+            defer a.free(stale_init);
+            for (xh) |*v| v.* = qs.f32ToBf16(rngUniform(&rng, -2.0, 2.0));
+            for (wq) |*v| v.* = @intCast(@as(i32, @intFromFloat(rngUniform(&rng, -127.0, 127.0))));
+            for (ws) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
+            @memset(stale_init, qs.f32ToBf16(-99.0));
 
-            const xh = bx.sliceAs(u16, M * K).?;
-            const wq = bw.sliceAs(i8, N * K).?;
-            const ws = bws.sliceAs(f32, NB * N).?;
-            for (xh) |*v| v.* = qs.f32ToBf16(randUniform(&st, -2.0, 2.0));
-            for (wq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-            for (ws) |*v| v.* = randUniform(&st, 0.002, 0.04);
+            var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1809_0000 + @as(u64, ci) });
+            defer case.deinit();
+            try allowUnitDims(&case, @as(usize, @intFromBool(M == 1)) + @as(usize, @intFromBool(NB == 1)));
+            const op_x = try case.input("x_rot", .bfloat16, &.{ @intCast(M), @intCast(K) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u16 = xh },
+            });
+            const op_w = try case.input("w_q", .int8, &.{ @intCast(N), @intCast(K) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_i8 = wq },
+            });
+            const op_ws = try case.input("w_s", .float32, &.{ @intCast(NB), @intCast(N) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_f32 = ws },
+            });
+            const op_y = try case.inout("y_out", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u16 = stale_init },
+            });
+            const op_det = try case.inout("y_det", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u16 = stale_init },
+            });
 
             const p: g.NaxInt8GemvParams = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
             const r = comptime if (cs.use_m4) g.graph_nax_int8_gemv_i8_b256f_m4_bf16.single else g.graph_nax_int8_gemv_i8_b256f_m1_bf16.single;
@@ -2014,24 +2215,22 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
             const tn: u32 = @intCast((N + 7) / 8);
             const tm: u32 = @intCast((M + bm - 1) / bm);
 
-            const stale_sentinel: u16 = qs.f32ToBf16(-99.0);
-            for ([_]*qs.Buffer{ &by, &by_det }) |dst| {
-                @memset(dst.sliceAs(u16, M * N).?, stale_sentinel);
+            for ([_]qs.Tensor{ op_y.tensor, op_det.tensor }) |dst| {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
                 enc.setPipeline(pso);
-                try enc.setBufferHeld(bx.raw, bx.ownerHold().?, 0, fusionBufSlot(r, "x_rot"));
-                try enc.setBufferHeld(bw.raw, bw.ownerHold().?, 0, fusionBufSlot(r, "w_q"));
-                try enc.setBufferHeld(bws.raw, bws.ownerHold().?, 0, fusionBufSlot(r, "w_s"));
-                try enc.setBufferHeld(dst.raw, dst.ownerHold().?, 0, fusionBufSlot(r, "y_out"));
+                try enc.setTensorReadOnly(op_x.tensor, fusionBufSlot(r, "x_rot"));
+                try enc.setTensorReadOnly(op_w.tensor, fusionBufSlot(r, "w_q"));
+                try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(r, "w_s"));
+                try enc.setTensor(dst, fusionBufSlot(r, "y_out"));
                 try enc.setValue(g.NaxInt8GemvParams, &p, fusionParamsSlot(r));
                 try enc.dispatchThreadgroups(.{ tn, tm, 1 }, .{ 128, 1, 1 });
                 enc.end();
                 _ = try cb.commitAndWait();
             }
 
-            const got = by.sliceAs(u16, M * N).?;
-            const det = by_det.sliceAs(u16, M * N).?;
+            const got = try op_y.logical(u16);
+            const det = try op_det.logical(u16);
             for (0..M) |m| {
                 for (0..N) |n| {
                     var acc_f64: f64 = 0.0;
@@ -2048,6 +2247,9 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
                     try std.testing.expect(bf16UlpDiff(got[idx], qs.f32ToBf16(@floatCast(acc_f64))) <= 1);
                 }
             }
+            try markChecked(op_y);
+            try markChecked(op_det);
+            try case.finish();
         }
     }
 
@@ -2060,24 +2262,37 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
         const tn: u32 = @intCast((N + 7) / 8);
         const p: g.NaxInt8GemvParams = .{ .m_dim = M, .n_dim = N, .k_dim = K };
 
-        var bx = try ctx.allocBuffer(M * K * 2);
-        defer bx.deinit();
-        const xh = bx.sliceAs(u16, M * K).?;
-        for (xh) |*v| v.* = qs.f32ToBf16(randUniform(&st, -2.0, 2.0));
+        const xh = try a.alloc(u16, M * K);
+        defer a.free(xh);
+        for (xh) |*v| v.* = qs.f32ToBf16(rngUniform(&rng, -2.0, 2.0));
+
+        var x_case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1809_0010 });
+        defer x_case.deinit();
+        try allowUnitDims(&x_case, @as(usize, @intFromBool(M == 1)));
+        const op_x = try x_case.input("x_rot", .bfloat16, &.{ @intCast(M), @intCast(K) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = xh },
+        });
 
         // 3: HINT8 packed M=1
         {
             const packed_bytes = N * NB * 260;
-            var bw_p = try ctx.allocBuffer(packed_bytes);
-            defer bw_p.deinit();
-            var by = try ctx.allocBuffer(M * N * 2);
-            defer by.deinit();
-            const wp = bw_p.sliceAs(u8, packed_bytes).?;
+            const wp = try a.alloc(u8, packed_bytes);
+            defer a.free(wp);
             for (0..N * NB) |bidx| {
                 const off = bidx * 260;
-                for (0..256) |j| wp[off + j] = @bitCast(@as(i8, @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))))));
-                std.mem.writeInt(u32, wp[off + 256 ..][0..4], @bitCast(randUniform(&st, 0.002, 0.04)), .little);
+                for (0..256) |j| wp[off + j] = @bitCast(@as(i8, @intCast(@as(i32, @intFromFloat(rngUniform(&rng, -127.0, 127.0))))));
+                std.mem.writeInt(u32, wp[off + 256 ..][0..4], @bitCast(rngUniform(&rng, 0.002, 0.04)), .little);
             }
+            var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1809_0011 });
+            defer case.deinit();
+            try allowUnitDims(&case, @as(usize, @intFromBool(M == 1)));
+            const op_wp = try case.input("w_packed", .uint8, &.{@intCast(packed_bytes)}, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u8 = wp },
+            });
+            const op_y = try case.output("y_out", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
+
             const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
                 .fn_name_z = fusion_gen.nax_int8_gemv_hint8_packed_m1_bf16_metal_fn,
                 .msl_source = fusion_gen.nax_int8_gemv_hint8_packed_m1_bf16_metal_msl,
@@ -2087,15 +2302,15 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso);
-            try enc.setBufferHeld(bx.raw, bx.ownerHold().?, 0, fusionBufSlot(r, "x_rot"));
-            try enc.setBufferHeld(bw_p.raw, bw_p.ownerHold().?, 0, fusionBufSlot(r, "w_packed"));
-            try enc.setBufferHeld(by.raw, by.ownerHold().?, 0, fusionBufSlot(r, "y_out"));
+            try enc.setTensorReadOnly(op_x.tensor, fusionBufSlot(r, "x_rot"));
+            try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(r, "w_packed"));
+            try enc.setTensor(op_y.tensor, fusionBufSlot(r, "y_out"));
             try enc.setValue(g.NaxInt8GemvParams, &p, fusionParamsSlot(r));
             try enc.dispatchThreadgroups(.{ tn, 1, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
 
-            const got = by.sliceAs(u16, N).?;
+            const got = try op_y.logical(u16);
             for (0..N) |n| {
                 var acc_f64: f64 = 0.0;
                 for (0..NB) |blk| {
@@ -2110,35 +2325,49 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
                 }
                 try std.testing.expect(bf16UlpDiff(got[n], qs.f32ToBf16(@floatCast(acc_f64))) <= 1);
             }
+            try markChecked(op_y);
+            try case.finish();
         }
 
         // 4 & 5: HINT4L_G16 M=1 + HINT4L_G16 M=1 Residual
         {
-            var bw_p = try ctx.allocBuffer(N * (K / 2));
-            defer bw_p.deinit();
-            var bms = try ctx.allocBuffer(N * NB * 8);
-            defer bms.deinit();
-            var bws = try ctx.allocBuffer(NB * N * 4);
-            defer bws.deinit();
-            var bres = try ctx.allocBuffer(N * 2);
-            defer bres.deinit();
-            var by_plain = try ctx.allocBuffer(N * 2);
-            defer by_plain.deinit();
-            var by_res = try ctx.allocBuffer(N * 2);
-            defer by_res.deinit();
-
-            const wp = bw_p.sliceAs(u8, N * (K / 2)).?;
-            const ms = bms.sliceAs(u64, N * NB).?;
-            const ws = bws.sliceAs(f32, NB * N).?;
-            const res_h = bres.sliceAs(u16, N).?;
-            for (wp) |*v| v.* = nextRandByte(&st);
+            const wp = try a.alloc(u8, N * (K / 2));
+            defer a.free(wp);
+            const ms = try a.alloc(u64, N * NB);
+            defer a.free(ms);
+            const ws = try a.alloc(f32, NB * N);
+            defer a.free(ws);
+            const res_h = try a.alloc(u16, N);
+            defer a.free(res_h);
+            for (wp) |*v| v.* = rngByte(&rng);
             for (ms) |*v| {
                 var m64: u64 = 0;
-                for (0..16) |g16| m64 |= (@as(u64, nextRandByte(&st) & 0xF)) << @intCast(g16 * 4);
+                for (0..16) |g16| m64 |= (@as(u64, rngByte(&rng) & 0xF)) << @intCast(g16 * 4);
                 v.* = m64;
             }
-            for (ws) |*v| v.* = randUniform(&st, 0.002, 0.04);
-            for (res_h) |*v| v.* = qs.f32ToBf16(randUniform(&st, -3.0, 3.0));
+            for (ws) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
+            for (res_h) |*v| v.* = qs.f32ToBf16(rngUniform(&rng, -3.0, 3.0));
+
+            var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1809_0012 });
+            defer case.deinit();
+            const op_wp = try case.input("w_packed", .uint8, &.{ @intCast(N), @intCast(K / 2) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u8 = wp },
+            });
+            const op_ms = try case.input("mscales", .uint64, &.{ @intCast(N), @intCast(NB) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u64 = ms },
+            });
+            const op_ws = try case.input("w_s", .float32, &.{ @intCast(NB), @intCast(N) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_f32 = ws },
+            });
+            const op_res = try case.input("residual", .bfloat16, &.{@intCast(N)}, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u16 = res_h },
+            });
+            const op_y_plain = try case.output("y_plain", .bfloat16, &.{@intCast(N)}, .{ .layout = .packed_no_contract });
+            const op_y_res = try case.output("y_res", .bfloat16, &.{@intCast(N)}, .{ .layout = .packed_no_contract });
 
             const pso_p = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
                 .fn_name_z = fusion_gen.nax_int8_gemv_hint4l_g16_m1_bf16_metal_fn,
@@ -2157,11 +2386,11 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
                 enc.setPipeline(pso_p);
-                try enc.setBufferHeld(bx.raw, bx.ownerHold().?, 0, fusionBufSlot(rp, "x_rot"));
-                try enc.setBufferHeld(bw_p.raw, bw_p.ownerHold().?, 0, fusionBufSlot(rp, "w_packed"));
-                try enc.setBufferHeld(bms.raw, bms.ownerHold().?, 0, fusionBufSlot(rp, "mscales"));
-                try enc.setBufferHeld(bws.raw, bws.ownerHold().?, 0, fusionBufSlot(rp, "w_s"));
-                try enc.setBufferHeld(by_plain.raw, by_plain.ownerHold().?, 0, fusionBufSlot(rp, "y_out"));
+                try enc.setTensorReadOnly(op_x.tensor, fusionBufSlot(rp, "x_rot"));
+                try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(rp, "w_packed"));
+                try enc.setTensorReadOnly(op_ms.tensor, fusionBufSlot(rp, "mscales"));
+                try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(rp, "w_s"));
+                try enc.setTensor(op_y_plain.tensor, fusionBufSlot(rp, "y_out"));
                 try enc.setValue(g.NaxInt8GemvParams, &p, fusionParamsSlot(rp));
                 try enc.dispatchThreadgroups(.{ tn, 1, 1 }, .{ 128, 1, 1 });
                 enc.end();
@@ -2171,20 +2400,20 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
                 enc.setPipeline(pso_r);
-                try enc.setBufferHeld(bx.raw, bx.ownerHold().?, 0, fusionBufSlot(rr, "x_rot"));
-                try enc.setBufferHeld(bw_p.raw, bw_p.ownerHold().?, 0, fusionBufSlot(rr, "w_packed"));
-                try enc.setBufferHeld(bms.raw, bms.ownerHold().?, 0, fusionBufSlot(rr, "mscales"));
-                try enc.setBufferHeld(bws.raw, bws.ownerHold().?, 0, fusionBufSlot(rr, "w_s"));
-                try enc.setBufferHeld(bres.raw, bres.ownerHold().?, 0, fusionBufSlot(rr, "residual"));
-                try enc.setBufferHeld(by_res.raw, by_res.ownerHold().?, 0, fusionBufSlot(rr, "y_out"));
+                try enc.setTensorReadOnly(op_x.tensor, fusionBufSlot(rr, "x_rot"));
+                try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(rr, "w_packed"));
+                try enc.setTensorReadOnly(op_ms.tensor, fusionBufSlot(rr, "mscales"));
+                try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(rr, "w_s"));
+                try enc.setTensorReadOnly(op_res.tensor, fusionBufSlot(rr, "residual"));
+                try enc.setTensor(op_y_res.tensor, fusionBufSlot(rr, "y_out"));
                 try enc.setValue(g.NaxInt8GemvParams, &p, fusionParamsSlot(rr));
                 try enc.dispatchThreadgroups(.{ tn, 1, 1 }, .{ 128, 1, 1 });
                 enc.end();
                 _ = try cb.commitAndWait();
             }
 
-            const got_p = by_plain.sliceAs(u16, N).?;
-            const got_r = by_res.sliceAs(u16, N).?;
+            const got_p = try op_y_plain.logical(u16);
+            const got_r = try op_y_res.logical(u16);
             for (0..N) |n| {
                 var acc_f64: f64 = 0.0;
                 for (0..NB) |blk| {
@@ -2202,29 +2431,42 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
                 try std.testing.expect(bf16UlpDiff(got_p[n], qs.f32ToBf16(@floatCast(acc_f64))) <= 1);
                 try std.testing.expect(bf16UlpDiff(got_r[n], qs.f32ToBf16(@floatCast(acc_f64 + @as(f64, qs.bf16ToF32(res_h[n]))))) <= 1);
             }
+            try markChecked(op_y_plain);
+            try markChecked(op_y_res);
+            try case.finish();
         }
 
         // 6: HINT4M_G32 M=1
         {
-            var bw_p = try ctx.allocBuffer(N * (K / 2));
-            defer bw_p.deinit();
-            var bms = try ctx.allocBuffer(N * NB * 4);
-            defer bms.deinit();
-            var bws = try ctx.allocBuffer(NB * N * 4);
-            defer bws.deinit();
-            var by = try ctx.allocBuffer(N * 2);
-            defer by.deinit();
-
-            const wp = bw_p.sliceAs(u8, N * (K / 2)).?;
-            const ms = bms.sliceAs(u32, N * NB).?;
-            const ws = bws.sliceAs(f32, NB * N).?;
-            for (wp) |*v| v.* = nextRandByte(&st);
+            const wp = try a.alloc(u8, N * (K / 2));
+            defer a.free(wp);
+            const ms = try a.alloc(u32, N * NB);
+            defer a.free(ms);
+            const ws = try a.alloc(f32, NB * N);
+            defer a.free(ws);
+            for (wp) |*v| v.* = rngByte(&rng);
             for (ms) |*v| {
                 var m32: u32 = 0;
-                for (0..8) |g32| m32 |= (@as(u32, nextRandByte(&st) & 0xF)) << @intCast(g32 * 4);
+                for (0..8) |g32| m32 |= (@as(u32, rngByte(&rng) & 0xF)) << @intCast(g32 * 4);
                 v.* = m32;
             }
-            for (ws) |*v| v.* = randUniform(&st, 0.002, 0.04);
+            for (ws) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
+
+            var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1809_0013 });
+            defer case.deinit();
+            const op_wp = try case.input("w_packed", .uint8, &.{ @intCast(N), @intCast(K / 2) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u8 = wp },
+            });
+            const op_ms = try case.input("mscales", .uint32, &.{ @intCast(N), @intCast(NB) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u32 = ms },
+            });
+            const op_ws = try case.input("w_s", .float32, &.{ @intCast(NB), @intCast(N) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_f32 = ws },
+            });
+            const op_y = try case.output("y_out", .bfloat16, &.{@intCast(N)}, .{ .layout = .packed_no_contract });
 
             const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
                 .fn_name_z = fusion_gen.nax_int8_gemv_hint4m_g32_m1_bf16_metal_fn,
@@ -2236,17 +2478,17 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso);
-            try enc.setBufferHeld(bx.raw, bx.ownerHold().?, 0, fusionBufSlot(r, "x_rot"));
-            try enc.setBufferHeld(bw_p.raw, bw_p.ownerHold().?, 0, fusionBufSlot(r, "w_packed"));
-            try enc.setBufferHeld(bms.raw, bms.ownerHold().?, 0, fusionBufSlot(r, "mscales"));
-            try enc.setBufferHeld(bws.raw, bws.ownerHold().?, 0, fusionBufSlot(r, "w_s"));
-            try enc.setBufferHeld(by.raw, by.ownerHold().?, 0, fusionBufSlot(r, "y_out"));
+            try enc.setTensorReadOnly(op_x.tensor, fusionBufSlot(r, "x_rot"));
+            try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(r, "w_packed"));
+            try enc.setTensorReadOnly(op_ms.tensor, fusionBufSlot(r, "mscales"));
+            try enc.setTensorReadOnly(op_ws.tensor, fusionBufSlot(r, "w_s"));
+            try enc.setTensor(op_y.tensor, fusionBufSlot(r, "y_out"));
             try enc.setValue(g.NaxInt8GemvParams, &p, fusionParamsSlot(r));
             try enc.dispatchThreadgroups(.{ tn, 1, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
 
-            const got = by.sliceAs(u16, N).?;
+            const got = try op_y.logical(u16);
             for (0..N) |n| {
                 var acc_f64: f64 = 0.0;
                 for (0..NB) |blk| {
@@ -2263,7 +2505,10 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
                 }
                 try std.testing.expect(bf16UlpDiff(got[n], qs.f32ToBf16(@floatCast(acc_f64))) <= 1);
             }
+            try markChecked(op_y);
+            try case.finish();
         }
+        try x_case.finish();
     }
 
     // ── 7: FG=32 MXFP4->INT8 Wave-31B GEMV M=1 (BN=64, unaligned N=71/130, odd NB=5, e8m0=0,1 FTZ) ──
@@ -2282,48 +2527,54 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
             .{ .n = 33, .k = 64, .ftz_test = true }, // e8m0=0,1 FTZ check
         };
 
-        for (cases) |cs| {
+        for (cases, 0..) |cs, ci| {
             const N = cs.n;
             const K = cs.k;
             const NB = K / 32;
             const packed_bytes = N * NB * 17;
 
-            var bx = try ctx.allocBuffer(K * 2);
-            defer bx.deinit();
-            var bw_p = try ctx.allocBuffer(packed_bytes);
-            defer bw_p.deinit();
-            var by = try ctx.allocBuffer(N * 2);
-            defer by.deinit();
-            var by_det = try ctx.allocBuffer(N * 2);
-            defer by_det.deinit();
-
-            const xh = bx.sliceAs(u16, K).?;
-            const wp = bw_p.sliceAs(u8, packed_bytes).?;
-            for (xh) |*v| v.* = qs.f32ToBf16(if (cs.ftz_test) @as(f32, @floatCast(std.math.ldexp(@as(f64, 1.0), 100))) else randUniform(&st, -2.0, 2.0));
+            const xh = try a.alloc(u16, K);
+            defer a.free(xh);
+            const wp = try a.alloc(u8, packed_bytes);
+            defer a.free(wp);
+            for (xh) |*v| v.* = qs.f32ToBf16(if (cs.ftz_test) @as(f32, @floatCast(std.math.ldexp(@as(f64, 1.0), 100))) else rngUniform(&rng, -2.0, 2.0));
             for (0..N * NB) |bidx| {
                 const off = bidx * 17;
-                for (0..16) |bi| wp[off + bi] = nextRandByte(&st);
-                wp[off + 16] = if (cs.ftz_test) @as(u8, @intCast(bidx & 1)) else @as(u8, 123 + (nextRandByte(&st) % 7));
+                for (0..16) |bi| wp[off + bi] = rngByte(&rng);
+                wp[off + 16] = if (cs.ftz_test) @as(u8, @intCast(bidx & 1)) else @as(u8, 123 + (rngByte(&rng) % 7));
             }
+
+            var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1809_0020 + @as(u64, ci) });
+            defer case.deinit();
+            const op_x = try case.input("x_rot", .bfloat16, &.{@intCast(K)}, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u16 = xh },
+            });
+            const op_wp = try case.input("w_packed", .uint8, &.{@intCast(packed_bytes)}, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u8 = wp },
+            });
+            const op_y = try case.output("y_out", .bfloat16, &.{@intCast(N)}, .{ .layout = .packed_no_contract });
+            const op_det = try case.output("y_det", .bfloat16, &.{@intCast(N)}, .{ .layout = .packed_no_contract });
 
             const p: g.NaxInt8GemvParams = .{ .m_dim = 1, .n_dim = @intCast(N), .k_dim = @intCast(K) };
             const tn: u32 = @intCast((N + 63) / 64);
 
-            for ([_]*qs.Buffer{ &by, &by_det }) |dst| {
+            for ([_]qs.Tensor{ op_y.tensor, op_det.tensor }) |dst| {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
                 enc.setPipeline(pso);
-                try enc.setBufferHeld(bx.raw, bx.ownerHold().?, 0, fusionBufSlot(r, "x_rot"));
-                try enc.setBufferHeld(bw_p.raw, bw_p.ownerHold().?, 0, fusionBufSlot(r, "w_packed"));
-                try enc.setBufferHeld(dst.raw, dst.ownerHold().?, 0, fusionBufSlot(r, "y_out"));
+                try enc.setTensorReadOnly(op_x.tensor, fusionBufSlot(r, "x_rot"));
+                try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(r, "w_packed"));
+                try enc.setTensor(dst, fusionBufSlot(r, "y_out"));
                 try enc.setValue(g.NaxInt8GemvParams, &p, fusionParamsSlot(r));
                 try enc.dispatchThreadgroups(.{ tn, 1, 1 }, .{ 128, 1, 1 });
                 enc.end();
                 _ = try cb.commitAndWait();
             }
 
-            const got = by.sliceAs(u16, N).?;
-            const det = by_det.sliceAs(u16, N).?;
+            const got = try op_y.logical(u16);
+            const det = try op_det.logical(u16);
             var nonzero_ftz: usize = 0;
             for (0..N) |n| {
                 var acc_f64: f64 = 0.0;
@@ -2342,35 +2593,39 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
                 try std.testing.expect(bf16UlpDiff(got[n], qs.f32ToBf16(@floatCast(acc_f64))) <= 1);
             }
             if (cs.ftz_test) try std.testing.expect(nonzero_ftz > N / 2);
+            try markChecked(op_y);
+            try markChecked(op_det);
+            try case.finish();
         }
 
         // Empty-shape safety.
-        var bx = try ctx.allocBuffer(64);
-        defer bx.deinit();
-        var bw_p = try ctx.allocBuffer(17);
-        defer bw_p.deinit();
-        var by = try ctx.allocBuffer(64 * 2);
-        defer by.deinit();
-        const y_h = by.sliceAs(u16, 64).?;
+        var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x1809_00FF });
+        defer case.deinit();
+        const op_x = try case.input("x_rot", .bfloat16, &.{32}, .{ .layout = .packed_no_contract });
+        const op_wp = try case.input("w_packed", .uint8, &.{17}, .{ .layout = .packed_no_contract });
+        const op_y = try case.output("y_out", .bfloat16, &.{64}, .{ .layout = .packed_no_contract });
         const sentinel: u16 = qs.f32ToBf16(-33.0);
         for ([_]g.NaxInt8GemvParams{
             .{ .m_dim = 0, .n_dim = 64, .k_dim = 32 },
             .{ .m_dim = 1, .n_dim = 0, .k_dim = 32 },
             .{ .m_dim = 1, .n_dim = 64, .k_dim = 0 },
         }) |empty_p| {
-            @memset(y_h, sentinel);
+            @memset(liveSlice(op_y, u16), sentinel);
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso);
-            try enc.setBufferHeld(bx.raw, bx.ownerHold().?, 0, fusionBufSlot(r, "x_rot"));
-            try enc.setBufferHeld(bw_p.raw, bw_p.ownerHold().?, 0, fusionBufSlot(r, "w_packed"));
-            try enc.setBufferHeld(by.raw, by.ownerHold().?, 0, fusionBufSlot(r, "y_out"));
+            try enc.setTensorReadOnly(op_x.tensor, fusionBufSlot(r, "x_rot"));
+            try enc.setTensorReadOnly(op_wp.tensor, fusionBufSlot(r, "w_packed"));
+            try enc.setTensor(op_y.tensor, fusionBufSlot(r, "y_out"));
             try enc.setValue(g.NaxInt8GemvParams, &empty_p, fusionParamsSlot(r));
             try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 128, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
-            for (y_h) |v| try std.testing.expectEqual(sentinel, v);
+            const got_y = try op_y.logical(u16);
+            for (got_y) |v| try std.testing.expectEqual(sentinel, v);
         }
+        try markChecked(op_y);
+        try case.finish();
     }
 }
 
@@ -2409,7 +2664,8 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
         }
     }
 
-    var st: u64 = 0xD15A_2525_4E19;
+    const a = std.testing.allocator;
+    var rng = test_operands.Rng.init(0xD15A_2525_4E19);
 
     // 2. Dense NaxMatmulCore typed dispatch (all 10 dense graphs): parity + determinism vs f64 ref.
     {
@@ -2418,63 +2674,50 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
         const N: usize = 71;
         const K: usize = 512;
         const NB: usize = K / 256;
-
-        var bx_q = try ctx.allocBuffer(M * K);
-        defer bx_q.deinit();
-        var bx_s = try ctx.allocBuffer(NB * M * 4);
-        defer bx_s.deinit();
-        var bx_bf16 = try ctx.allocBuffer(M * K * 2);
-        defer bx_bf16.deinit();
-        var bw_q = try ctx.allocBuffer(N * K);
-        defer bw_q.deinit();
-        var bw_s = try ctx.allocBuffer(NB * N * 4);
-        defer bw_s.deinit();
-        var bw_rs = try ctx.allocBuffer(N * 4);
-        defer bw_rs.deinit();
-        var bbias = try ctx.allocBuffer(N * 2);
-        defer bbias.deinit();
-        var bres = try ctx.allocBuffer(M * N * 2);
-        defer bres.deinit();
-        var bw_h4p = try ctx.allocBuffer(N * (K / 2));
-        defer bw_h4p.deinit();
-        var bms64 = try ctx.allocBuffer(N * NB * 8);
-        defer bms64.deinit();
-        var bms32 = try ctx.allocBuffer(N * NB * 4);
-        defer bms32.deinit();
         const h8_bytes = N * NB * 260;
-        var bw_h8 = try ctx.allocBuffer(h8_bytes);
-        defer bw_h8.deinit();
 
-        const xq = bx_q.sliceAs(i8, M * K).?;
-        const xs = bx_s.sliceAs(f32, NB * M).?;
-        const xbf = bx_bf16.sliceAs(u16, M * K).?;
-        const wq = bw_q.sliceAs(i8, N * K).?;
-        const ws = bw_s.sliceAs(f32, NB * N).?;
-        const wrs = bw_rs.sliceAs(f32, N).?;
-        const bias_h = bbias.sliceAs(u16, N).?;
-        const res_h = bres.sliceAs(u16, M * N).?;
-        const h4p = bw_h4p.sliceAs(u8, N * (K / 2)).?;
-        const ms64 = bms64.sliceAs(u64, N * NB).?;
-        const ms32 = bms32.sliceAs(u32, N * NB).?;
-        const h8p = bw_h8.sliceAs(u8, h8_bytes).?;
+        const xq = try a.alloc(i8, M * K);
+        defer a.free(xq);
+        const xs = try a.alloc(f32, NB * M);
+        defer a.free(xs);
+        const xbf = try a.alloc(u16, M * K);
+        defer a.free(xbf);
+        const wq = try a.alloc(i8, N * K);
+        defer a.free(wq);
+        const ws = try a.alloc(f32, NB * N);
+        defer a.free(ws);
+        const wrs = try a.alloc(f32, N);
+        defer a.free(wrs);
+        const bias_h = try a.alloc(u16, N);
+        defer a.free(bias_h);
+        const res_h = try a.alloc(u16, M * N);
+        defer a.free(res_h);
+        const h4p = try a.alloc(u8, N * (K / 2));
+        defer a.free(h4p);
+        const ms64 = try a.alloc(u64, N * NB);
+        defer a.free(ms64);
+        const ms32 = try a.alloc(u32, N * NB);
+        defer a.free(ms32);
+        const h8p = try a.alloc(u8, h8_bytes);
+        defer a.free(h8p);
 
-        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (xs) |*v| v.* = randUniform(&st, 0.002, 0.04);
-        for (xbf) |*v| v.* = qs.f32ToBf16(randUniform(&st, -2.0, 2.0));
-        for (wq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (ws) |*v| v.* = randUniform(&st, 0.002, 0.04);
-        for (wrs) |*v| v.* = randUniform(&st, 0.002, 0.04);
-        for (bias_h) |*v| v.* = qs.f32ToBf16(randUniform(&st, -3.0, 3.0));
-        for (res_h) |*v| v.* = qs.f32ToBf16(randUniform(&st, -3.0, 3.0));
-        for (h4p) |*v| v.* = nextRandByte(&st);
+        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(rngUniform(&rng, -127.0, 127.0))));
+        for (xs) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
+        for (xbf) |*v| v.* = qs.f32ToBf16(rngUniform(&rng, -2.0, 2.0));
+        for (wq) |*v| v.* = @intCast(@as(i32, @intFromFloat(rngUniform(&rng, -127.0, 127.0))));
+        for (ws) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
+        for (wrs) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
+        for (bias_h) |*v| v.* = qs.f32ToBf16(rngUniform(&rng, -3.0, 3.0));
+        for (res_h) |*v| v.* = qs.f32ToBf16(rngUniform(&rng, -3.0, 3.0));
+        for (h4p) |*v| v.* = rngByte(&rng);
         for (ms64) |*v| {
             var m64: u64 = 0;
-            for (0..16) |g16| m64 |= (@as(u64, nextRandByte(&st) & 0xF)) << @intCast(g16 * 4);
+            for (0..16) |g16| m64 |= (@as(u64, rngByte(&rng) & 0xF)) << @intCast(g16 * 4);
             v.* = m64;
         }
         for (ms32) |*v| {
             var m32: u32 = 0;
-            for (0..8) |g32| m32 |= (@as(u32, nextRandByte(&st) & 0xF)) << @intCast(g32 * 4);
+            for (0..8) |g32| m32 |= (@as(u32, rngByte(&rng) & 0xF)) << @intCast(g32 * 4);
             v.* = m32;
         }
         for (0..N) |n| {
@@ -2485,70 +2728,99 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
             }
         }
 
-        var by_b256 = try ctx.allocBuffer(M * N * 2);
-        defer by_b256.deinit();
-        var by_bias = try ctx.allocBuffer(M * N * 2);
-        defer by_bias.deinit();
-        var by_row = try ctx.allocBuffer(M * N * 2);
-        defer by_row.deinit();
-        var by_w8a16 = try ctx.allocBuffer(M * N * 2);
-        defer by_w8a16.deinit();
-        var by_h4l = try ctx.allocBuffer(M * N * 2);
-        defer by_h4l.deinit();
-        var by_h4l_res = try ctx.allocBuffer(M * N * 2);
-        defer by_h4l_res.deinit();
-        var by_h4m = try ctx.allocBuffer(M * N * 2);
-        defer by_h4m.deinit();
-        var by_h8 = try ctx.allocBuffer(M * N * 2);
-        defer by_h8.deinit();
-        var by_h8_det = try ctx.allocBuffer(M * N * 2);
-        defer by_h8_det.deinit();
+        var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x180A_0010 });
+        defer case.deinit();
+        try allowUnitDims(&case, @as(usize, @intFromBool(M == 1)) + @as(usize, @intFromBool(NB == 1)));
+        const op_xq = try case.input("x_q", .int8, &.{ @intCast(M), @intCast(K) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i8 = xq },
+        });
+        const op_xs = try case.input("x_s", .float32, &.{ @intCast(NB), @intCast(M) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = xs },
+        });
+        const op_xbf = try case.input("x_bf16", .bfloat16, &.{ @intCast(M), @intCast(K) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = xbf },
+        });
+        const op_wq = try case.input("w_q", .int8, &.{ @intCast(N), @intCast(K) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i8 = wq },
+        });
+        const op_ws = try case.input("w_s", .float32, &.{ @intCast(NB), @intCast(N) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = ws },
+        });
+        const op_wrs = try case.input("w_rs", .float32, &.{@intCast(N)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = wrs },
+        });
+        const op_bias = try case.input("bias", .bfloat16, &.{@intCast(N)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = bias_h },
+        });
+        const op_res = try case.input("res", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = res_h },
+        });
+        const op_h4p = try case.input("w_h4p", .uint8, &.{ @intCast(N), @intCast(K / 2) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = h4p },
+        });
+        const op_ms64 = try case.input("ms64", .uint64, &.{ @intCast(N), @intCast(NB) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u64 = ms64 },
+        });
+        const op_ms32 = try case.input("ms32", .uint32, &.{ @intCast(N), @intCast(NB) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = ms32 },
+        });
+        const op_h8 = try case.input("w_h8", .uint8, &.{@intCast(h8_bytes)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = h8p },
+        });
+        const op_y_b256 = try case.output("y_b256", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const op_y_bias = try case.output("y_bias", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const op_y_row = try case.output("y_row", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const op_y_w8a16 = try case.output("y_w8a16", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const op_y_h4l = try case.output("y_h4l", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const op_y_h4l_res = try case.output("y_h4l_res", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const op_y_h4m = try case.output("y_h4m", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const op_y_h8 = try case.output("y_h8", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const op_y_h8_det = try case.output("y_h8_det", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
 
-        const tx_q = try bx_q.asTensor(&.{ @intCast(M), @intCast(K) }, .int8);
-        const tx_s = try bx_s.asTensor(&.{ @intCast(NB), @intCast(M) }, .float32);
-        const tx_bf = try bx_bf16.asTensor(&.{ @intCast(M), @intCast(K) }, .bfloat16);
-        const tw_q = try bw_q.asTensor(&.{ @intCast(N), @intCast(K) }, .int8);
-        const tw_s = try bw_s.asTensor(&.{ @intCast(NB), @intCast(N) }, .float32);
-        const tw_rs = try bw_rs.asTensor(&.{@intCast(N)}, .float32);
-        const tbias = try bbias.asTensor(&.{@intCast(N)}, .bfloat16);
-        const tres = try bres.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
-        const tw_h4p = try bw_h4p.asTensor(&.{ @intCast(N), @intCast(K / 2) }, .uint8);
-        const tms64 = try bms64.asTensor(&.{ @intCast(N), @intCast(NB) }, .uint64);
-        const tms32 = try bms32.asTensor(&.{ @intCast(N), @intCast(NB) }, .uint32);
-        const tw_h8 = try bw_h8.asTensor(&.{@intCast(h8_bytes)}, .uint8);
-
-        const act_i8: disp.ActivationSpec = .{ .int8_b256f = .{ .q = tx_q, .scales = tx_s } };
-        const act_bf: disp.ActivationSpec = .{ .bf16 = .{ .data = tx_bf } };
-        const w_b256: disp.WeightSpec = .{ .b256f = .{ .qweight = tw_q, .scales = tw_s } };
-        const w_row: disp.WeightSpec = .{ .b256f_row = .{ .qweight = tw_q, .row_scales = tw_rs } };
-        const w_w8a16: disp.WeightSpec = .{ .w8a16_b256f = .{ .qweight = tw_q, .scales = tw_s } };
-        const w_h4l: disp.WeightSpec = .{ .hint4l_g16_h256 = .{ .packed_nibbles = tw_h4p, .mscales = tms64, .scales = tw_s } };
-        const w_h4m: disp.WeightSpec = .{ .hint4m_g32_h256 = .{ .packed_nibbles = tw_h4p, .mscales = tms32, .scales = tw_s } };
-        const w_h8: disp.WeightSpec = .{ .hint8_h256 = .{ .blocks = tw_h8 } };
+        const act_i8: disp.ActivationSpec = .{ .int8_b256f = .{ .q = op_xq.tensor, .scales = op_xs.tensor } };
+        const act_bf: disp.ActivationSpec = .{ .bf16 = .{ .data = op_xbf.tensor } };
+        const w_b256: disp.WeightSpec = .{ .b256f = .{ .qweight = op_wq.tensor, .scales = op_ws.tensor } };
+        const w_row: disp.WeightSpec = .{ .b256f_row = .{ .qweight = op_wq.tensor, .row_scales = op_wrs.tensor } };
+        const w_w8a16: disp.WeightSpec = .{ .w8a16_b256f = .{ .qweight = op_wq.tensor, .scales = op_ws.tensor } };
+        const w_h4l: disp.WeightSpec = .{ .hint4l_g16_h256 = .{ .packed_nibbles = op_h4p.tensor, .mscales = op_ms64.tensor, .scales = op_ws.tensor } };
+        const w_h4m: disp.WeightSpec = .{ .hint4m_g32_h256 = .{ .packed_nibbles = op_h4p.tensor, .mscales = op_ms32.tensor, .scales = op_ws.tensor } };
+        const w_h8: disp.WeightSpec = .{ .hint8_h256 = .{ .blocks = op_h8.tensor } };
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act_i8, w_b256, .none, try by_b256.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16));
-        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act_i8, w_b256, .{ .bias_add = .{ .bias = tbias } }, try by_bias.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16));
-        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act_i8, w_row, .none, try by_row.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16));
-        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act_bf, w_w8a16, .none, try by_w8a16.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16));
-        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act_i8, w_h4l, .none, try by_h4l.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16));
-        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act_i8, w_h4l, .{ .residual_add = .{ .residual = tres } }, try by_h4l_res.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16));
-        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act_i8, w_h4m, .none, try by_h4m.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16));
-        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act_i8, w_h8, .none, try by_h8.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16));
-        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act_i8, w_h8, .none, try by_h8_det.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16));
+        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act_i8, w_b256, .none, op_y_b256.tensor);
+        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act_i8, w_b256, .{ .bias_add = .{ .bias = op_bias.tensor } }, op_y_bias.tensor);
+        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act_i8, w_row, .none, op_y_row.tensor);
+        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act_bf, w_w8a16, .none, op_y_w8a16.tensor);
+        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act_i8, w_h4l, .none, op_y_h4l.tensor);
+        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act_i8, w_h4l, .{ .residual_add = .{ .residual = op_res.tensor } }, op_y_h4l_res.tensor);
+        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act_i8, w_h4m, .none, op_y_h4m.tensor);
+        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act_i8, w_h8, .none, op_y_h8.tensor);
+        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act_i8, w_h8, .none, op_y_h8_det.tensor);
         enc.end();
         _ = try cb.commitAndWait();
 
-        const g_b256 = by_b256.sliceAs(u16, M * N).?;
-        const g_bias = by_bias.sliceAs(u16, M * N).?;
-        const g_row = by_row.sliceAs(u16, M * N).?;
-        const g_w8a16 = by_w8a16.sliceAs(u16, M * N).?;
-        const g_h4l = by_h4l.sliceAs(u16, M * N).?;
-        const g_h4l_res = by_h4l_res.sliceAs(u16, M * N).?;
-        const g_h4m = by_h4m.sliceAs(u16, M * N).?;
-        const g_h8 = by_h8.sliceAs(u16, M * N).?;
-        const g_h8_det = by_h8_det.sliceAs(u16, M * N).?;
+        const g_b256 = try op_y_b256.logical(u16);
+        const g_bias = try op_y_bias.logical(u16);
+        const g_row = try op_y_row.logical(u16);
+        const g_w8a16 = try op_y_w8a16.logical(u16);
+        const g_h4l = try op_y_h4l.logical(u16);
+        const g_h4l_res = try op_y_h4l_res.logical(u16);
+        const g_h4m = try op_y_h4m.logical(u16);
+        const g_h8 = try op_y_h8.logical(u16);
+        const g_h8_det = try op_y_h8_det.logical(u16);
 
         for (0..M) |m| {
             for (0..N) |n| {
@@ -2599,6 +2871,16 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
                 try std.testing.expect(bf16UlpDiff(g_h4m[idx], qs.f32ToBf16(@floatCast(acc_h4m))) <= 1);
             }
         }
+        try markChecked(op_y_b256);
+        try markChecked(op_y_bias);
+        try markChecked(op_y_row);
+        try markChecked(op_y_w8a16);
+        try markChecked(op_y_h4l);
+        try markChecked(op_y_h4l_res);
+        try markChecked(op_y_h4m);
+        try markChecked(op_y_h8);
+        try markChecked(op_y_h8_det);
+        try case.finish();
 
         // 2b. FG=32 dense formats: GGUF Q8_0 and vectorized 17B MXFP4 -> INT8 (odd NB=5)
         const M32: usize = 19;
@@ -2608,63 +2890,75 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
         const q80_bytes = N32 * NB32 * 34;
         const mx_bytes = N32 * NB32 * 17;
 
-        var bx_q32 = try ctx.allocBuffer(M32 * K32);
-        defer bx_q32.deinit();
-        var bx_s32 = try ctx.allocBuffer(M32 * NB32 * 4);
-        defer bx_s32.deinit();
-        var bw_q80 = try ctx.allocBuffer(q80_bytes);
-        defer bw_q80.deinit();
-        var bw_mx = try ctx.allocBuffer(mx_bytes);
-        defer bw_mx.deinit();
-        var by_q80 = try ctx.allocBuffer(M32 * N32 * 2);
-        defer by_q80.deinit();
-        var by_mx = try ctx.allocBuffer(M32 * N32 * 2);
-        defer by_mx.deinit();
+        const xq32 = try a.alloc(i8, M32 * K32);
+        defer a.free(xq32);
+        const xs32 = try a.alloc(f32, M32 * NB32);
+        defer a.free(xs32);
+        const wp_q80 = try a.alloc(u8, q80_bytes);
+        defer a.free(wp_q80);
+        const wp_mx = try a.alloc(u8, mx_bytes);
+        defer a.free(wp_mx);
+        for (xq32) |*v| v.* = @intCast(@as(i32, @intFromFloat(rngUniform(&rng, -127.0, 127.0))));
+        for (xs32) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
 
-        const xq32 = bx_q32.sliceAs(i8, M32 * K32).?;
-        const xs32 = bx_s32.sliceAs(f32, M32 * NB32).?;
-        const wp_q80 = bw_q80.sliceAs(u8, q80_bytes).?;
-        const wp_mx = bw_mx.sliceAs(u8, mx_bytes).?;
-        for (xq32) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (xs32) |*v| v.* = randUniform(&st, 0.002, 0.04);
-
-        const dw_q80 = try std.testing.allocator.alloc(f16, N32 * NB32);
-        defer std.testing.allocator.free(dw_q80);
-        const wq_q80 = try std.testing.allocator.alloc(i8, N32 * K32);
-        defer std.testing.allocator.free(wq_q80);
+        const dw_q80 = try a.alloc(f16, N32 * NB32);
+        defer a.free(dw_q80);
+        const wq_q80 = try a.alloc(i8, N32 * K32);
+        defer a.free(wq_q80);
         for (0..N32) |n| {
             for (0..NB32) |grp| {
-                const d_f16: f16 = @floatCast(randUniform(&st, 0.002, 0.04));
+                const d_f16: f16 = @floatCast(rngUniform(&rng, 0.002, 0.04));
                 dw_q80[n * NB32 + grp] = d_f16;
                 const qoff = (n * NB32 + grp) * 34;
                 std.mem.writeInt(u16, wp_q80[qoff..][0..2], @bitCast(d_f16), .little);
                 for (0..32) |j| {
-                    const qv: i8 = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
+                    const qv: i8 = @intCast(@as(i32, @intFromFloat(rngUniform(&rng, -127.0, 127.0))));
                     wq_q80[n * K32 + grp * 32 + j] = qv;
                     wp_q80[qoff + 2 + j] = @bitCast(qv);
                 }
                 const moff = (n * NB32 + grp) * 17;
-                for (0..16) |bi| wp_mx[moff + bi] = nextRandByte(&st);
-                wp_mx[moff + 16] = @as(u8, 123 + (nextRandByte(&st) % 7));
+                for (0..16) |bi| wp_mx[moff + bi] = rngByte(&rng);
+                wp_mx[moff + 16] = @as(u8, 123 + (rngByte(&rng) % 7));
             }
         }
 
+        var case32 = try test_operands.Case.init(&ctx, a, .{ .seed = 0x180A_0011 });
+        defer case32.deinit();
+        const op_xq32 = try case32.input("x_q32", .int8, &.{ @intCast(M32), @intCast(K32) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i8 = xq32 },
+        });
+        const op_xs32 = try case32.input("x_s32", .float32, &.{ @intCast(M32), @intCast(NB32) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = xs32 },
+        });
+        const op_w_q80 = try case32.input("w_q80", .uint8, &.{@intCast(q80_bytes)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = wp_q80 },
+        });
+        const op_w_mx = try case32.input("w_mx", .uint8, &.{@intCast(mx_bytes)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = wp_mx },
+        });
+        const op_y_q80 = try case32.output("y_q80", .bfloat16, &.{ @intCast(M32), @intCast(N32) }, .{ .layout = .packed_no_contract });
+        const op_y_mx = try case32.output("y_mx", .bfloat16, &.{ @intCast(M32), @intCast(N32) }, .{ .layout = .packed_no_contract });
+
         const act_g32: disp.ActivationSpec = .{ .int8_g32 = .{
-            .q = try bx_q32.asTensor(&.{ @intCast(M32), @intCast(K32) }, .int8),
-            .scales = try bx_s32.asTensor(&.{ @intCast(M32), @intCast(NB32) }, .float32),
+            .q = op_xq32.tensor,
+            .scales = op_xs32.tensor,
         } };
         var cb32 = try ctx.beginCommandBuffer(true);
         var enc32 = try cb32.beginCompute();
-        const r_q80 = try disp.encode(ctx.dev, &ctx.pipelines, &enc32, act_g32, .{ .gguf_q8_0 = .{ .blocks = try bw_q80.asTensor(&.{@intCast(q80_bytes)}, .uint8) } }, .none, try by_q80.asTensor(&.{ @intCast(M32), @intCast(N32) }, .bfloat16));
-        const r_mx = try disp.encode(ctx.dev, &ctx.pipelines, &enc32, act_g32, .{ .mxfp4_g32 = .{ .blocks = try bw_mx.asTensor(&.{@intCast(mx_bytes)}, .uint8) } }, .none, try by_mx.asTensor(&.{ @intCast(M32), @intCast(N32) }, .bfloat16));
+        const r_q80 = try disp.encode(ctx.dev, &ctx.pipelines, &enc32, act_g32, .{ .gguf_q8_0 = .{ .blocks = op_w_q80.tensor } }, .none, op_y_q80.tensor);
+        const r_mx = try disp.encode(ctx.dev, &ctx.pipelines, &enc32, act_g32, .{ .mxfp4_g32 = .{ .blocks = op_w_mx.tensor } }, .none, op_y_mx.tensor);
         enc32.end();
         _ = try cb32.commitAndWait();
 
         try std.testing.expectEqual(@as(?u32, 14336), r_q80.metrics.static_tg_memory_bytes);
         try std.testing.expectEqual(@as(?u32, 14336), r_mx.metrics.static_tg_memory_bytes);
 
-        const g_q80 = by_q80.sliceAs(u16, M32 * N32).?;
-        const g_mx = by_mx.sliceAs(u16, M32 * N32).?;
+        const g_q80 = try op_y_q80.logical(u16);
+        const g_mx = try op_y_mx.logical(u16);
         for (0..M32) |m| {
             for (0..N32) |n| {
                 var acc_q80: f64 = 0.0;
@@ -2688,6 +2982,9 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
                 try std.testing.expect(bf16UlpDiff(g_mx[m * N32 + n], qs.f32ToBf16(@floatCast(acc_mx))) <= 1);
             }
         }
+        try markChecked(op_y_q80);
+        try markChecked(op_y_mx);
+        try case32.finish();
     }
 
     // 3. MoE NaxInt8MoeCore typed dispatch (all 8 MoE graphs): grouped BF16 + weighted scatter F32.
@@ -2698,291 +2995,347 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
         const A: usize = 74;
         const N: usize = 71;
 
-        var beo = try ctx.allocBuffer((E + 1) * 4);
-        defer beo.deinit();
-        @memcpy(beo.sliceAs(u32, E + 1).?, &exp_offsets_vals);
-        var bti = try ctx.allocBuffer(A * 4);
-        defer bti.deinit();
-        var bsi = try ctx.allocBuffer(A * 4);
-        defer bsi.deinit();
-        var brw = try ctx.allocBuffer(A * 4);
-        defer brw.deinit();
-        const ti = bti.sliceAs(u32, A).?;
-        const si = bsi.sliceAs(u32, A).?;
-        const rw = brw.sliceAs(f32, A).?;
+        const ti = try a.alloc(u32, A);
+        defer a.free(ti);
+        const si = try a.alloc(u32, A);
+        defer a.free(si);
+        const rw = try a.alloc(f32, A);
+        defer a.free(rw);
+        const sc_zeros = try a.alloc(f32, T * N);
+        defer a.free(sc_zeros);
+        @memset(sc_zeros, 0.0);
         for (0..A) |row| {
             ti[row] = @intCast((row * 7 + 1) % T);
             si[row] = @intCast((row * 5 + 3) % T);
-            rw[row] = randUniform(&st, 0.1, 0.9);
+            rw[row] = rngUniform(&rng, 0.1, 0.9);
         }
+
+        var r_case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x180A_0020 });
+        defer r_case.deinit();
+        const op_eo = try r_case.input("expert_offsets", .uint32, &.{@intCast(E + 1)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = &exp_offsets_vals },
+        });
+        const op_ti = try r_case.input("token_indices", .uint32, &.{@intCast(A)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = ti },
+        });
+        const op_si = try r_case.input("scatter_indices", .uint32, &.{@intCast(A)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = si },
+        });
+        const op_rw = try r_case.input("route_weights", .float32, &.{@intCast(A)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = rw },
+        });
         const routing: disp.MoeRoutingSpec = .{
-            .expert_offsets = try beo.asTensor(&.{@intCast(E + 1)}, .uint32),
-            .token_indices = try bti.asTensor(&.{@intCast(A)}, .uint32),
+            .expert_offsets = op_eo.tensor,
+            .token_indices = op_ti.tensor,
         };
-        const tsi = try bsi.asTensor(&.{@intCast(A)}, .uint32);
-        const trw = try brw.asTensor(&.{@intCast(A)}, .float32);
 
         // 3a. FG=256 MoE (6 graphs)
-        const K: usize = 256;
-        const NB: usize = 1;
-        var bx_q = try ctx.allocBuffer(T * K);
-        defer bx_q.deinit();
-        var bx_s = try ctx.allocBuffer(NB * T * 4);
-        defer bx_s.deinit();
-        const xq = bx_q.sliceAs(i8, T * K).?;
-        const xs = bx_s.sliceAs(f32, NB * T).?;
-        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (xs) |*v| v.* = randUniform(&st, 0.002, 0.04);
-        const act_moe256: disp.ActivationSpec = .{ .int8_b256f = .{
-            .q = try bx_q.asTensor(&.{ @intCast(T), @intCast(K) }, .int8),
-            .scales = try bx_s.asTensor(&.{ @intCast(NB), @intCast(T) }, .float32),
-        } };
-
-        var bw_q = try ctx.allocBuffer(E * N * K);
-        defer bw_q.deinit();
-        var bw_s = try ctx.allocBuffer(E * NB * N * 4);
-        defer bw_s.deinit();
-        var bw_h4p = try ctx.allocBuffer(E * N * (K / 2));
-        defer bw_h4p.deinit();
-        var bms64 = try ctx.allocBuffer(E * N * NB * 8);
-        defer bms64.deinit();
-        var bms32 = try ctx.allocBuffer(E * N * NB * 4);
-        defer bms32.deinit();
-        const h8_bytes = E * N * NB * 260;
-        var bw_h8 = try ctx.allocBuffer(h8_bytes);
-        defer bw_h8.deinit();
-
-        const wq = bw_q.sliceAs(i8, E * N * K).?;
-        const ws = bw_s.sliceAs(f32, E * NB * N).?;
-        const h4p = bw_h4p.sliceAs(u8, E * N * (K / 2)).?;
-        const ms64 = bms64.sliceAs(u64, E * N * NB).?;
-        const ms32 = bms32.sliceAs(u32, E * N * NB).?;
-        const h8p = bw_h8.sliceAs(u8, h8_bytes).?;
-        for (wq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (ws) |*v| v.* = randUniform(&st, 0.002, 0.04);
-        for (h4p) |*v| v.* = nextRandByte(&st);
-        for (ms64) |*v| {
-            var m64: u64 = 0;
-            for (0..16) |g16| m64 |= (@as(u64, nextRandByte(&st) & 0xF)) << @intCast(g16 * 4);
-            v.* = m64;
-        }
-        for (ms32) |*v| {
-            var m32: u32 = 0;
-            for (0..8) |g32| m32 |= (@as(u32, nextRandByte(&st) & 0xF)) << @intCast(g32 * 4);
-            v.* = m32;
-        }
-        for (0..E * N) |gn| {
-            const off = gn * 260;
-            for (0..256) |j| h8p[off + j] = @bitCast(wq[gn * K + j]);
-            std.mem.writeInt(u32, h8p[off + 256 ..][0..4], @bitCast(ws[gn]), .little);
-        }
-
-        var by_b256 = try ctx.allocBuffer(A * N * 2);
-        defer by_b256.deinit();
-        var by_b256_sc = try ctx.allocBuffer(T * N * 4);
-        defer by_b256_sc.deinit();
-        @memset(by_b256_sc.sliceAs(f32, T * N).?, 0.0);
-        var by_h4l = try ctx.allocBuffer(A * N * 2);
-        defer by_h4l.deinit();
-        var by_h4l_sc = try ctx.allocBuffer(T * N * 4);
-        defer by_h4l_sc.deinit();
-        @memset(by_h4l_sc.sliceAs(f32, T * N).?, 0.0);
-        var by_h4m = try ctx.allocBuffer(A * N * 2);
-        defer by_h4m.deinit();
-        var by_h8 = try ctx.allocBuffer(A * N * 2);
-        defer by_h8.deinit();
-
-        const mw_b256: disp.WeightSpec = .{ .b256f = .{
-            .qweight = try bw_q.asTensor(&.{ @intCast(E), @intCast(N), @intCast(K) }, .int8),
-            .scales = try bw_s.asTensor(&.{ @intCast(E), @intCast(NB), @intCast(N) }, .float32),
-        } };
-        const mw_h4l: disp.WeightSpec = .{ .hint4l_g16_h256 = .{
-            .packed_nibbles = try bw_h4p.asTensor(&.{ @intCast(E), @intCast(N), @intCast(K / 2) }, .uint8),
-            .mscales = try bms64.asTensor(&.{ @intCast(E), @intCast(N), @intCast(NB) }, .uint64),
-            .scales = try bw_s.asTensor(&.{ @intCast(E), @intCast(NB), @intCast(N) }, .float32),
-        } };
-        const mw_h4m: disp.WeightSpec = .{ .hint4m_g32_h256 = .{
-            .packed_nibbles = try bw_h4p.asTensor(&.{ @intCast(E), @intCast(N), @intCast(K / 2) }, .uint8),
-            .mscales = try bms32.asTensor(&.{ @intCast(E), @intCast(N), @intCast(NB) }, .uint32),
-            .scales = try bw_s.asTensor(&.{ @intCast(E), @intCast(NB), @intCast(N) }, .float32),
-        } };
-        const mw_h8: disp.WeightSpec = .{ .hint8_h256 = .{
-            .blocks = try bw_h8.asTensor(&.{ @intCast(E), @intCast(N), @intCast(NB * 260) }, .uint8),
-        } };
-
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        const r_mb = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act_moe256, mw_b256, .{ .grouped_bf16 = try by_b256.asTensor(&.{ @intCast(A), @intCast(N) }, .bfloat16) });
-        _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act_moe256, mw_b256, .{ .weighted_scatter_f32 = .{ .scatter_indices = tsi, .route_weights = trw, .y_out = try by_b256_sc.asTensor(&.{ @intCast(T), @intCast(N) }, .float32) } });
-        _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act_moe256, mw_h4l, .{ .grouped_bf16 = try by_h4l.asTensor(&.{ @intCast(A), @intCast(N) }, .bfloat16) });
-        _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act_moe256, mw_h4l, .{ .weighted_scatter_f32 = .{ .scatter_indices = tsi, .route_weights = trw, .y_out = try by_h4l_sc.asTensor(&.{ @intCast(T), @intCast(N) }, .float32) } });
-        _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act_moe256, mw_h4m, .{ .grouped_bf16 = try by_h4m.asTensor(&.{ @intCast(A), @intCast(N) }, .bfloat16) });
-        _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act_moe256, mw_h8, .{ .grouped_bf16 = try by_h8.asTensor(&.{ @intCast(A), @intCast(N) }, .bfloat16) });
-        enc.end();
-        _ = try cb.commitAndWait();
-
-        // Grid Y is derived directly as ceil(total_assignments=74 / BM=32) == 3 (zero untrusted hints).
-        try std.testing.expectEqual([3]u32{ 2, 3, 4 }, r_mb.plan.grid);
-
-        // 100%-skewed routing: all A=74 assignments routed to a single expert e2 (3 M-tiles).
         {
-            const skewed_offsets = [_]u32{ 0, 0, 0, 74, 74 };
-            var beo_skew = try ctx.allocBuffer((E + 1) * 4);
-            defer beo_skew.deinit();
-            @memcpy(beo_skew.sliceAs(u32, E + 1).?, &skewed_offsets);
-            var by_skew = try ctx.allocBuffer(A * N * 2);
-            defer by_skew.deinit();
-            @memset(by_skew.sliceAs(u16, A * N).?, qs.f32ToBf16(-88.0));
+            const K: usize = 256;
+            const NB: usize = 1;
+            const h8_bytes = E * N * NB * 260;
 
-            const skew_routing: disp.MoeRoutingSpec = .{
-                .expert_offsets = try beo_skew.asTensor(&.{@intCast(E + 1)}, .uint32),
-                .token_indices = routing.token_indices,
-            };
-            var cb_skew = try ctx.beginCommandBuffer(true);
-            var enc_skew = try cb_skew.beginCompute();
-            const r_skew = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc_skew, skew_routing, act_moe256, mw_b256, .{ .grouped_bf16 = try by_skew.asTensor(&.{ @intCast(A), @intCast(N) }, .bfloat16) });
-            enc_skew.end();
-            _ = try cb_skew.commitAndWait();
-            try std.testing.expectEqual([3]u32{ 2, 3, 4 }, r_skew.plan.grid);
+            const xq = try a.alloc(i8, T * K);
+            defer a.free(xq);
+            const xs = try a.alloc(f32, NB * T);
+            defer a.free(xs);
+            const wq = try a.alloc(i8, E * N * K);
+            defer a.free(wq);
+            const ws = try a.alloc(f32, E * NB * N);
+            defer a.free(ws);
+            const h4p = try a.alloc(u8, E * N * (K / 2));
+            defer a.free(h4p);
+            const ms64 = try a.alloc(u64, E * N * NB);
+            defer a.free(ms64);
+            const ms32 = try a.alloc(u32, E * N * NB);
+            defer a.free(ms32);
+            const h8p = try a.alloc(u8, h8_bytes);
+            defer a.free(h8p);
 
-            const g_skew = by_skew.sliceAs(u16, A * N).?;
-            for (0..A) |row| {
-                const tok = ti[row];
-                for (0..N) |n| {
-                    const gn = 2 * N + n;
-                    var db: i32 = 0;
-                    for (0..256) |j| db += @as(i32, xq[tok * K + j]) * @as(i32, wq[gn * K + j]);
-                    const v = @as(f64, xs[tok]) * @as(f64, ws[gn]) * @as(f64, @floatFromInt(db));
-                    try std.testing.expect(bf16UlpDiff(g_skew[row * N + n], qs.f32ToBf16(@floatCast(v))) <= 1);
-                }
+            for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(rngUniform(&rng, -127.0, 127.0))));
+            for (xs) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
+            for (wq) |*v| v.* = @intCast(@as(i32, @intFromFloat(rngUniform(&rng, -127.0, 127.0))));
+            for (ws) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
+            for (h4p) |*v| v.* = rngByte(&rng);
+            for (ms64) |*v| {
+                var m64: u64 = 0;
+                for (0..16) |g16| m64 |= (@as(u64, rngByte(&rng) & 0xF)) << @intCast(g16 * 4);
+                v.* = m64;
             }
-        }
-        const ref_b_sc = try std.testing.allocator.alloc(f64, T * N);
-        defer std.testing.allocator.free(ref_b_sc);
-        @memset(ref_b_sc, 0.0);
-        const ref_h_sc = try std.testing.allocator.alloc(f64, T * N);
-        defer std.testing.allocator.free(ref_h_sc);
-        @memset(ref_h_sc, 0.0);
+            for (ms32) |*v| {
+                var m32: u32 = 0;
+                for (0..8) |g32| m32 |= (@as(u32, rngByte(&rng) & 0xF)) << @intCast(g32 * 4);
+                v.* = m32;
+            }
+            for (0..E * N) |gn| {
+                const off = gn * 260;
+                for (0..256) |j| h8p[off + j] = @bitCast(wq[gn * K + j]);
+                std.mem.writeInt(u32, h8p[off + 256 ..][0..4], @bitCast(ws[gn]), .little);
+            }
 
-        const g_mb = by_b256.sliceAs(u16, A * N).?;
-        const g_mh4l = by_h4l.sliceAs(u16, A * N).?;
-        const g_mh4m = by_h4m.sliceAs(u16, A * N).?;
-        const g_mh8 = by_h8.sliceAs(u16, A * N).?;
-        for (0..E) |e| {
-            for (exp_offsets_vals[e]..exp_offsets_vals[e + 1]) |row| {
-                const tok = ti[row];
-                const dst_tok = si[row];
-                const rwv: f64 = rw[row];
-                for (0..N) |n| {
-                    const gn = e * N + n;
-                    var db: i32 = 0;
-                    var dh4l: i32 = 0;
-                    var dh4m: i32 = 0;
-                    const m64 = ms64[gn];
-                    const m32 = ms32[gn];
-                    for (0..256) |j| {
-                        const xv: i32 = xq[tok * K + j];
-                        db += xv * @as(i32, wq[gn * K + j]);
-                        const byte = h4p[gn * (K / 2) + (j >> 1)];
-                        const nib: usize = if ((j & 1) != 0) (byte >> 4) else (byte & 0xF);
-                        const mg16: usize = @intCast((m64 >> @intCast((j >> 4) * 4)) & 0xF);
-                        const mg32: usize = (m32 >> @intCast((j >> 5) * 4)) & 0xF;
-                        dh4l += xv * @as(i32, HINT4_LUT_G16[(mg16 << 4) | nib]);
-                        dh4m += xv * @as(i32, HINT4_LUT_G32[(mg32 << 4) | nib]);
+            var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x180A_0021 });
+            defer case.deinit();
+            try allowUnitDims(&case, @as(usize, @intFromBool(NB == 1)));
+            const op_xq = try case.input("x_q", .int8, &.{ @intCast(T), @intCast(K) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_i8 = xq },
+            });
+            const op_xs = try case.input("x_s", .float32, &.{ @intCast(NB), @intCast(T) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_f32 = xs },
+            });
+            const op_wq = try case.input("w_q", .int8, &.{ @intCast(E), @intCast(N), @intCast(K) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_i8 = wq },
+            });
+            const op_ws = try case.input("w_s", .float32, &.{ @intCast(E), @intCast(NB), @intCast(N) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_f32 = ws },
+            });
+            const op_h4p = try case.input("w_h4p", .uint8, &.{ @intCast(E), @intCast(N), @intCast(K / 2) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u8 = h4p },
+            });
+            const op_ms64 = try case.input("ms64", .uint64, &.{ @intCast(E), @intCast(N), @intCast(NB) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u64 = ms64 },
+            });
+            const op_ms32 = try case.input("ms32", .uint32, &.{ @intCast(E), @intCast(N), @intCast(NB) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u32 = ms32 },
+            });
+            const op_h8 = try case.input("w_h8", .uint8, &.{ @intCast(E), @intCast(N), @intCast(NB * 260) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u8 = h8p },
+            });
+            const op_y_b256 = try case.output("y_b256", .bfloat16, &.{ @intCast(A), @intCast(N) }, .{ .layout = .packed_no_contract });
+            const op_y_b256_sc = try case.inout("y_b256_sc", .float32, &.{ @intCast(T), @intCast(N) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_f32 = sc_zeros },
+            });
+            const op_y_h4l = try case.output("y_h4l", .bfloat16, &.{ @intCast(A), @intCast(N) }, .{ .layout = .packed_no_contract });
+            const op_y_h4l_sc = try case.inout("y_h4l_sc", .float32, &.{ @intCast(T), @intCast(N) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_f32 = sc_zeros },
+            });
+            const op_y_h4m = try case.output("y_h4m", .bfloat16, &.{ @intCast(A), @intCast(N) }, .{ .layout = .packed_no_contract });
+            const op_y_h8 = try case.output("y_h8", .bfloat16, &.{ @intCast(A), @intCast(N) }, .{ .layout = .packed_no_contract });
+
+            const act_moe256: disp.ActivationSpec = .{ .int8_b256f = .{ .q = op_xq.tensor, .scales = op_xs.tensor } };
+            const mw_b256: disp.WeightSpec = .{ .b256f = .{ .qweight = op_wq.tensor, .scales = op_ws.tensor } };
+            const mw_h4l: disp.WeightSpec = .{ .hint4l_g16_h256 = .{ .packed_nibbles = op_h4p.tensor, .mscales = op_ms64.tensor, .scales = op_ws.tensor } };
+            const mw_h4m: disp.WeightSpec = .{ .hint4m_g32_h256 = .{ .packed_nibbles = op_h4p.tensor, .mscales = op_ms32.tensor, .scales = op_ws.tensor } };
+            const mw_h8: disp.WeightSpec = .{ .hint8_h256 = .{ .blocks = op_h8.tensor } };
+
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            const r_mb = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act_moe256, mw_b256, .{ .grouped_bf16 = op_y_b256.tensor });
+            _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act_moe256, mw_b256, .{ .weighted_scatter_f32 = .{ .scatter_indices = op_si.tensor, .route_weights = op_rw.tensor, .y_out = op_y_b256_sc.tensor } });
+            _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act_moe256, mw_h4l, .{ .grouped_bf16 = op_y_h4l.tensor });
+            _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act_moe256, mw_h4l, .{ .weighted_scatter_f32 = .{ .scatter_indices = op_si.tensor, .route_weights = op_rw.tensor, .y_out = op_y_h4l_sc.tensor } });
+            _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act_moe256, mw_h4m, .{ .grouped_bf16 = op_y_h4m.tensor });
+            _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act_moe256, mw_h8, .{ .grouped_bf16 = op_y_h8.tensor });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            // Grid Y is derived directly as ceil(total_assignments=74 / BM=32) == 3 (zero untrusted hints).
+            try std.testing.expectEqual([3]u32{ 2, 3, 4 }, r_mb.plan.grid);
+
+            // 100%-skewed routing: all A=74 assignments routed to a single expert e2 (3 M-tiles).
+            {
+                const skewed_offsets = [_]u32{ 0, 0, 0, 74, 74 };
+                const skew_sentinel = try a.alloc(u16, A * N);
+                defer a.free(skew_sentinel);
+                @memset(skew_sentinel, qs.f32ToBf16(-88.0));
+
+                var skew_case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x180A_0022 });
+                defer skew_case.deinit();
+                const op_eo_skew = try skew_case.input("eo_skew", .uint32, &.{@intCast(E + 1)}, .{
+                    .layout = .packed_no_contract,
+                    .set = .{ .literal_u32 = &skewed_offsets },
+                });
+                const op_y_skew = try skew_case.inout("y_skew", .bfloat16, &.{ @intCast(A), @intCast(N) }, .{
+                    .layout = .packed_no_contract,
+                    .set = .{ .literal_u16 = skew_sentinel },
+                });
+
+                const skew_routing: disp.MoeRoutingSpec = .{
+                    .expert_offsets = op_eo_skew.tensor,
+                    .token_indices = routing.token_indices,
+                };
+                var cb_skew = try ctx.beginCommandBuffer(true);
+                var enc_skew = try cb_skew.beginCompute();
+                const r_skew = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc_skew, skew_routing, act_moe256, mw_b256, .{ .grouped_bf16 = op_y_skew.tensor });
+                enc_skew.end();
+                _ = try cb_skew.commitAndWait();
+                try std.testing.expectEqual([3]u32{ 2, 3, 4 }, r_skew.plan.grid);
+
+                const g_skew = try op_y_skew.logical(u16);
+                for (0..A) |row| {
+                    const tok = ti[row];
+                    for (0..N) |n| {
+                        const gn = 2 * N + n;
+                        var db: i32 = 0;
+                        for (0..256) |j| db += @as(i32, xq[tok * K + j]) * @as(i32, wq[gn * K + j]);
+                        const v = @as(f64, xs[tok]) * @as(f64, ws[gn]) * @as(f64, @floatFromInt(db));
+                        try std.testing.expect(bf16UlpDiff(g_skew[row * N + n], qs.f32ToBf16(@floatCast(v))) <= 1);
                     }
-                    const s = @as(f64, xs[tok]) * @as(f64, ws[gn]);
-                    const vb = s * @as(f64, @floatFromInt(db));
-                    const vh4l = s * @as(f64, @floatFromInt(dh4l));
-                    const vh4m = s * @as(f64, @floatFromInt(dh4m));
-                    const idx = row * N + n;
-                    try std.testing.expect(bf16UlpDiff(g_mb[idx], qs.f32ToBf16(@floatCast(vb))) <= 1);
-                    try std.testing.expectEqual(g_mb[idx], g_mh8[idx]);
-                    try std.testing.expect(bf16UlpDiff(g_mh4l[idx], qs.f32ToBf16(@floatCast(vh4l))) <= 1);
-                    try std.testing.expect(bf16UlpDiff(g_mh4m[idx], qs.f32ToBf16(@floatCast(vh4m))) <= 1);
-                    ref_b_sc[dst_tok * N + n] += vb * rwv;
-                    ref_h_sc[dst_tok * N + n] += vh4l * rwv;
+                }
+                try markChecked(op_y_skew);
+                try skew_case.finish();
+            }
+
+            const ref_b_sc = try a.alloc(f64, T * N);
+            defer a.free(ref_b_sc);
+            @memset(ref_b_sc, 0.0);
+            const ref_h_sc = try a.alloc(f64, T * N);
+            defer a.free(ref_h_sc);
+            @memset(ref_h_sc, 0.0);
+
+            const g_mb = try op_y_b256.logical(u16);
+            const g_mh4l = try op_y_h4l.logical(u16);
+            const g_mh4m = try op_y_h4m.logical(u16);
+            const g_mh8 = try op_y_h8.logical(u16);
+            for (0..E) |e| {
+                for (exp_offsets_vals[e]..exp_offsets_vals[e + 1]) |row| {
+                    const tok = ti[row];
+                    const dst_tok = si[row];
+                    const rwv: f64 = rw[row];
+                    for (0..N) |n| {
+                        const gn = e * N + n;
+                        var db: i32 = 0;
+                        var dh4l: i32 = 0;
+                        var dh4m: i32 = 0;
+                        const m64 = ms64[gn];
+                        const m32 = ms32[gn];
+                        for (0..256) |j| {
+                            const xv: i32 = xq[tok * K + j];
+                            db += xv * @as(i32, wq[gn * K + j]);
+                            const byte = h4p[gn * (K / 2) + (j >> 1)];
+                            const nib: usize = if ((j & 1) != 0) (byte >> 4) else (byte & 0xF);
+                            const mg16: usize = @intCast((m64 >> @intCast((j >> 4) * 4)) & 0xF);
+                            const mg32: usize = (m32 >> @intCast((j >> 5) * 4)) & 0xF;
+                            dh4l += xv * @as(i32, HINT4_LUT_G16[(mg16 << 4) | nib]);
+                            dh4m += xv * @as(i32, HINT4_LUT_G32[(mg32 << 4) | nib]);
+                        }
+                        const s = @as(f64, xs[tok]) * @as(f64, ws[gn]);
+                        const vb = s * @as(f64, @floatFromInt(db));
+                        const vh4l = s * @as(f64, @floatFromInt(dh4l));
+                        const vh4m = s * @as(f64, @floatFromInt(dh4m));
+                        const idx = row * N + n;
+                        try std.testing.expect(bf16UlpDiff(g_mb[idx], qs.f32ToBf16(@floatCast(vb))) <= 1);
+                        try std.testing.expectEqual(g_mb[idx], g_mh8[idx]);
+                        try std.testing.expect(bf16UlpDiff(g_mh4l[idx], qs.f32ToBf16(@floatCast(vh4l))) <= 1);
+                        try std.testing.expect(bf16UlpDiff(g_mh4m[idx], qs.f32ToBf16(@floatCast(vh4m))) <= 1);
+                        ref_b_sc[dst_tok * N + n] += vb * rwv;
+                        ref_h_sc[dst_tok * N + n] += vh4l * rwv;
+                    }
                 }
             }
-        }
-        const g_mb_sc = by_b256_sc.sliceAs(f32, T * N).?;
-        const g_mh_sc = by_h4l_sc.sliceAs(f32, T * N).?;
-        for (0..T * N) |i| {
-            try std.testing.expect(@abs(@as(f64, g_mb_sc[i]) - ref_b_sc[i]) <= @max(@as(f64, 1e-4), @abs(ref_b_sc[i]) * 1e-4));
-            try std.testing.expect(@abs(@as(f64, g_mh_sc[i]) - ref_h_sc[i]) <= @max(@as(f64, 1e-4), @abs(ref_h_sc[i]) * 1e-4));
+            const g_mb_sc = try op_y_b256_sc.logical(f32);
+            const g_mh_sc = try op_y_h4l_sc.logical(f32);
+            for (0..T * N) |i| {
+                try std.testing.expect(@abs(@as(f64, g_mb_sc[i]) - ref_b_sc[i]) <= @max(@as(f64, 1e-4), @abs(ref_b_sc[i]) * 1e-4));
+                try std.testing.expect(@abs(@as(f64, g_mh_sc[i]) - ref_h_sc[i]) <= @max(@as(f64, 1e-4), @abs(ref_h_sc[i]) * 1e-4));
+            }
+            try markChecked(op_y_b256);
+            try markChecked(op_y_b256_sc);
+            try markChecked(op_y_h4l);
+            try markChecked(op_y_h4l_sc);
+            try markChecked(op_y_h4m);
+            try markChecked(op_y_h8);
+            try case.finish();
         }
 
         // 3b. FG=32 MoE MXFP4 (2 graphs: grouped BF16 + weighted scatter F32)
-        const Km: usize = 160;
-        const NBm: usize = Km / 32;
-        const m_bytes = E * N * NBm * 17;
-        var bmx_q = try ctx.allocBuffer(T * Km);
-        defer bmx_q.deinit();
-        var bmx_s = try ctx.allocBuffer(T * NBm * 4);
-        defer bmx_s.deinit();
-        var bmx_w = try ctx.allocBuffer(m_bytes);
-        defer bmx_w.deinit();
-        var by_mx_grp = try ctx.allocBuffer(A * N * 2);
-        defer by_mx_grp.deinit();
-        var by_mx_sc = try ctx.allocBuffer(T * N * 4);
-        defer by_mx_sc.deinit();
-        @memset(by_mx_sc.sliceAs(f32, T * N).?, 0.0);
+        {
+            const Km: usize = 160;
+            const NBm: usize = Km / 32;
+            const m_bytes = E * N * NBm * 17;
 
-        const mx_xq = bmx_q.sliceAs(i8, T * Km).?;
-        const mx_xs = bmx_s.sliceAs(f32, T * NBm).?;
-        const mx_wp = bmx_w.sliceAs(u8, m_bytes).?;
-        for (mx_xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (mx_xs) |*v| v.* = randUniform(&st, 0.002, 0.04);
-        for (0..E * N * NBm) |bidx| {
-            const off = bidx * 17;
-            for (0..16) |bi| mx_wp[off + bi] = nextRandByte(&st);
-            mx_wp[off + 16] = @as(u8, 123 + (nextRandByte(&st) % 7));
-        }
+            const mx_xq = try a.alloc(i8, T * Km);
+            defer a.free(mx_xq);
+            const mx_xs = try a.alloc(f32, T * NBm);
+            defer a.free(mx_xs);
+            const mx_wp = try a.alloc(u8, m_bytes);
+            defer a.free(mx_wp);
+            for (mx_xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(rngUniform(&rng, -127.0, 127.0))));
+            for (mx_xs) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
+            for (0..E * N * NBm) |bidx| {
+                const off = bidx * 17;
+                for (0..16) |bi| mx_wp[off + bi] = rngByte(&rng);
+                mx_wp[off + 16] = @as(u8, 123 + (rngByte(&rng) % 7));
+            }
 
-        const act_moemx: disp.ActivationSpec = .{ .int8_g32 = .{
-            .q = try bmx_q.asTensor(&.{ @intCast(T), @intCast(Km) }, .int8),
-            .scales = try bmx_s.asTensor(&.{ @intCast(T), @intCast(NBm) }, .float32),
-        } };
-        const mw_mx: disp.WeightSpec = .{ .mxfp4_g32 = .{
-            .blocks = try bmx_w.asTensor(&.{ @intCast(E), @intCast(N), @intCast(NBm * 17) }, .uint8),
-        } };
-        var cbm = try ctx.beginCommandBuffer(true);
-        var encm = try cbm.beginCompute();
-        _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &encm, routing, act_moemx, mw_mx, .{ .grouped_bf16 = try by_mx_grp.asTensor(&.{ @intCast(A), @intCast(N) }, .bfloat16) });
-        _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &encm, routing, act_moemx, mw_mx, .{ .weighted_scatter_f32 = .{ .scatter_indices = tsi, .route_weights = trw, .y_out = try by_mx_sc.asTensor(&.{ @intCast(T), @intCast(N) }, .float32) } });
-        encm.end();
-        _ = try cbm.commitAndWait();
+            var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x180A_0023 });
+            defer case.deinit();
+            const op_mx_q = try case.input("mx_q", .int8, &.{ @intCast(T), @intCast(Km) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_i8 = mx_xq },
+            });
+            const op_mx_s = try case.input("mx_s", .float32, &.{ @intCast(T), @intCast(NBm) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_f32 = mx_xs },
+            });
+            const op_mx_w = try case.input("mx_w", .uint8, &.{ @intCast(E), @intCast(N), @intCast(NBm * 17) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u8 = mx_wp },
+            });
+            const op_y_mx_grp = try case.output("y_mx_grp", .bfloat16, &.{ @intCast(A), @intCast(N) }, .{ .layout = .packed_no_contract });
+            const op_y_mx_sc = try case.inout("y_mx_sc", .float32, &.{ @intCast(T), @intCast(N) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_f32 = sc_zeros },
+            });
 
-        const ref_mx_sc = try std.testing.allocator.alloc(f64, T * N);
-        defer std.testing.allocator.free(ref_mx_sc);
-        @memset(ref_mx_sc, 0.0);
-        const g_mmx = by_mx_grp.sliceAs(u16, A * N).?;
-        for (0..E) |e| {
-            for (exp_offsets_vals[e]..exp_offsets_vals[e + 1]) |row| {
-                const tok = ti[row];
-                const dst_tok = si[row];
-                const rwv: f64 = rw[row];
-                for (0..N) |n| {
-                    const gn = e * N + n;
-                    var acc_f64: f64 = 0.0;
-                    for (0..NBm) |grp| {
-                        const off = (gn * NBm + grp) * 17;
-                        var dot_i32: i32 = 0;
-                        for (0..32) |j| {
-                            const byte = mx_wp[off + (j >> 1)];
-                            const nib: usize = if ((j & 1) != 0) (byte >> 4) else (byte & 0xF);
-                            dot_i32 += @as(i32, mx_xq[tok * Km + grp * 32 + j]) * @as(i32, MXFP4_E2M1_X2_I8[nib]);
+            const act_moemx: disp.ActivationSpec = .{ .int8_g32 = .{ .q = op_mx_q.tensor, .scales = op_mx_s.tensor } };
+            const mw_mx: disp.WeightSpec = .{ .mxfp4_g32 = .{ .blocks = op_mx_w.tensor } };
+            var cbm = try ctx.beginCommandBuffer(true);
+            var encm = try cbm.beginCompute();
+            _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &encm, routing, act_moemx, mw_mx, .{ .grouped_bf16 = op_y_mx_grp.tensor });
+            _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &encm, routing, act_moemx, mw_mx, .{ .weighted_scatter_f32 = .{ .scatter_indices = op_si.tensor, .route_weights = op_rw.tensor, .y_out = op_y_mx_sc.tensor } });
+            encm.end();
+            _ = try cbm.commitAndWait();
+
+            const ref_mx_sc = try a.alloc(f64, T * N);
+            defer a.free(ref_mx_sc);
+            @memset(ref_mx_sc, 0.0);
+            const g_mmx = try op_y_mx_grp.logical(u16);
+            for (0..E) |e| {
+                for (exp_offsets_vals[e]..exp_offsets_vals[e + 1]) |row| {
+                    const tok = ti[row];
+                    const dst_tok = si[row];
+                    const rwv: f64 = rw[row];
+                    for (0..N) |n| {
+                        const gn = e * N + n;
+                        var acc_f64: f64 = 0.0;
+                        for (0..NBm) |grp| {
+                            const off = (gn * NBm + grp) * 17;
+                            var dot_i32: i32 = 0;
+                            for (0..32) |j| {
+                                const byte = mx_wp[off + (j >> 1)];
+                                const nib: usize = if ((j & 1) != 0) (byte >> 4) else (byte & 0xF);
+                                dot_i32 += @as(i32, mx_xq[tok * Km + grp * 32 + j]) * @as(i32, MXFP4_E2M1_X2_I8[nib]);
+                            }
+                            acc_f64 += @as(f64, mx_xs[tok * NBm + grp]) * mxfp4E8m0HalfF64(mx_wp[off + 16]) * @as(f64, @floatFromInt(dot_i32));
                         }
-                        acc_f64 += @as(f64, mx_xs[tok * NBm + grp]) * mxfp4E8m0HalfF64(mx_wp[off + 16]) * @as(f64, @floatFromInt(dot_i32));
+                        try std.testing.expect(bf16UlpDiff(g_mmx[row * N + n], qs.f32ToBf16(@floatCast(acc_f64))) <= 1);
+                        ref_mx_sc[dst_tok * N + n] += acc_f64 * rwv;
                     }
-                    try std.testing.expect(bf16UlpDiff(g_mmx[row * N + n], qs.f32ToBf16(@floatCast(acc_f64))) <= 1);
-                    ref_mx_sc[dst_tok * N + n] += acc_f64 * rwv;
                 }
             }
+            const g_mmx_sc = try op_y_mx_sc.logical(f32);
+            for (0..T * N) |i| {
+                try std.testing.expect(@abs(@as(f64, g_mmx_sc[i]) - ref_mx_sc[i]) <= @max(@as(f64, 1e-4), @abs(ref_mx_sc[i]) * 1e-4));
+            }
+            try markChecked(op_y_mx_grp);
+            try markChecked(op_y_mx_sc);
+            try case.finish();
         }
-        const g_mmx_sc = by_mx_sc.sliceAs(f32, T * N).?;
-        for (0..T * N) |i| {
-            try std.testing.expect(@abs(@as(f64, g_mmx_sc[i]) - ref_mx_sc[i]) <= @max(@as(f64, 1e-4), @abs(ref_mx_sc[i]) * 1e-4));
-        }
+        try r_case.finish();
     }
 
     // 4. Wave-31B NaxInt8GemvCore typed dispatch (all 7 GEMV graphs, incl. M>1 and M>4 gid.y tiling).
@@ -2992,46 +3345,37 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
         const NB: usize = K / 256;
         const M_m1: usize = 3; // > 1 -> tiled over gid.y=3
         const M_m4: usize = 7; // > 4 -> tiled over gid.y=2 (partial 2nd M-tile)
-
-        var bx_m4 = try ctx.allocBuffer(M_m4 * K * 2);
-        defer bx_m4.deinit();
-        const xh = bx_m4.sliceAs(u16, M_m4 * K).?;
-        for (xh) |*v| v.* = qs.f32ToBf16(randUniform(&st, -2.0, 2.0));
-
-        var bw_q = try ctx.allocBuffer(N * K);
-        defer bw_q.deinit();
-        var bw_s = try ctx.allocBuffer(NB * N * 4);
-        defer bw_s.deinit();
-        var bw_h4p = try ctx.allocBuffer(N * (K / 2));
-        defer bw_h4p.deinit();
-        var bms64 = try ctx.allocBuffer(N * NB * 8);
-        defer bms64.deinit();
-        var bms32 = try ctx.allocBuffer(N * NB * 4);
-        defer bms32.deinit();
         const h8_bytes = N * NB * 260;
-        var bw_h8 = try ctx.allocBuffer(h8_bytes);
-        defer bw_h8.deinit();
-        var bres = try ctx.allocBuffer(M_m1 * N * 2);
-        defer bres.deinit();
 
-        const wq = bw_q.sliceAs(i8, N * K).?;
-        const ws = bw_s.sliceAs(f32, NB * N).?;
-        const h4p = bw_h4p.sliceAs(u8, N * (K / 2)).?;
-        const ms64 = bms64.sliceAs(u64, N * NB).?;
-        const ms32 = bms32.sliceAs(u32, N * NB).?;
-        const h8p = bw_h8.sliceAs(u8, h8_bytes).?;
-        const res_h = bres.sliceAs(u16, M_m1 * N).?;
-        for (wq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (ws) |*v| v.* = randUniform(&st, 0.002, 0.04);
-        for (h4p) |*v| v.* = nextRandByte(&st);
+        const xh = try a.alloc(u16, M_m4 * K);
+        defer a.free(xh);
+        const wq = try a.alloc(i8, N * K);
+        defer a.free(wq);
+        const ws = try a.alloc(f32, NB * N);
+        defer a.free(ws);
+        const h4p = try a.alloc(u8, N * (K / 2));
+        defer a.free(h4p);
+        const ms64 = try a.alloc(u64, N * NB);
+        defer a.free(ms64);
+        const ms32 = try a.alloc(u32, N * NB);
+        defer a.free(ms32);
+        const h8p = try a.alloc(u8, h8_bytes);
+        defer a.free(h8p);
+        const res_h = try a.alloc(u16, M_m1 * N);
+        defer a.free(res_h);
+
+        for (xh) |*v| v.* = qs.f32ToBf16(rngUniform(&rng, -2.0, 2.0));
+        for (wq) |*v| v.* = @intCast(@as(i32, @intFromFloat(rngUniform(&rng, -127.0, 127.0))));
+        for (ws) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
+        for (h4p) |*v| v.* = rngByte(&rng);
         for (ms64) |*v| {
             var m64: u64 = 0;
-            for (0..16) |g16| m64 |= (@as(u64, nextRandByte(&st) & 0xF)) << @intCast(g16 * 4);
+            for (0..16) |g16| m64 |= (@as(u64, rngByte(&rng) & 0xF)) << @intCast(g16 * 4);
             v.* = m64;
         }
         for (ms32) |*v| {
             var m32: u32 = 0;
-            for (0..8) |g32| m32 |= (@as(u32, nextRandByte(&st) & 0xF)) << @intCast(g32 * 4);
+            for (0..8) |g32| m32 |= (@as(u32, rngByte(&rng) & 0xF)) << @intCast(g32 * 4);
             v.* = m32;
         }
         for (0..N) |n| {
@@ -3041,51 +3385,79 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
                 std.mem.writeInt(u32, h8p[off + 256 ..][0..4], @bitCast(ws[blk * N + n]), .little);
             }
         }
-        for (res_h) |*v| v.* = qs.f32ToBf16(randUniform(&st, -3.0, 3.0));
+        for (res_h) |*v| v.* = qs.f32ToBf16(rngUniform(&rng, -3.0, 3.0));
 
-        var by_m1 = try ctx.allocBuffer(M_m1 * N * 2);
-        defer by_m1.deinit();
-        var by_m4 = try ctx.allocBuffer(M_m4 * N * 2);
-        defer by_m4.deinit();
-        var by_h8 = try ctx.allocBuffer(M_m1 * N * 2);
-        defer by_h8.deinit();
-        var by_h4l = try ctx.allocBuffer(M_m1 * N * 2);
-        defer by_h4l.deinit();
-        var by_h4l_res = try ctx.allocBuffer(M_m1 * N * 2);
-        defer by_h4l_res.deinit();
-        var by_h4m = try ctx.allocBuffer(M_m1 * N * 2);
-        defer by_h4m.deinit();
+        var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x180A_0030 });
+        defer case.deinit();
+        try allowUnitDims(&case, @as(usize, @intFromBool(M_m1 == 1)) + @as(usize, @intFromBool(NB == 1)));
+        const op_x_m1 = try case.input("x_m1", .bfloat16, &.{ @intCast(M_m1), @intCast(K) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = xh[0 .. M_m1 * K] },
+        });
+        const op_x_m4 = try case.input("x_m4", .bfloat16, &.{ @intCast(M_m4), @intCast(K) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = xh },
+        });
+        const op_wq = try case.input("w_q", .int8, &.{ @intCast(N), @intCast(K) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i8 = wq },
+        });
+        const op_ws = try case.input("w_s", .float32, &.{ @intCast(NB), @intCast(N) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = ws },
+        });
+        const op_h4p = try case.input("w_h4p", .uint8, &.{ @intCast(N), @intCast(K / 2) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = h4p },
+        });
+        const op_ms64 = try case.input("ms64", .uint64, &.{ @intCast(N), @intCast(NB) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u64 = ms64 },
+        });
+        const op_ms32 = try case.input("ms32", .uint32, &.{ @intCast(N), @intCast(NB) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = ms32 },
+        });
+        const op_h8 = try case.input("w_h8", .uint8, &.{@intCast(h8_bytes)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = h8p },
+        });
+        const op_res = try case.input("res", .bfloat16, &.{ @intCast(M_m1), @intCast(N) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = res_h },
+        });
+        const op_y_m1 = try case.output("y_m1", .bfloat16, &.{ @intCast(M_m1), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const op_y_m4 = try case.output("y_m4", .bfloat16, &.{ @intCast(M_m4), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const op_y_h8 = try case.output("y_h8", .bfloat16, &.{ @intCast(M_m1), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const op_y_h4l = try case.output("y_h4l", .bfloat16, &.{ @intCast(M_m1), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const op_y_h4l_res = try case.output("y_h4l_res", .bfloat16, &.{ @intCast(M_m1), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const op_y_h4m = try case.output("y_h4m", .bfloat16, &.{ @intCast(M_m1), @intCast(N) }, .{ .layout = .packed_no_contract });
 
-        const tx_m1 = try bx_m4.asTensor(&.{ @intCast(M_m1), @intCast(K) }, .bfloat16);
-        const tx_m4 = try bx_m4.asTensor(&.{ @intCast(M_m4), @intCast(K) }, .bfloat16);
-        const tw_s = try bw_s.asTensor(&.{ @intCast(NB), @intCast(N) }, .float32);
-        const tw_h4p = try bw_h4p.asTensor(&.{ @intCast(N), @intCast(K / 2) }, .uint8);
-
-        const gw_b256: disp.WeightSpec = .{ .b256f = .{ .qweight = try bw_q.asTensor(&.{ @intCast(N), @intCast(K) }, .int8), .scales = tw_s } };
-        const gw_h8: disp.WeightSpec = .{ .hint8_h256 = .{ .blocks = try bw_h8.asTensor(&.{@intCast(h8_bytes)}, .uint8) } };
-        const gw_h4l: disp.WeightSpec = .{ .hint4l_g16_h256 = .{ .packed_nibbles = tw_h4p, .mscales = try bms64.asTensor(&.{ @intCast(N), @intCast(NB) }, .uint64), .scales = tw_s } };
-        const gw_h4m: disp.WeightSpec = .{ .hint4m_g32_h256 = .{ .packed_nibbles = tw_h4p, .mscales = try bms32.asTensor(&.{ @intCast(N), @intCast(NB) }, .uint32), .scales = tw_s } };
+        const gw_b256: disp.WeightSpec = .{ .b256f = .{ .qweight = op_wq.tensor, .scales = op_ws.tensor } };
+        const gw_h8: disp.WeightSpec = .{ .hint8_h256 = .{ .blocks = op_h8.tensor } };
+        const gw_h4l: disp.WeightSpec = .{ .hint4l_g16_h256 = .{ .packed_nibbles = op_h4p.tensor, .mscales = op_ms64.tensor, .scales = op_ws.tensor } };
+        const gw_h4m: disp.WeightSpec = .{ .hint4m_g32_h256 = .{ .packed_nibbles = op_h4p.tensor, .mscales = op_ms32.tensor, .scales = op_ws.tensor } };
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        const rg_m1 = try disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, .{ .data = tx_m1 }, gw_b256, .none, try by_m1.asTensor(&.{ @intCast(M_m1), @intCast(N) }, .bfloat16));
-        const rg_m4 = try disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m4, .{ .data = tx_m4 }, gw_b256, .none, try by_m4.asTensor(&.{ @intCast(M_m4), @intCast(N) }, .bfloat16));
-        _ = try disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, .{ .data = tx_m1 }, gw_h8, .none, try by_h8.asTensor(&.{ @intCast(M_m1), @intCast(N) }, .bfloat16));
-        _ = try disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, .{ .data = tx_m1 }, gw_h4l, .none, try by_h4l.asTensor(&.{ @intCast(M_m1), @intCast(N) }, .bfloat16));
-        _ = try disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, .{ .data = tx_m1 }, gw_h4l, .{ .residual_add = .{ .residual = try bres.asTensor(&.{ @intCast(M_m1), @intCast(N) }, .bfloat16) } }, try by_h4l_res.asTensor(&.{ @intCast(M_m1), @intCast(N) }, .bfloat16));
-        _ = try disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, .{ .data = tx_m1 }, gw_h4m, .none, try by_h4m.asTensor(&.{ @intCast(M_m1), @intCast(N) }, .bfloat16));
+        const rg_m1 = try disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, .{ .data = op_x_m1.tensor }, gw_b256, .none, op_y_m1.tensor);
+        const rg_m4 = try disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m4, .{ .data = op_x_m4.tensor }, gw_b256, .none, op_y_m4.tensor);
+        _ = try disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, .{ .data = op_x_m1.tensor }, gw_h8, .none, op_y_h8.tensor);
+        _ = try disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, .{ .data = op_x_m1.tensor }, gw_h4l, .none, op_y_h4l.tensor);
+        _ = try disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, .{ .data = op_x_m1.tensor }, gw_h4l, .{ .residual_add = .{ .residual = op_res.tensor } }, op_y_h4l_res.tensor);
+        _ = try disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, .{ .data = op_x_m1.tensor }, gw_h4m, .none, op_y_h4m.tensor);
         enc.end();
         _ = try cb.commitAndWait();
 
         try std.testing.expectEqual([3]u32{ 9, 3, 1 }, rg_m1.plan.grid);
         try std.testing.expectEqual([3]u32{ 9, 2, 1 }, rg_m4.plan.grid);
 
-        const g_m1 = by_m1.sliceAs(u16, M_m1 * N).?;
-        const g_m4 = by_m4.sliceAs(u16, M_m4 * N).?;
-        const g_h8 = by_h8.sliceAs(u16, M_m1 * N).?;
-        const g_h4l = by_h4l.sliceAs(u16, M_m1 * N).?;
-        const g_h4l_res = by_h4l_res.sliceAs(u16, M_m1 * N).?;
-        const g_h4m = by_h4m.sliceAs(u16, M_m1 * N).?;
+        const g_m1 = try op_y_m1.logical(u16);
+        const g_m4 = try op_y_m4.logical(u16);
+        const g_h8 = try op_y_h8.logical(u16);
+        const g_h4l = try op_y_h4l.logical(u16);
+        const g_h4l_res = try op_y_h4l_res.logical(u16);
+        const g_h4m = try op_y_h4m.logical(u16);
 
         for (0..M_m4) |m| {
             for (0..N) |n| {
@@ -3130,26 +3502,41 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
                 }
             }
         }
+        try markChecked(op_y_m1);
+        try markChecked(op_y_m4);
+        try markChecked(op_y_h8);
+        try markChecked(op_y_h4l);
+        try markChecked(op_y_h4l_res);
+        try markChecked(op_y_h4m);
+        try case.finish();
 
         // 4b. GEMV MXFP4->INT8 (M=2 tiled over gid.y, N=71, K=160 odd NB=5)
         const Mm: usize = 2;
         const Km: usize = 160;
         const NBm: usize = Km / 32;
         const m_bytes = N * NBm * 17;
-        var bx_mx = try ctx.allocBuffer(Mm * Km * 2);
-        defer bx_mx.deinit();
-        var bw_mx = try ctx.allocBuffer(m_bytes);
-        defer bw_mx.deinit();
-        var by_mx = try ctx.allocBuffer(Mm * N * 2);
-        defer by_mx.deinit();
-        const xhm = bx_mx.sliceAs(u16, Mm * Km).?;
-        const wpm = bw_mx.sliceAs(u8, m_bytes).?;
-        for (xhm) |*v| v.* = qs.f32ToBf16(randUniform(&st, -2.0, 2.0));
+        const xhm = try a.alloc(u16, Mm * Km);
+        defer a.free(xhm);
+        const wpm = try a.alloc(u8, m_bytes);
+        defer a.free(wpm);
+        for (xhm) |*v| v.* = qs.f32ToBf16(rngUniform(&rng, -2.0, 2.0));
         for (0..N * NBm) |bidx| {
             const off = bidx * 17;
-            for (0..16) |bi| wpm[off + bi] = nextRandByte(&st);
-            wpm[off + 16] = @as(u8, 123 + (nextRandByte(&st) % 7));
+            for (0..16) |bi| wpm[off + bi] = rngByte(&rng);
+            wpm[off + 16] = @as(u8, 123 + (rngByte(&rng) % 7));
         }
+
+        var case_mx = try test_operands.Case.init(&ctx, a, .{ .seed = 0x180A_0031 });
+        defer case_mx.deinit();
+        const op_x_mx = try case_mx.input("x_mx", .bfloat16, &.{ @intCast(Mm), @intCast(Km) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = xhm },
+        });
+        const op_w_mx = try case_mx.input("w_mx", .uint8, &.{@intCast(m_bytes)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = wpm },
+        });
+        const op_y_mx = try case_mx.output("y_mx", .bfloat16, &.{ @intCast(Mm), @intCast(N) }, .{ .layout = .packed_no_contract });
 
         var cbm = try ctx.beginCommandBuffer(true);
         var encm = try cbm.beginCompute();
@@ -3158,16 +3545,16 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
             &ctx.pipelines,
             &encm,
             .m1,
-            .{ .data = try bx_mx.asTensor(&.{ @intCast(Mm), @intCast(Km) }, .bfloat16) },
-            .{ .mxfp4_g32 = .{ .blocks = try bw_mx.asTensor(&.{@intCast(m_bytes)}, .uint8) } },
+            .{ .data = op_x_mx.tensor },
+            .{ .mxfp4_g32 = .{ .blocks = op_w_mx.tensor } },
             .none,
-            try by_mx.asTensor(&.{ @intCast(Mm), @intCast(N) }, .bfloat16),
+            op_y_mx.tensor,
         );
         encm.end();
         _ = try cbm.commitAndWait();
         try std.testing.expectEqual([3]u32{ 2, 2, 1 }, rg_mx.plan.grid);
 
-        const g_gmx = by_mx.sliceAs(u16, Mm * N).?;
+        const g_gmx = try op_y_mx.logical(u16);
         for (0..Mm) |m| {
             for (0..N) |n| {
                 var acc_f64: f64 = 0.0;
@@ -3184,66 +3571,53 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
                 try std.testing.expect(bf16UlpDiff(g_gmx[m * N + n], qs.f32ToBf16(@floatCast(acc_f64))) <= 1);
             }
         }
+        try markChecked(op_y_mx);
+        try case_mx.finish();
     }
 
     // 5. Fail-closed runtime refusal checks on live encoder across dense, MoE, and GEMV.
     {
-        var bx_q = try ctx.allocBuffer(16 * 256);
-        defer bx_q.deinit();
-        var bx_s = try ctx.allocBuffer(16 * 4);
-        defer bx_s.deinit();
-        var bx_rot = try ctx.allocBuffer(16 * 256 * 2);
-        defer bx_rot.deinit();
-        var bw_q = try ctx.allocBuffer(64 * 256);
-        defer bw_q.deinit();
-        var bw_s = try ctx.allocBuffer(64 * 4);
-        defer bw_s.deinit();
-        var bw_q80 = try ctx.allocBuffer(64 * 34);
-        defer bw_q80.deinit();
-        var bbias = try ctx.allocBuffer(64 * 2);
-        defer bbias.deinit();
-        var by = try ctx.allocBuffer(16 * 64 * 2);
-        defer by.deinit();
-        var beo = try ctx.allocBuffer(8);
-        defer beo.deinit();
-        var bti = try ctx.allocBuffer(64);
-        defer bti.deinit();
-
-        const tx_q = try bx_q.asTensor(&.{ 16, 256 }, .int8);
-        const tx_s = try bx_s.asTensor(&.{ 1, 16 }, .float32);
-        const tx_rot = try bx_rot.asTensor(&.{ 16, 256 }, .bfloat16);
-        const tw_q = try bw_q.asTensor(&.{ 64, 256 }, .int8);
-        const tw_s = try bw_s.asTensor(&.{ 1, 64 }, .float32);
-        const tw_q80 = try bw_q80.asTensor(&.{64 * 34}, .uint8);
-        const tbias = try bbias.asTensor(&.{64}, .bfloat16);
-        const ty = try by.asTensor(&.{ 16, 64 }, .bfloat16);
-        const teo = try beo.asTensor(&.{2}, .uint32);
-        const tti = try bti.asTensor(&.{16}, .uint32);
+        var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x180A_0040 });
+        defer case.deinit();
+        try allowUnitDims(&case, 1);
+        const op_xq = try case.input("x_q", .int8, &.{ 16, 256 }, .{ .layout = .packed_no_contract });
+        const op_xq_bad = try case.input("x_q_bad", .int8, &.{ 16, 128 }, .{ .layout = .packed_no_contract });
+        const op_xs = try case.input("x_s", .float32, &.{ 1, 16 }, .{ .layout = .packed_no_contract });
+        const op_xrot = try case.input("x_rot", .bfloat16, &.{ 16, 256 }, .{ .layout = .packed_no_contract });
+        const op_wq = try case.input("w_q", .int8, &.{ 64, 256 }, .{ .layout = .packed_no_contract });
+        const op_ws = try case.input("w_s", .float32, &.{ 1, 64 }, .{ .layout = .packed_no_contract });
+        const op_wq80 = try case.input("w_q80", .uint8, &.{64 * 34}, .{ .layout = .packed_no_contract });
+        const op_bias = try case.input("bias", .bfloat16, &.{64}, .{ .layout = .packed_no_contract });
+        const op_y = try case.output("y_out", .bfloat16, &.{ 16, 64 }, .{ .layout = .packed_no_contract });
+        const op_eo = try case.input("eo", .uint32, &.{2}, .{ .layout = .packed_no_contract });
+        const op_ti = try case.input("ti", .uint32, &.{16}, .{ .layout = .packed_no_contract });
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try std.testing.expectError(
             error.UnsupportedComposition,
-            disp.encode(ctx.dev, &ctx.pipelines, &enc, .{ .int8_g32 = .{ .q = tx_q, .scales = tx_s } }, .{ .gguf_q8_0 = .{ .blocks = tw_q80 } }, .{ .bias_add = .{ .bias = tbias } }, ty),
+            disp.encode(ctx.dev, &ctx.pipelines, &enc, .{ .int8_g32 = .{ .q = op_xq.tensor, .scales = op_xs.tensor } }, .{ .gguf_q8_0 = .{ .blocks = op_wq80.tensor } }, .{ .bias_add = .{ .bias = op_bias.tensor } }, op_y.tensor),
         );
         try std.testing.expectError(
             error.InvalidDType,
-            disp.encode(ctx.dev, &ctx.pipelines, &enc, .{ .bf16 = .{ .data = tx_rot } }, .{ .b256f = .{ .qweight = tw_q, .scales = tw_s } }, .none, ty),
+            disp.encode(ctx.dev, &ctx.pipelines, &enc, .{ .bf16 = .{ .data = op_xrot.tensor } }, .{ .b256f = .{ .qweight = op_wq.tensor, .scales = op_ws.tensor } }, .none, op_y.tensor),
         );
         try std.testing.expectError(
             error.InvalidShape,
-            disp.encode(ctx.dev, &ctx.pipelines, &enc, .{ .int8_b256f = .{ .q = try bx_q.asTensor(&.{ 16, 128 }, .int8), .scales = tx_s } }, .{ .b256f = .{ .qweight = tw_q, .scales = tw_s } }, .none, ty),
+            disp.encode(ctx.dev, &ctx.pipelines, &enc, .{ .int8_b256f = .{ .q = op_xq_bad.tensor, .scales = op_xs.tensor } }, .{ .b256f = .{ .qweight = op_wq.tensor, .scales = op_ws.tensor } }, .none, op_y.tensor),
         );
         try std.testing.expectError(
             error.UnsupportedComposition,
-            disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, .{ .expert_offsets = teo, .token_indices = tti }, .{ .int8_g32 = .{ .q = tx_q, .scales = tx_s } }, .{ .gguf_q8_0 = .{ .blocks = tw_q80 } }, .{ .grouped_bf16 = ty }),
+            disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, .{ .expert_offsets = op_eo.tensor, .token_indices = op_ti.tensor }, .{ .int8_g32 = .{ .q = op_xq.tensor, .scales = op_xs.tensor } }, .{ .gguf_q8_0 = .{ .blocks = op_wq80.tensor } }, .{ .grouped_bf16 = op_y.tensor }),
         );
         try std.testing.expectError(
             error.UnsupportedComposition,
-            disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m4, .{ .data = tx_rot }, .{ .b256f = .{ .qweight = tw_q, .scales = tw_s } }, .{ .bias_add = .{ .bias = tbias } }, ty),
+            disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m4, .{ .data = op_xrot.tensor }, .{ .b256f = .{ .qweight = op_wq.tensor, .scales = op_ws.tensor } }, .{ .bias_add = .{ .bias = op_bias.tensor } }, op_y.tensor),
         );
         enc.end();
         cb.release();
+        try markChecked(op_y);
+        try case.finish();
     }
 }
 
@@ -3273,7 +3647,7 @@ test "gpu: nax_int8 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
         .gemv_mxfp4_split_m1_bf16,
     };
     for (split_ids) |gid| {
-        const sel = disp.SUPPORTED_COMPOSITIONS[@intFromEnum(gid)];
+        const sel = disp.SUPPORTED_COMPOSITIONS[@backingInt(gid)];
         const compiled = try disp.compileAndValidatePipeline(ctx.dev, &ctx.pipelines, sel);
         const static_tg_bytes = compiled.metrics.static_tg_memory_bytes orelse return error.OccupancyFloorFailed;
         try std.testing.expectEqual(@as(u32, 32), compiled.metrics.thread_execution_width);
@@ -3284,7 +3658,8 @@ test "gpu: nax_int8 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
         }
     }
 
-    var st: u64 = 0x18F4_5F17_9C21;
+    const a = std.testing.allocator;
+    var rng = test_operands.Rng.init(0x18F4_5F17_9C21);
 
     // 2. Dense NaxMatmulCore (FG=32): normal shapes + NB=5 > SG_B=4 + explicit e8m0 = {0, 1, 127, 254, 255}.
     const DenseCase = struct { m: usize, n: usize, k: usize, edge_e8m0: bool };
@@ -3295,37 +3670,27 @@ test "gpu: nax_int8 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
         .{ .m = 16, .n = 35, .k = 64, .edge_e8m0 = true },
     };
 
-    for (dense_cases) |tc| {
+    for (dense_cases, 0..) |tc, ci| {
         const M = tc.m;
         const N = tc.n;
         const K = tc.k;
         const nb = K / 32;
 
-        var bx_q = try ctx.allocBuffer(M * K);
-        defer bx_q.deinit();
-        var bx_s = try ctx.allocBuffer(M * nb * 4);
-        defer bx_s.deinit();
-        var bw_blk = try ctx.allocBuffer(N * nb * 17);
-        defer bw_blk.deinit();
-        var bw_nib = try ctx.allocBuffer(N * (K / 2));
-        defer bw_nib.deinit();
-        var bw_scl = try ctx.allocBuffer(N * nb);
-        defer bw_scl.deinit();
-        var by_ref = try ctx.allocBuffer(M * N * 2);
-        defer by_ref.deinit();
-        var by_u8 = try ctx.allocBuffer(M * N * 2);
-        defer by_u8.deinit();
-        var by_u32 = try ctx.allocBuffer(M * N * 2);
-        defer by_u32.deinit();
-
-        const xq = bx_q.sliceAs(i8, M * K).?;
-        const xs = bx_s.sliceAs(f32, M * nb).?;
-        const blk = bw_blk.sliceAs(u8, N * nb * 17).?;
-        const nib = bw_nib.sliceAs(u8, N * (K / 2)).?;
-        const scl = bw_scl.sliceAs(u8, N * nb).?;
+        const xq = try a.alloc(i8, M * K);
+        defer a.free(xq);
+        const xs = try a.alloc(f32, M * nb);
+        defer a.free(xs);
+        const blk = try a.alloc(u8, N * nb * 17);
+        defer a.free(blk);
+        const nib = try a.alloc(u8, N * (K / 2));
+        defer a.free(nib);
+        const nib_u32 = try a.alloc(u32, N * (K / 8));
+        defer a.free(nib_u32);
+        const scl = try a.alloc(u8, N * nb);
+        defer a.free(scl);
 
         if (tc.edge_e8m0) {
-            for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, 10.0, 100.0))));
+            for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(rngUniform(&rng, 10.0, 100.0))));
             for (0..M) |mi| {
                 const sv: f32 = switch (mi & 3) {
                     0 => @floatCast(std.math.ldexp(@as(f64, 1.0), 100)), // e8m0=0,1 nonzero FTZ-safe
@@ -3340,46 +3705,71 @@ test "gpu: nax_int8 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
                 const e8 = edge_e8[ni % edge_e8.len];
                 for (0..nb) |g| {
                     const off = (ni * nb + g) * 17;
-                    for (0..16) |bi| blk[off + bi] = if (e8 == 254 or e8 == 255) 0x55 else nextRandByte(&st);
+                    for (0..16) |bi| blk[off + bi] = if (e8 == 254 or e8 == 255) 0x55 else rngByte(&rng);
                     blk[off + 16] = e8;
                 }
             }
         } else {
-            for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-            for (xs) |*v| v.* = randUniform(&st, 0.002, 0.04);
+            for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(rngUniform(&rng, -127.0, 127.0))));
+            for (xs) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
             for (0..N * nb) |bi| {
                 const off = bi * 17;
-                for (0..16) |j| blk[off + j] = nextRandByte(&st);
-                blk[off + 16] = @as(u8, 123 + (nextRandByte(&st) % 7));
+                for (0..16) |j| blk[off + j] = rngByte(&rng);
+                blk[off + 16] = @as(u8, 123 + (rngByte(&rng) % 7));
             }
         }
         splitMxfp4FromInterleavedInt8(blk, nib, scl);
+        for (0..nib_u32.len) |wi| {
+            nib_u32[wi] = std.mem.readInt(u32, nib[wi * 4 ..][0..4], .little);
+        }
 
-        const act: disp.ActivationSpec = .{ .int8_g32 = .{
-            .q = try bx_q.asTensor(&.{ @intCast(M), @intCast(K) }, .int8),
-            .scales = try bx_s.asTensor(&.{ @intCast(M), @intCast(nb) }, .float32),
-        } };
-        const w_blk: disp.WeightSpec = .{ .mxfp4_g32 = .{ .blocks = try bw_blk.asTensor(&.{ @intCast(N), @intCast(nb * 17) }, .uint8) } };
-        const w_u8: disp.WeightSpec = .{ .mxfp4_split_int8 = .{
-            .nibbles = try bw_nib.asTensor(&.{ @intCast(N), @intCast(K / 2) }, .uint8),
-            .scales = try bw_scl.asTensor(&.{ @intCast(N), @intCast(nb) }, .uint8),
-        } };
-        const w_u32: disp.WeightSpec = .{ .mxfp4_split_int8 = .{
-            .nibbles = try bw_nib.asTensor(&.{ @intCast(N), @intCast(K / 8) }, .uint32),
-            .scales = try bw_scl.asTensor(&.{ @intCast(N), @intCast(nb) }, .uint8),
-        } };
+        var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x180B_0000 + @as(u64, ci) });
+        defer case.deinit();
+        try allowUnitDims(&case, @as(usize, @intFromBool(M == 1)) + @as(usize, @intFromBool(nb == 1)));
+        const op_xq = try case.input("x_q", .int8, &.{ @intCast(M), @intCast(K) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i8 = xq },
+        });
+        const op_xs = try case.input("x_s", .float32, &.{ @intCast(M), @intCast(nb) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = xs },
+        });
+        const op_w_blk = try case.input("w_blk", .uint8, &.{ @intCast(N), @intCast(nb * 17) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = blk },
+        });
+        const op_w_nib_u8 = try case.input("w_nib_u8", .uint8, &.{ @intCast(N), @intCast(K / 2) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = nib },
+        });
+        const op_w_nib_u32 = try case.input("w_nib_u32", .uint32, &.{ @intCast(N), @intCast(K / 8) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = nib_u32 },
+        });
+        const op_w_scl = try case.input("w_scl", .uint8, &.{ @intCast(N), @intCast(nb) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = scl },
+        });
+        const op_y_ref = try case.output("y_ref", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const op_y_u8 = try case.output("y_u8", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const op_y_u32 = try case.output("y_u32", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
+
+        const act: disp.ActivationSpec = .{ .int8_g32 = .{ .q = op_xq.tensor, .scales = op_xs.tensor } };
+        const w_blk: disp.WeightSpec = .{ .mxfp4_g32 = .{ .blocks = op_w_blk.tensor } };
+        const w_u8: disp.WeightSpec = .{ .mxfp4_split_int8 = .{ .nibbles = op_w_nib_u8.tensor, .scales = op_w_scl.tensor } };
+        const w_u32: disp.WeightSpec = .{ .mxfp4_split_int8 = .{ .nibbles = op_w_nib_u32.tensor, .scales = op_w_scl.tensor } };
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act, w_blk, .none, try by_ref.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16));
-        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act, w_u8, .none, try by_u8.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16));
-        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act, w_u32, .none, try by_u32.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16));
+        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act, w_blk, .none, op_y_ref.tensor);
+        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act, w_u8, .none, op_y_u8.tensor);
+        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act, w_u32, .none, op_y_u32.tensor);
         enc.end();
         _ = try cb.commitAndWait();
 
-        const g_ref = by_ref.sliceAs(u16, M * N).?;
-        const g_u8 = by_u8.sliceAs(u16, M * N).?;
-        const g_u32 = by_u32.sliceAs(u16, M * N).?;
+        const g_ref = try op_y_ref.logical(u16);
+        const g_u8 = try op_y_u8.logical(u16);
+        const g_u32 = try op_y_u32.logical(u16);
         try std.testing.expectEqualSlices(u16, g_ref, g_u8);
         try std.testing.expectEqualSlices(u16, g_ref, g_u32);
         if (tc.edge_e8m0) {
@@ -3388,6 +3778,10 @@ test "gpu: nax_int8 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
             try std.testing.expect(qs.bf16ToF32(g_u8[2 * N + 3]) != 0.0 and !std.math.isNan(qs.bf16ToF32(g_u8[2 * N + 3])));
             try std.testing.expect(std.math.isNan(qs.bf16ToF32(g_u8[1 * N + 4])));
         }
+        try markChecked(op_y_ref);
+        try markChecked(op_y_u8);
+        try markChecked(op_y_u32);
+        try case.finish();
     }
 
     // 3. Wave-31B Decode GEMV (M = 1, 3, 5) including e8m0 = {0, 1, 127, 254, 255}.
@@ -3399,31 +3793,22 @@ test "gpu: nax_int8 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
         .{ .m = 5, .n = 35, .k = 64, .edge_e8m0 = true },
     };
 
-    for (gemv_cases) |tc| {
+    for (gemv_cases, 0..) |tc, ci| {
         const M = tc.m;
         const N = tc.n;
         const K = tc.k;
         const nb = K / 32;
 
-        var bx = try ctx.allocBuffer(M * K * 2);
-        defer bx.deinit();
-        var bw_blk = try ctx.allocBuffer(N * nb * 17);
-        defer bw_blk.deinit();
-        var bw_nib = try ctx.allocBuffer(N * (K / 2));
-        defer bw_nib.deinit();
-        var bw_scl = try ctx.allocBuffer(N * nb);
-        defer bw_scl.deinit();
-        var by_ref = try ctx.allocBuffer(M * N * 2);
-        defer by_ref.deinit();
-        var by_u8 = try ctx.allocBuffer(M * N * 2);
-        defer by_u8.deinit();
-        var by_u32 = try ctx.allocBuffer(M * N * 2);
-        defer by_u32.deinit();
-
-        const xh = bx.sliceAs(u16, M * K).?;
-        const blk = bw_blk.sliceAs(u8, N * nb * 17).?;
-        const nib = bw_nib.sliceAs(u8, N * (K / 2)).?;
-        const scl = bw_scl.sliceAs(u8, N * nb).?;
+        const xh = try a.alloc(u16, M * K);
+        defer a.free(xh);
+        const blk = try a.alloc(u8, N * nb * 17);
+        defer a.free(blk);
+        const nib = try a.alloc(u8, N * (K / 2));
+        defer a.free(nib);
+        const nib_u32 = try a.alloc(u32, N * (K / 8));
+        defer a.free(nib_u32);
+        const scl = try a.alloc(u8, N * nb);
+        defer a.free(scl);
 
         if (tc.edge_e8m0) {
             for (0..M) |mi| {
@@ -3432,49 +3817,73 @@ test "gpu: nax_int8 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
                     1 => 1.0,
                     else => @floatCast(std.math.ldexp(@as(f64, 1.0), -115)), // keeps e8m0=254 finite in BF16
                 };
-                for (0..K) |ki| xh[mi * K + ki] = qs.f32ToBf16(randUniform(&st, 0.25, 1.0) * mag);
+                for (0..K) |ki| xh[mi * K + ki] = qs.f32ToBf16(rngUniform(&rng, 0.25, 1.0) * mag);
             }
             const edge_e8 = [_]u8{ 0, 1, 127, 254, 255 };
             for (0..N) |ni| {
                 const e8 = edge_e8[ni % edge_e8.len];
                 for (0..nb) |g| {
                     const off = (ni * nb + g) * 17;
-                    for (0..16) |bi| blk[off + bi] = if (e8 == 254 or e8 == 255) 0x55 else nextRandByte(&st);
+                    for (0..16) |bi| blk[off + bi] = if (e8 == 254 or e8 == 255) 0x55 else rngByte(&rng);
                     blk[off + 16] = e8;
                 }
             }
         } else {
-            for (xh) |*v| v.* = qs.f32ToBf16(randUniform(&st, -2.0, 2.0));
+            for (xh) |*v| v.* = qs.f32ToBf16(rngUniform(&rng, -2.0, 2.0));
             for (0..N * nb) |bi| {
                 const off = bi * 17;
-                for (0..16) |j| blk[off + j] = nextRandByte(&st);
-                blk[off + 16] = @as(u8, 123 + (nextRandByte(&st) % 7));
+                for (0..16) |j| blk[off + j] = rngByte(&rng);
+                blk[off + 16] = @as(u8, 123 + (rngByte(&rng) % 7));
             }
         }
         splitMxfp4FromInterleavedInt8(blk, nib, scl);
+        for (0..nib_u32.len) |wi| {
+            nib_u32[wi] = std.mem.readInt(u32, nib[wi * 4 ..][0..4], .little);
+        }
 
-        const gact: disp.Bf16Activation = .{ .data = try bx.asTensor(&.{ @intCast(M), @intCast(K) }, .bfloat16) };
-        const w_blk: disp.WeightSpec = .{ .mxfp4_g32 = .{ .blocks = try bw_blk.asTensor(&.{ @intCast(N), @intCast(nb * 17) }, .uint8) } };
-        const w_u8: disp.WeightSpec = .{ .mxfp4_split_int8 = .{
-            .nibbles = try bw_nib.asTensor(&.{ @intCast(N), @intCast(K / 2) }, .uint8),
-            .scales = try bw_scl.asTensor(&.{ @intCast(N), @intCast(nb) }, .uint8),
-        } };
-        const w_u32: disp.WeightSpec = .{ .mxfp4_split_int8 = .{
-            .nibbles = try bw_nib.asTensor(&.{ @intCast(N), @intCast(K / 8) }, .uint32),
-            .scales = try bw_scl.asTensor(&.{ @intCast(N), @intCast(nb) }, .uint8),
-        } };
+        var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x180B_0010 + @as(u64, ci) });
+        defer case.deinit();
+        try allowUnitDims(&case, @as(usize, @intFromBool(M == 1)) + @as(usize, @intFromBool(nb == 1)));
+        const op_x = try case.input("x", .bfloat16, &.{ @intCast(M), @intCast(K) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = xh },
+        });
+        const op_w_blk = try case.input("w_blk", .uint8, &.{ @intCast(N), @intCast(nb * 17) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = blk },
+        });
+        const op_w_nib_u8 = try case.input("w_nib_u8", .uint8, &.{ @intCast(N), @intCast(K / 2) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = nib },
+        });
+        const op_w_nib_u32 = try case.input("w_nib_u32", .uint32, &.{ @intCast(N), @intCast(K / 8) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = nib_u32 },
+        });
+        const op_w_scl = try case.input("w_scl", .uint8, &.{ @intCast(N), @intCast(nb) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = scl },
+        });
+        const op_y_ref = try case.output("y_ref", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const op_y_u8 = try case.output("y_u8", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
+        const op_y_u32 = try case.output("y_u32", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
+
+        const gact: disp.Bf16Activation = .{ .data = op_x.tensor };
+        const w_blk: disp.WeightSpec = .{ .mxfp4_g32 = .{ .blocks = op_w_blk.tensor } };
+        const w_u8: disp.WeightSpec = .{ .mxfp4_split_int8 = .{ .nibbles = op_w_nib_u8.tensor, .scales = op_w_scl.tensor } };
+        const w_u32: disp.WeightSpec = .{ .mxfp4_split_int8 = .{ .nibbles = op_w_nib_u32.tensor, .scales = op_w_scl.tensor } };
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        _ = try disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, gact, w_blk, .none, try by_ref.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16));
-        _ = try disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, gact, w_u8, .none, try by_u8.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16));
-        _ = try disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, gact, w_u32, .none, try by_u32.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16));
+        _ = try disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, gact, w_blk, .none, op_y_ref.tensor);
+        _ = try disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, gact, w_u8, .none, op_y_u8.tensor);
+        _ = try disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, gact, w_u32, .none, op_y_u32.tensor);
         enc.end();
         _ = try cb.commitAndWait();
 
-        const g_ref = by_ref.sliceAs(u16, M * N).?;
-        const g_u8 = by_u8.sliceAs(u16, M * N).?;
-        const g_u32 = by_u32.sliceAs(u16, M * N).?;
+        const g_ref = try op_y_ref.logical(u16);
+        const g_u8 = try op_y_u8.logical(u16);
+        const g_u32 = try op_y_u32.logical(u16);
         try std.testing.expectEqualSlices(u16, g_ref, g_u8);
         try std.testing.expectEqualSlices(u16, g_ref, g_u32);
         if (tc.edge_e8m0) {
@@ -3482,6 +3891,10 @@ test "gpu: nax_int8 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
             try std.testing.expect(qs.bf16ToF32(g_u32[2 * N + 3]) != 0.0 and !std.math.isNan(qs.bf16ToF32(g_u32[2 * N + 3])));
             try std.testing.expect(std.math.isNan(qs.bf16ToF32(g_u32[1 * N + 4])));
         }
+        try markChecked(op_y_ref);
+        try markChecked(op_y_u8);
+        try markChecked(op_y_u32);
+        try case.finish();
     }
 
     // 4. Skewed MoE NaxInt8MoeCore (DeepSeek-V4.1 hot path): grouped BF16 + weighted scatter F32 (incl. e8m0 = {0, 1, 127, 254, 255}).
@@ -3494,113 +3907,155 @@ test "gpu: nax_int8 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
         const K: usize = 160; // odd NB=5 > SG_B=4
         const nb: usize = K / 32;
 
-        var beo = try ctx.allocBuffer((E + 1) * 4);
-        defer beo.deinit();
-        var bti = try ctx.allocBuffer(A * 4);
-        defer bti.deinit();
-        var brw = try ctx.allocBuffer(A * 4);
-        defer brw.deinit();
-        var bx_q = try ctx.allocBuffer(T * K);
-        defer bx_q.deinit();
-        var bx_s = try ctx.allocBuffer(T * nb * 4);
-        defer bx_s.deinit();
-        var bw_blk = try ctx.allocBuffer(E * N * nb * 17);
-        defer bw_blk.deinit();
-        var bw_nib = try ctx.allocBuffer(E * N * (K / 2));
-        defer bw_nib.deinit();
-        var bw_scl = try ctx.allocBuffer(E * N * nb);
-        defer bw_scl.deinit();
-        var by_grp_ref = try ctx.allocBuffer(A * N * 2);
-        defer by_grp_ref.deinit();
-        var by_grp_u8 = try ctx.allocBuffer(A * N * 2);
-        defer by_grp_u8.deinit();
-        var by_grp_u32 = try ctx.allocBuffer(A * N * 2);
-        defer by_grp_u32.deinit();
-        var by_sc_ref = try ctx.allocBuffer(T * N * 4);
-        defer by_sc_ref.deinit();
-        var by_sc_u32 = try ctx.allocBuffer(T * N * 4);
-        defer by_sc_u32.deinit();
-
-        const eo = beo.sliceAs(u32, E + 1).?;
-        const ti = bti.sliceAs(u32, A).?;
-        const rw = brw.sliceAs(f32, A).?;
-        const xq = bx_q.sliceAs(i8, T * K).?;
-        const xs = bx_s.sliceAs(f32, T * nb).?;
-        const blk = bw_blk.sliceAs(u8, E * N * nb * 17).?;
-        const nib = bw_nib.sliceAs(u8, E * N * (K / 2)).?;
-        const scl = bw_scl.sliceAs(u8, E * N * nb).?;
+        const eo = try a.alloc(u32, E + 1);
+        defer a.free(eo);
+        const ti = try a.alloc(u32, A);
+        defer a.free(ti);
+        const rw = try a.alloc(f32, A);
+        defer a.free(rw);
+        const xq = try a.alloc(i8, T * K);
+        defer a.free(xq);
+        const xs = try a.alloc(f32, T * nb);
+        defer a.free(xs);
+        const blk = try a.alloc(u8, E * N * nb * 17);
+        defer a.free(blk);
+        const nib = try a.alloc(u8, E * N * (K / 2));
+        defer a.free(nib);
+        const nib_u32 = try a.alloc(u32, E * N * (K / 8));
+        defer a.free(nib_u32);
+        const scl = try a.alloc(u8, E * N * nb);
+        defer a.free(scl);
 
         eo[0] = 0;
         for (0..E) |e| eo[e + 1] = eo[e] + expert_counts[e];
         for (0..A) |r| {
             ti[r] = @intCast(r);
-            rw[r] = randUniform(&st, 0.2, 0.8);
+            rw[r] = rngUniform(&rng, 0.2, 0.8);
         }
-        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (xs) |*v| v.* = randUniform(&st, 0.002, 0.04);
+        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(rngUniform(&rng, -127.0, 127.0))));
+        for (xs) |*v| v.* = rngUniform(&rng, 0.002, 0.04);
         for (0..E * N) |row_i| {
             const col_i = row_i % N;
             for (0..nb) |g| {
                 const off = (row_i * nb + g) * 17;
-                for (0..16) |j| blk[off + j] = nextRandByte(&st);
+                for (0..16) |j| blk[off + j] = rngByte(&rng);
                 blk[off + 16] = switch (col_i) {
                     0 => 0,
                     1 => 1,
                     2 => 127,
                     3 => 254,
                     4 => 255,
-                    else => @as(u8, 123 + (nextRandByte(&st) % 7)),
+                    else => @as(u8, 123 + (rngByte(&rng) % 7)),
                 };
             }
         }
         splitMxfp4FromInterleavedInt8(blk, nib, scl);
+        for (0..nib_u32.len) |wi| {
+            nib_u32[wi] = std.mem.readInt(u32, nib[wi * 4 ..][0..4], .little);
+        }
 
-        @memset(by_grp_ref.sliceAs(u16, A * N).?, qs.f32ToBf16(-55.0));
-        @memset(by_grp_u8.sliceAs(u16, A * N).?, qs.f32ToBf16(-55.0));
-        @memset(by_grp_u32.sliceAs(u16, A * N).?, qs.f32ToBf16(-55.0));
-        @memset(by_sc_ref.sliceAs(f32, T * N).?, 0.0);
-        @memset(by_sc_u32.sliceAs(f32, T * N).?, 0.0);
+        const grp_sentinel = try a.alloc(u16, A * N);
+        defer a.free(grp_sentinel);
+        @memset(grp_sentinel, qs.f32ToBf16(-55.0));
+        const sc_zeros = try a.alloc(f32, T * N);
+        defer a.free(sc_zeros);
+        @memset(sc_zeros, 0.0);
 
-        const teo = try beo.asTensor(&.{@intCast(E + 1)}, .uint32);
-        const tti = try bti.asTensor(&.{@intCast(A)}, .uint32);
-        const trw = try brw.asTensor(&.{@intCast(A)}, .float32);
-        const routing: disp.MoeRoutingSpec = .{ .expert_offsets = teo, .token_indices = tti };
-        const act: disp.ActivationSpec = .{ .int8_g32 = .{
-            .q = try bx_q.asTensor(&.{ @intCast(T), @intCast(K) }, .int8),
-            .scales = try bx_s.asTensor(&.{ @intCast(T), @intCast(nb) }, .float32),
-        } };
-        const w_blk: disp.WeightSpec = .{ .mxfp4_g32 = .{ .blocks = try bw_blk.asTensor(&.{ @intCast(E), @intCast(N), @intCast(nb * 17) }, .uint8) } };
-        const w_u8: disp.WeightSpec = .{ .mxfp4_split_int8 = .{
-            .nibbles = try bw_nib.asTensor(&.{ @intCast(E), @intCast(N), @intCast(K / 2) }, .uint8),
-            .scales = try bw_scl.asTensor(&.{ @intCast(E), @intCast(N), @intCast(nb) }, .uint8),
-        } };
-        const w_u32: disp.WeightSpec = .{ .mxfp4_split_int8 = .{
-            .nibbles = try bw_nib.asTensor(&.{ @intCast(E), @intCast(N), @intCast(K / 8) }, .uint32),
-            .scales = try bw_scl.asTensor(&.{ @intCast(E), @intCast(N), @intCast(nb) }, .uint8),
-        } };
+        var case = try test_operands.Case.init(&ctx, a, .{ .seed = 0x180B_0020 });
+        defer case.deinit();
+        const op_eo = try case.input("expert_offsets", .uint32, &.{@intCast(E + 1)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = eo },
+        });
+        const op_ti = try case.input("token_indices", .uint32, &.{@intCast(A)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = ti },
+        });
+        const op_rw = try case.input("route_weights", .float32, &.{@intCast(A)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = rw },
+        });
+        const op_xq = try case.input("x_q", .int8, &.{ @intCast(T), @intCast(K) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i8 = xq },
+        });
+        const op_xs = try case.input("x_s", .float32, &.{ @intCast(T), @intCast(nb) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = xs },
+        });
+        const op_w_blk = try case.input("w_blk", .uint8, &.{ @intCast(E), @intCast(N), @intCast(nb * 17) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = blk },
+        });
+        const op_w_nib_u8 = try case.input("w_nib_u8", .uint8, &.{ @intCast(E), @intCast(N), @intCast(K / 2) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = nib },
+        });
+        const op_w_nib_u32 = try case.input("w_nib_u32", .uint32, &.{ @intCast(E), @intCast(N), @intCast(K / 8) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = nib_u32 },
+        });
+        const op_w_scl = try case.input("w_scl", .uint8, &.{ @intCast(E), @intCast(N), @intCast(nb) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = scl },
+        });
+        const op_y_grp_ref = try case.inout("y_grp_ref", .bfloat16, &.{ @intCast(A), @intCast(N) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = grp_sentinel },
+        });
+        const op_y_grp_u8 = try case.inout("y_grp_u8", .bfloat16, &.{ @intCast(A), @intCast(N) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = grp_sentinel },
+        });
+        const op_y_grp_u32 = try case.inout("y_grp_u32", .bfloat16, &.{ @intCast(A), @intCast(N) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = grp_sentinel },
+        });
+        const op_y_sc_ref = try case.inout("y_sc_ref", .float32, &.{ @intCast(T), @intCast(N) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = sc_zeros },
+        });
+        const op_y_sc_u32 = try case.inout("y_sc_u32", .float32, &.{ @intCast(T), @intCast(N) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = sc_zeros },
+        });
+
+        const routing: disp.MoeRoutingSpec = .{ .expert_offsets = op_eo.tensor, .token_indices = op_ti.tensor };
+        const act: disp.ActivationSpec = .{ .int8_g32 = .{ .q = op_xq.tensor, .scales = op_xs.tensor } };
+        const w_blk: disp.WeightSpec = .{ .mxfp4_g32 = .{ .blocks = op_w_blk.tensor } };
+        const w_u8: disp.WeightSpec = .{ .mxfp4_split_int8 = .{ .nibbles = op_w_nib_u8.tensor, .scales = op_w_scl.tensor } };
+        const w_u32: disp.WeightSpec = .{ .mxfp4_split_int8 = .{ .nibbles = op_w_nib_u32.tensor, .scales = op_w_scl.tensor } };
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act, w_blk, .{ .grouped_bf16 = try by_grp_ref.asTensor(&.{ @intCast(A), @intCast(N) }, .bfloat16) });
-        _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act, w_u8, .{ .grouped_bf16 = try by_grp_u8.asTensor(&.{ @intCast(A), @intCast(N) }, .bfloat16) });
-        _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act, w_u32, .{ .grouped_bf16 = try by_grp_u32.asTensor(&.{ @intCast(A), @intCast(N) }, .bfloat16) });
-        _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act, w_blk, .{ .weighted_scatter_f32 = .{ .scatter_indices = tti, .route_weights = trw, .y_out = try by_sc_ref.asTensor(&.{ @intCast(T), @intCast(N) }, .float32) } });
-        _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act, w_u32, .{ .weighted_scatter_f32 = .{ .scatter_indices = tti, .route_weights = trw, .y_out = try by_sc_u32.asTensor(&.{ @intCast(T), @intCast(N) }, .float32) } });
+        _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act, w_blk, .{ .grouped_bf16 = op_y_grp_ref.tensor });
+        _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act, w_u8, .{ .grouped_bf16 = op_y_grp_u8.tensor });
+        _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act, w_u32, .{ .grouped_bf16 = op_y_grp_u32.tensor });
+        _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act, w_blk, .{ .weighted_scatter_f32 = .{ .scatter_indices = op_ti.tensor, .route_weights = op_rw.tensor, .y_out = op_y_sc_ref.tensor } });
+        _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act, w_u32, .{ .weighted_scatter_f32 = .{ .scatter_indices = op_ti.tensor, .route_weights = op_rw.tensor, .y_out = op_y_sc_u32.tensor } });
         enc.end();
         _ = try cb.commitAndWait();
 
-        const grp_ref = by_grp_ref.sliceAs(u16, A * N).?;
-        const grp_u8 = by_grp_u8.sliceAs(u16, A * N).?;
-        const grp_u32 = by_grp_u32.sliceAs(u16, A * N).?;
+        const grp_ref = try op_y_grp_ref.logical(u16);
+        const grp_u8 = try op_y_grp_u8.logical(u16);
+        const grp_u32 = try op_y_grp_u32.logical(u16);
         try std.testing.expectEqualSlices(u16, grp_ref, grp_u8);
         try std.testing.expectEqualSlices(u16, grp_ref, grp_u32);
         // Column 4 (e8m0=255) must propagate NaN on every active row.
         for (0..A) |r| {
             try std.testing.expect(std.math.isNan(qs.bf16ToF32(grp_u32[r * N + 4])));
         }
-        const sc_ref_bits = by_sc_ref.sliceAs(u32, T * N).?;
-        const sc_u32_bits = by_sc_u32.sliceAs(u32, T * N).?;
+        const sc_ref = try op_y_sc_ref.logical(f32);
+        const sc_u32 = try op_y_sc_u32.logical(f32);
+        const sc_ref_bits = std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(sc_ref));
+        const sc_u32_bits = std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(sc_u32));
         try std.testing.expectEqualSlices(u32, sc_ref_bits, sc_u32_bits);
+        try markChecked(op_y_grp_ref);
+        try markChecked(op_y_grp_u8);
+        try markChecked(op_y_grp_u32);
+        try markChecked(op_y_sc_ref);
+        try markChecked(op_y_sc_u32);
+        try case.finish();
     }
     std.debug.print("[nax_int8_mxfp4_split] 0-ULP bit-exact parity + occupancy gate passed across dense, GEMV, and skewed MoE\n", .{});
 }

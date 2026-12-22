@@ -3,6 +3,7 @@
 // Lane merge adapted from TensorFold (https://github.com/ashhart/TensorFold, Copyright (c) 2026 TensorFold contributors, MIT).
 // See packages/groups/attn/NOTICE.
 
+#include "qs_kernel.h"
 #include <metal_stdlib>
 #include <metal_simdgroup>
 

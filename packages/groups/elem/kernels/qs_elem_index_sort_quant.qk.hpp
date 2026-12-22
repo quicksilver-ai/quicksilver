@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // quickgroup-elem Slice 4: Take, Put, ScatterAdd, Sort, Affine Quant/Dequant, PRNG, GatherMM/QMM Metal kernels.
 // Moved verbatim from src/metal/qs_elem_ops.metal.
+#include "qs_kernel.h"
 #include <metal_stdlib>
 #include <metal_math>
 
@@ -568,14 +569,67 @@ inline uint qs_word(uint2 key, uint index, uint count) {
     }
     return index<split?x:y;
 }
+inline float qs_unit_clamped(uint2 key, uint i, uint count, float upper) {
+    return metal::min(float(qs_word(key, i, count)) * 0x1p-32f, upper);
+}
 inline float qs_unit(uint2 key, uint i, uint count) {
-    return min(float(qs_word(key,i,count))*0x1p-32f,0x1.fffffep-1f);
+    return qs_unit_clamped(key, i, count, 0x1.fffffep-1f);
+}
+
+// Stock MLX random.cpp:124-157: cast bounds to T, clamp u to below_one<T>(),
+// then compute range = hi - lo, scaled = range * u, val = scaled + lo in T
+// without FMA contraction.
+inline float qs_uniform_f32(
+    uint2 key,
+    uint tid,
+    uint total,
+    const device float* lo_p,
+    const device float* hi_p,
+    uint flags) {
+    const float u = qs_unit(key, tid, total);
+    const float lo = ((flags & 1u) != 0u) ? lo_p[0] : lo_p[tid];
+    const float hi = ((flags & 2u) != 0u) ? hi_p[0] : hi_p[tid];
+    volatile float range = hi - lo;
+    volatile float scaled = range * u;
+    return scaled + lo;
+}
+
+template <typename T>
+inline T qs_uniform_narrow(
+    uint2 key,
+    uint tid,
+    uint total,
+    float upper,
+    const device T* lo_p,
+    const device T* hi_p,
+    uint flags) {
+    const T u = T(qs_unit_clamped(key, tid, total, upper));
+    const T lo = ((flags & 1u) != 0u) ? lo_p[0] : lo_p[tid];
+    const T hi = ((flags & 2u) != 0u) ? hi_p[0] : hi_p[tid];
+    const T range = T(float(hi) - float(lo));
+    const T scaled = T(float(range) * float(u));
+    return T(float(scaled) + float(lo));
+}
+
+// Stock MLX random.h:107-110 + random.cpp:219-231:
+// Host pre-rounds loc_t and applied_scale_t = T(sqrt(2)) * T(scale) in T (flags bit 0 = loc != 0).
+// Device casts erfinv sample to T, multiplies by applied_scale_t in T, and adds loc_t in T when flags & 1.
+inline float qs_normal_f32(float sample_f, float loc_f, float applied_scale_f, uint flags) {
+    volatile float scaled = applied_scale_f * sample_f;
+    return ((flags & 1u) != 0u) ? (loc_f + scaled) : scaled;
+}
+
+template <typename T>
+inline T qs_normal_narrow(float sample_f, float loc_t_f32, float applied_scale_t_f32, uint flags) {
+    const T sample_t = T(sample_f);
+    const T scaled = T(applied_scale_t_f32 * float(sample_t));
+    return ((flags & 1u) != 0u) ? T(loc_t_f32 + float(scaled)) : scaled;
 }
 
 // MLX erf.h, covered by the license above.
 inline float qs_erfinv(float a) {
   auto t = metal::fma(a, 0.0f - a, 1.0f);
-  t = metal::log(t);
+  t = metal::precise::log(t);
   float p;
   if (metal::abs(t) > 6.125f) { // maximum ulp error = 2.35793
     p = 3.03697567e-10f; //  0x1.4deb44p-32
@@ -613,8 +667,8 @@ struct QsRandomParams {
 
 kernel void qs_threefry_gen(
     const device uint* key_buf [[buffer(0)]],
-    const device float* lo_buf [[buffer(1)]],
-    const device float* hi_buf [[buffer(2)]],
+    const device uchar* lo_buf [[buffer(1)]],
+    const device uchar* hi_buf [[buffer(2)]],
     device uchar* out          [[buffer(3)]],
     constant QsRandomParams& p [[buffer(4)]],
     uint tid                   [[thread_position_in_grid]]) {
@@ -629,22 +683,36 @@ kernel void qs_threefry_gen(
         else reinterpret_cast<device uint*>(out)[tid]=word;
     } else if (p.mode == 1u) { // uniform
         if (tid >= p.total) return;
-        const float u = qs_unit(key,tid,p.total);
-        const float lo = ((p.flags & 1u) != 0u) ? lo_buf[0] : lo_buf[tid];
-        const float hi = ((p.flags & 2u) != 0u) ? hi_buf[0] : hi_buf[tid];
-        volatile float scaled = (hi - lo) * u;
-        const float val = scaled + lo;
-        if (p.dt == 10u) (reinterpret_cast<device float*>(out))[tid] = val;
-        else if (p.dt == 11u) (reinterpret_cast<device bfloat16_t*>(out))[tid] = bfloat16_t(val);
-        else if (p.dt == 9u) (reinterpret_cast<device half*>(out))[tid] = half(val);
-    } else if (p.mode == 2u) {
-        if (tid>=p.total) return;
-        const float sample=qs_erfinv(2.f*qs_unit(key,tid,p.total)-0x1.fffffep-1f);
-        volatile float scaled=(1.4142135623730951f*p.scale)*sample;
-        float z=p.loc+scaled;
-        if(p.dt==10u) reinterpret_cast<device float*>(out)[tid]=z;
-        else if(p.dt==11u) reinterpret_cast<device bfloat16_t*>(out)[tid]=bfloat16_t(z);
-        else reinterpret_cast<device half*>(out)[tid]=half(z);
+        if (p.dt == 10u) {
+            reinterpret_cast<device float*>(out)[tid] = qs_uniform_f32(
+                key, tid, p.total,
+                reinterpret_cast<const device float*>(lo_buf),
+                reinterpret_cast<const device float*>(hi_buf),
+                p.flags);
+        } else if (p.dt == 11u) {
+            reinterpret_cast<device bfloat16_t*>(out)[tid] = qs_uniform_narrow<bfloat16_t>(
+                key, tid, p.total, float(as_type<bfloat16_t>(ushort(0x3f7fu))),
+                reinterpret_cast<const device bfloat16_t*>(lo_buf),
+                reinterpret_cast<const device bfloat16_t*>(hi_buf),
+                p.flags);
+        } else if (p.dt == 9u) {
+            reinterpret_cast<device half*>(out)[tid] = qs_uniform_narrow<half>(
+                key, tid, p.total, float(as_type<half>(ushort(0x3bffu))),
+                reinterpret_cast<const device half*>(lo_buf),
+                reinterpret_cast<const device half*>(hi_buf),
+                p.flags);
+        }
+    } else if (p.mode == 2u) { // normal
+        if (tid >= p.total) return;
+        volatile float u2 = 2.0f * qs_unit(key, tid, p.total);
+        const float sample = qs_erfinv(u2 - 0x1.fffffep-1f);
+        if (p.dt == 10u) {
+            reinterpret_cast<device float*>(out)[tid] = qs_normal_f32(sample, p.loc, p.scale, p.flags);
+        } else if (p.dt == 11u) {
+            reinterpret_cast<device bfloat16_t*>(out)[tid] = qs_normal_narrow<bfloat16_t>(sample, p.loc, p.scale, p.flags);
+        } else {
+            reinterpret_cast<device half*>(out)[tid] = qs_normal_narrow<half>(sample, p.loc, p.scale, p.flags);
+        }
     } else if (p.mode == 3u) { // randint
         if (tid >= p.total) return;
 

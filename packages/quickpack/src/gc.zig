@@ -3,6 +3,7 @@
 //! pinned slots, and slots with unknown or incomplete metadata.
 const std = @import("std");
 const fsopen = @import("fsopen");
+const activation = @import("activation.zig");
 const store_mod = @import("store.zig");
 const Allocator = std.mem.Allocator;
 const history = ".qpk-history";
@@ -106,6 +107,12 @@ fn inspect(a: Allocator, path: [:0]const u8) !Slot {
     return slot;
 }
 
+fn sweepTrashNonFatal(a: Allocator, dir_fd: fsopen.Fd) void {
+    _ = activation.sweepTrash(a, dir_fd) catch |err| {
+        std.debug.print("qpk gc: warning: failed to sweep trash in '{s}': {s}\n", .{ history, @errorName(err) });
+    };
+}
+
 pub fn collect(allocator: Allocator, io: std.Io, dry_run: bool) !Report {
     var gen = try @import("fetcher.zig").openGeneration(allocator, io);
     defer gen.deinit();
@@ -114,7 +121,30 @@ pub fn collect(allocator: Allocator, io: std.Io, dry_run: bool) !Report {
     const a = arena.allocator();
     const ty = try kind(a, history) orelse return .{};
     if (ty != .directory) return error.InvalidHistory;
-    // No active pointer, no safe basis for deleting history.
+
+    var dir = try fsopen.openDir(a, fsopen.CWD, history, .{ .source = .project, .max_bytes = 0 });
+    defer dir.close();
+
+    // Sweep leftover `.trash-*` entries before live-store checks; sweep errors are reported, not fatal.
+    if (!dry_run) sweepTrashNonFatal(a, dir.fd);
+
+    var slots: Slots = .empty;
+    {
+        var it = try fsopen.iterate(a, dir.fd);
+        defer it.deinit();
+        while (try it.next()) |entry| {
+            if (entry.kind != .directory or !validId(entry.name)) continue;
+            const id = try a.dupe(u8, entry.name);
+            const path = try child(a, history, id);
+            try slots.put(a, id, try inspect(a, path));
+        }
+    }
+
+    // Whenever no valid `qpk-*` slot exists (missing live store or live store with no
+    // `.qpk-previous`, e.g. `init` + `runtime use`), return the report with exit 0.
+    if (slots.count() == 0) return .{};
+
+    // No active pointer, no safe basis for deleting history slots.
     var opened_live = try store_mod.Store.open(a, ".", .live);
     defer opened_live.deinit(a);
     const live_st = switch (opened_live) {
@@ -133,17 +163,6 @@ pub fn collect(allocator: Allocator, io: std.Io, dry_run: bool) !Report {
         },
     };
     const head = try previousAt(a, live_st.fd) orelse return error.MissingActiveGeneration;
-    var slots: Slots = .empty;
-    var dir = try fsopen.openDir(a, fsopen.CWD, history, .{ .source = .project, .max_bytes = 0 });
-    defer dir.close();
-    var it = try fsopen.iterate(a, dir.fd);
-    defer it.deinit();
-    while (try it.next()) |entry| {
-        if (entry.kind != .directory or !validId(entry.name)) continue;
-        const id = try a.dupe(u8, entry.name);
-        const path = try child(a, history, id);
-        try slots.put(a, id, try inspect(a, path));
-    }
     // Complete all checks and mark every protected chain before unlinking.
     try protect(&slots, head);
     var roots = slots.iterator();
@@ -163,10 +182,11 @@ pub fn collect(allocator: Allocator, io: std.Io, dry_run: bool) !Report {
             std.debug.print("qpk gc: note: ignoring legacy {s}/store/.pin; pins now live at {s}/.pin\n", .{ slot.path, slot.path });
         }
         if (!dry_run) {
-            try std.Io.Dir.cwd().deleteTree(io, slot.path);
+            try activation.trashSlot(a, dir.fd, entry.key_ptr.*, dir.fd);
             report.removed += 1;
         }
         std.debug.print("qpk gc: {s} {s}\n", .{ if (dry_run) "would remove" else "removed", slot.path });
     }
+    if (!dry_run and report.removed > 0) sweepTrashNonFatal(a, dir.fd);
     return report;
 }

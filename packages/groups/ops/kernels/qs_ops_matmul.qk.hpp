@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Single-owner deterministic BF16 / Q4-G64 / Q2-G64 GEMM & GEMV kernels
 // (migrated verbatim from src/metal/qs_ops.metal).
+#include "qs_kernel.h"
 #include <metal_stdlib>
 #include <metal_math>
 #include <metal_simdgroup>

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // quickgroup-elem Slice 5: RoPE, Conv1D, MatmulGen, Masked SDPA, FP8, GatedDelta, LayerNorm, IntervalMM/QQ Metal kernels.
 // Moved verbatim from src/metal/qs_elem_ops.metal.
+#include "qs_kernel.h"
 #include <metal_stdlib>
 #include <metal_math>
 

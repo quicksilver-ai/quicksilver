@@ -2,12 +2,16 @@
 //! `quickgroup-elem` — Single-owner Metal elementwise kernel group.
 
 const std = @import("std");
+const common_header = @import("quickgroup_common_header");
 
 pub const UNARY_BINARY_MSL: []const u8 = @embedFile("kernels/qs_elem_unary_binary.qk.hpp");
-pub const MOVEMENT_MSL: []const u8 = @embedFile("kernels/qs_elem_movement.qk.hpp");
+pub const MOVEMENT_SOURCE: []const u8 = @embedFile("kernels/qs_elem_movement.qk.hpp");
+pub const MOVEMENT_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, MOVEMENT_SOURCE);
 pub const REDUCE_TILE_MSL: []const u8 = @embedFile("kernels/qs_elem_reduce_tile.qk.hpp");
-pub const INDEX_SORT_QUANT_MSL: []const u8 = @embedFile("kernels/qs_elem_index_sort_quant.qk.hpp");
-pub const NN_SDPA_MSL: []const u8 = @embedFile("kernels/qs_elem_nn_sdpa.qk.hpp");
+pub const INDEX_SORT_QUANT_SOURCE: []const u8 = @embedFile("kernels/qs_elem_index_sort_quant.qk.hpp");
+pub const INDEX_SORT_QUANT_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, INDEX_SORT_QUANT_SOURCE);
+pub const NN_SDPA_SOURCE: []const u8 = @embedFile("kernels/qs_elem_nn_sdpa.qk.hpp");
+pub const NN_SDPA_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, NN_SDPA_SOURCE);
 pub const BACKENDS_MANIFEST: []const u8 = @embedFile("backends.tsv");
 pub const PACKAGE_MANIFEST: []const u8 = @embedFile("quickpack.yaml");
 

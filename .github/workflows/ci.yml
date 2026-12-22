@@ -9,8 +9,11 @@ name: Quicksilver CI
   merge_group:
     types: [checks_requested]
 
+# Pushes to main share one group: the running build finishes, and only the newest merge waits behind it.
+# GitHub cancels a waiting build when a newer merge replaces it. cancel-in-progress stays false for pushes,
+# so frequent merges cannot starve main of a finished build.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'merge_group' && github.ref) || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || ((github.event_name == 'merge_group' || github.event_name == 'push') && github.ref) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -21,18 +24,44 @@ defaults:
     shell: bash -eo pipefail {0}
 
 jobs:
+  ci-plan:
+    name: Plan CI parts from changed paths
+    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    outputs:
+      docs_only: ${{ steps.plan.outputs.docs_only }}
+      run_builds: ${{ steps.plan.outputs.run_builds }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Decide docs-only skip vs full CI builds (fail-closed)
+        id: plan
+        run: |
+          python3 -I scripts/ci/ci-path-router.py \
+            --event "${{ github.event_name }}" \
+            --base "${{ github.event.pull_request.base.sha }}" \
+            --head "${{ github.event.pull_request.head.sha }}" \
+            --github-output "$GITHUB_OUTPUT"
+
   route:
-    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
+    needs: [ci-plan]
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.ci-plan.outputs.run_builds == 'true' }}
     uses: ./.github/workflows/darkbloom-route.yml
     permissions: {}
     with:
       require-darkbloom: false
       lanes: |
-        build-and-test-macos macos_arm64 xcode-27
+        macos-qpk macos_arm64 xcode-27
+        macos-cpu macos_arm64 xcode-27
+        macos-gpu macos_arm64 xcode-27
 
   seed-mlx-wheel:
     name: Seed pinned stock MLX wheel
-    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
+    needs: [ci-plan]
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.ci-plan.outputs.run_builds == 'true' }}
     timeout-minutes: 10
     runs-on: ubuntu-24.04
     steps:
@@ -70,6 +99,7 @@ jobs:
 
   pr-fast-gate:
     name: Fast host gate (Linux)
+    needs: [ci-plan]
     if: github.event_name == 'pull_request'
     timeout-minutes: 10
     runs-on: ubuntu-24.04
@@ -77,6 +107,7 @@ jobs:
       run_e_checks: ${{ steps.pkg-graph-trigger.outputs.run_e_checks }}
     env:
       QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-pr-fast-gate.tsv
+      CI_DOCS_ONLY: ${{ needs.ci-plan.outputs.docs_only }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -109,11 +140,16 @@ jobs:
           scripts/ci/run-test scripts/check-kernel-owners.py
           scripts/ci/run-test --isolated scripts/ci/test-gpu-nax-trigger.py -v
           scripts/ci/run-test --isolated scripts/ci/test-package-graph-trigger.py -v
+          scripts/ci/run-test --isolated scripts/ci/test-ci-path-router.py -v
           scripts/ci/run-test scripts/test-check-gate-runners.py
           scripts/ci/run-test scripts/check-gate-runners.py --check-static
-          zig build zigcheck -Dprecompile-metal=false
-          zig build package-deps-check -Dprecompile-metal=false
-          zig build fsopen-test
+          if [ "${CI_DOCS_ONLY:-false}" = "true" ]; then
+            echo "docs-only PR: skipping zigcheck, package-deps-check, and fsopen-test builds"
+          else
+            zig build zigcheck -Dprecompile-metal=false
+            zig build package-deps-check -Dprecompile-metal=false
+            zig build fsopen-test
+          fi
           scripts/ci/run-test scripts/check-metal-backend-files.sh
 
       - name: Verify gate-runner receipts
@@ -133,7 +169,7 @@ jobs:
     name: Package graph E1-E4 (macOS)
     needs: [route-package-graph, pr-fast-gate]
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || (github.event.pull_request.draft == false && needs.pr-fast-gate.outputs.run_e_checks == 'true')) }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     runs-on: ${{ (needs.route-package-graph.result == 'success' && fromJSON(needs.route-package-graph.outputs.routes)['package-graph']) || 'ubuntu-24.04' }}
     env:
       QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-package-graph.tsv
@@ -171,23 +207,68 @@ jobs:
       - name: Verify gate-runner receipts
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:package-graph --event "${{ github.event_name }}"
 
-  build-and-test-macos:
-    needs: [route, seed-mlx-wheel]
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
-    runs-on: ${{ (needs.route.result == 'success' && needs.seed-mlx-wheel.result == 'success' && fromJSON(needs.route.outputs.routes)['build-and-test-macos']) || 'ubuntu-24.04' }}
+  macos-qpk:
+    name: macOS Quickpack & Quickquant
+    needs: [ci-plan, route]
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.ci-plan.outputs.run_builds == 'true' }}
+    timeout-minutes: 60
+    runs-on: ${{ (needs.route.result == 'success' && fromJSON(needs.route.outputs.routes)['macos-qpk']) || 'ubuntu-24.04' }}
     env:
-      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-build-and-test-macos.tsv
+      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-macos-qpk.tsv
     steps:
-      - name: Verify prerequisite route and seed jobs succeeded
-        env:
-          ROUTE_RESULT: ${{ needs.route.result }}
-          MLX_SEED_RESULT: ${{ needs.seed-mlx-wheel.result }}
-        run: |
-          if [ "$ROUTE_RESULT" != "success" ] || [ "$MLX_SEED_RESULT" != "success" ]; then
-            echo "::error::Prerequisite job failed (route=$ROUTE_RESULT, seed-mlx-wheel=$MLX_SEED_RESULT)"
-            exit 1
-          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
+      - name: Install Zig 0.17.1 and pinned Metal toolchain
+        run: |
+          ZIG_VER="0.17.1"
+          bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
+          tar -xf zig.tar.xz
+          echo "$PWD/zig-aarch64-macos-${ZIG_VER}" >> "$GITHUB_PATH"
+          "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
+          bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
+
+      - name: Native Quickpack package smoke (`test-package-qpk.sh --native`)
+        run: scripts/ci/run-test scripts/test-package-qpk.sh --native
+
+      - name: Build Quickpack (`qpk`) & Quickquant (`qquant`) CLIs
+        run: |
+          zig build qpk -Doptimize=ReleaseFast
+          scripts/ci/run-test scripts/test-qpk-projects.sh
+          scripts/ci/run-test scripts/check-qpk-recovery.sh
+          (cd packages/quickdevice && zig build test cli && python3 test-selection.py)
+          skill_out=$(./zig-out/bin/qpk skill print)
+          test -n "$skill_out"
+          printf '%s\n' "$skill_out" | sed -n '1,5p'
+          ./zig-out/bin/qpk scan src/
+          ./zig-out/bin/qpk scan packages/quickformats
+          (cd packages/backends/quickrdna4 && ../../../zig-out/bin/qpk resolve --endpoint rdna4 --device ../../quickdevice/src/fixtures/gfx1201.yaml)
+          (cd packages/backends/quickmetal && ../../../zig-out/bin/qpk resolve --endpoint metal)
+          zig build qquant -Doptimize=ReleaseFast
+          ./zig-out/bin/qquant --version
+          ./zig-out/bin/qquant formats
+          ./zig-out/bin/qquant plans
+          ./zig-out/bin/qquant bench
+
+      - name: Quickpack patcher differential suite (main push only; full suite runs on every PR in quickpack-linux)
+        if: github.event_name == 'push'
+        run: |
+          zig build qpk-patch-probe
+          scripts/ci/run-test scripts/test-qpk-patch-differential.py ./zig-out/bin/qpk-patch-probe
+
+      - name: Verify gate-runner receipts
+        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:macos-qpk --event "${{ github.event_name }}"
+
+  macos-cpu:
+    name: macOS CPU tests & static checks
+    needs: [ci-plan, route]
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.ci-plan.outputs.run_builds == 'true' }}
+    timeout-minutes: 60
+    runs-on: ${{ (needs.route.result == 'success' && fromJSON(needs.route.outputs.routes)['macos-cpu']) || 'ubuntu-24.04' }}
+    env:
+      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-macos-cpu.tsv
+    steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -215,31 +296,12 @@ jobs:
           scripts/ci/run-test scripts/check-kernel-owners.py
           scripts/ci/run-test --isolated scripts/ci/test-gpu-nax-trigger.py -v
           scripts/ci/run-test --isolated scripts/ci/test-package-graph-trigger.py -v
+          scripts/ci/run-test --isolated scripts/ci/test-ci-path-router.py -v
           scripts/ci/run-test scripts/test-check-gate-runners.py
           scripts/ci/run-test scripts/check-gate-runners.py --check-static
           scripts/ci/run-test scripts/test-vl-d-c04.sh
           scripts/ci/run-test scripts/ci/test-fetch-pinned.sh
           scripts/ci/run-test scripts/ci/test-run-test.sh
-
-      - name: Resolve pinned stock MLX wheel cache path
-        id: mlx-wheel-pin
-        run: |
-          sha=$(bash scripts/ci/fetch-pinned.sh --sha256 mlx-metal)
-          cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir mlx-metal)
-          echo "sha256=${sha}" >> "$GITHUB_OUTPUT"
-          echo "cache_dir=${cache_dir}" >> "$GITHUB_OUTPUT"
-
-      - name: Download seeded stock MLX wheel artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: qs-pinned-mlx-metal-${{ steps.mlx-wheel-pin.outputs.sha256 }}
-          path: ${{ steps.mlx-wheel-pin.outputs.cache_dir }}
-
-      - name: Verify pinned stock MLX wheel offline
-        run: |
-          bash scripts/ci/fetch-pinned.sh --offline mlx-metal "$RUNNER_TEMP/mlx_metal.whl"
-          rm -f "$RUNNER_TEMP/mlx_metal.whl"
-          echo "Verified mlx-metal offline (sha256=${{ steps.mlx-wheel-pin.outputs.sha256 }})"
 
       - name: Materialize pinned quicktok vendor adapter via qpk
         run: |
@@ -274,6 +336,51 @@ jobs:
       - name: Quickserve & Quicktok CLI build & ThreadSanitizer race tests
         run: zig build quickserve quickserve-tsan-test quicktok-tsan-test quickserve-quicktok-test quickserve-quicktok-tsan-test
 
+      - name: Verify gate-runner receipts
+        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:macos-cpu --event "${{ github.event_name }}"
+
+  macos-gpu:
+    name: macOS library, GPU & parity
+    needs: [ci-plan, route, seed-mlx-wheel]
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.ci-plan.outputs.run_builds == 'true' }}
+    timeout-minutes: 60
+    runs-on: ${{ (needs.route.result == 'success' && needs.seed-mlx-wheel.result == 'success' && fromJSON(needs.route.outputs.routes)['macos-gpu']) || 'ubuntu-24.04' }}
+    env:
+      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-macos-gpu.tsv
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Zig 0.17.1 and pinned Metal toolchain
+        run: |
+          ZIG_VER="0.17.1"
+          bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
+          tar -xf zig.tar.xz
+          echo "$PWD/zig-aarch64-macos-${ZIG_VER}" >> "$GITHUB_PATH"
+          "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
+          bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
+
+      - name: Resolve pinned stock MLX wheel cache path
+        id: mlx-wheel-pin
+        run: |
+          sha=$(bash scripts/ci/fetch-pinned.sh --sha256 mlx-metal)
+          cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir mlx-metal)
+          echo "sha256=${sha}" >> "$GITHUB_OUTPUT"
+          echo "cache_dir=${cache_dir}" >> "$GITHUB_OUTPUT"
+
+      - name: Download seeded stock MLX wheel artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: qs-pinned-mlx-metal-${{ steps.mlx-wheel-pin.outputs.sha256 }}
+          path: ${{ steps.mlx-wheel-pin.outputs.cache_dir }}
+
+      - name: Verify pinned stock MLX wheel offline
+        run: |
+          bash scripts/ci/fetch-pinned.sh --offline mlx-metal "$RUNNER_TEMP/mlx_metal.whl"
+          rm -f "$RUNNER_TEMP/mlx_metal.whl"
+          echo "Verified mlx-metal offline (sha256=${{ steps.mlx-wheel-pin.outputs.sha256 }})"
+
       - name: Build `libquicksilver` (`qs_ext_*` C ABI)
         run: zig build lib -Doptimize=ReleaseFast
 
@@ -295,34 +402,6 @@ jobs:
           scripts/ci/run-test scripts/abi/test-check-model.py -v
           clang -x c -c -o "$RUNNER_TEMP/mlx-consumer.o" - <<< 'extern int mlx_add(int); int use(int x) { return mlx_add(x); }'
           scripts/ci/run-test scripts/abi/check-model.py --exports-lib zig-out/lib/libquicksilver.dylib "$RUNNER_TEMP/mlx-consumer.o"
-
-      - name: Native Quickpack package smoke (`test-package-qpk.sh --native`)
-        run: scripts/ci/run-test scripts/test-package-qpk.sh --native
-
-      - name: Build Quickpack (`qpk`) & Quickquant (`qquant`) CLIs
-        run: |
-          zig build qpk -Doptimize=ReleaseFast
-          scripts/ci/run-test scripts/test-qpk-projects.sh
-          scripts/ci/run-test scripts/check-qpk-recovery.sh
-          (cd packages/quickdevice && zig build test cli && python3 test-selection.py)
-          skill_out=$(./zig-out/bin/qpk skill print)
-          test -n "$skill_out"
-          printf '%s\n' "$skill_out" | sed -n '1,5p'
-          ./zig-out/bin/qpk scan src/
-          ./zig-out/bin/qpk scan packages/quickformats
-          (cd packages/backends/quickrdna4 && ../../../zig-out/bin/qpk resolve --endpoint rdna4 --device ../../quickdevice/src/fixtures/gfx1201.yaml)
-          (cd packages/backends/quickmetal && ../../../zig-out/bin/qpk resolve --endpoint metal)
-          zig build qquant -Doptimize=ReleaseFast
-          ./zig-out/bin/qquant --version
-          ./zig-out/bin/qquant formats
-          ./zig-out/bin/qquant plans
-          ./zig-out/bin/qquant bench
-
-      - name: Quickpack patcher differential suite (main push only; full suite runs on every PR in fsopen-linux)
-        if: github.event_name == 'push'
-        run: |
-          zig build qpk-patch-probe
-          scripts/ci/run-test scripts/test-qpk-patch-differential.py ./zig-out/bin/qpk-patch-probe
 
       - name: Build all 4 modular GPU backend extensions (`quickmetal`, `quickcuda`, `quickrdna4`, `quickhip`)
         run: |
@@ -417,14 +496,66 @@ jobs:
           QUICKSILVER_MATH_ORDER=mlx scripts/ci/run-test scripts/check-math-order.sh "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle/lib"
 
       - name: Verify gate-runner receipts
-        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:build-and-test-macos --event "${{ github.event_name }}"
+        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:macos-gpu --event "${{ github.event_name }}"
 
-  fsopen-linux:
-    name: fsopen Linux tests
-    timeout-minutes: 20
+  build-and-test-macos:
+    needs: [ci-plan, route, seed-mlx-wheel, macos-qpk, macos-cpu, macos-gpu]
+    if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every planned macOS part to succeed (fail-closed)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RES_PLAN: ${{ needs.ci-plan.result }}
+          RUN_BUILDS: ${{ needs.ci-plan.outputs.run_builds }}
+          RES_ROUTE: ${{ needs.route.result }}
+          RES_SEED: ${{ needs.seed-mlx-wheel.result }}
+          RES_QPK: ${{ needs.macos-qpk.result }}
+          RES_CPU: ${{ needs.macos-cpu.result }}
+          RES_GPU: ${{ needs.macos-gpu.result }}
+        run: |
+          failed=0
+          echo "  ci-plan: ${RES_PLAN:-missing} (event=${EVENT_NAME}, run_builds=${RUN_BUILDS:-missing})"
+          if [ "$RES_PLAN" != "success" ]; then
+            echo "::error::Prerequisite ci-plan did not succeed (result=${RES_PLAN:-missing})"
+            failed=1
+          fi
+          if [ "$EVENT_NAME" != "pull_request" ] && [ "$RUN_BUILDS" != "true" ]; then
+            echo "::error::Non-PR event '${EVENT_NAME}' must run all builds (run_builds=${RUN_BUILDS:-missing})"
+            failed=1
+          fi
+          if [ "$RUN_BUILDS" != "true" ] && [ "$RUN_BUILDS" != "false" ]; then
+            echo "::error::Invalid ci-plan run_builds flag (${RUN_BUILDS:-missing})"
+            failed=1
+          fi
+          for entry in \
+            "route:${RES_ROUTE}" \
+            "seed-mlx-wheel:${RES_SEED}" \
+            "macos-qpk:${RES_QPK}" \
+            "macos-cpu:${RES_CPU}" \
+            "macos-gpu:${RES_GPU}"; do
+            name="${entry%%:*}"
+            res="${entry#*:}"
+            echo "  ${name}: run_builds=${RUN_BUILDS:-missing} result=${res:-missing}"
+            if [ "$RUN_BUILDS" = "true" ] && [ "$res" != "success" ]; then
+              echo "::error::macOS CI part '${name}' did not succeed (result=${res:-missing})"
+              failed=1
+            elif [ "$RUN_BUILDS" = "false" ] && [ "$res" != "skipped" ] && [ "$res" != "success" ]; then
+              echo "::error::Docs-skipped macOS CI part '${name}' had unexpected result (result=${res:-missing})"
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+  fsopen-core-linux:
+    name: fsopen & ShellCheck (Linux)
+    needs: [ci-plan]
+    if: ${{ needs.ci-plan.outputs.run_builds == 'true' }}
+    timeout-minutes: 15
     runs-on: ubuntu-24.04-arm
     env:
-      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-fsopen-linux.tsv
+      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-fsopen-core-linux.tsv
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -486,7 +617,47 @@ jobs:
           "$sc_dir/shellcheck-v0.12.0/shellcheck" -x "${sh_files[@]}"
           scripts/ci/run-test scripts/ci/test-run-test.sh
 
-      - name: Run Quickpack Linux tests (`quickpack-test`, recovery, acceptance, projects, patcher differential)
+      - name: Verify gate-runner receipts
+        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:fsopen-core-linux --event "${{ github.event_name }}"
+
+  quickpack-linux:
+    name: Quickpack core & recovery (Linux)
+    needs: [ci-plan]
+    if: ${{ needs.ci-plan.outputs.run_builds == 'true' }}
+    timeout-minutes: 15
+    runs-on: ubuntu-24.04-arm
+    env:
+      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-quickpack-linux.tsv
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve pinned Zig cache key (Linux-aarch64)
+        id: zig-pin
+        run: |
+          test "$(uname -s)-$(uname -m)" = "Linux-aarch64"
+          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
+          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
+          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
+          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pinned Zig download (Linux-aarch64)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
+          key: qs-linux-arm64-zig-${{ steps.zig-pin.outputs.zig_sha }}
+
+      - name: Install pinned Zig 0.17.1
+        run: |
+          test "$(uname -s)-$(uname -m)" = "Linux-aarch64"
+          cd "$(mktemp -d "$RUNNER_TEMP/zig.XXXXXX")"
+          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" zig zig.tar.xz
+          tar -xf zig.tar.xz
+          echo "$PWD/zig-aarch64-linux-0.17.1" >> "$GITHUB_PATH"
+          "$PWD/zig-aarch64-linux-0.17.1/zig" version
+
+      - name: Run Quickpack core, recovery, acceptance & patcher differential tests (Linux)
         run: |
           test "$(zig version)" = 0.17.1
           zig build quickpack-test
@@ -494,14 +665,108 @@ jobs:
           scripts/ci/run-test scripts/check-qpk-recovery.sh
           scripts/ci/run-test scripts/check-metal-backend-files.sh
           scripts/ci/run-test scripts/test-qpk-acceptance.sh
-          scripts/ci/run-test scripts/test-qpk-projects.sh
           scripts/ci/run-test scripts/test-qpk-patch-differential.py ./zig-out/bin/qpk-patch-probe
 
       - name: Verify gate-runner receipts
-        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:fsopen-linux --event "${{ github.event_name }}"
+        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:quickpack-linux --event "${{ github.event_name }}"
+
+  quickpack-projects-linux:
+    name: Quickpack project suites (Linux)
+    needs: [ci-plan]
+    if: ${{ needs.ci-plan.outputs.run_builds == 'true' }}
+    timeout-minutes: 20
+    runs-on: ubuntu-24.04-arm
+    env:
+      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-quickpack-projects-linux.tsv
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve pinned Zig cache key (Linux-aarch64)
+        id: zig-pin
+        run: |
+          test "$(uname -s)-$(uname -m)" = "Linux-aarch64"
+          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
+          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
+          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
+          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pinned Zig download (Linux-aarch64)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
+          key: qs-linux-arm64-zig-${{ steps.zig-pin.outputs.zig_sha }}
+
+      - name: Install pinned Zig 0.17.1
+        run: |
+          test "$(uname -s)-$(uname -m)" = "Linux-aarch64"
+          cd "$(mktemp -d "$RUNNER_TEMP/zig.XXXXXX")"
+          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" zig zig.tar.xz
+          tar -xf zig.tar.xz
+          echo "$PWD/zig-aarch64-linux-0.17.1" >> "$GITHUB_PATH"
+          "$PWD/zig-aarch64-linux-0.17.1/zig" version
+
+      - name: Run Quickpack project suites (Linux)
+        run: |
+          test "$(zig version)" = 0.17.1
+          zig build qpk quickdevice -Doptimize=ReleaseFast
+          scripts/ci/run-test scripts/test-qpk-projects.sh
+
+      - name: Verify gate-runner receipts
+        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:quickpack-projects-linux --event "${{ github.event_name }}"
+
+  fsopen-linux:
+    name: fsopen Linux tests
+    needs: [ci-plan, fsopen-core-linux, quickpack-linux, quickpack-projects-linux]
+    if: ${{ always() }}
+    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every planned Linux fsopen & Quickpack part to succeed (fail-closed)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RES_PLAN: ${{ needs.ci-plan.result }}
+          RUN_BUILDS: ${{ needs.ci-plan.outputs.run_builds }}
+          RES_FSOPEN: ${{ needs.fsopen-core-linux.result }}
+          RES_QPK: ${{ needs.quickpack-linux.result }}
+          RES_QPK_PROJECTS: ${{ needs.quickpack-projects-linux.result }}
+        run: |
+          failed=0
+          echo "  ci-plan: ${RES_PLAN:-missing} (event=${EVENT_NAME}, run_builds=${RUN_BUILDS:-missing})"
+          if [ "$RES_PLAN" != "success" ]; then
+            echo "::error::Prerequisite ci-plan did not succeed (result=${RES_PLAN:-missing})"
+            failed=1
+          fi
+          if [ "$EVENT_NAME" != "pull_request" ] && [ "$RUN_BUILDS" != "true" ]; then
+            echo "::error::Non-PR event '${EVENT_NAME}' must run all builds (run_builds=${RUN_BUILDS:-missing})"
+            failed=1
+          fi
+          if [ "$RUN_BUILDS" != "true" ] && [ "$RUN_BUILDS" != "false" ]; then
+            echo "::error::Invalid ci-plan run_builds flag (${RUN_BUILDS:-missing})"
+            failed=1
+          fi
+          for entry in \
+            "fsopen-core-linux:${RES_FSOPEN}" \
+            "quickpack-linux:${RES_QPK}" \
+            "quickpack-projects-linux:${RES_QPK_PROJECTS}"; do
+            name="${entry%%:*}"
+            res="${entry#*:}"
+            echo "  ${name}: run_builds=${RUN_BUILDS:-missing} result=${res:-missing}"
+            if [ "$RUN_BUILDS" = "true" ] && [ "$res" != "success" ]; then
+              echo "::error::Linux CI part '${name}' did not succeed (result=${res:-missing})"
+              failed=1
+            elif [ "$RUN_BUILDS" = "false" ] && [ "$res" != "skipped" ] && [ "$res" != "success" ]; then
+              echo "::error::Docs-skipped Linux CI part '${name}' had unexpected result (result=${res:-missing})"
+              failed=1
+            fi
+          done
+          exit "$failed"
 
   mg1-selftests:
     name: MG-1 checker self-tests (Linux)
+    needs: [ci-plan]
+    if: ${{ needs.ci-plan.outputs.run_builds == 'true' }}
     timeout-minutes: 15
     runs-on: ubuntu-24.04
     env:
