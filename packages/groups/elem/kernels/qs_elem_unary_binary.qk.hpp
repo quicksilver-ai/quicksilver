@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // quickgroup-elem Slice 1: Unary, IsFinite, Binary, Compare, Logical, Cast, CopyStrided Metal kernels.
 // Moved verbatim from src/metal/qs_elem_ops.metal.
-#include <metal_stdlib>
-#include <metal_math>
-
-using namespace metal;
+#include "qs_kernel.h"
 
 typedef bfloat bfloat16_t;
 typedef half float16_t;
@@ -403,8 +400,8 @@ inline float qs_apply_bin_f(float a, float b, uint op) {
         case 2u: return a * b;
         case 3u: return a / b;
         case 4u: return metal::floor(float(T(a / b)));
-        case 5u: return (metal::isnan(a) || metal::isnan(b)) ? NAN : metal::fmax(a, b);
-        case 6u: return (metal::isnan(a) || metal::isnan(b)) ? NAN : metal::fmin(a, b);
+        case 5u: return qs_fmax_mlx_gt(a, b);
+        case 6u: return qs_fmin_mlx_lt(a, b);
         case 7u: return qs_logaddexp(a, b);
         case 8u: return metal::precise::pow(a, b);
         case 9u: {
@@ -550,6 +547,14 @@ kernel void qs_bin_f16(
     if (tid >= p.total) return;
     int64_t oa, ob;
     qs_decode_bcast2(tid, p, oa, ob);
+    if (p.op == 5u) {
+        out[tid] = as_type<half>(qs_fmax_mlx_gt_f16_bits(as_type<ushort>(a[oa]), as_type<ushort>(b[ob])));
+        return;
+    }
+    if (p.op == 6u) {
+        out[tid] = as_type<half>(qs_fmin_mlx_lt_f16_bits(as_type<ushort>(a[oa]), as_type<ushort>(b[ob])));
+        return;
+    }
     out[tid] = half(qs_apply_bin_f<half>(float(a[oa]), float(b[ob]), p.op));
 }
 

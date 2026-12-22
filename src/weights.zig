@@ -39,7 +39,7 @@ pub const SINGLE_MODEL_FILENAME: []const u8 = qf.safetensors_meta.SINGLE_MODEL_F
 /// exact tag read `raw_dtype` or call `dtypeTagToDType(tag)`.
 pub const DTypeTag = qf.DTypeTag;
 
-/// Exact `qs.DType` view of a Safetensors dtype tag, or `null` for FP8/F64.
+/// Exact `qs.DType` view of a Safetensors dtype tag, or `null` for FP8/E8M0/F64.
 pub fn dtypeTagToDType(tag: DTypeTag) ?DType {
     return switch (tag) {
         .bool_ => .bool_,
@@ -54,7 +54,7 @@ pub fn dtypeTagToDType(tag: DTypeTag) ?DType {
         .float16 => .float16,
         .float32 => .float32,
         .bfloat16 => .bfloat16,
-        .f8_e4m3, .f8_e5m2, .float64 => null,
+        .f8_e4m3, .f8_e5m2, .f8_e8m0, .float64 => null,
     };
 }
 
