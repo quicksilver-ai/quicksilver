@@ -1205,5 +1205,319 @@ else
   fail "T7b converted scripts refuse direct /bin/bash invocation" "failed: $t7b_bad"
 fi
 
+# ── #646 (T7 design D1): embedded Python early sys.exit(0) detection ─────────
+# T8: file-level gate requiring every tracked test/check/*_test .sh script
+# (except scripts/ci/test-lib.sh and scripts/ci/test-run-test.sh itself) to run
+# non-background embedded Python heredocs through `qs_run_python_block`.
+check_embedded_python_gate() {
+  local repo_dir="$1"
+  local files_rc=0 files_out="" errs=""
+  files_out="$(git -C "$repo_dir" ls-files '*.sh' 2>&1)" || files_rc=$?
+  if [ "$files_rc" -ne 0 ]; then
+    echo "git ls-files failed (rc=$files_rc): $files_out"
+    return 1
+  fi
+  local targets=""
+  targets="$(grep -E '(^|/)(test-[^/]*|check-[^/]*|[^/]*_test)\.sh$' <<< "$files_out" \
+    | grep -v '^scripts/ci/test-lib\.sh$' \
+    | grep -v '^scripts/ci/test-run-test\.sh$' \
+    | LC_ALL=C sort || true)"
+  if [ -z "$targets" ]; then
+    echo "no tracked test/check/*_test .sh files found in $repo_dir"
+    return 1
+  fi
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    local full="${repo_dir}/${rel}"
+    if [ ! -f "$full" ]; then
+      errs="${errs}${rel}: tracked file missing on disk"$'\n'
+      continue
+    fi
+    local file_err=""
+    file_err="$(awk -v rel="$rel" '
+      BEGIN { in_hd = 0; hd_delim = ""; hd_strip_tabs = 0; bad = "" }
+      {
+        if (in_hd) {
+          line = $0
+          if (hd_strip_tabs) sub(/^\t+/, "", line)
+          if (line == hd_delim) { in_hd = 0; hd_delim = ""; hd_strip_tabs = 0 }
+          next
+        }
+        if ($0 ~ /^[ \t]*#/) next
+        # Detect heredoc start on a non-comment shell line.
+        if (match($0, /<<-?[ \t]*(\x27[A-Za-z_][A-Za-z0-9_]*\x27|"[A-Za-z_][A-Za-z0-9_]*"|[A-Za-z_][A-Za-z0-9_]*)/)) {
+          tok = substr($0, RSTART, RLENGTH)
+          hd_strip_tabs = (substr(tok, 1, 3) == "<<-") ? 1 : 0
+          sub(/^<<-?[ \t]*/, "", tok)
+          gsub(/^[\x27"]|[\x27"]$/, "", tok)
+          hd_delim = tok
+          in_hd = 1
+          # Check whether this command invokes python/python3 via heredoc.
+          if ($0 ~ /(^|[^A-Za-z0-9_])python3?([ \t]|$)/) {
+            # Backgrounded helper daemons (killed on cleanup) do not run to completion.
+            if ($0 ~ /(^|[^&])&[ \t]*(#.*)?$/) next
+            if ($0 !~ /(^|[^A-Za-z0-9_])qs_run_python_block[ \t]+python3?([ \t]|$)/) {
+              bad = bad rel ":" NR ": embedded python heredoc must use qs_run_python_block: " $0 "\n"
+            }
+          }
+        }
+      }
+      END { printf "%s", bad }
+    ' "$full")"
+    if [ -n "$file_err" ]; then
+      errs="${errs}${file_err}"
+    fi
+  done <<< "$targets"
+  if [ -n "$errs" ]; then
+    printf '%s' "$errs"
+    return 1
+  fi
+  return 0
+}
+
+t8_gate_rc=0
+t8_gate_out="$(check_embedded_python_gate "$ROOT" 2>&1)" || t8_gate_rc=$?
+if [ "$t8_gate_rc" -eq 0 ] && [ -z "$t8_gate_out" ]; then
+  pass "T8 file-level gate: every tracked test/check/*_test .sh runs embedded Python heredocs through qs_run_python_block"
+else
+  fail "T8 file-level embedded Python gate" "rc=$t8_gate_rc out=$t8_gate_out"
+fi
+
+# T8c: fixture self-tests for check_embedded_python_gate.
+t8_fx_expect_fail() {
+  local label="$1" dir="$2" rel="$3" needle="$4" content="$5"
+  make_t7_fx "$dir" "$rel" "$content"
+  local rc=0 out=""
+  out="$(check_embedded_python_gate "$dir" 2>&1)" || rc=$?
+  if [ "$rc" -ne 0 ] && grep -Fq "$needle" <<< "$out"; then
+    pass "$label"
+  else
+    fail "$label" "rc=$rc needle=$needle out=$out"
+  fi
+}
+
+t8_fx_expect_pass() {
+  local label="$1" dir="$2" rel="$3" content="$4"
+  make_t7_fx "$dir" "$rel" "$content"
+  local rc=0 out=""
+  out="$(check_embedded_python_gate "$dir" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] && [ -z "$out" ]; then
+    pass "$label"
+  else
+    fail "$label" "rc=$rc out=$out"
+  fi
+}
+
+t8_fx_expect_fail "T8c1 gate refuses raw embedded python3 heredoc" \
+  "$TMP/t8-raw" "scripts/test-raw-py.sh" "must use qs_run_python_block" \
+  $'#!/usr/bin/env bash\nset -euo pipefail\npython3 - <<\'PY\'\nprint("hi")\nPY\n'
+
+t8_fx_expect_fail "T8c2 gate refuses raw python3 heredoc inside command substitution" \
+  "$TMP/t8-subst" "scripts/test-subst-py.sh" "must use qs_run_python_block" \
+  $'#!/usr/bin/env bash\nset -euo pipefail\nX=$(python3 - <<\'PY\'\nprint("hi")\nPY\n)\n'
+
+t8_fx_expect_pass "T8c3 gate accepts qs_run_python_block python3 heredoc" \
+  "$TMP/t8-wrapped" "scripts/test-wrapped-py.sh" \
+  $'#!/usr/bin/env bash\nset -euo pipefail\nqs_run_python_block python3 -I - <<\'PY\'\nprint("hi")\nPY\n'
+
+t8_fx_expect_pass "T8c4 gate allows backgrounded python3 helper daemon" \
+  "$TMP/t8-bg" "scripts/test-bg-py.sh" \
+  $'#!/usr/bin/env bash\nset -euo pipefail\npython3 - <<\'PY\' &\nimport time; time.sleep(1)\nPY\n'
+
+# Build a temp repo mirror sharing the real scripts/ci so real script copies load
+# the real test-lib.sh verbatim without rewriting their preamble.
+mkdir -p "$TMP/d1-repo/scripts"
+ln -s "$ROOT/scripts/ci" "$TMP/d1-repo/scripts/ci"
+
+inject_early_py_exit() {
+  local src="$1" dst="$2"
+  awk '
+    { print }
+    !done && /<<\x27PY\x27/ {
+      print "import sys; sys.exit(0)"
+      done = 1
+    }
+    END { if (!done) exit 2 }
+  ' "$src" > "$dst"
+}
+
+# T8a: real scripts with injected early `sys.exit(0)` must FAIL through run-test.
+for rel in scripts/test-qpk-acceptance.sh scripts/test-qpk-recovery.sh; do
+  dst="$TMP/d1-repo/$rel"
+  inject_early_py_exit "$ROOT/$rel" "$dst"
+  rc_d1=0
+  if [ "$rel" = "scripts/test-qpk-recovery.sh" ]; then
+    out_d1="$("$RUN_TEST" "$dst" /bin/true 2>&1)" || rc_d1=$?
+  else
+    out_d1="$("$RUN_TEST" "$dst" 2>&1)" || rc_d1=$?
+  fi
+  if [ "$rc_d1" -ne 0 ] && grep -Fq "exited 0 without reaching end of block" <<< "$out_d1"; then
+    pass "T8a injected sys.exit(0) in $rel fails closed"
+  else
+    fail "T8a injected sys.exit(0) in $rel fails closed" "rc=${rc_d1} out=${out_d1}"
+  fi
+done
+
+# T8a-dp: test-qpk-device-profile.sh runs qpk/quickdevice setup before its Python heredoc;
+# preserve its real preamble + real Python invocation line with injected early sys.exit(0).
+dp_dst="$TMP/d1-repo/scripts/test-qpk-device-profile.sh"
+awk '
+  /^#!/ || /^set -euo pipefail/ || /^repo=/ || /^# shellcheck/ || /^source "\$repo\/scripts\/ci\/test-lib\.sh"/ {
+    if (!in_py) print
+    next
+  }
+  /python3 .*<<\x27PY\x27/ && !in_py {
+    print "qpk=/bin/true; quickdevice_bin=/bin/true; work=/tmp; qd=/tmp; live_has_nax=0"
+    print
+    print "import sys; sys.exit(0)"
+    in_py = 1
+    next
+  }
+  in_py { print }
+  END { if (!in_py) exit 2 }
+' "$ROOT/scripts/test-qpk-device-profile.sh" > "$dp_dst"
+rc_dp=0
+out_dp="$("$RUN_TEST" "$dp_dst" 2>&1)" || rc_dp=$?
+if [ "$rc_dp" -ne 0 ] && grep -Fq "exited 0 without reaching end of block" <<< "$out_dp"; then
+  pass "T8a injected sys.exit(0) in scripts/test-qpk-device-profile.sh fails closed"
+else
+  fail "T8a injected sys.exit(0) in scripts/test-qpk-device-profile.sh fails closed" "rc=${rc_dp} out=${out_dp}"
+fi
+
+# T8b: qs_run_python_block unit cases (normal pass, command substitution, stdout redirect,
+# top-level sys.exit(0), raise SystemExit(0), try/finally sys.exit(0), os._exit(0),
+# non-zero exit 7 preserved, relative TMPDIR + os.chdir, TMPDIR with spaces, zero leftovers).
+t8_script="$TMP/d1-repo/scripts/test-py-helper.sh"
+cat > "$t8_script" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+source "$TEST_LIB"
+mode="\$1"
+case "\$mode" in
+  ok)
+    qs_run_python_block python3 -I - hello <<'PY'
+import sys
+assert sys.argv[1] == "hello"
+print("PY_OK")
+PY
+    ;;
+  subst)
+    got=\$(qs_run_python_block python3 -I - world <<'PY'
+import sys
+print("SUB_" + sys.argv[1])
+PY
+)
+    echo "GOT=\$got"
+    ;;
+  redir)
+    out_f="\$2"
+    qs_run_python_block python3 -I - > "\$out_f" <<'PY'
+print("REDIR_OK")
+PY
+    ;;
+  chdir)
+    qs_run_python_block python3 -I - <<'PY'
+import os
+os.chdir("/")
+print("CHDIR_OK")
+PY
+    ;;
+  early)
+    qs_run_python_block python3 -I - <<'PY'
+import sys
+sys.exit(0)
+PY
+    ;;
+  system_exit)
+    qs_run_python_block python3 -I - <<'PY'
+raise SystemExit(0)
+PY
+    ;;
+  try_finally)
+    qs_run_python_block python3 -I - <<'PY'
+import sys
+try:
+    sys.exit(0)
+finally:
+    print("FINALLY_RAN")
+PY
+    ;;
+  os_exit)
+    qs_run_python_block python3 -I - <<'PY'
+import os
+os._exit(0)
+PY
+    ;;
+  nonzero)
+    qs_run_python_block python3 -I - <<'PY'
+import sys
+sys.exit(7)
+PY
+    ;;
+esac
+SH
+
+rc_ok=0
+out_ok="$("$RUN_TEST" "$t8_script" ok 2>&1)" || rc_ok=$?
+if [ "$rc_ok" -eq 0 ] && grep -Fq "PY_OK" <<< "$out_ok"; then
+  pass "T8b1 qs_run_python_block passes normal block and preserves stdout/argv"
+else
+  fail "T8b1 qs_run_python_block passes normal block" "rc=${rc_ok} out=${out_ok}"
+fi
+
+rc_sub=0
+out_sub="$("$RUN_TEST" "$t8_script" subst 2>&1)" || rc_sub=$?
+if [ "$rc_sub" -eq 0 ] && grep -Fq "GOT=SUB_world" <<< "$out_sub"; then
+  pass "T8b2 qs_run_python_block works inside command substitution"
+else
+  fail "T8b2 qs_run_python_block works inside command substitution" "rc=${rc_sub} out=${out_sub}"
+fi
+
+rc_rd=0
+out_rd="$("$RUN_TEST" "$t8_script" redir "$TMP/t8_redir.txt" 2>&1)" || rc_rd=$?
+if [ "$rc_rd" -eq 0 ] && [ -f "$TMP/t8_redir.txt" ] && [ "$(cat "$TMP/t8_redir.txt")" = "REDIR_OK" ]; then
+  pass "T8b3 qs_run_python_block preserves stdout redirection"
+else
+  fail "T8b3 qs_run_python_block preserves stdout redirection" "rc=${rc_rd} out=${out_rd}"
+fi
+
+for bad_mode in early system_exit try_finally os_exit; do
+  rc_b=0
+  out_b="$("$RUN_TEST" "$t8_script" "$bad_mode" 2>&1)" || rc_b=$?
+  if [ "$rc_b" -ne 0 ] && grep -Fq "exited 0 without reaching end of block" <<< "$out_b"; then
+    pass "T8b qs_run_python_block refuses $bad_mode"
+  else
+    fail "T8b qs_run_python_block refuses $bad_mode" "rc=${rc_b} out=${out_b}"
+  fi
+done
+
+rc_nz=0
+out_nz="$("$RUN_TEST" "$t8_script" nonzero 2>&1)" || rc_nz=$?
+if [ "$rc_nz" -eq 7 ]; then
+  pass "T8b qs_run_python_block preserves non-zero exit status (7)"
+else
+  fail "T8b qs_run_python_block preserves non-zero exit status (7)" "rc=${rc_nz} out=${out_nz}"
+fi
+
+mkdir -p "$TMP/dir with spaces"
+rc_sp=0
+out_sp="$(TMPDIR="$TMP/dir with spaces" "$RUN_TEST" "$t8_script" ok 2>&1)" || rc_sp=$?
+leftover_sp="$(find "$TMP/dir with spaces" -maxdepth 1 -name 'qs-py-block.*' 2>/dev/null || true)"
+if [ "$rc_sp" -eq 0 ] && grep -Fq "PY_OK" <<< "$out_sp" && [ -z "$leftover_sp" ]; then
+  pass "T8b qs_run_python_block works with spaced TMPDIR and leaves zero temp dirs"
+else
+  fail "T8b qs_run_python_block works with spaced TMPDIR" "rc=${rc_sp} out=${out_sp} leftover=${leftover_sp}"
+fi
+
+mkdir -p "$TMP/reltmp"
+rc_cd=0
+out_cd="$(cd "$TMP" && TMPDIR="./reltmp" "$RUN_TEST" "$t8_script" chdir 2>&1)" || rc_cd=$?
+leftover_cd="$(find "$TMP/reltmp" -maxdepth 1 -name 'qs-py-block.*' 2>/dev/null || true)"
+if [ "$rc_cd" -eq 0 ] && grep -Fq "CHDIR_OK" <<< "$out_cd" && [ -z "$leftover_cd" ]; then
+  pass "T8b qs_run_python_block works with relative TMPDIR + os.chdir and leaves zero temp dirs"
+else
+  fail "T8b qs_run_python_block works with relative TMPDIR + os.chdir" "rc=${rc_cd} out=${out_cd} leftover=${leftover_cd}"
+fi
+
 echo "run-test suite: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]
