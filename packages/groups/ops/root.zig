@@ -6,7 +6,10 @@ const common_header = @import("quickgroup_common_header");
 pub const COPY_MSL: []const u8 = @embedFile("kernels/qs_ops_copy.qk.hpp");
 pub const LAYOUT_MSL: []const u8 = @embedFile("kernels/qs_ops_layout.qk.hpp");
 pub const NORM_REDUCE_SOURCE: []const u8 = @embedFile("kernels/qs_ops_norm_reduce.qk.hpp");
-pub const NORM_REDUCE_MSL: []const u8 = common_header.inlineRopeMathStatic(NORM_REDUCE_SOURCE);
+pub const NORM_REDUCE_MSL: []const u8 = common_header.assembleStaticMsl(
+    common_header.QS_KERNEL_HEADER,
+    NORM_REDUCE_SOURCE,
+);
 pub const MATMUL_MLX_MSL: []const u8 = @embedFile("kernels/qs_ops_matmul_mlx.qk.hpp");
 pub const MATMUL_MSL: []const u8 = @embedFile("kernels/qs_ops_matmul.qk.hpp");
 pub const SDPA_MSL: []const u8 = @embedFile("kernels/qs_ops_sdpa.qk.hpp");

@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // quickgroup-elem Slice 3: CopySlice, Tile, Reduce, Argmax, CumSum/Prod/Max Metal kernels.
 // Moved verbatim from src/metal/qs_elem_ops.metal.
-#include <metal_stdlib>
-#include <metal_math>
-
-using namespace metal;
+#include "qs_kernel.h"
 
 typedef bfloat bfloat16_t;
 typedef half float16_t;
@@ -390,7 +387,7 @@ kernel void qs_cum_axis_f32(
             const float prev = (tid >= off) ? scratch[tid - off] : ident;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid >= off) {
-                scratch[tid] = is_max ? metal::fmax(scratch[tid], prev) : (scratch[tid] + prev);
+                scratch[tid] = is_max ? qs_fmax_mlx_ge(scratch[tid], prev) : (scratch[tid] + prev);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -398,15 +395,15 @@ kernel void qs_cum_axis_f32(
         if (active) {
             float val;
             if (incl) {
-                val = is_max ? metal::fmax(carry, scratch[tid]) : (carry + scratch[tid]);
+                val = is_max ? qs_fmax_mlx_ge(scratch[tid], carry) : (carry + scratch[tid]);
             } else {
                 const float excl_local = (tid == 0u) ? ident : scratch[tid - 1u];
-                val = is_max ? metal::fmax(carry, excl_local) : (carry + excl_local);
+                val = is_max ? qs_fmax_mlx_ge(excl_local, carry) : (carry + excl_local);
             }
             out[base + size_t(k) * stride] = val;
         }
         const float blk_tot = scratch[255];
-        carry = is_max ? metal::fmax(carry, blk_tot) : (carry + blk_tot);
+        carry = is_max ? qs_fmax_mlx_ge(blk_tot, carry) : (carry + blk_tot);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
@@ -442,7 +439,7 @@ kernel void qs_cum_axis_bf16(
             const float prev = (tid >= off) ? scratch[tid - off] : ident;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid >= off) {
-                scratch[tid] = is_max ? metal::fmax(scratch[tid], prev) : (scratch[tid] + prev);
+                scratch[tid] = is_max ? qs_fmax_mlx_ge(scratch[tid], prev) : (scratch[tid] + prev);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -450,14 +447,14 @@ kernel void qs_cum_axis_bf16(
         if (active) {
             float val;
             if (incl) {
-                val = is_max ? metal::fmax(carry, scratch[tid]) : (carry + scratch[tid]);
+                val = is_max ? qs_fmax_mlx_ge(scratch[tid], carry) : (carry + scratch[tid]);
             } else {
                 const float excl_local = (tid == 0u) ? ident : scratch[tid - 1u];
-                val = is_max ? metal::fmax(carry, excl_local) : (carry + excl_local);
+                val = is_max ? qs_fmax_mlx_ge(excl_local, carry) : (carry + excl_local);
             }
             out[base + size_t(k) * stride] = bfloat16_t(val);
         }
-        carry = is_max ? metal::fmax(carry, scratch[255]) : (carry + scratch[255]);
+        carry = is_max ? qs_fmax_mlx_ge(scratch[255], carry) : (carry + scratch[255]);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }

@@ -996,7 +996,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         .{ .src = kg_elem.NN_SDPA_MSL, .fn_z = "qs_elem_rope_bf16", .mode = .precise },
         .{ .src = kg_ops.COPY_MSL, .fn_z = "qs_embed_take_bf16", .mode = .precise },
         .{ .src = kg_ops.LAYOUT_MSL, .fn_z = "qs_elemwise_bf16", .mode = .precise },
-        .{ .src = kg_ops.NORM_REDUCE_MSL, .fn_z = "qs_rms_norm_bf16", .mode = .precise },
+        .{ .src = kg_ops.NORM_REDUCE_MSL, .fn_z = "qs_rms_norm_bf16", .mode = .mlx_safe },
         .{ .src = kg_ops.MATMUL_MLX_MSL, .fn_z = "qs_bf16_mlx_gemv_nt_m1_bf16", .mode = .precise },
         .{ .src = kg_ops.MATMUL_MSL, .fn_z = "qs_bf16_gemm_nt", .mode = .precise },
         .{ .src = kg_ops.MATMUL_MSL, .fn_z = "qs_bf16_gemm_nt", .mode = .fast },

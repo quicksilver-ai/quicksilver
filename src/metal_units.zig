@@ -393,7 +393,7 @@ pub const static_units = [_]Unit{
         .id = .kg_ops_norm_reduce,
         .name = "qs_ops_norm_reduce.qk.hpp",
         .source = kg_ops.NORM_REDUCE_MSL,
-        .modes = &.{.precise},
+        .modes = &.{.mlx_safe},
         .metal_std = .metal3_2,
     },
     .{

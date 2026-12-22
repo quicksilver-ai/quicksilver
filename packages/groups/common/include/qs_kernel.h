@@ -676,9 +676,14 @@ QS_FUNC QS_FORCEINLINE float qs_softplus_f32(float x) { return (x > 20.0f) ? x :
 #endif // __METAL_VERSION__
 
 // Portable bitwise IEEE-754 helpers (NaN check, -Inf constant, unaligned LE f32 read).
+QS_FUNC QS_FORCEINLINE bool qs_isnan_f32_bits(qs_u32 b) {
+    return (b & 0x7FFFFFFFu) > 0x7F800000u;
+}
 QS_FUNC QS_FORCEINLINE bool qs_isnan_f32(float x) {
-    const qs_u32 b = qs_f32_to_bits(x);
-    return ((b & 0x7F800000u) == 0x7F800000u) && ((b & 0x007FFFFFu) != 0u);
+    return qs_isnan_f32_bits(qs_f32_to_bits(x));
+}
+QS_FUNC QS_FORCEINLINE float qs_qnan_f32() {
+    return qs_bits_to_f32(0x7FC00000u);
 }
 QS_FUNC QS_FORCEINLINE float qs_neg_inf_f32() {
     return qs_bits_to_f32(0xFF800000u);
@@ -784,6 +789,66 @@ QS_FUNC QS_FORCEINLINE float qs_simd32_max_precise(float v) {
     v = qs_fmax(v, QS_SHFL_XOR_F32(v, 4u));
     v = qs_fmax(v, QS_SHFL_XOR_F32(v, 2u));
     v = qs_fmax(v, QS_SHFL_XOR_F32(v, 1u));
+    return v;
+}
+
+// Single-owner MLX 0.33.0 float ordering helpers (#922, #1190).
+// Bit-level NaN detection (`qs_isnan_f32_bits`) is safe under all math modes.
+// Under `QS_FAST_MATH` (`-fno-signed-zeros` / `-ffinite-math-only`), comparing on
+// ordered integer keys prevents fast-math from folding `(a >= b) ? a : b` into
+// hardware `fmax`/`fmin` or collapsing `-0.0` and `+0.0`.
+QS_FUNC QS_FORCEINLINE qs_u32 qs_f32_bits_to_order_key(qs_u32 u) {
+    if ((u & 0x7FFFFFFFu) == 0u) return 0x80000000u;
+    return ((u & 0x80000000u) != 0u) ? (~u) : (u ^ 0x80000000u);
+}
+// Maximum matching MLX CumMax::combine(cur, prev) and Reduce Max::operator()(acc, val):
+// propagates canonical quiet NaN; selects first arg `a` on == ties (including -0/+0).
+QS_FUNC QS_FORCEINLINE float qs_fmax_mlx_ge(float a, float b) {
+    const qs_u32 ua = qs_f32_to_bits(a);
+    const qs_u32 ub = qs_f32_to_bits(b);
+    if (qs_isnan_f32_bits(ua) || qs_isnan_f32_bits(ub)) return qs_qnan_f32();
+#if defined(QS_FAST_MATH)
+    return qs_bits_to_f32((qs_f32_bits_to_order_key(ua) >= qs_f32_bits_to_order_key(ub)) ? ua : ub);
+#else
+    return (a >= b) ? a : b;
+#endif
+}
+// Minimum matching MLX CumMin::combine(cur, prev) and Reduce Min::operator()(acc, val):
+// propagates canonical quiet NaN; selects first arg `a` on == ties (including -0/+0).
+QS_FUNC QS_FORCEINLINE float qs_fmin_mlx_le(float a, float b) {
+    const qs_u32 ua = qs_f32_to_bits(a);
+    const qs_u32 ub = qs_f32_to_bits(b);
+    if (qs_isnan_f32_bits(ua) || qs_isnan_f32_bits(ub)) return qs_qnan_f32();
+#if defined(QS_FAST_MATH)
+    return qs_bits_to_f32((qs_f32_bits_to_order_key(ua) <= qs_f32_bits_to_order_key(ub)) ? ua : ub);
+#else
+    return (a <= b) ? a : b;
+#endif
+}
+// Binary elementwise max/min matching MLX binary_ops.h Maximum(a, b) / Minimum(a, b) and clip:
+// propagates canonical quiet NaN; selects second arg `b` on == ties (including -0/+0).
+QS_FUNC QS_FORCEINLINE float qs_fmax_mlx_gt(float a, float b) {
+    return qs_fmax_mlx_ge(b, a);
+}
+QS_FUNC QS_FORCEINLINE float qs_fmin_mlx_lt(float a, float b) {
+    return qs_fmin_mlx_le(b, a);
+}
+// Deterministic 32-lane SIMD max/min (lane 0 output) matching MLX NaN propagation
+// and strict lowest-lane-wins ±0 tie-breaking via ascending-stride shuffle-down.
+QS_FUNC QS_FORCEINLINE float qs_simd32_max_mlx_f32(float v) {
+    v = qs_fmax_mlx_ge(v, QS_SHFL_DOWN_F32(v, 1u));
+    v = qs_fmax_mlx_ge(v, QS_SHFL_DOWN_F32(v, 2u));
+    v = qs_fmax_mlx_ge(v, QS_SHFL_DOWN_F32(v, 4u));
+    v = qs_fmax_mlx_ge(v, QS_SHFL_DOWN_F32(v, 8u));
+    v = qs_fmax_mlx_ge(v, QS_SHFL_DOWN_F32(v, 16u));
+    return v;
+}
+QS_FUNC QS_FORCEINLINE float qs_simd32_min_mlx_f32(float v) {
+    v = qs_fmin_mlx_le(v, QS_SHFL_DOWN_F32(v, 1u));
+    v = qs_fmin_mlx_le(v, QS_SHFL_DOWN_F32(v, 2u));
+    v = qs_fmin_mlx_le(v, QS_SHFL_DOWN_F32(v, 4u));
+    v = qs_fmin_mlx_le(v, QS_SHFL_DOWN_F32(v, 8u));
+    v = qs_fmin_mlx_le(v, QS_SHFL_DOWN_F32(v, 16u));
     return v;
 }
 QS_FUNC QS_FORCEINLINE qs_u32 qs_simd32_or_u32_precise(qs_u32 v) {

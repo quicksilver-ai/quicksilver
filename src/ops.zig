@@ -265,7 +265,7 @@ fn getGroupOpsNormReducePso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]c
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_ops.NORM_REDUCE_MSL,
-        .math_mode = .precise,
+        .math_mode = .mlx_safe,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }

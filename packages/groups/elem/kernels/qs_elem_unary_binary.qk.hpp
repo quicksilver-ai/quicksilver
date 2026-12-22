@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // quickgroup-elem Slice 1: Unary, IsFinite, Binary, Compare, Logical, Cast, CopyStrided Metal kernels.
 // Moved verbatim from src/metal/qs_elem_ops.metal.
-#include <metal_stdlib>
-#include <metal_math>
-
-using namespace metal;
+#include "qs_kernel.h"
 
 typedef bfloat bfloat16_t;
 typedef half float16_t;
@@ -395,8 +392,8 @@ inline float qs_apply_bin_f(float a, float b, uint op) {
         case 2u: return a * b;
         case 3u: return a / b;
         case 4u: return metal::floor(float(T(a / b)));
-        case 5u: return (metal::isnan(a) || metal::isnan(b)) ? NAN : metal::fmax(a, b);
-        case 6u: return (metal::isnan(a) || metal::isnan(b)) ? NAN : metal::fmin(a, b);
+        case 5u: return qs_fmax_mlx_gt(a, b);
+        case 6u: return qs_fmin_mlx_lt(a, b);
         case 7u: return qs_logaddexp(a, b);
         case 8u: return metal::precise::pow(a, b);
         case 9u: {

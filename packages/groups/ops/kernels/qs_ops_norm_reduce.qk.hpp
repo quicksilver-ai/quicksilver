@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Single-owner foundation RMSNorm/RoPE/Reduce/Softmax kernels
 // (migrated verbatim from src/metal/qs_ops.metal).
-#include <metal_stdlib>
-#include <metal_math>
-#include <metal_simdgroup>
-
-using namespace metal;
+#include "qs_kernel.h"
 
 typedef bfloat bfloat16_t;
 typedef half float16_t;
@@ -995,13 +991,13 @@ inline void qs_reduce_small_float_impl(
     } else if (p.op == 2u) {
         float acc = -INFINITY;
         for (uint r = 0; r < R; ++r) {
-            acc = metal::max(acc, float(src[base + size_t(r) * step]));
+            acc = qs_fmax_mlx_ge(acc, float(src[base + size_t(r) * step]));
         }
         res = acc;
     } else if (p.op == 3u) {
         float acc = INFINITY;
         for (uint r = 0; r < R; ++r) {
-            acc = metal::min(acc, float(src[base + size_t(r) * step]));
+            acc = qs_fmin_mlx_le(acc, float(src[base + size_t(r) * step]));
         }
         res = acc;
     } else {
@@ -1058,27 +1054,27 @@ inline void qs_reduce_tree_float_impl(
     } else if (p.op == 2u) {
         float acc = -INFINITY;
         for (uint r = tid; r < R; r += 256u) {
-            acc = metal::max(acc, float(src[base + size_t(r) * step]));
+            acc = qs_fmax_mlx_ge(acc, float(src[base + size_t(r) * step]));
         }
-        const float sg = simd_max(acc);
+        const float sg = qs_simd32_max_mlx_f32(acc);
         if (lane == 0u) sg_buf[sgi] = sg;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0u) {
             float tot = sg_buf[0];
-            for (uint s = 1u; s < 8u; ++s) tot = metal::max(tot, sg_buf[s]);
+            for (uint s = 1u; s < 8u; ++s) tot = qs_fmax_mlx_ge(tot, sg_buf[s]);
             dst[size_t(o) * size_t(p.inner) + size_t(i)] = OutT(tot);
         }
     } else if (p.op == 3u) {
         float acc = INFINITY;
         for (uint r = tid; r < R; r += 256u) {
-            acc = metal::min(acc, float(src[base + size_t(r) * step]));
+            acc = qs_fmin_mlx_le(acc, float(src[base + size_t(r) * step]));
         }
-        const float sg = simd_min(acc);
+        const float sg = qs_simd32_min_mlx_f32(acc);
         if (lane == 0u) sg_buf[sgi] = sg;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0u) {
             float tot = sg_buf[0];
-            for (uint s = 1u; s < 8u; ++s) tot = metal::min(tot, sg_buf[s]);
+            for (uint s = 1u; s < 8u; ++s) tot = qs_fmin_mlx_le(tot, sg_buf[s]);
             dst[size_t(o) * size_t(p.inner) + size_t(i)] = OutT(tot);
         }
     } else {

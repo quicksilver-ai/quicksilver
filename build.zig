@@ -287,6 +287,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .root_source_file = b.path("packages/groups/elem/root.zig"),
         .target = opts.target,
         .optimize = opts.optimize,
+        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod }},
     };
     const kg_elem_mod = if (opts.export_modules)
         b.addModule("quickgroup_elem", kg_elem_create)
@@ -402,6 +403,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .root_source_file = b.path("packages/groups/elem/root.zig"),
             .target = host,
             .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
         });
         const kg_llm_host = b.createModule(.{
             .root_source_file = b.path("packages/groups/llm/root.zig"),

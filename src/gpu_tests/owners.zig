@@ -263,3 +263,171 @@ test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across prec
         try case.finish();
     }
 }
+
+fn isNanF32Bits(bits: u32) bool {
+    return (bits & 0x7FFF_FFFF) > 0x7F80_0000;
+}
+
+fn fmaxMlxGeBitsRef(a_bits: u32, b_bits: u32) u32 {
+    if (isNanF32Bits(a_bits) or isNanF32Bits(b_bits)) return 0x7FC0_0000;
+    const a: f32 = @bitCast(a_bits);
+    const b: f32 = @bitCast(b_bits);
+    return if (a >= b) a_bits else b_bits;
+}
+
+fn fminMlxLeBitsRef(a_bits: u32, b_bits: u32) u32 {
+    if (isNanF32Bits(a_bits) or isNanF32Bits(b_bits)) return 0x7FC0_0000;
+    const a: f32 = @bitCast(a_bits);
+    const b: f32 = @bitCast(b_bits);
+    return if (a <= b) a_bits else b_bits;
+}
+
+fn fmaxMlxGtBitsRef(a_bits: u32, b_bits: u32) u32 {
+    if (isNanF32Bits(a_bits) or isNanF32Bits(b_bits)) return 0x7FC0_0000;
+    const a: f32 = @bitCast(a_bits);
+    const b: f32 = @bitCast(b_bits);
+    return if (a > b) a_bits else b_bits;
+}
+
+fn fminMlxLtBitsRef(a_bits: u32, b_bits: u32) u32 {
+    if (isNanF32Bits(a_bits) or isNanF32Bits(b_bits)) return 0x7FC0_0000;
+    const a: f32 = @bitCast(a_bits);
+    const b: f32 = @bitCast(b_bits);
+    return if (a < b) a_bits else b_bits;
+}
+
+test "gpu: #1190 / #922 owners.zig: qs_kernel.h float ordering and simd32 minmax bit-exact across precise, mlx_safe, and fast" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const modes = [_]qs.types.MathMode{ .precise, .mlx_safe, .fast };
+    const vals = [_]u32{
+        0x0000_0000, // +0.0
+        0x8000_0000, // -0.0
+        0x3F80_0000, // +1.0
+        0xBF80_0000, // -1.0
+        0x4020_0000, // +2.5
+        0xC020_0000, // -2.5
+        0x0080_0000, // +min normal
+        0x8080_0000, // -min normal
+        0x7F80_0000, // +inf
+        0xFF80_0000, // -inf
+        0x7FC0_0000, // +canonical qNaN
+        0x7FC1_0020, // +payload qNaN
+        0xFFC0_0000, // -canonical qNaN
+        0x7F81_0000, // +sNaN
+        0xFF81_0000, // -sNaN
+    };
+    const N = vals.len * vals.len;
+    var pair_a: [N]u32 = undefined;
+    var pair_b: [N]u32 = undefined;
+    var want_4: [N * 4]u32 = undefined;
+    for (vals, 0..) |a, i| {
+        for (vals, 0..) |b, j| {
+            const idx = i * vals.len + j;
+            pair_a[idx] = a;
+            pair_b[idx] = b;
+            want_4[idx * 4 + 0] = fmaxMlxGeBitsRef(a, b);
+            want_4[idx * 4 + 1] = fminMlxLeBitsRef(a, b);
+            want_4[idx * 4 + 2] = fmaxMlxGtBitsRef(a, b);
+            want_4[idx * 4 + 3] = fminMlxLtBitsRef(a, b);
+        }
+    }
+
+    // 8 rows x 32 lanes testing ascending-lane tie-breaks (-0 vs +0) and NaN/inf propagation.
+    const num_rows = 8;
+    var simd_rows: [num_rows * 32]u32 = undefined;
+    var want_simd: [num_rows * 2]u32 = undefined;
+    for (0..32) |lane| {
+        simd_rows[0 * 32 + lane] = 0xBF80_0000; // -1.0
+        simd_rows[1 * 32 + lane] = 0xBF80_0000; // -1.0
+        simd_rows[2 * 32 + lane] = 0x3F80_0000; // +1.0
+        simd_rows[3 * 32 + lane] = 0x3F80_0000; // +1.0
+        simd_rows[4 * 32 + lane] = 0x0000_0000; // +0.0
+        simd_rows[5 * 32 + lane] = 0x3F80_0000; // +1.0
+        simd_rows[6 * 32 + lane] = 0x0000_0000; // +0.0
+        simd_rows[7 * 32 + lane] = 0x7F80_0000; // +inf
+    }
+    // Row 0: lane 1 = -0, lane 2 = +0 -> max must pick lane 1 (-0), killing descending shuffle.
+    simd_rows[0 * 32 + 1] = 0x8000_0000;
+    simd_rows[0 * 32 + 2] = 0x0000_0000;
+    // Row 1: lane 1 = +0, lane 2 = -0 -> max must pick lane 1 (+0).
+    simd_rows[1 * 32 + 1] = 0x0000_0000;
+    simd_rows[1 * 32 + 2] = 0x8000_0000;
+    // Row 2: lane 1 = -0, lane 2 = +0 -> min must pick lane 1 (-0).
+    simd_rows[2 * 32 + 1] = 0x8000_0000;
+    simd_rows[2 * 32 + 2] = 0x0000_0000;
+    // Row 3: lane 1 = +0, lane 2 = -0 -> min must pick lane 1 (+0).
+    simd_rows[3 * 32 + 1] = 0x0000_0000;
+    simd_rows[3 * 32 + 2] = 0x8000_0000;
+    // Row 4: lane 31 = +qNaN -> both max and min must be +qNaN.
+    simd_rows[4 * 32 + 31] = 0x7FC0_0000;
+    // Row 5: lane 0 = -sNaN -> both max and min must be +qNaN.
+    simd_rows[5 * 32 + 0] = 0xFF81_0000;
+    // Row 6: lane 5 = -inf, lane 19 = +inf -> max +inf, min -inf.
+    simd_rows[6 * 32 + 5] = 0xFF80_0000;
+    simd_rows[6 * 32 + 19] = 0x7F80_0000;
+    // Row 7: lane 17 = payload qNaN with +inf/-inf -> both max and min must be +qNaN.
+    simd_rows[7 * 32 + 3] = 0xFF80_0000;
+    simd_rows[7 * 32 + 17] = 0x7FC1_0020;
+
+    for (0..num_rows) |r| {
+        var mx = simd_rows[r * 32 + 0];
+        var mn = simd_rows[r * 32 + 0];
+        for (1..32) |lane| {
+            mx = fmaxMlxGeBitsRef(mx, simd_rows[r * 32 + lane]);
+            mn = fminMlxLeBitsRef(mn, simd_rows[r * 32 + lane]);
+        }
+        want_simd[r * 2 + 0] = mx;
+        want_simd[r * 2 + 1] = mn;
+    }
+
+    for (modes, 0..) |mode, mi| {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1190_0100 + @as(u64, mi) });
+        defer case.deinit();
+
+        const pso_ord = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_probe_float_order_f32",
+            .msl_source = kg_common.OWNER_PROBE_MSL,
+            .math_mode = mode,
+        });
+        const pso_simd = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_probe_simd32_minmax_mlx_f32",
+            .msl_source = kg_common.OWNER_PROBE_MSL,
+            .math_mode = mode,
+        });
+
+        const in_a = try case.input("pair_a", .uint32, &.{N}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = &pair_a } });
+        const in_b = try case.input("pair_b", .uint32, &.{N}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = &pair_b } });
+        const out_4 = try case.output("out_4", .uint32, &.{N * 4}, .{ .layout = .packed_no_contract });
+
+        const in_rows = try case.input("simd_rows", .uint32, &.{num_rows * 32}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = &simd_rows } });
+        const out_simd = try case.output("out_simd", .uint32, &.{num_rows * 2}, .{ .layout = .packed_no_contract });
+
+        const p_pairs: OwnerProbeParams = .{ .count = N };
+        const p_rows: OwnerProbeParams = .{ .count = num_rows };
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+
+        enc.setPipeline(pso_ord);
+        try enc.setTensorReadOnly(in_a.tensor, 0);
+        try enc.setTensorReadOnly(in_b.tensor, 1);
+        try enc.setTensor(out_4.tensor, 2);
+        try enc.setValue(OwnerProbeParams, &p_pairs, 3);
+        try enc.dispatchThreadgroups(.{ (N + 63) / 64, 1, 1 }, .{ 64, 1, 1 });
+
+        enc.setPipeline(pso_simd);
+        try enc.setTensorReadOnly(in_rows.tensor, 0);
+        try enc.setTensor(out_simd.tensor, 1);
+        try enc.setValue(OwnerProbeParams, &p_rows, 2);
+        try enc.dispatchThreadgroups(.{ num_rows, 1, 1 }, .{ 32, 1, 1 });
+
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try out_4.expectEqual(u32, &want_4);
+        try out_simd.expectEqual(u32, &want_simd);
+        try case.finish();
+    }
+}
