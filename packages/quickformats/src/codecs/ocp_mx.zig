@@ -14,19 +14,21 @@ pub fn encodeE2M1(val: f32) u4 {
     if (std.math.isNan(val)) return 0;
     const sign: u4 = if (val < 0.0) 8 else 0;
     const a = @abs(val);
-    const mag: u4 = if (a < 0.25)
+    // Round-to-nearest-even at midpoints (matches Metal `qs_round4`):
+    // even codes (0, 2, 4, 6) absorb exact ties; odd codes (1, 3, 5) yield to even.
+    const mag: u4 = if (a <= 0.25)
         0
     else if (a < 0.75)
         1
-    else if (a < 1.25)
+    else if (a <= 1.25)
         2
     else if (a < 1.75)
         3
-    else if (a < 2.5)
+    else if (a <= 2.5)
         4
     else if (a < 3.5)
         5
-    else if (a < 5.0)
+    else if (a <= 5.0)
         6
     else
         7;
