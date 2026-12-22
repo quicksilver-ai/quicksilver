@@ -8,7 +8,7 @@ const hold_mod = @import("lifecycle/hold.zig");
 pub const Hold = hold_mod.Hold;
 
 pub const MAX_DIMS: usize = op_contract.MAX_DIMS;
-// Single owner is `op_contract.MAX_METAL_BUFFERS`; pinned against `qs_metal_c.QS_METAL_{MAX_BUFFERS,MIN_BUFFER_LEN}` by comptime assert in `src/backend/metal.zig`.
+// Single owner is `op_contract.MAX_METAL_BUFFERS`; pinned against `qs_metal_c.QS_METAL_{MAX_BUFFERS,MIN_BUFFER_LEN,MAX_INLINE_BYTES}` by comptime assert in `src/backend/metal.zig`.
 pub const MAX_METAL_BUFFERS: u32 = @intCast(op_contract.MAX_METAL_BUFFERS);
 pub const MIN_METAL_BUFFER_LEN: usize = 16;
 pub const DEFAULT_MAX_THREADGROUP_THREADS: u32 = 1024;
@@ -145,6 +145,23 @@ pub fn dtypeToTag(self: DType) qf.DTypeTag {
         .float32 => .float32,
         .bfloat16 => .bfloat16,
     };
+}
+
+comptime {
+    if (MAX_DIMS != qf.safetensors_meta.MAX_DIMS) {
+        @compileError("types.MAX_DIMS diverged from quickformats.safetensors_meta.MAX_DIMS");
+    }
+    for (std.enums.values(DType)) |dt| {
+        const tag = dtypeToTag(dt);
+        if (dt.byteSize() != tag.byteSize()) {
+            @compileError("DType.byteSize() diverged from quickformats.DTypeTag.byteSize()");
+        }
+        const roundtrip = qf.DTypeTag.parse(tag.name()) orelse
+            @compileError("quickformats.DTypeTag.parse rejected DTypeTag.name()");
+        if (roundtrip != tag) {
+            @compileError("quickformats.DTypeTag.parse(name) round-trip mismatch");
+        }
+    }
 }
 
 /// Half-open host virtual byte interval `[lo, hi)` (`lo < hi`) for overlap-aware alias tracking.

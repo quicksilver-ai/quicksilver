@@ -11,6 +11,9 @@ pub const Error = error{
 
 pub const MAX_HEADER_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_DIMS: usize = 8;
+pub const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
+pub const INDEX_FILENAME: []const u8 = "model.safetensors.index.json";
+pub const SINGLE_MODEL_FILENAME: []const u8 = "model.safetensors";
 
 /// Raw Safetensors dtype tag, including FP8 and F64 storage types that core
 /// tensor dtypes may not represent directly.
@@ -32,25 +35,8 @@ pub const DTypeTag = enum {
     float64,
 
     pub fn parse(tag: []const u8) ?DTypeTag {
-        const table = [_]struct { name: []const u8, tag: DTypeTag }{
-            .{ .name = "BOOL", .tag = .bool_ },
-            .{ .name = "U8", .tag = .uint8 },
-            .{ .name = "I8", .tag = .int8 },
-            .{ .name = "U16", .tag = .uint16 },
-            .{ .name = "I16", .tag = .int16 },
-            .{ .name = "F16", .tag = .float16 },
-            .{ .name = "BF16", .tag = .bfloat16 },
-            .{ .name = "F8_E4M3", .tag = .f8_e4m3 },
-            .{ .name = "F8_E5M2", .tag = .f8_e5m2 },
-            .{ .name = "U32", .tag = .uint32 },
-            .{ .name = "I32", .tag = .int32 },
-            .{ .name = "F32", .tag = .float32 },
-            .{ .name = "U64", .tag = .uint64 },
-            .{ .name = "I64", .tag = .int64 },
-            .{ .name = "F64", .tag = .float64 },
-        };
-        for (table) |entry| {
-            if (std.mem.eql(u8, tag, entry.name)) return entry.tag;
+        for (std.enums.values(DTypeTag)) |val| {
+            if (std.mem.eql(u8, tag, val.name())) return val;
         }
         return null;
     }

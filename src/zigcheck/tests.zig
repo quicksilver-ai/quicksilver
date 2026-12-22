@@ -2411,8 +2411,8 @@ test "OG-1..OG-4 enforce owner gate, residency ownership, commit path, and Hold 
             \\
         ;
         const ok_buf =
-            \\const BufferHold = struct { x: u32 };
-            \\const WrapEntry = struct { x: u32 };
+            \\const GpuHold = struct { x: u32 };
+            \\const MappedBacking = struct { x: u32 };
             \\
         ;
         try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", bad_mlx, &rows, NO_ALLOW, &st, &r);
@@ -2433,8 +2433,8 @@ test "OG-1..OG-4 enforce owner gate, residency ownership, commit path, and Hold 
             \\
         ;
         const ok_buf =
-            \\const BufferHold = struct { x: u32 };
-            \\const WrapEntry = struct { x: u32 };
+            \\const GpuHold = struct { x: u32 };
+            \\const MappedBacking = struct { x: u32 };
             \\
         ;
         try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", renamed_mlx, &rows, NO_ALLOW, &st, &r);
@@ -3358,12 +3358,12 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     // 6 OUT-W writer entries (#369) + 6 production raw path-op FS-N entries (#909).
     try std.testing.expectEqual(@as(usize, 12), temp_follow_up_count);
 
-    // FS-N5 whole-repo extern gate invariants (39 allow rows after plugin_boundary consolidation + diag proc_pid_rusage, 12 follow-up #909 rows, 2 owner rows).
+    // FS-N5 whole-repo extern gate invariants (35 allow rows after observe.zig + objc_pool.zig owner rows, 12 follow-up #909 rows, 4 owner rows).
     try std.testing.expectEqual(@as(usize, 1), fsn5_live.scope.len);
     try std.testing.expectEqualStrings("", fsn5_live.scope[0]);
     try std.testing.expect(!fsn5_live.include_tests);
-    try std.testing.expectEqual(@as(usize, 2), fsn5_live.rule.extern_gate.owner_rows.len);
-    try std.testing.expectEqual(@as(usize, 39), fsn5_live.allow.len);
+    try std.testing.expectEqual(@as(usize, 4), fsn5_live.rule.extern_gate.owner_rows.len);
+    try std.testing.expectEqual(@as(usize, 35), fsn5_live.allow.len);
     var fsn5_follow_up_count: usize = 0;
     for (fsn5_live.allow) |al| {
         try std.testing.expect(al.name != null and al.name.?.len > 0);
@@ -4514,6 +4514,8 @@ fn runExternGateFixture(
         .{ .path = "src/backend/registry.zig", .src = "pub const X = 0;\n" },
         .{ .path = "src/backend/backend.zig", .src = "pub const X = 0;\n" },
         .{ .path = "src/backend/metal.zig", .src = "pub extern \"c\" fn qs_buffer_create() void;\n" },
+        .{ .path = "packages/quickdevice/src/observe.zig", .src = "const c_ffi = struct { pub extern \"c\" fn qd_observe(p: ?*anyopaque) c_int; };\n" },
+        .{ .path = "packages/quickdevice/src/objc_pool.zig", .src = "const raw_pool = struct { extern \"c\" fn objc_autoreleasePoolPush() ?*anyopaque; };\n" },
         .{ .path = "src/plugin_boundary.zig", .src = "extern \"c\" fn dlopen(p: [*:0]const u8, f: c_int) ?*anyopaque;\n" },
     };
 
@@ -6601,4 +6603,708 @@ test "STDIO-1: refuses positional writers on stdout/stderr (direct, aliased, @fi
         defer rep.deinit(a);
         try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
     }
+}
+
+// ── Test 26: Rule EP-1 (error_path_coverage) trigger, binding, spread, listing, ratchet, and negative run ──
+
+fn runEp1MultiFile(
+    a: std.mem.Allocator,
+    files: []const struct { path: []const u8, src: []const u8 },
+    row: zc.Row,
+) !zc.Report {
+    const rows = [_]zc.Row{row};
+    var report: zc.Report = .{};
+    errdefer report.deinit(a);
+    var state = try zc.rules.RunState.init(a, &rows, NO_ALLOW);
+    defer state.deinit(a);
+    for (files) |f| {
+        try zc.rules.checkBytes(a, f.path, f.src, &rows, NO_ALLOW, &state, &report);
+    }
+    try state.finalize(a, &rows, NO_ALLOW, &report);
+    return report;
+}
+
+test "EP-1 trigger: allocator param, self-field allocator, nested folding, and non-triggers" {
+    const a = std.testing.allocator;
+    const base_row: zc.Row = .{
+        .id = "EP-1-test",
+        .added_by = "#962",
+        .scope = &.{"pkg/src/"},
+        .rule = .{
+            .error_path_coverage = .{
+                .package_name = "pkg",
+                .test_roots = &.{"pkg/src/root.zig"},
+                .test_support = &.{"pkg/src/support_test.zig"},
+                .uncovered = &.{},
+            },
+        },
+    };
+
+    const prod_src =
+        \\const std = @import("std");
+        \\const Allocator = std.mem.Allocator;
+        \\const Err = error{Boom};
+        \\pub fn direct(a: std.mem.Allocator) !void { _ = a; }
+        \\pub fn aliasOpt(a: ?Allocator) Err!usize { _ = a; return 0; }
+        \\pub const Holder = struct {
+        \\    allocator: Allocator,
+        \\    pub fn method(self: *Holder) !void { _ = self; }
+        \\};
+        \\pub const SelfAlias = struct {
+        \\    const Self = @This();
+        \\    alloc: std.mem.Allocator,
+        \\    pub fn work(self: *Self) !void { _ = self; }
+        \\};
+        \\pub fn noError(a: Allocator) void { _ = a; }
+        \\pub fn anyAlloc(a: anytype) !void { _ = a; }
+        \\pub fn outerFolded(x: u8) !void {
+        \\    const Hooks = struct {
+        \\        fn enter(a: Allocator) !void { _ = a; }
+        \\    };
+        \\    _ = x;
+        \\    _ = Hooks;
+        \\}
+        \\pub fn collectNameTokens(tree: u8) !void {
+        \\    const CollectHooks = struct {
+        \\        pub fn enter(a: std.mem.Allocator) !void { _ = a; }
+        \\    };
+        \\    _ = tree;
+        \\    _ = CollectHooks;
+        \\}
+        \\test "fn inside test block is never a unit" {
+        \\    const T = struct {
+        \\        fn helper(a: Allocator) !void { _ = a; }
+        \\    };
+        \\    _ = T;
+        \\}
+        \\
+    ;
+    const support_src =
+        \\const std = @import("std");
+        \\pub fn fixtureHelper(a: std.mem.Allocator) !void { _ = a; }
+        \\
+    ;
+    var r = try runEp1MultiFile(a, &.{
+        .{ .path = "pkg/src/root.zig", .src = prod_src },
+        .{ .path = "pkg/src/support_test.zig", .src = support_src },
+    }, base_row);
+    defer r.deinit(a);
+
+    // Expect exactly 6 uncovered units: direct, aliasOpt, Holder.method, SelfAlias.work,
+    // outerFolded, collectNameTokens (NOT noError, anyAlloc, test-block helper, or support_test.zig).
+    try std.testing.expectEqual(@as(usize, 6), r.findings.items.len);
+    const want = [_][]const u8{
+        "direct",
+        "aliasOpt",
+        "Holder.method",
+        "SelfAlias.work",
+        "outerFolded",
+        "collectNameTokens",
+    };
+    for (want) |w| {
+        var found = false;
+        for (r.findings.items) |f| {
+            if (std.mem.eql(u8, f.row_id, "EP-1-test") and std.mem.eql(u8, f.decl, w)) {
+                found = true;
+                break;
+            }
+        }
+        try std.testing.expect(found);
+    }
+}
+
+test "EP-1 coverage & binding: callee forms, manifest clone collisions, spread, and negative mutations" {
+    const a = std.testing.allocator;
+    const base_row: zc.Row = .{
+        .id = "EP-1-test",
+        .added_by = "#962",
+        .scope = &.{"pkg/src/"},
+        .rule = .{
+            .error_path_coverage = .{
+                .package_name = "pkg",
+                .test_roots = &.{"pkg/src/a.zig"},
+                .uncovered = &.{},
+            },
+        },
+    };
+
+    // 1. Accepted forms: file-scope alias, test-local alias, direct @import("qsgate").run,
+    //    unique method form, qualified form for colliding clones, pass-by-name runParse + same-file spread.
+    const ok_src =
+        \\const std = @import("std");
+        \\const gate = @import("qsgate");
+        \\pub fn leaf(a: std.mem.Allocator) !void { _ = a; }
+        \\pub fn mid(a: std.mem.Allocator) !void { try leaf(a); }
+        \\pub fn top(a: std.mem.Allocator) !void { try mid(a); }
+        \\pub fn runParse(a: std.mem.Allocator) !void { try top(a); }
+        \\pub const Unique = struct {
+        \\    pub fn solo(self: *@This(), a: std.mem.Allocator) !void { _ = self; _ = a; }
+        \\};
+        \\pub const EntrypointSpec = struct { pub fn clone(self: *@This(), a: std.mem.Allocator) !void { _ = self; _ = a; } };
+        \\pub const PatchRef = struct { pub fn clone(self: *@This(), a: std.mem.Allocator) !void { _ = self; _ = a; } };
+        \\pub const LockEdge = struct { pub fn clone(self: *@This(), a: std.mem.Allocator) !void { _ = self; _ = a; } };
+        \\pub const LockEntry = struct { pub fn clone(self: *@This(), a: std.mem.Allocator) !void { _ = self; _ = a; } };
+        \\pub const Lockfile = struct { pub fn clone(self: *@This(), a: std.mem.Allocator) !void { _ = self; _ = a; } };
+        \\test "error-path: runParse" {
+        \\    _ = try gate.run(runParse, .{});
+        \\}
+        \\test "error-path: Unique.solo" {
+        \\    const g = @import("qsgate");
+        \\    _ = try g.run(struct {
+        \\        fn f(al: std.mem.Allocator) !void {
+        \\            var u: Unique = .{};
+        \\            try u.solo(al);
+        \\        }
+        \\    }.f, .{});
+        \\}
+        \\test "error-path: EntrypointSpec.clone, PatchRef.clone, LockEdge.clone, LockEntry.clone, Lockfile.clone" {
+        \\    _ = try @import("qsgate").run(struct {
+        \\        fn f(al: std.mem.Allocator) !void {
+        \\            var s1: EntrypointSpec = .{};
+        \\            var s2: PatchRef = .{};
+        \\            var s3: LockEdge = .{};
+        \\            var s4: LockEntry = .{};
+        \\            var s5: Lockfile = .{};
+        \\            try EntrypointSpec.clone(&s1, al);
+        \\            try PatchRef.clone(&s2, al);
+        \\            try LockEdge.clone(&s3, al);
+        \\            try LockEntry.clone(&s4, al);
+        \\            try Lockfile.clone(&s5, al);
+        \\        }
+        \\    }.f, .{});
+        \\}
+        \\
+    ;
+    {
+        var r = try runEp1MultiFile(a, &.{.{ .path = "pkg/src/a.zig", .src = ok_src }}, base_row);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
+    }
+
+    // 2. Colliding `clone` called via method form `edge.clone(al)` fails with "names 5 units".
+    {
+        const bad_clone_src =
+            \\const std = @import("std");
+            \\const gate = @import("qsgate");
+            \\pub const EntrypointSpec = struct { pub fn clone(self: *@This(), a: std.mem.Allocator) !void { _ = self; _ = a; } };
+            \\pub const PatchRef = struct { pub fn clone(self: *@This(), a: std.mem.Allocator) !void { _ = self; _ = a; } };
+            \\pub const LockEdge = struct { pub fn clone(self: *@This(), a: std.mem.Allocator) !void { _ = self; _ = a; } };
+            \\pub const LockEntry = struct { pub fn clone(self: *@This(), a: std.mem.Allocator) !void { _ = self; _ = a; } };
+            \\pub const Lockfile = struct { pub fn clone(self: *@This(), a: std.mem.Allocator) !void { _ = self; _ = a; } };
+            \\test "error-path: EntrypointSpec.clone" {
+            \\    _ = try gate.run(struct {
+            \\        fn f(al: std.mem.Allocator) !void {
+            \\            var edge: LockEdge = .{};
+            \\            try edge.clone(al);
+            \\        }
+            \\    }.f, .{});
+            \\}
+            \\
+        ;
+        var r = try runEp1MultiFile(a, &.{.{ .path = "pkg/src/a.zig", .src = bad_clone_src }}, base_row);
+        defer r.deinit(a);
+        var saw_five_units = false;
+        for (r.findings.items) |f| {
+            if (std.mem.indexOf(u8, f.message, "names 5 units") != null) saw_five_units = true;
+        }
+        try std.testing.expect(saw_five_units);
+    }
+
+    // 3. Negative mutations that must each produce an EP-1 finding:
+    //    - call outside gate.run
+    //    - wrong callee (names f, calls g)
+    //    - non-unit name in test title
+    //    - test inside struct
+    //    - free fn called via @import receiver (`toml.parse`)
+    //    - unique member called via @import receiver (`toml.parse`)
+    //    - free fn called as method (`x.n`)
+    //    - member called as bare (`n`)
+    //    - free fn shadowed by local decl in test
+    const BadCase = struct {
+        src: []const u8,
+        want_msg: []const u8,
+    };
+    const bad_cases = [_]BadCase{
+        .{
+            .src = "const std = @import(\"std\");\npub fn f(a: std.mem.Allocator) !void { _ = a; }\ntest \"error-path: f\" { try f(std.testing.allocator); }\n",
+            .want_msg = "does not call f inside qsgate.run",
+        },
+        .{
+            .src = "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\npub fn f(a: std.mem.Allocator) !void { _ = a; }\npub fn g(a: std.mem.Allocator) !void { _ = a; }\ntest \"error-path: f\" { _ = try gate.run(g, .{}); }\n",
+            .want_msg = "does not call f inside qsgate.run",
+        },
+        .{
+            .src = "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\npub fn f(a: std.mem.Allocator) !void { _ = a; }\ntest \"error-path: noSuch\" { _ = try gate.run(f, .{}); }\n",
+            .want_msg = "names 'noSuch' which is not a unit of this file",
+        },
+        .{
+            .src = "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\npub const S = struct {\n    pub fn f(a: std.mem.Allocator) !void { _ = a; }\n    test \"error-path: S.f\" { _ = try gate.run(S.f, .{}); }\n};\n",
+            .want_msg = "must be declared at file top level",
+        },
+        .{
+            .src = "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\nconst toml = @import(\"toml.zig\");\npub fn parse(a: std.mem.Allocator) !void { _ = a; }\ntest \"error-path: parse\" { _ = try gate.run(struct { fn run(al: std.mem.Allocator) !void { try toml.parse(al); } }.run, .{}); }\n",
+            .want_msg = "does not call parse inside qsgate.run",
+        },
+        .{
+            .src = "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\nconst toml = @import(\"toml.zig\");\npub const Foo = struct { pub fn parse(self: *@This(), a: std.mem.Allocator) !void { _ = self; _ = a; } };\ntest \"error-path: Foo.parse\" { _ = try gate.run(struct { fn run(al: std.mem.Allocator) !void { try toml.parse(al); } }.run, .{}); }\n",
+            .want_msg = "does not call Foo.parse inside qsgate.run",
+        },
+        .{
+            .src = "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\npub fn n(a: std.mem.Allocator) !void { _ = a; }\ntest \"error-path: n\" { _ = try gate.run(struct { fn run(al: std.mem.Allocator) !void { var x: u8 = 0; try x.n(al); } }.run, .{}); }\n",
+            .want_msg = "does not call n inside qsgate.run",
+        },
+        .{
+            .src = "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\npub const C = struct { pub fn n(a: std.mem.Allocator) !void { _ = a; } };\ntest \"error-path: C.n\" { _ = try gate.run(struct { fn run(al: std.mem.Allocator) !void { try n(al); } }.run, .{}); }\n",
+            .want_msg = "does not call C.n inside qsgate.run",
+        },
+        .{
+            .src = "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\npub fn n(a: std.mem.Allocator) !void { _ = a; }\ntest \"error-path: n\" {\n    const n = struct {};\n    _ = n;\n    _ = try gate.run(struct { fn run(al: std.mem.Allocator) !void { try n(al); } }.run, .{});\n}\n",
+            .want_msg = "does not call n inside qsgate.run",
+        },
+        // Mask M1: swallowed qsgate.run verdict (`catch 0`) must not bind.
+        .{
+            .src = "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\npub fn f(a: std.mem.Allocator) !void { _ = a; }\ntest \"error-path: f\" { _ = gate.run(f, .{}) catch 0; }\n",
+            .want_msg = "does not call f inside qsgate.run",
+        },
+        // Mask M2: dead `if (false)` branch or uncalled nested fn must not bind.
+        .{
+            .src = "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\npub fn f(a: std.mem.Allocator) !void { _ = a; }\ntest \"error-path: f\" { if (false) { _ = try gate.run(f, .{}); } }\n",
+            .want_msg = "does not call f inside qsgate.run",
+        },
+        .{
+            .src = "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\npub fn f(a: std.mem.Allocator) !void { _ = a; }\ntest \"error-path: f\" { const H = struct { fn dead() !void { _ = try gate.run(f, .{}); } }; _ = H; }\n",
+            .want_msg = "does not call f inside qsgate.run",
+        },
+        // Mask M3: callee in `extra_args` (not first arg) must not bind.
+        .{
+            .src = "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\npub fn f(a: std.mem.Allocator) !void { _ = a; }\nfn dummy(a: std.mem.Allocator, _: void) !void { _ = a; }\ntest \"error-path: f\" { _ = try gate.run(dummy, .{ try f(std.testing.allocator) }); }\n",
+            .want_msg = "does not call f inside qsgate.run",
+        },
+    };
+    for (bad_cases) |bc| {
+        var r = try runEp1MultiFile(a, &.{.{ .path = "pkg/src/a.zig", .src = bc.src }}, base_row);
+        defer r.deinit(a);
+        var saw_want = false;
+        for (r.findings.items) |f| {
+            if (std.mem.eql(u8, f.row_id, "EP-1-test") and std.mem.indexOf(u8, f.message, bc.want_msg) != null) {
+                saw_want = true;
+                break;
+            }
+        }
+        try std.testing.expect(saw_want);
+    }
+
+    // 4. Cross-file call chain does NOT spread coverage across files.
+    {
+        const caller_src =
+            \\const std = @import("std");
+            \\const gate = @import("qsgate");
+            \\const b = @import("b.zig");
+            \\pub fn g(a: std.mem.Allocator) !void { try b.f(a); }
+            \\test "error-path: g" { _ = try gate.run(g, .{}); }
+            \\
+        ;
+        const callee_src =
+            \\const std = @import("std");
+            \\pub fn f(a: std.mem.Allocator) !void { _ = a; }
+            \\
+        ;
+        var r = try runEp1MultiFile(a, &.{
+            .{ .path = "pkg/src/a.zig", .src = caller_src },
+            .{ .path = "pkg/src/b.zig", .src = callee_src },
+        }, base_row);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("pkg/src/b.zig", r.findings.items[0].path);
+        try std.testing.expectEqualStrings("f", r.findings.items[0].decl);
+    }
+}
+
+test "EP-1 listing & ratchet: force edges, named-test rejection, test_support import check, exact-key ZC-STALE/ZC-SCOPE" {
+    const a = std.testing.allocator;
+
+    // 1. Listing accepted via `_ = x;`, `refAllDecls(y)`, `comptime { _ = @import("z.zig"); }`, and 2-hop chain.
+    {
+        const row: zc.Row = .{
+            .id = "EP-1-test",
+            .added_by = "#962",
+            .scope = &.{"pkg/src/"},
+            .rule = .{
+                .error_path_coverage = .{
+                    .package_name = "pkg",
+                    .test_roots = &.{"pkg/src/root.zig"},
+                    .uncovered = &.{},
+                },
+            },
+        };
+        var r = try runEp1MultiFile(a, &.{
+            .{ .path = "pkg/src/root.zig", .src = "const std = @import(\"std\");\nconst x = @import(\"x.zig\");\nconst y = @import(\"y.zig\");\ntest { _ = x; std.testing.refAllDecls(y); }\ncomptime { _ = @import(\"z.zig\"); }\n" },
+            .{ .path = "pkg/src/x.zig", .src = "test \"tx\" {}\n" },
+            .{ .path = "pkg/src/y.zig", .src = "const w = @import(\"w.zig\");\ntest { _ = w; }\ntest \"ty\" {}\n" },
+            .{ .path = "pkg/src/z.zig", .src = "test \"tz\" {}\n" },
+            .{ .path = "pkg/src/w.zig", .src = "test \"tw\" {}\n" },
+        }, row);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
+    }
+
+    // 2. Listing rejects named test block force edge, plain import only, and module-name import.
+    {
+        const row: zc.Row = .{
+            .id = "EP-1-test",
+            .added_by = "#962",
+            .scope = &.{"pkg/src/"},
+            .rule = .{
+                .error_path_coverage = .{
+                    .package_name = "pkg",
+                    .test_roots = &.{"pkg/src/root.zig"},
+                    .uncovered = &.{},
+                },
+            },
+        };
+        var r = try runEp1MultiFile(a, &.{
+            .{ .path = "pkg/src/root.zig", .src = "const a_mod = @import(\"a.zig\");\nconst b_mod = @import(\"b.zig\");\nconst d_mod = @import(\"d.zig\");\nconst e_mod = @import(\"e.zig\");\nconst Hidden = struct { test { _ = d_mod; } };\ntest { if (false) { _ = e_mod; } }\ntest \"named\" { _ = a_mod; _ = @import(\"c_mod\"); }\ncomptime { _ = @import(\"c_mod\"); }\n" },
+            .{ .path = "pkg/src/a.zig", .src = "test \"ta\" {}\n" },
+            .{ .path = "pkg/src/b.zig", .src = "test \"tb\" {}\n" },
+            .{ .path = "pkg/src/d.zig", .src = "test \"td\" {}\n" },
+            .{ .path = "pkg/src/e.zig", .src = "test \"te\" {}\n" },
+        }, row);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 4), r.findings.items.len);
+    }
+
+    // 3. Missing test_root -> ZC-SCOPE; production file importing test_support -> EP-1.
+    {
+        const row: zc.Row = .{
+            .id = "EP-1-test",
+            .added_by = "#962",
+            .scope = &.{"pkg/src/"},
+            .rule = .{
+                .error_path_coverage = .{
+                    .package_name = "pkg",
+                    .test_roots = &.{ "pkg/src/root.zig", "pkg/src/missing.zig" },
+                    .test_support = &.{"pkg/src/sup.zig"},
+                    .uncovered = &.{},
+                },
+            },
+        };
+        var r = try runEp1MultiFile(a, &.{
+            .{ .path = "pkg/src/root.zig", .src = "const sup = @import(\"sup.zig\");\npub fn ok() void { _ = sup; }\n" },
+            .{ .path = "pkg/src/sup.zig", .src = "pub fn helper() void {}\n" },
+        }, row);
+        defer r.deinit(a);
+        try std.testing.expect(hasFindingId(&r, "ZC-SCOPE"));
+        try std.testing.expect(hasFindingId(&r, "EP-1-test"));
+    }
+
+    // 4. Ratchet: exact match (prefix `GraphResolver` does NOT match `GraphResolver.recordConflict`),
+    //    covered entry -> ZC-STALE, deleted/de-triggered entry -> ZC-STALE, duplicate -> ZC-STALE,
+    //    out-of-scope -> ZC-SCOPE.
+    {
+        const row: zc.Row = .{
+            .id = "EP-1-test",
+            .added_by = "#962",
+            .scope = &.{"pkg/src/"},
+            .rule = .{
+                .error_path_coverage = .{
+                    .package_name = "pkg",
+                    .test_roots = &.{"pkg/src/a.zig"},
+                    .uncovered = &.{
+                        .{ .path = "pkg/src/a.zig", .decl = "GraphResolver" },
+                        .{ .path = "pkg/src/a.zig", .decl = "coveredFn" },
+                        .{ .path = "pkg/src/a.zig", .decl = "deletedFn" },
+                        .{ .path = "pkg/src/a.zig", .decl = "deTriggeredFn" },
+                        .{ .path = "pkg/src/a.zig", .decl = "uncovOk" },
+                        .{ .path = "pkg/src/a.zig", .decl = "uncovOk" },
+                        .{ .path = "other/src/x.zig", .decl = "badScope" },
+                    },
+                },
+            },
+        };
+        const src =
+            \\const std = @import("std");
+            \\const gate = @import("qsgate");
+            \\pub const GraphResolver = struct {
+            \\    allocator: std.mem.Allocator,
+            \\    pub fn recordConflict(self: *GraphResolver) !void { _ = self; }
+            \\};
+            \\pub fn coveredFn(a: std.mem.Allocator) !void { _ = a; }
+            \\pub fn deTriggeredFn(a: anytype) !void { _ = a; }
+            \\pub fn uncovOk(a: std.mem.Allocator) !void { _ = a; }
+            \\test "error-path: coveredFn" { _ = try gate.run(coveredFn, .{}); }
+            \\
+        ;
+        var r = try runEp1MultiFile(a, &.{.{ .path = "pkg/src/a.zig", .src = src }}, row);
+        defer r.deinit(a);
+        // Expected findings:
+        // - ZC-SCOPE: other/src/x.zig (badScope)
+        // - ZC-STALE: uncovOk duplicate
+        // - ZC-STALE: coveredFn (now covered)
+        // - EP-1-test: GraphResolver.recordConflict (prefix GraphResolver did not match)
+        // - ZC-STALE: GraphResolver (no such unit), deletedFn (no such unit), deTriggeredFn (no such unit)
+        var ep1_cnt: usize = 0;
+        var stale_cnt: usize = 0;
+        var scope_cnt: usize = 0;
+        for (r.findings.items) |f| {
+            if (std.mem.eql(u8, f.row_id, "EP-1-test")) ep1_cnt += 1;
+            if (std.mem.eql(u8, f.row_id, "ZC-STALE")) stale_cnt += 1;
+            if (std.mem.eql(u8, f.row_id, "ZC-SCOPE")) scope_cnt += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), ep1_cnt);
+        try std.testing.expectEqual(@as(usize, 5), stale_cnt);
+        try std.testing.expectEqual(@as(usize, 1), scope_cnt);
+    }
+}
+
+test "EP-1 live rows: shrink-only exact uncovered length pins" {
+    const ep1_uncovered = @import("ep1_uncovered.zig");
+    // Shrink-only exact pins for the six EP-1 package uncovered lists (#962).
+    // Covering, deleting, or de-triggering a unit triggers ZC-STALE until its entry is removed
+    // from `ep1_uncovered.zig` and the pin below is lowered by 1.
+    try std.testing.expectEqual(@as(usize, 457), ep1_uncovered.quickpack.len);
+    try std.testing.expectEqual(@as(usize, 31), ep1_uncovered.qsyaml.len);
+    try std.testing.expectEqual(@as(usize, 120), ep1_uncovered.quickdevice.len);
+    try std.testing.expectEqual(@as(usize, 55), ep1_uncovered.quickformats.len);
+    try std.testing.expectEqual(@as(usize, 31), ep1_uncovered.groups_codegen.len);
+    try std.testing.expectEqual(@as(usize, 70), ep1_uncovered.zigcheck.len);
+}
+
+test "MEM-P1 / MEM-P1a / MEM-P1b / OG-2b MappedBacking: bans retired P1 memory names and completion-thread Runtime refs (#1121)" {
+    const a = std.testing.allocator;
+    const mem_p1 = findLiveRow("MEM-P1") orelse return error.MissingMemP1Row;
+    const mem_p1a = findLiveRow("MEM-P1a") orelse return error.MissingMemP1aRow;
+    const mem_p1b = findLiveRow("MEM-P1b") orelse return error.MissingMemP1bRow;
+    const og2b_row = findLiveRow("OG-2b") orelse return error.MissingOg2bRow;
+
+    // 1. MEM-P1 refuses BufferHold, WrapEntry, BufferCharge, and markResident anywhere in src/ or packages/.
+    const p1_rows = [_]zc.Row{mem_p1};
+    const p1_reds = [_][]const u8{
+        "pub const BufferHold = struct {};\n",
+        "pub const WrapEntry = struct {};\n",
+        "pub const BufferCharge = struct {};\n",
+        "pub fn markResident() void {}\n",
+    };
+    for (p1_reds) |src| {
+        try expectCleanParse(a, src);
+        var rep = try zc.checkSource(a, "src/buffer.zig", src, &p1_rows, NO_ALLOW);
+        defer rep.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
+        try std.testing.expectEqualStrings("MEM-P1", rep.findings.items[0].row_id);
+    }
+
+    // 2. MEM-P1a refuses Reservation in memory/buffer/weights/root/ext/pool/arena/mlx, while
+    //    leaving src/kv/ free for unrelated KV reservation types.
+    const p1a_rows = [_]zc.Row{mem_p1a};
+    {
+        const bad_res = "pub const Reservation = struct { bytes: u64 };\n";
+        try expectCleanParse(a, bad_res);
+        var rep = try zc.checkSource(a, "src/device_facts.zig", bad_res, &p1a_rows, NO_ALLOW);
+        defer rep.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
+        try std.testing.expectEqualStrings("MEM-P1a", rep.findings.items[0].row_id);
+
+        var st = try zc.rules.RunState.init(a, &p1a_rows, NO_ALLOW);
+        defer st.deinit(a);
+        var rep_kv: zc.Report = .{};
+        defer rep_kv.deinit(a);
+        try zc.rules.checkBytes(a, "src/device_facts.zig", "pub const Lease = struct {};\n", &p1a_rows, NO_ALLOW, &st, &rep_kv);
+        try zc.rules.checkBytes(a, "src/kv/ledger.zig", bad_res, &p1a_rows, NO_ALLOW, &st, &rep_kv);
+        try st.finalize(a, &p1a_rows, NO_ALLOW, &rep_kv);
+        try std.testing.expectEqual(@as(usize, 0), rep_kv.findings.items.len);
+    }
+
+    // 3. MEM-P1b forbids declaring `fn close` in src/weights.zig while allowing `file.close()` calls.
+    const p1b_rows = [_]zc.Row{mem_p1b};
+    {
+        const bad_close = "pub const SafetensorsFile = struct { pub fn close(_: *@This()) void {} };\n";
+        try expectCleanParse(a, bad_close);
+        var rep = try zc.checkSource(a, "src/weights.zig", bad_close, &p1b_rows, NO_ALLOW);
+        defer rep.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
+        try std.testing.expectEqualStrings("MEM-P1b", rep.findings.items[0].row_id);
+
+        const ok_call = "pub fn helper(file: anytype) void { file.close(); }\n";
+        try expectCleanParse(a, ok_call);
+        var rep_ok = try zc.checkSource(a, "src/weights.zig", ok_call, &p1b_rows, NO_ALLOW);
+        defer rep_ok.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), rep_ok.findings.items.len);
+    }
+
+    // 4. OG-2b catches `Runtime` referenced inside `MappedBacking.release` (completion-thread drop).
+    {
+        const rows = [_]zc.Row{og2b_row};
+        var st = try zc.rules.RunState.init(a, &rows, NO_ALLOW);
+        defer st.deinit(a);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        const ok_mlx =
+            \\const Storage = union(enum) { empty: void };
+            \\const ArrayBox = struct { x: u32 };
+            \\const GraphResources = struct { x: u32 };
+            \\
+        ;
+        const bad_buf =
+            \\const GpuHold = struct { x: u32 };
+            \\const MappedBacking = struct {
+            \\    pub fn release(_: *@This()) void { _ = Runtime; }
+            \\};
+            \\
+        ;
+        try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", ok_mlx, &rows, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "src/buffer.zig", bad_buf, &rows, NO_ALLOW, &st, &rep);
+        try st.finalize(a, &rows, NO_ALLOW, &rep);
+        try expectSingleFinding(&rep, "OG-2b", 3, 44, "MappedBacking.release");
+    }
+}
+
+test "OBJC-POOL-1/2/3: extern prefix gate, translate-c alias gate, and raw container confinement (#906)" {
+    const a = std.testing.allocator;
+
+    // 1. OBJC-POOL-1: prefix-matched extern_gate (include_tests = true).
+    {
+        const row = findLiveRow("OBJC-POOL-1") orelse return error.MissingObjcPool1Row;
+        try std.testing.expect(row.include_tests);
+        const single = [_]zc.Row{row};
+
+        const red_cases = [_]struct { path: []const u8, src: []const u8 }{
+            .{ .path = "src/other.zig", .src = "extern \"c\" fn qs_buffer_alloc(dev: ?*anyopaque, len: usize) ?*anyopaque;\n" },
+            .{ .path = "src/other.zig", .src = "test \"t\" {\n    const S = struct { extern \"c\" fn qs_buffer_alloc(dev: ?*anyopaque, len: usize) ?*anyopaque; };\n    _ = S;\n}\n" },
+            .{ .path = "src/other.zig", .src = "pub fn f() *const anyopaque { return @extern(*const anyopaque, .{ .name = \"qs_buffer_alloc\" }); }\n" },
+            .{ .path = "src/other.zig", .src = "test \"t\" { _ = @extern(*const anyopaque, .{ .name = \"qd_observe\" }); }\n" },
+            .{ .path = "src/other.zig", .src = "extern \"c\" fn objc_autoreleasePoolPush() ?*anyopaque;\n" },
+            .{ .path = "src/backend/metal.zig", .src = "extern \"c\" fn qs_buffer_alloc(dev: ?*anyopaque, len: usize) ?*anyopaque;\n" },
+            .{ .path = "src/backend/metal.zig", .src = "pub const c_raw = struct { pub extern \"c\" fn qs_buffer_alloc(dev: ?*anyopaque, len: usize) ?*anyopaque; };\n" },
+            .{ .path = "packages/quickdevice/src/observe.zig", .src = "pub const c_ffi = struct { pub extern \"c\" fn qd_observe(p: ?*anyopaque) c_int; };\n" },
+            .{ .path = "packages/quickdevice/src/objc_pool.zig", .src = "const raw_pool = struct { pub extern \"c\" fn objc_autoreleasePoolPush() ?*anyopaque; };\n" },
+            .{ .path = "src/other.zig", .src = "pub fn f(comptime n: []const u8) *const anyopaque { return @extern(*const anyopaque, .{ .name = n }); }\n" },
+        };
+        for (red_cases) |c| {
+            try expectCleanParse(a, c.src);
+            var rep = try zc.checkSource(a, c.path, c.src, &single, NO_ALLOW);
+            defer rep.deinit(a);
+            try std.testing.expect(hasFindingId(&rep, "OBJC-POOL-1"));
+        }
+
+        // Green cases: private owner containers and unrelated extern prefixes (ignored by OBJC-POOL-1).
+        const green_metal =
+            \\const c_raw = struct { pub extern "c" fn qs_buffer_alloc(dev: ?*anyopaque, len: usize) ?*anyopaque; };
+            \\const c_raw_probes = struct { pub extern "c" fn qs_metal_probe() void; };
+            \\
+        ;
+        const green_obs =
+            \\const c_ffi = struct { pub extern "c" fn qd_observe(p: ?*anyopaque) c_int; };
+            \\
+        ;
+        const green_pool =
+            \\const raw_pool = struct { extern "c" fn objc_autoreleasePoolPush() ?*anyopaque; };
+            \\
+        ;
+        const green_unrelated = "extern \"c\" fn qs_backend_probe() c_int;\n";
+        for ([_][]const u8{ green_metal, green_obs, green_pool, green_unrelated }) |s| try expectCleanParse(a, s);
+
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st.deinit(a);
+        try zc.rules.checkBytes(a, "src/backend/metal.zig", green_metal, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quickdevice/src/observe.zig", green_obs, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quickdevice/src/objc_pool.zig", green_pool, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "src/other.zig", green_unrelated, &single, NO_ALLOW, &st, &rep);
+        try st.finalize(a, &single, NO_ALLOW, &rep);
+        try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
+    }
+
+    // 2. OBJC-POOL-2: translate-c qs_metal_c / qd_observe_c alias member gate (include_tests = true).
+    {
+        const row = findLiveRow("OBJC-POOL-2") orelse return error.MissingObjcPool2Row;
+        try std.testing.expect(row.include_tests);
+        const single = [_]zc.Row{row};
+
+        const red_cases = [_][]const u8{
+            "const qs_metal_c = @import(\"qs_metal_c\");\npub fn f(d: ?*anyopaque) ?*anyopaque { return qs_metal_c.qs_buffer_alloc(d, 16); }\n",
+            "const qs_metal_c = @import(\"qs_metal_c\");\ntest \"t\" { _ = qs_metal_c.qs_buffer_alloc(null, 16); }\n",
+            "const qs_metal_c = @import(\"qs_metal_c\");\npub const fp = qs_metal_c.qs_buffer_alloc;\n",
+            "const qd_observe_c = @import(\"qd_observe_c\");\npub fn f(p: ?*anyopaque) c_int { return qd_observe_c.qd_observe(p); }\n",
+            "pub fn f(d: ?*anyopaque) ?*anyopaque { return @import(\"qs_metal_c\").qs_buffer_alloc(d, 16); }\n",
+            "const qs_metal_c = @import(\"qs_metal_c\");\npub fn f() void { _ = @field(qs_metal_c, \"qs_buffer_alloc\"); }\n",
+            "const qs_metal_c = @import(\"qs_metal_c\");\npub fn f(comptime n: []const u8) void { _ = @field(qs_metal_c, n); }\n",
+            "const qs_metal_c = @import(\"qs_metal_c\");\nconst m2 = qs_metal_c;\npub const X = m2.QS_METAL_RC_OK;\n",
+            "pub const qs_metal_c = @import(\"qs_metal_c\");\n",
+            "const qs_metal_c = @import(\"qs_metal_c\");\npub fn f() void { _ = qs_metal_c.QsFakeFn(); }\n",
+        };
+        for (red_cases) |src| {
+            try expectCleanParse(a, src);
+            var rep = try zc.checkSource(a, "src/backend/metal.zig", src, &single, NO_ALLOW);
+            defer rep.deinit(a);
+            try std.testing.expect(hasFindingId(&rep, "OBJC-POOL-2"));
+        }
+
+        const green_src =
+            \\const qs_metal_c = @import("qs_metal_c");
+            \\const qd_observe_c = @import("qd_observe_c");
+            \\const has_probe = @hasDecl(qs_metal_c, "qs_metal_set_residency_refresh_ms_override");
+            \\const T1 = qs_metal_c.QsMetalReplayCmd;
+            \\const T2 = qd_observe_c.QdObservation;
+            \\const RC = qs_metal_c.QS_METAL_RC_OK;
+            \\const N = @typeInfo(qs_metal_c).@"struct".decls.len;
+            \\
+        ;
+        try expectCleanParse(a, green_src);
+        var rep = try zc.checkSource(a, "src/backend/metal.zig", green_src, &single, NO_ALLOW);
+        defer rep.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
+    }
+
+    // 3. OBJC-POOL-3: raw container identifiers confined to own decls and Caller instantiations.
+    {
+        const row = findLiveRow("OBJC-POOL-3") orelse return error.MissingObjcPool3Row;
+        try std.testing.expect(row.include_tests);
+        const single = [_]zc.Row{row};
+
+        const red_cases = [_]struct { path: []const u8, src: []const u8 }{
+            .{ .path = "src/backend/metal.zig", .src = "const c_raw = struct {};\npub fn f() void { _ = c_raw.qs_buffer_alloc; }\n" },
+            .{ .path = "src/backend/metal.zig", .src = "const c_raw = struct {};\ntest \"t\" { _ = c_raw.qs_buffer_alloc; }\n" },
+            .{ .path = "src/backend/metal.zig", .src = "const c_raw_probes = struct {};\npub fn f() void { _ = c_raw_probes.qs_metal_probe; }\n" },
+            .{ .path = "packages/quickdevice/src/observe.zig", .src = "const c_ffi = struct {};\npub fn f() void { _ = c_ffi.qd_observe; }\n" },
+            .{ .path = "packages/quickdevice/src/observe.zig", .src = "const c_ffi = struct {};\ntest \"t\" { _ = c_ffi.qd_observe; }\n" },
+        };
+        for (red_cases) |c| {
+            try expectCleanParse(a, c.src);
+            var rep = try zc.checkSource(a, c.path, c.src, &single, NO_ALLOW);
+            defer rep.deinit(a);
+            try std.testing.expect(hasFindingId(&rep, "OBJC-POOL-3"));
+        }
+
+        const green_metal =
+            \\const c_raw = struct {};
+            \\const c_raw_probes = struct {};
+            \\const C = objc_pool.Caller(c_raw, &.{});
+            \\const CP = objc_pool.Caller(c_raw_probes, &.{});
+            \\const CP_measure = objc_pool.Caller(c_raw_probes, &.{});
+            \\const C_bench = objc_pool.Caller(c_raw, &.{});
+            \\pub fn f() void { _ = C; _ = CP; _ = CP_measure; _ = C_bench; }
+            \\
+        ;
+        const green_obs =
+            \\const c_ffi = struct {};
+            \\const C = objc_pool.Caller(c_ffi, &.{});
+            \\pub fn f() void { _ = C; }
+            \\
+        ;
+        try expectCleanParse(a, green_metal);
+        try expectCleanParse(a, green_obs);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st.deinit(a);
+        try zc.rules.checkBytes(a, "src/backend/metal.zig", green_metal, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quickdevice/src/observe.zig", green_obs, &single, NO_ALLOW, &st, &rep);
+        try st.finalize(a, &single, NO_ALLOW, &rep);
+        try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
+    }
+}
+
+test {
+    _ = @import("ep1.zig");
+    _ = @import("root.zig");
 }

@@ -1,0 +1,1082 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Standalone direct-ROCr HSA parity harness for AMD RDNA kernel groups (#207, #310).
+//!
+//! Loads pre-built HSACO COv6 code objects directly through `libhsa-runtime64.so` (bound via
+//! `plugin_boundary`, zero HIP / `libamdhip64`, zero ROCm SDK compile-time headers), verifies the
+//! exact CI-printed HSACO SHA-256 BEFORE loading, dispatches every test case against the
+//! single-owner Zig CPU reference, runs a mandatory planted wrong-kernel negative check (which
+//! MUST fail comparison), and logs the command plus all four audit SHA-256 digests:
+//!   - `hsaco_sha256`
+//!   - `inputs_sha256`
+//!   - `expected_outputs_sha256`
+//!   - `script_sha256`
+//!
+//! Exit codes:
+//!   0 — bit-exact parity PASS + planted wrong kernel rejected
+//!   1 — parity mismatch, SHA-256 mismatch, planted wrong kernel passed, or runtime failure
+//!   2 — CLI usage error
+//!   3 — `libhsa-runtime64.so` unavailable (fail-closed; never treated as pass)
+
+const std = @import("std");
+const builtin = @import("builtin");
+const fsopen = @import("fsopen");
+const plugin_boundary = @import("quicksilver").plugin_boundary;
+const kg_common = @import("quickgroup_common");
+const hsa = kg_common.hsa_loader;
+const rdna_sampling = @import("quickgroup_rdna_sampling");
+const kg_formats = @import("quickgroup_formats");
+const qf = @import("quickformats");
+
+const MAX_HSACO_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
+const DISPATCH_TIMEOUT_NS: u64 = 10_000_000_000;
+const DEFAULT_SEED: u64 = 0x5153_414D_4450_3201;
+
+const CANARY_IDX: u32 = 0xDEAD_BEEF;
+const CANARY_VAL_BITS: u32 = 0x7FC0_1234;
+
+pub const KernelChoice = enum {
+    k_qsa_samp_topk,
+    qs_fmt_quant_q8_1_f32,
+
+    pub fn parse(s: []const u8) ?KernelChoice {
+        if (std.mem.eql(u8, s, "k_qsa_samp_topk")) return .k_qsa_samp_topk;
+        if (std.mem.eql(u8, s, "qs_fmt_quant_q8_1_f32")) return .qs_fmt_quant_q8_1_f32;
+        return null;
+    }
+
+    pub fn entryName(self: KernelChoice) []const u8 {
+        return switch (self) {
+            .k_qsa_samp_topk => "k_qsa_samp_topk",
+            .qs_fmt_quant_q8_1_f32 => "qs_fmt_quant_q8_1_f32",
+        };
+    }
+
+    pub fn referenceName(self: KernelChoice) []const u8 {
+        return switch (self) {
+            .k_qsa_samp_topk => "quickgroup_rdna_sampling.qsaSampTopkRef",
+            .qs_fmt_quant_q8_1_f32 => "quickformats.quantizeRow(.q8_1_f32)",
+        };
+    }
+};
+
+/// 24-byte host layout for `qs_fmt_quant_q8_1_f32` COv6 kernarg buffer (20 live bytes:
+/// `[0..8) src_ptr`, `[8..16) out_ptr`, `[16..20) num_elems`, `[20..24) zero pad`).
+pub const Q8_1F32QuantKernarg = extern struct {
+    src_ptr: u64,
+    out_ptr: u64,
+    num_elems: u32,
+    pad: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(Q8_1F32QuantKernarg) != 24) @compileError("Q8_1F32QuantKernarg size mismatch");
+    if (@offsetOf(Q8_1F32QuantKernarg, "src_ptr") != 0) @compileError("src_ptr offset mismatch");
+    if (@offsetOf(Q8_1F32QuantKernarg, "out_ptr") != 8) @compileError("out_ptr offset mismatch");
+    if (@offsetOf(Q8_1F32QuantKernarg, "num_elems") != 16) @compileError("num_elems offset mismatch");
+}
+
+pub const ParityError = hsa.HsaError || error{
+    ParityMismatch,
+    PlantedWrongKernelPassed,
+    InvalidQuantInput,
+};
+
+pub const AuditReport = struct {
+    kernel: KernelChoice,
+    cases_run: usize,
+    hsaco_sha256: [64]u8,
+    wrong_hsaco_sha256: [64]u8,
+    inputs_sha256: [64]u8,
+    expected_outputs_sha256: [64]u8,
+    script_sha256: [64]u8,
+    wrong_kernel_rejected: bool,
+};
+
+pub const RunConfig = struct {
+    kernel: KernelChoice,
+    chip: []const u8,
+    hsaco_bytes: []const u8,
+    expected_hsaco_sha256: []const u8,
+    wrong_hsaco_bytes: []const u8,
+    expected_wrong_hsaco_sha256: []const u8,
+    script_bytes: []const u8,
+    seed: u64 = DEFAULT_SEED,
+    /// When true, run reduced-size cases (used by fast headless mock unit tests while keeping
+    /// every edge class: V<512, V%4!=0 with B>1, ties, ±0, NaN, ±inf, subnormals, Q8_1 RNE ties).
+    compact_cases: bool = false,
+};
+
+// ============================================================================
+// Live ROCr Library Binding via Single-Owner `plugin_boundary` (PLG-DLOPEN)
+// ============================================================================
+
+const DEFAULT_HSA_LIB_PATHS = [_][:0]const u8{
+    "/opt/rocm/lib/libhsa-runtime64.so.1",
+    "/opt/rocm/lib/libhsa-runtime64.so",
+    "/usr/lib/x86_64-linux-gnu/libhsa-runtime64.so.1",
+    "/usr/lib64/libhsa-runtime64.so.1",
+    "/usr/lib/libhsa-runtime64.so.1",
+};
+
+const OpenedHsaLib = struct {
+    image: plugin_boundary.Image,
+    rt: hsa.HsaRuntime,
+
+    fn close(self: OpenedHsaLib) void {
+        plugin_boundary.closeUnused(self.image);
+    }
+};
+
+fn lookupFn(comptime FnPtr: type, img: plugin_boundary.Image, name_z: [:0]const u8) hsa.HsaError!FnPtr {
+    const sym = plugin_boundary.lookupSymbol(img, name_z) orelse return hsa.HsaError.HsaRuntimeUnavailable;
+    return @ptrCast(@alignCast(sym));
+}
+
+fn bindHsaRuntimeFromImage(img: plugin_boundary.Image) hsa.HsaError!hsa.HsaRuntime {
+    return .{
+        .hsa_init = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_init), img, "hsa_init"),
+        .hsa_shut_down = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_shut_down), img, "hsa_shut_down"),
+        .hsa_iterate_agents = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_iterate_agents), img, "hsa_iterate_agents"),
+        .hsa_agent_get_info = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_agent_get_info), img, "hsa_agent_get_info"),
+        .hsa_agent_iterate_regions = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_agent_iterate_regions), img, "hsa_agent_iterate_regions"),
+        .hsa_region_get_info = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_region_get_info), img, "hsa_region_get_info"),
+        .hsa_memory_allocate = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_memory_allocate), img, "hsa_memory_allocate"),
+        .hsa_memory_free = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_memory_free), img, "hsa_memory_free"),
+        .hsa_amd_agent_iterate_memory_pools = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_amd_agent_iterate_memory_pools), img, "hsa_amd_agent_iterate_memory_pools"),
+        .hsa_amd_memory_pool_get_info = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_amd_memory_pool_get_info), img, "hsa_amd_memory_pool_get_info"),
+        .hsa_amd_memory_pool_allocate = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_amd_memory_pool_allocate), img, "hsa_amd_memory_pool_allocate"),
+        .hsa_amd_memory_pool_free = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_amd_memory_pool_free), img, "hsa_amd_memory_pool_free"),
+        .hsa_amd_agents_allow_access = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_amd_agents_allow_access), img, "hsa_amd_agents_allow_access"),
+        .hsa_code_object_reader_create_from_memory = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_code_object_reader_create_from_memory), img, "hsa_code_object_reader_create_from_memory"),
+        .hsa_code_object_reader_destroy = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_code_object_reader_destroy), img, "hsa_code_object_reader_destroy"),
+        .hsa_executable_create_alt = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_executable_create_alt), img, "hsa_executable_create_alt"),
+        .hsa_executable_destroy = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_executable_destroy), img, "hsa_executable_destroy"),
+        .hsa_executable_load_agent_code_object = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_executable_load_agent_code_object), img, "hsa_executable_load_agent_code_object"),
+        .hsa_executable_freeze = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_executable_freeze), img, "hsa_executable_freeze"),
+        .hsa_executable_get_symbol_by_name = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_executable_get_symbol_by_name), img, "hsa_executable_get_symbol_by_name"),
+        .hsa_executable_symbol_get_info = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_executable_symbol_get_info), img, "hsa_executable_symbol_get_info"),
+        .hsa_queue_create = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_queue_create), img, "hsa_queue_create"),
+        .hsa_queue_destroy = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_queue_destroy), img, "hsa_queue_destroy"),
+        .hsa_queue_add_write_index_relaxed = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_queue_add_write_index_relaxed), img, "hsa_queue_add_write_index_relaxed"),
+        .hsa_signal_create = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_signal_create), img, "hsa_signal_create"),
+        .hsa_signal_destroy = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_signal_destroy), img, "hsa_signal_destroy"),
+        .hsa_signal_store_relaxed = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_signal_store_relaxed), img, "hsa_signal_store_relaxed"),
+        .hsa_signal_store_screlease = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_signal_store_screlease), img, "hsa_signal_store_screlease"),
+        .hsa_signal_wait_scacquire = try lookupFn(@TypeOf(@as(hsa.HsaRuntime, undefined).hsa_signal_wait_scacquire), img, "hsa_signal_wait_scacquire"),
+    };
+}
+
+pub fn openLiveHsaRuntime(explicit_path_z: ?[:0]const u8) hsa.HsaError!OpenedHsaLib {
+    if (comptime builtin.os.tag != .linux) return hsa.HsaError.HsaRuntimeUnavailable;
+    if (explicit_path_z) |p| {
+        const img = plugin_boundary.open(p) catch return hsa.HsaError.HsaRuntimeUnavailable;
+        errdefer plugin_boundary.closeUnused(img);
+        const rt = try bindHsaRuntimeFromImage(img);
+        return .{ .image = img, .rt = rt };
+    }
+    for (DEFAULT_HSA_LIB_PATHS) |cand| {
+        const img = plugin_boundary.open(cand) catch continue;
+        const rt = bindHsaRuntimeFromImage(img) catch {
+            plugin_boundary.closeUnused(img);
+            continue;
+        };
+        return .{ .image = img, .rt = rt };
+    }
+    return hsa.HsaError.HsaRuntimeUnavailable;
+}
+
+// ============================================================================
+// Deterministic Test-Vector Generation & Hashing
+// ============================================================================
+
+fn hashU32Le(h: *std.crypto.hash.sha2.Sha256, v: u32) void {
+    var buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &buf, v, .little);
+    h.update(&buf);
+}
+
+fn fillRandomLogits(prng: *std.Random.DefaultPrng, dst: []f32) void {
+    const r = prng.random();
+    for (dst) |*slot| {
+        const u = r.int(u32);
+        // Scale to [-16, 16] with exact f32 bit patterns, injecting occasional subnormals and ±0.
+        if ((u & 0x3FF) == 0) {
+            slot.* = @bitCast(@as(u32, 0x0000_0000)); // +0.0
+        } else if ((u & 0x3FF) == 1) {
+            slot.* = @bitCast(@as(u32, 0x8000_0000)); // -0.0
+        } else if ((u & 0x3FF) == 2) {
+            slot.* = @bitCast(@as(u32, 0x0000_0001)); // min +subnormal
+        } else {
+            const centered: f32 = (@as(f32, @floatFromInt(u & 0xFFFF)) / 2048.0) - 16.0;
+            slot.* = centered;
+        }
+    }
+}
+
+const TopkCaseSpec = struct {
+    name: []const u8,
+    V: u32,
+    B: u32,
+    kind: enum { specials, ties_and_specials, random },
+};
+
+fn buildTopkCaseInput(
+    allocator: std.mem.Allocator,
+    spec: TopkCaseSpec,
+    prng: *std.Random.DefaultPrng,
+) ![]f32 {
+    const req = rdna_sampling.requiredLogitsElems(spec.V, spec.B);
+    const logits = try allocator.alloc(f32, req);
+    @memset(logits, 0.0);
+    const v_usize: usize = @intCast(spec.V);
+    const b_usize: usize = @intCast(spec.B);
+
+    // Fill tail padding with +inf so any out-of-bounds read that leaks into selection is caught.
+    for (b_usize * v_usize..req) |pi| {
+        logits[pi] = @bitCast(@as(u32, 0x7F80_0000));
+    }
+
+    switch (spec.kind) {
+        .specials => {
+            const specials = [_]u32{
+                0x0000_0000, // +0.0
+                0x8000_0000, // -0.0
+                0x7FC0_0000, // +qNaN
+                0xFFC0_0001, // -qNaN payload 1
+                0x7F80_0001, // +sNaN
+                0xFF80_0000, // -inf
+                0x7F80_0000, // +inf
+                0x0000_0001, // +min subnormal
+                0x8000_0001, // -min subnormal
+                0x3F80_0000, // +1.0
+                0xBF80_0000, // -1.0
+            };
+            for (0..b_usize) |b| {
+                const row = logits[b * v_usize .. (b + 1) * v_usize];
+                for (row, 0..) |*slot, i| {
+                    if (i < specials.len) {
+                        slot.* = @bitCast(specials[(i + b) % specials.len]);
+                    } else {
+                        slot.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 97)) - 48)) * 0.25;
+                    }
+                }
+            }
+        },
+        .ties_and_specials => {
+            for (0..b_usize) |b| {
+                const row = logits[b * v_usize .. (b + 1) * v_usize];
+                // Half the row ties at exactly 3.5f, plus +0/-0/NaNs/-inf/+inf.
+                for (row, 0..) |*slot, i| {
+                    if (i % 2 == 0) {
+                        slot.* = 3.5;
+                    } else if (i % 13 == 1) {
+                        slot.* = @bitCast(@as(u32, 0x7FC0_0000 | @as(u32, @intCast(i & 0xFF))));
+                    } else if (i % 13 == 3) {
+                        slot.* = @bitCast(@as(u32, 0x0000_0000));
+                    } else if (i % 13 == 5) {
+                        slot.* = @bitCast(@as(u32, 0x8000_0000));
+                    } else if (i % 13 == 7) {
+                        slot.* = @bitCast(@as(u32, 0xFF80_0000));
+                    } else {
+                        slot.* = -2.0;
+                    }
+                }
+                if (v_usize > 7) row[7] = @bitCast(@as(u32, 0x7F80_0000)); // +inf
+            }
+        },
+        .random => {
+            fillRandomLogits(prng, logits[0 .. b_usize * v_usize]);
+        },
+    }
+    return logits;
+}
+
+fn dispatchAndCompareTopk(
+    allocator: std.mem.Allocator,
+    sess: *const hsa.HsaSession,
+    kernel: hsa.KernelInfo,
+    spec: TopkCaseSpec,
+    logits: []const f32,
+    want_idx: []const u32,
+    want_val: []const f32,
+    written: usize,
+) ParityError!void {
+    const b_usize: usize = @intCast(spec.B);
+    const in_bytes = logits.len * @sizeOf(f32);
+    const out_bytes = b_usize * rdna_sampling.ROW_OUT_BYTES;
+
+    const d_in = try sess.allocCoarseZeroed(in_bytes);
+    var timed_out = false;
+    defer if (!timed_out) sess.freeCoarse(d_in);
+    const d_out = try sess.allocCoarseZeroed(out_bytes);
+    defer if (!timed_out) sess.freeCoarse(d_out);
+
+    @memcpy(d_in, std.mem.sliceAsBytes(logits));
+
+    // Fill output buffer with canaries so untouched slots `V..511` when `V < 512` are verified.
+    for (0..b_usize) |b| {
+        const row_base = b * rdna_sampling.ROW_OUT_BYTES;
+        const idx_u32: [*]align(1) u32 = @ptrCast(d_out[row_base .. row_base + 2048].ptr);
+        const val_u32: [*]align(1) u32 = @ptrCast(d_out[row_base + 2048 .. row_base + 4096].ptr);
+        for (0..rdna_sampling.TOPK) |s| {
+            idx_u32[s] = CANARY_IDX;
+            val_u32[s] = CANARY_VAL_BITS;
+        }
+    }
+
+    const ka: rdna_sampling.QsaSampTopkKernarg = .{
+        .logits_ptr = @intFromPtr(d_in.ptr),
+        .out_buf_ptr = @intFromPtr(d_out.ptr),
+        .vocab_size = spec.V,
+        .batch_size = spec.B,
+        .reserved_0 = 0,
+        .reserved_1 = 0,
+    };
+
+    sess.dispatchSync(
+        kernel,
+        .{ .workgroups_x = spec.B, .workgroup_size_x = 1024 },
+        std.mem.asBytes(&ka),
+        DISPATCH_TIMEOUT_NS,
+    ) catch |err| {
+        if (err == hsa.HsaError.DispatchTimeout) timed_out = true;
+        return err;
+    };
+
+    _ = allocator;
+    for (0..b_usize) |b| {
+        const row_base = b * rdna_sampling.ROW_OUT_BYTES;
+        const got_idx: [*]align(1) const u32 = @ptrCast(d_out[row_base .. row_base + 2048].ptr);
+        const got_val_bits: [*]align(1) const u32 = @ptrCast(d_out[row_base + 2048 .. row_base + 4096].ptr);
+
+        for (0..written) |s| {
+            const wi = want_idx[b * rdna_sampling.TOPK + s];
+            const wb: u32 = @bitCast(want_val[b * rdna_sampling.TOPK + s]);
+            if (got_idx[s] != wi or got_val_bits[s] != wb) {
+                return ParityError.ParityMismatch;
+            }
+        }
+        // When V < 512, slots V..511 must remain untouched (canary intact).
+        for (written..rdna_sampling.TOPK) |s| {
+            if (got_idx[s] != CANARY_IDX or got_val_bits[s] != CANARY_VAL_BITS) {
+                return ParityError.ParityMismatch;
+            }
+        }
+    }
+}
+
+fn runTopkParity(
+    allocator: std.mem.Allocator,
+    sess: *const hsa.HsaSession,
+    cfg: RunConfig,
+    good_kernel: hsa.KernelInfo,
+    wrong_kernel: hsa.KernelInfo,
+    inputs_hasher: *std.crypto.hash.sha2.Sha256,
+    outputs_hasher: *std.crypto.hash.sha2.Sha256,
+) ParityError!usize {
+    const full_cases = [_]TopkCaseSpec{
+        .{ .name = "short_v1_b1", .V = 1, .B = 1, .kind = .specials },
+        .{ .name = "short_v17_b2_unaligned", .V = 17, .B = 2, .kind = .specials },
+        .{ .name = "exact_512_b1", .V = 512, .B = 1, .kind = .specials },
+        .{ .name = "edge_513_b2_unaligned", .V = 513, .B = 2, .kind = .ties_and_specials },
+        .{ .name = "ties_and_specials_v2048_b2", .V = 2048, .B = 2, .kind = .ties_and_specials },
+        .{ .name = "seeded_random_v8192_b4", .V = 8192, .B = 4, .kind = .random },
+        .{ .name = "served_152064_b1", .V = 152064, .B = 1, .kind = .random },
+        .{ .name = "served_248320_b1", .V = 248320, .B = 1, .kind = .random },
+    };
+    const compact_cases = [_]TopkCaseSpec{
+        .{ .name = "short_v1_b1", .V = 1, .B = 1, .kind = .specials },
+        .{ .name = "short_v17_b2_unaligned", .V = 17, .B = 2, .kind = .specials },
+        .{ .name = "edge_513_b2_unaligned", .V = 513, .B = 2, .kind = .ties_and_specials },
+        .{ .name = "seeded_random_v1024_b2", .V = 1024, .B = 2, .kind = .random },
+    };
+    const cases: []const TopkCaseSpec = if (cfg.compact_cases) &compact_cases else &full_cases;
+
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    var wrong_rejected = false;
+
+    for (cases) |spec| {
+        const logits = try buildTopkCaseInput(allocator, spec, &prng);
+        defer allocator.free(logits);
+
+        const out_slots = @as(usize, spec.B) * rdna_sampling.TOPK;
+        const want_idx = try allocator.alloc(u32, out_slots);
+        defer allocator.free(want_idx);
+        const want_val = try allocator.alloc(f32, out_slots);
+        defer allocator.free(want_val);
+        @memset(want_idx, CANARY_IDX);
+        for (want_val) |*v| v.* = @bitCast(CANARY_VAL_BITS);
+
+        const written = rdna_sampling.qsaSampTopkRef(allocator, logits, spec.V, spec.B, want_idx, want_val) catch {
+            return ParityError.InvalidDispatchGeometry;
+        };
+
+        // Accumulate exact input & expected output hashes.
+        hashU32Le(inputs_hasher, spec.V);
+        hashU32Le(inputs_hasher, spec.B);
+        inputs_hasher.update(std.mem.sliceAsBytes(logits));
+
+        hashU32Le(outputs_hasher, @intCast(written));
+        outputs_hasher.update(std.mem.sliceAsBytes(want_idx));
+        outputs_hasher.update(std.mem.sliceAsBytes(want_val));
+
+        // 1. Real HSACO must match bit-for-bit on EVERY case.
+        try dispatchAndCompareTopk(allocator, sess, good_kernel, spec, logits, want_idx, want_val, written);
+
+        // 2. Planted wrong HSACO must fail comparison on at least one case.
+        if (!wrong_rejected) {
+            if (dispatchAndCompareTopk(allocator, sess, wrong_kernel, spec, logits, want_idx, want_val, written)) |_| {
+                // Still matched on this case; keep checking remaining cases.
+            } else |err| switch (err) {
+                ParityError.ParityMismatch => wrong_rejected = true,
+                else => return err,
+            }
+        }
+    }
+
+    if (!wrong_rejected) return ParityError.PlantedWrongKernelPassed;
+    return cases.len;
+}
+
+const Q8CaseSpec = struct {
+    name: []const u8,
+    num_elems: u32,
+    kind: enum { all_zero, edges_and_ties, random },
+};
+
+fn buildQ8CaseInput(
+    allocator: std.mem.Allocator,
+    spec: Q8CaseSpec,
+    prng: *std.Random.DefaultPrng,
+) ![]f32 {
+    const src = try allocator.alloc(f32, spec.num_elems);
+    @memset(src, 0.0);
+    switch (spec.kind) {
+        .all_zero => {},
+        .edges_and_ties => {
+            // Block 0: constant negative
+            for (0..32) |i| src[i] = -3.25;
+            // Block 1: exact RNE half-way ties (amax=127 -> inv=1, so 0.5->0, 1.5->2, 2.5->2, -1.5->-2, -2.5->-2)
+            if (src.len >= 64) {
+                src[32] = 127.0;
+                src[33] = 0.5;
+                src[34] = 1.5;
+                src[35] = 2.5;
+                src[36] = 3.5;
+                src[37] = -0.5;
+                src[38] = -1.5;
+                src[39] = -2.5;
+                src[40] = -127.0;
+            }
+            // Block 2: small normal floats (1.0e-35 -> d ~ 7.87e-38 > FLT_MIN, well inside the
+            // agreed normal-range policy where quickformats.quantizeRow(.q8_1_f32) and
+            // ROCm/plasm pf_quant_q8_1 agree bit-for-bit without FTZ/inv_amax overflow divergence).
+            if (src.len >= 96) {
+                for (64..96) |i| src[i] = if (i % 2 == 0) 1.0e-35 else -1.0e-35;
+            }
+            // Block 3: finite mixed-sign / signed-zero edge values (stays strictly inside the
+            // agreed range where quickformats.quantizeRow(.q8_1_f32) and ROCm/plasm pf_quant_q8_1
+            // agree bit-for-bit; NaN/Inf lanes are excluded because pf_quant_q8_1 does not sanitize).
+            if (src.len >= 128) {
+                src[96] = @bitCast(@as(u32, 0x0000_0000)); // +0.0
+                src[97] = @bitCast(@as(u32, 0x8000_0000)); // -0.0
+                src[98] = 4.0;
+                src[99] = -2.0;
+                src[100] = -4.0;
+                src[101] = 0.125;
+            }
+        },
+        .random => fillRandomLogits(prng, src),
+    }
+    return src;
+}
+
+fn dispatchAndCompareQ8(
+    sess: *const hsa.HsaSession,
+    kernel: hsa.KernelInfo,
+    num_elems: u32,
+    src: []const f32,
+    want_out: []const u8,
+) ParityError!void {
+    const geom = kg_formats.launchGeometryQ8_1F32(num_elems);
+    const d_in = try sess.allocCoarseZeroed(src.len * @sizeOf(f32));
+    var timed_out = false;
+    defer if (!timed_out) sess.freeCoarse(d_in);
+    const d_out = try sess.allocCoarseZeroed(want_out.len);
+    defer if (!timed_out) sess.freeCoarse(d_out);
+
+    @memcpy(d_in, std.mem.sliceAsBytes(src));
+    @memset(d_out, 0xCC);
+
+    const ka: Q8_1F32QuantKernarg = .{
+        .src_ptr = @intFromPtr(d_in.ptr),
+        .out_ptr = @intFromPtr(d_out.ptr),
+        .num_elems = num_elems,
+        .pad = 0,
+    };
+
+    // Pass exact 20 live kernarg bytes matching COv6 `kernarg_segment_size: 20`.
+    sess.dispatchSync(
+        kernel,
+        .{ .workgroups_x = geom.grid_x, .workgroup_size_x = @intCast(geom.tg_x) },
+        std.mem.asBytes(&ka)[0..20],
+        DISPATCH_TIMEOUT_NS,
+    ) catch |err| {
+        if (err == hsa.HsaError.DispatchTimeout) timed_out = true;
+        return err;
+    };
+
+    if (!std.mem.eql(u8, d_out, want_out)) {
+        return ParityError.ParityMismatch;
+    }
+}
+
+const Q8_FULL_CASES = [_]Q8CaseSpec{
+    .{ .name = "all_zero_32", .num_elems = 32, .kind = .all_zero },
+    .{ .name = "edges_ties_small_normal_128", .num_elems = 128, .kind = .edges_and_ties },
+    .{ .name = "seeded_random_4096", .num_elems = 4096, .kind = .random },
+    .{ .name = "seeded_random_262144", .num_elems = 262144, .kind = .random },
+};
+const Q8_COMPACT_CASES = [_]Q8CaseSpec{
+    .{ .name = "all_zero_32", .num_elems = 32, .kind = .all_zero },
+    .{ .name = "edges_ties_small_normal_128", .num_elems = 128, .kind = .edges_and_ties },
+    .{ .name = "seeded_random_256", .num_elems = 256, .kind = .random },
+};
+
+fn runQ8Parity(
+    allocator: std.mem.Allocator,
+    sess: *const hsa.HsaSession,
+    cfg: RunConfig,
+    good_kernel: hsa.KernelInfo,
+    wrong_kernel: hsa.KernelInfo,
+    inputs_hasher: *std.crypto.hash.sha2.Sha256,
+    outputs_hasher: *std.crypto.hash.sha2.Sha256,
+) ParityError!usize {
+    const cases: []const Q8CaseSpec = if (cfg.compact_cases) &Q8_COMPACT_CASES else &Q8_FULL_CASES;
+
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    var wrong_rejected = false;
+
+    for (cases) |spec| {
+        if ((spec.num_elems % 32) != 0) return ParityError.InvalidQuantInput;
+        const src = try buildQ8CaseInput(allocator, spec, &prng);
+        defer allocator.free(src);
+
+        const out_bytes = (@as(usize, spec.num_elems) / 32) * 40;
+        const want_out = try allocator.alloc(u8, out_bytes);
+        defer allocator.free(want_out);
+        const written_bytes = qf.quantizeRow(.q8_1_f32, src, want_out) catch return ParityError.InvalidQuantInput;
+        if (written_bytes != out_bytes) return ParityError.InvalidQuantInput;
+
+        hashU32Le(inputs_hasher, spec.num_elems);
+        inputs_hasher.update(std.mem.sliceAsBytes(src));
+        outputs_hasher.update(want_out);
+
+        // 1. Real HSACO must match bit-for-bit on EVERY case.
+        try dispatchAndCompareQ8(sess, good_kernel, spec.num_elems, src, want_out);
+
+        // 2. Planted wrong HSACO must fail comparison on at least one case.
+        if (!wrong_rejected) {
+            if (dispatchAndCompareQ8(sess, wrong_kernel, spec.num_elems, src, want_out)) |_| {
+                // Still matched; continue checking remaining cases.
+            } else |err| switch (err) {
+                ParityError.ParityMismatch => wrong_rejected = true,
+                else => return err,
+            }
+        }
+    }
+
+    if (!wrong_rejected) return ParityError.PlantedWrongKernelPassed;
+    return cases.len;
+}
+
+/// Core end-to-end parity runner (used both by `main` with live ROCr HSA and by headless unit
+/// tests with `hsa.MockState`).
+pub fn runParity(allocator: std.mem.Allocator, rt: hsa.HsaRuntime, cfg: RunConfig) ParityError!AuditReport {
+    var sess = try hsa.HsaSession.init(rt, cfg.chip);
+    defer sess.deinit();
+
+    // Verify BOTH HSACOs' SHA-256 hashes BEFORE loading either into ROCr.
+    const good_co = try sess.loadCodeObjectVerified(cfg.hsaco_bytes, cfg.expected_hsaco_sha256);
+    defer sess.unloadCodeObject(good_co);
+    const good_k = try sess.lookupKernel(good_co, cfg.kernel.entryName());
+
+    const wrong_co = try sess.loadCodeObjectVerified(cfg.wrong_hsaco_bytes, cfg.expected_wrong_hsaco_sha256);
+    defer sess.unloadCodeObject(wrong_co);
+    const wrong_k = try sess.lookupKernel(wrong_co, cfg.kernel.entryName());
+
+    var in_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var out_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+
+    const cases_run = switch (cfg.kernel) {
+        .k_qsa_samp_topk => try runTopkParity(allocator, &sess, cfg, good_k, wrong_k, &in_hasher, &out_hasher),
+        .qs_fmt_quant_q8_1_f32 => try runQ8Parity(allocator, &sess, cfg, good_k, wrong_k, &in_hasher, &out_hasher),
+    };
+
+    var in_digest: [32]u8 = undefined;
+    var out_digest: [32]u8 = undefined;
+    in_hasher.final(&in_digest);
+    out_hasher.final(&out_digest);
+
+    return .{
+        .kernel = cfg.kernel,
+        .cases_run = cases_run,
+        .hsaco_sha256 = good_co.sha256_hex,
+        .wrong_hsaco_sha256 = wrong_co.sha256_hex,
+        .inputs_sha256 = std.fmt.bytesToHex(in_digest, .lower),
+        .expected_outputs_sha256 = std.fmt.bytesToHex(out_digest, .lower),
+        .script_sha256 = hsa.computeSha256Hex(cfg.script_bytes),
+        .wrong_kernel_rejected = true,
+    };
+}
+
+pub fn formatAuditLog(
+    allocator: std.mem.Allocator,
+    chip: []const u8,
+    cmd_args: []const []const u8,
+    report: AuditReport,
+) ![]u8 {
+    var cmd_buf: std.ArrayList(u8) = .empty;
+    defer cmd_buf.deinit(allocator);
+    for (cmd_args, 0..) |arg, i| {
+        if (i > 0) try cmd_buf.append(allocator, ' ');
+        try cmd_buf.appendSlice(allocator, arg);
+    }
+    return std.fmt.allocPrint(
+        allocator,
+        "[rdna-hsa-parity] status=PASS kernel={s} reference={s} chip={s} cases={d} wrong_kernel_rejected={}\n" ++
+            "[rdna-hsa-parity] cmd={s}\n" ++
+            "[rdna-hsa-parity] hsaco_sha256={s}\n" ++
+            "[rdna-hsa-parity] wrong_hsaco_sha256={s}\n" ++
+            "[rdna-hsa-parity] inputs_sha256={s}\n" ++
+            "[rdna-hsa-parity] expected_outputs_sha256={s}\n" ++
+            "[rdna-hsa-parity] script_sha256={s}\n",
+        .{
+            report.kernel.entryName(),
+            report.kernel.referenceName(),
+            chip,
+            report.cases_run,
+            report.wrong_kernel_rejected,
+            cmd_buf.items,
+            report.hsaco_sha256,
+            report.wrong_hsaco_sha256,
+            report.inputs_sha256,
+            report.expected_outputs_sha256,
+            report.script_sha256,
+        },
+    );
+}
+
+fn usage() noreturn {
+    std.debug.print(
+        "usage: qs-rdna-hsa-parity \\\n" ++
+            "  --kernel <k_qsa_samp_topk|qs_fmt_quant_q8_1_f32> \\\n" ++
+            "  --chip <gfx1151> \\\n" ++
+            "  --hsaco-fd <fd>=3 --expected-hsaco-sha256 <64-hex> \\\n" ++
+            "  --planted-wrong-fd <fd>=3 --expected-wrong-hsaco-sha256 <64-hex> \\\n" ++
+            "  --script-fd <fd>=3 [--hsa-lib <abs-path>] [--seed <u64>]\n",
+        .{},
+    );
+    std.process.exit(2);
+}
+
+fn parseInputFd(s: []const u8) fsopen.Fd {
+    const v = std.fmt.parseInt(i32, s, 10) catch usage();
+    if (v < 3) usage();
+    return v;
+}
+
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const args = try init.minimal.args.toSlice(allocator);
+    defer allocator.free(args);
+
+    var kernel_opt: ?KernelChoice = null;
+    var chip_opt: ?[]const u8 = null;
+    var hsaco_fd_opt: ?fsopen.Fd = null;
+    var expected_sha_opt: ?[]const u8 = null;
+    var wrong_fd_opt: ?fsopen.Fd = null;
+    var expected_wrong_sha_opt: ?[]const u8 = null;
+    var script_fd_opt: ?fsopen.Fd = null;
+    var hsa_lib_opt: ?[]const u8 = null;
+    var seed_opt: ?u64 = null;
+
+    var i: usize = 1;
+    while (i < args.len) : (i += 2) {
+        if (i + 1 >= args.len) usage();
+        const k = args[i];
+        const v = args[i + 1];
+        if (std.mem.eql(u8, k, "--kernel")) {
+            if (kernel_opt != null) usage();
+            kernel_opt = KernelChoice.parse(v) orelse usage();
+        } else if (std.mem.eql(u8, k, "--chip")) {
+            if (chip_opt != null) usage();
+            chip_opt = v;
+        } else if (std.mem.eql(u8, k, "--hsaco-fd")) {
+            if (hsaco_fd_opt != null) usage();
+            hsaco_fd_opt = parseInputFd(v);
+        } else if (std.mem.eql(u8, k, "--expected-hsaco-sha256")) {
+            if (expected_sha_opt != null) usage();
+            expected_sha_opt = v;
+        } else if (std.mem.eql(u8, k, "--planted-wrong-fd")) {
+            if (wrong_fd_opt != null) usage();
+            wrong_fd_opt = parseInputFd(v);
+        } else if (std.mem.eql(u8, k, "--expected-wrong-hsaco-sha256")) {
+            if (expected_wrong_sha_opt != null) usage();
+            expected_wrong_sha_opt = v;
+        } else if (std.mem.eql(u8, k, "--script-fd")) {
+            if (script_fd_opt != null) usage();
+            script_fd_opt = parseInputFd(v);
+        } else if (std.mem.eql(u8, k, "--hsa-lib")) {
+            if (hsa_lib_opt != null) usage();
+            hsa_lib_opt = v;
+        } else if (std.mem.eql(u8, k, "--seed")) {
+            if (seed_opt != null) usage();
+            seed_opt = std.fmt.parseInt(u64, v, 0) catch usage();
+        } else {
+            usage();
+        }
+    }
+    const seed: u64 = seed_opt orelse DEFAULT_SEED;
+
+    const kernel = kernel_opt orelse usage();
+    const chip = chip_opt orelse usage();
+    const hsaco_fd = hsaco_fd_opt orelse usage();
+    const expected_sha = expected_sha_opt orelse usage();
+    const wrong_fd = wrong_fd_opt orelse usage();
+    const expected_wrong_sha = expected_wrong_sha_opt orelse usage();
+    const script_fd = script_fd_opt orelse usage();
+
+    const hsaco_bytes = fsopen.readFdAlloc(allocator, hsaco_fd, MAX_HSACO_BYTES) catch |err| {
+        std.debug.print("[rdna-hsa-parity] status=FAILED error={s} fd={d}\n", .{ @errorName(err), hsaco_fd });
+        std.process.exit(1);
+    };
+    defer allocator.free(hsaco_bytes);
+
+    const wrong_bytes = fsopen.readFdAlloc(allocator, wrong_fd, MAX_HSACO_BYTES) catch |err| {
+        std.debug.print("[rdna-hsa-parity] status=FAILED error={s} fd={d}\n", .{ @errorName(err), wrong_fd });
+        std.process.exit(1);
+    };
+    defer allocator.free(wrong_bytes);
+
+    const script_bytes = fsopen.readFdAlloc(allocator, script_fd, MAX_SCRIPT_BYTES) catch |err| {
+        std.debug.print("[rdna-hsa-parity] status=FAILED error={s} fd={d}\n", .{ @errorName(err), script_fd });
+        std.process.exit(1);
+    };
+    defer allocator.free(script_bytes);
+
+    var lib_path_z_buf: [1024]u8 = undefined;
+    const explicit_lib_z: ?[:0]const u8 = if (hsa_lib_opt) |lp|
+        std.fmt.bufPrintSentinel(&lib_path_z_buf, "{s}", .{lp}, 0) catch usage()
+    else
+        null;
+
+    const opened = openLiveHsaRuntime(explicit_lib_z) catch |err| {
+        std.debug.print("[rdna-hsa-parity] status=UNVERIFIED error={s} (direct ROCr libhsa-runtime64.so unavailable; never treated as pass)\n", .{@errorName(err)});
+        std.process.exit(3);
+    };
+    defer opened.close();
+
+    const report = runParity(allocator, opened.rt, .{
+        .kernel = kernel,
+        .chip = chip,
+        .hsaco_bytes = hsaco_bytes,
+        .expected_hsaco_sha256 = expected_sha,
+        .wrong_hsaco_bytes = wrong_bytes,
+        .expected_wrong_hsaco_sha256 = expected_wrong_sha,
+        .script_bytes = script_bytes,
+        .seed = seed,
+    }) catch |err| {
+        std.debug.print("[rdna-hsa-parity] status=FAILED kernel={s} chip={s} error={s}\n", .{ kernel.entryName(), chip, @errorName(err) });
+        std.process.exit(1);
+    };
+
+    const log_text = try formatAuditLog(allocator, chip, args, report);
+    defer allocator.free(log_text);
+    try std.Io.File.stdout().writeStreamingAll(init.io, log_text);
+}
+
+// ============================================================================
+// Headless Unit Tests (Mock ROCr HSA — macOS & Linux CI)
+// ============================================================================
+
+const MockGpuBehavior = struct {
+    allocator: std.mem.Allocator,
+    good_behavior: enum { exact, flip_zero_sign, flip_idx_bit, clobber_canary, corrupt_q8_byte } = .exact,
+    wrong_behavior: enum { wrong_output, secretly_exact } = .wrong_output,
+};
+
+fn mockTopkHandler(ctx: ?*anyopaque, code_id: u64, pkt: *const hsa.KernelDispatchPacket) void {
+    const beh: *const MockGpuBehavior = @ptrCast(@alignCast(ctx.?));
+    const ka: *const rdna_sampling.QsaSampTopkKernarg = @ptrCast(@alignCast(pkt.kernarg_address.?));
+    const req = rdna_sampling.requiredLogitsElems(ka.vocab_size, ka.batch_size);
+    const logits: [*]const f32 = @ptrFromInt(ka.logits_ptr);
+    const out_base: [*]u8 = @ptrFromInt(ka.out_buf_ptr);
+
+    const out_slots = @as(usize, ka.batch_size) * rdna_sampling.TOPK;
+    const tmp_idx = beh.allocator.alloc(u32, out_slots) catch @panic("OOM");
+    defer beh.allocator.free(tmp_idx);
+    const tmp_val = beh.allocator.alloc(f32, out_slots) catch @panic("OOM");
+    defer beh.allocator.free(tmp_val);
+    @memset(tmp_idx, CANARY_IDX);
+    for (tmp_val) |*v| v.* = @bitCast(CANARY_VAL_BITS);
+
+    const written = rdna_sampling.qsaSampTopkRef(
+        beh.allocator,
+        logits[0..req],
+        ka.vocab_size,
+        ka.batch_size,
+        tmp_idx,
+        tmp_val,
+    ) catch @panic("ref failed");
+
+    const is_wrong = (code_id == 2);
+    for (0..ka.batch_size) |b| {
+        const rb = b * rdna_sampling.ROW_OUT_BYTES;
+        const dst_idx: [*]align(1) u32 = @ptrCast(out_base + rb);
+        const dst_val: [*]align(1) u32 = @ptrCast(out_base + rb + 2048);
+        for (0..written) |s| {
+            dst_idx[s] = tmp_idx[b * rdna_sampling.TOPK + s];
+            dst_val[s] = @bitCast(tmp_val[b * rdna_sampling.TOPK + s]);
+        }
+        if (is_wrong and beh.wrong_behavior == .wrong_output) {
+            dst_idx[0] ^= 1;
+        } else if (!is_wrong) {
+            switch (beh.good_behavior) {
+                .exact => {},
+                .flip_zero_sign => dst_val[0] ^= 0x8000_0000,
+                .flip_idx_bit => dst_idx[0] ^= 1,
+                .clobber_canary => if (written < rdna_sampling.TOPK) {
+                    dst_idx[written] = 0;
+                },
+                .corrupt_q8_byte => {},
+            }
+        }
+    }
+}
+
+fn mockQ8Handler(ctx: ?*anyopaque, code_id: u64, pkt: *const hsa.KernelDispatchPacket) void {
+    const beh: *const MockGpuBehavior = @ptrCast(@alignCast(ctx.?));
+    const ka: *const Q8_1F32QuantKernarg = @ptrCast(@alignCast(pkt.kernarg_address.?));
+    const src: [*]const f32 = @ptrFromInt(ka.src_ptr);
+    const out_len = (@as(usize, ka.num_elems) / 32) * 40;
+    const dst: [*]u8 = @ptrFromInt(ka.out_ptr);
+    _ = qf.quantizeRow(.q8_1_f32, src[0..ka.num_elems], dst[0..out_len]) catch @panic("quant ref failed");
+
+    const is_wrong = (code_id == 2);
+    if (is_wrong and beh.wrong_behavior == .wrong_output) {
+        // Flip a scale/sum byte on non-zero blocks (or byte 0 if zero).
+        dst[out_len - 1] ^= 0x01;
+    } else if (!is_wrong and beh.good_behavior == .corrupt_q8_byte) {
+        dst[out_len - 1] ^= 0x01;
+    }
+}
+
+test "rdna_hsa_parity: k_qsa_samp_topk green path, 4-hash audit log, 1-bit mismatch failures, and planted wrong-kernel enforcement" {
+    const a = std.testing.allocator;
+    const good_co = "good-topk-hsaco";
+    const wrong_co = "wrong-topk-hsaco";
+    const script_src = "#!/usr/bin/env bash\necho parity\n";
+    const good_sha = hsa.computeSha256Hex(good_co);
+    const wrong_sha = hsa.computeSha256Hex(wrong_co);
+
+    // 1. Green path: exact match + planted wrong kernel rejected + all 4 hashes logged.
+    {
+        var mock = hsa.MockState.init(a);
+        defer mock.deinit();
+        var beh: MockGpuBehavior = .{ .allocator = a, .good_behavior = .exact, .wrong_behavior = .wrong_output };
+        mock.handler = mockTopkHandler;
+        mock.handler_ctx = &beh;
+
+        const rep = try runParity(a, mock.runtime(), .{
+            .kernel = .k_qsa_samp_topk,
+            .chip = "gfx1151",
+            .hsaco_bytes = good_co,
+            .expected_hsaco_sha256 = &good_sha,
+            .wrong_hsaco_bytes = wrong_co,
+            .expected_wrong_hsaco_sha256 = &wrong_sha,
+            .script_bytes = script_src,
+            .compact_cases = true,
+        });
+        try std.testing.expectEqual(@as(usize, 4), rep.cases_run);
+        try std.testing.expect(rep.wrong_kernel_rejected);
+        try std.testing.expectEqualStrings(&good_sha, &rep.hsaco_sha256);
+        try std.testing.expectEqualStrings(&wrong_sha, &rep.wrong_hsaco_sha256);
+        try std.testing.expectEqualStrings(&hsa.computeSha256Hex(script_src), &rep.script_sha256);
+
+        const log = try formatAuditLog(a, "gfx1151", &.{ "qs-rdna-hsa-parity", "--kernel", "k_qsa_samp_topk" }, rep);
+        defer a.free(log);
+        try std.testing.expect(std.mem.indexOf(u8, log, "status=PASS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, log, "reference=quickgroup_rdna_sampling.qsaSampTopkRef") != null);
+        try std.testing.expect(std.mem.indexOf(u8, log, "hsaco_sha256=") != null);
+        try std.testing.expect(std.mem.indexOf(u8, log, "inputs_sha256=") != null);
+        try std.testing.expect(std.mem.indexOf(u8, log, "expected_outputs_sha256=") != null);
+        try std.testing.expect(std.mem.indexOf(u8, log, "script_sha256=") != null);
+        try std.testing.expect(std.mem.indexOf(u8, log, "wrong_kernel_rejected=true") != null);
+    }
+
+    // 2. Red paths: 1-bit sign flip (+0/-0), 1-bit index flip, and clobbered V<512 canary MUST fail ParityMismatch.
+    for ([_]@TypeOf(@as(MockGpuBehavior, undefined).good_behavior){ .flip_zero_sign, .flip_idx_bit, .clobber_canary }) |bad_mode| {
+        var mock = hsa.MockState.init(a);
+        defer mock.deinit();
+        var beh: MockGpuBehavior = .{ .allocator = a, .good_behavior = bad_mode, .wrong_behavior = .wrong_output };
+        mock.handler = mockTopkHandler;
+        mock.handler_ctx = &beh;
+
+        try std.testing.expectError(
+            ParityError.ParityMismatch,
+            runParity(a, mock.runtime(), .{
+                .kernel = .k_qsa_samp_topk,
+                .chip = "gfx1151",
+                .hsaco_bytes = good_co,
+                .expected_hsaco_sha256 = &good_sha,
+                .wrong_hsaco_bytes = wrong_co,
+                .expected_wrong_hsaco_sha256 = &wrong_sha,
+                .script_bytes = script_src,
+                .compact_cases = true,
+            }),
+        );
+    }
+
+    // 3. Red path: planted wrong kernel that passes comparison MUST fail PlantedWrongKernelPassed.
+    {
+        var mock = hsa.MockState.init(a);
+        defer mock.deinit();
+        var beh: MockGpuBehavior = .{ .allocator = a, .good_behavior = .exact, .wrong_behavior = .secretly_exact };
+        mock.handler = mockTopkHandler;
+        mock.handler_ctx = &beh;
+
+        try std.testing.expectError(
+            ParityError.PlantedWrongKernelPassed,
+            runParity(a, mock.runtime(), .{
+                .kernel = .k_qsa_samp_topk,
+                .chip = "gfx1151",
+                .hsaco_bytes = good_co,
+                .expected_hsaco_sha256 = &good_sha,
+                .wrong_hsaco_bytes = wrong_co,
+                .expected_wrong_hsaco_sha256 = &wrong_sha,
+                .script_bytes = script_src,
+                .compact_cases = true,
+            }),
+        );
+    }
+}
+
+test "rdna_hsa_parity: qs_fmt_quant_q8_1_f32 green path, 1-byte mismatch failure, planted wrong kernel, and missing ROCr fails closed" {
+    const a = std.testing.allocator;
+    const good_co = "good-q8-hsaco";
+    const wrong_co = "wrong-q8-hsaco";
+    const script_src = "#!/usr/bin/env bash\necho q8\n";
+    const good_sha = hsa.computeSha256Hex(good_co);
+    const wrong_sha = hsa.computeSha256Hex(wrong_co);
+
+    // 1. Green path
+    {
+        var mock = hsa.MockState.init(a);
+        defer mock.deinit();
+        mock.group_segment_size = 256;
+        mock.kernarg_segment_size = 20;
+        var beh: MockGpuBehavior = .{ .allocator = a, .good_behavior = .exact, .wrong_behavior = .wrong_output };
+        mock.handler = mockQ8Handler;
+        mock.handler_ctx = &beh;
+
+        const rep = try runParity(a, mock.runtime(), .{
+            .kernel = .qs_fmt_quant_q8_1_f32,
+            .chip = "gfx1151",
+            .hsaco_bytes = good_co,
+            .expected_hsaco_sha256 = &good_sha,
+            .wrong_hsaco_bytes = wrong_co,
+            .expected_wrong_hsaco_sha256 = &wrong_sha,
+            .script_bytes = script_src,
+            .compact_cases = true,
+        });
+        try std.testing.expectEqual(@as(usize, 3), rep.cases_run);
+        try std.testing.expect(rep.wrong_kernel_rejected);
+    }
+
+    // 2. 1-byte mismatch fails closed.
+    {
+        var mock = hsa.MockState.init(a);
+        defer mock.deinit();
+        mock.group_segment_size = 256;
+        mock.kernarg_segment_size = 20;
+        var beh: MockGpuBehavior = .{ .allocator = a, .good_behavior = .corrupt_q8_byte, .wrong_behavior = .wrong_output };
+        mock.handler = mockQ8Handler;
+        mock.handler_ctx = &beh;
+
+        try std.testing.expectError(
+            ParityError.ParityMismatch,
+            runParity(a, mock.runtime(), .{
+                .kernel = .qs_fmt_quant_q8_1_f32,
+                .chip = "gfx1151",
+                .hsaco_bytes = good_co,
+                .expected_hsaco_sha256 = &good_sha,
+                .wrong_hsaco_bytes = wrong_co,
+                .expected_wrong_hsaco_sha256 = &wrong_sha,
+                .script_bytes = script_src,
+                .compact_cases = true,
+            }),
+        );
+    }
+
+    // 3. Planted wrong kernel that passes fails closed.
+    {
+        var mock = hsa.MockState.init(a);
+        defer mock.deinit();
+        mock.group_segment_size = 256;
+        mock.kernarg_segment_size = 20;
+        var beh: MockGpuBehavior = .{ .allocator = a, .good_behavior = .exact, .wrong_behavior = .secretly_exact };
+        mock.handler = mockQ8Handler;
+        mock.handler_ctx = &beh;
+
+        try std.testing.expectError(
+            ParityError.PlantedWrongKernelPassed,
+            runParity(a, mock.runtime(), .{
+                .kernel = .qs_fmt_quant_q8_1_f32,
+                .chip = "gfx1151",
+                .hsaco_bytes = good_co,
+                .expected_hsaco_sha256 = &good_sha,
+                .wrong_hsaco_bytes = wrong_co,
+                .expected_wrong_hsaco_sha256 = &wrong_sha,
+                .script_bytes = script_src,
+                .compact_cases = true,
+            }),
+        );
+    }
+
+    // 4. Absent ROCr library fails closed with HsaRuntimeUnavailable (never skips).
+    try std.testing.expectError(
+        hsa.HsaError.HsaRuntimeUnavailable,
+        openLiveHsaRuntime("/nonexistent/libhsa-runtime64.so.1"),
+    );
+}
+
+test "rdna_hsa_parity: every q8_1_f32 case (full and compact) stays finite and inside agreed [127/FLT_MAX, 2^126] amax range" {
+    const a = std.testing.allocator;
+    const min_agreed_amax: f32 = 127.0 / std.math.floatMax(f32);
+    const max_agreed_amax: f32 = @as(f32, 0x1p126);
+
+    for ([_][]const Q8CaseSpec{ &Q8_FULL_CASES, &Q8_COMPACT_CASES }) |case_list| {
+        var prng = std.Random.DefaultPrng.init(DEFAULT_SEED);
+        for (case_list) |spec| {
+            try std.testing.expectEqual(@as(u32, 0), spec.num_elems % 32);
+            const src = try buildQ8CaseInput(a, spec, &prng);
+            defer a.free(src);
+
+            var off: usize = 0;
+            while (off < src.len) : (off += 32) {
+                var amax: f32 = 0.0;
+                for (src[off .. off + 32]) |x| {
+                    try std.testing.expect(std.math.isFinite(x));
+                    const ax = @abs(x);
+                    if (ax > amax) amax = ax;
+                }
+                if (amax != 0.0) {
+                    try std.testing.expect(amax >= min_agreed_amax);
+                    try std.testing.expect(amax <= max_agreed_amax);
+                }
+            }
+        }
+    }
+}

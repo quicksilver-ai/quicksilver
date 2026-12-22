@@ -488,6 +488,10 @@ EDGE_FORM(f_edges_left_shift,make_edges,mlx_left_shift(&y,x,b,s))
 EDGE_FORM(f_edges_right_shift,make_edges,mlx_right_shift(&y,x,b,s))
 EDGE_FORM(f_fedges_floor_divide,make_fedges,mlx_floor_divide(&y,x,b,s))
 EDGE_FORM(f_fedges_remainder,make_fedges,mlx_remainder(&y,x,b,s))
+static void f_fedges_sin(const row *r){ note_input(r,r->dt); mlx_array x=make_fedges(r,0); RUN(mlx_sin(&y,x,s)); release(x); }
+static void f_fedges_cos(const row *r){ note_input(r,r->dt); mlx_array x=make_fedges(r,0); RUN(mlx_cos(&y,x,s)); release(x); }
+static void f_edges_sin(const row *r){ note_input(r,r->dt); mlx_array x=make_edges(r,0); RUN(mlx_sin(&y,x,s)); release(x); }
+static void f_edges_cos(const row *r){ note_input(r,r->dt); mlx_array x=make_edges(r,0); RUN(mlx_cos(&y,x,s)); release(x); }
 static void f_split_stack(const row *r) { split_form(r,true); }
 static void f_pad(const row *r) {
     mlx_array x=in(r,0),low=mlx_array_new_float(.25f);

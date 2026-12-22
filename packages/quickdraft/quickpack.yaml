@@ -1,6 +1,6 @@
 package:
   name: quickdraft
-  version: 0.1.0
+  version: 0.2.0
   kind: lib
   license: Apache-2.0
   header: include/quickdraft.h
@@ -12,35 +12,35 @@ toolchain:
 
 entrypoints:
   default:
-    library: zig-out/lib/libquickdraft.dylib
+    library: zig-out/lib/libquickdraft{ext}
     symbol: qd_version
     build: zig build -Doptimize=ReleaseFast
   macos-arm64:
-    library: zig-out/lib/libquickdraft.dylib
+    library: zig-out/lib/libquickdraft{ext}
     symbol: qd_version
     build: zig build -Doptimize=ReleaseFast
   metal:
-    library: zig-out/lib/libquickdraft.dylib
+    library: zig-out/lib/libquickdraft{ext}
     symbol: qd_version
     build: zig build -Doptimize=ReleaseFast
   linux-x86_64:
-    library: zig-out/lib/libquickdraft.so
+    library: zig-out/lib/libquickdraft{ext}
     symbol: qd_version
     build: zig build -Doptimize=ReleaseFast
   linux-arm64:
-    library: zig-out/lib/libquickdraft.so
+    library: zig-out/lib/libquickdraft{ext}
     symbol: qd_version
     build: zig build -Doptimize=ReleaseFast
   cuda:
-    library: zig-out/lib/libquickdraft.so
+    library: zig-out/lib/libquickdraft{ext}
     symbol: qd_version
     build: zig build -Doptimize=ReleaseFast
   rdna4:
-    library: zig-out/lib/libquickdraft.so
+    library: zig-out/lib/libquickdraft{ext}
     symbol: qd_version
     build: zig build -Doptimize=ReleaseFast
   hip:
-    library: zig-out/lib/libquickdraft.so
+    library: zig-out/lib/libquickdraft{ext}
     symbol: qd_version
     build: zig build -Doptimize=ReleaseFast
 

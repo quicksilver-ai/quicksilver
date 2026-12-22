@@ -1480,9 +1480,9 @@ test "gpu: #392 slice A Metal status mapping and wrapping-vtable error handler p
     const mc = qs.backend.metal.c;
     // Verify qs_metal_map_cmdbuf_status mapping used by qs_cmdbuf_add_completed_handler:
     // MTLCommandBufferStatusCompleted (4) -> 0; Error (5) -> 5; NotEnqueued (0) -> -1.
-    try std.testing.expectEqual(@as(c_int, 0), mc.qs_metal_map_cmdbuf_status(4));
-    try std.testing.expectEqual(@as(c_int, 5), mc.qs_metal_map_cmdbuf_status(5));
-    try std.testing.expectEqual(@as(c_int, -1), mc.qs_metal_map_cmdbuf_status(0));
+    try std.testing.expectEqual(@as(c_int, 0), mc.C.call(.qs_metal_map_cmdbuf_status, .{4}));
+    try std.testing.expectEqual(@as(c_int, 5), mc.C.call(.qs_metal_map_cmdbuf_status, .{5}));
+    try std.testing.expectEqual(@as(c_int, -1), mc.C.call(.qs_metal_map_cmdbuf_status, .{0}));
 
     // Drive ActiveStream's real Metal handler path through a wrapping hal.VTable over
     // `&qs.backend.metal.vtable` that maps a simulated MTLCommandBufferStatusError (5).
@@ -1502,7 +1502,7 @@ test "gpu: #392 slice A Metal status mapping and wrapping-vtable error handler p
 
         fn onRealMetalDone(_: ?*anyopaque, _: c_int) callconv(.c) void {
             if (real_fn) |f| {
-                f(real_ctx, mc.qs_metal_map_cmdbuf_status(5));
+                f(real_ctx, mc.C.call(.qs_metal_map_cmdbuf_status, .{5}));
             }
         }
     };
@@ -1897,7 +1897,7 @@ test "gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonl
 
     // 2. Compiler-checked signature: a plain write to an undeclared input fails compilation,
     //    while declaring `write_inputs = 1 << 0` emits `device float*` and reflects slot 0 written.
-    var arena = try qs.Arena.init(ctx.dev, 64 * 1024);
+    var arena = try ctx.createArena(64 * 1024);
     defer arena.deinit();
     const x_t = try arena.allocTensor(&.{16}, .float32);
     const y_t = try arena.allocTensor(&.{16}, .float32);
@@ -1998,7 +1998,7 @@ test "gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonl
 test "gpu: #875 live encoder qs_ck dispatch refused under verify mode" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var arena = try qs.Arena.init(ctx.dev, 64 * 1024);
+    var arena = try ctx.createArena(64 * 1024);
     defer arena.deinit();
     const ro = try arena.allocTensor(&.{16}, .float32);
     const out = try arena.allocTensor(&.{16}, .float32);

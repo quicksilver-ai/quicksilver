@@ -1,21 +1,28 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Speculative Drafter Backends & Batched Pooled Drafter Coordinator (`B = 1..64`).
 //!
-//! Provides:
-//! - Unified `Drafter` interface (`Drafter`, `DrafterVTable`, `DrafterKind`).
-//! - `DFlash2Controller`: block-diffusion drafter controller (block width, mask-token block
-//!   construction, best-first lattice tree + preorder flattening, conditioning hidden-state
-//!   sliding-window management, KV commit/rollback/compaction offset planning).
-//! - `MtpController`: Multi-Token Prediction sequential & top-k tree drafter controller with
-//!   cumulative log-probability pruning.
-//! - `NgramDrafter`: zero-model prompt-lookup / suffix drafter backed by a rolling hash table
-//!   with O(1) lookup, exact token verification, and deterministic latest-match tie-breaking.
-//! - `BatchDraftPool`: `B = 1..64` pooled drafter coordinator packing active slots' draft
-//!   trees/blocks into one contiguous verification batch (ragged or uniform-padded) and
-//!   unpacking per-slot accepted counts and KV-cache commit/rewind/compaction maps.
+//! Single owner for the draft-slot lifecycle (`BatchDraftPool`):
+//! - Heap-owned `BatchDraftPool` (`create`/`destroy`) backed by `qslifecycle.SlotTable(PoolSlot)`
+//!   with generation-tagged `qslifecycle.Handle`s and an active-controller borrow guard.
+//! - Explicit per-slot state machine: `free -> ready -> packed(r) -> ready | finished`,
+//!   `packed(r) -> ready` on `abort(handle, r)`, and `ready | packed | finished -> free` on
+//!   `removeSlot` / `reset` (ending live generations without zeroing them).
+//! - Per-slot monotonic non-wrapping round token (`qslifecycle.Issuer(u32)`), issued by
+//!   `packTrees` and verified by `commitSingleSlot`, `unpackAndCommit`, and `abort`.
+//! - Strict validate-then-mutate `packTrees` and `unpackAndCommit` (zero partial mutation on any
+//!   refusal; results matched by handle and round rather than position).
+//! - Controller per-slot state (`DFlash2Ext`, `MtpExt`) folded into `PoolSlot.ext`, updated
+//!   exclusively through `BatchDraftPool`'s single commit entry point and controller hooks.
 
 const std = @import("std");
+const lifecycle = @import("qslifecycle");
 const tree_mod = @import("tree.zig");
 const verify_mod = @import("verify.zig");
+
+pub const Handle = lifecycle.Handle;
+const SlotTable = lifecycle.SlotTable;
+const Issuer = lifecycle.Issuer;
 
 pub const MAX_TREE_NODES = tree_mod.MAX_TREE_NODES;
 pub const MAX_POOL_SLOTS: usize = verify_mod.MAX_BATCH_SLOTS; // 64
@@ -24,6 +31,8 @@ pub const DrafterError = error{
     InvalidConfig,
     InvalidSlot,
     SlotNotFound,
+    InvalidState,
+    StaleSlot,
     PoolFull,
     BufferTooSmall,
     InvalidShape,
@@ -36,8 +45,15 @@ pub const DrafterKind = enum(u8) {
     ngram = 2,
 };
 
+pub const SlotState = enum(u8) {
+    free = 0,
+    ready = 1,
+    @"packed" = 2,
+    finished = 3,
+};
+
 pub const DraftRequest = struct {
-    slot_id: u32 = 0,
+    slot_handle: Handle = Handle.invalid,
     anchor_token: i32 = 0,
     seq_pos: i32 = 0,
     max_nodes: u16 = 8,
@@ -45,24 +61,13 @@ pub const DraftRequest = struct {
     context_tokens: []const i32 = &.{},
 };
 
-pub const CommitFeedback = struct {
-    slot_id: u32 = 0,
-    accepted_drafts: u16 = 0,
-    emitted_len: u16 = 0,
-    bonus_token: i32 = 0,
-    accepted_nodes: []const u16 = &.{},
-    emitted_tokens: []const i32 = &.{},
-    stopped: bool = false,
-};
-
 pub const DrafterVTable = struct {
     kind: *const fn (ptr: *anyopaque) DrafterKind,
     draft: *const fn (ptr: *anyopaque, req: DraftRequest, out_tree: *tree_mod.TreeDraft) anyerror!void,
-    onCommit: *const fn (ptr: *anyopaque, fb: CommitFeedback) anyerror!void,
-    resetSlot: *const fn (ptr: *anyopaque, slot_id: u32) void,
 };
 
 /// Polymorphic fat-pointer interface implemented by all drafter controllers.
+/// Commit and reset lifecycle transitions are owned exclusively by `BatchDraftPool`.
 pub const Drafter = struct {
     ptr: *anyopaque,
     vtable: *const DrafterVTable,
@@ -74,14 +79,42 @@ pub const Drafter = struct {
     pub fn draft(self: Drafter, req: DraftRequest, out_tree: *tree_mod.TreeDraft) anyerror!void {
         return self.vtable.draft(self.ptr, req, out_tree);
     }
+};
 
-    pub fn onCommit(self: Drafter, fb: CommitFeedback) anyerror!void {
-        return self.vtable.onCommit(self.ptr, fb);
-    }
+// ── Per-Slot Controller Extension State (Stored Inside `PoolSlot.ext`) ───────
 
-    pub fn resetSlot(self: Drafter, slot_id: u32) void {
-        self.vtable.resetSlot(self.ptr, slot_id);
-    }
+pub const DFlash2Ext = struct {
+    cond_window_start: u32 = 0,
+    cond_window_len: u32 = 0,
+    evicted_cond_tokens: u64 = 0,
+    pending_block_len: u16 = 0,
+    last_anchor_token: i32 = 0,
+    total_accepted_drafts: u64 = 0,
+    total_rounds: u64 = 0,
+};
+
+pub const MtpExt = struct {
+    pending_nodes: u16 = 0,
+    total_accepted_drafts: u64 = 0,
+    total_rounds: u64 = 0,
+};
+
+pub const SlotExt = union(DrafterKind) {
+    dflash2: DFlash2Ext,
+    mtp: MtpExt,
+    ngram: void,
+};
+
+pub const ControllerHooks = struct {
+    ctx: *anyopaque,
+    initExt: *const fn (ctx: *anyopaque, initial_kv_pos: u32, anchor_token: i32) SlotExt,
+    commitExt: *const fn (
+        ctx: *anyopaque,
+        slot: *PoolSlot,
+        vr: *const verify_mod.VerifyResult,
+        n_commit: u32,
+        op: *SlotKvOp,
+    ) void,
 };
 
 // ── 1. DFlash2 Block-Diffusion Drafter Controller ────────────────────────────
@@ -107,103 +140,92 @@ pub const DFlash2Config = struct {
     temperature: f32 = 1.0,
 };
 
-pub const DFlash2SlotState = struct {
-    occupied: bool = false,
-    slot_id: u32 = 0,
-    kv_pos: u32 = 0,
-    cond_window_start: u32 = 0,
-    cond_window_len: u32 = 0,
-    evicted_cond_tokens: u64 = 0,
-    pending_block_len: u16 = 0,
-    last_anchor_token: i32 = 0,
-    total_accepted_drafts: u64 = 0,
-    total_rounds: u64 = 0,
-};
-
-pub const DFlash2CommitPlan = struct {
-    slot_id: u32 = 0,
-    kv_anchor_pos: u32 = 0,
-    kv_new_len: u32 = 0,
-    kv_rollback_tokens: u32 = 0,
-    kv_compact_needed: bool = false,
-    /// Rows from the verify forward whose trunk hidden states append to DFlash2's assistant context.
-    cond_append_rows: [MAX_TREE_NODES]u16 = @splat(0),
-    cond_append_len: u16 = 0,
-    /// Conditioning context sliding window start/len after append + eviction.
-    cond_window_start: u32 = 0,
-    cond_window_len: u32 = 0,
-    cond_evicted_this_round: u32 = 0,
-};
-
 pub const DFlash2Controller = struct {
     cfg: DFlash2Config,
-    slots: [MAX_POOL_SLOTS]DFlash2SlotState = @splat(.{}),
+    pool: ?*BatchDraftPool = null,
 
     pub fn init(cfg: DFlash2Config) DrafterError!DFlash2Controller {
         if (cfg.block_size < 2 or cfg.block_size > MAX_TREE_NODES) return DrafterError.InvalidConfig;
         if (cfg.max_tree_nodes == 0 or cfg.max_tree_nodes > MAX_TREE_NODES) return DrafterError.InvalidConfig;
         if (cfg.sliding_window == 0) return DrafterError.InvalidConfig;
-        return .{ .cfg = cfg };
+        return .{ .cfg = cfg, .pool = null };
     }
 
-    pub fn registerSlot(self: *DFlash2Controller, slot_id: u32, initial_kv_pos: u32) DrafterError!void {
-        if (self.findSlotMut(slot_id)) |s| {
-            s.* = .{
-                .occupied = true,
-                .slot_id = slot_id,
-                .kv_pos = initial_kv_pos,
-                .cond_window_start = if (initial_kv_pos > self.cfg.sliding_window) initial_kv_pos - self.cfg.sliding_window else 0,
+    /// Borrow `pool` and attach DFlash2's `ext` hooks.
+    /// Must be paired with `deinit()` before `pool.destroy()`.
+    pub fn attach(self: *DFlash2Controller, pool: *BatchDraftPool) DrafterError!void {
+        if (self.pool != null) return DrafterError.InvalidState;
+        try pool.attachController(.dflash2, .{
+            .ctx = @ptrCast(self),
+            .initExt = initExtHook,
+            .commitExt = commitExtHook,
+        });
+        self.pool = pool;
+    }
+
+    /// Detach from the borrowed `BatchDraftPool` and release its borrow count.
+    pub fn deinit(self: *DFlash2Controller) void {
+        if (self.pool) |p| {
+            p.detachController(.dflash2);
+            self.pool = null;
+        }
+    }
+
+    fn initExtHook(ctx: *anyopaque, initial_kv_pos: u32, anchor_token: i32) SlotExt {
+        const self: *const DFlash2Controller = @ptrCast(@alignCast(ctx));
+        return .{
+            .dflash2 = .{
+                .cond_window_start = if (initial_kv_pos > self.cfg.sliding_window)
+                    initial_kv_pos - self.cfg.sliding_window
+                else
+                    0,
                 .cond_window_len = @min(initial_kv_pos, self.cfg.sliding_window),
-            };
-            return;
-        }
-        for (&self.slots) |*s| {
-            if (!s.occupied) {
-                s.* = .{
-                    .occupied = true,
-                    .slot_id = slot_id,
-                    .kv_pos = initial_kv_pos,
-                    .cond_window_start = if (initial_kv_pos > self.cfg.sliding_window) initial_kv_pos - self.cfg.sliding_window else 0,
-                    .cond_window_len = @min(initial_kv_pos, self.cfg.sliding_window),
-                };
-                return;
-            }
-        }
-        return DrafterError.PoolFull;
+                .last_anchor_token = anchor_token,
+            },
+        };
     }
 
-    pub fn removeSlot(self: *DFlash2Controller, slot_id: u32) void {
-        if (self.findSlotMut(slot_id)) |s| {
-            s.* = .{};
+    fn commitExtHook(
+        ctx: *anyopaque,
+        slot: *PoolSlot,
+        vr: *const verify_mod.VerifyResult,
+        n_commit: u32,
+        op: *SlotKvOp,
+    ) void {
+        const self: *const DFlash2Controller = @ptrCast(@alignCast(ctx));
+        const ext = &slot.ext.dflash2;
+        const next_cond_len = ext.cond_window_len + n_commit;
+        if (next_cond_len > self.cfg.sliding_window) {
+            const evict = next_cond_len - self.cfg.sliding_window;
+            ext.cond_window_start += evict;
+            ext.cond_window_len = self.cfg.sliding_window;
+            ext.evicted_cond_tokens += evict;
+            op.cond_evicted_this_round = evict;
+        } else {
+            ext.cond_window_len = next_cond_len;
+            op.cond_evicted_this_round = 0;
         }
-    }
-
-    pub fn slotState(self: *const DFlash2Controller, slot_id: u32) ?*const DFlash2SlotState {
-        for (&self.slots) |*s| {
-            if (s.occupied and s.slot_id == slot_id) return s;
-        }
-        return null;
-    }
-
-    fn findSlotMut(self: *DFlash2Controller, slot_id: u32) ?*DFlash2SlotState {
-        for (&self.slots) |*s| {
-            if (s.occupied and s.slot_id == slot_id) return s;
-        }
-        return null;
+        op.cond_window_start = ext.cond_window_start;
+        op.cond_window_len = ext.cond_window_len;
+        ext.pending_block_len = 0;
+        ext.last_anchor_token = vr.bonus_token;
+        ext.total_accepted_drafts += vr.draftAcceptedCount();
+        ext.total_rounds += 1;
     }
 
     /// Construct the DFlash2 diffusion input block `[anchor_token, mask, mask, ...]`
-    /// and corresponding logical RoPE positions `[kv_pos, kv_pos + 1, ...]`.
-    /// Returns the realized block width `w in [1, cfg.block_size]`.
+    /// and corresponding logical RoPE positions `[kv_pos, kv_pos + 1, ...]` reading `kv_pos`
+    /// directly from the pool's `PoolSlot`. Legal only when the slot is `.ready`.
     pub fn buildMaskBlock(
         self: *DFlash2Controller,
-        slot_id: u32,
+        slot_handle: Handle,
         anchor_token: i32,
         requested_width: u16,
         out_block_tokens: []i32,
         out_positions: []i32,
     ) DrafterError!u16 {
-        const s = self.findSlotMut(slot_id) orelse return DrafterError.SlotNotFound;
+        const pool = self.pool orelse return DrafterError.InvalidState;
+        const s = try pool.beginDraft(slot_handle, .dflash2);
         const w: u16 = std.math.clamp(requested_width, 1, self.cfg.block_size);
         if (out_block_tokens.len < w or out_positions.len < w) return DrafterError.BufferTooSmall;
 
@@ -215,19 +237,12 @@ pub const DFlash2Controller = struct {
             out_positions[i] = @intCast(s.kv_pos + @as(u32, @intCast(i)));
         }
 
-        s.pending_block_len = w;
-        s.last_anchor_token = anchor_token;
+        s.ext.dflash2.pending_block_len = w;
+        s.ext.dflash2.last_anchor_token = anchor_token;
         return w;
     }
 
     /// Build a `TreeDraft` from DFlash2 block-diffusion candidate logits/probabilities.
-    ///
-    /// - `draft_steps`: number of drafted positions (`m = active_width - 1`, or `active_width` if `anchor_row_drafts`).
-    /// - `top_k`: candidates per position (`cand_tokens` & `cand_probs` have layout `[draft_steps, top_k]`).
-    /// - `edge_scores`: optional pairwise transition scores `[(draft_steps - 1) * top_k * top_k]`
-    ///   (indexed `[(d - 1) * k * k + prev_rank * k + cur_rank]`).
-    /// - Builds a linear chain when `top_k == 1` or `max_nodes <= draft_steps + 1`, otherwise runs
-    ///   deterministic best-first lattice expansion followed by preorder flattening.
     pub fn buildDraftTreeFromCandidates(
         self: *const DFlash2Controller,
         anchor_token: i32,
@@ -262,11 +277,10 @@ pub const DFlash2Controller = struct {
             return;
         }
 
-        // Best-first lattice tree expansion (ported from `dflash.zig` `bestFirstTree`).
         const QueueItem = struct {
             score: f32,
             parent: u16,
-            depth: u16, // 0..draft_steps-1
+            depth: u16,
             cand_rank: u16,
             prob: f32,
         };
@@ -278,7 +292,6 @@ pub const DFlash2Controller = struct {
         const temp = @max(self.cfg.temperature, 1e-6);
         const edge_w = self.cfg.edge_weight;
 
-        // Push root's depth-0 candidates.
         for (0..top_k) |j| {
             if (q_len >= queue.len) break;
             const p_j = if (std.math.isFinite(cand_probs[j])) std.math.clamp(cand_probs[j], 1e-12, 1.0) else 1e-12;
@@ -336,59 +349,12 @@ pub const DFlash2Controller = struct {
             }
         }
 
-        // Preorder flatten so highest-score path sits on consecutive rows `0, 1, 2, ...`.
         out_tree.* = try raw_tree.preorderFlatten(null);
-    }
-
-    /// Compute KV commit/rollback offsets & conditioning hidden-state window eviction after verify.
-    pub fn applyVerifyCommit(
-        self: *DFlash2Controller,
-        slot_id: u32,
-        vr: *const verify_mod.VerifyResult,
-    ) DrafterError!DFlash2CommitPlan {
-        const s = self.findSlotMut(slot_id) orelse return DrafterError.SlotNotFound;
-        const n_commit: u32 = @intCast(vr.kvCommitLen());
-        const pending: u32 = @max(@as(u32, s.pending_block_len), n_commit);
-
-        var plan: DFlash2CommitPlan = .{
-            .slot_id = slot_id,
-            .kv_anchor_pos = s.kv_pos,
-            .kv_new_len = s.kv_pos + n_commit,
-            .kv_rollback_tokens = pending -| n_commit,
-            .kv_compact_needed = vr.kv_compact_needed,
-            .cond_append_len = @intCast(vr.accepted_nodes_len),
-        };
-        for (0..vr.accepted_nodes_len) |i| {
-            plan.cond_append_rows[i] = vr.accepted_nodes[i];
-        }
-
-        // Advance slot KV position and update conditioning sliding window.
-        s.kv_pos = plan.kv_new_len;
-        const next_cond_len = s.cond_window_len + n_commit;
-        if (next_cond_len > self.cfg.sliding_window) {
-            const evict = next_cond_len - self.cfg.sliding_window;
-            s.cond_window_start += evict;
-            s.cond_window_len = self.cfg.sliding_window;
-            s.evicted_cond_tokens += evict;
-            plan.cond_evicted_this_round = evict;
-        } else {
-            s.cond_window_len = next_cond_len;
-        }
-        plan.cond_window_start = s.cond_window_start;
-        plan.cond_window_len = s.cond_window_len;
-
-        s.pending_block_len = 0;
-        s.last_anchor_token = vr.bonus_token;
-        s.total_accepted_drafts += vr.draftAcceptedCount();
-        s.total_rounds += 1;
-        return plan;
     }
 
     const vtable = DrafterVTable{
         .kind = vtableKind,
         .draft = vtableDraft,
-        .onCommit = vtableOnCommit,
-        .resetSlot = vtableResetSlot,
     };
 
     pub fn drafter(self: *DFlash2Controller) Drafter {
@@ -404,10 +370,8 @@ pub const DFlash2Controller = struct {
 
     fn vtableDraft(ptr: *anyopaque, req: DraftRequest, out_tree: *tree_mod.TreeDraft) anyerror!void {
         const self: *DFlash2Controller = @ptrCast(@alignCast(ptr));
-        const s = self.findSlotMut(req.slot_id) orelse blk: {
-            try self.registerSlot(req.slot_id, if (req.seq_pos > 0) @intCast(req.seq_pos) else 0);
-            break :blk self.findSlotMut(req.slot_id).?;
-        };
+        const pool = self.pool orelse return DrafterError.InvalidState;
+        const s = try pool.beginDraft(req.slot_handle, .dflash2);
         const w: u16 = std.math.clamp(req.max_nodes, 1, self.cfg.block_size);
         out_tree.reset(req.anchor_token);
         var cur: u16 = 0;
@@ -415,23 +379,8 @@ pub const DFlash2Controller = struct {
         while (i < w) : (i += 1) {
             cur = try out_tree.addChild(cur, self.cfg.mask_token_id, 1.0);
         }
-        s.pending_block_len = w;
-        s.last_anchor_token = req.anchor_token;
-    }
-
-    fn vtableOnCommit(ptr: *anyopaque, fb: CommitFeedback) anyerror!void {
-        const self: *DFlash2Controller = @ptrCast(@alignCast(ptr));
-        var vr: verify_mod.VerifyResult = .{};
-        vr.accepted_nodes_len = @min(fb.accepted_nodes.len, MAX_TREE_NODES);
-        for (0..vr.accepted_nodes_len) |i| vr.accepted_nodes[i] = fb.accepted_nodes[i];
-        vr.bonus_token = fb.bonus_token;
-        vr.emitted_len = fb.emitted_len;
-        _ = try self.applyVerifyCommit(fb.slot_id, &vr);
-    }
-
-    fn vtableResetSlot(ptr: *anyopaque, slot_id: u32) void {
-        const self: *DFlash2Controller = @ptrCast(@alignCast(ptr));
-        self.removeSlot(slot_id);
+        s.ext.dflash2.pending_block_len = w;
+        s.ext.dflash2.last_anchor_token = req.anchor_token;
     }
 };
 
@@ -454,24 +403,51 @@ pub const MtpStepCandidates = struct {
     probs: []const f32,
 };
 
-pub const MtpSlotState = struct {
-    occupied: bool = false,
-    slot_id: u32 = 0,
-    kv_pos: u32 = 0,
-    pending_nodes: u16 = 0,
-    total_accepted_drafts: u64 = 0,
-    total_rounds: u64 = 0,
-};
-
 pub const MtpController = struct {
     cfg: MtpConfig,
-    slots: [MAX_POOL_SLOTS]MtpSlotState = @splat(.{}),
+    pool: ?*BatchDraftPool = null,
 
     pub fn init(cfg: MtpConfig) DrafterError!MtpController {
         if (cfg.num_heads == 0 or cfg.max_nodes == 0 or cfg.max_nodes > MAX_TREE_NODES) {
             return DrafterError.InvalidConfig;
         }
-        return .{ .cfg = cfg };
+        return .{ .cfg = cfg, .pool = null };
+    }
+
+    /// Borrow `pool` and attach MTP's `ext` hooks.
+    /// Must be paired with `deinit()` before `pool.destroy()`.
+    pub fn attach(self: *MtpController, pool: *BatchDraftPool) DrafterError!void {
+        if (self.pool != null) return DrafterError.InvalidState;
+        try pool.attachController(.mtp, .{
+            .ctx = @ptrCast(self),
+            .initExt = initExtHook,
+            .commitExt = commitExtHook,
+        });
+        self.pool = pool;
+    }
+
+    pub fn deinit(self: *MtpController) void {
+        if (self.pool) |p| {
+            p.detachController(.mtp);
+            self.pool = null;
+        }
+    }
+
+    fn initExtHook(_: *anyopaque, _: u32, _: i32) SlotExt {
+        return .{ .mtp = .{} };
+    }
+
+    fn commitExtHook(
+        _: *anyopaque,
+        slot: *PoolSlot,
+        vr: *const verify_mod.VerifyResult,
+        _: u32,
+        _: *SlotKvOp,
+    ) void {
+        const ext = &slot.ext.mtp;
+        ext.pending_nodes = 0;
+        ext.total_accepted_drafts += vr.draftAcceptedCount();
+        ext.total_rounds += 1;
     }
 
     /// Build a sequential MTP chain with cumulative log-prob pruning.
@@ -501,8 +477,6 @@ pub const MtpController = struct {
 
     /// Build a multi-branch MTP speculative tree via best-first top-k expansion with
     /// `min_branch_prob` and cumulative `log_prob_threshold` pruning.
-    ///
-    /// `step_candidates[d]` holds up to `top_k` candidate `(token, prob)` pairs for depth `d + 1`.
     pub fn expandTree(
         self: *const MtpController,
         anchor_token: i32,
@@ -521,7 +495,7 @@ pub const MtpController = struct {
             prob: f32,
             token_id: i32,
             parent: u16,
-            depth: u16, // 0-based index into step_candidates
+            depth: u16,
             rank: u16,
         };
 
@@ -594,8 +568,6 @@ pub const MtpController = struct {
     const vtable = DrafterVTable{
         .kind = vtableKind,
         .draft = vtableDraft,
-        .onCommit = vtableOnCommit,
-        .resetSlot = vtableResetSlot,
     };
 
     pub fn drafter(self: *MtpController) Drafter {
@@ -609,31 +581,12 @@ pub const MtpController = struct {
         return .mtp;
     }
 
-    fn vtableDraft(_: *anyopaque, req: DraftRequest, out_tree: *tree_mod.TreeDraft) anyerror!void {
-        // Without explicit head logits, MTP emits anchor-only root (callers with logits use `expandSequential`/`expandTree`).
+    fn vtableDraft(ptr: *anyopaque, req: DraftRequest, out_tree: *tree_mod.TreeDraft) anyerror!void {
+        const self: *MtpController = @ptrCast(@alignCast(ptr));
+        const pool = self.pool orelse return DrafterError.InvalidState;
+        const s = try pool.beginDraft(req.slot_handle, .mtp);
         out_tree.reset(req.anchor_token);
-    }
-
-    fn vtableOnCommit(ptr: *anyopaque, fb: CommitFeedback) anyerror!void {
-        const self: *MtpController = @ptrCast(@alignCast(ptr));
-        for (&self.slots) |*s| {
-            if (s.occupied and s.slot_id == fb.slot_id) {
-                s.kv_pos += @intCast(fb.accepted_nodes.len);
-                s.total_accepted_drafts += fb.accepted_drafts;
-                s.total_rounds += 1;
-                return;
-            }
-        }
-    }
-
-    fn vtableResetSlot(ptr: *anyopaque, slot_id: u32) void {
-        const self: *MtpController = @ptrCast(@alignCast(ptr));
-        for (&self.slots) |*s| {
-            if (s.occupied and s.slot_id == slot_id) {
-                s.* = .{};
-                return;
-            }
-        }
+        s.ext.mtp.pending_nodes = out_tree.len;
     }
 };
 
@@ -652,10 +605,7 @@ const NgramBucket = struct {
     occupied: bool = false,
     order: u8 = 0,
     hash: u64 = 0,
-    /// Most recent history start index where this exact n-gram appeared.
     start_pos: u32 = 0,
-    /// Second-most recent history start index (so if the latest match IS the trailing self-query,
-    /// we still resolve the prior occurrence in O(1) without scanning!).
     prev_pos: u32 = 0,
     has_prev: bool = false,
 };
@@ -742,7 +692,6 @@ pub const NgramDrafter = struct {
             if (b.order == order and b.hash == h) {
                 const existing = self.history.items[b.start_pos .. b.start_pos + ord];
                 if (std.mem.eql(i32, existing, key)) {
-                    // Latest occurrence wins deterministically; preserve previous site for self-query fallback.
                     if (b.start_pos != @as(u32, @intCast(start_pos))) {
                         b.prev_pos = b.start_pos;
                         b.has_prev = true;
@@ -788,8 +737,6 @@ pub const NgramDrafter = struct {
     }
 
     /// O(1) suffix lookup from `max_order` down to `min_order` (longest suffix wins, latest match breaks ties).
-    /// Excludes self-matching at the very end of history (`start_pos + order == history.len`),
-    /// automatically falling back to `prev_pos` when the trailing tokens were already ingested.
     pub fn lookup(
         self: *const NgramDrafter,
         tail: []const i32,
@@ -817,7 +764,6 @@ pub const NgramDrafter = struct {
                 if (!b.occupied) break;
                 if (b.order != order or b.hash != h) continue;
 
-                // Candidate site: prefer `start_pos` if continuation exists, else `prev_pos`.
                 const site_opt: ?usize = blk: {
                     const sp: usize = b.start_pos;
                     if (sp + ord < hist.len and std.mem.eql(i32, hist[sp .. sp + ord], key)) {
@@ -870,8 +816,6 @@ pub const NgramDrafter = struct {
     const vtable = DrafterVTable{
         .kind = vtableKind,
         .draft = vtableDraft,
-        .onCommit = vtableOnCommit,
-        .resetSlot = vtableResetSlot,
     };
 
     pub fn drafter(self: *NgramDrafter) Drafter {
@@ -891,33 +835,22 @@ pub const NgramDrafter = struct {
         const max_draft: usize = if (req.max_nodes > 1) @as(usize, req.max_nodes - 1) else 0;
         _ = try self.draftTree(req.anchor_token, tail, max_draft, out_tree);
     }
-
-    fn vtableOnCommit(ptr: *anyopaque, fb: CommitFeedback) anyerror!void {
-        const self: *NgramDrafter = @ptrCast(@alignCast(ptr));
-        if (fb.emitted_tokens.len > 0) {
-            try self.ingestTokens(fb.emitted_tokens);
-        }
-    }
-
-    fn vtableResetSlot(ptr: *anyopaque, _: u32) void {
-        const self: *NgramDrafter = @ptrCast(@alignCast(ptr));
-        self.reset();
-    }
 };
 
 // ── 4. Batched Pooled Drafter Coordinator (`B = 1..64`) ──────────────────────
 
 pub const PoolSlot = struct {
-    occupied: bool = false,
-    slot_id: u32 = 0,
+    state: SlotState = .free,
+    round_issuer: Issuer(u32) = .{},
+    active_round: u32 = 0,
     kv_pos: u32 = 0,
     max_new_tokens: u32 = 0,
     emitted_total: u32 = 0,
     anchor_token: i32 = 0,
-    drafter_kind: DrafterKind = .dflash2,
+    drafter_kind: DrafterKind = .ngram,
     pending_width: u16 = 0,
     last_accepted_drafts: u16 = 0,
-    finished: bool = false,
+    ext: SlotExt = .{ .ngram = {} },
 };
 
 pub const PackedDraftBatch = struct {
@@ -925,7 +858,8 @@ pub const PackedDraftBatch = struct {
     total_tokens: usize = 0,
     /// Non-zero when right-padded to a uniform rectangular width (`B * uniform_width`); `0` for ragged packing.
     uniform_width: u16 = 0,
-    slot_ids: [MAX_POOL_SLOTS]u32 = @splat(0),
+    slot_handles: [MAX_POOL_SLOTS]Handle = @splat(Handle.invalid),
+    slot_rounds: [MAX_POOL_SLOTS]u32 = @splat(0),
     slot_offsets: [MAX_POOL_SLOTS]u32 = @splat(0),
     /// Logical (unpadded) node count per slot.
     slot_widths: [MAX_POOL_SLOTS]u16 = @splat(0),
@@ -934,7 +868,7 @@ pub const PackedDraftBatch = struct {
 };
 
 pub const SlotKvOp = struct {
-    slot_id: u32 = 0,
+    slot_handle: Handle = Handle.invalid,
     kv_anchor_pos: u32 = 0,
     kv_new_pos: u32 = 0,
     /// Speculative KV end before rewind (`kv_anchor_pos + pending_width`).
@@ -947,6 +881,10 @@ pub const SlotKvOp = struct {
     finished: bool = false,
     compact_src_rows: [MAX_TREE_NODES]u16 = @splat(0),
     compact_len: u16 = 0,
+    /// Conditioning sliding-window metadata populated by attached `DFlash2Controller` hook.
+    cond_window_start: u32 = 0,
+    cond_window_len: u32 = 0,
+    cond_evicted_this_round: u32 = 0,
 };
 
 pub const BatchCommitSummary = struct {
@@ -957,106 +895,153 @@ pub const BatchCommitSummary = struct {
     slots_needing_compact: usize = 0,
 };
 
-/// Pooled speculative coordinator managing up to `B = 64` concurrent decode slots.
+/// Heap-owned pooled speculative coordinator managing up to `B = 64` concurrent decode slots.
+/// Single owner of every slot's lifecycle state, generation, round token, `kv_pos`, and controller `ext`.
 pub const BatchDraftPool = struct {
-    max_slots: u16 = MAX_POOL_SLOTS,
-    slots: [MAX_POOL_SLOTS]PoolSlot = @splat(.{}),
+    allocator: std.mem.Allocator,
+    max_slots: u16,
+    slots: SlotTable(PoolSlot) = .{},
+    borrow_count: u32 = 0,
+    closed: bool = false,
+    controllers: [3]?ControllerHooks = @splat(null),
 
-    pub fn init(max_slots: u16) DrafterError!BatchDraftPool {
+    pub fn create(allocator: std.mem.Allocator, max_slots: u16) DrafterError!*BatchDraftPool {
         if (max_slots == 0 or max_slots > MAX_POOL_SLOTS) return DrafterError.InvalidConfig;
-        return .{ .max_slots = max_slots };
+        const pool = allocator.create(BatchDraftPool) catch return DrafterError.OutOfMemory;
+        pool.* = .{
+            .allocator = allocator,
+            .max_slots = max_slots,
+        };
+        return pool;
     }
 
+    /// Destroy the pool and free its `SlotTable`.
+    /// Destroying while a controller still borrows the pool is a programming error: panics in
+    /// safe builds and avoids freeing live borrowed memory in release builds.
+    pub fn destroy(self: *BatchDraftPool) void {
+        if (self.borrow_count > 0) {
+            if (std.debug.runtime_safety) {
+                @panic("BatchDraftPool.destroy called while a controller still borrows the pool");
+            }
+            self.closed = true;
+            return;
+        }
+        self.closed = true;
+        const a = self.allocator;
+        self.slots.deinit(a);
+        a.destroy(self);
+    }
+
+    pub fn attachController(self: *BatchDraftPool, kind: DrafterKind, hooks: ControllerHooks) DrafterError!void {
+        if (self.closed) return DrafterError.InvalidState;
+        const idx = @intFromEnum(kind);
+        if (self.controllers[idx] != null) return DrafterError.InvalidState;
+        self.borrow_count += 1;
+        self.controllers[idx] = hooks;
+    }
+
+    pub fn detachController(self: *BatchDraftPool, kind: DrafterKind) void {
+        const idx = @intFromEnum(kind);
+        if (self.controllers[idx] != null) {
+            self.controllers[idx] = null;
+            std.debug.assert(self.borrow_count > 0);
+            self.borrow_count -= 1;
+        }
+    }
+
+    /// End every live slot's generation without zeroing table generations, so no pre-reset
+    /// handle can ever become valid again.
     pub fn reset(self: *BatchDraftPool) void {
-        const cap = self.max_slots;
-        self.* = .{ .max_slots = cap };
+        var live_handles: [MAX_POOL_SLOTS]Handle = undefined;
+        var count: usize = 0;
+        var it = self.slots.liveIterator();
+        while (it.next()) |entry| {
+            if (count < live_handles.len) {
+                live_handles[count] = entry.handle;
+                count += 1;
+            }
+        }
+        for (live_handles[0..count]) |h| {
+            _ = self.slots.retire(h);
+        }
     }
 
     pub fn activeCount(self: *const BatchDraftPool) u16 {
         var c: u16 = 0;
-        for (self.slots[0..self.max_slots]) |s| {
-            if (s.occupied and !s.finished) c += 1;
+        var it = self.slots.liveIterator();
+        while (it.next()) |entry| {
+            if (entry.value.state == .ready or entry.value.state == .@"packed") {
+                c += 1;
+            }
         }
         return c;
     }
 
+    /// Register a new slot in `.ready` state and return its generation-tagged `Handle`.
+    /// Requires an attached controller for `.dflash2` and `.mtp` (`.ngram` needs none).
     pub fn registerSlot(
         self: *BatchDraftPool,
-        slot_id: u32,
         initial_kv_pos: u32,
         max_new_tokens: u32,
         anchor_token: i32,
         drafter_kind: DrafterKind,
-    ) DrafterError!void {
-        if (self.findSlotMut(slot_id)) |s| {
-            s.* = .{
-                .occupied = true,
-                .slot_id = slot_id,
-                .kv_pos = initial_kv_pos,
-                .max_new_tokens = max_new_tokens,
-                .emitted_total = 0,
-                .anchor_token = anchor_token,
-                .drafter_kind = drafter_kind,
-                .pending_width = 0,
-                .last_accepted_drafts = 0,
-                .finished = false,
-            };
-            return;
-        }
-        for (self.slots[0..self.max_slots]) |*s| {
-            if (!s.occupied) {
-                s.* = .{
-                    .occupied = true,
-                    .slot_id = slot_id,
-                    .kv_pos = initial_kv_pos,
-                    .max_new_tokens = max_new_tokens,
-                    .emitted_total = 0,
-                    .anchor_token = anchor_token,
-                    .drafter_kind = drafter_kind,
-                };
-                return;
-            }
-        }
-        return DrafterError.PoolFull;
+    ) DrafterError!Handle {
+        if (self.slots.live_count >= self.max_slots) return DrafterError.PoolFull;
+
+        const ext: SlotExt = switch (drafter_kind) {
+            .ngram => .{ .ngram = {} },
+            .dflash2, .mtp => blk: {
+                const hooks = self.controllers[@intFromEnum(drafter_kind)] orelse return DrafterError.InvalidState;
+                break :blk hooks.initExt(hooks.ctx, initial_kv_pos, anchor_token);
+            },
+        };
+
+        return self.slots.acquire(self.allocator, .{
+            .state = .ready,
+            .round_issuer = .{},
+            .active_round = 0,
+            .kv_pos = initial_kv_pos,
+            .max_new_tokens = max_new_tokens,
+            .emitted_total = 0,
+            .anchor_token = anchor_token,
+            .drafter_kind = drafter_kind,
+            .pending_width = 0,
+            .last_accepted_drafts = 0,
+            .ext = ext,
+        }) catch return DrafterError.OutOfMemory;
     }
 
-    pub fn removeSlot(self: *BatchDraftPool, slot_id: u32) void {
-        if (self.findSlotMut(slot_id)) |s| {
-            s.* = .{};
-        }
+    /// Remove a live slot (legal in `.ready`, `.packed`, or `.finished`), ending its generation.
+    pub fn removeSlot(self: *BatchDraftPool, handle: Handle) DrafterError!void {
+        if (!self.slots.retire(handle)) return DrafterError.StaleSlot;
     }
 
-    pub fn slotState(self: *const BatchDraftPool, slot_id: u32) ?*const PoolSlot {
-        for (self.slots[0..self.max_slots]) |*s| {
-            if (s.occupied and s.slot_id == slot_id) return s;
-        }
-        return null;
+    pub fn slotState(self: *const BatchDraftPool, handle: Handle) ?*const PoolSlot {
+        return self.slots.resolve(handle);
     }
 
-    fn findSlotMut(self: *BatchDraftPool, slot_id: u32) ?*PoolSlot {
-        for (self.slots[0..self.max_slots]) |*s| {
-            if (s.occupied and s.slot_id == slot_id) return s;
-        }
-        return null;
+    /// Validate that `handle` is live, `.ready`, and matches `expected_kind` before a controller drafts.
+    pub fn beginDraft(self: *BatchDraftPool, handle: Handle, expected_kind: DrafterKind) DrafterError!*PoolSlot {
+        const s = self.slots.resolve(handle) orelse return DrafterError.StaleSlot;
+        if (s.state != .ready or s.drafter_kind != expected_kind) return DrafterError.InvalidState;
+        return s;
     }
 
-    /// Pack active slots' draft trees into one contiguous verification batch.
-    ///
-    /// - When `pad_uniform == false`: ragged packing (`total_tokens = sum(tree_i.len)`).
-    /// - When `pad_uniform == true`: uniform rectangular packing (`total_tokens = B * max_len`),
-    ///   right-padding shorter slots with their anchor token and `parent = 0` so group GEMMs
-    ///   execute cleanly with shape `[B, W_max]`.
+    /// Validate-then-mutate pack of active `.ready` slots' draft trees into one contiguous
+    /// verification batch. Refuses stale, duplicate, non-ready, or round-exhausted slots with
+    /// zero mutations to any slot.
     pub fn packTrees(
         self: *BatchDraftPool,
-        slot_ids: []const u32,
+        slot_handles: []const Handle,
         trees: []const *const tree_mod.TreeDraft,
         pad_uniform: bool,
         out_tokens: []i32,
         out_positions: []i32,
         out_parents: ?[]i32,
     ) DrafterError!PackedDraftBatch {
-        if (slot_ids.len != trees.len or slot_ids.len > self.max_slots) return DrafterError.InvalidShape;
+        if (slot_handles.len != trees.len or slot_handles.len > self.max_slots) return DrafterError.InvalidShape;
 
+        // ── Phase 1: Pure validation (zero mutations) ────────────────────────
         var max_w: u16 = 0;
         var sum_w: usize = 0;
         for (trees) |t| {
@@ -1065,25 +1050,44 @@ pub const BatchDraftPool = struct {
             sum_w += t.len;
         }
 
-        const total_needed = if (pad_uniform) slot_ids.len * @as(usize, max_w) else sum_w;
+        const total_needed = if (pad_uniform) slot_handles.len * @as(usize, max_w) else sum_w;
         if (out_tokens.len < total_needed or out_positions.len < total_needed) return DrafterError.BufferTooSmall;
         if (out_parents) |op| {
             if (op.len < total_needed) return DrafterError.BufferTooSmall;
         }
 
+        var resolved: [MAX_POOL_SLOTS]*PoolSlot = undefined;
+        for (slot_handles, trees, 0..) |h, t, i| {
+            for (slot_handles[0..i]) |prev| {
+                if (Handle.eql(prev, h)) return DrafterError.InvalidState;
+            }
+            const s = self.slots.resolve(h) orelse return DrafterError.StaleSlot;
+            if (s.state != .ready) return DrafterError.InvalidState;
+            if (s.round_issuer.exhausted) return DrafterError.InvalidState;
+            const base_pos = std.math.cast(i32, s.kv_pos) orelse return DrafterError.InvalidShape;
+            _ = std.math.add(i32, base_pos, @as(i32, t.max_depth)) catch return DrafterError.InvalidShape;
+            for (t.nodes[0..t.len]) |nd| {
+                _ = std.math.add(i32, base_pos, @as(i32, nd.depth)) catch return DrafterError.InvalidShape;
+            }
+            resolved[i] = s;
+        }
+
+        // ── Phase 2: Commit mutations (cannot fail) ──────────────────────────
         var batch: PackedDraftBatch = .{
-            .slot_count = slot_ids.len,
+            .slot_count = slot_handles.len,
             .total_tokens = total_needed,
             .uniform_width = if (pad_uniform) max_w else 0,
         };
 
         var cursor: usize = 0;
-        for (slot_ids, trees, 0..) |sid, t, i| {
-            const s = self.findSlotMut(sid) orelse return DrafterError.SlotNotFound;
+        for (slot_handles, trees, 0..) |h, t, i| {
+            const s = resolved[i];
             const n: usize = t.len;
             const stride: usize = if (pad_uniform) @as(usize, max_w) else n;
+            const round = s.round_issuer.next() catch unreachable;
 
-            batch.slot_ids[i] = sid;
+            batch.slot_handles[i] = h;
+            batch.slot_rounds[i] = round;
             batch.slot_offsets[i] = @intCast(cursor);
             batch.slot_widths[i] = t.len;
             batch.slot_strides[i] = @intCast(stride);
@@ -1093,7 +1097,7 @@ pub const BatchDraftPool = struct {
                 base_pos,
                 out_tokens[cursor .. cursor + n],
                 out_positions[cursor .. cursor + n],
-            ) catch return DrafterError.InvalidShape;
+            ) catch unreachable;
 
             if (out_parents) |op| {
                 for (0..n) |j| {
@@ -1111,6 +1115,8 @@ pub const BatchDraftPool = struct {
                 }
             }
 
+            s.state = .@"packed";
+            s.active_round = round;
             s.pending_width = t.len;
             s.anchor_token = t.nodes[0].token_id;
             cursor += stride;
@@ -1119,15 +1125,22 @@ pub const BatchDraftPool = struct {
         return batch;
     }
 
-    /// Commit one verified slot, updating its KV offset, emitted count, anchor token, and
-    /// returning its exact KV commit / rewind / compaction map.
-    pub fn commitSingleSlot(
-        self: *BatchDraftPool,
-        slot_id: u32,
-        vr: *const verify_mod.VerifyResult,
-    ) DrafterError!SlotKvOp {
-        const s = self.findSlotMut(slot_id) orelse return DrafterError.SlotNotFound;
+    /// Exit `.packed(round)` back to `.ready` without advancing `kv_pos` or `ext` (used when
+    /// a verify forward fails before commit). Refuses stale handles, non-packed slots, or
+    /// mismatched rounds.
+    pub fn abort(self: *BatchDraftPool, handle: Handle, round: u32) DrafterError!void {
+        const s = self.slots.resolve(handle) orelse return DrafterError.StaleSlot;
+        if (s.state != .@"packed" or round == 0 or s.active_round != round) return DrafterError.InvalidState;
+        s.state = .ready;
+        s.pending_width = 0;
+    }
 
+    fn applyValidatedCommit(
+        self: *BatchDraftPool,
+        handle: Handle,
+        s: *PoolSlot,
+        vr: *const verify_mod.VerifyResult,
+    ) SlotKvOp {
         const kv_anchor = s.kv_pos;
         const emitted_raw: u32 = @intCast(vr.emitted_len);
         const emitted_capped: u32 = if (s.max_new_tokens > 0)
@@ -1148,12 +1161,11 @@ pub const BatchDraftPool = struct {
         s.anchor_token = vr.bonus_token;
         s.pending_width = 0;
         s.last_accepted_drafts = @intCast(vr.draftAcceptedCount());
-        if (vr.stopped_on_eos or (s.max_new_tokens > 0 and s.emitted_total >= s.max_new_tokens)) {
-            s.finished = true;
-        }
+        const is_finished = vr.stopped_on_eos or (s.max_new_tokens > 0 and s.emitted_total >= s.max_new_tokens);
+        s.state = if (is_finished) .finished else .ready;
 
         var op: SlotKvOp = .{
-            .slot_id = slot_id,
+            .slot_handle = handle,
             .kv_anchor_pos = kv_anchor,
             .kv_new_pos = kv_new,
             .kv_rewind_from = kv_anchor + pending,
@@ -1161,33 +1173,95 @@ pub const BatchDraftPool = struct {
             .accepted_drafts = @intCast(vr.draftAcceptedCount()),
             .emitted_len = @intCast(emitted_capped),
             .kv_compact_needed = vr.kv_compact_needed,
-            .finished = s.finished,
+            .finished = is_finished,
             .compact_len = @intCast(vr.accepted_nodes_len),
         };
         for (0..vr.accepted_nodes_len) |j| {
             op.compact_src_rows[j] = vr.accepted_nodes[j];
         }
+
+        if (self.controllers[@intFromEnum(s.drafter_kind)]) |hooks| {
+            hooks.commitExt(hooks.ctx, s, vr, n_commit, &op);
+        }
         return op;
     }
 
-    /// Unpack a whole `BatchVerifyResult` against a `PackedDraftBatch`, updating every slot's
-    /// state and writing per-slot KV commit/rewind/compaction instructions to `out_kv_ops`.
+    /// Single commit entry point for one verified slot. Validates handle generation, `.packed`
+    /// state, and exact round token before mutating `kv_pos`, `state`, and controller `ext`.
+    pub fn commitSingleSlot(
+        self: *BatchDraftPool,
+        handle: Handle,
+        round: u32,
+        vr: *const verify_mod.VerifyResult,
+    ) DrafterError!SlotKvOp {
+        const s = self.slots.resolve(handle) orelse return DrafterError.StaleSlot;
+        if (s.state != .@"packed" or round == 0 or s.active_round != round) return DrafterError.InvalidState;
+        return self.applyValidatedCommit(handle, s, vr);
+    }
+
+    /// Validate-then-mutate batch commit: pairs each `verify_res` entry to its `packed_batch`
+    /// slot by `(Handle, round)`, validates every slot first (zero partial mutation on failure),
+    /// and commits all slots into `out_kv_ops` in `packed_batch` order.
+    /// If any slot was removed via `removeSlot` between pack and commit, the entire batch fails
+    /// with `DrafterError.StaleSlot` and the remaining live slots stay `.packed` so the caller
+    /// can commit them individually via `commitSingleSlot`.
     pub fn unpackAndCommit(
         self: *BatchDraftPool,
         packed_batch: *const PackedDraftBatch,
         verify_res: *const verify_mod.BatchVerifyResult,
         out_kv_ops: []SlotKvOp,
     ) DrafterError!BatchCommitSummary {
-        if (packed_batch.slot_count != verify_res.count) return DrafterError.InvalidShape;
+        if (packed_batch.slot_count != verify_res.count or packed_batch.slot_count > MAX_POOL_SLOTS) {
+            return DrafterError.InvalidShape;
+        }
         if (out_kv_ops.len < packed_batch.slot_count) return DrafterError.BufferTooSmall;
 
-        var summary: BatchCommitSummary = .{
-            .slot_count = packed_batch.slot_count,
-        };
+        const n = packed_batch.slot_count;
 
-        for (0..packed_batch.slot_count) |i| {
-            const sid = packed_batch.slot_ids[i];
-            const op = try self.commitSingleSlot(sid, &verify_res.results[i]);
+        // ── Phase 1: Pure validation & handle/round matching ─────────────────
+        var resolved: [MAX_POOL_SLOTS]*PoolSlot = undefined;
+        var verify_idx: [MAX_POOL_SLOTS]usize = undefined;
+        var used_verify: [MAX_POOL_SLOTS]bool = @splat(false);
+
+        for (0..n) |i| {
+            const h = packed_batch.slot_handles[i];
+            const expected_round = packed_batch.slot_rounds[i];
+
+            for (0..i) |prev| {
+                if (Handle.eql(packed_batch.slot_handles[prev], h)) return DrafterError.InvalidState;
+            }
+
+            // Locate matching entry in `verify_res` by `Handle` (order-independent, D07).
+            var found: ?usize = null;
+            for (0..n) |vi| {
+                if (!used_verify[vi] and Handle.eql(verify_res.slot_handles[vi], h)) {
+                    found = vi;
+                    break;
+                }
+            }
+            const vi = found orelse return DrafterError.InvalidState;
+            if (verify_res.slot_rounds[vi] != expected_round) return DrafterError.InvalidState;
+            used_verify[vi] = true;
+
+            const s = self.slots.resolve(h) orelse return DrafterError.StaleSlot;
+            if (s.state != .@"packed" or expected_round == 0 or s.active_round != expected_round) {
+                return DrafterError.InvalidState;
+            }
+
+            resolved[i] = s;
+            verify_idx[i] = vi;
+        }
+
+        // ── Phase 2: Commit all validated slots (cannot fail) ────────────────
+        var summary: BatchCommitSummary = .{
+            .slot_count = n,
+        };
+        for (0..n) |i| {
+            const op = self.applyValidatedCommit(
+                packed_batch.slot_handles[i],
+                resolved[i],
+                &verify_res.results[verify_idx[i]],
+            );
             out_kv_ops[i] = op;
             summary.total_accepted_drafts += op.accepted_drafts;
             summary.total_emitted_tokens += op.emitted_len;

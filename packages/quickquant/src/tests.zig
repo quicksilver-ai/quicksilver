@@ -55,7 +55,7 @@ test "quickquant.io: Safetensors v1 writer round-trip + end-to-end GGUF and Safe
     defer std.testing.allocator.free(aligned);
     @memcpy(aligned, st_bytes);
     var sf = try qs.SafetensorsFile.parseBuffer(std.testing.allocator, aligned, false);
-    defer sf.deinit(null);
+    defer sf.deinit();
     try std.testing.expectEqual(@as(usize, 2), sf.tensorCount());
 
     const g_conv = try qq.converter.convertSafetensorsToGgufBytes(std.testing.allocator, &sf, .gguf_q4_k, "demo");
@@ -205,7 +205,7 @@ test "quickquant.decode_integration: WeightPlan.fromSafetensors via quicksilver 
     defer a.free(aligned);
     @memcpy(aligned, bytes);
     var sf = try qs.SafetensorsFile.parseBuffer(a, aligned, false);
-    defer sf.deinit(null);
+    defer sf.deinit();
     const st = try qq.WeightPlan.fromSafetensors(&sf, "x");
     var scratch: [2]f32 = undefined;
     var out: [2]u16 = undefined;
@@ -226,7 +226,7 @@ test "quickquant.converter: FP8 and F64 Safetensors tensors are rejected, never 
     defer a.free(aligned);
     @memcpy(aligned, bytes);
     var sf = try qs.SafetensorsFile.parseBuffer(a, aligned, false);
-    defer sf.deinit(null);
+    defer sf.deinit();
     try std.testing.expect(sf.getMeta("fp8.weight").?.dtype == null);
     try std.testing.expect(sf.getMeta("f64.weight").?.dtype == null);
 
@@ -253,7 +253,7 @@ fn convertSingleTensorToGguf(
     defer a.free(page);
     @memcpy(page, bytes);
     var sf = try qs.SafetensorsFile.parseBuffer(a, page, false);
-    defer sf.deinit(null);
+    defer sf.deinit();
     const conv = try qq.converter.convertSafetensorsToGgufBytes(a, &sf, .gguf_q4_k, "demo");
     defer a.free(conv.bytes);
 }
@@ -369,7 +369,7 @@ test "quickquant.converter (#400): fp16/bf16 format override and plan decisions 
     defer a.free(aligned);
     @memcpy(aligned, st_bytes);
     var sf = try qs.SafetensorsFile.parseBuffer(a, aligned, false);
-    defer sf.deinit(null);
+    defer sf.deinit();
 
     // 1. --format fp16 converts F32 tensors to F16 while copying non-float I32 unchanged.
     {
@@ -383,7 +383,7 @@ test "quickquant.converter (#400): fp16/bf16 format override and plan decisions 
         defer a.free(out_page);
         @memcpy(out_page, res.bytes);
         var out_sf = try qs.SafetensorsFile.parseBuffer(a, out_page, false);
-        defer out_sf.deinit(null);
+        defer out_sf.deinit();
 
         const wm = out_sf.getMeta("model.layers.0.mlp.experts.0.gate_proj.weight").?;
         try std.testing.expectEqual(qs.DType.float16, wm.dtype.?);
@@ -421,7 +421,7 @@ test "quickquant.converter (#400): fp16/bf16 format override and plan decisions 
         defer a.free(out_page);
         @memcpy(out_page, res.bytes);
         var out_sf = try qs.SafetensorsFile.parseBuffer(a, out_page, false);
-        defer out_sf.deinit(null);
+        defer out_sf.deinit();
 
         const nm = out_sf.getMeta("model.layers.0.input_layernorm.weight").?;
         try std.testing.expectEqual(qs.DType.bfloat16, nm.dtype.?);
@@ -448,7 +448,7 @@ test "quickquant.converter (#400): fp16/bf16 format override and plan decisions 
         defer a.free(out_page);
         @memcpy(out_page, res.bytes);
         var out_sf = try qs.SafetensorsFile.parseBuffer(a, out_page, false);
-        defer out_sf.deinit(null);
+        defer out_sf.deinit();
 
         for (entries) |e| {
             const got_bytes = out_sf.getBytes(e.name).?;
@@ -470,7 +470,7 @@ test "quickquant.converter (#400): fp16/bf16 format override and plan decisions 
         defer a.free(page16);
         @memcpy(page16, st16);
         var sf16 = try qs.SafetensorsFile.parseBuffer(a, page16, false);
-        defer sf16.deinit(null);
+        defer sf16.deinit();
 
         const same = try qq.converter.convertSafetensorsBytes(a, &sf16, null, .fp16);
         defer a.free(same.bytes);
@@ -485,7 +485,7 @@ test "quickquant.converter (#400): fp16/bf16 format override and plan decisions 
         defer a.free(cross_page);
         @memcpy(cross_page, cross.bytes);
         var cross_sf = try qs.SafetensorsFile.parseBuffer(a, cross_page, false);
-        defer cross_sf.deinit(null);
+        defer cross_sf.deinit();
         try std.testing.expectEqual(qs.DType.bfloat16, cross_sf.getMeta("w.f16").?.dtype.?);
     }
 
@@ -516,7 +516,7 @@ test "quickquant.converter (#400): fp16/bf16 format override and plan decisions 
         defer a.free(page_sp);
         @memcpy(page_sp, st_sp);
         var sf_sp = try qs.SafetensorsFile.parseBuffer(a, page_sp, false);
-        defer sf_sp.deinit(null);
+        defer sf_sp.deinit();
 
         const conv = try qq.converter.convertSafetensorsBytes(a, &sf_sp, null, .fp16);
         defer a.free(conv.bytes);
@@ -527,7 +527,7 @@ test "quickquant.converter (#400): fp16/bf16 format override and plan decisions 
         defer a.free(out_page);
         @memcpy(out_page, conv.bytes);
         var out_sf = try qs.SafetensorsFile.parseBuffer(a, out_page, false);
-        defer out_sf.deinit(null);
+        defer out_sf.deinit();
 
         const got_f32 = out_sf.getBytes("sp.f32").?;
         try std.testing.expectEqual(@as(usize, specials.len * 2), got_f32.len);
@@ -556,4 +556,65 @@ test "quickquant.converter (#370): validateConvertOptions refuses --plan for .gg
     try qq.converter.validateConvertOptions("out.gguf", null);
     try qq.converter.validateConvertOptions("out.safetensors", plan);
     try qq.converter.validateConvertOptions("out.safetensors", null);
+}
+
+test "quickquant (#395): safetensors constants and dtype facts match quickformats single owner" {
+    const meta = qq.formats.safetensors_meta;
+
+    try std.testing.expectEqual(meta.MAX_HEADER_BYTES, qq.safetensors_writer.MAX_HEADER_BYTES);
+    try std.testing.expectEqual(meta.MAX_DIMS, qq.safetensors_writer.MAX_SHAPE_DIMS);
+    try std.testing.expectEqual(meta.MAX_HEADER_BYTES, qs.weights.MAX_HEADER_BYTES);
+    try std.testing.expectEqual(meta.MAX_INDEX_BYTES, qs.weights.MAX_INDEX_BYTES);
+    try std.testing.expectEqualStrings(meta.INDEX_FILENAME, qs.weights.INDEX_FILENAME);
+    try std.testing.expectEqualStrings(meta.SINGLE_MODEL_FILENAME, qs.weights.SINGLE_MODEL_FILENAME);
+    try std.testing.expectEqual(meta.MAX_DIMS, qs.types.MAX_DIMS);
+
+    // Every quickformats DTypeTag resolves through SafetensorsWriter.dtypeByteSize with the same size.
+    for (std.enums.values(meta.DTypeTag)) |tag| {
+        try std.testing.expectEqual(@as(?usize, tag.byteSize()), qq.safetensors_writer.dtypeByteSize(tag.name()));
+    }
+
+    // Every core DType maps to the exact literal Safetensors dtype string from main's old
+    // `safetensorsDTypeName` switch and identical byte size in quickformats.DTypeTag.
+    // Note: `qs.DType` has no member without a Safetensors name (both old and new mappings
+    // are exhaustive switches over all 12 `qs.DType` variants; no fallback exists).
+    const expected_dtype_names = [_]struct { dt: qs.DType, name: []const u8 }{
+        .{ .dt = .bool_, .name = "BOOL" },
+        .{ .dt = .uint8, .name = "U8" },
+        .{ .dt = .uint16, .name = "U16" },
+        .{ .dt = .uint32, .name = "U32" },
+        .{ .dt = .uint64, .name = "U64" },
+        .{ .dt = .int8, .name = "I8" },
+        .{ .dt = .int16, .name = "I16" },
+        .{ .dt = .int32, .name = "I32" },
+        .{ .dt = .int64, .name = "I64" },
+        .{ .dt = .float16, .name = "F16" },
+        .{ .dt = .float32, .name = "F32" },
+        .{ .dt = .bfloat16, .name = "BF16" },
+    };
+    try std.testing.expectEqual(std.enums.values(qs.DType).len, expected_dtype_names.len);
+    for (std.enums.values(qs.DType)) |dt| {
+        const tag = qs.types.dtypeToTag(dt);
+        var matched = false;
+        for (expected_dtype_names) |row| {
+            if (row.dt == dt) {
+                try std.testing.expectEqualStrings(row.name, tag.name());
+                matched = true;
+                break;
+            }
+        }
+        try std.testing.expect(matched);
+        try std.testing.expectEqual(dt.byteSize(), tag.byteSize());
+        try std.testing.expectEqual(@as(?qs.DType, dt), qs.weights.dtypeTagToDType(tag));
+    }
+
+    // Rank > MAX_DIMS is rejected using the shared single-owner bound.
+    var sw = qq.SafetensorsWriter.init(std.testing.allocator);
+    defer sw.deinit();
+    var too_many_dims: [meta.MAX_DIMS + 1]usize = @splat(1);
+    const one_byte = [_]u8{0};
+    try std.testing.expectError(
+        error.InvalidShape,
+        sw.addTensor("rank_overflow", "U8", &too_many_dims, &one_byte),
+    );
 }

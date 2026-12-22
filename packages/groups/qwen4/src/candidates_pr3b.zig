@@ -151,12 +151,13 @@ pub fn launchDagMoe02(
     const g = kg_fusion.graphs;
     if (comptime with_gate) {
         const root = g.graph_qwen4_moe02_router_topk_gate_e256_k8_gk2048.single;
+        const ticket = (try ctl.validateDagKernel(fusion_gen.qwen4_moe02_router_topk_gate_e256_k8_gk2048_metal_fn, &.{ logits, gx_opt.?, gw_opt.? }, &.{ inds_out, scores_out, gate_out_opt.? })).ticket();
         const pso = try cache.getOrCompileBundle(dev, .{
             .fn_name_z = fusion_gen.qwen4_moe02_router_topk_gate_e256_k8_gk2048_metal_fn,
             .msl_source = fusion_gen.qwen4_moe02_router_topk_gate_e256_k8_gk2048_metal_msl,
             .math_mode = fusion_gen.qwen4_moe02_router_topk_gate_e256_k8_gk2048_metal_math_mode,
         });
-        enc.setPipeline(pso);
+        try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(logits, fusionBufSlot(root, "logits"));
         try enc.setTensorReadOnly(gx_opt.?, fusionBufSlot(root, "gx"));
         try enc.setTensorReadOnly(gw_opt.?, fusionBufSlot(root, "gw"));
@@ -164,20 +165,21 @@ pub fn launchDagMoe02(
         try enc.setTensor(scores_out, fusionBufSlot(root, "scores"));
         try enc.setTensor(gate_out_opt.?, fusionBufSlot(root, "glogit"));
         try bindParamsIfRequired(root, fusion_gen.qwen4_moe02_router_topk_gate_e256_k8_gk2048_metal_has_params, g.Qwen4Moe02RouterTopKGateParams, enc, .{ .qs__empty = 0 });
-        try enc.dispatchThreadgroups(.{ 1, rows, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreadgroups(ticket, .{ 1, rows, 1 }, .{ 256, 1, 1 });
     } else {
         const root = g.graph_qwen4_moe02_router_topk_e256_k8.single;
+        const ticket = (try ctl.validateDagKernel(fusion_gen.qwen4_moe02_router_topk_e256_k8_metal_fn, &.{logits}, &.{ inds_out, scores_out })).ticket();
         const pso = try cache.getOrCompileBundle(dev, .{
             .fn_name_z = fusion_gen.qwen4_moe02_router_topk_e256_k8_metal_fn,
             .msl_source = fusion_gen.qwen4_moe02_router_topk_e256_k8_metal_msl,
             .math_mode = fusion_gen.qwen4_moe02_router_topk_e256_k8_metal_math_mode,
         });
-        enc.setPipeline(pso);
+        try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(logits, fusionBufSlot(root, "logits"));
         try enc.setTensor(inds_out, fusionBufSlot(root, "inds"));
         try enc.setTensor(scores_out, fusionBufSlot(root, "scores"));
         try bindParamsIfRequired(root, fusion_gen.qwen4_moe02_router_topk_e256_k8_metal_has_params, g.Qwen4Moe02RouterTopKParams, enc, .{ .qs__empty = 0 });
-        try enc.dispatchThreadgroups(.{ 1, rows, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreadgroups(ticket, .{ 1, rows, 1 }, .{ 256, 1, 1 });
     }
 }
 
@@ -195,6 +197,12 @@ pub fn launchDagAtt17(
 ) !void {
     const g = kg_fusion.graphs;
     const root = g.graph_qwen4_att17_qsa_tail_commit_batch_d128_r4.single;
+    var ro_bufs: [2 + ctl.QSA_TAIL_COMMIT_MAX_SLOTS]qs.Tensor = undefined;
+    ro_bufs[0] = raw_k_all;
+    ro_bufs[1] = meta;
+    const active_tails: usize = @min(@as(usize, k_cnt), ctl.QSA_TAIL_COMMIT_MAX_SLOTS);
+    for (0..active_tails) |idx| ro_bufs[2 + idx] = tails[idx];
+    const ticket = (try ctl.validateDagKernel(fusion_gen.qwen4_att17_qsa_tail_commit_batch_d128_r4_metal_fn, ro_bufs[0 .. 2 + active_tails], &.{ full_k_out, new_tails_out })).ticket();
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_att17_qsa_tail_commit_batch_d128_r4_metal_fn,
         .msl_source = fusion_gen.qwen4_att17_qsa_tail_commit_batch_d128_r4_metal_msl,
@@ -206,7 +214,7 @@ pub fn launchDagAtt17(
         "tail12", "tail13", "tail14", "tail15", "tail16", "tail17",
         "tail18", "tail19", "tail20", "tail21", "tail22", "tail23",
     };
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(raw_k_all, fusionBufSlot(root, "raw_k_all"));
     try enc.setTensorReadOnly(meta, fusionBufSlot(root, "meta"));
     inline for (tail_names, 0..) |tname, idx| {
@@ -215,7 +223,7 @@ pub fn launchDagAtt17(
     try enc.setTensor(full_k_out, fusionBufSlot(root, "full_k_out"));
     try enc.setTensor(new_tails_out, fusionBufSlot(root, "new_tails_out"));
     try bindParamsIfRequired(root, fusion_gen.qwen4_att17_qsa_tail_commit_batch_d128_r4_metal_has_params, g.Qwen4Att17QsaTailCommitBatchParams, enc, .{ .qs__empty = 0 });
-    try enc.dispatchThreadgroups(.{ 1, max_cat_len, k_cnt }, .{ 128, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ 1, max_cat_len, k_cnt }, .{ 128, 1, 1 });
 }
 
 test "qwen4_fus_unit: FUS2_PR3B_OWNERSHIP partitions all 10 served shapes cleanly" {

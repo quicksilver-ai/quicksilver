@@ -1,6 +1,6 @@
 # Quicksilver Architecture and ABI Guide
 
-**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against d69de523 (the qpk recipe sentence against cc360cf3) on 2026-12-21. It describes the code on main, not plans. "We" is the Quicksilver maintainers.
+**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against d69de523 (the qpk recipe sentence against cc360cf3; the Determinism Rules against fd33ab65; the objc-pool-gpu-test line against 740b80d5) on 2026-12-21. It describes the code on main, not plans. "We" is the Quicksilver maintainers.
 
 ## Summary
 
@@ -256,6 +256,7 @@ zig build cabi-audit                             # Audit the exported C symbols 
 zig build backends -Doptimize=ReleaseFast        # Build every backend plugin
 zig build quickmetal -Doptimize=ReleaseFast      # Build libquickmetal.dylib only
 zig build metal-plugin-gpu-test                  # Live GPU test through a loaded libquickmetal.dylib
+zig build objc-pool-gpu-test                     # Prove the objc_pool hot calls autorelease nothing (gpu-test runs it)
 zig build precompile-metallibs                   # Run the Metal AOT precompiler alone
 zig build zigcheck                               # Source owner rules
 zig build qpk -Doptimize=ReleaseFast             # Build the Quickpack CLI

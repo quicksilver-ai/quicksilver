@@ -425,7 +425,7 @@ fn validatePluginVTableWithImage(
 }
 
 /// Versioned copy-out C ABI entry-point symbol exported by every ABI-3+ backend plugin.
-pub const INIT_SYMBOL_V3: [:0]const u8 = "qs_backend_plugin_init_v3";
+pub const INIT_SYMBOL_V3: [:0]const u8 = hal.catalog.PLUGIN_INIT_SYMBOL;
 /// Legacy ABI-2 unversioned entry-point symbol: checked ONLY for presence (never cast or called)
 /// so pre-v3 plugins fail cleanly with `PluginAbiMismatch` instead of crashing on the old 2-arg ABI.
 const LEGACY_INIT_SYMBOL_V2: [:0]const u8 = "qs_backend_plugin_init";
@@ -450,6 +450,28 @@ pub fn copyOutPluginInit(
     if (out_cap < needed) return -1;
     out_vt.* = src.*;
     return 0;
+}
+
+/// Single-owner C ABI plugin entry point exporter (#787).
+/// Exports `INIT_SYMBOL_V3` (`backend_catalog.PLUGIN_INIT_SYMBOL`) via `@export`, forwarding
+/// directly to `copyOutPluginInit` so backend packages never duplicate the symbol name or body.
+pub fn exportPluginInit(comptime c_vtable_ptr: *const QsBackendVTable) void {
+    const Exported = struct {
+        fn init(
+            out_vt_opt: ?*QsBackendVTable,
+            out_cap: u32,
+            out_written_opt: ?*u32,
+            out_abi_version_opt: ?*u32,
+        ) callconv(.c) c_int {
+            return copyOutPluginInit(c_vtable_ptr, out_vt_opt, out_cap, out_written_opt, out_abi_version_opt);
+        }
+    };
+    comptime {
+        if (!std.mem.eql(u8, INIT_SYMBOL_V3, "qs_backend_plugin_init_v3")) {
+            @compileError("exportPluginInit symbol literal drifted from backend_catalog.PLUGIN_INIT_SYMBOL");
+        }
+    }
+    @export(&Exported.init, .{ .name = "qs_backend_plugin_init_v3" });
 }
 
 pub const NUM_KINDS: usize = @typeInfo(BackendKind).@"enum".field_names.len;

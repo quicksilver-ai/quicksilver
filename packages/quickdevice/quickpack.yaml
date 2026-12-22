@@ -14,39 +14,39 @@ toolchain:
 
 entrypoints:
   default:
-    library: zig-out/lib/libquickdevice.dylib
+    library: zig-out/lib/libquickdevice{ext}
     symbol: qs_device_probe
     build: zig build -Doptimize=ReleaseFast
   macos-arm64:
-    library: zig-out/lib/libquickdevice.dylib
+    library: zig-out/lib/libquickdevice{ext}
     symbol: qs_device_probe
     build: zig build -Doptimize=ReleaseFast
   metal:
-    library: zig-out/lib/libquickdevice.dylib
+    library: zig-out/lib/libquickdevice{ext}
     symbol: qs_device_probe
     build: zig build -Doptimize=ReleaseFast
   linux-x86_64:
-    library: zig-out/lib/libquickdevice.so
+    library: zig-out/lib/libquickdevice{ext}
     symbol: qs_device_probe
     build: zig build -Doptimize=ReleaseFast
   linux-arm64:
-    library: zig-out/lib/libquickdevice.so
+    library: zig-out/lib/libquickdevice{ext}
     symbol: qs_device_probe
     build: zig build -Doptimize=ReleaseFast
   cuda:
-    library: zig-out/lib/libquickdevice.so
+    library: zig-out/lib/libquickdevice{ext}
     symbol: qs_device_probe
     build: zig build -Doptimize=ReleaseFast
   rdna4:
-    library: zig-out/lib/libquickdevice.so
+    library: zig-out/lib/libquickdevice{ext}
     symbol: qs_device_probe
     build: zig build -Doptimize=ReleaseFast
   hip:
-    library: zig-out/lib/libquickdevice.so
+    library: zig-out/lib/libquickdevice{ext}
     symbol: qs_device_probe
     build: zig build -Doptimize=ReleaseFast
   cpu:
-    library: zig-out/lib/libquickdevice.so
+    library: zig-out/lib/libquickdevice{ext}
     symbol: qs_device_probe
     build: zig build -Doptimize=ReleaseFast
 

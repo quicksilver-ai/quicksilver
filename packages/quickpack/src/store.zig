@@ -365,6 +365,18 @@ pub const Store = struct {
         return Store.open(a, project, which);
     }
 
+    /// Classifies a relative directory beneath `anchor_fd` using the same no-follow
+    /// directory open (`fsopen.openDirBeneath`) and `Opened` outcome mapping as `Store.open`.
+    /// Used by `activation.zig` so generation lifecycle checks agree with `store.zig` on
+    /// missing, wrong-type (symlink/file), and unreadable (mode-000) live directories.
+    pub fn probeDirBeneath(a: Allocator, anchor_fd: std.posix.fd_t, rel: []const u8, disp_path: []const u8) Allocator.Error!Opened(Dir) {
+        const disp = try a.dupe(u8, disp_path);
+        const dir = fsopen.openDirBeneath(a, anchor_fd, rel) catch |err| {
+            return mapFsOutcome(Dir, a, err, disp);
+        };
+        return .{ .ok = .{ .allocator = a, .fd = dir.fd, .path = disp } };
+    }
+
     /// Opens a store root given as a filesystem path string that the caller
     /// named: the parent is opened as given, the store leaf is opened without
     /// following a symlink.

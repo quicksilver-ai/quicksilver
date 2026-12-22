@@ -11,6 +11,7 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const kg_fusion = @import("quickgroup_fusion");
 const fusion_gen = @import("qs_fusion_generated");
+const ctl = @import("controls.zig");
 
 pub const KernelOwner = enum {
     fused_dag,
@@ -276,17 +277,18 @@ pub fn launchDagLin01Rotate(
         },
         else => @compileError("unsupported LIN-01 rotate K"),
     };
+    const ticket = (try ctl.validateDagKernel(spec.fn_name, &.{x}, &.{x_rot})).ticket();
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = spec.fn_name,
         .msl_source = spec.msl,
         .math_mode = spec.mode,
     });
     const tgs_x: u32 = comptime @divExact(k_dim, 1024);
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, fusionBufSlot(spec.root, "x"));
     try enc.setTensor(x_rot, fusionBufSlot(spec.root, "x_rot"));
     try bindParamsIfRequired(spec.root, spec.has_params, spec.Params, enc, .{ .qs__empty = 0 });
-    try enc.dispatchThreadgroups(.{ tgs_x, m_rows, 1 }, .{ 128, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ tgs_x, m_rows, 1 }, .{ 128, 1, 1 });
 }
 
 pub fn launchDagLin01Gemv(
@@ -419,6 +421,7 @@ pub fn launchDagLin01Gemv(
     } else {
         @compileError("unsupported LIN-01 GEMV served shape");
     };
+    const ticket = (try ctl.validateDagKernel(spec.fn_name, &.{ x_rot, wq, ws }, &.{y})).ticket();
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = spec.fn_name,
         .msl_source = spec.msl,
@@ -426,13 +429,13 @@ pub fn launchDagLin01Gemv(
     });
     const bn: u32 = comptime 4 * @divExact(32, @divExact(b_blk, 16));
     const tgs_x: u32 = comptime (n_dim + bn - 1) / bn;
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x_rot, fusionBufSlot(spec.root, "x_rot"));
     try enc.setTensorReadOnly(wq, fusionBufSlot(spec.root, "wq"));
     try enc.setTensorReadOnly(ws, fusionBufSlot(spec.root, "ws"));
     try enc.setTensor(y, fusionBufSlot(spec.root, "y"));
     try bindParamsIfRequired(spec.root, spec.has_params, spec.Params, enc, .{ .qs__empty = 0 });
-    try enc.dispatchThreadgroups(.{ tgs_x, 1, 1 }, .{ 128, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ tgs_x, 1, 1 }, .{ 128, 1, 1 });
 }
 
 pub fn launchDagMoe06(
@@ -448,19 +451,20 @@ pub fn launchDagMoe06(
 ) !void {
     const g = kg_fusion.graphs;
     const root = g.graph_qwen4_moe06_stage1_b256_n1024_k2048_tk8.single;
+    const ticket = (try ctl.validateDagKernel(fusion_gen.qwen4_moe06_stage1_b256_n1024_k2048_tk8_metal_fn, &.{ x_rot, w_gu, ws_gu, inds }, &.{y1})).ticket();
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_moe06_stage1_b256_n1024_k2048_tk8_metal_fn,
         .msl_source = fusion_gen.qwen4_moe06_stage1_b256_n1024_k2048_tk8_metal_msl,
         .math_mode = fusion_gen.qwen4_moe06_stage1_b256_n1024_k2048_tk8_metal_math_mode,
     });
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x_rot, fusionBufSlot(root, "x_rot"));
     try enc.setTensorReadOnly(w_gu, fusionBufSlot(root, "w_gu"));
     try enc.setTensorReadOnly(ws_gu, fusionBufSlot(root, "ws_gu"));
     try enc.setTensorReadOnly(inds, fusionBufSlot(root, "inds"));
     try enc.setTensor(y1, fusionBufSlot(root, "y1"));
     try bindParamsIfRequired(root, fusion_gen.qwen4_moe06_stage1_b256_n1024_k2048_tk8_metal_has_params, g.Qwen4Moe06Stage1B256Params, enc, .{ .qs__empty = 0 });
-    try enc.dispatchThreadgroups(.{ 128, total_pairs, 1 }, .{ 256, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ 128, total_pairs, 1 }, .{ 256, 1, 1 });
 }
 
 pub fn launchDagMoe15(
@@ -483,12 +487,13 @@ pub fn launchDagMoe15(
     const g = kg_fusion.graphs;
     if (comptime is_s1) {
         const root = g.graph_qwen4_moe15_h4l_s1_n1024_k2048.single;
+        const ticket = (try ctl.validateDagKernel(fusion_gen.qwen4_moe15_h4l_s1_n1024_k2048_metal_fn, &.{ x_rot, w, ms, ws, active_exp, exp_off, num_active, sorted_pair }, &.{y})).ticket();
         const pso = try cache.getOrCompileBundle(dev, .{
             .fn_name_z = fusion_gen.qwen4_moe15_h4l_s1_n1024_k2048_metal_fn,
             .msl_source = fusion_gen.qwen4_moe15_h4l_s1_n1024_k2048_metal_msl,
             .math_mode = fusion_gen.qwen4_moe15_h4l_s1_n1024_k2048_metal_math_mode,
         });
-        enc.setPipeline(pso);
+        try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(x_rot, fusionBufSlot(root, "x_rot"));
         try enc.setTensorReadOnly(w, fusionBufSlot(root, "w"));
         try enc.setTensorReadOnly(ms, fusionBufSlot(root, "ms"));
@@ -499,15 +504,16 @@ pub fn launchDagMoe15(
         try enc.setTensorReadOnly(sorted_pair, fusionBufSlot(root, "sorted_pair"));
         try enc.setTensor(y, fusionBufSlot(root, "y"));
         try bindParamsIfRequired(root, fusion_gen.qwen4_moe15_h4l_s1_n1024_k2048_metal_has_params, g.Qwen4Moe15H4lS1Params, enc, .{ .qs__empty = 0 });
-        try enc.dispatchThreadgroups(.{ 1, 64, max_u }, .{ 32, 8, 1 });
+        try enc.launchThreadgroups(ticket, .{ 1, 64, max_u }, .{ 32, 8, 1 });
     } else {
         const root = g.graph_qwen4_moe15_h4l_s2_n2048_k512_r2.single;
+        const ticket = (try ctl.validateDagKernel(fusion_gen.qwen4_moe15_h4l_s2_n2048_k512_r2_metal_fn, &.{ x_rot, w, ms, ws, active_exp, exp_off, num_active, sorted_pair, scores }, &.{y})).ticket();
         const pso = try cache.getOrCompileBundle(dev, .{
             .fn_name_z = fusion_gen.qwen4_moe15_h4l_s2_n2048_k512_r2_metal_fn,
             .msl_source = fusion_gen.qwen4_moe15_h4l_s2_n2048_k512_r2_metal_msl,
             .math_mode = fusion_gen.qwen4_moe15_h4l_s2_n2048_k512_r2_metal_math_mode,
         });
-        enc.setPipeline(pso);
+        try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(x_rot, fusionBufSlot(root, "x_rot"));
         try enc.setTensorReadOnly(w, fusionBufSlot(root, "w"));
         try enc.setTensorReadOnly(ms, fusionBufSlot(root, "ms"));
@@ -519,7 +525,7 @@ pub fn launchDagMoe15(
         try enc.setTensorReadOnly(scores, fusionBufSlot(root, "scores"));
         try enc.setTensor(y, fusionBufSlot(root, "y"));
         try bindParamsIfRequired(root, fusion_gen.qwen4_moe15_h4l_s2_n2048_k512_r2_metal_has_params, g.Qwen4Moe15H4lS2Params, enc, .{ .qs__empty = 0 });
-        try enc.dispatchThreadgroups(.{ 1, 64, max_u }, .{ 32, 8, 1 });
+        try enc.launchThreadgroups(ticket, .{ 1, 64, max_u }, .{ 32, 8, 1 });
     }
 }
 

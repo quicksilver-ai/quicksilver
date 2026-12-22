@@ -12,6 +12,7 @@ const std = @import("std");
 pub const walk = @import("walk.zig");
 pub const ast = @import("ast.zig");
 pub const rules = @import("rules.zig");
+pub const ep1 = @import("ep1.zig");
 pub const table = @import("table.zig");
 pub const resolved_graph = @import("resolved_graph.zig");
 
@@ -155,22 +156,40 @@ pub const StdPathGate = struct {
     allowed_paths: []const StdPathEntry,
 };
 
-/// D5 owner row for `ExternGate` (`FS-N5`): allows extern declarations in `path` whose
-/// symbol name matches the `names_only_in_owners` list of `plg_row_id` (and nothing else).
+/// D5 owner row for `ExternGate` (`FS-N5` / `OBJC-POOL-1`): allows extern declarations in `path`
+/// whose symbol name matches either the `names_only_in_owners` list of `plg_row_id` or one of
+/// `prefixes` (and optionally restricted to declarations under `decl`).
 /// An owner row with 0 hits fails with `ZC-STALE`.
 pub const ExternOwnerRow = struct {
     path: []const u8,
-    plg_row_id: []const u8,
-    /// When true, `pub extern` declarations matching `plg_row_id` are permitted (e.g. `metal.zig`).
+    plg_row_id: ?[]const u8 = null,
+    /// Optional declaration path prefix (e.g. `"c_raw"`, `"c_ffi"`, `"raw_pool"`).
+    decl: []const u8 = "",
+    /// Symbol-name prefixes allowed when `plg_row_id` is null.
+    prefixes: []const []const u8 = &.{},
+    /// When true, `pub extern` declarations matching this owner row are permitted (e.g. `metal.zig`).
     allow_pub: bool = false,
+    /// When true and `decl` is non-empty, the enclosing container declaration named `decl` must not be `pub`.
+    forbid_pub_container: bool = false,
 };
 
 /// Whole-repository deny-by-default gate over every `extern` symbol declaration (`extern "..." fn|var|const`,
-/// bare `extern fn|var|const`) and `@extern(...)` (`FS-N5`, #755 rev 2.2).
+/// bare `extern fn|var|const`) and `@extern(...)` (`FS-N5`, #755 rev 2.2; `OBJC-POOL-1`, #906).
 /// `extern struct`, `extern union`, and `extern enum` are layout types and not sites.
 pub const ExternGate = struct {
     exempt_prefixes: []const []const u8 = &.{},
+    /// When non-empty, only extern symbols matching one of these prefixes are checked by this row.
+    /// Unnamed extern fn declarations and non-literal `@extern` `.name` still fail closed.
+    match_prefixes: []const []const u8 = &.{},
     owner_rows: []const ExternOwnerRow = &.{},
+};
+
+/// Restricts member access on `@import(mod)` aliases (and direct `@import(mod).x`) to approved
+/// member-name prefixes (types/constants only, never called), refusing fn-decl access,
+/// non-literal `@field`, and alias escapes outside `@hasDecl` / `@typeInfo` (`OBJC-POOL-2`, #906).
+pub const ImportMemberGate = struct {
+    import_modules: []const []const u8,
+    allowed_member_prefixes: []const []const u8,
 };
 
 /// One callee checked by `LiteralArg` (0-based argument index of the required struct literal).
@@ -229,6 +248,15 @@ pub const NoMethodOnCallResult = struct {
     forbidden_methods: []const []const u8,
 };
 
+/// Enforces Rule EP-1 (error-path test coverage, test-root listing, and shrink-only uncovered
+/// ratchet) across one package scope.
+pub const ErrorPathCoverage = struct {
+    package_name: []const u8,
+    test_roots: []const []const u8,
+    test_support: []const []const u8 = &.{},
+    uncovered: []const Site = &.{},
+};
+
 /// Syntactic rule kinds evaluated over `std.zig.Ast`.
 pub const Rule = union(enum) {
     no_builtin: []const []const u8,
@@ -245,9 +273,11 @@ pub const Rule = union(enum) {
     literal_arg: LiteralArg,
     std_path_gate: StdPathGate,
     extern_gate: ExternGate,
+    import_member_gate: ImportMemberGate,
     no_inline_asm: void,
     no_error_dropping_handlers: NoErrorDroppingHandlers,
     no_method_on_call_result: NoMethodOnCallResult,
+    error_path_coverage: ErrorPathCoverage,
 };
 
 /// One owner-rule row in `table.zig`.
@@ -398,4 +428,88 @@ pub fn checkTreeWithOptions(
     }
     try state.finalize(allocator, rows, computed_allow, &report);
     return report;
+}
+
+pub const PackageUncovered = struct {
+    package_name: []const u8,
+    entries: std.ArrayListUnmanaged(ep1.UncoveredEntry),
+
+    pub fn deinit(self: *PackageUncovered, allocator: std.mem.Allocator) void {
+        for (self.entries.items) |*e| e.deinit(allocator);
+        self.entries.deinit(allocator);
+    }
+};
+
+/// Walks `root_dir` and collects all currently uncovered EP-1 units per package, sorted by
+/// `(path, decl)` for generating `src/zigcheck/ep1_uncovered.zig`.
+pub fn listUncoveredWithOptions(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root_dir: []const u8,
+    opts: walk.WalkOptions,
+    rows: []const Row,
+    computed_allow: []const Allow,
+) !std.ArrayListUnmanaged(PackageUncovered) {
+    var report: Report = .{};
+    defer report.deinit(allocator);
+
+    var files = try walk.collectZigFiles(allocator, io, root_dir, opts, &report);
+    defer {
+        for (files.items) |*f| f.deinit(allocator);
+        files.deinit(allocator);
+    }
+
+    var state = try rules.RunState.init(allocator, rows, computed_allow);
+    defer state.deinit(allocator);
+
+    for (files.items) |f| {
+        try rules.checkBytes(allocator, f.rel_path, f.bytes, rows, computed_allow, &state, &report);
+    }
+
+    var out: std.ArrayListUnmanaged(PackageUncovered) = .empty;
+    errdefer {
+        for (out.items) |*p| p.deinit(allocator);
+        out.deinit(allocator);
+    }
+    try ep1.finalize(allocator, rows, &state.ep1_state, &report, &out);
+    return out;
+}
+
+test "error-path: listUncoveredWithOptions" {
+    const qsgate = @import("qsgate");
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "pkg/src");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "pkg/src/a.zig",
+        .data = "const std = @import(\"std\");\npub fn f(al: std.mem.Allocator) !void { _ = al; }\n",
+    });
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir_path);
+
+    const runs = try qsgate.run(struct {
+        fn runCheck(a: std.mem.Allocator, root_path: []const u8, test_io: std.Io) !void {
+            const rows = [_]Row{.{
+                .id = "EP-1-root-test",
+                .added_by = "#962",
+                .scope = &.{"pkg/src/"},
+                .rule = .{
+                    .error_path_coverage = .{
+                        .package_name = "pkg",
+                        .test_roots = &.{"pkg/src/a.zig"},
+                        .uncovered = &.{},
+                    },
+                },
+            }};
+            var pkgs = try listUncoveredWithOptions(a, test_io, root_path, .{}, &rows, &.{});
+            defer {
+                for (pkgs.items) |*p| p.deinit(a);
+                pkgs.deinit(a);
+            }
+        }
+    }.runCheck, .{ dir_path, io });
+    try std.testing.expect(runs >= 5);
 }

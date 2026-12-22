@@ -770,6 +770,9 @@ fn f32UlpDiff(a: f32, b: f32) u32 {
 /// 1 ULP of BF16 is 2^-7 relative; 2 ULP is 2^-6.
 pub const BF16_1ULP_REL: f32 = 1.0 / 128.0;
 pub const BF16_2ULP_REL: f32 = 2.0 / 128.0;
+/// 1 ULP of FP16 is 2^-10 relative; 2 ULP is 2^-9.
+pub const F16_1ULP_REL: f32 = 1.0 / 1024.0;
+pub const F16_2ULP_REL: f32 = 2.0 / 1024.0;
 /// FP32 unit roundoff u = 2^-24.
 pub const FP32_U: f64 = 1.0 / 16777216.0;
 
@@ -1136,6 +1139,50 @@ pub const Operand = struct {
                 if (@abs(gf - wf) > tol) {
                     std.debug.print(
                         "[qs_test_operands] '{s}' bf16 floor mismatch at {d}: got={d:.6} want={d:.6} (floor={e} rel={e} tol={e})\n",
+                        .{ self.name, i, gf, wf, floor, rel_tol, tol },
+                    );
+                    return Error.ValueMismatch;
+                }
+            }
+        }
+        try self.checkPads();
+        self.checked = true;
+    }
+
+    /// Per-element analytical floor + relative ULP bound check for FP16 operands, plus pad check.
+    /// Rejects NaN and requires exact bit equality on ±inf. Marks `self` as checked for `case.finish()`.
+    pub fn expectF16Floors(self: *Operand, want: []const u16, floors: []const f32, rel_tol: f32) Error!void {
+        if (self.dtype != .float16) return Error.UnsupportedDType;
+        if (want.len != self.layout.logical_elems or floors.len != self.layout.logical_elems) {
+            return Error.LengthMismatch;
+        }
+        const raw = self.rawBytes();
+        for (want, floors, 0..) |w, floor, i| {
+            const off = self.logicalByteOffset(i);
+            var got: u16 = undefined;
+            @memcpy(std.mem.asBytes(&got), raw[off .. off + 2]);
+            const gf: f64 = @as(f16, @bitCast(got));
+            const wf: f64 = @as(f16, @bitCast(w));
+            if (std.math.isNan(gf) or std.math.isNan(wf)) {
+                std.debug.print(
+                    "[qs_test_operands] '{s}' f16 floor NaN mismatch at {d}: got=0x{x} want=0x{x}\n",
+                    .{ self.name, i, got, w },
+                );
+                return Error.ValueMismatch;
+            }
+            if (!std.math.isFinite(gf) or !std.math.isFinite(wf)) {
+                if (got != w) {
+                    std.debug.print(
+                        "[qs_test_operands] '{s}' f16 floor non-finite mismatch at {d}: got=0x{x} want=0x{x}\n",
+                        .{ self.name, i, got, w },
+                    );
+                    return Error.ValueMismatch;
+                }
+            } else {
+                const tol: f64 = @as(f64, floor) + @as(f64, rel_tol) * @abs(wf);
+                if (@abs(gf - wf) > tol) {
+                    std.debug.print(
+                        "[qs_test_operands] '{s}' f16 floor mismatch at {d}: got={d:.6} want={d:.6} (floor={e} rel={e} tol={e})\n",
                         .{ self.name, i, gf, wf, floor, rel_tol, tol },
                     );
                     return Error.ValueMismatch;
@@ -2313,6 +2360,30 @@ test "qs_test_operands: every expect* method rejects corrupted pad bytes" {
     try std.testing.expect(!obf.checked);
     obf.rawBytes()[0] = saved_bf;
     try obf.expectEqual(u16, &base_bf);
+
+    // Padded f16 output for expectF16Floors (pad corruption, value mismatch, NaN, ±inf).
+    const of16 = try case.output("pad_f16", .float16, &.{ 2, 3 }, .{});
+    const base_f16 = [_]u16{
+        @bitCast(@as(f16, 1.0)), @bitCast(@as(f16, 2.0)), @bitCast(@as(f16, 3.0)),
+        @bitCast(@as(f16, 4.0)), @bitCast(@as(f16, 5.0)), @bitCast(@as(f16, 6.0)),
+    };
+    for (base_f16, 0..) |v, i| {
+        const off = of16.logicalByteOffset(i);
+        @memcpy(of16.rawBytes()[off .. off + 2], std.mem.asBytes(&v));
+    }
+    const saved_f16 = of16.rawBytes()[0];
+    of16.rawBytes()[0] ^= 0xFF;
+    try std.testing.expectError(Error.PadCorrupted, of16.expectF16Floors(&base_f16, &zero_floors, F16_1ULP_REL));
+    try std.testing.expect(!of16.checked);
+    of16.rawBytes()[0] = saved_f16;
+    var bad_f16 = base_f16;
+    bad_f16[0] = @bitCast(@as(f16, 1.5));
+    try std.testing.expectError(Error.ValueMismatch, of16.expectF16Floors(&bad_f16, &zero_floors, F16_1ULP_REL));
+    bad_f16[0] = 0x7E00; // NaN
+    try std.testing.expectError(Error.ValueMismatch, of16.expectF16Floors(&bad_f16, &zero_floors, F16_1ULP_REL));
+    bad_f16[0] = 0x7C00; // +inf vs 1.0
+    try std.testing.expectError(Error.ValueMismatch, of16.expectF16Floors(&bad_f16, &zero_floors, F16_1ULP_REL));
+    try of16.expectF16Floors(&base_f16, &zero_floors, F16_1ULP_REL);
 
     // Padded i8 output for expectI8Tol.
     const oi8 = try case.output("pad_i8", .int8, &.{ 2, 3 }, .{});

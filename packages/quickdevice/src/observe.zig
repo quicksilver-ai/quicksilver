@@ -9,6 +9,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const qd_observe_c = @import("qd_observe_c");
+const objc_pool = @import("objc_pool");
 
 const is_macos = builtin.os.tag == .macos;
 
@@ -64,10 +65,10 @@ pub const QdObservation = extern struct {
 };
 
 const c_ffi = if (is_macos) struct {
-    extern "c" fn qd_observe(out_obs: *QdObservation) c_int;
-    extern "c" fn qd_observe_device(dev: ?*anyopaque, out_obs: *QdObservation) c_int;
-    extern "c" fn qd_observe_all(out_obs: [*]QdObservation, max_obs: usize, out_count: *usize, out_total_count: ?*usize) c_int;
-    extern "c" fn qd_observe_parse_os_version(
+    pub extern "c" fn qd_observe(out_obs: *QdObservation) c_int;
+    pub extern "c" fn qd_observe_device(dev: ?*anyopaque, out_obs: *QdObservation) c_int;
+    pub extern "c" fn qd_observe_all(out_obs: [*]QdObservation, max_obs: usize, out_count: *usize, out_total_count: ?*usize) c_int;
+    pub extern "c" fn qd_observe_parse_os_version(
         version_str: ?[*:0]const u8,
         out_major: *u32,
         out_minor: *u32,
@@ -75,12 +76,14 @@ const c_ffi = if (is_macos) struct {
     ) void;
 } else struct {};
 
+const C = objc_pool.Caller(c_ffi, &.{});
+
 /// Lazily observes the system default Metal device and host OS version triple.
 /// Returns `null` on non-macOS or when no Metal device is available.
 pub fn observeDefault() ?QdObservation {
     if (comptime !is_macos) return null;
     var obs: QdObservation = .{};
-    if (c_ffi.qd_observe(&obs) != 0) return null;
+    if (C.call(.qd_observe, .{&obs}) != 0) return null;
     return obs;
 }
 
@@ -89,7 +92,7 @@ pub fn observeDefault() ?QdObservation {
 pub fn observeDevice(dev_raw: *anyopaque) ?QdObservation {
     if (comptime !is_macos) return null;
     var obs: QdObservation = .{};
-    if (c_ffi.qd_observe_device(dev_raw, &obs) != 0) return null;
+    if (C.call(.qd_observe_device, .{ dev_raw, &obs }) != 0) return null;
     return obs;
 }
 
@@ -106,7 +109,7 @@ pub fn observeAllWithTotal(buf: []QdObservation) ObserveAllResult {
     if (buf.len == 0) return .{ .slice = buf[0..0], .total_count = 0 };
     var count: usize = 0;
     var total_count: usize = 0;
-    if (c_ffi.qd_observe_all(buf.ptr, buf.len, &count, &total_count) != 0) return .{ .slice = buf[0..0], .total_count = 0 };
+    if (C.call(.qd_observe_all, .{ buf.ptr, buf.len, &count, &total_count }) != 0) return .{ .slice = buf[0..0], .total_count = 0 };
     return .{ .slice = buf[0..@min(count, buf.len)], .total_count = @max(total_count, count) };
 }
 
@@ -128,7 +131,7 @@ pub fn parseOsVersionCForTest(version_str: [*:0]const u8) OsVersionTriple {
     var maj: u32 = 0;
     var min: u32 = 0;
     var pat: u32 = 0;
-    c_ffi.qd_observe_parse_os_version(version_str, &maj, &min, &pat);
+    C.call(.qd_observe_parse_os_version, .{ version_str, &maj, &min, &pat });
     return .{ .major = maj, .minor = min, .patch = pat };
 }
 

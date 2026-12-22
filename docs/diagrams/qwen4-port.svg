@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 856" role="img" aria-labelledby="title desc">
 <title id="title">Qwen4 on Quicksilver Metal</title>
-<desc id="desc">Stock mlx-serve calls the Qwen4 plugin. Qwen4 and TurboNAX share one SDK wrapper. Legacy MLX, selected graph replay and native Quicksilver execution are alternatives. Native execution owns weights, replay and per-slot state. The host receives newly constructed output arrays.</desc>
+<desc id="desc">Stock mlx-serve calls the Qwen4 plugin. Qwen4 and TurboNAX share one SDK wrapper. Legacy MLX, selected graph replay and native Quicksilver execution are alternatives. Native execution maps the target weights except small unaligned tensors, which it copies. It holds copies of the drafter weights, and owns replay and per-slot state. The host receives newly constructed output arrays.</desc>
 <defs>
  <marker id="arrow" orient="auto" markerWidth="7" markerHeight="7" refX="6" refY="3.5"><path d="M0 0L7 3.5L0 7Z" fill="#476178"/></marker>
  <style>
@@ -11,7 +11,7 @@
 </defs>
 <rect width="1200" height="856" fill="#f4f7fa"/>
 <text x="44" y="40" class="tag">QWEN4  /  METAL PORT                                      </text>
-<text x="1156" y="40" class="tag" text-anchor="end">SOURCE MAP   ·   15 DEC 2026</text>
+<text x="1156" y="40" class="tag" text-anchor="end">SOURCE MAP   ·   21 DEC 2026</text>
 <text x="44" y="87" class="title">One model implementation, three execution paths</text>
 <rect x="44" y="120" width="294" height="126" rx="13" class="box"/>
 <text x="65" y="153" class="tag">HOST</text>
@@ -36,17 +36,17 @@
 <text x="405" y="348" class="body white">Build options and runtime flags select the implementation.</text>
 <path d="M204 372V417" class="line"/><path d="M567 372V417" class="line"/><path d="M959 372V417" class="line"/>
 <rect x="44" y="417" width="320" height="161" rx="12" class="box"/>
-<text x="65" y="450" class="tag">01   /   REFERENCE</text>
+<text x="65" y="450" class="tag">REFERENCE</text>
 <text x="65" y="485" class="h">Host MLX</text>
 <text x="65" y="519" class="body">Existing arrays and kernels</text>
 <text x="65" y="546" class="body">Default comparison path</text>
 <rect x="386" y="417" width="362" height="161" rx="12" fill="#eef1ff" stroke="#b9c3e8"/>
-<text x="407" y="450" class="tag">02   /   BRIDGE</text>
+<text x="407" y="450" class="tag">BRIDGE</text>
 <text x="407" y="485" class="h">Selected graph replay</text>
 <text x="407" y="519" class="body">Host arrays, Quicksilver dispatch</text>
 <text x="407" y="546" class="body">Drafter or target segments</text>
 <rect x="770" y="417" width="386" height="161" rx="12" fill="#ddf4ec" stroke="#78bfae"/>
-<text x="792" y="450" class="tag sea">03   /   NATIVE TARGET</text>
+<text x="792" y="450" class="tag sea">NATIVE</text>
 <text x="792" y="485" class="h sea">Quicksilver Metal</text>
 <text x="792" y="519" class="body">Native arrays, blocks and state</text>
 <text x="792" y="546" class="body">Host conversion at plugin edges</text>
@@ -54,9 +54,9 @@
 <rect x="44" y="630" width="1112" height="165" rx="12" fill="#fff" stroke="#78bfae"/>
 <text x="66" y="661" class="tag sea">INSIDE NATIVE EXECUTION</text>
 <path d="M395 682V774M765 682V774" stroke="#cad7df"/>
-<text x="66" y="708" class="h">Model lifetime</text>
-<text x="66" y="739" class="body">Map safetensors shards.</text>
-<text x="66" y="765" class="body">Keep weight buffers resident.</text>
+<text x="66" y="708" class="h">Target model lifetime</text>
+<text x="66" y="739" class="body">Map the target's safetensors shards.</text>
+<text x="66" y="765" class="body">Keep its weight buffers resident.</text>
 <text x="420" y="708" class="h">Graph lifetime</text>
 <text x="420" y="739" class="body">Record dispatches once.</text>
 <text x="420" y="765" class="body">Patch inputs on replay.</text>

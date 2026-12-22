@@ -4542,7 +4542,7 @@ test "teardown r3 review: failed alloc balances checked_out (a4), teardown evict
         defer hc.destroy();
 
         var buf = try qs.Buffer.allocWithHoldContext(dev, 4096, hc);
-        buf.markResident();
+        try std.testing.expect(buf.tryMakeResident());
         hc.closeOwner();
 
         const rel_before = FakeBackend.g_buf_releases.load(.acquire);
@@ -4869,5 +4869,244 @@ test "#744: HoldList.appendOpen returns Error.Busy at MAX_OPEN / MAX_FOREIGN ins
         try tl_ok.appendOpen(&h);
         try std.testing.expectEqual(@as(u32, rem_foreign + 1), h.openCount());
         try std.testing.expectEqual(Hold.MAX_FOREIGN, h.foreignCount());
+    }
+}
+
+// ── Test 48 (#635): per-Context recovery for AlignedWeightArena, Arena, and DoubleBufferedScheduler ──
+
+test "residency #635: NOT_TERMINAL on Context A AlignedWeightArena, Arena, and DoubleBufferedScheduler leaves fallback and Context B healthy" {
+    FakeBackend.reset();
+    const fallback = qs.lifecycle.hold.fallbackContext();
+    try std.testing.expect(!fallback.isFaulted());
+
+    const dev: qs.Device = .{
+        .vt = &FakeBackend.vt_with_handler,
+        .raw = @ptrFromInt(0x1000),
+        .info = .{ .backend = .metal, .has_unified_memory = true },
+        .env = try qs.config.snapshot(),
+        .facts = try sharedFakeFacts(),
+    };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    // 1. Context A allocates via Context-scoped constructors, binds all into a CB, and suffers NOT_TERMINAL.
+    const hc_a = try createFakeHc();
+    var ctx_a: qs.Context = .{
+        .allocator = std.testing.allocator,
+        .dev = dev,
+        .queue = stream,
+        .pipelines = qs.PipelineCache.init(std.testing.allocator),
+        .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc_a),
+        .hold_ctx = hc_a,
+    };
+
+    var aligned_a = ctx_a.createAlignedWeightArena(std.testing.allocator);
+    var src_bytes: [64]u8 = @splat(0x3C);
+    const t_aligned_a = try aligned_a.copyAligned(dev, &src_bytes, &.{16}, .float32);
+
+    var arena_a = try ctx_a.createArena(16384);
+    const t_arena_a = try arena_a.allocTensor(&.{16}, .float32);
+
+    var sched_a = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx_a, 16384);
+    const t_sched_a0 = try sched_a.arenas[0].allocTensor(&.{16}, .float32);
+    const t_sched_a1 = try sched_a.arenas[1].allocTensor(&.{16}, .float32);
+
+    try std.testing.expectEqual(hc_a, t_aligned_a.owner.?.ctx);
+    try std.testing.expectEqual(hc_a, arena_a.ownerHold().?.ctx);
+    try std.testing.expectEqual(hc_a, sched_a.arenas[0].ownerHold().?.ctx);
+    try std.testing.expectEqual(hc_a, sched_a.arenas[1].ownerHold().?.ctx);
+
+    var cb_a = try ctx_a.beginCommandBuffer(false);
+    const raw_cb_a = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb_a);
+    {
+        var enc_a = try cb_a.beginCompute();
+        try enc_a.setTensor(t_aligned_a, 0);
+        try enc_a.setTensor(t_arena_a, 1);
+        try enc_a.setTensor(t_sched_a0, 2);
+        try enc_a.setTensor(t_sched_a1, 3);
+        enc_a.end();
+    }
+    try cb_a.commitAsync();
+    FakeBackend.fireCb(raw_cb_a, hal.CMD_STATUS_NOT_TERMINAL);
+
+    // Context A is faulted, while the process-wide fallback context stays completely clean.
+    try std.testing.expect(hc_a.isFaulted());
+    try std.testing.expect(!fallback.isFaulted());
+    try std.testing.expectError(Error.CommandBufferExecutionFailed, t_aligned_a.owner.?.waitForReuse());
+    try std.testing.expectError(Error.CommandBufferExecutionFailed, arena_a.reset());
+    try std.testing.expectError(Error.CommandBufferExecutionFailed, sched_a.arenas[0].reset());
+    try std.testing.expectError(Error.CommandBufferExecutionFailed, sched_a.arenas[1].reset());
+
+    cb_a.release();
+    sched_a.deinit();
+    arena_a.deinit();
+    aligned_a.deinit();
+    ctx_a.deinit();
+
+    // 2. Recreated Context B is healthy across all three owners.
+    const hc_b = try createFakeHc();
+    var ctx_b: qs.Context = .{
+        .allocator = std.testing.allocator,
+        .dev = dev,
+        .queue = stream,
+        .pipelines = qs.PipelineCache.init(std.testing.allocator),
+        .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc_b),
+        .hold_ctx = hc_b,
+    };
+    defer ctx_b.deinit();
+
+    var aligned_b = ctx_b.createAlignedWeightArena(std.testing.allocator);
+    defer aligned_b.deinit();
+    const t_aligned_b = try aligned_b.copyAligned(dev, &src_bytes, &.{16}, .float32);
+
+    var arena_b = try ctx_b.createArena(16384);
+    defer arena_b.deinit();
+    const t_arena_b = try arena_b.allocTensor(&.{16}, .float32);
+
+    var sched_b = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx_b, 16384);
+    defer sched_b.deinit();
+    const t_sched_b0 = try sched_b.arenas[0].allocTensor(&.{16}, .float32);
+    const t_sched_b1 = try sched_b.arenas[1].allocTensor(&.{16}, .float32);
+
+    try std.testing.expect(!hc_b.isFaulted());
+    try std.testing.expect(!fallback.isFaulted());
+
+    var cb_b = try ctx_b.beginCommandBuffer(false);
+    const raw_cb_b = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb_b);
+    {
+        var enc_b = try cb_b.beginCompute();
+        try enc_b.setTensor(t_aligned_b, 0);
+        try enc_b.setTensor(t_arena_b, 1);
+        try enc_b.setTensor(t_sched_b0, 2);
+        try enc_b.setTensor(t_sched_b1, 3);
+        enc_b.end();
+    }
+    try cb_b.commitAsync();
+    FakeBackend.fireCb(raw_cb_b, 0);
+    cb_b.release();
+
+    try std.testing.expect(!hc_b.isFaulted());
+    try std.testing.expect(!fallback.isFaulted());
+    try t_aligned_b.owner.?.waitForReuse();
+    try arena_b.reset();
+    try sched_b.arenas[0].reset();
+    try sched_b.arenas[1].reset();
+    try sched_b.drainAll();
+}
+
+test "#1130: setBufferHeld and setTensorAccess keep bound_inline_mask and custom-write guard intact when hold fails" {
+    const alloc = std.testing.allocator;
+    const HoldList = qs.lifecycle.hold.HoldList;
+    const hc = try createFakeHc();
+    defer hc.unref();
+
+    const Counter = struct {
+        var set_buf_calls: usize = 0;
+        fn encSetBuffer(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {
+            set_buf_calls += 1;
+        }
+    };
+    Counter.set_buf_calls = 0;
+
+    var vt = FakeBackend.vt_with_handler;
+    vt.encSetBuffer = Counter.encSetBuffer;
+
+    var stream_raw: u8 = 0;
+    var buf_raw: u8 = 0;
+    var pso_raw_0: u8 = 0;
+    var pso_raw_1: u8 = 0;
+    const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&stream_raw) };
+
+    const NoopDrop = struct {
+        fn drop(_: *Hold) void {}
+    };
+    var h = Hold.init(NoopDrop.drop, hc);
+    defer h.release();
+
+    // Saturate h at Hold.MAX_OPEN (511) so the next live Encoder bind fails with Error.Busy.
+    const lists = try alloc.alloc(HoldList, Hold.MAX_OPEN);
+    defer {
+        for (lists) |*l| l.releaseAllOpen();
+        alloc.free(lists);
+    }
+    for (lists) |*l| {
+        l.* = .{};
+        try l.appendOpen(&h);
+    }
+
+    var cb = try qs.CommandBuffer.begin(stream, false);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    defer enc.end();
+
+    // Bind inline bytes on slots 0 and 1.
+    const inline_val: u32 = 42;
+    try enc.setBytes(&inline_val, @sizeOf(u32), 0);
+    try enc.setBytes(&inline_val, @sizeOf(u32), 1);
+    try std.testing.expectEqual(@as(u32, 0b11), enc.bound_inline_mask);
+
+    const custom_kid = qs.op_contract.kernelId(qs.op_contract.CUSTOM_KERNEL_FAMILY_NAME);
+    const tt = qs.op_contract.mintTestTicket();
+
+    // 1. setBufferHeld failing with Error.Busy must NOT clear slot 0's inline bit.
+    try std.testing.expectError(qs.Error.Busy, enc.setBufferHeld(@ptrCast(&buf_raw), &h, 0, 0));
+    try std.testing.expectEqual(@as(u32, 0b11), enc.bound_inline_mask);
+    try std.testing.expectEqual(@as(usize, 0), Counter.set_buf_calls);
+
+    // The #875 custom-kernel write guard must still refuse a write to slot 0.
+    const pso_write_0: qs.Pipeline = .{
+        .vt = &vt,
+        .raw = @ptrCast(&pso_raw_0),
+        .max_tg_threads = 256,
+        .simd_width = 32,
+        .static_tg_memory_bytes = null,
+        .math_mode = .precise,
+        .kernel_id = custom_kid,
+        .written_slots = 0b01,
+    };
+    try enc.bindPipeline(tt, pso_write_0);
+    try std.testing.expectError(qs.Error.UnsupportedOperation, enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
+
+    // 2. setTensor (setTensorAccess .mtl_buf path) failing with Error.Busy must NOT clear slot 1's inline bit.
+    const tensor_h: qs.Tensor = .{
+        .mtl_buf = @ptrCast(&buf_raw),
+        .owner = &h,
+        .dtype = .float32,
+        .ndim = 1,
+        .shape = .{ 4, 1, 1, 1, 1, 1, 1, 1 },
+        .strides = .{ 1, 1, 1, 1, 1, 1, 1, 1 },
+    };
+    try std.testing.expectError(qs.Error.Busy, enc.setTensor(tensor_h, 1));
+    try std.testing.expectEqual(@as(u32, 0b11), enc.bound_inline_mask);
+    try std.testing.expectEqual(@as(usize, 0), Counter.set_buf_calls);
+
+    // The #875 custom-kernel write guard must still refuse a write to slot 1.
+    const pso_write_1: qs.Pipeline = .{
+        .vt = &vt,
+        .raw = @ptrCast(&pso_raw_1),
+        .max_tg_threads = 256,
+        .simd_width = 32,
+        .static_tg_memory_bytes = null,
+        .math_mode = .precise,
+        .kernel_id = custom_kid,
+        .written_slots = 0b10,
+    };
+    try enc.bindPipeline(tt, pso_write_1);
+    try std.testing.expectError(qs.Error.UnsupportedOperation, enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
+
+    // 3. After freeing one open hold, both binds succeed and clear their inline bits.
+    //    Under normal mode, dispatch succeeds; under `-Dverify-readonly-inputs=true`, live-encoder
+    //    custom-kernel dispatch is still refused by `checkCustomKernelDispatchAllowed`.
+    lists[0].releaseAllOpen();
+    try enc.setBufferHeld(@ptrCast(&buf_raw), &h, 0, 0);
+    try std.testing.expectEqual(@as(u32, 0b10), enc.bound_inline_mask);
+    try enc.setTensor(tensor_h, 1);
+    try std.testing.expectEqual(@as(u32, 0b00), enc.bound_inline_mask);
+    try std.testing.expectEqual(@as(usize, 2), Counter.set_buf_calls);
+    if (comptime qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+        try std.testing.expectError(qs.Error.UnsupportedOperation, enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
+    } else {
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
     }
 }

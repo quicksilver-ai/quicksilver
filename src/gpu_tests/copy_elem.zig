@@ -3151,3 +3151,178 @@ test "gpu: ops.elemwiseBf16 v8 tail and scalar parity (#856 PD5)" {
     }
     try case.finish();
 }
+
+fn sinCosF32UlpDist(a: f32, b: f32) u32 {
+    const ab: u32 = @bitCast(a);
+    const bb: u32 = @bitCast(b);
+    const sign: u32 = 0x8000_0000;
+    const ao: u32 = if ((ab & sign) != 0) ~ab else (ab | sign);
+    const bo: u32 = if ((bb & sign) != 0) ~bb else (bb | sign);
+    return if (ao >= bo) ao - bo else bo - ao;
+}
+
+test "gpu: #556 mlx_sin and mlx_cos accurate for large float and integer arguments" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    // 1. float32: small, medium, large (~1e9, 1e20, FLT_MAX), and non-finite inputs.
+    //    Plain metal::sin / metal::cos return 0.0 for |x| >= ~1e9 on Apple Silicon;
+    //    metal::precise::sin / metal::precise::cos match MSL <= 4 ULP across all finite floats.
+    const f32_vals = [_]f32{
+        0.0,
+        1.0,
+        -1.5,
+        1.0e5,
+        -1.0e6,
+        1.0e9,
+        -1.0e9,
+        1.0e20,
+        std.math.floatMax(f32),
+        -std.math.floatMax(f32),
+        std.math.inf(f32),
+        -std.math.inf(f32),
+        std.math.nan(f32),
+    };
+    const sh_f32 = [_]c_int{@intCast(f32_vals.len)};
+    const f32_arr = m.mlx_array_new_data(@ptrCast(&f32_vals), &sh_f32, 1, .float32);
+    defer _ = m.mlx_array_free(f32_arr);
+
+    {
+        var out_sin = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_sin);
+        var out_cos = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_cos);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sin(&out_sin, f32_arr, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_cos(&out_cos, f32_arr, s));
+        const got_sin = try elemSlice1EvalAndRead(f32, out_sin, f32_vals.len);
+        const got_cos = try elemSlice1EvalAndRead(f32, out_cos, f32_vals.len);
+        for (f32_vals, 0..) |x, i| {
+            if (!std.math.isFinite(x)) {
+                try std.testing.expect(std.math.isNan(got_sin[i]));
+                try std.testing.expect(std.math.isNan(got_cos[i]));
+            } else {
+                const ref_sin: f32 = @floatCast(@sin(@as(f64, x)));
+                const ref_cos: f32 = @floatCast(@cos(@as(f64, x)));
+                try std.testing.expect(sinCosF32UlpDist(got_sin[i], ref_sin) <= 4);
+                try std.testing.expect(sinCosF32UlpDist(got_cos[i], ref_cos) <= 4);
+            }
+        }
+    }
+
+    // 2. int32 & uint32: full-range integer arguments promote to float32 (original #556 repro).
+    const i32_vals = [_]i32{ 0, 1, -7, 1_000_000_000, -1_234_567_890, std.math.maxInt(i32), std.math.minInt(i32) };
+    const sh_i32 = [_]c_int{@intCast(i32_vals.len)};
+    const i32_arr = m.mlx_array_new_data(@ptrCast(&i32_vals), &sh_i32, 1, .int32);
+    defer _ = m.mlx_array_free(i32_arr);
+    {
+        var out_sin = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_sin);
+        var out_cos = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_cos);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sin(&out_sin, i32_arr, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_cos(&out_cos, i32_arr, s));
+        const got_sin = try elemSlice1EvalAndRead(f32, out_sin, i32_vals.len);
+        const got_cos = try elemSlice1EvalAndRead(f32, out_cos, i32_vals.len);
+        for (i32_vals, 0..) |iv, i| {
+            const xf: f32 = @floatFromInt(iv);
+            const ref_sin: f32 = @floatCast(@sin(@as(f64, xf)));
+            const ref_cos: f32 = @floatCast(@cos(@as(f64, xf)));
+            try std.testing.expect(sinCosF32UlpDist(got_sin[i], ref_sin) <= 4);
+            try std.testing.expect(sinCosF32UlpDist(got_cos[i], ref_cos) <= 4);
+        }
+    }
+
+    const u32_vals = [_]u32{ 0, 100, 1_000_000_000, 3_000_000_000, std.math.maxInt(u32) };
+    const sh_u32 = [_]c_int{@intCast(u32_vals.len)};
+    const u32_arr = m.mlx_array_new_data(@ptrCast(&u32_vals), &sh_u32, 1, .uint32);
+    defer _ = m.mlx_array_free(u32_arr);
+    {
+        var out_sin = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_sin);
+        var out_cos = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_cos);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sin(&out_sin, u32_arr, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_cos(&out_cos, u32_arr, s));
+        const got_sin = try elemSlice1EvalAndRead(f32, out_sin, u32_vals.len);
+        const got_cos = try elemSlice1EvalAndRead(f32, out_cos, u32_vals.len);
+        for (u32_vals, 0..) |uv, i| {
+            const xf: f32 = @floatFromInt(uv);
+            const ref_sin: f32 = @floatCast(@sin(@as(f64, xf)));
+            const ref_cos: f32 = @floatCast(@cos(@as(f64, xf)));
+            try std.testing.expect(sinCosF32UlpDist(got_sin[i], ref_sin) <= 4);
+            try std.testing.expect(sinCosF32UlpDist(got_cos[i], ref_cos) <= 4);
+        }
+    }
+
+    const i64_vals = [_]i64{ 0, 1, -7, 1_000_000_000, -1_234_567_890, std.math.maxInt(i32) };
+    const sh_i64 = [_]c_int{@intCast(i64_vals.len)};
+    const i64_arr = m.mlx_array_new_data(@ptrCast(&i64_vals), &sh_i64, 1, .int64);
+    defer _ = m.mlx_array_free(i64_arr);
+    {
+        var out_sin = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_sin);
+        var out_cos = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_cos);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sin(&out_sin, i64_arr, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_cos(&out_cos, i64_arr, s));
+        const got_sin = try elemSlice1EvalAndRead(f32, out_sin, i64_vals.len);
+        const got_cos = try elemSlice1EvalAndRead(f32, out_cos, i64_vals.len);
+        for (i64_vals, 0..) |iv, i| {
+            const xf: f32 = @floatFromInt(iv);
+            const ref_sin: f32 = @floatCast(@sin(@as(f64, xf)));
+            const ref_cos: f32 = @floatCast(@cos(@as(f64, xf)));
+            try std.testing.expect(sinCosF32UlpDist(got_sin[i], ref_sin) <= 4);
+            try std.testing.expect(sinCosF32UlpDist(got_cos[i], ref_cos) <= 4);
+        }
+    }
+
+    // 3. bfloat16 & float16: large representable arguments through qs_unary_bf16 / qs_unary_f16.
+    const bf_in_f32 = [_]f32{ 1.0, 1.0e9, -1.0e9, 1.0e20 };
+    var bf_bits: [bf_in_f32.len]u16 = undefined;
+    for (bf_in_f32, 0..) |v, i| bf_bits[i] = qs.f32ToBf16(v);
+    const sh_bf = [_]c_int{@intCast(bf_bits.len)};
+    const bf_arr = m.mlx_array_new_data(@ptrCast(&bf_bits), &sh_bf, 1, .bfloat16);
+    defer _ = m.mlx_array_free(bf_arr);
+    {
+        var out_sin = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_sin);
+        var out_cos = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_cos);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sin(&out_sin, bf_arr, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_cos(&out_cos, bf_arr, s));
+        const got_sin = try elemSlice1EvalAndRead(u16, out_sin, bf_bits.len);
+        const got_cos = try elemSlice1EvalAndRead(u16, out_cos, bf_bits.len);
+        for (bf_bits, 0..) |bits, i| {
+            const x = qs.bf16ToF32(bits);
+            const ref_sin: f32 = qs.bf16ToF32(qs.f32ToBf16(@floatCast(@sin(@as(f64, x)))));
+            const ref_cos: f32 = qs.bf16ToF32(qs.f32ToBf16(@floatCast(@cos(@as(f64, x)))));
+            // Allow 1 bf16 ULP (<= 0.02f for |y|<=1) so f32 rounding boundaries never flake across GPUs;
+            // exact bits vs stock MLX 0.33.0 are verified by unary.fedges.{sin,cos}.bfloat16 in parity-cases.tsv.
+            try std.testing.expect(@abs(qs.bf16ToF32(got_sin[i]) - ref_sin) <= 0.02);
+            try std.testing.expect(@abs(qs.bf16ToF32(got_cos[i]) - ref_cos) <= 0.02);
+        }
+    }
+
+    const f16_vals = [_]f16{ @floatCast(1.0), @floatCast(10000.0), @floatCast(65504.0), @floatCast(-65504.0) };
+    const sh_f16 = [_]c_int{@intCast(f16_vals.len)};
+    const f16_arr = m.mlx_array_new_data(@ptrCast(&f16_vals), &sh_f16, 1, .float16);
+    defer _ = m.mlx_array_free(f16_arr);
+    {
+        var out_sin = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_sin);
+        var out_cos = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_cos);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sin(&out_sin, f16_arr, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_cos(&out_cos, f16_arr, s));
+        const got_sin = try elemSlice1EvalAndRead(f16, out_sin, f16_vals.len);
+        const got_cos = try elemSlice1EvalAndRead(f16, out_cos, f16_vals.len);
+        for (f16_vals, 0..) |hv, i| {
+            const x: f32 = @floatCast(hv);
+            const ref_sin: f32 = @floatCast(@as(f16, @floatCast(@as(f32, @floatCast(@sin(@as(f64, x)))))));
+            const ref_cos: f32 = @floatCast(@as(f16, @floatCast(@as(f32, @floatCast(@cos(@as(f64, x)))))));
+            try std.testing.expect(@abs(@as(f32, @floatCast(got_sin[i])) - ref_sin) <= 0.005);
+            try std.testing.expect(@abs(@as(f32, @floatCast(got_cos[i])) - ref_cos) <= 0.005);
+        }
+    }
+}

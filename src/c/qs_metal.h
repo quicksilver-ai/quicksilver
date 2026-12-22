@@ -16,6 +16,7 @@
 // Plain C (no ObjC/Metal includes) so Zig imports via `b.addTranslateC` on all targets.
 #define QS_METAL_MAX_BUFFERS 31u
 #define QS_METAL_MIN_BUFFER_LEN 16u
+#define QS_METAL_MAX_INLINE_BYTES 4096u
 
 typedef enum QsMetalReplayRc {
     QS_METAL_RC_OK = QS_BACKEND_RC_OK,
@@ -47,6 +48,9 @@ QS_HIDDEN int qs_metal_latch_eager_v2(int enabled);
 QS_HIDDEN void qs_metal_set_residency_refresh_ms_override(long ms);
 QS_HIDDEN void qs_metal_reset_eager_imp_hits(void);
 QS_HIDDEN uint64_t qs_metal_eager_imp_hits(void);
+QS_HIDDEN void qs_metal_test_autorelease_cfdata(uint32_t tag);
+QS_HIDDEN const void* qs_metal_test_unpooled_buffer_contents(void* buf);
+QS_HIDDEN int qs_metal_test_is_debug_device(void* dev);
 #endif
 
 QS_HIDDEN void* qs_device_default(void);

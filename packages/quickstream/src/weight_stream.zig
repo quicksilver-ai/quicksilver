@@ -1,5 +1,4 @@
 //! Weight Streaming Primitives for `quickstream`:
-//! - `ShardIndex`: Hugging Face `model.safetensors.index.json` parser & tensor-to-shard map.
 //! - `LayerPrefetchPlan`: per-layer byte-range table + page-aligned `fsopen` `madvise` hints.
 //! - `WindowStreamer`: deterministic sliding-window prefetch/eviction state machine bounded by `max_resident_bytes`.
 //! - `HotSlabCache`: deterministic LRU cache with ref-counted pinning for MoE expert / PLE n-gram slabs.
@@ -8,11 +7,6 @@ const std = @import("std");
 const fsopen = @import("fsopen");
 
 const Allocator = std.mem.Allocator;
-
-pub const IndexError = error{
-    InvalidIndexJson,
-    OutOfMemory,
-};
 
 pub const MadviseError = fsopen.MadviseError;
 
@@ -24,132 +18,6 @@ pub const PlanError = error{
 pub const WindowError = error{
     InvalidLayer,
     OutOfMemory,
-};
-
-/// Parsed Hugging Face `model.safetensors.index.json` mapping tensor names to shard filenames.
-pub const ShardIndex = struct {
-    allocator: Allocator,
-    /// Owned tensor name -> slice pointing into `shards.items` (stable heap-allocated shard string).
-    weight_map: std.StringHashMapUnmanaged([]const u8) = .empty,
-    /// Deduplicated, lexicographically sorted list of shard filenames.
-    shards: std.ArrayListUnmanaged([]u8) = .empty,
-    /// Total tensor count tracked in `weight_map`.
-    total_tensors: usize = 0,
-    /// Optional `metadata.total_size` field from the index JSON when present.
-    total_size_bytes: ?u64 = null,
-
-    /// Parse a Hugging Face `model.safetensors.index.json` payload.
-    pub fn parseJson(allocator: Allocator, json_bytes: []const u8) IndexError!ShardIndex {
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.InvalidIndexJson,
-        };
-        defer parsed.deinit();
-
-        if (parsed.value != .object) return error.InvalidIndexJson;
-        const root_obj = parsed.value.object;
-
-        var self: ShardIndex = .{
-            .allocator = allocator,
-        };
-        errdefer self.deinit();
-
-        if (root_obj.get("metadata")) |meta_val| {
-            if (meta_val == .object) {
-                if (meta_val.object.get("total_size")) |ts_val| {
-                    switch (ts_val) {
-                        .integer => |iv| {
-                            if (iv >= 0) self.total_size_bytes = @intCast(iv);
-                        },
-                        .number_string => |ns| {
-                            self.total_size_bytes = std.fmt.parseInt(u64, ns, 10) catch null;
-                        },
-                        else => {},
-                    }
-                }
-            }
-        }
-
-        const wm_val = root_obj.get("weight_map") orelse return error.InvalidIndexJson;
-        if (wm_val != .object) return error.InvalidIndexJson;
-
-        var shard_dedup: std.StringHashMapUnmanaged([]u8) = .empty;
-        defer shard_dedup.deinit(allocator);
-
-        var it = wm_val.object.iterator();
-        while (it.next()) |kv| {
-            const tensor_name = kv.key_ptr.*;
-            if (tensor_name.len == 0) return error.InvalidIndexJson;
-            if (kv.value_ptr.* != .string) return error.InvalidIndexJson;
-            const shard_name = kv.value_ptr.string;
-            if (!fsopen.isSafePathComponent(shard_name)) return error.InvalidIndexJson;
-
-            const shard_owned = if (shard_dedup.get(shard_name)) |existing_shard|
-                existing_shard
-            else blk: {
-                const duped_shard = try allocator.dupe(u8, shard_name);
-                {
-                    errdefer allocator.free(duped_shard);
-                    try self.shards.append(allocator, duped_shard);
-                }
-                try shard_dedup.put(allocator, duped_shard, duped_shard);
-                break :blk duped_shard;
-            };
-
-            if (self.weight_map.getEntry(tensor_name)) |existing_entry| {
-                existing_entry.value_ptr.* = shard_owned;
-            } else {
-                const duped_tensor = try allocator.dupe(u8, tensor_name);
-                errdefer allocator.free(duped_tensor);
-                try self.weight_map.put(allocator, duped_tensor, shard_owned);
-            }
-        }
-
-        // Deterministic lexicographic ordering of unique shard filenames.
-        std.mem.sort([]u8, self.shards.items, {}, struct {
-            fn lessThan(_: void, a: []u8, b: []u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.lessThan);
-
-        self.total_tensors = self.weight_map.count();
-        return self;
-    }
-
-    pub fn deinit(self: *ShardIndex) void {
-        var kit = self.weight_map.keyIterator();
-        while (kit.next()) |k| {
-            self.allocator.free(k.*);
-        }
-        self.weight_map.deinit(self.allocator);
-
-        for (self.shards.items) |s| {
-            self.allocator.free(s);
-        }
-        self.shards.deinit(self.allocator);
-        self.total_tensors = 0;
-        self.total_size_bytes = null;
-    }
-
-    /// Look up the shard filename containing `tensor_name`, or `null` if not present.
-    pub fn shardForTensor(self: *const ShardIndex, tensor_name: []const u8) ?[]const u8 {
-        return self.weight_map.get(tensor_name);
-    }
-
-    /// Return the deduplicated, sorted list of shard filenames.
-    pub fn uniqueShards(self: *const ShardIndex) []const []u8 {
-        return self.shards.items;
-    }
-
-    /// Number of unique shard files referenced by this index.
-    pub fn shardCount(self: *const ShardIndex) usize {
-        return self.shards.items.len;
-    }
-
-    /// Total number of tensors mapped by this index.
-    pub fn tensorCount(self: *const ShardIndex) usize {
-        return self.total_tensors;
-    }
 };
 
 /// Contiguous byte range inside a weight mapping belonging to a single transformer layer.

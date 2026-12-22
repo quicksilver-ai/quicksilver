@@ -4,10 +4,17 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const qsgate_dep = b.dependency("qsgate", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const qsgate_mod = qsgate_dep.module("qsgate");
+
     const mod = b.addModule("qsyaml", .{
         .root_source_file = b.path("src/qsyaml.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{.{ .name = "qsgate", .module = qsgate_mod }},
     });
 
     const unit_tests = b.addTest(.{
@@ -18,7 +25,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/tests.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "qsyaml", .module = mod }},
+        .imports = &.{
+            .{ .name = "qsyaml", .module = mod },
+            .{ .name = "qsgate", .module = qsgate_mod },
+        },
     });
     const suite_tests = b.addTest(.{
         .name = "qsyaml-test",

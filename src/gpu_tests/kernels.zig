@@ -741,7 +741,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     }
 
     const mc = qs.backend.metal.c;
-    const misses_before = mc.qs_library_precompiled_miss_count();
+    const misses_before = mc.C.call(.qs_library_precompiled_miss_count, .{});
     var checks_run: usize = 0;
 
     // 1. quickgroup-elem + quickgroup-ops units (kg_ops_matmul dual-mode precise+fast) + remaining Metal 3.2 legacy units.
@@ -765,40 +765,40 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
             .msl_source = chk.src,
             .math_mode = chk.mode,
         });
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+        try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
             chk.src.ptr,
             chk.src.len,
             ctx.dev.info.api_version,
             @intFromEnum(chk.mode),
-        ));
+        }));
         checks_run += 1;
     }
 
-    const reg_count = mc.qs_library_precompiled_count();
+    const reg_count = mc.C.call(.qs_library_precompiled_count, .{});
     try std.testing.expectEqual(@as(c_int, @intCast(qs.metal_units.expectedPrecompiledEntryCount())), reg_count);
 
     // 2. Kernel-group LLM units through production bundle helpers (G01 precise, G02 mlx_safe).
     const core_b = qs.ext.llm.groupLlmCoreBundle(.metal, "qs_llm_greedy_argmax_bf16");
     _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, core_b);
-    try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+    try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw,
         core_b.msl_source.?.ptr,
         core_b.msl_source.?.len,
         ctx.dev.info.api_version,
         @intFromEnum(qs.types.MathMode.precise),
-    ));
+    }));
     checks_run += 1;
 
     const tr_b = qs.ext.llm.groupLlmTranscendentalBundle(.metal, "qs_llm_fused_gate_up_bf16");
     _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, tr_b);
-    try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+    try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw,
         tr_b.msl_source.?.ptr,
         tr_b.msl_source.?.len,
         ctx.dev.info.api_version,
         @intFromEnum(qs.types.MathMode.mlx_safe),
-    ));
+    }));
     checks_run += 1;
 
     // 3. Kernel-group formats (G03 decode + quant) and common smoke (G04) via runtime assemble* helpers.
@@ -809,13 +809,13 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         .msl_source = fmt_msl,
         .math_mode = .precise,
     });
-    try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+    try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw,
         fmt_msl.ptr,
         fmt_msl.len,
         ctx.dev.info.api_version,
         @intFromEnum(qs.types.MathMode.precise),
-    ));
+    }));
     checks_run += 1;
 
     const fmt_quant_msl = try kg_formats.assembleFormatsQuantMsl(allocator);
@@ -825,13 +825,13 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         .msl_source = fmt_quant_msl,
         .math_mode = .precise,
     });
-    try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+    try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw,
         fmt_quant_msl.ptr,
         fmt_quant_msl.len,
         ctx.dev.info.api_version,
         @intFromEnum(qs.types.MathMode.precise),
-    ));
+    }));
     checks_run += 1;
 
     const smoke_msl = try kg_common.assembleSmokeMsl(allocator);
@@ -841,13 +841,13 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         .msl_source = smoke_msl,
         .math_mode = .precise,
     });
-    try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+    try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw,
         smoke_msl.ptr,
         smoke_msl.len,
         ctx.dev.info.api_version,
         @intFromEnum(qs.types.MathMode.precise),
-    ));
+    }));
     checks_run += 1;
 
     // 4. Metal 4 NAX units + Tier 2 collapsed split-K/fused/accum in BOTH precise and fast modes (L03/L04, L08-L10, C01, C02, I01, B-T6).
@@ -859,13 +859,13 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
             .msl_source = accum_src,
             .math_mode = mode,
         });
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+        try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
             accum_src.ptr,
             accum_src.len,
             ctx.dev.info.api_version,
             @intFromEnum(mode),
-        ));
+        }));
         checks_run += 1;
     }
 
@@ -889,13 +889,13 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
                     .msl_source = chk.src,
                     .math_mode = mode,
                 });
-                try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+                try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                     ctx.dev.raw,
                     chk.src.ptr,
                     chk.src.len,
                     ctx.dev.info.api_version,
                     @intFromEnum(mode),
-                ));
+                }));
                 checks_run += 1;
             }
         }
@@ -920,13 +920,13 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
                 .msl_source = u.source,
                 .math_mode = rt_mode,
             });
-            try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+            try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
                 u.source.ptr,
                 u.source.len,
                 ctx.dev.info.api_version,
                 @intFromEnum(rt_mode),
-            ));
+            }));
             checks_run += 1;
             expected_checks += 1;
             generated_checked += 1;
@@ -935,67 +935,67 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     try std.testing.expect(generated_checked > 0);
 
     // Verify `qs_fusion_generated` caller surface hits the exact same precompiled entries.
-    try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+    try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw,
         fusion_gen.smoke_map_identity_metal_msl.ptr,
         fusion_gen.smoke_map_identity_metal_msl.len,
         ctx.dev.info.api_version,
         @intFromEnum(fusion_gen.smoke_map_identity_metal_math_mode),
-    ));
-    try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+    }));
+    try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw,
         fusion_gen.wave2_silu_bf16_metal_msl.ptr,
         fusion_gen.wave2_silu_bf16_metal_msl.len,
         ctx.dev.info.api_version,
         @intFromEnum(fusion_gen.wave2_silu_bf16_metal_math_mode),
-    ));
-    try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+    }));
+    try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw,
         fusion_gen.wave2_moe_weighted_gather_reduce_metal_msl.ptr,
         fusion_gen.wave2_moe_weighted_gather_reduce_metal_msl.len,
         ctx.dev.info.api_version,
         @intFromEnum(fusion_gen.wave2_moe_weighted_gather_reduce_metal_math_mode),
-    ));
+    }));
     if (has_nax) {
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+        try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
             fusion_gen.nax_gemm_i8_b256f_bf16_metal_msl.ptr,
             fusion_gen.nax_gemm_i8_b256f_bf16_metal_msl.len,
             ctx.dev.info.api_version,
             @intFromEnum(fusion_gen.nax_gemm_i8_b256f_bf16_metal_math_mode),
-        ));
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+        }));
+        try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
             fusion_gen.nax_bf16_gemm_nt_bf16_metal_msl.ptr,
             fusion_gen.nax_bf16_gemm_nt_bf16_metal_msl.len,
             ctx.dev.info.api_version,
             @intFromEnum(fusion_gen.nax_bf16_gemm_nt_bf16_metal_math_mode),
-        ));
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+        }));
+        try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
             fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_msl.ptr,
             fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_msl.len,
             ctx.dev.info.api_version,
             @intFromEnum(fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_math_mode),
-        ));
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+        }));
+        try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
             fusion_gen.nax_bf16_gemm_mxfp4_split_bf16_metal_msl.ptr,
             fusion_gen.nax_bf16_gemm_mxfp4_split_bf16_metal_msl.len,
             ctx.dev.info.api_version,
             @intFromEnum(fusion_gen.nax_bf16_gemm_mxfp4_split_bf16_metal_math_mode),
-        ));
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+        }));
+        try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
             fusion_gen.nax_int8_gemm_mxfp4_split_bf16_metal_msl.ptr,
             fusion_gen.nax_int8_gemm_mxfp4_split_bf16_metal_msl.len,
             ctx.dev.info.api_version,
             @intFromEnum(fusion_gen.nax_int8_gemm_mxfp4_split_bf16_metal_math_mode),
-        ));
+        }));
     }
 
     // Zero precompiled misses across every declared unit and mode.
-    try std.testing.expectEqual(misses_before, mc.qs_library_precompiled_miss_count());
+    try std.testing.expectEqual(misses_before, mc.C.call(.qs_library_precompiled_miss_count, .{}));
 
     // 5. Negative control: uncataloged inline MSL reports JIT (0) without triggering miss counter.
     const inline_msl =
@@ -1010,15 +1010,15 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         .msl_source = inline_msl,
         .math_mode = .precise,
     });
-    try std.testing.expectEqual(@as(c_int, 0), mc.qs_library_is_precompiled(
+    try std.testing.expectEqual(@as(c_int, 0), mc.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw,
         inline_msl.ptr,
         inline_msl.len,
         ctx.dev.info.api_version,
         @intFromEnum(qs.types.MathMode.precise),
-    ));
+    }));
     checks_run += 1;
-    try std.testing.expectEqual(misses_before, mc.qs_library_precompiled_miss_count());
+    try std.testing.expectEqual(misses_before, mc.C.call(.qs_library_precompiled_miss_count, .{}));
 
     // Anti-vacuous gate: prove every declared unit + negative control actually executed.
     try std.testing.expectEqual(expected_checks, checks_run);
@@ -1035,7 +1035,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
     defer qs.types.setMathOrder(null);
 
     const mc = qs.backend.metal.c;
-    const misses_before = mc.qs_library_precompiled_miss_count();
+    const misses_before = mc.C.call(.qs_library_precompiled_miss_count, .{});
     const has_nax = try checkOptionalNaxSection(ctx.dev.info, "metal_units A1 production getters NAX");
 
     inline for ([_]struct { order: qs.types.MathOrder, mode: qs.types.MathMode }{
@@ -1046,68 +1046,68 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
 
         const p_mm = try qs.ops.getGroupOpsMatmulFastPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt");
         try std.testing.expectEqual(tc.mode, p_mm.math_mode);
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+        try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
             kg_ops.MATMUL_MSL.ptr,
             kg_ops.MATMUL_MSL.len,
             ctx.dev.info.api_version,
             @intFromEnum(tc.mode),
-        ));
+        }));
 
         if (has_nax) {
             const p_nax = try qs.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax");
             try std.testing.expectEqual(tc.mode, p_nax.math_mode);
-            try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+            try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
                 qs.ops.NAX_OPS_MSL.ptr,
                 qs.ops.NAX_OPS_MSL.len,
                 ctx.dev.info.api_version,
                 @intFromEnum(tc.mode),
-            ));
+            }));
 
             const p_thin = try qs.mlx_nax_gemm.getThinPsoForTest(ctx.dev, &ctx.pipelines, "qs_mlx_gemm_thin_nax_nt_sn1_bf16");
             try std.testing.expectEqual(tc.mode, p_thin.math_mode);
-            try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+            try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
                 qs.mlx_nax_gemm.THIN_SOURCE.ptr,
                 qs.mlx_nax_gemm.THIN_SOURCE.len,
                 ctx.dev.info.api_version,
                 @intFromEnum(tc.mode),
-            ));
+            }));
 
             const p_qmm = try qs.mlx_nax_qmm.getPsoForTest(ctx.dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_fast_bf16");
             try std.testing.expectEqual(tc.mode, p_qmm.math_mode);
-            try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+            try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
                 qs.mlx_nax_qmm.SOURCE.ptr,
                 qs.mlx_nax_qmm.SOURCE.len,
                 ctx.dev.info.api_version,
                 @intFromEnum(tc.mode),
-            ));
+            }));
 
             const p_qmm_ops = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax");
             try std.testing.expectEqual(tc.mode, p_qmm_ops.math_mode);
-            try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+            try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
                 qs.ops.NAX_OPS_MSL.ptr,
                 qs.ops.NAX_OPS_MSL.len,
                 ctx.dev.info.api_version,
                 @intFromEnum(tc.mode),
-            ));
+            }));
 
             const p_sdpa = try qs.mlx_nax_sdpa.getPsoForTest(ctx.dev, &ctx.pipelines, "qs_mlx_attn_split_nax_bf16_d256");
             try std.testing.expectEqual(tc.mode, p_sdpa.math_mode);
-            try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+            try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
                 qs.mlx_nax_sdpa.SOURCE.ptr,
                 qs.mlx_nax_sdpa.SOURCE.len,
                 ctx.dev.info.api_version,
                 @intFromEnum(tc.mode),
-            ));
+            }));
         }
     }
 
-    try std.testing.expectEqual(misses_before, mc.qs_library_precompiled_miss_count());
+    try std.testing.expectEqual(misses_before, mc.C.call(.qs_library_precompiled_miss_count, .{}));
 }
 
 test "gpu: fc-specialize T1-T5 and function-constant specialization across MSL, metallib, and precompiled cache" {
@@ -1192,8 +1192,11 @@ test "gpu: fc-specialize T1-T5 and function-constant specialization across MSL, 
     try std.testing.expectEqual(@as(u32, 115), try RunOne.exec(&ctx, p_t2, &out_buf, out_u32, tt));
 
     // T3-T5 require the precompiled `.metallib` fixture built via `qs-aot --test-unit`.
-    try std.testing.expect(fc_probe_metallib.precompile_enabled);
-    try std.testing.expectEqual(@as(usize, 1), fc_probe_metallib.entries.len);
+    // Guard with `comptime` so `-Dprecompile-metal=false` builds still compile other filtered
+    // GPU tests while failing closed if this test itself runs without precompiled metallibs.
+    if (comptime !fc_probe_metallib.precompile_enabled or fc_probe_metallib.entries.len != 1) {
+        return error.TestUnexpectedResult;
+    }
     const probe_entry = fc_probe_metallib.entries[0];
     try std.testing.expect(std.mem.startsWith(u8, probe_entry.metallib, "MTLB"));
 
@@ -1227,32 +1230,32 @@ test "gpu: fc-specialize T1-T5 and function-constant specialization across MSL, 
 
     // T5 (P07): Precompiled library registered for `(fc_probe_msl, .fast)`; request a function name
     // that exists in NEITHER library -> `qs_library_is_precompiled` MUST stay 1 (cache not replaced).
-    try std.testing.expectEqual(@as(c_int, 0), qs.backend.metal.c.qs_library_register_precompiled(
+    try std.testing.expectEqual(@as(c_int, 0), qs.backend.metal.c.C.call(.qs_library_register_precompiled, .{
         &probe_entry.source_sha256,
         probe_entry.lang_ver,
         probe_entry.math_mode,
         probe_entry.metallib.ptr,
         probe_entry.metallib.len,
-    ));
+    }));
     const p_pre = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, fc_probe_msl, "fc_opt_k", .fast);
     try std.testing.expectEqual(@as(u32, 15), try RunOne.exec(&ctx, p_pre, &out_buf, out_u32, tt));
-    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.qs_library_is_precompiled(
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw,
         fc_probe_msl.ptr,
         fc_probe_msl.len,
         ctx.dev.info.api_version,
         @intFromEnum(qs.MathMode.fast),
-    ));
+    }));
 
     try std.testing.expectError(
         qs.Error.PipelineCompileFailed,
         ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, fc_probe_msl, "fc_nonexistent_in_either_lib", .fast),
     );
-    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.qs_library_is_precompiled(
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw,
         fc_probe_msl.ptr,
         fc_probe_msl.len,
         ctx.dev.info.api_version,
         @intFromEnum(qs.MathMode.fast),
-    ));
+    }));
 }

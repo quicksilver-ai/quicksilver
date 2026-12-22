@@ -1,6 +1,8 @@
 // Quicksilver Objective-C ARC implementation over public Apple <Metal/Metal.h>.
 // - Hidden symbol visibility (safe inside plugin dylibs).
-// - Every entry point drains its own @autoreleasepool (safe on worker threads).
+// - Zig-to-C entry points are pool-owned by `objc_pool.Caller` (`packages/quickdevice/src/objc_pool.zig`),
+//   except the 6 named HOT per-dispatch functions proven zero-autorelease by the GPU runtime test.
+// - Blocks run on Metal or GCD threads and wrap their own body in @autoreleasepool.
 // - Strictly lazy MTLCreateSystemDefaultDevice() (never runs at load / headless CI).
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -288,6 +290,24 @@ QS_HIDDEN void qs_metal_reset_eager_imp_hits(void) {
 
 QS_HIDDEN uint64_t qs_metal_eager_imp_hits(void) {
     return atomic_load_explicit(&g_eager_imp_hits, memory_order_acquire);
+}
+
+QS_HIDDEN void qs_metal_test_autorelease_cfdata(uint32_t tag) {
+    CFDataRef d = CFDataCreate(kCFAllocatorDefault, (const UInt8*)&tag, sizeof(tag));
+    if (d != NULL) {
+        CFAutorelease(d);
+    }
+}
+
+QS_HIDDEN const void* qs_metal_test_unpooled_buffer_contents(void* buf) {
+    if (buf == NULL) return NULL;
+    return [(__bridge id<MTLBuffer>)buf contents];
+}
+
+QS_HIDDEN int qs_metal_test_is_debug_device(void* dev) {
+    if (dev == NULL) return 0;
+    const char* cls = class_getName(object_getClass((__bridge id)dev));
+    return (cls != NULL && strstr(cls, "MTLDebug") != NULL) ? 1 : 0;
 }
 #endif
 
@@ -1499,7 +1519,7 @@ QS_HIDDEN int qs_encoder_replay_batch(
                 }
                 const size_t len = b->offset_or_len;
                 const size_t off = (size_t)b->bytes_pool_off;
-                if (bytes_pool == NULL || len == 0u || len > 4096u || off > bytes_pool_len || len > bytes_pool_len - off) {
+                if (bytes_pool == NULL || len == 0u || len > QS_METAL_MAX_INLINE_BYTES || off > bytes_pool_len || len > bytes_pool_len - off) {
                     rc = QS_METAL_RC_BAD_SHAPE;
                     goto cleanup;
                 }

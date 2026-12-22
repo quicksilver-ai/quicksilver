@@ -1245,4 +1245,187 @@ else
     echo "INCOMPLETE [#1086 Rows 1-4 Cases D/E and Row 3]: skipped mode-000 checks because uid=0"
 fi
 
+# ── #976: qpk scan . and remaining store-decider callers go through store.Store.open ──
+proj976="$work/proj976"
+mkdir -p "$proj976"
+cd "$proj976"
+export QUICKPACK_HOME="$work/proj976-home"
+mkdir -p "$QUICKPACK_HOME"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: demo976
+  version: 0.1.0
+  license: MIT
+YAML
+printf 'MIT License\n' > LICENSE
+printf 'pub const ok = 1;\n' > lib.zig
+
+# (1) Manifest present, no .quickpack, no lockfile -> qpk scan . exits 0.
+"$qpk" scan . >log 2>&1 || {
+    echo "FAIL [#976 missing-store no-lock]: expected rc 0" >&2
+    cat log >&2
+    exit 1
+}
+
+# (2) Manifest present, regular-file .quickpack, NO lockfile -> qpk scan . exits 2 with HIGH path-escape.
+printf 'not-a-directory\n' > .quickpack
+reject_code 2 "$qpk" scan .
+grep -Fq "[HIGH] .quickpack (path-escape)" log || {
+    echo "FAIL [#976 regular-file no-lock]: missing '[HIGH] .quickpack (path-escape)'" >&2
+    cat log >&2
+    exit 1
+}
+reject_code 2 "$qpk" scan .quickpack
+grep -Fq "[HIGH] .quickpack (path-escape)" log
+
+# (3) Manifest present, regular-file .quickpack, WITH lockfile -> qpk scan . exits 2 with HIGH path-escape.
+cat > quickpack.lock <<'YAML'
+version: 4
+sections:
+  cpu/macos/arm64:
+    backend: cpu
+    os: macos
+    arch: arm64
+    resolution: "0000000000000000000000000000000000000000000000000000000000000000"
+    packages: {}
+  cpu/linux/x86_64:
+    backend: cpu
+    os: linux
+    arch: x86_64
+    resolution: "0000000000000000000000000000000000000000000000000000000000000000"
+    packages: {}
+  cpu/linux/arm64:
+    backend: cpu
+    os: linux
+    arch: arm64
+    resolution: "0000000000000000000000000000000000000000000000000000000000000000"
+    packages: {}
+YAML
+reject_code 2 "$qpk" scan . --endpoint cpu
+grep -Fq "[HIGH] .quickpack (path-escape)" log || {
+    echo "FAIL [#976 regular-file with-lock]: missing '[HIGH] .quickpack (path-escape)'" >&2
+    cat log >&2
+    exit 1
+}
+
+# (4) Refused store (regular-file .quickpack) + lockfile with NO matching target section ->
+#     store outcome MUST win (HIGH + exit 2), NOT NoSectionForBackend (exit 1).
+cat > quickpack.lock <<'YAML'
+version: 4
+sections:
+  cuda/windows/x86_64:
+    backend: cuda
+    os: windows
+    arch: x86_64
+    resolution: "0000000000000000000000000000000000000000000000000000000000000000"
+    packages: {}
+YAML
+for sp in "." ".quickpack"; do
+    reject_code 2 "$qpk" scan "$sp" --endpoint cpu
+    grep -Fq "[HIGH] .quickpack (path-escape)" log || {
+        echo "FAIL [#976 refused-store-beats-missing-section $sp]: missing '[HIGH] .quickpack (path-escape)'" >&2
+        cat log >&2
+        exit 1
+    }
+done
+
+# (5) Symlinked .quickpack with manifest -> qpk scan . exits 2.
+rm -f .quickpack quickpack.lock
+mkdir -p "$work/proj976-outside"
+ln -s "$work/proj976-outside" .quickpack
+reject_code 2 "$qpk" scan .
+grep -Fq "[HIGH] .quickpack (path-escape)" log
+rm -f .quickpack
+
+# (6) qpk gc with regular-file or symlinked .quickpack (with history dir present) fails closed
+#     via Generation.open -> store.Store.probeDirBeneath with the unified wrong-type message.
+mkdir -p .qpk-history
+printf 'not-a-directory\n' > .quickpack
+reject "$qpk" gc --dry-run
+grep -Fq "cannot use '.quickpack' (is a symlink or wrong type)" log || {
+    echo "FAIL [#976 gc regular-file]: missing unified wrong-type message" >&2
+    cat log >&2
+    exit 1
+}
+rm -f .quickpack
+ln -s "$work/proj976-outside" .quickpack
+reject "$qpk" gc --dry-run
+grep -Fq "cannot use '.quickpack' (is a symlink or wrong type)" log || {
+    echo "FAIL [#976 gc symlink]: missing unified wrong-type message" >&2
+    cat log >&2
+    exit 1
+}
+rm -rf .quickpack .qpk-history
+
+# (7) Mode-000 .quickpack: scan (.quickpack, bare scan, .) MUST exit 2 with (store-unreadable),
+#     and install --frozen / gc / clean MUST refuse with "cannot use '.quickpack' (is not readable)"
+#     without pending, and RecoveryRequired (leaving .qpk-history/pending intact) with pending.
+if [ "$(id -u)" -ne 0 ]; then
+    mkdir -p .quickpack .qpk-history
+    chmod 000 .quickpack
+    for sp in "" ".quickpack" "."; do
+        if [ -z "$sp" ]; then
+            reject_code 2 "$qpk" scan
+        else
+            reject_code 2 "$qpk" scan "$sp"
+        fi
+        grep -Fq "[HIGH] .quickpack (store-unreadable)" log || {
+            echo "FAIL [#976 mode-000 scan '$sp']: missing '[HIGH] .quickpack (store-unreadable)'" >&2
+            cat log >&2
+            exit 1
+        }
+    done
+
+    for cmd_desc in "install-frozen|install --frozen --endpoint cpu" "gc|gc --dry-run" "clean|clean"; do
+        cmd_label=${cmd_desc%%|*}
+        cmd_args=${cmd_desc#*|}
+        # shellcheck disable=SC2086
+        reject "$qpk" $cmd_args
+        grep -Fq "cannot use '.quickpack' (is not readable)" log || {
+            echo "FAIL [#976 mode-000 no-pending $cmd_label]: missing unified unreadable message" >&2
+            cat log >&2
+            exit 1
+        }
+    done
+
+    printf 'pending-mode000-keep\n' > .qpk-history/pending
+    for cmd_desc in "install-frozen|install --frozen --endpoint cpu" "gc|gc --dry-run" "clean|clean"; do
+        cmd_label=${cmd_desc%%|*}
+        cmd_args=${cmd_desc#*|}
+        # shellcheck disable=SC2086
+        reject "$qpk" $cmd_args
+        grep -Fq "RecoveryRequired" log || {
+            echo "FAIL [#976 mode-000 with-pending $cmd_label]: missing RecoveryRequired" >&2
+            cat log >&2
+            exit 1
+        }
+        if [ ! -f .qpk-history/pending ] || [ "$(cat .qpk-history/pending)" != "pending-mode000-keep" ]; then
+            echo "FAIL [#976 mode-000 with-pending $cmd_label]: .qpk-history/pending was modified or deleted" >&2
+            exit 1
+        fi
+    done
+
+    chmod 755 .quickpack
+    rm -rf .quickpack .qpk-history
+else
+    echo "INCOMPLETE [#976 mode-000 scan/install/gc/clean]: skipped mode-000 checks because uid=0"
+fi
+
+# (8) No-manifest directory (not a quickpack project): pinned behavior —
+#     regular-file .quickpack is scanned as an ordinary file (exit 0), symlink exits 2 (symlink-detected).
+noman="$work/proj976-nomanifest"
+mkdir -p "$noman"
+cd "$noman"
+printf 'plain text\n' > .quickpack
+printf 'MIT License\n' > LICENSE
+"$qpk" scan . >log 2>&1 || {
+    echo "FAIL [#976 no-manifest regular-file]: expected rc 0 for non-project scan" >&2
+    cat log >&2
+    exit 1
+}
+rm -f .quickpack
+ln -s "$work/proj976-outside" .quickpack
+reject_code 2 "$qpk" scan .
+grep -Fq "symlink-detected" log
+
 echo "Store path owner policy checks passed"

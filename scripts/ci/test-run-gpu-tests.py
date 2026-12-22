@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -370,6 +371,151 @@ class RunGpuTestsUnit(unittest.TestCase):
             self.assertTrue(src_path.is_file(), f"allow-list entry names no file: {entry}")
             gpu_tests_src = src_path.read_text(encoding="utf-8")
             self.assertIn(f'test "{test_name}"', gpu_tests_src, f"stale allow-list entry: {entry}")
+
+    def test_require_test_passes_when_required_tests_pass(self) -> None:
+        mock = write_mock_binary(
+            self.td,
+            "mock-req-ok",
+            ["gpu_tests.test.req_a", "gpu_tests.test.req_b", "gpu_tests.test.skip_ok"],
+            [(0, 0, 0), (0, 0, 0), (2, 0, 0)],
+        )
+        allow = self.td / "allow.txt"
+        allow.write_text("gpu_tests.test.skip_ok\n", encoding="utf-8")
+        res = self._run(
+            "--binary", str(mock),
+            "--allowlist", str(allow),
+            "--require-test", "gpu_tests.test.req_a",
+            "--require-test", "gpu_tests.test.req_b",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        parsed = parse_summary(res.stdout)
+        self.assertEqual(parsed["passed"], 2)
+        self.assertEqual(parsed["skipped_allowed_count"], 1)
+        self.assertEqual(parsed["failed_count"], 0)
+
+    def test_require_test_fails_when_missing_from_binary(self) -> None:
+        mock = write_mock_binary(
+            self.td,
+            "mock-req-missing",
+            ["gpu_tests.test.req_a"],
+            [(0, 0, 0)],
+        )
+        allow = self.td / "allow.txt"
+        allow.write_text("", encoding="utf-8")
+        res = self._run(
+            "--binary", str(mock),
+            "--allowlist", str(allow),
+            "--require-test", "gpu_tests.test.req_a",
+            "--require-test", "gpu_tests.test.dropped_by_filter",
+        )
+        self.assertEqual(res.returncode, 1, res.stderr + res.stdout)
+        parsed = parse_summary(res.stdout)
+        failed = parsed["failed"]
+        assert isinstance(failed, dict)
+        self.assertIn("gpu_tests.test.dropped_by_filter", failed)
+        self.assertIn("required test", failed["gpu_tests.test.dropped_by_filter"])
+
+    def test_require_test_fails_when_skipped_even_if_allowlisted(self) -> None:
+        mock = write_mock_binary(
+            self.td,
+            "mock-req-skip",
+            ["gpu_tests.test.req_skip"],
+            [(2, 0, 0)],
+        )
+        allow = self.td / "allow.txt"
+        allow.write_text("gpu_tests.test.req_skip\n", encoding="utf-8")
+        res = self._run(
+            "--binary", str(mock),
+            "--allowlist", str(allow),
+            "--require-test", "gpu_tests.test.req_skip",
+        )
+        self.assertEqual(res.returncode, 1, res.stderr + res.stdout)
+        parsed = parse_summary(res.stdout)
+        failed = parsed["failed"]
+        assert isinstance(failed, dict)
+        self.assertIn("gpu_tests.test.req_skip", failed)
+        self.assertIn("required test", failed["gpu_tests.test.req_skip"])
+
+    def test_require_test_rejects_empty_name(self) -> None:
+        mock = write_mock_binary(
+            self.td,
+            "mock-req-empty",
+            ["gpu_tests.test.a"],
+            [(0, 0, 0)],
+        )
+        allow = self.td / "allow.txt"
+        allow.write_text("", encoding="utf-8")
+        res = self._run(
+            "--binary", str(mock),
+            "--allowlist", str(allow),
+            "--require-test", "",
+        )
+        self.assertEqual(res.returncode, 2, res.stderr + res.stdout)
+        self.assertIn("--require-test must be non-empty", res.stderr)
+
+    def test_ci_wires_verify_readonly_inputs_gates(self) -> None:
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        # Scope check to the `build-and-test-macos` job body.
+        m_job = re.search(
+            r"(?ms)^  build-and-test-macos:\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n|\Z)",
+            ci_text,
+        )
+        self.assertIsNotNone(m_job, "build-and-test-macos job missing from ci.yml")
+        assert m_job is not None
+        job_body = m_job.group(1)
+
+        # 1. Headless unit tests + zigcheck with -Dverify-readonly-inputs=true.
+        self.assertRegex(
+            job_body,
+            r"zig build test zigcheck[^\n]*-Dprecompile-metal=false[^\n]*-Dverify-readonly-inputs=true",
+            "ci.yml build-and-test-macos must run zig build test zigcheck -Dprecompile-metal=false -Dverify-readonly-inputs=true",
+        )
+
+        # 2. GPU read-only input verification build + run-gpu-tests.py enforcement.
+        joined = re.sub(r"\\\n\s*", " ", job_body)
+        self.assertRegex(
+            joined,
+            r"zig build gpu-test-build[^\n]*-Doptimize=ReleaseFast[^\n]*-Dprecompile-metal=true[^\n]*-Dverify-readonly-inputs=true",
+            "ci.yml build-and-test-macos must build gpu-test-build with ReleaseFast, -Dprecompile-metal=true, -Dverify-readonly-inputs=true",
+        )
+        verify_runner_lines = [
+            line.strip()
+            for line in joined.splitlines()
+            if "scripts/ci/run-gpu-tests.py" in line and "--require-test" in line
+        ]
+        self.assertEqual(
+            len(verify_runner_lines),
+            1,
+            f"expected one verify-readonly-inputs run-gpu-tests.py invocation with --require-test, found {verify_runner_lines}",
+        )
+        tokens = shlex.split(verify_runner_lines[0])
+        self.assertIn("--allowlist", tokens)
+        req_tests: list[str] = []
+        for idx, tok in enumerate(tokens):
+            if tok == "--require-test" and idx + 1 < len(tokens):
+                req_tests.append(tokens[idx + 1])
+
+        expected_required = {
+            "gpu_tests.runtime.test.gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayGraph + SharedEvent",
+            "gpu_tests.runtime.test.gpu: Wave 3B NativeGraph multi-round output lifetime & self-feedback 0-ULP vs PG=0",
+            "gpu_tests.runtime.test.gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse convergence, raw dual-handle refusal)",
+            "gpu_tests.runtime.test.gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonly-inputs",
+            "gpu_tests.runtime.test.gpu: #875 live encoder qs_ck dispatch refused under verify mode",
+            "gpu_tests.runtime.test.gpu: #875 MPP tensor<device const half> compile probe",
+            "gpu_tests.residency.test.gpu: #875 CbC M03: declared in-place write orders cleanly and undeclared cast escape fails verify mode",
+            "gpu_tests.residency.test.gpu: custom_kernel declared write_in_mask enforces immutable-storage and QUICKSILVER_STRICT_COW guards (#813)",
+        }
+        self.assertTrue(
+            expected_required.issubset(set(req_tests)),
+            f"ci.yml --require-test missing expected verify tests: {sorted(expected_required - set(req_tests))}",
+        )
+        for entry in req_tests:
+            module, sep, test_name = entry.partition(".test.")
+            parts = module.split(".")
+            self.assertTrue(sep and parts[0] == "gpu_tests" and len(parts) <= 2, f"unexpected prefix: {entry}")
+            src_path = REPO_ROOT / "src" / ("/".join(parts) + ".zig")
+            self.assertTrue(src_path.is_file(), f"required test names no file: {entry}")
+            self.assertIn(f'test "{test_name}"', src_path.read_text(encoding="utf-8"), f"stale required test: {entry}")
 
 
 if __name__ == "__main__":
