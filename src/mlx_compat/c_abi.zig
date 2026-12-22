@@ -49,15 +49,9 @@ fn implVersionString() [*:0]const u8 {
 }
 
 fn implInitBackend(backend_kind: c_int) AbiError!c_int {
-    const kind: ext.BackendKind = switch (backend_kind) {
-        0 => .metal,
-        1 => .cuda,
-        2 => .hip,
-        3 => .rdna4_hsa,
-        else => {
-            Err.setFmt("qs_ext_init_backend: invalid backend kind {d}", .{backend_kind});
-            return error.InvalidArg;
-        },
+    const kind = std.enums.fromInt(ext.BackendKind, backend_kind) orelse {
+        Err.setFmt("qs_ext_init_backend: invalid backend kind {d}", .{backend_kind});
+        return error.InvalidArg;
     };
     mlx.initBackend(kind) catch |err| {
         if (err == ext.Error.InvalidEnvValue) {
@@ -133,15 +127,15 @@ fn implShutdown() AbiError!c_int {
 }
 
 fn implSetMathOrder(math_order: c_int) AbiError!c_int {
-    switch (math_order) {
-        -1 => qs.types.setMathOrder(null),
-        0 => qs.types.setMathOrder(.fast_lossless),
-        1 => qs.types.setMathOrder(.mlx),
-        else => {
-            Err.setFmt("qs_ext_set_math_order: invalid math order {d}", .{math_order});
-            return error.InvalidArg;
-        },
+    if (math_order == -1) {
+        qs.types.setMathOrder(null);
+        return 0;
     }
+    const mo = std.enums.fromInt(qs.MathOrder, math_order) orelse {
+        Err.setFmt("qs_ext_set_math_order: invalid math order {d}", .{math_order});
+        return error.InvalidArg;
+    };
+    qs.types.setMathOrder(mo);
     return 0;
 }
 

@@ -11,6 +11,9 @@
 //!   and errors mapped from it are accepted, while `std.testing` assertion errors
 //!   (`TestExpected*`, `TestUnexpected*`, `MemoryLeakDetected`, `NondeterministicMemoryUsage`,
 //!   `SwallowedOutOfMemoryError`) fail the test immediately.
+//!   Usage note for EP-1 authors: a body that asserts `try std.testing.expectError(error.X, f(a))`
+//!   fails on induced-OOM runs if `f` returns `error.OutOfMemory` (because `expectError` returns
+//!   `error.TestExpectedError`); propagate `error.OutOfMemory` before asserting the expected error.
 //! - On the clean run (`!fail_once.induced`), `test_fn` must succeed; any error returned on
 //!   the clean run fails the test.
 //! - Leaks fail with `error.MemoryLeakDetected`, zero allocations through the gate's

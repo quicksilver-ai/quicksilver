@@ -57,7 +57,8 @@ pub const Entry = struct {
     manifest_rel: []const u8,
     /// Build step description in root `build.zig`.
     desc: []const u8,
-    /// Whether `qpk add backend:<shorthand>` is enabled in this release.
+    /// Whether `backend:<shorthand>` is enabled in this release (checked by both `qpk add`
+    /// and `quickpack.yaml` manifest parsing in `packages/quickpack/src/manifest.zig`).
     qpk_shorthand_supported: bool,
     /// Known `(os, arch)` target platforms for this backend.
     platforms: []const Platform,
@@ -246,4 +247,73 @@ pub fn byLibStem(stem: []const u8) ?Entry {
         }
     }
     return null;
+}
+
+fn endsWith(haystack: []const u8, suffix: []const u8) bool {
+    if (haystack.len < suffix.len) return false;
+    return eql(haystack[haystack.len - suffix.len ..], suffix);
+}
+
+fn isNumericVersionSuffix(tail: []const u8) bool {
+    if (tail.len == 0) return false;
+    var part_len: usize = 0;
+    for (tail) |ch| {
+        if (ch == '.') {
+            if (part_len == 0) return false;
+            part_len = 0;
+        } else if (ch >= '0' and ch <= '9') {
+            part_len += 1;
+        } else {
+            return false;
+        }
+    }
+    return part_len > 0;
+}
+
+/// Single parser for backend plugin library names/paths (#943 / #466 P21).
+/// Extracts the basename and accepts `.dylib`, `.so`, and `.so.N[.M...]` on every OS,
+/// resolving the stem through `byLibStem`.
+pub fn kindOfLibName(name_or_path: []const u8) ?Kind {
+    var basename = name_or_path;
+    var i: usize = name_or_path.len;
+    while (i > 0) {
+        i -= 1;
+        if (name_or_path[i] == '/') {
+            basename = name_or_path[i + 1 ..];
+            break;
+        }
+    }
+    const stem: []const u8 = if (endsWith(basename, ".dylib"))
+        basename[0 .. basename.len - ".dylib".len]
+    else if (endsWith(basename, ".so"))
+        basename[0 .. basename.len - ".so".len]
+    else blk: {
+        var so_idx: ?usize = null;
+        if (basename.len >= 4) {
+            var j: usize = 0;
+            while (j + 4 <= basename.len) : (j += 1) {
+                if (eql(basename[j .. j + 4], ".so.")) {
+                    so_idx = j;
+                    break;
+                }
+            }
+        }
+        const idx = so_idx orelse return null;
+        const ver_tail = basename[idx + 4 ..];
+        if (!isNumericVersionSuffix(ver_tail)) return null;
+        break :blk basename[0..idx];
+    };
+    const entry = byLibStem(stem) orelse return null;
+    return entry.kind;
+}
+
+/// Returns `true` if bare filename `name` matches a recognized modular backend library
+/// with the exact shared-library `suffix` (`.dylib` or `.so`) for directory scanning
+/// and quickpack backend installation validation (#943 / #466 P21).
+pub fn isBackendLibFilename(name: []const u8, suffix: []const u8) bool {
+    for (name) |c| {
+        if (c == '/') return false;
+    }
+    if (!endsWith(name, suffix)) return false;
+    return kindOfLibName(name) != null;
 }
