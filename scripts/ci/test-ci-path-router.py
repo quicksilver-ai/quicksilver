@@ -62,7 +62,7 @@ class CiPathRouterTests(unittest.TestCase):
         # packages/**, and non-docs .md (e.g. src/**/x.md scanned by `qpk scan src/`) MUST run all builds.
         must_run = [
             "docs/" "MLX-COVERAGE.tsv",
-            "docs/" "METAL-TESTS.tsv",
+            "docs/" "QUICKPACK-PIN-PATHS.tsv",
             "docs/evidence/" "qpk-adapters.json",
             "docs/" "ENVIRONMENT.md",
             "docs/" "YAML-SUBSET.md",
