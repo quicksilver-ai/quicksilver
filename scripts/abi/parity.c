@@ -2161,6 +2161,19 @@ static void f_logsumexp_raw_axes(const row *r) {
     RUN(mlx_logsumexp_axes(&y,x,(int[]){0,-1},2,false,s));
     release(x);
 }
+// Distinguishes Stock MLX's N_READS=4 + simd_sum block reduction from sequential accumulation on
+// every Apple GPU: exp(-17.2f) < 2^-24 is absorbed by 1.0f sequentially (giving 0.0f), whereas
+// lane 1 accumulates 4 * exp(-17.2f) > 2^-24 before simd_sum (giving ~1.19e-7f).
+static void f_logsumexp_order(const row *r) {
+    static const float vals[8]={
+        0.0f,-17.2f,-17.2f,-17.2f,
+        -17.2f,-17.2f,-17.2f,-17.2f,
+    };
+    note_input(r,r->dt);
+    mlx_array x=mlx_array_new_data(vals,(int[]){1,8},2,MLX_FLOAT32);
+    RUN(mlx_logsumexp_axis(&y,x,-1,false,s));
+    release(x);
+}
 // Balanced inputs near 1.0 so long floating-point cumprod chains (>4096, >8192, strided >32)
 // stay finite and non-zero while exercising every block/chunk prefix carry.
 static mlx_array make_near_one(const row *r) {

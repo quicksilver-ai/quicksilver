@@ -10323,11 +10323,27 @@ pub fn mlx_logsumexp_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, 
         }
     }
     if (reduce_last_dim) {
-        var out = mlx_array_new();
-        defer _ = mlx_array_free(out);
-        if (runReduceAxis(&out, a, @intCast(nd - 1), true, 4) != 0) return -1;
-        if (!keepdims) return mlx_squeeze_axes(res, out, axes, axes_num, s);
-        return mlx_array_set(res, out);
+        const src_cast = castBox(src, out_dt) catch return -1;
+        defer src_cast.release();
+        const src_c = ensureContiguousBox(src_cast) catch return -1;
+        defer src_c.release();
+        var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
+        for (0..nd) |d| out_dims[d] = if (d == nd - 1) 1 else src_c.meta().shape[d];
+        const RunnerLse = struct {
+            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor) ext.Error!void {
+                return ext.ops.logsumexpLastDim(ctx.dev, &ctx.pipelines, enc, st, outs[0].outputTensor());
+            }
+        };
+        const out_box = encodeOpAlloc1(
+            &.{src_c},
+            .{ .dims = out_dims[0..nd], .dt = out_dt },
+            RunnerLse.run,
+            .{src_c.gpuTensor() catch return -1},
+        ) catch return -1;
+        defer out_box.release();
+        if (!keepdims) return mlx_squeeze_axes(res, arrFromBox(out_box), axes, axes_num, s);
+        assignRetained(res, out_box);
+        return 0;
     }
 
     var maxval = mlx_array_new();

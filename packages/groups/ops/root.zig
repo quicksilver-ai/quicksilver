@@ -113,6 +113,12 @@ pub const NORM_REDUCE_ENTRIES = [_][:0]const u8{
     "qs_softmax_mlx_precise_bf16",
     "qs_softmax_mlx_precise_f32",
     "qs_softmax_mlx_bf16",
+    "qs_logsumexp_block_f32",
+    "qs_logsumexp_block_bf16",
+    "qs_logsumexp_block_f16",
+    "qs_logsumexp_looped_f32",
+    "qs_logsumexp_looped_bf16",
+    "qs_logsumexp_looped_f16",
 };
 
 pub const MATMUL_MLX_ENTRIES = [_][:0]const u8{
