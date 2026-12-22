@@ -61,10 +61,10 @@ if exports != cov_native:
     sys.exit(f'MLX-COVERAGE.tsv export drift: missing {exports-cov_native}, unexpected {cov_native-exports}')
 PY
 python3 scripts/abi/generate.py
-python3 scripts/abi/check-coverage-tsv.py
+scripts/ci/run-test scripts/abi/check-coverage-tsv.py
 python3 scripts/abi/parity.py --check
 python3 scripts/abi/parity.py --selftest
-python3 scripts/abi/test-mlx-abi-gates.py -v
+scripts/ci/run-test scripts/abi/test-mlx-abi-gates.py -v
 if [[ ${QS_METAL_TESTS:-0} == 1 ]]; then
   clang -std=c11 -Wall -Werror -I"$headers" scripts/metal-inference.c \
     -Lzig-out/lib -lquicksilver -Wl,-rpath,"$PWD/zig-out/lib" -o "$tmp/inference"

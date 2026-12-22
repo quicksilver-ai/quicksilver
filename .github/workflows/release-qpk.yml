@@ -48,6 +48,8 @@ jobs:
           - {runner: ubuntu-24.04, target: linux-x86_64, host: Linux-x86_64, zig: x86_64-linux, pin: QPK_ZIG_LINUX_X64_SHA256}
           - {runner: ubuntu-24.04-arm, target: linux-arm64, host: Linux-aarch64, zig: aarch64-linux, pin: QPK_ZIG_LINUX_ARM64_SHA256}
     runs-on: ${{ fromJSON(needs.route.outputs.routes)[matrix.target] || matrix.runner }}
+    env:
+      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-stage-${{ matrix.target }}.tsv
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -97,7 +99,7 @@ jobs:
           mkdir -p zig-out/bin
           cp "$QPK" zig-out/bin/qpk
           scripts/ci/run-test scripts/test-qpk-projects.sh
-          python3 scripts/test-qpk-receipts.py "$QPK_ARCHIVE" "acceptance-${{ matrix.target }}"
+          scripts/ci/run-test scripts/test-qpk-receipts.py "$QPK_ARCHIVE" "acceptance-${{ matrix.target }}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: acceptance-${{ matrix.target }}
@@ -108,6 +110,8 @@ jobs:
           name: qpk-${{ matrix.target }}
           path: zig-out/packages/qpk-${{ env.QPK_VERSION }}-${{ matrix.target }}.tar.gz
           if-no-files-found: error
+      - name: Verify gate-runner receipts
+        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:release-qpk.yml:stage --event "${{ github.event_name }}"
 
   qualify:
     needs: stage

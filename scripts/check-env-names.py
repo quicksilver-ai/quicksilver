@@ -59,6 +59,7 @@ NON_TABLE_EXACT = {
     "QPK_SIGNING_KEY_PEM",
     "QPK_VERSION",
     # CI test harness toggles (outside runtime qsenv)
+    "QS_GATE_RECEIPT_FILE",
     "QS_GPU_RUNNER_FIXTURE_BIN",
     "QS_REQUIRE_METAL_AOT",
     "QS_REQUIRE_NAX",
