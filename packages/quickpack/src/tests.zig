@@ -11142,3 +11142,93 @@ test "license-gate (#273): declaredLicense reads root only and fails on unreadab
         \\
     ));
 }
+
+test "#466 (P13): gc pin marker is <slot>/.pin outside hashed store and survives rollback" {
+    const gc = @import("gc.zig");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(io, "upstream");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "upstream/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "upstream/data", .data = "one" });
+
+    const orig_cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(orig_cwd);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
+    defer alloc.free(root_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(root_z.ptr));
+    defer _ = std.c.chdir(orig_cwd.ptr);
+
+    const yaml =
+        \\package:
+        \\  name: pin-demo
+        \\  version: 0.1.0
+        \\libs:
+        \\  fixture:
+        \\    source: path
+        \\    path: upstream
+        \\
+    ;
+    var m = try manifest.Manifest.parseFromYaml(alloc, yaml);
+    defer m.deinit();
+    var lf = manifest.Lockfile.init(alloc);
+    defer lf.deinit();
+
+    // Two installs produce a rollback history slot holding generation "one".
+    const test_triple: manifest.TargetTriple = .{ .backend = "cpu", .os = "macos", .arch = "arm64" };
+    _ = try fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{ .target_triple = test_triple });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = "upstream/data", .data = "two" });
+    _ = try fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{ .target_triple = test_triple });
+
+    const cwd = std.Io.Dir.cwd();
+    const prev_id = try cwd.readFileAlloc(io, ".quickpack/.qpk-previous", alloc, .limited(128));
+    defer alloc.free(prev_id);
+
+    // 1. An orphan slot with store/.pin MUST NOT be protected by gc.
+    try cwd.createDirPath(io, ".qpk-history/qpk-STOREP/store");
+    const live_lock = try cwd.readFileAlloc(io, ".quickpack/.qpk-lock", alloc, .limited(4 * 1024 * 1024));
+    defer alloc.free(live_lock);
+    try cwd.writeFile(io, .{ .sub_path = ".qpk-history/qpk-STOREP/store/.qpk-lock", .data = live_lock });
+    try cwd.writeFile(io, .{ .sub_path = ".qpk-history/qpk-STOREP/store/.pin", .data = "" });
+
+    // 2. An orphan slot with <slot>/.pin MUST be protected by gc.
+    try cwd.createDirPath(io, ".qpk-history/qpk-SLOTPN/store");
+    try cwd.writeFile(io, .{ .sub_path = ".qpk-history/qpk-SLOTPN/store/.qpk-lock", .data = live_lock });
+    try cwd.writeFile(io, .{ .sub_path = ".qpk-history/qpk-SLOTPN/.pin", .data = "" });
+
+    const rep1 = try gc.collect(alloc, io, false);
+    try std.testing.expectEqual(@as(usize, 1), rep1.removed);
+    try std.testing.expectError(error.FileNotFound, cwd.statFile(io, ".qpk-history/qpk-STOREP", .{}));
+    _ = try cwd.statFile(io, ".qpk-history/qpk-SLOTPN", .{});
+
+    // 3. Pinning <prev_slot>/.pin (outside store/) lets rollback succeed without HashMismatch,
+    //    and after rollback swaps the slot's store, <prev_slot>/.pin protects the displaced generation.
+    const prev_pin = try std.fmt.allocPrint(alloc, ".qpk-history/{s}/.pin", .{prev_id});
+    defer alloc.free(prev_pin);
+    try cwd.writeFile(io, .{ .sub_path = prev_pin, .data = "" });
+
+    try fetcher.rollback(alloc, io);
+    const rolled_data = try cwd.readFileAlloc(io, ".quickpack/libs/fixture/data", alloc, .limited(64));
+    defer alloc.free(rolled_data);
+    try std.testing.expectEqualStrings("one", rolled_data);
+
+    const rep2 = try gc.collect(alloc, io, false);
+    try std.testing.expectEqual(@as(usize, 0), rep2.removed);
+    const displaced_data_path = try std.fmt.allocPrint(alloc, ".qpk-history/{s}/store/libs/fixture/data", .{prev_id});
+    defer alloc.free(displaced_data_path);
+    const displaced_data = try cwd.readFileAlloc(io, displaced_data_path, alloc, .limited(64));
+    defer alloc.free(displaced_data);
+    try std.testing.expectEqualStrings("two", displaced_data);
+
+    // Removing <prev_slot>/.pin allows gc to collect the displaced slot.
+    try cwd.deleteFile(io, prev_pin);
+    const rep3 = try gc.collect(alloc, io, false);
+    try std.testing.expectEqual(@as(usize, 1), rep3.removed);
+}
