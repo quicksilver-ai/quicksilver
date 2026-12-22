@@ -656,6 +656,19 @@ const PLAIN_CHAT_TEMPLATE =
     "{%- endfor -%}" ++
     "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
 
+/// Template that renders `message.reasoning_content` for EVERY role (not only `assistant`),
+/// so live HTTP tests verify that `normalize.zig` itself strips non-assistant
+/// `reasoning_content` / `reasoning` rather than relying on a template role check.
+const ANY_ROLE_REASONING_TEMPLATE =
+    "{%- for message in messages -%}" ++
+    "<|im_start|>{{ message.role }}\n" ++
+    "{%- if 'reasoning_content' in message and message.reasoning_content -%}" ++
+    "<think>{{ message.reasoning_content }}</think>" ++
+    "{%- endif -%}" ++
+    "{{ message.content }}<|im_end|>\n" ++
+    "{%- endfor -%}" ++
+    "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
+
 const ThinkEngineState = struct {
     gpa: Allocator,
     io: std.Io,
@@ -1341,8 +1354,7 @@ test "quickserve+quicktok: #1163 reasoning_content split on special </think> tok
     // 13. Live HTTP regression rows for #1167 review nits:
     //     a) Think-pair model streaming `logprobs: true` sends `"delta":{}` (no `"content":""`)
     //        on held/boundary tokens (e.g. `</think>`).
-    //     b) Non-string `reasoning_content` / `reasoning` returns HTTP 400 (`invalid_request_error`),
-    //        and non-assistant `reasoning_content` is dropped rather than rendered into the prompt.
+    //     b) Non-string `reasoning_content` / `reasoning` returns HTTP 400 (`invalid_request_error`).
     {
         const lp_batch = [_]u32{ 5, 4, 7 }; // plan, </think>, Paris
         const one_lp = [_][]const u32{&lp_batch};
@@ -1369,20 +1381,6 @@ test "quickserve+quicktok: #1163 reasoning_content split on special </think> tok
         defer r_bad_r.deinit(gpa);
         try std.testing.expectEqual(@as(u16, 400), r_bad_r.status);
         try std.testing.expect(std.mem.indexOf(u8, r_bad_r.body, "invalid_request_error") != null);
-
-        var r_user_rc = try postJson(gpa, io, port, "/v1/chat/completions",
-            \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi","reasoning_content":"plan"}]}
-        );
-        defer r_user_rc.deinit(gpa);
-        try std.testing.expectEqual(@as(u16, 200), r_user_rc.status);
-        {
-            st.mu.lockUncancelable(io);
-            defer st.mu.unlock(io);
-            const prompt = st.last_prompt orelse return error.TestUnexpectedResult;
-            // Only the trailing `<think>\n` generation opener; user `reasoning_content` was dropped.
-            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u32, prompt, &.{3}));
-            try std.testing.expectEqual(@as(usize, 0), std.mem.count(u32, prompt, &.{4}));
-        }
 
         // c) Direct promptOpensThink rows pinning trailing whitespace tokens (`\n`, `\n\n`, `" "`)
         //    after `<think>` (id=3) vs after `</think>` (id=4) vs non-whitespace token (id=7 "Paris").
@@ -1456,4 +1454,90 @@ test "quickserve+quicktok: model without think pair preserves delta.content empt
     try std.testing.expectEqualStrings("", sse.reasoning);
     try std.testing.expectEqualStrings("Hello😀", sse.content);
     try std.testing.expectEqual(@as(usize, 6), sse.logprob_count);
+}
+
+test "quickserve+quicktok: non-assistant reasoning_content and reasoning are dropped on role-agnostic templates" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var qt_tok = try qt.Tokenizer.openJsonBytes(io, gpa, THINK_TOKENIZER_JSON);
+    defer qt_tok.deinit();
+    var qt_tpl = try qt.Template.open(gpa, ANY_ROLE_REASONING_TEMPLATE, null);
+    defer qt_tpl.deinit();
+
+    const reply_batch = [_]u32{7}; // Paris
+    const one_reply = [_][]const u32{&reply_batch};
+    var st: ThinkEngineState = .{
+        .gpa = gpa,
+        .io = io,
+        .emit_batches = &one_reply,
+    };
+    defer st.deinit();
+    g_think_state = &st;
+    defer g_think_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &think_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "qwen4-test",
+    }, 1700000000, null);
+    defer host.close();
+
+    var tok = qs.Tokenizer.initQuicktok(&qt_tok);
+    defer tok.deinit();
+    const chat_tpl = qs.ChatTemplate.initQuicktok(&qt_tpl, null);
+
+    var quiet_sink = qs.diag.LogSink.discard();
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .chat_template = .{ .available = &chat_tpl },
+        .diag_sink = &quiet_sink,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    // Positive controls: assistant `reasoning_content` and fallback `reasoning` ARE rendered
+    // into `<think>plan</think>` (token ids 3, 5, 4) by ANY_ROLE_REASONING_TEMPLATE.
+    inline for ([_][]const u8{
+        \\{"model":"qwen4-test","messages":[{"role":"assistant","content":"Hi","reasoning_content":"plan"},{"role":"user","content":"Hi"}]}
+        ,
+        \\{"model":"qwen4-test","messages":[{"role":"assistant","content":"Hi","reasoning":"plan"},{"role":"user","content":"Hi"}]}
+        ,
+    }) |body| {
+        var r = try postJson(gpa, io, port, "/v1/chat/completions", body);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        st.mu.lockUncancelable(io);
+        defer st.mu.unlock(io);
+        const prompt = st.last_prompt orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u32, prompt, &.{3}));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u32, prompt, &.{4}));
+    }
+
+    // Negative controls: non-assistant `reasoning_content` and `reasoning` are stripped by
+    // normalize.zig before template rendering, so `<think>` / `</think>` never appear in the
+    // rendered prompt even though ANY_ROLE_REASONING_TEMPLATE renders `reasoning_content`
+    // for every role.
+    inline for ([_][]const u8{
+        \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi","reasoning_content":"plan"}]}
+        ,
+        \\{"model":"qwen4-test","messages":[{"role":"user","content":"Hi","reasoning":"plan"}]}
+        ,
+        \\{"model":"qwen4-test","messages":[{"role":"system","content":"Hi","reasoning_content":"plan"},{"role":"user","content":"Hi"}]}
+        ,
+    }) |body| {
+        var r = try postJson(gpa, io, port, "/v1/chat/completions", body);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        st.mu.lockUncancelable(io);
+        defer st.mu.unlock(io);
+        const prompt = st.last_prompt orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u32, prompt, &.{3}));
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u32, prompt, &.{4}));
+    }
 }
