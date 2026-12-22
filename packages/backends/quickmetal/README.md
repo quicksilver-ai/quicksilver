@@ -7,6 +7,8 @@ QuickMetal is the Apple Metal backend of Quicksilver. The same Metal code ships 
 
 When the runtime finds `libquickmetal.dylib` in a directory that it scans, it uses the plugin instead of the built-in backend. [ARCHITECTURE.md](../../../docs/ARCHITECTURE.md#backend-plugins) describes the C ABI, how the runtime finds and checks plugins, and when the runtime uses a plugin instead of the built-in backend.
 
+The [backend plugin overview](../README.md) lists every in-tree backend package and shows the install, load and run flow in a [diagram](../../../docs/diagrams/backend-plugins.svg).
+
 ## Build from a checkout
 
 Run this from the repository root on macOS:
@@ -43,7 +45,7 @@ qpk install --endpoint metal --allow-builds --offline
 Without `@<rev>`, `backend:metal` uses the revision of the checkout that `qpk` itself was built from. Nobody maintains this revision by hand. The `qpk` build sets it as follows:
 
 1. If you pass `-Dhost-rev=<rev>` to the `qpk` build, it uses that revision. The root `build.zig` forwards this option to `packages/quickpack`.
-2. Otherwise it runs `git rev-parse HEAD` in `packages/quickpack`. It uses the result only when the checkout is this repository, which it checks by the `packages/quickpack/` prefix and the presence of `packages/backends/quickmetal/quickpack.yaml`. The result must be a full 40-character hexadecimal commit hash.
+2. Otherwise it runs `git rev-parse HEAD` in `packages/quickpack`. It uses the result only when the checkout is this repository, which it checks by the `packages/quickpack/` prefix and the presence of `packages/backends/quickmetal/quickpack.yaml`. The result must be a full 40- or 64-character hexadecimal commit hash.
 3. In all other cases, for example a build from a source archive without git metadata, it uses `main`.
 
 `qpk add` writes the selected revision into `quickpack.yaml` and the commit into `quickpack.lock`. `backend:metal@<rev>` selects another revision. That revision must have the same file layout and license files.

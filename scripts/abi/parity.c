@@ -1859,6 +1859,29 @@ static void f_custom_kernel(const row *r) {
     OK(mlx_vector_array_free(inputs));OK(mlx_vector_array_free(outputs));
     release(x);
 }
+// Unqualified fp32 exp and log in a custom kernel over hashed inputs. Stock compiles custom kernels
+// through the JIT with mathMode Safe and the SDK's default fp32 functions (Fast), not with its AOT
+// -fno-fast-math, so this row pins which stock compile path the custom-kernel binding mirrors.
+static void f_custom_kernel_exp(const row *r) {
+    note_input(r,r->dt);
+    mlx_array x=make_with(r->dt,r->dims,1,r->seeds[0],signed_value);
+    mlx_vector_array inputs=mlx_vector_array_new_value(x),outputs=mlx_vector_array_new();
+    mlx_vector_string in=mlx_vector_string_new_data((const char*[]){"src"},1);
+    mlx_vector_string out=mlx_vector_string_new_data((const char*[]){"dst"},1);
+    mlx_fast_metal_kernel kernel=mlx_fast_metal_kernel_new("qs_check_exp",in,out,
+        "uint i=thread_position_in_grid.x; dst[i]=exp(src[i])+log(1.0f+src[i]*src[i]);","",true,false);
+    mlx_fast_metal_kernel_config cfg=mlx_fast_metal_kernel_config_new();
+    OK(mlx_fast_metal_kernel_config_add_output_arg(cfg,r->dims,1,MLX_FLOAT32));
+    OK(mlx_fast_metal_kernel_config_set_grid(cfg,r->dims[0],1,1));
+    OK(mlx_fast_metal_kernel_config_set_thread_group(cfg,64,1,1));
+    OK(mlx_fast_metal_kernel_config_set_verbose(cfg,false));
+    OK(mlx_fast_metal_kernel_apply(&outputs,kernel,inputs,cfg,s));
+    RUN(mlx_vector_array_get(&y,outputs,0));
+    mlx_fast_metal_kernel_config_free(cfg);mlx_fast_metal_kernel_free(kernel);
+    OK(mlx_vector_string_free(in));OK(mlx_vector_string_free(out));
+    OK(mlx_vector_array_free(inputs));OK(mlx_vector_array_free(outputs));
+    release(x);
+}
 static int dependent_identity(mlx_vector_array *out, const mlx_vector_array input, void *payload) {
     ++*(unsigned *)payload;
     return mlx_depends(out,input,input);
