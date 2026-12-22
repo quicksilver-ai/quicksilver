@@ -1,6 +1,6 @@
 # QuickCUDA RMSNorm
 
-**Status:** backend package README for quicksilver-ai/quicksilver main, checked against ded921f7 on 2026-12-21. CUDA is deferred ([scope](../../../docs/EPIC.md#scope)).
+**Status:** backend package README for quicksilver-ai/quicksilver main, checked against ded921f7 (the `QS_TRACE_CUDA` sentence against cc360cf3) on 2026-12-21. CUDA is deferred ([scope](../../../docs/EPIC.md#scope)).
 
 From this directory on a 64-bit Windows or Linux host with Python 3.9+, a
 CUDA Toolkit with NVRTC and a compatible NVIDIA driver, run
@@ -39,6 +39,6 @@ zig build quickcuda
 zig test src/cuda_driver_test.zig -lc --test-filter "CUDA driver:"
 ```
 
-Both ops.rmsNorm and mlx_fast_rms_norm use the same CUDA source. The optional serving recipe [`recipes/cuda/sm86-rtx-3090.yaml`](../../../recipes/cuda/sm86-rtx-3090.yaml) matches the RTX 3090 target. Until an engine-options owner lands, `serve.engine_options` and `Open.options_json` refuse `cuda_rms_threads`. `libquicksilver` still accepts `QPK_SETTING_CUDA_RMS_THREADS` (see [ENVIRONMENT.md](../../../docs/ENVIRONMENT.md)). The generic launch uses 256 threads (`max:256`). To log the RMSNorm kernel selection, set `QS_TRACE_CUDA=1` ([ENVIRONMENT.md](../../../docs/ENVIRONMENT.md)).
+Both ops.rmsNorm and mlx_fast_rms_norm use the same CUDA source. The optional serving recipe [`recipes/cuda/sm86-rtx-3090.yaml`](../../../recipes/cuda/sm86-rtx-3090.yaml) matches the RTX 3090 target. Until an engine-options owner lands, `serve.engine_options` and `Open.options_json` refuse `cuda_rms_threads`. `libquicksilver` still accepts `QPK_SETTING_CUDA_RMS_THREADS`. The generic launch uses 256 threads (`max:256`). To log the CUDA device name, the RMSNorm kernel name, the row width and the thread count when the runtime encodes RMSNorm, set `QS_TRACE_CUDA=1`. [ENVIRONMENT.md](../../../docs/ENVIRONMENT.md) gives the values of both variables.
 
 CUDA command buffers cannot commit yet, so these kernels do not run through the runtime ([backend status](../../../docs/ARCHITECTURE.md#backend-status)). This milestone selects a CUDA kernel for two operations. The first is row-contiguous FP32 and BF16 RMSNorm (`ops.rmsNorm`, default math order only). The second is the BF16 fused gate and up activation (`fusedGateUp` in `src/ext/llm.zig`, SwiGLU or GeGLU). Every other operation returns `UnsupportedOperation` on CUDA. MLX reduction order for RMSNorm, cross-stream waits, pinned buffers, graph replay and a full Bonsai decode are outside this milestone. CUDA support in this package is an execution backend. No CUDA client API is required by the engine.

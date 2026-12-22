@@ -229,8 +229,8 @@ inline float qs_apply_unary_f(float x, uint op, float aux_f, int aux_i) {
         case 6u: return metal::precise::rsqrt(x);
         case 7u: return metal::isnan(x) ? x : ((x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f));
         case 8u: return -x;
-        case 9u: return metal::cos(x);
-        case 10u: return metal::sin(x);
+        case 9u: return metal::precise::cos(x);
+        case 10u: return metal::precise::sin(x);
         case 11u: return x * x;
         case 12u: return metal::floor(x);
         case 13u: return metal::ceil(x);
