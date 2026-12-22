@@ -859,6 +859,8 @@ pub fn encodeMatmulF32(
                 .b = b.facts(),
                 .y_out = partials.facts(),
             });
+            // Validate and compile both passes before binding or launching pass 1 so any error
+            // leaves the encoder untouched.
             const v = try op_contract.validate(&steel_gemm_f32_contract, contract_route, &facts, .{
                 .batch = 1,
                 .m = m_u,
@@ -872,7 +874,17 @@ pub fn encodeMatmulF32(
                 .transpose_b = args.transpose_b,
                 .split_k = split_k_u,
             });
+            const accum_facts: op_contract.Facts(SteelSplitKAccumF32Arg) = .init(.{
+                .partials = partials.facts(),
+                .y_out = y_out.facts(),
+            });
+            const accum_v = try op_contract.validate(&steel_splitk_accum_f32_contract, .accum_f32, &accum_facts, .{
+                .m = m_u,
+                .n = n_u,
+                .split_k = split_k_u,
+            });
             const ticket = v.ticket();
+            const accum_ticket = accum_v.ticket();
             const fc = plan.fnConstants();
             const pso = try ctx.pipelines.getOrCompileStaticFc(
                 ctx.dev,
@@ -881,6 +893,14 @@ pub fn encodeMatmulF32(
                 plan.kernel_name.sliceZ(),
                 plan.math_mode,
                 &fc,
+            );
+            const accum_pso = try ctx.pipelines.getOrCompileStaticFc(
+                ctx.dev,
+                .msl,
+                metal_units.get(plan.accum_unit).source,
+                STEEL_SPLITK_ACCUM_F32_KERNEL,
+                plan.math_mode,
+                &.none,
             );
             const params: GemmSplitKParams = .{
                 .M = args.m,
@@ -906,24 +926,6 @@ pub fn encodeMatmulF32(
 
             enc.memoryBarrierBuffers();
 
-            const accum_facts: op_contract.Facts(SteelSplitKAccumF32Arg) = .init(.{
-                .partials = partials.facts(),
-                .y_out = y_out.facts(),
-            });
-            const accum_v = try op_contract.validate(&steel_splitk_accum_f32_contract, .accum_f32, &accum_facts, .{
-                .m = m_u,
-                .n = n_u,
-                .split_k = split_k_u,
-            });
-            const accum_ticket = accum_v.ticket();
-            const accum_pso = try ctx.pipelines.getOrCompileStaticFc(
-                ctx.dev,
-                .msl,
-                metal_units.get(plan.accum_unit).source,
-                STEEL_SPLITK_ACCUM_F32_KERNEL,
-                plan.math_mode,
-                &.none,
-            );
             try enc.bindPipeline(accum_ticket, accum_pso);
             try enc.setTensorReadOnly(partials, 0);
             try enc.setTensor(y_out, 1);
