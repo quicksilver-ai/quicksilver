@@ -1331,7 +1331,9 @@ EOF
 
     # Negative fixture 3: unverified chip, non-precise FP mode (contract + real assembled denorm-flush binary),
     # mutated FP bit, malformed asm_contracts.tsv, and dropped C++ symbols must fail closed with exact diagnostics.
-    expect_validator_error "hsaco rejects unadmitted chip gfx1201" "UnknownChip" "$FIX_HSACO_JSON" \
+    expect_validator_error "hsaco rejects unadmitted chip gfx1250" "UnknownChip" "$FIX_HSACO_JSON" \
+        "$VALIDATOR_BIN" hsaco qs_asm_fixture_noop gfx1250 4096 32 16 32 precise r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0 kernarg_ptr,wg_id_x x
+    expect_validator_error "hsaco rejects cross-chip gfx1151 binary under gfx1201 contract" "ChipMismatch" "$FIX_HSACO_JSON" \
         "$VALIDATOR_BIN" hsaco qs_asm_fixture_noop gfx1201 4096 32 16 32 precise r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0 kernarg_ptr,wg_id_x x
     expect_validator_error "hsaco rejects non-precise denorm flush under precise" "NonPreciseFpMode" "$FIX_HSACO_JSON" \
         "$VALIDATOR_BIN" hsaco qs_asm_fixture_noop gfx1151 4096 32 16 32 precise r32=0,r16=0,d32=0,d16=3,ieee=0,dx10=0 kernarg_ptr,wg_id_x x
@@ -1353,8 +1355,8 @@ EOF
 
     BAD_CONTRACT_CHIP="${TMP_DIR}/bad_contract_chip.tsv"
     printf 'rel_path\tchip\tentry\tlds_bytes\tkernarg_bytes\tvgpr_count\twave_size\tfp_mode\tsgpr_inputs\tvgpr_inputs\n' > "$BAD_CONTRACT_CHIP"
-    printf 'kernels/gfx1201/a.s\tgfx1201\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n' >> "$BAD_CONTRACT_CHIP"
-    expect_validator_error "list-contracts rejects unadmitted chip gfx1201" "UnknownChip" "$BAD_CONTRACT_CHIP" \
+    printf 'kernels/gfx1250/a.s\tgfx1250\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n' >> "$BAD_CONTRACT_CHIP"
+    expect_validator_error "list-contracts rejects unadmitted chip gfx1250" "UnknownChip" "$BAD_CONTRACT_CHIP" \
         "$VALIDATOR_BIN" list-contracts
 
     BAD_CONTRACT_WAVE="${TMP_DIR}/bad_contract_wave.tsv"
@@ -1417,10 +1419,6 @@ EOF
                 echo "[kg-aot] ERROR: assembly file missing from backends.tsv: ${ASRC}" >&2
                 exit 1
             fi
-            if [ "$ASM_BE" != "hip" ]; then
-                echo "[kg-aot] ERROR: gfx1151 assembly file '${ASRC}' must declare backend 'hip' only (got '${ASM_BE}')" >&2
-                exit 1
-            fi
 
             # Extract `<group>`, `<chip>`, and group-relative path `kernels/<chip>/<name>.s`.
             ASM_REL_ALL="${ASRC#"${ROOT_DIR}/packages/groups/"}"
@@ -1432,6 +1430,24 @@ EOF
                 echo "[kg-aot] ERROR: assembly file '${ASRC}' must live at packages/groups/<group>/kernels/<chip>/<name>.s" >&2
                 exit 1
             fi
+            case "$ASM_CHIP" in
+                gfx1151)
+                    if [ "$ASM_BE" != "hip" ]; then
+                        echo "[kg-aot] ERROR: gfx1151 assembly file '${ASRC}' must declare backend 'hip' only (got '${ASM_BE}')" >&2
+                        exit 1
+                    fi
+                    ;;
+                gfx1201)
+                    if [ "$ASM_BE" != "rdna4_hsa" ]; then
+                        echo "[kg-aot] ERROR: gfx1201 assembly file '${ASRC}' must declare backend 'rdna4_hsa' only (got '${ASM_BE}')" >&2
+                        exit 1
+                    fi
+                    ;;
+                *)
+                    echo "[kg-aot] ERROR: unadmitted assembly chip '${ASM_CHIP}' for '${ASRC}'" >&2
+                    exit 1
+                    ;;
+            esac
 
             # Look up contract strictly through single-owner `qs-kg-validate parse-contract`.
             CONTRACTS_FILE="${ROOT_DIR}/packages/groups/${ASM_GROUP}/asm_contracts.tsv"

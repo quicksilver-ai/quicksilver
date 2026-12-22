@@ -30,6 +30,7 @@ pub const SgprInputs = claims.SgprInputs;
 pub const VgprWorkitemDims = claims.VgprWorkitemDims;
 pub const ChipSpec = claims.ChipSpec;
 pub const GFX1151_SPEC = claims.GFX1151_SPEC;
+pub const GFX1201_SPEC = claims.GFX1201_SPEC;
 pub const EFLAGS_CLAIMS = claims.EFLAGS_CLAIMS;
 pub const KD_CLAIMS = claims.KD_CLAIMS;
 pub const FREE_LEAF_CLAIMS = claims.FREE_LEAF_CLAIMS;
