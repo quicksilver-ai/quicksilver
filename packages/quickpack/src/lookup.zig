@@ -352,7 +352,8 @@ pub fn resolveEntrypoint(
     }
     defer pkg_dir.close();
 
-    var ep = (dep_manifest.loadDepEntrypoint(a, io, dep_opt, &pkg_dir, endpoint) catch |err| switch (err) {
+    const adapter_kind = dep_manifest.adapterKindForEntry(null, null, dep_opt, name);
+    var ep = (dep_manifest.loadDepEntrypoint(a, io, dep_opt, &pkg_dir, endpoint, adapter_kind) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.FileTooBig => return error.FileTooBig,
         error.PathEscape => return error.PathEscape,

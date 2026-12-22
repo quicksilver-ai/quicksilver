@@ -2574,8 +2574,8 @@ pub fn installDepWithOptions(
     }
 
     // Apply deterministic dependency patches (`.patch` unified diffs or `replace:` file overlays)
-    // BEFORE license check, adapter synthesis, and build. Each patch file is paranoid-scanned BEFORE
-    // applying, and the patched directory is re-scanned + license-checked AFTER applying!
+    // BEFORE adapter synthesis and build. Each patch file is paranoid-scanned BEFORE
+    // applying, and the patched directory is re-scanned AFTER applying.
     var applied_patches: std.ArrayListUnmanaged(manifest.LockedPatch) = .empty;
     errdefer {
         for (applied_patches.items) |*lp| lp.deinit(allocator);
@@ -2600,8 +2600,9 @@ pub fn installDepWithOptions(
     }
 
     // Package Adapter Layer (Tier 1 native -> Tier 2 explicit overlay/recipe -> Tier 3 auto-detection).
-    // Runs AFTER paranoid security scan and pre-build SHA-256 verification; the mandatory license
-    // compliance check runs on the post-adapter tree below, BEFORE any build!
+    // Runs AFTER paranoid security scan and pre-build SHA-256 verification; the post-adapter
+    // paranoid security scan runs below before any build. License policy checks run only in
+    // `qpk licenses` and `qpk publish`.
     var loaded_recipe_overlay: ?adapter.AdapterOverlay = null;
     defer if (loaded_recipe_overlay) |*ov| ov.deinit(allocator);
     const overlay_ptr: ?*const adapter.AdapterOverlay = switch (dep.effectiveAdapter()) {
@@ -3332,7 +3333,7 @@ const GraphResolver = struct {
             .ok => |*d| d,
             .missing, .wrong_type, .unreadable => return null,
         };
-        var pm_opt = dep_manifest.loadInstalledManifest(a, self.io, pkg, prefer_adapted) catch return null;
+        var pm_opt = dep_manifest.effectiveManifest(a, self.io, pkg, if (prefer_adapted) "overlay" else null) catch return null;
         defer if (pm_opt) |*pm| pm.deinit();
         if (pm_opt) |*pm| {
             if (semver.Version.parse(pm.version)) |_| {
@@ -4008,7 +4009,7 @@ const GraphResolver = struct {
                 .wrong_type => return FetchError.PathEscape,
                 .missing, .unreadable => return FetchError.IoFailed,
             };
-            break :blk_cm dep_manifest.loadInstalledManifest(a, self.io, pkg_dir, prefer_adapted) catch |err| switch (err) {
+            break :blk_cm dep_manifest.effectiveManifest(a, self.io, pkg_dir, if (prefer_adapted) "overlay" else null) catch |err| switch (err) {
                 error.OutOfMemory => return FetchError.OutOfMemory,
                 error.InvalidSubdir => return FetchError.InvalidSubdir,
                 error.InvalidVersion => return FetchError.InvalidVersion,

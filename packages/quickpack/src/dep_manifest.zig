@@ -7,23 +7,96 @@ const store = @import("store.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Loads `<dir>/quickpack.yaml`, falling back to `<dir>/.quickpack-adapted.yaml`,
-/// or `null` if neither exists. The directory handle is opened without following
-/// symlinks below the root; the manifest files are opened no-follow regular.
-pub fn loadDepManifestNoIo(a: Allocator, dir: *const store.Dir) !?manifest.Manifest {
-    if (dir.readRegular(manifest.MANIFEST_FILE, 4 * 1024 * 1024)) |text| {
-        defer a.free(text);
-        return try manifest.Manifest.parseFromYaml(a, text);
-    } else |err| switch (err) {
-        error.NotInstalled => {},
-        else => return err,
+/// Returns true when `adapter_kind` indicates a non-native adapter synthesized
+/// `.quickpack-adapted.yaml`, which takes precedence over any upstream `quickpack.yaml` (#466 P20).
+pub fn prefersAdapted(adapter_kind: ?[]const u8) bool {
+    const k = adapter_kind orelse return false;
+    return k.len > 0 and !std.mem.eql(u8, k, "native_quickpack") and !std.mem.eql(u8, k, "native");
+}
+
+/// Single owner for deciding a dependency's effective `adapter_kind` from the active
+/// lockfile section (falling back to legacy lock entries and manifest adapter declarations).
+pub fn adapterKindForEntry(
+    lf_opt: ?*const manifest.Lockfile,
+    section_key: ?[]const u8,
+    dep_opt: ?*const manifest.DepSpec,
+    name: []const u8,
+) ?[]const u8 {
+    if (lf_opt) |lf| {
+        if (section_key) |sk| {
+            if (lf.findSection(sk)) |sec| {
+                if (sec.findEntry(name)) |le| {
+                    if (le.adapter) |ak| return ak;
+                }
+            }
+        } else {
+            for (lf.sections.items) |*sec| {
+                if (sec.findEntry(name)) |le| {
+                    if (le.adapter) |ak| return ak;
+                }
+            }
+        }
+        if (lf.findEntry(name)) |le| {
+            if (le.adapter) |ak| return ak;
+        }
     }
-    const atext = dir.readRegular(manifest.ADAPTED_MANIFEST_FILE, 4 * 1024 * 1024) catch |err| switch (err) {
-        error.NotInstalled => return null,
-        else => return err,
-    };
-    defer a.free(atext);
-    return try manifest.Manifest.parseFromYaml(a, atext);
+    if (dep_opt) |dep| {
+        if (dep.effectiveAdapter() != .none) return "overlay";
+    }
+    return null;
+}
+
+/// Single owner of the effective manifest rule for an installed package directory (#466 P20).
+/// When `prefersAdapted(adapter_kind)` is true, `.quickpack-adapted.yaml` takes precedence over
+/// any upstream `quickpack.yaml`; otherwise `quickpack.yaml` takes precedence, falling back to
+/// `.quickpack-adapted.yaml`. Both files are opened no-follow regular via `store.Dir`.
+pub fn effectiveManifestNoIo(
+    a: Allocator,
+    dir: *const store.Dir,
+    adapter_kind: ?[]const u8,
+) !?manifest.Manifest {
+    const order: [2][]const u8 = if (prefersAdapted(adapter_kind))
+        .{ manifest.ADAPTED_MANIFEST_FILE, manifest.MANIFEST_FILE }
+    else
+        .{ manifest.MANIFEST_FILE, manifest.ADAPTED_MANIFEST_FILE };
+    for (order) |name| {
+        if (dir.readRegular(name, 4 * 1024 * 1024)) |text| {
+            defer a.free(text);
+            return try manifest.Manifest.parseFromYaml(a, text);
+        } else |err| switch (err) {
+            error.NotInstalled => continue,
+            else => return err,
+        }
+    }
+    return null;
+}
+
+pub fn effectiveManifest(
+    a: Allocator,
+    io: std.Io,
+    dir: *const store.Dir,
+    adapter_kind: ?[]const u8,
+) !?manifest.Manifest {
+    _ = io;
+    return effectiveManifestNoIo(a, dir, adapter_kind);
+}
+
+/// Path-string form of `effectiveManifest` for caller-named directories (install sources, tests).
+pub fn effectiveManifestAt(
+    a: Allocator,
+    io: std.Io,
+    dep_dir: []const u8,
+    adapter_kind: ?[]const u8,
+) !?manifest.Manifest {
+    var dir = try store.Dir.openPath(a, dep_dir);
+    defer dir.close();
+    return effectiveManifest(a, io, &dir, adapter_kind);
+}
+
+/// Loads `<dir>/quickpack.yaml`, falling back to `<dir>/.quickpack-adapted.yaml`,
+/// or `null` if neither exists.
+pub fn loadDepManifestNoIo(a: Allocator, dir: *const store.Dir) !?manifest.Manifest {
+    return effectiveManifestNoIo(a, dir, null);
 }
 
 pub fn loadDepManifest(a: Allocator, io: std.Io, dir: *const store.Dir) !?manifest.Manifest {
@@ -42,7 +115,7 @@ pub fn loadDepManifestAt(a: Allocator, io: std.Io, dep_dir: []const u8) !?manife
 /// Resolves an entrypoint for a dependency on `endpoint` using the canonical
 /// `manifest.resolveDepEntrypoint` precedence:
 /// 1. Consumer-side specific match (exact or prefix, excluding fallback `default`)
-/// 2. Installed dependency's `<dir>/quickpack.yaml` specific match
+/// 2. Installed dependency's effective manifest specific match
 /// 3. Consumer-side `default` fallback
 /// 4. Installed dependency's `default` fallback
 /// Returns an owned `EntrypointSpec` clone (caller must call `deinit(allocator)`), or `null` if none matched.
@@ -52,8 +125,9 @@ pub fn loadDepEntrypoint(
     dep_opt: ?*const manifest.DepSpec,
     dir: ?*const store.Dir,
     endpoint: []const u8,
+    adapter_kind: ?[]const u8,
 ) !?manifest.EntrypointSpec {
-    return loadDepEntrypointForOs(allocator, io, dep_opt, dir, endpoint, null);
+    return loadDepEntrypointForOs(allocator, io, dep_opt, dir, endpoint, null, adapter_kind);
 }
 
 /// Resolves an entrypoint for `endpoint` and expands `{ext}` in `library` for `os_name`
@@ -65,13 +139,14 @@ pub fn loadDepEntrypointForOs(
     dir: ?*const store.Dir,
     endpoint: []const u8,
     os_name: ?[]const u8,
+    adapter_kind: ?[]const u8,
 ) !?manifest.EntrypointSpec {
     if (manifest.resolveDepEntrypointWithSource(dep_opt, null, endpoint)) |resolved| {
         if (resolved.source == .consumer_specific) {
             return try resolved.spec.cloneResolved(allocator, os_name);
         }
     }
-    var pkg_m_opt = if (dir) |d_h| try loadDepManifest(allocator, io, d_h) else null;
+    var pkg_m_opt = if (dir) |d_h| try effectiveManifest(allocator, io, d_h, adapter_kind) else null;
     defer if (pkg_m_opt) |*pm| pm.deinit();
     const pkg_ptr: ?*const manifest.Manifest = if (pkg_m_opt) |*pm| pm else null;
     const resolved = manifest.resolveDepEntrypoint(dep_opt, pkg_ptr, endpoint) orelse return null;
@@ -85,24 +160,88 @@ pub fn loadDepEntrypointAt(
     dep_opt: ?*const manifest.DepSpec,
     dep_dir: []const u8,
     endpoint: []const u8,
+    adapter_kind: ?[]const u8,
 ) !?manifest.EntrypointSpec {
     var dir = try store.Dir.openPath(allocator, dep_dir);
     defer dir.close();
-    return loadDepEntrypoint(allocator, io, dep_opt, &dir, endpoint);
+    return loadDepEntrypoint(allocator, io, dep_opt, &dir, endpoint, adapter_kind);
 }
 
-/// Loads `<dir>/quickpack.yaml` falling back to `.quickpack-adapted.yaml`
-/// from an open directory handle, choosing `prefer_adapted` first when the
-/// install applied an explicit adapter overlay/recipe.
-pub fn loadInstalledManifest(a: Allocator, io: std.Io, dir: *const store.Dir, prefer_adapted: bool) !?manifest.Manifest {
-    if (prefer_adapted) {
-        if (dir.readRegular(manifest.ADAPTED_MANIFEST_FILE, 4 * 1024 * 1024)) |atxt| {
-            defer a.free(atxt);
-            return try manifest.Manifest.parseFromYaml(a, atxt);
-        } else |err| switch (err) {
-            error.NotInstalled => {},
-            else => return err,
-        }
+test "error-path: loadDepManifestAt, effectiveManifestAt, loadDepEntrypointAt" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "quickpack.yaml",
+        .data =
+        \\package:
+        \\  name: dual
+        \\  version: 0.1.0
+        \\entrypoints:
+        \\  cpu:
+        \\    library: libnative.so
+        \\    symbol: native_init
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".quickpack-adapted.yaml",
+        .data =
+        \\package:
+        \\  name: dual
+        \\  version: 0.1.0
+        \\entrypoints:
+        \\  cpu:
+        \\    library: libadapted.so
+        \\    symbol: adapted_init
+        \\
+        ,
+    });
+
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(root);
+
+    // P20: non-native adapter_kind selects `.quickpack-adapted.yaml` over `quickpack.yaml`;
+    // null / "native_quickpack" selects `quickpack.yaml`.
+    {
+        var ep_adapted = (try loadDepEntrypointAt(gpa, io, null, root, "cpu", "raw_asset")).?;
+        defer ep_adapted.deinit(gpa);
+        try std.testing.expectEqualStrings("libadapted.so", ep_adapted.library);
+        try std.testing.expectEqualStrings("adapted_init", ep_adapted.symbol.?);
+
+        var ep_native = (try loadDepEntrypointAt(gpa, io, null, root, "cpu", null)).?;
+        defer ep_native.deinit(gpa);
+        try std.testing.expectEqualStrings("libnative.so", ep_native.library);
+
+        var ep_native_kind = (try loadDepEntrypointAt(gpa, io, null, root, "cpu", "native_quickpack")).?;
+        defer ep_native_kind.deinit(gpa);
+        try std.testing.expectEqualStrings("libnative.so", ep_native_kind.library);
     }
-    return loadDepManifest(a, io, dir);
+
+    const runs_m = try qsgate.run(struct {
+        fn runManifest(a: Allocator, io_h: std.Io, path: []const u8) !void {
+            if (try loadDepManifestAt(a, io_h, path)) |m_val| {
+                var m = m_val;
+                m.deinit();
+            }
+            if (try effectiveManifestAt(a, io_h, path, "raw_asset")) |m_val| {
+                var m = m_val;
+                m.deinit();
+            }
+        }
+    }.runManifest, .{ io, root });
+    try std.testing.expect(runs_m >= 2);
+
+    const runs_ep = try qsgate.run(struct {
+        fn runEp(a: Allocator, io_h: std.Io, path: []const u8) !void {
+            if (try loadDepEntrypointAt(a, io_h, null, path, "cpu", "raw_asset")) |ep_val| {
+                var ep = ep_val;
+                ep.deinit(a);
+            }
+        }
+    }.runEp, .{ io, root });
+    try std.testing.expect(runs_ep >= 2);
 }
