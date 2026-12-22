@@ -232,7 +232,6 @@ class CiPathRouterTests(unittest.TestCase):
             "RUN_BUILDS": "true",
             "RES_ROUTE": "success",
             "RES_SEED": "success",
-            "RES_QPK": "success",
             "RES_CPU": "success",
             "RES_GPU": "success",
         }
@@ -241,7 +240,6 @@ class CiPathRouterTests(unittest.TestCase):
             "RUN_BUILDS": "false",
             "RES_ROUTE": "skipped",
             "RES_SEED": "skipped",
-            "RES_QPK": "skipped",
             "RES_CPU": "skipped",
             "RES_GPU": "skipped",
         }
@@ -251,13 +249,14 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertNotEqual(run_agg(macos_script, {**docs_mac, "RES_PLAN": "failure"}), 0)
         self.assertNotEqual(run_agg(macos_script, {**base_mac, "RUN_BUILDS": ""}), 0)
         for bad in ("failure", "cancelled", "skipped", ""):
-            self.assertNotEqual(run_agg(macos_script, {**base_mac, "RES_QPK": bad}), 0)
+            self.assertNotEqual(run_agg(macos_script, {**base_mac, "RES_CPU": bad}), 0)
         self.assertNotEqual(run_agg(macos_script, {**docs_mac, "RES_GPU": "failure"}), 0)
 
         base_lin = {
             "EVENT_NAME": "pull_request",
             "RES_PLAN": "success",
             "RUN_BUILDS": "true",
+            "RES_STATIC": "success",
             "RES_FSOPEN": "success",
             "RES_QPK": "success",
             "RES_QPK_PROJECTS": "success",
@@ -265,6 +264,7 @@ class CiPathRouterTests(unittest.TestCase):
         docs_lin = {
             **base_lin,
             "RUN_BUILDS": "false",
+            "RES_STATIC": "skipped",
             "RES_FSOPEN": "skipped",
             "RES_QPK": "skipped",
             "RES_QPK_PROJECTS": "skipped",
@@ -275,6 +275,7 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertNotEqual(run_agg(linux_script, {**docs_lin, "RES_PLAN": "cancelled"}), 0)
         self.assertNotEqual(run_agg(linux_script, {**base_lin, "RUN_BUILDS": ""}), 0)
         for bad in ("failure", "cancelled", "skipped", ""):
+            self.assertNotEqual(run_agg(linux_script, {**base_lin, "RES_STATIC": bad}), 0)
             self.assertNotEqual(run_agg(linux_script, {**base_lin, "RES_QPK": bad}), 0)
 
     def test_08_ci_yml_wires_all_skippable_jobs_and_pr_fast_gate_docs_only(self) -> None:
@@ -289,9 +290,9 @@ class CiPathRouterTests(unittest.TestCase):
         skippable = (
             "route",
             "seed-mlx-wheel",
-            "macos-qpk",
             "macos-cpu",
             "macos-gpu",
+            "static-checks-linux",
             "fsopen-core-linux",
             "quickpack-linux",
             "quickpack-projects-linux",

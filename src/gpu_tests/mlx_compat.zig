@@ -131,6 +131,26 @@ fn expectQuantRefused(err_buf: []u8, call: anytype, args: anytype) !void {
     try std.testing.expect(msg.len > 0);
 }
 
+test "gpu: negative refuses bool and bitwise_invert refuses floats, as stock's ops.cpp does" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    var err_buf: [512]u8 = undefined;
+    const flags = [_]bool{ true, false, true };
+    const b = m.mlx_array_new_data(&flags, &[_]c_int{3}, 1, .bool_);
+    defer _ = m.mlx_array_free(b);
+    const vals = [_]f32{ 1.5, -2.0, 0.0 };
+    const f = m.mlx_array_new_data(&vals, &[_]c_int{3}, 1, .float32);
+    defer _ = m.mlx_array_free(f);
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try expectQuantRefused(&err_buf, m.mlx_negative, .{ &out, b, s });
+    try expectQuantRefused(&err_buf, m.mlx_bitwise_invert, .{ &out, f, s });
+    try expectQuantRefused(&err_buf, m.mlx_bitwise_or, .{ &out, f, f, s });
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_bitwise_invert(&out, b, s));
+    try std.testing.expectEqual(m.mlx_dtype.bool_, m.mlx_array_dtype(out));
+}
+
 test "gpu: concatenate's result dtype is stock's promote_types on every pair of stored dtypes" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
