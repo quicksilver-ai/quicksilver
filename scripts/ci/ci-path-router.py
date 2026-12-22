@@ -27,12 +27,10 @@ IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp"})
 def is_candidate_doc(rel_path: str) -> bool:
     if not rel_path or rel_path.startswith("/") or ".." in rel_path.split("/"):
         return False
-    if rel_path.startswith("packages/"):
-        return False
-    if rel_path.endswith(".md"):
-        return True
+    if "/" not in rel_path:
+        return rel_path.endswith(".md")
     if rel_path.startswith("docs/"):
-        return pathlib.PurePosixPath(rel_path).suffix in IMAGE_EXTS
+        return rel_path.endswith(".md") or pathlib.PurePosixPath(rel_path).suffix in IMAGE_EXTS
     return False
 
 
@@ -47,12 +45,14 @@ def needles_for_path(rel_path: str) -> list[str]:
 
 
 def is_referenced_in_tree(repo: pathlib.Path, tree: str, needles: list[str], exclude: set[str]) -> bool:
+    # Search all tracked files EXCEPT root *.md and docs/**/*.md prose (packages/**,
+    # build.zig*, quickpack.yaml, docs/*.tsv, docs/*.json, scripts/, src/, .github/ all stay in scope).
     cmd = ["git", "-C", str(repo), "grep", "-l", "-F"]
     for n in needles:
         cmd.extend(["-e", n])
-    cmd.extend([tree, "--", "."])
+    cmd.extend([tree, "--", ".", ":(exclude,glob)*.md", ":(exclude,glob)docs/**/*.md"])
     for ex in sorted(exclude):
-        cmd.append(f":(exclude){ex}")
+        cmd.append(f":(exclude,literal){ex}")
     proc = subprocess.run(cmd, capture_output=True, check=False)
     if proc.returncode == 0:
         return True

@@ -59,7 +59,7 @@ class CiPathRouterTests(unittest.TestCase):
 
     def test_01_required_data_and_referenced_repo_files_always_run_builds(self) -> None:
         # Data files under docs/, code-referenced docs, root README.md (named in build.zig.zon),
-        # and anything under packages/ MUST run all builds.
+        # packages/**, and non-docs .md (e.g. src/**/x.md scanned by `qpk scan src/`) MUST run all builds.
         must_run = [
             "docs/" "MLX-COVERAGE.tsv",
             "docs/" "METAL-TESTS.tsv",
@@ -69,6 +69,8 @@ class CiPathRouterTests(unittest.TestCase):
             "README" ".md",
             "packages/quickdevice/" "README.md",
             "packages/quickpack/skills/quickpack/" "SKILL.md",
+            "src/notes.md",
+            "src/subdir/README.md",
             "src/ops.zig",
             "assets/logo.png",
         ]
@@ -80,21 +82,39 @@ class CiPathRouterTests(unittest.TestCase):
                 self.assertEqual(plan["outputs"], {"docs_only": "false", "run_builds": "true"})
 
     def test_02_plain_unreferenced_doc_and_docs_image_skip_builds(self) -> None:
-        plain_md = "docs/" + "unreferenced-design-note-example.md"
-        plain_img = "docs/" + "unreferenced-diagram-example.png"
-        plan = self._decide([plain_md, plain_img])
-        self.assertTrue(plan["docs_only"])
-        self.assertFalse(plan["run_builds"])
-        self.assertEqual(plan["outputs"], {"docs_only": "true", "run_builds": "false"})
+        # Use a temp repo so committed test literals cannot self-match via `git grep HEAD`.
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "repo"
+            env = _init_git_repo(repo)
+            (repo / "docs").mkdir()
+            (repo / "src").mkdir()
+            (repo / "README.md").write_text("See docs/note.md and docs/other.md\n", encoding="utf-8")
+            (repo / "docs" / "other.md").write_text("Links to docs/note.md\n", encoding="utf-8")
+            (repo / "docs" / "note.md").write_text("design note\n", encoding="utf-8")
+            (repo / "docs" / "diagram.png").write_bytes(b"\x89PNG\r\n")
+            (repo / "src" / "main.zig").write_text("pub fn main() void {}\n", encoding="utf-8")
+            _commit_all(repo, "init", env)
+
+            # Doc-to-doc links (README.md / docs/other.md) do NOT force builds; both doc & image skip.
+            plan = self._decide(["docs/note.md", "docs/diagram.png"], repo=repo)
+            self.assertTrue(plan["docs_only"])
+            self.assertFalse(plan["run_builds"])
+            self.assertEqual(plan["outputs"], {"docs_only": "true", "run_builds": "false"})
 
     def test_03_empty_diff_and_non_pr_events_always_run_builds(self) -> None:
-        plain_md = "docs/" + "unreferenced-design-note-example.md"
-        self.assertTrue(self._decide([])["run_builds"])
-        for event in ("push", "merge_group"):
-            with self.subTest(event=event):
-                plan = self._decide([plain_md], event=event)
-                self.assertFalse(plan["docs_only"])
-                self.assertTrue(plan["run_builds"])
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "repo"
+            env = _init_git_repo(repo)
+            (repo / "docs").mkdir()
+            (repo / "docs" / "note.md").write_text("v1\n", encoding="utf-8")
+            _commit_all(repo, "init", env)
+
+            self.assertTrue(self._decide([], repo=repo)["run_builds"])
+            for event in ("push", "merge_group"):
+                with self.subTest(event=event):
+                    plan = self._decide(["docs/note.md"], event=event, repo=repo)
+                    self.assertFalse(plan["docs_only"])
+                    self.assertTrue(plan["run_builds"])
 
     def test_04_root_file_basename_and_subdir_references_trigger_builds(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -321,15 +341,23 @@ class CiPathRouterTests(unittest.TestCase):
             self.assertIn("ERROR", res_grep.stderr)
 
     def test_10_case_sensitive_extensions_and_dot_slash_normalization(self) -> None:
-        # Case-sensitive extensions: uppercase .MD / .PNG are NOT treated as docs-only.
-        self.assertFalse(self._decide(["docs/" + "UNREFERENCED-UPPER.MD"])["docs_only"])
-        self.assertFalse(self._decide(["docs/" + "UNREFERENCED-UPPER.PNG"])["docs_only"])
-        # Leading `./` (including repeated `././`) normalizes identically to canonical path.
-        plain = "docs/" + "unreferenced-design-note-example.md"
-        self.assertTrue(self._decide(["./" + plain])["docs_only"])
-        self.assertTrue(self._decide(["././" + plain])["docs_only"])
-        self.assertFalse(self._decide(["./packages/quickdevice/" + "README.md"])["docs_only"])
-        self.assertFalse(self._decide(["./docs/" + "ENVIRONMENT.md"])["docs_only"])
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "repo"
+            env = _init_git_repo(repo)
+            (repo / "docs").mkdir()
+            (repo / "docs" / "note.md").write_text("v1\n", encoding="utf-8")
+            _commit_all(repo, "init", env)
+
+            # Case-sensitive extensions: uppercase .MD / .PNG are NOT treated as docs-only.
+            self.assertFalse(self._decide(["docs/UPPER.MD"], repo=repo)["docs_only"])
+            self.assertFalse(self._decide(["docs/UPPER.PNG"], repo=repo)["docs_only"])
+            # Leading `./` (including repeated `././`) normalizes identically to canonical path.
+            self.assertTrue(self._decide(["./docs/note.md"], repo=repo)["docs_only"])
+            self.assertTrue(self._decide(["././docs/note.md"], repo=repo)["docs_only"])
+            self.assertFalse(self._decide(["./packages/quickdevice/README.md"], repo=repo)["docs_only"])
+            self.assertFalse(self._decide(["./src/notes.md"], repo=repo)["docs_only"])
+            # Live repo referenced doc with `./` prefix still runs builds.
+            self.assertFalse(self._decide(["./docs/" + "ENVIRONMENT.md"])["docs_only"])
 
 
 if __name__ == "__main__":
