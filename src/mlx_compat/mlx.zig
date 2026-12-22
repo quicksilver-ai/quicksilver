@@ -3983,7 +3983,7 @@ fn getElemPso(dev: ext.Device, cache: *ext.PipelineCache, fn_name_z: [:0]const u
     const bundle: ext.KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = msl_source,
-        .math_mode = .precise,
+        .math_mode = root.metal_units.primaryMode(msl_source) orelse .precise,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }

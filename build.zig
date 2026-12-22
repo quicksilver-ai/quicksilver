@@ -1998,6 +1998,24 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const c_umbrella_h = b.addTranslateC(.{
+        .root_source_file = b.path("include/quicksilver.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const abi_facts_cabi_opts = b.addOptions();
+    abi_facts_cabi_opts.addOption(bool, "export_mlx_abi", false);
+    const abi_facts_cabi_mod = b.createModule(.{
+        .root_source_file = b.path("src/mlx_compat/c_abi.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+            .{ .name = "build_options", .module = abi_facts_cabi_opts.createModule() },
+        },
+    });
     const c_quickbatch_h = b.addTranslateC(.{
         .root_source_file = b.path("packages/quickbatch/include/quickbatch.h"),
         .target = target,
@@ -2055,6 +2073,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "c_abi", .module = abi_facts_cabi_mod },
             .{ .name = "quickbatch", .module = qb_test_pkg_mod },
             .{ .name = "quickdraft", .module = qd_test_pkg_mod },
             .{ .name = "quickengine", .module = qe_mod },
@@ -2062,6 +2081,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "c_backend_h", .module = c_backend_h.createModule() },
+            .{ .name = "c_umbrella_h", .module = c_umbrella_h.createModule() },
             .{ .name = "c_quickbatch_h", .module = c_quickbatch_h.createModule() },
             .{ .name = "c_quickdraft_h", .module = c_quickdraft_h.createModule() },
             .{ .name = "c_quickengine_h", .module = c_quickengine_h.createModule() },

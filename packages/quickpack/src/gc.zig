@@ -17,6 +17,7 @@ const Slot = struct {
     path: [:0]const u8,
     parent: ?[]const u8,
     keep: bool,
+    legacy_store_pin: bool = false,
 };
 
 const Slots = std.StringArrayHashMapUnmanaged(Slot);
@@ -89,7 +90,8 @@ fn inspect(a: Allocator, path: [:0]const u8) !Slot {
     if (try kind(a, store) != .directory) return slot;
     slot.parent = try previous(a, store);
     if (try kind(a, try child(a, store, ".qpk-lock")) != .file) return slot;
-    if (try kind(a, try child(a, path, ".pin")) != null) return slot;
+    // Any entry in `<slot>/` other than `store`, `lock`, or `digest` — including
+    // `<slot>/.pin` — keeps the slot retained.
     var dir = try fsopen.openDir(a, fsopen.CWD, path, .{ .source = .project, .max_bytes = 0 });
     defer dir.close();
     var it = try fsopen.iterate(a, dir.fd);
@@ -99,6 +101,7 @@ fn inspect(a: Allocator, path: [:0]const u8) !Slot {
         if (entry.kind != .file or (!std.mem.eql(u8, entry.name, "lock") and
             !std.mem.eql(u8, entry.name, "digest"))) return slot;
     }
+    slot.legacy_store_pin = (try kind(a, try child(a, store, ".pin"))) != null;
     slot.keep = false;
     return slot;
 }
@@ -156,6 +159,9 @@ pub fn collect(allocator: Allocator, io: std.Io, dry_run: bool) !Report {
             continue;
         }
         report.eligible += 1;
+        if (slot.legacy_store_pin) {
+            std.debug.print("qpk gc: note: ignoring legacy {s}/store/.pin; pins now live at {s}/.pin\n", .{ slot.path, slot.path });
+        }
         if (!dry_run) {
             try std.Io.Dir.cwd().deleteTree(io, slot.path);
             report.removed += 1;

@@ -593,7 +593,43 @@ fn checkPrecompiledHitOrMiss(
     return true;
 }
 
-fn resolveSourceLangVer(dev: *anyopaque, source: []const u8) Error!struct { lang_ver: u32, metal_std: metal_units.MetalStd } {
+fn compileMslResolved(
+    comptime compile_fn: anytype,
+    dev: *anyopaque,
+    source: []const u8,
+    fn_name_z: [:0]const u8,
+    resolved: ResolvedSourceLangVer,
+    math_mode: MathMode,
+    constants: []const hal.FnConstant,
+    out_max_tg: *u32,
+    out_simd_w: *u32,
+    out_written_slots: *u32,
+    out_has_written_slots: *u8,
+) ?*anyopaque {
+    const co = math_mode_mod.metalCompileOptions(math_mode, resolved.metal_std);
+    const cs_ptr: ?[*]const hal.FnConstant = if (constants.len == 0) null else constants.ptr;
+    return compile_fn(
+        dev,
+        source.ptr,
+        source.len,
+        fn_name_z.ptr,
+        resolved.lang_ver,
+        @intFromEnum(math_mode),
+        @intFromEnum(co.metal_api_math_mode),
+        @intFromEnum(co.metal_fp_functions),
+        co.macro_mask,
+        cs_ptr,
+        @intCast(constants.len),
+        out_max_tg,
+        out_simd_w,
+        out_written_slots,
+        out_has_written_slots,
+    );
+}
+
+const ResolvedSourceLangVer = struct { lang_ver: u32, metal_std: metal_units.MetalStd };
+
+fn resolveSourceLangVer(dev: *anyopaque, source: []const u8) Error!ResolvedSourceLangVer {
     if (metal_units.declaredMetalStd(source)) |ms| {
         return .{ .lang_ver = ms.langVer(), .metal_std = ms };
     }
@@ -614,20 +650,14 @@ fn compileMslWith(
 ) Error!?*anyopaque {
     registerPrecompiledLibraries();
     const resolved = try resolveSourceLangVer(dev, source);
-    const co = math_mode_mod.metalCompileOptions(math_mode, resolved.metal_std);
-    const cs_ptr: ?[*]const hal.FnConstant = if (constants.len == 0) null else constants.ptr;
-    return compile_fn(
+    return compileMslResolved(
+        compile_fn,
         dev,
-        source.ptr,
-        source.len,
-        fn_name_z.ptr,
-        resolved.lang_ver,
-        @intFromEnum(math_mode),
-        @intFromEnum(co.metal_api_math_mode),
-        @intFromEnum(co.metal_fp_functions),
-        co.macro_mask,
-        cs_ptr,
-        @intCast(constants.len),
+        source,
+        fn_name_z,
+        resolved,
+        math_mode,
+        constants,
         out_max_tg,
         out_simd_w,
         out_written_slots,
@@ -687,11 +717,14 @@ fn compileWithConstants(
     var has_written_slots: u8 = 0;
     const pso = switch (lang) {
         .msl => blk: {
-            const compiled = try compileMslWith(
+            registerPrecompiledLibraries();
+            const resolved = try resolveSourceLangVer(dev, source);
+            const compiled = compileMslResolved(
                 compileMslPooled,
                 dev,
                 source,
                 fn_name_z,
+                resolved,
                 math_mode,
                 constants,
                 &max_tg,
@@ -700,7 +733,6 @@ fn compileWithConstants(
                 &has_written_slots,
             );
             if (compiled != null and comptime precompiled_metallibs.precompile_enabled) {
-                const resolved = try resolveSourceLangVer(dev, source);
                 const hit = C.call(.qs_library_is_precompiled, .{ dev, source.ptr, source.len, resolved.lang_ver, @intFromEnum(math_mode) }) == 1;
                 _ = checkPrecompiledHitOrMiss(true, source, math_mode, hit, fn_name_z, comptime builtin.mode == .debug);
             }

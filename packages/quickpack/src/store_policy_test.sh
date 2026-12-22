@@ -726,9 +726,9 @@ backends:
       kind: raw_asset
       entrypoints:
         cpu:
-          library: libbe.$scan_suffix
+          library: libquickmetal.$scan_suffix
           symbol: ok
-          build: "cc -fPIC $scan_link be.c -o libbe.$scan_suffix"
+          build: "cc -fPIC $scan_link be.c -o libquickmetal.$scan_suffix"
 YAML
 cd "$work/scan589"
 proj_real=$(pwd -P)
@@ -739,18 +739,18 @@ proj_real=$(pwd -P)
 # in plugins/ and .quickpack/bin/, and single-package scan flags backend library.
 "$qpk" scan >log 2>&1
 grep -Fq "heuristic findings (pattern scan only; does not prove safety against obfuscated or dynamic code)" log
-cp ".quickpack/backends/libbe.$scan_suffix" ".quickpack/plugins/evil"
+cp ".quickpack/backends/libquickmetal.$scan_suffix" ".quickpack/plugins/evil"
 reject_code 2 "$qpk" scan
 grep -Fq "$proj_real/.quickpack/plugins/evil" log
 grep -Fq "unexpected-native-binary" log
-if grep -Fq "libbe.$scan_suffix" log; then
+if grep -Fq "libquickmetal.$scan_suffix" log; then
     echo "#589 T6: wired libbe should not be flagged while store verifies" >&2
     exit 1
 fi
 rm ".quickpack/plugins/evil"
 
 mkdir -p .quickpack/bin
-cp ".quickpack/backends/libbe.$scan_suffix" ".quickpack/bin/evil"
+cp ".quickpack/backends/libquickmetal.$scan_suffix" ".quickpack/bin/evil"
 reject_code 2 "$qpk" scan
 grep -Fq "$proj_real/.quickpack/bin/evil" log
 grep -Fq "unexpected-native-binary" log
@@ -764,8 +764,8 @@ grep -Fq "unexpected-native-binary" log
 printf 'tamper\n' > .quickpack/backends/be/extra.txt
 reject_code 2 "$qpk" scan
 grep -Fq "HashMismatch" log
-grep -Fq "$proj_real/.quickpack/backends/libbe.$scan_suffix" log
-grep -Fq "$proj_real/.quickpack/backends/be/libbe.$scan_suffix" log
+grep -Fq "$proj_real/.quickpack/backends/libquickmetal.$scan_suffix" log
+grep -Fq "$proj_real/.quickpack/backends/be/libquickmetal.$scan_suffix" log
 rm .quickpack/backends/be/extra.txt
 "$qpk" scan >log 2>&1
 
@@ -773,14 +773,14 @@ cp quickpack.lock saved-589.lock
 rm quickpack.lock
 reject_code 2 "$qpk" scan
 grep -Fq "no lockfile" log
-grep -Fq "$proj_real/.quickpack/backends/libbe.$scan_suffix" log
-grep -Fq "$proj_real/.quickpack/backends/be/libbe.$scan_suffix" log
+grep -Fq "$proj_real/.quickpack/backends/libquickmetal.$scan_suffix" log
+grep -Fq "$proj_real/.quickpack/backends/be/libquickmetal.$scan_suffix" log
 mv saved-589.lock quickpack.lock
 
 # Test 1 & Test 2: six spellings of .quickpack/libs/p + default target + `qpk scan .` from inside p
 # all scan p/.git/objects/payload and report real paths.
 mkdir -p .quickpack/libs/p/.git/objects
-cp ".quickpack/backends/libbe.$scan_suffix" .quickpack/libs/p/.git/objects/payload
+cp ".quickpack/backends/libquickmetal.$scan_suffix" .quickpack/libs/p/.git/objects/payload
 want_obj="$proj_real/.quickpack/libs/p/.git/objects/payload"
 for sp in ".quickpack/libs/p" "./.quickpack/libs/p" "$proj_real/.quickpack/libs/p" "$proj_real/.quickpack/libs/p/"; do
     reject_code 2 "$qpk" scan "$sp"
@@ -815,7 +815,7 @@ cp -Rp "$work/scan589-outside-store" .quickpack
 
 # Test 4: `qpk scan vendor/x/.git` scans its objects (no basename skip).
 mkdir -p vendor/x/.git/objects
-cp ".quickpack/backends/libbe.$scan_suffix" vendor/x/.git/objects/evil
+cp ".quickpack/backends/libquickmetal.$scan_suffix" vendor/x/.git/objects/evil
 reject_code 2 "$qpk" scan vendor/x/.git
 grep -Fq "$proj_real/vendor/x/.git/objects/evil" log
 grep -Fq "unexpected-native-binary" log
@@ -830,9 +830,9 @@ rm .git/hooks/pre-commit
 # Test 8: project-root scan skips root .git/objects, reads .git/hooks/*, accepts zig-out/lib/*;
 # scanning zig-out/lib alone flags its libraries.
 rm -f log
-cp ".quickpack/backends/libbe.$scan_suffix" .git/objects/packbin
+cp ".quickpack/backends/libquickmetal.$scan_suffix" .git/objects/packbin
 mkdir -p zig-out/lib
-cp ".quickpack/backends/libbe.$scan_suffix" "zig-out/lib/libproj.$scan_suffix"
+cp ".quickpack/backends/libquickmetal.$scan_suffix" "zig-out/lib/libproj.$scan_suffix"
 "$qpk" scan . >"$work/scan589-proj.log" 2>&1 || { cat "$work/scan589-proj.log" >&2; exit 1; }
 reject_code 2 "$qpk" scan zig-out/lib
 grep -Fq "$proj_real/zig-out/lib/libproj.$scan_suffix" log
@@ -848,7 +848,7 @@ rm -rf .git zig-out log
 rm -rf "$work/scan692-outside-store"
 cp -Rp .quickpack "$work/scan692-outside-store"
 printf 'OUTSIDE-MARKER\n' > "$work/scan692-outside-store/outside.txt"
-cp ".quickpack/backends/libbe.$scan_suffix" "untrusted_extra.$scan_suffix"
+cp ".quickpack/backends/libquickmetal.$scan_suffix" "untrusted_extra.$scan_suffix"
 rm -rf .quickpack
 ln -s "$work/scan692-outside-store" .quickpack
 
@@ -968,8 +968,8 @@ package:
   version: 0.1.0
   license: MIT
 YAML
-cp ".quickpack/backends/libbe.$scan_suffix" .quickpack/libs/p/.git/objects/payload
-cp ".quickpack/backends/libbe.$scan_suffix" ".quickpack/libs/p/zig-out/lib/evil.$scan_suffix"
+cp ".quickpack/backends/libquickmetal.$scan_suffix" .quickpack/libs/p/.git/objects/payload
+cp ".quickpack/backends/libquickmetal.$scan_suffix" ".quickpack/libs/p/zig-out/lib/evil.$scan_suffix"
 (
     cd .quickpack/libs/p
     reject_code 2 "$qpk" scan .
@@ -983,11 +983,11 @@ rm -rf .quickpack/libs/p/.git .quickpack/libs/p/zig-out .quickpack/libs/p/quickp
 # (k) Extra binary inside a subdir of verified flat `.quickpack/backends/` is flagged HIGH
 # while wired `libbe` stays trusted.
 mkdir -p .quickpack/backends/somedir
-cp ".quickpack/backends/libbe.$scan_suffix" ".quickpack/backends/somedir/evil.$scan_suffix"
+cp ".quickpack/backends/libquickmetal.$scan_suffix" ".quickpack/backends/somedir/evil.$scan_suffix"
 reject_code 2 "$qpk" scan
 grep -Fq "$proj_real/.quickpack/backends/somedir/evil.$scan_suffix" log
 grep -Fq "unexpected-native-binary" log
-if grep -Fq "libbe.$scan_suffix" log; then
+if grep -Fq "libquickmetal.$scan_suffix" log; then
     echo "#692(k): wired libbe should stay trusted while extra subdir binary is flagged" >&2
     exit 1
 fi
@@ -1023,9 +1023,9 @@ backends:
       kind: raw_asset
       entrypoints:
         cpu:
-          library: libbe1.$scan_suffix
+          library: libquickmetal.$scan_suffix
           symbol: ok1
-          build: "cc -fPIC $scan_link be1.c -o libbe1.$scan_suffix"
+          build: "cc -fPIC $scan_link be1.c -o libquickmetal.$scan_suffix"
   be2:
     source: path
     path: be2
@@ -1033,9 +1033,9 @@ backends:
       kind: raw_asset
       entrypoints:
         cpu:
-          library: libbe2.$scan_suffix
+          library: libquickcuda.$scan_suffix
           symbol: ok2
-          build: "cc -fPIC $scan_link be2.c -o libbe2.$scan_suffix"
+          build: "cc -fPIC $scan_link be2.c -o libquickcuda.$scan_suffix"
 YAML
 cd "$work/scan692_two"
 two_proj_real=$(pwd -P)
@@ -1044,13 +1044,13 @@ two_proj_real=$(pwd -P)
 "$qpk" install --endpoint cpu --allow-builds
 "$qpk" scan >log 2>&1
 # Tamper ONLY be2's flat copy (append a byte so native magic remains intact, SHA-256 differs).
-printf 'X' >> ".quickpack/backends/libbe2.$scan_suffix"
+printf 'X' >> ".quickpack/backends/libquickcuda.$scan_suffix"
 reject_code 2 "$qpk" scan
 grep -Fq "trusting no store binaries" log
-grep -Fq "$two_proj_real/.quickpack/backends/libbe1.$scan_suffix" log
-grep -Fq "$two_proj_real/.quickpack/backends/be1/libbe1.$scan_suffix" log
-grep -Fq "$two_proj_real/.quickpack/backends/libbe2.$scan_suffix" log
-grep -Fq "$two_proj_real/.quickpack/backends/be2/libbe2.$scan_suffix" log
+grep -Fq "$two_proj_real/.quickpack/backends/libquickmetal.$scan_suffix" log
+grep -Fq "$two_proj_real/.quickpack/backends/be1/libquickmetal.$scan_suffix" log
+grep -Fq "$two_proj_real/.quickpack/backends/libquickcuda.$scan_suffix" log
+grep -Fq "$two_proj_real/.quickpack/backends/be2/libquickcuda.$scan_suffix" log
 
 # ── #1086: single-owner locked-package store reads (Rows 1-4, Cases A-E) ────────
 # Fixture for Rows 1, 2, and 4: libs/fixture with LICENSE, data, and a cpu entrypoint.

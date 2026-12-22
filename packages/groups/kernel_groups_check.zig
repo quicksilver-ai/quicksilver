@@ -1599,11 +1599,13 @@ fn isStandaloneUnitFile(name: []const u8) bool {
 const AdmittedAssemblyChip = enum {
     gfx1151,
     gfx1201,
+    gfx942,
 };
 
 fn parseAdmittedAssemblyChip(chip: []const u8) ?AdmittedAssemblyChip {
     if (std.mem.eql(u8, chip, "gfx1151")) return .gfx1151;
     if (std.mem.eql(u8, chip, "gfx1201")) return .gfx1201;
+    if (std.mem.eql(u8, chip, "gfx942")) return .gfx942;
     return null;
 }
 
@@ -2135,13 +2137,13 @@ pub fn checkTree(
                             continue;
                         };
                         switch (asm_chip) {
-                            .gfx1151 => {
-                                // `gfx1151` assembly maps strictly to `hip` (never metal/cuda; `rdna4_hsa` rejects gfx1151).
+                            .gfx1151, .gfx942 => {
+                                // `gfx1151` and `gfx942` assembly map strictly to `hip` (never metal/cuda/rdna4_hsa).
                                 if (!row.backends.hip or row.backends.metal or row.backends.cuda or row.backends.rdna4_hsa) {
                                     logFail(
                                         q,
-                                        "[kernel-groups-check] R2 FAIL packages/groups/{s}/backends.tsv: gfx1151 assembly unit '{s}' must declare backend 'hip' only\n",
-                                        .{ ent.name, row.rel_path },
+                                        "[kernel-groups-check] R2 FAIL packages/groups/{s}/backends.tsv: {s} assembly unit '{s}' must declare backend 'hip' only\n",
+                                        .{ ent.name, asm_chip_str, row.rel_path },
                                     );
                                     recordErr(&first_err, error.InvalidAssemblyBackend);
                                     continue;
@@ -3003,6 +3005,42 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
             "kernels/gfx1201/qsa_topk.s\tcuda\tprecise\n",
         }) |bad_btsv| {
             try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/rdna_attn/backends.tsv", bad_btsv);
+            try std.testing.expectError(
+                error.InvalidAssemblyBackend,
+                runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+            );
+        }
+    }
+
+    // 8. `gfx942` (CDNA 3) `.s` assembly file must declare `hip` only; `rdna4_hsa`, `rdna4_hsa,hip`,
+    //    `metal`, and `cuda` fail closed with `InvalidAssemblyBackend`.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/rdna_sampling/quickpack.yaml",
+            \\package:
+            \\  name: quickgroup-rdna-sampling
+            \\endpoints:
+            \\  - hip
+            \\
+        );
+        try writeTmpFile(
+            a,
+            tmp.dir.handle,
+            "repo/packages/groups/rdna_sampling/backends.tsv",
+            "kernels/gfx942/cdna_noop.s\thip\tprecise\n",
+        );
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/rdna_sampling/kernels/gfx942/cdna_noop.s", "// asm\n");
+        try runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST);
+
+        for ([_][]const u8{
+            "kernels/gfx942/cdna_noop.s\trdna4_hsa\tprecise\n",
+            "kernels/gfx942/cdna_noop.s\trdna4_hsa,hip\tprecise\n",
+            "kernels/gfx942/cdna_noop.s\tmetal\tprecise\n",
+            "kernels/gfx942/cdna_noop.s\tcuda\tprecise\n",
+        }) |bad_btsv| {
+            try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/rdna_sampling/backends.tsv", bad_btsv);
             try std.testing.expectError(
                 error.InvalidAssemblyBackend,
                 runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),

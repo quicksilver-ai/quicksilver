@@ -32,7 +32,7 @@ pub const Mode = enum {
 
 pub const GateOptions = struct {
     project_name: []const u8,
-    project_version: []const u8,
+    project_version: ?[]const u8,
     project_dir: *const store.Dir,
     store_opt: ?*const store.Store,
     entries: []const manifest.LockEntry,

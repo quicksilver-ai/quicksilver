@@ -296,18 +296,41 @@ else
 fi
 reset_mock_state
 
-# C06ab: deleted `relaxed` mode fails closed unconditionally in qs-aot (D3 / #520 MM-1).
+# C06ab: deleted `relaxed` mode fails closed unconditionally in qs-aot (D3 / #520 MM-1),
+# and legacy math-flag fallbacks (`fmath_mode`, `legacy_fast_math`) refuse `.precise` and `.mlx_safe`
+# because they cannot express `-fmetal-math-fp32-functions` (D1 / #520 MM-1).
 mkdir -p "$TMP/c06ab"
 rc_rel=0
 env -u CI -u QS_REQUIRE_METAL_AOT PATH="$empty_bin:/usr/bin:/bin" \
   "$QS_AOT" "$TMP/c06ab/out" --identity-file "$TMP/c06m/id.txt" --probe-file "$TMP/c06m/pr.txt" \
   --test-unit "rel.metal:relaxed:metal3.2:$TMP/src/good.metal" \
   >"$TMP/c06ab.out" 2>"$TMP/c06ab.err" || rc_rel=$?
-if [ "$rc_rel" -ne 0 ] && [ ! -e "$TMP/c06ab/out/precompiled_metallibs.zig" ]; then
+if [ "$rc_rel" -ne 0 ] && grep -Fq "unknown mode 'relaxed'" "$TMP/c06ab.err" \
+   && [ ! -e "$TMP/c06ab/out/precompiled_metallibs.zig" ]; then
   pass "C06ab deleted relaxed mode fails closed unconditionally"
 else
   fail "C06ab deleted relaxed mode" "rc=$rc_rel err=$(cat "$TMP/c06ab.err" 2>/dev/null)"
 fi
+
+for kind in fmath_mode legacy_fast_math; do
+  sed "s/^math_flag_kind=.*/math_flag_kind=${kind}/" "$TMP/c06m/pr.txt" > "$TMP/c06ab/pr_${kind}.txt"
+  for mode in precise mlx_safe; do
+    mkdir -p "$TMP/c06ab/out_${kind}_${mode}"
+    rc_leg=0
+    env -u CI -u QS_REQUIRE_METAL_AOT PATH="$empty_bin:/usr/bin:/bin" \
+      "$QS_AOT" "$TMP/c06ab/out_${kind}_${mode}" --identity-file "$TMP/c06m/id.txt" \
+      --probe-file "$TMP/c06ab/pr_${kind}.txt" \
+      --test-unit "leg.metal:${mode}:metal3.2:$TMP/src/good.metal" \
+      >"$TMP/c06ab_${kind}_${mode}.out" 2>"$TMP/c06ab_${kind}_${mode}.err" || rc_leg=$?
+    if [ "$rc_leg" -ne 0 ] \
+       && grep -Fq "refusing mislabelled entry" "$TMP/c06ab_${kind}_${mode}.err" \
+       && [ ! -e "$TMP/c06ab/out_${kind}_${mode}/precompiled_metallibs.zig" ]; then
+      pass "C06ab legacy ${kind} refuses ${mode} without -fmetal-math-fp32-functions"
+    else
+      fail "C06ab legacy ${kind} refuses ${mode}" "rc=$rc_leg err=$(cat "$TMP/c06ab_${kind}_${mode}.err" 2>/dev/null)"
+    fi
+  done
+done
 
 echo "VL-D C / qs-aot gates: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]

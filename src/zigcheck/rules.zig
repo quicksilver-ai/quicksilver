@@ -872,7 +872,7 @@ const Walker = struct {
                                     }
                                 }
                             },
-                            .names_only_in_owners, .align_only_names, .strings_only_in_owners, .strings_match_only_in_owners, .no_binop_on_field, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result, .no_raw_mul_in_len_guard, .tests_reached, .error_path_coverage => {},
+                            else => {},
                         }
                     }
                 }
@@ -940,7 +940,7 @@ const Walker = struct {
                                         try self.emitRowHit(ri, main_tok, decoded, msg);
                                     }
                                 },
-                                .no_builtin, .no_embed_suffixes, .names_only_in_owners, .align_only_names, .no_binop_on_field, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result, .no_raw_mul_in_len_guard, .tests_reached, .error_path_coverage => {},
+                                else => {},
                             }
                         }
                     }
@@ -1026,7 +1026,7 @@ const Walker = struct {
                             try self.emitRowHitAtDecl(ri, nt.tok, cur_decl, nt.name, msg);
                         }
                     },
-                    .no_builtin, .no_embed_suffixes, .strings_only_in_owners, .strings_match_only_in_owners, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result, .no_raw_mul_in_len_guard, .tests_reached, .error_path_coverage => {},
+                    else => {},
                 }
             }
         }
@@ -4130,6 +4130,8 @@ pub fn checkBytes(
             if (owner.decl != null and sitePathMatches(rel_path, owner.path)) has_decl_owners = true;
         }
         if (!pathInScope(rel_path, row.scope)) continue;
+        // Intentionally exhaustive (no `else` branch): any new `root.Rule` variant fails to
+        // compile here until wired into a pass, while per-pass switches in `Walker` use `else => {}`.
         switch (row.rule) {
             .no_builtin, .no_embed_suffixes => has_builtin_rule = true,
             .names_only_in_owners => has_name_rule = true,

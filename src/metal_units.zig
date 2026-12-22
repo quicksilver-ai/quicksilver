@@ -250,7 +250,7 @@ pub const static_units = [_]Unit{
         .id = .kg_elem_unary_binary,
         .name = "qs_elem_unary_binary.qk.hpp",
         .source = kg_elem.UNARY_BINARY_MSL,
-        .modes = &.{.precise},
+        .modes = &.{.mlx_safe},
         .metal_std = .metal3_2,
     },
     .{
@@ -574,6 +574,19 @@ pub fn expectsPrecompiled(source: []const u8, mode: MathMode) bool {
         }
     }
     return false;
+}
+
+/// Returns the primary declared `MathMode` (`u.modes[0]`) for a cataloged unit matching `source`,
+/// or `null` for undeclared custom kernels.
+pub fn primaryMode(source: []const u8) ?MathMode {
+    for (units) |u| {
+        if (source.len == u.source.len) {
+            if (source.ptr == u.source.ptr or std.mem.eql(u8, source, u.source)) {
+                return u.modes[0];
+            }
+        }
+    }
+    return null;
 }
 
 /// Returns true iff `mode` is declared in `unit.modes` for `id`.

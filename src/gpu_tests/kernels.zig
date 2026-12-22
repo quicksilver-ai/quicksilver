@@ -1371,7 +1371,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
 
     // 1. quickgroup-elem + quickgroup-ops units (kg_ops_matmul dual-mode precise+fast) + remaining Metal 3.2 legacy units.
     const ops_checks = [_]struct { src: []const u8, fn_z: [:0]const u8, mode: qs.types.MathMode }{
-        .{ .src = kg_elem.UNARY_BINARY_MSL, .fn_z = "qs_unary_bf16", .mode = .precise },
+        .{ .src = kg_elem.UNARY_BINARY_MSL, .fn_z = "qs_unary_bf16", .mode = .mlx_safe },
         .{ .src = kg_elem.MOVEMENT_MSL, .fn_z = "qs_where_u8", .mode = .precise },
         .{ .src = kg_elem.REDUCE_TILE_MSL, .fn_z = "qs_copy_into_slice_u8", .mode = .precise },
         .{ .src = kg_elem.INDEX_SORT_QUANT_MSL, .fn_z = "qs_take_axis_u8", .mode = .precise },
@@ -2023,6 +2023,54 @@ test "gpu: #520 MM-1 T4 AOT precompiled vs runtime JIT bit-exact parity and MTLM
         _ = try cb.commitAndWait();
     }
     try std.testing.expectEqualSlices(u16, out_aot_buf.sliceAs(u16, n_elems).?, out_jit_buf.sliceAs(u16, n_elems).?);
+
+    // 1b. T4 (.precise unit whose AIR changed under `-fmetal-math-fp32-functions=precise`):
+    //     compile `kg_ops_layout` (`qs_sigmoid_f32`) as-is (AOT hit) vs trailing-newline (JIT),
+    //     run on inputs including `-14.0f` where fast vs precise `exp` differ by 5 ULPs, and
+    //     assert bit-identical f32 outputs between AOT and JIT.
+    const layout_aot_src = kg_ops.LAYOUT_MSL;
+    const layout_jit_src = try std.mem.concat(allocator, u8, &.{ layout_aot_src, "\n" });
+    defer allocator.free(layout_jit_src);
+
+    const pso_lay_aot = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, layout_aot_src, "qs_sigmoid_f32", .precise);
+    const pso_lay_jit = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_sigmoid_f32",
+        .msl_source = layout_jit_src,
+        .math_mode = .precise,
+    });
+    try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
+        ctx.dev.raw, layout_aot_src.ptr, layout_aot_src.len, m32_lv, @intFromEnum(qs.MathMode.precise),
+    }));
+    try std.testing.expectEqual(@as(c_int, 0), mc.C.call(.qs_library_is_precompiled, .{
+        ctx.dev.raw, layout_jit_src.ptr, layout_jit_src.len, ctx.dev.info.api_version, @intFromEnum(qs.MathMode.precise),
+    }));
+
+    const sig_n: u32 = 8;
+    var sig_in_b = try ctx.allocBuffer(sig_n * @sizeOf(f32));
+    defer sig_in_b.deinit();
+    var sig_aot_b = try ctx.allocBuffer(sig_n * @sizeOf(f32));
+    defer sig_aot_b.deinit();
+    var sig_jit_b = try ctx.allocBuffer(sig_n * @sizeOf(f32));
+    defer sig_jit_b.deinit();
+    const sig_inputs = [_]f32{ -14.0, -13.72, -10.5, -1.25, 0.0, 1.25, 10.5, 14.0 };
+    @memcpy(sig_in_b.sliceAs(f32, sig_n).?, &sig_inputs);
+
+    const ElemParams = extern struct { count: u32, op: u32, val_f: f32, val_u: u32 };
+    const ep: ElemParams = .{ .count = sig_n, .op = 0, .val_f = 0.0, .val_u = 0 };
+    inline for (.{ .{ pso_lay_aot, &sig_aot_b }, .{ pso_lay_jit, &sig_jit_b } }) |run| {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try enc.bindPipeline(tt, run[0]);
+        try enc.setBufferHeld(sig_in_b.raw, sig_in_b.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(run[1].raw, run[1].ownerHold().?, 0, 1);
+        try enc.setBytes(&ep, @sizeOf(ElemParams), 2);
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ sig_n, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    try std.testing.expectEqualSlices(u32, sig_aot_b.sliceAs(u32, sig_n).?, sig_jit_b.sliceAs(u32, sig_n).?);
+    try std.testing.expectEqual(@as(u32, 0x355F_362D), sig_aot_b.sliceAs(u32, sig_n).?[0]);
 
     // 2. Hardware proof of `MTLMathFloatingPointFunctionsPrecise` under `.precise` vs
     //    `MTLMathFloatingPointFunctionsFast` under `.mlx_safe` / `.fast` (design §9.5).

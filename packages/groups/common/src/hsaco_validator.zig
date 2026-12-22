@@ -31,6 +31,7 @@ pub const VgprWorkitemDims = claims.VgprWorkitemDims;
 pub const ChipSpec = claims.ChipSpec;
 pub const GFX1151_SPEC = claims.GFX1151_SPEC;
 pub const GFX1201_SPEC = claims.GFX1201_SPEC;
+pub const GFX942_SPEC = claims.GFX942_SPEC;
 pub const EFLAGS_CLAIMS = claims.EFLAGS_CLAIMS;
 pub const KD_CLAIMS = claims.KD_CLAIMS;
 pub const FREE_LEAF_CLAIMS = claims.FREE_LEAF_CLAIMS;
@@ -45,6 +46,9 @@ pub const AsmKernelContract = struct {
     lds_bytes: u32,
     kernarg_bytes: u32,
     vgpr_count: u32,
+    /// Required for chips with live `rsrc1.GRANULATED_WAVEFRONT_SGPR_COUNT` (e.g. `gfx942`);
+    /// must be `null` on GFX11/GFX12 where `rsrc1[9:6]` is reserved 0.
+    sgpr_count: ?u32 = null,
     wave_size: u32,
     fp_mode: FpModeContract,
     sgpr_inputs: SgprInputs = .{ .kernarg_ptr = true, .wg_id_x = true },
@@ -100,6 +104,7 @@ pub fn expectedMachFlagForChip(chip: []const u8) HsacoError![]const u8 {
 pub fn vgprGranuleStep(chip: []const u8, wave_size: u32) HsacoError!u32 {
     const spec = try claims.lookupChipSpec(chip);
     if (wave_size != 32 and wave_size != 64) return HsacoError.UnsupportedWaveSize;
+    if (wave_size == 32 and !spec.supports_wave32) return HsacoError.UnsupportedWaveSize;
     return if (wave_size == 32) spec.vgpr_granule_w32 else spec.vgpr_granule_w64;
 }
 
@@ -179,7 +184,7 @@ fn isValidKernelEntryName(name: []const u8) bool {
     return true;
 }
 
-pub const ASM_CONTRACTS_HEADER = "rel_path\tchip\tentry\tlds_bytes\tkernarg_bytes\tvgpr_count\twave_size\tfp_mode\tsgpr_inputs\tvgpr_inputs";
+pub const ASM_CONTRACTS_HEADER = "rel_path\tchip\tentry\tlds_bytes\tkernarg_bytes\tvgpr_count\tsgpr_count\twave_size\tfp_mode\tsgpr_inputs\tvgpr_inputs";
 
 /// Parse one non-comment data row from `asm_contracts.tsv`.
 pub fn parseAsmContractRow(trimmed_line: []const u8) HsacoError!AsmKernelContract {
@@ -190,6 +195,7 @@ pub fn parseAsmContractRow(trimmed_line: []const u8) HsacoError!AsmKernelContrac
     const lds_s = cols.next() orelse return HsacoError.MalformedContract;
     const ka_s = cols.next() orelse return HsacoError.MalformedContract;
     const vgpr_s = cols.next() orelse return HsacoError.MalformedContract;
+    const sgpr_count_s = cols.next() orelse return HsacoError.MalformedContract;
     const wave_s = cols.next() orelse return HsacoError.MalformedContract;
     const fp_s = cols.next() orelse return HsacoError.MalformedContract;
     const sgpr_s = cols.next() orelse return HsacoError.MalformedContract;
@@ -197,13 +203,23 @@ pub fn parseAsmContractRow(trimmed_line: []const u8) HsacoError!AsmKernelContrac
     if (cols.next() != null) return HsacoError.MalformedContract;
     if (rel_path.len == 0 or !isValidKernelEntryName(entry)) return HsacoError.MalformedContract;
 
-    _ = try claims.lookupChipSpec(chip);
+    const chip_spec = try claims.lookupChipSpec(chip);
     if (!isValidContractRelPathForChip(rel_path, chip)) return HsacoError.MalformedContract;
     const lds_bytes = std.fmt.parseInt(u32, lds_s, 10) catch return HsacoError.MalformedContract;
     const kernarg_bytes = std.fmt.parseInt(u32, ka_s, 10) catch return HsacoError.MalformedContract;
     const vgpr_count = std.fmt.parseInt(u32, vgpr_s, 10) catch return HsacoError.MalformedContract;
+    const sgpr_count: ?u32 = if (chip_spec.has_sgpr_granule) blk: {
+        if (std.mem.eql(u8, sgpr_count_s, "-")) return HsacoError.MalformedContract;
+        const sc = std.fmt.parseInt(u32, sgpr_count_s, 10) catch return HsacoError.MalformedContract;
+        if (sc == 0 or sc > 104) return HsacoError.MalformedContract;
+        break :blk sc;
+    } else blk: {
+        if (!std.mem.eql(u8, sgpr_count_s, "-")) return HsacoError.MalformedContract;
+        break :blk null;
+    };
     const wave_size = std.fmt.parseInt(u32, wave_s, 10) catch return HsacoError.MalformedContract;
     if (wave_size != 32 and wave_size != 64) return HsacoError.UnsupportedWaveSize;
+    if (wave_size == 32 and !chip_spec.supports_wave32) return HsacoError.UnsupportedWaveSize;
     if (vgpr_count == 0 or vgpr_count > MAX_VGPR_COUNT) return HsacoError.MalformedContract;
     const fp_mode = try parseFpModeSpec(fp_s);
     const sgpr_inputs = try SgprInputs.parse(sgpr_s);
@@ -216,6 +232,7 @@ pub fn parseAsmContractRow(trimmed_line: []const u8) HsacoError!AsmKernelContrac
         .lds_bytes = lds_bytes,
         .kernarg_bytes = kernarg_bytes,
         .vgpr_count = vgpr_count,
+        .sgpr_count = sgpr_count,
         .wave_size = wave_size,
         .fp_mode = fp_mode,
         .sgpr_inputs = sgpr_inputs,
@@ -726,16 +743,57 @@ fn validateHeaderAndSummary(
     }
     if (shoff < 64 or shentsize != 64 or shnum == 0) return HsacoError.InvalidSectionHeader;
 
-    // 2c. e_flags — all 32 bits through EFLAGS_CLAIMS + Flags[] list exact match.
+    // 2c. e_flags — all 32 bits through EFLAGS_CLAIMS + Flags[] list exact set match.
     const flags_obj = try getObj(eh.get("Flags").?);
     try expectExactKeys(flags_obj, &.{ "Value", "Flags" }, HsacoError.MalformedJson);
     const eflags_val_u64 = try getU64(flags_obj.get("Value").?);
     if (eflags_val_u64 > std.math.maxInt(u32)) return HsacoError.ChipMismatch;
     try claims.evalEflagsClaims(@intCast(eflags_val_u64), chip);
     const flag_arr = try getArr(flags_obj.get("Flags").?);
-    if (flag_arr.len != 1) return HsacoError.ChipMismatch;
-    const f0 = try readNamedVal(flag_arr[0]);
-    if (!std.mem.eql(u8, f0.name, chip.mach_name) or f0.value != chip.mach_value) return HsacoError.ChipMismatch;
+    const want_xnack_name: ?[]const u8 = switch (chip.xnack_v4) {
+        0 => null,
+        1 => "EF_AMDGPU_FEATURE_XNACK_ANY_V4",
+        2 => "EF_AMDGPU_FEATURE_XNACK_OFF_V4",
+        3 => "EF_AMDGPU_FEATURE_XNACK_ON_V4",
+    };
+    const want_sramecc_name: ?[]const u8 = switch (chip.sramecc_v4) {
+        0 => null,
+        1 => "EF_AMDGPU_FEATURE_SRAMECC_ANY_V4",
+        2 => "EF_AMDGPU_FEATURE_SRAMECC_OFF_V4",
+        3 => "EF_AMDGPU_FEATURE_SRAMECC_ON_V4",
+    };
+    const want_flag_count: usize = 1 +
+        @as(usize, @intFromBool(want_xnack_name != null)) +
+        @as(usize, @intFromBool(want_sramecc_name != null));
+    if (flag_arr.len != want_flag_count) return HsacoError.ChipMismatch;
+    var seen_mach = false;
+    var seen_xnack = false;
+    var seen_sramecc = false;
+    for (flag_arr) |item| {
+        const fl = try readNamedVal(item);
+        if (std.mem.eql(u8, fl.name, chip.mach_name) and fl.value == chip.mach_value) {
+            if (seen_mach) return HsacoError.ChipMismatch;
+            seen_mach = true;
+        } else if (want_xnack_name) |xn| {
+            if (std.mem.eql(u8, fl.name, xn) and fl.value == (@as(u64, chip.xnack_v4) << 8)) {
+                if (seen_xnack) return HsacoError.ChipMismatch;
+                seen_xnack = true;
+            } else if (want_sramecc_name) |sn| {
+                if (std.mem.eql(u8, fl.name, sn) and fl.value == (@as(u64, chip.sramecc_v4) << 10)) {
+                    if (seen_sramecc) return HsacoError.ChipMismatch;
+                    seen_sramecc = true;
+                } else return HsacoError.ChipMismatch;
+            } else return HsacoError.ChipMismatch;
+        } else if (want_sramecc_name) |sn| {
+            if (std.mem.eql(u8, fl.name, sn) and fl.value == (@as(u64, chip.sramecc_v4) << 10)) {
+                if (seen_sramecc) return HsacoError.ChipMismatch;
+                seen_sramecc = true;
+            } else return HsacoError.ChipMismatch;
+        } else return HsacoError.ChipMismatch;
+    }
+    if (!seen_mach) return HsacoError.ChipMismatch;
+    if (want_xnack_name != null and !seen_xnack) return HsacoError.ChipMismatch;
+    if (want_sramecc_name != null and !seen_sramecc) return HsacoError.ChipMismatch;
 
     return .{
         .abi_version = abi_ver,
@@ -1623,6 +1681,21 @@ fn checkMetadataMatchesKd(rec: metadata.KernelRecord, kd: DecodedKernelDescripto
     const aligned = std.mem.alignForward(u32, rec.vgpr_count, step);
     const want_gran: u32 = (aligned / step) - 1;
     if (want_gran != kd.vgpr_granule) return HsacoError.MetadataMismatch;
+    if (chip.has_sgpr_granule) {
+        if (rec.sgpr_count == 0 or rec.sgpr_count > 104) return HsacoError.MetadataMismatch;
+        const aligned_sgpr = std.mem.alignForward(u32, rec.sgpr_count, 8);
+        const want_sgpr_gran: u32 = (aligned_sgpr / 8) - 1;
+        if (want_sgpr_gran != kd.sgpr_granule) return HsacoError.MetadataMismatch;
+    }
+    if (chip.has_cdna_accum_offset) {
+        const agpr = rec.agpr_count orelse return HsacoError.MetadataMismatch;
+        if (agpr != 0) return HsacoError.MetadataMismatch;
+        const aligned_acc = std.mem.alignForward(u32, rec.vgpr_count, 4);
+        const want_acc_gran: u32 = (aligned_acc / 4) - 1;
+        if (want_acc_gran != kd.accum_offset_granule) return HsacoError.MetadataMismatch;
+    } else if (rec.agpr_count != null) {
+        return HsacoError.UnclaimedField;
+    }
     if (rec.uses_dynamic_stack) |uds| {
         if (uds != kd.uses_dynamic_stack) return HsacoError.MetadataMismatch;
     }
@@ -2060,6 +2133,23 @@ pub fn validateHsacoRoot(
     const expected_vgpr_gran: u32 = (aligned_vgprs / granule_step) - 1;
     if (expected_vgpr_gran > std.math.maxInt(u6)) return HsacoError.VgprCountMismatch;
 
+    const expected_sgpr_gran: u4 = if (chip.has_sgpr_granule) blk: {
+        const sc = contract.sgpr_count orelse return HsacoError.MalformedContract;
+        if (sc == 0 or sc > 104) return HsacoError.MalformedContract;
+        const aligned_sgprs = std.mem.alignForward(u32, sc, 8);
+        const g: u32 = (aligned_sgprs / 8) - 1;
+        break :blk @intCast(g);
+    } else blk: {
+        if (contract.sgpr_count != null) return HsacoError.MalformedContract;
+        break :blk 0;
+    };
+    const expected_acc_gran: u6 = if (chip.has_cdna_accum_offset) blk: {
+        const aligned_acc = std.mem.alignForward(u32, contract.vgpr_count, 4);
+        const g: u32 = (aligned_acc / 4) - 1;
+        if (g > std.math.maxInt(u6)) return HsacoError.KdRsrc3Mismatch;
+        break :blk @intCast(g);
+    } else 0;
+
     const primary_kd = try claims.evalKdClaims(&primary_kd_bytes, .{
         .chip = chip,
         .require_precise = require_precise,
@@ -2067,6 +2157,8 @@ pub fn validateHsacoRoot(
         .lds_bytes = contract.lds_bytes,
         .kernarg_bytes = contract.kernarg_bytes,
         .vgpr_granule = @intCast(expected_vgpr_gran),
+        .sgpr_granule = expected_sgpr_gran,
+        .accum_offset_granule = expected_acc_gran,
         .wave_size = contract.wave_size,
         .fp_mode = contract.fp_mode,
         .sgpr_inputs = contract.sgpr_inputs,

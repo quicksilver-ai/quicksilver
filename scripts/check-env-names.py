@@ -26,9 +26,10 @@ NAME_RE = re.compile(r"\b(?:QPK|QUICKSILVER|QUICKPACK|QUICKDEVICE|QS)_[A-Z0-9_]+
 # Non-runtime constants, compiler macros, installer knobs, CI harness variables,
 # and dynamic qpk child-env examples that intentionally live outside qsenv.TABLE.
 NON_TABLE_PREFIXES = (
-    # C/Python/Metal ABI & capability constants (include/quicksilver_backend.h, bindings/)
+    # C/Python/Metal ABI & capability constants (include/quicksilver_backend.h, include/quicksilver_ext.h, bindings/)
     "QS_ACCEL_",
     "QS_BACKEND_",
+    "QS_DTYPE_",
     "QS_LANG_",
     "QS_MEM_",
     "QS_OP_FLAG_",
@@ -49,6 +50,11 @@ NON_TABLE_EXACT = {
     "QS_FAST_MATH",
     "QS_FP_CONTRACT_ON",
     "QS_REQUIRE_PRECISE",
+    # QsMathMode enum constants in include/quicksilver_backend.h (exact only; never prefix QS_MATH_
+    # so mistyped env vars such as QS_MATH_ORDER still fail closed).
+    "QS_MATH_FAST",
+    "QS_MATH_PRECISE",
+    "QS_MATH_MLX_SAFE",
     # Standalone installer & release-qpk.yml packaging variables
     "QPK_ARCHIVE",
     "QPK_INSTALL_DIR",
@@ -203,6 +209,14 @@ def run_self_test(table_names: set[str]) -> int:
         got = scan_file(bad_py, "bad.py", table_names, macros)
         if not (any("QS_SELFTEST_UNDEFINED" in f for f in got) and any("'QS_SELFTEST_MAC'" in f for f in got)):
             print(f"FAIL self-test: undefined or partial macro name accepted: {got}", file=sys.stderr)
+            return 1
+
+        # Exact QsMathMode enum constants pass, while mistyped env vars like QS_MATH_ORDER fail closed.
+        bad_math = root / "bad_math.sh"
+        bad_math.write_text("#!/usr/bin/env bash\nQS_MATH_ORDER=1\n", encoding="utf-8")
+        math_findings = scan_file(bad_math, "bad_math.sh", table_names)
+        if not any("QS_MATH_ORDER" in f for f in math_findings):
+            print("FAIL self-test: mistyped QS_MATH_ORDER was not caught", file=sys.stderr)
             return 1
     return 0
 

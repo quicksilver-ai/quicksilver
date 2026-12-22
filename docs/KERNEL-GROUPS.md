@@ -206,12 +206,12 @@ A graph compiles only through an entry in a build matrix (`AotMatrixEntry` in `f
 - `PHASE1_AOT_MATRIX` drives the C++14 host headers. Its rows for CUDA, HIP and RDNA 4 all carry the `smoke` tag. No fused kernel runs on those backends.
 - `DEVICE_SMOKE_GRAPHS` drives the Metal device sources. Despite its name, the joined list holds graphs of every tag. The `fusion` list holds only `smoke` and `qwen4` entries. In each file, `validateMatrices` requires each entry to also be in that file's `PHASE1_AOT_MATRIX`, with the same backend and tag.
 
-`contract.pipelineMathMode` sets the math mode of each generated kernel:
+`math_mode.pipelineMathMode` (in `src/backend/math_mode.zig`, re-exported by `contract.zig`) sets the math mode of each generated kernel via `math_mode.groupMathMode`:
 
-- An entry tagged `qwen4` compiles in `mlx_safe` mode.
-- Other entries follow their math order. `fast_lossless` gives `fast` for now (see the Smaller gaps block under [Gaps](#gaps)). `mlx` would give `precise`, but every entry on main uses `fast_lossless`.
+- Entries tagged `qwen4` or `nax_int8` compile in `mlx_safe` mode (`MTLMathModeSafe` with FP contraction ON).
+- Entries tagged `smoke` or `nax_bf16` follow `math_mode.fromOrder(order)` (`fast_lossless` -> `fast`, `mlx` -> `precise`; every entry on main uses `fast_lossless`).
 
-The tag follows the graph's use, not the package that holds its hooks. For example, the `nax_gemm_i8_*` and `nax_w8a16_*` graphs use `nax_int8` hooks but carry the tag `qwen4`, so they compile in `mlx_safe` mode. Graphs whose ids start with `nax_int8_` carry the tag `nax_int8`.
+All 42 NAX INT8 graphs in `packages/groups/nax_int8/src/graphs.zig` (the 16 `nax_gemm_i8_*` / `nax_w8a16_*` graphs and the 26 `nax_int8_*` graphs) carry the single `nax_int8` tag, so every graph built over the `nax_int8/` headers shares one tag and compiles in `mlx_safe` mode.
 
 ## The build flow
 
@@ -421,7 +421,7 @@ Each group's `quickpack.yaml` names its test command under `scripts.test`. Count
 | Only the Qwen4 benchmark suite times fused kernels, against their Qwen4 controls. No CI job runs it, and nothing times the graphs tagged `nax_bf16` or `nax_int8`. | The paired A/B in #223 for the NAX graphs. |
 | Rule 6 refuses every graph that requests the `mlx` math order. | Unfused output types in the operation contracts, and parity evidence (#223). |
 | The rules do not check cross-thread register reads or tail safety (correct results when a shape is not a multiple of the tile). | The maintainers plan to add these rules when an analysis of compiled AIR can compute those facts, as `fusion/src/tree.zig` says (#221 "Proofs"). |
-| The `fast_lossless` to `fast` mapping is marked temporary in `contract.zig`. | The math-mode owner work in [#520](https://github.com/quicksilver-ai/quicksilver/issues/520). |
+| The default `fast_lossless` to `fast` mapping lives in `src/backend/math_mode.zig` (`fromOrder`). | Remaining order-to-mode call sites and D5 mode flips in [#520](https://github.com/quicksilver-ai/quicksilver/issues/520) (MM-2). |
 | No CI job runs `qwen4-fus-parity`, and the suite skips rows that need an MLX reference. | Add the suite to CI, and wire the MLX reference from #525 into it. |
 
 </details>

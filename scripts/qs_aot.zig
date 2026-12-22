@@ -322,6 +322,7 @@ fn parseMode(s: []const u8) !metal_units.MathMode {
     if (std.mem.eql(u8, s, "fast")) return .fast;
     if (std.mem.eql(u8, s, "precise")) return .precise;
     if (std.mem.eql(u8, s, "mlx_safe")) return .mlx_safe;
+    std.debug.print("[qs-aot] ERROR: unknown mode '{s}' (expected fast|precise|mlx_safe)\n", .{s});
     return error.InvalidMathMode;
 }
 
@@ -1688,8 +1689,21 @@ fn compileOneJob(ctx: *WorkerCtx, idx: usize) void {
             argv.append(ctx.allocator, opts.metal_math_mode_flag) catch return;
             argv.append(ctx.allocator, opts.metal_fp32_functions_flag) catch return;
         },
-        .fmath_mode => argv.append(ctx.allocator, opts.legacy_math_mode_flag) catch return,
-        .legacy_fast_math => argv.append(ctx.allocator, opts.fallback_fast_math_flag) catch return,
+        .fmath_mode, .legacy_fast_math => {
+            if (job.mode == .precise or job.mode == .mlx_safe) {
+                job.err_msg = std.fmt.allocPrint(
+                    ctx.allocator,
+                    "refusing mislabelled entry for '{s}' mode '{s}': legacy math flag kind '{s}' cannot express '{s}'",
+                    .{ job.name, job.mode.name(), @tagName(ctx.probe.math_flag_kind), opts.metal_fp32_functions_flag },
+                ) catch "oom";
+                return;
+            }
+            const legacy_flag = if (ctx.probe.math_flag_kind == .fmath_mode)
+                opts.legacy_math_mode_flag
+            else
+                opts.fallback_fast_math_flag;
+            argv.append(ctx.allocator, legacy_flag) catch return;
+        },
     }
     argv.appendSlice(ctx.allocator, opts.macros) catch return;
     argv.appendSlice(ctx.allocator, &.{ "-c", src_path, "-o", air_path }) catch return;
