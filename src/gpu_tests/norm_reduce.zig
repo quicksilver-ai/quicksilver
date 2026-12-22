@@ -28,7 +28,7 @@ test "gpu: rmsNorm (M=16, H=2048) accuracy & 0-ULP repeat determinism" {
     inline for (.{ y1, y2 }) |dst| {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor, eps);
+        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor, eps, .fast_lossless);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -61,7 +61,6 @@ test "gpu: rmsNorm (M=16, H=2048) accuracy & 0-ULP repeat determinism" {
 }
 
 test "gpu: Wave 6 vectorized rmsNorm (H=2048, M=8) & strided concat u16x4 parity + 0-ULP determinism" {
-    defer qs.types.setMathOrder(null);
     const LS = test_operands.LayoutSpec;
 
     // 1. Vectorized rmsNorm (H=2048, M=8) across MathOrder.fast_lossless & MathOrder.mlx.
@@ -107,11 +106,10 @@ test "gpu: Wave 6 vectorized rmsNorm (H=2048, M=8) & strided concat u16x4 parity
         const orders = [_]qs.types.MathOrder{ .fast_lossless, .mlx };
         const pairs = [_][2]*test_operands.Operand{ .{ y1_fast, y2_fast }, .{ y1_mlx, y2_mlx } };
         for (orders, pairs) |ord, pair| {
-            qs.types.setMathOrder(ord);
             for (pair) |dst| {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor, eps);
+                try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor, eps, ord);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -280,7 +278,7 @@ test "gpu: RMSNorm paired Zig and Metal BF16 rounding order" {
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, out_op.tensor, 16);
+        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, out_op.tensor, 16, .mlx);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -303,8 +301,6 @@ fn normReduceFastExp(x: f32) f32 {
 test "gpu: #667 ops_norm_reduce ropeDynamic fast_lossless (bf16/f32)" {
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
     defer ctx.deinit();
-    defer qs.types.setMathOrder(null);
-    qs.types.setMathOrder(.fast_lossless);
     const LS = test_operands.LayoutSpec;
 
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_4701 });
@@ -380,12 +376,12 @@ test "gpu: #667 ops_norm_reduce ropeDynamic fast_lossless (bf16/f32)" {
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_bf.tensor, off_per_b.tensor, out_dyn_bf.tensor, dims, traditional, base, scale);
-        try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, x_bf.tensor, out_static_bf.tensor, dims, traditional, base, scale, bcast_vals[0]);
-        try qs.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_bf.tensor, off_bcast.tensor, out_bcast_bf.tensor, dims, traditional, base, scale);
-        try qs.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_f32.tensor, off_per_b.tensor, out_dyn_f32.tensor, dims, traditional, base, scale);
-        try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, x_f32.tensor, out_static_f32.tensor, dims, traditional, base, scale, bcast_vals[0]);
-        try qs.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_f32.tensor, off_bcast.tensor, out_bcast_f32.tensor, dims, traditional, base, scale);
+        try qs.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_bf.tensor, off_per_b.tensor, out_dyn_bf.tensor, dims, traditional, base, scale, .fast_lossless);
+        try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, x_bf.tensor, out_static_bf.tensor, dims, traditional, base, scale, bcast_vals[0], .fast_lossless);
+        try qs.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_bf.tensor, off_bcast.tensor, out_bcast_bf.tensor, dims, traditional, base, scale, .fast_lossless);
+        try qs.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_f32.tensor, off_per_b.tensor, out_dyn_f32.tensor, dims, traditional, base, scale, .fast_lossless);
+        try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, x_f32.tensor, out_static_f32.tensor, dims, traditional, base, scale, bcast_vals[0], .fast_lossless);
+        try qs.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_f32.tensor, off_bcast.tensor, out_bcast_f32.tensor, dims, traditional, base, scale, .fast_lossless);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -460,14 +456,12 @@ test "gpu: #667 ops_norm_reduce ropeDynamic fast_lossless (bf16/f32)" {
 test "gpu: #667 ops_norm_reduce reduceAxis fast_lossless small/tree (bf16/f32/i32)" {
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
     defer ctx.deinit();
-    defer qs.types.setMathOrder(null);
     const LS = test_operands.LayoutSpec;
 
     // fast_lossless R=4 (unrolled sum/mean path at qs_ops_norm_reduce.qk.hpp:815-820),
     // R=7 (small <= 32), and R=601 (tree > 512: passes 0/1/2 + all 8 simdgroups)
     // for bf16->bf16, bf16->f32, f32->f32 (all 5 ops) and i32->i32 (sum/mean/max/min).
     {
-        qs.types.setMathOrder(.fast_lossless);
         const cfgs = [_]struct { outer: i32, R: i32, inner: i32 }{
             .{ .outer = 2, .R = 4, .inner = 3 }, // unrolled R==4 fast path
             .{ .outer = 2, .R = 7, .inner = 3 }, // small (<= 32)
@@ -551,9 +545,9 @@ test "gpu: #667 ops_norm_reduce reduceAxis fast_lossless small/tree (bf16/f32/i3
 
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf.tensor, 1, op);
-                try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf_f32.tensor, 1, op);
-                try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_f32.tensor, dst_f32.tensor, 1, op);
+                try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf.tensor, 1, op, .fast_lossless);
+                try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf_f32.tensor, 1, op, .fast_lossless);
+                try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_f32.tensor, dst_f32.tensor, 1, op, .fast_lossless);
                 enc.end();
                 _ = try cb.commitAndWait();
 
@@ -629,7 +623,7 @@ test "gpu: #667 ops_norm_reduce reduceAxis fast_lossless small/tree (bf16/f32/i3
 
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_i32.tensor, dst_i32.tensor, 1, op);
+                try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_i32.tensor, dst_i32.tensor, 1, op, .fast_lossless);
                 enc.end();
                 _ = try cb.commitAndWait();
 
@@ -663,13 +657,11 @@ test "gpu: #667 ops_norm_reduce reduceAxis fast_lossless small/tree (bf16/f32/i3
 test "gpu: #667 ops_norm_reduce softmaxAxis fast_lossless small/tree (bf16/f32)" {
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
     defer ctx.deinit();
-    defer qs.types.setMathOrder(null);
     const LS = test_operands.LayoutSpec;
 
     // fast_lossless small (R=7 <= 32) and tree (R=601 > 512, exercising r += 256u multi-pass
     // and all 8 simdgroups including slot 7) for bf16->bf16, bf16->f32, f32->f32 (all 6 kernels).
     {
-        qs.types.setMathOrder(.fast_lossless);
         const cfgs = [_]struct { outer: i32, R: i32, inner: i32 }{
             .{ .outer = 2, .R = 7, .inner = 3 },
             .{ .outer = 2, .R = 601, .inner = 3 },
@@ -731,9 +723,9 @@ test "gpu: #667 ops_norm_reduce softmaxAxis fast_lossless small/tree (bf16/f32)"
 
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            try qs.ops.softmaxAxis(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf.tensor, 1);
-            try qs.ops.softmaxAxis(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf_f32.tensor, 1);
-            try qs.ops.softmaxAxis(ctx.dev, &ctx.pipelines, &enc, src_f32.tensor, dst_f32.tensor, 1);
+            try qs.ops.softmaxAxis(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf.tensor, 1, .fast_lossless);
+            try qs.ops.softmaxAxis(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf_f32.tensor, 1, .fast_lossless);
+            try qs.ops.softmaxAxis(ctx.dev, &ctx.pipelines, &enc, src_f32.tensor, dst_f32.tensor, 1, .fast_lossless);
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -784,7 +776,6 @@ test "gpu: #667 ops_norm_reduce softmaxAxis fast_lossless small/tree (bf16/f32)"
 test "gpu: op_contract rmsNorm refuses strided views on contiguous-only routes" {
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
     defer ctx.deinit();
-    defer qs.types.setMathOrder(null);
     const LS = test_operands.LayoutSpec;
 
     // ops.rmsNorm: strided x, strided weight (stride[0]=2), and strided out must be refused
@@ -793,7 +784,6 @@ test "gpu: op_contract rmsNorm refuses strided views on contiguous-only routes" 
     const eps: f32 = 1e-5;
 
     for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |ord| {
-        qs.types.setMathOrder(ord);
         const route: qs.ops.RmsNormRoute = if (ord == .mlx) .metal_mlx else .metal_fast;
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = @as(u64, 0x5d9a_4730) ^ @as(u64, @backingInt(ord)) });
         defer case.deinit();
@@ -818,10 +808,10 @@ test "gpu: op_contract rmsNorm refuses strided views on contiguous-only routes" 
             var cb = try ctx.beginCommandBuffer(true);
             defer cb.release();
             var enc = try cb.beginCompute();
-            try std.testing.expectError(qs.Error.InvalidShape, qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_contig.tensor, out_contig.tensor, eps));
-            try std.testing.expectError(qs.Error.InvalidShape, qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig.tensor, w_strided, out_contig.tensor, eps));
-            try std.testing.expectError(qs.Error.InvalidShape, qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig.tensor, w_contig.tensor, out_strided.tensor, eps));
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig.tensor, w_contig.tensor, out_contig.tensor, eps);
+            try std.testing.expectError(qs.Error.InvalidShape, qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_contig.tensor, out_contig.tensor, eps, ord));
+            try std.testing.expectError(qs.Error.InvalidShape, qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig.tensor, w_strided, out_contig.tensor, eps, ord));
+            try std.testing.expectError(qs.Error.InvalidShape, qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig.tensor, w_contig.tensor, out_strided.tensor, eps, ord));
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig.tensor, w_contig.tensor, out_contig.tensor, eps, ord);
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -863,9 +853,9 @@ test "gpu: op_contract rmsNorm refuses strided views on contiguous-only routes" 
             var cb = try ctx.beginCommandBuffer(true);
             defer cb.release();
             var enc = try cb.beginCompute();
-            try std.testing.expectError(qs.Error.InvalidShape, qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_contig.tensor, out_contig.tensor, eps));
-            try std.testing.expectError(qs.Error.InvalidShape, qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig.tensor, w_strided, out_contig.tensor, eps));
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig.tensor, w_contig.tensor, out_contig.tensor, eps);
+            try std.testing.expectError(qs.Error.InvalidShape, qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_contig.tensor, out_contig.tensor, eps, ord));
+            try std.testing.expectError(qs.Error.InvalidShape, qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig.tensor, w_strided, out_contig.tensor, eps, ord));
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig.tensor, w_contig.tensor, out_contig.tensor, eps, ord);
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -1430,8 +1420,8 @@ test "gpu: ops.rmsNorm H>2048 vectorized loop and scalar H%8!=0 parity (#856 PD5
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, y_w.tensor, eps);
-        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, null, y_u.tensor, eps);
+        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, y_w.tensor, eps, .fast_lossless);
+        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, null, y_u.tensor, eps, .fast_lossless);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -1472,7 +1462,6 @@ test "gpu: ops.rmsNorm H>2048 vectorized loop and scalar H%8!=0 parity (#856 PD5
 test "gpu: #318 rmsNorm contract, float16, large H, empty input & weight=None" {
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
     defer ctx.deinit();
-    defer qs.types.setMathOrder(null);
     const LS = test_operands.LayoutSpec;
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
@@ -1501,11 +1490,11 @@ test "gpu: #318 rmsNorm contract, float16, large H, empty input & weight=None" {
         var enc = try cb.beginCompute();
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_2d.tensor, out.tensor, 1e-6),
+            qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_2d.tensor, out.tensor, 1e-6, .fast_lossless),
         );
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_big.tensor, out.tensor, 1e-6),
+            qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_big.tensor, out.tensor, 1e-6, .fast_lossless),
         );
         enc.end();
         _ = try cb.commitAndWait();
@@ -1534,7 +1523,6 @@ test "gpu: #318 rmsNorm contract, float16, large H, empty input & weight=None" {
     // 2. Items 4 & 5: exact FP16 MLX-order rounding boundary (`f16(w) * f16(x * inv_rms)` vs single-pass f32)
     //    on both H=70 (non-multiple-of-4 tail) and H=5120 (> 4096 looped path), weighted & weight=None.
     {
-        qs.types.setMathOrder(.mlx);
         const f16_boundary_mlx: u16 = @bitCast(@as(f16, 1.5) * @as(f16, @floatCast(@as(f32, 3.0) * @as(f32, 0.2))));
         const f16_boundary_single: u16 = @bitCast(@as(f16, @floatCast(@as(f32, 3.0) * @as(f32, 0.2) * @as(f32, 1.5))));
         try std.testing.expectEqual(@as(u16, 0x3b34), f16_boundary_mlx);
@@ -1595,8 +1583,8 @@ test "gpu: #318 rmsNorm contract, float16, large H, empty input & weight=None" {
 
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, out_w.tensor, 16.0);
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, null, out_u.tensor, 16.0);
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, out_w.tensor, 16.0, .mlx);
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, null, out_u.tensor, 16.0, .mlx);
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -1683,11 +1671,10 @@ test "gpu: #318 rmsNorm contract, float16, large H, empty input & weight=None" {
             const orders = [_]qs.types.MathOrder{ .fast_lossless, .mlx };
             const pairs = [_][2]*test_operands.Operand{ .{ y1_fast, y2_fast }, .{ y1_mlx, y2_mlx } };
             for (orders, pairs) |ord, pair| {
-                qs.types.setMathOrder(ord);
                 for (pair) |dst| {
                     var cb = try ctx.beginCommandBuffer(true);
                     var enc = try cb.beginCompute();
-                    try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor, eps);
+                    try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor, eps, ord);
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
@@ -1703,7 +1690,6 @@ test "gpu: #318 rmsNorm contract, float16, large H, empty input & weight=None" {
     // 4. Item 6: empty inputs in mlx_fast_rms_norm return empty arrays with promoted dtype,
     //    and invalid weight shapes are still refused on empty x.
     {
-        qs.types.setMathOrder(.mlx);
         var x_0_64_f16 = m.mlx_array_new();
         defer _ = m.mlx_array_free(x_0_64_f16);
         const sh_0_64 = [_]c_int{ 0, 64 };
@@ -1793,7 +1779,6 @@ test "gpu: #318 rmsNorm contract, float16, large H, empty input & weight=None" {
 
         // 5a. `qs_rms_norm_bf16` (.fast_lossless): exact finite rows + `expectAllNan` on NaN rows
         //     across both vec8 (H=16) and scalar (H=14) paths.
-        qs.types.setMathOrder(.fast_lossless);
         var bf_fast_fin_in: [32]u16 = undefined;
         var bf_fast_fin_want: [32]u16 = undefined;
         var bf_fast_nan_in: [32]u16 = undefined;
@@ -1853,10 +1838,10 @@ test "gpu: #318 rmsNorm contract, float16, large H, empty input & weight=None" {
         {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_fast_fin.tensor, null, y_bf_fast_fin.tensor, 16.0);
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_fast_nan.tensor, null, y_bf_fast_nan.tensor, 16.0);
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_odd_fin.tensor, null, y_bf_odd_fin.tensor, 16.0);
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_odd_nan.tensor, null, y_bf_odd_nan.tensor, 16.0);
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_fast_fin.tensor, null, y_bf_fast_fin.tensor, 16.0, .fast_lossless);
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_fast_nan.tensor, null, y_bf_fast_nan.tensor, 16.0, .fast_lossless);
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_odd_fin.tensor, null, y_bf_odd_fin.tensor, 16.0, .fast_lossless);
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_odd_nan.tensor, null, y_bf_odd_nan.tensor, 16.0, .fast_lossless);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1868,7 +1853,6 @@ test "gpu: #318 rmsNorm contract, float16, large H, empty input & weight=None" {
         // 5b. Stock-MLX-parity path (.mlx): exact finite rows for bf16 (vec8 & scalar)/f16/f32;
         //     exact canonical NaN for f16 (0x7E00) and f32 (0x7FC0_0000); `expectAllNan` +
         //     repeat determinism for bf16 (vec8 & scalar).
-        qs.types.setMathOrder(.mlx);
         var f16_in: [32]u16 = undefined;
         var f16_want: [32]u16 = undefined;
         var f32_in: [32]f32 = undefined;
@@ -1935,13 +1919,13 @@ test "gpu: #318 rmsNorm contract, float16, large H, empty input & weight=None" {
         {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_fin.tensor, null, y_bf_fin.tensor, 16.0);
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_nan.tensor, null, y_bf_nan1.tensor, 16.0);
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_nan.tensor, null, y_bf_nan2.tensor, 16.0);
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_mlx_odd_fin.tensor, null, y_bf_mlx_odd_fin.tensor, 16.0);
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_mlx_odd_nan.tensor, null, y_bf_mlx_odd_nan.tensor, 16.0);
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_f16.tensor, null, y_f16.tensor, 16.0);
-            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_f32.tensor, null, y_f32.tensor, 16.0);
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_fin.tensor, null, y_bf_fin.tensor, 16.0, .mlx);
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_nan.tensor, null, y_bf_nan1.tensor, 16.0, .mlx);
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_nan.tensor, null, y_bf_nan2.tensor, 16.0, .mlx);
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_mlx_odd_fin.tensor, null, y_bf_mlx_odd_fin.tensor, 16.0, .mlx);
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_mlx_odd_nan.tensor, null, y_bf_mlx_odd_nan.tensor, 16.0, .mlx);
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_f16.tensor, null, y_f16.tensor, 16.0, .mlx);
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_f32.tensor, null, y_f32.tensor, 16.0, .mlx);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1974,8 +1958,6 @@ fn mlx1209NdF32(seed: u64, i: usize) f32 {
 test "gpu: #1209 #1235 reduceAxis MathOrder.mlx (bf16 + f32, col/row/all, sum + mean) 0-ULP bit-exact vs Stock MLX 0.33.0" {
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
     defer ctx.deinit();
-    defer qs.types.setMathOrder(null);
-    qs.types.setMathOrder(.mlx);
 
     const LS = test_operands.LayoutSpec;
     const CaseSpec = struct {
@@ -2255,8 +2237,8 @@ test "gpu: #1209 #1235 reduceAxis MathOrder.mlx (bf16 + f32, col/row/all, sum + 
             .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, sp.route_f32),
         });
 
-        const sc_bf_n = try qs.ops.reduceAxisScratchElems(ctx.dev, src_bf.tensor, dst_bf_sum.tensor, sp.axis, .sum);
-        const sc_f_n = try qs.ops.reduceAxisScratchElems(ctx.dev, src_f.tensor, dst_f_sum.tensor, sp.axis, .sum);
+        const sc_bf_n = try qs.ops.reduceAxisScratchElems(ctx.dev, src_bf.tensor, dst_bf_sum.tensor, sp.axis, .sum, .mlx);
+        const sc_f_n = try qs.ops.reduceAxisScratchElems(ctx.dev, src_f.tensor, dst_f_sum.tensor, sp.axis, .sum, .mlx);
         const sc_bf = if (sc_bf_n > 0) try case.scratch("sc_bf", .bfloat16, &.{@intCast(sc_bf_n)}, .{
             .layout = LS.fromContract(qs.ops.reduce_axis_contract, .scratch, sp.route_bf16),
         }) else null;
@@ -2266,10 +2248,10 @@ test "gpu: #1209 #1235 reduceAxis MathOrder.mlx (bf16 + f32, col/row/all, sum + 
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.reduceAxisWithScratch(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf_sum.tensor, sp.axis, .sum, if (sc_bf) |s| s.tensor else null);
-        try qs.ops.reduceAxisWithScratch(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf_mean.tensor, sp.axis, .mean, if (sc_bf) |s| s.tensor else null);
-        try qs.ops.reduceAxisWithScratch(ctx.dev, &ctx.pipelines, &enc, src_f.tensor, dst_f_sum.tensor, sp.axis, .sum, if (sc_f) |s| s.tensor else null);
-        try qs.ops.reduceAxisWithScratch(ctx.dev, &ctx.pipelines, &enc, src_f.tensor, dst_f_mean.tensor, sp.axis, .mean, if (sc_f) |s| s.tensor else null);
+        try qs.ops.reduceAxisWithScratch(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf_sum.tensor, sp.axis, .sum, if (sc_bf) |s| s.tensor else null, .mlx);
+        try qs.ops.reduceAxisWithScratch(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf_mean.tensor, sp.axis, .mean, if (sc_bf) |s| s.tensor else null, .mlx);
+        try qs.ops.reduceAxisWithScratch(ctx.dev, &ctx.pipelines, &enc, src_f.tensor, dst_f_sum.tensor, sp.axis, .sum, if (sc_f) |s| s.tensor else null, .mlx);
+        try qs.ops.reduceAxisWithScratch(ctx.dev, &ctx.pipelines, &enc, src_f.tensor, dst_f_mean.tensor, sp.axis, .mean, if (sc_f) |s| s.tensor else null, .mlx);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -2306,8 +2288,8 @@ test "gpu: #1209 #1235 reduceAxis MathOrder.mlx (bf16 + f32, col/row/all, sum + 
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf_sum.tensor, 1, .sum);
-        try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_f.tensor, dst_f_mean.tensor, 1, .mean);
+        try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf_sum.tensor, 1, .sum, .mlx);
+        try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_f.tensor, dst_f_mean.tensor, 1, .mean, .mlx);
         enc.end();
         _ = try cb.commitAndWait();
 

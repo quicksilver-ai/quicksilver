@@ -2382,7 +2382,6 @@ test "nax_bf16 dispatch: C-plugin compile with unreported static TG memory fails
             .bufferAlloc = bufferAlloc,
             .bufferWrapHostNoCopy = bufferWrapHostNoCopy,
             .bufferRetain = bufferRetain,
-            .bufferPurge = null,
             .bufferRelease = bufferRelease,
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,

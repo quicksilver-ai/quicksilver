@@ -14,6 +14,7 @@ const encoder = @import("encoder.zig");
 const Error = types.Error;
 const Tensor = types.Tensor;
 const Device = device.Device;
+const MathOrder = types.MathOrder;
 const Pipeline = device.Pipeline;
 const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
@@ -75,18 +76,18 @@ comptime {
 
 const ceilDiv = types.ceilDiv;
 
-fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = SOURCE,
-        .math_mode = if (dev.isMlxMathOrder()) .precise else .fast,
+        .math_mode = if (order == .mlx) .precise else .fast,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
 
-pub fn getPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+pub fn getPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {
     if (comptime !@import("builtin").is_test) @compileError("getPsoForTest is test-only");
-    return getPso(dev, cache, fn_name_z);
+    return getPso(dev, cache, fn_name_z, order);
 }
 
 /// Matches upstream `scaled_dot_product_attention.cpp:1024,1041-1043`:
@@ -97,6 +98,50 @@ pub fn targetTgsForInfo(info: device.DeviceInfo) u32 {
         .pro, .max, .ultra => 320,
         .base => 160,
     };
+}
+
+/// Stock MLX `scaled_dot_product_attention.cpp`: Max and Ultra take the 2-pass vector kernel from
+/// 1024 keys, every SKU with GQA from 4096.
+pub fn shouldUseMlxSdpa2Pass(info: device.DeviceInfo, hq: u32, hkv: u32, sk: u32) bool {
+    const sku = info.skuTier();
+    const is_max_or_ultra = sku == .ultra or sku == .max;
+    return (is_max_or_ultra and sk >= 1024) or (hkv < hq and sk >= 4096);
+}
+
+/// Stock MLX `scaled_dot_product_attention.cpp:833-870` 2-pass block count per SKU.
+pub fn mlxSdpa2PassBlocks(info: device.DeviceInfo, gqa_factor: u32, sq: u32, sk: u32) u32 {
+    const n_simds: u32 = gqa_factor * sq;
+    switch (info.skuTier()) {
+        .ultra => {
+            var b_cnt: u32 = 128;
+            if (n_simds <= 2 and sk > 8192) {
+                b_cnt = 256;
+            } else if (n_simds >= 6) {
+                if (sk >= 16384 and sk < 65536) {
+                    b_cnt = 512;
+                } else if (sk >= 65536) {
+                    b_cnt = 1024;
+                }
+            }
+            return b_cnt;
+        },
+        .max => {
+            var b_cnt: u32 = 64;
+            if (sk > 1024 and n_simds > 4) {
+                if (sk <= 8192) {
+                    b_cnt = 128;
+                } else if (sk <= 32768) {
+                    b_cnt = 256;
+                } else if (sk <= 65536) {
+                    b_cnt = 512;
+                } else {
+                    b_cnt = 1024;
+                }
+            }
+            return b_cnt;
+        },
+        .pro, .base => return if (n_simds >= 4) 64 else 32,
+    }
 }
 
 /// Returns true for head dimensions implemented by the exact MLX NAX full/split kernels.
@@ -152,6 +197,7 @@ fn fullSdpaMlxNaxImpl(
     scale: f32,
     is_causal: bool,
     ql_off: i32,
+    order: MathOrder,
 ) Error!void {
     const bq: u32 = 64;
     const bk: u32 = 32;
@@ -199,7 +245,7 @@ fn fullSdpaMlxNaxImpl(
     const wm: u32 = 4;
     const wn: u32 = if (dims.D == 256) 2 else 1;
 
-    const pso = try getPso(dev, cache, fn_name_z);
+    const pso = try getPso(dev, cache, fn_name_z, order);
     try enc.bindPipeline(t, pso);
     try enc.setTensorReadOnly(q, 0);
     try enc.setTensorReadOnly(k, 1);
@@ -371,11 +417,12 @@ fn dispatchFullSdpaNaxMetal(
     scale: f32,
     is_causal: bool,
     val: op_contract.Validated(FullSdpaNaxRoute, FullSdpaNaxDims),
+    order: MathOrder,
 ) Error!void {
     const d = val.dims.sdpa;
     if (!supportsFullNax(d.D)) return Error.UnsupportedOperation;
     if (d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0) return;
-    return fullSdpaMlxNaxImpl(dev, cache, enc, val.ticket(), d, q, k, v, o, scale, is_causal, val.dims.ql_off);
+    return fullSdpaMlxNaxImpl(dev, cache, enc, val.ticket(), d, q, k, v, o, scale, is_causal, val.dims.ql_off, order);
 }
 
 /// Full Self-Attention NAX (`attention_nax_dsplit` for D=256; `attention_nax` for D=128, D=64)
@@ -392,6 +439,7 @@ pub fn fullSdpaMlxNaxWithOffset(
     scale: f32,
     is_causal: bool,
     causal_offset: u32,
+    order: MathOrder,
 ) Error!void {
     const r = try mlxNaxSdpaRoute(dev);
     const facts: op_contract.Facts(FullSdpaNaxArg) = .init(.{
@@ -402,7 +450,7 @@ pub fn fullSdpaMlxNaxWithOffset(
     });
     const val = try op_contract.validate(&full_sdpa_nax_contract, r, &facts, causal_offset);
     switch (val.route) {
-        .metal_nax => try dispatchFullSdpaNaxMetal(dev, cache, enc, q, k, v, o, scale, is_causal, val),
+        .metal_nax => try dispatchFullSdpaNaxMetal(dev, cache, enc, q, k, v, o, scale, is_causal, val, order),
     }
 }
 
@@ -419,6 +467,7 @@ pub fn fullSdpaMlxNax(
     o: Tensor,
     scale: f32,
     is_causal: bool,
+    order: MathOrder,
 ) Error!void {
     const r = try mlxNaxSdpaRoute(dev);
     const facts: op_contract.Facts(FullSdpaNaxArg) = .init(.{
@@ -429,7 +478,7 @@ pub fn fullSdpaMlxNax(
     });
     const val = try op_contract.validate(&full_sdpa_nax_right_aligned_contract, r, &facts, {});
     switch (val.route) {
-        .metal_nax => try dispatchFullSdpaNaxMetal(dev, cache, enc, q, k, v, o, scale, is_causal, val),
+        .metal_nax => try dispatchFullSdpaNaxMetal(dev, cache, enc, q, k, v, o, scale, is_causal, val, order),
     }
 }
 
@@ -612,6 +661,7 @@ fn dispatchSplitSdpaNaxMetal(
     scale: f32,
     is_causal: bool,
     val: op_contract.Validated(SplitSdpaNaxRoute, SplitSdpaNaxDims),
+    order: MathOrder,
 ) Error!void {
     const dims = val.dims.sdpa;
     if (!supportsFullNax(dims.D)) return Error.UnsupportedOperation;
@@ -666,7 +716,7 @@ fn dispatchSplitSdpaNaxMetal(
     const wn: u32 = if (dims.D == 256) 2 else 1;
 
     const ticket = val.ticket();
-    const pso1 = try getPso(dev, cache, split_fn_z);
+    const pso1 = try getPso(dev, cache, split_fn_z, order);
     try enc.bindPipeline(ticket, pso1);
     try enc.setTensorReadOnly(q, 0);
     try enc.setTensorReadOnly(k, 1);
@@ -686,7 +736,7 @@ fn dispatchSplitSdpaNaxMetal(
         .blocks = @intCast(val.dims.blocks),
         .out_strides = .{ o.strides[0], o.strides[1], o.strides[2] },
     };
-    const pso2 = try getPso(dev, cache, reduce_fn_z);
+    const pso2 = try getPso(dev, cache, reduce_fn_z, order);
     try enc.bindPipeline(ticket, pso2);
     try enc.setTensorReadOnly(partials, 0);
     try enc.setTensorReadOnly(sums, 1);
@@ -715,6 +765,7 @@ pub fn splitSdpaMlxNax(
     o: Tensor,
     scale: f32,
     is_causal: bool,
+    order: MathOrder,
 ) Error!void {
     const r = try splitSdpaNaxRoute(dev);
     const facts: op_contract.Facts(SplitSdpaNaxArg) = .init(.{
@@ -728,6 +779,6 @@ pub fn splitSdpaMlxNax(
     });
     const val = try op_contract.validate(&split_sdpa_nax_contract, r, &facts, dev.info);
     switch (val.route) {
-        .metal_nax => try dispatchSplitSdpaNaxMetal(dev, cache, enc, q, k, v, partials, sums, maxs, o, scale, is_causal, val),
+        .metal_nax => try dispatchSplitSdpaNaxMetal(dev, cache, enc, q, k, v, partials, sums, maxs, o, scale, is_causal, val, order),
     }
 }

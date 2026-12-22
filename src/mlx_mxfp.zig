@@ -5,8 +5,8 @@
 //! Zero dependency on MLX or vendored MLX `steel/` headers. All kernels live in
 //! `packages/groups/nax/kernels/qs_mxfp.metal` (single-owner `quickgroup-nax` unit,
 //! AOT-precompiled via `precompiled_metallibs` when Metal 4 is available, with transparent
-//! runtime compilation fallback) and compile with `.math_mode = .precise` (`MTLMathModeSafe`)
-//! when `QUICKSILVER_MATH_ORDER=mlx` or `.fast` otherwise.
+//! runtime compilation fallback) and compile with `.math_mode = .mlx_safe` when the caller's
+//! `order` is `.mlx`, or `.fast` otherwise.
 
 const std = @import("std");
 const types = @import("types.zig");
@@ -18,6 +18,7 @@ const Error = types.Error;
 const DType = types.DType;
 const Tensor = types.Tensor;
 const Device = device.Device;
+const MathOrder = types.MathOrder;
 const Pipeline = device.Pipeline;
 const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
@@ -157,11 +158,11 @@ inline fn ceilDiv(a: u32, b: u32) u32 {
     return if (a == 0) 0 else (a - 1) / b + 1;
 }
 
-fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = SOURCE,
-        .math_mode = if (dev.isMlxMathOrder()) .mlx_safe else .fast,
+        .math_mode = if (order == .mlx) .mlx_safe else .fast,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -431,6 +432,7 @@ pub fn dequant(
     out: Tensor,
     rows: u32,
     K: u32,
+    order: MathOrder,
 ) Error!void {
     if (K == 0 or (K % mode.groupSize()) != 0) return Error.InvalidShape;
     if (rows == 0) return;
@@ -448,7 +450,7 @@ pub fn dequant(
         .mxfp4 => "qs_dequant_mxfp4",
         .nvfp4 => "qs_dequant_nvfp4",
     };
-    const pso = try getPso(dev, cache, fn_name);
+    const pso = try getPso(dev, cache, fn_name, order);
     const params: QsMxfpDequantParams = .{
         .rows = rows,
         .K = K,
@@ -478,6 +480,7 @@ pub fn quant(
     scales: Tensor,
     rows: u32,
     K: u32,
+    order: MathOrder,
 ) Error!void {
     if (K == 0 or (K % mode.groupSize()) != 0) return Error.InvalidShape;
     if (rows == 0) return;
@@ -494,7 +497,7 @@ pub fn quant(
         .mxfp4 => "qs_quant_mxfp4",
         .nvfp4 => "qs_quant_nvfp4",
     };
-    const pso = try getPso(dev, cache, fn_name);
+    const pso = try getPso(dev, cache, fn_name, order);
     const params: QsMxfpQuantParams = .{
         .rows = rows,
         .K = K,
@@ -546,6 +549,7 @@ pub fn qmv(
     M: u32,
     N: u32,
     K: u32,
+    order: MathOrder,
 ) Error!void {
     if (K == 0 or (K % mode.groupSize()) != 0) return Error.InvalidShape;
     if (B == 0 or M == 0 or N == 0) return;
@@ -586,7 +590,7 @@ pub fn qmv(
         },
         .nvfp4 => "qs_nvfp4_qmv",
     };
-    const pso = try getPso(dev, cache, fn_name);
+    const pso = try getPso(dev, cache, fn_name, order);
     const xs = try resolveXStrides(x, B);
     const params: QsMxfpQmvParams = .{
         .B = B,
@@ -625,11 +629,12 @@ pub fn qmmNax(
     M: u32,
     N: u32,
     K: u32,
+    order: MathOrder,
 ) Error!void {
     if (K == 0 or (K % mode.groupSize()) != 0) return Error.InvalidShape;
     if (B == 0 or M == 0 or N == 0) return;
     if (!dev.info.supportsNax() or x.dtype != .bfloat16 or y.dtype != .bfloat16) {
-        return qmv(dev, cache, enc, mode, x, w, scales, global_scale, y, B, M, N, K);
+        return qmv(dev, cache, enc, mode, x, w, scales, global_scale, y, B, M, N, K, order);
     }
     const facts: op_contract.Facts(QMV_ARG) = .init(.{
         .x = x.facts(),
@@ -668,7 +673,7 @@ pub fn qmmNax(
         .mxfp4 => "qs_mxfp4_qmm_nax",
         .nvfp4 => "qs_nvfp4_qmm_nax",
     };
-    const pso = try getPso(dev, cache, fn_name);
+    const pso = try getPso(dev, cache, fn_name, order);
     const tiles_m = ceilDiv(M, bm);
     const tiles_n = ceilDiv(N, bn);
     const swz = resolveSwizzleLog(tiles_m, tiles_n);
@@ -715,11 +720,12 @@ pub fn qmm(
     M: u32,
     N: u32,
     K: u32,
+    order: MathOrder,
 ) Error!void {
     if (M > 10 and dev.info.supportsNax() and x.dtype == .bfloat16 and y.dtype == .bfloat16) {
-        return qmmNax(dev, cache, enc, mode, x, w, scales, global_scale, y, B, M, N, K);
+        return qmmNax(dev, cache, enc, mode, x, w, scales, global_scale, y, B, M, N, K, order);
     }
-    return qmv(dev, cache, enc, mode, x, w, scales, global_scale, y, B, M, N, K);
+    return qmv(dev, cache, enc, mode, x, w, scales, global_scale, y, B, M, N, K, order);
 }
 
 /// Deterministic indexed/batched gather quantized matmul for MXFP4 / MXFP8 / NVFP4.
@@ -736,6 +742,7 @@ pub fn gatherQmm(
     global_scale: ?Tensor,
     y: Tensor,
     params: QsMxfpGatherQmmParams,
+    order: MathOrder,
 ) Error!void {
     if (params.K == 0 or (params.K % mode.groupSize()) != 0) return Error.InvalidShape;
     if (params.E == 0 or params.lhs_batches == 0) return Error.InvalidShape;
@@ -757,7 +764,7 @@ pub fn gatherQmm(
         .mxfp8 => "qs_gather_qmm_mxfp8",
         .nvfp4 => "qs_gather_qmm_nvfp4",
     };
-    const pso = try getPso(dev, cache, fn_name);
+    const pso = try getPso(dev, cache, fn_name, order);
     const lt = lhs_idx orelse x;
     const rt = rhs_idx orelse x;
     const gs_t = global_scale orelse w;
@@ -788,6 +795,7 @@ pub fn affineQmvRowInv(
     N: u32,
     K: u32,
     group_size: u32,
+    order: MathOrder,
 ) Error!void {
     if (B == 0 or M == 0 or N == 0 or K == 0) return;
     if (group_size < 8 or (group_size % 8) != 0 or (K % group_size) != 0) return Error.InvalidShape;
@@ -800,7 +808,7 @@ pub fn affineQmvRowInv(
     });
     const v = try op_contract.validate(&affine_qmv_contract, .metal, &facts, .{ .B = B, .M = M, .N = N, .K = K, .group_size = group_size });
     const ticket = v.ticket();
-    const pso = try getPso(dev, cache, "qs_affine_qmv_row_inv");
+    const pso = try getPso(dev, cache, "qs_affine_qmv_row_inv", order);
     const params: QsMxfpQmvParams = .{
         .B = B,
         .M = M,
@@ -833,6 +841,7 @@ pub fn gemmNtWiden(
     N: u32,
     K: u32,
     kblk: u32,
+    order: MathOrder,
 ) Error!void {
     if (M == 0 or N == 0) return;
     if (y.dtype != .float32) return Error.InvalidDType;
@@ -855,7 +864,7 @@ pub fn gemmNtWiden(
                 .float32 => "qs_gemm_nt_widen_f32",
                 else => return Error.InvalidDType,
             } else "qs_gemm_nt_widen_mixed";
-            const pso = try getPso(dev, cache, fn_name);
+            const pso = try getPso(dev, cache, fn_name, order);
             const tiles_m = ceilDiv(M, 64);
             const tiles_n = ceilDiv(N, 64);
             const swz = resolveSwizzleLog(tiles_m, tiles_n);
@@ -879,7 +888,7 @@ pub fn gemmNtWiden(
             try enc.launchThreadgroups(ticket, .{ gx, gy, 1 }, .{ 128, 1, 1 });
         },
         .fallback => {
-            const pso = try getPso(dev, cache, "qs_gemm_nt_widen_fallback");
+            const pso = try getPso(dev, cache, "qs_gemm_nt_widen_fallback", order);
             const params: QsGemmNtWidenParams = .{
                 .M = M,
                 .N = N,
