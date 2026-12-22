@@ -10,6 +10,8 @@ using namespace metal;
 typedef bfloat bfloat16_t;
 typedef half float16_t;
 
+#include "qs_rope_math.h"
+
 // ---------------------------------------------------------------------------
 // 2. Deterministic RMSNorm (`qs_rms_norm_bf16`, `qs_rms_norm_f32`)
 //    1 threadgroup (256 threads = 8 simdgroups) per row m.
@@ -392,190 +394,104 @@ kernel void qs_rms_norm_mlx_f32(
 // 10. Standalone RoPE (`qs_rope_bf16`, `qs_rope_f32`, `qs_rope_dynamic_*`)
 //     Supports [B, H, S, D] (strided input with stride_d == 1, contiguous output),
 //     traditional (interleaved 2i, 2i+1) & NeoX (split halves i, i + dims/2),
-//     arbitrary even dims <= D with vectorized pass-through for d >= dims,
-//     pos = float(offset + seq_idx) * scale, deterministic f32 trig.
-//     Grid: (ceil(D / 4), S, B * H) — 2 pairs (4 elems) per thread, coalesced!
+//     arbitrary even dims <= D with pass-through for d >= dims,
+//     chip-independent IEEE-754 double-float trig/exp2 (zero hardware exp2/sin/cos)
+//     and single-rounded BF16 conversion.
+//     Grid: (dims/2 + ceil((D-dims)/2), S, B * ceil(H/h_tile)) — 1 pair/thread;
+//     h_tile = 1 on decode (S <= 4), min(H, 8) on prefill (amortizes exp2/sincos across heads).
 // ---------------------------------------------------------------------------
 struct QsRopeParams {
     uint B;
     uint H;
     uint S;
     uint D;
-    uint dims;            // rotated dims (even, <= D)
-    uint traditional;     // 0 = NeoX (i, i+half), 1 = interleaved (2i, 2i+1)
-    int static_offset;    // used by static qs_rope_*
-    uint offset_stride_b; // 0 = scalar offsets[0], 1 = per-batch offsets[b]
-    float scale;          // pos = float(off + s) * scale
-    float inv_freq_scale; // -2.0 * log2(base) / float(dims)
-    float log2_base;      // f32 log2(base) for exact MLX rope order
-    uint _pad1;
+    uint dims;              // rotated dims (even, <= D)
+    uint traditional;       // 0 = NeoX (i, i+half), 1 = interleaved (2i, 2i+1)
+    int static_offset;      // used by static qs_rope_*
+    uint offset_stride_b;   // 0 = scalar offsets[0], 1 = per-batch offsets[b]
+    float scale;            // pos = (off + s) * scale
+    float inv_freq_scale;   // hi part of -2.0 * log2(base) / dims
+    float log2_base;        // f32 log2(base) for exact MLX rope order
+    float inv_freq_scale_lo;// lo part of -2.0 * log2(base) / dims
     ulong x_sb;
     ulong x_sh;
     ulong x_ss;
 };
 
 inline void qs_rope_exec_bf16(
-    const device bfloat16_t* src,
-    device bfloat16_t* dst,
+    const device bfloat16_t* x,
+    device bfloat16_t* out,
     constant QsRopeParams& p,
-    float pos,
-    uint q) {
-    const uint d0 = q * 4u;
-    if (d0 >= p.D) return;
-
-    // Fast 64-bit coalesced pass-through when all 4 elements are >= dims.
-    if (d0 >= p.dims) {
-        if (d0 + 4u <= p.D &&
-            ((reinterpret_cast<ulong>(src + d0) & 7ul) == 0ul) &&
-            ((reinterpret_cast<ulong>(dst + d0) & 7ul) == 0ul)) {
-            *(device uint2*)(dst + d0) = *(const device uint2*)(src + d0);
-        } else {
-            for (uint k = 0; k < 4u && d0 + k < p.D; ++k) {
-                dst[d0 + k] = src[d0 + k];
-            }
-        }
-        return;
-    }
-
+    uint b,
+    uint h0,
+    uint h1,
+    uint s,
+    int pos_i,
+    uint d_idx) {
     const uint half_d = p.dims >> 1;
-    const uint i0 = q * 2u;
-    const uint i1 = i0 + 1u;
+    const size_t x_bs = size_t(b) * size_t(p.x_sb) + size_t(s) * size_t(p.x_ss);
+    const size_t o_b = size_t(b) * size_t(p.H);
 
-    if (p.traditional != 0u) {
-        if (i1 < half_d) {
-            const float th0 = pos * metal::exp2(float(i0) * p.inv_freq_scale);
-            const float th1 = pos * metal::exp2(float(i1) * p.inv_freq_scale);
-            const float c0 = metal::cos(th0), s0 = metal::sin(th0);
-            const float c1 = metal::cos(th1), s1 = metal::sin(th1);
-            float4 v;
-            const bool al8 = ((reinterpret_cast<ulong>(src + d0) & 7ul) == 0ul);
-            if (al8) {
-                v = float4(*(const device bfloat4*)(src + d0));
-            } else {
-                v = float4(float(src[d0 + 0u]), float(src[d0 + 1u]), float(src[d0 + 2u]), float(src[d0 + 3u]));
-            }
-            const float4 out_v = float4(
-                v.x * c0 - v.y * s0,
-                v.x * s0 + v.y * c0,
-                v.z * c1 - v.w * s1,
-                v.z * s1 + v.w * c1);
-            if ((reinterpret_cast<ulong>(dst + d0) & 7ul) == 0ul) {
-                *(device bfloat4*)(dst + d0) = bfloat4(out_v);
-            } else {
-                dst[d0 + 0u] = bfloat16_t(out_v.x);
-                dst[d0 + 1u] = bfloat16_t(out_v.y);
-                dst[d0 + 2u] = bfloat16_t(out_v.z);
-                dst[d0 + 3u] = bfloat16_t(out_v.w);
-            }
-        } else {
-            // Pair i0 is rotated (2*i0, 2*i0+1); pair i1 is pass-through (d0+2, d0+3).
-            const float th0 = pos * metal::exp2(float(i0) * p.inv_freq_scale);
-            const float c0 = metal::cos(th0), s0 = metal::sin(th0);
-            const float x0 = float(src[d0 + 0u]);
-            const float x1 = float(src[d0 + 1u]);
-            dst[d0 + 0u] = bfloat16_t(x0 * c0 - x1 * s0);
-            dst[d0 + 1u] = bfloat16_t(x0 * s0 + x1 * c0);
-            if (d0 + 2u < p.D) dst[d0 + 2u] = src[d0 + 2u];
-            if (d0 + 3u < p.D) dst[d0 + 3u] = src[d0 + 3u];
+    if (d_idx < half_d) {
+        const QsRopeDfPair cs = qs_rope_df_angle_cs(
+            pos_i, p.scale, p.inv_freq_scale, p.inv_freq_scale_lo, d_idx);
+        const uint d0 = (p.traditional != 0u) ? (2u * d_idx) : d_idx;
+        const uint d1 = (p.traditional != 0u) ? (2u * d_idx + 1u) : (d_idx + half_d);
+        for (uint h = h0; h < h1; ++h) {
+            const device bfloat16_t* src = x + (x_bs + size_t(h) * size_t(p.x_sh));
+            device bfloat16_t* dst = out + (((o_b + size_t(h)) * size_t(p.S) + size_t(s)) * size_t(p.D));
+            const QsRopeDfPair r = qs_rope_df_apply_cs(cs, float(src[d0]), float(src[d1]));
+            dst[d0] = qs_rope_df_to_bf16(r.a);
+            dst[d1] = qs_rope_df_to_bf16(r.b);
         }
     } else {
-        // NeoX split halves: (i, i + half_d)
-        if (i1 < half_d) {
-            const float th0 = pos * metal::exp2(float(i0) * p.inv_freq_scale);
-            const float th1 = pos * metal::exp2(float(i1) * p.inv_freq_scale);
-            const float c0 = metal::cos(th0), s0 = metal::sin(th0);
-            const float c1 = metal::cos(th1), s1 = metal::sin(th1);
-            const float x0a = float(src[i0]);
-            const float x0b = float(src[i0 + half_d]);
-            const float x1a = float(src[i1]);
-            const float x1b = float(src[i1 + half_d]);
-            dst[i0]          = bfloat16_t(x0a * c0 - x0b * s0);
-            dst[i0 + half_d] = bfloat16_t(x0a * s0 + x0b * c0);
-            dst[i1]          = bfloat16_t(x1a * c1 - x1b * s1);
-            dst[i1 + half_d] = bfloat16_t(x1a * s1 + x1b * c1);
-        } else {
-            // Odd half_d: i0 is last rotated pair (i0, i0 + half_d); i1 covers pass-through (dims, dims + 1).
-            const float th0 = pos * metal::exp2(float(i0) * p.inv_freq_scale);
-            const float c0 = metal::cos(th0), s0 = metal::sin(th0);
-            const float x0a = float(src[i0]);
-            const float x0b = float(src[i0 + half_d]);
-            dst[i0]          = bfloat16_t(x0a * c0 - x0b * s0);
-            dst[i0 + half_d] = bfloat16_t(x0a * s0 + x0b * c0);
-            const uint pt = p.dims;
-            if (pt < p.D) dst[pt] = src[pt];
-            if (pt + 1u < p.D) dst[pt + 1u] = src[pt + 1u];
+        const uint pt0 = p.dims + 2u * (d_idx - half_d);
+        if (pt0 >= p.D) return;
+        const bool has_pt1 = (pt0 + 1u < p.D);
+        for (uint h = h0; h < h1; ++h) {
+            const device bfloat16_t* src = x + (x_bs + size_t(h) * size_t(p.x_sh));
+            device bfloat16_t* dst = out + (((o_b + size_t(h)) * size_t(p.S) + size_t(s)) * size_t(p.D));
+            dst[pt0] = src[pt0];
+            if (has_pt1) dst[pt0 + 1u] = src[pt0 + 1u];
         }
     }
 }
 
 inline void qs_rope_exec_f32(
-    const device float* src,
-    device float* dst,
+    const device float* x,
+    device float* out,
     constant QsRopeParams& p,
-    float pos,
-    uint q) {
-    const uint d0 = q * 4u;
-    if (d0 >= p.D) return;
-
-    if (d0 >= p.dims) {
-        if (d0 + 4u <= p.D &&
-            ((reinterpret_cast<ulong>(src + d0) & 15ul) == 0ul) &&
-            ((reinterpret_cast<ulong>(dst + d0) & 15ul) == 0ul)) {
-            *(device float4*)(dst + d0) = *(const device float4*)(src + d0);
-        } else {
-            for (uint k = 0; k < 4u && d0 + k < p.D; ++k) {
-                dst[d0 + k] = src[d0 + k];
-            }
-        }
-        return;
-    }
-
+    uint b,
+    uint h0,
+    uint h1,
+    uint s,
+    int pos_i,
+    uint d_idx) {
     const uint half_d = p.dims >> 1;
-    const uint i0 = q * 2u;
-    const uint i1 = i0 + 1u;
+    const size_t x_bs = size_t(b) * size_t(p.x_sb) + size_t(s) * size_t(p.x_ss);
+    const size_t o_b = size_t(b) * size_t(p.H);
 
-    if (p.traditional != 0u) {
-        if (i1 < half_d) {
-            const float th0 = pos * metal::exp2(float(i0) * p.inv_freq_scale);
-            const float th1 = pos * metal::exp2(float(i1) * p.inv_freq_scale);
-            const float c0 = metal::cos(th0), s0 = metal::sin(th0);
-            const float c1 = metal::cos(th1), s1 = metal::sin(th1);
-            const float x0 = src[d0 + 0u], y0 = src[d0 + 1u];
-            const float x1 = src[d0 + 2u], y1 = src[d0 + 3u];
-            dst[d0 + 0u] = x0 * c0 - y0 * s0;
-            dst[d0 + 1u] = x0 * s0 + y0 * c0;
-            dst[d0 + 2u] = x1 * c1 - y1 * s1;
-            dst[d0 + 3u] = x1 * s1 + y1 * c1;
-        } else {
-            const float th0 = pos * metal::exp2(float(i0) * p.inv_freq_scale);
-            const float c0 = metal::cos(th0), s0 = metal::sin(th0);
-            const float x0 = src[d0 + 0u], y0 = src[d0 + 1u];
-            dst[d0 + 0u] = x0 * c0 - y0 * s0;
-            dst[d0 + 1u] = x0 * s0 + y0 * c0;
-            if (d0 + 2u < p.D) dst[d0 + 2u] = src[d0 + 2u];
-            if (d0 + 3u < p.D) dst[d0 + 3u] = src[d0 + 3u];
+    if (d_idx < half_d) {
+        const QsRopeDfPair cs = qs_rope_df_angle_cs(
+            pos_i, p.scale, p.inv_freq_scale, p.inv_freq_scale_lo, d_idx);
+        const uint d0 = (p.traditional != 0u) ? (2u * d_idx) : d_idx;
+        const uint d1 = (p.traditional != 0u) ? (2u * d_idx + 1u) : (d_idx + half_d);
+        for (uint h = h0; h < h1; ++h) {
+            const device float* src = x + (x_bs + size_t(h) * size_t(p.x_sh));
+            device float* dst = out + (((o_b + size_t(h)) * size_t(p.S) + size_t(s)) * size_t(p.D));
+            const QsRopeDfPair r = qs_rope_df_apply_cs(cs, src[d0], src[d1]);
+            dst[d0] = qs_rope_df_to_f32(r.a);
+            dst[d1] = qs_rope_df_to_f32(r.b);
         }
     } else {
-        if (i1 < half_d) {
-            const float th0 = pos * metal::exp2(float(i0) * p.inv_freq_scale);
-            const float th1 = pos * metal::exp2(float(i1) * p.inv_freq_scale);
-            const float c0 = metal::cos(th0), s0 = metal::sin(th0);
-            const float c1 = metal::cos(th1), s1 = metal::sin(th1);
-            const float x0a = src[i0], x0b = src[i0 + half_d];
-            const float x1a = src[i1], x1b = src[i1 + half_d];
-            dst[i0]          = x0a * c0 - x0b * s0;
-            dst[i0 + half_d] = x0a * s0 + x0b * c0;
-            dst[i1]          = x1a * c1 - x1b * s1;
-            dst[i1 + half_d] = x1a * s1 + x1b * c1;
-        } else {
-            const float th0 = pos * metal::exp2(float(i0) * p.inv_freq_scale);
-            const float c0 = metal::cos(th0), s0 = metal::sin(th0);
-            const float x0a = src[i0], x0b = src[i0 + half_d];
-            dst[i0]          = x0a * c0 - x0b * s0;
-            dst[i0 + half_d] = x0a * s0 + x0b * c0;
-            const uint pt = p.dims;
-            if (pt < p.D) dst[pt] = src[pt];
-            if (pt + 1u < p.D) dst[pt + 1u] = src[pt + 1u];
+        const uint pt0 = p.dims + 2u * (d_idx - half_d);
+        if (pt0 >= p.D) return;
+        const bool has_pt1 = (pt0 + 1u < p.D);
+        for (uint h = h0; h < h1; ++h) {
+            const device float* src = x + (x_bs + size_t(h) * size_t(p.x_sh));
+            device float* dst = out + (((o_b + size_t(h)) * size_t(p.S) + size_t(s)) * size_t(p.D));
+            dst[pt0] = src[pt0];
+            if (has_pt1) dst[pt0 + 1u] = src[pt0 + 1u];
         }
     }
 }
@@ -585,17 +501,20 @@ kernel void qs_rope_bf16(
     device bfloat16_t* out     [[buffer(1)]],
     constant QsRopeParams& p   [[buffer(2)]],
     uint3 gid                  [[thread_position_in_grid]]) {
-    const uint q = gid.x;
+    const uint d_idx = gid.x;
     const uint s = gid.y;
-    const uint bh = gid.z;
-    const uint total_bh = p.B * p.H;
-    if (s >= p.S || bh >= total_bh || q * 4u >= p.D) return;
-    const uint b = bh / p.H;
-    const uint h = bh - b * p.H;
-    const device bfloat16_t* src = x + (size_t(b) * size_t(p.x_sb) + size_t(h) * size_t(p.x_sh) + size_t(s) * size_t(p.x_ss));
-    device bfloat16_t* dst = out + ((size_t(bh) * size_t(p.S) + size_t(s)) * size_t(p.D));
-    const float pos = float(p.static_offset + int(s)) * p.scale;
-    qs_rope_exec_bf16(src, dst, p, pos, q);
+    const uint bt = gid.z;
+    const uint half_d = p.dims >> 1;
+    const uint total_x = half_d + ((p.D - p.dims + 1u) >> 1);
+    if (s >= p.S || d_idx >= total_x) return;
+    const uint h_tile = (p.S <= 4u) ? 1u : min(p.H, 8u);
+    const uint h_chunks = (p.H + h_tile - 1u) / h_tile;
+    const uint b = bt / h_chunks;
+    if (b >= p.B) return;
+    const uint h0 = (bt - b * h_chunks) * h_tile;
+    const uint h1 = min(h0 + h_tile, p.H);
+    const int pos_i = p.static_offset + int(s);
+    qs_rope_exec_bf16(x, out, p, b, h0, h1, s, pos_i, d_idx);
 }
 
 kernel void qs_rope_f32(
@@ -603,17 +522,20 @@ kernel void qs_rope_f32(
     device float* out        [[buffer(1)]],
     constant QsRopeParams& p [[buffer(2)]],
     uint3 gid                [[thread_position_in_grid]]) {
-    const uint q = gid.x;
+    const uint d_idx = gid.x;
     const uint s = gid.y;
-    const uint bh = gid.z;
-    const uint total_bh = p.B * p.H;
-    if (s >= p.S || bh >= total_bh || q * 4u >= p.D) return;
-    const uint b = bh / p.H;
-    const uint h = bh - b * p.H;
-    const device float* src = x + (size_t(b) * size_t(p.x_sb) + size_t(h) * size_t(p.x_sh) + size_t(s) * size_t(p.x_ss));
-    device float* dst = out + ((size_t(bh) * size_t(p.S) + size_t(s)) * size_t(p.D));
-    const float pos = float(p.static_offset + int(s)) * p.scale;
-    qs_rope_exec_f32(src, dst, p, pos, q);
+    const uint bt = gid.z;
+    const uint half_d = p.dims >> 1;
+    const uint total_x = half_d + ((p.D - p.dims + 1u) >> 1);
+    if (s >= p.S || d_idx >= total_x) return;
+    const uint h_tile = (p.S <= 4u) ? 1u : min(p.H, 8u);
+    const uint h_chunks = (p.H + h_tile - 1u) / h_tile;
+    const uint b = bt / h_chunks;
+    if (b >= p.B) return;
+    const uint h0 = (bt - b * h_chunks) * h_tile;
+    const uint h1 = min(h0 + h_tile, p.H);
+    const int pos_i = p.static_offset + int(s);
+    qs_rope_exec_f32(x, out, p, b, h0, h1, s, pos_i, d_idx);
 }
 
 kernel void qs_rope_dynamic_bf16(
@@ -622,18 +544,21 @@ kernel void qs_rope_dynamic_bf16(
     device bfloat16_t* out     [[buffer(2)]],
     constant QsRopeParams& p   [[buffer(3)]],
     uint3 gid                  [[thread_position_in_grid]]) {
-    const uint q = gid.x;
+    const uint d_idx = gid.x;
     const uint s = gid.y;
-    const uint bh = gid.z;
-    const uint total_bh = p.B * p.H;
-    if (s >= p.S || bh >= total_bh || q * 4u >= p.D) return;
-    const uint b = bh / p.H;
-    const uint h = bh - b * p.H;
-    const device bfloat16_t* src = x + (size_t(b) * size_t(p.x_sb) + size_t(h) * size_t(p.x_sh) + size_t(s) * size_t(p.x_ss));
-    device bfloat16_t* dst = out + ((size_t(bh) * size_t(p.S) + size_t(s)) * size_t(p.D));
+    const uint bt = gid.z;
+    const uint half_d = p.dims >> 1;
+    const uint total_x = half_d + ((p.D - p.dims + 1u) >> 1);
+    if (s >= p.S || d_idx >= total_x) return;
+    const uint h_tile = (p.S <= 4u) ? 1u : min(p.H, 8u);
+    const uint h_chunks = (p.H + h_tile - 1u) / h_tile;
+    const uint b = bt / h_chunks;
+    if (b >= p.B) return;
+    const uint h0 = (bt - b * h_chunks) * h_tile;
+    const uint h1 = min(h0 + h_tile, p.H);
     const int off = offsets[b * p.offset_stride_b];
-    const float pos = float(off + int(s)) * p.scale;
-    qs_rope_exec_bf16(src, dst, p, pos, q);
+    const int pos_i = off + int(s);
+    qs_rope_exec_bf16(x, out, p, b, h0, h1, s, pos_i, d_idx);
 }
 
 kernel void qs_rope_dynamic_f32(
@@ -642,18 +567,21 @@ kernel void qs_rope_dynamic_f32(
     device float* out         [[buffer(2)]],
     constant QsRopeParams& p  [[buffer(3)]],
     uint3 gid                 [[thread_position_in_grid]]) {
-    const uint q = gid.x;
+    const uint d_idx = gid.x;
     const uint s = gid.y;
-    const uint bh = gid.z;
-    const uint total_bh = p.B * p.H;
-    if (s >= p.S || bh >= total_bh || q * 4u >= p.D) return;
-    const uint b = bh / p.H;
-    const uint h = bh - b * p.H;
-    const device float* src = x + (size_t(b) * size_t(p.x_sb) + size_t(h) * size_t(p.x_sh) + size_t(s) * size_t(p.x_ss));
-    device float* dst = out + ((size_t(bh) * size_t(p.S) + size_t(s)) * size_t(p.D));
+    const uint bt = gid.z;
+    const uint half_d = p.dims >> 1;
+    const uint total_x = half_d + ((p.D - p.dims + 1u) >> 1);
+    if (s >= p.S || d_idx >= total_x) return;
+    const uint h_tile = (p.S <= 4u) ? 1u : min(p.H, 8u);
+    const uint h_chunks = (p.H + h_tile - 1u) / h_tile;
+    const uint b = bt / h_chunks;
+    if (b >= p.B) return;
+    const uint h0 = (bt - b * h_chunks) * h_tile;
+    const uint h1 = min(h0 + h_tile, p.H);
     const int off = offsets[b * p.offset_stride_b];
-    const float pos = float(off + int(s)) * p.scale;
-    qs_rope_exec_f32(src, dst, p, pos, q);
+    const int pos_i = off + int(s);
+    qs_rope_exec_f32(x, out, p, b, h0, h1, s, pos_i, d_idx);
 }
 
 // Exact MathOrder.mlx RoPE (`qs_rope_mlx_bf16`, `qs_rope_dynamic_mlx_bf16`):
@@ -778,6 +706,127 @@ kernel void qs_rope_dynamic_mlx_bf16(
     const int off = offsets[b * p.offset_stride_b];
     const float pos = p.scale * float(int(s) + off);
     qs_rope_exec_mlx_bf16(src, dst, p, pos, q);
+}
+
+inline void qs_rope_exec_mlx_f32(
+    const device float* src,
+    device float* dst,
+    constant QsRopeParams& p,
+    float pos,
+    uint q) {
+    const uint d0 = q * 4u;
+    if (d0 >= p.D) return;
+
+    if (d0 >= p.dims) {
+        if (d0 + 4u <= p.D &&
+            ((reinterpret_cast<ulong>(src + d0) & 15ul) == 0ul) &&
+            ((reinterpret_cast<ulong>(dst + d0) & 15ul) == 0ul)) {
+            *(device float4*)(dst + d0) = *(const device float4*)(src + d0);
+        } else {
+            for (uint k = 0; k < 4u && d0 + k < p.D; ++k) {
+                dst[d0 + k] = src[d0 + k];
+            }
+        }
+        return;
+    }
+
+    const uint half_d = p.dims >> 1;
+    const float inv_half_denom = float(half_d);
+    const uint i0 = q * 2u;
+    const uint i1 = i0 + 1u;
+
+    const float d_f0 = float(i0) / inv_half_denom;
+    const float inv_freq0 = metal::exp2(-d_f0 * p.log2_base);
+    const float th0 = pos * inv_freq0;
+    const float c0 = metal::fast::cos(th0);
+    const float s0 = metal::fast::sin(th0);
+
+    if (p.traditional != 0u) {
+        if (i1 < half_d) {
+            const float d_f1 = float(i1) / inv_half_denom;
+            const float inv_freq1 = metal::exp2(-d_f1 * p.log2_base);
+            const float th1 = pos * inv_freq1;
+            const float c1 = metal::fast::cos(th1);
+            const float s1 = metal::fast::sin(th1);
+            const float x0a = src[d0 + 0u];
+            const float x0b = src[d0 + 1u];
+            const float x1a = src[d0 + 2u];
+            const float x1b = src[d0 + 3u];
+            dst[d0 + 0u] = x0a * c0 - x0b * s0;
+            dst[d0 + 1u] = x0a * s0 + x0b * c0;
+            dst[d0 + 2u] = x1a * c1 - x1b * s1;
+            dst[d0 + 3u] = x1a * s1 + x1b * c1;
+        } else {
+            const float x0a = src[d0 + 0u];
+            const float x0b = src[d0 + 1u];
+            dst[d0 + 0u] = x0a * c0 - x0b * s0;
+            dst[d0 + 1u] = x0a * s0 + x0b * c0;
+            if (d0 + 2u < p.D) dst[d0 + 2u] = src[d0 + 2u];
+            if (d0 + 3u < p.D) dst[d0 + 3u] = src[d0 + 3u];
+        }
+    } else {
+        if (i1 < half_d) {
+            const float d_f1 = float(i1) / inv_half_denom;
+            const float inv_freq1 = metal::exp2(-d_f1 * p.log2_base);
+            const float th1 = pos * inv_freq1;
+            const float c1 = metal::fast::cos(th1);
+            const float s1 = metal::fast::sin(th1);
+            const float x0a = src[i0];
+            const float x0b = src[i0 + half_d];
+            const float x1a = src[i1];
+            const float x1b = src[i1 + half_d];
+            dst[i0]          = x0a * c0 - x0b * s0;
+            dst[i0 + half_d] = x0a * s0 + x0b * c0;
+            dst[i1]          = x1a * c1 - x1b * s1;
+            dst[i1 + half_d] = x1a * s1 + x1b * c1;
+        } else {
+            const float x0a = src[i0];
+            const float x0b = src[i0 + half_d];
+            dst[i0]          = x0a * c0 - x0b * s0;
+            dst[i0 + half_d] = x0a * s0 + x0b * c0;
+            const uint pt = p.dims;
+            if (pt < p.D) dst[pt] = src[pt];
+            if (pt + 1u < p.D) dst[pt + 1u] = src[pt + 1u];
+        }
+    }
+}
+
+kernel void qs_rope_mlx_f32(
+    const device float* x    [[buffer(0)]],
+    device float* out        [[buffer(1)]],
+    constant QsRopeParams& p [[buffer(2)]],
+    uint3 gid                [[thread_position_in_grid]]) {
+    const uint q = gid.x;
+    const uint s = gid.y;
+    const uint bh = gid.z;
+    const uint total_bh = p.B * p.H;
+    if (s >= p.S || bh >= total_bh || q * 4u >= p.D) return;
+    const uint b = bh / p.H;
+    const uint h = bh - b * p.H;
+    const device float* src = x + (size_t(b) * size_t(p.x_sb) + size_t(h) * size_t(p.x_sh) + size_t(s) * size_t(p.x_ss));
+    device float* dst = out + ((size_t(bh) * size_t(p.S) + size_t(s)) * size_t(p.D));
+    const float pos = p.scale * float(int(s) + p.static_offset);
+    qs_rope_exec_mlx_f32(src, dst, p, pos, q);
+}
+
+kernel void qs_rope_dynamic_mlx_f32(
+    const device float* x     [[buffer(0)]],
+    const device int* offsets [[buffer(1)]],
+    device float* out         [[buffer(2)]],
+    constant QsRopeParams& p  [[buffer(3)]],
+    uint3 gid                 [[thread_position_in_grid]]) {
+    const uint q = gid.x;
+    const uint s = gid.y;
+    const uint bh = gid.z;
+    const uint total_bh = p.B * p.H;
+    if (s >= p.S || bh >= total_bh || q * 4u >= p.D) return;
+    const uint b = bh / p.H;
+    const uint h = bh - b * p.H;
+    const device float* src = x + (size_t(b) * size_t(p.x_sb) + size_t(h) * size_t(p.x_sh) + size_t(s) * size_t(p.x_ss));
+    device float* dst = out + ((size_t(bh) * size_t(p.S) + size_t(s)) * size_t(p.D));
+    const int off = offsets[b * p.offset_stride_b];
+    const float pos = p.scale * float(int(s) + off);
+    qs_rope_exec_mlx_f32(src, dst, p, pos, q);
 }
 
 // ---------------------------------------------------------------------------

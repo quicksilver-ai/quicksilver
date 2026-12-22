@@ -2173,10 +2173,12 @@ fn dispatchRopePositionsMetal(
     v: op_contract.Validated(RopePositionsRoute, RopePositionsDims),
 ) Error!void {
     if (v.dims.B == 0 or v.dims.H == 0 or v.dims.S == 0 or v.dims.D == 0 or v.dims.total_work == 0) return;
-    const inv_freq_scale: f32 = if (cfg.dims > 0)
-        @floatCast(-2.0 * std.math.log2(@as(f64, cfg.base)) / @as(f64, @floatFromInt(cfg.dims)))
+    const inv_freq_scale_f64: f64 = if (cfg.dims > 0)
+        -2.0 * std.math.log2(@as(f64, cfg.base)) / @as(f64, @floatFromInt(cfg.dims))
     else
         0.0;
+    const inv_freq_scale: f32 = @floatCast(inv_freq_scale_f64);
+    const inv_freq_scale_lo: f32 = @floatCast(inv_freq_scale_f64 - @as(f64, inv_freq_scale));
     const params: kg_llm.RopePositionsParams = .{
         .B = v.dims.B,
         .H = v.dims.H,
@@ -2193,6 +2195,8 @@ fn dispatchRopePositionsMetal(
         .o_sh = v.dims.o_sh,
         .o_ss = v.dims.o_ss,
         .pos_sb = v.dims.pos_sb,
+        .inv_freq_scale_lo = inv_freq_scale_lo,
+        ._pad = 0,
     };
     const pso = try getGroupLlmTranscendentalPso(dev, cache, rope_positions_contract.kernels.get(v.route)[0]);
     const ticket = v.ticket();
