@@ -148,12 +148,13 @@ test "types: Arena.init and allocBytes refuse align-up overflow without panickin
     const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot(), .facts = facts };
 
     const max = std.math.maxInt(usize);
-    try std.testing.expectError(qs.Error.InvalidShape, qs.Arena.init(dev, max));
-    try std.testing.expectError(qs.Error.InvalidShape, qs.Arena.init(dev, max - 16382));
+    const fb_hc = qs.lifecycle.hold.fallbackContext();
+    try std.testing.expectError(qs.Error.InvalidShape, qs.Arena.initWithHoldContext(dev, max, fb_hc));
+    try std.testing.expectError(qs.Error.InvalidShape, qs.Arena.initWithHoldContext(dev, max - 16382, fb_hc));
     try std.testing.expectEqual(@as(usize, 0), Mock.alloc_calls);
 
     // Largest capacity that does not overflow is aligned and passed through.
-    var ok = try qs.Arena.init(dev, max - 16383);
+    var ok = try qs.Arena.initWithHoldContext(dev, max - 16383, fb_hc);
     defer ok.deinit();
     try std.testing.expectEqual(max - 16383, Mock.last_len);
 
@@ -1960,7 +1961,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
 
     const backing = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(qs.types.APPLE_PAGE_SIZE), qs.types.APPLE_PAGE_SIZE);
     defer std.testing.allocator.free(backing);
-    const wrapped = try ctx.wraps.wrapExternalResident(dev, backing.ptr, backing.len, false);
+    const wrapped = try ctx.wraps.wrapAndWire(dev, backing.ptr, backing.len, null);
     try std.testing.expect(wrapped.wired);
     ctx.invalidateExternalRange(backing.ptr, backing.len);
     try std.testing.expectEqual(wrapped.view.mtl_buf, Rec.last_res_rem_buf.?);
@@ -2326,13 +2327,17 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .info = .{ .backend = .cuda, .has_unified_memory = true },
             .env = try qs.config.snapshot(),
         };
+        var led_nores = qs.MemoryLedger.init(128 * 1024 * 1024);
+        defer led_nores.deinit();
         const queue: qs.Stream = .{ .vt = &Rec.cuda_res_vt, .raw = STREAM_RAW };
+        const hc_nores = try qs.HoldContext.createForQueue(STREAM_RAW, null, null, null, &led_nores);
         var ctx: qs.Context = .{
             .allocator = std.testing.allocator,
             .dev = dev,
             .queue = queue,
             .pipelines = qs.PipelineCache.init(std.testing.allocator),
-            .wraps = qs.WrapCache.initWithVTable(std.testing.allocator, &Rec.cuda_res_vt),
+            .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Rec.cuda_res_vt, hc_nores),
+            .hold_ctx = hc_nores,
         };
         defer ctx.deinit();
         try std.testing.expect(qs.mlx.slice_a_test.exerciseConstRingForTest(&ctx));
@@ -3220,7 +3225,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
     {
         var rec: Recorder = .{ .alloc = alloc };
         defer rec.buf.deinit(alloc);
-        var sched = try qs.ext.DoubleBufferedScheduler.init(dev, 16384);
+        var sched = try qs.ext.DoubleBufferedScheduler.initWithHoldContext(dev, 16384, qs.lifecycle.hold.fallbackContext());
         defer sched.deinit();
         const sink: qs.ext.DoubleBufferedScheduler.TraceSink = .{ .ctx = @ptrCast(&rec), .recordFn = Recorder.record };
         sched.trace_sink = &sink;
@@ -3317,7 +3322,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
     {
         var rec: Recorder = .{ .alloc = alloc };
         defer rec.buf.deinit(alloc);
-        var sched = try qs.ext.DoubleBufferedScheduler.init(dev, 16384);
+        var sched = try qs.ext.DoubleBufferedScheduler.initWithHoldContext(dev, 16384, qs.lifecycle.hold.fallbackContext());
         defer sched.deinit();
         const sink: qs.ext.DoubleBufferedScheduler.TraceSink = .{ .ctx = @ptrCast(&rec), .recordFn = Recorder.record };
         sched.trace_sink = &sink;
@@ -3361,7 +3366,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
 
     // 3. u64 timeline overflow MUST reject acquisition without wrapping.
     {
-        var sched = try qs.ext.DoubleBufferedScheduler.init(dev, 16384);
+        var sched = try qs.ext.DoubleBufferedScheduler.initWithHoldContext(dev, 16384, qs.lifecycle.hold.fallbackContext());
         defer sched.deinit();
         sched.committed_timeline = std.math.maxInt(u64);
         try std.testing.expectError(qs.Error.UnsupportedOperation, sched.beginRound());
@@ -3370,7 +3375,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
     // 4. K20 (#409): submitAsync MUST refuse a command buffer holding the other slot's scratch arena
     //    or a forged ticket.arena pointer without mutating scheduler state; the ticket's own arena succeeds.
     {
-        var sched = try qs.ext.DoubleBufferedScheduler.init(dev, 16384);
+        var sched = try qs.ext.DoubleBufferedScheduler.initWithHoldContext(dev, 16384, qs.lifecycle.hold.fallbackContext());
         defer sched.deinit();
         const mock_stream: qs.Stream = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000) };
 
@@ -8558,13 +8563,16 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     try std.testing.expectEqual(@as(u32, 0), opt_rel.macro_mask);
     try std.testing.expectEqual(@as(usize, 0), opt_rel.macros.len);
 
-    // Runtime kernel-group bundle bytes match the table byte-for-byte (G01, G02, argmax_partials).
+    // Runtime kernel-group bundle bytes match the table byte-for-byte (G01, G02, argmax_partials, fusion standalone).
     const llm_core_b = qs.ext.llm.groupLlmCoreBundle(.metal, "qs_llm_greedy_argmax_bf16");
     try std.testing.expectEqualStrings(mu.get(.kg_llm_core).source, llm_core_b.msl_source.?);
     const llm_ap_b = qs.ext.llm.groupLlmArgmaxPartialsBundle(.metal, "qs_llm_argmax_partials_f32");
     try std.testing.expectEqualStrings(mu.get(.kg_llm_argmax_partials).source, llm_ap_b.msl_source.?);
     const llm_tr_b = qs.ext.llm.groupLlmTranscendentalBundle(.metal, "qs_llm_fused_gate_up_bf16");
     try std.testing.expectEqualStrings(mu.get(.kg_llm_transcendental).source, llm_tr_b.msl_source.?);
+    const kg_fusion_standalone = @import("quickgroup_fusion_standalone_msl");
+    try std.testing.expectEqualStrings(mu.get(.kg_fusion_moe_group_dedup).source, kg_fusion_standalone.MOE_GROUP_DEDUP_MSL);
+    try std.testing.expectEqualStrings(mu.get(.kg_fusion_head_pick).source, kg_fusion_standalone.HEAD_PICK_MSL);
 
     // MathMode integer encoding must match qs.types.MathMode exactly (no silent drift).
     comptime {
@@ -8772,10 +8780,11 @@ test "flush_policy: defaults, validate boundaries, withDecodeOverride, limitFor,
 
 test "mlx_compat: qs_mlx_set_stream_cb_dispatches pre-init returns default 48 without persisting" {
     // Headless unit test binary has not initialized `g_rt`.
-    const prev1 = qs.mlx.qs_mlx_set_stream_cb_dispatches(128);
-    const prev2 = qs.mlx.qs_mlx_set_stream_cb_dispatches(256);
+    const prev1 = qs.mlx.setStreamCbDispatches(128);
+    const prev2 = qs.mlx.setStreamCbDispatches(256);
     try std.testing.expectEqual(@as(u32, 48), prev1);
     try std.testing.expectEqual(@as(u32, 48), prev2);
+    try std.testing.expectError(qs.Error.BackendUnavailable, qs.mlx.qs_mlx_set_stream_cb_dispatches(128));
 }
 
 test "WaveEngine: independent ops overlap with zero barriers; RAW/WAR/WAW emit barriers" {
@@ -11023,7 +11032,7 @@ test "buffer: #1022 WrapCache enclosing-span reuse and reverse-order convergence
     };
 
     FakeWrap.reset();
-    var wraps = qs.WrapCache.initWithVTable(std.testing.allocator, &FakeWrap.vt);
+    var wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeWrap.vt, qs.lifecycle.hold.fallbackContext());
     defer wraps.deinit();
     var prof_1022: qs.quickdevice.DeviceProfile = .{};
     defer prof_1022.deinit(std.testing.allocator);

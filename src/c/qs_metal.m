@@ -1,7 +1,8 @@
 // Quicksilver Objective-C ARC implementation over public Apple <Metal/Metal.h>.
 // - Hidden symbol visibility (safe inside plugin dylibs).
 // - Zig-to-C entry points are pool-owned by `objc_pool.Caller` (`packages/quickdevice/src/objc_pool.zig`),
-//   except the 6 named HOT per-dispatch functions proven zero-autorelease by the GPU runtime test.
+//   except the named HOT per-dispatch functions listed in `hot_names` (`packages/quickdevice/src/objc_pool.zig`),
+//   checked zero-autorelease by the GPU runtime test.
 // - Blocks run on Metal or GCD threads and wrap their own body in @autoreleasepool.
 // - Strictly lazy MTLCreateSystemDefaultDevice() (never runs at load / headless CI).
 #import <Foundation/Foundation.h>

@@ -3,13 +3,90 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
+import re
 import subprocess
 import sys
+import tempfile
 import textwrap
 import unittest
+from pathlib import Path
 
 import quicksilver as qs
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_INCLUDE_DIR = _REPO_ROOT / "include"
+
+
+def _probe_c_header_facts() -> dict[str, object]:
+    """Compile a tiny C program against `include/quicksilver.h` so Python ABI assertions
+    verify directly against the single C header owner (no hand-copied literals)."""
+    probe_c = textwrap.dedent(
+        """
+        #include <stddef.h>
+        #include <stdio.h>
+        #include "quicksilver.h"
+
+        int main(void) {
+            printf("{\\n");
+            printf("  \\"QUICKSILVER_VERSION_MAJOR\\": %d,\\n", QUICKSILVER_VERSION_MAJOR);
+            printf("  \\"QUICKSILVER_VERSION_MINOR\\": %d,\\n", QUICKSILVER_VERSION_MINOR);
+            printf("  \\"QUICKSILVER_VERSION_PATCH\\": %d,\\n", QUICKSILVER_VERSION_PATCH);
+            printf("  \\"QUICKSILVER_ABI_VERSION\\": %u,\\n", (unsigned)QUICKSILVER_ABI_VERSION);
+            printf("  \\"QUICKSILVER_VERSION_STRING\\": \\"%s\\",\\n", QUICKSILVER_VERSION_STRING);
+            printf("  \\"QS_PLUGIN_ABI_VERSION\\": %u,\\n", (unsigned)QS_PLUGIN_ABI_VERSION);
+            printf("  \\"QS_BACKEND_MASK_METAL\\": %u,\\n", (unsigned)QS_BACKEND_MASK_METAL);
+            printf("  \\"QS_BACKEND_MASK_CUDA\\": %u,\\n", (unsigned)QS_BACKEND_MASK_CUDA);
+            printf("  \\"QS_BACKEND_MASK_HIP\\": %u,\\n", (unsigned)QS_BACKEND_MASK_HIP);
+            printf("  \\"QS_BACKEND_MASK_RDNA4\\": %u,\\n", (unsigned)QS_BACKEND_MASK_RDNA4);
+            printf("  \\"QS_BACKEND_MASK_ALL\\": %u,\\n", (unsigned)QS_BACKEND_MASK_ALL);
+            printf("  \\"QS_OP_FLAG_DETERMINISTIC\\": %u,\\n", (unsigned)QS_OP_FLAG_DETERMINISTIC);
+            printf("  \\"QS_OP_FLAG_INPLACE\\": %u,\\n", (unsigned)QS_OP_FLAG_INPLACE);
+            printf("  \\"QS_OP_FLAG_REPLAYABLE\\": %u,\\n", (unsigned)QS_OP_FLAG_REPLAYABLE);
+            printf("  \\"sizeof_QsTensorView\\": %zu,\\n", sizeof(QsTensorView));
+            printf("  \\"sizeof_QsOpContext\\": %zu,\\n", sizeof(QsOpContext));
+            printf("  \\"sizeof_QsOpDesc\\": %zu,\\n", sizeof(QsOpDesc));
+            printf("  \\"BackendKind\\": {\\"METAL\\": %d, \\"CUDA\\": %d, \\"HIP\\": %d, \\"RDNA4_HSA\\": %d},\\n",
+                (int)QS_BACKEND_METAL, (int)QS_BACKEND_CUDA, (int)QS_BACKEND_HIP, (int)QS_BACKEND_RDNA4_HSA);
+            printf("  \\"DType\\": {\\"BOOL\\": %d, \\"UINT8\\": %d, \\"UINT16\\": %d, \\"UINT32\\": %d, \\"UINT64\\": %d, "
+                   "\\"INT8\\": %d, \\"INT16\\": %d, \\"INT32\\": %d, \\"INT64\\": %d, "
+                   "\\"FLOAT16\\": %d, \\"FLOAT32\\": %d, \\"BFLOAT16\\": %d}\\n",
+                (int)QS_DTYPE_BOOL, (int)QS_DTYPE_UINT8, (int)QS_DTYPE_UINT16, (int)QS_DTYPE_UINT32, (int)QS_DTYPE_UINT64,
+                (int)QS_DTYPE_INT8, (int)QS_DTYPE_INT16, (int)QS_DTYPE_INT32, (int)QS_DTYPE_INT64,
+                (int)QS_DTYPE_FLOAT16, (int)QS_DTYPE_FLOAT32, (int)QS_DTYPE_BFLOAT16);
+            printf("}\\n");
+            return 0;
+        }
+        """
+    )
+    with tempfile.TemporaryDirectory(prefix="qs-py-abi-probe-") as td:
+        src = Path(td) / "probe.c"
+        exe = Path(td) / "probe"
+        src.write_text(probe_c, encoding="utf-8")
+        cc = os.environ.get("CC", "cc")
+        comp = subprocess.run(
+            [cc, "-std=c11", f"-I{_INCLUDE_DIR}", str(src), "-o", str(exe)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if comp.returncode != 0:
+            raise RuntimeError(f"failed to compile header probe: {comp.stderr}")
+        run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+        if run.returncode != 0:
+            raise RuntimeError(f"header probe exited {run.returncode}: {run.stderr}")
+        return json.loads(run.stdout)
+
+
+_HEADER_FACTS: dict[str, object] | None = None
+
+
+def _get_header_facts() -> dict[str, object]:
+    global _HEADER_FACTS
+    if _HEADER_FACTS is None:
+        _HEADER_FACTS = _probe_c_header_facts()
+    return _HEADER_FACTS
 
 
 def _run_isolated(case: unittest.TestCase, body: str) -> None:
@@ -37,26 +114,47 @@ def _run_isolated(case: unittest.TestCase, body: str) -> None:
 
 
 class TestAbiLayouts(unittest.TestCase):
-    """Verify ctypes struct sizes and enum ordinals match include/quicksilver_ext.h."""
+    """Verify ctypes struct sizes, constants, and enum ordinals match include/quicksilver*.h."""
 
-    def test_struct_sizes_64bit(self) -> None:
-        if ctypes.sizeof(ctypes.c_void_p) != 8:
-            self.skipTest("64-bit ABI layout assertions require 64-bit pointers")
-        self.assertEqual(ctypes.sizeof(qs.TensorView), 136)
-        self.assertEqual(ctypes.sizeof(qs.OpContext), 96)
-        self.assertEqual(ctypes.sizeof(qs.OpDesc), 56)
+    def test_struct_sizes_match_c_header(self) -> None:
+        facts = _get_header_facts()
+        self.assertEqual(ctypes.sizeof(qs.TensorView), facts["sizeof_QsTensorView"])
+        self.assertEqual(ctypes.sizeof(qs.OpContext), facts["sizeof_QsOpContext"])
+        self.assertEqual(ctypes.sizeof(qs.OpDesc), facts["sizeof_QsOpDesc"])
 
-    def test_enum_values(self) -> None:
-        self.assertEqual(int(qs.BackendKind.METAL), 0)
-        self.assertEqual(int(qs.BackendKind.CUDA), 1)
-        self.assertEqual(int(qs.BackendKind.HIP), 2)
-        self.assertEqual(int(qs.BackendKind.RDNA4_HSA), 3)
-        self.assertEqual(qs.QS_BACKEND_MASK_RDNA4, 1 << 3)
+    def test_constants_and_enums_match_c_header(self) -> None:
+        facts = _get_header_facts()
+        self.assertEqual(qs.QUICKSILVER_VERSION_MAJOR, facts["QUICKSILVER_VERSION_MAJOR"])
+        self.assertEqual(qs.QUICKSILVER_VERSION_MINOR, facts["QUICKSILVER_VERSION_MINOR"])
+        self.assertEqual(qs.QUICKSILVER_VERSION_PATCH, facts["QUICKSILVER_VERSION_PATCH"])
+        self.assertEqual(qs.__version__, facts["QUICKSILVER_VERSION_STRING"])
+        self.assertEqual(qs.QUICKSILVER_ABI_VERSION, facts["QUICKSILVER_ABI_VERSION"])
+        self.assertEqual(qs.QS_PLUGIN_ABI_VERSION, facts["QS_PLUGIN_ABI_VERSION"])
 
-        self.assertEqual(int(qs.DType.BOOL), 0)
-        self.assertEqual(int(qs.DType.FLOAT16), 9)
-        self.assertEqual(int(qs.DType.FLOAT32), 10)
-        self.assertEqual(int(qs.DType.BFLOAT16), 11)
+        pyproject = (_REPO_ROOT / "bindings" / "python" / "pyproject.toml").read_text(encoding="utf-8")
+        m = re.search(r'^version\s*=\s*"([^"]+)"', pyproject, re.MULTILINE)
+        self.assertIsNotNone(m, "pyproject.toml missing version")
+        self.assertEqual(m.group(1), facts["QUICKSILVER_VERSION_STRING"])
+
+        for const_name in (
+            "QS_BACKEND_MASK_METAL",
+            "QS_BACKEND_MASK_CUDA",
+            "QS_BACKEND_MASK_HIP",
+            "QS_BACKEND_MASK_RDNA4",
+            "QS_BACKEND_MASK_ALL",
+            "QS_OP_FLAG_DETERMINISTIC",
+            "QS_OP_FLAG_INPLACE",
+            "QS_OP_FLAG_REPLAYABLE",
+        ):
+            self.assertEqual(getattr(qs, const_name), facts[const_name], const_name)
+
+        header_backends = facts["BackendKind"]
+        assert isinstance(header_backends, dict)
+        self.assertEqual({m.name: int(m) for m in qs.BackendKind}, header_backends)
+
+        header_dtypes = facts["DType"]
+        assert isinstance(header_dtypes, dict)
+        self.assertEqual({m.name: int(m) for m in qs.DType}, header_dtypes)
 
     def test_removed_api_absent(self) -> None:
         self.assertFalse(hasattr(qs, "QS_OP_FLAG_ALLOW_OVERRIDE"))
@@ -82,9 +180,10 @@ class TestLibQuicksilverHeadless(unittest.TestCase):
         qs.load_lib()
 
     def test_version_and_abi(self) -> None:
+        facts = _get_header_facts()
         self.assertEqual(qs.abi_version(), qs.QUICKSILVER_ABI_VERSION)
-        self.assertEqual(qs.abi_version(), 2)
-        self.assertEqual(qs.version(), "0.1.0")
+        self.assertEqual(qs.abi_version(), facts["QUICKSILVER_ABI_VERSION"])
+        self.assertEqual(qs.version(), facts["QUICKSILVER_VERSION_STRING"])
         self.assertIsInstance(qs.last_error(), str)
 
     def test_backend_discovery_and_queries(self) -> None:

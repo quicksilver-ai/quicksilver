@@ -1539,37 +1539,11 @@ comptime {
     }
 }
 
-fn isNumericVersionSuffix(tail: []const u8) bool {
-    if (tail.len == 0) return false;
-    var it = std.mem.splitScalar(u8, tail, '.');
-    while (it.next()) |part| {
-        if (part.len == 0) return false;
-        for (part) |ch| {
-            if (ch < '0' or ch > '9') return false;
-        }
-    }
-    return true;
-}
-
-/// Single parser for backend plugin library names/paths (#943).
-/// Extracts the basename and accepts `.dylib`, `.so`, and `.so.N[.M...]` on every OS,
-/// resolving the stem through the backend catalog (`hal.catalog.byLibStem`).
+/// Single parser for backend plugin library names/paths (#943 / #466 P21).
+/// Delegates to the single owner `hal.catalog.kindOfLibName` (shared with quickpack).
 pub fn kindOfLibName(name_or_path: []const u8) ?BackendKind {
-    const basename = if (std.mem.lastIndexOfScalar(u8, name_or_path, '/')) |slash|
-        name_or_path[slash + 1 ..]
-    else
-        name_or_path;
-    const stem: []const u8 = if (std.mem.endsWith(u8, basename, ".dylib"))
-        basename[0 .. basename.len - ".dylib".len]
-    else if (std.mem.endsWith(u8, basename, ".so"))
-        basename[0 .. basename.len - ".so".len]
-    else if (std.mem.indexOf(u8, basename, ".so.")) |so_idx| blk: {
-        const ver_tail = basename[so_idx + ".so.".len ..];
-        if (!isNumericVersionSuffix(ver_tail)) return null;
-        break :blk basename[0..so_idx];
-    } else return null;
-    const entry = hal.catalog.byLibStem(stem) orelse return null;
-    return BackendKind.fromCatalogKind(entry.kind);
+    const k = hal.catalog.kindOfLibName(name_or_path) orelse return null;
+    return BackendKind.fromCatalogKind(k);
 }
 
 fn failBackendLoad(
@@ -1791,11 +1765,9 @@ pub fn loadFailureError(kind: BackendKind) ?Error {
 
 /// Returns `true` if bare filename `name` matches a recognized modular backend library
 /// with the exact shared-library `suffix` (`.dylib` or `.so`) for directory scanning.
-/// Delegates stem/kind parsing to `kindOfLibName`.
+/// Delegates to the single owner `hal.catalog.isBackendLibFilename` (shared with quickpack).
 pub fn isBackendLibFilename(name: []const u8, suffix: []const u8) bool {
-    if (std.mem.indexOfScalar(u8, name, '/') != null) return false;
-    if (!std.mem.endsWith(u8, name, suffix)) return false;
-    return kindOfLibName(name) != null;
+    return hal.catalog.isBackendLibFilename(name, suffix);
 }
 
 fn lessThanBackendName(_: void, a: []u8, b: []u8) bool {

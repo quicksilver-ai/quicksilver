@@ -86,10 +86,10 @@ const INIT_ENTRYPOINTS_COMMENT =
     \\# Optional per-endpoint module entrypoints (`qpk resolve [--endpoint <metal|cuda|cpu>]`):
     \\# entrypoints:
     \\#   default:
-    \\#     library: zig-out/lib/libmybackend.dylib
+    \\#     library: zig-out/lib/libquickmetal.dylib
     \\#     symbol: qs_backend_plugin_init_v3
     \\#   metal:
-    \\#     library: zig-out/lib/libmybackend.dylib
+    \\#     library: zig-out/lib/libquickmetal.dylib
     \\#     symbol: qs_backend_plugin_init_v3
     \\#     build: zig build -Doptimize=ReleaseFast
     \\
@@ -668,6 +668,9 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var gen = try fetcher.openGeneration(allocator, io);
     defer gen.deinit();
 
+    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.resolve));
+    defer lf.deinit();
+
     const target_env = ctx.cli_env.targetEnv();
 
     var active_endpoint_owned: ?[]u8 = null;
@@ -707,7 +710,10 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                             defer opened_pkg.deinit(allocator);
                             switch (opened_pkg) {
                                 .ok => |*p| {
-                                    resolved_opt = dep_manifest.loadDepEntrypointForOs(allocator, io, d, p, triple.backend, triple.os) catch |err| {
+                                    const section_key = try triple.formatKeyAlloc(allocator);
+                                    defer allocator.free(section_key);
+                                    const adapter_kind = dep_manifest.adapterKindForEntry(&lf, section_key, d, d.name);
+                                    resolved_opt = dep_manifest.loadDepEntrypointForOs(allocator, io, d, p, triple.backend, triple.os, adapter_kind) catch |err| {
                                         if (err == error.IoFailed) {
                                             std.debug.print("qpk resolve: package '{s}' ({s}) is not readable\n", .{ d.name, p.path });
                                         } else if (err == error.PathEscape) {
@@ -762,8 +768,9 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                                 return error.IoFailed;
                             },
                         };
+                        const dep_adapter_kind = dep_manifest.adapterKindForEntry(&lf, null, null, dep_name);
                         const ep_for_dep: []const u8 = if (active_endpoint_owned) |ae| ae else blk_dep_ep: {
-                            var pkg_m_opt = dep_manifest.loadDepManifest(allocator, io, pkg) catch |err| {
+                            var pkg_m_opt = dep_manifest.effectiveManifest(allocator, io, pkg, dep_adapter_kind) catch |err| {
                                 if (err == error.IoFailed) {
                                     std.debug.print("qpk resolve: package '{s}' ({s}) is not readable\n", .{ dep_name, pkg.path });
                                 } else if (err == error.PathEscape) {
@@ -787,7 +794,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                             active_os_owned = try allocator.dupe(u8, triple.os);
                             break :blk_dep_ep active_endpoint_owned.?;
                         };
-                        const found_ep_opt = dep_manifest.loadDepEntrypointForOs(allocator, io, null, pkg, ep_for_dep, active_os_owned) catch |err| {
+                        const found_ep_opt = dep_manifest.loadDepEntrypointForOs(allocator, io, null, pkg, ep_for_dep, active_os_owned, dep_adapter_kind) catch |err| {
                             if (err == error.IoFailed) {
                                 std.debug.print("qpk resolve: package '{s}' ({s}) is not readable\n", .{ dep_name, pkg.path });
                             } else if (err == error.PathEscape) {
@@ -1262,7 +1269,7 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer proj_dir.close();
 
     const proj_name = if (m_opt) |*m| m.name else "quicksilver-app";
-    const proj_ver = if (m_opt) |*m| m.version else "0.1.0";
+    const proj_ver: ?[]const u8 = if (m_opt) |*m| m.version else null;
 
     var gate = try publish_gate.publishLicenseGate(allocator, io, .{
         .project_name = proj_name,
@@ -1336,7 +1343,7 @@ fn cmdNotices(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const entries = sel.entries;
 
     const proj_name = if (m_opt) |*m| m.name else "quicksilver-app";
-    const proj_ver = if (m_opt) |*m| m.version else "0.1.0";
+    const proj_ver: ?[]const u8 = if (m_opt) |*m| m.version else null;
     var opened_st = try store.Store.open(allocator, ".", .live);
     defer opened_st.deinit(allocator);
     const st = switch (opened_st) {
@@ -1692,13 +1699,14 @@ fn validatePublishPackage(
         std.debug.print("qpk publish: invalid package.name '{s}'\n", .{m.name});
         return error.InvalidName;
     }
-    if (!m.has_explicit_version) {
+    if (!m.has_explicit_version or m.version == null) {
         std.debug.print("qpk publish: '{s}' must declare explicit package.version\n", .{mpath});
         return error.InvalidVersion;
     }
 
-    const pv = semver.Version.parse(m.version) catch {
-        std.debug.print("qpk publish: invalid SemVer package.version '{s}'\n", .{m.version});
+    const ver_str = m.version.?;
+    const pv = semver.Version.parse(ver_str) catch {
+        std.debug.print("qpk publish: invalid SemVer package.version '{s}'\n", .{ver_str});
         return error.InvalidVersion;
     };
     const target_ver = try pv.formatAlloc(allocator);
@@ -2156,7 +2164,11 @@ fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.list));
     defer lf.deinit();
 
-    std.debug.print("Package: {s}@{s}\n", .{ m.name, m.version });
+    if (m.version) |ver| {
+        std.debug.print("Package: {s}@{s}\n", .{ m.name, ver });
+    } else {
+        std.debug.print("Package: {s}\n", .{m.name});
+    }
     if (m.toolchain) |tc| {
         std.debug.print("Toolchain: quicksilver={s} ({s})\n", .{ tc.quicksilver, tc.repo });
     }
@@ -2685,9 +2697,10 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         }
     }
 
-    const proj_z = try gpa.dupeSentinel(u8, proj.root, 0);
-    defer gpa.free(proj_z);
-    if (std.c.chdir(proj_z.ptr) != 0) return error.IoFailed;
+    fsopen.changeDirPath(gpa, proj.root) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        else => return error.IoFailed,
+    };
 
     var proj_view_opt: ?activation.ScanView = if (proj.found)
         try fetcher.openScanView(gpa, io)

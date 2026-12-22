@@ -128,21 +128,21 @@ backends:
       kind: raw_asset
       entrypoints:
         cpu:
-          library: libexample.$suffix
+          library: libquickmetal.$suffix
           symbol: fixture
-          build: "cc -fPIC $link fixture.c -o libexample.$suffix"
+          build: "cc -fPIC $link fixture.c -o libquickmetal.$suffix"
 YAML
 "$qpk" approve example --endpoint cpu
 "$qpk" install --endpoint cpu --allow-builds
-cmp ".quickpack/backends/example/libexample.$suffix" ".quickpack/backends/libexample.$suffix"
+cmp ".quickpack/backends/example/libquickmetal.$suffix" ".quickpack/backends/libquickmetal.$suffix"
 cp quickpack.lock native.lock
 cp quickpack.yaml native.yaml
 "$qpk" install --endpoint cpu --allow-builds --offline
-printf broken > ".quickpack/backends/libexample.$suffix"
+printf broken > ".quickpack/backends/libquickmetal.$suffix"
 if "$qpk" install --endpoint cpu --allow-builds --offline >log 2>&1; then exit 1; fi
 grep HashMismatch log
-cp ".quickpack/backends/example/libexample.$suffix" ".quickpack/backends/libexample.$suffix"
-sed "s| -o libexample.$suffix| -o libexample.$suffix \\&\\& cp libexample.$suffix undeclared|" quickpack.yaml >other
+cp ".quickpack/backends/example/libquickmetal.$suffix" ".quickpack/backends/libquickmetal.$suffix"
+sed "s| -o libquickmetal.$suffix| -o libquickmetal.$suffix \\&\\& cp libquickmetal.$suffix undeclared|" quickpack.yaml >other
 mv other quickpack.yaml
 "$qpk" approve example --endpoint cpu
 if "$qpk" install --endpoint cpu --allow-builds >log 2>&1; then exit 1; fi
@@ -151,13 +151,13 @@ cmp native.lock quickpack.lock
 cp native.yaml quickpack.yaml
 
 # Runtime copies are separate files, outside the locked package tree.
-wired=".quickpack/backends/libexample.$suffix"
-original=".quickpack/backends/example/libexample.$suffix"
+wired=".quickpack/backends/libquickmetal.$suffix"
+original=".quickpack/backends/example/libquickmetal.$suffix"
 printf broken > "$wired"
 if "$qpk" verify --endpoint cpu >log 2>&1; then exit 1; fi
 grep HashMismatch log
 rm "$wired"
-ln -s "example/libexample.$suffix" "$wired"
+ln -s "example/libquickmetal.$suffix" "$wired"
 if "$qpk" verify --endpoint cpu >log 2>&1; then exit 1; fi
 rm "$wired"
 if "$qpk" verify --endpoint cpu >log 2>&1; then exit 1; fi
@@ -171,11 +171,11 @@ test ! -e "$wired"
 if "$qpk" verify --endpoint cpu >log 2>&1; then exit 1; fi
 grep EmptyLockfile log
 saved=".qpk-history/$(cat .quickpack/.qpk-previous)/store/backends"
-printf broken > "$saved/libexample.$suffix"
+printf broken > "$saved/libquickmetal.$suffix"
 if "$qpk" rollback >log 2>&1; then exit 1; fi
 grep HashMismatch log
 test ! -e "$wired"
-cp "$saved/example/libexample.$suffix" "$saved/libexample.$suffix"
+cp "$saved/example/libquickmetal.$suffix" "$saved/libquickmetal.$suffix"
 "$qpk" rollback
 cmp "$original" "$wired"
 cp native.yaml quickpack.yaml

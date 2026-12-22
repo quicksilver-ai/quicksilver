@@ -159,12 +159,6 @@ pub const GpuHold = struct {
         return self.hold.ctx.evictSlotDetailed(&self.residency_slot);
     }
 
-    /// Owner-teardown residency eviction (`remove` + `commit`) strictly after `closeOwner()` and
-    /// `waitForInflightHandlers()` and strictly before `bufferRelease` (`#1121` G3 / M18).
-    pub fn evictAtOwnerTeardown(self: *GpuHold) void {
-        self.hold.ctx.evictSlotAtOwnerTeardown(&self.residency_slot);
-    }
-
     /// True iff this hold's backing bytes are already counted in `MemoryLedger.reserved`.
     pub fn hasReservedBacking(self: *const GpuHold) bool {
         if (self.owned_lease.reserved > 0) return true;
@@ -229,26 +223,11 @@ pub const Buffer = struct {
     domain: MemoryDomain,
     hold: ?*GpuHold = null,
 
-    /// Allocate a standalone `Buffer` attached to the process-wide fallback `HoldContext`.
-    /// Because a bare `Buffer.alloc` has no owning `Context`, a `CMD_STATUS_NOT_TERMINAL`
-    /// completion on a command buffer binding it faults the process-wide fallback context,
-    /// which only a process restart recovers. Prefer `Context.allocBuffer` (or
-    /// `allocWithHoldContext`) so D4 recovery works by destroying and recreating the `Context`.
-    pub fn alloc(dev: device.Device, length: usize) Error!Buffer {
-        return allocWithHoldContext(dev, length, hold_mod.fallbackContext());
-    }
-
     /// Allocate a `Buffer` in `dev`'s default memory domain attached to `hold_ctx` so D4
     /// context-lost faults stay scoped to `hold_ctx` and recreating the `Context` recovers cleanly.
     pub fn allocWithHoldContext(dev: device.Device, length: usize, hold_ctx: *HoldContext) Error!Buffer {
         const default_domain: MemoryDomain = if (dev.info.has_unified_memory) .unified_shared else .device_local;
         return allocDomainWithHoldContext(dev, length, default_domain, hold_ctx);
-    }
-
-    /// Allocate a standalone `Buffer` in `domain` attached to the process-wide fallback `HoldContext`.
-    /// See `alloc` for D4 recovery semantics; prefer `allocDomainWithHoldContext` for per-`Context` recovery.
-    pub fn allocDomain(dev: device.Device, length: usize, domain: MemoryDomain) Error!Buffer {
-        return allocDomainWithHoldContext(dev, length, domain, hold_mod.fallbackContext());
     }
 
     /// Allocate a `Buffer` in `domain` attached to `hold_ctx`.
@@ -266,55 +245,55 @@ pub const Buffer = struct {
         };
     }
 
-    /// Allocate a `Buffer` covered by an admitted `Lease` (`KvPool.init`, Appendix D, `#1121` P1).
-    /// Marks `ResidencyPolicy.never` (preventing double-charging between `reserved` and `wired`
-    /// by construction) and draws `alignUp(length, page)` from `lease`; any backend length rounding
-    /// above that is charged to the ledger in every build mode (P1-4, R6) and never refused post-alloc.
-    pub fn allocCovered(
+    /// Allocate a `Buffer` in `domain` attached to `hold_ctx` with an explicit `ResidencyPolicy`
+    /// and optional admitted `Lease` (`#1121` P2). When `lease != null`, validates and draws
+    /// `alignUp(length, page)` from `lease` (adding any backend length rounding above that in
+    /// every build mode, P1-4 / R6, never refusing post-alloc).
+    pub fn allocWithPolicy(
         dev: device.Device,
         length: usize,
-        lease: *device_facts.Lease,
+        domain: MemoryDomain,
+        hold_ctx: *HoldContext,
+        policy: hold_mod.ResidencyPolicy,
+        lease_opt: ?*device_facts.Lease,
     ) Error!Buffer {
-        const page = try dev.pageSize();
-        const covered_usize = types.alignUpChecked(length, page) orelse return Error.InvalidShape;
-        const covered_u64: u64 = @intCast(covered_usize);
-        if (lease.ledger == null) return Error.NotAdmitted;
-        if (covered_u64 > lease.reserved) return Error.MemoryBudgetExceeded;
-
-        const default_domain: MemoryDomain = if (dev.info.has_unified_memory) .unified_shared else .device_local;
-        const rb = try dev.vt.bufferAlloc(dev.raw, length, default_domain);
-        errdefer dev.vt.bufferRelease(rb.raw);
-        const gh = try GpuHold.create(dev.vt, rb.raw, rb.len, hold_mod.fallbackContext());
-        errdefer {
-            gh.hold.ctx.unref();
-            std.heap.c_allocator.destroy(gh);
+        var covered_u64: u64 = 0;
+        if (lease_opt) |lease| {
+            const page = try dev.pageSize();
+            const covered_usize = types.alignUpChecked(length, page) orelse return Error.InvalidShape;
+            covered_u64 = @intCast(covered_usize);
+            if (lease.ledger == null) return Error.NotAdmitted;
+            if (covered_u64 > lease.reserved) return Error.MemoryBudgetExceeded;
         }
-        gh.policy = .never;
-        gh.owned_lease = try lease.draw(covered_u64, rb.len);
-        return .{
-            .vt = dev.vt,
-            .raw = rb.raw,
-            .ptr = rb.host_ptr,
-            .len = rb.len,
-            .domain = rb.domain,
-            .hold = gh,
-        };
+        var buf = try allocDomainWithHoldContext(dev, length, domain, hold_ctx);
+        errdefer buf.deinit();
+        const gh = buf.hold.?;
+        gh.policy = policy;
+        if (lease_opt) |lease| {
+            gh.owned_lease = try lease.draw(covered_u64, buf.len);
+        }
+        return buf;
     }
 
     pub fn ownerHold(self: *const Buffer) ?*Hold {
         return if (self.hold) |h| &h.hold else null;
     }
 
-    /// Register this buffer in its owning `HoldContext`'s residency set under the `#1056` single
-    /// device `MemoryLedger` budget. Idempotent: returns `true` if already resident or newly
-    /// admitted; returns `false` if policy is `.never`, residency is unsupported, `len == 0`,
-    /// over budget, or closed.
-    pub fn tryMakeResident(self: *Buffer) bool {
+    /// Wire this buffer into its owning `HoldContext`'s residency set under the `#1056`/`#1121`
+    /// single device `MemoryLedger` budget. Idempotent: returns `true` if already wired or newly
+    /// wired; returns `false` if policy is `.never`, residency is unsupported (zero-charge no-op),
+    /// `len == 0`, over budget, or closed.
+    pub fn wire(self: *Buffer) bool {
         const gh = self.hold orelse return false;
         if (gh.policy == .never) return false;
         if (gh.residency_slot.isWired()) return true;
         if (gh.len == 0) return false;
         return gh.hold.ctx.admitSlot(&gh.residency_slot, gh.raw, gh.len, false, false);
+    }
+
+    /// Compatibility forwarding alias until `#1121` P3 migrates `mlx.zig`.
+    pub fn tryMakeResident(self: *Buffer) bool {
+        return self.wire();
     }
 
     /// Idempotently evict this buffer from its owning `HoldContext`'s residency set (`#1121` M06).
@@ -457,7 +436,7 @@ pub const WrappedView = struct {
 ///   out of `map`/`spans` into `retired` so future lookups/wraps converge onto the enclosing
 ///   `MTLBuffer` — while keeping every handed-out `GpuHold` alive (never releasing during
 ///   `wrapExternal`) until `invalidateRange` or `deinit`.
-/// - Partial overlaps (such as `SafetensorsFile.makeResident` chunk-boundary straddle tensors or
+/// - Partial overlaps (such as `SafetensorsFile.wire` chunk-boundary straddle tensors or
 ///   distinct allocations sharing a 16 KiB page) are neither retired nor released; both spans stay
 ///   live and directly searchable in `map` and `spans`.
 pub const WrapCache = struct {
@@ -470,25 +449,12 @@ pub const WrapCache = struct {
 
     allocator: std.mem.Allocator,
     vt: *const hal.VTable,
-    hold_ctx: *HoldContext = hold_mod.fallbackContext(),
+    hold_ctx: *HoldContext,
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     map: std.AutoHashMapUnmanaged(WrapKey, *GpuHold) = .{},
     spans: std.ArrayListUnmanaged(WrapSpan) = .empty,
     /// Strictly-enclosed superseded entries retained for lifetime safety until `invalidateRange`/`deinit`.
     retired: std.ArrayListUnmanaged(WrapSpan) = .empty,
-
-    /// Context-free convenience constructor binding the process-wide fallback `HoldContext`
-    /// (recovery after `CMD_STATUS_NOT_TERMINAL` requires a process restart). Prefer `Context.wraps`
-    /// or `initWithVTableAndHoldContext` whenever a `Context` is in scope.
-    pub fn init(allocator: std.mem.Allocator) Error!WrapCache {
-        return initWithVTable(allocator, try hal.defaultVTableChecked());
-    }
-
-    /// Context-free convenience constructor binding the process-wide fallback `HoldContext`.
-    /// See `init` for D4 recovery semantics; prefer `initWithVTableAndHoldContext` for per-`Context` recovery.
-    pub fn initWithVTable(allocator: std.mem.Allocator, vt: *const hal.VTable) WrapCache {
-        return initWithVTableAndHoldContext(allocator, vt, hold_mod.fallbackContext());
-    }
 
     pub fn initWithVTableAndHoldContext(
         allocator: std.mem.Allocator,
@@ -796,29 +762,18 @@ pub const WrapCache = struct {
         };
     }
 
-    /// Wraps `[data_ptr, data_ptr + nbytes)` and attempts to wire the underlying `GpuHold` into
-    /// `self.hold_ctx`'s residency set under `DeviceFacts.ledger` (`#1056` N1).
+    /// Canonical wrap + wire helper (`#1121` P2): wraps `[data_ptr, data_ptr + nbytes)` with an
+    /// optional retained `MappedBacking` and attempts budgeted residency wiring through `self.hold_ctx`.
+    /// Reserved backing status is derived structurally from the entry's `MappedBacking.lease`.
     /// Caller commits residency once via `hold_ctx.commitResident()`.
-    pub fn wrapExternalResident(
+    pub fn wrapAndWire(
         self: *WrapCache,
         dev: device.Device,
         data_ptr: *const anyopaque,
         nbytes: usize,
-        charged: bool,
+        backing: ?*MappedBacking,
     ) Error!WrappedResidentView {
-        const res = try self.wrapExternalEntry(dev, data_ptr, nbytes, null, true);
-        defer res.entry.hold.release();
-        const wired = self.hold_ctx.admitSlot(
-            &res.entry.residency_slot,
-            res.entry.raw,
-            res.entry.len,
-            false,
-            charged or res.has_reserved_backing,
-        );
-        return .{
-            .view = .{ .mtl_buf = res.entry.raw, .byte_offset = res.byte_offset, .owner = &res.entry.hold },
-            .wired = wired,
-        };
+        return self.wrapWithBacking(dev, data_ptr, nbytes, backing, true);
     }
 
     /// Wrap an external contiguous tensor as a real backend `MTLBuffer` (safe for both GPU reads AND GPU writes).

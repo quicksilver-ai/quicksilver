@@ -29,10 +29,6 @@ const scanner = @import("scanner.zig");
 
 const Allocator = std.mem.Allocator;
 
-const c_sys = struct {
-    extern "c" fn unlinkat(dirfd: fsopen.Fd, path: [*:0]const u8, flags: c_int) c_int;
-};
-
 pub const PatchError = error{
     InvalidPatchPath,
     InvalidPatchFormat,
@@ -1072,11 +1068,8 @@ fn unlinkRelNoFollow(allocator: Allocator, pkg_root_fd: fsopen.Fd, rel: []const 
     const leaf_z = allocator.dupeSentinel(u8, leaf, 0) catch return PatchError.OutOfMemory;
     defer allocator.free(leaf_z);
 
-    if (c_sys.unlinkat(parent_fd, leaf_z.ptr, 0) != 0) {
-        const e = std.posix.errno(@as(c_int, -1));
-        if (allow_not_found and e == .NOENT) return;
-        return PatchError.IoFailed;
-    }
+    const removed = fsopen.unlinkOptionalAtZ(parent_fd, leaf_z, false) catch return PatchError.IoFailed;
+    if (!removed and !allow_not_found) return PatchError.IoFailed;
 }
 
 fn removeEmptyParentsAt(allocator: Allocator, pkg_root_fd: fsopen.Fd, rel: []const u8) void {
@@ -1100,7 +1093,7 @@ fn removeEmptyParentsAt(allocator: Allocator, pkg_root_fd: fsopen.Fd, rel: []con
 
         const dir_z = allocator.dupeSentinel(u8, dir_name, 0) catch return;
         defer allocator.free(dir_z);
-        if (c_sys.unlinkat(grand_fd, dir_z.ptr, std.posix.AT.REMOVEDIR) != 0) break;
+        if (!fsopen.tryRemoveEmptyDirAtZ(grand_fd, dir_z)) break;
     }
 }
 

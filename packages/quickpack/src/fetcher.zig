@@ -12,6 +12,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
+const backend_catalog = @import("backend_catalog");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
 const scanner = @import("scanner.zig");
@@ -27,18 +28,6 @@ const dep_manifest = @import("dep_manifest.zig");
 const tools = @import("tools.zig");
 
 const Allocator = std.mem.Allocator;
-
-const c_sys = struct {
-    extern "c" fn realpath(path: [*:0]const u8, resolved_path: ?[*]u8) ?[*:0]u8;
-    extern "c" fn free(ptr: ?*anyopaque) void;
-    extern "c" fn rmdir(path: [*:0]const u8) c_int;
-    extern "c" fn rename(oldpath: [*:0]const u8, newpath: [*:0]const u8) c_int;
-    extern "c" fn unlinkat(dirfd: c_int, pathname: [*:0]const u8, flags: c_int) c_int;
-    extern "c" fn fchmod(fd: c_int, mode: std.c.mode_t) c_int;
-    extern "c" fn fchmodat(dirfd: c_int, pathname: [*:0]const u8, mode: std.c.mode_t, flags: c_int) c_int;
-};
-
-const AT_REMOVEDIR: c_int = if (builtin.os.tag == .linux) std.os.linux.AT.REMOVEDIR else std.c.AT.REMOVEDIR;
 
 var staging_counter: u64 = 0;
 
@@ -78,6 +67,7 @@ pub const FetchError = error{
     UnsupportedDigestAlgorithm,
     InvalidLockfile,
     UnsupportedArchive,
+    UnsupportedBackendLibrary,
     UnsupportedEndpoint,
     ArchiveTooLarge,
     IoFailed,
@@ -446,17 +436,8 @@ const AdmitChild = struct {
     kind: fsopen.Kind,
 };
 
-fn unlinkatWithWritableParent(dir_fd: fsopen.Fd, name_z: [*:0]const u8, flags: c_int) FetchError!void {
-    if (c_sys.unlinkat(dir_fd, name_z, flags) == 0) return;
-    const err = std.posix.errno(@as(c_int, -1));
-    if (err == .ACCES or err == .PERM) {
-        const st = fsopen.fstatFd(dir_fd) catch return FetchError.IoFailed;
-        const orig_mode: std.c.mode_t = @intCast(st.mode & 0o7777);
-        if (c_sys.fchmod(dir_fd, orig_mode | 0o700) != 0) return FetchError.IoFailed;
-        defer _ = c_sys.fchmod(dir_fd, orig_mode);
-        if (c_sys.unlinkat(dir_fd, name_z, flags) == 0) return;
-    }
-    return FetchError.IoFailed;
+fn unlinkatWithWritableParent(dir_fd: fsopen.Fd, name_z: [:0]const u8, remove_dir: bool) FetchError!void {
+    fsopen.unlinkWithWritableParentAtZ(dir_fd, name_z, remove_dir) catch return FetchError.IoFailed;
 }
 
 fn removeEntryAt(
@@ -470,7 +451,7 @@ fn removeEntryAt(
     const name_z = try allocator.dupeSentinel(u8, name, 0);
     defer allocator.free(name_z);
     if (kind != .directory) {
-        return unlinkatWithWritableParent(dir_fd, name_z.ptr, 0);
+        return unlinkatWithWritableParent(dir_fd, name_z, false);
     }
 
     var sub = fsopen.openDirBeneath(allocator, dir_fd, name) catch |err| switch (err) {
@@ -478,14 +459,14 @@ fn removeEntryAt(
             // Confirm entry is still a non-symlink directory before relaxing mode to remove it.
             const st = fsopen.statNoFollow(allocator, dir_fd, name) catch |e| return hashMapFsErr(e);
             if (st.kind != .directory) return FetchError.PathEscape;
-            if (c_sys.fchmodat(dir_fd, name_z.ptr, 0o700, 0) != 0) return FetchError.IoFailed;
+            fsopen.chmodAtZ(dir_fd, name_z, 0o700) catch return FetchError.IoFailed;
             break :blk_chmod fsopen.openDirBeneath(allocator, dir_fd, name) catch |e| return hashMapFsErr(e);
         },
         else => return hashMapFsErr(err),
     };
     {
         defer sub.close();
-        _ = c_sys.fchmod(sub.fd, 0o700);
+        fsopen.tryChmodFd(sub.fd, 0o700);
         var children: std.ArrayListUnmanaged(AdmitChild) = .empty;
         defer {
             for (children.items) |c| allocator.free(c.name);
@@ -504,7 +485,7 @@ fn removeEntryAt(
             try removeEntryAt(allocator, sub.fd, child.name, child.kind, depth + 1);
         }
     }
-    try unlinkatWithWritableParent(dir_fd, name_z.ptr, AT_REMOVEDIR);
+    try unlinkatWithWritableParent(dir_fd, name_z, true);
 }
 
 fn admitTreeFdRec(
@@ -860,11 +841,10 @@ pub fn pathMode(allocator: Allocator, path: []const u8) ?u32 {
 }
 
 pub fn realpathAlloc(allocator: Allocator, path: []const u8) FetchError![]u8 {
-    const path_z = try allocator.dupeSentinel(u8, path, 0);
-    defer allocator.free(path_z);
-    const resolved_ptr = c_sys.realpath(path_z.ptr, null) orelse return FetchError.PathEscape;
-    defer c_sys.free(@ptrCast(resolved_ptr));
-    return try allocator.dupe(u8, std.mem.span(resolved_ptr));
+    return fsopen.canonicalPath(allocator, path) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return FetchError.OutOfMemory,
+        else => return FetchError.PathEscape,
+    };
 }
 
 fn isStrictlyInside(child: []const u8, parent: []const u8) bool {
@@ -1019,15 +999,16 @@ fn scanPackage(
 }
 
 fn restrictStagingMode(allocator: Allocator, path: []const u8) FetchError!void {
-    const path_z = try allocator.dupeSentinel(u8, path, 0);
-    defer allocator.free(path_z);
-    if (std.c.chmod(path_z.ptr, 0o700) != 0) return FetchError.IoFailed;
+    fsopen.chmodDirPath(allocator, path, 0o700) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return FetchError.OutOfMemory,
+        else => return FetchError.IoFailed,
+    };
 }
 
 fn pruneEmptyDir(allocator: Allocator, path: []const u8) void {
     const path_z = allocator.dupeSentinel(u8, path, 0) catch return;
     defer allocator.free(path_z);
-    _ = c_sys.rmdir(path_z.ptr);
+    _ = fsopen.tryRemoveEmptyDirAtZ(fsopen.CWD, path_z);
 }
 
 /// Atomically writes attribution notices via `fsopen.replaceFile` without following
@@ -1980,7 +1961,7 @@ fn moveCheckoutInto(
     defer allocator.free(src_z);
     const dst_z = try allocator.dupeSentinel(u8, install_rel, 0);
     defer allocator.free(dst_z);
-    if (c_sys.rename(src_z.ptr, dst_z.ptr) != 0) return FetchError.IoFailed;
+    fsopen.renameAtZ(fsopen.CWD, src_z, fsopen.CWD, dst_z) catch return FetchError.IoFailed;
     verified.moved = true;
 }
 
@@ -2574,8 +2555,8 @@ pub fn installDepWithOptions(
     }
 
     // Apply deterministic dependency patches (`.patch` unified diffs or `replace:` file overlays)
-    // BEFORE license check, adapter synthesis, and build. Each patch file is paranoid-scanned BEFORE
-    // applying, and the patched directory is re-scanned + license-checked AFTER applying!
+    // BEFORE adapter synthesis and build. Each patch file is paranoid-scanned BEFORE
+    // applying, and the patched directory is re-scanned AFTER applying.
     var applied_patches: std.ArrayListUnmanaged(manifest.LockedPatch) = .empty;
     errdefer {
         for (applied_patches.items) |*lp| lp.deinit(allocator);
@@ -2600,8 +2581,9 @@ pub fn installDepWithOptions(
     }
 
     // Package Adapter Layer (Tier 1 native -> Tier 2 explicit overlay/recipe -> Tier 3 auto-detection).
-    // Runs AFTER paranoid security scan and pre-build SHA-256 verification; the mandatory license
-    // compliance check runs on the post-adapter tree below, BEFORE any build!
+    // Runs AFTER paranoid security scan and pre-build SHA-256 verification; the post-adapter
+    // paranoid security scan runs below before any build. License policy checks run only in
+    // `qpk licenses` and `qpk publish`.
     var loaded_recipe_overlay: ?adapter.AdapterOverlay = null;
     defer if (loaded_recipe_overlay) |*ov| ov.deinit(allocator);
     const overlay_ptr: ?*const adapter.AdapterOverlay = switch (dep.effectiveAdapter()) {
@@ -2689,7 +2671,7 @@ pub fn installDepWithOptions(
     if (dep.version) |ver_range| {
         if (dep.source != .github and dep.source != .git) {
             const declared_ver: ?[]const u8 = if (effective_pkg_manifest) |pm|
-                (if (semver.Version.parse(pm.version)) |_| pm.version else |_| null)
+                (if (pm.version) |ver| (if (semver.Version.parse(ver)) |_| ver else |_| null) else null)
             else
                 null;
             const got_ver = declared_ver orelse {
@@ -2702,6 +2684,10 @@ pub fn installDepWithOptions(
                 return FetchError.VersionResolutionFailed;
             }
         }
+    }
+
+    if (dep.kind == .backend) {
+        try validateBackendEntrypoint(allocator, dep, effective_pkg_manifest, active_endpoint, options.target_triple.os);
     }
 
     if (wrote_adapter_files) try runParanoidScan(allocator, install_rel, dep.name);
@@ -2775,6 +2761,9 @@ pub fn installDepWithOptions(
             }
         }
         try scanPackage(allocator, install_rel, dep.name, built_library);
+    }
+    if (dep.kind == .backend) {
+        try validateBackendLibraries(allocator, install_rel, dep, effective_pkg_manifest, active_endpoint, options.target_triple.os);
     }
     // Standalone API callers have no transaction to publish the runtime copies.
     if (!options.defer_wiring) {
@@ -3318,7 +3307,7 @@ const GraphResolver = struct {
         list.appendAssumeCapacity(try lowerHexAlloc(a, commit));
     }
 
-    fn readNonGitDeclaredVersionAlloc(self: *const GraphResolver, store_root: []const u8, kind: manifest.DepKind, slot_name: []const u8, prefer_adapted: bool) ?[]u8 {
+    fn readNonGitDeclaredVersionAlloc(self: *const GraphResolver, store_root: []const u8, kind: manifest.DepKind, slot_name: []const u8, adapter_kind: ?[]const u8) ?[]u8 {
         const a = self.allocator;
         var opened_st = store.Store.openRoot(a, store_root) catch return null;
         defer opened_st.deinit(a);
@@ -3332,12 +3321,14 @@ const GraphResolver = struct {
             .ok => |*d| d,
             .missing, .wrong_type, .unreadable => return null,
         };
-        var pm_opt = dep_manifest.loadInstalledManifest(a, self.io, pkg, prefer_adapted) catch return null;
+        var pm_opt = dep_manifest.effectiveManifest(a, self.io, pkg, adapter_kind) catch return null;
         defer if (pm_opt) |*pm| pm.deinit();
         if (pm_opt) |*pm| {
-            if (semver.Version.parse(pm.version)) |_| {
-                return a.dupe(u8, pm.version) catch null;
-            } else |_| {}
+            if (pm.version) |ver| {
+                if (semver.Version.parse(ver)) |_| {
+                    return a.dupe(u8, ver) catch null;
+                } else |_| {}
+            }
         }
         return null;
     }
@@ -3416,7 +3407,7 @@ const GraphResolver = struct {
                 const com_d = if (e.commit) |c| try lowerHexAlloc(a, c) else null;
                 errdefer if (com_d) |c| a.free(c);
                 const non_git_ver = if (e.source != .git and e.source != .github)
-                    self.readNonGitDeclaredVersionAlloc(self.options.store_root, e.kind, e.name, e.adapter != null)
+                    self.readNonGitDeclaredVersionAlloc(self.options.store_root, e.kind, e.name, e.adapter)
                 else
                     null;
                 break :blk_node .{
@@ -3872,7 +3863,12 @@ const GraphResolver = struct {
                 });
                 errdefer staged.deinit(a);
                 const ngv = if (dep.source != .github and dep.source != .git)
-                    self.readNonGitDeclaredVersionAlloc(cache_root, dep.kind, slot_key_hex, dep.effectiveAdapter() != .none)
+                    self.readNonGitDeclaredVersionAlloc(
+                        cache_root,
+                        dep.kind,
+                        slot_key_hex,
+                        staged.adapter orelse dep_manifest.adapterKindForEntry(null, null, dep, dep.name),
+                    )
                 else
                     null;
                 errdefer if (ngv) |v| a.free(v);
@@ -3918,7 +3914,12 @@ const GraphResolver = struct {
             });
             lock_owned = true;
             if (dep.source != .github and dep.source != .git) {
-                non_git_ver = self.readNonGitDeclaredVersionAlloc(self.options.store_root, dep.kind, key, dep.effectiveAdapter() != .none);
+                non_git_ver = self.readNonGitDeclaredVersionAlloc(
+                    self.options.store_root,
+                    dep.kind,
+                    key,
+                    lock_ent.adapter orelse dep_manifest.adapterKindForEntry(null, null, dep, dep.name),
+                );
             }
         }
 
@@ -3992,7 +3993,7 @@ const GraphResolver = struct {
         self.installed_count += 1;
 
         // Inspect staged package's manifest for transitive deps.
-        const prefer_adapted = dep.effectiveAdapter() != .none;
+        const child_adapter_kind = dep_manifest.adapterKindForEntry(&self.walk_lock, null, dep, key);
         var child_manifest_opt: ?manifest.Manifest = blk_cm: {
             var opened_stage = try store.Store.openRoot(a, manifest_store_root);
             defer opened_stage.deinit(a);
@@ -4008,7 +4009,7 @@ const GraphResolver = struct {
                 .wrong_type => return FetchError.PathEscape,
                 .missing, .unreadable => return FetchError.IoFailed,
             };
-            break :blk_cm dep_manifest.loadInstalledManifest(a, self.io, pkg_dir, prefer_adapted) catch |err| switch (err) {
+            break :blk_cm dep_manifest.effectiveManifest(a, self.io, pkg_dir, child_adapter_kind) catch |err| switch (err) {
                 error.OutOfMemory => return FetchError.OutOfMemory,
                 error.InvalidSubdir => return FetchError.InvalidSubdir,
                 error.InvalidVersion => return FetchError.InvalidVersion,
@@ -5949,7 +5950,7 @@ pub fn installTransactional(
             return storeErr(store.OpenError.IoFailed);
         };
         if (stale_notices != null) {
-            try unlinkatWithWritableParent(stage_store.fd, "THIRD_PARTY_NOTICES.md", 0);
+            try unlinkatWithWritableParent(stage_store.fd, "THIRD_PARTY_NOTICES.md", false);
         }
     }
 
@@ -7286,4 +7287,119 @@ test "#962: fetcher installTransactional working_lock seed loops are OOM-safe" {
             try std.testing.expectEqual(std.heap.Check.ok, check);
         }
     }
+}
+
+/// Validates that a backend package's resolved entrypoint library filename matches the
+/// single-owner runtime plugin filename rule (`backend_catalog.isBackendLibFilename`).
+fn validateBackendEntrypoint(
+    allocator: Allocator,
+    dep: *const manifest.DepSpec,
+    effective_pkg_manifest: ?*const manifest.Manifest,
+    active_endpoint: []const u8,
+    target_os: []const u8,
+) FetchError!void {
+    const suffix = manifest.dynamicLibSuffixForOs(target_os);
+    const entry = manifest.resolveDepEntrypoint(dep, effective_pkg_manifest, active_endpoint) orelse return;
+    const resolved_lib = try manifest.resolveLibraryPathAlloc(allocator, entry.library, target_os);
+    defer allocator.free(resolved_lib);
+    const base = std.fs.path.basename(resolved_lib);
+    if (!backend_catalog.isBackendLibFilename(base, suffix)) {
+        std.debug.print(
+            "qpk: backend package '{s}' entrypoint library '{s}' will not be loaded by the runtime\n",
+            .{ dep.name, entry.library },
+        );
+        return FetchError.UnsupportedBackendLibrary;
+    }
+}
+
+/// Validates that a backend package provides at least one runtime-loadable backend plugin
+/// library (reusing `backend_catalog.isBackendLibFilename`). Helper libraries shipped
+/// alongside a recognized backend plugin remain allowed and are still wired.
+fn validateBackendLibraries(
+    allocator: Allocator,
+    install_rel: []const u8,
+    dep: *const manifest.DepSpec,
+    effective_pkg_manifest: ?*const manifest.Manifest,
+    active_endpoint: []const u8,
+    target_os: []const u8,
+) FetchError!void {
+    if (manifest.resolveDepEntrypoint(dep, effective_pkg_manifest, active_endpoint) != null) {
+        return validateBackendEntrypoint(allocator, dep, effective_pkg_manifest, active_endpoint, target_os);
+    }
+    const suffix = manifest.dynamicLibSuffixForOs(target_os);
+    var pkg = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
+    defer pkg.close();
+    var files = try collectFilesInDir(allocator, &pkg);
+    defer {
+        for (files.items) |f| allocator.free(f);
+        files.deinit(allocator);
+    }
+    var found_any = false;
+    var found_loadable = false;
+    for (files.items) |rel| {
+        if (!std.mem.endsWith(u8, rel, suffix)) continue;
+        found_any = true;
+        const base = std.fs.path.basename(rel);
+        if (backend_catalog.isBackendLibFilename(base, suffix)) {
+            found_loadable = true;
+            break;
+        }
+    }
+    if (found_any and !found_loadable) {
+        std.debug.print(
+            "qpk: backend package '{s}' contains no shared library loadable by the runtime\n",
+            .{dep.name},
+        );
+        return FetchError.UnsupportedBackendLibrary;
+    }
+}
+
+test "error-path: validateBackendEntrypoint, validateBackendLibraries" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg/lib");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/lib/libquickmetal.dylib", .data = "ok" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/lib/libhelper.dylib", .data = "helper" });
+
+    const pkg_rel = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/pkg", .{&tmp.sub_path});
+    defer gpa.free(pkg_rel);
+
+    var m_ep = try manifest.Manifest.parseFromYaml(gpa,
+        \\package:
+        \\  name: app
+        \\backends:
+        \\  qm:
+        \\    source: path
+        \\    path: pkg
+        \\    entrypoints:
+        \\      default:
+        \\        library: lib/libquickmetal{ext}
+        \\
+    );
+    defer m_ep.deinit();
+    const dep_ep = m_ep.findDepConst("qm").?;
+
+    var m_noep = try manifest.Manifest.parseFromYaml(gpa,
+        \\package:
+        \\  name: app2
+        \\backends:
+        \\  qm:
+        \\    source: path
+        \\    path: pkg
+        \\
+    );
+    defer m_noep.deinit();
+    const dep_noep = m_noep.findDepConst("qm").?;
+
+    const runs = try qsgate.run(struct {
+        fn runVal(a: Allocator, path: []const u8, d_ep: *const manifest.DepSpec, d_noep: *const manifest.DepSpec) !void {
+            try validateBackendEntrypoint(a, d_ep, null, "metal", "macos");
+            try validateBackendLibraries(a, path, d_noep, null, "metal", "macos");
+        }
+    }.runVal, .{ pkg_rel, dep_ep, dep_noep });
+    try std.testing.expect(runs >= 2);
 }

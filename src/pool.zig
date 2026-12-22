@@ -69,6 +69,8 @@ const DEFAULT_WARM_SPECS = [_]WarmSpecImpl{
     .{ .bytes = 32 * 1024 * 1024, .count = 2 },
     .{ .bytes = 64 * 1024 * 1024, .count = 2 },
 };
+/// Smallest slab class in `DEFAULT_WARM_SPECS` (64 KiB); single owner for warm-pool minimum budget checks.
+pub const MIN_DEFAULT_WARM_BYTES: usize = DEFAULT_WARM_SPECS[0].bytes;
 pub const MAX_STREAMS: usize = 1;
 comptime {
     // Residency rev 3.0 Rule 9 (V12 / T12): same-stream FIFO reuse relies on a single GPU stream.
@@ -161,13 +163,14 @@ const BucketEntry = struct {
     lru_seq: u64,
 };
 
-/// Fault every 16 KiB VM page of a host-visible unified-memory buffer so request #1 hits zero
-/// macOS zero-fill page faults.
-fn touchBufferPages(buf: buffer.Buffer) void {
+/// Fault every host VM page of a host-visible unified-memory buffer so request #1 hits zero
+/// OS zero-fill page faults.
+fn touchBufferPages(buf: buffer.Buffer, page_size: usize) void {
     const ptr = buf.ptr orelse return;
     if (buf.len == 0) return;
+    const stride = if (page_size > 0) page_size else WARM_PAGE_STRIDE;
     var off: usize = 0;
-    while (off < buf.len) : (off += WARM_PAGE_STRIDE) {
+    while (off < buf.len) : (off += stride) {
         const vp: *volatile u8 = @ptrCast(ptr + off);
         vp.* = 0;
     }
@@ -986,7 +989,10 @@ pub const SlabPool = struct {
 
                 self.buckets[cidx].ensureUnusedCapacity(self.allocator, 1) catch break :outer;
 
-                var buf = buffer.Buffer.allocWithHoldContext(self.dev, slab_bytes, self.alloc_hold_ctx) catch break :outer;
+                var buf = if (self.dev.info.backend == .cuda)
+                    buffer.Buffer.allocDomainWithHoldContext(self.dev, slab_bytes, .unified_shared, self.alloc_hold_ctx) catch break :outer
+                else
+                    buffer.Buffer.allocWithHoldContext(self.dev, slab_bytes, self.alloc_hold_ctx) catch break :outer;
                 const actual_bytes = buf.len;
                 if (actual_bytes > cap - warmed or
                     actual_bytes > self.max_pool_bytes - self.live_pooled_bytes)
@@ -995,7 +1001,7 @@ pub const SlabPool = struct {
                     break;
                 }
 
-                touchBufferPages(buf);
+                touchBufferPages(buf, self.dev.pageSize() catch WARM_PAGE_STRIDE);
 
                 if (self.tryRegisterSlabResidencyLocked(&buf)) {
                     residency_dirty = true;
@@ -1083,7 +1089,7 @@ pub const SlabPool = struct {
                     rc = -1;
                     continue;
                 };
-            touchBufferPages(buf);
+            touchBufferPages(buf, self.dev.pageSize() catch WARM_PAGE_STRIDE);
             if (self.tryRegisterSlabResidencyLocked(&buf)) {
                 residency_dirty = true;
             }

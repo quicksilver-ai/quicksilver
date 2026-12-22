@@ -1615,7 +1615,8 @@ fn collectQuickpackManifestLicense(
         try report.addFinding(child_path, trimmed, false, waived);
     }
 
-    // W1: record and ignore any `licenses.waive` / `license_policy.waive` declared inside a dependency.
+    // W1: record and ignore any `licenses.waive` / `license_policy.waive` declared inside a
+    // dependency's own manifest (never reads the root consumer policy, which LG-3 confines).
     if (is_dependency) {
         const pol_val = rm.get("licenses") orelse rm.get("license_policy");
         if (pol_val) |pv| {
@@ -2494,11 +2495,18 @@ fn collectCopyrightLines(
 }
 
 /// Notices text for a lock with no entries (no package folder to open).
-pub fn generateNoticesEmpty(allocator: Allocator, project_name: []const u8, project_version: []const u8) ![]u8 {
+pub fn generateNoticesEmpty(allocator: Allocator, project_name: []const u8, project_version: ?[]const u8) ![]u8 {
+    if (project_version) |ver| {
+        return std.fmt.allocPrint(
+            allocator,
+            "# Third-Party Software Notices\n\nGenerated automatically by `quickpack` (`qpk`) for **{s}@{s}**.\n\n_No third-party dependencies locked._\n",
+            .{ project_name, ver },
+        );
+    }
     return std.fmt.allocPrint(
         allocator,
-        "# Third-Party Software Notices\n\nGenerated automatically by `quickpack` (`qpk`) for **{s}@{s}**.\n\n_No third-party dependencies locked._\n",
-        .{ project_name, project_version },
+        "# Third-Party Software Notices\n\nGenerated automatically by `quickpack` (`qpk`) for **{s}**.\n\n_No third-party dependencies locked._\n",
+        .{project_name},
     );
 }
 
@@ -2532,7 +2540,7 @@ pub fn generateNotices(
     io: std.Io,
     st: *const store.Store,
     project_name: []const u8,
-    project_version: []const u8,
+    project_version: ?[]const u8,
     entries: []const NoticeEntryInput,
 ) ![]u8 {
     _ = io;
@@ -2541,10 +2549,16 @@ pub fn generateNotices(
     const w = &aw.writer;
 
     try w.writeAll("# Third-Party Software Notices\n\n");
-    try w.print("Generated automatically by `quickpack` (`qpk`) for **{s}@{s}**.\n\n", .{
-        project_name,
-        project_version,
-    });
+    if (project_version) |ver| {
+        try w.print("Generated automatically by `quickpack` (`qpk`) for **{s}@{s}**.\n\n", .{
+            project_name,
+            ver,
+        });
+    } else {
+        try w.print("Generated automatically by `quickpack` (`qpk`) for **{s}**.\n\n", .{
+            project_name,
+        });
+    }
 
     if (entries.len == 0) {
         try w.writeAll("_No third-party dependencies locked._\n");

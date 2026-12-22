@@ -36,8 +36,8 @@ scripts/test-check-kernel-owners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:build-and-t
 scripts/test-check-llm-air-equiv.py	manual	-	air-equiv	Unit test for scripts/check-llm-air-equiv.py; wired in AIR equivalence Step B
 scripts/test-consumer-fixture.sh	ci:ci.yml:build-and-test-macos	always	ci	-
 scripts/test-cuda-recipe.sh	manual	-	cuda-rdna	Parked with CUDA/RDNA scope deferral (requires CUDA hardware / recipe target)
-scripts/test-mg1-core-graph.sh	ci:ci.yml:build-and-test-macos	push	ci	-
-scripts/test-mg1-resolved-graph.sh	ci:ci.yml:build-and-test-macos	push	ci	-
+scripts/test-mg1-core-graph.sh	ci:ci.yml:mg1-selftests	always	ci	-
+scripts/test-mg1-resolved-graph.sh	ci:ci.yml:mg1-selftests	always	ci	-
 scripts/test-package-qpk.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-acceptance.sh	ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-argv.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
@@ -51,7 +51,7 @@ scripts/test-qpk-metal.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,
 scripts/test-qpk-migration.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-notices-symlink.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-optional-read-class.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
-scripts/test-qpk-patch-differential.py	ci:ci.yml:build-and-test-macos	push	quickpack	-
+scripts/test-qpk-patch-differential.py	ci:ci.yml:fsopen-linux	always	quickpack	-
 scripts/test-qpk-patches.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-projects.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-receipts.py	ci:release-qpk.yml:stage	always	quickpack	-
