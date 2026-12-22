@@ -9,8 +9,8 @@ changes bytes.
 
   parity.py <mlx-c checkout> <oracle stage>  run both providers (scripts/abi/oracle.sh) and compare
   parity.py --compile <mlx-c checkout>       syntax-check parity.c with the rendered table
-  parity.py --check                          check the table and the test map (no GPU)
-  parity.py --write                          rewrite docs/METAL-TESTS.tsv
+  parity.py --check                          check the table and the test map in memory (no GPU)
+  parity.py --print                          print the per-symbol test map TSV to stdout
 """
 import hashlib
 import io
@@ -188,9 +188,9 @@ DECIMAL = re.compile(r'0|[1-9][0-9]*')  # ASCII only, no leading zero: C would r
 MAX_SEED, MAX_ELEMENTS = 2**31 - 1, 2**26
 
 
-def load_table():
-    text = TABLE.read_bytes().decode()  # not read_text(), which turns \r\n into \n
-    fail = lambda msg: sys.exit(f'{TABLE.name}: {msg}')
+def load_table(path=TABLE):
+    text = Path(path).read_bytes().decode()  # not read_text(), which turns \r\n into \n
+    fail = lambda msg: sys.exit(f'{Path(path).name}: {msg}')
     if '\r' in text or not text.endswith('\n') or '\n\n' in text:
         fail('lines end in \\n, with no \\r and no blank line')
     lines = text[:-1].split('\n')
@@ -430,24 +430,6 @@ rows = load_table()
 ids = [r['id'] for r in rows]
 ledger = load_ledger(ids)
 host_dependent = load_host_dependent(set(ids), known_red_ids=frozenset(ledger))
-test_map = root/'docs/METAL-TESTS.tsv'
-if sys.argv[1:] == ['--write']:
-    test_map.write_text(inventory(rows))
-    sys.exit(0)
-if test_map.read_text() != inventory(rows):
-    sys.exit('Stale test map. Review new cases and run scripts/abi/parity.py --write')
-if sys.argv[1:] == ['--check']:
-    # Exercise boundary conditions even in jobs without a GPU.
-    require_coverage(244, 256)
-    require_coverage(247, 260)
-    for count, total in [(243, 256), (243, 250), (246, 260)]:
-        try:
-            require_coverage(count, total)
-        except SystemExit:
-            continue
-        sys.exit(f'Coverage gate accepted regression {count}/{total}')
-    print(f'{len(rows)} static parity test-map rows checked (no device parity run). All native exports have test call sites. Static coverage guard passed.')
-    sys.exit(0)
 
 
 def records(stream):
@@ -871,48 +853,77 @@ def ledger_selftest():
                 print(f'selftest {name}: caught: {exit}')
 
 
-if sys.argv[1:] == ['--selftest']:
-    selftest()
-    ledger_selftest()
-    sys.exit(0)
-
-with tempfile.TemporaryDirectory() as path:
-    tmp=Path(path)
-    # Wrap the real calls after including the provider headers. Record even
-    # macro-expanded scalar accessors, but never count unexecuted branches.
-    (tmp/'trace.inc').write_text('\n'.join(
-        f'#define {name}(...) (fprintf(stderr,"TRACE {name}\\n"), {name}(__VA_ARGS__))'
-        for name in sorted(native))+'\n')
-    (tmp/'cases.inc').write_text(render(rows))
-    if sys.argv[1]=='--compile':
-        subprocess.run(['clang','-std=c11','-Wall','-Werror','-fsyntax-only','-I'+sys.argv[2],
-                        '-I'+str(tmp),str(here/'parity.c')],check=True)
+if __name__ == '__main__':
+    test_map_text = inventory(rows)
+    if sys.argv[1:] == ['--print']:
+        try:
+            sys.stdout.write(test_map_text)
+            sys.stdout.flush()
+        except BrokenPipeError:
+            pass
         sys.exit(0)
-    stock=Path(sys.argv[2]).resolve()
-    # The stock side is a stage from scripts/abi/oracle.sh; its record names the wheel, the mlx-c
-    # profile and commit, and every applied patch.
-    if not (stock/'oracle.txt').is_file():
-        sys.exit(f'{stock} has no oracle.txt: build it with scripts/abi/oracle.sh')
-    print((stock/'oracle.txt').read_text(), end='')
-    # The providers run with no tuning variables, so a local run tests what CI tests.
-    tuning = sorted(k for k in os.environ if re.match(r'(QUICKSILVER|QS|MLX)_', k))
-    print('Stripped from the provider env:', ', '.join(tuning) or 'nothing')
-    child_env = dict({k: v for k, v in os.environ.items() if k not in tuning}, QUICKSILVER_MATH_ORDER='mlx')
-    ref,stock_calls,stock_device=run(tmp,stock/'include',stock/'lib','mlxc')
-    actual,native_calls,native_device=run(tmp,Path(sys.argv[1]).resolve(),root/'zig-out/lib','quicksilver')
-    print(f'mlxc device: {stock_device}\nquicksilver device: {native_device}')
-    failed, known = compare(ref, actual, stock_device, native_device)
-    both = stock_calls & native_calls
-    print(f'Executed on both providers: {len(both)}/{len(native)} ({len(both)/len(native):.2%})')
-    print('Unreached:', ', '.join(f'{n} ({UNCALLABLE[n]})' for n in sorted(native - both)) or 'none')
-    if native - both != set(UNCALLABLE):
-        sys.exit(f'Every export runs on both providers except {sorted(UNCALLABLE)}; '
-                 f'unreached: {sorted(native - both)}')
-    mapped = {line.split('\t')[0] for line in test_map.read_text().splitlines()
-              if 'stock comparison' in line.split('\t')[1]} & native
-    if mapped != both:
-        sys.exit(f'Execution and coverage map disagree: {sorted(mapped ^ both)}')
-    lines_out, fail = run_verdict(failed, known, actual, ledger)
-    for line in lines_out:
-        print(line)
-    sys.exit(fail)
+    if sys.argv[1:] == ['--check']:
+        # Exercise boundary conditions even in jobs without a GPU.
+        require_coverage(244, 256)
+        require_coverage(247, 260)
+        for count, total in [(243, 256), (243, 250), (246, 260)]:
+            try:
+                require_coverage(count, total)
+            except SystemExit:
+                continue
+            sys.exit(f'Coverage gate accepted regression {count}/{total}')
+        print(f'{len(rows)} static parity test-map rows checked (no device parity run). All native exports have test call sites. Static coverage guard passed.')
+        sys.exit(0)
+    if sys.argv[1:] == ['--selftest']:
+        selftest()
+        ledger_selftest()
+        sys.exit(0)
+    if len(sys.argv) == 3 and sys.argv[1] == '--compile':
+        with tempfile.TemporaryDirectory() as path:
+            tmp = Path(path)
+            (tmp/'trace.inc').write_text('\n'.join(
+                f'#define {name}(...) (fprintf(stderr,"TRACE {name}\\n"), {name}(__VA_ARGS__))'
+                for name in sorted(native))+'\n')
+            (tmp/'cases.inc').write_text(render(rows))
+            subprocess.run(['clang','-std=c11','-Wall','-Werror','-fsyntax-only','-I'+sys.argv[2],
+                            '-I'+str(tmp),str(here/'parity.c')],check=True)
+        sys.exit(0)
+    if len(sys.argv) != 3 or sys.argv[1].startswith('-'):
+        sys.exit('usage: parity.py [--check | --print | --selftest | --compile <mlx-c> | <mlx-c> <oracle>]')
+
+    with tempfile.TemporaryDirectory() as path:
+        tmp=Path(path)
+        # Wrap the real calls after including the provider headers. Record even
+        # macro-expanded scalar accessors, but never count unexecuted branches.
+        (tmp/'trace.inc').write_text('\n'.join(
+            f'#define {name}(...) (fprintf(stderr,"TRACE {name}\\n"), {name}(__VA_ARGS__))'
+            for name in sorted(native))+'\n')
+        (tmp/'cases.inc').write_text(render(rows))
+        stock=Path(sys.argv[2]).resolve()
+        # The stock side is a stage from scripts/abi/oracle.sh; its record names the wheel, the mlx-c
+        # profile and commit, and every applied patch.
+        if not (stock/'oracle.txt').is_file():
+            sys.exit(f'{stock} has no oracle.txt: build it with scripts/abi/oracle.sh')
+        print((stock/'oracle.txt').read_text(), end='')
+        # The providers run with no tuning variables, so a local run tests what CI tests.
+        tuning = sorted(k for k in os.environ if re.match(r'(QUICKSILVER|QS|MLX)_', k))
+        print('Stripped from the provider env:', ', '.join(tuning) or 'nothing')
+        child_env = dict({k: v for k, v in os.environ.items() if k not in tuning}, QUICKSILVER_MATH_ORDER='mlx')
+        ref,stock_calls,stock_device=run(tmp,stock/'include',stock/'lib','mlxc')
+        actual,native_calls,native_device=run(tmp,Path(sys.argv[1]).resolve(),root/'zig-out/lib','quicksilver')
+        print(f'mlxc device: {stock_device}\nquicksilver device: {native_device}')
+        failed, known = compare(ref, actual, stock_device, native_device)
+        both = stock_calls & native_calls
+        print(f'Executed on both providers: {len(both)}/{len(native)} ({len(both)/len(native):.2%})')
+        print('Unreached:', ', '.join(f'{n} ({UNCALLABLE[n]})' for n in sorted(native - both)) or 'none')
+        if native - both != set(UNCALLABLE):
+            sys.exit(f'Every export runs on both providers except {sorted(UNCALLABLE)}; '
+                     f'unreached: {sorted(native - both)}')
+        mapped = {line.split('\t')[0] for line in test_map_text.splitlines()[1:]
+                  if 'stock comparison' in line.split('\t')[1]} & native
+        if mapped != both:
+            sys.exit(f'Execution and coverage map disagree: {sorted(mapped ^ both)}')
+        lines_out, fail = run_verdict(failed, known, actual, ledger)
+        for line in lines_out:
+            print(line)
+        sys.exit(fail)
