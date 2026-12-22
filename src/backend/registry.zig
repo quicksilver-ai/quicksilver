@@ -1,4 +1,4 @@
-//! Dynamic Backend Extension Registry & C ABI Bridge (`QS_BACKEND_ABI_VERSION = 3`).
+//! Dynamic Backend Extension Registry & C ABI Bridge (`QS_BACKEND_ABI_VERSION = 4`).
 //!
 //! Enables every GPU engine backend (`quickmetal`, `quickcuda`, `quickrdna4`,
 //! `quickhip`) to be packaged, distributed, and installed independently via `quickpack`
@@ -31,7 +31,7 @@ const ReplayPatchTensor = hal.ReplayPatchTensor;
 const CmdCompletedFn = hal.CmdCompletedFn;
 const VTable = hal.VTable;
 
-pub const QS_BACKEND_ABI_VERSION: u32 = 3;
+pub const QS_BACKEND_ABI_VERSION: u32 = 4;
 
 pub const QS_BACKEND_CONFIG_FLAG_EAGER_V2: u32 = hal.BACKEND_CONFIG_FLAG_EAGER_V2;
 
@@ -96,6 +96,9 @@ pub const QsBackendCompiledKernel = extern struct {
     raw: ?*anyopaque = null,
     max_threads_per_block: u32 = 0,
     warp_size: u32 = 0,
+    written_slots: u32 = 0,
+    has_written_slots: u8 = 0,
+    _pad: [3]u8 = @splat(0),
 };
 
 pub const QS_BACKEND_FN_CONSTANT_BOOL: u8 = 0;
@@ -421,7 +424,7 @@ fn validatePluginVTableWithImage(
     return kind;
 }
 
-/// Versioned C ABI entry-point symbol exported by every ABI-3 backend plugin.
+/// Versioned copy-out C ABI entry-point symbol exported by every ABI-3+ backend plugin.
 pub const INIT_SYMBOL_V3: [:0]const u8 = "qs_backend_plugin_init_v3";
 /// Legacy ABI-2 unversioned entry-point symbol: checked ONLY for presence (never cast or called)
 /// so pre-v3 plugins fail cleanly with `PluginAbiMismatch` instead of crashing on the old 2-arg ABI.
@@ -489,13 +492,6 @@ var g_first_failure: ?LoadFailure = null;
 threadlocal var tl_diag_buf: [MAX_DISCOVERY_DIAG_BYTES]u8 = @splat(0);
 threadlocal var tl_last_load_diag_buf: [MAX_DISCOVERY_DIAG_BYTES]u8 = @splat(0);
 threadlocal var tl_last_load_diag_len: usize = 0;
-threadlocal var tl_last_load_kind: ?BackendKind = null;
-threadlocal var tl_expected_kind: ?BackendKind = null;
-
-fn clearLastLoadDiag() void {
-    tl_last_load_diag_len = 0;
-    tl_last_load_kind = null;
-}
 
 fn sanitizeDiagInPlace(buf: *[MAX_DISCOVERY_DIAG_BYTES]u8, len: usize) []const u8 {
     const n = @min(len, MAX_DISCOVERY_DIAG_BYTES - 1);
@@ -526,13 +522,23 @@ fn appendTruncatedPath(out: *[MAX_DISCOVERY_DIAG_BYTES]u8, prefix_len: usize, pa
     return sanitizeDiagInPlace(out, total);
 }
 
-fn setLastLoadDiag(kind: ?BackendKind, prefix: []const u8, path: []const u8) []const u8 {
+fn publishLastLoadDiag(diag: []const u8) void {
+    const n = @min(diag.len, MAX_DISCOVERY_DIAG_BYTES - 1);
+    if (n > 0) @memcpy(tl_last_load_diag_buf[0..n], diag[0..n]);
+    const clean = sanitizeDiagInPlace(&tl_last_load_diag_buf, n);
+    tl_last_load_diag_len = clean.len;
+}
+
+fn formatDiagInto(out: *[MAX_DISCOVERY_DIAG_BYTES]u8, prefix: []const u8, path: []const u8) []const u8 {
     const max_len = MAX_DISCOVERY_DIAG_BYTES - 1;
     const p_len = @min(prefix.len, max_len);
-    @memcpy(tl_last_load_diag_buf[0..p_len], prefix[0..p_len]);
-    const diag = appendTruncatedPath(&tl_last_load_diag_buf, p_len, path);
+    @memcpy(out[0..p_len], prefix[0..p_len]);
+    return appendTruncatedPath(out, p_len, path);
+}
+
+fn setLastLoadDiag(prefix: []const u8, path: []const u8) []const u8 {
+    const diag = formatDiagInto(&tl_last_load_diag_buf, prefix, path);
     tl_last_load_diag_len = diag.len;
-    tl_last_load_kind = kind;
     return diag;
 }
 
@@ -680,7 +686,7 @@ fn mapInitRc(rc: c_int) Error {
                 "backend plugin returned unknown init return code rc={d} (PluginAbiMismatch)",
                 .{rc},
             ) catch "backend plugin returned unknown init return code (PluginAbiMismatch)";
-            _ = setLastLoadDiag(null, msg, "");
+            _ = setLastLoadDiag(msg, "");
             break :blk Error.PluginAbiMismatch;
         },
     };
@@ -753,7 +759,7 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
             if (rc != QS_BACKEND_INIT_OK) return mapInitRc(rc);
             // §8.1: OK with a null device handle is an ABI violation (never silently report NoMetalDevice).
             const dev_handle = raw orelse {
-                _ = setLastLoadDiag(kind, "backend plugin device_init_default returned OK with null handle (PluginAbiMismatch)", "");
+                _ = setLastLoadDiag("backend plugin device_init_default returned OK with null handle (PluginAbiMismatch)", "");
                 return Error.PluginAbiMismatch;
             };
             if (kind == .metal) {
@@ -798,7 +804,7 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
                         "backend plugin Metal language version mismatch (PluginAbiMismatch, host_lang_ver=0x{x} plugin_api_version=0x{x})",
                         .{ lang_ver, info.api_version },
                     ) catch "backend plugin Metal language version mismatch (PluginAbiMismatch)";
-                    _ = setLastLoadDiag(kind, msg, "");
+                    _ = setLastLoadDiag(msg, "");
                     return Error.PluginAbiMismatch;
                 }
                 out_info.* = info;
@@ -907,13 +913,19 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
             if (f(dev, @backingInt(lang), src.ptr, src.len, fn_z.ptr, @backingInt(mm), &ck) != 0) {
                 return Error.PipelineCompileFailed;
             }
+            const raw = ck.raw orelse return Error.PipelineCompileFailed;
+            if (ck.has_written_slots > 1) {
+                if (c.kernel_release) |rel| rel(raw);
+                return Error.PluginAbiMismatch;
+            }
             return .{
-                .raw = ck.raw orelse return Error.PipelineCompileFailed,
+                .raw = raw,
                 .max_threads_per_block = ck.max_threads_per_block,
                 .warp_size = ck.warp_size,
-                // ABI v2 QsBackendCompiledKernel does not carry static threadgroup memory length;
+                // ABI v4 QsBackendCompiledKernel does not carry static threadgroup memory length;
                 // set explicitly to null so occupancy-floor gates fail closed.
                 .static_tg_memory_bytes = null,
+                .written_slots = if (ck.has_written_slots != 0) ck.written_slots else null,
             };
         }
         fn callKernelCompileFc(dev: *anyopaque, lang: KernelLanguage, src: []const u8, fn_z: [:0]const u8, mm: MathMode, fc: *const hal.FnConstants) Error!CompiledKernel {
@@ -921,15 +933,21 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
             const f = slotFn(c) orelse return missing_err;
             const cs = fc.slice();
             var ck: QsBackendCompiledKernel = .{};
-            const raw: ?[*]const QsBackendFnConstant = if (cs.len == 0) null else @ptrCast(cs.ptr);
-            if (f(dev, @backingInt(lang), src.ptr, src.len, fn_z.ptr, @backingInt(mm), raw, @intCast(cs.len), &ck) != 0) {
+            const raw_cs: ?[*]const QsBackendFnConstant = if (cs.len == 0) null else @ptrCast(cs.ptr);
+            if (f(dev, @backingInt(lang), src.ptr, src.len, fn_z.ptr, @backingInt(mm), raw_cs, @intCast(cs.len), &ck) != 0) {
                 return Error.PipelineCompileFailed;
             }
+            const raw = ck.raw orelse return Error.PipelineCompileFailed;
+            if (ck.has_written_slots > 1) {
+                if (c.kernel_release) |rel| rel(raw);
+                return Error.PluginAbiMismatch;
+            }
             return .{
-                .raw = ck.raw orelse return Error.PipelineCompileFailed,
+                .raw = raw,
                 .max_threads_per_block = ck.max_threads_per_block,
                 .warp_size = ck.warp_size,
                 .static_tg_memory_bytes = null,
+                .written_slots = if (ck.has_written_slots != 0) ck.written_slots else null,
             };
         }
         fn callEventValue(ev: *anyopaque) u64 {
@@ -1219,7 +1237,14 @@ fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldT
             const lang = std.enums.fromInt(KernelLanguage, lang_u) orelse return -1;
             const mm = std.enums.fromInt(MathMode, mm_i) orelse return -1;
             const ck = hal_fn(d, lang, src_slice, std.mem.span(fn_z), mm) catch return -1;
-            out_k.* = .{ .raw = ck.raw, .max_threads_per_block = ck.max_threads_per_block, .warp_size = ck.warp_size };
+            out_k.* = .{
+                .raw = ck.raw,
+                .max_threads_per_block = ck.max_threads_per_block,
+                .warp_size = ck.warp_size,
+                .written_slots = ck.written_slots orelse 0,
+                .has_written_slots = if (ck.written_slots != null) 1 else 0,
+                ._pad = @splat(0),
+            };
             return 0;
         }
         fn callKernelCompileFc(d_opt: ?*anyopaque, lang_u: u8, src_opt: ?[*]const u8, src_len: usize, fn_z_opt: ?[*:0]const u8, mm_i: i32, cs_opt: ?[*]const QsBackendFnConstant, n_cs: u32, out_k_opt: ?*QsBackendCompiledKernel) callconv(.c) c_int {
@@ -1240,7 +1265,14 @@ fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldT
                 fc.put(.{ .index = c.index, .kind = c_kind, .value = c.value }) catch return -1;
             }
             const ck = hal_fn(d, lang, src_slice, std.mem.span(fn_z), mm, &fc) catch return -1;
-            out_k.* = .{ .raw = ck.raw, .max_threads_per_block = ck.max_threads_per_block, .warp_size = ck.warp_size };
+            out_k.* = .{
+                .raw = ck.raw,
+                .max_threads_per_block = ck.max_threads_per_block,
+                .warp_size = ck.warp_size,
+                .written_slots = ck.written_slots orelse 0,
+                .has_written_slots = if (ck.written_slots != null) 1 else 0,
+                ._pad = @splat(0),
+            };
             return 0;
         }
         fn callEventValue(e_opt: ?*anyopaque) callconv(.c) u64 {
@@ -1485,50 +1517,99 @@ comptime {
     }
 }
 
-/// Infers the backend kind from a library path's basename (`.dylib` / `.so`).
-pub fn inferBackendKindFromPath(path: []const u8) ?BackendKind {
-    const basename = if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| path[slash + 1 ..] else path;
-    const suffix = if (std.mem.endsWith(u8, basename, ".dylib"))
-        ".dylib"
-    else if (std.mem.endsWith(u8, basename, ".so"))
-        ".so"
-    else
-        builtin.target.dynamicLibSuffix();
-    return backendKindForLibFilename(basename, suffix);
+fn isNumericVersionSuffix(tail: []const u8) bool {
+    if (tail.len == 0) return false;
+    var it = std.mem.splitScalar(u8, tail, '.');
+    while (it.next()) |part| {
+        if (part.len == 0) return false;
+        for (part) |ch| {
+            if (ch < '0' or ch > '9') return false;
+        }
+    }
+    return true;
 }
 
-/// Dynamically load a backend extension shared library (`.dylib` / `.so`) exporting
-/// `qs_backend_plugin_init_v3` and register its host-copied `QsBackendVTable` into the active registry.
-///
-/// Plugin boundary contract (#896):
-/// 1. Opens and pins image base via `plugin_boundary.open(path_z)`.
-/// 2. Looks up ONLY `qs_backend_plugin_init_v3`. If absent but legacy `qs_backend_plugin_init` is
-///    present, refuses immediately with `PluginAbiMismatch` without ever calling the legacy symbol.
-/// 3. Validates `qs_backend_plugin_init_v3` via `plugin_boundary.acceptCode` BEFORE calling (B01).
-/// 4. Invokes copy-out `qs_backend_plugin_init_v3(&vt_copy, sizeof, &written, &abi_ver)` into a zeroed
-///    host buffer so the host never reads plugin-owned vtable or string pointers (B03/B05/B06/B08/B15).
-/// 5. Validates `written`, `abi_ver`, `struct_size`, inline NUL-terminated `name`/`version`, fallible
-///    `kind` enum, mandatory slots, and `plugin_boundary.acceptCode` on every non-null function slot (B09).
-pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
-    clearLastLoadDiag();
-    const expected_kind = tl_expected_kind;
-    const inferred_kind = inferBackendKindFromPath(path_z);
-    const pre_abi_kind = expected_kind orelse inferred_kind;
+/// Single parser for backend plugin library names/paths (#943).
+/// Extracts the basename and accepts `.dylib`, `.so`, and `.so.N[.M...]` on every OS,
+/// resolving the stem through the backend catalog (`hal.catalog.byLibStem`).
+pub fn kindOfLibName(name_or_path: []const u8) ?BackendKind {
+    const basename = if (std.mem.lastIndexOfScalar(u8, name_or_path, '/')) |slash|
+        name_or_path[slash + 1 ..]
+    else
+        name_or_path;
+    const stem: []const u8 = if (std.mem.endsWith(u8, basename, ".dylib"))
+        basename[0 .. basename.len - ".dylib".len]
+    else if (std.mem.endsWith(u8, basename, ".so"))
+        basename[0 .. basename.len - ".so".len]
+    else if (std.mem.indexOf(u8, basename, ".so.")) |so_idx| blk: {
+        const ver_tail = basename[so_idx + ".so.".len ..];
+        if (!isNumericVersionSuffix(ver_tail)) return null;
+        break :blk basename[0..so_idx];
+    } else return null;
+    const entry = hal.catalog.byLibStem(stem) orelse return null;
+    return BackendKind.fromCatalogKind(entry.kind);
+}
 
-    const image = plugin_boundary.open(path_z) catch return Error.PluginLoadFailed;
+fn failBackendLoad(
+    declared: BackendKind,
+    local_diag: *[MAX_DISCOVERY_DIAG_BYTES]u8,
+    prefix: []const u8,
+    path_z: [:0]const u8,
+    err: Error,
+) Error {
+    const diag = formatDiagInto(local_diag, prefix, path_z);
+    recordLoadFailureWithDiag(declared, diag, err);
+    publishLastLoadDiag(diag);
+    return err;
+}
+
+fn failBackendLoadDefault(
+    declared: BackendKind,
+    local_diag: *[MAX_DISCOVERY_DIAG_BYTES]u8,
+    path_z: [:0]const u8,
+    err: Error,
+) Error {
+    const diag = formatLoadFailureDiag(local_diag, err, path_z);
+    recordLoadFailureWithDiag(declared, diag, err);
+    publishLastLoadDiag(diag);
+    return err;
+}
+
+/// Dynamically load a backend extension shared library (`.dylib` / `.so` / `.so.N[.M...]`)
+/// exporting `qs_backend_plugin_init_v3` and register its host-copied `QsBackendVTable`.
+///
+/// Single owner of backend-kind attribution (#943):
+/// 1. Declares `declared = kindOfLibName(path_z)` BEFORE `open`. Unknown library names return
+///    `Error.UnknownBackendLibrary` to the caller only (never recorded as a discovery failure).
+/// 2. Always validates `vt_copy.kind == declared` (`PluginAbiMismatch` on disagreement).
+/// 3. Records every load/ABI/validation failure under `declared` using a local diagnostic buffer
+///    (so nested loads inside `init` cannot leak diagnostics). `AlreadyLoaded` is returned
+///    without recording a failure. Success clears only `declared`'s failure record.
+pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
+    var local_diag: [MAX_DISCOVERY_DIAG_BYTES]u8 = @splat(0);
+    const declared = kindOfLibName(path_z) orelse {
+        const diag = formatLoadFailureDiag(&local_diag, Error.UnknownBackendLibrary, path_z);
+        publishLastLoadDiag(diag);
+        return Error.UnknownBackendLibrary;
+    };
+
+    const image = plugin_boundary.open(path_z) catch {
+        return failBackendLoadDefault(declared, &local_diag, path_z, Error.PluginLoadFailed);
+    };
     const sym = plugin_boundary.lookupSymbol(image, INIT_SYMBOL_V3) orelse {
         // Presence check only: never cast or call the legacy 2-arg ABI-2 init symbol.
         const has_legacy = plugin_boundary.lookupSymbol(image, LEGACY_INIT_SYMBOL_V2) != null;
         plugin_boundary.closeUnused(image);
         if (has_legacy) {
-            _ = setLastLoadDiag(
-                pre_abi_kind,
-                "ABI 2 plugin: rebuild against QS_BACKEND_ABI_VERSION 3 (PluginAbiMismatch): ",
+            return failBackendLoad(
+                declared,
+                &local_diag,
+                "ABI 2 plugin: rebuild against QS_BACKEND_ABI_VERSION 4 (PluginAbiMismatch): ",
                 path_z,
+                Error.PluginAbiMismatch,
             );
-            return Error.PluginAbiMismatch;
         }
-        return Error.PluginLoadFailed;
+        return failBackendLoadDefault(declared, &local_diag, path_z, Error.PluginLoadFailed);
     };
     // B01: verify `qs_backend_plugin_init_v3` is executable code inside THIS opened image (never a
     // dependent library or data symbol) strictly BEFORE calling it.
@@ -1540,8 +1621,7 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
             "backend plugin init symbol failed acceptCode (PluginAbiMismatch, addr=0x{x} image_base=0x{x} host_abi={d}; rebuild plugin or remove it): ",
             .{ @intFromPtr(sym), image.base, QS_BACKEND_ABI_VERSION },
         ) catch "backend plugin init symbol failed acceptCode (PluginAbiMismatch): ";
-        _ = setLastLoadDiag(pre_abi_kind, prefix, path_z);
-        return Error.PluginAbiMismatch;
+        return failBackendLoad(declared, &local_diag, prefix, path_z, Error.PluginAbiMismatch);
     }
 
     const init_fn: QsBackendPluginInitFn = @ptrCast(@alignCast(sym));
@@ -1559,8 +1639,7 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
             "backend plugin init failed (PluginAbiMismatch, rc={d} plugin_abi={d} host_abi={d}; rebuild plugin or remove it): ",
             .{ init_rc, abi_ver, QS_BACKEND_ABI_VERSION },
         ) catch "backend plugin init failed (PluginAbiMismatch): ";
-        _ = setLastLoadDiag(pre_abi_kind, prefix, path_z);
-        return Error.PluginAbiMismatch;
+        return failBackendLoad(declared, &local_diag, prefix, path_z, Error.PluginAbiMismatch);
     }
     if (abi_ver != QS_BACKEND_ABI_VERSION) {
         var pbuf: [320]u8 = undefined;
@@ -1569,8 +1648,7 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
             "backend plugin ABI mismatch (PluginAbiMismatch, plugin_abi={d} host_abi={d} host_size={d}; rebuild plugin or remove it): ",
             .{ abi_ver, QS_BACKEND_ABI_VERSION, host_size },
         ) catch "backend plugin ABI mismatch (PluginAbiMismatch): ";
-        _ = setLastLoadDiag(pre_abi_kind, prefix, path_z);
-        return Error.PluginAbiMismatch;
+        return failBackendLoad(declared, &local_diag, prefix, path_z, Error.PluginAbiMismatch);
     }
     plugin_boundary.acceptStruct(QsBackendVTable, written, abi_ver, QS_BACKEND_ABI_VERSION) catch {
         var pbuf: [320]u8 = undefined;
@@ -1579,31 +1657,30 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
             "backend plugin written size mismatch (PluginAbiMismatch, out_written={d} host_size={d} host_abi={d}; rebuild plugin or remove it): ",
             .{ written, host_size, QS_BACKEND_ABI_VERSION },
         ) catch "backend plugin written size mismatch (PluginAbiMismatch): ";
-        _ = setLastLoadDiag(pre_abi_kind, prefix, path_z);
-        return Error.PluginAbiMismatch;
+        return failBackendLoad(declared, &local_diag, prefix, path_z, Error.PluginAbiMismatch);
     };
 
-    const reported_kind: ?BackendKind = std.enums.fromInt(BackendKind, vt_copy.kind);
-    const diag_kind = expected_kind orelse inferred_kind orelse reported_kind;
     var vdiag: [MAX_DISCOVERY_DIAG_BYTES]u8 = @splat(0);
-    // Validates struct_size, inline NUL-terminated name/version, kind, mandatory slots, and B09
-    // `acceptCode` on every non-null slot inside THIS opened plugin image.
-    const kind = validatePluginVTableWithImage(&vt_copy, expected_kind, image, &vdiag) catch |err| {
+    // Validates struct_size, inline NUL-terminated name/version, kind == declared, mandatory slots,
+    // and B09 `acceptCode` on every non-null slot inside THIS opened plugin image.
+    const kind = validatePluginVTableWithImage(&vt_copy, declared, image, &vdiag) catch |err| {
         const vmsg = std.mem.sliceTo(&vdiag, 0);
         var pbuf: [MAX_DISCOVERY_DIAG_BYTES]u8 = undefined;
         const prefix = std.fmt.bufPrint(&pbuf, "{s}: ", .{vmsg}) catch "backend plugin validation failed (PluginAbiMismatch): ";
-        _ = setLastLoadDiag(diag_kind, prefix, path_z);
-        return err;
+        return failBackendLoad(declared, &local_diag, prefix, path_z, err);
     };
+    std.debug.assert(kind == declared);
 
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
-    const idx = @backingInt(kind);
+    const idx = @backingInt(declared);
     if (g_c_vtable_loaded[idx].load(.acquire)) {
+        publishLastLoadDiag("");
         return Error.AlreadyLoaded;
     }
-    commitLoadedVTableLocked(kind, &vt_copy, image.handle);
-    return kind;
+    commitLoadedVTableLocked(declared, &vt_copy, image.handle);
+    publishLastLoadDiag("");
+    return declared;
 }
 
 /// Test-only seam to reset discovery state so a test can re-run discovery against a new
@@ -1673,11 +1750,9 @@ pub fn lastDiscoveryError() []const u8 {
     return "";
 }
 
-/// Diagnostic for the recorded load failure on `kind` (falling back to the most recent
-/// discovery error if `kind` itself has no recorded failure).
+/// Diagnostic for the recorded load failure on `kind`, or empty if `kind` has no failure.
 pub fn lastDiscoveryErrorFor(kind: BackendKind) []const u8 {
-    if (kindFailureDiag(@backingInt(kind))) |d| return d;
-    return lastDiscoveryError();
+    return kindFailureDiag(@backingInt(kind)) orelse "";
 }
 
 /// True when a discovered plugin for `kind` failed to load.
@@ -1692,20 +1767,13 @@ pub fn loadFailureError(kind: BackendKind) ?Error {
     return kindFailureErr(@backingInt(kind));
 }
 
-/// Maps a recognized backend extension library filename to its backend kind.
-pub fn backendKindForLibFilename(name: []const u8, suffix: []const u8) ?BackendKind {
-    if (!std.mem.endsWith(u8, name, suffix)) return null;
-    const stem = name[0 .. name.len - suffix.len];
-    const entry = hal.catalog.byLibStem(stem) orelse return null;
-    return BackendKind.fromCatalogKind(entry.kind);
-}
-
-/// Returns `true` if `name` matches one of the recognized modular backend extension library filenames
-/// (`libquickmetal`, `libquickcuda`, `libquickrdna4`, `libquickhip`, with or without `lib` prefix,
-/// or `libquicksilver_backend_<metal|cuda|rdna4|hip>`) for the given shared-library `suffix` (`.dylib` or `.so`).
-/// Explicitly rejects generic `libquickrdna.{dylib,so}` so only RDNA 4 (`quickrdna4`) extensions are discovered.
+/// Returns `true` if bare filename `name` matches a recognized modular backend library
+/// with the exact shared-library `suffix` (`.dylib` or `.so`) for directory scanning.
+/// Delegates stem/kind parsing to `kindOfLibName`.
 pub fn isBackendLibFilename(name: []const u8, suffix: []const u8) bool {
-    return backendKindForLibFilename(name, suffix) != null;
+    if (std.mem.indexOfScalar(u8, name, '/') != null) return false;
+    if (!std.mem.endsWith(u8, name, suffix)) return false;
+    return kindOfLibName(name) != null;
 }
 
 fn lessThanBackendName(_: void, a: []u8, b: []u8) bool {
@@ -1751,7 +1819,7 @@ fn scanBackendDir(dir_path: []const u8, is_store: bool) usize {
 
     var count: usize = 0;
     for (names.items) |name| {
-        const expected_kind = backendKindForLibFilename(name, suffix) orelse continue;
+        const declared_kind = kindOfLibName(name) orelse continue;
         @memcpy(path_buf[0..dir_path.len], dir_path);
         path_buf[dir_path.len] = '/';
         @memcpy(path_buf[dir_path.len + 1 .. dir_path.len + 1 + name.len], name);
@@ -1762,33 +1830,23 @@ fn scanBackendDir(dir_path: []const u8, is_store: bool) usize {
         else
             fsopen.checkLoadableInDir(allocator, dir.fd, name, .{ .source = .entry, .max_bytes = std.math.maxInt(usize) });
         if (check_res) |_| {} else |_| {
-            recordLoadFailure(expected_kind, full_z, Error.PluginLoadFailed);
+            recordLoadFailure(declared_kind, full_z, Error.PluginLoadFailed);
             continue;
         }
-        tl_expected_kind = expected_kind;
-        defer tl_expected_kind = null;
-        if (loadBackendPlugin(full_z)) |loaded_kind| {
-            _ = loaded_kind;
+        if (loadBackendPlugin(full_z)) |_| {
             count += 1;
         } else |err| {
             if (err == Error.AlreadyLoaded) {
                 std.log.warn("backend discovery skipped '{s}': {t}", .{ full_z, err });
-            } else {
-                const detail = lastLoadError();
-                if (detail.len > 0) {
-                    recordLoadFailureWithDiag(tl_last_load_kind orelse expected_kind, detail, err);
-                } else {
-                    recordLoadFailure(expected_kind, full_z, err);
-                }
             }
         }
     }
     return count;
 }
 
-/// Installs or clears a dynamic C-bridge VTable for `kind` (test seam for exercising the
-/// dlopen-free dynamic trampoline without loading a shared library).
+/// Installs or clears a dynamic C-bridge VTable for `kind` (comptime-gated to test builds).
 pub fn registerCBridgeForTest(kind: BackendKind, c_vt: ?*const QsBackendVTable) void {
+    if (comptime !@import("builtin").is_test) @compileError("registerCBridgeForTest is test-only");
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
     if (c_vt) |vt| {
@@ -1867,23 +1925,9 @@ pub fn loadedBackendName(kind: BackendKind) ?[]const u8 {
     return null;
 }
 
-/// Shared loader for C-ABI (`qs_backend_load`) and `cBackendLoad`: delegates to
-/// `loadBackendPlugin` and records non-`AlreadyLoaded` failures against the inferred
-/// `BackendKind` so built-in fallbacks stay blocked per the VL-E1 R12 contract.
-pub fn loadBackendPluginRecorded(path_z: [:0]const u8) Error!BackendKind {
-    return loadBackendPlugin(path_z) catch |err| {
-        if (err != Error.AlreadyLoaded) {
-            const detail = lastLoadError();
-            const kind = tl_last_load_kind orelse inferBackendKindFromPath(path_z);
-            if (detail.len > 0) {
-                recordLoadFailureWithDiag(kind, detail, err);
-            } else {
-                recordLoadFailure(kind, path_z, err);
-            }
-        }
-        return err;
-    };
-}
+/// Alias of `loadBackendPlugin`, which is the single owner of backend-kind declaration
+/// and failure recording (#943).
+pub const loadBackendPluginRecorded = loadBackendPlugin;
 
 // ── C ABI Helpers (exported via `src/mlx_compat/c_abi.zig` in `libquicksilver`) ──
 

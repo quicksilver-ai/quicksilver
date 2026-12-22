@@ -7,7 +7,7 @@ repo_root=$(cd "$(dirname "$0")/../../.." && pwd)
 source "$repo_root/scripts/ci/test-lib.sh"
 qpk=${1:?absolute qpk executable}
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'chmod -R u+rwx "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
 unset QPK_RECIPES
 export QUICKSILVER_ENDPOINT=cpu
 reject() {
@@ -1045,5 +1045,203 @@ grep -Fq "$two_proj_real/.quickpack/backends/libbe1.$scan_suffix" log
 grep -Fq "$two_proj_real/.quickpack/backends/be1/libbe1.$scan_suffix" log
 grep -Fq "$two_proj_real/.quickpack/backends/libbe2.$scan_suffix" log
 grep -Fq "$two_proj_real/.quickpack/backends/be2/libbe2.$scan_suffix" log
+
+# ── #1086: single-owner locked-package store reads (Rows 1-4, Cases A-E) ────────
+# Fixture for Rows 1, 2, and 4: libs/fixture with LICENSE, data, and a cpu entrypoint.
+mkdir -p "$work/store1086/upstream" "$work/store1086/outside/libs/fixture" "$work/store1086/home"
+export QUICKPACK_HOME="$work/store1086/home"
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/store1086/LICENSE"
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/store1086/upstream/LICENSE"
+printf 'fixture-data\n' > "$work/store1086/upstream/data"
+cat > "$work/store1086/upstream/quickpack.yaml" <<'YAML'
+package:
+  name: fixture
+  version: 0.1.0
+  license: MIT
+entrypoints:
+  cpu:
+    library: data
+YAML
+printf 'MIT License\nCopyright 2026 OUTSIDE-1086\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/store1086/outside/libs/fixture/LICENSE"
+printf 'outside\n' > "$work/store1086/outside/libs/fixture/data"
+cat > "$work/store1086/quickpack.yaml" <<'YAML'
+package:
+  name: demo1086
+  version: 0.1.0
+  license: MIT
+scripts:
+  hello: echo RAN-1086
+libs:
+  fixture:
+    source: path
+    path: upstream
+YAML
+cd "$work/store1086"
+"$qpk" install --endpoint cpu --device apple-m4
+cp -Rp .quickpack "$work/store1086-clean-store"
+
+restore_1086_store() {
+    chmod -R u+rwx .quickpack 2>/dev/null || true
+    rm -rf .quickpack
+    cp -Rp "$work/store1086-clean-store" .quickpack
+}
+
+assert_scan_row12() {
+    case_label=$1
+    want_rule=$2
+    for target in "." ".quickpack"; do
+        reject_code 2 "$qpk" scan --endpoint cpu --device apple-m4 "$target"
+        grep -Fq "qpk scan:" log
+        grep -Fq "HIGH" log
+        grep -Fq ".quickpack/libs/fixture ($want_rule)" log || {
+            echo "FAIL [#1086 $case_label scan $target]: missing HIGH ($want_rule) for .quickpack/libs/fixture" >&2
+            cat log >&2
+            exit 1
+        }
+    done
+}
+
+assert_resolve_run_refuse() {
+    case_label=$1
+    reject "$qpk" resolve --endpoint cpu --device apple-m4 fixture
+    grep -Fq "qpk resolve:" log
+    grep -Fq ".quickpack/libs/fixture" log
+    reject "$qpk" run --endpoint cpu --device apple-m4 hello
+    grep -Fq "qpk run:" log
+    grep -Fq ".quickpack/libs/fixture" log
+    grep -Fq "PathEscape" log
+    if grep -Fq "RAN-1086" log || grep -Fq "OUTSIDE-1086" log; then
+        echo "FAIL [#1086 $case_label]: qpk run executed or leaked outside text" >&2
+        exit 1
+    fi
+}
+
+# Case A: package folder is a symlink.
+rm -rf .quickpack/libs/fixture
+ln -s "$work/store1086/outside/libs/fixture" .quickpack/libs/fixture
+assert_scan_row12 "case-A-pkg-symlink" "path-escape"
+assert_resolve_run_refuse "case-A-pkg-symlink"
+restore_1086_store
+
+# Case B: .quickpack/libs kind folder is a symlink.
+rm -rf .quickpack/libs
+ln -s "$work/store1086/outside/libs" .quickpack/libs
+assert_scan_row12 "case-B-kind-symlink" "path-escape"
+assert_resolve_run_refuse "case-B-kind-symlink"
+restore_1086_store
+
+# Case C: package folder is a regular file.
+rm -rf .quickpack/libs/fixture
+printf 'not-a-directory\n' > .quickpack/libs/fixture
+assert_scan_row12 "case-C-pkg-file" "path-escape"
+assert_resolve_run_refuse "case-C-pkg-file"
+restore_1086_store
+
+# Cases D and E: mode 000 on package folder and on inner file (non-root only; root prints INCOMPLETE).
+if [ "$(id -u)" -ne 0 ]; then
+    # Case D: package folder at mode 000.
+    chmod 000 .quickpack/libs/fixture
+    assert_scan_row12 "case-D-pkg-chmod000" "store-unreadable"
+    for cmd_desc in \
+        "verify|verify --endpoint cpu --device apple-m4" \
+        "licenses|licenses --endpoint cpu --device apple-m4" \
+        "notices|notices --endpoint cpu --device apple-m4" \
+        "path|path fixture" \
+        "resolve|resolve --endpoint cpu --device apple-m4 fixture" \
+        "run|run --endpoint cpu --device apple-m4 hello" \
+        "patch|patch edit fixture data" \
+        "install|install --frozen --endpoint cpu --device apple-m4"
+    do
+        cmd_name=${cmd_desc%%|*}
+        cmd_args=${cmd_desc#*|}
+        # shellcheck disable=SC2086
+        QPK_DEVICE=apple-m4 reject "$qpk" $cmd_args
+        grep -Fq "qpk $cmd_name:" log || {
+            echo "FAIL [#1086 Row4 CaseD $cmd_name]: missing 'qpk $cmd_name:' prefix" >&2
+            cat log >&2
+            exit 1
+        }
+        grep -Fq "not readable" log || {
+            echo "FAIL [#1086 Row4 CaseD $cmd_name]: missing 'not readable'" >&2
+            cat log >&2
+            exit 1
+        }
+        grep -Fq ".quickpack/libs/fixture" log || {
+            echo "FAIL [#1086 Row4 CaseD $cmd_name]: missing path '.quickpack/libs/fixture'" >&2
+            cat log >&2
+            exit 1
+        }
+    done
+    restore_1086_store
+
+    # Case E: unreadable file inside libs package (data at mode 000; quickpack.yaml at mode 000 for resolve/run).
+    chmod 000 .quickpack/libs/fixture/data
+    assert_scan_row12 "case-E-inner-chmod000" "store-unreadable"
+    for cmd_desc in \
+        "verify|verify --endpoint cpu --device apple-m4" \
+        "licenses|licenses --endpoint cpu --device apple-m4" \
+        "notices|notices --endpoint cpu --device apple-m4" \
+        "patch|patch edit fixture data" \
+        "install|install --frozen --endpoint cpu --device apple-m4"
+    do
+        cmd_name=${cmd_desc%%|*}
+        cmd_args=${cmd_desc#*|}
+        # shellcheck disable=SC2086
+        QPK_DEVICE=apple-m4 reject "$qpk" $cmd_args
+        grep -Fq "qpk $cmd_name:" log || {
+            echo "FAIL [#1086 Row4 CaseE $cmd_name]: missing 'qpk $cmd_name:' prefix" >&2
+            cat log >&2
+            exit 1
+        }
+        grep -Fq "not readable" log || {
+            echo "FAIL [#1086 Row4 CaseE $cmd_name]: missing 'not readable'" >&2
+            cat log >&2
+            exit 1
+        }
+        grep -Fq ".quickpack/libs/fixture" log || {
+            echo "FAIL [#1086 Row4 CaseE $cmd_name]: missing path '.quickpack/libs/fixture'" >&2
+            cat log >&2
+            exit 1
+        }
+    done
+    chmod 644 .quickpack/libs/fixture/data
+    chmod 000 .quickpack/libs/fixture/quickpack.yaml
+    for cmd_desc in \
+        "resolve|resolve --endpoint cpu --device apple-m4 fixture" \
+        "run|run --endpoint cpu --device apple-m4 hello"
+    do
+        cmd_name=${cmd_desc%%|*}
+        cmd_args=${cmd_desc#*|}
+        # shellcheck disable=SC2086
+        reject "$qpk" $cmd_args
+        grep -Fq "qpk $cmd_name:" log
+        grep -Fq "not readable" log
+        grep -Fq ".quickpack/libs/fixture" log
+    done
+    restore_1086_store
+
+    # Row 3: one unreadable wired backend package + one tampered libs package ->
+    # BOTH `qpk scan .` and `qpk scan .quickpack` MUST still report `digest-mismatch` for libs!
+    cd "$work/scan589"
+    export QUICKPACK_HOME="$work/scan589/home"
+    chmod 000 .quickpack/backends/be/be.c
+    printf 'TAMPERED-1086\n' >> .quickpack/libs/p/p.txt
+    for target in "." ".quickpack"; do
+        reject_code 2 "$qpk" scan "$target"
+        grep -Fq ".quickpack/backends/be (store-unreadable)" log || {
+            echo "FAIL [#1086 Row3 $target]: missing store-unreadable for wired backend" >&2
+            cat log >&2
+            exit 1
+        }
+        grep -Fq ".quickpack/libs/p (digest-mismatch)" log || {
+            echo "FAIL [#1086 Row3 $target]: unreadable wired backend suppressed digest-mismatch for libs/p" >&2
+            cat log >&2
+            exit 1
+        }
+    done
+    chmod 644 .quickpack/backends/be/be.c
+else
+    echo "INCOMPLETE [#1086 Rows 1-4 Cases D/E and Row 3]: skipped mode-000 checks because uid=0"
+fi
 
 echo "Store path owner policy checks passed"

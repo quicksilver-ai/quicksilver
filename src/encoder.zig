@@ -383,11 +383,15 @@ pub const CommandBuffer = struct {
                 @compileError("CommandBuffer.begin is test-only; use Context.beginCommandBuffer or beginWithHoldContext");
             }
         }
+        const S = struct {
+            var test_ledger = @import("device_facts.zig").MemoryLedger.init(std.math.maxInt(u64));
+        };
         const hc = try HoldContext.createForQueue(
             stream.raw,
             stream.vt.residencyAdd,
             stream.vt.residencyRemove,
             stream.vt.residencyCommit,
+            &S.test_ledger,
         );
         defer hc.unref();
         return beginWithHoldContextImpl(stream, unretained, hc, false);

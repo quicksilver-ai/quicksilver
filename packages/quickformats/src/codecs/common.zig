@@ -67,6 +67,24 @@ pub inline fn safeInvScale(scale: f32) f32 {
     return if (std.math.isFinite(inv)) inv else 0.0;
 }
 
+/// Exact IEEE-754 round-to-nearest-even for `f32` (matches `rintf`, `metal::rint`, `v_rndne_f32`, `qs_rint_rne`).
+pub inline fn rintEvenF32(x: f32) f32 {
+    if (!std.math.isFinite(x)) return x;
+    const ax = @abs(x);
+    if (ax >= 8388608.0) return x;
+    const fl = @floor(ax);
+    const frac = ax - fl;
+    const r = if (frac < 0.5)
+        fl
+    else if (frac > 0.5)
+        fl + 1.0
+    else blk: {
+        const fl_int: u32 = @intFromFloat(fl);
+        break :blk if ((fl_int & 1) == 0) fl else fl + 1.0;
+    };
+    return std.math.copysign(r, x);
+}
+
 /// Safe finite-only quantization helper: sanitizes NaN/Inf to `0.0` before rounding and clamping.
 pub inline fn safeRoundClamp(val: f32, lo: f32, hi: f32) f32 {
     if (!std.math.isFinite(val)) return std.math.clamp(@as(f32, 0.0), lo, hi);

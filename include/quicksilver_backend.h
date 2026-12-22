@@ -1,4 +1,4 @@
-// Quicksilver Dynamic Backend Extension C ABI (`QS_BACKEND_ABI_VERSION = 3`).
+// Quicksilver Dynamic Backend Extension C ABI (`QS_BACKEND_ABI_VERSION = 4`).
 //
 // Every GPU engine backend (`quickmetal`, `quickcuda`, `quickrdna4`,
 // `quickhip`) compiles as an independent shared library (`.dylib` / `.so`) installed
@@ -31,7 +31,7 @@ extern "C" {
 #endif
 
 // Bump QS_BACKEND_ABI_VERSION in the same PR for any change to the invocation contract or layout.
-#define QS_BACKEND_ABI_VERSION 3u
+#define QS_BACKEND_ABI_VERSION 4u
 
 // Configuration flags passed to `device_init_default`.
 // Unknown/reserved bits MUST be refused with `QS_BACKEND_INIT_ERR_CONFIG`.
@@ -144,6 +144,12 @@ typedef struct QsBackendCompiledKernel {
     void* raw;
     uint32_t max_threads_per_block;
     uint32_t warp_size;
+    // Bitmask of buffer binding slots (0..30) with write access reported by backend reflection
+    // when `has_written_slots == 1`. Must be 0 (unavailable / fail-closed) or 1; any other
+    // value is refused with PluginAbiMismatch.
+    uint32_t written_slots;
+    uint8_t has_written_slots;
+    uint8_t _pad[3];
 } QsBackendCompiledKernel;
 
 typedef enum QsBackendFnConstantKind {
@@ -356,6 +362,13 @@ typedef int (*QsBackendPluginInitFn)(
     uint32_t* out_abi_version);
 
 // Core runtime C ABI for loading & querying backend extensions.
+// Naming rule: `path_z`'s basename declares the backend kind before the library is opened.
+// Recognized names are the catalog stems (`libquick<kind>`, `quick<kind>`, or
+// `libquicksilver_backend_<kind>` for kind in {metal, cuda, hip, rdna4}) with suffix
+// `.dylib`, `.so`, or `.so.N[.M...]`. Unrecognized names are refused before `dlopen`
+// (returning -1 with a caller diagnostic, without recording a discovery failure).
+// A library whose `QsBackendVTable.kind` disagrees with its filename's declared kind is
+// refused with `PluginAbiMismatch` and recorded as a load failure under the declared kind.
 int qs_backend_load(const char* path_z);
 int qs_backend_discover(void);
 int qs_backend_is_loaded(uint8_t backend_kind);

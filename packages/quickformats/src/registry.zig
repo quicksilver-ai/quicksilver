@@ -1,4 +1,4 @@
-//! Weight-format registry: the 27 LLM quantization formats, their families,
+//! Weight-format registry: the 28 LLM quantization formats, their families,
 //! block geometry and bit-rates. Pure `std`-only; no codecs live here.
 
 const std = @import("std");
@@ -10,6 +10,7 @@ pub const QuantFamily = enum {
     mlx_affine,
     gguf_kquant,
     awq_nf4_bitnet,
+    activation,
 
     pub fn label(self: QuantFamily) []const u8 {
         return switch (self) {
@@ -19,6 +20,7 @@ pub const QuantFamily = enum {
             .mlx_affine => "MLX Affine",
             .gguf_kquant => "GGUF / llama.cpp",
             .awq_nf4_bitnet => "AWQ / NF4 / BitNet",
+            .activation => "Activation",
         };
     }
 };
@@ -45,8 +47,11 @@ pub const QuantFormat = enum {
     mlx_q4_g32,
     mlx_q3_g64,
     mlx_q2_g64,
-    // GGUF / llama.cpp
+    // GGUF / llama.cpp & RDNA Q8_1 activations
     gguf_q8_0,
+    /// 40-byte F32-scale Q8_1 activation block `{ f32 d, f32 s = d*sum(qs), i8 qs[32] }`
+    /// (distinct from GGUF / llama.cpp's 36-byte F16 `Q8_1` `{ f16 d, f16 s, i8 qs[32] }`).
+    q8_1_f32,
     gguf_q6_k,
     gguf_q5_k,
     gguf_q4_k,
@@ -82,8 +87,9 @@ pub const QuantFormat = enum {
         if (std.mem.eql(u8, s, "mlx_q4_g32") or std.mem.eql(u8, s, "q4_g32")) return .mlx_q4_g32;
         if (std.mem.eql(u8, s, "mlx_q3_g64") or std.mem.eql(u8, s, "q3_g64") or std.mem.eql(u8, s, "mlx_q3")) return .mlx_q3_g64;
         if (std.mem.eql(u8, s, "mlx_q2_g64") or std.mem.eql(u8, s, "q2_g64") or std.mem.eql(u8, s, "mlx_q2")) return .mlx_q2_g64;
-        // GGUF / llama.cpp
+        // GGUF / llama.cpp & RDNA Q8_1 activations
         if (std.mem.eql(u8, s, "gguf_q8_0") or std.mem.eql(u8, s, "q8_0") or std.mem.eql(u8, s, "Q8_0")) return .gguf_q8_0;
+        if (std.mem.eql(u8, s, "q8_1_f32")) return .q8_1_f32;
         if (std.mem.eql(u8, s, "gguf_q6_k") or std.mem.eql(u8, s, "q6_k") or std.mem.eql(u8, s, "Q6_K")) return .gguf_q6_k;
         if (std.mem.eql(u8, s, "gguf_q5_k") or std.mem.eql(u8, s, "q5_k") or std.mem.eql(u8, s, "q5_k_m") or std.mem.eql(u8, s, "Q5_K_M")) return .gguf_q5_k;
         if (std.mem.eql(u8, s, "gguf_q4_k") or std.mem.eql(u8, s, "q4_k") or std.mem.eql(u8, s, "q4_k_m") or std.mem.eql(u8, s, "Q4_K_M")) return .gguf_q4_k;
@@ -104,6 +110,7 @@ pub const QuantFormat = enum {
             .hint8_h256, .hint4l_g16_h256, .hint4m_g32_h256 => .hint_hadamard,
             .mlx_q8_g64, .mlx_q6_g64, .mlx_q4_g64, .mlx_q4_g32, .mlx_q3_g64, .mlx_q2_g64 => .mlx_affine,
             .gguf_q8_0, .gguf_q6_k, .gguf_q5_k, .gguf_q4_k, .gguf_q4_0, .gguf_q3_k, .gguf_q2_k => .gguf_kquant,
+            .q8_1_f32 => .activation,
             .awq_int4_g128, .nf4_g64, .bitnet_i2_s => .awq_nf4_bitnet,
         };
     }
@@ -118,7 +125,7 @@ pub const QuantFormat = enum {
             .hint8_h256, .hint4l_g16_h256, .hint4m_g32_h256 => 256,
             .mlx_q8_g64, .mlx_q6_g64, .mlx_q4_g64, .mlx_q3_g64, .mlx_q2_g64 => 64,
             .mlx_q4_g32 => 32,
-            .gguf_q8_0, .gguf_q4_0 => 32,
+            .gguf_q8_0, .q8_1_f32, .gguf_q4_0 => 32,
             .gguf_q6_k, .gguf_q5_k, .gguf_q4_k, .gguf_q3_k, .gguf_q2_k => 256,
             .awq_int4_g128 => 128,
             .nf4_g64 => 64,
@@ -145,6 +152,7 @@ pub const QuantFormat = enum {
             .mlx_q3_g64 => 28, // 24B + 2B + 2B
             .mlx_q2_g64 => 20, // 16B + 2B + 2B
             .gguf_q8_0 => 34, // 2B f16 d + 32B i8
+            .q8_1_f32 => 40, // 4B f32 d + 4B f32 s + 32B i8 qs (distinct from 36B f16 GGUF Q8_1)
             .gguf_q6_k => 210, // 128B ql + 64B qh + 16B scales + 2B f16 d
             .gguf_q5_k => 176, // 2B d + 2B dmin + 12B scales + 32B qh + 128B qs
             .gguf_q4_k => 144, // 2B d + 2B dmin + 12B scales + 128B qs

@@ -116,7 +116,7 @@ Environment variables automatically injected by `qpk run`:
   1. Rejects path traversal (`..`, leading `/`, `.git/`, symlink escape via `lstat`/`realpath`).
   2. Runs the paranoid security scanner on every `.patch` / overlay file **before** applying.
   3. Re-runs the paranoid security scanner AND fail-closed license compliance check on the **post-patch** dependency tree **after** applying.
-  4. Computes the post-patch SHA-256 and locks every patch's `{ path, sha256 }` in `quickpack.lock` so `qpk verify` catches tampered patches or modified files bit-for-bit.
+  4. Records each patch file in `quickpack.lock` so `qpk verify` catches tampered patches or modified files bit-for-bit. The [patching guide](https://github.com/quicksilver-ai/quicksilver/blob/main/docs/QUICKPACK-PATCHES.md) owns the patch rules and the lock record.
 
 ---
 
@@ -157,7 +157,7 @@ Before running ANY `build` command, loading ANY `.dylib`/`.so`, or invoking `qpk
 
 ### Gate 5 — Check Backend & Entrypoint ABI Boundaries
 - Verify `qpk resolve <dep> --endpoint <ep>` resolves ONLY a safe store-relative `library` path and expected C `symbol` / `shutdown_symbol` identifiers.
-- For Quicksilver GPU backends (`kind: backend`): verify `qs_backend_plugin_init_v3` matches `QS_BACKEND_ABI_VERSION == 3` and only links sanctioned system GPU APIs (`Metal.framework`, `libcuda`).
+- For Quicksilver GPU backends (`kind: backend`): verify `qs_backend_plugin_init_v3` matches `QS_BACKEND_ABI_VERSION == 4` and only links sanctioned system GPU APIs (`Metal.framework`, `libcuda`).
 - For a built `libquickmetal.dylib`, run `zig build metal-plugin-abi-guard` in the Quicksilver checkout, then `zig-out/bin/metal-plugin-abi-guard <plugin-path>`. It loads the plugin into the current host with zero GPU calls, and exits non-zero if the host refuses it (for example with `PluginAbiMismatch`).
 
 ### Gate 6 — Lockfile & Hash Integrity

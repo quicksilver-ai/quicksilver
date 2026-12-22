@@ -178,12 +178,18 @@ fn implLoadYaml(yaml_ptr: ?[*]const u8, yaml_len: usize) AbiError!*QsDeviceHandl
         return error.InvalidArg;
     }
     const alloc = std.heap.c_allocator;
-    const p = yaml.parseProfileYaml(alloc, ptr[0..yaml_len]) catch |err| {
-        Err.setFmt("qs_device_load_yaml: {s}", .{@errorName(err)});
-        return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => error.ParseErr,
-        };
+    var diag: yaml.ProfileDiagnostic = .{};
+    const p = yaml.parseCompleteProfile(alloc, ptr[0..yaml_len], &diag) catch |err| {
+        if (err == error.OutOfMemory) {
+            Err.set("qs_device_load_yaml: out of memory");
+            return error.OutOfMemory;
+        }
+        if (diag.hasMessage()) {
+            Err.setFmt("qs_device_load_yaml: parse failed ({s}: {s})", .{ diag.key(), diag.reason() });
+        } else {
+            Err.setFmt("qs_device_load_yaml: parse failed ({s})", .{@errorName(err)});
+        }
+        return error.ParseErr;
     };
     return wrapProfile(p) catch {
         Err.set("qs_device_load_yaml: out of memory");

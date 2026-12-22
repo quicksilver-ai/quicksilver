@@ -110,8 +110,10 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
     const out_u32 = out_buf.sliceAs(u32, 64).?;
     @memset(out_u32, 0);
 
-    ctx.makeBufferResident(out_buf.raw);
-    ctx.commitResidency();
+    if (ctx.queue.supportsResidency()) {
+        try std.testing.expect(out_buf.tryMakeResident());
+        ctx.commitResidency();
+    }
 
     const test_ticket = qs.op_contract.mintTestTicket();
     {
@@ -164,10 +166,111 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
         try std.testing.expectEqual(@as(u32, 0x2000 + @as(u32, @intCast(i))), out_u32[i]);
     }
 
-    ctx.evictBufferResident(out_buf.raw);
-    ctx.commitResidency();
+    if (ctx.queue.supportsResidency()) {
+        try std.testing.expect(out_buf.evictResidency());
+        ctx.commitResidency();
+    }
 
-    // 6. `lastError()` comes from the plugin image on compile failure (`P001` closed).
+    // 6. Custom `qs_ck_*` Metal kernels (read-only and declared-write) must carry compiled
+    //    `written_slots` reflection across the backend plugin ABI (#1082).
+    {
+        var in_buf = try ctx.allocBuffer(64 * @sizeOf(f32));
+        defer in_buf.deinit();
+        var ck_out_buf = try ctx.allocBuffer(64 * @sizeOf(f32));
+        defer ck_out_buf.deinit();
+        const in_f32 = in_buf.sliceAs(f32, 64).?;
+        const ck_out_f32 = ck_out_buf.sliceAs(f32, 64).?;
+        for (0..64) |i| {
+            in_f32[i] = @floatFromInt(i);
+            ck_out_f32[i] = 0.0;
+        }
+        const in_t = try in_buf.asTensor(&.{64}, .float32);
+        const ck_out_t = try ck_out_buf.asTensor(&.{64}, .float32);
+
+        // 6a. Read-only input (`write_inputs = null`): `written_slots` reflects output slot only.
+        const ro_desc: qs.custom_kernel.KernelDesc = .{
+            .name = "plugin_e2e_ro_add",
+            .input_names = &.{"x"},
+            .output_names = &.{"y"},
+            .source = "uint i = thread_position_in_grid.x; if (i < 64u) y[i] = x[i] + 10.0f;",
+            .write_inputs = 0,
+        };
+        var ro_gen = try qs.custom_kernel.generateSource(std.testing.allocator, ro_desc, &.{in_t}, &.{ck_out_t}, &.{});
+        defer ro_gen.deinit(std.testing.allocator);
+        const ro_pso = try ctx.pipelines.getOrCompile(ctx.dev, ro_gen.source, ro_gen.fn_name_z, .fast);
+        try std.testing.expect(ro_pso.written_slots != null);
+        try std.testing.expectEqual(
+            @as(u32, 0),
+            try qs.custom_kernel.writtenInputsFromPipeline(ro_pso, &.{in_t}, ro_gen.shape_infos),
+        );
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            errdefer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            try qs.custom_kernel.dispatchWithInit(
+                std.testing.allocator,
+                ctx.dev,
+                &ctx.pipelines,
+                &enc,
+                ro_desc,
+                &.{in_t},
+                &.{ck_out_t},
+                &.{},
+                .{ 64, 1, 1 },
+                .{ 64, 1, 1 },
+                null,
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        for (0..64) |i| {
+            try std.testing.expectEqual(@as(f32, @floatFromInt(i)) + 10.0, ck_out_f32[i]);
+        }
+
+        // 6b. Declared-write input (`write_inputs = 0b1`): `written_slots` reflects input slot 0.
+        const rw_desc: qs.custom_kernel.KernelDesc = .{
+            .name = "plugin_e2e_rw_inplace",
+            .input_names = &.{"x"},
+            .output_names = &.{"y"},
+            .source = "uint i = thread_position_in_grid.x; if (i < 64u) { x[i] += 5.0f; y[i] = x[i]; }",
+            .write_inputs = 0b1,
+        };
+        var rw_gen = try qs.custom_kernel.generateSource(std.testing.allocator, rw_desc, &.{in_t}, &.{ck_out_t}, &.{});
+        defer rw_gen.deinit(std.testing.allocator);
+        const rw_pso = try ctx.pipelines.getOrCompile(ctx.dev, rw_gen.source, rw_gen.fn_name_z, .fast);
+        try std.testing.expect(rw_pso.written_slots != null);
+        try std.testing.expectEqual(
+            @as(u32, 0b1),
+            try qs.custom_kernel.writtenInputsFromPipeline(rw_pso, &.{in_t}, rw_gen.shape_infos),
+        );
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            errdefer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            try qs.custom_kernel.dispatchWithInit(
+                std.testing.allocator,
+                ctx.dev,
+                &ctx.pipelines,
+                &enc,
+                rw_desc,
+                &.{in_t},
+                &.{ck_out_t},
+                &.{},
+                .{ 64, 1, 1 },
+                .{ 64, 1, 1 },
+                null,
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        for (0..64) |i| {
+            const want: f32 = @as(f32, @floatFromInt(i)) + 5.0;
+            try std.testing.expectEqual(want, in_f32[i]);
+            try std.testing.expectEqual(want, ck_out_f32[i]);
+        }
+    }
+
+    // 7. `lastError()` comes from the plugin image on compile failure (`P001` closed).
     try std.testing.expectError(
         qs.Error.PipelineCompileFailed,
         ctx.pipelines.getOrCompile(ctx.dev, "kernel void broken( invalid_msl_syntax !!!", "broken", .fast),

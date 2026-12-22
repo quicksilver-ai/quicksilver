@@ -497,6 +497,61 @@ fn commitExternal(a: Allocator, io: std.Io, pending_z: [:0]const u8, external_ta
     }
 }
 
+/// Safely discards pending crash-recovery journal files (`pending`, `journal`, `draft`, `journal.tmp`)
+/// below `cfg.history_rel` without following symlinks and without restoring any prior snapshot.
+/// Validates both `cfg.history_rel` and `cfg.live_rel` safety (matching `openCommon`) BEFORE
+/// deleting any journal files so a refused/symlinked live store fails closed without touching the journal.
+/// Used by `qpk clean` as an escape hatch when an interrupted publish cannot recover.
+pub fn discardPendingJournal(allocator: Allocator, io: std.Io, cfg: JournalConfig) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const history_path = try cfg.historyPathAlloc(a);
+    const live_path = try cfg.livePathAlloc(a);
+
+    const history_present = (fsopen.statOptional(a, cfg.anchor_fd, cfg.history_rel, .{
+        .source = .project,
+        .max_bytes = 0,
+    }, .directory) catch |err| {
+        if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
+        std.debug.print("qpk: cannot use '{s}' ({s})\n", .{ history_path, @errorName(err) });
+        return mapDirOpenErr(err);
+    }) != null;
+
+    _ = fsopen.statOptional(a, cfg.anchor_fd, cfg.live_rel, .{
+        .source = .project,
+        .max_bytes = 0,
+    }, .directory) catch |err| {
+        if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
+        if (history_present and hasPendingRecovery(a, cfg.anchor_fd, cfg.history_rel)) {
+            reportRecoveryRequired(cfg, history_path, live_path, @errorName(err));
+            return error.RecoveryRequired;
+        }
+        std.debug.print("qpk: cannot use '{s}' ({s})\n", .{ live_path, @errorName(err) });
+        return mapDirOpenErr(err);
+    };
+
+    if (!history_present) return;
+
+    var hdir = try fsopen.openDir(a, cfg.anchor_fd, cfg.history_rel, .{
+        .source = .project,
+        .max_bytes = 0,
+    });
+    defer hdir.close();
+
+    for ([_][]const u8{ "pending", "journal", "draft", "journal.tmp" }) |name| {
+        const st_opt = try fsopen.statOptional(a, hdir.fd, name, .{
+            .source = .walk,
+            .max_bytes = 0,
+        }, .file);
+        if (st_opt != null) {
+            const p = try joinPathZ(a, history_path, name);
+            try deleteFileDurable(a, io, p);
+        }
+    }
+}
+
 /// Converges any interrupted transaction below `cfg.anchor_fd` / `cfg.history_rel`.
 /// Verifies the exchanged live generation before committing `pending`; if the
 /// exchanged generation is missing, malformed, or fails verification, restores

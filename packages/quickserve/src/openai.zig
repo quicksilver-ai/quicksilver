@@ -461,7 +461,7 @@ pub fn parseSamplingDefaultsFields(
             };
             if (p <= 0.0 or p > MAX_REPETITION_PENALTY) return .{
                 .status = .bad_request,
-                .message = "'repetition_penalty' must be in (0, 100]",
+                .message = std.fmt.comptimePrint("'repetition_penalty' must be in (0, {d}]", .{@as(u32, @intFromFloat(MAX_REPETITION_PENALTY))}),
                 .err_type = "invalid_request_error",
                 .param = "repetition_penalty",
             };
@@ -950,13 +950,13 @@ pub fn parseCompletionRequest(
         if (v != .null) {
             const lp = parseU32(v) orelse return .{ .err = .{
                 .status = .bad_request,
-                .message = "'logprobs' must be an integer in [0, 5]",
+                .message = std.fmt.comptimePrint("'logprobs' must be an integer in [0, {d}]", .{MAX_COMPLETION_LOGPROBS}),
                 .err_type = "invalid_request_error",
                 .param = "logprobs",
             } };
             if (lp > MAX_COMPLETION_LOGPROBS) return .{ .err = .{
                 .status = .bad_request,
-                .message = "'logprobs' must be <= 5",
+                .message = std.fmt.comptimePrint("'logprobs' must be <= {d}", .{MAX_COMPLETION_LOGPROBS}),
                 .err_type = "invalid_request_error",
                 .param = "logprobs",
             } };

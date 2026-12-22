@@ -366,17 +366,65 @@ pub fn canonicalUnset(comptime f: ScalarField) ScalarFieldType(f) {
     };
 }
 
+pub const DeclareScalarFlag = struct {
+    field: ScalarField,
+    flag: []const u8,
+};
+
+/// Single owner for `quickdevice declare` scalar flag names (#866): drives both the CLI parser
+/// in `main.zig` and validation / diagnostics in `applyDeclareFlags`.
+pub const DECLARE_SCALAR_FLAGS = [_]DeclareScalarFlag{
+    .{ .field = .name, .flag = "--name" },
+    .{ .field = .device_id, .flag = "--device-id" },
+    .{ .field = .chip, .flag = "--chip" },
+    .{ .field = .gpu_family, .flag = "--gpu-family" },
+    .{ .field = .os, .flag = "--os" },
+    .{ .field = .arch, .flag = "--arch" },
+    .{ .field = .vram_gb, .flag = "--vram-gb" },
+    .{ .field = .gpu_cores, .flag = "--gpu-cores" },
+};
+
 pub const DeclareFlags = struct {
     name: ?[]const u8 = null,
     device_id: ?[]const u8 = null,
     chip: ?[]const u8 = null,
     gpu_family: ?[]const u8 = null,
+    os: ?Os = null,
+    arch: ?Arch = null,
     vram_gb: ?u32 = null,
     gpu_cores: ?u32 = null,
     tags: []const []const u8 = &.{},
     features: []const []const u8 = &.{},
     endpoints: []const []const u8 = &.{},
     overrides: []const []const u8 = &.{},
+
+    pub fn getScalar(self: DeclareFlags, comptime f: ScalarField) ?ScalarFieldType(f) {
+        return switch (f) {
+            .name => self.name,
+            .device_id => self.device_id,
+            .chip => self.chip,
+            .gpu_family => self.gpu_family,
+            .os => self.os,
+            .arch => self.arch,
+            .vram_gb => self.vram_gb,
+            .gpu_cores => self.gpu_cores,
+            else => @compileError("field is not in DECLARE_SCALAR_FLAGS: " ++ @tagName(f)),
+        };
+    }
+
+    pub fn setScalar(self: *DeclareFlags, comptime f: ScalarField, val: ScalarFieldType(f)) void {
+        switch (f) {
+            .name => self.name = val,
+            .device_id => self.device_id = val,
+            .chip => self.chip = val,
+            .gpu_family => self.gpu_family = val,
+            .os => self.os = val,
+            .arch => self.arch = val,
+            .vram_gb => self.vram_gb = val,
+            .gpu_cores => self.gpu_cores = val,
+            else => @compileError("field is not in DECLARE_SCALAR_FLAGS: " ++ @tagName(f)),
+        }
+    }
 };
 
 pub const DeclareError = error{
@@ -395,18 +443,10 @@ pub fn applyDeclareFlags(
     flags: DeclareFlags,
     bad_flag_out: ?*[]const u8,
 ) DeclareError!void {
-    const scalar_checks = .{
-        .{ ScalarField.name, flags.name, "--name" },
-        .{ ScalarField.device_id, flags.device_id, "--device-id" },
-        .{ ScalarField.chip, flags.chip, "--chip" },
-        .{ ScalarField.gpu_family, flags.gpu_family, "--gpu-family" },
-        .{ ScalarField.vram_gb, flags.vram_gb, "--vram-gb" },
-        .{ ScalarField.gpu_cores, flags.gpu_cores, "--gpu-cores" },
-    };
-    inline for (scalar_checks) |entry| {
-        if (entry[1]) |val| {
-            if (isUnset(entry[0], val)) {
-                if (bad_flag_out) |out| out.* = entry[2];
+    inline for (DECLARE_SCALAR_FLAGS) |entry| {
+        if (flags.getScalar(entry.field)) |val| {
+            if (isUnset(entry.field, val)) {
+                if (bad_flag_out) |out| out.* = entry.flag;
                 return error.UnsetFlagValue;
             }
         }
@@ -422,9 +462,9 @@ pub fn applyDeclareFlags(
     p.source = .declared;
     defer p.source = prior_source;
 
-    inline for (scalar_checks) |entry| {
-        if (entry[1]) |val| {
-            try p.setField(allocator, entry[0], val, .declared);
+    inline for (DECLARE_SCALAR_FLAGS) |entry| {
+        if (flags.getScalar(entry.field)) |val| {
+            try p.setField(allocator, entry.field, val, .declared);
         }
     }
     for (flags.tags) |t| try p.addTag(allocator, t);

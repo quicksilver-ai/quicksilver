@@ -55,6 +55,7 @@ pub const items = engine_abi.items;
 pub const needs = engine_abi.needs;
 pub const missing = engine_abi.missing;
 pub const refusal = engine_abi.refusal;
+pub const validateSampling = engine_abi.validateSampling;
 
 // Pluggable Model Vtable & Registry re-exports
 pub const model_abi_version = model_vtable.model_abi_version;

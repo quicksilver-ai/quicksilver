@@ -86,12 +86,13 @@ pub fn resolveFlatIndex(sections: []const ChoiceSection, flat_index: usize) ?Cho
 
 /// Render a multi-section choice menu to `writer`.
 /// Every item across sections gets a 1-based flat number (`1..N`) when selectable,
-/// or `[-]` when `selectable == false`. `default_index` (0-based flat index) is tagged `(default)`.
-pub fn renderChoices(
+/// or `[-]` when `selectable == false`. When `default_index` is non-null, that 0-based
+/// flat index is tagged `(default)`.
+pub fn renderChoicesOptional(
     writer: *std.Io.Writer,
     title: []const u8,
     sections: []const ChoiceSection,
-    default_index: usize,
+    default_index: ?usize,
 ) std.Io.Writer.Error!void {
     if (title.len > 0) {
         try writer.print("{s}\n", .{title});
@@ -103,7 +104,7 @@ pub fn renderChoices(
             try writer.print("  {s}:\n", .{sec.heading});
         }
         for (sec.items) |item| {
-            const is_default = (flat == default_index and item.selectable);
+            const is_default = if (default_index) |di| (flat == di and item.selectable) else false;
             if (item.selectable) {
                 try writer.print("    [{d}] {s}", .{ flat + 1, item.label });
                 if (is_default) {
@@ -133,39 +134,64 @@ pub fn renderChoices(
     }
 }
 
-/// Prompt for a choice from `sections` on a TTY, or auto-select `default_index` immediately
-/// when `is_tty == false` without reading from `reader` or blocking.
-pub fn readChoice(
-    reader: *std.Io.Reader,
+/// Render a multi-section choice menu to `writer` with a required `default_index`.
+pub fn renderChoices(
     writer: *std.Io.Writer,
     title: []const u8,
     sections: []const ChoiceSection,
     default_index: usize,
+) std.Io.Writer.Error!void {
+    return renderChoicesOptional(writer, title, sections, default_index);
+}
+
+/// Prompt for a choice from `sections` on a TTY.
+/// - When `default_index` is non-null: empty Enter selects `default_index`, and
+///   `is_tty == false` auto-selects `default_index` without reading `reader`.
+/// - When `default_index` is null: an explicit number is required (empty Enter repeats
+///   the prompt and never selects a row), and `is_tty == false` fails closed with
+///   `error.InvalidDefault`.
+pub fn readChoiceOptional(
+    reader: *std.Io.Reader,
+    writer: *std.Io.Writer,
+    title: []const u8,
+    sections: []const ChoiceSection,
+    default_index: ?usize,
     is_tty: bool,
 ) ReadChoiceError!ChoiceSelection {
     var total_items: usize = 0;
     var selectable_count: usize = 0;
+    var max_selectable_num: usize = 0;
     for (sections) |sec| {
-        total_items += sec.items.len;
         for (sec.items) |it| {
-            if (it.selectable) selectable_count += 1;
+            total_items += 1;
+            if (it.selectable) {
+                selectable_count += 1;
+                max_selectable_num = total_items;
+            }
         }
     }
     if (selectable_count == 0) return error.NoSelectableChoices;
 
-    const default_sel = resolveFlatIndex(sections, default_index) orelse return error.InvalidDefault;
-    if (!sections[default_sel.section_index].items[default_sel.item_index].selectable) {
-        return error.InvalidDefault;
-    }
+    const default_sel_opt: ?ChoiceSelection = if (default_index) |di| blk_def: {
+        const sel = resolveFlatIndex(sections, di) orelse return error.InvalidDefault;
+        if (!sections[sel.section_index].items[sel.item_index].selectable) {
+            return error.InvalidDefault;
+        }
+        break :blk_def sel;
+    } else null;
 
     if (!is_tty) {
-        return default_sel;
+        return default_sel_opt orelse return error.InvalidDefault;
     }
 
-    renderChoices(writer, title, sections, default_index) catch return error.WriteFailed;
+    renderChoicesOptional(writer, title, sections, default_index) catch return error.WriteFailed;
 
     while (true) {
-        writer.print("Select [1-{d}] (default {d}): ", .{ total_items, default_index + 1 }) catch return error.WriteFailed;
+        if (default_index) |di| {
+            writer.print("Select [1-{d}] (default {d}): ", .{ total_items, di + 1 }) catch return error.WriteFailed;
+        } else {
+            writer.print("Pick [1-{d}]: ", .{max_selectable_num}) catch return error.WriteFailed;
+        }
         writer.flush() catch return error.WriteFailed;
 
         const raw_line = reader.takeDelimiter('\n') catch |err| switch (err) {
@@ -182,15 +208,19 @@ pub fn readChoice(
 
         const trimmed = std.mem.trim(u8, raw_line, " \t\r\n");
         if (trimmed.len == 0) {
-            return default_sel;
+            if (default_sel_opt) |default_sel| {
+                return default_sel;
+            }
+            writer.print("Please enter a number between 1 and {d}.\n", .{max_selectable_num}) catch return error.WriteFailed;
+            continue;
         }
 
         const parsed = std.fmt.parseInt(usize, trimmed, 10) catch {
-            writer.print("Invalid choice '{s}'; enter a number between 1 and {d}.\n", .{ trimmed, total_items }) catch return error.WriteFailed;
+            writer.print("Invalid choice '{s}'; enter a number between 1 and {d}.\n", .{ trimmed, max_selectable_num }) catch return error.WriteFailed;
             continue;
         };
         if (parsed == 0 or parsed > total_items) {
-            writer.print("Choice {d} is out of range (1..{d}).\n", .{ parsed, total_items }) catch return error.WriteFailed;
+            writer.print("Choice {d} is out of range (1..{d}).\n", .{ parsed, max_selectable_num }) catch return error.WriteFailed;
             continue;
         }
 
@@ -206,6 +236,19 @@ pub fn readChoice(
         }
         return sel;
     }
+}
+
+/// Prompt for a choice from `sections` on a TTY, or auto-select `default_index` immediately
+/// when `is_tty == false` without reading from `reader` or blocking.
+pub fn readChoice(
+    reader: *std.Io.Reader,
+    writer: *std.Io.Writer,
+    title: []const u8,
+    sections: []const ChoiceSection,
+    default_index: usize,
+    is_tty: bool,
+) ReadChoiceError!ChoiceSelection {
+    return readChoiceOptional(reader, writer, title, sections, default_index, is_tty);
 }
 
 /// Format the single-line startup summary shared by `qsrv` and `qpk`.

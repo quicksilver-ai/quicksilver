@@ -55,7 +55,6 @@ pub const OverlayError = yaml.OverlayError;
 pub const ProfileDiagnostic = yaml.ProfileDiagnostic;
 pub const COMPLETE_PROFILE_MAX_BYTES = yaml.COMPLETE_PROFILE_MAX_BYTES;
 pub const ProfileOverlay = yaml.ProfileOverlay;
-pub const parseProfileYaml = yaml.parseProfileYaml;
 pub const parseCompleteProfile = yaml.parseCompleteProfile;
 pub const validateCompleteProfile = yaml.validateCompleteProfile;
 pub const parseOverlayYaml = yaml.parseOverlayYaml;

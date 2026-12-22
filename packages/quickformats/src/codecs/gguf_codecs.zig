@@ -10,6 +10,12 @@ pub const SYMMETRIC_32_LAYOUT: common.CodecLayout = .{
     .zero_point = .symmetric,
     .transform = .none,
 };
+pub const SYMMETRIC_32_F32_LAYOUT: common.CodecLayout = .{
+    .group_size = 32,
+    .scale_dtype = .f32,
+    .zero_point = .symmetric,
+    .transform = .none,
+};
 pub const SYMMETRIC_256_LAYOUT: common.CodecLayout = .{
     .group_size = 256,
     .scale_dtype = .f16,
@@ -27,10 +33,59 @@ pub const AFFINE_256_LAYOUT: common.CodecLayout = .{
 pub fn layout(fmt: registry.QuantFormat) ?common.CodecLayout {
     return switch (fmt) {
         .gguf_q8_0, .gguf_q4_0 => SYMMETRIC_32_LAYOUT,
+        .q8_1_f32 => SYMMETRIC_32_F32_LAYOUT,
         .gguf_q6_k, .gguf_q3_k => SYMMETRIC_256_LAYOUT,
         .gguf_q5_k, .gguf_q4_k, .gguf_q2_k => AFFINE_256_LAYOUT,
         else => null,
     };
+}
+
+/// 40-byte F32-scale Q8_1 activation block used by RDNA quantized GEMM/GEMV kernels
+/// (32 elements per block: `f32 d`, `f32 s = d * sum(qs)`, `i8 qs[32]`).
+///
+/// Layout difference from llama.cpp / GGUF `Q8_1`:
+/// - llama.cpp / GGUF `Q8_1` (`GgmlType.q8_1`) is 36 bytes: `{ f16 d, f16 s, i8 qs[32] }`.
+/// - `Q8_1F32Block` (`QuantFormat.q8_1_f32`) is 40 bytes (8-byte aligned): `{ f32 d, f32 s, i8 qs[32] }`.
+pub const Q8_1F32Block = extern struct {
+    d: f32,
+    s: f32,
+    qs: [32]i8,
+};
+
+comptime {
+    if (@sizeOf(Q8_1F32Block) != 40) @compileError("Q8_1F32Block must be 40 bytes");
+    if (@offsetOf(Q8_1F32Block, "d") != 0) @compileError("Q8_1F32Block.d offset mismatch");
+    if (@offsetOf(Q8_1F32Block, "s") != 4) @compileError("Q8_1F32Block.s offset mismatch");
+    if (@offsetOf(Q8_1F32Block, "qs") != 8) @compileError("Q8_1F32Block.qs offset mismatch");
+}
+
+/// Quantize 32 `f32` activations into one 40-byte `Q8_1F32Block`:
+/// `d = amax * 0x1.020408p-7f`, `inv = amax > 0 ? (1/amax) * 127 : 0` (0 if non-finite),
+/// `qs[i] = clamp(rint_rne(x[i] * inv), -127, 127)` (non-finite inputs sanitized to 0),
+/// `s = d * sum(qs)`. Bit-exact with `qs_fmt_quant_q8_1_f32` under IEEE `precise` math.
+pub fn quantizeQ8_1F32(src: *const [32]f32) Q8_1F32Block {
+    const amax = common.finiteAmax(src);
+    const inv_127: f32 = @bitCast(@as(u32, 0x3C01_0204)); // 0x1.020408p-7f = (1.0f / 127.0f)
+    const d: f32 = amax * inv_127;
+    const inv_amax = common.safeInvScale(amax);
+    const inv_prod: f32 = if (inv_amax > 0.0) inv_amax * 127.0 else 0.0;
+    const inv: f32 = if (std.math.isFinite(inv_prod)) inv_prod else 0.0;
+
+    var qs: [32]i8 = @splat(0);
+    var sum_q: f32 = 0.0;
+    for (0..32) |i| {
+        const x = if (std.math.isFinite(src[i])) src[i] else 0.0;
+        const q_f = std.math.clamp(common.rintEvenF32(x * inv), -127.0, 127.0);
+        const q_i: i8 = @intFromFloat(q_f);
+        qs[i] = q_i;
+        sum_q += @as(f32, @floatFromInt(q_i));
+    }
+    return .{ .d = d, .s = d * sum_q, .qs = qs };
+}
+
+/// Dequantize one 40-byte `Q8_1F32Block` to 32 `f32` values (`d * qs[i]`).
+pub fn dequantizeQ8_1F32(blk: Q8_1F32Block, dst: *[32]f32) void {
+    for (0..32) |i| dst[i] = @as(f32, @floatFromInt(blk.qs[i])) * blk.d;
 }
 
 pub const GgufQ8_0Block = struct {

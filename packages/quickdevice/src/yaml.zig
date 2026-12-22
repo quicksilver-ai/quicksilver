@@ -79,6 +79,15 @@ pub const ProfileDiagnostic = struct {
     }
 };
 
+const UNSUPPORTED_SCHEMA_VERSION_MSG = std.fmt.comptimePrint(
+    "unsupported schema_version; expected {d}",
+    .{prof.CURRENT_SCHEMA_VERSION},
+);
+
+fn setUnsupportedSchemaVersionDiag(diag: ?*ProfileDiagnostic) void {
+    setDiag(diag, "schema_version", UNSUPPORTED_SCHEMA_VERSION_MSG);
+}
+
 fn setDiag(diag: ?*ProfileDiagnostic, k: []const u8, r: []const u8) void {
     if (diag) |d| d.set(k, r);
 }
@@ -363,7 +372,7 @@ fn parseOverlayYamlWithMode(
                 return mapQsyamlError(e);
             };
             if (v != prof.CURRENT_SCHEMA_VERSION) {
-                setDiag(diag, key, "unsupported schema_version; expected 1");
+                setUnsupportedSchemaVersionDiag(diag);
                 return YamlError.InvalidValue;
             }
             ov.schema_version = v;
@@ -613,7 +622,7 @@ fn parseOverlayYamlWithMode(
 /// - every override key must satisfy `profile.isSafeCIdent` and value `profile.isSafeEnvVal`
 pub fn validateCompleteProfile(p: *const DeviceProfile, diag: ?*ProfileDiagnostic) YamlError!void {
     if (p.schema_version != prof.CURRENT_SCHEMA_VERSION) {
-        setDiag(diag, "schema_version", "unsupported schema_version; expected 1");
+        setUnsupportedSchemaVersionDiag(diag);
         return YamlError.InvalidValue;
     }
     for (p.endpoints) |ep| {
@@ -637,8 +646,9 @@ pub fn validateCompleteProfile(p: *const DeviceProfile, diag: ?*ProfileDiagnosti
     }
 }
 
-/// Single owner for reading complete device profiles (#620, S1).
-/// Called by `quickdevice show/check --file` and `qpk --device <file>`.
+/// Single owner for reading complete device profiles (#620, #866, S1).
+/// Called by `quickdevice show/check/declare --file`, `qpk --device <file>`,
+/// `qs_device_load_yaml`, and `qs_device_load_file`.
 pub fn parseCompleteProfile(
     allocator: Allocator,
     text: []const u8,
@@ -651,15 +661,6 @@ pub fn parseCompleteProfile(
     errdefer p.deinit(allocator);
     try validateCompleteProfile(&p, diag);
     return p;
-}
-
-/// Parses a standalone `quickdevice.yaml` document directly into a `DeviceProfile`
-/// using overlay-mode rules (used by C ABI loaders and `quickdevice declare` reads).
-pub fn parseProfileYaml(allocator: Allocator, text: []const u8) OverlayError!DeviceProfile {
-    var ov = try parseOverlayYaml(allocator, text);
-    defer ov.deinit(allocator);
-    const empty_base: DeviceProfile = .{ .standalone = true };
-    return mergeDeclared(allocator, &empty_base, &ov);
 }
 
 /// Merges a user-declared `ProfileOverlay` on top of a `probed` baseline.
@@ -820,12 +821,11 @@ pub fn mergeDeclaredYaml(
 /// catalog `--device <id>`) onto `probed` through `mergeFrom` + `ScalarField` (#826).
 /// - An explicitly empty/unknown declared fixture (all scalar fields unset and all lists empty,
 ///   e.g. `fixtures/unknown.yaml`) returns a clone of `declared` without inheriting live GPU facts.
-/// - A cross-vendor or cross-OS declaration starts from a clean host-only baseline (preserving
-///   unoverridden host `os`/`os_version`/`arch`/`cpu_cores`) so host GPU features never leak
-///   onto a different vendor's declared device.
-/// - Same-platform declarations merge directly via `mergeFrom(allocator, probed, &ov, .declared)`,
-///   preserving live observed host facts and live `.host`/`.metal` attested feature origins in
-///   one single place.
+/// - Same-platform declarations merge via `mergeFrom` while clearing host `os`/`arch` so
+///   undeclared target OS/architecture values stay `.unknown` (`.missing`) and live
+///   `.host`/`.metal` attested feature origins are preserved in one single place.
+/// - Cross-vendor / cross-OS declarations start from an empty standalone profile so host
+///   OS/arch/CPU facts never leak onto a declared remote device.
 pub fn mergeDeclaredProfile(
     allocator: Allocator,
     probed: *const DeviceProfile,
@@ -898,35 +898,31 @@ pub fn mergeDeclaredProfile(
     const same_hw_platform = same_vendor and same_os;
 
     if (same_hw_platform) {
-        if (!declared_sets_identity) {
-            return mergeFrom(allocator, probed, &ov, .declared);
-        }
-        // Identity fields (classified by `prof.isIdentityField`) travel as one group: if the
-        // declared file sets any of them, drop all probed identity fields before applying the
-        // overlay so live and declared identities never mix.
         var base = try probed.clone(allocator);
         defer base.deinit(allocator);
-        if (declared.standalone) base.standalone = true;
-        inline for (std.enums.values(prof.ScalarField)) |idf| {
-            if (comptime prof.isIdentityField(idf)) {
-                try base.setField(allocator, idf, prof.canonicalUnset(idf), .missing);
+        if (declared_sets_identity) {
+            // Identity fields (classified by `prof.isIdentityField`) travel as one group: if the
+            // declared file sets any of them, drop all probed identity fields before applying the
+            // overlay so live and declared identities never mix.
+            if (declared.standalone) base.standalone = true;
+            inline for (std.enums.values(prof.ScalarField)) |idf| {
+                if (comptime prof.isIdentityField(idf)) {
+                    try base.setField(allocator, idf, prof.canonicalUnset(idf), .missing);
+                }
             }
         }
+        // A declared device never inherits the host's os or arch.
+        try base.setField(allocator, .os, prof.canonicalUnset(.os), .missing);
+        try base.setField(allocator, .arch, prof.canonicalUnset(.arch), .missing);
         return mergeFrom(allocator, &base, &ov, .declared);
     }
 
-    // Cross-vendor / cross-OS declaration: carry only host-level OS/arch/CPU facts as baseline.
+    // Cross-vendor / cross-OS declaration: never copy host os/arch or host OS/CPU facts.
     var host_base: DeviceProfile = .{
         .schema_version = probed.schema_version,
         .standalone = true,
     };
     defer host_base.deinit(allocator);
-    inline for (.{ prof.ScalarField.os, prof.ScalarField.os_version, prof.ScalarField.arch, prof.ScalarField.cpu_cores }) |hf| {
-        const horig = probed.getOrigin(hf);
-        if (horig != .missing) {
-            try host_base.setField(allocator, hf, probed.getField(hf), horig);
-        }
-    }
     return mergeFrom(allocator, &host_base, &ov, .declared);
 }
 
@@ -1070,67 +1066,32 @@ pub fn toJson(allocator: Allocator, p: *const DeviceProfile) ![]u8 {
         try out.append(allocator, ':');
         try writeJsonString(&out, allocator, @tagName(kv.origin));
     }
-    try out.appendSlice(allocator, "}},\n  \"runtime_abi\": ");
-    try writeJsonString(&out, allocator, p.runtime_abi);
-    try out.appendSlice(allocator, ",\n");
+    try out.appendSlice(allocator, "}},\n");
     try appendFmt(&out, allocator, "  \"schema_version\": {d},\n", .{p.schema_version});
 
-    try out.appendSlice(allocator, "  \"name\": ");
-    try writeJsonString(&out, allocator, p.name);
-    try out.appendSlice(allocator, ",\n");
-
-    try out.appendSlice(allocator, "  \"device_id\": ");
-    try writeJsonString(&out, allocator, p.device_id);
-    try out.appendSlice(allocator, ",\n");
-
-    try out.appendSlice(allocator, "  \"chip\": ");
-    try writeJsonString(&out, allocator, p.chip);
-    try out.appendSlice(allocator, ",\n");
-
-    try out.appendSlice(allocator, "  \"vendor\": ");
-    try writeJsonString(&out, allocator, p.vendor.asString());
-    try out.appendSlice(allocator, ",\n");
-
-    try out.appendSlice(allocator, "  \"arch\": ");
-    try writeJsonString(&out, allocator, p.arch.asString());
-    try out.appendSlice(allocator, ",\n");
-
-    try out.appendSlice(allocator, "  \"os\": ");
-    try writeJsonString(&out, allocator, p.os.asString());
-    try out.appendSlice(allocator, ",\n");
-
-    try out.appendSlice(allocator, "  \"gpu_family\": ");
-    try writeJsonString(&out, allocator, p.gpu_family);
-    try out.appendSlice(allocator, ",\n");
+    inline for (std.enums.values(prof.ScalarField)) |f| {
+        const fname = @tagName(f);
+        const val = p.getField(f);
+        const T = prof.ScalarFieldType(f);
+        try appendFmt(&out, allocator, "  \"{s}\": ", .{fname});
+        switch (T) {
+            []const u8 => try writeJsonString(&out, allocator, val),
+            Vendor, Arch, Os => try writeJsonString(&out, allocator, val.asString()),
+            u32, u64 => try appendFmt(&out, allocator, "{d}", .{val}),
+            bool => try out.appendSlice(allocator, if (!p.present(f)) "null" else if (val) "true" else "false"),
+            else => @compileError("unsupported DeviceProfile scalar field type for " ++ fname),
+        }
+        try out.appendSlice(allocator, ",\n");
+    }
 
     try out.appendSlice(allocator, "  \"endpoints\": ");
     try writeJsonStrArray(&out, allocator, p.endpoints);
     try out.appendSlice(allocator, ",\n");
-
-    try appendFmt(&out, allocator, "  \"gpu_cores\": {d},\n", .{p.gpu_cores});
-    try appendFmt(&out, allocator, "  \"cpu_cores\": {d},\n", .{p.cpu_cores});
-    try appendFmt(&out, allocator, "  \"vram_gb\": {d},\n", .{p.vram_gb});
-    try appendFmt(&out, allocator, "  \"page_size\": {d},\n", .{p.page_size});
-    try appendFmt(&out, allocator, "  \"total_memory_bytes\": {d},\n", .{p.total_memory_bytes});
-    try appendFmt(&out, allocator, "  \"max_buffer_bytes\": {d},\n", .{p.max_buffer_bytes});
-    try appendFmt(&out, allocator, "  \"recommended_working_set_bytes\": {d},\n", .{p.recommended_working_set_bytes});
     try appendFmt(&out, allocator, "  \"standalone\": {s},\n", .{if (p.standalone) "true" else "false"});
     try appendFmt(&out, allocator, "  \"narrowed_by\": {{\"max_buffer_bytes\":\"{s}\",\"recommended_working_set_bytes\":\"{s}\"}},\n", .{
         @tagName(p.narrowed_by.max_buffer_bytes),
         @tagName(p.narrowed_by.recommended_working_set_bytes),
     });
-    try appendFmt(&out, allocator, "  \"unified_memory\": {s},\n", .{if (!p.present(.unified_memory)) "null" else if (p.unified_memory) "true" else "false"});
-    try appendFmt(&out, allocator, "  \"memory_bandwidth_gbs\": {d},\n", .{p.memory_bandwidth_gbs});
-    try appendFmt(&out, allocator, "  \"shared_mem_kb\": {d},\n", .{p.shared_mem_kb});
-    try appendFmt(&out, allocator, "  \"max_threads_per_group\": {d},\n", .{p.max_threads_per_group});
-
-    try out.appendSlice(allocator, "  \"driver_version\": ");
-    try writeJsonString(&out, allocator, p.driver_version);
-    try out.appendSlice(allocator, ",\n");
-
-    try out.appendSlice(allocator, "  \"os_version\": ");
-    try writeJsonString(&out, allocator, p.os_version);
-    try out.appendSlice(allocator, ",\n");
 
     try out.appendSlice(allocator, "  \"features\": ");
     try writeJsonStrArray(&out, allocator, p.features);
@@ -1230,7 +1191,11 @@ test "serializeYaml: quotes typed scalars, indicator starts, and control bytes v
 
     // #532: `quickdevice` parses its own `serializeYaml` output through `qsyaml.parse` with zero drift,
     // including `\b` (0x08), `\f` (0x0C), `\t`, `\n`, `\r`, quotes, backslashes, and `\uXXXX` escapes.
-    var parsed_qd = try parseProfileYaml(alloc, emitted);
+    // (Uses overlay parser here because this quoting test intentionally uses non-C-ident override keys `-k` / `0x10`.)
+    var ov_qd = try parseOverlayYaml(alloc, emitted);
+    defer ov_qd.deinit(alloc);
+    const empty_base: DeviceProfile = .{ .standalone = true };
+    var parsed_qd = try mergeDeclared(alloc, &empty_base, &ov_qd);
     defer parsed_qd.deinit(alloc);
     try std.testing.expectEqualStrings("ctrl\x08\x0cname", parsed_qd.name);
     try std.testing.expectEqualStrings("?q", parsed_qd.device_id);
@@ -1248,7 +1213,7 @@ test "serializeYaml: quotes typed scalars, indicator starts, and control bytes v
     try std.testing.expectEqualStrings(emitted, emitted2);
 
     // `\uXXXX` escape in a profile file decodes identically under `quickdevice` and `qsyaml`.
-    var u_prof = try parseProfileYaml(alloc, "schema_version: 1\nname: \"caf\\u00e9\\b\\f\"\n");
+    var u_prof = try parseCompleteProfile(alloc, "schema_version: 1\nname: \"caf\\u00e9\\b\\f\"\n", null);
     defer u_prof.deinit(alloc);
     try std.testing.expectEqualStrings("caf\xc3\xa9\x08\x0c", u_prof.name);
 }

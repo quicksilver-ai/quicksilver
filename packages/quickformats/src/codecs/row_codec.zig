@@ -26,7 +26,7 @@ pub fn interleavedSpec(fmt: QuantFormat) InterleavedSpec {
         .nvfp4 => ocp_mx.NVFP4_LAYOUT,
         .hint8_h256, .hint4l_g16_h256, .hint4m_g32_h256 => hint.HINT_LAYOUT,
         .mlx_q8_g64, .mlx_q6_g64, .mlx_q4_g64, .mlx_q4_g32, .mlx_q3_g64, .mlx_q2_g64 => mlx_affine.layout(fmt).?,
-        .gguf_q8_0, .gguf_q6_k, .gguf_q5_k, .gguf_q4_k, .gguf_q4_0, .gguf_q3_k, .gguf_q2_k => gguf_codecs.layout(fmt).?,
+        .gguf_q8_0, .q8_1_f32, .gguf_q6_k, .gguf_q5_k, .gguf_q4_k, .gguf_q4_0, .gguf_q3_k, .gguf_q2_k => gguf_codecs.layout(fmt).?,
         .awq_int4_g128 => awq_gptq.LAYOUT,
         .nf4_g64 => nf4.LAYOUT,
         .bitnet_i2_s => bitnet.LAYOUT,
@@ -121,6 +121,12 @@ pub fn quantizeRow(fmt: QuantFormat, src: []const f32, dst_bytes: []u8) !usize {
                 const blk = gguf_codecs.quantizeGgufQ8_0(s[0..32]);
                 common.writeU16LE(o[0..2], blk.d_f16);
                 @memcpy(o[2..34], std.mem.sliceAsBytes(&blk.qs));
+            },
+            .q8_1_f32 => {
+                const blk = gguf_codecs.quantizeQ8_1F32(s[0..32]);
+                common.writeF32LE(o[0..4], blk.d);
+                common.writeF32LE(o[4..8], blk.s);
+                @memcpy(o[8..40], std.mem.sliceAsBytes(&blk.qs));
             },
             .gguf_q6_k => {
                 const blk = gguf_codecs.quantizeGgufQ6K(s[0..256]);
@@ -261,6 +267,15 @@ pub fn dequantizeRow(fmt: QuantFormat, src_bytes: []const u8, dst: []f32) !void 
                 var q_i8: [32]i8 = undefined;
                 @memcpy(std.mem.sliceAsBytes(&q_i8), i[2..34]);
                 gguf_codecs.dequantizeGgufQ8_0(&q_i8, scale_h, d[0..32]);
+            },
+            .q8_1_f32 => {
+                var blk: gguf_codecs.Q8_1F32Block = .{
+                    .d = common.readF32LE(i[0..4]),
+                    .s = common.readF32LE(i[4..8]),
+                    .qs = undefined,
+                };
+                @memcpy(std.mem.sliceAsBytes(&blk.qs), i[8..40]);
+                gguf_codecs.dequantizeQ8_1F32(blk, d[0..32]);
             },
             .gguf_q6_k => {
                 var blk: gguf_codecs.GgufQ6KBlock = .{

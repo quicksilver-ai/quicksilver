@@ -166,6 +166,10 @@ pub const Sampling = extern struct {
     frequency_penalty: f32 = 0,
     presence_penalty: f32 = 0,
     logit_bias: Span(Bias) = .{},
+
+    pub fn validate(self: Sampling) Verdict {
+        return validateSampling(self);
+    }
 };
 
 pub const GrammarKind = enum(u8) { json_object, json_schema, regex, choice, ebnf };
@@ -439,6 +443,39 @@ pub fn refusal(have: Caps, need: Caps) ?Verdict {
     return null;
 }
 
+/// Single-owner validation for `Sampling` parameters at the request boundary (`submit`)
+/// and sampler entry points. Refuses non-finite floats, out-of-range parameters, and
+/// malformed `logit_bias` spans with a static `.unsupported` `Verdict` naming the field.
+pub fn validateSampling(s: Sampling) Verdict {
+    if (!std.math.isFinite(s.temperature) or s.temperature < 0.0) {
+        return Verdict.refuse(.unsupported, "sampling.temperature must be finite and >= 0");
+    }
+    if (!std.math.isFinite(s.top_p) or s.top_p <= 0.0 or s.top_p > 1.0) {
+        return Verdict.refuse(.unsupported, "sampling.top_p must be finite and in (0, 1]");
+    }
+    if (!std.math.isFinite(s.min_p) or s.min_p < 0.0 or s.min_p > 1.0) {
+        return Verdict.refuse(.unsupported, "sampling.min_p must be finite and in [0, 1]");
+    }
+    if (!std.math.isFinite(s.repeat_penalty) or s.repeat_penalty <= 0.0) {
+        return Verdict.refuse(.unsupported, "sampling.repeat_penalty must be finite and > 0");
+    }
+    if (!std.math.isFinite(s.frequency_penalty)) {
+        return Verdict.refuse(.unsupported, "sampling.frequency_penalty must be finite");
+    }
+    if (!std.math.isFinite(s.presence_penalty)) {
+        return Verdict.refuse(.unsupported, "sampling.presence_penalty must be finite");
+    }
+    if (s.logit_bias.len > 0 and s.logit_bias.ptr == null) {
+        return Verdict.refuse(.unsupported, "sampling.logit_bias has non-zero len with null ptr");
+    }
+    for (items(Bias, s.logit_bias)) |b| {
+        if (!std.math.isFinite(b.bias)) {
+            return Verdict.refuse(.unsupported, "sampling.logit_bias entries must have finite bias");
+        }
+    }
+    return Verdict.ok;
+}
+
 // ── Compile-time ABI layout verification (64-bit) ────────────────────────────
 
 fn assertLayoutComptime(comptime T: type, comptime expected_size: usize, comptime offsets: anytype) void {
@@ -606,7 +643,6 @@ comptime {
 
 // ── Unit Tests ───────────────────────────────────────────────────────────────
 
-
 fn expectLayout(comptime T: type, size: usize, offsets: anytype) !void {
     try std.testing.expectEqual(size, @sizeOf(T));
     inline for (@typeInfo(@TypeOf(offsets)).@"struct".field_names) |name| {
@@ -677,15 +713,15 @@ test "engine_abi: Caps bit positions and enum tags are pinned" {
     try std.testing.expectEqual(@as(u64, 1 << 2), @as(u64, @bitCast(Caps{ .logprobs = true })));
     try std.testing.expectEqual(@as(u64, 1 << 17), @as(u64, @bitCast(Caps{ .prompt_logprobs = true })));
 
-    try std.testing.expectEqual(@as(u8, 0), @intFromEnum(Threading.own_thread));
-    try std.testing.expectEqual(@as(u8, 1), @intFromEnum(Threading.host_gpu_thread));
-    try std.testing.expectEqual(@as(u8, 4), @intFromEnum(Verdict.Code.failed));
-    try std.testing.expectEqual(@as(u8, 2), @intFromEnum(EventKind.finished));
-    try std.testing.expectEqual(@as(u8, 3), @intFromEnum(Reason.failed));
-    try std.testing.expectEqual(@as(u8, 4), @intFromEnum(GrammarKind.ebnf));
-    try std.testing.expectEqual(@as(u8, 2), @intFromEnum(MediaKind.audio));
-    try std.testing.expectEqual(@as(u8, 1), @intFromEnum(Action.stop));
-    try std.testing.expectEqual(@as(u8, 4), @intFromEnum(Progress.prefill_done));
+    try std.testing.expectEqual(@as(u8, 0), @backingInt(Threading.own_thread));
+    try std.testing.expectEqual(@as(u8, 1), @backingInt(Threading.host_gpu_thread));
+    try std.testing.expectEqual(@as(u8, 4), @backingInt(Verdict.Code.failed));
+    try std.testing.expectEqual(@as(u8, 2), @backingInt(EventKind.finished));
+    try std.testing.expectEqual(@as(u8, 3), @backingInt(Reason.failed));
+    try std.testing.expectEqual(@as(u8, 4), @backingInt(GrammarKind.ebnf));
+    try std.testing.expectEqual(@as(u8, 2), @backingInt(MediaKind.audio));
+    try std.testing.expectEqual(@as(u8, 1), @backingInt(Action.stop));
+    try std.testing.expectEqual(@as(u8, 4), @backingInt(Progress.prefill_done));
     try std.testing.expectEqualStrings("mlx_serve_engine_v1", entry_symbol);
     try std.testing.expectEqualStrings("qs_engine_v1", qs_entry_symbol);
     try std.testing.expectEqual(@as(u32, 1), version);
@@ -731,4 +767,43 @@ test "engine_abi: needs, missing, refusal, Bill, and Engine.contextFor" {
     try std.testing.expect(eng.contextFor() != null);
     eng.size = Engine.min_size;
     try std.testing.expect(eng.contextFor() == null);
+}
+
+test "engine_abi (#471): validateSampling enforces finite ranges and span integrity" {
+    const default_s: Sampling = .{};
+    try std.testing.expect(default_s.validate().isOk());
+    try std.testing.expect((Sampling{ .temperature = 0.0, .top_p = 1e-6, .min_p = 1.0, .repeat_penalty = 0.1, .frequency_penalty = -3.0, .presence_penalty = 3.0 }).validate().isOk());
+
+    const bad_t = (Sampling{ .temperature = std.math.nan(f32) }).validate();
+    try std.testing.expectEqual(Verdict.Code.unsupported, bad_t.code);
+    try std.testing.expect(std.mem.indexOf(u8, items(u8, bad_t.why), "temperature") != null);
+
+    const bad_p = (Sampling{ .top_p = 0.0 }).validate();
+    try std.testing.expectEqual(Verdict.Code.unsupported, bad_p.code);
+    try std.testing.expect(std.mem.indexOf(u8, items(u8, bad_p.why), "top_p") != null);
+
+    const bad_m = (Sampling{ .min_p = -0.1 }).validate();
+    try std.testing.expectEqual(Verdict.Code.unsupported, bad_m.code);
+    try std.testing.expect(std.mem.indexOf(u8, items(u8, bad_m.why), "min_p") != null);
+
+    const bad_r = (Sampling{ .repeat_penalty = 0.0 }).validate();
+    try std.testing.expectEqual(Verdict.Code.unsupported, bad_r.code);
+    try std.testing.expect(std.mem.indexOf(u8, items(u8, bad_r.why), "repeat_penalty") != null);
+
+    const bad_f = (Sampling{ .frequency_penalty = std.math.inf(f32) }).validate();
+    try std.testing.expectEqual(Verdict.Code.unsupported, bad_f.code);
+    try std.testing.expect(std.mem.indexOf(u8, items(u8, bad_f.why), "frequency_penalty") != null);
+
+    const bad_pr = (Sampling{ .presence_penalty = -std.math.inf(f32) }).validate();
+    try std.testing.expectEqual(Verdict.Code.unsupported, bad_pr.code);
+    try std.testing.expect(std.mem.indexOf(u8, items(u8, bad_pr.why), "presence_penalty") != null);
+
+    const bad_null_span = (Sampling{ .logit_bias = .{ .ptr = null, .len = 2 } }).validate();
+    try std.testing.expectEqual(Verdict.Code.unsupported, bad_null_span.code);
+    try std.testing.expect(std.mem.indexOf(u8, items(u8, bad_null_span.why), "logit_bias") != null);
+
+    const nan_bias = [_]Bias{.{ .token = 0, .bias = std.math.nan(f32) }};
+    const bad_bias = (Sampling{ .logit_bias = span(Bias, &nan_bias) }).validate();
+    try std.testing.expectEqual(Verdict.Code.unsupported, bad_bias.code);
+    try std.testing.expect(std.mem.indexOf(u8, items(u8, bad_bias.why), "logit_bias") != null);
 }

@@ -1,6 +1,12 @@
 # Patch a dependency
 
-For a small change to one file, start from a verified install. Run these commands from the project directory, substituting the dependency name and its relative file path.
+**Status:** patching guide for quicksilver-ai/quicksilver main, checked against 539f9af4 on 2026-12-21.
+
+qpk can change files in an installed dependency in two ways. A replacement supplies a whole file. A unified diff changes lines and fails when the original lines change. qpk records the SHA-256 of each patch file in `quickpack.lock`. This page gives the commands and the diff rules that qpk enforces (`packages/quickpack/src/patcher.zig`).
+
+## Replace a file
+
+For a small change to one file, start from a verified install. Run these commands from the project directory. Use your dependency name and the file path relative to the package.
 
 ```sh
 qpk install demo
@@ -11,27 +17,56 @@ qpk install demo
 qpk verify
 ```
 
-Commit the file in `patches/`, `quickpack.yaml` and `quickpack.lock` together. Repeating the edit command preserves your edits. To refresh the replacement, edit that same file and reinstall. A replacement supplies the entire file and can mask changes upstream. Review it against the new version when upgrading.
+`qpk patch edit` copies the file from the installed package to `patches/<name>/<path>`. It refuses if the installed package no longer matches the lock. A repeated edit command keeps your edits and does not copy the file again.
 
-For changes that must fail when the original lines change, generate a unified diff with `git diff` and run `qpk patch add demo fixes.patch`. Reinstall and verify as above. Patches apply in manifest order. If context changes, regenerate the diff against the new source and reinstall.
+Commit the file in `patches/`, `quickpack.yaml` and `quickpack.lock` together. To change the replacement later, edit the same file and reinstall. A replacement supplies the entire file and can hide upstream changes. Compare it with the new upstream version when you upgrade.
+
+## Apply a unified diff
+
+For a change that must fail when the original lines change, write a unified diff and register it with `qpk patch add demo fixes.patch`. Then reinstall and verify as above. Patches apply in manifest order. If the context changes upstream, regenerate the diff against the new source and reinstall.
+
+The patch file must be a regular file inside the project, at most 16 MiB (`MAX_PATCH_BYTES` in `patchsrc.zig`). Before qpk applies a patch or replacement file, it scans the file and blocks it on a HIGH finding.
 
 ## Unified diff format
 
-qpk applies strict `git apply -p1` input. Generate patches with:
+qpk accepts strict `git apply -p1` input. Generate patches with this command:
 
 ```sh
 git -c diff.noprefix=false -c diff.mnemonicPrefix=false diff > fixes.patch
 ```
 
-A file section has `diff --git a/... b/...` headers or a `--- a/...` / `+++ b/...` pair. Paths must use the `a/` and `b/` prefixes; `/dev/null` marks a create or delete. The patcher runs one strict walker over byte-preserving lines (a line includes its `\n`, and `\r` is kept): every context and deleted line must match the file exactly, hunks apply at `old_start` with no offset search or fuzz, and a hunk without trailing context must end at end of file. After a patch, the package tree matches the one `git apply -p1` makes: file bytes, folders, and modes. Deletes remove empty parent folders; a modify keeps the file's mode; a new file gets the default mode.
+A file section starts with a `diff --git a/... b/...` header or a `--- a/...` and `+++ b/...` pair. Paths must use the `a/` and `b/` prefixes. `/dev/null` marks a create or a delete.
 
-The following inputs are refused with a rule id (`R1`-`R9`), the patch line number and an actionable message. These are documented differences where qpk refuses although `git apply` may apply them:
+The patcher reads lines byte for byte. A line includes its `\n`, and qpk keeps any `\r`. These rules apply:
 
-- prefixes other than `a/` and `b/` (`diff.noprefix=true`, `diff.mnemonicPrefix=true`, `diff -ruN orig new`), C-quoted paths (`"..."`; regenerate with `git -c core.quotePath=false diff`), and paths with trailing whitespace — regenerate with the command above;
-- renames, copies, mode changes and binary patches — regenerate without `-M`, `-C` or `--binary`, or split the change;
-- `-U0` hunks without context that are not anchored at the start and end of the file — regenerate with `-U3`;
-- hunk-like lines right after a complete hunk, a blank line between hunks followed by another `@@`, or a patch body line without a final newline.
+- Every context line and deleted line must match the file exactly.
+- A hunk applies at its `old_start`. qpk does no offset search and no fuzz.
+- The `new_start` of each hunk must agree with its `old_start` and the line changes of the earlier hunks.
+- A hunk without trailing context must end at the end of the file.
+- A delete removes the file and then any parent folders that are empty.
+- A modify keeps the file's mode. A new file gets the default mode.
 
-Text outside a file section (mail headers, the commit message, diffstats and the `-- ` signature of `git format-patch`) is ignored, so `git format-patch` output and concatenated mails apply. A patch that fails parsing, path containment, or hunk matching changes nothing: qpk plans every file in memory before writing. If a filesystem I/O error (`R9`, such as a read-only directory or full disk) occurs partway through writing an already-validated plan, earlier files in that plan may remain written, matching `git apply`.
+After a patch, the package tree is the one that `git apply -p1` makes: the same file bytes, folders and modes.
 
-Use `qpk patch remove demo patches/demo/src/value.txt` or `qpk patch remove demo fixes.patch` and reinstall to undo a registration. The patch file stays on disk. Commands modify the project manifest through the normal YAML serializer, which may reformat it. Inspect the diff before committing.
+### Refused input
+
+qpk refuses the inputs below, although `git apply` can apply some of them. qpk prints each refusal with a rule id (for example `R7`), the patch line number and the reason (`patcher.zig`). Some messages also say how to fix the patch. The size and regular-file checks above run first and print no rule id.
+
+- Prefixes other than `a/` and `b/`, from `diff.noprefix=true`, `diff.mnemonicPrefix=true` or `diff -ruN orig new`. Regenerate with the command above.
+- C-quoted paths (`"..."`). Regenerate with `git -c core.quotePath=false diff`.
+- Paths with leading whitespace or trailing spaces. In a `---` or `+++` line, a tab after the path starts the timestamp, so qpk accepts it.
+- Renames, copies, mode changes, new files with a mode other than `100644`, deletes of files with a mode other than `100644` or `100755`, and binary patches. Regenerate without `-M`, `-C` or `--binary`, or split the change.
+- A hunk without trailing context that does not end at the end of the file, for example a `-U0` hunk in the middle of a file. Regenerate with `-U3`.
+- A hunk-like line right after a complete hunk, a blank line between hunks followed by another `@@`, or a patch body line without a final newline.
+
+### Text outside a file section
+
+qpk ignores text outside a file section. That text includes mail headers, the commit message, diffstats and the `-- ` signature of `git format-patch`. So `git format-patch` output and concatenated mails apply.
+
+### Failure before and during writes
+
+qpk plans every file in memory before it writes. A patch that fails parsing, path containment, hunk matching or a size limit changes nothing. A filesystem error (`R9`, such as a read-only directory or a full disk) can occur while qpk writes a validated plan. Then the files that qpk wrote earlier in that plan stay written.
+
+## Remove a patch
+
+To undo a registration, run `qpk patch remove demo patches/demo/src/value.txt` or `qpk patch remove demo fixes.patch`, and reinstall. The patch file stays on disk. The patch commands write `quickpack.yaml` through the normal YAML serializer, which can reformat it. Read the diff before you commit.

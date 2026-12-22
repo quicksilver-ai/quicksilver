@@ -572,6 +572,47 @@ test "ext.plugin_registry: register, freeze, invoke, re-entrant compose, arity/b
     try std.testing.expectEqual(@as(usize, 1), st.deinit_calls);
 }
 
+test "VL-E1 R14 (#249): QsOpDesc.flags defaults to 0 and requires explicit opt-in for DETERMINISTIC and REPLAYABLE" {
+    const ext = qs.ext;
+    const default_desc: ext.QsOpDesc = .{};
+    try std.testing.expectEqual(@as(u32, 0), default_desc.flags);
+    try std.testing.expectEqual(@as(u32, 0), default_desc.flags & ext.QS_OP_FLAG_DETERMINISTIC);
+    try std.testing.expectEqual(@as(u32, 0), default_desc.flags & ext.QS_OP_FLAG_REPLAYABLE);
+
+    const reg = try ext.Registry.create(std.testing.allocator);
+    defer {
+        _ = reg.shutdown() catch {};
+        reg.deinit();
+    }
+    reg.require_deterministic = true;
+
+    const Dummy = struct {
+        fn invoke(_: *ext.QsOpContext, _: ?*anyopaque) callconv(.c) c_int {
+            return 0;
+        }
+    };
+
+    // Omitting `.flags` must NOT default to DETERMINISTIC and must be refused by the determinism gate.
+    try std.testing.expectError(
+        qs.Error.UnsupportedOperation,
+        reg.registerOp(.{ .name = "r14.atomic_reduce_unflagged", .invoke = &Dummy.invoke }),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, ext.lastRegistryError(), "missing deterministic flag") != null);
+    try std.testing.expect(!try reg.hasOp("r14.atomic_reduce_unflagged"));
+
+    // Explicit opt-in to DETERMINISTIC passes the determinism gate without implicitly granting REPLAYABLE.
+    try reg.registerOp(.{
+        .name = "r14.explicit_deterministic",
+        .flags = ext.QS_OP_FLAG_DETERMINISTIC,
+        .invoke = &Dummy.invoke,
+    });
+    try reg.freeze();
+    try std.testing.expect(try reg.hasOp("r14.explicit_deterministic"));
+    const stored = reg.ops.get("r14.explicit_deterministic").?;
+    try std.testing.expectEqual(ext.QS_OP_FLAG_DETERMINISTIC, stored.flags);
+    try std.testing.expectEqual(@as(u32, 0), stored.flags & ext.QS_OP_FLAG_REPLAYABLE);
+}
+
 test "ext.Registry: op arity caps (31 inputs, 16 outputs) enforced at registerOp and invokeOp (#785)" {
     const ext = qs.ext;
     try std.testing.expectEqual(@as(u32, 31), ext.MAX_OP_INPUTS);
@@ -1111,6 +1152,102 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
     try std.testing.expectEqual(@as(usize, 0x710), @intFromPtr(ck.raw));
     try std.testing.expectEqual(@as(u32, 0), ck.warp_size);
     try std.testing.expectEqual(@as(?u32, null), ck.static_tg_memory_bytes);
+    try std.testing.expectEqual(@as(?u32, null), ck.written_slots);
+}
+
+test "backend ABI v4 (#1082): written_slots and has_written_slots roundtrip through both kernel_compile and kernel_compile_fc adapters" {
+    const reg = qs.BackendRegistry;
+    const hal = qs.backend;
+    defer reg.registerCBridgeForTest(.hip, null);
+
+    const Harness = struct {
+        var next_ws: ?u32 = null;
+        var released: usize = 0;
+
+        fn compile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!hal.CompiledKernel {
+            return .{
+                .raw = @ptrFromInt(0x810),
+                .max_threads_per_block = 512,
+                .warp_size = 32,
+                .static_tg_memory_bytes = null,
+                .written_slots = next_ws,
+            };
+        }
+        fn compileFc(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode, _: *const hal.FnConstants) qs.Error!hal.CompiledKernel {
+            return .{
+                .raw = @ptrFromInt(0x820),
+                .max_threads_per_block = 512,
+                .warp_size = 32,
+                .static_tg_memory_bytes = null,
+                .written_slots = next_ws,
+            };
+        }
+        fn kernelRelease(_: *anyopaque) void {
+            released += 1;
+        }
+        fn badFlagCompile(_: ?*anyopaque, _: u8, _: ?[*]const u8, _: usize, _: ?[*:0]const u8, _: i32, out_k_opt: ?*reg.QsBackendCompiledKernel) callconv(.c) c_int {
+            const out_k = out_k_opt orelse return -1;
+            out_k.* = .{ .raw = @ptrFromInt(0x830), .max_threads_per_block = 256, .warp_size = 32, .written_slots = 0b1, .has_written_slots = 2 };
+            return 0;
+        }
+        fn badFlagCompileFc(_: ?*anyopaque, _: u8, _: ?[*]const u8, _: usize, _: ?[*:0]const u8, _: i32, _: ?[*]const reg.QsBackendFnConstant, _: u32, out_k_opt: ?*reg.QsBackendCompiledKernel) callconv(.c) c_int {
+            const out_k = out_k_opt orelse return -1;
+            out_k.* = .{ .raw = @ptrFromInt(0x840), .max_threads_per_block = 256, .warp_size = 32, .written_slots = 0b1, .has_written_slots = 9 };
+            return 0;
+        }
+
+        const base_vt: hal.VTable = blk: {
+            var v = hal.stubVTable(.hip);
+            v.kernelCompile = compile;
+            v.kernelCompileFc = compileFc;
+            v.kernelRelease = kernelRelease;
+            break :blk v;
+        };
+    };
+
+    const exported = reg.exportZigVTable(&Harness.base_vt, "4.0.0");
+    reg.registerCBridgeForTest(.hip, &exported);
+    const dyn_vt = try hal.getVTable(.hip);
+    var fc: hal.FnConstants = .{};
+    try fc.putBool(0, true);
+
+    // 1. null -> has_written_slots=0 -> null across both compile and compileFc.
+    Harness.next_ws = null;
+    {
+        const ck1 = try dyn_vt.kernelCompile(@ptrFromInt(0x1), .msl, "s", "k", .fast);
+        try std.testing.expectEqual(@as(?u32, null), ck1.written_slots);
+        const ck2 = try dyn_vt.kernelCompileFc.?(@ptrFromInt(0x1), .msl, "s", "k", .fast, &fc);
+        try std.testing.expectEqual(@as(?u32, null), ck2.written_slots);
+    }
+
+    // 2. 0 -> has_written_slots=1, written_slots=0 (distinct from null!) across both adapters.
+    Harness.next_ws = 0;
+    {
+        const ck1 = try dyn_vt.kernelCompile(@ptrFromInt(0x1), .msl, "s", "k", .fast);
+        try std.testing.expectEqual(@as(?u32, 0), ck1.written_slots);
+        const ck2 = try dyn_vt.kernelCompileFc.?(@ptrFromInt(0x1), .msl, "s", "k", .fast, &fc);
+        try std.testing.expectEqual(@as(?u32, 0), ck2.written_slots);
+    }
+
+    // 3. Non-zero bitmask (0b1010) roundtrips intact across both adapters.
+    Harness.next_ws = 0b1010;
+    {
+        const ck1 = try dyn_vt.kernelCompile(@ptrFromInt(0x1), .msl, "s", "k", .fast);
+        try std.testing.expectEqual(@as(?u32, 0b1010), ck1.written_slots);
+        const ck2 = try dyn_vt.kernelCompileFc.?(@ptrFromInt(0x1), .msl, "s", "k", .fast, &fc);
+        try std.testing.expectEqual(@as(?u32, 0b1010), ck2.written_slots);
+    }
+
+    // 4. Invalid has_written_slots (> 1) fails closed with PluginAbiMismatch and releases kernel handle.
+    Harness.released = 0;
+    var bad_c = exported;
+    bad_c.kernel_compile = Harness.badFlagCompile;
+    bad_c.kernel_compile_fc = Harness.badFlagCompileFc;
+    reg.registerCBridgeForTest(.hip, &bad_c);
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, dyn_vt.kernelCompile(@ptrFromInt(0x1), .msl, "s", "k", .fast));
+    try std.testing.expectEqual(@as(usize, 1), Harness.released);
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, dyn_vt.kernelCompileFc.?(@ptrFromInt(0x1), .msl, "s", "k", .fast, &fc));
+    try std.testing.expectEqual(@as(usize, 2), Harness.released);
 }
 
 test "VL-E1 R12: backend discovery records failed plugin loads and refuses silent fallback" {
@@ -1791,7 +1928,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
     try std.testing.expect(dev.supportsBufferPurge());
     try std.testing.expect(queue.supportsResidency());
 
-    const ctx_hc = try qs.HoldContext.createForQueue(queue.raw, queue.vt.residencyAdd, queue.vt.residencyRemove, queue.vt.residencyCommit);
+    const ctx_hc = try qs.HoldContext.createForQueue(queue.raw, queue.vt.residencyAdd, queue.vt.residencyRemove, queue.vt.residencyCommit, try dev.ledger());
     var ctx: qs.Context = .{
         .allocator = std.testing.allocator,
         .dev = dev,
@@ -1812,20 +1949,21 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
     try std.testing.expectEqual(@as(usize, 1), Rec.arch_calls);
 
     const ext_buf: *anyopaque = @ptrFromInt(0x7000);
-    ctx.makeBufferResident(ext_buf);
+    var ext_slot: qs.lifecycle.hold.ResidencySlot = .{};
+    try std.testing.expect(ctx.holdContext().admitSlot(&ext_slot, ext_buf, 4096, false, false));
     try std.testing.expectEqual(ext_buf, Rec.last_res_add_buf.?);
-    ctx.evictBufferResident(ext_buf);
+    try std.testing.expect(ctx.holdContext().evictSlot(&ext_slot));
     try std.testing.expectEqual(ext_buf, Rec.last_res_rem_buf.?);
-    ctx.commitResidency();
     try std.testing.expectEqual(@as(usize, 1), Rec.res_add_calls);
     try std.testing.expectEqual(@as(usize, 1), Rec.res_rem_calls);
     try std.testing.expectEqual(@as(usize, 1), Rec.res_commit_calls);
 
     const backing = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(qs.types.APPLE_PAGE_SIZE), qs.types.APPLE_PAGE_SIZE);
     defer std.testing.allocator.free(backing);
-    const wrapped = try ctx.wraps.wrapExternal(dev, backing.ptr, backing.len);
+    const wrapped = try ctx.wraps.wrapExternalResident(dev, backing.ptr, backing.len, false);
+    try std.testing.expect(wrapped.wired);
     ctx.invalidateExternalRange(backing.ptr, backing.len);
-    try std.testing.expectEqual(wrapped.mtl_buf, Rec.last_res_rem_buf.?);
+    try std.testing.expectEqual(wrapped.view.mtl_buf, Rec.last_res_rem_buf.?);
     try std.testing.expectEqual(@as(usize, 2), Rec.res_rem_calls);
     try std.testing.expectEqual(@as(usize, 2), Rec.res_commit_calls);
 
@@ -1835,7 +1973,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
     const warm_specs = [_]qs.WarmSpec{.{ .bytes = 4096, .count = 2 }};
     const warmed = pool.warmSpecs(&warm_specs, 64 * 1024);
     try std.testing.expectEqual(@as(usize, 2 * 4096), warmed);
-    try std.testing.expectEqual(@as(usize, 3), Rec.res_add_calls);
+    try std.testing.expectEqual(@as(usize, 4), Rec.res_add_calls);
     try std.testing.expectEqual(@as(usize, 3), Rec.res_commit_calls);
 
     // 2a. evictToLimitLocked: shrink cache limit from 8 KiB live down to 4 KiB -> evicts 1 slab.
@@ -1897,7 +2035,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
     try std.testing.expect(!null_queue.supportsResidency());
     try std.testing.expectEqualStrings("", null_dev.archName(&arch_buf));
 
-    const null_hc = try qs.HoldContext.createForQueue(null_queue.raw, null_queue.vt.residencyAdd, null_queue.vt.residencyRemove, null_queue.vt.residencyCommit);
+    const null_hc = try qs.HoldContext.createForQueue(null_queue.raw, null_queue.vt.residencyAdd, null_queue.vt.residencyRemove, null_queue.vt.residencyCommit, try null_dev.ledger());
     var null_ctx: qs.Context = .{
         .allocator = std.testing.allocator,
         .dev = null_dev,
@@ -1950,7 +2088,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
         const p_queue: qs.Stream = .{ .vt = pvt, .raw = STREAM_RAW };
         try std.testing.expect(!p_queue.supportsResidency());
 
-        const p_hc = try qs.HoldContext.createForQueue(p_queue.raw, p_queue.vt.residencyAdd, p_queue.vt.residencyRemove, p_queue.vt.residencyCommit);
+        const p_hc = try qs.HoldContext.createForQueue(p_queue.raw, p_queue.vt.residencyAdd, p_queue.vt.residencyRemove, p_queue.vt.residencyCommit, try p_dev.ledger());
         var p_ctx: qs.Context = .{
             .allocator = std.testing.allocator,
             .dev = p_dev,
@@ -1960,8 +2098,9 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
             .hold_ctx = p_hc,
         };
         defer p_ctx.deinit();
-        p_ctx.makeBufferResident(ext_buf);
-        p_ctx.evictBufferResident(ext_buf);
+        var p_slot: qs.lifecycle.hold.ResidencySlot = .{};
+        try std.testing.expect(!p_ctx.holdContext().admitSlot(&p_slot, ext_buf, 4096, false, false));
+        try std.testing.expect(p_ctx.holdContext().evictSlot(&p_slot));
         p_ctx.commitResidency();
         _ = try p_ctx.wraps.wrapExternal(p_dev, backing.ptr, backing.len);
         p_ctx.invalidateExternalRange(backing.ptr, backing.len);
@@ -2144,7 +2283,41 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
     };
 
     // 1. `.cuda` backend with all 3 residency slots populated: proves gate follows vtable slots,
-    //    NOT `info.backend == .metal`. (Fails red before PG-V2b: 0 calls recorded.)
+    //    NOT `info.backend == .metal`, via the budgeted HoldContext path (`#1056`).
+    Rec.reset();
+    {
+        var led1 = qs.MemoryLedger.init(128 * 1024 * 1024);
+        defer led1.deinit();
+        const dev: qs.Device = .{
+            .vt = &Rec.cuda_res_vt,
+            .raw = DEV_RAW,
+            .info = .{ .backend = .cuda, .has_unified_memory = true },
+            .env = try qs.config.snapshot(),
+        };
+        const queue: qs.Stream = .{ .vt = &Rec.cuda_res_vt, .raw = STREAM_RAW };
+        const hc1 = try qs.HoldContext.createForQueue(queue.raw, queue.vt.residencyAdd, queue.vt.residencyRemove, queue.vt.residencyCommit, &led1);
+        var ctx: qs.Context = .{
+            .allocator = std.testing.allocator,
+            .dev = dev,
+            .queue = queue,
+            .pipelines = qs.PipelineCache.init(std.testing.allocator),
+            .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Rec.cuda_res_vt, hc1),
+            .hold_ctx = hc1,
+        };
+        defer ctx.deinit();
+        try std.testing.expect(qs.mlx.slice_a_test.exerciseConstRingForTest(&ctx));
+        try std.testing.expectEqual(@as(usize, 1), Rec.add_calls);
+        try std.testing.expectEqual(@as(usize, 1), Rec.rem_calls);
+        try std.testing.expectEqual(@as(usize, 2), Rec.commit_calls);
+        try std.testing.expectEqualSlices(Rec.Event, &.{ .add, .commit, .remove, .commit }, Rec.events[0..Rec.event_len]);
+        try std.testing.expectEqual(STREAM_RAW, Rec.last_stream.?);
+        try std.testing.expectEqual(BUF_RAW, Rec.last_add_buf.?);
+        try std.testing.expectEqual(BUF_RAW, Rec.last_rem_buf.?);
+        try std.testing.expectEqual(@as(u64, 0), led1.wiredBytes());
+    }
+
+    // 1b. `#1056` D5: Context without a queue-bound HoldContext (`hold_ctx == null`) NEVER takes
+    //     an unbudgeted fallback residency path.
     Rec.reset();
     {
         const dev: qs.Device = .{
@@ -2163,19 +2336,17 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
         };
         defer ctx.deinit();
         try std.testing.expect(qs.mlx.slice_a_test.exerciseConstRingForTest(&ctx));
-        try std.testing.expectEqual(@as(usize, 1), Rec.add_calls);
-        try std.testing.expectEqual(@as(usize, 1), Rec.rem_calls);
-        try std.testing.expectEqual(@as(usize, 2), Rec.commit_calls);
-        try std.testing.expectEqualSlices(Rec.Event, &.{ .add, .commit, .remove, .commit }, Rec.events[0..Rec.event_len]);
-        try std.testing.expectEqual(STREAM_RAW, Rec.last_stream.?);
-        try std.testing.expectEqual(BUF_RAW, Rec.last_add_buf.?);
-        try std.testing.expectEqual(BUF_RAW, Rec.last_rem_buf.?);
+        try std.testing.expectEqual(@as(usize, 0), Rec.add_calls);
+        try std.testing.expectEqual(@as(usize, 0), Rec.rem_calls);
+        try std.testing.expectEqual(@as(usize, 0), Rec.commit_calls);
     }
 
     // 2. `.metal` backend with recording vtable and synthetic handles: proves `ConstRing` calls
     //    the vtable rather than host `metal.*` C functions (which would crash on synthetic handles).
     Rec.reset();
     {
+        var led2 = qs.MemoryLedger.init(128 * 1024 * 1024);
+        defer led2.deinit();
         const dev: qs.Device = .{
             .vt = &Rec.metal_res_vt,
             .raw = DEV_RAW,
@@ -2183,12 +2354,14 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .env = try qs.config.snapshot(),
         };
         const queue: qs.Stream = .{ .vt = &Rec.metal_res_vt, .raw = STREAM_RAW };
+        const hc2 = try qs.HoldContext.createForQueue(queue.raw, queue.vt.residencyAdd, queue.vt.residencyRemove, queue.vt.residencyCommit, &led2);
         var ctx: qs.Context = .{
             .allocator = std.testing.allocator,
             .dev = dev,
             .queue = queue,
             .pipelines = qs.PipelineCache.init(std.testing.allocator),
-            .wraps = qs.WrapCache.initWithVTable(std.testing.allocator, &Rec.metal_res_vt),
+            .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Rec.metal_res_vt, hc2),
+            .hold_ctx = hc2,
         };
         defer ctx.deinit();
         try std.testing.expect(qs.mlx.slice_a_test.exerciseConstRingForTest(&ctx));
@@ -2196,11 +2369,14 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
         try std.testing.expectEqual(@as(usize, 1), Rec.rem_calls);
         try std.testing.expectEqual(@as(usize, 2), Rec.commit_calls);
         try std.testing.expectEqualSlices(Rec.Event, &.{ .add, .commit, .remove, .commit }, Rec.events[0..Rec.event_len]);
+        try std.testing.expectEqual(@as(u64, 0), led2.wiredBytes());
     }
 
     // 3. `.metal` null-residency and partial-residency vtables: zero residency calls, zero crash.
     for ([_]*const hal.VTable{ &Rec.metal_null_vt, &Rec.partial_vt }) |vt| {
         Rec.reset();
+        var led3 = qs.MemoryLedger.init(128 * 1024 * 1024);
+        defer led3.deinit();
         const dev: qs.Device = .{
             .vt = vt,
             .raw = DEV_RAW,
@@ -2208,12 +2384,14 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .env = try qs.config.snapshot(),
         };
         const queue: qs.Stream = .{ .vt = vt, .raw = STREAM_RAW };
+        const hc3 = try qs.HoldContext.createForQueue(queue.raw, queue.vt.residencyAdd, queue.vt.residencyRemove, queue.vt.residencyCommit, &led3);
         var ctx: qs.Context = .{
             .allocator = std.testing.allocator,
             .dev = dev,
             .queue = queue,
             .pipelines = qs.PipelineCache.init(std.testing.allocator),
-            .wraps = qs.WrapCache.initWithVTable(std.testing.allocator, vt),
+            .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, vt, hc3),
+            .hold_ctx = hc3,
         };
         defer ctx.deinit();
         try std.testing.expect(qs.mlx.slice_a_test.exerciseConstRingForTest(&ctx));
@@ -2233,7 +2411,9 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .env = try qs.config.snapshot(),
         };
         const queue: qs.Stream = .{ .vt = vt, .raw = STREAM_RAW };
-        const hc_rt = try qs.HoldContext.createForQueue(queue.raw, vt.residencyAdd, vt.residencyRemove, vt.residencyCommit);
+        var rt_led = qs.MemoryLedger.init(128 * 1024 * 1024);
+        defer rt_led.deinit();
+        const hc_rt = try qs.HoldContext.createForQueue(queue.raw, vt.residencyAdd, vt.residencyRemove, vt.residencyCommit, &rt_led);
         const ctx: qs.Context = .{
             .allocator = std.testing.allocator,
             .dev = dev,
@@ -3398,6 +3578,57 @@ test "native llm: backend-neutral CPU reference oracle (llm_ref)" {
     var gwd: [4]u16 = undefined;
     try ref.groupedLinear(&gx, .{ .format = .bf16_nt, .weight = &gb }, &[_]i32{ 1, 0 }, &gwd, 1, 2, 2, 2, null);
     try std.testing.expectEqualSlices(u16, &.{ bf(2.0), bf(4.0), bf(1.0), bf(2.0) }, &gwd);
+}
+
+test "native llm_ref: groupedLinear q4_g64_affine rejects short scales and biases (#364)" {
+    const ref = qs.llm_ref;
+    const bf = qs.f32ToBf16;
+
+    // 2 experts, n = 1, k = 64 -> words = 8/expert (16 total), groups = 1/expert (2 total).
+    var x: [64]u16 = @splat(bf(1.0));
+    var codes: [16]u32 = undefined;
+    @memset(codes[0..8], 0x1111_1111); // expert 0: all nibbles = 1
+    @memset(codes[8..16], 0x2222_2222); // expert 1: all nibbles = 2
+    const full_scales = [_]u16{ bf(0.5), bf(0.25) };
+    const full_biases = [_]u16{ bf(0.0), bf(1.0) };
+    var out: [1]u16 = undefined;
+
+    // Short scales (only 1 group for 2 experts) must return InvalidShape rather than panicking,
+    // whether ids selects expert 1 (OOB slice) or expert 0 (in-bounds slice with truncated bank).
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.groupedLinear(&x, .{ .format = .q4_g64_affine, .codes = &codes, .scales = full_scales[0..1], .biases = &full_biases }, &[_]i32{1}, &out, 1, 1, 64, 1, null),
+    );
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.groupedLinear(&x, .{ .format = .q4_g64_affine, .codes = &codes, .scales = full_scales[0..1], .biases = &full_biases }, &[_]i32{0}, &out, 1, 1, 64, 1, null),
+    );
+
+    // Short biases (only 1 group for 2 experts) must return InvalidShape as well.
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.groupedLinear(&x, .{ .format = .q4_g64_affine, .codes = &codes, .scales = &full_scales, .biases = full_biases[0..1] }, &[_]i32{1}, &out, 1, 1, 64, 1, null),
+    );
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.groupedLinear(&x, .{ .format = .q4_g64_affine, .codes = &codes, .scales = &full_scales, .biases = full_biases[0..1] }, &[_]i32{0}, &out, 1, 1, 64, 1, null),
+    );
+
+    // Empty scales/biases must return InvalidShape.
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.groupedLinear(&x, .{ .format = .q4_g64_affine, .codes = &codes, .scales = &.{}, .biases = &full_biases }, &[_]i32{0}, &out, 1, 1, 64, 1, null),
+    );
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.groupedLinear(&x, .{ .format = .q4_g64_affine, .codes = &codes, .scales = &full_scales, .biases = &.{} }, &[_]i32{0}, &out, 1, 1, 64, 1, null),
+    );
+
+    // Control: full 2-expert scales & biases succeed and decode both experts accurately.
+    // Expert 0: 64 * 1.0 * (1 * 0.5 + 0.0) = 32.0; expert 1: 64 * 1.0 * (2 * 0.25 + 1.0) = 96.0.
+    var out2: [2]u16 = undefined;
+    try ref.groupedLinear(&x, .{ .format = .q4_g64_affine, .codes = &codes, .scales = &full_scales, .biases = &full_biases }, &[_]i32{ 1, 0 }, &out2, 1, 2, 64, 1, null);
+    try std.testing.expectEqualSlices(u16, &.{ bf(96.0), bf(32.0) }, &out2);
 }
 
 test "native llm: view, slice and structured preflight errors" {
@@ -5350,8 +5581,6 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
             }
         }
         Counting.reset();
-        const step_hc = try qs.HoldContext.createForQueue(stream.raw, stream.vt.residencyAdd, stream.vt.residencyRemove, stream.vt.residencyCommit);
-        defer step_hc.destroy();
         var prof_k: qs.quickdevice.DeviceProfile = .{};
         defer prof_k.deinit(std.testing.allocator);
         try prof_k.setField(std.testing.allocator, .page_size, 16384, .host);
@@ -5359,6 +5588,8 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         try prof_k.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
         const facts_k = try qs.device_facts.initForTest(&prof_k);
         defer qs.device_facts.deinitForTest(facts_k);
+        const step_hc = try qs.HoldContext.createForQueue(stream.raw, stream.vt.residencyAdd, stream.vt.residencyRemove, stream.vt.residencyCommit, &facts_k.ledger);
+        defer step_hc.destroy();
         var ctx = qs.Context{
             .allocator = std.testing.allocator,
             .dev = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = facts_k },
@@ -6876,8 +7107,6 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
     };
 
     const fus_queue: qs.Stream = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x200) };
-    const fus_hc = try qs.HoldContext.createForQueue(fus_queue.raw, fus_queue.vt.residencyAdd, fus_queue.vt.residencyRemove, fus_queue.vt.residencyCommit);
-    defer fus_hc.destroy();
     var prof_fus: qs.quickdevice.DeviceProfile = .{};
     defer prof_fus.deinit(std.testing.allocator);
     try prof_fus.setField(std.testing.allocator, .page_size, 16384, .host);
@@ -6885,6 +7114,8 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
     try prof_fus.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
     const facts_fus = try qs.device_facts.initForTest(&prof_fus);
     defer qs.device_facts.deinitForTest(facts_fus);
+    const fus_hc = try qs.HoldContext.createForQueue(fus_queue.raw, fus_queue.vt.residencyAdd, fus_queue.vt.residencyRemove, fus_queue.vt.residencyCommit, &facts_fus.ledger);
+    defer fus_hc.destroy();
     var ctx = qs.Context{
         .allocator = std.testing.allocator,
         .dev = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = facts_fus },
@@ -7056,7 +7287,7 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
     // 9. Flush-on-error: compile failure during `flushPending` aborts recording cleanly.
     {
         const fresh_q: qs.Stream = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x200) };
-        const fresh_hc = try qs.HoldContext.createForQueue(fresh_q.raw, fresh_q.vt.residencyAdd, fresh_q.vt.residencyRemove, fresh_q.vt.residencyCommit);
+        const fresh_hc = try qs.HoldContext.createForQueue(fresh_q.raw, fresh_q.vt.residencyAdd, fresh_q.vt.residencyRemove, fresh_q.vt.residencyCommit, &facts_fus.ledger);
         defer fresh_hc.destroy();
         var fresh_ctx = qs.Context{
             .allocator = std.testing.allocator,
@@ -8121,7 +8352,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     // Single-owner table entry counts hold regardless of -Dprecompile-metal (#723 + #851).
     const kg_fusion_msl = @import("quickgroup_fusion_msl");
     const precompiled_metallibs = @import("precompiled_metallibs");
-    try std.testing.expectEqual(@as(usize, 36), mu.expectedStaticPrecompiledEntryCount());
+    try std.testing.expectEqual(@as(usize, 37), mu.expectedStaticPrecompiledEntryCount());
     try std.testing.expect(mu.generated_fusion_unit_count > 0);
     try std.testing.expectEqual(kg_fusion_msl.units.len, mu.generated_fusion_unit_count);
     try std.testing.expectEqual(
@@ -9132,7 +9363,9 @@ test "pool: setSlcBudget stores static chip SLC budget without quickdevice impor
         .env = try qs.config.snapshot(),
     };
     const queue: qs.Stream = .{ .vt = &FakeSlc.vt, .raw = @ptrCast(&FakeSlc.queue_raw) };
-    const hc = try qs.HoldContext.createForQueue(queue.raw, null, null, null);
+    var slc_led = qs.MemoryLedger.init(std.math.maxInt(u64));
+    defer slc_led.deinit();
+    const hc = try qs.HoldContext.createForQueue(queue.raw, null, null, null, &slc_led);
     defer hc.destroy();
 
     var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
@@ -9226,7 +9459,9 @@ test "pool option 0 (§4.5.4 Tests 1 & 2): non-blocking parallel CPU scatter und
         .env = try qs.config.snapshot(),
     };
     const queue: qs.Stream = .{ .vt = &FakeOpt0.vt, .raw = @ptrCast(&FakeOpt0.queue_raw) };
-    const hc = try qs.HoldContext.createForQueue(queue.raw, null, null, null);
+    var opt0_led = qs.MemoryLedger.init(std.math.maxInt(u64));
+    defer opt0_led.deinit();
+    const hc = try qs.HoldContext.createForQueue(queue.raw, null, null, null, &opt0_led);
     defer hc.destroy();
 
     var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
@@ -9430,7 +9665,9 @@ test "pool: timeline acquireForGpuTimeline prefers open_holds == 0 and falls bac
         .env = try qs.config.snapshot(),
     };
     const queue: qs.Stream = .{ .vt = &FakeTimeline.vt, .raw = @ptrCast(&FakeTimeline.queue_raw) };
-    const hc = try qs.HoldContext.createForQueue(queue.raw, null, null, null);
+    var tl_led = qs.MemoryLedger.init(std.math.maxInt(u64));
+    defer tl_led.deinit();
+    const hc = try qs.HoldContext.createForQueue(queue.raw, null, null, null, &tl_led);
     defer hc.destroy();
 
     var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
@@ -9574,7 +9811,9 @@ test "pool + backend: quickdevice slc_exclusive_bytes wiring and evictToLimitLoc
         .env = try qs.config.snapshot(),
     };
     const queue: qs.Stream = .{ .vt = &FakeSlcEvict.vt, .raw = @ptrCast(&FakeSlcEvict.queue_raw) };
-    const hc = try qs.HoldContext.createForQueue(queue.raw, null, null, null);
+    var slc_evict_led = qs.MemoryLedger.init(std.math.maxInt(u64));
+    defer slc_evict_led.deinit();
+    const hc = try qs.HoldContext.createForQueue(queue.raw, null, null, null, &slc_evict_led);
     defer hc.destroy();
 
     var pool = try qs.SlabPool.initWithHoldContext(allocator, dev, queue, hc);
@@ -9682,11 +9921,14 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
         .env = try qs.config.snapshot(),
     };
     const queue: qs.Stream = .{ .vt = &FakeRes.vt, .raw = @ptrCast(&FakeRes.queue_raw) };
-    const hc = try qs.HoldContext.createForQueue(queue.raw, FakeRes.resAdd, FakeRes.resRemove, FakeRes.resCommit);
+    const SLAB: usize = 64 * 1024;
+    var res_led = qs.MemoryLedger.init(4 * SLAB);
+    defer res_led.deinit();
+    const hc = try qs.HoldContext.createForQueue(queue.raw, FakeRes.resAdd, FakeRes.resRemove, FakeRes.resCommit, &res_led);
     defer hc.destroy();
 
-    const SLAB: usize = 64 * 1024;
-    hc.setResidencyBudget(2 * SLAB); // 128 KiB total budget
+    _ = try res_led.setWiredLimit(2 * SLAB); // 128 KiB wired limit
+    hc.syncWiredToLedger();
 
     var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
     var active_bytes = std.atomic.Value(usize).init(0);
@@ -9700,14 +9942,14 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
     defer std.heap.c_allocator.free(pb2.buf.ptr.?[0..pb2.buf.len]);
     try std.testing.expect(pb1.buf.isResident());
     try std.testing.expect(pb2.buf.isResident());
-    try std.testing.expectEqual(@as(usize, 2 * SLAB), hc.residentBytes());
+    try std.testing.expectEqual(@as(u64, 2 * SLAB), hc.wiredBytes());
 
     // 2. While both are checked out (no idle cached slabs to unwire), a 3rd 64 KiB slab allocates
     //    cleanly but stays non-resident so total resident bytes NEVER exceed budget.
     const pb3 = try pool.acquireForGpu(SLAB);
     defer std.heap.c_allocator.free(pb3.buf.ptr.?[0..pb3.buf.len]);
     try std.testing.expect(!pb3.buf.isResident());
-    try std.testing.expectEqual(@as(usize, 2 * SLAB), hc.residentBytes());
+    try std.testing.expectEqual(@as(u64, 2 * SLAB), hc.wiredBytes());
 
     // 3. Return pb1 to the pool (now idle). Acquiring a new exact 64 KiB slab MUST automatically
     //    unwire idle pb1 and admit pb4 within the 128 KiB budget.
@@ -9715,32 +9957,34 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
     const pb4 = try pool.acquireExactIdle(SLAB);
     defer std.heap.c_allocator.free(pb4.buf.ptr.?[0..pb4.buf.len]);
     try std.testing.expect(pb4.buf.isResident());
-    try std.testing.expectEqual(@as(usize, 2 * SLAB), hc.residentBytes());
+    try std.testing.expectEqual(@as(u64, 2 * SLAB), hc.wiredBytes());
     try std.testing.expect(FakeRes.removes.load(.acquire) >= 1);
 
-    // 4. Oversized allocation (> budget) MUST NOT thrash/unwire existing resident slabs.
+    // 4. Oversized allocation (> wired_limit) MUST NOT thrash/unwire existing resident slabs.
     const removes_before_over = FakeRes.removes.load(.acquire);
     const pb_over = try pool.acquireExactIdle(4 * SLAB);
     defer std.heap.c_allocator.free(pb_over.buf.ptr.?[0..pb_over.buf.len]);
     try std.testing.expect(!pb_over.buf.isResident());
-    try std.testing.expectEqual(@as(usize, 2 * SLAB), hc.residentBytes());
+    try std.testing.expectEqual(@as(u64, 2 * SLAB), hc.wiredBytes());
     try std.testing.expectEqual(removes_before_over, FakeRes.removes.load(.acquire));
 
     // 5. Return pb2 & pb3 to pool, trim idle pool residency down to 0 first, then lower
-    //    `hc.setResidencyBudget(0)` (`#554` full resize semantics):
+    //    `res_led.setWiredLimit(0)` + `hc.syncWiredToLedger()` (`#554`, `#1056` resize semantics):
     //    - `trimResidencyToLimit(0)` unwires idle pb2 first (checked-out pb4 stays resident).
-    //    - `setResidencyBudget(0)` then unwires live checked-out pb4 down to 0.
-    //    - Raising `setResidencyBudget(SLAB)` automatically re-wires live checked-out pb4.
+    //    - `setWiredLimit(0)` + `syncWiredToLedger()` then unwires live checked-out pb4 down to 0.
+    //    - Raising `setWiredLimit(SLAB)` + `syncWiredToLedger()` automatically re-wires live pb4.
     pool.release(pb2);
     pool.release(pb3);
     pool.trimResidencyToLimit(0);
-    try std.testing.expectEqual(@as(usize, SLAB), hc.residentBytes());
+    try std.testing.expectEqual(@as(u64, SLAB), hc.wiredBytes());
     try std.testing.expect(pb4.buf.isResident());
-    hc.setResidencyBudget(0);
-    try std.testing.expectEqual(@as(usize, 0), hc.residentBytes());
+    _ = try res_led.setWiredLimit(0);
+    hc.syncWiredToLedger();
+    try std.testing.expectEqual(@as(u64, 0), hc.wiredBytes());
     try std.testing.expect(!pb4.buf.isResident());
-    hc.setResidencyBudget(SLAB);
-    try std.testing.expectEqual(@as(usize, SLAB), hc.residentBytes());
+    _ = try res_led.setWiredLimit(SLAB);
+    hc.syncWiredToLedger();
+    try std.testing.expectEqual(@as(u64, SLAB), hc.wiredBytes());
     try std.testing.expect(pb4.buf.isResident());
 
     // 6. `trimForMemoryLimit`: `0` means no limit (no-op); non-zero evicts cached pooled slabs
@@ -9769,7 +10013,8 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
 
     // 8. `trimIdleResidencyToTargetLocked` sole-idle guard: a pooled slab with an active open
     //    hold MUST NOT be unwired by idle residency trimming, while a sole-idle slab IS unwired.
-    hc.setResidencyBudget(4 * SLAB);
+    _ = try res_led.setWiredLimit(4 * SLAB);
+    hc.syncWiredToLedger();
     const pb_busy = try pool.acquireExactIdle(SLAB);
     defer std.heap.c_allocator.free(pb_busy.buf.ptr.?[0..pb_busy.buf.len]);
     try std.testing.expect(pb_busy.buf.isResident());
@@ -9789,12 +10034,12 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
     try std.testing.expect(!pb_idle_victim.buf.isResident());
     busy_hl.releaseAllOpen();
 
-    // 9. Release remaining buffers + teardown drains `hc.residentBytes()` cleanly to 0.
+    // 9. Release remaining buffers + teardown drains `hc.wiredBytes()` cleanly to 0.
     pool.release(pb_miss);
     pool.release(pb4);
     pool.release(pb_over);
     pool.deinit();
-    try std.testing.expectEqual(@as(usize, 0), hc.residentBytes());
+    try std.testing.expectEqual(@as(u64, 0), hc.wiredBytes());
 }
 
 test "FnConstants: sorted canonical bytes, validation, and PipelineCache static key parity" {
@@ -10620,7 +10865,7 @@ test "buffer: #1022 WrapCache enclosing-span reuse and reverse-order convergence
 
     // 4. `invalidateRange` on `buf_b` releases BOTH `v_whole_b` AND the retired `v_slice_old`,
     //    leaving `buf_a` and `buf_c` intact.
-    wraps.invalidateRange(buf_b.ptr, TOTAL, false);
+    wraps.invalidateRange(buf_b.ptr, TOTAL);
     try std.testing.expectEqual(@as(usize, 2), FakeWrap.release_calls);
     try std.testing.expect(wraps.lookupExternal(buf_b.ptr + SLICE_OFF, SLICE_LEN) == null);
     try std.testing.expect(wraps.lookupExternal(buf_a.ptr, SLICE_LEN) != null);
@@ -11037,4 +11282,5 @@ test "replay: binding-metadata P-W1a/P-W1b resolvePatch, Moves exact span parity
 
 test {
     _ = @import("pagesize_slice_b_tests.zig");
+    _ = @import("memory_budget_owner_tests.zig");
 }
