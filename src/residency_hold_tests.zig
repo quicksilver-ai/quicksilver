@@ -5843,3 +5843,158 @@ test "runtime lifetime #777 (D2/T4): SlabPool.acquireImpl pins heap core and Hol
     // After acquireImpl unwinds, decrements checked_out to 0, unlocks, and destroys core:
     try std.testing.expect(pool.isPoisonedForTest());
 }
+
+test "runtime lifetime #777 (D1/T1): RuntimeOwner concurrent readers vs shutdown, B1 dtor deadlock-free, re-entrancy & ns bench" {
+    FakeBackend.reset();
+    // Ensure no stale global runtime exists at entry.
+    qs.mlx.shutdown();
+    defer qs.mlx.shutdown();
+
+    const makeHeadlessCtx = struct {
+        fn build() !qs.Context {
+            var dev_vt = FakeBackend.vt_with_handler;
+            const DevMock = struct {
+                fn devInit(_: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*anyopaque {
+                    out_info.* = .{
+                        .max_buffer_bytes = 64 * 1024 * 1024,
+                        .recommended_working_set_bytes = 64 * 1024 * 1024,
+                        .has_unified_memory = true,
+                    };
+                    return @ptrFromInt(0x3000);
+                }
+                fn devRelease(_: *anyopaque) void {}
+                fn streamCreate(_: *anyopaque) Error!*anyopaque {
+                    return @ptrFromInt(0x3100);
+                }
+                fn streamRelease(_: *anyopaque) void {}
+            };
+            dev_vt.deviceInitDefault = DevMock.devInit;
+            dev_vt.deviceRelease = DevMock.devRelease;
+            dev_vt.streamCreate = DevMock.streamCreate;
+            dev_vt.streamRelease = DevMock.streamRelease;
+            // Leak-free static vtable copy so Context.dev.vt stays valid across the Runtime's life.
+            const S = struct {
+                var vt: hal.VTable = undefined;
+                var inited: bool = false;
+            };
+            if (!S.inited) {
+                S.vt = dev_vt;
+                S.inited = true;
+            }
+            const facts = try sharedFakeFacts();
+            return qs.Context.initForTest(std.heap.c_allocator, &S.vt, facts);
+        }
+    }.build;
+
+    // 1. Self-reentrancy guard: initBackend & shutdownWithGlobalRegistry refuse Busy while holding a RuntimeLease.
+    {
+        const rt = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx());
+        try std.testing.expect(rt.ctx.id != 0);
+        {
+            const lease = qs.mlx.acquireRuntimeLeaseNoWaitForTest() orelse return error.TestUnexpectedResult;
+            defer lease.release();
+            // Nested re-entrant lease succeeds with 0 atomics and returns same Runtime.
+            const nested = qs.mlx.acquireRuntimeLeaseExistingForTest() orelse return error.TestUnexpectedResult;
+            defer nested.release();
+            try std.testing.expectEqual(lease.rt, nested.rt);
+            try std.testing.expectError(Error.Busy, qs.mlx.initBackend(.metal));
+            try std.testing.expectError(Error.Busy, qs.mlx.shutdownWithGlobalRegistry());
+        }
+        qs.mlx.shutdown();
+        try std.testing.expect(qs.mlx.acquireRuntimeLeaseNoWaitForTest() == null);
+    }
+
+    // 2. B1 deadlock proof: user `.managed_payload` dtor calling mlx_clear_cache, mlx_get_cache_memory,
+    //    and mlx_synchronize during teardown completes cleanly with zero deadlock.
+    {
+        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx());
+        var backing: [16]f32 = @splat(1.0);
+        const DtorState = struct {
+            called: std.atomic.Value(u32) = .init(0),
+            fn run(raw: ?*anyopaque) callconv(.c) void {
+                const st: *@This() = @ptrCast(@alignCast(raw.?));
+                _ = qs.mlx.mlx_clear_cache();
+                var cache_b: usize = 0;
+                _ = qs.mlx.mlx_get_cache_memory(&cache_b);
+                _ = qs.mlx.mlx_synchronize(.{});
+                _ = st.called.fetchAdd(1, .acq_rel);
+            }
+        };
+        var ds: DtorState = .{};
+        const shape = [_]c_int{16};
+        const arr = qs.mlx.qsArrayFromHostMmap(&backing, &shape, 1, .float32, @ptrCast(&ds), DtorState.run);
+        try std.testing.expect(arr.ctx != null);
+        // Drop array: runs invokeManagedDtor inside enterNoBlockSection(); must not deadlock.
+        _ = qs.mlx.mlx_array_free(arr);
+        try std.testing.expectEqual(@as(u32, 1), ds.called.load(.acquire));
+        qs.mlx.shutdown();
+    }
+
+    // 3. T1 concurrent stress: 4 reader threads hammer RuntimeOwner APIs while main cycles install/shutdown 30x.
+    //    Destroyed Runtimes are poisoned with 0xDD in test builds, so any UAF traps immediately.
+    {
+        var stop: std.atomic.Value(bool) = .init(false);
+        var reads: std.atomic.Value(u64) = .init(0);
+        const Worker = struct {
+            fn run(stop_f: *std.atomic.Value(bool), count: *std.atomic.Value(u64)) void {
+                while (!stop_f.load(.acquire)) {
+                    _ = qs.mlx.mlx_clear_cache();
+                    var cb: usize = 0;
+                    _ = qs.mlx.mlx_get_cache_memory(&cb);
+                    _ = qs.mlx.mlx_synchronize(.{});
+                    if (qs.mlx.acquireRuntimeLeaseNoWaitForTest()) |l| {
+                        _ = l.rt.ctx.id;
+                        l.release();
+                    }
+                    if (qs.mlx.acquireRuntimeLeaseExistingForTest()) |l| {
+                        _ = l.rt.ctx.id;
+                        l.release();
+                    }
+                    _ = count.fetchAdd(1, .monotonic);
+                }
+            }
+        };
+        var threads: [4]std.Thread = undefined;
+        for (&threads) |*th| {
+            th.* = try std.Thread.spawn(.{}, Worker.run, .{ &stop, &reads });
+        }
+        for (0..30) |_| {
+            _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx());
+            std.Thread.yield() catch {};
+            qs.mlx.shutdown();
+        }
+        stop.store(true, .release);
+        for (&threads) |*th| th.join();
+        try std.testing.expect(reads.load(.monotonic) > 0);
+    }
+
+    // 4. D6 RuntimeLease host microbenchmark (uncontended root vs nested TLS re-entrancy).
+    {
+        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx());
+        defer qs.mlx.shutdown();
+        const N: u64 = 1_000_000;
+        const io = std.testing.io;
+        const t0 = std.Io.Clock.awake.now(io);
+        var sink: u64 = 0;
+        for (0..N) |_| {
+            const l = qs.mlx.acquireRuntimeLeaseNoWaitForTest().?;
+            sink +%= l.rt.ctx.id;
+            l.release();
+        }
+        const t1 = std.Io.Clock.awake.now(io);
+        const root_ns = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / @as(f64, @floatFromInt(N));
+
+        const outer = qs.mlx.acquireRuntimeLeaseNoWaitForTest().?;
+        defer outer.release();
+        const t2 = std.Io.Clock.awake.now(io);
+        for (0..N) |_| {
+            const l = qs.mlx.acquireRuntimeLeaseNoWaitForTest().?;
+            sink +%= l.rt.ctx.id;
+            l.release();
+        }
+        const t3 = std.Io.Clock.awake.now(io);
+        const nested_ns = @as(f64, @floatFromInt(t2.durationTo(t3).nanoseconds)) / @as(f64, @floatFromInt(N));
+        try std.testing.expect(sink != 0);
+        std.debug.print("[#777 D6 bench] RuntimeLease root={d:.2} ns/op, nested={d:.2} ns/op ({d} iters)\n", .{ root_ns, nested_ns, N });
+    }
+}
