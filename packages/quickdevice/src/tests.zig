@@ -6058,3 +6058,92 @@ test "mergeDeclaredProfile: neither same-platform nor cross-vendor branch copies
         try std.testing.expectEqual(qd.Origin.declared, res.profile.getOrigin(.arch));
     }
 }
+
+test "#866: qs_device_load_yaml and qs_device_load_file refuse overlay keys and retired aliases with matching diagnostics" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    const overlay_doc = "schema_version: 1\nendpoints: [metal]\nadd_features: [nax_int8]\n";
+    const alias_doc = "schema_version: 1\nid: apple-m5\nendpoints: [metal]\n";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(tmp_root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "overlay_bad.yaml", .data = overlay_doc });
+    try tmp.dir.writeFile(io, .{ .sub_path = "alias_bad.yaml", .data = alias_doc });
+
+    const cases = [_]struct {
+        doc: []const u8,
+        file: []const u8,
+        want_key: []const u8,
+        want_tok: []const u8,
+    }{
+        .{ .doc = overlay_doc, .file = "overlay_bad.yaml", .want_key = "add_features", .want_tok = "overlay" },
+        .{ .doc = alias_doc, .file = "alias_bad.yaml", .want_key = "id", .want_tok = "device_id" },
+    };
+
+    for (cases) |c| {
+        try std.testing.expect(qd.c_abi.qs_device_load_yaml(c.doc.ptr, c.doc.len) == null);
+        const yaml_err = try a.dupe(u8, lastErrSlice());
+        defer a.free(yaml_err);
+        try std.testing.expect(std.mem.indexOf(u8, yaml_err, c.want_key) != null);
+        try std.testing.expect(std.mem.indexOf(u8, yaml_err, c.want_tok) != null);
+
+        const fpath_z = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ tmp_root, c.file }, 0);
+        defer a.free(fpath_z);
+        try std.testing.expect(qd.c_abi.qs_device_load_file(fpath_z.ptr) == null);
+        const file_err = try a.dupe(u8, lastErrSlice());
+        defer a.free(file_err);
+        try std.testing.expect(std.mem.indexOf(u8, file_err, c.want_key) != null);
+        try std.testing.expect(std.mem.indexOf(u8, file_err, c.want_tok) != null);
+
+        // Both loaders surface the same `(key: reason)` diagnostic tail from parseCompleteProfile.
+        const yaml_tail = yaml_err[std.mem.indexOf(u8, yaml_err, "parse failed").? ..];
+        const file_tail = file_err[std.mem.indexOf(u8, file_err, "parse failed").? ..];
+        try std.testing.expectEqualStrings(file_tail, yaml_tail);
+    }
+}
+
+test "#866: toJson emits every ScalarField key and matches Provenance names" {
+    const a = std.testing.allocator;
+    var p = try qd.profile.testProfile(a, .{
+        .name = "M5 Max",
+        .device_id = "apple-m5-max",
+        .chip = "Apple M5 Max",
+        .vendor = qd.Vendor.apple,
+        .arch = qd.Arch.arm64,
+        .os = qd.Os.macos,
+        .gpu_family = "apple10",
+        .gpu_cores = @as(u32, 40),
+        .cpu_cores = @as(u32, 16),
+        .vram_gb = @as(u32, 128),
+        .page_size = @as(u64, 16384),
+        .total_memory_bytes = @as(u64, 128 * 1024 * 1024 * 1024),
+        .max_buffer_bytes = @as(u64, 64 * 1024 * 1024 * 1024),
+        .recommended_working_set_bytes = @as(u64, 96 * 1024 * 1024 * 1024),
+        .unified_memory = true,
+        .memory_bandwidth_gbs = @as(u32, 546),
+        .shared_mem_kb = @as(u32, 32),
+        .slc_exclusive_bytes = @as(u64, 67_108_864),
+        .max_threads_per_group = @as(u32, 1024),
+        .driver_version = "metal-4.0",
+        .runtime_abi = "metal4",
+        .os_version = "26.2",
+        .endpoints = &[_][]const u8{"metal"},
+    }, .declared);
+    defer p.deinit(a);
+
+    const json_text = try qd.toJson(a, &p);
+    defer a.free(json_text);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, json_text, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+
+    inline for (std.enums.values(qd.profile.ScalarField)) |f| {
+        const fname = @tagName(f);
+        try std.testing.expect(obj.contains(fname));
+    }
+    try std.testing.expectEqual(@as(i64, 67_108_864), obj.get("slc_exclusive_bytes").?.integer);
+}
