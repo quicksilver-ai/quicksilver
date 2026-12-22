@@ -1,6 +1,6 @@
 # Kernel Groups and DAG Fusion (KGDAG)
 
-Status: living design page for `quicksilver-ai/quicksilver` main, last checked against commit `849042c3` (the `rdna_sampling` rows against `a071a8cf`; the `formats` row and the Cross-backend compile row against `cc360cf3`) on 2026-12-21. The plan lives in epic [#221](https://github.com/quicksilver-ai/quicksilver/issues/221) (kernel groups) and issue [#223](https://github.com/quicksilver-ai/quicksilver/issues/223) (fusion). This page records what the code does now. The [Gaps](#gaps) section is the one list of what is not done.
+Status: living design page for `quicksilver-ai/quicksilver` main, last checked against commit `849042c3` (the `rdna_sampling` rows against `a071a8cf`; the `formats` row and the Cross-backend compile row against `cc360cf3`; the `common` row and the `ops --> common` diagram edge against `fd33ab65`) on 2026-12-21. The plan lives in epic [#221](https://github.com/quicksilver-ai/quicksilver/issues/221) (kernel groups) and issue [#223](https://github.com/quicksilver-ai/quicksilver/issues/223) (fusion). This page records what the code does now. The [Gaps](#gaps) section is the one list of what is not done.
 
 Editing rule: this page names the file that owns each set the code grows (cores, loaders, store hooks, graphs, weight formats, counts) and never copies its members. It may list closed enums, such as core kinds, slot names, rule tags and math-mode tags.
 
@@ -57,7 +57,7 @@ Each directory under `packages/groups/` is one group. Each group's `quickpack.ya
 
 | Group | Package name | What it holds | `endpoints` | Status on main |
 |---|---|---|---|---|
-| `common` | `quickgroup-common` | The portable C++14 kernel header `include/qs_kernel.h`, smoke kernels, source assembly and kernel validators. | metal, cuda, rdna4, hip | Imported by the runtime; smoke kernel precompiled |
+| `common` | `quickgroup-common` | The portable C++14 kernel header `include/qs_kernel.h`, shared math headers in `include/` that other groups' kernels include (such as `qs_rope_math.h`), smoke kernels, source assembly and kernel validators. | metal, cuda, rdna4, hip | Imported by the runtime; smoke kernel precompiled |
 | `fusion` | `quickgroup-fusion` | The graph model (`src/tree.zig`) and the generator library (`src/params.zig`, `src/codegen.zig`). The smoke, extension, Qwen4 candidate, and Wave 2 model-op nodes, graphs, and build matrices (`src/graphs.zig`, `src/wave2_graphs.zig`, `src/wave2b_graphs.zig`), typed model-op dispatchers and CPU reference oracles (`src/wave2_ops.zig`, `src/wave2b_ops.zig`), and their cores and hooks in `kernels/` (listed in `units.zig`). | metal, cuda, rdna4, hip | Precompiled; GPU tests and Qwen4 suites only |
 | `nax_bf16` | `quickgroup-nax-bf16` | The Standard BF16 cores, loaders and store hooks, their nodes and graphs, zero-overhead proofs, and dispatch API. | metal | Dispatch API; GPU tests only |
 | `nax_int8` | `quickgroup-nax-int8` | The Fast 8-bit cores, loaders, scale folds and store hooks, their nodes and graphs, zero-overhead proofs, and dispatch API. | metal | Dispatch API; GPU tests and Qwen4 suites only |

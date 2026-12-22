@@ -477,10 +477,15 @@ pub const WrapCache = struct {
     /// Strictly-enclosed superseded entries retained for lifetime safety until `invalidateRange`/`deinit`.
     retired: std.ArrayListUnmanaged(WrapSpan) = .empty,
 
+    /// Context-free convenience constructor binding the process-wide fallback `HoldContext`
+    /// (recovery after `CMD_STATUS_NOT_TERMINAL` requires a process restart). Prefer `Context.wraps`
+    /// or `initWithVTableAndHoldContext` whenever a `Context` is in scope.
     pub fn init(allocator: std.mem.Allocator) Error!WrapCache {
         return initWithVTable(allocator, try hal.defaultVTableChecked());
     }
 
+    /// Context-free convenience constructor binding the process-wide fallback `HoldContext`.
+    /// See `init` for D4 recovery semantics; prefer `initWithVTableAndHoldContext` for per-`Context` recovery.
     pub fn initWithVTable(allocator: std.mem.Allocator, vt: *const hal.VTable) WrapCache {
         return initWithVTableAndHoldContext(allocator, vt, hold_mod.fallbackContext());
     }

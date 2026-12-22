@@ -18,6 +18,22 @@ pub const Kind = enum(u8) {
 /// Legacy generic RDNA shorthand explicitly refused with `UnsupportedBackendRdna`.
 pub const UNSUPPORTED_RDNA_ALIAS = "rdna";
 
+/// Single-owner C ABI copy-out plugin entry symbol name exported by every backend plugin (#787).
+pub const PLUGIN_INIT_SYMBOL: [:0]const u8 = "qs_backend_plugin_init_v3";
+
+/// Single-owner manifest placeholder expanded to the target OS dynamic library suffix
+/// (`.dylib`, `.so`, `.dll`) matching `std.Target.dynamicLibSuffix` (#787).
+pub const LIB_EXT_PLACEHOLDER: []const u8 = "{ext}";
+
+/// Maps a canonical target OS name (`"macos"`, `"darwin"`, `"linux"`, `"windows"`) to its
+/// dynamic library suffix, matching `std.Target.dynamicLibSuffix` (#787).
+pub fn dynamicLibSuffixForOsName(os_name: []const u8) ?[]const u8 {
+    if (eqlIgnoreCase(os_name, "macos") or eqlIgnoreCase(os_name, "darwin")) return ".dylib";
+    if (eqlIgnoreCase(os_name, "windows")) return ".dll";
+    if (eqlIgnoreCase(os_name, "linux")) return ".so";
+    return null;
+}
+
 /// Canonical `(os, arch)` platform pair supported by a backend (fallback floor when
 /// neither the project lock nor recipes declare target platforms for a device).
 pub const Platform = struct {

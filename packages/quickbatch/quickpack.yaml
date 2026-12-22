@@ -12,35 +12,35 @@ toolchain:
 
 entrypoints:
   default:
-    library: zig-out/lib/libquickbatch.dylib
+    library: zig-out/lib/libquickbatch{ext}
     symbol: qb_version
     build: zig build -Doptimize=ReleaseFast
   macos-arm64:
-    library: zig-out/lib/libquickbatch.dylib
+    library: zig-out/lib/libquickbatch{ext}
     symbol: qb_version
     build: zig build -Doptimize=ReleaseFast
   metal:
-    library: zig-out/lib/libquickbatch.dylib
+    library: zig-out/lib/libquickbatch{ext}
     symbol: qb_version
     build: zig build -Doptimize=ReleaseFast
   linux-x86_64:
-    library: zig-out/lib/libquickbatch.so
+    library: zig-out/lib/libquickbatch{ext}
     symbol: qb_version
     build: zig build -Doptimize=ReleaseFast
   linux-arm64:
-    library: zig-out/lib/libquickbatch.so
+    library: zig-out/lib/libquickbatch{ext}
     symbol: qb_version
     build: zig build -Doptimize=ReleaseFast
   cuda:
-    library: zig-out/lib/libquickbatch.so
+    library: zig-out/lib/libquickbatch{ext}
     symbol: qb_version
     build: zig build -Doptimize=ReleaseFast
   rdna4:
-    library: zig-out/lib/libquickbatch.so
+    library: zig-out/lib/libquickbatch{ext}
     symbol: qb_version
     build: zig build -Doptimize=ReleaseFast
   hip:
-    library: zig-out/lib/libquickbatch.so
+    library: zig-out/lib/libquickbatch{ext}
     symbol: qb_version
     build: zig build -Doptimize=ReleaseFast
 

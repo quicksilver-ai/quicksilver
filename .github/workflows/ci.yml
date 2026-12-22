@@ -94,6 +94,8 @@ jobs:
           ruby scripts/check-workflow-pipefail.rb
           python3 scripts/test-check-kernel-owners.py
           python3 scripts/check-kernel-owners.py
+          python3 scripts/test-check-gate-runners.py
+          python3 scripts/check-gate-runners.py
           zig build zigcheck -Dprecompile-metal=false
           zig build fsopen-test
 
@@ -137,6 +139,8 @@ jobs:
           ruby scripts/check-workflow-pipefail.rb
           python3 scripts/test-check-kernel-owners.py
           python3 scripts/check-kernel-owners.py
+          python3 scripts/test-check-gate-runners.py
+          python3 scripts/check-gate-runners.py
           scripts/ci/run-test scripts/test-vl-d-c04.sh
           scripts/ci/run-test scripts/ci/test-fetch-pinned.sh
           scripts/ci/run-test scripts/ci/test-run-test.sh

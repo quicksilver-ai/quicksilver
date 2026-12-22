@@ -2,7 +2,7 @@
 
 [Roadmap](QUICKPACK-EPIC.md) · [Dependency graph](QUICKPACK-GRAPH.md) · [Patching](QUICKPACK-PATCHES.md) · [Adapters](QUICKPACK-ADAPTERS.md) · [Profiles](../packages/quickdevice/README.md) · [Verification](QUICKPACK-VERIFICATION.md)
 
-**Status:** support guide for quicksilver-ai/quicksilver main, checked against 539f9af4 (the `qpk gc` retention rule against cc360cf3) on 2026-12-21.
+**Status:** support guide for quicksilver-ai/quicksilver main, checked against 539f9af4 (the `qpk gc` retention rule against cc360cf3; the recovery-test pointer against fd33ab65) on 2026-12-21.
 
 This page tells you which platforms the Quickpack release supports and how to check the publisher key before you install it. It then gives the procedures to upgrade and recover a project, add local and URL dependencies, and reproduce the acceptance test. Quickpack (`qpk`) is the package manager. Quickdevice is the device-probe tool that ships with it ([profiles](../packages/quickdevice/README.md)). [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md) explains the design. Its [Terms](QUICKPACK-DESIGN.md#terms) table defines lock, section, generation, slot and permit.
 
@@ -135,6 +135,6 @@ After you build both tools, run `scripts/ci/run-test scripts/test-qpk-acceptance
 
 The CI rehearsal uploads one receipt per platform. The installer test, `scripts/test-qpk-installer.sh`, signs its staged release with throwaway keys and never publishes a release.
 
-To test crash and full-disk handling, run `scripts/ci/run-test scripts/check-qpk-recovery.sh`. It builds the fault-injection binary `qpk-fault-cli`.
+To test crash and full-disk handling, run `scripts/ci/run-test scripts/check-qpk-recovery.sh`. [QUICKPACK-VERIFICATION.md](QUICKPACK-VERIFICATION.md#ci) says what it builds and runs.
 
 The rehearsal and these acceptance tests do not certify arbitrary upstream builds. They do not cover native AMD or NVIDIA hardware. They do not test isolation between incompatible native libraries in one process.
