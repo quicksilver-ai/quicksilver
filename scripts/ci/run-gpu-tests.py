@@ -151,23 +151,24 @@ def _parse_test_results(body: bytes) -> tuple[int, int, int, int]:
 def _kill_proc_group(proc: subprocess.Popen) -> None:
     if proc.poll() is not None:
         return
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    try:
-        proc.wait(timeout=3.0)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    try:
-        proc.wait(timeout=3.0)
-    except subprocess.TimeoutExpired:
-        pass
+    for sig, fallback in ((signal.SIGTERM, proc.terminate), (signal.SIGKILL, proc.kill)):
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            # On macOS, killpg on a just-exited/zombie process group can fail with EPERM
+            # (PermissionError) before wait() reaps it. Fall back to signaling the child
+            # directly if still running, then reap via wait().
+            if proc.poll() is not None:
+                return
+            try:
+                fallback()
+            except (ProcessLookupError, PermissionError):
+                pass
+        try:
+            proc.wait(timeout=3.0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def run_suite(
