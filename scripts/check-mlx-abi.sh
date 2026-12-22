@@ -4,6 +4,18 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck source=scripts/ci/test-lib.sh
 source "$PWD/scripts/ci/test-lib.sh"
+
+print_abi_status() {
+  if [[ ${QS_METAL_TESTS:-0} == 1 ]]; then
+    echo 'check-mlx-abi: export inventory, static test map, Metal inference, stock-MLX device parity, and math-order checked'
+  else
+    echo 'check-mlx-abi: export inventory and static test map ONLY (QS_METAL_TESTS=0; Metal inference, stock-MLX device parity, and math-order NOT run)'
+  fi
+}
+
+if [[ ${1:-} == "--print-status" ]]; then
+  print_abi_status
+else
 headers=${1:?provide a clean mlx-c checkout}
 pin=3a6834635226a4c3d72135ade8a5cbc8fd2cfd76
 actual_pin=$(git -C "$headers" rev-parse HEAD)
@@ -49,8 +61,10 @@ if exports != cov_native:
     sys.exit(f'MLX-COVERAGE.tsv export drift: missing {exports-cov_native}, unexpected {cov_native-exports}')
 PY
 python3 scripts/abi/generate.py
+python3 scripts/abi/check-coverage-tsv.py
 python3 scripts/abi/parity.py --check
 python3 scripts/abi/parity.py --selftest
+python3 scripts/abi/test-mlx-abi-gates.py -v
 if [[ ${QS_METAL_TESTS:-0} == 1 ]]; then
   clang -std=c11 -Wall -Werror -I"$headers" scripts/metal-inference.c \
     -Lzig-out/lib -lquicksilver -Wl,-rpath,"$PWD/zig-out/lib" -o "$tmp/inference"
@@ -60,4 +74,6 @@ if [[ ${QS_METAL_TESTS:-0} == 1 ]]; then
   bash scripts/abi/oracle.sh "$headers" "$tmp/oracle"
   python3 scripts/abi/parity.py "$headers" "$tmp/oracle"
   scripts/ci/run-test scripts/check-math-order.sh "$headers" "$tmp/oracle/lib"
+fi
+print_abi_status
 fi
