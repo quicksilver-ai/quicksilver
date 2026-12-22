@@ -1,10 +1,14 @@
 # Qwen4 port to Quicksilver Metal
 
-**Status:** architecture page for quicksilver-ai/quicksilver main, checked against b1cdfb51 on 2026-12-21. We checked the plugin code it names in CommunityServe/plugins at 3b5da122 (plugin version 0.2.1). "We" is the Quicksilver maintainers.
+**Status:** architecture page for quicksilver-ai/quicksilver main, checked against b1cdfb51 on 2026-12-21 (the target weight copy, the `QWEN4_ZERO_MLX` alias, the term definitions and the GDN and QSA links against 740b80d5). We checked the plugin code it names in CommunityServe/plugins at 3b5da122 (plugin version 0.2.1). "We" is the Quicksilver maintainers.
 
 ## Summary
 
-The Qwen4 serving plugin (`qwen4_hint8`) and TurboNAX, the external library of Metal kernels that it uses, run inside stock mlx-serve, on mlx-serve's MLX or on Quicksilver Metal. One Zig adapter in the plugin, the SDK wrapper `sdk_mlx_wrap.zig`, selects the runtime. The mlx-serve plugin contract and the Qwen4 model code stay the same. So the drafter, the target model and the per-request state can move to Quicksilver at different times. Three execution paths exist: reference, bridge and native. In native mode, Quicksilver maps the target weights, holds copies of the drafter weights, and owns the per-slot state and graph replay. The native path is under development, and this repository holds no end-to-end receipt for it. Automatic fallback to upstream MLX is not implemented.
+The Qwen4 serving plugin (`qwen4_hint8`) runs inside stock mlx-serve. The plugin and TurboNAX, the external library of Metal kernels that it uses, run on mlx-serve's MLX or on Quicksilver Metal. One Zig adapter in the plugin, the SDK wrapper `sdk_mlx_wrap.zig`, selects the runtime. The mlx-serve plugin contract and the Qwen4 model code stay the same.
+
+The drafter is DFlash2, a small model that proposes candidate tokens. The target model is the 40-layer Qwen4 model that verifies them. A slot is mlx-serve's cache entry for one request. The drafter, the target model and the per-slot state can move to Quicksilver at different times.
+
+Three execution paths exist: reference, bridge and native. In native mode, Quicksilver maps the target weights, except small unaligned tensors, which it copies. It holds copies of the drafter weights and owns the per-slot state and graph replay. The native path is under development, and this repository holds no end-to-end receipt for it. Automatic fallback to upstream MLX is not implemented.
 
 ![Host, plugin, shared SDK wrapper, three execution paths and native state ownership](diagrams/qwen4-port.svg)
 
@@ -18,19 +22,17 @@ The plugin's `build.zig` wires `src/sdk_mlx_wrap.zig` into both the Qwen4 plugin
 |---|---|---|
 | Reference | The plugin kit's MLX owns the arrays and runs the model. The plugin can also call a patched mlx-serve `mlx_precompiled_graph_*` API. Quicksilver does not export that API. | Default. Without `-Dquicksilver=true` the bridge is a stub |
 | Bridge | The plugin can capture selected DFlash2 or target segments into Quicksilver replay graphs while retaining host arrays. | `MLX_SERVE_QWEN4_QUICKSILVER_DF2`, `_TRUNK` or the combined `MLX_SERVE_QWEN4_QUICKSILVER` |
-| Native | The wrapper selects `qs.mlx`, native blocks, mapped weights, per-slot state and native graph replay. The host still owns its external arrays. The code calls this zero-MLX mode. | Build with Quicksilver and set `MLX_SERVE_QWEN4_ZERO_MLX=1`. The native branch takes precedence over the bridge |
+| Native | The wrapper selects `qs.mlx`, native blocks, mapped target weights, per-slot state and native graph replay. The host still owns its external arrays. The code calls this zero-MLX mode. | Build with Quicksilver and set `MLX_SERVE_QWEN4_ZERO_MLX=1` or its alias `QWEN4_ZERO_MLX=1`. The native branch takes precedence over the bridge |
 
 The plugin imports Quicksilver as a Zig module, not through the `mlx_*` C API. The [ABI check](../scripts/check-mlx-abi.sh) compares the exports in [exports.zig](../src/mlx_compat/exports.zig) with the whole pinned MLX-C API. That check says nothing about this plugin. To see which names the plugin calls, and which of them the wrapper delegates or refuses, run the `scope.py` scan in [METAL-API.md](METAL-API.md#evidence-and-limits).
 
 ## One request, from prompt to accepted tokens
 
-The drafter is DFlash2, a small model that proposes candidate tokens. The target model is the 40-layer Qwen4 model that verifies them. A slot is mlx-serve's cache entry for one request.
-
-1. **Load once.** In native mode, the target model's `NativeWeightSource` maps its safetensors shards and wraps them as Metal buffers. The target keeps this source alive until its tensor handles are released. The drafter loads its single safetensors file with `NativeSingleFileWeights`. That loader copies each tensor into a Quicksilver array and closes the file after the load.
-2. **Prefill the prompt.** The serving layer maps host slot IDs to `NativeSlotCache` objects. Prefill builds the attention key/value history and the GDN (Gated DeltaNet) recurrent state. Reusing a slot resets or truncates the history.
-3. **Propose and verify.** On the speculative path, DFlash2 proposes a tree of candidate tokens, and the target evaluates the tree. The solo and grouped segment builders (`buildSoloSegOutputs`, `buildGroupSegOutputs`) capture sections that end at a QSA (Query-Sparse Attention) boundary. The attention between sections runs on the same stream before the next section replays. So one graph does not need to contain every operation.
+1. **Load once.** In native mode, the target model's `NativeWeightSource` maps its safetensors shards and wraps them as Metal buffers. On a unified-memory device, it copies each tensor of 8 MiB or less whose offset is not 128-byte aligned into an aligned arena. Quicksilver's `AlignedWeightArena` ([weights.zig](../src/weights.zig)) owns those limits. The target keeps this source alive until its tensor handles are released. The drafter loads its single safetensors file with `NativeSingleFileWeights`. That loader copies each tensor into a Quicksilver array and closes the file after the load.
+2. **Prefill the prompt.** The serving layer maps host slot IDs to `NativeSlotCache` objects. Prefill builds the attention key/value history and the GDN ([Gated DeltaNet](METAL-MIGRATION-HISTORY.md#terms)) recurrent state. Reusing a slot resets or truncates the history.
+3. **Propose and verify.** On the speculative path, DFlash2 proposes a tree of candidate tokens, and the target evaluates the tree. The solo and grouped segment builders (`buildSoloSegOutputs`, `buildGroupSegOutputs`) capture sections that end at a QSA ([Query-Sparse Attention](METAL-MIGRATION-HISTORY.md#terms)) boundary. The attention between sections runs on the same stream before the next section replays. So one graph does not need to contain every operation.
 4. **Keep the GPU busy.** Greedy overlap is on by default for greedy tree rounds. The GPU computes the verdict (the accepted path, its length and the next anchor) and queues the next draft. Meanwhile the host walks the tree and compares its length, leaf and anchor with the verdict. A mismatch turns overlap off for the process. The host commits the accepted length. The next round reuses a queued draft only when its state key matches, and otherwise drops it.
-5. **Return host-owned outputs.** The wrapper imports host inputs into Quicksilver arrays. For the suppress mask, the wrapper reuses a cached array. It exports logits, hidden states or draft outputs into new host arrays, after a contiguous copy when needed. The export calls the host kit's `mlx_array_new_data`, so outputs are not zero-copy, even though target weights are.
+5. **Return host-owned outputs.** The wrapper imports host inputs into Quicksilver arrays. For the suppress mask, the wrapper reuses a cached array. It exports logits, hidden states or draft outputs into new host arrays, after a contiguous copy when needed. The export calls the host kit's `mlx_array_new_data`, so outputs are not zero-copy, even when target weights are mapped.
 
 ```mermaid
 sequenceDiagram
@@ -77,7 +79,7 @@ Within Quicksilver, follow [NativeGraph](../src/mlx_compat/mlx.zig), [dispatch r
 
 A recheck compares two runs of one plugin binary, built as in [Where the switch lives](#where-the-switch-lives). Both runs use the [HINT4L](METAL-MIGRATION-HISTORY.md#terms) model weights, DFlash2, the same request and the same seed.
 
-- The stock arm sets `MLX_SERVE_QWEN4_ZERO_MLX=0` and runs on mlx-serve's MLX.
+- The stock arm sets `MLX_SERVE_QWEN4_ZERO_MLX=0`, leaves `QWEN4_ZERO_MLX` unset and runs on mlx-serve's MLX.
 - The native arm sets `MLX_SERVE_QWEN4_ZERO_MLX=1 QUICKSILVER_MATH_ORDER=mlx` and runs on Quicksilver Metal.
 - Each NativeGraph has its own flag. In native mode, the solo and batched target graphs are on by default when available. The drafter graph is on by default only when `MLX_SERVE_QWEN4_QUICKSILVER` or `MLX_SERVE_QWEN4_QUICKSILVER_DF2` is also set. `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH=0` turns off only the solo target graph. `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_BATCH=0` turns off the batched target graph, and `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_DFLASH2=0` turns off the drafter graph. The HINT4L defaults file (`qwen4_hint4l.env`) turns all three on, and a flag set in the environment overrides it. To run the native arm with no replay, set all three flags to `0`.
 
@@ -85,17 +87,10 @@ Compare the request bytes, the SHA-256 of the loaded plugin, the runtime mode, t
 
 ### 2026-12-15 local run
 
-A local run on 2026-12-15 compared a stock arm and a native arm. Its stock and native logs reported 17,725 input tokens, 1,024 generated tokens and equal generated-text hashes. The native log reported zero-MLX mode. These logs are not in this repository. They do not name the host or the plugin and Quicksilver commits. This run is not evidence for any gate in the [Metal epic](METAL-EPIC.md).
+A local run on 2026-12-15 compared a stock arm and a native arm. Its stock and native logs reported 17,725 input tokens, 1,024 generated tokens and equal generated-text hashes. The native log reported zero-MLX mode. These logs are not in this repository. They do not name the host, the plugin commit or the Quicksilver commit. This run is not evidence for any gate in the [Metal epic](METAL-EPIC.md).
 
 ## Terms
 
 | Term | Meaning |
 |---|---|
-| DFlash2 | The drafter: a small model that proposes candidate tokens for the target to verify. |
-| GDN | Gated DeltaNet, a linear-attention recurrent layer in Qwen4. |
 | NativeGraph | Quicksilver's record-once, replay-many graph of `mlx_*` dispatches ([mlx.zig](../src/mlx_compat/mlx.zig)). |
-| QSA | Query-Sparse Attention, an attention layer in Qwen4. Captured sections end at a QSA layer. |
-| Slot | mlx-serve's cache entry for one request. Native mode keeps one `NativeSlotCache` per slot. |
-| Target model | The 40-layer Qwen4 model that verifies the drafter's candidates. |
-| TurboNAX | The external library of Metal kernels that the Qwen4 plugin uses. The plugin manifest pins its commit. |
-| Zero-MLX mode | The code's name for the native path, set by `MLX_SERVE_QWEN4_ZERO_MLX=1`. |

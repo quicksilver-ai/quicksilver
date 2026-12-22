@@ -14,6 +14,7 @@ const root = @import("root.zig");
 const walk = @import("walk.zig");
 const ast = @import("ast.zig");
 const tests_reached = @import("tests_reached.zig");
+const ep1 = @import("ep1.zig");
 
 pub const decodeIdent = ast.decodeIdent;
 pub const decodeStringNode = ast.decodeStringNode;
@@ -135,6 +136,7 @@ pub const RunState = struct {
     allow_hits: [][]u32,
     computed_hits: []u32,
     tests_reached: tests_reached.State,
+    ep1_state: ep1.State,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -207,6 +209,9 @@ pub const RunState = struct {
         var tr_state = try tests_reached.State.init(allocator, rows);
         errdefer tr_state.deinit();
 
+        var ep1_state = try ep1.State.init(allocator, rows.len);
+        errdefer ep1_state.deinit(allocator);
+
         return .{
             .row_file_hits = row_file_hits,
             .owner_seen = owner_seen,
@@ -216,6 +221,7 @@ pub const RunState = struct {
             .allow_hits = allow_hits,
             .computed_hits = computed_hits,
             .tests_reached = tr_state,
+            .ep1_state = ep1_state,
         };
     }
 
@@ -233,6 +239,7 @@ pub const RunState = struct {
         for (self.allow_hits) |s| allocator.free(s);
         allocator.free(self.allow_hits);
         allocator.free(self.computed_hits);
+        self.ep1_state.deinit(allocator);
     }
 
     /// Emits `ZC-SCOPE` for empty scopes, unseen owners, or unseen rule target decls
@@ -325,6 +332,7 @@ pub const RunState = struct {
                 try report.addFinding(allocator, a.site.path, 1, 1, "ZC-STALE", msg, a.site.decl orelse "");
             }
         }
+        try ep1.finalize(allocator, rows, &self.ep1_state, report, null);
     }
 };
 
@@ -863,7 +871,7 @@ const Walker = struct {
                                     }
                                 }
                             },
-                            .names_only_in_owners, .align_only_names, .strings_only_in_owners, .strings_match_only_in_owners, .no_binop_on_field, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result, .tests_reached => {},
+                            .names_only_in_owners, .align_only_names, .strings_only_in_owners, .strings_match_only_in_owners, .no_binop_on_field, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result, .tests_reached, .error_path_coverage => {},
                         }
                     }
                 }
@@ -931,7 +939,7 @@ const Walker = struct {
                                         try self.emitRowHit(ri, main_tok, decoded, msg);
                                     }
                                 },
-                                .no_builtin, .no_embed_suffixes, .names_only_in_owners, .align_only_names, .no_binop_on_field, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result, .tests_reached => {},
+                                .no_builtin, .no_embed_suffixes, .names_only_in_owners, .align_only_names, .no_binop_on_field, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result, .tests_reached, .error_path_coverage => {},
                             }
                         }
                     }
@@ -1017,7 +1025,7 @@ const Walker = struct {
                             try self.emitRowHitAtDecl(ri, nt.tok, cur_decl, nt.name, msg);
                         }
                     },
-                    .no_builtin, .no_embed_suffixes, .strings_only_in_owners, .strings_match_only_in_owners, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result, .tests_reached => {},
+                    .no_builtin, .no_embed_suffixes, .strings_only_in_owners, .strings_match_only_in_owners, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result, .tests_reached, .error_path_coverage => {},
                 }
             }
         }
@@ -3887,6 +3895,7 @@ pub fn checkBytes(
     var has_no_inline_asm_rule = false;
     var has_no_error_dropping_handlers_rule = false;
     var has_no_method_on_call_result_rule = false;
+    var has_ep1_rule = false;
     var has_decl_owners = false;
     for (rows) |row| {
         for (row.owners) |owner| {
@@ -3924,6 +3933,7 @@ pub fn checkBytes(
             .no_error_dropping_handlers => has_no_error_dropping_handlers_rule = true,
             .no_method_on_call_result => has_no_method_on_call_result_rule = true,
             .tests_reached => {},
+            .error_path_coverage => has_ep1_rule = true,
         }
     }
 
@@ -3979,6 +3989,9 @@ pub fn checkBytes(
     try walker.evalNoMethodOnCallResultRules();
     try walker.evalNoSelfAfterRmwRules();
     try walker.evalUntrustedGitRules();
+    if (has_ep1_rule) {
+        try ep1.checkFile(allocator, scratch, rel_path, &tree, rows, &state.ep1_state, report);
+    }
 }
 
 fn subtreeContainsMethodAccess(tree: *const Ast, node: Ast.Node.Index, method_name: []const u8) bool {

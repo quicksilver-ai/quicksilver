@@ -593,6 +593,12 @@ fn dispatchRopePagedKvMetal(
     v: op_contract.Validated(MetalOnlyRoute, RopePagedKvDims),
 ) Error!void {
     if (v.dims.M == 0) return;
+    const inv_freq_scale_f64: f64 = if (cfg.rope_dims > 0)
+        -2.0 * std.math.log2(cfg.rope_theta) / @as(f64, @floatFromInt(cfg.rope_dims))
+    else
+        0.0;
+    const inv_freq_scale: f32 = @floatCast(inv_freq_scale_f64);
+    const inv_freq_scale_lo: f32 = @floatCast(inv_freq_scale_f64 - @as(f64, inv_freq_scale));
     const params: kg_llm.RopeKvParams = .{
         .M = v.dims.M,
         .HQ = cfg.hq,
@@ -603,9 +609,9 @@ fn dispatchRopePagedKvMetal(
         .has_qk_norm = if (v.dims.has_norm) 1 else 0,
         .total_slots = v.dims.total_slots,
         .eps = cfg.eps,
-        .log_theta = @floatCast(@log(cfg.rope_theta)),
+        .inv_freq_scale = inv_freq_scale,
         .pos_scale = cfg.pos_scale,
-        ._pad = 0,
+        .inv_freq_scale_lo = inv_freq_scale_lo,
     };
     const pso = try getGroupLlmTranscendentalPso(dev, cache, rope_paged_kv_contract.kernels.get(v.route)[0]);
     const ticket = v.ticket();

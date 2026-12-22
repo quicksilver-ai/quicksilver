@@ -1,6 +1,6 @@
 # Quicksilver engineering tracks
 
-**Status:** roadmap page for quicksilver-ai/quicksilver main, checked against b1cdfb51 on 2026-12-21.
+**Status:** roadmap page for quicksilver-ai/quicksilver main, checked against b1cdfb51 on 2026-12-21 (the AMD harness sentence against 740b80d5).
 
 Each track ships on its own schedule. Each track page describes proposed behavior. The [architecture guide](ARCHITECTURE.md) describes the implementation on main. Quickpack is the package manager, and `qpk` is its command-line tool. It resolves and installs artifacts for a target. Quickdevice probes a host and writes its device profile. mlx-serve is the MLX serving host that loads the Qwen4 plugin ([Qwen4 port](QWEN4-PORT.md)).
 
@@ -19,7 +19,7 @@ This section owns the project scope. The maintainers set it on 2026-12-21:
 
 - Active: Apple Silicon Metal.
 - Deferred: CUDA. The CUDA pages, plans and issues stay open as a record, and no new CUDA work starts.
-- Deferred: AMD. Future AMD support will be based on [ROCm/plasm](https://github.com/ROCm/plasm), an external AMD kernel repository. Porting its kernels into the kernel groups (`packages/groups/`) is tracked in [issue #207](https://github.com/quicksilver-ai/quicksilver/issues/207). The first ported kernels are in the `rdna_sampling` group ([kernel groups](KERNEL-GROUPS.md)). CI assembles and validates them, and no runtime backend runs them. The AMD runtime backends (`src/backend/hip.zig`, `src/backend/rdna4_hsa.zig`) are still stubs. The AMD pages and issues stay open.
+- Deferred: AMD. Future AMD support will be based on [ROCm/plasm](https://github.com/ROCm/plasm), an external AMD kernel repository. Porting its kernels into the kernel groups (`packages/groups/`) is tracked in [issue #207](https://github.com/quicksilver-ai/quicksilver/issues/207). The first ported kernels are in the `rdna_sampling` group ([kernel groups](KERNEL-GROUPS.md)). CI assembles and validates them, and no runtime backend runs them. A harness that runs only by hand dispatches ported kernels through ROCr HSA on `gfx1151` ([checks](KERNEL-GROUPS.md#checks)). The AMD runtime backends (`src/backend/hip.zig`, `src/backend/rdna4_hsa.zig`) are still stubs. The AMD pages and issues stay open.
 - Closed: the Lean proof work, which was a separate track of formal proofs. Its issues are closed.
 - Not in scope: Vulkan. The maintainers decided on 2026-12-21 not to plan Vulkan work, and its epic ([issue #117](https://github.com/quicksilver-ai/quicksilver/issues/117)) is closed as not planned.
 

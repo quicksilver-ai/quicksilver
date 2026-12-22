@@ -1,0 +1,12 @@
+.{
+    .name = .qsgate,
+    .version = "0.1.0",
+    .fingerprint = 0x56a1a2502342fb48,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+    .dependencies = .{},
+}

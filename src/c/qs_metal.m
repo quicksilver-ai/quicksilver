@@ -1519,7 +1519,7 @@ QS_HIDDEN int qs_encoder_replay_batch(
                 }
                 const size_t len = b->offset_or_len;
                 const size_t off = (size_t)b->bytes_pool_off;
-                if (bytes_pool == NULL || len == 0u || len > 4096u || off > bytes_pool_len || len > bytes_pool_len - off) {
+                if (bytes_pool == NULL || len == 0u || len > QS_METAL_MAX_INLINE_BYTES || off > bytes_pool_len || len > bytes_pool_len - off) {
                     rc = QS_METAL_RC_BAD_SHAPE;
                     goto cleanup;
                 }

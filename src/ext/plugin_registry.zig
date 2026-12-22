@@ -110,7 +110,7 @@ pub const QsOpDeinitFn = *const fn (userdata: ?*anyopaque) callconv(.c) void;
 
 /// Maximum number of input / output tensors accepted by any registered op across both
 /// `Registry.invokeOp` (`qs_ext_invoke_op`) and `Registry.invokeTensors`.
-pub const MAX_OP_INPUTS: u32 = 31;
+pub const MAX_OP_INPUTS: u32 = types.MAX_METAL_BUFFERS;
 pub const MAX_OP_OUTPUTS: u32 = 16;
 
 pub const QsOpDesc = extern struct {

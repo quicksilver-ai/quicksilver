@@ -341,11 +341,21 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    // Error-path test gate (`qsgate`: std-only).
+    const qsgate_dep = b.dependency("qsgate", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const qsgate_mod = qsgate_dep.module("qsgate");
+
     // Pure-Zig (std-only, zero libc/Metal) shared C-ABI last-error module (quickdevice + ext).
     const cabi_error_mod = b.addModule("cabi_error", .{
         .root_source_file = b.path("src/cabi_error.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{
+            .{ .name = "qsgate", .module = qsgate_mod },
+        },
     });
 
     // Zero-import single-owner backend extension catalog module (#787).
@@ -353,6 +363,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/backend_catalog.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{
+            .{ .name = "qsgate", .module = qsgate_mod },
+        },
     });
 
     // Single strict-subset YAML owner (`qsyaml`: std-only).
@@ -378,6 +391,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "backend_catalog", .module = backend_catalog_mod },
             .{ .name = "qsenv", .module = qsenv_mod },
+            .{ .name = "qsgate", .module = qsgate_mod },
         },
     });
 
@@ -414,6 +428,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "qd_observe_c", .module = qd_observe_c_mod },
+            .{ .name = "qsgate", .module = qsgate_mod },
             .{ .name = "objc_pool", .module = objc_pool_mod },
         },
     });
@@ -426,6 +441,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "qd_observe", .module = qd_observe_mod },
+            .{ .name = "qsgate", .module = qsgate_mod },
         },
     });
 
@@ -442,6 +458,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "qsenv", .module = qsenv_mod },
+            .{ .name = "qsgate", .module = qsgate_mod },
         },
     });
 
@@ -480,6 +497,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickdevice", .module = qd_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "qsenv", .module = qsenv_mod },
+            .{ .name = "qsgate", .module = qsgate_mod },
         },
     });
     const cli_exe = b.addExecutable(.{
@@ -530,6 +548,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quickdevice", .module = qd_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
+            .{ .name = "qsgate", .module = qsgate_mod },
         },
     });
     const suite_tests = b.addTest(.{
@@ -576,6 +595,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quickdevice", .module = qd_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
+            .{ .name = "qsgate", .module = qsgate_mod },
         },
     });
     const cabi_audit_exe = b.addExecutable(.{

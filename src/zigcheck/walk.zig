@@ -131,8 +131,12 @@ fn walkDir(
                 try walkDir(allocator, io, root_dir, child_rel, opts, out, null, report);
             },
             .sym_link => {
-                if (isZigFilename(entry.name) or (out_zon != null and rel_prefix.len == 0 and std.mem.eql(u8, entry.name, "build.zig.zon"))) {
+                if (isZigFilename(entry.name)) {
                     try report.addFinding(allocator, child_rel, 1, 1, "ZC-SYMLINK", "symlinked .zig file is forbidden", "");
+                    continue;
+                }
+                if (out_zon != null and rel_prefix.len == 0 and std.mem.eql(u8, entry.name, "build.zig.zon")) {
+                    try report.addFinding(allocator, child_rel, 1, 1, "ZC-SYMLINK", "symlinked build.zig.zon is forbidden", "");
                     continue;
                 }
                 // Check whether the symlink targets a directory (fail closed on loops/access errors too).
@@ -249,4 +253,27 @@ pub fn collectZigFiles(
     try walkDir(allocator, io, root_dir, "", opts, &files, null, report);
     std.mem.sort(WalkedFile, files.items, {}, lessThanWalkedFile);
     return files;
+}
+
+test "error-path: collectTree" {
+    const qsgate = @import("qsgate");
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = ".{ .dependencies = .{} }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/a.zig", .data = "pub const x: u32 = 1;\n" });
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir_path);
+
+    const runs = try qsgate.run(struct {
+        fn runCheck(a: std.mem.Allocator, root_path: []const u8, test_io: std.Io) !void {
+            var rep: root.Report = .{};
+            defer rep.deinit(a);
+            var tree_files = try collectTree(a, test_io, root_path, .{}, &rep);
+            defer tree_files.deinit(a);
+        }
+    }.runCheck, .{ dir_path, io });
+    try std.testing.expect(runs >= 3);
 }

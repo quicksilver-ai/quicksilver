@@ -177,6 +177,7 @@ def run_suite(
     timeout_secs: float,
     probe_mode: bool,
     log_out: pathlib.Path | None,
+    required_tests: list[str] | None = None,
 ) -> tuple[int, str]:
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise ValueError(f"test binary missing or not executable: {binary}")
@@ -310,6 +311,13 @@ def run_suite(
     if protocol_failure:
         failed.append(("<runner>", protocol_failure))
 
+    if required_tests:
+        passed_set = set(passed)
+        failed_names = {name for name, _ in failed}
+        for req in required_tests:
+            if req not in passed_set and req not in failed_names:
+                failed.append((req, "required test did not pass (missing or skipped)"))
+
     total_fail = len(failed)
     total_disallowed = len(skipped_disallowed)
     if total_fail == 0 and total_disallowed == 0 and executed_tests == total_tests and total_tests > 0:
@@ -369,10 +377,20 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Record all skips without failing on unlisted skips (still fails on test failures/crashes)",
     )
+    parser.add_argument(
+        "--require-test",
+        action="append",
+        default=[],
+        help="Exact test name that must be present and pass (repeatable)",
+    )
     args = parser.parse_args(argv)
 
     if args.timeout_secs <= 0:
         sys.stderr.write("run-gpu-tests: --timeout-secs must be > 0\n")
+        return 2
+
+    if any(not req.strip() for req in args.require_test):
+        sys.stderr.write("run-gpu-tests: --require-test must be non-empty\n")
         return 2
 
     if not args.probe_mode and args.allowlist is None:
@@ -389,6 +407,7 @@ def main(argv: list[str] | None = None) -> int:
             timeout_secs=args.timeout_secs,
             probe_mode=args.probe_mode,
             log_out=args.log_out,
+            required_tests=args.require_test,
         )
     except ValueError as exc:
         sys.stderr.write(f"run-gpu-tests: {exc}\n")

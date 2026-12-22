@@ -5843,6 +5843,8 @@ test "Area 4 Slice C (#392 F01-F04, F11): translated qs_metal.h facts & qs_encod
     // F01/F11/F03: constants and ReplayGraph.BarrierMode derive from translated src/c/qs_metal.h.
     try std.testing.expectEqual(@as(u32, 31), qs.types.MAX_METAL_BUFFERS);
     try std.testing.expectEqual(@as(usize, 16), qs.types.MIN_METAL_BUFFER_LEN);
+    try std.testing.expectEqual(@as(usize, 4096), qs.types.MAX_INLINE_BYTES);
+    try std.testing.expectEqual(qs.types.MAX_METAL_BUFFERS, qs.ext.plugin_registry.MAX_OP_INPUTS);
     try std.testing.expectEqual(@as(u8, 0), @intFromEnum(qs.ReplayGraph.BarrierMode.scheduled));
     try std.testing.expectEqual(@as(u8, 1), @intFromEnum(qs.ReplayGraph.BarrierMode.none));
     try std.testing.expectEqual(@as(u8, 2), @intFromEnum(qs.ReplayGraph.BarrierMode.every_cmd));

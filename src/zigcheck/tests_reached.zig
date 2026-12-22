@@ -1195,28 +1195,16 @@ fn resolveSymbolPathInFiles(
     return null;
 }
 
-fn isFileCheckedByRule(rel_path: []const u8, scope: []const []const u8, spec: root.TestsReached) bool {
-    var in_scope = false;
+fn isFileCheckedByRule(rel_path: []const u8, scope: []const []const u8) bool {
     for (scope) |prefix| {
-        if (prefix.len == 0 or std.mem.eql(u8, rel_path, prefix)) {
-            in_scope = true;
-            break;
-        }
+        if (prefix.len == 0 or std.mem.eql(u8, rel_path, prefix)) return true;
         if (std.mem.endsWith(u8, prefix, "/")) {
-            if (std.mem.startsWith(u8, rel_path, prefix)) {
-                in_scope = true;
-                break;
-            }
+            if (std.mem.startsWith(u8, rel_path, prefix)) return true;
         } else if (std.mem.startsWith(u8, rel_path, prefix) and rel_path.len > prefix.len and rel_path[prefix.len] == '/') {
-            in_scope = true;
-            break;
+            return true;
         }
     }
-    if (!in_scope) return false;
-    if (spec.packages_src_only and std.mem.startsWith(u8, rel_path, "packages/")) {
-        return std.mem.indexOf(u8, rel_path, "/src/") != null;
-    }
-    return true;
+    return false;
 }
 
 /// Evaluates all `tests_reached` rows in `RunState.finalize` (before `ZC-STALE`), emitting
@@ -1324,7 +1312,7 @@ pub fn finalize(
 
         // Report every in-scope test-bearing file not in `reached` (deterministic walked order).
         for (state.file_order.items) |rel_path| {
-            if (!isFileCheckedByRule(rel_path, row.scope, spec)) continue;
+            if (!isFileCheckedByRule(rel_path, row.scope)) continue;
             const finfo = state.files.get(rel_path) orelse continue;
             if (!finfo.has_test) continue;
             if (reached.contains(rel_path)) continue;
@@ -1353,4 +1341,92 @@ pub fn finalize(
             try report.addFinding(allocator, rel_path, finfo.first_test_line, finfo.first_test_col, row.id, msg, "");
         }
     }
+}
+
+test "error-path: State.init, loadBuildZigZon, inspectFile, finalize" {
+    const qsgate = @import("qsgate");
+    const rows = [_]root.Row{.{
+        .id = "T-REACH-EP1",
+        .added_by = "#469",
+        .scope = &.{""},
+        .owners = &.{.{ .path = "build.zig", .decl = "addQsTest" }},
+        .include_tests = true,
+        .rule = .{ .tests_reached = .{} },
+    }};
+
+    const zon_src: [:0]const u8 =
+        \\.{ .dependencies = .{ .foo = .{ .path = "packages/foo" } } }
+    ;
+    const build_src: [:0]const u8 =
+        \\const std = @import("std");
+        \\fn addQsTest(b: *std.Build, name: []const u8, root_module: *std.Build.Module, filters: []const []const u8) *std.Build.Step.Compile {
+        \\    return b.addTest(.{ .name = name, .root_module = root_module, .filters = filters });
+        \\}
+        \\pub fn build(b: *std.Build) void {
+        \\    const filters: []const []const u8 = &.{};
+        \\    const dep = b.dependency("foo", .{});
+        \\    const root_mod = b.createModule(.{ .root_source_file = b.path("src/root.zig") });
+        \\    _ = addQsTest(b, "root-test", root_mod, filters);
+        \\    _ = addQsTest(b, "foo-test", dep.module("foo_mod"), filters);
+        \\}
+    ;
+    const pkg_build_src: [:0]const u8 =
+        \\const std = @import("std");
+        \\pub fn build(b: *std.Build) void {
+        \\    _ = b.addModule("foo_mod", .{ .root_source_file = b.path("src/lib.zig") });
+        \\}
+    ;
+    const root_src: [:0]const u8 =
+        \\const sub = @import("sub.zig");
+        \\test { _ = sub; }
+    ;
+    const sub_src: [:0]const u8 = "test \"sub\" {}\n";
+    const pkg_lib_src: [:0]const u8 = "test \"pkg\" {}\n";
+    const orphan_src: [:0]const u8 = "test \"orphan\" {}\n";
+
+    var build_tree = try Ast.parse(std.testing.allocator, build_src, .{ .mode = .zig });
+    defer build_tree.deinit(std.testing.allocator);
+    var pkg_build_tree = try Ast.parse(std.testing.allocator, pkg_build_src, .{ .mode = .zig });
+    defer pkg_build_tree.deinit(std.testing.allocator);
+    var root_tree = try Ast.parse(std.testing.allocator, root_src, .{ .mode = .zig });
+    defer root_tree.deinit(std.testing.allocator);
+    var sub_tree = try Ast.parse(std.testing.allocator, sub_src, .{ .mode = .zig });
+    defer sub_tree.deinit(std.testing.allocator);
+    var pkg_lib_tree = try Ast.parse(std.testing.allocator, pkg_lib_src, .{ .mode = .zig });
+    defer pkg_lib_tree.deinit(std.testing.allocator);
+    var orphan_tree = try Ast.parse(std.testing.allocator, orphan_src, .{ .mode = .zig });
+    defer orphan_tree.deinit(std.testing.allocator);
+
+    const runs = try qsgate.run(struct {
+        fn runCheck(
+            a: std.mem.Allocator,
+            r: []const root.Row,
+            zon: []const u8,
+            bt: *const Ast,
+            pbt: *const Ast,
+            rt: *const Ast,
+            st_ast: *const Ast,
+            plt: *const Ast,
+            ot: *const Ast,
+        ) !void {
+            var state = try State.init(a, r);
+            defer state.deinit();
+            var rep: root.Report = .{};
+            defer rep.deinit(a);
+            try loadBuildZigZon(a, zon, &state, &rep);
+            var scratch_arena = std.heap.ArenaAllocator.init(a);
+            defer scratch_arena.deinit();
+            const scratch = scratch_arena.allocator();
+            try inspectFile(scratch, "build.zig", bt, r, &state);
+            try inspectFile(scratch, "packages/foo/build.zig", pbt, r, &state);
+            try inspectFile(scratch, "src/root.zig", rt, r, &state);
+            try inspectFile(scratch, "src/sub.zig", st_ast, r, &state);
+            try inspectFile(scratch, "packages/foo/src/lib.zig", plt, r, &state);
+            try inspectFile(scratch, "src/orphan.zig", ot, r, &state);
+            var allow_hits_row = [_]u32{};
+            var allow_hits = [_][]u32{&allow_hits_row};
+            try finalize(a, r, &state, &allow_hits, &rep);
+        }
+    }.runCheck, .{ &rows, zon_src, &build_tree, &pkg_build_tree, &root_tree, &sub_tree, &pkg_lib_tree, &orphan_tree });
+    try std.testing.expect(runs >= 10);
 }
