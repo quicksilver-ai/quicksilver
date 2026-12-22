@@ -191,7 +191,7 @@ Most directories under `packages/` are one package. A package that has a `quickp
 
 | Package | Role |
 | :--- | :--- |
-| `quickpack` (`qpk`) | YAML package manager (`quickpack.yaml`, `quickpack.lock`). It installs dependencies and backend plugins, adapts external repositories, applies patches and checks licenses. |
+| `quickpack` (`qpk`) | YAML package manager (`quickpack.yaml`, `quickpack.lock`). It installs dependencies, backend plugins and vendored packages from external repositories, applies patches and checks licenses. |
 | `quickdevice` | Probes the hardware, writes the device profile `~/.quickdevice/device.yaml`, loads and selects serving recipes, and exposes a C ABI (`packages/quickdevice/include/quickdevice.h`). |
 | `quickserve` (`qsrv`) | OpenAI-compatible HTTP server. It uses the serving recipe that `quickdevice` selects, and `qsrv recipe show` prints it. |
 | `quickengine` | A C ABI engine (`qs_engine_v1`, `mlx_serve_engine_v1`) with no `libmlx` dependency. |
