@@ -11523,11 +11523,16 @@ fn nextPow2(n: u32) u32 {
     return p;
 }
 
-fn floatToSortKey(v: f32) u32 {
-    if (std.math.isNan(v)) return 0xFFFF_FFFF;
-    const u: u32 = @bitCast(v);
-    const mask: u32 = if ((u & 0x8000_0000) != 0) 0xFFFF_FFFF else 0x8000_0000;
-    return u ^ mask;
+/// Single-owner CPU twin for `qs_f32_sort_key_mlx` (#922 K01-K03, #1190):
+/// - Any NaN maps to `0xFFFF_FFFF` (sorts last, stably by index).
+/// - `-0.0`, `+0.0`, and Metal-DAZ subnormals (`ftzF32`) map to `0x8000_0000` (stable by index).
+/// - All other values preserve IEEE-754 ascending order.
+pub fn floatToSortKey(v: f32) u32 {
+    const bits: u32 = @bitCast(v);
+    if ((bits & 0x7FFF_FFFF) > 0x7F80_0000) return 0xFFFF_FFFF;
+    const u: u32 = @bitCast(qf.codecs.common.ftzF32(v));
+    if ((u & 0x7FFF_FFFF) == 0) return 0x8000_0000;
+    return if ((u & 0x8000_0000) != 0) ~u else (u ^ 0x8000_0000);
 }
 
 fn loadSortKeyHost(p: [*]const u8, idx: usize, dt: ext.DType) u64 {

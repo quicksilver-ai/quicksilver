@@ -672,6 +672,17 @@ pub fn ropePagedKvAppend(
 // ---------------------------------------------------------------------------
 
 /// Greedy argmax over `[b, v]` logits (`bf16` or `f32`), lowest index wins ties.
+/// Single-owner CPU twin for `qs_argmax_better_mlx` (#922 K05/K06, PD7, #1190):
+/// any NaN beats any non-NaN (lowest index wins among NaNs); among non-NaNs higher value
+/// wins, with lowest index breaking `==` ties (including `-0.0 == +0.0`).
+pub fn argmaxBetterMlx(cand_v: f32, cand_i: usize, best_v: f32, best_i: usize) bool {
+    const cand_nan = std.math.isNan(cand_v);
+    const best_nan = std.math.isNan(best_v);
+    if (cand_nan) return !best_nan or cand_i < best_i;
+    if (best_nan) return false;
+    return cand_v > best_v or (cand_v == best_v and cand_i < best_i);
+}
+
 pub fn greedyArgmax(comptime T: type, logits: []const T, ids: []i32, vals: []f32, b: usize, v: usize) Error!void {
     if (v == 0) return Error.InvalidShape;
     const need = try checkedProduct(&.{ b, v });
@@ -681,7 +692,7 @@ pub fn greedyArgmax(comptime T: type, logits: []const T, ids: []i32, vals: []f32
         var best_v = decode(T, logits[bi * v]);
         for (1..v) |vi| {
             const fv = decode(T, logits[bi * v + vi]);
-            if (fv > best_v) {
+            if (argmaxBetterMlx(fv, vi, best_v, best_i)) {
                 best_v = fv;
                 best_i = vi;
             }

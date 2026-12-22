@@ -64,6 +64,7 @@ ENABLED_FAMILIES: tuple[str, ...] = (
     "silu",
     "swiglu",
     "gelu",
+    "sort_key",
 )
 
 # Full catalog of all design section 7 name families (for --all-families and self-test).
@@ -105,7 +106,7 @@ FAMILY_K_OWNERS: dict[str, tuple[str, ...]] = {
     "silu": ("qs_silu_",),
     "swiglu": ("qs_swiglu_", "qs_silu_mul_"),
     "gelu": ("qs_gelu_",),
-    "sort_key": ("qs_f32_to_ord", "qs_i32_to_ord"),
+    "sort_key": ("qs_f32_to_ord", "qs_f32_sort_key_mlx", "qs_i32_to_ord"),
     "argmax": ("QS_GREEDY_ARGMAX_", "qs_argmax_"),
     "topk": ("qs_topk_", "qs_f32_to_ord"),
     "to_bf16": ("qs_f32_to_bf16", "qs_bf16_from_f32"),

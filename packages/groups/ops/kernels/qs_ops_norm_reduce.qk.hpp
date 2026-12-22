@@ -1959,6 +1959,33 @@ inline void qs_argmax_combine(thread V& bv, thread uint& bi, V ov, uint oi) {
     }
 }
 
+template <>
+inline void qs_argmax_combine<float>(thread float& bv, thread uint& bi, float ov, uint oi) {
+    if (oi != 0xFFFFFFFFu) {
+        if (bi == 0xFFFFFFFFu || qs_argmax_better_mlx(ov, oi, bv, bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+}
+
+inline void qs_argmax_fast_step_f32(float ov, uint oi, thread float& bv, thread uint& bi, thread uint& max_mag) {
+    max_mag = metal::max(max_mag, as_type<uint>(ov) & 0x7FFFFFFFu);
+    if (bi == 0xFFFFFFFFu || ov > bv) {
+        bv = ov;
+        bi = oi;
+    }
+}
+
+inline void qs_argmax_fast_step_bf16(ushort raw, uint oi, thread float& bv, thread uint& bi, thread ushort& max_mag) {
+    max_mag = metal::max(max_mag, ushort(raw & 0x7FFFu));
+    const float ov = float(as_type<bfloat16_t>(raw));
+    if (bi == 0xFFFFFFFFu || ov > bv) {
+        bv = ov;
+        bi = oi;
+    }
+}
+
 template <typename V>
 inline void qs_argmax_simd_reduce(thread V& bv, thread uint& bi, uint lane) {
     for (ushort delta = 16u; delta > 0u; delta >>= 1) {
@@ -1995,20 +2022,20 @@ inline void qs_argmax_tg_reduce(
     }
 }
 
-inline void qs_argmax_scan4_f32(const device float* ptr, uint base_idx, thread float& bv, thread uint& bi) {
+inline void qs_argmax_scan4_f32_fast(const device float* ptr, uint base_idx, thread float& bv, thread uint& bi, thread uint& max_mag) {
     const float4 v = *(const device float4*)ptr;
-    qs_argmax_combine(bv, bi, v.x, base_idx);
-    qs_argmax_combine(bv, bi, v.y, base_idx + 1u);
-    qs_argmax_combine(bv, bi, v.z, base_idx + 2u);
-    qs_argmax_combine(bv, bi, v.w, base_idx + 3u);
+    qs_argmax_fast_step_f32(v.x, base_idx, bv, bi, max_mag);
+    qs_argmax_fast_step_f32(v.y, base_idx + 1u, bv, bi, max_mag);
+    qs_argmax_fast_step_f32(v.z, base_idx + 2u, bv, bi, max_mag);
+    qs_argmax_fast_step_f32(v.w, base_idx + 3u, bv, bi, max_mag);
 }
 
-inline void qs_argmax_scan4_bf16(const device bfloat16_t* ptr, uint base_idx, thread float& bv, thread uint& bi) {
+inline void qs_argmax_scan4_bf16_fast(const device bfloat16_t* ptr, uint base_idx, thread float& bv, thread uint& bi, thread ushort& max_mag) {
     const ushort4 v = *(const device ushort4*)ptr;
-    qs_argmax_combine(bv, bi, float(as_type<bfloat16_t>(v.x)), base_idx);
-    qs_argmax_combine(bv, bi, float(as_type<bfloat16_t>(v.y)), base_idx + 1u);
-    qs_argmax_combine(bv, bi, float(as_type<bfloat16_t>(v.z)), base_idx + 2u);
-    qs_argmax_combine(bv, bi, float(as_type<bfloat16_t>(v.w)), base_idx + 3u);
+    qs_argmax_fast_step_bf16(v.x, base_idx, bv, bi, max_mag);
+    qs_argmax_fast_step_bf16(v.y, base_idx + 1u, bv, bi, max_mag);
+    qs_argmax_fast_step_bf16(v.z, base_idx + 2u, bv, bi, max_mag);
+    qs_argmax_fast_step_bf16(v.w, base_idx + 3u, bv, bi, max_mag);
 }
 
 inline void qs_argmax_scan4_i32(const device int* ptr, uint base_idx, thread int& bv, thread uint& bi) {
@@ -2042,29 +2069,45 @@ inline void qs_argmax_scan_chunk<float, float>(
     thread uint& bi) {
     const uint stride = lsize_x * 4u;
     uint idx = tid * 4u;
+    uint max_mag = 0u;
     if ((size_t(row) & 15ul) == 0ul) {
         for (uint b = 0u; b < blocks; ++b) {
-            qs_argmax_scan4_f32(row + idx, start_idx + idx, bv, bi);
+            qs_argmax_scan4_f32_fast(row + idx, start_idx + idx, bv, bi, max_mag);
             idx += stride;
         }
         const uint tail_off = tid * 4u;
         if (tail_off + 4u <= extra) {
-            qs_argmax_scan4_f32(row + idx, start_idx + idx, bv, bi);
+            qs_argmax_scan4_f32_fast(row + idx, start_idx + idx, bv, bi, max_mag);
         } else {
             for (uint j = 0u; tail_off + j < extra; ++j) {
-                qs_argmax_combine(bv, bi, row[idx + j], start_idx + idx + j);
+                qs_argmax_fast_step_f32(row[idx + j], start_idx + idx + j, bv, bi, max_mag);
             }
         }
     } else {
         for (uint b = 0u; b < blocks; ++b) {
             for (uint j = 0u; j < 4u; ++j) {
-                qs_argmax_combine(bv, bi, row[idx + j], start_idx + idx + j);
+                qs_argmax_fast_step_f32(row[idx + j], start_idx + idx + j, bv, bi, max_mag);
             }
             idx += stride;
         }
         const uint tail_off = tid * 4u;
         for (uint j = 0u; j < 4u && tail_off + j < extra; ++j) {
-            qs_argmax_combine(bv, bi, row[idx + j], start_idx + idx + j);
+            qs_argmax_fast_step_f32(row[idx + j], start_idx + idx + j, bv, bi, max_mag);
+        }
+    }
+    if (max_mag > 0x7F800000u) {
+        bv = -INFINITY;
+        bi = 0xFFFFFFFFu;
+        idx = tid * 4u;
+        for (uint b = 0u; b < blocks; ++b) {
+            for (uint j = 0u; j < 4u; ++j) {
+                qs_argmax_combine<float>(bv, bi, row[idx + j], start_idx + idx + j);
+            }
+            idx += stride;
+        }
+        const uint tail_off = tid * 4u;
+        for (uint j = 0u; j < 4u && tail_off + j < extra; ++j) {
+            qs_argmax_combine<float>(bv, bi, row[idx + j], start_idx + idx + j);
         }
     }
 }
@@ -2081,29 +2124,45 @@ inline void qs_argmax_scan_chunk<bfloat16_t, float>(
     thread uint& bi) {
     const uint stride = lsize_x * 4u;
     uint idx = tid * 4u;
+    ushort max_mag = 0u;
     if ((size_t(row) & 7ul) == 0ul) {
         for (uint b = 0u; b < blocks; ++b) {
-            qs_argmax_scan4_bf16(row + idx, start_idx + idx, bv, bi);
+            qs_argmax_scan4_bf16_fast(row + idx, start_idx + idx, bv, bi, max_mag);
             idx += stride;
         }
         const uint tail_off = tid * 4u;
         if (tail_off + 4u <= extra) {
-            qs_argmax_scan4_bf16(row + idx, start_idx + idx, bv, bi);
+            qs_argmax_scan4_bf16_fast(row + idx, start_idx + idx, bv, bi, max_mag);
         } else {
             for (uint j = 0u; tail_off + j < extra; ++j) {
-                qs_argmax_combine(bv, bi, float(row[idx + j]), start_idx + idx + j);
+                qs_argmax_fast_step_bf16(as_type<ushort>(row[idx + j]), start_idx + idx + j, bv, bi, max_mag);
             }
         }
     } else {
         for (uint b = 0u; b < blocks; ++b) {
             for (uint j = 0u; j < 4u; ++j) {
-                qs_argmax_combine(bv, bi, float(row[idx + j]), start_idx + idx + j);
+                qs_argmax_fast_step_bf16(as_type<ushort>(row[idx + j]), start_idx + idx + j, bv, bi, max_mag);
             }
             idx += stride;
         }
         const uint tail_off = tid * 4u;
         for (uint j = 0u; j < 4u && tail_off + j < extra; ++j) {
-            qs_argmax_combine(bv, bi, float(row[idx + j]), start_idx + idx + j);
+            qs_argmax_fast_step_bf16(as_type<ushort>(row[idx + j]), start_idx + idx + j, bv, bi, max_mag);
+        }
+    }
+    if (max_mag > 0x7F80u) {
+        bv = -INFINITY;
+        bi = 0xFFFFFFFFu;
+        idx = tid * 4u;
+        for (uint b = 0u; b < blocks; ++b) {
+            for (uint j = 0u; j < 4u; ++j) {
+                qs_argmax_combine<float>(bv, bi, float(row[idx + j]), start_idx + idx + j);
+            }
+            idx += stride;
+        }
+        const uint tail_off = tid * 4u;
+        for (uint j = 0u; j < 4u && tail_off + j < extra; ++j) {
+            qs_argmax_combine<float>(bv, bi, float(row[idx + j]), start_idx + idx + j);
         }
     }
 }

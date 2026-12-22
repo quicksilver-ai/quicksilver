@@ -14,40 +14,10 @@ fn rneClampI8(x: f32) i8 {
 }
 
 fn greedyArgmaxRowRef(row: []const u16) struct { id: i32, val: f32 } {
-    var tg_val: [256]f32 = @splat(0.0);
-    var tg_idx: [256]u32 = @splat(0xffff_ffff);
-    for (0..256) |tid| {
-        var have = false;
-        var best_v: f32 = 0.0;
-        var best_i: u32 = 0;
-        var v: usize = tid;
-        while (v < row.len) : (v += 256) {
-            const fv = qs.bf16ToF32(row[v]);
-            if (!have or fv > best_v or (fv == best_v and @as(u32, @intCast(v)) < best_i)) {
-                have = true;
-                best_v = fv;
-                best_i = @intCast(v);
-            }
-        }
-        tg_val[tid] = best_v;
-        tg_idx[tid] = if (have) best_i else 0xffff_ffff;
-    }
-    var stride: usize = 128;
-    while (stride > 0) : (stride >>= 1) {
-        for (0..stride) |tid| {
-            const i_other = tg_idx[tid + stride];
-            if (i_other != 0xffff_ffff) {
-                const i_me = tg_idx[tid];
-                const v_other = tg_val[tid + stride];
-                const v_me = tg_val[tid];
-                if (i_me == 0xffff_ffff or v_other > v_me or (v_other == v_me and i_other < i_me)) {
-                    tg_val[tid] = v_other;
-                    tg_idx[tid] = i_other;
-                }
-            }
-        }
-    }
-    return .{ .id = @bitCast(tg_idx[0]), .val = tg_val[0] };
+    var ids: [1]i32 = undefined;
+    var vals: [1]f32 = undefined;
+    qs.llm_ref.greedyArgmax(u16, row, &ids, &vals, 1, row.len) catch unreachable;
+    return .{ .id = ids[0], .val = vals[0] };
 }
 
 test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrepassRmsNorm, TeeStore/Horizontal, BoundsCheckedGatherScatter, and FMA GroupedCombine" {

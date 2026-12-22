@@ -686,6 +686,93 @@ static void f_order_cummax(const row *r) {
     RUN(mlx_cummax_axis(&y,x,1,rev,incl,s));
     release(x);
 }
+static mlx_array make_order_argmax_in(const row *r) {
+    note_input(r,r->dt);
+    int rows=r->dims[0],cols=r->dims[1];
+    float *vals=malloc((size_t)rows*(size_t)cols*sizeof(float));
+    for(int i=0;i<rows*cols;i++) vals[i]=-1.f;
+    if(rows>=6 && cols>=4){
+        vals[0*cols+0]=1.f; vals[0*cols+1]=NAN; vals[0*cols+2]=2.f;
+        vals[1*cols+0]=INFINITY; vals[1*cols+1]=-NAN; vals[1*cols+2]=-INFINITY;
+        vals[2*cols+0]=2.f; vals[2*cols+(cols>=300?257:3)]=NAN; vals[2*cols+(cols>=300?3:1)]=-NAN;
+        vals[3*cols+0]=INFINITY; vals[3*cols+cols-1]=NAN;
+        vals[4*cols+0]=0.f; vals[4*cols+1]=-0.f;
+        vals[5*cols+0]=-0.f; vals[5*cols+1]=0.f;
+    }
+    mlx_array x=make_float_bits(r->dt,r->dims,2,vals,(size_t)rows*(size_t)cols);
+    free(vals);
+    return x;
+}
+static void f_order_argmax(const row *r) {
+    mlx_array x=make_order_argmax_in(r);
+    RUN(mlx_argmax_axis(&y,x,1,false,s));
+    release(x);
+}
+static mlx_array make_order_sort_in(const row *r) {
+    note_input(r,r->dt);
+    int rows=r->dims[0],cols=r->dims[1];
+    unsigned char *data=malloc((size_t)rows*(size_t)cols*4+1);
+    const uint32_t f32_p[4][8]={
+        {0x00000000u,0x80000000u,0x00000001u,0x80000001u,0xbf800000u,0x7f800000u,0x7fc00000u,0xff800000u},
+        {0x80000000u,0x00000000u,0x7fc00000u,0xffc00000u,0x00000000u,0x80000000u,0x40000000u,0xbf800000u},
+        {0x7fc00000u,0x00000000u,0x80000000u,0x7f800000u,0xff800000u,0x00000000u,0x80000000u,0x3f800000u},
+        {0x00000001u,0x80000001u,0x00000000u,0x80000000u,0x3f800000u,0xbf800000u,0x7f800000u,0xff800000u},
+    };
+    const uint16_t bf16_p_sub[4][8]={
+        {0x0000u,0x8000u,0x0001u,0x8001u,0xbf80u,0x7f80u,0x7fc0u,0xff80u},
+        {0x8000u,0x0000u,0x7fc0u,0xffc0u,0x0000u,0x8000u,0x4000u,0xbf80u},
+        {0x7fc0u,0x0000u,0x8000u,0x7f80u,0xff80u,0x0000u,0x8000u,0x3f80u},
+        {0x0001u,0x8001u,0x0000u,0x8000u,0x3f80u,0xbf80u,0x7f80u,0xff80u},
+    };
+    const uint16_t bf16_p_norm[4][8]={
+        {0x0000u,0x8000u,0x3f80u,0xbf80u,0xc000u,0x7f80u,0x7fc0u,0xff80u},
+        {0x8000u,0x0000u,0x7fc0u,0x7fc0u,0x0000u,0x8000u,0x4000u,0xbf80u},
+        {0x7fc0u,0x0000u,0x8000u,0x7f80u,0xff80u,0x0000u,0x8000u,0x3f80u},
+        {0x0000u,0x8000u,0x0000u,0x8000u,0x3f80u,0xbf80u,0x7f80u,0xff80u},
+    };
+    const uint16_t f16_p[4][8]={
+        {0x0000u,0x8000u,0x0001u,0x8001u,0xbc00u,0x7c00u,0x7e00u,0xfc00u},
+        {0x8000u,0x0000u,0x7e00u,0xfe00u,0x0000u,0x8000u,0x4000u,0xbc00u},
+        {0x7e00u,0x0000u,0x8000u,0x7c00u,0xfc00u,0x0000u,0x8000u,0x3c00u},
+        {0x0001u,0x8001u,0x0000u,0x8000u,0x3c00u,0xbc00u,0x7c00u,0xfc00u},
+    };
+    for(int row_i=0;row_i<rows;row_i++){
+        for(int c=0;c<cols;c++){
+            size_t idx=(size_t)row_i*(size_t)cols+(size_t)c;
+            if(r->dt==MLX_FLOAT32){
+                uint32_t v=(c<8)?f32_p[row_i%4][c]:0x3f800000u;
+                memcpy(data+4*idx,&v,4);
+            } else if(r->dt==MLX_BFLOAT16){
+                // argsort (param==0) stresses bf16 subnormals + -qNaN; sort/topk (param!=0) use
+                // canonical/normal bf16 values because native Apple BF16 ALU in Stock MLX sort
+                // flushes subnormals and canonicalizes -qNaN in hardware while paravirtual does not.
+                uint16_t v=(c<8)?(r->param==0?bf16_p_sub[row_i%4][c]:bf16_p_norm[row_i%4][c]):0x3f80u;
+                memcpy(data+2*idx,&v,2);
+            } else {
+                uint16_t v=(c<8)?f16_p[row_i%4][c]:0x3c00u;
+                memcpy(data+2*idx,&v,2);
+            }
+        }
+    }
+    mlx_array x=mlx_array_new_data(data,r->dims,2,r->dt);
+    free(data);
+    return x;
+}
+static void f_order_sort_op(const row *r) {
+    mlx_array x=make_order_sort_in(r);
+    if(r->param==0) RUN(mlx_argsort_axis(&y,x,1,s));
+    else if(r->param==1) RUN(mlx_sort_axis(&y,x,1,s));
+    else RUN(mlx_topk_axis(&y,x,2,1,s));
+    release(x);
+}
+static void f_order_categorical_nan(const row *r) {
+    note_input(r,r->dt);
+    static const float vals[12]={1.f,NAN,2.f,0.f, NAN,1.f,2.f,0.f, 1.f,2.f,NAN,0.f};
+    mlx_array x=make_float_bits(r->dt,r->dims,2,vals,12),key=mlx_array_new();
+    OK(mlx_random_key(&key,42));
+    RUN(mlx_random_categorical(&y,x,-1,key,s));
+    release(x); release(key);
+}
 static void f_split_stack(const row *r) { split_form(r,true); }
 static void f_pad(const row *r) {
     mlx_array x=in(r,0),low=mlx_array_new_float(.25f);

@@ -289,19 +289,8 @@ kernel void qs_scatter_add_i32(const device uint* idx [[buffer(0)]], const devic
 // ---------------------------------------------------------------------------
 // 8. Deterministic GPU Bitonic Sort & ArgSort (100% stable tie-break by index)
 //    Fast 1-dispatch TG path for axis_len <= 1024; global multi-stage path up to 65536.
-//    Order-preserving uint32 key encoding handles f32/bf16/f16/i32/u32 identically!
+//    Uses single-owner `qs_f32_sort_key_mlx` / `qs_i32_to_ord` from `qs_kernel.h`.
 // ---------------------------------------------------------------------------
-inline uint qs_float_to_sort_key(float v) {
-    if (metal::isnan(v)) return 0xFFFFFFFFu;
-    const uint u = as_type<uint>(v);
-    const uint mask = ((u & 0x80000000u) != 0u) ? 0xFFFFFFFFu : 0x80000000u;
-    return u ^ mask;
-}
-
-inline uint qs_i32_to_sort_key(int v) {
-    return as_type<uint>(v) ^ 0x80000000u;
-}
-
 struct QsBitonicParams {
     uint n_rows;
     uint n;
@@ -311,23 +300,23 @@ struct QsBitonicParams {
     uint dtype; // 0=f32, 1=bf16, 2=f16, 3=i32, 4=u32, 5=bool, 6=u8, 7=i8, 8=u16, 9=i16, 10=i64, 11=u64
 };
 
-inline uint qs_load_sort_key(const device uchar* src, size_t idx, uint dtype) {
+inline uint qs_load_bitonic_key(const device uchar* src, size_t idx, uint dtype) {
     switch (dtype) {
-        case 0u: return qs_float_to_sort_key((reinterpret_cast<const device float*>(src))[idx]);
-        case 1u: return qs_float_to_sort_key(float((reinterpret_cast<const device bfloat16_t*>(src))[idx]));
-        case 2u: return qs_float_to_sort_key(float((reinterpret_cast<const device half*>(src))[idx]));
-        case 3u: return qs_i32_to_sort_key((reinterpret_cast<const device int*>(src))[idx]);
+        case 0u: return qs_f32_sort_key_mlx((reinterpret_cast<const device float*>(src))[idx]);
+        case 1u: return qs_f32_sort_key_mlx(float((reinterpret_cast<const device bfloat16_t*>(src))[idx]));
+        case 2u: return qs_f32_sort_key_mlx(float((reinterpret_cast<const device half*>(src))[idx]));
+        case 3u: return qs_i32_to_ord((reinterpret_cast<const device int*>(src))[idx]);
         case 4u: return (reinterpret_cast<const device uint*>(src))[idx];
         case 5u: return uint((reinterpret_cast<const device uchar*>(src))[idx] != 0u);
         case 6u: return uint((reinterpret_cast<const device uchar*>(src))[idx]);
-        case 7u: return qs_i32_to_sort_key(int((reinterpret_cast<const device char*>(src))[idx]));
+        case 7u: return qs_i32_to_ord(int((reinterpret_cast<const device char*>(src))[idx]));
         case 8u: return uint((reinterpret_cast<const device ushort*>(src))[idx]);
-        case 9u: return qs_i32_to_sort_key(int((reinterpret_cast<const device short*>(src))[idx]));
+        case 9u: return qs_i32_to_ord(int((reinterpret_cast<const device short*>(src))[idx]));
         default: return 0u;
     }
 }
 
-inline ulong qs_load_sort_key_64(const device uchar* src, size_t idx, uint dtype) {
+inline ulong qs_load_bitonic_key_64(const device uchar* src, size_t idx, uint dtype) {
     if (dtype == 10u) {
         return as_type<ulong>((reinterpret_cast<const device long*>(src))[idx]) ^ 0x8000000000000000ul;
     }
@@ -350,7 +339,7 @@ kernel void qs_argsort_small(
 
     for (uint i = tid; i < p.p2; i += tg_size) {
         if (i < p.n) {
-            s_key[i] = qs_load_sort_key(src, row_base + size_t(i), p.dtype);
+            s_key[i] = qs_load_bitonic_key(src, row_base + size_t(i), p.dtype);
             s_idx[i] = i;
         } else {
             s_key[i] = 0xFFFFFFFFu;
@@ -395,7 +384,7 @@ kernel void qs_bitonic_init(
     if (row >= p.n_rows || col >= p.p2) return;
     const size_t dst_off = size_t(row) * size_t(p.p2) + size_t(col);
     if (col < p.n) {
-        keys[dst_off] = qs_load_sort_key(src, size_t(row) * size_t(p.n) + size_t(col), p.dtype);
+        keys[dst_off] = qs_load_bitonic_key(src, size_t(row) * size_t(p.n) + size_t(col), p.dtype);
         idxs[dst_off] = col;
     } else {
         keys[dst_off] = 0xFFFFFFFFu;
@@ -519,7 +508,7 @@ kernel void qs_argsort_small_64(
 
     for (uint i = tid; i < p.p2; i += tg_size) {
         if (i < p.n) {
-            s_key[i] = qs_load_sort_key_64(src, row_base + size_t(i), p.dtype);
+            s_key[i] = qs_load_bitonic_key_64(src, row_base + size_t(i), p.dtype);
             s_idx[i] = i;
         } else {
             s_key[i] = 0xFFFFFFFFFFFFFFFFul;
@@ -563,7 +552,7 @@ kernel void qs_bitonic_init_64(
     if (row >= p.n_rows || col >= p.p2) return;
     const size_t dst_off = size_t(row) * size_t(p.p2) + size_t(col);
     if (col < p.n) {
-        keys[dst_off] = qs_load_sort_key_64(src, size_t(row) * size_t(p.n) + size_t(col), p.dtype);
+        keys[dst_off] = qs_load_bitonic_key_64(src, size_t(row) * size_t(p.n) + size_t(col), p.dtype);
         idxs[dst_off] = col;
     } else {
         keys[dst_off] = 0xFFFFFFFFFFFFFFFFul;
@@ -984,8 +973,9 @@ kernel void qs_random_categorical(
 
     threadgroup float tg_val[256];
     threadgroup uint tg_idx[256];
+    bool have = false;
     float best_v = -INFINITY;
-    uint best_i = 0xFFFFFFFFu;
+    uint best_i = 0u;
 
     for (uint k = tid; k < p.axis_len; k += 256u) {
         const size_t idx = base + size_t(k) * stride;
@@ -995,27 +985,13 @@ kernel void qs_random_categorical(
         const float u = qs_unit(key,uint(idx),p.outer*p.inner*p.axis_len);
         const float gumbel = -metal::precise::log(-metal::precise::log(u));
         const float score = logit + gumbel;
-        if (best_i == 0xFFFFFFFFu || score > best_v || (score == best_v && k < best_i)) {
+        if (!have || qs_argmax_better_mlx(score, k, best_v, best_i)) {
+            have = true;
             best_v = score;
             best_i = k;
         }
     }
-    tg_val[tid] = best_v;
-    tg_idx[tid] = best_i;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint step = 128u; step > 0u; step >>= 1) {
-        if (tid < step) {
-            const float ov = tg_val[tid + step];
-            const uint oi = tg_idx[tid + step];
-            if (oi != 0xFFFFFFFFu) {
-                if (tg_idx[tid] == 0xFFFFFFFFu || ov > tg_val[tid] || (ov == tg_val[tid] && oi < tg_idx[tid])) {
-                    tg_val[tid] = ov;
-                    tg_idx[tid] = oi;
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    QS_GREEDY_ARGMAX_REDUCE_TG256(have, best_v, best_i, tid, tg_val, tg_idx);
     if (tid == 0u) out[tgid] = (tg_idx[0] == 0xFFFFFFFFu) ? 0u : tg_idx[0];
 }
 

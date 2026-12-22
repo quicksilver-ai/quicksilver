@@ -1144,9 +1144,37 @@ QS_FUNC QS_FORCEINLINE qs_i8 quant_i8_elem(float x) {
 
 } // namespace qs_fwht
 
+// Single-owner MLX 0.33.0 ArgMax comparator (#922 K05/K06, PD7, #1190):
+// Returns true iff `(cand_v, cand_i)` strictly beats `(best_v, best_i)`:
+//   1. Any NaN beats any non-NaN; between two NaNs, strictly lower index wins.
+//   2. Among non-NaNs, higher value wins; on == ties (incl. -0.0 == +0.0), lower index wins.
+// Bit-level NaN checks and fast-math integer order-key comparison keep semantics identical
+// across `precise`, `mlx_safe`, and `fast`.
+QS_FUNC QS_FORCEINLINE bool qs_argmax_better_mlx(
+    float cand_v,
+    qs_u32 cand_i,
+    float best_v,
+    qs_u32 best_i
+) {
+    const qs_u32 uc = qs_f32_to_bits(cand_v);
+    const qs_u32 ub = qs_f32_to_bits(best_v);
+    const bool cand_nan = qs_isnan_f32_bits(uc);
+    const bool best_nan = qs_isnan_f32_bits(ub);
+    if (cand_nan) return !best_nan || (cand_i < best_i);
+    if (best_nan) return false;
+#if defined(QS_FAST_MATH)
+    const qs_u32 kc = qs_f32_bits_to_order_key(uc);
+    const qs_u32 kb = qs_f32_bits_to_order_key(ub);
+    return (kc > kb) || ((kc == kb) && (cand_i < best_i));
+#else
+    return (cand_v > best_v) || ((cand_v == best_v) && (cand_i < best_i));
+#endif
+}
+
 // Single-owner 256-thread shared-memory greedy argmax halving tree (lowest-index tie-breaking,
-// exact NaN semantics). Shared by `qs_llm_greedy_argmax_{bf16,f32}` and fusion `RowArgmaxMapCore`.
-// Expands inline in the caller CFG so Metal AIR stays 100% byte-identical to pre-extraction baseline.
+// exact MLX NaN-first semantics). Shared by `qs_llm_greedy_argmax_{bf16,f32}`,
+// Shared by `qs_argmax_axis_{1p,p1,p2}_{f32,bf16}`, `qs_argmax_axis_{f32,bf16}`,
+// `qs_greedy_argmax_{bf16,f32}`, `qs_random_categorical`, and fusion `RowArgmaxMapCore`.
 #define QS_GREEDY_ARGMAX_REDUCE_TG256(have_, best_v_, best_i_, tid_, tg_val_, tg_idx_) \
     do { \
         (tg_val_)[(tid_)] = (best_v_); \
@@ -1159,7 +1187,7 @@ QS_FUNC QS_FORCEINLINE qs_i8 quant_i8_elem(float x) {
                     const qs_u32 qs__i_me = (tg_idx_)[(tid_)]; \
                     const float qs__v_other = (tg_val_)[(tid_) + qs__stride]; \
                     const float qs__v_me = (tg_val_)[(tid_)]; \
-                    if (qs__i_me == 0xffffffffu || qs__v_other > qs__v_me || (qs__v_other == qs__v_me && qs__i_other < qs__i_me)) { \
+                    if (qs__i_me == 0xffffffffu || qs_argmax_better_mlx(qs__v_other, qs__i_other, qs__v_me, qs__i_me)) { \
                         (tg_val_)[(tid_)] = qs__v_other; \
                         (tg_idx_)[(tid_)] = qs__i_other; \
                     } \
@@ -1170,11 +1198,26 @@ QS_FUNC QS_FORCEINLINE qs_i8 quant_i8_elem(float x) {
     } while (0)
 
 // Single-owner IEEE-754 order-preserving f32 <-> u32 key bijection.
-// Shared by `pr2_sampling_cores.qkh.hpp` (SMP-05) and fusion `RowBoundedTopKMapCore`.
+// Shared by `pr2_sampling_cores.qkh.hpp` (SMP-05), fusion `RowBoundedTopKMapCore`,
+// and `qs_f32_sort_key_mlx` (`qs_elem_index_sort_quant.qk.hpp`).
 QS_FUNC QS_FORCEINLINE qs_u32 qs_f32_to_ord(float x) {
     if (x == 0.0f) x = 0.0f;
     const qs_u32 u = qs_f32_to_bits(x);
     return ((u & 0x80000000u) != 0u) ? (~u) : (u ^ 0x80000000u);
+}
+
+// Single-owner MLX 0.33.0 float sort key (#922 K01-K03, #1190):
+//   - NaN -> 0xFFFFFFFFu (sorts last, stably by index).
+//   - -0.0, +0.0 (and DAZ-flushed f32/bf16 subnormals on Metal) -> 0x80000000u (stable by index).
+//   - All other values preserve IEEE-754 ascending order.
+QS_FUNC QS_FORCEINLINE qs_u32 qs_f32_sort_key_mlx(float x) {
+    if (qs_isnan_f32(x)) return 0xFFFFFFFFu;
+    return qs_f32_to_ord(x);
+}
+
+// Single-owner signed i32 -> order-preserving u32 key (#922 K04).
+QS_FUNC QS_FORCEINLINE qs_u32 qs_i32_to_ord(qs_i32 v) {
+    return ((qs_u32)v) ^ 0x80000000u;
 }
 
 QS_FUNC QS_FORCEINLINE float qs_ord_to_f32(qs_u32 o) {
