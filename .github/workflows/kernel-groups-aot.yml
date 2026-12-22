@@ -44,19 +44,15 @@ jobs:
           echo "$PWD/zig-x86_64-linux-${ZIG_VER}" >> "$GITHUB_PATH"
           "$PWD/zig-x86_64-linux-${ZIG_VER}/zig" version
 
-      - name: Install pinned upstream Clang 19 + LLD 19 + LLVM 19 + Clang tools 19
-        env:
-          CLANG_PKG_VER: "1:19.1.1-1ubuntu1~24.04.2"
+      - name: Install and verify Clang 19 + LLD 19 + LLVM 19 + Clang tools 19
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            "clang-19=${CLANG_PKG_VER}" \
-            "lld-19=${CLANG_PKG_VER}" \
-            "llvm-19=${CLANG_PKG_VER}" \
-            "clang-tools-19=${CLANG_PKG_VER}"
-          echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
-          /usr/lib/llvm-19/bin/clang++ --version
-          /usr/lib/llvm-19/bin/llvm-readobj --version
+            clang-19 \
+            lld-19 \
+            llvm-19 \
+            clang-tools-19
+          bash scripts/ci/fetch-pinned.sh --verify llvm-aot-toolchain
           dpkg-query -W -f='${Package} ${Version}\n' clang-19 lld-19 llvm-19 clang-tools-19
 
       - name: Install pinned NVRTC 12.6.85 (no GPU required)
@@ -65,8 +61,6 @@ jobs:
           echo "NVRTC_LIB=$RUNNER_TEMP/cuda/nvidia/cuda_nvrtc/lib/libnvrtc.so.12" >> "$GITHUB_ENV"
 
       - name: Run quickgroup-common tests and AOT compile checks (CUDA, NVRTC, RDNA 3.5/4, CDNA3, IR, AMDGPU asm)
-        env:
-          CLANG_BIN: /usr/lib/llvm-19/bin/clang++
         run: |
           zig build quickgroup-common-test quickgroup-nax-int8-test quickgroup-nax-bf16-test kernel-groups-check qs-kg-validate qs-fusion-gen
           (cd packages/groups/common && zig build test)
