@@ -10,6 +10,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=scripts/ci/test-lib.sh
 source "$root/scripts/ci/test-lib.sh"
 python3 -I - "${1:-./zig-out/bin/qpk}" <<'PY'
+import hashlib
 import os
 import json
 import shlex
@@ -678,6 +679,79 @@ def t6_optional_read_recovery(root):
     print("PASS t6-rt-abs-outside", flush=True)
 
 
+def t7_chmod000_and_runtime_use_atomic(root):
+    """#977: chmod-000 .quickpack surfaces contextual diagnostics and runtime use does not switch current before failing."""
+    seed(root, "t7-chmod000")
+    os.chmod(".quickpack", 0o000)
+    try:
+        for label, args in (
+            ("licenses", ("licenses",)),
+            ("verify", ("verify",)),
+            ("notices", ("notices",)),
+            ("path", ("path", "fixture")),
+        ):
+            proc = start(args)
+            out, _ = proc.communicate(timeout=30)
+            require(proc.returncode != 0, f"t7-{label}: expected non-zero exit on chmod 000 .quickpack\n{out}")
+            require("IoFailed" in out, f"t7-{label}: expected IoFailed on chmod 000 .quickpack:\n{out}")
+            require(".quickpack" in out, f"t7-{label}: missing contextual '.quickpack' diagnostic:\n{out}")
+            print(f"PASS t7-chmod000-{label}", flush=True)
+    finally:
+        os.chmod(".quickpack", 0o755)
+
+    # Install two valid runtime slots v1 and v2 under a scratch QUICKPACK_HOME, select v1,
+    # then verify `qpk runtime use v2` fails without switching `current` when `.quickpack` is non-writable.
+    rt_root = root / "t7-rt"
+    qp_home = rt_root / "qp-home"
+    tc_root = qp_home / "toolchains" / "quicksilver"
+    lib_name = "libquicksilver.dylib" if sys.platform == "darwin" else "libquicksilver.so"
+    for ver in ("v1", "v2"):
+        slot = tc_root / ver
+        (slot / "bin").mkdir(parents=True)
+        (slot / "lib").mkdir(parents=True)
+        bin_f = slot / "bin" / "qpk"
+        lib_f = slot / "lib" / lib_name
+        bin_f.write_text(f"#!/bin/sh\necho {ver}\n")
+        os.chmod(bin_f, 0o755)
+        lib_f.write_text(f"lib-{ver}\n")
+        os.chmod(lib_f, 0o644)
+        bin_sha = hashlib.sha256(bin_f.read_bytes()).hexdigest()
+        file_sha = hashlib.sha256(lib_f.read_bytes()).hexdigest()
+        lib_sha = hashlib.sha256(f"F\x00{lib_name}\x00644\x00{file_sha}\n".encode()).hexdigest()
+        (slot / ".qpk-runtime").write_text(
+            f"v1\nversion={ver}\ncommit={'0'*40}\nepoch=1\n"
+            f"bin_dir=bin\nlib_dir=lib\nbin_sha256={bin_sha}\nlib_sha256={lib_sha}\n"
+        )
+    rt_env = {"QUICKPACK_HOME": str(qp_home)}
+
+    proc = start(("runtime", "use", "v1"), extra_env=rt_env)
+    out, _ = proc.communicate(timeout=30)
+    require(proc.returncode == 0, f"t7-rt-use-v1 failed: rc={proc.returncode}\n{out}")
+    v1_target = os.readlink(qp_home / "current")
+    require(v1_target.endswith("/v1"), f"t7-rt-use-v1 unexpected current target: {v1_target}")
+
+    for mode_label, mode in (("chmod000", 0o000), ("chmod500", 0o500)):
+        os.chmod(".quickpack", mode)
+        try:
+            proc = start(("runtime", "use", "v2"), extra_env=rt_env)
+            out, _ = proc.communicate(timeout=30)
+            require(proc.returncode != 0, f"t7-rt-{mode_label}: expected failure\n{out}")
+            require(".quickpack" in out, f"t7-rt-{mode_label}: missing contextual '.quickpack' diagnostic:\n{out}")
+            after_target = os.readlink(qp_home / "current")
+            require(after_target == v1_target,
+                    f"t7-rt-{mode_label}: current switched from {v1_target} to {after_target} before failure!\n{out}")
+            print(f"PASS t7-rt-atomic-{mode_label}", flush=True)
+        finally:
+            os.chmod(".quickpack", 0o755)
+
+    proc = start(("runtime", "use", "v2"), extra_env=rt_env)
+    out, _ = proc.communicate(timeout=30)
+    require(proc.returncode == 0, f"t7-rt-use-v2 after restore failed: rc={proc.returncode}\n{out}")
+    require(os.readlink(qp_home / "current").endswith("/v2"), "t7-rt-use-v2 did not switch current")
+    require(os.readlink(Path(".quickpack/runtime")).endswith("/v2"), "t7-rt-use-v2 did not switch .quickpack/runtime")
+    print("PASS t7-rt-use-v2-restored", flush=True)
+
+
 original = Path.cwd()
 with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
     root = Path(tmp).resolve()
@@ -697,6 +771,7 @@ with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
         readers_recover_after_exchange(root)
         property_single_process(root)
         t6_optional_read_recovery(root)
+        t7_chmod000_and_runtime_use_atomic(root)
     finally:
         os.chdir(original)
 PY
