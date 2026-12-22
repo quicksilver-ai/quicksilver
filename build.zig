@@ -1532,13 +1532,14 @@ pub fn build(b: *std.Build) void {
     const run_op_contract_unit = b.addRunArtifact(op_contract_unit_tests);
     test_step.dependOn(&run_op_contract_unit.step);
 
-    const mlx_nax_qmm_unit_tests = b.addTest(.{
-        .name = "mlx-nax-qmm-unit-test",
+    const core_unit_tests = b.addTest(.{
+        .name = "quicksilver-core-unit-test",
         .filters = filters,
         .root_module = qs_test_mod,
     });
-    const run_mlx_nax_qmm_unit = b.addRunArtifact(mlx_nax_qmm_unit_tests);
-    test_step.dependOn(&run_mlx_nax_qmm_unit.step);
+    const run_core_unit = b.addRunArtifact(core_unit_tests);
+    run_core_unit.has_side_effects = true;
+    test_step.dependOn(&run_core_unit.step);
 
     const op_contract_test_mod = b.createModule(.{
         .root_source_file = b.path("src/op_contract_tests.zig"),
@@ -1653,6 +1654,7 @@ pub fn build(b: *std.Build) void {
 
     const qs_test_step = b.step("qs-test", "Run Quicksilver headless tests");
     qs_test_step.dependOn(&run_cpu.step);
+    qs_test_step.dependOn(&run_core_unit.step);
     qs_test_step.dependOn(&run_lifecycle_handle.step);
     qs_test_step.dependOn(&run_op_contract_unit.step);
     qs_test_step.dependOn(&run_op_contract.step);

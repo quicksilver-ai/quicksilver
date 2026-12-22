@@ -1631,7 +1631,7 @@ test "custom_kernel CbC: checkDeclaredWriteInputs, generateSource signature, wri
     const dev_t = try Tensor.initContiguous(@ptrFromInt(0x30000), 0, null, &.{16}, .float32);
     const out_t = try Tensor.initContiguous(@ptrFromInt(0x40000), 0, null, &.{16}, .float32);
     var inline_val: f32 = 1.0;
-    const inline_t = try Tensor.initContiguous(null, 0, @ptrCast(&inline_val), &.{1}, .float32);
+    const inline_t = try Tensor.initInline(@ptrCast(&inline_val), &.{1}, .float32);
 
     // checkDeclaredWriteInputs refuses out-of-range bits and bit 31.
     try checkDeclaredWriteInputs(0b0011, 2);
