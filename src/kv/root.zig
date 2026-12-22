@@ -21,6 +21,7 @@ pub const SeqHandle = ledger.SeqHandle;
 pub const SeqState = ledger.SeqState;
 pub const PageState = ledger.PageState;
 pub const LeaseId = ledger.LeaseId;
+pub const LeaseToken = ledger.LeaseToken;
 pub const LeaseOutcome = ledger.LeaseOutcome;
 pub const LeaseView = ledger.LeaseView;
 pub const LeaseSeqEntry = ledger.LeaseSeqEntry;
