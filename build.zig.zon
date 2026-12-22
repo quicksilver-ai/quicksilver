@@ -11,6 +11,7 @@
         "packages/backends",
         "packages/fsopen",
         "packages/groups",
+        "packages/mlx_stock_metal",
         "packages/qsenv",
         "packages/qsgate",
         "packages/qslifecycle",

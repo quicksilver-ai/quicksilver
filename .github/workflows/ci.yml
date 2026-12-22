@@ -137,6 +137,8 @@ jobs:
           scripts/ci/run-test scripts/check-workflow-pipefail.rb
           scripts/ci/run-test scripts/test-check-kernel-owners.py
           scripts/ci/run-test scripts/check-kernel-owners.py
+          scripts/ci/run-test scripts/test-check-mlx-stock-metal.py
+          scripts/ci/run-test scripts/check-mlx-stock-metal.py
           scripts/ci/run-test --isolated scripts/ci/test-gpu-nax-trigger.py -v
           scripts/ci/run-test --isolated scripts/ci/test-package-graph-trigger.py -v
           scripts/ci/run-test --isolated scripts/ci/test-ci-path-router.py -v
@@ -571,6 +573,8 @@ jobs:
           scripts/ci/run-test scripts/check-workflow-pipefail.rb
           scripts/ci/run-test scripts/test-check-kernel-owners.py
           scripts/ci/run-test scripts/check-kernel-owners.py
+          scripts/ci/run-test scripts/test-check-mlx-stock-metal.py
+          scripts/ci/run-test scripts/check-mlx-stock-metal.py
           scripts/ci/run-test --isolated scripts/ci/test-gpu-nax-trigger.py -v
           scripts/ci/run-test --isolated scripts/ci/test-package-graph-trigger.py -v
           scripts/ci/run-test --isolated scripts/ci/test-ci-path-router.py -v

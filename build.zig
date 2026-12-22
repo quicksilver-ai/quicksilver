@@ -364,7 +364,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod }},
     });
 
-    // Build-time Metal include flattener for verbatim stock MLX 0.33.0 kernels (`packages/groups/gather/`).
+    // Build-time Metal include flattener for verbatim stock MLX 0.33.0 kernels (`packages/mlx_stock_metal/`).
     const metal_flatten_mod = b.createModule(.{
         .root_source_file = b.path("scripts/metal_flatten.zig"),
         .target = b.graph.host,
@@ -376,7 +376,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     });
     const flatten_gather = b.addRunArtifact(metal_flatten_exe);
     flatten_gather.setName("metal-flatten (quickgroup-gather)");
-    flatten_gather.addDirectoryArg(b.path("packages/groups/gather"));
+    flatten_gather.addDirectoryArg(b.path("packages/mlx_stock_metal"));
     const gather_out_dir = flatten_gather.addOutputDirectoryArg("quickgroup_gather");
     _ = flatten_gather.addDepFileOutputArg("quickgroup_gather.d");
     for ([_][]const u8{

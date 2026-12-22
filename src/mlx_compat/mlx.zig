@@ -12180,9 +12180,13 @@ pub fn mlx_gather_qmm(
 
     // Route-class slice 3 (#579): single route owner selects stock MLX 0.33.0's grouped
     // `affine_gather_qmm_rhs_nax` (NAX) or `affine_gather_qmm_rhs` (non-NAX) for sorted bf16
-    // affine gather_qmm when stock's condition holds.
-    if (gi.count > 0 and qd.n_len > 0) {
-        if (stock_route.FloatDType.fromDType(qd.out_dtype)) |fdt| {
+    // affine gather_qmm when stock's condition holds. Like stock MLX, `sorted_indices=true`
+    // trusts the flag (`gather_mm_offsets` binary-searches `rhs_indices`), so unsorted, negative,
+    // or out-of-range indices follow stock behavior rather than the legacy wrap/clamp fallback.
+    if (gi.count > 0 and qd.n_len > 0) blk_route: {
+        const b_i32 = std.math.cast(i32, gi.count) orelse break :blk_route;
+        const fdt = stock_route.FloatDType.fromDType(qd.out_dtype) orelse break :blk_route;
+        {
             const rt = getRuntime() catch return -1;
             const route = stock_route.routeGatherQmm(.{
                 .mode = .affine,
@@ -12191,7 +12195,7 @@ pub fn mlx_gather_qmm(
                 .group_size = @intCast(qd.group_size),
                 .transpose = transpose_w,
                 .m = xb.meta().shape[xb.meta().ndim - 2],
-                .b = @intCast(gi.count),
+                .b = b_i32,
                 .e = qd.e_dim,
                 .n = qd.n_dim,
                 .k = qd.k_dim,
@@ -12225,7 +12229,7 @@ pub fn mlx_gather_qmm(
                     const rhs_u32 = castBox(gi.rhs, .uint32) catch return -1;
                     defer rhs_u32.release();
 
-                    const m_rows: i32 = @intCast(gi.count);
+                    const m_rows: i32 = b_i32;
                     const e_dim: i32 = qd.e_dim;
                     const offset_dims = [_]i32{e_dim};
                     const Runner = struct {

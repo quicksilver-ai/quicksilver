@@ -1,5 +1,5 @@
-MLX Metal gather kernel headers (mlx-metal 0.33.0), vendored verbatim in
-packages/groups/gather/mlx/ with their MIT license in packages/groups/gather/mlx/LICENSE.
+MLX Metal kernel headers (mlx-metal 0.33.0), vendored verbatim in
+packages/mlx_stock_metal/ with their MIT license in packages/mlx_stock_metal/NOTICE.
 
 MLX Metal erf.h and expm1f.h
 MIT License

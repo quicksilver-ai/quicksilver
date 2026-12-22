@@ -4,7 +4,7 @@ package:
   kind: kernel
   license: Apache-2.0
   language: zig
-  description: "MLX 0.33.0 gather matmul kernels: instantiation wrappers over the vendored MLX headers (MIT, see mlx/LICENSE)"
+  description: "MLX 0.33.0 gather matmul kernels: instantiation wrappers over packages/mlx_stock_metal (MIT, see NOTICE)"
 
 toolchain:
   quicksilver: main
@@ -12,3 +12,10 @@ toolchain:
 
 endpoints:
   - metal
+
+dependencies:
+  mlx-stock-metal:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/mlx_stock_metal
+    version: "^0.1.0"

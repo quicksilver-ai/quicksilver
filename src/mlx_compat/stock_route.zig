@@ -157,6 +157,9 @@ fn tableHasSortedRhs(key: GatherQmmKey, group_size: i32, transpose: bool) bool {
 /// Stock MLX 0.33.0 route selection for sorted `gather_qmm`:
 /// - `ops.cpp:5963`: `right_sorted = sorted_indices && !lhs_indices` (deliberate fallback in this
 ///   slice when `rhs_indices` is absent; stock fills an arange over `w`'s batch).
+///   Like stock MLX, setting `sorted_indices = true` trusts the caller's flag (`gather_mm_offsets`
+///   runs binary search over `rhs_indices`), so unsorted, negative, or out-of-range `rhs_indices`
+///   follow stock MLX's behavior rather than the legacy fallback's wrap/clamp.
 /// - `quantized.cpp:2754`: `M == 1 && B >= 16 && right_sorted && B / E >= 4` -> `gather_qmm_rhs`.
 /// - `quantized.cpp:2273-2274`: `is_nax_available() && (enable_tf32 || x.dtype != float32)` ->
 ///   `gather_qmm_rhs_nax` (`bm = (M / E < 64) ? 32 : 64`, `bn = 64`, `bk = 64`, `wm = 2`, `wn = 2`),
@@ -450,7 +453,8 @@ pub fn encodeGatherQmmRhs(
 ) ext.Error!void {
     if (m_rows <= 0 or n <= 0 or k <= 0 or e <= 0) return error.InvalidShape;
 
-    // Pass 1: gather_mm_offsets (matmul.cpp:2335-2355)
+    // Validate both op contracts and compile both pipelines before encoding pass 1 so a pass-2
+    // validation or compile error returns cleanly without leaving pass 1 encoded.
     const off_facts: op_contract.Facts(GatherOffsetsArg) = .init(.{
         .rhs_indices = rhs_indices_u32.facts(),
         .offsets = offsets_i32.facts(),
@@ -459,25 +463,6 @@ pub fn encodeGatherQmmRhs(
         .m_rows = @intCast(m_rows),
         .e = @intCast(e),
     });
-    const off_ticket = off_v.ticket();
-    const offsets_pso = try ctx.pipelines.getOrCompileStaticFc(
-        ctx.dev,
-        .msl,
-        metal_units.get(plan.offsets_unit).source,
-        "gather_mm_offsets",
-        plan.math_mode,
-        &.none,
-    );
-    try enc.bindPipeline(off_ticket, offsets_pso);
-    try enc.setTensorReadOnly(rhs_indices_u32, 0);
-    try enc.setTensor(offsets_i32, 1);
-    try enc.setValue(i32, &m_rows, 2);
-    const g: u32 = @intCast(e);
-    try enc.launchThreads(off_ticket, .{ g, 1, 1 }, .{ @min(g, offsets_pso.max_tg_threads), 1, 1 });
-
-    enc.memoryBarrierBuffers();
-
-    // Pass 2: affine_gather_qmm_rhs_nax (NAX) or affine_gather_qmm_rhs (non-NAX)
     const rhs_route: GatherRhsRoute = if (plan.use_nax) .rhs_nax_bf16 else .rhs_bf16;
     const rhs_facts: op_contract.Facts(GatherRhsArg) = .init(.{
         .x = x.facts(),
@@ -493,9 +478,16 @@ pub fn encodeGatherQmmRhs(
         .k = @intCast(k),
         .e = @intCast(e),
     });
-    const rhs_ticket = rhs_v.ticket();
+    const offsets_pso = try ctx.pipelines.getOrCompileStaticFc(
+        ctx.dev,
+        .msl,
+        metal_units.get(plan.offsets_unit).source,
+        "gather_mm_offsets",
+        plan.math_mode,
+        &.none,
+    );
     const fc = plan.fnConstants();
-    const pso = try ctx.pipelines.getOrCompileStaticFc(
+    const rhs_pso = try ctx.pipelines.getOrCompileStaticFc(
         ctx.dev,
         .msl,
         metal_units.get(plan.unit).source,
@@ -503,7 +495,21 @@ pub fn encodeGatherQmmRhs(
         plan.math_mode,
         &fc,
     );
-    try enc.bindPipeline(rhs_ticket, pso);
+
+    // Pass 1: gather_mm_offsets (matmul.cpp:2335-2355)
+    const off_ticket = off_v.ticket();
+    try enc.bindPipeline(off_ticket, offsets_pso);
+    try enc.setTensorReadOnly(rhs_indices_u32, 0);
+    try enc.setTensor(offsets_i32, 1);
+    try enc.setValue(i32, &m_rows, 2);
+    const g: u32 = @intCast(e);
+    try enc.launchThreads(off_ticket, .{ g, 1, 1 }, .{ @min(g, offsets_pso.max_tg_threads), 1, 1 });
+
+    enc.memoryBarrierBuffers();
+
+    // Pass 2: affine_gather_qmm_rhs_nax (NAX) or affine_gather_qmm_rhs (non-NAX)
+    const rhs_ticket = rhs_v.ticket();
+    try enc.bindPipeline(rhs_ticket, rhs_pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(w, 1);
     try enc.setTensorReadOnly(scales, 2);

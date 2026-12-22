@@ -1,6 +1,11 @@
-MIT License
+Stock MLX 0.33.0 Metal Sources (`packages/mlx_stock_metal/`)
 
-Copyright © 2023 Apple Inc.
+This package contains verbatim Metal headers and preamble sources extracted
+directly from Apple Inc.'s MLX 0.33.0 (`mlx-metal` wheel, pinned by SHA-256 in
+`scripts/ci/pins.tsv`), verified by `MANIFEST.sha256`, and distributed under
+the MIT License:
+
+Copyright © 2023-2025 Apple Inc.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
