@@ -142,6 +142,9 @@ const PayloadPool = struct {
     /// Registers `payload` in the host-owned completion table and returns a non-zero opaque ID.
     /// `payload.ready` MUST already be stored with `.release` before calling.
     fn registerId(self: *PayloadPool, payload: *HandlerPayload) Error!usize {
+        if (comptime builtin.is_test) {
+            if (g_test_fail_register_id.load(.acquire)) return Error.OutOfMemory;
+        }
         self.lock();
         const idx: u16 = if (self.free_slot_head != NONE_IDX) blk: {
             const popped = self.free_slot_head;
@@ -211,6 +214,16 @@ pub fn setTestAfterPromoteHookForTest(hook: ?TestAfterPromoteHook) void {
         if (!builtin.is_test) @compileError("setTestAfterPromoteHookForTest is test-only");
     }
     g_test_after_promote_hook.store(hook, .release);
+}
+
+var g_test_fail_register_id: if (builtin.is_test) std.atomic.Value(bool) else void =
+    if (builtin.is_test) .init(false) else {};
+
+pub fn setTestFailRegisterIdForTest(fail: bool) void {
+    comptime {
+        if (!builtin.is_test) @compileError("setTestFailRegisterIdForTest is test-only");
+    }
+    g_test_fail_register_id.store(fail, .release);
 }
 
 /// Single owner of the post-completion sequence, invoked EXCLUSIVELY from the mandatory backend
@@ -728,6 +741,28 @@ pub const CommandBuffer = struct {
         return .{ .ok = .{ .hc = st.hold_ctx, .depth = depth } };
     }
 
+    /// Retires `CmdState` and releases the uncommitted backend handle once on any post-promotion
+    /// failure exit of `commitAsync`, so `phase()` never reports `.committed` for a buffer that
+    /// never ran and subsequent `wait()` / `release()` fail closed / no-op cleanly.
+    fn abortFailedCommit(
+        self: CommandBuffer,
+        raw: *anyopaque,
+        payload: *HandlerPayload,
+        hc: *HoldContext,
+        host_id: ?usize,
+    ) void {
+        if (host_id) |id| _ = g_payload_pool.takeById(id);
+        if (g_cmd_states.retireTake(self.handle)) |st_val| {
+            var st = st_val;
+            defer st.hold_ctx.unref();
+            st.deinitDebug();
+            self.vt.cmdRelease(raw);
+        }
+        payload.holds.releaseAllGpu(hc);
+        payload.ready.store(0, .monotonic);
+        g_payload_pool.release(payload);
+    }
+
     pub fn commitAsync(self: CommandBuffer) Error!void {
         const raw = self.currentRaw() orelse return Error.CommandBufferCommitFailed;
 
@@ -766,18 +801,13 @@ pub const CommandBuffer = struct {
 
         payload.ready.store(1, .release);
         const host_id = g_payload_pool.registerId(payload) catch |e| {
-            payload.holds.releaseAllGpu(hc);
-            payload.ready.store(0, .monotonic);
-            g_payload_pool.release(payload);
+            self.abortFailedCommit(raw, payload, hc, null);
             return e;
         };
         const host_cookie: ?*anyopaque = @ptrFromInt(host_id);
 
         self.vt.cmdAddCompletedHandler(raw, onCmdBufCompletedTrampoline, host_cookie) catch |e| {
-            _ = g_payload_pool.takeById(host_id);
-            payload.holds.releaseAllGpu(hc);
-            payload.ready.store(0, .monotonic);
-            g_payload_pool.release(payload);
+            self.abortFailedCommit(raw, payload, hc, host_id);
             return e;
         };
 
@@ -788,10 +818,7 @@ pub const CommandBuffer = struct {
         self.vt.cmdCommitAsync(raw) catch |e| {
             // Backend refused commit; handler will never execute. Unregister host ID first so
             // any illegal late callback fails closed without touching released payload memory.
-            _ = g_payload_pool.takeById(host_id);
-            payload.holds.releaseAllGpu(hc);
-            payload.ready.store(0, .monotonic);
-            g_payload_pool.release(payload);
+            self.abortFailedCommit(raw, payload, hc, host_id);
             return e;
         };
 
@@ -823,11 +850,7 @@ pub const CommandBuffer = struct {
     }
 
     pub fn commitAndWait(self: *CommandBuffer) Error!GpuTiming {
-        const was_recording = (self.phase() == .recording);
-        self.commitAsync() catch |e| {
-            if (was_recording and self.phase() == .committed) self.release();
-            return e;
-        };
+        try self.commitAsync();
         return self.wait();
     }
 
