@@ -232,6 +232,15 @@ pub const StringsMatchOnlyInOwners = struct {
     ignore_case: bool = false,
 };
 
+/// Forbids calling or accessing listed methods (e.g. `.writer`, `.writePositional`,
+/// `.writePositionalAll`) on the result of listed factory calls (e.g. `stdout`, `stderr`),
+/// whether chained directly (`std.Io.File.stdout().writer(...)`), via a local alias
+/// (`const out = std.Io.File.stdout(); out.writer(...)`), or via `@field(...)` (#1075).
+pub const NoMethodOnCallResult = struct {
+    factory_callees: []const []const u8,
+    forbidden_methods: []const []const u8,
+};
+
 /// Syntactic rule kinds evaluated over `std.zig.Ast`.
 pub const Rule = union(enum) {
     no_builtin: []const []const u8,
@@ -251,6 +260,7 @@ pub const Rule = union(enum) {
     extern_gate: ExternGate,
     no_inline_asm: void,
     no_error_dropping_handlers: NoErrorDroppingHandlers,
+    no_method_on_call_result: NoMethodOnCallResult,
 };
 
 /// One owner-rule row in `table.zig`.

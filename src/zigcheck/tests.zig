@@ -6224,6 +6224,58 @@ test "PS-1..PS-6 (#306 Slice B): page-size, align-only page_size_min, wrap/alloc
     }
 }
 
+test "REP-LOC-1: single-owner binding-location write fence catches writes and allows reads" {
+    const a = std.testing.allocator;
+    const rep = findLiveRow("REP-LOC-1") orelse return error.MissingRepLocRow;
+    const single = [_]zc.Row{rep};
+
+    const bad_cases = [_][]const u8{
+        "pub fn f(b: anytype, p: ?*anyopaque) void { b.bind_buf = p; }\n",
+        "pub fn f(b: anytype) void { b.offset_or_len = 64; }\n",
+        "pub fn f(b: anytype) void { b.offset_or_len += 16; }\n",
+        "pub fn f(b: anytype) void { b.host_lo = 1; }\n",
+        "pub fn f(b: anytype) void { b.host_hi = 2; }\n",
+        "pub fn f(b: anytype) void { b.span_back = 0; }\n",
+        "pub fn f(b: anytype) void { b.span_len = 128; }\n",
+        "pub fn f() void { const s = .{ .bind_buf = null, .offset_or_len = 0 }; _ = s; }\n",
+        "pub fn f(b: anytype) usize { const p = &b.offset_or_len; return p.*; }\n",
+    };
+    for (bad_cases) |src| {
+        try expectCleanParse(a, src);
+        var r_bad = try zc.checkSource(a, "src/bad_binding_write.zig", src, &single, NO_ALLOW);
+        defer r_bad.deinit(a);
+        try std.testing.expect(hasFindingId(&r_bad, "REP-LOC-1"));
+
+        var r_owner = try zc.checkSource(a, "src/replay.zig", src, &single, NO_ALLOW);
+        defer r_owner.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_owner.findings.items.len);
+    }
+
+    const clean_reads =
+        \\pub const Mirror = struct {
+        \\    bind_buf: ?*anyopaque = null,
+        \\    offset_or_len: usize = 0,
+        \\    host_lo: usize = 0,
+        \\    host_hi: usize = 0,
+        \\    span_back: usize = 0,
+        \\    span_len: usize = 0,
+        \\};
+        \\pub fn inspect(b: anytype, cap: ?*anyopaque) usize {
+        \\    if (b.bind_buf == cap) return b.offset_or_len + b.span_len;
+        \\    const span_len: usize = b.host_hi -| b.host_lo;
+        \\    return span_len + b.span_back;
+        \\}
+        \\
+    ;
+    var rep_no_owner = rep;
+    rep_no_owner.owners = &.{};
+    const single_no_owner = [_]zc.Row{rep_no_owner};
+    try expectCleanParse(a, clean_reads);
+    var r_ok = try zc.checkSource(a, "src/clean_reader.zig", clean_reads, &single_no_owner, NO_ALLOW);
+    defer r_ok.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
+}
+
 test "live rows QPK-LOCK-1/2/3, QPK-TARGET-1, QD-RECIPE-1 (#953 R5/R6): ban device-profile & target-predicate routes in lock/selection files" {
     const a = std.testing.allocator;
     const qpk_lock_1 = findLiveRow("QPK-LOCK-1") orelse return error.MissingRow;
@@ -6479,5 +6531,48 @@ test "live rows QPK-LOCK-1/2/3, QPK-TARGET-1, QD-RECIPE-1 (#953 R5/R6): ban devi
             try std.testing.expectEqualStrings("QPK-TARGET-1", rep.findings.items[0].row_id);
             try std.testing.expectEqualStrings("packages/quickpack/src/lookup.zig", rep.findings.items[0].path);
         }
+    }
+}
+
+test "STDIO-1: refuses positional writers on stdout/stderr (direct, aliased, @field) and allows writerStreaming and non-stdio writers (#1075)" {
+    const a = std.testing.allocator;
+    const stdio_row = findLiveRow("STDIO-1") orelse return error.MissingStdio1Row;
+    try std.testing.expect(stdio_row.include_tests);
+    const single = [_]zc.Row{stdio_row};
+
+    // Red cases: every positional write form on stdout/stderr must fire STDIO-1.
+    const red_cases = [_][]const u8{
+        "const std = @import(\"std\");\npub fn f(io: std.Io, buf: []u8) void { _ = std.Io.File.stdout().writer(io, buf); }\n",
+        "const std = @import(\"std\");\npub fn f(io: std.Io, buf: []u8) void { _ = std.Io.File.stderr().writer(io, buf); }\n",
+        "const std = @import(\"std\");\npub fn f(io: std.Io) !void { try std.Io.File.stdout().writePositionalAll(io, \"hi\", 0); }\n",
+        "const std = @import(\"std\");\npub fn f(io: std.Io) !void { _ = try std.Io.File.stderr().writePositional(io, &.{\"hi\"}, 0); }\n",
+        "const std = @import(\"std\");\npub fn f(io: std.Io, buf: []u8) void { const out = std.Io.File.stdout(); _ = out.writer(io, buf); }\n",
+        "const std = @import(\"std\");\npub fn f(io: std.Io, buf: []u8) void { const e1 = std.Io.File.stderr(); const e2 = e1; _ = e2.writer(io, buf); }\n",
+        "const std = @import(\"std\");\npub fn f(io: std.Io, buf: []u8) void { _ = (std.Io.File.stderr()).writer(io, buf); }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = @field(std.Io.File.stdout(), \"writer\"); }\n",
+        "const std = @import(\"std\");\ntest \"t\" { var buf: [8]u8 = undefined; _ = std.Io.File.stderr().writer(undefined, &buf); }\n",
+    };
+    for (red_cases) |src| {
+        try expectCleanParse(a, src);
+        var rep = try zc.checkSource(a, "packages/quickserve/src/fixture.zig", src, &single, NO_ALLOW);
+        defer rep.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
+        try std.testing.expectEqualStrings("STDIO-1", rep.findings.items[0].row_id);
+    }
+
+    // Green cases: writerStreaming, writeStreamingAll, network stream.writer, and shadowed locals.
+    const green_cases = [_][]const u8{
+        "const std = @import(\"std\");\npub fn f(io: std.Io, buf: []u8) void { _ = std.Io.File.stdout().writerStreaming(io, buf); }\n",
+        "const std = @import(\"std\");\npub fn f(io: std.Io, buf: []u8) void { _ = std.Io.File.stderr().writerStreaming(io, buf); }\n",
+        "const std = @import(\"std\");\npub fn f(io: std.Io) !void { try std.Io.File.stdout().writeStreamingAll(io, \"ok\"); }\n",
+        "const std = @import(\"std\");\npub fn f(io: std.Io, stream: anytype, buf: []u8) void { _ = stream.writer(io, buf); }\n",
+        "const std = @import(\"std\");\npub fn f(io: std.Io, other: anytype, buf: []u8) void {\n    const out = std.Io.File.stdout();\n    _ = out.writeStreamingAll(io, \"a\") catch {};\n    {\n        const out2 = other;\n        _ = out2.writer(io, buf);\n    }\n}\n",
+        "const std = @import(\"std\");\npub fn f(io: std.Io, other: anytype, buf: []u8) void {\n    const out = std.Io.File.stdout();\n    _ = out;\n    const S = struct { fn g(out: anytype, io2: std.Io, b2: []u8) void { _ = out.writer(io2, b2); } };\n    S.g(other, io, buf);\n}\n",
+    };
+    for (green_cases) |src| {
+        try expectCleanParse(a, src);
+        var rep = try zc.checkSource(a, "packages/quickserve/src/fixture.zig", src, &single, NO_ALLOW);
+        defer rep.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
     }
 }

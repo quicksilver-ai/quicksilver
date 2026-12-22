@@ -1,38 +1,117 @@
 # Quickpack package manager design
 
-**Proposal against qpk 0.6.0.** Quickpack turns project intent into a verified installation for one endpoint. Quickdevice supplies capability facts. The runtime owns execution. A failed update must leave the previous installation usable, and a reviewer must be able to reconstruct why each dependency, patch and entrypoint was selected.
+**Status:** proposal page for quicksilver-ai/quicksilver main, checked against ad28b44c on 2026-12-21. It describes qpk 0.6.0 (`packages/quickpack/build.zig.zon`) and proposes changes to it. "We" is the Quicksilver maintainers.
 
-## Plan before mutation
+## Summary
 
-Route install and update through one planner in [main.zig](../packages/quickpack/src/main.zig). Read `quickpack.yaml`, the existing lock, endpoint, and device profile once. Have `resolve` explain the same plan without installing or running code.
+Quickpack (`qpk`) installs the dependencies of a project for one endpoint and records the result in a lock. An endpoint is the backend name that the device resolves to, such as `metal`. Quickdevice supplies the device profile, and the runtime runs the installed code. The design has two goals. A failed update must leave the previous installation usable. A reviewer must be able to tell why qpk selected each dependency, patch and entrypoint.
 
-Validate the Quickdevice profile schema. Unknown capabilities cannot satisfy required predicates. Append patches in order and reject conflicting replacements. Preserve [manifest.zig](../packages/quickpack/src/manifest.zig) lookup within each entrypoint map, trying the exact endpoint, successively shorter hyphen prefixes and finally `default`. Reject incompatible OS, architecture, runtime ABI or device requirements even on fallback. Serving recipes live under `recipes/<backend>/*.yaml` and are selected by `quickdevice` and `qsrv`, not applied by `qpk`.
+qpk 0.6.0 already ships most of the design. It ships a lock with one section per `(backend, os, arch)` triple, frozen and offline installs, build approval, journaled activation and crash recovery. This page proposes four main changes:
 
-Normalize backend, GitHub, Git, Hugging Face, HTTPS and local path specs with their selected subdirectories. `backend:metal` normalizes to a GitHub spec of this repository with a fixed file subset, a build command and a default revision taken from the `qpk` build. The [QuickMetal README](../packages/backends/quickmetal/README.md#install-with-qpk) describes that spec. Resolve direct and transitive requirements together. Reuse satisfying pins on install. On named update, unlock only requested packages and necessary dependencies, reporting collateral changes. Select the highest compatible SemVer with deterministic tie breaking. Reject cycles and incompatible constraints with the dependency chains that introduced them.
+- one planner for install, update and resolve, so that `qpk resolve` prints the plan that an install would apply;
+- a report of collateral changes on a named update;
+- a record of build outputs, and an "incomplete" state for a skipped required build;
+- a ruling on dependency cycles, which qpk accepts today.
 
-## Lock and materialize
+Each section below says first what ships, then what we propose. The [Terms](#terms) table defines the words that this page uses for the lock, generations and slots.
 
-Extend `LockEntry` with separate source and prepared-tree digests. Preserve existing parent edges, commits, versions, patch hashes and install paths. Write a per-target version 4 lock: each section in `quickpack.lock` is keyed by backend, OS, architecture and the matched target filters (`qpk-resolution-v4`). Hash canonical manifest inputs, adapter contents, relevant capability values and chosen entrypoints. Sort unordered maps and dependency lists. Exclude timestamps, credentials and host-specific absolute paths.
+## Plan before changing files
 
-`--frozen` requires a complete matching plan and forbids lock writes or fresh resolution. `--offline` forbids network access including subprocess downloads. Builds are not run under an operating-system network sandbox: an approved build runs as the calling user with that user's operating system permissions, in a scrubbed environment containing `PATH`, declared adapter variables, and a disposable `HOME` and `TMPDIR`. Report missing objects by digest. Refuse unknown major formats and never silently regenerate a frozen lock.
+**Ships.** `qpk install`, `add`, `lock`, `update` and `approve` share one function, `runInstallWithGen` in [main.zig](../packages/quickpack/src/main.zig). It reads `quickpack.yaml` and the lock once, through the `Generation` owner. `qpk resolve` (`cmdResolve`) has its own path. It prints the entrypoint that it selects for the endpoint and installs nothing.
 
-In [fetcher.zig](../packages/quickpack/src/fetcher.zig), stage downloads privately. Pin immutable revisions, require trusted SHA-256 values for direct assets and snapshot local paths. Bound extraction size and reject escaping paths, unsafe links and duplicate normalized names. Before scanning or hashing, `admitTree` strips any git metadata entries matching `manifest.isGitMetadataSegment` (case-insensitive `.git` with trailing dots/spaces and `git~<digits>` as defence in depth for NTFS; non-ASCII HFS+ ignorable-codepoint aliases such as `.g\u200cit` are not matched because they are not aliases on APFS) through no-follow `fsopen` handles, and `verifyGeneration` refuses any slot containing one. Scan before adaptation, apply overlays and verified patches to a private copy, then rescan. Block scanner errors and HIGH findings. `qpk scan` is a heuristic text and pattern scanner, not a completeness guarantee: exit 0 is not a security verdict (row R28 in #239), and obfuscated payloads can evade its rules. Apply license policy to native and adapted dependencies alike. Setting `licenses.check: false` disables policy blocking while retaining SPDX detection, recorded license decisions and `THIRD_PARTY_NOTICES.md` attribution.
+qpk does not read or apply serving recipes ([recipe.zig](../packages/quickpack/src/recipe.zig) header). Serving recipes live under `recipes/<backend>/*.yaml`, and `quickdevice` and `qsrv` select them.
 
-Builds are denied by default unless `--allow-builds` is passed. Require local approval bound to prepared digest, command, environment and toolchain. Run approved builds with isolated writable output and no inherited secrets. Record output hashes in a machine-local receipt. Mark skipped required builds incomplete so `run` cannot load them.
+Entrypoint lookup tries the exact endpoint first. It then tries shorter hyphen prefixes, and finally `default` (`resolveEntrypointFromMap` in [manifest.zig](../packages/quickpack/src/manifest.zig)). qpk installs every dependency for the backend. It refuses `target:` on a dependency with `DependencyTargetUnsupported` (`parseDepFromMap`). Device-specific choices go in a serving recipe instead. qpk parses the entrypoint keys `target` and `arch` and then ignores them.
+
+**Proposed.** Route install, update and resolve through one planner. `qpk resolve` would then print the full dependency plan without installing or running code. Enforce or remove the entrypoint `target` and `arch` keys.
+
+## Resolve the graph
+
+**Ships.** qpk accepts backend shorthand, GitHub, Git, Hugging Face, HTTPS and local path sources, each with an optional subdirectory. `backend:metal` becomes a GitHub source of this repository with a fixed file subset, a build command and a default revision from the qpk build. The [QuickMetal README](../packages/backends/quickmetal/README.md#install-with-qpk) describes that source.
+
+qpk resolves direct and transitive requirements together. A plain install reuses the commits recorded in the lock (`bindEdge` in [fetcher.zig](../packages/quickpack/src/fetcher.zig)). A named update unlocks the named packages and keeps the edges of untouched roots (`detachRoots`). When two requirements on one package conflict, qpk prints each requester with its range and stops with `DependencyVersionConflict`. [QUICKPACK-GRAPH.md](QUICKPACK-GRAPH.md) owns the rules for tag selection and shared package directories.
+
+**Proposed.** On a named update, report every package that changes besides the named ones. Today qpk prints a line for each package it walks and the total at the end.
+
+**Needs a ruling.** The first version of this proposal rejected dependency cycles. qpk 0.6.0 installs a cycle without error, and `scripts/test-qpk-graph.sh` tests a long one. `qpk list` marks a repeated package with `cycle`. Either keep cycles as supported, or reject them and print the chain that formed each one.
+
+## The lock
+
+**Ships.** The lock is the file `quickpack.lock`, version 4 (`LOCK_MAX_VERSION`). It has one section per target, the `(backend, os, arch)` triple. The section key is `<backend>/<os>/<arch>` (`formatSectionKeyAlloc`). `--endpoint` or `QUICKSILVER_ENDPOINT` sets the backend. `--device` or `QPK_DEVICE` names a device profile that sets the target. Without them, qpk probes the host ([target_context.zig](../packages/quickpack/src/target_context.zig)). An install rewrites only the section of the current target and keeps the other sections unchanged.
+
+qpk refuses a lock with an unknown newer version. `qpk lock` migrates a version 1, 2 or 3 lock, and `qpk install` refuses one ([lock_reader.zig](../packages/quickpack/src/lock_reader.zig)). An earlier qpk wrote version 4 sections per device. Commands that write the lock drop every section of such a lock and print the triples that they dropped. Commands that only read the lock refuse it and tell you to run `qpk lock`.
+
+Each lock entry (`LockEntry`) records the source, the resolved location, the commit, each patch with its SHA-256, and the installed tree digest. It also records separate source and prepared-tree digests, and the incoming edges. Its install path is always the relative `.quickpack/<kind>/<name>` (`lockInstallPath` in [store.zig](../packages/quickpack/src/store.zig)). Each section also stores a resolution fingerprint, `qpk-resolution-v4`. The fingerprint covers the serialized manifest, the section key, the build mode, one digest of the adapter files and the packages of the section (`LockSection.fingerprint`). It does not cover the device profile, only the triple in the section key.
+
+`qpk install --frozen` and `qpk install --offline` both check the fingerprint against the manifest first (`checkFingerprint` in [resolution.zig](../packages/quickpack/src/resolution.zig)). If the store holds every locked package, they verify the store and stop. Otherwise `--offline` fails with `StoreMiss` and makes no network request. `--frozen` fetches the missing packages. It fails with `FrozenResolutionMismatch` if the result changes the fingerprint or the section key. An offline miss names the package digest and its chain from the project root (`scripts/test-qpk-graph.sh`).
+
+**Proposed.** The lock must not hold timestamps, credentials or absolute host paths. This rule is a target. Only the install path has a fixed relative form today.
+
+## Fetch, scan and build
+
+**Ships.** [fetcher.zig](../packages/quickpack/src/fetcher.zig) stages each download in a private directory. It pins immutable revisions, requires a publisher SHA-256 for direct URLs and copies local paths. Extraction has size limits ([QUICKPACK-SUPPORT.md](QUICKPACK-SUPPORT.md#add-local-and-url-dependencies)). It rejects escaping paths, unsafe links and duplicate normalized names.
+
+`admitTree` removes every entry that `manifest.isGitMetadataSegment` matches, such as `.git` or `.GIT.`, through handles that do not follow links. `qpk verify` and `verifyGeneration` refuse a package that still holds one.
+
+The scanner runs on the fetched tree, again after patches, after adapter files and after a build. A scanner error or a HIGH finding blocks the package. `qpk scan` is a heuristic text and pattern scanner. It exits 2 on a HIGH finding. Exit 0 is not a security verdict, because obfuscated code can evade its rules. The patcher applies a patch exactly as strict `git apply -p1` would, or refuses and changes nothing ([QUICKPACK-PATCHES.md](QUICKPACK-PATCHES.md)).
+
+The license policy applies to native and adapted dependencies alike. `licenses.check: false` stops the blocking but keeps SPDX detection and `THIRD_PARTY_NOTICES.md`.
+
+`qpk scan`, `qpk licenses`, `qpk notices` and `qpk publish` act only on the lock section of the current target (`selectTargetLockSection` in [main.zig](../packages/quickpack/src/main.zig)). `qpk scan` trusts store binaries and checks digests and licenses only for packages in that section. Each command names the other sections, which it does not check. If the lock has no section for the target, each command stops with `NoSectionForBackend`.
+
+Builds are off by default. `qpk install --allow-builds` runs only approved builds. `qpk approve <name>` writes a permit, a file under the qpk home directory in `approvals/`, named by a digest of the build inputs (`digest` in [approval.zig](../packages/quickpack/src/approval.zig)). A build runs in the staged package directory as the calling user, without an operating-system sandbox. Its environment holds `PATH`, a few allowlisted variables, the declared adapter variables, and a disposable `HOME` and `TMPDIR` ([tools.zig](../packages/quickpack/src/tools.zig)). [QUICKPACK-SUPPORT.md](QUICKPACK-SUPPORT.md#upgrade-and-recover) gives the approval procedure.
+
+**Proposed.**
+
+- Give each build a separate writable output directory.
+- Record the hashes of build outputs in a machine-local file.
+- Mark a required build that was skipped as incomplete, so that `qpk run` cannot load it. Today `qpk run` checks only the section fingerprint and that each locked package is present ([runner.zig](../packages/quickpack/src/runner.zig)).
 
 ## Activate and recover
 
-Store verified packages as real sibling directories under `.quickpack/<kind>/<name>`, the flat project store described in [QUICKPACK-SUPPORT.md](QUICKPACK-SUPPORT.md). The earlier `.quickpack/objects/<sha256>` object store is superseded and not used. Assemble a generation containing its lock snapshot, receipt, notices and package paths. One `Generation` owner in [activation.zig](../packages/quickpack/src/activation.zig) manages crash recovery, publication and manifest updates: persist a journal naming the staged generation, atomically swap the live store, atomically commit the project lockfile, clear the journal, and write `quickpack.yaml` by temp file and rename only after a committed publish. Flush files and parent directories at each boundary.
+**Ships.** qpk stores packages as real sibling directories under `.quickpack/<kind>/<name>`, the flat project store that [QUICKPACK-SUPPORT.md](QUICKPACK-SUPPORT.md) describes. There is no content-addressed object store. A generation is one complete store: the package directories, a copy of the lock (`.qpk-lock`) and `THIRD_PARTY_NOTICES.md`. Earlier generations stay in slots under `.qpk-history/` for rollback.
 
-Run one `qpk` command at a time per project and store; running two at once is unsupported and undetected. Every command runs crash recovery before reading project state: if a journal remains, finish activation only when the new lock and generation verify, otherwise restore the prior snapshot and pointer. Garbage collection excludes the active rollback chain, pinned slots, and slots with unknown or incomplete metadata.
+One `Generation` owner in [activation.zig](../packages/quickpack/src/activation.zig) manages crash recovery, publication and manifest writes. A publish runs in this order:
 
-## Distribution and verification
+1. Write a journal that names the staged generation.
+2. Swap the staged generation into the live store.
+3. Commit the project lock.
+4. Clear the journal.
 
-Publish `qpk-v*` archives for Darwin arm64 and Linux x86_64 and arm64 with signed SHA256SUMS. The installer verifies the signature against a pinned release key and checks the archive before extraction. Replace the binary atomically in `QPK_INSTALL_DIR` or `~/.local/bin`. Require explicit `--from-source` for source builds. Keep runtime version selection independent of CLI upgrades.
+qpk flushes files and parent directories at each step. It writes `quickpack.yaml` through a temporary file and a rename, and never after a failed publish.
 
-Extend [tests.zig](../packages/quickpack/src/tests.zig) with these acceptance cases.
+qpk does not detect two commands that run at once. [QUICKPACK-SUPPORT.md](QUICKPACK-SUPPORT.md#upgrade-and-recover) gives the one-command rule and the commands that skip recovery. Each command that opens a `Generation` runs crash recovery first, and `qpk scan` does the same through a read-only view. If a journal remains, recovery keeps the new generation only when it verifies. Otherwise recovery restores the earlier generation that the journal names. `qpk gc` keeps the active rollback chain, slots with a `.pin` marker, and slots with unknown or incomplete metadata ([gc.zig](../packages/quickpack/src/gc.zig)).
 
-- Reorder declarations and relocate the workspace. Expect identical locks and offline frozen installs from a populated store.
-- Change a patch, adapter, capability or ABI. Expect a specific mismatch before execution. Have `verify` detect missing, extra and modified installed files without repair.
-- Interrupt each activation boundary in single-process runs and verify recovery before the next read, slot retention, rollback and collection. Observe only complete generations.
-- Exercise pinned external adapters (such as `adapters/mlx-serve-primitives.yaml`) with recorded device profiles. Check notices, resolved symbols, and rejection of a tampered release without replacing the installed CLI. Serving-recipe selection tests live in [packages/quickserve/src/recipe_tests.zig](../packages/quickserve/src/recipe_tests.zig).
+**Proposed.** No change.
+
+## Distribution
+
+**Ships.** The [release workflow](../.github/workflows/release-qpk.yml) publishes `qpk-v*` archives with a signed `SHA256SUMS`. `scripts/install-qpk.sh` verifies the signature and each archive digest before extraction. It installs `qpk` and `quickdevice` as a pair, and switches both at once through `.qpk-generations/current`. [QUICKPACK-SUPPORT.md](QUICKPACK-SUPPORT.md#support-matrix) owns the targets, the key checks and the installer options.
+
+**Proposed.** Keep the runtime version selection independent of CLI upgrades. Today `qpk runtime` keeps one directory per runtime version ([runtime.zig](../packages/quickpack/src/runtime.zig)), but no test states this rule.
+
+## Verification
+
+**Ships.** [QUICKPACK-VERIFICATION.md](QUICKPACK-VERIFICATION.md) lists the test suites, and `scripts/test-qpk-projects.sh` runs the fixture suites. These tests cover the claims on this page:
+
+- [resolution_test.sh](../packages/quickpack/src/resolution_test.sh) reorders the declarations and expects byte-identical locks. It then moves the workspace, runs `qpk install --frozen --offline` from the copied store and expects the same lock and a passing `qpk verify`.
+- The same script removes a locked patch file. qpk then refuses the frozen offline install and names the patch digest and its chain.
+- The `checkLock` unit test in [lookup.zig](../packages/quickpack/src/lookup.zig) edits an adapter file and expects `ResolutionDrift`.
+- Unit tests in [tests.zig](../packages/quickpack/src/tests.zig) and [lookup.zig](../packages/quickpack/src/lookup.zig) lock sections for two triples. A third triple then fails in qpk with `NoSectionForBackend` and in `quickpack_lookup` with `LockSectionMissing`.
+- `scripts/check-qpk-recovery.sh` builds a fault-injection qpk and runs [test-qpk-recovery.sh](../scripts/test-qpk-recovery.sh). That script interrupts each activation step and injects a full disk. It then checks recovery, slot retention, rollback and `qpk gc --dry-run`.
+- `scripts/test-qpk-installer.sh` rejects a release with a bad signature or an untrusted publisher, and keeps the installed tools.
+- [test-qpk-patches.sh](../scripts/test-qpk-patches.sh) overwrites a locked patch file. `qpk verify` and `qpk install --frozen --offline` then fail with a patch mismatch before any code runs.
+- `qpk verify` detects a changed package tree by its digest and repairs nothing.
+
+**Proposed.** Add a check for a device profile whose runtime ABI changes. The lock fingerprint does not cover the device profile, so this check belongs to the runtime or the serving recipe, not the lock.
+
+## Terms
+
+| Term | Meaning |
+| --- | --- |
+| Endpoint | The backend name that the device resolves to, such as `metal`. |
+| Lock | The file `quickpack.lock`. The code also says lockfile. |
+| Section | The part of the lock for one target, keyed by the `(backend, os, arch)` triple. |
+| Generation | One complete store with its lock copy and notices. |
+| Slot | One directory under `.qpk-history/` that holds an earlier generation. (The code also calls a package directory in the store a slot; this page does not.) |
+| Permit | The machine-local file that approves one build. |

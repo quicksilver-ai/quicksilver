@@ -139,7 +139,8 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
         var rec_enc: qs.Encoder = .{ .vt = &PluginProbe.counted_vt, .raw = null };
         try rec_enc.attachRecorder(&graph);
         try rec_enc.bindPipeline(test_ticket, pso);
-        try rec_enc.setBuffer(out_buf.raw, 0, 0);
+        const out_t = try qs.Tensor.initContiguous(out_buf.raw, 0, out_buf.ptr, &.{64}, .uint32);
+        try rec_enc.setTensor(out_t, 0);
         const replay_seed: u32 = 0x2000;
         try rec_enc.setBytes(@ptrCast(&replay_seed), @sizeOf(u32), 1);
         try rec_enc.launchThreads(test_ticket, .{ 64, 1, 1 }, .{ 64, 1, 1 });
