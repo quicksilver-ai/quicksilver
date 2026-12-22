@@ -4387,6 +4387,11 @@ test "gpu: loaded arrays view the file mapping until the last array is freed" {
     try std.testing.expect(m.loadMappingOfArrayForTest(got) == null);
     try std.testing.expectEqual(live0, m.loadMappingsLiveForTest());
     try std.testing.expectEqualSlices(f32, &w_vals, m.mlx_array_data_float32(got).?[0..4]);
+
+    // Unknown host page size (0 from quickdevice.hostPageSize) fails closed to the copy path.
+    try std.testing.expect(!m.loadMappingWrapsInPlaceWithPageForTest(0x10000, 4096, 64, 16, 4, 0));
+    try std.testing.expect(!m.loadMappingWrapsInPlaceWithPageForTest(0x10000, 4096, 64, 16, 4, 12345));
+    try std.testing.expect(m.loadMappingWrapsInPlaceWithPageForTest(0x10000, 4096, 64, 16, 4, 16384));
 }
 
 /// Takes the latched error and checks it is `want`.

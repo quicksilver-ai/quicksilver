@@ -5919,15 +5919,40 @@ pub const LoadMapping = struct {
         self.release();
     }
 
+    /// Pure page-bounds check for `wrapsInPlace`. Fails closed (`false` -> copy path) when the
+    /// host page size is unknown (`0`), non-power-of-two, or overflows.
+    fn wrapsInPlaceWithPage(
+        start: usize,
+        file_len: usize,
+        offset: usize,
+        nbytes: usize,
+        item: usize,
+        page_u64: u64,
+    ) bool {
+        if (nbytes == 0 or item == 0 or offset % item != 0) return false;
+        if (page_u64 == 0) return false;
+        const page = std.math.cast(usize, page_u64) orelse return false;
+        const ptr_addr = std.math.add(usize, start, offset) catch return false;
+        const bounds = root.buffer.computePageBoundsWithPage(ptr_addr, nbytes, page) orelse return false;
+        const file_end = std.math.add(usize, start, file_len) catch return false;
+        const end = root.types.alignUpChecked(file_end, page) orelse return false;
+        const bounds_end = std.math.add(usize, bounds.base, bounds.len) catch return false;
+        return bounds.base >= start and bounds_end <= end;
+    }
+
     /// Whether the device can wrap `nbytes` at file offset `offset` in place. Device buffer
-    /// offsets must be a multiple of the element size, and the wrap covers whole device pages,
-    /// which must lie inside the mapping's pages (always true where host and device pages match).
+    /// offsets must be a multiple of the element size, and the wrap covers whole host pages,
+    /// which must lie inside the mapping's pages. Fails closed to the copy path when
+    /// `quickdevice.hostPageSize()` returns `0`.
     fn wrapsInPlace(self: *const LoadMapping, offset: usize, nbytes: usize, item: usize) bool {
-        if (nbytes == 0 or offset % item != 0) return false;
-        const start = @intFromPtr(self.file.data.ptr);
-        const bounds = ext.WrapCache.computePageBounds(start + offset, nbytes);
-        const end = std.mem.alignForward(usize, start + self.file.data.len, std.heap.pageSize());
-        return bounds.base >= start and bounds.base + bounds.len <= end;
+        return wrapsInPlaceWithPage(
+            @intFromPtr(self.file.data.ptr),
+            self.file.data.len,
+            offset,
+            nbytes,
+            item,
+            root.backend.quickdevice.hostPageSize(),
+        );
     }
 
     /// The array whose `nbytes` bytes start at file offset `offset` (checked by the caller to lie
@@ -5960,12 +5985,16 @@ pub fn loadMappingOfArrayForTest(arr: mlx_array) ?LoadMappingProbe {
     if (comptime !@import("builtin").is_test) @compileError("test-only");
     const box = boxFromArr(arr) orelse return null;
     const mp = switch (box.rootBoxConst().storage) {
-        .managed_payload => |p| p,
+        .managed_payload => |*p| p,
         else => return null,
     };
-    const d = mp.dtor orelse return null;
+    const ext_b = switch (mp.gpu_hold.backing) {
+        .external => |e| e,
+        else => return null,
+    };
+    const d = ext_b.dtor orelse return null;
     if (d != &LoadMapping.dropArrayRef) return null;
-    const lm: *LoadMapping = @ptrCast(@alignCast(mp.payload orelse return null));
+    const lm: *LoadMapping = @ptrCast(@alignCast(ext_b.payload orelse return null));
     return .{ .bytes = lm.file.data, .refs = lm.refs.load(.acquire) };
 }
 
@@ -5973,6 +6002,19 @@ pub fn loadMappingOfArrayForTest(arr: mlx_array) ?LoadMappingProbe {
 pub fn loadMappingsLiveForTest() usize {
     if (comptime !@import("builtin").is_test) @compileError("test-only");
     return LoadMapping.live.load(.acquire);
+}
+
+/// Test-only: exercises `LoadMapping.wrapsInPlaceWithPage` directly (e.g. `page_u64 == 0` fail-closed).
+pub fn loadMappingWrapsInPlaceWithPageForTest(
+    start: usize,
+    file_len: usize,
+    offset: usize,
+    nbytes: usize,
+    item: usize,
+    page_u64: u64,
+) bool {
+    if (comptime !@import("builtin").is_test) @compileError("test-only");
+    return LoadMapping.wrapsInPlaceWithPage(start, file_len, offset, nbytes, item, page_u64);
 }
 
 /// mlx-c `set_` semantics: the caller's map is overwritten in place, or an empty handle gets the

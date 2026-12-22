@@ -115,9 +115,7 @@ mlx_linalg_solve	linalg::solve
 mlx_linalg_solve_triangular	linalg::solve_triangular
 mlx_linalg_svd	linalg::svd
 mlx_linalg_tri_inv	linalg::tri_inv
-mlx_load	load
 mlx_load_reader	src/io.cpp
-mlx_load_safetensors	src/io.cpp
 mlx_load_safetensors_reader	src/io.cpp
 mlx_log10	log10
 mlx_logcumsumexp	logcumsumexp
@@ -125,12 +123,6 @@ mlx_logcumsumexp_axis	logcumsumexp
 mlx_logical_xor	logical_xor
 mlx_logsumexp	logsumexp
 mlx_logsumexp_axes	logsumexp
-mlx_map_string_to_array_iterator_free	src/io.cpp
-mlx_map_string_to_array_iterator_new	src/io.cpp
-mlx_map_string_to_array_iterator_next	src/io.cpp
-mlx_map_string_to_string_iterator_free	src/io.cpp
-mlx_map_string_to_string_iterator_new	src/io.cpp
-mlx_map_string_to_string_iterator_next	src/io.cpp
 mlx_masked_scatter	masked_scatter
 mlx_matrix_transpose	matrix_transpose
 mlx_max_axes	max
@@ -142,7 +134,6 @@ mlx_metal_start_capture	metal::start_capture
 mlx_metal_stop_capture	metal::stop_capture
 mlx_min	min
 mlx_min_axes	min
-mlx_moveaxis	moveaxis
 mlx_nan_to_num	nan_to_num
 mlx_number_of_elements	number_of_elements
 mlx_ones_like	ones_like

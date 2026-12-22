@@ -619,8 +619,6 @@ pub const quickformats = [_]root.Site{
     .{ .path = "packages/quickformats/src/containers/manifest.zig", .decl = "parseTensorMap" },
     .{ .path = "packages/quickformats/src/containers/manifest.zig", .decl = "parseTopLevelKey" },
     .{ .path = "packages/quickformats/src/containers/safetensors_meta.zig", .decl = "parseHeader" },
-    .{ .path = "packages/quickformats/src/containers/safetensors_meta.zig", .decl = "parseHeaderJson" },
-    .{ .path = "packages/quickformats/src/containers/safetensors_meta.zig", .decl = "parseMetadataObject" },
     .{ .path = "packages/quickformats/src/detect.zig", .decl = "addDiag" },
     .{ .path = "packages/quickformats/src/detect.zig", .decl = "appendDenseDescriptor" },
     .{ .path = "packages/quickformats/src/detect.zig", .decl = "claimEntry" },

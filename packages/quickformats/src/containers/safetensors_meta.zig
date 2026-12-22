@@ -252,3 +252,23 @@ pub fn parseHeaderMax(allocator: Allocator, bytes: []const u8, max_header_bytes:
     header.data_base_offset = data_base;
     return header;
 }
+
+test "error-path: parseHeaderMax" {
+    const qsgate = @import("qsgate");
+    const hdr_json =
+        \\{"__metadata__":{"format":"pt","note":"x"},"w":{"dtype":"F8_E8M0","shape":[2,2],"data_offsets":[0,4]}}
+    ;
+    var buf: [8 + hdr_json.len + 4]u8 = undefined;
+    std.mem.writeInt(u64, buf[0..8], hdr_json.len, .little);
+    @memcpy(buf[8 .. 8 + hdr_json.len], hdr_json);
+    @memset(buf[8 + hdr_json.len ..], 0);
+
+    const runs = try qsgate.run(struct {
+        fn runParse(a: Allocator, raw: []const u8, max_len: u64) !void {
+            var header = try parseHeaderMax(a, raw, max_len);
+            defer header.deinit();
+            try std.testing.expectEqual(@as(usize, 1), header.tensors.len);
+        }
+    }.runParse, .{ buf[0..], @as(u64, hdr_json.len) });
+    try std.testing.expect(runs >= 2);
+}
