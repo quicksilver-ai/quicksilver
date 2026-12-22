@@ -1,6 +1,6 @@
 # Quicksilver Architecture and ABI Guide
 
-**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against c0412d31 on 2026-12-22 (the qpk recipe sentence against cc360cf3, the Determinism Rules against fd33ab65). It describes the code on main, not plans. "We" is the Quicksilver maintainers. We checked the device configuration paragraph and the section 4 license and lock links against b272be84, and the backend status paragraph against 84df38f4, on 2026-12-22.
+**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against c0412d31 on 2026-12-22 (the qpk recipe sentence against cc360cf3, the Determinism Rules against fd33ab65). It describes the code on main, not plans. "We" is the Quicksilver maintainers. We checked the device configuration paragraph and the section 4 license and lock links against b272be84, and the backend status paragraph against 84df38f4, on 2026-12-22. We checked the `Tensor` row, the math mode rule in Precision Rules and the HSA term against da63d42b on 2026-12-22. We checked the Layer 3 operation paragraphs against 8b0c2aa6 on 2026-12-22.
 
 ## Summary
 
@@ -107,7 +107,7 @@ The core runtime avoids per-step heap allocation and lazy graph construction.
 | :--- | :--- | :--- |
 | `Context` | `src/root.zig` | Owns a `Device`, a `Stream`, a `PipelineCache`, a `WrapCache` and a `HoldContext`. |
 | `Device`, `Stream`, `PipelineCache` | `src/device.zig` | Wrap the backend device and queue, and cache compiled pipelines. |
-| `Tensor` | `src/types.zig` | A non-owning view with fields such as its buffer, byte offset, `DType`, shape, strides and host pointer. |
+| `Tensor` | `src/types.zig` | A non-owning view: a tagged location (`TensorLoc`), an optional `Hold` on the owning GPU resource (which the encoder takes at bind time), `DType`, shape and strides. The location is empty, a GPU buffer with a byte offset and an optional host pointer, inline bytes, or host memory that GPU encoders refuse. A replay patch slot can stand alone or tag a buffer or inline bytes. |
 | `Buffer`, `WrapCache` | `src/buffer.zig` | Allocate GPU buffers, and wrap page-aligned host memory with no copy. |
 | `SlabPool` | `src/pool.zig` | Recycles GPU buffers. Hold tracking (`isSlabReusable`) decides when a slab may be reused. |
 | `Arena` | `src/arena.zig` | A 256-byte-aligned bump allocator (`mark`, `restore`, `reset`) for scratch tensors. |
@@ -119,7 +119,7 @@ The core runtime avoids per-step heap allocation and lazy graph construction.
 
 ### Layer 3: High-Level Compute and Fused LLM Operations
 
-`src/ops.zig` holds the general tensor operations, such as GEMM, attention, normalization, rotary position embedding (RoPE), indexing, fills and elementwise operations. `src/ext/llm.zig` holds fused LLM operations, such as RMSNorm with residual add, fused gate and up activation, paged attention and mixture-of-experts (MoE) routing. Read the `pub fn` declarations in each file for the current set. Most operations ship MSL sources only. The [QuickCUDA README](../packages/backends/quickcuda/README.md) lists the operations that also ship CUDA C sources.
+`src/ops.zig` holds the general tensor operations, such as GEMM, attention, normalization, rotary position embedding (RoPE), indexing, fills and elementwise operations. `src/ext/llm.zig` holds fused LLM operations, such as RMSNorm with residual add, fused gate and up activation, dense grouped-query attention and mixture-of-experts (MoE) routing. Its paged attention and paged KV append functions are test-only (`*ForTest`) until a `Ledger` GPU pool backs them. Read the `pub fn` declarations in each file for the current set. Most operations ship MSL sources only. The [QuickCUDA README](../packages/backends/quickcuda/README.md) lists the operations that also ship CUDA C sources.
 
 `quicksilver.llm` (`src/llm.zig`) is the native LLM interface. A `Step` records several operations into one command buffer. The [README](../README.md#native-llm-operations) shows its use, and [issue #111](https://github.com/quicksilver-ai/quicksilver/issues/111) tracks it.
 
@@ -163,7 +163,7 @@ Quicksilver checks numerical accuracy and repeatability before speed tuning.
 
 ### Precision Rules
 
-- Norm, reduction, RoPE and dense scaled dot-product attention (SDPA) kernels compile with `MathMode.precise`. GEMM, quantized GEMM and NAX kernels compile with `MathMode.fast` under the default `fast_lossless` order. Under `MathOrder.mlx` they compile with a safe mode: `precise`, or `mlx_safe` for the microscaling floating-point (MXFP) formats. The `get*Pso` functions in `src/ops.zig` and the `src/mlx_*.zig` files set each mode.
+- `src/metal_units.zig` declares the math modes of each Metal kernel unit. For each unit in `static_units`, the first mode in its `modes` list is its safe mode, `precise` or `mlx_safe` (`primaryMode`). `mlx_safe` is `precise` with floating-point contraction on (`compileOptions`). The `get*Pso` functions in `src/ops.zig` read the safe mode through `metal_mode.runtimeMode` (`src/metal_mode.zig`). The `src/mlx_nax_*.zig` and `src/mlx_mxfp.zig` files still set their own mode, which today matches their unit. Some units also declare `fast`, such as the GEMM, NAX and microscaling floating-point (MXFP) units. Their pipelines compile with `fast` under the default `fast_lossless` order, and with the safe mode under `MathOrder.mlx`.
 - Some operations promote `bfloat16` inputs to `float32` inside the kernel. They include `rmsNorm`, `softmaxAxis` (its default precise path), `sdpa` and `sigmoid`. They also include `q4G64Gemm`, `q2G64Gemm`, `bf16GemmNn` and `bf16GemmNt`. These kernels cast back to `bfloat16` on output.
 - `src/metal/qs_prelude.h` defines `bfloat16_t` overloads of common math functions for custom Metal kernels. Each overload computes in `float` and casts back.
 
@@ -275,7 +275,7 @@ zig build quickdevice-lib -Doptimize=ReleaseFast # Build libquickdevice and zig-
 | ABI | Application binary interface: the symbols, layouts and call rules that compiled code relies on. |
 | AOT | Ahead of time: compiled at build time instead of at run time. |
 | HAL | Hardware abstraction layer: the `VTable` that hides each GPU API. |
-| HSA, HSACO | AMD's Heterogeneous System Architecture queue interface, and its GPU code object format. |
+| HSA, HSACO | HSA (Heterogeneous System Architecture) is the HSA Foundation's standard GPU queue interface, which the ROCm runtime library (ROCr) implements for AMD GPUs. HSACO is AMD's GPU code object format. |
 | Image | One loaded binary, such as a host program or a plugin library. |
 | KV cache | The cached attention keys and values of earlier tokens. |
 | MoE | Mixture of experts. |

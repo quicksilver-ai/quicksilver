@@ -38,10 +38,11 @@ HOST_DEPENDENT_REMOVER = '#919'
 DTYPES = ['bool','uint8','uint16','uint32','uint64','int8','int16','int32','int64',
           'float16','float32','float64','bfloat16','complex64']
 ITEM_BYTES = [1, 1, 2, 4, 8, 1, 2, 4, 8, 2, 4, 8, 2, 8]
-# Forms parity.py writes as a direct call: (ramp inputs, arguments after them). Every other form is
-# a function f_<form> in parity.c that takes the row.
-GENERIC = {'unary': (1,''), 'binary': (2,''), 'axis': (1,'1,'), 'flag': (1,'true,'),
-           'axis_keepdims': (1,'1,true,')}
+# Direct-call forms: (inputs, extra arguments, input builder); other forms call f_<form>(row).
+GENERIC = {'unary': (1,'','in'), 'binary': (2,'','in'), 'axis': (1,'1,','in'), 'flag': (1,'true,','in'),
+           'axis_keepdims': (1,'1,true,','in'),
+           'unary_hashed': (1,'','in_hashed'), 'binary_hashed': (2,'','in_hashed'),
+           'unary_special': (1,'','in_special'), 'binary_special': (2,'','in_special')}
 # Exports no row can call on both providers, each with its reason. Every other export must run.
 UNCALLABLE = {'mlx_detail_compile_clear_cache': 'its only consumer input, the empty handle, is a '
               'refusal; the refusal row waits for #546'}
@@ -63,6 +64,17 @@ ANY = (1, 6)
 QUANT_BITS = tuple(b*10000 + g*10 + p for b in (2, 3, 4, 5, 6, 8) for g in (32, 64, 128) for p in (0, 1, 2))
 FORMS = {
     'unary': (1, ANY, None), 'binary': (2, ANY, None), 'flag': (1, ANY, None),
+    'unary_hashed': (1, ANY, None), 'binary_hashed': (2, ANY, None),
+    'unary_special': (1, (1, 1), None), 'binary_special': (2, (1, 1), None),
+    'zeros_like': (1, ANY, None), 'zeros_like_dtype': (1, ANY, 'dtype'),
+    'linspace': (0, (1, 1), (0, 1, 2, 3, 4)), 'thread_local_stream': (1, ANY, None),
+    'sum_axes': (1, (3, 3), tuple(range(8))), 'split_sections': (1, (3, 3), tuple(range(8))),
+    'split_sections_shapes': (1, (3, 3), tuple(range(8))), 'axes_refusals': (1, (3, 3), None),
+    'gdn_sumsq': (1, (4, 4), None), 'gather': (1, (2, 3), tuple(range(6))), 'gather_refusals': (1, (3, 3), None),
+    'flatten': (1, (3, 3), tuple(range(5))), 'flatten_refusals': (1, (3, 3), None),
+    'random_split_num': (1, (2, 2), (1, 3)), 'clear_streams': (1, ANY, None),
+    'median_axes': (1, (3, 3), tuple(range(4))), 'median_special': (1, (1, 1), None), 'median_all': (1, (1, 1), None),
+    'thread_local_two_threads': (1, ANY, None), 'erfinv_grid': (0, (1, 1), None),
     'axis': (1, (2, 6), None), 'axis_keepdims': (1, (2, 6), None),
     'device': (0, (0, 0), None), 'nax': (0, (0, 0), None), 'limits': (0, (0, 0), None),
     'error_handler': (1, ANY, None), 'compile_closure': (1, ANY, None), 'custom_kernel': (0, (1, 1), None),
@@ -110,6 +122,8 @@ FORMS = {
     'random_bits_default': (1, ANY, (1, 2, 4)), 'random_split': (1, (1, 1), (0, 1)),
     'random_bits': (1, ANY, (1, 2, 4)), 'random_uniform': (1, ANY, None), 'random_normal': (1, ANY, None),
     'random_normal_affine': (1, ANY, None),
+    'random_normal_loc_scale': (1, ANY, (0, 1, 2)), 'random_normal_broadcast': (2, (2, 2), (0, 1, 2, 3, 4)),
+    'random_normal_refusals': (1, (2, 2), None),
     'random_randint': (1, ANY, None), 'random_categorical': (2, (2, 2), None),
     'random_categorical_shape': (2, (2, 2), None), 'random_categorical_num_samples': (2, (2, 2), None),
     'gather_mm': (2, (3, 3), None), 'conv1d': (2, (3, 3), None), 'gated_delta': (4, (4, 4), (0, 1)),
@@ -202,9 +216,9 @@ def render(rows):
         head = (f'BEGIN("{r["id"]}",{c_value(r["dtype"])},{len(r["dims"])},'
                 f'{{{",".join(r["dims"]) or "0"}}},{{{",".join(r["seeds"]) or "0"}}},{c_value(r["param"])})')
         if r['form'] in GENERIC:
-            count, extra = GENERIC[r['form']]
+            count, extra, build = GENERIC[r['form']]
             inputs = [f'a{k}' for k in range(count)]
-            body = (f'mlx_array {",".join(f"{a}=in(r,{k})" for k,a in enumerate(inputs))}; '
+            body = (f'mlx_array {",".join(f"{a}={build}(r,{k})" for k,a in enumerate(inputs))}; '
                     f'RUN({r["exports"][0]}(&y,{",".join(inputs)},{extra}s)); '
                     + ' '.join(f'release({a});' for a in inputs))
         else:

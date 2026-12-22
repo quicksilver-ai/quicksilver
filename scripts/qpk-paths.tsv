@@ -18,6 +18,7 @@ metal_files	packages/quickterm
 metal_files	scripts/build_graph_audit.zig
 metal_files	scripts/ci/fetch-pinned.sh
 metal_files	scripts/ci/pins.tsv
+metal_files	scripts/metal_flatten.zig
 metal_files	scripts/qs_aot.zig
 metal_files	src
 cuda_files	THIRD-PARTY-MLX.txt
@@ -37,6 +38,7 @@ cuda_files	packages/quickterm
 cuda_files	scripts/build_graph_audit.zig
 cuda_files	scripts/ci/fetch-pinned.sh
 cuda_files	scripts/ci/pins.tsv
+cuda_files	scripts/metal_flatten.zig
 cuda_files	scripts/qs_aot.zig
 cuda_files	src
 rdna4_files	THIRD-PARTY-MLX.txt
@@ -56,6 +58,7 @@ rdna4_files	packages/quickterm
 rdna4_files	scripts/build_graph_audit.zig
 rdna4_files	scripts/ci/fetch-pinned.sh
 rdna4_files	scripts/ci/pins.tsv
+rdna4_files	scripts/metal_flatten.zig
 rdna4_files	scripts/qs_aot.zig
 rdna4_files	src
 hip_files	THIRD-PARTY-MLX.txt
@@ -75,6 +78,7 @@ hip_files	packages/quickterm
 hip_files	scripts/build_graph_audit.zig
 hip_files	scripts/ci/fetch-pinned.sh
 hip_files	scripts/ci/pins.tsv
+hip_files	scripts/metal_flatten.zig
 hip_files	scripts/qs_aot.zig
 hip_files	src
 qpk_packages	packages/fsopen

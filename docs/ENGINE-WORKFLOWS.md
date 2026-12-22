@@ -1,11 +1,11 @@
 # Two ways to bring an LLM engine to Quicksilver
 
-**Status:** design overview for quicksilver-ai/quicksilver main, checked against d69de523 on 2026-12-21 (delivery tracks against b1cdfb51).
+**Status:** design overview for quicksilver-ai/quicksilver main, checked against d69de523 on 2026-12-21 (delivery tracks against b1cdfb51). "We" is the Quicksilver maintainers. We checked the routes sentence, the tokenization sentence, and the kernel choice and engine options paragraph against da63d42b on 2026-12-22.
 
-Quicksilver accepts an LLM engine by two routes. An existing MLX-C engine can relink against the partial `mlx_*` C ABI of `libquicksilver`. A new engine can build on the native LLM interface, `quicksilver.llm` (`src/llm.zig`). Both routes call the same operations (`src/ops.zig`, `src/ext/llm.zig`), and the operations call the backend through `backend.VTable`. [ARCHITECTURE.md](ARCHITECTURE.md#backend-status) gives the status of each backend.
+Quicksilver accepts an LLM engine by two routes. An existing MLX-C engine can relink against the partial `mlx_*` C ABI of `libquicksilver`. A new engine can build on the native LLM interface, `quicksilver.llm` (`src/llm.zig`). Both routes call the operations in `src/ops.zig`. The native route also calls the fused operations in `src/ext/llm.zig`. The operations call the backend through `backend.VTable`. [ARCHITECTURE.md](ARCHITECTURE.md#backend-status) gives the status of each backend.
 
 1. Relink an existing MLX-C engine. Compare its imports with the pinned `mlx-c` headers, and check that the chosen backend implements its operations. Keep the engine source unchanged where the partial ABI covers its calls. `src/mlx_compat/exports.zig` owns the exported set, [MLX-COVERAGE.tsv](MLX-COVERAGE.tsv) records its coverage, and [METAL-EPIC.md](METAL-EPIC.md#mlx-c-compatibility-gate) records the gap.
-2. Build a new engine on `quicksilver.llm`. The engine owns model loading, tokenization and token sampling. It uses the same projection, normalization and attention operations as the MLX-C route.
+2. Build a new engine on `quicksilver.llm`. The engine owns model loading and token sampling. It uses the same projection, normalization and attention operations as the MLX-C route. When `qsrv` serves the engine, `qsrv` tokenizes the prompt and passes token IDs (`Request.prompt` in [engine_abi.zig](../packages/quickengine/src/engine_abi.zig)).
 
 ```text
 MLX-C engine ------> mlx_* C ABI -------+
@@ -15,7 +15,7 @@ Native LLM engine -> quicksilver.llm --+
 Device profile --> serving recipe (qsrv) --> engine options (Open.options_json)
 ```
 
-The operations choose each kernel from the backend kind, the math order and the tensor shapes and dtypes. A serving recipe does not choose kernels. It describes how `qsrv` runs a model on one device. Its engine options (`serve.engine_options`) reach the engine as `Open.options_json`. String values starting with `./` or `../` resolve against the recipe file's directory to canonical absolute paths, while bare values stay plain strings (for example, `draft: ./draft.bin` resolves to a file path, whereas `draft: draft.bin` stays `"draft.bin"`). Keep device tuning out of the engine's hard-coded defaults.
+The operations choose each kernel from the backend kind, the device's capabilities, the math order and the tensor shapes and dtypes. One capability is support for the NAX matrix units of Apple M5 GPUs (`DeviceInfo.supportsNax` in `src/backend/backend.zig`). A [serving recipe](#terms) does not choose kernels. It describes how `qsrv` runs a model on one device. Its [engine options](#terms) (`serve.engine_options`) reach the engine as `Open.options_json`. A string option that starts with `./` or `../` names a path relative to the recipe file. `qsrv` resolves it to a canonical absolute path. If that path does not exist, `qsrv` refuses the recipe (`error.RelativePathMissing` in [recipes.zig](../packages/quickserve/src/recipes.zig)). Other strings stay as written. For example, `draft: ./draft.bin` becomes an absolute path, and `draft: draft.bin` stays `"draft.bin"`. The `quickengine` package exports the engine `qs_engine_v1`, which supports no engine options yet. It refuses any non-empty `Open.options_json` (`validateOpenJsonFields` in [runtime.zig](../packages/quickengine/src/runtime.zig)). Keep device tuning out of the engine's hard-coded defaults.
 
 For example, [`recipes/cuda/sm86-rtx-3090.yaml`](../recipes/cuda/sm86-rtx-3090.yaml) matches the RTX 3090. `qsrv` refuses `cuda_rms_threads` as an engine option until an engine owns it ([QuickCUDA README](../packages/backends/quickcuda/README.md#linux-and-wsl-integration)).
 
