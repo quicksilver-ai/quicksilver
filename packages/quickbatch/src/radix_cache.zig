@@ -1,28 +1,36 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! `RadixPrefixCache` — Compressed-Edge Token-Sequence Radix Prefix Cache.
 //!
 //! Maps page-aligned token sequences (`page_size` tokens per KV page) onto a compressed radix
 //! tree of physical KV page IDs with optional SSM/GDN checkpoint handles.
 //!
 //! Core invariants:
+//! - Generation-tagged node handles (`qslifecycle.Handle` in `SlotTable(Node)`): evicted nodes
+//!   retire their generation so stale handles never address a newly inserted node (#389).
+//! - Per-holder pin handles (`qslifecycle.Handle` in `SlotTable(PinRecord)`): `pinChain` /
+//!   `pinMatch` issue a fresh pin handle and `unpinChain` consumes it atomically, so a second
+//!   unpin with the same handle returns `Error.StaleHandle` without decrementing a shared
+//!   ancestor's `pin_count` (#388).
 //! - Compressed edges: multi-page runs live in a single tree node and split cleanly on page
 //!   boundaries when a diverging sequence shares a prefix, without invalidating existing child
-//!   node handles.
-//! - Ref-counted pinning: `pinChain(leaf)` increments `pin_count` on every node along the path
-//!   from `leaf` to root (exclusive). Therefore `node.pin_count == 0` if and only if neither
-//!   `node` nor any descendant of `node` is pinned.
+//!   node handles or pin records pointing to them.
 //! - Exact byte accounting:
-//!     * `evictableBytes()`  = total resident bytes across all alive nodes.
-//!     * `reclaimableBytes()` = total bytes across all alive nodes with `pin_count == 0`
+//!     * `evictableBytes()`  = total resident bytes across all live nodes.
+//!     * `reclaimableBytes()` = total bytes across all live nodes with `pin_count == 0`
 //!                              (provably freeable by an eviction pass right now).
 //!     * `reclaimableBytesFor(tokens)` = `reclaimableBytes()` minus the unpinned bytes that
 //!       `tokens` itself would match and pin upon restore (prevents self-crediting admission bugs).
 //! - Deterministic LRU eviction: `trim` / `evictLru` evicts unpinned leaf blocks in strict
-//!   oldest-`last_access_tick` order (lowest node index tie-break), supporting tail-shrinking
-//!   of compressed leaf edges so exact page counts are freed without over-evicting shared prefixes.
+//!   oldest-`last_access_tick` order (lowest slot tie-break), supporting tail-shrinking of
+//!   compressed leaf edges so exact page counts are freed without over-evicting shared prefixes.
 
 const std = @import("std");
+const lifecycle = @import("qslifecycle");
 
 const Allocator = std.mem.Allocator;
+pub const Handle = lifecycle.Handle;
+const SlotTable = lifecycle.SlotTable;
 
 pub const Error = error{
     InvalidConfig,
@@ -31,28 +39,29 @@ pub const Error = error{
 };
 
 pub const PrefixMatch = extern struct {
+    /// Deepest matched node handle (`Handle.invalid` if nothing matched).
+    leaf_node: Handle = Handle.invalid,
+    /// Optional SSM/GDN checkpoint handle attached to the deepest exact boundary (0 if none).
+    ssm_checkpoint_id: u64 = 0,
     /// Total matched prompt tokens (`matched_pages * page_size`).
     matched_tokens: u32 = 0,
     /// Number of matched full pages.
     matched_pages: u32 = 0,
-    /// Deepest matched node index (0 if nothing matched).
-    leaf_node: u32 = 0,
     /// Number of pages matched within `leaf_node` (equals `leaf_node.pages.len` when
     /// `exact_node_boundary == 1`, or `< leaf_node.pages.len` when match stopped mid-edge).
     edge_matched_pages: u32 = 0,
-    /// 1 if the match ended cleanly on a node boundary (or root 0); 0 if mid-edge.
+    /// 1 if the match ended cleanly on a node boundary (or empty match); 0 if mid-edge.
     exact_node_boundary: u8 = 1,
-    _pad0: [7]u8 = .{ 0, 0, 0, 0, 0, 0, 0 },
-    /// Optional SSM/GDN checkpoint handle attached to the deepest exact boundary (0 if none).
-    ssm_checkpoint_id: u64 = 0,
+    _pad0: [3]u8 = .{ 0, 0, 0 },
 };
 
 pub const InsertResult = extern struct {
-    leaf_node: u32 = 0,
+    leaf_node: Handle = Handle.invalid,
+    inserted_bytes: u64 = 0,
     inserted_pages: u32 = 0,
     reused_pages: u32 = 0,
     matched_tokens: u32 = 0,
-    inserted_bytes: u64 = 0,
+    _pad0: u32 = 0,
 };
 
 pub const TrimResult = extern struct {
@@ -80,7 +89,8 @@ pub const PeekResult = struct {
 };
 
 const Node = struct {
-    parent: u32 = 0,
+    /// Parent node handle (`Handle.invalid` when direct child of root).
+    parent: Handle = Handle.invalid,
     /// Hash of the first `page_size` tokens on this compressed edge for O(1) mismatch rejection.
     first_block_hash: u64 = 0,
     /// Owned compressed token sequence (`pages.items.len * page_size` tokens).
@@ -88,7 +98,7 @@ const Node = struct {
     /// Owned physical KV page IDs corresponding 1-to-1 to blocks of `page_size` tokens.
     pages: std.ArrayListUnmanaged(u32) = .empty,
     /// Children whose first block diverges after this edge.
-    children: std.ArrayListUnmanaged(u32) = .empty,
+    children: std.ArrayListUnmanaged(Handle) = .empty,
     /// Total active pins on this node and its entire subtree.
     pin_count: u32 = 0,
     /// Cached byte footprint (`pages.len * bytes_per_page`).
@@ -97,16 +107,40 @@ const Node = struct {
     last_access_tick: u64 = 0,
     /// Optional SSM/GDN checkpoint handle valid at the end of this edge (0 = none).
     ssm_checkpoint_id: u64 = 0,
-    alive: bool = false,
+
+    fn deinitBuffers(self: *Node, allocator: Allocator) void {
+        self.tokens.deinit(allocator);
+        self.pages.deinit(allocator);
+        self.children.deinit(allocator);
+    }
 };
+
+const PinRecord = struct {
+    node: Handle,
+};
+
+/// Domain bit set in `Handle.slot` for per-holder pin handles so pin handles and node handles
+/// are strictly disjoint even as raw `u64` C ABI values (`SlotTable.MAX_SLOTS` < 2^18).
+const PIN_SLOT_TAG: u32 = 0x8000_0000;
+
+fn encodePinHandle(raw: Handle) Handle {
+    std.debug.assert(raw.isValid() and (raw.slot & PIN_SLOT_TAG) == 0);
+    return .{ .slot = raw.slot | PIN_SLOT_TAG, .generation = raw.generation };
+}
+
+fn decodePinHandle(pin: Handle) ?Handle {
+    if (!pin.isValid() or (pin.slot & PIN_SLOT_TAG) == 0) return null;
+    return .{ .slot = pin.slot & ~PIN_SLOT_TAG, .generation = pin.generation };
+}
 
 pub const RadixPrefixCache = struct {
     allocator: Allocator,
     page_size: u32,
     bytes_per_page: u64,
     max_bytes: u64,
-    nodes: std.ArrayListUnmanaged(Node) = .empty,
-    free_nodes: std.ArrayListUnmanaged(u32) = .empty,
+    nodes: SlotTable(Node) = .{},
+    pins: SlotTable(PinRecord) = .{},
+    root_children: std.ArrayListUnmanaged(Handle) = .empty,
     tick: u64 = 1,
     resident_bytes: u64 = 0,
     reclaimable_bytes: u64 = 0,
@@ -124,49 +158,52 @@ pub const RadixPrefixCache = struct {
         max_bytes: u64,
     ) Error!RadixPrefixCache {
         if (page_size == 0 or bytes_per_page == 0) return Error.InvalidConfig;
-        var self: RadixPrefixCache = .{
+        return .{
             .allocator = allocator,
             .page_size = page_size,
             .bytes_per_page = bytes_per_page,
             .max_bytes = max_bytes,
         };
-        // Sentinel root node at index 0 (never evicted, holds 0 pages).
-        self.nodes.append(allocator, .{ .parent = 0, .alive = true }) catch return Error.OutOfMemory;
-        return self;
     }
 
     pub fn deinit(self: *RadixPrefixCache) void {
-        for (self.nodes.items) |*n| {
-            n.tokens.deinit(self.allocator);
-            n.pages.deinit(self.allocator);
-            n.children.deinit(self.allocator);
+        var it = self.nodes.liveIterator();
+        while (it.next()) |entry| {
+            entry.value.deinitBuffers(self.allocator);
         }
+        self.root_children.deinit(self.allocator);
+        self.pins.deinit(self.allocator);
         self.nodes.deinit(self.allocator);
-        self.free_nodes.deinit(self.allocator);
     }
 
     fn hashBlock(toks: []const i32) u64 {
         return std.hash.Wyhash.hash(0x9e3779b97f4a7c15, std.mem.sliceAsBytes(toks));
     }
 
-    fn allocNodeSlot(self: *RadixPrefixCache) Error!u32 {
-        if (self.free_nodes.items.len > 0) {
-            const id = self.free_nodes.pop().?;
-            self.nodes.items[id] = .{};
-            return id;
-        }
-        const id: u32 = @intCast(self.nodes.items.len);
-        self.nodes.append(self.allocator, .{}) catch return Error.OutOfMemory;
-        return id;
+    fn childrenOf(self: *RadixPrefixCache, parent_handle: Handle) *std.ArrayListUnmanaged(Handle) {
+        if (!parent_handle.isValid()) return &self.root_children;
+        return &self.nodes.resolve(parent_handle).?.children;
     }
 
-    fn findChildByFirstBlock(self: *const RadixPrefixCache, parent_id: u32, first_blk: []const i32, first_hash: u64) ?u32 {
+    fn childrenOfConst(self: *const RadixPrefixCache, parent_handle: Handle) []const Handle {
+        if (!parent_handle.isValid()) return self.root_children.items;
+        return self.nodes.resolve(parent_handle).?.children.items;
+    }
+
+    fn findChildByFirstBlock(
+        self: *const RadixPrefixCache,
+        parent_handle: Handle,
+        first_blk: []const i32,
+        first_hash: u64,
+    ) ?Handle {
         const ps: usize = self.page_size;
-        for (self.nodes.items[parent_id].children.items) |cid| {
-            const cn = &self.nodes.items[cid];
-            if (!cn.alive) continue;
-            if (cn.first_block_hash == first_hash and cn.tokens.items.len >= ps and std.mem.eql(i32, cn.tokens.items[0..ps], first_blk)) {
-                return cid;
+        for (self.childrenOfConst(parent_handle)) |ch| {
+            const cn = self.nodes.resolve(ch) orelse continue;
+            if (cn.first_block_hash == first_hash and
+                cn.tokens.items.len >= ps and
+                std.mem.eql(i32, cn.tokens.items[0..ps], first_blk))
+            {
+                return ch;
             }
         }
         return null;
@@ -186,17 +223,19 @@ pub const RadixPrefixCache = struct {
         return matched;
     }
 
-    /// Split compressed node `child_id` after `split_pages` blocks (`1 <= split_pages < pages.len`).
-    /// Creates a new parent node `prefix_id` holding `0..split_pages`, and shrinks `child_id` in
-    /// place to `split_pages..` so any caller holding `child_id` remains valid.
-    fn splitNode(self: *RadixPrefixCache, child_id: u32, split_pages: usize) Error!u32 {
+    /// Split compressed node `child_handle` after `split_pages` blocks (`1 <= split_pages < pages.len`).
+    /// Creates a new parent node `prefix_handle` holding `0..split_pages`, and shrinks `child_handle`
+    /// in place to `split_pages..` so any caller holding `child_handle` (or a pin record referencing it)
+    /// remains valid.
+    fn splitNode(self: *RadixPrefixCache, child_handle: Handle, split_pages: usize) Error!Handle {
         const ps: usize = self.page_size;
-        const orig_pages_len = self.nodes.items[child_id].pages.items.len;
+        const child = self.nodes.resolve(child_handle) orelse return Error.StaleHandle;
+        const orig_pages_len = child.pages.items.len;
         std.debug.assert(split_pages > 0 and split_pages < orig_pages_len);
 
         const split_tok_len = split_pages * ps;
-        const orig_tokens = self.nodes.items[child_id].tokens.items;
-        const orig_pages = self.nodes.items[child_id].pages.items;
+        const orig_tokens = child.tokens.items;
+        const orig_pages = child.pages.items;
 
         var prefix_tokens: std.ArrayListUnmanaged(i32) = .empty;
         errdefer prefix_tokens.deinit(self.allocator);
@@ -214,33 +253,20 @@ pub const RadixPrefixCache = struct {
         errdefer suffix_pages.deinit(self.allocator);
         suffix_pages.appendSlice(self.allocator, orig_pages[split_pages..]) catch return Error.OutOfMemory;
 
-        var prefix_children: std.ArrayListUnmanaged(u32) = .empty;
+        var prefix_children: std.ArrayListUnmanaged(Handle) = .empty;
         errdefer prefix_children.deinit(self.allocator);
         prefix_children.ensureTotalCapacity(self.allocator, 2) catch return Error.OutOfMemory;
-        prefix_children.appendAssumeCapacity(child_id);
+        prefix_children.appendAssumeCapacity(child_handle);
 
-        // Allocate the prefix node AFTER all slice allocations succeed.
-        // Note: `allocNodeSlot` may reallocate `self.nodes.items`, so re-fetch pointers below!
-        const prefix_id = try self.allocNodeSlot();
-
-        const child = &self.nodes.items[child_id];
-        const parent_id = child.parent;
+        const parent_handle = child.parent;
         const orig_first_hash = child.first_block_hash;
         const orig_pins = child.pin_count;
         const orig_tick = child.last_access_tick;
 
-        // Free original buffers on child and install suffix slices.
-        child.tokens.deinit(self.allocator);
-        child.pages.deinit(self.allocator);
-        child.parent = prefix_id;
-        child.tokens = suffix_tokens;
-        child.pages = suffix_pages;
-        child.first_block_hash = hashBlock(child.tokens.items[0..ps]);
-        child.bytes = @as(u64, child.pages.items.len) * self.bytes_per_page;
-
-        // Populate prefix node; inherits `child.pin_count` so subtree pin invariant stays exact.
-        self.nodes.items[prefix_id] = .{
-            .parent = parent_id,
+        // Acquire the prefix node in `SlotTable(Node)` after all slice allocations succeed.
+        // Slab pointers never move, so `child` stays valid across growth.
+        const prefix_handle = self.nodes.acquire(self.allocator, .{
+            .parent = parent_handle,
             .first_block_hash = orig_first_hash,
             .tokens = prefix_tokens,
             .pages = prefix_pages,
@@ -249,21 +275,29 @@ pub const RadixPrefixCache = struct {
             .bytes = @as(u64, prefix_pages.items.len) * self.bytes_per_page,
             .last_access_tick = orig_tick,
             .ssm_checkpoint_id = 0,
-            .alive = true,
-        };
+        }) catch return Error.OutOfMemory;
 
-        // Replace `child_id` with `prefix_id` in `parent_id.children`.
-        const p_children = &self.nodes.items[parent_id].children;
-        for (p_children.items) |*cid| {
-            if (cid.* == child_id) {
-                cid.* = prefix_id;
+        // Free original buffers on child and install suffix slices.
+        child.tokens.deinit(self.allocator);
+        child.pages.deinit(self.allocator);
+        child.parent = prefix_handle;
+        child.tokens = suffix_tokens;
+        child.pages = suffix_pages;
+        child.first_block_hash = hashBlock(child.tokens.items[0..ps]);
+        child.bytes = @as(u64, child.pages.items.len) * self.bytes_per_page;
+
+        // Replace `child_handle` with `prefix_handle` in parent's children list.
+        const p_children = self.childrenOf(parent_handle);
+        for (p_children.items) |*ch| {
+            if (Handle.eql(ch.*, child_handle)) {
+                ch.* = prefix_handle;
                 break;
             }
         }
 
         self.alive_nodes += 1;
         // Total `resident_bytes`, `reclaimable_bytes`, and `cached_pages` are invariant across split.
-        return prefix_id;
+        return prefix_handle;
     }
 
     /// Pure read-only prefix inspection (no LRU mutation, no allocations, no splits).
@@ -273,7 +307,7 @@ pub const RadixPrefixCache = struct {
         const total_query_pages = tokens.len / ps;
         if (total_query_pages == 0) return .{};
 
-        var cur: u32 = 0;
+        var cur: Handle = Handle.invalid;
         var page_off: usize = 0;
         var unpinned_matched_bytes: u64 = 0;
         var last_ssm: u64 = 0;
@@ -282,8 +316,8 @@ pub const RadixPrefixCache = struct {
             const rem_toks = tokens[page_off * ps .. total_query_pages * ps];
             const first_blk = rem_toks[0..ps];
             const first_hash = hashBlock(first_blk);
-            const cid = self.findChildByFirstBlock(cur, first_blk, first_hash) orelse break;
-            const cn = &self.nodes.items[cid];
+            const ch = self.findChildByFirstBlock(cur, first_blk, first_hash) orelse break;
+            const cn = self.nodes.resolve(ch) orelse break;
             const k = self.matchingBlocks(cn.tokens.items, rem_toks);
             if (k == 0) break;
 
@@ -298,7 +332,7 @@ pub const RadixPrefixCache = struct {
             if (cn.ssm_checkpoint_id != 0) {
                 last_ssm = cn.ssm_checkpoint_id;
             }
-            cur = cid;
+            cur = ch;
         }
 
         return .{
@@ -320,7 +354,7 @@ pub const RadixPrefixCache = struct {
         self.tick += 1;
         const now = self.tick;
 
-        var cur: u32 = 0;
+        var cur: Handle = Handle.invalid;
         var page_off: usize = 0;
         var last_ssm: u64 = 0;
 
@@ -328,8 +362,8 @@ pub const RadixPrefixCache = struct {
             const rem_toks = tokens[page_off * ps .. max_pages * ps];
             const first_blk = rem_toks[0..ps];
             const first_hash = hashBlock(first_blk);
-            const cid = self.findChildByFirstBlock(cur, first_blk, first_hash) orelse break;
-            const cn = &self.nodes.items[cid];
+            const ch = self.findChildByFirstBlock(cur, first_blk, first_hash) orelse break;
+            const cn = self.nodes.resolve(ch) orelse break;
             const k = self.matchingBlocks(cn.tokens.items, rem_toks);
             if (k == 0) break;
 
@@ -339,41 +373,43 @@ pub const RadixPrefixCache = struct {
 
             if (k < cn.pages.items.len) {
                 return .{
+                    .leaf_node = ch,
+                    .ssm_checkpoint_id = last_ssm,
                     .matched_tokens = @intCast(page_off * ps),
                     .matched_pages = @intCast(page_off),
-                    .leaf_node = cid,
                     .edge_matched_pages = @intCast(k),
                     .exact_node_boundary = 0,
-                    .ssm_checkpoint_id = last_ssm,
                 };
             }
             if (cn.ssm_checkpoint_id != 0) {
                 last_ssm = cn.ssm_checkpoint_id;
             }
-            cur = cid;
+            cur = ch;
         }
 
-        const edge_pages: u32 = if (cur == 0) 0 else @intCast(self.nodes.items[cur].pages.items.len);
+        const edge_pages: u32 = if (!cur.isValid()) 0 else @intCast(self.nodes.resolve(cur).?.pages.items.len);
         return .{
+            .leaf_node = cur,
+            .ssm_checkpoint_id = last_ssm,
             .matched_tokens = @intCast(page_off * ps),
             .matched_pages = @intCast(page_off),
-            .leaf_node = cur,
             .edge_matched_pages = edge_pages,
             .exact_node_boundary = 1,
-            .ssm_checkpoint_id = last_ssm,
         };
     }
 
     /// Pin the exact prefix returned by `matchPrefix`. If the match stopped mid-edge, splits
     /// the edge first so ONLY the matched prefix pages are pinned (unmatched suffix remains
-    /// unpinned and evictable). Returns the exact pinned leaf node ID.
-    pub fn pinMatch(self: *RadixPrefixCache, m: PrefixMatch) Error!u32 {
-        if (m.matched_pages == 0 or m.leaf_node == 0) return 0;
-        if (m.leaf_node >= self.nodes.items.len or !self.nodes.items[m.leaf_node].alive) {
+    /// unpinned and evictable). Returns a per-holder pin `Handle` to be passed to `unpinChain`,
+    /// or `Handle.invalid` when `m.matched_pages == 0` and `!m.leaf_node.isValid()`.
+    pub fn pinMatch(self: *RadixPrefixCache, m: PrefixMatch) Error!Handle {
+        if (m.matched_pages == 0) {
+            if (!m.leaf_node.isValid()) return Handle.invalid;
             return Error.StaleHandle;
         }
+        const node = self.nodes.resolve(m.leaf_node) orelse return Error.StaleHandle;
         var target = m.leaf_node;
-        const node_pages = self.nodes.items[target].pages.items.len;
+        const node_pages = node.pages.items.len;
         if (m.exact_node_boundary == 0) {
             if (m.edge_matched_pages == 0 or m.edge_matched_pages > node_pages) {
                 return Error.StaleHandle;
@@ -382,8 +418,7 @@ pub const RadixPrefixCache = struct {
                 target = try self.splitNode(target, m.edge_matched_pages);
             }
         }
-        self.pinChain(target);
-        return target;
+        return self.pinChain(target);
     }
 
     /// Insert a page-aligned token prefix and its physical KV `page_ids` into the radix tree.
@@ -411,7 +446,7 @@ pub const RadixPrefixCache = struct {
         self.tick += 1;
         const now = self.tick;
 
-        var cur: u32 = 0;
+        var cur: Handle = Handle.invalid;
         var page_off: usize = 0;
         var reused: u32 = 0;
 
@@ -420,26 +455,26 @@ pub const RadixPrefixCache = struct {
             const first_blk = rem_toks[0..ps];
             const first_hash = hashBlock(first_blk);
 
-            const cid_opt = self.findChildByFirstBlock(cur, first_blk, first_hash);
-            if (cid_opt) |cid| {
-                const k = self.matchingBlocks(self.nodes.items[cid].tokens.items, rem_toks);
-                const cn_len = self.nodes.items[cid].pages.items.len;
+            if (self.findChildByFirstBlock(cur, first_blk, first_hash)) |ch| {
+                const cn = self.nodes.resolve(ch).?;
+                const k = self.matchingBlocks(cn.tokens.items, rem_toks);
+                const cn_len = cn.pages.items.len;
                 if (k < cn_len) {
-                    const prefix_id = try self.splitNode(cid, k);
-                    self.nodes.items[prefix_id].last_access_tick = now;
-                    cur = prefix_id;
+                    const prefix_handle = try self.splitNode(ch, k);
+                    self.nodes.resolve(prefix_handle).?.last_access_tick = now;
+                    cur = prefix_handle;
                     page_off += k;
                     reused += @intCast(k);
                     continue;
                 }
-                self.nodes.items[cid].last_access_tick = now;
-                cur = cid;
+                cn.last_access_tick = now;
+                cur = ch;
                 page_off += k;
                 reused += @intCast(k);
                 continue;
             }
 
-            // No matching child: insert all remaining pages as ONE compressed edge node!
+            // No matching child: insert all remaining pages as ONE compressed edge node.
             const rem_pages = full_pages - page_off;
             var tok_copy: std.ArrayListUnmanaged(i32) = .empty;
             errdefer tok_copy.deinit(self.allocator);
@@ -449,12 +484,12 @@ pub const RadixPrefixCache = struct {
             errdefer page_copy.deinit(self.allocator);
             page_copy.appendSlice(self.allocator, page_ids[page_off..full_pages]) catch return Error.OutOfMemory;
 
-            // Reserve parent's child list slot before allocating node slot so we never leave an orphan.
-            self.nodes.items[cur].children.ensureUnusedCapacity(self.allocator, 1) catch return Error.OutOfMemory;
-            const new_id = try self.allocNodeSlot();
+            // Reserve parent's child list slot before acquiring node so we never leave an orphan.
+            const p_children = self.childrenOf(cur);
+            p_children.ensureUnusedCapacity(self.allocator, 1) catch return Error.OutOfMemory;
 
             const edge_bytes = @as(u64, rem_pages) * self.bytes_per_page;
-            self.nodes.items[new_id] = .{
+            const new_handle = self.nodes.acquire(self.allocator, .{
                 .parent = cur,
                 .first_block_hash = first_hash,
                 .tokens = tok_copy,
@@ -464,9 +499,9 @@ pub const RadixPrefixCache = struct {
                 .bytes = edge_bytes,
                 .last_access_tick = now,
                 .ssm_checkpoint_id = ssm_checkpoint_id,
-                .alive = true,
-            };
-            self.nodes.items[cur].children.appendAssumeCapacity(new_id);
+            }) catch return Error.OutOfMemory;
+
+            p_children.appendAssumeCapacity(new_handle);
 
             self.resident_bytes += edge_bytes;
             self.reclaimable_bytes += edge_bytes;
@@ -474,96 +509,101 @@ pub const RadixPrefixCache = struct {
             self.alive_nodes += 1;
 
             return .{
-                .leaf_node = new_id,
+                .leaf_node = new_handle,
+                .inserted_bytes = edge_bytes,
                 .inserted_pages = @intCast(rem_pages),
                 .reused_pages = reused,
                 .matched_tokens = @intCast(full_pages * ps),
-                .inserted_bytes = edge_bytes,
             };
         }
 
         // Entire sequence matched existing nodes.
-        if (cur != 0 and ssm_checkpoint_id != 0) {
-            self.nodes.items[cur].ssm_checkpoint_id = ssm_checkpoint_id;
+        if (cur.isValid() and ssm_checkpoint_id != 0) {
+            self.nodes.resolve(cur).?.ssm_checkpoint_id = ssm_checkpoint_id;
         }
         return .{
             .leaf_node = cur,
+            .inserted_bytes = 0,
             .inserted_pages = 0,
             .reused_pages = reused,
             .matched_tokens = @intCast(full_pages * ps),
-            .inserted_bytes = 0,
         };
     }
 
-    /// Pin all alive nodes from `leaf_node` up to root (exclusive) so they cannot be evicted.
-    pub fn pinChain(self: *RadixPrefixCache, leaf_node: u32) void {
+    /// Pin all live nodes from `leaf_node` up to root (exclusive) so they cannot be evicted.
+    /// Returns a fresh per-holder pin `Handle` (consumed by `unpinChain`), or `Error.StaleHandle`
+    /// if `leaf_node` is invalid, evicted, or from an older generation.
+    pub fn pinChain(self: *RadixPrefixCache, leaf_node: Handle) Error!Handle {
+        if (self.nodes.resolve(leaf_node) == null) return Error.StaleHandle;
+        const raw_pin = self.pins.acquire(self.allocator, .{ .node = leaf_node }) catch return Error.OutOfMemory;
+
         var cur = leaf_node;
-        while (cur != 0 and cur < self.nodes.items.len) {
-            const n = &self.nodes.items[cur];
-            if (!n.alive) break;
+        while (cur.isValid()) {
+            const n = self.nodes.resolve(cur) orelse break;
             if (n.pin_count == 0) {
                 self.reclaimable_bytes -|= n.bytes;
             }
             n.pin_count += 1;
             cur = n.parent;
         }
+        return encodePinHandle(raw_pin);
     }
 
-    /// Unpin all alive nodes from `leaf_node` up to root (exclusive).
-    pub fn unpinChain(self: *RadixPrefixCache, leaf_node: u32) void {
-        var cur = leaf_node;
-        while (cur != 0 and cur < self.nodes.items.len) {
-            const n = &self.nodes.items[cur];
-            if (!n.alive) break;
-            if (n.pin_count > 0) {
-                n.pin_count -= 1;
-                if (n.pin_count == 0) {
-                    self.reclaimable_bytes += n.bytes;
-                }
+    /// Consume a per-holder pin `Handle` issued by `pinChain` or `pinMatch`, decrementing
+    /// `pin_count` from the pinned node up to root (exclusive).
+    /// Returns `Error.StaleHandle` (mutating nothing) if `pin_handle` was already unpinned,
+    /// invalid, a node handle instead of a pin handle, or never issued by this cache.
+    pub fn unpinChain(self: *RadixPrefixCache, pin_handle: Handle) Error!void {
+        const raw_pin = decodePinHandle(pin_handle) orelse return Error.StaleHandle;
+        const rec = self.pins.retireTake(raw_pin) orelse return Error.StaleHandle;
+
+        var cur = rec.node;
+        while (cur.isValid()) {
+            const n = self.nodes.resolve(cur) orelse break;
+            std.debug.assert(n.pin_count > 0);
+            n.pin_count -= 1;
+            if (n.pin_count == 0) {
+                self.reclaimable_bytes += n.bytes;
             }
             cur = n.parent;
         }
     }
 
-    /// Pick the oldest unpinned alive leaf node (lowest `last_access_tick`, lowest index tie-break).
-    fn findLruLeaf(self: *const RadixPrefixCache) ?u32 {
-        var best_idx: ?u32 = null;
+    /// Pick the oldest unpinned live leaf node (lowest `last_access_tick`, lowest slot tie-break).
+    fn findLruLeaf(self: *const RadixPrefixCache) ?Handle {
+        var best_handle: ?Handle = null;
         var best_tick: u64 = std.math.maxInt(u64);
-        for (self.nodes.items[1..], 1..) |*n, idx| {
-            if (!n.alive or n.pin_count > 0) continue;
+        var it = self.nodes.liveIterator();
+        while (it.next()) |entry| {
+            const n = entry.value;
+            if (n.pin_count > 0) continue;
             if (n.children.items.len > 0) continue;
-            if (best_idx == null or n.last_access_tick < best_tick) {
+            if (best_handle == null or n.last_access_tick < best_tick) {
                 best_tick = n.last_access_tick;
-                best_idx = @intCast(idx);
+                best_handle = entry.handle;
             }
         }
-        return best_idx;
+        return best_handle;
     }
 
-    fn destroyLeafNode(self: *RadixPrefixCache, vic_id: u32) void {
-        const vic = &self.nodes.items[vic_id];
-        const parent_id = vic.parent;
-        vic.alive = false;
-        vic.tokens.deinit(self.allocator);
-        vic.tokens = .empty;
-        vic.pages.deinit(self.allocator);
-        vic.pages = .empty;
-        vic.children.deinit(self.allocator);
-        vic.children = .empty;
-        vic.bytes = 0;
-        vic.ssm_checkpoint_id = 0;
+    fn destroyLeafNode(self: *RadixPrefixCache, vic_handle: Handle) void {
+        const vic = self.nodes.resolve(vic_handle) orelse return;
+        std.debug.assert(vic.pin_count == 0);
+        const parent_handle = vic.parent;
+        vic.deinitBuffers(self.allocator);
+        vic.* = .{};
 
         // Remove from parent's children list.
-        const p_children = &self.nodes.items[parent_id].children;
-        for (p_children.items, 0..) |cid, ci| {
-            if (cid == vic_id) {
+        const p_children = self.childrenOf(parent_handle);
+        for (p_children.items, 0..) |ch, ci| {
+            if (Handle.eql(ch, vic_handle)) {
                 _ = p_children.swapRemove(ci);
                 break;
             }
         }
 
         if (self.alive_nodes > 0) self.alive_nodes -= 1;
-        self.free_nodes.append(self.allocator, vic_id) catch {};
+        std.debug.assert(self.nodes.retire(vic_handle));
     }
 
     /// Evict unpinned leaf pages in strict LRU order until at least `want_bytes` have been freed
@@ -586,8 +626,8 @@ pub const RadixPrefixCache = struct {
                 std.math.maxInt(usize);
             if (cap_by_buffer and buf_rem == 0) break;
 
-            const vic_id = self.findLruLeaf() orelse break;
-            const vic = &self.nodes.items[vic_id];
+            const vic_handle = self.findLruLeaf() orelse break;
+            const vic = self.nodes.resolve(vic_handle).?;
             const remaining_bytes = want_bytes - res.freed_bytes;
             const need_pages_u64 = std.math.divCeil(u64, remaining_bytes, self.bytes_per_page) catch std.math.maxInt(u64);
             var take_pages: usize = @intCast(@min(need_pages_u64, @as(u64, vic.pages.items.len)));
@@ -617,7 +657,7 @@ pub const RadixPrefixCache = struct {
             res.freed_pages += @intCast(take_pages);
 
             if (keep_pages == 0) {
-                self.destroyLeafNode(vic_id);
+                self.destroyLeafNode(vic_handle);
                 res.evicted_nodes += 1;
             } else {
                 // O(1) allocation-free shrink of compressed leaf edge; invalidate end-of-edge SSM checkpoint.
@@ -657,7 +697,7 @@ pub const RadixPrefixCache = struct {
         return self.evictInternal(max_bytes, out_freed_pages, true).freed_pages;
     }
 
-    /// Total resident cached bytes across all alive nodes (pinned + unpinned).
+    /// Total resident cached bytes across all live nodes (pinned + unpinned).
     pub fn evictableBytes(self: *const RadixPrefixCache) u64 {
         return self.resident_bytes;
     }
@@ -667,7 +707,7 @@ pub const RadixPrefixCache = struct {
         return self.reclaimable_bytes;
     }
 
-    /// Total resident bytes pinned by active in-flight slots.
+    /// Total resident bytes pinned by active in-flight holders.
     pub fn pinnedBytes(self: *const RadixPrefixCache) u64 {
         return self.resident_bytes -| self.reclaimable_bytes;
     }
@@ -693,10 +733,13 @@ pub const RadixPrefixCache = struct {
         return self.alive_nodes;
     }
 
-    pub fn nodePinCount(self: *const RadixPrefixCache, node_id: u32) u32 {
-        if (node_id == 0 or node_id >= self.nodes.items.len) return 0;
-        if (!self.nodes.items[node_id].alive) return 0;
-        return self.nodes.items[node_id].pin_count;
+    pub fn activePinCount(self: *const RadixPrefixCache) usize {
+        return self.pins.live_count;
+    }
+
+    pub fn nodePinCount(self: *const RadixPrefixCache, node_handle: Handle) u32 {
+        const n = self.nodes.resolve(node_handle) orelse return 0;
+        return n.pin_count;
     }
 
     pub fn stats(self: *const RadixPrefixCache) RadixStats {

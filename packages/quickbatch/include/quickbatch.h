@@ -1,5 +1,13 @@
-// Quickbatch Public C ABI — Continuous Batching Scheduler, KV/SSM Slot Pool & Radix Prefix Cache.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Quickbatch Public C ABI v2 — Continuous Batching Scheduler, KV/SSM Slot Pool & Radix Prefix Cache.
 // Pinned `extern "C"` ABI with fixed-width layouts for C, C++, Rust, Swift, Python, and Go FFI.
+//
+// Handle & Error Contract:
+// - Slot handles, radix node handles, and per-holder radix pin handles are opaque generation-tagged
+//   `uint64_t` values (`QB_HANDLE_INVALID` = invalid sentinel; generation 0 is always invalid).
+// - Every failing C call records a non-empty thread-local diagnostic readable via `qb_last_error()`;
+//   every succeeding call clears the calling thread's last-error slot.
 #ifndef QUICKBATCH_H
 #define QUICKBATCH_H
 
@@ -13,9 +21,10 @@ extern "C" {
 
 // ── Version, Constants & Status Codes ────────────────────────────────────────
 
-#define QB_ABI_VERSION          1u
+#define QB_ABI_VERSION          2u
 #define QB_MAX_BATCH_SIZE       64u
 #define QB_MAX_DECODE_SHARE_BPS 9000u
+#define QB_HANDLE_INVALID       UINT64_C(0x00000000FFFFFFFF)
 
 #define QB_OK                  0
 #define QB_ERR_INVALID_ARG    (-1)
@@ -91,22 +100,23 @@ typedef struct QbBill {
 } QbBill;                 // size 40
 
 typedef struct QbPrefixMatch {
-    uint32_t matched_tokens;      // offset 0
-    uint32_t matched_pages;       // offset 4
-    uint32_t leaf_node;           // offset 8
-    uint32_t edge_matched_pages;  // offset 12
-    uint8_t  exact_node_boundary; // offset 16
-    uint8_t  _pad0[7];            // offset 17
-    uint64_t ssm_checkpoint_id;   // offset 24
+    uint64_t leaf_node;           // offset 0  (generation-tagged node handle)
+    uint64_t ssm_checkpoint_id;   // offset 8
+    uint32_t matched_tokens;      // offset 16
+    uint32_t matched_pages;       // offset 20
+    uint32_t edge_matched_pages;  // offset 24
+    uint8_t  exact_node_boundary; // offset 28
+    uint8_t  _pad0[3];            // offset 29
 } QbPrefixMatch;                  // size 32
 
 typedef struct QbInsertResult {
-    uint32_t leaf_node;      // offset 0
-    uint32_t inserted_pages; // offset 4
-    uint32_t reused_pages;   // offset 8
-    uint32_t matched_tokens; // offset 12
-    uint64_t inserted_bytes; // offset 16
-} QbInsertResult;            // size 24
+    uint64_t leaf_node;      // offset 0  (generation-tagged node handle)
+    uint64_t inserted_bytes; // offset 8
+    uint32_t inserted_pages; // offset 16
+    uint32_t reused_pages;   // offset 20
+    uint32_t matched_tokens; // offset 24
+    uint32_t _pad0;          // offset 28
+} QbInsertResult;            // size 32
 
 typedef struct QbTrimResult {
     uint64_t freed_bytes;   // offset 0
@@ -134,19 +144,19 @@ typedef struct QbRollbackResult {
 } QbRollbackResult;               // size 24
 
 typedef struct QbSlotInfo {
-    uint64_t request_id;       // offset 0
-    uint64_t ssm_state_handle; // offset 8
-    uint16_t slot_id;          // offset 16
-    uint8_t  phase;            // offset 18
-    uint8_t  priority;         // offset 19
-    uint32_t generation;       // offset 20
+    uint64_t slot_handle;      // offset 0  (generation-tagged slot handle)
+    uint64_t request_id;       // offset 8
+    uint64_t ssm_state_handle; // offset 16
     uint32_t prompt_len;       // offset 24
     uint32_t prefilled_tokens; // offset 28
     uint32_t generated_tokens; // offset 32
     uint32_t max_new_tokens;   // offset 36
     uint32_t kv_len;           // offset 40
     uint32_t kv_page_count;    // offset 44
-} QbSlotInfo;                  // size 48
+    uint8_t  phase;            // offset 48
+    uint8_t  priority;         // offset 49
+    uint8_t  _pad0[6];         // offset 50
+} QbSlotInfo;                  // size 56
 
 typedef struct QbSlotPoolStats {
     uint32_t max_slots;        // offset 0
@@ -190,17 +200,18 @@ typedef struct QbSubmitRequest {
 
 typedef struct QbStepItem {
     uint64_t request_id;            // offset 0
-    uint16_t slot_id;               // offset 8
-    uint8_t  priority;              // offset 10
-    uint8_t  flags;                 // offset 11
-    uint32_t token_offset;          // offset 12
-    uint32_t token_count;           // offset 16
-    uint16_t draft_width;           // offset 20
-    uint16_t _pad0;                 // offset 22
-    uint32_t cache_restore_offset;  // offset 24
-    uint32_t kv_len;                // offset 28
-    uint64_t ssm_checkpoint_handle; // offset 32
-} QbStepItem;                       // size 40
+    uint64_t slot_handle;           // offset 8  (generation-tagged slot handle)
+    uint8_t  priority;              // offset 16
+    uint8_t  flags;                 // offset 17
+    uint16_t _pad0;                 // offset 18
+    uint32_t token_offset;          // offset 20
+    uint32_t token_count;           // offset 24
+    uint16_t draft_width;           // offset 28
+    uint16_t _pad1;                 // offset 30
+    uint32_t cache_restore_offset;  // offset 32
+    uint32_t kv_len;                // offset 36
+    uint64_t ssm_checkpoint_handle; // offset 40
+} QbStepItem;                       // size 48
 
 typedef struct QbStepPlan {
     uint8_t    kind;                       // offset 0 (QbStepKind)
@@ -210,8 +221,8 @@ typedef struct QbStepPlan {
     uint32_t   total_tokens;               // offset 8
     uint32_t   evicted_pages;              // offset 12
     uint64_t   evicted_bytes;              // offset 16
-    QbStepItem items[QB_MAX_BATCH_SIZE];   // offset 24 (64 * 40 = 2560)
-} QbStepPlan;                              // size 2584
+    QbStepItem items[QB_MAX_BATCH_SIZE];   // offset 24 (64 * 48 = 3072)
+} QbStepPlan;                              // size 3096
 
 typedef struct QbSchedulerStats {
     uint32_t pending_count;           // offset 0
@@ -231,20 +242,21 @@ typedef struct QbSchedulerStats {
 _Static_assert(sizeof(QbVersion) == 16, "QbVersion ABI size");
 _Static_assert(sizeof(QbBill) == 40, "QbBill ABI size");
 _Static_assert(sizeof(QbPrefixMatch) == 32, "QbPrefixMatch ABI size");
-_Static_assert(sizeof(QbInsertResult) == 24, "QbInsertResult ABI size");
+_Static_assert(sizeof(QbInsertResult) == 32, "QbInsertResult ABI size");
 _Static_assert(sizeof(QbTrimResult) == 16, "QbTrimResult ABI size");
 _Static_assert(sizeof(QbRadixStats) == 48, "QbRadixStats ABI size");
 _Static_assert(sizeof(QbRollbackResult) == 24, "QbRollbackResult ABI size");
-_Static_assert(sizeof(QbSlotInfo) == 48, "QbSlotInfo ABI size");
+_Static_assert(sizeof(QbSlotInfo) == 56, "QbSlotInfo ABI size");
 _Static_assert(sizeof(QbSlotPoolStats) == 32, "QbSlotPoolStats ABI size");
 _Static_assert(sizeof(QbSchedulerConfig) == 64, "QbSchedulerConfig ABI size");
-_Static_assert(sizeof(QbStepItem) == 40, "QbStepItem ABI size");
-_Static_assert(sizeof(QbStepPlan) == 2584, "QbStepPlan ABI size");
+_Static_assert(sizeof(QbStepItem) == 48, "QbStepItem ABI size");
+_Static_assert(sizeof(QbStepPlan) == 3096, "QbStepPlan ABI size");
 _Static_assert(sizeof(QbSchedulerStats) == 64, "QbSchedulerStats ABI size");
 #endif
 
-// ── Version API ──────────────────────────────────────────────────────────────
+// ── Error & Version API ──────────────────────────────────────────────────────
 
+const char* qb_last_error(void);
 uint32_t    qb_version(QbVersion* out_ver);
 const char* qb_version_string(void);
 
@@ -272,9 +284,9 @@ int32_t qb_radix_match(
     QbPrefixMatch* out_match
 );
 
-int32_t  qb_radix_pin_match(QbRadixCache* handle, const QbPrefixMatch* match_ptr, uint32_t* out_leaf_node);
-int32_t  qb_radix_pin_chain(QbRadixCache* handle, uint32_t leaf_node);
-int32_t  qb_radix_unpin_chain(QbRadixCache* handle, uint32_t leaf_node);
+int32_t  qb_radix_pin_match(QbRadixCache* handle, const QbPrefixMatch* match_ptr, uint64_t* out_pin_handle);
+int32_t  qb_radix_pin_chain(QbRadixCache* handle, uint64_t leaf_node, uint64_t* out_pin_handle);
+int32_t  qb_radix_unpin_chain(QbRadixCache* handle, uint64_t pin_handle);
 int32_t  qb_radix_trim(
     QbRadixCache* handle,
     uint64_t want_bytes,
@@ -303,18 +315,18 @@ int32_t qb_slot_acquire(
     uint32_t max_new_tokens,
     uint8_t priority,
     uint8_t flags,
-    uint16_t* out_slot_id
+    uint64_t* out_slot_handle
 );
 
-int32_t  qb_slot_transition(QbSlotPool* handle, uint16_t slot_id, uint8_t new_phase);
-int32_t  qb_slot_advance_prefill(QbSlotPool* handle, uint16_t slot_id, uint32_t tokens_processed, uint64_t ssm_handle);
-int32_t  qb_slot_append_tokens(QbSlotPool* handle, uint16_t slot_id, const int32_t* tokens, uint32_t num_tokens, uint64_t ssm_handle);
-int32_t  qb_slot_rollback(QbSlotPool* handle, uint16_t slot_id, uint32_t target_kv_len, QbRollbackResult* out_rollback);
-int32_t  qb_slot_rewind_speculative(QbSlotPool* handle, uint16_t slot_id, uint32_t rejected_tokens, QbRollbackResult* out_rollback);
-int32_t  qb_slot_release(QbSlotPool* handle, uint16_t slot_id);
-int32_t  qb_slot_info(const QbSlotPool* handle, uint16_t slot_id, QbSlotInfo* out_info);
-uint32_t qb_slot_active_ids(const QbSlotPool* handle, uint16_t* out_ids, uint32_t max_ids);
-uint32_t qb_slot_decoding_ids(const QbSlotPool* handle, uint16_t* out_ids, uint32_t max_ids);
+int32_t  qb_slot_transition(QbSlotPool* handle, uint64_t slot_handle, uint8_t new_phase);
+int32_t  qb_slot_advance_prefill(QbSlotPool* handle, uint64_t slot_handle, uint32_t tokens_processed, uint64_t ssm_handle);
+int32_t  qb_slot_append_tokens(QbSlotPool* handle, uint64_t slot_handle, const int32_t* tokens, uint32_t num_tokens, uint64_t ssm_handle);
+int32_t  qb_slot_rollback(QbSlotPool* handle, uint64_t slot_handle, uint32_t target_kv_len, QbRollbackResult* out_rollback);
+int32_t  qb_slot_rewind_speculative(QbSlotPool* handle, uint64_t slot_handle, uint32_t rejected_tokens, QbRollbackResult* out_rollback);
+int32_t  qb_slot_release(QbSlotPool* handle, uint64_t slot_handle);
+int32_t  qb_slot_info(const QbSlotPool* handle, uint64_t slot_handle, QbSlotInfo* out_info);
+uint32_t qb_slot_active_handles(const QbSlotPool* handle, uint64_t* out_handles, uint32_t max_handles);
+uint32_t qb_slot_decoding_handles(const QbSlotPool* handle, uint64_t* out_handles, uint32_t max_handles);
 int32_t  qb_slot_pool_stats(const QbSlotPool* handle, QbSlotPoolStats* out_stats);
 
 // ── Scheduler API (`qb_scheduler_*`) ─────────────────────────────────────────
@@ -340,14 +352,14 @@ int32_t qb_scheduler_plan_step(QbScheduler* handle, QbStepPlan* out_plan);
 
 int32_t qb_scheduler_commit_prefill(
     QbScheduler* handle,
-    uint64_t request_id,
+    uint64_t slot_handle,
     uint32_t tokens_processed,
     uint64_t ssm_handle
 );
 
 int32_t qb_scheduler_commit_decode(
     QbScheduler* handle,
-    uint64_t request_id,
+    uint64_t slot_handle,
     const int32_t* accepted_tokens,
     uint32_t num_accepted,
     bool hit_eos,
@@ -357,13 +369,13 @@ int32_t qb_scheduler_commit_decode(
 
 int32_t qb_scheduler_rollback(
     QbScheduler* handle,
-    uint64_t request_id,
+    uint64_t slot_handle,
     uint32_t rejected_tokens,
     QbRollbackResult* out_rollback
 );
 
-void    qb_scheduler_record_step_ns(QbScheduler* handle, uint8_t step_kind, uint64_t elapsed_ns);
-bool    qb_scheduler_cancel(QbScheduler* handle, uint64_t request_id);
+int32_t qb_scheduler_record_step_ns(QbScheduler* handle, uint8_t step_kind, uint64_t elapsed_ns);
+int32_t qb_scheduler_cancel(QbScheduler* handle, uint64_t request_id);
 int32_t qb_scheduler_evict_cache(QbScheduler* handle, uint64_t want_bytes, QbTrimResult* out_trim);
 int32_t qb_scheduler_stats(const QbScheduler* handle, QbSchedulerStats* out_stats);
 

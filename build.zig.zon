@@ -11,6 +11,7 @@
         "packages/fsopen",
         "packages/groups",
         "packages/qsenv",
+        "packages/qslifecycle",
         "packages/qsyaml",
         "packages/quickdevice",
         "packages/quickformats",
@@ -23,6 +24,7 @@
     .dependencies = .{
         .fsopen = .{ .path = "packages/fsopen" },
         .qsenv = .{ .path = "packages/qsenv" },
+        .qslifecycle = .{ .path = "packages/qslifecycle" },
         .qsyaml = .{ .path = "packages/qsyaml" },
         .quickdevice = .{ .path = "packages/quickdevice" },
         .quickterm = .{ .path = "packages/quickterm" },

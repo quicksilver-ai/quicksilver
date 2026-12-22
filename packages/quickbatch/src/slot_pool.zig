@@ -1,6 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! `SlotPool` — Continuous Batching Slot Pool, KV Page Allocator & SSM Checkpoint Manager.
 //!
 //! Manages request slots for `B=1..64` (or configurable) continuous batching with:
+//! - Generation-tagged `qslifecycle.Handle`s backed by a growable `SlotTable(Slot)`: releasing a
+//!   slot ends its generation, so a stale handle is always refused with `Error.StaleHandle` even
+//!   after the underlying slot index is reused (#406). Retiring a slot at `maxInt(u32)` permanently
+//!   retires that table index and grows the table without reducing `max_slots` live capacity.
 //! - Strict slot lifecycle state machine: `free -> prefilling -> decoding -> finishing -> free`
 //!   (plus `prefilling -> finishing` on cancellation or 0-token completion).
 //! - Per-slot token history, KV sequence length, physical KV page table, and SSM/GDN checkpoint
@@ -10,17 +16,20 @@
 //! - Speculative decode rejection rollback (`rollbackTo` / `rewindSpeculative`) that truncates
 //!   token history, releases excess KV pages, and restores the latest valid SSM/GDN checkpoint.
 //! - O(1) dense active-slot compaction (`activeSlots`, `prefillingSlots`, `decodingSlots`) via
-//!   index-tracked swap-remove so `B=1..64` batched forwards pack with zero scanning.
+//!   index-tracked swap-remove storing full `Handle`s so `B=1..64` batched forwards pack cleanly.
 
 const std = @import("std");
+const lifecycle = @import("qslifecycle");
 
 const Allocator = std.mem.Allocator;
+pub const Handle = lifecycle.Handle;
+const SlotTable = lifecycle.SlotTable;
 
 pub const INVALID_POS: u16 = std.math.maxInt(u16);
 
 pub const Error = error{
     InvalidConfig,
-    InvalidSlot,
+    StaleHandle,
     InvalidPage,
     InvalidTransition,
     PoolExhausted,
@@ -51,18 +60,18 @@ pub const RollbackResult = extern struct {
 };
 
 pub const SlotInfo = extern struct {
+    slot_handle: Handle = Handle.invalid,
     request_id: u64 = 0,
     ssm_state_handle: u64 = 0,
-    slot_id: u16 = 0,
-    phase: u8 = 0,
-    priority: u8 = 1,
-    generation: u32 = 0,
     prompt_len: u32 = 0,
     prefilled_tokens: u32 = 0,
     generated_tokens: u32 = 0,
     max_new_tokens: u32 = 0,
     kv_len: u32 = 0,
     kv_page_count: u32 = 0,
+    phase: u8 = 0,
+    priority: u8 = 1,
+    _pad0: [6]u8 = .{ 0, 0, 0, 0, 0, 0 },
 };
 
 pub const SlotPoolStats = extern struct {
@@ -77,8 +86,7 @@ pub const SlotPoolStats = extern struct {
 };
 
 pub const Slot = struct {
-    slot_id: u16 = 0,
-    generation: u32 = 0,
+    handle: Handle = Handle.invalid,
     request_id: u64 = 0,
     phase: SlotPhase = .free,
     priority: u8 = 1,
@@ -90,7 +98,8 @@ pub const Slot = struct {
     kv_len: u32 = 0,
     cached_prefix_tokens: u32 = 0,
     shared_prefix_pages: u32 = 0,
-    prefix_leaf_node: u32 = 0,
+    /// Per-holder radix pin handle owned by this slot (`Handle.invalid` when unpinned).
+    prefix_pin: Handle = Handle.invalid,
     ssm_state_handle: u64 = 0,
     reserved_bytes: u64 = 0,
     enqueued_step: u64 = 0,
@@ -131,18 +140,17 @@ pub const Slot = struct {
 
     pub fn info(self: *const Slot) SlotInfo {
         return .{
+            .slot_handle = self.handle,
             .request_id = self.request_id,
             .ssm_state_handle = self.ssm_state_handle,
-            .slot_id = self.slot_id,
-            .phase = @intFromEnum(self.phase),
-            .priority = self.priority,
-            .generation = self.generation,
             .prompt_len = self.prompt_len,
             .prefilled_tokens = self.prefilled_tokens,
             .generated_tokens = self.generated_tokens,
             .max_new_tokens = self.max_new_tokens,
             .kv_len = self.kv_len,
             .kv_page_count = @intCast(self.kv_pages.items.len),
+            .phase = @intFromEnum(self.phase),
+            .priority = self.priority,
         };
     }
 
@@ -164,18 +172,14 @@ pub const SlotPoolConfig = struct {
 pub const SlotPool = struct {
     allocator: Allocator,
     cfg: SlotPoolConfig,
-    slots: []Slot,
+    slots: SlotTable(Slot) = .{},
 
-    // O(1) free slot stack.
-    free_slot_stack: []u16,
-    free_slot_top: usize,
-
-    // O(1) dense compacted active/phase slot ID arrays.
-    active_slots: []u16,
+    // O(1) dense compacted active/phase slot handle arrays (bounded by `cfg.max_slots`).
+    active_slots: []Handle,
     active_count: usize = 0,
-    prefilling_slots: []u16,
+    prefilling_slots: []Handle,
     prefilling_count: usize = 0,
-    decoding_slots: []u16,
+    decoding_slots: []Handle,
     decoding_count: usize = 0,
 
     // Ref-counted physical KV page pool.
@@ -193,23 +197,11 @@ pub const SlotPool = struct {
         const n_slots: usize = cfg.max_slots;
         const n_pages: usize = cfg.total_pages;
 
-        const slots = allocator.alloc(Slot, n_slots) catch return Error.OutOfMemory;
-        errdefer allocator.free(slots);
-        for (slots, 0..) |*s, i| {
-            s.* = .{ .slot_id = @intCast(i) };
-        }
-
-        const free_slot_stack = allocator.alloc(u16, n_slots) catch return Error.OutOfMemory;
-        errdefer allocator.free(free_slot_stack);
-        for (0..n_slots) |i| {
-            free_slot_stack[i] = @intCast(n_slots - 1 - i);
-        }
-
-        const active_slots = allocator.alloc(u16, n_slots) catch return Error.OutOfMemory;
+        const active_slots = allocator.alloc(Handle, n_slots) catch return Error.OutOfMemory;
         errdefer allocator.free(active_slots);
-        const prefilling_slots = allocator.alloc(u16, n_slots) catch return Error.OutOfMemory;
+        const prefilling_slots = allocator.alloc(Handle, n_slots) catch return Error.OutOfMemory;
         errdefer allocator.free(prefilling_slots);
-        const decoding_slots = allocator.alloc(u16, n_slots) catch return Error.OutOfMemory;
+        const decoding_slots = allocator.alloc(Handle, n_slots) catch return Error.OutOfMemory;
         errdefer allocator.free(decoding_slots);
 
         const free_page_stack = allocator.alloc(u32, n_pages) catch return Error.OutOfMemory;
@@ -224,9 +216,6 @@ pub const SlotPool = struct {
         return .{
             .allocator = allocator,
             .cfg = cfg,
-            .slots = slots,
-            .free_slot_stack = free_slot_stack,
-            .free_slot_top = n_slots,
             .active_slots = active_slots,
             .prefilling_slots = prefilling_slots,
             .decoding_slots = decoding_slots,
@@ -237,11 +226,11 @@ pub const SlotPool = struct {
     }
 
     pub fn deinit(self: *SlotPool) void {
-        for (self.slots) |*s| {
-            s.deinitBuffers(self.allocator);
+        var it = self.slots.liveIterator();
+        while (it.next()) |entry| {
+            entry.value.deinitBuffers(self.allocator);
         }
-        self.allocator.free(self.slots);
-        self.allocator.free(self.free_slot_stack);
+        self.slots.deinit(self.allocator);
         self.allocator.free(self.active_slots);
         self.allocator.free(self.prefilling_slots);
         self.allocator.free(self.decoding_slots);
@@ -295,44 +284,44 @@ pub const SlotPool = struct {
 
     // ── O(1) Dense Slot Compaction Helpers ───────────────────────────────────
 
-    fn addToActive(self: *SlotPool, slot_id: u16) void {
+    fn addToActive(self: *SlotPool, s: *Slot, handle: Handle) void {
         const pos: u16 = @intCast(self.active_count);
-        self.active_slots[pos] = slot_id;
-        self.slots[slot_id].active_pos = pos;
+        self.active_slots[pos] = handle;
+        s.active_pos = pos;
         self.active_count += 1;
     }
 
-    fn removeFromActive(self: *SlotPool, slot_id: u16) void {
-        const pos = self.slots[slot_id].active_pos;
+    fn removeFromActive(self: *SlotPool, s: *Slot) void {
+        const pos = s.active_pos;
         if (pos == INVALID_POS) return;
         self.active_count -= 1;
         const last_pos: u16 = @intCast(self.active_count);
         if (pos != last_pos) {
-            const moved_id = self.active_slots[last_pos];
-            self.active_slots[pos] = moved_id;
-            self.slots[moved_id].active_pos = pos;
+            const moved_handle = self.active_slots[last_pos];
+            self.active_slots[pos] = moved_handle;
+            self.slots.resolve(moved_handle).?.active_pos = pos;
         }
-        self.slots[slot_id].active_pos = INVALID_POS;
+        s.active_pos = INVALID_POS;
     }
 
-    fn addToPhaseList(self: *SlotPool, list: []u16, count: *usize, slot_id: u16) void {
+    fn addToPhaseList(list: []Handle, count: *usize, s: *Slot, handle: Handle) void {
         const pos: u16 = @intCast(count.*);
-        list[pos] = slot_id;
-        self.slots[slot_id].phase_pos = pos;
+        list[pos] = handle;
+        s.phase_pos = pos;
         count.* += 1;
     }
 
-    fn removeFromPhaseList(self: *SlotPool, list: []u16, count: *usize, slot_id: u16) void {
-        const pos = self.slots[slot_id].phase_pos;
+    fn removeFromPhaseList(self: *SlotPool, list: []Handle, count: *usize, s: *Slot) void {
+        const pos = s.phase_pos;
         if (pos == INVALID_POS) return;
         count.* -= 1;
         const last_pos: u16 = @intCast(count.*);
         if (pos != last_pos) {
-            const moved_id = list[last_pos];
-            list[pos] = moved_id;
-            self.slots[moved_id].phase_pos = pos;
+            const moved_handle = list[last_pos];
+            list[pos] = moved_handle;
+            self.slots.resolve(moved_handle).?.phase_pos = pos;
         }
-        self.slots[slot_id].phase_pos = INVALID_POS;
+        s.phase_pos = INVALID_POS;
     }
 
     // ── Slot Lifecycle (`free -> prefilling -> decoding -> finishing -> free`) ─
@@ -344,50 +333,37 @@ pub const SlotPool = struct {
         max_new_tokens: u32,
         priority: u8,
         flags: u8,
-    ) Error!u16 {
+    ) Error!Handle {
         if (prompt_tokens.len == 0) return Error.InvalidConfig;
-        if (self.free_slot_top == 0) return Error.PoolExhausted;
+        if (self.active_count >= self.cfg.max_slots) return Error.PoolExhausted;
 
-        const slot_id = self.free_slot_stack[self.free_slot_top - 1];
-        const s = &self.slots[slot_id];
+        var tokens_copy: std.ArrayListUnmanaged(i32) = .empty;
+        errdefer tokens_copy.deinit(self.allocator);
+        tokens_copy.appendSlice(self.allocator, prompt_tokens) catch return Error.OutOfMemory;
 
-        s.tokens.clearRetainingCapacity();
-        s.tokens.appendSlice(self.allocator, prompt_tokens) catch return Error.OutOfMemory;
-        s.kv_pages.clearRetainingCapacity();
-        s.ssm_checkpoints.clearRetainingCapacity();
+        const handle = self.slots.acquire(self.allocator, .{
+            .request_id = request_id,
+            .phase = .prefilling,
+            .priority = priority,
+            .flags = flags,
+            .prompt_len = @intCast(prompt_tokens.len),
+            .max_new_tokens = max_new_tokens,
+            .tokens = tokens_copy,
+        }) catch return Error.OutOfMemory;
 
-        // Commit stack pop only after fallible allocations succeed.
-        self.free_slot_top -= 1;
-        s.generation +%= 1;
-        s.request_id = request_id;
-        s.phase = .prefilling;
-        s.priority = priority;
-        s.flags = flags;
-        s.prompt_len = @intCast(prompt_tokens.len);
-        s.prefilled_tokens = 0;
-        s.generated_tokens = 0;
-        s.max_new_tokens = max_new_tokens;
-        s.kv_len = 0;
-        s.cached_prefix_tokens = 0;
-        s.shared_prefix_pages = 0;
-        s.prefix_leaf_node = 0;
-        s.ssm_state_handle = 0;
-        s.reserved_bytes = 0;
-        s.enqueued_step = 0;
-
-        self.addToActive(slot_id);
-        self.addToPhaseList(self.prefilling_slots, &self.prefilling_count, slot_id);
-        return slot_id;
+        const s = self.slots.resolve(handle).?;
+        s.handle = handle;
+        self.addToActive(s, handle);
+        addToPhaseList(self.prefilling_slots, &self.prefilling_count, s, handle);
+        return handle;
     }
 
-    pub fn get(self: *SlotPool, slot_id: u16) Error!*Slot {
-        if (slot_id >= self.slots.len) return Error.InvalidSlot;
-        return &self.slots[slot_id];
+    pub fn get(self: *SlotPool, handle: Handle) Error!*Slot {
+        return self.slots.resolve(handle) orelse return Error.StaleHandle;
     }
 
-    pub fn getConst(self: *const SlotPool, slot_id: u16) Error!*const Slot {
-        if (slot_id >= self.slots.len) return Error.InvalidSlot;
-        return &self.slots[slot_id];
+    pub fn getConst(self: *const SlotPool, handle: Handle) Error!*const Slot {
+        return self.slots.resolve(handle) orelse return Error.StaleHandle;
     }
 
     /// Strict slot lifecycle state transition:
@@ -395,27 +371,26 @@ pub const SlotPool = struct {
     /// - `prefilling -> finishing`
     /// - `decoding   -> finishing`
     /// (`free -> prefilling` happens only via `acquire`; `finishing -> free` only via `release`.)
-    pub fn transition(self: *SlotPool, slot_id: u16, new_phase: SlotPhase) Error!void {
-        if (slot_id >= self.slots.len) return Error.InvalidSlot;
-        const s = &self.slots[slot_id];
+    pub fn transition(self: *SlotPool, handle: Handle, new_phase: SlotPhase) Error!void {
+        const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase == new_phase) return;
 
         switch (s.phase) {
             .prefilling => switch (new_phase) {
                 .decoding => {
-                    self.removeFromPhaseList(self.prefilling_slots, &self.prefilling_count, slot_id);
-                    self.addToPhaseList(self.decoding_slots, &self.decoding_count, slot_id);
+                    self.removeFromPhaseList(self.prefilling_slots, &self.prefilling_count, s);
+                    addToPhaseList(self.decoding_slots, &self.decoding_count, s, handle);
                     s.phase = .decoding;
                 },
                 .finishing => {
-                    self.removeFromPhaseList(self.prefilling_slots, &self.prefilling_count, slot_id);
+                    self.removeFromPhaseList(self.prefilling_slots, &self.prefilling_count, s);
                     s.phase = .finishing;
                 },
                 else => return Error.InvalidTransition,
             },
             .decoding => switch (new_phase) {
                 .finishing => {
-                    self.removeFromPhaseList(self.decoding_slots, &self.decoding_count, slot_id);
+                    self.removeFromPhaseList(self.decoding_slots, &self.decoding_count, s);
                     s.phase = .finishing;
                 },
                 else => return Error.InvalidTransition,
@@ -424,46 +399,30 @@ pub const SlotPool = struct {
         }
     }
 
-    /// Release a `.finishing` slot back to `.free`, releasing all held physical KV page refs.
-    pub fn release(self: *SlotPool, slot_id: u16) Error!void {
-        if (slot_id >= self.slots.len) return Error.InvalidSlot;
-        const s = &self.slots[slot_id];
+    /// Release a `.finishing` slot, releasing all held physical KV page refs and retiring its handle.
+    pub fn release(self: *SlotPool, handle: Handle) Error!void {
+        const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase != .finishing) return Error.InvalidTransition;
 
         for (s.kv_pages.items) |pid| {
             self.releasePage(pid) catch {};
         }
-        s.kv_pages.clearRetainingCapacity();
-        s.tokens.clearRetainingCapacity();
-        s.ssm_checkpoints.clearRetainingCapacity();
+        self.removeFromActive(s);
+        s.deinitBuffers(self.allocator);
+        s.* = .{};
 
-        self.removeFromActive(slot_id);
-        s.phase = .free;
-        s.request_id = 0;
-        s.prompt_len = 0;
-        s.prefilled_tokens = 0;
-        s.generated_tokens = 0;
-        s.max_new_tokens = 0;
-        s.kv_len = 0;
-        s.cached_prefix_tokens = 0;
-        s.shared_prefix_pages = 0;
-        s.prefix_leaf_node = 0;
-        s.ssm_state_handle = 0;
-        s.reserved_bytes = 0;
-
-        self.free_slot_stack[self.free_slot_top] = slot_id;
-        self.free_slot_top += 1;
+        std.debug.assert(self.slots.retire(handle));
     }
 
-    /// Transition an active slot to `.finishing` (if not already) and immediately release to `.free`.
-    pub fn releaseImmediate(self: *SlotPool, slot_id: u16) Error!void {
-        if (slot_id >= self.slots.len) return Error.InvalidSlot;
-        const phase = self.slots[slot_id].phase;
+    /// Transition an active slot to `.finishing` (if not already) and immediately release it.
+    pub fn releaseImmediate(self: *SlotPool, handle: Handle) Error!void {
+        const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
+        const phase = s.phase;
         if (phase == .free) return Error.InvalidTransition;
         if (phase != .finishing) {
-            try self.transition(slot_id, .finishing);
+            try self.transition(handle, .finishing);
         }
-        try self.release(slot_id);
+        try self.release(handle);
     }
 
     // ── Prefix Attach, Page Growth, Token History & SSM Checkpoints ──────────
@@ -472,14 +431,13 @@ pub const SlotPool = struct {
     /// Increments refcounts on every attached page in `SlotPool` atomically.
     pub fn attachPrefixPages(
         self: *SlotPool,
-        slot_id: u16,
+        handle: Handle,
         cached_pages: []const u32,
         cached_tokens: u32,
-        leaf_node: u32,
+        prefix_pin: Handle,
         ssm_checkpoint_handle: u64,
     ) Error!void {
-        if (slot_id >= self.slots.len) return Error.InvalidSlot;
-        const s = &self.slots[slot_id];
+        const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase != .prefilling) return Error.InvalidTransition;
         if (s.kv_pages.items.len > 0 or cached_tokens > s.prompt_len) return Error.InvalidConfig;
 
@@ -497,22 +455,21 @@ pub const SlotPool = struct {
         }
         s.kv_pages.appendSliceAssumeCapacity(cached_pages);
         s.shared_prefix_pages = @intCast(cached_pages.len);
-        s.prefix_leaf_node = leaf_node;
+        s.prefix_pin = prefix_pin;
         s.cached_prefix_tokens = cached_tokens;
         s.prefilled_tokens = cached_tokens;
         s.kv_len = cached_tokens;
 
         if (ssm_checkpoint_handle != 0) {
             s.ssm_state_handle = ssm_checkpoint_handle;
-            self.recordSsmCheckpoint(slot_id, cached_tokens, ssm_checkpoint_handle) catch unreachable;
+            self.recordSsmCheckpoint(handle, cached_tokens, ssm_checkpoint_handle) catch unreachable;
         }
     }
 
     /// Ensure the slot owns enough physical KV pages to hold `target_kv_len` tokens.
     /// Atomic on `OutOfKvPages` or `OutOfMemory`.
-    pub fn ensurePagesForLen(self: *SlotPool, slot_id: u16, target_kv_len: u32) Error!u32 {
-        if (slot_id >= self.slots.len) return Error.InvalidSlot;
-        const s = &self.slots[slot_id];
+    pub fn ensurePagesForLen(self: *SlotPool, handle: Handle, target_kv_len: u32) Error!u32 {
+        const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase == .free) return Error.InvalidTransition;
 
         const need_pages = self.pagesForTokens(target_kv_len);
@@ -536,9 +493,8 @@ pub const SlotPool = struct {
     }
 
     /// Record (or update) an SSM/GDN checkpoint handle at `token_pos`.
-    pub fn recordSsmCheckpoint(self: *SlotPool, slot_id: u16, token_pos: u32, state_handle: u64) Error!void {
-        if (slot_id >= self.slots.len) return Error.InvalidSlot;
-        const s = &self.slots[slot_id];
+    pub fn recordSsmCheckpoint(self: *SlotPool, handle: Handle, token_pos: u32, state_handle: u64) Error!void {
+        const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase == .free) return Error.InvalidTransition;
 
         s.ssm_state_handle = state_handle;
@@ -567,29 +523,27 @@ pub const SlotPool = struct {
     }
 
     /// Advance prefill progress by `tokens_processed`, allocating KV pages as needed.
-    pub fn advancePrefill(self: *SlotPool, slot_id: u16, tokens_processed: u32, ssm_handle: u64) Error!void {
-        if (slot_id >= self.slots.len) return Error.InvalidSlot;
-        const s = &self.slots[slot_id];
+    pub fn advancePrefill(self: *SlotPool, handle: Handle, tokens_processed: u32, ssm_handle: u64) Error!void {
+        const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase != .prefilling) return Error.InvalidTransition;
 
         const new_pre = @min(s.prompt_len, s.prefilled_tokens +| tokens_processed);
-        _ = try self.ensurePagesForLen(slot_id, new_pre);
+        _ = try self.ensurePagesForLen(handle, new_pre);
         s.prefilled_tokens = new_pre;
         s.kv_len = new_pre;
         if (ssm_handle != 0) {
-            try self.recordSsmCheckpoint(slot_id, new_pre, ssm_handle);
+            try self.recordSsmCheckpoint(handle, new_pre, ssm_handle);
         }
     }
 
     /// Append decoded tokens to a `.decoding` slot, growing its KV page table and recording any SSM handle.
     pub fn appendDecodedTokens(
         self: *SlotPool,
-        slot_id: u16,
+        handle: Handle,
         new_tokens: []const i32,
         ssm_handle: u64,
     ) Error!void {
-        if (slot_id >= self.slots.len) return Error.InvalidSlot;
-        const s = &self.slots[slot_id];
+        const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase != .decoding) return Error.InvalidTransition;
 
         const target_kv_len = s.kv_len +| @as(u32, @intCast(new_tokens.len));
@@ -598,20 +552,19 @@ pub const SlotPool = struct {
         if (ssm_handle != 0) {
             s.ssm_checkpoints.ensureUnusedCapacity(self.allocator, 1) catch return Error.OutOfMemory;
         }
-        _ = try self.ensurePagesForLen(slot_id, target_kv_len);
+        _ = try self.ensurePagesForLen(handle, target_kv_len);
         s.tokens.appendSliceAssumeCapacity(new_tokens);
         s.kv_len = target_kv_len;
         s.generated_tokens +|= @intCast(new_tokens.len);
         if (ssm_handle != 0) {
-            self.recordSsmCheckpoint(slot_id, target_kv_len, ssm_handle) catch unreachable;
+            self.recordSsmCheckpoint(handle, target_kv_len, ssm_handle) catch unreachable;
         }
     }
 
     /// Roll back / truncate a slot's KV length, token history, page table, and SSM checkpoints
     /// to `target_kv_len` (used on speculative decode rejection or partial prefill rewind).
-    pub fn rollbackTo(self: *SlotPool, slot_id: u16, target_kv_len: u32) Error!RollbackResult {
-        if (slot_id >= self.slots.len) return Error.InvalidSlot;
-        const s = &self.slots[slot_id];
+    pub fn rollbackTo(self: *SlotPool, handle: Handle, target_kv_len: u32) Error!RollbackResult {
+        const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase != .prefilling and s.phase != .decoding) return Error.InvalidTransition;
         if (target_kv_len > s.kv_len) return Error.InvalidRollback;
 
@@ -670,30 +623,29 @@ pub const SlotPool = struct {
 
     /// Convenience speculative-decode rejection rewind: drops `rejected_tokens` from the end
     /// of a `.decoding` slot (clamped at `prompt_len` so prompt KV is never corrupted).
-    pub fn rewindSpeculative(self: *SlotPool, slot_id: u16, rejected_tokens: u32) Error!RollbackResult {
-        if (slot_id >= self.slots.len) return Error.InvalidSlot;
-        const s = &self.slots[slot_id];
+    pub fn rewindSpeculative(self: *SlotPool, handle: Handle, rejected_tokens: u32) Error!RollbackResult {
+        const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase != .decoding) return Error.InvalidTransition;
         const target = @max(s.prompt_len, s.kv_len -| rejected_tokens);
-        return self.rollbackTo(slot_id, target);
+        return self.rollbackTo(handle, target);
     }
 
     // ── O(1) Compacted Active / Phase Slices ─────────────────────────────────
 
-    pub fn activeSlots(self: *const SlotPool) []const u16 {
+    pub fn activeSlots(self: *const SlotPool) []const Handle {
         return self.active_slots[0..self.active_count];
     }
 
-    pub fn prefillingSlots(self: *const SlotPool) []const u16 {
+    pub fn prefillingSlots(self: *const SlotPool) []const Handle {
         return self.prefilling_slots[0..self.prefilling_count];
     }
 
-    pub fn decodingSlots(self: *const SlotPool) []const u16 {
+    pub fn decodingSlots(self: *const SlotPool) []const Handle {
         return self.decoding_slots[0..self.decoding_count];
     }
 
     pub fn freeSlotCount(self: *const SlotPool) u16 {
-        return @intCast(self.free_slot_top);
+        return @intCast(self.cfg.max_slots - self.active_count);
     }
 
     pub fn stats(self: *const SlotPool) SlotPoolStats {

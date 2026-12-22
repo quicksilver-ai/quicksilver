@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! `Scheduler` — Continuous Batching, Memory Admission & Chunked Prefill-Interleave Planner.
 //!
 //! Integrates `RadixPrefixCache` and `SlotPool` into a deterministic, zero-stub serving scheduler:
@@ -7,16 +9,21 @@
 //!   admission without head-of-line blocking + memory-hold drain guard.
 //! - Chunked prefill budgeting with deterministic count- and wall-time-weighted decode interleaving
 //!   (`decode_share_bps`) plus chunk-boundary preemption for small / high-priority prompts.
-//! - Zero-allocation `B=1..64` `StepPlan` output (`.idle` | `.prefill_chunk` | `.decode_batch`)
-//!   carrying active slot IDs, token offsets/counts, speculative draft widths, prefix restore
-//!   offsets, and SSM/GDN checkpoint handles.
+//! - Generation-tagged slot handles (`qslifecycle.Handle`) carried in `StepItem.slot_handle` and
+//!   checked on every `commitPrefill` / `commitDecode` / `rollbackSpeculative` call so stale or
+//!   reused slots are always refused with `Error.StaleHandle` (#406).
+//! - Per-holder radix pin handles (`Slot.prefix_pin`) so prefix unpinning on teardown/re-pinning
+//!   never double-unpins a shared ancestor (#388, #389).
+//! - Zero-allocation `B=1..64` `StepPlan` output (`.idle` | `.prefill_chunk` | `.decode_batch`).
 
 const std = @import("std");
+const lifecycle = @import("qslifecycle");
 const radix_mod = @import("radix_cache.zig");
 const slot_mod = @import("slot_pool.zig");
 
 const Allocator = std.mem.Allocator;
 
+pub const Handle = lifecycle.Handle;
 pub const RadixPrefixCache = radix_mod.RadixPrefixCache;
 pub const SlotPool = slot_mod.SlotPool;
 pub const Slot = slot_mod.Slot;
@@ -39,6 +46,7 @@ pub const Error = error{
     InvalidRequest,
     DuplicateRequestId,
     RequestNotFound,
+    StaleHandle,
     InvalidPhase,
     RefusedMemory,
     OutOfKvPages,
@@ -137,13 +145,14 @@ pub const SubmitRequest = struct {
 
 pub const StepItem = extern struct {
     request_id: u64 = 0,
-    slot_id: u16 = 0,
+    slot_handle: Handle = Handle.invalid,
     priority: u8 = 1,
     flags: u8 = 0,
+    _pad0: u16 = 0,
     token_offset: u32 = 0,
     token_count: u32 = 0,
     draft_width: u16 = 0,
-    _pad0: u16 = 0,
+    _pad1: u16 = 0,
     cache_restore_offset: u32 = 0,
     kv_len: u32 = 0,
     ssm_checkpoint_handle: u64 = 0,
@@ -160,7 +169,11 @@ pub const StepPlan = extern struct {
     items: [MAX_BATCH_SIZE]StepItem = @splat(.{}),
 
     pub fn stepKind(self: *const StepPlan) StepKind {
-        return @enumFromInt(self.kind);
+        return switch (self.kind) {
+            1 => .prefill_chunk,
+            2 => .decode_batch,
+            else => .idle,
+        };
     }
 
     pub fn slice(self: *const StepPlan) []const StepItem {
@@ -200,8 +213,8 @@ pub const Scheduler = struct {
     radix_cache: RadixPrefixCache,
 
     pending: std.ArrayListUnmanaged(PendingRequest) = .empty,
-    /// Maps active `request_id -> slot_id` in O(1).
-    active_map: std.AutoHashMapUnmanaged(u64, u16) = .empty,
+    /// Maps active `request_id -> slot_handle` in O(1).
+    active_map: std.AutoHashMapUnmanaged(u64, Handle) = .empty,
 
     // Memory & fairness state.
     live_reserved_bytes: u64 = 0,
@@ -419,31 +432,30 @@ pub const Scheduler = struct {
         }
         // 2. Check active slots.
         const kv = self.active_map.fetchRemove(request_id) orelse return false;
-        const slot_id = kv.value;
-        self.teardownSlot(slot_id, false);
+        self.teardownSlot(kv.value, false);
         return true;
     }
 
     /// Unpin prefix chain, release reservation, and free slot back to `slot_pool`.
-    fn teardownSlot(self: *Scheduler, slot_id: u16, commit_prefix: bool) void {
-        const s = self.slot_pool.get(slot_id) catch return;
+    fn teardownSlot(self: *Scheduler, slot_handle: Handle, commit_prefix: bool) void {
+        const s = self.slot_pool.get(slot_handle) catch return;
         if (commit_prefix and (s.flags & SUBMIT_FLAG_SKIP_PREFIX_CACHE) == 0) {
-            self.commitSlotPrefixToCache(slot_id);
+            self.commitSlotPrefixToCache(slot_handle);
         }
-        if (s.prefix_leaf_node != 0) {
-            self.radix_cache.unpinChain(s.prefix_leaf_node);
-            s.prefix_leaf_node = 0;
+        if (s.prefix_pin.isValid()) {
+            self.radix_cache.unpinChain(s.prefix_pin) catch {};
+            s.prefix_pin = Handle.invalid;
         }
         self.live_reserved_bytes -|= s.reserved_bytes;
         s.reserved_bytes = 0;
-        self.slot_pool.releaseImmediate(slot_id) catch {};
+        self.slot_pool.releaseImmediate(slot_handle) catch {};
         _ = self.enforceRadixCap();
     }
 
-    /// Commit any full uncommitted KV pages on `slot_id` into `radix_cache`, retaining refcounts
-    /// for newly inserted pages and moving the slot's pinned leaf to the extended chain.
-    fn commitSlotPrefixToCache(self: *Scheduler, slot_id: u16) void {
-        const s = self.slot_pool.get(slot_id) catch return;
+    /// Commit any full uncommitted KV pages on `slot_handle` into `radix_cache`, retaining refcounts
+    /// for newly inserted pages and transferring the slot's per-holder pin to the extended chain.
+    fn commitSlotPrefixToCache(self: *Scheduler, slot_handle: Handle) void {
+        const s = self.slot_pool.get(slot_handle) catch return;
         const ps: usize = self.cfg.page_size;
         const committed_tokens = @min(@as(usize, s.kv_len), s.tokens.items.len);
         const full_pages = @min(committed_tokens / ps, s.kv_pages.items.len);
@@ -472,13 +484,15 @@ pub const Scheduler = struct {
             self.live_reserved_bytes -|= shift_bytes;
         }
 
-        // Move slot's pin to the new leaf node.
-        if (ins.leaf_node != 0 and ins.leaf_node != s.prefix_leaf_node) {
-            self.radix_cache.pinChain(ins.leaf_node);
-            if (s.prefix_leaf_node != 0) {
-                self.radix_cache.unpinChain(s.prefix_leaf_node);
-            }
-            s.prefix_leaf_node = ins.leaf_node;
+        // Acquire the new per-holder pin before releasing the previous one so shared ancestors
+        // are never transiently unpinned.
+        if (ins.leaf_node.isValid()) {
+            if (self.radix_cache.pinChain(ins.leaf_node)) |new_pin| {
+                if (s.prefix_pin.isValid()) {
+                    self.radix_cache.unpinChain(s.prefix_pin) catch {};
+                }
+                s.prefix_pin = new_pin;
+            } else |_| {}
         }
         s.shared_prefix_pages = @intCast(full_pages);
     }
@@ -486,8 +500,8 @@ pub const Scheduler = struct {
     // ── Admission Scheduling (Fairness, Priority, Exclusivity, Boundary) ─────
 
     fn hasActiveExclusive(self: *const Scheduler) bool {
-        for (self.slot_pool.activeSlots()) |sid| {
-            const s = self.slot_pool.getConst(sid) catch continue;
+        for (self.slot_pool.activeSlots()) |sh| {
+            const s = self.slot_pool.getConst(sh) catch continue;
             if ((s.flags & SUBMIT_FLAG_EXCLUSIVE) != 0) return true;
         }
         return false;
@@ -601,7 +615,7 @@ pub const Scheduler = struct {
 
             // Step A: Match & pin this request's own prefix FIRST so subsequent eviction can NEVER
             // evict the very prefix this request is restoring (the restore-before-evict invariant).
-            var pinned_leaf: u32 = 0;
+            var prefix_pin: Handle = Handle.invalid;
             var matched_tokens: u32 = 0;
             var matched_ssm: u64 = 0;
             var matched_pages_owned: ?[]u32 = null;
@@ -616,8 +630,8 @@ pub const Scheduler = struct {
 
                     const m = self.radix_cache.matchPrefix(req.prompt_tokens, matched_buf);
                     if (m.matched_pages > 0) {
-                        pinned_leaf = self.radix_cache.pinMatch(m) catch 0;
-                        if (pinned_leaf != 0) {
+                        prefix_pin = self.radix_cache.pinMatch(m) catch Handle.invalid;
+                        if (prefix_pin.isValid()) {
                             matched_tokens = m.matched_tokens;
                             matched_page_count = m.matched_pages;
                             matched_ssm = m.ssm_checkpoint_id;
@@ -625,7 +639,9 @@ pub const Scheduler = struct {
                     }
                 }
             }
-            errdefer if (pinned_leaf != 0) self.radix_cache.unpinChain(pinned_leaf);
+            errdefer if (prefix_pin.isValid()) {
+                self.radix_cache.unpinChain(prefix_pin) catch {};
+            };
 
             // Step B: Evict ONLY unpinned reclaimable cache bytes needed for memory & physical pages.
             if (!best_bill.fits()) {
@@ -634,9 +650,9 @@ pub const Scheduler = struct {
                 evicted_pages.* += trim_res.freed_pages;
                 evicted_bytes.* += trim_res.freed_bytes;
                 if (best_bill.needed > self.availableMemoryBytes()) {
-                    if (pinned_leaf != 0) {
-                        self.radix_cache.unpinChain(pinned_leaf);
-                        pinned_leaf = 0;
+                    if (prefix_pin.isValid()) {
+                        self.radix_cache.unpinChain(prefix_pin) catch {};
+                        prefix_pin = Handle.invalid;
                     }
                     self.pending.items[chosen_idx].held_since_step = self.step_counter;
                     break;
@@ -650,9 +666,9 @@ pub const Scheduler = struct {
                 evicted_pages.* += trim_res.freed_pages;
                 evicted_bytes.* += trim_res.freed_bytes;
                 if (self.slot_pool.freePageCount() < prompt_new_pages) {
-                    if (pinned_leaf != 0) {
-                        self.radix_cache.unpinChain(pinned_leaf);
-                        pinned_leaf = 0;
+                    if (prefix_pin.isValid()) {
+                        self.radix_cache.unpinChain(prefix_pin) catch {};
+                        prefix_pin = Handle.invalid;
                     }
                     self.pending.items[chosen_idx].held_since_step = self.step_counter;
                     break;
@@ -660,47 +676,49 @@ pub const Scheduler = struct {
             }
 
             // Step C: Acquire slot from `slot_pool` and attach the pinned prefix pages.
-            const slot_id = self.slot_pool.acquire(
+            const slot_handle = self.slot_pool.acquire(
                 req.request_id,
                 req.prompt_tokens,
                 req.max_new_tokens,
                 @intFromEnum(req.priority),
                 req.flags,
             ) catch {
-                if (pinned_leaf != 0) self.radix_cache.unpinChain(pinned_leaf);
+                if (prefix_pin.isValid()) {
+                    self.radix_cache.unpinChain(prefix_pin) catch {};
+                }
                 break;
             };
 
-            if (pinned_leaf != 0 and matched_page_count > 0) {
+            if (prefix_pin.isValid() and matched_page_count > 0) {
                 const mbuf = matched_pages_owned.?;
                 self.slot_pool.attachPrefixPages(
-                    slot_id,
+                    slot_handle,
                     mbuf[0..matched_page_count],
                     matched_tokens,
-                    pinned_leaf,
+                    prefix_pin,
                     matched_ssm,
                 ) catch {
-                    self.slot_pool.releaseImmediate(slot_id) catch {};
+                    self.slot_pool.releaseImmediate(slot_handle) catch {};
                     return Error.OutOfMemory;
                 };
-                // Ownership of `pinned_leaf` transferred to the slot.
-                pinned_leaf = 0;
+                // Ownership of `prefix_pin` transferred to the slot.
+                prefix_pin = Handle.invalid;
             }
 
-            // Step D: Record reservation, map request_id -> slot_id, and transition 100%-cached
+            // Step D: Record reservation, map request_id -> slot_handle, and transition 100%-cached
             // prompts straight to `.decoding`.
-            const s = self.slot_pool.get(slot_id) catch unreachable;
+            const s = self.slot_pool.get(slot_handle) catch unreachable;
             s.enqueued_step = req.enqueued_step;
             s.reserved_bytes = best_bill.needed;
             self.live_reserved_bytes += best_bill.needed;
 
-            self.active_map.put(self.allocator, req.request_id, slot_id) catch {
-                self.teardownSlot(slot_id, false);
+            self.active_map.put(self.allocator, req.request_id, slot_handle) catch {
+                self.teardownSlot(slot_handle, false);
                 return Error.OutOfMemory;
             };
 
             if (matched_tokens >= s.prompt_len) {
-                self.slot_pool.transition(slot_id, .decoding) catch {};
+                self.slot_pool.transition(slot_handle, .decoding) catch {};
             }
 
             // Free pending prompt copy and remove from pending list.
@@ -804,7 +822,7 @@ pub const Scheduler = struct {
             return;
         }
 
-        var ordered: [MAX_BATCH_SIZE]u16 = undefined;
+        var ordered: [MAX_BATCH_SIZE]Handle = undefined;
         @memcpy(ordered[0..count], pre_slots[0..count]);
 
         const SortCtx = struct {
@@ -816,18 +834,18 @@ pub const Scheduler = struct {
                 if (rem <= ctx.boundary_max_tail) return true;
                 return s.priority >= @intFromEnum(Priority.high) and rem <= ctx.priority_max_tail;
             }
-            fn lessThan(ctx: @This(), a: u16, b: u16) bool {
-                const sa = &ctx.pool.slots[a];
-                const sb = &ctx.pool.slots[b];
+            fn lessThan(ctx: @This(), a: Handle, b: Handle) bool {
+                const sa = ctx.pool.getConst(a) catch return a.slot < b.slot;
+                const sb = ctx.pool.getConst(b) catch return a.slot < b.slot;
                 if (sa.priority != sb.priority) return sa.priority > sb.priority;
                 const a_small = ctx.isSmall(sa);
                 const b_small = ctx.isSmall(sb);
                 if (a_small != b_small) return a_small;
                 if (sa.enqueued_step != sb.enqueued_step) return sa.enqueued_step < sb.enqueued_step;
-                return a < b;
+                return a.slot < b.slot;
             }
         };
-        std.sort.insertion(u16, ordered[0..count], SortCtx{
+        std.sort.insertion(Handle, ordered[0..count], SortCtx{
             .pool = &self.slot_pool,
             .boundary_max_tail = self.cfg.boundary_max_tail,
             .priority_max_tail = self.cfg.priority_max_tail,
@@ -840,9 +858,9 @@ pub const Scheduler = struct {
 
         var item_idx: usize = 0;
         var total_toks: u32 = 0;
-        for (ordered[0..count]) |sid| {
+        for (ordered[0..count]) |sh| {
             if (budget == 0 or item_idx >= self.cfg.max_batch_size) break;
-            const s = &self.slot_pool.slots[sid];
+            const s = self.slot_pool.getConst(sh) catch continue;
             const rem = s.remainingPrefill();
             if (rem == 0) continue;
             const take = @min(rem, budget);
@@ -854,7 +872,7 @@ pub const Scheduler = struct {
 
             plan.items[item_idx] = .{
                 .request_id = s.request_id,
-                .slot_id = s.slot_id,
+                .slot_handle = s.handle,
                 .priority = s.priority,
                 .flags = flags,
                 .token_offset = s.prefilled_tokens,
@@ -884,23 +902,23 @@ pub const Scheduler = struct {
             return;
         }
 
-        var ordered: [MAX_BATCH_SIZE]u16 = undefined;
+        var ordered: [MAX_BATCH_SIZE]Handle = undefined;
         @memcpy(ordered[0..count], dec_slots[0..count]);
 
-        // Deterministic ascending `slot_id` order for bit-for-bit reproducible batched forwards.
+        // Deterministic ascending table slot order for bit-for-bit reproducible batched forwards.
         const asc = struct {
-            fn lessThan(_: void, a: u16, b: u16) bool {
-                return a < b;
+            fn lessThan(_: void, a: Handle, b: Handle) bool {
+                return a.slot < b.slot;
             }
         };
-        std.sort.insertion(u16, ordered[0..count], {}, asc.lessThan);
+        std.sort.insertion(Handle, ordered[0..count], {}, asc.lessThan);
 
         const batch_allows_spec = count <= self.cfg.batch_spec_max_slots;
         var item_idx: usize = 0;
         var total_toks: u32 = 0;
 
-        for (ordered[0..count]) |sid| {
-            const s = &self.slot_pool.slots[sid];
+        for (ordered[0..count]) |sh| {
+            const s = self.slot_pool.getConst(sh) catch continue;
             const rem = s.remainingDecode();
             if (rem == 0) continue;
 
@@ -920,7 +938,7 @@ pub const Scheduler = struct {
 
             plan.items[item_idx] = .{
                 .request_id = s.request_id,
-                .slot_id = s.slot_id,
+                .slot_handle = s.handle,
                 .priority = s.priority,
                 .flags = flags,
                 .token_offset = s.kv_len,
@@ -939,14 +957,21 @@ pub const Scheduler = struct {
         if (item_idx == 0) plan.kind = @intFromEnum(StepKind.idle);
     }
 
-    // ── Execution Commits & Speculative Rollback ─────────────────────────────
+    // ── Execution Commits & Speculative Rollback (Handle-Checked) ────────────
 
-    /// Commit `tokens_processed` of prefill progress for `request_id`.
-    /// When prefill completes, commits full prompt pages into `radix_cache` and transitions
-    /// the slot `.prefilling -> .decoding`.
-    pub fn commitPrefill(self: *Scheduler, request_id: u64, tokens_processed: u32, ssm_handle: u64) Error!void {
-        const slot_id = self.active_map.get(request_id) orelse return Error.RequestNotFound;
-        const s = self.slot_pool.get(slot_id) catch return Error.RequestNotFound;
+    fn resolveActiveSlot(self: *Scheduler, slot_handle: Handle) Error!*Slot {
+        const s = self.slot_pool.get(slot_handle) catch return Error.StaleHandle;
+        const mapped = self.active_map.get(s.request_id) orelse return Error.StaleHandle;
+        if (!Handle.eql(mapped, slot_handle)) return Error.StaleHandle;
+        return s;
+    }
+
+    /// Commit `tokens_processed` of prefill progress for `slot_handle`.
+    /// Rejects stale/retired handles with `Error.StaleHandle` (even if the same `request_id`
+    /// or slot index was later reused). When prefill completes, commits full prompt pages into
+    /// `radix_cache` and transitions the slot `.prefilling -> .decoding`.
+    pub fn commitPrefill(self: *Scheduler, slot_handle: Handle, tokens_processed: u32, ssm_handle: u64) Error!void {
+        const s = try self.resolveActiveSlot(slot_handle);
         if (s.phase != .prefilling) return Error.InvalidPhase;
 
         const target_len = @min(s.prompt_len, s.prefilled_tokens +| tokens_processed);
@@ -960,7 +985,8 @@ pub const Scheduler = struct {
             }
         }
 
-        self.slot_pool.advancePrefill(slot_id, tokens_processed, ssm_handle) catch |err| return switch (err) {
+        self.slot_pool.advancePrefill(slot_handle, tokens_processed, ssm_handle) catch |err| return switch (err) {
+            error.StaleHandle => Error.StaleHandle,
             error.OutOfKvPages => Error.OutOfKvPages,
             error.OutOfMemory => Error.OutOfMemory,
             else => Error.InvalidPhase,
@@ -968,25 +994,25 @@ pub const Scheduler = struct {
 
         if (s.prefilled_tokens >= s.prompt_len) {
             if ((s.flags & SUBMIT_FLAG_SKIP_PREFIX_CACHE) == 0) {
-                self.commitSlotPrefixToCache(slot_id);
+                self.commitSlotPrefixToCache(slot_handle);
             }
-            self.slot_pool.transition(slot_id, .decoding) catch return Error.InvalidPhase;
+            self.slot_pool.transition(slot_handle, .decoding) catch return Error.InvalidPhase;
             _ = self.enforceRadixCap();
         }
     }
 
-    /// Commit accepted decode tokens for `request_id`.
-    /// On `hit_eos` or `generated_tokens >= max_new_tokens`, commits full generated pages into
-    /// `radix_cache`, unpins prefix chain, and releases the slot cleanly back to `.free`.
+    /// Commit accepted decode tokens for `slot_handle`.
+    /// Rejects stale/retired handles with `Error.StaleHandle`. On `hit_eos` or
+    /// `generated_tokens >= max_new_tokens`, commits full generated pages into `radix_cache`,
+    /// unpins prefix chain, and releases the slot cleanly.
     pub fn commitDecode(
         self: *Scheduler,
-        request_id: u64,
+        slot_handle: Handle,
         accepted_tokens: []const i32,
         hit_eos: bool,
         ssm_handle: u64,
     ) Error!bool {
-        const slot_id = self.active_map.get(request_id) orelse return Error.RequestNotFound;
-        const s = self.slot_pool.get(slot_id) catch return Error.RequestNotFound;
+        const s = try self.resolveActiveSlot(slot_handle);
         if (s.phase != .decoding) return Error.InvalidPhase;
 
         const target_len = s.kv_len +| @as(u32, @intCast(accepted_tokens.len));
@@ -1000,24 +1026,27 @@ pub const Scheduler = struct {
             }
         }
 
-        self.slot_pool.appendDecodedTokens(slot_id, accepted_tokens, ssm_handle) catch |err| return switch (err) {
+        self.slot_pool.appendDecodedTokens(slot_handle, accepted_tokens, ssm_handle) catch |err| return switch (err) {
+            error.StaleHandle => Error.StaleHandle,
             error.OutOfKvPages => Error.OutOfKvPages,
             error.OutOfMemory => Error.OutOfMemory,
             else => Error.InvalidPhase,
         };
 
         if (hit_eos or s.generated_tokens >= s.max_new_tokens) {
-            _ = self.active_map.remove(request_id);
-            self.teardownSlot(slot_id, true);
+            _ = self.active_map.remove(s.request_id);
+            self.teardownSlot(slot_handle, true);
             return true;
         }
         return false;
     }
 
     /// Rewind `rejected_tokens` from an active `.decoding` slot on speculative verification mismatch.
-    pub fn rollbackSpeculative(self: *Scheduler, request_id: u64, rejected_tokens: u32) Error!RollbackResult {
-        const slot_id = self.active_map.get(request_id) orelse return Error.RequestNotFound;
-        return self.slot_pool.rewindSpeculative(slot_id, rejected_tokens) catch |err| return switch (err) {
+    /// Rejects stale/retired handles with `Error.StaleHandle`.
+    pub fn rollbackSpeculative(self: *Scheduler, slot_handle: Handle, rejected_tokens: u32) Error!RollbackResult {
+        _ = try self.resolveActiveSlot(slot_handle);
+        return self.slot_pool.rewindSpeculative(slot_handle, rejected_tokens) catch |err| return switch (err) {
+            error.StaleHandle => Error.StaleHandle,
             error.InvalidTransition => Error.InvalidPhase,
             else => Error.InvalidRequest,
         };
@@ -1025,7 +1054,7 @@ pub const Scheduler = struct {
 
     // ── Introspection ────────────────────────────────────────────────────────
 
-    pub fn slotForRequest(self: *const Scheduler, request_id: u64) ?u16 {
+    pub fn slotForRequest(self: *const Scheduler, request_id: u64) ?Handle {
         return self.active_map.get(request_id);
     }
 
