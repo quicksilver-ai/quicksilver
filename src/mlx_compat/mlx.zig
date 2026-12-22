@@ -6281,10 +6281,17 @@ pub fn arrayStridesIfAvailable(arr: mlx_array) ?[*]const usize {
     return mlx_array_strides(arr);
 }
 
-fn arrayDataReadOnly(arr: mlx_array) ?[*]const u8 {
-    const box = logicalBoxFromArr("mlx_array_data_raw", arr) orelse return null;
+fn arrayDataReadOnly(comptime op_name: []const u8, arr: mlx_array) ?[*]const u8 {
+    const box = logicalBoxFromArr(op_name, arr) orelse return null;
     if (box.isEmpty()) return null;
     box.ensureHostReadable() catch return null;
+    return box.hostPtrAfterEnsure();
+}
+
+fn arrayDataDeviceReadOnly(comptime op_name: []const u8, arr: mlx_array) ?[*]const u8 {
+    const box = deviceBoxFromArr(op_name, arr) orelse return null;
+    if (box.storage == .empty) return null;
+    ensureHostReadable(box) catch return null;
     return box.hostPtrAfterEnsure();
 }
 
@@ -6296,32 +6303,32 @@ pub fn mlx_array_data_raw(arr: mlx_array) callconv(.c) ?[*]u8 {
 }
 
 pub fn mlx_array_data_bool(arr: mlx_array) callconv(.c) ?[*]const bool {
-    const p = arrayDataReadOnly(arr) orelse return null;
+    const p = arrayDataDeviceReadOnly("array_data_bool", arr) orelse return null;
     return @ptrCast(p);
 }
 
 pub fn mlx_array_data_float32(arr: mlx_array) callconv(.c) ?[*]const f32 {
-    const p = arrayDataReadOnly(arr) orelse return null;
+    const p = arrayDataDeviceReadOnly("array_data_float32", arr) orelse return null;
     return @ptrCast(@alignCast(p));
 }
 
 pub fn mlx_array_data_float64(arr: mlx_array) callconv(.c) ?[*]const f64 {
-    const p = arrayDataReadOnly(arr) orelse return null;
+    const p = arrayDataReadOnly("mlx_array_data_float64", arr) orelse return null;
     return @ptrCast(@alignCast(p));
 }
 
 pub fn mlx_array_data_float16(arr: mlx_array) callconv(.c) ?[*]const f16 {
-    const p = arrayDataReadOnly(arr) orelse return null;
+    const p = arrayDataDeviceReadOnly("array_data_float16", arr) orelse return null;
     return @ptrCast(@alignCast(p));
 }
 
 pub fn mlx_array_data_int32(arr: mlx_array) callconv(.c) ?[*]const i32 {
-    const p = arrayDataReadOnly(arr) orelse return null;
+    const p = arrayDataDeviceReadOnly("array_data_int32", arr) orelse return null;
     return @ptrCast(@alignCast(p));
 }
 
 pub fn mlx_array_data_int64(arr: mlx_array) callconv(.c) ?[*]const i64 {
-    const p = arrayDataReadOnly(arr) orelse return null;
+    const p = arrayDataDeviceReadOnly("array_data_int64", arr) orelse return null;
     return @ptrCast(@alignCast(p));
 }
 
@@ -6335,30 +6342,31 @@ pub fn _mlx_array_is_row_contiguous(res: *bool, arr: mlx_array) callconv(.c) c_i
 }
 
 pub fn mlx_array_data_uint16(arr: mlx_array) callconv(.c) ?[*]const u16 {
-    const p = arrayDataReadOnly(arr) orelse return null;
+    const p = arrayDataDeviceReadOnly("array_data_uint16", arr) orelse return null;
     return @ptrCast(@alignCast(p));
 }
 
 pub fn mlx_array_data_bfloat16(arr: mlx_array) callconv(.c) ?[*]const u16 {
-    return mlx_array_data_uint16(arr);
+    const p = arrayDataDeviceReadOnly("array_data_bfloat16", arr) orelse return null;
+    return @ptrCast(@alignCast(p));
 }
 
 pub fn mlx_array_data_int8(arr: mlx_array) callconv(.c) ?[*]const i8 {
-    const p = arrayDataReadOnly(arr) orelse return null;
+    const p = arrayDataDeviceReadOnly("array_data_int8", arr) orelse return null;
     return @ptrCast(p);
 }
 
 pub fn mlx_array_data_uint8(arr: mlx_array) callconv(.c) ?[*]const u8 {
-    return arrayDataReadOnly(arr);
+    return arrayDataReadOnly("mlx_array_data_uint8", arr);
 }
 
 pub fn mlx_array_data_uint32(arr: mlx_array) callconv(.c) ?[*]const u32 {
-    const p = arrayDataReadOnly(arr) orelse return null;
+    const p = arrayDataDeviceReadOnly("array_data_uint32", arr) orelse return null;
     return @ptrCast(@alignCast(p));
 }
 
 pub fn mlx_array_data_uint64(arr: mlx_array) callconv(.c) ?[*]const u64 {
-    const p = arrayDataReadOnly(arr) orelse return null;
+    const p = arrayDataDeviceReadOnly("array_data_uint64", arr) orelse return null;
     return @ptrCast(@alignCast(p));
 }
 
@@ -15849,7 +15857,7 @@ pub fn mlx_array_new_float32(value: f32) callconv(.c) mlx_array {
 }
 
 pub fn mlx_array_data_int16(arr: mlx_array) callconv(.c) ?[*]const i16 {
-    return @ptrCast(@alignCast(arrayDataReadOnly(arr) orelse return null));
+    return @ptrCast(@alignCast(arrayDataDeviceReadOnly("array_data_int16", arr) orelse return null));
 }
 
 fn scalarBits(comptime op_name: []const u8, comptime T: type, res: *T, arr: mlx_array, dtype: mlx_dtype) c_int {
@@ -15858,7 +15866,8 @@ fn scalarBits(comptime op_name: []const u8, comptime T: type, res: *T, arr: mlx_
     const is_f64 = box.meta().dtype == .float64;
     if (!is_f64 and box.meta().dtype != dtype) return -1;
     if (is_f64 and @sizeOf(T) > 8) return -1;
-    const bytes = arrayDataReadOnly(arr) orelse return -1;
+    box.ensureHostReadable() catch return -1;
+    const bytes = box.hostPtrAfterEnsure() orelse return -1;
     @memcpy(std.mem.asBytes(res), bytes[0..@sizeOf(T)]);
     return 0;
 }

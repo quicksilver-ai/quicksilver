@@ -133,6 +133,22 @@ test "host_f64_ops: deviceBoxFromArr fails closed on float64 and 0-element float
     try std.testing.expect(mlx.mlx_matmul(&out, f64_arr, f64_arr, cpu) != 0);
     try std.testing.expect(ErrState.saw_f64_msg);
 
+    // Typed data readers: float64 + uint8 (raw byte view) succeed; unlisted typed readers fail closed.
+    try std.testing.expect(mlx.mlx_array_data_float64(f64_arr) != null);
+    try std.testing.expect(mlx.mlx_array_data_uint8(f64_arr) != null);
+    ErrState.reset();
+    try std.testing.expect(mlx.mlx_array_data_float32(f64_arr) == null);
+    try std.testing.expect(ErrState.saw_f64_msg);
+    ErrState.reset();
+    try std.testing.expect(mlx.mlx_array_data_uint64(f64_arr) == null);
+    try std.testing.expect(ErrState.saw_f64_msg);
+    ErrState.reset();
+    try std.testing.expect(mlx.mlx_array_data_int32(f64_arr) == null);
+    try std.testing.expect(ErrState.saw_f64_msg);
+    ErrState.reset();
+    try std.testing.expect(mlx.mlx_array_data_int16(f64_arr) == null);
+    try std.testing.expect(ErrState.saw_f64_msg);
+
     // mlx_copy preserves broadcast layout on float64 while mlx_contiguous densifies it.
     const sc = mlx.mlx_array_new_double(2.5);
     defer _ = mlx.mlx_array_free(sc);

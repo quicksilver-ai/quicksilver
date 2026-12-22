@@ -2461,13 +2461,18 @@ static void f_f64_meta(const row *r) {
     OK(mlx_eval(v));
     const int *sh=mlx_array_shape(a);
     const size_t *st=mlx_array_strides(a);
-    int32_t meta_vals[6]={
+    const uint8_t *raw=mlx_array_data_uint8(a);
+    uint32_t lo=0, hi=0;
+    if(raw){ memcpy(&lo,raw,4); memcpy(&hi,raw+4,4); }
+    int32_t meta_vals[8]={
         (int32_t)mlx_array_size(a),
         (int32_t)mlx_array_itemsize(a),
         sh[0], sh[1],
         (int32_t)st[0], (int32_t)st[1],
+        raw ? (int32_t)lo : -1,
+        raw ? (int32_t)hi : -1,
     };
-    emit_ints(r->id,meta_vals,6);
+    emit_ints(r->id,meta_vals,8);
     mlx_vector_array_free(v);
     release(a);
 }

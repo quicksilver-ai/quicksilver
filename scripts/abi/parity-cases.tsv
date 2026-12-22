@@ -853,7 +853,7 @@ f64.full.from_f64_scalar.uint64	mlx_array_new_double+mlx_full	f64_full_pad	0	uin
 f64.full.to_f64.4	mlx_array_new_double+mlx_full	f64_full_pad	2	float64	4	11
 f64.pad.from_f64_scalar.float32	mlx_array_new_double+mlx_pad	f64_full_pad	1	float32	3	11
 f64.item_raw	mlx_array_new_double+mlx_array_item_bool+mlx_array_item_float32+mlx_array_item_int32+mlx_array_item_int8+mlx_array_item_uint8+mlx_array_item_int16+mlx_array_item_uint16+mlx_array_item_uint32+mlx_array_item_int64+mlx_array_item_uint64+mlx_array_item_float64+mlx_array_item_float16+mlx_array_item_bfloat16	f64_item_raw	-	-	-	-
-f64.meta.3x4	mlx_vector_array_new_data+mlx_vector_array_free+mlx_async_eval+mlx_eval+mlx_array_size+mlx_array_itemsize+mlx_array_shape+mlx_array_strides	f64_meta	-	float64	3x4	11
+f64.meta.3x4	mlx_vector_array_new_data+mlx_vector_array_free+mlx_async_eval+mlx_eval+mlx_array_size+mlx_array_itemsize+mlx_array_shape+mlx_array_strides+mlx_array_data_uint8	f64_meta	-	float64	3x4	11
 f64.astype_oor.int8.18	mlx_astype	f64_astype_oor	int8	float64	18	-
 f64.astype_oor.uint8.18	mlx_astype	f64_astype_oor	uint8	float64	18	-
 f64.astype_oor.int16.18	mlx_astype	f64_astype_oor	int16	float64	18	-

@@ -22,6 +22,7 @@ _mlx_array_is_available	meta	host
 _mlx_array_is_row_contiguous	meta	host
 mlx_array_data_raw	data	host
 mlx_array_data_float64	data	f64
+mlx_array_data_uint8	data	f64
 mlx_array_item_bool	scalar	f64
 mlx_array_item_float32	scalar	f64
 mlx_array_item_float64	scalar	f64

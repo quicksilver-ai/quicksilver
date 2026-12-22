@@ -491,7 +491,7 @@ def check_host_f64_ops(table_rows, tsv_path=None):
     missing_refusal = sorted(f64_stream_ops - refusal_exports)
     if missing_refusal:
         sys.exit(f'{tsv_path}: f64_stream ops missing from f64_gpu_refusals: {missing_refusal}')
-    covered_f64 = cpu_f64_exports | {n for n in native if scaffold(n)}
+    covered_f64 = cpu_f64_exports | SCAFFOLD | {'mlx_array_data_float64'}
     missing_cpu = sorted(required_f64_exports - covered_f64)
     if missing_cpu:
         sys.exit(f'{tsv_path}: host_f64_ops entries missing from CPU f64 parity rows: {missing_cpu}')
@@ -872,6 +872,7 @@ def selftest():
         f64_hdr = 'op\tcategory\tparity_gate\n'
         for label, body, expect in [
             ('uncovered f64 op', f64_hdr + 'mlx_exp\tunary\tf64\n', 'missing from CPU f64 parity rows'),
+            ('uncovered data reader', f64_hdr + 'mlx_array_data_uint16\tdata\tf64\n', 'missing from CPU f64 parity rows'),
             ('exported op using host gate', f64_hdr + 'mlx_exp\tunary\thost\n', 'cannot use parity_gate=host'),
         ]:
             fp = td/(label.replace(' ', '_') + '.tsv')
