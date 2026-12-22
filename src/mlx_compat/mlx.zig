@@ -4010,7 +4010,7 @@ fn getElemPso(dev: ext.Device, cache: *ext.PipelineCache, fn_name_z: [:0]const u
     const bundle: ext.KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = u.source,
-        .math_mode = root.metal_mode.toRuntime(u.modes[0]),
+        .math_mode = u.modes[0],
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
