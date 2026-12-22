@@ -2964,6 +2964,38 @@ pub fn build(b: *std.Build) void {
     kg_rdna_sampling_step.dependOn(&run_kg_rdna_sampling.step);
     test_step.dependOn(kg_rdna_sampling_step);
 
+    // Standalone direct-ROCr HSA parity harness for AMD RDNA kernel groups (#207, #310).
+    const rdna_hsa_parity_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/rdna_hsa_parity_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_common", .module = kg_common_mod },
+            .{ .name = "quickgroup_rdna_sampling", .module = kg_rdna_sampling_mod },
+            .{ .name = "quickgroup_formats", .module = kg_formats_mod },
+            .{ .name = "quickformats", .module = qf_mod },
+        },
+    });
+    const rdna_hsa_parity_exe = b.addExecutable(.{
+        .name = "qs-rdna-hsa-parity",
+        .root_module = rdna_hsa_parity_mod,
+    });
+    const install_rdna_hsa_parity = b.addInstallArtifact(rdna_hsa_parity_exe, .{});
+    b.step("qs-rdna-hsa-parity", "Build standalone direct-ROCr HSA parity harness for RDNA kernel groups").dependOn(&install_rdna_hsa_parity.step);
+
+    const rdna_hsa_parity_tests = b.addTest(.{
+        .filters = filters,
+        .name = "rdna-hsa-parity-test",
+        .root_module = rdna_hsa_parity_mod,
+    });
+    const run_rdna_hsa_parity_tests = b.addRunArtifact(rdna_hsa_parity_tests);
+    const rdna_hsa_parity_test_step = b.step("rdna-hsa-parity-test", "Run headless mock-HSA parity harness unit tests");
+    rdna_hsa_parity_test_step.dependOn(&run_rdna_hsa_parity_tests.step);
+    test_step.dependOn(rdna_hsa_parity_test_step);
+
     // Host AOT Metal precompiler CLI (`zig-out/bin/qs-aot`), also exercised by scripts/test-vl-d-c-gates.sh.
     const qs_aot_exe_shared = core.qs_aot_exe.?;
     const qs_aot_install = b.addInstallArtifact(qs_aot_exe_shared, .{});
