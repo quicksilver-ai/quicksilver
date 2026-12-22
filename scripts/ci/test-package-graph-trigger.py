@@ -93,6 +93,7 @@ class PackageGraphTriggerTests(unittest.TestCase):
             "build.zig.zon",
             "packages/groups/common/build.zig.zon",
             "scripts/qpk-source-archive.sh",
+            "scripts/install-qpk.sh",
             "packages/quickpack/test/stage_e4_test.zig",
             "packages/quickpack/src/e4_api.zig",
             "tests/consumer/build.zig",

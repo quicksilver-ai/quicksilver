@@ -2838,6 +2838,11 @@ pub fn build(b: *std.Build) void {
             .target = b.graph.host,
             .optimize = optimize,
         });
+        const manifest_schema_host_mod = b.createModule(.{
+            .root_source_file = b.path("packages/quickpack/src/manifest_schema.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        });
         const kg_check_mod = b.createModule(.{
             .root_source_file = b.path("packages/groups/kernel_groups_check.zig"),
             .target = b.graph.host,
@@ -2847,6 +2852,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "fsopen", .module = core_host.fsopen },
                 .{ .name = "qsyaml", .module = core_host.qsyaml },
                 .{ .name = "semver", .module = semver_host_mod },
+                .{ .name = "manifest_schema", .module = manifest_schema_host_mod },
                 .{ .name = "quickgroup_common_header", .module = core.quickgroup_common_header_host.? },
                 .{ .name = "metal_units", .module = core.metal_units_host.? },
             },

@@ -337,6 +337,9 @@ jobs:
           scripts/ci/run-test scripts/test-vl-d-c-gates.sh
           scripts/ci/run-test scripts/test-toolchain-identity.sh
 
+      - name: Standalone quickgroup-common unit tests
+        run: (cd packages/groups/common && zig build test)
+
       - name: Compile kernel groups to Metal metallibs (`check-kernel-groups-aot.sh --metal`)
         run: |
           zig build qs-fusion-gen qs-kg-validate
@@ -461,6 +464,7 @@ jobs:
         run: |
           test "$(zig version)" = 0.17.1
           zig build fsopen-test
+          (cd packages/fsopen && zig build test)
           zig build quickdevice-test
 
       - name: Run registry lifecycle Linux unit tests (`registry-test`)

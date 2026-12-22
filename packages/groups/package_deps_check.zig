@@ -22,6 +22,7 @@ const std = @import("std");
 const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
 const semver = @import("semver");
+const manifest_schema = @import("manifest_schema");
 
 pub const OwnedAuxModule = struct {
     mod: []const u8,
@@ -331,6 +332,7 @@ const DepEntry = struct {
     section: []u8,
     key: []u8,
     repo: ?[]u8 = null,
+    url: ?[]u8 = null,
     subdir: ?[]u8 = null,
     path: ?[]u8 = null,
     version: ?[]u8 = null,
@@ -341,6 +343,7 @@ const DepEntry = struct {
         a.free(self.section);
         a.free(self.key);
         if (self.repo) |s| a.free(s);
+        if (self.url) |s| a.free(s);
         if (self.subdir) |s| a.free(s);
         if (self.path) |s| a.free(s);
         if (self.version) |s| a.free(s);
@@ -349,7 +352,10 @@ const DepEntry = struct {
 
     fn isInTree(self: *const DepEntry) bool {
         if (self.repo) |r| {
-            return std.mem.eql(u8, r, "quicksilver-ai/quicksilver");
+            return manifest_schema.isQuicksilverRepo(r);
+        }
+        if (self.url) |u| {
+            return manifest_schema.isQuicksilverRepo(u);
         }
         if (self.path) |p| {
             return !std.mem.startsWith(u8, p, "/") and !std.mem.startsWith(u8, p, "..");
@@ -465,7 +471,7 @@ fn parseManifestRecord(
     };
     errdefer rec.deinit(a);
 
-    for ([_][]const u8{ "libs", "dependencies", "backends", "kernels" }) |sec_name| {
+    for (manifest_schema.DEP_SECTION_KEYS) |sec_name| {
         if (root_map.entries.get(sec_name)) |sec_node| {
             if (sec_node.isNull()) continue;
             const sec_map = switch (sec_node) {
@@ -485,6 +491,9 @@ fn parseManifestRecord(
                     if (dm.getOptionalString("repo", null) catch return error.InvalidManifest) |s| {
                         dep.repo = try a.dupe(u8, s);
                     }
+                    if (dm.getOptionalString("url", null) catch return error.InvalidManifest) |s| {
+                        dep.url = try a.dupe(u8, s);
+                    }
                     if (dm.getOptionalString("subdir", null) catch return error.InvalidManifest) |s| {
                         dep.subdir = try a.dupe(u8, s);
                     }
@@ -499,6 +508,25 @@ fn parseManifestRecord(
                     }
                     if (dm.getOptionalList("files", null) catch null) |flist| {
                         if (flist.len > 0) dep.has_files = true;
+                    }
+                } else if (kv.value_ptr.* == .scalar) {
+                    if (kv.value_ptr.asString(kv.key_ptr.*, null) catch null) |shorthand| {
+                        if (manifest_schema.isQuicksilverRepo(shorthand)) {
+                            dep.repo = try a.dupe(u8, shorthand);
+                            if (std.mem.indexOf(u8, shorthand, "//")) |dbl| {
+                                var sub = shorthand[dbl + 2 ..];
+                                if (std.mem.indexOfScalar(u8, sub, '@')) |at| {
+                                    const ver_part = sub[at + 1 ..];
+                                    if (ver_part.len > 0 and (ver_part[0] == '^' or ver_part[0] == '~' or std.ascii.isDigit(ver_part[0]))) {
+                                        dep.version = try a.dupe(u8, ver_part);
+                                    }
+                                    sub = sub[0..at];
+                                }
+                                if (sub.len > 0) dep.subdir = try a.dupe(u8, sub);
+                            }
+                        } else if (std.mem.startsWith(u8, shorthand, "path:")) {
+                            dep.path = try a.dupe(u8, shorthand["path:".len..]);
+                        }
                     }
                 }
                 try rec.deps.append(a, dep);
@@ -1894,5 +1922,109 @@ test "package-deps-check: A2 store/scripts lookup and stale allowlists (cases 10
             .quiet = true,
         };
         try std.testing.expectError(error.StaleAllowlistEntry, checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, opts_stale_aux));
+    }
+}
+
+test "package-deps-check: qpk schema sections, https repo normalization, and multi-owner generated import without aux row" {
+    const a = std.testing.allocator;
+    const base_opts: CheckOptions = .{
+        .owned_aux_modules = &.{},
+        .d8_allowlist = &.{},
+        .step_override = FIXTURE_STEPS,
+        .quiet = true,
+    };
+
+    // 1. HTTPS-form in-tree repo (and url:) with unused dep or wrong range must NOT bypass A1.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedA1A2Fixture(a, tmp.dir.handle);
+        try writeFixture(a, tmp.dir.handle, "repo/packages/quickquant/quickpack.yaml",
+            \\package:
+            \\  name: quickquant
+            \\  version: 0.1.0
+            \\libs:
+            \\  quickformats:
+            \\    source: github
+            \\    repo: https://github.com/quicksilver-ai/quicksilver
+            \\    subdir: packages/quickformats
+            \\    version: "^9.0.0"
+            \\  quickterm:
+            \\    source: git
+            \\    url: https://github.com/Quicksilver-AI/QuickSilver.git
+            \\    subdir: packages/quickterm
+            \\    version: "^0.2.0"
+            \\
+        );
+        var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+        defer repo.close();
+        try std.testing.expectError(error.DepVersionRangeMismatch, checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, base_opts));
+    }
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedA1A2Fixture(a, tmp.dir.handle);
+        try writeFixture(a, tmp.dir.handle, "repo/packages/quickquant/quickpack.yaml",
+            \\package:
+            \\  name: quickquant
+            \\  version: 0.1.0
+            \\libs:
+            \\  quickformats:
+            \\    source: github
+            \\    repo: https://github.com/quicksilver-ai/quicksilver
+            \\    subdir: packages/quickformats
+            \\    version: "^0.1.0"
+            \\  quickterm:
+            \\    source: github
+            \\    repo: https://github.com/quicksilver-ai/quicksilver.git
+            \\    subdir: packages/quickterm
+            \\    version: "^0.2.0"
+            \\
+        );
+        var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+        defer repo.close();
+        try std.testing.expectError(error.UnusedManifestDependency, checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, base_opts));
+    }
+
+    // 2. All qpk DepKind.SECTION_KEYS (weights, models, assets) are enforced for root in-tree and package checks.
+    for ([_][]const u8{ "weights", "models", "assets" }) |sec| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedA1A2Fixture(a, tmp.dir.handle);
+        const yaml = try std.fmt.allocPrint(a,
+            \\package:
+            \\  name: quicksilver
+            \\  version: 0.1.0
+            \\{s}:
+            \\  quickterm:
+            \\    source: github
+            \\    repo: https://github.com/quicksilver-ai/quicksilver
+            \\    subdir: packages/quickterm
+            \\    version: "^0.2.0"
+            \\
+        , .{sec});
+        defer a.free(yaml);
+        try writeFixture(a, tmp.dir.handle, "repo/quickpack.yaml", yaml);
+        var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+        defer repo.close();
+        try std.testing.expectError(error.RootInTreeDep, checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, base_opts));
+    }
+
+    // 3. Multi-owner generated import (`from_generated=1`, two owner dirs) with no OWNED_AUX_MODULES row -> UnknownZigImport.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedA1A2Fixture(a, tmp.dir.handle);
+        try writeFixture(a, tmp.dir.handle, "repo/packages/quickterm/src/root.zig",
+            \\const gen = @import("multi_gen_mod");
+            \\pub const y = gen;
+            \\
+        );
+        var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+        defer repo.close();
+        const multi_gen_tsv = FIXTURE_IMPORTS_TSV ++
+            "multi_gen_mod\tpackages/quickformats/src/root.zig\t1\n" ++
+            "multi_gen_mod\tpackages/quickquant/src/root.zig\t1\n";
+        try std.testing.expectError(error.UnknownZigImport, checkRepoPackageDeps(a, std.testing.io, repo.fd, multi_gen_tsv, base_opts));
     }
 }

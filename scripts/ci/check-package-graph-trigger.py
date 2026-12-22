@@ -10,6 +10,7 @@ Triggers E1-E4 when ANY of the following holds:
      - `**/.paths` (or root `.paths`)
      - `scripts/qpk-source-archive.sh`
      - `scripts/qpk-paths.tsv`
+     - `scripts/install-qpk.sh`
      - `scripts/check-package-graph.sh`
      - `scripts/test-consumer-fixture.sh`
      - `scripts/test-qpk-installer.sh`
@@ -38,6 +39,7 @@ EXACT_FILES = {
     ".paths",
     "scripts/qpk-source-archive.sh",
     "scripts/qpk-paths.tsv",
+    "scripts/install-qpk.sh",
     "scripts/check-package-graph.sh",
     "scripts/test-consumer-fixture.sh",
     "scripts/test-qpk-installer.sh",
