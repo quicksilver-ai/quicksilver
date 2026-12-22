@@ -2,7 +2,7 @@
 
 //! `quickbatch` — Production Continuous Batching Scheduler, KV/SSM Slot Pool & Radix Prefix Cache.
 //!
-//! Standalone serving scheduler package with zero GPU/runtime dependencies and a pinned C ABI v2
+//! Standalone serving scheduler package with zero GPU/runtime dependencies and a pinned C ABI v3
 //! (`include/quickbatch.h`) backed by `qslifecycle.Handle` / `SlotTable` and `cabi_error`:
 //! - `radix_cache`: compressed-edge token-sequence radix tree with generation-tagged node handles,
 //!   per-holder pin handles (preventing double-unpin and stale-node unpin), exact `evictable` vs

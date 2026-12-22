@@ -149,21 +149,16 @@ pub const RadixPrefixCache = struct {
     reclaimable_bytes: u64 = 0,
     cached_pages: u32 = 0,
     alive_nodes: u32 = 0,
-    state_kinds: StateKinds = .kv_only,
-    has_ssm_checkpoints: bool = false,
+    /// Declared model state kinds (no default; never inferred from cache entries).
+    state_kinds: StateKinds,
 
-    pub fn setStateKinds(self: *RadixPrefixCache, kinds: StateKinds) void {
-        self.state_kinds = kinds;
-    }
-
-    pub fn effectiveStateKinds(self: *const RadixPrefixCache) StateKinds {
-        var k = self.state_kinds;
-        if (self.has_ssm_checkpoints) k.recurrent = true;
-        return k;
-    }
-
-    pub fn init(allocator: Allocator, page_size: u32, bytes_per_page: u64) Error!RadixPrefixCache {
-        return initWithConfig(allocator, page_size, bytes_per_page, 0);
+    pub fn init(
+        allocator: Allocator,
+        page_size: u32,
+        bytes_per_page: u64,
+        state_kinds: StateKinds,
+    ) Error!RadixPrefixCache {
+        return initWithConfig(allocator, page_size, bytes_per_page, 0, state_kinds);
     }
 
     pub fn initWithConfig(
@@ -171,13 +166,15 @@ pub const RadixPrefixCache = struct {
         page_size: u32,
         bytes_per_page: u64,
         max_bytes: u64,
+        state_kinds: StateKinds,
     ) Error!RadixPrefixCache {
-        if (page_size == 0 or bytes_per_page == 0) return Error.InvalidConfig;
+        if (page_size == 0 or bytes_per_page == 0 or !state_kinds.isValid()) return Error.InvalidConfig;
         return .{
             .allocator = allocator,
             .page_size = page_size,
             .bytes_per_page = bytes_per_page,
             .max_bytes = max_bytes,
+            .state_kinds = state_kinds,
         };
     }
 
@@ -370,7 +367,7 @@ pub const RadixPrefixCache = struct {
             .state_handle = last_ssm,
         }};
         const cps: []const RecurrentCheckpoint = if (last_ssm != 0) &cp_buf else &.{};
-        const rp = restore_point.restorePoint(self.effectiveStateKinds(), raw_tokens, cps);
+        const rp = restore_point.restorePoint(self.state_kinds, raw_tokens, cps);
         if (rp.token_pos == 0) return .{};
 
         const truncated = rp.token_pos < raw_tokens;
@@ -434,7 +431,7 @@ pub const RadixPrefixCache = struct {
             .state_handle = last_ssm,
         }};
         const cps: []const RecurrentCheckpoint = if (last_ssm != 0) &cp_buf else &.{};
-        const rp = restore_point.restorePoint(self.effectiveStateKinds(), raw_tokens, cps);
+        const rp = restore_point.restorePoint(self.state_kinds, raw_tokens, cps);
         if (rp.token_pos == 0) return .{};
 
         self.tick += 1;
@@ -509,7 +506,6 @@ pub const RadixPrefixCache = struct {
         const ps: usize = self.page_size;
         const full_pages = @min(tokens.len / ps, page_ids.len);
         if (full_pages == 0) return .{};
-        if (ssm_checkpoint_id != 0) self.has_ssm_checkpoints = true;
 
         self.tick += 1;
         const now = self.tick;

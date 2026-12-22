@@ -5,15 +5,33 @@
 //! Deliberately carries zero `quickbatch` types in its public API so it moves directly
 //! into `packages/qskv` without a signature rewrite.
 
-/// Per-sequence state kinds tracked for a loaded model.
-pub const StateKinds = packed struct(u8) {
-    kv: bool = true,
-    recurrent: bool = false,
-    _pad: u6 = 0,
+/// Per-sequence state kinds declared once by the model (no default; 0 is invalid).
+/// Non-exhaustive `enum(u32)` so C ABI callers passing 0 or unknown values are validated
+/// cleanly at runtime without undefined behavior.
+pub const StateKinds = enum(u32) {
+    /// Invalid sentinel (always rejected by `isValid()` / `InvalidConfig`; never a default).
+    unset = 0,
+    /// Attention-only model (KV cache only; no recurrent/SSM state).
+    attention_only = 1,
+    /// Hybrid model (both KV cache and recurrent SSM/GDN state).
+    hybrid = 2,
+    _,
 
-    pub const kv_only: StateKinds = .{ .kv = true, .recurrent = false };
-    pub const hybrid: StateKinds = .{ .kv = true, .recurrent = true };
-    pub const recurrent_only: StateKinds = .{ .kv = false, .recurrent = true };
+    pub fn isValid(self: StateKinds) bool {
+        return self == .attention_only or self == .hybrid;
+    }
+
+    pub fn fromRaw(raw: u32) ?StateKinds {
+        return switch (raw) {
+            1 => .attention_only,
+            2 => .hybrid,
+            else => null,
+        };
+    }
+
+    pub fn hasRecurrent(self: StateKinds) bool {
+        return self == .hybrid;
+    }
 };
 
 /// A recurrent (SSM/GDN) state checkpoint valid at exact token offset `token_pos`.
@@ -26,23 +44,23 @@ pub const RecurrentCheckpoint = struct {
 pub const RestorePoint = struct {
     /// Single restored token position shared by KV cache and recurrent state.
     token_pos: u32 = 0,
-    /// Recurrent checkpoint handle valid at `token_pos` (0 when KV-only or position 0).
+    /// Recurrent checkpoint handle valid at `token_pos` (0 when attention-only or position 0).
     recurrent_handle: u64 = 0,
 };
 
 /// Single owner deciding the restored position for all per-sequence state kinds
 /// on both radix prefix-cache restore and slot rollback.
 ///
-/// - KV-only (`!kinds.recurrent`): restores `token_pos = kv_limit`, `recurrent_handle = 0`.
-/// - Hybrid / recurrent (`kinds.recurrent`): selects the deepest valid checkpoint
-///   (`state_handle != 0`) at `token_pos <= kv_limit` and restores BOTH KV and recurrent
-///   state to `checkpoint.token_pos` (or `0` with handle `0` if none exists at `<= kv_limit`).
+/// - Attention-only (`!kinds.hasRecurrent()`): restores `token_pos = kv_limit`, `recurrent_handle = 0`.
+/// - Hybrid (`kinds.hasRecurrent()`): selects the deepest valid checkpoint (`state_handle != 0`)
+///   at `token_pos <= kv_limit` and restores BOTH KV and recurrent state to `checkpoint.token_pos`
+///   (or `0` with handle `0` if none exists at `<= kv_limit`).
 pub fn restorePoint(
     kinds: StateKinds,
     kv_limit: u32,
     checkpoints: []const RecurrentCheckpoint,
 ) RestorePoint {
-    if (!kinds.recurrent) {
+    if (!kinds.hasRecurrent()) {
         return .{ .token_pos = kv_limit, .recurrent_handle = 0 };
     }
     var best_pos: u32 = 0;

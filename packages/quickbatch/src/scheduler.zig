@@ -25,6 +25,7 @@ const slot_mod = @import("slot_pool.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Handle = lifecycle.Handle;
+pub const StateKinds = restore_point.StateKinds;
 pub const RadixPrefixCache = radix_mod.RadixPrefixCache;
 pub const SlotPool = slot_mod.SlotPool;
 pub const Slot = slot_mod.Slot;
@@ -131,6 +132,10 @@ pub const SchedulerConfig = extern struct {
     memory_budget_bytes: u64 = 0,
     /// Optional soft cap on radix prefix cache residency (0 = share `memory_budget_bytes`).
     radix_max_bytes: u64 = 0,
+    /// Declared model state kinds (required; no default; `.attention_only` or `.hybrid`, #1023).
+    state_kinds: StateKinds,
+    /// Pinned C ABI version (must match `QB_ABI_VERSION = 3`).
+    abi_version: u32 = 3,
 };
 
 pub const SubmitRequest = struct {
@@ -230,7 +235,8 @@ pub const Scheduler = struct {
     decode_spent_ns: u64 = 0,
 
     pub fn init(allocator: Allocator, cfg: SchedulerConfig) Error!Scheduler {
-        if (cfg.max_batch_size == 0 or cfg.max_batch_size > MAX_BATCH_SIZE or
+        if (cfg.abi_version != 3 or !cfg.state_kinds.isValid() or
+            cfg.max_batch_size == 0 or cfg.max_batch_size > MAX_BATCH_SIZE or
             cfg.total_kv_pages == 0 or cfg.page_size == 0 or
             cfg.max_prefill_chunk_tokens == 0 or cfg.interleave_prefill_chunk_tokens == 0 or
             cfg.bytes_per_page == 0 or cfg.decode_share_bps > MAX_DECODE_SHARE_BPS)
@@ -243,6 +249,7 @@ pub const Scheduler = struct {
             .total_pages = cfg.total_kv_pages,
             .page_size = cfg.page_size,
             .bytes_per_page = cfg.bytes_per_page,
+            .state_kinds = cfg.state_kinds,
         }) catch |err| return switch (err) {
             error.OutOfMemory => Error.OutOfMemory,
             else => Error.InvalidConfig,
@@ -254,6 +261,7 @@ pub const Scheduler = struct {
             cfg.page_size,
             cfg.bytes_per_page,
             cfg.radix_max_bytes,
+            cfg.state_kinds,
         ) catch |err| return switch (err) {
             error.OutOfMemory => Error.OutOfMemory,
             else => Error.InvalidConfig,
@@ -275,18 +283,6 @@ pub const Scheduler = struct {
         self.active_map.deinit(self.allocator);
         self.radix_cache.deinit();
         self.slot_pool.deinit();
-    }
-
-    /// Declare the per-sequence state kinds (`.kv_only`, `.hybrid`, `.recurrent_only`)
-    /// shared by this scheduler's slot pool and radix prefix cache.
-    pub fn setStateKinds(self: *Scheduler, kinds: restore_point.StateKinds) void {
-        self.slot_pool.setStateKinds(kinds);
-        self.radix_cache.setStateKinds(kinds);
-    }
-
-    fn noteRecurrentState(self: *Scheduler) void {
-        self.slot_pool.state_kinds.recurrent = true;
-        self.radix_cache.state_kinds.recurrent = true;
     }
 
     // ── Memory Budget & Admission Controller ─────────────────────────────────
@@ -1004,7 +1000,6 @@ pub const Scheduler = struct {
             error.OutOfMemory => Error.OutOfMemory,
             else => Error.InvalidPhase,
         };
-        if (ssm_handle != 0) self.noteRecurrentState();
 
         if (s.prefilled_tokens >= s.prompt_len) {
             if ((s.flags & SUBMIT_FLAG_SKIP_PREFIX_CACHE) == 0) {
@@ -1046,7 +1041,6 @@ pub const Scheduler = struct {
             error.OutOfMemory => Error.OutOfMemory,
             else => Error.InvalidPhase,
         };
-        if (ssm_handle != 0) self.noteRecurrentState();
 
         if (hit_eos or s.generated_tokens >= s.max_new_tokens) {
             _ = self.active_map.remove(s.request_id);

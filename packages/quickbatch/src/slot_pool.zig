@@ -166,6 +166,8 @@ pub const SlotPoolConfig = struct {
     page_size: u32 = 16,
     /// Physical bytes per KV page (required; no hardcoded default, #306 P60).
     bytes_per_page: u64,
+    /// Declared model state kinds (required; no default, #1023).
+    state_kinds: StateKinds,
 };
 
 pub const SlotPool = struct {
@@ -185,23 +187,11 @@ pub const SlotPool = struct {
     free_page_stack: []u32,
     free_page_top: usize,
     page_refcounts: []u32,
-    state_kinds: StateKinds = .kv_only,
-
-    pub fn setStateKinds(self: *SlotPool, kinds: StateKinds) void {
-        self.state_kinds = kinds;
-    }
-
-    fn effectiveStateKinds(self: *const SlotPool, s: *const Slot) StateKinds {
-        var k = self.state_kinds;
-        if (s.ssm_checkpoints.items.len > 0 or s.ssm_state_handle != 0) {
-            k.recurrent = true;
-        }
-        return k;
-    }
 
     pub fn init(allocator: Allocator, cfg: SlotPoolConfig) Error!SlotPool {
         if (cfg.max_slots == 0 or cfg.max_slots >= INVALID_POS or
-            cfg.total_pages == 0 or cfg.page_size == 0 or cfg.bytes_per_page == 0)
+            cfg.total_pages == 0 or cfg.page_size == 0 or cfg.bytes_per_page == 0 or
+            !cfg.state_kinds.isValid())
         {
             return Error.InvalidConfig;
         }
@@ -452,7 +442,7 @@ pub const SlotPool = struct {
         const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase != .prefilling) return Error.InvalidTransition;
         if (s.kv_pages.items.len > 0 or cached_tokens > s.prompt_len) return Error.InvalidConfig;
-        if (self.effectiveStateKinds(s).recurrent and cached_tokens > 0 and ssm_checkpoint_handle == 0) {
+        if (self.cfg.state_kinds.hasRecurrent() and cached_tokens > 0 and ssm_checkpoint_handle == 0) {
             return Error.InvalidConfig;
         }
 
@@ -585,7 +575,7 @@ pub const SlotPool = struct {
         if (target_kv_len > s.kv_len) return Error.InvalidRollback;
 
         const rp = restore_point.restorePoint(
-            self.effectiveStateKinds(s),
+            self.cfg.state_kinds,
             target_kv_len,
             s.ssm_checkpoints.items,
         );
