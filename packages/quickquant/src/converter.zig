@@ -497,8 +497,10 @@ pub fn convertSafetensorsBytes(
 
             const chunk_cap: usize = 4096;
             var f32_chunk: [chunk_cap]f32 = undefined;
-            var deq_chunk: [chunk_cap]f32 = undefined;
             var offset: usize = 0;
+            var tensor_sig: f64 = 0.0;
+            var tensor_mse: f64 = 0.0;
+            var all_finite = true;
             while (offset < elems) {
                 const n = @min(chunk_cap, elems - offset);
                 try qf.decodeFloatBytesToF32(
@@ -506,17 +508,40 @@ pub fn convertSafetensorsBytes(
                     raw[offset * src_elem_bytes .. (offset + n) * src_elem_bytes],
                     f32_chunk[0..n],
                 );
-                const written = try qf.quantizeRow(chosen_fmt, f32_chunk[0..n], out_buf[offset * 2 .. (offset + n) * 2]);
-                std.debug.assert(written == n * 2);
-                if (offset == 0) {
-                    try qf.dequantizeRow(chosen_fmt, out_buf[0..written], deq_chunk[0..n]);
-                    const em = eval_metrics.computeErrorMetrics(f32_chunk[0..n], deq_chunk[0..n]);
-                    if (std.math.isFinite(em.snr_db) and em.snr_db < 900.0) {
-                        snr_sum += em.snr_db;
-                        snr_cnt += 1;
+                const dst_chunk = out_buf[offset * 2 .. (offset + n) * 2];
+                for (0..n) |i| {
+                    const src_v = f32_chunk[i];
+                    const bits: u16 = switch (out_dt) {
+                        // Plain IEEE-754 half cast: preserves NaN and overflows to +-inf.
+                        .float16 => @bitCast(@as(f16, @floatCast(src_v))),
+                        .bfloat16 => qf.f32ToBf16(src_v),
+                        else => unreachable,
+                    };
+                    std.mem.writeInt(u16, dst_chunk[i * 2 ..][0..2], bits, .little);
+                    if (all_finite) {
+                        const deq_v: f32 = switch (out_dt) {
+                            .float16 => @floatCast(@as(f16, @bitCast(bits))),
+                            .bfloat16 => qf.bf16ToF32(bits),
+                            else => unreachable,
+                        };
+                        if (std.math.isFinite(src_v) and std.math.isFinite(deq_v)) {
+                            const r: f64 = src_v;
+                            const d: f64 = r - @as(f64, deq_v);
+                            tensor_sig += r * r;
+                            tensor_mse += d * d;
+                        } else {
+                            all_finite = false;
+                        }
                     }
                 }
                 offset += n;
+            }
+            if (all_finite and elems > 0 and tensor_mse > 1e-30) {
+                const snr = 10.0 * @log10(tensor_sig / tensor_mse);
+                if (std.math.isFinite(snr) and snr < 900.0) {
+                    snr_sum += snr;
+                    snr_cnt += 1;
+                }
             }
             try owned_bufs.ensureUnusedCapacity(allocator, 1);
             try sw.addTensor(m.name, qs.types.dtypeToTag(out_dt).name(), shape_u[0..m.ndim], out_buf);

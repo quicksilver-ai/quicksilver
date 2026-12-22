@@ -488,6 +488,59 @@ test "quickquant.converter (#400): fp16/bf16 format override and plan decisions 
         defer cross_sf.deinit(null);
         try std.testing.expectEqual(qs.DType.bfloat16, cross_sf.getMeta("w.f16").?.dtype.?);
     }
+
+    // 5. #400 IEEE F16 conversion: NaN, +-inf, overflow (1e5 / -1e5), and -0.0 match plain IEEE f16 cast.
+    {
+        const pos_qnan: f32 = @bitCast(@as(u32, 0x7FC0_0000));
+        const neg_zero: f32 = @bitCast(@as(u32, 0x8000_0000));
+        const specials = [_]f32{
+            pos_qnan,
+            std.math.inf(f32),
+            -std.math.inf(f32),
+            1.0e5,
+            -1.0e5,
+            1.0,
+            neg_zero,
+            -65504.0,
+        };
+        var sw_sp = qq.SafetensorsWriter.init(a);
+        defer sw_sp.deinit();
+        try sw_sp.addTensor("sp.f32", "F32", &.{specials.len}, std.mem.sliceAsBytes(&specials));
+        // Also verify BF16 -> F16 overflow (> 65504) produces +inf, not clamped 65504.
+        const bf16_overflow = [_]u16{ qq.formats.f32ToBf16(1.0e5), qq.formats.f32ToBf16(-1.0e5) };
+        try sw_sp.addTensor("sp.bf16", "BF16", &.{bf16_overflow.len}, std.mem.sliceAsBytes(&bf16_overflow));
+
+        const st_sp = try sw_sp.toBytes(a);
+        defer a.free(st_sp);
+        const page_sp = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), st_sp.len);
+        defer a.free(page_sp);
+        @memcpy(page_sp, st_sp);
+        var sf_sp = try qs.SafetensorsFile.parseBuffer(a, page_sp, false);
+        defer sf_sp.deinit(null);
+
+        const conv = try qq.converter.convertSafetensorsBytes(a, &sf_sp, null, .fp16);
+        defer a.free(conv.bytes);
+        try std.testing.expectEqual(@as(usize, 2), conv.report.tensors_converted);
+        try std.testing.expectEqual(@as(usize, 0), conv.report.tensors_copied);
+
+        const out_page = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), conv.bytes.len);
+        defer a.free(out_page);
+        @memcpy(out_page, conv.bytes);
+        var out_sf = try qs.SafetensorsFile.parseBuffer(a, out_page, false);
+        defer out_sf.deinit(null);
+
+        const got_f32 = out_sf.getBytes("sp.f32").?;
+        try std.testing.expectEqual(@as(usize, specials.len * 2), got_f32.len);
+        for (specials, 0..) |v, i| {
+            const got_bits = std.mem.readInt(u16, got_f32[i * 2 ..][0..2], .little);
+            const want_bits: u16 = @bitCast(@as(f16, @floatCast(v)));
+            try std.testing.expectEqual(want_bits, got_bits);
+        }
+
+        const got_bf16 = out_sf.getBytes("sp.bf16").?;
+        try std.testing.expectEqual(@as(u16, @bitCast(@as(f16, @floatCast(qq.formats.bf16ToF32(bf16_overflow[0]))))), std.mem.readInt(u16, got_bf16[0..2], .little));
+        try std.testing.expectEqual(@as(u16, @bitCast(@as(f16, @floatCast(qq.formats.bf16ToF32(bf16_overflow[1]))))), std.mem.readInt(u16, got_bf16[2..4], .little));
+    }
 }
 
 test "quickquant.converter (#370): validateConvertOptions refuses --plan for .gguf output" {
