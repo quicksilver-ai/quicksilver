@@ -148,12 +148,10 @@ pub fn main(init: std.process.Init) !void {
         const vgpr_count = std.fmt.parseInt(u32, args[6], 10) catch fail(mode, hsaco.HsacoError.MalformedContract);
         const wave_size = std.fmt.parseInt(u32, args[7], 10) catch fail(mode, hsaco.HsacoError.MalformedContract);
         const math_mode_str = args[8];
-        const require_precise: bool = if (std.mem.eql(u8, math_mode_str, "precise"))
-            true
-        else if (std.mem.eql(u8, math_mode_str, "fast"))
-            false
-        else
+        if (!std.mem.eql(u8, math_mode_str, "precise")) {
             fail(mode, hsaco.HsacoError.MalformedContract);
+        }
+        const require_precise = true;
         const fp_mode = hsaco.parseFpModeSpec(args[9]) catch |err| fail(mode, err);
 
         var extra_buf: [hsaco.MAX_EXTRA_ENTRIES][]const u8 = undefined;
@@ -569,6 +567,44 @@ test "validate_cli: relobj and hsaco stdin modes accept recorded 19.1.1 fixtures
         defer allocator.free(r_non_prec.stderr);
         try std.testing.expectEqual(@as(u8, 1), r_non_prec.code);
         try std.testing.expect(std.mem.indexOf(u8, r_non_prec.stderr, "NonPreciseFpMode") != null);
+
+        // Non-backends.tsv math_mode token (`fast`) fails closed with MalformedContract.
+        const r_fast = try runWithStdin(allocator, io, &.{
+            cli_path,
+            "hsaco",
+            "qs_asm_fixture_noop",
+            "gfx1151",
+            "4096",
+            "32",
+            "16",
+            "32",
+            "fast",
+            "r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0",
+        }, comb_json);
+        defer allocator.free(r_fast.stdout);
+        defer allocator.free(r_fast.stderr);
+        try std.testing.expectEqual(@as(u8, 1), r_fast.code);
+        try std.testing.expect(std.mem.indexOf(u8, r_fast.stderr, "MalformedContract") != null);
+
+        // VGPR counts near u32 max must return rc=1 VgprCountMismatch (never panic with integer overflow).
+        for ([_][]const u8{ "4294967289", "4294967292", "4294967295" }) |huge_vgpr| {
+            const r_vgpr = try runWithStdin(allocator, io, &.{
+                cli_path,
+                "hsaco",
+                "qs_asm_fixture_noop",
+                "gfx1151",
+                "4096",
+                "32",
+                huge_vgpr,
+                "32",
+                "precise",
+                "r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0",
+            }, comb_json);
+            defer allocator.free(r_vgpr.stdout);
+            defer allocator.free(r_vgpr.stderr);
+            try std.testing.expectEqual(@as(u8, 1), r_vgpr.code);
+            try std.testing.expect(std.mem.indexOf(u8, r_vgpr.stderr, "VgprCountMismatch") != null);
+        }
     }
 
     // 3. Single-owner contract parser CLI (`list-contracts`, `parse-contract`).
@@ -580,6 +616,37 @@ test "validate_cli: relobj and hsaco stdin modes accept recorded 19.1.1 fixtures
         defer allocator.free(r_list.stderr);
         try std.testing.expectEqual(@as(u8, 0), r_list.code);
         try std.testing.expectEqualStrings("kernels/gfx1151/qs_asm_fixture.s\n", r_list.stdout);
+
+        const trav_tsv = hsaco.ASM_CONTRACTS_HEADER ++ "\n" ++
+            "../../etc/x.s\tgfx1151\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n";
+        const r_trav = try runWithStdin(allocator, io, &.{ cli_path, "list-contracts" }, trav_tsv);
+        defer allocator.free(r_trav.stdout);
+        defer allocator.free(r_trav.stderr);
+        try std.testing.expectEqual(@as(u8, 1), r_trav.code);
+        try std.testing.expect(std.mem.indexOf(u8, r_trav.stderr, "MalformedContract") != null);
+
+        // Huge vgpr_count and space-containing entry fail closed rc=1 in both list-contracts and parse-contract.
+        const huge_tsv = hsaco.ASM_CONTRACTS_HEADER ++ "\n" ++
+            "kernels/gfx1151/a.s\tgfx1151\tk_a\t0\t32\t4294967295\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n";
+        const r_huge_list = try runWithStdin(allocator, io, &.{ cli_path, "list-contracts" }, huge_tsv);
+        defer allocator.free(r_huge_list.stdout);
+        defer allocator.free(r_huge_list.stderr);
+        try std.testing.expectEqual(@as(u8, 1), r_huge_list.code);
+        try std.testing.expect(std.mem.indexOf(u8, r_huge_list.stderr, "MalformedContract") != null);
+
+        const r_huge_parse = try runWithStdin(allocator, io, &.{ cli_path, "parse-contract", "kernels/gfx1151/a.s" }, huge_tsv);
+        defer allocator.free(r_huge_parse.stdout);
+        defer allocator.free(r_huge_parse.stderr);
+        try std.testing.expectEqual(@as(u8, 1), r_huge_parse.code);
+        try std.testing.expect(std.mem.indexOf(u8, r_huge_parse.stderr, "MalformedContract") != null);
+
+        const space_tsv = hsaco.ASM_CONTRACTS_HEADER ++ "\n" ++
+            "kernels/gfx1151/a.s\tgfx1151\ta b\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n";
+        const r_space = try runWithStdin(allocator, io, &.{ cli_path, "parse-contract", "kernels/gfx1151/a.s" }, space_tsv);
+        defer allocator.free(r_space.stdout);
+        defer allocator.free(r_space.stderr);
+        try std.testing.expectEqual(@as(u8, 1), r_space.code);
+        try std.testing.expect(std.mem.indexOf(u8, r_space.stderr, "MalformedContract") != null);
 
         const r_parse = try runWithStdin(allocator, io, &.{ cli_path, "parse-contract", "kernels/gfx1151/qs_asm_fixture.s" }, tsv);
         defer allocator.free(r_parse.stdout);
