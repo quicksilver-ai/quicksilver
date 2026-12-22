@@ -94,11 +94,12 @@ pub const Hold = struct {
     const ACTIVE_MASK: u64 = (@as(u64, OPEN_MASK) << OPEN_SHIFT) | (@as(u64, GPU_MASK) << GPU_SHIFT);
 
     /// Hard half-range guards across all build modes (including `ReleaseFast`) so no lane can
-    /// carry into an adjacent lane or wrap to 0.
+    /// carry into an adjacent lane or wrap to 0. `HoldList.appendOpen` returns `Error.Busy`
+    /// before exceeding `MAX_OPEN` / `MAX_FOREIGN` (511 concurrent uncommitted CBs per resource).
     pub const MAX_REFS: u32 = 0x7FFF_FFFF; // panics at 2^31
-    pub const MAX_OPEN: u32 = 0x1FF; // 511; panics at 512
+    pub const MAX_OPEN: u32 = 0x1FF; // 511; appendOpen returns Error.Busy at 512
     pub const MAX_GPU: u32 = 0x7FF; // 2047; panics at 2048
-    pub const MAX_FOREIGN: u32 = 0x1FF; // 511; panics at 512
+    pub const MAX_FOREIGN: u32 = 0x1FF; // 511; appendOpen returns Error.Busy at 512
 
     comptime {
         std.debug.assert(OPEN_SHIFT == 32);
@@ -212,25 +213,40 @@ pub const Hold = struct {
         return self.state.load(.acquire) == REF_ONE;
     }
 
-    /// Called by `HoldList` when a resource is first added to a recording/encoding CB.
+    /// Called by `HoldList.appendOpen` when a resource is first added to a recording/encoding CB.
     /// Foreign (non-timeline) CBs also raise `foreign_holds` in the same atomic RMW.
+    /// Returns `Error.Busy` without modifying counters if `open_holds`, `foreign_holds` (for
+    /// non-timeline CBs), or `refs` is already at its half-range cap (`MAX_OPEN` / `MAX_FOREIGN` = 511).
     /// Private so external callers cannot pass a literal `true` to bypass `MP-2`.
-    fn acquireOpenWithKind(self: *Hold, is_timeline: bool) void {
-        const prev = if (is_timeline)
-            self.state.fetchAdd(REF_ONE + OPEN_ONE, .monotonic)
-        else
-            self.state.fetchAdd(REF_ONE + OPEN_ONE + FOREIGN_ONE, .release);
-        const prev_refs: u32 = @truncate(prev);
-        const prev_open: u32 = @as(u32, @truncate(prev >> OPEN_SHIFT)) & OPEN_MASK;
-        const prev_foreign: u32 = @as(u32, @truncate(prev >> FOREIGN_SHIFT)) & FOREIGN_MASK;
-        if (prev_refs == 0 or prev_refs >= MAX_REFS or prev_open >= MAX_OPEN or (!is_timeline and prev_foreign >= MAX_FOREIGN)) {
-            @branchHint(.unlikely);
-            @panic("Hold.acquireOpenWithKind: counter zero or overflow");
+    fn tryAcquireOpenWithKind(self: *Hold, is_timeline: bool) Error!void {
+        const delta: u64 = if (is_timeline) (REF_ONE + OPEN_ONE) else (REF_ONE + OPEN_ONE + FOREIGN_ONE);
+        var cur = self.state.load(.monotonic);
+        while (true) {
+            const cur_refs: u32 = @truncate(cur);
+            const cur_open: u32 = @as(u32, @truncate(cur >> OPEN_SHIFT)) & OPEN_MASK;
+            const cur_foreign: u32 = @as(u32, @truncate(cur >> FOREIGN_SHIFT)) & FOREIGN_MASK;
+            if (cur_refs == 0) {
+                @branchHint(.unlikely);
+                @panic("Hold.tryAcquireOpenWithKind: refcount zero");
+            }
+            if (cur_refs >= MAX_REFS or cur_open >= MAX_OPEN or (!is_timeline and cur_foreign >= MAX_FOREIGN)) {
+                @branchHint(.unlikely);
+                return Error.Busy;
+            }
+            const cas = if (is_timeline)
+                self.state.cmpxchgWeak(cur, cur + delta, .monotonic, .monotonic)
+            else
+                self.state.cmpxchgWeak(cur, cur + delta, .release, .monotonic);
+            if (cas) |actual| {
+                cur = actual;
+            } else {
+                return;
+            }
         }
     }
 
     pub fn acquireOpen(self: *Hold) void {
-        self.acquireOpenWithKind(false);
+        self.tryAcquireOpenWithKind(false) catch @panic("Hold.acquireOpen: open or foreign hold cap exceeded");
     }
 
     /// Called by `HoldList.releaseAllOpen` when an uncommitted CB is discarded.
@@ -982,7 +998,8 @@ pub const HoldList = struct {
         return false;
     }
 
-    /// Deduplicated append; calls `h.acquireOpenWithKind(self.is_timeline)` only on first insertion.
+    /// Deduplicated append; calls `h.tryAcquireOpenWithKind(self.is_timeline)` only on first
+    /// insertion and leaves both `h` and `self` unchanged if `Error.Busy` or `Error.OutOfMemory` occurs.
     pub fn appendOpen(self: *HoldList, h: *Hold) Error!void {
         const mask = bloomMask(h);
         if ((self.bloom & mask) == mask) {
@@ -994,13 +1011,15 @@ pub const HoldList = struct {
             }
         }
         if (self.len < INLINE_CAP) {
+            try h.tryAcquireOpenWithKind(self.is_timeline);
             self.inline_items[self.len] = h;
             self.len += 1;
         } else {
-            self.overflow.append(std.heap.c_allocator, h) catch return Error.OutOfMemory;
+            self.overflow.ensureUnusedCapacity(std.heap.c_allocator, 1) catch return Error.OutOfMemory;
+            try h.tryAcquireOpenWithKind(self.is_timeline);
+            self.overflow.appendAssumeCapacity(h);
         }
         self.bloom |= mask;
-        h.acquireOpenWithKind(self.is_timeline);
     }
 
     /// Move populated entries (`0..len`) into `dst` without copying unused inline slots.

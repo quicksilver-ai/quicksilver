@@ -132,6 +132,9 @@ int qs_mlx_fast_metal_kernel_set_write_mask(void* kernel_ctx, uint32_t write_in_
 //   and arenas alive—and must not call `qs_ext_arena_reset` or `qs_ext_arena_destroy`—until
 //   that command buffer completes. A command buffer not begun by the active stream pins any
 //   pooled slabs it binds until that command buffer completes.
+// - A single buffer or arena may be bound to at most 511 concurrently uncommitted Quicksilver
+//   command buffers (and at most 511 concurrent non-timeline/foreign command buffers in total);
+//   attempting a 512th concurrent bind fails with a busy error (`Error.Busy`) rather than panicking.
 void* qs_ext_arena_create(size_t capacity_bytes);
 void qs_ext_arena_destroy(void* arena);
 void qs_ext_arena_reset(void* arena);
