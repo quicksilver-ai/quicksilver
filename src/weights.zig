@@ -389,7 +389,7 @@ pub const SafetensorsFile = struct {
     pub fn deinit(self: *SafetensorsFile, wraps: ?*buffer.WrapCache) void {
         if (wraps) |w| {
             if (self.data.len > 0) {
-                w.invalidateRange(@ptrCast(self.data.ptr), self.data.len, w.hold_ctx.hasOwnerResidency());
+                w.invalidateRange(@ptrCast(self.data.ptr), self.data.len);
             }
         }
         self.deinitEntriesOnly();
@@ -485,14 +485,14 @@ pub const SafetensorsFile = struct {
 
     /// Wraps this shard's entire mapped region into `WrapCache` as page windows from
     /// `alignDown(data.ptr, page)` of length `alignDown(max_buffer_bytes, page)` (no slack)
-    /// and registers each wrapped buffer with `make_resident_fn`.
-    /// Returns the number of wrapped buffer allocations registered.
+    /// and attempts budgeted residency registration through `wraps.hold_ctx`. Windows of
+    /// `.admitted` shards are marked `charged = true` so they count against `wired_limit`
+    /// without double-counting against `MemoryLedger.reserved`.
+    /// Returns the number of wrapped buffer allocations created/reused.
     pub fn makeResident(
         self: *const SafetensorsFile,
         dev: device.Device,
         wraps: *buffer.WrapCache,
-        queue_raw: ?*anyopaque,
-        make_resident_fn: ?*const fn (?*anyopaque, *anyopaque) void,
     ) Error!usize {
         if (self.admission == .path_unadmitted) return Error.NotAdmitted;
         if (self.data.len == 0) return 0;
@@ -500,17 +500,17 @@ pub const SafetensorsFile = struct {
         const data_start_addr = @intFromPtr(self.data.ptr);
         const data_end_addr = data_start_addr + self.data.len;
         const base_addr = types.alignDown(data_start_addr, params.page);
+        const already_charged = (self.admission == .admitted);
 
         var wrapped_count: usize = 0;
+        var any_wired = false;
         var win_lo = base_addr;
         while (win_lo < data_end_addr) {
             const win_hi = win_lo + params.window_len;
             const slice_lo = @max(data_start_addr, win_lo);
             const slice_hi = @min(data_end_addr, win_hi);
-            const view = try wraps.wrapExternal(dev, @ptrFromInt(slice_lo), slice_hi - slice_lo);
-            if (make_resident_fn) |fn_ptr| {
-                fn_ptr(queue_raw, view.mtl_buf);
-            }
+            const res = try wraps.wrapExternalResident(dev, @ptrFromInt(slice_lo), slice_hi - slice_lo, already_charged);
+            if (res.wired) any_wired = true;
             wrapped_count += 1;
             if (win_hi <= win_lo) break;
             win_lo = win_hi;
@@ -526,15 +526,16 @@ pub const SafetensorsFile = struct {
                 const t_end_addr = data_start_addr + self.data_base_offset + m.data_end;
                 if (((t_start_addr - base_addr) / params.window_len) != ((t_end_addr - 1 - base_addr) / params.window_len)) {
                     const ptr: *const anyopaque = @ptrFromInt(t_start_addr);
-                    const view = try wraps.wrapExternal(dev, ptr, t_end_addr - t_start_addr);
-                    if (make_resident_fn) |fn_ptr| {
-                        fn_ptr(queue_raw, view.mtl_buf);
-                    }
+                    const res = try wraps.wrapExternalResident(dev, ptr, t_end_addr - t_start_addr, already_charged);
+                    if (res.wired) any_wired = true;
                     wrapped_count += 1;
                 }
             }
         }
 
+        if (any_wired) {
+            wraps.hold_ctx.commitResident();
+        }
         return wrapped_count;
     }
 };
@@ -1030,18 +1031,16 @@ pub const ShardedSafetensors = struct {
     }
 
     /// Wraps each shard's entire `mmap` region once (splitting into `<= dev.info.max_buffer_bytes`
-    /// page-aligned chunks if needed) and registers every wrapped buffer with `make_resident_fn`.
-    /// Returns total wrapped buffer chunks registered across all shards.
+    /// page-aligned chunks if needed) and attempts budgeted residency registration through
+    /// `wraps.hold_ctx`. Returns total wrapped buffer chunks across all shards.
     pub fn makeAllShardsResident(
         self: *const ShardedSafetensors,
         dev: device.Device,
         wraps: *buffer.WrapCache,
-        queue_raw: ?*anyopaque,
-        make_resident_fn: ?*const fn (?*anyopaque, *anyopaque) void,
     ) Error!usize {
         var total_wrapped: usize = 0;
         for (self.shards) |*sf| {
-            total_wrapped += try sf.makeResident(dev, wraps, queue_raw, make_resident_fn);
+            total_wrapped += try sf.makeResident(dev, wraps);
         }
         return total_wrapped;
     }
@@ -1109,7 +1108,8 @@ pub const AlignedWeightArena = struct {
         return (byte_offset & (DEFAULT_ALIGNMENT - 1)) != 0;
     }
 
-    /// Copies `src` into a `self.alignment`-aligned offset inside a resident unified-memory slab
+    /// Copies `src` into a `self.alignment`-aligned offset inside a unified-memory slab
+    /// (wired through the owning `HoldContext`'s budgeted residency path when available)
     /// and returns a borrowed `Tensor` pointing to that aligned address.
     pub fn copyAligned(
         self: *AlignedWeightArena,
@@ -1117,8 +1117,6 @@ pub const AlignedWeightArena = struct {
         src: []const u8,
         shape: []const i32,
         dtype: DType,
-        queue_raw: ?*anyopaque,
-        make_resident_fn: ?*const fn (?*anyopaque, *anyopaque) void,
     ) Error!Tensor {
         var out = try Tensor.initContiguous(null, 0, null, shape, dtype);
         if (out.nbytes() != src.len) return Error.InvalidShape;
@@ -1150,14 +1148,14 @@ pub const AlignedWeightArena = struct {
             errdefer buf.deinit();
             if (buf.ptr == null) return Error.UnsupportedOperation;
             self.slabs.append(self.allocator, .{ .buf = buf, .used = 0 }) catch return Error.OutOfMemory;
-            if (make_resident_fn) |fn_ptr| {
-                fn_ptr(queue_raw, buf.raw);
+            const new_idx = self.slabs.items.len - 1;
+            if (self.slabs.items[new_idx].buf.tryMakeResident()) {
                 self.residency_dirty = true;
             }
             if (self.next_slab_bytes < self.max_slab_bytes) {
                 self.next_slab_bytes = @min(self.max_slab_bytes, self.next_slab_bytes * 2);
             }
-            target_slab_idx = self.slabs.items.len - 1;
+            target_slab_idx = new_idx;
             target_off = 0;
         }
 
@@ -1181,21 +1179,16 @@ pub const AlignedWeightArena = struct {
         return was;
     }
 
-    /// Evicts every slab buffer from Metal's `MTLResidencySet`. Callers MUST commit residency
-    /// after this and BEFORE calling `deinit()`.
-    pub fn evictFromResidency(
-        self: *AlignedWeightArena,
-        queue_raw: ?*anyopaque,
-        evict_resident_fn: ?*const fn (?*anyopaque, *anyopaque) void,
-    ) bool {
-        if (self.slabs.items.len == 0) return false;
-        if (evict_resident_fn) |fn_ptr| {
-            for (self.slabs.items) |*slab| {
-                fn_ptr(queue_raw, slab.buf.raw);
+    /// Evicts every resident slab buffer through its owning `HoldContext` residency slot.
+    /// Returns `true` if at least one slab was evicted.
+    pub fn evictFromResidency(self: *AlignedWeightArena) bool {
+        var any_evicted = false;
+        for (self.slabs.items) |*slab| {
+            if (slab.buf.evictResidency()) {
+                any_evicted = true;
             }
-            return true;
         }
-        return false;
+        return any_evicted;
     }
 
     pub fn deinit(self: *AlignedWeightArena) void {
@@ -1350,6 +1343,8 @@ test "weights: ShardedSafetensors wrapTensor & makeAllShardsResident with mock H
     const MockState = struct {
         wrap_calls: usize = 0,
         resident_calls: usize = 0,
+        remove_calls: usize = 0,
+        commit_calls: usize = 0,
         last_queue: ?*anyopaque = null,
 
         fn wrapNoCopy(dev_raw: *anyopaque, aligned_ptr: *anyopaque, aligned_len: usize) Error!*anyopaque {
@@ -1361,11 +1356,22 @@ test "weights: ShardedSafetensors wrapTensor & makeAllShardsResident with mock H
 
         fn releaseBuf(_: *anyopaque) void {}
 
-        fn makeRes(queue_raw: ?*anyopaque, buf_raw: *anyopaque) void {
+        fn makeRes(queue_raw: *anyopaque, buf_raw: *anyopaque) void {
             _ = buf_raw;
-            const st: *@This() = @ptrCast(@alignCast(queue_raw.?));
+            const st: *@This() = @ptrCast(@alignCast(queue_raw));
             st.resident_calls += 1;
             st.last_queue = queue_raw;
+        }
+
+        fn remRes(queue_raw: *anyopaque, buf_raw: *anyopaque) void {
+            _ = buf_raw;
+            const st: *@This() = @ptrCast(@alignCast(queue_raw));
+            st.remove_calls += 1;
+        }
+
+        fn commitRes(queue_raw: *anyopaque) void {
+            const st: *@This() = @ptrCast(@alignCast(queue_raw));
+            st.commit_calls += 1;
         }
     };
 
@@ -1414,14 +1420,23 @@ test "weights: ShardedSafetensors wrapTensor & makeAllShardsResident with mock H
     var sharded = try ShardedSafetensors.parseFromBuffers(alloc, &bufs);
     defer sharded.deinit();
 
-    var wraps = buffer.WrapCache.initWithVTable(alloc, &mock_vt);
+    const hc_big = try HoldContext.createForQueue(
+        @ptrCast(&st),
+        MockState.makeRes,
+        MockState.remRes,
+        MockState.commitRes,
+        try dev.ledger(),
+    );
+    defer hc_big.destroy();
+    var wraps = buffer.WrapCache.initWithVTableAndHoldContext(alloc, &mock_vt, hc_big);
     defer wraps.deinit();
 
     // Register all shards resident first (1 chunk per shard => 2 wraps, 2 resident calls).
-    const n_res = try sharded.makeAllShardsResident(dev, &wraps, @ptrCast(&st), MockState.makeRes);
+    const n_res = try sharded.makeAllShardsResident(dev, &wraps);
     try std.testing.expectEqual(@as(usize, 2), n_res);
     try std.testing.expectEqual(@as(usize, 2), st.wrap_calls);
     try std.testing.expectEqual(@as(usize, 2), st.resident_calls);
+    try std.testing.expectEqual(@as(usize, 2), st.commit_calls);
 
     // Wrapping tensors in shard 0 & shard 1 must reuse the exact same shard MTLBuffers (0 new wraps!).
     const t0 = try sharded.wrapTensor(dev, &wraps, "w0");
@@ -1479,17 +1494,28 @@ test "weights: ShardedSafetensors wrapTensor & makeAllShardsResident with mock H
         .facts = facts_small,
     };
 
+    const hc_small = try HoldContext.createForQueue(
+        @ptrCast(&small_st),
+        MockState.makeRes,
+        MockState.remRes,
+        MockState.commitRes,
+        try small_dev.ledger(),
+    );
+    defer hc_small.destroy();
+    var small_wraps = buffer.WrapCache.initWithVTableAndHoldContext(alloc, &mock_vt, hc_small);
+    defer small_wraps.deinit();
+
     const big_bufs = [_][]align(std.heap.page_size_min) const u8{big_buf};
     var big_sharded = try ShardedSafetensors.parseFromBuffers(alloc, &big_bufs);
-    defer big_sharded.deinitWithWraps(&wraps);
+    defer big_sharded.deinitWithWraps(&small_wraps);
 
-    const big_res = try big_sharded.makeAllShardsResident(small_dev, &wraps, @ptrCast(&small_st), MockState.makeRes);
+    const big_res = try big_sharded.makeAllShardsResident(small_dev, &small_wraps);
     // 2 base chunks (or 3 on 4KB-page hosts) + 1 straddling tensor wrap.
     try std.testing.expect(big_res >= 3);
     const wraps_after_res = small_st.wrap_calls;
-    const t_lo = try big_sharded.wrapTensor(small_dev, &wraps, "t_lo");
-    const t_straddle = try big_sharded.wrapTensor(small_dev, &wraps, "t_straddle");
-    const t_hi = try big_sharded.wrapTensor(small_dev, &wraps, "t_hi");
+    const t_lo = try big_sharded.wrapTensor(small_dev, &small_wraps, "t_lo");
+    const t_straddle = try big_sharded.wrapTensor(small_dev, &small_wraps, "t_straddle");
+    const t_hi = try big_sharded.wrapTensor(small_dev, &small_wraps, "t_hi");
     try std.testing.expectEqual(@as(usize, 64), t_lo.nbytes());
     try std.testing.expectEqual(@as(usize, 2048), t_straddle.nbytes());
     try std.testing.expectEqual(@as(usize, 64), t_hi.nbytes());
@@ -1671,32 +1697,52 @@ test "weights: AlignedWeightArena alignment predicate and mock slab rollover" {
         .facts = facts_a,
     };
 
-    var arena = AlignedWeightArena.init(alloc);
+    var dummy_q_obj: u8 = 0;
+    const arena_hc = try HoldContext.createForQueue(
+        @ptrCast(&dummy_q_obj),
+        struct {
+            fn add(_: *anyopaque, _: *anyopaque) void {
+                Mock.res_adds += 1;
+            }
+        }.add,
+        struct {
+            fn rem(_: *anyopaque, _: *anyopaque) void {
+                Mock.res_evicts += 1;
+            }
+        }.rem,
+        struct {
+            fn commit(_: *anyopaque) void {}
+        }.commit,
+        try mock_dev.ledger(),
+    );
+    defer arena_hc.destroy();
+
+    var arena = AlignedWeightArena.initWithHoldContext(alloc, arena_hc);
     arena.next_slab_bytes = 16384;
     arena.max_slab_bytes = 16384;
     defer arena.deinit();
 
     const p1 = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
-    const t1 = try arena.copyAligned(mock_dev, &p1, &.{4}, .bfloat16, null, Mock.addRes);
+    const t1 = try arena.copyAligned(mock_dev, &p1, &.{4}, .bfloat16);
     try std.testing.expectEqual(@as(usize, 0), t1.byte_offset);
     try std.testing.expect(arena.takeResidencyDirty());
     try std.testing.expect(!arena.takeResidencyDirty());
 
     const p2 = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD };
-    const t2 = try arena.copyAligned(mock_dev, &p2, &.{1}, .float32, null, Mock.addRes);
+    const t2 = try arena.copyAligned(mock_dev, &p2, &.{1}, .float32);
     try std.testing.expectEqual(@as(usize, 128), t2.byte_offset);
     try std.testing.expectEqual(t1.mtl_buf, t2.mtl_buf);
     try std.testing.expectEqualSlices(u8, &p2, @as([*]const u8, @ptrCast(t2.host_ptr.?))[0..p2.len]);
 
     // Mismatched shape/src.len must fail cleanly without mutating arena counters.
-    try std.testing.expectError(Error.InvalidShape, arena.copyAligned(mock_dev, &p2, &.{2}, .float32, null, Mock.addRes));
+    try std.testing.expectError(Error.InvalidShape, arena.copyAligned(mock_dev, &p2, &.{2}, .float32));
     try std.testing.expectEqual(@as(usize, 2), arena.copied_tensor_count);
 
     // Rollover onto a second slab when remaining capacity < payload size.
     const p3 = try alloc.alloc(u8, 16384);
     defer alloc.free(p3);
     for (p3, 0..) |*b, idx| b.* = @truncate(idx);
-    const t3 = try arena.copyAligned(mock_dev, p3, &.{16384}, .int8, null, Mock.addRes);
+    const t3 = try arena.copyAligned(mock_dev, p3, &.{16384}, .int8);
     try std.testing.expectEqual(@as(usize, 0), t3.byte_offset);
     try std.testing.expect(t3.mtl_buf != t1.mtl_buf);
     try std.testing.expectEqual(@as(usize, 2), arena.slabs.items.len);
@@ -1705,6 +1751,6 @@ test "weights: AlignedWeightArena alignment predicate and mock slab rollover" {
     try std.testing.expectEqual(@as(usize, p1.len + p2.len + p3.len), arena.total_copied_bytes);
     try std.testing.expectEqualSlices(u8, p3, @as([*]const u8, @ptrCast(t3.host_ptr.?))[0..p3.len]);
 
-    try std.testing.expect(arena.evictFromResidency(null, Mock.evictRes));
+    try std.testing.expect(arena.evictFromResidency());
     try std.testing.expectEqual(@as(usize, 2), Mock.res_evicts);
 }

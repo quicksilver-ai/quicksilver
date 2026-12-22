@@ -184,7 +184,7 @@ test "Slice B (P15, P16, P17, P19): 4 KiB-aligned parseFromBuffers under fake 64
 
     var wraps = qs.WrapCache.initWithVTable(alloc, &vt);
     defer wraps.deinit();
-    const n_res = try sharded.makeAllShardsResident(dev, &wraps, null, null);
+    const n_res = try sharded.makeAllShardsResident(dev, &wraps);
     try std.testing.expectEqual(@as(usize, 2), n_res);
     try std.testing.expectEqual(@as(usize, fake_page), spy.max_seen_len);
 
@@ -281,7 +281,7 @@ test "Slice B (P14, D5, D6): unknown facts refuse, and openHostReadOnly returns 
     defer sf_host.deinit(null);
     try std.testing.expectEqualSlices(u8, &pay, sf_host.getBytes("w").?);
     try std.testing.expectError(Error.NotAdmitted, sf_host.wrapTensor(dev_ok, &wraps, "w"));
-    try std.testing.expectError(Error.NotAdmitted, sf_host.makeResident(dev_ok, &wraps, null, null));
+    try std.testing.expectError(Error.NotAdmitted, sf_host.makeResident(dev_ok, &wraps));
 }
 
 test "Slice B (P25, P50, R6, P1-4): cumulative admission across target + draft + KvPool, reclaim hook, and allocCovered excess" {
@@ -363,20 +363,6 @@ test "Slice B (P25, P50, R6, P1-4): cumulative admission across target + draft +
 
     // Second KvPool exceeds budget and MUST refuse without allocating any backend buffers.
     const allocs_before = st.alloc_calls;
-    const ReclaimSpy = struct {
-        var calls: usize = 0;
-        var snap_inside_hook: u64 = 0;
-        fn hook(ctx: ?*anyopaque, _: u64) void {
-            const l: *qs.MemoryLedger = @ptrCast(@alignCast(ctx.?));
-            calls += 1;
-            // Proves ledger.mu is NOT held during the reclaim callback (no deadlock).
-            snap_inside_hook = l.snapshot().reserved;
-        }
-    };
-    ReclaimSpy.calls = 0;
-    led.setReclaimHook(ReclaimSpy.hook, @ptrCast(led));
-    defer led.setReclaimHook(null, null);
-
     try std.testing.expectError(Error.MemoryBudgetExceeded, qs.ext.KvPool.init(alloc, dev, .{
         .num_layers = 1,
         .num_pages = 4,
@@ -385,8 +371,6 @@ test "Slice B (P25, P50, R6, P1-4): cumulative admission across target + draft +
         .head_dim = 8,
         .dtype = .bfloat16,
     }));
-    try std.testing.expectEqual(@as(usize, 1), ReclaimSpy.calls);
-    try std.testing.expectEqual(sf_bytes.len * 2 + 32768, ReclaimSpy.snap_inside_hook);
     try std.testing.expectEqual(allocs_before, st.alloc_calls);
 
     // Deinit everything -> ledger reserved returns to exact 0.

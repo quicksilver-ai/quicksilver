@@ -19,12 +19,44 @@ const Error = types.Error;
 
 pub const MAX_ENTRIES: usize = 8;
 
-/// Reclaim callback invoked outside `MemoryLedger.mu` when `admit` would exceed `budget`.
-pub const ReclaimFn = *const fn (ctx: ?*anyopaque, needed_bytes: u64) void;
+/// Maximum macOS unified-memory OS headroom reserve (`32 GiB`, capped at `total / 8` on
+/// smaller hosts) kept unwired for the OS and watchdog (`#1028`, `#1056` D4).
+pub const MAX_MACOS_OS_HEADROOM_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+/// Minimum budget floor (`512 MiB`) so tiny synthetic macOS test profiles keep `min(ws, 512 MiB)`.
+pub const MIN_MACOS_BUDGET_FLOOR_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Computes the single device memory & wired-residency ceiling (`budget`, `#1056` D1/D4):
+/// - Unknown or zero `recommended_working_set_bytes` -> `0` (fail-closed, `#306` D5).
+/// - On unified-memory macOS when `total_memory_bytes > 0`:
+///   `min(ws, max(total - min(32 GiB, total / 8), min(ws, 512 MiB)))` so wiring can never
+///   starve macOS / watchdogd while tiny test profiles retain `min(ws, 512 MiB)`.
+/// - Otherwise (or when `total_memory_bytes` is unset on synthetic test profiles): `ws`.
+pub fn effectiveBudget(profile: *const quickdevice.DeviceProfile) u64 {
+    if (!profile.present(.recommended_working_set_bytes) or profile.recommended_working_set_bytes == 0) {
+        return 0;
+    }
+    const ws = profile.recommended_working_set_bytes;
+    if (profile.present(.total_memory_bytes) and
+        profile.total_memory_bytes > 0 and
+        profile.os == .macos and
+        profile.unified_memory)
+    {
+        const total = profile.total_memory_bytes;
+        const headroom = @min(MAX_MACOS_OS_HEADROOM_BYTES, total / 8);
+        const floor = @min(ws, MIN_MACOS_BUDGET_FLOOR_BYTES);
+        const capped = @max(total -| headroom, floor);
+        return @min(ws, capped);
+    }
+    return ws;
+}
 
 pub const LedgerSnapshot = struct {
     budget: u64 = 0,
     reserved: u64 = 0,
+    wired: u64 = 0,
+    wired_unreserved: u64 = 0,
+    wired_limit: u64 = 0,
+    epoch: u64 = 1,
 };
 
 /// Charge transferred from a `Reservation` onto an individual `Buffer` (`Buffer.allocCovered`).
@@ -74,28 +106,32 @@ pub const Reservation = struct {
     }
 };
 
-/// Per-device byte admission ledger under one leaf mutex (Appendix D).
+/// Single per-device owner of both reserved backing admissions and Metal wired residency
+/// (`#1056` D1/D4). Enforces the single total inequality `reserved + wired_unreserved <= budget`
+/// alongside `wired <= wired_limit <= budget` under one strict leaf mutex `mu`
+/// (lock order: `SlabPool.mu -> HoldContext.residency_mu -> MemoryLedger.mu`).
 /// Nothing external is ever called while `mu` is held.
 pub const MemoryLedger = struct {
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     budget: u64 = 0,
     reserved: u64 = 0,
-    reclaim_fn: ?ReclaimFn = null,
-    reclaim_ctx: ?*anyopaque = null,
+    wired: u64 = 0,
+    wired_unreserved: u64 = 0,
+    wired_limit: u64 = 0,
+    /// Monotonic generation bumped under `mu` on headroom growth/release; read lock-free via
+    /// `currentEpoch()` so refused-weight hot paths stay a single atomic load.
+    epoch: std.atomic.Value(u64) = .init(1),
 
     pub fn init(budget_bytes: u64) MemoryLedger {
-        return .{ .budget = budget_bytes };
+        return .{
+            .budget = budget_bytes,
+            .wired_limit = budget_bytes,
+            .epoch = .init(1),
+        };
     }
 
     pub fn deinit(self: *MemoryLedger) void {
         _ = std.c.pthread_mutex_destroy(&self.mu);
-    }
-
-    pub fn setReclaimHook(self: *MemoryLedger, fn_ptr: ?ReclaimFn, ctx: ?*anyopaque) void {
-        _ = std.c.pthread_mutex_lock(&self.mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        self.reclaim_fn = fn_ptr;
-        self.reclaim_ctx = ctx;
     }
 
     pub fn snapshot(self: *MemoryLedger) LedgerSnapshot {
@@ -104,42 +140,125 @@ pub const MemoryLedger = struct {
         return .{
             .budget = self.budget,
             .reserved = self.reserved,
+            .wired = self.wired,
+            .wired_unreserved = self.wired_unreserved,
+            .wired_limit = self.wired_limit,
+            .epoch = self.epoch.load(.acquire),
         };
     }
 
-    /// Hard admission against `budget` (the joined profile's narrowed `recommended_working_set_bytes`).
-    /// Unknown budget (`0`) refuses (D5). On overflow or budget overrun, unlocks, invokes the
-    /// reclaim hook once if registered, re-locks, and re-checks.
+    pub fn budgetBytes(self: *MemoryLedger) u64 {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return self.budget;
+    }
+
+    pub fn reservedBytes(self: *MemoryLedger) u64 {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return self.reserved;
+    }
+
+    pub fn wiredBytes(self: *MemoryLedger) u64 {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return self.wired;
+    }
+
+    pub fn wiredLimit(self: *MemoryLedger) u64 {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return self.wired_limit;
+    }
+
+    pub fn currentEpoch(self: *const MemoryLedger) u64 {
+        return self.epoch.load(.acquire);
+    }
+
+    /// Remaining headroom for wiring an unreserved GPU allocation (`#1056` N3):
+    /// `min(wired_limit -| wired, budget -| reserved -| wired_unreserved)`.
+    pub fn wiredHeadroom(self: *MemoryLedger) u64 {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        const by_limit = self.wired_limit -| self.wired;
+        const used_total = self.reserved +| self.wired_unreserved;
+        const by_budget = self.budget -| used_total;
+        return @min(by_limit, by_budget);
+    }
+
+    /// Upper bound on an unreserved wired allocation even if every currently wired unreserved
+    /// allocation were evicted: `min(wired_limit -| wired_charged, budget -| reserved)`.
+    /// Used before trimming idle slabs so a `wired_limit` filled by charged weight windows or
+    /// a `budget` filled by `reserved` never triggers a futile idle-slab sweep.
+    pub fn wiredUnreservedCap(self: *MemoryLedger) u64 {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        const wired_charged = self.wired -| self.wired_unreserved;
+        const by_limit = self.wired_limit -| wired_charged;
+        const by_budget = self.budget -| self.reserved;
+        return @min(by_limit, by_budget);
+    }
+
+    /// Hard admission against `budget`: enforces `reserved + wired_unreserved + bytes <= budget`.
+    /// Unknown budget (`0`) refuses (`#306` D5).
     pub fn admit(self: *MemoryLedger, bytes: u64) Error!Reservation {
         _ = std.c.pthread_mutex_lock(&self.mu);
-        if (self.budget == 0) {
-            _ = std.c.pthread_mutex_unlock(&self.mu);
-            return Error.MemoryBudgetExceeded;
-        }
-        if (std.math.add(u64, self.reserved, bytes)) |next| {
-            if (next <= self.budget) {
-                self.reserved = next;
-                _ = std.c.pthread_mutex_unlock(&self.mu);
-                return .{ .ledger = self, .bytes = bytes };
-            }
-        } else |_| {}
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (self.budget == 0) return Error.MemoryBudgetExceeded;
+        const next_res = std.math.add(u64, self.reserved, bytes) catch return Error.MemoryBudgetExceeded;
+        const next_total = std.math.add(u64, next_res, self.wired_unreserved) catch return Error.MemoryBudgetExceeded;
+        if (next_total > self.budget) return Error.MemoryBudgetExceeded;
+        self.reserved = next_res;
+        return .{ .ledger = self, .bytes = bytes };
+    }
 
-        const hook = self.reclaim_fn;
-        const ctx = self.reclaim_ctx;
-        _ = std.c.pthread_mutex_unlock(&self.mu);
-
-        if (hook) |reclaim| {
-            reclaim(ctx, bytes);
-            _ = std.c.pthread_mutex_lock(&self.mu);
-            defer _ = std.c.pthread_mutex_unlock(&self.mu);
-            if (self.budget == 0) return Error.MemoryBudgetExceeded;
-            const next = std.math.add(u64, self.reserved, bytes) catch return Error.MemoryBudgetExceeded;
-            if (next <= self.budget) {
-                self.reserved = next;
-                return .{ .ledger = self, .bytes = bytes };
-            }
+    /// Reserves `bytes` for Metal residency wiring (`HoldContext.admitSlot`):
+    /// - When `charged == false` (unreserved slabs, arenas, `.managed_payload` weights):
+    ///   requires `reserved + wired_unreserved + bytes <= budget` AND `wired + bytes <= wired_limit`.
+    /// - When `charged == true` (`WrapEntry` windows of a shard already counted in `reserved`, N1):
+    ///   requires `wired + bytes <= wired_limit` (no double-count against `reserved`).
+    pub fn tryReserveWired(self: *MemoryLedger, bytes: u64, charged: bool) bool {
+        if (bytes == 0) return false;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (self.budget == 0) return false;
+        const next_wired = std.math.add(u64, self.wired, bytes) catch return false;
+        if (next_wired > self.wired_limit) return false;
+        if (!charged) {
+            const next_unres = std.math.add(u64, self.wired_unreserved, bytes) catch return false;
+            const next_total = std.math.add(u64, self.reserved, next_unres) catch return false;
+            if (next_total > self.budget) return false;
+            self.wired_unreserved = next_unres;
         }
-        return Error.MemoryBudgetExceeded;
+        self.wired = next_wired;
+        return true;
+    }
+
+    /// Releases `bytes` from Metal wired residency and bumps `epoch` so previously denied
+    /// callers re-probe headroom.
+    pub fn releaseWired(self: *MemoryLedger, bytes: u64, charged: bool) void {
+        if (bytes == 0) return;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        std.debug.assert(self.wired >= bytes);
+        self.wired -|= bytes;
+        if (!charged) {
+            std.debug.assert(self.wired_unreserved >= bytes);
+            self.wired_unreserved -|= bytes;
+        }
+        _ = self.epoch.fetchAdd(1, .release);
+    }
+
+    /// Updates `wired_limit` (must be `<= budget`); returns the previous `wired_limit`.
+    /// Bumps `epoch` when growing so denied/unwired slots re-probe.
+    pub fn setWiredLimit(self: *MemoryLedger, limit_bytes: u64) Error!u64 {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (limit_bytes > self.budget) return Error.MemoryBudgetExceeded;
+        const prev = self.wired_limit;
+        self.wired_limit = limit_bytes;
+        if (limit_bytes > prev) _ = self.epoch.fetchAdd(1, .release);
+        return prev;
     }
 
     /// Adds backend rounding excess to `reserved` in all build modes (P1-4, R6).
@@ -151,13 +270,15 @@ pub const MemoryLedger = struct {
     }
 
     /// Releases `bytes` from `reserved`: asserts in debug/safe builds if `bytes > reserved` and
-    /// saturates in release builds (Appendix D).
+    /// saturates in release builds (Appendix D). Bumps `epoch` so denied wired allocations
+    /// re-probe newly freed headroom.
     fn releaseReserved(self: *MemoryLedger, bytes: u64) void {
         if (bytes == 0) return;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         std.debug.assert(self.reserved >= bytes);
         self.reserved -|= bytes;
+        _ = self.epoch.fetchAdd(1, .release);
     }
 };
 
@@ -268,10 +389,11 @@ fn createFactsHeap(join_key: []const u8, profile_owned: quickdevice.DeviceProfil
         return Error.OutOfMemory;
     };
     const klen = @min(join_key.len, ent.join_key_buf.len);
+    const budget = effectiveBudget(&profile_owned);
     ent.* = .{
         .join_key_len = klen,
         .profile = profile_owned,
-        .ledger = MemoryLedger.init(if (profile_owned.present(.recommended_working_set_bytes)) profile_owned.recommended_working_set_bytes else 0),
+        .ledger = MemoryLedger.init(budget),
         .is_test = is_test,
     };
     @memcpy(ent.join_key_buf[0..klen], join_key[0..klen]);
