@@ -3355,15 +3355,15 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
         }
     }
     // Shrink-only exact pin on temporary `"routed in a follow-up"` entries across FS-1/FS-2/FS-D/FS-N:
-    // 6 OUT-W writer entries (#369) + 6 production raw path-op FS-N entries (#909).
-    try std.testing.expectEqual(@as(usize, 12), temp_follow_up_count);
+    // 6 OUT-W writer entries (#369); all 6 #909 FS-N raw path-op entries are now routed through fsopen.
+    try std.testing.expectEqual(@as(usize, 6), temp_follow_up_count);
 
-    // FS-N5 whole-repo extern gate invariants (35 allow rows after observe.zig + objc_pool.zig owner rows, 12 follow-up #909 rows, 4 owner rows).
+    // FS-N5 whole-repo extern gate invariants (19 allow rows after routing all #909 quickpack externs through fsopen, 0 follow-up rows, 4 owner rows).
     try std.testing.expectEqual(@as(usize, 1), fsn5_live.scope.len);
     try std.testing.expectEqualStrings("", fsn5_live.scope[0]);
     try std.testing.expect(!fsn5_live.include_tests);
     try std.testing.expectEqual(@as(usize, 4), fsn5_live.rule.extern_gate.owner_rows.len);
-    try std.testing.expectEqual(@as(usize, 35), fsn5_live.allow.len);
+    try std.testing.expectEqual(@as(usize, 19), fsn5_live.allow.len);
     var fsn5_follow_up_count: usize = 0;
     for (fsn5_live.allow) |al| {
         try std.testing.expect(al.name != null and al.name.?.len > 0);
@@ -3377,7 +3377,7 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
             try std.testing.expect(!containsIgnoreCase(al.remover, "follow-up"));
         }
     }
-    try std.testing.expectEqual(@as(usize, 12), fsn5_follow_up_count);
+    try std.testing.expectEqual(@as(usize, 0), fsn5_follow_up_count);
 
     // FS-N6 whole-repo inline asm gate invariants (include_tests = true, 0 owners, 0 allow rows).
     try std.testing.expectEqual(@as(usize, 1), fsn6_live.scope.len);
@@ -7154,6 +7154,56 @@ test "MEM-P1 / MEM-P1a / MEM-P1b / OG-2b MappedBacking: bans retired P1 memory n
         try zc.rules.checkBytes(a, "src/buffer.zig", bad_buf, &rows, NO_ALLOW, &st, &rep);
         try st.finalize(a, &rows, NO_ALLOW, &rep);
         try expectSingleFinding(&rep, "OG-2b", 3, 44, "MappedBacking.release");
+    }
+
+    // 5. MEM-P2 forbids retired Phase 2 GPU memory names outside tests.
+    const mem_p2 = findLiveRow("MEM-P2") orelse return error.MissingRow;
+    const p2_rows = [_]zc.Row{mem_p2};
+    for ([_][]const u8{
+        "pub fn f(b: anytype) void { _ = b.allocCovered; }\n",
+        "pub fn f(a: anytype) bool { return a.takeResidencyDirty(); }\n",
+        "pub fn f(a: anytype) bool { return a.evictFromResidency(); }\n",
+        "pub fn f(s: anytype) void { _ = s.makeResident(); }\n",
+        "pub fn f(s: anytype) void { _ = s.makeAllShardsResident(); }\n",
+        "pub fn f(w: anytype) void { _ = w.wrapExternalResident; }\n",
+    }) |bad_src| {
+        try expectCleanParse(a, bad_src);
+        var rep = try zc.checkSource(a, "src/foo.zig", bad_src, &p2_rows, NO_ALLOW);
+        defer rep.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
+        try std.testing.expectEqualStrings("MEM-P2", rep.findings.items[0].row_id);
+    }
+
+    // 6. MEM-P2a forbids `fallbackContext` outside its test-gated owner in src/lifecycle/hold.zig.
+    const mem_p2a = findLiveRow("MEM-P2a") orelse return error.MissingRow;
+    const p2a_rows = [_]zc.Row{mem_p2a};
+    {
+        var st = try zc.rules.RunState.init(a, &p2a_rows, NO_ALLOW);
+        defer st.deinit(a);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        try zc.rules.checkBytes(a, "src/lifecycle/hold.zig", "pub fn fallbackContext() usize { return 0; }\n", &p2a_rows, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "src/arena.zig", "pub fn f(h: anytype) usize { return h.fallbackContext(); }\n", &p2a_rows, NO_ALLOW, &st, &rep);
+        try st.finalize(a, &p2a_rows, NO_ALLOW, &rep);
+        try expectSingleFinding(&rep, "MEM-P2a", 1, 39, "f");
+    }
+
+    // 7. MEM-P2b forbids re-declaring bare fallback constructors in buffer/arena/weights/scheduler.zig.
+    const mem_p2b = findLiveRow("MEM-P2b") orelse return error.MissingRow;
+    const p2b_rows = [_]zc.Row{mem_p2b};
+    for ([_]struct { path: []const u8, src: []const u8 }{
+        .{ .path = "src/buffer.zig", .src = "pub const Buffer = struct { pub fn alloc() void {} };\n" },
+        .{ .path = "src/buffer.zig", .src = "pub const Buffer = struct { pub fn allocDomain() void {} };\n" },
+        .{ .path = "src/buffer.zig", .src = "pub const WrapCache = struct { pub fn initWithVTable() void {} };\n" },
+        .{ .path = "src/arena.zig", .src = "pub const Arena = struct { pub fn init() void {} };\n" },
+        .{ .path = "src/weights.zig", .src = "pub const AlignedWeightArena = struct { pub fn init() void {} };\n" },
+        .{ .path = "src/ext/scheduler.zig", .src = "pub const DoubleBufferedScheduler = struct { pub fn init() void {} };\n" },
+    }) |tc| {
+        try expectCleanParse(a, tc.src);
+        var rep = try zc.checkSource(a, tc.path, tc.src, &p2b_rows, NO_ALLOW);
+        defer rep.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
+        try std.testing.expectEqualStrings("MEM-P2b", rep.findings.items[0].row_id);
     }
 }
 

@@ -2697,9 +2697,10 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         }
     }
 
-    const proj_z = try gpa.dupeSentinel(u8, proj.root, 0);
-    defer gpa.free(proj_z);
-    if (std.c.chdir(proj_z.ptr) != 0) return error.IoFailed;
+    fsopen.changeDirPath(gpa, proj.root) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        else => return error.IoFailed,
+    };
 
     var proj_view_opt: ?activation.ScanView = if (proj.found)
         try fetcher.openScanView(gpa, io)

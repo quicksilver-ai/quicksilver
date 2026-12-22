@@ -781,13 +781,6 @@ pub const HoldContext = struct {
         self.owner_residency_commit.?(self.owner_queue_raw.?);
     }
 
-    /// Single-slot owner-teardown residency eviction (`remove` + `commit`, `#1121` G3).
-    pub fn evictSlotAtOwnerTeardown(self: *HoldContext, slot: *ResidencySlot) void {
-        if (self.evictSlotAtOwnerTeardownNoCommit(slot)) {
-            self.commitResidencyAtOwnerTeardown();
-        }
-    }
-
     /// Untrack and clear `slot` after owner-teardown eviction (called by `SlabPool.closeAndRelease`
     /// and `ConstRingCore.closeAndRelease` after `closeOwner()`).
     pub fn clearSlotAfterOwnerTeardown(self: *HoldContext, slot: *ResidencySlot) void {
@@ -1054,11 +1047,15 @@ pub const HoldContext = struct {
     }
 };
 
-/// Permanently valid static fallback `HoldContext` for callers without a `Context`
-/// (never destroyed or freed).
+/// Test-only static fallback `HoldContext` (compile error outside `builtin.is_test`, `#1121` P2).
 var g_fallback_hold_ctx: HoldContext = .{ .is_static = true };
 
 pub fn fallbackContext() *HoldContext {
+    comptime {
+        if (!builtin.is_test) {
+            @compileError("HoldContext.fallbackContext() may only be called in test builds");
+        }
+    }
     return &g_fallback_hold_ctx;
 }
 

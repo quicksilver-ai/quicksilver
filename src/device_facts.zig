@@ -327,7 +327,8 @@ pub const MemoryLedger = struct {
 
     /// Releases `bytes` from `reserved` (or `host_mapped_reserved` on discrete GPUs): asserts in
     /// debug/safe builds if `bytes > reserved` and saturates in release builds (Appendix D).
-    /// Bumps `epoch` so denied wired allocations re-probe newly freed headroom.
+    /// Bumps `epoch` when releasing from the device domain so denied wired allocations re-probe
+    /// newly freed device headroom (discrete `host_mapped` does not affect device `wired` checks).
     fn releaseReserved(self: *MemoryLedger, bytes: u64, domain: LeaseDomain) void {
         if (bytes == 0) return;
         _ = std.c.pthread_mutex_lock(&self.mu);

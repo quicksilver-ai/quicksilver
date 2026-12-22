@@ -566,6 +566,84 @@ def check_apt_version_pins(file, key_path, run_script, errs)
   end
 end
 
+# Workflows that intentionally keep specific paths on push-to-main only (never PR).
+# Shrink-only: every listed path must be present in on.push.paths and absent from on.pull_request.paths.
+ALLOWED_PUSH_ONLY_PATHS = {
+  # #941 (2026-12-20 CI ruling): quicktok.yml routes macOS runners, so root build files
+  # stay on push-to-main only rather than running macOS quicktok jobs on every build.zig PR.
+  "quicktok.yml" => ["build.zig", "build.zig.zon"].freeze,
+}.freeze
+
+def parse_trigger_path_list(file, key_path, raw, errs)
+  unless raw.is_a?(Array) && !raw.empty?
+    errs << "#{file}: #{key_path}: must be a non-empty list of path patterns"
+    return nil
+  end
+  seen = Set.new
+  raw.each_with_index do |item, idx|
+    unless item.is_a?(String) && !item.strip.empty?
+      errs << "#{file}: #{key_path}[#{idx}]: path pattern must be a non-empty string"
+      return nil
+    end
+    unless seen.add?(item)
+      errs << "#{file}: #{key_path}: duplicate path pattern #{item.inspect}"
+      return nil
+    end
+  end
+  seen
+end
+
+# Ensures any workflow declaring both `on.pull_request` and `on.push` keeps its path filters
+# in lockstep so PR CI cannot silently skip inputs that push-to-main compiles/tests (#1178).
+def check_trigger_path_parity(file, doc, errs)
+  on_map = doc["on"]
+  return unless on_map.is_a?(Hash)
+  return unless on_map.key?("pull_request") && on_map.key?("push")
+
+  pr_cfg = on_map["pull_request"]
+  push_cfg = on_map["push"]
+  pr_has_paths = pr_cfg.is_a?(Hash) && pr_cfg.key?("paths")
+  push_has_paths = push_cfg.is_a?(Hash) && push_cfg.key?("paths")
+  pr_has_ignore = pr_cfg.is_a?(Hash) && pr_cfg.key?("paths-ignore")
+  push_has_ignore = push_cfg.is_a?(Hash) && push_cfg.key?("paths-ignore")
+
+  if pr_has_ignore != push_has_ignore
+    errs << "#{file}: on.pull_request.paths-ignore and on.push.paths-ignore must both be present or both omitted"
+  elsif pr_has_ignore && push_has_ignore
+    pr_ig = parse_trigger_path_list(file, "on.pull_request.paths-ignore", pr_cfg["paths-ignore"], errs)
+    push_ig = parse_trigger_path_list(file, "on.push.paths-ignore", push_cfg["paths-ignore"], errs)
+    if pr_ig && push_ig && pr_ig != push_ig
+      errs << "#{file}: on.pull_request.paths-ignore differs from on.push.paths-ignore (pr-only=#{(pr_ig - push_ig).to_a.sort.inspect}, push-only=#{(push_ig - pr_ig).to_a.sort.inspect})"
+    end
+  end
+
+  if pr_has_paths != push_has_paths
+    errs << "#{file}: on.pull_request.paths and on.push.paths must both be present or both omitted"
+    return
+  end
+  return unless pr_has_paths && push_has_paths
+
+  pr_set = parse_trigger_path_list(file, "on.pull_request.paths", pr_cfg["paths"], errs)
+  push_set = parse_trigger_path_list(file, "on.push.paths", push_cfg["paths"], errs)
+  return unless pr_set && push_set
+
+  pr_only = (pr_set - push_set).to_a.sort
+  unless pr_only.empty?
+    errs << "#{file}: on.pull_request.paths contains pattern(s) missing from on.push.paths: #{pr_only.inspect}"
+  end
+
+  push_only = (push_set - pr_set).to_a.sort
+  allowed = (ALLOWED_PUSH_ONLY_PATHS[File.basename(file)] || []).sort
+  unexpected = push_only - allowed
+  unless unexpected.empty?
+    errs << "#{file}: on.pull_request.paths omits pattern(s) present in on.push.paths: #{unexpected.inspect}"
+  end
+  stale = allowed - push_only
+  unless stale.empty?
+    errs << "#{file}: ALLOWED_PUSH_ONLY_PATHS entry for #{File.basename(file)} is stale (not push-only): #{stale.inspect}"
+  end
+end
+
 def check_workflow(file, doc, names, pins, errs)
   unless doc.is_a?(Hash)
     errs << "#{file}: root: must be a mapping"
@@ -573,6 +651,7 @@ def check_workflow(file, doc, names, pins, errs)
   end
   expression_key_errors(file, doc, "", errs)
   check_env_map(file, "root", doc["env"], errs) if doc.key?("env")
+  check_trigger_path_parity(file, doc, errs)
 
   wf_run = if doc.key?("defaults")
              run_mapping(file, "defaults", doc["defaults"], errs)

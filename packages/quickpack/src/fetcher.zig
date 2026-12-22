@@ -28,18 +28,6 @@ const tools = @import("tools.zig");
 
 const Allocator = std.mem.Allocator;
 
-const c_sys = struct {
-    extern "c" fn realpath(path: [*:0]const u8, resolved_path: ?[*]u8) ?[*:0]u8;
-    extern "c" fn free(ptr: ?*anyopaque) void;
-    extern "c" fn rmdir(path: [*:0]const u8) c_int;
-    extern "c" fn rename(oldpath: [*:0]const u8, newpath: [*:0]const u8) c_int;
-    extern "c" fn unlinkat(dirfd: c_int, pathname: [*:0]const u8, flags: c_int) c_int;
-    extern "c" fn fchmod(fd: c_int, mode: std.c.mode_t) c_int;
-    extern "c" fn fchmodat(dirfd: c_int, pathname: [*:0]const u8, mode: std.c.mode_t, flags: c_int) c_int;
-};
-
-const AT_REMOVEDIR: c_int = if (builtin.os.tag == .linux) std.os.linux.AT.REMOVEDIR else std.c.AT.REMOVEDIR;
-
 var staging_counter: u64 = 0;
 
 pub const FetchError = error{
@@ -446,17 +434,8 @@ const AdmitChild = struct {
     kind: fsopen.Kind,
 };
 
-fn unlinkatWithWritableParent(dir_fd: fsopen.Fd, name_z: [*:0]const u8, flags: c_int) FetchError!void {
-    if (c_sys.unlinkat(dir_fd, name_z, flags) == 0) return;
-    const err = std.posix.errno(@as(c_int, -1));
-    if (err == .ACCES or err == .PERM) {
-        const st = fsopen.fstatFd(dir_fd) catch return FetchError.IoFailed;
-        const orig_mode: std.c.mode_t = @intCast(st.mode & 0o7777);
-        if (c_sys.fchmod(dir_fd, orig_mode | 0o700) != 0) return FetchError.IoFailed;
-        defer _ = c_sys.fchmod(dir_fd, orig_mode);
-        if (c_sys.unlinkat(dir_fd, name_z, flags) == 0) return;
-    }
-    return FetchError.IoFailed;
+fn unlinkatWithWritableParent(dir_fd: fsopen.Fd, name_z: [:0]const u8, remove_dir: bool) FetchError!void {
+    fsopen.unlinkWithWritableParentAtZ(dir_fd, name_z, remove_dir) catch return FetchError.IoFailed;
 }
 
 fn removeEntryAt(
@@ -470,7 +449,7 @@ fn removeEntryAt(
     const name_z = try allocator.dupeSentinel(u8, name, 0);
     defer allocator.free(name_z);
     if (kind != .directory) {
-        return unlinkatWithWritableParent(dir_fd, name_z.ptr, 0);
+        return unlinkatWithWritableParent(dir_fd, name_z, false);
     }
 
     var sub = fsopen.openDirBeneath(allocator, dir_fd, name) catch |err| switch (err) {
@@ -478,14 +457,14 @@ fn removeEntryAt(
             // Confirm entry is still a non-symlink directory before relaxing mode to remove it.
             const st = fsopen.statNoFollow(allocator, dir_fd, name) catch |e| return hashMapFsErr(e);
             if (st.kind != .directory) return FetchError.PathEscape;
-            if (c_sys.fchmodat(dir_fd, name_z.ptr, 0o700, 0) != 0) return FetchError.IoFailed;
+            fsopen.chmodAtZ(dir_fd, name_z, 0o700) catch return FetchError.IoFailed;
             break :blk_chmod fsopen.openDirBeneath(allocator, dir_fd, name) catch |e| return hashMapFsErr(e);
         },
         else => return hashMapFsErr(err),
     };
     {
         defer sub.close();
-        _ = c_sys.fchmod(sub.fd, 0o700);
+        fsopen.tryChmodFd(sub.fd, 0o700);
         var children: std.ArrayListUnmanaged(AdmitChild) = .empty;
         defer {
             for (children.items) |c| allocator.free(c.name);
@@ -504,7 +483,7 @@ fn removeEntryAt(
             try removeEntryAt(allocator, sub.fd, child.name, child.kind, depth + 1);
         }
     }
-    try unlinkatWithWritableParent(dir_fd, name_z.ptr, AT_REMOVEDIR);
+    try unlinkatWithWritableParent(dir_fd, name_z, true);
 }
 
 fn admitTreeFdRec(
@@ -860,11 +839,10 @@ pub fn pathMode(allocator: Allocator, path: []const u8) ?u32 {
 }
 
 pub fn realpathAlloc(allocator: Allocator, path: []const u8) FetchError![]u8 {
-    const path_z = try allocator.dupeSentinel(u8, path, 0);
-    defer allocator.free(path_z);
-    const resolved_ptr = c_sys.realpath(path_z.ptr, null) orelse return FetchError.PathEscape;
-    defer c_sys.free(@ptrCast(resolved_ptr));
-    return try allocator.dupe(u8, std.mem.span(resolved_ptr));
+    return fsopen.canonicalPath(allocator, path) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return FetchError.OutOfMemory,
+        else => return FetchError.PathEscape,
+    };
 }
 
 fn isStrictlyInside(child: []const u8, parent: []const u8) bool {
@@ -1019,15 +997,16 @@ fn scanPackage(
 }
 
 fn restrictStagingMode(allocator: Allocator, path: []const u8) FetchError!void {
-    const path_z = try allocator.dupeSentinel(u8, path, 0);
-    defer allocator.free(path_z);
-    if (std.c.chmod(path_z.ptr, 0o700) != 0) return FetchError.IoFailed;
+    fsopen.chmodDirPath(allocator, path, 0o700) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return FetchError.OutOfMemory,
+        else => return FetchError.IoFailed,
+    };
 }
 
 fn pruneEmptyDir(allocator: Allocator, path: []const u8) void {
     const path_z = allocator.dupeSentinel(u8, path, 0) catch return;
     defer allocator.free(path_z);
-    _ = c_sys.rmdir(path_z.ptr);
+    _ = fsopen.tryRemoveEmptyDirAtZ(fsopen.CWD, path_z);
 }
 
 /// Atomically writes attribution notices via `fsopen.replaceFile` without following
@@ -1980,7 +1959,7 @@ fn moveCheckoutInto(
     defer allocator.free(src_z);
     const dst_z = try allocator.dupeSentinel(u8, install_rel, 0);
     defer allocator.free(dst_z);
-    if (c_sys.rename(src_z.ptr, dst_z.ptr) != 0) return FetchError.IoFailed;
+    fsopen.renameAtZ(fsopen.CWD, src_z, fsopen.CWD, dst_z) catch return FetchError.IoFailed;
     verified.moved = true;
 }
 
@@ -5962,7 +5941,7 @@ pub fn installTransactional(
             return storeErr(store.OpenError.IoFailed);
         };
         if (stale_notices != null) {
-            try unlinkatWithWritableParent(stage_store.fd, "THIRD_PARTY_NOTICES.md", 0);
+            try unlinkatWithWritableParent(stage_store.fd, "THIRD_PARTY_NOTICES.md", false);
         }
     }
 
