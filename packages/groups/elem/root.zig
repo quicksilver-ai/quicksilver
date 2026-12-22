@@ -124,7 +124,9 @@ pub const REDUCE_TILE_ENTRIES = [_][:0]const u8{
     "qs_argmax_axis_i32",
     "qs_cum_axis_f32",
     "qs_cum_axis_bf16",
+    "qs_cum_axis_f16",
     "qs_cum_axis_i32",
+    "qs_cum_axis_u64",
 };
 
 pub const INDEX_SORT_QUANT_ENTRIES = [_][:0]const u8{
@@ -149,6 +151,10 @@ pub const INDEX_SORT_QUANT_ENTRIES = [_][:0]const u8{
     "qs_bitonic_step_global",
     "qs_bitonic_local_block",
     "qs_bitonic_extract",
+    "qs_argsort_small_64",
+    "qs_bitonic_init_64",
+    "qs_bitonic_step_global_64",
+    "qs_bitonic_local_block_64",
     "qs_quantize_affine_f32",
     "qs_dequantize_affine_bf16",
     "qs_dequantize_affine_f32",
