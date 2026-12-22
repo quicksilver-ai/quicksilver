@@ -399,16 +399,44 @@ test "manifest: ple_ngram_table.json descriptor parses and validates digests" {
     );
 }
 
-test "safetensors_meta (#395): single-owner constants and exhaustive DTypeTag parse/name round-trip" {
+test "safetensors_meta (#395): single-owner constants and exhaustive DTypeTag literal table" {
     try std.testing.expectEqual(@as(usize, 64 * 1024 * 1024), safetensors_meta.MAX_HEADER_BYTES);
     try std.testing.expectEqual(@as(usize, 8), safetensors_meta.MAX_DIMS);
     try std.testing.expectEqual(@as(usize, 64 * 1024 * 1024), safetensors_meta.MAX_INDEX_BYTES);
     try std.testing.expectEqualStrings("model.safetensors.index.json", safetensors_meta.INDEX_FILENAME);
     try std.testing.expectEqualStrings("model.safetensors", safetensors_meta.SINGLE_MODEL_FILENAME);
 
+    const expected_tags = [_]struct { tag: safetensors_meta.DTypeTag, name: []const u8, bytes: usize }{
+        .{ .tag = .bool_, .name = "BOOL", .bytes = 1 },
+        .{ .tag = .uint8, .name = "U8", .bytes = 1 },
+        .{ .tag = .int8, .name = "I8", .bytes = 1 },
+        .{ .tag = .uint16, .name = "U16", .bytes = 2 },
+        .{ .tag = .int16, .name = "I16", .bytes = 2 },
+        .{ .tag = .float16, .name = "F16", .bytes = 2 },
+        .{ .tag = .bfloat16, .name = "BF16", .bytes = 2 },
+        .{ .tag = .f8_e4m3, .name = "F8_E4M3", .bytes = 1 },
+        .{ .tag = .f8_e5m2, .name = "F8_E5M2", .bytes = 1 },
+        .{ .tag = .uint32, .name = "U32", .bytes = 4 },
+        .{ .tag = .int32, .name = "I32", .bytes = 4 },
+        .{ .tag = .float32, .name = "F32", .bytes = 4 },
+        .{ .tag = .uint64, .name = "U64", .bytes = 8 },
+        .{ .tag = .int64, .name = "I64", .bytes = 8 },
+        .{ .tag = .float64, .name = "F64", .bytes = 8 },
+    };
+    try std.testing.expectEqual(std.enums.values(safetensors_meta.DTypeTag).len, expected_tags.len);
+
     for (std.enums.values(safetensors_meta.DTypeTag)) |tag| {
-        try std.testing.expectEqual(@as(?safetensors_meta.DTypeTag, tag), safetensors_meta.DTypeTag.parse(tag.name()));
-        try std.testing.expect(tag.byteSize() >= 1 and tag.byteSize() <= 8);
+        var matched = false;
+        for (expected_tags) |row| {
+            if (row.tag == tag) {
+                try std.testing.expectEqualStrings(row.name, tag.name());
+                try std.testing.expectEqual(row.bytes, tag.byteSize());
+                try std.testing.expectEqual(@as(?safetensors_meta.DTypeTag, tag), safetensors_meta.DTypeTag.parse(row.name));
+                matched = true;
+                break;
+            }
+        }
+        try std.testing.expect(matched);
     }
     try std.testing.expect(safetensors_meta.DTypeTag.parse("") == null);
     try std.testing.expect(safetensors_meta.DTypeTag.parse("bf16") == null);

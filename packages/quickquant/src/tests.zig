@@ -574,9 +574,36 @@ test "quickquant (#395): safetensors constants and dtype facts match quickformat
         try std.testing.expectEqual(@as(?usize, tag.byteSize()), qq.safetensors_writer.dtypeByteSize(tag.name()));
     }
 
-    // Every core DType maps to the identical byte size in quickformats.DTypeTag.
+    // Every core DType maps to the exact literal Safetensors dtype string from main's old
+    // `safetensorsDTypeName` switch and identical byte size in quickformats.DTypeTag.
+    // Note: `qs.DType` has no member without a Safetensors name (both old and new mappings
+    // are exhaustive switches over all 12 `qs.DType` variants; no fallback exists).
+    const expected_dtype_names = [_]struct { dt: qs.DType, name: []const u8 }{
+        .{ .dt = .bool_, .name = "BOOL" },
+        .{ .dt = .uint8, .name = "U8" },
+        .{ .dt = .uint16, .name = "U16" },
+        .{ .dt = .uint32, .name = "U32" },
+        .{ .dt = .uint64, .name = "U64" },
+        .{ .dt = .int8, .name = "I8" },
+        .{ .dt = .int16, .name = "I16" },
+        .{ .dt = .int32, .name = "I32" },
+        .{ .dt = .int64, .name = "I64" },
+        .{ .dt = .float16, .name = "F16" },
+        .{ .dt = .float32, .name = "F32" },
+        .{ .dt = .bfloat16, .name = "BF16" },
+    };
+    try std.testing.expectEqual(std.enums.values(qs.DType).len, expected_dtype_names.len);
     for (std.enums.values(qs.DType)) |dt| {
         const tag = qs.types.dtypeToTag(dt);
+        var matched = false;
+        for (expected_dtype_names) |row| {
+            if (row.dt == dt) {
+                try std.testing.expectEqualStrings(row.name, tag.name());
+                matched = true;
+                break;
+            }
+        }
+        try std.testing.expect(matched);
         try std.testing.expectEqual(dt.byteSize(), tag.byteSize());
         try std.testing.expectEqual(@as(?qs.DType, dt), qs.weights.dtypeTagToDType(tag));
     }
