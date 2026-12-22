@@ -770,7 +770,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
             chk.src.ptr,
             chk.src.len,
             ctx.dev.info.api_version,
-            @backingInt(chk.mode),
+            @intFromEnum(chk.mode),
         ));
         checks_run += 1;
     }
@@ -786,7 +786,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         core_b.msl_source.?.ptr,
         core_b.msl_source.?.len,
         ctx.dev.info.api_version,
-        @backingInt(qs.types.MathMode.precise),
+        @intFromEnum(qs.types.MathMode.precise),
     ));
     checks_run += 1;
 
@@ -797,7 +797,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         tr_b.msl_source.?.ptr,
         tr_b.msl_source.?.len,
         ctx.dev.info.api_version,
-        @backingInt(qs.types.MathMode.mlx_safe),
+        @intFromEnum(qs.types.MathMode.mlx_safe),
     ));
     checks_run += 1;
 
@@ -814,7 +814,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         fmt_msl.ptr,
         fmt_msl.len,
         ctx.dev.info.api_version,
-        @backingInt(qs.types.MathMode.precise),
+        @intFromEnum(qs.types.MathMode.precise),
     ));
     checks_run += 1;
 
@@ -830,7 +830,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         fmt_quant_msl.ptr,
         fmt_quant_msl.len,
         ctx.dev.info.api_version,
-        @backingInt(qs.types.MathMode.precise),
+        @intFromEnum(qs.types.MathMode.precise),
     ));
     checks_run += 1;
 
@@ -846,7 +846,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         smoke_msl.ptr,
         smoke_msl.len,
         ctx.dev.info.api_version,
-        @backingInt(qs.types.MathMode.precise),
+        @intFromEnum(qs.types.MathMode.precise),
     ));
     checks_run += 1;
 
@@ -864,7 +864,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
             accum_src.ptr,
             accum_src.len,
             ctx.dev.info.api_version,
-            @backingInt(mode),
+            @intFromEnum(mode),
         ));
         checks_run += 1;
     }
@@ -894,7 +894,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
                     chk.src.ptr,
                     chk.src.len,
                     ctx.dev.info.api_version,
-                    @backingInt(mode),
+                    @intFromEnum(mode),
                 ));
                 checks_run += 1;
             }
@@ -925,7 +925,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
                 u.source.ptr,
                 u.source.len,
                 ctx.dev.info.api_version,
-                @backingInt(rt_mode),
+                @intFromEnum(rt_mode),
             ));
             checks_run += 1;
             expected_checks += 1;
@@ -940,21 +940,21 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         fusion_gen.smoke_map_identity_metal_msl.ptr,
         fusion_gen.smoke_map_identity_metal_msl.len,
         ctx.dev.info.api_version,
-        @backingInt(fusion_gen.smoke_map_identity_metal_math_mode),
+        @intFromEnum(fusion_gen.smoke_map_identity_metal_math_mode),
     ));
     try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
         ctx.dev.raw,
         fusion_gen.wave2_silu_bf16_metal_msl.ptr,
         fusion_gen.wave2_silu_bf16_metal_msl.len,
         ctx.dev.info.api_version,
-        @backingInt(fusion_gen.wave2_silu_bf16_metal_math_mode),
+        @intFromEnum(fusion_gen.wave2_silu_bf16_metal_math_mode),
     ));
     try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
         ctx.dev.raw,
         fusion_gen.wave2_moe_weighted_gather_reduce_metal_msl.ptr,
         fusion_gen.wave2_moe_weighted_gather_reduce_metal_msl.len,
         ctx.dev.info.api_version,
-        @backingInt(fusion_gen.wave2_moe_weighted_gather_reduce_metal_math_mode),
+        @intFromEnum(fusion_gen.wave2_moe_weighted_gather_reduce_metal_math_mode),
     ));
     if (has_nax) {
         try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
@@ -962,35 +962,35 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
             fusion_gen.nax_gemm_i8_b256f_bf16_metal_msl.ptr,
             fusion_gen.nax_gemm_i8_b256f_bf16_metal_msl.len,
             ctx.dev.info.api_version,
-            @backingInt(fusion_gen.nax_gemm_i8_b256f_bf16_metal_math_mode),
+            @intFromEnum(fusion_gen.nax_gemm_i8_b256f_bf16_metal_math_mode),
         ));
         try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
             ctx.dev.raw,
             fusion_gen.nax_bf16_gemm_nt_bf16_metal_msl.ptr,
             fusion_gen.nax_bf16_gemm_nt_bf16_metal_msl.len,
             ctx.dev.info.api_version,
-            @backingInt(fusion_gen.nax_bf16_gemm_nt_bf16_metal_math_mode),
+            @intFromEnum(fusion_gen.nax_bf16_gemm_nt_bf16_metal_math_mode),
         ));
         try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
             ctx.dev.raw,
             fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_msl.ptr,
             fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_msl.len,
             ctx.dev.info.api_version,
-            @backingInt(fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_math_mode),
+            @intFromEnum(fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_math_mode),
         ));
         try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
             ctx.dev.raw,
             fusion_gen.nax_bf16_gemm_mxfp4_split_bf16_metal_msl.ptr,
             fusion_gen.nax_bf16_gemm_mxfp4_split_bf16_metal_msl.len,
             ctx.dev.info.api_version,
-            @backingInt(fusion_gen.nax_bf16_gemm_mxfp4_split_bf16_metal_math_mode),
+            @intFromEnum(fusion_gen.nax_bf16_gemm_mxfp4_split_bf16_metal_math_mode),
         ));
         try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
             ctx.dev.raw,
             fusion_gen.nax_int8_gemm_mxfp4_split_bf16_metal_msl.ptr,
             fusion_gen.nax_int8_gemm_mxfp4_split_bf16_metal_msl.len,
             ctx.dev.info.api_version,
-            @backingInt(fusion_gen.nax_int8_gemm_mxfp4_split_bf16_metal_math_mode),
+            @intFromEnum(fusion_gen.nax_int8_gemm_mxfp4_split_bf16_metal_math_mode),
         ));
     }
 
@@ -1015,7 +1015,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         inline_msl.ptr,
         inline_msl.len,
         ctx.dev.info.api_version,
-        @backingInt(qs.types.MathMode.precise),
+        @intFromEnum(qs.types.MathMode.precise),
     ));
     checks_run += 1;
     try std.testing.expectEqual(misses_before, mc.qs_library_precompiled_miss_count());
@@ -1051,7 +1051,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
             kg_ops.MATMUL_MSL.ptr,
             kg_ops.MATMUL_MSL.len,
             ctx.dev.info.api_version,
-            @backingInt(tc.mode),
+            @intFromEnum(tc.mode),
         ));
 
         if (has_nax) {
@@ -1062,7 +1062,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 qs.ops.NAX_OPS_MSL.ptr,
                 qs.ops.NAX_OPS_MSL.len,
                 ctx.dev.info.api_version,
-                @backingInt(tc.mode),
+                @intFromEnum(tc.mode),
             ));
 
             const p_thin = try qs.mlx_nax_gemm.getThinPsoForTest(ctx.dev, &ctx.pipelines, "qs_mlx_gemm_thin_nax_nt_sn1_bf16");
@@ -1072,7 +1072,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 qs.mlx_nax_gemm.THIN_SOURCE.ptr,
                 qs.mlx_nax_gemm.THIN_SOURCE.len,
                 ctx.dev.info.api_version,
-                @backingInt(tc.mode),
+                @intFromEnum(tc.mode),
             ));
 
             const p_qmm = try qs.mlx_nax_qmm.getPsoForTest(ctx.dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_fast_bf16");
@@ -1082,7 +1082,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 qs.mlx_nax_qmm.SOURCE.ptr,
                 qs.mlx_nax_qmm.SOURCE.len,
                 ctx.dev.info.api_version,
-                @backingInt(tc.mode),
+                @intFromEnum(tc.mode),
             ));
 
             const p_qmm_ops = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax");
@@ -1092,7 +1092,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 qs.ops.NAX_OPS_MSL.ptr,
                 qs.ops.NAX_OPS_MSL.len,
                 ctx.dev.info.api_version,
-                @backingInt(tc.mode),
+                @intFromEnum(tc.mode),
             ));
 
             const p_sdpa = try qs.mlx_nax_sdpa.getPsoForTest(ctx.dev, &ctx.pipelines, "qs_mlx_attn_split_nax_bf16_d256");
@@ -1102,7 +1102,7 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 qs.mlx_nax_sdpa.SOURCE.ptr,
                 qs.mlx_nax_sdpa.SOURCE.len,
                 ctx.dev.info.api_version,
-                @backingInt(tc.mode),
+                @intFromEnum(tc.mode),
             ));
         }
     }
@@ -1241,7 +1241,7 @@ test "gpu: fc-specialize T1-T5 and function-constant specialization across MSL, 
         fc_probe_msl.ptr,
         fc_probe_msl.len,
         ctx.dev.info.api_version,
-        @backingInt(qs.MathMode.fast),
+        @intFromEnum(qs.MathMode.fast),
     ));
 
     try std.testing.expectError(
@@ -1253,6 +1253,6 @@ test "gpu: fc-specialize T1-T5 and function-constant specialization across MSL, 
         fc_probe_msl.ptr,
         fc_probe_msl.len,
         ctx.dev.info.api_version,
-        @backingInt(qs.MathMode.fast),
+        @intFromEnum(qs.MathMode.fast),
     ));
 }

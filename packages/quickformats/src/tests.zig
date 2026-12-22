@@ -3,7 +3,7 @@
 //! - FWHT-256 involution & 256-point orthonormal scaling
 //! - GGUF v3 binary writer and v2/v3 reader round-trip, bounds validation, and metadata error paths
 //! - Scalar BF16 / OCP FP8 / FP6 / FP4 codecs
-//! - All 28 format CPU reference `quantizeRow`/`dequantizeRow` & `repackRowWithScratch` codecs
+//! - All 27 format CPU reference `quantizeRow`/`dequantizeRow` & `repackRowWithScratch` codecs
 //! - Edge cases: AWQ single-sign/constant blocks, subnormal scales, zero blocks
 //! - Scalar grid parameters (`grid.computeBlockParams` / `grid.quantizeScalar`)
 //! - CPU row decoder (`WeightPlan`) to BF16 and symmetric grouped INT8
@@ -271,7 +271,7 @@ test "quickformats.codecs: exhaustive exact OCP FP8 E4M3, FP8 E5M2, FP6 E3M2, an
     }
 }
 
-test "quickformats.codecs: ALL 28 formats match golden SHA-256 bytes" {
+test "quickformats.codecs: ALL 27 formats match pre-move main golden SHA-256 bytes" {
     var x: [512]f32 = undefined;
     var rng: u64 = 0x5153_5155_414e_5431;
     for (0..512) |i| {
@@ -349,7 +349,7 @@ test "quickformats.codecs: ALL 28 formats match golden SHA-256 bytes" {
     }
 }
 
-test "quickformats.codecs: ALL 28 formats quantizeRow/dequantizeRow round-trip quality" {
+test "quickformats.codecs: ALL 27 formats quantizeRow/dequantizeRow round-trip quality" {
     var x: [512]f32 = undefined;
     var rng: u64 = 0x5153_5155_414e_5431;
     for (0..512) |i| {
@@ -727,7 +727,8 @@ test "quickformats.detect: manifest exact format names, int8_sym checks, mxfp4 b
         ;
         var hdr = try qf.parseHeaderJson(a, st_json, 336);
         defer hdr.deinit();
-        var ov = try qf.manifest.parseOverrides(a,
+        var ov = try qf.manifest.parseOverrides(
+            a,
             \\{
             \\  "a.weight": {"format": "gptq", "storage": "interleaved_blocks"},
             \\  "b.weight": {"format": "fp4", "storage": "interleaved_blocks"}
@@ -751,7 +752,8 @@ test "quickformats.detect: manifest exact format names, int8_sym checks, mxfp4 b
         ;
         var hdr = try qf.parseHeaderJson(a, st_json, 544);
         defer hdr.deinit();
-        var ov = try qf.manifest.parseOverrides(a,
+        var ov = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "int8_sym", "storage": "split_tensors", "group_size": 32, "scale_dtype": "f32", "zero_point": "symmetric", "transform": "none", "pack_order": "default"}}
         );
         defer ov.deinit();
@@ -771,7 +773,8 @@ test "quickformats.detect: manifest exact format names, int8_sym checks, mxfp4 b
         ;
         var hdr_bad = try qf.parseHeaderJson(a, st_bad, 292);
         defer hdr_bad.deinit();
-        var ov = try qf.manifest.parseOverrides(a,
+        var ov = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "int8_sym", "storage": "split_tensors", "group_size": 32, "scale_dtype": "f32", "zero_point": "symmetric", "transform": "none", "pack_order": "default"}}
         );
         defer ov.deinit();
@@ -807,7 +810,8 @@ test "quickformats.detect: manifest exact format names, int8_sym checks, mxfp4 b
         ;
         var hdr = try qf.parseHeaderJson(a, st_json, 288);
         defer hdr.deinit();
-        var ov = try qf.manifest.parseOverrides(a,
+        var ov = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "int8_sym", "storage": "split_tensors", "group_size": 32, "scale_dtype": "bf16", "zero_point": "symmetric", "transform": "none", "pack_order": "default"}}
         );
         defer ov.deinit();
@@ -827,7 +831,8 @@ test "quickformats.detect: manifest exact format names, int8_sym checks, mxfp4 b
         ;
         var hdr_bad = try qf.parseHeaderJson(a, st_bad, 72);
         defer hdr_bad.deinit();
-        var ov = try qf.manifest.parseOverrides(a,
+        var ov = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "mxfp4", "storage": "split_tensors", "group_size": 32, "scale_dtype": "e8m0", "zero_point": "none", "transform": "none", "pack_order": "default"}}
         );
         defer ov.deinit();
@@ -863,7 +868,8 @@ test "quickformats.detect: manifest exact format names, int8_sym checks, mxfp4 b
         var hdr = try qf.parseHeaderJson(a, st_json, 136);
         defer hdr.deinit();
 
-        var ov_no_storage = try qf.manifest.parseOverrides(a,
+        var ov_no_storage = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "mxfp4", "group_size": 32, "scale_dtype": "e8m0", "zero_point": "none", "transform": "none", "pack_order": "default"}}
         );
         defer ov_no_storage.deinit();
@@ -871,7 +877,8 @@ test "quickformats.detect: manifest exact format names, int8_sym checks, mxfp4 b
         defer r1.deinit();
         try std.testing.expect(hasDiag(r1.diagnostics, "w.weight", "storage"));
 
-        var ov_no_gs = try qf.manifest.parseOverrides(a,
+        var ov_no_gs = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "mxfp4", "storage": "split_tensors", "scale_dtype": "e8m0", "zero_point": "none", "transform": "none", "pack_order": "default"}}
         );
         defer ov_no_gs.deinit();
@@ -879,7 +886,8 @@ test "quickformats.detect: manifest exact format names, int8_sym checks, mxfp4 b
         defer r2.deinit();
         try std.testing.expect(hasDiag(r2.diagnostics, "w.weight", "group_size"));
 
-        var ov_ok = try qf.manifest.parseOverrides(a,
+        var ov_ok = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "mxfp4", "storage": "split_tensors", "group_size": 32, "scale_dtype": "e8m0", "zero_point": "none", "transform": "none", "pack_order": "default"}}
         );
         defer ov_ok.deinit();
@@ -898,7 +906,8 @@ test "quickformats.detect: manifest exact format names, int8_sym checks, mxfp4 b
         ;
         var hdr_bad = try qf.parseHeaderJson(a, st_bad, 70);
         defer hdr_bad.deinit();
-        var ov_bad = try qf.manifest.parseOverrides(a,
+        var ov_bad = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "mxfp4", "storage": "interleaved_blocks", "scale_dtype": "e8m0", "zero_point": "none", "transform": "none", "pack_order": "default"}}
         );
         defer ov_bad.deinit();
@@ -913,7 +922,8 @@ test "quickformats.detect: manifest exact format names, int8_sym checks, mxfp4 b
         var hdr_ok = try qf.parseHeaderJson(a, st_ok, 68);
         defer hdr_ok.deinit();
 
-        var ov_default = try qf.manifest.parseOverrides(a,
+        var ov_default = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "mxfp4", "storage": "interleaved_blocks", "scale_dtype": "e8m0", "zero_point": "none", "transform": "none", "pack_order": "default"}}
         );
         defer ov_default.deinit();
@@ -925,7 +935,8 @@ test "quickformats.detect: manifest exact format names, int8_sym checks, mxfp4 b
         try std.testing.expect(wd_def.encoding.precision_sensitive);
         try std.testing.expect(wd_def.encoding.canDecodeCpu());
 
-        var ov_gemv = try qf.manifest.parseOverrides(a,
+        var ov_gemv = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "mxfp4", "storage": "interleaved_blocks", "scale_dtype": "e8m0", "zero_point": "none", "transform": "none", "pack_order": "gemv"}}
         );
         defer ov_gemv.deinit();
@@ -1338,61 +1349,17 @@ test "quickformats.collections: uniformity checks every Encoding field, duplicat
     // Every single Encoding field mutated on expert 1 must report expert 1's tensor and exact field name.
     const MutCase = struct { field: []const u8, enc: qf.Encoding };
     const mut_cases = [_]MutCase{
-        .{ .field = "format", .enc = blk: {
-            var e = base_enc;
-            e.format = .{ .quant = .mxfp8_e4m3 };
-            break :blk e;
-        } },
-        .{ .field = "storage", .enc = blk: {
-            var e = base_enc;
-            e.storage = .interleaved_blocks;
-            break :blk e;
-        } },
-        .{ .field = "orientation", .enc = blk: {
-            var e = base_enc;
-            e.orientation = .col_major_nn;
-            break :blk e;
-        } },
-        .{ .field = "group_size", .enc = blk: {
-            var e = base_enc;
-            e.group_size = 64;
-            break :blk e;
-        } },
-        .{ .field = "block_m", .enc = blk: {
-            var e = base_enc;
-            e.block_m = 32;
-            break :blk e;
-        } },
-        .{ .field = "scale_layout", .enc = blk: {
-            var e = base_enc;
-            e.scale_layout = .per_row;
-            break :blk e;
-        } },
-        .{ .field = "scale_dtype", .enc = blk: {
-            var e = base_enc;
-            e.scale_dtype = .f32;
-            break :blk e;
-        } },
-        .{ .field = "zero_point", .enc = blk: {
-            var e = base_enc;
-            e.zero_point = .symmetric;
-            break :blk e;
-        } },
-        .{ .field = "transform", .enc = blk: {
-            var e = base_enc;
-            e.transform = .fwht_256;
-            break :blk e;
-        } },
-        .{ .field = "pack_order", .enc = blk: {
-            var e = base_enc;
-            e.pack_order = .gemv;
-            break :blk e;
-        } },
-        .{ .field = "precision_sensitive", .enc = blk: {
-            var e = base_enc;
-            e.precision_sensitive = false;
-            break :blk e;
-        } },
+        .{ .field = "format", .enc = blk: { var e = base_enc; e.format = .{ .quant = .mxfp8_e4m3 }; break :blk e; } },
+        .{ .field = "storage", .enc = blk: { var e = base_enc; e.storage = .interleaved_blocks; break :blk e; } },
+        .{ .field = "orientation", .enc = blk: { var e = base_enc; e.orientation = .col_major_nn; break :blk e; } },
+        .{ .field = "group_size", .enc = blk: { var e = base_enc; e.group_size = 64; break :blk e; } },
+        .{ .field = "block_m", .enc = blk: { var e = base_enc; e.block_m = 32; break :blk e; } },
+        .{ .field = "scale_layout", .enc = blk: { var e = base_enc; e.scale_layout = .per_row; break :blk e; } },
+        .{ .field = "scale_dtype", .enc = blk: { var e = base_enc; e.scale_dtype = .f32; break :blk e; } },
+        .{ .field = "zero_point", .enc = blk: { var e = base_enc; e.zero_point = .symmetric; break :blk e; } },
+        .{ .field = "transform", .enc = blk: { var e = base_enc; e.transform = .fwht_256; break :blk e; } },
+        .{ .field = "pack_order", .enc = blk: { var e = base_enc; e.pack_order = .gemv; break :blk e; } },
+        .{ .field = "precision_sensitive", .enc = blk: { var e = base_enc; e.precision_sensitive = false; break :blk e; } },
     };
     comptime {
         if (mut_cases.len != @typeInfo(qf.Encoding).@"struct".field_names.len) {
@@ -1510,51 +1477,15 @@ test "quickformats.descriptor: canDecodeCpu and toCpuWeightPlan refuse every non
     try std.testing.expectEqual(@as(usize, 2), ok_plan.rows);
 
     const bad_encodings = [_]qf.Encoding{
-        blk: {
-            var e = base_interleaved;
-            e.orientation = .col_major_nn;
-            break :blk e;
-        },
-        blk: {
-            var e = base_interleaved;
-            e.pack_order = .gemv;
-            break :blk e;
-        },
-        blk: {
-            var e = base_interleaved;
-            e.pack_order = .gemm;
-            break :blk e;
-        },
-        blk: {
-            var e = base_interleaved;
-            e.transform = .fwht_256;
-            break :blk e;
-        },
-        blk: {
-            var e = base_interleaved;
-            e.zero_point = .symmetric;
-            break :blk e;
-        },
-        blk: {
-            var e = base_interleaved;
-            e.scale_dtype = .f32;
-            break :blk e;
-        },
-        blk: {
-            var e = base_interleaved;
-            e.group_size = 64;
-            break :blk e;
-        },
-        blk: {
-            var e = base_interleaved;
-            e.block_m = 32;
-            break :blk e;
-        },
-        blk: {
-            var e = base_interleaved;
-            e.scale_layout = .per_group;
-            break :blk e;
-        },
+        blk: { var e = base_interleaved; e.orientation = .col_major_nn; break :blk e; },
+        blk: { var e = base_interleaved; e.pack_order = .gemv; break :blk e; },
+        blk: { var e = base_interleaved; e.pack_order = .gemm; break :blk e; },
+        blk: { var e = base_interleaved; e.transform = .fwht_256; break :blk e; },
+        blk: { var e = base_interleaved; e.zero_point = .symmetric; break :blk e; },
+        blk: { var e = base_interleaved; e.scale_dtype = .f32; break :blk e; },
+        blk: { var e = base_interleaved; e.group_size = 64; break :blk e; },
+        blk: { var e = base_interleaved; e.block_m = 32; break :blk e; },
+        blk: { var e = base_interleaved; e.scale_layout = .per_group; break :blk e; },
         // hint8_h256 requires transform = .fwht_256 in row_codec; .none must be refused.
         .{
             .format = .{ .quant = .hint8_h256 },
@@ -1624,11 +1555,7 @@ test "quickformats.descriptor: canDecodeCpu and toCpuWeightPlan refuse every non
             .precision_sensitive = true,
         },
         // Quant format with non-interleaved storage (and no external companions) refused.
-        blk: {
-            var e = base_interleaved;
-            e.storage = .raw_dense;
-            break :blk e;
-        },
+        blk: { var e = base_interleaved; e.storage = .raw_dense; break :blk e; },
     };
     for (bad_encodings) |enc| {
         try std.testing.expect(!enc.canDecodeCpu());
@@ -1805,7 +1732,8 @@ test "quickformats.detect: manifest FP8/MLX/MXFP split paths and compressed-tens
         ;
         var hdr_sh = try qf.parseHeaderJson(a, st_bad_shape, 140);
         defer hdr_sh.deinit();
-        var ov = try qf.manifest.parseOverrides(a,
+        var ov = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "mxfp4", "storage": "split_tensors", "group_size": 32, "scale_dtype": "e8m0", "zero_point": "none", "transform": "none", "pack_order": "default"}}
         );
         defer ov.deinit();
@@ -1838,7 +1766,8 @@ test "quickformats.detect: manifest FP8/MLX/MXFP split paths and compressed-tens
         ;
         var hdr_ok = try qf.parseHeaderJson(a, st_ok, 8224);
         defer hdr_ok.deinit();
-        var ov_ok = try qf.manifest.parseOverrides(a,
+        var ov_ok = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "fp8_e4m3", "storage": "split_tensors", "block_size": 32, "group_size": 32, "scale_dtype": "f32", "zero_point": "none", "transform": "none", "pack_order": "default"}}
         );
         defer ov_ok.deinit();
@@ -1848,7 +1777,8 @@ test "quickformats.detect: manifest FP8/MLX/MXFP split paths and compressed-tens
         try std.testing.expectEqual(qf.ScaleLayout.block_2d, r_ok.findWeight("w.weight").?.encoding.scale_layout);
 
         // Wrong FP8 variant (fp8_e5m2 vs F8_E4M3 tensor).
-        var ov_wrong_dt = try qf.manifest.parseOverrides(a,
+        var ov_wrong_dt = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "fp8_e5m2", "storage": "split_tensors", "block_size": 32, "group_size": 32, "scale_dtype": "f32", "zero_point": "none", "transform": "none", "pack_order": "default"}}
         );
         defer ov_wrong_dt.deinit();
@@ -1858,7 +1788,8 @@ test "quickformats.detect: manifest FP8/MLX/MXFP split paths and compressed-tens
         try std.testing.expect(hasDiag(r_wdt.diagnostics, "w.weight", "dtype"));
 
         // Wrong 2D block scale shape (block_size=64 expects [1,4], given [2,4]).
-        var ov_bad_blk = try qf.manifest.parseOverrides(a,
+        var ov_bad_blk = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "fp8_e4m3", "storage": "split_tensors", "block_size": 64, "group_size": 32, "scale_dtype": "f32", "zero_point": "none", "transform": "none", "pack_order": "default"}}
         );
         defer ov_bad_blk.deinit();
@@ -1868,7 +1799,8 @@ test "quickformats.detect: manifest FP8/MLX/MXFP split paths and compressed-tens
         try std.testing.expect(hasDiag(r_blk.diagnostics, "w.weight", "scales.shape"));
 
         // Wrong group scale shape (block_size=1, group_size=32 expects [64,4], given [2,4]).
-        var ov_bad_grp = try qf.manifest.parseOverrides(a,
+        var ov_bad_grp = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "fp8_e4m3", "storage": "split_tensors", "group_size": 32, "scale_dtype": "f32", "zero_point": "none", "transform": "none", "pack_order": "default"}}
         );
         defer ov_bad_grp.deinit();
@@ -1889,7 +1821,8 @@ test "quickformats.detect: manifest FP8/MLX/MXFP split paths and compressed-tens
         ;
         var hdr_ok = try qf.parseHeaderJson(a, st_ok, 288);
         defer hdr_ok.deinit();
-        var ov_ok = try qf.manifest.parseOverrides(a,
+        var ov_ok = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "mlx_q4_g64", "storage": "split_tensors", "group_size": 64, "scale_dtype": "bf16", "zero_point": "affine", "transform": "none", "pack_order": "default", "scales": "w.scales", "biases_or_zeros": "w.biases"}}
         );
         defer ov_ok.deinit();
@@ -1899,7 +1832,8 @@ test "quickformats.detect: manifest FP8/MLX/MXFP split paths and compressed-tens
         try std.testing.expectEqualSlices(u64, &.{ 4, 128 }, r_ok.findWeight("w.weight").?.shapeSlice());
 
         // Wrong group_size (32 != 64).
-        var ov_gs = try qf.manifest.parseOverrides(a,
+        var ov_gs = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "mlx_q4_g64", "storage": "split_tensors", "group_size": 32, "scale_dtype": "bf16", "zero_point": "affine", "transform": "none", "pack_order": "default", "scales": "w.scales", "biases_or_zeros": "w.biases"}}
         );
         defer ov_gs.deinit();
@@ -1909,7 +1843,8 @@ test "quickformats.detect: manifest FP8/MLX/MXFP split paths and compressed-tens
         try std.testing.expect(hasDiag(r_gs.diagnostics, "w.weight", "group_size"));
 
         // Missing biases_or_zeros.
-        var ov_nb = try qf.manifest.parseOverrides(a,
+        var ov_nb = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "mlx_q4_g64", "storage": "split_tensors", "group_size": 64, "scale_dtype": "bf16", "zero_point": "affine", "transform": "none", "pack_order": "default", "scales": "w.scales"}}
         );
         defer ov_nb.deinit();
@@ -2033,7 +1968,8 @@ test "quickformats.detect: double-claimed companion, dense/interleaved/MXFP mani
         ;
         var hdr = try qf.parseHeaderJson(a, st_json, 544);
         defer hdr.deinit();
-        var ov = try qf.manifest.parseOverrides(a,
+        var ov = try qf.manifest.parseOverrides(
+            a,
             \\{
             \\  "a.weight": {"format": "int8_sym", "storage": "split_tensors", "group_size": 32, "scale_dtype": "f32", "zero_point": "symmetric", "transform": "none", "pack_order": "default", "scales": "shared.scales"},
             \\  "b.weight": {"format": "int8_sym", "storage": "split_tensors", "group_size": 32, "scale_dtype": "f32", "zero_point": "symmetric", "transform": "none", "pack_order": "default", "scales": "shared.scales"}
@@ -2053,7 +1989,8 @@ test "quickformats.detect: double-claimed companion, dense/interleaved/MXFP mani
         ;
         var hdr = try qf.parseHeaderJson(a, st_json, 64);
         defer hdr.deinit();
-        var ov = try qf.manifest.parseOverrides(a,
+        var ov = try qf.manifest.parseOverrides(
+            a,
             \\{"d.weight": {"format": "bf16", "storage": "interleaved_blocks"}}
         );
         defer ov.deinit();
@@ -2070,7 +2007,8 @@ test "quickformats.detect: double-claimed companion, dense/interleaved/MXFP mani
         ;
         var hdr = try qf.parseHeaderJson(a, st_json, 68);
         defer hdr.deinit();
-        var ov = try qf.manifest.parseOverrides(a,
+        var ov = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "mxfp4", "storage": "interleaved_blocks", "group_size": 64, "scale_dtype": "e8m0", "zero_point": "none", "transform": "none", "pack_order": "default"}}
         );
         defer ov.deinit();
@@ -2090,7 +2028,8 @@ test "quickformats.detect: double-claimed companion, dense/interleaved/MXFP mani
         ;
         var hdr_u8 = try qf.parseHeaderJson(a, st_u8, 136);
         defer hdr_u8.deinit();
-        var ov_bad_gs = try qf.manifest.parseOverrides(a,
+        var ov_bad_gs = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "mxfp4", "storage": "split_tensors", "group_size": 64, "scale_dtype": "e8m0", "zero_point": "none", "transform": "none", "pack_order": "default"}}
         );
         defer ov_bad_gs.deinit();
@@ -2107,7 +2046,8 @@ test "quickformats.detect: double-claimed companion, dense/interleaved/MXFP mani
         ;
         var hdr_f32 = try qf.parseHeaderJson(a, st_f32_sc, 160);
         defer hdr_f32.deinit();
-        var ov_bad_sdt = try qf.manifest.parseOverrides(a,
+        var ov_bad_sdt = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "mxfp4", "storage": "split_tensors", "group_size": 32, "scale_dtype": "f32", "zero_point": "none", "transform": "none", "pack_order": "default"}}
         );
         defer ov_bad_sdt.deinit();
@@ -2397,7 +2337,8 @@ test "quickformats.detect: mlx_q4_g32, manifest block_size guards, split zero_po
         try std.testing.expectEqual(@as(u32, 32), wd.encoding.group_size);
         try std.testing.expectEqualSlices(u64, &.{ 4, 128 }, wd.shapeSlice());
 
-        var ov_g32 = try qf.manifest.parseOverrides(a,
+        var ov_g32 = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "mlx_q4_g32", "storage": "split_tensors", "group_size": 32, "scale_dtype": "bf16", "zero_point": "affine", "transform": "none", "pack_order": "default", "scales": "w.scales", "biases_or_zeros": "w.biases"}}
         );
         defer ov_g32.deinit();
@@ -2414,7 +2355,8 @@ test "quickformats.detect: mlx_q4_g32, manifest block_size guards, split zero_po
         ;
         var h_int = try qf.parseHeaderJson(a, st_interleaved, 68);
         defer h_int.deinit();
-        var ov_int = try qf.manifest.parseOverrides(a,
+        var ov_int = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "mxfp4", "storage": "interleaved_blocks", "block_size": 8, "scale_dtype": "e8m0", "zero_point": "none", "transform": "none", "pack_order": "default"}}
         );
         defer ov_int.deinit();
@@ -2431,7 +2373,8 @@ test "quickformats.detect: mlx_q4_g32, manifest block_size guards, split zero_po
         ;
         var h_i8 = try qf.parseHeaderJson(a, st_i8, 288);
         defer h_i8.deinit();
-        var ov_i8_bs = try qf.manifest.parseOverrides(a,
+        var ov_i8_bs = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "int8_sym", "storage": "split_tensors", "block_size": 8, "group_size": 32, "scale_dtype": "f32", "zero_point": "symmetric", "transform": "none", "pack_order": "default"}}
         );
         defer ov_i8_bs.deinit();
@@ -2441,7 +2384,8 @@ test "quickformats.detect: mlx_q4_g32, manifest block_size guards, split zero_po
         try std.testing.expect(hasDiag(r_i8_bs.diagnostics, "w.weight", "block_size"));
 
         // int8_sym manifest missing transform and missing pack_order both refused.
-        var ov_i8_notr = try qf.manifest.parseOverrides(a,
+        var ov_i8_notr = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "int8_sym", "storage": "split_tensors", "group_size": 32, "scale_dtype": "f32", "zero_point": "symmetric", "pack_order": "default"}}
         );
         defer ov_i8_notr.deinit();
@@ -2450,7 +2394,8 @@ test "quickformats.detect: mlx_q4_g32, manifest block_size guards, split zero_po
         try std.testing.expect(!r_i8_notr.isOk());
         try std.testing.expect(hasDiag(r_i8_notr.diagnostics, "w.weight", "transform"));
 
-        var ov_i8_nopo = try qf.manifest.parseOverrides(a,
+        var ov_i8_nopo = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "int8_sym", "storage": "split_tensors", "group_size": 32, "scale_dtype": "f32", "zero_point": "symmetric", "transform": "none"}}
         );
         defer ov_i8_nopo.deinit();
@@ -2471,7 +2416,8 @@ test "quickformats.detect: mlx_q4_g32, manifest block_size guards, split zero_po
         var h_mx = try qf.parseHeaderJson(a, st_mx, 136);
         defer h_mx.deinit();
 
-        var ov_zp = try qf.manifest.parseOverrides(a,
+        var ov_zp = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "mxfp4", "storage": "split_tensors", "group_size": 32, "scale_dtype": "e8m0", "zero_point": "symmetric", "transform": "none", "pack_order": "default"}}
         );
         defer ov_zp.deinit();
@@ -2480,7 +2426,8 @@ test "quickformats.detect: mlx_q4_g32, manifest block_size guards, split zero_po
         try std.testing.expect(!r_zp.isOk());
         try std.testing.expect(hasDiag(r_zp.diagnostics, "w.weight", "zero_point"));
 
-        var ov_bs = try qf.manifest.parseOverrides(a,
+        var ov_bs = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "mxfp4", "storage": "split_tensors", "block_size": 8, "group_size": 32, "scale_dtype": "e8m0", "zero_point": "none", "transform": "none", "pack_order": "default"}}
         );
         defer ov_bs.deinit();
@@ -2500,7 +2447,8 @@ test "quickformats.detect: mlx_q4_g32, manifest block_size guards, split zero_po
         ;
         var h_u8 = try qf.parseHeaderJson(a, st_fp8_u8, 8200);
         defer h_u8.deinit();
-        var ov_lut = try qf.manifest.parseOverrides(a,
+        var ov_lut = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "fp8_e4m3", "storage": "split_tensors", "block_size": 32, "group_size": 32, "scale_dtype": "u8_lut_sel", "zero_point": "none", "transform": "none", "pack_order": "default"}}
         );
         defer ov_lut.deinit();
@@ -2509,7 +2457,8 @@ test "quickformats.detect: mlx_q4_g32, manifest block_size guards, split zero_po
         try std.testing.expect(!r_lut.isOk());
         try std.testing.expect(hasDiag(r_lut.diagnostics, "w.weight", "scale_dtype"));
 
-        var ov_zp = try qf.manifest.parseOverrides(a,
+        var ov_zp = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "fp8_e4m3", "storage": "split_tensors", "block_size": 32, "group_size": 32, "scale_dtype": "e8m0", "zero_point": "symmetric", "transform": "none", "pack_order": "default"}}
         );
         defer ov_zp.deinit();
@@ -2531,7 +2480,8 @@ test "quickformats.detect: mlx_q4_g32, manifest block_size guards, split zero_po
         ;
         var h_u8sc = try qf.parseHeaderJson(a, st_mlx_u8sc, 272);
         defer h_u8sc.deinit();
-        var ov_e8m0 = try qf.manifest.parseOverrides(a,
+        var ov_e8m0 = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "mlx_q4_g64", "storage": "split_tensors", "group_size": 64, "scale_dtype": "e8m0", "zero_point": "affine", "transform": "none", "pack_order": "default", "scales": "w.scales", "biases_or_zeros": "w.biases"}}
         );
         defer ov_e8m0.deinit();
@@ -2549,7 +2499,8 @@ test "quickformats.detect: mlx_q4_g32, manifest block_size guards, split zero_po
         ;
         var h_baddt = try qf.parseHeaderJson(a, st_mlx_baddt, 288);
         defer h_baddt.deinit();
-        var ov_base = try qf.manifest.parseOverrides(a,
+        var ov_base = try qf.manifest.parseOverrides(
+            a,
             \\{"w.weight": {"format": "mlx_q4_g64", "storage": "split_tensors", "group_size": 64, "scale_dtype": "bf16", "zero_point": "affine", "transform": "none", "pack_order": "default", "scales": "w.scales", "biases_or_zeros": "w.biases"}}
         );
         defer ov_base.deinit();
@@ -2809,26 +2760,19 @@ fn qflmExpectRefused(
     try std.testing.expect(hasDiag(res.diagnostics, tensor, expected_field));
 }
 
-const QFLM_HINT8 =
-    \\{"w.weight": {"dtype": "U8", "shape": [2, 260], "data_offsets": [0, 520]}}
+const QFLM_HINT8 = \\{"w.weight": {"dtype": "U8", "shape": [2, 260], "data_offsets": [0, 520]}}
 ;
-const QFLM_MXFP4_IL =
-    \\{"w.weight": {"dtype": "U8", "shape": [2, 34], "data_offsets": [0, 68]}}
+const QFLM_MXFP4_IL = \\{"w.weight": {"dtype": "U8", "shape": [2, 34], "data_offsets": [0, 68]}}
 ;
-const QFLM_MXFP4_SPLIT =
-    \\{"w.weight": {"dtype": "U8", "shape": [4, 32], "data_offsets": [0, 128]}, "w.scales": {"dtype": "U8", "shape": [4, 2], "data_offsets": [128, 136]}}
+const QFLM_MXFP4_SPLIT = \\{"w.weight": {"dtype": "U8", "shape": [4, 32], "data_offsets": [0, 128]}, "w.scales": {"dtype": "U8", "shape": [4, 2], "data_offsets": [128, 136]}}
 ;
-const QFLM_FP8_SPLIT =
-    \\{"w.weight": {"dtype": "F8_E4M3", "shape": [4, 64], "data_offsets": [0, 256]}, "w.scales": {"dtype": "F32", "shape": [4, 1], "data_offsets": [256, 272]}}
+const QFLM_FP8_SPLIT = \\{"w.weight": {"dtype": "F8_E4M3", "shape": [4, 64], "data_offsets": [0, 256]}, "w.scales": {"dtype": "F32", "shape": [4, 1], "data_offsets": [256, 272]}}
 ;
-const QFLM_I8 =
-    \\{"w.weight": {"dtype": "I8", "shape": [4, 64], "data_offsets": [0, 256]}, "w.scales": {"dtype": "F32", "shape": [4, 2], "data_offsets": [256, 288]}}
+const QFLM_I8 = \\{"w.weight": {"dtype": "I8", "shape": [4, 64], "data_offsets": [0, 256]}, "w.scales": {"dtype": "F32", "shape": [4, 2], "data_offsets": [256, 288]}}
 ;
-const QFLM_I8_U8S =
-    \\{"w.weight": {"dtype": "I8", "shape": [4, 64], "data_offsets": [0, 256]}, "w.scales": {"dtype": "U8", "shape": [4, 2], "data_offsets": [256, 264]}}
+const QFLM_I8_U8S = \\{"w.weight": {"dtype": "I8", "shape": [4, 64], "data_offsets": [0, 256]}, "w.scales": {"dtype": "U8", "shape": [4, 2], "data_offsets": [256, 264]}}
 ;
-const QFLM_BF16 =
-    \\{"w.weight": {"dtype": "BF16", "shape": [4, 8], "data_offsets": [0, 64]}}
+const QFLM_BF16 = \\{"w.weight": {"dtype": "BF16", "shape": [4, 8], "data_offsets": [0, 64]}}
 ;
 
 test "qflm F01 interleaved hint8_h256 transform=none (codec fwht_256)" {
@@ -3226,8 +3170,7 @@ test "quickformats.layout: manifest JSON property test across all reachable rule
         .fmt = .{ .dense = .float32 },
         .fmt_name = "f32",
         .storage = .raw_dense,
-        .st_json =
-        \\{"w.weight": {"dtype": "F32", "shape": [2, 4], "data_offsets": [0, 32]}}
+        .st_json = \\{"w.weight": {"dtype": "F32", "shape": [2, 4], "data_offsets": [0, 32]}}
         ,
         .data_len = 32,
         .base_group_size = null,
@@ -3241,8 +3184,7 @@ test "quickformats.layout: manifest JSON property test across all reachable rule
         .fmt = .{ .dense = .float16 },
         .fmt_name = "fp16",
         .storage = .raw_dense,
-        .st_json =
-        \\{"w.weight": {"dtype": "F16", "shape": [2, 4], "data_offsets": [0, 16]}}
+        .st_json = \\{"w.weight": {"dtype": "F16", "shape": [2, 4], "data_offsets": [0, 16]}}
         ,
         .data_len = 16,
         .base_group_size = null,
@@ -3469,11 +3411,11 @@ test "quickformats.layout: Phase 2 config.json arms emit exact expected Encoding
         .{
             .label = "ct-int8-channel",
             .st_json =
-            \\{"w.weight": {"dtype": "I8", "shape": [4, 64], "data_offsets": [0, 256]}, "w.weight_scale": {"dtype": "F32", "shape": [4, 1], "data_offsets": [256, 272]}}
+                \\{"w.weight": {"dtype": "I8", "shape": [4, 64], "data_offsets": [0, 256]}, "w.weight_scale": {"dtype": "F32", "shape": [4, 1], "data_offsets": [256, 272]}}
             ,
             .data_len = 272,
             .cfg_json =
-            \\{"quantization_config": {"quant_method": "compressed-tensors", "config_groups": {"g0": {"weights": {"type": "int", "num_bits": 8, "symmetric": true, "strategy": "channel"}}}}}
+                \\{"quantization_config": {"quant_method": "compressed-tensors", "config_groups": {"g0": {"weights": {"type": "int", "num_bits": 8, "symmetric": true, "strategy": "channel"}}}}}
             ,
             .expected = .{
                 .format = .int8_sym,
@@ -3493,11 +3435,11 @@ test "quickformats.layout: Phase 2 config.json arms emit exact expected Encoding
         .{
             .label = "ct-int8-group",
             .st_json =
-            \\{"w.weight": {"dtype": "I8", "shape": [4, 64], "data_offsets": [0, 256]}, "w.weight_scale": {"dtype": "F32", "shape": [4, 2], "data_offsets": [256, 288]}}
+                \\{"w.weight": {"dtype": "I8", "shape": [4, 64], "data_offsets": [0, 256]}, "w.weight_scale": {"dtype": "F32", "shape": [4, 2], "data_offsets": [256, 288]}}
             ,
             .data_len = 288,
             .cfg_json =
-            \\{"quantization_config": {"quant_method": "compressed-tensors", "config_groups": {"g0": {"weights": {"type": "int", "num_bits": 8, "symmetric": true, "strategy": "group", "group_size": 32}}}}}
+                \\{"quantization_config": {"quant_method": "compressed-tensors", "config_groups": {"g0": {"weights": {"type": "int", "num_bits": 8, "symmetric": true, "strategy": "group", "group_size": 32}}}}}
             ,
             .expected = .{
                 .format = .int8_sym,
@@ -3517,11 +3459,11 @@ test "quickformats.layout: Phase 2 config.json arms emit exact expected Encoding
         .{
             .label = "ct-int8-tensor",
             .st_json =
-            \\{"w.weight": {"dtype": "I8", "shape": [4, 64], "data_offsets": [0, 256]}, "w.weight_scale": {"dtype": "F32", "shape": [1], "data_offsets": [256, 260]}}
+                \\{"w.weight": {"dtype": "I8", "shape": [4, 64], "data_offsets": [0, 256]}, "w.weight_scale": {"dtype": "F32", "shape": [1], "data_offsets": [256, 260]}}
             ,
             .data_len = 260,
             .cfg_json =
-            \\{"quantization_config": {"quant_method": "compressed-tensors", "config_groups": {"g0": {"weights": {"type": "int", "num_bits": 8, "symmetric": true, "strategy": "tensor"}}}}}
+                \\{"quantization_config": {"quant_method": "compressed-tensors", "config_groups": {"g0": {"weights": {"type": "int", "num_bits": 8, "symmetric": true, "strategy": "tensor"}}}}}
             ,
             .expected = .{
                 .format = .int8_sym,
@@ -3541,11 +3483,11 @@ test "quickformats.layout: Phase 2 config.json arms emit exact expected Encoding
         .{
             .label = "ct-fp8-block",
             .st_json =
-            \\{"w.weight": {"dtype": "F8_E4M3", "shape": [64, 128], "data_offsets": [0, 8192]}, "w.weight_scale": {"dtype": "F32", "shape": [2, 2], "data_offsets": [8192, 8208]}}
+                \\{"w.weight": {"dtype": "F8_E4M3", "shape": [64, 128], "data_offsets": [0, 8192]}, "w.weight_scale": {"dtype": "F32", "shape": [2, 2], "data_offsets": [8192, 8208]}}
             ,
             .data_len = 8208,
             .cfg_json =
-            \\{"quantization_config": {"quant_method": "compressed-tensors", "config_groups": {"g0": {"weights": {"type": "float", "num_bits": 8, "strategy": "block", "block_structure": [32, 64]}}}}}
+                \\{"quantization_config": {"quant_method": "compressed-tensors", "config_groups": {"g0": {"weights": {"type": "float", "num_bits": 8, "strategy": "block", "block_structure": [32, 64]}}}}}
             ,
             .expected = .{
                 .format = .{ .quant = .fp8_e4m3 },
@@ -3565,11 +3507,11 @@ test "quickformats.layout: Phase 2 config.json arms emit exact expected Encoding
         .{
             .label = "ct-fp8-channel",
             .st_json =
-            \\{"w.weight": {"dtype": "F8_E4M3", "shape": [4, 64], "data_offsets": [0, 256]}, "w.weight_scale": {"dtype": "BF16", "shape": [4, 1], "data_offsets": [256, 264]}}
+                \\{"w.weight": {"dtype": "F8_E4M3", "shape": [4, 64], "data_offsets": [0, 256]}, "w.weight_scale": {"dtype": "BF16", "shape": [4, 1], "data_offsets": [256, 264]}}
             ,
             .data_len = 264,
             .cfg_json =
-            \\{"quantization_config": {"quant_method": "compressed-tensors", "config_groups": {"g0": {"weights": {"type": "float", "num_bits": 8, "strategy": "channel"}}}}}
+                \\{"quantization_config": {"quant_method": "compressed-tensors", "config_groups": {"g0": {"weights": {"type": "float", "num_bits": 8, "strategy": "channel"}}}}}
             ,
             .expected = .{
                 .format = .{ .quant = .fp8_e4m3 },
@@ -3589,11 +3531,11 @@ test "quickformats.layout: Phase 2 config.json arms emit exact expected Encoding
         .{
             .label = "ct-fp8-tensor",
             .st_json =
-            \\{"w.weight": {"dtype": "F8_E5M2", "shape": [4, 64], "data_offsets": [0, 256]}, "w.weight_scale": {"dtype": "F16", "shape": [1], "data_offsets": [256, 258]}}
+                \\{"w.weight": {"dtype": "F8_E5M2", "shape": [4, 64], "data_offsets": [0, 256]}, "w.weight_scale": {"dtype": "F16", "shape": [1], "data_offsets": [256, 258]}}
             ,
             .data_len = 258,
             .cfg_json =
-            \\{"quantization_config": {"quant_method": "compressed-tensors", "config_groups": {"g0": {"weights": {"type": "float", "num_bits": 8, "strategy": "tensor"}}}}}
+                \\{"quantization_config": {"quant_method": "compressed-tensors", "config_groups": {"g0": {"weights": {"type": "float", "num_bits": 8, "strategy": "tensor"}}}}}
             ,
             .expected = .{
                 .format = .{ .quant = .fp8_e5m2 },
@@ -3613,11 +3555,11 @@ test "quickformats.layout: Phase 2 config.json arms emit exact expected Encoding
         .{
             .label = "mlx-q4-g64",
             .st_json =
-            \\{"w.weight": {"dtype": "U32", "shape": [4, 16], "data_offsets": [0, 256]}, "w.scales": {"dtype": "BF16", "shape": [4, 2], "data_offsets": [256, 272]}, "w.biases": {"dtype": "BF16", "shape": [4, 2], "data_offsets": [272, 288]}}
+                \\{"w.weight": {"dtype": "U32", "shape": [4, 16], "data_offsets": [0, 256]}, "w.scales": {"dtype": "BF16", "shape": [4, 2], "data_offsets": [256, 272]}, "w.biases": {"dtype": "BF16", "shape": [4, 2], "data_offsets": [272, 288]}}
             ,
             .data_len = 288,
             .cfg_json =
-            \\{"quantization": {"bits": 4, "group_size": 64}}
+                \\{"quantization": {"bits": 4, "group_size": 64}}
             ,
             .expected = .{
                 .format = .{ .quant = .mlx_q4_g64 },
@@ -3637,11 +3579,11 @@ test "quickformats.layout: Phase 2 config.json arms emit exact expected Encoding
         .{
             .label = "fp8-block-2d",
             .st_json =
-            \\{"w.weight": {"dtype": "F8_E4M3", "shape": [64, 128], "data_offsets": [0, 8192]}, "w.weight_scale_inv": {"dtype": "U8", "shape": [2, 2], "data_offsets": [8192, 8196]}}
+                \\{"w.weight": {"dtype": "F8_E4M3", "shape": [64, 128], "data_offsets": [0, 8192]}, "w.weight_scale_inv": {"dtype": "U8", "shape": [2, 2], "data_offsets": [8192, 8196]}}
             ,
             .data_len = 8196,
             .cfg_json =
-            \\{"quantization_config": {"quant_method": "fp8", "weight_block_size": [32, 64], "scale_fmt": "ue8m0"}}
+                \\{"quantization_config": {"quant_method": "fp8", "weight_block_size": [32, 64], "scale_fmt": "ue8m0"}}
             ,
             .expected = .{
                 .format = .{ .quant = .fp8_e4m3 },
@@ -3661,11 +3603,11 @@ test "quickformats.layout: Phase 2 config.json arms emit exact expected Encoding
         .{
             .label = "fp8-per-row",
             .st_json =
-            \\{"w.weight": {"dtype": "F8_E4M3", "shape": [4, 64], "data_offsets": [0, 256]}, "w.weight_scale_inv": {"dtype": "F32", "shape": [4, 1], "data_offsets": [256, 272]}}
+                \\{"w.weight": {"dtype": "F8_E4M3", "shape": [4, 64], "data_offsets": [0, 256]}, "w.weight_scale_inv": {"dtype": "F32", "shape": [4, 1], "data_offsets": [256, 272]}}
             ,
             .data_len = 272,
             .cfg_json =
-            \\{"quantization_config": {"quant_method": "fp8"}}
+                \\{"quantization_config": {"quant_method": "fp8"}}
             ,
             .expected = .{
                 .format = .{ .quant = .fp8_e4m3 },
@@ -3685,11 +3627,11 @@ test "quickformats.layout: Phase 2 config.json arms emit exact expected Encoding
         .{
             .label = "fp8-per-tensor",
             .st_json =
-            \\{"w.weight": {"dtype": "F8_E4M3", "shape": [4, 64], "data_offsets": [0, 256]}, "w.weight_scale_inv": {"dtype": "F32", "shape": [1], "data_offsets": [256, 260]}}
+                \\{"w.weight": {"dtype": "F8_E4M3", "shape": [4, 64], "data_offsets": [0, 256]}, "w.weight_scale_inv": {"dtype": "F32", "shape": [1], "data_offsets": [256, 260]}}
             ,
             .data_len = 260,
             .cfg_json =
-            \\{"quantization_config": {"quant_method": "fp8"}}
+                \\{"quantization_config": {"quant_method": "fp8"}}
             ,
             .expected = .{
                 .format = .{ .quant = .fp8_e4m3 },
@@ -3808,19 +3750,19 @@ test "quickformats.layout: Phase 2 config.json arms emit exact expected Encoding
         const policy_cases = [_]struct { ov_json: []const u8, want: bool }{
             .{
                 .ov_json =
-                \\{"w.weight": {"format": "bf16", "storage": "raw_dense", "precision_sensitive": false}}
+                    \\{"w.weight": {"format": "bf16", "storage": "raw_dense", "precision_sensitive": false}}
                 ,
                 .want = false,
             },
             .{
                 .ov_json =
-                \\{"w.weight": {"format": "bf16", "storage": "raw_dense", "precision_sensitive": true}}
+                    \\{"w.weight": {"format": "bf16", "storage": "raw_dense", "precision_sensitive": true}}
                 ,
                 .want = true,
             },
             .{
                 .ov_json =
-                \\{"w.weight": {"format": "bf16", "storage": "raw_dense"}}
+                    \\{"w.weight": {"format": "bf16", "storage": "raw_dense"}}
                 ,
                 .want = true,
             },
@@ -3840,21 +3782,24 @@ test "quickformats.layout: Phase 2 config.json arms emit exact expected Encoding
     }
 }
 
-test "quickformats.q8_1_f32: 40-byte f32 block layout (vs 36-byte GGUF f16 Q8_1), RNE ties, invariants, and edges" {
-    // 1. Exact ABI size & field offsets (distinct from GGUF's 36-byte f16 Q8_1).
+test "quickformats.q8_1_f32: 40-byte f32 block layout (vs 36-byte GGUF f16 Q8_1), RNE ties, grid parity, and edges" {
+    // 1. Exact ABI size, field offsets, and family (distinct from GGUF's 36-byte f16 Q8_1).
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(qf.Q8_1F32Block));
     try std.testing.expectEqual(@as(usize, 0), @offsetOf(qf.Q8_1F32Block, "d"));
     try std.testing.expectEqual(@as(usize, 4), @offsetOf(qf.Q8_1F32Block, "s"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(qf.Q8_1F32Block, "qs"));
     try std.testing.expectEqual(@as(usize, 40), qf.QuantFormat.q8_1_f32.blockBytes());
     try std.testing.expectEqual(@as(usize, 32), qf.QuantFormat.q8_1_f32.blockSize());
+    try std.testing.expectEqual(qf.QuantFamily.activation, qf.QuantFormat.q8_1_f32.family());
+    try std.testing.expectEqualStrings("Activation", qf.QuantFormat.q8_1_f32.family().label());
     try std.testing.expectEqual(@as(usize, 36), qf.GgmlType.q8_1.blockBytes());
     try std.testing.expect(qf.GgmlType.fromQuantFormat(.q8_1_f32) == null);
     try std.testing.expectEqual(qf.QuantFormat.q8_1_f32, qf.QuantFormat.fromString("q8_1_f32").?);
     try std.testing.expect(qf.QuantFormat.fromString("q8_1") == null);
     try std.testing.expect(qf.QuantFormat.fromString("Q8_1") == null);
 
-    // 2. Exact IEEE-754 RNE half-integer tie-to-even rounding (`amax = 127.0 -> inv = 1.0`).
+    // 2. Exact IEEE-754 RNE half-integer tie-to-even rounding (`amax = 127.0 -> inv = 1.0`)
+    //    and bit-exact agreement between `codecs.grid` (GPTQ scalar grid) and `quantizeQ8_1F32`.
     {
         var src: [32]f32 = @splat(0.0);
         src[0] = 127.0;
@@ -3884,6 +3829,15 @@ test "quickformats.q8_1_f32: 40-byte f32 block layout (vs 36-byte GGUF f16 Q8_1)
         var sum_q: i32 = 0;
         for (blk.qs) |q| sum_q += q;
         try std.testing.expectEqual(blk.d * @as(f32, @floatFromInt(sum_q)), blk.s);
+
+        // Grid parity probe (fails if grid uses round-half-away instead of RNE `x * inv`).
+        var deq: [32]f32 = undefined;
+        qf.dequantizeQ8_1F32(blk, &deq);
+        var gp: [1]qf.codecs.grid.GroupParam = undefined;
+        qf.codecs.grid.computeBlockParams(.q8_1_f32, &src, &gp);
+        for (0..32) |i| {
+            try std.testing.expectEqual(deq[i], qf.codecs.grid.quantizeScalar(src[i], gp[0]));
+        }
     }
 
     // 3. Quantitative invariants: |deq[i] - x[i]| <= d/2 + eps, max|qs| == 127, s == d * sum(qs).
@@ -3893,6 +3847,8 @@ test "quickformats.q8_1_f32: 40-byte f32 block layout (vs 36-byte GGUF f16 Q8_1)
         const blk = qf.quantizeQ8_1F32(&src);
         var deq: [32]f32 = undefined;
         qf.dequantizeQ8_1F32(blk, &deq);
+        var gp: [1]qf.codecs.grid.GroupParam = undefined;
+        qf.codecs.grid.computeBlockParams(.q8_1_f32, &src, &gp);
         var max_q: i32 = 0;
         var sum_q: i32 = 0;
         for (0..32) |i| {
@@ -3900,6 +3856,7 @@ test "quickformats.q8_1_f32: 40-byte f32 block layout (vs 36-byte GGUF f16 Q8_1)
             if (aq > max_q) max_q = aq;
             sum_q += blk.qs[i];
             try std.testing.expect(@abs(deq[i] - src[i]) <= blk.d * 0.5 + 1e-6);
+            try std.testing.expectEqual(deq[i], qf.codecs.grid.quantizeScalar(src[i], gp[0]));
         }
         try std.testing.expectEqual(@as(i32, 127), max_q);
         try std.testing.expectEqual(blk.d * @as(f32, @floatFromInt(sum_q)), blk.s);
@@ -3923,6 +3880,13 @@ test "quickformats.q8_1_f32: 40-byte f32 block layout (vs 36-byte GGUF f16 Q8_1)
         tiny[0] = 1e-37;
         const tb = qf.quantizeQ8_1F32(&tiny);
         try std.testing.expect(std.math.isFinite(tb.d) and std.math.isFinite(tb.s));
+        var tiny_gp: [1]qf.codecs.grid.GroupParam = undefined;
+        qf.codecs.grid.computeBlockParams(.q8_1_f32, &tiny, &tiny_gp);
+        var tiny_deq: [32]f32 = undefined;
+        qf.dequantizeQ8_1F32(tb, &tiny_deq);
+        for (0..32) |i| {
+            try std.testing.expectEqual(tiny_deq[i], qf.codecs.grid.quantizeScalar(tiny[i], tiny_gp[0]));
+        }
 
         var bad: [32]f32 = @splat(1.0);
         bad[0] = std.math.nan(f32);

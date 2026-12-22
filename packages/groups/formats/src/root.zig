@@ -102,6 +102,7 @@ pub fn launchGeometryGgufQ4K(num_elems: u32) LaunchGeometry {
 /// Single-owner launch geometry for F32 -> Q8_1 F32 (1 threadgroup of 32 threads per 32-element 40-byte block).
 /// Preconditions (enforced by caller): `num_elems % 32 == 0`; `out` binding 4-byte aligned.
 pub fn launchGeometryQ8_1F32(num_elems: u32) LaunchGeometry {
+    std.debug.assert(num_elems % 32 == 0);
     const blocks = num_elems / 32;
     return .{ .kind = .threadgroups, .grid_x = blocks, .tg_x = 32 };
 }

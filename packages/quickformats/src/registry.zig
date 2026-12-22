@@ -10,6 +10,7 @@ pub const QuantFamily = enum {
     mlx_affine,
     gguf_kquant,
     awq_nf4_bitnet,
+    activation,
 
     pub fn label(self: QuantFamily) []const u8 {
         return switch (self) {
@@ -19,6 +20,7 @@ pub const QuantFamily = enum {
             .mlx_affine => "MLX Affine",
             .gguf_kquant => "GGUF / llama.cpp",
             .awq_nf4_bitnet => "AWQ / NF4 / BitNet",
+            .activation => "Activation",
         };
     }
 };
@@ -107,7 +109,8 @@ pub const QuantFormat = enum {
             .mxfp8_e4m3, .mxfp6_e3m2, .mxfp4, .nvfp4 => .ocp_blackwell,
             .hint8_h256, .hint4l_g16_h256, .hint4m_g32_h256 => .hint_hadamard,
             .mlx_q8_g64, .mlx_q6_g64, .mlx_q4_g64, .mlx_q4_g32, .mlx_q3_g64, .mlx_q2_g64 => .mlx_affine,
-            .gguf_q8_0, .q8_1_f32, .gguf_q6_k, .gguf_q5_k, .gguf_q4_k, .gguf_q4_0, .gguf_q3_k, .gguf_q2_k => .gguf_kquant,
+            .gguf_q8_0, .gguf_q6_k, .gguf_q5_k, .gguf_q4_k, .gguf_q4_0, .gguf_q3_k, .gguf_q2_k => .gguf_kquant,
+            .q8_1_f32 => .activation,
             .awq_int4_g128, .nf4_g64, .bitnet_i2_s => .awq_nf4_bitnet,
         };
     }
