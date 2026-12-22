@@ -701,6 +701,12 @@ kernel void qs_cum_axis_i32(
     }
 }
 
+inline uint64_t qs_u64_combine(uint64_t a, uint64_t b, bool is_prod, bool is_max, bool is_signed) {
+    if (is_prod) return a * b;
+    if (is_max) return is_signed ? uint64_t(max(int64_t(a), int64_t(b))) : max(a, b);
+    return a + b;
+}
+
 kernel void qs_cum_axis_u64(
     const device uint64_t* x [[buffer(0)]],
     device uint64_t* out     [[buffer(1)]],
@@ -715,8 +721,10 @@ kernel void qs_cum_axis_u64(
     const size_t stride = size_t(p.inner);
     const bool rev = (p.flags & 1u) != 0u;
     const bool incl = (p.flags & 2u) != 0u;
+    const bool is_max = (p.flags & 4u) != 0u;
     const bool is_prod = (p.flags & 8u) != 0u;
-    const uint64_t ident = is_prod ? 1ul : 0ul;
+    const bool is_signed = (p.flags & 16u) != 0u;
+    const uint64_t ident = is_prod ? 1ul : (is_max ? (is_signed ? 0x8000000000000000ul : 0ul) : 0ul);
 
     threadgroup uint64_t scratch[256];
     uint64_t carry = ident;
@@ -732,7 +740,7 @@ kernel void qs_cum_axis_u64(
             const uint64_t prev = (tid >= off) ? scratch[tid - off] : ident;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid >= off) {
-                scratch[tid] = is_prod ? (scratch[tid] * prev) : (scratch[tid] + prev);
+                scratch[tid] = qs_u64_combine(scratch[tid], prev, is_prod, is_max, is_signed);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -740,14 +748,14 @@ kernel void qs_cum_axis_u64(
         if (active) {
             uint64_t val;
             if (incl) {
-                val = is_prod ? (carry * scratch[tid]) : (carry + scratch[tid]);
+                val = qs_u64_combine(carry, scratch[tid], is_prod, is_max, is_signed);
             } else {
                 const uint64_t excl_local = (tid == 0u) ? ident : scratch[tid - 1u];
-                val = is_prod ? (carry * excl_local) : (carry + excl_local);
+                val = qs_u64_combine(carry, excl_local, is_prod, is_max, is_signed);
             }
             out[base + size_t(k) * stride] = val;
         }
-        carry = is_prod ? (carry * scratch[255]) : (carry + scratch[255]);
+        carry = qs_u64_combine(carry, scratch[255], is_prod, is_max, is_signed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }

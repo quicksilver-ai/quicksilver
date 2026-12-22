@@ -9680,11 +9680,13 @@ pub fn mlx_logsumexp_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, 
         norm[i] = ax;
     }
 
-    var reduce_last_dim = norm[axes_num - 1] == nd - 1;
+    // Match stock ops.cpp: check raw caller axes (`axes[i] + 1 == axes[i + 1]`) so e.g.
+    // `{0, -1}` on shape `1xN` takes the composed path just as stock does.
+    var reduce_last_dim = (ap[axes_num - 1] == @as(c_int, @intCast(nd - 1)) or ap[axes_num - 1] == -1);
     if (reduce_last_dim and axes_num >= 2) {
         var i = axes_num - 1;
         while (i > 0) : (i -= 1) {
-            if (norm[i - 1] + 1 != norm[i] or src.meta().shape[norm[i - 1]] != 1) {
+            if (ap[i - 1] + 1 != ap[i] or src.meta().shape[norm[i - 1]] != 1) {
                 reduce_last_dim = false;
                 break;
             }
@@ -10060,7 +10062,8 @@ fn runCumAxis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusi
         .float32 => .float32,
         .float16 => if (is_prod) .float16 else .float32,
         .int32, .uint32, .bool_, .int8, .uint8, .int16, .uint16 => .int32,
-        .int64, .uint64 => .uint64,
+        .int64 => .int64,
+        .uint64 => .uint64,
     };
     const src = if (src_t.meta().dtype != work_dt) (castBox(src_t, work_dt) catch return -1) else blk: {
         src_t.retain();
@@ -10073,7 +10076,7 @@ fn runCumAxis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusi
         .float32 => "qs_cum_axis_f32",
         .float16 => "qs_cum_axis_f16",
         .int32 => "qs_cum_axis_i32",
-        .uint64 => "qs_cum_axis_u64",
+        .int64, .uint64 => "qs_cum_axis_u64",
         else => unreachable,
     };
     var flags: u32 = 0;
@@ -10081,6 +10084,7 @@ fn runCumAxis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusi
     if (inclusive) flags |= 2;
     if (is_max) flags |= 4;
     if (is_prod) flags |= 8;
+    if (target_dt == .int64) flags |= 16;
     const params: QsCumParams = .{ .outer = oai.outer, .axis_len = oai.axis_len, .inner = oai.inner, .flags = flags };
     const is_float_prod = is_prod and (work_dt == .float32 or work_dt == .bfloat16 or work_dt == .float16);
     const grid_x: u32 = if (is_float_prod and oai.inner == 1) oai.outer else oai.outer * oai.inner;
@@ -10106,7 +10110,9 @@ fn runCumAxis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusi
             try enc.setTensorReadOnly(st, 0);
             try enc.setTensor(outs[0].outputTensor(), 1);
             try enc.setValue(QsCumParams, &p, 2);
-            try enc.dispatchThreadgroups(.{ gx, 1, 1 }, .{ tx, 1, 1 });
+            const max_tx = pso.max_tg_threads & ~@as(u32, 31);
+            const eff_tx = if (max_tx > 0) @min(tx, max_tx) else tx;
+            try enc.dispatchThreadgroups(.{ gx, 1, 1 }, .{ eff_tx, 1, 1 });
         }
     };
     const out = encodeOpAlloc1(&.{src}, .{ .dims = src.meta().shapeSlice(), .dt = work_dt }, Runner.run, .{ (src.gpuTensor() catch return -1), params, fn_name, grid_x, tg_x }) catch return -1;
