@@ -229,8 +229,20 @@ fn runScriptImpl(
     var output_keys: declaration.OutputKeys = .{};
     defer output_keys.deinit(allocator);
 
-    var dep_store_opt = try store.Store.openOptional(allocator, ".", .live);
-    defer if (dep_store_opt) |*s| s.close();
+    var opened_dep_store = try store.Store.openOptional(allocator, ".", .live);
+    defer opened_dep_store.deinit(allocator);
+    const dep_store_opt: ?*const store.Store = switch (opened_dep_store) {
+        .ok => |*s| s,
+        .missing => null,
+        .wrong_type => |issue| {
+            std.debug.print("qpk run: store path {s} ({s})\n", .{ issue.reason, issue.path });
+            return error.PathEscape;
+        },
+        .unreadable => |issue| {
+            std.debug.print("qpk run: store path {s} ({s})\n", .{ issue.reason, issue.path });
+            return error.IoFailed;
+        },
+    };
     for (m.deps.items) |*d| {
         // Dependencies excluded by `endpoints:` are not installed for this backend,
         // so their env vars and entrypoints must not be exported either.
@@ -246,21 +258,36 @@ fn runScriptImpl(
         try env.put(key, abs);
         try output_keys.record(allocator, key);
 
-        var pkg_opt: ?store.Dir = null;
-        defer if (pkg_opt) |*pkg| pkg.close();
-        if (dep_store_opt) |*s| {
-            pkg_opt = s.openPackage(d.kind, d.name) catch |err| switch (err) {
-                error.NotInstalled => null,
-                else => return err,
-            };
-        }
-        const ep_opt = try dep_manifest.loadDepEntrypoint(
+        var opened_pkg_opt: ?store.Opened(store.Dir) = if (dep_store_opt) |s| try s.openPackage(d.kind, d.name) else null;
+        defer if (opened_pkg_opt) |*op| op.deinit(allocator);
+        const pkg_opt: ?*const store.Dir = if (opened_pkg_opt) |*op| switch (op.*) {
+            .ok => |*pkg| pkg,
+            .missing => null,
+            .wrong_type => |issue| {
+                std.debug.print("qpk run: package folder for '{s}' {s} ({s})\n", .{ d.name, issue.reason, issue.path });
+                return error.PathEscape;
+            },
+            .unreadable => |issue| {
+                std.debug.print("qpk run: package folder for '{s}' {s} ({s})\n", .{ d.name, issue.reason, issue.path });
+                return error.IoFailed;
+            },
+        } else null;
+        const ep_opt = dep_manifest.loadDepEntrypoint(
             allocator,
             io,
             d,
-            if (pkg_opt) |*pkg| pkg else null,
+            pkg_opt,
             active_endpoint,
-        );
+        ) catch |err| {
+            if (pkg_opt) |pkg| {
+                if (err == error.IoFailed) {
+                    std.debug.print("qpk run: package '{s}' ({s}) is not readable\n", .{ d.name, pkg.path });
+                } else if (err == error.PathEscape) {
+                    std.debug.print("qpk run: package '{s}' ({s}) is a symlink or wrong type\n", .{ d.name, pkg.path });
+                }
+            }
+            return err;
+        };
         if (ep_opt) |ep_val| {
             var ep = ep_val;
             defer ep.deinit(allocator);
@@ -298,17 +325,33 @@ fn runScriptImpl(
             // `.quickpack/`. If absent, fail closed directing the user to `qpk install --frozen`
             // (never `ResolutionDrift`).
             for (fm.section.entries.items) |*e| {
-                var pkg = (if (dep_store_opt) |*s| s.openPackage(e.kind, e.name) else error.NotInstalled) catch |err| switch (err) {
-                    error.NotInstalled => {
+                const s = dep_store_opt orelse {
+                    std.debug.print(
+                        "qpk run: locked package '{s}' ({s}) is not installed in {s}; run `qpk install --frozen`\n",
+                        .{ e.name, fm.section.key, manifest.STORE_DIR },
+                    );
+                    return error.NotInstalled;
+                };
+                var opened_pkg = try s.openPackage(e.kind, e.name);
+                defer opened_pkg.deinit(allocator);
+                switch (opened_pkg) {
+                    .ok => {},
+                    .missing => {
                         std.debug.print(
                             "qpk run: locked package '{s}' ({s}) is not installed in {s}; run `qpk install --frozen`\n",
                             .{ e.name, fm.section.key, manifest.STORE_DIR },
                         );
                         return error.NotInstalled;
                     },
-                    else => return err,
-                };
-                pkg.close();
+                    .wrong_type => |issue| {
+                        std.debug.print("qpk run: package folder for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                        return error.PathEscape;
+                    },
+                    .unreadable => |issue| {
+                        std.debug.print("qpk run: package folder for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                        return error.IoFailed;
+                    },
+                }
             }
         }
     }

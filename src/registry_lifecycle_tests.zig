@@ -1943,12 +1943,21 @@ test "P0a TSan: real Metal CBs + 1 ms residency timer (skips without Metal/resid
     defer real_stream.deinit();
     if (qs.backend.metal.residencyStatsForTest(real_stream.raw) == null) return error.SkipZigTest;
 
-    var buf = try qs.Buffer.alloc(dev, 4096);
+    const hc = try qs.HoldContext.createForQueue(
+        real_stream.raw,
+        real_stream.vt.residencyAdd,
+        real_stream.vt.residencyRemove,
+        real_stream.vt.residencyCommit,
+        try dev.ledger(),
+    );
+    defer hc.destroy();
+
+    var buf = try qs.Buffer.allocWithHoldContext(dev, 4096, hc);
     defer buf.deinit();
 
     // Mark `buf` resident WITHOUT committing, then wait until the 1 ms refresh timer fires
     // at least 3 times. Timer MUST NOT commit and MUST NOT clear `dirty`!
-    real_stream.makeBufferResident(buf.raw);
+    try std.testing.expect(buf.tryMakeResident());
     var wait_iters: usize = 0;
     while (wait_iters < 500) : (wait_iters += 1) {
         const st = qs.backend.metal.residencyStatsForTest(real_stream.raw).?;
@@ -1961,9 +1970,14 @@ test "P0a TSan: real Metal CBs + 1 ms residency timer (skips without Metal/resid
     try std.testing.expect(before_cb.dirty);
 
     // Trigger real Metal CB commits (flushing dirty residency while the 1 ms timer trylocks).
-    for (0..8) |_| {
-        real_stream.makeBufferResident(buf.raw);
-        var rcb = try qs.CommandBuffer.begin(real_stream, false);
+    var loop_bufs: [8]qs.Buffer = undefined;
+    var n_alloc: usize = 0;
+    defer for (loop_bufs[0..n_alloc]) |*lb| lb.deinit();
+    for (&loop_bufs) |*lb| {
+        lb.* = try qs.Buffer.allocWithHoldContext(dev, 4096, hc);
+        n_alloc += 1;
+        try std.testing.expect(lb.tryMakeResident());
+        var rcb = try qs.CommandBuffer.beginWithHoldContext(real_stream, false, hc);
         var renc = try rcb.beginCompute();
         renc.end();
         _ = try rcb.commitAndWait();
@@ -2406,8 +2420,8 @@ test "#774 & #776: Context.initWithVTable, initFromDeviceAndStream, stubVTable, 
         try std.testing.expect(ctx.queue.supportsResidency());
 
         // Wrap a host buffer in ctx.wraps and mark resident so ctx.deinit() drives wraps teardown.
-        const wrapped = try ctx.wraps.wrapTensor(ctx.dev, &page_backing, &.{16}, .float32);
-        ctx.makeBufferResident(wrapped.mtl_buf.?);
+        const wres = try ctx.wraps.wrapExternalResident(ctx.dev, &page_backing, @sizeOf(@TypeOf(page_backing)), false);
+        try std.testing.expect(wres.wired);
         ctx.commitResidency();
         try std.testing.expectEqual(@as(usize, 1), StubHooks.add_calls);
         try std.testing.expectEqual(@as(usize, 1), StubHooks.commit_calls);
@@ -2421,17 +2435,17 @@ test "#774 & #776: Context.initWithVTable, initFromDeviceAndStream, stubVTable, 
         // #776 / #635: AlignedWeightArena slab Buffer must bind to ctx.holdContext(), not fallbackContext().
         var warena = ctx.createAlignedWeightArena(alloc);
         const vals = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
-        const wt = try warena.copyAligned(ctx.dev, std.mem.sliceAsBytes(&vals), &.{ 2, 2 }, .float32, null, null);
+        const wt = try warena.copyAligned(ctx.dev, std.mem.sliceAsBytes(&vals), &.{ 2, 2 }, .float32);
         try std.testing.expect(wt.owner != null);
         try std.testing.expect(wt.owner.?.ctx == ctx.holdContext());
         try std.testing.expect(wt.owner.?.ctx != qs.lifecycle.hold.fallbackContext());
 
-        // Explicitly tear down arenas and context, then verify counts & strict #528 teardown order.
+        // Explicitly tear down arenas and wrap before context teardown, then verify counts & strict #528 teardown order.
         warena.deinit();
         arena.deinit();
-        ctx.evictBufferResident(wrapped.mtl_buf.?);
+        ctx.invalidateExternalRange(&page_backing, @sizeOf(@TypeOf(page_backing)));
         ctx.deinit();
-        try StubHooks.assertTeardownOrder(1, 1, 3);
+        try StubHooks.assertTeardownOrder(2, 2, 3);
     }
 
     // 2. Context.initFromDeviceAndStream preserves the exact same #528 S1/T01 teardown order.
@@ -2440,9 +2454,9 @@ test "#774 & #776: Context.initWithVTable, initFromDeviceAndStream, stubVTable, 
         const dev_ds = try qs.Device.initForTest(&vt_res, tfacts);
         const stream_ds = try dev_ds.createStream();
         var ctx_ds = try qs.Context.initFromDeviceAndStream(alloc, dev_ds, stream_ds);
-        const wrapped_ds = try ctx_ds.wraps.wrapTensor(ctx_ds.dev, &page_backing, &.{16}, .float32);
-        ctx_ds.makeBufferResident(wrapped_ds.mtl_buf.?);
-        ctx_ds.evictBufferResident(wrapped_ds.mtl_buf.?);
+        const wres_ds = try ctx_ds.wraps.wrapExternalResident(ctx_ds.dev, &page_backing, @sizeOf(@TypeOf(page_backing)), false);
+        try std.testing.expect(wres_ds.wired);
+        ctx_ds.invalidateExternalRange(&page_backing, @sizeOf(@TypeOf(page_backing)));
         ctx_ds.deinit();
         try StubHooks.assertTeardownOrder(1, 1, 1);
     }

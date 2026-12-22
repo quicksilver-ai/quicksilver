@@ -631,6 +631,113 @@ ln -s "$work/outside-rt-v2" "$real_home/.quickpack/toolchains/quicksilver/v2"
 run_expect_fail "RT-anchor-symlink-version-refused" "$proj_rt_sym" "PathEscape" \
     env -u QUICKPACK_HOME HOME="$sym_home" "$qpk" runtime use v2
 
+# ── #1086 Row 5: write paths (add, update, remove <dep>) across Cases A-D ────
+# Every non-ok/non-match store outcome triggers a clean full walk, exits 0,
+# passes `qpk verify` after, and replaces a symlinked kind folder without following it.
+row5_outside="$work/row5-outside"
+mkdir -p "$row5_outside/libs/dep_a"
+printf 'UNTOUCHED-ROW5-SENTINEL\n' > "$row5_outside/libs/sentinel.txt"
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$row5_outside/libs/dep_a/LICENSE"
+
+row5_run_case() {
+    local case_name="$1"
+    local corrupt_kind="$2"
+    local op="$3"
+    local p="$work/row5-${case_name}-${op}"
+    mkdir -p "$p/up_a" "$p/up_b" "$p/up_c" "$p/home"
+    printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$p/LICENSE"
+    for d in up_a up_b up_c; do
+        printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$p/$d/LICENSE"
+        printf '%s-v1\n' "$d" > "$p/$d/data.txt"
+    done
+    cat > "$p/quickpack.yaml" <<'YAML'
+package:
+  name: row5-app
+  version: 0.1.0
+  license: MIT
+libs:
+  dep_a:
+    source: path
+    path: up_a
+  dep_b:
+    source: path
+    path: up_b
+YAML
+    (cd "$p" && QUICKPACK_HOME="$p/home" QUICKSILVER_ENDPOINT=cpu "$qpk" install --endpoint cpu --device apple-m4 >/dev/null 2>&1)
+
+    case "$corrupt_kind" in
+        A)
+            rm -rf "$p/.quickpack/libs/dep_a"
+            ln -s "$row5_outside/libs/dep_a" "$p/.quickpack/libs/dep_a"
+            ;;
+        B)
+            rm -rf "$p/.quickpack/libs"
+            ln -s "$row5_outside/libs" "$p/.quickpack/libs"
+            ;;
+        C)
+            rm -rf "$p/.quickpack/libs/dep_a"
+            printf 'regular-file-at-pkg-slot\n' > "$p/.quickpack/libs/dep_a"
+            ;;
+        D)
+            chmod 000 "$p/.quickpack/libs/dep_a"
+            ;;
+    esac
+
+    local cmd_rc=0
+    case "$op" in
+        add)
+            (cd "$p" && QUICKPACK_HOME="$p/home" QPK_DEVICE=apple-m4 QUICKSILVER_ENDPOINT=cpu "$qpk" add path:up_c --name dep_c --kind libs --endpoint cpu >"$p/op.log" 2>&1) || cmd_rc=$?
+            ;;
+        update)
+            printf 'up_a-v2\n' > "$p/up_a/data.txt"
+            (cd "$p" && QUICKPACK_HOME="$p/home" QUICKSILVER_ENDPOINT=cpu "$qpk" update dep_a --endpoint cpu --device apple-m4 >"$p/op.log" 2>&1) || cmd_rc=$?
+            ;;
+        remove)
+            (cd "$p" && QUICKPACK_HOME="$p/home" QUICKSILVER_ENDPOINT=cpu "$qpk" remove dep_b --endpoint cpu --device apple-m4 >"$p/op.log" 2>&1) || cmd_rc=$?
+            ;;
+    esac
+    if [[ "$cmd_rc" -ne 0 ]]; then
+        echo "FAIL [Row5-$case_name-$op]: expected exit 0, got $cmd_rc" >&2
+        cat "$p/op.log" >&2
+        fail_count=$((fail_count + 1))
+        return
+    fi
+
+    # Verify clean walk replaced symlinked kind/package without touching outside sentinel.
+    if [[ -L "$p/.quickpack/libs" ]] || [[ -L "$p/.quickpack/libs/dep_a" ]]; then
+        echo "FAIL [Row5-$case_name-$op]: symlink survived clean walk" >&2
+        fail_count=$((fail_count + 1))
+        return
+    fi
+    if [[ "$(cat "$row5_outside/libs/sentinel.txt")" != "UNTOUCHED-ROW5-SENTINEL" ]] || [[ -e "$row5_outside/libs/dep_c" ]]; then
+        echo "FAIL [Row5-$case_name-$op]: clean walk followed symlink into outside dir!" >&2
+        fail_count=$((fail_count + 1))
+        return
+    fi
+
+    local ver_rc=0
+    (cd "$p" && QUICKPACK_HOME="$p/home" QUICKSILVER_ENDPOINT=cpu "$qpk" verify --endpoint cpu --device apple-m4 >"$p/verify.log" 2>&1) || ver_rc=$?
+    if [[ "$ver_rc" -ne 0 ]]; then
+        echo "FAIL [Row5-$case_name-$op]: qpk verify failed after clean walk (rc=$ver_rc)" >&2
+        cat "$p/verify.log" >&2
+        fail_count=$((fail_count + 1))
+        return
+    fi
+    echo "PASS [Row5-$case_name-$op]"
+    pass_count=$((pass_count + 1))
+}
+
+for op in add update remove; do
+    row5_run_case "caseA-pkg-symlink" A "$op"
+    row5_run_case "caseB-kind-symlink" B "$op"
+    row5_run_case "caseC-pkg-file" C "$op"
+    if [[ "$(id -u)" -ne 0 ]]; then
+        row5_run_case "caseD-pkg-chmod000" D "$op"
+    else
+        echo "INCOMPLETE [Row5-caseD-pkg-chmod000-$op]: skipped mode-000 check because uid=0"
+    fi
+done
+
 echo "qpk-optional-read-class: ALL $pass_count CHECKS PASSED ($fail_count failed)"
 if [[ "$fail_count" -ne 0 ]]; then
     exit 1

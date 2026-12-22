@@ -814,7 +814,9 @@ test "slice A (D3 3a): 10,000 eager CBs through ring via completion thread leak 
     var fake: FakeGpuBackend = .{ .auto_complete = true };
     defer fake.deinit();
     const s = fake.stream();
-    const hc = try qs.HoldContext.createForQueue(s.raw, s.vt.residencyAdd, s.vt.residencyRemove, s.vt.residencyCommit);
+    var test_led = qs.MemoryLedger.init(std.math.maxInt(u64));
+    defer test_led.deinit();
+    const hc = try qs.HoldContext.createForQueue(s.raw, s.vt.residencyAdd, s.vt.residencyRemove, s.vt.residencyCommit, &test_led);
     defer hc.destroy();
     var st: sa.EpochStream = undefined;
     try sa.initInPlaceWithHoldContext(&st, s, fake.event(), hc);
@@ -1132,7 +1134,9 @@ test "slice A: 5c teardown under pending handler waits until drained before free
         defer fake.deinit();
 
         const s = fake.stream();
-        const hc = try ext.HoldContext.createForQueue(s.raw, s.vt.residencyAdd, s.vt.residencyRemove, s.vt.residencyCommit);
+        var test_led = qs.MemoryLedger.init(std.math.maxInt(u64));
+        defer test_led.deinit();
+        const hc = try ext.HoldContext.createForQueue(s.raw, s.vt.residencyAdd, s.vt.residencyRemove, s.vt.residencyCommit, &test_led);
         defer hc.destroy();
 
         const st = try std.heap.c_allocator.create(sa.EpochStream);
@@ -1187,7 +1191,9 @@ test "slice A: 5c teardown under pending handler waits until drained before free
         defer fake.deinit();
 
         const s = fake.stream();
-        const hc = try ext.HoldContext.createForQueue(s.raw, s.vt.residencyAdd, s.vt.residencyRemove, s.vt.residencyCommit);
+        var test_led = qs.MemoryLedger.init(std.math.maxInt(u64));
+        defer test_led.deinit();
+        const hc = try ext.HoldContext.createForQueue(s.raw, s.vt.residencyAdd, s.vt.residencyRemove, s.vt.residencyCommit, &test_led);
         defer hc.destroy();
 
         const st = try std.heap.c_allocator.create(sa.EpochStream);
@@ -1295,7 +1301,9 @@ test "slice A (D3 3b/3c): NOT_TERMINAL leaks holds & loses context without hangi
         };
         defer fake.deinit();
         const s = fake.stream();
-        const hc_stream = try qs.HoldContext.createForQueue(s.raw, s.vt.residencyAdd, s.vt.residencyRemove, s.vt.residencyCommit);
+        var test_led = qs.MemoryLedger.init(std.math.maxInt(u64));
+        defer test_led.deinit();
+        const hc_stream = try qs.HoldContext.createForQueue(s.raw, s.vt.residencyAdd, s.vt.residencyRemove, s.vt.residencyCommit, &test_led);
         defer hc_stream.destroy();
         const hc_res = try qs.HoldContext.create();
         defer hc_res.destroy();
@@ -1344,7 +1352,9 @@ test "slice A (D3 3b/3c): NOT_TERMINAL leaks holds & loses context without hangi
         };
         defer fake.deinit();
         const s = fake.stream();
-        const hc_stream = try qs.HoldContext.createForQueue(s.raw, s.vt.residencyAdd, s.vt.residencyRemove, s.vt.residencyCommit);
+        var test_led = qs.MemoryLedger.init(std.math.maxInt(u64));
+        defer test_led.deinit();
+        const hc_stream = try qs.HoldContext.createForQueue(s.raw, s.vt.residencyAdd, s.vt.residencyRemove, s.vt.residencyCommit, &test_led);
         defer hc_stream.destroy();
         const hc_res = try qs.HoldContext.create();
         defer hc_res.destroy();

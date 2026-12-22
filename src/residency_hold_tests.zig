@@ -385,12 +385,15 @@ const FakeBackend = struct {
     };
 };
 
+var g_fake_res_ledger = qs.MemoryLedger.init(std.math.maxInt(u64));
+
 fn createFakeHc() !*HoldContext {
     return HoldContext.createForQueue(
         @ptrFromInt(0x2000),
         FakeBackend.vt_with_handler.residencyAdd,
         FakeBackend.vt_with_handler.residencyRemove,
         FakeBackend.vt_with_handler.residencyCommit,
+        &g_fake_res_ledger,
     );
 }
 
@@ -400,6 +403,7 @@ fn createQueueHc(stream: qs.Stream) !*HoldContext {
         stream.vt.residencyAdd,
         stream.vt.residencyRemove,
         stream.vt.residencyCommit,
+        &g_fake_res_ledger,
     );
 }
 
@@ -996,7 +1000,7 @@ test "residency #528: WrapCache wrapped tensor stays live across invalidateRange
     try cb.commitAsync();
 
     const rel_before = FakeBackend.g_buf_releases.load(.acquire);
-    wraps.invalidateRange(&host_mem, @sizeOf(@TypeOf(host_mem)), false);
+    wraps.invalidateRange(&host_mem, @sizeOf(@TypeOf(host_mem)));
     wraps.deinit();
     // Still held by in-flight CB: bufferRelease has NOT run yet!
     try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
@@ -3782,6 +3786,8 @@ test "teardown r3 H1 (P05): WrapEntry evicts+commits while owner alive and skips
         defer hc_b.destroy();
 
         var host_mem: [64]f32 align(16) = @splat(1.0);
+        const wres = try ctx_a.wraps.wrapExternalResident(dev, @ptrCast(&host_mem), @sizeOf(@TypeOf(host_mem)), false);
+        try std.testing.expect(wres.wired);
         const t = try ctx_a.wraps.wrapTensor(dev, @ptrCast(&host_mem), &.{64}, .float32);
 
         var cb_b = try qs.CommandBuffer.beginWithHoldContext(stream_b, false, hc_b);
@@ -3833,6 +3839,8 @@ test "teardown r3 H1 (P05): WrapEntry evicts+commits while owner alive and skips
         defer hc_b.destroy();
 
         var host_mem: [64]f32 align(16) = @splat(2.0);
+        const wres = try ctx_a.wraps.wrapExternalResident(dev, @ptrCast(&host_mem), @sizeOf(@TypeOf(host_mem)), false);
+        try std.testing.expect(wres.wired);
         const t = try ctx_a.wraps.wrapTensor(dev, @ptrCast(&host_mem), &.{64}, .float32);
 
         var cb_b = try qs.CommandBuffer.beginWithHoldContext(stream_b, false, hc_b);

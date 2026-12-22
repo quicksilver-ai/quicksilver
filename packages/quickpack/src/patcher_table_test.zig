@@ -39,7 +39,8 @@ fn collectTree(alloc: Allocator, pkg_dir: []const u8) ![]patcher_cases.FileSpec 
         for (stack.items) |p| alloc.free(p);
         stack.deinit(alloc);
     }
-    try stack.append(alloc, try alloc.dupe(u8, ""));
+    try stack.ensureUnusedCapacity(alloc, 1);
+    stack.appendAssumeCapacity(try alloc.dupe(u8, ""));
     while (stack.pop()) |rel| {
         defer alloc.free(rel);
         const full = if (rel.len == 0)
@@ -58,10 +59,19 @@ fn collectTree(alloc: Allocator, pkg_dir: []const u8) ![]patcher_cases.FileSpec 
                 try std.fmt.allocPrint(alloc, "{s}/{s}", .{ rel, ent.name });
             switch (ent.kind) {
                 .directory => {
-                    try dir_list.append(alloc, child_rel);
-                    try stack.append(alloc, try alloc.dupe(u8, child_rel));
+                    errdefer alloc.free(child_rel);
+                    try dir_list.ensureUnusedCapacity(alloc, 1);
+                    try stack.ensureUnusedCapacity(alloc, 1);
+                    const stack_dup = try alloc.dupe(u8, child_rel);
+                    dir_list.appendAssumeCapacity(child_rel);
+                    stack.appendAssumeCapacity(stack_dup);
                 },
-                .file => try file_list.append(alloc, child_rel),
+                .file => {
+                    file_list.append(alloc, child_rel) catch |err| {
+                        alloc.free(child_rel);
+                        return err;
+                    };
+                },
                 else => {
                     alloc.free(child_rel);
                     return error.UnexpectedEntryKind;
@@ -82,14 +92,17 @@ fn collectTree(alloc: Allocator, pkg_dir: []const u8) ![]patcher_cases.FileSpec 
         }
         out.deinit(alloc);
     }
+    try out.ensureTotalCapacity(alloc, file_list.items.len);
     for (file_list.items) |rel| {
         const full = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ pkg_dir, rel });
         defer alloc.free(full);
         const bytes = try cwd.readFileAlloc(std.testing.io, full, alloc, .limited(1024 * 1024));
+        errdefer alloc.free(bytes);
         const full_z = try alloc.dupeSentinel(u8, full, 0);
         defer alloc.free(full_z);
         const exec = std.c.access(full_z.ptr, std.c.X_OK) == 0;
-        try out.append(alloc, .{ .path = try alloc.dupe(u8, rel), .exec = exec, .bytes = bytes });
+        const path_dup = try alloc.dupe(u8, rel);
+        out.appendAssumeCapacity(.{ .path = path_dup, .exec = exec, .bytes = bytes });
     }
     return out.toOwnedSlice(alloc);
 }
@@ -805,4 +818,34 @@ test "patcher #697: hunk header starts/counts above i64 max fail closed without 
     const unchanged = try tmp.dir.readFileAlloc(io, "pkg/src/value.txt", alloc, .limited(1024));
     defer alloc.free(unchanged);
     try std.testing.expectEqualStrings("original\n", unchanged);
+}
+
+test "#962: patcher_table_test collectTree is OOM-safe" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "pkg/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/a.txt", .data = "alpha\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/sub/b.txt", .data = "beta\n" });
+
+    const pkg_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/pkg", .{&tmp.sub_path});
+    defer gpa.free(pkg_dir);
+
+    const Helpers = struct {
+        fn call(a: Allocator, dir: []const u8) !void {
+            const files = try collectTree(a, dir);
+            defer {
+                for (files) |f| {
+                    a.free(f.path);
+                    a.free(f.bytes);
+                }
+                a.free(files);
+            }
+            try std.testing.expectEqual(@as(usize, 2), files.len);
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(gpa, Helpers.call, .{pkg_dir});
 }

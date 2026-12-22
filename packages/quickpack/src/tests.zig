@@ -1793,14 +1793,16 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     // Rust auto-detection + `.quickpack-adapted.yaml` entrypoint resolution (`qpk resolve` path).
     const le_rust = lf.sections.items[0].findEntry("rust_tok").?;
     try std.testing.expectEqualStrings("cargo", le_rust.adapter.?);
-    var st = try store_mod.Store.openRoot(alloc, store_metal);
-    defer st.close();
-    const rust_ver = (try le_rust.displayVersionAlloc(alloc, &st)).?;
+    var opened_st = try store_mod.Store.openRoot(alloc, store_metal);
+    defer opened_st.deinit(alloc);
+    const st = &opened_st.ok;
+    const rust_ver = (try le_rust.displayVersionAlloc(alloc, st)).?;
     defer alloc.free(rust_ver);
     try std.testing.expectEqualStrings("0.4.2", rust_ver);
-    var pkg_rust = try st.openPackage(.lib, "rust_tok");
-    defer pkg_rust.close();
-    var ep_rust = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("rust_tok"), &pkg_rust, "metal")).?;
+    var opened_pkg_rust = try st.openPackage(.lib, "rust_tok");
+    defer opened_pkg_rust.deinit(alloc);
+    const pkg_rust = &opened_pkg_rust.ok;
+    var ep_rust = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("rust_tok"), pkg_rust, "metal")).?;
     defer ep_rust.deinit(alloc);
     const exp_rust_lib = try std.fmt.allocPrint(alloc, "target/release/libfast_tok{s}", .{lib_ext});
     defer alloc.free(exp_rust_lib);
@@ -1811,28 +1813,31 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     // Zig auto-detection + entrypoint resolution.
     const le_zig = lf.sections.items[0].findEntry("zig_ops").?;
     try std.testing.expectEqualStrings("zig_pkg", le_zig.adapter.?);
-    const zig_ver = (try le_zig.displayVersionAlloc(alloc, &st)).?;
+    const zig_ver = (try le_zig.displayVersionAlloc(alloc, st)).?;
     defer alloc.free(zig_ver);
     try std.testing.expectEqualStrings("0.3.1", zig_ver);
-    var pkg_zig = try st.openPackage(.lib, "zig_ops");
-    defer pkg_zig.close();
-    var ep_zig = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("zig_ops"), &pkg_zig, "metal")).?;
+    var opened_pkg_zig = try st.openPackage(.lib, "zig_ops");
+    defer opened_pkg_zig.deinit(alloc);
+    const pkg_zig = &opened_pkg_zig.ok;
+    var ep_zig = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("zig_ops"), pkg_zig, "metal")).?;
     defer ep_zig.deinit(alloc);
     try std.testing.expectEqualStrings("zig build -Doptimize=ReleaseFast", ep_zig.build.?);
 
     // HF model auto-detection (no build, no entrypoint).
     const le_hf = lf.sections.items[0].findEntry("hf_weights").?;
     try std.testing.expectEqualStrings("hf_model", le_hf.adapter.?);
-    var pkg_hf = try st.openPackage(.weight, "hf_weights");
-    defer pkg_hf.close();
-    try std.testing.expect((try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("hf_weights"), &pkg_hf, "metal")) == null);
+    var opened_pkg_hf = try st.openPackage(.weight, "hf_weights");
+    defer opened_pkg_hf.deinit(alloc);
+    const pkg_hf = &opened_pkg_hf.ok;
+    try std.testing.expect((try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("hf_weights"), pkg_hf, "metal")) == null);
 
     // Explicit overlay override (`rust_custom`), shim copy, and synthetic transitive `extra_helper`.
     const le_custom = lf.sections.items[0].findEntry("rust_custom").?;
     try std.testing.expectEqualStrings("overlay", le_custom.adapter.?);
-    var pkg_custom = try st.openPackage(.lib, "rust_custom");
-    defer pkg_custom.close();
-    var ep_custom = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("rust_custom"), &pkg_custom, "metal")).?;
+    var opened_pkg_custom = try st.openPackage(.lib, "rust_custom");
+    defer opened_pkg_custom.deinit(alloc);
+    const pkg_custom = &opened_pkg_custom.ok;
+    var ep_custom = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("rust_custom"), pkg_custom, "metal")).?;
     defer ep_custom.deinit(alloc);
     try std.testing.expectEqualStrings("target/release/libcustom_tok.so", ep_custom.library);
     try std.testing.expectEqualStrings("qs_tok_init", ep_custom.symbol.?);
@@ -1872,9 +1877,9 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     try std.testing.expectEqual(@as(usize, 1), n_rdna4);
     const le_cmake = lf_rdna4.sections.items[0].findEntry("cmake_math").?;
     try std.testing.expectEqualStrings("cmake", le_cmake.adapter.?);
-    var st_rdna4 = try store_mod.Store.openRoot(alloc, store_rdna4);
-    defer st_rdna4.close();
-    const cmake_ver = (try le_cmake.displayVersionAlloc(alloc, &st_rdna4)).?;
+    var opened_rdna4 = try store_mod.Store.openRoot(alloc, store_rdna4);
+    defer opened_rdna4.deinit(alloc);
+    const cmake_ver = (try le_cmake.displayVersionAlloc(alloc, &opened_rdna4.ok)).?;
     defer alloc.free(cmake_ver);
     try std.testing.expectEqualStrings("2.1.0", cmake_ver);
 
@@ -2308,11 +2313,11 @@ test "quickpack.license: deterministic THIRD_PARTY_NOTICES.md generation and pub
     try std.testing.expect(lf.sections.items[0].findEntry("mit_pkg") != null);
 
     // Deterministic `THIRD_PARTY_NOTICES.md` generation (identical across repeated runs, preserves copyright + NOTICE + LICENSE).
-    var st = try store_mod.Store.openRoot(alloc, store);
-    defer st.close();
-    const notices1 = try lf.sections.items[0].generateNotices(alloc, std.testing.io, &st, m.name, m.version);
+    var opened_st = try store_mod.Store.openRoot(alloc, store);
+    defer opened_st.deinit(alloc);
+    const notices1 = try lf.sections.items[0].generateNotices(alloc, std.testing.io, &opened_st.ok, m.name, m.version);
     defer alloc.free(notices1);
-    const notices2 = try lf.sections.items[0].generateNotices(alloc, std.testing.io, &st, m.name, m.version);
+    const notices2 = try lf.sections.items[0].generateNotices(alloc, std.testing.io, &opened_st.ok, m.name, m.version);
     defer alloc.free(notices2);
     try std.testing.expectEqualStrings(notices1, notices2);
     try std.testing.expect(std.mem.indexOf(u8, notices1, "# Third-Party Software Notices") != null);
@@ -2485,9 +2490,9 @@ test "quickpack.license: post-adapter tree check (shim + synthesized manifest), 
     try std.testing.expect(std.mem.indexOf(u8, lock_yaml, "license:") == null);
 
     // `THIRD_PARTY_NOTICES.md` includes the adapted package with its post-adapter license.
-    var st_adapt = try store_mod.Store.openRoot(alloc, store);
-    defer st_adapt.close();
-    const notices_md = try lf.sections.items[0].generateNotices(alloc, std.testing.io, &st_adapt, m.name, m.version);
+    var opened_st_adapt = try store_mod.Store.openRoot(alloc, store);
+    defer opened_st_adapt.deinit(alloc);
+    const notices_md = try lf.sections.items[0].generateNotices(alloc, std.testing.io, &opened_st_adapt.ok, m.name, m.version);
     defer alloc.free(notices_md);
     try std.testing.expect(std.mem.indexOf(u8, notices_md, "adapted_apache") != null);
     try std.testing.expect(std.mem.indexOf(u8, notices_md, "| `adapted_apache` | `1.0.0` | `Apache-2.0` | direct |") != null);
@@ -2730,7 +2735,7 @@ test "quickpack.device: quickdevice.yaml capability schema, attested features, a
         const qd = @import("quickdevice");
         const yaml_text = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, qd_path, alloc, .limited(64 * 1024));
         defer alloc.free(yaml_text);
-        var dp = try qd.parseProfileYaml(alloc, yaml_text);
+        var dp = try qd.parseCompleteProfile(alloc, yaml_text, null);
         defer dp.deinit(alloc);
 
         var m5_info: qd.probe.QdObservation = .{
@@ -6640,9 +6645,9 @@ test "#419: generateNotices summary table shows 16 hex digits after sha256-tree-
         .edges = demo_edges,
     });
 
-    var st = try store_mod.Store.openRoot(alloc, store_path);
-    defer st.close();
-    const notices = try lf.generateNotices(alloc, io, &st, "app", "0.1.0");
+    var opened_st = try store_mod.Store.openRoot(alloc, store_path);
+    defer opened_st.deinit(alloc);
+    const notices = try lf.generateNotices(alloc, io, &opened_st.ok, "app", "0.1.0");
     defer alloc.free(notices);
 
     try std.testing.expect(std.mem.indexOf(u8, notices, "| `demo` | `1.0.0` | `MIT` | direct | `path:../demo` | `7a8b9c0d1e2f3a4b` |") != null);
@@ -7465,6 +7470,13 @@ test "qpk-tag-verify: HEAD is exact-only and never falls back to refs/tags/HEAD 
     }
 }
 
+fn hostPathForTest() ![]const u8 {
+    const qsenv = @import("qsenv");
+    var diag: qsenv.ParseDiagnostic = .{};
+    const cfg = try qsenv.Config.initForImageFromEnv(.qpk, &diag);
+    return cfg.get(.path);
+}
+
 test "qpk-tag-verify: full-SHA rev naming annotated tag object is refused with RevNotCommit" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -7523,13 +7535,7 @@ test "qpk-tag-verify: full-SHA rev naming annotated tag object is refused with R
 
     var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
     defer env_map.deinit(alloc);
-    const qsenv = @import("qsenv");
-    const host_path: []const u8 = blk_p: {
-        var diag: qsenv.ParseDiagnostic = .{};
-        const cfg = qsenv.Config.initForImageFromEnv(.qpk, &diag) catch break :blk_p "/usr/bin:/bin";
-        break :blk_p cfg.get(.path);
-    };
-    try env_map.put(alloc, "PATH", host_path);
+    try env_map.put(alloc, "PATH", try hostPathForTest());
     try env_map.put(alloc, "GIT_CONFIG_COUNT", "1");
     try env_map.put(alloc, "GIT_CONFIG_KEY_0", instead_key);
     try env_map.put(alloc, "GIT_CONFIG_VALUE_0", "https://github.com/fixture/ann.git");
@@ -10274,8 +10280,9 @@ test "quickpack.license (#1018): mlx-serve LICENSE+LICENSE-APACHE-2.0+NOTICE fin
     // omits Apache-2.0's `Copyright [yyyy] [name of copyright owner]` template and prose lines.
     const store_path = try std.fmt.allocPrint(alloc, "{s}/store", .{root});
     defer alloc.free(store_path);
-    var st = try store_mod.Store.openRoot(alloc, store_path);
-    defer st.close();
+    var opened_st = try store_mod.Store.openRoot(alloc, store_path);
+    defer opened_st.deinit(alloc);
+    const st = &opened_st.ok;
     const d0 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const entries = [_]license.NoticeEntryInput{.{
         .name = "mlx_serve_tok",
@@ -10285,7 +10292,7 @@ test "quickpack.license (#1018): mlx-serve LICENSE+LICENSE-APACHE-2.0+NOTICE fin
         .commit = "7b4bd09900000000000000000000000000000000",
         .sha256 = manifest.TREE_DIGEST_PREFIX ++ d0,
     }};
-    const md = try license.generateNotices(alloc, io, &st, "quicktok", "0.1.0", &entries);
+    const md = try license.generateNotices(alloc, io, st, "quicktok", "0.1.0", &entries);
     defer alloc.free(md);
 
     try std.testing.expect(std.mem.indexOf(u8, md, "| `mlx_serve_tok` | `-` | `MIT AND Apache-2.0` | direct |") != null);
@@ -10388,8 +10395,9 @@ test "quickpack.license (R2): Rust crate with LICENSE + LICENSE-MIT + LICENSE-AP
     // Verify `(C) Copyright` and `/* Copyright` lines are preserved in `- Attribution:`.
     const store_path = try std.fmt.allocPrint(alloc, "{s}/store", .{root});
     defer alloc.free(store_path);
-    var st = try store_mod.Store.openRoot(alloc, store_path);
-    defer st.close();
+    var opened_st = try store_mod.Store.openRoot(alloc, store_path);
+    defer opened_st.deinit(alloc);
+    const st = &opened_st.ok;
     const inputs = [_]license.NoticeEntryInput{.{
         .name = "rust_dual_with_generic",
         .kind = "libs",
@@ -10399,7 +10407,7 @@ test "quickpack.license (R2): Rust crate with LICENSE + LICENSE-MIT + LICENSE-AP
         .license = rust_rep.primary_license,
         .sha256 = "sha256-tree-v2:0000000000000000000000000000000000000000000000000000000000000000",
     }};
-    const md = try license.generateNotices(alloc, io, &st, "app", "0.1.0", &inputs);
+    const md = try license.generateNotices(alloc, io, st, "app", "0.1.0", &inputs);
     defer alloc.free(md);
     try std.testing.expect(std.mem.indexOf(u8, md, "  - (C) Copyright 2026 IBM Corp.\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, md, "  - /* Copyright 2025 Acme Labs */\n") != null);
@@ -10425,6 +10433,178 @@ test "quickpack.license (R2): Rust crate with LICENSE + LICENSE-MIT + LICENSE-AP
     defer bad_rep.deinit();
     try std.testing.expect(bad_rep.blocked);
     try std.testing.expect(std.mem.indexOf(u8, bad_rep.block_reason.?, "could not be parsed") != null);
+}
+
+test "#966: prepareClean refuses symlinked .quickpack before touching journal, and discards stuck pending journal on real store" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const old_cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(old_cwd);
+    const old_cwd_z = try alloc.dupeSentinel(u8, old_cwd, 0);
+    defer alloc.free(old_cwd_z);
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(tmp_abs);
+    const tmp_abs_z = try alloc.dupeSentinel(u8, tmp_abs, 0);
+    defer alloc.free(tmp_abs_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(tmp_abs_z.ptr));
+    defer _ = std.c.chdir(old_cwd_z.ptr);
+
+    try cwd.createDirPath(io, ".qpk-history");
+    try cwd.createDirPath(io, ".quickpack-real");
+    try cwd.writeFile(io, .{ .sub_path = ".qpk-history/pending", .data = "version: 99\n" });
+    try cwd.writeFile(io, .{ .sub_path = ".qpk-history/journal", .data = "v1\nstage=.qpk-history/missing\ninode=1\n" });
+
+    // 1. Symlinked `.quickpack`: prepareClean MUST fail closed BEFORE deleting `.qpk-history/pending` or `journal`.
+    try cwd.symLink(io, ".quickpack-real", ".quickpack", .{ .is_directory = true });
+    try std.testing.expectError(error.RecoveryRequired, fetcher.prepareClean(alloc, io));
+    const pend_st = try fsopen.statOptional(alloc, fsopen.CWD, ".qpk-history/pending", .{ .source = .project, .max_bytes = 0 }, .file);
+    try std.testing.expect(pend_st != null);
+    const jour_st = try fsopen.statOptional(alloc, fsopen.CWD, ".qpk-history/journal", .{ .source = .project, .max_bytes = 0 }, .file);
+    try std.testing.expect(jour_st != null);
+
+    // 2. Real `.quickpack` directory: prepareClean discards stuck pending/journal cleanly.
+    try cwd.deleteFile(io, ".quickpack");
+    try cwd.rename(".quickpack-real", cwd, ".quickpack", io);
+    try fetcher.prepareClean(alloc, io);
+    try std.testing.expect((try fsopen.statOptional(alloc, fsopen.CWD, ".qpk-history/pending", .{ .source = .project, .max_bytes = 0 }, .file)) == null);
+    try std.testing.expect((try fsopen.statOptional(alloc, fsopen.CWD, ".qpk-history/journal", .{ .source = .project, .max_bytes = 0 }, .file)) == null);
+}
+
+test "#749: files: shape fetches 64-hex rev and symbolic ref from SHA-256 git repo" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const tools_mod = @import("tools.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root_dir);
+    const repo_sha256_dir = try std.fmt.allocPrint(alloc, "{s}/repo_sha256", .{root_dir});
+    defer alloc.free(repo_sha256_dir);
+    const repo_sha1_dir = try std.fmt.allocPrint(alloc, "{s}/repo_sha1", .{root_dir});
+    defer alloc.free(repo_sha1_dir);
+    const store_dir = try std.fmt.allocPrint(alloc, "{s}/store", .{root_dir});
+    defer alloc.free(store_dir);
+
+    try tmp.dir.createDirPath(io, "repo_sha256");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo_sha256/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo_sha256/data.txt", .data = "sha256-payload\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo_sha256/unused.txt", .data = "ignored\n" });
+
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{
+        .git_args = &.{ "init", "-q", "--object-format=sha256", "-b", "main", repo_sha256_dir },
+        .ceiling_dir = ".",
+    });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{ .git_dir = repo_sha256_dir, .git_args = &.{ "add", "." }, .ceiling_dir = "." });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{
+        .git_dir = repo_sha256_dir,
+        .git_args = &.{ "-c", "user.email=test@example.invalid", "-c", "user.name=fixture", "commit", "-qm", "init sha256" },
+        .ceiling_dir = ".",
+    });
+    var sha256_res = try tools_mod.run(alloc, io, .git_untrusted_meta, .{
+        .git_dir = repo_sha256_dir,
+        .git_args = &.{ "rev-parse", "HEAD" },
+        .ceiling_dir = ".",
+    });
+    defer sha256_res.deinit(alloc);
+    const oid64 = std.mem.trim(u8, sha256_res.stdout, " \t\r\n");
+    try std.testing.expectEqual(@as(usize, 64), oid64.len);
+
+    var oid64_upper_buf: [64]u8 = undefined;
+    for (oid64, 0..) |c, i| oid64_upper_buf[i] = std.ascii.toUpper(c);
+
+    // Control SHA-1 repo so we verify SHA-1 files: selection still works.
+    try tmp.dir.createDirPath(io, "repo_sha1");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo_sha1/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo_sha1/data.txt", .data = "sha1-payload\n" });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{
+        .git_args = &.{ "init", "-q", "--object-format=sha1", "-b", "main", repo_sha1_dir },
+        .ceiling_dir = ".",
+    });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{ .git_dir = repo_sha1_dir, .git_args = &.{ "add", "." }, .ceiling_dir = "." });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{
+        .git_dir = repo_sha1_dir,
+        .git_args = &.{ "-c", "user.email=test@example.invalid", "-c", "user.name=fixture", "commit", "-qm", "init sha1" },
+        .ceiling_dir = ".",
+    });
+    var sha1_res = try tools_mod.run(alloc, io, .git_untrusted_meta, .{
+        .git_dir = repo_sha1_dir,
+        .git_args = &.{ "rev-parse", "HEAD" },
+        .ceiling_dir = ".",
+    });
+    defer sha1_res.deinit(alloc);
+    const oid40 = std.mem.trim(u8, sha1_res.stdout, " \t\r\n");
+    try std.testing.expectEqual(@as(usize, 40), oid40.len);
+
+    const real_sha256 = try std.Io.Dir.cwd().realPathFileAlloc(io, repo_sha256_dir, alloc);
+    defer alloc.free(real_sha256);
+    const real_sha1 = try std.Io.Dir.cwd().realPathFileAlloc(io, repo_sha1_dir, alloc);
+    defer alloc.free(real_sha1);
+    const instead_256 = try std.fmt.allocPrint(alloc, "url.file://{s}.insteadOf", .{real_sha256});
+    defer alloc.free(instead_256);
+    const instead_1 = try std.fmt.allocPrint(alloc, "url.file://{s}.insteadOf", .{real_sha1});
+    defer alloc.free(instead_1);
+
+    var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env_map.deinit(alloc);
+    try env_map.put(alloc, "PATH", try hostPathForTest());
+    try env_map.put(alloc, "GIT_CONFIG_COUNT", "2");
+    try env_map.put(alloc, "GIT_CONFIG_KEY_0", instead_256);
+    try env_map.put(alloc, "GIT_CONFIG_VALUE_0", "https://github.com/fixture/sha256repo.git");
+    try env_map.put(alloc, "GIT_CONFIG_KEY_1", instead_1);
+    try env_map.put(alloc, "GIT_CONFIG_VALUE_1", "https://github.com/fixture/sha1repo.git");
+
+    const Case = struct {
+        name: []const u8,
+        repo: []const u8,
+        rev: []const u8,
+        want_commit: []const u8,
+        want_data: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .name = "s256_lower", .repo = "fixture/sha256repo", .rev = oid64, .want_commit = oid64, .want_data = "sha256-payload\n" },
+        .{ .name = "s256_upper", .repo = "fixture/sha256repo", .rev = &oid64_upper_buf, .want_commit = oid64, .want_data = "sha256-payload\n" },
+        .{ .name = "s256_branch", .repo = "fixture/sha256repo", .rev = "main", .want_commit = oid64, .want_data = "sha256-payload\n" },
+        .{ .name = "s1_ctrl", .repo = "fixture/sha1repo", .rev = oid40, .want_commit = oid40, .want_data = "sha1-payload\n" },
+    };
+
+    for (cases) |c| {
+        var dep: manifest.DepSpec = .{
+            .name = try alloc.dupe(u8, c.name),
+            .kind = .lib,
+            .source = .github,
+            .repo = try alloc.dupe(u8, c.repo),
+            .rev = try alloc.dupe(u8, c.rev),
+        };
+        defer dep.deinit(alloc);
+        try dep.files.append(alloc, try alloc.dupe(u8, "data.txt"));
+
+        var entry = try fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
+            .allow_resolution = true,
+            .store_root = store_dir,
+            .tool_env = tools_mod.EnvLookup.fromMap(&env_map),
+        });
+        defer entry.deinit(alloc);
+        try std.testing.expectEqualStrings(c.want_commit, entry.commit.?);
+
+        const installed_path = try std.fmt.allocPrint(alloc, "{s}/libs/{s}/data.txt", .{ store_dir, c.name });
+        defer alloc.free(installed_path);
+        const got_data = try std.Io.Dir.cwd().readFileAlloc(io, installed_path, alloc, .limited(1024));
+        defer alloc.free(got_data);
+        try std.testing.expectEqualStrings(c.want_data, got_data);
+    }
 }
 
 test {

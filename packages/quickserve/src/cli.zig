@@ -4,21 +4,23 @@ const std = @import("std");
 const bench = @import("bench.zig");
 const http_server = @import("http_server.zig");
 
-pub const USAGE =
+pub const DEFAULT_ENGINE: []const u8 = "builtin";
+
+pub const USAGE = std.fmt.comptimePrint(
     \\qsrv — Minimalistic OpenAI-Compatible HTTP Server for Quicksilver (quickserve)
     \\
     \\Usage:
     \\  qsrv --model <dir> [options]
     \\  qsrv bench --model <dir> --workloads <dir> [options]
-    \\  qsrv recipe show [--json] [--recipe <name>] [--variant <name>] [--engine <builtin|pkg|path>]
+    \\  qsrv recipe show [--json] [--recipe <name>] [--variant <name>] [--engine <{s}|pkg|path>]
     \\
     \\Options:
     \\  --model <dir>               Model directory (required for serving and bench)
     \\  --workloads <dir>           Workload directory (order.txt, SHA256SUMS, bodies; required for bench)
-    \\  --warmup <full|short|none>  Bench warm-up mode: full (default), short (16-tok first prompt), or none
-    \\  --engine <builtin|pkg|path> Engine source: 'builtin' (default), package name, or .dylib/.so path
-    \\  --host <addr>               Bind address (default: 127.0.0.1)
-    \\  --port <u16>                Bind port (default: 8080)
+    \\  --warmup <full|short|none>  Bench warm-up mode: full (default), short ({d}-tok first prompt), or none
+    \\  --engine <{s}|pkg|path> Engine source: '{s}' (default), package name, or .dylib/.so path
+    \\  --host <addr>               Bind address (default: {s})
+    \\  --port <u16>                Bind port (default: {d})
     \\  --served-model-name <name>  Override model ID advertised by /v1/models
     \\  --context <u32>             Context window override (beats recipe value)
     \\  --max-concurrent <u32>      Max concurrent sequences (beats recipe value)
@@ -27,21 +29,30 @@ pub const USAGE =
     \\  --defaults <json>           Sampling defaults JSON object (beats recipe)
     \\  --recipe <name>             Force a named serving recipe (or set QSRV_RECIPE)
     \\  --variant <name>            Select a @<variant> serving recipe
-    \\  --max-connections <u32>     Max concurrent HTTP connections (default: 32)
-    \\  --max-body-bytes <usize>    Max HTTP request body bytes (default: 4194304)
+    \\  --max-connections <u32>     Max concurrent HTTP connections (default: {d})
+    \\  --max-body-bytes <usize>    Max HTTP request body bytes (default: {d})
     \\  --chat-template <path>      Optional Jinja chat template file override
     \\  --chat-template-variant <n> Optional named chat template variant (e.g. tool_use)
     \\  --use-generation-config     Load default sampling params from <model>/generation_config.json
     \\  --api-key <secret>          Optional Bearer API key required on /v1/* routes
     \\  -h, --help                  Show this help and exit 0
     \\
-;
+, .{
+    DEFAULT_ENGINE,
+    bench.SHORT_WARMUP_MAX_TOKENS,
+    DEFAULT_ENGINE,
+    DEFAULT_ENGINE,
+    http_server.DEFAULT_HOST,
+    http_server.DEFAULT_PORT,
+    http_server.DEFAULT_MAX_CONNECTIONS,
+    http_server.DEFAULT_MAX_BODY_BYTES,
+});
 
 pub const RecipeShowArgs = struct {
     json: bool = false,
     model_dir: []const u8 = "",
     use_generation_config: bool = false,
-    engine: []const u8 = "builtin",
+    engine: []const u8 = DEFAULT_ENGINE,
     recipe: ?[]const u8 = null,
     variant: ?[]const u8 = null,
     context: ?u32 = null,
@@ -54,9 +65,9 @@ pub const RecipeShowArgs = struct {
 
 pub const CliArgs = struct {
     model_dir: []const u8 = "",
-    engine: []const u8 = "builtin",
-    host: []const u8 = "127.0.0.1",
-    port: u16 = 8080,
+    engine: []const u8 = DEFAULT_ENGINE,
+    host: []const u8 = http_server.DEFAULT_HOST,
+    port: u16 = http_server.DEFAULT_PORT,
     served_model_name: ?[]const u8 = null,
     context: u32 = 0,
     context_set: bool = false,

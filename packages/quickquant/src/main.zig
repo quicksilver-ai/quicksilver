@@ -6,7 +6,7 @@
 //! - `qquant bench`                                           Accuracy/SNR benchmark across all 27 formats
 //! - `qquant inspect <model.safetensors|model.gguf>`          Inspect tensors & estimate footprints
 //! - `qquant plan <model.safetensors> [--plan <name>]`        Print JSON mixed-precision quantization plan
-//! - `qquant convert <in.safetensors> <out.safetensors|out.gguf> [--format <f> | --plan <p>]`
+//! - `qquant convert <in.safetensors> <out.safetensors|out.gguf> [--format <f> | --plan <p> (.safetensors only)]`
 //! - `qquant eval-kld <ref.f32> <quant.f32> --vocab <V>`      Evaluate KLD/JSD/top-1/top-5 on logit dumps
 
 const std = @import("std");
@@ -25,7 +25,7 @@ const USAGE =
     \\  qquant bench                                             Benchmark all 27 formats on LLM weights
     \\  qquant inspect <model.safetensors|model.gguf>            Inspect tensors & estimate footprints
     \\  qquant plan <model.safetensors> [--plan <name>]          Emit JSON mixed-precision quantization plan
-    \\  qquant convert <in.safetensors> <out.safetensors|.gguf>  Convert model (--format <fmt> | --plan <name>)
+    \\  qquant convert <in.safetensors> <out.safetensors|.gguf>  Convert model (--format <fmt>; --plan <name> for .safetensors)
     \\  qquant eval-kld <ref_f32.bin> <quant_f32.bin> --vocab V  Compute KLD, JSD, top-1 & top-5 agreement
     \\  qquant --version                                         Print version
     \\
@@ -201,7 +201,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, cmd, "convert")) {
         if (args.len < 4) {
-            std.debug.print("qquant convert: usage: qquant convert <in.safetensors> <out.safetensors|.gguf> [--format <f> | --plan <p>]\n", .{});
+            std.debug.print("qquant convert: usage: qquant convert <in.safetensors> <out.safetensors|.gguf> [--format <f> | --plan <p> (.safetensors only)]\n", .{});
             std.process.exit(1);
         }
         const in_path = args[2];
@@ -235,10 +235,14 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             }
         }
+        qq.converter.validateConvertOptions(out_path, plan_opt) catch {
+            std.debug.print("qquant convert: --plan is not supported for .gguf output (use --format <gguf_fmt> or write .safetensors)\n", .{});
+            std.process.exit(1);
+        };
         var st = try qs.SafetensorsFile.openHostReadOnly(gpa, in_path);
         defer st.deinit(null);
 
-        if (std.mem.endsWith(u8, out_path, ".gguf")) {
+        if (qq.converter.isGgufOutputPath(out_path)) {
             const target_fmt = fmt_opt orelse .gguf_q4_k;
             const res = try qq.converter.convertSafetensorsToGgufBytes(gpa, &st, target_fmt, in_path);
             defer gpa.free(res.bytes);

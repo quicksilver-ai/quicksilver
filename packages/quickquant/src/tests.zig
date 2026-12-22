@@ -347,3 +347,213 @@ test "quickquant.converter: InspectSummary.estimateBytes delegates to plans.esti
         }
     }
 }
+
+test "quickquant.converter (#400): fp16/bf16 format override and plan decisions convert F32 tensors and match buildQuantPlan" {
+    const a = std.testing.allocator;
+
+    var sw = qq.SafetensorsWriter.init(a);
+    defer sw.deinit();
+    var w_f32: [2 * 256]f32 = undefined;
+    for (0..w_f32.len) |i| w_f32[i] = @sin(@as(f32, @floatFromInt(i)) * 0.11) * 1.5;
+    var norm_f32: [256]f32 = undefined;
+    for (0..norm_f32.len) |i| norm_f32[i] = 0.5 + @as(f32, @floatFromInt(i)) * 0.01;
+    const idx_i32 = [_]i32{ 1, 2, 3, 4 };
+
+    try sw.addTensor("model.layers.0.mlp.experts.0.gate_proj.weight", "F32", &.{ 2, 256 }, std.mem.sliceAsBytes(&w_f32));
+    try sw.addTensor("model.layers.0.input_layernorm.weight", "F32", &.{256}, std.mem.sliceAsBytes(&norm_f32));
+    try sw.addTensor("model.layers.0.routing.indices", "I32", &.{4}, std.mem.sliceAsBytes(&idx_i32));
+
+    const st_bytes = try sw.toBytes(a);
+    defer a.free(st_bytes);
+    const aligned = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), st_bytes.len);
+    defer a.free(aligned);
+    @memcpy(aligned, st_bytes);
+    var sf = try qs.SafetensorsFile.parseBuffer(a, aligned, false);
+    defer sf.deinit(null);
+
+    // 1. --format fp16 converts F32 tensors to F16 while copying non-float I32 unchanged.
+    {
+        const res = try qq.converter.convertSafetensorsBytes(a, &sf, null, .fp16);
+        defer a.free(res.bytes);
+        try std.testing.expectEqual(@as(usize, 2), res.report.tensors_converted);
+        try std.testing.expectEqual(@as(usize, 1), res.report.tensors_copied);
+        try std.testing.expectEqual(@as(u64, 2 * 256 * 2 + 256 * 2 + 4 * 4), res.report.dst_bytes);
+
+        const out_page = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), res.bytes.len);
+        defer a.free(out_page);
+        @memcpy(out_page, res.bytes);
+        var out_sf = try qs.SafetensorsFile.parseBuffer(a, out_page, false);
+        defer out_sf.deinit(null);
+
+        const wm = out_sf.getMeta("model.layers.0.mlp.experts.0.gate_proj.weight").?;
+        try std.testing.expectEqual(qs.DType.float16, wm.dtype.?);
+        try std.testing.expectEqual(@as(usize, 2), wm.ndim);
+        try std.testing.expectEqual(@as(i64, 2), wm.shape[0]);
+        try std.testing.expectEqual(@as(i64, 256), wm.shape[1]);
+        const w_out = out_sf.getBytes("model.layers.0.mlp.experts.0.gate_proj.weight").?;
+        try std.testing.expectEqual(@as(usize, 2 * 256 * 2), w_out.len);
+        for (0..8) |i| {
+            const bits = std.mem.readInt(u16, w_out[i * 2 ..][0..2], .little);
+            const expected_bits: u16 = @bitCast(@as(f16, @floatCast(w_f32[i])));
+            try std.testing.expectEqual(expected_bits, bits);
+        }
+
+        const nm = out_sf.getMeta("model.layers.0.input_layernorm.weight").?;
+        try std.testing.expectEqual(qs.DType.float16, nm.dtype.?);
+        try std.testing.expectEqual(@as(usize, 1), nm.ndim);
+        try std.testing.expectEqual(@as(i64, 256), nm.shape[0]);
+        try std.testing.expectEqual(@as(usize, 256 * 2), out_sf.getBytes("model.layers.0.input_layernorm.weight").?.len);
+
+        const im = out_sf.getMeta("model.layers.0.routing.indices").?;
+        try std.testing.expectEqual(qs.DType.int32, im.dtype.?);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&idx_i32), out_sf.getBytes("model.layers.0.routing.indices").?);
+    }
+
+    // 2. --format bf16 converts F32 tensors to BF16.
+    {
+        const res = try qq.converter.convertSafetensorsBytes(a, &sf, null, .bf16);
+        defer a.free(res.bytes);
+        try std.testing.expectEqual(@as(usize, 2), res.report.tensors_converted);
+        try std.testing.expectEqual(@as(usize, 1), res.report.tensors_copied);
+        try std.testing.expectEqual(@as(u64, 2 * 256 * 2 + 256 * 2 + 4 * 4), res.report.dst_bytes);
+
+        const out_page = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), res.bytes.len);
+        defer a.free(out_page);
+        @memcpy(out_page, res.bytes);
+        var out_sf = try qs.SafetensorsFile.parseBuffer(a, out_page, false);
+        defer out_sf.deinit(null);
+
+        const nm = out_sf.getMeta("model.layers.0.input_layernorm.weight").?;
+        try std.testing.expectEqual(qs.DType.bfloat16, nm.dtype.?);
+        const n_out = out_sf.getBytes("model.layers.0.input_layernorm.weight").?;
+        try std.testing.expectEqual(@as(usize, 256 * 2), n_out.len);
+        for (0..8) |i| {
+            const bits = std.mem.readInt(u16, n_out[i * 2 ..][0..2], .little);
+            try std.testing.expectEqual(qq.formats.f32ToBf16(norm_f32[i]), bits);
+        }
+    }
+
+    // 3. Plan decision (.bf16 on layernorm) converts F32 -> BF16 and matches buildQuantPlan dst_bytes.
+    {
+        const plan = qq.builtinPlan("hint4l-rp").?;
+        const entries = try qq.converter.buildQuantPlan(a, &sf, plan);
+        defer a.free(entries);
+
+        const res = try qq.converter.convertSafetensorsBytes(a, &sf, plan, null);
+        defer a.free(res.bytes);
+        try std.testing.expectEqual(@as(usize, 2), res.report.tensors_converted);
+        try std.testing.expectEqual(@as(usize, 1), res.report.tensors_copied);
+
+        const out_page = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), res.bytes.len);
+        defer a.free(out_page);
+        @memcpy(out_page, res.bytes);
+        var out_sf = try qs.SafetensorsFile.parseBuffer(a, out_page, false);
+        defer out_sf.deinit(null);
+
+        for (entries) |e| {
+            const got_bytes = out_sf.getBytes(e.name).?;
+            try std.testing.expectEqual(@as(usize, @intCast(e.dst_bytes)), got_bytes.len);
+        }
+        try std.testing.expectEqual(qs.DType.bfloat16, out_sf.getMeta("model.layers.0.input_layernorm.weight").?.dtype.?);
+    }
+
+    // 4. Same-dtype 16-bit tensors copy verbatim; cross-16-bit (F16 <-> BF16) converts.
+    {
+        var sw16 = qq.SafetensorsWriter.init(a);
+        defer sw16.deinit();
+        var f16_vals: [16]u16 = undefined;
+        for (0..16) |i| f16_vals[i] = @bitCast(@as(f16, @floatCast(@as(f32, @floatFromInt(i)) * 0.25)));
+        try sw16.addTensor("w.f16", "F16", &.{16}, std.mem.sliceAsBytes(&f16_vals));
+        const st16 = try sw16.toBytes(a);
+        defer a.free(st16);
+        const page16 = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), st16.len);
+        defer a.free(page16);
+        @memcpy(page16, st16);
+        var sf16 = try qs.SafetensorsFile.parseBuffer(a, page16, false);
+        defer sf16.deinit(null);
+
+        const same = try qq.converter.convertSafetensorsBytes(a, &sf16, null, .fp16);
+        defer a.free(same.bytes);
+        try std.testing.expectEqual(@as(usize, 0), same.report.tensors_converted);
+        try std.testing.expectEqual(@as(usize, 1), same.report.tensors_copied);
+
+        const cross = try qq.converter.convertSafetensorsBytes(a, &sf16, null, .bf16);
+        defer a.free(cross.bytes);
+        try std.testing.expectEqual(@as(usize, 1), cross.report.tensors_converted);
+        try std.testing.expectEqual(@as(usize, 0), cross.report.tensors_copied);
+        const cross_page = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), cross.bytes.len);
+        defer a.free(cross_page);
+        @memcpy(cross_page, cross.bytes);
+        var cross_sf = try qs.SafetensorsFile.parseBuffer(a, cross_page, false);
+        defer cross_sf.deinit(null);
+        try std.testing.expectEqual(qs.DType.bfloat16, cross_sf.getMeta("w.f16").?.dtype.?);
+    }
+
+    // 5. #400 IEEE F16 conversion: NaN, +-inf, overflow (1e5 / -1e5), and -0.0 match plain IEEE f16 cast.
+    {
+        const pos_qnan: f32 = @bitCast(@as(u32, 0x7FC0_0000));
+        const neg_zero: f32 = @bitCast(@as(u32, 0x8000_0000));
+        const specials = [_]f32{
+            pos_qnan,
+            std.math.inf(f32),
+            -std.math.inf(f32),
+            1.0e5,
+            -1.0e5,
+            1.0,
+            neg_zero,
+            -65504.0,
+        };
+        var sw_sp = qq.SafetensorsWriter.init(a);
+        defer sw_sp.deinit();
+        try sw_sp.addTensor("sp.f32", "F32", &.{specials.len}, std.mem.sliceAsBytes(&specials));
+        // Also verify BF16 -> F16 overflow (> 65504) produces +inf, not clamped 65504.
+        const bf16_overflow = [_]u16{ qq.formats.f32ToBf16(1.0e5), qq.formats.f32ToBf16(-1.0e5) };
+        try sw_sp.addTensor("sp.bf16", "BF16", &.{bf16_overflow.len}, std.mem.sliceAsBytes(&bf16_overflow));
+
+        const st_sp = try sw_sp.toBytes(a);
+        defer a.free(st_sp);
+        const page_sp = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), st_sp.len);
+        defer a.free(page_sp);
+        @memcpy(page_sp, st_sp);
+        var sf_sp = try qs.SafetensorsFile.parseBuffer(a, page_sp, false);
+        defer sf_sp.deinit(null);
+
+        const conv = try qq.converter.convertSafetensorsBytes(a, &sf_sp, null, .fp16);
+        defer a.free(conv.bytes);
+        try std.testing.expectEqual(@as(usize, 2), conv.report.tensors_converted);
+        try std.testing.expectEqual(@as(usize, 0), conv.report.tensors_copied);
+
+        const out_page = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), conv.bytes.len);
+        defer a.free(out_page);
+        @memcpy(out_page, conv.bytes);
+        var out_sf = try qs.SafetensorsFile.parseBuffer(a, out_page, false);
+        defer out_sf.deinit(null);
+
+        const got_f32 = out_sf.getBytes("sp.f32").?;
+        try std.testing.expectEqual(@as(usize, specials.len * 2), got_f32.len);
+        for (specials, 0..) |v, i| {
+            const got_bits = std.mem.readInt(u16, got_f32[i * 2 ..][0..2], .little);
+            const want_bits: u16 = @bitCast(@as(f16, @floatCast(v)));
+            try std.testing.expectEqual(want_bits, got_bits);
+        }
+
+        const got_bf16 = out_sf.getBytes("sp.bf16").?;
+        try std.testing.expectEqual(@as(u16, @bitCast(@as(f16, @floatCast(qq.formats.bf16ToF32(bf16_overflow[0]))))), std.mem.readInt(u16, got_bf16[0..2], .little));
+        try std.testing.expectEqual(@as(u16, @bitCast(@as(f16, @floatCast(qq.formats.bf16ToF32(bf16_overflow[1]))))), std.mem.readInt(u16, got_bf16[2..4], .little));
+    }
+}
+
+test "quickquant.converter (#370): validateConvertOptions refuses --plan for .gguf output" {
+    const plan = qq.builtinPlan("gguf-q4-k-m").?;
+    try std.testing.expectError(
+        error.PlanUnsupportedForGguf,
+        qq.converter.validateConvertOptions("out.gguf", plan),
+    );
+    try std.testing.expectError(
+        error.PlanUnsupportedForGguf,
+        qq.converter.validateConvertOptions("/tmp/model.gguf", qq.builtinPlan("hint4l-rp").?),
+    );
+    try qq.converter.validateConvertOptions("out.gguf", null);
+    try qq.converter.validateConvertOptions("out.safetensors", plan);
+    try qq.converter.validateConvertOptions("out.safetensors", null);
+}

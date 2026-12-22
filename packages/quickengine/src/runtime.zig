@@ -312,6 +312,9 @@ const RequestInbox = struct {
         r: *const abi.Request,
         sink: abi.Sink,
     ) abi.Verdict {
+        const sampling_v = abi.validateSampling(r.sampling);
+        if (!sampling_v.isOk()) return sampling_v;
+
         if (abi.refusal(caps, abi.needs(r))) |v| return v;
 
         const prompt_slice = abi.items(u32, r.prompt);

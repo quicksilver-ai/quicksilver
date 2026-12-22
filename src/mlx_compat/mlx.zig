@@ -318,7 +318,6 @@ pub const ConstRingCore = struct {
     cursor: usize = 0,
     live: usize = 1,
     closed: bool = false,
-    fallback_resident: bool = false,
     slot_in_use: []bool,
 
     fn create(ctx: *root.Context, slot_bytes: usize, num_slots: usize) ?*ConstRingCore {
@@ -341,21 +340,13 @@ pub const ConstRingCore = struct {
             b.deinit();
             return null;
         };
-        var fallback_res = false;
-        if (ctx.holdContext().hasOwnerResidency()) {
-            if (b.tryMakeResident()) {
-                ctx.queue.commitResidency();
-            }
-        } else if (ctx.queue.supportsResidency()) {
-            ctx.queue.makeBufferResident(b.raw);
-            ctx.queue.commitResidency();
-            fallback_res = true;
+        if (b.tryMakeResident()) {
+            ctx.holdContext().commitResident();
         }
         core.* = .{
             .buf = b,
             .slot_bytes = slot_bytes,
             .num_slots = num_slots,
-            .fallback_resident = fallback_res,
             .slot_in_use = slots,
         };
         return core;
@@ -399,10 +390,9 @@ pub const ConstRingCore = struct {
             _ = std.c.pthread_mutex_lock(&self.mu);
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
             if (self.buf) |*b| {
-                if (b.isResident() or self.fallback_resident) {
+                if (b.isResident()) {
                     ctx.queue.evictBufferResident(b.raw);
                     ctx.queue.commitResidency();
-                    self.fallback_resident = false;
                 }
                 b.clearResident();
             }
@@ -1780,10 +1770,6 @@ const Runtime = struct {
     fn initInPlace(self: *Runtime, ctx_val: root.Context) ext.Error!void {
         self.ctx = ctx_val;
         errdefer self.ctx.deinit();
-        const rec_ws = std.math.lossyCast(usize, self.ctx.dev.info.recommended_working_set_bytes);
-        if (rec_ws > 0) {
-            self.ctx.holdContext().setResidencyBudget(rec_ws);
-        }
         self.pool = try self.ctx.createPool(std.heap.c_allocator);
         errdefer self.pool.closeAndRelease();
         _ = self.pool.warmBufferPool(self.ctx.dev.env.warm_pool_bytes);
@@ -1792,7 +1778,7 @@ const Runtime = struct {
         self.med_ring = ConstRingCore.create(&self.ctx, MED_CONST_SLOT_BYTES, MED_CONST_NUM_SLOTS);
         errdefer if (self.med_ring) |mr| mr.closeAndRelease(&self.ctx);
         self.shutting_down = .init(false);
-        const memory_default = defaultMemoryLimit(self.ctx.dev.info.recommended_working_set_bytes);
+        const memory_default = defaultMemoryLimit(self.ctx.holdContext().budgetBytes());
         self.memory_limit = .init(memory_default);
         self.wired_limit = .init(0);
         // MLX's default cache limit is its memory limit (max_pool_size_ = block_limit_).
@@ -1852,6 +1838,11 @@ const Runtime = struct {
         }
         const wide_freed = self.pool.closeAndReleaseReportingWideFreed();
         if (wide_freed > 0) noteFreeBytes(wide_freed);
+        // Reset the shared per-device ledger's wired_limit back to full budget so a tight
+        // `mlx_set_wired_limit` cannot outlive this Runtime and cap subsequent lifetimes.
+        if (self.ctx.holdContext().ledger) |led| {
+            _ = led.setWiredLimit(led.budgetBytes()) catch {};
+        }
         self.ctx.deinit();
     }
 
@@ -2169,7 +2160,7 @@ pub const ArrayBox = struct {
 
     /// Lazily wires `.managed_payload` (mmap'd model weights) buffers into the owning queue's
     /// `MTLResidencySet` through `HoldContext.admitSlot` (owner-gated via `withOwner`, P18,
-    /// and bounded by `#554` `wired_limit` / `recommended_working_set_bytes`) on first GPU touch.
+    /// and bounded by `DeviceFacts.ledger` `wired_limit` / `budget`) on first GPU touch.
     /// When idle pooled slabs occupy the residency budget, trims idle pool residency once so model
     /// weights take priority over cached transient slabs. Denied weights stay tracked in
     /// `HoldContext` (for automatic re-wiring on `mlx_set_wired_limit` growth) and stamp
@@ -2183,14 +2174,14 @@ pub const ArrayBox = struct {
                 if (nbytes == 0) return;
                 const hc = self.hold.ctx;
                 if (!hc.hasOwnerResidency()) return;
-                const ep = hc.residencyEpoch();
+                const ep = hc.ledgerEpoch();
                 if (self.residency_slot.last_failed_epoch.load(.acquire) == ep) return;
-                var admitted = hc.admitSlot(&self.residency_slot, raw, nbytes, true);
-                if (!admitted and nbytes <= hc.residencyBudget()) {
+                var admitted = hc.admitSlot(&self.residency_slot, raw, nbytes, true, false);
+                if (!admitted and @as(u64, @intCast(nbytes)) <= hc.wiredUnreservedCap()) {
                     if (g_rt) |rt| {
                         if (rt.ctx.holdContext() == hc) {
                             rt.pool.trimResidencyFor(nbytes);
-                            admitted = hc.admitSlot(&self.residency_slot, raw, nbytes, true);
+                            admitted = hc.admitSlot(&self.residency_slot, raw, nbytes, true, false);
                         }
                     }
                 }
@@ -4092,7 +4083,7 @@ pub fn mlx_device_info_get(info: *mlx_device_info, dev: mlx_device) callconv(.c)
     b.name_buf[nlen] = 0;
 
     b.max_buffer_length = std.math.cast(usize, ctx.dev.info.max_buffer_bytes) orelse std.math.maxInt(usize);
-    b.max_recommended_working_set_size = std.math.cast(usize, ctx.dev.info.recommended_working_set_bytes) orelse std.math.maxInt(usize);
+    b.max_recommended_working_set_size = std.math.cast(usize, ctx.holdContext().budgetBytes()) orelse std.math.maxInt(usize);
     b.max_threadgroup_memory_length = ctx.dev.info.shared_mem_per_block_bytes;
     return 0;
 }
@@ -4204,7 +4195,7 @@ pub fn maxBufferLength() usize {
 
 pub fn maxRecommendedWorkingSet() usize {
     const ctx = getContext() catch return 0;
-    return std.math.cast(usize, ctx.dev.info.recommended_working_set_bytes) orelse std.math.maxInt(usize);
+    return std.math.cast(usize, ctx.holdContext().budgetBytes()) orelse std.math.maxInt(usize);
 }
 
 /// The highest pending write epoch per stream over the arrays in `vec`, or null when no array in
@@ -4328,16 +4319,22 @@ pub fn mlx_set_memory_limit(res: *usize, limit: usize) callconv(.c) c_int {
 
 pub fn mlx_set_wired_limit(res: *usize, limit: usize) callconv(.c) c_int {
     const rt = getRuntime() catch return failErr("mlx_set_wired_limit: no GPU runtime");
-    if (limit > rt.ctx.dev.info.recommended_working_set_bytes) {
+    const hc = rt.ctx.holdContext();
+    const led = hc.ledger orelse return failErr("[metal::set_wired_limit] No device memory ledger.");
+    const limit_u64: u64 = @intCast(limit);
+    if (limit_u64 > led.budgetBytes()) {
         return failErr("[metal::set_wired_limit] Setting a wired limit larger than the maximum working set size is not allowed.");
     }
     res.* = rt.wired_limit.swap(limit, .acq_rel);
-    // Unwire idle pooled slabs FIRST down to `limit` so live weights and arenas are only
-    // unwired if idle pool residency eviction alone cannot reach the new ceiling; then
-    // update HoldContext's residency budget to unwire any remaining live allocations > limit
-    // or re-wire previously unwired tracked allocations when the limit grows (`#554`).
+    // Update the single device ledger limit first so concurrent admissions cannot exceed `limit`,
+    // then unwire idle pooled slabs FIRST down to `limit` so live weights and arenas are only
+    // unwired if idle pool residency eviction alone cannot reach the new ceiling; finally sync
+    // HoldContext's tracked live allocations to the ledger limit (`#554`, `#1056`).
+    _ = led.setWiredLimit(limit_u64) catch {
+        return failErr("[metal::set_wired_limit] Setting a wired limit larger than the maximum working set size is not allowed.");
+    };
     rt.pool.trimResidencyToLimit(limit);
-    rt.ctx.holdContext().setResidencyBudget(limit);
+    hc.syncWiredToLedger();
     return 0;
 }
 
@@ -13274,6 +13271,8 @@ pub const slice_a_test = struct {
     pub const EPOCH_UNBOUNDED_VAL: u64 = EPOCH_UNBOUNDED;
     pub const RING_LEN: usize = INFLIGHT_RING_LEN;
 
+    var test_ledger = root.MemoryLedger.init(std.math.maxInt(u64));
+
     pub fn initInPlace(self: *EpochStream, queue: ext.Stream, event: ext.Event) ext.Error!void {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
         const hc = try ext.HoldContext.createForQueue(
@@ -13281,6 +13280,7 @@ pub const slice_a_test = struct {
             queue.vt.residencyAdd,
             queue.vt.residencyRemove,
             queue.vt.residencyCommit,
+            &test_ledger,
         );
         self.initInPlace(queue, null, event, false, hc);
         self.owns_test_hold_ctx = true;
@@ -13296,6 +13296,7 @@ pub const slice_a_test = struct {
                 queue.vt.residencyAdd,
                 queue.vt.residencyRemove,
                 queue.vt.residencyCommit,
+                &test_ledger,
             );
             self.initInPlace(queue, null, event, false, hc);
             self.owns_test_hold_ctx = true;
@@ -13314,6 +13315,7 @@ pub const slice_a_test = struct {
             queue.vt.residencyAdd,
             queue.vt.residencyRemove,
             queue.vt.residencyCommit,
+            &test_ledger,
         );
         self.initInPlace(queue, residency_stream, event, false, hc);
         self.owns_test_hold_ctx = true;
@@ -13642,25 +13644,25 @@ pub fn arrayIsResidentForTest(arr: mlx_array) bool {
     return box.rootBox().residency_slot.resident.load(.acquire);
 }
 
-/// Test-only helper: reports the active Runtime's tracked `HoldContext.residentBytes()` (`#554`).
+/// Test-only helper: reports the active Runtime's tracked `MemoryLedger.wiredBytes()` (`#554`, `#1056`).
 pub fn runtimeResidentBytesForTest() usize {
     if (comptime !@import("builtin").is_test) @compileError("test-only");
     const rt = g_rt orelse return 0;
-    return rt.ctx.holdContext().residentBytes();
+    return std.math.lossyCast(usize, rt.ctx.holdContext().wiredBytes());
 }
 
-/// Test-only helper: reports the active Runtime's `HoldContext.residencyBudget()` (`#554`).
+/// Test-only helper: reports the active Runtime's `MemoryLedger.wiredLimit()` (`#554`, `#1056`).
 pub fn runtimeResidencyBudgetForTest() usize {
     if (comptime !@import("builtin").is_test) @compileError("test-only");
     const rt = g_rt orelse return 0;
-    return rt.ctx.holdContext().residencyBudget();
+    return std.math.lossyCast(usize, rt.ctx.holdContext().wiredLimit());
 }
 
-/// Test-only helper: reports the active Runtime's `DeviceInfo.recommended_working_set_bytes` (`#554`).
+/// Test-only helper: reports the active Runtime's `MemoryLedger.budgetBytes()` (`#554`, `#1056`).
 pub fn runtimeRecommendedWorkingSetForTest() usize {
     if (comptime !@import("builtin").is_test) @compileError("test-only");
     const rt = g_rt orelse return 0;
-    return rt.ctx.dev.info.recommended_working_set_bytes;
+    return std.math.lossyCast(usize, rt.ctx.holdContext().budgetBytes());
 }
 
 /// Test-only helper: returns the active Runtime's `Stream` (for residency probes).

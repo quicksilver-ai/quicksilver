@@ -168,13 +168,13 @@ pub fn parseChatRequest(
         if (v != .null) {
             const tl = openai.parseU32(v) orelse return .{ .err = .{
                 .status = .bad_request,
-                .message = "'top_logprobs' must be an integer in [0, 20]",
+                .message = std.fmt.comptimePrint("'top_logprobs' must be an integer in [0, {d}]", .{MAX_CHAT_TOP_LOGPROBS}),
                 .err_type = "invalid_request_error",
                 .param = "top_logprobs",
             } };
             if (tl > MAX_CHAT_TOP_LOGPROBS) return .{ .err = .{
                 .status = .bad_request,
-                .message = "'top_logprobs' must be <= 20",
+                .message = std.fmt.comptimePrint("'top_logprobs' must be <= {d}", .{MAX_CHAT_TOP_LOGPROBS}),
                 .err_type = "invalid_request_error",
                 .param = "top_logprobs",
             } };

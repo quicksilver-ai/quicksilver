@@ -20,13 +20,15 @@ const chat_completions = @import("chat_completions.zig");
 
 const Allocator = std.mem.Allocator;
 
+pub const DEFAULT_HOST: []const u8 = "127.0.0.1";
+pub const DEFAULT_PORT: u16 = 8080;
 pub const DEFAULT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_CONNECTIONS: u32 = 32;
 pub const READ_HEADER_BUF_BYTES: usize = 16 * 1024;
 
 pub const ServerConfig = struct {
-    host: []const u8 = "127.0.0.1",
-    port: u16 = 8080,
+    host: []const u8 = DEFAULT_HOST,
+    port: u16 = DEFAULT_PORT,
     max_connections: u32 = DEFAULT_MAX_CONNECTIONS,
     max_body_bytes: usize = DEFAULT_MAX_BODY_BYTES,
     api_key: ?[]const u8 = null,

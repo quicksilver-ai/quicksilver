@@ -76,19 +76,21 @@ fn printProbeErrorAndExit(allocator: std.mem.Allocator, subcmd: []const u8, err:
     std.process.exit(1);
 }
 
+fn reportProfileReadError(path: []const u8, err: anyerror, diag: *const qd.ProfileDiagnostic) void {
+    if (err == error.ProjectOverlayNotCompleteProfile) {
+        std.debug.print("quickdevice: {s}\n", .{qd.probe.project_overlay_not_complete_profile_msg});
+    } else if (diag.hasMessage()) {
+        std.debug.print("quickdevice: invalid profile '{s}' (key '{s}'): {s}\n", .{ path, diag.key(), diag.reason() });
+    } else {
+        std.debug.print("quickdevice: failed to read/parse '{s}': {s}\n", .{ path, @errorName(err) });
+    }
+}
+
 fn loadProfileFromFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !qd.DeviceProfile {
     _ = io;
     var diag: qd.ProfileDiagnostic = .{};
     return qd.readCompleteProfileFile(allocator, path, &diag) catch |err| {
-        if (err == error.ProjectOverlayNotCompleteProfile) {
-            std.debug.print("quickdevice: {s}\n", .{qd.probe.project_overlay_not_complete_profile_msg});
-            return err;
-        }
-        if (diag.hasMessage()) {
-            std.debug.print("quickdevice: invalid profile '{s}' (key '{s}'): {s}\n", .{ path, diag.key(), diag.reason() });
-        } else {
-            std.debug.print("quickdevice: failed to read/parse '{s}': {s}\n", .{ path, @errorName(err) });
-        }
+        reportProfileReadError(path, err, &diag);
         return err;
     };
 }
@@ -514,14 +516,7 @@ fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, a
     var overrides: std.ArrayListUnmanaged([]const u8) = .empty;
     defer overrides.deinit(allocator);
 
-    var set_name: ?[]const u8 = null;
-    var set_device_id: ?[]const u8 = null;
-    var set_chip: ?[]const u8 = null;
-    var set_gpu_family: ?[]const u8 = null;
-    var set_os: ?qd.Os = null;
-    var set_arch: ?qd.Arch = null;
-    var set_vram_gb: ?u32 = null;
-    var set_gpu_cores: ?u32 = null;
+    var declare_flags: qd.DeclareFlags = .{};
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -541,51 +536,49 @@ fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, a
         } else if (std.mem.eql(u8, arg, "--override") and i + 1 < args.len) {
             i += 1;
             try overrides.append(allocator, args[i]);
-        } else if (std.mem.eql(u8, arg, "--name") and i + 1 < args.len) {
-            i += 1;
-            set_name = args[i];
-        } else if (std.mem.eql(u8, arg, "--device-id") and i + 1 < args.len) {
-            i += 1;
-            set_device_id = args[i];
-        } else if (std.mem.eql(u8, arg, "--chip") and i + 1 < args.len) {
-            i += 1;
-            set_chip = args[i];
-        } else if (std.mem.eql(u8, arg, "--gpu-family") and i + 1 < args.len) {
-            i += 1;
-            set_gpu_family = args[i];
-        } else if (std.mem.eql(u8, arg, "--os") and i + 1 < args.len) {
-            i += 1;
-            const parsed_os = qd.Os.parse(args[i]) orelse .unknown;
-            if (parsed_os == .unknown) {
-                std.debug.print("quickdevice declare: invalid --os '{s}' (expected macos, linux, or windows)\n", .{args[i]});
-                std.process.exit(1);
-            }
-            set_os = parsed_os;
-        } else if (std.mem.eql(u8, arg, "--arch") and i + 1 < args.len) {
-            i += 1;
-            const parsed_arch = qd.Arch.parse(args[i]) orelse .unknown;
-            if (parsed_arch == .unknown) {
-                std.debug.print("quickdevice declare: invalid --arch '{s}' (expected arm64 or x86_64)\n", .{args[i]});
-                std.process.exit(1);
-            }
-            set_arch = parsed_arch;
-        } else if (std.mem.eql(u8, arg, "--vram-gb") and i + 1 < args.len) {
-            i += 1;
-            set_vram_gb = std.fmt.parseInt(u32, args[i], 10) catch {
-                std.debug.print("quickdevice declare: invalid --vram-gb '{s}'\n", .{args[i]});
-                std.process.exit(1);
-            };
-        } else if (std.mem.eql(u8, arg, "--gpu-cores") and i + 1 < args.len) {
-            i += 1;
-            set_gpu_cores = std.fmt.parseInt(u32, args[i], 10) catch {
-                std.debug.print("quickdevice declare: invalid --gpu-cores '{s}'\n", .{args[i]});
-                std.process.exit(1);
-            };
         } else if (std.mem.eql(u8, arg, "--no-metal")) {
             query_metal = false;
         } else {
-            std.debug.print("quickdevice declare: unknown option '{s}'\n", .{arg});
-            std.process.exit(1);
+            var matched_scalar = false;
+            inline for (qd.profile.DECLARE_SCALAR_FLAGS) |spec| {
+                if (!matched_scalar and std.mem.eql(u8, arg, spec.flag) and i + 1 < args.len) {
+                    i += 1;
+                    const raw_val = args[i];
+                    const T = qd.profile.ScalarFieldType(spec.field);
+                    switch (T) {
+                        []const u8 => declare_flags.setScalar(spec.field, raw_val),
+                        qd.Os => {
+                            const parsed_os = qd.Os.parse(raw_val) orelse .unknown;
+                            if (parsed_os == .unknown) {
+                                std.debug.print("quickdevice declare: invalid {s} '{s}' (expected macos, linux, or windows)\n", .{ spec.flag, raw_val });
+                                std.process.exit(1);
+                            }
+                            declare_flags.setScalar(spec.field, parsed_os);
+                        },
+                        qd.Arch => {
+                            const parsed_arch = qd.Arch.parse(raw_val) orelse .unknown;
+                            if (parsed_arch == .unknown) {
+                                std.debug.print("quickdevice declare: invalid {s} '{s}' (expected arm64 or x86_64)\n", .{ spec.flag, raw_val });
+                                std.process.exit(1);
+                            }
+                            declare_flags.setScalar(spec.field, parsed_arch);
+                        },
+                        u32 => {
+                            const parsed_u32 = std.fmt.parseInt(u32, raw_val, 10) catch {
+                                std.debug.print("quickdevice declare: invalid {s} '{s}'\n", .{ spec.flag, raw_val });
+                                std.process.exit(1);
+                            };
+                            declare_flags.setScalar(spec.field, parsed_u32);
+                        },
+                        else => @compileError("unsupported declare scalar flag type for " ++ spec.flag),
+                    }
+                    matched_scalar = true;
+                }
+            }
+            if (!matched_scalar) {
+                std.debug.print("quickdevice declare: unknown option '{s}'\n", .{arg});
+                std.process.exit(1);
+            }
         }
     }
 
@@ -616,12 +609,12 @@ fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, a
                 // seed from the live host probe ONLY when declaring this host itself (default
                 // user profile path without explicit remote target flags). Otherwise start clean
                 // so a declared profile for another machine never inherits host os/arch/hardware.
-                if (set_device_id) |did| {
+                if (declare_flags.device_id) |did| {
                     if (qd.probe.findCatalogEntryById(did)) |entry| {
                         break :blk_load try qd.probe.catalogEntryToProfile(allocator, entry);
                     }
                 }
-                const declaring_host = (file_path_opt == null) and (set_device_id == null) and (set_os == null) and (set_arch == null);
+                const declaring_host = (file_path_opt == null) and (declare_flags.device_id == null) and (declare_flags.os == null) and (declare_flags.arch == null);
                 if (declaring_host) {
                     break :blk_load try qd.probeHost(allocator, .{ .query_metal = query_metal, .load_overlays = false });
                 }
@@ -632,28 +625,20 @@ fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, a
                 };
             },
             else => {
-                std.debug.print("quickdevice declare: cannot read '{s}': {s}\n", .{ file_path, @errorName(err) });
-                return err;
+                reportProfileReadError(file_path, err, &diag);
+                std.process.exit(1);
             },
         }
     };
     defer prof.deinit(allocator);
 
+    declare_flags.tags = tags.items;
+    declare_flags.features = features.items;
+    declare_flags.endpoints = endpoints.items;
+    declare_flags.overrides = overrides.items;
+
     var bad_flag: []const u8 = "";
-    qd.applyDeclareFlags(&prof, allocator, .{
-        .name = set_name,
-        .device_id = set_device_id,
-        .chip = set_chip,
-        .gpu_family = set_gpu_family,
-        .os = set_os,
-        .arch = set_arch,
-        .vram_gb = set_vram_gb,
-        .gpu_cores = set_gpu_cores,
-        .tags = tags.items,
-        .features = features.items,
-        .endpoints = endpoints.items,
-        .overrides = overrides.items,
-    }, &bad_flag) catch |err| switch (err) {
+    qd.applyDeclareFlags(&prof, allocator, declare_flags, &bad_flag) catch |err| switch (err) {
         error.UnsetFlagValue => {
             std.debug.print("quickdevice declare: {s} requires a non-empty, non-zero value\n", .{bad_flag});
             std.process.exit(1);

@@ -14,6 +14,8 @@ on:
   push:
     branches: [main]
     paths:
+      - 'build.zig'
+      - 'build.zig.zon'
       - 'packages/groups/**'
       - 'scripts/check-kernel-groups-aot.sh'
       - '.github/workflows/kernel-groups-aot.yml'
