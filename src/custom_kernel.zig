@@ -87,9 +87,10 @@ pub const KernelDesc = struct {
     source: []const u8,
     header: []const u8 = "",
     atomic_outputs: bool = false,
-    /// Matches Stock MLX `CompileOptions{ MathMode::Safe }` (`MTLMathModeSafe`) so custom Metal
-    /// kernels compile with IEEE-safe math by default; `mlx_fast_metal_kernel_apply` overrides
-    /// to `.fast` under `MathOrder.fast_lossless` and `.precise` under `MathOrder.mlx`.
+    /// Defaults to `.precise` (`MTLMathModeSafe` + `MTLMathFloatingPointFunctionsPrecise`,
+    /// `QS_REQUIRE_PRECISE=1`). Callers that match Stock MLX `CompileOptions{ MathMode::Safe }`
+    /// pass `.mlx_safe` (`MTLMathModeSafe` + `MTLMathFloatingPointFunctionsFast`);
+    /// `mlx_fast_metal_kernel_apply` overrides based on the active `MathOrder`.
     math_mode: MathMode = .precise,
     /// Explicit caller declaration of input slots mutated in place (bit `i` = input `i`,
     /// `0 <= i < input_names.len`, `i < MAX_METAL_BUFFERS`). `0` means writes no inputs;

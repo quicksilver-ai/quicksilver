@@ -144,6 +144,28 @@ X_FORM(f_cumsum_axis,mlx_cumsum_axis(&y,x,1,false,true,(mlx_optional_dtype){0},s
 X_FORM(f_softmax_axes,mlx_softmax_axes(&y,x,axis1,1,true,s))
 X_FORM(f_astype,mlx_astype(&y,x,(mlx_dtype)r->param,s))
 X_FORM(f_layer_norm,mlx_fast_layer_norm(&y,x,none,none,1e-5f,s))
+// x: (rows, cols) seeds[0], with row 2 constant 3.3f when rows >= 3 to exercise the var+eps floor;
+// weight, bias: (cols) seeds[1], seeds[2].
+static void f_layer_norm_affine(const row *r) {
+    note_input(r,r->dt);
+    int rows=r->dims[0],cols=r->dims[1];
+    size_t n=(size_t)rows*(size_t)cols;
+    unsigned char *xdata=malloc(n*4);
+    for(int rr=0;rr<rows;rr++) {
+        for(int c=0;c<cols;c++) {
+            size_t idx=(size_t)rr*(size_t)cols+(size_t)c;
+            float v=(rr==2) ? 3.3f : ramp_value(idx,r->seeds[0]);
+            if(r->dt==MLX_FLOAT32) ((float*)xdata)[idx]=v;
+            else if(r->dt==MLX_FLOAT16) ((_Float16*)xdata)[idx]=(_Float16)v;
+            else ((uint16_t*)xdata)[idx]=bf16_bits(v);
+        }
+    }
+    mlx_array x=mlx_array_new_data(xdata,r->dims,2,r->dt);
+    free(xdata);
+    mlx_array w=RAMP(r->dt,r->seeds[1],cols),b=RAMP(r->dt,r->seeds[2],cols);
+    RUN(mlx_fast_layer_norm(&y,x,w,b,1e-5f,s));
+    release(x); release(w); release(b);
+}
 X_FORM(f_topk,mlx_topk(&y,x,1,s))
 X_FORM(f_topk_axis,mlx_topk_axis(&y,x,1,1,s))
 X_FORM(f_view,mlx_view(&y,x,MLX_FLOAT32,s))
@@ -888,6 +910,47 @@ static void f_sdpa(const row *r) {
     RUN(mlx_fast_scaled_dot_product_attention(&y,q,k,v,.125f,-1,"",none,none,false,s));
 #endif
     release(q); release(k); release(v);
+}
+// k: (1,HKV,SK,D) seeds[0]; q: (1,HQ=2*HKV,SQ=3,D) seeds[1]; v: like k seeds[2];
+// additive array mask (1,HQ,SQ,SK) with -inf tail and sinks (HQ) from seeds[3].
+static void f_sdpa_masked_sinks(const row *r) {
+    const int *d=r->dims;
+    int hq=d[1]*2,sq=3,sk=d[2];
+    mlx_array k=in(r,0),q=RAMP(r->dt,r->seeds[1],d[0],hq,sq,d[3]),v=in(r,2);
+    int mdims[4]={d[0],hq,sq,sk};
+    size_t mn=(size_t)d[0]*(size_t)hq*(size_t)sq*(size_t)sk;
+    unsigned char *mdata=malloc(mn*4);
+    for(size_t i=0;i<mn;i++) {
+        int s_q=(int)((i/(size_t)sk)%(size_t)sq),s_k=(int)(i%(size_t)sk);
+        float mv=(s_k>10+s_q) ? -INFINITY : (0.6f*signed_value(i,r->seeds[3]));
+        if(r->dt==MLX_FLOAT32) ((float*)mdata)[i]=mv;
+        else if(r->dt==MLX_FLOAT16) ((_Float16*)mdata)[i]=(_Float16)mv;
+        else ((uint16_t*)mdata)[i]=bf16_bits(mv);
+    }
+    mlx_array mask=mlx_array_new_data(mdata,mdims,4,r->dt);
+    free(mdata);
+    mlx_array sinks=make_with(r->dt,&hq,1,r->seeds[3]+17,signed_value);
+#ifdef OLD_SDPA
+    RUN(mlx_fast_scaled_dot_product_attention(&y,q,k,v,.125f,"array",mask,sinks,false,s));
+#else
+    RUN(mlx_fast_scaled_dot_product_attention(&y,q,k,v,.125f,-1,"array",mask,sinks,false,s));
+#endif
+    release(q); release(k); release(v); release(mask); release(sinks);
+}
+static float sdpa_sink_value(size_t i,int seed) { return 7.5f+0.5f*ramp_value(i,seed); }
+// k: (1,HKV,SK>=4096,D) seeds[0]; q: (1,HQ=2*HKV,SQ=2,D) seeds[1]; v: like k seeds[2];
+// sinks: (HQ) ~ln(SK) from seeds[3]. HKV<HQ && SK>=4096 triggers the 2-pass kernel on every GPU.
+static void f_sdpa_causal_sinks(const row *r) {
+    const int *d=r->dims;
+    int hq=d[1]*2,sq=2;
+    mlx_array k=in(r,0),q=RAMP(r->dt,r->seeds[1],d[0],hq,sq,d[3]),v=in(r,2);
+    mlx_array sinks=make_with(r->dt,&hq,1,r->seeds[3],sdpa_sink_value);
+#ifdef OLD_SDPA
+    RUN(mlx_fast_scaled_dot_product_attention(&y,q,k,v,.125f,"causal",none,sinks,false,s));
+#else
+    RUN(mlx_fast_scaled_dot_product_attention(&y,q,k,v,.125f,-1,"causal",none,sinks,false,s));
+#endif
+    release(q); release(k); release(v); release(sinks);
 }
 // Affine quantize of w at group_size gs and bits; releases w.
 static void quantize_w(mlx_array w,mlx_optional_int gs,mlx_optional_int bits,mlx_array *packed,mlx_array *scales,mlx_array *biases) {

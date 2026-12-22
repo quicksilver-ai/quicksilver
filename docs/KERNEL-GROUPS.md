@@ -1,6 +1,6 @@
 # Kernel Groups and DAG Fusion (KGDAG)
 
-Status: living design page for `quicksilver-ai/quicksilver` main, last checked against commit `849042c3` on 2026-12-21. "We" is the Quicksilver maintainers. We checked the `rdna_sampling` rows against `a071a8cf`. We checked the `formats` row against `cc360cf3`. We checked the `common` row and the `ops --> common` diagram edge against `fd33ab65`. We checked the AMD HSA parity row against `c0412d31` on 2026-12-22. We checked its kernel names, script flags and source path, and the AOT, HSACO and ROCr terms, against `b272be84` on 2026-12-22. We checked the `fusion` row, the GPU execution row and the Cross-backend compile row against `84df38f4` on 2026-12-22. We checked the HSA and `qs-kg-validate` terms against `275fca6e` on 2026-12-22. We checked the AMD HSA parity row's flags and modes, and the diagram edges to `common`, against `da63d42b` on 2026-12-22. The plan lives in epic [#221](https://github.com/quicksilver-ai/quicksilver/issues/221) (kernel groups) and issue [#223](https://github.com/quicksilver-ai/quicksilver/issues/223) (fusion). This page records what the code does now. The [Gaps](#gaps) section is the one list of what is not done.
+Status: living design page for `quicksilver-ai/quicksilver` main, last checked against commit `849042c3` on 2026-12-21. "We" is the Quicksilver maintainers. We checked the `rdna_sampling` rows against `a071a8cf`. We checked the `formats` row against `cc360cf3`. We checked the `common` row and the `ops --> common` diagram edge against `fd33ab65`. We checked the AMD HSA parity row against `c0412d31` on 2026-12-22. We checked its kernel names, script flags and source path, and the AOT, HSACO and ROCr terms, against `b272be84` on 2026-12-22. We checked the `fusion` row, the GPU execution row and the Cross-backend compile row against `84df38f4` on 2026-12-22. We checked the HSA and `qs-kg-validate` terms against `275fca6e` on 2026-12-22. We checked the AMD HSA parity row's flags and modes, and the diagram edges to `common`, against `da63d42b` on 2026-12-22. We checked the math-mode rows and build-matrix tags on 2026-12-22. The plan lives in epic [#221](https://github.com/quicksilver-ai/quicksilver/issues/221) (kernel groups) and issue [#223](https://github.com/quicksilver-ai/quicksilver/issues/223) (fusion). This page records what the code does now. The [Gaps](#gaps) section is the one list of what is not done.
 
 Editing rule: this page names the file that owns each set the code grows (cores, loaders, store hooks, graphs, weight formats, counts) and never copies its members. It may list closed enums, such as core kinds, slot names, rule tags and math-mode tags.
 
@@ -37,8 +37,8 @@ The number of hand-written fused kernels grows with the product of weight format
 | Graph | A fusion graph: one root core with its slots filled, or a two-stage or horizontal composite of cores. In code it is a tree (`fusion/src/tree.zig`). |
 | Build matrix | A list of entries (graph, math order, backend, math-mode tag) that the generator turns into source at build time. |
 | Math order | The reduction order a graph must follow. `fast_lossless` is Quicksilver's own fixed order. `mlx` is MLX's order. |
-| Math mode | The Metal compiler setting (`src/types.zig`). `fast` allows fast math. `precise` uses `MTLMathModeSafe` without floating-point contraction. `mlx_safe` uses `MTLMathModeSafe` with contraction, as stock MLX does. |
-| Math-mode tag | The `contract.KernelGroup` value on a build-matrix entry: `smoke`, `qwen4`, `nax_bf16` or `nax_int8`. It is not a package name. |
+| Math mode | The Metal compiler setting (`src/backend/math_mode.zig`, re-exported by `src/types.zig`). `fast` allows fast math. `precise` uses `MTLMathModeSafe` with precise FP32 functions and without floating-point contraction. `mlx_safe` uses `MTLMathModeSafe` with fast FP32 functions and contraction enabled, as stock MLX does. |
+| Math-mode tag | The `math_mode.KernelGroup` value (re-exported by `contract.zig`) on a build-matrix entry: `smoke`, `qwen4`, `nax_bf16` or `nax_int8`. It is not a package name. |
 | Smoke kernel | A minimal kernel that tests the generator and the toolchain. It is not a model operation. The `smoke` math-mode tag also covers two more sets in `fusion/src/graphs.zig`. The fusion extension graphs run on Metal in GPU tests (`src/gpu_tests/fusion_x.zig`). The example graphs exist only as host headers. They are the `PHASE1_AOT_MATRIX_HEAD` entries that `DEVICE_SMOKE_GRAPHS_HEAD` leaves out. |
 | NAX | The matrix units of Apple GPUs that Metal 4.0 exposes. |
 | LLVM IR, AIR | LLVM IR is the compiler's intermediate form. AIR is Apple's LLVM IR form of a compiled Metal kernel. |
@@ -209,12 +209,12 @@ A graph compiles only through an entry in a build matrix (`AotMatrixEntry` in `f
 - `PHASE1_AOT_MATRIX` drives the C++14 host headers. Its rows for CUDA, HIP and RDNA 4 all carry the `smoke` tag. No fused kernel runs on those backends.
 - `DEVICE_SMOKE_GRAPHS` drives the Metal device sources. Despite its name, the joined list holds graphs of every tag. The `fusion` list holds only `smoke` and `qwen4` entries. In each file, `validateMatrices` requires each entry to also be in that file's `PHASE1_AOT_MATRIX`, with the same backend and tag.
 
-`contract.pipelineMathMode` sets the math mode of each generated kernel:
+`math_mode.pipelineMathMode` (in `src/backend/math_mode.zig`, re-exported by `contract.zig`) sets the math mode of each generated kernel using `math_mode.groupMathMode(group)` when the tag has an override, and `math_mode.fromOrder(order)` otherwise:
 
-- An entry tagged `qwen4` compiles in `mlx_safe` mode.
-- Other entries follow their math order. `fast_lossless` gives `fast` for now (see the Smaller gaps block under [Gaps](#gaps)). `mlx` would give `precise`, but every entry on main uses `fast_lossless`.
+- Entries tagged `qwen4` or `nax_int8` compile in `mlx_safe` mode (`MTLMathModeSafe` with FP contraction ON).
+- Entries tagged `smoke` or `nax_bf16` follow `math_mode.fromOrder(order)`. `fast_lossless` gives `fast`, and `mlx` gives `precise`. Every entry on main uses `fast_lossless`.
 
-The tag follows the graph's use, not the package that holds its hooks. For example, the `nax_gemm_i8_*` and `nax_w8a16_*` graphs use `nax_int8` hooks but carry the tag `qwen4`, so they compile in `mlx_safe` mode. Graphs whose ids start with `nax_int8_` carry the tag `nax_int8`.
+Every entry in the two matrices of `packages/groups/nax_int8/src/graphs.zig` carries the `nax_int8` tag. The counts are `EXPECTED_DEV_GRAPH_COUNT` and `EXPECTED_AOT_GRAPH_COUNT` in `packages/groups/nax_int8/src/root.zig`. Every graph built over the `nax_int8/` headers shares one tag and compiles in `mlx_safe` mode.
 
 ## The build flow
 
@@ -424,7 +424,7 @@ Each group's `quickpack.yaml` names its test command under `scripts.test`. Count
 | Only the Qwen4 benchmark suite times fused kernels, against their Qwen4 controls. No CI job runs it, and nothing times the graphs tagged `nax_bf16` or `nax_int8`. | The paired A/B in #223 for the NAX graphs. |
 | Rule 6 refuses every graph that requests the `mlx` math order. | Unfused output types in the operation contracts, and parity evidence (#223). |
 | The rules do not check cross-thread register reads or tail safety (correct results when a shape is not a multiple of the tile). | The maintainers plan to add these rules when an analysis of compiled AIR can compute those facts, as `fusion/src/tree.zig` says (#221 "Proofs"). |
-| The `fast_lossless` to `fast` mapping is marked temporary in `contract.zig`. | The math-mode owner work in [#520](https://github.com/quicksilver-ai/quicksilver/issues/520). |
+| The default `fast_lossless` to `fast` mapping lives in `src/backend/math_mode.zig` (`fromOrder`). | Remaining order-to-mode call sites and D5 mode flips in [#520](https://github.com/quicksilver-ai/quicksilver/issues/520) (MM-2). |
 | No CI job runs `qwen4-fus-parity`, and the suite skips rows that need an MLX reference. | Add the suite to CI, and wire the MLX reference from #525 into it. |
 
 </details>

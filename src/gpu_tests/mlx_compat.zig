@@ -2192,7 +2192,7 @@ test "gpu: #667 qs_elem_slice4b affine quantize_f32 and dequantize_{bf16,f16} al
     }
 }
 
-test "gpu: #667 qs_elem_slice4b threefry_gen (bits, uniform, normal, randint) exact vs CPU Threefry2x32-20" {
+test "gpu: #667 qs_elem_slice4b threefry_gen (bits, uniform, normal finite, randint) exact vs CPU Threefry2x32-20" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
@@ -2315,20 +2315,11 @@ test "gpu: #667 qs_elem_slice4b threefry_gen (bits, uniform, normal, randint) ex
         }
     }
 
-    // 3. mode=2: mlx_random_normal for f32, bf16, f16 against stock MLX 0.33.0 oracle (zero tolerances).
-    //    (a) loc=0, scale=1, N=4096: verifies exact Threefry inputs hit both |t|>6.125 (5 tail indices) and
-    //        |t|<=6.125 branches, checks finite outputs on every GPU, and pins exact stock MLX 0.33.0 f32 bits
-    //        on native Apple Silicon (supportsNax; paravirtual Metal log differs until #919 lands). Full 4096-elem
-    //        bit-exact stock-MLX parity also runs via scripts/abi/parity-cases.tsv (mlx_random_normal 64x64).
-    //    (b) loc=-1.25, scale=2.5, N=64: pins exact stock MLX 0.33.0 f32 bits on native Apple Silicon and pins
-    //        bf16/f16 single-rounding divergences (#1187) with expectKnownRed against stock MLX 0.33.0 T-math bits.
+    // 3. mode=2 (device-independent checks): mlx_random_normal finiteness across all 4096 f32 outputs
+    //    (verifying the 5 |t|>6.125 tail indices and 4091 body indices are finite on every GPU) plus
+    //    f32/bf16/f16 finiteness on N=64. Exact M5 Stock MLX 0.33.0 bits live in the dedicated
+    //    `threefry_gen normal` test gated by `requireRecordedHostFamily`.
     {
-        const has_native_metal_log = blk: {
-            var dev = qs.Device.initBackend(.metal) catch |err| return common.handleMissingDevice(err);
-            defer dev.deinit();
-            break :blk try common.checkOptionalNaxSection(dev.info, "#667 qs_elem_slice4b threefry_gen normal (native metal log)");
-        };
-
         const N0: usize = 4096;
         const sh0 = [_]c_int{N0};
         var z0 = m.mlx_array_new();
@@ -2337,20 +2328,6 @@ test "gpu: #667 qs_elem_slice4b threefry_gen (bits, uniform, normal, randint) ex
         try elemSlice4aExpectShape(z0, &.{N0});
         const got0 = try elemSlice4aEvalAndRead(f32, z0, N0);
 
-        // Exact stock MLX 0.33.0 f32 bits for the 5 |t| > 6.125 tail indices and first 16 body indices.
-        const mlx_n4096_tails = [_]struct { idx: usize, bits: u32 }{
-            .{ .idx = 582, .bits = 0xC05B10A2 },
-            .{ .idx = 1552, .bits = 0xC0587306 },
-            .{ .idx = 2174, .bits = 0x405868F8 },
-            .{ .idx = 3891, .bits = 0x4054AC03 },
-            .{ .idx = 3899, .bits = 0x4051B5E9 },
-        };
-        const mlx_n4096_head16 = [_]u32{
-            0xBE8F8012, 0x3F8E5E44, 0xBF3F9283, 0xBFF2C6EE,
-            0x400D0215, 0xBF73B739, 0x3F8E3AEB, 0x3F58F160,
-            0x3FA10893, 0xBF0D156E, 0xBF7A078E, 0x3ED71F4E,
-            0xBD9B3FA5, 0x3F600F83, 0x3F2BF521, 0x3F0D4273,
-        };
         var tail_hits: usize = 0;
         var body_hits: usize = 0;
         for (0..N0) |tid| {
@@ -2361,50 +2338,11 @@ test "gpu: #667 qs_elem_slice4b threefry_gen (bits, uniform, normal, randint) ex
         }
         try std.testing.expectEqual(@as(usize, 5), tail_hits);
         try std.testing.expectEqual(@as(usize, N0 - 5), body_hits);
-        if (has_native_metal_log) {
-            for (mlx_n4096_tails) |tc| {
-                try std.testing.expectEqual(tc.bits, @as(u32, @bitCast(got0[tc.idx])));
-            }
-            for (mlx_n4096_head16, 0..) |want_bits, idx| {
-                try std.testing.expectEqual(want_bits, @as(u32, @bitCast(got0[idx])));
-            }
-        }
 
         const N: usize = 64;
         const sh = [_]c_int{N};
         const loc: f32 = -1.25;
         const scale: f32 = 2.5;
-        const want_mlx_n64_f32 = [_]u32{
-            0xC0B298B6, 0x3F758D50, 0xC0C385E4, 0xC004D721, 0xC011816E, 0xBFB4C29D, 0x40200D73, 0x40689DF0,
-            0xBFBB4F83, 0x3D636A80, 0xBF172516, 0xBFE3241D, 0x400124EC, 0xC0805D46, 0xC08E8372, 0xBFC2CC62,
-            0xBFA13319, 0x3FFE159C, 0xC0BEB4F7, 0x3E23A5C0, 0xC0852BF0, 0xC03BB1B6, 0xBFD08A08, 0xC06684F0,
-            0xC06B35CB, 0xBF8F8D35, 0x3FEE76DA, 0xBE335FD0, 0xBE722BD0, 0xBF88B784, 0xC04A03BD, 0xBED80F44,
-            0x3FB91398, 0x409A6138, 0x3F973600, 0x3FE0EFCA, 0x3F584514, 0xC0AFDC08, 0x40116CFC, 0xBFA2448A,
-            0xBFAC41ED, 0x400F3F3E, 0xC05A04BF, 0x3F653C48, 0xBEFDB208, 0xC0946EDE, 0xBDDEC130, 0x3F9980DC,
-            0xBF9F5879, 0xC07E225E, 0x4030C35C, 0xBFF54947, 0xC0932CC4, 0x3F981E98, 0xC072C923, 0xBE7CF440,
-            0x4090C517, 0xC0C0F974, 0xBF3C322D, 0xC01A49F5, 0xC05F7CCD, 0xC0C5A7CA, 0xC08624E4, 0xBED552DC,
-        };
-        const want_mlx_n64_bf16 = [_]u16{
-            0xC0B3, 0x3F74, 0xC0C3, 0xC005, 0xC012, 0xBFB5, 0x4020, 0x4068,
-            0xBFBB, 0x3D60, 0xBF17, 0xBFE3, 0x4001, 0xC080, 0xC08E, 0xBFC3,
-            0xBFA1, 0x3FFE, 0xC0BF, 0x3E20, 0xC085, 0xC03C, 0xBFD0, 0xC066,
-            0xC06B, 0xBF90, 0x3FEE, 0xBE30, 0xBE70, 0xBF89, 0xC04A, 0xBED8,
-            0x3FB8, 0x409A, 0x3F96, 0x3FE0, 0x3F58, 0xC0B0, 0x4011, 0xBFA2,
-            0xBFAC, 0x400F, 0xC05A, 0x3F64, 0xBEFE, 0xC094, 0xBDE0, 0x3F98,
-            0xBF9F, 0xC07E, 0x4030, 0xBFF5, 0xC094, 0x3F98, 0xC072, 0xBE80,
-            0x4091, 0xC0C1, 0xBF3C, 0xC01A, 0xC05F, 0xC0C5, 0xC086, 0xBED6,
-        };
-        const want_mlx_n64_f16 = [_]u16{
-            0xC594, 0x3BAC, 0xC61C, 0xC027, 0xC08C, 0xBDA6, 0x4100, 0x4346,
-            0xBDDA, 0x2B00, 0xB8BA, 0xBF19, 0x4009, 0xC403, 0xC474, 0xBE16,
-            0xBD0A, 0x3FF0, 0xC5F5, 0x3118, 0xC42A, 0xC1DE, 0xBE84, 0xC334,
-            0xC35A, 0xBC7C, 0x3F72, 0xB1A0, 0xB390, 0xBC46, 0xC250, 0xB6C0,
-            0x3DC8, 0x44D3, 0x3CB8, 0x3F08, 0x3AC0, 0xC57F, 0x408B, 0xBD12,
-            0xBD62, 0x407A, 0xC2D0, 0x3B2C, 0xB7EE, 0xC4A4, 0xAF00, 0x3CCC,
-            0xBCFB, 0xC3F1, 0x4186, 0xBFAA, 0xC49A, 0x3CC0, 0xC396, 0xB3E8,
-            0x4486, 0xC608, 0xB9E2, 0xC0D2, 0xC2FC, 0xC62D, 0xC431, 0xB6AA,
-        };
-
         var n_f32 = m.mlx_array_new();
         var n_bf = m.mlx_array_new();
         var n_h = m.mlx_array_new();
@@ -2421,15 +2359,8 @@ test "gpu: #667 qs_elem_slice4b threefry_gen (bits, uniform, normal, randint) ex
         const got_h = try elemSlice4bEvalAndReadF16(n_h, N);
         for (0..N) |tid| {
             try std.testing.expect(std.math.isFinite(got_f32[tid]));
-            if (has_native_metal_log) {
-                try std.testing.expectEqual(want_mlx_n64_f32[tid], @as(u32, @bitCast(got_f32[tid])));
-                // Promoted from expectKnownRed to exact expectEqual (#1187).
-                try std.testing.expectEqual(want_mlx_n64_bf16[tid], got_bf[tid]);
-                try std.testing.expectEqual(want_mlx_n64_f16[tid], @as(u16, @bitCast(got_h[tid])));
-            } else {
-                try std.testing.expect(std.math.isFinite(qs.bf16ToF32(got_bf[tid])));
-                try std.testing.expect(std.math.isFinite(@as(f32, @floatCast(got_h[tid]))));
-            }
+            try std.testing.expect(std.math.isFinite(qs.bf16ToF32(got_bf[tid])));
+            try std.testing.expect(std.math.isFinite(@as(f32, @floatCast(got_h[tid]))));
         }
     }
 
@@ -2484,7 +2415,7 @@ test "gpu: #667 qs_elem_slice4b threefry_gen (bits, uniform, normal, randint) ex
     }
 }
 
-test "gpu: #1187 random uniform/normal bf16/f16 all forms exact vs stock MLX 0.33.0" {
+test "gpu: #1187 random uniform bf16/f16 all forms exact vs stock MLX 0.33.0" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
@@ -2571,12 +2502,131 @@ test "gpu: #1187 random uniform/normal bf16/f16 all forms exact vs stock MLX 0.3
             try std.testing.expectEqual(want_f[i], @as(u32, @bitCast(got_f[i])));
         }
     }
+}
 
-    // 3. normal across all 4 (loc, scale) forms: (0,1), (0.3,1), (0,0.7), (0.3,0.7) in bf16, f16, f32.
+test "gpu: #667 qs_elem_slice4b threefry_gen normal (mlx_random_normal) exact vs Stock MLX 0.33.0" {
     {
         var dev = qs.Device.initBackend(.metal) catch |err| return common.handleMissingDevice(err);
         defer dev.deinit();
-        const run_exact = try common.checkOptionalNaxSection(dev.info, "#1187 random_normal exact Metal log bits");
+        try common.requireRecordedHostFamily(
+            dev.info,
+            "gpu_tests.mlx_compat.test.gpu: #667 qs_elem_slice4b threefry_gen normal (mlx_random_normal) exact vs Stock MLX 0.33.0",
+        );
+    }
+
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const seed: u64 = 0x1234_5678_9ABC_DEF0;
+    const k0: u32 = @truncate(seed >> 32);
+    const k1: u32 = @truncate(seed);
+    var key = m.mlx_array_new();
+    defer _ = m.mlx_array_free(key);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_key(&key, seed));
+
+    // mode=2: mlx_random_normal for f32, bf16, f16 against recorded M5 Stock MLX 0.33.0 bits
+    // (zero tolerances). On Apple Paravirtual CI Macs, f32 `mlx_random_normal` is a temporary #919
+    // host-dependent parity row so f32 exact bits are pinned on M5 only until #919 lands; CI Macs
+    // unconditionally verify finiteness on all 4096 f32 outputs above and enforce bit-exact parity
+    // on `random_normal.{bf16,f16}`, `random_normal_affine.{bf16,f16}`, and 64x64 tail-hitting
+    // `random_normal.tail.{bf16,f16}` in `scripts/abi/parity-cases.tsv`.
+    const N0: usize = 4096;
+    const sh0 = [_]c_int{N0};
+    var z0 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(z0);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_normal(&z0, &sh0, 1, .float32, 0.0, 1.0, key, s));
+    try elemSlice4aExpectShape(z0, &.{N0});
+    const got0 = try elemSlice4aEvalAndRead(f32, z0, N0);
+
+    const mlx_n4096_tails = [_]struct { idx: usize, bits: u32 }{
+        .{ .idx = 582, .bits = 0xC05B10A2 },
+        .{ .idx = 1552, .bits = 0xC0587306 },
+        .{ .idx = 2174, .bits = 0x405868F8 },
+        .{ .idx = 3891, .bits = 0x4054AC03 },
+        .{ .idx = 3899, .bits = 0x4051B5E9 },
+    };
+    const mlx_n4096_head16 = [_]u32{
+        0xBE8F8012, 0x3F8E5E44, 0xBF3F9283, 0xBFF2C6EE,
+        0x400D0215, 0xBF73B739, 0x3F8E3AEB, 0x3F58F160,
+        0x3FA10893, 0xBF0D156E, 0xBF7A078E, 0x3ED71F4E,
+        0xBD9B3FA5, 0x3F600F83, 0x3F2BF521, 0x3F0D4273,
+    };
+    var tail_hits: usize = 0;
+    var body_hits: usize = 0;
+    for (0..N0) |tid| {
+        try std.testing.expect(std.math.isFinite(got0[tid]));
+        const a: f32 = 2.0 * elemSlice4bThreefryUnit(k0, k1, @intCast(tid), N0) - @as(f32, 0x1.fffffep-1);
+        const t = @log(@mulAdd(f32, a, -a, 1.0));
+        if (@abs(t) > 6.125) tail_hits += 1 else body_hits += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 5), tail_hits);
+    try std.testing.expectEqual(@as(usize, N0 - 5), body_hits);
+    for (mlx_n4096_tails) |tc| {
+        try std.testing.expectEqual(tc.bits, @as(u32, @bitCast(got0[tc.idx])));
+    }
+    for (mlx_n4096_head16, 0..) |want_bits, idx| {
+        try std.testing.expectEqual(want_bits, @as(u32, @bitCast(got0[idx])));
+    }
+
+    const N: usize = 64;
+    const sh = [_]c_int{N};
+    const loc: f32 = -1.25;
+    const scale: f32 = 2.5;
+    const want_mlx_n64_f32 = [_]u32{
+        0xC0B298B6, 0x3F758D50, 0xC0C385E4, 0xC004D721, 0xC011816E, 0xBFB4C29D, 0x40200D73, 0x40689DF0,
+        0xBFBB4F83, 0x3D636A80, 0xBF172516, 0xBFE3241D, 0x400124EC, 0xC0805D46, 0xC08E8372, 0xBFC2CC62,
+        0xBFA13319, 0x3FFE159C, 0xC0BEB4F7, 0x3E23A5C0, 0xC0852BF0, 0xC03BB1B6, 0xBFD08A08, 0xC06684F0,
+        0xC06B35CB, 0xBF8F8D35, 0x3FEE76DA, 0xBE335FD0, 0xBE722BD0, 0xBF88B784, 0xC04A03BD, 0xBED80F44,
+        0x3FB91398, 0x409A6138, 0x3F973600, 0x3FE0EFCA, 0x3F584514, 0xC0AFDC08, 0x40116CFC, 0xBFA2448A,
+        0xBFAC41ED, 0x400F3F3E, 0xC05A04BF, 0x3F653C48, 0xBEFDB208, 0xC0946EDE, 0xBDDEC130, 0x3F9980DC,
+        0xBF9F5879, 0xC07E225E, 0x4030C35C, 0xBFF54947, 0xC0932CC4, 0x3F981E98, 0xC072C923, 0xBE7CF440,
+        0x4090C517, 0xC0C0F974, 0xBF3C322D, 0xC01A49F5, 0xC05F7CCD, 0xC0C5A7CA, 0xC08624E4, 0xBED552DC,
+    };
+    const want_mlx_n64_bf16 = [_]u16{
+        0xC0B3, 0x3F74, 0xC0C3, 0xC005, 0xC012, 0xBFB5, 0x4020, 0x4068,
+        0xBFBB, 0x3D60, 0xBF17, 0xBFE3, 0x4001, 0xC080, 0xC08E, 0xBFC3,
+        0xBFA1, 0x3FFE, 0xC0BF, 0x3E20, 0xC085, 0xC03C, 0xBFD0, 0xC066,
+        0xC06B, 0xBF90, 0x3FEE, 0xBE30, 0xBE70, 0xBF89, 0xC04A, 0xBED8,
+        0x3FB8, 0x409A, 0x3F96, 0x3FE0, 0x3F58, 0xC0B0, 0x4011, 0xBFA2,
+        0xBFAC, 0x400F, 0xC05A, 0x3F64, 0xBEFE, 0xC094, 0xBDE0, 0x3F98,
+        0xBF9F, 0xC07E, 0x4030, 0xBFF5, 0xC094, 0x3F98, 0xC072, 0xBE80,
+        0x4091, 0xC0C1, 0xBF3C, 0xC01A, 0xC05F, 0xC0C5, 0xC086, 0xBED6,
+    };
+    const want_mlx_n64_f16 = [_]u16{
+        0xC594, 0x3BAC, 0xC61C, 0xC027, 0xC08C, 0xBDA6, 0x4100, 0x4346,
+        0xBDDA, 0x2B00, 0xB8BA, 0xBF19, 0x4009, 0xC403, 0xC474, 0xBE16,
+        0xBD0A, 0x3FF0, 0xC5F5, 0x3118, 0xC42A, 0xC1DE, 0xBE84, 0xC334,
+        0xC35A, 0xBC7C, 0x3F72, 0xB1A0, 0xB390, 0xBC46, 0xC250, 0xB6C0,
+        0x3DC8, 0x44D3, 0x3CB8, 0x3F08, 0x3AC0, 0xC57F, 0x408B, 0xBD12,
+        0xBD62, 0x407A, 0xC2D0, 0x3B2C, 0xB7EE, 0xC4A4, 0xAF00, 0x3CCC,
+        0xBCFB, 0xC3F1, 0x4186, 0xBFAA, 0xC49A, 0x3CC0, 0xC396, 0xB3E8,
+        0x4486, 0xC608, 0xB9E2, 0xC0D2, 0xC2FC, 0xC62D, 0xC431, 0xB6AA,
+    };
+
+    var n_f32 = m.mlx_array_new();
+    var n_bf = m.mlx_array_new();
+    var n_h = m.mlx_array_new();
+    defer {
+        _ = m.mlx_array_free(n_f32);
+        _ = m.mlx_array_free(n_bf);
+        _ = m.mlx_array_free(n_h);
+    }
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_normal(&n_f32, &sh, 1, .float32, loc, scale, key, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_normal(&n_bf, &sh, 1, .bfloat16, loc, scale, key, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_normal(&n_h, &sh, 1, .float16, loc, scale, key, s));
+    const got_f32 = try elemSlice4aEvalAndRead(f32, n_f32, N);
+    const got_bf = try elemSlice4bEvalAndReadBf16(n_bf, N);
+    const got_h = try elemSlice4bEvalAndReadF16(n_h, N);
+    for (0..N) |tid| {
+        try std.testing.expect(std.math.isFinite(got_f32[tid]));
+        try std.testing.expectEqual(want_mlx_n64_f32[tid], @as(u32, @bitCast(got_f32[tid])));
+        try std.testing.expectEqual(want_mlx_n64_bf16[tid], got_bf[tid]);
+        try std.testing.expectEqual(want_mlx_n64_f16[tid], @as(u16, @bitCast(got_h[tid])));
+    }
+
+    // (c) normal across all 4 (loc, scale) forms: (0,1), (0.3,1), (0,0.7), (0.3,0.7) in bf16, f16, f32.
+    {
         const Case = struct {
             loc: f32,
             scale: f32,
@@ -2616,29 +2666,27 @@ test "gpu: #1187 random uniform/normal bf16/f16 all forms exact vs stock MLX 0.3
         };
         const sh16 = [_]c_int{16};
         for (cases) |tc| {
-            var n_bf = m.mlx_array_new();
-            var n_h = m.mlx_array_new();
-            var n_f = m.mlx_array_new();
+            var c_bf = m.mlx_array_new();
+            var c_h = m.mlx_array_new();
+            var c_f = m.mlx_array_new();
             defer {
-                _ = m.mlx_array_free(n_bf);
-                _ = m.mlx_array_free(n_h);
-                _ = m.mlx_array_free(n_f);
+                _ = m.mlx_array_free(c_bf);
+                _ = m.mlx_array_free(c_h);
+                _ = m.mlx_array_free(c_f);
             }
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_normal(&n_bf, &sh16, 1, .bfloat16, tc.loc, tc.scale, key, s));
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_normal(&n_h, &sh16, 1, .float16, tc.loc, tc.scale, key, s));
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_normal(&n_f, &sh16, 1, .float32, tc.loc, tc.scale, key, s));
-            const got_bf = try elemSlice4bEvalAndReadBf16(n_bf, 16);
-            const got_h = try elemSlice4bEvalAndReadF16(n_h, 16);
-            const got_f = try elemSlice4aEvalAndRead(f32, n_f, 16);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_normal(&c_bf, &sh16, 1, .bfloat16, tc.loc, tc.scale, key, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_normal(&c_h, &sh16, 1, .float16, tc.loc, tc.scale, key, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_random_normal(&c_f, &sh16, 1, .float32, tc.loc, tc.scale, key, s));
+            const g_bf = try elemSlice4bEvalAndReadBf16(c_bf, 16);
+            const g_h = try elemSlice4bEvalAndReadF16(c_h, 16);
+            const g_f = try elemSlice4aEvalAndRead(f32, c_f, 16);
             for (0..16) |i| {
-                try std.testing.expect(std.math.isFinite(qs.bf16ToF32(got_bf[i])));
-                try std.testing.expect(std.math.isFinite(@as(f32, @floatCast(got_h[i]))));
-                try std.testing.expect(std.math.isFinite(got_f[i]));
-                if (run_exact) {
-                    try std.testing.expectEqual(tc.bf16[i], got_bf[i]);
-                    try std.testing.expectEqual(tc.f16[i], @as(u16, @bitCast(got_h[i])));
-                    try std.testing.expectEqual(tc.f32[i], @as(u32, @bitCast(got_f[i])));
-                }
+                try std.testing.expect(std.math.isFinite(qs.bf16ToF32(g_bf[i])));
+                try std.testing.expect(std.math.isFinite(@as(f32, @floatCast(g_h[i]))));
+                try std.testing.expect(std.math.isFinite(g_f[i]));
+                try std.testing.expectEqual(tc.bf16[i], g_bf[i]);
+                try std.testing.expectEqual(tc.f16[i], @as(u16, @bitCast(g_h[i])));
+                try std.testing.expectEqual(tc.f32[i], @as(u32, @bitCast(g_f[i])));
             }
         }
     }

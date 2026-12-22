@@ -575,7 +575,7 @@ if [ -z "$k9_err" ]; then
                   break
                 fi
                 case "$k9_cur_lang" in
-                  0x00000000|0x00030002)
+                  0x00030002)
                     exp_triple="$ref_triple_32"
                     exp_minver="$ref_minver_32"
                     ;;

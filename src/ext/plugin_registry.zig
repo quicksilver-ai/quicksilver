@@ -1459,18 +1459,23 @@ pub const PluginRegistry = Registry;
 // ── Global Process-Wide Default Registry (Permanently Valid Mutex) ───────────
 
 var g_reg_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
-var g_reg: ?Registry = null;
+// Track initialization in a separate mutex-guarded bool instead of `?Registry`:
+// testing `g_reg == null` on `?Registry` in Debug/TSan can copy the whole struct
+// by value (`__tsan_memcpy`), racing with concurrent readers' atomic CAS on `readers`.
+var g_reg_init: bool = false;
+var g_reg: Registry = undefined;
 
 pub fn globalRegistry() *Registry {
     _ = std.c.pthread_mutex_lock(&g_reg_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_reg_mu);
-    if (g_reg == null) {
+    if (!g_reg_init) {
         g_reg = .{
             .allocator = std.heap.c_allocator,
             .is_global = true,
         };
+        g_reg_init = true;
     }
-    return &g_reg.?;
+    return &g_reg;
 }
 
 /// Phase 1 of global registry teardown (T01): CASes `readers` from `0` to `CLOSED_BIT`.
@@ -1501,12 +1506,12 @@ pub fn resetGlobalRegistryForTest() void {
     if (!builtin.is_test) @compileError("resetGlobalRegistryForTest is test-only");
     _ = std.c.pthread_mutex_lock(&g_reg_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_reg_mu);
-    if (g_reg) |*r| {
-        if (r.readers.load(.acquire) != Registry.CLOSED_BIT) {
+    if (g_reg_init) {
+        if (g_reg.readers.load(.acquire) != Registry.CLOSED_BIT) {
             @panic("resetGlobalRegistryForTest requires globalRegistry() to be Closed first");
         }
-        r.require_deterministic = false;
-        r.phase_state.store(.building, .release);
-        r.readers.store(0, .release);
+        g_reg.require_deterministic = false;
+        g_reg.phase_state.store(.building, .release);
+        g_reg.readers.store(0, .release);
     }
 }
