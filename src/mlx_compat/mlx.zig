@@ -5350,20 +5350,7 @@ pub fn mlx_map_string_to_string_get(value: *[*:0]const u8, map: mlx_map_string_t
 }
 
 fn safetensorsDTypeName(dt: ext.DType) []const u8 {
-    return switch (dt) {
-        .bool_ => "BOOL",
-        .uint8 => "U8",
-        .uint16 => "U16",
-        .uint32 => "U32",
-        .uint64 => "U64",
-        .int8 => "I8",
-        .int16 => "I16",
-        .int32 => "I32",
-        .int64 => "I64",
-        .float16 => "F16",
-        .float32 => "F32",
-        .bfloat16 => "BF16",
-    };
+    return root.types.dtypeToTag(dt).name();
 }
 
 fn appendJsonEscaped(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), text: []const u8) !void {

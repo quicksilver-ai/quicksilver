@@ -147,6 +147,23 @@ pub fn dtypeToTag(self: DType) qf.DTypeTag {
     };
 }
 
+comptime {
+    if (MAX_DIMS != qf.safetensors_meta.MAX_DIMS) {
+        @compileError("types.MAX_DIMS diverged from quickformats.safetensors_meta.MAX_DIMS");
+    }
+    for (std.enums.values(DType)) |dt| {
+        const tag = dtypeToTag(dt);
+        if (dt.byteSize() != tag.byteSize()) {
+            @compileError("DType.byteSize() diverged from quickformats.DTypeTag.byteSize()");
+        }
+        const roundtrip = qf.DTypeTag.parse(tag.name()) orelse
+            @compileError("quickformats.DTypeTag.parse rejected DTypeTag.name()");
+        if (roundtrip != tag) {
+            @compileError("quickformats.DTypeTag.parse(name) round-trip mismatch");
+        }
+    }
+}
+
 /// Half-open host virtual byte interval `[lo, hi)` (`lo < hi`) for overlap-aware alias tracking.
 pub const HostByteRange = struct {
     lo: usize,
