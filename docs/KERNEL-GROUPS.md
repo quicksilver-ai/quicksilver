@@ -119,6 +119,7 @@ flowchart BT
   attn --> common
   llm --> common
   nax --> common
+  ops --> common
   rdna --> common
   qwen4 --> fusion
   qwen4 --> int8

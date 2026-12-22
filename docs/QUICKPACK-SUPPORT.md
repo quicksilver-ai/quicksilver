@@ -97,7 +97,7 @@ Always use the `install-qpk.sh` from the release tag that you install. The insta
 4. If an upgrade fails, run `qpk verify` and `qpk tree` before you change anything. `qpk rollback` restores the previous complete install and lock without network access. Then restore the matching manifest and patch files from version control and run `qpk verify` again. `qpk runtime rollback <version>` rolls back runtime versions separately.
 5. Run one `qpk` command at a time per project and store. qpk does not detect two commands that run at once. Every command that opens the project generation runs crash recovery first (`openGeneration` in `packages/quickpack/src/fetcher.zig`). `qpk scan` runs the same recovery through a read-only view. A failed or interrupted `add`, `remove` or `install <spec>` does not change `quickpack.yaml`.
 
-Run `qpk gc --dry-run` to see which history slots `qpk gc` would remove. `qpk gc` keeps the active rollback chain, pinned slots and slots with unknown or incomplete metadata. It also keeps the rollback chain behind each kept slot (`packages/quickpack/src/gc.zig`). To pin a slot, create a `.pin` file in its `store/` directory (`.qpk-history/<id>/store/.pin`).
+Run `qpk gc --dry-run` to see which history slots `qpk gc` would remove. `qpk gc` keeps the active rollback chain, pinned slots and slots with unknown or incomplete metadata. It also keeps the rollback chain behind each kept slot (`packages/quickpack/src/gc.zig`). To pin a slot, create a `.pin` entry in its `store/` directory (`.qpk-history/<id>/store/.pin`).
 
 Patches use strict `git apply -p1` rules. The [patching guide](QUICKPACK-PATCHES.md#unified-diff-format) owns those rules and the command that regenerates a refused patch.
 
@@ -135,6 +135,6 @@ After you build both tools, run `scripts/ci/run-test scripts/test-qpk-acceptance
 
 The CI rehearsal uploads one receipt per platform. The installer test, `scripts/test-qpk-installer.sh`, signs its staged release with throwaway keys and never publishes a release.
 
-To test crash and full-disk handling, run `scripts/ci/run-test scripts/check-qpk-recovery.sh`. It builds a separate qpk with fault injection.
+To test crash and full-disk handling, run `scripts/ci/run-test scripts/check-qpk-recovery.sh`. It builds the fault-injection binary `qpk-fault-cli`.
 
 The rehearsal and these acceptance tests do not certify arbitrary upstream builds. They do not cover native AMD or NVIDIA hardware. They do not test isolation between incompatible native libraries in one process.

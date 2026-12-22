@@ -171,7 +171,7 @@ Quicksilver checks numerical accuracy and repeatability before speed tuning.
 
 - Production kernels must not use floating-point atomics or reductions whose result depends on thread order.
 - Every GEMM, quantized GEMM, norm, softmax and attention kernel must use a fixed reduction order.
-- `ReplayGraph`, direct sessions, concurrent encoders and serial encoders must produce identical bits (0 ULP, units in the last place). Greedy decode hashes (`text_sha256`) must repeat across runs.
+- `ReplayGraph`, direct sessions, concurrent encoders and serial encoders must produce identical bits (0 ULP, units in the last place). Greedy decoding must produce the same tokens on every run.
 
 ### Math Order Selection
 

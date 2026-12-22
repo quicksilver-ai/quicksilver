@@ -55,7 +55,7 @@ qpk refuses the inputs below, although `git apply` can apply some of them. qpk p
 - Prefixes other than `a/` and `b/`, from `diff.noprefix=true`, `diff.mnemonicPrefix=true` or `diff -ruN orig new`. Regenerate with the command above.
 - C-quoted paths (`"..."`). Regenerate with `git -c core.quotePath=false diff`.
 - Paths with leading whitespace or trailing spaces. In a `---` or `+++` line, a tab after the path starts the timestamp, so qpk accepts it.
-- Renames, copies, mode changes and binary patches. New files with a mode other than `100644`, and deletes of files with a mode other than `100644` or `100755`. Regenerate without `-M`, `-C` or `--binary`, or split the change.
+- Renames, copies, mode changes and binary patches. qpk also refuses new files with a mode other than `100644`, and deletes of files with a mode other than `100644` or `100755`. Regenerate a rename or copy without `-M` or `-C`. Use a file replacement for a binary change, and remove or split out a mode change.
 - A hunk without trailing context that does not end at the end of the file, for example a `-U0` hunk in the middle of a file. Regenerate with `-U3`.
 - A hunk-like line right after a complete hunk, a blank line between hunks followed by another `@@`, or a patch body line without a final newline.
 
