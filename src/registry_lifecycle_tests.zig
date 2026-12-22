@@ -1509,7 +1509,7 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-4; incomplete/bad-ABI
         const diag = reg.lastDiscoveryError();
         // Pre-ABI mismatch checks abi_ver in the host-owned copy without fabricating plugin_size=0.
         try std.testing.expect(std.mem.indexOf(u8, diag, "plugin_abi=99") != null);
-        try std.testing.expect(std.mem.indexOf(u8, diag, "host_abi=4") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag, "host_abi=5") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "plugin_size=") == null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "host_size=") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "pg0_bad_abi") != null);
@@ -1517,7 +1517,7 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-4; incomplete/bad-ABI
         if (reg.loadedBackendName(.cuda)) |nm| try std.testing.expect(!std.mem.eql(u8, nm, "wrong_abi_plugin"));
         reg.clearDiscoveryFailuresForTest();
 
-        // Explicit older ABI-3 plugin reporting the full current struct_size must be refused on ABI 4
+        // Explicit older ABI-3 plugin reporting the full current struct_size must be refused on ABI 5
         // with a clear PluginAbiMismatch diagnostic rather than running without written_slots reflection (#1082).
         const abi3_src =
             \\#include "quicksilver_backend.h"
@@ -1546,7 +1546,7 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-4; incomplete/bad-ABI
         try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPluginRecorded(abi3_path));
         const abi3_diag = reg.lastDiscoveryError();
         try std.testing.expect(std.mem.indexOf(u8, abi3_diag, "plugin_abi=3") != null);
-        try std.testing.expect(std.mem.indexOf(u8, abi3_diag, "host_abi=4") != null);
+        try std.testing.expect(std.mem.indexOf(u8, abi3_diag, "host_abi=5") != null);
         try std.testing.expect(std.mem.indexOf(u8, abi3_diag, "pg_v1_legacy_abi3") != null);
         try std.testing.expectEqual(cuda_loaded_before, reg.isDynamicallyLoaded(.cuda));
         if (reg.loadedBackendName(.cuda)) |nm| try std.testing.expect(!std.mem.eql(u8, nm, "legacy_abi3_plugin"));
@@ -2891,6 +2891,7 @@ test "plugin-vtable §5.1 B03 (B1): legacy 2-arg ABI-2 qs_backend_plugin_init is
     const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     defer allocator.free(root);
     try tmp.dir.createDirPath(std.testing.io, "b1_legacy_abi2_dir");
+    try tmp.dir.createDirPath(std.testing.io, "b1_legacy_abi4_dir");
     try tmp.dir.createDirPath(std.testing.io, "b1_no_symbol_dir");
 
     reg.clearDiscoveryFailuresForTest();
@@ -2929,16 +2930,24 @@ test "plugin-vtable §5.1 B03 (B1): legacy 2-arg ABI-2 qs_backend_plugin_init is
     try std.testing.expect(reg.hasLoadFailure(.metal));
     try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "ABI 2 plugin: rebuild against QS_BACKEND_ABI_VERSION 5") != null);
 
-    // 1b. ABI 4 plugin (pre-buffer_purge removal) must be refused with PluginAbiMismatch naming
-    //     both plugin_abi=4 and host_abi=5.
+    // 1b. ABI 4 plugin (pre-buffer_purge removal) reporting a full vtable struct_size must be
+    //     refused with PluginAbiMismatch naming both plugin_abi=4 and host_abi=5.
     reg.clearDiscoveryFailuresForTest();
     const abi4_src =
-        \\#include <stdint.h>
-        \\int qs_backend_plugin_init_v3(void* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
-        \\    (void)out_vt;
-        \\    (void)out_cap;
-        \\    if (out_written) *out_written = 0;
-        \\    if (out_abi) *out_abi = 4u;
+        \\#include "quicksilver_backend.h"
+        \\static size_t dummy_err(char* buf, size_t cap) { if (buf && cap > 0) buf[0] = '\0'; return 0; }
+        \\static const QsBackendVTable g_vt = {
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_METAL,
+        \\    .name = "legacy_abi4_plugin",
+        \\    .version = "4.0.0",
+        \\    .last_error = dummy_err,
+        \\};
+        \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+        \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
+        \\    *out_vt = g_vt;
+        \\    *out_written = sizeof(QsBackendVTable);
+        \\    *out_abi = 4u;
         \\    return 0;
         \\}
     ;
