@@ -3366,6 +3366,45 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         sched.committed_timeline = std.math.maxInt(u64);
         try std.testing.expectError(qs.Error.UnsupportedOperation, sched.beginRound());
     }
+
+    // 4. K20 (#409): submitAsync MUST refuse a command buffer holding the other slot's scratch arena
+    //    or a forged ticket.arena pointer without mutating scheduler state; the ticket's own arena succeeds.
+    {
+        var sched = try qs.ext.DoubleBufferedScheduler.init(dev, 16384);
+        defer sched.deinit();
+        const mock_stream: qs.Stream = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000) };
+
+        const t0 = try sched.beginRound();
+        try std.testing.expectEqual(@as(u1, 0), t0.slot);
+        try std.testing.expectEqual(&sched.arenas[0], t0.arena);
+
+        // Command buffer holding the OTHER slot's scratch arena (`arenas[1]`) MUST be refused at submitAsync.
+        var cb_wrong = try qs.CommandBuffer.begin(mock_stream, false);
+        defer cb_wrong.release();
+        try cb_wrong.addHold(sched.arenas[1].ownerHold().?);
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t0, &cb_wrong));
+        try std.testing.expect(cb_wrong.raw != null);
+        try std.testing.expectEqual(@as(?u1, 0), sched.recording_slot);
+        try std.testing.expectEqual(@as(u64, 0), sched.committed_timeline);
+        try std.testing.expect(sched.inflight[0] == null);
+
+        // Forged ticket.arena pointing to the other slot's arena MUST be refused by both abortRound and submitAsync.
+        var t0_forged = t0;
+        t0_forged.arena = &sched.arenas[1];
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.abortRound(t0_forged));
+
+        var cb_ok = try qs.CommandBuffer.begin(mock_stream, false);
+        errdefer cb_ok.release();
+        try cb_ok.addHold(t0.arena.ownerHold().?);
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t0_forged, &cb_ok));
+        try std.testing.expect(cb_ok.raw != null);
+
+        // Submitting cb_ok with the valid ticket (holding only t0.arena) succeeds cleanly.
+        try sched.submitAsync(t0, &cb_ok);
+        try std.testing.expect(cb_ok.raw == null);
+        try std.testing.expectEqual(@as(u64, 1), sched.committed_timeline);
+        _ = try sched.waitSlot(0);
+    }
 }
 
 test "native llm: backend-neutral CPU reference oracle (llm_ref)" {
