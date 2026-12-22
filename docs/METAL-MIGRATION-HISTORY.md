@@ -1,6 +1,6 @@
 # Quicksilver Metal migration plan (history)
 
-**Status:** history page for quicksilver-ai/quicksilver main, checked against 300a6b5e on 2026-12-21. This is the original migration plan, not the current state. It was written in `docs/EPIC.md` on 2026-12-14, copied into `docs/METAL-EPIC.md` on 2026-12-15 and edited there until 2026-12-20, all in quicksilver-ai/quicksilver. This page keeps that plan lightly edited: arrows, em-dashes and repository names are replaced, current-state claims that were wrong are removed, and the qualification caveats are kept.
+**Status:** history page for quicksilver-ai/quicksilver main, checked against b1cdfb51 on 2026-12-21. This is the original migration plan, not the current state. The plan was written in `docs/EPIC.md` on 2026-12-14. It moved into `docs/METAL-EPIC.md` on 2026-12-15 and was edited there until 2026-12-20. This page keeps that plan lightly edited. The edits replace arrows, em-dashes and repository names, remove wrong current-state claims and keep the qualification caveats.
 
 This page owns no live rule. The [Metal epic](METAL-EPIC.md) owns the current outcome, the promotion gates and the status. Read this page for the reasons behind the design and for the record of the original phase gates.
 
@@ -9,8 +9,8 @@ Read the plan with these notes and the terms table at the end:
 - The plan names types such as `QsDevice`, `QsQueue`, `QsArena`, `QsEncoder`, `QsWrapCache` and `QsCustomKernel`. These were planned names, and the Metal runtime does not use them. The C shim declares free functions in [qs_metal.h](../src/c/qs_metal.h), for example `qs_device_default`, `qs_queue_create` and `qs_cmdbuf_begin`. The Zig types are `Encoder` and `CommandBuffer` ([encoder.zig](../src/encoder.zig)), `Arena` ([arena.zig](../src/arena.zig)), `Buffer` and `WrapCache` ([buffer.zig](../src/buffer.zig)) and `Pipeline` ([device.zig](../src/device.zig)). Custom kernels use the `quicksilver.ext.custom_kernel` module (`KernelDesc` and `dispatch`, [custom_kernel.zig](../src/custom_kernel.zig)). The file, kernel and wrapper names in the plan are planned names too. For the files today, see [ARCHITECTURE.md](ARCHITECTURE.md) and [KERNEL-GROUPS.md](KERNEL-GROUPS.md).
 - All throughput, latency and GPU utilization numbers on this page are local receipts from an Apple M5 Ultra (512 GB) host. They are not in this repository, and the plan does not record their commit. This plan gives 99.5 percent GPU utilization for the patched stack, and an [earlier design draft](https://github.com/quicksilver-ai/quicksilver/blob/2bf2b0f2/docs/DESIGN.md) (2bf2b0f2:docs/DESIGN.md) gave 99.04 percent (`xctrace`) for the same patch. Neither receipt is here, so this repository cannot confirm either number.
 - Paths such as `abi/host.zig`, `ple_gpu_gather.zig` and `glm53f_gpu_warm.m` are in the external plugin repository and the `mlx-serve` checkout, not in this repository.
-- The guardrail below keeps [mlx-serve PR 1785](https://github.com/ddalcu/mlx-serve/pull/1785) open. That pull request was closed without a merge on 2026-12-16.
-- The device gates on this page were qualification targets, not passes. [Issue 239](https://github.com/quicksilver-ai/quicksilver/issues/239) withdrew the device claims of the plan as gate evidence (rows C32, C33, C35 and C45).
+- The guardrail below keeps [mlx-serve PR 1785](https://github.com/ddalcu/mlx-serve/pull/1785) open. That pull request was closed without a merge on 2026-12-16 (UTC).
+- The device gates on this page were qualification targets, not passes. [Issue 239](https://github.com/quicksilver-ai/quicksilver/issues/239) lists the GPU tests behind those claims as tests that can pass without checking anything (rows C32, C33, C35 and C45). Commits [51b08a47](https://github.com/quicksilver-ai/quicksilver/commit/51b08a47), [17c0b9e9](https://github.com/quicksilver-ai/quicksilver/commit/17c0b9e9) and [71d85b26](https://github.com/quicksilver-ai/quicksilver/commit/71d85b26) (2026-12-17) withdrew the plan's device claims as gate evidence.
 
 ---
 
@@ -105,7 +105,7 @@ Every ABI requirement below is a source-reading observation against the external
     - `qs_dense_sdpa` (deterministic causal/tree dense GQA SDPA for short-context `< 2048` QSA)
   - **Verification Gate (Apple Silicon GPU host)**:
     - Headless `zig build test` (all CPU/metadata/signature-gen/arena tests pass without GPU).
-    - GPU `zig build gpu-test` target: compiles and executes both the foundation ops and a real NAX `MetalPerformancePrimitives` (`mpp::tensor_ops::matmul2d`) kernel under Metal 4.0, comparing outputs and repeated determinism (`identical=yes`). This was a qualification target, not a pass. The plan noted that the max-error oracles had no NaN guard, and issue 239 withdrew the device claims as gate evidence.
+    - GPU `zig build gpu-test` target: compiles and executes both the foundation ops and a real NAX `MetalPerformancePrimitives` (`mpp::tensor_ops::matmul2d`) kernel under Metal 4.0, comparing outputs and repeated determinism (`identical=yes`). This was a qualification target, not a pass. The plan noted that the max-error oracles had no NaN guard, and the 2026-12-17 commits for issue 239 (listed at the top of this page) withdrew the device claims as gate evidence.
 
 ---
 
@@ -175,11 +175,11 @@ The risk register moved to [Metal safety rules in the code today](METAL-EPIC.md#
 | Term | Meaning |
 |---|---|
 | HINT4L, HINT8 | Hadamard-rotated block codecs for quantized weights, `hint4l_g16_h256` and `hint8_h256` ([hint.zig](../packages/quickformats/src/codecs/hint.zig)). HINT4L uses 4.5 bits per weight ([bit_alloc.zig](../packages/quickquant/src/bit_alloc.zig)). |
-| Website | The B=64 web-app code generation decode workload ([2bf2b0f2:docs/DESIGN.md](https://github.com/quicksilver-ai/quicksilver/blob/2bf2b0f2/docs/DESIGN.md)). |
+| Website | The B=64 decode workload that the plan targets at 5,049 tok/s or more. The earlier design draft ([2bf2b0f2:docs/DESIGN.md](https://github.com/quicksilver-ai/quicksilver/blob/2bf2b0f2/docs/DESIGN.md)) describes it as web-app code generation. |
 | Hard TUI | A second B=64 decode workload in the same benchmark set. The plan does not describe it further. |
 | Seg 0 | The first segment of the Qwen4 decode pass: the embedding lookup and its tiling. |
-| HC | A Qwen4 layer block that runs on `hc_count` replicated streams. The plan and this repository do not expand the name. |
-| PLE | A Qwen4 layer block with a GPU gather and a `conv_cat` concatenation. The plan and this repository do not expand the name. |
+| HC | Hyper-Connection, a Qwen4 layer block that runs on `hc_count` replicated streams. The plan does not expand the name, and the earlier design draft ([2bf2b0f2:docs/DESIGN.md](https://github.com/quicksilver-ai/quicksilver/blob/2bf2b0f2/docs/DESIGN.md)) does. |
+| PLE | Per-Layer Embedding, a Qwen4 layer block with a GPU gather and a `conv_cat` concatenation. The plan does not expand the name, and the earlier design draft ([2bf2b0f2:docs/DESIGN.md](https://github.com/quicksilver-ai/quicksilver/blob/2bf2b0f2/docs/DESIGN.md)) does. |
 | GDN | Gated DeltaNet, a linear-attention recurrent layer in Qwen4. |
 | QSA | Query-Sparse Attention, an attention layer in Qwen4. |
 | PSO | Pipeline state object: a compiled GPU compute pipeline (`MTLComputePipelineState` on Metal). |
