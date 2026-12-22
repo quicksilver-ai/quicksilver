@@ -458,7 +458,7 @@ const InflightCb = struct {
 
 /// Single minimum-slab-size helper (Epic #464 Rev 2.8 §4.5.3 `N1`).
 inline fn pooledMinBytes(nbytes: usize) usize {
-    return @max(nbytes, 16);
+    return @max(nbytes, root.types.MIN_METAL_BUFFER_LEN);
 }
 inline fn boxToWaveRef(b: *const ArrayBox, is_write: bool) root.wave_engine.BufferRef {
     const is_inline = (b.tensor.mtl_buf == null and (b.tensor.inline_ptr != null or b.tensor.elemCount() == 0));
@@ -2363,7 +2363,7 @@ fn allocBoxWithPolicy(dims: []const i32, dt: ext.DType, gpu_only: bool) ext.Erro
             if (sess.capture_allocs) |al_list| {
                 al_list.append(sess.capture_allocator, .{
                     .old_off = t.byte_offset,
-                    .size = @max(t.nbytes(), 16),
+                    .size = pooledMinBytes(t.nbytes()),
                 }) catch return ext.Error.OutOfMemory;
             }
             box.* = .{ .tensor = t, .storage = .arena_ref };
@@ -2428,7 +2428,7 @@ fn allocHostBox(dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
 fn allocExactHostBox(dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
     const rt = try getRuntime();
     const tmp_t = try ext.Tensor.initContiguous(null, 0, null, dims, dt);
-    const pb = try rt.pool.acquireExactIdle(@max(tmp_t.nbytes(), 16));
+    const pb = try rt.pool.acquireExactIdle(pooledMinBytes(tmp_t.nbytes()));
     return wrapPooledBox(rt, pb, dims, dt);
 }
 
@@ -3312,7 +3312,7 @@ pub const NativeGraph = struct {
             const ai = ext.replay.findArenaAlloc(cs.allocs.items, os.byte_offset) orelse continue;
             const al = cs.allocs.items[ai];
             if (os.byte_offset != al.old_off) continue;
-            if (@max(os.nbytes(), 16) != al.size) continue;
+            if (pooledMinBytes(os.nbytes()) != al.size) continue;
 
             var shared_out = false;
             for (self.out_specs.items, 0..) |other_os, oj| {
@@ -13716,6 +13716,13 @@ pub fn runtimeQueueForTest() ?ext.Stream {
     if (comptime !@import("builtin").is_test) @compileError("test-only");
     const rt = g_rt orelse return null;
     return rt.ctx.queue;
+}
+
+/// Test-only helper: returns the active Runtime's `Device` (for residency capability probes).
+pub fn runtimeDeviceForTest() ?ext.Device {
+    if (comptime !@import("builtin").is_test) @compileError("test-only");
+    const rt = g_rt orelse return null;
+    return rt.ctx.dev;
 }
 
 /// Test-only helper: flushes cached MemPool buckets on the active Runtime.
