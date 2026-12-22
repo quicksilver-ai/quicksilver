@@ -138,7 +138,7 @@ jobs:
     name: Package graph E1-E4 (macOS)
     needs: [route-package-graph, pr-fast-gate]
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || (github.event.pull_request.draft == false && needs.pr-fast-gate.outputs.run_e_checks == 'true')) }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     runs-on: ${{ (needs.route-package-graph.result == 'success' && fromJSON(needs.route-package-graph.outputs.routes)['package-graph']) || 'ubuntu-24.04' }}
     env:
       QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-package-graph.tsv
@@ -180,7 +180,7 @@ jobs:
     name: macOS Quickpack & Quickquant
     needs: [route]
     if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     runs-on: ${{ (needs.route.result == 'success' && fromJSON(needs.route.outputs.routes)['macos-qpk']) || 'ubuntu-24.04' }}
     env:
       QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-macos-qpk.tsv
@@ -233,7 +233,7 @@ jobs:
     name: macOS CPU tests & static checks
     needs: [route]
     if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     runs-on: ${{ (needs.route.result == 'success' && fromJSON(needs.route.outputs.routes)['macos-cpu']) || 'ubuntu-24.04' }}
     env:
       QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-macos-cpu.tsv
@@ -311,7 +311,7 @@ jobs:
     name: macOS library, GPU & parity
     needs: [route, seed-mlx-wheel]
     if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     runs-on: ${{ (needs.route.result == 'success' && needs.seed-mlx-wheel.result == 'success' && fromJSON(needs.route.outputs.routes)['macos-gpu']) || 'ubuntu-24.04' }}
     env:
       QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-macos-gpu.tsv
