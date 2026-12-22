@@ -773,12 +773,17 @@ pub fn groupedLinear(
     var experts: usize = 0;
     switch (bank.format) {
         .bf16_nt, .bf16_nn => {
-            if (k == 0) return Error.InvalidShape;
-            experts = bank.weight.len / (n * k);
+            const per_expert = std.math.mul(usize, n, k) catch return Error.InvalidShape;
+            experts = bank.weight.len / per_expert;
         },
         .q4_g64_affine => {
             if ((k % 64) != 0) return Error.InvalidShape;
-            experts = bank.codes.len / (n * (k / 8));
+            const per_expert_codes = std.math.mul(usize, n, k / 8) catch return Error.InvalidShape;
+            experts = bank.codes.len / per_expert_codes;
+            if (experts == 0) return Error.InvalidShape;
+            const per_expert_groups = std.math.mul(usize, n, k / 64) catch return Error.InvalidShape;
+            const need_groups = std.math.mul(usize, experts, per_expert_groups) catch return Error.InvalidShape;
+            if (bank.scales.len < need_groups or bank.biases.len < need_groups) return Error.InvalidShape;
         },
     }
     if (experts == 0) return Error.InvalidShape;
