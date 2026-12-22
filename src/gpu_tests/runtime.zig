@@ -1480,9 +1480,9 @@ test "gpu: #392 slice A Metal status mapping and wrapping-vtable error handler p
     const mc = qs.backend.metal.c;
     // Verify qs_metal_map_cmdbuf_status mapping used by qs_cmdbuf_add_completed_handler:
     // MTLCommandBufferStatusCompleted (4) -> 0; Error (5) -> 5; NotEnqueued (0) -> -1.
-    try std.testing.expectEqual(@as(c_int, 0), mc.qs_metal_map_cmdbuf_status(4));
-    try std.testing.expectEqual(@as(c_int, 5), mc.qs_metal_map_cmdbuf_status(5));
-    try std.testing.expectEqual(@as(c_int, -1), mc.qs_metal_map_cmdbuf_status(0));
+    try std.testing.expectEqual(@as(c_int, 0), mc.C.call(.qs_metal_map_cmdbuf_status, .{4}));
+    try std.testing.expectEqual(@as(c_int, 5), mc.C.call(.qs_metal_map_cmdbuf_status, .{5}));
+    try std.testing.expectEqual(@as(c_int, -1), mc.C.call(.qs_metal_map_cmdbuf_status, .{0}));
 
     // Drive ActiveStream's real Metal handler path through a wrapping hal.VTable over
     // `&qs.backend.metal.vtable` that maps a simulated MTLCommandBufferStatusError (5).
@@ -1502,7 +1502,7 @@ test "gpu: #392 slice A Metal status mapping and wrapping-vtable error handler p
 
         fn onRealMetalDone(_: ?*anyopaque, _: c_int) callconv(.c) void {
             if (real_fn) |f| {
-                f(real_ctx, mc.qs_metal_map_cmdbuf_status(5));
+                f(real_ctx, mc.C.call(.qs_metal_map_cmdbuf_status, .{5}));
             }
         }
     };

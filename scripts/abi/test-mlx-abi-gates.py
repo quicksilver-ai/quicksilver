@@ -22,6 +22,7 @@ TESTS_TSV = REPO_ROOT / "docs" / "METAL-TESTS.tsv"
 class MlxAbiGatesTests(unittest.TestCase):
     def test_c08_status_reports_not_run_when_metal_tests_disabled(self) -> None:
         env = os.environ.copy()
+        env.pop("QS_GATE_RECEIPT_FILE", None)
         env["QS_METAL_TESTS"] = "0"
         res = subprocess.run(
             [str(RUN_TEST), str(CHECK_MLX_ABI), "--print-status"],
@@ -37,6 +38,7 @@ class MlxAbiGatesTests(unittest.TestCase):
 
     def test_c08_status_reports_device_parity_only_when_metal_tests_enabled(self) -> None:
         env = os.environ.copy()
+        env.pop("QS_GATE_RECEIPT_FILE", None)
         env["QS_METAL_TESTS"] = "1"
         res = subprocess.run(
             [str(RUN_TEST), str(CHECK_MLX_ABI), "--print-status"],

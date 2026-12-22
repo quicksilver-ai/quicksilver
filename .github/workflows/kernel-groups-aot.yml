@@ -10,6 +10,8 @@ name: Kernel Groups AOT
       - 'packages/groups/common/**'
       - 'packages/groups/kernel_groups_check.zig'
       - 'scripts/check-kernel-groups-aot.sh'
+      - 'scripts/ci/pins.tsv'
+      - 'scripts/ci/fetch-pinned.sh'
       - '.github/workflows/kernel-groups-aot.yml'
   push:
     branches: [main]
@@ -18,6 +20,8 @@ name: Kernel Groups AOT
       - 'build.zig.zon'
       - 'packages/groups/**'
       - 'scripts/check-kernel-groups-aot.sh'
+      - 'scripts/ci/pins.tsv'
+      - 'scripts/ci/fetch-pinned.sh'
       - '.github/workflows/kernel-groups-aot.yml'
   workflow_dispatch:
 
@@ -31,6 +35,8 @@ defaults:
 jobs:
   aot-cuda-rdna4-cdna-ir:
     runs-on: ubuntu-24.04
+    env:
+      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-aot.tsv
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -44,19 +50,15 @@ jobs:
           echo "$PWD/zig-x86_64-linux-${ZIG_VER}" >> "$GITHUB_PATH"
           "$PWD/zig-x86_64-linux-${ZIG_VER}/zig" version
 
-      - name: Install pinned upstream Clang 19 + LLD 19 + LLVM 19 + Clang tools 19
-        env:
-          CLANG_PKG_VER: "1:19.1.1-1ubuntu1~24.04.2"
+      - name: Install and verify Clang 19 + LLD 19 + LLVM 19 + Clang tools 19
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            "clang-19=${CLANG_PKG_VER}" \
-            "lld-19=${CLANG_PKG_VER}" \
-            "llvm-19=${CLANG_PKG_VER}" \
-            "clang-tools-19=${CLANG_PKG_VER}"
-          echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
-          /usr/lib/llvm-19/bin/clang++ --version
-          /usr/lib/llvm-19/bin/llvm-readobj --version
+            clang-19 \
+            lld-19 \
+            llvm-19 \
+            clang-tools-19
+          bash scripts/ci/fetch-pinned.sh --verify llvm-aot-toolchain
           dpkg-query -W -f='${Package} ${Version}\n' clang-19 lld-19 llvm-19 clang-tools-19
 
       - name: Install pinned NVRTC 12.6.85 (no GPU required)
@@ -65,8 +67,6 @@ jobs:
           echo "NVRTC_LIB=$RUNNER_TEMP/cuda/nvidia/cuda_nvrtc/lib/libnvrtc.so.12" >> "$GITHUB_ENV"
 
       - name: Run quickgroup-common tests and AOT compile checks (CUDA, NVRTC, RDNA 3.5/4, CDNA3, IR, AMDGPU asm)
-        env:
-          CLANG_BIN: /usr/lib/llvm-19/bin/clang++
         run: |
           zig build quickgroup-common-test quickgroup-nax-int8-test quickgroup-nax-bf16-test kernel-groups-check qs-kg-validate qs-fusion-gen
           (cd packages/groups/common && zig build test)
@@ -74,3 +74,6 @@ jobs:
           rm -rf "${FUSION_OUT}"
           zig-out/bin/qs-fusion-gen --device-msl "${FUSION_OUT}" packages/groups/*/kernels/*.qkh.hpp
           scripts/ci/run-test scripts/check-kernel-groups-aot.sh --validator zig-out/bin/qs-kg-validate --fusion-dir "${FUSION_OUT}"
+
+      - name: Verify gate-runner receipts
+        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:kernel-groups-aot.yml:aot-cuda-rdna4-cdna-ir --event "${{ github.event_name }}"

@@ -7,6 +7,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
+const store = @import("store.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -241,11 +242,21 @@ pub const FileRead = union(enum) {
     }
 };
 
-pub const LiveState = union(enum) {
-    absent,
-    present,
-    refused: fsopen.Error,
+const LiveProbe = union(enum) {
+    usable,
+    wrong_type: []const u8,
+    unreadable: []const u8,
 };
+
+fn probeLiveDir(a: Allocator, anchor_fd: std.posix.fd_t, rel: []const u8, disp_path: []const u8) Allocator.Error!LiveProbe {
+    var probed = try store.Store.probeDirBeneath(a, anchor_fd, rel, disp_path);
+    defer probed.deinit(a);
+    return switch (probed) {
+        .ok, .missing => .usable,
+        .wrong_type => |issue| .{ .wrong_type = issue.reason },
+        .unreadable => |issue| .{ .unreadable = issue.reason },
+    };
+}
 
 pub const JournalConfig = struct {
     /// Directory fd that `history_rel`, `live_rel`, `external_target`, and `manifest_target`
@@ -459,6 +470,7 @@ fn checkFilePresence(a: Allocator, dir_fd: fsopen.Fd, name: []const u8) FilePres
 fn mapDirOpenErr(err: fsopen.Error) anyerror {
     return switch (err) {
         fsopen.Error.IsSymlink, fsopen.Error.NotDir, fsopen.Error.PathEscape => error.PathEscape,
+        fsopen.Error.AccessDenied, fsopen.Error.Io => error.IoFailed,
         else => err,
     };
 }
@@ -519,18 +531,25 @@ pub fn discardPendingJournal(allocator: Allocator, io: std.Io, cfg: JournalConfi
         return mapDirOpenErr(err);
     }) != null;
 
-    _ = fsopen.statOptional(a, cfg.anchor_fd, cfg.live_rel, .{
-        .source = .project,
-        .max_bytes = 0,
-    }, .directory) catch |err| {
-        if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
-        if (history_present and hasPendingRecovery(a, cfg.anchor_fd, cfg.history_rel)) {
-            reportRecoveryRequired(cfg, history_path, live_path, @errorName(err));
-            return error.RecoveryRequired;
-        }
-        std.debug.print("qpk: cannot use '{s}' ({s})\n", .{ live_path, @errorName(err) });
-        return mapDirOpenErr(err);
-    };
+    switch (try probeLiveDir(a, cfg.anchor_fd, cfg.live_rel, live_path)) {
+        .usable => {},
+        .wrong_type => |reason| {
+            if (history_present and hasPendingRecovery(a, cfg.anchor_fd, cfg.history_rel)) {
+                reportRecoveryRequired(cfg, history_path, live_path, reason);
+                return error.RecoveryRequired;
+            }
+            std.debug.print("qpk: cannot use '{s}' ({s})\n", .{ live_path, reason });
+            return error.PathEscape;
+        },
+        .unreadable => |reason| {
+            if (history_present and hasPendingRecovery(a, cfg.anchor_fd, cfg.history_rel)) {
+                reportRecoveryRequired(cfg, history_path, live_path, reason);
+                return error.RecoveryRequired;
+            }
+            std.debug.print("qpk: cannot use '{s}' ({s})\n", .{ live_path, reason });
+            return error.IoFailed;
+        },
+    }
 
     if (!history_present) return;
 
@@ -654,15 +673,15 @@ fn recoverTransaction(
     } else null;
 
     // Inspect live directory and read live marker without following symlinks.
-    const live_state = dirInodeState(a, cfg.anchor_fd, cfg.live_rel, .{
+    const live_inode = dirInodeState(a, cfg.anchor_fd, cfg.live_rel, .{
         .source = .project,
         .max_bytes = 0,
     }, live_path);
-    if (live_state == .unknown) {
+    if (live_inode == .unknown) {
         reportRecoveryRequired(cfg, history_path, live_path, "live directory unusable");
         return error.RecoveryRequired;
     }
-    const live_ino: ?u64 = switch (live_state) {
+    const live_ino: ?u64 = switch (live_inode) {
         .present => |ino| ino,
         .absent => null,
         .unknown => unreachable,
@@ -801,7 +820,6 @@ fn recoverTransaction(
 const OpenedState = struct {
     manifest_read: FileRead = .absent,
     lock_read: FileRead = .absent,
-    live_state: LiveState = .absent,
 
     fn deinit(self: *OpenedState, allocator: Allocator) void {
         self.manifest_read.deinit(allocator);
@@ -830,48 +848,41 @@ fn openCommon(
         return mapDirOpenErr(err);
     }) != null;
 
-    // 2. Check live dir without following symlinks.
-    var live_state: LiveState = if (fsopen.statOptional(allocator, cfg.anchor_fd, cfg.live_rel, .{
-        .source = .project,
-        .max_bytes = 0,
-    }, .directory)) |st_opt|
-        (if (st_opt != null) .present else .absent)
-    else |err| blk_ls: {
-        if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
-        break :blk_ls .{ .refused = err };
-    };
+    // 2. Classify live dir through `store.Store.probeDirBeneath` (O_DIRECTORY | O_NOFOLLOW)
+    //    so mode-000, symlinked, and non-directory live stores match `store.zig` exactly.
+    var live_probe = try probeLiveDir(allocator, cfg.anchor_fd, cfg.live_rel, live_path);
 
     // 3. Run crash recovery if any journal/pending exists.
     //    B1: if recovery is pending and the live dir is refused, return RecoveryRequired BEFORE
     //    `recoverTransaction` runs so nothing in history or through a symlink is touched.
     if (history_present and hasPendingRecovery(allocator, cfg.anchor_fd, cfg.history_rel)) {
-        switch (live_state) {
-            .refused => |err| {
-                reportRecoveryRequired(cfg, history_path, live_path, @errorName(err));
+        switch (live_probe) {
+            .usable => {},
+            .wrong_type => |reason| {
+                reportRecoveryRequired(cfg, history_path, live_path, reason);
                 return error.RecoveryRequired;
             },
-            .absent, .present => {},
+            .unreadable => |reason| {
+                reportRecoveryRequired(cfg, history_path, live_path, reason);
+                return error.RecoveryRequired;
+            },
         }
         try recoverTransaction(allocator, io, cfg);
-        live_state = if (fsopen.statOptional(allocator, cfg.anchor_fd, cfg.live_rel, .{
-            .source = .project,
-            .max_bytes = 0,
-        }, .directory)) |st_opt|
-            (if (st_opt != null) .present else .absent)
-        else |err| blk_ls2: {
-            if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
-            break :blk_ls2 .{ .refused = err };
-        };
+        live_probe = try probeLiveDir(allocator, cfg.anchor_fd, cfg.live_rel, live_path);
     }
 
     // 4. Writer / non-scan commands fail immediately on a refused live dir (T3b).
     if (!allow_refused_live) {
-        switch (live_state) {
-            .refused => |err| {
-                std.debug.print("qpk: cannot use '{s}' ({s})\n", .{ live_path, @errorName(err) });
-                return mapDirOpenErr(err);
+        switch (live_probe) {
+            .usable => {},
+            .wrong_type => |reason| {
+                std.debug.print("qpk: cannot use '{s}' ({s})\n", .{ live_path, reason });
+                return error.PathEscape;
             },
-            .absent, .present => {},
+            .unreadable => |reason| {
+                std.debug.print("qpk: cannot use '{s}' ({s})\n", .{ live_path, reason });
+                return error.IoFailed;
+            },
         }
     }
 
@@ -879,9 +890,7 @@ fn openCommon(
         try checkpoint(cp);
     }
 
-    var state: OpenedState = .{
-        .live_state = live_state,
-    };
+    var state: OpenedState = .{};
     errdefer state.deinit(allocator);
 
     // 5. Read lockfile with `.project` (no-follow, same rule as manifest; closes L01).
@@ -914,15 +923,14 @@ fn openCommon(
 }
 
 /// Read-only view of a project generation used exclusively by `qpk scan`.
-/// `openScanView` runs the same crash recovery as `Generation.open`, then returns a
-/// `ScanView` that has zero write methods and allows `qpk scan` to observe a refused
-/// live store as HIGH findings (#692) while still preserving manifest/lock/history errors.
+/// `openScanView` runs the same crash recovery as `Generation.open` (refusing bad history
+/// or a refused live dir when recovery is pending), then returns a `ScanView` exposing only
+/// lock and manifest reads; live-store classification is owned by `store.Store.open` (#976).
 pub const ScanView = struct {
     allocator: Allocator,
     cfg: JournalConfig,
     manifest_read: FileRead = .absent,
     lock_read: FileRead = .absent,
-    live_state: LiveState = .absent,
 
     pub fn deinit(self: *ScanView) void {
         self.manifest_read.deinit(self.allocator);
@@ -935,16 +943,6 @@ pub const ScanView = struct {
 
     pub fn lock(self: *const ScanView) fsopen.Error!?[]const u8 {
         return self.lock_read.slice();
-    }
-
-    /// Returns `true` when the live store directory exists, `false` when absent (`NotFound`),
-    /// or the exact `fsopen.Error` when refused (symlink, wrong kind, unreadable).
-    pub fn live(self: *const ScanView) fsopen.Error!bool {
-        return switch (self.live_state) {
-            .absent => false,
-            .present => true,
-            .refused => |err| err,
-        };
     }
 };
 
@@ -1001,7 +999,6 @@ pub const Generation = struct {
             .cfg = cfg,
             .manifest_read = opened.manifest_read,
             .lock_read = opened.lock_read,
-            .live_state = opened.live_state,
         };
     }
 

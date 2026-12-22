@@ -73,6 +73,8 @@ jobs:
     if: github.event_name == 'pull_request'
     timeout-minutes: 10
     runs-on: ubuntu-24.04
+    env:
+      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-pr-fast-gate.tsv
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -91,16 +93,24 @@ jobs:
             echo "ERROR: @cImport is forbidden in Zig 0.17.1"
             exit 1
           fi
-          ruby scripts/check-workflow-pipefail.rb
-          python3 scripts/test-check-kernel-owners.py
-          python3 scripts/check-kernel-owners.py
+          scripts/ci/run-test scripts/check-workflow-pipefail.rb
+          scripts/ci/run-test scripts/test-check-kernel-owners.py
+          scripts/ci/run-test scripts/check-kernel-owners.py
+          scripts/ci/run-test --isolated scripts/ci/test-gpu-nax-trigger.py -v
+          scripts/ci/run-test scripts/test-check-gate-runners.py
+          scripts/ci/run-test scripts/check-gate-runners.py --check-static
           zig build zigcheck -Dprecompile-metal=false
           zig build fsopen-test
+
+      - name: Verify gate-runner receipts
+        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:pr-fast-gate --event "${{ github.event_name }}"
 
   build-and-test-macos:
     needs: [route, seed-mlx-wheel]
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     runs-on: ${{ (needs.route.result == 'success' && needs.seed-mlx-wheel.result == 'success' && fromJSON(needs.route.outputs.routes)['build-and-test-macos']) || 'ubuntu-24.04' }}
+    env:
+      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-build-and-test-macos.tsv
     steps:
       - name: Verify prerequisite route and seed jobs succeeded
         env:
@@ -134,9 +144,12 @@ jobs:
             echo "ERROR: @cImport is forbidden in Zig 0.17.1"
             exit 1
           fi
-          ruby scripts/check-workflow-pipefail.rb
-          python3 scripts/test-check-kernel-owners.py
-          python3 scripts/check-kernel-owners.py
+          scripts/ci/run-test scripts/check-workflow-pipefail.rb
+          scripts/ci/run-test scripts/test-check-kernel-owners.py
+          scripts/ci/run-test scripts/check-kernel-owners.py
+          scripts/ci/run-test --isolated scripts/ci/test-gpu-nax-trigger.py -v
+          scripts/ci/run-test scripts/test-check-gate-runners.py
+          scripts/ci/run-test scripts/check-gate-runners.py --check-static
           scripts/ci/run-test scripts/test-vl-d-c04.sh
           scripts/ci/run-test scripts/ci/test-fetch-pinned.sh
           scripts/ci/run-test scripts/ci/test-run-test.sh
@@ -211,9 +224,9 @@ jobs:
           scripts/ci/run-test scripts/check-mlx-abi.sh "$RUNNER_TEMP/mlx-c"
           clang -std=c11 -Wall -Werror -fsyntax-only -I"$RUNNER_TEMP/mlx-c" scripts/metal-inference.c scripts/math-order.c
           python3 scripts/abi/parity.py --compile "$RUNNER_TEMP/mlx-c"
-          python3 scripts/abi/test-check-model.py -v
+          scripts/ci/run-test scripts/abi/test-check-model.py -v
           clang -x c -c -o "$RUNNER_TEMP/mlx-consumer.o" - <<< 'extern int mlx_add(int); int use(int x) { return mlx_add(x); }'
-          python3 scripts/abi/check-model.py --exports-lib zig-out/lib/libquicksilver.dylib "$RUNNER_TEMP/mlx-consumer.o"
+          scripts/ci/run-test scripts/abi/check-model.py --exports-lib zig-out/lib/libquicksilver.dylib "$RUNNER_TEMP/mlx-consumer.o"
 
       - name: Native Quickpack package smoke (`test-package-qpk.sh --native`)
         run: scripts/ci/run-test scripts/test-package-qpk.sh --native
@@ -241,7 +254,7 @@ jobs:
         if: github.event_name == 'push'
         run: |
           zig build qpk-patch-probe
-          python3 scripts/test-qpk-patch-differential.py ./zig-out/bin/qpk-patch-probe
+          scripts/ci/run-test scripts/test-qpk-patch-differential.py ./zig-out/bin/qpk-patch-probe
 
       - name: Build all 4 modular GPU backend extensions (`quickmetal`, `quickcuda`, `quickrdna4`, `quickhip`)
         run: |
@@ -273,7 +286,7 @@ jobs:
       - name: Run Metal GPU test binary with skip allow-list (Lane A)
         run: |
           zig test scripts/ci/gpu-test-runner-fixture.zig --test-no-exec -femit-bin="$RUNNER_TEMP/gpu-runner-fixture"
-          QS_GPU_RUNNER_FIXTURE_BIN="$RUNNER_TEMP/gpu-runner-fixture" python3 -I scripts/ci/test-run-gpu-tests.py -v
+          QS_GPU_RUNNER_FIXTURE_BIN="$RUNNER_TEMP/gpu-runner-fixture" scripts/ci/run-test --isolated scripts/ci/test-run-gpu-tests.py -v
           python3 -I scripts/ci/run-gpu-tests.py \
             --binary ./zig-out/bin/quicksilver-gpu-test \
             --allowlist src/gpu_tests_skip_allowlist.txt \
@@ -306,10 +319,15 @@ jobs:
           python3 scripts/abi/parity.py "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle"
           QUICKSILVER_MATH_ORDER=mlx scripts/ci/run-test scripts/check-math-order.sh "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle/lib"
 
+      - name: Verify gate-runner receipts
+        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:build-and-test-macos --event "${{ github.event_name }}"
+
   fsopen-linux:
     name: fsopen Linux tests
     timeout-minutes: 20
     runs-on: ubuntu-24.04-arm
+    env:
+      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-fsopen-linux.tsv
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -379,3 +397,6 @@ jobs:
           scripts/ci/run-test scripts/check-qpk-recovery.sh
           scripts/ci/run-test scripts/test-qpk-acceptance.sh
           scripts/ci/run-test scripts/test-qpk-projects.sh
+
+      - name: Verify gate-runner receipts
+        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:fsopen-linux --event "${{ github.event_name }}"

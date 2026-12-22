@@ -731,7 +731,7 @@ test "weights: SafetensorsFile.parseBuffer valid BF16/F32 and malformed bounds r
     raw[base + 11] = 0x40;
 
     var sf = try qs.weights.SafetensorsFile.parseBuffer(std.testing.allocator, raw[0 .. base + 16], false);
-    defer sf.close();
+    defer sf.deinit();
     try std.testing.expectEqual(@as(usize, 2), sf.tensorCount());
 
     const w_meta = sf.getMeta("w").?;
@@ -776,7 +776,7 @@ test "weights: Safetensors __metadata__ validation and F8_E4M3/F8_E5M2/F64 dtype
     @memset(buf[8 + hdr.len ..], 0);
 
     var sf = try qs.weights.SafetensorsFile.parseBuffer(alloc, buf, false);
-    defer sf.close();
+    defer sf.deinit();
     try std.testing.expectEqual(@as(usize, 3), sf.tensorCount());
     try std.testing.expectEqualStrings("pt", sf.getMetadata("format").?);
     try std.testing.expectEqualStrings("hint8", sf.getMetadata("quant").?);
@@ -5864,10 +5864,10 @@ test "Area 4 Slice C (#392 F01-F04, F11): translated qs_metal.h facts & qs_encod
         // count > MAX_METAL_BUFFERS (0 + 32) -> BufferSlotOverflow.
         try std.testing.expectError(qs.Error.BufferSlotOverflow, set_bufs(dummy_enc, &bufs, &offs, 0, qs.types.MAX_METAL_BUFFERS + 1));
         // Direct C call with null encoder/bufs/offsets on valid non-empty range -> QS_METAL_RC_BAD_ARG (-1).
-        try std.testing.expectEqual(@as(c_int, -1), qs.backend.metal.c.qs_encoder_set_buffers(null, &bufs, &offs, 0, 1));
-        try std.testing.expectEqual(@as(c_int, -1), qs.backend.metal.c.qs_encoder_set_buffers(dummy_enc, null, &offs, 0, 1));
-        try std.testing.expectEqual(@as(c_int, -1), qs.backend.metal.c.qs_encoder_set_buffers(dummy_enc, &bufs, null, 0, 1));
-        try std.testing.expectEqual(@as(c_int, -2), qs.backend.metal.c.qs_encoder_set_buffers(null, &bufs, &offs, qs.types.MAX_METAL_BUFFERS, 1));
+        try std.testing.expectEqual(@as(c_int, -1), qs.backend.metal.c.C.hot(.qs_encoder_set_buffers, .{ null, &bufs, &offs, 0, 1 }));
+        try std.testing.expectEqual(@as(c_int, -1), qs.backend.metal.c.C.hot(.qs_encoder_set_buffers, .{ dummy_enc, null, &offs, 0, 1 }));
+        try std.testing.expectEqual(@as(c_int, -1), qs.backend.metal.c.C.hot(.qs_encoder_set_buffers, .{ dummy_enc, &bufs, null, 0, 1 }));
+        try std.testing.expectEqual(@as(c_int, -2), qs.backend.metal.c.C.hot(.qs_encoder_set_buffers, .{ null, &bufs, &offs, qs.types.MAX_METAL_BUFFERS, 1 }));
         // F02/F03: qs_encoder_replay_batch rejects out-of-range barrier_mode (> QS_METAL_BARRIER_ALL) with QS_METAL_RC_BAD_SHAPE -> InvalidShape.
         const replay_batch = qs.backend.metal.vtable.encReplayBatch.?;
         try std.testing.expectError(qs.Error.InvalidShape, replay_batch(dummy_enc, &.{}, 0, &.{}, 0, null, 0, null, 0, 3));
@@ -8440,23 +8440,23 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     if (comptime @import("builtin").os.tag == .macos) {
         const mc = qs.backend.metal.c;
 
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00030002));
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00040000));
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00040001));
-        try std.testing.expectEqual(@as(c_int, 0), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00030002));
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00040000));
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00040001));
-        try std.testing.expectEqual(@as(c_int, 0), mc.qs_precompiled_lang_ver_matches(0x00040001, 0x00040000));
+        try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_precompiled_lang_ver_matches, .{ 0, 0x00030002 }));
+        try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_precompiled_lang_ver_matches, .{ 0, 0x00040000 }));
+        try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_precompiled_lang_ver_matches, .{ 0, 0x00040001 }));
+        try std.testing.expectEqual(@as(c_int, 0), mc.C.call(.qs_precompiled_lang_ver_matches, .{ 0x00040000, 0x00030002 }));
+        try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_precompiled_lang_ver_matches, .{ 0x00040000, 0x00040000 }));
+        try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_precompiled_lang_ver_matches, .{ 0x00040000, 0x00040001 }));
+        try std.testing.expectEqual(@as(c_int, 0), mc.C.call(.qs_precompiled_lang_ver_matches, .{ 0x00040001, 0x00040000 }));
 
         // Positive loud-miss test: a cataloged precompiled (source, mode) with hit=false increments
         // miss_count by exactly 1; hit=true, uncataloged source, or undeclared mode must not fire.
-        const before_misses = mc.qs_library_precompiled_miss_count();
+        const before_misses = mc.C.call(.qs_library_precompiled_miss_count, .{});
         try std.testing.expect(!mc.checkPrecompiledHitOrMissForTest(true, mu.get(.kg_ops_copy).source, .precise, true, "qs_hit", false));
         try std.testing.expect(!mc.checkPrecompiledHitOrMissForTest(true, "kernel void inline_only() {}", .precise, false, "qs_inline", false));
         try std.testing.expect(!mc.checkPrecompiledHitOrMissForTest(true, mu.get(.kg_ops_copy).source, .relaxed, false, "qs_undeclared_mode", false));
-        try std.testing.expectEqual(before_misses, mc.qs_library_precompiled_miss_count());
+        try std.testing.expectEqual(before_misses, mc.C.call(.qs_library_precompiled_miss_count, .{}));
         try std.testing.expect(mc.checkPrecompiledHitOrMissForTest(true, mu.get(.kg_ops_copy).source, .precise, false, "qs_miss_positive", false));
-        try std.testing.expectEqual(before_misses + 1, mc.qs_library_precompiled_miss_count());
+        try std.testing.expectEqual(before_misses + 1, mc.C.call(.qs_library_precompiled_miss_count, .{}));
 
         // B-T7 (X05): dynamic registry grows cleanly beyond the old 128-entry cap.
         // Note: dummy entries remain in the process-wide registry (no subsequent test in this binary counts entries).
@@ -8465,10 +8465,10 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         while (i < 140) : (i += 1) {
             var sha: [32]u8 = @splat(0xEE);
             std.mem.writeInt(u32, sha[0..4], i, .little);
-            const rc = mc.qs_library_register_precompiled(&sha, 0, 1, dummy_lib.ptr, dummy_lib.len);
+            const rc = mc.C.call(.qs_library_register_precompiled, .{ &sha, 0, 1, dummy_lib.ptr, dummy_lib.len });
             try std.testing.expectEqual(@as(c_int, 0), rc);
         }
-        try std.testing.expect(mc.qs_library_precompiled_count() >= 140);
+        try std.testing.expect(mc.C.call(.qs_library_precompiled_count, .{}) >= 140);
     }
 }
 
@@ -9001,7 +9001,7 @@ test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propaga
 test "backend.metal: probe-enabled macOS test build exposes Metal test probes" {
     if (comptime @import("builtin").os.tag != .macos) return;
     comptime {
-        if (@typeInfo(qs.backend.metal.c.test_probes).@"struct".decl_names.len == 0) {
+        if (std.meta.tags(qs.backend.metal.c.CP.Name).len == 0) {
             @compileError("probe-enabled macOS test build must expose Metal test probes");
         }
     }

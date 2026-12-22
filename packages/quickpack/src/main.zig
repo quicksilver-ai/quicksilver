@@ -687,6 +687,9 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var active_endpoint_owned: ?[]u8 = null;
     defer if (active_endpoint_owned) |ae| allocator.free(ae);
 
+    var active_os_owned: ?[]u8 = null;
+    defer if (active_os_owned) |ao| allocator.free(ao);
+
     var resolved_opt: ?manifest.EntrypointSpec = null;
     defer if (resolved_opt) |*ep_clean| ep_clean.deinit(allocator);
 
@@ -706,6 +709,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             const triple = tc.triple();
             recipe.printDeviceSummaryLine(triple, &tc.probe);
             active_endpoint_owned = try allocator.dupe(u8, triple.backend);
+            active_os_owned = try allocator.dupe(u8, triple.os);
             if (root_m.findDepConst(dep_name)) |d| {
                 found_via_manifest = true;
                 if (d.matchesEndpoint(triple.backend)) {
@@ -717,7 +721,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                             defer opened_pkg.deinit(allocator);
                             switch (opened_pkg) {
                                 .ok => |*p| {
-                                    resolved_opt = dep_manifest.loadDepEntrypoint(allocator, io, d, p, triple.backend) catch |err| {
+                                    resolved_opt = dep_manifest.loadDepEntrypointForOs(allocator, io, d, p, triple.backend, triple.os) catch |err| {
                                         if (err == error.IoFailed) {
                                             std.debug.print("qpk resolve: package '{s}' ({s}) is not readable\n", .{ d.name, p.path });
                                         } else if (err == error.PathEscape) {
@@ -794,9 +798,10 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                             const triple = tc.triple();
                             recipe.printDeviceSummaryLine(triple, &tc.probe);
                             active_endpoint_owned = try allocator.dupe(u8, triple.backend);
+                            active_os_owned = try allocator.dupe(u8, triple.os);
                             break :blk_dep_ep active_endpoint_owned.?;
                         };
-                        const found_ep_opt = dep_manifest.loadDepEntrypoint(allocator, io, null, pkg, ep_for_dep) catch |err| {
+                        const found_ep_opt = dep_manifest.loadDepEntrypointForOs(allocator, io, null, pkg, ep_for_dep, active_os_owned) catch |err| {
                             if (err == error.IoFailed) {
                                 std.debug.print("qpk resolve: package '{s}' ({s}) is not readable\n", .{ dep_name, pkg.path });
                             } else if (err == error.PathEscape) {
@@ -841,7 +846,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         recipe.printDeviceSummaryLine(triple, &tc.probe);
         active_endpoint_owned = try allocator.dupe(u8, triple.backend);
         if (m.resolveEntrypoint(triple.backend)) |root_ep| {
-            resolved_opt = try root_ep.clone(allocator);
+            resolved_opt = try root_ep.cloneResolved(allocator, triple.os);
         }
     }
 
@@ -2519,13 +2524,14 @@ fn clearTrustedSet(allocator: std.mem.Allocator, set: *std.StringHashMapUnmanage
 const ScanStoreTrust = struct {
     view: ?activation.ScanView = null,
     lockfile: ?manifest.Lockfile = null,
+    opened_store: ?store.Opened(store.Store) = null,
     trusted_files: std.StringHashMapUnmanaged(void) = .empty,
     selected_entries: []const manifest.LockEntry = &.{},
     selected_section_key: ?[]const u8 = null,
-    store_accessible: bool = false,
 
     fn deinit(self: *ScanStoreTrust, gpa: std.mem.Allocator) void {
         clearTrustedSet(gpa, &self.trusted_files);
+        if (self.opened_store) |*os| os.deinit(gpa);
         if (self.lockfile) |*lf| lf.deinit();
         if (self.view) |*v| v.deinit();
     }
@@ -2537,20 +2543,19 @@ const ScanEntriesMode = enum {
 };
 
 /// Single owner for scanning locked entries in `qpk scan` (both store-root and project-root).
-/// Checks every entry's open outcome and tree digest without letting one unreadable package
-/// suppress digest checks of the remaining entries.
+/// Checks the store's `store.Opened` outcome and every entry's open outcome and tree digest
+/// without letting one unreadable package suppress digest checks of the remaining entries.
 fn scanLockedEntries(
     gpa: std.mem.Allocator,
     io: std.Io,
+    opened_st: *const store.Opened(store.Store),
     entries: []const manifest.LockEntry,
     section_key: ?[]const u8,
     mode: ScanEntriesMode,
     policy_opt: ?*const license.LicensePolicy,
 ) !usize {
     var high: usize = 0;
-    var opened_st = try store.Store.open(gpa, ".", .live);
-    defer opened_st.deinit(gpa);
-    const st = switch (opened_st) {
+    const st = switch (opened_st.*) {
         .ok => |*s| s,
         .missing => |issue| {
             if (mode == .store_root and entries.len > 0) {
@@ -2641,9 +2646,10 @@ fn verifyStoreTrusted(
 /// Single owner for `qpk scan` lockfile validation and verified-store native trust.
 /// Used identically for store-root (`qpk scan .quickpack`) and project-root (`qpk scan .`) targets:
 /// - A present but malformed, unreadable, symlinked, or directory `quickpack.lock` always fails closed.
+/// - The live store is classified exclusively by `store.Store.open`; any refused store outcome
+///   revokes store binary trust and defers to `scanLockedEntries` for HIGH findings before target
+///   section selection so a refused store always reports HIGH and exits 2 (#692, #976).
 /// - A missing `quickpack.lock` grants zero store trust and lets scanning continue.
-/// - Any live-store refusal (`view.live()` error) or store read/verification failure revokes store
-///   binary trust so the scanner still runs and reports all HIGH findings (#692).
 fn buildScanTrust(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -2663,26 +2669,32 @@ fn buildScanTrust(
         break :blk_v &out.view.?;
     };
 
-    var store_accessible = true;
-    // #692: a refused store is reported as HIGH findings while trusting no store binaries.
-    _ = active_view.live() catch |err| {
-        const label = switch (err) {
-            fsopen.Error.IsSymlink, fsopen.Error.NotDir, fsopen.Error.PathEscape => "PathEscape",
-            else => @errorName(err),
-        };
-        std.debug.print("qpk scan: store verification failed ({s}); trusting no store binaries\n", .{label});
-        store_accessible = false;
-    };
-    out.store_accessible = store_accessible;
-
     var lock_read = try lock_reader.readFromGenerationWithBytes(gpa, active_view, lock_reader.policyFor(.scan));
-    if (lock_read.bytes == null) {
+    if (lock_read.bytes != null) {
+        out.lockfile = lock_read.lock;
+    } else {
         lock_read.deinit();
+    }
+
+    // #692 / #976: classify the live store solely through `store.Store.open` and report refused
+    // stores as HIGH findings via `scanLockedEntries` (winning over missing-section errors).
+    out.opened_store = try store.Store.open(gpa, ".", .live);
+    switch (out.opened_store.?) {
+        .wrong_type => {
+            std.debug.print("qpk scan: store verification failed (PathEscape); trusting no store binaries\n", .{});
+            return out;
+        },
+        .unreadable => {
+            std.debug.print("qpk scan: store verification failed (IoFailed); trusting no store binaries\n", .{});
+            return out;
+        },
+        .missing, .ok => {},
+    }
+
+    if (out.lockfile == null) {
         std.debug.print("qpk scan: store verification skipped (no lockfile); trusting no store binaries\n", .{});
         return out;
     }
-    out.lockfile = lock_read.lock;
-    if (!store_accessible) return out;
 
     const lf = &out.lockfile.?;
     const sel = try selectTargetLockSection(
@@ -2803,6 +2815,19 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         var rep = scanner.scanPathWithTrust(gpa, rt.path, mode, trust) catch |err| {
             std.debug.print("qpk scan: failed to scan '{s}': {s}\n", .{ rt.path, @errorName(err) });
             had_error = true;
+            if (is_store_root or is_project_root) {
+                if (scan_trust.opened_store) |*opened_st| {
+                    total_high += try scanLockedEntries(
+                        gpa,
+                        io,
+                        opened_st,
+                        scan_trust.selected_entries,
+                        scan_trust.selected_section_key,
+                        if (is_store_root) .store_root else .project_root,
+                        policy_opt,
+                    );
+                }
+            }
             continue;
         };
         defer rep.deinit();
@@ -2822,24 +2847,30 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         // Fail-closed store digest + license compliance check for the target section:
         // single owner (`scanLockedEntries`) for both store-root and project-root scans.
         if (is_store_root) {
-            total_high += try scanLockedEntries(
-                gpa,
-                io,
-                scan_trust.selected_entries,
-                scan_trust.selected_section_key,
-                .store_root,
-                policy_opt,
-            );
-        } else if (!rt.is_symlink) {
-            if (is_project_root and scan_trust.selected_entries.len > 0) {
+            if (scan_trust.opened_store) |*opened_st| {
                 total_high += try scanLockedEntries(
                     gpa,
                     io,
+                    opened_st,
                     scan_trust.selected_entries,
                     scan_trust.selected_section_key,
-                    .project_root,
+                    .store_root,
                     policy_opt,
                 );
+            }
+        } else if (!rt.is_symlink) {
+            if (is_project_root) {
+                if (scan_trust.opened_store) |*opened_st| {
+                    total_high += try scanLockedEntries(
+                        gpa,
+                        io,
+                        opened_st,
+                        scan_trust.selected_entries,
+                        scan_trust.selected_section_key,
+                        .project_root,
+                        policy_opt,
+                    );
+                }
             }
             const is_dir = if (fsopen.statNoFollow(gpa, fsopen.CWD, rt.path)) |st|
                 st.kind == .directory

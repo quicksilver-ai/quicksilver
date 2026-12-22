@@ -1272,19 +1272,23 @@ pub fn selectBuildCommand(
     };
 }
 
-/// Returns the relative library path (within the installed package directory)
-/// expected from an approved backend build, using the canonical dependency
-/// entrypoint selector (`manifest.resolveDepEntrypoint`).
-pub fn selectExpectedBuiltLibraryRel(
+/// Returns the host-resolved relative library path (within the installed package directory)
+/// expected from an approved backend build, using the canonical dependency entrypoint selector
+/// (`manifest.resolveDepEntrypoint`) and `{ext}` expansion (`manifest.resolveLibraryPathAlloc`).
+pub fn selectExpectedBuiltLibraryRelAlloc(
+    allocator: Allocator,
     dep: *const manifest.DepSpec,
     pkg_manifest: ?*const manifest.Manifest,
     active_endpoint: []const u8,
-) ?[]const u8 {
+) Allocator.Error!?[]u8 {
     const ep = manifest.resolveDepEntrypoint(dep, pkg_manifest, active_endpoint) orelse return null;
+    const resolved = try manifest.resolveLibraryPathAlloc(allocator, ep.library, null);
+    errdefer allocator.free(resolved);
     const suffix = builtin.target.dynamicLibSuffix();
-    if (manifest.isSafeRelPath(ep.library) and std.mem.endsWith(u8, ep.library, suffix)) {
-        return ep.library;
+    if (manifest.isSafeRelPath(resolved) and std.mem.endsWith(u8, resolved, suffix)) {
+        return resolved;
     }
+    allocator.free(resolved);
     return null;
 }
 
@@ -2814,7 +2818,8 @@ pub fn installDepWithOptions(
         var built_library: ?[]u8 = null;
         defer if (built_library) |path| allocator.free(path);
         if (ran_build and options.enforce_approval and dep.kind == .backend) {
-            if (selectExpectedBuiltLibraryRel(dep, effective_pkg_manifest, active_endpoint)) |lib_rel| {
+            if (try selectExpectedBuiltLibraryRelAlloc(allocator, dep, effective_pkg_manifest, active_endpoint)) |lib_rel| {
+                defer allocator.free(lib_rel);
                 built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, lib_rel });
             }
         }
@@ -5141,13 +5146,12 @@ test "Q3 lock records per-dependency limits and rejects malformed ones" {
 
 const activation = @import("activation.zig");
 const history = ".qpk-history";
-const live = manifest.STORE_DIR;
 
 pub const pkg_journal_cfg: activation.JournalConfig = .{
     .anchor_fd = fsopen.CWD,
     .anchor_path = ".",
     .history_rel = history,
-    .live_rel = live,
+    .live_rel = manifest.STORE_DIR,
     .marker_name = ".qpk-lock",
     .external_target = manifest.LOCK_FILE,
     .manifest_target = manifest.MANIFEST_FILE,
@@ -5865,7 +5869,7 @@ pub fn installTransactional(
         else => return err,
     };
     hdir.close();
-    var ldir = fsopen.makeDirBeneath(a, fsopen.CWD, live, .{ .source = .project, .max_bytes = 0 }) catch |err| switch (err) {
+    var ldir = fsopen.makeDirBeneath(a, fsopen.CWD, manifest.STORE_DIR, .{ .source = .project, .max_bytes = 0 }) catch |err| switch (err) {
         fsopen.Error.IsSymlink, fsopen.Error.PathEscape, fsopen.Error.NotDir => return error.PathEscape,
         else => return err,
     };
@@ -5932,12 +5936,12 @@ pub fn installTransactional(
 
     // Start from pristine sources on every full install, including local
     // dependencies whose patches have already been applied in the live tree.
-    const live_runtime = try std.fmt.allocPrint(a, "{s}/runtime", .{live});
+    const live_runtime = try std.fmt.allocPrint(a, "{s}/runtime", .{manifest.STORE_DIR});
     defer a.free(live_runtime);
     if (is_partial or (options.remove_root != null and !use_clean_remove)) {
         try tools.runVoid(a, io, .copy_fs, .{
             .copy_mode = .recursive_no_deref,
-            .copy_src = live,
+            .copy_src = manifest.STORE_DIR,
             .copy_dst = stage,
         });
     } else {
@@ -6086,7 +6090,7 @@ pub fn installTransactional(
         const slot_lock = try childPath(a, slot, "lock");
         try activation.writeFileDurable(a, io, slot_lock, bytes);
         prior_lock_path = slot_lock;
-        if (try hashPriorLiveStoreOptional(allocator, live)) |hash| {
+        if (try hashPriorLiveStoreOptional(allocator, manifest.STORE_DIR)) |hash| {
             try activation.writeFileDurable(a, io, try childPath(a, stage, ".qpk-previous"), std.fs.path.basename(slot));
             const versioned_hash = try manifest.formatTreeDigestV2(a, &hash);
             try activation.writeFileDurable(a, io, try childPath(a, slot, "digest"), versioned_hash);
@@ -6118,7 +6122,21 @@ pub fn rollback(allocator: Allocator, io: std.Io) !void {
     const a = scratch.allocator();
     var gen = try openGeneration(a, io);
     defer gen.deinit();
-    const id = (try fsopen.readOptional(a, fsopen.CWD, live ++ "/.qpk-previous", .{
+    var opened_live = try store.Store.open(a, ".", .live);
+    defer opened_live.deinit(a);
+    const live_st = switch (opened_live) {
+        .ok => |*s| s,
+        .missing => return error.NoPreviousInstallation,
+        .wrong_type => |issue| {
+            std.debug.print("qpk rollback: store path {s} ({s})\n", .{ issue.reason, issue.path });
+            return error.PathEscape;
+        },
+        .unreadable => |issue| {
+            std.debug.print("qpk rollback: store path {s} ({s})\n", .{ issue.reason, issue.path });
+            return error.IoFailed;
+        },
+    };
+    const id = (try fsopen.readOptional(a, live_st.fd, ".qpk-previous", .{
         .source = .project,
         .max_bytes = manifest.lock_max_bytes,
     })) orelse return error.NoPreviousInstallation;

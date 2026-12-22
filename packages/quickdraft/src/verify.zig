@@ -12,7 +12,10 @@
 //! - Batched verification (`B = 1..64`) over ragged or padded packed groups.
 
 const std = @import("std");
+const lifecycle = @import("qslifecycle");
 const tree_mod = @import("tree.zig");
+
+pub const Handle = lifecycle.Handle;
 
 pub const MAX_TREE_NODES = tree_mod.MAX_TREE_NODES;
 pub const MAX_BATCH_SLOTS: usize = 64;
@@ -684,7 +687,8 @@ pub fn verifyStochasticFullVocab(
 // ── Batched Verification (`B = 1..64`, Ragged or Padded Groups) ──────────────
 
 pub const BatchVerifySlot = struct {
-    slot_id: u32 = 0,
+    slot_handle: Handle = Handle.invalid,
+    round: u32 = 0,
     tree: *const tree_mod.TreeDraft,
     /// Starting row offset of this slot's nodes inside the packed batch target buffer
     /// (supports both ragged `sum(len_i)` and uniform padded `slot * W_pad` layouts).
@@ -695,7 +699,8 @@ pub const BatchVerifySlot = struct {
 
 pub const BatchVerifyResult = struct {
     results: [MAX_BATCH_SLOTS]VerifyResult = @splat(.{}),
-    slot_ids: [MAX_BATCH_SLOTS]u32 = @splat(0),
+    slot_handles: [MAX_BATCH_SLOTS]Handle = @splat(Handle.invalid),
+    slot_rounds: [MAX_BATCH_SLOTS]u32 = @splat(0),
     count: usize = 0,
     total_accepted_drafts: usize = 0,
     total_emitted_tokens: usize = 0,
@@ -728,7 +733,8 @@ pub fn verifyBatchGreedy(
             .{ .eos_tokens = eos_tokens, .max_emit_tokens = slot.max_emit_tokens },
         );
         out.results[i] = vr;
-        out.slot_ids[i] = slot.slot_id;
+        out.slot_handles[i] = slot.slot_handle;
+        out.slot_rounds[i] = slot.round;
         out.total_accepted_drafts += vr.draftAcceptedCount();
         out.total_emitted_tokens += vr.emitted_len;
     }
@@ -764,7 +770,8 @@ pub fn verifyBatchStochasticPrecomputed(
             .{ .eos_tokens = eos_tokens, .max_emit_tokens = slot.max_emit_tokens },
         );
         out.results[i] = vr;
-        out.slot_ids[i] = slot.slot_id;
+        out.slot_handles[i] = slot.slot_handle;
+        out.slot_rounds[i] = slot.round;
         out.total_accepted_drafts += vr.draftAcceptedCount();
         out.total_emitted_tokens += vr.emitted_len;
     }
@@ -808,7 +815,8 @@ pub fn verifyBatchStochasticFullVocab(
             scratch_p_cur,
         );
         out.results[i] = vr;
-        out.slot_ids[i] = slot.slot_id;
+        out.slot_handles[i] = slot.slot_handle;
+        out.slot_rounds[i] = slot.round;
         out.total_accepted_drafts += vr.draftAcceptedCount();
         out.total_emitted_tokens += vr.emitted_len;
     }
