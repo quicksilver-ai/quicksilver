@@ -966,6 +966,11 @@ pub fn scanCppIncludes(
             continue;
         }
 
+        if (std.mem.startsWith(u8, inc, "mlx/backend/metal/kernels/")) {
+            try pkg.addRef(a, "mlx-stock-metal", .c_include, rel_file, inc);
+            continue;
+        }
+
         if (open_delim == '<') {
             if (findHeaderOwnerPackage(packages, kernel_groups, base)) |owner_pkg| {
                 try pkg.addRef(a, owner_pkg, .c_include, rel_file, inc);

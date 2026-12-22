@@ -107,6 +107,10 @@ const PACKAGE_SPECS = [_]PackageSpec{
         .source = .{ .exempt = "Metal 4.0 NAX kernel group package; no Zig/C package semver constant" },
     },
     .{
+        .manifest_rel = "packages/mlx_stock_metal/quickpack.yaml",
+        .source = .{ .exempt = "verbatim Stock MLX 0.33.0 Metal sources pinned by MANIFEST.sha256; no Zig/C package semver constant" },
+    },
+    .{
         .manifest_rel = "packages/quicktok/quickpack.yaml",
         .source = .{ .exempt = "pure-Zig tokenizer/template host package declaring pinned mlx_serve_text vendor adapter; no Zig/C package semver constant" },
     },

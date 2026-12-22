@@ -26,6 +26,7 @@ const root = @import("../root.zig");
 const kg_elem = @import("quickgroup_elem");
 pub const dtype_rules = @import("dtype_rules.zig");
 pub const array_format = @import("array_format.zig");
+pub const stock_route = @import("stock_route.zig");
 
 // ── Exact `mlx-c` ABI Types (matching `include/mlx/c/*.h`) ───────────────────
 
@@ -11386,6 +11387,151 @@ fn f32GemvWide(a_work: **ArrayBox, b: *ArrayBox, spec: OutputSpec, batch: u32, M
     return try encodeGemvWide(a_work.*, b, spec, .{ a_t, b_t, batches, rows, N, K, a_ld_u, b_ld_u, a_sb, b_sb, @as(i64, rows) * N });
 }
 
+/// f32 `a @ b` for `M > 1, N > 1` through stock MLX 0.33.0's steel GEMM kernels
+/// (`stock_route.routeMatmulF32` / `encodeMatmulF32`, both NAX and non-NAX).
+fn f32MatmulMN(
+    a_work: **ArrayBox,
+    b_work: **ArrayBox,
+    spec: OutputSpec,
+    batch: u32,
+    M: u32,
+    N: u32,
+    K: u32,
+    a_sb_in: i64,
+    b_sb_in: i64,
+) ext.Error!?*ArrayBox {
+    if (M <= 1 or N <= 1 or K == 0 or batch == 0) return null;
+    const dev = (try getRuntime()).ctx.dev;
+    if (dev.vt.kind != .metal) return null;
+
+    var a_sb = a_sb_in;
+    var a_t = try a_work.*.gpuTensor();
+    const a_stx = a_t.strides[a_t.ndim - 2];
+    const a_sty = a_t.strides[a_t.ndim - 1];
+    var transpose_a = false;
+    var lda_i64: i64 = 0;
+    if (a_sty == 1 and a_stx >= 0) {
+        transpose_a = false;
+        lda_i64 = a_stx;
+    } else if (a_stx == 1 and a_sty >= 0) {
+        transpose_a = true;
+        lda_i64 = a_sty;
+    } else {
+        const a_c = try ensureContiguousBox(a_work.*);
+        a_work.*.release();
+        a_work.* = a_c;
+        a_t = try a_c.gpuTensor();
+        transpose_a = false;
+        lda_i64 = @intCast(K);
+        if (a_sb != 0) a_sb = @as(i64, M) * @as(i64, K);
+    }
+
+    var b_sb = b_sb_in;
+    var b_t = try b_work.*.gpuTensor();
+    const b_stx = b_t.strides[b_t.ndim - 2];
+    const b_sty = b_t.strides[b_t.ndim - 1];
+    var transpose_b = false;
+    var ldb_i64: i64 = 0;
+    if (b_sty == 1 and b_stx >= 0) {
+        transpose_b = false;
+        ldb_i64 = b_stx;
+    } else if (b_stx == 1 and b_sty >= 0) {
+        transpose_b = true;
+        ldb_i64 = b_sty;
+    } else {
+        const b_c = try ensureContiguousBox(b_work.*);
+        b_work.*.release();
+        b_work.* = b_c;
+        b_t = try b_c.gpuTensor();
+        transpose_b = false;
+        ldb_i64 = @intCast(N);
+        if (b_sb != 0) b_sb = @as(i64, K) * @as(i64, N);
+    }
+
+    const lda = std.math.cast(i32, lda_i64) orelse return null;
+    const ldb = std.math.cast(i32, ldb_i64) orelse return null;
+
+    // Stock MLX `matmul.cpp:1636-1645`: collapse batch into M when `a` is contiguous across batch
+    // and `b` is shared (`B_batch_stride == 0`).
+    var eff_m: i64 = @intCast(M);
+    var eff_batch: u32 = batch;
+    var eff_a_sb: i64 = a_sb;
+    var eff_b_sb: i64 = b_sb;
+    if (eff_batch > 1 and !transpose_a and lda_i64 == @as(i64, K) and
+        eff_a_sb == @as(i64, M) * @as(i64, K) and eff_b_sb == 0)
+    {
+        eff_m = @as(i64, M) * @as(i64, eff_batch);
+        eff_batch = 1;
+        eff_a_sb = 0;
+        eff_b_sb = 0;
+    }
+
+    const m_i32 = std.math.cast(i32, eff_m) orelse return null;
+    const n_i32 = std.math.cast(i32, N) orelse return null;
+    const k_i32 = std.math.cast(i32, K) orelse return null;
+    const b_i32 = std.math.cast(i32, eff_batch) orelse return null;
+
+    const route = stock_route.routeMatmulF32(.{
+        .m = m_i32,
+        .n = n_i32,
+        .k = k_i32,
+        .batch_size_out = b_i32,
+        .batch_ndim = 1,
+        .transpose_a = transpose_a,
+        .transpose_b = transpose_b,
+        .supports_nax = dev.info.supportsNax(),
+        .arch_size = root.capability.archSuffix(dev.info.observation),
+        .enable_tf32 = true,
+    });
+    if (route == .legacy_fallback) return null;
+
+    const enc_args: stock_route.MatmulF32EncodeArgs = .{
+        .batch = eff_batch,
+        .m = m_i32,
+        .n = n_i32,
+        .k = k_i32,
+        .lda = lda,
+        .ldb = ldb,
+        .a_batch_stride = eff_a_sb,
+        .b_batch_stride = eff_b_sb,
+        .transpose_a = transpose_a,
+        .transpose_b = transpose_b,
+    };
+
+    const Runner = struct {
+        fn run(
+            ctx: *root.Context,
+            enc: *ext.Encoder,
+            outs: []const *ArrayBox,
+            rt_plan: stock_route.MatmulF32Route,
+            at: ext.Tensor,
+            bt: ext.Tensor,
+            ea: stock_route.MatmulF32EncodeArgs,
+        ) ext.Error!void {
+            const partials_opt: ?ext.Tensor = if (outs.len == 2) outs[0].outputTensor() else null;
+            const out_t = if (outs.len == 2) outs[1].outputTensor() else outs[0].outputTensor();
+            return stock_route.encodeMatmulF32(ctx, enc, rt_plan, at, bt, partials_opt, out_t, ea);
+        }
+    };
+
+    switch (route) {
+        .splitk, .splitk_nax => |plan| {
+            const s_len = plan.scratchElems() orelse return null;
+            const s_dims = [_]i32{s_len};
+            const outs = try encodeOpAllocN(2, &.{ a_work.*, b_work.* }, .{
+                .{ .dims = &s_dims, .dt = .float32 },
+                spec,
+            }, Runner.run, .{ route, a_t, b_t, enc_args });
+            outs[0].release();
+            return outs[1];
+        },
+        .fused, .fused_nax => {
+            return try encodeOpAlloc1(&.{ a_work.*, b_work.* }, spec, Runner.run, .{ route, a_t, b_t, enc_args });
+        },
+        .legacy_fallback => return null,
+    }
+}
+
 fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array, alpha: f32, beta: f32) c_int {
     const ab_raw = boxFromArr(a) orelse return -1;
     const bb_raw = boxFromArr(b) orelse return -1;
@@ -11703,6 +11849,10 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
 
     if (dt == .float32 and c_box == null and alpha == 1.0) {
         if (f32GemvWide(&a_work, b_work, gen_out_spec, batch, M, N, K, a_sb, b_sb) catch return -1) |out| {
+            assignResult(res, out);
+            return 0;
+        }
+        if (f32MatmulMN(&a_work, &b_work, gen_out_spec, batch, M, N, K, a_sb, b_sb) catch return -1) |out| {
             assignResult(res, out);
             return 0;
         }

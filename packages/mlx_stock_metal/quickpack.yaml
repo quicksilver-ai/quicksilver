@@ -1,0 +1,17 @@
+package:
+  name: mlx-stock-metal
+  version: 0.1.0
+  kind: library
+  license: Apache-2.0
+  language: zig
+  description: "Verbatim Stock MLX 0.33.0 Metal sources pinned by MANIFEST.sha256"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+endpoints:
+  - metal
+
+scripts:
+  test: zig build test

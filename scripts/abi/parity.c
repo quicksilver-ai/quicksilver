@@ -787,6 +787,29 @@ static void f_matmul_f32_wide(const row *r) {
     RUN(mlx_matmul(&y,a,wt,s));
     release(a); release(w); release(wt);
 }
+// shape: BxMxKxN, full-mantissa f32 inputs. param: 0=nn, 1=nt, 2=tn, 3=tt, 4=nn shared-B fold, 5=nt shared-B fold.
+static void f_matmul_f32_mn(const row *r) {
+    int B=r->dims[0], M=r->dims[1], K=r->dims[2], N=r->dims[3], p=r->param;
+    int ta=(p==2||p==3), tb=(p==1||p==3||p==5), shared_b=(p==4||p==5);
+    note_input(r,r->dt);
+    int rank=(B>1||shared_b)?3:2;
+    int adims[3], bdims[3];
+    if(rank==2) {
+        adims[0]=ta?K:M; adims[1]=ta?M:K;
+        bdims[0]=tb?N:K; bdims[1]=tb?K:N;
+    } else {
+        adims[0]=B; adims[1]=ta?K:M; adims[2]=ta?M:K;
+        bdims[0]=shared_b?1:B; bdims[1]=tb?N:K; bdims[2]=tb?K:N;
+    }
+    mlx_array a_raw=make_f32_mixed(adims,rank,r->seeds[0]), b_raw=make_f32_mixed(bdims,rank,r->seeds[1]);
+    mlx_array a=a_raw, b=b_raw, at=mlx_array_new(), bt=mlx_array_new();
+    int ax2[2]={1,0}, ax3[3]={0,2,1};
+    const int *ax=(rank==2)?ax2:ax3;
+    if(ta) { OK(mlx_transpose_axes(&at,a_raw,ax,rank,s)); a=at; }
+    if(tb) { OK(mlx_transpose_axes(&bt,b_raw,ax,rank,s)); b=bt; }
+    RUN(mlx_matmul(&y,a,b,s));
+    release(a_raw); release(b_raw); release(at); release(bt);
+}
 // a: (M,K) seeds[0]; b: (K,param=N) seeds[1] contiguous. Covers dot_product (M=1,N=1) and gemv_t (transpose_mat=true).
 static void f_matmul_mlx_nn(const row *r) {
     note_input(r,r->dt);
