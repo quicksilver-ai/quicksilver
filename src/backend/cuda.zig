@@ -478,7 +478,7 @@ pub const vtable: hal.VTable = .{
     .streamCreate=streamCreate,.streamRelease=streamRelease,
     .residencyAdd=null,.residencyRemove=null,.residencyCommit=null,
     .bufferAlloc=bufferAlloc,.bufferWrapHostNoCopy=unsupportedWrap,
-    .bufferRetain=bufferRetain,.bufferPurge=null,.bufferRelease=bufferRelease,
+    .bufferRetain=bufferRetain,.bufferRelease=bufferRelease,
     .copyH2D=copyH2D,.copyD2H=copyD2H,
     .kernelCompile=compile,.kernelCompileFc=null,.kernelRelease=kernelRelease,
     .eventCreate=eventCreate,.eventRelease=eventRelease,.eventValue=eventValue,.eventSignalCpu=signalCpu,

@@ -1,6 +1,6 @@
 # Kernel Groups and DAG Fusion (KGDAG)
 
-Status: living design page for `quicksilver-ai/quicksilver` main, last checked against commit `849042c3` on 2026-12-21. "We" is the Quicksilver maintainers. We checked the `rdna_sampling` rows against `a071a8cf`. We checked the `formats` row against `cc360cf3`. We checked the `common` row and the `ops --> common` diagram edge against `fd33ab65`. We checked the AMD HSA parity row against `c0412d31` on 2026-12-22. We checked its kernel names, script flags and source path, and the AOT, HSACO and ROCr terms, against `b272be84` on 2026-12-22. We checked the `fusion` row, the GPU execution row and the Cross-backend compile row against `84df38f4` on 2026-12-22. We checked the HSA and `qs-kg-validate` terms against `275fca6e` on 2026-12-22. We checked the AMD HSA parity row's flags and modes, and the diagram edges to `common`, against `da63d42b` on 2026-12-22. We checked the math-mode rows, build-matrix tags, `fusion` imports, R5, `rdna_attn` row, CI jobs, selection order, granularity, Terms and Qwen4 parity rows against `d19347a2` on 2026-12-22. The plan lives in epic [#221](https://github.com/quicksilver-ai/quicksilver/issues/221) (kernel groups) and issue [#223](https://github.com/quicksilver-ai/quicksilver/issues/223) (fusion). This page records what the code does now. The [Gaps](#gaps) section is the one list of what is not done.
+Status: living design page for `quicksilver-ai/quicksilver` main, last checked against commit `849042c3` on 2026-12-21. "We" is the Quicksilver maintainers. We checked the `rdna_sampling` rows against `a071a8cf`. We checked the `formats` row against `cc360cf3`. We checked the `common` row and the `ops --> common` diagram edge against `fd33ab65`. We checked the AMD HSA parity row against `c0412d31` on 2026-12-22. We checked its kernel names, script flags and source path, and the AOT, HSACO and ROCr terms, against `b272be84` on 2026-12-22. We checked the `fusion` row, the GPU execution row and the Cross-backend compile row against `84df38f4` on 2026-12-22. We checked the HSA and `qs-kg-validate` terms against `275fca6e` on 2026-12-22. We checked the AMD HSA parity row's flags and modes, and the diagram edges to `common`, against `da63d42b` on 2026-12-22. We checked the math-mode rows, build-matrix tags, `fusion` imports, R5, `rdna_attn` row, CI jobs, selection order, granularity, Terms and Qwen4 parity rows against `d19347a2` on 2026-12-22. We checked the selection fallback, the SDPA and QMM terms and the `rdna_sampling` test step against `d9417d41` on 2026-12-22. The plan lives in epic [#221](https://github.com/quicksilver-ai/quicksilver/issues/221) (kernel groups) and issue [#223](https://github.com/quicksilver-ai/quicksilver/issues/223) (fusion). This page records what the code does now. The [Gaps](#gaps) section is the one list of what is not done.
 
 Editing rule: this page names the file that owns each set the code grows (cores, loaders, store hooks, graphs, weight formats, counts) and never copies its members. It may list closed enums, such as core kinds, slot names, rule tags and math-mode tags.
 
@@ -27,6 +27,8 @@ The number of hand-written fused kernels grows with the product of weight format
 | Kernel group | A package under `packages/groups/` that holds the kernels for one family of operations. |
 | DAG | Directed acyclic graph: nodes joined by one-way edges, with no cycles. A fusion graph is a DAG of parts. |
 | GEMV, GEMM | General matrix-vector multiply, and general matrix-matrix multiply. |
+| SDPA | Scaled dot-product attention. |
+| QMM | Quantized matrix multiply: a GEMM whose weights are stored in a quantized format. |
 | BF16 | Brain floating point: a 16-bit float with the same 8-bit exponent as FP32. |
 | INT8 | An 8-bit integer type. |
 | Core | The main loop of a fused kernel. A core has a kind (map, rope, GEMV or matmul), which fixes its slots, and an implementation, which is a C++ struct in a `.qkh.hpp` file. |
@@ -76,7 +78,7 @@ Each directory under `packages/groups/` is one group. Each group's `quickpack.ya
 | `ops` | `quickgroup-ops` | Foundation compute kernels, originally moved without change from `src/metal/qs_ops.metal`. | metal | Imported by the runtime; precompiled |
 | `nax` | `quickgroup-nax` | Metal 4.0 NAX GEMM, SDPA and QMM kernels, originally moved without change from `src/metal/`. They are not fusion cores. | metal | Imported by the runtime; precompiled |
 | `elem` | `quickgroup-elem` | Metal elementwise kernels. | metal | Imported by the runtime; precompiled |
-| `rdna_sampling` | `quickgroup-rdna-sampling` | AMD RDNA assembly (`.s`) sampling kernels ported from [ROCm/plasm](https://github.com/ROCm/plasm) for gfx1151, with a CPU reference. `PROVENANCE.tsv` pins each file's source commit and SHA-256. | hip (a package-matching label, not a runtime choice) | Kernel Groups AOT assembles and validates each `.s` file ([Checks](#checks)); `zig build test` runs the provenance, ABI and CPU-reference tests. No runtime backend runs them |
+| `rdna_sampling` | `quickgroup-rdna-sampling` | AMD RDNA assembly (`.s`) sampling kernels ported from [ROCm/plasm](https://github.com/ROCm/plasm) for gfx1151, with a CPU reference. `PROVENANCE.tsv` pins each file's source commit and SHA-256. | hip (a package-matching label, not a runtime choice) | Kernel Groups AOT assembles and validates each `.s` file ([Checks](#checks)); `zig build test` runs the provenance, ABI and CPU-reference tests (`quickgroup-rdna-sampling-test`). No runtime backend runs them |
 | `rdna_attn` | `quickgroup-rdna-attn` | AMD RDNA assembly (`.s`) attention selection kernels ported from [ROCm/plasm](https://github.com/ROCm/plasm) for gfx1151 and gfx1201, with a CPU reference. `PROVENANCE.tsv` pins each file's upstream commit and local SHA-256. | hip, rdna4 (package-matching labels, not a runtime choice) | Kernel Groups AOT assembles and validates each `.s` file ([Checks](#checks)); `zig build test` runs the provenance, ABI and CPU-reference tests (`quickgroup-rdna-attn-test`) and the mock-HSA parity harness tests (`rdna-hsa-parity-test`). No runtime backend runs them |
 | `qwen4` | (no manifest) | The Qwen4 parity and benchmark suites (`packages/groups/qwen4/src/candidates_*.zig`). It defines no graphs. | not applicable | Qwen4 suites only |
 
@@ -138,7 +140,7 @@ flowchart BT
   qwen4 --> core
 ```
 
-`fusion` imports the runtime for shared types such as `MathOrder` and `DType`. Its Wave 2 model-op dispatchers (`src/wave2_ops.zig`, `src/wave2b_ops.zig`) also use the runtime's `Context`, `Encoder`, `Tensor` and `Pipeline` types. The NAX groups import it for the device, pipeline and tensor types of their dispatch APIs. No runtime module imports `fusion`, `nax_bf16` or `nax_int8`.
+`fusion` imports the runtime for shared types such as `MathOrder` and `DType`. Its Wave 2 model-op dispatchers (`packages/groups/fusion/src/wave2_ops.zig`, `packages/groups/fusion/src/wave2b_ops.zig`) also use the runtime's `Context`, `Encoder`, `Tensor` and `Pipeline` types. The NAX groups import it for the device, pipeline and tensor types of their dispatch APIs. No runtime module imports `fusion`, `nax_bf16` or `nax_int8`.
 
 The generator and its check programs (`packages/groups/fusion_*`) sit outside every group. Two of them, `fusion_gen_main.zig` and `fusion_zero_overhead_check.zig`, import the graphs of `fusion` and both NAX groups. The NAX groups import `fusion`, so these imports inside `fusion` would make a dependency cycle. The positive program, `fusion_gen_verify.cpp`, includes the generated matrix headers and the generated `<group>_all_units.h` umbrella headers. The negative program, `fusion_neg_matrix_hook_mismatch.cpp`, includes the generated matrix headers and also some group `.qkh.hpp` files directly.
 
@@ -368,7 +370,7 @@ Selection (`KernelState.resolve` in `src/ext/plugin_registry.zig`) first finds t
 2. Without a pin, the device match picks the deepest matching entry (`devmatch.selectFiltered` in `packages/quickdevice`).
 3. The entry must pass three checks in this order. Only `dispatchable` entries resolve; `capability_only` entries never do. The contract must have the same major version and an equal or higher minor version. The bundle's own preflight for the backend must pass.
 
-A pinned entry that fails a check in step 3 fails selection. Without a pin, a failed check moves selection to the parent entry of the device match, which gets the same checks.
+A pinned entry that fails a check in step 3 fails selection. Without a pin, selection skips an entry that fails a check and moves up the parent chain of the device match. Each parent gets the same checks, until one passes or the chain ends.
 
 </details>
 
