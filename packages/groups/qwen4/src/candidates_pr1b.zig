@@ -187,7 +187,7 @@ pub fn validateAtt04Shape(num_blk: i32) LaunchError!void {
 }
 
 pub fn validateDrf04Shape(b_len: i32, inter: i32) LaunchError!u32 {
-    if (b_len <= 0 or inter != 6144) return error.InvalidShape;
+    if (b_len <= 0 or inter <= 0) return error.InvalidShape;
     const total, const ov = @mulWithOverflow(@as(u32, @intCast(b_len)), @as(u32, @intCast(inter)));
     if (ov != 0 or total == 0) return error.InvalidShape;
     return total;
@@ -624,8 +624,10 @@ test "qwen4_fus_unit: PR 1b launch shape guards fail closed" {
     try std.testing.expectError(error.InvalidShape, validateAtt04Shape(-1));
 
     try std.testing.expectEqual(@as(u32, 8 * 6144), try validateDrf04Shape(8, 6144));
+    try std.testing.expectEqual(@as(u32, 8 * 256), try validateDrf04Shape(8, 256));
     try std.testing.expectError(error.InvalidShape, validateDrf04Shape(0, 6144));
-    try std.testing.expectError(error.InvalidShape, validateDrf04Shape(8, 256));
+    try std.testing.expectError(error.InvalidShape, validateDrf04Shape(8, 0));
+    try std.testing.expectError(error.InvalidShape, validateDrf04Shape(8, -1));
     try std.testing.expectError(error.InvalidShape, validateDrf04Shape(1 << 20, 6144));
 
     try validateHeadNormRopeShape(1, 32, 16, 2, 128);

@@ -6,11 +6,10 @@
 namespace qs_hooks {
 
 struct SplitGateUpSwigluLoader {
-    enum { kStaticInter = 6144u };
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
-        const qs_u32 inter = (kStaticInter != 0u) ? (qs_u32)kStaticInter : ctx.qs__op_inter;
-        const qs_u32 t = ctx.col_idx / inter;
+        const qs_u32 inter = ctx.qs__op_inter;
+        const qs_u32 t = (inter == 6144u) ? (ctx.col_idx / 6144u) : (ctx.col_idx / inter);
         const qs_u32 c = ctx.col_idx - t * inter;
         const qs_u64 row_base = (qs_u64)t * (qs_u64)(inter << 1u);
         const float g = qs_f32_from_bf16_hw(ctx.qs__op_gu[row_base + (qs_u64)c]);

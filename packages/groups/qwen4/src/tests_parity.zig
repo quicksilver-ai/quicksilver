@@ -153,6 +153,57 @@ test "qwen4_fus: DRF-04 q4dflash2Swiglu" {
     try R.runDrf04(std.testing.allocator);
 }
 
+test "qwen4_s2_1: DRF-04 runtime inter 0-ULP parity" {
+    const cand1b = @import("candidates_pr1b.zig");
+    var qctx = try qs.Context.init(std.testing.allocator);
+    defer qctx.deinit();
+
+    var seed_idx: u64 = 0;
+    for ([_]i32{ 512, 3072, 6144, 8192 }) |inter| {
+        for ([_]i32{ 1, 5, 8 }) |b_len| {
+            for ([_]h.Dist{ .normal, .wide }) |dist| {
+                seed_idx += 1;
+                var gu = try h.makeBf16(qctx.dev, &.{ 1, b_len, 2 * inter }, 0xD41_0000 +% seed_idx * 17, dist);
+                defer gu.deinit();
+                var oa = try h.allocZeroOut(qctx.dev, &.{ 1, b_len, inter }, .bfloat16);
+                defer oa.deinit();
+                var ob = try h.allocZeroOut(qctx.dev, &.{ 1, b_len, inter }, .bfloat16);
+                defer ob.deinit();
+
+                const Ctx = struct {
+                    alloc: std.mem.Allocator,
+                    q: *qs.Context,
+                    gu: qs.Tensor,
+                    oa: qs.Tensor,
+                    ob: qs.Tensor,
+                    b_len: i32,
+                    inter: i32,
+                    fn encA(p: *@This(), e: *qs.Encoder) anyerror!void {
+                        try ctl.launchDflash2Swiglu(p.alloc, p.q.dev, &p.q.pipelines, e, p.gu, p.oa, p.b_len, p.inter);
+                    }
+                    fn encB(p: *@This(), e: *qs.Encoder) anyerror!void {
+                        try cand1b.launchDrf04(p.q.dev, &p.q.pipelines, e, p.gu, p.ob, p.b_len, p.inter);
+                    }
+                };
+                var c: Ctx = .{
+                    .alloc = std.testing.allocator,
+                    .q = &qctx,
+                    .gu = gu.tensor,
+                    .oa = oa.tensor,
+                    .ob = ob.tensor,
+                    .b_len = b_len,
+                    .inter = inter,
+                };
+                try h.submitOne(&qctx, &c, Ctx.encA);
+                try h.submitOne(&qctx, &c, Ctx.encB);
+                const cmp = h.compareTensorsBitExact(oa, ob);
+                try std.testing.expect(cmp.same);
+                try std.testing.expectEqual(@as(?usize, null), cmp.first_mismatch_byte);
+            }
+        }
+    }
+}
+
 test "qwen4_fus: DRF-05 q4dflash2QkvNormRope" {
     try R.runDrf05(std.testing.allocator);
 }
