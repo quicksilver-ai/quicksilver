@@ -2637,6 +2637,7 @@ test "gpu: #397 mlx_fast_* optional array shape and bounds validation" {
     const freqs_short31 = try case.mlxInput("freqs_31", .float32, &.{half_dims - 1}, .{ .layout = .packed_no_contract });
     const freqs_long33 = try case.mlxInput("freqs_33", .float32, &.{half_dims + 1}, .{ .layout = .packed_no_contract });
     const freqs_2d = try case.mlxInput("freqs_2d", .float32, &.{ 2, @divExact(half_dims, 2) }, .{ .layout = .packed_no_contract });
+    const freqs_2d_col = try case.mlxInput("freqs_2d_col", .float32, &.{ half_dims, 1 }, .{ .layout = .packed_no_contract });
     var freqs_empty = m.mlx_array_new();
     defer _ = m.mlx_array_free(freqs_empty);
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&freqs_empty, &[_]c_int{0}, 1, .float32, s));
@@ -2660,6 +2661,7 @@ test "gpu: #397 mlx_fast_* optional array shape and bounds validation" {
         freqs_short31.mlx_arr.?,
         freqs_long33.mlx_arr.?,
         freqs_2d.mlx_arr.?,
+        freqs_2d_col.mlx_arr.?,
         freqs_empty,
     };
     for ([_]m.mlx_array{ x_f32.mlx_arr.?, x_bf16.mlx_arr.? }) |x_arr| {
@@ -2738,6 +2740,7 @@ test "gpu: #397 mlx_fast_* optional array shape and bounds validation" {
     const sinks_short5 = try case.mlxInput("sinks_5", .float32, &.{sd.HQ - 1}, .{ .layout = .packed_no_contract });
     const sinks_long7 = try case.mlxInput("sinks_7", .float32, &.{sd.HQ + 1}, .{ .layout = .packed_no_contract });
     const sinks_2d = try case.mlxInput("sinks_2d", .float32, &.{ 1, sd.HQ }, .{ .layout = .packed_no_contract });
+    const sinks_2d_col = try case.mlxInput("sinks_2d_col", .float32, &.{ sd.HQ, 1 }, .{ .layout = .packed_no_contract });
     const sinks_ok = try case.mlxInput("sinks_ok", .float32, &.{sd.HQ}, .{ .layout = .packed_no_contract });
 
     const mask_5d = try case.mlxInput("mask_5d", .float32, &.{ 2, 2, 2, 2, sd.SK }, .{ .layout = .packed_no_contract });
@@ -2749,7 +2752,7 @@ test "gpu: #397 mlx_fast_* optional array shape and bounds validation" {
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&mask_zero_sq, &[_]c_int{ 1, 1, 0, sd.SK }, 4, .float32, s));
     const mask_ok = try case.mlxInput("mask_ok", .float32, &.{ sd.SQ, sd.SK }, .{ .layout = .packed_no_contract });
 
-    for ([_]m.mlx_array{ sinks_short1.mlx_arr.?, sinks_short5.mlx_arr.?, sinks_long7.mlx_arr.?, sinks_2d.mlx_arr.? }) |bs| {
+    for ([_]m.mlx_array{ sinks_short1.mlx_arr.?, sinks_short5.mlx_arr.?, sinks_long7.mlx_arr.?, sinks_2d.mlx_arr.?, sinks_2d_col.mlx_arr.? }) |bs| {
         var o = m.mlx_array_new();
         defer _ = m.mlx_array_free(o);
         try std.testing.expect(m.mlx_fast_scaled_dot_product_attention(&o, q.mlx_arr.?, k.mlx_arr.?, v.mlx_arr.?, 0.25, "", none, bs, false, s) != 0);
