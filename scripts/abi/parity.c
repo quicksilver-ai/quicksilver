@@ -2429,7 +2429,8 @@ static void f_f64_item_raw(const row *r) {
     mlx_array a=mlx_array_new_double(7.0);
     bool vb=true; float vf=-1.f; int32_t vi32=-1; int64_t vi64=-1; uint64_t vu64=0;
     int8_t vi8=-1; uint8_t vu8=0; int16_t vi16=-1; uint16_t vu16=0; uint32_t vu32=0; double vf64=0.0;
-    int32_t out_vals[12];
+    float16_t vf16=0; bfloat16_t vbf16=0;
+    int32_t out_vals[14];
     out_vals[0]=(mlx_array_item_bool(&vb,a)==0)?(int32_t)vb:-99;
     out_vals[1]=(mlx_array_item_float32(&vf,a)==0)?*(int32_t*)&vf:-99;
     out_vals[2]=(mlx_array_item_int32(&vi32,a)==0)?vi32:-99;
@@ -2442,7 +2443,32 @@ static void f_f64_item_raw(const row *r) {
     out_vals[9]=(mlx_array_item_uint64(&vu64,a)==0)?(int32_t)(vu64>>32):-99;
     out_vals[10]=(mlx_array_item_float64(&vf64,a)==0)?(int32_t)vf64:-99;
     out_vals[11]=(int32_t)(vu64&0xffffffffu);
-    emit_ints(r->id,out_vals,12);
+    uint16_t f16_bits=0, bf16_bits=0;
+    int rc_f16=mlx_array_item_float16(&vf16,a);
+    int rc_bf16=mlx_array_item_bfloat16(&vbf16,a);
+    memcpy(&f16_bits,&vf16,2);
+    memcpy(&bf16_bits,&vbf16,2);
+    out_vals[12]=(rc_f16==0)?(int32_t)f16_bits:-99;
+    out_vals[13]=(rc_bf16==0)?(int32_t)bf16_bits:-99;
+    emit_ints(r->id,out_vals,14);
+    release(a);
+}
+static void f_f64_meta(const row *r) {
+    note_input(r,MLX_FLOAT64);
+    mlx_array a=make_f64(r->dims,2,r->seeds[0],false);
+    mlx_vector_array v=mlx_vector_array_new_data((mlx_array[]){a},1);
+    OK(mlx_async_eval(v));
+    OK(mlx_eval(v));
+    const int *sh=mlx_array_shape(a);
+    const size_t *st=mlx_array_strides(a);
+    int32_t meta_vals[6]={
+        (int32_t)mlx_array_size(a),
+        (int32_t)mlx_array_itemsize(a),
+        sh[0], sh[1],
+        (int32_t)st[0], (int32_t)st[1],
+    };
+    emit_ints(r->id,meta_vals,6);
+    mlx_vector_array_free(v);
     release(a);
 }
 static void f_f64_astype_oor(const row *r) {

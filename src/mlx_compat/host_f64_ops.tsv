@@ -1,14 +1,13 @@
 # Single authoritative list of mlx_compat operations that handle logical `mlx_dtype`
 # (including CPU-only host `float64`). Embedded at comptime by `src/mlx_compat/host_f64_ops.zig`
-# (enforced by `logicalBoxFromArr(comptime op, ...)`) and cross-checked by `scripts/abi/parity.py`.
+# (enforced by `logicalBoxFromArr(comptime op, ...)`) and cross-checked by `scripts/abi/parity.py`
+# (every exported op listed here must be covered by an `f64.*` parity row, and every `f64_stream`
+# op must also be covered in `f64.gpu_refusals`).
 # Any op NOT listed here goes through `deviceBoxFromArr` and refuses `float64`/`complex64`
 # before reading dtype, storage, or shape.
 #
 # Columns: op	category	parity_gate
 op	category	parity_gate
-mlx_array_new	lifecycle	host
-mlx_array_free	lifecycle	host
-mlx_array_set	lifecycle	host
 mlx_array_new_data	create	f64
 mlx_array_new_double	create	f64
 mlx_array_new_float64	create	f64
@@ -20,21 +19,9 @@ mlx_array_nbytes	meta	f64
 mlx_array_shape	meta	f64
 mlx_array_strides	meta	f64
 _mlx_array_is_available	meta	host
-_mlx_array_is_row_contiguous	meta	f64
+_mlx_array_is_row_contiguous	meta	host
 mlx_array_data_raw	data	host
-mlx_array_data_bool	data	host
-mlx_array_data_float32	data	host
 mlx_array_data_float64	data	f64
-mlx_array_data_float16	data	host
-mlx_array_data_bfloat16	data	host
-mlx_array_data_int8	data	host
-mlx_array_data_int16	data	host
-mlx_array_data_int32	data	host
-mlx_array_data_int64	data	host
-mlx_array_data_uint8	data	host
-mlx_array_data_uint16	data	host
-mlx_array_data_uint32	data	host
-mlx_array_data_uint64	data	host
 mlx_array_item_bool	scalar	f64
 mlx_array_item_float32	scalar	f64
 mlx_array_item_float64	scalar	f64
@@ -50,7 +37,7 @@ mlx_array_item_uint32	scalar	f64
 mlx_array_item_uint64	scalar	f64
 mlx_array_tostring	format	f64
 mlx_eval	sync	f64
-mlx_async_eval	sync	host
+mlx_async_eval	sync	f64
 mlx_array_eval	sync	f64
 mlx_reshape	view	f64_stream
 mlx_flatten	view	f64_stream

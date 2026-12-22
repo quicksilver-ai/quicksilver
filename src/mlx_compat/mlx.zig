@@ -11790,7 +11790,7 @@ pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes
     if (nd == 0) return mlx_copy(res, a, s); // no index arrays and an empty slice shape
     var whole_rows = n_idx == 1 and ap[0] == 0 and sp[0] == 1 and src.meta().isRowContiguous();
     if (whole_rows) {
-        const ib0 = boxFromArr(idx[0]).?;
+        const ib0 = deviceBoxFromArr("gather", idx[0]) orelse return -1;
         if (!ib0.meta().isRowContiguous() or (ib0.meta().dtype != .int32 and ib0.meta().dtype != .uint32)) {
             whole_rows = false;
         }
@@ -11835,7 +11835,7 @@ pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes
     boxes[0] = src;
     in_tensors[0] = src.gpuTensor() catch return -1;
     for (0..n_idx) |k| {
-        const ib = boxFromArr(idx[k]).?;
+        const ib = deviceBoxFromArr("gather", idx[k]) orelse return -1;
         const kind: u32 = switch (ib.meta().dtype) {
             .int32 => 0,
             .uint32 => 1,

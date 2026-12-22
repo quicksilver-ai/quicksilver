@@ -94,6 +94,7 @@ FORMS = {
     'f64_views': (2, (2, 2), tuple(range(15))), 'f64_scalars': (0, (0, 0), None),
     'f64_gpu_refusals': (1, (2, 2), None), 'f64_device_refusals': (1, (2, 2), None),
     'f64_full_pad': (1, (1, 1), (0, 1, 2)), 'f64_item_raw': (0, (0, 0), None),
+    'f64_meta': (1, (2, 2), None),
     'f64_astype_oor': (0, (1, 1), 'dtype'), 'f64_astype_bf16_round': (0, (1, 1), None),
     'f64_maxmin_tail': (0, (1, 1), (0, 1, 2, 3)),
     'f64_power_layout': (2, (2, 3), tuple(range(7))), 'f64_tostring': (0, (0, 0), None),
@@ -442,9 +443,9 @@ rows = load_table()
 ids = [r['id'] for r in rows]
 ledger = load_ledger(ids)
 host_dependent = load_host_dependent(set(ids), known_red_ids=frozenset(ledger))
-def check_host_f64_ops(table_rows):
+def check_host_f64_ops(table_rows, tsv_path=None):
     """Cross-check `src/mlx_compat/host_f64_ops.tsv` against exports and `f64.*` parity rows."""
-    tsv_path = root/'src/mlx_compat/host_f64_ops.tsv'
+    tsv_path = Path(tsv_path) if tsv_path is not None else (root/'src/mlx_compat/host_f64_ops.tsv')
     if tsv_path.is_symlink() or not tsv_path.is_file():
         sys.exit(f'{tsv_path}: must exist as a regular file')
     raw = tsv_path.read_bytes()
@@ -454,8 +455,11 @@ def check_host_f64_ops(table_rows):
     if not data_lines or data_lines[0] != 'op\tcategory\tparity_gate':
         sys.exit(f'{tsv_path}: header must be op\\tcategory\\tparity_gate')
     internal_non_exports = {'mlx_pad_scalar', '_mlx_array_is_available', '_mlx_array_is_row_contiguous', 'mlx_array_data_raw'}
+    # Internal logicalBoxFromArr key -> public MLX-C export exercised by f64.* parity rows.
+    alias_to_export = {'mlx_pad_scalar': 'mlx_pad'}
     seen = set()
     f64_stream_ops = set()
+    required_f64_exports = set()
     for line in data_lines[1:]:
         cols = line.split('\t')
         if len(cols) != 3 or any(not c for c in cols):
@@ -468,8 +472,14 @@ def check_host_f64_ops(table_rows):
             sys.exit(f'{tsv_path}: op {op} is not a native export in src/mlx_compat/exports.zig')
         if gate not in {'host', 'f64', 'f64_stream'}:
             sys.exit(f'{tsv_path}: unknown parity_gate {gate!r} for {op}')
+        if gate == 'host':
+            if op not in internal_non_exports:
+                sys.exit(f'{tsv_path}: exported op {op} cannot use parity_gate=host; require f64 or f64_stream parity row')
+            continue
+        mapped_op = alias_to_export.get(op, op)
+        required_f64_exports.add(mapped_op)
         if gate == 'f64_stream':
-            f64_stream_ops.add(op)
+            f64_stream_ops.add(mapped_op)
     f64_rows = [r for r in table_rows if r['id'].startswith('f64.')]
     refusal_exports = set()
     cpu_f64_exports = set()
@@ -481,9 +491,10 @@ def check_host_f64_ops(table_rows):
     missing_refusal = sorted(f64_stream_ops - refusal_exports)
     if missing_refusal:
         sys.exit(f'{tsv_path}: f64_stream ops missing from f64_gpu_refusals: {missing_refusal}')
-    missing_cpu = sorted(f64_stream_ops - cpu_f64_exports - SCAFFOLD)
+    covered_f64 = cpu_f64_exports | {n for n in native if scaffold(n)}
+    missing_cpu = sorted(required_f64_exports - covered_f64)
     if missing_cpu:
-        sys.exit(f'{tsv_path}: f64_stream ops missing from CPU f64 parity rows: {missing_cpu}')
+        sys.exit(f'{tsv_path}: host_f64_ops entries missing from CPU f64 parity rows: {missing_cpu}')
 
 
 def records(stream):
@@ -856,6 +867,23 @@ def selftest():
                 print(f'selftest parser {label}: caught: {exc}')
             else:
                 sys.exit(f'selftest parser {label}: accepted {label}')
+
+        # Negative checks for host_f64_ops.tsv parity cross-check.
+        f64_hdr = 'op\tcategory\tparity_gate\n'
+        for label, body, expect in [
+            ('uncovered f64 op', f64_hdr + 'mlx_exp\tunary\tf64\n', 'missing from CPU f64 parity rows'),
+            ('exported op using host gate', f64_hdr + 'mlx_exp\tunary\thost\n', 'cannot use parity_gate=host'),
+        ]:
+            fp = td/(label.replace(' ', '_') + '.tsv')
+            fp.write_bytes(body.encode())
+            try:
+                check_host_f64_ops(rows, fp)
+            except SystemExit as exc:
+                if expect not in str(exc):
+                    sys.exit(f'selftest host_f64_ops {label}: expected {expect!r}, got {str(exc)!r}')
+                print(f'selftest host_f64_ops {label}: caught: {exc}')
+            else:
+                sys.exit(f'selftest host_f64_ops {label}: accepted invalid table')
 
 
 def ledger_selftest():
