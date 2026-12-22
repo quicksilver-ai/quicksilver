@@ -550,12 +550,9 @@ pub const WrapCache = struct {
             if (n == 0) break;
             var need_commit = false;
             for (batch[0..n]) |ent| {
-                if (ent.hold.ctx == self.hold_ctx) {
-                    if (self.hold_ctx.evictSlotAtOwnerTeardownNoCommit(&ent.residency_slot)) {
-                        need_commit = true;
-                    }
-                } else {
-                    ent.evictAtOwnerTeardown();
+                std.debug.assert(ent.hold.ctx == self.hold_ctx);
+                if (self.hold_ctx.evictSlotAtOwnerTeardownNoCommit(&ent.residency_slot)) {
+                    need_commit = true;
                 }
             }
             if (need_commit) {
@@ -624,6 +621,7 @@ pub const WrapCache = struct {
     const WrapEntryResult = struct {
         entry: *GpuHold,
         byte_offset: usize,
+        has_reserved_backing: bool,
     };
 
     fn attachBackingIfMissingLocked(entry: *GpuHold, backing: ?*MappedBacking) void {
@@ -667,13 +665,15 @@ pub const WrapCache = struct {
 
         if (self.map.get(key)) |existing| {
             attachBackingIfMissingLocked(existing, backing);
+            const has_res = existing.hasReservedBacking();
             if (retain_ref) existing.hold.retain();
-            return .{ .entry = existing, .byte_offset = bounds.off };
+            return .{ .entry = existing, .byte_offset = bounds.off, .has_reserved_backing = has_res };
         }
         if (self.findEnclosingLocked(bounds.base, req_end)) |span| {
             attachBackingIfMissingLocked(span.entry, backing);
+            const has_res = span.entry.hasReservedBacking();
             if (retain_ref) span.entry.hold.retain();
-            return .{ .entry = span.entry, .byte_offset = ptr_addr - span.page_base };
+            return .{ .entry = span.entry, .byte_offset = ptr_addr - span.page_base, .has_reserved_backing = has_res };
         }
 
         // Count strictly-enclosed active sub-spans to retire (partial overlaps stay active and untouched).
@@ -743,8 +743,9 @@ pub const WrapCache = struct {
         };
         self.rebuildPrefixMaxLocked(@min(rebuild_from, ins_idx));
         self.map.putAssumeCapacity(key, ent);
+        const has_res = ent.hasReservedBacking();
         if (retain_ref) ent.hold.retain();
-        return .{ .entry = ent, .byte_offset = bounds.off };
+        return .{ .entry = ent, .byte_offset = bounds.off, .has_reserved_backing = has_res };
     }
 
     pub fn wrapExternal(
@@ -765,7 +766,8 @@ pub const WrapCache = struct {
     /// Wraps `[data_ptr, data_ptr + nbytes)` with an optional retained `MappedBacking` and
     /// optionally attempts residency wiring through `self.hold_ctx` (`#1121` G2 / M33).
     /// When `wire == true`, reserved backing status is derived structurally from `entry.hasReservedBacking()`
-    /// (zero caller-supplied `charged` drift). Caller commits residency once via `hold_ctx.commitResident()`.
+    /// while `self.mu` is held (zero caller-supplied `charged` drift, zero TSan race).
+    /// Caller commits residency once via `hold_ctx.commitResident()`.
     pub fn wrapWithBacking(
         self: *WrapCache,
         dev: device.Device,
@@ -781,7 +783,7 @@ pub const WrapCache = struct {
             res.entry.raw,
             res.entry.len,
             false,
-            res.entry.hasReservedBacking(),
+            res.has_reserved_backing,
         ) else false;
         return .{
             .view = .{ .mtl_buf = res.entry.raw, .byte_offset = res.byte_offset, .owner = &res.entry.hold },
@@ -806,7 +808,7 @@ pub const WrapCache = struct {
             res.entry.raw,
             res.entry.len,
             false,
-            charged or res.entry.hasReservedBacking(),
+            charged or res.has_reserved_backing,
         );
         return .{
             .view = .{ .mtl_buf = res.entry.raw, .byte_offset = res.byte_offset, .owner = &res.entry.hold },

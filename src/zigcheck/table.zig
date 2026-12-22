@@ -5362,6 +5362,7 @@ pub const rows = [_]Row{
                 "ArrayBox",
                 "GraphResources",
                 "GpuHold",
+                "MappedBacking",
             },
             .names = &.{
                 .{ .exact = "Runtime" },
@@ -9227,7 +9228,7 @@ pub const rows = [_]Row{
     },
     .{
         // Retired Phase 1 GPU memory names (#1121 P1): `BufferHold`/`WrapEntry` unified into
-        // `GpuHold`, `BufferCharge`/`Reservation` unified into `Lease`, un-gated `markResident` deleted.
+        // `GpuHold`, `BufferCharge` unified into `Lease`, un-gated `markResident` deleted.
         .id = "MEM-P1",
         .added_by = "gpu-memory-class-1121-p1",
         .scope = &.{ "src/", "packages/" },
@@ -9240,9 +9241,52 @@ pub const rows = [_]Row{
                     .{ .exact = "BufferHold" },
                     .{ .exact = "WrapEntry" },
                     .{ .exact = "BufferCharge" },
-                    .{ .exact = "Reservation" },
                     .{ .exact = "markResident" },
                 },
+            },
+        },
+    },
+    .{
+        // Retired Phase 1 `Reservation` token (#1121 P1), scoped to the GPU memory/buffer/weights/
+        // mlx modules (excluding `src/kv/` so unrelated KV lease terminology stays unblocked).
+        .id = "MEM-P1a",
+        .added_by = "gpu-memory-class-1121-p1",
+        .scope = &.{
+            "src/device_facts.zig",
+            "src/buffer.zig",
+            "src/weights.zig",
+            "src/root.zig",
+            "src/ext/",
+            "src/pool.zig",
+            "src/arena.zig",
+            "src/mlx_compat/",
+        },
+        .owners = &.{},
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "Reservation" },
+                },
+            },
+        },
+    },
+    .{
+        // Retired Phase 1 teardown verb on weight loaders (#1121 D4): forbids re-declaring
+        // `fn close` (`SafetensorsFile.close`, `ShardedSafetensors.close`) in `src/weights.zig`.
+        .id = "MEM-P1b",
+        .added_by = "gpu-memory-class-1121-p1",
+        .scope = &.{"src/weights.zig"},
+        .owners = &.{},
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "close" },
+                },
+                .fn_decls_only = true,
             },
         },
     },

@@ -1075,6 +1075,55 @@ test "#1121 P1 (N1): page-rounded admission overflow maps to MemoryBudgetExceede
     try std.testing.expectError(Error.MemoryBudgetExceeded, qs.SafetensorsFile.open(alloc, &ctx, path));
     try std.testing.expectEqual(@as(usize, 0), OvfHooks.map_calls);
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
+
+    // Round-after-hook order check (#1121 review finding 4): override returns a non-page-multiple
+    // size `PG + 137` (larger than file.size); admission MUST round AFTER the hook to `2 * PG`
+    // for both SafetensorsFile.open and ShardedSafetensors.openDir (kills round-before-hook mutant).
+    const NonPageHook = struct {
+        fn override(_: ?*anyopaque, _: usize, _: u64) u64 {
+            return PG + 137;
+        }
+    };
+    qs.weights.setTestHooks(.{ .size_override_fn = NonPageHook.override });
+
+    {
+        var sf = try qs.SafetensorsFile.open(alloc, &ctx, path);
+        defer sf.deinit();
+        try std.testing.expectEqual(@as(u64, 2 * PG), facts.ledger.reservedBytes());
+    }
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
+
+    try tmp.dir.createDirPath(std.testing.io, "sharded_round");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sharded_round/s0.safetensors", .data = st_bytes });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sharded_round/s1.safetensors", .data = st_bytes });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sharded_round/model.safetensors.index.json",
+        .data =
+        \\{"weight_map":{"w0":"s0.safetensors","w1":"s1.safetensors"}}
+        ,
+    });
+    // Rewrite s0/s1 with distinct tensor names matching weight_map.
+    const hdr_w0 =
+        \\{"w0":{"dtype":"U8","shape":[8],"data_offsets":[0,8]}}
+    ;
+    const hdr_w1 =
+        \\{"w1":{"dtype":"U8","shape":[8],"data_offsets":[0,8]}}
+    ;
+    const b_w0 = try buildSafetensors(alloc, hdr_w0, &pay);
+    defer alloc.free(b_w0);
+    const b_w1 = try buildSafetensors(alloc, hdr_w1, &pay);
+    defer alloc.free(b_w1);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sharded_round/s0.safetensors", .data = b_w0 });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sharded_round/s1.safetensors", .data = b_w1 });
+    const sharded_round_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/sharded_round", .{&tmp.sub_path});
+    defer alloc.free(sharded_round_dir);
+
+    {
+        var sharded = try qs.ShardedSafetensors.openDir(alloc, &ctx, sharded_round_dir);
+        defer sharded.deinit();
+        try std.testing.expectEqual(@as(u64, 4 * PG), facts.ledger.reservedBytes());
+    }
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
 }
 
 test "#1121 P1 (D5): discrete LeaseDomain.host_mapped is independent of VRAM and residencyAdd==null is 0-charge no-op" {
@@ -1140,12 +1189,41 @@ test "#1121 P1 (D5): discrete LeaseDomain.host_mapped is independent of VRAM and
     const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/disc.safetensors", .{&tmp.sub_path});
     defer alloc.free(path);
 
+    const hdr_d0 =
+        \\{"w0":{"dtype":"U8","shape":[8],"data_offsets":[0,8]}}
+    ;
+    const hdr_d1 =
+        \\{"w1":{"dtype":"U8","shape":[8],"data_offsets":[0,8]}}
+    ;
+    const bd0 = try buildSafetensors(alloc, hdr_d0, &pay);
+    defer alloc.free(bd0);
+    const bd1 = try buildSafetensors(alloc, hdr_d1, &pay);
+    defer alloc.free(bd1);
+    try tmp.dir.createDirPath(std.testing.io, "disc_sharded");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "disc_sharded/s0.safetensors", .data = bd0 });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "disc_sharded/s1.safetensors", .data = bd1 });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "disc_sharded/model.safetensors.index.json",
+        .data =
+        \\{"weight_map":{"w0":"s0.safetensors","w1":"s1.safetensors"}}
+        ,
+    });
+    const sharded_disc_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/disc_sharded", .{&tmp.sub_path});
+    defer alloc.free(sharded_disc_dir);
+
     // 1. SafetensorsFile.open charges host_mapped_reserved ONLY (0 VRAM reserved).
     var sf = try qs.SafetensorsFile.open(alloc, &ctx, path);
     var sf_closed = false;
     defer if (!sf_closed) sf.deinit();
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
     try std.testing.expectEqual(@as(u64, PG), facts.ledger.hostMappedReservedBytes());
+
+    // 1b. ShardedSafetensors.openDir also charges host_mapped_reserved ONLY (0 VRAM reserved).
+    var sharded_disc = try qs.ShardedSafetensors.openDir(alloc, &ctx, sharded_disc_dir);
+    var sharded_disc_closed = false;
+    defer if (!sharded_disc_closed) sharded_disc.deinit();
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
+    try std.testing.expectEqual(@as(u64, 3 * PG), facts.ledger.hostMappedReservedBytes());
 
     // 2. KvPool.init charges VRAM reserved ONLY (host_mapped_reserved unchanged).
     //    4 pages * 16 slots * 2 heads * 8 dim * 2 B = 2048 B per K/V buffer (4096 B actual).
@@ -1160,7 +1238,7 @@ test "#1121 P1 (D5): discrete LeaseDomain.host_mapped is independent of VRAM and
     var kv_closed = false;
     defer if (!kv_closed) kv.deinit();
     try std.testing.expectEqual(@as(u64, 4096), facts.ledger.reservedBytes());
-    try std.testing.expectEqual(@as(u64, PG), facts.ledger.hostMappedReservedBytes());
+    try std.testing.expectEqual(@as(u64, 3 * PG), facts.ledger.hostMappedReservedBytes());
 
     // 3. Buffer wire on residencyAdd == null is a 0-charge no-op.
     var b = try ctx.allocBuffer(PG);
@@ -1173,10 +1251,29 @@ test "#1121 P1 (D5): discrete LeaseDomain.host_mapped is independent of VRAM and
 
     kv.deinit();
     kv_closed = true;
+    sharded_disc.deinit();
+    sharded_disc_closed = true;
     sf.deinit();
     sf_closed = true;
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.hostMappedReservedBytes());
+
+    // 4. Discrete GPU with unprobed host RAM (host_memory_bytes == 0) MUST fail closed to 0
+    //    instead of silently falling back to VRAM (`profile.total_memory_bytes`).
+    const facts_no_host = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(facts_no_host);
+    try std.testing.expectEqual(@as(u64, 21 * gib), facts_no_host.ledger.budgetBytes());
+    try std.testing.expectEqual(@as(u64, 0), facts_no_host.ledger.hostMappedBudgetBytes());
+    const dev_no_host: qs.Device = .{
+        .vt = &vt,
+        .raw = @ptrCast(&dummy),
+        .info = .{ .backend = .cuda, .has_unified_memory = false, .max_buffer_bytes = 24 * gib },
+        .env = try qs.config.snapshot(),
+        .facts = facts_no_host,
+    };
+    var ctx_no_host = try qs.Context.initFromDeviceAndStream(alloc, dev_no_host, .{ .vt = &vt, .raw = @ptrCast(&dummy) });
+    defer ctx_no_host.deinit();
+    try std.testing.expectError(Error.MemoryBudgetExceeded, qs.SafetensorsFile.open(alloc, &ctx_no_host, path));
 }
 
 test "#1121 P1 (M06/G2): Buffer.evict EvictResult, ResidencyPolicy.never, and ResidencyState.denied_tracked" {
@@ -1251,4 +1348,87 @@ test "#1121 P1 (M06/G2): Buffer.evict EvictResult, ResidencyPolicy.never, and Re
     try std.testing.expect(b2.tryMakeResident());
     ctx2.holdContext().closeOwner();
     try std.testing.expectEqual(qs.EvictResult{ .was_wired = true, .safe_to_purge = false }, b2.evict());
+}
+
+test "#1121 P1 (M08): WrapCache.deinit drops entries strictly outside WrapCache.mu" {
+    const alloc = std.testing.allocator;
+    const PG: usize = 16384;
+
+    const LockSpy = struct {
+        var wraps_ptr: ?*qs.WrapCache = null;
+        var rem_calls: usize = 0;
+        var rel_calls: usize = 0;
+        var rem_saw_locked: usize = 0;
+        var rel_saw_locked: usize = 0;
+
+        fn probeUnlocked(saw_locked: *usize) void {
+            const w = wraps_ptr orelse return;
+            if (std.c.pthread_mutex_trylock(&w.mu) == .SUCCESS) {
+                _ = std.c.pthread_mutex_unlock(&w.mu);
+            } else {
+                saw_locked.* += 1;
+            }
+        }
+
+        fn wrapNoCopy(_: *anyopaque, ptr: *anyopaque, _: usize) Error!*anyopaque {
+            return ptr;
+        }
+        fn bufRelease(_: *anyopaque) void {
+            rel_calls += 1;
+            probeUnlocked(&rel_saw_locked);
+        }
+        fn resAdd(_: *anyopaque, _: *anyopaque) void {}
+        fn resRem(_: *anyopaque, _: *anyopaque) void {
+            rem_calls += 1;
+            probeUnlocked(&rem_saw_locked);
+        }
+        fn resCommit(_: *anyopaque) void {}
+    };
+    LockSpy.wraps_ptr = null;
+    LockSpy.rem_calls = 0;
+    LockSpy.rel_calls = 0;
+    LockSpy.rem_saw_locked = 0;
+    LockSpy.rel_saw_locked = 0;
+    defer LockSpy.wraps_ptr = null;
+
+    var prof = try makeUnifiedProfile(alloc, PG, 64 * 1024 * 1024, 64 * 1024 * 1024, 64 * 1024 * 1024);
+    defer prof.deinit(alloc);
+    const facts = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(facts);
+
+    var vt = hal.stubVTable(.metal);
+    vt.bufferWrapHostNoCopy = LockSpy.wrapNoCopy;
+    vt.bufferRelease = LockSpy.bufRelease;
+    vt.residencyAdd = LockSpy.resAdd;
+    vt.residencyRemove = LockSpy.resRem;
+    vt.residencyCommit = LockSpy.resCommit;
+
+    var dummy: u8 = 0;
+    const dev: qs.Device = .{
+        .vt = &vt,
+        .raw = @ptrCast(&dummy),
+        .info = .{ .backend = .metal, .has_unified_memory = true, .max_buffer_bytes = 64 * 1024 * 1024 },
+        .env = try qs.config.snapshot(),
+        .facts = facts,
+    };
+    const hc = try qs.HoldContext.createForQueue(&dummy, LockSpy.resAdd, LockSpy.resRem, LockSpy.resCommit, &facts.ledger);
+    defer hc.destroy();
+
+    const page_mem = try alloc.alignedAlloc(u8, .fromByteUnits(PG), PG);
+    defer alloc.free(page_mem);
+    @memset(page_mem, 0);
+
+    var wraps = qs.WrapCache.initWithVTableAndHoldContext(alloc, &vt, hc);
+    LockSpy.wraps_ptr = &wraps;
+    const res = try wraps.wrapExternalResident(dev, page_mem.ptr, PG, false);
+    try std.testing.expect(res.wired);
+
+    // On unmodified main, WrapCache.deinit holds `wraps.mu` across `hold.release()`, so
+    // `pthread_mutex_trylock(&wraps.mu)` returns `.BUSY` inside both `residencyRemove` and
+    // `bufferRelease`. After M08 fix, both callbacks run strictly outside `wraps.mu`.
+    wraps.deinit();
+    try std.testing.expectEqual(@as(usize, 1), LockSpy.rem_calls);
+    try std.testing.expectEqual(@as(usize, 1), LockSpy.rel_calls);
+    try std.testing.expectEqual(@as(usize, 0), LockSpy.rem_saw_locked);
+    try std.testing.expectEqual(@as(usize, 0), LockSpy.rel_saw_locked);
 }

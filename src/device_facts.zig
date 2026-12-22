@@ -19,11 +19,14 @@ const Error = types.Error;
 
 pub const MAX_ENTRIES: usize = 8;
 
-/// Maximum macOS unified-memory OS headroom reserve (`32 GiB`, capped at `total / 8` on
-/// smaller hosts) kept unwired for the OS and watchdog (`#1028`, `#1056` D4).
-pub const MAX_MACOS_OS_HEADROOM_BYTES: u64 = 32 * 1024 * 1024 * 1024;
-/// Minimum budget floor (`512 MiB`) so tiny synthetic macOS test profiles keep `min(ws, 512 MiB)`.
-pub const MIN_MACOS_BUDGET_FLOOR_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum OS headroom reserve (`32 GiB`, capped at `total / 8` on smaller hosts) kept
+/// unwired/unreserved for the OS and watchdog (`#1028`, `#1056` D4, `#1121` D5).
+pub const MAX_OS_HEADROOM_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+/// Minimum budget floor (`512 MiB`) so tiny synthetic test profiles keep `min(total, 512 MiB)`.
+pub const MIN_BUDGET_FLOOR_BYTES: u64 = 512 * 1024 * 1024;
+/// Backwards-compatible aliases for macOS unified-memory headroom constants.
+pub const MAX_MACOS_OS_HEADROOM_BYTES: u64 = MAX_OS_HEADROOM_BYTES;
+pub const MIN_MACOS_BUDGET_FLOOR_BYTES: u64 = MIN_BUDGET_FLOOR_BYTES;
 
 /// Computes the single device memory & wired-residency ceiling (`budget`, `#1056` D1/D4):
 /// - Unknown or zero `recommended_working_set_bytes` -> `0` (fail-closed, `#306` D5).
@@ -53,22 +56,17 @@ pub fn effectiveBudget(profile: *const quickdevice.DeviceProfile) u64 {
 /// Computes the host-mapped backing ceiling (`host_mapped_budget`, `#1121` D5):
 /// - On unified-memory devices (or synthetic profiles without `unified_memory` set): aliases
 ///   `effectiveBudget(profile)`.
-/// - On discrete GPUs (`unified_memory == false`): uses `host_memory_bytes` (when > 0) minus
-///   OS headroom `min(32 GiB, total / 8)` (clamped by `min(total, 512 MiB)` floor); falls back
-///   to `profile.total_memory_bytes` (same headroom formula) or `effectiveBudget(profile)` if
-///   host RAM was not probed.
+/// - On discrete GPUs (`unified_memory == false`): uses `host_memory_bytes` minus OS headroom
+///   `min(32 GiB, total / 8)` (clamped by `min(total, 512 MiB)` floor). Fails closed to `0` when
+///   `host_memory_bytes == 0` so discrete GPU VRAM (`profile.total_memory_bytes`) is never
+///   conflated with host RAM.
 pub fn effectiveHostMappedBudget(profile: *const quickdevice.DeviceProfile, host_memory_bytes: u64) u64 {
     const is_discrete = profile.present(.unified_memory) and !profile.unified_memory;
     if (!is_discrete) return effectiveBudget(profile);
-    const total: u64 = if (host_memory_bytes > 0)
-        host_memory_bytes
-    else if (profile.present(.total_memory_bytes) and profile.total_memory_bytes > 0)
-        profile.total_memory_bytes
-    else
-        return effectiveBudget(profile);
-    const headroom = @min(MAX_MACOS_OS_HEADROOM_BYTES, total / 8);
-    const floor = @min(total, MIN_MACOS_BUDGET_FLOOR_BYTES);
-    return @max(total -| headroom, floor);
+    if (host_memory_bytes == 0) return 0;
+    const headroom = @min(MAX_OS_HEADROOM_BYTES, host_memory_bytes / 8);
+    const floor = @min(host_memory_bytes, MIN_BUDGET_FLOOR_BYTES);
+    return @max(host_memory_bytes -| headroom, floor);
 }
 
 /// Accounting domain for a `MemoryLedger` backing lease (`#1121` D5).

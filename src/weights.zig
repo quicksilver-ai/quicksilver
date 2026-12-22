@@ -515,6 +515,10 @@ pub const SafetensorsFile = struct {
     /// and attempts budgeted residency registration through `ctx.wraps.hold_ctx`. Windows of
     /// `.admitted` shards retain `self.backing` and derive reserved status structurally from its
     /// `Lease`, counting against `wired_limit` without double-counting against `reserved`.
+    /// Note: when a multi-window shard contains a tensor that straddles a window boundary, the
+    /// straddling wrap wires pages that also belong to the adjacent base windows, so `wired`
+    /// overcounts those overlapping straddle pages (same as `#1056`; no longer causes refusal
+    /// since `#1121` enforces only `wired <= wired_limit` with no per-lease wired cap).
     /// On any partial failure (#395 W06), rolls back via `evictWraps()`, which evicts every
     /// `WrapCache` span overlapping this shard (including any wraps created before the failing
     /// call, matching `deinit()`). Returns the number of wrapped buffer allocations created/reused.
