@@ -984,6 +984,49 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             };
         }
 
+        const WaveArg = enum { r0, r1, r2, r3, w0, w1, rw0 };
+        const wave_contract = blk: {
+            var kernels = std.enums.EnumArray(GraphId, []const [:0]const u8).initUndefined();
+            for (std.enums.values(GraphId)) |id| {
+                kernels.set(id, &.{bundleFor(id).fn_name_z});
+            }
+            const layout_rc = qs.op_contract.LayoutCap(GraphId).initFill(.row_contiguous);
+            break :blk qs.op_contract.OpContract(WaveArg, GraphId, void, void){
+                .args = .init(.{
+                    .r0 = .{ .role = .buffer_ro, .required = true, .rank = .at_least_1, .dtypes = .any, .dtype_as = null, .layout = layout_rc, .extent = .at_least, .in_place_with = null },
+                    .r1 = .{ .role = .buffer_ro, .required = false, .rank = .at_least_1, .dtypes = .any, .dtype_as = null, .layout = layout_rc, .extent = .at_least, .in_place_with = null },
+                    .r2 = .{ .role = .buffer_ro, .required = false, .rank = .at_least_1, .dtypes = .any, .dtype_as = null, .layout = layout_rc, .extent = .at_least, .in_place_with = null },
+                    .r3 = .{ .role = .buffer_ro, .required = false, .rank = .at_least_1, .dtypes = .any, .dtype_as = null, .layout = layout_rc, .extent = .at_least, .in_place_with = null },
+                    .w0 = .{ .role = .buffer_wo, .required = false, .rank = .at_least_1, .dtypes = .any, .dtype_as = null, .layout = layout_rc, .extent = .at_least, .in_place_with = null },
+                    .w1 = .{ .role = .buffer_wo, .required = false, .rank = .at_least_1, .dtypes = .any, .dtype_as = null, .layout = layout_rc, .extent = .at_least, .in_place_with = null },
+                    .rw0 = .{ .role = .buffer_rw, .required = false, .rank = .at_least_1, .dtypes = .any, .dtype_as = null, .layout = layout_rc, .extent = .at_least, .in_place_with = @intFromEnum(WaveArg.r0) },
+                }),
+                .kernels = kernels,
+                .dims = struct {
+                    fn check(_: *const qs.op_contract.Facts(WaveArg), _: void) qs.op_contract.Error!qs.op_contract.Need(WaveArg, void) {
+                        return .{ .dims = {}, .elems = .initFill(0) };
+                    }
+                }.check,
+            };
+        };
+
+        fn validateGraph(
+            id: GraphId,
+            ro: []const qs.Tensor,
+            wo: []const qs.Tensor,
+            rw0: ?qs.Tensor,
+        ) qs.Error!qs.op_contract.Validated(GraphId, void) {
+            var facts: qs.op_contract.Facts(WaveArg) = .initFill(null);
+            const ro_slots = [_]WaveArg{ .r0, .r1, .r2, .r3 };
+            const wo_slots = [_]WaveArg{ .w0, .w1 };
+            std.debug.assert(ro.len >= 1 and ro.len <= ro_slots.len);
+            std.debug.assert(wo.len <= wo_slots.len);
+            for (ro, 0..) |t, i| facts.set(ro_slots[i], t.facts());
+            for (wo, 0..) |t, i| facts.set(wo_slots[i], t.facts());
+            if (rw0) |t| facts.set(.rw0, t.facts());
+            return qs.op_contract.validate(&wave_contract, id, &facts, {});
+        }
+
         fn compileGraph(ctx: *qs.Context, id: GraphId) qs.Error!qs.Pipeline {
             return ctx.pipelines.getOrCompileBundle(ctx.dev, bundleFor(id));
         }
@@ -999,51 +1042,55 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
 
         pub fn encodeSiluBf16(ctx: *qs.Context, enc: *qs.Encoder, src: qs.Tensor, dst: qs.Tensor, count: u32, scale: f32) qs.Error!void {
             try validate.siluBf16(src, dst, count, scale);
+            const ticket = (try validateGraph(.silu_bf16, &.{src}, &.{}, dst)).ticket();
             const root = w2.graph_wave2_silu_bf16.single;
             const pso = try compileGraph(ctx, .silu_bf16);
             const p: w2.Wave2SiluBf16Params = .{ .total_elems = count, .scale = scale };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(src, bufSlot(root, "x_in"));
             try enc.setTensor(dst, bufSlot(root, "out_buf"));
             try enc.setValue(w2.Wave2SiluBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDivPos(count, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ ceilDivPos(count, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeHcInjActBf16(ctx: *qs.Context, enc: *qs.Encoder, raw_inj: qs.Tensor, inj_out: qs.Tensor, count: u32, scale: f32) qs.Error!void {
             try validate.hcInjActBf16(raw_inj, inj_out, count, scale);
+            const ticket = (try validateGraph(.hc_inj_act_bf16, &.{raw_inj}, &.{}, inj_out)).ticket();
             const root = w2.graph_wave2_hc_inj_act_bf16.single;
             const pso = try compileGraph(ctx, .hc_inj_act_bf16);
             const p: w2.Wave2HcInjActBf16Params = .{ .total_elems = count, .scale = scale };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(raw_inj, bufSlot(root, "x_in"));
             try enc.setTensor(inj_out, bufSlot(root, "out_buf"));
             try enc.setValue(w2.Wave2HcInjActBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDivPos(count, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ ceilDivPos(count, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeSwigluSplitBf16(ctx: *qs.Context, enc: *qs.Encoder, gate_up: qs.Tensor, act_out: qs.Tensor, m_rows: u32, inter: u32) qs.Error!void {
             const total = try validate.swigluSplitBf16(gate_up, act_out, m_rows, inter);
+            const ticket = (try validateGraph(.swiglu_split_bf16, &.{gate_up}, &.{act_out}, null)).ticket();
             const root = w2.graph_wave2_swiglu_split_bf16.single;
             const pso = try compileGraph(ctx, .swiglu_split_bf16);
             const p: w2.Wave2SwigluSplitBf16Params = .{ .total_elems = total, .inter = inter };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(gate_up, bufSlot(root, "gate_up"));
             try enc.setTensor(act_out, bufSlot(root, "out_buf"));
             try enc.setValue(w2.Wave2SwigluSplitBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeClampedSwigluBf16(ctx: *qs.Context, enc: *qs.Encoder, gate: qs.Tensor, up: qs.Tensor, out: qs.Tensor, count: u32, limit: f32) qs.Error!void {
             try validate.clampedSwigluBf16(gate, up, out, count, limit);
+            const ticket = (try validateGraph(.clamped_swiglu_bf16, &.{ gate, up }, &.{}, out)).ticket();
             const root = w2.graph_wave2_clamped_swiglu_bf16.single;
             const pso = try compileGraph(ctx, .clamped_swiglu_bf16);
             const p: w2.Wave2ClampedSwigluBf16Params = .{ .total_elems = count, .limit = limit };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(gate, bufSlot(root, "gate"));
             try enc.setTensorReadOnly(up, bufSlot(root, "up"));
             try enc.setTensor(out, bufSlot(root, "out_buf"));
             try enc.setValue(w2.Wave2ClampedSwigluBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDivPos(count, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ ceilDivPos(count, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeSharedExpertGateAddBf16(
@@ -1057,28 +1104,30 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             hidden: u32,
         ) qs.Error!void {
             const total = try validate.sharedExpertGateAddBf16(routed, shared_down, sg_logit, out, s_len, hidden);
+            const ticket = (try validateGraph(.shared_expert_gate_add_bf16, &.{ routed, shared_down, sg_logit }, &.{}, out)).ticket();
             const root = w2.graph_wave2_shared_expert_gate_add_bf16.single;
             const pso = try compileGraph(ctx, .shared_expert_gate_add_bf16);
             const p: w2.Wave2SharedExpertGateAddBf16Params = .{ .total_elems = total, .hidden = hidden };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(routed, bufSlot(root, "routed"));
             try enc.setTensorReadOnly(shared_down, bufSlot(root, "shared_down"));
             try enc.setTensorReadOnly(sg_logit, bufSlot(root, "sg_logit"));
             try enc.setTensor(out, bufSlot(root, "out_buf"));
             try enc.setValue(w2.Wave2SharedExpertGateAddBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeBroadcastRowScaleF32(ctx: *qs.Context, enc: *qs.Encoder, s_row: qs.Tensor, s_blk: qs.Tensor, m_rows: u32, nb: u32) qs.Error!void {
             const total = try validate.broadcastRowScaleF32(s_row, s_blk, m_rows, nb);
+            const ticket = (try validateGraph(.broadcast_row_scale_f32, &.{s_row}, &.{s_blk}, null)).ticket();
             const root = w2.graph_wave2_broadcast_row_scale_f32.single;
             const pso = try compileGraph(ctx, .broadcast_row_scale_f32);
             const p: w2.Wave2BroadcastRowScaleF32Params = .{ .total_elems = total, .m_rows = m_rows };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(s_row, bufSlot(root, "s_row"));
             try enc.setTensor(s_blk, bufSlot(root, "s_blk"));
             try enc.setValue(w2.Wave2BroadcastRowScaleF32Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         /// Alias for `q4_broadcast_f32` (`dst[gid] = src[gid % cols]`).
@@ -1088,14 +1137,15 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
 
         pub fn encodeBroadcastRowBf16(ctx: *qs.Context, enc: *qs.Encoder, src_row: qs.Tensor, dst: qs.Tensor, rows: u32, cols: u32) qs.Error!void {
             const total = try validate.broadcastRowBf16(src_row, dst, rows, cols);
+            const ticket = (try validateGraph(.broadcast_row_bf16, &.{src_row}, &.{dst}, null)).ticket();
             const root = w2.graph_wave2_broadcast_row_bf16.single;
             const pso = try compileGraph(ctx, .broadcast_row_bf16);
             const p: w2.Wave2BroadcastRowBf16Params = .{ .total_elems = total, .cols = cols };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(src_row, bufSlot(root, "src_row"));
             try enc.setTensor(dst, bufSlot(root, "out_buf"));
             try enc.setValue(w2.Wave2BroadcastRowBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeGdnGatesCompact(
@@ -1108,16 +1158,17 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             count: u32,
         ) qs.Error!void {
             try validate.gdnGatesCompact(a_raw, b_raw, g_out, beta_out, count);
+            const ticket = (try validateGraph(.gdn_gates_compact, &.{ a_raw, b_raw }, &.{ g_out, beta_out }, null)).ticket();
             const root = w2.graph_wave2_gdn_gates_compact.single;
             const pso = try compileGraph(ctx, .gdn_gates_compact);
             const p: w2.Wave2GdnGatesCompactParams = .{ .total_elems = count };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(a_raw, bufSlot(root, "a_raw"));
             try enc.setTensorReadOnly(b_raw, bufSlot(root, "b_raw"));
             try enc.setTensor(g_out, bufSlot(root, "g_out"));
             try enc.setTensor(beta_out, bufSlot(root, "beta_out"));
             try enc.setValue(w2.Wave2GdnGatesCompactParams, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDivPos(count, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ ceilDivPos(count, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeGdnHfGates(
@@ -1134,6 +1185,10 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             packed_ba: bool,
         ) qs.Error!void {
             const total = try validate.gdnHfGates(a_or_ba, b_sep, a_log, dt_bias, g_out, beta_out, s_len, hv, packed_ba);
+            const ticket = (if (packed_ba)
+                try validateGraph(.gdn_hf_gates, &.{ a_or_ba, a_log, dt_bias }, &.{ g_out, beta_out }, null)
+            else
+                try validateGraph(.gdn_hf_gates, &.{ a_or_ba, b_sep, a_log, dt_bias }, &.{ g_out, beta_out }, null)).ticket();
             const root = w2.graph_wave2_gdn_hf_gates.single;
             const pso = try compileGraph(ctx, .gdn_hf_gates);
             const p: w2.Wave2GdnHfGatesParams = .{
@@ -1141,7 +1196,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
                 .hv = hv,
                 .packed_ba = if (packed_ba) 1 else 0,
             };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             // When `packed_ba == true`, `a_or_ba` has `2 * s_len * hv >= s_len * hv` elements so binding it
             // to `b_sep` guarantees safe in-bounds reads without requiring a separate full-size dummy buffer.
             try enc.setTensorReadOnly(if (packed_ba) a_or_ba else b_sep, bufSlot(root, "b_sep"));
@@ -1151,33 +1206,35 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             try enc.setTensor(g_out, bufSlot(root, "g_out"));
             try enc.setTensor(beta_out, bufSlot(root, "beta_out"));
             try enc.setValue(w2.Wave2GdnHfGatesParams, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         // ── Family 2: ND Strided Layout / Transpose / Ring-Write (`StridedLayoutCore`) ──
 
         pub fn encodeTransposeBshdToBhsd(ctx: *qs.Context, enc: *qs.Encoder, src: qs.Tensor, dst: qs.Tensor, s_len: u32, n_heads: u32, d_head: u32) qs.Error!void {
             const total = try validate.transpose3dBf16(src, dst, s_len, n_heads, d_head);
+            const ticket = (try validateGraph(.transpose_bshd_to_bhsd, &.{src}, &.{dst}, null)).ticket();
             const root = w2.graph_wave2_transpose_bshd_to_bhsd.single;
             const pso = try compileGraph(ctx, .transpose_bshd_to_bhsd);
             const p: w2.Wave2TransposeBshdToBhsdParams = .{ .dim0 = s_len, .dim1 = n_heads, .dim2 = d_head };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(src, bufSlot(root, "src_buf"));
             try enc.setTensor(dst, bufSlot(root, "dst_buf"));
             try enc.setValue(w2.Wave2TransposeBshdToBhsdParams, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeTransposeBhsdToBshd(ctx: *qs.Context, enc: *qs.Encoder, src: qs.Tensor, dst: qs.Tensor, s_len: u32, n_heads: u32, d_head: u32) qs.Error!void {
             const total = try validate.transpose3dBf16(src, dst, s_len, n_heads, d_head);
+            const ticket = (try validateGraph(.transpose_bhsd_to_bshd, &.{src}, &.{dst}, null)).ticket();
             const root = w2.graph_wave2_transpose_bhsd_to_bshd.single;
             const pso = try compileGraph(ctx, .transpose_bhsd_to_bshd);
             const p: w2.Wave2TransposeBhsdToBshdParams = .{ .dim0 = s_len, .dim1 = n_heads, .dim2 = d_head };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(src, bufSlot(root, "src_buf"));
             try enc.setTensor(dst, bufSlot(root, "dst_buf"));
             try enc.setValue(w2.Wave2TransposeBhsdToBshdParams, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeAttnGateMulBhsdToBshd(
@@ -1191,51 +1248,55 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             d_head: u32,
         ) qs.Error!void {
             const total = try validate.attnGateMulBhsdToBshd(attn_bhsd, gate_bshd, out_bshd, s_len, n_heads, d_head);
+            const ticket = (try validateGraph(.attn_gate_mul_bhsd_to_bshd, &.{ attn_bhsd, gate_bshd }, &.{out_bshd}, null)).ticket();
             const root = w2.graph_wave2_attn_gate_mul_bhsd_to_bshd.single;
             const pso = try compileGraph(ctx, .attn_gate_mul_bhsd_to_bshd);
             const p: w2.Wave2AttnGateMulBhsdToBshdParams = .{ .dim0 = s_len, .dim1 = n_heads, .dim2 = d_head };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(attn_bhsd, bufSlot(root, "attn_bhsd"));
             try enc.setTensorReadOnly(gate_bshd, bufSlot(root, "gate_bshd"));
             try enc.setTensor(out_bshd, bufSlot(root, "dst_buf"));
             try enc.setValue(w2.Wave2AttnGateMulBhsdToBshdParams, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeExtractStream0Bf16(ctx: *qs.Context, enc: *qs.Encoder, h_streams: qs.Tensor, dst: qs.Tensor, s_len: u32, hc: u32, hidden: u32) qs.Error!void {
             const total = try validate.extractStream0Bf16(h_streams, dst, s_len, hc, hidden);
+            const ticket = (try validateGraph(.extract_stream0_bf16, &.{h_streams}, &.{dst}, null)).ticket();
             const root = w2.graph_wave2_extract_stream0_bf16.single;
             const pso = try compileGraph(ctx, .extract_stream0_bf16);
             const p: w2.Wave2ExtractStream0Bf16Params = .{ .dim0 = s_len, .dim1 = 1, .dim2 = hidden, .hc = hc };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(h_streams, bufSlot(root, "h_streams"));
             try enc.setTensor(dst, bufSlot(root, "dst_buf"));
             try enc.setValue(w2.Wave2ExtractStream0Bf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeWriteStream0Bf16(ctx: *qs.Context, enc: *qs.Encoder, src: qs.Tensor, h_streams: qs.Tensor, s_len: u32, hc: u32, hidden: u32) qs.Error!void {
             const total = try validate.writeStream0Bf16(src, h_streams, s_len, hc, hidden);
+            const ticket = (try validateGraph(.write_stream0_bf16, &.{src}, &.{h_streams}, null)).ticket();
             const root = w2.graph_wave2_write_stream0_bf16.single;
             const pso = try compileGraph(ctx, .write_stream0_bf16);
             const p: w2.Wave2WriteStream0Bf16Params = .{ .dim0 = s_len, .dim1 = 1, .dim2 = hidden, .hc = hc };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(src, bufSlot(root, "src_buf"));
             try enc.setTensor(h_streams, bufSlot(root, "h_streams"));
             try enc.setValue(w2.Wave2WriteStream0Bf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeHc4ExpandBf16(ctx: *qs.Context, enc: *qs.Encoder, src: qs.Tensor, dst: qs.Tensor, m_rows: u32, hc: u32, d_dim: u32) qs.Error!void {
             const total = try validate.hc4ExpandBf16(src, dst, m_rows, hc, d_dim);
+            const ticket = (try validateGraph(.hc4_expand_bf16, &.{src}, &.{dst}, null)).ticket();
             const root = w2.graph_wave2_hc4_expand_bf16.single;
             const pso = try compileGraph(ctx, .hc4_expand_bf16);
             const p: w2.Wave2Hc4ExpandBf16Params = .{ .dim0 = m_rows, .dim1 = hc, .dim2 = d_dim };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(src, bufSlot(root, "src_buf"));
             try enc.setTensor(dst, bufSlot(root, "dst_buf"));
             try enc.setValue(w2.Wave2Hc4ExpandBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeCopyTapRowsBf16(
@@ -1250,6 +1311,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             hidden: u32,
         ) qs.Error!void {
             const total = try validate.copyTapRowsBf16(src, dst, s_len, pos_offset, tap_idx, n_taps, hidden);
+            const ticket = (try validateGraph(.copy_tap_rows_bf16, &.{src}, &.{dst}, null)).ticket();
             const root = w2.graph_wave2_copy_tap_rows_bf16.single;
             const pso = try compileGraph(ctx, .copy_tap_rows_bf16);
             const p: w2.Wave2CopyTapRowsBf16Params = .{
@@ -1260,11 +1322,11 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
                 .tap_idx = tap_idx,
                 .n_taps = n_taps,
             };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(src, bufSlot(root, "src_buf"));
             try enc.setTensor(dst, bufSlot(root, "dst_buf"));
             try enc.setValue(w2.Wave2CopyTapRowsBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeDf2KvRingWriteBf16(
@@ -1281,6 +1343,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             sync_from: u32,
         ) qs.Error!void {
             const total = try validate.df2KvRingWriteBf16(src_k, src_v, dst_k, dst_v, hkv, delta, cap, d_head, sync_from);
+            const ticket = (try validateGraph(.df2_kv_ring_write_bf16, &.{ src_k, src_v }, &.{ dst_k, dst_v }, null)).ticket();
             const root = w2.graph_wave2_df2_kv_ring_write_bf16.single;
             const pso = try compileGraph(ctx, .df2_kv_ring_write_bf16);
             const p: w2.Wave2Df2KvRingWriteBf16Params = .{
@@ -1290,13 +1353,13 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
                 .cap = cap,
                 .sync_from = sync_from,
             };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(src_k, bufSlot(root, "src_buf"));
             try enc.setTensorReadOnly(src_v, bufSlot(root, "src_v"));
             try enc.setTensor(dst_k, bufSlot(root, "dst_k"));
             try enc.setTensor(dst_v, bufSlot(root, "dst_v"));
             try enc.setValue(w2.Wave2Df2KvRingWriteBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeKvGatherContiguousBf16(
@@ -1310,6 +1373,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             d_head: u32,
         ) qs.Error!void {
             const total = try validate.kvGatherContiguousBf16(src_cache, dst_contig, hkv, kv_len, cap, d_head);
+            const ticket = (try validateGraph(.kv_gather_contiguous_bf16, &.{src_cache}, &.{dst_contig}, null)).ticket();
             const root = w2.graph_wave2_kv_gather_contiguous_bf16.single;
             const pso = try compileGraph(ctx, .kv_gather_contiguous_bf16);
             const p: w2.Wave2KvGatherContiguousBf16Params = .{
@@ -1318,11 +1382,11 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
                 .dim2 = d_head,
                 .cap = cap,
             };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(src_cache, bufSlot(root, "src_cache"));
             try enc.setTensor(dst_contig, bufSlot(root, "dst_buf"));
             try enc.setValue(w2.Wave2KvGatherContiguousBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeWriteCacheRowsBf16(
@@ -1336,6 +1400,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             dim: u32,
         ) qs.Error!void {
             const total = try validate.writeCacheRowsBf16(src, dst, l_b, src_row_off, dst_pos_off, dim);
+            const ticket = (try validateGraph(.write_cache_rows_bf16, &.{src}, &.{dst}, null)).ticket();
             const root = w2.graph_wave2_write_cache_rows_bf16.single;
             const pso = try compileGraph(ctx, .write_cache_rows_bf16);
             const p: w2.Wave2WriteCacheRowsBf16Params = .{
@@ -1345,11 +1410,11 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
                 .src_row_off = src_row_off,
                 .dst_pos_off = dst_pos_off,
             };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(src, bufSlot(root, "src_buf"));
             try enc.setTensor(dst, bufSlot(root, "dst_buf"));
             try enc.setValue(w2.Wave2WriteCacheRowsBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         /// Alias for `ds41_capture_row` (`dst[0..d_dim] = src[src_row * d_dim ..]`).
@@ -1374,16 +1439,17 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             hidden: u32,
         ) qs.Error!void {
             const total = try validate.hcWriteBf16(h_cur, branch_out, inj, h_next, s_len, hc, hidden);
+            const ticket = (try validateGraph(.hc_write_bf16, &.{ h_cur, branch_out, inj }, &.{}, h_next)).ticket();
             const root = w2.graph_wave2_hc_write_bf16.single;
             const pso = try compileGraph(ctx, .hc_write_bf16);
             const p: w2.Wave2HcWriteBf16Params = .{ .dim0 = s_len, .dim1 = hc, .dim2 = hidden };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(h_cur, bufSlot(root, "h_cur"));
             try enc.setTensorReadOnly(branch_out, bufSlot(root, "branch_out"));
             try enc.setTensorReadOnly(inj, bufSlot(root, "inj"));
             try enc.setTensor(h_next, bufSlot(root, "dst_buf"));
             try enc.setValue(w2.Wave2HcWriteBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         // ── Family 3: Row-Reduction / Norm / FWHT / Activation-Quant (`RowNormQuantCore`) ──
@@ -1400,15 +1466,16 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             eps: f32,
         ) qs.Error!void {
             try validate.headRmsNormBhsd(src, norm_w, dst, s_len, n_heads, d_head, eps);
+            const ticket = (try validateGraph(.head_rmsnorm_bhsd, &.{ src, norm_w }, &.{}, dst)).ticket();
             const root = w2.graph_wave2_head_rmsnorm_bhsd.single;
             const pso = try compileGraph(ctx, .head_rmsnorm_bhsd);
             const p: w2.Wave2HeadRmsNormBhsdParams = .{ .dim0 = n_heads, .dim1 = s_len, .dim2 = d_head, .eps = eps };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(src, bufSlot(root, "src_buf"));
             try enc.setTensorReadOnly(norm_w, bufSlot(root, "norm_w"));
             try enc.setTensor(dst, bufSlot(root, "dst_buf"));
             try enc.setValue(w2.Wave2HeadRmsNormBhsdParams, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ n_heads, s_len, 1 }, .{ 32, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ n_heads, s_len, 1 }, .{ 32, 1, 1 });
         }
 
         pub fn encodeH256RotateBf16(
@@ -1420,14 +1487,15 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             k_dim: u32,
         ) qs.Error!void {
             const nb = try validate.h256RotateBf16(x_in, x_rot_out, m_rows, k_dim);
+            const ticket = (try validateGraph(.h256_rotate_bf16, &.{x_in}, &.{}, x_rot_out)).ticket();
             const root = w2.graph_wave2_h256_rotate_bf16.single;
             const pso = try compileGraph(ctx, .h256_rotate_bf16);
             const p: w2.Wave2H256RotateBf16Params = .{ .dim0 = m_rows, .dim1 = nb, .dim2 = k_dim, .eps = 0.0 };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(x_in, bufSlot(root, "x_in"));
             try enc.setTensor(x_rot_out, bufSlot(root, "x_rot_out"));
             try enc.setValue(w2.Wave2H256RotateBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ nb, m_rows, 1 }, .{ 32, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ nb, m_rows, 1 }, .{ 32, 1, 1 });
         }
 
         pub fn encodeQuantActFg32(
@@ -1441,15 +1509,16 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             floor_s: f32,
         ) qs.Error!void {
             const nb32 = try validate.quantActFg32(x_in, x_q, x_s, m_rows, k_dim, floor_s);
+            const ticket = (try validateGraph(.quant_act_fg32, &.{x_in}, &.{ x_q, x_s }, null)).ticket();
             const root = w2.graph_wave2_quant_act_fg32.single;
             const pso = try compileGraph(ctx, .quant_act_fg32);
             const p: w2.Wave2QuantActFg32Params = .{ .dim0 = m_rows, .dim1 = nb32, .dim2 = k_dim, .eps = floor_s };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensor(x_s, bufSlot(root, "x_s"));
             try enc.setTensorReadOnly(x_in, bufSlot(root, "x_in"));
             try enc.setTensor(x_q, bufSlot(root, "x_q"));
             try enc.setValue(w2.Wave2QuantActFg32Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ nb32, m_rows, 1 }, .{ 32, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ nb32, m_rows, 1 }, .{ 32, 1, 1 });
         }
 
         pub fn encodeQuantActB256f(
@@ -1463,15 +1532,16 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             floor_s: f32,
         ) qs.Error!void {
             const nb256 = try validate.quantActB256f(x_in, x_q, x_s, m_rows, k_dim, floor_s);
+            const ticket = (try validateGraph(.quant_act_b256f, &.{x_in}, &.{ x_q, x_s }, null)).ticket();
             const root = w2.graph_wave2_quant_act_b256f.single;
             const pso = try compileGraph(ctx, .quant_act_b256f);
             const p: w2.Wave2QuantActB256fParams = .{ .dim0 = m_rows, .dim1 = nb256, .dim2 = k_dim, .eps = floor_s };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensor(x_s, bufSlot(root, "x_s"));
             try enc.setTensorReadOnly(x_in, bufSlot(root, "x_in"));
             try enc.setTensor(x_q, bufSlot(root, "x_q"));
             try enc.setValue(w2.Wave2QuantActB256fParams, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ nb256, m_rows, 1 }, .{ 32, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ nb256, m_rows, 1 }, .{ 32, 1, 1 });
         }
 
         pub fn encodeHc4CollapseBf16(
@@ -1484,14 +1554,15 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             hidden: u32,
         ) qs.Error!void {
             const total = try validate.hc4CollapseBf16(h_in, dst, s_len, hc, hidden);
+            const ticket = (try validateGraph(.hc4_collapse_bf16, &.{h_in}, &.{dst}, null)).ticket();
             const root = w2.graph_wave2_hc4_collapse_bf16.single;
             const pso = try compileGraph(ctx, .hc4_collapse_bf16);
             const p: w2.Wave2Hc4CollapseBf16Params = .{ .dim0 = hc, .dim1 = s_len, .dim2 = hidden, .eps = 0.0 };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(h_in, bufSlot(root, "h_in"));
             try enc.setTensor(dst, bufSlot(root, "dst_buf"));
             try enc.setValue(w2.Wave2Hc4CollapseBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeHcGroupNormBf16(
@@ -1506,15 +1577,16 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             eps: f32,
         ) qs.Error!void {
             try validate.hcGroupNormBf16(h_in, norm_w, n4_out, s_len, hc, hidden, eps);
+            const ticket = (try validateGraph(.hc_group_norm_bf16, &.{ h_in, norm_w }, &.{}, n4_out)).ticket();
             const root = w2.graph_wave2_hc_group_norm_bf16.single;
             const pso = try compileGraph(ctx, .hc_group_norm_bf16);
             const p: w2.Wave2HcGroupNormBf16Params = .{ .dim0 = hc, .dim1 = s_len, .dim2 = hidden, .eps = eps };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(h_in, bufSlot(root, "h_in"));
             try enc.setTensorReadOnly(norm_w, bufSlot(root, "norm_w"));
             try enc.setTensor(n4_out, bufSlot(root, "n4_out"));
             try enc.setValue(w2.Wave2HcGroupNormBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ hc, s_len, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ hc, s_len, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeHcDynamicMixBf16(
@@ -1528,15 +1600,16 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             hidden: u32,
         ) qs.Error!void {
             const total = try validate.hcDynamicMixBf16(up_in, n4_in, mixed_out, s_len, hc, hidden);
+            const ticket = (try validateGraph(.hc_dynamic_mix_bf16, &.{ up_in, n4_in }, &.{mixed_out}, null)).ticket();
             const root = w2.graph_wave2_hc_dynamic_mix_bf16.single;
             const pso = try compileGraph(ctx, .hc_dynamic_mix_bf16);
             const p: w2.Wave2HcDynamicMixBf16Params = .{ .dim0 = hc, .dim1 = s_len, .dim2 = hidden, .eps = 0.0 };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(up_in, bufSlot(root, "up_in"));
             try enc.setTensorReadOnly(n4_in, bufSlot(root, "n4_in"));
             try enc.setTensor(mixed_out, bufSlot(root, "dst_buf"));
             try enc.setValue(w2.Wave2HcDynamicMixBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
     };
 }

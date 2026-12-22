@@ -11047,12 +11047,22 @@ pub fn mlx_conv1d(
 // ── Fast NN Ops: RMSNorm, RoPE, RoPE Dynamic, SDPA ───────────────────────────
 
 pub fn mlx_fast_rms_norm(res: *mlx_array, x: mlx_array, weight: mlx_array, eps: f32, s: mlx_stream) callconv(.c) c_int {
-    _ = s;
-    const xb_raw = boxFromArr(x) orelse return -1;
-    if (xb_raw.storage == .empty) return -1;
-    const wb_raw: ?*ArrayBox = if (boxFromArr(weight)) |w| (if (w.storage == .empty) null else w) else null;
-    // Stock computes in result_type(x, weight) and casts both inputs to it.
+    const xb_raw = optionalBox(x) orelse return -1;
+    // Stock MLX fast.cpp:60-89: x must have rank >= 1; optional weight must be 1-D with size x.shape[-1];
+    // result_type(x, weight) must be floating; empty x returns empty output of promoted dtype (#318).
+    if (xb_raw.tensor.ndim == 0) return failErr("mlx_fast_rms_norm: x must have at least 1 dimension");
+    const last_dim = xb_raw.tensor.shape[xb_raw.tensor.ndim - 1];
+    const wb_raw = optionalBox(weight);
+    if (wb_raw) |w| {
+        if (w.tensor.ndim != 1 or w.tensor.shape[0] != last_dim) {
+            return failErr("mlx_fast_rms_norm: weight must be 1-D with size x.shape[-1]");
+        }
+    }
     const dt = if (wb_raw) |w| dtype_rules.promote(xb_raw.tensor.dtype, w.tensor.dtype) else xb_raw.tensor.dtype;
+    if (!isFloatDType(dt)) return failErr("mlx_fast_rms_norm: unsupported non-floating dtype");
+    if (xb_raw.tensor.elemCount() == 0) {
+        return mlx_astype(res, x, fromQsDType(dt), s);
+    }
     const xc = castBox(xb_raw, dt) catch return -1;
     defer xc.release();
     const xb = ensureContiguousBox(xc) catch return -1;

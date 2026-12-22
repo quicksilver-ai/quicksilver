@@ -77,7 +77,7 @@ mlx_concatenate_axis	stock comparison	split.concat,promote.int64.uint64,promote.
 mlx_contiguous	stock comparison	mlx_contiguous,transpose.contiguous
 mlx_conv1d	stock comparison	mlx_conv1d
 mlx_copy	stock comparison	mlx_copy
-mlx_cos	stock comparison	mlx_cos
+mlx_cos	stock comparison	mlx_cos,unary.fedges.cos.float32,unary.fedges.cos.float16,unary.fedges.cos.bfloat16,unary.edges.cos.int32
 mlx_cummax_axis	stock comparison	mlx_cummax_axis
 mlx_cumsum_axis	stock comparison	mlx_cumsum_axis
 mlx_default_cpu_stream_new	stock comparison, Metal checks	-
@@ -123,7 +123,7 @@ mlx_fast_metal_kernel_config_set_thread_group	stock comparison, Metal checks	cus
 mlx_fast_metal_kernel_config_set_verbose	stock comparison, Metal checks	custom.add
 mlx_fast_metal_kernel_free	stock comparison, Metal checks	custom.add
 mlx_fast_metal_kernel_new	stock comparison, Metal checks	custom.add
-mlx_fast_rms_norm	stock comparison	rms.f32,rms.bf16,rms_mlx.f32.single_w,rms_mlx.f32.single_nw,rms_mlx.f32.multi_w,rms_mlx.f32.multi_nw,rms_mlx.f32.looped_w,omlx.rms.indexer_qk,omlx.rms.mtp_pre_fc_embedding,omlx.rms.mtp_pre_fc_hidden,omlx.rms.grouped_nw
+mlx_fast_rms_norm	stock comparison	rms.f32,rms.bf16,rms_mlx.f32.single_w,rms_mlx.f32.single_nw,rms_mlx.f32.multi_w,rms_mlx.f32.multi_nw,rms_mlx.f32.looped_w,rms_mlx.f16.single_w,rms_mlx.f16.single_nw,rms_mlx.f16.multi_w,rms_mlx.f16.multi_nw,rms_mlx.f16.full_w,rms_mlx.f16.looped_w,rms_mlx.f16.looped_nw,rms_mlx.bf16.looped_w,rms_mlx.bf16.looped_nw,omlx.rms.indexer_qk,omlx.rms.mtp_pre_fc_embedding,omlx.rms.mtp_pre_fc_hidden,omlx.rms.grouped_nw
 mlx_fast_rope	stock comparison	rope.f32,rope.bf16,rope_mlx.bf16.neox_partial,rope_mlx.bf16.trad_partial
 mlx_fast_rope_dynamic	stock comparison	dynamic.f32,dynamic.bf16,rope_dyn_mlx.bf16.neox_bcast,rope_dyn_mlx.bf16.trad_bcast,rope_dyn_mlx.bf16.neox_batch,rope_dyn_mlx.bf16.trad_batch
 mlx_fast_scaled_dot_product_attention	stock comparison	attention.f32,attention.bf16
@@ -209,7 +209,7 @@ mlx_set_memory_limit	stock comparison, Metal checks	runtime.limits
 mlx_set_wired_limit	stock comparison, Metal checks	runtime.limits
 mlx_sigmoid	stock comparison	mlx_sigmoid,omlx.compile.hc_act.prefill,omlx.compile.hc_act.last_r17,omlx.compile.hc_tail.prefill,omlx.compile.hc_tail.last_r17,omlx.compile.gdn_g_beta.prefill.g,omlx.compile.gdn_g_beta.prefill.beta,omlx.compile.gdn_g_beta.last_r2.g,omlx.compile.gdn_g_beta.last_r2.beta,omlx.compile.swiglu.shared_prefill,omlx.compile.swiglu.shared_last_r2,omlx.compile.swiglu.routed_sorted_r8,omlx.compile.swiglu.routed_unsorted_r2,omlx.compile.nax_ref_swiglu,omlx.compile.nn_silu.ple_prefill,omlx.compile.nn_silu.ple_decode,omlx.compile.nn_silu.hc_r129
 mlx_sign	stock comparison	mlx_sign
-mlx_sin	stock comparison	mlx_sin
+mlx_sin	stock comparison	mlx_sin,unary.fedges.sin.float32,unary.fedges.sin.float16,unary.fedges.sin.bfloat16,unary.edges.sin.int32
 mlx_slice	stock comparison	mlx_slice,omlx.compile.hc_tail.prefill,omlx.compile.hc_tail.last_r17
 mlx_slice_update	stock comparison	mlx_slice_update
 mlx_slice_update_dynamic	stock comparison	mlx_slice_update_dynamic
