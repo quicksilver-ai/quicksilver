@@ -232,14 +232,12 @@ const ManifestHeaderEntry = struct {
 
 const MathModeMask = struct {
     fast: bool = false,
-    relaxed: bool = false,
     precise: bool = false,
     mlx_safe: bool = false,
 
     fn fromMode(mode: c.MathMode) MathModeMask {
         return switch (mode) {
             .fast => .{ .fast = true },
-            .relaxed => .{ .relaxed = true },
             .precise => .{ .precise = true },
             .mlx_safe => .{ .mlx_safe = true },
         };
@@ -248,7 +246,6 @@ const MathModeMask = struct {
     fn unionWith(a: MathModeMask, b: MathModeMask) MathModeMask {
         return .{
             .fast = a.fast or b.fast,
-            .relaxed = a.relaxed or b.relaxed,
             .precise = a.precise or b.precise,
             .mlx_safe = a.mlx_safe or b.mlx_safe,
         };
@@ -294,7 +291,6 @@ fn writeMathModeList(w: *std.Io.Writer, mask: MathModeMask) !void {
     var first = true;
     inline for (.{
         .{ .ok = mask.fast, .name = "fast" },
-        .{ .ok = mask.relaxed, .name = "relaxed" },
         .{ .ok = mask.precise, .name = "precise" },
         .{ .ok = mask.mlx_safe, .name = "mlx_safe" },
     }) |item| {
@@ -384,7 +380,7 @@ fn emitFusionMetalUnitsModule(
     try zw.writeAll("// SPDX-License-Identifier: Apache-2.0\n");
     try zw.writeAll("// AUTO-GENERATED build-time table of generated Metal fusion units (never committed).\n");
     try zw.writeAll("// Consumed by `src/metal_units.zig` so AOT precompilation and runtime use one single list (#851).\n\n");
-    try zw.writeAll("pub const MathMode = enum { fast, precise, relaxed, mlx_safe };\n");
+    try zw.writeAll("pub const MathMode = enum { fast, precise, mlx_safe };\n");
     try zw.writeAll("pub const MetalStd = enum { metal3_2, metal4_0 };\n\n");
     try zw.writeAll("pub const UnitSpec = struct {\n");
     try zw.writeAll("    name: []const u8,\n");
@@ -970,7 +966,7 @@ test "gen_main: emitManifestTsv derives backends, metal_std, and runtime math_mo
 
     const smoke_mm = MathModeMask.fromMode(comptime c.pipelineMathMode(.fast_lossless, .smoke));
     const qwen4_mm = MathModeMask.fromMode(comptime c.pipelineMathMode(.fast_lossless, .qwen4));
-    const nax_mm = MathModeMask.fromMode(comptime c.pipelineMathMode(.mlx, .nax_int8));
+    const nax_mm = MathModeMask.fromMode(comptime c.pipelineMathMode(.mlx, .nax_bf16));
 
     var hdrs: std.ArrayList(ManifestHeaderEntry) = .empty;
     defer {
@@ -1151,10 +1147,10 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
             .nax_int8 => dev_nax_int8 += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 116), dev_qwen4);
+    try std.testing.expectEqual(@as(usize, 100), dev_qwen4);
     try std.testing.expectEqual(@as(usize, 17), dev_smoke);
     try std.testing.expectEqual(@as(usize, 31), dev_nax_bf16);
-    try std.testing.expectEqual(@as(usize, 26), dev_nax_int8);
+    try std.testing.expectEqual(@as(usize, 42), dev_nax_int8);
     try std.testing.expectEqual(ALL_DEVICE_SMOKE_GRAPHS.len, dev_qwen4 + dev_smoke + dev_nax_bf16 + dev_nax_int8);
 
     var aot_qwen4: usize = 0;
@@ -1169,10 +1165,10 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
             .nax_int8 => aot_nax_int8 += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 116), aot_qwen4);
+    try std.testing.expectEqual(@as(usize, 100), aot_qwen4);
     try std.testing.expectEqual(@as(usize, 38), aot_smoke);
     try std.testing.expectEqual(@as(usize, 31), aot_nax_bf16);
-    try std.testing.expectEqual(@as(usize, 26), aot_nax_int8);
+    try std.testing.expectEqual(@as(usize, 42), aot_nax_int8);
     try std.testing.expectEqual(ALL_PHASE1_AOT_MATRIX.len, aot_qwen4 + aot_smoke + aot_nax_bf16 + aot_nax_int8);
 }
 

@@ -20,6 +20,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const math_mode_mod = @import("math_mode");
 const fusion = @import("quickgroup_fusion");
 const kg_common = @import("quickgroup_common");
 const nax_int8_graphs = @import("nax_int8_graphs");
@@ -328,21 +329,16 @@ fn compileNvptxIr(
     src_path: []const u8,
     out_ll_path: []const u8,
 ) !void {
-    switch (math_mode) {
-        .fast => try runCmd(allocator, io, &.{
-            zig_exe, "c++", "-target", "nvptx64-cuda", "-x", "c++", "-std=c++14",
-            "-O2", "-ffreestanding", "-fno-exceptions", "-fno-rtti",
-            "-ffast-math", "-DQS_FAST_MATH=1",
-            "-S", "-emit-llvm", src_path, "-o", out_ll_path,
-        }),
-        .precise, .relaxed => try runCmd(allocator, io, &.{
-            zig_exe, "c++", "-target", "nvptx64-cuda", "-x", "c++", "-std=c++14",
-            "-O2", "-ffreestanding", "-fno-exceptions", "-fno-rtti",
-            "-DQS_REQUIRE_PRECISE=1",
-            "-S", "-emit-llvm", src_path, "-o", out_ll_path,
-        }),
-        .mlx_safe => return error.UnsupportedOperation,
-    }
+    const mm_spec = try math_mode_mod.spec(math_mode, .zig_nvptx);
+    var cmd: std.ArrayList([]const u8) = .empty;
+    defer cmd.deinit(allocator);
+    try cmd.appendSlice(allocator, &.{
+        zig_exe, "c++", "-target", "nvptx64-cuda", "-x", "c++", "-std=c++14",
+        "-O2", "-ffreestanding", "-fno-exceptions", "-fno-rtti",
+    });
+    try cmd.appendSlice(allocator, mm_spec.cli_flags);
+    try cmd.appendSlice(allocator, &.{ "-S", "-emit-llvm", src_path, "-o", out_ll_path });
+    try runCmd(allocator, io, cmd.items);
 }
 
 fn compileMetalAir(
@@ -355,23 +351,16 @@ fn compileMetalAir(
     src_path: []const u8,
     out_path: []const u8,
 ) !void {
-    const mode_flag = switch (math_mode) {
-        .fast => "-fmetal-math-mode=fast",
-        .relaxed => "-fmetal-math-mode=relaxed",
-        .precise, .mlx_safe => "-fmetal-math-mode=safe",
-    };
+    const mm_spec = try math_mode_mod.spec(math_mode, .metal_cli);
     const emit_flags: []const []const u8 = if (emit_text_ir) &.{ "-S", "-emit-llvm" } else &.{"-c"};
     const std_flag = try std.fmt.allocPrint(allocator, "-std={s}", .{metal_std});
     defer allocator.free(std_flag);
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
-    try argv.appendSlice(allocator, &.{ metal_bin, std_flag, "-O2", mode_flag });
-    switch (math_mode) {
-        .fast => try argv.append(allocator, "-DQS_FAST_MATH=1"),
-        .relaxed => {},
-        .precise => try argv.append(allocator, "-DQS_REQUIRE_PRECISE=1"),
-        .mlx_safe => try argv.appendSlice(allocator, &.{ "-DQS_REQUIRE_PRECISE=1", "-DQS_FP_CONTRACT_ON=1" }),
-    }
+    try argv.append(allocator, metal_bin);
+    try argv.append(allocator, std_flag);
+    try argv.append(allocator, "-O2");
+    try argv.appendSlice(allocator, mm_spec.cli_flags);
     try argv.appendSlice(allocator, emit_flags);
     try argv.appendSlice(allocator, &.{ src_path, "-o", out_path });
     try runCmd(allocator, io, argv.items);

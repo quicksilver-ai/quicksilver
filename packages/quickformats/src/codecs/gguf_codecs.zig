@@ -163,7 +163,7 @@ pub const GgufQ8_0Block = struct {
 
 pub fn quantizeGgufQ8_0(src: *const [32]f32) GgufQ8_0Block {
     const amax = common.finiteAmax(src);
-    const d_bits = common.f16ToBits(amax / 127.0);
+    const d_bits = common.f16ScaleToBits(amax / 127.0);
     const d = common.bitsToF16(d_bits);
     var q: [32]i8 = @splat(0);
     for (0..32) |i| q[i] = @intFromFloat(common.safeDivRoundClamp(src[i], d, -127.0, 127.0));
@@ -182,7 +182,7 @@ pub const GgufQ4_0Block = struct {
 
 pub fn quantizeGgufQ4_0(src: *const [32]f32) GgufQ4_0Block {
     const amax = common.finiteAmax(src);
-    const d_bits = common.f16ToBits(amax / 7.0);
+    const d_bits = common.f16ScaleToBits(amax / 7.0);
     const d = common.bitsToF16(d_bits);
     var qs_b: [16]u8 = @splat(0);
     for (0..16) |i| {
@@ -248,8 +248,8 @@ pub fn quantizeGgufQ4K(src: *const [256]f32) GgufQ4KBlock {
         max_sc = @max(max_sc, sub_sc[j]);
         max_mn = @max(max_mn, sub_mn[j]);
     }
-    const d_bits = common.f16ToBits(max_sc / 63.0);
-    const dm_bits = common.f16ToBits(max_mn / 63.0);
+    const d_bits = common.f16ScaleToBits(max_sc / 63.0);
+    const dm_bits = common.f16ScaleToBits(max_mn / 63.0);
     const d = common.bitsToF16(d_bits);
     const dmin = common.bitsToF16(dm_bits);
 
@@ -324,8 +324,8 @@ pub fn quantizeGgufQ5K(src: *const [256]f32) GgufQ5KBlock {
         max_sc = @max(max_sc, sub_sc[j]);
         max_mn = @max(max_mn, sub_mn[j]);
     }
-    const d_bits = common.f16ToBits(max_sc / 63.0);
-    const dm_bits = common.f16ToBits(max_mn / 63.0);
+    const d_bits = common.f16ScaleToBits(max_sc / 63.0);
+    const dm_bits = common.f16ScaleToBits(max_mn / 63.0);
     const d = common.bitsToF16(d_bits);
     const dmin = common.bitsToF16(dm_bits);
 
@@ -402,7 +402,7 @@ pub fn quantizeGgufQ6K(src: *const [256]f32) GgufQ6KBlock {
         sub_sc[g] = am / 31.0;
         max_sc = @max(max_sc, sub_sc[g]);
     }
-    const d_bits = common.f16ToBits(max_sc / 127.0);
+    const d_bits = common.f16ScaleToBits(max_sc / 127.0);
     const d = common.bitsToF16(d_bits);
 
     var out: GgufQ6KBlock = .{ .ql = @splat(0), .qh = @splat(0), .scales = @splat(0), .d_f16 = d_bits };
@@ -479,7 +479,7 @@ pub fn quantizeGgufQ3K(src: *const [256]f32) GgufQ3KBlock {
         sub_sc[g] = @max(need_neg, need_pos);
         max_sc = @max(max_sc, sub_sc[g]);
     }
-    const d_bits = common.f16ToBits(max_sc / 31.0);
+    const d_bits = common.f16ScaleToBits(max_sc / 31.0);
     const d = common.bitsToF16(d_bits);
 
     var out: GgufQ3KBlock = .{ .hmask = @splat(0), .qs = @splat(0), .scales = @splat(0), .d_f16 = d_bits };
@@ -568,8 +568,8 @@ pub fn quantizeGgufQ2K(src: *const [256]f32) GgufQ2KBlock {
         max_sc = @max(max_sc, sub_sc[g]);
         max_mn = @max(max_mn, sub_mn[g]);
     }
-    const d_bits = common.f16ToBits(max_sc / 15.0);
-    const dm_bits = common.f16ToBits(max_mn / 15.0);
+    const d_bits = common.f16ScaleToBits(max_sc / 15.0);
+    const dm_bits = common.f16ScaleToBits(max_mn / 15.0);
     const d = common.bitsToF16(d_bits);
     const dmin = common.bitsToF16(dm_bits);
 

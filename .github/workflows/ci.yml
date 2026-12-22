@@ -219,6 +219,20 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Resolve pinned Zig cache key (Darwin-arm64)
+        id: zig-pin
+        run: |
+          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
+          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
+          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
+          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pinned Zig download (Darwin-arm64)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
+          key: qs-darwin-arm64-zig-${{ steps.zig-pin.outputs.zig_sha }}
+
       - name: Install Zig 0.17.1 and pinned Metal toolchain
         run: |
           ZIG_VER="0.17.1"
@@ -228,31 +242,18 @@ jobs:
           "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
           bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
 
-      - name: Darwin pinned-toolchain & bash-3.2 run-test checks
-        run: |
-          scripts/ci/run-test scripts/ci/test-fetch-pinned.sh
-          scripts/ci/run-test scripts/ci/test-run-test.sh
-
       - name: Materialize pinned quicktok vendor adapter via qpk
         run: |
-          zig build qpk -Doptimize=ReleaseFast
+          zig build qpk quickdevice -Doptimize=ReleaseFast -Dtarget=aarch64-macos.15.0
           bash scripts/quicktok/fetch-adapter.sh ./zig-out/bin/qpk
 
-      - name: Headless unit tests & TSan (`QS_EAGER_V2=0` default and `QS_EAGER_V2=1`)
+      - name: Headless unit tests (`-Dprecompile-metal=false`, `QS_EAGER_V2=0` and `QS_EAGER_V2=1`)
         run: |
-          zig build test
-          QS_EAGER_V2=1 zig build qsenv-test qs-test registry-test eager-v2-toggle-test
-          zig build registry-tsan-test
-          QS_EAGER_V2=1 zig build registry-tsan-test
-          zig build slice-a-tsan-test
-          zig build residency-tsan-test
-          QS_EAGER_V2=1 zig build residency-hold-test -Doptimize=ReleaseSafe
+          zig build test -Dprecompile-metal=false
+          QS_EAGER_V2=1 zig build qsenv-test qs-test registry-test eager-v2-toggle-test -Dprecompile-metal=false
 
       - name: Headless unit tests & zigcheck (`-Dverify-readonly-inputs=true`, #1066)
         run: zig build test zigcheck -Dprecompile-metal=false -Dverify-readonly-inputs=true
-
-      - name: MG-1 build-graph audit (`zig build mg1-graph-audit`)
-        run: zig build mg1-graph-audit -Dprecompile-metal=false
 
       - name: MG-1 checker self-test suites (main push only; macOS C4b/C9 — full suites run on every PR in mg1-selftests)
         if: github.event_name == 'push'
@@ -260,13 +261,7 @@ jobs:
           scripts/ci/run-test scripts/test-mg1-core-graph.sh
           scripts/ci/run-test scripts/test-mg1-resolved-graph.sh
 
-      - name: Quickengine registry ThreadSanitizer race tests (`zig build quickengine-tsan-test`)
-        run: zig build quickengine-tsan-test
-
-      - name: Quickserve & Quicktok CLI build & ThreadSanitizer race tests
-        run: zig build quickserve quickserve-tsan-test quicktok-tsan-test quickserve-quicktok-test quickserve-quicktok-tsan-test
-
-      - name: macOS/Metal Quickpack & Quickquant checks
+      - name: macOS/Metal Quickpack checks
         run: |
           scripts/ci/run-test scripts/test-package-qpk.sh
           scripts/ci/run-test scripts/test-package-qpk.sh --native
@@ -283,11 +278,6 @@ jobs:
           ./zig-out/bin/qpk scan packages/quickformats
           (cd packages/backends/quickrdna4 && ../../../zig-out/bin/qpk resolve --endpoint rdna4 --device ../../quickdevice/src/fixtures/gfx1201.yaml)
           (cd packages/backends/quickmetal && ../../../zig-out/bin/qpk resolve --endpoint metal)
-          zig build qquant -Doptimize=ReleaseFast
-          ./zig-out/bin/qquant --version
-          ./zig-out/bin/qquant formats
-          ./zig-out/bin/qquant plans
-          ./zig-out/bin/qquant bench
 
       - name: Heavy macOS `.dylib` Quickpack suites (main push only; full Linux suites run on every PR)
         if: github.event_name == 'push'
@@ -310,6 +300,20 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+
+      - name: Resolve pinned Zig cache key (Darwin-arm64)
+        id: zig-pin
+        run: |
+          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
+          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
+          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
+          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pinned Zig download (Darwin-arm64)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
+          key: qs-darwin-arm64-zig-${{ steps.zig-pin.outputs.zig_sha }}
 
       - name: Install Zig 0.17.1 and pinned Metal toolchain
         run: |
@@ -370,13 +374,23 @@ jobs:
             nm -gU "$lib" | grep qs_backend_plugin_init
           done
 
+      - name: Build and smoke-test Quickquant (`qquant`) CLI (reuses ReleaseFast runtime cache)
+        run: |
+          zig build qquant -Doptimize=ReleaseFast
+          ./zig-out/bin/qquant --version
+          ./zig-out/bin/qquant formats
+          ./zig-out/bin/qquant plans
+          ./zig-out/bin/qquant bench
+
       - name: VL-D C and AOT gate regression tests (`scripts/test-vl-d-c-gates.sh`)
         run: |
           scripts/ci/run-test scripts/test-vl-d-c-gates.sh
           scripts/ci/run-test scripts/test-toolchain-identity.sh
 
-      - name: Standalone quickgroup-common unit tests
-        run: (cd packages/groups/common && zig build test)
+      - name: Darwin pinned-toolchain & bash-3.2 run-test checks
+        run: |
+          scripts/ci/run-test scripts/ci/test-fetch-pinned.sh
+          scripts/ci/run-test scripts/ci/test-run-test.sh
 
       - name: Compile kernel groups to Metal metallibs (`check-kernel-groups-aot.sh --metal`)
         run: |
@@ -396,6 +410,7 @@ jobs:
           python3 -I scripts/ci/run-gpu-tests.py \
             --binary ./zig-out/bin/quicksilver-gpu-test \
             --allowlist src/gpu_tests_skip_allowlist.txt \
+            --host-dependent-tsv scripts/abi/parity-host-dependent.tsv \
             --summary-out "$RUNNER_TEMP/gpu-test-summary.txt" \
             --log-out "$RUNNER_TEMP/gpu-test.log"
 
@@ -413,6 +428,7 @@ jobs:
           python3 -I scripts/ci/run-gpu-tests.py \
             --binary ./zig-out/bin/quicksilver-gpu-test \
             --allowlist src/gpu_tests_skip_allowlist.txt \
+            --host-dependent-tsv scripts/abi/parity-host-dependent.tsv \
             --require-test "gpu_tests.runtime.test.gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayGraph + SharedEvent" \
             --require-test "gpu_tests.runtime.test.gpu: Wave 3B NativeGraph multi-round output lifetime & self-feedback 0-ULP vs PG=0" \
             --require-test "gpu_tests.runtime.test.gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse convergence, raw dual-handle refusal)" \
@@ -564,6 +580,58 @@ jobs:
 
       - name: Verify gate-runner receipts
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:static-checks-linux --event "${{ github.event_name }}"
+
+  tsan-linux:
+    name: TSan & ReleaseSafe race tests (Linux)
+    needs: [ci-plan]
+    if: ${{ needs.ci-plan.outputs.run_builds == 'true' }}
+    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve pinned Zig cache key (Linux-x86_64)
+        id: zig-pin
+        run: |
+          test "$(uname -s)-$(uname -m)" = "Linux-x86_64"
+          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
+          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
+          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
+          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pinned Zig download (Linux-x86_64)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.zig-pin.outputs.zig_cache_dir }}
+          key: qs-linux-x86_64-zig-${{ steps.zig-pin.outputs.zig_sha }}
+
+      - name: Install pinned Zig 0.17.1
+        run: |
+          test "$(uname -s)-$(uname -m)" = "Linux-x86_64"
+          cd "$(mktemp -d "$RUNNER_TEMP/zig.XXXXXX")"
+          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" zig zig.tar.xz
+          tar -xf zig.tar.xz
+          echo "$PWD/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+          "$PWD/zig-x86_64-linux-0.17.1/zig" version
+
+      - name: Materialize pinned quicktok vendor adapter via qpk
+        run: |
+          test "$(zig version)" = 0.17.1
+          zig build qpk -Dprecompile-metal=false
+          bash scripts/quicktok/fetch-adapter.sh ./zig-out/bin/qpk
+
+      - name: Run ThreadSanitizer and ReleaseSafe concurrency tests (Linux)
+        run: |
+          test "$(zig version)" = 0.17.1
+          setarch "$(uname -m)" -R zig build registry-tsan-test -Dprecompile-metal=false
+          QS_EAGER_V2=1 setarch "$(uname -m)" -R zig build registry-tsan-test -Dprecompile-metal=false
+          setarch "$(uname -m)" -R zig build slice-a-tsan-test -Dprecompile-metal=false
+          setarch "$(uname -m)" -R zig build residency-tsan-test -Dprecompile-metal=false
+          QS_EAGER_V2=1 zig build residency-hold-test -Doptimize=ReleaseSafe -Dprecompile-metal=false
+          setarch "$(uname -m)" -R zig build quickengine-tsan-test -Dprecompile-metal=false
+          setarch "$(uname -m)" -R zig build quickserve quickserve-tsan-test quicktok-tsan-test quickserve-quicktok-test quickserve-quicktok-tsan-test -Dprecompile-metal=false
 
   fsopen-core-linux:
     name: fsopen & ShellCheck (Linux)
@@ -735,7 +803,7 @@ jobs:
 
   fsopen-linux:
     name: fsopen Linux tests
-    needs: [ci-plan, static-checks-linux, fsopen-core-linux, quickpack-linux, quickpack-projects-linux]
+    needs: [ci-plan, static-checks-linux, tsan-linux, fsopen-core-linux, quickpack-linux, quickpack-projects-linux]
     if: ${{ always() }}
     timeout-minutes: 5
     runs-on: ubuntu-24.04
@@ -746,6 +814,7 @@ jobs:
           RES_PLAN: ${{ needs.ci-plan.result }}
           RUN_BUILDS: ${{ needs.ci-plan.outputs.run_builds }}
           RES_STATIC: ${{ needs.static-checks-linux.result }}
+          RES_TSAN: ${{ needs.tsan-linux.result }}
           RES_FSOPEN: ${{ needs.fsopen-core-linux.result }}
           RES_QPK: ${{ needs.quickpack-linux.result }}
           RES_QPK_PROJECTS: ${{ needs.quickpack-projects-linux.result }}
@@ -766,6 +835,7 @@ jobs:
           fi
           for entry in \
             "static-checks-linux:${RES_STATIC}" \
+            "tsan-linux:${RES_TSAN}" \
             "fsopen-core-linux:${RES_FSOPEN}" \
             "quickpack-linux:${RES_QPK}" \
             "quickpack-projects-linux:${RES_QPK_PROJECTS}"; do

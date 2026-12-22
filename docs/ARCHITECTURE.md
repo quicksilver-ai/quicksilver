@@ -1,6 +1,6 @@
 # Quicksilver Architecture and ABI Guide
 
-**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against c0412d31 on 2026-12-22 (the qpk recipe sentence against cc360cf3, the Determinism Rules against fd33ab65). It describes the code on main, not plans. "We" is the Quicksilver maintainers. We checked the device configuration paragraph and the section 4 license and lock links against b272be84, and the backend status paragraph against 84df38f4, on 2026-12-22. We checked the `Tensor` row, the math mode rule in Precision Rules and the HSA term against da63d42b on 2026-12-22. We checked the Layer 3 operation paragraphs against 8b0c2aa6 on 2026-12-22.
+**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against c0412d31 on 2026-12-22 (the qpk recipe sentence against cc360cf3, the Determinism Rules against fd33ab65). It describes the code on main, not plans. "We" is the Quicksilver maintainers. We checked the device configuration paragraph and the section 4 license and lock links against b272be84, and the backend status paragraph against 84df38f4, on 2026-12-22. We checked the `Tensor` row, the math mode rule in Precision Rules and the HSA term against da63d42b on 2026-12-22. We checked the Layer 3 operation paragraphs against 8b0c2aa6 on 2026-12-22. We checked the backend plugins diagram link and the load checks against 994d1177 on 2026-12-22. We checked the discovery file-check sentences against d19347a2 on 2026-12-22.
 
 ## Summary
 
@@ -42,6 +42,10 @@ This table owns the "Status on main" column. The [project scope](EPIC.md#scope) 
 
 A backend plugin is a shared library that exports `qs_backend_plugin_init_v3`. The function copies a `QsBackendVTable` into a host-owned buffer. It also writes the byte count and the ABI version that the plugin was built for. [`include/quicksilver_backend.h`](../include/quicksilver_backend.h) is the contract. It defines every slot, the mandatory slots, the return codes and the call rules.
 
+The diagram shows how qpk installs a plugin, how the loader checks it and how the runtime calls it ([backend plugin packages](../packages/backends/README.md)).
+
+![Backend plugins: install with qpk, load checks, and the runtime calls through one vtable](diagrams/backend-plugins.svg)
+
 The runtime looks for plugins once per process, the first time it resolves a backend. It scans each directory in `QUICKSILVER_BACKEND_PATH`, then `.quickpack/backends/` in the working directory. [ENVIRONMENT.md](ENVIRONMENT.md) gives the variable's grammar. The loader tries only the known file names for each kind, in name order. The first plugin that loads for a kind is used. The loader skips a later plugin for the same kind with `AlreadyLoaded`.
 
 For each kind, the runtime uses the loaded plugin if there is one, and otherwise the built-in vtable. If a plugin for a kind failed to load and no other plugin of that kind loaded, the kind is poisoned. `getVTable` and `defaultVTable` then return the recorded error, and the runtime does not fall back to the built-in backend. To recover, rebuild or remove the plugin. `qs_backend_load`, `qs_backend_discover`, `qs_backend_is_loaded` and `qs_backend_name` give C callers the same loader.
@@ -51,9 +55,11 @@ For each kind, the runtime uses the loaded plugin if there is one, and otherwise
 
 `QS_BACKEND_ABI_VERSION` (`include/quicksilver_backend.h`) is the plugin ABI version. Any change to the invocation contract must bump it in the same PR. The contract includes call rules, such as who frees what, not only the struct layout. For the plugin ABI, the `abi-facts-test` build step checks only that the Zig and C layouts and constants agree. Reviewers enforce the bump for call-rule changes.
 
-The load fails with `PluginLoadFailed` if `dlopen` fails, or if the library exports neither `qs_backend_plugin_init_v3` nor the legacy `qs_backend_plugin_init`. The loader refuses a plugin with `PluginAbiMismatch` in these cases, among other checks:
+During discovery, the loader checks each candidate file before `dlopen` and records a file that fails as `PluginLoadFailed`. `scanBackendDir` in `src/backend/registry.zig` runs this check with `fsopen.checkLoadableInDir` (`packages/fsopen/src/fsopen.zig`). A direct load (`qs_backend_load`) skips that check. On both paths, `plugin_boundary.open` (`src/plugin_boundary.zig`) also checks the file before `dlopen`. The load also fails with `PluginLoadFailed` if `dlopen` fails, or if the library exports neither `qs_backend_plugin_init_v3` nor the legacy `qs_backend_plugin_init`. The loader refuses a plugin with `PluginAbiMismatch` in these cases, among other checks:
 
 - Only the legacy `qs_backend_plugin_init` symbol is present. The loader refuses it without calling it.
+- `qs_backend_plugin_init_v3` is not executable code inside the opened plugin image. The loader checks this before it calls the function (`acceptCode` in `src/plugin_boundary.zig`).
+- A non-null slot of the copied vtable is not executable code inside the opened plugin image (`acceptCode`).
 - `qs_backend_plugin_init_v3` returns non-zero or writes `out_written != sizeof(QsBackendVTable)`.
 - The reported ABI version is not `QS_BACKEND_ABI_VERSION`.
 - `struct_size` is not the host's `sizeof(QsBackendVTable)`, or the inline `name` or `version` is empty or has no NUL terminator.
@@ -163,7 +169,7 @@ Quicksilver checks numerical accuracy and repeatability before speed tuning.
 
 ### Precision Rules
 
-- `src/metal_units.zig` declares the math modes of each Metal kernel unit. For each unit in `static_units`, the first mode in its `modes` list is its safe mode, `precise` or `mlx_safe` (`primaryMode`). `mlx_safe` is `precise` with floating-point contraction on (`compileOptions`). The `get*Pso` functions in `src/ops.zig` read the safe mode through `metal_mode.runtimeMode` (`src/metal_mode.zig`). The `src/mlx_nax_*.zig` and `src/mlx_mxfp.zig` files still set their own mode, which today matches their unit. Some units also declare `fast`, such as the GEMM, NAX and microscaling floating-point (MXFP) units. Their pipelines compile with `fast` under the default `fast_lossless` order, and with the safe mode under `MathOrder.mlx`.
+- `src/backend/math_mode.zig` owns `MathMode` (`fast`, `precise`, `mlx_safe`) and its per-target compiler flag tables (`spec`, `metalCompileOptions`). `src/metal_units.zig` declares the math modes of each Metal kernel unit; for each unit in `static_units`, the first mode in its `modes` list is its safe mode, `precise` (`MTLMathModeSafe` with precise FP32 functions and contraction off) or `mlx_safe` (`MTLMathModeSafe` with fast FP32 functions and contraction on), read through `metal_units.primaryMode` (and `metal_units.elemUnitFor` in `src/mlx_compat/mlx.zig`). The `get*Pso` functions in `src/ops.zig` read that safe mode directly from `src/metal_units.zig`; the `src/mlx_nax_*.zig` and `src/mlx_mxfp.zig` files still set their own mode, which today matches their unit. Some units also declare `fast`, such as the GEMM, NAX and microscaling floating-point (MXFP) units. Their pipelines compile with `fast` under the default `fast_lossless` order, and with the safe mode under `MathOrder.mlx`.
 - Some operations promote `bfloat16` inputs to `float32` inside the kernel. They include `rmsNorm`, `softmaxAxis` (its default precise path), `sdpa` and `sigmoid`. They also include `q4G64Gemm`, `q2G64Gemm`, `bf16GemmNn` and `bf16GemmNt`. These kernels cast back to `bfloat16` on output.
 - `src/metal/qs_prelude.h` defines `bfloat16_t` overloads of common math functions for custom Metal kernels. Each overload computes in `float` and casts back.
 

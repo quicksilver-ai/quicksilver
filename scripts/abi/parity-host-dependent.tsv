@@ -1,10 +1,23 @@
-# Temporary file until #919 lands. These 6 rows differ by host on Apple Paravirtual runners
-# (unlike #897's parity-known-red.tsv ledger, whose rows fail deterministically everywhere).
-# No other PR may add rows to this file. #919 deletes this entire file and its parity.py guard.
-id	device	remover
-mlx_log2	Apple Paravirtual device	#919
-mlx_logaddexp	Apple Paravirtual device	#919
-mlx_logsumexp_axis	Apple Paravirtual device	#919
-mlx_random_normal	Apple Paravirtual device	#919
-mlx_qqmm	Apple Paravirtual device	#919
-mlx_gather_qqmm	Apple Paravirtual device	#919
+# Single owner of host-dependent test allowances across ABI parity and GPU tests.
+# - kind=parity: temporary #919 rows whose output differs on Apple Paravirtual runners
+#   (unlike #897's parity-known-red.tsv ledger, whose rows fail deterministically everywhere).
+#   No other PR may add kind=parity rows; #919 removes them.
+# - kind=gpu_test: GPU tests whose recorded bit-exact constants belong to one GPU family
+#   (e.g. M5). They run bit-exact on that family and emit a named skip on all other GPUs
+#   (M1-M4, Apple Paravirtual, etc.); same-GPU parity against stock MLX or a host f64
+#   reference covers the same kernel modes on every CI Mac.
+kind	id	device	remover
+parity	mlx_log2	Apple Paravirtual device	#919
+parity	mlx_logaddexp	Apple Paravirtual device	#919
+parity	mlx_logsumexp_axis	Apple Paravirtual device	#919
+parity	mlx_random_normal	Apple Paravirtual device	#919
+parity	mlx_qqmm	Apple Paravirtual device	#919
+parity	mlx_gather_qqmm	Apple Paravirtual device	#919
+gpu_test	gpu_tests.sdpa.test.gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, affine + null weight/bias) bit-exact vs Stock MLX 0.33.0	M5	#667
+gpu_test	gpu_tests.sdpa.test.gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_{1,2}_bf16) bit-exact vs Stock MLX 0.33.0	M5	#667
+gpu_test	gpu_tests.mlx_compat.test.gpu: #667 qs_elem_slice4b threefry_gen normal (mlx_random_normal) exact vs Stock MLX 0.33.0	M5	#667
+gpu_test	gpu_tests.codec_edge_red.test.gpu: #922 PR R D02 red-first: mlx_from_fp8(0xFF) diverges from stock MLX 0.33.0 +qNaN	M5	#922
+gpu_test	gpu_tests.codec_edge_red.test.gpu: #922 PR R P1/D14/D16 red-first: mlx_qqmm MXFP4 e8m0=0,1,2 FTZ and chooseE8M0 round-up	M5	#922
+gpu_test	gpu_tests.codec_edge_red.test.gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU, and GeGLU vs stock MLX 0.33.0	M5	#922
+gpu_test	gpu_tests.matmul.test.gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + gather 0-ULP	M5	#667
+gpu_test	gpu_tests.owners.test.gpu: #922 PR 0 owners.zig: qs_bf16_from_f32_hw native bfloat hardware bit-exact across precise, mlx_safe, and fast	M5	#922

@@ -109,7 +109,7 @@ fn getPso(dev: qs.Device, cache: *qs.PipelineCache, unit_id: qs.metal_units.Unit
     return cache.getOrCompileBundle(dev, .{
         .fn_name_z = fn_name_z,
         .msl_source = u.source,
-        .math_mode = qs.runtimeMode(unit_id),
+        .math_mode = qs.metal_units.primaryMode(unit_id),
     });
 }
 
