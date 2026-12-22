@@ -181,7 +181,13 @@ Quicksilver checks numerical accuracy and repeatability before speed tuning.
 
 ### Math Order Selection
 
-`MathOrder` (`quicksilver.MathOrder`, `QsMathOrder`) selects one of two fixed reduction orders. The default, `fast_lossless`, uses Quicksilver's own order. The `mlx` order matches MLX, for parity checks against MLX. `QUICKSILVER_MATH_ORDER` sets the default ([ENVIRONMENT.md](ENVIRONMENT.md)). `setMathOrder` (`qs_ext_set_math_order`) overrides it at run time, and `null` (`-1` in C) restores it.
+`MathOrder` (`quicksilver.MathOrder`, `QsMathOrder`) selects one of two fixed reduction orders. The default, `fast_lossless` (`0`), uses Quicksilver's own order. The `mlx` order (`1`) matches stock MLX.
+
+Every op takes the order as a parameter (`order: MathOrder`); no op reads a process setting.
+
+- The `mlx_*` ABI always passes `.mlx` (`abi_order` in `src/mlx_compat/mlx.zig`), so it gives stock MLX 0.33.0's bits whatever the process default is (#562).
+- The native API has a process default: `fast_lossless` unless `QUICKSILVER_MATH_ORDER=mlx` is set ([ENVIRONMENT.md](ENVIRONMENT.md)). `setMathOrder` (`qs_ext_set_math_order`) overrides it at run time, and `null` (`-1` in C) restores it. `llm.Step` reads the default once in `Step.begin` and passes it to every op of the step.
+- `zigcheck` rows MO-1 and MO-2 hold this: only the owners read the default, and `mlx.zig` cannot name `fast_lossless` or the `fast` compile mode.
 
 ---
 
@@ -191,7 +197,7 @@ Most directories under `packages/` are one package. A package that has a `quickp
 
 | Package | Role |
 | :--- | :--- |
-| `quickpack` (`qpk`) | YAML package manager (`quickpack.yaml`, `quickpack.lock`). It installs dependencies and backend plugins, adapts external repositories, applies patches and checks licenses. |
+| `quickpack` (`qpk`) | YAML package manager (`quickpack.yaml`, `quickpack.lock`). It installs dependencies, backend plugins and vendored packages from external repositories, applies patches and checks licenses. |
 | `quickdevice` | Probes the hardware, writes the device profile `~/.quickdevice/device.yaml`, loads and selects serving recipes, and exposes a C ABI (`packages/quickdevice/include/quickdevice.h`). |
 | `quickserve` (`qsrv`) | OpenAI-compatible HTTP server. It uses the serving recipe that `quickdevice` selects, and `qsrv recipe show` prints it. |
 | `quickengine` | A C ABI engine (`qs_engine_v1`, `mlx_serve_engine_v1`) with no `libmlx` dependency. |

@@ -32,15 +32,15 @@ Give Quickdevice a versioned profile and fixture corpus. Record the provenance o
 
 ## [Q3](https://github.com/quicksilver-ai/quicksilver/issues/42) · Install and recover
 
-Separate fetch, verification, extraction, policy checks, optional authorized build, staging and atomic activation. Restrict archive contents to staging. Keep dependency scripts disabled without explicit permission. Record the detected licenses and notices for native and adapted inputs. Run one `qpk` command at a time per project and store. Recover interrupted [generations](QUICKPACK-DESIGN.md#terms) before the next command reads project state. Protect active rollback chains during garbage collection.
+Separate fetch, verification, extraction, policy checks, optional authorized build, staging and atomic activation. Restrict archive contents to staging. Keep dependency scripts disabled without explicit permission. Record the detected licenses and notices for native and vendored inputs. Run one `qpk` command at a time per project and store. Recover interrupted [generations](QUICKPACK-DESIGN.md#terms) before the next command reads project state. Protect active rollback chains during garbage collection.
 
 **Exit** Inject interruption at every transition, disk exhaustion and simultaneous writers. Readers see one complete generation. Tampered content, denied licenses and unauthorized scripts never activate. Rollback works offline. Reclamation preserves pinned and in-use history [slots](QUICKPACK-DESIGN.md#terms).
 
 ## [Q4](https://github.com/quicksilver-ai/quicksilver/issues/43) · Prove adapters on external projects
 
-Adapt external repositories (such as `ddalcu/mlx-serve` primitives through [`adapters/mlx-serve-primitives.yaml`](../adapters/mlx-serve-primitives.yaml)) while keeping the upstream checkouts unchanged. Record the resulting manifest, lock, attribution, applied patch digests and artifact inventory.
+Install external repositories as [vendored packages](QUICKPACK-DESIGN.md#terms) through adapters (such as `ddalcu/mlx-serve` primitives through [`adapters/mlx-serve-primitives.yaml`](../adapters/mlx-serve-primitives.yaml)) while keeping the upstream checkouts unchanged. Record the resulting manifest, lock, attribution, applied patch digests and artifact inventory.
 
-**Exit** Exercise adapt, install, verify and repeat installation on clean workspaces. Compare outputs and notices. Record actual execution separately on supported hosts. An unsupported endpoint yields an actionable failure.
+**Exit** Exercise `qpk adapt`, install, verify and repeat installation on clean workspaces. Compare outputs and notices. Record actual execution separately on supported hosts. An unsupported endpoint yields an actionable failure.
 
 ## [Q5](https://github.com/quicksilver-ai/quicksilver/issues/44) · Bootstrap and release
 

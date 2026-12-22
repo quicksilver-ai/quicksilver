@@ -665,9 +665,6 @@ const mlx_dense_sdpa2_bf16 = [_]u16{
 };
 
 test "gpu: #667 qs_ops_mlx12 sigmoid_mlx_f32 bit-exact vs Stock MLX 0.33.0" {
-    defer qs.types.setMathOrder(null);
-    qs.types.setMathOrder(.mlx);
-
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     try common.requireRecordedHostFamily(
@@ -693,7 +690,7 @@ test "gpu: #667 qs_ops_mlx12 sigmoid_mlx_f32 bit-exact vs Stock MLX 0.33.0" {
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ops.sigmoid(ctx.dev, &ctx.pipelines, &enc, src.tensor, dst.tensor);
+    try qs.ops.sigmoid(ctx.dev, &ctx.pipelines, &enc, src.tensor, dst.tensor, .mlx);
     enc.end();
     _ = try cb.commitAndWait();
 
@@ -702,9 +699,6 @@ test "gpu: #667 qs_ops_mlx12 sigmoid_mlx_f32 bit-exact vs Stock MLX 0.33.0" {
 }
 
 test "gpu: #667 qs_ops_mlx12 rope_mlx + rope_dynamic_mlx (bf16 + f32, NeoX + traditional + large offset) bit-exact vs Stock MLX 0.33.0" {
-    defer qs.types.setMathOrder(null);
-    qs.types.setMathOrder(.mlx);
-
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     try common.requireRecordedHostFamily(
@@ -807,10 +801,10 @@ test "gpu: #667 qs_ops_mlx12 rope_mlx + rope_dynamic_mlx (bf16 + f32, NeoX + tra
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, x_bf_op.tensor, out_bf.tensor, 16, md.trad, md.static_base, md.static_scale, md.static_offset);
-        try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, x_f_op.tensor, out_f32.tensor, 16, md.trad, md.static_base, md.static_scale, md.static_offset);
-        try qs.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_bf_op.tensor, off_op.tensor, out_dyn_bf.tensor, 16, md.trad, md.dyn_base, md.dyn_scale);
-        try qs.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_f_op.tensor, off_op.tensor, out_dyn_f32.tensor, 16, md.trad, md.dyn_base, md.dyn_scale);
+        try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, x_bf_op.tensor, out_bf.tensor, 16, md.trad, md.static_base, md.static_scale, md.static_offset, .mlx);
+        try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, x_f_op.tensor, out_f32.tensor, 16, md.trad, md.static_base, md.static_scale, md.static_offset, .mlx);
+        try qs.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_bf_op.tensor, off_op.tensor, out_dyn_bf.tensor, 16, md.trad, md.dyn_base, md.dyn_scale, .mlx);
+        try qs.ops.ropeDynamic(ctx.dev, &ctx.pipelines, &enc, x_f_op.tensor, off_op.tensor, out_dyn_f32.tensor, 16, md.trad, md.dyn_base, md.dyn_scale, .mlx);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -823,9 +817,6 @@ test "gpu: #667 qs_ops_mlx12 rope_mlx + rope_dynamic_mlx (bf16 + f32, NeoX + tra
 }
 
 test "gpu: #667 qs_ops_mlx12 reduce_axis_mlx (small_bf16 + row_bf16, sum + mean) bit-exact vs Stock MLX 0.33.0" {
-    defer qs.types.setMathOrder(null);
-    qs.types.setMathOrder(.mlx);
-
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
@@ -887,14 +878,14 @@ test "gpu: #667 qs_ops_mlx12 reduce_axis_mlx (small_bf16 + row_bf16, sum + mean)
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_s1.tensor, o_s1_sum.tensor, 1, .sum);
-    try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_s1.tensor, o_s1_mean.tensor, 1, .mean);
-    try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_s2.tensor, o_s2_sum.tensor, 1, .sum);
-    try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_s2.tensor, o_s2_mean.tensor, 1, .mean);
-    try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_r.tensor, o_r_sum.tensor, 1, .sum);
-    try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_r.tensor, o_r_mean.tensor, 1, .mean);
-    try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_r137.tensor, o_r137_sum.tensor, 1, .sum);
-    try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_r137.tensor, o_r137_mean.tensor, 1, .mean);
+    try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_s1.tensor, o_s1_sum.tensor, 1, .sum, .mlx);
+    try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_s1.tensor, o_s1_mean.tensor, 1, .mean, .mlx);
+    try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_s2.tensor, o_s2_sum.tensor, 1, .sum, .mlx);
+    try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_s2.tensor, o_s2_mean.tensor, 1, .mean, .mlx);
+    try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_r.tensor, o_r_sum.tensor, 1, .sum, .mlx);
+    try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_r.tensor, o_r_mean.tensor, 1, .mean, .mlx);
+    try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_r137.tensor, o_r137_sum.tensor, 1, .sum, .mlx);
+    try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_r137.tensor, o_r137_mean.tensor, 1, .mean, .mlx);
     enc.end();
     _ = try cb.commitAndWait();
 
@@ -912,9 +903,6 @@ test "gpu: #667 qs_ops_mlx12 reduce_axis_mlx (small_bf16 + row_bf16, sum + mean)
 }
 
 test "gpu: #667 qs_ops_mlx12 softmax_mlx (bf16 fast, bf16 precise, f32 precise) bit-exact vs Stock MLX 0.33.0" {
-    defer qs.types.setMathOrder(null);
-    qs.types.setMathOrder(.mlx);
-
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     try common.requireRecordedHostFamily(
@@ -959,9 +947,9 @@ test "gpu: #667 qs_ops_mlx12 softmax_mlx (bf16 fast, bf16 precise, f32 precise) 
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ops.softmaxAxisPrecise(ctx.dev, &ctx.pipelines, &enc, in_bf.tensor, out_bf_fast.tensor, 1, false);
-    try qs.ops.softmaxAxisPrecise(ctx.dev, &ctx.pipelines, &enc, in_bf.tensor, out_bf_prec.tensor, 1, true);
-    try qs.ops.softmaxAxisPrecise(ctx.dev, &ctx.pipelines, &enc, in_f32.tensor, out_f32_prec.tensor, 1, true);
+    try qs.ops.softmaxAxisPrecise(ctx.dev, &ctx.pipelines, &enc, in_bf.tensor, out_bf_fast.tensor, 1, false, .mlx);
+    try qs.ops.softmaxAxisPrecise(ctx.dev, &ctx.pipelines, &enc, in_bf.tensor, out_bf_prec.tensor, 1, true, .mlx);
+    try qs.ops.softmaxAxisPrecise(ctx.dev, &ctx.pipelines, &enc, in_f32.tensor, out_f32_prec.tensor, 1, true, .mlx);
     enc.end();
     _ = try cb.commitAndWait();
 
@@ -972,9 +960,6 @@ test "gpu: #667 qs_ops_mlx12 softmax_mlx (bf16 fast, bf16 precise, f32 precise) 
 }
 
 test "gpu: #667 qs_ops_mlx12 dense_sdpa_mlx_2pass_{1,2}_bf16 (SK=4096 causal) bit-exact vs Stock MLX 0.33.0" {
-    defer qs.types.setMathOrder(null);
-    qs.types.setMathOrder(.mlx);
-
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     try common.requireRecordedHostFamily(

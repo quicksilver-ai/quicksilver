@@ -54,15 +54,13 @@ test "ENV-O L3-invalid: lookupRegistered(.hip) returns InvalidEnvValue on invali
     try std.testing.expect(std.mem.indexOf(u8, qs.lastEnvError(), qs.config.envName(.eager_v2)) != null);
 }
 
-test "ENV-O L4: getMathOrder first call honors QUICKSILVER_MATH_ORDER=mlx" {
-    try std.testing.expectEqual(qs.MathOrder.mlx, try qs.getMathOrder());
-    try std.testing.expect(try qs.isMlxMathOrder());
+test "ENV-O L4: defaultOrder first call honors QUICKSILVER_MATH_ORDER=mlx" {
+    try std.testing.expectEqual(qs.MathOrder.mlx, try qs.defaultOrder());
 }
 
-test "ENV-O L5: invalid env fails Context.init then getMathOrder returns InvalidEnvValue without panic" {
+test "ENV-O L5: invalid env fails Context.init then defaultOrder returns InvalidEnvValue without panic" {
     try std.testing.expectError(qs.Error.InvalidEnvValue, qs.Context.init(std.testing.allocator));
-    try std.testing.expectError(qs.Error.InvalidEnvValue, qs.getMathOrder());
-    try std.testing.expectError(qs.Error.InvalidEnvValue, qs.isMlxMathOrder());
+    try std.testing.expectError(qs.Error.InvalidEnvValue, qs.defaultOrder());
     try std.testing.expect(std.mem.indexOf(u8, qs.lastEnvError(), qs.config.envName(.eager_v2)) != null);
     if (comptime builtin.os.tag.isDarwin()) {
         var avail: bool = true;
