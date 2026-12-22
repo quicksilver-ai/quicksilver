@@ -13,7 +13,6 @@ const Ast = std.zig.Ast;
 const root = @import("root.zig");
 const walk = @import("walk.zig");
 const ast = @import("ast.zig");
-const tests_reached = @import("tests_reached.zig");
 const ep1 = @import("ep1.zig");
 
 pub const decodeIdent = ast.decodeIdent;
@@ -135,7 +134,6 @@ pub const RunState = struct {
     extern_owner_hits: [][]u32,
     allow_hits: [][]u32,
     computed_hits: []u32,
-    tests_reached: tests_reached.State,
     ep1_state: ep1.State,
 
     pub fn init(
@@ -206,9 +204,6 @@ pub const RunState = struct {
         errdefer allocator.free(computed_hits);
         @memset(computed_hits, 0);
 
-        var tr_state = try tests_reached.State.init(allocator, rows);
-        errdefer tr_state.deinit();
-
         var ep1_state = try ep1.State.init(allocator, rows.len);
         errdefer ep1_state.deinit(allocator);
 
@@ -220,13 +215,11 @@ pub const RunState = struct {
             .extern_owner_hits = extern_owner_hits,
             .allow_hits = allow_hits,
             .computed_hits = computed_hits,
-            .tests_reached = tr_state,
             .ep1_state = ep1_state,
         };
     }
 
     pub fn deinit(self: *RunState, allocator: std.mem.Allocator) void {
-        self.tests_reached.deinit();
         allocator.free(self.row_file_hits);
         for (self.owner_seen) |s| allocator.free(s);
         allocator.free(self.owner_seen);
@@ -252,7 +245,6 @@ pub const RunState = struct {
         computed_allow: []const root.Allow,
         report: *root.Report,
     ) !void {
-        try tests_reached.finalize(allocator, rows, &self.tests_reached, self.allow_hits, report);
         for (rows, 0..) |row, ri| {
             const scope_path = if (row.scope.len > 0 and row.scope[0].len > 0) row.scope[0] else ".";
             if (self.row_file_hits[ri] == 0) {
@@ -4159,12 +4151,9 @@ pub fn checkBytes(
             .no_error_dropping_handlers => has_no_error_dropping_handlers_rule = true,
             .no_method_on_call_result => has_no_method_on_call_result_rule = true,
             .no_raw_mul_in_len_guard => has_no_raw_mul_in_len_guard_rule = true,
-            .tests_reached => {},
             .error_path_coverage => has_ep1_rule = true,
         }
     }
-
-    try tests_reached.inspectFile(scratch, rel_path, &tree, rows, &state.tests_reached);
 
     // 5. Walk AST via `ast.children`, evaluate builtin + ZC-COMPUTED rules, then name/position/receiver/literal/rmw/untrusted_git rules.
     var walker: Walker = .{
