@@ -743,6 +743,7 @@ test "tools (git-meta I2, #516): build_dep appends git hardening after user GIT_
         .extra_env = &.{
             .{ .key = "CUSTOM_BUILD_VAR", .value = "ok" },
             .{ .key = declaration.HF_TOKEN_VAR, .value = "blocked_extra" },
+            .{ .key = "ZIG_LOCAL_CACHE_DIR", .value = "/must/be/overridden" },
         },
         .env_lookup = tools.EnvLookup.fromMap(&env_map),
     });
@@ -754,6 +755,9 @@ test "tools (git-meta I2, #516): build_dep appends git hardening after user GIT_
     defer alloc.free(dump_txt);
     try std.testing.expect(!containsKeyPrefix(dump_txt, "HF_TOKEN="));
     try std.testing.expect(containsLine(dump_txt, "CUSTOM_BUILD_VAR=ok"));
+    const expected_local_cache = try std.fmt.allocPrint(alloc, "ZIG_LOCAL_CACHE_DIR={s}/zig-local-cache", .{scratch_home});
+    defer alloc.free(expected_local_cache);
+    try std.testing.expect(containsLine(dump_txt, expected_local_cache));
     try std.testing.expect(containsKeyPrefix(dump_txt, "GIT_CEILING_DIRECTORIES="));
     // 1 user entry + 4 appended qpk hardening entries = 5.
     try std.testing.expect(containsLine(dump_txt, "GIT_CONFIG_COUNT=5"));

@@ -9961,6 +9961,347 @@ test "#953 §1: DependencyTargetUnsupported fires directly after expectOnly even
     try std.testing.expectError(error.DependencyTargetUnsupported, manifest.Manifest.parseFromYaml(alloc, bad_yaml));
 }
 
+test "quickpack.license (#1021): SPDX expression parser honors parens, AND>OR precedence, WITH exceptions, and fails closed" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Exact #1021 repro: `(MIT OR Apache-2.0) AND GPL-3.0-only` MUST classify as strong_copyleft
+    //    and be refused both under default policy and under `deny: [GPL-3.0]`.
+    try std.testing.expectEqual(
+        license.LicenseCategory.strong_copyleft,
+        license.classifySpdx("(MIT OR Apache-2.0) AND GPL-3.0-only"),
+    );
+
+    var m_deny = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: spdx-deny-app
+        \\  version: 0.1.0
+        \\licenses:
+        \\  deny: [GPL-3.0]
+        \\
+    );
+    defer m_deny.deinit();
+    const deny_pol = &m_deny.license_policy.?;
+    try std.testing.expect(deny_pol.isExplicitlyDenied("(MIT OR Apache-2.0) AND GPL-3.0-only"));
+    try std.testing.expect(!deny_pol.isExplicitlyDenied("MIT OR (Apache-2.0 AND GPL-3.0-only)"));
+    try std.testing.expect(!deny_pol.isExplicitlyDenied("(MIT AND Apache-2.0) OR GPL-3.0-only"));
+    try std.testing.expect(deny_pol.isExplicitlyDenied("GPL-3.0-only AND (MIT OR Apache-2.0)"));
+
+    // 2. AND binds tighter than OR without parens: `MIT OR Apache-2.0 AND GPL-3.0-only` == `MIT OR (Apache-2.0 AND GPL-3.0-only)`.
+    try std.testing.expectEqual(
+        license.LicenseCategory.permissive,
+        license.classifySpdx("MIT OR Apache-2.0 AND GPL-3.0-only"),
+    );
+    try std.testing.expectEqual(
+        license.LicenseCategory.permissive,
+        license.classifySpdx("GPL-3.0-only AND Apache-2.0 OR MIT"),
+    );
+    try std.testing.expectEqual(
+        license.LicenseCategory.strong_copyleft,
+        license.classifySpdx("MIT AND GPL-3.0-only"),
+    );
+    try std.testing.expectEqual(
+        license.LicenseCategory.permissive,
+        license.classifySpdx("MIT OR GPL-3.0-only"),
+    );
+
+    // 3. Nested parentheses and WITH exceptions.
+    try std.testing.expectEqual(
+        license.LicenseCategory.strong_copyleft,
+        license.classifySpdx("((MIT OR (Apache-2.0 WITH LLVM-exception)) AND (BSD-3-Clause AND GPL-2.0-only WITH Classpath-exception-2.0))"),
+    );
+    try std.testing.expectEqual(
+        license.LicenseCategory.permissive,
+        license.classifySpdx("((MIT OR (Apache-2.0 WITH LLVM-exception)) OR (BSD-3-Clause AND GPL-3.0-only))"),
+    );
+    try std.testing.expect(deny_pol.isExplicitlyDenied("((MIT OR (Apache-2.0 WITH LLVM-exception)) AND (BSD-3-Clause AND GPL-3.0-or-later))"));
+
+    // 4. allow list checks with parens, AND>OR, WITH exceptions, and legacy `/`.
+    var m_allow = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: spdx-allow-app
+        \\  version: 0.1.0
+        \\licenses:
+        \\  allow: [MIT, Apache-2.0]
+        \\
+    );
+    defer m_allow.deinit();
+    const allow_pol = &m_allow.license_policy.?;
+    try std.testing.expect(!allow_pol.isExplicitlyAllowed("(MIT OR Apache-2.0) AND GPL-3.0-only"));
+    try std.testing.expect(allow_pol.isExplicitlyAllowed("(MIT OR GPL-3.0-only) AND (Apache-2.0 WITH LLVM-exception)"));
+    try std.testing.expect(allow_pol.isExplicitlyAllowed("MIT/Apache-2.0"));
+    try std.testing.expect(!allow_pol.isExplicitlyAllowed("(MIT/Apache-2.0) AND BSD-3-Clause"));
+
+    // 5. Malformed expressions fail closed (unknown_or_missing, not allowed, denied when deny non-empty).
+    for ([_][]const u8{
+        "",
+        "()",
+        "(MIT OR Apache-2.0",
+        "MIT OR Apache-2.0)",
+        "MIT AND",
+        "OR MIT",
+        "(MIT) GPL-3.0-only",
+        "MIT WITH",
+    }) |bad| {
+        try std.testing.expectEqual(license.LicenseCategory.unknown_or_missing, license.classifySpdx(bad));
+        try std.testing.expect(!allow_pol.isExplicitlyAllowed(bad));
+        try std.testing.expect(deny_pol.isExplicitlyDenied(bad));
+    }
+
+    // 6. End-to-end checkPackageLicense refusal on `(MIT OR Apache-2.0) AND GPL-3.0-only` under default and deny policy.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+    try tmp.dir.createDirPath(io, "pkg_paren_gpl");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "pkg_paren_gpl/quickpack.yaml",
+        .data = "package:\n  name: paren-gpl\n  version: 0.1.0\n  license: \"(MIT OR Apache-2.0) AND GPL-3.0-only\"\n",
+    });
+    const pkg_dir = try std.fmt.allocPrint(alloc, "{s}/pkg_paren_gpl", .{root});
+    defer alloc.free(pkg_dir);
+    var dir_h = try store_mod.Dir.openPath(alloc, pkg_dir);
+    defer dir_h.close();
+    var rep_default = try license.checkPackageLicense(alloc, io, &dir_h, true, null);
+    defer rep_default.deinit();
+    try std.testing.expect(rep_default.blocked);
+    var rep_deny = try license.checkPackageLicense(alloc, io, &dir_h, true, deny_pol);
+    defer rep_deny.deinit();
+    try std.testing.expect(rep_deny.blocked);
+    try std.testing.expect(std.mem.indexOf(u8, rep_deny.block_reason.?, "deny") != null);
+}
+
+test "quickpack.license (#1018): mlx-serve LICENSE+LICENSE-APACHE-2.0+NOTICE fingerprints MIT, synthesizes MIT AND Apache-2.0, and deduplicates Attribution without Apache boilerplate" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const mlx_serve_license =
+        \\MIT License
+        \\
+        \\Copyright (c) 2026 David Dalcu
+        \\
+        \\Permission is hereby granted, free of charge, to any person obtaining a copy
+        \\of this software and associated documentation files (the "Software"), to deal
+        \\in the Software without restriction, including without limitation the rights
+        \\to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+        \\copies of the Software, and to permit persons to whom the Software is
+        \\furnished to do so, subject to the following conditions:
+        \\
+        \\The above copyright notice and this permission notice shall be included in all
+        \\copies or substantial portions of the Software.
+        \\
+        \\---
+        \\Third-party components are licensed under the Apache License, Version 2.0
+        \\(see LICENSE-APACHE-2.0 and NOTICE).
+        \\
+    ;
+    const apache_full =
+        \\Apache License
+        \\Version 2.0, January 2004
+        \\http://www.apache.org/licenses/
+        \\
+        \\2. Grant of Copyright License. Subject to the terms and conditions of
+        \\this License, each Contributor hereby grants to You a perpetual license.
+        \\
+        \\APPENDIX: How to apply the Apache License to your work.
+        \\
+        \\   Copyright [yyyy] [name of copyright owner]
+        \\
+        \\   Licensed under the Apache License, Version 2.0 (the "License");
+        \\
+    ;
+    const notice_text =
+        \\mlx-serve
+        \\Copyright (c) 2026 David Dalcu
+        \\
+        \\This product includes software from Apple Inc.:
+        \\Copyright (c) 2023-2025 Apple Inc.
+        \\
+    ;
+
+    // Bug 1: LICENSE starting with MIT License and cross-referencing Apache 2.0 must fingerprint as MIT.
+    try std.testing.expectEqualStrings("MIT", license.fingerprintLicenseText(mlx_serve_license).?);
+    try std.testing.expectEqualStrings("Apache-2.0", license.fingerprintLicenseText(apache_full).?);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+    try tmp.dir.createDirPath(io, "store/libs/mlx_serve_tok");
+    try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/mlx_serve_tok/LICENSE", .data = mlx_serve_license });
+    try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/mlx_serve_tok/LICENSE-APACHE-2.0", .data = apache_full });
+    try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/mlx_serve_tok/NOTICE", .data = notice_text });
+
+    const pkg_dir = try std.fmt.allocPrint(alloc, "{s}/store/libs/mlx_serve_tok", .{root});
+    defer alloc.free(pkg_dir);
+    var pkg_h = try store_mod.Dir.openPath(alloc, pkg_dir);
+    defer pkg_h.close();
+
+    // Bug 2: LICENSE (MIT) + LICENSE-APACHE-2.0 (Apache-2.0) + NOTICE is conjunctive `MIT AND Apache-2.0`,
+    // NOT Rust-style dual-licensed `MIT OR Apache-2.0`.
+    var rep = try license.checkPackageLicense(alloc, io, &pkg_h, true, null);
+    defer rep.deinit();
+    try std.testing.expect(!rep.blocked);
+    try std.testing.expectEqualStrings("MIT AND Apache-2.0", rep.primary_license.?);
+    try std.testing.expectEqual(license.LicenseCategory.permissive, rep.primary_category);
+
+    // Bug 3: generateNotices emits ONE deduplicated `- Attribution:` heading per package and
+    // omits Apache-2.0's `Copyright [yyyy] [name of copyright owner]` template and prose lines.
+    const store_path = try std.fmt.allocPrint(alloc, "{s}/store", .{root});
+    defer alloc.free(store_path);
+    var st = try store_mod.Store.openRoot(alloc, store_path);
+    defer st.close();
+    const d0 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const entries = [_]license.NoticeEntryInput{.{
+        .name = "mlx_serve_tok",
+        .kind = "libs",
+        .source = "github",
+        .resolved = "git+https://github.com/ddalcu/mlx-serve.git",
+        .commit = "7b4bd09900000000000000000000000000000000",
+        .sha256 = manifest.TREE_DIGEST_PREFIX ++ d0,
+    }};
+    const md = try license.generateNotices(alloc, io, &st, "quicktok", "0.1.0", &entries);
+    defer alloc.free(md);
+
+    try std.testing.expect(std.mem.indexOf(u8, md, "| `mlx_serve_tok` | `-` | `MIT AND Apache-2.0` | direct |") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "- SPDX License: `MIT AND Apache-2.0`") != null);
+
+    // Exactly ONE `- Attribution:` heading in the generated notices.
+    const first_attr = std.mem.indexOf(u8, md, "- Attribution:\n") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOfPos(u8, md, first_attr + 1, "- Attribution:\n") == null);
+
+    // Attribution section keeps deduplicated real copyrights and drops boilerplate/prose.
+    const notice_heading = std.mem.indexOf(u8, md, "\n### NOTICE") orelse return error.TestUnexpectedResult;
+    const attr_block = md[first_attr..notice_heading];
+    try std.testing.expect(std.mem.indexOf(u8, attr_block, "  - Copyright (c) 2026 David Dalcu\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, attr_block, "  - Copyright (c) 2023-2025 Apple Inc.\n") != null);
+    // David Dalcu appears in both LICENSE and NOTICE; must be deduplicated to 1 line.
+    const first_dalcu = std.mem.indexOf(u8, attr_block, "Copyright (c) 2026 David Dalcu").?;
+    try std.testing.expect(std.mem.indexOfPos(u8, attr_block, first_dalcu + 1, "Copyright (c) 2026 David Dalcu") == null);
+    // Apache-2.0 appendix template and license prose clauses must be excluded from Attribution.
+    try std.testing.expect(std.mem.indexOf(u8, attr_block, "[yyyy]") == null);
+    try std.testing.expect(std.mem.indexOf(u8, attr_block, "name of copyright owner") == null);
+    try std.testing.expect(std.mem.indexOf(u8, attr_block, "above copyright notice") == null);
+    try std.testing.expect(std.mem.indexOf(u8, attr_block, "Grant of Copyright License") == null);
+}
+
+test "quickpack.license (#1021 R2): policy rules parse through SpdxParser (tab-separated WITH matches; compound policy entry refused)" {
+    const alloc = std.testing.allocator;
+
+    // 1. Tab-separated `WITH` in `licenses.deny` must match `GPL-2.0 WITH Classpath-exception-2.0`.
+    var m_tab = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: tab-deny-app
+        \\  version: 0.1.0
+        \\licenses:
+        \\  deny: ["GPL-2.0\tWITH\tClasspath-exception-2.0"]
+        \\
+    );
+    defer m_tab.deinit();
+    const tab_pol = &m_tab.license_policy.?;
+    try std.testing.expect(tab_pol.isExplicitlyDenied("GPL-2.0 WITH Classpath-exception-2.0"));
+    try std.testing.expect(!tab_pol.isExplicitlyDenied("GPL-2.0"));
+
+    // 2. Compound allow/deny policy entries must be refused with InvalidLicensePolicy at parse time.
+    try std.testing.expectError(error.InvalidLicensePolicy, manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: bad-deny-app
+        \\  version: 0.1.0
+        \\licenses:
+        \\  deny: ["GPL-3.0 OR AGPL-3.0"]
+        \\
+    ));
+    try std.testing.expectError(error.InvalidLicensePolicy, manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: bad-allow-app
+        \\  version: 0.1.0
+        \\licenses:
+        \\  allow: ["MIT AND Apache-2.0"]
+        \\
+    ));
+    try std.testing.expectError(error.InvalidLicensePolicy, manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: bad-with-app
+        \\  version: 0.1.0
+        \\licenses:
+        \\  deny: ["MIT WITH"]
+        \\
+    ));
+}
+
+test "quickpack.license (R2): Rust crate with LICENSE + LICENSE-MIT + LICENSE-APACHE stays MIT OR Apache-2.0, unparseable deny reason, and (C)/comment copyright attribution" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+
+    // 1. Rust crate layout: generic LICENSE ("either of MIT or Apache-2.0") + LICENSE-MIT + LICENSE-APACHE -> MIT OR Apache-2.0.
+    try tmp.dir.createDirPath(io, "store/libs/rust_dual_with_generic");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "store/libs/rust_dual_with_generic/LICENSE",
+        .data = "Licensed under either of Apache License, Version 2.0 or MIT license, at your option.\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "store/libs/rust_dual_with_generic/LICENSE-MIT",
+        .data = "MIT License\n\n(C) Copyright 2026 IBM Corp.\n/* Copyright 2025 Acme Labs */\nPermission is hereby granted, free of charge, to any person obtaining a copy.\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "store/libs/rust_dual_with_generic/LICENSE-APACHE",
+        .data = "Apache License\nVersion 2.0, January 2004\nhttp://www.apache.org/licenses/\n",
+    });
+
+    const rust_path = try std.fmt.allocPrint(alloc, "{s}/store/libs/rust_dual_with_generic", .{root});
+    defer alloc.free(rust_path);
+    var rust_rep = try license.checkPackageLicenseAt(alloc, io, rust_path, true, null);
+    defer rust_rep.deinit();
+    try std.testing.expect(!rust_rep.blocked);
+    try std.testing.expectEqualStrings("MIT OR Apache-2.0", rust_rep.primary_license.?);
+
+    // Verify `(C) Copyright` and `/* Copyright` lines are preserved in `- Attribution:`.
+    const store_path = try std.fmt.allocPrint(alloc, "{s}/store", .{root});
+    defer alloc.free(store_path);
+    var st = try store_mod.Store.openRoot(alloc, store_path);
+    defer st.close();
+    const inputs = [_]license.NoticeEntryInput{.{
+        .name = "rust_dual_with_generic",
+        .kind = "libs",
+        .source = "path",
+        .resolved = "path:rust_dual_with_generic",
+        .version = "1.0.0",
+        .license = rust_rep.primary_license,
+        .sha256 = "sha256-tree-v2:0000000000000000000000000000000000000000000000000000000000000000",
+    }};
+    const md = try license.generateNotices(alloc, io, &st, "app", "0.1.0", &inputs);
+    defer alloc.free(md);
+    try std.testing.expect(std.mem.indexOf(u8, md, "  - (C) Copyright 2026 IBM Corp.\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "  - /* Copyright 2025 Acme Labs */\n") != null);
+
+    // 2. Unparseable expression with non-empty deny list fails closed with a parse-error reason.
+    try tmp.dir.createDirPath(io, "store/libs/unparseable_pkg");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "store/libs/unparseable_pkg/package.json",
+        .data = "{\"name\":\"unparseable_pkg\",\"license\":\"Apache 2.0\"}\n",
+    });
+    var m_deny = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: deny-app
+        \\  version: 0.1.0
+        \\licenses:
+        \\  deny: [GPL-3.0]
+        \\
+    );
+    defer m_deny.deinit();
+    const bad_path = try std.fmt.allocPrint(alloc, "{s}/store/libs/unparseable_pkg", .{root});
+    defer alloc.free(bad_path);
+    var bad_rep = try license.checkPackageLicenseAt(alloc, io, bad_path, true, &m_deny.license_policy.?);
+    defer bad_rep.deinit();
+    try std.testing.expect(bad_rep.blocked);
+    try std.testing.expect(std.mem.indexOf(u8, bad_rep.block_reason.?, "could not be parsed") != null);
+}
+
 test {
     std.testing.refAllDecls(scanner);
     std.testing.refAllDecls(semver);

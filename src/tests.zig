@@ -229,7 +229,8 @@ test "replay: command recording, inline bytes pool, and patch slot bounds" {
         .math_mode = .fast,
     };
     var b = g.beginCmd();
-    try b.bindBuffer(0, @ptrFromInt(0x2000), 512);
+    const buf_t = try qs.Tensor.initContiguous(@ptrFromInt(0x2000), 512, null, &.{16}, .float32);
+    try b.bindTensor(0, buf_t);
     const param: u32 = 42;
     try b.bindBytes(1, std.mem.asBytes(&param));
     try b.bindPatchSlot(2, 0);
@@ -5311,7 +5312,8 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         var rec_enc: qs.Encoder = .{ .vt = &Counting.vt, .raw = null };
         try rec_enc.attachRecorder(&graph);
         try rec_enc.bindPipeline(tt, pso);
-        try rec_enc.setBuffer(dummy_buf, 0, 0);
+        const rec_t = try qs.Tensor.initContiguous(dummy_buf, 0, null, &.{4}, .float32);
+        try rec_enc.setTensor(rec_t, 0);
         try rec_enc.launchThreadgroups(tt, .{ 2, 1, 1 }, .{ 32, 1, 1 });
         rec_enc.end();
         try std.testing.expectEqual(@as(usize, 0), Counting.calls);
@@ -5690,7 +5692,8 @@ test "Area 4 Slice C (#392 F01-F04, F11): translated qs_metal.h facts & qs_encod
         var fake_stream_val: u8 = 0;
         const pso: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&fake_pso_val), .max_tg_threads = 256, .simd_width = 32, .static_tg_memory_bytes = null, .math_mode = .fast };
         var cmd_b = graph.beginCmd();
-        try cmd_b.bindBuffer(0, @ptrCast(&fake_buf_val), 0);
+        const fake_t = try qs.Tensor.initContiguous(@ptrCast(&fake_buf_val), 0, null, &.{4}, .float32);
+        try cmd_b.bindTensor(0, fake_t);
         try cmd_b.finish(pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, false, false);
 
             const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&fake_stream_val) };
@@ -10195,7 +10198,7 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
     // Direction D (live patch alias guard + B2/B4 replayWithMode refusal):
     // Capture 3 patch inputs (`in_count = 3`: slot 0 written, slot 1 read, slot 2 unused trailing).
     // Replaying with a short `patch_tensors` slice (`len = 2 < n_in = 3`) MUST still catch live
-    // patch aliasing in BOTH `hasUnmodeledPatchAlias` and `replayWithMode`:
+    // patch aliasing in BOTH `checkLive`/`checkLiveQuiet` and `replayWithMode`:
     // - `.scheduled` refuses any unmodeled alias (same handle or overlapping host range), killing
     //   the `replay.zig` `.scheduled` gate mutant.
     // - On `.metal`, `.every_cmd` STILL refuses two distinct handles over overlapping host ranges
@@ -10233,8 +10236,9 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
 
         // `in_count = 3` (trailing slot 2 unused) to test short `patch_tensors.len < n_in`.
-        const patch_bufs = [_]?*anyopaque{ h_whole, h_disjoint, null };
-        var sched = try graph.scheduleConcurrentGraphWithPatchBufs(&allocs, cap_raw, 3, &patch_bufs, true);
+        const empty_t: qs.Tensor = .{};
+        const cap_patches = [_]qs.Tensor{ t_whole, t_disjoint, empty_t };
+        var sched = try graph.scheduleConcurrentGraphWithPatches(&allocs, cap_raw, &cap_patches, true);
         defer sched.deinit(std.testing.allocator);
         try std.testing.expectEqual(@as(u32, 1), sched.n_waves);
 
@@ -10243,13 +10247,16 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
         var live_cuda: qs.Encoder = .{ .vt = &FakeVt.cuda_vt, .raw = null };
         try live_cuda.attachRecorder(&sink_cuda);
         // Disjoint live inputs (short slice len=2 < n_in=3) -> allowed and replays cleanly.
-        try std.testing.expect(!graph.hasUnmodeledPatchAlias(&.{ t_whole, t_disjoint }));
+        try graph.checkLiveQuiet(&.{ t_whole, t_disjoint }, .scheduled, .cuda);
         try graph.replayWithMode(&live_cuda, &.{ t_whole, t_disjoint }, .scheduled);
         try std.testing.expectEqual(@as(usize, 2), sink_cuda.cmdCount());
 
         // Live alias via overlapping host spans (short slice len=2 < n_in=3) -> refused in `.scheduled`.
         sink_cuda.clear();
-        try std.testing.expect(graph.hasUnmodeledPatchAlias(&.{ t_whole, t_slice }));
+        try std.testing.expectError(
+            qs.Error.UnsupportedOperation,
+            graph.checkLiveQuiet(&.{ t_whole, t_slice }, .scheduled, .cuda),
+        );
         try std.testing.expectError(
             qs.Error.UnsupportedOperation,
             graph.replayWithMode(&live_cuda, &.{ t_whole, t_slice }, .scheduled),
@@ -10290,8 +10297,9 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
         try enc.setTensor(out1, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
 
-        const patch_bufs = [_]?*anyopaque{ h_whole, h_disjoint, null };
-        var sched = try graph.scheduleConcurrentGraphWithPatchBufs(&allocs, cap_raw, 3, &patch_bufs, true);
+        const empty_t: qs.Tensor = .{};
+        const cap_patches = [_]qs.Tensor{ t_whole, t_disjoint, empty_t };
+        var sched = try graph.scheduleConcurrentGraphWithPatches(&allocs, cap_raw, &cap_patches, true);
         defer sched.deinit(std.testing.allocator);
 
         var sink_metal = qs.ReplayGraph.init(std.testing.allocator);
@@ -10320,12 +10328,12 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
         try std.testing.expectEqual(@as(usize, 0), sink_metal.cmdCount());
     }
     {
-        // B5 (written patch slot vs read-only external `.buffer` binding — kills `any_patch_written`
-        // filter mutant in `ExternalAliasMap.build`): capture 1 written patch input (`t_disjoint`)
-        // alongside 1 static read-only external binding (`t_slice`). Because `any_patch_written` is
-        // true, the RO external binding stays in `sched_ext_entries`, so replaying with a live patch
-        // that overlaps `t_slice` MUST return `UnsupportedOperation` in `.scheduled` (same or
-        // distinct handle) AND on Metal in `.every_cmd` when the live handle differs (`h_whole != h_slice`).
+        // B5 (written patch slot vs read-only external `.buffer` binding): capture 1 written patch
+        // input (`t_disjoint`) alongside 1 static read-only external binding (`t_slice`). Because
+        // all external bindings are retained in `sched_ext_ranged`/`sched_ext_by_buf`, replaying
+        // with a live patch that overlaps `t_slice` MUST return `UnsupportedOperation` in
+        // `.scheduled` (same or distinct handle) AND on Metal in `.every_cmd` when the live handle
+        // differs (`h_whole != h_slice`).
         var graph = qs.ReplayGraph.init(std.testing.allocator);
         defer graph.deinit();
         var enc: qs.Encoder = .{ .vt = &FakeVt.metal_vt, .raw = null };
@@ -10346,8 +10354,8 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
         try enc.setTensor(out1, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
 
-        const patch_bufs = [_]?*anyopaque{h_disjoint};
-        var sched = try graph.scheduleConcurrentGraphWithPatchBufs(&allocs, cap_raw, 1, &patch_bufs, true);
+        const cap_patches = [_]qs.Tensor{t_disjoint};
+        var sched = try graph.scheduleConcurrentGraphWithPatches(&allocs, cap_raw, &cap_patches, true);
         defer sched.deinit(std.testing.allocator);
         try std.testing.expectEqual(@as(u32, 1), sched.n_waves);
 
@@ -10357,13 +10365,16 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
         try live_metal.attachRecorder(&sink_metal);
 
         // Control: disjoint live patch replays cleanly.
-        try std.testing.expect(!graph.hasUnmodeledPatchAlias(&.{t_disjoint}));
+        try graph.checkLiveQuiet(&.{t_disjoint}, .scheduled, .metal);
         try graph.replayWithMode(&live_metal, &.{t_disjoint}, .scheduled);
         try std.testing.expectEqual(@as(usize, 2), sink_metal.cmdCount());
 
         // Same-handle overlap against RO external (`t_slice`): `.scheduled` refuses, `.every_cmd` succeeds.
         sink_metal.clear();
-        try std.testing.expect(graph.hasUnmodeledPatchAlias(&.{t_slice}));
+        try std.testing.expectError(
+            qs.Error.UnsupportedOperation,
+            graph.checkLiveQuiet(&.{t_slice}, .scheduled, .metal),
+        );
         try std.testing.expectError(
             qs.Error.UnsupportedOperation,
             graph.replayWithMode(&live_metal, &.{t_slice}, .scheduled),
@@ -10375,7 +10386,10 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
         // Distinct-handle overlapping span (`t_whole`, `h_whole != h_slice`) against RO external (`t_slice`):
         // MUST refuse in BOTH `.scheduled` AND `.every_cmd` on Metal!
         sink_metal.clear();
-        try std.testing.expect(graph.hasUnmodeledPatchAlias(&.{t_whole}));
+        try std.testing.expectError(
+            qs.Error.UnsupportedOperation,
+            graph.checkLiveQuiet(&.{t_whole}, .scheduled, .metal),
+        );
         try std.testing.expectError(
             qs.Error.UnsupportedOperation,
             graph.replayWithMode(&live_metal, &.{t_whole}, .scheduled),
@@ -10652,6 +10666,372 @@ test "#858 PR 3: DeviceInfo.skuTier unifies mlx_nax_gemm, mlx_nax_qmm, mlx_nax_s
         try std.testing.expectEqual(tc.want_sdpa_tgs, qs.mlx_nax_sdpa.targetTgsForInfo(info_nm));
         try std.testing.expectEqual(tc.want_2pass_1024, qs.mlx.shouldUseMlxSdpa2Pass(info_nm, 8, 8, 1024));
         try std.testing.expectEqual(tc.want_2pass_blocks_16k, qs.mlx.mlxSdpa2PassBlocks(info_nm, 8, 1, 16384));
+    }
+}
+
+test "replay: binding-metadata C-R4 post-schedule output patch slot live alias refusal" {
+    const StubVt = struct {
+        const metal_vt = qs.backend.stubVTable(.metal);
+        const cuda_vt = qs.backend.stubVTable(.cuda);
+    };
+    const ticket = qs.op_contract.mintTestTicket();
+    var host_mem: [4096]u8 align(16) = @splat(0);
+    var host_other: [4096]u8 align(16) = @splat(0);
+    const cap_raw: *anyopaque = @ptrFromInt(0x7100_0000);
+    const h_out: *anyopaque = @ptrFromInt(0x7200_0000);
+    const h_other: *anyopaque = @ptrFromInt(0x7300_0000);
+    const h_ext: *anyopaque = @ptrFromInt(0x7400_0000);
+    const pso_metal: qs.Pipeline = .{
+        .vt = &StubVt.metal_vt,
+        .raw = @ptrFromInt(0xA100),
+        .max_tg_threads = 1024,
+        .simd_width = 32,
+        .static_tg_memory_bytes = null,
+        .math_mode = .fast,
+    };
+    const pso_cuda: qs.Pipeline = .{
+        .vt = &StubVt.cuda_vt,
+        .raw = @ptrFromInt(0xA200),
+        .max_tg_threads = 1024,
+        .simd_width = 32,
+        .static_tg_memory_bytes = null,
+        .math_mode = .fast,
+    };
+    const allocs = [_]qs.replay.ArenaAlloc{
+        .{ .old_off = 0, .size = 256 },
+    };
+
+    // Case 1 (C-R4): scheduled with in_count=1, then arena output becomes post-schedule patch 1.
+    // Live patch 0 is an offset view into live patch 1 -> replayWithMode(.scheduled) MUST refuse.
+    {
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var enc: qs.Encoder = .{ .vt = &StubVt.cuda_vt, .raw = null };
+        try enc.attachRecorder(&graph);
+
+        var p0_cap = try qs.Tensor.initContiguous(h_other, 0, &host_other, &.{64}, .float32);
+        p0_cap.patch_id = 0;
+        const cap_out = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
+
+        enc.setPipeline(pso_cuda);
+        try enc.setTensorReadOnly(p0_cap, 0);
+        try enc.setTensor(cap_out, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        const cap_patches = [_]qs.Tensor{p0_cap};
+        var sched = try graph.scheduleConcurrentGraphWithPatches(&allocs, cap_raw, &cap_patches, true);
+        defer sched.deinit(std.testing.allocator);
+
+        // Convert cap_raw output binding into post-schedule patch slot 1 via core `toPatch`.
+        const cap_base: qs.replay.SlotBinding.Base = .{ .raw = cap_raw, .host_ptr = null, .off = 0 };
+        for (graph.bindings.items) |*b| {
+            if (b.kind == .buffer and b.bind_buf == cap_raw) {
+                b.toPatch(1, cap_base);
+            }
+        }
+
+        const t_out = try qs.Tensor.initContiguous(h_out, 0, &host_mem, &.{128}, .float32);
+        const t_view_of_out = try qs.Tensor.initContiguous(h_out, 64, host_mem[64..].ptr, &.{64}, .float32);
+        var sink = qs.ReplayGraph.init(std.testing.allocator);
+        defer sink.deinit();
+        var live_enc: qs.Encoder = .{ .vt = &StubVt.cuda_vt, .raw = null };
+        try live_enc.attachRecorder(&sink);
+        try std.testing.expectError(
+            qs.Error.UnsupportedOperation,
+            graph.checkLiveQuiet(&.{ t_view_of_out, t_out }, .scheduled, .cuda),
+        );
+        try std.testing.expectError(
+            qs.Error.UnsupportedOperation,
+            graph.replayWithMode(&live_enc, &.{ t_view_of_out, t_out }, .scheduled),
+        );
+    }
+
+    // Case 2 (DirectSession in_count=0): scheduled with in_count=0 reading static external RO
+    // binding; post-schedule output patch slot 0 aliases that external binding -> MUST refuse.
+    {
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var enc: qs.Encoder = .{ .vt = &StubVt.metal_vt, .raw = null };
+        try enc.attachRecorder(&graph);
+
+        const t_ext = try qs.Tensor.initContiguous(h_ext, 0, &host_mem, &.{64}, .float32);
+        const cap_out = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
+
+        enc.setPipeline(pso_metal);
+        try enc.setTensorReadOnly(t_ext, 0);
+        try enc.setTensor(cap_out, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        var sched = try graph.scheduleConcurrentGraph(&allocs, cap_raw, 0, true);
+        defer sched.deinit(std.testing.allocator);
+
+        const cap_base: qs.replay.SlotBinding.Base = .{ .raw = cap_raw, .host_ptr = null, .off = 0 };
+        for (graph.bindings.items) |*b| {
+            if (b.kind == .buffer and b.bind_buf == cap_raw) {
+                b.toPatch(0, cap_base);
+            }
+        }
+
+        const t_out_dual = try qs.Tensor.initContiguous(h_out, 0, &host_mem, &.{64}, .float32);
+        const t_out_safe = try qs.Tensor.initContiguous(h_other, 0, &host_other, &.{64}, .float32);
+        var sink = qs.ReplayGraph.init(std.testing.allocator);
+        defer sink.deinit();
+        var live_enc: qs.Encoder = .{ .vt = &StubVt.metal_vt, .raw = null };
+        try live_enc.attachRecorder(&sink);
+        // Safe disjoint output -> passes checkLiveQuiet and replays cleanly.
+        try graph.checkLiveQuiet(&.{t_out_safe}, .scheduled, .metal);
+        try graph.replayWithMode(&live_enc, &.{t_out_safe}, .scheduled);
+        try std.testing.expectEqual(@as(usize, 1), sink.cmdCount());
+        // Same-handle overlap against RO external binding -> refused in .scheduled.
+        try std.testing.expectError(
+            qs.Error.UnsupportedOperation,
+            graph.replayWithMode(&live_enc, &.{t_ext}, .scheduled),
+        );
+        // Distinct-handle overlapping host range on Metal -> refused even in .every_cmd.
+        try std.testing.expectError(
+            qs.Error.UnsupportedOperation,
+            graph.replayWithMode(&live_enc, &.{t_out_dual}, .every_cmd),
+        );
+    }
+}
+
+test "replay: binding-metadata P-W1a/P-W1b resolvePatch, Moves exact span parity, and D6 recorder refusal" {
+    const StubVt = struct {
+        const metal_vt = qs.backend.stubVTable(.metal);
+    };
+    const ticket = qs.op_contract.mintTestTicket();
+    var host_a: [4096]u8 align(16) = @splat(0);
+    var host_b: [4096]u8 align(16) = @splat(0);
+    var host_c: [4096]u8 align(16) = @splat(0);
+    const cap_raw: *anyopaque = @ptrFromInt(0x8100_0000);
+    const tmpl_raw: *anyopaque = @ptrFromInt(0x8100_1000);
+    const h1: *anyopaque = @ptrFromInt(0x8200_0000);
+    const h2: *anyopaque = @ptrFromInt(0x8300_0000);
+    const h3: *anyopaque = @ptrFromInt(0x8400_0000);
+    const pso_metal: qs.Pipeline = .{
+        .vt = &StubVt.metal_vt,
+        .raw = @ptrFromInt(0xB100),
+        .max_tg_threads = 1024,
+        .simd_width = 32,
+        .static_tg_memory_bytes = null,
+        .math_mode = .fast,
+    };
+    const allocs = [_]qs.replay.ArenaAlloc{
+        .{ .old_off = 0, .size = 256 },
+        .{ .old_off = 256, .size = 256 },
+    };
+
+    // P-W1a: record patch binding from capture tensor at host A, resolvePatch onto written live
+    // tensor at host B through handle H1, add a read binding through handle H2 over B, schedule
+    // with in_count=0 -> MUST refuse with UnsupportedOperation (Metal dual-handle over B).
+    {
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var enc: qs.Encoder = .{ .vt = &StubVt.metal_vt, .raw = null };
+        try enc.attachRecorder(&graph);
+
+        var p0_cap = try qs.Tensor.initContiguous(h1, 0, &host_a, &.{64}, .float32);
+        p0_cap.patch_id = 0;
+        const cap_out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
+        const t_read_b_h2 = try qs.Tensor.initContiguous(h2, 0, &host_b, &.{64}, .float32);
+        const cap_out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
+
+        enc.setPipeline(pso_metal);
+        try enc.setTensor(p0_cap, 0);
+        try enc.setTensor(cap_out0, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        enc.setPipeline(pso_metal);
+        try enc.setTensorReadOnly(t_read_b_h2, 0);
+        try enc.setTensor(cap_out1, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        // Verify patch binding stores zero absolute host range before resolvePatch.
+        try std.testing.expectEqual(qs.replay.BindingKind.patch_tensor, graph.bindings.items[0].kind);
+        try std.testing.expectEqual(@as(usize, 0), graph.bindings.items[0].host_lo);
+        try std.testing.expectEqual(@as(usize, 0), graph.bindings.items[0].host_hi);
+        try std.testing.expectEqual(@as(usize, 256), graph.bindings.items[0].span_len);
+
+        const t_live_b_h1 = try qs.Tensor.initContiguous(h1, 64, host_b[64..].ptr, &.{64}, .float32);
+        try graph.bindings.items[0].resolvePatch(t_live_b_h1);
+
+        try std.testing.expectError(
+            qs.Error.UnsupportedOperation,
+            graph.scheduleConcurrentGraph(&allocs, cap_raw, 0, true),
+        );
+        try std.testing.expect(graph.last_alias_conflict != null);
+    }
+
+    // P-W1b: capture patch at host A, resolvePatch to disjoint live host B (H1), plus a written
+    // binding through handle H3 over host A -> MUST pass (old capture address A is NOT retained).
+    {
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var enc: qs.Encoder = .{ .vt = &StubVt.metal_vt, .raw = null };
+        try enc.attachRecorder(&graph);
+
+        var p0_cap = try qs.Tensor.initContiguous(h1, 0, &host_a, &.{64}, .float32);
+        p0_cap.patch_id = 0;
+        const cap_out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
+        const t_write_a_h3 = try qs.Tensor.initContiguous(h3, 0, &host_a, &.{64}, .float32);
+        const cap_out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
+
+        enc.setPipeline(pso_metal);
+        try enc.setTensor(p0_cap, 0);
+        try enc.setTensor(cap_out0, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        enc.setPipeline(pso_metal);
+        try enc.setTensor(t_write_a_h3, 0);
+        try enc.setTensor(cap_out1, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        const t_live_b_h1 = try qs.Tensor.initContiguous(h1, 0, &host_b, &.{64}, .float32);
+        try graph.bindings.items[0].resolvePatch(t_live_b_h1);
+
+        var sched = try graph.scheduleConcurrentGraph(&allocs, cap_raw, 0, true);
+        defer sched.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(u32, 1), sched.n_waves);
+        try std.testing.expect(graph.last_alias_conflict == null);
+    }
+
+    // Moves: verify `fromTensor`, `relocate` (including through a null-host template), `toPatch`,
+    // and `resolvePatch` produce the EXACT `Tensor.hostByteSpan()` at every destination for
+    // contiguous, positive-strided, and negative-strided views!
+    {
+        // 1. Positive-strided 2D view: shape [4, 8], strides [32, 1], f32 -> span_back=0, span_len=(3*32+8)*4=416.
+        var t_strided = try qs.Tensor.initContiguous(h1, 128, host_a[128..].ptr, &.{ 4, 8 }, .float32);
+        t_strided.strides[0] = 32;
+        t_strided.strides[1] = 1;
+        var b = try qs.replay.SlotBinding.fromTensor(0, true, t_strided);
+        const want_a = t_strided.hostByteSpan().?;
+        try std.testing.expectEqual(want_a.lo, b.host_lo);
+        try std.testing.expectEqual(want_a.hi, b.host_hi);
+        try std.testing.expectEqual(@as(usize, 0), b.span_back);
+        try std.testing.expectEqual(@as(usize, 416), b.span_len);
+
+        // Relocate -> template (host_ptr == null) -> host_b at offset 256.
+        b.relocate(
+            .{ .raw = h1, .host_ptr = host_a[64..].ptr, .off = 64 },
+            .{ .raw = tmpl_raw, .host_ptr = null, .off = 0 },
+        );
+        try std.testing.expectEqual(@as(?*anyopaque, tmpl_raw), b.bind_buf);
+        try std.testing.expectEqual(@as(usize, 64), b.offset_or_len);
+        try std.testing.expectEqual(@as(usize, 0), b.host_lo);
+        try std.testing.expectEqual(@as(usize, 0), b.host_hi);
+
+        b.relocate(
+            .{ .raw = tmpl_raw, .host_ptr = null, .off = 0 },
+            .{ .raw = h2, .host_ptr = host_b[256..].ptr, .off = 256 },
+        );
+        var want_b_t = try qs.Tensor.initContiguous(h2, 320, host_b[320..].ptr, &.{ 4, 8 }, .float32);
+        want_b_t.strides[0] = 32;
+        want_b_t.strides[1] = 1;
+        const want_b = want_b_t.hostByteSpan().?;
+        try std.testing.expectEqual(@as(?*anyopaque, h2), b.bind_buf);
+        try std.testing.expectEqual(@as(usize, 320), b.offset_or_len);
+        try std.testing.expectEqual(want_b.lo, b.host_lo);
+        try std.testing.expectEqual(want_b.hi, b.host_hi);
+
+        // 2. Negative-stride view: toPatch -> resolvePatch onto host_c.
+        var t_neg = try qs.Tensor.initContiguous(h2, 512, host_b[512..].ptr, &.{4}, .float32);
+        t_neg.strides[0] = -4; // elements at 0, -4, -8, -12 -> neg_bytes=48, pos_bytes=4, span_len=52.
+        var bn = try qs.replay.SlotBinding.fromTensor(1, false, t_neg);
+        try std.testing.expectEqual(@as(usize, 48), bn.span_back);
+        try std.testing.expectEqual(@as(usize, 52), bn.span_len);
+        bn.toPatch(2, .{ .raw = h2, .host_ptr = host_b[448..].ptr, .off = 448 });
+        try std.testing.expectEqual(qs.replay.BindingKind.patch_tensor, bn.kind);
+        try std.testing.expectEqual(@as(u16, 2), bn.patch_id);
+        try std.testing.expectEqual(@as(usize, 64), bn.offset_or_len);
+        try std.testing.expectEqual(@as(usize, 0), bn.host_lo);
+        try std.testing.expectEqual(@as(usize, 0), bn.host_hi);
+
+        const live_c = try qs.Tensor.initContiguous(h3, 256, host_c[256..].ptr, &.{128}, .float32);
+        try bn.resolvePatch(live_c);
+        var want_c_t = try qs.Tensor.initContiguous(h3, 320, host_c[320..].ptr, &.{4}, .float32);
+        want_c_t.strides[0] = -4;
+        const want_c = want_c_t.hostByteSpan().?;
+        try std.testing.expectEqual(@as(?*anyopaque, h3), bn.bind_buf);
+        try std.testing.expectEqual(@as(usize, 320), bn.offset_or_len);
+        try std.testing.expectEqual(want_c.lo, bn.host_lo);
+        try std.testing.expectEqual(want_c.hi, bn.host_hi);
+    }
+
+    // D6: setBuffer / setBufferHeld / setBufferFromReplay MUST refuse with UnsupportedOperation
+    // whenever a recorder is attached.
+    {
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var rec_enc: qs.Encoder = .{ .vt = &StubVt.metal_vt, .raw = null };
+        try rec_enc.attachRecorder(&graph);
+        var hc: qs.HoldContext = .{};
+        const DummyDrop = struct {
+            fn drop(_: *qs.Hold) void {}
+        };
+        var dummy_hold = qs.Hold.init(DummyDrop.drop, &hc);
+        try std.testing.expectError(qs.Error.UnsupportedOperation, rec_enc.setBuffer(h1, 0, 0));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, rec_enc.setBufferHeld(h1, &dummy_hold, 0, 0));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, rec_enc.setBufferFromReplay(h1, 0, 0));
+    }
+
+    // Binary-search sorted external table: many disjoint RO weights + nested enclosing slice
+    // (exercises `upperBoundExtHostLo` + `prefix_max_hi` backward walk + `findScheduledExtBuf`).
+    {
+        var big_arena: [4096]u8 align(16) = @splat(0);
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var enc: qs.Encoder = .{ .vt = &StubVt.metal_vt, .raw = null };
+        try enc.attachRecorder(&graph);
+
+        // Bind an enclosing weight slice at [0..2048), a short slice at [128..192) on another
+        // handle (sorts after `t_enclosing` with `host_hi < 1024`, so `prefix_max_hi[1] == 2048`
+        // is strictly required for the backward walk on query `[1024..1088)` to reach index 0),
+        // AND many disjoint 64B weight slices at [2048..3584).
+        const h_big: *anyopaque = @ptrFromInt(0x8500_0000);
+        const t_enclosing = try qs.Tensor.initContiguous(h_big, 0, &big_arena, &.{512}, .float32);
+        const h_short: *anyopaque = @ptrFromInt(0x8580_0000);
+        const t_short = try qs.Tensor.initContiguous(h_short, 0, big_arena[128..].ptr, &.{16}, .float32);
+        const cap_out = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{16}, .float32);
+        enc.setPipeline(pso_metal);
+        try enc.setTensorReadOnly(t_enclosing, 0);
+        try enc.setTensorReadOnly(t_short, 1);
+        try enc.setTensor(cap_out, 2);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        for (0..12) |wi| {
+            const off = 2048 + wi * 128;
+            const wh: *anyopaque = @ptrFromInt(0x8600_0000 + wi * 0x100);
+            const wt = try qs.Tensor.initContiguous(wh, 0, big_arena[off..].ptr, &.{16}, .float32);
+            enc.setPipeline(pso_metal);
+            try enc.setTensorReadOnly(wt, 0);
+            try enc.setTensor(cap_out, 1);
+            try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+        }
+
+        var sched = try graph.scheduleConcurrentGraph(&allocs, cap_raw, 0, true);
+        defer sched.deinit(std.testing.allocator);
+
+        // Post-schedule output overlapping interior of `t_enclosing` [1024..1088) -> MUST refuse.
+        const t_hit_enc = try qs.Tensor.initContiguous(h1, 0, big_arena[1024..].ptr, &.{16}, .float32);
+        try std.testing.expectError(
+            qs.Error.UnsupportedOperation,
+            graph.checkLiveQuiet(&.{t_hit_enc}, .scheduled, .metal),
+        );
+        // Post-schedule output in gap [2048+64..2048+128) (between weight 0 and weight 1) -> MUST pass.
+        const t_gap = try qs.Tensor.initContiguous(h1, 0, big_arena[2048 + 64 ..].ptr, &.{16}, .float32);
+        try graph.checkLiveQuiet(&.{t_gap}, .scheduled, .metal);
+        // Post-schedule output hitting weight 7 at [2048+7*128..+64) -> MUST refuse.
+        const t_hit_w7 = try qs.Tensor.initContiguous(h1, 0, big_arena[2048 + 7 * 128 ..].ptr, &.{16}, .float32);
+        try std.testing.expectError(
+            qs.Error.UnsupportedOperation,
+            graph.checkLiveQuiet(&.{t_hit_w7}, .scheduled, .metal),
+        );
+        // Non-ranged same-handle overlap against `h_big` -> MUST refuse via `findScheduledExtBuf`.
+        const t_handle_only = try qs.Tensor.initContiguous(h_big, 0, null, &.{16}, .float32);
+        try std.testing.expectError(
+            qs.Error.UnsupportedOperation,
+            graph.checkLiveQuiet(&.{t_handle_only}, .scheduled, .metal),
+        );
     }
 }
 

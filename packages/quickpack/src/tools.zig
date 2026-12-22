@@ -361,7 +361,7 @@ pub const Args = struct {
     build_cmd: ?[]const u8 = null,
     /// Zig CLI arguments (`zig_build_runtime`).
     zig_args: []const []const u8 = &.{},
-    /// Scratch HOME/TMPDIR path (`build_dep`, `zig_build_runtime`).
+    /// Scratch HOME/TMPDIR/ZIG_LOCAL_CACHE_DIR root path (`build_dep`, `zig_build_runtime`).
     build_home: ?[]const u8 = null,
     /// qpk-owned `ZIG_GLOBAL_CACHE_DIR` (`zig_build_runtime`).
     zig_global_cache_dir: ?[]const u8 = null,
@@ -495,18 +495,30 @@ const GIT_UNTRUSTED_ARGV_FLAGS = [_][]const u8{
 
 const GIT_PUBLISH_ARGV_FLAGS = [_][]const u8{
     "--no-replace-objects",
-    "-c", "core.hooksPath=/dev/null",
-    "-c", "core.attributesFile=/dev/null",
-    "-c", "init.templateDir=",
-    "-c", "core.fsmonitor=false",
-    "-c", "core.autocrlf=false",
-    "-c", "safe.bareRepository=explicit",
-    "-c", "filter.lfs.smudge=",
-    "-c", "filter.lfs.process=",
-    "-c", "filter.lfs.clean=",
-    "-c", "filter.lfs.required=false",
-    "-c", "tag.gpgSign=false",
-    "-c", "gpg.program=",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.attributesFile=/dev/null",
+    "-c",
+    "init.templateDir=",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.autocrlf=false",
+    "-c",
+    "safe.bareRepository=explicit",
+    "-c",
+    "filter.lfs.smudge=",
+    "-c",
+    "filter.lfs.process=",
+    "-c",
+    "filter.lfs.clean=",
+    "-c",
+    "filter.lfs.required=false",
+    "-c",
+    "tag.gpgSign=false",
+    "-c",
+    "gpg.program=",
 };
 
 fn resolveCeilingDirAlloc(allocator: Allocator, raw: []const u8) Error![]u8 {
@@ -666,6 +678,9 @@ fn buildChildEnv(
             if (args.build_home) |h| {
                 try env.put("HOME", h);
                 try env.put("TMPDIR", h);
+                const local_cache = try std.fmt.allocPrint(allocator, "{s}/zig-local-cache", .{h});
+                defer allocator.free(local_cache);
+                try env.put("ZIG_LOCAL_CACHE_DIR", local_cache);
             }
             if (args.zig_global_cache_dir) |zcache| {
                 try env.put("ZIG_GLOBAL_CACHE_DIR", zcache);
@@ -824,8 +839,8 @@ fn killHardAndReap(child: *std.process.Child, io: std.Io, own_pgid: bool) void {
 fn termToStatus(term: std.process.Child.Term) Status {
     return switch (term) {
         .exited => |code| .{ .exited = code },
-        .signal => |sig| .{ .signaled = @intFromEnum(sig) },
-        .stopped => |sig| .{ .stopped = @intFromEnum(sig) },
+        .signal => |sig| .{ .signaled = @backingInt(sig) },
+        .stopped => |sig| .{ .stopped = @backingInt(sig) },
         .unknown => |raw| .{ .unknown = raw },
     };
 }
@@ -857,8 +872,8 @@ fn waitWithDeadline(child: *std.process.Child, io: std.Io, deadline_ns: ?i96, ow
             child.id = null;
             const u_status: u32 = @bitCast(raw_status);
             if (std.posix.W.IFEXITED(u_status)) return .{ .exited = std.posix.W.EXITSTATUS(u_status) };
-            if (std.posix.W.IFSIGNALED(u_status)) return .{ .signaled = @intFromEnum(std.posix.W.TERMSIG(u_status)) };
-            if (std.posix.W.IFSTOPPED(u_status)) return .{ .stopped = @intFromEnum(std.posix.W.STOPSIG(u_status)) };
+            if (std.posix.W.IFSIGNALED(u_status)) return .{ .signaled = @backingInt(std.posix.W.TERMSIG(u_status)) };
+            if (std.posix.W.IFSTOPPED(u_status)) return .{ .stopped = @backingInt(std.posix.W.STOPSIG(u_status)) };
             return .{ .unknown = u_status };
         }
         if (wres < 0) {

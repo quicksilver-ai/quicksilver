@@ -79,7 +79,7 @@ The submission layer would also write a failure record with these fields: the st
 
 The submission layer would keep ticket mechanics behind the existing synchronous MLX calls. It would reject unsupported options explicitly. It would check device features and pipeline limits before dispatch. If a kernel needs a feature that the device lacks, the layer would use a fallback kernel that does not need that feature. If no fallback kernel exists, it would return an unsupported-operation error.
 
-**Code today:** [METAL-API.md](METAL-API.md#symbol-tables) owns the per-symbol scope. [MLX-COVERAGE.tsv](MLX-COVERAGE.tsv) records the C and Zig signatures. No document gives the per-symbol stream, dtype, broadcasting, view and error semantics. `MathOrder` ([types.zig](../src/types.zig)) has the values `fast_lossless` (the default) and `mlx` (the MLX-matching reduction order).
+**Code today:** [METAL-API.md](METAL-API.md#symbol-tables) owns the per-symbol scope. [MLX-COVERAGE.tsv](MLX-COVERAGE.tsv) records the C and Zig signatures. Neither file states the per-symbol stream, dtype, broadcasting, view and error semantics. `MathOrder` ([types.zig](../src/types.zig)) has the values `fast_lossless` (the default) and `mlx` (the MLX-matching reduction order).
 
 The proposal would add these checks:
 

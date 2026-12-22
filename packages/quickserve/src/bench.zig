@@ -324,7 +324,7 @@ pub const WarmupMode = enum {
 pub const SHORT_WARMUP_MAX_TOKENS: u32 = 16;
 
 pub const BenchOptions = struct {
-    sampling_defaults: openai.SamplingDefaults = .{},
+    sampling_defaults: qe.Sampling = .{},
     warmup: WarmupMode = .full,
     clock: diag.Clock = diag.Clock.monotonic(),
     footprint: diag.FootprintReader = diag.FootprintReader.system(),

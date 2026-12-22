@@ -10,6 +10,7 @@
 //!   engine request, and waits under `self.mu` until all worker threads exit before returning.
 
 const std = @import("std");
+const qe = @import("quickengine");
 const engine_host = @import("engine_host.zig");
 const stream_bridge = @import("stream_bridge.zig");
 const diag = @import("diag.zig");
@@ -29,7 +30,7 @@ pub const ServerConfig = struct {
     max_connections: u32 = DEFAULT_MAX_CONNECTIONS,
     max_body_bytes: usize = DEFAULT_MAX_BODY_BYTES,
     api_key: ?[]const u8 = null,
-    sampling_defaults: openai.SamplingDefaults = .{},
+    sampling_defaults: qe.Sampling = .{},
     chat_template: tokenizer.TemplateStatus = .unavailable,
     diag_clock: diag.Clock = diag.Clock.monotonic(),
     diag_footprint: diag.FootprintReader = diag.FootprintReader.system(),

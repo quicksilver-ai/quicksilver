@@ -233,13 +233,21 @@ pub const Tensor = struct {
         return self.elemCount() * self.dtype.byteSize();
     }
 
-    /// Physical host virtual byte interval `[lo, hi)` (`lo < hi`) spanned by all addressable
-    /// elements of `self` (handling contiguous, strided, broadcast stride-0, 0-D scalar, and
-    /// negative-stride views). Returns `null` if `host_ptr == null` or the tensor has 0 elements.
-    pub fn hostByteSpan(self: Tensor) ?HostByteRange {
-        const hp = self.host_ptr orelse return null;
+    pub const RelativeByteSpan = struct {
+        /// Bytes addressable strictly before the view's start pointer (non-zero for negative strides).
+        back: usize,
+        /// Bytes addressable at and strictly after the view's start pointer (at least `elem_bytes`).
+        fwd: usize,
+        /// Total addressable byte span length (`back +| fwd`), covering all elements.
+        len: usize,
+    };
+
+    /// Relative byte span `(back, fwd, len)` around the view's start address (`host_ptr` /
+    /// `byte_offset`), covering all addressable elements across contiguous, strided, broadcast,
+    /// 0-D, and negative-stride views. Returns `null` if `ndim > MAX_DIMS`,
+    /// `dtype.byteSize() == 0`, or any dimension is `<= 0`.
+    pub fn relativeByteSpan(self: Tensor) ?RelativeByteSpan {
         if (self.ndim > MAX_DIMS) return null;
-        const base: usize = @intFromPtr(hp);
         const elem_bytes = self.dtype.byteSize();
         if (elem_bytes == 0) return null;
         var min_neg_elems: u64 = 0;
@@ -250,17 +258,35 @@ pub const Tensor = struct {
             if (dim_len == 1) continue;
             const span: i128 = @as(i128, dim_len - 1) * @as(i128, self.strides[i]);
             if (span >= 0) {
-                const u: u64 = std.math.cast(u64, span) orelse return .{ .lo = 0, .hi = std.math.maxInt(usize) };
+                const u: u64 = std.math.cast(u64, span) orelse return .{
+                    .back = std.math.maxInt(usize),
+                    .fwd = std.math.maxInt(usize),
+                    .len = std.math.maxInt(usize),
+                };
                 max_pos_elems = max_pos_elems +| u;
             } else {
-                const u: u64 = std.math.cast(u64, -span) orelse return .{ .lo = 0, .hi = std.math.maxInt(usize) };
+                const u: u64 = std.math.cast(u64, -span) orelse return .{
+                    .back = std.math.maxInt(usize),
+                    .fwd = std.math.maxInt(usize),
+                    .len = std.math.maxInt(usize),
+                };
                 min_neg_elems = min_neg_elems +| u;
             }
         }
         const neg_bytes: usize = std.math.cast(usize, min_neg_elems *| @as(u64, elem_bytes)) orelse std.math.maxInt(usize);
         const pos_bytes: usize = std.math.cast(usize, (max_pos_elems +| 1) *| @as(u64, elem_bytes)) orelse std.math.maxInt(usize);
-        const lo = base -| neg_bytes;
-        const hi = base +| pos_bytes;
+        return .{ .back = neg_bytes, .fwd = pos_bytes, .len = neg_bytes +| pos_bytes };
+    }
+
+    /// Physical host virtual byte interval `[lo, hi)` (`lo < hi`) spanned by all addressable
+    /// elements of `self` (handling contiguous, strided, broadcast stride-0, 0-D scalar, and
+    /// negative-stride views). Returns `null` if `host_ptr == null` or the tensor has 0 elements.
+    pub fn hostByteSpan(self: Tensor) ?HostByteRange {
+        const hp = self.host_ptr orelse return null;
+        const rel = self.relativeByteSpan() orelse return null;
+        const base: usize = @intFromPtr(hp);
+        const lo = base -| rel.back;
+        const hi = base +| rel.fwd;
         if (hi <= lo) return null;
         return .{ .lo = lo, .hi = hi };
     }

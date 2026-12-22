@@ -1,0 +1,2 @@
+local_path	source_repo	commit_sha	source_path	license	sha256
+kernels/gfx1151/qsa_samp_topk.s	ROCm/plasm	03a86340fd07f29eeaeb0d4f21139b60143998b2	arch/gfx1151/engines/qwen4ctx/qsa_samp_topk.s	MIT	64d9e74d18468b3190d9044f0b58e035af14a43e16762c6b450173137636d544

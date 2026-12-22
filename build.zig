@@ -1500,6 +1500,7 @@ pub fn build(b: *std.Build) void {
     const qsrv_step = b.step("qsrv", "Build and install the qsrv (quickserve) OpenAI-compatible HTTP server binary");
     const quickserve_step = b.step("quickserve", "Build and install the qsrv (quickserve) OpenAI-compatible HTTP server binary");
 
+    var qsrv_exe_opt: ?*std.Build.Step.Compile = null;
     const quickserve_mod_opt: ?*std.Build.Module = if (qpk_lookup_mod_opt != null and quicktok_mod_opt != null) blk: {
         const qpl_mod = qpk_lookup_mod_opt.?;
         const quicktok_mod = quicktok_mod_opt.?;
@@ -1541,6 +1542,7 @@ pub fn build(b: *std.Build) void {
             .name = "qsrv",
             .root_module = exe_mod,
         });
+        qsrv_exe_opt = exe;
         const install_qsrv = b.addInstallArtifact(exe, .{});
         qsrv_step.dependOn(&install_qsrv.step);
         quickserve_step.dependOn(&install_qsrv.step);
@@ -2304,6 +2306,12 @@ pub fn build(b: *std.Build) void {
         });
         qs_serve_test_step.dependOn(&b.addRunArtifact(qs_serve_unit_tests).step);
         qs_serve_test_step.dependOn(&b.addRunArtifact(qs_serve_tests).step);
+        if (qsrv_exe_opt) |qsrv_exe| {
+            const run_qsrv_stdio = b.addSystemCommand(&.{ "scripts/ci/run-test", "scripts/test-qsrv-stdio.sh" });
+            run_qsrv_stdio.addArtifactArg(qsrv_exe);
+            run_qsrv_stdio.has_side_effects = true;
+            qs_serve_test_step.dependOn(&run_qsrv_stdio.step);
+        }
         test_step.dependOn(qs_serve_test_step);
 
         const qs_serve_tsan_qst_mod = b.createModule(.{
@@ -3078,6 +3086,26 @@ pub fn build(b: *std.Build) void {
     const kg_formats_step = b.step("quickgroup-formats-test", "Run quickgroup-formats portable .qk.hpp ABI and support-matrix tests");
     kg_formats_step.dependOn(&run_kg_formats.step);
     test_step.dependOn(kg_formats_step);
+
+    // Native AMD RDNA assembly sampling group (#207).
+    const kg_rdna_sampling_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/rdna_sampling/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
+            .{ .name = "quickgroup_common", .module = kg_common_mod },
+        },
+    });
+    const kg_rdna_sampling_tests = b.addTest(.{
+        .filters = filters,
+        .name = "quickgroup-rdna-sampling-test",
+        .root_module = kg_rdna_sampling_mod,
+    });
+    const run_kg_rdna_sampling = b.addRunArtifact(kg_rdna_sampling_tests);
+    const kg_rdna_sampling_step = b.step("quickgroup-rdna-sampling-test", "Run quickgroup-rdna-sampling provenance, ABI, and CPU reference tests");
+    kg_rdna_sampling_step.dependOn(&run_kg_rdna_sampling.step);
+    test_step.dependOn(kg_rdna_sampling_step);
 
     // Host AOT Metal precompiler CLI (`zig-out/bin/qs-aot`), also exercised by scripts/test-vl-d-c-gates.sh.
     const qs_aot_exe_shared = core.qs_aot_exe.?;

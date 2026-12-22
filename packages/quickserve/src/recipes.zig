@@ -9,7 +9,7 @@
 //!   Missing folders count as empty; duplicate names and folder/endpoint mismatches fail closed.
 //! - Schema (`serve:` allowlist): ONLY `context`, `max_concurrent`, `memory_budget_mb`,
 //!   `engine_options` (mapped unchanged to `Open.options_json`; `Open.settings_json` stays empty
-//!   per #827), and `defaults` (7 `openai.SamplingDefaults` fields validated by the single owner
+//!   per #827), and `defaults` (7 `qe.Sampling` fields validated by the single owner
 //!   `openai.parseSamplingDefaultsFields`). Every other key is refused.
 //! - Terminal UI: delegates interactive choice menus and startup status-line formatting to
 //!   `packages/quickterm` so `qsrv` and `qpk` share one layout.
@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const fsopen = @import("fsopen");
+const qe = @import("quickengine");
 const qd = @import("quickdevice");
 const qpl = @import("quickpack_lookup");
 const qterm = @import("quickterm");
@@ -156,7 +157,7 @@ pub const ResolvedServe = struct {
     memory_budget_mb: u64 = 0,
     /// Passed to `Open.options_json`. `Open.settings_json` stays empty (#827).
     options_json: []u8,
-    sampling_defaults: openai.SamplingDefaults = .{},
+    sampling_defaults: qe.Sampling = .{},
 
     pub fn deinit(self: *ResolvedServe, allocator: Allocator) void {
         allocator.free(self.device_name);
@@ -391,7 +392,7 @@ fn validateSamplingDefaultsObject(
         }
     }
 
-    var validated: openai.SamplingDefaults = .{};
+    var validated: qe.Sampling = .{};
     if (openai.parseSamplingDefaultsFields(obj, 0, &validated)) |err_resp| {
         if (diag) |d| d.set("invalid serve.defaults ({s}): {s}", .{ err_resp.param orelse "defaults", err_resp.message });
         return error.InvalidDefaults;
@@ -416,7 +417,7 @@ fn validateSamplingDefaultsObject(
         out.frequency_penalty = validated.frequency_penalty;
     };
     if (obj.get("repetition_penalty")) |v| if (v != .null) {
-        out.repetition_penalty = validated.repetition_penalty;
+        out.repetition_penalty = validated.repeat_penalty;
     };
 }
 
@@ -953,7 +954,7 @@ pub fn resolveServeConfig(
         }
     }.record;
 
-    var sd: openai.SamplingDefaults = .{};
+    var sd: qe.Sampling = .{};
     var sd_temp_src: []const u8 = "default";
     var sd_topp_src: []const u8 = "default";
     var sd_topk_src: []const u8 = "default";
@@ -989,7 +990,7 @@ pub fn resolveServeConfig(
             sd_freq_src = "generation_config";
         }
         if (gc.repetition_penalty) |v| {
-            sd.repetition_penalty = v;
+            sd.repeat_penalty = v;
             sd_rep_src = "generation_config";
         }
     }
@@ -1057,7 +1058,7 @@ pub fn resolveServeConfig(
             sd_freq_src = r.name;
         }
         if (ov.defaults.repetition_penalty) |v| {
-            sd.repetition_penalty = v;
+            sd.repeat_penalty = v;
             sd_rep_src = r.name;
         }
     }
@@ -1119,7 +1120,7 @@ pub fn resolveServeConfig(
             sd_freq_src = "flag";
         }
         if (fdef.repetition_penalty) |v| {
-            sd.repetition_penalty = v;
+            sd.repeat_penalty = v;
             sd_rep_src = "flag";
         }
     }
@@ -1147,7 +1148,7 @@ pub fn resolveServeConfig(
         for (traces.items) |*t| t.deinit(allocator);
         traces.deinit(allocator);
     }
-    const def_sd: openai.SamplingDefaults = .{};
+    const def_sd: qe.Sampling = .{};
 
     try traces.append(allocator, .{
         .key = try allocator.dupe(u8, "context"),
@@ -1231,8 +1232,8 @@ pub fn resolveServeConfig(
     });
     try traces.append(allocator, .{
         .key = try allocator.dupe(u8, "defaults.repetition_penalty"),
-        .default_value = try std.fmt.allocPrint(allocator, "{d}", .{def_sd.repetition_penalty}),
-        .effective_value = try std.fmt.allocPrint(allocator, "{d}", .{sd.repetition_penalty}),
+        .default_value = try std.fmt.allocPrint(allocator, "{d}", .{def_sd.repeat_penalty}),
+        .effective_value = try std.fmt.allocPrint(allocator, "{d}", .{sd.repeat_penalty}),
         .source = try allocator.dupe(u8, sd_rep_src),
     });
 

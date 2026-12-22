@@ -1,10 +1,10 @@
-# Recorded `llvm-readobj` 19.1.1 Fixtures (#443, #207)
+# Recorded `llvm-readobj` 19.1.1 fixtures (#443, #207)
 
 These JSON files are parser unit-test inputs only for `packages/groups/common/src/hsaco_validator.zig` and `packages/groups/common/src/validate_cli.zig`. They do not substitute for the live CI assembly, linking, and validation run in `.github/workflows/kernel-groups-aot.yml`.
 
 ## Provenance & Reproduction
 
-- **Base commit:** `849042c332eeb4677c333450bf9e0320600692a8` (`packages/groups/common/include/qs_smoke_kernel.qk.hpp`, `packages/groups/common/include/qs_kernel.h`)
+- **Base commit:** `849042c332eeb4677c333450bf9e0320600692a8`. Input headers come from this commit: `packages/groups/common/include/qs_smoke_kernel.qk.hpp` and `packages/groups/common/include/qs_kernel.h`.
 - **Pinned toolchain (Ubuntu 24.04):**
   - `clang-19=1:19.1.1-1ubuntu1~24.04.2` (`Ubuntu clang version 19.1.1 (1ubuntu1~24.04.2)`)
   - `lld-19=1:19.1.1-1ubuntu1~24.04.2`
@@ -42,6 +42,8 @@ qs_asm_fixture_noop:
 ```
 
 ### Exact generation commands
+
+Run these commands from the repository root, with `qs_asm_fixture.s` as shown above in the current directory.
 
 ```bash
 BIN=/usr/lib/llvm-19/bin

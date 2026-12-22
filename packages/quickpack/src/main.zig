@@ -2190,7 +2190,7 @@ fn cmdRuntimeWhich(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer if (sel_opt) |*s| s.deinit(ctx.gpa);
     if (sel_opt) |sel| {
         var buf: [4096]u8 = undefined;
-        var w = std.Io.File.stdout().writer(ctx.io, &buf);
+        var w = std.Io.File.stdout().writerStreaming(ctx.io, &buf);
         try w.interface.print("{s}\n", .{sel.lib_path});
         try w.interface.flush();
     } else {

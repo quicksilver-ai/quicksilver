@@ -2065,8 +2065,8 @@ test "generation_config: --use-generation-config CLI flag, fsopen loader, bounds
         try std.testing.expectEqualStrings("do_sample", bad_param.?);
 
         // Capability check against engine Caps
-        try std.testing.expect(qs.openai.checkDefaultsAgainstCaps(.{ .penalties = false }, .{ .repetition_penalty = 1.1 }) != null);
-        try std.testing.expect(qs.openai.checkDefaultsAgainstCaps(.{ .penalties = true }, .{ .repetition_penalty = 1.1 }) == null);
+        try std.testing.expect(qs.openai.checkDefaultsAgainstCaps(.{ .penalties = false }, .{ .repeat_penalty = 1.1 }) != null);
+        try std.testing.expect(qs.openai.checkDefaultsAgainstCaps(.{ .penalties = true }, .{ .repeat_penalty = 1.1 }) == null);
     }
 
     // 3. fsopen loader from temp model directory (valid, missing, symlink, dangling symlink)
@@ -2103,7 +2103,7 @@ test "generation_config: --use-generation-config CLI flag, fsopen loader, bounds
     try std.testing.expectApproxEqAbs(@as(f32, 0.9), loaded_defaults.top_p, 1e-5);
     try std.testing.expectEqual(@as(u32, 40), loaded_defaults.top_k);
     try std.testing.expectApproxEqAbs(@as(f32, 0.05), loaded_defaults.min_p, 1e-5);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.1), loaded_defaults.repetition_penalty, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.1), loaded_defaults.repeat_penalty, 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 0.2), loaded_defaults.presence_penalty, 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, -0.1), loaded_defaults.frequency_penalty, 1e-5);
 

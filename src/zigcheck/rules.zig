@@ -457,6 +457,7 @@ const Walker = struct {
     has_extern_gate_rule: bool = false,
     has_no_inline_asm_rule: bool = false,
     has_no_error_dropping_handlers_rule: bool = false,
+    has_no_method_on_call_result_rule: bool = false,
     has_decl_owners: bool = false,
     decl_stack: std.ArrayListUnmanaged([]const u8) = .empty,
     frame_stack: std.ArrayListUnmanaged(FrameAction) = .empty,
@@ -472,7 +473,7 @@ const Walker = struct {
     all_fns: std.ArrayListUnmanaged(PubFnDecl) = .empty,
 
     fn needsTokenTables(self: *const Walker) bool {
-        return self.has_name_rule or self.has_untrusted_git_rule or self.has_receiver_calls_rule or self.has_literal_arg_rule or self.has_std_path_gate_rule or self.has_extern_gate_rule or self.has_no_inline_asm_rule or self.has_no_error_dropping_handlers_rule;
+        return self.has_name_rule or self.has_untrusted_git_rule or self.has_receiver_calls_rule or self.has_literal_arg_rule or self.has_std_path_gate_rule or self.has_extern_gate_rule or self.has_no_inline_asm_rule or self.has_no_error_dropping_handlers_rule or self.has_no_method_on_call_result_rule;
     }
 
     fn tokInTest(self: *const Walker, tok: Ast.TokenIndex) bool {
@@ -904,7 +905,7 @@ const Walker = struct {
                                     }
                                 }
                             },
-                            .names_only_in_owners, .align_only_names, .strings_only_in_owners, .strings_match_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm, .no_error_dropping_handlers => {},
+                            .names_only_in_owners, .align_only_names, .strings_only_in_owners, .strings_match_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result => {},
                         }
                     }
                 }
@@ -972,7 +973,7 @@ const Walker = struct {
                                         try self.emitRowHit(ri, main_tok, decoded, msg);
                                     }
                                 },
-                                .no_builtin, .no_embed_suffixes, .names_only_in_owners, .align_only_names, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm, .no_error_dropping_handlers => {},
+                                .no_builtin, .no_embed_suffixes, .names_only_in_owners, .align_only_names, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result => {},
                             }
                         }
                     }
@@ -1058,7 +1059,7 @@ const Walker = struct {
                             try self.emitRowHitAtDecl(ri, nt.tok, cur_decl, nt.name, msg);
                         }
                     },
-                    .no_builtin, .no_embed_suffixes, .strings_only_in_owners, .strings_match_only_in_owners, .fn_requires, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm, .no_error_dropping_handlers => {},
+                    .no_builtin, .no_embed_suffixes, .strings_only_in_owners, .strings_match_only_in_owners, .fn_requires, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result => {},
                 }
             }
         }
@@ -1833,6 +1834,204 @@ const Walker = struct {
                 .row_i = ri,
                 .include_tests = row.include_tests,
             };
+            try ast.walk(self.scratch, self.tree, &cctx, Hooks);
+        }
+    }
+
+    fn evalNoMethodOnCallResultRules(self: *Walker) !void {
+        if (!self.has_no_method_on_call_result_rule) return;
+
+        for (self.rows, 0..) |row, ri| {
+            const spec = switch (row.rule) {
+                .no_method_on_call_result => |s| s,
+                else => continue,
+            };
+            if (!pathInScope(self.rel_path, row.scope)) continue;
+            if (self.isOwnedHere(row, "")) continue;
+
+            const Binding = struct {
+                name: []const u8,
+                tracked: bool,
+                depth: usize,
+            };
+            const Ctx = struct {
+                walker: *Walker,
+                row_i: usize,
+                include_tests: bool,
+                spec: root.NoMethodOnCallResult,
+                bindings: std.ArrayListUnmanaged(Binding) = .empty,
+                depth: usize = 0,
+
+                fn isScopeNode(tag: Ast.Node.Tag) bool {
+                    return switch (tag) {
+                        .block,
+                        .block_semicolon,
+                        .block_two,
+                        .block_two_semicolon,
+                        .fn_decl,
+                        .test_decl,
+                        .container_decl,
+                        .container_decl_trailing,
+                        .container_decl_two,
+                        .container_decl_two_trailing,
+                        .container_decl_arg,
+                        .container_decl_arg_trailing,
+                        => true,
+                        else => false,
+                    };
+                }
+
+                fn strInList(list: []const []const u8, s: []const u8) bool {
+                    for (list) |item| {
+                        if (std.mem.eql(u8, item, s)) return true;
+                    }
+                    return false;
+                }
+
+                fn isIdentTracked(self_ctx: *const @This(), name: []const u8) bool {
+                    var i = self_ctx.bindings.items.len;
+                    while (i > 0) {
+                        i -= 1;
+                        if (std.mem.eql(u8, self_ctx.bindings.items[i].name, name)) {
+                            return self_ctx.bindings.items[i].tracked;
+                        }
+                    }
+                    return false;
+                }
+
+                fn unwrapExpr(tree: *const Ast, start: Ast.Node.Index) Ast.Node.Index {
+                    var cur = start;
+                    while (true) {
+                        switch (tree.nodeTag(cur)) {
+                            .grouped_expression => cur = tree.nodeData(cur).node_and_token[0],
+                            .unwrap_optional => cur = tree.nodeData(cur).node_and_token[0],
+                            .@"try", .address_of => cur = tree.nodeData(cur).node,
+                            .@"catch" => cur = tree.nodeData(cur).node_and_node[0],
+                            else => return cur,
+                        }
+                    }
+                }
+
+                fn isTrackedReceiver(self_ctx: *const @This(), expr: Ast.Node.Index) !bool {
+                    const tree = self_ctx.walker.tree;
+                    const scratch = self_ctx.walker.scratch;
+                    const n = unwrapExpr(tree, expr);
+                    switch (tree.nodeTag(n)) {
+                        .identifier => {
+                            const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(n)));
+                            return self_ctx.isIdentTracked(nm);
+                        },
+                        .call, .call_comma, .call_one, .call_one_comma => {
+                            var buf: [1]Ast.Node.Index = undefined;
+                            const call_full = tree.fullCall(&buf, n) orelse return false;
+                            if (call_full.ast.params.len != 0) return false;
+                            const callee = unwrapExpr(tree, call_full.ast.fn_expr);
+                            const callee_name: []const u8 = switch (tree.nodeTag(callee)) {
+                                .field_access => try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeData(callee).node_and_token[1])),
+                                .identifier => try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(callee))),
+                                else => return false,
+                            };
+                            return strInList(self_ctx.spec.factory_callees, callee_name);
+                        },
+                        else => return false,
+                    }
+                }
+            };
+            const Hooks = struct {
+                pub fn enter(ctx: *Ctx, node: Ast.Node.Index) !bool {
+                    const tree = ctx.walker.tree;
+                    const scratch = ctx.walker.scratch;
+                    const main_tok = tree.nodeMainToken(node);
+                    const tag = tree.nodeTag(node);
+                    if (Ctx.isScopeNode(tag)) {
+                        ctx.depth += 1;
+                        if (tag == .fn_decl) {
+                            var pbuf: [1]Ast.Node.Index = undefined;
+                            if (tree.fullFnProto(&pbuf, tree.nodeData(node).node_and_node[0])) |proto| {
+                                var pit = proto.iterate(tree);
+                                while (pit.next()) |param| {
+                                    if (param.name_token) |nt| {
+                                        const nm = try ast.decodeIdent(scratch, tree.tokenSlice(nt));
+                                        try ctx.bindings.append(scratch, .{ .name = nm, .tracked = false, .depth = ctx.depth });
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (!ctx.include_tests and ctx.walker.tokInTest(main_tok)) return true;
+
+                    switch (tag) {
+                        .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
+                            if (tree.fullVarDecl(node)) |vd| {
+                                const name_tok = vd.ast.mut_token + 1;
+                                const nm = try ast.decodeIdent(scratch, tree.tokenSlice(name_tok));
+                                const tracked = if (vd.ast.init_node.unwrap()) |init_n|
+                                    try ctx.isTrackedReceiver(init_n)
+                                else
+                                    false;
+                                try ctx.bindings.append(scratch, .{ .name = nm, .tracked = tracked, .depth = ctx.depth });
+                            }
+                        },
+                        .field_access => {
+                            const pair = tree.nodeData(node).node_and_token;
+                            const rhs_tok = pair[1];
+                            const rhs_name = try ast.decodeIdent(scratch, tree.tokenSlice(rhs_tok));
+                            if (Ctx.strInList(ctx.spec.forbidden_methods, rhs_name)) {
+                                if (try ctx.isTrackedReceiver(pair[0])) {
+                                    const cur_decl = ctx.walker.tokDecl(rhs_tok);
+                                    const msg = try std.fmt.allocPrint(
+                                        ctx.walker.allocator,
+                                        "forbidden positional stdio method '.{s}' on stdout/stderr; use writerStreaming or writeStreamingAll",
+                                        .{rhs_name},
+                                    );
+                                    defer ctx.walker.allocator.free(msg);
+                                    try ctx.walker.emitRowHitAtDecl(ctx.row_i, rhs_tok, cur_decl, rhs_name, msg);
+                                }
+                            }
+                        },
+                        .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                            if (std.mem.eql(u8, tree.tokenSlice(main_tok), "@field")) {
+                                var pbuf: [2]Ast.Node.Index = undefined;
+                                const params = tree.builtinCallParams(&pbuf, node) orelse return true;
+                                if (params.len == 2 and tree.nodeTag(params[1]) == .string_literal) {
+                                    const raw = tree.tokenSlice(tree.nodeMainToken(params[1]));
+                                    const decoded = std.zig.string_literal.parseAlloc(scratch, raw) catch return true;
+                                    if (Ctx.strInList(ctx.spec.forbidden_methods, decoded) and try ctx.isTrackedReceiver(params[0])) {
+                                        const cur_decl = ctx.walker.tokDecl(main_tok);
+                                        const msg = try std.fmt.allocPrint(
+                                            ctx.walker.allocator,
+                                            "forbidden positional stdio method '@field(..., \"{s}\")' on stdout/stderr; use writerStreaming or writeStreamingAll",
+                                            .{decoded},
+                                        );
+                                        defer ctx.walker.allocator.free(msg);
+                                        try ctx.walker.emitRowHitAtDecl(ctx.row_i, main_tok, cur_decl, decoded, msg);
+                                    }
+                                }
+                            }
+                        },
+                        else => {},
+                    }
+                    return true;
+                }
+
+                pub fn exit(ctx: *Ctx, node: Ast.Node.Index) !void {
+                    if (Ctx.isScopeNode(ctx.walker.tree.nodeTag(node))) {
+                        while (ctx.bindings.items.len > 0 and ctx.bindings.items[ctx.bindings.items.len - 1].depth == ctx.depth) {
+                            _ = ctx.bindings.pop();
+                        }
+                        ctx.depth -= 1;
+                    }
+                }
+            };
+
+            var cctx: Ctx = .{
+                .walker = self,
+                .row_i = ri,
+                .include_tests = row.include_tests,
+                .spec = spec,
+            };
+            defer cctx.bindings.deinit(self.scratch);
             try ast.walk(self.scratch, self.tree, &cctx, Hooks);
         }
     }
@@ -4115,6 +4314,7 @@ pub fn checkBytes(
     var has_extern_gate_rule = false;
     var has_no_inline_asm_rule = false;
     var has_no_error_dropping_handlers_rule = false;
+    var has_no_method_on_call_result_rule = false;
     var has_decl_owners = false;
     for (rows) |row| {
         for (row.owners) |owner| {
@@ -4150,6 +4350,7 @@ pub fn checkBytes(
             .extern_gate => has_extern_gate_rule = true,
             .no_inline_asm => has_no_inline_asm_rule = true,
             .no_error_dropping_handlers => has_no_error_dropping_handlers_rule = true,
+            .no_method_on_call_result => has_no_method_on_call_result_rule = true,
         }
     }
 
@@ -4176,6 +4377,7 @@ pub fn checkBytes(
         .has_extern_gate_rule = has_extern_gate_rule,
         .has_no_inline_asm_rule = has_no_inline_asm_rule,
         .has_no_error_dropping_handlers_rule = has_no_error_dropping_handlers_rule,
+        .has_no_method_on_call_result_rule = has_no_method_on_call_result_rule,
         .has_decl_owners = has_decl_owners,
     };
     defer walker.deinit();
@@ -4198,6 +4400,7 @@ pub fn checkBytes(
         try walker.evalNoErrorDroppingHandlersRules(pm);
     }
     try walker.evalNoInlineAsmRules();
+    try walker.evalNoMethodOnCallResultRules();
     try walker.evalFnRequiresRules();
     try walker.evalNoSelfAfterRmwRules();
     try walker.evalUntrustedGitRules();
