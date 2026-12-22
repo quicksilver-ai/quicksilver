@@ -12,6 +12,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
+const backend_catalog = @import("backend_catalog");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
 const scanner = @import("scanner.zig");
@@ -66,6 +67,7 @@ pub const FetchError = error{
     UnsupportedDigestAlgorithm,
     InvalidLockfile,
     UnsupportedArchive,
+    UnsupportedBackendLibrary,
     UnsupportedEndpoint,
     ArchiveTooLarge,
     IoFailed,
@@ -2684,6 +2686,10 @@ pub fn installDepWithOptions(
         }
     }
 
+    if (dep.kind == .backend) {
+        try validateBackendEntrypoint(allocator, dep, effective_pkg_manifest, active_endpoint, options.target_triple.os);
+    }
+
     if (wrote_adapter_files) try runParanoidScan(allocator, install_rel, dep.name);
 
     const effective_build = selectBuildCommand(dep, effective_pkg_manifest, active_endpoint);
@@ -2755,6 +2761,9 @@ pub fn installDepWithOptions(
             }
         }
         try scanPackage(allocator, install_rel, dep.name, built_library);
+    }
+    if (dep.kind == .backend) {
+        try validateBackendLibraries(allocator, install_rel, dep, effective_pkg_manifest, active_endpoint, options.target_triple.os);
     }
     // Standalone API callers have no transaction to publish the runtime copies.
     if (!options.defer_wiring) {
@@ -7276,4 +7285,119 @@ test "#962: fetcher installTransactional working_lock seed loops are OOM-safe" {
             try std.testing.expectEqual(std.heap.Check.ok, check);
         }
     }
+}
+
+/// Validates that a backend package's resolved entrypoint library filename matches the
+/// single-owner runtime plugin filename rule (`backend_catalog.isBackendLibFilename`).
+fn validateBackendEntrypoint(
+    allocator: Allocator,
+    dep: *const manifest.DepSpec,
+    effective_pkg_manifest: ?*const manifest.Manifest,
+    active_endpoint: []const u8,
+    target_os: []const u8,
+) FetchError!void {
+    const suffix = manifest.dynamicLibSuffixForOs(target_os);
+    const entry = manifest.resolveDepEntrypoint(dep, effective_pkg_manifest, active_endpoint) orelse return;
+    const resolved_lib = try manifest.resolveLibraryPathAlloc(allocator, entry.library, target_os);
+    defer allocator.free(resolved_lib);
+    const base = std.fs.path.basename(resolved_lib);
+    if (!backend_catalog.isBackendLibFilename(base, suffix)) {
+        std.debug.print(
+            "qpk: backend package '{s}' entrypoint library '{s}' will not be loaded by the runtime\n",
+            .{ dep.name, entry.library },
+        );
+        return FetchError.UnsupportedBackendLibrary;
+    }
+}
+
+/// Validates that a backend package provides at least one runtime-loadable backend plugin
+/// library (reusing `backend_catalog.isBackendLibFilename`). Helper libraries shipped
+/// alongside a recognized backend plugin remain allowed and are still wired.
+fn validateBackendLibraries(
+    allocator: Allocator,
+    install_rel: []const u8,
+    dep: *const manifest.DepSpec,
+    effective_pkg_manifest: ?*const manifest.Manifest,
+    active_endpoint: []const u8,
+    target_os: []const u8,
+) FetchError!void {
+    if (manifest.resolveDepEntrypoint(dep, effective_pkg_manifest, active_endpoint) != null) {
+        return validateBackendEntrypoint(allocator, dep, effective_pkg_manifest, active_endpoint, target_os);
+    }
+    const suffix = manifest.dynamicLibSuffixForOs(target_os);
+    var pkg = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
+    defer pkg.close();
+    var files = try collectFilesInDir(allocator, &pkg);
+    defer {
+        for (files.items) |f| allocator.free(f);
+        files.deinit(allocator);
+    }
+    var found_any = false;
+    var found_loadable = false;
+    for (files.items) |rel| {
+        if (!std.mem.endsWith(u8, rel, suffix)) continue;
+        found_any = true;
+        const base = std.fs.path.basename(rel);
+        if (backend_catalog.isBackendLibFilename(base, suffix)) {
+            found_loadable = true;
+            break;
+        }
+    }
+    if (found_any and !found_loadable) {
+        std.debug.print(
+            "qpk: backend package '{s}' contains no shared library loadable by the runtime\n",
+            .{dep.name},
+        );
+        return FetchError.UnsupportedBackendLibrary;
+    }
+}
+
+test "error-path: validateBackendEntrypoint, validateBackendLibraries" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg/lib");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/lib/libquickmetal.dylib", .data = "ok" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/lib/libhelper.dylib", .data = "helper" });
+
+    const pkg_rel = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/pkg", .{&tmp.sub_path});
+    defer gpa.free(pkg_rel);
+
+    var m_ep = try manifest.Manifest.parseFromYaml(gpa,
+        \\package:
+        \\  name: app
+        \\backends:
+        \\  qm:
+        \\    source: path
+        \\    path: pkg
+        \\    entrypoints:
+        \\      default:
+        \\        library: lib/libquickmetal{ext}
+        \\
+    );
+    defer m_ep.deinit();
+    const dep_ep = m_ep.findDepConst("qm").?;
+
+    var m_noep = try manifest.Manifest.parseFromYaml(gpa,
+        \\package:
+        \\  name: app2
+        \\backends:
+        \\  qm:
+        \\    source: path
+        \\    path: pkg
+        \\
+    );
+    defer m_noep.deinit();
+    const dep_noep = m_noep.findDepConst("qm").?;
+
+    const runs = try qsgate.run(struct {
+        fn runVal(a: Allocator, path: []const u8, d_ep: *const manifest.DepSpec, d_noep: *const manifest.DepSpec) !void {
+            try validateBackendEntrypoint(a, d_ep, null, "metal", "macos");
+            try validateBackendLibraries(a, path, d_noep, null, "metal", "macos");
+        }
+    }.runVal, .{ pkg_rel, dep_ep, dep_noep });
+    try std.testing.expect(runs >= 2);
 }
