@@ -47,6 +47,14 @@ pub fn groupLlmCoreBundle(kind: device.BackendKind, fn_name_z: [:0]const u8) Ker
     };
 }
 
+pub fn groupLlmArgmaxPartialsBundle(kind: device.BackendKind, fn_name_z: [:0]const u8) KernelBundle {
+    return .{
+        .fn_name_z = fn_name_z,
+        .msl_source = kg_llm.ARGMAX_PARTIALS_MSL,
+        .math_mode = resolveGroupMathMode(kind, kg_llm.ARGMAX_PARTIALS_MATH_MODE),
+    };
+}
+
 fn getGroupLlmPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
     const bundle = groupLlmCoreBundle(dev.vt.kind, fn_name_z);
     return cache.getOrCompileBundle(dev, bundle);

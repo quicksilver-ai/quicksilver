@@ -719,6 +719,552 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
     }
 }
 
+test "gpu: quickgroup-fusion standalone RDNA routing kernels bit-exact parity vs rdna_routing_ref" {
+    const allocator = std.testing.allocator;
+    const kg_fusion = @import("quickgroup_fusion");
+    const ref = kg_fusion.rdna_routing_ref;
+    const fbits = struct {
+        fn f(bits: u32) f32 {
+            return @bitCast(bits);
+        }
+        fn u(val: f32) u32 {
+            return @bitCast(val);
+        }
+    };
+
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+
+    const pso_group = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_fusion_pf_gemm_moe_group_u32",
+        .msl_source = ref.standalone_msl.MOE_GROUP_DEDUP_MSL,
+        .math_mode = .precise,
+    });
+    const pso_dedup = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_fusion_moe_dedup_u32",
+        .msl_source = ref.standalone_msl.MOE_GROUP_DEDUP_MSL,
+        .math_mode = .precise,
+    });
+    const pso_toph = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_fusion_head_pick_toph_f32",
+        .msl_source = ref.standalone_msl.HEAD_PICK_MSL,
+        .math_mode = .precise,
+    });
+    const pso_top4 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_fusion_head_pick_top4x64_f32",
+        .msl_source = ref.standalone_msl.HEAD_PICK_MSL,
+        .math_mode = .precise,
+    });
+
+    const pos_zero = fbits.f(0x0000_0000);
+    const neg_zero = fbits.f(0x8000_0000);
+    const pos_sub = fbits.f(0x0000_0001);
+    const neg_sub = fbits.f(0x8000_0001);
+    const pos_inf = fbits.f(0x7f80_0000);
+    const neg_inf = fbits.f(0xff80_0000);
+    const qnan_a = fbits.f(0x7fc0_0001);
+    const qnan_b = fbits.f(0xffc0_0007);
+    const snan = fbits.f(0x7f80_0001);
+
+    // 1. `qs_fusion_pf_gemm_moe_group_u32` (C=1, 33, 512; K=8; E=256; bit-exact weights + M-tile lists)
+    {
+        const special_w = [_]f32{ neg_zero, pos_zero, pos_sub, neg_sub, qnan_a, neg_inf, pos_inf, 0.375 };
+        var prng = std.Random.DefaultPrng.init(0x5153_4750_554d_4f45);
+        const rng = prng.random();
+
+        for ([_]struct { c: u32, k: u32, e: u32 }{
+            .{ .c = 1, .k = 1, .e = 1 },
+            .{ .c = 33, .k = 8, .e = 32 },
+            .{ .c = 512, .k = 8, .e = 256 },
+        }) |tc| {
+            const total: usize = @as(usize, tc.c) * @as(usize, tc.k);
+            const ids = try allocator.alloc(u32, total);
+            defer allocator.free(ids);
+            const w = try allocator.alloc(f32, total);
+            defer allocator.free(w);
+
+            for (0..tc.c) |tok| {
+                var picked: [8]u32 = undefined;
+                for (0..tc.k) |ki| {
+                    var cand: u32 = @intCast((tok * 13 + ki * 7 + rng.intRangeLessThan(usize, 0, tc.e)) % tc.e);
+                    while (true) {
+                        var dup = false;
+                        for (0..ki) |pj| {
+                            if (picked[pj] == cand) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) break;
+                        cand = @intCast((cand + 1) % tc.e);
+                    }
+                    picked[ki] = cand;
+                    ids[tok * @as(usize, tc.k) + ki] = cand;
+                    w[tok * @as(usize, tc.k) + ki] = special_w[(tok + ki) % special_w.len];
+                }
+            }
+
+            const t16_cap: usize = (@as(usize, tc.e) + total / 16 + 1) * 4;
+            const t32_cap: usize = (@as(usize, tc.e) + total / 32 + 1) * 4;
+            const ref_einfo = try allocator.alloc(u32, 2 * @as(usize, tc.e));
+            defer allocator.free(ref_einfo);
+            const ref_st = try allocator.alloc(u32, total);
+            defer allocator.free(ref_st);
+            const ref_sw = try allocator.alloc(f32, total);
+            defer allocator.free(ref_sw);
+            const ref_ts = try allocator.alloc(u32, total);
+            defer allocator.free(ref_ts);
+            var ref_tc: [2]u32 = .{ 0, 0 };
+            const ref_t16 = try allocator.alloc(u32, t16_cap);
+            defer allocator.free(ref_t16);
+            const ref_t32 = try allocator.alloc(u32, t32_cap);
+            defer allocator.free(ref_t32);
+            @memset(ref_t16, 0);
+            @memset(ref_t32, 0);
+
+            try ref.pfGemmMoeGroup(ids, w, ref_einfo, ref_st, ref_sw, ref_ts, &ref_tc, ref_t16, ref_t32, tc.c, tc.k, tc.e);
+
+            var b_ids = try qs.Buffer.alloc(ctx.dev, total * @sizeOf(u32));
+            defer b_ids.deinit();
+            var b_w = try qs.Buffer.alloc(ctx.dev, total * @sizeOf(f32));
+            defer b_w.deinit();
+            var b_einfo = try qs.Buffer.alloc(ctx.dev, 2 * @as(usize, tc.e) * @sizeOf(u32));
+            defer b_einfo.deinit();
+            var b_st = try qs.Buffer.alloc(ctx.dev, total * @sizeOf(u32));
+            defer b_st.deinit();
+            var b_sw = try qs.Buffer.alloc(ctx.dev, total * @sizeOf(f32));
+            defer b_sw.deinit();
+            var b_ts = try qs.Buffer.alloc(ctx.dev, total * @sizeOf(u32));
+            defer b_ts.deinit();
+            var b_tc = try qs.Buffer.alloc(ctx.dev, 2 * @sizeOf(u32));
+            defer b_tc.deinit();
+            var b_t16 = try qs.Buffer.alloc(ctx.dev, t16_cap * @sizeOf(u32));
+            defer b_t16.deinit();
+            var b_t32 = try qs.Buffer.alloc(ctx.dev, t32_cap * @sizeOf(u32));
+            defer b_t32.deinit();
+
+            @memcpy(b_ids.sliceAs(u32, total).?, ids);
+            @memcpy(b_w.sliceAs(f32, total).?, w);
+            @memset(b_einfo.sliceAs(u32, 2 * @as(usize, tc.e)).?, 0xDEAD_BEEF);
+            @memset(b_st.sliceAs(u32, total).?, 0xDEAD_BEEF);
+            @memset(b_sw.sliceAs(u32, total).?, 0xDEAD_BEEF);
+            @memset(b_ts.sliceAs(u32, total).?, 0xDEAD_BEEF);
+            @memset(b_tc.sliceAs(u32, 2).?, 0xDEAD_BEEF);
+            @memset(b_t16.sliceAs(u32, t16_cap).?, 0xDEAD_BEEF);
+            @memset(b_t32.sliceAs(u32, t32_cap).?, 0xDEAD_BEEF);
+
+            const params: ref.MoeGroupParams = .{ .C = tc.c, .K = tc.k, .E = tc.e, ._pad = 0 };
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            enc.setPipeline(pso_group);
+            try enc.setBufferHeld(b_ids.raw, b_ids.ownerHold().?, 0, 0);
+            try enc.setBufferHeld(b_w.raw, b_w.ownerHold().?, 0, 1);
+            try enc.setBufferHeld(b_einfo.raw, b_einfo.ownerHold().?, 0, 2);
+            try enc.setBufferHeld(b_st.raw, b_st.ownerHold().?, 0, 3);
+            try enc.setBufferHeld(b_sw.raw, b_sw.ownerHold().?, 0, 4);
+            try enc.setBufferHeld(b_ts.raw, b_ts.ownerHold().?, 0, 5);
+            try enc.setBufferHeld(b_tc.raw, b_tc.ownerHold().?, 0, 6);
+            try enc.setBufferHeld(b_t16.raw, b_t16.ownerHold().?, 0, 7);
+            try enc.setBufferHeld(b_t32.raw, b_t32.ownerHold().?, 0, 8);
+            try enc.setValue(ref.MoeGroupParams, &params, 9);
+            try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 256, 1, 1 });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            try std.testing.expectEqualSlices(u32, ref_einfo, b_einfo.sliceAs(u32, 2 * @as(usize, tc.e)).?);
+            try std.testing.expectEqualSlices(u32, ref_st, b_st.sliceAs(u32, total).?);
+            try std.testing.expectEqualSlices(u32, ref_ts, b_ts.sliceAs(u32, total).?);
+            const got_sw = b_sw.sliceAs(f32, total).?;
+            for (0..total) |i| try std.testing.expectEqual(fbits.u(ref_sw[i]), fbits.u(got_sw[i]));
+            try std.testing.expectEqualSlices(u32, &ref_tc, b_tc.sliceAs(u32, 2).?);
+            try std.testing.expectEqualSlices(u32, ref_t16[0 .. @as(usize, ref_tc[0]) * 4], b_t16.sliceAs(u32, t16_cap).?[0 .. @as(usize, ref_tc[0]) * 4]);
+            try std.testing.expectEqualSlices(u32, ref_t32[0 .. @as(usize, ref_tc[1]) * 4], b_t32.sliceAs(u32, t32_cap).?[0 .. @as(usize, ref_tc[1]) * 4]);
+        }
+    }
+
+    // 2. `qs_fusion_moe_dedup_u32` (B=4/K=4 incl. 0xffffffff + B=8/K=8 full 64 pairs)
+    {
+        const topk = [_]u32{
+            200, 5,   0xffff_ffff, 0,
+            0,   200, 12,          5,
+            99,  0,   5,           12,
+            12,  99,  0xffff_ffff, 200,
+        };
+        var ref_uids: [64]u32 = undefined;
+        var ref_umask: [64]u32 = undefined;
+        var ref_uslots: [64]u32 = undefined;
+        var ref_ucnt: u32 = 0;
+        try ref.moeDedup(&topk, &ref_uids, &ref_umask, &ref_uslots, &ref_ucnt, 4, 4, 64);
+
+        var b_in = try qs.Buffer.alloc(ctx.dev, topk.len * @sizeOf(u32));
+        defer b_in.deinit();
+        var b_uids = try qs.Buffer.alloc(ctx.dev, 64 * @sizeOf(u32));
+        defer b_uids.deinit();
+        var b_umask = try qs.Buffer.alloc(ctx.dev, 64 * @sizeOf(u32));
+        defer b_umask.deinit();
+        var b_uslots = try qs.Buffer.alloc(ctx.dev, 64 * @sizeOf(u32));
+        defer b_uslots.deinit();
+        var b_ucnt = try qs.Buffer.alloc(ctx.dev, @sizeOf(u32));
+        defer b_ucnt.deinit();
+        @memcpy(b_in.sliceAs(u32, topk.len).?, &topk);
+
+        const params: ref.MoeDedupParams = .{ .B = 4, .K = 4, .out_cap = 64, ._pad = 0 };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso_dedup);
+        try enc.setBufferHeld(b_in.raw, b_in.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(b_uids.raw, b_uids.ownerHold().?, 0, 1);
+        try enc.setBufferHeld(b_umask.raw, b_umask.ownerHold().?, 0, 2);
+        try enc.setBufferHeld(b_uslots.raw, b_uslots.ownerHold().?, 0, 3);
+        try enc.setBufferHeld(b_ucnt.raw, b_ucnt.ownerHold().?, 0, 4);
+        try enc.setValue(ref.MoeDedupParams, &params, 5);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqual(ref_ucnt, b_ucnt.sliceAs(u32, 1).?[0]);
+        try std.testing.expectEqualSlices(u32, &ref_uids, b_uids.sliceAs(u32, 64).?);
+        try std.testing.expectEqualSlices(u32, &ref_umask, b_umask.sliceAs(u32, 64).?);
+        try std.testing.expectEqualSlices(u32, &ref_uslots, b_uslots.sliceAs(u32, 64).?);
+
+        // B=8, K=8 full 64-pair dispatch: >32 unique IDs (exercises `j += 32` store stride) with
+        // cross-token overlaps across tokens 0..7 (exercises mask bits 4..7 and slot nibbles 4..7).
+        var topk8: [64]u32 = undefined;
+        for (0..8) |t| {
+            // Slots 0..1: shared across tokens (slot 0 shared by all 8 tokens, slot 1 shared by t and t^4).
+            topk8[t * 8 + 0] = 500;
+            topk8[t * 8 + 1] = @intCast(510 + (t & 3));
+            // Slots 2..6: 5 unique IDs per token => 40 per-token IDs (total 45 unique IDs > 32).
+            for (0..5) |s| {
+                topk8[t * 8 + 2 + s] = @intCast(100 + (7 - t) * 10 + (4 - s));
+            }
+            // Slot 7: mix of shared ID on odd tokens and invalid padding on even tokens.
+            topk8[t * 8 + 7] = if ((t & 1) == 0) 0xffff_ffff else 777;
+        }
+        try ref.moeDedup(&topk8, &ref_uids, &ref_umask, &ref_uslots, &ref_ucnt, 8, 8, 64);
+        try std.testing.expect(ref_ucnt > 32);
+
+        var b_in8 = try qs.Buffer.alloc(ctx.dev, topk8.len * @sizeOf(u32));
+        defer b_in8.deinit();
+        @memcpy(b_in8.sliceAs(u32, topk8.len).?, &topk8);
+
+        const params8: ref.MoeDedupParams = .{ .B = 8, .K = 8, .out_cap = 64, ._pad = 0 };
+        var cb8 = try ctx.beginCommandBuffer(true);
+        var enc8 = try cb8.beginCompute();
+        enc8.setPipeline(pso_dedup);
+        try enc8.setBufferHeld(b_in8.raw, b_in8.ownerHold().?, 0, 0);
+        try enc8.setBufferHeld(b_uids.raw, b_uids.ownerHold().?, 0, 1);
+        try enc8.setBufferHeld(b_umask.raw, b_umask.ownerHold().?, 0, 2);
+        try enc8.setBufferHeld(b_uslots.raw, b_uslots.ownerHold().?, 0, 3);
+        try enc8.setBufferHeld(b_ucnt.raw, b_ucnt.ownerHold().?, 0, 4);
+        try enc8.setValue(ref.MoeDedupParams, &params8, 5);
+        try enc8.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        enc8.end();
+        _ = try cb8.commitAndWait();
+
+        try std.testing.expectEqual(ref_ucnt, b_ucnt.sliceAs(u32, 1).?[0]);
+        try std.testing.expectEqualSlices(u32, &ref_uids, b_uids.sliceAs(u32, 64).?);
+        try std.testing.expectEqualSlices(u32, &ref_umask, b_umask.sliceAs(u32, 64).?);
+        try std.testing.expectEqualSlices(u32, &ref_uslots, b_uslots.sliceAs(u32, 64).?);
+    }
+
+    // 3. `qs_fusion_head_pick_toph_f32` (ties, -0/+0, NaN, +/-inf, subnormals, n_chunks=10 & 1940)
+    {
+        const pv = [_]f32{ qnan_a, neg_zero, pos_inf, neg_inf, neg_sub, pos_sub, pos_zero, pos_inf, neg_inf, snan };
+        const pi = [_]u32{ 100, 101, 102, 103, 104, 105, 106, 107, 108, 109 };
+        var ref_hc: [10]u32 = undefined;
+        var ref_hr: [10]u32 = undefined;
+        try ref.headPickTopH(&pv, &pi, &ref_hc, &ref_hr, 1, 10, 10);
+
+        var b_pv = try qs.Buffer.alloc(ctx.dev, pv.len * @sizeOf(f32));
+        defer b_pv.deinit();
+        var b_pi = try qs.Buffer.alloc(ctx.dev, pi.len * @sizeOf(u32));
+        defer b_pi.deinit();
+        var b_hc = try qs.Buffer.alloc(ctx.dev, 10 * @sizeOf(u32));
+        defer b_hc.deinit();
+        var b_hr = try qs.Buffer.alloc(ctx.dev, 10 * @sizeOf(u32));
+        defer b_hr.deinit();
+        @memcpy(b_pv.sliceAs(f32, pv.len).?, &pv);
+        @memcpy(b_pi.sliceAs(u32, pi.len).?, &pi);
+
+        const params: ref.HeadPickTopHParams = .{ .B = 1, .n_chunks = 10, .H = 10, ._pad = 0 };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso_toph);
+        try enc.setBufferHeld(b_pv.raw, b_pv.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(b_pi.raw, b_pi.ownerHold().?, 0, 1);
+        try enc.setBufferHeld(b_hc.raw, b_hc.ownerHold().?, 0, 2);
+        try enc.setBufferHeld(b_hr.raw, b_hr.ownerHold().?, 0, 3);
+        try enc.setValue(ref.HeadPickTopHParams, &params, 4);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 64, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqualSlices(u32, &ref_hc, b_hc.sliceAs(u32, 10).?);
+        try std.testing.expectEqualSlices(u32, &ref_hr, b_hr.sliceAs(u32, 10).?);
+
+        // Large case: B=2, n_chunks=1940, H=32 with dense specials mix.
+        const specials = [_]f32{ qnan_a, qnan_b, snan, neg_inf, -50.0, neg_sub, neg_zero, pos_zero, pos_sub, 1.5, 1.5, pos_inf };
+        var prng = std.Random.DefaultPrng.init(0x5153_4750_5554_4f50);
+        const rng = prng.random();
+        const pv_big = try allocator.alloc(f32, 2 * 1940);
+        defer allocator.free(pv_big);
+        const pi_big = try allocator.alloc(u32, 2 * 1940);
+        defer allocator.free(pi_big);
+        const ref_hc_big = try allocator.alloc(u32, 2 * 32);
+        defer allocator.free(ref_hc_big);
+        const ref_hr_big = try allocator.alloc(u32, 2 * 32);
+        defer allocator.free(ref_hr_big);
+        for (0..2 * 1940) |i| {
+            pv_big[i] = specials[rng.intRangeLessThan(usize, 0, specials.len)];
+            pi_big[i] = @intCast(i * 3 + 7);
+        }
+        try ref.headPickTopH(pv_big, pi_big, ref_hc_big, ref_hr_big, 2, 1940, 32);
+
+        var b_pvb = try qs.Buffer.alloc(ctx.dev, pv_big.len * @sizeOf(f32));
+        defer b_pvb.deinit();
+        var b_pib = try qs.Buffer.alloc(ctx.dev, pi_big.len * @sizeOf(u32));
+        defer b_pib.deinit();
+        var b_hcb = try qs.Buffer.alloc(ctx.dev, 2 * 32 * @sizeOf(u32));
+        defer b_hcb.deinit();
+        var b_hrb = try qs.Buffer.alloc(ctx.dev, 2 * 32 * @sizeOf(u32));
+        defer b_hrb.deinit();
+        @memcpy(b_pvb.sliceAs(f32, pv_big.len).?, pv_big);
+        @memcpy(b_pib.sliceAs(u32, pi_big.len).?, pi_big);
+
+        const params_b: ref.HeadPickTopHParams = .{ .B = 2, .n_chunks = 1940, .H = 32, ._pad = 0 };
+        var cb2 = try ctx.beginCommandBuffer(true);
+        var enc2 = try cb2.beginCompute();
+        enc2.setPipeline(pso_toph);
+        try enc2.setBufferHeld(b_pvb.raw, b_pvb.ownerHold().?, 0, 0);
+        try enc2.setBufferHeld(b_pib.raw, b_pib.ownerHold().?, 0, 1);
+        try enc2.setBufferHeld(b_hcb.raw, b_hcb.ownerHold().?, 0, 2);
+        try enc2.setBufferHeld(b_hrb.raw, b_hrb.ownerHold().?, 0, 3);
+        try enc2.setValue(ref.HeadPickTopHParams, &params_b, 4);
+        try enc2.dispatchThreadgroups(.{ 2, 1, 1 }, .{ 64, 1, 1 });
+        enc2.end();
+        _ = try cb2.commitAndWait();
+
+        try std.testing.expectEqualSlices(u32, ref_hc_big, b_hcb.sliceAs(u32, 2 * 32).?);
+        try std.testing.expectEqualSlices(u32, ref_hr_big, b_hrb.sliceAs(u32, 2 * 32).?);
+    }
+
+    // 4. `qs_fusion_head_pick_top4x64_f32` (draft-only 64x4: ties, -0/+0, NaN, +/-inf, n_chunks=70 & 512)
+    {
+        for ([_]u32{ 70, 512 }) |nc| {
+            const pv = try allocator.alloc(f32, nc);
+            defer allocator.free(pv);
+            const pi = try allocator.alloc(u32, nc);
+            defer allocator.free(pi);
+            @memset(pv, -100.0);
+            for (0..nc) |i| pi[i] = @intCast(1000 + i);
+            pv[0] = qnan_a;
+            pv[1] = snan;
+            pv[64] = neg_zero;
+            pv[65] = neg_sub;
+            if (nc >= 512) {
+                pv[128] = pos_inf;
+                pv[192] = pos_sub;
+                pv[256] = pos_zero;
+                pv[320] = pos_inf;
+                pv[384] = neg_inf;
+                pv[448] = 10.0;
+            }
+
+            var ref_out: [256]u32 = undefined;
+            try ref.headPickTop4x64(pv, pi, &ref_out, 1, nc);
+
+            var b_pv = try qs.Buffer.alloc(ctx.dev, @as(usize, nc) * @sizeOf(f32));
+            defer b_pv.deinit();
+            var b_pi = try qs.Buffer.alloc(ctx.dev, @as(usize, nc) * @sizeOf(u32));
+            defer b_pi.deinit();
+            var b_out = try qs.Buffer.alloc(ctx.dev, 256 * @sizeOf(u32));
+            defer b_out.deinit();
+            @memcpy(b_pv.sliceAs(f32, nc).?, pv);
+            @memcpy(b_pi.sliceAs(u32, nc).?, pi);
+            @memset(b_out.sliceAs(u32, 256).?, 0xDEAD_BEEF);
+
+            const params: ref.HeadPickTop4x64Params = .{ .B = 1, .n_chunks = nc };
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            enc.setPipeline(pso_top4);
+            try enc.setBufferHeld(b_pv.raw, b_pv.ownerHold().?, 0, 0);
+            try enc.setBufferHeld(b_pi.raw, b_pi.ownerHold().?, 0, 1);
+            try enc.setBufferHeld(b_out.raw, b_out.ownerHold().?, 0, 2);
+            try enc.setValue(ref.HeadPickTop4x64Params, &params, 3);
+            try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 64, 1, 1 });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            try std.testing.expectEqualSlices(u32, &ref_out, b_out.sliceAs(u32, 256).?);
+        }
+    }
+}
+
+test "gpu: quickgroup-llm qs_llm_argmax_partials_f32 bit-exact parity vs llm_ref (ties, -0/+0, NaN, +/-inf, subnormals, 0xffffffff)" {
+    const allocator = std.testing.allocator;
+    const kg_llm = @import("quickgroup_llm");
+    const fbits = struct {
+        fn f(bits: u32) f32 {
+            return @bitCast(bits);
+        }
+        fn u(val: f32) u32 {
+            return @bitCast(val);
+        }
+    };
+
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+
+    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_llm_argmax_partials_f32",
+        .msl_source = kg_llm.ARGMAX_PARTIALS_MSL,
+        .math_mode = .precise,
+    });
+
+    const pos_zero = fbits.f(0x0000_0000);
+    const neg_zero = fbits.f(0x8000_0000);
+    const pos_sub = fbits.f(0x0000_0001);
+    const neg_sub = fbits.f(0x8000_0001);
+    const pos_inf = fbits.f(0x7f80_0000);
+    const neg_inf = fbits.f(0xff80_0000);
+    const qnan_a = fbits.f(0x7fc0_0001);
+    const qnan_b = fbits.f(0xffc0_0007);
+    const snan = fbits.f(0x7f80_0001);
+
+    const runCase = struct {
+        fn call(
+            c: *qs.Context,
+            p_pso: qs.Pipeline,
+            alloc: std.mem.Allocator,
+            pval: []const f32,
+            pid: []const u32,
+            b: u32,
+            n: u32,
+        ) !void {
+            const total: usize = @as(usize, b) * @as(usize, n);
+            const ref_id = try alloc.alloc(u32, b);
+            defer alloc.free(ref_id);
+            const ref_val = try alloc.alloc(f32, b);
+            defer alloc.free(ref_val);
+            try qs.llm_ref.greedyArgmaxPartials(pval, pid, ref_id, ref_val, b, n);
+
+            var b_val = try qs.Buffer.alloc(c.dev, total * @sizeOf(f32));
+            defer b_val.deinit();
+            var b_id = try qs.Buffer.alloc(c.dev, total * @sizeOf(u32));
+            defer b_id.deinit();
+            var b_out_id = try qs.Buffer.alloc(c.dev, @as(usize, b) * @sizeOf(u32));
+            defer b_out_id.deinit();
+            var b_out_val = try qs.Buffer.alloc(c.dev, @as(usize, b) * @sizeOf(f32));
+            defer b_out_val.deinit();
+
+            @memcpy(b_val.sliceAs(f32, total).?, pval[0..total]);
+            @memcpy(b_id.sliceAs(u32, total).?, pid[0..total]);
+            @memset(b_out_id.sliceAs(u32, b).?, 0xDEAD_BEEF);
+            @memset(b_out_val.sliceAs(u32, b).?, 0xDEAD_BEEF);
+
+            const params: kg_llm.ArgmaxPartialsParams = .{ .B = b, .N = n };
+            var cb = try c.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            enc.setPipeline(p_pso);
+            try enc.setBufferHeld(b_val.raw, b_val.ownerHold().?, 0, 0);
+            try enc.setBufferHeld(b_id.raw, b_id.ownerHold().?, 0, 1);
+            try enc.setBufferHeld(b_out_id.raw, b_out_id.ownerHold().?, 0, 2);
+            try enc.setBufferHeld(b_out_val.raw, b_out_val.ownerHold().?, 0, 3);
+            try enc.setValue(kg_llm.ArgmaxPartialsParams, &params, 4);
+            try enc.dispatchThreadgroups(.{ b, 1, 1 }, .{ 256, 1, 1 });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const got_id = b_out_id.sliceAs(u32, b).?;
+            const got_val = b_out_val.sliceAs(f32, b).?;
+            for (0..b) |bi| {
+                try std.testing.expectEqual(ref_id[bi], got_id[bi]);
+                try std.testing.expectEqual(fbits.u(ref_val[bi]), fbits.u(got_val[bi]));
+            }
+        }
+    }.call;
+
+    // 1. Deterministic edge-case batch (B=8, N=6):
+    //    row 0: exact finite ties with unsorted IDs incl. 0xffffffff -> lowest id wins
+    //    row 1: -0.0 (id=2) vs +0.0 (id=5) -> id=2 wins with -0.0 bits
+    //    row 2: +0.0 (id=2) vs -0.0 (id=5) -> id=2 wins with +0.0 bits
+    //    row 3: duplicate id=9 (-0.0 before +0.0) -> +0.0 wins
+    //    row 4: duplicate id=9 (+0.0 before -0.0) -> +0.0 wins
+    //    row 5: NaN (id=0) vs -inf (id=0xffffffff) -> -inf beats NaN
+    //    row 6: all-NaN with duplicate id=5 -> lowest id, lowest raw bits
+    //    row 7: +inf tie vs +subnormal vs -subnormal -> lowest id +inf wins
+    {
+        const pval = [_]f32{
+            3.5,      4.25,     4.25,    4.25,    -1.0,   4.25,
+            neg_zero, pos_zero, -1.0,    neg_inf, qnan_a, neg_sub,
+            pos_zero, neg_zero, -1.0,    neg_inf, qnan_a, neg_sub,
+            neg_zero, pos_zero, neg_sub, neg_inf, qnan_a, -10.0,
+            pos_zero, neg_zero, neg_sub, neg_inf, qnan_a, -10.0,
+            qnan_a,   neg_inf,  snan,    qnan_b,  qnan_a, snan,
+            qnan_b,   snan,     qnan_a,  qnan_b,  qnan_a, snan,
+            pos_sub,  pos_inf,  neg_sub, pos_inf, qnan_a, std.math.floatMax(f32),
+        };
+        const pid = [_]u32{
+            0,  0xffff_ffff, 42, 7, 1, 99,
+            2,  5,           0,  1, 3, 4,
+            2,  5,           0,  1, 3, 4,
+            9,  9,           1,  2, 3, 4,
+            9,  9,           1,  2, 3, 4,
+            0,  0xffff_ffff, 1,  2, 3, 4,
+            10, 5,           5,  8, 9, 6,
+            0,  100,         1,  3, 2, 4,
+        };
+        try runCase(&ctx, pso, allocator, &pval, &pid, 8, 6);
+    }
+
+    // 2. Boundary & full-scale sizes N = 1, 2, 3, 31, 32, 33, 255, 256, 257, 515, 3157
+    //    plus reversed-row order invariance on GPU.
+    const sizes = [_]u32{ 1, 2, 3, 31, 32, 33, 255, 256, 257, 515, 3157 };
+    const specials = [_]f32{
+        qnan_a,   qnan_b,   snan,    neg_inf, -1000.0, -1.25,  neg_sub,
+        neg_zero, pos_zero, pos_sub, 1.25,    1.25,    1000.0, pos_inf,
+    };
+    var prng = std.Random.DefaultPrng.init(0x5153_4750_5541_5247);
+    const rng = prng.random();
+
+    for (sizes) |n| {
+        const b: u32 = 3;
+        const total: usize = @as(usize, b) * @as(usize, n);
+        const pv = try allocator.alloc(f32, total);
+        defer allocator.free(pv);
+        const pi = try allocator.alloc(u32, total);
+        defer allocator.free(pi);
+        const pv_rev = try allocator.alloc(f32, total);
+        defer allocator.free(pv_rev);
+        const pi_rev = try allocator.alloc(u32, total);
+        defer allocator.free(pi_rev);
+
+        for (0..b) |bi| {
+            for (0..n) |ni| {
+                const idx = bi * @as(usize, n) + ni;
+                if (bi == 0) {
+                    pv[idx] = specials[rng.intRangeLessThan(usize, 0, specials.len)];
+                    pi[idx] = if (ni % 17 == 0) 0xffff_ffff else rng.intRangeLessThan(u32, 0, 16);
+                } else if (bi == 1) {
+                    pv[idx] = if (ni % 2 == 0) qnan_a else qnan_b;
+                    pi[idx] = rng.int(u32);
+                } else {
+                    pv[idx] = if (ni % 2 == 0) neg_zero else pos_zero;
+                    pi[idx] = rng.intRangeLessThan(u32, 0, 32);
+                }
+            }
+            for (0..n) |ni| {
+                pv_rev[bi * @as(usize, n) + ni] = pv[bi * @as(usize, n) + (@as(usize, n) - 1 - ni)];
+                pi_rev[bi * @as(usize, n) + ni] = pi[bi * @as(usize, n) + (@as(usize, n) - 1 - ni)];
+            }
+        }
+
+        try runCase(&ctx, pso, allocator, pv, pi, b, n);
+        try runCase(&ctx, pso, allocator, pv_rev, pi_rev, b, n);
+    }
+}
+
 test "gpu: metal_units precompiled metallibs hit on Metal for all declared units and modes (B-T2)" {
     const allocator = std.testing.allocator;
     const kg_common = @import("quickgroup_common");
@@ -778,13 +1324,28 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     const reg_count = mc.C.call(.qs_library_precompiled_count, .{});
     try std.testing.expectEqual(@as(c_int, @intCast(qs.metal_units.expectedPrecompiledEntryCount())), reg_count);
 
-    // 2. Kernel-group LLM units through production bundle helpers (G01 precise, G02 mlx_safe).
+    // 2. Kernel-group LLM units through production bundle helpers (G01 precise, G02 mlx_safe) and argmax_partials.
+    const kg_llm = @import("quickgroup_llm");
     const core_b = qs.ext.llm.groupLlmCoreBundle(.metal, "qs_llm_greedy_argmax_bf16");
     _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, core_b);
     try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw,
         core_b.msl_source.?.ptr,
         core_b.msl_source.?.len,
+        ctx.dev.info.api_version,
+        @intFromEnum(qs.types.MathMode.precise),
+    }));
+    checks_run += 1;
+
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_llm_argmax_partials_f32",
+        .msl_source = kg_llm.ARGMAX_PARTIALS_MSL,
+        .math_mode = .precise,
+    });
+    try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
+        ctx.dev.raw,
+        kg_llm.ARGMAX_PARTIALS_MSL.ptr,
+        kg_llm.ARGMAX_PARTIALS_MSL.len,
         ctx.dev.info.api_version,
         @intFromEnum(qs.types.MathMode.precise),
     }));
@@ -801,7 +1362,36 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     }));
     checks_run += 1;
 
-    // 3. Kernel-group formats (G03 decode + quant) and common smoke (G04) via runtime assemble* helpers.
+    // 3. Kernel-group formats (G03 decode + quant), fusion standalone units, and common smoke (G04).
+    const kg_fusion = @import("quickgroup_fusion");
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_fusion_pf_gemm_moe_group_u32",
+        .msl_source = kg_fusion.rdna_routing_ref.standalone_msl.MOE_GROUP_DEDUP_MSL,
+        .math_mode = .precise,
+    });
+    try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
+        ctx.dev.raw,
+        kg_fusion.rdna_routing_ref.standalone_msl.MOE_GROUP_DEDUP_MSL.ptr,
+        kg_fusion.rdna_routing_ref.standalone_msl.MOE_GROUP_DEDUP_MSL.len,
+        ctx.dev.info.api_version,
+        @intFromEnum(qs.types.MathMode.precise),
+    }));
+    checks_run += 1;
+
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_fusion_head_pick_toph_f32",
+        .msl_source = kg_fusion.rdna_routing_ref.standalone_msl.HEAD_PICK_MSL,
+        .math_mode = .precise,
+    });
+    try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
+        ctx.dev.raw,
+        kg_fusion.rdna_routing_ref.standalone_msl.HEAD_PICK_MSL.ptr,
+        kg_fusion.rdna_routing_ref.standalone_msl.HEAD_PICK_MSL.len,
+        ctx.dev.info.api_version,
+        @intFromEnum(qs.types.MathMode.precise),
+    }));
+    checks_run += 1;
+
     const fmt_msl = try kg_formats.assembleFormatsMsl(allocator);
     defer allocator.free(fmt_msl);
     _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
@@ -851,7 +1441,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     checks_run += 1;
 
     // 4. Metal 4 NAX units + Tier 2 collapsed split-K/fused/accum in BOTH precise and fast modes (L03/L04, L08-L10, C01, C02, I01, B-T6).
-    var expected_checks: usize = ops_checks.len + 5 + 2 + 1;
+    var expected_checks: usize = ops_checks.len + 8 + 2 + 1;
     for ([_]qs.types.MathMode{ .precise, .fast }) |mode| {
         const accum_src = qs.mlx_nax_gemm.SPLITK_ACCUM_SOURCE;
         _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
