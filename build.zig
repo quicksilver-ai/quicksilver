@@ -4462,13 +4462,13 @@ pub fn build(b: *std.Build) void {
             },
             .{
                 .name = "env-load-order-l4",
-                .filter = "ENV-O L4: getMathOrder first call honors QUICKSILVER_MATH_ORDER=mlx",
+                .filter = "ENV-O L4: defaultOrder first call honors QUICKSILVER_MATH_ORDER=mlx",
                 .env_name = "QUICKSILVER_MATH_ORDER",
                 .env_val = "mlx",
             },
             .{
                 .name = "env-load-order-l5",
-                .filter = "ENV-O L5: invalid env fails Context.init then getMathOrder returns InvalidEnvValue without panic",
+                .filter = "ENV-O L5: invalid env fails Context.init then defaultOrder returns InvalidEnvValue without panic",
                 .env_name = "QS_EAGER_V2",
                 .env_val = "yes",
             },

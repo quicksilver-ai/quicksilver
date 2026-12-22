@@ -1,4 +1,4 @@
-// Quicksilver Dynamic Backend Extension C ABI (`QS_BACKEND_ABI_VERSION = 4`).
+// Quicksilver Dynamic Backend Extension C ABI (`QS_BACKEND_ABI_VERSION = 5`).
 //
 // Every GPU engine backend (`quickmetal`, `quickcuda`, `quickrdna4`,
 // `quickhip`) compiles as an independent shared library (`.dylib` / `.so`) installed
@@ -31,7 +31,7 @@ extern "C" {
 #endif
 
 // Bump QS_BACKEND_ABI_VERSION in the same PR for any change to the invocation contract or layout.
-#define QS_BACKEND_ABI_VERSION 4u
+#define QS_BACKEND_ABI_VERSION 5u
 
 // Configuration flags passed to `device_init_default`.
 // Unknown/reserved bits MUST be refused with `QS_BACKEND_INIT_ERR_CONFIG`.
@@ -264,8 +264,6 @@ typedef struct QsBackendVTable {
     int (*buffer_alloc)(void* dev, size_t len, uint8_t domain, QsBackendRawBuffer* out_buf);
     int (*buffer_wrap_host_nocopy)(void* dev, void* aligned_ptr, size_t aligned_len, void** out_buf);
     void* (*buffer_retain)(void* buf);
-    // Optional (mandatory for QS_BACKEND_METAL, NULL if unused): mark buffer purgeable/empty.
-    void (*buffer_purge)(void* buf);
     void (*buffer_release)(void* buf);
     int (*copy_h2d)(
         void* stream,

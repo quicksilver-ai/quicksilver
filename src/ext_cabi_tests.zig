@@ -923,7 +923,6 @@ const HeadlessMlxFixture = struct {
         v.deviceRelease = devRelease;
         v.streamRelease = streamRelease;
         v.bufferRelease = bufRelease;
-        v.bufferPurge = null;
         v.eventCreate = evtCreate;
         v.eventRelease = evtRelease;
         v.eventValue = evtValue;
