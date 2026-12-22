@@ -24,15 +24,24 @@ for stray in .zig-cache zig-out zig-pkg; do
   fi
 done
 
+# Forward materialized quicktok adapter when present so `quicktok` and `quickserve` exports
+# are also compiled and checked against root `build.zig.zon` `.paths` (#905 E2).
+QT_ARGS=()
+if [ -f "$ROOT/.quickpack/quicktok/.quickpack/libs/mlx_serve_text/src/sdk/tokenizer/load.zig" ]; then
+  QT_ARGS+=("-Dquicktok-mlx-serve-dir=$ROOT/.quickpack/quicktok/.quickpack/libs/mlx_serve_text")
+fi
+
 # Run 1: local path dependency (`.quicksilver = .{ .path = "../.." }`), zero network.
 mkdir -p "$TMP/gc-path" "$TMP/cache-path" "$TMP/out-path"
 (
   cd "$CONSUMER"
+  ZIG_LOCAL_CACHE_DIR="$TMP/cache-path" \
   ZIG_GLOBAL_CACHE_DIR="$TMP/gc-path" \
     zig build \
       --cache-dir "$TMP/cache-path" \
       --prefix "$TMP/out-path" \
-      -Dprecompile-metal=false
+      -Dprecompile-metal=false \
+      ${QT_ARGS[@]+"${QT_ARGS[@]}"}
 )
 echo "PASS G-fixture Run 1: path dependency compiles broad consumer surface"
 
@@ -61,14 +70,12 @@ fi
 
 (
   cd "$TMP/hash-consumer"
+  ZIG_LOCAL_CACHE_DIR="$TMP/cache-hash" \
   ZIG_GLOBAL_CACHE_DIR="$TMP/gc-hash" \
-    zig build \
+    zig build install test \
       --cache-dir "$TMP/cache-hash" \
-      --prefix "$TMP/out-hash"
-  ZIG_GLOBAL_CACHE_DIR="$TMP/gc-hash" \
-    zig build test \
-      --cache-dir "$TMP/cache-hash" \
-      --prefix "$TMP/out-hash"
+      --prefix "$TMP/out-hash" \
+      ${QT_ARGS[@]+"${QT_ARGS[@]}"}
 )
 echo "PASS G-fixture Run 2: .paths-filtered archive dependency compiles and passes B-T4 with default precompile"
 

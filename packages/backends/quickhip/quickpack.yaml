@@ -13,11 +13,9 @@ entrypoints:
   default:
     library: zig-out/lib/libquickhip{ext}
     symbol: qs_backend_plugin_init_v3
-    build: zig build quickhip -Doptimize=ReleaseFast
   hip:
     library: zig-out/lib/libquickhip{ext}
     symbol: qs_backend_plugin_init_v3
-    build: zig build quickhip -Doptimize=ReleaseFast
     target: amd-hip
 
 scripts:

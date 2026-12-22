@@ -142,6 +142,9 @@ const PayloadPool = struct {
     /// Registers `payload` in the host-owned completion table and returns a non-zero opaque ID.
     /// `payload.ready` MUST already be stored with `.release` before calling.
     fn registerId(self: *PayloadPool, payload: *HandlerPayload) Error!usize {
+        if (comptime builtin.is_test) {
+            if (g_test_fail_register_id.load(.acquire)) return Error.OutOfMemory;
+        }
         self.lock();
         const idx: u16 = if (self.free_slot_head != NONE_IDX) blk: {
             const popped = self.free_slot_head;
@@ -211,6 +214,16 @@ pub fn setTestAfterPromoteHookForTest(hook: ?TestAfterPromoteHook) void {
         if (!builtin.is_test) @compileError("setTestAfterPromoteHookForTest is test-only");
     }
     g_test_after_promote_hook.store(hook, .release);
+}
+
+var g_test_fail_register_id: if (builtin.is_test) std.atomic.Value(bool) else void =
+    if (builtin.is_test) .init(false) else {};
+
+pub fn setTestFailRegisterIdForTest(fail: bool) void {
+    comptime {
+        if (!builtin.is_test) @compileError("setTestFailRegisterIdForTest is test-only");
+    }
+    g_test_fail_register_id.store(fail, .release);
 }
 
 /// Single owner of the post-completion sequence, invoked EXCLUSIVELY from the mandatory backend
@@ -728,6 +741,28 @@ pub const CommandBuffer = struct {
         return .{ .ok = .{ .hc = st.hold_ctx, .depth = depth } };
     }
 
+    /// Retires `CmdState` and releases the uncommitted backend handle once on any post-promotion
+    /// failure exit of `commitAsync`, so `phase()` never reports `.committed` for a buffer that
+    /// never ran and subsequent `wait()` / `release()` fail closed / no-op cleanly.
+    fn abortFailedCommit(
+        self: CommandBuffer,
+        raw: *anyopaque,
+        payload: *HandlerPayload,
+        hc: *HoldContext,
+        host_id: ?usize,
+    ) void {
+        if (host_id) |id| _ = g_payload_pool.takeById(id);
+        if (g_cmd_states.retireTake(self.handle)) |st_val| {
+            var st = st_val;
+            defer st.hold_ctx.unref();
+            st.deinitDebug();
+            self.vt.cmdRelease(raw);
+        }
+        payload.holds.releaseAllGpu(hc);
+        payload.ready.store(0, .monotonic);
+        g_payload_pool.release(payload);
+    }
+
     pub fn commitAsync(self: CommandBuffer) Error!void {
         const raw = self.currentRaw() orelse return Error.CommandBufferCommitFailed;
 
@@ -766,18 +801,13 @@ pub const CommandBuffer = struct {
 
         payload.ready.store(1, .release);
         const host_id = g_payload_pool.registerId(payload) catch |e| {
-            payload.holds.releaseAllGpu(hc);
-            payload.ready.store(0, .monotonic);
-            g_payload_pool.release(payload);
+            self.abortFailedCommit(raw, payload, hc, null);
             return e;
         };
         const host_cookie: ?*anyopaque = @ptrFromInt(host_id);
 
         self.vt.cmdAddCompletedHandler(raw, onCmdBufCompletedTrampoline, host_cookie) catch |e| {
-            _ = g_payload_pool.takeById(host_id);
-            payload.holds.releaseAllGpu(hc);
-            payload.ready.store(0, .monotonic);
-            g_payload_pool.release(payload);
+            self.abortFailedCommit(raw, payload, hc, host_id);
             return e;
         };
 
@@ -788,10 +818,7 @@ pub const CommandBuffer = struct {
         self.vt.cmdCommitAsync(raw) catch |e| {
             // Backend refused commit; handler will never execute. Unregister host ID first so
             // any illegal late callback fails closed without touching released payload memory.
-            _ = g_payload_pool.takeById(host_id);
-            payload.holds.releaseAllGpu(hc);
-            payload.ready.store(0, .monotonic);
-            g_payload_pool.release(payload);
+            self.abortFailedCommit(raw, payload, hc, host_id);
             return e;
         };
 
@@ -823,11 +850,7 @@ pub const CommandBuffer = struct {
     }
 
     pub fn commitAndWait(self: *CommandBuffer) Error!GpuTiming {
-        const was_recording = (self.phase() == .recording);
-        self.commitAsync() catch |e| {
-            if (was_recording and self.phase() == .committed) self.release();
-            return e;
-        };
+        try self.commitAsync();
         return self.wait();
     }
 
@@ -1180,12 +1203,19 @@ pub const Encoder = struct {
 
     /// Replay-internal staging helper used ONLY by `ReplayGraph.replayWithMode` when replaying a
     /// recorded graph into another recording `Encoder`, preserving all location metadata intact
-    /// while clearing source-graph `bytes_pool` verify-name offsets.
-    pub fn stageSlotBindingFromReplay(self: *Encoder, binding: replay_mod.SlotBinding) Error!void {
+    /// while clearing source-graph `bytes_pool` verify-name offsets. When `is_inline` is true
+    /// (inline-backed outer patch), validates `checkInlineSlotAllowed` and sets `bound_inline_mask`.
+    pub fn stageSlotBindingFromReplay(self: *Encoder, binding: replay_mod.SlotBinding, is_inline: bool) Error!void {
         try self.verifyLive(false);
         if (self.recorder == null) return Error.UnsupportedOperation;
         if (binding.slot >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
-        self.bound_inline_mask &= ~(@as(u32, 1) << @as(u5, @intCast(binding.slot)));
+        const bit = @as(u32, 1) << @as(u5, @intCast(binding.slot));
+        if (is_inline) {
+            try self.checkInlineSlotAllowed(binding.slot);
+            self.bound_inline_mask |= bit;
+        } else {
+            self.bound_inline_mask &= ~bit;
+        }
         var clean = binding;
         clean.verify_name_off = 0;
         clean.verify_name_len = 0;
@@ -1257,14 +1287,14 @@ pub const Encoder = struct {
     fn setTensorAccess(self: *Encoder, tensor: Tensor, index: u32, is_write: bool, verify_name: []const u8) Error!void {
         try self.verifyLive(false);
         if (index >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
-        if (tensor.mtl_buf) |b| {
+        if (tensor.mtlBuf()) |b| {
             if (self.raw) |raw| {
                 if (tensor.owner) |own| {
                     try self.addHoldFast(own, b);
                 } else if (comptime DEBUG_VERIFY_HOLDS) {
                     _ = g_cmd_states.withLocked(self.handle, b, CommandBuffer.recordUnboundBufLocked);
                 }
-                self.vt.encSetBuffer(raw, b, tensor.byte_offset, index);
+                self.vt.encSetBuffer(raw, b, tensor.byteOffset(), index);
             }
             if (self.recorder) |graph| {
                 var sb = try replay_mod.SlotBinding.fromTensor(@intCast(index), is_write, tensor);
@@ -1282,24 +1312,23 @@ pub const Encoder = struct {
                 };
             }
             self.bound_inline_mask &= ~(@as(u32, 1) << @as(u5, @intCast(index)));
-        } else if (tensor.inline_ptr) |p| {
+        } else if (tensor.inlineBytes()) |ib| {
             const nb = tensor.nbytes();
-            if (nb == 0 or nb > types.MAX_INLINE_BYTES) return Error.InvalidShape;
+            if (nb == 0 or nb > types.MAX_INLINE_BYTES or nb > ib.len) return Error.InvalidShape;
             try self.checkInlineSlotAllowed(index);
             self.bound_inline_mask |= (@as(u32, 1) << @as(u5, @intCast(index)));
-            if (self.raw) |raw| self.vt.encSetBytes(raw, p, nb, index);
+            if (self.raw) |raw| self.vt.encSetBytes(raw, ib.ptr, nb, index);
             if (self.recorder) |graph| {
-                if (tensor.patch_id != null) {
+                if (tensor.patchId() != null) {
                     const sb = try replay_mod.SlotBinding.fromTensor(@intCast(index), is_write, tensor);
                     self.staged_slots[index] = .{
                         .active = true,
                         .binding = sb,
                     };
                 } else {
-                    const bytes: [*]const u8 = @ptrCast(p);
                     const pool_off: u32 = @intCast(graph.bytes_pool.items.len);
                     const sb = try replay_mod.SlotBinding.fromInlineBytes(@intCast(index), pool_off, nb);
-                    graph.bytes_pool.appendSlice(graph.allocator, bytes[0..nb]) catch return Error.OutOfMemory;
+                    graph.bytes_pool.appendSlice(graph.allocator, ib[0..nb]) catch return Error.OutOfMemory;
                     self.staged_slots[index] = .{
                         .active = true,
                         .binding = sb,

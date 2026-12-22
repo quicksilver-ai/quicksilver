@@ -16,7 +16,8 @@ test "mlx_nax_gemm & mlx_nax_sdpa: headless dispatch tests" {
 }
 
 test "types: Tensor contiguous shape, strides, reshape, and sliceDim0" {
-    const t = try qs.Tensor.initContiguous(null, 256, null, &.{ 4, 8, 2048 }, .bfloat16);
+    const dummy_buf: usize = 0x1000;
+    const t = try qs.Tensor.initContiguous(@ptrFromInt(dummy_buf), 256, null, &.{ 4, 8, 2048 }, .bfloat16);
     try std.testing.expectEqual(@as(u8, 3), t.ndim);
     try std.testing.expectEqual(@as(usize, 4 * 8 * 2048), t.elemCount());
     try std.testing.expectEqual(@as(usize, 4 * 8 * 2048 * 2), t.nbytes());
@@ -28,14 +29,11 @@ test "types: Tensor contiguous shape, strides, reshape, and sliceDim0" {
     const r = try t.reshape(&.{ 32, 2048 });
     try std.testing.expectEqual(@as(u8, 2), r.ndim);
     try std.testing.expectEqual(@as(i32, 32), r.shape[0]);
-    try std.testing.expectEqual(@as(usize, 256), r.byte_offset);
+    try std.testing.expectEqual(@as(usize, 256), r.byteOffset());
 
-    const dummy_buf: usize = 0x1000;
-    var owned_view = t;
-    owned_view.mtl_buf = @ptrFromInt(dummy_buf);
-    const s = try owned_view.sliceDim0(2, 2);
+    const s = try t.sliceDim0(2, 2);
     try std.testing.expectEqual(@as(i32, 2), s.shape[0]);
-    try std.testing.expectEqual(@as(usize, 256 + 2 * 8 * 2048 * 2), s.byte_offset);
+    try std.testing.expectEqual(@as(usize, 256 + 2 * 8 * 2048 * 2), s.byteOffset());
 }
 
 test "types: IEEE-754 RNE f32 <-> bf16 round-trip" {
@@ -295,8 +293,8 @@ test "backend: HAL VTable selection and KernelBundle multi-target routing" {
     try std.testing.expectEqual(@as(usize, 2), cuda_fast.len);
     try std.testing.expectEqualStrings("-DQS_FAST_MATH=1", std.mem.span(cuda_fast[1]));
 
-    // `.mlx_safe` (= 3, never reusing `relaxed` = 2) is Metal-only and fails closed on non-Metal and prebuilt binaries.
-    try std.testing.expectEqual(@as(c_int, 2), @intFromEnum(qs.types.MathMode.relaxed));
+    // `.mlx_safe` (= 3, never reusing deleted `relaxed` = 2) is Metal-only and fails closed on non-Metal and prebuilt binaries.
+    try std.testing.expectEqual(@as(?qs.types.MathMode, null), qs.types.MathMode.fromInt(2));
     try std.testing.expectEqual(@as(c_int, 3), @intFromEnum(qs.types.MathMode.mlx_safe));
     try std.testing.expectError(qs.Error.UnsupportedOperation, qs.backend.cuda.nvrtcCompileFlags(.mlx_safe));
     try std.testing.expectError(qs.Error.UnsupportedOperation, qs.backend.cuda.vtable.kernelCompile(@ptrFromInt(0x1000), .cuda_c, "x", "k", .mlx_safe));
@@ -557,16 +555,14 @@ test "ext.plugin_registry: register, freeze, invoke, re-entrant compose, arity/b
     try std.testing.expectError(qs.Error.InvalidShape, bad_sh.toTensor());
 
     // Unregistered op is rejected while frozen.
-    var out_t = sample_t;
-    out_t.patch_id = 3;
-    out_t.patch_rel_offset = 128;
+    const out_t = try (try sample_t.withPatch(3)).advanceBytes(128);
     var outs = [_]qs.Tensor{out_t};
     try std.testing.expectError(qs.Error.FunctionNotFound, reg.invokeTensors("acme.missing", null, null, null, null, &.{sample_t}, &outs, null));
 
     // A registered op invoked via invokeTensors preserves the caller's output patch fields.
     try reg.invokeTensors("acme.tensor_noop", null, null, null, null, &.{sample_t}, &outs, null);
-    try std.testing.expectEqual(@as(?u16, 3), outs[0].patch_id);
-    try std.testing.expectEqual(@as(usize, 128), outs[0].patch_rel_offset);
+    try std.testing.expectEqual(@as(?u16, 3), outs[0].patchId());
+    try std.testing.expectEqual(@as(usize, 128), outs[0].patchRelOffset());
 
     // Shutdown runs each distinct (deinit fn, userdata) once.
     try reg.shutdown();
@@ -1951,9 +1947,9 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
 
     const ext_buf: *anyopaque = @ptrFromInt(0x7000);
     var ext_slot: qs.lifecycle.hold.ResidencySlot = .{};
-    try std.testing.expect(ctx.holdContext().admitSlot(&ext_slot, ext_buf, 4096, false, false));
+    try std.testing.expect(ctx.holdContext().wireSlot(&ext_slot, ext_buf, 4096, .{}));
     try std.testing.expectEqual(ext_buf, Rec.last_res_add_buf.?);
-    try std.testing.expect(ctx.holdContext().evictSlot(&ext_slot));
+    try std.testing.expect(ctx.holdContext().evictSlotDetailed(&ext_slot).safe_to_purge);
     try std.testing.expectEqual(ext_buf, Rec.last_res_rem_buf.?);
     try std.testing.expectEqual(@as(usize, 1), Rec.res_add_calls);
     try std.testing.expectEqual(@as(usize, 1), Rec.res_rem_calls);
@@ -2100,8 +2096,8 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
         };
         defer p_ctx.deinit();
         var p_slot: qs.lifecycle.hold.ResidencySlot = .{};
-        try std.testing.expect(!p_ctx.holdContext().admitSlot(&p_slot, ext_buf, 4096, false, false));
-        try std.testing.expect(p_ctx.holdContext().evictSlot(&p_slot));
+        try std.testing.expect(!p_ctx.holdContext().wireSlot(&p_slot, ext_buf, 4096, .{}));
+        try std.testing.expect(p_ctx.holdContext().evictSlotDetailed(&p_slot).safe_to_purge);
         p_ctx.commitResidency();
         _ = try p_ctx.wraps.wrapExternal(p_dev, backing.ptr, backing.len);
         p_ctx.invalidateExternalRange(backing.ptr, backing.len);
@@ -2667,25 +2663,28 @@ test "native llm: projection contracts and backend preflight" {
 
 test "Tensor.tryReshapeView zero-copy strided views and copy fallbacks" {
     // 1. Full-Attn q_proj slice [1, 17724, 8192] from joined_qkvi [1, 17724, 9856] -> [1, 17724, 16, 512]
-    const dummy_inline: u32 = 0x12345678;
-    const q_proj: qs.Tensor = .{
-        .byte_offset = 1024,
-        .inline_ptr = &dummy_inline,
-        .patch_id = 7,
-        .patch_rel_offset = 256,
+    const dummy_buf: *anyopaque = @ptrFromInt(0x1000);
+    const q_proj_base: qs.Tensor = .{
         .dtype = .bfloat16,
         .ndim = 3,
         .shape = .{ 1, 17724, 8192, 0, 0, 0, 0, 0 },
         .strides = .{ 17724 * 9856, 9856, 1, 0, 0, 0, 0, 0 },
     };
+    const q_proj = try (try (try q_proj_base.rebindBuffer(dummy_buf, null, 768, null)).withPatch(7)).advanceBytes(256);
     const qg = q_proj.tryReshapeView(&.{ 1, 17724, 16, 512 }) orelse return error.ExpectedZeroCopyView;
     try std.testing.expectEqual(@as(u8, 4), qg.ndim);
     try std.testing.expectEqualSlices(i32, &.{ 1, 17724, 16, 512 }, qg.shapeSlice());
     try std.testing.expectEqualSlices(i64, &.{ 17724 * 9856, 9856, 512, 1 }, qg.stridesSlice());
-    try std.testing.expectEqual(@as(usize, 1024), qg.byte_offset);
-    try std.testing.expectEqual(@as(?*const anyopaque, &dummy_inline), qg.inline_ptr);
-    try std.testing.expectEqual(@as(?u16, 7), qg.patch_id);
-    try std.testing.expectEqual(@as(usize, 256), qg.patch_rel_offset);
+    try std.testing.expectEqual(@as(usize, 1024), qg.byteOffset());
+    try std.testing.expectEqual(@as(?u16, 7), qg.patchId());
+    try std.testing.expectEqual(@as(usize, 256), qg.patchRelOffset());
+
+    const dummy_inline: [512]u8 = @splat(0);
+    const q_inline = try (try (try q_proj_base.withInline(&dummy_inline)).withPatch(7)).advanceBytes(256);
+    const qg_inline = q_inline.tryReshapeView(&.{ 1, 17724, 16, 512 }) orelse return error.ExpectedZeroCopyView;
+    try std.testing.expectEqual(@as(?*const anyopaque, @ptrCast(&dummy_inline[256])), qg_inline.inlinePtr());
+    try std.testing.expectEqual(@as(?u16, 7), qg_inline.patchId());
+    try std.testing.expectEqual(@as(usize, 256), qg_inline.patchRelOffset());
 
     // 2. Non-contiguous outer + inner split with inserted/removed unit axes
     const gdn_z: qs.Tensor = .{
@@ -2726,12 +2725,12 @@ test "Tensor.tryReshapeView zero-copy strided views and copy fallbacks" {
     try std.testing.expectEqualSlices(i64, &.{ -2, -1 }, neg2.stridesSlice());
 
     // 6. 0-D scalar <-> [1] round-trip, row-contiguous, and non-contiguous zero-element tensor
-    const scalar = try qs.Tensor.initContiguous(null, 64, null, &.{}, .float32);
+    const scalar = try qs.Tensor.initContiguous(dummy_buf, 64, null, &.{}, .float32);
     const s1 = scalar.tryReshapeView(&.{1}) orelse return error.ExpectedZeroCopyView;
     try std.testing.expectEqualSlices(i32, &.{1}, s1.shapeSlice());
     const s0 = s1.tryReshapeView(&.{}) orelse return error.ExpectedZeroCopyView;
     try std.testing.expectEqual(@as(u8, 0), s0.ndim);
-    try std.testing.expectEqual(@as(usize, 64), s0.byte_offset);
+    try std.testing.expectEqual(@as(usize, 64), s0.byteOffset());
 
     const empty_strided: qs.Tensor = .{
         .dtype = .bfloat16,
@@ -3858,22 +3857,16 @@ test "native llm_ref: every public op rejects usize-overflowing shape products (
 
 test "native llm: view, slice and structured preflight errors" {
     const llm = qs.llm;
-    var base: qs.Tensor = .{
-        .mtl_buf = @ptrFromInt(0x1000),
-        .dtype = .bfloat16,
-        .ndim = 3,
-        .shape = .{ 2, 4, 8, 0, 0, 0, 0, 0 },
-        .strides = .{ 32, 8, 1, 0, 0, 0, 0, 0 },
-    };
+    var base = try qs.Tensor.initContiguous(@ptrFromInt(0x1000), 0, null, &.{ 2, 4, 8 }, .bfloat16);
     const v = try llm.view(base, &.{ 8, 8 });
     try std.testing.expectEqual(@as(u8, 2), v.ndim);
     try std.testing.expectEqualSlices(i32, &.{ 8, 8 }, v.shapeSlice());
-    try std.testing.expectEqual(@as(usize, 0), v.byte_offset);
+    try std.testing.expectEqual(@as(usize, 0), v.byteOffset());
     try std.testing.expectError(error.InvalidShape, llm.view(base, &.{ 3, 21 }));
     try std.testing.expectError(error.InvalidShape, llm.view(base, &.{}));
     const sl = try llm.slice(base, 1, 1);
     try std.testing.expectEqual(@as(i32, 1), sl.shape[0]);
-    try std.testing.expectEqual(@as(usize, 32 * 2), sl.byte_offset);
+    try std.testing.expectEqual(@as(usize, 32 * 2), sl.byteOffset());
     try std.testing.expectError(error.InvalidShape, llm.slice(base, 3, 1));
 
     // Non-contiguous strided view splits within a stride block but rejects cross-boundary merges.
@@ -3934,9 +3927,10 @@ test "kv ledger P07/P08: close refuses active lease, closed ledger refuses ops, 
     // P08: close refuses while any lease is open.
     try std.testing.expectError(kv.Error.ActiveLease, ledger.close());
 
-    // Invalid/unknown lease IDs rejected, and lease-id exhaustion (`maxInt(u64)`) refuses bind without mutating state.
-    try std.testing.expectError(kv.Error.InvalidLease, ledger.complete(0, .ok));
-    try std.testing.expectError(kv.Error.InvalidLease, ledger.complete(lid + 1, .ok));
+    // Invalid/unknown lease tokens rejected, and lease-id exhaustion (`maxInt(u64)`) refuses bind without mutating state.
+    try std.testing.expect(lid.isValid());
+    try std.testing.expectError(kv.Error.InvalidLease, ledger.complete(kv.LeaseToken.invalid, .ok));
+    try std.testing.expectError(kv.Error.InvalidLease, ledger.complete(.{ .id = lid.id + 1 }, .ok));
     {
         var exh = try kv.Ledger.init(std.testing.allocator, .{ .max_slots = 1, .num_pages = 2, .page_size = 4, .bytes_per_page = 4096 });
         defer exh.deinit();
@@ -4051,14 +4045,14 @@ test "kv ledger S03/S04/C02: auto-bind queue affinity, pipelined pending-len rea
     // Committed len is still 0 until completion; pending_len is 4.
     try std.testing.expectEqual(@as(u32, 0), try ledger.seqLen(h1));
     try std.testing.expectEqual(@as(u32, 4), try ledger.seqPendingLen(h1));
-    const v1 = ledger.leaseView(l1).?;
+    const v1 = ledger.leaseView(l1.id).?;
     try std.testing.expectEqualSlices(i32, &.{4}, v1.seq_lens);
     try std.testing.expectEqual(@as(usize, 4), v1.slot_mapping.len);
 
     // Second lease on the SAME sequence before l1 completes reads len (0) + earlier pending writes (4) = 4 (read-only)
     // and appends at start_pos=4 (effective_len=6).
     const l1_ro = try ledger.bind(0xAAA1, &.{.{ .seq = h1, .append = 0 }}, .{});
-    const v1_ro = ledger.leaseView(l1_ro).?;
+    const v1_ro = ledger.leaseView(l1_ro.id).?;
     try std.testing.expectEqualSlices(i32, &.{4}, v1_ro.seq_lens);
     try std.testing.expectEqual(@as(u32, 4), v1_ro.entries[0].start_pos);
 
@@ -4074,7 +4068,7 @@ test "kv ledger S03/S04/C02: auto-bind queue affinity, pipelined pending-len rea
     try ledger.complete(l1_ro, .ok);
 
     const l1_next = try ledger.bind(0xAAA1, &.{.{ .seq = h1, .append = 2, .tokens = &t1_more }}, .{});
-    const v1_next = ledger.leaseView(l1_next).?;
+    const v1_next = ledger.leaseView(l1_next.id).?;
     try std.testing.expectEqualSlices(i32, &.{6}, v1_next.seq_lens);
     try std.testing.expectEqual(@as(u32, 4), v1_next.entries[0].start_pos);
     try ledger.complete(l1_next, .ok);
@@ -4087,7 +4081,7 @@ test "kv ledger S03/S04/C02: auto-bind queue affinity, pipelined pending-len rea
     const h2 = try ledger.open();
     try std.testing.expectEqual(@as(u32, 0), try ledger.seqLen(h2));
     const l2 = try ledger.bind(0xAAA1, &.{.{ .seq = h2, .append = 0 }}, .{});
-    const v2 = ledger.leaseView(l2).?;
+    const v2 = ledger.leaseView(l2.id).?;
     try std.testing.expectEqualSlices(i32, &.{0}, v2.seq_lens);
     try std.testing.expectEqual(@as(usize, 0), v2.block_tables.len);
     try ledger.complete(l2, .ok);
@@ -4095,7 +4089,7 @@ test "kv ledger S03/S04/C02: auto-bind queue affinity, pipelined pending-len rea
     // Next append on h2 reuses physical memory cleanly and only exposes h2's 1 newly written token.
     const t2 = [_]i32{99};
     const l3 = try ledger.bind(0xAAA1, &.{.{ .seq = h2, .append = 1, .tokens = &t2 }}, .{});
-    const v3 = ledger.leaseView(l3).?;
+    const v3 = ledger.leaseView(l3.id).?;
     try std.testing.expect(v3.block_tables[0] >= 0);
     _ = p0;
     try std.testing.expectEqualSlices(i32, &.{1}, v3.seq_lens);
@@ -4154,8 +4148,8 @@ test "kv ledger S09: lease owns independent table memory across interleaved step
     const la = try ledger.bind(1, &.{.{ .seq = ha, .append = 5, .tokens = &ta }}, .{});
     const lb = try ledger.bind(1, &.{.{ .seq = hb, .append = 2, .tokens = &tb }}, .{});
 
-    const va = ledger.leaseView(la).?;
-    const vb = ledger.leaseView(lb).?;
+    const va = ledger.leaseView(la.id).?;
+    const vb = ledger.leaseView(lb.id).?;
     try std.testing.expect(va.block_tables.ptr != vb.block_tables.ptr);
     try std.testing.expect(va.slot_mapping.ptr != vb.slot_mapping.ptr);
     try std.testing.expect(va.seq_lens.ptr != vb.seq_lens.ptr);
@@ -4164,7 +4158,7 @@ test "kv ledger S09: lease owns independent table memory across interleaved step
 
     // Completing la early leaves lb's tables untouched and valid.
     try ledger.complete(la, .ok);
-    const vb_after = ledger.leaseView(lb).?;
+    const vb_after = ledger.leaseView(lb.id).?;
     try std.testing.expectEqualSlices(i32, &.{2}, vb_after.seq_lens);
     try std.testing.expectEqual(@as(usize, 2), vb_after.slot_mapping.len);
     try ledger.complete(lb, .ok);
@@ -4245,7 +4239,7 @@ test "kv ledger E02/B05: copy-on-write on shared page preserves peer/radix page 
     // Bind 2 new tokens on B -> MUST copy-on-write donated[1] (copy_tokens == 2) to a fresh private page!
     const new_toks = [_]i32{ 77, 88 };
     const lb_cancel = try ledger.bind(1, &.{.{ .seq = hb, .append = 2, .tokens = &new_toks }}, .{});
-    const vc = ledger.leaseView(lb_cancel).?;
+    const vc = ledger.leaseView(lb_cancel.id).?;
     try std.testing.expectEqual(@as(usize, 1), vc.cow_copies.len);
     try std.testing.expectEqual(donated[1], vc.cow_copies[0].src_page);
     const dst_cancel = vc.cow_copies[0].dst_page;
@@ -4267,7 +4261,7 @@ test "kv ledger E02/B05: copy-on-write on shared page preserves peer/radix page 
 
     // Re-bind and complete OK -> B now owns private page dst_ok with updated tokens, while radix page is untouched!
     const lb_ok = try ledger.bind(1, &.{.{ .seq = hb, .append = 2, .tokens = &new_toks }}, .{});
-    const vok = ledger.leaseView(lb_ok).?;
+    const vok = ledger.leaseView(lb_ok.id).?;
     try std.testing.expectEqual(@as(usize, 1), vok.cow_copies.len);
     const dst_ok = vok.cow_copies[0].dst_page;
     try ledger.complete(lb_ok, .ok);
@@ -4306,7 +4300,7 @@ test "kv ledger E02/B05: copy-on-write on shared page preserves peer/radix page 
             .{ .seq = sa, .append = 2, .tokens = &ta },
             .{ .seq = sb, .append = 2, .tokens = &tb },
         }, .{});
-        const vc2 = ledger.leaseView(l_cancel).?;
+        const vc2 = ledger.leaseView(l_cancel.id).?;
         try std.testing.expectEqual(@as(usize, 2), vc2.cow_copies.len);
         try std.testing.expectEqual(p, vc2.cow_copies[0].src_page);
         try std.testing.expectEqual(p, vc2.cow_copies[1].src_page);
@@ -4356,7 +4350,7 @@ test "kv ledger E02/B05: copy-on-write on shared page preserves peer/radix page 
         _ = try ledger.rewind(hb2, 2);
         const t_add = [_]i32{ 91, 92 };
         const lb2 = try ledger.bind(1, &.{.{ .seq = hb2, .append = 2, .tokens = &t_add }}, .{});
-        const dst = ledger.leaseView(lb2).?.cow_copies[0].dst_page;
+        const dst = ledger.leaseView(lb2.id).?.cow_copies[0].dst_page;
         // Radix releases its ref on `src` while lb2 pins `src` -> `src` transitions `held -> draining`!
         try ledger.releaseRadixPage(src);
         try std.testing.expectEqual(kv.PageState.draining, try ledger.pageState(src));
@@ -4587,7 +4581,7 @@ test "kv ledger T01: owner-thread check enforced on all mutations and owner-gate
     const RogueCtx = struct {
         ledger: *kv.Ledger,
         h: kv.SeqHandle,
-        lid: kv.LeaseId,
+        lid: kv.LeaseToken,
         observed_live: u32 = 0,
         open_err: ?kv.Error = null,
         bind_err: ?kv.Error = null,
@@ -4753,7 +4747,7 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
     try std.testing.expect(plan_rep.fits_free_pages);
     try std.testing.expectEqual(@as(u32, 4), plan_rep.table_max_pages);
     const l_rep = try ledger.bind(1, &.{.{ .seq = h1, .append = 4, .tokens = &t4 }}, .{ .pad_max_pages = 4, .max_pages_limit = 4 });
-    const vr = ledger.leaseView(l_rep).?;
+    const vr = ledger.leaseView(l_rep.id).?;
     try std.testing.expectEqual(@as(u32, 4), vr.max_pages);
     try std.testing.expectEqual(@as(usize, 4), vr.block_tables.len);
     try std.testing.expect(vr.block_tables[0] >= 0);
@@ -4859,6 +4853,202 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
             try std.testing.expectEqual(@as(u32, 0), oom_l.stats().radix_pages);
             _ = try oom_l.end(hs, 0, null);
         }
+    }
+}
+
+test "kv ledger #225 P2: LeaseToken capability and abandonFaulted quarantine" {
+    const kv = qs.kv;
+
+    // 1. Active leases across live writing (with COW), live read-only, ending (draining), and idle seq.
+    {
+        var ledger = try kv.Ledger.init(std.testing.allocator, .{
+            .max_slots = 6,
+            .num_pages = 10,
+            .page_size = 4,
+            .bytes_per_page = 4096,
+        });
+        defer ledger.deinit();
+
+        try std.testing.expect(!ledger.isFaulted());
+
+        // Seed a committed radix page `radix_pid` shared via prefix attach.
+        const h_seed = try ledger.open();
+        const t_seed = [_]i32{ 1, 2, 3, 4 };
+        const tok_seed = try ledger.bind(1, &.{.{ .seq = h_seed, .append = 4, .tokens = &t_seed }}, .{});
+        try std.testing.expect(tok_seed.isValid());
+        try std.testing.expect(tok_seed.eql(tok_seed));
+        try ledger.complete(tok_seed, .ok);
+        var donated: [1]u32 = undefined;
+        const end_seed = try ledger.end(h_seed, 4, &donated);
+        try std.testing.expectEqual(@as(u32, 1), end_seed.donated_pages);
+        const radix_pid = donated[0];
+
+        // h_live_write attaches radix_pid, rewinds mid-page to trigger COW + tail allocation.
+        const h_live_write = try ledger.open();
+        try std.testing.expectEqual(@as(u32, 4), try ledger.attachPrefix(h_live_write, &donated, &t_seed));
+        _ = try ledger.rewind(h_live_write, 2);
+
+        // h_ending opens with 1 page, then enters `.ending` while tok1 pins it.
+        const h_ending = try ledger.open();
+        const t_end_init = [_]i32{ 10, 11, 12, 13 };
+        const tok_end_init = try ledger.bind(1, &.{.{ .seq = h_ending, .append = 4, .tokens = &t_end_init }}, .{});
+        try ledger.complete(tok_end_init, .ok);
+        const ending_pid = (try ledger.seqPages(h_ending))[0];
+
+        // h_live_ro has 1 committed page, bound read-only by tok2.
+        const h_live_ro = try ledger.open();
+        const t_ro_init = [_]i32{ 20, 21, 22, 23 };
+        const tok_ro_init = try ledger.bind(1, &.{.{ .seq = h_live_ro, .append = 4, .tokens = &t_ro_init }}, .{});
+        try ledger.complete(tok_ro_init, .ok);
+        const ro_pid = (try ledger.seqPages(h_live_ro))[0];
+
+        // h_idle has 1 committed page and NO active lease.
+        const h_idle = try ledger.open();
+        const t_idle = [_]i32{ 30, 31, 32, 33 };
+        const tok_idle = try ledger.bind(1, &.{.{ .seq = h_idle, .append = 4, .tokens = &t_idle }}, .{});
+        try ledger.complete(tok_idle, .ok);
+        const idle_pid = (try ledger.seqPages(h_idle))[0];
+
+        // h_empty has len == 0 and NO active lease, so post-fault attachPrefix proves the
+        // `self.faulted` check (rather than `seq.len != 0`).
+        const h_empty = try ledger.open();
+
+        // Active lease 1: writing on h_live_write (COW off radix_pid + 1 tail page) and reading h_ending.
+        const t_w = [_]i32{ 40, 41, 42, 43 };
+        const tok1 = try ledger.bind(1, &.{
+            .{ .seq = h_live_write, .append = 4, .tokens = &t_w },
+            .{ .seq = h_ending, .append = 0 },
+        }, .{});
+        const v1 = ledger.leaseView(tok1.id).?;
+        try std.testing.expectEqual(@as(usize, 1), v1.cow_copies.len);
+        const cow_dst_pid = v1.cow_copies[0].dst_page;
+        const tail_pid = (try ledger.seqPages(h_live_write))[1];
+
+        // Transition h_ending to `.ending` mid-step (ending_pid becomes `.draining`, pinned by tok1).
+        const er_end = try ledger.end(h_ending, 0, null);
+        try std.testing.expect(!er_end.finalized);
+        try std.testing.expectEqual(kv.SeqState.ending, try ledger.seqState(h_ending));
+        try std.testing.expectEqual(kv.PageState.draining, try ledger.pageState(ending_pid));
+
+        // Active lease 2: read-only on h_live_ro.
+        const tok2 = try ledger.bind(1, &.{.{ .seq = h_live_ro, .append = 0 }}, .{});
+        try std.testing.expectEqual(@as(u32, 2), ledger.activeLeaseCount());
+
+        // Rogue thread cannot fault the ledger (owner-thread enforced, zero mutation).
+        const RogueFault = struct {
+            l: *kv.Ledger,
+            err: ?kv.Error = null,
+            fn run(c: *@This()) void {
+                if (c.l.abandonFaulted()) {} else |e| c.err = e;
+            }
+        };
+        var rf: RogueFault = .{ .l = &ledger };
+        const th = try std.Thread.spawn(.{}, RogueFault.run, .{&rf});
+        th.join();
+        try std.testing.expectEqual(kv.Error.WrongThread, rf.err.?);
+        try std.testing.expect(!ledger.isFaulted());
+        try std.testing.expectEqual(@as(u32, 2), ledger.activeLeaseCount());
+
+        const free_before_fault = ledger.stats().free_pages;
+        const pinned_before_fault = ledger.stats().pinned_pages;
+        try std.testing.expectEqual(@as(u32, 5), pinned_before_fault); // radix_pid, cow_dst_pid, tail_pid, ending_pid, ro_pid
+
+        // Owner thread abandons the faulted ledger.
+        try ledger.abandonFaulted();
+        try std.testing.expect(ledger.isFaulted());
+        try std.testing.expectEqual(@as(u32, 0), ledger.activeLeaseCount());
+        try std.testing.expect(ledger.leaseView(tok1.id) == null);
+        try std.testing.expect(ledger.leaseView(tok2.id) == null);
+
+        // Active-leased live sequences become `.failed`; `.ending` sequence finalized cleanly; idle seq untouched.
+        try std.testing.expectEqual(kv.SeqState.failed, try ledger.seqState(h_live_write));
+        try std.testing.expectEqual(@as(u32, 0), try ledger.seqOpenLeaseCount(h_live_write));
+        try std.testing.expectEqual(try ledger.seqLen(h_live_write), try ledger.seqPendingLen(h_live_write));
+        try std.testing.expectEqual(kv.SeqState.failed, try ledger.seqState(h_live_ro));
+        try std.testing.expectEqual(@as(u32, 0), try ledger.seqOpenLeaseCount(h_live_ro));
+        try std.testing.expectError(kv.Error.StaleHandle, ledger.seqState(h_ending));
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().ending_slots);
+        try std.testing.expectEqual(kv.SeqState.live, try ledger.seqState(h_idle));
+
+        // Quarantined pages retain their pins and are NEVER returned to free_pages.
+        try std.testing.expectEqual(free_before_fault, ledger.stats().free_pages);
+        try std.testing.expectEqual(pinned_before_fault, ledger.stats().pinned_pages);
+        try std.testing.expectEqual(ledger.stats().pinned_pages, ledger.statsAtomic().pinned_pages);
+        try std.testing.expectEqual(@as(u32, 0), ledger.statsAtomic().active_leases);
+        for ([_]u32{ radix_pid, cow_dst_pid, tail_pid, ending_pid, ro_pid }) |pid| {
+            try std.testing.expect((try ledger.pagePins(pid)) > 0);
+        }
+
+        // Idempotent second abandonFaulted() is a no-op.
+        try ledger.abandonFaulted();
+
+        // Faulted ledger refuses all new work / donations with InvalidState.
+        try std.testing.expectError(kv.Error.InvalidState, ledger.open());
+        try std.testing.expectError(kv.Error.InvalidState, ledger.bindQueue(1));
+        try std.testing.expectError(kv.Error.InvalidState, ledger.planBind(&.{.{ .seq = h_idle }}, .{}, null));
+        try std.testing.expectError(kv.Error.InvalidState, ledger.bind(1, &.{.{ .seq = h_idle }}, .{}));
+        try std.testing.expectError(kv.Error.InvalidState, ledger.rewind(h_idle, 0));
+        try std.testing.expectError(kv.Error.InvalidState, ledger.attachPrefix(h_empty, &donated, &t_seed));
+        var tmp_donated: [1]u32 = undefined;
+        try std.testing.expectError(kv.Error.InvalidState, ledger.retainCommittedPages(h_idle, 4, &tmp_donated));
+        try std.testing.expectError(kv.Error.InvalidState, ledger.retainRadixPage(radix_pid));
+        try std.testing.expectError(kv.Error.InvalidState, ledger.end(h_idle, 4, &tmp_donated));
+
+        // Late Step completions on previously issued tokens are idempotent no-ops (without unpinning),
+        // while bogus/unissued tokens still fail with InvalidLease and rogue threads still fail with WrongThread.
+        try ledger.complete(tok1, .ok);
+        try ledger.complete(tok2, .failed);
+        try ledger.complete(tok1, .cancelled);
+        try std.testing.expectError(kv.Error.InvalidLease, ledger.complete(kv.LeaseToken.invalid, .ok));
+        try std.testing.expectError(kv.Error.InvalidLease, ledger.complete(.{ .id = tok2.id + 1 }, .ok));
+        const RogueComplete = struct {
+            l: *kv.Ledger,
+            tok: kv.LeaseToken,
+            err: ?kv.Error = null,
+            fn run(c: *@This()) void {
+                if (c.l.complete(c.tok, .ok)) {} else |e| c.err = e;
+            }
+        };
+        var rc: RogueComplete = .{ .l = &ledger, .tok = tok1 };
+        const th2 = try std.Thread.spawn(.{}, RogueComplete.run, .{&rc});
+        th2.join();
+        try std.testing.expectEqual(kv.Error.WrongThread, rc.err.?);
+        try std.testing.expectEqual(free_before_fault, ledger.stats().free_pages);
+        try std.testing.expectEqual(pinned_before_fault, ledger.stats().pinned_pages);
+
+        // Clean teardown after fault: pinned pages move to `.draining` (quarantined, NOT recycled),
+        // idle unpinned page recycles, radix release quarantines radix_pid, close() & deinit() succeed leak-free.
+        _ = try ledger.end(h_live_write, 0, null);
+        _ = try ledger.end(h_live_ro, 0, null);
+        try ledger.releaseRadixPage(radix_pid);
+        try std.testing.expectEqual(free_before_fault, ledger.stats().free_pages);
+        for ([_]u32{ radix_pid, cow_dst_pid, tail_pid, ending_pid, ro_pid }) |pid| {
+            try std.testing.expectEqual(kv.PageState.draining, try ledger.pageState(pid));
+            try std.testing.expect((try ledger.pagePins(pid)) > 0);
+        }
+
+        _ = try ledger.end(h_idle, 0, null);
+        _ = try ledger.end(h_empty, 0, null);
+        try std.testing.expectEqual(kv.PageState.free, try ledger.pageState(idle_pid));
+        try std.testing.expectEqual(free_before_fault + 1, ledger.stats().free_pages);
+
+        try ledger.close();
+    }
+
+    // 2. abandonFaulted() with zero active leases still faults the ledger cleanly.
+    {
+        var empty = try kv.Ledger.init(std.testing.allocator, .{
+            .max_slots = 2,
+            .num_pages = 2,
+            .page_size = 4,
+            .bytes_per_page = 4096,
+        });
+        defer empty.deinit();
+
+        try empty.abandonFaulted();
+        try std.testing.expect(empty.isFaulted());
+        try std.testing.expectError(kv.Error.InvalidState, empty.open());
+        try empty.close();
     }
 }
 
@@ -5502,13 +5692,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
     const pso: qs.Pipeline = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x400), .max_tg_threads = 1024, .simd_width = 32, .static_tg_memory_bytes = null, .math_mode = .fast };
     const dummy_buf: *anyopaque = @ptrFromInt(0x300);
     var scalar: u32 = 7;
-    const dummy_tensor = qs.Tensor{
-        .mtl_buf = dummy_buf,
-        .dtype = .float32,
-        .ndim = 1,
-        .shape = .{ 4, 0, 0, 0, 0, 0, 0, 0 },
-        .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 },
-    };
+    const dummy_tensor = try qs.Tensor.initContiguous(dummy_buf, 0, null, &.{4}, .float32);
 
     // 1. RECORDING state: wait refused (K01), events allowed, release works cleanly.
     {
@@ -5721,7 +5905,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
 
     // 6. Failed backend calls (R2-5):
     //    - beginCompute failure stays recording;
-    //    - commitAsync failure moves to committed so release() drains on CUDA;
+    //    - commitAsync post-promotion failure retires CmdState & releases once (never stays committed);
     //    - commitAndWait / wait failure moves to done (stale copy refused).
     {
         Counting.reset();
@@ -5733,9 +5917,11 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
 
         Counting.fail_commit_async = true;
         try std.testing.expectError(qs.Error.CommandBufferCommitFailed, cb.commitAsync());
-        try std.testing.expectEqual(qs.encoder.Phase.committed, cb.phase().?);
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, null), cb.phase());
+        try std.testing.expectEqual(@as(usize, 1), Counting.cmd_release_calls);
         const before_dup = Counting.calls;
-        try std.testing.expectError(qs.Error.CommandBufferCommitFailed, cb.commitAsync());
+        try std.testing.expectError(qs.Error.UnsupportedOperation, cb.commitAsync());
+        try std.testing.expectError(qs.Error.UnsupportedOperation, cb.wait());
         try std.testing.expectEqual(before_dup, Counting.calls);
         cb.release();
         try std.testing.expectEqual(@as(usize, 1), Counting.cmd_release_calls);
@@ -7461,7 +7647,7 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
         var step = try qs.llm.Step.beginFused(&ctx, &scratch);
         defer step.deinit();
         const s = try step.add(x, r);
-        var w_alias = try qs.Tensor.initContiguous(s.mtl_buf, s.byte_offset, null, &.{256}, .bfloat16);
+        var w_alias = try qs.Tensor.initContiguous(s.mtlBuf(), s.byteOffset(), null, &.{256}, .bfloat16);
         w_alias.strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 };
         _ = try step.rmsNorm(s, w_alias, 1e-6);
         try step.submit();
@@ -7634,11 +7820,25 @@ test "llm preflight: frozen KernelRegistry and DeviceProfile drive Metal, CUDA, 
             .{ .layer = 0, .op = .gather, .dtype = .float32 },
             .{ .layer = 0, .op = .rms_norm, .dtype = .bfloat16 },
             .{ .layer = 1, .op = .linear, .weight_format = .q4_g64_affine, .max_shape = ok_shape },
-            .{ .layer = 1, .op = .attention, .state_mode = .paged_kv },
+            .{ .layer = 1, .op = .attention, .state_mode = .contiguous_kv },
             .{ .layer = 2, .op = .recurrent, .state_mode = .recurrent },
             .{ .layer = 2, .op = .grouped_linear, .weight_format = .bf16_nt },
         }),
     );
+    // #409 step 1: paged launchers are test-only until a Ledger GPU pool backs them,
+    // so Metal preflight must refuse .paged_kv on .attention and .append_kv.
+    for ([_]qs.MathOrder{ .mlx, .fast_lossless }) |ord| {
+        for ([_]llm.Op{ .attention, .append_kv }) |kv_op| {
+            const paged_err = (try llm.preflightWithDeviceProfile(reg, &metal_profile, .metal, ord, &.{
+                .{ .layer = 1, .op = kv_op, .state_mode = .paged_kv },
+            })) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(llm.PreflightReason.unsupported_state_mode, paged_err.reason);
+            const direct_err = llm.preflight(.metal, ord, &.{
+                .{ .layer = 1, .op = kv_op, .state_mode = .paged_kv },
+            }) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(llm.PreflightReason.unsupported_state_mode, direct_err.reason);
+        }
+    }
     const metal_dt = (try llm.preflightWithDeviceProfile(reg, &metal_profile, .metal, .fast_lossless, &.{
         .{ .layer = 4, .op = .linear, .dtype = .float16 },
     })).?;
@@ -8025,6 +8225,7 @@ test "llm preflight: exhaustive 19,968-tuple comparison against legacy preflight
     var total: usize = 0;
     var diff_a_count: usize = 0;
     var diff_b_count: usize = 0;
+    var diff_c_count: usize = 0;
     var newly_accepted: usize = 0;
     var unexpected_diff: usize = 0;
 
@@ -8079,6 +8280,20 @@ test "llm preflight: exhaustive 19,968-tuple comparison against legacy preflight
                                 continue;
                             }
 
+                            // Diff (c): #409 step 1 dropped .paged_kv from built-in Metal .attention/.append_kv
+                            // because the raw paged launchers are test-only until a Ledger GPU pool backs them.
+                            const is_diff_c = be == .metal and
+                                (op == .attention or op == .append_kv) and
+                                dt == .bfloat16 and
+                                wf == null and
+                                sm == .paged_kv and
+                                old_r == null and
+                                new_r == .unsupported_state_mode;
+                            if (is_diff_c) {
+                                diff_c_count += 1;
+                                continue;
+                            }
+
                             unexpected_diff += 1;
                         }
                     }
@@ -8094,6 +8309,8 @@ test "llm preflight: exhaustive 19,968-tuple comparison against legacy preflight
     try std.testing.expectEqual(@as(usize, 6), diff_a_count);
     // Diff (b): 11 unimplemented CUDA ops * 12 dtypes * 4 weight_formats * 4 state_modes = 2112 tuples.
     try std.testing.expectEqual(@as(usize, 2112), diff_b_count);
+    // Diff (c): 2 Metal KV ops (.attention, .append_kv) * 2 math orders * 1 dtype (bf16) * 1 wf (null) * 1 sm (.paged_kv) = 4 tuples.
+    try std.testing.expectEqual(@as(usize, 4), diff_c_count);
 }
 
 test "llm preflight: every capability_only built-in is a subset of its launcher OpContract (or named unmigrated ops.* exception)" {
@@ -8172,28 +8389,22 @@ test "llm preflight: every capability_only built-in is a subset of its launcher 
                         try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
                     },
                     .attention => {
-                        // Three launchers on Metal:
+                        // Two public launchers on Metal (#409 step 1 moved pagedGqaAttentionForTest to test-only):
                         // 1. Migrated dense GQA launcher `ext.llm.denseGqaAttention` (`dense_gqa_attn_contract`).
-                        // 2. Migrated paged GQA launcher `ext.llm.pagedGqaAttention` (`paged_gqa_attn_contract`).
-                        // 3. Named unmigrated launcher exception: `ops.sdpa` (unmigrated in src/ops.zig; bfloat16).
+                        // 2. Named unmigrated launcher exception: `ops.sdpa` (unmigrated in src/ops.zig; bfloat16).
                         try std.testing.expect(ext_llm.dense_gqa_attn_contract.kernels.get(.metal).len > 0);
-                        try std.testing.expect(ext_llm.paged_gqa_attn_contract.kernels.get(.metal).len > 0);
                         try expectSubset(caps.dtypes, ext_llm.dense_gqa_attn_contract.args.get(.q).dtypes);
-                        try expectSubset(caps.dtypes, ext_llm.paged_gqa_attn_contract.args.get(.q).dtypes);
-                        // State modes: dense + paged KV backed by the two contracts; recurrent is forbidden.
-                        const allowed_sm = llm.stateModeBit(.none) | llm.stateModeBit(.contiguous_kv) | llm.stateModeBit(.paged_kv);
+                        // State modes: dense/contiguous KV only; paged_kv (test-only) and recurrent are forbidden.
+                        const allowed_sm = llm.stateModeBit(.none) | llm.stateModeBit(.contiguous_kv);
                         try std.testing.expectEqual(@as(u8, 0), caps.state_modes_mask & ~allowed_sm);
                     },
                     .append_kv => {
-                        // Two migrated launchers on Metal:
-                        // 1. Paged KV launcher `ext.llm.ropePagedKv` (`rope_paged_kv_contract`).
-                        // 2. Contiguous KV launcher `ops.kvAppendPairBf16` (`kv_append_pair_contract`).
-                        try std.testing.expect(ext_llm.rope_paged_kv_contract.kernels.get(.metal).len > 0);
+                        // One public launcher on Metal (#409 step 1 moved ropePagedKvAppendForTest to test-only):
+                        // Contiguous KV launcher `ops.kvAppendPairBf16` (`kv_append_pair_contract`).
                         try std.testing.expect(ops_mod.kv_append_pair_contract.kernels.get(.fused).len > 0);
                         try std.testing.expect(ops_mod.kv_append_pair_contract.kernels.get(.split).len > 0);
-                        try expectSubset(caps.dtypes, ext_llm.rope_paged_kv_contract.args.get(.qkv).dtypes);
                         try expectSubset(caps.dtypes, ops_mod.kv_append_pair_contract.args.get(.k_src).dtypes);
-                        const allowed_sm = llm.stateModeBit(.none) | llm.stateModeBit(.contiguous_kv) | llm.stateModeBit(.paged_kv);
+                        const allowed_sm = llm.stateModeBit(.none) | llm.stateModeBit(.contiguous_kv);
                         try std.testing.expectEqual(@as(u8, 0), caps.state_modes_mask & ~allowed_sm);
                     },
                     .top_k => {
@@ -8529,20 +8740,25 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         }
     }
 
-    // B-T8: compileOptions is the single owner of AOT/JIT math flags and macros across all 4 modes.
+    // B-T8: compileOptions is the single owner of AOT/JIT math flags and macros across all 3 modes (no relaxed).
     const opt_prec = mu.compileOptions(.precise, .metal3_2);
     try std.testing.expectEqualStrings("-std=metal3.2", opt_prec.std_flag);
     try std.testing.expectEqualStrings("-fmetal-math-mode=safe", opt_prec.metal_math_mode_flag);
-    try std.testing.expectEqual(mu.JitMathMode.safe, opt_prec.jit_math_mode);
+    try std.testing.expectEqualStrings("-fmetal-math-fp32-functions=precise", opt_prec.metal_fp32_functions_flag);
+    try std.testing.expectEqual(mu.MetalApiMathMode.safe, opt_prec.metal_api_math_mode);
+    try std.testing.expectEqual(mu.MetalFpFunctions.precise, opt_prec.metal_fp_functions);
     try std.testing.expectEqual(mu.MACRO_REQUIRE_PRECISE, opt_prec.macro_mask);
-    try std.testing.expectEqual(@as(u32, 0), opt_prec.lang_ver);
+    try std.testing.expectEqual(@as(u32, 0x00030002), opt_prec.lang_ver);
     try std.testing.expectEqual(@as(usize, 1), opt_prec.macros.len);
     try std.testing.expectEqualStrings("-DQS_REQUIRE_PRECISE=1", opt_prec.macros[0]);
 
     const opt_mlx = mu.compileOptions(.mlx_safe, .metal3_2);
     try std.testing.expectEqualStrings("-fmetal-math-mode=safe", opt_mlx.metal_math_mode_flag);
-    try std.testing.expectEqual(mu.JitMathMode.safe, opt_mlx.jit_math_mode);
+    try std.testing.expectEqualStrings("-fmetal-math-fp32-functions=fast", opt_mlx.metal_fp32_functions_flag);
+    try std.testing.expectEqual(mu.MetalApiMathMode.safe, opt_mlx.metal_api_math_mode);
+    try std.testing.expectEqual(mu.MetalFpFunctions.fast, opt_mlx.metal_fp_functions);
     try std.testing.expectEqual(mu.MACRO_REQUIRE_PRECISE | mu.MACRO_FP_CONTRACT_ON, opt_mlx.macro_mask);
+    try std.testing.expectEqual(@as(u32, 0x00030002), opt_mlx.lang_ver);
     try std.testing.expectEqual(@as(usize, 2), opt_mlx.macros.len);
     try std.testing.expectEqualStrings("-DQS_REQUIRE_PRECISE=1", opt_mlx.macros[0]);
     try std.testing.expectEqualStrings("-DQS_FP_CONTRACT_ON=1", opt_mlx.macros[1]);
@@ -8550,18 +8766,13 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     const opt_fast = mu.compileOptions(.fast, .metal4_0);
     try std.testing.expectEqualStrings("-std=metal4.0", opt_fast.std_flag);
     try std.testing.expectEqualStrings("-fmetal-math-mode=fast", opt_fast.metal_math_mode_flag);
-    try std.testing.expectEqual(mu.JitMathMode.fast, opt_fast.jit_math_mode);
+    try std.testing.expectEqualStrings("-fmetal-math-fp32-functions=fast", opt_fast.metal_fp32_functions_flag);
+    try std.testing.expectEqual(mu.MetalApiMathMode.fast, opt_fast.metal_api_math_mode);
+    try std.testing.expectEqual(mu.MetalFpFunctions.fast, opt_fast.metal_fp_functions);
     try std.testing.expectEqual(mu.MACRO_FAST_MATH, opt_fast.macro_mask);
     try std.testing.expectEqual(@as(u32, 0x00040000), opt_fast.lang_ver);
     try std.testing.expectEqual(@as(usize, 1), opt_fast.macros.len);
     try std.testing.expectEqualStrings("-DQS_FAST_MATH=1", opt_fast.macros[0]);
-
-    const opt_rel = mu.compileOptions(.relaxed, .metal3_2);
-    try std.testing.expectEqualStrings("-std=metal3.2", opt_rel.std_flag);
-    try std.testing.expectEqualStrings("-fmetal-math-mode=relaxed", opt_rel.metal_math_mode_flag);
-    try std.testing.expectEqual(mu.JitMathMode.relaxed, opt_rel.jit_math_mode);
-    try std.testing.expectEqual(@as(u32, 0), opt_rel.macro_mask);
-    try std.testing.expectEqual(@as(usize, 0), opt_rel.macros.len);
 
     // Runtime kernel-group bundle bytes match the table byte-for-byte (G01, G02, argmax_partials, fusion standalone).
     const llm_core_b = qs.ext.llm.groupLlmCoreBundle(.metal, "qs_llm_greedy_argmax_bf16");
@@ -8574,12 +8785,10 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     try std.testing.expectEqualStrings(mu.get(.kg_fusion_moe_group_dedup).source, kg_fusion_standalone.MOE_GROUP_DEDUP_MSL);
     try std.testing.expectEqualStrings(mu.get(.kg_fusion_head_pick).source, kg_fusion_standalone.HEAD_PICK_MSL);
 
-    // MathMode integer encoding must match qs.types.MathMode exactly (no silent drift).
+    // MathMode is the single owner type from `src/backend/math_mode.zig` (zero copies).
     comptime {
-        if (@intFromEnum(mu.MathMode.fast) != @intFromEnum(qs.types.MathMode.fast)) @compileError("fast mode mismatch");
-        if (@intFromEnum(mu.MathMode.precise) != @intFromEnum(qs.types.MathMode.precise)) @compileError("precise mode mismatch");
-        if (@intFromEnum(mu.MathMode.relaxed) != @intFromEnum(qs.types.MathMode.relaxed)) @compileError("relaxed mode mismatch");
-        if (@intFromEnum(mu.MathMode.mlx_safe) != @intFromEnum(qs.types.MathMode.mlx_safe)) @compileError("mlx_safe mode mismatch");
+        if (mu.MathMode != qs.types.MathMode) @compileError("metal_units.MathMode must be identical to types.MathMode");
+        if (mu.MathMode != qs.math_mode.MathMode) @compileError("metal_units.MathMode must be identical to math_mode.MathMode");
     }
 
     // Single-owner table entry counts hold regardless of -Dprecompile-metal (#723 + #851).
@@ -8617,13 +8826,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
                 found = true;
                 try std.testing.expectEqualStrings(fu.source, u.source);
                 for (fu.modes) |fm| {
-                    const m: mu.MathMode = switch (fm) {
-                        .fast => .fast,
-                        .precise => .precise,
-                        .relaxed => .relaxed,
-                        .mlx_safe => .mlx_safe,
-                    };
-                    try std.testing.expect(mu.expectsPrecompiled(fu.source, m));
+                    try std.testing.expect(mu.expectsPrecompiled(fu.source, mu.fusionMathMode(fm)));
                 }
                 break;
             }
@@ -8663,14 +8866,63 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     }
 
     // expectsPrecompiled recognizes static .rodata slices for declared modes and rejects undeclared modes / inline MSL.
-    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_unary_binary).source, .precise));
-    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_elem_unary_binary).source, .relaxed));
-    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_movement).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_unary_binary).source, .mlx_safe));
+    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_elem_unary_binary).source, .precise));
+    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_elem_unary_binary).source, .fast));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_movement).source, .mlx_safe));
+    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_elem_movement).source, .precise));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_reduce_tile).source, .precise));
-    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_index_sort_quant).source, .precise));
-    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_nn_sdpa).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_index_sort_quant).source, .mlx_safe));
+    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_elem_index_sort_quant).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_nn_sdpa).source, .mlx_safe));
+    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_elem_nn_sdpa).source, .precise));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_copy).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_layout).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_matmul_mlx).source, .mlx_safe));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_sdpa).source, .mlx_safe));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_nax_ops).source, .mlx_safe));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_nax_ops).source, .fast));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_attn_merge).source, .mlx_safe));
+
+    // Single-owner math_mode.MathMode is shared directly by metal_units and runtime (no bridge needed).
+    comptime std.debug.assert(mu.MathMode == qs.MathMode);
+    for (std.enums.values(mu.UnitId)) |id| {
+        try std.testing.expectEqual(mu.get(id).modes[0], mu.primaryMode(id));
+    }
+    try std.testing.expect(mu.elemUnitFor("qs_nonexistent_elem_kernel") == null);
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_attn_dense_nax_bf16).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_attn_lane_bf16).source, .mlx_safe));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_attn_qkv_packed_bf16).source, .mlx_safe));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source, .mlx_safe));
+
+    // PR 0b (#922): every migrated Metal unit inlines qs_kernel.h with no unexpanded include marker,
+    // and elemUnitFor resolves every quickgroup-elem entry to its single-owner Unit.
+    for ([_]mu.UnitId{
+        .kg_elem_movement,
+        .kg_elem_index_sort_quant,
+        .kg_elem_nn_sdpa,
+        .kg_ops_copy,
+        .kg_ops_layout,
+        .kg_ops_matmul,
+        .kg_ops_matmul_mlx,
+        .kg_ops_sdpa,
+        .kg_attn_merge,
+        .kg_attn_dense_nax_bf16,
+        .kg_attn_lane_bf16,
+        .kg_attn_qkv_packed_bf16,
+        .qs_nax_ops,
+        .qs_mlx_nax_splitk_accum,
+    }) |uid| {
+        const src = mu.get(uid).source;
+        try std.testing.expect(std.mem.indexOf(u8, src, "QS_KERNEL_H") != null);
+        try std.testing.expect(std.mem.indexOf(u8, src, "#include \"qs_kernel.h\"") == null);
+    }
+    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_where_u8").?.modes[0]);
+    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_take_axis_u8").?.modes[0]);
+    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_elem_rope_bf16").?.modes[0]);
+    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_unary_bf16").?.modes[0]);
+    try std.testing.expectEqual(mu.MathMode.precise, mu.elemUnitFor("qs_copy_into_slice_u8").?.modes[0]);
+    try std.testing.expect(mu.elemUnitFor("qs_nonexistent_elem_entry") == null);
     try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source, .precise));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_mlx_nax_gemm_splitk).source, .precise));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_mlx_nax_gemm_splitk).source, .fast));
@@ -8682,25 +8934,33 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_matmul).source, .fast));
     try std.testing.expect(!mu.expectsPrecompiled("kernel void inline_only() {}", .precise));
 
-    // B-T6 (X04), positive loud-miss telemetry, and B-T7 dynamic registry growth.
-    // (C/Zig parity for QS_JIT_MATH_* and QS_MACRO_* is pinned at comptime in src/backend/metal.zig.)
+    // T5 (exact lang_ver matching, no 0/<= wildcard), positive loud-miss telemetry, and B-T7 dynamic registry growth.
+    // (C/Zig parity for QS_MTL_MATH_MODE_*, QS_MTL_FP_FUNCTIONS_*, and QS_MACRO_* is pinned at comptime in src/backend/metal.zig.)
     if (comptime @import("builtin").os.tag == .macos) {
         const mc = qs.backend.metal.c;
 
-        try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_precompiled_lang_ver_matches, .{ 0, 0x00030002 }));
-        try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_precompiled_lang_ver_matches, .{ 0, 0x00040000 }));
-        try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_precompiled_lang_ver_matches, .{ 0, 0x00040001 }));
+        // Exact lang_ver matching: 0 wildcard is deleted and entry < runtime does NOT match.
+        try std.testing.expectEqual(@as(c_int, 0), mc.C.call(.qs_precompiled_lang_ver_matches, .{ 0, 0x00030002 }));
+        try std.testing.expectEqual(@as(c_int, 0), mc.C.call(.qs_precompiled_lang_ver_matches, .{ 0, 0x00040000 }));
+        try std.testing.expectEqual(@as(c_int, 0), mc.C.call(.qs_precompiled_lang_ver_matches, .{ 0, 0 }));
+        try std.testing.expectEqual(@as(c_int, 0), mc.C.call(.qs_precompiled_lang_ver_matches, .{ 0x00030002, 0x00040000 }));
+        try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_precompiled_lang_ver_matches, .{ 0x00030002, 0x00030002 }));
         try std.testing.expectEqual(@as(c_int, 0), mc.C.call(.qs_precompiled_lang_ver_matches, .{ 0x00040000, 0x00030002 }));
         try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_precompiled_lang_ver_matches, .{ 0x00040000, 0x00040000 }));
-        try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_precompiled_lang_ver_matches, .{ 0x00040000, 0x00040001 }));
+        try std.testing.expectEqual(@as(c_int, 0), mc.C.call(.qs_precompiled_lang_ver_matches, .{ 0x00040000, 0x00040001 }));
         try std.testing.expectEqual(@as(c_int, 0), mc.C.call(.qs_precompiled_lang_ver_matches, .{ 0x00040001, 0x00040000 }));
+
+        // Registering lang_ver == 0 fails closed.
+        const zero_lv_lib = "MTLBzero";
+        const zero_sha: [32]u8 = @splat(0xCC);
+        try std.testing.expectEqual(@as(c_int, -1), mc.C.call(.qs_library_register_precompiled, .{ &zero_sha, 0, 1, zero_lv_lib.ptr, zero_lv_lib.len }));
 
         // Positive loud-miss test: a cataloged precompiled (source, mode) with hit=false increments
         // miss_count by exactly 1; hit=true, uncataloged source, or undeclared mode must not fire.
         const before_misses = mc.C.call(.qs_library_precompiled_miss_count, .{});
         try std.testing.expect(!mc.checkPrecompiledHitOrMissForTest(true, mu.get(.kg_ops_copy).source, .precise, true, "qs_hit", false));
         try std.testing.expect(!mc.checkPrecompiledHitOrMissForTest(true, "kernel void inline_only() {}", .precise, false, "qs_inline", false));
-        try std.testing.expect(!mc.checkPrecompiledHitOrMissForTest(true, mu.get(.kg_ops_copy).source, .relaxed, false, "qs_undeclared_mode", false));
+        try std.testing.expect(!mc.checkPrecompiledHitOrMissForTest(true, mu.get(.kg_ops_copy).source, .fast, false, "qs_undeclared_mode", false));
         try std.testing.expectEqual(before_misses, mc.C.call(.qs_library_precompiled_miss_count, .{}));
         try std.testing.expect(mc.checkPrecompiledHitOrMissForTest(true, mu.get(.kg_ops_copy).source, .precise, false, "qs_miss_positive", false));
         try std.testing.expectEqual(before_misses + 1, mc.C.call(.qs_library_precompiled_miss_count, .{}));
@@ -8712,7 +8972,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         while (i < 140) : (i += 1) {
             var sha: [32]u8 = @splat(0xEE);
             std.mem.writeInt(u32, sha[0..4], i, .little);
-            const rc = mc.C.call(.qs_library_register_precompiled, .{ &sha, 0, 1, dummy_lib.ptr, dummy_lib.len });
+            const rc = mc.C.call(.qs_library_register_precompiled, .{ &sha, 0x00030002, 1, dummy_lib.ptr, dummy_lib.len });
             try std.testing.expectEqual(@as(c_int, 0), rc);
         }
         try std.testing.expect(mc.C.call(.qs_library_precompiled_count, .{}) >= 140);
@@ -8994,10 +9254,10 @@ test "custom_kernel: CbC reflection encoder invariants (written_slots OR, null r
     var dummy_b: u8 = 0;
     var dummy_out: u8 = 0;
     var inline_val: u32 = 42;
-    const t_a: qs.Tensor = .{ .mtl_buf = @ptrCast(&dummy_a), .dtype = .float32, .ndim = 1, .shape = .{ 4, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } };
-    const t_b: qs.Tensor = .{ .mtl_buf = @ptrCast(&dummy_b), .dtype = .float32, .ndim = 1, .shape = .{ 4, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } };
-    const t_inline: qs.Tensor = .{ .mtl_buf = null, .inline_ptr = @ptrCast(&inline_val), .dtype = .uint32, .ndim = 1, .shape = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } };
-    const t_out: qs.Tensor = .{ .mtl_buf = @ptrCast(&dummy_out), .dtype = .float32, .ndim = 1, .shape = .{ 4, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } };
+    const t_a = try qs.Tensor.initContiguous(@ptrCast(&dummy_a), 0, null, &.{4}, .float32);
+    const t_b = try qs.Tensor.initContiguous(@ptrCast(&dummy_b), 0, null, &.{4}, .float32);
+    const t_inline = try qs.Tensor.initInline(@ptrCast(&inline_val), &.{1}, .uint32);
+    const t_out = try qs.Tensor.initContiguous(@ptrCast(&dummy_out), 0, null, &.{4}, .float32);
 
     // checkDeclaredWriteInputs refuses out-of-range bits and bit 31.
     try ck.checkDeclaredWriteInputs(0, 3);
@@ -10189,15 +10449,15 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
     defer std.heap.c_allocator.free(pb1.buf.ptr.?[0..pb1.buf.len]);
     const pb2 = try pool.acquireForGpu(SLAB);
     defer std.heap.c_allocator.free(pb2.buf.ptr.?[0..pb2.buf.len]);
-    try std.testing.expect(pb1.buf.isResident());
-    try std.testing.expect(pb2.buf.isResident());
+    try std.testing.expect(pb1.buf.isWired());
+    try std.testing.expect(pb2.buf.isWired());
     try std.testing.expectEqual(@as(u64, 2 * SLAB), hc.wiredBytes());
 
     // 2. While both are checked out (no idle cached slabs to unwire), a 3rd 64 KiB slab allocates
     //    cleanly but stays non-resident so total resident bytes NEVER exceed budget.
     const pb3 = try pool.acquireForGpu(SLAB);
     defer std.heap.c_allocator.free(pb3.buf.ptr.?[0..pb3.buf.len]);
-    try std.testing.expect(!pb3.buf.isResident());
+    try std.testing.expect(!pb3.buf.isWired());
     try std.testing.expectEqual(@as(u64, 2 * SLAB), hc.wiredBytes());
 
     // 3. Return pb1 to the pool (now idle). Acquiring a new exact 64 KiB slab MUST automatically
@@ -10205,7 +10465,7 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
     pool.release(pb1);
     const pb4 = try pool.acquireExactIdle(SLAB);
     defer std.heap.c_allocator.free(pb4.buf.ptr.?[0..pb4.buf.len]);
-    try std.testing.expect(pb4.buf.isResident());
+    try std.testing.expect(pb4.buf.isWired());
     try std.testing.expectEqual(@as(u64, 2 * SLAB), hc.wiredBytes());
     try std.testing.expect(FakeRes.removes.load(.acquire) >= 1);
 
@@ -10213,7 +10473,7 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
     const removes_before_over = FakeRes.removes.load(.acquire);
     const pb_over = try pool.acquireExactIdle(4 * SLAB);
     defer std.heap.c_allocator.free(pb_over.buf.ptr.?[0..pb_over.buf.len]);
-    try std.testing.expect(!pb_over.buf.isResident());
+    try std.testing.expect(!pb_over.buf.isWired());
     try std.testing.expectEqual(@as(u64, 2 * SLAB), hc.wiredBytes());
     try std.testing.expectEqual(removes_before_over, FakeRes.removes.load(.acquire));
 
@@ -10226,15 +10486,15 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
     pool.release(pb3);
     pool.trimResidencyToLimit(0);
     try std.testing.expectEqual(@as(u64, SLAB), hc.wiredBytes());
-    try std.testing.expect(pb4.buf.isResident());
+    try std.testing.expect(pb4.buf.isWired());
     _ = try res_led.setWiredLimit(0);
     hc.syncWiredToLedger();
     try std.testing.expectEqual(@as(u64, 0), hc.wiredBytes());
-    try std.testing.expect(!pb4.buf.isResident());
+    try std.testing.expect(!pb4.buf.isWired());
     _ = try res_led.setWiredLimit(SLAB);
     hc.syncWiredToLedger();
     try std.testing.expectEqual(@as(u64, SLAB), hc.wiredBytes());
-    try std.testing.expect(pb4.buf.isResident());
+    try std.testing.expect(pb4.buf.isWired());
 
     // 6. `trimForMemoryLimit`: `0` means no limit (no-op); non-zero evicts cached pooled slabs
     //    down to limit without changing cacheLimit().
@@ -10266,7 +10526,7 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
     hc.syncWiredToLedger();
     const pb_busy = try pool.acquireExactIdle(SLAB);
     defer std.heap.c_allocator.free(pb_busy.buf.ptr.?[0..pb_busy.buf.len]);
-    try std.testing.expect(pb_busy.buf.isResident());
+    try std.testing.expect(pb_busy.buf.isWired());
     const busy_hold = pb_busy.buf.ownerHold().?;
     var busy_hl: qs.lifecycle.hold.HoldList = .{ .is_timeline = true };
     errdefer busy_hl.releaseAllOpen();
@@ -10274,13 +10534,13 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
     pool.release(pb_busy); // back in bucket, but still has open_holds == 1 (not sole-idle)
     const pb_idle_victim = try pool.acquireExactIdle(SLAB);
     defer std.heap.c_allocator.free(pb_idle_victim.buf.ptr.?[0..pb_idle_victim.buf.len]);
-    try std.testing.expect(pb_idle_victim.buf.isResident());
+    try std.testing.expect(pb_idle_victim.buf.isWired());
     pool.release(pb_idle_victim); // sole-idle in bucket
 
     pool.trimResidencyToLimit(0);
     // Only the sole-idle slab unwired; busy pooled slab (`SLAB`) and checked-out `pb4` (`SLAB`) remain resident.
-    try std.testing.expect(pb_busy.buf.isResident());
-    try std.testing.expect(!pb_idle_victim.buf.isResident());
+    try std.testing.expect(pb_busy.buf.isWired());
+    try std.testing.expect(!pb_idle_victim.buf.isWired());
     busy_hl.releaseAllOpen();
 
     // 9. Release remaining buffers + teardown drains `hc.wiredBytes()` cleanly to 0.
@@ -10712,10 +10972,8 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
         var enc: qs.Encoder = .{ .vt = &FakeVt.cuda_vt, .raw = null };
         try enc.attachRecorder(&graph);
 
-        var p0_cap = t_whole;
-        p0_cap.patch_id = 0;
-        var p1_cap = t_disjoint;
-        p1_cap.patch_id = 1;
+        const p0_cap = try t_whole.withPatch(0);
+        const p1_cap = try t_disjoint.withPatch(1);
         const out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
         const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
 
@@ -10774,10 +11032,8 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
         var enc: qs.Encoder = .{ .vt = &FakeVt.metal_vt, .raw = null };
         try enc.attachRecorder(&graph);
 
-        var p0_cap = t_whole;
-        p0_cap.patch_id = 0;
-        var p1_cap = t_disjoint;
-        p1_cap.patch_id = 1;
+        const p0_cap = try t_whole.withPatch(0);
+        const p1_cap = try t_disjoint.withPatch(1);
         const out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
         const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
 
@@ -10833,8 +11089,7 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
         var enc: qs.Encoder = .{ .vt = &FakeVt.metal_vt, .raw = null };
         try enc.attachRecorder(&graph);
 
-        var p0_cap = t_disjoint;
-        p0_cap.patch_id = 0;
+        const p0_cap = try t_disjoint.withPatch(0);
         const out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
         const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
 
@@ -11203,8 +11458,7 @@ test "replay: binding-metadata C-R4 post-schedule output patch slot live alias r
         var enc: qs.Encoder = .{ .vt = &StubVt.cuda_vt, .raw = null };
         try enc.attachRecorder(&graph);
 
-        var p0_cap = try qs.Tensor.initContiguous(h_other, 0, &host_other, &.{64}, .float32);
-        p0_cap.patch_id = 0;
+        const p0_cap = try (try qs.Tensor.initContiguous(h_other, 0, &host_other, &.{64}, .float32)).withPatch(0);
         const cap_out = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
 
         enc.setPipeline(pso_cuda);
@@ -11324,8 +11578,7 @@ test "replay: binding-metadata P-W1a/P-W1b resolvePatch, Moves exact span parity
         var enc: qs.Encoder = .{ .vt = &StubVt.metal_vt, .raw = null };
         try enc.attachRecorder(&graph);
 
-        var p0_cap = try qs.Tensor.initContiguous(h1, 0, &host_a, &.{64}, .float32);
-        p0_cap.patch_id = 0;
+        const p0_cap = try (try qs.Tensor.initContiguous(h1, 0, &host_a, &.{64}, .float32)).withPatch(0);
         const cap_out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
         const t_read_b_h2 = try qs.Tensor.initContiguous(h2, 0, &host_b, &.{64}, .float32);
         const cap_out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
@@ -11364,8 +11617,7 @@ test "replay: binding-metadata P-W1a/P-W1b resolvePatch, Moves exact span parity
         var enc: qs.Encoder = .{ .vt = &StubVt.metal_vt, .raw = null };
         try enc.attachRecorder(&graph);
 
-        var p0_cap = try qs.Tensor.initContiguous(h1, 0, &host_a, &.{64}, .float32);
-        p0_cap.patch_id = 0;
+        const p0_cap = try (try qs.Tensor.initContiguous(h1, 0, &host_a, &.{64}, .float32)).withPatch(0);
         const cap_out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
         const t_write_a_h3 = try qs.Tensor.initContiguous(h3, 0, &host_a, &.{64}, .float32);
         const cap_out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
@@ -11563,6 +11815,236 @@ test "llm_ref.f64ToBf16: single-rounded RNE avoids double-rounding at bf16 midpo
     try std.testing.expectEqual(@as(u16, 0x0000), qs.llm_ref.f64ToBf16(half_sub));
     try std.testing.expectEqual(@as(u16, 0x0001), qs.llm_ref.f64ToBf16(half_sub * 1.0001));
     try std.testing.expectEqual(@as(u16, 0x0000), qs.llm_ref.f64ToBf16(half_sub * 0.9999));
+}
+
+test "#409 step 1: K02 (llm.KV/appendKV) and K03 (ext.KvPool) deleted; K04 raw paged kernels removed from public API" {
+    try std.testing.expect(!@hasDecl(qs.llm, "KV"));
+    try std.testing.expect(!@hasDecl(qs.llm.Step, "appendKV"));
+    try std.testing.expect(!@hasDecl(qs.ext, "kv_pool"));
+    try std.testing.expect(!@hasDecl(qs.ext, "KvPool"));
+    try std.testing.expect(!@hasDecl(qs.ext, "KvPoolConfig"));
+    try std.testing.expect(!@hasDecl(qs.ext.llm, "ropePagedKvAppend"));
+    try std.testing.expect(!@hasDecl(qs.ext.llm, "pagedGqaAttention"));
+}
+
+test "#1155 TensorLoc owner: nested replay buffer+inline patch, bounds/N3, sliceDim0(.none), withPatch(.host), resolvePatchView, C-ABI reconcile" {
+    const StubVt = struct {
+        const vt = qs.backend.stubVTable(.metal);
+    };
+    const ticket = qs.op_contract.mintTestTicket();
+    const custom_kid = qs.op_contract.kernelId(qs.op_contract.CUSTOM_KERNEL_FAMILY_NAME);
+
+    var backing: [256]u8 align(16) = undefined;
+    for (&backing, 0..) |*b, i| b.* = @truncate(i);
+    const buf_raw: *anyopaque = @ptrFromInt(0x7100_0000);
+    const other_buf: *anyopaque = @ptrFromInt(0x7200_0000);
+
+    // 1. sliceDim0 on .none: start == 0 succeeds, start > 0 returns Error.InvalidShape.
+    {
+        const none_t = try qs.Tensor.initContiguous(null, 0, null, &.{ 4, 8 }, .float32);
+        const s0 = try none_t.sliceDim0(0, 2);
+        try std.testing.expectEqual(@as(i32, 2), s0.shape[0]);
+        try std.testing.expectError(qs.Error.InvalidShape, none_t.sliceDim0(1, 2));
+        try std.testing.expectError(qs.Error.InvalidShape, qs.llm.slice(none_t, 1, 2));
+    }
+
+    // 2. withPatch refuses .host with Error.UnsupportedOperation.
+    {
+        const host_t = (try qs.Tensor.initContiguous(null, 0, null, &.{8}, .float32)).withHost(&backing);
+        try std.testing.expect(host_t.isHostOnly());
+        try std.testing.expectError(qs.Error.UnsupportedOperation, host_t.withPatch(0));
+
+        // GPU Encoder.setTensor also refuses .host with Error.InvalidShape.
+        var g = qs.ReplayGraph.init(std.testing.allocator);
+        defer g.deinit();
+        var enc: qs.Encoder = .{ .vt = &StubVt.vt, .raw = null };
+        try enc.attachRecorder(&g);
+        try std.testing.expectError(qs.Error.InvalidShape, enc.setTensor(host_t, 0));
+    }
+
+    // 3. Direct setTensor refuses inline view whose nbytes() > inlineBytes().len (closes N3).
+    {
+        const small_t = try qs.Tensor.initInline(&backing, &.{4}, .float32); // 16 bytes
+        var shifted = try small_t.advanceBytes(8); // inlineBytes.len == 8, but shape still [4] -> nbytes == 16
+        var g = qs.ReplayGraph.init(std.testing.allocator);
+        defer g.deinit();
+        var enc: qs.Encoder = .{ .vt = &StubVt.vt, .raw = null };
+        try enc.attachRecorder(&g);
+        try std.testing.expectError(qs.Error.InvalidShape, enc.setTensorReadOnly(shifted, 0));
+        // Narrowing shape to match 8 bytes succeeds.
+        shifted.shape[0] = 2;
+        try enc.setTensorReadOnly(shifted, 0);
+    }
+
+    // 4. advanceForReplay inline bounds + bindPatchSlotOffset (span_len == 0) refusal on inline.
+    {
+        const pso: qs.Pipeline = .{
+            .vt = &StubVt.vt,
+            .raw = @ptrFromInt(0xA100),
+            .max_tg_threads = 1024,
+            .simd_width = 32,
+            .static_tg_memory_bytes = null,
+            .math_mode = .fast,
+        };
+        var inner = qs.ReplayGraph.init(std.testing.allocator);
+        defer inner.deinit();
+        var cb = inner.beginCmd();
+        try cb.bindPatchSlotOffset(0, 0, 8); // span_len == 0!
+        try cb.finish(pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
+
+        var sink = qs.ReplayGraph.init(std.testing.allocator);
+        defer sink.deinit();
+        var enc: qs.Encoder = .{ .vt = &StubVt.vt, .raw = null };
+        try enc.attachRecorder(&sink);
+        const inl = try qs.Tensor.initInline(&backing, &.{8}, .float32); // 32 bytes
+        try std.testing.expectError(qs.Error.InvalidShape, inner.replay(&enc, &.{inl}));
+    }
+
+    // 5. Nested replay: buffer outer patch AND inline outer patch (combined offset_or_len,
+    //    preserved inner span_back/span_len, checkInlineSlotAllowed & bound_inline_mask).
+    {
+        const pso_plain: qs.Pipeline = .{
+            .vt = &StubVt.vt,
+            .raw = @ptrFromInt(0xA200),
+            .max_tg_threads = 1024,
+            .simd_width = 32,
+            .static_tg_memory_bytes = null,
+            .math_mode = .fast,
+        };
+        const pso_write_slot0: qs.Pipeline = .{
+            .vt = &StubVt.vt,
+            .raw = @ptrFromInt(0xA201),
+            .max_tg_threads = 1024,
+            .simd_width = 32,
+            .static_tg_memory_bytes = null,
+            .math_mode = .fast,
+            .kernel_id = custom_kid,
+            .written_slots = 0b01,
+        };
+
+        // Record inner graph with negative-stride view on patch slot 0 (non-zero rel_offset=16, span_back=12, span_len=16).
+        var inner = qs.ReplayGraph.init(std.testing.allocator);
+        defer inner.deinit();
+        var rec_in: qs.Encoder = .{ .vt = &StubVt.vt, .raw = null };
+        try rec_in.attachRecorder(&inner);
+        var neg_t = try (try qs.Tensor.initContiguous(buf_raw, 0, &backing, &.{4}, .float32)).withPatch(0);
+        neg_t.strides[0] = -1;
+        neg_t = try neg_t.advanceBytes(16); // patch_rel_offset == 16; rel_span = (back=12, fwd=4, len=16)
+        rec_in.setPipeline(pso_plain);
+        try rec_in.setTensorReadOnly(neg_t, 0);
+        try rec_in.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        try std.testing.expectEqual(@as(usize, 16), inner.bindings.items[0].offset_or_len);
+        try std.testing.expectEqual(@as(usize, 12), inner.bindings.items[0].span_back);
+        try std.testing.expectEqual(@as(usize, 16), inner.bindings.items[0].span_len);
+
+        // 5a. Outer buffer patch at rel_offset=32 (patch_id=4): combined offset_or_len == 48, span preserved!
+        var outer_buf_graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer outer_buf_graph.deinit();
+        var rec_out_buf: qs.Encoder = .{ .vt = &StubVt.vt, .raw = null };
+        try rec_out_buf.attachRecorder(&outer_buf_graph);
+        const outer_buf_pt = try (try (try qs.Tensor.initContiguous(buf_raw, 0, &backing, &.{32}, .float32)).withPatch(4)).advanceBytes(32);
+        try inner.replay(&rec_out_buf, &.{outer_buf_pt});
+        try std.testing.expectEqual(@as(usize, 1), outer_buf_graph.bindings.items.len);
+        const ob = outer_buf_graph.bindings.items[0];
+        try std.testing.expectEqual(qs.replay.BindingKind.patch_tensor, ob.kind);
+        try std.testing.expectEqual(@as(u16, 4), ob.patch_id);
+        try std.testing.expectEqual(@as(usize, 48), ob.offset_or_len);
+        try std.testing.expectEqual(@as(usize, 12), ob.span_back);
+        try std.testing.expectEqual(@as(usize, 16), ob.span_len);
+
+        // 5b. Outer inline patch at rel_offset=8 (patch_id=5): combined offset_or_len == 24, span preserved,
+        //     and bound_inline_mask / checkInlineSlotAllowed enforced against written_slots!
+        var outer_inl_graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer outer_inl_graph.deinit();
+        var rec_out_inl: qs.Encoder = .{ .vt = &StubVt.vt, .raw = null };
+        try rec_out_inl.attachRecorder(&outer_inl_graph);
+        const outer_inl_pt = try (try (try qs.Tensor.initInline(&backing, &.{16}, .float32)).withPatch(5)).advanceBytes(8); // 56 B remaining
+        try inner.replay(&rec_out_inl, &.{outer_inl_pt});
+        const oi = outer_inl_graph.bindings.items[0];
+        try std.testing.expectEqual(qs.replay.BindingKind.patch_tensor, oi.kind);
+        try std.testing.expectEqual(@as(u16, 5), oi.patch_id);
+        try std.testing.expectEqual(@as(usize, 24), oi.offset_or_len);
+        try std.testing.expectEqual(@as(usize, 12), oi.span_back);
+        try std.testing.expectEqual(@as(usize, 16), oi.span_len);
+
+        // Writing to slot 0 with an inline outer patch MUST be refused by checkInlineSlotAllowed!
+        var inner_w = qs.ReplayGraph.init(std.testing.allocator);
+        defer inner_w.deinit();
+        var rec_in_w: qs.Encoder = .{ .vt = &StubVt.vt, .raw = null };
+        try rec_in_w.attachRecorder(&inner_w);
+        const custom_ticket = qs.op_contract.mintReplayTicket();
+        try rec_in_w.bindPipeline(custom_ticket, pso_write_slot0);
+        try rec_in_w.setTensor(neg_t, 0);
+        try rec_in_w.launchThreadgroups(custom_ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        var sink_w = qs.ReplayGraph.init(std.testing.allocator);
+        defer sink_w.deinit();
+        var rec_w: qs.Encoder = .{ .vt = &StubVt.vt, .raw = null };
+        try rec_w.attachRecorder(&sink_w);
+        try std.testing.expectError(qs.Error.UnsupportedOperation, inner_w.replay(&rec_w, &.{outer_inl_pt}));
+    }
+
+    // 6. resolvePatchView: clears patch tag, shifts inline bytes, preserves target geometry.
+    {
+        const base_inl = try (try qs.Tensor.initInline(&backing, &.{16}, .float32)).withPatch(9);
+        const spec = try (try (try qs.Tensor.initContiguous(null, 0, null, &.{4}, .uint32)).withPatch(2)).advanceBytes(12);
+        const resolved = try spec.resolvePatchView(base_inl);
+        try std.testing.expectEqual(@as(?u16, null), resolved.patchId());
+        try std.testing.expectEqual(@as(usize, 0), resolved.patchRelOffset());
+        try std.testing.expectEqual(qs.DType.uint32, resolved.dtype);
+        try std.testing.expectEqual(@as(i32, 4), resolved.shape[0]);
+        try std.testing.expectEqual(@intFromPtr(&backing[12]), @intFromPtr(resolved.inlinePtr().?));
+        try std.testing.expectEqual(@as(usize, 64 - 12), resolved.inlineBytes().?.len);
+    }
+
+    // 7. patchHostRange: returns null on .none / .patch_only / discrete buffer, propagates overflow.
+    {
+        const sb: qs.replay.SlotBinding = .{ .slot = 0, .kind = .patch_tensor, .offset_or_len = 16, .span_len = 8 };
+        const none_t = try qs.Tensor.initContiguous(null, 0, null, &.{4}, .float32);
+        const patch_only_t = try none_t.withPatch(0);
+        const disc_t = try qs.Tensor.initContiguous(buf_raw, 0, null, &.{4}, .float32);
+        try std.testing.expectEqual(@as(?qs.types.HostByteRange, null), try sb.patchHostRange(none_t));
+        try std.testing.expectEqual(@as(?qs.types.HostByteRange, null), try sb.patchHostRange(patch_only_t));
+        try std.testing.expectEqual(@as(?qs.types.HostByteRange, null), try sb.patchHostRange(disc_t));
+        const sb_ovf: qs.replay.SlotBinding = .{ .slot = 0, .kind = .patch_tensor, .offset_or_len = std.math.maxInt(usize), .span_len = 8 };
+        const host_buf_t = try qs.Tensor.initContiguous(buf_raw, 16, backing[16..].ptr, &.{4}, .float32);
+        try std.testing.expectError(qs.Error.InvalidShape, sb_ovf.patchHostRange(host_buf_t));
+    }
+
+    // 8. C-ABI fromExternalView (.host round-trip) + reconcileExternalOp (geometry, owner, delta mismatch).
+    {
+        const host_t = try (try qs.Tensor.initContiguous(null, 0, null, &.{4}, .float32)).withHost(&backing).advanceBytes(12);
+        const tv = qs.ext.QsTensorView.fromTensor(host_t);
+        const rt = try tv.toTensor();
+        try std.testing.expect(rt.isHostOnly());
+        try std.testing.expectEqual(@as(usize, 12), rt.byteOffset());
+        try std.testing.expectEqual(@intFromPtr(&backing[12]), @intFromPtr(rt.hostPtr().?));
+
+        var dummy_hold = qs.Hold.initFallback(struct {
+            fn drop(_: *qs.Hold) void {}
+        }.drop);
+        const prev_buf = try (try qs.Tensor.initContiguous(null, 0, null, &.{ 2, 4 }, .float32)).rebindBuffer(buf_raw, &backing, 16, &dummy_hold);
+        const prev_patched = try prev_buf.withPatch(3);
+        const next_same = try (try qs.Tensor.initContiguous(null, 0, null, &.{4}, .uint32)).rebindBuffer(buf_raw, &backing, 32, null);
+        const rec_ok = try qs.Tensor.reconcileExternalOp(prev_patched, next_same);
+        try std.testing.expectEqual(qs.DType.uint32, rec_ok.dtype);
+        try std.testing.expectEqual(@as(u8, 1), rec_ok.ndim);
+        try std.testing.expectEqual(@as(?*qs.Hold, &dummy_hold), rec_ok.owner);
+        try std.testing.expectEqual(@as(?u16, 3), rec_ok.patchId());
+        try std.testing.expectEqual(@as(usize, 16), rec_ok.patchRelOffset());
+
+        // Different buffer clears owner on unpatched prev and fails on patched prev.
+        const next_other = try (try qs.Tensor.initContiguous(null, 0, null, &.{4}, .float32)).rebindBuffer(other_buf, &backing, 16, null);
+        const rec_other = try qs.Tensor.reconcileExternalOp(prev_buf, next_other);
+        try std.testing.expectEqual(@as(?*qs.Hold, null), rec_other.owner);
+        try std.testing.expectError(qs.Error.InvalidShape, qs.Tensor.reconcileExternalOp(prev_patched, next_other));
+
+        // Mismatched byte_offset vs host_ptr delta MUST fail with InvalidShape.
+        const bad_next = try qs.Tensor.initContiguous(buf_raw, 32, backing[16..].ptr, &.{4}, .float32);
+        try std.testing.expectError(qs.Error.InvalidShape, qs.Tensor.reconcileExternalOp(prev_buf, bad_next));
+        try std.testing.expectError(qs.Error.InvalidShape, qs.Tensor.reconcileExternalOp(prev_patched, bad_next));
+    }
 }
 
 test {

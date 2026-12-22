@@ -6,6 +6,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const test_operands = @import("qs_test_operands");
+const common = @import("common.zig");
 
 fn sm64(x_in: u64) u64 {
     var x = x_in +% 0x9E3779B97F4A7C15;
@@ -18,12 +19,6 @@ fn ndF32(seed: u64, i: usize) f32 {
     const bits24: u32 = @intCast(sm64(seed +% @as(u64, @intCast(i))) >> 40);
     const t: f32 = @as(f32, @floatFromInt(bits24)) * @as(f32, 0x1p-23) - 1.0;
     return t / @as(f32, 1.3);
-}
-
-fn expectKnownRedU16(want_mlx: []const u16, observed_red: []const u16, op: *test_operands.Operand) !void {
-    const got = try op.logical(u16);
-    if (std.mem.eql(u16, want_mlx, got)) return error.UnexpectedPassFlipToExpectEqual;
-    try op.expectEqual(u16, observed_red);
 }
 
 const mlx_sigmoid_f32 = [_]u32{
@@ -675,6 +670,10 @@ test "gpu: #667 qs_ops_mlx12 sigmoid_mlx_f32 bit-exact vs Stock MLX 0.33.0" {
 
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
+    try common.requireRecordedHostFamily(
+        ctx.dev.info,
+        "gpu_tests.ops_mlx_parity.test.gpu: #667 qs_ops_mlx12 sigmoid_mlx_f32 bit-exact vs Stock MLX 0.33.0",
+    );
 
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0667_0101 });
     defer case.deinit();
@@ -708,6 +707,10 @@ test "gpu: #667 qs_ops_mlx12 rope_mlx + rope_dynamic_mlx (bf16 + f32, NeoX + tra
 
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
+    try common.requireRecordedHostFamily(
+        ctx.dev.info,
+        "gpu_tests.ops_mlx_parity.test.gpu: #667 qs_ops_mlx12 rope_mlx + rope_dynamic_mlx (bf16 + f32, NeoX + traditional + large offset) bit-exact vs Stock MLX 0.33.0",
+    );
 
     var x_f: [2 * 2 * 3 * 24]f32 = undefined;
     var x_bf: [2 * 2 * 3 * 24]u16 = undefined;
@@ -895,23 +898,16 @@ test "gpu: #667 qs_ops_mlx12 reduce_axis_mlx (small_bf16 + row_bf16, sum + mean)
     enc.end();
     _ = try cb.commitAndWait();
 
-    // Contiguous inner==1 reductions (R<=128 where tg_x==32 matches Stock MLX) match 0-ULP bit-for-bit.
+    // All contiguous and non-contiguous MLX-order reductions match Stock MLX 0.33.0 0-ULP bit-for-bit
+    // (including inner>1 [2, 13, 5] and R=137 fixed by #1241 for #1209 and #1235).
     try o_s1_sum.expectEqual(u16, &mlx_red_small_1d_sum);
     try o_s1_mean.expectEqual(u16, &mlx_red_small_1d_mean);
     try o_r_sum.expectEqual(u16, &mlx_red_row_sum);
     try o_r_mean.expectEqual(u16, &mlx_red_row_mean);
-
-    // Non-contiguous inner>1 ([2, 13, 5], axis=1) diverges from Stock MLX 0.33.0 col_reduce (#1209).
-    const red_inner_sum_1209 = [_]u16{ 0xbfb0, 0xbf8a, 0x3f1e, 0x3fba, 0xbf87, 0x3ebb, 0xbfce, 0x3ffc, 0xbf12, 0xc046 };
-    const red_inner_mean_1209 = [_]u16{ 0xbdd9, 0xbdaa, 0x3d43, 0x3de6, 0xbda7, 0x3ce7, 0xbdfe, 0x3e1c, 0xbd34, 0xbe74 };
-    try expectKnownRedU16(&mlx_red_small_inner_sum, &red_inner_sum_1209, o_s2_sum);
-    try expectKnownRedU16(&mlx_red_small_inner_mean, &red_inner_mean_1209, o_s2_mean);
-
-    // Contiguous row reduce with R=137 launches tg_x=64 vs Stock MLX lsize=32 (#1235).
-    const red_r137_sum_1235 = [_]u16{ 0xc07c, 0x3fd3, 0x4053, 0x3f18, 0x3f3f, 0x4144, 0xc0d8, 0xc0de };
-    const red_r137_mean_1235 = [_]u16{ 0xbceb, 0x3c45, 0x3cc5, 0x3b8e, 0x3bb2, 0x3db7, 0xbd4a, 0xbd4f };
-    try expectKnownRedU16(&mlx_red_row_137_sum, &red_r137_sum_1235, o_r137_sum);
-    try expectKnownRedU16(&mlx_red_row_137_mean, &red_r137_mean_1235, o_r137_mean);
+    try o_s2_sum.expectEqual(u16, &mlx_red_small_inner_sum);
+    try o_s2_mean.expectEqual(u16, &mlx_red_small_inner_mean);
+    try o_r137_sum.expectEqual(u16, &mlx_red_row_137_sum);
+    try o_r137_mean.expectEqual(u16, &mlx_red_row_137_mean);
     try case.finish();
 }
 
@@ -921,6 +917,10 @@ test "gpu: #667 qs_ops_mlx12 softmax_mlx (bf16 fast, bf16 precise, f32 precise) 
 
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
+    try common.requireRecordedHostFamily(
+        ctx.dev.info,
+        "gpu_tests.ops_mlx_parity.test.gpu: #667 qs_ops_mlx12 softmax_mlx (bf16 fast, bf16 precise, f32 precise) bit-exact vs Stock MLX 0.33.0",
+    );
 
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0667_0401 });
     defer case.deinit();
@@ -977,6 +977,10 @@ test "gpu: #667 qs_ops_mlx12 dense_sdpa_mlx_2pass_{1,2}_bf16 (SK=4096 causal) bi
 
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
+    try common.requireRecordedHostFamily(
+        ctx.dev.info,
+        "gpu_tests.ops_mlx_parity.test.gpu: #667 qs_ops_mlx12 dense_sdpa_mlx_2pass_{1,2}_bf16 (SK=4096 causal) bit-exact vs Stock MLX 0.33.0",
+    );
 
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0667_0501 });
     defer case.deinit();

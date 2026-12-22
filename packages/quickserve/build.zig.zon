@@ -1,0 +1,20 @@
+.{
+    .name = .quickserve,
+    .version = "0.1.0",
+    .fingerprint = 0xf6be788ceb8a3b12,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "quickpack.yaml",
+    },
+    .dependencies = .{
+        .fsopen = .{ .path = "../fsopen" },
+        .qsyaml = .{ .path = "../qsyaml" },
+        .qsenv = .{ .path = "../qsenv" },
+        .quickdevice = .{ .path = "../quickdevice" },
+        .quickpack = .{ .path = "../quickpack" },
+        .quickterm = .{ .path = "../quickterm" },
+    },
+}

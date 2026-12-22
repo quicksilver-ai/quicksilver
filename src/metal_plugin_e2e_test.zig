@@ -13,6 +13,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const qs = @import("quicksilver");
+const test_operands = @import("qs_test_operands");
 
 test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent encoder, ReplayGraph batch replay, SlabPool, and plugin lastError" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
@@ -37,7 +38,7 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
 
     // 3. SlabPool + Context residency & purge through the plugin vtable.
     const pool = try ctx.createPool(std.testing.allocator);
-    defer pool.closeAndRelease();
+    defer pool.deinit();
     const warm_specs = [_]qs.WarmSpec{.{ .bytes = 4096, .count = 2 }};
     try std.testing.expect(pool.warmSpecs(&warm_specs, 64 * 1024) >= 8192);
     const pb = try pool.acquire(4096);
@@ -105,13 +106,13 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
         \\}
     ;
     const pso = try ctx.pipelines.getOrCompile(ctx.dev, msl, "pg_v3_fill_u32", .fast);
-    var out_buf = try ctx.allocBuffer(64 * @sizeOf(u32));
-    defer out_buf.deinit();
-    const out_u32 = out_buf.sliceAs(u32, 64).?;
-    @memset(out_u32, 0);
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5310_0008 });
+    defer case.deinit();
+    const out_op = try case.output("out", .uint32, &.{64}, .{ .layout = .packed_no_contract });
+    const out_buf = &out_op.gpu_buf.?;
 
     if (ctx.queue.supportsResidency()) {
-        try std.testing.expect(out_buf.tryMakeResident());
+        try std.testing.expect(out_buf.wire());
         ctx.commitResidency();
     }
 
@@ -121,7 +122,7 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
         errdefer cb.release();
         var enc = try cb.beginComputeConcurrent();
         try enc.bindPipeline(test_ticket, pso);
-        try enc.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, out_op.tensor.byteOffset(), 0);
         const seed: u32 = 0x1000;
         try enc.setBytes(@ptrCast(&seed), @sizeOf(u32), 1);
         try enc.launchThreads(test_ticket, .{ 64, 1, 1 }, .{ 64, 1, 1 });
@@ -129,20 +130,19 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
         _ = try cb.commitAndWait();
     }
     try std.testing.expectEqual(@as(usize, 1), PluginProbe.concurrent_calls);
-    for (0..64) |i| {
-        try std.testing.expectEqual(@as(u32, 0x1000 + @as(u32, @intCast(i))), out_u32[i]);
-    }
+    var want_fill: [64]u32 = undefined;
+    for (0..64) |i| want_fill[i] = 0x1000 + @as(u32, @intCast(i));
+    try out_op.expectEqual(u32, &want_fill);
 
     // 5. Baked `ReplayGraph` batch replay through plugin `enc_replay_batch` + `cmd_begin_compute_concurrent`.
-    @memset(out_u32, 0);
+    @memset(try out_op.logical(u32), 0);
     var graph = qs.ReplayGraph.init(std.testing.allocator);
     defer graph.deinit();
     {
         var rec_enc: qs.Encoder = .{ .vt = &PluginProbe.counted_vt, .raw = null };
         try rec_enc.attachRecorder(&graph);
         try rec_enc.bindPipeline(test_ticket, pso);
-        const out_t = try qs.Tensor.initContiguous(out_buf.raw, 0, out_buf.ptr, &.{64}, .uint32);
-        try rec_enc.setTensor(out_t, 0);
+        try rec_enc.setTensor(out_op.tensor, 0);
         const replay_seed: u32 = 0x2000;
         try rec_enc.setBytes(@ptrCast(&replay_seed), @sizeOf(u32), 1);
         try rec_enc.launchThreads(test_ticket, .{ 64, 1, 1 }, .{ 64, 1, 1 });
@@ -162,30 +162,34 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
     }
     try std.testing.expectEqual(@as(usize, 2), PluginProbe.concurrent_calls);
     try std.testing.expectEqual(@as(usize, 1), PluginProbe.batch_replay_calls);
-    for (0..64) |i| {
-        try std.testing.expectEqual(@as(u32, 0x2000 + @as(u32, @intCast(i))), out_u32[i]);
-    }
+    var want_replay: [64]u32 = undefined;
+    for (0..64) |i| want_replay[i] = 0x2000 + @as(u32, @intCast(i));
+    try out_op.expectEqual(u32, &want_replay);
 
     if (ctx.queue.supportsResidency()) {
-        try std.testing.expect(out_buf.evictResidency());
+        try std.testing.expect(out_buf.evict().safe_to_purge);
         ctx.commitResidency();
     }
 
     // 6. Custom `qs_ck_*` Metal kernels (read-only and declared-write) must carry compiled
     //    `written_slots` reflection across the backend plugin ABI (#1082).
     {
-        var in_buf = try ctx.allocBuffer(64 * @sizeOf(f32));
-        defer in_buf.deinit();
-        var ck_out_buf = try ctx.allocBuffer(64 * @sizeOf(f32));
-        defer ck_out_buf.deinit();
-        const in_f32 = in_buf.sliceAs(f32, 64).?;
-        const ck_out_f32 = ck_out_buf.sliceAs(f32, 64).?;
+        var in_init: [64]f32 = undefined;
+        var want_ro: [64]f32 = undefined;
+        var want_rw: [64]f32 = undefined;
         for (0..64) |i| {
-            in_f32[i] = @floatFromInt(i);
-            ck_out_f32[i] = 0.0;
+            const fv: f32 = @floatFromInt(i);
+            in_init[i] = fv;
+            want_ro[i] = fv + 10.0;
+            want_rw[i] = fv + 5.0;
         }
-        const in_t = try in_buf.asTensor(&.{64}, .float32);
-        const ck_out_t = try ck_out_buf.asTensor(&.{64}, .float32);
+        const in_op = try case.inout("ck_in", .float32, &.{64}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &in_init },
+        });
+        const ck_out_op = try case.output("ck_out", .float32, &.{64}, .{ .layout = .packed_no_contract });
+        const in_t = in_op.tensor;
+        const ck_out_t = ck_out_op.tensor;
 
         // 6a. Read-only input (`write_inputs = null`): `written_slots` reflects output slot only.
         const ro_desc: qs.custom_kernel.KernelDesc = .{
@@ -223,9 +227,7 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
             enc.end();
             _ = try cb.commitAndWait();
         }
-        for (0..64) |i| {
-            try std.testing.expectEqual(@as(f32, @floatFromInt(i)) + 10.0, ck_out_f32[i]);
-        }
+        try ck_out_op.expectEqual(f32, &want_ro);
 
         // 6b. Declared-write input (`write_inputs = 0b1`): `written_slots` reflects input slot 0.
         const rw_desc: qs.custom_kernel.KernelDesc = .{
@@ -263,12 +265,10 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
             enc.end();
             _ = try cb.commitAndWait();
         }
-        for (0..64) |i| {
-            const want: f32 = @as(f32, @floatFromInt(i)) + 5.0;
-            try std.testing.expectEqual(want, in_f32[i]);
-            try std.testing.expectEqual(want, ck_out_f32[i]);
-        }
+        try in_op.expectEqual(f32, &want_rw);
+        try ck_out_op.expectEqual(f32, &want_rw);
     }
+    try case.finish();
 
     // 7. `lastError()` comes from the plugin image on compile failure (`P001` closed).
     try std.testing.expectError(

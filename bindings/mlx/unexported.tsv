@@ -20,10 +20,7 @@ mlx_atleast_1d	atleast_1d
 mlx_atleast_2d	atleast_2d
 mlx_atleast_3d	atleast_3d
 mlx_bartlett	bartlett
-mlx_bitwise_invert	bitwise_invert
-mlx_bitwise_or	bitwise_or
 mlx_blackman	blackman
-mlx_clear_streams	src/stream.cpp
 mlx_concatenate	concatenate
 mlx_conjugate	conjugate
 mlx_conv2d	conv2d
@@ -54,8 +51,6 @@ mlx_disable_compile	src/compile.cpp
 mlx_divmod	divmod
 mlx_einsum	einsum
 mlx_enable_compile	src/compile.cpp
-mlx_erfinv	erfinv
-mlx_expm1	expm1
 mlx_eye	eye
 mlx_fast_cross_entropy	fast::cross_entropy
 mlx_fast_cuda_kernel_config_add_output_arg	src/kernels.cpp
@@ -78,12 +73,10 @@ mlx_fft_ifftshift	fft::ifftshift
 mlx_fft_irfftn	fft::irfftn
 mlx_fft_rfftfreq	src/overloads.cpp
 mlx_fft_rfftn	fft::rfftn
-mlx_flatten	flatten
 mlx_flip	flip
 mlx_flip_axes	flip
 mlx_flip_axis	flip
 mlx_full_like	full_like
-mlx_gather	gather
 mlx_get_array_buffer_size	get_array_buffer_size
 mlx_get_memory_limit	get_memory_limit
 mlx_hadamard_transform	hadamard_transform
@@ -98,7 +91,6 @@ mlx_io_writer_free	src/io.cpp
 mlx_io_writer_new	src/io.cpp
 mlx_isclose	isclose
 mlx_isinf	isinf
-mlx_isnan	isnan
 mlx_isneginf	isneginf
 mlx_isposinf	isposinf
 mlx_kron	kron
@@ -123,7 +115,6 @@ mlx_linalg_solve	linalg::solve
 mlx_linalg_solve_triangular	linalg::solve_triangular
 mlx_linalg_svd	linalg::svd
 mlx_linalg_tri_inv	linalg::tri_inv
-mlx_linspace_endpoint	linspace
 mlx_load	load
 mlx_load_reader	src/io.cpp
 mlx_load_safetensors	src/io.cpp
@@ -144,7 +135,6 @@ mlx_masked_scatter	masked_scatter
 mlx_matrix_transpose	matrix_transpose
 mlx_max_axes	max
 mlx_median	median
-mlx_median_axes	median
 mlx_median_axis	median
 mlx_meshgrid	meshgrid
 mlx_metal_set_metallib_path	metal::set_metallib_path
@@ -154,7 +144,6 @@ mlx_min	min
 mlx_min_axes	min
 mlx_moveaxis	moveaxis
 mlx_nan_to_num	nan_to_num
-mlx_not_equal	not_equal
 mlx_number_of_elements	number_of_elements
 mlx_ones_like	ones_like
 mlx_ones_like_dtype	ones_like
@@ -171,10 +160,8 @@ mlx_random_bernoulli	random::bernoulli
 mlx_random_gumbel	random::gumbel
 mlx_random_laplace	random::laplace
 mlx_random_multivariate_normal	random::multivariate_normal
-mlx_random_normal_broadcast	random::normal
 mlx_random_permutation	random::permutation
 mlx_random_permutation_arange	random::permutation
-mlx_random_split_num	random::split
 mlx_random_truncated_normal	random::truncated_normal
 mlx_real	real
 mlx_reciprocal	reciprocal
@@ -198,18 +185,13 @@ mlx_slice_update_max	slice_update_max
 mlx_slice_update_min	slice_update_min
 mlx_slice_update_prod	slice_update_prod
 mlx_sort	sort
-mlx_split_sections	split
 mlx_stack	stack
 mlx_std	std
 mlx_std_axes	std
 mlx_std_axis	std
-mlx_stop_gradient	stop_gradient
-mlx_stream_from_thread_local	src/stream.cpp
 mlx_stream_get_index	src/stream.cpp
 mlx_stream_new_thread_unsafe	src/stream.cpp
-mlx_stream_thread_local_new	src/stream.cpp
 mlx_stream_tostring	src/dtype_bridge.cpp
-mlx_sum_axes	sum
 mlx_synchronize_thread_local	src/stream.cpp
 mlx_tan	tan
 mlx_tensordot	tensordot
@@ -231,5 +213,3 @@ mlx_vecdot	vecdot
 mlx_vector_array_set	src/compile.cpp
 mlx_vector_string_get	src/misc.cpp,src/stream.cpp
 mlx_vector_string_size	src/misc.cpp,src/stream.cpp
-mlx_zeros_like	zeros_like
-mlx_zeros_like_dtype	zeros_like

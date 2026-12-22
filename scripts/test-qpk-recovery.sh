@@ -10,9 +10,11 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=scripts/ci/test-lib.sh
 source "$root/scripts/ci/test-lib.sh"
 qs_run_python_block python3 -I - "${1:-./zig-out/bin/qpk}" <<'PY'
+import hashlib
 import os
 import json
 import shlex
+import shutil
 from pathlib import Path
 import signal
 import subprocess
@@ -678,6 +680,236 @@ def t6_optional_read_recovery(root):
     print("PASS t6-rt-abs-outside", flush=True)
 
 
+def t7_publication_class(root):
+    """#1106 part 2 / #977 item 2 (qpk-publication-class rev 3.1): T1-T6, T8, T10, T11, T13, T14."""
+    # Build two valid runtime slots v1 and v2 under a scratch QUICKPACK_HOME.
+    rt_root = root / "t7-rt"
+    qp_home = rt_root / "qp-home"
+    tc_root = qp_home / "toolchains" / "quicksilver"
+    lib_name = "libquicksilver.dylib" if sys.platform == "darwin" else "libquicksilver.so"
+    for ver in ("v1", "v2"):
+        slot = tc_root / ver
+        (slot / "bin").mkdir(parents=True)
+        (slot / "lib").mkdir(parents=True)
+        bin_f = slot / "bin" / "qpk"
+        lib_f = slot / "lib" / lib_name
+        bin_f.write_text(f"#!/bin/sh\necho {ver}\n")
+        os.chmod(bin_f, 0o755)
+        lib_f.write_text(f"lib-{ver}\n")
+        os.chmod(lib_f, 0o644)
+        bin_sha = hashlib.sha256(bin_f.read_bytes()).hexdigest()
+        file_sha = hashlib.sha256(lib_f.read_bytes()).hexdigest()
+        lib_sha = hashlib.sha256(f"F\x00{lib_name}\x00644\x00{file_sha}\n".encode()).hexdigest()
+        (slot / ".qpk-runtime").write_text(
+            f"v1\nversion={ver}\ncommit={'0'*40}\nepoch=1\n"
+            f"bin_dir=bin\nlib_dir=lib\nbin_sha256={bin_sha}\nlib_sha256={lib_sha}\n"
+        )
+    rt_env = {"QUICKPACK_HOME": str(qp_home)}
+
+    def select_v1():
+        proc = start(("runtime", "use", "v1"), extra_env=rt_env)
+        out, _ = proc.communicate(timeout=30)
+        require(proc.returncode == 0, f"t7-select-v1 failed: rc={proc.returncode}\n{out}")
+        v1_t = os.readlink(qp_home / "current")
+        require(v1_t.endswith("/v1"), f"t7-select-v1 unexpected current: {v1_t}")
+        return v1_t
+
+    seed(root, "t7-pub-order")
+    v1_target = select_v1()
+    require(os.readlink(Path(".quickpack/runtime")) == v1_target, "t7: initial pin not v1")
+
+    # T1: `.quickpack` chmod 500, then `use v2` -> rc != 0; current and pin stay v1; "nothing switched".
+    os.chmod(".quickpack", 0o500)
+    try:
+        proc = start(("runtime", "use", "v2"), extra_env=rt_env)
+        out, _ = proc.communicate(timeout=30)
+        require(proc.returncode != 0, f"T1: expected failure\n{out}")
+        require("nothing switched" in out, f"T1: expected 'nothing switched' in output:\n{out}")
+        require(os.readlink(qp_home / "current") == v1_target, "T1: current switched before pin!")
+        require(os.readlink(Path(".quickpack/runtime")) == v1_target, "T1: pin changed!")
+    finally:
+        os.chmod(".quickpack", 0o755)
+    print("PASS T1-chmod500-nothing-switched", flush=True)
+
+    # T2: `.quickpack` chmod 000, then `use v2` -> refused at open; current stays v1.
+    os.chmod(".quickpack", 0o000)
+    try:
+        proc = start(("runtime", "use", "v2"), extra_env=rt_env)
+        out, _ = proc.communicate(timeout=30)
+        require(proc.returncode != 0, f"T2: expected failure\n{out}")
+        require(".quickpack" in out, f"T2: expected .quickpack diagnostic:\n{out}")
+        require(os.readlink(qp_home / "current") == v1_target, "T2: current switched!")
+    finally:
+        os.chmod(".quickpack", 0o755)
+    print("PASS T2-chmod000-refused-at-open", flush=True)
+
+    # T3: `.quickpack/runtime` is a directory, then `use v2` -> refused by preflight; current stays v1.
+    Path(".quickpack/runtime").unlink()
+    Path(".quickpack/runtime").mkdir()
+    try:
+        proc = start(("runtime", "use", "v2"), extra_env=rt_env)
+        out, _ = proc.communicate(timeout=30)
+        require(proc.returncode != 0, f"T3: expected failure\n{out}")
+        require("nothing switched" in out, f"T3: expected 'nothing switched':\n{out}")
+        require(os.readlink(qp_home / "current") == v1_target, "T3: current switched!")
+    finally:
+        Path(".quickpack/runtime").rmdir()
+    select_v1()
+    print("PASS T3-pin-is-dir-preflight", flush=True)
+
+    # T4: `~/.quickpack/current` is a directory, then `use v2` -> refused by preflight; pin stays v1.
+    (qp_home / "current").unlink()
+    (qp_home / "current").mkdir()
+    try:
+        proc = start(("runtime", "use", "v2"), extra_env=rt_env)
+        out, _ = proc.communicate(timeout=30)
+        require(proc.returncode != 0, f"T4: expected failure\n{out}")
+        require("nothing switched" in out, f"T4: expected 'nothing switched':\n{out}")
+        require(os.readlink(Path(".quickpack/runtime")) == v1_target, "T4: pin switched before current preflight!")
+    finally:
+        (qp_home / "current").rmdir()
+    select_v1()
+    print("PASS T4-current-is-dir-preflight", flush=True)
+
+    # T6b: `crash:pin-staged`, then `use v2` -> leftover exists only under `.qpk-history/.trash-*`.
+    before_store = set(os.listdir(".quickpack"))
+    proc = start(("runtime", "use", "v2"), fault="crash:pin-staged", extra_env=rt_env)
+    out, _ = proc.communicate(timeout=30)
+    require(proc.returncode == 86, f"T6b: expected rc 86, got {proc.returncode}\n{out}")
+    require(set(os.listdir(".quickpack")) == before_store,
+            f"T6b: unexpected leftover inside .quickpack: {set(os.listdir('.quickpack')) - before_store}")
+    trash_entries = [n for n in os.listdir(".qpk-history") if n.startswith(".trash-")]
+    require(len(trash_entries) == 1, f"T6b: expected 1 .trash-* entry in .qpk-history, got {trash_entries}")
+    require(os.readlink(qp_home / "current") == v1_target, "T6b: current switched on crash:pin-staged")
+    require(os.readlink(Path(".quickpack/runtime")) == v1_target, "T6b: pin switched on crash:pin-staged")
+    # Re-running `use v1` sweeps the leftover `.trash-*` entry.
+    select_v1()
+    require(not [n for n in os.listdir(".qpk-history") if n.startswith(".trash-")],
+            "T6b: setPin did not sweep leftover .trash-*")
+    print("PASS T6b-crash-pin-staged-only-in-history-trash", flush=True)
+
+    # T5: `enospc:before-current`, then `use v2` -> pin v2, current v1, step-3 message; re-run converges both.
+    proc = start(("runtime", "use", "v2"), fault="enospc:before-current", extra_env=rt_env)
+    out, _ = proc.communicate(timeout=30)
+    require(proc.returncode != 0, f"T5: expected failure\n{out}")
+    require("project pinned to v2; ~/.quickpack/current not switched (NoSpaceLeft); run: qpk runtime use v2" in out,
+            f"T5: unexpected step-3 message:\n{out}")
+    require(os.readlink(Path(".quickpack/runtime")).endswith("/v2"), "T5: pin did not move to v2")
+    require(os.readlink(qp_home / "current") == v1_target, "T5: current moved despite enospc:before-current")
+    proc = start(("runtime", "use", "v2"), extra_env=rt_env)
+    out, _ = proc.communicate(timeout=30)
+    require(proc.returncode == 0, f"T5 re-run failed: rc={proc.returncode}\n{out}")
+    require(os.readlink(Path(".quickpack/runtime")).endswith("/v2"), "T5 re-run: pin not v2")
+    require(os.readlink(qp_home / "current").endswith("/v2"), "T5 re-run: current not v2")
+    select_v1()
+    print("PASS T5-enospc-before-current-and-rerun", flush=True)
+
+    # T11: regular-file or symlinked `.quickpack`, then `use v2` -> refused at open; current stays v1.
+    for kind_label in ("regular-file", "symlink"):
+        case_dir = root / f"t7-t11-{kind_label}"
+        case_dir.mkdir()
+        os.chdir(case_dir)
+        if kind_label == "regular-file":
+            Path(".quickpack").write_text("not a dir\n")
+        else:
+            target_dir = case_dir / "real-store"
+            target_dir.mkdir()
+            os.symlink(target_dir, ".quickpack")
+        proc = start(("runtime", "use", "v2"), extra_env=rt_env)
+        out, _ = proc.communicate(timeout=30)
+        require(proc.returncode != 0, f"T11 ({kind_label}): expected failure\n{out}")
+        require(os.readlink(qp_home / "current") == v1_target, f"T11 ({kind_label}): current switched!")
+    print("PASS T11-regular-and-symlink-store-refused", flush=True)
+
+    # T6a: plant `.qpk-history/.trash-abc123/x`, remove `.quickpack`, run `qpk gc` -> exit 0; trash gone.
+    t6a_dir = root / "t7-t6a"
+    t6a_dir.mkdir()
+    os.chdir(t6a_dir)
+    trash_p = t6a_dir / ".qpk-history" / ".trash-abc123"
+    trash_p.mkdir(parents=True)
+    (trash_p / "x").write_text("stale\n")
+    proc = start(("gc",), extra_env=rt_env)
+    out, _ = proc.communicate(timeout=30)
+    require(proc.returncode == 0, f"T6a: expected gc exit 0, got {proc.returncode}\n{out}")
+    require(not trash_p.exists(), "T6a: .trash-abc123 not swept by gc")
+    print("PASS T6a-gc-sweeps-trash-without-live-store", flush=True)
+
+    # T8: `clean` with a non-empty chmod 0500 subdirectory in `.quickpack` -> exit 0; live gone; no .trash-* left; later gc exits 0.
+    t8_dir = root / "t7-t8"
+    t8_dir.mkdir()
+    os.chdir(t8_dir)
+    locked_sub = t8_dir / ".quickpack" / "locked-sub"
+    locked_sub.mkdir(parents=True)
+    (locked_sub / "payload.txt").write_text("cannot-unlink-without-chmod\n")
+    os.chmod(locked_sub, 0o500)
+    proc = start(("clean",), extra_env=rt_env)
+    out, _ = proc.communicate(timeout=30)
+    require(proc.returncode == 0, f"T8: clean failed: rc={proc.returncode}\n{out}")
+    require(not (t8_dir / ".quickpack").exists(), "T8: live .quickpack still exists after clean")
+    if (t8_dir / ".qpk-history").exists():
+        leftover = [n for n in os.listdir(t8_dir / ".qpk-history") if n.startswith(".trash-")]
+        require(not leftover, f"T8: .trash-* left behind after clean: {leftover}")
+    proc = start(("gc",), extra_env=rt_env)
+    out, _ = proc.communicate(timeout=30)
+    require(proc.returncode == 0, f"T8: later gc failed: rc={proc.returncode}\n{out}")
+    print("PASS T8-clean-chmod0500-subdir-and-gc", flush=True)
+
+    # T13: `clean` with `.quickpack` and no `.qpk-history`; `clean` with no `.quickpack` -> both exit 0.
+    t13_dir = root / "t7-t13"
+    t13_dir.mkdir()
+    os.chdir(t13_dir)
+    (t13_dir / ".quickpack").mkdir()
+    proc = start(("clean",), extra_env=rt_env)
+    out, _ = proc.communicate(timeout=30)
+    require(proc.returncode == 0, f"T13 (no history): clean failed: rc={proc.returncode}\n{out}")
+    require(not (t13_dir / ".quickpack").exists(), "T13 (no history): .quickpack not removed")
+    proc = start(("clean",), extra_env=rt_env)
+    out, _ = proc.communicate(timeout=30)
+    require(proc.returncode == 0, f"T13 (no live): clean failed: rc={proc.returncode}\n{out}")
+    print("PASS T13-clean-edge-cases", flush=True)
+
+    # T14: `init`, `runtime use v2`, then `gc` -> gc exits 0.
+    t14_dir = root / "t7-t14"
+    t14_dir.mkdir()
+    os.chdir(t14_dir)
+    proc = start(("init", "t14-app"), extra_env=rt_env)
+    out, _ = proc.communicate(timeout=30)
+    require(proc.returncode == 0, f"T14 init failed: rc={proc.returncode}\n{out}")
+    proc = start(("runtime", "use", "v2"), extra_env=rt_env)
+    out, _ = proc.communicate(timeout=30)
+    require(proc.returncode == 0, f"T14 runtime use failed: rc={proc.returncode}\n{out}")
+    require((t14_dir / ".qpk-history").is_dir(), "T14: setPin did not create .qpk-history")
+    proc = start(("gc",), extra_env=rt_env)
+    out, _ = proc.communicate(timeout=30)
+    require(proc.returncode == 0, f"T14 gc failed after init+use: rc={proc.returncode}\n{out}")
+    print("PASS T14-init-runtime-use-gc-exits-0", flush=True)
+
+    # T10: two project installs, `use v2`, then `rollback` -> prints restored pin and warns manifest disagreement.
+    seed(root, "t7-t10")
+    select_v1()
+    # Second install captures prior generation (pinned to v1) into history slot.
+    source.write_text("gen-two\n")
+    proc = start(("install",), extra_env=rt_env)
+    out, _ = proc.communicate(timeout=30)
+    require(proc.returncode == 0, f"T10 second install failed: rc={proc.returncode}\n{out}")
+    # Update manifest toolchain.quicksilver to v2 and switch pin to v2.
+    m_text = manifest_file.read_text()
+    manifest_file.write_text(m_text + "\ntoolchain:\n  quicksilver: v2\n")
+    proc = start(("runtime", "use", "v2"), extra_env=rt_env)
+    out, _ = proc.communicate(timeout=30)
+    require(proc.returncode == 0, f"T10 runtime use v2 failed: rc={proc.returncode}\n{out}")
+    require(os.readlink(Path(".quickpack/runtime")).endswith("/v2"), "T10: pin not v2 before rollback")
+    # Rollback restores gen-one (pinned to v1), prints restored pin, and warns about manifest mismatch with v2.
+    proc = start(("rollback",), extra_env=rt_env)
+    out, _ = proc.communicate(timeout=30)
+    require(proc.returncode == 0, f"T10 rollback failed: rc={proc.returncode}\n{out}")
+    require(os.readlink(Path(".quickpack/runtime")).endswith("/v1"), "T10: rollback did not restore v1 pin")
+    require("restored runtime pin -> v1" in out, f"T10: missing restored pin notice:\n{out}")
+    require("disagrees with quickpack.yaml toolchain.quicksilver 'v2'" in out,
+            f"T10: missing manifest disagreement warning:\n{out}")
+    print("PASS T10-rollback-restored-pin-and-manifest-warning", flush=True)
+
+
 original = Path.cwd()
 with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
     root = Path(tmp).resolve()
@@ -697,6 +929,7 @@ with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
         readers_recover_after_exchange(root)
         property_single_process(root)
         t6_optional_read_recovery(root)
+        t7_publication_class(root)
     finally:
         os.chdir(original)
 PY

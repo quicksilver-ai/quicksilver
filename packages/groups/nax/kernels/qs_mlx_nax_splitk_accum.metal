@@ -1,3 +1,4 @@
+#include "qs_kernel.h"
 #include <metal_stdlib>
 using namespace metal;
 

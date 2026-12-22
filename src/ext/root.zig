@@ -28,12 +28,9 @@ pub const replay = @import("../replay.zig");
 pub const weights = @import("../weights.zig");
 pub const SafetensorsFile = weights.SafetensorsFile;
 pub const llm = @import("llm.zig");
-pub const kv_pool = @import("kv_pool.zig");
 pub const scheduler = @import("scheduler.zig");
 pub const plugin_registry = @import("plugin_registry.zig");
 
-pub const KvPool = kv_pool.KvPool;
-pub const KvPoolConfig = kv_pool.KvPoolConfig;
 pub const DoubleBufferedScheduler = scheduler.DoubleBufferedScheduler;
 
 pub const Registry = plugin_registry.Registry;

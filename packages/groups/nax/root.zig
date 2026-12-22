@@ -9,10 +9,12 @@ const common_header = @import("quickgroup_common_header");
 pub const PACKAGE_MANIFEST: []const u8 = @embedFile("quickpack.yaml");
 pub const BACKENDS_MANIFEST: []const u8 = @embedFile("backends.tsv");
 
-pub const NAX_OPS_MSL: []const u8 = @embedFile("kernels/qs_nax_ops.metal");
+pub const NAX_OPS_SOURCE: []const u8 = @embedFile("kernels/qs_nax_ops.metal");
+pub const NAX_OPS_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, NAX_OPS_SOURCE);
 pub const GEMM_COMMON_MSL: []const u8 = @embedFile("kernels/qs_mlx_nax_gemm.metal");
 pub const GEMM_THIN_MSL: []const u8 = @embedFile("kernels/qs_mlx_nax_gemm_thin.metal");
-pub const SPLITK_ACCUM_MSL: []const u8 = @embedFile("kernels/qs_mlx_nax_splitk_accum.metal");
+pub const SPLITK_ACCUM_SOURCE: []const u8 = @embedFile("kernels/qs_mlx_nax_splitk_accum.metal");
+pub const SPLITK_ACCUM_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, SPLITK_ACCUM_SOURCE);
 pub const GEMM_SPLITK_MSL: []const u8 = @embedFile("kernels/qs_mlx_nax_gemm_splitk.metal");
 pub const GEMM_FUSED_MSL: []const u8 = @embedFile("kernels/qs_mlx_nax_gemm_fused.metal");
 pub const SDPA_MSL: []const u8 = @embedFile("kernels/qs_mlx_nax_sdpa.metal");

@@ -14,36 +14,88 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const precompile = b.option(bool, "precompile-metal", "Forward precompile-metal to quicksilver dependency");
+    const quicktok_dir = b.option([]const u8, "quicktok-mlx-serve-dir", "Optional materialized mlx_serve_text adapter dir");
 
     const qs_dep = if (precompile) |pc|
-        b.dependency("quicksilver", .{
-            .target = target,
-            .optimize = optimize,
-            .@"precompile-metal" = pc,
-        })
+        (if (quicktok_dir) |qd|
+            b.dependency("quicksilver", .{
+                .target = target,
+                .optimize = optimize,
+                .@"precompile-metal" = pc,
+                .@"quicktok-mlx-serve-dir" = qd,
+            })
+        else
+            b.dependency("quicksilver", .{
+                .target = target,
+                .optimize = optimize,
+                .@"precompile-metal" = pc,
+            }))
     else
-        b.dependency("quicksilver", .{
-            .target = target,
-            .optimize = optimize,
-        });
+        (if (quicktok_dir) |qd|
+            b.dependency("quicksilver", .{
+                .target = target,
+                .optimize = optimize,
+                .@"quicktok-mlx-serve-dir" = qd,
+            })
+        else
+            b.dependency("quicksilver", .{
+                .target = target,
+                .optimize = optimize,
+            }));
+
+    // Dynamically import every module exported by `quicksilver` (`qs_dep.builder.modules`)
+    // so this fixture owns no hand-maintained export list and proves every exported module's
+    // backing paths are present in root `build.zig.zon` `.paths` (#905 E2).
+    const wf = b.addWriteFiles();
+    var all_exports_src: std.ArrayList(u8) = .empty;
+    all_exports_src.appendSlice(
+        b.allocator,
+        "// Auto-generated from qs_dep.builder.modules to force compile-time resolution of every exported module.\n",
+    ) catch @panic("OOM");
 
     const mod = b.createModule(.{
         .root_source_file = b.path("main.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{
-            .{ .name = "quicksilver", .module = qs_dep.module("quicksilver") },
-            .{ .name = "op_contract", .module = qs_dep.module("op_contract") },
-            .{ .name = "lifecycle_handle", .module = qs_dep.module("lifecycle_handle") },
-            .{ .name = "qsenv", .module = qs_dep.module("qsenv") },
-            .{ .name = "quickformats", .module = qs_dep.module("quickformats") },
-            .{ .name = "quickgroup_elem", .module = qs_dep.module("quickgroup_elem") },
-            .{ .name = "quickgroup_llm", .module = qs_dep.module("quickgroup_llm") },
-            .{ .name = "quickgroup_ops", .module = qs_dep.module("quickgroup_ops") },
-            .{ .name = "quickgroup_nax", .module = qs_dep.module("quickgroup_nax") },
-            .{ .name = "metal_units", .module = qs_dep.module("metal_units") },
-        },
     });
+    const all_exports_mod = b.createModule(.{
+        .root_source_file = wf.add("all_exports_placeholder.zig", ""),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    var export_names: std.ArrayList([]const u8) = .empty;
+    var mod_it = qs_dep.builder.modules.iterator();
+    while (mod_it.next()) |kv| {
+        export_names.append(b.allocator, kv.key_ptr.*) catch @panic("OOM");
+    }
+    std.mem.sort([]const u8, export_names.items, {}, struct {
+        fn less(_: void, a: []const u8, c: []const u8) bool {
+            return std.mem.lessThan(u8, a, c);
+        }
+    }.less);
+
+    const min_exports: usize = 20;
+    if (export_names.items.len < min_exports) {
+        std.debug.panic(
+            "consumer fixture expected at least {d} exported quicksilver modules, found {d}",
+            .{ min_exports, export_names.items.len },
+        );
+    }
+    for (export_names.items) |name| {
+        const exp_mod = qs_dep.builder.modules.get(name).?;
+        mod.addImport(name, exp_mod);
+        all_exports_mod.addImport(name, exp_mod);
+        all_exports_src.appendSlice(
+            b.allocator,
+            b.fmt("comptime {{ _ = @import(\"{s}\"); }}\n", .{name}),
+        ) catch @panic("OOM");
+    }
+    all_exports_mod.root_source_file = wf.add("all_exports.zig", all_exports_src.items);
+    mod.addImport("all_exports", all_exports_mod);
+    const consumer_opts = b.addOptions();
+    consumer_opts.addOption(usize, "exported_module_count", export_names.items.len);
+    mod.addOptions("consumer_opts", consumer_opts);
 
     const obj = b.addObject(.{
         .name = "quicksilver-consumer-fixture",

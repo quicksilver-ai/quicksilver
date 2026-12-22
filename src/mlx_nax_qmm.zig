@@ -504,7 +504,7 @@ fn getNaxOpsPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Err
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = NAX_OPS_SOURCE,
-        .math_mode = if (dev.isMlxMathOrder()) .precise else .fast,
+        .math_mode = if (dev.isMlxMathOrder()) metal_units.primaryMode(.qs_nax_ops) else .fast,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }

@@ -115,11 +115,8 @@ pub const Arena = struct {
     }
 
     pub fn allocTensor(self: *Arena, dims: []const i32, dtype: DType) Error!Tensor {
-        var t = try Tensor.initContiguous(self.buf.raw, 0, null, dims, dtype);
+        const t = try Tensor.initContiguous(null, 0, null, dims, dtype);
         const slice = try self.allocBytes(t.nbytes());
-        t.byte_offset = slice.byte_offset;
-        t.host_ptr = slice.host_ptr;
-        t.owner = self.ownerHold();
-        return t;
+        return t.rebindBuffer(self.buf.raw, self.buf.ptr, slice.byte_offset, self.ownerHold());
     }
 };

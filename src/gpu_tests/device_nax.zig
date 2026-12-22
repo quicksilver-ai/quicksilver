@@ -471,7 +471,7 @@ test "gpu: NAX int8->int32 Q4-G64 accumulator boundary" {
     const y_fast = try case.output("y_fast", .bfloat16, &.{ d.M, d.N }, .{
         .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .mlx_qmm),
     });
-    const scratch_bytes = qs.mlx_nax_qmm.scratchBytesNeededWithMode(ctx.dev, M, N, K, 4, x.tensor.byte_offset, w_q.tensor.byte_offset, scales.tensor.byte_offset, .int8_auto);
+    const scratch_bytes = qs.mlx_nax_qmm.scratchBytesNeededWithMode(ctx.dev, M, N, K, 4, x.tensor.byteOffset(), w_q.tensor.byteOffset(), scales.tensor.byteOffset(), .int8_auto);
     const scratch = try case.scratch("scratch", .uint8, &.{@intCast(@max(scratch_bytes, 4096))}, .{
         .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .scratch, .mlx_qmm),
     });
@@ -527,7 +527,7 @@ test "gpu: NAX int8->int32 Q4-G64 accumulator boundary" {
     );
     qs.types.setMathOrder(.mlx);
     defer qs.types.setMathOrder(null);
-    try std.testing.expectEqual(@as(usize, 0), qs.mlx_nax_qmm.scratchBytesNeeded(ctx.dev, M, N, K, 4, x.tensor.byte_offset, w_q.tensor.byte_offset, scales.tensor.byte_offset));
+    try std.testing.expectEqual(@as(usize, 0), qs.mlx_nax_qmm.scratchBytesNeeded(ctx.dev, M, N, K, 4, x.tensor.byteOffset(), w_q.tensor.byteOffset(), scales.tensor.byteOffset()));
     var cb_bf16 = try ctx.beginCommandBuffer(true);
     var enc_bf16 = try cb_bf16.beginCompute();
     try qs.ops.q4G64GemmWithScratch(ctx.dev, &served_cache, &enc_bf16, x.tensor, w_q.tensor, scales.tensor, biases.tensor, y_bf16.tensor, null);
@@ -652,7 +652,7 @@ test "gpu 35: Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX 0-ULP parity & 4 KiB MedConstR
             const y128 = try case.output(ms.y128n, .bfloat16, &.{ @intCast(M), dw.N }, .{
                 .layout = LS.fromContract(qs.mlx_nax_qmm.q4_g64_mlx_contract, .y, .qmm_int_nax),
             });
-            const sb = qs.mlx_nax_qmm.scratchBytesNeededWithMode(ctx.dev, M, N, K, 4, x.tensor.byte_offset, w_q.tensor.byte_offset, scales.tensor.byte_offset, .int8_auto);
+            const sb = qs.mlx_nax_qmm.scratchBytesNeededWithMode(ctx.dev, M, N, K, 4, x.tensor.byteOffset(), w_q.tensor.byteOffset(), scales.tensor.byteOffset(), .int8_auto);
             const scratch = try case.scratch(ms.sn, .uint8, &.{@intCast(@max(sb, 4096))}, .{
                 .layout = LS.fromContract(qs.mlx_nax_qmm.q4_g64_mlx_contract, .scratch, .qmm_int_nax),
             });
@@ -710,44 +710,6 @@ test "gpu 35: Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX 0-ULP parity & 4 KiB MedConstR
         }
         try case.finish();
     }
-
-    // Verify TinyConstRing/MedConstRing/HostBox boundary payloads (256 B, 260 B, 4096 B, 4100 B)
-    // and >64 consecutive pinned MedConstRing slots (cursor advance past busy run).
-    const m = qs.mlx;
-    const gs = m.gpuStream();
-    for ([_]usize{ 64, 65, 1024, 1025 }) |n_elems| {
-        var host_buf: [1025]i32 = undefined;
-        for (host_buf[0..n_elems], 0..) |*v, i| v.* = @as(i32, @intCast(i)) * 3 - 512;
-        const arr = m.mlx_array_new_data(&host_buf, &[_]c_int{@intCast(n_elems)}, 1, .int32);
-        defer _ = m.mlx_array_free(arr);
-        var copy_arr = m.mlx_array_new();
-        defer _ = m.mlx_array_free(copy_arr);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&copy_arr, arr, gs));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
-        const got = m.mlx_array_data_int32(copy_arr).?;
-        for (host_buf[0..n_elems], 0..) |exp, i| {
-            try std.testing.expectEqual(exp, got[i]);
-        }
-    }
-    var pinned: [80]m.mlx_array = undefined;
-    var p_count: usize = 0;
-    defer for (pinned[0..p_count]) |a| {
-        _ = m.mlx_array_free(a);
-    };
-    var med_payload: [128]i32 = undefined; // 512 B -> MedConstRing tier
-    for (&pinned, 0..) |*slot, k| {
-        for (&med_payload, 0..) |*v, i| v.* = @as(i32, @intCast(k * 1000 + i));
-        slot.* = m.mlx_array_new_data(&med_payload, &[_]c_int{128}, 1, .int32);
-        p_count += 1;
-    }
-    var last_copy = m.mlx_array_new();
-    defer _ = m.mlx_array_free(last_copy);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&last_copy, pinned[pinned.len - 1], gs));
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
-    const got_last = m.mlx_array_data_int32(last_copy).?;
-    for (0..128) |i| {
-        try std.testing.expectEqual(@as(i32, @intCast((pinned.len - 1) * 1000 + i)), got_last[i]);
-    }
 }
 
 test "gpu 36: Wave 23 MathOrder.fast_lossless NAX QMM/GEMM/SDPA repeat determinism & accuracy" {
@@ -791,7 +753,7 @@ test "gpu 36: Wave 23 MathOrder.fast_lossless NAX QMM/GEMM/SDPA repeat determini
     const y_fast2 = try case.output("q_yf2", .bfloat16, &.{ dq.M, dq.N }, .{
         .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .mlx_qmm),
     });
-    const sb = qs.mlx_nax_qmm.scratchBytesNeeded(ctx.dev, M, N, K, 4, x.tensor.byte_offset, w_q.tensor.byte_offset, scales.tensor.byte_offset);
+    const sb = qs.mlx_nax_qmm.scratchBytesNeeded(ctx.dev, M, N, K, 4, x.tensor.byteOffset(), w_q.tensor.byteOffset(), scales.tensor.byteOffset());
     const scratch = try case.scratch("q_scr", .uint8, &.{@intCast(@max(sb, 4096))}, .{
         .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .scratch, .mlx_qmm),
     });
@@ -1098,7 +1060,7 @@ test "gpu: NAX QMM bfloat store 0-ULP RNE rounding on exact power-of-two grid" {
     const y = try case.output("y", .bfloat16, &.{ d.M, d.N }, .{
         .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .mlx_qmm),
     });
-    const sb = qs.mlx_nax_qmm.scratchBytesNeededWithMode(ctx.dev, M, N, K, 4, x.tensor.byte_offset, w_q.tensor.byte_offset, scales.tensor.byte_offset, .bf16);
+    const sb = qs.mlx_nax_qmm.scratchBytesNeededWithMode(ctx.dev, M, N, K, 4, x.tensor.byteOffset(), w_q.tensor.byteOffset(), scales.tensor.byteOffset(), .bf16);
     const scratch = try case.scratch("scratch", .uint8, &.{@intCast(@max(sb, 4096))}, .{
         .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .scratch, .mlx_qmm),
     });

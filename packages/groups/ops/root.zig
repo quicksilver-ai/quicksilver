@@ -3,13 +3,18 @@
 
 const common_header = @import("quickgroup_common_header");
 
-pub const COPY_MSL: []const u8 = @embedFile("kernels/qs_ops_copy.qk.hpp");
-pub const LAYOUT_MSL: []const u8 = @embedFile("kernels/qs_ops_layout.qk.hpp");
+pub const COPY_SOURCE: []const u8 = @embedFile("kernels/qs_ops_copy.qk.hpp");
+pub const COPY_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, COPY_SOURCE);
+pub const LAYOUT_SOURCE: []const u8 = @embedFile("kernels/qs_ops_layout.qk.hpp");
+pub const LAYOUT_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, LAYOUT_SOURCE);
 pub const NORM_REDUCE_SOURCE: []const u8 = @embedFile("kernels/qs_ops_norm_reduce.qk.hpp");
 pub const NORM_REDUCE_MSL: []const u8 = common_header.inlineRopeMathStatic(NORM_REDUCE_SOURCE);
-pub const MATMUL_MLX_MSL: []const u8 = @embedFile("kernels/qs_ops_matmul_mlx.qk.hpp");
-pub const MATMUL_MSL: []const u8 = @embedFile("kernels/qs_ops_matmul.qk.hpp");
-pub const SDPA_MSL: []const u8 = @embedFile("kernels/qs_ops_sdpa.qk.hpp");
+pub const MATMUL_MLX_SOURCE: []const u8 = @embedFile("kernels/qs_ops_matmul_mlx.qk.hpp");
+pub const MATMUL_MLX_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, MATMUL_MLX_SOURCE);
+pub const MATMUL_SOURCE: []const u8 = @embedFile("kernels/qs_ops_matmul.qk.hpp");
+pub const MATMUL_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, MATMUL_SOURCE);
+pub const SDPA_SOURCE: []const u8 = @embedFile("kernels/qs_ops_sdpa.qk.hpp");
+pub const SDPA_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, SDPA_SOURCE);
 pub const BACKENDS_MANIFEST: []const u8 = @embedFile("backends.tsv");
 pub const PACKAGE_MANIFEST: []const u8 = @embedFile("quickpack.yaml");
 
@@ -47,7 +52,7 @@ pub const LAYOUT_ENTRIES = [_][:0]const u8{
     "qs_elemwise_bf16_v8",
     "qs_sigmoid_bf16",
     "qs_sigmoid_mlx_bf16",
-    "qs_sigmoid_f32",
+    "qs_ops_sigmoid_f32",
     "qs_sigmoid_mlx_f32",
     "qs_elemwise_bcast_bf16",
     "qs_elemwise_bcast_f32",
@@ -91,7 +96,11 @@ pub const NORM_REDUCE_ENTRIES = [_][:0]const u8{
     "qs_reduce_axis_small_i32",
     "qs_reduce_axis_bf16",
     "qs_reduce_axis_mlx_small_bf16",
+    "qs_reduce_axis_mlx_small_f32",
+    "qs_reduce_axis_mlx_col_bf16",
+    "qs_reduce_axis_mlx_col_f32",
     "qs_reduce_axis_mlx_row_bf16",
+    "qs_reduce_axis_mlx_row_f32",
     "qs_reduce_axis_bf16_to_f32",
     "qs_reduce_axis_f32",
     "qs_reduce_axis_i32",

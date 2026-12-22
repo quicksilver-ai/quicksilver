@@ -1967,7 +1967,7 @@ fn moveCheckoutInto(
 
 // Local and Git manifests select literal source paths. Keep the selected paths
 // relative to the root so includes still work. No command from upstream runs.
-fn copySelection(a: Allocator, io: std.Io, src: []const u8, dst: []const u8, paths: []const []u8) FetchError!void {
+pub fn copySelection(a: Allocator, io: std.Io, src: []const u8, dst: []const u8, paths: []const []u8) FetchError!void {
     const cwd = std.Io.Dir.cwd();
     cwd.deleteTree(io, dst) catch return FetchError.IoFailed;
     cwd.createDirPath(io, dst) catch return FetchError.IoFailed;
@@ -2802,13 +2802,12 @@ pub fn installDepWithOptions(
 
 // ── Iterative Transitive Dependency Graph Resolver ───────────────────────────
 
-// Bind each root independently so a filtered install cannot certify a stale sibling.
-fn requestDigest(a: Allocator, dep: *const manifest.DepSpec, endpoint: []const u8, options: InstallOptions) FetchError![64]u8 {
+// Bind each root independently (including the root license policy, #466 P19) so a filtered
+// install or remove cannot certify a stale sibling under a stricter policy.
+fn requestDigest(a: Allocator, root: *const manifest.Manifest, dep: *const manifest.DepSpec, endpoint: []const u8, options: InstallOptions) FetchError![64]u8 {
     _ = endpoint;
     var buf: [1]manifest.DepSpec = undefined;
-    var deps: std.ArrayList(manifest.DepSpec) = .initBuffer(&buf);
-    deps.appendAssumeCapacity(dep.*);
-    const view: manifest.Manifest = .{ .allocator = a, .name = dep.name, .version = dep.name, .deps = deps };
+    const view = root.requestViewForDep(a, dep, &buf);
     const t = options.target_triple;
     const triple = manifest.formatSectionKeyAlloc(
         a,
@@ -3760,7 +3759,7 @@ const GraphResolver = struct {
         };
 
         const req_sha: ?[64]u8 = if (!is_transitive)
-            try requestDigest(a, dep, self.active_endpoint, self.options)
+            try requestDigest(a, self.root_manifest, dep, self.active_endpoint, self.options)
         else
             null;
 
@@ -5301,14 +5300,6 @@ pub fn openScanView(a: Allocator, io: std.Io) !activation.ScanView {
     return activation.Generation.openScanView(a, io, pkg_journal_cfg);
 }
 
-/// Discards any pending crash-recovery journal (`.qpk-history/pending`, `journal`, `draft`, `journal.tmp`)
-/// without restoring a prior snapshot and validates store/history safety before `qpk clean` removes `.quickpack/`.
-pub fn prepareClean(allocator: Allocator, io: std.Io) !void {
-    try activation.discardPendingJournal(allocator, io, pkg_journal_cfg);
-    var gen = try openGeneration(allocator, io);
-    defer gen.deinit();
-}
-
 pub fn checkpoint(comptime point: []const u8) !void {
     const root = @import("root");
     if (@hasDecl(root, "inject")) try root.inject(point);
@@ -5977,7 +5968,7 @@ pub fn installTransactional(
                 const redge = e.rootEdge() orelse break false;
                 if (!std.mem.eql(u8, redge.from, root_from)) break false;
                 const request = redge.request_sha256 orelse break false;
-                if (!std.mem.eql(u8, &request, &try requestDigest(a, d, endpoint, probe_opts))) break false;
+                if (!std.mem.eql(u8, &request, &try requestDigest(a, m, d, endpoint, probe_opts))) break false;
                 if (e.kind != d.kind or e.source != d.source) break false;
             } else true;
             if (ok_mode) {
@@ -6144,6 +6135,34 @@ pub fn rollback(allocator: Allocator, io: std.Io) !void {
         pkgPublishHooks(),
     );
     if (pub_res.err) |err| return err;
+
+    // Report any restored runtime pin and warn when it disagrees with manifest toolchain.quicksilver (T10).
+    reportRestoredRuntimePin(a, &gen);
+}
+
+fn reportRestoredRuntimePin(a: Allocator, gen: *const activation.Generation) void {
+    var restored_live = store.Store.open(a, ".", .live) catch return;
+    defer restored_live.deinit(a);
+    if (restored_live != .ok) return;
+    const pin_st = (fsopen.statAnyOptional(a, restored_live.ok.fd, "runtime", .{
+        .source = .walk,
+        .max_bytes = 0,
+    }) catch return) orelse return;
+    if (pin_st.kind != .symlink) return;
+    const pin_target = fsopen.readLinkAt(a, restored_live.ok.fd, "runtime") catch return;
+    const restored_ver = std.fs.path.basename(std.mem.trimEnd(u8, pin_target, "/"));
+    std.debug.print("qpk rollback: restored runtime pin -> {s} ({s})\n", .{ restored_ver, pin_target });
+    const m_bytes = (gen.manifest() catch return) orelse return;
+    var m = manifest.Manifest.parseFromYaml(a, m_bytes) catch return;
+    defer m.deinit();
+    if (m.toolchain) |tc| {
+        if (tc.quicksilver.len > 0 and !std.mem.eql(u8, tc.quicksilver, restored_ver)) {
+            std.debug.print(
+                "qpk rollback: warning: restored runtime pin '{s}' disagrees with quickpack.yaml toolchain.quicksilver '{s}'; run `qpk runtime use {s}`\n",
+                .{ restored_ver, tc.quicksilver, tc.quicksilver },
+            );
+        }
+    }
 }
 
 test "#953 R2: verifyPackagePayload verifies single-section and multi-section v4 locks and refuses corrupt or zero-entry stores" {
