@@ -94,12 +94,52 @@ pub fn build(b: *std.Build) void {
     };
     const mlx_serve_tsan_mod = createMlxServeTextModule(b, adapter_dir, target, optimize, true).?;
 
-    const fsopen_mod = b.createModule(.{
-        .root_source_file = b.path("../fsopen/src/fsopen.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
+    const fsopen_dep = b.dependency("fsopen", .{ .target = target, .optimize = optimize });
+    const qsyaml_dep = b.dependency("qsyaml", .{ .target = target, .optimize = optimize });
+    const qsenv_dep = b.dependency("qsenv", .{ .target = target, .optimize = optimize });
+    const qdev_dep = b.dependency("quickdevice", .{ .target = target, .optimize = optimize });
+    const qpk_dep = b.dependency("quickpack", .{ .target = target, .optimize = optimize });
+    const qterm_dep = b.dependency("quickterm", .{ .target = target, .optimize = optimize });
+
+    const fsopen_mod = fsopen_dep.module("fsopen");
+    const qsyaml_mod = qsyaml_dep.module("qsyaml");
+    const qsenv_mod = qsenv_dep.module("qsenv");
+    const qdev_mod = qdev_dep.module("quickdevice");
+    const qpl_mod = qpk_dep.module("quickpack_lookup");
+    const qterm_mod = qterm_dep.module("quickterm");
+
+    const builtin_recipes_mod = blk: {
+        const recipe_files = [_][]const u8{
+            "recipes/cuda/sm86-rtx-3090.yaml",
+            "recipes/metal/apple10-m5-ultra-512.yaml",
+            "recipes/metal/apple10.yaml",
+            "recipes/metal/default.yaml",
+            "recipes/rdna4/gfx1200.yaml",
+            "recipes/rdna4/gfx1201.yaml",
+        };
+        const wf = b.addWriteFiles();
+        var src: std.ArrayList(u8) = .empty;
+        src.appendSlice(b.allocator,
+            \\pub const Entry = struct {
+            \\    path: []const u8,
+            \\    bytes: []const u8,
+            \\};
+            \\pub const entries: []const Entry = &.{
+            \\
+        ) catch @panic("OOM");
+        for (recipe_files) |rel| {
+            _ = wf.addCopyFile(b.path(b.fmt("../../{s}", .{rel})), rel);
+            src.appendSlice(b.allocator, b.fmt("    .{{ .path = \"{s}\", .bytes = @embedFile(\"{s}\") }},\n", .{ rel, rel })) catch @panic("OOM");
+        }
+        src.appendSlice(b.allocator, "};\n") catch @panic("OOM");
+        const gen_file = wf.add("builtin_recipes.zig", src.items);
+        break :blk b.createModule(.{
+            .root_source_file = gen_file,
+            .target = target,
+            .optimize = optimize,
+        });
+    };
+
     const qe_mod = b.createModule(.{
         .root_source_file = b.path("../quickengine/src/root.zig"),
         .target = target,
@@ -133,9 +173,15 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "qsyaml", .module = qsyaml_mod },
+            .{ .name = "qsenv", .module = qsenv_mod },
             .{ .name = "quickengine", .module = qe_mod },
             .{ .name = "quickstream", .module = qst_mod },
             .{ .name = "quicktok", .module = qt_mod },
+            .{ .name = "quickdevice", .module = qdev_mod },
+            .{ .name = "quickpack_lookup", .module = qpl_mod },
+            .{ .name = "quickterm", .module = qterm_mod },
+            .{ .name = "builtin_recipes", .module = builtin_recipes_mod },
         },
     });
 
@@ -149,6 +195,10 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickengine", .module = qe_mod },
             .{ .name = "quickstream", .module = qst_mod },
             .{ .name = "quicktok", .module = qt_mod },
+            .{ .name = "quickdevice", .module = qdev_mod },
+            .{ .name = "quickpack_lookup", .module = qpl_mod },
+            .{ .name = "quickterm", .module = qterm_mod },
+            .{ .name = "qsenv", .module = qsenv_mod },
         },
     });
     const exe = b.addExecutable(.{
@@ -170,6 +220,12 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickserve", .module = qs_serve_mod },
             .{ .name = "quickengine", .module = qe_mod },
             .{ .name = "quickstream", .module = qst_mod },
+            .{ .name = "quickdevice", .module = qdev_mod },
+            .{ .name = "quickpack_lookup", .module = qpl_mod },
+            .{ .name = "quickterm", .module = qterm_mod },
+            .{ .name = "qsyaml", .module = qsyaml_mod },
+            .{ .name = "qsenv", .module = qsenv_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
         },
     });
     const suite_tests = b.addTest(.{
@@ -223,9 +279,15 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = true,
         .imports = &.{
             .{ .name = "fsopen", .module = tsan_fsopen_mod },
+            .{ .name = "qsyaml", .module = qsyaml_mod },
+            .{ .name = "qsenv", .module = qsenv_mod },
             .{ .name = "quickengine", .module = tsan_qe_mod },
             .{ .name = "quickstream", .module = tsan_qst_mod },
             .{ .name = "quicktok", .module = tsan_qt_mod },
+            .{ .name = "quickdevice", .module = qdev_mod },
+            .{ .name = "quickpack_lookup", .module = qpl_mod },
+            .{ .name = "quickterm", .module = qterm_mod },
+            .{ .name = "builtin_recipes", .module = builtin_recipes_mod },
         },
     });
     const tsan_suite_mod = b.createModule(.{
@@ -239,6 +301,12 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickengine", .module = tsan_qe_mod },
             .{ .name = "quickstream", .module = tsan_qst_mod },
             .{ .name = "quicktok", .module = tsan_qt_mod },
+            .{ .name = "quickdevice", .module = qdev_mod },
+            .{ .name = "quickpack_lookup", .module = qpl_mod },
+            .{ .name = "quickterm", .module = qterm_mod },
+            .{ .name = "qsyaml", .module = qsyaml_mod },
+            .{ .name = "qsenv", .module = qsenv_mod },
+            .{ .name = "fsopen", .module = tsan_fsopen_mod },
         },
     });
     const tsan_tests = b.addTest(.{

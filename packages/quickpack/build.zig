@@ -207,6 +207,47 @@ pub fn build(b: *std.Build) void {
         .root_module = qpk_test_mod,
     });
 
+    const qpk_e4_api_mod = b.createModule(.{
+        .root_source_file = b.path("src/e4_api.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quickdevice", .module = quickdevice_mod },
+            .{ .name = "backend_catalog", .module = backend_catalog_mod },
+            .{ .name = "qsyaml", .module = qsyaml_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "qsenv", .module = qsenv_mod },
+            .{ .name = "qsgate", .module = qsgate_mod },
+            .{ .name = "quickterm", .module = quickterm_mod },
+            .{ .name = "qpk_build_opts", .module = build_opts_mod },
+        },
+    });
+    qpk_e4_api_mod.addAnonymousImport("qpk_paths_tsv", .{
+        .root_source_file = b.path("../../scripts/qpk-paths.tsv"),
+    });
+    const qpk_e4_opts = b.addOptions();
+    qpk_e4_opts.addOptionPath("qpk_paths_file", b.path("../../scripts/qpk-paths.tsv"));
+    const qpk_e4_mod = b.addModule("quickpack_e4_stage_tests", .{
+        .root_source_file = b.path("test/stage_e4_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "qpk_e4_api", .module = qpk_e4_api_mod },
+            .{ .name = "qpk_e4_opts", .module = qpk_e4_opts.createModule() },
+        },
+    });
+    const qpk_e4_tests = b.addTest(.{
+        .name = "quickpack-e4-stage-test",
+        .root_module = qpk_e4_mod,
+    });
+    const run_qpk_e4_tests = b.addRunArtifact(qpk_e4_tests);
+    run_qpk_e4_tests.has_side_effects = true;
+    const e4_step = b.step("e4-stage-test", "Run E4 staged files: backend build verification from git archive HEAD (#905)");
+    e4_step.dependOn(&run_qpk_e4_tests.step);
+
     // Named lazy paths for root forwarding without duplicating the module graph.
     b.addNamedLazyPath("qpk-cli", qpk_exe.getEmittedBin());
     b.addNamedLazyPath("qpk-patch-probe", qpk_patch_probe_exe.getEmittedBin());

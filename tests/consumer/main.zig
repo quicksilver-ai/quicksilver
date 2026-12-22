@@ -16,6 +16,15 @@ const quickgroup_llm = @import("quickgroup_llm");
 const quickgroup_ops = @import("quickgroup_ops");
 const quickgroup_nax = @import("quickgroup_nax");
 const metal_units = @import("metal_units");
+const all_exports = @import("all_exports");
+const consumer_opts = @import("consumer_opts");
+
+comptime {
+    _ = all_exports;
+    if (consumer_opts.exported_module_count < 20) {
+        @compileError("expected at least 20 exported quicksilver modules");
+    }
+}
 
 export fn consumerSurfaceCheck() usize {
     // Core types, env, op_contract, lifecycle_handle (via `quicksilver` and direct exported modules)

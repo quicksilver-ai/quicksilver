@@ -29,6 +29,7 @@ const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
 const kg_common_hdr = @import("quickgroup_common_header");
 const metal_units_mod = @import("metal_units");
+const pkg_deps = @import("package_deps_check.zig");
 
 const btsv = kg_common_hdr.backends_tsv;
 
@@ -44,15 +45,12 @@ pub const OwnedAuxModule = struct {
 };
 
 pub const OWNED_AUX_MODULES = [_]OwnedAuxModule{
-    .{ .mod = "metal_verify_record", .pkg = "quickgroup-common" },
     .{ .mod = "qs_fusion_generated", .pkg = "quickgroup-fusion" },
 };
 
 /// Explicit allowlist of synthetic `build.zig` option modules that are not packages.
-pub const BUILD_OPTION_MODULES = [_][]const u8{
-    "kg_cli_test_opts",
-    "kg_val_opts",
-};
+/// Covered automatically by `--imports <imports.tsv>` (`<options>`); kept empty here.
+pub const BUILD_OPTION_MODULES = [_][]const u8{};
 
 /// Build-time generated C++ headers included by name inside a package's own host-verify tests.
 pub const GeneratedLocalHeader = struct {
@@ -176,6 +174,7 @@ pub const AllowlistConfig = struct {
     build_option_modules: []const []const u8 = &BUILD_OPTION_MODULES,
     generated_local_headers: []const GeneratedLocalHeader = &GENERATED_LOCAL_HEADERS,
     hw_trig_allowlist: []const HwTrigAllowlistEntry = &HW_TRIG_ALLOWLIST,
+    import_map: ?*const pkg_deps.ImportMap = null,
     check_stale: bool = true,
     quiet: bool = false,
 };
@@ -532,6 +531,7 @@ pub fn resolveZigImportPackage(
 ) ImportResolution {
     if (std.mem.eql(u8, mod_name, "std") or
         std.mem.eql(u8, mod_name, "builtin") or
+        std.mem.eql(u8, mod_name, "root") or
         std.mem.eql(u8, mod_name, "quicksilver") or
         std.mem.endsWith(u8, mod_name, ".zig"))
     {
@@ -546,7 +546,28 @@ pub fn resolveZigImportPackage(
             return .ignore;
         }
     }
-    if (std.mem.eql(u8, mod_name, "quickformats")) return .{ .package = "quickformats" };
+    if (allowlist.import_map) |imap| {
+        if (imap.entries.get(mod_name)) |resolved| {
+            switch (resolved) {
+                .options, .external => return .ignore,
+                .single_dir => |owner_dir| {
+                    if (std.mem.eql(u8, owner_dir, ".")) return .ignore;
+                    if (std.mem.startsWith(u8, owner_dir, "packages/groups/")) {
+                        const gdir = owner_dir["packages/groups/".len..];
+                        if (findPackageByDir(packages, gdir)) |pname| return .{ .package = pname };
+                    }
+                    if (std.mem.startsWith(u8, owner_dir, "packages/")) {
+                        const pdir = owner_dir["packages/".len..];
+                        if (std.mem.indexOfScalar(u8, pdir, '/') == null) {
+                            return .{ .package = pdir };
+                        }
+                    }
+                    return .ignore;
+                },
+                .multi_generated => {},
+            }
+        }
+    }
     for (allowlist.owned_aux_modules, 0..) |aux, idx| {
         if (std.mem.eql(u8, mod_name, aux.mod)) {
             if (hits) |h| h.owned_aux_modules[idx] += 1;
@@ -2451,6 +2472,84 @@ pub fn checkTree(
     if (first_err) |e| return e;
 }
 
+/// Collect non-Zig R4 references (`cpp_include` and `cpp_header`) from `packages/groups/*`
+/// so repo-wide A1 unused checks recognize kernel-group dependencies used via C++/MSL headers.
+fn collectGroupNonZigRefs(
+    a: std.mem.Allocator,
+    repo_fd: fsopen.Fd,
+    kernel_groups: []const GroupUnitList,
+    allowlist: AllowlistConfig,
+    out_refs: *std.ArrayListUnmanaged(pkg_deps.GroupExtraRef),
+    owned_strings: *std.ArrayListUnmanaged([]u8),
+) !void {
+    var groups_dir = fsopen.openDirBeneath(a, repo_fd, "packages/groups") catch return;
+    defer groups_dir.close();
+
+    var packages: std.ArrayListUnmanaged(PackageInfo) = .empty;
+    defer {
+        for (packages.items) |*p| p.deinit(a);
+        packages.deinit(a);
+    }
+    var hits = try AllowlistHits.init(a, allowlist);
+    defer hits.deinit(a);
+
+    var it = try fsopen.iterate(a, groups_dir.fd);
+    defer it.deinit();
+    while (try it.next()) |ent| {
+        if (ent.kind != .directory) continue;
+        var gdir = try fsopen.openDirBeneath(a, groups_dir.fd, ent.name);
+        defer gdir.close();
+        const yaml_bytes = fsopen.readAlloc(a, gdir.fd, "quickpack.yaml", .{ .source = .project, .max_bytes = 1024 * 1024 }) catch continue;
+        defer a.free(yaml_bytes);
+        var pkg = parseManifestSummary(a, ent.name, yaml_bytes) catch continue;
+        errdefer pkg.deinit(a);
+        var disk_composables: std.ArrayListUnmanaged(DiskComposable) = .empty;
+        defer {
+            for (disk_composables.items) |*dc| dc.deinit(a);
+            disk_composables.deinit(a);
+        }
+        var standalone_rels: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (standalone_rels.items) |r| a.free(r);
+            standalone_rels.deinit(a);
+        }
+        const disc_v: DiscoveryVisitor = .{
+            .group_name = ent.name,
+            .pkg_opt = &pkg,
+            .composables = &disk_composables,
+            .standalone_rels = &standalone_rels,
+        };
+        try walkGroupTree(a, gdir.fd, "", &disc_v);
+        try packages.append(a, pkg);
+    }
+
+    var silent_allow = allowlist;
+    silent_allow.quiet = true;
+    for (packages.items) |*pkg| {
+        var gdir = try fsopen.openDirBeneath(a, groups_dir.fd, pkg.dir_name);
+        defer gdir.close();
+        const rel = try std.fmt.allocPrint(a, "packages/groups/{s}", .{pkg.dir_name});
+        defer a.free(rel);
+        const pkg_v: PackageScanVisitor = .{
+            .packages = packages.items,
+            .kernel_groups = kernel_groups,
+            .pkg = pkg,
+            .allowlist = silent_allow,
+            .hits = &hits,
+        };
+        walkGroupTree(a, gdir.fd, rel, &pkg_v) catch {};
+        for (pkg.refs.items) |ref| {
+            if (ref.kind == .c_include or ref.kind == .cpp_header) {
+                const p_dup = try a.dupe(u8, pkg.pkg_name);
+                try owned_strings.append(a, p_dup);
+                const t_dup = try a.dupe(u8, ref.target_pkg);
+                try owned_strings.append(a, t_dup);
+                try out_refs.append(a, .{ .pkg_name = p_dup, .target_pkg = t_dup });
+            }
+        }
+    }
+}
+
 fn buildRuntimeMetalUnitSpecs(a: std.mem.Allocator) ![]MetalUnitSpec {
     var list: std.ArrayList(MetalUnitSpec) = .empty;
     errdefer {
@@ -2474,7 +2573,7 @@ fn buildRuntimeMetalUnitSpecs(a: std.mem.Allocator) ![]MetalUnitSpec {
 
 fn usage() noreturn {
     std.debug.print(
-        "usage: kernel-groups-check --repo <repo_root> --gen-dev <gen_dev_dir> [--group <name> <u1,u2,...>]...\n",
+        "usage: kernel-groups-check --repo <repo_root> --gen-dev <gen_dev_dir> [--imports <imports.tsv>] [--zig <zig_exe>] [--group <name> <u1,u2,...>]...\n",
         .{},
     );
     std.process.exit(2);
@@ -2486,7 +2585,11 @@ pub fn main(init: std.process.Init) !void {
     defer a.free(args);
 
     var repo_path: ?[]const u8 = null;
+    var repo_abs_path: ?[]const u8 = null;
     var gen_dev_path: ?[]const u8 = null;
+    var imports_path: ?[]const u8 = null;
+    var zig_exe_path: ?[]const u8 = null;
+    var zig_cache_path: ?[]const u8 = null;
     var groups: std.ArrayList(GroupUnitList) = .empty;
     defer {
         for (groups.items) |g| a.free(g.units);
@@ -2502,6 +2605,22 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--gen-dev")) {
             if (i + 1 >= args.len) usage();
             gen_dev_path = args[i + 1];
+            i += 2;
+        } else if (std.mem.eql(u8, args[i], "--imports")) {
+            if (i + 1 >= args.len) usage();
+            imports_path = args[i + 1];
+            i += 2;
+        } else if (std.mem.eql(u8, args[i], "--repo-abs")) {
+            if (i + 1 >= args.len) usage();
+            repo_abs_path = args[i + 1];
+            i += 2;
+        } else if (std.mem.eql(u8, args[i], "--zig")) {
+            if (i + 1 >= args.len) usage();
+            zig_exe_path = args[i + 1];
+            i += 2;
+        } else if (std.mem.eql(u8, args[i], "--zig-cache")) {
+            if (i + 1 >= args.len) usage();
+            zig_cache_path = args[i + 1];
             i += 2;
         } else if (std.mem.eql(u8, args[i], "--group")) {
             if (i + 2 >= args.len) usage();
@@ -2539,10 +2658,58 @@ pub fn main(init: std.process.Init) !void {
         a.free(mu_specs);
     }
 
-    checkTree(a, repo_dir.fd, gen_dir.fd, groups.items, mu_specs, &TRACKED_EXCEPTIONS, .{}) catch |err| {
+    var imports_bytes_opt: ?[]u8 = null;
+    defer if (imports_bytes_opt) |b| a.free(b);
+    var import_map_opt: ?pkg_deps.ImportMap = null;
+    defer if (import_map_opt) |*im| im.deinit(a);
+
+    if (imports_path) |ipath| {
+        const bytes = try fsopen.readAlloc(a, fsopen.CWD, ipath, .{ .source = .project, .max_bytes = 8 * 1024 * 1024 });
+        imports_bytes_opt = bytes;
+        import_map_opt = pkg_deps.ImportMap.parseAndValidate(a, repo_dir.fd, bytes, false) catch |err| {
+            std.debug.print("[package-deps-check] FAILED: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+    }
+
+    const allow_cfg: AllowlistConfig = .{
+        .import_map = if (import_map_opt) |*im| im else null,
+    };
+
+    checkTree(a, repo_dir.fd, gen_dir.fd, groups.items, mu_specs, &TRACKED_EXCEPTIONS, allow_cfg) catch |err| {
         std.debug.print("[kernel-groups-check] FAILED: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
+
+    if (imports_bytes_opt) |ibytes| {
+        var extra_refs: std.ArrayListUnmanaged(pkg_deps.GroupExtraRef) = .empty;
+        defer extra_refs.deinit(a);
+        var owned_strs: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (owned_strs.items) |s| a.free(s);
+            owned_strs.deinit(a);
+        }
+        try collectGroupNonZigRefs(a, repo_dir.fd, groups.items, allow_cfg, &extra_refs, &owned_strs);
+
+        var tabled_dirs: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer tabled_dirs.deinit(a);
+        for (groups.items) |g| try tabled_dirs.append(a, g.group);
+
+        pkg_deps.checkRepoPackageDeps(a, init.io, repo_dir.fd, ibytes, .{
+            .extra_used_refs = extra_refs.items,
+            .tabled_group_dirs = tabled_dirs.items,
+            .zig_exe = zig_exe_path,
+            .zig_cache_dir = zig_cache_path,
+            .repo_abs_path = repo_abs_path orelse rpath,
+        }) catch |err| {
+            std.debug.print("[package-deps-check] FAILED: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+    }
+}
+
+test {
+    _ = pkg_deps;
 }
 
 // ============================================================================

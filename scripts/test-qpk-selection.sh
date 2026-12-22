@@ -221,6 +221,10 @@ other_150=$(git -C scoped rev-parse 'other@1.5.0^{commit}')
 root_120=$(git -C scoped rev-parse 'v1.2.0^{commit}')
 
 # Local mirror of the quicksilver layout selected by backend:metal/cuda.
+# Note (#905 E4): this stub repository is strictly an approval-flow fixture (proving
+# `qpk add backend:metal` / `backend:cuda` refuse unapproved builds). It is NOT a
+# stage-completeness check of `metal_files`/`cuda_files`; E4 (`quickpack-e4-stage-test`)
+# owns real staged-build verification.
 # Derived directly from the single-owner scripts/qpk-paths.tsv (`metal_files` and `cuda_files` rows).
 mkdir -p qs
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > qs/LICENSE

@@ -1986,7 +1986,7 @@ fn moveCheckoutInto(
 
 // Local and Git manifests select literal source paths. Keep the selected paths
 // relative to the root so includes still work. No command from upstream runs.
-fn copySelection(a: Allocator, io: std.Io, src: []const u8, dst: []const u8, paths: []const []u8) FetchError!void {
+pub fn copySelection(a: Allocator, io: std.Io, src: []const u8, dst: []const u8, paths: []const []u8) FetchError!void {
     const cwd = std.Io.Dir.cwd();
     cwd.deleteTree(io, dst) catch return FetchError.IoFailed;
     cwd.createDirPath(io, dst) catch return FetchError.IoFailed;

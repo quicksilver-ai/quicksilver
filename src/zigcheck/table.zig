@@ -1724,13 +1724,6 @@ pub const rows = [_]Row{
                 .remover = "#369: route SafetensorsWriter.writeToFile via fsopen.replaceFile",
             },
             .{
-                .site = .{ .path = "src/abi_facts_tests.zig", .decl = "expectManifestScript" },
-                .name = "readFileAlloc",
-                .count = 1,
-                .reason = "test helper outside test block in test suite file",
-                .remover = "none: test-only helper",
-            },
-            .{
                 .site = .{ .path = "src/abi_facts_tests.zig", .decl = "readManifestVersion" },
                 .name = "readFileAlloc",
                 .count = 1,
@@ -3520,13 +3513,6 @@ pub const rows = [_]Row{
                 .name = "std.Io.Dir",
                 .count = 1,
                 .allow_type = true,
-                .reason = "test helper outside test block in test suite file",
-                .remover = "none: test-only helper",
-            },
-            .{
-                .site = .{ .path = "src/abi_facts_tests.zig", .decl = "expectManifestScript" },
-                .name = "std.Io.Dir.cwd",
-                .count = 1,
                 .reason = "test helper outside test block in test suite file",
                 .remover = "none: test-only helper",
             },
@@ -6316,6 +6302,13 @@ pub const rows = [_]Row{
                 .count = 3,
                 .reason = "compile-fail test harness invokes zig build/test and asserts failure",
                 .remover = "none: test harness tool outside quickpack",
+            },
+            .{
+                .site = .{ .path = "packages/groups/package_deps_check.zig", .decl = "StepCache.hasStep" },
+                .name = "argv",
+                .count = 1,
+                .reason = "build-time A2 package-deps-check invokes zig build -l to verify build steps (#905)",
+                .remover = "none: dev/build checker tool outside quickpack",
             },
             .{
                 .site = .{ .path = "packages/groups/fusion_zero_overhead_check.zig", .decl = "runCmd" },
