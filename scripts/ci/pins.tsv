@@ -13,3 +13,4 @@ metal-probe-rejects-32023.921	Darwin-arm64	metal-probe-rejects	32023.921	1:unkno
 metal-probe-rejects-32023.922	Darwin-arm64	metal-probe-rejects	32023.922	1:unknown_flag,1:unsupported_std,1:min_os_required
 darkbloom-macos-arm64	Darwin-arm64	runner-label	darkbloom-macos-arm64	50562626815:darkbloom-macos27/runner-2.338.2
 xcode-27	Darwin-arm64	runner-label	xcode-27	50562768517:xcode-27-arm64/20261216.0451.1
+llvm-aot-toolchain	Linux-x86_64	llvm-aot-toolchain	/usr/lib/llvm-19/bin	19:sm_86,gfx1151,gfx1201,gfx942

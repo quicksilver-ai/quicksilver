@@ -1,6 +1,6 @@
 # Quickpack package manager design
 
-**Status:** proposal page for quicksilver-ai/quicksilver main, checked against ad28b44c (the Verification section against cc360cf3; declared-device target selection, the recipe pointer, the adapter digest and the recovery-test bullet against fd33ab65) on 2026-12-21. It describes qpk 0.6.0 (`packages/quickpack/build.zig.zon`) and proposes changes to it. "We" is the Quicksilver maintainers.
+**Status:** proposal page for quicksilver-ai/quicksilver main, checked against ad28b44c on 2026-12-21. "We" is the Quicksilver maintainers. We checked the Verification section against cc360cf3. We checked declared-device target selection, the recipe pointer and the adapter digest against fd33ab65, and the recovery-test bullet against b1cdfb51. This page describes qpk 0.6.0 (`packages/quickpack/build.zig.zon`) and proposes changes to it.
 
 ## Summary
 
@@ -102,7 +102,7 @@ qpk flushes files and parent directories at each step. It writes `quickpack.yaml
 - The same script removes a locked patch file. qpk then refuses the frozen offline install and names the patch digest and its chain.
 - The `checkLock` unit test in [lookup.zig](../packages/quickpack/src/lookup.zig) edits an adapter file and expects `ResolutionDrift`.
 - Unit tests in [tests.zig](../packages/quickpack/src/tests.zig) and [lookup.zig](../packages/quickpack/src/lookup.zig) lock sections for two triples. A third triple then fails in qpk with `NoSectionForBackend` and in `quickpack_lookup` with `LockSectionMissing`.
-- [test-qpk-recovery.sh](../scripts/test-qpk-recovery.sh) takes the qpk binary to test as its first argument. `scripts/check-qpk-recovery.sh` passes it a fault-injection build ([QUICKPACK-VERIFICATION.md](QUICKPACK-VERIFICATION.md#ci)). The test interrupts each activation step and injects a full disk. It then checks recovery, slot retention, rollback and `qpk gc --dry-run`.
+- [test-qpk-recovery.sh](../scripts/test-qpk-recovery.sh) takes the qpk binary to test as its first argument. CI runs it with a fault-injection build ([QUICKPACK-VERIFICATION.md](QUICKPACK-VERIFICATION.md#ci)). The test interrupts each activation step and injects a full disk. It then checks recovery, slot retention, rollback and `qpk gc --dry-run`.
 - `scripts/test-qpk-installer.sh` rejects a release with a bad signature or an untrusted publisher, and keeps the installed tools.
 - [test-qpk-patches.sh](../scripts/test-qpk-patches.sh) overwrites a locked patch file. `qpk verify` and `qpk install --frozen --offline` then fail with a patch mismatch before any code runs.
 - `qpk verify` detects a changed package tree by its digest and repairs nothing.

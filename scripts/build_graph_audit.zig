@@ -243,7 +243,7 @@ const Collector = struct {
                 },
             },
             .generated => |g| {
-                const idx: usize = @intFromEnum(g.index);
+                const idx: usize = @backingInt(g.index);
                 if (idx >= self.b.graph.generated_files.items.len) {
                     self.failf("INCOMPLETE: {s}: generated file index {d} out of range", .{ context_label, idx });
                     return;
@@ -451,9 +451,9 @@ fn writeManifestAndRunZigcheck(
 /// Audits the core Quicksilver build graph:
 /// - Every canonical core root (`src/root.zig`, `src/op_contract/root.zig`, `quickformats`,
 ///   `quickgroup_llm`, `qs_metal.m`, `qs_metal.h`) is compiled exclusively by `quicksilverModules`.
-/// - Every canonical package-owned leaf (`fsopen`, `qsenv`, `qsyaml`, `cabi_error`, `devmatch`,
-///   `quickdevice`, `quickgroup_common_header`, `qd_metal.m`) is compiled exclusively by its
-///   owning package `build.zig` (at most once per `*std.Build` instance).
+/// - Every canonical package-owned leaf (`fsopen`, `qsenv`, `qsgate`, `qsyaml`, `cabi_error`,
+///   `devmatch`, `quickdevice`, `quickgroup_common_header`, `qd_metal.m`) is compiled exclusively
+///   by its owning package `build.zig` (at most once per `*std.Build` instance).
 /// - On macOS, every authorized `quicksilver` root compiling `qs_metal.m` passes `-include` with
 ///   the canonical `qs_no_env.h` poison header.
 /// - Emits a canonical-path manifest to `zigcheck --resolved-graph` for multi-seed alias closure.

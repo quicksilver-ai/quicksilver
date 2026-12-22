@@ -1,6 +1,6 @@
 # Quicksilver design history: the first MLX alternative design (2026-12-14)
 
-**Status:** history page for quicksilver-ai/quicksilver main, checked against dad826d5 on 2026-12-21. It records the design as of commit [2bf2b0f2](https://github.com/quicksilver-ai/quicksilver/commit/2bf2b0f245aca0b9360aa24b2119a8b31ac2a2a1) (2026-12-14). It does not describe current state. "We" is the Quicksilver engineering team that wrote the original design.
+**Status:** history page for quicksilver-ai/quicksilver main, checked against dad826d5 on 2026-12-21 (the owner table against b1cdfb51). It records the design as of commit [2bf2b0f2](https://github.com/quicksilver-ai/quicksilver/commit/2bf2b0f245aca0b9360aa24b2119a8b31ac2a2a1) (2026-12-14). It does not describe current state. "We" is the Quicksilver engineering team that wrote the original design.
 
 ## Where current state lives
 
@@ -16,7 +16,7 @@ This history page keeps the original reasons for the design. Do not use it as a 
 | Metal submission, replay and arena reuse rules | [METAL-DESIGN.md](METAL-DESIGN.md) |
 | Metal API scope after the Qwen4 port | [METAL-API.md](METAL-API.md) |
 | The Qwen4 port and its fallback policy | [QWEN4-PORT.md](QWEN4-PORT.md) |
-| CUDA, HIP, ROCm, RDNA and Vulkan work | [ENGINE-WORKFLOWS.md](ENGINE-WORKFLOWS.md) and the epics it links |
+| CUDA, HIP, ROCm and RDNA work | [ENGINE-WORKFLOWS.md](ENGINE-WORKFLOWS.md) and the epics it links |
 | Environment variables | [ENVIRONMENT.md](ENVIRONMENT.md) |
 
 Earlier versions of this page had status, baseline and gap sections. The owners above now hold those facts.

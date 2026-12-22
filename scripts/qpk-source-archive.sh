@@ -18,6 +18,7 @@ paths=(
   packages/qsyaml
   packages/fsopen
   packages/qsenv
+  packages/qsgate
   packages/quickterm
   scripts/install-qpk.sh
 )

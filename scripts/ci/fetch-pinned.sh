@@ -174,6 +174,39 @@ validate_probe_rejects_list() {
   return 0
 }
 
+validate_llvm_aot_pin() {
+  local raw="$1" major targets rest item seen=","
+  if [[ "$raw" != *:* ]]; then
+    return 1
+  fi
+  major="${raw%%:*}"
+  targets="${raw#*:}"
+  if [[ ! "$major" =~ ^[1-9][0-9]*$ ]]; then
+    return 1
+  fi
+  if [ -z "$targets" ] || [[ "$targets" == ,* ]] || [[ "$targets" == *, ]] || [[ "$targets" == *,,* ]]; then
+    return 1
+  fi
+  rest="$targets"
+  while [ -n "$rest" ]; do
+    if [[ "$rest" == *,* ]]; then
+      item="${rest%%,*}"
+      rest="${rest#*,}"
+    else
+      item="$rest"
+      rest=""
+    fi
+    if [[ ! "$item" =~ ^(sm_[0-9]+|gfx[0-9a-z]+)$ ]]; then
+      return 1
+    fi
+    case "$seen" in
+      *",${item},"*) return 1 ;;
+    esac
+    seen="${seen}${item},"
+  done
+  return 0
+}
+
 tab=$'\t'
 header_seen=0
 row_count=0
@@ -277,6 +310,16 @@ while IFS= read -r raw_line || [ -n "$raw_line" ]; do
       fi
       if [[ ! "$c5" =~ ^[0-9]+:[A-Za-z0-9._/@-]+$ ]]; then
         echo "fetch-pinned: ${pins_file}:${line_no}: runner-label pin must be <run-id>:<image-version> (got: '$c5')" >&2
+        exit 2
+      fi
+      ;;
+    llvm-aot-toolchain)
+      if [[ "$c4" != /* ]] || [ "$c4" = "/" ] || [[ "$c4" == *#* ]]; then
+        echo "fetch-pinned: ${pins_file}:${line_no}: llvm-aot-toolchain source must be a plain absolute bin dir (got: '$c4')" >&2
+        exit 2
+      fi
+      if ! validate_llvm_aot_pin "$c5"; then
+        echo "fetch-pinned: ${pins_file}:${line_no}: llvm-aot-toolchain pin must be MAJOR:target1,target2,... with unique sm_*/gfx* targets (got: '$c5')" >&2
         exit 2
       fi
       ;;
@@ -783,18 +826,140 @@ select_and_verify_metal_toolchain() {
   return 1
 }
 
+verify_llvm_aot_toolchain() {
+  local bin_dir="$1" pin_spec="$2" export_env="$3"
+  local major="${pin_spec%%:*}" targets="${pin_spec#*:}"
+  local clangxx="${bin_dir}/clang++"
+  local clang_c="${bin_dir}/clang"
+  local lld_bin="${bin_dir}/ld.lld"
+  local readobj_bin="${bin_dir}/llvm-readobj"
+
+  local tool
+  for tool in "$clangxx" "$clang_c" "$lld_bin" "$readobj_bin"; do
+    if [ ! -x "$tool" ]; then
+      echo "fetch-pinned: required LLVM AOT tool missing or not executable: '${tool}'" >&2
+      return 3
+    fi
+  done
+
+  local ver_line=""
+  ver_line="$("$clangxx" --version 2>/dev/null | head -n 1 | tr -d '\r' || true)"
+  if [[ ! "$ver_line" =~ clang[[:space:]]version[[:space:]]${major}\. ]]; then
+    echo "fetch-pinned: clang++ major version mismatch in '${clangxx}': expected major ${major}, got '${ver_line}'" >&2
+    return 1
+  fi
+
+  local f
+  for f in "$clangxx" "$clang_c" "$lld_bin" "$readobj_bin" "$ver_line"; do
+    case "$f" in
+      *$'\t'*|*$'\n'*)
+        echo "fetch-pinned: LLVM AOT tool field contains tab or newline" >&2
+        return 1
+        ;;
+    esac
+  done
+
+  local ptmp=""
+  ptmp="$(mktemp -d "${TMPDIR:-/tmp}/qs-llvm-probe.XXXXXX")"
+  printf 'extern "C" __attribute__((global)) void qs_probe(float *x) { x[0] = 1.0f; }\n' > "$ptmp/probe.cu"
+  cp "$ptmp/probe.cu" "$ptmp/probe.hip"
+  printf '.text\n.globl qs_probe_asm\nqs_probe_asm:\n  s_endpgm\n' > "$ptmp/probe_asm.s"
+
+  local rest="$targets" arch err_out=""
+  while [ -n "$rest" ]; do
+    if [[ "$rest" == *,* ]]; then
+      arch="${rest%%,*}"
+      rest="${rest#*,}"
+    else
+      arch="$rest"
+      rest=""
+    fi
+    case "$arch" in
+      sm_*)
+        local ptx_out="${ptmp}/probe_${arch}.ptx"
+        if ! err_out="$("$clangxx" -x cuda --cuda-device-only --cuda-gpu-arch="$arch" \
+            -nocudalib -nocudainc -std=c++14 -O2 -S "$ptmp/probe.cu" -o "$ptx_out" 2>&1)"; then
+          echo "fetch-pinned: LLVM AOT CUDA PTX probe failed for target '${arch}': ${err_out}" >&2
+          rm -rf "$ptmp"
+          return 1
+        fi
+        if [ ! -s "$ptx_out" ] || ! grep -Fq "qs_probe" "$ptx_out"; then
+          echo "fetch-pinned: LLVM AOT CUDA PTX probe produced empty/invalid PTX for target '${arch}'" >&2
+          rm -rf "$ptmp"
+          return 1
+        fi
+        ;;
+      gfx*)
+        local ll_out="${ptmp}/probe_${arch}.ll"
+        local obj_out="${ptmp}/probe_${arch}.o"
+        local hsaco_out="${ptmp}/probe_${arch}.hsaco"
+        if ! err_out="$("$clangxx" -x hip --offload-arch="$arch" -mcode-object-version=6 \
+            --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
+            -std=c++14 -O2 -S -emit-llvm "$ptmp/probe.hip" -o "$ll_out" 2>&1)"; then
+          echo "fetch-pinned: LLVM AOT HIP IR probe failed for target '${arch}': ${err_out}" >&2
+          rm -rf "$ptmp"
+          return 1
+        fi
+        if [ ! -s "$ll_out" ]; then
+          echo "fetch-pinned: LLVM AOT HIP IR probe produced empty output for target '${arch}'" >&2
+          rm -rf "$ptmp"
+          return 1
+        fi
+        if ! err_out="$("$clang_c" --target=amdgcn-amd-amdhsa -mcpu="$arch" -mcode-object-version=6 \
+            -c -o "$obj_out" "$ptmp/probe_asm.s" 2>&1)"; then
+          echo "fetch-pinned: LLVM AOT AMDGPU assemble probe failed for target '${arch}': ${err_out}" >&2
+          rm -rf "$ptmp"
+          return 1
+        fi
+        if ! err_out="$("$lld_bin" -shared "$obj_out" -o "$hsaco_out" 2>&1)"; then
+          echo "fetch-pinned: LLVM AOT ld.lld link probe failed for target '${arch}': ${err_out}" >&2
+          rm -rf "$ptmp"
+          return 1
+        fi
+        if ! err_out="$("$readobj_bin" --file-headers "$hsaco_out" 2>&1)"; then
+          echo "fetch-pinned: LLVM AOT llvm-readobj probe failed for target '${arch}': ${err_out}" >&2
+          rm -rf "$ptmp"
+          return 1
+        fi
+        ;;
+    esac
+  done
+
+  rm -rf "$ptmp"
+
+  if [ "$export_env" -eq 1 ]; then
+    if [ -n "${GITHUB_PATH:-}" ]; then
+      printf '%s\n' "$bin_dir" >> "$GITHUB_PATH"
+    fi
+    if [ -n "${GITHUB_ENV:-}" ]; then
+      printf 'CLANG_BIN=%s\n' "$clangxx" >> "$GITHUB_ENV"
+    fi
+  fi
+
+  printf '%s\t%s\t%s\t%s\t%s\n' "$clangxx" "$clang_c" "$lld_bin" "$readobj_bin" "$ver_line"
+  return 0
+}
+
 if [ "$mode" = "verify" ] || [ "$mode" = "verify-only" ]; then
-  if [ "$kind" != "xcode-metal-toolchain" ]; then
-    echo "fetch-pinned: --${mode} is only supported for xcode-metal-toolchain pins (got kind='${kind}' for '${pin_name}')" >&2
+  if [ "$kind" = "xcode-metal-toolchain" ]; then
+    if [ "$mode" = "verify-only" ]; then
+      # Never download or mutate GITHUB_ENV inside build steps (e.g. zig build / qs-aot).
+      select_and_verify_metal_toolchain "$source_val" "$pin_val" 0 0
+      exit $?
+    fi
+    select_and_verify_metal_toolchain "$source_val" "$pin_val" 1 1
+    exit $?
+  elif [ "$kind" = "llvm-aot-toolchain" ]; then
+    if [ "$mode" = "verify-only" ]; then
+      verify_llvm_aot_toolchain "$source_val" "$pin_val" 0
+      exit $?
+    fi
+    verify_llvm_aot_toolchain "$source_val" "$pin_val" 1
+    exit $?
+  else
+    echo "fetch-pinned: --${mode} is only supported for xcode-metal-toolchain or llvm-aot-toolchain pins (got kind='${kind}' for '${pin_name}')" >&2
     exit 2
   fi
-  if [ "$mode" = "verify-only" ]; then
-    # Never download or mutate GITHUB_ENV inside build steps (e.g. zig build / qs-aot).
-    select_and_verify_metal_toolchain "$source_val" "$pin_val" 0 0
-    exit $?
-  fi
-  select_and_verify_metal_toolchain "$source_val" "$pin_val" 1 1
-  exit $?
 fi
 
 if [ "$mode" = "probe-rejects" ]; then
@@ -848,6 +1013,11 @@ fi
 
 if [ "$kind" = "xcode-metal-toolchain" ]; then
   echo "fetch-pinned: xcode-metal-toolchain pin '${pin_name}' requires --verify" >&2
+  exit 2
+fi
+
+if [ "$kind" = "llvm-aot-toolchain" ]; then
+  echo "fetch-pinned: llvm-aot-toolchain pin '${pin_name}' requires --verify" >&2
   exit 2
 fi
 

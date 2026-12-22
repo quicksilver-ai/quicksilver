@@ -1738,7 +1738,7 @@ cat > "$qsa_flow" <<'YAML'
 name: Release Quickpack
 "on":
   push:
-    paths: ['packages/quickpack/**', 'packages/quickdevice/**', 'packages/qsyaml/**', 'packages/fsopen/**', 'packages/qsenv/**', 'packages/quickterm/**']
+    paths: ['packages/quickpack/**', 'packages/quickdevice/**', 'packages/qsyaml/**', 'packages/fsopen/**', 'packages/qsenv/**', 'packages/qsgate/**', 'packages/quickterm/**']
 YAML
 if qsa_out="$("$QSA_SCRIPT" --check-workflow "$qsa_flow" 2>&1)"; then
   pass "QSA4 qpk-source-archive.sh parses flow-sequence on.push.paths via qsyaml-to-json"

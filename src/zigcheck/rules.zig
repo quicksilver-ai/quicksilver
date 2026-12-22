@@ -13,6 +13,7 @@ const Ast = std.zig.Ast;
 const root = @import("root.zig");
 const walk = @import("walk.zig");
 const ast = @import("ast.zig");
+const ep1 = @import("ep1.zig");
 
 pub const decodeIdent = ast.decodeIdent;
 pub const decodeStringNode = ast.decodeStringNode;
@@ -51,7 +52,7 @@ fn stringsMatchSpec(spec: root.StringsMatchOnlyInOwners, decoded: []const u8) bo
 fn isInAlignOrFromByteUnits(tree: *const Ast, pm: *const ast.ParentMap, tok: Ast.TokenIndex) bool {
     var cur = pm.tok_node[tok].unwrap() orelse return false;
     while (true) {
-        const parent = pm.parents[@intFromEnum(cur)].unwrap() orelse return false;
+        const parent = pm.parents[@backingInt(cur)].unwrap() orelse return false;
         switch (tree.nodeTag(parent)) {
             .field_access, .grouped_expression => {
                 cur = parent;
@@ -133,6 +134,7 @@ pub const RunState = struct {
     extern_owner_hits: [][]u32,
     allow_hits: [][]u32,
     computed_hits: []u32,
+    ep1_state: ep1.State,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -202,6 +204,8 @@ pub const RunState = struct {
         errdefer allocator.free(computed_hits);
         @memset(computed_hits, 0);
 
+        const ep1_state = try ep1.State.init(allocator, rows.len);
+
         return .{
             .row_file_hits = row_file_hits,
             .owner_seen = owner_seen,
@@ -210,6 +214,7 @@ pub const RunState = struct {
             .extern_owner_hits = extern_owner_hits,
             .allow_hits = allow_hits,
             .computed_hits = computed_hits,
+            .ep1_state = ep1_state,
         };
     }
 
@@ -226,6 +231,7 @@ pub const RunState = struct {
         for (self.allow_hits) |s| allocator.free(s);
         allocator.free(self.allow_hits);
         allocator.free(self.computed_hits);
+        self.ep1_state.deinit(allocator);
     }
 
     /// Emits `ZC-SCOPE` for empty scopes, unseen owners, or unseen rule target decls
@@ -317,6 +323,7 @@ pub const RunState = struct {
                 try report.addFinding(allocator, a.site.path, 1, 1, "ZC-STALE", msg, a.site.decl orelse "");
             }
         }
+        try ep1.finalize(allocator, rows, &self.ep1_state, report, null);
     }
 };
 
@@ -856,7 +863,7 @@ const Walker = struct {
                                     }
                                 }
                             },
-                            .names_only_in_owners, .align_only_names, .strings_only_in_owners, .strings_match_only_in_owners, .no_binop_on_field, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result, .no_raw_mul_in_len_guard => {},
+                            .names_only_in_owners, .align_only_names, .strings_only_in_owners, .strings_match_only_in_owners, .no_binop_on_field, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result, .no_raw_mul_in_len_guard, .error_path_coverage => {},
                         }
                     }
                 }
@@ -924,7 +931,7 @@ const Walker = struct {
                                         try self.emitRowHit(ri, main_tok, decoded, msg);
                                     }
                                 },
-                                .no_builtin, .no_embed_suffixes, .names_only_in_owners, .align_only_names, .no_binop_on_field, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result, .no_raw_mul_in_len_guard => {},
+                                .no_builtin, .no_embed_suffixes, .names_only_in_owners, .align_only_names, .no_binop_on_field, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result, .no_raw_mul_in_len_guard, .error_path_coverage => {},
                             }
                         }
                     }
@@ -1010,7 +1017,7 @@ const Walker = struct {
                             try self.emitRowHitAtDecl(ri, nt.tok, cur_decl, nt.name, msg);
                         }
                     },
-                    .no_builtin, .no_embed_suffixes, .strings_only_in_owners, .strings_match_only_in_owners, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result, .no_raw_mul_in_len_guard => {},
+                    .no_builtin, .no_embed_suffixes, .strings_only_in_owners, .strings_match_only_in_owners, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .import_member_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result, .no_raw_mul_in_len_guard, .error_path_coverage => {},
                 }
             }
         }
@@ -4103,6 +4110,7 @@ pub fn checkBytes(
     var has_no_error_dropping_handlers_rule = false;
     var has_no_method_on_call_result_rule = false;
     var has_no_raw_mul_in_len_guard_rule = false;
+    var has_ep1_rule = false;
     var has_decl_owners = false;
     for (rows) |row| {
         for (row.owners) |owner| {
@@ -4140,6 +4148,7 @@ pub fn checkBytes(
             .no_error_dropping_handlers => has_no_error_dropping_handlers_rule = true,
             .no_method_on_call_result => has_no_method_on_call_result_rule = true,
             .no_raw_mul_in_len_guard => has_no_raw_mul_in_len_guard_rule = true,
+            .error_path_coverage => has_ep1_rule = true,
         }
     }
 
@@ -4195,6 +4204,9 @@ pub fn checkBytes(
     try walker.evalNoMethodOnCallResultRules();
     try walker.evalNoSelfAfterRmwRules();
     try walker.evalUntrustedGitRules();
+    if (has_ep1_rule) {
+        try ep1.checkFile(allocator, scratch, rel_path, &tree, rows, &state.ep1_state, report);
+    }
 }
 
 fn subtreeContainsMethodAccess(tree: *const Ast, node: Ast.Node.Index, method_name: []const u8) bool {
@@ -4963,3 +4975,52 @@ const HandlerChecker = struct {
         }
     }
 };
+
+test "error-path: Walker.evalNoRawMulInLenGuardRules" {
+    const qsgate = @import("qsgate");
+    const src_z: [:0]const u8 =
+        \\fn checkedProduct(dims: []const usize) usize { return dims.len; }
+        \\pub fn f(x: []const u16, r: usize, h: usize) bool {
+        \\    const need = r *% h;
+        \\    return x.len < need or x.len < r * h;
+        \\}
+        \\
+    ;
+    const rows = [_]root.Row{.{
+        .id = "LLM-REF-LEN-1",
+        .added_by = "llm-ref-1140",
+        .scope = &.{"src/llm_ref.zig"},
+        .owners = &.{.{ .path = "src/llm_ref.zig", .decl = "checkedProduct" }},
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{ .no_raw_mul_in_len_guard = {} },
+    }};
+    var tree = try Ast.parse(std.testing.allocator, src_z, .{ .mode = .zig });
+    defer tree.deinit(std.testing.allocator);
+    var st = try RunState.init(std.testing.allocator, &rows, &.{});
+    defer st.deinit(std.testing.allocator);
+
+    const runs = try qsgate.run(struct {
+        fn runCheck(a: std.mem.Allocator, t: *const Ast, rs: []const root.Row, s: *RunState) !void {
+            var scratch_arena = std.heap.ArenaAllocator.init(a);
+            defer scratch_arena.deinit();
+            var rep: root.Report = .{};
+            defer rep.deinit(a);
+            var walker: Walker = .{
+                .allocator = a,
+                .scratch = scratch_arena.allocator(),
+                .rel_path = "src/llm_ref.zig",
+                .tree = t,
+                .rows = rs,
+                .computed_allow = &.{},
+                .state = s,
+                .report = &rep,
+                .has_no_raw_mul_in_len_guard_rule = true,
+            };
+            defer walker.deinit();
+            try walker.evalNoRawMulInLenGuardRules();
+            try std.testing.expect(rep.findings.items.len >= 2);
+        }
+    }.runCheck, .{ &tree, &rows, &st });
+    try std.testing.expect(runs >= 3);
+}
