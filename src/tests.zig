@@ -572,6 +572,47 @@ test "ext.plugin_registry: register, freeze, invoke, re-entrant compose, arity/b
     try std.testing.expectEqual(@as(usize, 1), st.deinit_calls);
 }
 
+test "VL-E1 R14 (#249): QsOpDesc.flags defaults to 0 and requires explicit opt-in for DETERMINISTIC and REPLAYABLE" {
+    const ext = qs.ext;
+    const default_desc: ext.QsOpDesc = .{};
+    try std.testing.expectEqual(@as(u32, 0), default_desc.flags);
+    try std.testing.expectEqual(@as(u32, 0), default_desc.flags & ext.QS_OP_FLAG_DETERMINISTIC);
+    try std.testing.expectEqual(@as(u32, 0), default_desc.flags & ext.QS_OP_FLAG_REPLAYABLE);
+
+    const reg = try ext.Registry.create(std.testing.allocator);
+    defer {
+        _ = reg.shutdown() catch {};
+        reg.deinit();
+    }
+    reg.require_deterministic = true;
+
+    const Dummy = struct {
+        fn invoke(_: *ext.QsOpContext, _: ?*anyopaque) callconv(.c) c_int {
+            return 0;
+        }
+    };
+
+    // Omitting `.flags` must NOT default to DETERMINISTIC and must be refused by the determinism gate.
+    try std.testing.expectError(
+        qs.Error.UnsupportedOperation,
+        reg.registerOp(.{ .name = "r14.atomic_reduce_unflagged", .invoke = &Dummy.invoke }),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, ext.lastRegistryError(), "missing deterministic flag") != null);
+    try std.testing.expect(!try reg.hasOp("r14.atomic_reduce_unflagged"));
+
+    // Explicit opt-in to DETERMINISTIC passes the determinism gate without implicitly granting REPLAYABLE.
+    try reg.registerOp(.{
+        .name = "r14.explicit_deterministic",
+        .flags = ext.QS_OP_FLAG_DETERMINISTIC,
+        .invoke = &Dummy.invoke,
+    });
+    try reg.freeze();
+    try std.testing.expect(try reg.hasOp("r14.explicit_deterministic"));
+    const stored = reg.ops.get("r14.explicit_deterministic").?;
+    try std.testing.expectEqual(ext.QS_OP_FLAG_DETERMINISTIC, stored.flags);
+    try std.testing.expectEqual(@as(u32, 0), stored.flags & ext.QS_OP_FLAG_REPLAYABLE);
+}
+
 test "ext.Registry: op arity caps (31 inputs, 16 outputs) enforced at registerOp and invokeOp (#785)" {
     const ext = qs.ext;
     try std.testing.expectEqual(@as(u32, 31), ext.MAX_OP_INPUTS);
