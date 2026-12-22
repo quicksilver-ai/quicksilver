@@ -304,6 +304,13 @@ const RequestInbox = struct {
         return n;
     }
 
+    fn hasActiveIdLocked(self: *const RequestInbox, id: u64) bool {
+        for (self.reqs.items) |r| {
+            if (r.id == id) return true;
+        }
+        return false;
+    }
+
     fn submit(
         self: *RequestInbox,
         caps: abi.Caps,
@@ -334,6 +341,10 @@ const RequestInbox = struct {
         if (self.closing) {
             self.freeReq(req);
             return abi.Verdict.refuse(.busy, "the engine is closing");
+        }
+        if (self.hasActiveIdLocked(id)) {
+            self.freeReq(req);
+            return abi.Verdict.refuse(.unsupported, "duplicate active request id");
         }
         if (self.waitingCountLocked() >= self.max_waiting) {
             self.freeReq(req);
@@ -422,6 +433,7 @@ const RequestInbox = struct {
         for (self.reqs.items) |r| {
             if (r.id == id) {
                 r.cancelled.store(true, .release);
+                break;
             }
         }
         self.cond.broadcast(io);

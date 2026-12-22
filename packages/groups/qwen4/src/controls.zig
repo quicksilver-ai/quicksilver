@@ -2727,3 +2727,7 @@ test "qwen4_fus_unit: validateDagKernel authorizes only its kernel and rejects R
         validateDagKernel(expected_fn, &.{t_ro}, &.{t_ro}),
     );
 }
+
+test {
+    _ = sign_lut;
+}

@@ -156,6 +156,7 @@ pub const UnitId = enum {
     kg_ops_matmul,
     kg_ops_sdpa,
     kg_llm_core,
+    kg_llm_argmax_partials,
     kg_llm_transcendental,
     kg_formats_decode,
     kg_formats_quant,
@@ -421,6 +422,13 @@ pub const static_units = [_]Unit{
         .name = "qs_llm_core.qk.hpp",
         .source = kg_llm.CORE_MSL,
         .modes = &.{llmUnitMathMode(true, kg_llm.CORE_MATH_MODE)},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_llm_argmax_partials,
+        .name = "qs_llm_argmax_partials.qk.hpp",
+        .source = kg_llm.ARGMAX_PARTIALS_MSL,
+        .modes = &.{llmUnitMathMode(true, kg_llm.ARGMAX_PARTIALS_MATH_MODE)},
         .metal_std = .metal3_2,
     },
     .{

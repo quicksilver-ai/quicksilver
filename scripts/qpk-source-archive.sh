@@ -22,7 +22,7 @@ while IFS=$'\t' read -r sec rel extra; do
     exit 1
   fi
   case "$sec" in
-    metal_files) ;;
+    metal_files|cuda_files|hip_files|rdna4_files) ;;
     qpk_archive) paths+=("$rel") ;;
     qpk_packages) qpk_packages+=("$rel") ;;
     *)

@@ -6436,6 +6436,84 @@ test "PG-0Q (#587): no shipped consumer quickpack.yaml declares quickmetal backe
     }
 }
 
+test "#787 PR 2b: backend:cuda shorthand populates files and entrypoints and root quickpack.yaml has no subdir backends" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. `backend:cuda@v0.1.0` must populate `files` from `cuda_backend_files` (with build.zig +
+    //    packages/backends/quickcuda, without packages/quickpack) and `entrypoints["cuda"]` using
+    //    `{ext}` + `qs_backend_plugin_init_v3`, and resolve via `selectExpectedBuiltLibraryRelAlloc`.
+    var d_cuda = try manifest.parseShorthandSpec(alloc, "backend:cuda@v0.1.0", null, null);
+    defer d_cuda.deinit(alloc);
+    try std.testing.expectEqual(manifest.cuda_backend_files.len, d_cuda.files.items.len);
+    for (manifest.cuda_backend_files, d_cuda.files.items) |want, got| {
+        try std.testing.expectEqualStrings(want, got);
+    }
+    const ep_cuda = d_cuda.resolveEntrypoint("cuda") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("zig-out/lib/libquickcuda{ext}", ep_cuda.library);
+    try std.testing.expectEqualStrings("qs_backend_plugin_init_v3", ep_cuda.symbol.?);
+    const ep_cuda_linux = try manifest.resolveLibraryPathAlloc(alloc, ep_cuda.library, "linux");
+    defer alloc.free(ep_cuda_linux);
+    try std.testing.expectEqualStrings("zig-out/lib/libquickcuda.so", ep_cuda_linux);
+    if (try fetcher.selectExpectedBuiltLibraryRelAlloc(alloc, &d_cuda, null, "cuda")) |built_rel| {
+        defer alloc.free(built_rel);
+        const want_cuda = try std.fmt.allocPrint(alloc, "zig-out/lib/libquickcuda{s}", .{@import("builtin").target.dynamicLibSuffix()});
+        defer alloc.free(want_cuda);
+        try std.testing.expectEqualStrings(want_cuda, built_rel);
+    } else return error.TestUnexpectedResult;
+
+    // 2. All 4 backend file subsets from single-owner `scripts/qpk-paths.tsv` include `build.zig`
+    //    and their own `packages/backends/quick<x>`, exclude `packages/quickpack`, and exclude
+    //    other backends' plugin directories.
+    const backend_catalog = @import("backend_catalog");
+    for (backend_catalog.ENTRIES) |entry| {
+        const files = manifest.backendFilesForKind(entry.kind);
+        try std.testing.expect(files.len > 0);
+        const want_dir = try std.fmt.allocPrint(alloc, "packages/backends/{s}", .{entry.lib_name});
+        defer alloc.free(want_dir);
+        var saw_build_zig = false;
+        var saw_own_dir = false;
+        for (files) |f| {
+            try std.testing.expect(!std.mem.eql(u8, f, "packages/quickpack"));
+            if (std.mem.eql(u8, f, "build.zig")) saw_build_zig = true;
+            if (std.mem.eql(u8, f, want_dir)) saw_own_dir = true;
+            if (std.mem.startsWith(u8, f, "packages/backends/")) {
+                try std.testing.expectEqualStrings(want_dir, f);
+            }
+        }
+        try std.testing.expect(saw_build_zig);
+        try std.testing.expect(saw_own_dir);
+    }
+
+    // 3. `validateQpkPathsSection` accepts `cuda_files`, `hip_files`, `rdna4_files`, rejects
+    //    `packages/quickpack` inside each, and rejects unknown section names.
+    for ([_][]const u8{ "cuda_files", "hip_files", "rdna4_files" }) |sec| {
+        const good_tsv = try std.fmt.allocPrint(alloc, "{s}\tbuild.zig\n{s}\tsrc\n", .{ sec, sec });
+        defer alloc.free(good_tsv);
+        try std.testing.expectEqual(@as(usize, 2), try manifest.validateQpkPathsSection(good_tsv, sec));
+
+        const bad_qpk = try std.fmt.allocPrint(alloc, "{s}\tpackages/quickpack\n", .{sec});
+        defer alloc.free(bad_qpk);
+        try std.testing.expectError(error.InvalidQpkPaths, manifest.validateQpkPathsSection(bad_qpk, sec));
+    }
+    try std.testing.expectError(
+        error.InvalidQpkPaths,
+        manifest.validateQpkPathsSection("vulkan_files\tbuild.zig\n", "vulkan_files"),
+    );
+
+    // 4. Root quickpack.yaml must not carry broken `subdir: packages/backends/quick<x>` backend rows.
+    const root_prefix = repoRootPrefix(io);
+    const root_manifest = try std.fmt.allocPrint(alloc, "{s}quickpack.yaml", .{root_prefix});
+    defer alloc.free(root_manifest);
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, root_manifest, alloc, .limited(256 * 1024));
+    defer alloc.free(raw);
+    var m_root = try manifest.Manifest.parseFromYaml(alloc, raw);
+    defer m_root.deinit();
+    for (m_root.deps.items) |dep| {
+        try std.testing.expect(dep.kind != .backend);
+    }
+}
+
 test "#496: toml.zig exact depth boundary (32/33) and UTF-8 validation" {
     const alloc = std.testing.allocator;
 
@@ -10747,6 +10825,8 @@ test "#787: manifest {ext} library path resolves to host dynamicLibSuffix for cp
 }
 
 test {
+    _ = manifest;
+    _ = fetcher;
     std.testing.refAllDecls(scanner);
     std.testing.refAllDecls(semver);
     std.testing.refAllDecls(adapter);

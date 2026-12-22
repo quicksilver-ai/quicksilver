@@ -514,6 +514,16 @@ pub const CommandBuffer = struct {
         return st.debug_has_graph_hold;
     }
 
+    fn hasHoldLocked(st: *CmdState, h: *Hold) bool {
+        return st.holds.contains(h);
+    }
+
+    /// Returns `true` iff `h` is currently recorded in this command buffer's `HoldList`.
+    pub fn hasHold(self: CommandBuffer, h: *Hold) bool {
+        if (self.raw == null) return false;
+        return g_cmd_states.withLocked(self.handle, h, hasHoldLocked) orelse false;
+    }
+
     /// Move ownership of this `CommandBuffer` to the caller, clearing both `raw` and
     /// `handle` on `self` so a subsequent `errdefer self.release()` is a safe no-op.
     pub fn take(self: *CommandBuffer) CommandBuffer {

@@ -9297,6 +9297,64 @@ pub const rows = [_]Row{
         },
     },
     .{
+        // Single-owner checked shape-product guards in `src/llm_ref.zig` (#1140):
+        // forbid raw `*` / `*%` / `*|*` inside `.len` comparisons and `for (0..n)` bounds.
+        .id = "LLM-REF-LEN-1",
+        .added_by = "llm-ref-1140",
+        .scope = &.{"src/llm_ref.zig"},
+        .owners = &.{
+            .{ .path = "src/llm_ref.zig", .decl = "checkedProduct" },
+        },
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{ .no_raw_mul_in_len_guard = {} },
+    },
+    .{
+        // Owner T2 (#469): every in-scope `.zig` file in the repository containing a `test`
+        // declaration must be a root registered through `addQsTest` in root `build.zig` or
+        // transitively referenced from a reached file via relative `@import("...zig")` edges.
+        .id = "T-REACH",
+        .added_by = "area9-469",
+        .scope = &.{""},
+        .owners = &.{
+            .{ .path = "build.zig", .decl = "addQsTest" },
+        },
+        .allow = &.{
+            .{
+                .site = .{ .path = "src/cuda_mlx_test.zig" },
+                .name = "unreached_test",
+                .count = 1,
+                .reason = "CUDA op tests deferred with CUDA backend track (#295)",
+                .remover = "#295: wire cuda-test-build root in build.zig when CUDA backend resumes",
+            },
+            .{
+                .site = .{ .path = "src/cuda_ops_test.zig" },
+                .name = "unreached_test",
+                .count = 1,
+                .reason = "CUDA op tests deferred with CUDA backend track (#295)",
+                .remover = "#295: wire cuda-test-build root in build.zig when CUDA backend resumes",
+            },
+            .{
+                .site = .{ .path = "scripts/ci/gpu-test-runner-fixture.zig" },
+                .name = "unreached_test",
+                .count = 1,
+                .reason = "compile-only CI fixture compiled directly by .github/workflows/ci.yml to test scripts/ci/run-gpu-tests.py",
+                .remover = "remove if gpu-test-runner-fixture.zig moves into build.zig addQsTest",
+            },
+            .{
+                .site = .{ .path = "tests/consumer/main.zig" },
+                .name = "unreached_test",
+                .count = 1,
+                .reason = "standalone downstream consumer fixture built and tested by its own build.zig via scripts/test-consumer-fixture.sh",
+                .remover = "permanent: external consumer package fixture must stay outside root build.zig",
+            },
+        },
+        .include_tests = true,
+        .rule = .{
+            .tests_reached = .{},
+        },
+    },
+    .{
         // Single license-gate caller boundary (license-gate rev 3 Invariant 4, #250/#1008):
         // confines `publishLicenseGate` to `publish_gate.zig`, `main.zig:validatePublishPackage`,
         // and `main.zig:cmdLicenses` (zero allow entries).

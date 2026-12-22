@@ -19,6 +19,14 @@ test "quickgroup-llm: static MSL units match assemblePortableMsl, export all por
     defer std.testing.allocator.free(core_assembled);
     try std.testing.expectEqualStrings(core_assembled, kg_llm.CORE_MSL);
 
+    const argmax_partials_assembled = try kg_common.assemblePortableMsl(
+        std.testing.allocator,
+        kg_common.QS_KERNEL_HEADER,
+        kg_llm.ARGMAX_PARTIALS_SOURCE,
+    );
+    defer std.testing.allocator.free(argmax_partials_assembled);
+    try std.testing.expectEqualStrings(argmax_partials_assembled, kg_llm.ARGMAX_PARTIALS_MSL);
+
     const trans_assembled = try kg_common.assemblePortableMsl(
         std.testing.allocator,
         kg_common.QS_KERNEL_HEADER,
@@ -28,27 +36,39 @@ test "quickgroup-llm: static MSL units match assemblePortableMsl, export all por
     try std.testing.expectEqualStrings(trans_assembled, kg_llm.TRANSCENDENTAL_MSL);
 
     try std.testing.expect(std.mem.indexOf(u8, kg_llm.CORE_SOURCE, "metal::") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_llm.ARGMAX_PARTIALS_SOURCE, "metal::") == null);
     try std.testing.expect(std.mem.indexOf(u8, kg_llm.TRANSCENDENTAL_SOURCE, "metal::") == null);
     // `KernelBundle.math_mode` and `backends.tsv` are the sole owners of `QS_FP_CONTRACT_ON`.
     try std.testing.expect(std.mem.indexOf(u8, kg_llm.CORE_SOURCE, "define QS_FP_CONTRACT_ON") == null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_llm.ARGMAX_PARTIALS_SOURCE, "define QS_FP_CONTRACT_ON") == null);
     try std.testing.expect(std.mem.indexOf(u8, kg_llm.TRANSCENDENTAL_SOURCE, "define QS_FP_CONTRACT_ON") == null);
     for (kg_llm.CORE_ENTRIES) |entry| {
         try std.testing.expect(std.mem.indexOf(u8, kg_llm.CORE_SOURCE, entry) != null);
         try std.testing.expect(std.mem.indexOf(u8, kg_llm.CORE_MSL, entry) != null);
+    }
+    for (kg_llm.ARGMAX_PARTIALS_ENTRIES) |entry| {
+        try std.testing.expect(std.mem.indexOf(u8, kg_llm.ARGMAX_PARTIALS_SOURCE, entry) != null);
+        try std.testing.expect(std.mem.indexOf(u8, kg_llm.ARGMAX_PARTIALS_MSL, entry) != null);
     }
     for (kg_llm.TRANSCENDENTAL_ENTRIES) |entry| {
         try std.testing.expect(std.mem.indexOf(u8, kg_llm.TRANSCENDENTAL_SOURCE, entry) != null);
         try std.testing.expect(std.mem.indexOf(u8, kg_llm.TRANSCENDENTAL_MSL, entry) != null);
     }
 
-    // Verify `backends.tsv` declares both units with explicit math modes via the single-owner parser.
+    // Verify `backends.tsv` declares all units with explicit math modes via the single-owner parser.
     // Endpoint union vs `quickpack.yaml` is enforced across all groups by `kernel-groups-check` R3.
     var seen_core = false;
+    var seen_argmax_partials = false;
     var seen_trans = false;
     var rows = kg_common.backends_tsv.Iterator.init(kg_llm.BACKENDS_MANIFEST);
     while (try rows.next()) |row| {
         if (std.mem.eql(u8, row.rel_path, "kernels/qs_llm_core.qk.hpp")) {
             seen_core = true;
+            try std.testing.expectEqual(kg_llm.UnitMathMode.precise, row.math_mode);
+        }
+        if (std.mem.eql(u8, row.rel_path, "kernels/qs_llm_argmax_partials.qk.hpp")) {
+            seen_argmax_partials = true;
+            try std.testing.expectEqualStrings("metal,cuda,hip,rdna4_hsa", row.backends_raw);
             try std.testing.expectEqual(kg_llm.UnitMathMode.precise, row.math_mode);
         }
         if (std.mem.eql(u8, row.rel_path, "kernels/qs_llm_transcendental.qk.hpp")) {
@@ -58,8 +78,10 @@ test "quickgroup-llm: static MSL units match assemblePortableMsl, export all por
         }
     }
     try std.testing.expect(seen_core);
+    try std.testing.expect(seen_argmax_partials);
     try std.testing.expect(seen_trans);
     try std.testing.expectEqual(kg_llm.UnitMathMode.precise, kg_llm.CORE_MATH_MODE);
+    try std.testing.expectEqual(kg_llm.UnitMathMode.precise, kg_llm.ARGMAX_PARTIALS_MATH_MODE);
     try std.testing.expectEqual(kg_llm.UnitMathMode.mlx_safe, kg_llm.TRANSCENDENTAL_MATH_MODE);
 
     // Negative manifest checks: parser fails closed on malformed, unknown, duplicate, missing, or non-Metal mlx_safe rows.
@@ -92,8 +114,8 @@ test "quickgroup-llm: host CPU reference greedyArgmax (bf16 & f32, tie-breaking,
 
     // F32: distinct fine-grained float32 values with exact tie at indices 1 and 6.
     const logits_f32 = [_]f32{
-        -10.0, 3.1415925, 3.1415920, -1.0, 0.0, 2.5, 3.1415925, 1.0,
-        -5.0,  -4.0,      -3.0,      -2.0, -1.5, -6.0, -7.0,    -8.0,
+        -10.0, 3.1415925, 3.1415920, -1.0, 0.0,  2.5,  3.1415925, 1.0,
+        -5.0,  -4.0,      -3.0,      -2.0, -1.5, -6.0, -7.0,      -8.0,
     };
     try qs.llm_ref.greedyArgmax(f32, &logits_f32, &ids, &vals, 2, 8);
     try std.testing.expectEqual(@as(i32, 1), ids[0]);
@@ -144,8 +166,8 @@ test "quickgroup-llm: host CPU reference combine accumulates in route order" {
     var x: [tokens * routes * width]u16 = undefined;
     for (&x, 0..) |*v, i| v.* = qs.f32ToBf16(@as(f32, @floatFromInt((i % 7) + 1)) * 0.25);
     const weights = [_]f32{
-        0.5,  0.25, 0.25,
-        0.1,  0.6,  0.3,
+        0.5, 0.25, 0.25,
+        0.1, 0.6,  0.3,
     };
     var out: [tokens * width]u16 = undefined;
     try qs.llm_ref.combine(&x, &weights, &out, tokens, routes, width);
@@ -354,4 +376,312 @@ test "quickgroup-llm: host CPU reference pagedGqaAttention sanity (seq_len=0 zer
         const fv = qs.bf16ToF32(v);
         try std.testing.expect(fv >= 0.45 and fv <= 2.05);
     }
+}
+
+/// Exact 256-thread TG reduction simulation mirroring `qs_llm_argmax_partials_f32`.
+fn simulateArgmaxPartialsTg256(
+    pval: []const f32,
+    pid: []const u32,
+    out_id: []u32,
+    out_val: []f32,
+    b: usize,
+    n: usize,
+) void {
+    for (0..b) |bi| {
+        const base = bi * n;
+        var tg_ord: [256]u32 = undefined;
+        var tg_id: [256]u32 = undefined;
+        var tg_bits: [256]u32 = undefined;
+
+        for (0..256) |tid| {
+            if (tid < n) {
+                var best_bits: u32 = @bitCast(pval[base + tid]);
+                var best_ord: u32 = qs.llm_ref.argmaxPartialsOrd(best_bits);
+                var best_id: u32 = pid[base + tid];
+                var i: usize = tid + 256;
+                while (i < n) : (i += 256) {
+                    const bits: u32 = @bitCast(pval[base + i]);
+                    const ord: u32 = qs.llm_ref.argmaxPartialsOrd(bits);
+                    const id: u32 = pid[base + i];
+                    if (qs.llm_ref.argmaxPartialsBeats(ord, id, bits, best_ord, best_id, best_bits)) {
+                        best_ord = ord;
+                        best_id = id;
+                        best_bits = bits;
+                    }
+                }
+                tg_ord[tid] = best_ord;
+                tg_id[tid] = best_id;
+                tg_bits[tid] = best_bits;
+            }
+        }
+
+        var stride: usize = 128;
+        while (stride > 0) : (stride >>= 1) {
+            for (0..stride) |tid| {
+                if (tid + stride < n) {
+                    const o_ord = tg_ord[tid + stride];
+                    const o_id = tg_id[tid + stride];
+                    const o_bits = tg_bits[tid + stride];
+                    if (qs.llm_ref.argmaxPartialsBeats(o_ord, o_id, o_bits, tg_ord[tid], tg_id[tid], tg_bits[tid])) {
+                        tg_ord[tid] = o_ord;
+                        tg_id[tid] = o_id;
+                        tg_bits[tid] = o_bits;
+                    }
+                }
+            }
+        }
+
+        out_id[bi] = tg_id[0];
+        out_val[bi] = @bitCast(tg_bits[0]);
+    }
+}
+
+/// Planted-wrong mutant #1: breaks value ties to highest `id` instead of lowest `id`.
+fn plantedWrongArgmaxPartialsHighestId(
+    pval: []const f32,
+    pid: []const u32,
+    out_id: []u32,
+    out_val: []f32,
+    b: usize,
+    n: usize,
+) void {
+    for (0..b) |bi| {
+        const base = bi * n;
+        var best_bits: u32 = @bitCast(pval[base]);
+        var best_ord: u32 = qs.llm_ref.argmaxPartialsOrd(best_bits);
+        var best_id: u32 = pid[base];
+        for (1..n) |ni| {
+            const bits: u32 = @bitCast(pval[base + ni]);
+            const ord: u32 = qs.llm_ref.argmaxPartialsOrd(bits);
+            const id: u32 = pid[base + ni];
+            if (ord > best_ord or (ord == best_ord and id > best_id)) {
+                best_ord = ord;
+                best_id = id;
+                best_bits = bits;
+            }
+        }
+        out_id[bi] = best_id;
+        out_val[bi] = @bitCast(best_bits);
+    }
+}
+
+/// Planted-wrong mutant #2: naive `val > best_val` makes a leading NaN sticky.
+fn plantedWrongArgmaxPartialsNaiveNan(
+    pval: []const f32,
+    pid: []const u32,
+    out_id: []u32,
+    out_val: []f32,
+    b: usize,
+    n: usize,
+) void {
+    for (0..b) |bi| {
+        const base = bi * n;
+        var best_val: f32 = pval[base];
+        var best_id: u32 = pid[base];
+        for (1..n) |ni| {
+            const v = pval[base + ni];
+            const id = pid[base + ni];
+            if (v > best_val or (v == best_val and id < best_id)) {
+                best_val = v;
+                best_id = id;
+            }
+        }
+        out_id[bi] = best_id;
+        out_val[bi] = best_val;
+    }
+}
+
+test "quickgroup-llm: greedyArgmaxPartials total order (ties, -0/+0, NaN, +/-inf, subnormals, 0xffffffff id)" {
+    const fbits = struct {
+        fn f(bits: u32) f32 {
+            return @bitCast(bits);
+        }
+        fn u(val: f32) u32 {
+            return @bitCast(val);
+        }
+    };
+
+    const pos_zero = fbits.f(0x0000_0000);
+    const neg_zero = fbits.f(0x8000_0000);
+    const pos_sub = fbits.f(0x0000_0001);
+    const neg_sub = fbits.f(0x8000_0001);
+    const pos_inf = fbits.f(0x7f80_0000);
+    const neg_inf = fbits.f(0xff80_0000);
+    const qnan_a = fbits.f(0x7fc0_0001);
+    const qnan_b = fbits.f(0xffc0_0007);
+    const snan = fbits.f(0x7f80_0001);
+
+    // 1. Exact value tie with unsorted IDs (including 0xffffffff) -> lowest id wins.
+    {
+        const pv = [_]f32{ 3.5, 4.25, 4.25, 4.25, -1.0 };
+        const pi = [_]u32{ 0, 0xffff_ffff, 42, 7, 1 };
+        var oid: [1]u32 = undefined;
+        var oval: [1]f32 = undefined;
+        try qs.llm_ref.greedyArgmaxPartials(&pv, &pi, &oid, &oval, 1, pv.len);
+        try std.testing.expectEqual(@as(u32, 7), oid[0]);
+        try std.testing.expectEqual(fbits.u(4.25), fbits.u(oval[0]));
+
+        // Planted-wrong highest-id mutant MUST disagree on tie.
+        var mid: [1]u32 = undefined;
+        var mval: [1]f32 = undefined;
+        plantedWrongArgmaxPartialsHighestId(&pv, &pi, &mid, &mval, 1, pv.len);
+        try std.testing.expect(mid[0] != oid[0]);
+    }
+
+    // 2. -0.0 vs +0.0: equal value -> lowest id wins preserving its sign bits;
+    //    duplicate id -> +0.0 (0x00000000) beats -0.0 (0x80000000) regardless of order.
+    {
+        const pv1 = [_]f32{ neg_zero, pos_zero, -1.0 };
+        const pi1 = [_]u32{ 2, 5, 0 };
+        var oid: [1]u32 = undefined;
+        var oval: [1]f32 = undefined;
+        try qs.llm_ref.greedyArgmaxPartials(&pv1, &pi1, &oid, &oval, 1, pv1.len);
+        try std.testing.expectEqual(@as(u32, 2), oid[0]);
+        try std.testing.expectEqual(@as(u32, 0x8000_0000), fbits.u(oval[0]));
+
+        const pv2 = [_]f32{ pos_zero, neg_zero, -1.0 };
+        const pi2 = [_]u32{ 2, 5, 0 };
+        try qs.llm_ref.greedyArgmaxPartials(&pv2, &pi2, &oid, &oval, 1, pv2.len);
+        try std.testing.expectEqual(@as(u32, 2), oid[0]);
+        try std.testing.expectEqual(@as(u32, 0x0000_0000), fbits.u(oval[0]));
+
+        // Duplicate id: (-0.0, 9) before (+0.0, 9) and (+0.0, 9) before (-0.0, 9) both pick +0.0.
+        const pv3a = [_]f32{ neg_zero, pos_zero };
+        const pv3b = [_]f32{ pos_zero, neg_zero };
+        const pi3 = [_]u32{ 9, 9 };
+        var oid_a: [1]u32 = undefined;
+        var oval_a: [1]f32 = undefined;
+        var oid_b: [1]u32 = undefined;
+        var oval_b: [1]f32 = undefined;
+        try qs.llm_ref.greedyArgmaxPartials(&pv3a, &pi3, &oid_a, &oval_a, 1, 2);
+        try qs.llm_ref.greedyArgmaxPartials(&pv3b, &pi3, &oid_b, &oval_b, 1, 2);
+        try std.testing.expectEqual(@as(u32, 9), oid_a[0]);
+        try std.testing.expectEqual(@as(u32, 0x0000_0000), fbits.u(oval_a[0]));
+        try std.testing.expectEqual(oid_a[0], oid_b[0]);
+        try std.testing.expectEqual(fbits.u(oval_a[0]), fbits.u(oval_b[0]));
+    }
+
+    // 3. NaN loses to every non-NaN (including -inf and negative subnormals);
+    //    all-NaN row breaks to lowest id (and lowest raw bits on duplicate id).
+    {
+        const pv = [_]f32{ qnan_a, neg_inf, snan, qnan_b };
+        const pi = [_]u32{ 0, 0xffff_ffff, 1, 2 };
+        var oid: [1]u32 = undefined;
+        var oval: [1]f32 = undefined;
+        try qs.llm_ref.greedyArgmaxPartials(&pv, &pi, &oid, &oval, 1, pv.len);
+        try std.testing.expectEqual(@as(u32, 0xffff_ffff), oid[0]);
+        try std.testing.expectEqual(fbits.u(neg_inf), fbits.u(oval[0]));
+
+        // Planted-wrong naive-NaN mutant keeps leading qnan_a at id=0 -> MUST disagree.
+        var mid: [1]u32 = undefined;
+        var mval: [1]f32 = undefined;
+        plantedWrongArgmaxPartialsNaiveNan(&pv, &pi, &mid, &mval, 1, pv.len);
+        try std.testing.expect(mid[0] != oid[0]);
+
+        // All-NaN row -> lowest id wins, preserving exact NaN payload.
+        const pv_all_nan = [_]f32{ qnan_b, snan, qnan_a };
+        const pi_all_nan = [_]u32{ 10, 5, 5 };
+        try qs.llm_ref.greedyArgmaxPartials(&pv_all_nan, &pi_all_nan, &oid, &oval, 1, pv_all_nan.len);
+        try std.testing.expectEqual(@as(u32, 5), oid[0]);
+        try std.testing.expectEqual(fbits.u(snan), fbits.u(oval[0])); // 0x7f800001 < 0x7fc00001
+    }
+
+    // 4. +/-inf and subnormals ordering: +inf > +sub > +0.0 == -0.0 > -sub > -inf > NaN.
+    {
+        const pv_inf = [_]f32{ std.math.floatMax(f32), pos_inf, pos_inf, qnan_a };
+        const pi_inf = [_]u32{ 0, 100, 3, 1 };
+        var oid: [1]u32 = undefined;
+        var oval: [1]f32 = undefined;
+        try qs.llm_ref.greedyArgmaxPartials(&pv_inf, &pi_inf, &oid, &oval, 1, pv_inf.len);
+        try std.testing.expectEqual(@as(u32, 3), oid[0]);
+        try std.testing.expectEqual(fbits.u(pos_inf), fbits.u(oval[0]));
+
+        const pv_sub = [_]f32{ neg_inf, neg_sub, neg_zero, pos_zero, pos_sub };
+        const pi_sub = [_]u32{ 0, 1, 2, 3, 4 };
+        try qs.llm_ref.greedyArgmaxPartials(&pv_sub, &pi_sub, &oid, &oval, 1, pv_sub.len);
+        try std.testing.expectEqual(@as(u32, 4), oid[0]);
+        try std.testing.expectEqual(fbits.u(pos_sub), fbits.u(oval[0]));
+
+        const pv_neg_sub = [_]f32{ neg_inf, neg_sub, qnan_a };
+        const pi_neg_sub = [_]u32{ 0, 77, 1 };
+        try qs.llm_ref.greedyArgmaxPartials(&pv_neg_sub, &pi_neg_sub, &oid, &oval, 1, pv_neg_sub.len);
+        try std.testing.expectEqual(@as(u32, 77), oid[0]);
+        try std.testing.expectEqual(fbits.u(neg_sub), fbits.u(oval[0]));
+    }
+
+    // 5. Parallel 256-thread TG halving tree matches serial reference bit-identically across
+    //    N = 1, 2, 3, 31, 32, 33, 255, 256, 257, 515, 3157, multi-batch B = 3, and reversed rows.
+    const sizes = [_]usize{ 1, 2, 3, 31, 32, 33, 255, 256, 257, 515, 3157 };
+    const specials = [_]f32{
+        qnan_a,   qnan_b,  snan, neg_inf, -1000.0, -1.25,   neg_sub, neg_zero,
+        pos_zero, pos_sub, 1.25, 1.25,    1000.0,  pos_inf,
+    };
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5153_4152_474d_4158);
+    const rng = prng.random();
+
+    for (sizes) |n| {
+        const b: usize = 3;
+        const pv = try alloc.alloc(f32, b * n);
+        defer alloc.free(pv);
+        const pi = try alloc.alloc(u32, b * n);
+        defer alloc.free(pi);
+        const pv_rev = try alloc.alloc(f32, b * n);
+        defer alloc.free(pv_rev);
+        const pi_rev = try alloc.alloc(u32, b * n);
+        defer alloc.free(pi_rev);
+
+        for (0..b) |bi| {
+            for (0..n) |ni| {
+                const idx = bi * n + ni;
+                if (bi == 0) {
+                    // Dense edge-case mix: NaN, +/-inf, +/-0, subnormals, ties, 0xffffffff IDs.
+                    pv[idx] = specials[rng.intRangeLessThan(usize, 0, specials.len)];
+                    pi[idx] = if (ni % 17 == 0) 0xffff_ffff else rng.intRangeLessThan(u32, 0, 16);
+                } else if (bi == 1) {
+                    // All-NaN row with random payloads and IDs.
+                    pv[idx] = if (ni % 2 == 0) qnan_a else qnan_b;
+                    pi[idx] = rng.int(u32);
+                } else {
+                    // Tied -0.0 / +0.0 row with random IDs.
+                    pv[idx] = if (ni % 2 == 0) neg_zero else pos_zero;
+                    pi[idx] = rng.intRangeLessThan(u32, 0, 32);
+                }
+            }
+            for (0..n) |ni| {
+                pv_rev[bi * n + ni] = pv[bi * n + (n - 1 - ni)];
+                pi_rev[bi * n + ni] = pi[bi * n + (n - 1 - ni)];
+            }
+        }
+
+        var ref_id: [3]u32 = undefined;
+        var ref_val: [3]f32 = undefined;
+        var rev_id: [3]u32 = undefined;
+        var rev_val: [3]f32 = undefined;
+        var tg_id: [3]u32 = undefined;
+        var tg_val: [3]f32 = undefined;
+
+        try qs.llm_ref.greedyArgmaxPartials(pv, pi, &ref_id, &ref_val, b, n);
+        try qs.llm_ref.greedyArgmaxPartials(pv_rev, pi_rev, &rev_id, &rev_val, b, n);
+        simulateArgmaxPartialsTg256(pv, pi, &tg_id, &tg_val, b, n);
+
+        for (0..b) |bi| {
+            try std.testing.expectEqual(ref_id[bi], rev_id[bi]);
+            try std.testing.expectEqual(fbits.u(ref_val[bi]), fbits.u(rev_val[bi]));
+            try std.testing.expectEqual(ref_id[bi], tg_id[bi]);
+            try std.testing.expectEqual(fbits.u(ref_val[bi]), fbits.u(tg_val[bi]));
+        }
+    }
+
+    // 6. Error-path validation: N == 0, short slices, B * N overflow, and B == 0 no-op.
+    var oid_s: [1]u32 = undefined;
+    var oval_s: [1]f32 = undefined;
+    const one_v = [_]f32{1.0};
+    const one_i = [_]u32{0};
+    try std.testing.expectError(error.InvalidShape, qs.llm_ref.greedyArgmaxPartials(&one_v, &one_i, &oid_s, &oval_s, 1, 0));
+    try std.testing.expectError(error.InvalidShape, qs.llm_ref.greedyArgmaxPartials(&one_v, &one_i, &oid_s, &oval_s, 1, 2));
+    try std.testing.expectError(error.InvalidShape, qs.llm_ref.greedyArgmaxPartials(&one_v, &one_i, &.{}, &oval_s, 1, 1));
+    try std.testing.expectError(error.InvalidShape, qs.llm_ref.greedyArgmaxPartials(&one_v, &one_i, &oid_s, &.{}, 1, 1));
+    try std.testing.expectError(error.InvalidShape, qs.llm_ref.greedyArgmaxPartials(&one_v, &one_i, &oid_s, &oval_s, std.math.maxInt(usize), 2));
+    try qs.llm_ref.greedyArgmaxPartials(&.{}, &.{}, &.{}, &.{}, 0, 1);
 }

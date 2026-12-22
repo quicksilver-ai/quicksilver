@@ -400,7 +400,9 @@ typedef struct MlxServeEngine {
     void* (*open)(const MlxServeOpen* o, MlxServeInfo* info, MlxServeVerdict* out);
     void (*close)(void* e);
 
-    /* generation */
+    /* generation: `id` must be unique among in-flight (waiting or running) requests;
+       `submit` refuses a duplicate active `id` with `MLX_SERVE_UNSUPPORTED` and delivers no events.
+       An `id` may be reused after its prior request's `MLX_SERVE_EVENT_FINISHED` is delivered. */
     MlxServeVerdict (*submit)(void* e, uint64_t id, const MlxServeRequest* r, MlxServeSink sink);
     void (*cancel)(void* e, uint64_t id);
     bool (*step)(void* e, uint64_t until_ns);
