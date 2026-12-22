@@ -12069,14 +12069,17 @@ test "stock_route (#579 slice 3): sorted bf16 affine gather_qmm route conditions
     // Canary N=128: B/E = 42 < 64 -> bm=32, align_N=true, align_K=true.
     {
         const r = sr.routeGatherQmm(base);
-        try std.testing.expect(r == .rhs_nax);
-        const p = r.rhs_nax;
+        try std.testing.expect(r == .rhs);
+        const p = r.rhs;
+        try std.testing.expect(p.use_nax);
         try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized_nax, p.unit);
         try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_offsets, p.offsets_unit);
         try std.testing.expectEqual(qs.types.MathMode.mlx_safe, p.math_mode);
         try std.testing.expectEqual(@as(i32, 32), p.bm);
         try std.testing.expectEqual(@as(i32, 64), p.bn);
         try std.testing.expectEqual(@as(i32, 64), p.bk);
+        try std.testing.expectEqual(@as(i32, 2), p.wm);
+        try std.testing.expectEqual(@as(i32, 2), p.wn);
         try std.testing.expect(p.align_n);
         try std.testing.expect(p.align_k);
         try std.testing.expectEqualStrings("affine_gather_qmm_rhs_nax_bfloat16_t_gs_64_b_4_hgs_0_t_1_bm_32_bn_64", p.kernel_name.slice());
@@ -12090,13 +12093,14 @@ test "stock_route (#579 slice 3): sorted bf16 affine gather_qmm route conditions
         try std.testing.expectEqual(@as(u32, 1), fc.slice()[1].value);
     }
 
-    // Canary N=96 -> align_N=false; K=96 -> align_K=false.
+    // Canary N=96 -> align_N=false; K=96 -> align_K=false on NAX (bn=64, bk=64).
     {
         var c = base;
         c.n = 96;
         c.k = 96;
         c.group_size = 32;
-        const p = sr.routeGatherQmm(c).rhs_nax;
+        const p = sr.routeGatherQmm(c).rhs;
+        try std.testing.expect(p.use_nax);
         try std.testing.expect(!p.align_n);
         try std.testing.expect(!p.align_k);
         try std.testing.expectEqual(@as(u32, 0), p.fnConstants().slice()[0].value);
@@ -12104,15 +12108,57 @@ test "stock_route (#579 slice 3): sorted bf16 affine gather_qmm route conditions
         try std.testing.expectEqualStrings("affine_gather_qmm_rhs_nax_bfloat16_t_gs_32_b_4_hgs_0_t_1_bm_32_bn_64", p.kernel_name.slice());
     }
 
+    // Non-NAX GPU (`supports_nax = false`): routes to stock `affine_gather_qmm_rhs` (bm=16, bn=32, bk=32, wm=1, wn=2).
+    {
+        var c = base;
+        c.supports_nax = false;
+        const r = sr.routeGatherQmm(c);
+        try std.testing.expect(r == .rhs);
+        const p = r.rhs;
+        try std.testing.expect(!p.use_nax);
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized, p.unit);
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_offsets, p.offsets_unit);
+        try std.testing.expectEqual(qs.types.MathMode.mlx_safe, p.math_mode);
+        try std.testing.expectEqual(@as(i32, 16), p.bm);
+        try std.testing.expectEqual(@as(i32, 32), p.bn);
+        try std.testing.expectEqual(@as(i32, 32), p.bk);
+        try std.testing.expectEqual(@as(i32, 1), p.wm);
+        try std.testing.expectEqual(@as(i32, 2), p.wn);
+        try std.testing.expect(p.align_n);
+        try std.testing.expect(p.align_k);
+        try std.testing.expectEqualStrings("affine_gather_qmm_rhs_bfloat16_t_gs_64_b_4_hgs_0_t_1", p.kernel_name.slice());
+        try std.testing.expectEqual(@as(u32, 4), p.tilesN(128));
+        try std.testing.expectEqual(@as(u32, 29), p.tilesM(340, 8)); // min(340, ceil(340/16)+7) = 22+7 = 29
+
+        // Non-NAX unaligned N/K (not multiples of 32) vs N=96/K=96 (multiples of 32).
+        var c96 = c;
+        c96.n = 96;
+        c96.k = 96;
+        c96.group_size = 32;
+        const p96 = sr.routeGatherQmm(c96).rhs;
+        try std.testing.expect(p96.align_n);
+        try std.testing.expect(p96.align_k);
+        try std.testing.expectEqualStrings("affine_gather_qmm_rhs_bfloat16_t_gs_32_b_4_hgs_0_t_1", p96.kernel_name.slice());
+
+        var c_un = c;
+        c_un.n = 80;
+        c_un.k = 80;
+        const pun = sr.routeGatherQmm(c_un).rhs;
+        try std.testing.expect(!pun.align_n);
+        try std.testing.expect(!pun.align_k);
+        try std.testing.expectEqual(@as(u32, 0), pun.fnConstants().slice()[0].value);
+        try std.testing.expectEqual(@as(u32, 0), pun.fnConstants().slice()[1].value);
+    }
+
     // bm=32 vs bm=64 exact boundary (B/E == 63 -> 32, B/E == 64 -> 64, real-pack M=65536 E=256 -> 64).
     {
         var c63 = base;
         c63.b = 8 * 63 + 7; // @divTrunc = 63
-        try std.testing.expectEqual(@as(i32, 32), sr.routeGatherQmm(c63).rhs_nax.bm);
+        try std.testing.expectEqual(@as(i32, 32), sr.routeGatherQmm(c63).rhs.bm);
 
         var c64 = base;
         c64.b = 8 * 64; // @divTrunc = 64
-        const p64 = sr.routeGatherQmm(c64).rhs_nax;
+        const p64 = sr.routeGatherQmm(c64).rhs;
         try std.testing.expectEqual(@as(i32, 64), p64.bm);
         try std.testing.expectEqualStrings("affine_gather_qmm_rhs_nax_bfloat16_t_gs_64_b_4_hgs_0_t_1_bm_64_bn_64", p64.kernel_name.slice());
 
@@ -12121,7 +12167,7 @@ test "stock_route (#579 slice 3): sorted bf16 affine gather_qmm route conditions
         pack_full.e = 256;
         pack_full.n = 1024;
         pack_full.k = 2048;
-        const pp = sr.routeGatherQmm(pack_full).rhs_nax;
+        const pp = sr.routeGatherQmm(pack_full).rhs;
         try std.testing.expectEqual(@as(i32, 64), pp.bm);
         try std.testing.expect(pp.align_n);
         try std.testing.expect(pp.align_k);
@@ -12129,14 +12175,19 @@ test "stock_route (#579 slice 3): sorted bf16 affine gather_qmm route conditions
         try std.testing.expectEqual(@as(u32, 1279), pp.tilesM(65536, 256)); // 1024 + 255
     }
 
-    // Supported (group_size, bits) matrix and unsupported rejections.
+    // Supported (group_size, bits) matrix on both NAX and non-NAX, and unsupported rejections.
     {
-        for ([_]i32{ 32, 64, 128 }) |gs| {
-            for ([_]i32{ 2, 3, 4, 5, 6, 8 }) |bits| {
-                var c = base;
-                c.group_size = gs;
-                c.bits = bits;
-                try std.testing.expect(sr.routeGatherQmm(c) == .rhs_nax);
+        for ([_]bool{ true, false }) |nax| {
+            for ([_]i32{ 32, 64, 128 }) |gs| {
+                for ([_]i32{ 2, 3, 4, 5, 6, 8 }) |bits| {
+                    var c = base;
+                    c.supports_nax = nax;
+                    c.group_size = gs;
+                    c.bits = bits;
+                    const r = sr.routeGatherQmm(c);
+                    try std.testing.expect(r == .rhs);
+                    try std.testing.expectEqual(nax, r.rhs.use_nax);
+                }
             }
         }
         var bad_bits = base;
@@ -12166,7 +12217,7 @@ test "stock_route (#579 slice 3): sorted bf16 affine gather_qmm route conditions
         var b16 = base;
         b16.e = 4;
         b16.b = 16;
-        try std.testing.expect(sr.routeGatherQmm(b16) == .rhs_nax);
+        try std.testing.expect(sr.routeGatherQmm(b16) == .rhs);
 
         // B/E < 4 (e.g., small sorted batch on 256 experts: B=64, E=256 -> B/E = 0 < 4)
         var small_batch = base;
@@ -12181,13 +12232,9 @@ test "stock_route (#579 slice 3): sorted bf16 affine gather_qmm route conditions
         var be4 = base;
         be4.e = 16;
         be4.b = 64; // 64 / 16 = 4 >= 4
-        try std.testing.expect(sr.routeGatherQmm(be4) == .rhs_nax);
+        try std.testing.expect(sr.routeGatherQmm(be4) == .rhs);
 
-        // Non-NAX, M > 1, non-transposed, non-bf16 stay on legacy_fallback in slice 3.
-        var no_nax = base;
-        no_nax.supports_nax = false;
-        try std.testing.expect(sr.routeGatherQmm(no_nax) == .legacy_fallback);
-
+        // M > 1, non-transposed, non-bf16 stay on legacy_fallback in slice 3.
         var m2 = base;
         m2.m = 2;
         try std.testing.expect(sr.routeGatherQmm(m2) == .legacy_fallback);

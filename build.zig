@@ -381,6 +381,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     _ = flatten_gather.addDepFileOutputArg("quickgroup_gather.d");
     for ([_][]const u8{
         "packages/groups/gather/kernels/qs_mlx_gather_offsets.metal",
+        "packages/groups/gather/kernels/qs_mlx_quantized_gather.metal",
         "packages/groups/gather/kernels/qs_mlx_quantized_gather_nax.metal",
     }) |wrapper| {
         flatten_gather.addFileArg(b.path(wrapper));

@@ -73,6 +73,7 @@ pub const UnitId = enum {
     kg_fusion_moe_group_dedup,
     kg_fusion_head_pick,
     kg_gather_offsets,
+    kg_gather_quantized,
     kg_gather_quantized_nax,
 };
 
@@ -414,6 +415,13 @@ pub const static_units = [_]Unit{
         .id = .kg_gather_offsets,
         .name = "qs_mlx_gather_offsets.metal",
         .source = kg_gather_msl.qs_mlx_gather_offsets,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_gather_quantized,
+        .name = "qs_mlx_quantized_gather.metal",
+        .source = kg_gather_msl.qs_mlx_quantized_gather,
         .modes = &.{.mlx_safe},
         .metal_std = .metal3_2,
     },

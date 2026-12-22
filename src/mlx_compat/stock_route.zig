@@ -2,9 +2,10 @@
 //! Single route owner for stock MLX 0.33.0 matmul-family kernel selection (`#579` route-class).
 //!
 //! Slice 3 (sorted bf16 affine `gather_qmm`): line-by-line transliteration of stock MLX v0.33.0's
-//! `ops.cpp:5962-5963` (`right_sorted`) and `backend/metal/quantized.cpp:2754, 2273-2274, 2117-2254`
-//! (`GatherQMM::eval_gpu` -> `gather_qmm_rhs` -> `gather_qmm_rhs_nax`), keyed on `(mode, dtype, bits)`.
-//! `mlx_gather_qmm` calls `routeGatherQmm` + `encodeGatherQmmRhsNax`; nothing else selects or encodes
+//! `ops.cpp:5962-5963` (`right_sorted`) and `backend/metal/quantized.cpp:2754, 2273-2395, 2117-2254`
+//! (`GatherQMM::eval_gpu` -> `gather_qmm_rhs` -> `gather_qmm_rhs_nax` on NAX GPUs, or
+//! `affine_gather_qmm_rhs` on non-NAX GPUs), keyed on `(mode, dtype, bits)`.
+//! `mlx_gather_qmm` calls `routeGatherQmm` + `encodeGatherQmmRhs`; nothing else selects or encodes
 //! the sorted grouped gather_qmm kernel.
 
 const std = @import("std");
@@ -92,10 +93,11 @@ pub const KernelName = struct {
     }
 };
 
-pub const RhsNaxPlan = struct {
+pub const RhsPlan = struct {
     unit: metal_units.UnitId,
     offsets_unit: metal_units.UnitId,
     math_mode: root.MathMode,
+    use_nax: bool,
     bm: i32,
     bn: i32,
     bk: i32,
@@ -105,38 +107,40 @@ pub const RhsNaxPlan = struct {
     align_k: bool,
     kernel_name: KernelName,
 
-    /// Function constants declared by `affine_gather_qmm_rhs_nax` (`quantized.cpp:2195-2198`):
+    /// Function constants declared by `affine_gather_qmm_rhs{,_nax}` (`quantized.cpp:2195-2198, 2348-2351`):
     /// `align_N` at index 201 and `align_K` at index 202.
-    pub fn fnConstants(self: RhsNaxPlan) root.FnConstants {
+    pub fn fnConstants(self: RhsPlan) root.FnConstants {
         var fc: root.FnConstants = .{};
         fc.putBool(201, self.align_n) catch unreachable;
         fc.putBool(202, self.align_k) catch unreachable;
         return fc;
     }
 
-    /// `grid_dims.x = ceil(N / bn)` (`quantized.cpp:2235`).
-    pub fn tilesN(self: RhsNaxPlan, n: i32) u32 {
+    /// `grid_dims.x = ceil(N / bn)` (`quantized.cpp:2235, 2394`).
+    pub fn tilesN(self: RhsPlan, n: i32) u32 {
         return @intCast(@divTrunc(n + self.bn - 1, self.bn));
     }
 
-    /// `grid_dims.y = min(M, ceil(M / bm) + E - 1)` (`quantized.cpp:2235`).
-    pub fn tilesM(self: RhsNaxPlan, m_rows: i32, e: i32) u32 {
+    /// `grid_dims.y = min(M, ceil(M / bm) + E - 1)` (`quantized.cpp:2235, 2394`).
+    pub fn tilesM(self: RhsPlan, m_rows: i32, e: i32) u32 {
         const by_tile = @divTrunc(m_rows + self.bm - 1, self.bm) + e - 1;
         return @intCast(@min(m_rows, by_tile));
     }
 };
 
 pub const GatherQmmRoute = union(enum) {
-    rhs_nax: RhsNaxPlan,
-    /// Unsorted, non-NAX, below `B >= 16` / `B/E >= 4`, `M != 1`, non-bf16, or non-transposed
+    /// Stock `gather_qmm_rhs`: `affine_gather_qmm_rhs_nax` on NAX GPUs (`use_nax == true`) or
+    /// `affine_gather_qmm_rhs` on non-NAX GPUs (`use_nax == false`).
+    rhs: RhsPlan,
+    /// Unsorted, below `B >= 16` / `B/E >= 4`, `M != 1`, non-bf16, or non-transposed
     /// routes stay on the existing path in this slice.
     legacy_fallback,
 };
 
-/// Implementation-table lookup keyed on `(mode, dtype, bits)` for sorted `gather_qmm_rhs_nax`.
-/// Returns true iff the vendored stock MLX 0.33.0 unit (`packages/groups/gather/`) instantiates
+/// Implementation-table lookup keyed on `(mode, dtype, bits)` for sorted `gather_qmm_rhs{,_nax}`.
+/// Returns true iff the vendored stock MLX 0.33.0 units (`packages/groups/gather/`) instantiate
 /// this `(mode, dtype, bits, group_size, transpose)` specialization.
-fn tableHasSortedRhsNax(key: GatherQmmKey, group_size: i32, transpose: bool) bool {
+fn tableHasSortedRhs(key: GatherQmmKey, group_size: i32, transpose: bool) bool {
     if (!transpose) return false;
     if (group_size != 32 and group_size != 64 and group_size != 128) return false;
     return switch (key.mode) {
@@ -154,9 +158,10 @@ fn tableHasSortedRhsNax(key: GatherQmmKey, group_size: i32, transpose: bool) boo
 /// - `ops.cpp:5963`: `right_sorted = sorted_indices && !lhs_indices` (deliberate fallback in this
 ///   slice when `rhs_indices` is absent; stock fills an arange over `w`'s batch).
 /// - `quantized.cpp:2754`: `M == 1 && B >= 16 && right_sorted && B / E >= 4` -> `gather_qmm_rhs`.
-/// - `quantized.cpp:2273-2274`: `is_nax_available() && (enable_tf32 || x.dtype != float32)` -> `gather_qmm_rhs_nax`.
-/// - `quantized.cpp:2169-2198`: `bm = (M / E < 64) ? 32 : 64`, `bn = 64`, `bk = 64`, `wm = 2`, `wn = 2`,
-///   `align_N = (N % bn) == 0` (fc 201), `align_K = (K % bk) == 0` (fc 202).
+/// - `quantized.cpp:2273-2274`: `is_nax_available() && (enable_tf32 || x.dtype != float32)` ->
+///   `gather_qmm_rhs_nax` (`bm = (M / E < 64) ? 32 : 64`, `bn = 64`, `bk = 64`, `wm = 2`, `wn = 2`),
+///   else `gather_qmm_rhs` (`bm = 16`, `bn = 32`, `bk = 32`, `wm = 1`, `wn = 2`).
+/// - Both paths bind `align_N = (N % bn) == 0` (fc 201) and `align_K = (K % bk) == 0` (fc 202).
 pub fn routeGatherQmm(call: GatherQmmCall) GatherQmmRoute {
     // ops.cpp:5963: stock checks `sorted_indices && !lhs_indices_`; requiring `has_rhs_indices` is
     // a deliberate fallback so omitted-rhs_indices calls stay on legacy_fallback in this slice.
@@ -165,40 +170,69 @@ pub fn routeGatherQmm(call: GatherQmmCall) GatherQmmRoute {
     if (call.m != 1 or call.b < 16 or !right_sorted or call.e <= 0 or @divTrunc(call.b, call.e) < 4) {
         return .legacy_fallback;
     }
-    // quantized.cpp:2273-2274: gather_qmm_rhs NAX dispatch
-    if (!call.supports_nax or (!call.enable_tf32 and call.dtype == .float32)) {
-        return .legacy_fallback;
-    }
     const key: GatherQmmKey = .{
         .mode = call.mode,
         .dtype = call.dtype,
         .bits = call.bits,
     };
-    if (!tableHasSortedRhsNax(key, call.group_size, call.transpose)) {
+    if (!tableHasSortedRhs(key, call.group_size, call.transpose)) {
         return .legacy_fallback;
     }
 
-    // quantized.cpp:2169-2174
-    const bm: i32 = if (@divTrunc(call.b, call.e) < 64) 32 else 64;
-    const bn: i32 = 64;
-    const bk: i32 = 64;
-    const wm: i32 = 2;
+    // quantized.cpp:2273-2274: NAX vs non-NAX dispatch inside gather_qmm_rhs
+    const use_nax = call.supports_nax and (call.enable_tf32 or call.dtype != .float32);
+    if (use_nax) {
+        // quantized.cpp:2169-2198
+        const bm: i32 = if (@divTrunc(call.b, call.e) < 64) 32 else 64;
+        const bn: i32 = 64;
+        const bk: i32 = 64;
+        const wm: i32 = 2;
+        const wn: i32 = 2;
+        const align_n = @rem(call.n, bn) == 0;
+        const align_k = @rem(call.k, bk) == 0;
+        const name = KernelName.print("affine_gather_qmm_rhs_nax_{s}_gs_{d}_b_{d}_hgs_0_t_{d}_bm_{d}_bn_{d}", .{
+            call.dtype.typeString(),
+            call.group_size,
+            call.bits,
+            @intFromBool(call.transpose),
+            bm,
+            bn,
+        });
+        return .{ .rhs = .{
+            .unit = .kg_gather_quantized_nax,
+            .offsets_unit = .kg_gather_offsets,
+            .math_mode = .mlx_safe,
+            .use_nax = true,
+            .bm = bm,
+            .bn = bn,
+            .bk = bk,
+            .wm = wm,
+            .wn = wn,
+            .align_n = align_n,
+            .align_k = align_k,
+            .kernel_name = name,
+        } };
+    }
+
+    // quantized.cpp:2324-2351: non-NAX affine_gather_qmm_rhs
+    const bm: i32 = 16;
+    const bn: i32 = 32;
+    const bk: i32 = 32;
+    const wm: i32 = 1;
     const wn: i32 = 2;
     const align_n = @rem(call.n, bn) == 0;
     const align_k = @rem(call.k, bk) == 0;
-    const name = KernelName.print("affine_gather_qmm_rhs_nax_{s}_gs_{d}_b_{d}_hgs_0_t_{d}_bm_{d}_bn_{d}", .{
+    const name = KernelName.print("affine_gather_qmm_rhs_{s}_gs_{d}_b_{d}_hgs_0_t_{d}", .{
         call.dtype.typeString(),
         call.group_size,
         call.bits,
         @intFromBool(call.transpose),
-        bm,
-        bn,
     });
-
-    return .{ .rhs_nax = .{
-        .unit = .kg_gather_quantized_nax,
+    return .{ .rhs = .{
+        .unit = .kg_gather_quantized,
         .offsets_unit = .kg_gather_offsets,
         .math_mode = .mlx_safe,
+        .use_nax = false,
         .bm = bm,
         .bn = bn,
         .bk = bk,
@@ -261,9 +295,9 @@ const gather_offsets_contract: op_contract.OpContract(
     .dims = gatherOffsetsDims,
 };
 
-const GatherRhsNaxArg = enum { x, w, scales, biases, offsets, y_out };
-const GatherRhsNaxRoute = enum { rhs_nax_bf16 };
-const GatherRhsNaxDims = struct { m_rows: u32, n: u32, k: u32, e: u32 };
+const GatherRhsArg = enum { x, w, scales, biases, offsets, y_out };
+const GatherRhsRoute = enum { rhs_nax_bf16, rhs_bf16 };
+const GatherRhsDims = struct { m_rows: u32, n: u32, k: u32, e: u32 };
 
 const RHS_NAX_BF16_KERNELS: [36][:0]const u8 = blk: {
     const group_sizes = [_]i32{ 32, 64, 128 };
@@ -285,10 +319,27 @@ const RHS_NAX_BF16_KERNELS: [36][:0]const u8 = blk: {
     break :blk out;
 };
 
-fn gatherRhsNaxDims(
-    facts: *const op_contract.Facts(GatherRhsNaxArg),
-    extra: GatherRhsNaxDims,
-) op_contract.Error!op_contract.Need(GatherRhsNaxArg, GatherRhsNaxDims) {
+const RHS_BF16_KERNELS: [18][:0]const u8 = blk: {
+    const group_sizes = [_]i32{ 32, 64, 128 };
+    const bits_list = [_]i32{ 2, 3, 4, 5, 6, 8 };
+    var out: [18][:0]const u8 = undefined;
+    var i: usize = 0;
+    for (group_sizes) |gs| {
+        for (bits_list) |b| {
+            out[i] = std.fmt.comptimePrint(
+                "affine_gather_qmm_rhs_bfloat16_t_gs_{d}_b_{d}_hgs_0_t_1",
+                .{ gs, b },
+            );
+            i += 1;
+        }
+    }
+    break :blk out;
+};
+
+fn gatherRhsDims(
+    facts: *const op_contract.Facts(GatherRhsArg),
+    extra: GatherRhsDims,
+) op_contract.Error!op_contract.Need(GatherRhsArg, GatherRhsDims) {
     if (extra.m_rows == 0 or extra.n == 0 or extra.k == 0 or extra.e == 0) return error.InvalidShape;
     return .{
         .dims = extra,
@@ -303,11 +354,11 @@ fn gatherRhsNaxDims(
     };
 }
 
-const gather_rhs_nax_contract: op_contract.OpContract(
-    GatherRhsNaxArg,
-    GatherRhsNaxRoute,
-    GatherRhsNaxDims,
-    GatherRhsNaxDims,
+const gather_rhs_contract: op_contract.OpContract(
+    GatherRhsArg,
+    GatherRhsRoute,
+    GatherRhsDims,
+    GatherRhsDims,
 ) = .{
     .args = .init(.{
         .x = .{
@@ -316,7 +367,7 @@ const gather_rhs_nax_contract: op_contract.OpContract(
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
             .dtype_as = null,
-            .layout = .init(.{ .rhs_nax_bf16 = .row_contiguous }),
+            .layout = .init(.{ .rhs_nax_bf16 = .row_contiguous, .rhs_bf16 = .row_contiguous }),
             .extent = .exact,
             .in_place_with = null,
         },
@@ -326,7 +377,7 @@ const gather_rhs_nax_contract: op_contract.OpContract(
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.uint32),
             .dtype_as = null,
-            .layout = .init(.{ .rhs_nax_bf16 = .row_contiguous }),
+            .layout = .init(.{ .rhs_nax_bf16 = .row_contiguous, .rhs_bf16 = .row_contiguous }),
             .extent = .exact,
             .in_place_with = null,
         },
@@ -336,7 +387,7 @@ const gather_rhs_nax_contract: op_contract.OpContract(
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
             .dtype_as = null,
-            .layout = .init(.{ .rhs_nax_bf16 = .row_contiguous }),
+            .layout = .init(.{ .rhs_nax_bf16 = .row_contiguous, .rhs_bf16 = .row_contiguous }),
             .extent = .exact,
             .in_place_with = null,
         },
@@ -346,7 +397,7 @@ const gather_rhs_nax_contract: op_contract.OpContract(
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
             .dtype_as = null,
-            .layout = .init(.{ .rhs_nax_bf16 = .row_contiguous }),
+            .layout = .init(.{ .rhs_nax_bf16 = .row_contiguous, .rhs_bf16 = .row_contiguous }),
             .extent = .exact,
             .in_place_with = null,
         },
@@ -356,7 +407,7 @@ const gather_rhs_nax_contract: op_contract.OpContract(
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.int32),
             .dtype_as = null,
-            .layout = .init(.{ .rhs_nax_bf16 = .row_contiguous }),
+            .layout = .init(.{ .rhs_nax_bf16 = .row_contiguous, .rhs_bf16 = .row_contiguous }),
             .extent = .exact,
             .in_place_with = null,
         },
@@ -366,21 +417,25 @@ const gather_rhs_nax_contract: op_contract.OpContract(
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
             .dtype_as = null,
-            .layout = .init(.{ .rhs_nax_bf16 = .row_contiguous }),
+            .layout = .init(.{ .rhs_nax_bf16 = .row_contiguous, .rhs_bf16 = .row_contiguous }),
             .extent = .exact,
             .in_place_with = null,
         },
     }),
-    .kernels = .init(.{ .rhs_nax_bf16 = &RHS_NAX_BF16_KERNELS }),
-    .dims = gatherRhsNaxDims,
+    .kernels = .init(.{
+        .rhs_nax_bf16 = &RHS_NAX_BF16_KERNELS,
+        .rhs_bf16 = &RHS_BF16_KERNELS,
+    }),
+    .dims = gatherRhsDims,
 };
 
 /// Encodes `gather_mm_offsets` (`matmul.cpp:2335-2355`) followed by `affine_gather_qmm_rhs_nax`
-/// (`quantized.cpp:2211-2253`) compiled through the `#928` function-constant specialization slot.
-pub fn encodeGatherQmmRhsNax(
+/// (NAX, `quantized.cpp:2211-2253`) or `affine_gather_qmm_rhs` (non-NAX, `quantized.cpp:2371-2413`)
+/// compiled through the `#928` function-constant specialization slot.
+pub fn encodeGatherQmmRhs(
     ctx: *root.Context,
     enc: *ext.Encoder,
-    plan: RhsNaxPlan,
+    plan: RhsPlan,
     x: ext.Tensor,
     w: ext.Tensor,
     scales: ext.Tensor,
@@ -422,8 +477,9 @@ pub fn encodeGatherQmmRhsNax(
 
     enc.memoryBarrierBuffers();
 
-    // Pass 2: affine_gather_qmm_rhs_nax (quantized.cpp:2214-2253)
-    const rhs_facts: op_contract.Facts(GatherRhsNaxArg) = .init(.{
+    // Pass 2: affine_gather_qmm_rhs_nax (NAX) or affine_gather_qmm_rhs (non-NAX)
+    const rhs_route: GatherRhsRoute = if (plan.use_nax) .rhs_nax_bf16 else .rhs_bf16;
+    const rhs_facts: op_contract.Facts(GatherRhsArg) = .init(.{
         .x = x.facts(),
         .w = w.facts(),
         .scales = scales.facts(),
@@ -431,7 +487,7 @@ pub fn encodeGatherQmmRhsNax(
         .offsets = offsets_i32.facts(),
         .y_out = y_out.facts(),
     });
-    const rhs_v = try op_contract.validate(&gather_rhs_nax_contract, .rhs_nax_bf16, &rhs_facts, .{
+    const rhs_v = try op_contract.validate(&gather_rhs_contract, rhs_route, &rhs_facts, .{
         .m_rows = @intCast(m_rows),
         .n = @intCast(n),
         .k = @intCast(k),

@@ -11557,7 +11557,8 @@ pub fn mlx_gather_qmm(
     defer bb.release();
 
     // Route-class slice 3 (#579): single route owner selects stock MLX 0.33.0's grouped
-    // `affine_gather_qmm_rhs_nax` for sorted bf16 affine gather_qmm when stock's condition holds.
+    // `affine_gather_qmm_rhs_nax` (NAX) or `affine_gather_qmm_rhs` (non-NAX) for sorted bf16
+    // affine gather_qmm when stock's condition holds.
     if (gi.count > 0 and qd.n_len > 0) {
         if (stock_route.FloatDType.fromDType(qd.out_dtype)) |fdt| {
             const rt = getRuntime() catch return -1;
@@ -11578,7 +11579,7 @@ pub fn mlx_gather_qmm(
                 .supports_nax = rt.ctx.dev.info.supportsNax(),
             });
             switch (route) {
-                .rhs_nax => |plan| {
+                .rhs => |plan| {
                     // quantized.cpp:2139-2150: broadcast x with rhs_indices when batch counts differ.
                     // Deliberate divergence from stock quantized.cpp:2766 (which passes pre-broadcast
                     // M = x.size()/K and leaves remaining rows unwritten): we compute all B rows and
@@ -11610,7 +11611,7 @@ pub fn mlx_gather_qmm(
                             ctx: *root.Context,
                             enc: *ext.Encoder,
                             outs: []const *ArrayBox,
-                            pl: stock_route.RhsNaxPlan,
+                            pl: stock_route.RhsPlan,
                             xt: ext.Tensor,
                             wt_: ext.Tensor,
                             st: ext.Tensor,
@@ -11621,7 +11622,7 @@ pub fn mlx_gather_qmm(
                             k_d: i32,
                             e_d: i32,
                         ) ext.Error!void {
-                            try stock_route.encodeGatherQmmRhsNax(
+                            try stock_route.encodeGatherQmmRhs(
                                 ctx,
                                 enc,
                                 pl,
