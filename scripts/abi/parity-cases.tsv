@@ -488,6 +488,14 @@ binary.fedges.floor_divide.bfloat16	mlx_floor_divide	fedges_floor_divide	-	bfloa
 binary.fedges.remainder.float32	mlx_remainder	fedges_remainder	-	float32	24	-
 binary.fedges.remainder.float16	mlx_remainder	fedges_remainder	-	float16	24	-
 binary.fedges.remainder.bfloat16	mlx_remainder	fedges_remainder	-	bfloat16	24	-
+unary.fedges.sin.float32	mlx_sin	fedges_sin	-	float32	24	-
+unary.fedges.sin.float16	mlx_sin	fedges_sin	-	float16	24	-
+unary.fedges.sin.bfloat16	mlx_sin	fedges_sin	-	bfloat16	24	-
+unary.fedges.cos.float32	mlx_cos	fedges_cos	-	float32	24	-
+unary.fedges.cos.float16	mlx_cos	fedges_cos	-	float16	24	-
+unary.fedges.cos.bfloat16	mlx_cos	fedges_cos	-	bfloat16	24	-
+unary.edges.sin.int32	mlx_sin	edges_sin	-	int32	80	-
+unary.edges.cos.int32	mlx_cos	edges_cos	-	int32	80	-
 split.stack	mlx_vector_array_new+mlx_split+mlx_stack_axis+mlx_vector_array_free	split_stack	-	float32	2x17	23
 mlx_view	mlx_view	view	-	float32	2x17	23
 mlx_pad	mlx_array_new_float+mlx_pad	pad	-	float32	2x17	23
