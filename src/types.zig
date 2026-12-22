@@ -41,6 +41,7 @@ pub const Error = error{
     FunctionNotFound,
     PluginLoadFailed,
     PluginAbiMismatch,
+    UnknownBackendLibrary,
     PluginOpFailed,
     Frozen,
     NotFrozen,
