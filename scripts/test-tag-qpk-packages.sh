@@ -759,5 +759,109 @@ else
   fail "T14 mixed monorepo --check" "rc=$rc_mix out=$out_mix"
 fi
 
+# T15a (Red test): package with a ../ path in build.zig.zon is refused by qpk publish --check.
+R_ZON_ESC="$TMP/repo-zon-escape"
+make_monorepo "$R_ZON_ESC"
+cat > "$R_ZON_ESC/packages/pkg-a/build.zig" <<'ZIG'
+const std = @import("std");
+pub fn build(b: *std.Build) void { _ = b; }
+ZIG
+cat > "$R_ZON_ESC/packages/pkg-a/build.zig.zon" <<'ZON'
+.{
+    .name = .pkg_a,
+    .version = "0.1.0",
+    .paths = .{ "build.zig", "build.zig.zon" },
+    .dependencies = .{
+        .sibling = .{ .path = "../pkg-b" },
+    },
+}
+ZON
+git_f "$R_ZON_ESC" add -A && git_f "$R_ZON_ESC" commit -qm "zon parent escape"
+rc_15a=0; out_15a="$(cd "$R_ZON_ESC" && "$QPK_BIN" publish --check 2>&1)" || rc_15a=$?
+if [ "$rc_15a" -ne 0 ] \
+   && grep -Fq "build.zig.zon contains path escaping package directory ('../pkg-b')" <<< "$out_15a" \
+   && grep -Fq "NotStandalone" <<< "$out_15a" \
+   && assert_zero_tags "T15a zon ../ escape" "$R_ZON_ESC"; then
+  pass "T15a standalone gate refuses ../ path in build.zig.zon"
+else
+  fail "T15a zon ../ escape" "rc=$rc_15a out=$out_15a"
+fi
+
+# T15b: package whose manifest invokes `zig build` without a build.zig in its folder is refused.
+R_NO_BZ="$TMP/repo-no-build-zig"
+make_monorepo "$R_NO_BZ"
+cat >> "$R_NO_BZ/packages/pkg-a/quickpack.yaml" <<'YAML'
+scripts:
+  build: zig build -Doptimize=ReleaseFast
+YAML
+git_f "$R_NO_BZ" add -A && git_f "$R_NO_BZ" commit -qm "zig build without build.zig"
+rc_15b=0; out_15b="$(cd "$R_NO_BZ" && "$QPK_BIN" publish --check 2>&1)" || rc_15b=$?
+if [ "$rc_15b" -ne 0 ] \
+   && grep -Fq "manifest runs 'zig build' without a build.zig" <<< "$out_15b" \
+   && assert_zero_tags "T15b missing build.zig" "$R_NO_BZ"; then
+  pass "T15b standalone gate refuses zig build script without build.zig"
+else
+  fail "T15b missing build.zig" "rc=$rc_15b out=$out_15b"
+fi
+
+# T15c: package whose build.zig fails when built in isolation is refused; valid standalone build.zig passes.
+R_ISO_FAIL="$TMP/repo-iso-fail"
+make_monorepo "$R_ISO_FAIL"
+cat > "$R_ISO_FAIL/packages/pkg-a/build.zig" <<'ZIG'
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const mod = b.createModule(.{
+        .root_source_file = b.path("missing_root.zig"),
+        .target = b.graph.host,
+    });
+    const lib = b.addLibrary(.{ .name = "broken", .linkage = .static, .root_module = mod });
+    b.installArtifact(lib);
+}
+ZIG
+git_f "$R_ISO_FAIL" add -A && git_f "$R_ISO_FAIL" commit -qm "broken standalone build.zig"
+rc_15c=0; out_15c="$(cd "$R_ISO_FAIL" && "$QPK_BIN" publish --check 2>&1)" || rc_15c=$?
+if [ "$rc_15c" -ne 0 ] \
+   && grep -Fq "isolated standalone 'zig build' failed" <<< "$out_15c" \
+   && assert_zero_tags "T15c broken isolated build" "$R_ISO_FAIL"; then
+  pass "T15c standalone gate refuses build.zig that fails isolated zig build"
+else
+  fail "T15c broken isolated build" "rc=$rc_15c out=$out_15c"
+fi
+
+R_ISO_OK="$TMP/repo-iso-ok"
+make_monorepo "$R_ISO_OK"
+cat > "$R_ISO_OK/packages/pkg-a/root.zig" <<'ZIG'
+pub fn answer() u32 { return 42; }
+ZIG
+cat > "$R_ISO_OK/packages/pkg-a/build.zig" <<'ZIG'
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const mod = b.createModule(.{
+        .root_source_file = b.path("root.zig"),
+        .target = b.graph.host,
+    });
+    const lib = b.addLibrary(.{ .name = "ok_pkg", .linkage = .static, .root_module = mod });
+    b.installArtifact(lib);
+}
+ZIG
+cat > "$R_ISO_OK/packages/pkg-a/build.zig.zon" <<'ZON'
+.{
+    .name = .pkg_a,
+    .version = "0.1.0",
+    .fingerprint = 0x99d9aa202ce8f2de,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{ "build.zig", "build.zig.zon", "root.zig" },
+    .dependencies = .{},
+}
+ZON
+git_f "$R_ISO_OK" add -A && git_f "$R_ISO_OK" commit -qm "valid standalone build.zig"
+rc_15d=0; out_15d="$(cd "$R_ISO_OK" && "$QPK_BIN" publish --check 2>&1)" || rc_15d=$?
+if [ "$rc_15d" -eq 0 ] \
+   && grep -Fq "ok pkg-a@0.1.0 (packages/pkg-a)" <<< "$out_15d"; then
+  pass "T15d standalone gate accepts valid standalone build.zig + build.zig.zon"
+else
+  fail "T15d valid standalone build" "rc=$rc_15d out=$out_15d"
+fi
+
 echo "tag-qpk-packages tests: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]
