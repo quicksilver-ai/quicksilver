@@ -442,6 +442,9 @@ pub const SlotPool = struct {
         const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase != .prefilling) return Error.InvalidTransition;
         if (s.kv_pages.items.len > 0 or cached_tokens > s.prompt_len) return Error.InvalidConfig;
+        if (!self.cfg.state_kinds.hasRecurrent() and ssm_checkpoint_handle != 0) {
+            return Error.InvalidConfig;
+        }
         if (self.cfg.state_kinds.hasRecurrent() and cached_tokens > 0 and ssm_checkpoint_handle == 0) {
             return Error.InvalidConfig;
         }
@@ -501,6 +504,7 @@ pub const SlotPool = struct {
     pub fn recordSsmCheckpoint(self: *SlotPool, handle: Handle, token_pos: u32, state_handle: u64) Error!void {
         const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase == .free) return Error.InvalidTransition;
+        if (!self.cfg.state_kinds.hasRecurrent() and state_handle != 0) return Error.InvalidConfig;
 
         s.ssm_state_handle = state_handle;
         if (state_handle == 0) return;
@@ -531,6 +535,7 @@ pub const SlotPool = struct {
     pub fn advancePrefill(self: *SlotPool, handle: Handle, tokens_processed: u32, ssm_handle: u64) Error!void {
         const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase != .prefilling) return Error.InvalidTransition;
+        if (!self.cfg.state_kinds.hasRecurrent() and ssm_handle != 0) return Error.InvalidConfig;
 
         const new_pre = @min(s.prompt_len, s.prefilled_tokens +| tokens_processed);
         _ = try self.ensurePagesForLen(handle, new_pre);
@@ -550,6 +555,7 @@ pub const SlotPool = struct {
     ) Error!void {
         const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase != .decoding) return Error.InvalidTransition;
+        if (!self.cfg.state_kinds.hasRecurrent() and ssm_handle != 0) return Error.InvalidConfig;
 
         const target_kv_len = s.kv_len +| @as(u32, @intCast(new_tokens.len));
         // Reserve CPU buffers before allocating physical KV pages so OOM is atomic.

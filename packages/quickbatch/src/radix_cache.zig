@@ -503,6 +503,9 @@ pub const RadixPrefixCache = struct {
         page_ids: []const u32,
         ssm_checkpoint_id: u64,
     ) Error!InsertResult {
+        if (!self.state_kinds.hasRecurrent() and ssm_checkpoint_id != 0) {
+            return Error.InvalidConfig;
+        }
         const ps: usize = self.page_size;
         const full_pages = @min(tokens.len / ps, page_ids.len);
         if (full_pages == 0) return .{};

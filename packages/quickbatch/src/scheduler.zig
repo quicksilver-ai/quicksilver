@@ -134,8 +134,8 @@ pub const SchedulerConfig = extern struct {
     radix_max_bytes: u64 = 0,
     /// Declared model state kinds (required; no default; `.attention_only` or `.hybrid`, #1023).
     state_kinds: StateKinds,
-    /// Pinned C ABI version (must match `QB_ABI_VERSION = 3`).
-    abi_version: u32 = 3,
+    /// Pinned C ABI version (populated by `qb_scheduler_config_default` and checked once in `c_abi.zig`).
+    abi_version: u32 = 0,
 };
 
 pub const SubmitRequest = struct {
@@ -235,7 +235,7 @@ pub const Scheduler = struct {
     decode_spent_ns: u64 = 0,
 
     pub fn init(allocator: Allocator, cfg: SchedulerConfig) Error!Scheduler {
-        if (cfg.abi_version != 3 or !cfg.state_kinds.isValid() or
+        if (!cfg.state_kinds.isValid() or
             cfg.max_batch_size == 0 or cfg.max_batch_size > MAX_BATCH_SIZE or
             cfg.total_kv_pages == 0 or cfg.page_size == 0 or
             cfg.max_prefill_chunk_tokens == 0 or cfg.interleave_prefill_chunk_tokens == 0 or
@@ -996,6 +996,7 @@ pub const Scheduler = struct {
 
         self.slot_pool.advancePrefill(slot_handle, tokens_processed, ssm_handle) catch |err| return switch (err) {
             error.StaleHandle => Error.StaleHandle,
+            error.InvalidConfig => Error.InvalidConfig,
             error.OutOfKvPages => Error.OutOfKvPages,
             error.OutOfMemory => Error.OutOfMemory,
             else => Error.InvalidPhase,
@@ -1037,6 +1038,7 @@ pub const Scheduler = struct {
 
         self.slot_pool.appendDecodedTokens(slot_handle, accepted_tokens, ssm_handle) catch |err| return switch (err) {
             error.StaleHandle => Error.StaleHandle,
+            error.InvalidConfig => Error.InvalidConfig,
             error.OutOfKvPages => Error.OutOfKvPages,
             error.OutOfMemory => Error.OutOfMemory,
             else => Error.InvalidPhase,

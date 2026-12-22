@@ -1415,10 +1415,12 @@ test "quickbatch (#1023): unrelated SSM entry in cache must never alter another 
     var out_a: [4]u32 = undefined;
     const m_alone = cache_alone.matchPrefix(&p12, &out_a);
 
+    // Attention-only cache: attempting to insert an unrelated SSM=77 entry is refused with InvalidConfig,
+    // and the existing 12-token prefix still restores all 12 tokens unchanged.
     var cache_with_ssm = try qb.RadixPrefixCache.initWithConfig(std.testing.allocator, 4, 1024, 0, .attention_only);
     defer cache_with_ssm.deinit();
     _ = try cache_with_ssm.insertPrefix(&p12, &.{ 10, 11, 12 });
-    _ = try cache_with_ssm.insertPrefixWithSsm(&unrelated, &.{20}, 77);
+    try std.testing.expectError(qb.radix_cache.Error.InvalidConfig, cache_with_ssm.insertPrefixWithSsm(&unrelated, &.{20}, 77));
     var out_b: [4]u32 = undefined;
     const m_with_ssm = cache_with_ssm.matchPrefix(&p12, &out_b);
 
@@ -1440,4 +1442,95 @@ test "quickbatch (#1023): unrelated SSM entry in cache must never alter another 
 
     try std.testing.expectEqual(@as(u32, 0), mh_alone.matched_tokens);
     try std.testing.expectEqual(mh_alone.matched_tokens, mh_with_ssm.matched_tokens);
+}
+
+test "quickbatch (#1023): attention_only refuses non-zero SSM ids on all 4 entry points; hybrid attachPrefixPages refuses ssm=0" {
+    const a = std.testing.allocator;
+    const p4 = [_]i32{ 1, 2, 3, 4 };
+
+    // 1. attention_only refuses non-zero SSM id on all 4 entry points (+ Scheduler + C ABI).
+    var cache = try qb.RadixPrefixCache.initWithConfig(a, 4, 1024, 0, .attention_only);
+    defer cache.deinit();
+    try std.testing.expectError(qb.radix_cache.Error.InvalidConfig, cache.insertPrefixWithSsm(&p4, &.{10}, 77));
+    try std.testing.expectEqual(@as(usize, 0), cache.cachedPageCount());
+
+    var pool = try qb.SlotPool.init(a, .{
+        .max_slots = 4,
+        .total_pages = 16,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
+    });
+    defer pool.deinit();
+
+    const pid = try pool.allocPage();
+    defer pool.releasePage(pid) catch {};
+    const h = try pool.acquire(1, &p4, 8, 1, 0);
+    // Entry point 2: attachPrefixPages with ssm != 0 on attention_only -> InvalidConfig (atomic).
+    try std.testing.expectError(qb.slot_pool.Error.InvalidConfig, pool.attachPrefixPages(h, &.{pid}, 4, Handle.invalid, 0xA001));
+    try std.testing.expectEqual(@as(u32, 0), (try pool.getConst(h)).kv_len);
+    try std.testing.expectEqual(@as(u32, 1), pool.pageRefCount(pid));
+    // Entry point 3: advancePrefill with ssm != 0 on attention_only -> InvalidConfig (atomic).
+    try std.testing.expectError(qb.slot_pool.Error.InvalidConfig, pool.advancePrefill(h, 4, 0xC001));
+    try std.testing.expectEqual(@as(u32, 0), (try pool.getConst(h)).kv_len);
+    // Valid attention_only prefill (ssm == 0), then transition to decoding.
+    try pool.advancePrefill(h, 4, 0);
+    try pool.transition(h, .decoding);
+    // Entry point 4: appendDecodedTokens with ssm != 0 on attention_only -> InvalidConfig (atomic).
+    try std.testing.expectError(qb.slot_pool.Error.InvalidConfig, pool.appendDecodedTokens(h, &.{5}, 0xD001));
+    try std.testing.expectEqual(@as(u32, 4), (try pool.getConst(h)).kv_len);
+    try pool.releaseImmediate(h);
+
+    // Scheduler commitPrefill / commitDecode map InvalidConfig (never InvalidPhase) on attention_only.
+    var sched = try qb.Scheduler.init(a, .{
+        .max_batch_size = 2,
+        .total_kv_pages = 16,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .max_prefill_chunk_tokens = 64,
+        .interleave_prefill_chunk_tokens = 64,
+        .state_kinds = .attention_only,
+    });
+    defer sched.deinit();
+    try sched.submit(.{ .request_id = 1, .prompt_tokens = &p4, .max_new_tokens = 4 });
+    const pre = try sched.planNextStep();
+    const sh = pre.items[0].slot_handle;
+    try std.testing.expectError(qb.scheduler.Error.InvalidConfig, sched.commitPrefill(sh, 4, 0x55));
+    try sched.commitPrefill(sh, 4, 0);
+    const dec = try sched.planNextStep();
+    try std.testing.expectError(qb.scheduler.Error.InvalidConfig, sched.commitDecode(dec.items[0].slot_handle, &.{9}, false, 0x66));
+    try std.testing.expect(sched.cancel(1));
+
+    // C ABI maps attention_only non-zero SSM id to QB_ERR_INVALID_ARG.
+    const rc = c_abi.qb_radix_create(4, 1024, 0, c_abi.QB_STATE_ATTENTION_ONLY) orelse return error.TestUnexpectedResult;
+    defer c_abi.qb_radix_destroy(rc);
+    const pids1 = [_]u32{10};
+    try std.testing.expectEqual(c_abi.QB_ERR_INVALID_ARG, c_abi.qb_radix_insert(rc, &p4, 4, &pids1, 1, 77, null));
+    const sp = c_abi.qb_slot_pool_create(2, 16, 4, 1024, c_abi.QB_STATE_ATTENTION_ONLY) orelse return error.TestUnexpectedResult;
+    defer c_abi.qb_slot_pool_destroy(sp);
+    var csh: u64 = c_abi.QB_HANDLE_INVALID;
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_acquire(sp, 1, &p4, 4, 4, 1, 0, &csh));
+    try std.testing.expectEqual(c_abi.QB_ERR_INVALID_ARG, c_abi.qb_slot_advance_prefill(sp, csh, 4, 0xC001));
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_advance_prefill(sp, csh, 4, 0));
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_transition(sp, csh, @intFromEnum(qb.SlotPhase.decoding)));
+    const tok5 = [_]i32{5};
+    try std.testing.expectEqual(c_abi.QB_ERR_INVALID_ARG, c_abi.qb_slot_append_tokens(sp, csh, &tok5, 1, 0xD001));
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_release(sp, csh));
+
+    // 2. Hybrid attachPrefixPages refuses cached_tokens > 0 with ssm_checkpoint_handle == 0 (design test 4).
+    var hpool = try qb.SlotPool.init(a, .{
+        .max_slots = 2,
+        .total_pages = 16,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .state_kinds = .hybrid,
+    });
+    defer hpool.deinit();
+    const hpid = try hpool.allocPage();
+    defer hpool.releasePage(hpid) catch {};
+    const hh = try hpool.acquire(2, &p4, 8, 1, 0);
+    try std.testing.expectError(qb.slot_pool.Error.InvalidConfig, hpool.attachPrefixPages(hh, &.{hpid}, 4, Handle.invalid, 0));
+    try std.testing.expectEqual(@as(u32, 0), (try hpool.getConst(hh)).kv_len);
+    try std.testing.expectEqual(@as(u32, 1), hpool.pageRefCount(hpid));
+    try hpool.releaseImmediate(hh);
 }
