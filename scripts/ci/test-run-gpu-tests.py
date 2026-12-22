@@ -455,28 +455,42 @@ class RunGpuTestsUnit(unittest.TestCase):
 
     def test_ci_wires_verify_readonly_inputs_gates(self) -> None:
         ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        # Scope check to the `build-and-test-macos` job body.
-        m_job = re.search(
-            r"(?ms)^  build-and-test-macos:\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n|\Z)",
-            ci_text,
-        )
-        self.assertIsNotNone(m_job, "build-and-test-macos job missing from ci.yml")
-        assert m_job is not None
-        job_body = m_job.group(1)
 
-        # 1. Headless unit tests + zigcheck with -Dverify-readonly-inputs=true.
+        def extract_job_body(job_id: str) -> str:
+            m = re.search(
+                rf"(?ms)^  {re.escape(job_id)}:\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n|\Z)",
+                ci_text,
+            )
+            self.assertIsNotNone(m, f"{job_id} job missing from ci.yml")
+            assert m is not None
+            return m.group(1)
+
+        # 0. Required `build-and-test-macos` aggregator must gate on both `macos-cpu` and `macos-gpu`.
+        agg_body = extract_job_body("build-and-test-macos")
+        m_needs = re.search(r"(?m)^\s+needs:\s*\[([^\]]+)\]", agg_body)
+        self.assertIsNotNone(m_needs, "build-and-test-macos must declare needs list")
+        assert m_needs is not None
+        agg_needs = {tok.strip() for tok in m_needs.group(1).split(",")}
+        self.assertTrue(
+            {"macos-cpu", "macos-gpu"}.issubset(agg_needs),
+            f"build-and-test-macos needs must include macos-cpu and macos-gpu, got {sorted(agg_needs)}",
+        )
+
+        # 1. Headless unit tests + zigcheck with -Dverify-readonly-inputs=true in `macos-cpu`.
+        cpu_body = extract_job_body("macos-cpu")
         self.assertRegex(
-            job_body,
+            cpu_body,
             r"zig build test zigcheck[^\n]*-Dprecompile-metal=false[^\n]*-Dverify-readonly-inputs=true",
-            "ci.yml build-and-test-macos must run zig build test zigcheck -Dprecompile-metal=false -Dverify-readonly-inputs=true",
+            "ci.yml macos-cpu must run zig build test zigcheck -Dprecompile-metal=false -Dverify-readonly-inputs=true",
         )
 
-        # 2. GPU read-only input verification build + run-gpu-tests.py enforcement.
-        joined = re.sub(r"\\\n\s*", " ", job_body)
+        # 2. GPU read-only input verification build + run-gpu-tests.py enforcement in `macos-gpu`.
+        gpu_body = extract_job_body("macos-gpu")
+        joined = re.sub(r"\\\n\s*", " ", gpu_body)
         self.assertRegex(
             joined,
             r"zig build gpu-test-build[^\n]*-Doptimize=ReleaseFast[^\n]*-Dprecompile-metal=true[^\n]*-Dverify-readonly-inputs=true",
-            "ci.yml build-and-test-macos must build gpu-test-build with ReleaseFast, -Dprecompile-metal=true, -Dverify-readonly-inputs=true",
+            "ci.yml macos-gpu must build gpu-test-build with ReleaseFast, -Dprecompile-metal=true, -Dverify-readonly-inputs=true",
         )
         verify_runner_lines = [
             line.strip()
