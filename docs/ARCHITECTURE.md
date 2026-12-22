@@ -1,6 +1,6 @@
 # Quicksilver Architecture and ABI Guide
 
-**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against c0412d31 on 2026-12-22 (the qpk recipe sentence against cc360cf3, the Determinism Rules against fd33ab65). It describes the code on main, not plans. "We" is the Quicksilver maintainers.
+**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against c0412d31 on 2026-12-22 (the qpk recipe sentence against cc360cf3, the Determinism Rules against fd33ab65). It describes the code on main, not plans. "We" is the Quicksilver maintainers. We checked the device configuration paragraph and the license and lock links in section 4 against b272be84 on 2026-12-22. We checked the backend shorthands and their refusals against b272be84 on 2026-12-22.
 
 ## Summary
 
@@ -29,14 +29,14 @@ The diagram names selected types only. The tables below give each layer's parts.
 
 #### Backend status
 
-This table is the one owner of backend status. The [project scope](EPIC.md#scope) says which backends are active. `BackendKind` names the kinds. `packages/quickdevice/src/backend_catalog.zig` owns the package names and whether `qpk add backend:<name>` accepts each one (`qpk_shorthand_supported`).
+This table is the one owner of backend status. The [project scope](EPIC.md#scope) says which backends are active. `BackendKind` names the kinds. `packages/quickdevice/src/backend_catalog.zig` owns the package names, the `qpk add` shorthands and whether qpk accepts each one (`qpk_shorthand_supported`). qpk refuses a shorthand marked "No" with `InvalidSpec`. It refuses the generic `backend:rdna` with `UnsupportedBackendRdna` (`parseShorthandSpec` in `packages/quickpack/src/manifest.zig`).
 
-| Kind | Package | Status on main | `qpk add` |
+| Kind | Package | Status on main | `qpk add` shorthand |
 | --- | --- | --- | --- |
-| `metal` | `quickmetal` | Live. Apple Metal 3.2 and Metal 4.x, including the Neural Accelerator (NAX) matrix units. Built into `libquicksilver`, and also builds as the plugin `libquickmetal.dylib` ([QuickMetal README](../packages/backends/quickmetal/README.md)). | Yes |
-| `cuda` | `quickcuda` | Partial, on 64-bit Linux and WSL (`src/backend/cuda.zig`). Device setup, streams, device and managed buffers, host and device copies, NVRTC compile and event creation work. Host-pinned buffers, zero-copy host wrap, function-constant compiles and the `mlx_safe` math mode return `UnsupportedOperation`. Command buffers cannot commit. `commitAsync` registers a completion handler first, and CUDA has none. So no kernel launch runs through the runtime (`src/encoder.zig`, `src/cuda_driver_test.zig`). The [QuickCUDA README](../packages/backends/quickcuda/README.md) lists the operations that select a CUDA kernel. | Yes |
-| `rdna4_hsa` | `quickrdna4` | Stub for direct AMD RDNA 4 HSA queues (`src/backend/rdna4_hsa.zig`). Device creation returns `UnsupportedOperation`. | No |
-| `hip` | `quickhip` | Stub for AMD ROCm/HIP (`src/backend/hip.zig`). Device creation returns `UnsupportedOperation`. | No |
+| `metal` | `quickmetal` | Live. Apple Metal 3.2 and Metal 4.x, including the Neural Accelerator (NAX) matrix units. Built into `libquicksilver`, and also builds as the plugin `libquickmetal.dylib` ([QuickMetal README](../packages/backends/quickmetal/README.md)). | `backend:metal`: Yes |
+| `cuda` | `quickcuda` | Partial, on 64-bit Linux and WSL (`src/backend/cuda.zig`). Device setup, streams, device and managed buffers, host and device copies, NVRTC compile and event creation work. Host-pinned buffers, zero-copy host wrap, function-constant compiles and the `mlx_safe` math mode return `UnsupportedOperation`. Command buffers cannot commit. `commitAsync` registers a completion handler first, and CUDA has none. So no kernel launch runs through the runtime (`src/encoder.zig`, `src/cuda_driver_test.zig`). The [QuickCUDA README](../packages/backends/quickcuda/README.md) lists the operations that select a CUDA kernel. | `backend:cuda`: Yes |
+| `rdna4_hsa` | `quickrdna4` | Stub for direct AMD RDNA 4 HSA queues (`src/backend/rdna4_hsa.zig`). Device creation returns `UnsupportedOperation`. | `backend:rdna4`: No |
+| `hip` | `quickhip` | Stub for AMD ROCm/HIP (`src/backend/hip.zig`). Device creation returns `UnsupportedOperation`. | `backend:hip`: No |
 
 #### Backend plugins
 
@@ -61,7 +61,7 @@ The load fails with `PluginLoadFailed` if `dlopen` fails, or if the library expo
 
 The loader never calls `dlclose` on a plugin after `qs_backend_plugin_init_v3` has run, even when it refuses the plugin.
 
-`Device.initWithVTable` (`src/device.zig`) passes a `BackendConfig` to the backend's `deviceInitDefault`. A plugin receives it as the C `QsBackendConfig`. Its only flag is `QS_BACKEND_CONFIG_FLAG_EAGER_V2`, which `QS_EAGER_V2` sets ([ENVIRONMENT.md](ENVIRONMENT.md)). The backend refuses unknown flags. It records the flag for the process only after the device exists, so a failed device creation leaves no setting behind. `QsBackendConfig` also carries `metal_language_version`, and `Device.initWithVTable` always passes `0`. For a Metal plugin, the runtime replaces `0` with the version that it derives from its own host observation. If the host observation fails, the plugin receives `0` and no comparison runs. Otherwise, the runtime also derives a version from the observation that the plugin reports. If the two versions differ, device creation fails with `PluginAbiMismatch` (`callDeviceInitDefault` in `src/backend/registry.zig`). A direct caller of the vtable's `deviceInitDefault` can pass a non-zero value. The plugin then receives it unchanged, and no comparison runs. The built-in Metal backend uses a non-zero value as given, and otherwise its own observed version. Non-Metal plugins receive `0` from `Device.initWithVTable`.
+`Device.initWithVTable` (`src/device.zig`) passes a `BackendConfig` to the backend's `deviceInitDefault`. A plugin receives it as the C `QsBackendConfig`. Its only flag is `QS_BACKEND_CONFIG_FLAG_EAGER_V2`, which `QS_EAGER_V2` sets ([ENVIRONMENT.md](ENVIRONMENT.md)). The backend refuses unknown flags. It records the flag for the process only after the device exists, so a failed device creation leaves no setting behind. `QsBackendConfig` also carries `metal_language_version`, and `Device.initWithVTable` always passes `0`. An observation is a `QdObservation` (`packages/quickdevice/src/observe.zig`): the raw Metal device and OS facts. `capability.metalLanguageVersion` (`packages/quickdevice/src/capability.zig`) derives a Metal language version from an observation. `DeviceInfo.fromMetalObservation` (`src/backend/backend.zig`) stores that version in `DeviceInfo.api_version`. For a Metal plugin, the runtime replaces `0` with the version that it derives from its own host observation. If the host observation fails, the plugin receives `0` and no comparison runs. Otherwise, the runtime also derives a version from the observation fields that the plugin reports in `QsBackendDeviceInfo`. If the two versions differ, device creation fails with `PluginAbiMismatch` (`callDeviceInitDefault` in `src/backend/registry.zig`). A direct caller of the vtable's `deviceInitDefault` can pass a non-zero `metal_language_version`. The plugin then receives it unchanged, and no comparison runs. The built-in Metal backend uses a non-zero value as given. Otherwise it uses the version that it derives from its own observation (`deviceInitDefault` in `src/backend/metal.zig`). Non-Metal plugins receive `0` from `Device.initWithVTable`.
 
 </details>
 
@@ -192,14 +192,14 @@ Most directories under `packages/` are one package. A package that has a `quickp
 
 Serving recipes live under `recipes/<backend>/*.yaml`. The [Quickdevice README](../packages/quickdevice/README.md#decisions) gives their identity and inheritance rules. `qpk` does not apply recipes. [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#plan-before-changing-files) says when it reads them.
 
-[QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md) owns the manifest and lock design. [QUICKPACK-ADAPTERS.md](QUICKPACK-ADAPTERS.md) explains adapters for repositories that have no `quickpack.yaml`. `qpk notices --write` writes `THIRD_PARTY_NOTICES.md` for every package in the target's lock section (`generateNotices` in `packages/quickpack/src/license.zig`). [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#fetch-scan-and-build) says which commands apply the root `licenses:` policy. `packages/quickpack/src/patcher.zig` applies `.patch` files and file replacements before a build, and `quickpack.lock` records their SHA-256 digests.
+[QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md) owns the manifest and lock design. [QUICKPACK-ADAPTERS.md](QUICKPACK-ADAPTERS.md) explains adapters for repositories that have no `quickpack.yaml`. `qpk notices --write` writes `THIRD_PARTY_NOTICES.md` (`generateNotices` in `packages/quickpack/src/license.zig`). [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#fetch-scan-and-build) owns which packages it lists and which commands apply the license policy (the root `licenses:` block). `packages/quickpack/src/patcher.zig` applies `.patch` files and file replacements before a build, and `quickpack.lock` records their SHA-256 digests.
 
 <details>
 <summary>Package tags, publishing and the qsrv lock check</summary>
 
 A package in a repository subdirectory resolves by its path and a SemVer Git tag. `qpk publish --check` validates each publishable package at `HEAD`. `qpk publish --apply` also tags each one locally as `<pkg>@X.Y.Z`. `scripts/tag-qpk-packages.sh` runs either mode. The tag parser also accepts `<pkg>/vX.Y.Z` (`packages/quickpack/src/semver.zig`).
 
-In a qpk project, `qsrv` checks the machine's section of the v4 `quickpack.lock` and its fingerprint when it resolves the backend (`resolveProjectBackend` in `packages/quickserve/src/recipes.zig`).
+In a qpk project, `qsrv` checks the machine's [section](QUICKPACK-DESIGN.md#terms) of the v4 `quickpack.lock` and its fingerprint when it resolves the backend (`resolveProjectBackend` in `packages/quickserve/src/recipes.zig`).
 
 </details>
 
