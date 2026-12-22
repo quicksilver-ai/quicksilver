@@ -1,9 +1,9 @@
 //! `qquant` — Quickquant CLI for the Quicksilver Ecosystem (`quicksilver-ai/quicksilver`).
 //!
 //! Commands:
-//! - `qquant formats`                                         List all 27 supported formats & bit-rates
+//! - `qquant formats`                                         List all 29 supported formats & bit-rates
 //! - `qquant plans`                                           List all 9 built-in production quantization plans
-//! - `qquant bench`                                           Accuracy/SNR benchmark across all 27 formats
+//! - `qquant bench`                                           Accuracy/SNR benchmark across all 29 formats
 //! - `qquant inspect <model.safetensors|model.gguf>`          Inspect tensors & estimate footprints
 //! - `qquant plan <model.safetensors> [--plan <name>]`        Print JSON mixed-precision quantization plan
 //! - `qquant convert <in.safetensors> <out.safetensors|out.gguf> [--format <f> | --plan <p> (.safetensors only)]`
@@ -20,9 +20,9 @@ const USAGE =
     \\qquant (quickquant) — Complete LLM Quantization, Calibration, Conversion & KLD CLI
     \\
     \\Usage:
-    \\  qquant formats                                           List all 27 quantization formats
+    \\  qquant formats                                           List all 29 quantization formats
     \\  qquant plans                                             List all 9 built-in mixed-precision quantization plans
-    \\  qquant bench                                             Benchmark all 27 formats on LLM weights
+    \\  qquant bench                                             Benchmark all 29 formats on LLM weights
     \\  qquant inspect <model.safetensors|model.gguf>            Inspect tensors & estimate footprints
     \\  qquant plan <model.safetensors> [--plan <name>]          Emit JSON mixed-precision quantization plan
     \\  qquant convert <in.safetensors> <out.safetensors|.gguf>  Convert model (--format <fmt>; --plan <name> for .safetensors)
