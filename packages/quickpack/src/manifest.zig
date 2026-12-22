@@ -8,6 +8,7 @@ const backend_catalog = @import("backend_catalog");
 const qsyaml = @import("qsyaml");
 const qpk_build_opts = @import("qpk_build_opts");
 const semver = @import("semver.zig");
+const manifest_schema = @import("manifest_schema.zig");
 const adapter = @import("adapter.zig");
 const license = @import("license.zig");
 const store = @import("store.zig");
@@ -80,61 +81,11 @@ pub const MANIFEST_FILE = "quickpack.yaml";
 pub const ADAPTED_MANIFEST_FILE = ".quickpack-adapted.yaml";
 pub const LOCK_FILE = "quickpack.lock";
 pub const STORE_DIR = ".quickpack";
-pub const DEFAULT_QS_REPO = "https://github.com/quicksilver-ai/quicksilver";
-
-pub const DepKind = enum {
-    backend,
-    weight,
-    kernel,
-    model,
-    lib,
-    asset,
-
-    pub const ALL = [_]DepKind{ .backend, .weight, .kernel, .model, .lib, .asset };
-
-    pub const SECTION_KEYS: [ALL.len][]const u8 = blk: {
-        var keys: [ALL.len][]const u8 = undefined;
-        for (ALL, 0..) |k, i| keys[i] = k.sectionPrefix();
-        break :blk keys;
-    };
-
-    comptime {
-        std.debug.assert(SECTION_KEYS.len == ALL.len);
-    }
-
-    pub fn fromString(s: []const u8) ?DepKind {
-        inline for (ALL) |k| {
-            if (std.mem.eql(u8, s, @tagName(k)) or std.mem.eql(u8, s, k.sectionPrefix())) return k;
-        }
-        return null;
-    }
-
-    pub fn sectionPrefix(self: DepKind) []const u8 {
-        return switch (self) {
-            .backend => "backends",
-            .weight => "weights",
-            .kernel => "kernels",
-            .model => "models",
-            .lib => "libs",
-            .asset => "assets",
-        };
-    }
-
-    pub fn storeSubdir(self: DepKind) []const u8 {
-        return self.sectionPrefix();
-    }
-
-    pub fn envPrefix(self: DepKind) []const u8 {
-        return switch (self) {
-            .backend => "QPK_BACKEND_",
-            .weight => "QPK_WEIGHT_",
-            .kernel => "QPK_KERNEL_",
-            .model => "QPK_MODEL_",
-            .lib => "QPK_LIB_",
-            .asset => "QPK_ASSET_",
-        };
-    }
-};
+pub const DEFAULT_QS_REPO = manifest_schema.DEFAULT_QS_REPO;
+pub const DepKind = manifest_schema.DepKind;
+pub const DEP_SECTION_KEYS = manifest_schema.DEP_SECTION_KEYS;
+pub const extractGithubSlug = manifest_schema.extractGithubSlug;
+pub const isQuicksilverRepo = manifest_schema.isQuicksilverRepo;
 
 pub const SourceKind = enum {
     hf,
@@ -1175,6 +1126,21 @@ pub const Manifest = struct {
         }
     }
 
+    /// Builds the single-root manifest view hashed by `requestDigest`, carrying the root
+    /// manifest's `license_policy` so a policy change invalidates retained sibling roots
+    /// until a full install re-checks every package (#466 P19, D-L1).
+    pub fn requestViewForDep(self: *const Manifest, a: Allocator, dep: *const DepSpec, buf: *[1]DepSpec) Manifest {
+        var deps: std.ArrayList(DepSpec) = .initBuffer(buf);
+        deps.appendAssumeCapacity(dep.*);
+        return .{
+            .allocator = a,
+            .name = dep.name,
+            .version = dep.name,
+            .deps = deps,
+            .license_policy = self.license_policy,
+        };
+    }
+
     pub fn serialize(self: *const Manifest, allocator: Allocator) ![]u8 {
         return self.serializeOrder(allocator, true);
     }
@@ -1755,7 +1721,7 @@ pub fn parseShorthandSpec(
         const nm = if (explicit_name) |en| try a.dupe(u8, en) else try a.dupe(u8, entry.lib_name);
         var dep: DepSpec = .{ .name = nm, .kind = .backend, .source = .github };
         errdefer dep.deinit(a);
-        dep.repo = try a.dupe(u8, "quicksilver-ai/quicksilver");
+        dep.repo = try a.dupe(u8, manifest_schema.QUICKSILVER_GITHUB_SLUG);
         try applyShorthandRef(a, &dep, ref_opt, if (metal) defaultMetalBackendRev() else "main");
         for (backendFilesForKind(entry.kind)) |path| {
             const copy = try a.dupe(u8, path);

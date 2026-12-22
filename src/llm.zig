@@ -501,46 +501,27 @@ pub const Step = struct {
         return out;
     }
 
-    /// The caller publishes the returned length only after successful completion.
-    pub fn appendKV(self: *Step, cache: KV, k: Tensor, v: Tensor) Error!KV {
-        try self.flushPending();
-        try self.check(.append_kv, k);
-        try same(k, v);
-        try cache.validate();
-        if (k.ndim != 4 or k.shape[0] != cache.key.shape[0] or k.shape[1] != cache.key.shape[1] or k.shape[3] != cache.key.shape[3]) return error.InvalidShape;
-        const count: u32 = @intCast(k.shape[2]);
-        if (count > @as(u32, @intCast(cache.key.shape[2])) - cache.len) return error.InvalidShape;
-        for ([_]Tensor{ k, v }) |src| {
-            if (overlap(src, cache.key) or overlap(src, cache.value)) return error.InvalidShape;
-        }
-        errdefer self.abortRecording();
-        try ops.kvAppendPairBf16(self.ctx.dev, &self.ctx.pipelines, &self.enc, k, v, cache.key, cache.value, cache.len);
-        self.stats.recordUnfused(1);
-        var next = cache;
-        next.len += count;
-        return next;
-    }
-
-    /// Attend to the visible prefix only, retaining physical capacity strides.
-    /// Supports causal masking, sliding window (`window_size > 0`; requires `causal` or `SQ == 1`),
-    /// and logit softcap (`softcap > 0`).
-    pub fn attention(self: *Step, q: Tensor, cache: KV, config: Attention) Error!Tensor {
+    /// Attend to explicit `[B, HKV, SK, D]` BF16 K/V tensors (preserving physical capacity strides
+    /// when K/V are prefix views). Supports causal masking, sliding window (`window_size > 0`;
+    /// requires `causal` or `SQ == 1`), and logit softcap (`softcap > 0`).
+    pub fn attention(self: *Step, q: Tensor, k: Tensor, v: Tensor, config: Attention) Error!Tensor {
         try self.flushPending();
         try self.check(.attention, q);
-        try cache.validate();
-        if (q.ndim != 4 or cache.len == 0 or !std.math.isFinite(config.scale) or
+        if (k.dtype != .bfloat16 or v.dtype != .bfloat16) return error.InvalidDType;
+        if (q.ndim != 4 or k.ndim != 4 or v.ndim != 4) return error.InvalidShape;
+        if (!std.mem.eql(i32, k.shape[0..4], v.shape[0..4])) return error.InvalidShape;
+        if (k.mtlBuf() == null or v.mtlBuf() == null) return error.InvalidShape;
+        if (try qs.op_contract.overlaps(k.facts(), v.facts())) return error.InvalidShape;
+        const kv_len: u32 = @intCast(k.shape[2]);
+        if (kv_len == 0 or !std.math.isFinite(config.scale) or
             !std.math.isFinite(config.softcap) or config.softcap < 0)
         {
             return error.InvalidShape;
         }
         const rows: u32 = @intCast(q.shape[2]);
-        if (config.causal and rows > cache.len) return error.InvalidShape;
+        if (config.causal and rows > kv_len) return error.InvalidShape;
         if (!config.causal and config.window_size > 0 and rows > 1) return error.InvalidShape;
-        const offset = if (config.causal) cache.len - rows else 0;
-        var k = cache.key;
-        var v = cache.value;
-        k.shape[2] = @intCast(cache.len);
-        v.shape[2] = @intCast(cache.len);
+        const offset = if (config.causal) kv_len - rows else 0;
         const out = try self.scratch.allocTensor(q.shapeSlice(), q.dtype);
         errdefer self.abortRecording();
         if (config.window_size == 0 and config.softcap == 0.0) {
@@ -618,7 +599,7 @@ pub const Step = struct {
         try self.check(.recurrent, q);
         try same(q, k);
         for ([_]Tensor{ v, decay, beta, state }) |t| try dense(t);
-        if (state.mtl_buf == null) return error.InvalidShape;
+        if (state.mtlBuf() == null) return error.InvalidShape;
         for ([_]Tensor{ q, k, v, decay, beta }) |t| if (overlap(t, state)) return error.InvalidShape;
         const out = try self.scratch.allocTensor(v.shapeSlice(), v.dtype);
         errdefer self.abortRecording();
@@ -638,19 +619,6 @@ pub const Attention = struct {
 pub const Routes = struct { ids: Tensor, weights: Tensor };
 
 fn overlap(a: Tensor, b: Tensor) bool {
-    if (a.mtl_buf == null or a.mtl_buf != b.mtl_buf) return false;
-    return a.byte_offset < b.byte_offset +| b.nbytes() and b.byte_offset < a.byte_offset +| a.nbytes();
+    if (a.mtlBuf() == null or a.mtlBuf() != b.mtlBuf()) return false;
+    return a.byteOffset() < b.byteOffset() +| b.nbytes() and b.byteOffset() < a.byteOffset() +| a.nbytes();
 }
-
-/// Caller-owned contiguous [batch, kv_heads, capacity, head_dim] buffers.
-pub const KV = struct {
-    key: Tensor,
-    value: Tensor,
-    len: u32 = 0,
-    fn validate(self: KV) Error!void {
-        try same(self.key, self.value);
-        if (self.key.dtype != .bfloat16) return error.InvalidDType;
-        if (self.key.ndim != 4 or self.len > self.key.shape[2]) return error.InvalidShape;
-        if (self.key.mtl_buf == null or self.value.mtl_buf == null or overlap(self.key, self.value)) return error.InvalidShape;
-    }
-};

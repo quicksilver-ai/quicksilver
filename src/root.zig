@@ -35,6 +35,7 @@ pub const kernel_groups = struct {
     pub const DispatchTable = kg_impl.DispatchTable;
 };
 pub const mlx = @import("mlx_compat/mlx.zig");
+pub const math_mode = @import("math_mode");
 pub const metal_units = @import("metal_units");
 pub const op_contract = @import("op_contract");
 pub const plugin_boundary = @import("plugin_boundary.zig");
@@ -280,6 +281,7 @@ pub const Context = struct {
 };
 
 test {
+    _ = types;
     _ = plugin_boundary;
     _ = mlx_nax_qmm;
     _ = mlx_nax_gemm;

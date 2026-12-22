@@ -6,6 +6,7 @@
 //! and compiler macros cannot drift apart.
 
 const std = @import("std");
+const math_mode = @import("math_mode");
 const kg_elem = @import("quickgroup_elem");
 const kg_llm = @import("quickgroup_llm");
 const kg_ops = @import("quickgroup_ops");
@@ -16,124 +17,26 @@ const kg_attn_msl = @import("quickgroup_attn_msl");
 const kg_fusion_msl = @import("quickgroup_fusion_msl");
 const kg_fusion_standalone_msl = @import("quickgroup_fusion_standalone_msl");
 
-/// Metal language standard declared per unit.
-pub const MetalStd = enum {
-    metal3_2,
-    metal4_0,
-
-    pub fn stdFlag(self: MetalStd) []const u8 {
-        return switch (self) {
-            .metal3_2 => "-std=metal3.2",
-            .metal4_0 => "-std=metal4.0",
-        };
-    }
-
-    pub fn minOsFlag(self: MetalStd) []const u8 {
-        return switch (self) {
-            .metal3_2 => "-mmacosx-version-min=15.0",
-            .metal4_0 => "-mmacosx-version-min=26.0",
-        };
-    }
-
-    /// `MTLLanguageVersion` tag registered in the precompiled library table.
-    /// `0` means language-version agnostic (Metal 3.2 AIR loads on all supported macOS runtimes).
-    pub fn langVer(self: MetalStd) u32 {
-        return switch (self) {
-            .metal3_2 => 0,
-            .metal4_0 => 0x00040000,
-        };
-    }
-};
-
-/// Integer encoding shared with `src/c/qs_metal.h` (`QS_MATH_*`) and `src/types.zig` (`MathMode`).
-pub const MathMode = enum(c_int) {
-    fast = 0,
-    precise = 1,
-    relaxed = 2,
-    mlx_safe = 3,
-
-    pub fn name(self: MathMode) []const u8 {
-        return @tagName(self);
-    }
-};
+/// Single-owner math-mode and Metal-std definitions re-exported from `src/backend/math_mode.zig`.
+pub const MetalStd = math_mode.MetalStd;
+pub const MathMode = math_mode.MathMode;
+pub const MetalApiMathMode = math_mode.MetalApiMathMode;
+pub const MetalFpFunctions = math_mode.MetalFpFunctions;
+pub const MACRO_REQUIRE_PRECISE = math_mode.MACRO_REQUIRE_PRECISE;
+pub const MACRO_FP_CONTRACT_ON = math_mode.MACRO_FP_CONTRACT_ON;
+pub const MACRO_FAST_MATH = math_mode.MACRO_FAST_MATH;
+pub const CompileOptions = math_mode.MetalCompileOptions;
 
 pub const AotPolicy = enum {
     precompiled,
     jit_only,
 };
 
-pub const JitMathMode = enum(u32) {
-    fast = 0,
-    safe = 1,
-    relaxed = 2,
-};
-
-pub const MACRO_REQUIRE_PRECISE: u32 = 1 << 0;
-pub const MACRO_FP_CONTRACT_ON: u32 = 1 << 1;
-pub const MACRO_FAST_MATH: u32 = 1 << 2;
-
-/// Single authoritative owner of Metal AOT and JIT compile options (math mode +
-/// preprocessor macros + declared std). Both `scripts/qs_aot.zig` (AOT) and
-/// `src/backend/metal.zig` -> `src/c/qs_metal.m` (JIT) consume this function directly.
-pub const CompileOptions = struct {
-    std_flag: []const u8,
-    min_os_flag: []const u8,
-    metal_math_mode_flag: []const u8,
-    legacy_math_mode_flag: []const u8,
-    fallback_fast_math_flag: []const u8,
-    macros: []const []const u8,
-    jit_math_mode: JitMathMode,
-    macro_mask: u32,
-    lang_ver: u32,
-};
-
+/// Single authoritative owner of Metal AOT and JIT compile options (delegates to `math_mode.zig`).
+/// Both `scripts/qs_aot.zig` (AOT) and `src/backend/metal.zig` -> `src/c/qs_metal.m` (JIT)
+/// consume this function directly.
 pub fn compileOptions(mode: MathMode, metal_std: MetalStd) CompileOptions {
-    return switch (mode) {
-        .precise => .{
-            .std_flag = metal_std.stdFlag(),
-            .min_os_flag = metal_std.minOsFlag(),
-            .metal_math_mode_flag = "-fmetal-math-mode=safe",
-            .legacy_math_mode_flag = "-fmath-mode=safe",
-            .fallback_fast_math_flag = "-fno-fast-math",
-            .macros = &.{"-DQS_REQUIRE_PRECISE=1"},
-            .jit_math_mode = .safe,
-            .macro_mask = MACRO_REQUIRE_PRECISE,
-            .lang_ver = metal_std.langVer(),
-        },
-        .mlx_safe => .{
-            .std_flag = metal_std.stdFlag(),
-            .min_os_flag = metal_std.minOsFlag(),
-            .metal_math_mode_flag = "-fmetal-math-mode=safe",
-            .legacy_math_mode_flag = "-fmath-mode=safe",
-            .fallback_fast_math_flag = "-fno-fast-math",
-            .macros = &.{ "-DQS_REQUIRE_PRECISE=1", "-DQS_FP_CONTRACT_ON=1" },
-            .jit_math_mode = .safe,
-            .macro_mask = MACRO_REQUIRE_PRECISE | MACRO_FP_CONTRACT_ON,
-            .lang_ver = metal_std.langVer(),
-        },
-        .fast => .{
-            .std_flag = metal_std.stdFlag(),
-            .min_os_flag = metal_std.minOsFlag(),
-            .metal_math_mode_flag = "-fmetal-math-mode=fast",
-            .legacy_math_mode_flag = "-fmath-mode=fast",
-            .fallback_fast_math_flag = "-ffast-math",
-            .macros = &.{"-DQS_FAST_MATH=1"},
-            .jit_math_mode = .fast,
-            .macro_mask = MACRO_FAST_MATH,
-            .lang_ver = metal_std.langVer(),
-        },
-        .relaxed => .{
-            .std_flag = metal_std.stdFlag(),
-            .min_os_flag = metal_std.minOsFlag(),
-            .metal_math_mode_flag = "-fmetal-math-mode=relaxed",
-            .legacy_math_mode_flag = "-fmath-mode=relaxed",
-            .fallback_fast_math_flag = "-fno-fast-math",
-            .macros = &.{},
-            .jit_math_mode = .relaxed,
-            .macro_mask = 0,
-            .lang_ver = metal_std.langVer(),
-        },
-    };
+    return math_mode.metalCompileOptions(mode, metal_std);
 }
 
 pub const UnitId = enum {
@@ -291,7 +194,7 @@ pub const static_units = [_]Unit{
         .id = .qs_nax_ops,
         .name = "qs_nax_ops.metal",
         .source = kg_nax.NAX_OPS_MSL,
-        .modes = &.{ .precise, .fast },
+        .modes = &.{ .mlx_safe, .fast },
         .metal_std = .metal4_0,
     },
     .{
@@ -347,14 +250,14 @@ pub const static_units = [_]Unit{
         .id = .kg_elem_unary_binary,
         .name = "qs_elem_unary_binary.qk.hpp",
         .source = kg_elem.UNARY_BINARY_MSL,
-        .modes = &.{.precise},
+        .modes = &.{.mlx_safe},
         .metal_std = .metal3_2,
     },
     .{
         .id = .kg_elem_movement,
         .name = "qs_elem_movement.qk.hpp",
         .source = kg_elem.MOVEMENT_MSL,
-        .modes = &.{.precise},
+        .modes = &.{.mlx_safe},
         .metal_std = .metal3_2,
     },
     .{
@@ -368,14 +271,14 @@ pub const static_units = [_]Unit{
         .id = .kg_elem_index_sort_quant,
         .name = "qs_elem_index_sort_quant.qk.hpp",
         .source = kg_elem.INDEX_SORT_QUANT_MSL,
-        .modes = &.{.precise},
+        .modes = &.{.mlx_safe},
         .metal_std = .metal3_2,
     },
     .{
         .id = .kg_elem_nn_sdpa,
         .name = "qs_elem_nn_sdpa.qk.hpp",
         .source = kg_elem.NN_SDPA_MSL,
-        .modes = &.{.precise},
+        .modes = &.{.mlx_safe},
         .metal_std = .metal3_2,
     },
     .{
@@ -403,7 +306,7 @@ pub const static_units = [_]Unit{
         .id = .kg_ops_matmul_mlx,
         .name = "qs_ops_matmul_mlx.qk.hpp",
         .source = kg_ops.MATMUL_MLX_MSL,
-        .modes = &.{.precise},
+        .modes = &.{.mlx_safe},
         .metal_std = .metal3_2,
     },
     .{
@@ -417,7 +320,7 @@ pub const static_units = [_]Unit{
         .id = .kg_ops_sdpa,
         .name = "qs_ops_sdpa.qk.hpp",
         .source = kg_ops.SDPA_MSL,
-        .modes = &.{.precise},
+        .modes = &.{.mlx_safe},
         .metal_std = .metal3_2,
     },
     .{
@@ -480,7 +383,7 @@ pub const static_units = [_]Unit{
         .id = .kg_attn_merge,
         .name = "attn_merge.qk.hpp",
         .source = kg_attn_msl.MERGE_UNIT_MSL,
-        .modes = &.{.precise},
+        .modes = &.{.mlx_safe},
         .metal_std = .metal3_2,
     },
     .{
@@ -494,23 +397,22 @@ pub const static_units = [_]Unit{
         .id = .kg_attn_lane_bf16,
         .name = "attn_lane_bf16.metal",
         .source = kg_attn_msl.LANE_UNIT_MSL,
-        .modes = &.{.precise},
+        .modes = &.{.mlx_safe},
         .metal_std = .metal4_0,
     },
     .{
         .id = .kg_attn_qkv_packed_bf16,
         .name = "attn_qkv_packed_bf16.metal",
         .source = kg_attn_msl.QKV_PACKED_UNIT_MSL,
-        .modes = &.{.precise},
+        .modes = &.{.mlx_safe},
         .metal_std = .metal4_0,
     },
 };
 
-fn fusionMathMode(m: kg_fusion_msl.MathMode) MathMode {
+pub fn fusionMathMode(m: kg_fusion_msl.MathMode) MathMode {
     return switch (m) {
         .fast => .fast,
         .precise => .precise,
-        .relaxed => .relaxed,
         .mlx_safe => .mlx_safe,
     };
 }
@@ -596,6 +498,28 @@ pub fn get(id: UnitId) Unit {
     unreachable;
 }
 
+/// Primary (safe/default) math mode declared for `id` in `static_units`.
+pub fn primaryMode(id: UnitId) MathMode {
+    return get(id).modes[0];
+}
+
+/// Single-owner lookup from a `quickgroup-elem` kernel entry name to its `metal_units.Unit`
+/// (carrying both assembled MSL source and declared math mode).
+pub fn elemUnitFor(fn_name: []const u8) ?Unit {
+    const src = kg_elem.sourceFor(fn_name) orelse return null;
+    for ([_]UnitId{
+        .kg_elem_unary_binary,
+        .kg_elem_movement,
+        .kg_elem_reduce_tile,
+        .kg_elem_index_sort_quant,
+        .kg_elem_nn_sdpa,
+    }) |id| {
+        const u = get(id);
+        if (u.source.ptr == src.ptr and u.source.len == src.len) return u;
+    }
+    return null;
+}
+
 pub fn expectedStaticPrecompiledEntryCount() usize {
     var total: usize = 0;
     for (static_units) |u| {
@@ -637,6 +561,26 @@ pub fn unitSupportsMode(u: Unit, mode: MathMode) bool {
         if (m == mode) return true;
     }
     return false;
+}
+
+/// Looks up the declared `MetalStd` for a cataloged unit matching `source` (pointer+len fast
+/// path first, then exact byte match). Returns `null` for undeclared custom kernels, which
+/// continue to compile at the device's observed language version.
+pub fn declaredMetalStd(source: []const u8) ?MetalStd {
+    for (units) |u| {
+        if (source.len == u.source.len) {
+            if (source.ptr == u.source.ptr or std.mem.eql(u8, source, u.source)) {
+                return u.metal_std;
+            }
+        }
+    }
+    return null;
+}
+
+/// Returns the exact declared `MTLLanguageVersion` for a cataloged unit matching `source`,
+/// or `null` for undeclared custom kernels.
+pub fn declaredLangVer(source: []const u8) ?u32 {
+    return if (declaredMetalStd(source)) |ms| ms.langVer() else null;
 }
 
 /// Returns true iff `source` matches a `.precompiled` unit (static or generated fusion) in `units`

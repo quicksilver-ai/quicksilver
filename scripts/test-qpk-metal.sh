@@ -27,7 +27,7 @@ trap 'rm -rf "$tmp"' EXIT
 ZIG="${ZIG:-zig}"
 CC="${CC:-cc}"
 
-(cd "$root" && "$ZIG" build metal-plugin-abi-guard -Doptimize=ReleaseFast -Dprecompile-metal=false --prefix "$tmp/guard-out")
+(cd "$root" && "$ZIG" build metal-plugin-abi-guard -Dprecompile-metal=false --prefix "$tmp/guard-out")
 guard="$tmp/guard-out/bin/metal-plugin-abi-guard"
 test -x "$guard"
 
@@ -81,8 +81,8 @@ if [ "$os_name" = "Darwin" ]; then
       echo "metal-plugin-abi-guard unexpectedly triggered ambient discovery: $guard_out" >&2
       exit 1
     fi
-  elif [ "${GITHUB_JOB:-}" = "build-and-test-macos" ]; then
-    echo "FAIL T10: pinned Metal toolchain missing in build-and-test-macos" >&2
+  elif [ "${GITHUB_JOB:-}" = "macos-cpu" ]; then
+    echo "FAIL T10: pinned Metal toolchain missing in ${GITHUB_JOB}" >&2
     exit 1
   else
     echo "SKIP T10 plugin build: pinned Metal toolchain absent"

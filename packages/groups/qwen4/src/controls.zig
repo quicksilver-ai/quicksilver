@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const test_operands = @import("qs_test_operands");
 const ck = qs.custom_kernel;
 const kg_fusion = @import("quickgroup_fusion");
 const kg_nax_int8 = @import("quickgroup_nax_int8");
@@ -206,7 +207,7 @@ fn hashDispatchKey(
         h.update(n);
     }
     for (inputs) |t| {
-        h.update(&.{ t.ndim, @intFromBool(t.mtl_buf != null) });
+        h.update(&.{ t.ndim, @intFromBool(t.mtlBuf() != null) });
     }
     for (outputs) |t| {
         h.update(&.{t.ndim});
@@ -1991,8 +1992,9 @@ comptime {
 
 // ── Generated DAG Fusion Candidates (`qs_fusion_generated`) ──────────────────
 
-// Comptime proof (R1): every generated DAG candidate consumed by `packages/groups/qwen4`
-// MUST resolve to `KernelGroup.qwen4` (and therefore `.mlx_safe` via `contract.groupMathMode`).
+// Comptime proof (R1 / #520 MM-1): every generated NAX INT8 DAG candidate consumed by
+// `packages/groups/qwen4` carries the single canonical `KernelGroup.nax_int8` tag and resolves
+// to `MathMode.mlx_safe` via `math_mode.groupMathMode`.
 comptime {
     const qwen4_candidate_ids = [_][]const u8{
         "nax_gemm_i8_narrow_m16_bn32_xsbm_bf16",
@@ -2012,8 +2014,8 @@ comptime {
         "nax_gemm_i8_swiglu_fwht_quant_i1024_k2048",
     };
     for (qwen4_candidate_ids) |rid| {
-        if (kg_nax_int8.graphs.graphGroup(rid) != .qwen4) {
-            @compileError("qwen4 candidate graph must have KernelGroup.qwen4: " ++ rid);
+        if (kg_nax_int8.graphs.graphGroup(rid) != .nax_int8) {
+            @compileError("nax_int8 candidate graph must have KernelGroup.nax_int8: " ++ rid);
         }
     }
     const gen_groups = [_]kg_fusion.contract.KernelGroup{
@@ -2035,7 +2037,7 @@ comptime {
         fusion_gen.nax_gemm_i8_swiglu_fwht_quant_i1024_k2048_metal_group,
     };
     for (gen_groups) |grp| {
-        if (grp != .qwen4) @compileError("generated qwen4 candidate must emit KernelGroup.qwen4");
+        if (grp != .nax_int8) @compileError("generated nax_int8 candidate must emit KernelGroup.nax_int8");
     }
     const gen_modes = [_]qs.MathMode{
         fusion_gen.nax_gemm_i8_narrow_m16_bn32_xsbm_bf16_metal_math_mode,
@@ -2686,9 +2688,9 @@ test "qwen4_fus_unit: (#858 N16 D3) all 10 NAX launches refuse non-NAX DeviceInf
         .raw = @ptrCast(&dummy_enc),
     };
 
-    const t_i8 = try qs.Tensor.initContiguous(null, 0, null, &.{ 16, 256 }, .int8);
-    const t_bf16 = try qs.Tensor.initContiguous(null, 0, null, &.{ 16, 256 }, .bfloat16);
-    const t_f32 = try qs.Tensor.initContiguous(null, 0, null, &.{ 1, 256 }, .float32);
+    const t_i8 = try test_operands.metadataTensor(&.{ 16, 256 }, .int8);
+    const t_bf16 = try test_operands.metadataTensor(&.{ 16, 256 }, .bfloat16);
+    const t_f32 = try test_operands.metadataTensor(&.{ 1, 256 }, .float32);
 
     // Bespoke NAX MPP launches (5):
     try std.testing.expectError(qs.Error.UnsupportedOperation, launchGemvW8a16B256PreRotated(alloc, dev, &cache, &enc, t_bf16, t_i8, t_f32, t_bf16, 16, 256));
@@ -2711,8 +2713,8 @@ test "qwen4_fus_unit: (#858 N16 D3) all 10 NAX launches refuse non-NAX DeviceInf
 test "qwen4_fus_unit: validateDagKernel authorizes only its kernel and rejects RO/WO alias (#566)" {
     var buf_a: [64]u8 align(16) = @splat(0);
     var buf_b: [64]u8 align(16) = @splat(0);
-    const t_ro = try qs.Tensor.initContiguous(@ptrCast(&buf_a), 0, null, &.{16}, .float32);
-    const t_wo = try qs.Tensor.initContiguous(@ptrCast(&buf_b), 0, null, &.{16}, .float32);
+    const t_ro = try (try test_operands.metadataTensor(&.{16}, .float32)).rebindBuffer(@ptrCast(&buf_a), null, 0, null);
+    const t_wo = try (try test_operands.metadataTensor(&.{16}, .float32)).rebindBuffer(@ptrCast(&buf_b), null, 0, null);
 
     const expected_fn = fusion_gen.nax_gemm_i8_narrow_m16_bn32_bf16_metal_fn;
     const wrong_fn = fusion_gen.nax_gemm_i8_narrow_m16_bn64_bf16_metal_fn;

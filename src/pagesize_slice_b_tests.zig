@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Headless unit and mutant test suite for #306 Slice B (page-size facts, single wrap owner,
-//! page-window shard chunking, span checks, cumulative ledger admission, KvPool allocCovered,
+//! page-window shard chunking, span checks, cumulative ledger admission, Buffer allocCovered,
 //! plugin 0/1/2 GPU join, standalone profile refusal, and mutants R05/R06/N02/N09/N10).
 
 const std = @import("std");
@@ -191,7 +191,7 @@ test "Slice B (P15, P16, P17, P19): 4 KiB-aligned parseFromBuffers under fake 64
     const t0 = try sharded.wrapTensor("t_win0");
     const t1 = try sharded.wrapTensor("t_win1");
     try std.testing.expectEqual(@as(usize, 2), spy.wrap_calls); // reused cached windows
-    try std.testing.expect(t0.mtl_buf != t1.mtl_buf);
+    try std.testing.expect(t0.mtlBuf() != t1.mtlBuf());
 
     // Now test a tensor straddling a 64 KiB boundary whose page-rounded span is 128 KiB > max_buffer_bytes (64 KiB).
     // Span check MUST refuse at parse time AND name the offending tensor.
@@ -216,7 +216,7 @@ test "Slice B (P14, D5, D6): unknown facts refuse, and openHostReadOnly returns 
     var vt = hal.stubVTable(.metal);
     var dummy: u8 = 0;
 
-    // 1. Device with no facts (`facts == null`) refuses pageSize/maxBufferBytes/ledger/wrap/Arena/KvPool.
+    // 1. Device with no facts (`facts == null`) refuses pageSize/maxBufferBytes/ledger/wrap/Arena.
     const bare_dev: qs.Device = .{
         .vt = &vt,
         .raw = @ptrCast(&dummy),
@@ -276,7 +276,7 @@ test "Slice B (P14, D5, D6): unknown facts refuse, and openHostReadOnly returns 
     try std.testing.expectError(Error.NotAdmitted, sf_host.wire());
 }
 
-test "Slice B (P25, P50, R6, P1-4): cumulative admission across target + draft + KvPool, reclaim hook, and allocCovered excess" {
+test "Slice B (P25, P50, R6, P1-4): cumulative admission across target + draft + KV buffers, reclaim hook, and allocCovered excess" {
     const alloc = std.testing.allocator;
     const page: usize = 16384;
 
@@ -319,8 +319,8 @@ test "Slice B (P25, P50, R6, P1-4): cumulative admission across target + draft +
     const draft_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/draft.safetensors", .{&tmp.sub_path});
     defer alloc.free(draft_path);
 
-    // Budget fits page-rounded target + draft (1 page each = 2 * page) + 1-layer KvPool (2 * page),
-    // NOT a second KvPool (#1121 N1 page-rounded shard admission).
+    // Budget fits page-rounded target + draft (1 page each = 2 * page) + 1 pair of KV buffers (2 * page),
+    // NOT a second pair (#1121 N1 page-rounded shard admission).
     const shard_admitted: u64 = qs.types.alignUp(sf_bytes.len, page);
     const budget: u64 = shard_admitted * 2 + 32768 + 1024;
     var prof = try makeProfile(alloc, page, 64 * 1024 * 1024, budget);
@@ -346,32 +346,24 @@ test "Slice B (P25, P50, R6, P1-4): cumulative admission across target + draft +
     errdefer draft.deinit();
     try std.testing.expectEqual(@as(u64, shard_admitted * 2), led.snapshot().reserved);
 
-    // KvPool: 1 layer, 4 pages * 16 slots * 2 heads * 8 dim * 2B = 2048 B -> covered = 16384 B per K/V -> 32768 B total.
-    var kv = try qs.ext.KvPool.init(alloc, &ctx, .{
-        .num_layers = 1,
-        .num_pages = 4,
-        .page_size = 16,
-        .num_kv_heads = 2,
-        .head_dim = 8,
-        .dtype = .bfloat16,
-    });
-    errdefer kv.deinit();
+    // KV buffers: 2048 B logical each -> page-rounded covered = 16384 B per K/V -> 32768 B total under one lease.
+    var kv_lease = try led.lease(32768, .device);
+    errdefer kv_lease.release();
+    var kv_k = try ctx.allocBufferWithPolicy(2048, .never, &kv_lease);
+    errdefer kv_k.deinit();
+    var kv_v = try ctx.allocBufferWithPolicy(2048, .never, &kv_lease);
+    errdefer kv_v.deinit();
+    kv_lease.release();
     try std.testing.expectEqual(@as(u64, shard_admitted * 2 + 32768), led.snapshot().reserved);
 
-    // Second KvPool exceeds budget and MUST refuse without allocating any backend buffers.
+    // Additional covered lease exceeding budget MUST refuse without allocating any backend buffers.
     const allocs_before = st.alloc_calls;
-    try std.testing.expectError(Error.MemoryBudgetExceeded, qs.ext.KvPool.init(alloc, &ctx, .{
-        .num_layers = 1,
-        .num_pages = 4,
-        .page_size = 16,
-        .num_kv_heads = 2,
-        .head_dim = 8,
-        .dtype = .bfloat16,
-    }));
+    try std.testing.expectError(Error.MemoryBudgetExceeded, led.lease(32768, .device));
     try std.testing.expectEqual(allocs_before, st.alloc_calls);
 
     // Deinit everything -> ledger reserved returns to exact 0.
-    kv.deinit();
+    kv_v.deinit();
+    kv_k.deinit();
     draft.deinit();
     target.deinit();
     try std.testing.expectEqual(@as(u64, 0), led.snapshot().reserved);

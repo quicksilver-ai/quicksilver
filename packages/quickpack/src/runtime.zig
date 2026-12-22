@@ -839,8 +839,80 @@ pub fn installVersion(
     return result;
 }
 
-/// Switches `~/.quickpack/current` (and `.quickpack/runtime` if inside a project) to `version`.
-pub fn useVersion(allocator: Allocator, io: std.Io, home_env: HomeEnv, version: []const u8) !void {
+pub const UsePreflight = struct {
+    has_project_store: bool,
+};
+
+/// Order rule step 1: preflight both destinations before any change (and before
+/// building in `qpk runtime install`):
+/// - `Store.open` accepts `.quickpack` (if present);
+/// - `.quickpack/runtime` (if `.quickpack` exists) is a symlink or missing;
+/// - `<home>/current` (if `<home>` exists) is a symlink or missing.
+pub fn preflightUseDestinations(allocator: Allocator, home_env: HomeEnv) !UsePreflight {
+    var has_project_store = false;
+    var opened_st = try store.Store.open(allocator, ".", .live);
+    defer opened_st.deinit(allocator);
+    switch (opened_st) {
+        .ok => |s| {
+            has_project_store = true;
+            activation.checkSymlinkSlot(allocator, s.fd, "runtime") catch |err| {
+                std.debug.print("qpk runtime use: cannot update '{s}/runtime': nothing switched ({s})\n", .{
+                    manifest.STORE_DIR,
+                    @errorName(err),
+                });
+                return err;
+            };
+        },
+        .missing => {},
+        .wrong_type => |issue| {
+            std.debug.print("qpk runtime use: store path {s} ({s}): nothing switched\n", .{ issue.reason, issue.path });
+            return error.PathEscape;
+        },
+        .unreadable => |issue| {
+            std.debug.print("qpk runtime use: store path {s} ({s}): nothing switched\n", .{ issue.reason, issue.path });
+            return error.IoFailed;
+        },
+    }
+
+    const home = try quickpackHome(allocator, home_env);
+    defer allocator.free(home);
+    const home_st = fsopen.statOptional(allocator, fsopen.CWD, home, .{ .source = .typed, .max_bytes = 0 }, .directory) catch |err| {
+        std.debug.print("qpk runtime use: cannot inspect '{s}': nothing switched ({s})\n", .{
+            home,
+            @errorName(err),
+        });
+        return err;
+    };
+    if (home_st != null) {
+        var home_dir = fsopen.openDir(allocator, fsopen.CWD, home, .{ .source = .typed, .max_bytes = 0 }) catch |err| {
+            std.debug.print("qpk runtime use: cannot inspect '{s}': nothing switched ({s})\n", .{
+                home,
+                @errorName(err),
+            });
+            return err;
+        };
+        defer home_dir.close();
+        activation.checkSymlinkSlot(allocator, home_dir.fd, "current") catch |err| {
+            std.debug.print("qpk runtime use: cannot update '{s}/current': nothing switched ({s})\n", .{
+                home,
+                @errorName(err),
+            });
+            return err;
+        };
+    }
+
+    return .{ .has_project_store = has_project_store };
+}
+
+/// Switches `.quickpack/runtime` (if inside a project) and then `~/.quickpack/current`
+/// to `version`, using the caller's already-opened `proj_gen` (order rule).
+pub fn useVersion(
+    allocator: Allocator,
+    io: std.Io,
+    home_env: HomeEnv,
+    version: []const u8,
+    proj_gen: *activation.Generation,
+) !void {
     if (!manifest.isSafeName(version) or version[0] == '.') return error.InvalidArgs;
     const root = try toolchainsRoot(allocator, home_env);
     defer allocator.free(root);
@@ -848,8 +920,6 @@ pub fn useVersion(allocator: Allocator, io: std.Io, home_env: HomeEnv, version: 
     defer allocator.free(history_rel);
     const target = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, version });
     defer allocator.free(target);
-    const current_link = try activeRuntimeDir(allocator, home_env);
-    defer allocator.free(current_link);
 
     var anchor = openRuntimeAnchor(allocator, io, root) catch |err| switch (err) {
         fsopen.Error.NotFound => return error.VersionNotInstalled,
@@ -876,29 +946,64 @@ pub fn useVersion(allocator: Allocator, io: std.Io, home_env: HomeEnv, version: 
         }
         return err;
     };
+
+    // Order rule step 1: preflight both destinations before any change.
+    const preflight = try preflightUseDestinations(allocator, home_env);
+
+    // Order rule step 2: pin `.quickpack/runtime` FIRST (if `.quickpack` exists).
+    var pinned = false;
+    if (preflight.has_project_store) {
+        const pin_res = proj_gen.setPin(target);
+        if (pin_res.err) |err| {
+            if (pin_res.outcome == .committed) {
+                std.debug.print(
+                    "qpk runtime use: project pinned to {s} (not durable: {s}); ~/.quickpack/current not switched; run: qpk runtime use {s}\n",
+                    .{ version, @errorName(err), version },
+                );
+            } else {
+                std.debug.print(
+                    "qpk runtime use: cannot update '{s}/runtime': nothing switched ({s})\n",
+                    .{ manifest.STORE_DIR, @errorName(err) },
+                );
+            }
+            return err;
+        }
+        pinned = true;
+    }
+
+    // Order rule step 3: switch `~/.quickpack/current` ONLY after the pin is durable.
     const home = try quickpackHome(allocator, home_env);
     defer allocator.free(home);
-    try activation.link(allocator, io, home, target, current_link);
-
-    // Also pin `.quickpack/runtime` if `.quickpack` exists in cwd (RT02: only missing skips pin).
-    var opened_st = try store.Store.open(allocator, ".", .live);
-    defer opened_st.deinit(allocator);
-    switch (opened_st) {
-        .ok => {
-            var proj_gen = try fetcher.openGeneration(allocator, io);
-            defer proj_gen.deinit();
-            try activation.link(allocator, io, manifest.STORE_DIR, target, manifest.STORE_DIR ++ "/runtime");
-        },
-        .missing => {},
-        .wrong_type => |issue| {
-            std.debug.print("qpk runtime use: store path {s} ({s})\n", .{ issue.reason, issue.path });
-            return error.PathEscape;
-        },
-        .unreadable => |issue| {
-            std.debug.print("qpk runtime use: store path {s} ({s})\n", .{ issue.reason, issue.path });
-            return error.IoFailed;
-        },
+    const cur_res = activation.setCurrent(allocator, home, target);
+    if (cur_res.err) |err| {
+        if (pinned) {
+            if (cur_res.outcome == .committed) {
+                std.debug.print(
+                    "qpk runtime use: project pinned to {s}; ~/.quickpack/current switched (not durable: {s}); run: qpk runtime use {s}\n",
+                    .{ version, @errorName(err), version },
+                );
+            } else {
+                std.debug.print(
+                    "qpk runtime use: project pinned to {s}; ~/.quickpack/current not switched ({s}); run: qpk runtime use {s}\n",
+                    .{ version, @errorName(err), version },
+                );
+            }
+        } else {
+            if (cur_res.outcome == .committed) {
+                std.debug.print(
+                    "qpk runtime use: ~/.quickpack/current switched to {s} (not durable: {s}); run: qpk runtime use {s}\n",
+                    .{ version, @errorName(err), version },
+                );
+            } else {
+                std.debug.print(
+                    "qpk runtime use: nothing switched ({s})\n",
+                    .{@errorName(err)},
+                );
+            }
+        }
+        return err;
     }
+
     std.debug.print("qpk: active Quicksilver runtime -> {s} ({s})\n", .{ version, target });
 }
 
@@ -997,4 +1102,35 @@ test "runtime: state record emits LIB_SUBDIR from single layout owner (#502)" {
             verifyRuntimePayload(alloc, std.testing.io, "/nonexistent", bad_payload),
         );
     }
+}
+
+test "error-path: preflightUseDestinations" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+
+    // Direct error-path check: directory at `<home>/current` is refused.
+    const bad_home = try std.fmt.allocPrint(gpa, "{s}/bad-home", .{tmp_abs});
+    defer gpa.free(bad_home);
+    try tmp.dir.createDirPath(io, "bad-home/current");
+    try std.testing.expectError(
+        error.DestinationNotSymlink,
+        preflightUseDestinations(gpa, .{ .quickpack_home = bad_home }),
+    );
+
+    // EP-1 OOM sweep on preflightUseDestinations with a valid home directory.
+    const ok_home = try std.fmt.allocPrint(gpa, "{s}/ok-home", .{tmp_abs});
+    defer gpa.free(ok_home);
+    try tmp.dir.createDirPath(io, "ok-home");
+    const runs = try qsgate.run(struct {
+        fn runPreflight(a: Allocator, h: []const u8) !void {
+            _ = try preflightUseDestinations(a, .{ .quickpack_home = h });
+        }
+    }.runPreflight, .{ok_home});
+    try std.testing.expect(runs >= 2);
 }

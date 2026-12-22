@@ -13,11 +13,9 @@ entrypoints:
   default:
     library: zig-out/lib/libquickmetal{ext}
     symbol: qs_backend_plugin_init_v3
-    build: zig build quickmetal -Doptimize=ReleaseFast
   metal:
     library: zig-out/lib/libquickmetal{ext}
     symbol: qs_backend_plugin_init_v3
-    build: zig build quickmetal -Doptimize=ReleaseFast
     target: apple-silicon
 
 scripts:

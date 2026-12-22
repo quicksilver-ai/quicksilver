@@ -3,7 +3,7 @@
 //! - Every declared entry is unique across all 5 units, matches `kernel void <name>(` in its
 //!   own `.qk.hpp` unit, and routes back to that exact unit via `sourceFor`.
 //! - Every `.qk.hpp` unit's `kernel void` count matches its entry list length (bijection).
-//! - `backends.tsv` declares all 5 units as Metal-only `.precise`.
+//! - `backends.tsv` declares each unit's Metal-only math mode (`.precise` for `qs_elem_reduce_tile`, `.mlx_safe` for the other 4).
 //! - Deleted dead kernels (`qs_elem_softmax_axis_{f32,bf16}`) are absent.
 
 const std = @import("std");
@@ -11,6 +11,7 @@ const kg_elem = @import("quickgroup_elem");
 
 const UnitSpec = struct {
     rel_path: []const u8,
+    math_mode: []const u8,
     msl: []const u8,
     entries: []const [:0]const u8,
 };
@@ -18,26 +19,31 @@ const UnitSpec = struct {
 const ALL_UNITS = [_]UnitSpec{
     .{
         .rel_path = "kernels/qs_elem_unary_binary.qk.hpp",
+        .math_mode = "mlx_safe",
         .msl = kg_elem.UNARY_BINARY_MSL,
         .entries = &kg_elem.UNARY_BINARY_ENTRIES,
     },
     .{
         .rel_path = "kernels/qs_elem_movement.qk.hpp",
+        .math_mode = "mlx_safe",
         .msl = kg_elem.MOVEMENT_MSL,
         .entries = &kg_elem.MOVEMENT_ENTRIES,
     },
     .{
         .rel_path = "kernels/qs_elem_reduce_tile.qk.hpp",
+        .math_mode = "precise",
         .msl = kg_elem.REDUCE_TILE_MSL,
         .entries = &kg_elem.REDUCE_TILE_ENTRIES,
     },
     .{
         .rel_path = "kernels/qs_elem_index_sort_quant.qk.hpp",
+        .math_mode = "mlx_safe",
         .msl = kg_elem.INDEX_SORT_QUANT_MSL,
         .entries = &kg_elem.INDEX_SORT_QUANT_ENTRIES,
     },
     .{
         .rel_path = "kernels/qs_elem_nn_sdpa.qk.hpp",
+        .math_mode = "mlx_safe",
         .msl = kg_elem.NN_SDPA_MSL,
         .entries = &kg_elem.NN_SDPA_ENTRIES,
     },
@@ -72,7 +78,7 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
     var total_entries: usize = 0;
 
     for (ALL_UNITS, 0..) |unit, ui| {
-        const row = try std.fmt.bufPrint(&row_buf, "{s}\tmetal\tprecise", .{unit.rel_path});
+        const row = try std.fmt.bufPrint(&row_buf, "{s}\tmetal\t{s}", .{ unit.rel_path, unit.math_mode });
         try std.testing.expect(std.mem.indexOf(u8, kg_elem.BACKENDS_MANIFEST, row) != null);
 
         // Exact bijection: number of kernel definitions (direct + macro-instantiated) equals entry list length.
@@ -100,8 +106,9 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
 
     // 124 live kernels moved (5 dead/unreachable kernels deleted from legacy qs_elem_ops.metal),
     // plus 6 arange kernels for the integer dtypes stock MLX accepts, plus 5 binary kernels for
-    // bool, uint8, int8, uint16 and int16 (stock computes binary ops in the output dtype).
-    try std.testing.expectEqual(@as(usize, 135), total_entries);
+    // bool, uint8, int8, uint16 and int16 (stock computes binary ops in the output dtype), plus 6
+    // integer unary kernels for uint8, int8, uint16, int16, int64 and uint64.
+    try std.testing.expectEqual(@as(usize, 141), total_entries);
     try std.testing.expect(kg_elem.sourceFor("qs_elem_softmax_axis_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_elem_softmax_axis_bf16") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_elem_reduce_axis_f32") == null);

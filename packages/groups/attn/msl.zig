@@ -5,9 +5,13 @@
 //! precompilation (`qs-aot` / `precompile-metallibs`) and runtime dispatch hash and compile
 //! byte-identical MSL translation units.
 
-pub const ATTN_TILES_MSL: []const u8 = @embedFile("kernels/shared/attn_tiles.h");
+const common_header = @import("quickgroup_common_header");
+
+pub const ATTN_TILES_SOURCE: []const u8 = @embedFile("kernels/shared/attn_tiles.h");
+pub const ATTN_TILES_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, ATTN_TILES_SOURCE);
 pub const ATTN_SCORE_HOOKS_MSL: []const u8 = @embedFile("kernels/shared/attn_score_hooks.h");
-pub const ATTN_MERGE_MSL: []const u8 = @embedFile("kernels/shared/attn_merge.qk.hpp");
+pub const ATTN_MERGE_SOURCE: []const u8 = @embedFile("kernels/shared/attn_merge.qk.hpp");
+pub const ATTN_MERGE_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, ATTN_MERGE_SOURCE);
 pub const ATTN_DENSE_NAX_BF16_SOURCE: []const u8 = @embedFile("kernels/bf16/attn_dense_nax_bf16.metal");
 pub const ATTN_LANE_BF16_SOURCE: []const u8 = @embedFile("kernels/bf16/attn_lane_bf16.metal");
 pub const ATTN_QKV_PACKED_BF16_SOURCE: []const u8 = @embedFile("kernels/bf16/attn_qkv_packed_bf16.metal");

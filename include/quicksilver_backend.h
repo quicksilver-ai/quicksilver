@@ -108,12 +108,12 @@ typedef enum QsKernelLang {
 } QsKernelLang;
 
 // Kernel compilation math policy passed to `kernel_compile` / `kernel_compile_fc`.
-// Single C owner mirrored by `quicksilver.MathMode` (`src/types.zig`) and `src/c/qs_metal.h`.
-// `QS_MATH_RELAXED` (2) is reserved and never reused; `QS_MATH_MLX_SAFE` (3) is Metal-only.
+// Single C owner mirrored by `quicksilver.MathMode` (`src/backend/math_mode.zig`).
+// Value 2 (formerly the deleted relaxed mode) is reserved and never reused; `QS_MATH_MLX_SAFE` (3) is Metal-only.
 typedef enum QsMathMode {
     QS_MATH_FAST = 0,
     QS_MATH_PRECISE = 1,
-    QS_MATH_RELAXED = 2,
+    /* 2 reserved (deleted relaxed mode; never reused) */
     QS_MATH_MLX_SAFE = 3,
 } QsMathMode;
 
@@ -330,6 +330,9 @@ typedef struct QsBackendVTable {
     // Optional (mandatory for QS_BACKEND_METAL, NULL if unused); returns QsBackendReplayRc.
     int (*enc_set_buffers)(void* enc, void* const* bufs, const size_t* offsets, uint32_t start_slot, uint32_t count);
     // Optional (mandatory for QS_BACKEND_METAL, NULL if unused); returns QsBackendReplayRc.
+    // Checked-overflow contract (`#1155`): for every `.patch_tensor` bind, implementations MUST
+    // add `patches[b->patch_id].byte_offset + b->offset_or_len` with overflow checking and return
+    // `QS_BACKEND_REPLAY_BAD_SHAPE` (`-4`) on `size_t` overflow.
     int (*enc_replay_batch)(
         void* enc,
         const QsBackendReplayCmd* cmds,
@@ -353,6 +356,8 @@ typedef struct QsBackendVTable {
     // thread; never runs on a failed `cmd_commit_async` or uncommitted `cmd_release`).
     int (*cmd_add_completed_handler)(void* cmd, QsBackendCmdCompletedFn fn, void* ctx);
     int (*cmd_commit_async)(void* cmd);
+    // `cmd_wait` MUST return 0 only when the completion handler's terminal `status` is 0
+    // (never 0 on a GPU fault or `QS_BACKEND_CMD_STATUS_NOT_TERMINAL`).
     int (*cmd_wait)(void* cmd, QsBackendTiming* out_timing);
     int (*cmd_commit_and_wait)(void* cmd, QsBackendTiming* out_timing);
     void (*cmd_release)(void* cmd);

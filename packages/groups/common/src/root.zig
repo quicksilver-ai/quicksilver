@@ -10,6 +10,7 @@ pub const metal_verify_record = @import("metal_verify_record");
 pub const validators = @import("validators.zig");
 pub const hsaco_validator = @import("hsaco_validator.zig");
 pub const hsa_loader = @import("hsa_loader.zig");
+pub const transcendental_table = @import("transcendental_table.zig");
 pub const backends_tsv = common_header.backends_tsv;
 
 pub const QS_KERNEL_HEADER = common_header.QS_KERNEL_HEADER;
@@ -149,6 +150,7 @@ test {
     _ = validators;
     _ = hsaco_validator;
     _ = hsa_loader;
+    _ = transcendental_table;
     _ = @import("validate_cli.zig");
 }
 

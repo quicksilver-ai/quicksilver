@@ -6,6 +6,7 @@
     .paths = .{
         "build.zig",
         "build.zig.zon",
+        "backends_tsv.zig",
         "header.zig",
         "smoke_msl.zig",
         "include",

@@ -217,7 +217,7 @@ test "gpu: Lane D1 (16-entry epoch ring, NativeDirectSession, NativeGraph, mlx_s
         const upd_op = try case.mlxInput("upd", .bfloat16, &.{ d.B, d.H, d.S_new, d.D }, .{});
 
         const kv_cache = kv_op.mlx_arr.?;
-        const kv_buf_before = (try m.asTensor(kv_cache)).mtl_buf;
+        const kv_buf_before = (try m.asTensor(kv_cache)).mtlBuf();
 
         // `.kv_append` fast path requires full B/H/D match, so only axis 2 (`step`) has shape freedom.
         const st4 = [_]c_int{ 0, 0, @intCast(step), 0 };
@@ -225,7 +225,7 @@ test "gpu: Lane D1 (16-entry epoch ring, NativeDirectSession, NativeGraph, mlx_s
         const sr4 = [_]c_int{ 1, 1, 1, 1 };
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_inplace(kv_cache, upd_op.mlx_arr.?, &st4, 4, &sp4, 4, &sr4, 4, s));
         // Must mutate the exact same underlying GPU buffer in place!
-        try std.testing.expectEqual(kv_buf_before, (try m.asTensor(kv_cache)).mtl_buf);
+        try std.testing.expectEqual(kv_buf_before, (try m.asTensor(kv_cache)).mtlBuf());
 
         // Generic multi-axis sub-slice update on the same buffer with non-zero `case.offset` on all 4 axes.
         const ds = try case.dimsAllow(.{ .Bs = 1, .Hs = 2, .Ss = 3, .Ds = 64 }, .{ .one = &.{.Bs} });
@@ -237,7 +237,7 @@ test "gpu: Lane D1 (16-entry epoch ring, NativeDirectSession, NativeGraph, mlx_s
         const sub_st = [_]c_int{ @intCast(b0), @intCast(h0), @intCast(s0), @intCast(d0) };
         const sub_sp = [_]c_int{ @intCast(b0 + ds.Bs), @intCast(h0 + ds.Hs), @intCast(s0 + ds.Ss), @intCast(d0 + ds.Ds) };
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_inplace(kv_cache, sub_op.mlx_arr.?, &sub_st, 4, &sub_sp, 4, &sr4, 4, s));
-        try std.testing.expectEqual(kv_buf_before, (try m.asTensor(kv_cache)).mtl_buf);
+        try std.testing.expectEqual(kv_buf_before, (try m.asTensor(kv_cache)).mtlBuf());
 
         var kv_mat = m.mlx_array_new();
         defer _ = m.mlx_array_free(kv_mat);
@@ -889,7 +889,7 @@ test "gpu: Wave 19 baked ReplayGraph cached-IMP batch replay 0-ULP parity (sched
     const baked_t = try arena.allocTensor(&.{ @intCast(n_elems * 2) }, .bfloat16);
     const mid_t = try arena.allocTensor(&.{ @intCast(n_elems) }, .bfloat16);
 
-    const in_u16: [*]u16 = @ptrCast(@alignCast(in_t.host_ptr.?));
+    const in_u16: [*]u16 = @ptrCast(@alignCast(in_t.hostPtr().?));
     for (0..n_elems * 2) |i| {
         in_u16[i] = qs.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast(i)) - 64)) * 0.125);
     }
@@ -932,8 +932,8 @@ test "gpu: Wave 19 baked ReplayGraph cached-IMP batch replay 0-ULP parity (sched
     }
 
     const modes = [_]qs.ReplayGraph.BarrierMode{ .scheduled, .every_cmd, .none };
-    const ref_u16: [*]u16 = @ptrCast(@alignCast(ref_t.host_ptr.?));
-    const got_u16: [*]u16 = @ptrCast(@alignCast(baked_t.host_ptr.?));
+    const ref_u16: [*]u16 = @ptrCast(@alignCast(ref_t.hostPtr().?));
+    const got_u16: [*]u16 = @ptrCast(@alignCast(baked_t.hostPtr().?));
     for (modes) |mode| {
         // Poison both output halves before every mode so stale outputs can never mask a missing dispatch,
         // and untouched prefix [0..n_elems] proves patch_rel_offset == slice_bytes was respected.
@@ -1171,9 +1171,9 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
     const worker_fn = struct {
         fn run(wctx: WorkerCtx) void {
             for (0..64) |_| {
-                _ = wctx.buf.tryMakeResident();
+                _ = wctx.buf.wire();
                 wctx.q.commitResidency();
-                _ = wctx.buf.evictResidency();
+                _ = wctx.buf.evict();
                 wctx.q.commitResidency();
             }
         }
@@ -1205,7 +1205,7 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
     const out_u32 = b2.sliceAs(u32, 4).?;
     out_u32[0] = 0;
 
-    try std.testing.expect(b2.tryMakeResident());
+    try std.testing.expect(b2.wire());
     const st_dirty = qs.backend.metal.residencyStatsForTest(q_primary.raw).?;
     try std.testing.expect(st_dirty.dirty);
     const commits_before = st_dirty.commits;
@@ -1255,7 +1255,7 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
         var out_buf = try ctx_two.allocBuffer(4096);
         const out2_u32 = out_buf.sliceAs(u32, 4).?;
         out2_u32[0] = 0;
-        try std.testing.expect(out_buf.tryMakeResident());
+        try std.testing.expect(out_buf.wire());
 
         const pso_two = try ctx_two.pipelines.getOrCompile(ctx_two.dev, msl, "rset_write_k", .precise);
         var gate_ev = try ctx_two.dev.createSharedEvent();
@@ -1647,7 +1647,7 @@ test "gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse con
         try cap_arena.reset();
         const out_t = try cap_arena.allocTensor(&.{@intCast(N_SLICE)}, .float32);
         var allocs = [_]qs.ext.replay.ArenaAlloc{
-            .{ .old_off = out_t.byte_offset, .size = qs.types.alignUp(@max(out_t.nbytes(), 16), qs.arena.ARENA_ALIGN) },
+            .{ .old_off = out_t.byteOffset(), .size = qs.types.alignUp(@max(out_t.nbytes(), 16), qs.arena.ARENA_ALIGN) },
         };
         var out_specs = [_]qs.Tensor{out_t};
 
@@ -1683,7 +1683,7 @@ test "gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse con
         live_enc.end();
         _ = try cb.commitAndWait();
 
-        const got: [*]const f32 = @ptrCast(@alignCast(out_specs[0].host_ptr.?));
+        const got: [*]const f32 = @ptrCast(@alignCast(out_specs[0].hostPtr().?));
         for (0..N_SLICE) |i| try std.testing.expectEqual(fill_val, got[i]);
     }
 
@@ -1693,7 +1693,7 @@ test "gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse con
         try cap_arena.reset();
         const out_t = try cap_arena.allocTensor(&.{@intCast(N_WHOLE)}, .float32);
         var allocs = [_]qs.ext.replay.ArenaAlloc{
-            .{ .old_off = out_t.byte_offset, .size = qs.types.alignUp(@max(out_t.nbytes(), 16), qs.arena.ARENA_ALIGN) },
+            .{ .old_off = out_t.byteOffset(), .size = qs.types.alignUp(@max(out_t.nbytes(), 16), qs.arena.ARENA_ALIGN) },
         };
         var out_specs = [_]qs.Tensor{out_t};
 
@@ -1736,7 +1736,7 @@ test "gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse con
         live_enc.end();
         _ = try cb.commitAndWait();
 
-        const got: [*]const f32 = @ptrCast(@alignCast(out_specs[0].host_ptr.?));
+        const got: [*]const f32 = @ptrCast(@alignCast(out_specs[0].hostPtr().?));
         for (0..N_WHOLE) |i| {
             const want: f32 = if (i >= SLICE_ELEM_OFF and i < SLICE_ELEM_OFF + N_SLICE) v2 else v1;
             try std.testing.expectEqual(want, got[i]);
@@ -1771,7 +1771,7 @@ test "gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse con
         try cap_arena.reset();
         const out_t = try cap_arena.allocTensor(&.{@intCast(N_WHOLE)}, .float32);
         var allocs = [_]qs.ext.replay.ArenaAlloc{
-            .{ .old_off = out_t.byte_offset, .size = qs.types.alignUp(@max(out_t.nbytes(), 16), qs.arena.ARENA_ALIGN) },
+            .{ .old_off = out_t.byteOffset(), .size = qs.types.alignUp(@max(out_t.nbytes(), 16), qs.arena.ARENA_ALIGN) },
         };
         var out_specs = [_]qs.Tensor{out_t};
 
@@ -1807,7 +1807,7 @@ test "gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse con
         live_enc.end();
         _ = try cb.commitAndWait();
 
-        const got: [*]const f32 = @ptrCast(@alignCast(out_specs[0].host_ptr.?));
+        const got: [*]const f32 = @ptrCast(@alignCast(out_specs[0].hostPtr().?));
         for (0..N_WHOLE) |i| {
             const want: f32 = if (i >= SLICE_ELEM_OFF and i < SLICE_ELEM_OFF + N_SLICE) slice_val else -2.0;
             try std.testing.expectEqual(want, got[i]);
@@ -1830,7 +1830,7 @@ test "gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse con
         try cap_arena.reset();
         const out_t = try cap_arena.allocTensor(&.{@intCast(N_SLICE)}, .float32);
         var allocs = [_]qs.ext.replay.ArenaAlloc{
-            .{ .old_off = out_t.byte_offset, .size = qs.types.alignUp(@max(out_t.nbytes(), 16), qs.arena.ARENA_ALIGN) },
+            .{ .old_off = out_t.byteOffset(), .size = qs.types.alignUp(@max(out_t.nbytes(), 16), qs.arena.ARENA_ALIGN) },
         };
 
         var graph = qs.ReplayGraph.init(std.testing.allocator);
@@ -2109,4 +2109,158 @@ test "gpu: #875 MPP tensor<device const half> compile probe" {
         qs.Error.PipelineCompileFailed,
         ctx.pipelines.getOrCompile(ctx.dev, msl, "qs_probe_875_mpp_const", .fast),
     );
+}
+
+test "gpu: TinyConstRing and MedConstRing boundary payloads and >64 consecutive pinned slots" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+
+    // Verify TinyConstRing/MedConstRing/HostBox boundary payloads (256 B, 260 B, 4096 B, 4100 B)
+    // and >64 consecutive pinned MedConstRing slots (cursor advance past busy run).
+    for ([_]usize{ 64, 65, 1024, 1025 }) |n_elems| {
+        var host_buf: [1025]i32 = undefined;
+        for (host_buf[0..n_elems], 0..) |*v, i| v.* = @as(i32, @intCast(i)) * 3 - 512;
+        const arr = m.mlx_array_new_data(&host_buf, &[_]c_int{@intCast(n_elems)}, 1, .int32);
+        defer _ = m.mlx_array_free(arr);
+        var copy_arr = m.mlx_array_new();
+        defer _ = m.mlx_array_free(copy_arr);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&copy_arr, arr, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+        const got = m.mlx_array_data_int32(copy_arr).?;
+        for (host_buf[0..n_elems], 0..) |exp, i| {
+            try std.testing.expectEqual(exp, got[i]);
+        }
+    }
+    var pinned: [80]m.mlx_array = undefined;
+    var p_count: usize = 0;
+    defer for (pinned[0..p_count]) |a| {
+        _ = m.mlx_array_free(a);
+    };
+    var med_payload: [128]i32 = undefined; // 512 B -> MedConstRing tier
+    for (&pinned, 0..) |*slot, k| {
+        for (&med_payload, 0..) |*v, i| v.* = @as(i32, @intCast(k * 1000 + i));
+        slot.* = m.mlx_array_new_data(&med_payload, &[_]c_int{128}, 1, .int32);
+        p_count += 1;
+    }
+    var last_copy = m.mlx_array_new();
+    defer _ = m.mlx_array_free(last_copy);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&last_copy, pinned[pinned.len - 1], gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    const got_last = m.mlx_array_data_int32(last_copy).?;
+    for (0..128) |i| {
+        try std.testing.expectEqual(@as(i32, @intCast((pinned.len - 1) * 1000 + i)), got_last[i]);
+    }
+}
+
+test "gpu: #1155 encReplayBatch mutant-killing non-zero patch+rel offset readback and SIZE_MAX overflow parity" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const msl =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void qs_1155_copy4_u32(
+        \\    device const uint* src [[buffer(0)]],
+        \\    device uint* dst [[buffer(1)]],
+        \\    uint gid [[thread_position_in_grid]]) {
+        \\    if (gid < 4u) dst[gid] = src[gid];
+        \\}
+    ;
+    const pso_orig = try ctx.pipelines.getOrCompile(ctx.dev, msl, "qs_1155_copy4_u32", .fast);
+    const orig_replay_batch = ctx.dev.vt.encReplayBatch orelse return;
+
+    const Wrap = struct {
+        var orig_fn: @TypeOf(orig_replay_batch) = undefined;
+        var batch_calls: usize = 0;
+        var vt: qs.backend.VTable = undefined;
+
+        fn encReplayBatch(
+            enc: *anyopaque,
+            cmds: [*]const qs.backend.ReplayCmd,
+            n_cmds: u32,
+            binds: [*]const qs.backend.ReplayBind,
+            n_binds: u32,
+            bytes_pool: ?[*]const u8,
+            bytes_pool_len: usize,
+            patches: ?[*]const qs.backend.ReplayPatchTensor,
+            n_patches: u32,
+            barrier_mode: u8,
+        ) qs.Error!void {
+            batch_calls += 1;
+            return orig_fn(enc, cmds, n_cmds, binds, n_binds, bytes_pool, bytes_pool_len, patches, n_patches, barrier_mode);
+        }
+    };
+    Wrap.orig_fn = orig_replay_batch;
+    Wrap.batch_calls = 0;
+    Wrap.vt = ctx.dev.vt.*;
+    Wrap.vt.encReplayBatch = Wrap.encReplayBatch;
+
+    var pso = pso_orig;
+    pso.vt = &Wrap.vt;
+
+    var in_buf = try ctx.allocBuffer(64); // 16 x u32
+    defer in_buf.deinit();
+    var out_buf = try ctx.allocBuffer(16); // 4 x u32
+    defer out_buf.deinit();
+
+    const in_words = in_buf.sliceAs(u32, 16).?;
+    for (0..4) |i| {
+        in_words[i] = 0x1111_0000 + @as(u32, @intCast(i)); // off 0
+        in_words[4 + i] = 0x2222_0000 + @as(u32, @intCast(i)); // off 16 (rel only)
+        in_words[8 + i] = 0x3333_0000 + @as(u32, @intCast(i)); // off 32 (patch only)
+        in_words[12 + i] = 0x4444_0000 + @as(u32, @intCast(i)); // off 48 (patch 32 + rel 16)
+    }
+    const out_words = out_buf.sliceAs(u32, 4).?;
+    @memset(out_words, 0);
+
+    // Record graph with non-zero b.offset_or_len == 16 on patch slot 0.
+    var graph = qs.ReplayGraph.init(std.testing.allocator);
+    defer graph.deinit();
+    var rec_enc: qs.Encoder = .{ .vt = &Wrap.vt, .raw = null };
+    try rec_enc.attachRecorder(&graph);
+    const ticket = qs.op_contract.mintTestTicket();
+    const cap_in = try (try (try in_buf.asTensor(&.{4}, .uint32)).withPatch(0)).advanceBytes(16);
+    const out_t = try out_buf.asTensor(&.{4}, .uint32);
+    rec_enc.setPipeline(pso);
+    try rec_enc.setTensorReadOnly(cap_in, 0);
+    try rec_enc.setTensor(out_t, 1);
+    try rec_enc.launchThreads(ticket, .{ 4, 1, 1 }, .{ 4, 1, 1 });
+    try graph.bakeReplayBatch();
+    try std.testing.expect(graph.baked_valid);
+    try std.testing.expectEqual(@as(usize, 16), graph.bindings.items[0].offset_or_len);
+
+    // 1. Live replay with non-zero pt.byteOffset() == 32 -> combined offset 48 -> must read 0x4444_0000..3.
+    const live_pt = try (try in_buf.asTensor(&.{16}, .uint32)).advanceBytes(32);
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        const saved_vt = enc.vt;
+        enc.vt = &Wrap.vt;
+        defer enc.vt = saved_vt;
+        try enc.addHoldForBuf(out_buf.ownerHold().?, out_buf.raw);
+        try graph.replayWithMode(&enc, &.{live_pt}, .scheduled);
+        enc.vt = saved_vt;
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    if (comptime !qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+        try std.testing.expectEqual(@as(usize, 1), Wrap.batch_calls);
+    }
+    try std.testing.expectEqualSlices(u32, &.{ 0x4444_0000, 0x4444_0001, 0x4444_0002, 0x4444_0003 }, out_words);
+
+    // 2. SIZE_MAX overflow (`pt.byteOffset() + b.offset_or_len` wraps size_t) -> Error.InvalidShape (`QS_METAL_RC_BAD_SHAPE`).
+    const overflow_pt = try live_pt.rebindBuffer(in_buf.raw, null, std.math.maxInt(usize) - 8, in_buf.ownerHold());
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        const saved_vt = enc.vt;
+        enc.vt = &Wrap.vt;
+        defer enc.vt = saved_vt;
+        try std.testing.expectError(qs.Error.InvalidShape, graph.replayWithMode(&enc, &.{overflow_pt}, .scheduled));
+        enc.vt = saved_vt;
+        enc.end();
+    }
 }

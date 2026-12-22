@@ -27,8 +27,10 @@ native = set(re.findall(r'"(mlx_\w+)"',(root/'src/mlx_compat/exports.zig').read_
 TABLE = here/'parity-cases.tsv'
 COLUMNS = ['id','exports','form','param','dtype','shape','seeds']
 HOST_DEPENDENT = here/'parity-host-dependent.tsv'
-HOST_DEPENDENT_COLUMNS = ['id','device','remover']
-# Closed set of the 6 remaining #919 host-dependent rows; #919 removes parity-host-dependent.tsv and this guard.
+HOST_DEPENDENT_COLUMNS = ['kind','id','device','remover']
+ALLOWED_HOST_DEPENDENT_KINDS = frozenset({'parity', 'gpu_test'})
+ALLOWED_GPU_TEST_FAMILIES = frozenset({'M1', 'M2', 'M3', 'M4', 'M5'})
+# Closed set of the 6 remaining #919 host-dependent parity rows; #919 removes them.
 ALLOWED_HOST_DEPENDENT_IDS = frozenset({
     'mlx_log2', 'mlx_logaddexp',
     'mlx_logsumexp_axis', 'mlx_random_normal', 'mlx_qqmm', 'mlx_gather_qqmm',
@@ -38,10 +40,11 @@ HOST_DEPENDENT_REMOVER = '#919'
 DTYPES = ['bool','uint8','uint16','uint32','uint64','int8','int16','int32','int64',
           'float16','float32','float64','bfloat16','complex64']
 ITEM_BYTES = [1, 1, 2, 4, 8, 1, 2, 4, 8, 2, 4, 8, 2, 8]
-# Forms parity.py writes as a direct call: (ramp inputs, arguments after them). Every other form is
-# a function f_<form> in parity.c that takes the row.
-GENERIC = {'unary': (1,''), 'binary': (2,''), 'axis': (1,'1,'), 'flag': (1,'true,'),
-           'axis_keepdims': (1,'1,true,')}
+# Direct-call forms: (inputs, extra arguments, input builder); other forms call f_<form>(row).
+GENERIC = {'unary': (1,'','in'), 'binary': (2,'','in'), 'axis': (1,'1,','in'), 'flag': (1,'true,','in'),
+           'axis_keepdims': (1,'1,true,','in'),
+           'unary_hashed': (1,'','in_hashed'), 'binary_hashed': (2,'','in_hashed'),
+           'unary_special': (1,'','in_special'), 'binary_special': (2,'','in_special')}
 # Exports no row can call on both providers, each with its reason. Every other export must run.
 UNCALLABLE = {'mlx_detail_compile_clear_cache': 'its only consumer input, the empty handle, is a '
               'refusal; the refusal row waits for #546'}
@@ -63,6 +66,17 @@ ANY = (1, 6)
 QUANT_BITS = tuple(b*10000 + g*10 + p for b in (2, 3, 4, 5, 6, 8) for g in (32, 64, 128) for p in (0, 1, 2))
 FORMS = {
     'unary': (1, ANY, None), 'binary': (2, ANY, None), 'flag': (1, ANY, None),
+    'unary_hashed': (1, ANY, None), 'binary_hashed': (2, ANY, None),
+    'unary_special': (1, (1, 1), None), 'binary_special': (2, (1, 1), None),
+    'zeros_like': (1, ANY, None), 'zeros_like_dtype': (1, ANY, 'dtype'),
+    'linspace': (0, (1, 1), (0, 1, 2, 3, 4)), 'thread_local_stream': (1, ANY, None),
+    'sum_axes': (1, (3, 3), tuple(range(8))), 'split_sections': (1, (3, 3), tuple(range(8))),
+    'split_sections_shapes': (1, (3, 3), tuple(range(8))), 'axes_refusals': (1, (3, 3), None),
+    'gdn_sumsq': (1, (4, 4), None), 'gather': (1, (2, 3), tuple(range(6))), 'gather_refusals': (1, (3, 3), None),
+    'flatten': (1, (3, 3), tuple(range(5))), 'flatten_refusals': (1, (3, 3), None),
+    'random_split_num': (1, (2, 2), (1, 3)), 'clear_streams': (1, ANY, None),
+    'median_axes': (1, (3, 3), tuple(range(4))), 'median_special': (1, (1, 1), None), 'median_all': (1, (1, 1), None),
+    'thread_local_two_threads': (1, ANY, None), 'erfinv_grid': (0, (1, 1), None),
     'axis': (1, (2, 6), None), 'axis_keepdims': (1, (2, 6), None),
     'device': (0, (0, 0), None), 'nax': (0, (0, 0), None), 'limits': (0, (0, 0), None),
     'error_handler': (1, ANY, None), 'compile_closure': (1, ANY, None), 'custom_kernel': (0, (1, 1), None),
@@ -94,7 +108,8 @@ FORMS = {
     'ones': (0, ANY, None), 'zeros': (0, ANY, None), 'cummax_axis': (1, (2, 2), None),
     'cumsum_axis': (1, (2, 2), None), 'softmax_axes': (1, (2, 2), None),
     'transpose_add': (1, (2, 2), None), 'transpose_contiguous': (1, (2, 2), None),
-    'astype': (1, ANY, 'dtype'), 'layer_norm': (1, ANY, None), 'topk': (1, ANY, None),
+    'astype': (1, ANY, 'dtype'), 'layer_norm': (1, ANY, None),
+    'layer_norm_affine': (3, (2, 2), None), 'topk': (1, ANY, None),
     'topk_axis': (1, (2, 2), None), 'split_concat': (1, ANY, None), 'split_stack': (1, ANY, None),
     'concat_mixed': (2, ANY, 'dtype'),
     **{f'mixed_{op}': (2, ANY, 'dtype') for op in ('add', 'multiply', 'floor_divide', 'remainder', 'power',
@@ -113,6 +128,9 @@ FORMS = {
     'slice_update_dynamic': (2, (2, 2), None),
     'random_bits_default': (1, ANY, (1, 2, 4)), 'random_split': (1, (1, 1), (0, 1)),
     'random_bits': (1, ANY, (1, 2, 4)), 'random_uniform': (1, ANY, None), 'random_normal': (1, ANY, None),
+    'random_normal_affine': (1, ANY, None),
+    'random_normal_loc_scale': (1, ANY, (0, 1, 2)), 'random_normal_broadcast': (2, (2, 2), (0, 1, 2, 3, 4)),
+    'random_normal_refusals': (1, (2, 2), None),
     'random_randint': (1, ANY, None), 'random_categorical': (2, (2, 2), None),
     'random_categorical_shape': (2, (2, 2), None), 'random_categorical_num_samples': (2, (2, 2), None),
     'gather_mm': (2, (3, 3), None), 'conv1d': (2, (3, 3), None), 'gated_delta': (4, (4, 4), (0, 1)),
@@ -130,7 +148,8 @@ FORMS = {
     'rope_partial': (1, (4, 4), (0, 1)), 'rope_dynamic_partial': (1, (4, 4), (0, 1, 2, 3)),
     'reduce_mlx_bf16': (0, (2, 3), (0, 1, 2, 3)),
     'softmax_last': (1, ANY, None), 'softmax_shifted': (1, (2, 4), (0, 1)),
-    'sdpa': (3, (4, 4), None), 'quantize': (1, (2, 2), (0, 1, 2)),
+    'sdpa': (3, (4, 4), None), 'sdpa_masked_sinks': (4, (4, 4), None),
+    'sdpa_causal_sinks': (4, (4, 4), None), 'quantize': (1, (2, 2), (0, 1, 2)),
     'qmm': (2, (2, 2), None), 'gather_qmm': (2, (2, 2), None), 'dequantize': (1, (2, 2), None),
     'quantize_bits': (1, (2, 2), QUANT_BITS),
     'dequantize_bits': (1, (2, 2), tuple(q for q in QUANT_BITS if q % 10 == 0)),
@@ -204,9 +223,9 @@ def render(rows):
         head = (f'BEGIN("{r["id"]}",{c_value(r["dtype"])},{len(r["dims"])},'
                 f'{{{",".join(r["dims"]) or "0"}}},{{{",".join(r["seeds"]) or "0"}}},{c_value(r["param"])})')
         if r['form'] in GENERIC:
-            count, extra = GENERIC[r['form']]
+            count, extra, build = GENERIC[r['form']]
             inputs = [f'a{k}' for k in range(count)]
-            body = (f'mlx_array {",".join(f"{a}=in(r,{k})" for k,a in enumerate(inputs))}; '
+            body = (f'mlx_array {",".join(f"{a}={build}(r,{k})" for k,a in enumerate(inputs))}; '
                     f'RUN({r["exports"][0]}(&y,{",".join(inputs)},{extra}s)); '
                     + ' '.join(f'release({a});' for a in inputs))
         else:
@@ -246,10 +265,11 @@ def inventory(rows):
 
 
 def load_host_dependent(valid_ids, path=HOST_DEPENDENT, *, known_red_ids):
-    """Temporary allow-list for the 6 remaining #919 host-dependent rows on Apple Paravirtual runners.
-    Refuses any row id outside ALLOWED_HOST_DEPENDENT_IDS, any remover other than #919, and any
-    row also listed in the known-red ledger (`known_red_ids`: parse_ledger's ids, the ledger's
-    one parser). #919 deletes parity-host-dependent.tsv and this guard."""
+    """Single owner of host-dependent allowances across ABI parity (kind=parity) and GPU tests
+    (kind=gpu_test). For kind=parity, refuses any row id outside ALLOWED_HOST_DEPENDENT_IDS, any
+    remover other than #919, and any row also listed in the known-red ledger. For kind=gpu_test,
+    requires an explicit Apple Silicon chip family (M1..M5), an issue remover (#N), and an exact
+    `test "..."` match in src/gpu_tests/. Returns only kind=parity entries for compare()."""
     fail = lambda msg: sys.exit(f'{path.name}: {msg}')
     if path.is_symlink() or not path.is_file():
         fail('must be a regular file, not a symlink or missing')
@@ -260,24 +280,43 @@ def load_host_dependent(valid_ids, path=HOST_DEPENDENT, *, known_red_ids):
     if not lines or lines[0].split('\t') != HOST_DEPENDENT_COLUMNS:
         fail('the header must be: ' + '\t'.join(HOST_DEPENDENT_COLUMNS))
     entries = {}
+    gpu_test_ids = set()
     for line in lines[1:]:
         parts = line.split('\t')
         if len(parts) != len(HOST_DEPENDENT_COLUMNS) or not all(parts):
             fail(f'expected {len(HOST_DEPENDENT_COLUMNS)} non-empty columns: {line!r}')
-        rid, device, remover = parts
-        if rid not in valid_ids:
-            fail(f'{rid}: unknown parity case id')
-        if rid not in ALLOWED_HOST_DEPENDENT_IDS:
-            fail(f'{rid}: outside the 8 temporary #919 rows; no other PR may add to {path.name}')
-        if rid in known_red_ids:
-            fail(f'{rid}: also listed in {LEDGER.name}; a row cannot appear in both tables')
+        kind, rid, device, remover = parts
+        if kind not in ALLOWED_HOST_DEPENDENT_KINDS:
+            fail(f'{rid}: unknown kind {kind!r} (expected one of {sorted(ALLOWED_HOST_DEPENDENT_KINDS)})')
         if device != device.strip() or any(c in device for c in '*?[]'):
             fail(f'{rid}: device must be an exact name without surrounding spaces or wildcards: {device!r}')
-        if remover != HOST_DEPENDENT_REMOVER:
-            fail(f'{rid}: remover must be {HOST_DEPENDENT_REMOVER}, got {remover!r}')
-        if (rid, device) in entries:
-            fail(f'{rid}: duplicate entry for device {device!r}')
-        entries[(rid, device)] = remover
+        if kind == 'parity':
+            if rid not in valid_ids:
+                fail(f'{rid}: unknown parity case id')
+            if rid not in ALLOWED_HOST_DEPENDENT_IDS:
+                fail(f'{rid}: outside the 8 temporary #919 rows; no other PR may add to {path.name}')
+            if rid in known_red_ids:
+                fail(f'{rid}: also listed in {LEDGER.name}; a row cannot appear in both tables')
+            if remover != HOST_DEPENDENT_REMOVER:
+                fail(f'{rid}: remover must be {HOST_DEPENDENT_REMOVER}, got {remover!r}')
+            if (rid, device) in entries:
+                fail(f'{rid}: duplicate entry for device {device!r}')
+            entries[(rid, device)] = remover
+        else:
+            if device not in ALLOWED_GPU_TEST_FAMILIES:
+                fail(f'{rid}: gpu_test device must name a chip family in {sorted(ALLOWED_GPU_TEST_FAMILIES)}, got {device!r}')
+            if not re.fullmatch(r'#[1-9][0-9]*', remover):
+                fail(f'{rid}: gpu_test remover must be an issue #N, got {remover!r}')
+            if rid in gpu_test_ids:
+                fail(f'{rid}: duplicate gpu_test entry')
+            module, sep, test_name = rid.partition('.test.')
+            mod_parts = module.split('.')
+            if not sep or mod_parts[0] != 'gpu_tests' or len(mod_parts) > 2:
+                fail(f'{rid}: gpu_test id must start with gpu_tests[.<area>].test.')
+            src_path = root / 'src' / ('/'.join(mod_parts) + '.zig')
+            if not src_path.is_file() or f'test "{test_name}"' not in src_path.read_text(encoding='utf-8'):
+                fail(f'{rid}: gpu_test id does not match a test in {src_path.relative_to(root)}')
+            gpu_test_ids.add(rid)
     return entries
 
 
@@ -644,13 +683,21 @@ def selftest():
     # Parser guards for load_host_dependent() and known-red ledger disjointness.
     with tempfile.TemporaryDirectory() as tmpdir:
         td = Path(tmpdir)
-        hdr = '# Temporary until #919.\nid\tdevice\tremover\n'
+        hdr = '# Host-dependent allowances.\nkind\tid\tdevice\tremover\n'
         allowed_row = 'mlx_log2'
+        valid_gpu_test = 'gpu_tests.sdpa.test.gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, affine + null weight/bias) bit-exact vs Stock MLX 0.33.0'
         empty_p = td/'empty.tsv'
         empty_p.write_bytes(hdr.encode())
         if load_host_dependent(set(ids), empty_p, known_red_ids=frozenset()) != {}:
             sys.exit('selftest empty host-dependent table: expected {}')
         print('selftest empty host-dependent table: pass')
+
+        # A valid gpu_test row passes validation and is NOT returned as a parity allow-list entry.
+        gpu_only_p = td/'gpu_only.tsv'
+        gpu_only_p.write_bytes((hdr + f'gpu_test\t{valid_gpu_test}\tM5\t#667\n').encode())
+        if load_host_dependent(set(ids), gpu_only_p, known_red_ids=frozenset()) != {}:
+            sys.exit('selftest gpu_test row must not leak into parity entries')
+        print('selftest gpu_test row isolated from parity entries: pass')
 
         # Known-red ledger overlap must be refused, with the ids from the ledger's one parser.
         ledger_p = td/'parity-known-red.tsv'
@@ -662,7 +709,7 @@ def selftest():
         if parsed_ledger_ids != frozenset({allowed_row}):
             sys.exit(f'selftest load_ledger ids: unexpected {parsed_ledger_ids!r}')
         overlap_p = td/'overlap.tsv'
-        overlap_p.write_bytes((hdr + f'{allowed_row}\tApple Paravirtual device\t#919\n').encode())
+        overlap_p.write_bytes((hdr + f'parity\t{allowed_row}\tApple Paravirtual device\t#919\n').encode())
         try:
             load_host_dependent(set(ids), overlap_p, known_red_ids=parsed_ledger_ids)
         except SystemExit as exc:
@@ -673,18 +720,24 @@ def selftest():
             sys.exit('selftest parser known-red overlap: accepted overlapping row')
 
         bad_cases = [
-            ('unknown row id', hdr + 'no_such_row\tApple Paravirtual device\t#919\n', 'unknown parity case id'),
-            ('row outside 8 named ids', hdr + f'{first}\tApple Paravirtual device\t#919\n', 'outside the 8 temporary #919 rows'),
-            ('duplicate entry', hdr + f'{allowed_row}\tApple Paravirtual device\t#919\n{allowed_row}\tApple Paravirtual device\t#919\n', 'duplicate entry'),
-            ('wildcard device', hdr + f'{allowed_row}\tApple*\t#919\n', 'wildcards'),
-            ('padded device', hdr + f'{allowed_row}\t Apple Paravirtual device \t#919\n', 'surrounding spaces'),
-            ('bad remover format', hdr + f'{allowed_row}\tApple Paravirtual device\t919\n', 'remover must be #919'),
-            ('other remover pr', hdr + f'{allowed_row}\tApple Paravirtual device\t#999\n', 'remover must be #919'),
-            ('crlf', (hdr + f'{allowed_row}\tApple Paravirtual device\t#919\n').replace('\n', '\r\n'), 'no \\r'),
-            ('wrong header', 'id\tdev\tremover\n', 'the header must be'),
-            ('wrong column count', hdr + f'{allowed_row}\tApple Paravirtual device\n', 'expected 3 non-empty columns'),
-            ('empty column', hdr + f'{allowed_row}\t\t#919\n', 'expected 3 non-empty columns'),
-            ('blank line', hdr + '\n' + f'{allowed_row}\tApple Paravirtual device\t#919\n', 'no blank line'),
+            ('unknown kind', hdr + f'other\t{allowed_row}\tApple Paravirtual device\t#919\n', 'unknown kind'),
+            ('unknown row id', hdr + 'parity\tno_such_row\tApple Paravirtual device\t#919\n', 'unknown parity case id'),
+            ('row outside 8 named ids', hdr + f'parity\t{first}\tApple Paravirtual device\t#919\n', 'outside the 8 temporary #919 rows'),
+            ('duplicate entry', hdr + f'parity\t{allowed_row}\tApple Paravirtual device\t#919\nparity\t{allowed_row}\tApple Paravirtual device\t#919\n', 'duplicate entry'),
+            ('wildcard device', hdr + f'parity\t{allowed_row}\tApple*\t#919\n', 'wildcards'),
+            ('padded device', hdr + f'parity\t{allowed_row}\t Apple Paravirtual device \t#919\n', 'surrounding spaces'),
+            ('bad remover format', hdr + f'parity\t{allowed_row}\tApple Paravirtual device\t919\n', 'remover must be #919'),
+            ('other remover pr', hdr + f'parity\t{allowed_row}\tApple Paravirtual device\t#999\n', 'remover must be #919'),
+            ('gpu_test non-family device', hdr + f'gpu_test\t{valid_gpu_test}\tnot-paravirtual\t#667\n', 'gpu_test device must name a chip family'),
+            ('gpu_test paravirtual device', hdr + f'gpu_test\t{valid_gpu_test}\tApple Paravirtual device\t#667\n', 'gpu_test device must name a chip family'),
+            ('gpu_test bad remover', hdr + f'gpu_test\t{valid_gpu_test}\tM5\t667\n', 'gpu_test remover must be an issue #N'),
+            ('gpu_test unknown test', hdr + 'gpu_test\tgpu_tests.sdpa.test.does_not_exist\tM5\t#667\n', 'does not match a test'),
+            ('gpu_test duplicate', hdr + f'gpu_test\t{valid_gpu_test}\tM5\t#667\ngpu_test\t{valid_gpu_test}\tM5\t#667\n', 'duplicate gpu_test entry'),
+            ('crlf', (hdr + f'parity\t{allowed_row}\tApple Paravirtual device\t#919\n').replace('\n', '\r\n'), 'no \\r'),
+            ('wrong header', 'id\tdevice\tremover\n', 'the header must be'),
+            ('wrong column count', hdr + f'parity\t{allowed_row}\tApple Paravirtual device\n', 'expected 4 non-empty columns'),
+            ('empty column', hdr + f'parity\t{allowed_row}\t\t#919\n', 'expected 4 non-empty columns'),
+            ('blank line', hdr + '\n' + f'parity\t{allowed_row}\tApple Paravirtual device\t#919\n', 'no blank line'),
         ]
         for label, content, expect in bad_cases:
             p = td/(label.replace(' ', '_') + '.tsv')

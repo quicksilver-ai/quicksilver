@@ -6,3 +6,5 @@
 # `precise` on an `.s` file is enforced by the HSACO validator against `asm_contracts.tsv`.
 kernels/gfx1151/qsa_topk.s	hip	precise
 kernels/gfx1201/qsa_topk.s	rdna4_hsa	precise
+kernels/gfx1151/qsa_score.s	hip	precise
+kernels/gfx1201/qsa_score.s	rdna4_hsa	precise

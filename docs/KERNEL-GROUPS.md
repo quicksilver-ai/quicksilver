@@ -1,6 +1,6 @@
 # Kernel Groups and DAG Fusion (KGDAG)
 
-Status: living design page for `quicksilver-ai/quicksilver` main, last checked against commit `849042c3` on 2026-12-21. "We" is the Quicksilver maintainers. We checked the `rdna_sampling` rows against `a071a8cf`. We checked the `formats` row and the Cross-backend compile row against `cc360cf3`. We checked the `common` row and the `ops --> common` diagram edge against `fd33ab65`. We checked the AMD HSA parity row against `c0412d31` on 2026-12-22. We checked its kernel names, script flags and source path, and the AOT, HSACO and ROCr terms, against `b272be84`. The plan lives in epic [#221](https://github.com/quicksilver-ai/quicksilver/issues/221) (kernel groups) and issue [#223](https://github.com/quicksilver-ai/quicksilver/issues/223) (fusion). This page records what the code does now. The [Gaps](#gaps) section is the one list of what is not done.
+Status: living design page for `quicksilver-ai/quicksilver` main, last checked against commit `849042c3` on 2026-12-21. "We" is the Quicksilver maintainers. We checked the `rdna_sampling` rows against `a071a8cf`. We checked the `formats` row against `cc360cf3`. We checked the `common` row and the `ops --> common` diagram edge against `fd33ab65`. We checked the AMD HSA parity row against `c0412d31` on 2026-12-22. We checked its kernel names, script flags and source path, and the AOT, HSACO and ROCr terms, against `b272be84` on 2026-12-22. We checked the `fusion` row, the GPU execution row and the Cross-backend compile row against `84df38f4` on 2026-12-22. We checked the HSA and `qs-kg-validate` terms against `275fca6e` on 2026-12-22. We checked the AMD HSA parity row's flags and modes, and the diagram edges to `common`, against `da63d42b` on 2026-12-22. We checked the math-mode rows and build-matrix tags on 2026-12-22. The plan lives in epic [#221](https://github.com/quicksilver-ai/quicksilver/issues/221) (kernel groups) and issue [#223](https://github.com/quicksilver-ai/quicksilver/issues/223) (fusion). This page records what the code does now. The [Gaps](#gaps) section is the one list of what is not done.
 
 Editing rule: this page names the file that owns each set the code grows (cores, loaders, store hooks, graphs, weight formats, counts) and never copies its members. It may list closed enums, such as core kinds, slot names, rule tags and math-mode tags.
 
@@ -37,14 +37,16 @@ The number of hand-written fused kernels grows with the product of weight format
 | Graph | A fusion graph: one root core with its slots filled, or a two-stage or horizontal composite of cores. In code it is a tree (`fusion/src/tree.zig`). |
 | Build matrix | A list of entries (graph, math order, backend, math-mode tag) that the generator turns into source at build time. |
 | Math order | The reduction order a graph must follow. `fast_lossless` is Quicksilver's own fixed order. `mlx` is MLX's order. |
-| Math mode | The Metal compiler setting (`src/types.zig`). `fast` allows fast math. `precise` uses `MTLMathModeSafe` without floating-point contraction. `mlx_safe` uses `MTLMathModeSafe` with contraction, as stock MLX does. |
-| Math-mode tag | The `contract.KernelGroup` value on a build-matrix entry: `smoke`, `qwen4`, `nax_bf16` or `nax_int8`. It is not a package name. |
+| Math mode | The Metal compiler setting (`src/backend/math_mode.zig`, re-exported by `src/types.zig`). `fast` allows fast math. `precise` uses `MTLMathModeSafe` with precise FP32 functions and without floating-point contraction. `mlx_safe` uses `MTLMathModeSafe` with fast FP32 functions and contraction enabled, as stock MLX does. |
+| Math-mode tag | The `math_mode.KernelGroup` value (re-exported by `contract.zig`) on a build-matrix entry: `smoke`, `qwen4`, `nax_bf16` or `nax_int8`. It is not a package name. |
 | Smoke kernel | A minimal kernel that tests the generator and the toolchain. It is not a model operation. The `smoke` math-mode tag also covers two more sets in `fusion/src/graphs.zig`. The fusion extension graphs run on Metal in GPU tests (`src/gpu_tests/fusion_x.zig`). The example graphs exist only as host headers. They are the `PHASE1_AOT_MATRIX_HEAD` entries that `DEVICE_SMOKE_GRAPHS_HEAD` leaves out. |
 | NAX | The matrix units of Apple GPUs that Metal 4.0 exposes. |
 | LLVM IR, AIR | LLVM IR is the compiler's intermediate form. AIR is Apple's LLVM IR form of a compiled Metal kernel. |
 | AOT | Ahead of time: compiled at build time instead of at run time. |
 | HSACO | An AMD GPU code object file (`.hsaco`) that LLVM builds for an RDNA or CDNA chip. |
+| HSA | Heterogeneous System Architecture: the HSA Foundation's standard GPU queue interface, which ROCr implements for AMD GPUs. |
 | ROCr | The ROCm runtime library, `libhsa-runtime64.so`. `hsa_loader.zig` loads code objects through it. |
+| `qs-kg-validate` | The kernel-group AOT artifact validator ([`validate_cli.zig`](../packages/groups/common/src/validate_cli.zig)). `zig build qs-kg-validate` builds it. |
 | Mutant | A deliberately changed copy of a kernel, used to show that a check can fail. |
 | Candidate, control | In the Qwen4 parity and benchmark suites, a candidate is a generated fused kernel. The control is the existing Qwen4 kernel that the candidate must match. |
 
@@ -61,7 +63,7 @@ Each directory under `packages/groups/` is one group. Each group's `quickpack.ya
 | Group | Package name | What it holds | `endpoints` | Status on main |
 |---|---|---|---|---|
 | `common` | `quickgroup-common` | The portable C++14 kernel header `include/qs_kernel.h`, shared math headers in `include/` that other groups' kernels include (such as `qs_rope_math.h`), smoke kernels, source assembly and kernel validators. | metal, cuda, rdna4, hip | Imported by the runtime; smoke kernel precompiled |
-| `fusion` | `quickgroup-fusion` | The graph model (`src/tree.zig`) and the generator library (`src/params.zig`, `src/codegen.zig`). The smoke, extension, Qwen4 candidate, and Wave 2 model-op nodes, graphs, and build matrices (`src/graphs.zig`, `src/wave2_graphs.zig`, `src/wave2b_graphs.zig`), typed model-op dispatchers and CPU reference oracles (`src/wave2_ops.zig`, `src/wave2b_ops.zig`), and their cores and hooks in `kernels/` (listed in `units.zig`). | metal, cuda, rdna4, hip | Precompiled; GPU tests and Qwen4 suites only |
+| `fusion` | `quickgroup-fusion` | The graph model (`src/tree.zig`) and the generator library (`src/params.zig`, `src/codegen.zig`). The smoke, extension, Qwen4 candidate, and Wave 2 model-op nodes, graphs, and build matrices (`src/graphs.zig`, `src/wave2_graphs.zig`, `src/wave2b_graphs.zig`), typed model-op dispatchers and CPU reference oracles (`src/wave2_ops.zig`, `src/wave2b_ops.zig`), and their cores and hooks in `kernels/` (listed in `units.zig`). Standalone portable kernels in `kernels/*.qk.hpp`, declared in `backends.tsv`, with Metal sources in `msl.zig` and a CPU reference in `src/rdna_routing_ref.zig`. | metal, cuda, rdna4, hip | Precompiled; GPU tests and Qwen4 suites only |
 | `nax_bf16` | `quickgroup-nax-bf16` | The Standard BF16 cores, loaders and store hooks, their nodes and graphs, zero-overhead proofs, and dispatch API. | metal | Dispatch API; GPU tests only |
 | `nax_int8` | `quickgroup-nax-int8` | The Fast 8-bit cores, loaders, scale folds and store hooks, their nodes and graphs, zero-overhead proofs, and dispatch API. | metal | Dispatch API; GPU tests and Qwen4 suites only |
 | `attn` | `quickgroup-attn` | Attention kernels in `shared` and `bf16` parts. The `int8` part has contract types only (`src/int8.zig`). | metal | Precompiled; GPU tests only |
@@ -118,14 +120,15 @@ flowchart BT
   bf16 --> common
   bf16 --> fusion
   int8 --> core
-  int8 --> common
   int8 --> fusion
   attn --> core
   attn --> common
+  elem --> common
   llm --> common
   nax --> common
   ops --> common
   rdna --> common
+  rdna_attn --> common
   qwen4 --> fusion
   qwen4 --> int8
   qwen4 --> core
@@ -206,12 +209,12 @@ A graph compiles only through an entry in a build matrix (`AotMatrixEntry` in `f
 - `PHASE1_AOT_MATRIX` drives the C++14 host headers. Its rows for CUDA, HIP and RDNA 4 all carry the `smoke` tag. No fused kernel runs on those backends.
 - `DEVICE_SMOKE_GRAPHS` drives the Metal device sources. Despite its name, the joined list holds graphs of every tag. The `fusion` list holds only `smoke` and `qwen4` entries. In each file, `validateMatrices` requires each entry to also be in that file's `PHASE1_AOT_MATRIX`, with the same backend and tag.
 
-`contract.pipelineMathMode` sets the math mode of each generated kernel:
+`math_mode.pipelineMathMode` (in `src/backend/math_mode.zig`, re-exported by `contract.zig`) sets the math mode of each generated kernel using `math_mode.groupMathMode(group)` when the tag has an override, and `math_mode.fromOrder(order)` otherwise:
 
-- An entry tagged `qwen4` compiles in `mlx_safe` mode.
-- Other entries follow their math order. `fast_lossless` gives `fast` for now (see the Smaller gaps block under [Gaps](#gaps)). `mlx` would give `precise`, but every entry on main uses `fast_lossless`.
+- Entries tagged `qwen4` or `nax_int8` compile in `mlx_safe` mode (`MTLMathModeSafe` with FP contraction ON).
+- Entries tagged `smoke` or `nax_bf16` follow `math_mode.fromOrder(order)`. `fast_lossless` gives `fast`, and `mlx` gives `precise`. Every entry on main uses `fast_lossless`.
 
-The tag follows the graph's use, not the package that holds its hooks. For example, the `nax_gemm_i8_*` and `nax_w8a16_*` graphs use `nax_int8` hooks but carry the tag `qwen4`, so they compile in `mlx_safe` mode. Graphs whose ids start with `nax_int8_` carry the tag `nax_int8`.
+Every entry in the two matrices of `packages/groups/nax_int8/src/graphs.zig` carries the `nax_int8` tag. The counts are `EXPECTED_DEV_GRAPH_COUNT` and `EXPECTED_AOT_GRAPH_COUNT` in `packages/groups/nax_int8/src/root.zig`. Every graph built over the `nax_int8/` headers shares one tag and compiles in `mlx_safe` mode.
 
 ## The build flow
 
@@ -395,11 +398,11 @@ Each group's `quickpack.yaml` names its test command under `scripts.test`. Count
 | NAX groups | `zig build quickgroup-nax-bf16-test`, `zig build quickgroup-nax-int8-test` | Each group's tests, including its expected matrix-entry count | Yes, through `zig build test` |
 | Zig source rules | `zig build zigcheck` | Rules in `src/zigcheck/table.zig` | Yes, through `zig build test` |
 | Kernel-group invariants | `zig build kernel-groups-check` | Rules R1, R2, R2b, R3 and R4 in `packages/groups/kernel_groups_check.zig`. They cover each group's unit list, `backends.tsv` rows, math modes in `src/metal_units.zig`, `endpoints`, and `dependencies:` coverage and acyclicity. R2b also requires `src/metal_units.zig` to list every generated unit in `manifest.tsv`. R4 has no tracked exceptions, and a test keeps `TRACKED_EXCEPTIONS` empty. | Yes, through `zig build test` |
-| GPU execution | `zig build gpu-test` | Fused kernels run on a Metal device against references (`src/gpu_tests/fusion*.zig`), including the NAX dispatch APIs | Yes, in both GPU CI lanes ([METAL-EPIC.md](METAL-EPIC.md#outcome-and-evidence-status) owns when each runs). The macOS job builds the test binary with `gpu-test-build`; NAX sections skip on a device without NAX. |
+| GPU execution | `zig build gpu-test` | Fused kernels run on a Metal device against references (`src/gpu_tests/fusion*.zig`; the fusion group's standalone kernels in `src/gpu_tests/kernels.zig`), including the NAX dispatch APIs | Yes, in both GPU CI lanes ([METAL-EPIC.md](METAL-EPIC.md#outcome-and-evidence-status) owns when each runs). The macOS job builds the test binary with `gpu-test-build`; NAX sections skip on a device without NAX. |
 | Qwen4 candidate parity | `zig build qwen4-fus-parity` | Candidates with a Metal control must match it bit for bit | No |
 | Qwen4 candidate timing | `zig build qwen4-fus-bench -Dmicrobench=<path>` | Paired A/B timing and bit-exact checks of candidates against their controls, on a GPU | No |
-| Cross-backend compile | `.github/workflows/kernel-groups-aot.yml` | On Linux, group and generated sources compile for CUDA (Clang and NVRTC), AMD RDNA 3.5 (`gfx1151`), RDNA 4 (`gfx1201`), CDNA3 (`gfx942`), and to LLVM IR, plus native `gfx1151` `.s` assembly assemble/link/HSACO validation via `qs-kg-validate`. No job in this workflow compiles Metal. | On pushes to `main` and pull requests that change a listed path, and on manual runs. The [`on:` block](../.github/workflows/kernel-groups-aot.yml) of the workflow lists the paths. The pull-request list is narrower than the push list. |
-| AMD HSA parity | `zig build qs-rdna-hsa-parity`, then [`scripts/run-rdna-hsa-parity.sh`](../scripts/run-rdna-hsa-parity.sh) with the HSACO SHA-256 values that CI printed. `check-kernel-groups-aot.sh` prints them. For `k_qsa_samp_topk`, pass `--expected-topk-sha256` the `standalone_sha256` on its `entry=k_qsa_samp_topk` line. For `qs_fmt_quant_q8_1_f32`, pass `--expected-q8-sha256` the `sha256` on the `kernel=k<N>_qs_formats_quant` line that has `arch=gfx1151_w32` and `math_mode=precise`. Its source file is `packages/groups/formats/kernels/qs_formats_quant.qk.hpp`. | The script first verifies the pinned LLVM AOT toolchain (`scripts/ci/fetch-pinned.sh --verify llvm-aot-toolchain`). It then builds the kernels for `gfx1151` with that toolchain and the CI AOT flags, plus one planted wrong copy of each. `qs-rdna-hsa-parity` checks each HSACO's SHA-256 before it loads it. It loads the code objects through ROCr `libhsa-runtime64.so`, with no HIP ([`hsa_loader.zig`](../packages/groups/common/src/hsa_loader.zig)). Results must match a Zig CPU reference bit for bit, and each planted wrong copy must fail. The log records the command and the SHA-256 of each HSACO, the inputs, the expected outputs and the script. `KernelChoice` in [`rdna_hsa_parity_main.zig`](../packages/groups/rdna_hsa_parity_main.zig) names the kernels it accepts. Without the ROCr library it exits with code 3, never a pass. | No. Run it by hand on a `gfx1151` host. `zig build test` runs only its mock-HSA unit tests (`zig build rdna-hsa-parity-test`). |
+| Cross-backend compile | `.github/workflows/kernel-groups-aot.yml` | On Linux, group and generated sources compile for CUDA (Clang and NVRTC), AMD RDNA 3.5 (`gfx1151`), RDNA 4 (`gfx1201`), CDNA3 (`gfx942`), and to LLVM IR. It also assembles and links each group's `.s` files, and validates each HSACO with `qs-kg-validate` for the chip that its `kernels/<chip>/` folder names. No job in this workflow compiles Metal. | On pushes to `main` and pull requests that change a listed path, and on manual runs. Both triggers list the same paths in the workflow's [`on:` block](../.github/workflows/kernel-groups-aot.yml). CI checks that the two lists match (`scripts/check-workflow-pipefail.rb`). |
+| AMD HSA parity | `zig build qs-rdna-hsa-parity`, then [`scripts/run-rdna-hsa-parity.sh`](../scripts/run-rdna-hsa-parity.sh) with the HSACO SHA-256 values that CI printed. `check-kernel-groups-aot.sh` prints them. For `k_qsa_samp_topk`, pass the `standalone_sha256` on its `chip=gfx1151 entry=k_qsa_samp_topk` line as `--expected-samp-topk-sha256`. The script also accepts the alias `--expected-topk-sha256`. For `k_qsa_topk`, pass the `standalone_sha256` on its `chip=gfx1151 entry=k_qsa_topk` line as `--expected-attn-topk-sha256`. For `qs_fmt_quant_q8_1_f32`, pass the `sha256` on the `kernel=k<N>_qs_formats_quant` line that has `arch=gfx1151_w32` and `math_mode=precise` as `--expected-q8-sha256`. Its source file is `packages/groups/formats/kernels/qs_formats_quant.qk.hpp`. The script requires every `--expected-*-sha256` value unless you pass `--preflight-only`. By default it builds and runs the kernels on the `gfx1151` host. `--build-bundle <dir>` builds them on a machine with no GPU and packs them with the parity binary and the script. `--prebuilt-dir <dir>` runs that bundle on the host with no compiler or Zig. | Outside `--prebuilt-dir` mode, the script first verifies the pinned LLVM AOT toolchain (`scripts/ci/fetch-pinned.sh --verify llvm-aot-toolchain`). It then builds the kernels for `gfx1151` with that toolchain and the CI AOT flags, plus one planted wrong copy of each. In `--prebuilt-dir` mode, it checks every bundle file against `bundle.sha256` instead. `qs-rdna-hsa-parity` checks each HSACO's SHA-256 before it loads it. It loads the code objects through ROCr `libhsa-runtime64.so`, with no HIP ([`hsa_loader.zig`](../packages/groups/common/src/hsa_loader.zig)). Results must match a Zig CPU reference bit for bit, and each planted wrong copy must fail. The log records the command and the SHA-256 of each HSACO, the inputs, the expected outputs and the script. `KernelChoice` in [`rdna_hsa_parity_main.zig`](../packages/groups/rdna_hsa_parity_main.zig) names the kernels it accepts. Without the ROCr library it exits with code 3, never a pass. | No. Run the default and `--prebuilt-dir` modes by hand on a `gfx1151` host. `zig build test` runs only its mock-HSA unit tests (`zig build rdna-hsa-parity-test`). |
 | Metal compile | `scripts/check-kernel-groups-aot.sh --metal` | On macOS, group sources and the `qs-fusion-gen --device-msl` sources compile to metallibs with the pinned Metal toolchain. The script deletes the metallibs when it exits. | Yes, in the macOS job in `ci.yml` |
 
 </details>
@@ -421,7 +424,7 @@ Each group's `quickpack.yaml` names its test command under `scripts.test`. Count
 | Only the Qwen4 benchmark suite times fused kernels, against their Qwen4 controls. No CI job runs it, and nothing times the graphs tagged `nax_bf16` or `nax_int8`. | The paired A/B in #223 for the NAX graphs. |
 | Rule 6 refuses every graph that requests the `mlx` math order. | Unfused output types in the operation contracts, and parity evidence (#223). |
 | The rules do not check cross-thread register reads or tail safety (correct results when a shape is not a multiple of the tile). | The maintainers plan to add these rules when an analysis of compiled AIR can compute those facts, as `fusion/src/tree.zig` says (#221 "Proofs"). |
-| The `fast_lossless` to `fast` mapping is marked temporary in `contract.zig`. | The math-mode owner work in [#520](https://github.com/quicksilver-ai/quicksilver/issues/520). |
+| The default `fast_lossless` to `fast` mapping lives in `src/backend/math_mode.zig` (`fromOrder`). | Remaining order-to-mode call sites and D5 mode flips in [#520](https://github.com/quicksilver-ai/quicksilver/issues/520) (MM-2). |
 | No CI job runs `qwen4-fus-parity`, and the suite skips rows that need an MLX reference. | Add the suite to CI, and wire the MLX reference from #525 into it. |
 
 </details>
