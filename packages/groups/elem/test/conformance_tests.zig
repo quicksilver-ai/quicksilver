@@ -11,6 +11,7 @@ const kg_elem = @import("quickgroup_elem");
 
 const UnitSpec = struct {
     rel_path: []const u8,
+    math_mode: []const u8,
     msl: []const u8,
     entries: []const [:0]const u8,
 };
@@ -18,26 +19,31 @@ const UnitSpec = struct {
 const ALL_UNITS = [_]UnitSpec{
     .{
         .rel_path = "kernels/qs_elem_unary_binary.qk.hpp",
+        .math_mode = "precise",
         .msl = kg_elem.UNARY_BINARY_MSL,
         .entries = &kg_elem.UNARY_BINARY_ENTRIES,
     },
     .{
         .rel_path = "kernels/qs_elem_movement.qk.hpp",
+        .math_mode = "mlx_safe",
         .msl = kg_elem.MOVEMENT_MSL,
         .entries = &kg_elem.MOVEMENT_ENTRIES,
     },
     .{
         .rel_path = "kernels/qs_elem_reduce_tile.qk.hpp",
+        .math_mode = "precise",
         .msl = kg_elem.REDUCE_TILE_MSL,
         .entries = &kg_elem.REDUCE_TILE_ENTRIES,
     },
     .{
         .rel_path = "kernels/qs_elem_index_sort_quant.qk.hpp",
+        .math_mode = "mlx_safe",
         .msl = kg_elem.INDEX_SORT_QUANT_MSL,
         .entries = &kg_elem.INDEX_SORT_QUANT_ENTRIES,
     },
     .{
         .rel_path = "kernels/qs_elem_nn_sdpa.qk.hpp",
+        .math_mode = "mlx_safe",
         .msl = kg_elem.NN_SDPA_MSL,
         .entries = &kg_elem.NN_SDPA_ENTRIES,
     },
@@ -72,7 +78,7 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
     var total_entries: usize = 0;
 
     for (ALL_UNITS, 0..) |unit, ui| {
-        const row = try std.fmt.bufPrint(&row_buf, "{s}\tmetal\tprecise", .{unit.rel_path});
+        const row = try std.fmt.bufPrint(&row_buf, "{s}\tmetal\t{s}", .{ unit.rel_path, unit.math_mode });
         try std.testing.expect(std.mem.indexOf(u8, kg_elem.BACKENDS_MANIFEST, row) != null);
 
         // Exact bijection: number of kernel definitions (direct + macro-instantiated) equals entry list length.

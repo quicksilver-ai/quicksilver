@@ -243,11 +243,20 @@ const QsCopyStrided3dGenParams = extern struct {
     stride2: i64,
 };
 
+fn unitPrimaryMathMode(id: metal_units.UnitId) types.MathMode {
+    return switch (metal_units.primaryMode(id)) {
+        .fast => .fast,
+        .precise => .precise,
+        .relaxed => .relaxed,
+        .mlx_safe => .mlx_safe,
+    };
+}
+
 fn getGroupOpsCopyPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_ops.COPY_MSL,
-        .math_mode = .precise,
+        .math_mode = unitPrimaryMathMode(.kg_ops_copy),
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -256,7 +265,7 @@ fn getGroupOpsLayoutPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_ops.LAYOUT_MSL,
-        .math_mode = .precise,
+        .math_mode = unitPrimaryMathMode(.kg_ops_layout),
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -265,7 +274,7 @@ fn getGroupOpsNormReducePso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]c
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_ops.NORM_REDUCE_MSL,
-        .math_mode = .precise,
+        .math_mode = unitPrimaryMathMode(.kg_ops_norm_reduce),
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -274,7 +283,7 @@ fn getGroupOpsMatmulMlxPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]co
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_ops.MATMUL_MLX_MSL,
-        .math_mode = .precise,
+        .math_mode = unitPrimaryMathMode(.kg_ops_matmul_mlx),
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -283,7 +292,7 @@ fn getGroupOpsMatmulFastPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]c
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_ops.MATMUL_MSL,
-        .math_mode = if (dev.isMlxMathOrder()) .precise else .fast,
+        .math_mode = if (dev.isMlxMathOrder()) unitPrimaryMathMode(.kg_ops_matmul) else .fast,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -297,7 +306,7 @@ fn getGroupOpsSdpaPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_ops.SDPA_MSL,
-        .math_mode = .precise,
+        .math_mode = unitPrimaryMathMode(.kg_ops_sdpa),
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -306,7 +315,7 @@ fn getNaxOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Erro
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = NAX_OPS_MSL,
-        .math_mode = if (dev.isMlxMathOrder()) .precise else .fast,
+        .math_mode = if (dev.isMlxMathOrder()) unitPrimaryMathMode(.qs_nax_ops) else .fast,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -4194,7 +4203,7 @@ pub const sigmoid_contract: op_contract.OpContract(
     .kernels = .init(.{
         .metal_fast_bf16 = &.{"qs_sigmoid_bf16"},
         .metal_mlx_bf16 = &.{"qs_sigmoid_mlx_bf16"},
-        .metal_fast_f32 = &.{"qs_sigmoid_f32"},
+        .metal_fast_f32 = &.{"qs_ops_sigmoid_f32"},
         .metal_mlx_f32 = &.{"qs_sigmoid_mlx_f32"},
     }),
     .dims = sigmoidDims,

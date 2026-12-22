@@ -221,10 +221,16 @@ test "gpu: q2G64Gemm (DFlash2 affine Q2-G64) parity vs qs_qmm_affine_gen_bf16 & 
         .lhs_is_u32 = 0,
         .rhs_is_u32 = 0,
     };
+    const gen_mode: qs.types.MathMode = switch (qs.metal_units.primaryMode(.kg_elem_index_sort_quant)) {
+        .fast => .fast,
+        .precise => .precise,
+        .relaxed => .relaxed,
+        .mlx_safe => .mlx_safe,
+    };
     const gen_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
         .fn_name_z = "qs_qmm_affine_gen_bf16",
         .msl_source = kg_elem.INDEX_SORT_QUANT_MSL,
-        .math_mode = .precise,
+        .math_mode = gen_mode,
     });
 
     var cb = try ctx.beginCommandBuffer(true);

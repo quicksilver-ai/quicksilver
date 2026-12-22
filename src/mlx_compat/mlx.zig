@@ -3979,11 +3979,17 @@ inline fn ceilDiv(a: u32, b: u32) u32 {
 }
 
 fn getElemPso(dev: ext.Device, cache: *ext.PipelineCache, fn_name_z: [:0]const u8) ext.Error!ext.Pipeline {
-    const msl_source = kg_elem.sourceFor(fn_name_z) orelse return error.FunctionNotFound;
+    const u = root.metal_units.elemUnitFor(fn_name_z) orelse return error.FunctionNotFound;
+    const mode: root.types.MathMode = switch (u.modes[0]) {
+        .fast => .fast,
+        .precise => .precise,
+        .relaxed => .relaxed,
+        .mlx_safe => .mlx_safe,
+    };
     const bundle: ext.KernelBundle = .{
         .fn_name_z = fn_name_z,
-        .msl_source = msl_source,
-        .math_mode = .precise,
+        .msl_source = u.source,
+        .math_mode = mode,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }

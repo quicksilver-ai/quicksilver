@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Single-owner foundation copy/embed/slice/concat2/fill/cast/tile kernels
 // (migrated verbatim from src/metal/qs_ops.metal).
+#include "qs_kernel.h"
 #include <metal_stdlib>
 #include <metal_math>
 

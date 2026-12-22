@@ -1807,10 +1807,16 @@ fn dispatchGroupedMetal(
         .lhs_is_u32 = 0,
         .rhs_is_u32 = 0,
     };
+    const grouped_mode: types.MathMode = switch (metal_units.primaryMode(.kg_elem_index_sort_quant)) {
+        .fast => .fast,
+        .precise => .precise,
+        .relaxed => .relaxed,
+        .mlx_safe => .mlx_safe,
+    };
     const pipe = try cache.getOrCompileBundle(dev, .{
         .msl_source = kg_elem.INDEX_SORT_QUANT_MSL,
         .fn_name_z = grouped_contract.kernels.get(v.route)[0],
-        .math_mode = .precise,
+        .math_mode = grouped_mode,
     });
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pipe);

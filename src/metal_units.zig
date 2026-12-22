@@ -291,7 +291,7 @@ pub const static_units = [_]Unit{
         .id = .qs_nax_ops,
         .name = "qs_nax_ops.metal",
         .source = kg_nax.NAX_OPS_MSL,
-        .modes = &.{ .precise, .fast },
+        .modes = &.{ .mlx_safe, .fast },
         .metal_std = .metal4_0,
     },
     .{
@@ -354,7 +354,7 @@ pub const static_units = [_]Unit{
         .id = .kg_elem_movement,
         .name = "qs_elem_movement.qk.hpp",
         .source = kg_elem.MOVEMENT_MSL,
-        .modes = &.{.precise},
+        .modes = &.{.mlx_safe},
         .metal_std = .metal3_2,
     },
     .{
@@ -368,14 +368,14 @@ pub const static_units = [_]Unit{
         .id = .kg_elem_index_sort_quant,
         .name = "qs_elem_index_sort_quant.qk.hpp",
         .source = kg_elem.INDEX_SORT_QUANT_MSL,
-        .modes = &.{.precise},
+        .modes = &.{.mlx_safe},
         .metal_std = .metal3_2,
     },
     .{
         .id = .kg_elem_nn_sdpa,
         .name = "qs_elem_nn_sdpa.qk.hpp",
         .source = kg_elem.NN_SDPA_MSL,
-        .modes = &.{.precise},
+        .modes = &.{.mlx_safe},
         .metal_std = .metal3_2,
     },
     .{
@@ -403,7 +403,7 @@ pub const static_units = [_]Unit{
         .id = .kg_ops_matmul_mlx,
         .name = "qs_ops_matmul_mlx.qk.hpp",
         .source = kg_ops.MATMUL_MLX_MSL,
-        .modes = &.{.precise},
+        .modes = &.{.mlx_safe},
         .metal_std = .metal3_2,
     },
     .{
@@ -417,7 +417,7 @@ pub const static_units = [_]Unit{
         .id = .kg_ops_sdpa,
         .name = "qs_ops_sdpa.qk.hpp",
         .source = kg_ops.SDPA_MSL,
-        .modes = &.{.precise},
+        .modes = &.{.mlx_safe},
         .metal_std = .metal3_2,
     },
     .{
@@ -480,7 +480,7 @@ pub const static_units = [_]Unit{
         .id = .kg_attn_merge,
         .name = "attn_merge.qk.hpp",
         .source = kg_attn_msl.MERGE_UNIT_MSL,
-        .modes = &.{.precise},
+        .modes = &.{.mlx_safe},
         .metal_std = .metal3_2,
     },
     .{
@@ -494,14 +494,14 @@ pub const static_units = [_]Unit{
         .id = .kg_attn_lane_bf16,
         .name = "attn_lane_bf16.metal",
         .source = kg_attn_msl.LANE_UNIT_MSL,
-        .modes = &.{.precise},
+        .modes = &.{.mlx_safe},
         .metal_std = .metal4_0,
     },
     .{
         .id = .kg_attn_qkv_packed_bf16,
         .name = "attn_qkv_packed_bf16.metal",
         .source = kg_attn_msl.QKV_PACKED_UNIT_MSL,
-        .modes = &.{.precise},
+        .modes = &.{.mlx_safe},
         .metal_std = .metal4_0,
     },
 };
@@ -592,6 +592,28 @@ comptime {
 pub fn get(id: UnitId) Unit {
     for (static_units) |u| {
         if (u.id == id) return u;
+    }
+    unreachable;
+}
+
+/// Primary (safe/default) math mode declared for `id` in `static_units`.
+pub fn primaryMode(id: UnitId) MathMode {
+    return get(id).modes[0];
+}
+
+/// Single-owner lookup from a `quickgroup-elem` kernel entry name to its `metal_units.Unit`
+/// (carrying both assembled MSL source and declared math mode).
+pub fn elemUnitFor(fn_name: []const u8) ?Unit {
+    const src = kg_elem.sourceFor(fn_name) orelse return null;
+    for ([_]UnitId{
+        .kg_elem_unary_binary,
+        .kg_elem_movement,
+        .kg_elem_reduce_tile,
+        .kg_elem_index_sort_quant,
+        .kg_elem_nn_sdpa,
+    }) |id| {
+        const u = get(id);
+        if (u.source.ptr == src.ptr and u.source.len == src.len) return u;
     }
     unreachable;
 }

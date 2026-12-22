@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // quickgroup-elem Slice 2: Where, Arange, Fill, Pad, SliceUpdate, DynSliceUpdate Metal kernels.
 // Moved verbatim from src/metal/qs_elem_ops.metal.
+#include "qs_kernel.h"
 #include <metal_stdlib>
 #include <metal_math>
 
