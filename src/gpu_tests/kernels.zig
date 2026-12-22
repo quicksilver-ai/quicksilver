@@ -1192,8 +1192,11 @@ test "gpu: fc-specialize T1-T5 and function-constant specialization across MSL, 
     try std.testing.expectEqual(@as(u32, 115), try RunOne.exec(&ctx, p_t2, &out_buf, out_u32, tt));
 
     // T3-T5 require the precompiled `.metallib` fixture built via `qs-aot --test-unit`.
-    try std.testing.expect(fc_probe_metallib.precompile_enabled);
-    try std.testing.expectEqual(@as(usize, 1), fc_probe_metallib.entries.len);
+    // Guard with `comptime` so `-Dprecompile-metal=false` builds still compile other filtered
+    // GPU tests while failing closed if this test itself runs without precompiled metallibs.
+    if (comptime !fc_probe_metallib.precompile_enabled or fc_probe_metallib.entries.len != 1) {
+        return error.TestUnexpectedResult;
+    }
     const probe_entry = fc_probe_metallib.entries[0];
     try std.testing.expect(std.mem.startsWith(u8, probe_entry.metallib, "MTLB"));
 
