@@ -1,32 +1,50 @@
-//! Mandatory License Compliance, SPDX Detection & Attribution Preservation for `quickpack` (`qpk`).
+// SPDX-License-Identifier: Apache-2.0
+//! License Gate, Single-Pass SPDX/Fingerprint Scanner, Declared-License Reader & Attribution (`license-gate` rev 3).
 //!
-//! Ensures `qpk` NEVER copies, vendors, adapts, or installs code without verifying license compatibility:
-//! - Detects SPDX licenses from:
-//!   1. `quickpack.yaml` (`package.license`)
-//!   2. `LICENSE`, `LICENSE.txt`, `LICENSE.md`, `LICENSE-MIT`, `LICENSE-APACHE`, `COPYING`,
-//!      `COPYING.txt`, `COPYING.LESSER`, `UNLICENSE` text fingerprinting
-//!   3. `Cargo.toml` (`license = "..."`), `package.json`, `pyproject.toml`
-//!   4. Per-file `SPDX-License-Identifier:` headers across source files (catches GPL-infected /
-//!      mixed-license files hidden inside an otherwise permissive repository!)
-//! - Fail-closed enforcement against `license_policy:` (`allow`, `deny`, `allow_unknown`, `allow_copyleft`):
-//!   - `.permissive`: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, 0BSD, Unlicense, BSL-1.0, CC0-1.0
-//!   - `.weak_copyleft`: MPL-2.0, LGPL-2.1, LGPL-3.0, EPL-2.0 (warn; blocked for vendored copy unless allowlisted)
-//!   - `.strong_copyleft`: GPL-2.0, GPL-3.0, AGPL-3.0, SSPL-1.0 (BLOCKED fail-closed unless allowlisted)
-//!   - `.proprietary_or_nc`: NonCommercial / Proprietary (BLOCKED fail-closed unless allowlisted)
-//!   - `.unknown_or_missing`: missing LICENSE/COPYING/SPDX (BLOCKED fail-closed for code packages by default)
-//! - Flags attribution requirements (Apache-2.0 / BSD / MIT / `NOTICE`) and preserves root `LICENSE` & `NOTICE`
-//!   files when extracting monorepo subdirs.
+//! Invariants:
+//! 1. Single enumerator (`tree_walk.walk`): every entry is yielded; errors become `.unreadable`.
+//! 2. Exact accounting: every yielded entry receives exactly one `Outcome` (`.scanned`, `.refused`,
+//!    `.exempt`, `.walked`) via `coverEntry` (exhaustive switch with no `else` arm). A count mismatch
+//!    returns `error.LicenseAccountingMismatch` (never a debug assert).
+//! 3. Lists add checks, never remove coverage: every byte of every regular file is searched in one
+//!    pass for ASCII, UTF-16LE, and UTF-16BE `SPDX-License-Identifier:` markers. `EXEMPT` has one
+//!    row (git metadata segments).
+//! 4. `declaredLicense` reads root files only (for `adapter.zig` and `generateNotices`), failing
+//!    closed on unreadable root files without ever blocking.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
 const manifest = @import("manifest.zig");
 const store = @import("store.zig");
 const toml = @import("toml.zig");
+const tree_walk = @import("tree_walk.zig");
 
 const Allocator = std.mem.Allocator;
+
 const MANIFEST_MAX_BYTES: usize = toml.default_max_bytes;
+pub const LICENSE_FILE_MAX_BYTES: usize = 16 * 1024 * 1024;
+pub const STREAM_CHUNK_BYTES: usize = 256 * 1024;
+pub const MAX_SPDX_LINE_BYTES: usize = 4096;
+
+const MARKER_ASCII = "SPDX-License-Identifier:";
+const MARKER_UTF16LE = blk: {
+    var m: [MARKER_ASCII.len * 2]u8 = undefined;
+    for (MARKER_ASCII, 0..) |ch, i| {
+        m[i * 2] = ch;
+        m[i * 2 + 1] = 0;
+    }
+    break :blk m;
+};
+const MARKER_UTF16BE = blk: {
+    var m: [MARKER_ASCII.len * 2]u8 = undefined;
+    for (MARKER_ASCII, 0..) |ch, i| {
+        m[i * 2] = 0;
+        m[i * 2 + 1] = ch;
+    }
+    break :blk m;
+};
+pub const STREAM_TAIL_RESERVE: usize = MARKER_UTF16LE.len + MAX_SPDX_LINE_BYTES + 16;
 
 pub const LicenseCategory = enum {
     permissive,
@@ -56,18 +74,54 @@ pub const LicenseCategory = enum {
     }
 };
 
+pub const LicenseWaiver = struct {
+    package: []u8,
+    path: []u8,
+    sha256: []u8,
+    reason: []u8,
+
+    pub fn deinit(self: *LicenseWaiver, a: Allocator) void {
+        a.free(self.package);
+        a.free(self.path);
+        a.free(self.sha256);
+        a.free(self.reason);
+    }
+
+    pub const WAIVER_KEYS = [_][]const u8{ "package", "path", "sha256", "reason" };
+};
+
+fn isHex64(s: []const u8) bool {
+    if (s.len != 64) return false;
+    for (s) |ch| {
+        if (!std.ascii.isHex(ch)) return false;
+    }
+    return true;
+}
+
+fn isSafeWaiverRelPath(path: []const u8) bool {
+    if (path.len == 0 or path[0] == '/' or path[path.len - 1] == '/') return false;
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
 pub const LicensePolicy = struct {
     check: bool = true,
     allow: std.ArrayListUnmanaged([]u8) = .empty,
     deny: std.ArrayListUnmanaged([]u8) = .empty,
     allow_unknown: bool = false,
     allow_copyleft: bool = false,
+    waive: std.ArrayListUnmanaged(LicenseWaiver) = .empty,
 
     pub fn deinit(self: *LicensePolicy, a: Allocator) void {
         for (self.allow.items) |s| a.free(s);
         self.allow.deinit(a);
         for (self.deny.items) |s| a.free(s);
         self.deny.deinit(a);
+        for (self.waive.items) |*w| w.deinit(a);
+        self.waive.deinit(a);
     }
 
     pub fn allowsWildcard(self: *const LicensePolicy) bool {
@@ -77,7 +131,31 @@ pub const LicensePolicy = struct {
         return false;
     }
 
-    pub const POLICY_KEYS = [_][]const u8{ "check", "allow", "deny", "allow_unknown", "allow_copyleft" };
+    pub fn hasWaiverForPath(self: *const LicensePolicy, package: []const u8, rel_path: []const u8) bool {
+        for (self.waive.items) |*w| {
+            if (std.mem.eql(u8, w.package, package) and std.mem.eql(u8, w.path, rel_path)) return true;
+        }
+        return false;
+    }
+
+    pub fn findMatchingWaiver(
+        self: *const LicensePolicy,
+        package: []const u8,
+        rel_path: []const u8,
+        sha256_hex: []const u8,
+    ) ?*const LicenseWaiver {
+        for (self.waive.items) |*w| {
+            if (std.mem.eql(u8, w.package, package) and
+                std.mem.eql(u8, w.path, rel_path) and
+                std.ascii.eqlIgnoreCase(w.sha256, sha256_hex))
+            {
+                return w;
+            }
+        }
+        return null;
+    }
+
+    pub const POLICY_KEYS = [_][]const u8{ "check", "allow", "deny", "allow_unknown", "allow_copyleft", "waive" };
 
     pub fn parseFromMap(a: Allocator, map: *const qsyaml.Map) !LicensePolicy {
         var pol: LicensePolicy = .{};
@@ -114,6 +192,38 @@ pub const LicensePolicy = struct {
         }
         if (map.getOptionalBool("allow_copyleft", null) catch return error.InvalidLicensePolicy) |cv| {
             pol.allow_copyleft = cv;
+        }
+        if (map.getOptionalList("waive", null) catch return error.InvalidLicensePolicy) |arr| {
+            for (arr) |item| {
+                const wm = item.asMap("waive", null) catch return error.InvalidLicensePolicy;
+                wm.expectOnly(&LicenseWaiver.WAIVER_KEYS, null) catch return error.InvalidLicensePolicy;
+                const pkg_raw = (wm.getOptionalString("package", null) catch return error.InvalidLicensePolicy) orelse return error.InvalidLicensePolicy;
+                const path_raw = (wm.getOptionalString("path", null) catch return error.InvalidLicensePolicy) orelse return error.InvalidLicensePolicy;
+                const sha_raw = (wm.getOptionalString("sha256", null) catch return error.InvalidLicensePolicy) orelse return error.InvalidLicensePolicy;
+                const reason_raw = (wm.getOptionalString("reason", null) catch return error.InvalidLicensePolicy) orelse return error.InvalidLicensePolicy;
+
+                const pkg_s = std.mem.trim(u8, pkg_raw, " \t");
+                const path_s = std.mem.trim(u8, path_raw, " \t");
+                const sha_s = std.mem.trim(u8, sha_raw, " \t");
+                const reason_s = std.mem.trim(u8, reason_raw, " \t");
+                if (pkg_s.len == 0 or !isSafeWaiverRelPath(path_s) or !isHex64(sha_s) or reason_s.len == 0) {
+                    return error.InvalidLicensePolicy;
+                }
+                const pkg_dup = try a.dupe(u8, pkg_s);
+                errdefer a.free(pkg_dup);
+                const path_dup = try a.dupe(u8, path_s);
+                errdefer a.free(path_dup);
+                const sha_dup = try a.dupe(u8, sha_s);
+                errdefer a.free(sha_dup);
+                const reason_dup = try a.dupe(u8, reason_s);
+                errdefer a.free(reason_dup);
+                try pol.waive.append(a, .{
+                    .package = pkg_dup,
+                    .path = path_dup,
+                    .sha256 = sha_dup,
+                    .reason = reason_dup,
+                });
+            }
         }
         return pol;
     }
@@ -161,6 +271,33 @@ pub const LicensePolicy = struct {
                 try w.writeByte('\n');
             }
         }
+        if (self.waive.items.len > 0) {
+            const order = try a.alloc(usize, self.waive.items.len);
+            defer a.free(order);
+            for (order, 0..) |*slot, i| slot.* = i;
+            std.mem.sort(usize, order, self.waive.items, struct {
+                fn lessThan(items: []const LicenseWaiver, x: usize, y: usize) bool {
+                    const po = std.mem.order(u8, items[x].package, items[y].package);
+                    if (po != .eq) return po == .lt;
+                    const path_o = std.mem.order(u8, items[x].path, items[y].path);
+                    if (path_o != .eq) return path_o == .lt;
+                    return std.mem.lessThan(u8, items[x].sha256, items[y].sha256);
+                }
+            }.lessThan);
+            try w.writeAll("  waive:\n");
+            for (order) |idx| {
+                const wv = &self.waive.items[idx];
+                try w.writeAll("    - package: ");
+                try qsyaml.writeScalar(w, wv.package);
+                try w.writeAll("\n      path: ");
+                try qsyaml.writeScalar(w, wv.path);
+                try w.writeAll("\n      sha256: ");
+                try qsyaml.writeScalar(w, wv.sha256);
+                try w.writeAll("\n      reason: ");
+                try qsyaml.writeScalar(w, wv.reason);
+                try w.writeByte('\n');
+            }
+        }
     }
 
     pub fn isExplicitlyAllowed(self: *const LicensePolicy, spdx: []const u8) bool {
@@ -171,6 +308,36 @@ pub const LicensePolicy = struct {
         return spdxDeniedByList(spdx, self.deny.items);
     }
 };
+
+// ── Exemptions (Invariant 3: single table, one row) ──────────────────────────
+
+pub const ExemptRule = struct {
+    id: []const u8,
+    reason: []const u8,
+};
+
+pub const EXEMPT = [_]ExemptRule{
+    .{
+        .id = "git-metadata",
+        .reason = "git metadata segment",
+    },
+};
+
+pub const WORKTREE_STORE_EXEMPT: ExemptRule = .{
+    .id = "worktree-store",
+    .reason = "live worktree store directory (gated individually per locked package)",
+};
+
+pub fn matchExempt(entry_name: []const u8) ?ExemptRule {
+    if (manifest.isGitMetadataSegment(entry_name)) return EXEMPT[0];
+    return null;
+}
+
+fn isWorktreeStoreDir(entry_name: []const u8) bool {
+    return store.isStoreDirName(entry_name) or std.mem.eql(u8, entry_name, ".qpk-history");
+}
+
+// ── SPDX Classification ──────────────────────────────────────────────────────
 
 fn stripSpdxModifiers(raw: []const u8) []const u8 {
     var s = std.mem.trim(u8, raw, " \t\r\n");
@@ -547,65 +714,104 @@ fn earliestOptPos(a: ?usize, b: ?usize) ?usize {
     return b;
 }
 
-/// Fingerprints common LICENSE / COPYING file text into a canonical SPDX identifier.
-/// Copyleft licenses are checked fail-closed first; among permissive licenses, the
-/// earliest occurrence in the file wins so a primary MIT `LICENSE` that cross-references
-/// Apache-2.0 for third-party components classifies as `MIT` rather than `Apache-2.0`.
-pub fn fingerprintLicenseText(text: []const u8) ?[]const u8 {
-    // Check explicit SPDX identifier inside license file first.
-    if (extractSpdxFromHeader(text)) |id| {
-        if (classifySpdx(id) != .unknown_or_missing) return id;
+// ── Whole-File License Text Fingerprinting (collects EVERY match, no early return) ──
+
+fn hasStandaloneGplHeading(text: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r#*");
+        if (std.ascii.eqlIgnoreCase(line, "GNU GENERAL PUBLIC LICENSE")) return true;
+    }
+    return false;
+}
+
+/// Fingerprints the ENTIRE text of a `LICENSE*`/`COPYING*`/`NOTICE*` file and appends
+/// EVERY distinct license family found (no 64 KiB prefix, no early return on SPDX line,
+/// no early return on first permissive match). Copyleft licenses appear first (fail-closed),
+/// followed by permissive matches ordered by their earliest occurrence in `text` so the
+/// primary license of a file precedes trailing cross-references.
+const FingerprintFixed = struct {
+    items: [24][]const u8 = undefined,
+    len: usize = 0,
+
+    fn appendUnique(self: *FingerprintFixed, id: []const u8) void {
+        for (self.items[0..self.len]) |existing| {
+            if (std.mem.eql(u8, existing, id)) return;
+        }
+        if (self.len < self.items.len) {
+            self.items[self.len] = id;
+            self.len += 1;
+        }
+    }
+};
+
+fn fingerprintAllLicenseTextsFixed(text: []const u8) FingerprintFixed {
+    var out: FingerprintFixed = .{};
+
+    if (containsIgnoreCase(text, "Server Side Public License")) {
+        out.appendUnique("SSPL-1.0");
+    }
+    if (containsIgnoreCase(text, "GNU AFFERO GENERAL PUBLIC LICENSE")) {
+        out.appendUnique("AGPL-3.0");
     }
 
-    if (containsIgnoreCase(text, "Server Side Public License")) return "SSPL-1.0";
-    if (containsIgnoreCase(text, "GNU AFFERO GENERAL PUBLIC LICENSE")) return "AGPL-3.0";
-    if (containsIgnoreCase(text, "GNU LESSER GENERAL PUBLIC LICENSE")) {
-        if (containsIgnoreCase(text, "Version 3")) return "LGPL-3.0";
-        if (containsIgnoreCase(text, "Version 2.1")) return "LGPL-2.1";
-        return "LGPL-2.1";
+    const has_lgpl = containsIgnoreCase(text, "GNU LESSER GENERAL PUBLIC LICENSE");
+    if (has_lgpl) {
+        if (containsIgnoreCase(text, "Version 3")) {
+            out.appendUnique("LGPL-3.0");
+        } else {
+            out.appendUnique("LGPL-2.1");
+        }
     }
+
     if (containsIgnoreCase(text, "GNU GENERAL PUBLIC LICENSE")) {
-        if (containsIgnoreCase(text, "Version 3")) return "GPL-3.0";
-        if (containsIgnoreCase(text, "Version 2")) return "GPL-2.0";
-        return "GPL-3.0";
+        // LGPL v3's own text incorporates GPL v3 by reference ("of the GNU General Public License");
+        // emit GPL alongside LGPL only when GPL appears as its own heading.
+        if (!has_lgpl or hasStandaloneGplHeading(text)) {
+            const has_v3 = containsIgnoreCase(text, "Version 3");
+            const has_v2 = containsIgnoreCase(text, "Version 2");
+            if (has_v3) out.appendUnique("GPL-3.0");
+            if (has_v2) out.appendUnique("GPL-2.0");
+            if (!has_v3 and !has_v2) out.appendUnique("GPL-3.0");
+        }
     }
+
     if (containsIgnoreCase(text, "Mozilla Public License Version 2.0") or
         containsIgnoreCase(text, "Mozilla Public License, v. 2.0"))
     {
-        return "MPL-2.0";
+        out.appendUnique("MPL-2.0");
     }
 
-    // Permissive licenses: select the earliest match in the file so trailing cross-references
-    // (e.g., an MIT `LICENSE` noting third-party Apache-2.0 components) do not override the
-    // document's primary license.
-    var best_pos: ?usize = null;
-    var best_spdx: ?[]const u8 = null;
+    const PermissiveHit = struct {
+        pos: usize,
+        spdx: []const u8,
+    };
+    var perm_hits: [10]PermissiveHit = undefined;
+    var perm_len: usize = 0;
 
-    const consider = struct {
-        fn update(pos_opt: ?usize, spdx: []const u8, cur_pos: *?usize, cur_spdx: *?[]const u8) void {
+    const addPerm = struct {
+        fn add(pos_opt: ?usize, spdx: []const u8, buf: *[10]PermissiveHit, len: *usize) void {
             const p = pos_opt orelse return;
-            if (cur_pos.* == null or p < cur_pos.*.?) {
-                cur_pos.* = p;
-                cur_spdx.* = spdx;
-            }
+            buf[len.*] = .{ .pos = p, .spdx = spdx };
+            len.* += 1;
         }
-    }.update;
+    }.add;
 
     const apache_pos: ?usize = blk_ap: {
         const hdr = if (containsIgnoreCase(text, "Version 2.0")) indexOfIgnoreCase(text, "Apache License") else null;
         const url = indexOfIgnoreCase(text, "www.apache.org/licenses/LICENSE-2.0");
         break :blk_ap earliestOptPos(hdr, url);
     };
-    consider(apache_pos, "Apache-2.0", &best_pos, &best_spdx);
-    consider(indexOfIgnoreCase(text, "Boost Software License"), "BSL-1.0", &best_pos, &best_spdx);
-    consider(
+    addPerm(apache_pos, "Apache-2.0", &perm_hits, &perm_len);
+    addPerm(indexOfIgnoreCase(text, "Boost Software License"), "BSL-1.0", &perm_hits, &perm_len);
+    addPerm(
         earliestOptPos(
             indexOfIgnoreCase(text, "free and unencumbered software released into the public domain"),
             indexOfIgnoreCase(text, "unlicense.org"),
         ),
         "Unlicense",
-        &best_pos,
-        &best_spdx,
+        &perm_hits,
+        &perm_len,
     );
     const bsd0_pos: ?usize = blk_0bsd: {
         const named = indexOfIgnoreCase(text, "Zero-Clause BSD");
@@ -615,15 +821,15 @@ pub fn fingerprintLicenseText(text: []const u8) ?[]const u8 {
             null;
         break :blk_0bsd earliestOptPos(named, body);
     };
-    consider(bsd0_pos, "0BSD", &best_pos, &best_spdx);
-    consider(
+    addPerm(bsd0_pos, "0BSD", &perm_hits, &perm_len);
+    addPerm(
         earliestOptPos(
             indexOfIgnoreCase(text, "ISC License"),
             indexOfIgnoreCase(text, "Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above copyright notice"),
         ),
         "ISC",
-        &best_pos,
-        &best_spdx,
+        &perm_hits,
+        &perm_len,
     );
     const zlib_pos: ?usize = blk_zlib: {
         const named = indexOfIgnoreCase(text, "zlib License");
@@ -633,7 +839,7 @@ pub fn fingerprintLicenseText(text: []const u8) ?[]const u8 {
             null;
         break :blk_zlib earliestOptPos(named, body);
     };
-    consider(zlib_pos, "Zlib", &best_pos, &best_spdx);
+    addPerm(zlib_pos, "Zlib", &perm_hits, &perm_len);
     const mit_pos: ?usize = blk_mit: {
         const named = indexOfIgnoreCase(text, "MIT License");
         const body = if (containsIgnoreCase(text, "without restriction"))
@@ -642,351 +848,341 @@ pub fn fingerprintLicenseText(text: []const u8) ?[]const u8 {
             null;
         break :blk_mit earliestOptPos(named, body);
     };
-    consider(mit_pos, "MIT", &best_pos, &best_spdx);
+    addPerm(mit_pos, "MIT", &perm_hits, &perm_len);
     if (indexOfIgnoreCase(text, "Redistribution and use in source and binary forms")) |bsd_pos| {
         const bsd_id = if (containsIgnoreCase(text, "Neither the name of") or containsIgnoreCase(text, "nor the names of its contributors"))
             "BSD-3-Clause"
         else
             "BSD-2-Clause";
-        consider(bsd_pos, bsd_id, &best_pos, &best_spdx);
+        addPerm(bsd_pos, bsd_id, &perm_hits, &perm_len);
     }
-    consider(
+    addPerm(
         earliestOptPos(
             indexOfIgnoreCase(text, "CC0 1.0 Universal"),
             indexOfIgnoreCase(text, "Creative Commons Zero"),
         ),
         "CC0-1.0",
-        &best_pos,
-        &best_spdx,
+        &perm_hits,
+        &perm_len,
     );
-    if (best_spdx) |spdx| return spdx;
+    std.mem.sort(PermissiveHit, perm_hits[0..perm_len], {}, struct {
+        fn lessThan(_: void, x: PermissiveHit, y: PermissiveHit) bool {
+            return x.pos < y.pos;
+        }
+    }.lessThan);
+    for (perm_hits[0..perm_len]) |hit| {
+        out.appendUnique(hit.spdx);
+    }
 
     if (containsIgnoreCase(text, "NonCommercial") or
         containsIgnoreCase(text, "non-commercial use only") or
         containsIgnoreCase(text, "Non-Commercial"))
     {
-        return "NonCommercial";
+        out.appendUnique("NonCommercial");
     }
-    if (containsIgnoreCase(text, "Proprietary") or
-        (containsIgnoreCase(text, "All rights reserved") and !containsIgnoreCase(text, "Redistribution")))
+
+    if (containsIgnoreCase(text, "Proprietary License") or
+        (out.len == 0 and (containsIgnoreCase(text, "Proprietary") or
+            (containsIgnoreCase(text, "All rights reserved") and !containsIgnoreCase(text, "Redistribution")))))
     {
-        return "Proprietary";
+        out.appendUnique("Proprietary");
     }
-    return null;
+
+    return out;
 }
 
-/// Extracts the SPDX expression from a `SPDX-License-Identifier:` line inside `header_text`.
-pub fn extractSpdxFromHeader(header_text: []const u8) ?[]const u8 {
-    const marker = "SPDX-License-Identifier:";
-    var lines = std.mem.splitScalar(u8, header_text, '\n');
-    while (lines.next()) |raw_line| {
-        const idx = indexOfIgnoreCase(raw_line, marker) orelse continue;
-        var rest = std.mem.trim(u8, raw_line[idx + marker.len ..], " \t\r");
-        // Strip trailing C/HTML/Lua/shell comment closers (`*/`, `-->`, `#`).
-        if (std.mem.indexOf(u8, rest, "*/")) |end| rest = rest[0..end];
-        if (std.mem.indexOf(u8, rest, "-->")) |end| rest = rest[0..end];
-        rest = std.mem.trim(u8, rest, " \t\r\"';,");
-        if (rest.len > 0 and rest.len <= 128) return rest;
-    }
-    return null;
+pub fn fingerprintAllLicenseTexts(
+    a: Allocator,
+    text: []const u8,
+) Allocator.Error!std.ArrayListUnmanaged([]const u8) {
+    const fixed = fingerprintAllLicenseTextsFixed(text);
+    var out: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer out.deinit(a);
+    try out.appendSlice(a, fixed.items[0..fixed.len]);
+    return out;
 }
 
-// ── File Helpers (No-Follow / Symlink Safe) ──────────────────────────────────
-// All reads go through a `store.Dir` handle: opens use O_NOFOLLOW|O_NONBLOCK and
-// check S_IFREG on the same fd (store.readRegularPrefixAlloc).
+/// Returns the primary (copyleft-first, else earliest-offset permissive) SPDX match in `text`.
+pub fn fingerprintLicenseText(text: []const u8) ?[]const u8 {
+    const fixed = fingerprintAllLicenseTextsFixed(text);
+    return if (fixed.len > 0) fixed.items[0] else null;
+}
 
-const LICENSE_FILENAMES = [_][]const u8{
-    "LICENSE",
-    "LICENSE.txt",
-    "LICENSE.md",
-    "LICENSE-MIT",
-    "LICENSE-APACHE",
-    "LICENSE-APACHE-2.0",
-    "COPYING",
-    "COPYING.txt",
-    "COPYING.md",
-    "COPYING.LESSER",
-    "UNLICENSE",
-    "UNLICENSE.txt",
+// ── Single-Pass Streaming SPDX Search (ASCII + UTF-16LE + UTF-16BE) ──────────
+
+fn cleanSpdxRest(raw: []const u8) []const u8 {
+    var rest = std.mem.trim(u8, raw, " \t\r");
+    if (std.mem.indexOf(u8, rest, "*/")) |end| rest = rest[0..end];
+    if (std.mem.indexOf(u8, rest, "-->")) |end| rest = rest[0..end];
+    rest = std.mem.trim(u8, rest, " \t\r\"';,");
+    return rest;
+}
+
+fn findNextS(buf: []const u8, start: usize, end: usize) ?usize {
+    if (start >= end) return null;
+    return std.mem.indexOfScalarPos(u8, buf[0..end], start, 'S');
+}
+
+pub const StreamScanError = error{
+    OutOfMemory,
+    ReadFailed,
+    SpdxLineTooLong,
+    TextTooLarge,
 };
 
-const NOTICE_FILENAMES = [_][]const u8{
-    "NOTICE",
-    "NOTICE.txt",
-    "NOTICE.md",
+/// Streams every byte from `reader` through `scan_buf` in a single pass, finding EVERY
+/// `SPDX-License-Identifier:` marker in ASCII, UTF-16LE, and UTF-16BE, reading on to
+/// the newline up to `MAX_SPDX_LINE_BYTES` (4 KiB) across chunk boundaries.
+/// Optionally updates `hasher` (when checking a root waiver) and/or captures full file
+/// bytes into `capture_out` (up to `capture_max_bytes`, for LICENSE/manifest files).
+pub fn scanStream(
+    allocator: Allocator,
+    reader: anytype,
+    scan_buf: []u8,
+    hasher: ?*std.crypto.hash.sha2.Sha256,
+    capture_out: ?*std.ArrayListUnmanaged(u8),
+    capture_max_bytes: usize,
+    spdx_out: *std.ArrayListUnmanaged([]u8),
+) StreamScanError!void {
+    if (scan_buf.len <= STREAM_TAIL_RESERVE + 16) return error.ReadFailed;
+
+    var valid_len: usize = 0;
+    var search_pos: usize = 0;
+    var eof = false;
+    var decoded_buf: [MAX_SPDX_LINE_BYTES]u8 = undefined;
+
+    while (true) {
+        while (!eof and valid_len < scan_buf.len) {
+            const n = reader.read(scan_buf[valid_len..]) catch return error.ReadFailed;
+            if (n == 0) {
+                eof = true;
+                break;
+            }
+            const chunk = scan_buf[valid_len .. valid_len + n];
+            if (hasher) |h| h.update(chunk);
+            if (capture_out) |cap| {
+                if (cap.items.len + n > capture_max_bytes) return error.TextTooLarge;
+                try cap.appendSlice(allocator, chunk);
+            }
+            valid_len += n;
+        }
+
+        const safe_end: usize = if (eof)
+            valid_len
+        else if (valid_len > STREAM_TAIL_RESERVE)
+            valid_len - STREAM_TAIL_RESERVE
+        else
+            0;
+
+        var pos = search_pos;
+        while (findNextS(scan_buf, pos, safe_end)) |p| {
+            // 1. ASCII marker at `p`
+            if (p + MARKER_ASCII.len <= valid_len and
+                std.mem.eql(u8, scan_buf[p .. p + MARKER_ASCII.len], MARKER_ASCII))
+            {
+                const val_start = p + MARKER_ASCII.len;
+                const avail = valid_len - val_start;
+                const limit = @min(avail, MAX_SPDX_LINE_BYTES);
+                var i: usize = 0;
+                var terminated = false;
+                while (i < limit) : (i += 1) {
+                    const ch = scan_buf[val_start + i];
+                    if (ch == '\n' or ch == '\r' or ch == 0) {
+                        terminated = true;
+                        break;
+                    }
+                }
+                if (!terminated and (!eof or avail > MAX_SPDX_LINE_BYTES)) {
+                    return error.SpdxLineTooLong;
+                }
+                const cleaned = cleanSpdxRest(scan_buf[val_start .. val_start + i]);
+                const spdx_val = if (cleaned.len > 0) cleaned else "UNKNOWN";
+                const spdx_copy = try allocator.dupe(u8, spdx_val);
+                errdefer allocator.free(spdx_copy);
+                try spdx_out.append(allocator, spdx_copy);
+            } else if (p >= 1 and scan_buf[p - 1] == 0 and
+                (p - 1) + MARKER_UTF16BE.len <= valid_len and
+                std.mem.eql(u8, scan_buf[p - 1 .. p - 1 + MARKER_UTF16BE.len], &MARKER_UTF16BE))
+            {
+                // 2. UTF-16BE marker at `p - 1` (checked before UTF-16LE so `00 ':' 00 <next>` is
+                //    never mis-aligned by 1 byte as UTF-16LE).
+                const val_start = (p - 1) + MARKER_UTF16BE.len;
+                const avail = valid_len - val_start;
+                const limit = @min(avail, MAX_SPDX_LINE_BYTES);
+                var raw_i: usize = 0;
+                var dec_len: usize = 0;
+                var terminated = false;
+                while (raw_i + 1 < limit) : (raw_i += 2) {
+                    const hi = scan_buf[val_start + raw_i];
+                    const lo = scan_buf[val_start + raw_i + 1];
+                    if (hi == 0 and (lo == '\n' or lo == '\r' or lo == 0)) {
+                        terminated = true;
+                        break;
+                    }
+                    decoded_buf[dec_len] = if (hi == 0 and lo < 0x80) lo else '?';
+                    dec_len += 1;
+                }
+                if (!terminated and (!eof or avail > MAX_SPDX_LINE_BYTES)) {
+                    return error.SpdxLineTooLong;
+                }
+                const cleaned = cleanSpdxRest(decoded_buf[0..dec_len]);
+                const spdx_val = if (cleaned.len > 0) cleaned else "UNKNOWN";
+                const spdx_copy = try allocator.dupe(u8, spdx_val);
+                errdefer allocator.free(spdx_copy);
+                try spdx_out.append(allocator, spdx_copy);
+            } else if (p + MARKER_UTF16LE.len <= valid_len and
+                std.mem.eql(u8, scan_buf[p .. p + MARKER_UTF16LE.len], &MARKER_UTF16LE))
+            {
+                // 3. UTF-16LE marker at `p`
+                const val_start = p + MARKER_UTF16LE.len;
+                const avail = valid_len - val_start;
+                const limit = @min(avail, MAX_SPDX_LINE_BYTES);
+                var raw_i: usize = 0;
+                var dec_len: usize = 0;
+                var terminated = false;
+                while (raw_i + 1 < limit) : (raw_i += 2) {
+                    const lo = scan_buf[val_start + raw_i];
+                    const hi = scan_buf[val_start + raw_i + 1];
+                    if (hi == 0 and (lo == '\n' or lo == '\r' or lo == 0)) {
+                        terminated = true;
+                        break;
+                    }
+                    decoded_buf[dec_len] = if (hi == 0 and lo < 0x80) lo else '?';
+                    dec_len += 1;
+                }
+                if (!terminated and (!eof or avail > MAX_SPDX_LINE_BYTES)) {
+                    return error.SpdxLineTooLong;
+                }
+                const cleaned = cleanSpdxRest(decoded_buf[0..dec_len]);
+                const spdx_val = if (cleaned.len > 0) cleaned else "UNKNOWN";
+                const spdx_copy = try allocator.dupe(u8, spdx_val);
+                errdefer allocator.free(spdx_copy);
+                try spdx_out.append(allocator, spdx_copy);
+            }
+            pos = p + 1;
+        }
+
+        if (eof) break;
+
+        // Preserve 1 byte before `safe_end` so a UTF-16BE leading 0x00 at `safe_end - 1`
+        // followed by 'S' at `safe_end` is never split across iterations.
+        const keep_from: usize = if (safe_end >= 1) safe_end - 1 else 0;
+        const keep_len = valid_len - keep_from;
+        std.mem.copyForwards(u8, scan_buf[0..keep_len], scan_buf[keep_from..valid_len]);
+        search_pos = safe_end - keep_from;
+        valid_len = keep_len;
+    }
+}
+
+pub const FdReader = struct {
+    fd: fsopen.Fd,
+
+    pub fn read(self: *FdReader, buf: []u8) error{Io}!usize {
+        return std.posix.read(self.fd, buf) catch return error.Io;
+    }
 };
 
-pub fn isLicenseFileName(name: []const u8) bool {
-    for (LICENSE_FILENAMES) |cand| {
-        if (std.ascii.eqlIgnoreCase(name, cand)) return true;
+// ── Filename Predicates (add checks, NEVER remove coverage) ──────────────────
+
+const DOC_LICENSE_SUFFIXES = [_][]const u8{
+    ".txt",    ".md",  ".rst", ".adoc",   ".html", ".org", ".rtf",
+    ".lesser", ".gpl", ".mit", ".apache", ".bsd",  ".0",   ".2",
+    ".3",
+};
+
+fn matchesLicensePrefix(name: []const u8, stem: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(name, stem)) return true;
+    if (name.len <= stem.len) return false;
+    if (!std.ascii.startsWithIgnoreCase(name, stem)) return false;
+    const sep = name[stem.len];
+    if (sep == '-' or sep == '_') return true;
+    if (sep == '.') {
+        const tail = name[stem.len..];
+        for (DOC_LICENSE_SUFFIXES) |suf| {
+            if (std.ascii.eqlIgnoreCase(tail, suf)) return true;
+        }
     }
     return false;
+}
+
+pub fn isLicenseFileName(name: []const u8) bool {
+    return matchesLicensePrefix(name, "LICENSE") or
+        matchesLicensePrefix(name, "LICENCE") or
+        matchesLicensePrefix(name, "COPYING") or
+        matchesLicensePrefix(name, "UNLICENSE");
 }
 
 pub fn isNoticeFileName(name: []const u8) bool {
-    for (NOTICE_FILENAMES) |cand| {
-        if (std.ascii.eqlIgnoreCase(name, cand)) return true;
-    }
-    return false;
+    return matchesLicensePrefix(name, "NOTICE");
 }
 
-fn isSourceFileForSpdxScan(name: []const u8) bool {
-    const exts = [_][]const u8{
-        ".zig", ".c",    ".h",     ".cpp", ".cc",  ".cxx",   ".hpp",   ".hh",  ".hxx",
-        ".m",   ".mm",   ".metal", ".rs",  ".py",  ".js",    ".ts",    ".mjs", ".cjs",
-        ".sh",  ".bash", ".cu",    ".cuh", ".hip", ".swift", ".cmake", ".mk",  ".txt",
-    };
-    if (std.ascii.eqlIgnoreCase(name, "CMakeLists.txt") or std.ascii.eqlIgnoreCase(name, "Makefile")) return true;
-    for (exts) |ext| {
-        if (std.ascii.endsWithIgnoreCase(name, ext)) return true;
-    }
-    return false;
+fn isQuickpackManifestName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "quickpack.yaml") or std.mem.eql(u8, name, ".quickpack-adapted.yaml");
 }
 
-fn recordManifestError(
-    allocator: Allocator,
-    report: *LicenseReport,
-    err_path: *?[]u8,
-    err_reason: *?[]const u8,
-    path: []const u8,
-    reason: []const u8,
-) Allocator.Error!void {
-    try report.addFinding(path, "UNKNOWN", false);
-    if (err_path.* == null) {
-        err_path.* = try allocator.dupe(u8, path);
-        err_reason.* = reason;
-    }
-}
+// ── Findings, Outcomes, Reports & Coverage ───────────────────────────────────
 
-fn fingerprintReferencedLicenseFile(
-    allocator: Allocator,
-    report: *LicenseReport,
-    err_path: *?[]u8,
-    err_reason: *?[]const u8,
-    dir: *const store.Dir,
-    manifest_path: []const u8,
-    rel_file: []const u8,
-) Allocator.Error!void {
-    const trimmed = std.mem.trim(u8, rel_file, " \t");
-    if (trimmed.len == 0) {
-        try recordManifestError(allocator, report, err_path, err_reason, manifest_path, "referenced license file path is empty (fail-closed)");
-        return;
-    }
-    const fd = dir.openTreeFile(trimmed) catch {
-        try recordManifestError(allocator, report, err_path, err_reason, manifest_path, "referenced license file is missing, unreadable, or escapes package root (fail-closed)");
-        return;
-    };
-    defer _ = std.c.close(fd);
-    const ltxt = store.readFdPrefixAlloc(allocator, fd, 64 * 1024) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        try recordManifestError(allocator, report, err_path, err_reason, manifest_path, "referenced license file could not be read (fail-closed)");
-        return;
-    };
-    defer allocator.free(ltxt);
-    const ref_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir.path, trimmed });
-    defer allocator.free(ref_path);
-    const fp = fingerprintLicenseText(ltxt) orelse "UNKNOWN";
-    try report.addFinding(ref_path, fp, false);
-}
+pub const Outcome = enum {
+    scanned,
+    refused,
+    exempt,
+    walked,
+};
 
-fn collectCargoTomlLicense(
-    allocator: Allocator,
-    report: *LicenseReport,
-    err_path: *?[]u8,
-    err_reason: *?[]const u8,
-    dir: *const store.Dir,
-    child_path: []const u8,
-    text: []const u8,
-) Allocator.Error!void {
-    var doc = toml.parse(allocator, text, .{ .max_bytes = MANIFEST_MAX_BYTES }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            try recordManifestError(allocator, report, err_path, err_reason, child_path, "Cargo.toml could not be parsed for license verification (fail-closed)");
-            return;
-        },
-    };
-    defer doc.deinit();
+pub const Refusal = struct {
+    path: []u8,
+    reason: []u8,
 
-    if (doc.field("package", "license")) |val| {
-        switch (val.*) {
-            .string => |s| {
-                const trimmed = std.mem.trim(u8, s, " \t");
-                if (trimmed.len == 0) {
-                    try recordManifestError(allocator, report, err_path, err_reason, child_path, "Cargo.toml package.license is empty (fail-closed)");
-                } else {
-                    try report.addFinding(child_path, trimmed, false);
-                }
-            },
-            .table => |*lt| {
-                if (lt.entries.count() == 1 and lt.getBool("workspace") == true) {
-                    const ws_val = doc.field("workspace.package", "license") orelse {
-                        try report.addFinding(child_path, "UNKNOWN", false);
-                        try report.addWarning("Cargo.toml declares license.workspace = true without workspace.package.license in the same file");
-                        return;
-                    };
-                    switch (ws_val.*) {
-                        .string => |ws| {
-                            const trimmed = std.mem.trim(u8, ws, " \t");
-                            if (trimmed.len == 0) {
-                                try recordManifestError(allocator, report, err_path, err_reason, child_path, "Cargo.toml workspace.package.license is empty (fail-closed)");
-                            } else {
-                                try report.addFinding(child_path, trimmed, false);
-                            }
-                        },
-                        else => {
-                            try recordManifestError(allocator, report, err_path, err_reason, child_path, "Cargo.toml workspace.package.license is not a string (fail-closed)");
-                        },
-                    }
-                } else {
-                    try recordManifestError(allocator, report, err_path, err_reason, child_path, "Cargo.toml package.license has unsupported table form (fail-closed)");
-                }
-            },
-            else => {
-                try recordManifestError(allocator, report, err_path, err_reason, child_path, "Cargo.toml package.license is not a string or workspace inheritance (fail-closed)");
-            },
-        }
-        return;
+    pub fn deinit(self: *Refusal, a: Allocator) void {
+        a.free(self.path);
+        a.free(self.reason);
     }
+};
 
-    if (doc.field("package", "license-file")) |lf_val| {
-        switch (lf_val.*) {
-            .string => |lf| {
-                try fingerprintReferencedLicenseFile(allocator, report, err_path, err_reason, dir, child_path, lf);
-            },
-            .table => |*lt| {
-                if (lt.entries.count() == 1 and lt.getBool("workspace") == true) {
-                    const ws_lf = doc.field("workspace.package", "license-file") orelse {
-                        try report.addFinding(child_path, "UNKNOWN", false);
-                        try report.addWarning("Cargo.toml declares license-file.workspace = true without workspace.package.license-file in the same file");
-                        return;
-                    };
-                    switch (ws_lf.*) {
-                        .string => |lf| try fingerprintReferencedLicenseFile(allocator, report, err_path, err_reason, dir, child_path, lf),
-                        else => try recordManifestError(allocator, report, err_path, err_reason, child_path, "Cargo.toml workspace.package.license-file is not a string (fail-closed)"),
-                    }
-                } else {
-                    try recordManifestError(allocator, report, err_path, err_reason, child_path, "Cargo.toml package.license-file has unsupported table form (fail-closed)");
-                }
-            },
-            else => {
-                try recordManifestError(allocator, report, err_path, err_reason, child_path, "Cargo.toml package.license-file is not a string (fail-closed)");
-            },
-        }
-        return;
-    }
+pub const Exemption = struct {
+    path: []u8,
+    rule_id: []u8,
+    reason: []u8,
 
-    // Workspace-root Cargo.toml (no package section, only workspace.package.license).
-    if (doc.table("package") == null) {
-        if (doc.field("workspace.package", "license")) |ws_val| {
-            switch (ws_val.*) {
-                .string => |ws| {
-                    const trimmed = std.mem.trim(u8, ws, " \t");
-                    if (trimmed.len == 0) {
-                        try recordManifestError(allocator, report, err_path, err_reason, child_path, "Cargo.toml workspace.package.license is empty (fail-closed)");
-                    } else {
-                        try report.addFinding(child_path, trimmed, false);
-                    }
-                },
-                else => {
-                    try recordManifestError(allocator, report, err_path, err_reason, child_path, "Cargo.toml workspace.package.license is not a string (fail-closed)");
-                },
-            }
-        }
+    pub fn deinit(self: *Exemption, a: Allocator) void {
+        a.free(self.path);
+        a.free(self.rule_id);
+        a.free(self.reason);
     }
-}
+};
 
-fn collectPyprojectTomlLicense(
-    allocator: Allocator,
-    report: *LicenseReport,
-    err_path: *?[]u8,
-    err_reason: *?[]const u8,
-    dir: *const store.Dir,
-    child_path: []const u8,
-    text: []const u8,
-) Allocator.Error!void {
-    var doc = toml.parse(allocator, text, .{ .max_bytes = MANIFEST_MAX_BYTES }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            try recordManifestError(allocator, report, err_path, err_reason, child_path, "pyproject.toml could not be parsed for license verification (fail-closed)");
-            return;
-        },
-    };
-    defer doc.deinit();
+pub const AppliedWaiver = struct {
+    package: []u8,
+    path: []u8,
+    sha256: []u8,
+    reason: []u8,
 
-    const val = doc.field("project", "license") orelse return;
-    switch (val.*) {
-        .string => |s| {
-            const trimmed = std.mem.trim(u8, s, " \t");
-            if (trimmed.len == 0) {
-                try recordManifestError(allocator, report, err_path, err_reason, child_path, "pyproject.toml project.license is empty (fail-closed)");
-            } else {
-                try report.addFinding(child_path, trimmed, false);
-            }
-        },
-        .table => |*lt| {
-            if (lt.entries.count() == 1) {
-                if (lt.getString("text")) |s| {
-                    const trimmed = std.mem.trim(u8, s, " \t");
-                    if (trimmed.len == 0) {
-                        try recordManifestError(allocator, report, err_path, err_reason, child_path, "pyproject.toml project.license.text is empty (fail-closed)");
-                    } else {
-                        try report.addFinding(child_path, trimmed, false);
-                    }
-                    return;
-                }
-                if (lt.getString("file")) |f| {
-                    try fingerprintReferencedLicenseFile(allocator, report, err_path, err_reason, dir, child_path, f);
-                    return;
-                }
-            }
-            try recordManifestError(allocator, report, err_path, err_reason, child_path, "pyproject.toml project.license has invalid table form (fail-closed)");
-        },
-        else => {
-            try recordManifestError(allocator, report, err_path, err_reason, child_path, "pyproject.toml project.license is not a string or table (fail-closed)");
-        },
+    pub fn deinit(self: *AppliedWaiver, a: Allocator) void {
+        a.free(self.package);
+        a.free(self.path);
+        a.free(self.sha256);
+        a.free(self.reason);
     }
-}
+};
 
-fn collectPackageJsonLicense(
-    allocator: Allocator,
-    report: *LicenseReport,
-    err_path: *?[]u8,
-    err_reason: *?[]const u8,
-    child_path: []const u8,
-    text: []const u8,
-) Allocator.Error!void {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            try recordManifestError(allocator, report, err_path, err_reason, child_path, "package.json could not be parsed for license verification (fail-closed)");
-            return;
-        },
-    };
-    defer parsed.deinit();
-    if (parsed.value != .object) {
-        try recordManifestError(allocator, report, err_path, err_reason, child_path, "package.json root must be an object for license verification (fail-closed)");
-        return;
-    }
-    const lv = parsed.value.object.get("license") orelse return;
-    if (lv != .string) {
-        try recordManifestError(allocator, report, err_path, err_reason, child_path, "package.json license field is not a string (fail-closed)");
-        return;
-    }
-    const trimmed = std.mem.trim(u8, lv.string, " \t");
-    if (trimmed.len == 0) {
-        try recordManifestError(allocator, report, err_path, err_reason, child_path, "package.json license field is empty (fail-closed)");
-        return;
-    }
-    try report.addFinding(child_path, trimmed, false);
-}
+pub const IgnoredWaiver = struct {
+    package: []u8,
+    path: []u8,
+    reason: []u8,
 
-// ── License Findings, Report & Compliance Evaluation ─────────────────────────
+    pub fn deinit(self: *IgnoredWaiver, a: Allocator) void {
+        a.free(self.package);
+        a.free(self.path);
+        a.free(self.reason);
+    }
+};
 
 pub const LicenseFinding = struct {
     path: []u8,
     spdx: []u8,
     category: LicenseCategory,
     from_source_header: bool = false,
+    waived: bool = false,
 
     pub fn deinit(self: *LicenseFinding, a: Allocator) void {
         a.free(self.path);
@@ -1003,6 +1199,13 @@ pub const LicenseReport = struct {
     has_notice_file: bool = false,
     findings: std.ArrayListUnmanaged(LicenseFinding) = .empty,
     warnings: std.ArrayListUnmanaged([]u8) = .empty,
+    refused: std.ArrayListUnmanaged(Refusal) = .empty,
+    exempt: std.ArrayListUnmanaged(Exemption) = .empty,
+    applied_waivers: std.ArrayListUnmanaged(AppliedWaiver) = .empty,
+    ignored_waivers: std.ArrayListUnmanaged(IgnoredWaiver) = .empty,
+    yielded: usize = 0,
+    scanned: usize = 0,
+    walked: usize = 0,
     blocked: bool = false,
     block_path: ?[]u8 = null,
     block_spdx: ?[]u8 = null,
@@ -1019,16 +1222,25 @@ pub const LicenseReport = struct {
         self.findings.deinit(a);
         for (self.warnings.items) |w| a.free(w);
         self.warnings.deinit(a);
+        for (self.refused.items) |*r| r.deinit(a);
+        self.refused.deinit(a);
+        for (self.exempt.items) |*e| e.deinit(a);
+        self.exempt.deinit(a);
+        for (self.applied_waivers.items) |*w| w.deinit(a);
+        self.applied_waivers.deinit(a);
+        for (self.ignored_waivers.items) |*w| w.deinit(a);
+        self.ignored_waivers.deinit(a);
         if (self.block_path) |s| a.free(s);
         if (self.block_spdx) |s| a.free(s);
         if (self.block_reason) |s| a.free(s);
     }
 
-    fn addFinding(
+    pub fn addFinding(
         self: *LicenseReport,
         path: []const u8,
         spdx: []const u8,
         from_source_header: bool,
+        waived: bool,
     ) Allocator.Error!void {
         const a = self.allocator;
         const p_dup = try a.dupe(u8, path);
@@ -1040,6 +1252,7 @@ pub const LicenseReport = struct {
             .spdx = s_dup,
             .category = classifySpdx(spdx),
             .from_source_header = from_source_header,
+            .waived = waived,
         });
     }
 
@@ -1049,7 +1262,60 @@ pub const LicenseReport = struct {
         try self.warnings.append(self.allocator, dup);
     }
 
-    fn setBlocked(self: *LicenseReport, path: []const u8, spdx: []const u8, reason: []const u8) Allocator.Error!void {
+    pub fn addRefusal(self: *LicenseReport, path: []const u8, reason: []const u8) Allocator.Error!void {
+        const a = self.allocator;
+        const p_dup = try a.dupe(u8, path);
+        errdefer a.free(p_dup);
+        const r_dup = try a.dupe(u8, reason);
+        errdefer a.free(r_dup);
+        try self.refused.append(a, .{ .path = p_dup, .reason = r_dup });
+    }
+
+    fn addExemption(self: *LicenseReport, path: []const u8, rule: ExemptRule) Allocator.Error!void {
+        const a = self.allocator;
+        const p_dup = try a.dupe(u8, path);
+        errdefer a.free(p_dup);
+        const id_dup = try a.dupe(u8, rule.id);
+        errdefer a.free(id_dup);
+        const r_dup = try a.dupe(u8, rule.reason);
+        errdefer a.free(r_dup);
+        try self.exempt.append(a, .{ .path = p_dup, .rule_id = id_dup, .reason = r_dup });
+    }
+
+    fn addAppliedWaiver(self: *LicenseReport, w: *const LicenseWaiver) Allocator.Error!void {
+        const a = self.allocator;
+        const pkg_d = try a.dupe(u8, w.package);
+        errdefer a.free(pkg_d);
+        const path_d = try a.dupe(u8, w.path);
+        errdefer a.free(path_d);
+        const sha_d = try a.dupe(u8, w.sha256);
+        errdefer a.free(sha_d);
+        const reason_d = try a.dupe(u8, w.reason);
+        errdefer a.free(reason_d);
+        try self.applied_waivers.append(a, .{
+            .package = pkg_d,
+            .path = path_d,
+            .sha256 = sha_d,
+            .reason = reason_d,
+        });
+    }
+
+    fn addIgnoredWaiver(self: *LicenseReport, pkg: []const u8, path: []const u8, reason: []const u8) Allocator.Error!void {
+        const a = self.allocator;
+        const pkg_d = try a.dupe(u8, pkg);
+        errdefer a.free(pkg_d);
+        const path_d = try a.dupe(u8, path);
+        errdefer a.free(path_d);
+        const reason_d = try a.dupe(u8, reason);
+        errdefer a.free(reason_d);
+        try self.ignored_waivers.append(a, .{
+            .package = pkg_d,
+            .path = path_d,
+            .reason = reason_d,
+        });
+    }
+
+    pub fn setBlocked(self: *LicenseReport, path: []const u8, spdx: []const u8, reason: []const u8) Allocator.Error!void {
         if (self.blocked) return;
         const a = self.allocator;
         self.block_path = try a.dupe(u8, path);
@@ -1057,258 +1323,586 @@ pub const LicenseReport = struct {
         self.block_reason = try a.dupe(u8, reason);
         self.blocked = true;
     }
+
+    /// Runtime accounting check (Invariant 2) — active in ReleaseFast as well as Debug.
+    pub fn verifyAccounting(self: *const LicenseReport) error{LicenseAccountingMismatch}!void {
+        const total = self.scanned + self.refused.items.len + self.exempt.items.len + self.walked;
+        if (total != self.yielded) return error.LicenseAccountingMismatch;
+    }
 };
 
-const MAX_SPDX_SCAN_DEPTH: usize = 32;
+// ── Ecosystem Manifest License Parsers ───────────────────────────────────────
 
-fn scanSourceSpdxHeadersRec(
+const ManifestOutcome = enum { ok, refused };
+
+fn fingerprintReferencedLicenseFile(
     allocator: Allocator,
     report: *LicenseReport,
-    err_path: *?[]u8,
-    err_reason: *?[]const u8,
-    dir: *const store.Dir,
-    depth: usize,
-) Allocator.Error!void {
-    if (depth > MAX_SPDX_SCAN_DEPTH) {
-        try recordManifestError(
-            allocator,
-            report,
-            err_path,
-            err_reason,
-            dir.path,
-            "directory nesting exceeded SPDX source scan limit of 32 levels (fail-closed)",
-        );
-        return;
+    parent_fd: fsopen.Fd,
+    parent_display: []const u8,
+    manifest_display: []const u8,
+    rel_file: []const u8,
+    waived: bool,
+) Allocator.Error!ManifestOutcome {
+    const trimmed = std.mem.trim(u8, rel_file, " \t");
+    if (trimmed.len == 0) {
+        try report.addRefusal(manifest_display, "referenced license file path is empty (fail-closed)");
+        return .refused;
     }
-    var it = dir.iterate() catch {
-        try recordManifestError(
-            allocator,
-            report,
-            err_path,
-            err_reason,
-            dir.path,
-            "directory could not be listed for SPDX source scan (fail-closed)",
-        );
-        return;
+    const fd = store.openTreeRegular(allocator, parent_fd, trimmed) catch {
+        try report.addRefusal(manifest_display, "referenced license file is missing, unreadable, or escapes package root (fail-closed)");
+        return .refused;
     };
-    defer it.deinit();
+    defer _ = std.c.close(fd);
+    const ltxt = store.readFdAlloc(allocator, fd, LICENSE_FILE_MAX_BYTES) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try report.addRefusal(manifest_display, "referenced license file is not readable (fail-closed)");
+        return .refused;
+    };
+    defer allocator.free(ltxt);
 
-    while (it.next() catch {
-        try recordManifestError(
-            allocator,
-            report,
-            err_path,
-            err_reason,
-            dir.path,
-            "directory entry could not be read for SPDX source scan (fail-closed)",
-        );
-        return;
-    }) |ent| {
-        const name = ent.name;
-        if (manifest.isGitMetadataSegment(name)) continue;
-        const child_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir.path, name });
-        defer allocator.free(child_path);
-        if (ent.kind == .directory) {
-            var sub = dir.openSubdir(name) catch {
-                try recordManifestError(
-                    allocator,
-                    report,
-                    err_path,
-                    err_reason,
-                    child_path,
-                    "subdirectory could not be opened for SPDX source scan (fail-closed)",
-                );
-                continue;
-            };
-            defer sub.close();
-            try scanSourceSpdxHeadersRec(allocator, report, err_path, err_reason, &sub, depth + 1);
-        } else if (ent.kind == .file and isSourceFileForSpdxScan(name)) {
-            if (dir.readRegularPrefix(name, 4096)) |hdr| {
-                defer allocator.free(hdr);
-                if (extractSpdxFromHeader(hdr)) |spdx| {
-                    try report.addFinding(child_path, spdx, true);
+    const ref_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ parent_display, trimmed });
+    defer allocator.free(ref_path);
+
+    var matches = try fingerprintAllLicenseTexts(allocator, ltxt);
+    defer matches.deinit(allocator);
+    if (matches.items.len == 0) {
+        try report.addFinding(ref_path, "UNKNOWN", false, waived);
+    } else {
+        for (matches.items) |fp| {
+            try report.addFinding(ref_path, fp, false, waived);
+        }
+    }
+    return .ok;
+}
+
+fn collectCargoTomlLicense(
+    allocator: Allocator,
+    report: *LicenseReport,
+    parent_fd: fsopen.Fd,
+    parent_display: []const u8,
+    child_path: []const u8,
+    text: []const u8,
+    waived: bool,
+) Allocator.Error!ManifestOutcome {
+    var doc = toml.parse(allocator, text, .{ .max_bytes = MANIFEST_MAX_BYTES }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try report.addRefusal(child_path, "Cargo.toml could not be parsed for license verification (fail-closed)");
+            return .refused;
+        },
+    };
+    defer doc.deinit();
+
+    if (doc.field("package", "license")) |val| {
+        switch (val.*) {
+            .string => |s| {
+                const trimmed = std.mem.trim(u8, s, " \t");
+                if (trimmed.len == 0) {
+                    try report.addRefusal(child_path, "Cargo.toml package.license is empty (fail-closed)");
+                    return .refused;
                 }
-            } else |err| {
-                if (err == error.OutOfMemory) return error.OutOfMemory;
-                try recordManifestError(
-                    allocator,
-                    report,
-                    err_path,
-                    err_reason,
-                    child_path,
-                    "source file could not be read for SPDX header verification (fail-closed)",
-                );
+                try report.addFinding(child_path, trimmed, false, waived);
+            },
+            .table => |*lt| {
+                if (lt.entries.count() == 1 and lt.getBool("workspace") == true) {
+                    const ws_val = doc.field("workspace.package", "license") orelse {
+                        try report.addFinding(child_path, "UNKNOWN", false, waived);
+                        try report.addWarning("Cargo.toml declares license.workspace = true without workspace.package.license in the same file");
+                        return .ok;
+                    };
+                    switch (ws_val.*) {
+                        .string => |ws| {
+                            const trimmed = std.mem.trim(u8, ws, " \t");
+                            if (trimmed.len == 0) {
+                                try report.addRefusal(child_path, "Cargo.toml workspace.package.license is empty (fail-closed)");
+                                return .refused;
+                            }
+                            try report.addFinding(child_path, trimmed, false, waived);
+                        },
+                        else => {
+                            try report.addRefusal(child_path, "Cargo.toml workspace.package.license is not a string (fail-closed)");
+                            return .refused;
+                        },
+                    }
+                } else {
+                    try report.addRefusal(child_path, "Cargo.toml package.license has unsupported table form (fail-closed)");
+                    return .refused;
+                }
+            },
+            else => {
+                try report.addRefusal(child_path, "Cargo.toml package.license is not a string or workspace inheritance (fail-closed)");
+                return .refused;
+            },
+        }
+        return .ok;
+    }
+
+    if (doc.field("package", "license-file")) |lf_val| {
+        switch (lf_val.*) {
+            .string => |lf| {
+                return fingerprintReferencedLicenseFile(allocator, report, parent_fd, parent_display, child_path, lf, waived);
+            },
+            .table => |*lt| {
+                if (lt.entries.count() == 1 and lt.getBool("workspace") == true) {
+                    const ws_lf = doc.field("workspace.package", "license-file") orelse {
+                        try report.addFinding(child_path, "UNKNOWN", false, waived);
+                        try report.addWarning("Cargo.toml declares license-file.workspace = true without workspace.package.license-file in the same file");
+                        return .ok;
+                    };
+                    switch (ws_lf.*) {
+                        .string => |lf| return fingerprintReferencedLicenseFile(allocator, report, parent_fd, parent_display, child_path, lf, waived),
+                        else => {
+                            try report.addRefusal(child_path, "Cargo.toml workspace.package.license-file is not a string (fail-closed)");
+                            return .refused;
+                        },
+                    }
+                } else {
+                    try report.addRefusal(child_path, "Cargo.toml package.license-file has unsupported table form (fail-closed)");
+                    return .refused;
+                }
+            },
+            else => {
+                try report.addRefusal(child_path, "Cargo.toml package.license-file is not a string (fail-closed)");
+                return .refused;
+            },
+        }
+    }
+
+    if (doc.table("package") == null) {
+        if (doc.field("workspace.package", "license")) |ws_val| {
+            switch (ws_val.*) {
+                .string => |ws| {
+                    const trimmed = std.mem.trim(u8, ws, " \t");
+                    if (trimmed.len == 0) {
+                        try report.addRefusal(child_path, "Cargo.toml workspace.package.license is empty (fail-closed)");
+                        return .refused;
+                    }
+                    try report.addFinding(child_path, trimmed, false, waived);
+                },
+                else => {
+                    try report.addRefusal(child_path, "Cargo.toml workspace.package.license is not a string (fail-closed)");
+                    return .refused;
+                },
             }
         }
+    }
+    return .ok;
+}
+
+fn collectPyprojectTomlLicense(
+    allocator: Allocator,
+    report: *LicenseReport,
+    parent_fd: fsopen.Fd,
+    parent_display: []const u8,
+    child_path: []const u8,
+    text: []const u8,
+    waived: bool,
+) Allocator.Error!ManifestOutcome {
+    var doc = toml.parse(allocator, text, .{ .max_bytes = MANIFEST_MAX_BYTES }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try report.addRefusal(child_path, "pyproject.toml could not be parsed for license verification (fail-closed)");
+            return .refused;
+        },
+    };
+    defer doc.deinit();
+
+    const val = doc.field("project", "license") orelse return .ok;
+    switch (val.*) {
+        .string => |s| {
+            const trimmed = std.mem.trim(u8, s, " \t");
+            if (trimmed.len == 0) {
+                try report.addRefusal(child_path, "pyproject.toml project.license is empty (fail-closed)");
+                return .refused;
+            }
+            try report.addFinding(child_path, trimmed, false, waived);
+            return .ok;
+        },
+        .table => |*lt| {
+            if (lt.entries.count() == 1) {
+                if (lt.getString("text")) |s| {
+                    const trimmed = std.mem.trim(u8, s, " \t");
+                    if (trimmed.len == 0) {
+                        try report.addRefusal(child_path, "pyproject.toml project.license.text is empty (fail-closed)");
+                        return .refused;
+                    }
+                    try report.addFinding(child_path, trimmed, false, waived);
+                    return .ok;
+                }
+                if (lt.getString("file")) |f| {
+                    return fingerprintReferencedLicenseFile(allocator, report, parent_fd, parent_display, child_path, f, waived);
+                }
+            }
+            try report.addRefusal(child_path, "pyproject.toml project.license has invalid table form (fail-closed)");
+            return .refused;
+        },
+        else => {
+            try report.addRefusal(child_path, "pyproject.toml project.license is not a string or table (fail-closed)");
+            return .refused;
+        },
     }
 }
 
-/// Scans the package directory behind `dir` for all license declarations
-/// (`quickpack.yaml`, `LICENSE*`/`COPYING*`/`NOTICE*`, `Cargo.toml`,
-/// `package.json`, `pyproject.toml`, and per-file `SPDX-License-Identifier:`
-/// headers) and evaluates fail-closed compliance against `policy_opt`.
-/// Every file is read through the handle; report paths use `dir.path`.
-/// When `is_code_pkg` is true (`backend`, `kernel`, `lib`), missing license
-/// metadata fails closed unless `policy.allow_unknown == true`.
-pub fn checkPackageLicense(
+fn collectPackageJsonLicense(
     allocator: Allocator,
-    io: std.Io,
-    dir: *const store.Dir,
-    is_code_pkg: bool,
-    policy_opt: ?*const LicensePolicy,
-) Allocator.Error!LicenseReport {
-    _ = io;
-    var report = LicenseReport.init(allocator);
-    errdefer report.deinit();
+    report: *LicenseReport,
+    child_path: []const u8,
+    text: []const u8,
+    waived: bool,
+) Allocator.Error!ManifestOutcome {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try report.addRefusal(child_path, "package.json could not be parsed for license verification (fail-closed)");
+            return .refused;
+        },
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        try report.addRefusal(child_path, "package.json root must be an object for license verification (fail-closed)");
+        return .refused;
+    }
+    const lv = parsed.value.object.get("license") orelse return .ok;
+    if (lv != .string) {
+        try report.addRefusal(child_path, "package.json license field is not a string (fail-closed)");
+        return .refused;
+    }
+    const trimmed = std.mem.trim(u8, lv.string, " \t");
+    if (trimmed.len == 0) {
+        try report.addRefusal(child_path, "package.json license field is empty (fail-closed)");
+        return .refused;
+    }
+    try report.addFinding(child_path, trimmed, false, waived);
+    return .ok;
+}
 
-    var manifest_err_path: ?[]u8 = null;
-    defer if (manifest_err_path) |p| allocator.free(p);
-    var manifest_err_reason: ?[]const u8 = null;
+fn collectQuickpackManifestLicense(
+    allocator: Allocator,
+    report: *LicenseReport,
+    package_name: []const u8,
+    is_dependency: bool,
+    child_path: []const u8,
+    text: []const u8,
+    waived: bool,
+) Allocator.Error!ManifestOutcome {
+    var doc = qsyaml.parse(allocator, text, .{ .max_bytes = MANIFEST_MAX_BYTES }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try report.addRefusal(child_path, "manifest could not be parsed for license verification (fail-closed)");
+            return .refused;
+        },
+    };
+    defer doc.deinit();
+    const rm = doc.asMap(null) catch {
+        try report.addRefusal(child_path, "manifest root must be a mapping for license verification (fail-closed)");
+        return .refused;
+    };
+    const pkg_m = (rm.getOptionalMap("package", null) catch {
+        try report.addRefusal(child_path, "manifest package section is invalid for license verification (fail-closed)");
+        return .refused;
+    }) orelse rm;
+    const lic_opt = pkg_m.getOptionalString("license", null) catch {
+        try report.addRefusal(child_path, "manifest package.license field is not a valid string (fail-closed)");
+        return .refused;
+    };
+    if (lic_opt) |lic| {
+        const trimmed = std.mem.trim(u8, lic, " \t");
+        if (trimmed.len == 0) {
+            try report.addRefusal(child_path, "manifest package.license is empty (fail-closed)");
+            return .refused;
+        }
+        try report.addFinding(child_path, trimmed, false, waived);
+    }
 
-    // 1. Check `quickpack.yaml` and synthesized `.quickpack-adapted.yaml` (`package.license`),
-    //    reading the whole file (up to 4 MiB) and failing closed on any size, read, or parse error.
-    for ([_][]const u8{ "quickpack.yaml", ".quickpack-adapted.yaml" }) |manifest_name| {
-        const qpk_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir.path, manifest_name });
-        defer allocator.free(qpk_path);
-        const qtxt = dir.readRegular(manifest_name, MANIFEST_MAX_BYTES) catch |err| switch (err) {
-            error.NotInstalled => continue,
-            error.OutOfMemory => return error.OutOfMemory,
-            error.FileTooBig => {
-                try recordManifestError(allocator, &report, &manifest_err_path, &manifest_err_reason, qpk_path, "manifest exceeds 4 MiB limit for license verification (fail-closed)");
-                continue;
-            },
-            else => {
-                try recordManifestError(allocator, &report, &manifest_err_path, &manifest_err_reason, qpk_path, "manifest could not be read as a regular file for license verification (fail-closed)");
-                continue;
-            },
-        };
-        defer allocator.free(qtxt);
-        var doc = qsyaml.parse(allocator, qtxt, .{ .max_bytes = MANIFEST_MAX_BYTES }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                try recordManifestError(allocator, &report, &manifest_err_path, &manifest_err_reason, qpk_path, "manifest could not be parsed for license verification (fail-closed)");
-                continue;
-            },
-        };
-        defer doc.deinit();
-        const rm = doc.asMap(null) catch {
-            try recordManifestError(allocator, &report, &manifest_err_path, &manifest_err_reason, qpk_path, "manifest root must be a mapping for license verification (fail-closed)");
-            continue;
-        };
-        const pkg_m = (rm.getOptionalMap("package", null) catch {
-            try recordManifestError(allocator, &report, &manifest_err_path, &manifest_err_reason, qpk_path, "manifest package section is invalid for license verification (fail-closed)");
-            continue;
-        }) orelse rm;
-        const lic_opt = pkg_m.getOptionalString("license", null) catch {
-            try recordManifestError(allocator, &report, &manifest_err_path, &manifest_err_reason, qpk_path, "manifest package.license field is not a valid string (fail-closed)");
-            continue;
-        };
-        if (lic_opt) |lic| {
-            const trimmed = std.mem.trim(u8, lic, " \t");
-            if (trimmed.len == 0) {
-                try recordManifestError(allocator, &report, &manifest_err_path, &manifest_err_reason, qpk_path, "manifest package.license is empty (fail-closed)");
-            } else {
-                try report.addFinding(qpk_path, trimmed, false);
+    // W1: record and ignore any `licenses.waive` / `license_policy.waive` declared inside a dependency.
+    if (is_dependency) {
+        const pol_val = rm.get("licenses") orelse rm.get("license_policy");
+        if (pol_val) |pv| {
+            if (pv.asMap("licenses", null)) |pm| {
+                if (pm.get("waive")) |wv| {
+                    if (wv.asList("waive", null)) |wlist| {
+                        for (wlist) |witem| {
+                            if (witem.asMap("waive", null)) |wm| {
+                                const wp: []const u8 = if (wm.get("path")) |pv2| switch (pv2.*) {
+                                    .scalar => |sc| sc.text,
+                                    else => "<invalid>",
+                                } else "<unknown>";
+                                const wr: []const u8 = if (wm.get("reason")) |rv2| switch (rv2.*) {
+                                    .scalar => |sc| sc.text,
+                                    else => "dependency waiver ignored",
+                                } else "dependency waiver ignored";
+                                try report.addIgnoredWaiver(package_name, wp, wr);
+                            } else |_| {
+                                try report.addIgnoredWaiver(package_name, child_path, "dependency waiver entry ignored");
+                            }
+                        }
+                    } else |_| {
+                        try report.addIgnoredWaiver(package_name, child_path, "dependency waiver section ignored");
+                    }
+                }
+            } else |_| {
+                try report.addIgnoredWaiver(package_name, child_path, "dependency policy section ignored");
             }
         }
     }
+    return .ok;
+}
 
-    // 2. Scan top-level directory for `LICENSE*`, `COPYING*`, `UNLICENSE*`, `NOTICE*`, and ecosystem manifests.
-    var root_has_mit = false;
-    var root_has_apache = false;
-    var root_has_named_mit = false;
-    var root_has_named_apache = false;
+// ── Single Per-Entry Decider: `coverEntry` ───────────────────────────────────
 
-    if (dir.iterate()) |it_val| {
-        var it = it_val;
-        defer it.deinit();
-        while (it.next() catch null) |ent| {
-            const name = ent.name;
-            const child = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir.path, name });
-            defer allocator.free(child);
+pub const CoverContext = struct {
+    allocator: Allocator,
+    root_display: []const u8,
+    package_name: []const u8,
+    is_dependency: bool,
+    exempt_root_store_dirs: bool = false,
+    report: *LicenseReport,
+    scan_buf: []u8,
+    root_has_mit: bool = false,
+    root_has_apache: bool = false,
+    root_has_named_mit: bool = false,
+    root_has_named_apache: bool = false,
 
-            if (isNoticeFileName(name)) {
-                report.has_notice_file = true;
-                report.requires_attribution = true;
-                continue;
+    pub fn displayPath(self: *const CoverContext, rel_path: []const u8) Allocator.Error![]u8 {
+        if (std.mem.eql(u8, rel_path, ".")) return self.allocator.dupe(u8, self.root_display);
+        return std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.root_display, rel_path });
+    }
+
+    fn parentDisplayPath(self: *const CoverContext, rel_path: []const u8) Allocator.Error![]u8 {
+        if (std.fs.path.dirname(rel_path)) |dir_rel| {
+            return std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.root_display, dir_rel });
+        }
+        return self.allocator.dupe(u8, self.root_display);
+    }
+};
+
+fn textCaptureLimit(name: []const u8) ?usize {
+    if (isLicenseFileName(name) or isNoticeFileName(name)) return LICENSE_FILE_MAX_BYTES;
+    if (isQuickpackManifestName(name) or
+        std.mem.eql(u8, name, "Cargo.toml") or
+        std.mem.eql(u8, name, "pyproject.toml") or
+        std.mem.eql(u8, name, "package.json"))
+    {
+        return MANIFEST_MAX_BYTES;
+    }
+    return null;
+}
+
+/// Fault-injectable file coverage helper (used by both production `coverEntry` and unit fault tests).
+pub fn coverRegularFileWithReader(
+    ctx: *CoverContext,
+    entry: tree_walk.Entry,
+    policy: ?*const LicensePolicy,
+    reader: anytype,
+) Allocator.Error!Outcome {
+    const a = ctx.allocator;
+    const disp = try ctx.displayPath(entry.rel_path);
+    defer a.free(disp);
+
+    const check_waiver = if (policy) |pol| pol.hasWaiverForPath(ctx.package_name, entry.rel_path) else false;
+    var hasher: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{});
+
+    const cap_limit = textCaptureLimit(entry.name);
+    var captured: std.ArrayListUnmanaged(u8) = .empty;
+    defer captured.deinit(a);
+
+    var spdx_list: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (spdx_list.items) |s| a.free(s);
+        spdx_list.deinit(a);
+    }
+
+    scanStream(
+        a,
+        reader,
+        ctx.scan_buf,
+        if (check_waiver) &hasher else null,
+        if (cap_limit != null) &captured else null,
+        cap_limit orelse 0,
+        &spdx_list,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ReadFailed => {
+            try ctx.report.addRefusal(disp, "file is not readable for license verification (fail-closed)");
+            return .refused;
+        },
+        error.SpdxLineTooLong => {
+            try ctx.report.addRefusal(disp, "SPDX-License-Identifier line exceeds 4096-byte limit (fail-closed)");
+            return .refused;
+        },
+        error.TextTooLarge => {
+            try ctx.report.addRefusal(disp, "license or manifest file exceeds size limit for verification (fail-closed)");
+            return .refused;
+        },
+    };
+
+    var waived = false;
+    if (check_waiver) {
+        var digest: [32]u8 = undefined;
+        hasher.final(&digest);
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        if (policy.?.findMatchingWaiver(ctx.package_name, entry.rel_path, &hex)) |w| {
+            waived = true;
+            try ctx.report.addAppliedWaiver(w);
+        }
+    }
+
+    const is_lic = isLicenseFileName(entry.name);
+    const is_notice = isNoticeFileName(entry.name);
+
+    for (spdx_list.items) |spdx| {
+        try ctx.report.addFinding(disp, spdx, !is_lic and !is_notice, waived);
+    }
+
+    if (is_notice) {
+        if (entry.depth == 0) {
+            ctx.report.has_notice_file = true;
+            ctx.report.requires_attribution = true;
+        }
+        var matches = try fingerprintAllLicenseTexts(a, captured.items);
+        defer matches.deinit(a);
+        for (matches.items) |fp| {
+            try ctx.report.addFinding(disp, fp, false, waived);
+        }
+    } else if (is_lic) {
+        if (entry.depth == 0) ctx.report.has_license_file = true;
+        var matches = try fingerprintAllLicenseTexts(a, captured.items);
+        defer matches.deinit(a);
+        if (matches.items.len == 0 and spdx_list.items.len == 0) {
+            try ctx.report.addFinding(disp, "UNKNOWN", false, waived);
+        } else {
+            for (matches.items) |fp| {
+                try ctx.report.addFinding(disp, fp, false, waived);
             }
-            if (isLicenseFileName(name)) {
-                report.has_license_file = true;
-                if (dir.readRegularPrefix(name, 64 * 1024)) |ltxt| {
-                    defer allocator.free(ltxt);
-                    const fp = fingerprintLicenseText(ltxt) orelse "UNKNOWN";
-                    try report.addFinding(child, fp, false);
-                    if (std.ascii.eqlIgnoreCase(fp, "MIT")) {
-                        root_has_mit = true;
-                        if (std.ascii.eqlIgnoreCase(name, "LICENSE-MIT")) root_has_named_mit = true;
-                    }
-                    if (std.ascii.eqlIgnoreCase(fp, "Apache-2.0")) {
-                        root_has_apache = true;
-                        if (std.ascii.eqlIgnoreCase(name, "LICENSE-APACHE") or
-                            std.ascii.eqlIgnoreCase(name, "LICENSE-APACHE-2.0"))
-                        {
-                            root_has_named_apache = true;
-                        }
-                    }
-                } else |err| {
-                    if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (entry.depth == 0 and matches.items.len > 0) {
+                const primary_fp = matches.items[0];
+                if (std.ascii.eqlIgnoreCase(primary_fp, "MIT")) {
+                    ctx.root_has_mit = true;
+                    if (std.ascii.eqlIgnoreCase(entry.name, "LICENSE-MIT")) ctx.root_has_named_mit = true;
                 }
-                continue;
-            }
-            if (std.mem.eql(u8, name, "Cargo.toml")) {
-                const ctxt = dir.readRegular(name, MANIFEST_MAX_BYTES) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.FileTooBig => {
-                        try recordManifestError(allocator, &report, &manifest_err_path, &manifest_err_reason, child, "Cargo.toml exceeds 4 MiB limit for license verification (fail-closed)");
-                        continue;
-                    },
-                    else => {
-                        try recordManifestError(allocator, &report, &manifest_err_path, &manifest_err_reason, child, "Cargo.toml could not be read as a regular file for license verification (fail-closed)");
-                        continue;
-                    },
-                };
-                defer allocator.free(ctxt);
-                try collectCargoTomlLicense(allocator, &report, &manifest_err_path, &manifest_err_reason, dir, child, ctxt);
-            } else if (std.mem.eql(u8, name, "pyproject.toml")) {
-                const ptxt = dir.readRegular(name, MANIFEST_MAX_BYTES) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.FileTooBig => {
-                        try recordManifestError(allocator, &report, &manifest_err_path, &manifest_err_reason, child, "pyproject.toml exceeds 4 MiB limit for license verification (fail-closed)");
-                        continue;
-                    },
-                    else => {
-                        try recordManifestError(allocator, &report, &manifest_err_path, &manifest_err_reason, child, "pyproject.toml could not be read as a regular file for license verification (fail-closed)");
-                        continue;
-                    },
-                };
-                defer allocator.free(ptxt);
-                try collectPyprojectTomlLicense(allocator, &report, &manifest_err_path, &manifest_err_reason, dir, child, ptxt);
-            } else if (std.mem.eql(u8, name, "package.json")) {
-                const jtxt = dir.readRegular(name, MANIFEST_MAX_BYTES) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.FileTooBig => {
-                        try recordManifestError(allocator, &report, &manifest_err_path, &manifest_err_reason, child, "package.json exceeds 4 MiB limit for license verification (fail-closed)");
-                        continue;
-                    },
-                    else => {
-                        try recordManifestError(allocator, &report, &manifest_err_path, &manifest_err_reason, child, "package.json could not be read as a regular file for license verification (fail-closed)");
-                        continue;
-                    },
-                };
-                defer allocator.free(jtxt);
-                try collectPackageJsonLicense(allocator, &report, &manifest_err_path, &manifest_err_reason, child, jtxt);
+                if (std.ascii.eqlIgnoreCase(primary_fp, "Apache-2.0")) {
+                    ctx.root_has_apache = true;
+                    if (std.ascii.eqlIgnoreCase(entry.name, "LICENSE-APACHE") or
+                        std.ascii.eqlIgnoreCase(entry.name, "LICENSE-APACHE-2.0"))
+                    {
+                        ctx.root_has_named_apache = true;
+                    }
+                }
             }
         }
-    } else |_| {}
+    } else if (isQuickpackManifestName(entry.name)) {
+        const res = try collectQuickpackManifestLicense(a, ctx.report, ctx.package_name, ctx.is_dependency, disp, captured.items, waived);
+        if (res == .refused) return .refused;
+    } else if (std.mem.eql(u8, entry.name, "Cargo.toml")) {
+        const parent_disp = try ctx.parentDisplayPath(entry.rel_path);
+        defer a.free(parent_disp);
+        const res = try collectCargoTomlLicense(a, ctx.report, entry.parent_fd, parent_disp, disp, captured.items, waived);
+        if (res == .refused) return .refused;
+    } else if (std.mem.eql(u8, entry.name, "pyproject.toml")) {
+        const parent_disp = try ctx.parentDisplayPath(entry.rel_path);
+        defer a.free(parent_disp);
+        const res = try collectPyprojectTomlLicense(a, ctx.report, entry.parent_fd, parent_disp, disp, captured.items, waived);
+        if (res == .refused) return .refused;
+    } else if (std.mem.eql(u8, entry.name, "package.json")) {
+        const res = try collectPackageJsonLicense(a, ctx.report, disp, captured.items, waived);
+        if (res == .refused) return .refused;
+    }
 
-    // 3. Scan all source files recursively for `SPDX-License-Identifier:` headers.
-    try scanSourceSpdxHeadersRec(allocator, &report, &manifest_err_path, &manifest_err_reason, dir, 0);
+    return .scanned;
+}
 
-    // 4. Determine primary license summary:
-    //    - Rust-style `LICENSE-MIT` + `LICENSE-APACHE*` (with or without a generic `LICENSE`
-    //      explaining the dual license) is dual-licensed (`MIT OR Apache-2.0`).
-    //    - A primary `LICENSE` (MIT) alongside `LICENSE-APACHE*` without `LICENSE-MIT`
-    //      (e.g. third-party components) is conjunctive (`MIT AND Apache-2.0`).
+fn coverRegularFile(
+    ctx: *CoverContext,
+    entry: tree_walk.Entry,
+    policy: ?*const LicensePolicy,
+) Allocator.Error!Outcome {
+    const a = ctx.allocator;
+    var f = fsopen.openFile(a, entry.parent_fd, entry.name, .{
+        .source = .walk,
+        .max_bytes = std.math.maxInt(usize),
+    }) catch |err| {
+        if (err == fsopen.Error.OutOfMemory) return error.OutOfMemory;
+        const disp = try ctx.displayPath(entry.rel_path);
+        defer a.free(disp);
+        const msg = try std.fmt.allocPrint(a, "file is not readable for license verification ({s}; fail-closed)", .{@errorName(err)});
+        defer a.free(msg);
+        try ctx.report.addRefusal(disp, msg);
+        return .refused;
+    };
+    defer f.close();
+    var reader: FdReader = .{ .fd = f.fd };
+    return coverRegularFileWithReader(ctx, entry, policy, &reader);
+}
+
+/// The single per-entry decider (Invariant 2): exhaustive `switch (entry.kind)` with NO `else` arm.
+pub fn coverEntry(
+    ctx: *CoverContext,
+    entry: tree_walk.Entry,
+    policy: ?*const LicensePolicy,
+) Allocator.Error!Outcome {
+    if (matchExempt(entry.name)) |rule| {
+        const disp = try ctx.displayPath(entry.rel_path);
+        defer ctx.allocator.free(disp);
+        try ctx.report.addExemption(disp, rule);
+        return .exempt;
+    }
+    if (ctx.exempt_root_store_dirs and entry.depth == 1 and entry.kind == .directory and isWorktreeStoreDir(entry.name)) {
+        const disp = try ctx.displayPath(entry.rel_path);
+        defer ctx.allocator.free(disp);
+        try ctx.report.addExemption(disp, WORKTREE_STORE_EXEMPT);
+        return .exempt;
+    }
+    return switch (entry.kind) {
+        .file => try coverRegularFile(ctx, entry, policy),
+        .directory => blk: {
+            if (entry.depth > tree_walk.MAX_DEPTH) {
+                const disp = try ctx.displayPath(entry.rel_path);
+                defer ctx.allocator.free(disp);
+                try ctx.report.addRefusal(disp, "directory nesting exceeded depth limit of 64 (fail-closed)");
+                break :blk .refused;
+            }
+            break :blk .walked;
+        },
+        .sym_link => blk: {
+            const disp = try ctx.displayPath(entry.rel_path);
+            defer ctx.allocator.free(disp);
+            try ctx.report.addRefusal(disp, "symlink refused by license gate (fail-closed)");
+            break :blk .refused;
+        },
+        .special => blk: {
+            const disp = try ctx.displayPath(entry.rel_path);
+            defer ctx.allocator.free(disp);
+            try ctx.report.addRefusal(disp, "special file (FIFO/device/socket) refused by license gate (fail-closed)");
+            break :blk .refused;
+        },
+        .unreadable => blk: {
+            const disp = try ctx.displayPath(entry.rel_path);
+            defer ctx.allocator.free(disp);
+            const err_name = if (entry.err) |e| @errorName(e) else "Unreadable";
+            const msg = try std.fmt.allocPrint(ctx.allocator, "entry could not be opened, statted, or listed ({s}; fail-closed)", .{err_name});
+            defer ctx.allocator.free(msg);
+            try ctx.report.addRefusal(disp, msg);
+            break :blk .refused;
+        },
+    };
+}
+
+fn finalizeReport(
+    allocator: Allocator,
+    report: *LicenseReport,
+    root_display: []const u8,
+    root_has_mit: bool,
+    root_has_apache: bool,
+    root_has_named_mit: bool,
+    root_has_named_apache: bool,
+    policy_opt: ?*const LicensePolicy,
+) error{ OutOfMemory, LicenseAccountingMismatch }!void {
+    try report.verifyAccounting();
+
+    // Determine primary license summary:
+    // - Rust-style `LICENSE-MIT` + `LICENSE-APACHE*` (with or without a generic `LICENSE`) -> `MIT OR Apache-2.0`.
+    // - Primary `LICENSE` (MIT) alongside `LICENSE-APACHE*` without `LICENSE-MIT` -> `MIT AND Apache-2.0`.
     if (root_has_mit and root_has_apache) {
         const is_rust_dual = root_has_named_mit and root_has_named_apache;
         report.primary_license = try allocator.dupe(u8, if (is_rust_dual) "MIT OR Apache-2.0" else "MIT AND Apache-2.0");
@@ -1327,85 +1921,81 @@ pub fn checkPackageLicense(
         report.primary_license = try allocator.dupe(u8, report.findings.items[0].spdx);
         report.primary_category = report.findings.items[0].category;
     }
-
     if (report.primary_license) |pl| {
         if (spdxRequiresAttribution(pl)) report.requires_attribution = true;
     }
 
-    // 5. Evaluate fail-closed compliance uniformly across ALL packages and ALL findings
-    // (catching hidden GPL/denied SPDX source headers inside an otherwise permissive repo!).
-    // When `licenses.check: false`, skip blocking while still recording SPDX + attribution.
     const default_pol: LicensePolicy = .{};
     const pol = policy_opt orelse &default_pol;
     const has_explicit_allow = pol.allow.items.len > 0;
     const allow_all = pol.allowsWildcard();
 
     if (pol.check) {
-        if (manifest_err_path) |ep| {
-            // A wildcard allow list only waives manifest errors when `deny` is empty; if any
-            // license is denied, an unparseable/oversized manifest could hide a denied license.
-            if (!allow_all or pol.deny.items.len > 0) {
-                try report.setBlocked(ep, "UNKNOWN", manifest_err_reason.?);
-            }
+        // D4/D5: Refusals NEVER get waived by `allow: ["*"]` or `allow_unknown`.
+        if (report.refused.items.len > 0) {
+            const first_ref = report.refused.items[0];
+            try report.setBlocked(first_ref.path, "REFUSED", first_ref.reason);
         }
-        for (report.findings.items) |f| {
-            if (pol.isExplicitlyDenied(f.spdx)) {
-                const reason = if (SpdxParser.isValid(f.spdx))
-                    "explicitly denied by licenses.deny"
-                else
-                    "license expression could not be parsed for licenses.deny verification (fail-closed)";
-                try report.setBlocked(f.path, f.spdx, reason);
-                break;
-            }
-            if (allow_all) continue;
-            if (has_explicit_allow) {
-                if (pol.isExplicitlyAllowed(f.spdx)) continue;
-                if (f.category == .unknown_or_missing and pol.allow_unknown) continue;
-                if ((f.category == .weak_copyleft or f.category == .strong_copyleft) and pol.allow_copyleft) continue;
-                const reason = if (f.from_source_header)
-                    "source SPDX-License-Identifier is not in licenses.allow (fail-closed)"
-                else
-                    "detected license is not in licenses.allow (fail-closed)";
-                try report.setBlocked(f.path, f.spdx, reason);
-                break;
-            }
-            switch (f.category) {
-                .permissive => {},
-                .weak_copyleft => {
-                    if (!pol.allow_copyleft) {
-                        try report.addWarning("weak-copyleft license requires explicit licenses.allow entry for vendored/copied packages");
-                        try report.setBlocked(f.path, f.spdx, "weak-copyleft license blocked by default (add to licenses.allow to permit)");
-                        break;
-                    }
-                },
-                .strong_copyleft => {
-                    if (!pol.allow_copyleft) {
-                        const reason = if (f.from_source_header)
-                            "strong-copyleft SPDX-License-Identifier detected in source file (fail-closed)"
-                        else
-                            "strong-copyleft license blocked by default (add to licenses.allow to permit)";
-                        try report.setBlocked(f.path, f.spdx, reason);
-                        break;
-                    }
-                },
-                .proprietary_or_nc => {
-                    try report.setBlocked(f.path, f.spdx, "proprietary or non-commercial license blocked by default");
+        if (!report.blocked) {
+            for (report.findings.items) |f| {
+                if (f.waived) continue;
+                if (pol.isExplicitlyDenied(f.spdx)) {
+                    const reason = if (SpdxParser.isValid(f.spdx))
+                        "explicitly denied by licenses.deny"
+                    else
+                        "license expression could not be parsed for licenses.deny verification (fail-closed)";
+                    try report.setBlocked(f.path, f.spdx, reason);
                     break;
-                },
-                .unknown_or_missing => {
-                    if (!pol.allow_unknown) {
-                        try report.setBlocked(f.path, f.spdx, "unrecognized license (fail-closed; declare SPDX or add to licenses.allow)");
+                }
+                if (allow_all) continue;
+                if (has_explicit_allow) {
+                    if (pol.isExplicitlyAllowed(f.spdx)) continue;
+                    if (f.category == .unknown_or_missing and pol.allow_unknown) continue;
+                    if ((f.category == .weak_copyleft or f.category == .strong_copyleft) and pol.allow_copyleft) continue;
+                    const reason = if (f.from_source_header)
+                        "source SPDX-License-Identifier is not in licenses.allow (fail-closed)"
+                    else
+                        "detected license is not in licenses.allow (fail-closed)";
+                    try report.setBlocked(f.path, f.spdx, reason);
+                    break;
+                }
+                switch (f.category) {
+                    .permissive => {},
+                    .weak_copyleft => {
+                        if (!pol.allow_copyleft) {
+                            try report.addWarning("weak-copyleft license requires explicit licenses.allow entry for vendored/copied packages");
+                            try report.setBlocked(f.path, f.spdx, "weak-copyleft license blocked by default (add to licenses.allow to permit)");
+                            break;
+                        }
+                    },
+                    .strong_copyleft => {
+                        if (!pol.allow_copyleft) {
+                            const reason = if (f.from_source_header)
+                                "strong-copyleft SPDX-License-Identifier detected in source file (fail-closed)"
+                            else
+                                "strong-copyleft license blocked by default (add to licenses.allow to permit)";
+                            try report.setBlocked(f.path, f.spdx, reason);
+                            break;
+                        }
+                    },
+                    .proprietary_or_nc => {
+                        try report.setBlocked(f.path, f.spdx, "proprietary or non-commercial license blocked by default");
                         break;
-                    }
-                },
+                    },
+                    .unknown_or_missing => {
+                        if (!pol.allow_unknown) {
+                            try report.setBlocked(f.path, f.spdx, "unrecognized license (fail-closed; declare SPDX or add to licenses.allow)");
+                            break;
+                        }
+                    },
+                }
             }
         }
 
-        // 6. Missing license check: fail-closed uniformly across ALL packages unless `allow_unknown: true` or `allow: ["*"]`!
         if (!report.blocked and report.findings.items.len == 0) {
             if (!pol.allow_unknown and !allow_all) {
                 try report.setBlocked(
-                    dir.path,
+                    root_display,
                     "MISSING",
                     "no LICENSE/COPYING file, package.license, or SPDX-License-Identifier found (fail-closed)",
                 );
@@ -1414,46 +2004,344 @@ pub fn checkPackageLicense(
             }
         }
     }
-    _ = is_code_pkg;
 
-    // Attribution advisory when Apache-2.0 / NOTICE is present.
     if (report.has_notice_file) {
         try report.addWarning("NOTICE file present: preserve LICENSE and NOTICE attribution when redistributing");
     }
+}
 
+pub const CheckOptions = struct {
+    package_name: []const u8 = "",
+    is_dependency: bool = false,
+    exempt_root_store_dirs: bool = false,
+    /// Test-only fault-injection hook to verify `finalizeReport` invokes `verifyAccounting()`.
+    /// Comptime-eliminated in non-test builds.
+    test_drop_first_outcome: bool = false,
+};
+
+pub fn checkPackageTree(
+    allocator: Allocator,
+    dir: *const store.Dir,
+    policy_opt: ?*const LicensePolicy,
+    opts: CheckOptions,
+) error{ OutOfMemory, LicenseAccountingMismatch }!LicenseReport {
+    var report = LicenseReport.init(allocator);
+    errdefer report.deinit();
+
+    const scan_buf = try allocator.alloc(u8, STREAM_CHUNK_BYTES + STREAM_TAIL_RESERVE);
+    defer allocator.free(scan_buf);
+
+    var cover_ctx: CoverContext = .{
+        .allocator = allocator,
+        .root_display = dir.path,
+        .package_name = opts.package_name,
+        .is_dependency = opts.is_dependency,
+        .exempt_root_store_dirs = opts.exempt_root_store_dirs,
+        .report = &report,
+        .scan_buf = scan_buf,
+    };
+
+    const Visitor = struct {
+        ctx: *CoverContext,
+        policy: ?*const LicensePolicy,
+        drop_first_outcome: bool,
+        dropped_one: bool = false,
+
+        pub fn visit(self: *@This(), entry: tree_walk.Entry) Allocator.Error!tree_walk.Action {
+            const outcome = try coverEntry(self.ctx, entry, self.policy);
+            if (@import("builtin").is_test and self.drop_first_outcome and !self.dropped_one and
+                (outcome == .scanned or outcome == .walked))
+            {
+                self.dropped_one = true;
+                return .skip_children;
+            }
+            switch (outcome) {
+                .scanned => self.ctx.report.scanned += 1,
+                .walked => self.ctx.report.walked += 1,
+                .refused, .exempt => {},
+            }
+            return switch (outcome) {
+                .walked => .descend,
+                .scanned, .refused, .exempt => .skip_children,
+            };
+        }
+    };
+
+    var visitor: Visitor = .{
+        .ctx = &cover_ctx,
+        .policy = policy_opt,
+        .drop_first_outcome = opts.test_drop_first_outcome,
+    };
+    const walk_res = try tree_walk.walk(allocator, dir.fd, &visitor);
+    report.yielded = walk_res.yielded;
+
+    try finalizeReport(
+        allocator,
+        &report,
+        dir.path,
+        cover_ctx.root_has_mit,
+        cover_ctx.root_has_apache,
+        cover_ctx.root_has_named_mit,
+        cover_ctx.root_has_named_apache,
+        policy_opt,
+    );
     return report;
 }
 
-/// Opens a caller-named directory (source adapter dir, staging install dir,
-/// CLI target) and runs `checkPackageLicense` on the handle. A missing
-/// directory produces the same fail-closed MISSING report as before.
-pub fn checkPackageLicenseAt(
+/// Compatibility entry point for unit tests and `publish_gate.zig`.
+pub fn checkPackageLicense(
     allocator: Allocator,
     io: std.Io,
-    pkg_dir: []const u8,
+    dir: *const store.Dir,
     is_code_pkg: bool,
     policy_opt: ?*const LicensePolicy,
-) !LicenseReport {
-    const clean = std.mem.trimEnd(u8, pkg_dir, "/");
-    if (clean.len == 0) return LicenseReport.init(allocator);
-    var dir = store.Dir.openPath(allocator, clean) catch |err| switch (err) {
-        error.NotInstalled => {
-            var report = LicenseReport.init(allocator);
-            const default_pol: LicensePolicy = .{};
-            const pol = policy_opt orelse &default_pol;
-            if (pol.check and !pol.allow_unknown and !pol.allowsWildcard()) {
-                report.setBlocked(clean, "MISSING", "no LICENSE/COPYING file, package.license, or SPDX-License-Identifier found (fail-closed)") catch {
-                    report.deinit();
-                    return error.OutOfMemory;
-                };
-            }
-            return report;
-        },
-        else => return error.IoFailed,
-    };
-    defer dir.close();
-    return checkPackageLicense(allocator, io, &dir, is_code_pkg, policy_opt);
+) error{ OutOfMemory, LicenseAccountingMismatch }!LicenseReport {
+    _ = io;
+    _ = is_code_pkg;
+    return checkPackageTree(allocator, dir, policy_opt, .{});
 }
+
+// ── Declared-License Reader (root-only, never blocks, fails on unreadable root) ──
+
+pub const DeclaredFinding = struct {
+    path: []u8,
+    spdx: []u8,
+
+    pub fn deinit(self: *DeclaredFinding, a: Allocator) void {
+        a.free(self.path);
+        a.free(self.spdx);
+    }
+};
+
+pub const DeclaredLicense = struct {
+    allocator: Allocator,
+    primary: ?[]u8 = null,
+    findings: std.ArrayListUnmanaged(DeclaredFinding) = .empty,
+    has_license_file: bool = false,
+    has_notice_file: bool = false,
+
+    pub fn deinit(self: *DeclaredLicense) void {
+        if (self.primary) |p| self.allocator.free(p);
+        for (self.findings.items) |*f| f.deinit(self.allocator);
+        self.findings.deinit(self.allocator);
+    }
+
+    fn add(self: *DeclaredLicense, path: []const u8, spdx: []const u8) Allocator.Error!void {
+        const p_dup = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(p_dup);
+        const s_dup = try self.allocator.dupe(u8, spdx);
+        errdefer self.allocator.free(s_dup);
+        try self.findings.append(self.allocator, .{ .path = p_dup, .spdx = s_dup });
+    }
+};
+
+pub const DeclaredError = error{
+    OutOfMemory,
+    UnreadableRootLicense,
+};
+
+fn readRootRegularWhole(allocator: Allocator, dir_fd: fsopen.Fd, name: []const u8, max_bytes: usize) DeclaredError![]u8 {
+    return fsopen.readAlloc(allocator, dir_fd, name, .{
+        .source = .walk,
+        .max_bytes = max_bytes,
+    }) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => error.OutOfMemory,
+        else => error.UnreadableRootLicense,
+    };
+}
+
+fn scanSpdxInSlice(allocator: Allocator, bytes: []const u8, out: *std.ArrayListUnmanaged([]u8)) DeclaredError!void {
+    const SliceReader = struct {
+        data: []const u8,
+        offset: usize = 0,
+        pub fn read(self: *@This(), dst: []u8) error{}!usize {
+            if (self.offset >= self.data.len) return 0;
+            const n = @min(dst.len, self.data.len - self.offset);
+            @memcpy(dst[0..n], self.data[self.offset .. self.offset + n]);
+            self.offset += n;
+            return n;
+        }
+    };
+    const buf = try allocator.alloc(u8, 64 * 1024 + STREAM_TAIL_RESERVE);
+    defer allocator.free(buf);
+    var r: SliceReader = .{ .data = bytes };
+    scanStream(allocator, &r, buf, null, null, 0, out) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.UnreadableRootLicense,
+    };
+}
+
+/// Reads ONLY root-level license declarations (`quickpack.yaml`, `.quickpack-adapted.yaml`,
+/// root `LICENSE*`/`COPYING*`/`NOTICE*` fingerprinted whole, and root `Cargo.toml` /
+/// `package.json` / `pyproject.toml`). An unreadable or symlinked root license/manifest file
+/// returns `error.UnreadableRootLicense` (never "none"). Never blocks on policy.
+pub fn declaredLicense(allocator: Allocator, dir: *const store.Dir) DeclaredError!DeclaredLicense {
+    var out: DeclaredLicense = .{ .allocator = allocator };
+    errdefer out.deinit();
+
+    var names: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (names.items) |n| allocator.free(n);
+        names.deinit(allocator);
+    }
+
+    {
+        var it = fsopen.iterate(allocator, dir.fd) catch |err| switch (err) {
+            fsopen.Error.OutOfMemory => return error.OutOfMemory,
+            else => return error.UnreadableRootLicense,
+        };
+        defer it.deinit();
+        while (true) {
+            const ent_opt = it.next() catch |err| switch (err) {
+                fsopen.Error.OutOfMemory => return error.OutOfMemory,
+                else => return error.UnreadableRootLicense,
+            };
+            const ent = ent_opt orelse break;
+            const name_copy = try allocator.dupe(u8, ent.name);
+            errdefer allocator.free(name_copy);
+            try names.append(allocator, name_copy);
+        }
+    }
+    std.mem.sort([]u8, names.items, {}, struct {
+        fn lessThan(_: void, x: []u8, y: []u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lessThan);
+
+    var scratch_rep = LicenseReport.init(allocator);
+    defer scratch_rep.deinit();
+
+    // 1. Root quickpack.yaml / .quickpack-adapted.yaml first (highest label precedence).
+    for ([_][]const u8{ "quickpack.yaml", ".quickpack-adapted.yaml" }) |mname| {
+        const present = for (names.items) |n| {
+            if (std.mem.eql(u8, n, mname)) break true;
+        } else false;
+        if (!present) continue;
+        const txt = try readRootRegularWhole(allocator, dir.fd, mname, MANIFEST_MAX_BYTES);
+        defer allocator.free(txt);
+        const disp = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir.path, mname });
+        defer allocator.free(disp);
+        const prev_len = scratch_rep.findings.items.len;
+        const res = try collectQuickpackManifestLicense(allocator, &scratch_rep, "", false, disp, txt, false);
+        if (res == .refused) return error.UnreadableRootLicense;
+        for (scratch_rep.findings.items[prev_len..]) |f| {
+            try out.add(f.path, f.spdx);
+        }
+    }
+
+    // 2. Root LICENSE* / COPYING* / NOTICE* / Cargo.toml / pyproject.toml / package.json.
+    var root_has_mit = false;
+    var root_has_apache = false;
+    var root_has_named_mit = false;
+    var root_has_named_apache = false;
+
+    for (names.items) |name| {
+        if (isQuickpackManifestName(name)) continue;
+        const disp = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir.path, name });
+        defer allocator.free(disp);
+
+        if (isNoticeFileName(name)) {
+            out.has_notice_file = true;
+            const txt = try readRootRegularWhole(allocator, dir.fd, name, LICENSE_FILE_MAX_BYTES);
+            defer allocator.free(txt);
+            var spdx_list: std.ArrayListUnmanaged([]u8) = .empty;
+            defer {
+                for (spdx_list.items) |s| allocator.free(s);
+                spdx_list.deinit(allocator);
+            }
+            try scanSpdxInSlice(allocator, txt, &spdx_list);
+            for (spdx_list.items) |s| try out.add(disp, s);
+            var fps = try fingerprintAllLicenseTexts(allocator, txt);
+            defer fps.deinit(allocator);
+            for (fps.items) |fp| try out.add(disp, fp);
+        } else if (isLicenseFileName(name)) {
+            out.has_license_file = true;
+            const txt = try readRootRegularWhole(allocator, dir.fd, name, LICENSE_FILE_MAX_BYTES);
+            defer allocator.free(txt);
+            var spdx_list: std.ArrayListUnmanaged([]u8) = .empty;
+            defer {
+                for (spdx_list.items) |s| allocator.free(s);
+                spdx_list.deinit(allocator);
+            }
+            try scanSpdxInSlice(allocator, txt, &spdx_list);
+            for (spdx_list.items) |s| try out.add(disp, s);
+            var fps = try fingerprintAllLicenseTexts(allocator, txt);
+            defer fps.deinit(allocator);
+            if (fps.items.len == 0 and spdx_list.items.len == 0) {
+                try out.add(disp, "UNKNOWN");
+            } else {
+                for (fps.items) |fp| {
+                    try out.add(disp, fp);
+                }
+                if (fps.items.len > 0) {
+                    const primary_fp = fps.items[0];
+                    if (std.ascii.eqlIgnoreCase(primary_fp, "MIT")) {
+                        root_has_mit = true;
+                        if (std.ascii.eqlIgnoreCase(name, "LICENSE-MIT")) root_has_named_mit = true;
+                    }
+                    if (std.ascii.eqlIgnoreCase(primary_fp, "Apache-2.0")) {
+                        root_has_apache = true;
+                        if (std.ascii.eqlIgnoreCase(name, "LICENSE-APACHE") or
+                            std.ascii.eqlIgnoreCase(name, "LICENSE-APACHE-2.0"))
+                        {
+                            root_has_named_apache = true;
+                        }
+                    }
+                }
+            }
+        } else if (std.mem.eql(u8, name, "Cargo.toml")) {
+            const txt = try readRootRegularWhole(allocator, dir.fd, name, MANIFEST_MAX_BYTES);
+            defer allocator.free(txt);
+            const prev_len = scratch_rep.findings.items.len;
+            const res = try collectCargoTomlLicense(allocator, &scratch_rep, dir.fd, dir.path, disp, txt, false);
+            if (res == .refused) return error.UnreadableRootLicense;
+            for (scratch_rep.findings.items[prev_len..]) |f| try out.add(f.path, f.spdx);
+        } else if (std.mem.eql(u8, name, "pyproject.toml")) {
+            const txt = try readRootRegularWhole(allocator, dir.fd, name, MANIFEST_MAX_BYTES);
+            defer allocator.free(txt);
+            const prev_len = scratch_rep.findings.items.len;
+            const res = try collectPyprojectTomlLicense(allocator, &scratch_rep, dir.fd, dir.path, disp, txt, false);
+            if (res == .refused) return error.UnreadableRootLicense;
+            for (scratch_rep.findings.items[prev_len..]) |f| try out.add(f.path, f.spdx);
+        } else if (std.mem.eql(u8, name, "package.json")) {
+            const txt = try readRootRegularWhole(allocator, dir.fd, name, MANIFEST_MAX_BYTES);
+            defer allocator.free(txt);
+            const prev_len = scratch_rep.findings.items.len;
+            const res = try collectPackageJsonLicense(allocator, &scratch_rep, disp, txt, false);
+            if (res == .refused) return error.UnreadableRootLicense;
+            for (scratch_rep.findings.items[prev_len..]) |f| try out.add(f.path, f.spdx);
+        }
+    }
+
+    if (root_has_mit and root_has_apache) {
+        const is_rust_dual = root_has_named_mit and root_has_named_apache;
+        out.primary = try allocator.dupe(u8, if (is_rust_dual) "MIT OR Apache-2.0" else "MIT AND Apache-2.0");
+    }
+    if (out.primary == null) {
+        for (out.findings.items) |f| {
+            if (classifySpdx(f.spdx) != .unknown_or_missing) {
+                out.primary = try allocator.dupe(u8, f.spdx);
+                break;
+            }
+        }
+    }
+    if (out.primary == null and out.findings.items.len > 0) {
+        out.primary = try allocator.dupe(u8, out.findings.items[0].spdx);
+    }
+
+    return out;
+}
+
+/// Opens a caller-named directory and runs `declaredLicense` on it (for `adapter.zig`).
+pub fn declaredLicenseAt(allocator: Allocator, pkg_dir: []const u8) !DeclaredLicense {
+    const clean = std.mem.trimEnd(u8, pkg_dir, "/");
+    if (clean.len == 0) return .{ .allocator = allocator };
+    var dir = try store.Dir.openPath(allocator, clean);
+    defer dir.close();
+    return declaredLicense(allocator, &dir);
+}
+
+// ── Monorepo Attribution Preservation ────────────────────────────────────────
 
 /// Preserves root-level `LICENSE*` / `COPYING*` / `UNLICENSE*` and `NOTICE*` files from a monorepo
 /// staging root into an extracted subdir install directory when the subdir doesn't ship its own copies.
@@ -1524,17 +2412,17 @@ fn collectMatchingFilesSorted(
     allocator: Allocator,
     dir: *const store.Dir,
     want_notice: bool,
-) Allocator.Error!std.ArrayListUnmanaged([]u8) {
+) !std.ArrayListUnmanaged([]u8) {
     var names: std.ArrayListUnmanaged([]u8) = .empty;
     errdefer {
         for (names.items) |n| allocator.free(n);
         names.deinit(allocator);
     }
 
-    var it = dir.iterate() catch return names;
+    var it = try dir.iterate();
     defer it.deinit();
 
-    while (it.next() catch null) |ent| {
+    while (try it.next()) |ent| {
         const name = ent.name;
         const match = if (want_notice) isNoticeFileName(name) else isLicenseFileName(name);
         if (!match) continue;
@@ -1637,8 +2525,8 @@ fn openNoticeDir(st: *const store.Store, e: NoticeEntryInput) !store.Dir {
 
 /// Deterministically generates `THIRD_PARTY_NOTICES.md` covering every direct and transitive
 /// package in `quickpack.lock` (sorted by name, preserving copyright lines and full `NOTICE` /
-/// `LICENSE` file texts). Every package is opened through `st`; when any
-/// package folder is missing, nothing is generated and the missing packages are named.
+/// `LICENSE` file texts). Uses `declaredLicense` for each package's license column so `qpk notices`
+/// and `qpk publish` emit byte-identical bytes.
 pub fn generateNotices(
     allocator: Allocator,
     io: std.Io,
@@ -1647,6 +2535,7 @@ pub fn generateNotices(
     project_version: []const u8,
     entries: []const NoticeEntryInput,
 ) ![]u8 {
+    _ = io;
     var aw: std.Io.Writer.Allocating = .init(allocator);
     errdefer aw.deinit();
     const w = &aw.writer;
@@ -1662,7 +2551,6 @@ pub fn generateNotices(
         return aw.toOwnedSlice();
     }
 
-    // Fail closed before building any text if a package folder is missing or unsafe.
     var missing: std.ArrayListUnmanaged([]const u8) = .empty;
     defer missing.deinit(allocator);
     for (entries) |e| {
@@ -1711,9 +2599,9 @@ pub fn generateNotices(
         const spdx = e.license orelse blk_l: {
             var d = try openNoticeDir(st, e);
             defer d.close();
-            var rep = try checkPackageLicense(allocator, io, &d, true, null);
-            defer rep.deinit();
-            if (rep.primary_license) |pl| {
+            var decl = try declaredLicense(allocator, &d);
+            defer decl.deinit();
+            if (decl.primary) |pl| {
                 live_lic_owned = try allocator.dupe(u8, pl);
                 break :blk_l live_lic_owned.?;
             }
@@ -1737,9 +2625,9 @@ pub fn generateNotices(
         var live_lic_owned: ?[]u8 = null;
         defer if (live_lic_owned) |s| allocator.free(s);
         const spdx = e.license orelse blk_l: {
-            var rep = try checkPackageLicense(allocator, io, &d, true, null);
-            defer rep.deinit();
-            if (rep.primary_license) |pl| {
+            var decl = try declaredLicense(allocator, &d);
+            defer decl.deinit();
+            if (decl.primary) |pl| {
                 live_lic_owned = try allocator.dupe(u8, pl);
                 break :blk_l live_lic_owned.?;
             }
@@ -1775,20 +2663,14 @@ pub fn generateNotices(
         var attribution_seen: std.StringHashMapUnmanaged(void) = .empty;
         defer attribution_seen.deinit(allocator);
         for (license_files.items) |fname| {
-            if (d.readRegularPrefix(fname, 64 * 1024)) |txt| {
-                defer allocator.free(txt);
-                try collectCopyrightLines(allocator, txt, &attribution_seen, &attribution_lines);
-            } else |err| {
-                if (err == error.OutOfMemory) return error.OutOfMemory;
-            }
+            const txt = try d.readRegular(fname, LICENSE_FILE_MAX_BYTES);
+            defer allocator.free(txt);
+            try collectCopyrightLines(allocator, txt, &attribution_seen, &attribution_lines);
         }
         for (notice_files.items) |fname| {
-            if (d.readRegularPrefix(fname, 64 * 1024)) |txt| {
-                defer allocator.free(txt);
-                try collectCopyrightLines(allocator, txt, &attribution_seen, &attribution_lines);
-            } else |err| {
-                if (err == error.OutOfMemory) return error.OutOfMemory;
-            }
+            const txt = try d.readRegular(fname, LICENSE_FILE_MAX_BYTES);
+            defer allocator.free(txt);
+            try collectCopyrightLines(allocator, txt, &attribution_seen, &attribution_lines);
         }
         if (attribution_lines.items.len > 0) {
             try w.writeAll("- Attribution:\n");
@@ -1797,23 +2679,15 @@ pub fn generateNotices(
             }
         }
 
-        // Embed full NOTICE files.
         for (notice_files.items) |fname| {
-            const txt = d.readRegular(fname, 128 * 1024) catch |err| switch (err) {
-                error.NotInstalled, error.PathEscape => continue,
-                else => return err,
-            };
+            const txt = try d.readRegular(fname, 128 * 1024);
             defer allocator.free(txt);
             const trimmed = std.mem.trim(u8, txt, "\r\n");
             try w.print("\n### {s}\n\n```text\n{s}\n```\n", .{ fname, trimmed });
         }
 
-        // Embed full LICENSE / COPYING files.
         for (license_files.items) |fname| {
-            const txt = d.readRegular(fname, 128 * 1024) catch |err| switch (err) {
-                error.NotInstalled, error.PathEscape => continue,
-                else => return err,
-            };
+            const txt = try d.readRegular(fname, 128 * 1024);
             defer allocator.free(txt);
             const trimmed = std.mem.trim(u8, txt, "\r\n");
             try w.print("\n### {s}\n\n```text\n{s}\n```\n", .{ fname, trimmed });
@@ -1821,4 +2695,109 @@ pub fn generateNotices(
     }
 
     return aw.toOwnedSlice();
+}
+
+test "error-path: checkPackageTree, declaredLicenseAt" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.createDirPath(io, ".git");
+    const lib_src = "// SPDX-License-Identifier: GPL-3.0-only\npub const x = 1;\n";
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(lib_src, &digest, .{});
+    const lib_hex = std.fmt.bytesToHex(digest, .lower);
+
+    const yaml_with_dep_waiver = try std.fmt.allocPrint(gpa,
+        \\package:
+        \\  name: demo
+        \\  version: 0.1.0
+        \\  license: Apache-2.0
+        \\licenses:
+        \\  waive:
+        \\    - package: demo
+        \\      path: src/lib.zig
+        \\      sha256: "{s}"
+        \\      reason: dep-local waiver ignored
+        \\
+    , .{&lib_hex});
+    defer gpa.free(yaml_with_dep_waiver);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = yaml_with_dep_waiver });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "LICENSE",
+        .data = "MIT License\nCopyright (c) 2026 Example\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "Cargo.toml",
+        .data = "[package]\nname = \"demo\"\nlicense = \"MIT\"\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/lib.zig", .data = lib_src });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/HEAD", .data = "ref: refs/heads/main\n" });
+
+    var policy: LicensePolicy = .{};
+    defer policy.deinit(gpa);
+    try policy.waive.append(gpa, .{
+        .package = try gpa.dupe(u8, "demo"),
+        .path = try gpa.dupe(u8, "src/lib.zig"),
+        .sha256 = try gpa.dupe(u8, &lib_hex),
+        .reason = try gpa.dupe(u8, "unit test waiver"),
+    });
+
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(root);
+    var dir_h = try store.Dir.openPath(gpa, root);
+    defer dir_h.close();
+
+    {
+        var base = try checkPackageTree(gpa, &dir_h, &policy, .{
+            .package_name = "demo",
+            .is_dependency = false,
+        });
+        defer base.deinit();
+        try std.testing.expect(!base.blocked);
+        try std.testing.expectEqual(@as(usize, 1), base.applied_waivers.items.len);
+        try std.testing.expectEqual(@as(usize, 1), base.exempt.items.len);
+    }
+    {
+        var dep_base = try checkPackageTree(gpa, &dir_h, null, .{
+            .package_name = "demo",
+            .is_dependency = true,
+        });
+        defer dep_base.deinit();
+        try std.testing.expect(dep_base.blocked);
+        try std.testing.expectEqual(@as(usize, 1), dep_base.ignored_waivers.items.len);
+    }
+    {
+        var decl_base = try declaredLicenseAt(gpa, root);
+        defer decl_base.deinit();
+        try std.testing.expect(decl_base.primary != null);
+    }
+
+    const runs_tree = try qsgate.run(struct {
+        fn runCheck(a: Allocator, d: *const store.Dir, p: *const LicensePolicy) !void {
+            var r1 = try checkPackageTree(a, d, p, .{
+                .package_name = "demo",
+                .is_dependency = false,
+            });
+            r1.deinit();
+            var r2 = try checkPackageTree(a, d, null, .{
+                .package_name = "demo",
+                .is_dependency = true,
+            });
+            r2.deinit();
+        }
+    }.runCheck, .{ &dir_h, &policy });
+    try std.testing.expect(runs_tree >= 2);
+
+    const runs_decl = try qsgate.run(struct {
+        fn runDecl(a: Allocator, p: []const u8) !void {
+            var d = try declaredLicenseAt(a, p);
+            d.deinit();
+        }
+    }.runDecl, .{root});
+    try std.testing.expect(runs_decl >= 2);
 }

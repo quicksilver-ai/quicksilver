@@ -45,6 +45,7 @@ scripts/test-qpk-boundary.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-lin
 scripts/test-qpk-device-profile.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-graph.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-installer.sh	ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-license-gate.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-licenses.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-metal.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
 scripts/test-qpk-migration.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-

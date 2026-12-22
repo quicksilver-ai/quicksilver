@@ -58,7 +58,6 @@ pub const FetchError = error{
     InvalidTransitiveManifest,
     InvalidAdapter,
     ReservedOutputKey,
-    LicenseCheckFailed,
     PatchFailed,
     CommandFailed,
     ToolNotFound,
@@ -374,8 +373,6 @@ pub const InstallOptions = struct {
     /// lists were sorted, so derived request and identity digests stay valid.
     sort_lists: bool = true,
     inputs_digest: [32]u8 = @splat(0),
-    /// Optional license compliance policy (`licenses:` / `license_policy:` from `quickpack.yaml`).
-    license_policy: ?*const license.LicensePolicy = null,
     /// Parent-environment lookup forwarded to `tools.zig` (tests inject maps).
     tool_env: tools.EnvLookup = .{},
     /// Typed home/path settings resolved once at CLI startup via `qsenv` (for build permits).
@@ -1082,38 +1079,6 @@ pub fn makeUniqueStagingDirIn(
 
 fn makeUniqueStagingDir(allocator: Allocator, io: std.Io, prefix: []const u8, dep_name: []const u8) FetchError![]u8 {
     return makeUniqueStagingDirIn(allocator, io, manifest.STORE_DIR ++ "/.staging", prefix, dep_name);
-}
-
-/// Runs the mandatory fail-closed license compliance check over `target_path`, returning the
-/// detected primary SPDX license string (owned) or `FetchError.LicenseCheckFailed` if blocked.
-pub fn runLicenseCheck(
-    allocator: Allocator,
-    io: std.Io,
-    target_path: []const u8,
-    dep_name: []const u8,
-    dep_kind: manifest.DepKind,
-    policy_opt: ?*const license.LicensePolicy,
-) FetchError!?[]u8 {
-    const is_code = dep_kind == .backend or dep_kind == .kernel or dep_kind == .lib;
-    var rep = try license.checkPackageLicenseAt(allocator, io, target_path, is_code, policy_opt);
-    defer rep.deinit();
-
-    for (rep.warnings.items) |wmsg| {
-        std.debug.print("qpk: [LICENSE WARN] {s}: {s}\n", .{ dep_name, wmsg });
-    }
-    if (rep.blocked) {
-        std.debug.print("qpk: [LICENSE BLOCKED] '{s}' ({s}): detected '{s}' — {s}\n", .{
-            dep_name,
-            rep.block_path orelse target_path,
-            rep.block_spdx orelse "UNKNOWN",
-            rep.block_reason orelse "disallowed by license policy",
-        });
-        return FetchError.LicenseCheckFailed;
-    }
-    if (rep.primary_license) |pl| {
-        return try allocator.dupe(u8, pl);
-    }
-    return null;
 }
 
 /// Validates `<staging_root>/<subdir>`, runs the paranoid security scanner over it, copies ONLY
@@ -2741,20 +2706,6 @@ pub fn installDepWithOptions(
 
     if (wrote_adapter_files) try runParanoidScan(allocator, install_rel, dep.name);
 
-    // Mandatory License Compliance & Attribution check — runs UNCONDITIONALLY on the post-adapter
-    // tree of EVERY package (native Quicksilver, adapted third-party with its copied shim and
-    // synthesized `.quickpack-adapted.yaml`, monorepo subdirs, direct, transitive, and post-patch)
-    // BEFORE any build! Lock v4 omits `license:` (license-gate rev 3 D2(a)).
-    const resolved_license = try runLicenseCheck(
-        allocator,
-        io,
-        install_rel,
-        dep.name,
-        dep.kind,
-        options.license_policy,
-    );
-    if (resolved_license) |rl| allocator.free(rl);
-
     const effective_build = selectBuildCommand(dep, effective_pkg_manifest, active_endpoint);
     const prepared = if (wrote_adapter_files or applied_patches.items.len > 0) try sha256Path(allocator, install_rel) else pre_digest;
     const ran_build = effective_build != null and options.run_builds;
@@ -3913,7 +3864,6 @@ const GraphResolver = struct {
                     .section_key = self.options.section_key,
                     .sort_lists = self.options.sort_lists,
                     .inputs_digest = self.options.inputs_digest,
-                    .license_policy = self.options.license_policy,
                     .tool_env = self.options.tool_env,
                     .home_env = self.options.home_env,
                     .build_path = self.options.build_path,
@@ -3960,7 +3910,6 @@ const GraphResolver = struct {
                 .section_key = self.options.section_key,
                 .sort_lists = self.options.sort_lists,
                 .inputs_digest = self.options.inputs_digest,
-                .license_policy = self.options.license_policy,
                 .tool_env = self.options.tool_env,
                 .home_env = self.options.home_env,
                 .build_path = self.options.build_path,
@@ -4500,19 +4449,13 @@ fn runGraphResolution(
     active_endpoint: []const u8,
     options: InstallOptions,
 ) FetchError!GraphRunResult {
-    var eff_opts = options;
-    if (eff_opts.license_policy == null) {
-        if (root_manifest.license_policy) |*lp| {
-            eff_opts.license_policy = lp;
-        }
-    }
     const snap = try lockfile.clone(allocator);
     var resolver: GraphResolver = .{
         .allocator = allocator,
         .io = io,
         .root_manifest = root_manifest,
         .active_endpoint = active_endpoint,
-        .options = eff_opts,
+        .options = options,
         .snapshot = snap,
         .walk_filter = walk_filter,
         .update_filter = update_filter,
@@ -5991,17 +5934,24 @@ pub fn installTransactional(
     try runtimeLibrariesEntries(allocator, stage, working_lock.entries.items, io, null);
     try verifyGenerationEntries(allocator, stage, working_lock.entries.items, null);
 
-    // Attribute from the stage store, then serialize the lock with derived canonical paths.
-    var opened_stage = try store.Store.openRoot(a, stage);
-    defer opened_stage.deinit(a);
-    const stage_store = switch (opened_stage) {
-        .ok => |*s| s,
-        .missing => return FetchError.IoFailed,
-        .wrong_type => return FetchError.PathEscape,
-        .unreadable => return FetchError.IoFailed,
-    };
-    const notices = try manifest.generateNoticesForEntries(a, io, stage_store, m.name, m.version, working_lock.entries.items);
-    try activation.writeFileDurable(a, io, try childPath(a, stage, "THIRD_PARTY_NOTICES.md"), notices);
+    // Remove any stale `.quickpack/THIRD_PARTY_NOTICES.md` carried over from an older store
+    // (notices are generated at `qpk notices` / `qpk publish`, never written during install).
+    {
+        var opened_stage = try store.Store.openRoot(a, stage);
+        defer opened_stage.deinit(a);
+        const stage_store = switch (opened_stage) {
+            .ok => |*s| s,
+            .missing => return FetchError.IoFailed,
+            .wrong_type => return FetchError.PathEscape,
+            .unreadable => return FetchError.IoFailed,
+        };
+        const stale_notices = fsopen.statOptional(a, stage_store.fd, "THIRD_PARTY_NOTICES.md", .{ .source = .project, .max_bytes = 0 }, .file) catch {
+            return storeErr(store.OpenError.IoFailed);
+        };
+        if (stale_notices != null) {
+            try unlinkatWithWritableParent(stage_store.fd, "THIRD_PARTY_NOTICES.md", 0);
+        }
+    }
 
     // A filtered operation can still cover the entire active project.
     const root_from = try manifest.formatRootFromAlloc(a, m.name);

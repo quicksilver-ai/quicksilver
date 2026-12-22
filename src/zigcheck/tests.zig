@@ -1465,6 +1465,138 @@ test "robustness: iterative walk on deep nesting, single ZC-PARSE finding per fi
     }
 }
 
+test "#467 item 1: HandlerChecker walks deep expressions iteratively without stack overflow" {
+    const a = std.testing.allocator;
+    const empty_rows: []const zc.Row = &.{};
+    const handler_rows = [_]zc.Row{.{
+        .id = "DEEP-OR",
+        .added_by = "467",
+        .scope = &.{"src/"},
+        .rule = .{ .no_error_dropping_handlers = .{} },
+    }};
+
+    var buf_ok: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf_ok.deinit(a);
+    try buf_ok.appendSlice(a, "pub fn ok(x: u32) !void {\n    try f() catch |err| {\n        _ = x");
+    for (0..50_000) |_| try buf_ok.appendSlice(a, " + 1");
+    try buf_ok.appendSlice(a, ";\n        return err;\n    };\n}\n");
+    var r_ok = try zc.checkSource(a, "src/deep_catch_ok.zig", buf_ok.items, &handler_rows, NO_ALLOW);
+    defer r_ok.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
+
+    var buf_drop: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf_drop.deinit(a);
+    try buf_drop.appendSlice(a, "pub fn bad(x: anytype) void {\n    f() catch {\n        _ = x");
+    for (0..50_000) |_| try buf_drop.appendSlice(a, ".b");
+    try buf_drop.appendSlice(a, ";\n    };\n}\n");
+    var r_drop = try zc.checkSource(a, "src/deep_catch_bad.zig", buf_drop.items, &handler_rows, NO_ALLOW);
+    defer r_drop.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), r_drop.findings.items.len);
+    try std.testing.expectEqualStrings("DEEP-OR", r_drop.findings.items[0].row_id);
+
+    // Control: valid 300-branch else-if chain continues to pass cleanly (no artificial cap).
+    var buf_ei: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf_ei.deinit(a);
+    try buf_ei.appendSlice(a, "pub fn chain(c: bool) void {\n    ");
+    for (0..300) |idx| {
+        if (idx > 0) try buf_ei.appendSlice(a, " else ");
+        try buf_ei.appendSlice(a, "if (c) {}");
+    }
+    try buf_ei.appendSlice(a, "\n}\n");
+    var r_ei = try zc.checkSource(a, "src/chain300.zig", buf_ei.items, empty_rows, NO_ALLOW);
+    defer r_ei.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), r_ei.findings.items.len);
+}
+
+test "#467 items 2 & 3: 500k semicolons parse-error cap & shared 16 MiB exact boundary in resolved_graph" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const empty_rows: []const zc.Row = &.{};
+
+    // Item 2: 500,000 ';' lines must not stall and must emit exactly ONE ZC-PARSE finding.
+    {
+        var buf = try a.alloc(u8, 500_000 * 2);
+        defer a.free(buf);
+        for (0..500_000) |i| {
+            buf[i * 2] = ';';
+            buf[i * 2 + 1] = '\n';
+        }
+        var r = try zc.checkSource(a, "src/many_semi.zig", buf, empty_rows, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("ZC-PARSE", r.findings.items[0].row_id);
+        try std.testing.expect(std.mem.indexOf(u8, r.findings.items[0].message, "more parse error(s)") != null);
+    }
+
+    // Item 3: shared walk.readFileLimited boundary at exact 16 MiB in resolved_graph
+    // (both .zig file and manifest file pass at MAX_FILE_BYTES and emit ZC-BYTES at MAX_FILE_BYTES + 1).
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const exact_buf = try a.alloc(u8, zc.walk.MAX_FILE_BYTES);
+        defer a.free(exact_buf);
+        const header = "pub const ok: u32 = 1;\n";
+        @memcpy(exact_buf[0..header.len], header);
+        @memset(exact_buf[header.len..], ' ');
+        exact_buf[exact_buf.len - 1] = '\n';
+        try tmp.dir.writeFile(io, .{ .sub_path = "ok16m.zig", .data = exact_buf });
+
+        const over_buf = try a.alloc(u8, zc.walk.MAX_FILE_BYTES + 1);
+        defer a.free(over_buf);
+        @memcpy(over_buf[0..header.len], header);
+        @memset(over_buf[header.len..], ' ');
+        over_buf[over_buf.len - 1] = '\n';
+        try tmp.dir.writeFile(io, .{ .sub_path = "over16m.zig", .data = over_buf });
+
+        const ok_path = try tmp.dir.realPathFileAlloc(io, "ok16m.zig", a);
+        defer a.free(ok_path);
+        const over_path = try tmp.dir.realPathFileAlloc(io, "over16m.zig", a);
+        defer a.free(over_path);
+
+        const m_ok = try std.fmt.allocPrint(a, "CORE_ROOT\t{s}\n", .{ok_path});
+        defer a.free(m_ok);
+        var r_ok = try zc.resolved_graph.checkManifestBytes(a, io, "ok.tsv", m_ok);
+        defer r_ok.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
+
+        const m_over = try std.fmt.allocPrint(a, "CORE_ROOT\t{s}\n", .{over_path});
+        defer a.free(m_over);
+        var r_over = try zc.resolved_graph.checkManifestBytes(a, io, "over.tsv", m_over);
+        defer r_over.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r_over.findings.items.len);
+        try std.testing.expectEqualStrings("ZC-BYTES", r_over.findings.items[0].row_id);
+
+        // Manifest file itself at exact MAX_FILE_BYTES passes; MAX_FILE_BYTES + 1 fails with ZC-BYTES.
+        try tmp.dir.writeFile(io, .{ .sub_path = "tiny.zig", .data = "pub const ok: u32 = 1;\n" });
+        const tiny_path = try tmp.dir.realPathFileAlloc(io, "tiny.zig", a);
+        defer a.free(tiny_path);
+        const m_line = try std.fmt.allocPrint(a, "CORE_ROOT\t{s}\n", .{tiny_path});
+        defer a.free(m_line);
+        const mf_exact = try a.alloc(u8, zc.walk.MAX_FILE_BYTES);
+        defer a.free(mf_exact);
+        @memcpy(mf_exact[0..m_line.len], m_line);
+        @memset(mf_exact[m_line.len..], '\n');
+        try tmp.dir.writeFile(io, .{ .sub_path = "exact.tsv", .data = mf_exact });
+        const mf_exact_path = try tmp.dir.realPathFileAlloc(io, "exact.tsv", a);
+        defer a.free(mf_exact_path);
+        var r_mf_ok = try zc.resolved_graph.checkManifestFile(a, io, mf_exact_path);
+        defer r_mf_ok.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_mf_ok.findings.items.len);
+
+        const mf_over = try a.alloc(u8, zc.walk.MAX_FILE_BYTES + 1);
+        defer a.free(mf_over);
+        @memcpy(mf_over[0..m_line.len], m_line);
+        @memset(mf_over[m_line.len..], '\n');
+        try tmp.dir.writeFile(io, .{ .sub_path = "over.tsv", .data = mf_over });
+        const mf_over_path = try tmp.dir.realPathFileAlloc(io, "over.tsv", a);
+        defer a.free(mf_over_path);
+        var r_mf_over = try zc.resolved_graph.checkManifestFile(a, io, mf_over_path);
+        defer r_mf_over.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r_mf_over.findings.items.len);
+        try std.testing.expectEqualStrings("ZC-BYTES", r_mf_over.findings.items[0].row_id);
+    }
+}
+
 // ── Test 12: `ast.position` & `ast.tokenPosition` — parent classification & grouping rules ──
 
 fn expectTokenPos(a: std.mem.Allocator, src: []const u8, target_name: []const u8, want: zc.ast.Position) !void {
@@ -6929,12 +7061,12 @@ test "EP-1 live rows: shrink-only exact uncovered length pins" {
     // Shrink-only exact pins for the six EP-1 package uncovered lists (#962).
     // Covering, deleting, or de-triggering a unit triggers ZC-STALE until its entry is removed
     // from `ep1_uncovered.zig` and the pin below is lowered by 1.
-    try std.testing.expectEqual(@as(usize, 457), ep1_uncovered.quickpack.len);
+    try std.testing.expectEqual(@as(usize, 446), ep1_uncovered.quickpack.len);
     try std.testing.expectEqual(@as(usize, 31), ep1_uncovered.qsyaml.len);
     try std.testing.expectEqual(@as(usize, 120), ep1_uncovered.quickdevice.len);
     try std.testing.expectEqual(@as(usize, 55), ep1_uncovered.quickformats.len);
     try std.testing.expectEqual(@as(usize, 31), ep1_uncovered.groups_codegen.len);
-    try std.testing.expectEqual(@as(usize, 70), ep1_uncovered.zigcheck.len);
+    try std.testing.expectEqual(@as(usize, 68), ep1_uncovered.zigcheck.len);
 }
 
 test "MEM-P1 / MEM-P1a / MEM-P1b / OG-2b MappedBacking: bans retired P1 memory names and completion-thread Runtime refs (#1121)" {
@@ -7172,7 +7304,510 @@ test "OBJC-POOL-1/2/3: extern prefix gate, translate-c alias gate, and raw conta
     }
 }
 
+test "LLM-REF-LEN-1: forbids raw multiplications in .len guards and for-range bounds in src/llm_ref.zig (#1140)" {
+    const a = std.testing.allocator;
+    const row = findLiveRow("LLM-REF-LEN-1") orelse return error.MissingLlmRefLen1Row;
+    const single = [_]zc.Row{row};
+
+    const red_cases = [_][]const u8{
+        "fn checkedProduct(dims: []const usize) usize { return dims.len; }\npub fn f(x: []const u16, r: usize, h: usize) bool { return x.len < r * h; }\n",
+        "fn checkedProduct(dims: []const usize) usize { return dims.len; }\npub fn f(x: []const u16, r: usize, h: usize) bool { return r * h > x.len; }\n",
+        "fn checkedProduct(dims: []const usize) usize { return dims.len; }\npub fn f(x: []const u16, a: usize, b: usize, c: usize) bool { return x.len < a * b * c; }\n",
+        "fn checkedProduct(dims: []const usize) usize { return dims.len; }\npub fn f(x: []const u16, r: usize, h: usize) bool { return x.len < r *% h; }\n",
+        "fn checkedProduct(dims: []const usize) usize { return dims.len; }\npub fn f(t: usize, r: usize) void { for (0..t * r) |_| {} }\n",
+        "fn checkedProduct(dims: []const usize) usize { return dims.len; }\npub fn f(x: []const u16, r: usize, h: usize) bool { const need = r *% h; return x.len < need; }\n",
+        "fn checkedProduct(dims: []const usize) usize { return dims.len; }\npub fn f(x: []const u16, a: usize, b: usize) bool { const t = a * b; const need = t; return x.len < need; }\n",
+        "fn checkedProduct(dims: []const usize) usize { return dims.len; }\npub fn f(t: usize, r: usize) void { const total = t * r; for (0..total) |_| {} }\n",
+    };
+    for (red_cases) |src| {
+        try expectCleanParse(a, src);
+        var rep = try zc.checkSource(a, "src/llm_ref.zig", src, &single, NO_ALLOW);
+        defer rep.deinit(a);
+        try std.testing.expect(hasFindingId(&rep, "LLM-REF-LEN-1"));
+    }
+
+    const green_src =
+        \\fn checkedProduct(dims: []const usize) !usize {
+        \\    var acc: usize = 1;
+        \\    for (dims) |d| acc = try std.math.mul(usize, acc, d);
+        \\    return acc;
+        \\}
+        \\pub fn f(x: []const u16, r: usize, h: usize, scale: f32) !f32 {
+        \\    const need = try checkedProduct(&.{ r, h });
+        \\    if (x.len < need) return error.InvalidShape;
+        \\    var s: f32 = 1.0;
+        \\    for (0..need) |i| {
+        \\        s = s * scale + @as(f32, @floatFromInt(x[i]));
+        \\    }
+        \\    return s;
+        \\}
+        \\
+    ;
+    try expectCleanParse(a, green_src);
+    var rep = try zc.checkSource(a, "src/llm_ref.zig", green_src, &single, NO_ALLOW);
+    defer rep.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
+}
+
+test "T-REACH: test-reachability fixtures, package deps, and fail-closed root resolution (#469)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Live row metadata check.
+    const live_row = findLiveRow("T-REACH") orelse return error.MissingTReachRow;
+    try std.testing.expect(live_row.include_tests);
+    try std.testing.expectEqual(@as(usize, 1), live_row.scope.len);
+    try std.testing.expectEqualStrings("", live_row.scope[0]);
+    try std.testing.expectEqual(@as(usize, 1), live_row.owners.len);
+    try std.testing.expectEqualStrings("build.zig", live_row.owners[0].path);
+    try std.testing.expectEqualStrings("addQsTest", live_row.owners[0].decl.?);
+    try std.testing.expectEqual(@as(usize, 4), live_row.allow.len);
+
+    var base_row = live_row;
+    base_row.allow = &.{};
+    const single = [_]zc.Row{base_row};
+
+    const helper_build_zig =
+        \\const std = @import("std");
+        \\fn addQsTest(b: *std.Build, name: []const u8, root_module: *std.Build.Module, filters: []const []const u8) *std.Build.Step.Compile {
+        \\    return b.addTest(.{ .name = name, .root_module = root_module, .filters = filters });
+        \\}
+        \\pub fn build(b: *std.Build) void {
+        \\    const filters: []const []const u8 = &.{};
+        \\    const root_mod = b.createModule(.{ .root_source_file = b.path("src/root.zig") });
+        \\    _ = addQsTest(b, "root-test", root_mod, filters);
+        \\}
+        \\
+    ;
+
+    const orphan_src =
+        \\pub fn helper() usize { return 42; }
+        \\test "orphan unit" {}
+        \\
+    ;
+
+    // 2. Fixture 1 (Red): test-bearing file imported and used only in non-test fn (not referenced in test/comptime) -> T-REACH.
+    {
+        const root_unreferenced =
+            \\const orphan = @import("orphan.zig");
+            \\pub fn run() usize { return orphan.helper(); }
+            \\test "root only" {}
+            \\
+        ;
+        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st.deinit(a);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        try zc.rules.checkBytes(a, "build.zig", helper_build_zig, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "src/root.zig", root_unreferenced, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "src/orphan.zig", orphan_src, &single, NO_ALLOW, &st, &rep);
+        try st.finalize(a, &single, NO_ALLOW, &rep);
+        try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
+        try std.testing.expectEqualStrings("T-REACH", rep.findings.items[0].row_id);
+        try std.testing.expectEqualStrings("src/orphan.zig", rep.findings.items[0].path);
+        try std.testing.expectEqual(@as(u32, 2), rep.findings.items[0].line);
+    }
+
+    // 3. Fixture 2 (Green): `_ = orphan;`, `_ = @import("orphan.zig");`, `std.testing.refAllDecls(orphan);`, and `comptime { _ = @import("orphan.zig"); }` all pass.
+    {
+        const green_roots = [_][]const u8{
+            "const orphan = @import(\"orphan.zig\");\ntest { _ = orphan; }\n",
+            "test { _ = @import(\"orphan.zig\"); }\n",
+            "const std = @import(\"std\");\nconst orphan = @import(\"orphan.zig\");\ntest { std.testing.refAllDecls(orphan); }\n",
+            "comptime { _ = @import(\"orphan.zig\"); }\n",
+        };
+        for (green_roots) |rsrc| {
+            var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+            defer st.deinit(a);
+            var rep: zc.Report = .{};
+            defer rep.deinit(a);
+            try zc.rules.checkBytes(a, "build.zig", helper_build_zig, &single, NO_ALLOW, &st, &rep);
+            try zc.rules.checkBytes(a, "src/root.zig", rsrc, &single, NO_ALLOW, &st, &rep);
+            try zc.rules.checkBytes(a, "src/orphan.zig", orphan_src, &single, NO_ALLOW, &st, &rep);
+            try st.finalize(a, &single, NO_ALLOW, &rep);
+            try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
+        }
+    }
+
+    // 4. Fixture 3 (Red): module-name import does NOT reach across the module boundary, nor does `_ = orphan.helper;` or `if (false)`.
+    {
+        const non_reaching_roots = [_][]const u8{
+            "const qs = @import(\"quicksilver\");\ntest { _ = qs; _ = qs.orphan; _ = @import(\"quicksilver\"); }\n",
+            "const orphan = @import(\"orphan.zig\");\ntest { _ = orphan.helper; }\n",
+            "const orphan = @import(\"orphan.zig\");\ntest { if (false) { _ = orphan; } }\n",
+        };
+        for (non_reaching_roots) |rsrc| {
+            var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+            defer st.deinit(a);
+            var rep: zc.Report = .{};
+            defer rep.deinit(a);
+            try zc.rules.checkBytes(a, "build.zig", helper_build_zig, &single, NO_ALLOW, &st, &rep);
+            try zc.rules.checkBytes(a, "src/root.zig", rsrc, &single, NO_ALLOW, &st, &rep);
+            try zc.rules.checkBytes(a, "src/orphan.zig", orphan_src, &single, NO_ALLOW, &st, &rep);
+            try st.finalize(a, &single, NO_ALLOW, &rep);
+            try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
+            try std.testing.expectEqualStrings("T-REACH", rep.findings.items[0].row_id);
+            try std.testing.expectEqualStrings("src/orphan.zig", rep.findings.items[0].path);
+        }
+    }
+
+    // 5. Fixture 4 (Red): unresolvable root module passed to addQsTest (dynamic fn or non-literal b.path) fails closed.
+    {
+        const bad_builds = [_][]const u8{
+            \\const std = @import("std");
+            \\fn addQsTest(b: *std.Build, name: []const u8, root_module: *std.Build.Module, filters: []const []const u8) *std.Build.Step.Compile {
+            \\    return b.addTest(.{ .name = name, .root_module = root_module, .filters = filters });
+            \\}
+            \\fn dynMod(b: *std.Build) *std.Build.Module { return b.createModule(.{ .root_source_file = b.path("src/root.zig") }); }
+            \\pub fn build(b: *std.Build) void {
+            \\    const filters: []const []const u8 = &.{};
+            \\    _ = addQsTest(b, "dyn", dynMod(b), filters);
+            \\}
+            \\
+            ,
+            \\const std = @import("std");
+            \\fn addQsTest(b: *std.Build, name: []const u8, root_module: *std.Build.Module, filters: []const []const u8) *std.Build.Step.Compile {
+            \\    return b.addTest(.{ .name = name, .root_module = root_module, .filters = filters });
+            \\}
+            \\pub fn build(b: *std.Build) void {
+            \\    const filters: []const []const u8 = &.{};
+            \\    const p = "src/root.zig";
+            \\    const m = b.createModule(.{ .root_source_file = b.path(p) });
+            \\    _ = addQsTest(b, "nonlit", m, filters);
+            \\}
+            \\
+            ,
+        };
+        for (bad_builds) |bsrc| {
+            var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+            defer st.deinit(a);
+            var rep: zc.Report = .{};
+            defer rep.deinit(a);
+            try zc.rules.checkBytes(a, "build.zig", bsrc, &single, NO_ALLOW, &st, &rep);
+            try zc.rules.checkBytes(a, "src/root.zig", "pub const ok = true;\n", &single, NO_ALLOW, &st, &rep);
+            try st.finalize(a, &single, NO_ALLOW, &rep);
+            try std.testing.expect(hasFindingId(&rep, "T-REACH"));
+            try std.testing.expectEqualStrings("build.zig", rep.findings.items[0].path);
+        }
+    }
+
+    // 6. Fixture 5 (Red): direct `b.addTest(...)` outside `addQsTest` (top-level or nested struct method) fails closed.
+    {
+        const bypass_builds = [_][]const u8{
+            \\const std = @import("std");
+            \\fn addQsTest(b: *std.Build, name: []const u8, root_module: *std.Build.Module, filters: []const []const u8) *std.Build.Step.Compile {
+            \\    return b.addTest(.{ .name = name, .root_module = root_module, .filters = filters });
+            \\}
+            \\pub fn build(b: *std.Build) void {
+            \\    const root_mod = b.createModule(.{ .root_source_file = b.path("src/root.zig") });
+            \\    _ = b.addTest(.{ .name = "bypass", .root_module = root_mod });
+            \\}
+            \\
+            ,
+            \\const std = @import("std");
+            \\fn addQsTest(b: *std.Build, name: []const u8, root_module: *std.Build.Module, filters: []const []const u8) *std.Build.Step.Compile {
+            \\    return b.addTest(.{ .name = name, .root_module = root_module, .filters = filters });
+            \\}
+            \\const Hidden = struct {
+            \\    fn add(b: *std.Build, m: *std.Build.Module) void {
+            \\        _ = b.addTest(.{ .name = "hidden", .root_module = m });
+            \\    }
+            \\};
+            \\pub fn build(b: *std.Build) void {
+            \\    const root_mod = b.createModule(.{ .root_source_file = b.path("src/root.zig") });
+            \\    Hidden.add(b, root_mod);
+            \\}
+            \\
+            ,
+        };
+        for (bypass_builds) |bsrc| {
+            var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+            defer st.deinit(a);
+            var rep: zc.Report = .{};
+            defer rep.deinit(a);
+            try zc.rules.checkBytes(a, "build.zig", bsrc, &single, NO_ALLOW, &st, &rep);
+            try zc.rules.checkBytes(a, "src/root.zig", "pub const ok = true;\n", &single, NO_ALLOW, &st, &rep);
+            try st.finalize(a, &single, NO_ALLOW, &rep);
+            try std.testing.expect(hasFindingId(&rep, "T-REACH"));
+            try std.testing.expectEqualStrings("build.zig", rep.findings.items[0].path);
+        }
+    }
+
+    // 7. Fixture 6 (Green): nested namespace struct (`backend.metal`) and transitive re-export (`ext.llm`).
+    {
+        const root_nested =
+            \\pub const backend = struct {
+            \\    pub const metal = @import("backend/metal.zig");
+            \\};
+            \\pub const ext = @import("ext/root.zig");
+            \\test {
+            \\    _ = backend.metal;
+            \\    _ = ext.llm;
+            \\}
+            \\
+        ;
+        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st.deinit(a);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        try zc.rules.checkBytes(a, "build.zig", helper_build_zig, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "src/root.zig", root_nested, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "src/backend/metal.zig", "test \"metal\" {}\n", &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "src/ext/root.zig", "pub const llm = @import(\"llm.zig\");\n", &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "src/ext/llm.zig", "test \"llm\" {}\n", &single, NO_ALLOW, &st, &rep);
+        try st.finalize(a, &single, NO_ALLOW, &rep);
+        try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
+    }
+
+    // 8. Fixture 7 (checkTree + build.zig.zon): dependency module passed to root addQsTest reaches
+    // its package root, while a test registered ONLY in packages/mypkg/build.zig is flagged.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "src");
+        try tmp.dir.createDirPath(io, "packages/mypkg/src");
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "build.zig.zon",
+            .data =
+            \\.{
+            \\    .name = .demo,
+            \\    .version = "0.1.0",
+            \\    .dependencies = .{
+            \\        .mypkg = .{ .path = "packages/mypkg" },
+            \\    },
+            \\}
+            \\
+            ,
+        });
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "build.zig",
+            .data =
+            \\const std = @import("std");
+            \\fn addQsTest(b: *std.Build, name: []const u8, root_module: *std.Build.Module, filters: []const []const u8) *std.Build.Step.Compile {
+            \\    return b.addTest(.{ .name = name, .root_module = root_module, .filters = filters });
+            \\}
+            \\pub fn build(b: *std.Build) void {
+            \\    const filters: []const []const u8 = &.{};
+            \\    const dep = b.dependency("mypkg", .{});
+            \\    _ = addQsTest(b, "mypkg-test", dep.module("mypkg_tests"), filters);
+            \\}
+            \\
+            ,
+        });
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "packages/mypkg/build.zig",
+            .data =
+            \\const std = @import("std");
+            \\pub fn build(b: *std.Build) void {
+            \\    _ = b.addModule("mypkg_tests", .{ .root_source_file = b.path("src/tests.zig") });
+            \\    const pkg_only = b.createModule(.{ .root_source_file = b.path("src/pkg_only.zig") });
+            \\    _ = b.addTest(.{ .name = "pkg-only", .root_module = pkg_only });
+            \\}
+            \\
+            ,
+        });
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "packages/mypkg/src/tests.zig",
+            .data = "test \"wired\" {}\n",
+        });
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "packages/mypkg/src/pkg_only.zig",
+            .data = "test \"unwired\" {}\n",
+        });
+
+        const tree_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+        defer a.free(tree_path);
+
+        var rep = try zc.checkTree(a, io, tree_path, &single, NO_ALLOW);
+        defer rep.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
+        try std.testing.expectEqualStrings("T-REACH", rep.findings.items[0].row_id);
+        try std.testing.expectEqualStrings("packages/mypkg/src/pkg_only.zig", rep.findings.items[0].path);
+    }
+
+    // 9. Fixture 8 (Shrink-only allow + ZC-STALE): allow suppresses unreached file, then triggers ZC-STALE once wired.
+    {
+        const allow_entries = [_]zc.Allow{
+            .{
+                .site = .{ .path = "src/orphan.zig" },
+                .name = zc.tests_reached.UNREACHED_ALLOW_NAME,
+                .count = 1,
+                .reason = "temporary allowlist test",
+                .remover = "unit test",
+            },
+        };
+        var allow_row = base_row;
+        allow_row.allow = &allow_entries;
+        const with_allow = [_]zc.Row{allow_row};
+
+        // Unreached -> allow consumed, 0 findings.
+        var st1 = try zc.rules.RunState.init(a, &with_allow, NO_ALLOW);
+        defer st1.deinit(a);
+        var rep1: zc.Report = .{};
+        defer rep1.deinit(a);
+        try zc.rules.checkBytes(a, "build.zig", helper_build_zig, &with_allow, NO_ALLOW, &st1, &rep1);
+        try zc.rules.checkBytes(a, "src/root.zig", "test \"r\" {}\n", &with_allow, NO_ALLOW, &st1, &rep1);
+        try zc.rules.checkBytes(a, "src/orphan.zig", orphan_src, &with_allow, NO_ALLOW, &st1, &rep1);
+        try st1.finalize(a, &with_allow, NO_ALLOW, &rep1);
+        try std.testing.expectEqual(@as(usize, 0), rep1.findings.items.len);
+
+        // Now wired -> allow unused -> ZC-STALE.
+        var st2 = try zc.rules.RunState.init(a, &with_allow, NO_ALLOW);
+        defer st2.deinit(a);
+        var rep2: zc.Report = .{};
+        defer rep2.deinit(a);
+        try zc.rules.checkBytes(a, "build.zig", helper_build_zig, &with_allow, NO_ALLOW, &st2, &rep2);
+        try zc.rules.checkBytes(a, "src/root.zig", "test { _ = @import(\"orphan.zig\"); }\n", &with_allow, NO_ALLOW, &st2, &rep2);
+        try zc.rules.checkBytes(a, "src/orphan.zig", orphan_src, &with_allow, NO_ALLOW, &st2, &rep2);
+        try st2.finalize(a, &with_allow, NO_ALLOW, &rep2);
+        try std.testing.expect(hasFindingId(&rep2, "ZC-STALE"));
+    }
+
+    // 10. Fixture 9 (Fail closed when build.zig is missing).
+    {
+        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st.deinit(a);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        try zc.rules.checkBytes(a, "src/root.zig", "test \"r\" {}\n", &single, NO_ALLOW, &st, &rep);
+        try st.finalize(a, &single, NO_ALLOW, &rep);
+        try std.testing.expect(hasFindingId(&rep, "T-REACH"));
+    }
+
+    // 11. Fixture 10 (Whole-repo scope catches unreached tests outside packages/**/src/ and under scripts/).
+    {
+        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st.deinit(a);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        try zc.rules.checkBytes(a, "build.zig", helper_build_zig, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "src/root.zig", "test \"r\" {}\n", &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/x/header.zig", "test \"pkg header unreached\" {}\n", &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "scripts/tool.zig", "test \"script unreached\" {}\n", &single, NO_ALLOW, &st, &rep);
+        try st.finalize(a, &single, NO_ALLOW, &rep);
+        try std.testing.expectEqual(@as(usize, 2), rep.findings.items.len);
+        try std.testing.expectEqualStrings("T-REACH", rep.findings.items[0].row_id);
+        try std.testing.expectEqualStrings("packages/x/header.zig", rep.findings.items[0].path);
+        try std.testing.expectEqualStrings("T-REACH", rep.findings.items[1].row_id);
+        try std.testing.expectEqualStrings("scripts/tool.zig", rep.findings.items[1].path);
+    }
+}
+
+test "LG-1/LG-2/LG-3: license-gate single caller, decider, and policy-reader confinement (#250)" {
+    const a = std.testing.allocator;
+
+    // 1. LG-1: publishLicenseGate confined to publish_gate.zig, main.zig:validatePublishPackage, main.zig:cmdLicenses.
+    {
+        const row = findLiveRow("LG-1") orelse return error.MissingLg1Row;
+        try std.testing.expect(!row.include_tests);
+        const single = [_]zc.Row{row};
+
+        const reds = [_]struct { path: []const u8, src: []const u8 }{
+            .{ .path = "packages/quickpack/src/main.zig", .src = "fn cmdInstall() void { _ = publishLicenseGate; }\n" },
+            .{ .path = "packages/quickpack/src/main.zig", .src = "fn cmdScan() void { _ = publishLicenseGate; }\n" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .src = "pub fn run() void { _ = publishLicenseGate; }\n" },
+        };
+        for (reds) |c| {
+            try expectCleanParse(a, c.src);
+            var rep = try zc.checkSource(a, c.path, c.src, &single, NO_ALLOW);
+            defer rep.deinit(a);
+            try std.testing.expect(hasFindingId(&rep, "LG-1"));
+        }
+
+        const green_main =
+            \\fn validatePublishPackage() void { _ = publishLicenseGate; }
+            \\fn cmdLicenses() void { _ = publishLicenseGate; }
+            \\test "t" { _ = publishLicenseGate; }
+            \\
+        ;
+        const green_pg = "pub fn publishLicenseGate() void {}\n";
+        try expectCleanParse(a, green_main);
+        try expectCleanParse(a, green_pg);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st.deinit(a);
+        try zc.rules.checkBytes(a, "packages/quickpack/src/main.zig", green_main, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quickpack/src/publish_gate.zig", green_pg, &single, NO_ALLOW, &st, &rep);
+        try st.finalize(a, &single, NO_ALLOW, &rep);
+        try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
+    }
+
+    // 2. LG-2: checkPackageTree, checkPackageLicense, coverEntry confined to license.zig and publish_gate.zig.
+    {
+        const row = findLiveRow("LG-2") orelse return error.MissingLg2Row;
+        try std.testing.expect(!row.include_tests);
+        const single = [_]zc.Row{row};
+
+        const reds = [_]struct { path: []const u8, src: []const u8 }{
+            .{ .path = "packages/quickpack/src/fetcher.zig", .src = "pub fn run() void { _ = checkPackageTree; }\n" },
+            .{ .path = "packages/quickpack/src/adapter.zig", .src = "pub fn run() void { _ = checkPackageLicense; }\n" },
+            .{ .path = "packages/quickpack/src/main.zig", .src = "fn cmdScan() void { _ = coverEntry; }\n" },
+        };
+        for (reds) |c| {
+            try expectCleanParse(a, c.src);
+            var rep = try zc.checkSource(a, c.path, c.src, &single, NO_ALLOW);
+            defer rep.deinit(a);
+            try std.testing.expect(hasFindingId(&rep, "LG-2"));
+        }
+
+        const green_pg = "pub fn publishLicenseGate() void { _ = checkPackageTree; _ = coverEntry; }\n";
+        const green_lic = "pub fn checkPackageLicense() void { _ = checkPackageTree; _ = coverEntry; }\n";
+        const green_test = "test \"t\" { _ = checkPackageTree; _ = checkPackageLicense; _ = coverEntry; }\n";
+        for ([_][]const u8{ green_pg, green_lic, green_test }) |s| try expectCleanParse(a, s);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st.deinit(a);
+        try zc.rules.checkBytes(a, "packages/quickpack/src/publish_gate.zig", green_pg, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quickpack/src/license.zig", green_lic, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quickpack/src/tests.zig", green_test, &single, NO_ALLOW, &st, &rep);
+        try st.finalize(a, &single, NO_ALLOW, &rep);
+        try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
+    }
+
+    // 3. LG-3: license_policy confined to manifest/license/publish_gate and main.zig:{validatePublishPackage,cmdLicenses}.
+    {
+        const row = findLiveRow("LG-3") orelse return error.MissingLg3Row;
+        try std.testing.expect(!row.include_tests);
+        const single = [_]zc.Row{row};
+
+        const reds = [_]struct { path: []const u8, src: []const u8 }{
+            .{ .path = "packages/quickpack/src/main.zig", .src = "fn cmdInstall(m: anytype) void { _ = m.license_policy; }\n" },
+            .{ .path = "packages/quickpack/src/main.zig", .src = "fn cmdAdapt(m: anytype) void { _ = m.license_policy; }\n" },
+            .{ .path = "packages/quickpack/src/main.zig", .src = "fn cmdScan(m: anytype) void { _ = m.license_policy; }\n" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .src = "pub fn install(m: anytype) void { _ = m.license_policy; }\n" },
+        };
+        for (reds) |c| {
+            try expectCleanParse(a, c.src);
+            var rep = try zc.checkSource(a, c.path, c.src, &single, NO_ALLOW);
+            defer rep.deinit(a);
+            try std.testing.expect(hasFindingId(&rep, "LG-3"));
+        }
+
+        const green_main =
+            \\fn validatePublishPackage(m: anytype) void { _ = m.license_policy; }
+            \\fn cmdLicenses(m: anytype) void { _ = m.license_policy; }
+            \\
+        ;
+        const green_m = "pub const Manifest = struct { license_policy: ?u8 = null };\n";
+        try expectCleanParse(a, green_main);
+        try expectCleanParse(a, green_m);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st.deinit(a);
+        try zc.rules.checkBytes(a, "packages/quickpack/src/main.zig", green_main, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quickpack/src/manifest.zig", green_m, &single, NO_ALLOW, &st, &rep);
+        try st.finalize(a, &single, NO_ALLOW, &rep);
+        try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
+    }
+}
+
 test {
     _ = @import("ep1.zig");
     _ = @import("root.zig");
+    _ = @import("rules.zig");
+    _ = @import("tests_reached.zig");
+    _ = @import("walk.zig");
 }

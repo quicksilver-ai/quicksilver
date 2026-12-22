@@ -5,8 +5,9 @@
 //! `plugin_boundary`, zero HIP / `libamdhip64`, zero ROCm SDK compile-time headers), verifies the
 //! exact CI-printed HSACO SHA-256 BEFORE loading, dispatches every test case against the
 //! single-owner Zig CPU reference, runs a mandatory planted wrong-kernel negative check (which
-//! MUST fail comparison), and logs the command plus all four audit SHA-256 digests:
+//! MUST fail comparison), and logs the command plus all five audit SHA-256 digests:
 //!   - `hsaco_sha256`
+//!   - `wrong_hsaco_sha256`
 //!   - `inputs_sha256`
 //!   - `expected_outputs_sha256`
 //!   - `script_sha256`
@@ -1287,7 +1288,7 @@ test "rdna_hsa_parity: qs_fmt_quant_q8_1_f32 green path, 1-byte mismatch failure
     );
 }
 
-test "rdna_hsa_parity: k_qsa_topk green path (modes 0/1/2 + ties + signed zero), 4-hash audit log, 1-bit red paths, and planted wrong-kernel enforcement" {
+test "rdna_hsa_parity: k_qsa_topk green path (modes 0/1/2 + ties + signed zero), 5-hash audit log, 1-bit red paths, and planted wrong-kernel enforcement" {
     const a = std.testing.allocator;
     const good_co = "good-qsa-topk-hsaco";
     const wrong_co = "wrong-qsa-topk-hsaco";
@@ -1378,10 +1379,10 @@ test "rdna_hsa_parity: k_qsa_topk green path (modes 0/1/2 + ties + signed zero),
     }
 }
 
-test "rdna_hsa_parity: every q8_1_f32 case (full and compact) stays finite and inside agreed [127/FLT_MAX, 2^126] amax range" {
+test "rdna_hsa_parity: every q8_1_f32 case (full and compact) stays finite and inside agreed single-owner amax range" {
     const a = std.testing.allocator;
-    const min_agreed_amax: f32 = 127.0 / std.math.floatMax(f32);
-    const max_agreed_amax: f32 = @as(f32, 0x1p126);
+    const min_agreed_amax: f32 = qf.codecs.gguf_codecs.Q8_1_F32_MIN_NORMAL_AMAX;
+    const max_agreed_amax: f32 = qf.codecs.gguf_codecs.Q8_1_F32_MAX_FINITE_SUM_AMAX;
 
     for ([_][]const Q8CaseSpec{ &Q8_FULL_CASES, &Q8_COMPACT_CASES }) |case_list| {
         var prng = std.Random.DefaultPrng.init(DEFAULT_SEED);

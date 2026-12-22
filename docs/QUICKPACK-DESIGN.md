@@ -1,6 +1,6 @@
 # Quickpack package manager design
 
-**Status:** proposal page for quicksilver-ai/quicksilver main, checked against ad28b44c on 2026-12-21. "We" is the Quicksilver maintainers. We checked the Verification section against cc360cf3. We checked declared-device target selection, the recipe pointer and the adapter digest against fd33ab65, and the recovery-test bullet against b1cdfb51. This page describes qpk 0.6.0 (`packages/quickpack/build.zig.zon`) and proposes changes to it.
+**Status:** proposal page for quicksilver-ai/quicksilver main, checked against ad28b44c on 2026-12-21. "We" is the Quicksilver maintainers. We checked the Verification section against cc360cf3. We checked declared-device target selection, the recipe pointer and the adapter digest against fd33ab65. We checked the recovery-test bullet against b1cdfb51. We checked the license policy, `qpk scan` and generation sentences against c0412d31 on 2026-12-22. This page describes qpk 0.6.0 (`packages/quickpack/build.zig.zon`) and proposes changes to it.
 
 ## Summary
 
@@ -59,9 +59,9 @@ Each lock entry (`LockEntry`) records the source, the resolved location, the com
 
 The scanner runs on the fetched tree, again after patches, after adapter files and after a build. A scanner error or a HIGH finding blocks the package. `qpk scan` is a heuristic text and pattern scanner. It exits 2 on a HIGH finding. Exit 0 is not a security verdict, because obfuscated code can evade its rules. The patcher applies a patch exactly as strict `git apply -p1` would, or refuses and changes nothing ([QUICKPACK-PATCHES.md](QUICKPACK-PATCHES.md)).
 
-The license policy applies to native and adapted dependencies alike. `licenses.check: false` stops the blocking but keeps SPDX detection and `THIRD_PARTY_NOTICES.md`.
+This paragraph owns which commands apply the root `licenses:` policy. `qpk licenses` and `qpk publish` apply it to the project tree and to each locked package, native or adapted. They fail when the policy blocks one (`publishLicenseGate` in [publish_gate.zig](../packages/quickpack/src/publish_gate.zig)). `qpk notices` does not apply the policy, and it lists every package in the target's lock section. It still parses the manifest, so an invalid `licenses:` block stops it with `InvalidLicensePolicy`. `licenses.check: false` stops the blocking but keeps SPDX detection and `THIRD_PARTY_NOTICES.md`.
 
-`qpk scan`, `qpk licenses`, `qpk notices` and `qpk publish` act only on the lock section of the current target (`selectTargetLockSection` in [main.zig](../packages/quickpack/src/main.zig)). `qpk scan` trusts store binaries and checks digests and licenses only for packages in that section. Each command names the other sections, which it does not check. If the lock has no section for the target, each command stops with `NoSectionForBackend`.
+`qpk scan`, `qpk licenses`, `qpk notices` and `qpk publish` act only on the lock section of the current target (`selectTargetLockSection` in [main.zig](../packages/quickpack/src/main.zig)). `qpk scan` trusts store binaries and checks digests only for packages in that section. It applies no license policy. Each command names the other sections, which it does not check. If the lock has no section for the target, each command stops with `NoSectionForBackend`.
 
 Builds are off by default. `qpk install --allow-builds` runs only approved builds. `qpk approve <name>` writes a permit, a file under the qpk home directory in `approvals/`, named by a digest of the build inputs (`digest` in [approval.zig](../packages/quickpack/src/approval.zig)). A build runs in the staged package directory as the calling user, without an operating-system sandbox. Its environment holds `PATH`, a few allowlisted variables, the declared adapter variables, and a disposable `HOME` and `TMPDIR` ([tools.zig](../packages/quickpack/src/tools.zig)). [QUICKPACK-SUPPORT.md](QUICKPACK-SUPPORT.md#upgrade-and-recover) gives the approval procedure.
 
@@ -73,7 +73,7 @@ Builds are off by default. `qpk install --allow-builds` runs only approved build
 
 ## Activate and recover
 
-**Ships.** qpk stores packages as real sibling directories under `.quickpack/<kind>/<name>`, the flat project store that [QUICKPACK-SUPPORT.md](QUICKPACK-SUPPORT.md) describes. There is no content-addressed object store. A generation is one complete store: the package directories, a copy of the lock (`.qpk-lock`) and `THIRD_PARTY_NOTICES.md`. Earlier generations stay in slots under `.qpk-history/` for rollback.
+**Ships.** qpk stores packages as real sibling directories under `.quickpack/<kind>/<name>`, the flat project store that [QUICKPACK-SUPPORT.md](QUICKPACK-SUPPORT.md) describes. There is no content-addressed object store. A generation is one complete store: the package directories and a copy of the lock (`.qpk-lock`). An install writes no `THIRD_PARTY_NOTICES.md`, and it removes an old copy from the staged store (`installTransactional` in [fetcher.zig](../packages/quickpack/src/fetcher.zig)). Earlier generations stay in slots under `.qpk-history/` for rollback.
 
 One `Generation` owner in [activation.zig](../packages/quickpack/src/activation.zig) manages crash recovery, publication and manifest writes. A publish runs in this order:
 
@@ -116,6 +116,6 @@ qpk flushes files and parent directories at each step. It writes `quickpack.yaml
 | Endpoint | The backend name that the device resolves to, such as `metal`. |
 | Lock | The file `quickpack.lock`. The code also says lockfile. |
 | Section | The part of the lock for one target, keyed by the `(backend, os, arch)` triple. |
-| Generation | One complete store with its lock copy and notices. |
+| Generation | One complete store with its lock copy. |
 | Slot | One directory under `.qpk-history/` that holds an earlier generation. (The code also calls a package directory in the store a slot; this page does not.) |
 | Permit | The machine-local file that approves one build. |

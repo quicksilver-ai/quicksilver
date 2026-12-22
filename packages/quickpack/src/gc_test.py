@@ -100,6 +100,51 @@ class Collection(unittest.TestCase):
         run("rollback")
         self.assertEqual((project / ".quickpack/libs/fixture/data").read_text(), "one")
 
+    def test_pin_marker_location_and_rollback(self):
+        # store/.pin is inside the hashed store and must NOT protect a slot.
+        store_pinned = self.slot("111111")
+        (store_pinned / "store" / ".pin").touch()
+        # <slot>/.pin is outside the hashed store and MUST protect the slot and its chain.
+        slot_pinned = self.slot("222222", "333333")
+        slot_ancestor = self.slot("333333")
+        (slot_pinned / ".pin").touch()
+        self.gc()
+        self.assertFalse(store_pinned.exists())
+        self.assertTrue(slot_pinned.is_dir())
+        self.assertTrue(slot_ancestor.is_dir())
+
+        # Pinning <slot>/.pin must not break rollback tree verification (no HashMismatch),
+        # and after rollback swaps the slot's store, <slot>/.pin protects the generation
+        # now in that slot.
+        project = self.root / "pinned_rollback"
+        upstream = project / "upstream"
+        upstream.mkdir(parents=True)
+        (upstream / "LICENSE").write_text(
+            "MIT License\nPermission is hereby granted, free of charge, without restriction.\n"
+        )
+        (project / "quickpack.yaml").write_text(
+            "package:\n  name: pin-demo\nlibs:\n  fixture:\n    source: path\n    path: upstream\n"
+        )
+
+        def run(*args):
+            env = os.environ.copy()
+            env.pop("QPK_RECIPES", None)
+            subprocess.run([QPK, *args], cwd=project, env=env, check=True)
+
+        for version in ("one", "two"):
+            (upstream / "data").write_text(version)
+            run("install")
+        prev_slot = project / ".qpk-history" / (project / ".quickpack/.qpk-previous").read_text()
+        (prev_slot / ".pin").touch()
+        run("rollback")
+        self.assertEqual((project / ".quickpack/libs/fixture/data").read_text(), "one")
+        run("gc")
+        self.assertTrue(prev_slot.is_dir())
+        self.assertEqual((prev_slot / "store/libs/fixture/data").read_text(), "two")
+        (prev_slot / ".pin").unlink()
+        run("gc")
+        self.assertFalse(prev_slot.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
