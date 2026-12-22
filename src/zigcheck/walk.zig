@@ -17,6 +17,37 @@ const root = @import("root.zig");
 
 pub const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 
+pub const ReadFileResult = union(enum) {
+    ok: []u8,
+    too_large,
+    read_err: anyerror,
+};
+
+/// Single-owner bounded file reader shared by `walk.zig` and `resolved_graph.zig` (#467).
+/// Reads up to `MAX_FILE_BYTES + 1` bytes so files of exact size `MAX_FILE_BYTES` (16 MiB)
+/// succeed and only files strictly over `MAX_FILE_BYTES` return `.too_large`.
+pub fn readFileLimited(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+) std.mem.Allocator.Error!ReadFileResult {
+    const raw = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        path,
+        allocator,
+        .limited(MAX_FILE_BYTES + 1),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StreamTooLong => return .too_large,
+        else => return .{ .read_err = err },
+    };
+    if (raw.len > MAX_FILE_BYTES) {
+        allocator.free(raw);
+        return .too_large;
+    }
+    return .{ .ok = raw };
+}
+
 pub const SKIP_ROOT_DIRS = [_][]const u8{
     ".git",
     "zig-out",
@@ -153,30 +184,19 @@ fn walkDir(
             },
             .file => {
                 if (!isZigFilename(entry.name)) continue;
-                // Read up to MAX_FILE_BYTES + 1 so files of exact size MAX_FILE_BYTES (16 MiB)
-                // succeed and only files strictly over MAX_FILE_BYTES fail with ZC-BYTES.
-                const raw = std.Io.Dir.cwd().readFileAlloc(
-                    io,
-                    child_fs,
-                    allocator,
-                    .limited(MAX_FILE_BYTES + 1),
-                ) catch |err| switch (err) {
-                    error.StreamTooLong => {
+                const raw = switch (try readFileLimited(allocator, io, child_fs)) {
+                    .ok => |b| b,
+                    .too_large => {
                         try report.addFinding(allocator, child_rel, 1, 1, "ZC-BYTES", "file exceeds 16 MiB limit", "");
                         continue;
                     },
-                    else => {
+                    .read_err => |err| {
                         const msg = try std.fmt.allocPrint(allocator, "cannot read file: {s}", .{@errorName(err)});
                         defer allocator.free(msg);
                         try report.addFinding(allocator, child_rel, 1, 1, "ZC-READ", msg, "");
                         continue;
                     },
                 };
-                if (raw.len > MAX_FILE_BYTES) {
-                    allocator.free(raw);
-                    try report.addFinding(allocator, child_rel, 1, 1, "ZC-BYTES", "file exceeds 16 MiB limit", "");
-                    continue;
-                }
                 errdefer allocator.free(raw);
                 const rel_owned = try allocator.dupe(u8, child_rel);
                 errdefer allocator.free(rel_owned);

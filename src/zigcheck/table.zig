@@ -1820,18 +1820,11 @@ pub const rows = [_]Row{
                 .remover = "none: test-only helper",
             },
             .{
-                .site = .{ .path = "src/zigcheck/resolved_graph.zig", .decl = "checkManifestFile" },
+                .site = .{ .path = "src/zigcheck/walk.zig", .decl = "readFileLimited" },
                 .name = "readFileAlloc",
                 .count = 1,
-                .reason = "std-only static checker resolved-graph verifier (cannot depend on fsopen)",
-                .remover = "none: zigcheck std-only verifier",
-            },
-            .{
-                .site = .{ .path = "src/zigcheck/resolved_graph.zig", .decl = "parseFileEdges" },
-                .name = "readFileAlloc",
-                .count = 1,
-                .reason = "std-only static checker resolved-graph verifier (cannot depend on fsopen)",
-                .remover = "none: zigcheck std-only verifier",
+                .reason = "std-only static checker shared bounded file reader (cannot depend on fsopen)",
+                .remover = "none: zigcheck std-only walker",
             },
             .{
                 .site = .{ .path = "src/zigcheck/resolved_graph.zig", .decl = "resolveImportTarget" },
@@ -1843,13 +1836,6 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "src/zigcheck/walk.zig", .decl = "resolveEntryKind" },
                 .name = "statFile",
-                .count = 1,
-                .reason = "std-only static checker repo walker (cannot depend on fsopen)",
-                .remover = "none: zigcheck std-only walker",
-            },
-            .{
-                .site = .{ .path = "src/zigcheck/walk.zig", .decl = "walkDir" },
-                .name = "readFileAlloc",
                 .count = 1,
                 .reason = "std-only static checker repo walker (cannot depend on fsopen)",
                 .remover = "none: zigcheck std-only walker",
@@ -3595,18 +3581,11 @@ pub const rows = [_]Row{
                 .remover = "none: test-only op-contract reflection",
             },
             .{
-                .site = .{ .path = "src/zigcheck/resolved_graph.zig", .decl = "checkManifestFile" },
+                .site = .{ .path = "src/zigcheck/walk.zig", .decl = "readFileLimited" },
                 .name = "std.Io.Dir.cwd",
                 .count = 1,
-                .reason = "std-only static checker resolved-graph verifier (cannot depend on fsopen)",
-                .remover = "none: zigcheck std-only verifier",
-            },
-            .{
-                .site = .{ .path = "src/zigcheck/resolved_graph.zig", .decl = "parseFileEdges" },
-                .name = "std.Io.Dir.cwd",
-                .count = 1,
-                .reason = "std-only static checker resolved-graph verifier (cannot depend on fsopen)",
-                .remover = "none: zigcheck std-only verifier",
+                .reason = "std-only static checker shared bounded file reader (cannot depend on fsopen)",
+                .remover = "none: zigcheck std-only walker",
             },
             .{
                 .site = .{ .path = "src/zigcheck/resolved_graph.zig", .decl = "resolveImportTarget" },
@@ -3626,7 +3605,7 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "src/zigcheck/walk.zig", .decl = "walkDir" },
                 .name = "std.Io.Dir.cwd",
-                .count = 3,
+                .count = 2,
                 .reason = "std-only static checker repo walker (cannot depend on fsopen)",
                 .remover = "none: zigcheck std-only walker",
             },
