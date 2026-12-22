@@ -145,17 +145,15 @@ const SYNTHETIC_METASPACE_BYTEFALLBACK_JSON =
     \\}
 ;
 
-/// Exact allowlisted chat template from HuggingFaceTB/SmolLM2-135M-Instruct (Apache-2.0,
-/// rev 12fd25f77366fa6b3b4b768ec3050bf629380bac, sha256 872be49dbb638044...).
+/// Pinned chat template from HuggingFaceTB/SmolLM2-135M-Instruct (Apache-2.0,
+/// rev 12fd25f77366fa6b3b4b768ec3050bf629380bac).
 const SMOLLM2_TEMPLATE =
     "{% for message in messages %}{% if loop.first and messages[0]['role'] != 'system' %}{{ '<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n' }}{% endif %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>' + '\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}";
-const SMOLLM2_SHA256 = "872be49dbb638044ad01b60388f48d469ff2980e5f0dccdc22ec907db54d0788";
 
-/// Exact allowlisted chat template from TinyLlama/TinyLlama-1.1B-Chat-v1.0 (Apache-2.0,
-/// rev fe8a4ea1ffedaf415f4da2f062534de366a451e6, sha256 66291cf0045c2425...).
+/// Pinned chat template from TinyLlama/TinyLlama-1.1B-Chat-v1.0 (Apache-2.0,
+/// rev fe8a4ea1ffedaf415f4da2f062534de366a451e6).
 const TINYLLAMA_TEMPLATE =
     "{% for message in messages %}\n{% if message['role'] == 'user' %}\n{{ '<|user|>\n' + message['content'] + eos_token }}\n{% elif message['role'] == 'system' %}\n{{ '<|system|>\n' + message['content'] + eos_token }}\n{% elif message['role'] == 'assistant' %}\n{{ '<|assistant|>\n'  + message['content'] + eos_token }}\n{% endif %}\n{% if loop.last and add_generation_prompt %}\n{{ '<|assistant|>' }}\n{% endif %}\n{% endfor %}";
-const TINYLLAMA_SHA256 = "66291cf0045c2425a3a667cf3cbb7af2b11f09e025c02f97245323ab79119362";
 
 test "quicktok: utf8LossyAlloc maximal-subpart replacement matches WHATWG / Rust" {
     const gpa = std.testing.allocator;
@@ -399,7 +397,7 @@ test "quicktok: encode modes (D5/D6), no_truncation/no_padding, UTF-8 check, fso
     }
 }
 
-test "quicktok: D10 single-owner normalizer, D4 SHA-256 allowlist, {% generation %} refusal, fsopen discovery, and concurrent template render" {
+test "quicktok: D10 single-owner normalizer, unrestricted Jinja2 + {% generation %}, limits, fsopen discovery, and concurrent render" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -468,36 +466,51 @@ test "quicktok: D10 single-owner normalizer, D4 SHA-256 allowlist, {% generation
         );
     }
 
-    // 2. D4 allowlist enforcement & {% generation %} refusal.
+    // 2. Arbitrary model templates & native {% generation %} blocks render; 1 MiB cap, UTF-8 check, and syntax/runtime limits remain enforced.
     {
-        var hex: [64]u8 = undefined;
-        try std.testing.expect(!qt.isTemplateAllowlisted("{{ messages[0].content }}", &hex));
-        try std.testing.expectError(error.TemplateNotAllowlisted, qt.Template.open(gpa, "{{ messages[0].content }}", null));
-        try std.testing.expectError(
-            error.TemplateUnsupported,
-            qt.Template.open(gpa, "{% generation %}{{ messages[0].content }}{% endgeneration %}", null),
+        const norm = try qt.normalizeChatRequestAlloc(gpa,
+            \\{"messages":[{"role":"user","content":"Hello!"}]}
         );
+        defer gpa.free(norm);
 
-        try std.testing.expect(qt.isTemplateAllowlisted(SMOLLM2_TEMPLATE, &hex));
-        try std.testing.expectEqualStrings(SMOLLM2_SHA256, &hex);
-        try std.testing.expect(qt.isTemplateAllowlisted(TINYLLAMA_TEMPLATE, &hex));
-        try std.testing.expectEqualStrings(TINYLLAMA_SHA256, &hex);
+        // Any valid Jinja2 template opens and renders (no runtime SHA-256 allowlist).
+        {
+            var custom = try qt.Template.open(gpa, "{{ messages[0].content }}", null);
+            defer custom.deinit();
+            const rendered = try custom.renderAlloc(gpa, norm, 1700000000);
+            defer gpa.free(rendered);
+            try std.testing.expectEqualStrings("Hello!", rendered);
+        }
 
-        const compiled_shas = try qt.allowlistShasAlloc(gpa);
-        defer gpa.free(compiled_shas);
-        const expected_shas = [_][]const u8{
-            "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8",
-            "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80",
-            SMOLLM2_SHA256,
-            TINYLLAMA_SHA256,
-        };
-        try std.testing.expectEqual(expected_shas.len, compiled_shas.len);
-        for (expected_shas) |want| {
-            var found = false;
-            for (compiled_shas) |entry| {
-                if (std.mem.eql(u8, &entry, want)) found = true;
-            }
-            try std.testing.expect(found);
+        // {% generation %} and {%- generation -%} render their body natively through mlx-serve's engine.
+        {
+            var gen_tpl = try qt.Template.open(
+                gpa,
+                "{% generation %}{{ messages[0].content }}{% endgeneration %}|{%- generation -%}ok{%- endgeneration -%}",
+                null,
+            );
+            defer gen_tpl.deinit();
+            const rendered = try gen_tpl.renderAlloc(gpa, norm, 1700000000);
+            defer gpa.free(rendered);
+            try std.testing.expectEqualStrings("Hello!|ok", rendered);
+        }
+
+        // Empty, > 1 MiB, invalid UTF-8, and invalid Jinja syntax still fail closed.
+        try std.testing.expectError(error.InvalidArg, qt.Template.open(gpa, "", null));
+        {
+            const huge = try gpa.alloc(u8, qt.MAX_TEMPLATE_BYTES + 1);
+            defer gpa.free(huge);
+            @memset(huge, 'a');
+            try std.testing.expectError(error.InvalidArg, qt.Template.open(gpa, huge, null));
+        }
+        try std.testing.expectError(error.InvalidUtf8, qt.Template.open(gpa, &.{ 0xFF, 0xFE }, null));
+        try std.testing.expectError(error.LoadFailed, qt.Template.open(gpa, "{% if true %}unclosed", null));
+
+        // Engine runtime error (`raise_exception`) fails closed with TemplateError.
+        {
+            var raise_tpl = try qt.Template.open(gpa, "{{ raise_exception('boom') }}", null);
+            defer raise_tpl.deinit();
+            try std.testing.expectError(error.TemplateError, raise_tpl.renderAlloc(gpa, norm, 1700000000));
         }
     }
 
@@ -1061,4 +1074,186 @@ test "quicktok: DecodeStream returns DecodeFailed on prefix mismatch (InvalidPre
     try std.testing.expectEqualStrings("a", (try bstream.step(1)) orelse return error.TestUnexpectedResult);
     try std.testing.expect((try bstream.step(2)) == null);
     try std.testing.expectEqualStrings("😀", (try bstream.step(3)) orelse return error.TestUnexpectedResult);
+}
+
+/// Self-contained synthetic template exercising the same Jinja2 constructs used by modern
+/// reasoning + tool-calling chat templates: `{%- generation -%}` inside a `{%- for -%}` loop,
+/// `tools` macro, `enable_thinking` / `reasoning_effort` (`effort`) resolution, `preserve_thinking`,
+/// `namespace(...)`, and `sort(attribute='position')` tool-result reordering.
+const SYNTHETIC_GENERATION_TOOLS_EFFORT_TEMPLATE =
+    \\{%- macro render_tools(tools) -%}
+    \\{{- '# Tools' -}}
+    \\{%- for tool in tools -%}
+    \\{{- '\n- ' + tool.function.name -}}
+    \\{%- endfor -%}
+    \\{%- endmacro -%}
+    \\{%- set enable_thinking = enable_thinking | default(none) -%}
+    \\{%- set reasoning_effort = reasoning_effort | default(none) -%}
+    \\{%- if enable_thinking is none -%}
+    \\    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+    \\{%- elif enable_thinking -%}
+    \\    {%- if reasoning_effort == 'off' -%}
+    \\        {{- raise_exception('conflicting thinking settings') -}}
+    \\    {%- endif -%}
+    \\    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+    \\{%- else -%}
+    \\    {%- if reasoning_effort is not none and reasoning_effort != 'off' -%}
+    \\        {{- raise_exception('conflicting thinking settings') -}}
+    \\    {%- endif -%}
+    \\    {%- set effort = 'off' -%}
+    \\{%- endif -%}
+    \\{%- set preserve_thinking = preserve_thinking | default(true) -%}
+    \\{{- '<|im_start|>system\nEffort=' + effort + '.' -}}
+    \\{%- if tools -%}
+    \\{{- '\n' + render_tools(tools) -}}
+    \\{%- endif -%}
+    \\{{- '<|im_end|>\n' -}}
+    \\{%- set order = namespace(messages=[], call_ids=[], pending=[]) -%}
+    \\{%- for message in messages + [none] -%}
+    \\    {%- if message is none or message.get('role') != 'tool' -%}
+    \\        {%- set order.pending = order.pending | sort(attribute='position') -%}
+    \\        {%- for item in order.pending -%}
+    \\            {%- set order.messages = order.messages + [item.message] -%}
+    \\        {%- endfor -%}
+    \\        {%- set order.pending = [] -%}
+    \\        {%- if message is not none -%}
+    \\            {%- if message.get('role') == 'assistant' -%}
+    \\                {%- set order.call_ids = [] -%}
+    \\                {%- for call in message.get('tool_calls') or [] -%}
+    \\                    {%- set order.call_ids = order.call_ids + [call.id | string] -%}
+    \\                {%- endfor -%}
+    \\            {%- endif -%}
+    \\            {%- set order.messages = order.messages + [message] -%}
+    \\        {%- endif -%}
+    \\    {%- else -%}
+    \\        {%- set match = namespace(position=999) -%}
+    \\        {%- for call_id in order.call_ids -%}
+    \\            {%- if call_id == (message.get('tool_call_id') | string) -%}
+    \\                {%- set match.position = loop.index0 -%}
+    \\            {%- endif -%}
+    \\        {%- endfor -%}
+    \\        {%- set order.pending = order.pending + [{'position': match.position, 'message': message}] -%}
+    \\    {%- endif -%}
+    \\{%- endfor -%}
+    \\{%- set messages = order.messages -%}
+    \\{%- set ns = namespace(last_user=-1) -%}
+    \\{%- if not preserve_thinking -%}
+    \\    {%- for message in messages -%}
+    \\        {%- if message.get('role') == 'user' -%}
+    \\            {%- set ns.last_user = loop.index0 -%}
+    \\        {%- endif -%}
+    \\    {%- endfor -%}
+    \\{%- endif -%}
+    \\{%- for message in messages -%}
+    \\    {%- set role = message.get('role') -%}
+    \\    {%- if role == 'user' -%}
+    \\        {{- '<|im_start|>user\n' + message.get('content', '') + '<|im_end|>\n' -}}
+    \\    {%- elif role == 'assistant' -%}
+    \\        {%- set reasoning = '' if (not preserve_thinking and loop.index0 < ns.last_user) else (message.get('reasoning_content', '') | trim) -%}
+    \\        {{- '<|im_start|>assistant\n<think>' -}}
+    \\        {%- generation -%}
+    \\        {{- reasoning + '</think>' + (message.get('content', '') | trim) -}}
+    \\        {%- if message.get('tool_calls') -%}
+    \\            {%- for tc in message['tool_calls'] -%}
+    \\                {{- '<call:' + tc.function.name + '>' -}}
+    \\            {%- endfor -%}
+    \\        {%- endif -%}
+    \\        {{- '<|im_end|>' -}}
+    \\        {%- endgeneration -%}
+    \\        {{- '\n' -}}
+    \\    {%- elif role == 'tool' -%}
+    \\        {{- '<|im_start|>tool\n' + message.get('content', '') + '<|im_end|>\n' -}}
+    \\    {%- endif -%}
+    \\{%- endfor -%}
+    \\{%- if add_generation_prompt -%}
+    \\    {{- '<|im_start|>assistant\n<think>' -}}
+    \\    {%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}
+    \\{%- endif -%}
+;
+
+test "quicktok: template with {%- generation -%} inside loop, tools, effort, and tool-result sorting renders cleanly" {
+    const gpa = std.testing.allocator;
+
+    var tpl = try qt.Template.open(gpa, SYNTHETIC_GENERATION_TOOLS_EFFORT_TEMPLATE, null);
+    defer tpl.deinit();
+
+    // 1. Multi-turn with tools, assistant tool_calls + reasoning_content inside {%- generation -%},
+    //    and out-of-order tool results sorted by call_id position.
+    {
+        const norm = try qt.normalizeChatRequestAlloc(gpa,
+            \\{
+            \\  "tools": [
+            \\    {"type": "function", "function": {"name": "alpha", "parameters": {}}},
+            \\    {"type": "function", "function": {"name": "beta", "parameters": {}}}
+            \\  ],
+            \\  "messages": [
+            \\    {"role": "user", "content": "Run both"},
+            \\    {
+            \\      "role": "assistant",
+            \\      "content": "Calling.",
+            \\      "reasoning_content": "plan",
+            \\      "tool_calls": [
+            \\        {"id": "c1", "type": "function", "function": {"name": "alpha", "arguments": "{}"}},
+            \\        {"id": "c2", "type": "function", "function": {"name": "beta", "arguments": "{}"}}
+            \\      ]
+            \\    },
+            \\    {"role": "tool", "tool_call_id": "c2", "content": "res-beta"},
+            \\    {"role": "tool", "tool_call_id": "c1", "content": "res-alpha"}
+            \\  ],
+            \\  "chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": "low"}
+            \\}
+        );
+        defer gpa.free(norm);
+
+        const rendered = try tpl.renderAlloc(gpa, norm, 1700000000);
+        defer gpa.free(rendered);
+        try std.testing.expectEqualStrings(
+            "<|im_start|>system\nEffort=low.\n# Tools\n- alpha\n- beta<|im_end|>\n" ++
+                "<|im_start|>user\nRun both<|im_end|>\n" ++
+                "<|im_start|>assistant\n<think>plan</think>Calling.<call:alpha><call:beta><|im_end|>\n" ++
+                "<|im_start|>tool\nres-alpha<|im_end|>\n" ++
+                "<|im_start|>tool\nres-beta<|im_end|>\n" ++
+                "<|im_start|>assistant\n<think>",
+            rendered,
+        );
+    }
+
+    // 2. enable_thinking=false -> effort=off closes <think></think> on generation prompt;
+    //    preserve_thinking=false strips assistant reasoning before last user turn.
+    {
+        const norm = try qt.normalizeChatRequestAlloc(gpa,
+            \\{
+            \\  "messages": [
+            \\    {"role": "user", "content": "q1"},
+            \\    {"role": "assistant", "content": "a1", "reasoning_content": "secret"},
+            \\    {"role": "user", "content": "q2"}
+            \\  ],
+            \\  "chat_template_kwargs": {"enable_thinking": false, "preserve_thinking": false}
+            \\}
+        );
+        defer gpa.free(norm);
+
+        const rendered = try tpl.renderAlloc(gpa, norm, 1700000000);
+        defer gpa.free(rendered);
+        try std.testing.expectEqualStrings(
+            "<|im_start|>system\nEffort=off.<|im_end|>\n" ++
+                "<|im_start|>user\nq1<|im_end|>\n" ++
+                "<|im_start|>assistant\n<think></think>a1<|im_end|>\n" ++
+                "<|im_start|>user\nq2<|im_end|>\n" ++
+                "<|im_start|>assistant\n<think></think>",
+            rendered,
+        );
+    }
+
+    // 3. Conflicting enable_thinking=true with reasoning_effort=off raises TemplateError.
+    {
+        const norm = try qt.normalizeChatRequestAlloc(gpa,
+            \\{
+            \\  "messages": [{"role": "user", "content": "hi"}],
+            \\  "chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": "off"}
+            \\}
+        );
+        defer gpa.free(norm);
+        try std.testing.expectError(error.TemplateError, tpl.renderAlloc(gpa, norm, 1700000000));
+    }
 }

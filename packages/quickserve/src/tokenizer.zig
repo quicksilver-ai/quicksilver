@@ -8,7 +8,7 @@
 //! - Output decoding (`DecodeStream`) uses `quicktok`'s stateful `DecodeStream` for both
 //!   streaming and non-streaming responses (P6).
 //! - Chat prompt rendering (`ChatTemplate.initQuicktok`) routes raw OpenAI request JSON
-//!   through `quicktok`'s single-owner D10 normalizer and D4 SHA-256 allowlisted Jinja2
+//!   through `quicktok`'s single-owner D10 normalizer and Jinja2 chat-template engine.
 //!   renderer, selecting `tool_use` when non-empty `tools` are provided and a `tool_use`
 //!   variant is present.
 //! - Engine text hooks (`tokenize`, `token_bytes`, `render`) are never called (D7).
@@ -253,5 +253,4 @@ pub const ChatTemplate = union(enum) {
 pub const TemplateStatus = union(enum) {
     available: *const ChatTemplate,
     unavailable,
-    not_allowlisted,
 };

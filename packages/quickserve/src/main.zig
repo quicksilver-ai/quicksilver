@@ -298,7 +298,7 @@ pub fn main(init: std.process.Init) !void {
             var template_status: qs.TemplateStatus = .unavailable;
 
             if (parsed.chat_template_path) |tpl_path| {
-                // Explicit `--chat-template` fails closed at startup if unallowlisted or invalid (D4).
+                // Explicit `--chat-template` fails closed at startup if unreadable or invalid.
                 default_tpl = qt.Template.openFileForModelDir(gpa, tpl_path, parsed.model_dir) catch |err| {
                     const detail = qt.lastErrorAlloc(gpa) catch "";
                     defer if (detail.len > 0) gpa.free(detail);
@@ -308,7 +308,7 @@ pub fn main(init: std.process.Init) !void {
                 chat_tpl_holder = qs.ChatTemplate.initQuicktok(&default_tpl.?, null);
                 template_status = .{ .available = &chat_tpl_holder };
             } else if (parsed.chat_template_variant) |variant| {
-                // Explicit `--chat-template-variant` fails closed at startup if missing or unallowlisted (D4).
+                // Explicit `--chat-template-variant` fails closed at startup if missing or invalid.
                 default_tpl = qt.Template.openModelDir(gpa, parsed.model_dir, variant) catch |err| {
                     const detail = qt.lastErrorAlloc(gpa) catch "";
                     defer if (detail.len > 0) gpa.free(detail);
@@ -320,40 +320,23 @@ pub fn main(init: std.process.Init) !void {
             } else {
                 if (qt.Template.openModelDir(gpa, parsed.model_dir, null)) |tpl| {
                     default_tpl = tpl;
-                    var tool_use_refused = false;
                     if (qt.Template.openModelDir(gpa, parsed.model_dir, "tool_use")) |tu_tpl| {
                         tool_use_tpl = tu_tpl;
                     } else |tu_err| switch (tu_err) {
                         error.TemplateNotFound => {},
-                        error.TemplateNotAllowlisted => {
-                            const detail = qt.lastErrorAlloc(gpa) catch "";
-                            defer if (detail.len > 0) gpa.free(detail);
-                            std.log.warn("qsrv: model '{s}' tool_use chat template refused by allowlist ({s}); /v1/chat/completions disabled", .{ parsed.model_dir, detail });
-                            tool_use_refused = true;
-                        },
                         else => {
                             std.debug.print("qsrv: failed to load tool_use chat template from '{s}' ({s})\n", .{ parsed.model_dir, @errorName(tu_err) });
                             std.process.exit(1);
                         },
                     }
-                    if (tool_use_refused) {
-                        template_status = .not_allowlisted;
-                    } else {
-                        chat_tpl_holder = qs.ChatTemplate.initQuicktok(
-                            &default_tpl.?,
-                            if (tool_use_tpl != null) &tool_use_tpl.? else null,
-                        );
-                        template_status = .{ .available = &chat_tpl_holder };
-                    }
+                    chat_tpl_holder = qs.ChatTemplate.initQuicktok(
+                        &default_tpl.?,
+                        if (tool_use_tpl != null) &tool_use_tpl.? else null,
+                    );
+                    template_status = .{ .available = &chat_tpl_holder };
                 } else |err| switch (err) {
                     error.TemplateNotFound => {
                         template_status = .unavailable;
-                    },
-                    error.TemplateNotAllowlisted => {
-                        const detail = qt.lastErrorAlloc(gpa) catch "";
-                        defer if (detail.len > 0) gpa.free(detail);
-                        std.log.warn("qsrv: model '{s}' chat template refused by allowlist ({s}); /v1/chat/completions disabled", .{ parsed.model_dir, detail });
-                        template_status = .not_allowlisted;
                     },
                     else => {
                         const detail = qt.lastErrorAlloc(gpa) catch "";
@@ -365,7 +348,7 @@ pub fn main(init: std.process.Init) !void {
             }
 
             if (is_bench and template_status != .available) {
-                std.debug.print("qsrv bench: an allowlisted chat template is required (status={s}); pass --chat-template <path>\n", .{@tagName(template_status)});
+                std.debug.print("qsrv bench: a chat template is required (status={s}); pass --chat-template <path>\n", .{@tagName(template_status)});
                 std.process.exit(1);
             }
 

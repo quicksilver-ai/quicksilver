@@ -29,7 +29,7 @@ pub const USAGE =
     \\  --variant <name>            Select a @<variant> serving recipe
     \\  --max-connections <u32>     Max concurrent HTTP connections (default: 32)
     \\  --max-body-bytes <usize>    Max HTTP request body bytes (default: 4194304)
-    \\  --chat-template <path>      Optional allowlisted Jinja chat template file override
+    \\  --chat-template <path>      Optional Jinja chat template file override
     \\  --chat-template-variant <n> Optional named chat template variant (e.g. tool_use)
     \\  --use-generation-config     Load default sampling params from <model>/generation_config.json
     \\  --api-key <secret>          Optional Bearer API key required on /v1/* routes

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Pure-Zig single-owner tokenizer, stateful `DecodeStream`, D10 OpenAI chat
-//! request normalizer, and D4 allowlisted Jinja2 chat-template renderer for
+//! request normalizer, and Jinja2 chat-template renderer for
 //! Quicksilver (`packages/quicktok`).
 //!
 //! Backed by the pinned `mlx_serve_text` vendor adapter materialized via `qpk`
@@ -19,7 +19,6 @@ const std = @import("std");
 const fsopen = @import("fsopen");
 const mlx_serve_text = @import("mlx_serve_text");
 
-pub const allowlist = @import("allowlist.zig");
 pub const normalize = @import("normalize.zig");
 pub const diag = @import("diag.zig");
 const decode_stream = @import("decode_stream.zig");
@@ -53,8 +52,6 @@ pub const Error = error{
     LoadFailed,
     EncodeFailed,
     DecodeFailed,
-    TemplateNotAllowlisted,
-    TemplateUnsupported,
     TemplateError,
     UnsupportedFeature,
     UnsupportedContentPart,
@@ -65,14 +62,6 @@ pub const TemplateLoadError = Error || Allocator.Error || error{
     InvalidTokenizerConfig,
 };
 
-pub const AllowlistError = Error || Allocator.Error || error{
-    EmptyAllowlist,
-    InvalidAllowlistSha,
-    DuplicateAllowlistSha,
-};
-
-pub const isHex64 = allowlist.isHex64;
-pub const isTemplateAllowlisted = allowlist.isAllowlisted;
 pub const lastErrorAlloc = diag.lastErrorAlloc;
 
 /// Explicit encoding flags (D5/D6): no defaults so every endpoint states its policy.
@@ -111,24 +100,6 @@ pub fn normalizeChatRequestAlloc(
         error.UnsupportedFeature => error.UnsupportedFeature,
         error.UnsupportedContentPart => error.UnsupportedContentPart,
     };
-}
-
-/// Return the exact compiled-in chat-template SHA-256 allowlist (D4).
-/// Fails closed if the allowlist is empty, contains a non-64-lowercase-hex entry,
-/// or has duplicates.
-pub fn allowlistShasAlloc(allocator: Allocator) AllowlistError![][64]u8 {
-    diag.clear();
-    if (allowlist.ALLOWLIST.len == 0) return error.EmptyAllowlist;
-    const out = try allocator.alloc([64]u8, allowlist.ALLOWLIST.len);
-    errdefer allocator.free(out);
-    for (allowlist.ALLOWLIST, 0..) |entry, i| {
-        if (!isHex64(entry.sha256_hex)) return error.InvalidAllowlistSha;
-        out[i] = entry.sha256_hex.*;
-        for (out[0..i]) |prev| {
-            if (std.mem.eql(u8, &prev, &out[i])) return error.DuplicateAllowlistSha;
-        }
-    }
-    return out;
 }
 
 const DecoderKind = enum {
@@ -1988,9 +1959,10 @@ pub const Template = struct {
     specials_arena: std.heap.ArenaAllocator,
     special_tokens: std.json.ObjectMap,
 
-    /// Compile an allowlisted Jinja2 chat template with optional special-token JSON globals (D4).
-    /// Fails closed with `error.TemplateNotAllowlisted` for unlisted templates and
-    /// `error.TemplateUnsupported` for templates using `{% generation %}`.
+    /// Compile a Jinja2 chat template with optional special-token JSON globals.
+    /// Enforces non-empty input, the 1 MiB size cap (`MAX_TEMPLATE_BYTES`), valid UTF-8,
+    /// and the underlying `mlx_serve_text` engine's own syntax/runtime limits (including
+    /// native `{% generation %}` blocks).
     pub fn open(
         allocator: Allocator,
         template_bytes: []const u8,
@@ -2001,18 +1973,13 @@ pub const Template = struct {
             diag.set("template is empty");
             return error.InvalidArg;
         }
+        if (template_bytes.len > MAX_TEMPLATE_BYTES) {
+            diag.set("template exceeds 1 MiB limit");
+            return error.InvalidArg;
+        }
         if (!std.unicode.utf8ValidateSlice(template_bytes)) {
             diag.set("template is not valid UTF-8");
             return error.InvalidUtf8;
-        }
-        if (allowlist.hasGenerationBlock(template_bytes)) {
-            diag.set("template uses unsupported {% generation %} block");
-            return error.TemplateUnsupported;
-        }
-        var sha_hex: [64]u8 = undefined;
-        if (!allowlist.isAllowlisted(template_bytes, &sha_hex)) {
-            diag.setFmt("chat template sha256 {s} is not on the allowlist", .{sha_hex});
-            return error.TemplateNotAllowlisted;
         }
 
         var specials_arena = std.heap.ArenaAllocator.init(allocator);
@@ -2036,8 +2003,7 @@ pub const Template = struct {
         };
     }
 
-    /// Open a caller-supplied template file (e.g. `--chat-template <path>`) via `fsopen`
-    /// and enforce the D4 SHA-256 allowlist.
+    /// Open a caller-supplied template file (e.g. `--chat-template <path>`) via `fsopen`.
     pub fn openFile(
         allocator: Allocator,
         template_path: []const u8,
@@ -2053,7 +2019,7 @@ pub const Template = struct {
 
     /// Open a caller-supplied template file (`--chat-template <path>`) with special-token
     /// globals loaded from `<model_dir>` (`special_tokens_map.json` overlaid by
-    /// `tokenizer_config.json`), enforcing the D4 SHA-256 allowlist.
+    /// `tokenizer_config.json`).
     pub fn openFileForModelDir(
         allocator: Allocator,
         template_path: []const u8,

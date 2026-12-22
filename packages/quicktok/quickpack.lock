@@ -5,7 +5,7 @@ sections:
     backend: cpu
     os: linux
     arch: arm64
-    resolution: "94e29292b66e70039bceda4ec79c167514b0714233688ada11f2da45f6eb9c71"
+    resolution: "619e2cc7de1558bf24b347e87e3f6f70abf4ded445c51eebaf9f23ebcd23305d"
     packages:
       mlx_serve_text:
         kind: libs
@@ -15,9 +15,9 @@ sections:
         commit: 7b4bd099f562e6b35332092d5441f385da0b3f57
         adapter: raw_asset
         install_path: .quickpack/libs/mlx_serve_text
-        sha256: sha256-tree-v2:d5c0ec704af8825e0bca626a4c90424bc2b3b474bb8f6e7793e5e34b22595646
+        sha256: sha256-tree-v2:0d7648ba25f3f1d566091c72491d09bef91a0440eeb247d46777d8ba69048572
         source_sha256: sha256-tree-v2:ed822c3f5b65d68b4f099d3d319b1bda6e0d5f3eb6e7c580e52aad738409db10
-        prepared_sha256: sha256-tree-v2:d5c0ec704af8825e0bca626a4c90424bc2b3b474bb8f6e7793e5e34b22595646
+        prepared_sha256: sha256-tree-v2:0d7648ba25f3f1d566091c72491d09bef91a0440eeb247d46777d8ba69048572
         edges:
           - from: root:quicktok
             want: rev:7b4bd099f562e6b35332092d5441f385da0b3f57
@@ -26,7 +26,7 @@ sections:
     backend: cpu
     os: linux
     arch: x86_64
-    resolution: "bdc23c7edab5c11936f74adaf99a8bde4639e56a2b376cbb45e316ccfaa7d429"
+    resolution: "f46ff7e690bbe3d4a480feb5dcbcc27b1d88966e3ba88716047e1637212d6743"
     packages:
       mlx_serve_text:
         kind: libs
@@ -36,9 +36,9 @@ sections:
         commit: 7b4bd099f562e6b35332092d5441f385da0b3f57
         adapter: raw_asset
         install_path: .quickpack/libs/mlx_serve_text
-        sha256: sha256-tree-v2:d5c0ec704af8825e0bca626a4c90424bc2b3b474bb8f6e7793e5e34b22595646
+        sha256: sha256-tree-v2:0d7648ba25f3f1d566091c72491d09bef91a0440eeb247d46777d8ba69048572
         source_sha256: sha256-tree-v2:ed822c3f5b65d68b4f099d3d319b1bda6e0d5f3eb6e7c580e52aad738409db10
-        prepared_sha256: sha256-tree-v2:d5c0ec704af8825e0bca626a4c90424bc2b3b474bb8f6e7793e5e34b22595646
+        prepared_sha256: sha256-tree-v2:0d7648ba25f3f1d566091c72491d09bef91a0440eeb247d46777d8ba69048572
         edges:
           - from: root:quicktok
             want: rev:7b4bd099f562e6b35332092d5441f385da0b3f57
@@ -47,7 +47,7 @@ sections:
     backend: cpu
     os: macos
     arch: arm64
-    resolution: "41e38d3eb3373cc24294661a86fdf98ea6d773bf98098638fe7473ec8908ce62"
+    resolution: "bc09c1d3730bebecd3e8839e4977118e6aa3aab29b4c93564067cb4088b91e8f"
     packages:
       mlx_serve_text:
         kind: libs
@@ -57,9 +57,9 @@ sections:
         commit: 7b4bd099f562e6b35332092d5441f385da0b3f57
         adapter: raw_asset
         install_path: .quickpack/libs/mlx_serve_text
-        sha256: sha256-tree-v2:d5c0ec704af8825e0bca626a4c90424bc2b3b474bb8f6e7793e5e34b22595646
+        sha256: sha256-tree-v2:0d7648ba25f3f1d566091c72491d09bef91a0440eeb247d46777d8ba69048572
         source_sha256: sha256-tree-v2:ed822c3f5b65d68b4f099d3d319b1bda6e0d5f3eb6e7c580e52aad738409db10
-        prepared_sha256: sha256-tree-v2:d5c0ec704af8825e0bca626a4c90424bc2b3b474bb8f6e7793e5e34b22595646
+        prepared_sha256: sha256-tree-v2:0d7648ba25f3f1d566091c72491d09bef91a0440eeb247d46777d8ba69048572
         edges:
           - from: root:quicktok
             want: rev:7b4bd099f562e6b35332092d5441f385da0b3f57
@@ -68,7 +68,7 @@ sections:
     backend: cuda
     os: linux
     arch: arm64
-    resolution: "97940051c21a833a43d805c71651d390c402eaaaf64bb8e83552f69a5e829495"
+    resolution: "6970e135d1b0360c8f3d98e9d9bd6d2a42e453599b7e697b1186f8d7cb255062"
     packages:
       mlx_serve_text:
         kind: libs
@@ -78,9 +78,9 @@ sections:
         commit: 7b4bd099f562e6b35332092d5441f385da0b3f57
         adapter: raw_asset
         install_path: .quickpack/libs/mlx_serve_text
-        sha256: sha256-tree-v2:d5c0ec704af8825e0bca626a4c90424bc2b3b474bb8f6e7793e5e34b22595646
+        sha256: sha256-tree-v2:0d7648ba25f3f1d566091c72491d09bef91a0440eeb247d46777d8ba69048572
         source_sha256: sha256-tree-v2:ed822c3f5b65d68b4f099d3d319b1bda6e0d5f3eb6e7c580e52aad738409db10
-        prepared_sha256: sha256-tree-v2:d5c0ec704af8825e0bca626a4c90424bc2b3b474bb8f6e7793e5e34b22595646
+        prepared_sha256: sha256-tree-v2:0d7648ba25f3f1d566091c72491d09bef91a0440eeb247d46777d8ba69048572
         edges:
           - from: root:quicktok
             want: rev:7b4bd099f562e6b35332092d5441f385da0b3f57
@@ -89,7 +89,7 @@ sections:
     backend: cuda
     os: linux
     arch: x86_64
-    resolution: "4de4d9c5ae15357e5d75ac35b854ab42a74c82ee7c34a9177b8d3dd0ccf2936d"
+    resolution: "9d52c21378358bbc3107389058a52af3ab5ee71da9bb52dde1f7c340d94da4ca"
     packages:
       mlx_serve_text:
         kind: libs
@@ -99,9 +99,9 @@ sections:
         commit: 7b4bd099f562e6b35332092d5441f385da0b3f57
         adapter: raw_asset
         install_path: .quickpack/libs/mlx_serve_text
-        sha256: sha256-tree-v2:d5c0ec704af8825e0bca626a4c90424bc2b3b474bb8f6e7793e5e34b22595646
+        sha256: sha256-tree-v2:0d7648ba25f3f1d566091c72491d09bef91a0440eeb247d46777d8ba69048572
         source_sha256: sha256-tree-v2:ed822c3f5b65d68b4f099d3d319b1bda6e0d5f3eb6e7c580e52aad738409db10
-        prepared_sha256: sha256-tree-v2:d5c0ec704af8825e0bca626a4c90424bc2b3b474bb8f6e7793e5e34b22595646
+        prepared_sha256: sha256-tree-v2:0d7648ba25f3f1d566091c72491d09bef91a0440eeb247d46777d8ba69048572
         edges:
           - from: root:quicktok
             want: rev:7b4bd099f562e6b35332092d5441f385da0b3f57
@@ -110,7 +110,7 @@ sections:
     backend: metal
     os: macos
     arch: arm64
-    resolution: "6b3cb10e8ed0b3ce144c3c43bf3c8b60cf6d046c839850c1a08d8b0e9bbaa054"
+    resolution: "754d2fb38b1dc6496f64c0d2406840cf144266513b6376185160dc36a008526c"
     packages:
       mlx_serve_text:
         kind: libs
@@ -120,9 +120,9 @@ sections:
         commit: 7b4bd099f562e6b35332092d5441f385da0b3f57
         adapter: raw_asset
         install_path: .quickpack/libs/mlx_serve_text
-        sha256: sha256-tree-v2:d5c0ec704af8825e0bca626a4c90424bc2b3b474bb8f6e7793e5e34b22595646
+        sha256: sha256-tree-v2:0d7648ba25f3f1d566091c72491d09bef91a0440eeb247d46777d8ba69048572
         source_sha256: sha256-tree-v2:ed822c3f5b65d68b4f099d3d319b1bda6e0d5f3eb6e7c580e52aad738409db10
-        prepared_sha256: sha256-tree-v2:d5c0ec704af8825e0bca626a4c90424bc2b3b474bb8f6e7793e5e34b22595646
+        prepared_sha256: sha256-tree-v2:0d7648ba25f3f1d566091c72491d09bef91a0440eeb247d46777d8ba69048572
         edges:
           - from: root:quicktok
             want: rev:7b4bd099f562e6b35332092d5441f385da0b3f57

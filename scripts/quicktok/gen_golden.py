@@ -13,7 +13,7 @@ Fail-closed guarantees (D4/D5/D6/D8/D10):
 - Calls `packages/quicktok`'s D10 single-owner normalizer and Jinja2 template renderer via
   `quicktok-golden-driver` (NDJSON CLI) and proves byte-exact parity against HuggingFace
   `transformers` `AutoTokenizer.apply_chat_template` plus end-to-end `tokenize=True` double-BOS
-  parity across all allowlisted Apache-2.0 templates.
+  parity across the 4 pinned Apache-2.0 CI golden models.
 - Enforces 100% reachable branch coverage via `coverage.py`, proving every unreached branch is
   either a Jinja2 compiler guard or a request-layer refusal verified against `normalizeChatRequestAlloc`.
 - Optionally exports a self-contained bundle (`--export-zig-dir`) with relative model directories,
@@ -325,22 +325,6 @@ class QtDriver:
             raise RuntimeError(f"quicktok-golden-driver closed stdout unexpectedly: {stderr_out}")
         return json.loads(line)
 
-    def allowlist_shas(self) -> list[str]:
-        resp = self._call({"op": "allowlist"})
-        if not resp.get("ok"):
-            raise RuntimeError(f"allowlist failed: {resp}")
-        shas = resp["shas"]
-        if not shas:
-            raise AssertionError("compiled quicktok allowlist is empty")
-        seen: set[str] = set()
-        for i, s in enumerate(shas):
-            if not re.fullmatch(r"[0-9a-f]{64}", s):
-                raise AssertionError(f"invalid allowlist sha256 at index {i}: {s!r}")
-            if s in seen:
-                raise AssertionError(f"duplicate allowlist sha256 at index {i}: {s}")
-            seen.add(s)
-        return shas
-
     def open_tokenizer(self, model_dir: str) -> None:
         resp = self._call({"op": "open_tokenizer", "model_dir": model_dir})
         if not resp.get("ok"):
@@ -415,21 +399,6 @@ def verify_python_versions() -> None:
     for name, actual, expected in checks:
         if actual != expected:
             raise RuntimeError(f"pinned wheel mismatch for {name}: got {actual}, expected {expected}")
-
-
-def verify_allowlist_bijection(qt: QtDriver) -> None:
-    """Prove every SHA-256 in the compiled `quicktok` allowlist has a golden entry here."""
-    found = qt.allowlist_shas()
-    zig_set = set(found)
-    golden_set = {m["sha256"] for m in MODELS}
-    if zig_set != golden_set:
-        missing_goldens = sorted(zig_set - golden_set)
-        missing_zig = sorted(golden_set - zig_set)
-        raise AssertionError(
-            f"compiled allowlist <-> MODELS sha256 mismatch: "
-            f"unverified_in_allowlist={missing_goldens}, absent_from_allowlist={missing_zig}"
-        )
-    print(f"[PASS] compiled allowlist <-> golden MODELS bijection ({len(zig_set)}/{len(zig_set)} sha256 entries)")
 
 
 def verify_d10_request_refusals(qt: QtDriver) -> list[dict]:
@@ -635,7 +604,6 @@ def main() -> int:
     verify_python_versions()
     qt = QtDriver(args.driver)
     try:
-        verify_allowlist_bijection(qt)
         refusal_goldens = verify_d10_request_refusals(qt)
 
         unicode_chunks = build_unicode_chunks()
@@ -738,7 +706,7 @@ def main() -> int:
                     })
             print("  [PASS] DecodeStream step-by-step parity (skip_special=True/False, 0 diffs)")
 
-            # 4. Chat template allowlist, transformers parity, double-BOS check, and 100% branch coverage
+            # 4. Chat template transformers parity, double-BOS check, and 100% branch coverage
             if m["template_file"]:
                 with open(os.path.join(model_dir, m["template_file"]), encoding="utf-8") as f:
                     tpl_str = f.read()

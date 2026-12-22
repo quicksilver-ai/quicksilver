@@ -592,9 +592,9 @@ test "cli: parses valid flags and rejects invalid/duplicate/missing flags" {
         "--context",           "4096",
         "--max-concurrent",    "4",
         "--max-connections",   "16",
-        "--max-body-bytes",        "1048576",
-        "--chat-template",         "/tmp/chat.jinja",
-        "--api-key",               "secret",
+        "--max-body-bytes",    "1048576",
+        "--chat-template",     "/tmp/chat.jinja",
+        "--api-key",           "secret",
     });
     try std.testing.expect(!ok.help);
     try std.testing.expectEqualStrings("/tmp/m", ok.model_dir);
@@ -1583,11 +1583,11 @@ test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, see
     }
 }
 
-test "http: /v1/chat/completions host-owned ChatTemplate (sampling, SSE, non-streaming stop/overflow/fail, 501 unavailable & not_allowlisted)" {
+test "http: /v1/chat/completions host-owned ChatTemplate (sampling, SSE, non-streaming stop/overflow/fail, 501 unavailable)" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    // 1a. TemplateStatus.unavailable fails closed with 501 template_engine_unavailable.
+    // 1. TemplateStatus.unavailable fails closed with 501 template_engine_unavailable while /v1/completions still works.
     {
         var fake_no_tmpl: FakeEngineState = .{
             .gpa = gpa,
@@ -1623,46 +1623,8 @@ test "http: /v1/chat/completions host-owned ChatTemplate (sampling, SSE, non-str
         defer r.deinit(gpa);
         try std.testing.expectEqual(@as(u16, 501), r.status);
         try std.testing.expect(std.mem.indexOf(u8, r.body, "template_engine_unavailable") != null);
-    }
 
-    // 1b. TemplateStatus.not_allowlisted fails closed with 501 template_not_allowlisted while /v1/completions still works.
-    {
-        var fake_unlisted: FakeEngineState = .{
-            .gpa = gpa,
-            .io = io,
-            .mode = .normal,
-        };
-        g_fake_state = &fake_unlisted;
-        defer g_fake_state = null;
-
-        var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
-            .model_dir = "m",
-            .served_model_name = "unlisted-model",
-        }, 1700000000, null);
-        defer host.close();
-        var tok = makeMockTokenizer();
-        defer tok.deinit();
-
-        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
-            .host = "127.0.0.1",
-            .port = 0,
-            .chat_template = .not_allowlisted,
-            .diag_sink = &g_quiet_sink,
-        });
-        const port = srv.boundPort();
-        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
-        defer {
-            srv.stop();
-            srv_thread.join();
-            srv.deinit();
-        }
-
-        var r_chat = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"unlisted-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", null);
-        defer r_chat.deinit(gpa);
-        try std.testing.expectEqual(@as(u16, 501), r_chat.status);
-        try std.testing.expect(std.mem.indexOf(u8, r_chat.body, "template_not_allowlisted") != null);
-
-        var r_comp = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"unlisted-model\",\"prompt\":\"hi\"}", null);
+        var r_comp = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"no-tmpl-model\",\"prompt\":\"hi\"}", null);
         defer r_comp.deinit(gpa);
         try std.testing.expectEqual(@as(u16, 200), r_comp.status);
     }
@@ -3597,13 +3559,8 @@ test "bench.runBench: cold cache hint, warmup unmeasured, HTTP prompt-token pari
     // t_start=0s, tok1=2s, tok2=3s, tok3=4s, tok4=5s, t_end(row)=5s, t_end(deinit)=5s.
     var step_clock: BenchStepClock = .{
         .times = &.{
-            0, 0, 0, 0, 0, 0, // warmup
-            0,
-            2_000_000_000,
-            3_000_000_000,
-            4_000_000_000,
-            5_000_000_000,
-            5_000_000_000,
+            0,             0,             0,             0,             0,             0, // warmup
+            0,             2_000_000_000, 3_000_000_000, 4_000_000_000, 5_000_000_000, 5_000_000_000,
             5_000_000_000,
         },
     };

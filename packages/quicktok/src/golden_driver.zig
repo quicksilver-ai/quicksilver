@@ -8,7 +8,6 @@
 //!
 //! Protocol: one JSON request object per line on stdin, one JSON response object
 //! per line on stdout. Commands:
-//! - `{"op":"allowlist"}`
 //! - `{"op":"open_tokenizer","model_dir":"..."}`
 //! - `{"op":"vocab_size","with_added":true}`
 //! - `{"op":"encode","text":"...","add_special_tokens":false,"encode_special_tokens":false}`
@@ -75,20 +74,7 @@ fn handleLine(
     }
     const op = op_val.string;
 
-    if (std.mem.eql(u8, op, "allowlist")) {
-        const shas = qt.allowlistShasAlloc(aa) catch |err| {
-            try writeError(writer, gpa, err);
-            return;
-        };
-        var arr = std.json.Array.init(aa);
-        for (shas) |sha| {
-            try arr.append(.{ .string = try aa.dupe(u8, &sha) });
-        }
-        var obj: std.json.ObjectMap = .empty;
-        try obj.put(aa, "ok", .{ .bool = true });
-        try obj.put(aa, "shas", .{ .array = arr });
-        try writeResponse(writer, gpa, .{ .object = obj });
-    } else if (std.mem.eql(u8, op, "open_tokenizer")) {
+    if (std.mem.eql(u8, op, "open_tokenizer")) {
         const dir_val = req.get("model_dir") orelse {
             try writeError(writer, gpa, error.InvalidArg);
             return;
