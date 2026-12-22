@@ -1,6 +1,6 @@
 # Quickpack package manager design
 
-**Status:** proposal page for quicksilver-ai/quicksilver main, checked against ad28b44c on 2026-12-21. "We" is the Quicksilver maintainers. We checked the Verification section against cc360cf3. We checked declared-device target selection, the recipe pointer and the adapter digest against fd33ab65. We checked the recovery-test bullet against b1cdfb51. We checked the license policy, `qpk scan` and generation sentences against c0412d31 on 2026-12-22. We checked the backend shorthand sentences, the license policy and its rules, and the stage sentences against b272be84 on 2026-12-22. This page describes qpk 0.6.0 (`packages/quickpack/build.zig.zon`) and proposes changes to it.
+**Status:** proposal page for quicksilver-ai/quicksilver main, checked against ad28b44c on 2026-12-21. "We" is the Quicksilver maintainers. We checked the Verification section against cc360cf3. We checked declared-device target selection, the recipe pointer and the adapter digest against fd33ab65. We checked the recovery-test bullet against b1cdfb51. We checked the license policy and `qpk scan` sentences against c0412d31 on 2026-12-22. We checked the backend shorthand sentences and the license policy and its rules against b272be84 on 2026-12-22. We checked the `qpk-paths-gen` pointer, the Activate paragraph and the generation, live store, stage and slot terms against 84df38f4 on 2026-12-22. We checked the shorthand links, the `waive` rule and the Slot row against 275fca6e on 2026-12-22. This page describes qpk 0.6.0 (`packages/quickpack/build.zig.zon`) and proposes changes to it.
 
 ## Summary
 
@@ -27,7 +27,7 @@ Entrypoint lookup tries the exact endpoint first. It then tries shorter hyphen p
 
 ## Resolve the graph
 
-**Ships.** qpk accepts backend shorthand, GitHub, Git, Hugging Face, HTTPS and local path sources, each with an optional subdirectory. A backend shorthand, such as `backend:metal`, becomes a GitHub source of this repository (`parseShorthandSpec` in [manifest.zig](../packages/quickpack/src/manifest.zig)). That source has a fixed file subset, a build command and a default revision. `scripts/qpk-paths.tsv` lists the file subset of each backend. `zig build qpk-paths-gen` generates it (`scripts/build_graph_audit.zig`). The [backend status](ARCHITECTURE.md#backend-status) table lists each shorthand and whether `qpk add` accepts it. The [QuickMetal README](../packages/backends/quickmetal/README.md#install-with-qpk) describes the Metal source and its default revision.
+**Ships.** qpk accepts backend shorthand, GitHub, Git, Hugging Face, HTTPS and local path sources, each with an optional subdirectory. A backend shorthand, such as `backend:metal`, becomes a GitHub source of this repository (`parseShorthandSpec` in [manifest.zig](../packages/quickpack/src/manifest.zig)). That source has a fixed file subset, a build command and a default revision. `scripts/qpk-paths.tsv` lists the file subset of each backend. `zig build qpk-paths-gen` generates it. The [backend status](ARCHITECTURE.md#backend-status) table lists each shorthand and whether qpk accepts it. For the Metal shorthand, the [QuickMetal README](../packages/backends/quickmetal/README.md#install-with-qpk) describes the source and its default revision. Its section [What qpk stages and builds](../packages/backends/quickmetal/README.md#what-qpk-stages-and-builds) gives the full `qpk-paths-gen` command and its flags.
 
 qpk resolves direct and transitive requirements together. A plain install reuses the commits recorded in the lock (`bindEdge` in [fetcher.zig](../packages/quickpack/src/fetcher.zig)). A named update unlocks the named packages and keeps the edges of untouched roots (`detachRoots`). When two requirements on one package conflict, qpk prints each requester with its range and stops with `DependencyVersionConflict`. [QUICKPACK-GRAPH.md](QUICKPACK-GRAPH.md) owns the rules for tag selection and shared package directories.
 
@@ -64,7 +64,7 @@ This paragraph and the list after it own the license policy and the commands tha
 With `check: true`, the policy blocks by these rules (`finalizeReport` in [license.zig](../packages/quickpack/src/license.zig)):
 
 - A refusal is anything qpk cannot check, such as a symlink, a directory past the depth limit or a manifest that does not parse. A refusal always blocks.
-- A `waive` entry names one file by package, path and SHA-256, with a `reason`. That file skips the rules below. qpk ignores a `waive` entry in a dependency's manifest.
+- A `waive` entry names one file by package, path and SHA-256, with a `reason`. Findings on that file skip the rules below. qpk ignores a `waive` entry in a dependency's manifest.
 - A `deny` match blocks, even under `allow: ["*"]`. When `deny` is not empty, an SPDX expression that qpk cannot parse counts as a match.
 - `allow: ["*"]` permits every other license, and a tree with no license.
 - With no `allow` list, the policy blocks copyleft, proprietary, non-commercial and unrecognized licenses, and a tree with no license.
@@ -83,7 +83,7 @@ Builds are off by default. `qpk install --allow-builds` runs only approved build
 
 ## Activate and recover
 
-**Ships.** qpk stores packages as real sibling directories under `.quickpack/<kind>/<name>`, the flat project store that [QUICKPACK-SUPPORT.md](QUICKPACK-SUPPORT.md) describes. There is no content-addressed object store. A generation is one complete store: the package directories and a copy of the lock (`.qpk-lock`). An install builds the new generation in a stage, the `store/` directory of a new `.qpk-history/<id>/`. A publish swaps the stage with the live store, so `<id>/` holds the earlier generation as a slot. On a first install there is no live store, so the publish moves the stage instead. The install writes no `THIRD_PARTY_NOTICES.md`, and it removes an old copy from the stage (`installTransactional` in [fetcher.zig](../packages/quickpack/src/fetcher.zig)). Earlier generations stay in slots under `.qpk-history/` for rollback.
+**Ships.** qpk stores packages as real sibling directories under `.quickpack/<kind>/<name>`, the flat project store that [QUICKPACK-SUPPORT.md](QUICKPACK-SUPPORT.md) describes. There is no content-addressed object store. An install builds the new [generation](#terms) in a new [stage](#terms). A publish swaps the stage with the [live store](#terms), which leaves the earlier store in a [slot](#terms). The install writes no `THIRD_PARTY_NOTICES.md`, and it removes an old copy from the stage (`installTransactional` in [fetcher.zig](../packages/quickpack/src/fetcher.zig)). Earlier generations stay in slots under `.qpk-history/` for rollback.
 
 One `Generation` owner in [activation.zig](../packages/quickpack/src/activation.zig) manages crash recovery, publication and manifest writes. A publish runs in this order:
 
@@ -126,7 +126,8 @@ qpk flushes files and parent directories at each step. It writes `quickpack.yaml
 | Endpoint | The backend name that the device resolves to, such as `metal`. |
 | Lock | The file `quickpack.lock`. The code also says lockfile. |
 | Section | The part of the lock for one target, keyed by the `(backend, os, arch)` triple. |
-| Generation | One complete store with its lock copy. |
-| Stage | The `store/` directory in a `.qpk-history/<id>/` that a publish swaps into the live store. After the swap, `<id>/` is a slot. An install builds a new stage. `qpk rollback` uses a slot's `store/` as the stage. |
-| Slot | One directory under `.qpk-history/` that holds an earlier generation. (The code also calls a package directory in the store a slot; this page does not.) |
+| Generation | One complete store: the package directories and a copy of the lock (`.qpk-lock`). |
+| Live store | The project's `.quickpack/` directory, which holds the current generation. An install creates it empty if it is missing, before it stages anything. |
+| Stage | The `store/` directory inside a `.qpk-history/<id>/` directory. A publish swaps the stage with the live store. An install builds a new stage. `qpk rollback` uses a slot's `store/` as the stage. |
+| Slot | One `.qpk-history/<id>/` directory. After a publish, the `<id>/` directory that held the stage is a slot. It holds the store that the publish replaced. After `qpk rollback`, that is the generation rolled back from. After an install with no earlier `quickpack.lock`, the slot holds the earlier store and no lock. `qpk rollback` refuses that slot with `NoPreviousInstallation`. (The code also calls a package directory in the store a slot; this page does not.) |
 | Permit | The machine-local file that approves one build. |

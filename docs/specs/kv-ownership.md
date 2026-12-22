@@ -1,6 +1,6 @@
 # KV-Cache Validity and Single-Owner Ledger Specification
 
-Status: design (`#225`, parent `#111`). The `Ledger` (section 4) and its tests in `src/tests.zig` have landed. Section 5 says which lanes have landed and which are planned. Checked against fd33ab65 on 2026-12-21.  
+Status: design (`#225`, parent `#111`). The `Ledger` (section 4) and its tests in `src/tests.zig` have landed. Section 5 says which lanes have landed and which are planned. Checked against fd33ab65 on 2026-12-21. "We" is the Quicksilver maintainers. We checked the Lane A `KvPool` sentences against 84df38f4 on 2026-12-22.  
 Implementation root: `src/kv/ledger.zig` (`quicksilver.kv.Ledger`)
 
 ## 1. Core Invariant

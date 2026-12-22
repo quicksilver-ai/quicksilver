@@ -39,10 +39,17 @@ test "gpu: #922 PR R D02 red-first: mlx_from_fp8(0xFF) diverges from stock MLX 0
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x9220_00D0 });
+    defer case.deinit();
+
     const codes = [_]u8{ 0x7F, 0xFF };
-    const sh = [_]c_int{2};
-    const in_arr = m.mlx_array_new_data(@ptrCast(&codes), &sh, 1, .uint8);
-    defer _ = m.mlx_array_free(in_arr);
+    const in_op = try case.mlxInput("codes", .uint8, &.{2}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u8 = &codes },
+    });
+    const in_arr = in_op.mlx_arr.?;
 
     // Stock MLX 0.33.0 from_fp8 returns positive canonical qNaN for BOTH 0x7F and 0xFF
     // across float32 (0x7fc00000), bfloat16 (0x7fc0), and float16 (0x7e00).
@@ -72,6 +79,7 @@ test "gpu: #922 PR R D02 red-first: mlx_from_fp8(0xFF) diverges from stock MLX 0
         try std.testing.expectEqual(@as(u16, 0x7E00), @as(u16, @bitCast(p[0])));
         try std.testing.expectEqual(@as(u16, 0x7E00), @as(u16, @bitCast(p[1])));
     }
+    try case.finish();
 }
 
 test "gpu: #922 PR R P1/D14/D16 red-first: mlx_qqmm MXFP4 e8m0=0,1,2 FTZ and chooseE8M0 round-up" {
@@ -90,20 +98,29 @@ test "gpu: #922 PR R P1/D14/D16 red-first: mlx_qqmm MXFP4 e8m0=0,1,2 FTZ and cho
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x9220_00D1 });
+    defer case.deinit();
+    _ = try case.dimsAllow(.{ .ONE = 1 }, .{ .one = &.{.ONE} });
+
     const nibs = [_]u32{ 1, 2, 3, 7, 9, 10, 11, 15 };
     var wm: [8 * 4]u32 = @splat(0);
     for (0..8) |r| wm[r * 4 + 0] = nibs[r];
-    const sh_w = [_]c_int{ 8, 4 };
-    const sh_s = [_]c_int{ 8, 1 };
-    const sh_x = [_]c_int{ 2, 32 };
     var x_bf: [2 * 32]u16 = @splat(0);
     x_bf[0] = qs.f32ToBf16(1.0);
     x_bf[32] = qs.f32ToBf16(1.0);
 
-    const ax = m.mlx_array_new_data(@ptrCast(&x_bf), &sh_x, 2, .bfloat16);
-    defer _ = m.mlx_array_free(ax);
-    const aw = m.mlx_array_new_data(@ptrCast(&wm), &sh_w, 2, .uint32);
-    defer _ = m.mlx_array_free(aw);
+    const ax_op = try case.mlxInput("ax", .bfloat16, &.{ 2, 32 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = &x_bf },
+    });
+    const aw_op = try case.mlxInput("aw", .uint32, &.{ 8, 4 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u32 = &wm },
+    });
+    const ax = ax_op.mlx_arr.?;
+    const aw = aw_op.mlx_arr.?;
     const empty = m.mlx_array_new();
     defer _ = m.mlx_array_free(empty);
 
@@ -120,8 +137,11 @@ test "gpu: #922 PR R P1/D14/D16 red-first: mlx_qqmm MXFP4 e8m0=0,1,2 FTZ and cho
     };
     for (cases) |tc| {
         const sc = [_]u8{ tc.e8m0, tc.e8m0, tc.e8m0, tc.e8m0, tc.e8m0, tc.e8m0, tc.e8m0, tc.e8m0 };
-        const as = m.mlx_array_new_data(@ptrCast(&sc), &sh_s, 2, .uint8);
-        defer _ = m.mlx_array_free(as);
+        const as_op = try case.mlxInput("as", .uint8, &.{ 8, 1 }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = &sc },
+        });
+        const as = as_op.mlx_arr.?;
 
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
@@ -146,23 +166,28 @@ test "gpu: #922 PR R P1/D14/D16 red-first: mlx_qqmm MXFP4 e8m0=0,1,2 FTZ and cho
         w_k1[0] = 2 << 4; // k=1 nibble = 2 (+1.0)
         w_k1[4] = 2 << 4;
         const sc127 = [_]u8{ 127, 127 };
-        const sh_w2 = [_]c_int{ 2, 4 };
-        const sh_s2 = [_]c_int{ 2, 1 };
-        const axn = m.mlx_array_new_data(@ptrCast(&x_f32), &sh_x, 2, .float32);
-        defer _ = m.mlx_array_free(axn);
-        const awn = m.mlx_array_new_data(@ptrCast(&w_k1), &sh_w2, 2, .uint32);
-        defer _ = m.mlx_array_free(awn);
-        const asn = m.mlx_array_new_data(@ptrCast(&sc127), &sh_s2, 2, .uint8);
-        defer _ = m.mlx_array_free(asn);
+        const axn_op = try case.mlxInput("axn", .float32, &.{ 2, 32 }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &x_f32 },
+        });
+        const awn_op = try case.mlxInput("awn", .uint32, &.{ 2, 4 }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = &w_k1 },
+        });
+        const asn_op = try case.mlxInput("asn", .uint8, &.{ 2, 1 }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = &sc127 },
+        });
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_qqmm(&out, axn, awn, asn, opt_g, opt_b, "mxfp4", empty, empty, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_qqmm(&out, axn_op.mlx_arr.?, awn_op.mlx_arr.?, asn_op.mlx_arr.?, opt_g, opt_b, "mxfp4", empty, empty, s));
         const pf = m.mlx_array_data_float32(out).?;
         // Row 0: (-NaN * (1/scale)) canonicalizes to +qNaN in Metal mul before qs_round4, yielding +6.0 matching MLX.
         try std.testing.expectEqual(@as(u32, @bitCast(@as(f32, 6.0))), @as(u32, @bitCast(pf[0])));
         // Row 1 (D14): MLX 2048.0 (0x45000000) vs current elem 1536.0 (0x44c00000).
         try expectKnownRed(u32, @bitCast(@as(f32, 2048.0)), @bitCast(@as(f32, 1536.0)), @bitCast(pf[2]));
     }
+    try case.finish();
 }
 
 test "gpu: #922 PR R K02/K03/K06/K05 red-first: argsort +-0/subnormals and argmax NaN order" {
@@ -170,15 +195,21 @@ test "gpu: #922 PR R K02/K03/K06/K05 red-first: argsort +-0/subnormals and argma
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
+    var mctx = try qs.Context.init(std.testing.allocator);
+    defer mctx.deinit();
+    var mcase = try test_operands.Case.init(&mctx, std.testing.allocator, .{ .seed = 0x9220_0002 });
+    defer mcase.deinit();
+
     // K02/K03: stock MLX 0.33.0 argsort([+0.0, -0.0]) = [0, 1]; current qs_float_to_sort_key gives [1, 0].
     {
         const z = [_]f32{ 0.0, @bitCast(@as(u32, 0x8000_0000)) };
-        const sh = [_]c_int{2};
-        const a = m.mlx_array_new_data(@ptrCast(&z), &sh, 1, .float32);
-        defer _ = m.mlx_array_free(a);
+        const a_op = try mcase.mlxInput("z", .float32, &.{2}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &z },
+        });
         var idx = m.mlx_array_new();
         defer _ = m.mlx_array_free(idx);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_argsort_axis(&idx, a, 0, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_argsort_axis(&idx, a_op.mlx_arr.?, 0, s));
         const p = m.mlx_array_data_uint32(idx).?;
         try expectKnownRedSlice(u32, &.{ 0, 1 }, &.{ 1, 0 }, p[0..2]);
     }
@@ -191,12 +222,13 @@ test "gpu: #922 PR R K02/K03/K06/K05 red-first: argsort +-0/subnormals and argma
             @bitCast(@as(u32, 0x0000_0000)),
             @bitCast(@as(u32, 0x8000_0000)),
         };
-        const sh = [_]c_int{4};
-        const a = m.mlx_array_new_data(@ptrCast(&sub), &sh, 1, .float32);
-        defer _ = m.mlx_array_free(a);
+        const a_op = try mcase.mlxInput("sub", .float32, &.{4}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &sub },
+        });
         var idx = m.mlx_array_new();
         defer _ = m.mlx_array_free(idx);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_argsort_axis(&idx, a, 0, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_argsort_axis(&idx, a_op.mlx_arr.?, 0, s));
         const p = m.mlx_array_data_uint32(idx).?;
         try expectKnownRedSlice(u32, &.{ 0, 1, 2, 3 }, &.{ 1, 3, 2, 0 }, p[0..4]);
     }
@@ -209,13 +241,14 @@ test "gpu: #922 PR R K02/K03/K06/K05 red-first: argsort +-0/subnormals and argma
         .{ .vals = .{ qnan, 1.0, 2.0 }, .want_mlx = 0, .observed_red = null },
         .{ .vals = .{ 1.0, 2.0, qnan }, .want_mlx = 2, .observed_red = 1 },
     };
-    const sh3 = [_]c_int{3};
     for (am_cases) |tc| {
-        const a = m.mlx_array_new_data(@ptrCast(&tc.vals), &sh3, 1, .float32);
-        defer _ = m.mlx_array_free(a);
+        const a_op = try mcase.mlxInput("am", .float32, &.{3}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &tc.vals },
+        });
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_argmax_axis(&out, a, 0, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_argmax_axis(&out, a_op.mlx_arr.?, 0, false, s));
         const p = m.mlx_array_data_uint32(out).?;
         if (tc.observed_red) |obs| {
             try expectKnownRed(u32, tc.want_mlx, obs, p[0]);
@@ -223,6 +256,7 @@ test "gpu: #922 PR R K02/K03/K06/K05 red-first: argsort +-0/subnormals and argma
             try std.testing.expectEqual(tc.want_mlx, p[0]);
         }
     }
+    try mcase.finish();
 
     // K05 (PD7): qs.ext.llm.greedyArgmax on [1, NaN, 2] currently returns 2; MLX order picks 1 (first NaN).
     {
@@ -266,17 +300,23 @@ test "gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU,
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
+    var mctx = try qs.Context.init(std.testing.allocator);
+    defer mctx.deinit();
+    var mcase = try test_operands.Case.init(&mctx, std.testing.allocator, .{ .seed = 0x9220_00A4 });
+    defer mcase.deinit();
+
     // A04 part 1: mlx_sigmoid on the 5 exact f16 kill inputs from Step 0 P5.
     {
         const in_f16 = [_]u16{ 0x9600, 0x9B00, 0xA0C0, 0xA1C0, 0xB13F };
         const want_mlx = [_]u16{ 0x37FF, 0x37FD, 0x37F7, 0x37F4, 0x3759 };
         const obs_red = [_]u16{ 0x37FE, 0x37FC, 0x37F6, 0x37F5, 0x3758 };
-        const sh = [_]c_int{5};
-        const a = m.mlx_array_new_data(@ptrCast(&in_f16), &sh, 1, .float16);
-        defer _ = m.mlx_array_free(a);
+        const a_op = try mcase.mlxInput("sig_f16", .float16, &.{5}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = &in_f16 },
+        });
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sigmoid(&out, a, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sigmoid(&out, a_op.mlx_arr.?, s));
         const p = m.mlx_array_data_float16(out).?;
         for (0..5) |i| {
             try expectKnownRed(u16, want_mlx[i], obs_red[i], @as(u16, @bitCast(p[i])));
@@ -286,12 +326,13 @@ test "gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU,
     // A04 part 2: strided f32 mlx_sigmoid(-14.0) routes to elem op 17 qs_safe_sigmoid (0x355F3628 vs MLX 0x355F362B).
     {
         const mat = [_]f32{ -14.0, -13.72, -13.44, -13.23 };
-        const sh2 = [_]c_int{ 2, 2 };
-        const a = m.mlx_array_new_data(@ptrCast(&mat), &sh2, 2, .float32);
-        defer _ = m.mlx_array_free(a);
+        const a_op = try mcase.mlxInput("sig_f32", .float32, &.{ 2, 2 }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &mat },
+        });
         var tr = m.mlx_array_new();
         defer _ = m.mlx_array_free(tr);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose(&tr, a, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose(&tr, a_op.mlx_arr.?, s));
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_sigmoid(&out, tr, s));
@@ -299,6 +340,7 @@ test "gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU,
         // A04 part 2: strided f32 mlx_sigmoid(-14.0) routes to elem op 17 qs_safe_sigmoid (0x355f3628 vs MLX 0x355f362b).
         try expectKnownRed(u32, 0x355F_362B, 0x355F_3628, @as(u32, @bitCast(p[0])));
     }
+    try mcase.finish();
 
     // A01 (llm.fusedSwiglu), A02 (ops.elemwiseBroadcast .silu_mul), A11 (llm.fusedGeglu):
     {

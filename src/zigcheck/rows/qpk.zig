@@ -245,9 +245,9 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdClean" },
                 .name = "STORE_DIR",
-                .count = 2,
-                .reason = "deletes and reports .quickpack store directory",
-                .remover = "none: store clean writer",
+                .count = 1,
+                .reason = "reports removed .quickpack store directory after Generation.clearProject",
+                .remover = "none: store clean display",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdInit" },
@@ -299,6 +299,13 @@ pub const rows = [_]Row{
                 .remover = "none: runner env and display",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/runtime.zig", .decl = "preflightUseDestinations" },
+                .name = "STORE_DIR",
+                .count = 1,
+                .reason = "formats .quickpack/runtime diagnostic when preflight refuses pin destination",
+                .remover = "none: runtime pin preflight display",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/runtime.zig", .decl = "resolve" },
                 .name = "STORE_DIR",
                 .count = 1,
@@ -308,9 +315,9 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/runtime.zig", .decl = "useVersion" },
                 .name = "STORE_DIR",
-                .count = 2,
-                .reason = "writes .quickpack/runtime symlink after Store.open(.live) confirms .ok",
-                .remover = "none: runtime pin writer",
+                .count = 1,
+                .reason = "formats .quickpack/runtime diagnostic when Generation.setPin fails",
+                .remover = "none: runtime pin error display",
             },
         },
         .include_tests = false,

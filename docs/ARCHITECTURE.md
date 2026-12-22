@@ -1,6 +1,6 @@
 # Quicksilver Architecture and ABI Guide
 
-**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against c0412d31 on 2026-12-22 (the qpk recipe sentence against cc360cf3, the Determinism Rules against fd33ab65). It describes the code on main, not plans. "We" is the Quicksilver maintainers. We checked the device configuration paragraph and the license and lock links in section 4 against b272be84 on 2026-12-22. We checked the backend shorthands and their refusals against b272be84 on 2026-12-22.
+**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against c0412d31 on 2026-12-22 (the qpk recipe sentence against cc360cf3, the Determinism Rules against fd33ab65). It describes the code on main, not plans. "We" is the Quicksilver maintainers. We checked the device configuration paragraph and the section 4 license and lock links against b272be84, and the backend status paragraph against 84df38f4, on 2026-12-22.
 
 ## Summary
 
@@ -29,9 +29,9 @@ The diagram names selected types only. The tables below give each layer's parts.
 
 #### Backend status
 
-This table is the one owner of backend status. The [project scope](EPIC.md#scope) says which backends are active. `BackendKind` names the kinds. `packages/quickdevice/src/backend_catalog.zig` owns the package names, the `qpk add` shorthands and whether qpk accepts each one (`qpk_shorthand_supported`). qpk refuses a shorthand marked "No" with `InvalidSpec`. It refuses the generic `backend:rdna` with `UnsupportedBackendRdna` (`parseShorthandSpec` in `packages/quickpack/src/manifest.zig`).
+This table owns the "Status on main" column. The [project scope](EPIC.md#scope) says which backends are active. `BackendKind` names the kinds. `packages/quickdevice/src/backend_catalog.zig` owns the package names, the `backend:<name>` shorthands and whether qpk accepts each one. The last column mirrors the catalog's `qpk_shorthand_supported` flag. qpk refuses a shorthand marked "No" with `InvalidSpec`, in `qpk add` and in `quickpack.yaml` alike. It refuses the generic `backend:rdna` with `UnsupportedBackendRdna` (`parseShorthandSpec` in `packages/quickpack/src/manifest.zig`).
 
-| Kind | Package | Status on main | `qpk add` shorthand |
+| Kind | Package | Status on main | qpk shorthand |
 | --- | --- | --- | --- |
 | `metal` | `quickmetal` | Live. Apple Metal 3.2 and Metal 4.x, including the Neural Accelerator (NAX) matrix units. Built into `libquicksilver`, and also builds as the plugin `libquickmetal.dylib` ([QuickMetal README](../packages/backends/quickmetal/README.md)). | `backend:metal`: Yes |
 | `cuda` | `quickcuda` | Partial, on 64-bit Linux and WSL (`src/backend/cuda.zig`). Device setup, streams, device and managed buffers, host and device copies, NVRTC compile and event creation work. Host-pinned buffers, zero-copy host wrap, function-constant compiles and the `mlx_safe` math mode return `UnsupportedOperation`. Command buffers cannot commit. `commitAsync` registers a completion handler first, and CUDA has none. So no kernel launch runs through the runtime (`src/encoder.zig`, `src/cuda_driver_test.zig`). The [QuickCUDA README](../packages/backends/quickcuda/README.md) lists the operations that select a CUDA kernel. | `backend:cuda`: Yes |

@@ -1171,9 +1171,9 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
     const worker_fn = struct {
         fn run(wctx: WorkerCtx) void {
             for (0..64) |_| {
-                _ = wctx.buf.tryMakeResident();
+                _ = wctx.buf.wire();
                 wctx.q.commitResidency();
-                _ = wctx.buf.evictResidency();
+                _ = wctx.buf.evict();
                 wctx.q.commitResidency();
             }
         }
@@ -1205,7 +1205,7 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
     const out_u32 = b2.sliceAs(u32, 4).?;
     out_u32[0] = 0;
 
-    try std.testing.expect(b2.tryMakeResident());
+    try std.testing.expect(b2.wire());
     const st_dirty = qs.backend.metal.residencyStatsForTest(q_primary.raw).?;
     try std.testing.expect(st_dirty.dirty);
     const commits_before = st_dirty.commits;
@@ -1255,7 +1255,7 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
         var out_buf = try ctx_two.allocBuffer(4096);
         const out2_u32 = out_buf.sliceAs(u32, 4).?;
         out2_u32[0] = 0;
-        try std.testing.expect(out_buf.tryMakeResident());
+        try std.testing.expect(out_buf.wire());
 
         const pso_two = try ctx_two.pipelines.getOrCompile(ctx_two.dev, msl, "rset_write_k", .precise);
         var gate_ev = try ctx_two.dev.createSharedEvent();
@@ -2109,4 +2109,46 @@ test "gpu: #875 MPP tensor<device const half> compile probe" {
         qs.Error.PipelineCompileFailed,
         ctx.pipelines.getOrCompile(ctx.dev, msl, "qs_probe_875_mpp_const", .fast),
     );
+}
+
+test "gpu: TinyConstRing and MedConstRing boundary payloads and >64 consecutive pinned slots" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+
+    // Verify TinyConstRing/MedConstRing/HostBox boundary payloads (256 B, 260 B, 4096 B, 4100 B)
+    // and >64 consecutive pinned MedConstRing slots (cursor advance past busy run).
+    for ([_]usize{ 64, 65, 1024, 1025 }) |n_elems| {
+        var host_buf: [1025]i32 = undefined;
+        for (host_buf[0..n_elems], 0..) |*v, i| v.* = @as(i32, @intCast(i)) * 3 - 512;
+        const arr = m.mlx_array_new_data(&host_buf, &[_]c_int{@intCast(n_elems)}, 1, .int32);
+        defer _ = m.mlx_array_free(arr);
+        var copy_arr = m.mlx_array_new();
+        defer _ = m.mlx_array_free(copy_arr);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&copy_arr, arr, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+        const got = m.mlx_array_data_int32(copy_arr).?;
+        for (host_buf[0..n_elems], 0..) |exp, i| {
+            try std.testing.expectEqual(exp, got[i]);
+        }
+    }
+    var pinned: [80]m.mlx_array = undefined;
+    var p_count: usize = 0;
+    defer for (pinned[0..p_count]) |a| {
+        _ = m.mlx_array_free(a);
+    };
+    var med_payload: [128]i32 = undefined; // 512 B -> MedConstRing tier
+    for (&pinned, 0..) |*slot, k| {
+        for (&med_payload, 0..) |*v, i| v.* = @as(i32, @intCast(k * 1000 + i));
+        slot.* = m.mlx_array_new_data(&med_payload, &[_]c_int{128}, 1, .int32);
+        p_count += 1;
+    }
+    var last_copy = m.mlx_array_new();
+    defer _ = m.mlx_array_free(last_copy);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&last_copy, pinned[pinned.len - 1], gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    const got_last = m.mlx_array_data_int32(last_copy).?;
+    for (0..128) |i| {
+        try std.testing.expectEqual(@as(i32, @intCast((pinned.len - 1) * 1000 + i)), got_last[i]);
+    }
 }

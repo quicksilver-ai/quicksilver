@@ -1951,9 +1951,9 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
 
     const ext_buf: *anyopaque = @ptrFromInt(0x7000);
     var ext_slot: qs.lifecycle.hold.ResidencySlot = .{};
-    try std.testing.expect(ctx.holdContext().admitSlot(&ext_slot, ext_buf, 4096, false, false));
+    try std.testing.expect(ctx.holdContext().wireSlot(&ext_slot, ext_buf, 4096, .{}));
     try std.testing.expectEqual(ext_buf, Rec.last_res_add_buf.?);
-    try std.testing.expect(ctx.holdContext().evictSlot(&ext_slot));
+    try std.testing.expect(ctx.holdContext().evictSlotDetailed(&ext_slot).safe_to_purge);
     try std.testing.expectEqual(ext_buf, Rec.last_res_rem_buf.?);
     try std.testing.expectEqual(@as(usize, 1), Rec.res_add_calls);
     try std.testing.expectEqual(@as(usize, 1), Rec.res_rem_calls);
@@ -2100,8 +2100,8 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
         };
         defer p_ctx.deinit();
         var p_slot: qs.lifecycle.hold.ResidencySlot = .{};
-        try std.testing.expect(!p_ctx.holdContext().admitSlot(&p_slot, ext_buf, 4096, false, false));
-        try std.testing.expect(p_ctx.holdContext().evictSlot(&p_slot));
+        try std.testing.expect(!p_ctx.holdContext().wireSlot(&p_slot, ext_buf, 4096, .{}));
+        try std.testing.expect(p_ctx.holdContext().evictSlotDetailed(&p_slot).safe_to_purge);
         p_ctx.commitResidency();
         _ = try p_ctx.wraps.wrapExternal(p_dev, backing.ptr, backing.len);
         p_ctx.invalidateExternalRange(backing.ptr, backing.len);
@@ -5721,7 +5721,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
 
     // 6. Failed backend calls (R2-5):
     //    - beginCompute failure stays recording;
-    //    - commitAsync failure moves to committed so release() drains on CUDA;
+    //    - commitAsync post-promotion failure retires CmdState & releases once (never stays committed);
     //    - commitAndWait / wait failure moves to done (stale copy refused).
     {
         Counting.reset();
@@ -5733,9 +5733,11 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
 
         Counting.fail_commit_async = true;
         try std.testing.expectError(qs.Error.CommandBufferCommitFailed, cb.commitAsync());
-        try std.testing.expectEqual(qs.encoder.Phase.committed, cb.phase().?);
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, null), cb.phase());
+        try std.testing.expectEqual(@as(usize, 1), Counting.cmd_release_calls);
         const before_dup = Counting.calls;
-        try std.testing.expectError(qs.Error.CommandBufferCommitFailed, cb.commitAsync());
+        try std.testing.expectError(qs.Error.UnsupportedOperation, cb.commitAsync());
+        try std.testing.expectError(qs.Error.UnsupportedOperation, cb.wait());
         try std.testing.expectEqual(before_dup, Counting.calls);
         cb.release();
         try std.testing.expectEqual(@as(usize, 1), Counting.cmd_release_calls);
@@ -7634,11 +7636,25 @@ test "llm preflight: frozen KernelRegistry and DeviceProfile drive Metal, CUDA, 
             .{ .layer = 0, .op = .gather, .dtype = .float32 },
             .{ .layer = 0, .op = .rms_norm, .dtype = .bfloat16 },
             .{ .layer = 1, .op = .linear, .weight_format = .q4_g64_affine, .max_shape = ok_shape },
-            .{ .layer = 1, .op = .attention, .state_mode = .paged_kv },
+            .{ .layer = 1, .op = .attention, .state_mode = .contiguous_kv },
             .{ .layer = 2, .op = .recurrent, .state_mode = .recurrent },
             .{ .layer = 2, .op = .grouped_linear, .weight_format = .bf16_nt },
         }),
     );
+    // #409 step 1: paged launchers are test-only until a Ledger GPU pool backs them,
+    // so Metal preflight must refuse .paged_kv on .attention and .append_kv.
+    for ([_]qs.MathOrder{ .mlx, .fast_lossless }) |ord| {
+        for ([_]llm.Op{ .attention, .append_kv }) |kv_op| {
+            const paged_err = (try llm.preflightWithDeviceProfile(reg, &metal_profile, .metal, ord, &.{
+                .{ .layer = 1, .op = kv_op, .state_mode = .paged_kv },
+            })) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(llm.PreflightReason.unsupported_state_mode, paged_err.reason);
+            const direct_err = llm.preflight(.metal, ord, &.{
+                .{ .layer = 1, .op = kv_op, .state_mode = .paged_kv },
+            }) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(llm.PreflightReason.unsupported_state_mode, direct_err.reason);
+        }
+    }
     const metal_dt = (try llm.preflightWithDeviceProfile(reg, &metal_profile, .metal, .fast_lossless, &.{
         .{ .layer = 4, .op = .linear, .dtype = .float16 },
     })).?;
@@ -8025,6 +8041,7 @@ test "llm preflight: exhaustive 19,968-tuple comparison against legacy preflight
     var total: usize = 0;
     var diff_a_count: usize = 0;
     var diff_b_count: usize = 0;
+    var diff_c_count: usize = 0;
     var newly_accepted: usize = 0;
     var unexpected_diff: usize = 0;
 
@@ -8079,6 +8096,20 @@ test "llm preflight: exhaustive 19,968-tuple comparison against legacy preflight
                                 continue;
                             }
 
+                            // Diff (c): #409 step 1 dropped .paged_kv from built-in Metal .attention/.append_kv
+                            // because the raw paged launchers are test-only until a Ledger GPU pool backs them.
+                            const is_diff_c = be == .metal and
+                                (op == .attention or op == .append_kv) and
+                                dt == .bfloat16 and
+                                wf == null and
+                                sm == .paged_kv and
+                                old_r == null and
+                                new_r == .unsupported_state_mode;
+                            if (is_diff_c) {
+                                diff_c_count += 1;
+                                continue;
+                            }
+
                             unexpected_diff += 1;
                         }
                     }
@@ -8094,6 +8125,8 @@ test "llm preflight: exhaustive 19,968-tuple comparison against legacy preflight
     try std.testing.expectEqual(@as(usize, 6), diff_a_count);
     // Diff (b): 11 unimplemented CUDA ops * 12 dtypes * 4 weight_formats * 4 state_modes = 2112 tuples.
     try std.testing.expectEqual(@as(usize, 2112), diff_b_count);
+    // Diff (c): 2 Metal KV ops (.attention, .append_kv) * 2 math orders * 1 dtype (bf16) * 1 wf (null) * 1 sm (.paged_kv) = 4 tuples.
+    try std.testing.expectEqual(@as(usize, 4), diff_c_count);
 }
 
 test "llm preflight: every capability_only built-in is a subset of its launcher OpContract (or named unmigrated ops.* exception)" {
@@ -8172,28 +8205,22 @@ test "llm preflight: every capability_only built-in is a subset of its launcher 
                         try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
                     },
                     .attention => {
-                        // Three launchers on Metal:
+                        // Two public launchers on Metal (#409 step 1 moved pagedGqaAttentionForTest to test-only):
                         // 1. Migrated dense GQA launcher `ext.llm.denseGqaAttention` (`dense_gqa_attn_contract`).
-                        // 2. Migrated paged GQA launcher `ext.llm.pagedGqaAttention` (`paged_gqa_attn_contract`).
-                        // 3. Named unmigrated launcher exception: `ops.sdpa` (unmigrated in src/ops.zig; bfloat16).
+                        // 2. Named unmigrated launcher exception: `ops.sdpa` (unmigrated in src/ops.zig; bfloat16).
                         try std.testing.expect(ext_llm.dense_gqa_attn_contract.kernels.get(.metal).len > 0);
-                        try std.testing.expect(ext_llm.paged_gqa_attn_contract.kernels.get(.metal).len > 0);
                         try expectSubset(caps.dtypes, ext_llm.dense_gqa_attn_contract.args.get(.q).dtypes);
-                        try expectSubset(caps.dtypes, ext_llm.paged_gqa_attn_contract.args.get(.q).dtypes);
-                        // State modes: dense + paged KV backed by the two contracts; recurrent is forbidden.
-                        const allowed_sm = llm.stateModeBit(.none) | llm.stateModeBit(.contiguous_kv) | llm.stateModeBit(.paged_kv);
+                        // State modes: dense/contiguous KV only; paged_kv (test-only) and recurrent are forbidden.
+                        const allowed_sm = llm.stateModeBit(.none) | llm.stateModeBit(.contiguous_kv);
                         try std.testing.expectEqual(@as(u8, 0), caps.state_modes_mask & ~allowed_sm);
                     },
                     .append_kv => {
-                        // Two migrated launchers on Metal:
-                        // 1. Paged KV launcher `ext.llm.ropePagedKv` (`rope_paged_kv_contract`).
-                        // 2. Contiguous KV launcher `ops.kvAppendPairBf16` (`kv_append_pair_contract`).
-                        try std.testing.expect(ext_llm.rope_paged_kv_contract.kernels.get(.metal).len > 0);
+                        // One public launcher on Metal (#409 step 1 moved ropePagedKvAppendForTest to test-only):
+                        // Contiguous KV launcher `ops.kvAppendPairBf16` (`kv_append_pair_contract`).
                         try std.testing.expect(ops_mod.kv_append_pair_contract.kernels.get(.fused).len > 0);
                         try std.testing.expect(ops_mod.kv_append_pair_contract.kernels.get(.split).len > 0);
-                        try expectSubset(caps.dtypes, ext_llm.rope_paged_kv_contract.args.get(.qkv).dtypes);
                         try expectSubset(caps.dtypes, ops_mod.kv_append_pair_contract.args.get(.k_src).dtypes);
-                        const allowed_sm = llm.stateModeBit(.none) | llm.stateModeBit(.contiguous_kv) | llm.stateModeBit(.paged_kv);
+                        const allowed_sm = llm.stateModeBit(.none) | llm.stateModeBit(.contiguous_kv);
                         try std.testing.expectEqual(@as(u8, 0), caps.state_modes_mask & ~allowed_sm);
                     },
                     .top_k => {
@@ -10189,15 +10216,15 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
     defer std.heap.c_allocator.free(pb1.buf.ptr.?[0..pb1.buf.len]);
     const pb2 = try pool.acquireForGpu(SLAB);
     defer std.heap.c_allocator.free(pb2.buf.ptr.?[0..pb2.buf.len]);
-    try std.testing.expect(pb1.buf.isResident());
-    try std.testing.expect(pb2.buf.isResident());
+    try std.testing.expect(pb1.buf.isWired());
+    try std.testing.expect(pb2.buf.isWired());
     try std.testing.expectEqual(@as(u64, 2 * SLAB), hc.wiredBytes());
 
     // 2. While both are checked out (no idle cached slabs to unwire), a 3rd 64 KiB slab allocates
     //    cleanly but stays non-resident so total resident bytes NEVER exceed budget.
     const pb3 = try pool.acquireForGpu(SLAB);
     defer std.heap.c_allocator.free(pb3.buf.ptr.?[0..pb3.buf.len]);
-    try std.testing.expect(!pb3.buf.isResident());
+    try std.testing.expect(!pb3.buf.isWired());
     try std.testing.expectEqual(@as(u64, 2 * SLAB), hc.wiredBytes());
 
     // 3. Return pb1 to the pool (now idle). Acquiring a new exact 64 KiB slab MUST automatically
@@ -10205,7 +10232,7 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
     pool.release(pb1);
     const pb4 = try pool.acquireExactIdle(SLAB);
     defer std.heap.c_allocator.free(pb4.buf.ptr.?[0..pb4.buf.len]);
-    try std.testing.expect(pb4.buf.isResident());
+    try std.testing.expect(pb4.buf.isWired());
     try std.testing.expectEqual(@as(u64, 2 * SLAB), hc.wiredBytes());
     try std.testing.expect(FakeRes.removes.load(.acquire) >= 1);
 
@@ -10213,7 +10240,7 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
     const removes_before_over = FakeRes.removes.load(.acquire);
     const pb_over = try pool.acquireExactIdle(4 * SLAB);
     defer std.heap.c_allocator.free(pb_over.buf.ptr.?[0..pb_over.buf.len]);
-    try std.testing.expect(!pb_over.buf.isResident());
+    try std.testing.expect(!pb_over.buf.isWired());
     try std.testing.expectEqual(@as(u64, 2 * SLAB), hc.wiredBytes());
     try std.testing.expectEqual(removes_before_over, FakeRes.removes.load(.acquire));
 
@@ -10226,15 +10253,15 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
     pool.release(pb3);
     pool.trimResidencyToLimit(0);
     try std.testing.expectEqual(@as(u64, SLAB), hc.wiredBytes());
-    try std.testing.expect(pb4.buf.isResident());
+    try std.testing.expect(pb4.buf.isWired());
     _ = try res_led.setWiredLimit(0);
     hc.syncWiredToLedger();
     try std.testing.expectEqual(@as(u64, 0), hc.wiredBytes());
-    try std.testing.expect(!pb4.buf.isResident());
+    try std.testing.expect(!pb4.buf.isWired());
     _ = try res_led.setWiredLimit(SLAB);
     hc.syncWiredToLedger();
     try std.testing.expectEqual(@as(u64, SLAB), hc.wiredBytes());
-    try std.testing.expect(pb4.buf.isResident());
+    try std.testing.expect(pb4.buf.isWired());
 
     // 6. `trimForMemoryLimit`: `0` means no limit (no-op); non-zero evicts cached pooled slabs
     //    down to limit without changing cacheLimit().
@@ -10266,7 +10293,7 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
     hc.syncWiredToLedger();
     const pb_busy = try pool.acquireExactIdle(SLAB);
     defer std.heap.c_allocator.free(pb_busy.buf.ptr.?[0..pb_busy.buf.len]);
-    try std.testing.expect(pb_busy.buf.isResident());
+    try std.testing.expect(pb_busy.buf.isWired());
     const busy_hold = pb_busy.buf.ownerHold().?;
     var busy_hl: qs.lifecycle.hold.HoldList = .{ .is_timeline = true };
     errdefer busy_hl.releaseAllOpen();
@@ -10274,13 +10301,13 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
     pool.release(pb_busy); // back in bucket, but still has open_holds == 1 (not sole-idle)
     const pb_idle_victim = try pool.acquireExactIdle(SLAB);
     defer std.heap.c_allocator.free(pb_idle_victim.buf.ptr.?[0..pb_idle_victim.buf.len]);
-    try std.testing.expect(pb_idle_victim.buf.isResident());
+    try std.testing.expect(pb_idle_victim.buf.isWired());
     pool.release(pb_idle_victim); // sole-idle in bucket
 
     pool.trimResidencyToLimit(0);
     // Only the sole-idle slab unwired; busy pooled slab (`SLAB`) and checked-out `pb4` (`SLAB`) remain resident.
-    try std.testing.expect(pb_busy.buf.isResident());
-    try std.testing.expect(!pb_idle_victim.buf.isResident());
+    try std.testing.expect(pb_busy.buf.isWired());
+    try std.testing.expect(!pb_idle_victim.buf.isWired());
     busy_hl.releaseAllOpen();
 
     // 9. Release remaining buffers + teardown drains `hc.wiredBytes()` cleanly to 0.

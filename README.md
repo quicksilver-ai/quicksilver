@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/brand/quicksilver.png" width="240" alt="Quicksilver">
+</p>
+
 # Quicksilver (`quicksilver-ai/quicksilver`)
 
 Quicksilver is a multi-backend GPU compute runtime for large language model (LLM) inference, written in Zig, with a set of `quick*` packages for serving. It encodes GPU dispatches directly instead of building a lazy graph as MLX does. It also offers an optional, partial `mlx-c` compatible C ABI.
@@ -10,7 +14,7 @@ The `quicksilver` module (`src/root.zig`) and the `libquicksilver` library hold 
 
 ## SlabPool Warmbuffer
 
-Quicksilver's `SlabPool` includes a generic, budgeted **Warmbuffer** pre-allocator that pre-allocates size-class slabs, touches every 16 KiB unified-memory VM page (`WARM_PAGE_STRIDE`), and commits Metal `MTLResidencySet` entries in a single batch. This moves the `newBufferWithLength` calls, residency ioctls and macOS VM zero-fill page faults out of the first request, for any model or caller, without per-plugin `mlx_zeros` workarounds.
+Quicksilver's `SlabPool` includes a generic, budgeted **Warmbuffer** pre-allocator. It pre-allocates size-class slabs and touches every host VM page of each slab. The stride is `Device.pageSize()`, 16 KiB on Apple Silicon, and `WARM_PAGE_STRIDE` is the fallback when the page size is unavailable. It then commits Metal `MTLResidencySet` entries in a single batch. This moves the `newBufferWithLength` calls, residency ioctls and macOS VM zero-fill page faults out of the first request. It works for any model or caller, without per-plugin `mlx_zeros` workarounds.
 
 - **Environment Variable**:
   - `QUICKSILVER_WARM_POOL_MB` sets the startup budget. [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) gives its grammar and default.
@@ -26,7 +30,7 @@ Quicksilver's `SlabPool` includes a generic, budgeted **Warmbuffer** pre-allocat
 
 ## Modular GPU Backend Extensions (`packages/backends/`)
 
-Quickpack 0.6.0 accepts `qpk add backend:metal` and `qpk add backend:cuda`. Builds are denied by default. Approve each build with `qpk approve`, then run `qpk install --allow-builds`, as in the [Quickstart](#quickstart-qpk-quickdevice-and-qsrv). [QUICKPACK-SUPPORT.md](docs/QUICKPACK-SUPPORT.md#upgrade-and-recover) gives the approval rules. [ARCHITECTURE.md](docs/ARCHITECTURE.md#backend-status) gives the status of each backend. The [QuickMetal](packages/backends/quickmetal/README.md) and [QuickCUDA](packages/backends/quickcuda/README.md) READMEs explain how to build and test those plugins.
+Quickpack 0.6.0 accepts the `backend:<name>` shorthands that the [backend status](docs/ARCHITECTURE.md#backend-status) table marks Yes. Builds are denied by default. Approve each build with `qpk approve`, then run `qpk install --allow-builds`, as in the [Quickstart](#quickstart-qpk-quickdevice-and-qsrv). [QUICKPACK-SUPPORT.md](docs/QUICKPACK-SUPPORT.md#upgrade-and-recover) gives the approval rules. The [QuickMetal](packages/backends/quickmetal/README.md) and [QuickCUDA](packages/backends/quickcuda/README.md) READMEs explain how to build and test those plugins.
 
 ## Companion Packages (`packages/`)
 
@@ -67,7 +71,7 @@ fn feedForward(step: *qs.llm.Step, x: qs.Tensor, norm: qs.Tensor,
 
 Use `qs.llm.firstUnsupported` for operation and dtype preflight and `qs.llm.outputWidth` for projection metadata. Start a step with `var step = try qs.llm.Step.begin(&ctx, &scratch);` (or `Step.beginFused(&ctx, &scratch)` to enable bit-exact step-recording peephole fusion of `add` + `rmsNorm` into one prebuilt `rmsNormResidual` launch; inspect counts with `step.fusionStats()`, and call `step.flushPending()` before any direct encoder use) and immediately register `defer step.deinit();`. Borrow an exclusive arena from the same context. Keep inputs and weights alive until completion. Call `try step.submit();` once, then `_ = try step.wait();` before host access. Results are scratch views valid until step teardown. Copy retained outputs to persistent storage before that point. Deinitializing an unsubmitted step discards it. Discard the step on any error. Explicit single-pass fusion entry points `step.rmsNormResidual(x, residual, weight, eps)` and `step.map(x, chain)` fail closed on unmatched contracts with zero runtime fallback.
 
-Pass positive, row-contiguous tensors. A step records on one command buffer. It does not synchronize external producers. For attention, keep separate persistent BF16 key and value buffers shaped `[batch, kv_heads, capacity, head_dim]`. Pass the value returned by `appendKV` to `attention` in the same step. Publish the new length only after a successful wait. Recurrent updates write in place, so discard that state if execution fails.
+Pass positive tensors. A step records on one command buffer. It does not synchronize external producers. For attention, keep separate persistent BF16 key and value buffers shaped `[batch, kv_heads, capacity, head_dim]`, append new tokens with `ops.kvAppendPairBf16`, and pass views of the filled prefix whose third dimension is `kv_len` to `step.attention(q, k, v, config)`. The view's third dimension sets the visible length and its strides keep the capacity layout. Recurrent updates write in place, so discard that state if execution fails.
 
 ### Loading weights
 

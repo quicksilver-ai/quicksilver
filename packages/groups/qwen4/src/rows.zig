@@ -2607,7 +2607,7 @@ pub fn Rows(comptime Runner: type) type {
                     try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
                 }
 
-                // 3. ropePagedKvAppend (HQ=16, HKV=2, D=256, M=8)
+                // 3. ropePagedKvAppendForTest (HQ=16, HKV=2, D=256, M=8)
                 {
                     const hq: i32 = 16;
                     const hkv: i32 = 2;
@@ -2669,7 +2669,7 @@ pub fn Rows(comptime Runner: type) type {
                     try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
                 }
 
-                // 4. pagedGqaAttention (B=1, SQ=1, HQ=16, HKV=2, D=256, page_size=16, seq=64)
+                // 4. pagedGqaAttentionForTest (B=1, SQ=1, HQ=16, HKV=2, D=256, page_size=16, seq=64)
                 {
                     const d: i32 = 256;
                     const pcfg: qs.ext.llm.PagedAttnConfig = .{ .page_size = 16, .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(d))), .is_causal = true };

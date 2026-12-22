@@ -400,13 +400,6 @@ pub const rows = [_]Row{
                 .remover = "none: transaction staging cleanup",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "link" },
-                .name = "deleteTree",
-                .count = 1,
-                .reason = "transaction temp/journal cleanup in activation staging",
-                .remover = "none: transaction staging cleanup",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GraphResolver.deinit" },
                 .name = "deleteTree",
                 .count = 1,
@@ -603,13 +596,6 @@ pub const rows = [_]Row{
                 .remover = "none: containment realpath",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/gc.zig", .decl = "collect" },
-                .name = "deleteTree",
-                .count = 1,
-                .reason = "store GC deletes unreachable generation tree",
-                .remover = "none: store GC tree deletion",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/golden_tests.zig", .decl = "buildTreeFixture" },
                 .name = "createDirPath",
                 .count = 2,
@@ -636,13 +622,6 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "containment realpath check for qpk scan project/store trust comparison",
                 .remover = "none: containment realpath",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdClean" },
-                .name = "deleteTree",
-                .count = 1,
-                .reason = "cleanup of staging dir on publish or .quickpack store on qpk clean",
-                .remover = "none: staging/store tree cleanup",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "resolveScanTarget" },
@@ -790,13 +769,6 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "routed in a follow-up",
                 .remover = "#369: route SafetensorsWriter.writeToFile via fsopen.replaceFile",
-            },
-            .{
-                .site = .{ .path = "src/abi_facts_tests.zig", .decl = "expectManifestScript" },
-                .name = "readFileAlloc",
-                .count = 1,
-                .reason = "test helper outside test block in test suite file",
-                .remover = "none: test-only helper",
             },
             .{
                 .site = .{ .path = "src/abi_facts_tests.zig", .decl = "readManifestVersion" },
@@ -1012,6 +984,13 @@ pub const rows = [_]Row{
                 .remover = "none: test-only helper",
             },
             .{
+                .site = .{ .path = "packages/quickserve/build.zig", .decl = "build" },
+                .name = "openDir",
+                .count = 1,
+                .reason = "build.zig configure-time scan of recipes/<backend>/*.{yaml,yml} matching root addBuiltinRecipesModule",
+                .remover = "none: build.zig configure-time recipe directory scan",
+            },
+            .{
                 .site = .{ .path = "src/abi_facts_tests.zig", .decl = "collectManifests" },
                 .name = "openDir",
                 .count = 1,
@@ -1127,6 +1106,13 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "setCurrent" },
+                .name = "typed",
+                .count = 1,
+                .reason = "user/env QUICKPACK_HOME directory anchor for atomic current symlink replacement",
+                .remover = "none: audited typed home anchor",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "writeFileDurable" },
                 .name = "typed",
                 .count = 1,
@@ -1209,6 +1195,13 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "CLI publish <dir> argument",
                 .remover = "none: audited typed source",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/runtime.zig", .decl = "preflightUseDestinations" },
+                .name = "typed",
+                .count = 1,
+                .reason = "user/env QUICKPACK_HOME directory anchor for current symlink kind preflight",
+                .remover = "none: audited typed home anchor",
             },
             .{
                 .site = .{ .path = "packages/quickserve/src/openai.zig", .decl = "loadGenerationConfigPartial" },
@@ -2094,13 +2087,6 @@ pub const rows = [_]Row{
                 .remover = "none: transaction staging cleanup",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "link" },
-                .name = "std.Io.Dir.cwd",
-                .count = 1,
-                .reason = "transaction temp/journal cleanup in activation staging",
-                .remover = "none: transaction staging cleanup",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GraphResolver.deinit" },
                 .name = "std.Io.Dir.cwd",
                 .count = 1,
@@ -2199,13 +2185,6 @@ pub const rows = [_]Row{
                 .remover = "none: process-created staging/store lifecycle",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/gc.zig", .decl = "collect" },
-                .name = "std.Io.Dir.cwd",
-                .count = 1,
-                .reason = "store GC deletes unreachable generation tree",
-                .remover = "none: store GC tree deletion",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/git_meta_tests.zig", .decl = "LoopbackHttp" },
                 .name = "std.Io.net.Server",
                 .count = 1,
@@ -2242,13 +2221,6 @@ pub const rows = [_]Row{
                 .allow_type = true,
                 .reason = "test helper outside test block in test suite file",
                 .remover = "none: test-only helper",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdClean" },
-                .name = "std.Io.Dir.cwd",
-                .count = 1,
-                .reason = "cleanup of staging dir on publish or .quickpack store on qpk clean",
-                .remover = "none: staging/store tree cleanup",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdPublish" },
@@ -2539,13 +2511,6 @@ pub const rows = [_]Row{
                 .name = "std.Io.Dir",
                 .count = 1,
                 .allow_type = true,
-                .reason = "test helper outside test block in test suite file",
-                .remover = "none: test-only helper",
-            },
-            .{
-                .site = .{ .path = "src/abi_facts_tests.zig", .decl = "expectManifestScript" },
-                .name = "std.Io.Dir.cwd",
-                .count = 1,
                 .reason = "test helper outside test block in test suite file",
                 .remover = "none: test-only helper",
             },

@@ -1,0 +1,278 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Package-graph single owner (#905 rev 5, Option 2):
+#   --e1     : E1 standalone `zig build` + `zig build test` for every packages/**/build.zig
+#   --e2     : E2 fetched archive builds (root consumer fixture + every standalone-fetchable package zon)
+#   --e3     : E3 qpk --from-source archive build rehearsal
+#   --e4     : E4 staged `files:` backend builds (backend:metal + any manifest `files:` stages)
+#   --static : A1 + A2 (`zig build package-deps-check -Dprecompile-metal=false`)
+#   --e-only : E1 + E2 + E3 + E4 (for macOS package-graph job; A1/A2 also run in pr-fast-gate)
+#   --all    : E1 + E2 + E3 + E4 + static (default)
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/ci/test-lib.sh
+source "$ROOT/scripts/ci/test-lib.sh"
+
+ZIG="${ZIG:-zig}"
+
+RUN_E1=0
+RUN_E2=0
+RUN_E3=0
+RUN_E4=0
+RUN_STATIC=0
+
+E1_SKIP_ROWS=()
+
+if [ "$#" -eq 0 ]; then
+  RUN_E1=1; RUN_E2=1; RUN_E3=1; RUN_E4=1; RUN_STATIC=1
+else
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --all) RUN_E1=1; RUN_E2=1; RUN_E3=1; RUN_E4=1; RUN_STATIC=1 ;;
+      --e-only) RUN_E1=1; RUN_E2=1; RUN_E3=1; RUN_E4=1 ;;
+      --e1) RUN_E1=1 ;;
+      --e2) RUN_E2=1 ;;
+      --e3) RUN_E3=1 ;;
+      --e4) RUN_E4=1 ;;
+      --static) RUN_STATIC=1 ;;
+      --e1-extra-skip-row)
+        if [ "$#" -lt 2 ]; then
+          echo "usage: $0 [--all|--e-only|--e1|--e2|--e3|--e4|--static] [--e1-extra-skip-row <dir|reason>]" >&2
+          exit 2
+        fi
+        E1_SKIP_ROWS+=("$2")
+        shift
+        ;;
+      *)
+        echo "usage: $0 [--all|--e-only|--e1|--e2|--e3|--e4|--static] [--e1-extra-skip-row <dir|reason>]" >&2
+        exit 2
+        ;;
+    esac
+    shift
+  done
+  if [ "$((RUN_E1 + RUN_E2 + RUN_E3 + RUN_E4 + RUN_STATIC))" -eq 0 ]; then
+    echo "error: no check mode selected; pass --all, --e-only, or one of --e1..--e4/--static" >&2
+    exit 2
+  fi
+fi
+
+# Explicit E1 skip table: format `<repo_rel_dir>|<reason>`.
+# Empty on clean macOS (every discovered package builds standalone).
+# Every row is stale-checked: a row whose dir does not exist OR whose standalone
+# build succeeds fails closed (Case 11a).
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/qs-package-graph.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+
+START_TS="$(date +%s)"
+
+is_e1_skipped() {
+  local dir="$1"
+  local row
+  for row in ${E1_SKIP_ROWS[@]+"${E1_SKIP_ROWS[@]}"}; do
+    local sdir="${row%%|*}"
+    if [ "$sdir" = "$dir" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+run_standalone_pkg() {
+  local pkg_dir="$1"
+  local label="$2"
+  local slug
+  slug="$(printf '%s' "$label" | tr '/ ' '__')"
+  local out_dir="$TMP/out-$slug"
+  mkdir -p "$out_dir"
+  local had_cache=0
+  [ -d "$pkg_dir/.zig-cache" ] && had_cache=1
+  local rc=0
+  (
+    cd "$pkg_dir"
+    "$ZIG" build --prefix "$out_dir" && "$ZIG" build test --prefix "$out_dir"
+  ) || rc=$?
+  if [ "$had_cache" -eq 0 ]; then
+    rm -rf "$pkg_dir/.zig-cache"
+  fi
+  return "$rc"
+}
+
+run_e1() {
+  echo "=== E1: Standalone package builds ==="
+  local dirs=()
+  while IFS= read -r f; do
+    dirs+=("$(dirname "$f")")
+  done < <(
+    cd "$ROOT" && find packages -name build.zig \
+      -not -path '*/.zig-cache/*' \
+      -not -path '*/zig-out/*' \
+      -not -path '*/.quickpack/*' \
+      -not -path '*/zig-pkg/*' \
+      | LC_ALL=C sort
+  )
+
+  if [ "${#dirs[@]}" -eq 0 ]; then
+    echo "FAIL E1: no packages/**/build.zig discovered" >&2
+    exit 1
+  fi
+
+  # Stale check on E1_SKIP_ROWS (Case 11a): missing dir OR a skipped dir that actually builds fails.
+  local row
+  for row in ${E1_SKIP_ROWS[@]+"${E1_SKIP_ROWS[@]}"}; do
+    local sdir="${row%%|*}"
+    local reason="${row#*|}"
+    if [ ! -f "$ROOT/$sdir/build.zig" ]; then
+      echo "FAIL E1 stale row: skip entry '$sdir' does not exist (reason: $reason)" >&2
+      exit 1
+    fi
+    if run_standalone_pkg "$ROOT/$sdir" "stale-probe-$sdir" >/dev/null 2>&1; then
+      echo "FAIL E1 stale row: skipped package '$sdir' builds cleanly — remove it from E1_SKIP_ROWS (reason: $reason)" >&2
+      exit 1
+    fi
+    echo "E1 skip (verified red): $sdir ($reason)"
+  done
+
+  echo "E1 discovered packages (${#dirs[@]}): ${dirs[*]}"
+  local d
+  for d in "${dirs[@]}"; do
+    if is_e1_skipped "$d"; then
+      continue
+    fi
+    echo "E1 building & testing: $d"
+    if ! run_standalone_pkg "$ROOT/$d" "e1-$d"; then
+      echo "FAIL E1 $d: standalone zig build / zig build test failed" >&2
+      exit 1
+    fi
+    echo "PASS E1 $d"
+  done
+  echo "PASS E1 (${#dirs[@]} packages checked)"
+}
+
+run_e2() {
+  echo "=== E2: Fetched archive builds (root + standalone packages) ==="
+  # 1. Root consumer fixture (iterates qs_dep.builder.modules, asserts >= 20 exports).
+  "$ROOT/scripts/ci/run-test" "$ROOT/scripts/test-consumer-fixture.sh"
+
+  # 2. Per-package archive fetches for every packages/**/build.zig.zon without `../` deps.
+  local zons=()
+  while IFS= read -r f; do
+    zons+=("$(dirname "$f")")
+  done < <(
+    cd "$ROOT" && find packages -name build.zig.zon \
+      -not -path '*/.zig-cache/*' \
+      -not -path '*/zig-out/*' \
+      -not -path '*/.quickpack/*' \
+      -not -path '*/zig-pkg/*' \
+      | LC_ALL=C sort
+  )
+
+  local fetchable=()
+  local non_fetchable=()
+  local d
+  for d in "${zons[@]}"; do
+    if grep -Eq '\.path[[:space:]]*=[[:space:]]*"\.\./' "$ROOT/$d/build.zig.zon"; then
+      non_fetchable+=("$d")
+      echo "E2 per-package $d: not fetchable alone (../ dependency)"
+      continue
+    fi
+    fetchable+=("$d")
+  done
+
+  echo "E2 per-package fetchable (${#fetchable[@]}): ${fetchable[*]+"${fetchable[*]}"}"
+  echo "E2 per-package non-fetchable (${#non_fetchable[@]}): ${non_fetchable[*]+"${non_fetchable[*]}"}"
+
+  local gc="$TMP/e2-gc"
+  mkdir -p "$gc"
+  for d in ${fetchable[@]+"${fetchable[@]}"}; do
+    local slug
+    slug="$(printf '%s' "$d" | tr '/ ' '__')"
+    local pkg_tmp="$TMP/e2-$slug"
+    local sub_tar="$pkg_tmp/pkg.tar.gz"
+    local unpack="$pkg_tmp/unpack"
+    mkdir -p "$unpack"
+
+    # Archive ONLY committed HEAD files for this package subdir (catches forgotten `git add`
+    # and missing `.paths` entries like Case 4a and Case 4c).
+    git -C "$ROOT" archive --format=tar HEAD -- "$d" | tar -xf - -C "$unpack"
+    if [ ! -f "$unpack/$d/build.zig.zon" ]; then
+      echo "FAIL E2 per-package $d: build.zig.zon missing from git archive HEAD" >&2
+      exit 1
+    fi
+    COPYFILE_DISABLE=1 tar -czf "$sub_tar" -C "$unpack/$d" .
+    local pkg_hash
+    pkg_hash="$(ZIG_GLOBAL_CACHE_DIR="$gc" "$ZIG" fetch "$sub_tar")"
+    if [ -z "$pkg_hash" ]; then
+      echo "FAIL E2 per-package $d: zig fetch returned empty hash" >&2
+      exit 1
+    fi
+    local fetched_tar="$gc/p/$pkg_hash.tar.gz"
+    local fetched_dir="$gc/p/$pkg_hash"
+    local work_dir="$pkg_tmp/work"
+    mkdir -p "$work_dir"
+    if [ -f "$fetched_tar" ]; then
+      tar -xzf "$fetched_tar" --strip-components=1 -C "$work_dir"
+    elif [ -d "$fetched_dir" ]; then
+      cp -R "$fetched_dir/." "$work_dir/"
+      chmod -R u+w "$work_dir"
+    else
+      echo "FAIL E2 per-package $d: fetched package missing at $fetched_tar" >&2
+      exit 1
+    fi
+    echo "E2 per-package building & testing fetched copy: $d ($pkg_hash)"
+    if ! (
+      cd "$work_dir" &&
+      ZIG_GLOBAL_CACHE_DIR="$gc" "$ZIG" build --prefix "$pkg_tmp/out" &&
+      ZIG_GLOBAL_CACHE_DIR="$gc" "$ZIG" build test --prefix "$pkg_tmp/out"
+    ); then
+      echo "FAIL E2 per-package $d: fetched build failed (check build.zig.zon .paths or git add)" >&2
+      exit 1
+    fi
+    echo "PASS E2 per-package $d"
+  done
+  echo "PASS E2 (root + ${#fetchable[@]} fetched packages)"
+}
+
+run_e3() {
+  echo "=== E3: Source archive --from-source rehearsal ==="
+  "$ROOT/scripts/ci/run-test" "$ROOT/scripts/test-qpk-installer.sh" --from-source-only
+  echo "PASS E3"
+}
+
+run_e4() {
+  echo "=== E4: Staged metal backend & manifest files: builds ==="
+  (
+    cd "$ROOT"
+    "$ZIG" build quickpack-e4-stage-test
+  )
+  echo "PASS E4"
+}
+
+run_static() {
+  echo "=== A1 + A2: package-deps-check ==="
+  (
+    cd "$ROOT"
+    "$ZIG" build package-deps-check -Dprecompile-metal=false
+  )
+  echo "PASS A1+A2"
+}
+
+run_timed() {
+  local label="$1"
+  shift
+  local t0 t1
+  t0="$(date +%s)"
+  "$@"
+  t1="$(date +%s)"
+  echo "TIMING $label: $((t1 - t0))s"
+}
+
+[ "$RUN_STATIC" -eq 1 ] && run_timed "A1+A2" run_static
+[ "$RUN_E1" -eq 1 ] && run_timed "E1" run_e1
+[ "$RUN_E2" -eq 1 ] && run_timed "E2" run_e2
+[ "$RUN_E3" -eq 1 ] && run_timed "E3" run_e3
+[ "$RUN_E4" -eq 1 ] && run_timed "E4" run_e4
+
+END_TS="$(date +%s)"
+echo "PASS check-package-graph (elapsed $((END_TS - START_TS))s)"
