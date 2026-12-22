@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -124,6 +126,72 @@ class MlxAbiGatesTests(unittest.TestCase):
 
     def test_c16_unattested_check_qwen4_script_removed(self) -> None:
         self.assertFalse((REPO_ROOT / "scripts" / "abi" / "check-qwen4.py").exists())
+
+    def test_930_ci_mlx_parity_runs_gen_api_and_unexported_checks(self) -> None:
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        m_step = re.search(
+            r"(?ms)^      - name: MLX parity against stock MLX 0\.33\.0[^\n]*\n(.*?)(?=^      - name:|\n  [a-zA-Z0-9_-]+:|\Z)",
+            ci_text,
+        )
+        self.assertIsNotNone(m_step, "MLX parity step missing from .github/workflows/ci.yml")
+        assert m_step is not None
+        step_body = m_step.group(1)
+        lines = [line.strip() for line in step_body.splitlines()]
+        run_idx = next((i for i, l in enumerate(lines) if l == "run: |"), -1)
+        self.assertGreaterEqual(run_idx, 0, "MLX parity step must use a block run: |")
+        cmd_lines = lines[run_idx + 1 :]
+        oracle_idx = next(
+            (i for i, l in enumerate(cmd_lines) if l == 'bash scripts/abi/oracle.sh "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle"'),
+            -1,
+        )
+        parity_idx = next(
+            (i for i, l in enumerate(cmd_lines) if l == 'python3 scripts/abi/parity.py "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle"'),
+            -1,
+        )
+        gen_api_idx = next(
+            (i for i, l in enumerate(cmd_lines) if l == 'python3 -I bindings/mlx/tools/gen_api.py "$RUNNER_TEMP/oracle" --check'),
+            -1,
+        )
+        unexp_idx = next(
+            (i for i, l in enumerate(cmd_lines) if l == "python3 -I bindings/mlx/tools/unexported.py --check"),
+            -1,
+        )
+        self.assertGreaterEqual(oracle_idx, 0, "oracle.sh missing from MLX parity step")
+        self.assertGreater(parity_idx, oracle_idx, "parity.py must follow oracle.sh")
+        self.assertGreater(gen_api_idx, oracle_idx, "gen_api.py --check must run after oracle.sh")
+        self.assertLess(gen_api_idx, parity_idx, "gen_api.py --check must run before parity.py")
+        self.assertGreater(unexp_idx, oracle_idx, "unexported.py --check must run after oracle.sh")
+        self.assertLess(unexp_idx, parity_idx, "unexported.py --check must run before parity.py")
+
+    def test_930_unexported_check_passes_from_clean_checkout(self) -> None:
+        res = subprocess.run(
+            [sys.executable, "-I", str(REPO_ROOT / "bindings" / "mlx" / "tools" / "unexported.py"), "--check"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("up to date", res.stdout)
+
+    def test_930_unexported_check_refuses_drifted_tsv(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-930-unexp.") as td:
+            root = Path(td)
+            shutil.copytree(REPO_ROOT / "bindings" / "mlx", root / "bindings" / "mlx")
+            exp_dst = root / "src" / "mlx_compat" / "exports.zig"
+            exp_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(REPO_ROOT / "src" / "mlx_compat" / "exports.zig", exp_dst)
+            tsv = root / "bindings" / "mlx" / "unexported.tsv"
+            tsv.write_text(tsv.read_text(encoding="utf-8") + "mlx_fake_drift\tfake\n", encoding="utf-8")
+            res = subprocess.run(
+                [sys.executable, "-I", str(root / "bindings" / "mlx" / "tools" / "unexported.py"), "--check"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("is out of date", res.stderr)
 
 
 if __name__ == "__main__":

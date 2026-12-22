@@ -345,6 +345,8 @@ jobs:
         run: |
           zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true
           bash scripts/abi/oracle.sh "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle"
+          python3 -I bindings/mlx/tools/gen_api.py "$RUNNER_TEMP/oracle" --check
+          python3 -I bindings/mlx/tools/unexported.py --check
           python3 scripts/abi/dtype-rules.py "$RUNNER_TEMP/oracle"
           python3 scripts/abi/parity.py "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle"
           QUICKSILVER_MATH_ORDER=mlx scripts/ci/run-test scripts/check-math-order.sh "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle/lib"
