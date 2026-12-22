@@ -3869,24 +3869,120 @@ test "quickformats.q8_1_f32: 40-byte f32 block layout (vs 36-byte GGUF f16 Q8_1)
         try std.testing.expectEqualSlices(u8, std.mem.asBytes(&blk), &raw);
     }
 
-    // 4. Edge blocks: all-zero, subnormal 1e-37 (no inf/NaN), and NaN/Inf sanitization.
+    // 4. Edge blocks: all-zero, NaN/Inf sanitization, and #1120 exact FP32 subnormal / amax limits.
     {
+        const gc = qf.codecs.gguf_codecs;
         const zeros: [32]f32 = @splat(0.0);
         const zb = qf.quantizeQ8_1F32(&zeros);
         try std.testing.expectEqual(@as(f32, 0.0), zb.d);
         try std.testing.expectEqual(@as(f32, 0.0), zb.s);
         for (zb.qs) |q| try std.testing.expectEqual(@as(i8, 0), q);
 
-        var tiny: [32]f32 = @splat(0.0);
-        tiny[0] = 1e-37;
-        const tb = qf.quantizeQ8_1F32(&tiny);
-        try std.testing.expect(std.math.isFinite(tb.d) and std.math.isFinite(tb.s));
-        var tiny_gp: [1]qf.codecs.grid.GroupParam = undefined;
-        qf.codecs.grid.computeBlockParams(.q8_1_f32, &tiny, &tiny_gp);
-        var tiny_deq: [32]f32 = undefined;
-        qf.dequantizeQ8_1F32(tb, &tiny_deq);
-        for (0..32) |i| {
-            try std.testing.expectEqual(tiny_deq[i], qf.codecs.grid.quantizeScalar(tiny[i], tiny_gp[0]));
+        // Lower subnormal limit: 1e-37, 4e-37, 0x03FD_FFFF, and exact 1-ULP below
+        // Q8_1_F32_MIN_NORMAL_AMAX (0x03FE_0000, which flushes to 0 before rounding on Apple GPU)
+        // all underflow cleanly to the canonical zero block { d = 0, s = 0, qs = 0 }.
+        const sub_threshold_cases = [_]f32{
+            1e-37,
+            4e-37,
+            @bitCast(gc.Q8_1_F32_MIN_NORMAL_AMAX_BITS - 2),
+            @bitCast(gc.Q8_1_F32_MIN_NORMAL_AMAX_BITS - 1),
+        };
+        for (sub_threshold_cases) |val| {
+            var tiny: [32]f32 = @splat(0.0);
+            tiny[0] = val;
+            tiny[1] = -val;
+            const tb = qf.quantizeQ8_1F32(&tiny);
+            try std.testing.expectEqual(@as(u32, 0), @as(u32, @bitCast(tb.d)));
+            try std.testing.expectEqual(@as(u32, 0), @as(u32, @bitCast(tb.s)));
+            for (tb.qs) |q| try std.testing.expectEqual(@as(i8, 0), q);
+            var tiny_gp: [1]qf.codecs.grid.GroupParam = undefined;
+            qf.codecs.grid.computeBlockParams(.q8_1_f32, &tiny, &tiny_gp);
+            var tiny_deq: [32]f32 = undefined;
+            qf.dequantizeQ8_1F32(tb, &tiny_deq);
+            for (0..32) |i| {
+                try std.testing.expectEqual(tiny_deq[i], qf.codecs.grid.quantizeScalar(tiny[i], tiny_gp[0]));
+            }
+        }
+
+        // Exact lower normal boundary (0x03FE_0001) mixed with FP32 subnormal lanes:
+        // d == FLT_MIN (normal before rounding), max lanes == +-127, subnormal lanes flush to 0 (DAZ parity).
+        {
+            var lo: [32]f32 = @splat(0.0);
+            lo[0] = gc.Q8_1_F32_MIN_NORMAL_AMAX;
+            lo[1] = -gc.Q8_1_F32_MIN_NORMAL_AMAX;
+            lo[2] = @bitCast(@as(u32, 0x007F_FFFF)); // max FP32 subnormal (~1.175e-38)
+            lo[3] = -@as(f32, @bitCast(@as(u32, 0x007F_FFFF)));
+            lo[4] = @bitCast(@as(u32, 0x0000_0001)); // min FP32 subnormal
+            const lb = qf.quantizeQ8_1F32(&lo);
+            try std.testing.expectEqual(@as(u32, 0x0080_0000), @as(u32, @bitCast(lb.d)));
+            try std.testing.expectEqual(@as(f32, 0.0), lb.s);
+            try std.testing.expectEqual(@as(i8, 127), lb.qs[0]);
+            try std.testing.expectEqual(@as(i8, -127), lb.qs[1]);
+            try std.testing.expectEqual(@as(i8, 0), lb.qs[2]);
+            try std.testing.expectEqual(@as(i8, 0), lb.qs[3]);
+            try std.testing.expectEqual(@as(i8, 0), lb.qs[4]);
+            var lo_gp: [1]qf.codecs.grid.GroupParam = undefined;
+            qf.codecs.grid.computeBlockParams(.q8_1_f32, &lo, &lo_gp);
+            var lo_deq: [32]f32 = undefined;
+            qf.dequantizeQ8_1F32(lb, &lo_deq);
+            for (0..32) |i| {
+                try std.testing.expectEqual(
+                    @as(u32, @bitCast(lo_deq[i])),
+                    @as(u32, @bitCast(qf.codecs.grid.quantizeScalar(lo[i], lo_gp[0]))),
+                );
+            }
+        }
+
+        // Upper reciprocal-subnormal boundary: 2^126, 2^126 + 1 ULP, and FLT_MAX all keep
+        // exact non-zero qs = +-127 and finite d/s with grid parity.
+        const upper_cases = [_]f32{
+            gc.Q8_1_F32_INV_SCALE_THRESH,
+            @bitCast(gc.Q8_1_F32_INV_SCALE_THRESH_BITS + 1),
+            std.math.floatMax(f32),
+        };
+        for (upper_cases) |hi_val| {
+            var hi: [32]f32 = @splat(0.0);
+            hi[0] = hi_val;
+            hi[1] = -hi_val;
+            hi[2] = hi_val * 0.5;
+            hi[3] = -1.0;
+            const hb = qf.quantizeQ8_1F32(&hi);
+            try std.testing.expect(std.math.isFinite(hb.d) and hb.d > 0.0);
+            try std.testing.expect(std.math.isFinite(hb.s));
+            try std.testing.expectEqual(@as(i8, 127), hb.qs[0]);
+            try std.testing.expectEqual(@as(i8, -127), hb.qs[1]);
+            try std.testing.expectEqual(@as(i8, 64), hb.qs[2]);
+            try std.testing.expectEqual(@as(i8, 0), hb.qs[3]);
+            var hi_gp: [1]qf.codecs.grid.GroupParam = undefined;
+            qf.codecs.grid.computeBlockParams(.q8_1_f32, &hi, &hi_gp);
+            var hi_deq: [32]f32 = undefined;
+            qf.dequantizeQ8_1F32(hb, &hi_deq);
+            for (0..32) |i| {
+                try std.testing.expectEqual(
+                    @as(u32, @bitCast(hi_deq[i])),
+                    @as(u32, @bitCast(qf.codecs.grid.quantizeScalar(hi[i], hi_gp[0]))),
+                );
+            }
+        }
+
+        // Same-sign huge blocks clamp s to +-FLT_MAX (finite, never +-Inf) while amax <= MAX_FINITE_SUM_AMAX
+        // stays exact without clamping.
+        {
+            const all_neg_max: [32]f32 = @splat(-std.math.floatMax(f32));
+            const nb = qf.quantizeQ8_1F32(&all_neg_max);
+            try std.testing.expectEqual(-std.math.floatMax(f32), nb.s);
+            for (nb.qs) |q| try std.testing.expectEqual(@as(i8, -127), q);
+
+            const all_pos_max: [32]f32 = @splat(std.math.floatMax(f32));
+            const pb = qf.quantizeQ8_1F32(&all_pos_max);
+            try std.testing.expectEqual(std.math.floatMax(f32), pb.s);
+            for (pb.qs) |q| try std.testing.expectEqual(@as(i8, 127), q);
+
+            const max_finite_sum: [32]f32 = @splat(gc.Q8_1_F32_MAX_FINITE_SUM_AMAX);
+            const fb = qf.quantizeQ8_1F32(&max_finite_sum);
+            try std.testing.expect(std.math.isFinite(fb.s));
+            try std.testing.expectEqual(fb.d * 4064.0, fb.s);
+            try std.testing.expect(fb.s < std.math.floatMax(f32));
         }
 
         var bad: [32]f32 = @splat(1.0);

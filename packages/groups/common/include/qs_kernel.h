@@ -1221,6 +1221,63 @@ QS_FUNC QS_FORCEINLINE float qs_gguf_q8_0_decode_elem(
     return qs_gguf_q8_0_decode_val((qs_i8)blk_ptr[2u + elem_in_blk], d);
 }
 
+// Single-owner Q8_1 F32 activation quantization thresholds and helpers (#1120 / #922).
+// Agreed normal input range (bit-exact with ROCm/plasm pf_quant_q8_1 for Halo parity):
+//   amax in [QS_Q8_1_F32_MIN_NORMAL_AMAX_BITS, QS_Q8_1_F32_MAX_FINITE_SUM_AMAX_BITS]
+//         = [0x1.fc0002p-120f (~1.4928779e-36), 0x1.fffffep+122f (~1.0633823e+37)].
+//   Note on 0x03FE0001 vs 0x03FE0000 (127 * 2^-126): because inv_127 (0x3C010204) rounds down
+//   by 4 * 2^-30 relative to 1/127, 0x03FE0000 * inv_127 is strictly < 2^-126 before rounding
+//   and triggers before-rounding FTZ to 0 on Apple GPU ALUs. 0x03FE0001 is the smallest f32
+//   whose unrounded product amax * inv_127 >= 2^-126 (strictly normal before rounding everywhere).
+// Outside-range policy (identical across Metal FTZ/DAZ, CUDA IEEE, AMD HIP IEEE, and CPU IEEE):
+//   - Non-finite and FP32 subnormal lanes (|x| < 2^-126) sanitize to +0.0f via integer bit checks.
+//   - Lower underflow (amax < 0x1.fc0002p-120f): canonical zero block { d = 0, inv = 0, s = 0, qs = 0 }.
+//   - Upper reciprocal subnormal range (2^126 < amax <= FLT_MAX): exact power-of-two rescaling
+//     inv = (1.0f / (amax * 2^-8)) * (127.0f * 2^-8) keeps divisor, reciprocal, and inv normal.
+//   - Block sum field: s = clamp(d * sum(qs), -FLT_MAX, FLT_MAX) (identity for amax <= 0x1.fffffep+122f).
+#define QS_Q8_1_F32_INV_127_BITS             0x3C010204u // 0x1.020408p-7f = 1.0f / 127.0f
+#define QS_Q8_1_F32_MIN_NORMAL_AMAX_BITS     0x03FE0001u // 0x1.fc0002p-120f: min amax with unrounded d >= 2^-126
+#define QS_Q8_1_F32_MAX_FINITE_SUM_AMAX_BITS 0x7CFFFFFFu // 0x1.fffffep+122f: max amax with d*4064 <= FLT_MAX
+#define QS_Q8_1_F32_INV_SCALE_THRESH_BITS    0x7E800000u // 0x1.0p+126f = 2^126: max amax with normal 1/amax
+
+struct QsQ8_1F32Scale {
+    float d;
+    float inv;
+};
+
+QS_FUNC QS_FORCEINLINE float qs_q8_1_f32_sanitize_lane(float x) {
+    const qs_u32 abs_bits = qs_f32_to_bits(x) & 0x7fffffffu;
+    if (abs_bits < 0x00800000u || abs_bits >= 0x7f800000u) return 0.0f;
+    return x;
+}
+
+QS_FUNC QS_FORCEINLINE QsQ8_1F32Scale qs_q8_1_f32_compute_scale(float amax) {
+    QsQ8_1F32Scale out;
+    const qs_u32 amax_bits = qs_f32_to_bits(amax);
+    if ((amax_bits & 0x80000000u) != 0u ||
+        amax_bits < QS_Q8_1_F32_MIN_NORMAL_AMAX_BITS ||
+        amax_bits >= 0x7f800000u) {
+        out.d = 0.0f;
+        out.inv = 0.0f;
+        return out;
+    }
+    const float inv_127 = qs_bits_to_f32(QS_Q8_1_F32_INV_127_BITS);
+    out.d = amax * inv_127;
+    if (amax_bits <= QS_Q8_1_F32_INV_SCALE_THRESH_BITS) {
+        out.inv = qs_fwht::precise_div_f32(1.0f, amax) * 127.0f;
+    } else {
+        const float pow2_m8 = qs_bits_to_f32(0x3B800000u); // 2^-8
+        const float c127_m8 = qs_bits_to_f32(0x3EFE0000u); // 127 * 2^-8
+        out.inv = qs_fwht::precise_div_f32(1.0f, amax * pow2_m8) * c127_m8;
+    }
+    return out;
+}
+
+QS_FUNC QS_FORCEINLINE float qs_q8_1_f32_compute_sum(float d, float sum_q) {
+    const float flt_max = qs_bits_to_f32(0x7f7fffffu);
+    return qs_clamp_f32(d * sum_q, -flt_max, flt_max);
+}
+
 // Single-owner 16x16 HINT4M group-32 lookup table (int8 weights indexed by (m4 << 4) | nibble).
 #if defined(__METAL_VERSION__)
 constant int8_t qs_hint4_lut_g32[256] = {
