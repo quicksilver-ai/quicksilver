@@ -4000,3 +4000,109 @@ test "bench.runBench: --warmup full|short|none and incremental streaming row flu
     );
     try std.testing.expect(std.mem.indexOf(u8, wfail_diag.message(), "bench header") != null);
 }
+
+test "quickserve.constants: USAGE, defaults, top_logprobs cap, and bound error messages stay in sync with owner constants" {
+    const gpa = std.testing.allocator;
+
+    // 1. CLI defaults and USAGE text match owner constants.
+    const cli_defaults: qs.cli.CliArgs = .{};
+    const show_defaults: qs.cli.RecipeShowArgs = .{};
+    const srv_defaults: qs.http_server.ServerConfig = .{};
+    try std.testing.expectEqualStrings(qs.cli.DEFAULT_ENGINE, cli_defaults.engine);
+    try std.testing.expectEqualStrings(qs.cli.DEFAULT_ENGINE, show_defaults.engine);
+    try std.testing.expectEqualStrings(qs.http_server.DEFAULT_HOST, cli_defaults.host);
+    try std.testing.expectEqualStrings(qs.http_server.DEFAULT_HOST, srv_defaults.host);
+    try std.testing.expectEqual(qs.http_server.DEFAULT_PORT, cli_defaults.port);
+    try std.testing.expectEqual(qs.http_server.DEFAULT_PORT, srv_defaults.port);
+    try std.testing.expectEqual(qs.http_server.DEFAULT_MAX_CONNECTIONS, cli_defaults.max_connections);
+    try std.testing.expectEqual(qs.http_server.DEFAULT_MAX_BODY_BYTES, cli_defaults.max_body_bytes);
+
+    const expect_snippets = [_][]const u8{
+        std.fmt.comptimePrint("short ({d}-tok first prompt)", .{qs.bench.SHORT_WARMUP_MAX_TOKENS}),
+        std.fmt.comptimePrint("'{s}' (default)", .{qs.cli.DEFAULT_ENGINE}),
+        std.fmt.comptimePrint("(default: {s})", .{qs.http_server.DEFAULT_HOST}),
+        std.fmt.comptimePrint("(default: {d})", .{qs.http_server.DEFAULT_PORT}),
+        std.fmt.comptimePrint("(default: {d})", .{qs.http_server.DEFAULT_MAX_CONNECTIONS}),
+        std.fmt.comptimePrint("(default: {d})", .{qs.http_server.DEFAULT_MAX_BODY_BYTES}),
+    };
+    for (expect_snippets) |snippet| {
+        try std.testing.expect(std.mem.indexOf(u8, qs.cli.USAGE, snippet) != null);
+    }
+
+    // 2. stream_bridge.MAX_TOP_LOGPROBS reads single owner chat_completions.MAX_CHAT_TOP_LOGPROBS.
+    try std.testing.expectEqual(@as(usize, qs.chat_completions.MAX_CHAT_TOP_LOGPROBS), qs.stream_bridge.MAX_TOP_LOGPROBS);
+
+    // 3. Bound error messages reflect owner constants.
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const chat_bad_type = try qs.chat_completions.parseChatRequest(
+        aa,
+        "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"logprobs\":true,\"top_logprobs\":\"bad\"}",
+        "m",
+        1024,
+        .{},
+    );
+    try std.testing.expectEqualStrings(
+        std.fmt.comptimePrint("'top_logprobs' must be an integer in [0, {d}]", .{qs.chat_completions.MAX_CHAT_TOP_LOGPROBS}),
+        chat_bad_type.err.message,
+    );
+
+    const chat_too_high = try qs.chat_completions.parseChatRequest(
+        aa,
+        std.fmt.comptimePrint(
+            "{{\"model\":\"m\",\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}],\"logprobs\":true,\"top_logprobs\":{d}}}",
+            .{@as(u32, qs.chat_completions.MAX_CHAT_TOP_LOGPROBS) + 1},
+        ),
+        "m",
+        1024,
+        .{},
+    );
+    try std.testing.expectEqualStrings(
+        std.fmt.comptimePrint("'top_logprobs' must be <= {d}", .{qs.chat_completions.MAX_CHAT_TOP_LOGPROBS}),
+        chat_too_high.err.message,
+    );
+
+    const comp_bad_type = try qs.openai.parseCompletionRequest(
+        aa,
+        "{\"model\":\"m\",\"prompt\":\"hi\",\"logprobs\":\"bad\"}",
+        "m",
+        1024,
+        .{},
+    );
+    try std.testing.expectEqualStrings(
+        std.fmt.comptimePrint("'logprobs' must be an integer in [0, {d}]", .{qs.openai.MAX_COMPLETION_LOGPROBS}),
+        comp_bad_type.err.message,
+    );
+
+    const comp_too_high = try qs.openai.parseCompletionRequest(
+        aa,
+        std.fmt.comptimePrint(
+            "{{\"model\":\"m\",\"prompt\":\"hi\",\"logprobs\":{d}}}",
+            .{@as(u32, qs.openai.MAX_COMPLETION_LOGPROBS) + 1},
+        ),
+        "m",
+        1024,
+        .{},
+    );
+    try std.testing.expectEqualStrings(
+        std.fmt.comptimePrint("'logprobs' must be <= {d}", .{qs.openai.MAX_COMPLETION_LOGPROBS}),
+        comp_too_high.err.message,
+    );
+
+    const rep_too_high = try qs.openai.parseCompletionRequest(
+        aa,
+        std.fmt.comptimePrint(
+            "{{\"model\":\"m\",\"prompt\":\"hi\",\"repetition_penalty\":{d}}}",
+            .{@as(u32, @intFromFloat(qs.openai.MAX_REPETITION_PENALTY)) + 1},
+        ),
+        "m",
+        1024,
+        .{},
+    );
+    try std.testing.expectEqualStrings(
+        std.fmt.comptimePrint("'repetition_penalty' must be in (0, {d}]", .{@as(u32, @intFromFloat(qs.openai.MAX_REPETITION_PENALTY))}),
+        rep_too_high.err.message,
+    );
+}

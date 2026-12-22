@@ -14,9 +14,10 @@ const std = @import("std");
 const qe = @import("quickengine");
 const qst = @import("quickstream");
 const diag = @import("diag.zig");
+const chat_completions = @import("chat_completions.zig");
 
 pub const RING_CAPACITY: usize = 1024;
-pub const MAX_TOP_LOGPROBS: usize = 20;
+pub const MAX_TOP_LOGPROBS: usize = chat_completions.MAX_CHAT_TOP_LOGPROBS;
 
 pub const TopLogprobSlot = struct {
     token: u32 = 0,
