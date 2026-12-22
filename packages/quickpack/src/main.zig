@@ -86,10 +86,10 @@ const INIT_ENTRYPOINTS_COMMENT =
     \\# Optional per-endpoint module entrypoints (`qpk resolve [--endpoint <metal|cuda|cpu>]`):
     \\# entrypoints:
     \\#   default:
-    \\#     library: zig-out/lib/libmybackend.dylib
+    \\#     library: zig-out/lib/libquickmetal.dylib
     \\#     symbol: qs_backend_plugin_init_v3
     \\#   metal:
-    \\#     library: zig-out/lib/libmybackend.dylib
+    \\#     library: zig-out/lib/libquickmetal.dylib
     \\#     symbol: qs_backend_plugin_init_v3
     \\#     build: zig build -Doptimize=ReleaseFast
     \\
@@ -1269,7 +1269,7 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer proj_dir.close();
 
     const proj_name = if (m_opt) |*m| m.name else "quicksilver-app";
-    const proj_ver = if (m_opt) |*m| m.version else "0.1.0";
+    const proj_ver: ?[]const u8 = if (m_opt) |*m| m.version else null;
 
     var gate = try publish_gate.publishLicenseGate(allocator, io, .{
         .project_name = proj_name,
@@ -1343,7 +1343,7 @@ fn cmdNotices(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const entries = sel.entries;
 
     const proj_name = if (m_opt) |*m| m.name else "quicksilver-app";
-    const proj_ver = if (m_opt) |*m| m.version else "0.1.0";
+    const proj_ver: ?[]const u8 = if (m_opt) |*m| m.version else null;
     var opened_st = try store.Store.open(allocator, ".", .live);
     defer opened_st.deinit(allocator);
     const st = switch (opened_st) {
@@ -1699,13 +1699,14 @@ fn validatePublishPackage(
         std.debug.print("qpk publish: invalid package.name '{s}'\n", .{m.name});
         return error.InvalidName;
     }
-    if (!m.has_explicit_version) {
+    if (!m.has_explicit_version or m.version == null) {
         std.debug.print("qpk publish: '{s}' must declare explicit package.version\n", .{mpath});
         return error.InvalidVersion;
     }
 
-    const pv = semver.Version.parse(m.version) catch {
-        std.debug.print("qpk publish: invalid SemVer package.version '{s}'\n", .{m.version});
+    const ver_str = m.version.?;
+    const pv = semver.Version.parse(ver_str) catch {
+        std.debug.print("qpk publish: invalid SemVer package.version '{s}'\n", .{ver_str});
         return error.InvalidVersion;
     };
     const target_ver = try pv.formatAlloc(allocator);
@@ -2163,7 +2164,11 @@ fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.list));
     defer lf.deinit();
 
-    std.debug.print("Package: {s}@{s}\n", .{ m.name, m.version });
+    if (m.version) |ver| {
+        std.debug.print("Package: {s}@{s}\n", .{ m.name, ver });
+    } else {
+        std.debug.print("Package: {s}\n", .{m.name});
+    }
     if (m.toolchain) |tc| {
         std.debug.print("Toolchain: quicksilver={s} ({s})\n", .{ tc.quicksilver, tc.repo });
     }

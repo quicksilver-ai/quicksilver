@@ -80,7 +80,7 @@ test "quickpack.yaml: parse sections, nested maps, sequences, JSON flow, comment
     defer m.deinit();
 
     try std.testing.expectEqualStrings("qwen4-serve", m.name);
-    try std.testing.expectEqualStrings("0.3.0", m.version);
+    try std.testing.expectEqualStrings("0.3.0", m.version.?);
     try std.testing.expectEqualStrings("Qwen4 serving stack", m.description.?);
     try std.testing.expectEqualStrings("0.1.0", m.toolchain.?.quicksilver);
     try std.testing.expectEqualStrings("mlx-serve --model $QPK_WEIGHT_QWEN4_HINT4L", m.findScript("serve").?);
@@ -1636,7 +1636,7 @@ test "quickpack.adapter: ROCm/plasm inline adapter, endpoints filter, and YAML r
     try std.testing.expectEqualStrings("cpp", adapted.language.?);
     try std.testing.expectEqualStrings("include/plasm.h", adapted.header.?);
     const synth_m = &adapted.manifest.?;
-    try std.testing.expectEqualStrings("0.9.0", synth_m.version);
+    try std.testing.expectEqualStrings("0.9.0", synth_m.version.?);
     try std.testing.expectEqualStrings("qs_plasm_rdna4_init", synth_m.resolveEntrypoint("rdna4-gfx1201").?.symbol.?);
     try std.testing.expectEqualStrings("qs_plasm_init", synth_m.resolveEntrypoint("hip").?.symbol.?);
     try std.testing.expectEqualStrings("build/libplasm.so", synth_m.resolveEntrypoint("hip").?.library);
@@ -8533,6 +8533,7 @@ test "quickpack.entrypoints (#786): install scan, build command, and qpk run agr
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+    const host_os = if (builtin.os.tag == .macos) "macos" else "linux";
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -8556,9 +8557,9 @@ test "quickpack.entrypoints (#786): install scan, build command, and qpk run agr
         \\  license: MIT
         \\entrypoints:
         \\  metal:
-        \\    library: zig-out/lib/libb{s}
+        \\    library: zig-out/lib/libquickmetal{s}
         \\    symbol: ep786_b_init
-        \\    build: "mkdir -p zig-out/lib && printf '\\177ELF\\000\\000\\000\\000' > zig-out/lib/libb{s}"
+        \\    build: "mkdir -p zig-out/lib && printf '\\177ELF\\000\\000\\000\\000' > zig-out/lib/libquickmetal{s}"
         \\
     , .{ suffix, suffix });
     defer alloc.free(pkg_yaml);
@@ -8575,7 +8576,7 @@ test "quickpack.entrypoints (#786): install scan, build command, and qpk run agr
         \\    path: ./dep_src
         \\    entrypoints:
         \\      default:
-        \\        library: zig-out/lib/liba{s}
+        \\        library: zig-out/lib/libquickcuda{s}
         \\        symbol: ep786_a_init
         \\
     , .{suffix});
@@ -8603,7 +8604,7 @@ test "quickpack.entrypoints (#786): install scan, build command, and qpk run agr
     // 1. Request and grant approval for the build selected on endpoint `metal`.
     var req: approval.Request = .{ .name = "ep786_be" };
     var pre_le = try fetcher.installDepWithOptions(alloc, io, dep, "metal", .{
-        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = host_os, .arch = "arm64" },
         .run_builds = false,
         .request = &req,
         .enforce_approval = true,
@@ -8613,20 +8614,20 @@ test "quickpack.entrypoints (#786): install scan, build command, and qpk run agr
     try std.testing.expect(req.digest != null);
     try approval.check(alloc, io, .{ .quickpack_home = qpk_home }, req.digest.?, true);
 
-    // 2. Run approved install: build produces `libb.<ext>`, and install scan must expect `libb.<ext>`
-    //    (package `metal`), NOT `liba.<ext>` (consumer `default`).
+    // 2. Run approved install: build produces `libquickmetal.<ext>`, and install scan must expect `libquickmetal.<ext>`
+    //    (package `metal`), NOT `libquickcuda.<ext>` (consumer `default`).
     var le = try fetcher.installDepWithOptions(alloc, io, dep, "metal", .{
-        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = host_os, .arch = "arm64" },
         .run_builds = true,
         .enforce_approval = true,
         .home_env = .{ .quickpack_home = qpk_home },
     });
     defer le.deinit(alloc);
 
-    // 3. `loadDepEntrypointAt` and `qpk run` must export the exact same `libb.<ext>` entrypoint.
+    // 3. `loadDepEntrypointAt` and `qpk run` must export the exact same `libquickmetal.<ext>` entrypoint.
     var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, io, dep, ".quickpack/backends/ep786_be", "metal", null)).?;
     defer loaded.deinit(alloc);
-    const expected_rel = try std.fmt.allocPrint(alloc, "zig-out/lib/libb{s}", .{suffix});
+    const expected_rel = try std.fmt.allocPrint(alloc, "zig-out/lib/libquickmetal{s}", .{suffix});
     defer alloc.free(expected_rel);
     try std.testing.expectEqualStrings(expected_rel, loaded.library);
     try std.testing.expectEqualStrings("ep786_b_init", loaded.symbol.?);
@@ -8639,7 +8640,7 @@ test "quickpack.entrypoints (#786): install scan, build command, and qpk run agr
 
     const dump = try std.Io.Dir.cwd().readFileAlloc(io, "dump.env", alloc, .limited(256 * 1024));
     defer alloc.free(dump);
-    const expected_lib_suffix = try std.fmt.allocPrint(alloc, "/.quickpack/backends/ep786_be/zig-out/lib/libb{s}\n", .{suffix});
+    const expected_lib_suffix = try std.fmt.allocPrint(alloc, "/.quickpack/backends/ep786_be/zig-out/lib/libquickmetal{s}\n", .{suffix});
     defer alloc.free(expected_lib_suffix);
     try std.testing.expect(std.mem.indexOf(u8, dump, "QPK_ENTRY_EP786_BE_LIB=") != null);
     try std.testing.expect(std.mem.indexOf(u8, dump, expected_lib_suffix) != null);
@@ -8653,6 +8654,7 @@ test "quickpack.entrypoints (#786): consumer specific override with dep.build_cm
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+    const host_os = if (builtin.os.tag == .macos) "macos" else "linux";
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -8676,9 +8678,9 @@ test "quickpack.entrypoints (#786): consumer specific override with dep.build_cm
         \\  license: MIT
         \\entrypoints:
         \\  metal:
-        \\    library: zig-out/lib/libb{s}
+        \\    library: zig-out/lib/libquickcuda{s}
         \\    symbol: ep786_pkg_metal
-        \\    build: "mkdir -p zig-out/lib && printf '\\177ELF\\000\\000\\000\\000' > zig-out/lib/libb{s}"
+        \\    build: "mkdir -p zig-out/lib && printf '\\177ELF\\000\\000\\000\\000' > zig-out/lib/libquickcuda{s}"
         \\
     , .{ suffix, suffix });
     defer alloc.free(pkg_yaml);
@@ -8693,10 +8695,10 @@ test "quickpack.entrypoints (#786): consumer specific override with dep.build_cm
         \\  ep786_ov:
         \\    source: path
         \\    path: ./dep_src
-        \\    build: "mkdir -p zig-out/lib && printf '\\177ELF\\000\\000\\000\\000' > zig-out/lib/liba{s}"
+        \\    build: "mkdir -p zig-out/lib && printf '\\177ELF\\000\\000\\000\\000' > zig-out/lib/libquickmetal{s}"
         \\    entrypoints:
         \\      metal:
-        \\        library: zig-out/lib/liba{s}
+        \\        library: zig-out/lib/libquickmetal{s}
         \\        symbol: ep786_consumer_metal
         \\
     , .{ suffix, suffix });
@@ -8723,7 +8725,7 @@ test "quickpack.entrypoints (#786): consumer specific override with dep.build_cm
 
     var req: approval.Request = .{ .name = "ep786_ov" };
     var pre_le = try fetcher.installDepWithOptions(alloc, io, dep, "metal", .{
-        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = host_os, .arch = "arm64" },
         .run_builds = false,
         .request = &req,
         .enforce_approval = true,
@@ -8733,10 +8735,10 @@ test "quickpack.entrypoints (#786): consumer specific override with dep.build_cm
     try std.testing.expect(req.digest != null);
     try approval.check(alloc, io, .{ .quickpack_home = qpk_home }, req.digest.?, true);
 
-    // Approved install must execute `dep.build_cmd` (creating `liba.<ext>`), NOT package `metal.build`
-    // (which would create `libb.<ext>` and trip the install scan expecting `liba.<ext>`).
+    // Approved install must execute `dep.build_cmd` (creating `libquickmetal.<ext>`), NOT package `metal.build`
+    // (which would create `libquickcuda.<ext>` and trip the install scan expecting `libquickmetal.<ext>`).
     var le = try fetcher.installDepWithOptions(alloc, io, dep, "metal", .{
-        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = host_os, .arch = "arm64" },
         .run_builds = true,
         .enforce_approval = true,
         .home_env = .{ .quickpack_home = qpk_home },
@@ -8751,7 +8753,7 @@ test "quickpack.entrypoints (#786): consumer specific override with dep.build_cm
 
     const dump = try std.Io.Dir.cwd().readFileAlloc(io, "dump.env", alloc, .limited(256 * 1024));
     defer alloc.free(dump);
-    const expected_lib_suffix = try std.fmt.allocPrint(alloc, "/.quickpack/backends/ep786_ov/zig-out/lib/liba{s}\n", .{suffix});
+    const expected_lib_suffix = try std.fmt.allocPrint(alloc, "/.quickpack/backends/ep786_ov/zig-out/lib/libquickmetal{s}\n", .{suffix});
     defer alloc.free(expected_lib_suffix);
     try std.testing.expect(std.mem.indexOf(u8, dump, expected_lib_suffix) != null);
     try std.testing.expect(std.mem.indexOf(u8, dump, "QPK_ENTRY_EP786_OV_SYMBOL=ep786_consumer_metal\n") != null);
@@ -11314,6 +11316,76 @@ test "#466 (P13): gc pin marker is <slot>/.pin outside hashed store and survives
     try std.testing.expectEqual(@as(usize, 1), rep3.removed);
 }
 
+test "#466 F-P26: missing Manifest.version is null and consumer SemVer range against versionless path dep is refused" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. P26 probe: Manifest without version parses with version == null and omits version on serialize.
+    {
+        var parsed = try manifest.Manifest.parseFromYaml(alloc, "package:\n  name: x\n");
+        defer parsed.deinit();
+        try std.testing.expect(parsed.version == null);
+        const ser = try parsed.serialize(alloc);
+        defer alloc.free(ser);
+        try std.testing.expect(std.mem.indexOf(u8, ser, "version:") == null);
+
+        var def_m = try manifest.Manifest.initDefault(alloc, "x");
+        defer def_m.deinit();
+        try std.testing.expect(def_m.version == null);
+
+        // Notices for a versionless project omit "@0.1.0".
+        const notices_empty = try license.generateNoticesEmpty(alloc, "x", null);
+        defer alloc.free(notices_empty);
+        try std.testing.expect(std.mem.indexOf(u8, notices_empty, "**x**") != null);
+        try std.testing.expect(std.mem.indexOf(u8, notices_empty, "0.1.0") == null);
+    }
+
+    // 2. Consumer SemVer range ^0.1.0 against a versionless path dep is refused.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(cwd);
+    const orig_cwd = try alloc.dupeSentinel(u8, cwd, 0);
+    defer alloc.free(orig_cwd);
+    const root_z = try std.fmt.allocPrintSentinel(alloc, "{s}/.zig-cache/tmp/{s}", .{ cwd, &tmp.sub_path }, 0);
+    defer alloc.free(root_z);
+
+    try tmp.dir.createDirPath(io, "upstream");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "upstream/quickpack.yaml",
+        .data = "package:\n  name: versionless_pkg\n  license: MIT\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "upstream/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    const root_yaml =
+        \\package:
+        \\  name: consumer_app
+        \\libs:
+        \\  versionless_pkg:
+        \\    source: path
+        \\    path: upstream
+        \\    version: "^0.1.0"
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = root_yaml });
+
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(root_z.ptr));
+    defer _ = std.c.chdir(orig_cwd.ptr);
+
+    var m = try manifest.Manifest.parseFromYaml(alloc, root_yaml);
+    defer m.deinit();
+    var lf = manifest.Lockfile.init(alloc);
+    defer lf.deinit();
+    try std.testing.expectError(
+        fetcher.FetchError.VersionResolutionFailed,
+        fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{
+            .target_triple = .{ .backend = "cpu", .os = "macos", .arch = "arm64" },
+        }),
+    );
+}
+
 test "#466 P20: LockEntry.displayVersionAlloc routes through effectiveManifestNoIo and does not fall back on symlinked adapted manifest" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -11363,4 +11435,152 @@ test "#466 P20: LockEntry.displayVersionAlloc routes through effectiveManifestNo
     const sym_v = try entry.displayVersionAlloc(alloc, st);
     if (sym_v) |v| alloc.free(v);
     try std.testing.expect(sym_v == null);
+}
+
+test "#466 F-P21: backend library names share one rule; unloadable refused, helpers still wired" {
+    const backend_catalog = @import("backend_catalog");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const suffix = if (@import("builtin").os.tag == .macos) ".dylib" else ".so";
+    const host_os = if (@import("builtin").os.tag == .macos) "macos" else "linux";
+
+    // Single shared rule check (owned by `backend_catalog`, delegated by `src/backend/registry.zig`).
+    try std.testing.expect(!backend_catalog.isBackendLibFilename("libmybackend.dylib", ".dylib"));
+    try std.testing.expect(!backend_catalog.isBackendLibFilename("libmybackend.so", ".so"));
+    try std.testing.expect(!backend_catalog.isBackendLibFilename("libquickrdna.dylib", ".dylib"));
+    try std.testing.expect(!backend_catalog.isBackendLibFilename("libquickmetal.so", ".dylib"));
+    try std.testing.expect(!backend_catalog.isBackendLibFilename("sub/libquickmetal.dylib", ".dylib"));
+    try std.testing.expect(backend_catalog.isBackendLibFilename("libquickmetal.dylib", ".dylib"));
+    try std.testing.expect(backend_catalog.isBackendLibFilename("libquickcuda.so", ".so"));
+    try std.testing.expectEqual(@as(?backend_catalog.Kind, .cuda), backend_catalog.kindOfLibName("/opt/lib/libquickcuda.so.1.2"));
+    try std.testing.expectEqual(@as(?backend_catalog.Kind, null), backend_catalog.kindOfLibName("libquickcuda.so.1.bad"));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(cwd);
+    const orig_cwd = try alloc.dupeSentinel(u8, cwd, 0);
+    defer alloc.free(orig_cwd);
+    const root_z = try std.fmt.allocPrintSentinel(alloc, "{s}/.zig-cache/tmp/{s}", .{ cwd, &tmp.sub_path }, 0);
+    defer alloc.free(root_z);
+
+    // Case 1: backend package with unloadable entrypoint `libmybackend` -> refused.
+    try tmp.dir.createDirPath(io, "bad_ep/lib");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "bad_ep/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "bad_ep/lib/libmybackend" ++ suffix,
+        .data = "NOT_LOADABLE\n",
+    });
+
+    // Case 2: backend package without entrypoint whose only library is `libmybackend` -> refused.
+    try tmp.dir.createDirPath(io, "bad_noep/lib");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "bad_noep/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "bad_noep/lib/libmybackend" ++ suffix,
+        .data = "NOT_LOADABLE\n",
+    });
+
+    // Case 3: backend package with recognized `libquickmetal` + helper `libhelper` -> accepted & both wired.
+    try tmp.dir.createDirPath(io, "good_be/lib");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "good_be/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "good_be/lib/libquickmetal" ++ suffix,
+        .data = "LOADABLE_BACKEND\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "good_be/lib/libhelper" ++ suffix,
+        .data = "HELPER_PAYLOAD\n",
+    });
+
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(root_z.ptr));
+    defer _ = std.c.chdir(orig_cwd.ptr);
+
+    const triple = manifest.TargetTriple{ .backend = "metal", .os = host_os, .arch = "arm64" };
+
+    // Case 1 fails with UnsupportedBackendLibrary.
+    {
+        const y = try std.fmt.allocPrint(alloc,
+            \\package:
+            \\  name: app1
+            \\  version: 0.1.0
+            \\backends:
+            \\  mybe:
+            \\    source: path
+            \\    path: bad_ep
+            \\    entrypoints:
+            \\      default:
+            \\        library: lib/libmybackend{s}
+            \\
+        , .{suffix});
+        defer alloc.free(y);
+        var m = try manifest.Manifest.parseFromYaml(alloc, y);
+        defer m.deinit();
+        var lf = manifest.Lockfile.init(alloc);
+        defer lf.deinit();
+        try std.testing.expectError(
+            fetcher.FetchError.UnsupportedBackendLibrary,
+            fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "metal", .{ .target_triple = triple }),
+        );
+    }
+
+    // Case 2 fails with UnsupportedBackendLibrary.
+    {
+        const y =
+            \\package:
+            \\  name: app2
+            \\  version: 0.1.0
+            \\backends:
+            \\  mybe_noep:
+            \\    source: path
+            \\    path: bad_noep
+            \\
+        ;
+        var m = try manifest.Manifest.parseFromYaml(alloc, y);
+        defer m.deinit();
+        var lf = manifest.Lockfile.init(alloc);
+        defer lf.deinit();
+        try std.testing.expectError(
+            fetcher.FetchError.UnsupportedBackendLibrary,
+            fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "metal", .{ .target_triple = triple }),
+        );
+    }
+
+    // Case 3 succeeds (including `{ext}` expansion) and wires BOTH libquickmetal and helper libhelper.
+    {
+        const y =
+            \\package:
+            \\  name: app3
+            \\  version: 0.1.0
+            \\backends:
+            \\  goodbe:
+            \\    source: path
+            \\    path: good_be
+            \\    entrypoints:
+            \\      default:
+            \\        library: lib/libquickmetal{ext}
+            \\
+        ;
+        var m = try manifest.Manifest.parseFromYaml(alloc, y);
+        defer m.deinit();
+        var lf = manifest.Lockfile.init(alloc);
+        defer lf.deinit();
+        _ = try fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "metal", .{ .target_triple = triple });
+
+        const wired_main = try std.Io.Dir.cwd().readFileAlloc(io, ".quickpack/backends/libquickmetal" ++ suffix, alloc, .limited(1024));
+        defer alloc.free(wired_main);
+        try std.testing.expectEqualStrings("LOADABLE_BACKEND\n", wired_main);
+
+        const wired_helper = try std.Io.Dir.cwd().readFileAlloc(io, ".quickpack/backends/libhelper" ++ suffix, alloc, .limited(1024));
+        defer alloc.free(wired_helper);
+        try std.testing.expectEqualStrings("HELPER_PAYLOAD\n", wired_helper);
+    }
 }

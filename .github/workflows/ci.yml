@@ -318,7 +318,7 @@ jobs:
           ./zig-out/bin/qquant plans
           ./zig-out/bin/qquant bench
 
-      - name: Quickpack patcher differential suite (main push only)
+      - name: Quickpack patcher differential suite (main push only; full suite runs on every PR in fsopen-linux)
         if: github.event_name == 'push'
         run: |
           zig build qpk-patch-probe
@@ -486,15 +486,16 @@ jobs:
           "$sc_dir/shellcheck-v0.12.0/shellcheck" -x "${sh_files[@]}"
           scripts/ci/run-test scripts/ci/test-run-test.sh
 
-      - name: Run Quickpack Linux tests (`quickpack-test`, recovery, acceptance, projects)
+      - name: Run Quickpack Linux tests (`quickpack-test`, recovery, acceptance, projects, patcher differential)
         run: |
           test "$(zig version)" = 0.17.1
           zig build quickpack-test
-          zig build qpk quickdevice -Doptimize=ReleaseFast
+          zig build qpk quickdevice qpk-patch-probe -Doptimize=ReleaseFast
           scripts/ci/run-test scripts/check-qpk-recovery.sh
           scripts/ci/run-test scripts/check-metal-backend-files.sh
           scripts/ci/run-test scripts/test-qpk-acceptance.sh
           scripts/ci/run-test scripts/test-qpk-projects.sh
+          scripts/ci/run-test scripts/test-qpk-patch-differential.py ./zig-out/bin/qpk-patch-probe
 
       - name: Verify gate-runner receipts
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:fsopen-linux --event "${{ github.event_name }}"

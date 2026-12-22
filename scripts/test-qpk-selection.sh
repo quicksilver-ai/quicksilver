@@ -2545,7 +2545,7 @@ tampered = "".join(out)
 m_text = pathlib.Path(sys.argv[2]).read_text()
 b_path = re.search(r"path: (.+)", m_text).group(1).strip()
 proj = (
-    "schema: 1\npackage:\n  name: g6m22\n  version: 0.1.0\n\nlibs:\n"
+    "schema: 1\npackage:\n  name: g6m22\n\nlibs:\n"
     f"  b:\n    source: path\n    path: {b_path}\n"
     "  x:\n    source: github\n    repo: fixture/g1x\n"
 ).encode()

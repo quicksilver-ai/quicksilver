@@ -3,6 +3,6 @@
 # Status: NOT VERIFIED ON HARDWARE (pending live Strix Halo HSA parity run; gfx1201 is build-and-inspect only).
 # Checked in CI by `qs-kg-validate hsaco` against pinned `llvm-readobj` JSON output of the
 # assembled + linked HSACO code object (both standalone and combined with C++ `.qk.hpp`).
-rel_path	chip	entry	lds_bytes	kernarg_bytes	vgpr_count	wave_size	fp_mode	sgpr_inputs	vgpr_inputs
-kernels/gfx1151/qsa_topk.s	gfx1151	k_qsa_topk	17920	32	80	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
-kernels/gfx1201/qsa_topk.s	gfx1201	k_qsa_topk	17920	32	80	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+rel_path	chip	entry	lds_bytes	kernarg_bytes	vgpr_count	sgpr_count	wave_size	fp_mode	sgpr_inputs	vgpr_inputs
+kernels/gfx1151/qsa_topk.s	gfx1151	k_qsa_topk	17920	32	80	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x
+kernels/gfx1201/qsa_topk.s	gfx1201	k_qsa_topk	17920	32	80	-	32	r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0	kernarg_ptr,wg_id_x	x

@@ -35,6 +35,7 @@ class Collection(unittest.TestCase):
     def gc(self, *args, fail=False):
         result = subprocess.run([QPK, "gc", *args], cwd=self.root, capture_output=True)
         self.assertEqual(result.returncode != 0, fail, result.stderr)
+        return result
 
     def test_chain_pins_and_dry_run(self):
         pinned = self.slot("DDDDDD", "EEEEEE")
@@ -101,14 +102,23 @@ class Collection(unittest.TestCase):
         self.assertEqual((project / ".quickpack/libs/fixture/data").read_text(), "one")
 
     def test_pin_marker_location_and_rollback(self):
-        # store/.pin is inside the hashed store and must NOT protect a slot.
+        # store/.pin is inside the hashed store and must NOT protect a slot;
+        # both --dry-run and real gc print a notice naming the slot and <slot>/.pin.
         store_pinned = self.slot("111111")
         (store_pinned / "store" / ".pin").touch()
         # <slot>/.pin is outside the hashed store and MUST protect the slot and its chain.
         slot_pinned = self.slot("222222", "333333")
         slot_ancestor = self.slot("333333")
         (slot_pinned / ".pin").touch()
-        self.gc()
+        dry = self.gc("--dry-run")
+        dry_err = dry.stderr.decode("utf-8", errors="replace")
+        self.assertIn(".qpk-history/qpk-111111/store/.pin", dry_err)
+        self.assertIn(".qpk-history/qpk-111111/.pin", dry_err)
+        self.assertTrue(store_pinned.exists())
+        real = self.gc()
+        real_err = real.stderr.decode("utf-8", errors="replace")
+        self.assertIn(".qpk-history/qpk-111111/store/.pin", real_err)
+        self.assertIn(".qpk-history/qpk-111111/.pin", real_err)
         self.assertFalse(store_pinned.exists())
         self.assertTrue(slot_pinned.is_dir())
         self.assertTrue(slot_ancestor.is_dir())
