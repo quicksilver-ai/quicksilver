@@ -66,6 +66,34 @@ def load_pinned_zig_version(zon_path: pathlib.Path) -> str:
     return matches[0].strip()
 
 
+HOST_DEPENDENT_COLUMNS = ["kind", "id", "device", "remover"]
+
+
+def load_host_dependent_gpu_tests(path: pathlib.Path) -> set[str]:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"host-dependent TSV missing or not a regular file: {path}")
+    text = path.read_bytes().decode("utf-8")
+    if "\r" in text or not text.endswith("\n") or "\n\n" in text:
+        raise ValueError(f"{path}: lines must end in \\n with no \\r or blank lines")
+    lines = [line for line in text[:-1].split("\n") if not line.startswith("#")]
+    if not lines or lines[0].split("\t") != HOST_DEPENDENT_COLUMNS:
+        raise ValueError(f"{path}: header must be: " + "\t".join(HOST_DEPENDENT_COLUMNS))
+    entries: set[str] = set()
+    for line_no, line in enumerate(lines[1:], start=2):
+        parts = line.split("\t")
+        if len(parts) != len(HOST_DEPENDENT_COLUMNS) or not all(parts):
+            raise ValueError(f"{path}:{line_no}: expected {len(HOST_DEPENDENT_COLUMNS)} non-empty columns")
+        kind, rid, _, _ = parts
+        if kind not in ("parity", "gpu_test"):
+            raise ValueError(f"{path}:{line_no}: unknown kind {kind!r}")
+        if kind != "gpu_test":
+            continue
+        if rid in entries:
+            raise ValueError(f"{path}:{line_no}: duplicate gpu_test entry: {rid!r}")
+        entries.add(rid)
+    return entries
+
+
 def load_allowlist(path: pathlib.Path) -> set[str]:
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"allow-list file missing or not a regular file: {path}")
@@ -365,6 +393,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--binary", required=True, type=pathlib.Path, help="Path to compiled Zig test binary")
     parser.add_argument("--allowlist", type=pathlib.Path, help="Path to skip allow-list file")
     parser.add_argument(
+        "--host-dependent-tsv",
+        type=pathlib.Path,
+        help="Optional path to shared parity-host-dependent.tsv (adds kind=gpu_test rows to allowed skips)",
+    )
+    parser.add_argument(
         "--zig-version-zon",
         type=pathlib.Path,
         default=DEFAULT_ZIG_ZON,
@@ -401,6 +434,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         expected_zig_version = load_pinned_zig_version(args.zig_version_zon)
         allowlist = load_allowlist(args.allowlist) if args.allowlist is not None else set()
+        if args.host_dependent_tsv is not None:
+            host_dep = load_host_dependent_gpu_tests(args.host_dependent_tsv)
+            overlap = allowlist & host_dep
+            if overlap:
+                raise ValueError(
+                    f"duplicate skip entries present in both --allowlist and --host-dependent-tsv: {sorted(overlap)!r}"
+                )
+            allowlist = allowlist | host_dep
         exit_code, summary = run_suite(
             binary=args.binary,
             allowlist=allowlist,

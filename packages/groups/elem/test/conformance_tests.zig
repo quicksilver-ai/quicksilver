@@ -3,7 +3,7 @@
 //! - Every declared entry is unique across all 5 units, matches `kernel void <name>(` in its
 //!   own `.qk.hpp` unit, and routes back to that exact unit via `sourceFor`.
 //! - Every `.qk.hpp` unit's `kernel void` count matches its entry list length (bijection).
-//! - `backends.tsv` declares all 5 units as Metal-only `.precise`.
+//! - `backends.tsv` declares each unit's Metal-only math mode (`.precise` for `qs_elem_reduce_tile`, `.mlx_safe` for the other 4).
 //! - Deleted dead kernels (`qs_elem_softmax_axis_{f32,bf16}`) are absent.
 
 const std = @import("std");
@@ -19,7 +19,7 @@ const UnitSpec = struct {
 const ALL_UNITS = [_]UnitSpec{
     .{
         .rel_path = "kernels/qs_elem_unary_binary.qk.hpp",
-        .math_mode = "precise",
+        .math_mode = "mlx_safe",
         .msl = kg_elem.UNARY_BINARY_MSL,
         .entries = &kg_elem.UNARY_BINARY_ENTRIES,
     },

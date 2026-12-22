@@ -11,6 +11,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 pub const catalog = @import("backend_catalog");
+pub const math_mode = @import("math_mode");
 pub const quickdevice = @import("quickdevice");
 const qs_config = @import("../config.zig");
 const capability = @import("capability");
@@ -206,6 +207,13 @@ pub const DeviceInfo = struct {
             obs.setName(self.name());
         }
         return capability.skuTier(obs);
+    }
+
+    /// Single-owner Apple Silicon Mac chip family (`"M1"`..`"M5"`) delegating strictly to
+    /// `capability.appleChipFamily`. Returns `null` on non-Metal backends.
+    pub fn appleChipFamily(self: DeviceInfo) ?[]const u8 {
+        if (self.backend != .metal) return null;
+        return capability.appleChipFamily(self.observation);
     }
 };
 

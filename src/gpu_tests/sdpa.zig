@@ -1279,6 +1279,14 @@ test "gpu: #667 qs_elem_slice5b gated_delta (3D/4D gates, initial state, mask sk
 }
 
 test "gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, affine + null weight/bias) bit-exact vs Stock MLX 0.33.0" {
+    {
+        var dev = qs.Device.initBackend(.metal) catch |err| return common.handleMissingDevice(err);
+        defer dev.deinit();
+        try common.requireRecordedHostFamily(
+            dev.info,
+            "gpu_tests.sdpa.test.gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, affine + null weight/bias) bit-exact vs Stock MLX 0.33.0",
+        );
+    }
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
@@ -1387,6 +1395,14 @@ test "gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, af
 }
 
 test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_{1,2}_bf16) bit-exact vs Stock MLX 0.33.0" {
+    {
+        var dev = qs.Device.initBackend(.metal) catch |err| return common.handleMissingDevice(err);
+        defer dev.deinit();
+        try common.requireRecordedHostFamily(
+            dev.info,
+            "gpu_tests.sdpa.test.gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_{1,2}_bf16) bit-exact vs Stock MLX 0.33.0",
+        );
+    }
     const m = qs.mlx;
     defer {
         m.shutdown();
@@ -1562,6 +1578,167 @@ test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&out, qa, ka, va, scale, "causal", null_arr, sa, false, s));
         try std.testing.expectEqualSlices(u16, &elem_slice5b_mlx_sdpa2_bf16, try elemSlice5bReadBf16(out, 512));
     }
+}
+
+test "gpu: #667 qs_elem_slice5b masked SDPA fast_lossless (qs_sdpa_masked_bf16) f64 reference" {
+    // Runs unconditionally on every Metal GPU (including CI Macs where recorded-M5 tables skip)
+    // to verify the fast_lossless kernel `qs_sdpa_masked_bf16` (additive array mask + -inf tail
+    // + attention sinks) against an independent host f64 reference with analytical BF16 floors.
+    const m = qs.mlx;
+    m.shutdown();
+    qs.types.setMathOrder(.fast_lossless);
+    defer {
+        m.shutdown();
+        qs.types.setMathOrder(null);
+    }
+
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return common.handleMissingDevice(err);
+    defer ctx.deinit();
+
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d5b_0101 });
+    defer case.deinit();
+
+    const d = try case.dims(.{ .B = 2, .HQ = 6, .HKV = 3, .SQ = 5, .SK = 19, .D = 64 });
+    const B: usize = @intCast(d.B);
+    const HQ: usize = @intCast(d.HQ);
+    const HKV: usize = @intCast(d.HKV);
+    const SQ: usize = @intCast(d.SQ);
+    const SK: usize = @intCast(d.SK);
+    const D: usize = @intCast(d.D);
+    const gqa: usize = HQ / HKV;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+
+    const q = try case.mlxInput("q", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.D }, .{});
+    const k = try case.mlxInput("k", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{});
+    const v = try case.mlxInput("v", .bfloat16, &.{ d.B, d.HKV, d.SK, d.D }, .{});
+
+    const mask_len = B * HQ * SQ * SK;
+    const mask_bf = try std.testing.allocator.alloc(u16, mask_len);
+    defer std.testing.allocator.free(mask_bf);
+    var mask_rng = test_operands.Rng.init(0x5d5b_0102);
+    for (0..B) |b| for (0..HQ) |hq| for (0..SQ) |sq| for (0..SK) |sk| {
+        const idx = (((b * HQ + hq) * SQ + sq) * SK) + sk;
+        mask_bf[idx] = if (sk > 11 + sq) 0xFF80 else qs.f32ToBf16(0.6 * mask_rng.nextUnitF32());
+    };
+    const mask = try case.mlxInput("mask", .bfloat16, &.{ d.B, d.HQ, d.SQ, d.SK }, .{
+        .set = .{ .literal_u16 = mask_bf },
+    });
+
+    const sinks_bf = [_]u16{
+        qs.f32ToBf16(1.6),
+        qs.f32ToBf16(2.35),
+        qs.f32ToBf16(2.9),
+        qs.f32ToBf16(1.95),
+        qs.f32ToBf16(3.25),
+        qs.f32ToBf16(2.5),
+    };
+    const sinks = try case.mlxInput("sinks", .bfloat16, &.{d.HQ}, .{
+        .set = .{ .literal_u16 = &sinks_bf },
+    });
+
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const null_arr = m.mlx_array_new();
+    defer _ = m.mlx_array_free(null_arr);
+
+    const q_s = try q.logical(u16);
+    const k_s = try k.logical(u16);
+    const v_s = try v.logical(u16);
+    const total = B * HQ * SQ * D;
+    const scores = try std.testing.allocator.alloc(f64, SK);
+    defer std.testing.allocator.free(scores);
+
+    for ([_]bool{ true, false }) |with_sinks| {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(
+            @as(c_int, 0),
+            m.mlx_fast_scaled_dot_product_attention(
+                &out,
+                q.mlx_arr.?,
+                k.mlx_arr.?,
+                v.mlx_arr.?,
+                scale,
+                "array",
+                mask.mlx_arr.?,
+                if (with_sinks) sinks.mlx_arr.? else null_arr,
+                false,
+                s,
+            ),
+        );
+        const got = try elemSlice5bReadBf16(out, total);
+        const scale_f64: f64 = scale;
+
+        for (0..B) |b| for (0..HQ) |hq| {
+            const hkv = hq / gqa;
+            const sink_f64: f64 = qs.bf16ToF32(sinks_bf[hq]);
+            for (0..SQ) |sq| {
+                var m_max: f64 = if (with_sinks) sink_f64 else -std.math.inf(f64);
+                var dot_sum_max: f64 = 0.0;
+                const q_base = ((b * HQ + hq) * SQ + sq) * D;
+                const m_base = ((b * HQ + hq) * SQ + sq) * SK;
+                for (0..SK) |sk| {
+                    const mv: f64 = qs.bf16ToF32(mask_bf[m_base + sk]);
+                    if (std.math.isNegativeInf(mv)) {
+                        scores[sk] = -std.math.inf(f64);
+                        continue;
+                    }
+                    var dot: f64 = 0.0;
+                    var dot_abs: f64 = 0.0;
+                    const k_base = ((b * HKV + hkv) * SK + sk) * D;
+                    for (0..D) |di| {
+                        const qv: f64 = qs.bf16ToF32(q_s[q_base + di]);
+                        const kv: f64 = qs.bf16ToF32(k_s[k_base + di]);
+                        dot += qv * kv;
+                        dot_abs += @abs(qv * kv);
+                    }
+                    if (dot_abs > dot_sum_max) dot_sum_max = dot_abs;
+                    scores[sk] = dot * scale_f64 + mv;
+                    if (scores[sk] > m_max) m_max = scores[sk];
+                }
+                var l_sum: f64 = if (with_sinks) @exp(sink_f64 - m_max) else 0.0;
+                for (0..SK) |sk| {
+                    if (std.math.isNegativeInf(scores[sk])) {
+                        scores[sk] = 0.0;
+                    } else {
+                        scores[sk] = @exp(scores[sk] - m_max);
+                        l_sum += scores[sk];
+                    }
+                }
+                const o_base = ((b * HQ + hq) * SQ + sq) * D;
+                for (0..D) |di| {
+                    var acc: f64 = 0.0;
+                    var sum_abs_v: f64 = 0.0;
+                    var max_abs_v: f64 = 0.0;
+                    for (0..SK) |sk| {
+                        const v_base = ((b * HKV + hkv) * SK + sk) * D;
+                        const vv: f64 = qs.bf16ToF32(v_s[v_base + di]);
+                        acc += (scores[sk] / l_sum) * vv;
+                        const av = @abs(vv);
+                        sum_abs_v += av;
+                        if (av > max_abs_v) max_abs_v = av;
+                    }
+                    const want_f: f32 = qs.bf16ToF32(qs.f32ToBf16(@floatCast(acc)));
+                    const got_f: f32 = qs.bf16ToF32(got[o_base + di]);
+                    const floor = test_operands.attentionWeightsFloor(
+                        SK + @intFromBool(with_sinks),
+                        D,
+                        scale,
+                        dot_sum_max,
+                        sum_abs_v,
+                        0.0,
+                        max_abs_v,
+                        false,
+                    );
+                    const tol = @max(floor, test_operands.BF16_1ULP_REL * @abs(want_f));
+                    try std.testing.expect(std.math.isFinite(got_f));
+                    try std.testing.expect(@abs(got_f - want_f) <= tol);
+                }
+            }
+        };
+    }
+
+    try case.finish();
 }
 
 test "gpu: Wave 5 denseSdpaBf16 (B=1, HQ=16, HKV=2, SQ=15, SK=15, D=256 causal) MathOrder fast_lossless & mlx parity + 0-ULP determinism" {

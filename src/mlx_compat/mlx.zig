@@ -4469,7 +4469,7 @@ fn getElemPso(dev: ext.Device, cache: *ext.PipelineCache, fn_name_z: [:0]const u
     const bundle: ext.KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = u.source,
-        .math_mode = root.metal_mode.toRuntime(u.modes[0]),
+        .math_mode = u.modes[0],
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -9508,15 +9508,31 @@ fn runReduceAxis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, op:
         return 0;
     }
 
-    // Fast path via Lane 0C `ext.ops.reduceAxis` (1-thread unrolled path for reduce_len <= 32, 256T tree for > 32)
+    // Fast path via Lane 0C `ext.ops.reduceAxisWithScratch` (allocates scratch when Stock MLX
+    // `all_2pass` spreads Pass 1 across `128`/`4096` threadgroups).
     if (op <= 4 and (work_dt == .bfloat16 or work_dt == .float32 or (work_dt == .int32 and op != 4))) {
         const rop: ext.ops.ReduceOp = @enumFromInt(op);
+        const ctx_r = getContext() catch return -1;
+        const out_spec: OutputSpec = .{ .dims = out_dims[0..out_nd], .dt = work_dt };
+        const out_tmp = ext.Tensor.initContiguous(null, 0, null, out_dims[0..out_nd], work_dt) catch return -1;
+        const scratch_elems = ext.ops.reduceAxisScratchElems(ctx_r.dev, src.metaTensor(), out_tmp, ax, rop) catch 0;
         const RunnerFastRed = struct {
             fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, ax_u: usize, r_op: ext.ops.ReduceOp) ext.Error!void {
-                return ext.ops.reduceAxis(ctx.dev, &ctx.pipelines, enc, st, outs[0].outputTensor(), ax_u, r_op);
+                const ot = if (outs.len == 2) outs[1].outputTensor() else outs[0].outputTensor();
+                const sc: ?ext.Tensor = if (outs.len == 2) outs[0].outputTensor() else null;
+                return ext.ops.reduceAxisWithScratch(ctx.dev, &ctx.pipelines, enc, st, ot, ax_u, r_op, sc);
             }
         };
-        const out = encodeOpAlloc1(&.{src}, .{ .dims = out_dims[0..out_nd], .dt = work_dt }, RunnerFastRed.run, .{ (src.gpuTensor() catch return -1), ax, rop }) catch return -1;
+        const st = src.gpuTensor() catch return -1;
+        const out: *ArrayBox = if (scratch_elems > 0) blk_sc: {
+            const s_dims = [_]i32{@intCast(scratch_elems)};
+            const outs = encodeOpAllocN(2, &.{src}, .{
+                .{ .dims = &s_dims, .dt = work_dt },
+                out_spec,
+            }, RunnerFastRed.run, .{ st, ax, rop }) catch return -1;
+            outs[0].release();
+            break :blk_sc outs[1];
+        } else encodeOpAlloc1(&.{src}, out_spec, RunnerFastRed.run, .{ st, ax, rop }) catch return -1;
         defer out.release();
         if (work_dt != out_dt) {
             const final_out = castBox(out, out_dt) catch return -1;

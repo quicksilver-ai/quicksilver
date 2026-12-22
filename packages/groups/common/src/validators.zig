@@ -477,7 +477,7 @@ pub fn compileSmokeMetallibForTest(
     defer allocator.free(inc_arg);
 
     const comp_res = try std.process.run(allocator, io, .{
-        .argv = &.{ tc.metal_path, "-x", "metal", "-std=metal3.2", "-O2", "-fmetal-math-mode=safe", "-DQS_REQUIRE_PRECISE=1", inc_arg, "-c", src_path, "-o", air_path },
+        .argv = &.{ tc.metal_path, "-x", "metal", "-std=metal3.2", "-O2", "-fmetal-math-mode=safe", "-fmetal-math-fp32-functions=precise", "-DQS_REQUIRE_PRECISE=1", inc_arg, "-c", src_path, "-o", air_path },
         .stdout_limit = .limited(64 * 1024),
         .stderr_limit = .limited(64 * 1024),
     });

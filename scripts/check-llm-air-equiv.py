@@ -129,27 +129,37 @@ def compile_to_air_ll(
     tmpdir: str,
     tag: str,
     std: str = "metal3.2",
-    extra_defines: list[str] | None = None,
+    math_mode: str = "precise",
 ) -> str:
-    src_path = os.path.join(tmpdir, f"{tag}_{std}.metal")
-    ll_path = os.path.join(tmpdir, f"{tag}_{std}.ll")
+    src_path = os.path.join(tmpdir, f"{tag}_{std}_{math_mode}.metal")
+    ll_path = os.path.join(tmpdir, f"{tag}_{std}_{math_mode}.ll")
     with open(src_path, "w", encoding="utf-8") as f:
         f.write(msl_src)
+    # Match `src/backend/math_mode.zig` `spec(mode, .metal_cli)` exactly.
+    mode_flags = {
+        "precise": ["-fmetal-math-mode=safe", "-fmetal-math-fp32-functions=precise", "-DQS_REQUIRE_PRECISE=1"],
+        "mlx_safe": ["-fmetal-math-mode=safe", "-fmetal-math-fp32-functions=fast", "-DQS_REQUIRE_PRECISE=1", "-DQS_FP_CONTRACT_ON=1"],
+        "fast": ["-fmetal-math-mode=fast", "-fmetal-math-fp32-functions=fast", "-DQS_FAST_MATH=1"],
+    }
+    if math_mode not in mode_flags:
+        raise ValueError(f"unsupported math_mode '{math_mode}' (relaxed is deleted)")
     cmd = [
         "xcrun",
         "-sdk",
         "macosx",
         "metal",
         f"-std={std}",
-        "-fno-fast-math",
-        "-DQS_REQUIRE_PRECISE=1",
+        *mode_flags[math_mode],
+        "-O2",
+        "-S",
+        "-emit-llvm",
+        src_path,
+        "-o",
+        ll_path,
     ]
-    if extra_defines:
-        cmd.extend(extra_defines)
-    cmd.extend(["-O2", "-S", "-emit-llvm", src_path, "-o", ll_path])
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
-        raise RuntimeError(f"metal compile ({std}) failed for {tag}:\n{res.stderr}")
+        raise RuntimeError(f"metal compile ({std}, {math_mode}) failed for {tag}:\n{res.stderr}")
     return read_text(ll_path)
 
 
@@ -354,6 +364,7 @@ def extract_compile_tuple(
     metal_m_src: str,
     dispatch_fn: str,
     manifest_modes: dict[str, str] | None = None,
+    metal_units_src: str | None = None,
 ) -> dict:
     body = extract_zig_fn_body(zig_src, dispatch_fn)
     pm = re.search(r"(getLlmPso|getGroupLlmPso|getGroupLlmTranscendentalPso)\(", body)
@@ -380,9 +391,21 @@ def extract_compile_tuple(
                 rf"\.{re.escape(declared)}\s*=>\s*(?:if\s*\([^)]*==\s*\.metal\)\s*)?\.([a-zA-Z0-9_]+)",
                 rbody,
             )
-            if not arm_m:
-                raise KeyError(f"resolveGroupMathMode arm for .{declared} not found")
-            return arm_m.group(1)
+            if arm_m:
+                return arm_m.group(1)
+            # Post-#520 MM-1: resolveGroupMathMode delegates to metal_units.llmUnitMathMode.
+            if "metal_units.llmUnitMathMode(" in rbody:
+                if not metal_units_src:
+                    raise KeyError("resolveGroupMathMode delegates to metal_units.llmUnitMathMode, but src/metal_units.zig was not loaded")
+                mu_body = extract_zig_fn_body(metal_units_src, "llmUnitMathMode")
+                mu_arm = re.search(
+                    rf"\.{re.escape(declared)}\s*=>\s*(?:if\s*\([^)]*\)\s*)?\.([a-zA-Z0-9_]+)",
+                    mu_body,
+                )
+                if mu_arm:
+                    return mu_arm.group(1)
+                raise KeyError(f"metal_units.llmUnitMathMode arm for .{declared} not found")
+            raise KeyError(f"resolveGroupMathMode arm for .{declared} not found")
         return None
 
     math_mode = parse_mode(helper_body)
@@ -400,23 +423,21 @@ def extract_compile_tuple(
     pso_opts = re.sub(r"\s+", " ", pso_opts_m.group(1).strip()) if pso_opts_m else "unknown"
     pso_helper = pm.group(1) if pm else "direct"
     if math_mode == "precise":
-        mtl_math = "MTLMathModeSafe(fastMath=NO)"
+        mtl_math = "MTLMathModeSafe(fp32=Precise)"
         macros = "QS_REQUIRE_PRECISE=1"
         # Raw `qs_llm.metal` (getLlmPso) has no qs_kernel.h `#pragma STDC FP_CONTRACT OFF`,
         # so MTLMathModeSafe defaults to FP contraction ON; qs_kernel.h units default to OFF.
         fp_contract = "default(ON)" if pso_helper == "getLlmPso" else "OFF"
     elif math_mode == "mlx_safe":
-        mtl_math = "MTLMathModeSafe(fastMath=NO)"
+        mtl_math = "MTLMathModeSafe(fp32=Fast)"
         macros = "QS_REQUIRE_PRECISE=1,QS_FP_CONTRACT_ON=1"
         fp_contract = "ON"
-    elif math_mode == "relaxed":
-        mtl_math = "MTLMathModeRelaxed(fastMath=NO)"
-        macros = "none"
-        fp_contract = "ON"
-    else:
-        mtl_math = "MTLMathModeFast(fastMath=YES)"
+    elif math_mode == "fast":
+        mtl_math = "MTLMathModeFast(fp32=Fast)"
         macros = "QS_FAST_MATH=1"
         fp_contract = "ON"
+    else:
+        raise ValueError(f"unsupported math_mode '{math_mode}' (relaxed is deleted)")
     return {
         "math_mode": math_mode,
         "lang_ver": lang_ver,
@@ -663,6 +684,9 @@ def main() -> int:
 
         base_host_zig = git_show(args.repo_root, baseline_sha, "src/ext/llm.zig")
         cand_host_zig = read_text(os.path.join(args.repo_root, "src/ext/llm.zig"))
+        base_metal_units = git_show_optional(args.repo_root, baseline_sha, "src/metal_units.zig")
+        cand_metal_units_path = os.path.join(args.repo_root, "src/metal_units.zig")
+        cand_metal_units = read_text(cand_metal_units_path) if os.path.isfile(cand_metal_units_path) else None
         base_metal_m = git_show(args.repo_root, baseline_sha, "src/c/qs_metal.m")
         cand_metal_m = read_text(os.path.join(args.repo_root, "src/c/qs_metal.m"))
         base_backends_tsv = git_show_optional(args.repo_root, baseline_sha, "packages/groups/llm/backends.tsv")
@@ -696,30 +720,30 @@ def main() -> int:
 
         for unit, fn_name in parsed_kernels:
             base_tag, raw_base_msl = unit_baseline_msl[unit]
-            base_defines: list[str] = []
-            cand_defines: list[str] = []
+            base_mode = "precise"
+            cand_mode = "precise"
             if fn_name in KERNEL_TO_HOST_DISPATCH:
                 dfn_pre, _ = KERNEL_TO_HOST_DISPATCH[fn_name]
-                if extract_compile_tuple(cand_host_zig, cand_metal_m, dfn_pre, cand_manifest_modes)["math_mode"] == "mlx_safe":
-                    cand_defines = ["-DQS_FP_CONTRACT_ON=1"]
-                if (
-                    '#include "qs_kernel.h"' in raw_base_msl
-                    and extract_compile_tuple(base_host_zig, base_metal_m, dfn_pre, base_manifest_modes)["math_mode"] == "mlx_safe"
-                ):
-                    base_defines = ["-DQS_FP_CONTRACT_ON=1"]
-            base_key = (base_tag, tuple(base_defines))
-            unit_key = (unit, tuple(cand_defines))
+                cand_mode = extract_compile_tuple(
+                    cand_host_zig, cand_metal_m, dfn_pre, cand_manifest_modes, cand_metal_units
+                )["math_mode"]
+                if '#include "qs_kernel.h"' in raw_base_msl:
+                    base_mode = extract_compile_tuple(
+                        base_host_zig, base_metal_m, dfn_pre, base_manifest_modes, base_metal_units
+                    )["math_mode"]
+            base_key = (base_tag, (base_mode,))
+            unit_key = (unit, (cand_mode,))
             for std in stds:
                 if (base_key[0], base_key[1], std) not in compiled_baselines:
                     b_msl = assemble_portable(base_hdr_src, raw_base_msl) if '#include "qs_kernel.h"' in raw_base_msl else raw_base_msl
                     compiled_baselines[(base_key[0], base_key[1], std)] = compile_to_air_ll(
-                        b_msl, tmp, f"{base_tag}_{len(base_defines)}", std=std, extra_defines=base_defines
+                        b_msl, tmp, f"{base_tag}_{base_mode}", std=std, math_mode=base_mode
                     )
                 if (unit_key, std) not in compiled_units:
                     unit_src = read_text(unit_paths[unit])
                     msl = assemble_portable(hdr_src, unit_src) if '#include "qs_kernel.h"' in unit_src else unit_src
                     compiled_units[(unit_key, std)] = compile_to_air_ll(
-                        msl, tmp, f"{unit}_{len(cand_defines)}", std=std, extra_defines=cand_defines
+                        msl, tmp, f"{unit}_{cand_mode}", std=std, math_mode=cand_mode
                     )
 
             ok = True
@@ -747,8 +771,12 @@ def main() -> int:
                 # Compare launch geometry ignoring pso_helper name (getLlmPso -> getGroupLlm*Pso).
                 cand_l_cmp = {k: v for k, v in cand_launch.items() if k != "pso_helper"}
                 base_l_cmp = {k: v for k, v in base_launch.items() if k != "pso_helper"}
-                cand_compile = extract_compile_tuple(cand_host_zig, cand_metal_m, dfn, cand_manifest_modes)
-                base_compile = extract_compile_tuple(base_host_zig, base_metal_m, dfn, base_manifest_modes)
+                cand_compile = extract_compile_tuple(
+                    cand_host_zig, cand_metal_m, dfn, cand_manifest_modes, cand_metal_units
+                )
+                base_compile = extract_compile_tuple(
+                    base_host_zig, base_metal_m, dfn, base_manifest_modes, base_metal_units
+                )
                 extra_info = f" | {format_launch(cand_launch)} | {format_compile(cand_compile)}"
                 if base_l_cmp != cand_l_cmp:
                     all_ok = False

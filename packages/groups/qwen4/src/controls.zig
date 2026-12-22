@@ -1992,8 +1992,9 @@ comptime {
 
 // ── Generated DAG Fusion Candidates (`qs_fusion_generated`) ──────────────────
 
-// Comptime proof (R1): every generated DAG candidate consumed by `packages/groups/qwen4`
-// MUST resolve to `KernelGroup.qwen4` (and therefore `.mlx_safe` via `contract.groupMathMode`).
+// Comptime proof (R1 / #520 MM-1): every generated NAX INT8 DAG candidate consumed by
+// `packages/groups/qwen4` carries the single canonical `KernelGroup.nax_int8` tag and resolves
+// to `MathMode.mlx_safe` via `math_mode.groupMathMode`.
 comptime {
     const qwen4_candidate_ids = [_][]const u8{
         "nax_gemm_i8_narrow_m16_bn32_xsbm_bf16",
@@ -2013,8 +2014,8 @@ comptime {
         "nax_gemm_i8_swiglu_fwht_quant_i1024_k2048",
     };
     for (qwen4_candidate_ids) |rid| {
-        if (kg_nax_int8.graphs.graphGroup(rid) != .qwen4) {
-            @compileError("qwen4 candidate graph must have KernelGroup.qwen4: " ++ rid);
+        if (kg_nax_int8.graphs.graphGroup(rid) != .nax_int8) {
+            @compileError("nax_int8 candidate graph must have KernelGroup.nax_int8: " ++ rid);
         }
     }
     const gen_groups = [_]kg_fusion.contract.KernelGroup{
@@ -2036,7 +2037,7 @@ comptime {
         fusion_gen.nax_gemm_i8_swiglu_fwht_quant_i1024_k2048_metal_group,
     };
     for (gen_groups) |grp| {
-        if (grp != .qwen4) @compileError("generated qwen4 candidate must emit KernelGroup.qwen4");
+        if (grp != .nax_int8) @compileError("generated nax_int8 candidate must emit KernelGroup.nax_int8");
     }
     const gen_modes = [_]qs.MathMode{
         fusion_gen.nax_gemm_i8_narrow_m16_bn32_xsbm_bf16_metal_math_mode,
