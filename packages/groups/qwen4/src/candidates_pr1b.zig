@@ -11,6 +11,7 @@ const qs = @import("quicksilver");
 const kg_fusion = @import("quickgroup_fusion");
 const g = kg_fusion.graphs;
 const fgen = @import("qs_fusion_generated");
+const ctl = @import("controls.zig");
 
 
 // Comptime proof (R1): every PR 1b generated DAG candidate consumed by `packages/groups/qwen4`
@@ -219,6 +220,7 @@ pub fn launchEpi01(
     q_stride: i32,
 ) !void {
     try validateEpi01Shape(h_count, m_rows, q_stride);
+    const ticket = (try ctl.validateDagKernel(fgen.epi01_attn_gate_mul_rot_metal_fn, &.{ attn_out, q_proj }, &.{x_rot})).ticket();
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fgen.epi01_attn_gate_mul_rot_metal_fn,
         .msl_source = fgen.epi01_attn_gate_mul_rot_metal_msl,
@@ -229,12 +231,12 @@ pub fn launchEpi01(
         .h_count = @intCast(h_count),
         .q_stride = @intCast(q_stride),
     };
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(attn_out, bufSlot(g.graph_epi01_attn_gate_mul_rot.single, "attn_out"));
     try enc.setTensorReadOnly(q_proj, bufSlot(g.graph_epi01_attn_gate_mul_rot.single, "q_proj"));
     try enc.setTensor(x_rot, bufSlot(g.graph_epi01_attn_gate_mul_rot.single, "x_rot"));
     try enc.setValue(g.Epi01AttnGateMulRotParams, &p, paramsSlot(g.graph_epi01_attn_gate_mul_rot.single));
-    try enc.dispatchThreadgroups(.{ @intCast(h_count), @intCast(m_rows), 1 }, .{ 32, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ @intCast(h_count), @intCast(m_rows), 1 }, .{ 32, 1, 1 });
 }
 
 // ── 2. ATT-02: qsaPrepIdxQ (`graph_att02_idx_q_norm_rope`) ───────────────────
@@ -256,6 +258,7 @@ pub fn launchAtt02(
     qk_stride: u32,
 ) !void {
     try validateAtt02Shape(n_q, rope_dims, qk_stride);
+    const ticket = (try ctl.validateDagKernel(fgen.att02_idx_q_norm_rope_metal_fn, &.{ q_norm, pos, qk }, &.{out})).ticket();
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fgen.att02_idx_q_norm_rope_metal_fn,
         .msl_source = fgen.att02_idx_q_norm_rope_metal_msl,
@@ -270,13 +273,13 @@ pub fn launchAtt02(
         .eps = eps,
         .qk_stride = qk_stride,
     };
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(q_norm, bufSlot(g.graph_att02_idx_q_norm_rope.single, "q_norm"));
     try enc.setTensorReadOnly(pos, bufSlot(g.graph_att02_idx_q_norm_rope.single, "pos_arr"));
     try enc.setTensorReadOnly(qk, bufSlot(g.graph_att02_idx_q_norm_rope.single, "qk_in"));
     try enc.setTensor(out, bufSlot(g.graph_att02_idx_q_norm_rope.single, "idx_q_out"));
     try enc.setValue(g.Att02IdxQNormRopeParams, &p, paramsSlot(g.graph_att02_idx_q_norm_rope.single));
-    try enc.dispatchThreadgroups(.{ @intCast(n_q), 1, 1 }, .{ 128, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ @intCast(n_q), 1, 1 }, .{ 128, 1, 1 });
 }
 
 // ── 3. ATT-04: qsaQuantPooledK (`graph_att04_row_quant_i8`) ──────────────────
@@ -292,6 +295,7 @@ pub fn launchAtt04(
     eps: f32,
 ) !void {
     try validateAtt04Shape(num_blk);
+    const ticket = (try ctl.validateDagKernel(fgen.att04_row_quant_i8_metal_fn, &.{pooled_k}, &.{ scales_out, q_out })).ticket();
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fgen.att04_row_quant_i8_metal_fn,
         .msl_source = fgen.att04_row_quant_i8_metal_msl,
@@ -304,12 +308,12 @@ pub fn launchAtt04(
     };
     const sg: u32 = 8;
     const tgs: u32 = (@as(u32, @intCast(num_blk)) + sg - 1) / sg;
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensor(scales_out, bufSlot(g.graph_att04_row_quant_i8.single, "scales"));
     try enc.setTensorReadOnly(pooled_k, bufSlot(g.graph_att04_row_quant_i8.single, "x_in"));
     try enc.setTensor(q_out, bufSlot(g.graph_att04_row_quant_i8.single, "q_out"));
     try enc.setValue(g.Att04RowQuantI8Params, &p, paramsSlot(g.graph_att04_row_quant_i8.single));
-    try enc.dispatchThreadgroups(.{ tgs, 1, 1 }, .{ sg * 32, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ tgs, 1, 1 }, .{ sg * 32, 1, 1 });
 }
 
 // ── 4. DRF-04: q4dflash2Swiglu (`graph_drf04_swiglu`) ────────────────────────
@@ -324,6 +328,7 @@ pub fn launchDrf04(
     inter: i32,
 ) !void {
     const total: u32 = try validateDrf04Shape(b_len, inter);
+    const ticket = (try ctl.validateDagKernel(fgen.drf04_swiglu_metal_fn, &.{gu}, &.{act})).ticket();
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fgen.drf04_swiglu_metal_fn,
         .msl_source = fgen.drf04_swiglu_metal_msl,
@@ -333,11 +338,11 @@ pub fn launchDrf04(
         .total_elems = total,
         .inter = @intCast(inter),
     };
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(gu, bufSlot(g.graph_drf04_swiglu.single, "gu"));
     try enc.setTensor(act, bufSlot(g.graph_drf04_swiglu.single, "act"));
     try enc.setValue(g.Drf04SwigluParams, &p, paramsSlot(g.graph_drf04_swiglu.single));
-    try enc.dispatchThreadgroups(.{ (total + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ (total + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
 }
 
 // ── 5. DRF-05: q4dflash2QkvNormRope (`graph_drf05_qkv_norm_rope`) ────────────
@@ -362,6 +367,7 @@ pub fn launchDrf05(
     log_theta: f32,
 ) !void {
     try validateHeadNormRopeShape(batch, q_len, hq, hkv, head_dim);
+    const ticket = (try ctl.validateDagKernel(fgen.drf05_qkv_norm_rope_metal_fn, &.{ q_norm, k_norm, pos_arr, qkv }, &.{ q_out, k_out, v_out })).ticket();
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fgen.drf05_qkv_norm_rope_metal_fn,
         .msl_source = fgen.drf05_qkv_norm_rope_metal_msl,
@@ -378,7 +384,7 @@ pub fn launchDrf05(
         .log_theta = log_theta,
     };
     const nh: u32 = @intCast(hq + 2 * hkv);
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(q_norm, bufSlot(g.graph_drf05_qkv_norm_rope.single, "q_norm"));
     try enc.setTensorReadOnly(k_norm, bufSlot(g.graph_drf05_qkv_norm_rope.single, "k_norm"));
     try enc.setTensorReadOnly(pos_arr, bufSlot(g.graph_drf05_qkv_norm_rope.single, "pos_arr"));
@@ -387,7 +393,7 @@ pub fn launchDrf05(
     try enc.setTensor(k_out, bufSlot(g.graph_drf05_qkv_norm_rope.single, "k_out"));
     try enc.setTensor(v_out, bufSlot(g.graph_drf05_qkv_norm_rope.single, "v_out"));
     try enc.setValue(g.Drf05QkvNormRopeParams, &p, paramsSlot(g.graph_drf05_qkv_norm_rope.single));
-    try enc.dispatchThreadgroups(.{ 1, @intCast(q_len), @as(u32, @intCast(batch)) * nh }, .{ 32, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ 1, @intCast(q_len), @as(u32, @intCast(batch)) * nh }, .{ 32, 1, 1 });
 }
 
 // ── 6. DRF-06: q4dflash2KvNormRopeRing (split, unified, ring_write_inplace) ──
@@ -409,6 +415,7 @@ pub fn launchDrf06Split(
     log_theta: f32,
 ) !void {
     try validateHeadNormRopeShape(1, b_len, 0, hkv, head_dim);
+    const ticket = (try ctl.validateDagKernel(fgen.drf06_kv_norm_rope_split_metal_fn, &.{ k_norm, pos_arr, kv }, &.{ k_out, v_out })).ticket();
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fgen.drf06_kv_norm_rope_split_metal_fn,
         .msl_source = fgen.drf06_kv_norm_rope_split_metal_msl,
@@ -424,7 +431,7 @@ pub fn launchDrf06Split(
         .eps = eps,
         .log_theta = log_theta,
     };
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(k_norm, bufSlot(g.graph_drf06_kv_norm_rope_split.single, "q_norm"));
     try enc.setTensorReadOnly(k_norm, bufSlot(g.graph_drf06_kv_norm_rope_split.single, "k_norm"));
     try enc.setTensorReadOnly(pos_arr, bufSlot(g.graph_drf06_kv_norm_rope_split.single, "pos_arr"));
@@ -432,7 +439,7 @@ pub fn launchDrf06Split(
     try enc.setTensor(k_out, bufSlot(g.graph_drf06_kv_norm_rope_split.single, "k_out"));
     try enc.setTensor(v_out, bufSlot(g.graph_drf06_kv_norm_rope_split.single, "v_out"));
     try enc.setValue(g.Drf06KvNormRopeSplitParams, &p, paramsSlot(g.graph_drf06_kv_norm_rope_split.single));
-    try enc.dispatchThreadgroups(.{ 1, @intCast(b_len), @intCast(2 * hkv) }, .{ 32, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ 1, @intCast(b_len), @intCast(2 * hkv) }, .{ 32, 1, 1 });
 }
 
 pub fn launchDrf06Unified(
@@ -450,6 +457,7 @@ pub fn launchDrf06Unified(
     log_theta: f32,
 ) !void {
     try validateHeadNormRopeShape(1, b_len, 0, hkv, head_dim);
+    const ticket = (try ctl.validateDagKernel(fgen.drf06_kv_norm_rope_unified_metal_fn, &.{ k_norm, pos_arr, kv }, &.{kv_out})).ticket();
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fgen.drf06_kv_norm_rope_unified_metal_fn,
         .msl_source = fgen.drf06_kv_norm_rope_unified_metal_msl,
@@ -465,14 +473,14 @@ pub fn launchDrf06Unified(
         .eps = eps,
         .log_theta = log_theta,
     };
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(k_norm, bufSlot(g.graph_drf06_kv_norm_rope_unified.single, "q_norm"));
     try enc.setTensorReadOnly(k_norm, bufSlot(g.graph_drf06_kv_norm_rope_unified.single, "k_norm"));
     try enc.setTensorReadOnly(pos_arr, bufSlot(g.graph_drf06_kv_norm_rope_unified.single, "pos_arr"));
     try enc.setTensorReadOnly(kv, bufSlot(g.graph_drf06_kv_norm_rope_unified.single, "packed_in"));
     try enc.setTensor(kv_out, bufSlot(g.graph_drf06_kv_norm_rope_unified.single, "kv_out"));
     try enc.setValue(g.Drf06KvNormRopeUnifiedParams, &p, paramsSlot(g.graph_drf06_kv_norm_rope_unified.single));
-    try enc.dispatchThreadgroups(.{ 1, @intCast(b_len), @intCast(2 * hkv) }, .{ 32, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ 1, @intCast(b_len), @intCast(2 * hkv) }, .{ 32, 1, 1 });
 }
 
 pub fn launchDrf06RingWriteInplace(
@@ -490,6 +498,7 @@ pub fn launchDrf06RingWriteInplace(
     ring_cap: i32,
 ) !void {
     try validateRingShape(hkv, head_dim, ring_cap, b_len, 3);
+    const ticket = (try ctl.validateDagKernel(fgen.drf06_ring_write_inplace_metal_fn, &.{ meta, kv_in, dep_in }, &.{ ring_kv, dep_out })).ticket();
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fgen.drf06_ring_write_inplace_metal_fn,
         .msl_source = fgen.drf06_ring_write_inplace_metal_msl,
@@ -502,14 +511,14 @@ pub fn launchDrf06RingWriteInplace(
         .ring_cap = @intCast(ring_cap),
         .mode = 3,
     };
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(meta, bufSlot(g.graph_drf06_ring_write_inplace.single, "ring_meta"));
     try enc.setTensorReadOnly(kv_in, bufSlot(g.graph_drf06_ring_write_inplace.single, "src_kv"));
     try enc.setTensor(ring_kv, bufSlot(g.graph_drf06_ring_write_inplace.single, "dst_kv"));
     try enc.setTensorReadOnly(dep_in, bufSlot(g.graph_drf06_ring_write_inplace.single, "dep"));
     try enc.setTensor(dep_out, bufSlot(g.graph_drf06_ring_write_inplace.single, "sync_out"));
     try enc.setValue(g.Drf06RingWriteInplaceParams, &p, paramsSlot(g.graph_drf06_ring_write_inplace.single));
-    try enc.dispatchThreadgroups(.{ 1, @intCast(2 * hkv), @intCast(b_len) }, .{ @intCast(head_dim), 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ 1, @intCast(2 * hkv), @intCast(b_len) }, .{ @intCast(head_dim), 1, 1 });
 }
 
 // ── 7. DRF-07: ring_write_batch, pool_import_row, pool_export_row ────────────
@@ -531,6 +540,7 @@ pub fn launchDrf07RingCopySync(
 ) !void {
     try validateRingShape(hkv, head_dim, ring_cap, m_limit, mode);
     if (mode == 1) {
+        const ticket = (try ctl.validateDagKernel(fgen.drf07_pool_import_metal_fn, &.{ meta, src_kv, dep }, &.{ dst_pool_kv, sync_out })).ticket();
         const pso = try cache.getOrCompileBundle(dev, .{
             .fn_name_z = fgen.drf07_pool_import_metal_fn,
             .msl_source = fgen.drf07_pool_import_metal_msl,
@@ -543,16 +553,17 @@ pub fn launchDrf07RingCopySync(
             .ring_cap = @intCast(ring_cap),
             .mode = 1,
         };
-        enc.setPipeline(pso);
+        try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(meta, bufSlot(g.graph_drf07_pool_import.single, "ring_meta"));
         try enc.setTensorReadOnly(src_kv, bufSlot(g.graph_drf07_pool_import.single, "src_kv"));
         try enc.setTensor(dst_pool_kv, bufSlot(g.graph_drf07_pool_import.single, "dst_kv"));
         try enc.setTensorReadOnly(dep, bufSlot(g.graph_drf07_pool_import.single, "dep"));
         try enc.setTensor(sync_out, bufSlot(g.graph_drf07_pool_import.single, "sync_out"));
         try enc.setValue(g.Drf07PoolImportParams, &p, paramsSlot(g.graph_drf07_pool_import.single));
-        try enc.dispatchThreadgroups(.{ 1, @intCast(2 * hkv), @intCast(m_limit) }, .{ @intCast(head_dim), 1, 1 });
+        try enc.launchThreadgroups(ticket, .{ 1, @intCast(2 * hkv), @intCast(m_limit) }, .{ @intCast(head_dim), 1, 1 });
         return;
     }
+    const ticket = (try ctl.validateDagKernel(fgen.drf07_ring_copy_sync_metal_fn, &.{ meta, src_kv, dep }, &.{ dst_pool_kv, sync_out })).ticket();
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fgen.drf07_ring_copy_sync_metal_fn,
         .msl_source = fgen.drf07_ring_copy_sync_metal_msl,
@@ -565,14 +576,14 @@ pub fn launchDrf07RingCopySync(
         .ring_cap = @intCast(ring_cap),
         .mode = mode,
     };
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(meta, bufSlot(g.graph_drf07_ring_copy_sync.single, "ring_meta"));
     try enc.setTensorReadOnly(src_kv, bufSlot(g.graph_drf07_ring_copy_sync.single, "src_kv"));
     try enc.setTensor(dst_pool_kv, bufSlot(g.graph_drf07_ring_copy_sync.single, "dst_kv"));
     try enc.setTensorReadOnly(dep, bufSlot(g.graph_drf07_ring_copy_sync.single, "dep"));
     try enc.setTensor(sync_out, bufSlot(g.graph_drf07_ring_copy_sync.single, "sync_out"));
     try enc.setValue(g.Drf07RingCopySyncParams, &p, paramsSlot(g.graph_drf07_ring_copy_sync.single));
-    try enc.dispatchThreadgroups(.{ 1, @intCast(2 * hkv), @intCast(m_limit) }, .{ @intCast(head_dim), 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ 1, @intCast(2 * hkv), @intCast(m_limit) }, .{ @intCast(head_dim), 1, 1 });
 }
 
 pub fn launchDrf07PoolExportRow(
@@ -587,6 +598,7 @@ pub fn launchDrf07PoolExportRow(
     ring_cap: i32,
 ) !void {
     try validateRingShape(hkv, head_dim, ring_cap, ring_cap, 2);
+    const ticket = (try ctl.validateDagKernel(fgen.drf07_ring_export_metal_fn, &.{ meta, pool_kv }, &.{out_kv})).ticket();
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fgen.drf07_ring_export_metal_fn,
         .msl_source = fgen.drf07_ring_export_metal_msl,
@@ -599,12 +611,12 @@ pub fn launchDrf07PoolExportRow(
         .ring_cap = @intCast(ring_cap),
         .mode = 2,
     };
-    enc.setPipeline(pso);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(meta, bufSlot(g.graph_drf07_ring_export.single, "ring_meta"));
     try enc.setTensorReadOnly(pool_kv, bufSlot(g.graph_drf07_ring_export.single, "src_kv"));
     try enc.setTensor(out_kv, bufSlot(g.graph_drf07_ring_export.single, "dst_kv"));
     try enc.setValue(g.Drf07RingExportParams, &p, paramsSlot(g.graph_drf07_ring_export.single));
-    try enc.dispatchThreadgroups(.{ 1, @intCast(2 * hkv), @intCast(ring_cap) }, .{ @intCast(head_dim), 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ 1, @intCast(2 * hkv), @intCast(ring_cap) }, .{ @intCast(head_dim), 1, 1 });
 }
 
 test "qwen4_fus_unit: PR 1b launch shape guards fail closed" {

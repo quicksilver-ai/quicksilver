@@ -14,11 +14,6 @@ const version = @import("version.zig");
 
 const c_vtable: reg.QsBackendVTable = reg.exportZigVTable(&qs.backend.rdna4_hsa.vtable, version.VERSION);
 
-pub export fn qs_backend_plugin_init_v3(
-    out_vt_opt: ?*reg.QsBackendVTable,
-    out_cap: u32,
-    out_written_opt: ?*u32,
-    out_abi_version_opt: ?*u32,
-) callconv(.c) c_int {
-    return reg.copyOutPluginInit(&c_vtable, out_vt_opt, out_cap, out_written_opt, out_abi_version_opt);
+comptime {
+    reg.exportPluginInit(&c_vtable);
 }
