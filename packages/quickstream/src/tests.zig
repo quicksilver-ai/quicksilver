@@ -1,89 +1,17 @@
-//! Headless unit tests for `quickstream` (ShardIndex, LayerPrefetchPlan/WindowStreamer,
+//! Headless unit tests for `quickstream` (LayerPrefetchPlan/WindowStreamer,
 //! HotSlabCache, TransferRing, SpscTokenRing, Utf8StreamBuffer, StopSequenceMatcher, formatSseDelta).
 
 const std = @import("std");
 const qst = @import("quickstream");
 
-test "quickstream.weight_stream: ShardIndex.parseJson maps tensors and deduplicates shards" {
-    const sample_json =
-        \\{
-        \\  "metadata": {
-        \\    "total_size": 70000000000
-        \\  },
-        \\  "weight_map": {
-        \\    "model.embed_tokens.weight": "model-00001-of-00003.safetensors",
-        \\    "model.layers.0.self_attn.q_proj.weight": "model-00001-of-00003.safetensors",
-        \\    "model.layers.15.mlp.experts.3.gate_proj.weight": "model-00002-of-00003.safetensors",
-        \\    "lm_head.weight": "model-00003-of-00003.safetensors"
-        \\  }
-        \\}
-    ;
-
-    var idx = try qst.ShardIndex.parseJson(std.testing.allocator, sample_json);
-    defer idx.deinit();
-
-    try std.testing.expectEqual(@as(usize, 4), idx.tensorCount());
-    try std.testing.expectEqual(@as(usize, 3), idx.shardCount());
-    try std.testing.expectEqual(@as(?u64, 70_000_000_000), idx.total_size_bytes);
-
-    try std.testing.expectEqualStrings(
-        "model-00001-of-00003.safetensors",
-        idx.shardForTensor("model.embed_tokens.weight").?,
-    );
-    try std.testing.expectEqualStrings(
-        "model-00002-of-00003.safetensors",
-        idx.shardForTensor("model.layers.15.mlp.experts.3.gate_proj.weight").?,
-    );
-    try std.testing.expectEqualStrings(
-        "model-00003-of-00003.safetensors",
-        idx.shardForTensor("lm_head.weight").?,
-    );
-    try std.testing.expect(idx.shardForTensor("nonexistent.weight") == null);
-
-    // Unique shard list is lexicographically sorted.
-    const shards = idx.uniqueShards();
-    try std.testing.expectEqualStrings("model-00001-of-00003.safetensors", shards[0]);
-    try std.testing.expectEqualStrings("model-00002-of-00003.safetensors", shards[1]);
-    try std.testing.expectEqualStrings("model-00003-of-00003.safetensors", shards[2]);
-
-    // Malformed / missing weight_map rejects cleanly without leaking.
-    try std.testing.expectError(
-        error.InvalidIndexJson,
-        qst.ShardIndex.parseJson(std.testing.allocator, "{\"metadata\":{}}"),
-    );
-    try std.testing.expectError(
-        error.InvalidIndexJson,
-        qst.ShardIndex.parseJson(std.testing.allocator, "{\"weight_map\":{\"a\":123}}"),
-    );
-}
-
-test "quickstream.weight_stream: ShardIndex.parseJson rejects unsafe shard filenames" {
-    const a = std.testing.allocator;
-
-    // Valid control: a bare filename parses and is returned unchanged.
-    {
-        var idx = try qst.ShardIndex.parseJson(a, "{\"weight_map\":{\"a.weight\":\"model-00001-of-00002.safetensors\"}}");
-        defer idx.deinit();
-        try std.testing.expectEqual(@as(usize, 1), idx.shardCount());
-        try std.testing.expectEqualStrings("model-00001-of-00002.safetensors", idx.shardForTensor("a.weight").?);
-    }
-
-    // Unsafe shard filenames: empty, dot entries, traversal, separators, and embedded NUL.
-    const bad_json_strings = [_][]const u8{
-        "",
-        ".",
-        "..",
-        "../escape.safetensors",
-        "/etc/passwd",
-        "sub/dir.safetensors",
-        "sub\\\\dir.safetensors",
-        "foo..bar.safetensors",
-        "bad\\u0000name.safetensors",
-    };
-    for (bad_json_strings) |lit| {
-        const json = try std.fmt.allocPrint(a, "{{\"weight_map\":{{\"a.weight\":\"{s}\"}}}}", .{lit});
-        defer a.free(json);
-        try std.testing.expectError(error.InvalidIndexJson, qst.ShardIndex.parseJson(a, json));
+test "quickstream.weight_stream (#395): unused ShardIndex and IndexError stay deleted" {
+    comptime {
+        if (@hasDecl(qst, "ShardIndex") or @hasDecl(qst, "IndexError")) {
+            @compileError("quickstream must not re-export ShardIndex or IndexError (#395)");
+        }
+        if (@hasDecl(qst.weight_stream, "ShardIndex") or @hasDecl(qst.weight_stream, "IndexError")) {
+            @compileError("quickstream.weight_stream must not define ShardIndex or IndexError (#395)");
+        }
     }
 }
 

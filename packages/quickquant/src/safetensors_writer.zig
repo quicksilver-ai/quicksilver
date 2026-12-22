@@ -12,8 +12,8 @@ const qf = @import("quickformats");
 
 const Allocator = std.mem.Allocator;
 
-pub const MAX_HEADER_BYTES: usize = 64 * 1024 * 1024;
-pub const MAX_SHAPE_DIMS: usize = 8;
+pub const MAX_HEADER_BYTES: usize = qf.safetensors_meta.MAX_HEADER_BYTES;
+pub const MAX_SHAPE_DIMS: usize = qf.safetensors_meta.MAX_DIMS;
 
 pub const SafetensorsWriterError = error{
     InvalidDType,

@@ -29,9 +29,9 @@ const DType = types.DType;
 const Tensor = types.Tensor;
 
 pub const MAX_HEADER_BYTES: usize = qf.safetensors_meta.MAX_HEADER_BYTES;
-pub const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
-pub const INDEX_FILENAME: []const u8 = "model.safetensors.index.json";
-pub const SINGLE_MODEL_FILENAME: []const u8 = "model.safetensors";
+pub const MAX_INDEX_BYTES: usize = qf.safetensors_meta.MAX_INDEX_BYTES;
+pub const INDEX_FILENAME: []const u8 = qf.safetensors_meta.INDEX_FILENAME;
+pub const SINGLE_MODEL_FILENAME: []const u8 = qf.safetensors_meta.SINGLE_MODEL_FILENAME;
 
 /// Safetensors dtype tag owned by `quickformats` (including FP8 E4M3/E5M2 and F64,
 /// which have no exact `qs.DType`). `dtype` on `TensorMeta` is `null` for those tags

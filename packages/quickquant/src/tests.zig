@@ -557,3 +557,37 @@ test "quickquant.converter (#370): validateConvertOptions refuses --plan for .gg
     try qq.converter.validateConvertOptions("out.safetensors", plan);
     try qq.converter.validateConvertOptions("out.safetensors", null);
 }
+
+test "quickquant (#395): safetensors constants and dtype facts match quickformats single owner" {
+    const meta = qq.formats.safetensors_meta;
+
+    try std.testing.expectEqual(meta.MAX_HEADER_BYTES, qq.safetensors_writer.MAX_HEADER_BYTES);
+    try std.testing.expectEqual(meta.MAX_DIMS, qq.safetensors_writer.MAX_SHAPE_DIMS);
+    try std.testing.expectEqual(meta.MAX_HEADER_BYTES, qs.weights.MAX_HEADER_BYTES);
+    try std.testing.expectEqual(meta.MAX_INDEX_BYTES, qs.weights.MAX_INDEX_BYTES);
+    try std.testing.expectEqualStrings(meta.INDEX_FILENAME, qs.weights.INDEX_FILENAME);
+    try std.testing.expectEqualStrings(meta.SINGLE_MODEL_FILENAME, qs.weights.SINGLE_MODEL_FILENAME);
+    try std.testing.expectEqual(meta.MAX_DIMS, qs.types.MAX_DIMS);
+
+    // Every quickformats DTypeTag resolves through SafetensorsWriter.dtypeByteSize with the same size.
+    for (std.enums.values(meta.DTypeTag)) |tag| {
+        try std.testing.expectEqual(@as(?usize, tag.byteSize()), qq.safetensors_writer.dtypeByteSize(tag.name()));
+    }
+
+    // Every core DType maps to the identical byte size in quickformats.DTypeTag.
+    for (std.enums.values(qs.DType)) |dt| {
+        const tag = qs.types.dtypeToTag(dt);
+        try std.testing.expectEqual(dt.byteSize(), tag.byteSize());
+        try std.testing.expectEqual(@as(?qs.DType, dt), qs.weights.dtypeTagToDType(tag));
+    }
+
+    // Rank > MAX_DIMS is rejected using the shared single-owner bound.
+    var sw = qq.SafetensorsWriter.init(std.testing.allocator);
+    defer sw.deinit();
+    var too_many_dims: [meta.MAX_DIMS + 1]usize = @splat(1);
+    const one_byte = [_]u8{0};
+    try std.testing.expectError(
+        error.InvalidShape,
+        sw.addTensor("rank_overflow", "U8", &too_many_dims, &one_byte),
+    );
+}

@@ -398,3 +398,18 @@ test "manifest: ple_ngram_table.json descriptor parses and validates digests" {
         manifest.parsePleNgramTable(alloc, "{\"files_sha256\":{},\"surprise\":1}"),
     );
 }
+
+test "safetensors_meta (#395): single-owner constants and exhaustive DTypeTag parse/name round-trip" {
+    try std.testing.expectEqual(@as(usize, 64 * 1024 * 1024), safetensors_meta.MAX_HEADER_BYTES);
+    try std.testing.expectEqual(@as(usize, 8), safetensors_meta.MAX_DIMS);
+    try std.testing.expectEqual(@as(usize, 64 * 1024 * 1024), safetensors_meta.MAX_INDEX_BYTES);
+    try std.testing.expectEqualStrings("model.safetensors.index.json", safetensors_meta.INDEX_FILENAME);
+    try std.testing.expectEqualStrings("model.safetensors", safetensors_meta.SINGLE_MODEL_FILENAME);
+
+    for (std.enums.values(safetensors_meta.DTypeTag)) |tag| {
+        try std.testing.expectEqual(@as(?safetensors_meta.DTypeTag, tag), safetensors_meta.DTypeTag.parse(tag.name()));
+        try std.testing.expect(tag.byteSize() >= 1 and tag.byteSize() <= 8);
+    }
+    try std.testing.expect(safetensors_meta.DTypeTag.parse("") == null);
+    try std.testing.expect(safetensors_meta.DTypeTag.parse("bf16") == null);
+}
