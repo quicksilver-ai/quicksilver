@@ -9010,14 +9010,38 @@ test "flush_policy: defaults, validate boundaries, withDecodeOverride, limitFor,
     try std.testing.expectEqual(@as(u32, 2048), d.limitFor(false, false, true));
     try std.testing.expectEqual(@as(u32, 64), d.limitFor(true, false, false));
     try std.testing.expectEqual(@as(u32, 4096), d.limitFor(true, true, false));
-    try std.testing.expect(!d.shouldFlush(47, false, false, false));
-    try std.testing.expect(d.shouldFlush(48, false, false, false));
-    try std.testing.expect(!d.shouldFlush(63, true, false, false));
-    try std.testing.expect(d.shouldFlush(64, true, false, false));
-    try std.testing.expect(!d.shouldFlush(2047, false, false, true));
-    try std.testing.expect(d.shouldFlush(2048, false, false, true));
-    try std.testing.expect(!d.shouldFlush(4095, true, true, false));
-    try std.testing.expect(d.shouldFlush(4096, true, true, false));
+    try std.testing.expect(!d.shouldFlush(47, std.math.maxInt(u64), false, false, false));
+    try std.testing.expect(d.shouldFlush(48, std.math.maxInt(u64), false, false, false));
+    try std.testing.expect(!d.shouldFlush(63, std.math.maxInt(u64), true, false, false));
+    try std.testing.expect(d.shouldFlush(64, std.math.maxInt(u64), true, false, false));
+    try std.testing.expect(!d.shouldFlush(2047, std.math.maxInt(u64), false, false, true));
+    try std.testing.expect(d.shouldFlush(2048, std.math.maxInt(u64), false, false, true));
+    try std.testing.expect(!d.shouldFlush(4095, std.math.maxInt(u64), true, true, false));
+    try std.testing.expect(d.shouldFlush(4096, std.math.maxInt(u64), true, true, false));
+}
+
+test "flush_policy: the MLX rule commits past stock's limits and leaves graph replays alone" {
+    const FP = qs.FlushPolicy;
+    const mi: u64 = 1 << 20;
+    // metal/device.cpp:745-767
+    for ([_]struct { big: bool, limit: u32 }{ .{ .big = true, .limit = 50 }, .{ .big = false, .limit = 40 } }) |c| {
+        const p = FP.forChip(c.big);
+        try p.validate();
+        for ([_]bool{ false, true }) |heavy| for ([_]bool{ false, true }) |kicked| {
+            // Both limits are exclusive, and the element count is truncated to Mi first.
+            try std.testing.expect(!p.shouldFlush(c.limit, (c.limit + 1) * mi - 1, heavy, kicked, false));
+            try std.testing.expect(p.shouldFlush(c.limit + 1, 0, heavy, kicked, false));
+            try std.testing.expect(p.shouldFlush(1, (c.limit + 1) * mi, heavy, kicked, false));
+        };
+        try std.testing.expect(!p.shouldFlush(2047, (c.limit + 1) * mi, false, false, true));
+        try std.testing.expect(p.shouldFlush(2048, 0, false, false, true));
+    }
+    const p = FP.forChip(true);
+    // An explicit threshold replaces the MLX rule; restoring the value it returned brings the rule back.
+    const ov = try p.withDecodeOverride(8);
+    try std.testing.expect(ov.shouldFlush(8, 0, false, false, false));
+    try std.testing.expect(!ov.shouldFlush(7, std.math.maxInt(u64), false, false, false));
+    for ([_]u32{ 0, p.decode_dispatches }) |v| try std.testing.expect(std.meta.eql(p, try ov.withDecodeOverride(v)));
 }
 
 test "mlx_compat: qs_mlx_set_stream_cb_dispatches pre-init returns default 48 without persisting" {

@@ -713,6 +713,8 @@ const ActiveStream = struct {
     open_epoch: std.atomic.Value(u64) = .init(EPOCH_NONE),
     next_hold_token: u64 = 0,
     pending_dispatches: u32 = 0,
+    /// Elements of the distinct buffers bound by the open eager CB (`noteBindLocked`).
+    pending_elems: u64 = 0,
     cb_has_heavy_op: bool = false,
     cb_has_graph_replay: bool = false,
     prefill_early_kicked: bool = false,
@@ -748,6 +750,7 @@ const ActiveStream = struct {
         event: ext.Event,
         unretained_cb: bool,
         hold_ctx: *ext.HoldContext,
+        flush_policy: root.FlushPolicy,
     ) void {
         self.mu = std.c.PTHREAD_MUTEX_INITIALIZER;
         self.open_cv = std.c.PTHREAD_COND_INITIALIZER;
@@ -763,10 +766,11 @@ const ActiveStream = struct {
         self.open_epoch = .init(EPOCH_NONE);
         self.next_hold_token = 0;
         self.pending_dispatches = 0;
+        self.pending_elems = 0;
         self.cb_has_heavy_op = false;
         self.cb_has_graph_replay = false;
         self.prefill_early_kicked = false;
-        self.flush_policy = root.FlushPolicy.defaults;
+        self.flush_policy = flush_policy;
         self.wave_engine.enabled = false;
         self.wave_engine.reset();
         self.wave_engine.barrier_count = 0;
@@ -1175,6 +1179,7 @@ const ActiveStream = struct {
             .use_concurrent = use_concurrent,
         } });
         self.pending_dispatches = 0;
+        self.pending_elems = 0;
         self.cb_has_heavy_op = false;
         self.cb_has_graph_replay = false;
         self.wave_engine.enabled = barrierTrackingEnabled(use_concurrent);
@@ -1441,9 +1446,18 @@ const ActiveStream = struct {
         );
     }
 
+    /// Counts a box the open eager CB is about to bind, once per root buffer and CB, as stock's
+    /// `CommandEncoder::set_input_array` does. Call it before `markUsed` / `markWritten`.
+    inline fn noteBindLocked(self: *ActiveStream, box: *ArrayBox, ep: u64) void {
+        if (!self.flush_policy.usesMlxRule()) return;
+        if (box.rootBox().use_epochs[0].load(.monotonic) == ep) return;
+        self.pending_elems += box.meta().elemCount();
+    }
+
     inline fn shouldFlushEagerLocked(self: *const ActiveStream) bool {
         return self.flush_policy.shouldFlush(
             self.pending_dispatches,
+            self.pending_elems,
             self.cb_has_heavy_op,
             self.prefill_early_kicked,
             self.cb_has_graph_replay,
@@ -1532,6 +1546,7 @@ const ActiveStream = struct {
                 self.clearOpenSlotLocked();
                 const was_heavy = self.cb_has_heavy_op;
                 self.pending_dispatches = 0;
+                self.pending_elems = 0;
                 self.cb_has_heavy_op = false;
                 self.cb_has_graph_replay = false;
                 if (was_heavy) {
@@ -1762,6 +1777,14 @@ const ActiveStream = struct {
     }
 };
 
+/// MLX operations commit as stock MLX does.
+fn streamFlushPolicy(dev: root.Device) root.FlushPolicy {
+    return switch (dev.info.skuTier()) {
+        .max, .ultra => .forChip(true),
+        .base, .pro => .forChip(false),
+    };
+}
+
 const Runtime = struct {
     ctx: root.Context,
     pool: *root.pool.SlabPool,
@@ -1795,6 +1818,7 @@ const Runtime = struct {
             stream_ev,
             self.ctx.dev.env.unretained_cb,
             self.ctx.holdContext(),
+            streamFlushPolicy(self.ctx.dev),
         );
         self.streams[0].owns_event = true;
         self.pool.setBackpressure(
@@ -3090,8 +3114,12 @@ fn encodeOpImpl(
     defer _ = std.c.pthread_mutex_unlock(&st.mu);
     try st.openEagerLocked();
     const ep = st.openEpochLocked();
-    for (inputs) |ib| ib.markUsed(ep);
+    for (inputs) |ib| {
+        st.noteBindLocked(ib, ep);
+        ib.markUsed(ep);
+    }
     for (eff_outputs) |ob| {
+        st.noteBindLocked(ob, ep);
         ob.markWritten(ep);
         if (work_elems_override == null and root.flush_policy.isHeavyOp(ob.meta().elemCount())) {
             st.cb_has_heavy_op = true;
@@ -3361,6 +3389,7 @@ fn encodeCustomOp(
     try st.openEagerLocked();
     const ep = st.openEpochLocked();
     for (inputs, 0..) |ib, idx| {
+        st.noteBindLocked(ib, ep);
         if (input_access.isWritten(idx)) {
             ib.markWritten(ep);
         } else {
@@ -3368,6 +3397,7 @@ fn encodeCustomOp(
         }
     }
     for (eff_outputs) |ob| {
+        st.noteBindLocked(ob, ep);
         ob.markWritten(ep);
         if (root.flush_policy.isHeavyOp(ob.meta().elemCount())) {
             st.cb_has_heavy_op = true;
@@ -5067,7 +5097,7 @@ pub fn qs_mlx_commit_residency() void {
 /// Adjust the primary GPU stream's eager CB dispatch threshold (`flush_policy.decode_dispatches`)
 /// at runtime (e.g. lifting from `48` to `512` during `B >= 2` eager warmup/drain rounds so
 /// 600-dispatch batched rounds are not fragmented into ~15 tiny command buffers).
-/// Passing `0` restores the default (`48`).
+/// Passing `0` or `48` restores the default: stock MLX's commit rule.
 /// Returns the previous threshold (or `48` without persisting if called before runtime init).
 pub fn setStreamCbDispatches(max_dispatches: u32) u32 {
     const rt = g_rt orelse return root.FlushPolicy.defaults.decode_dispatches;
@@ -5075,8 +5105,7 @@ pub fn setStreamCbDispatches(max_dispatches: u32) u32 {
     _ = std.c.pthread_mutex_lock(&st.mu);
     defer _ = std.c.pthread_mutex_unlock(&st.mu);
     const prev = st.flush_policy.decode_dispatches;
-    const next = st.flush_policy.withDecodeOverride(max_dispatches) catch unreachable;
-    st.flush_policy = next;
+    st.flush_policy = st.flush_policy.withDecodeOverride(max_dispatches) catch unreachable;
     return prev;
 }
 
@@ -15729,14 +15758,14 @@ pub const slice_a_test = struct {
             queue.vt.residencyCommit,
             &test_ledger,
         );
-        self.initInPlace(queue, null, event, false, hc);
+        self.initInPlace(queue, null, event, false, hc, .defaults);
         self.owns_test_hold_ctx = true;
     }
 
     pub fn initInPlaceWithHoldContext(self: *EpochStream, queue: ext.Stream, event: ext.Event, hold_ctx: ?*ext.HoldContext) ext.Error!void {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
         if (hold_ctx) |hc| {
-            self.initInPlace(queue, null, event, false, hc);
+            self.initInPlace(queue, null, event, false, hc, .defaults);
         } else {
             const hc = try ext.HoldContext.createForQueue(
                 queue.raw,
@@ -15745,7 +15774,7 @@ pub const slice_a_test = struct {
                 queue.vt.residencyCommit,
                 &test_ledger,
             );
-            self.initInPlace(queue, null, event, false, hc);
+            self.initInPlace(queue, null, event, false, hc, .defaults);
             self.owns_test_hold_ctx = true;
         }
     }
@@ -15764,7 +15793,7 @@ pub const slice_a_test = struct {
             queue.vt.residencyCommit,
             &test_ledger,
         );
-        self.initInPlace(queue, residency_stream, event, false, hc);
+        self.initInPlace(queue, residency_stream, event, false, hc, .defaults);
         self.owns_test_hold_ctx = true;
     }
 

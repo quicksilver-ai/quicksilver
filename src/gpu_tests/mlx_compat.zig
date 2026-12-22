@@ -5854,3 +5854,79 @@ test "#1259 mlx_gather: single dispatch for 3-index int64/narrow/strided gathers
     }
     try std.testing.expectEqual(@as(i32, 230), got_oob[5]);
 }
+
+/// Command buffers committed by `ops` chained `mlx_add` calls, before the synchronize that ends them.
+/// With `replay_first`, a captured graph is replayed into the first command buffer.
+fn commitsOfChainedAdds(ops: usize, dtype: qs.mlx.mlx_dtype, elems: c_int, replay_first: bool) !u64 {
+    const m = qs.mlx;
+    const s = m.gpuStream();
+    var x = m.mlx_array_new();
+    defer _ = m.mlx_array_free(x);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&x, &[_]c_int{elems}, 1, dtype, s));
+    var y = m.mlx_array_new();
+    defer _ = m.mlx_array_free(y);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&y, &[_]c_int{elems}, 1, dtype, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(x));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
+
+    // Every result stays alive, so each add binds a new output buffer.
+    const outs = try std.testing.allocator.alloc(m.mlx_array, ops);
+    defer std.testing.allocator.free(outs);
+    for (outs) |*o| o.* = m.mlx_array_new();
+    defer for (outs) |o| {
+        _ = m.mlx_array_free(o);
+    };
+    var ng = m.NativeGraph.init(std.testing.allocator);
+    defer ng.deinit();
+    var replayed = [_]m.mlx_array{m.mlx_array_new()};
+    defer _ = m.mlx_array_free(replayed[0]);
+    if (replay_first) {
+        try ng.beginCapture(1024 * 1024, 64 * 1024);
+        const dyn_x = try ng.bindDynamic(x);
+        defer _ = m.mlx_array_free(dyn_x);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out, dyn_x, y, s));
+        try ng.finalizeCapture(&.{out});
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
+    }
+    const before = m.streamSubmittedEpochForTest();
+    if (replay_first) _ = try ng.replayIntoOpenStream(&.{x}, &replayed);
+    for (outs, 0..) |*o, i| {
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(o, if (i == 0) x else outs[i - 1], y, s));
+    }
+    const commits = m.streamSubmittedEpochForTest() - before;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
+    return commits;
+}
+
+test "gpu: MLX operations commit by stock MLX's rule, and a dispatch override replaces it (#1251)" {
+    const m = qs.mlx;
+    const big_chip = switch ((try m.getContext()).dev.info.skuTier()) {
+        .max, .ultra => true,
+        .base, .pro => false,
+    };
+    defer _ = m.setStreamCbDispatches(0);
+    _ = m.setStreamCbDispatches(0);
+
+    // 48 dispatches per command buffer would give 5 commits, and no element limit would give 0.
+    const small: u64 = if (big_chip) 4 else 6; // a commit after every 51st or 41st dispatch
+    const large: u64 = if (big_chip) 3 else 6; // 48 Mi elements for the first add of a buffer, then 16 Mi each
+    try std.testing.expectEqual(small, try commitsOfChainedAdds(246, .float32, 64, false));
+    try std.testing.expectEqual(large, try commitsOfChainedAdds(6, .uint8, 16 << 20, false));
+
+    // Each add binds the same `y`, which counts once per command buffer: 6 Mi elements, then 2 Mi per add.
+    // Counted on every bind, these adds would commit 3 or 4 times.
+    try std.testing.expectEqual(@as(u64, 1), try commitsOfChainedAdds(30, .uint8, 2 << 20, false));
+    // A command buffer with a graph replay keeps its own limit of 2048 dispatches.
+    try std.testing.expectEqual(@as(u64, 0), try commitsOfChainedAdds(246, .float32, 64, true));
+
+    // Passing back the value the override returned restores the rule.
+    const prev = m.setStreamCbDispatches(82);
+    try std.testing.expectEqual(@as(u64, 3), try commitsOfChainedAdds(246, .float32, 64, false));
+    try std.testing.expectEqual(@as(u64, 0), try commitsOfChainedAdds(6, .uint8, 16 << 20, false));
+    _ = m.setStreamCbDispatches(prev);
+    try std.testing.expectEqual(small, try commitsOfChainedAdds(246, .float32, 64, false));
+    try std.testing.expectEqual(large, try commitsOfChainedAdds(6, .uint8, 16 << 20, false));
+}
