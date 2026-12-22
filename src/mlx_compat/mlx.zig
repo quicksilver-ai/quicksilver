@@ -11132,19 +11132,20 @@ fn runRopeImpl(
 
         const dyn_ok = if (off_i32) |ob| (ob.tensor.elemCount() == 1 or ob.tensor.elemCount() == B) else true;
         if (!dyn_ok) return failErr("mlx_fast_rope_dynamic: offset must have 1 or B elements");
-        // Fast vectorized 4-elem/thread RoPE via Lane 0C `ext.ops.rope` / `ext.ops.ropeDynamic`
+        // Fast vectorized 4-elem/thread stock-MLX RoPE via `ext.ops.ropeMlx` / `ext.ops.ropeDynamicMlx`
+        // (kept separate from deterministic `ops.rope` / `Step.rope` so stock MLX bits never drift).
         if (!has_freqs and sd == 1 and sb >= 0 and sh >= 0 and ss >= 0) {
             if (off_i32) |o_box| {
                 const RunnerDyn = struct {
                     fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, xt: ext.Tensor, offt: ext.Tensor, d: u32, trad: bool, bf: f32, sc: f32) ext.Error!void {
-                        return ext.ops.ropeDynamic(ctx.dev, &ctx.pipelines, enc, xt, offt, outs[0].tensor, d, trad, bf, sc);
+                        return ext.ops.ropeDynamicMlx(ctx.dev, &ctx.pipelines, enc, xt, offt, outs[0].tensor, d, trad, bf, sc);
                     }
                 };
                 break :blk_rope encodeOpAlloc1(&.{ xb, o_box }, rope_spec, RunnerDyn.run, .{ xb.tensor, o_box.tensor, @as(u32, @intCast(dims)), traditional, base_f, scale }) catch return -1;
             } else {
                 const RunnerStatic = struct {
                     fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, xt: ext.Tensor, d: u32, trad: bool, bf: f32, sc: f32, off_i: i32) ext.Error!void {
-                        return ext.ops.rope(ctx.dev, &ctx.pipelines, enc, xt, outs[0].tensor, d, trad, bf, sc, off_i);
+                        return ext.ops.ropeMlx(ctx.dev, &ctx.pipelines, enc, xt, outs[0].tensor, d, trad, bf, sc, off_i);
                     }
                 };
                 break :blk_rope encodeOpAlloc1(&.{xb}, rope_spec, RunnerStatic.run, .{ xb.tensor, @as(u32, @intCast(dims)), traditional, base_f, scale, @as(i32, @intCast(static_offset)) }) catch return -1;

@@ -378,7 +378,7 @@ if sys.argv[1:] == ['--check']:
         except SystemExit:
             continue
         sys.exit(f'Coverage gate accepted regression {count}/{total}')
-    print(f'{len(rows)} parity cases. All native exports have test call sites. Coverage guard passed.')
+    print(f'{len(rows)} static parity test-map rows checked (no device parity run). All native exports have test call sites. Static coverage guard passed.')
     sys.exit(0)
 
 

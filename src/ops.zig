@@ -153,7 +153,7 @@ const QsRopeParams = extern struct {
     scale: f32,
     inv_freq_scale: f32,
     log2_base: f32 = 0.0,
-    _pad1: u32 = 0,
+    inv_freq_scale_lo: f32 = 0.0,
     x_sb: u64,
     x_sh: u64,
     x_ss: u64,
@@ -5992,6 +5992,7 @@ pub const RopeRoute = enum(u8) {
     metal_fast_bf16 = 0,
     metal_mlx_bf16 = 1,
     metal_f32 = 2,
+    metal_mlx_f32 = 3,
 };
 
 pub const RopeScalars = struct {
@@ -6114,12 +6115,14 @@ const ROPE_INNER_UNIT = op_contract.LayoutCap(RopeRoute).init(.{
     .metal_fast_bf16 = .inner_unit,
     .metal_mlx_bf16 = .inner_unit,
     .metal_f32 = .inner_unit,
+    .metal_mlx_f32 = .inner_unit,
 });
 
 const ROPE_ROW_CONTIG = op_contract.LayoutCap(RopeRoute).init(.{
     .metal_fast_bf16 = .row_contiguous,
     .metal_mlx_bf16 = .row_contiguous,
     .metal_f32 = .row_contiguous,
+    .metal_mlx_f32 = .row_contiguous,
 });
 
 pub const rope_contract: op_contract.OpContract(
@@ -6154,6 +6157,7 @@ pub const rope_contract: op_contract.OpContract(
         .metal_fast_bf16 = &.{"qs_rope_bf16"},
         .metal_mlx_bf16 = &.{"qs_rope_mlx_bf16"},
         .metal_f32 = &.{"qs_rope_f32"},
+        .metal_mlx_f32 = &.{"qs_rope_mlx_f32"},
     }),
     .dims = ropeDims,
 };
@@ -6200,15 +6204,17 @@ pub const rope_dynamic_contract: op_contract.OpContract(
         .metal_fast_bf16 = &.{"qs_rope_dynamic_bf16"},
         .metal_mlx_bf16 = &.{"qs_rope_dynamic_mlx_bf16"},
         .metal_f32 = &.{"qs_rope_dynamic_f32"},
+        .metal_mlx_f32 = &.{"qs_rope_dynamic_mlx_f32"},
     }),
     .dims = ropeDynamicDims,
 };
 
-fn ropeRoute(dev: Device, x: Tensor) Error!RopeRoute {
+fn ropeRoute(dev: Device, x: Tensor, force_mlx: bool) Error!RopeRoute {
+    const use_mlx = force_mlx or dev.isMlxMathOrder();
     return switch (dev.vt.kind) {
         .metal => switch (x.dtype) {
-            .bfloat16 => if (dev.isMlxMathOrder()) .metal_mlx_bf16 else .metal_fast_bf16,
-            .float32 => .metal_f32,
+            .bfloat16 => if (use_mlx) .metal_mlx_bf16 else .metal_fast_bf16,
+            .float32 => if (use_mlx) .metal_mlx_f32 else .metal_f32,
             else => Error.InvalidDType,
         },
         .cuda, .hip, .rdna4_hsa => Error.UnsupportedOperation,
@@ -6229,10 +6235,12 @@ fn dispatchRopeMetal(
     v: op_contract.Validated(RopeRoute, RopeDims),
 ) Error!void {
     if (v.dims.B == 0 or v.dims.H == 0 or v.dims.S == 0 or v.dims.D == 0) return;
-    const inv_freq_scale: f32 = if (dims > 0)
-        @floatCast(-2.0 * std.math.log2(@as(f64, base)) / @as(f64, @floatFromInt(dims)))
+    const inv_freq_scale_f64: f64 = if (dims > 0)
+        -2.0 * std.math.log2(@as(f64, base)) / @as(f64, @floatFromInt(dims))
     else
         0.0;
+    const inv_freq_scale: f32 = @floatCast(inv_freq_scale_f64);
+    const inv_freq_scale_lo: f32 = @floatCast(inv_freq_scale_f64 - @as(f64, inv_freq_scale));
     const log2_base: f32 = std.math.log2(base);
     const params: QsRopeParams = .{
         .B = v.dims.B,
@@ -6246,6 +6254,7 @@ fn dispatchRopeMetal(
         .scale = scale,
         .inv_freq_scale = inv_freq_scale,
         .log2_base = log2_base,
+        .inv_freq_scale_lo = inv_freq_scale_lo,
         .x_sb = v.dims.x_sb,
         .x_sh = v.dims.x_sh,
         .x_ss = v.dims.x_ss,
@@ -6257,10 +6266,22 @@ fn dispatchRopeMetal(
     try enc.setTensor(out, 1);
     try enc.setValue(QsRopeParams, &params, 2);
 
-    const n_quads = ceilDiv(v.dims.D, 4);
-    const tg_x: u32 = @min(n_quads, 64);
-    const tg_y: u32 = @min(v.dims.S, 256 / tg_x);
-    try enc.launchThreads(ticket, .{ n_quads, v.dims.S, v.dims.total_bh }, .{ tg_x, tg_y, 1 });
+    switch (v.route) {
+        .metal_fast_bf16, .metal_f32 => {
+            const total_x = (dims >> 1) + ceilDiv(v.dims.D - dims, 2);
+            const h_tile: u32 = if (v.dims.S <= 4) 1 else @min(v.dims.H, 8);
+            const h_chunks = ceilDiv(v.dims.H, h_tile);
+            const tg_x: u32 = @min(total_x, 64);
+            const tg_y: u32 = @min(v.dims.S, 256 / tg_x);
+            try enc.launchThreads(ticket, .{ total_x, v.dims.S, v.dims.B * h_chunks }, .{ tg_x, tg_y, 1 });
+        },
+        .metal_mlx_bf16, .metal_mlx_f32 => {
+            const n_quads = ceilDiv(v.dims.D, 4);
+            const tg_x: u32 = @min(n_quads, 64);
+            const tg_y: u32 = @min(v.dims.S, 256 / tg_x);
+            try enc.launchThreads(ticket, .{ n_quads, v.dims.S, v.dims.total_bh }, .{ tg_x, tg_y, 1 });
+        },
+    }
 }
 
 /// Standalone deterministic RoPE (`bf16` or `f32`, static `i32` offset).
@@ -6279,7 +6300,7 @@ pub fn rope(
     scale: f32,
     offset: i32,
 ) Error!void {
-    const r = try ropeRoute(dev, x);
+    const r = try ropeRoute(dev, x, false);
     const facts: op_contract.Facts(RopeArg) = .init(.{
         .x = x.facts(),
         .out = out.facts(),
@@ -6287,7 +6308,33 @@ pub fn rope(
     const scalars: RopeScalars = .{ .dims = dims, .base = base };
     const v = try op_contract.validate(&rope_contract, r, &facts, scalars);
     switch (v.route) {
-        .metal_fast_bf16, .metal_mlx_bf16, .metal_f32 => try dispatchRopeMetal(dev, cache, enc, x, out, dims, traditional, base, scale, offset, v),
+        .metal_fast_bf16, .metal_mlx_bf16, .metal_f32, .metal_mlx_f32 => try dispatchRopeMetal(dev, cache, enc, x, out, dims, traditional, base, scale, offset, v),
+    }
+}
+
+/// Stock-MLX RoPE (`mlx_fast_rope` path): always runs stock MLX `exp2`/`fast::cos`/`fast::sin`
+/// bits independently of the deterministic `ops.rope` / `Step.rope` kernel.
+pub fn ropeMlx(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    x: Tensor,
+    out: Tensor,
+    dims: u32,
+    traditional: bool,
+    base: f32,
+    scale: f32,
+    offset: i32,
+) Error!void {
+    const r = try ropeRoute(dev, x, true);
+    const facts: op_contract.Facts(RopeArg) = .init(.{
+        .x = x.facts(),
+        .out = out.facts(),
+    });
+    const scalars: RopeScalars = .{ .dims = dims, .base = base };
+    const v = try op_contract.validate(&rope_contract, r, &facts, scalars);
+    switch (v.route) {
+        .metal_fast_bf16, .metal_mlx_bf16, .metal_f32, .metal_mlx_f32 => try dispatchRopeMetal(dev, cache, enc, x, out, dims, traditional, base, scale, offset, v),
     }
 }
 
@@ -6305,10 +6352,12 @@ fn dispatchRopeDynamicMetal(
     v: op_contract.Validated(RopeRoute, RopeDynamicDims),
 ) Error!void {
     if (v.dims.B == 0 or v.dims.H == 0 or v.dims.S == 0 or v.dims.D == 0) return;
-    const inv_freq_scale: f32 = if (dims > 0)
-        @floatCast(-2.0 * std.math.log2(@as(f64, base)) / @as(f64, @floatFromInt(dims)))
+    const inv_freq_scale_f64: f64 = if (dims > 0)
+        -2.0 * std.math.log2(@as(f64, base)) / @as(f64, @floatFromInt(dims))
     else
         0.0;
+    const inv_freq_scale: f32 = @floatCast(inv_freq_scale_f64);
+    const inv_freq_scale_lo: f32 = @floatCast(inv_freq_scale_f64 - @as(f64, inv_freq_scale));
     const log2_base: f32 = std.math.log2(base);
     const params: QsRopeParams = .{
         .B = v.dims.B,
@@ -6322,6 +6371,7 @@ fn dispatchRopeDynamicMetal(
         .scale = scale,
         .inv_freq_scale = inv_freq_scale,
         .log2_base = log2_base,
+        .inv_freq_scale_lo = inv_freq_scale_lo,
         .x_sb = v.dims.x_sb,
         .x_sh = v.dims.x_sh,
         .x_ss = v.dims.x_ss,
@@ -6334,10 +6384,22 @@ fn dispatchRopeDynamicMetal(
     try enc.setTensor(out, 2);
     try enc.setValue(QsRopeParams, &params, 3);
 
-    const n_quads = ceilDiv(v.dims.D, 4);
-    const tg_x: u32 = @min(n_quads, 64);
-    const tg_y: u32 = @min(v.dims.S, 256 / tg_x);
-    try enc.launchThreads(ticket, .{ n_quads, v.dims.S, v.dims.total_bh }, .{ tg_x, tg_y, 1 });
+    switch (v.route) {
+        .metal_fast_bf16, .metal_f32 => {
+            const total_x = (dims >> 1) + ceilDiv(v.dims.D - dims, 2);
+            const h_tile: u32 = if (v.dims.S <= 4) 1 else @min(v.dims.H, 8);
+            const h_chunks = ceilDiv(v.dims.H, h_tile);
+            const tg_x: u32 = @min(total_x, 64);
+            const tg_y: u32 = @min(v.dims.S, 256 / tg_x);
+            try enc.launchThreads(ticket, .{ total_x, v.dims.S, v.dims.B * h_chunks }, .{ tg_x, tg_y, 1 });
+        },
+        .metal_mlx_bf16, .metal_mlx_f32 => {
+            const n_quads = ceilDiv(v.dims.D, 4);
+            const tg_x: u32 = @min(n_quads, 64);
+            const tg_y: u32 = @min(v.dims.S, 256 / tg_x);
+            try enc.launchThreads(ticket, .{ n_quads, v.dims.S, v.dims.total_bh }, .{ tg_x, tg_y, 1 });
+        },
+    }
 }
 
 /// Standalone deterministic RoPE with device `i32` offset buffer (`offsets` of length `1` or `B`).
@@ -6353,7 +6415,7 @@ pub fn ropeDynamic(
     base: f32,
     scale: f32,
 ) Error!void {
-    const r = try ropeRoute(dev, x);
+    const r = try ropeRoute(dev, x, false);
     const facts: op_contract.Facts(RopeDynamicArg) = .init(.{
         .x = x.facts(),
         .offsets = offsets.facts(),
@@ -6362,7 +6424,34 @@ pub fn ropeDynamic(
     const scalars: RopeScalars = .{ .dims = dims, .base = base };
     const v = try op_contract.validate(&rope_dynamic_contract, r, &facts, scalars);
     switch (v.route) {
-        .metal_fast_bf16, .metal_mlx_bf16, .metal_f32 => try dispatchRopeDynamicMetal(dev, cache, enc, x, offsets, out, dims, traditional, base, scale, v),
+        .metal_fast_bf16, .metal_mlx_bf16, .metal_f32, .metal_mlx_f32 => try dispatchRopeDynamicMetal(dev, cache, enc, x, offsets, out, dims, traditional, base, scale, v),
+    }
+}
+
+/// Stock-MLX dynamic RoPE (`mlx_fast_rope_dynamic` path): always runs stock MLX bits
+/// independently of the deterministic `ops.ropeDynamic` kernel.
+pub fn ropeDynamicMlx(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    x: Tensor,
+    offsets: Tensor,
+    out: Tensor,
+    dims: u32,
+    traditional: bool,
+    base: f32,
+    scale: f32,
+) Error!void {
+    const r = try ropeRoute(dev, x, true);
+    const facts: op_contract.Facts(RopeDynamicArg) = .init(.{
+        .x = x.facts(),
+        .offsets = offsets.facts(),
+        .out = out.facts(),
+    });
+    const scalars: RopeScalars = .{ .dims = dims, .base = base };
+    const v = try op_contract.validate(&rope_dynamic_contract, r, &facts, scalars);
+    switch (v.route) {
+        .metal_fast_bf16, .metal_mlx_bf16, .metal_f32, .metal_mlx_f32 => try dispatchRopeDynamicMetal(dev, cache, enc, x, offsets, out, dims, traditional, base, scale, v),
     }
 }
 

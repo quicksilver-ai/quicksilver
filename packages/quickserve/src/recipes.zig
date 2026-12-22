@@ -209,9 +209,9 @@ fn dirExists(allocator: Allocator, path: []const u8) bool {
     return true;
 }
 
-fn checkRelativeFileExists(allocator: Allocator, recipe_path: []const u8, rel_val: []const u8) bool {
+fn resolveRelativeRecipePath(allocator: Allocator, recipe_path: []const u8, rel_val: []const u8) ?[]u8 {
     const base_dir = std.fs.path.dirname(recipe_path) orelse ".";
-    const joined = std.fs.path.join(allocator, &.{ base_dir, rel_val }) catch return false;
+    const joined = std.fs.path.join(allocator, &.{ base_dir, rel_val }) catch return null;
     defer allocator.free(joined);
     var trimmed: []const u8 = joined;
     while (trimmed.len > 1 and trimmed[trimmed.len - 1] == '/') {
@@ -219,20 +219,14 @@ fn checkRelativeFileExists(allocator: Allocator, recipe_path: []const u8, rel_va
     }
     const file_st = fsopen.statOptional(allocator, fsopen.CWD, trimmed, .{ .source = .typed, .max_bytes = 0 }, .file) catch |err| switch (err) {
         error.NotRegular => {
-            const dir_st = fsopen.statOptional(allocator, fsopen.CWD, trimmed, .{ .source = .typed, .max_bytes = 0 }, .directory) catch return false;
-            return dir_st != null;
+            const dir_st = fsopen.statOptional(allocator, fsopen.CWD, trimmed, .{ .source = .typed, .max_bytes = 0 }, .directory) catch return null;
+            if (dir_st == null) return null;
+            return fsopen.canonicalPath(allocator, trimmed) catch null;
         },
-        else => return false,
+        else => return null,
     };
-    return file_st != null;
-}
-
-fn isPathLikeKey(key: []const u8) bool {
-    return std.mem.endsWith(u8, key, "_path") or
-        std.mem.endsWith(u8, key, "_file") or
-        std.mem.endsWith(u8, key, "_dir") or
-        std.mem.eql(u8, key, "path") or
-        std.mem.eql(u8, key, "file");
+    if (file_st == null) return null;
+    return fsopen.canonicalPath(allocator, trimmed) catch null;
 }
 
 fn looksRelativePath(s: []const u8) bool {
@@ -316,7 +310,6 @@ fn yamlNodeToJsonValue(
     aa: Allocator,
     node: *const qsyaml.Node,
     recipe_path: []const u8,
-    parent_key: ?[]const u8,
     diag: ?*Diagnostic,
 ) ServeError!std.json.Value {
     return switch (node.*) {
@@ -335,18 +328,14 @@ fn yamlNodeToJsonValue(
                     if (std.math.isFinite(fv)) break :blk .{ .float = fv };
                 } else |_| {}
             }
-            // R4: relative path values inside serve.engine_options resolve against recipe file.
-            if (recipe_path.len > 0 and sc.text.len > 0 and !std.fs.path.isAbsolute(sc.text)) {
-                const is_rel = looksRelativePath(sc.text) or (if (parent_key) |k| isPathLikeKey(k) else false);
-                if (is_rel) {
-                    if (!checkRelativeFileExists(aa, recipe_path, sc.text)) {
-                        if (diag) |d| d.set("missing relative path '{s}' referenced by recipe '{s}'", .{ sc.text, recipe_path });
-                        return error.RelativePathMissing;
-                    }
-                    const base_dir = std.fs.path.dirname(recipe_path) orelse ".";
-                    const resolved = try std.fs.path.join(aa, &.{ base_dir, sc.text });
-                    break :blk .{ .string = resolved };
-                }
+            // R4 (#987): resolve only explicit `./` or `../` relative path values against
+            // the recipe file directory into canonical absolute paths; bare strings stay verbatim.
+            if (recipe_path.len > 0 and sc.text.len > 0 and !std.fs.path.isAbsolute(sc.text) and looksRelativePath(sc.text)) {
+                const resolved = resolveRelativeRecipePath(aa, recipe_path, sc.text) orelse {
+                    if (diag) |d| d.set("missing relative path '{s}' referenced by recipe '{s}'", .{ sc.text, recipe_path });
+                    return error.RelativePathMissing;
+                };
+                break :blk .{ .string = resolved };
             }
             break :blk .{ .string = try aa.dupe(u8, sc.text) };
         },
@@ -354,7 +343,7 @@ fn yamlNodeToJsonValue(
             var arr = std.json.Array.init(aa);
             try arr.ensureTotalCapacity(l.items.items.len);
             for (l.items.items) |*item| {
-                arr.appendAssumeCapacity(try yamlNodeToJsonValue(aa, item, recipe_path, null, diag));
+                arr.appendAssumeCapacity(try yamlNodeToJsonValue(aa, item, recipe_path, diag));
             }
             break :blk .{ .array = arr };
         },
@@ -363,7 +352,7 @@ fn yamlNodeToJsonValue(
             var it = m.entries.iterator();
             while (it.next()) |kv| {
                 const k = try aa.dupe(u8, kv.key_ptr.*);
-                const v = try yamlNodeToJsonValue(aa, kv.value_ptr, recipe_path, kv.key_ptr.*, diag);
+                const v = try yamlNodeToJsonValue(aa, kv.value_ptr, recipe_path, diag);
                 try obj.put(aa, k, v);
             }
             break :blk .{ .object = obj };
@@ -500,7 +489,7 @@ pub fn parseServeBlock(
                 if (diag) |d| d.set("serve.engine_options option 'cuda_rms_threads' is not supported", .{});
                 return error.InvalidEngineOptions;
             }
-            const jval = try yamlNodeToJsonValue(aa, n, recipe_path, null, diag);
+            const jval = try yamlNodeToJsonValue(aa, n, recipe_path, diag);
             out.engine_options_json = try std.json.Stringify.valueAlloc(allocator, jval, .{});
         }
     }
@@ -511,7 +500,7 @@ pub fn parseServeBlock(
                 if (diag) |d| d.set("serve.defaults must be a YAML mapping", .{});
                 return error.InvalidDefaults;
             };
-            const jval = try yamlNodeToJsonValue(aa, n, "", null, diag);
+            const jval = try yamlNodeToJsonValue(aa, n, "", diag);
             try validateSamplingDefaultsObject(jval.object, &out.defaults, diag);
         }
     }

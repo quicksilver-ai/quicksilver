@@ -116,6 +116,8 @@ pub const RopePositionsParams = extern struct {
     o_sh: u64,
     o_ss: u64,
     pos_sb: u64,
+    inv_freq_scale_lo: f32,
+    _pad: u32,
 };
 
 pub const PagedAttnParams = extern struct {
@@ -200,7 +202,7 @@ comptime {
     if (@offsetOf(RopeKvParams, "pos_scale") != 40) @compileError("RopeKvParams.pos_scale offset mismatch");
     if (@offsetOf(RopeKvParams, "_pad") != 44) @compileError("RopeKvParams._pad offset mismatch");
 
-    if (@sizeOf(RopePositionsParams) != 88) @compileError("RopePositionsParams ABI size mismatch");
+    if (@sizeOf(RopePositionsParams) != 96) @compileError("RopePositionsParams ABI size mismatch");
     if (@offsetOf(RopePositionsParams, "B") != 0) @compileError("RopePositionsParams.B offset mismatch");
     if (@offsetOf(RopePositionsParams, "H") != 4) @compileError("RopePositionsParams.H offset mismatch");
     if (@offsetOf(RopePositionsParams, "S") != 8) @compileError("RopePositionsParams.S offset mismatch");
@@ -216,6 +218,8 @@ comptime {
     if (@offsetOf(RopePositionsParams, "o_sh") != 64) @compileError("RopePositionsParams.o_sh offset mismatch");
     if (@offsetOf(RopePositionsParams, "o_ss") != 72) @compileError("RopePositionsParams.o_ss offset mismatch");
     if (@offsetOf(RopePositionsParams, "pos_sb") != 80) @compileError("RopePositionsParams.pos_sb offset mismatch");
+    if (@offsetOf(RopePositionsParams, "inv_freq_scale_lo") != 88) @compileError("RopePositionsParams.inv_freq_scale_lo offset mismatch");
+    if (@offsetOf(RopePositionsParams, "_pad") != 92) @compileError("RopePositionsParams._pad offset mismatch");
 
     if (@sizeOf(PagedAttnParams) != 48) @compileError("PagedAttnParams ABI size mismatch");
     if (@offsetOf(PagedAttnParams, "B") != 0) @compileError("PagedAttnParams.B offset mismatch");

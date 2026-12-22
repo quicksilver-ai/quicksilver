@@ -421,11 +421,6 @@ const Walker = struct {
         container_arg: ?Ast.Node.Index = null,
     };
 
-    const TypeAliasDecl = struct {
-        name: []const u8,
-        rhs: Ast.Node.Index,
-    };
-
     const PubFnDecl = struct {
         proto_node: Ast.Node.Index,
         body_node: ?Ast.Node.Index,
@@ -448,7 +443,6 @@ const Walker = struct {
     has_name_rule: bool = false,
     has_string_rule: bool = false,
     has_position_rule: bool = false,
-    has_fn_requires_rule: bool = false,
     has_no_self_after_rmw_rule: bool = false,
     has_untrusted_git_rule: bool = false,
     has_receiver_calls_rule: bool = false,
@@ -466,9 +460,6 @@ const Walker = struct {
     decl_names: std.ArrayListUnmanaged([]const u8) = .empty,
     tok_decl_id: []u32 = &.{},
     tok_in_test: []bool = &.{},
-    // Collected for `fn_requires` when `has_fn_requires_rule == true`.
-    type_aliases: std.ArrayListUnmanaged(TypeAliasDecl) = .empty,
-    pub_fns: std.ArrayListUnmanaged(PubFnDecl) = .empty,
     // Collected for `no_self_after_rmw` when `has_no_self_after_rmw_rule == true`.
     all_fns: std.ArrayListUnmanaged(PubFnDecl) = .empty,
 
@@ -499,8 +490,6 @@ const Walker = struct {
         self.decl_stack.deinit(self.scratch);
         self.frame_stack.deinit(self.scratch);
         self.decl_names.deinit(self.scratch);
-        self.type_aliases.deinit(self.scratch);
-        self.pub_fns.deinit(self.scratch);
         self.all_fns.deinit(self.scratch);
     }
 
@@ -765,17 +754,6 @@ const Walker = struct {
                 else
                     false;
 
-                if (self.has_fn_requires_rule and container_scope and !self.in_test and
-                    tree.tokenTag(vd.ast.mut_token) == .keyword_const)
-                {
-                    if (vd.ast.init_node.unwrap()) |init_n| {
-                        if (!init_is_container) {
-                            const alias_copy = try self.scratch.dupe(u8, var_name);
-                            try self.type_aliases.append(self.scratch, .{ .name = alias_copy, .rhs = init_n });
-                        }
-                    }
-                }
-
                 if (container_scope or init_is_container) {
                     try self.pushDecl(var_name, node);
                     action.pop_decl = true;
@@ -792,20 +770,6 @@ const Walker = struct {
                     try self.pushDecl(fn_name, node);
                     action.pop_decl = true;
 
-                    if (self.has_fn_requires_rule and fp.visib_token != null and
-                        tree.tokenTag(fp.visib_token.?) == .keyword_pub)
-                    {
-                        const decl_path = try std.mem.join(self.scratch, ".", self.decl_stack.items);
-                        try self.pub_fns.append(self.scratch, .{
-                            .proto_node = pair[0],
-                            .body_node = pair[1],
-                            .name_tok = ntok,
-                            .fn_name = try self.scratch.dupe(u8, fn_name),
-                            .decl_path = decl_path,
-                            .is_file_scope = is_file_scope,
-                            .in_test = self.in_test,
-                        });
-                    }
                     if (self.has_no_self_after_rmw_rule) {
                         const decl_path = try std.mem.join(self.scratch, ".", self.decl_stack.items);
                         try self.all_fns.append(self.scratch, .{
@@ -823,28 +787,12 @@ const Walker = struct {
             .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => {
                 var pbuf: [1]Ast.Node.Index = undefined;
                 const fp = tree.fullFnProto(&pbuf, node).?;
-                const is_file_scope = self.decl_stack.items.len == 0;
                 if (fp.name_token) |ntok| {
                     if (container_scope) {
                         const fn_name = try ast.decodeIdent(self.allocator, tree.tokenSlice(ntok));
                         defer self.allocator.free(fn_name);
                         try self.pushDecl(fn_name, node);
                         action.pop_decl = true;
-
-                        if (self.has_fn_requires_rule and fp.visib_token != null and
-                            tree.tokenTag(fp.visib_token.?) == .keyword_pub)
-                        {
-                            const decl_path = try std.mem.join(self.scratch, ".", self.decl_stack.items);
-                            try self.pub_fns.append(self.scratch, .{
-                                .proto_node = node,
-                                .body_node = null,
-                                .name_tok = ntok,
-                                .fn_name = try self.scratch.dupe(u8, fn_name),
-                                .decl_path = decl_path,
-                                .is_file_scope = is_file_scope,
-                                .in_test = self.in_test,
-                            });
-                        }
                     }
                 }
             },
@@ -905,7 +853,7 @@ const Walker = struct {
                                     }
                                 }
                             },
-                            .names_only_in_owners, .align_only_names, .strings_only_in_owners, .strings_match_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result => {},
+                            .names_only_in_owners, .align_only_names, .strings_only_in_owners, .strings_match_only_in_owners, .no_binop_on_field, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result => {},
                         }
                     }
                 }
@@ -973,7 +921,7 @@ const Walker = struct {
                                         try self.emitRowHit(ri, main_tok, decoded, msg);
                                     }
                                 },
-                                .no_builtin, .no_embed_suffixes, .names_only_in_owners, .align_only_names, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result => {},
+                                .no_builtin, .no_embed_suffixes, .names_only_in_owners, .align_only_names, .no_binop_on_field, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result => {},
                             }
                         }
                     }
@@ -1059,7 +1007,7 @@ const Walker = struct {
                             try self.emitRowHitAtDecl(ri, nt.tok, cur_decl, nt.name, msg);
                         }
                     },
-                    .no_builtin, .no_embed_suffixes, .strings_only_in_owners, .strings_match_only_in_owners, .fn_requires, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result => {},
+                    .no_builtin, .no_embed_suffixes, .strings_only_in_owners, .strings_match_only_in_owners, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm, .no_error_dropping_handlers, .no_method_on_call_result => {},
                 }
             }
         }
@@ -2454,146 +2402,6 @@ const Walker = struct {
         }
     }
 
-    fn evalFnRequiresRules(self: *Walker) !void {
-        if (!self.has_fn_requires_rule) return;
-
-        for (self.rows, 0..) |row, ri| {
-            const spec = switch (row.rule) {
-                .fn_requires => |s| s,
-                else => continue,
-            };
-            if (!pathInScope(self.rel_path, row.scope)) continue;
-
-            // Fixed-point same-file alias closure starting from `spec.param_type`.
-            var known_names: std.ArrayListUnmanaged([]const u8) = .empty;
-            defer known_names.deinit(self.scratch);
-            try known_names.append(self.scratch, spec.param_type);
-
-            var changed = true;
-            while (changed) {
-                changed = false;
-                for (self.type_aliases.items) |ta| {
-                    if (listContains(known_names.items, ta.name)) continue;
-                    if (try subtreeMentionsAnyName(self.scratch, self.tree, ta.rhs, known_names.items)) {
-                        try known_names.append(self.scratch, ta.name);
-                        changed = true;
-                    }
-                }
-            }
-
-            const outcomes = try self.scratch.alloc(FnOutcome, self.pub_fns.items.len);
-            defer self.scratch.free(outcomes);
-            @memset(outcomes, .not_selected);
-
-            // Phase 1: parameter classification (fail-closed) and body form check.
-            for (self.pub_fns.items, 0..) |pfn, fi| {
-                if (!row.include_tests and pfn.in_test) continue;
-
-                var pbuf: [1]Ast.Node.Index = undefined;
-                const fp = self.tree.fullFnProto(&pbuf, pfn.proto_node).?;
-                var it = fp.iterate(self.tree);
-                var has_canonical = false;
-                var enc_param_name: ?[]const u8 = null;
-                var param_fail_msg: ?[]const u8 = null;
-
-                while (it.next()) |param| {
-                    if (param.anytype_ellipsis3) |at_tok| {
-                        if (self.tree.tokenTag(at_tok) == .keyword_anytype) {
-                            param_fail_msg = "pub fn parameter uses 'anytype' (fail-closed for fn_requires)";
-                            break;
-                        }
-                    }
-                    if (param.type_expr) |texpr| {
-                        if (try isCanonicalMutPtrTo(self.scratch, self.tree, texpr, spec.param_type)) {
-                            has_canonical = true;
-                            if (param.name_token) |pname_tok| {
-                                enc_param_name = try ast.decodeIdent(self.scratch, self.tree.tokenSlice(pname_tok));
-                            }
-                        } else if (try subtreeMentionsAnyName(self.scratch, self.tree, texpr, known_names.items)) {
-                            param_fail_msg = try std.fmt.allocPrint(
-                                self.scratch,
-                                "pub fn parameter uses non-canonical or aliased form of '*{s}'",
-                                .{spec.param_type},
-                            );
-                            break;
-                        }
-                    }
-                }
-
-                if (param_fail_msg) |msg| {
-                    outcomes[fi] = .{ .fail = msg };
-                    continue;
-                }
-                if (!has_canonical) continue;
-
-                const body_node = pfn.body_node orelse {
-                    outcomes[fi] = .{ .fail = "bodyless pub fn cannot run required validation call" };
-                    continue;
-                };
-                outcomes[fi] = try classifyFnRequiresBody(
-                    self.scratch,
-                    self.tree,
-                    body_node,
-                    enc_param_name,
-                    spec,
-                );
-            }
-
-            // Phase 2: resolve same-file forwards transitively with cycle detection and emit findings.
-            for (self.pub_fns.items, 0..) |pfn, fi| {
-                const final_fail: ?[]const u8 = switch (outcomes[fi]) {
-                    .not_selected, .valid_direct => null,
-                    .fail => |msg| msg,
-                    .forward_only, .valid_with_guard => |target_name| blk: {
-                        const visited = try self.scratch.alloc(bool, self.pub_fns.items.len);
-                        defer self.scratch.free(visited);
-                        @memset(visited, false);
-                        visited[fi] = true;
-
-                        var cur_target: []const u8 = target_name;
-                        while (true) {
-                            const target_idx = findFileScopePubFn(self.pub_fns.items, cur_target) orelse {
-                                break :blk try std.fmt.allocPrint(
-                                    self.scratch,
-                                    "forward target '{s}' is not a file-scope checked pub fn",
-                                    .{cur_target},
-                                );
-                            };
-                            if (visited[target_idx]) {
-                                break :blk try std.fmt.allocPrint(
-                                    self.scratch,
-                                    "cyclic forward chain involving '{s}'",
-                                    .{cur_target},
-                                );
-                            }
-                            visited[target_idx] = true;
-                            switch (outcomes[target_idx]) {
-                                .valid_direct => break :blk null,
-                                .not_selected => break :blk try std.fmt.allocPrint(
-                                    self.scratch,
-                                    "forward target '{s}' is not selected by fn_requires",
-                                    .{cur_target},
-                                ),
-                                .fail => break :blk try std.fmt.allocPrint(
-                                    self.scratch,
-                                    "forward target '{s}' fails fn_requires",
-                                    .{cur_target},
-                                ),
-                                .forward_only, .valid_with_guard => |next_target| {
-                                    cur_target = next_target;
-                                },
-                            }
-                        }
-                    },
-                };
-
-                if (final_fail) |msg| {
-                    try self.emitRowHitAtDecl(ri, pfn.name_tok, pfn.decl_path, pfn.fn_name, msg);
-                }
-            }
-        }
-    }
-
     fn evalUntrustedGitRules(self: *Walker) !void {
         if (!self.has_untrusted_git_rule) return;
 
@@ -3683,498 +3491,6 @@ fn isAllowedPolicyTypeExpr(
     }
 }
 
-fn findFileScopePubFn(pub_fns: []const Walker.PubFnDecl, name: []const u8) ?usize {
-    for (pub_fns, 0..) |pfn, idx| {
-        if (pfn.is_file_scope and std.mem.eql(u8, pfn.fn_name, name)) return idx;
-    }
-    return null;
-}
-
-/// Checks whether `texpr` is literally `*<param_type>` (mutable single-item pointer, no qualifiers,
-/// no module prefix, no alias).
-fn isCanonicalMutPtrTo(
-    scratch: std.mem.Allocator,
-    tree: *const Ast,
-    texpr: Ast.Node.Index,
-    param_type: []const u8,
-) !bool {
-    const unwrapped = ast.unwrapParens(tree, texpr);
-    const pt = tree.fullPtrType(unwrapped) orelse return false;
-    if (pt.size != .one) return false;
-    if (pt.const_token != null or pt.volatile_token != null or pt.allowzero_token != null) return false;
-    if (pt.ast.sentinel != .none or pt.ast.align_node != .none or pt.ast.addrspace_node != .none) return false;
-    if (pt.ast.bit_range_start != .none or pt.ast.bit_range_end != .none) return false;
-    const child = ast.unwrapParens(tree, pt.ast.child_type);
-    if (tree.nodeTag(child) != .identifier) return false;
-    const decoded = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(child)));
-    return std.mem.eql(u8, decoded, param_type);
-}
-
-/// Iteratively checks whether any identifier, field_access name, or `@field` string literal
-/// inside `root_node` matches any name in `names`.
-fn subtreeMentionsAnyName(
-    scratch: std.mem.Allocator,
-    tree: *const Ast,
-    root_node: Ast.Node.Index,
-    names: []const []const u8,
-) !bool {
-    var stack: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
-    defer stack.deinit(scratch);
-    var child_buf: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
-    defer child_buf.deinit(scratch);
-
-    try stack.append(scratch, root_node);
-    while (stack.pop()) |n| {
-        switch (tree.nodeTag(n)) {
-            .identifier => {
-                const decoded = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(n)));
-                if (listContains(names, decoded)) return true;
-            },
-            .field_access => {
-                const ftok = tree.nodeData(n).node_and_token[1];
-                const decoded = try ast.decodeIdent(scratch, tree.tokenSlice(ftok));
-                if (listContains(names, decoded)) return true;
-            },
-            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
-                const bname = tree.tokenSlice(tree.nodeMainToken(n));
-                if (std.mem.eql(u8, bname, "@field")) {
-                    var pbuf: [2]Ast.Node.Index = undefined;
-                    const params = tree.builtinCallParams(&pbuf, n) orelse &.{};
-                    if (params.len >= 2) {
-                        const inner = ast.unwrapNameExpr(tree, params[1]);
-                        if (try ast.decodeStringNode(scratch, tree, inner)) |decoded| {
-                            if (listContains(names, decoded)) return true;
-                        }
-                    }
-                }
-            },
-            else => {},
-        }
-        const kids = try ast.children(tree, n, &child_buf, scratch);
-        var i: usize = kids.len;
-        while (i > 0) {
-            i -= 1;
-            try stack.append(scratch, kids[i]);
-        }
-    }
-    return false;
-}
-
-/// Checks if `node` is `return f(...)` or `return try f(...)` where `f` is a bare `.identifier`.
-fn extractBareReturnCall(scratch: std.mem.Allocator, tree: *const Ast, node: Ast.Node.Index) !?[]const u8 {
-    if (tree.nodeTag(node) != .@"return") return null;
-    const val_node = tree.nodeData(node).opt_node.unwrap() orelse return null;
-    var expr = ast.unwrapParens(tree, val_node);
-    if (tree.nodeTag(expr) == .@"try") {
-        expr = ast.unwrapParens(tree, tree.nodeData(expr).node);
-    }
-    var cbuf: [1]Ast.Node.Index = undefined;
-    const call = tree.fullCall(&cbuf, expr) orelse return null;
-    const callee = ast.unwrapParens(tree, call.ast.fn_expr);
-    if (tree.nodeTag(callee) != .identifier) return null;
-    return try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(callee)));
-}
-
-/// Checks if `node` is `if (...) return [try] f(...);` or `if (...) { return [try] f(...); }`
-/// with no `else` branch and a bare `.identifier` callee `f`.
-fn extractLeadingGuardForward(scratch: std.mem.Allocator, tree: *const Ast, node: Ast.Node.Index) !?[]const u8 {
-    const full_if = tree.fullIf(node) orelse return null;
-    if (full_if.ast.else_expr != .none) return null;
-    const then_n = full_if.ast.then_expr;
-    if (try extractBareReturnCall(scratch, tree, then_n)) |target| return target;
-    var bbuf: [2]Ast.Node.Index = undefined;
-    if (tree.blockStatements(&bbuf, then_n)) |stmts| {
-        if (stmts.len == 1) {
-            return try extractBareReturnCall(scratch, tree, stmts[0]);
-        }
-    }
-    return null;
-}
-
-/// Matches a dotted callee like `"op_contract.validate"` literally (no aliases).
-fn calleeMatchesDotted(scratch: std.mem.Allocator, tree: *const Ast, fn_expr: Ast.Node.Index, want: []const u8) !bool {
-    const expr = ast.unwrapParens(tree, fn_expr);
-    if (std.mem.indexOfScalar(u8, want, '.')) |dot| {
-        const want_base = want[0..dot];
-        const want_field = want[dot + 1 ..];
-        if (tree.nodeTag(expr) != .field_access) return false;
-        const pair = tree.nodeData(expr).node_and_token;
-        const base = ast.unwrapParens(tree, pair[0]);
-        if (tree.nodeTag(base) != .identifier) return false;
-        const base_name = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(base)));
-        const field_name = try ast.decodeIdent(scratch, tree.tokenSlice(pair[1]));
-        return std.mem.eql(u8, base_name, want_base) and std.mem.eql(u8, field_name, want_field);
-    } else {
-        if (tree.nodeTag(expr) != .identifier) return false;
-        const name = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(expr)));
-        return std.mem.eql(u8, name, want);
-    }
-}
-
-const CallStmtMatch = struct {
-    bound_var: ?[]const u8,
-    call_node: Ast.Node.Index,
-};
-
-/// Unwraps `call(...)`, `try call(...)`, `const x = call(...)`, or `const x = try call(...)`.
-fn unwrapCallStatement(scratch: std.mem.Allocator, tree: *const Ast, stmt: Ast.Node.Index) !?CallStmtMatch {
-    var bound_var: ?[]const u8 = null;
-    var expr = stmt;
-    switch (tree.nodeTag(stmt)) {
-        .local_var_decl, .simple_var_decl, .aligned_var_decl, .global_var_decl => {
-            const vd = tree.fullVarDecl(stmt) orelse return null;
-            if (tree.tokenTag(vd.ast.mut_token) != .keyword_const) return null;
-            bound_var = try ast.decodeIdent(scratch, tree.tokenSlice(vd.ast.mut_token + 1));
-            expr = vd.ast.init_node.unwrap() orelse return null;
-        },
-        else => {},
-    }
-    expr = ast.unwrapParens(tree, expr);
-    if (tree.nodeTag(expr) == .@"try") {
-        expr = ast.unwrapParens(tree, tree.nodeData(expr).node);
-    }
-    var cbuf: [1]Ast.Node.Index = undefined;
-    if (tree.fullCall(&cbuf, expr) == null) return null;
-    return .{ .bound_var = bound_var, .call_node = expr };
-}
-
-/// True iff `stmt` is a pure local `const` binding allowed between a route call and `validate`
-/// (e.g. `const facts: op_contract.Facts(...) = .init(.{ ... });` or `const scalars = .{ ... };`).
-/// Rejects `var`, control-flow statements, arbitrary calls (only `.init` and `.facts` allowed),
-/// references to `enc_param_name`, forbidden route predicates, and `.vt.kind`.
-fn isPurePreValidateConst(
-    scratch: std.mem.Allocator,
-    tree: *const Ast,
-    stmt: Ast.Node.Index,
-    enc_param_name: ?[]const u8,
-    forbidden_after: []const []const u8,
-) !bool {
-    const vd = tree.fullVarDecl(stmt) orelse return false;
-    if (tree.tokenTag(vd.ast.mut_token) != .keyword_const) return false;
-    const init_n = vd.ast.init_node.unwrap() orelse return false;
-
-    var stack: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
-    defer stack.deinit(scratch);
-    var child_buf: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
-    defer child_buf.deinit(scratch);
-
-    try stack.append(scratch, init_n);
-    while (stack.pop()) |n| {
-        switch (tree.nodeTag(n)) {
-            .@"return",
-            .@"break",
-            .@"continue",
-            .@"while",
-            .while_simple,
-            .while_cont,
-            .@"for",
-            .for_simple,
-            .@"switch",
-            .switch_comma,
-            .@"defer",
-            .@"errdefer",
-            .@"asm",
-            .asm_simple,
-            => return false,
-            .call, .call_comma, .call_one, .call_one_comma => {
-                var cbuf: [1]Ast.Node.Index = undefined;
-                const call = tree.fullCall(&cbuf, n).?;
-                const callee = ast.unwrapParens(tree, call.ast.fn_expr);
-                const allowed_call = switch (tree.nodeTag(callee)) {
-                    .enum_literal => blk: {
-                        const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(callee)));
-                        break :blk std.mem.eql(u8, nm, "init");
-                    },
-                    .field_access => blk: {
-                        const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeData(callee).node_and_token[1]));
-                        if (std.mem.eql(u8, nm, "init") or std.mem.eql(u8, nm, "facts")) break :blk true;
-                        break :blk try calleeMatchesDotted(scratch, tree, callee, "op_contract.Facts");
-                    },
-                    else => false,
-                };
-                if (!allowed_call) return false;
-            },
-            .identifier => {
-                const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(n)));
-                if (enc_param_name) |ep| {
-                    if (std.mem.eql(u8, nm, ep)) return false;
-                }
-                if (listContains(forbidden_after, nm)) return false;
-            },
-            .field_access => {
-                const ftok = tree.nodeData(n).node_and_token[1];
-                const nm = try ast.decodeIdent(scratch, tree.tokenSlice(ftok));
-                if (listContains(forbidden_after, nm)) return false;
-                if (try isVtAccess(scratch, tree, n)) return false;
-            },
-            else => {},
-        }
-        const kids = try ast.children(tree, n, &child_buf, scratch);
-        var i: usize = kids.len;
-        while (i > 0) {
-            i -= 1;
-            try stack.append(scratch, kids[i]);
-        }
-    }
-    return true;
-}
-
-fn isVtAccess(scratch: std.mem.Allocator, tree: *const Ast, node: Ast.Node.Index) !bool {
-    if (tree.nodeTag(node) != .field_access) return false;
-    const field_tok = tree.nodeData(node).node_and_token[1];
-    const field_name = try ast.decodeIdent(scratch, tree.tokenSlice(field_tok));
-    return std.mem.eql(u8, field_name, "vt");
-}
-
-fn isSwitchOnVarRoute(scratch: std.mem.Allocator, tree: *const Ast, node: Ast.Node.Index, v_name: []const u8) !bool {
-    const sw = tree.fullSwitch(node) orelse return false;
-    const cond = ast.unwrapParens(tree, sw.ast.condition);
-    if (tree.nodeTag(cond) != .field_access) return false;
-    const pair = tree.nodeData(cond).node_and_token;
-    const base = ast.unwrapParens(tree, pair[0]);
-    if (tree.nodeTag(base) != .identifier) return false;
-    const base_name = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(base)));
-    const field_name = try ast.decodeIdent(scratch, tree.tokenSlice(pair[1]));
-    return std.mem.eql(u8, base_name, v_name) and std.mem.eql(u8, field_name, "route");
-}
-
-fn subtreeHasForbiddenPredicate(
-    scratch: std.mem.Allocator,
-    tree: *const Ast,
-    root_node: Ast.Node.Index,
-    forbidden: []const []const u8,
-    forbid_vt: bool,
-) !bool {
-    var stack: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
-    defer stack.deinit(scratch);
-    var child_buf: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
-    defer child_buf.deinit(scratch);
-
-    try stack.append(scratch, root_node);
-    while (stack.pop()) |n| {
-        switch (tree.nodeTag(n)) {
-            .identifier => {
-                const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(n)));
-                if (listContains(forbidden, nm)) return true;
-            },
-            .field_access => {
-                const ftok = tree.nodeData(n).node_and_token[1];
-                const nm = try ast.decodeIdent(scratch, tree.tokenSlice(ftok));
-                if (listContains(forbidden, nm)) return true;
-                if (forbid_vt and try isVtAccess(scratch, tree, n)) return true;
-            },
-            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
-                const bname = tree.tokenSlice(tree.nodeMainToken(n));
-                if (std.mem.eql(u8, bname, "@field")) {
-                    var pbuf: [2]Ast.Node.Index = undefined;
-                    const params = tree.builtinCallParams(&pbuf, n) orelse &.{};
-                    if (params.len >= 2) {
-                        const inner = ast.unwrapNameExpr(tree, params[1]);
-                        if (try ast.decodeStringNode(scratch, tree, inner)) |decoded| {
-                            if (listContains(forbidden, decoded)) return true;
-                            if (forbid_vt and (std.mem.eql(u8, decoded, "vt") or std.mem.eql(u8, decoded, "kind"))) return true;
-                        }
-                    }
-                }
-            },
-            else => {},
-        }
-        const kids = try ast.children(tree, n, &child_buf, scratch);
-        var ci: usize = kids.len;
-        while (ci > 0) {
-            ci -= 1;
-            try stack.append(scratch, kids[ci]);
-        }
-    }
-    return false;
-}
-
-const FnOutcome = union(enum) {
-    not_selected,
-    valid_direct,
-    forward_only: []const u8,
-    valid_with_guard: []const u8,
-    fail: []const u8,
-};
-
-fn classifyFnRequiresBody(
-    scratch: std.mem.Allocator,
-    tree: *const Ast,
-    body_node: Ast.Node.Index,
-    enc_param_name: ?[]const u8,
-    spec: root.FnRequires,
-) !FnOutcome {
-    var bbuf: [2]Ast.Node.Index = undefined;
-    const stmts = tree.blockStatements(&bbuf, body_node) orelse return .{ .fail = "function body is not a block" };
-    if (stmts.len == 0) return .{ .fail = "empty function body; missing required validation call" };
-
-    // Form 2: single-statement bare forward `return [try] f(...)`.
-    if (stmts.len == 1) {
-        if (try extractBareReturnCall(scratch, tree, stmts[0])) |target| {
-            return .{ .forward_only = target };
-        }
-    }
-
-    // Form 3: optional leading guarded forward `if (...) return [try] f(...);`.
-    var idx: usize = 0;
-    var guard_target: ?[]const u8 = null;
-    if (try extractLeadingGuardForward(scratch, tree, stmts[0])) |target| {
-        const full_if = tree.fullIf(stmts[0]).?;
-        if (try subtreeHasForbiddenPredicate(scratch, tree, full_if.ast.cond_expr, spec.forbidden_after, spec.forbid_vt_kind_after)) {
-            return .{ .fail = "leading guard condition uses forbidden route predicate or '.vt'" };
-        }
-        guard_target = target;
-        idx = 1;
-    }
-
-    // Form 1 step 1: optional leading route call from `spec.before`.
-    var route_var: ?[]const u8 = null;
-    if (idx < stmts.len and spec.before.len > 0) {
-        if (try unwrapCallStatement(scratch, tree, stmts[idx])) |cm| {
-            var cbuf: [1]Ast.Node.Index = undefined;
-            const call = tree.fullCall(&cbuf, cm.call_node).?;
-            const callee = ast.unwrapParens(tree, call.ast.fn_expr);
-            if (tree.nodeTag(callee) == .identifier) {
-                const cname = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(callee)));
-                if (listContains(spec.before, cname)) {
-                    route_var = cm.bound_var;
-                    idx += 1;
-                }
-            }
-        }
-    }
-
-    // Form 1 step 2: optional pure `const` bindings (e.g. `const facts = ...;`) before `spec.first`.
-    while (idx < stmts.len) {
-        if (try unwrapCallStatement(scratch, tree, stmts[idx])) |cm| {
-            var cbuf: [1]Ast.Node.Index = undefined;
-            const call = tree.fullCall(&cbuf, cm.call_node).?;
-            if (try calleeMatchesDotted(scratch, tree, call.ast.fn_expr, spec.first)) break;
-        }
-        if (try isPurePreValidateConst(scratch, tree, stmts[idx], enc_param_name, spec.forbidden_after)) {
-            idx += 1;
-        } else {
-            break;
-        }
-    }
-
-    // Form 1 step 3: required literal call `spec.first` (`op_contract.validate`).
-    if (idx >= stmts.len) {
-        return .{ .fail = try std.fmt.allocPrint(scratch, "missing required leading call '{s}'", .{spec.first}) };
-    }
-    const first_match = (try unwrapCallStatement(scratch, tree, stmts[idx])) orelse {
-        return .{ .fail = try std.fmt.allocPrint(scratch, "must start with required call '{s}' or a bare same-file forward", .{spec.first}) };
-    };
-    var fcbuf: [1]Ast.Node.Index = undefined;
-    const first_call = tree.fullCall(&fcbuf, first_match.call_node).?;
-    if (!try calleeMatchesDotted(scratch, tree, first_call.ast.fn_expr, spec.first)) {
-        return .{ .fail = try std.fmt.allocPrint(scratch, "must start with required call '{s}' or a bare same-file forward", .{spec.first}) };
-    }
-
-    // If a `before` route call bound a variable `r`, verify arg 1 of `validate` is literally `r`.
-    if (route_var) |rname| {
-        if (first_call.ast.params.len < 2) {
-            return .{ .fail = "validate call missing route argument" };
-        }
-        const route_arg = ast.unwrapParens(tree, first_call.ast.params[1]);
-        if (tree.nodeTag(route_arg) != .identifier) {
-            return .{ .fail = "validate route argument must be the route variable bound by the route function" };
-        }
-        const arg_name = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(route_arg)));
-        if (!std.mem.eql(u8, arg_name, rname)) {
-            return .{ .fail = "validate route argument does not match route variable bound by the route function" };
-        }
-    }
-
-    if (spec.require_route_switch and first_match.bound_var == null) {
-        return .{ .fail = try std.fmt.allocPrint(scratch, "'{s}' result must be bound (const v = ...) for switch (v.route)", .{spec.first}) };
-    }
-    idx += 1;
-
-    // Form 1 step 4: post-validate body checks (no forbidden predicates, no .vt.kind, single switch(v.route)).
-    var top_route_switches: usize = 0;
-    var total_route_switches: usize = 0;
-    var stack: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
-    defer stack.deinit(scratch);
-    var child_buf: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
-    defer child_buf.deinit(scratch);
-
-    for (stmts[idx..]) |post_stmt| {
-        if (spec.require_route_switch) {
-            if (try isSwitchOnVarRoute(scratch, tree, post_stmt, first_match.bound_var.?)) {
-                top_route_switches += 1;
-            }
-        }
-        stack.clearRetainingCapacity();
-        try stack.append(scratch, post_stmt);
-        while (stack.pop()) |n| {
-            switch (tree.nodeTag(n)) {
-                .identifier => {
-                    const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(n)));
-                    if (listContains(spec.forbidden_after, nm)) {
-                        return .{ .fail = try std.fmt.allocPrint(scratch, "forbidden route predicate '{s}' after '{s}'", .{ nm, spec.first }) };
-                    }
-                },
-                .field_access => {
-                    const ftok = tree.nodeData(n).node_and_token[1];
-                    const nm = try ast.decodeIdent(scratch, tree.tokenSlice(ftok));
-                    if (listContains(spec.forbidden_after, nm)) {
-                        return .{ .fail = try std.fmt.allocPrint(scratch, "forbidden route predicate '{s}' after '{s}'", .{ nm, spec.first }) };
-                    }
-                    if (spec.forbid_vt_kind_after and try isVtAccess(scratch, tree, n)) {
-                        return .{ .fail = try std.fmt.allocPrint(scratch, "forbidden '.vt' / '.vt.kind' read after '{s}'", .{spec.first}) };
-                    }
-                },
-                .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
-                    const bname = tree.tokenSlice(tree.nodeMainToken(n));
-                    if (std.mem.eql(u8, bname, "@field")) {
-                        var pbuf: [2]Ast.Node.Index = undefined;
-                        const params = tree.builtinCallParams(&pbuf, n) orelse &.{};
-                        if (params.len >= 2) {
-                            const inner = ast.unwrapNameExpr(tree, params[1]);
-                            if (try ast.decodeStringNode(scratch, tree, inner)) |decoded| {
-                                if (listContains(spec.forbidden_after, decoded)) {
-                                    return .{ .fail = try std.fmt.allocPrint(scratch, "forbidden route predicate '{s}' after '{s}'", .{ decoded, spec.first }) };
-                                }
-                                if (spec.forbid_vt_kind_after and (std.mem.eql(u8, decoded, "vt") or std.mem.eql(u8, decoded, "kind"))) {
-                                    return .{ .fail = try std.fmt.allocPrint(scratch, "forbidden '.vt.kind' read via @field after '{s}'", .{spec.first}) };
-                                }
-                            }
-                        }
-                    }
-                },
-                .@"switch", .switch_comma => {
-                    if (spec.require_route_switch) {
-                        if (try isSwitchOnVarRoute(scratch, tree, n, first_match.bound_var.?)) {
-                            total_route_switches += 1;
-                        }
-                    }
-                },
-                else => {},
-            }
-            const kids = try ast.children(tree, n, &child_buf, scratch);
-            var ci: usize = kids.len;
-            while (ci > 0) {
-                ci -= 1;
-                try stack.append(scratch, kids[ci]);
-            }
-        }
-    }
-
-    if (spec.require_route_switch) {
-        if (total_route_switches != 1 or top_route_switches != 1) {
-            return .{ .fail = try std.fmt.allocPrint(
-                scratch,
-                "post-validate body must dispatch via exactly one top-level switch ({s}.route) (found {d} top-level, {d} total)",
-                .{ first_match.bound_var.?, top_route_switches, total_route_switches },
-            ) };
-        }
-    }
-
-    if (guard_target) |gt| return .{ .valid_with_guard = gt };
-    return .valid_direct;
-}
-
 /// Validates raw file bytes, tokenizes/parses with `std.zig.Ast`, decodes all string/quoted-ident
 /// escapes, and runs every active row + `ZC-COMPUTED` over the parsed tree.
 pub fn checkBytes(
@@ -4305,7 +3621,6 @@ pub fn checkBytes(
     var has_name_rule = false;
     var has_string_rule = false;
     var has_position_rule = false;
-    var has_fn_requires_rule = false;
     var has_no_self_after_rmw_rule = false;
     var has_untrusted_git_rule = false;
     var has_receiver_calls_rule = false;
@@ -4341,7 +3656,6 @@ pub fn checkBytes(
                 has_name_rule = true;
                 has_position_rule = true;
             },
-            .fn_requires => has_fn_requires_rule = true,
             .no_self_after_rmw => has_no_self_after_rmw_rule = true,
             .untrusted_git_subcommands => has_untrusted_git_rule = true,
             .receiver_aware_calls => has_receiver_calls_rule = true,
@@ -4354,7 +3668,7 @@ pub fn checkBytes(
         }
     }
 
-    // 5. Walk AST via `ast.children`, evaluate builtin + ZC-COMPUTED rules, then name/position/receiver/literal/fn_requires/rmw/untrusted_git rules.
+    // 5. Walk AST via `ast.children`, evaluate builtin + ZC-COMPUTED rules, then name/position/receiver/literal/rmw/untrusted_git rules.
     var walker: Walker = .{
         .allocator = allocator,
         .scratch = scratch,
@@ -4368,7 +3682,6 @@ pub fn checkBytes(
         .has_name_rule = has_name_rule,
         .has_string_rule = has_string_rule,
         .has_position_rule = has_position_rule,
-        .has_fn_requires_rule = has_fn_requires_rule,
         .has_no_self_after_rmw_rule = has_no_self_after_rmw_rule,
         .has_untrusted_git_rule = has_untrusted_git_rule,
         .has_receiver_calls_rule = has_receiver_calls_rule,
@@ -4401,7 +3714,6 @@ pub fn checkBytes(
     }
     try walker.evalNoInlineAsmRules();
     try walker.evalNoMethodOnCallResultRules();
-    try walker.evalFnRequiresRules();
     try walker.evalNoSelfAfterRmwRules();
     try walker.evalUntrustedGitRules();
 }
