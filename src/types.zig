@@ -174,6 +174,334 @@ pub const HostByteRange = struct {
     }
 };
 
+/// Correct-by-construction backing & dynamic-patch location for a `Tensor` (`#1155`).
+/// Replaces the six loose location fields (`mtl_buf`, `byte_offset`, `host_ptr`, `inline_ptr`,
+/// `patch_id`, `patch_rel_offset`) with one tagged union so impossible combinations
+/// (`byte_offset` on `.none`/inline, `patch_rel_offset` without `patch_id`, simultaneous
+/// GPU buffer + inline bytes, or unbounded inline pointers) are unrepresentable at compile time.
+pub const TensorLoc = union(enum) {
+    /// Metadata-only (no GPU buffer, no host pointer, no patch).
+    none,
+    /// GPU buffer handle with byte offset and optional unified-memory host pointer.
+    buffer: struct {
+        buf: *anyopaque,
+        byte_offset: usize = 0,
+        host_ptr: ?[*]u8 = null,
+    },
+    /// Bounded inline byte slice (`<= MAX_INLINE_BYTES`, bound via `setBytes`).
+    inline_bytes: []const u8,
+    /// Host-only CPU/mmap backing (refused by GPU encoders and `withPatch`).
+    host: struct {
+        ptr: [*]u8,
+        byte_offset: usize = 0,
+    },
+    /// Unmaterialized dynamic replay patch slot (no backing handle yet).
+    patch_only: struct {
+        id: u16,
+        rel_offset: usize = 0,
+    },
+    /// GPU buffer handle tagged with a dynamic replay patch slot.
+    buffer_patch: struct {
+        buf: *anyopaque,
+        byte_offset: usize = 0,
+        host_ptr: ?[*]u8 = null,
+        id: u16,
+        rel_offset: usize = 0,
+    },
+    /// Bounded inline byte slice tagged with a dynamic replay patch slot.
+    inline_patch: struct {
+        bytes: []const u8,
+        id: u16,
+        rel_offset: usize = 0,
+    },
+
+    pub inline fn mtlBuf(self: TensorLoc) ?*anyopaque {
+        return switch (self) {
+            .buffer => |b| b.buf,
+            .buffer_patch => |bp| bp.buf,
+            .none, .inline_bytes, .host, .patch_only, .inline_patch => null,
+        };
+    }
+
+    pub inline fn byteOffset(self: TensorLoc) usize {
+        return switch (self) {
+            .buffer => |b| b.byte_offset,
+            .buffer_patch => |bp| bp.byte_offset,
+            .host => |h| h.byte_offset,
+            .none, .inline_bytes, .patch_only, .inline_patch => 0,
+        };
+    }
+
+    pub inline fn hostPtr(self: TensorLoc) ?[*]u8 {
+        return switch (self) {
+            .buffer => |b| b.host_ptr,
+            .buffer_patch => |bp| bp.host_ptr,
+            .host => |h| h.ptr,
+            .none, .inline_bytes, .patch_only, .inline_patch => null,
+        };
+    }
+
+    pub inline fn inlinePtr(self: TensorLoc) ?*const anyopaque {
+        return switch (self) {
+            .inline_bytes => |s| @ptrCast(s.ptr),
+            .inline_patch => |ip| @ptrCast(ip.bytes.ptr),
+            .none, .buffer, .host, .patch_only, .buffer_patch => null,
+        };
+    }
+
+    pub inline fn inlineBytes(self: TensorLoc) ?[]const u8 {
+        return switch (self) {
+            .inline_bytes => |s| s,
+            .inline_patch => |ip| ip.bytes,
+            .none, .buffer, .host, .patch_only, .buffer_patch => null,
+        };
+    }
+
+    pub inline fn patchId(self: TensorLoc) ?u16 {
+        return switch (self) {
+            .patch_only => |p| p.id,
+            .buffer_patch => |bp| bp.id,
+            .inline_patch => |ip| ip.id,
+            .none, .buffer, .inline_bytes, .host => null,
+        };
+    }
+
+    pub inline fn patchRelOffset(self: TensorLoc) usize {
+        return switch (self) {
+            .patch_only => |p| p.rel_offset,
+            .buffer_patch => |bp| bp.rel_offset,
+            .inline_patch => |ip| ip.rel_offset,
+            .none, .buffer, .inline_bytes, .host => 0,
+        };
+    }
+
+    inline fn checkedAddPtr(ptr: [*]u8, delta: usize) Error![*]u8 {
+        const addr = std.math.add(usize, @intFromPtr(ptr), delta) catch return Error.InvalidShape;
+        return @ptrFromInt(addr);
+    }
+
+    /// Single overflow-checked advance across every active field of `TensorLoc` (`#1155`).
+    pub fn advanceBytes(self: TensorLoc, delta: usize) Error!TensorLoc {
+        return switch (self) {
+            .none => if (delta == 0) .none else Error.InvalidShape,
+            .buffer => |b| .{ .buffer = .{
+                .buf = b.buf,
+                .byte_offset = std.math.add(usize, b.byte_offset, delta) catch return Error.InvalidShape,
+                .host_ptr = if (b.host_ptr) |hp| try checkedAddPtr(hp, delta) else null,
+            } },
+            .inline_bytes => |s| blk: {
+                if (delta > s.len) return Error.InvalidShape;
+                break :blk .{ .inline_bytes = s[delta..] };
+            },
+            .host => |h| .{ .host = .{
+                .ptr = try checkedAddPtr(h.ptr, delta),
+                .byte_offset = std.math.add(usize, h.byte_offset, delta) catch return Error.InvalidShape,
+            } },
+            .patch_only => |p| .{ .patch_only = .{
+                .id = p.id,
+                .rel_offset = std.math.add(usize, p.rel_offset, delta) catch return Error.InvalidShape,
+            } },
+            .buffer_patch => |bp| .{ .buffer_patch = .{
+                .buf = bp.buf,
+                .byte_offset = std.math.add(usize, bp.byte_offset, delta) catch return Error.InvalidShape,
+                .host_ptr = if (bp.host_ptr) |hp| try checkedAddPtr(hp, delta) else null,
+                .id = bp.id,
+                .rel_offset = std.math.add(usize, bp.rel_offset, delta) catch return Error.InvalidShape,
+            } },
+            .inline_patch => |ip| blk: {
+                if (delta > ip.bytes.len) return Error.InvalidShape;
+                const next_rel = std.math.add(usize, ip.rel_offset, delta) catch return Error.InvalidShape;
+                break :blk .{ .inline_patch = .{
+                    .bytes = ip.bytes[delta..],
+                    .id = ip.id,
+                    .rel_offset = next_rel,
+                } };
+            },
+        };
+    }
+
+    /// Replay-time advance with strict inline span bounds: calls `advanceBytes(delta)`, and
+    /// for `.inline_bytes` / `.inline_patch`, refuses `recorded_span_len == 0` when `delta > 0`
+    /// and narrows `bytes` to `bytes[0..recorded_span_len]` (`InvalidShape` if out of bounds).
+    pub fn advanceForReplay(self: TensorLoc, delta: usize, recorded_span_len: usize) Error!TensorLoc {
+        var next = try self.advanceBytes(delta);
+        switch (next) {
+            .inline_bytes => |*s| {
+                if (delta > 0 and recorded_span_len == 0) return Error.InvalidShape;
+                if (recorded_span_len > 0) {
+                    if (recorded_span_len > s.len) return Error.InvalidShape;
+                    s.* = s.*[0..recorded_span_len];
+                }
+            },
+            .inline_patch => |*ip| {
+                if (delta > 0 and recorded_span_len == 0) return Error.InvalidShape;
+                if (recorded_span_len > 0) {
+                    if (recorded_span_len > ip.bytes.len) return Error.InvalidShape;
+                    ip.bytes = ip.bytes[0..recorded_span_len];
+                }
+            },
+            .none, .buffer, .host, .patch_only, .buffer_patch => {},
+        }
+        return next;
+    }
+
+    /// Rebind to a GPU buffer, deriving `host_ptr = host_base + byte_offset` (checked) and
+    /// clearing any patch tag (always produces `.buffer`).
+    pub fn rebindBuffer(buf: *anyopaque, host_base: ?[*]u8, byte_offset: usize) Error!TensorLoc {
+        return .{ .buffer = .{
+            .buf = buf,
+            .byte_offset = byte_offset,
+            .host_ptr = if (host_base) |hb| try checkedAddPtr(hb, byte_offset) else null,
+        } };
+    }
+
+    pub fn initInlineBytes(bytes: []const u8) Error!TensorLoc {
+        if (bytes.len > MAX_INLINE_BYTES) return Error.InvalidShape;
+        return .{ .inline_bytes = bytes };
+    }
+
+    pub inline fn initHost(ptr: [*]u8) TensorLoc {
+        return .{ .host = .{ .ptr = ptr, .byte_offset = 0 } };
+    }
+
+    /// Attach dynamic patch slot `id` (`rel_offset = 0`). Refuses `.host` with `UnsupportedOperation`.
+    pub fn withPatch(self: TensorLoc, id: u16) Error!TensorLoc {
+        return switch (self) {
+            .none => .{ .patch_only = .{ .id = id, .rel_offset = 0 } },
+            .buffer => |b| .{ .buffer_patch = .{
+                .buf = b.buf,
+                .byte_offset = b.byte_offset,
+                .host_ptr = b.host_ptr,
+                .id = id,
+                .rel_offset = 0,
+            } },
+            .inline_bytes => |s| .{ .inline_patch = .{
+                .bytes = s,
+                .id = id,
+                .rel_offset = 0,
+            } },
+            .host => Error.UnsupportedOperation,
+            .patch_only => .{ .patch_only = .{ .id = id, .rel_offset = 0 } },
+            .buffer_patch => |bp| .{ .buffer_patch = .{
+                .buf = bp.buf,
+                .byte_offset = bp.byte_offset,
+                .host_ptr = bp.host_ptr,
+                .id = id,
+                .rel_offset = 0,
+            } },
+            .inline_patch => |ip| .{ .inline_patch = .{
+                .bytes = ip.bytes,
+                .id = id,
+                .rel_offset = 0,
+            } },
+        };
+    }
+
+    /// Strip any dynamic patch tag while preserving the underlying backing.
+    pub fn clearPatch(self: TensorLoc) TensorLoc {
+        return switch (self) {
+            .patch_only => .none,
+            .buffer_patch => |bp| .{ .buffer = .{
+                .buf = bp.buf,
+                .byte_offset = bp.byte_offset,
+                .host_ptr = bp.host_ptr,
+            } },
+            .inline_patch => |ip| .{ .inline_bytes = ip.bytes },
+            .none, .buffer, .inline_bytes, .host => self,
+        };
+    }
+
+    /// Build a `TensorLoc` from raw C-ABI `QsTensorView` location fields, rejecting impossible
+    /// combinations and preserving `.host` when `mtl_buf == null and host_ptr != null`.
+    pub fn fromExternalView(
+        mtl_buf: ?*anyopaque,
+        byte_offset: usize,
+        host_ptr: ?[*]u8,
+        inline_ptr: ?*const anyopaque,
+        inline_len: usize,
+    ) Error!TensorLoc {
+        if (mtl_buf != null and inline_ptr != null) return Error.InvalidShape;
+        if (inline_ptr) |ip| {
+            if (host_ptr != null or byte_offset != 0) return Error.InvalidShape;
+            if (inline_len > MAX_INLINE_BYTES) return Error.InvalidShape;
+            const p: [*]const u8 = @ptrCast(ip);
+            return .{ .inline_bytes = p[0..inline_len] };
+        }
+        if (mtl_buf) |mb| {
+            return .{ .buffer = .{
+                .buf = mb,
+                .byte_offset = byte_offset,
+                .host_ptr = host_ptr,
+            } };
+        }
+        if (host_ptr) |hp| {
+            return .{ .host = .{
+                .ptr = hp,
+                .byte_offset = byte_offset,
+            } };
+        }
+        if (byte_offset != 0) return Error.InvalidShape;
+        return .none;
+    }
+
+    /// Reconcile a `TensorLoc` returned from an external C-ABI op against `prev`:
+    /// - Unpatched `prev`: verifies matching `.buffer` moves advance `byte_offset` and `host_ptr`
+    ///   by the exact same non-negative delta when both `host_ptr` are non-null.
+    /// - Patched `prev`: requires the same backing, computes `delta`, advances `prev` via
+    ///   `advanceBytes(delta)` (narrowing inline slice to `next`'s length), and preserves the patch tag.
+    pub fn reconcileExternalOp(prev: TensorLoc, next: TensorLoc) Error!TensorLoc {
+        switch (prev) {
+            .buffer => |pb| {
+                if (next == .buffer and next.buffer.buf == pb.buf) {
+                    const nb = next.buffer;
+                    if (nb.byte_offset < pb.byte_offset) return Error.InvalidShape;
+                    const delta = nb.byte_offset - pb.byte_offset;
+                    if (pb.host_ptr != null and nb.host_ptr != null) {
+                        const p_addr = @intFromPtr(pb.host_ptr.?);
+                        const n_addr = @intFromPtr(nb.host_ptr.?);
+                        if (n_addr < p_addr or (n_addr - p_addr) != delta) return Error.InvalidShape;
+                    }
+                }
+                return next;
+            },
+            .none, .inline_bytes, .host => return next,
+            .patch_only => {
+                if (next == .none) return prev;
+                if (next == .patch_only and next.patch_only.id == prev.patch_only.id and next.patch_only.rel_offset == prev.patch_only.rel_offset) {
+                    return prev;
+                }
+                return Error.InvalidShape;
+            },
+            .buffer_patch => |pbp| {
+                if (next != .buffer or next.buffer.buf != pbp.buf) return Error.InvalidShape;
+                const nb = next.buffer;
+                if (nb.byte_offset < pbp.byte_offset) return Error.InvalidShape;
+                const delta = nb.byte_offset - pbp.byte_offset;
+                if ((pbp.host_ptr == null) != (nb.host_ptr == null)) return Error.InvalidShape;
+                if (pbp.host_ptr != null) {
+                    const p_addr = @intFromPtr(pbp.host_ptr.?);
+                    const n_addr = @intFromPtr(nb.host_ptr.?);
+                    if (n_addr < p_addr or (n_addr - p_addr) != delta) return Error.InvalidShape;
+                }
+                return prev.advanceBytes(delta);
+            },
+            .inline_patch => |pip| {
+                if (next != .inline_bytes) return Error.InvalidShape;
+                const ns = next.inline_bytes;
+                const p_addr = @intFromPtr(pip.bytes.ptr);
+                const n_addr = @intFromPtr(ns.ptr);
+                if (n_addr < p_addr) return Error.InvalidShape;
+                const delta = n_addr - p_addr;
+                const end = std.math.add(usize, delta, ns.len) catch return Error.InvalidShape;
+                if (end > pip.bytes.len) return Error.InvalidShape;
+                var advanced = try prev.advanceBytes(delta);
+                advanced.inline_patch.bytes = advanced.inline_patch.bytes[0..ns.len];
+                return advanced;
+            },
+        }
+    }
+};
+
 /// Lightweight non-owning view of a Metal buffer (or small inline bytes `<= 4096 B`) + tensor metadata.
 /// Copying a `Tensor` is O(1) with zero allocation and zero reference-count traffic.
 pub const Tensor = struct {
@@ -196,6 +524,36 @@ pub const Tensor = struct {
     patch_id: ?u16 = null,
     /// Additional byte offset applied on top of `patch_tensors[patch_id].byte_offset` during replay.
     patch_rel_offset: usize = 0,
+
+    pub inline fn mtlBuf(self: Tensor) ?*anyopaque {
+        return self.mtl_buf;
+    }
+
+    pub inline fn byteOffset(self: Tensor) usize {
+        return self.byte_offset;
+    }
+
+    pub inline fn hostPtr(self: Tensor) ?[*]u8 {
+        return self.host_ptr;
+    }
+
+    pub inline fn inlinePtr(self: Tensor) ?*const anyopaque {
+        return self.inline_ptr;
+    }
+
+    pub inline fn inlineBytes(self: Tensor) ?[]const u8 {
+        const ip = self.inline_ptr orelse return null;
+        const p: [*]const u8 = @ptrCast(ip);
+        return p[0..self.nbytes()];
+    }
+
+    pub inline fn patchId(self: Tensor) ?u16 {
+        return self.patch_id;
+    }
+
+    pub inline fn patchRelOffset(self: Tensor) usize {
+        return self.patch_rel_offset;
+    }
 
     pub fn initContiguous(
         mtl_buf: ?*anyopaque,
@@ -482,6 +840,90 @@ pub const Tensor = struct {
         return aligned[0..count];
     }
 };
+
+test "#1155 Commit 1: TensorLoc variants, checked advanceBytes/advanceForReplay, rebindBuffer, withPatch, and C-ABI reconcile" {
+    const fake_buf: *anyopaque = @ptrFromInt(0x1000_0000);
+    const other_buf: *anyopaque = @ptrFromInt(0x2000_0000);
+    var host_mem: [64]u8 = @splat(0);
+
+    // 1. .none: delta 0 ok, delta > 0 -> InvalidShape; withPatch -> .patch_only.
+    const none_loc: TensorLoc = .none;
+    try std.testing.expectEqual(none_loc, try none_loc.advanceBytes(0));
+    try std.testing.expectError(Error.InvalidShape, none_loc.advanceBytes(4));
+    const po = try none_loc.withPatch(7);
+    try std.testing.expectEqual(@as(?u16, 7), po.patchId());
+    try std.testing.expectEqual(@as(usize, 0), po.patchRelOffset());
+    const po_adv = try po.advanceBytes(16);
+    try std.testing.expectEqual(@as(usize, 16), po_adv.patchRelOffset());
+    try std.testing.expectEqual(none_loc, po_adv.clearPatch());
+
+    // 2. .buffer & .buffer_patch: rebindBuffer derives host_ptr and clears patch tag; checked overflow.
+    const buf_loc = try TensorLoc.rebindBuffer(fake_buf, &host_mem, 8);
+    try std.testing.expectEqual(@as(?*anyopaque, fake_buf), buf_loc.mtlBuf());
+    try std.testing.expectEqual(@as(usize, 8), buf_loc.byteOffset());
+    try std.testing.expectEqual(@intFromPtr(&host_mem) + 8, @intFromPtr(buf_loc.hostPtr().?));
+
+    const bp = try buf_loc.withPatch(3);
+    try std.testing.expectEqual(@as(?u16, 3), bp.patchId());
+    try std.testing.expectEqual(@as(usize, 0), bp.patchRelOffset());
+    const bp_adv = try bp.advanceBytes(12);
+    try std.testing.expectEqual(@as(usize, 20), bp_adv.byteOffset());
+    try std.testing.expectEqual(@intFromPtr(&host_mem) + 20, @intFromPtr(bp_adv.hostPtr().?));
+    try std.testing.expectEqual(@as(usize, 12), bp_adv.patchRelOffset());
+    try std.testing.expectEqual(@as(?u16, null), bp_adv.clearPatch().patchId());
+    try std.testing.expectEqual(@as(usize, 20), bp_adv.clearPatch().byteOffset());
+    try std.testing.expectError(Error.InvalidShape, bp_adv.advanceBytes(std.math.maxInt(usize)));
+
+    // 3. .host: advanceBytes checks ptr + byte_offset; withPatch refuses with UnsupportedOperation.
+    const host_loc = TensorLoc.initHost(&host_mem);
+    try std.testing.expectError(Error.UnsupportedOperation, host_loc.withPatch(1));
+    const host_adv = try host_loc.advanceBytes(16);
+    try std.testing.expectEqual(@as(usize, 16), host_adv.byteOffset());
+    try std.testing.expectEqual(@intFromPtr(&host_mem) + 16, @intFromPtr(host_adv.hostPtr().?));
+    try std.testing.expectError(Error.InvalidShape, host_adv.advanceBytes(std.math.maxInt(usize)));
+
+    // 4. .inline_bytes & .inline_patch: bounds, advanceForReplay span_len==0 refusal & narrowing.
+    const inl = try TensorLoc.initInlineBytes(host_mem[0..32]);
+    try std.testing.expectEqual(@as(usize, 32), inl.inlineBytes().?.len);
+    try std.testing.expectError(Error.InvalidShape, inl.advanceBytes(33));
+    try std.testing.expectError(Error.InvalidShape, inl.advanceForReplay(4, 0));
+    try std.testing.expectError(Error.InvalidShape, inl.advanceForReplay(4, 29));
+    const inl_rep = try inl.advanceForReplay(8, 12);
+    try std.testing.expectEqual(@intFromPtr(&host_mem) + 8, @intFromPtr(inl_rep.inlinePtr().?));
+    try std.testing.expectEqual(@as(usize, 12), inl_rep.inlineBytes().?.len);
+
+    const ip = try inl.withPatch(5);
+    const ip_rep = try ip.advanceForReplay(4, 16);
+    try std.testing.expectEqual(@as(?u16, 5), ip_rep.patchId());
+    try std.testing.expectEqual(@as(usize, 4), ip_rep.patchRelOffset());
+    try std.testing.expectEqual(@as(usize, 16), ip_rep.inlineBytes().?.len);
+
+    // 5. fromExternalView: .host round-trip and invalid-combination refusals.
+    const ext_host = try TensorLoc.fromExternalView(null, 4, &host_mem, null, 0);
+    try std.testing.expectEqual(@as(usize, 4), ext_host.byteOffset());
+    try std.testing.expectEqual(@intFromPtr(&host_mem), @intFromPtr(ext_host.hostPtr().?));
+    try std.testing.expectError(Error.InvalidShape, TensorLoc.fromExternalView(null, 4, null, null, 0));
+    try std.testing.expectError(Error.InvalidShape, TensorLoc.fromExternalView(fake_buf, 0, null, &host_mem, 8));
+    try std.testing.expectError(Error.InvalidShape, TensorLoc.fromExternalView(null, 4, null, &host_mem, 8));
+    try std.testing.expectError(Error.InvalidShape, TensorLoc.fromExternalView(null, 0, &host_mem, &host_mem, 8));
+
+    // 6. reconcileExternalOp: buffer delta + host_ptr mismatch refusal, patched inline & buffer.
+    const next_ok = try TensorLoc.rebindBuffer(fake_buf, &host_mem, 24);
+    const rec_bp = try TensorLoc.reconcileExternalOp(bp, next_ok);
+    try std.testing.expectEqual(@as(?u16, 3), rec_bp.patchId());
+    try std.testing.expectEqual(@as(usize, 16), rec_bp.patchRelOffset());
+    try std.testing.expectEqual(@as(usize, 24), rec_bp.byteOffset());
+
+    const next_mismatch: TensorLoc = .{ .buffer = .{ .buf = fake_buf, .byte_offset = 24, .host_ptr = &host_mem } };
+    try std.testing.expectError(Error.InvalidShape, TensorLoc.reconcileExternalOp(buf_loc, next_mismatch));
+    try std.testing.expectError(Error.InvalidShape, TensorLoc.reconcileExternalOp(bp, next_mismatch));
+    try std.testing.expectError(Error.InvalidShape, TensorLoc.reconcileExternalOp(bp, try TensorLoc.rebindBuffer(other_buf, &host_mem, 24)));
+
+    const rec_ip = try TensorLoc.reconcileExternalOp(ip, try TensorLoc.initInlineBytes(host_mem[8..20]));
+    try std.testing.expectEqual(@as(?u16, 5), rec_ip.patchId());
+    try std.testing.expectEqual(@as(usize, 8), rec_ip.patchRelOffset());
+    try std.testing.expectEqual(@as(usize, 12), rec_ip.inlineBytes().?.len);
+}
 
 /// Exact IEEE-754 RNE float32 -> bfloat16 (canonical implementation in `quickformats`).
 pub const f32ToBf16 = qf.f32ToBf16;
