@@ -1089,7 +1089,7 @@ test "gpu: quickgroup-llm Slice 1 single-owner parity (greedyArgmax bf16/f32, gd
 test "gpu: quickgroup-llm Slice 2 single-owner parity (fusedSwiglu, fusedGeglu, moeRouteTopK)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var arena = try qs.Arena.init(ctx.dev, 16 * 1024 * 1024);
+    var arena = try ctx.createArena(16 * 1024 * 1024);
     defer arena.deinit();
     var rng: u64 = 0x5152_0002;
 
@@ -1248,7 +1248,7 @@ test "gpu: quickgroup-llm Slice 2 single-owner parity (fusedSwiglu, fusedGeglu, 
 test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePositions bf16/f32)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var arena = try qs.Arena.init(ctx.dev, 16 * 1024 * 1024);
+    var arena = try ctx.createArena(16 * 1024 * 1024);
     defer arena.deinit();
     var rng: u64 = 0x5152_0003;
 
@@ -1539,7 +1539,7 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
     };
     defer ctx.deinit();
 
-    var arena = try qs.Arena.init(ctx.dev, 128 * 1024 * 1024);
+    var arena = try ctx.createArena(128 * 1024 * 1024);
     defer arena.deinit();
     var rng: u64 = 0x5153_0004;
 

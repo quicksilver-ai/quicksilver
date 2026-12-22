@@ -487,7 +487,7 @@ YAML
   expect_fail "$qpk" install --allow-builds --device "$work/profiles/cuda-sm86.yaml"
   grep -Fq "BuildApprovalRequired" "$work/cmd.log"
   # Changing the build command revokes the permit!
-  python3 - <<'PY'
+  qs_run_python_block python3 - <<'PY'
 import pathlib
 p = pathlib.Path("quickpack.yaml")
 p.write_text(p.read_text().replace("echo built > built.txt", "echo built2 > built.txt", 1))
@@ -560,7 +560,7 @@ YAML
   cd "$work/t9-plain-verify"
   env -u QUICKSILVER_ENDPOINT -u QPK_DEVICE "$qpk" install >/dev/null 2>&1
   env -u QUICKSILVER_ENDPOINT -u QPK_DEVICE "$qpk" verify >/dev/null 2>&1
-  python3 - <<'PY'
+  qs_run_python_block python3 - <<'PY'
 import pathlib
 p = pathlib.Path("quickpack.yaml")
 p.write_text(p.read_text().replace("version: 0.1.0", "version: 0.1.1", 1))
@@ -579,7 +579,7 @@ echo "PASS T9: plain qpk verify (zero flags/env) catches edited manifest with Re
     exit 1
   fi
   cp quickpack.lock bad_lic.lock
-  python3 - <<'PY'
+  qs_run_python_block python3 - <<'PY'
 import pathlib
 p = pathlib.Path("bad_lic.lock")
 txt = p.read_text()
@@ -675,7 +675,7 @@ echo "PASS T12: qpk remove of other-backend dep updates current triple's resolut
 # ── Test 13 (#953 R3 target-section-only): licenses, notices, scan, and publish check target section only ──
 # Helper: compute canonical `sha256-tree-v2:<hex>` for a directory matching `fetcher.hashTreeFd`.
 tree_sha256() {
-  python3 - "$1" <<'PY'
+  qs_run_python_block python3 - "$1" <<'PY'
 import hashlib, os, sys
 root = sys.argv[1]
 entries = []
@@ -784,7 +784,7 @@ YAML
   "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
   # Mutate ONLY the cuda/linux/x86_64 section's sha256 for common_lib so both sections list
   # libs/common_lib with different digests while metal's tree is installed on disk.
-  python3 - <<'PY'
+  qs_run_python_block python3 - <<'PY'
 import pathlib, re
 p = pathlib.Path("quickpack.lock")
 txt = p.read_text()
@@ -841,7 +841,7 @@ mkdir -p "$work/t13-r3-publish/.quickpack/libs/common_lib" "$work/t13-r3-publish
   METAL_TREE_SHA=$(tree_sha256 .quickpack/kernels/metal_kernel)
   OTHER_TREE_SHA="sha256-tree-v2:9999999999999999999999999999999999999999999999999999999999999999"
   base_id_for() {
-    python3 - "$1" "$2" <<'PY'
+    qs_run_python_block python3 - "$1" "$2" <<'PY'
 import hashlib, struct, sys
 name, kind = sys.argv[1:3]
 h = hashlib.sha256()
@@ -1029,7 +1029,7 @@ YAML
   test -d .quickpack/kernels/cpu_kernel
   test -d .quickpack/libs/extra_dep
   "$qpk" verify --endpoint cpu --device apple-m4 >/dev/null 2>&1
-  python3 - "$PINNED_V100" "$EXTRA_V100" <<'PY'
+  qs_run_python_block python3 - "$PINNED_V100" "$EXTRA_V100" <<'PY'
 import pathlib, sys
 pinned_v100, extra_v100 = sys.argv[1:3]
 txt = pathlib.Path("quickpack.lock").read_text()
@@ -1059,7 +1059,7 @@ PY
   test ! -e .quickpack/kernels/metal_kernel
   test -d .quickpack/kernels/cpu_kernel
   "$qpk" verify --endpoint cpu --device apple-m4 >/dev/null 2>&1
-  python3 - "$PINNED_V100" "$EXTRA_V120" <<'PY'
+  qs_run_python_block python3 - "$PINNED_V100" "$EXTRA_V120" <<'PY'
 import pathlib, sys
 pinned_v100, extra_v120 = sys.argv[1:3]
 txt = pathlib.Path("quickpack.lock").read_text()
@@ -1082,7 +1082,7 @@ PY
   test -d .quickpack/libs/pinned_dep
   test -d .quickpack/libs/extra_dep
   "$qpk" verify --endpoint cpu --device apple-m4 >/dev/null 2>&1
-  python3 - "$PINNED_V100" "$EXTRA_V120" <<'PY'
+  qs_run_python_block python3 - "$PINNED_V100" "$EXTRA_V120" <<'PY'
 import pathlib, sys
 pinned_v100, extra_v120 = sys.argv[1:3]
 txt = pathlib.Path("quickpack.lock").read_text()

@@ -2,11 +2,27 @@
 
 [Quickpack epic](QUICKPACK-EPIC.md) · [Support and layout](QUICKPACK-SUPPORT.md)
 
-## Executable verification
+**Status:** reference page for quicksilver-ai/quicksilver main, checked against cc360cf3 on 2026-12-21.
 
-Quickpack reproducibility, lock validation, device selection, staging, rollback, GC, license classification, and approval checks are verified directly by native Zig unit tests and shell/Python fixture suites:
+This page names the main commands that check Quickpack and Quickdevice behavior. The workflow files are the full record of what runs: [ci.yml](../.github/workflows/ci.yml) and [release-qpk.yml](../.github/workflows/release-qpk.yml). Each entry point names the suites it runs, so this page does not list them.
 
-- `zig build test` (`packages/quickpack/src/tests.zig`, `packages/quickdevice/src/tests.zig`)
-- `scripts/test-qpk-selection.sh`, `scripts/test-qpk-migration.sh`, `scripts/test-qpk-sources.py`, `scripts/test-qpk-device-profile.sh`, `scripts/test-adapters.sh`
-- `scripts/test-qpk-patch-differential.py` (unified diff patcher against strict `git apply -p1`, via the non-shipped `zig build qpk-patch-probe` executable)
-- `packages/quickdevice/test-selection.py`
+## CI
+
+[ci.yml](../.github/workflows/ci.yml) runs these entry points:
+
+- `zig build test` runs the Zig unit tests, which include `packages/quickpack/src/tests.zig` and `packages/quickdevice/src/tests.zig`.
+- In `packages/quickdevice`, `zig build test cli` runs the package's own tests and builds its CLI. `test-selection.py` then checks recipe selection through that CLI. It uses paths relative to `packages/quickdevice`.
+- `scripts/test-qpk-projects.sh` runs the shell and Python fixture suites against the built `qpk`.
+- `scripts/check-qpk-recovery.sh` builds the fault-injection binary `qpk-fault-cli`. It then runs `scripts/test-qpk-recovery.sh` and `scripts/test-qpk-runtime.sh` with it.
+- `scripts/test-package-qpk.sh --native` checks the native Quickpack package.
+- `scripts/test-qpk-acceptance.sh` runs the acceptance flow and writes the receipt that [QUICKPACK-SUPPORT.md](QUICKPACK-SUPPORT.md) describes.
+- The patcher differential suite, `scripts/test-qpk-patch-differential.py`, runs only on pushes to `main`. It compares each generated case with strict `git apply -p1`. It drives the patcher through `zig build qpk-patch-probe`, an executable that the release does not ship.
+
+## Release workflow
+
+[release-qpk.yml](../.github/workflows/release-qpk.yml) runs these entry points:
+
+- `zig build quickpack-test` and `zig build quickdevice-test`.
+- `scripts/check-qpk-recovery.sh`, `scripts/test-qpk-projects.sh` and `scripts/test-qpk-acceptance.sh`, as in CI.
+- `scripts/test-qpk-installer.sh` rehearses the signed installer. Only the release workflow runs it.
+- `scripts/test-qpk-receipts.py` changes a real native receipt to check that the release gate refuses it.

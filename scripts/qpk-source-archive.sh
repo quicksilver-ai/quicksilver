@@ -43,24 +43,53 @@ if [[ "$1" == "--check-workflow" ]]; then
   [[ $# -le 2 ]] || usage
   wf=${2:-"$repo_root/.github/workflows/release-qpk.yml"}
   [[ -f "$wf" ]] || { echo "qpk-source-archive: missing workflow file: $wf" >&2; exit 1; }
-  wf_paths=$(awk '
-    /^("on"|'\''on'\''|on):[[:space:]]*$/ { in_on=1; in_push=0; in_paths=0; next }
-    /^[^[:space:]#]/ { in_on=0; in_push=0; in_paths=0 }
-    in_on && /^  push:[[:space:]]*$/ { in_push=1; in_paths=0; next }
-    in_on && /^  [^[:space:]#]/ { in_push=0; in_paths=0 }
-    in_push && /^    paths:[[:space:]]*$/ { in_paths=1; next }
-    in_push && /^    [^[:space:]#]/ { in_paths=0 }
-    in_paths && /^      -[[:space:]]+/ {
-      val=$0
-      sub(/^      -[[:space:]]+/, "", val)
-      sub(/[[:space:]]*#.*$/, "", val)
-      sub(/[[:space:]]+$/, "", val)
-      if ((val ~ /^'\''.*'\''$/) || (val ~ /^".*"$/)) {
-        val = substr(val, 2, length(val) - 2)
-      }
-      print val
+  qsyaml_bin="$repo_root/zig-out/bin/qsyaml-to-json"
+  need_build=0
+  if [[ ! -x "$qsyaml_bin" ]]; then
+    need_build=1
+  else
+    for src in \
+      "$repo_root/packages/qsyaml/src/qsyaml.zig" \
+      "$repo_root/packages/qsyaml/src/json_cli.zig" \
+      "$repo_root/packages/qsyaml/build.zig"; do
+      if [[ -e "$src" && "$src" -nt "$qsyaml_bin" ]]; then
+        need_build=1
+        break
+      fi
+    done
+  fi
+  if [[ "$need_build" -eq 1 ]]; then
+    (cd "$repo_root" && zig build qsyaml-to-json -Dprecompile-metal=false) >&2 || {
+      echo "qpk-source-archive: failed to build qsyaml-to-json" >&2
+      exit 1
     }
-  ' "$wf")
+  fi
+  if ! wf_json=$("$qsyaml_bin" < "$wf"); then
+    echo "qpk-source-archive: failed to parse workflow YAML with qsyaml-to-json: $wf" >&2
+    exit 1
+  fi
+  wf_paths=$(python3 -c '
+import json, sys
+doc = json.loads(sys.stdin.read())
+if not isinstance(doc, dict):
+    sys.exit("workflow root must be a mapping")
+on = doc.get("on")
+if not isinstance(on, dict):
+    sys.exit("workflow missing on mapping")
+push = on.get("push")
+if not isinstance(push, dict):
+    sys.exit("workflow missing on.push mapping")
+paths = push.get("paths")
+if not isinstance(paths, list):
+    sys.exit("workflow missing on.push.paths sequence")
+for item in paths:
+    if not isinstance(item, str):
+        sys.exit(f"workflow on.push.paths entry must be a string, got {type(item).__name__}")
+    print(item)
+' <<<"$wf_json") || {
+    echo "qpk-source-archive: invalid on.push.paths structure in $wf" >&2
+    exit 1
+  }
   missing=0
   for p in "${paths[@]}"; do
     if [[ "$p" == packages/* ]]; then

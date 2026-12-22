@@ -687,6 +687,9 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var active_endpoint_owned: ?[]u8 = null;
     defer if (active_endpoint_owned) |ae| allocator.free(ae);
 
+    var active_os_owned: ?[]u8 = null;
+    defer if (active_os_owned) |ao| allocator.free(ao);
+
     var resolved_opt: ?manifest.EntrypointSpec = null;
     defer if (resolved_opt) |*ep_clean| ep_clean.deinit(allocator);
 
@@ -706,6 +709,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             const triple = tc.triple();
             recipe.printDeviceSummaryLine(triple, &tc.probe);
             active_endpoint_owned = try allocator.dupe(u8, triple.backend);
+            active_os_owned = try allocator.dupe(u8, triple.os);
             if (root_m.findDepConst(dep_name)) |d| {
                 found_via_manifest = true;
                 if (d.matchesEndpoint(triple.backend)) {
@@ -717,7 +721,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                             defer opened_pkg.deinit(allocator);
                             switch (opened_pkg) {
                                 .ok => |*p| {
-                                    resolved_opt = dep_manifest.loadDepEntrypoint(allocator, io, d, p, triple.backend) catch |err| {
+                                    resolved_opt = dep_manifest.loadDepEntrypointForOs(allocator, io, d, p, triple.backend, triple.os) catch |err| {
                                         if (err == error.IoFailed) {
                                             std.debug.print("qpk resolve: package '{s}' ({s}) is not readable\n", .{ d.name, p.path });
                                         } else if (err == error.PathEscape) {
@@ -794,9 +798,10 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                             const triple = tc.triple();
                             recipe.printDeviceSummaryLine(triple, &tc.probe);
                             active_endpoint_owned = try allocator.dupe(u8, triple.backend);
+                            active_os_owned = try allocator.dupe(u8, triple.os);
                             break :blk_dep_ep active_endpoint_owned.?;
                         };
-                        const found_ep_opt = dep_manifest.loadDepEntrypoint(allocator, io, null, pkg, ep_for_dep) catch |err| {
+                        const found_ep_opt = dep_manifest.loadDepEntrypointForOs(allocator, io, null, pkg, ep_for_dep, active_os_owned) catch |err| {
                             if (err == error.IoFailed) {
                                 std.debug.print("qpk resolve: package '{s}' ({s}) is not readable\n", .{ dep_name, pkg.path });
                             } else if (err == error.PathEscape) {
@@ -841,7 +846,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         recipe.printDeviceSummaryLine(triple, &tc.probe);
         active_endpoint_owned = try allocator.dupe(u8, triple.backend);
         if (m.resolveEntrypoint(triple.backend)) |root_ep| {
-            resolved_opt = try root_ep.clone(allocator);
+            resolved_opt = try root_ep.cloneResolved(allocator, triple.os);
         }
     }
 
@@ -2860,7 +2865,7 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         }
     }
 
-    std.debug.print("qpk scan: {d} files ({d} bytes) -> {d} HIGH, {d} MED findings\n", .{
+    std.debug.print("qpk scan: {d} files ({d} bytes) -> {d} HIGH, {d} MED heuristic findings (pattern scan only; does not prove safety against obfuscated or dynamic code)\n", .{
         total_files,
         total_bytes,
         total_high,

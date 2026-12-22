@@ -48,7 +48,7 @@ restore_work() {
 
 inject_before_core_audit() {
   local snippet="$1"
-  python3 - "$WORK/build.zig" "$snippet" <<'PY'
+  qs_run_python_block python3 - "$WORK/build.zig" "$snippet" <<'PY'
 import sys
 path, snippet = sys.argv[1], sys.argv[2]
 src = open(path, encoding="utf-8").read()
@@ -148,7 +148,7 @@ run_case "C8: PG-Q manifest.zig listing scripts/qs_aot.zig passes zigcheck" pass
 # C9 (macOS): dropping `-include qs_no_env.h` from `quicksilverModules` `qs_metal.m` flags fails (`MG-1:`).
 if [ "$(uname -s)" = "Darwin" ]; then
   restore_work
-  python3 - "$WORK/build.zig" <<'PY'
+  qs_run_python_block python3 - "$WORK/build.zig" <<'PY'
 import sys
 p = sys.argv[1]
 s = open(p, encoding="utf-8").read()

@@ -1741,192 +1741,9 @@ test "no_binop_on_field: inverted position checks, exact line:col, passing contr
     }
 }
 
-// ── Test 14: `fn_requires` (change 4b + OA-V2 forms and fail-closed checks) ──
+// ── Test 14: Live OA-V1 / OA-V1-W / OA-V1-OLD / OA-V1-Z2 row checks ──
 
-test "fn_requires: valid forms pass; fail-closed on anytype, aliases, pointer forms, missing validate, post-validate predicates, and bad forwards" {
-    const a = std.testing.allocator;
-    const rows = [_]zc.Row{.{
-        .id = "FN-REQ",
-        .added_by = "op-args-1b",
-        .scope = &.{"src/"},
-        .rule = .{
-            .fn_requires = .{
-                .param_type = "Encoder",
-                .before = &.{"pickRoute"},
-                .first = "op_contract.validate",
-                .require_route_switch = true,
-                .forbidden_after = &.{ "isRowContiguous", "isMlxMathOrder", "supportsNax", "getNaxOpPso" },
-                .forbid_vt_kind_after = true,
-            },
-        },
-    }};
-
-    // 1. Passing forms: Form 1 (route + facts + validate + 1 switch(v.route)), Form 1 without `before`,
-    //    Form 2 (direct + transitive same-file forward), Form 3 (guarded forward inline & block),
-    //    plus unselected pub fn and `const Step = struct { enc: *Encoder };` (NOT a type alias).
-    {
-        const ok_src =
-            \\const op_contract = @import("op_contract");
-            \\const Encoder = @import("encoder.zig").Encoder;
-            \\pub const Step = struct { enc: *Encoder };
-            \\pub fn helperNoEnc(x: u32) u32 { return x + 1; }
-            \\pub fn validDirect(dev: u32, enc: *Encoder, x: u32) !void {
-            \\    const r = try pickRoute(dev);
-            \\    const facts: op_contract.Facts(Arg) = .init(.{
-            \\        .x = x.facts(),
-            \\        .w = if (x != 0) x.facts() else null,
-            \\    });
-            \\    const v = try op_contract.validate(&c, r, &facts, {});
-            \\    switch (v.route) {
-            \\        .metal => try dispatchMetal(dev, enc, v),
-            \\    }
-            \\}
-            \\pub fn validNoBefore(enc: *Encoder, x: u32) !void {
-            \\    const facts = op_contract.Facts(Arg).init(.{ .x = x.facts() });
-            \\    const v = try op_contract.validate(&c, .metal, &facts, {});
-            \\    switch (v.route) {
-            \\        .metal => try dispatchMetal(enc, v),
-            \\    }
-            \\}
-            \\pub fn validForward(dev: u32, enc: *Encoder, x: u32) !void {
-            \\    return validDirect(dev, enc, x);
-            \\}
-            \\pub fn validTransitiveForward(dev: u32, enc: *Encoder, x: u32) !void {
-            \\    return try validForward(dev, enc, x);
-            \\}
-            \\pub fn validGuardedBlock(dev: u32, enc: *Encoder, x: u32, n: u32) !void {
-            \\    if (n <= 1) {
-            \\        return validDirect(dev, enc, x);
-            \\    }
-            \\    const r = try pickRoute(dev);
-            \\    const v = try op_contract.validate(&c, r, &facts, {});
-            \\    switch (v.route) {
-            \\        .metal => try dispatchMetal(dev, enc, v),
-            \\    }
-            \\}
-            \\pub fn validGuardedInline(dev: u32, enc: *Encoder, x: u32, n: u32) !void {
-            \\    if (n <= 1) return try validDirect(dev, enc, x);
-            \\    const v = try op_contract.validate(&c, .metal, &facts, {});
-            \\    switch (v.route) {
-            \\        .metal => try dispatchMetal(dev, enc, v),
-            \\    }
-            \\}
-            \\
-        ;
-        try expectCleanParse(a, ok_src);
-        var r = try zc.checkSource(a, "src/ok.zig", ok_src, &rows, NO_ALLOW);
-        defer r.deinit(a);
-        try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
-    }
-
-    // 2. Fail-closed parameter checks: anytype, aliases (direct/transitive/@field), and non-canonical pointers.
-    //    Every case has an otherwise valid validate+switch body and asserts the parameter-refusal diagnostic
-    //    so none can pass by tripping a body check instead.
-    const valid_body =
-        " { const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => try run(enc, v) } }\n";
-    const BadParamCase = struct { src: []const u8, msg_sub: []const u8 };
-    const bad_param_cases = [_]BadParamCase{
-        .{ .src = "pub fn badAnytype(x: anytype) !void { _ = x; }\n", .msg_sub = "anytype" },
-        .{ .src = "const E = Encoder;\npub fn badAlias(enc: *E) !void" ++ valid_body, .msg_sub = "alias" },
-        .{ .src = "const E = Encoder;\nconst E2 = *E;\npub fn badTransAlias(enc: E2) !void" ++ valid_body, .msg_sub = "alias" },
-        .{ .src = "const E = @field(enc_mod, \"Encoder\");\npub fn badFieldAlias(enc: *E) !void" ++ valid_body, .msg_sub = "alias" },
-        .{ .src = "const E = if (true) Encoder else void;\npub fn badIfAlias(enc: *E) !void" ++ valid_body, .msg_sub = "alias" },
-        .{ .src = "pub fn badConstPtr(enc: *const Encoder) !void" ++ valid_body, .msg_sub = "non-canonical" },
-        .{ .src = "pub fn badQualPtr(enc: *metal.Encoder) !void" ++ valid_body, .msg_sub = "non-canonical" },
-        .{ .src = "pub fn badOptPtr(enc: ?*Encoder) !void" ++ valid_body, .msg_sub = "non-canonical" },
-        .{ .src = "pub fn badManyPtr(enc: [*]Encoder) !void" ++ valid_body, .msg_sub = "non-canonical" },
-        .{ .src = "pub fn badSlice(enc: []Encoder) !void" ++ valid_body, .msg_sub = "non-canonical" },
-        .{ .src = "pub fn badByVal(enc: Encoder) !void" ++ valid_body, .msg_sub = "non-canonical" },
-        .{ .src = "pub fn badAlignPtr(enc: *align(8) Encoder) !void" ++ valid_body, .msg_sub = "non-canonical" },
-        .{ .src = "pub extern fn badExtern(enc: *Encoder) void;\n", .msg_sub = "body" },
-    };
-    for (bad_param_cases) |tc| {
-        try expectCleanParse(a, tc.src);
-        var r = try zc.checkSource(a, "src/bad_p.zig", tc.src, &rows, NO_ALLOW);
-        defer r.deinit(a);
-        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
-        try std.testing.expectEqualStrings("FN-REQ", r.findings.items[0].row_id);
-        try std.testing.expect(std.mem.indexOf(u8, r.findings.items[0].message, tc.msg_sub) != null);
-    }
-
-    // 3. Failing body checks: missing validate, aliased op_contract, mismatched route var, unlisted pre-validate
-    //    call/var, missing/duplicate/wrong switch, post-validate predicates, `.vt.kind`, and forbidden forwards.
-    const valid_helper =
-        "pub fn okTarget(enc: *Encoder) !void {\n" ++
-        "    const v = try op_contract.validate(&c, .metal, &facts, {});\n" ++
-        "    switch (v.route) { .metal => try run(enc, v) }\n" ++
-        "}\n";
-
-    const bad_body_cases = [_][]const u8{
-        // Missing validate
-        "pub fn bad(enc: *Encoder) void { _ = enc; }\n",
-        // Import alias for op_contract
-        "const oc = op_contract;\npub fn bad(enc: *Encoder) !void { const v = try oc.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => _ = enc } }\n",
-        // Route variable mismatch between route fn and validate (enum literal and different identifier)
-        "pub fn bad(dev: u32, enc: *Encoder) !void { const r = try pickRoute(dev); const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => _ = enc } _ = r; }\n",
-        "pub fn bad(dev: u32, enc: *Encoder, other: u32) !void { const r = try pickRoute(dev); const v = try op_contract.validate(&c, other, &facts, {}); switch (v.route) { .metal => _ = enc } _ = r; }\n",
-        // Unlisted call / `.vt` access / enc reference / mutable var before validate
-        "pub fn bad(enc: *Encoder) !void { sneaky(enc); const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => {} } }\n",
-        "pub fn bad(dev: u32, enc: *Encoder) !void { const vt = dev.vt; const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => { _ = enc; _ = vt; } } }\n",
-        "pub fn bad(enc: *Encoder) !void { const x = enc; _ = x; const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => {} } }\n",
-        "pub fn bad(enc: *Encoder) !void { var x: u32 = 0; x = 1; const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => _ = enc } }\n",
-        // Unbound validate (no `const v = ...`)
-        "pub fn bad(enc: *Encoder) !void { _ = try op_contract.validate(&c, .metal, &facts, {}); _ = enc; }\n",
-        // Zero switch(v.route)
-        "pub fn bad(enc: *Encoder) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); _ = enc; _ = v; }\n",
-        // Switch on unvalidated route `r` instead of `v.route`
-        "pub fn bad(dev: u32, enc: *Encoder) !void { const r = try pickRoute(dev); const v = try op_contract.validate(&c, r, &facts, {}); switch (r) { .metal => _ = enc } _ = v; }\n",
-        // Two top-level switch(v.route) statements, and one top-level plus a nested second switch(v.route)
-        "pub fn bad(enc: *Encoder) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => {} } switch (v.route) { .metal => _ = enc } }\n",
-        "pub fn bad(enc: *Encoder, flag: bool) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => { if (flag) { switch (v.route) { .metal => _ = enc } } } } }\n",
-        // Nested switch(v.route) inside if
-        "pub fn bad(enc: *Encoder, c: bool) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); if (c) { switch (v.route) { .metal => _ = enc } } }\n",
-        // Post-validate route predicates & dev.vt.kind
-        "pub fn bad(enc: *Encoder, x: anytype) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); if (x.isRowContiguous()) {} switch (v.route) { .metal => _ = enc } }\n",
-        "pub fn bad(enc: *Encoder, dev: u32) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); if (isMlxMathOrder(dev)) {} switch (v.route) { .metal => _ = enc } }\n",
-        "pub fn bad(enc: *Encoder, dev: u32) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); if (supportsNax(dev)) {} switch (v.route) { .metal => _ = enc } }\n",
-        "pub fn bad(enc: *Encoder, dev: u32) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); _ = getNaxOpPso(dev); switch (v.route) { .metal => _ = enc } }\n",
-        "pub fn bad(enc: *Encoder, dev: u32) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); if (dev.vt.kind == .metal) {} switch (v.route) { .metal => _ = enc } }\n",
-        "pub fn bad(enc: *Encoder, dev: u32) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); const vt = dev.vt; if (vt.kind == .metal) {} switch (v.route) { .metal => _ = enc } }\n",
-        "pub fn bad(enc: *Encoder, dev: u32) !void { const v = try op_contract.validate(&c, .metal, &facts, {}); _ = @field(dev, \"vt\"); switch (v.route) { .metal => _ = enc } }\n",
-        // Guarded forward with forbidden predicate / .vt in condition
-        valid_helper ++ "pub fn bad(enc: *Encoder, dev: u32) !void { if (dev.vt.kind == .cuda) return okTarget(enc); const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => {} } }\n",
-        // Cross-file forward, method forward, private-helper forward, guarded forward with else
-        "pub fn bad(enc: *Encoder) !void { return other.okTarget(enc); }\n",
-        "pub fn bad(self: *S, enc: *Encoder) !void { return self.okTarget(enc); }\n",
-        "fn priv(enc: *Encoder) void { _ = enc; }\npub fn bad(enc: *Encoder) void { return priv(enc); }\n",
-        valid_helper ++ "pub fn bad(enc: *Encoder, c: bool) !void { if (c) return okTarget(enc) else return; const v = try op_contract.validate(&c, .metal, &facts, {}); switch (v.route) { .metal => {} } }\n",
-    };
-
-    for (bad_body_cases) |src| {
-        try expectCleanParse(a, src);
-        var r = try zc.checkSource(a, "src/bad_b.zig", src, &rows, NO_ALLOW);
-        defer r.deinit(a);
-        // Check that `bad` failed with `FN-REQ` (ignore any extra findings if none expected; exact 1 finding).
-        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
-        try std.testing.expectEqualStrings("FN-REQ", r.findings.items[0].row_id);
-        try std.testing.expectEqualStrings("bad", r.findings.items[0].decl);
-    }
-
-    // Cyclic forward chain `a -> b -> a` fails both functions (no infinite loop).
-    {
-        const cycle_src =
-            \\pub fn cycA(enc: *Encoder) !void { return cycB(enc); }
-            \\pub fn cycB(enc: *Encoder) !void { return cycA(enc); }
-            \\
-        ;
-        try expectCleanParse(a, cycle_src);
-        var r = try zc.checkSource(a, "src/cycle.zig", cycle_src, &rows, NO_ALLOW);
-        defer r.deinit(a);
-        try std.testing.expectEqual(@as(usize, 2), r.findings.items.len);
-        try std.testing.expectEqualStrings("FN-REQ", r.findings.items[0].row_id);
-        try std.testing.expectEqualStrings("FN-REQ", r.findings.items[1].row_id);
-    }
-}
-
-// ── Test 15: Live OA-V1 / OA-V1-W / OA-V2 row checks ──
-
-test "OA-V1, OA-V1-W, OA-V2: validate* camel_prefix semantics and witness construction refusal" {
+test "OA-V1, OA-V1-W, OA-V1-OLD, OA-V1-Z2: validate* camel_prefix semantics, witness refusal, and dispatch confinement" {
     const a = std.testing.allocator;
 
     // 1. OA-V1 `camel_prefix = "validate"` passes `validate` and non-uppercase continuations
@@ -2095,38 +1912,81 @@ test "OA-V1, OA-V1-W, OA-V2: validate* camel_prefix semantics and witness constr
         }
     }
 
-    // 3. Live OA-V2 row accepts a valid E01-shaped op in `src/ops.zig` and refuses a missing-validate op.
+    // 3. Live OA-V1-OLD row confines unticketed Encoder dispatch methods to encoder.zig + mlx.zig
+    //    and refuses unauthorized callers in op files; live OA-V1-Z2 confines backend dispatch symbols
+    //    below Encoder to src/encoder.zig + src/backend/*.zig.
     {
-        var oa_v2: ?zc.Row = null;
+        var oa_old: ?zc.Row = null;
+        var oa_z2: ?zc.Row = null;
         for (zc.table.rows) |row| {
-            if (std.mem.eql(u8, row.id, "OA-V2")) {
-                oa_v2 = row;
-                break;
-            }
+            if (std.mem.eql(u8, row.id, "OA-V1-OLD")) oa_old = row;
+            if (std.mem.eql(u8, row.id, "OA-V1-Z2")) oa_z2 = row;
         }
-        var row_no_allow = oa_v2.?;
-        row_no_allow.allow = &.{};
-        const single = [_]zc.Row{row_no_allow};
+        var row_old = oa_old.?;
+        row_old.allow = &.{};
+        const single_old = [_]zc.Row{row_old};
+        const bad_old_cases = [_]struct { src: []const u8, col: u32 }{
+            .{ .src = "pub fn bad(enc: anytype, p: anytype) void { enc.setPipeline(p); }\n", .col = 49 },
+            .{ .src = "pub fn bad(enc: anytype) !void { try enc.dispatchThreadgroups(.{1,1,1}, .{1,1,1}); }\n", .col = 42 },
+            .{ .src = "pub fn bad(enc: anytype) !void { try enc.dispatchThreads(.{1,1,1}, .{1,1,1}); }\n", .col = 42 },
+        };
+        for (bad_old_cases) |c| {
+            var st_o = try zc.rules.RunState.init(a, &single_old, NO_ALLOW);
+            defer st_o.deinit(a);
+            var r_o: zc.Report = .{};
+            defer r_o.deinit(a);
+            try zc.rules.checkBytes(a, "src/encoder.zig", "pub const ok = 1;\n", &single_old, NO_ALLOW, &st_o, &r_o);
+            try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", "pub const ok = 1;\n", &single_old, NO_ALLOW, &st_o, &r_o);
+            try zc.rules.checkBytes(a, "src/ops.zig", c.src, &single_old, NO_ALLOW, &st_o, &r_o);
+            try st_o.finalize(a, &single_old, NO_ALLOW, &r_o);
+            try expectSingleFinding(&r_o, "OA-V1-OLD", 1, c.col, "bad");
+        }
 
-        const valid_op =
-            \\pub fn okOp(dev: u32, enc: *Encoder, x: u32) !void {
-            \\    const r = try rmsNormResidualRoute(dev, x);
-            \\    const facts: op_contract.Facts(Arg) = .init(.{ .x = x.facts() });
-            \\    const v = try op_contract.validate(&c, r, &facts, {});
-            \\    switch (v.route) {
-            \\        .metal => try run(dev, enc, v),
-            \\    }
-            \\}
-            \\
-        ;
-        var r_ok = try zc.checkSource(a, "src/ops.zig", valid_op, &single, NO_ALLOW);
-        defer r_ok.deinit(a);
-        try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
-
-        const bad_op = "pub fn badOp(enc: *Encoder) void { _ = enc; }\n";
-        var r_bad = try zc.checkSource(a, "src/ops.zig", bad_op, &single, NO_ALLOW);
-        defer r_bad.deinit(a);
-        try expectSingleFinding(&r_bad, "OA-V2", 1, 8, "badOp");
+        var row_z2 = oa_z2.?;
+        row_z2.allow = &.{};
+        const single_z2 = [_]zc.Row{row_z2};
+        const z2_owners = [_][]const u8{
+            "src/encoder.zig",
+            "src/backend/backend.zig",
+            "src/backend/metal.zig",
+            "src/backend/cuda.zig",
+            "src/backend/hip.zig",
+            "src/backend/rdna4_hsa.zig",
+            "src/backend/registry.zig",
+        };
+        const bad_z2_cases = [_]struct { src: []const u8, col: u32 }{
+            .{ .src = "pub fn bad(vt: anytype, r: anytype, p: anytype) void { vt.encSetKernel(r, p); }\n", .col = 59 },
+            .{ .src = "pub fn bad(vt: anytype) void { _ = vt.encReplayBatch; }\n", .col = 39 },
+            .{ .src = "pub fn bad(vt: anytype, r: anytype) void { vt.encLaunchBlocks(r, .{1,1,1}, .{1,1,1}); }\n", .col = 47 },
+            .{ .src = "pub fn bad(vt: anytype, r: anytype) void { vt.encLaunchThreads(r, .{1,1,1}, .{1,1,1}); }\n", .col = 47 },
+            .{ .src = "pub fn bad(c: anytype) void { _ = c.enc_set_kernel; }\n", .col = 37 },
+            .{ .src = "pub fn bad(c: anytype) void { _ = c.enc_replay_batch; }\n", .col = 37 },
+            .{ .src = "pub fn bad(c: anytype) void { c.qs_encoder_set_pso(null, null); }\n", .col = 33 },
+            .{ .src = "pub fn bad(c: anytype) void { c.qs_encoder_dispatch_threadgroups(null, 1,1,1,1,1,1); }\n", .col = 33 },
+            .{ .src = "pub fn bad(c: anytype) void { c.qs_encoder_dispatch_threads(null, 1,1,1,1,1,1); }\n", .col = 33 },
+            .{ .src = "pub fn bad(c: anytype) void { _ = c.qs_encoder_replay_batch; }\n", .col = 37 },
+        };
+        for (bad_z2_cases) |c| {
+            var st_z = try zc.rules.RunState.init(a, &single_z2, NO_ALLOW);
+            defer st_z.deinit(a);
+            var r_z: zc.Report = .{};
+            defer r_z.deinit(a);
+            for (z2_owners) |owner_p| {
+                try zc.rules.checkBytes(a, owner_p, "pub const ok = 1;\n", &single_z2, NO_ALLOW, &st_z, &r_z);
+            }
+            try zc.rules.checkBytes(
+                a,
+                "src/replay.zig",
+                "pub const ReplayGraph = struct { pub fn bakeReplayBatch() void {} pub fn replayWithMode() void {} };\n",
+                &single_z2,
+                NO_ALLOW,
+                &st_z,
+                &r_z,
+            );
+            try zc.rules.checkBytes(a, "src/ops.zig", c.src, &single_z2, NO_ALLOW, &st_z, &r_z);
+            try st_z.finalize(a, &single_z2, NO_ALLOW, &r_z);
+            try expectSingleFinding(&r_z, "OA-V1-Z2", 1, c.col, "bad");
+        }
     }
 
     // 4. Live OA-V1-TU row confines mintUnmigratedOpTicket to its per-decl allowlist,

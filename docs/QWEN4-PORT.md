@@ -71,11 +71,11 @@ Within Quicksilver, follow [NativeGraph](../src/mlx_compat/mlx.zig), [dispatch r
 
 The verification build uses the Qwen4 plugin sources unmodified, Zig 0.17.1 ReleaseFast, Quicksilver via `build.zig.zon` (`-Dquicksilver=true`, or `--fork=<relative-path> -Dquicksilver=true` for a local checkout), and the plugin kit matching the host. The earlier December 2026 snapshot supplied `-Dturbonax=<checkout>` to pick up `q4_gemv` and `SOLO_LAZY_MAX_TL` ahead of the manifest pin. The plugin manifest and inventory baseline are unchanged.
 
-Use the same plugin binary in both test runs with the HINT4L quantized model weights, DFlash2 and seed 1234. The stock arm has `MLX_SERVE_QWEN4_ZERO_MLX=0`. The native arm sets `MLX_SERVE_QWEN4_ZERO_MLX=1 QUICKSILVER_MATH_ORDER=mlx MLX_SERVE_QWEN4_PRECOMPILED_GRAPH=0`. Check the two receipts with `python3 scripts/abi/check-qwen4.py <stock-run> <native-run>`. This compares request bytes, loaded plugin identity, validity, runtime mode, token counts and generated text hashes. Model paths must agree. The checker does not hash model files or compare logits.
+Use the same plugin binary in both test runs with the HINT4L quantized model weights, DFlash2 and seed 1234. The stock arm has `MLX_SERVE_QWEN4_ZERO_MLX=0`. The native arm sets `MLX_SERVE_QWEN4_ZERO_MLX=1 QUICKSILVER_MATH_ORDER=mlx MLX_SERVE_QWEN4_PRECOMPILED_GRAPH=0`. Compare the two runs directly on the target hardware (request bytes, loaded plugin SHA-256, runtime mode, token counts, and generated text hashes); no automated receipt checker is shipped in this repository because hand-editable local text logs are not cryptographic proof. Model paths must agree, and equal text hashes do not compare logits.
 
-### 2026-12-15 verification
+### 2026-12-15 unattested local run log
 
-Both stock and native runs on Apple Silicon passed harness validation with 17,725 input tokens and 1,024 generated tokens. The native log reported Zero-MLX mode active. The checker also rejected the stock receipt when deliberately supplied as both inputs.
+The values below come from unattested stock and native run logs on Apple Silicon (17,725 input tokens and 1,024 generated tokens; the native log reported Zero-MLX mode active) compared by hand.
 
 | SHA-256 | Value |
 |---|---|

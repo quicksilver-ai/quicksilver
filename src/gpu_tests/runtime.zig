@@ -1897,7 +1897,7 @@ test "gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonl
 
     // 2. Compiler-checked signature: a plain write to an undeclared input fails compilation,
     //    while declaring `write_inputs = 1 << 0` emits `device float*` and reflects slot 0 written.
-    var arena = try qs.Arena.init(ctx.dev, 64 * 1024);
+    var arena = try ctx.createArena(64 * 1024);
     defer arena.deinit();
     const x_t = try arena.allocTensor(&.{16}, .float32);
     const y_t = try arena.allocTensor(&.{16}, .float32);
@@ -1998,7 +1998,7 @@ test "gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonl
 test "gpu: #875 live encoder qs_ck dispatch refused under verify mode" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var arena = try qs.Arena.init(ctx.dev, 64 * 1024);
+    var arena = try ctx.createArena(64 * 1024);
     defer arena.deinit();
     const ro = try arena.allocTensor(&.{16}, .float32);
     const out = try arena.allocTensor(&.{16}, .float32);

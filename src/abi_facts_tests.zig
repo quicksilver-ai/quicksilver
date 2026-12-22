@@ -99,6 +99,10 @@ const PACKAGE_SPECS = [_]PackageSpec{
         .source = .{ .exempt = "Metal 4.0 NAX kernel group package; no Zig/C package semver constant" },
     },
     .{
+        .manifest_rel = "packages/quicktok/quickpack.yaml",
+        .source = .{ .exempt = "pure-Zig tokenizer/template host package declaring pinned mlx_serve_text vendor adapter; no Zig/C package semver constant" },
+    },
+    .{
         .manifest_rel = "packages/groups/rdna_sampling/quickpack.yaml",
         .source = .{ .exempt = "native AMD RDNA assembly sampling kernel group package; no Zig/C package semver constant" },
     },
@@ -816,10 +820,8 @@ test "backend_catalog (#787): single-owner backend names match manifests, plugin
 
         const expected_build = try std.fmt.allocPrint(allocator, "zig build {s} -Doptimize=ReleaseFast", .{entry.lib_name});
         defer allocator.free(expected_build);
-        const expected_dylib = try std.fmt.allocPrint(allocator, "zig-out/lib/{s}.dylib", .{entry.lib_stem});
-        defer allocator.free(expected_dylib);
-        const expected_so = try std.fmt.allocPrint(allocator, "zig-out/lib/{s}.so", .{entry.lib_stem});
-        defer allocator.free(expected_so);
+        const expected_lib_tpl = try std.fmt.allocPrint(allocator, "zig-out/lib/{s}{{ext}}", .{entry.lib_stem});
+        defer allocator.free(expected_lib_tpl);
 
         const eps_map = (try root_map.getOptionalMap("entrypoints", null)) orelse return error.MissingEntrypointsSection;
         var ep_count: usize = 0;
@@ -828,16 +830,45 @@ test "backend_catalog (#787): single-owner backend names match manifests, plugin
             ep_count += 1;
             const ep_tbl = try kv.value_ptr.asMap(kv.key_ptr.*, null);
             const lib_path = (try ep_tbl.getOptionalString("library", null)) orelse return error.MissingLibrary;
-            try std.testing.expect(std.mem.eql(u8, lib_path, expected_dylib) or std.mem.eql(u8, lib_path, expected_so));
+            try std.testing.expectEqualStrings(expected_lib_tpl, lib_path);
+            const sym = (try ep_tbl.getOptionalString("symbol", null)) orelse return error.MissingSymbol;
+            try std.testing.expectEqualStrings(reg.INIT_SYMBOL_V3, sym);
             if (try ep_tbl.getOptionalString("build", null)) |bcmd| {
                 try std.testing.expectEqualStrings(expected_build, bcmd);
             }
         }
         try std.testing.expect(ep_count >= 1);
 
-        // 4. `plugin.zig` exists at the catalog-derived path (exported vtable name is derived
-        //    from `vt.kind` inside `exportZigVTable` by construction).
-        try cwd.access(io, entry.plugin_src, .{});
+        // 4. `plugin.zig` exists at the catalog-derived path and exports the init symbol
+        //    through the single-owner `reg.exportPluginInit` helper (no duplicated body/name).
+        const plugin_src = try cwd.readFileAlloc(io, entry.plugin_src, allocator, .limited(1024 * 1024));
+        defer allocator.free(plugin_src);
+        try std.testing.expect(std.mem.indexOf(u8, plugin_src, "reg.exportPluginInit(") != null);
+        try std.testing.expect(std.mem.indexOf(u8, plugin_src, "pub export fn qs_backend_plugin_init") == null);
+    }
+
+    // 5. Shipped library manifests use `{ext}` rather than hard-coding `.dylib`/`.so` per endpoint.
+    for ([_][]const u8{
+        "quickpack.yaml",
+        "packages/quickdevice/quickpack.yaml",
+        "packages/quickbatch/quickpack.yaml",
+        "packages/quickdraft/quickpack.yaml",
+        "packages/quickengine/quickpack.yaml",
+    }) |m_rel| {
+        const ybytes = try cwd.readFileAlloc(io, m_rel, allocator, .limited(1024 * 1024));
+        defer allocator.free(ybytes);
+        var mdoc = try qsyaml.parse(allocator, ybytes, .{});
+        defer mdoc.deinit();
+        const rmap = try mdoc.asMap(null);
+        const eps = (try rmap.getOptionalMap("entrypoints", null)) orelse return error.MissingEntrypointsSection;
+        var eit = eps.entries.iterator();
+        while (eit.next()) |kv| {
+            const ep_tbl = try kv.value_ptr.asMap(kv.key_ptr.*, null);
+            const lib_path = (try ep_tbl.getOptionalString("library", null)) orelse return error.MissingLibrary;
+            try std.testing.expect(std.mem.endsWith(u8, lib_path, "{ext}"));
+            try std.testing.expect(!std.mem.endsWith(u8, lib_path, ".dylib"));
+            try std.testing.expect(!std.mem.endsWith(u8, lib_path, ".so"));
+        }
     }
 
     // `exportZigVTable` derives the exact canonical catalog name for every backend kind.

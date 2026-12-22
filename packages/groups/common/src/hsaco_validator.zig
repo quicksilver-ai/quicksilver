@@ -1,114 +1,42 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Single-owner AMDGPU HSACO (`llvm-readobj --elf-output-style=JSON`) validator and
-//! `asm_contracts.tsv` parser for RDNA assembly kernel groups (#207, #443).
+//! Single-owner AMDGPU HSACO (`llvm-readobj --elf-output-style=JSON`) claim-table validator
+//! and `asm_contracts.tsv` / `PROVENANCE.tsv` verifier (#207, #443).
 //!
-//! Design invariants (#443):
+//! Design invariants:
 //!   - One ELF reader: pinned `llvm-readobj` (19.1.1 in CI) is the sole ELF reader; this
-//!     module performs zero ELF header/section/symbol table walking on raw binaries and zero
-//!     filesystem or subprocess calls.
-//!   - Callers feed `llvm-readobj --elf-output-style=JSON ... -` via stdin (no temp files).
-//!   - Tests run against recorded output of the exact pinned `llvm-readobj` 19.1.1 on real
-//!     compiled fixtures (no hand-written JSON), plus field-by-field mutations.
+//!     module performs zero filesystem or subprocess calls and reads `llvm-readobj` JSON
+//!     produced with `READOBJ_FLAGS` (exported by `qs-kg-validate readobj-flags`).
+//!   - Closed claim table: every bit of the 64-byte `.kd` (512 bits) and 32-bit `e_flags`,
+//!     plus every top-level JSON section, ELF header field, section header, program header,
+//!     dynamic entry, SysV/GNU hash table, relocation, symbol, note, and 3-level metadata
+//!     key/value is claimed explicitly. Anything unclaimed fails closed as `UnclaimedField`.
+//!   - Piece 1b: co-linked C++ kernels are validated first from their own standalone ET_REL
+//!     object through the same claim table; in the combined HSACO, each extra kernel's `.kd`
+//!     and metadata record must be `DERIVED` equal to that validated standalone object.
 
 const std = @import("std");
+pub const claims = @import("hsaco_claims.zig");
+pub const metadata = @import("hsaco_metadata.zig");
 
-pub const MAX_EXTRA_ENTRIES: usize = 64;
-pub const KERNEL_DESCRIPTOR_BYTES: usize = 64;
-pub const MAX_VGPR_COUNT: u32 = 512;
-
-pub const HsacoError = error{
-    EmptyInput,
-    MalformedJson,
-    InvalidFormat,
-    InvalidArchitecture,
-    InvalidAbi,
-    UnsupportedCodeObjectVersion,
-    NotRelocatableObject,
-    NotSharedObject,
-    ChipMismatch,
-    MissingEntrySymbol,
-    DuplicateEntrySymbol,
-    InvalidEntrySymbol,
-    MissingDescriptorSymbol,
-    DuplicateDescriptorSymbol,
-    InvalidDescriptorSymbol,
-    MissingExtraEntrySymbol,
-    MissingRodataSection,
-    DescriptorOutOfBounds,
-    EntryOffsetMismatch,
-    LdsSizeMismatch,
-    ScratchSizeMismatch,
-    KernargSizeMismatch,
-    VgprCountMismatch,
-    WaveSizeMismatch,
-    KernargAbiMismatch,
-    FpModeMismatch,
-    NonPreciseFpMode,
-    MetadataMismatch,
-    MalformedFpModeSpec,
-    MalformedContract,
-    ContractNotFound,
-    UnknownChip,
-    UnsupportedWaveSize,
-    DuplicateContractPath,
-    TooManyExtraEntries,
-    OutOfMemory,
-};
-
-/// Declared AMDGPU hardware FP mode bits encoded in `amdhsa_kernel_descriptor_t.compute_pgm_rsrc1`.
-/// All 6 bits are checked bit-for-bit against the compiled `.kd` on every `.s` kernel.
-/// When `backends.tsv` declares `precise`, `isPreciseCompatible()` additionally enforces IEEE RNE
-/// rounding (`r32=0, r16=0`) and full denormal preservation (`d32=3, d16=3`, no FTZ/DAZ) on both
-/// the contract and the binary `.kd`; `ieee_mode` and `dx10_clamp` remain exact per-kernel contract
-/// checks (Clang C++ emits `ieee=1,dx10=1`, whereas hand-written GFX11 kernels with explicit NaN
-/// handling may set `ieee=0,dx10=0`).
-pub const FpModeContract = struct {
-    round_mode_32: u2,
-    round_mode_16_64: u2,
-    denorm_mode_32: u2,
-    denorm_mode_16_64: u2,
-    ieee_mode: bool,
-    dx10_clamp: bool,
-
-    pub fn eql(a: FpModeContract, b: FpModeContract) bool {
-        return a.round_mode_32 == b.round_mode_32 and
-            a.round_mode_16_64 == b.round_mode_16_64 and
-            a.denorm_mode_32 == b.denorm_mode_32 and
-            a.denorm_mode_16_64 == b.denorm_mode_16_64 and
-            a.ieee_mode == b.ieee_mode and
-            a.dx10_clamp == b.dx10_clamp;
-    }
-
-    /// Strict `precise` math-mode policy for AMDGPU assembly kernels:
-    /// requires IEEE round-to-nearest-even (`0`) and full denormal preservation (`3`, no FTZ/DAZ)
-    /// for both 32-bit and 16/64-bit floats.
-    pub fn isPreciseCompatible(self: FpModeContract) bool {
-        return self.round_mode_32 == 0 and
-            self.round_mode_16_64 == 0 and
-            self.denorm_mode_32 == 3 and
-            self.denorm_mode_16_64 == 3;
-    }
-
-    pub fn formatSpec(self: FpModeContract, buf: *[64]u8) []const u8 {
-        return std.fmt.bufPrint(
-            buf,
-            "r32={d},r16={d},d32={d},d16={d},ieee={d},dx10={d}",
-            .{
-                self.round_mode_32,
-                self.round_mode_16_64,
-                self.denorm_mode_32,
-                self.denorm_mode_16_64,
-                @intFromBool(self.ieee_mode),
-                @intFromBool(self.dx10_clamp),
-            },
-        ) catch unreachable;
-    }
-};
+pub const MAX_EXTRA_ENTRIES = claims.MAX_EXTRA_ENTRIES;
+pub const KERNEL_DESCRIPTOR_BYTES = claims.KERNEL_DESCRIPTOR_BYTES;
+pub const KERNEL_DESCRIPTOR_BITS = claims.KERNEL_DESCRIPTOR_BITS;
+pub const MAX_VGPR_COUNT = claims.MAX_VGPR_COUNT;
+pub const READOBJ_FLAGS = claims.READOBJ_FLAGS;
+pub const REQUIRED_TOP_LEVEL_KEYS = claims.REQUIRED_TOP_LEVEL_KEYS;
+pub const HsacoError = claims.HsacoError;
+pub const FpModeContract = claims.FpModeContract;
+pub const SgprInputs = claims.SgprInputs;
+pub const VgprWorkitemDims = claims.VgprWorkitemDims;
+pub const ChipSpec = claims.ChipSpec;
+pub const GFX1151_SPEC = claims.GFX1151_SPEC;
+pub const EFLAGS_CLAIMS = claims.EFLAGS_CLAIMS;
+pub const KD_CLAIMS = claims.KD_CLAIMS;
+pub const FREE_LEAF_CLAIMS = claims.FREE_LEAF_CLAIMS;
+pub const DecodedKernelDescriptor = claims.DecodedKernelDescriptor;
 
 /// Declared binary contract for one native AMDGPU `.s` kernel.
-/// Every field here is verified directly against the compiled HSACO `.kd` descriptor;
-/// hardware-reserved fields not encoded in GFX11 `.kd` (such as SGPR count or launch block_x)
-/// are intentionally omitted.
+/// Every field is verified against the compiled HSACO `.kd` through `KD_CLAIMS`.
 pub const AsmKernelContract = struct {
     rel_path: []const u8,
     chip: []const u8,
@@ -118,27 +46,39 @@ pub const AsmKernelContract = struct {
     vgpr_count: u32,
     wave_size: u32,
     fp_mode: FpModeContract,
-};
-
-/// Parsed 64-byte `amdhsa_kernel_descriptor_t` fields decoded from `llvm-readobj` JSON `.rodata`.
-pub const DecodedKernelDescriptor = struct {
-    group_segment_fixed_size: u32,
-    private_segment_fixed_size: u32,
-    kernarg_size: u32,
-    kernel_code_entry_byte_offset: i64,
-    vgpr_granule: u6,
-    sgpr_granule: u4,
-    vgpr_count_hw: u32,
-    fp_mode: FpModeContract,
-    user_sgpr_count: u5,
-    enable_sgpr_workgroup_id_x: bool,
-    enable_sgpr_kernarg_segment_ptr: bool,
-    enable_wavefront_size32: bool,
+    sgpr_inputs: SgprInputs = .{ .kernarg_ptr = true, .wg_id_x = true },
+    vgpr_inputs: VgprWorkitemDims = .x,
 };
 
 pub const RelocatableReport = struct {
     chip_flag: []const u8,
     abi_version: u64,
+};
+
+pub const CppKernelRef = struct {
+    name: []const u8,
+    fn_size_bytes: u64,
+    fn_other: u64,
+    kd_other: u64,
+    kd_bytes: [KERNEL_DESCRIPTOR_BYTES]u8,
+    kd: DecodedKernelDescriptor,
+    meta: metadata.KernelRecord,
+};
+
+pub const CppReferenceReport = struct {
+    chip_flag: []const u8,
+    abi_version: u64,
+    kernels: []CppKernelRef,
+    hip_cuid_name: ?[]const u8,
+    meta_doc: metadata.ParsedMetadata,
+    parsed_json: std.json.Parsed(std.json.Value),
+
+    pub fn deinit(self: *CppReferenceReport, allocator: std.mem.Allocator) void {
+        self.meta_doc.deinit(allocator);
+        allocator.free(self.kernels);
+        self.parsed_json.deinit();
+        self.* = undefined;
+    }
 };
 
 pub const HsacoReport = struct {
@@ -152,23 +92,16 @@ pub const HsacoReport = struct {
     metadata_matched_entry: bool,
 };
 
-/// Map a supported AMDGPU chip name to its exact ELF `e_flags` mach name from `llvm-readobj`.
-/// Only `gfx1151` is admitted in this PR (verified with recorded fixtures and GFX11 `.kd` bit layout);
-/// additional chips (e.g. `gfx1201`) are added alongside their first kernel, fixture, and ISA decode.
 pub fn expectedMachFlagForChip(chip: []const u8) HsacoError![]const u8 {
-    if (std.mem.eql(u8, chip, "gfx1151")) return "EF_AMDGPU_MACH_AMDGCN_GFX1151";
-    return HsacoError.UnknownChip;
+    return (try claims.lookupChipSpec(chip)).mach_name;
 }
 
-/// Hardware VGPR allocation granularity (in VGPRs per `granulated_workitem_vgpr_count` step).
-/// On GFX11 (`gfx1151`): Wave32 allocates in blocks of 8 VGPRs; Wave64 allocates in blocks of 4 VGPRs.
 pub fn vgprGranuleStep(chip: []const u8, wave_size: u32) HsacoError!u32 {
-    if (!std.mem.eql(u8, chip, "gfx1151")) return HsacoError.UnknownChip;
+    const spec = try claims.lookupChipSpec(chip);
     if (wave_size != 32 and wave_size != 64) return HsacoError.UnsupportedWaveSize;
-    return if (wave_size == 32) 8 else 4;
+    return if (wave_size == 32) spec.vgpr_granule_w32 else spec.vgpr_granule_w64;
 }
 
-/// Parse `r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0` strictly (all 6 keys required once, no extras).
 pub fn parseFpModeSpec(spec: []const u8) HsacoError!FpModeContract {
     if (spec.len == 0) return HsacoError.MalformedFpModeSpec;
     var r32: ?u2 = null;
@@ -218,8 +151,6 @@ pub fn parseFpModeSpec(spec: []const u8) HsacoError!FpModeContract {
     };
 }
 
-/// Validate that `rel_path` matches `kernels/<chip>/<name>.s` with safe filename characters
-/// (no traversal `..`, no leading `.` or `-`) and that the directory `<chip>` matches `chip`.
 fn isValidContractRelPathForChip(rel_path: []const u8, chip: []const u8) bool {
     const prefix = "kernels/";
     if (!std.mem.startsWith(u8, rel_path, prefix)) return false;
@@ -247,6 +178,8 @@ fn isValidKernelEntryName(name: []const u8) bool {
     return true;
 }
 
+pub const ASM_CONTRACTS_HEADER = "rel_path\tchip\tentry\tlds_bytes\tkernarg_bytes\tvgpr_count\twave_size\tfp_mode\tsgpr_inputs\tvgpr_inputs";
+
 /// Parse one non-comment data row from `asm_contracts.tsv`.
 pub fn parseAsmContractRow(trimmed_line: []const u8) HsacoError!AsmKernelContract {
     var cols = std.mem.splitScalar(u8, trimmed_line, '\t');
@@ -258,10 +191,12 @@ pub fn parseAsmContractRow(trimmed_line: []const u8) HsacoError!AsmKernelContrac
     const vgpr_s = cols.next() orelse return HsacoError.MalformedContract;
     const wave_s = cols.next() orelse return HsacoError.MalformedContract;
     const fp_s = cols.next() orelse return HsacoError.MalformedContract;
+    const sgpr_s = cols.next() orelse return HsacoError.MalformedContract;
+    const vgpr_in_s = cols.next() orelse return HsacoError.MalformedContract;
     if (cols.next() != null) return HsacoError.MalformedContract;
     if (rel_path.len == 0 or !isValidKernelEntryName(entry)) return HsacoError.MalformedContract;
 
-    _ = try expectedMachFlagForChip(chip);
+    _ = try claims.lookupChipSpec(chip);
     if (!isValidContractRelPathForChip(rel_path, chip)) return HsacoError.MalformedContract;
     const lds_bytes = std.fmt.parseInt(u32, lds_s, 10) catch return HsacoError.MalformedContract;
     const kernarg_bytes = std.fmt.parseInt(u32, ka_s, 10) catch return HsacoError.MalformedContract;
@@ -270,6 +205,8 @@ pub fn parseAsmContractRow(trimmed_line: []const u8) HsacoError!AsmKernelContrac
     if (wave_size != 32 and wave_size != 64) return HsacoError.UnsupportedWaveSize;
     if (vgpr_count == 0 or vgpr_count > MAX_VGPR_COUNT) return HsacoError.MalformedContract;
     const fp_mode = try parseFpModeSpec(fp_s);
+    const sgpr_inputs = try SgprInputs.parse(sgpr_s);
+    const vgpr_inputs = try VgprWorkitemDims.parse(vgpr_in_s);
 
     return .{
         .rel_path = rel_path,
@@ -280,12 +217,11 @@ pub fn parseAsmContractRow(trimmed_line: []const u8) HsacoError!AsmKernelContrac
         .vgpr_count = vgpr_count,
         .wave_size = wave_size,
         .fp_mode = fp_mode,
+        .sgpr_inputs = sgpr_inputs,
+        .vgpr_inputs = vgpr_inputs,
     };
 }
 
-pub const ASM_CONTRACTS_HEADER = "rel_path\tchip\tentry\tlds_bytes\tkernarg_bytes\tvgpr_count\twave_size\tfp_mode";
-
-/// Parse all contracts in an `asm_contracts.tsv` file, failing closed on bad header or duplicate paths.
 pub fn parseAsmContractsAlloc(allocator: std.mem.Allocator, tsv_bytes: []const u8) HsacoError![]AsmKernelContract {
     var out: std.ArrayList(AsmKernelContract) = .empty;
     errdefer out.deinit(allocator);
@@ -303,6 +239,9 @@ pub fn parseAsmContractsAlloc(allocator: std.mem.Allocator, tsv_bytes: []const u
         const row = try parseAsmContractRow(line);
         for (out.items) |prev| {
             if (std.mem.eql(u8, prev.rel_path, row.rel_path)) return HsacoError.DuplicateContractPath;
+            if (std.mem.eql(u8, prev.chip, row.chip) and std.mem.eql(u8, prev.entry, row.entry)) {
+                return HsacoError.DuplicateContractEntry;
+            }
         }
         try out.append(allocator, row);
     }
@@ -310,7 +249,6 @@ pub fn parseAsmContractsAlloc(allocator: std.mem.Allocator, tsv_bytes: []const u
     return out.toOwnedSlice(allocator);
 }
 
-/// Validate an entire `asm_contracts.tsv` and look up the single contract for `target_rel_path`.
 pub fn lookupAsmContract(
     allocator: std.mem.Allocator,
     tsv_bytes: []const u8,
@@ -324,16 +262,15 @@ pub fn lookupAsmContract(
     return HsacoError.ContractNotFound;
 }
 
-/// Comptime single-owner lookup into an embedded `asm_contracts.tsv`, sharing `ASM_CONTRACTS_HEADER`
-/// and `parseAsmContractRow` with runtime callers so Zig modules derive their contract directly from
-/// `asm_contracts.tsv` without repeating any field literals.
 pub fn lookupAsmContractComptime(
     comptime tsv_bytes: []const u8,
     comptime target_rel_path: []const u8,
 ) AsmKernelContract {
     @setEvalBranchQuota(100_000);
     comptime {
-        var seen: [256][]const u8 = undefined;
+        var seen_paths: [256][]const u8 = undefined;
+        var seen_chips: [256][]const u8 = undefined;
+        var seen_entries: [256][]const u8 = undefined;
         var seen_count: usize = 0;
         var found: ?AsmKernelContract = null;
         var saw_header = false;
@@ -351,12 +288,17 @@ pub fn lookupAsmContractComptime(
             const row = parseAsmContractRow(line) catch |err| {
                 @compileError("malformed asm_contracts.tsv row: " ++ @errorName(err));
             };
-            for (seen[0..seen_count]) |prev| {
-                if (std.mem.eql(u8, prev, row.rel_path)) {
+            for (0..seen_count) |si| {
+                if (std.mem.eql(u8, seen_paths[si], row.rel_path)) {
                     @compileError("duplicate rel_path in asm_contracts.tsv");
                 }
+                if (std.mem.eql(u8, seen_chips[si], row.chip) and std.mem.eql(u8, seen_entries[si], row.entry)) {
+                    @compileError("duplicate (chip, entry) in asm_contracts.tsv");
+                }
             }
-            seen[seen_count] = row.rel_path;
+            seen_paths[seen_count] = row.rel_path;
+            seen_chips[seen_count] = row.chip;
+            seen_entries[seen_count] = row.entry;
             seen_count += 1;
             if (std.mem.eql(u8, row.rel_path, target_rel_path)) {
                 found = row;
@@ -388,9 +330,6 @@ pub const ProvenanceError = error{
     OrphanProvenanceRow,
 };
 
-/// Single-owner `PROVENANCE.tsv` verifier for RDNA assembly kernel groups: verifies that
-/// `tsv_bytes` pins every embedded assembly blob 1-to-1 with an exact lowercase SHA-256
-/// digest and an approved `(source_repo, commit_sha)` pin.
 pub fn verifyProvenanceTsv(
     blobs: []const ProvenanceBlob,
     allowed_pins: []const ProvenancePin,
@@ -453,7 +392,6 @@ pub fn verifyProvenanceTsv(
         std.crypto.hash.sha2.Sha256.hash(blobs[bi].bytes, &digest, .{});
         const actual_hex = std.fmt.bytesToHex(digest, .lower);
         if (!std.mem.eql(u8, &actual_hex, sha_hex)) return ProvenanceError.ProvenanceSha256Mismatch;
-
         matched[bi] = true;
         row_count += 1;
     }
@@ -464,53 +402,51 @@ pub fn verifyProvenanceTsv(
     }
 }
 
-/// Decode a 64-byte `amdhsa_kernel_descriptor_t` (AMDGPU HSA Code Object v3/v4/v5/v6 layout).
-pub fn decodeKernelDescriptor(chip: []const u8, bytes: *const [KERNEL_DESCRIPTOR_BYTES]u8) HsacoError!DecodedKernelDescriptor {
-    const group_seg = std.mem.readInt(u32, bytes[0x00..0x04], .little);
-    const private_seg = std.mem.readInt(u32, bytes[0x04..0x08], .little);
-    const kernarg_sz = std.mem.readInt(u32, bytes[0x08..0x0C], .little);
-    const entry_off = std.mem.readInt(i64, bytes[0x10..0x18], .little);
-    const rsrc1 = std.mem.readInt(u32, bytes[0x30..0x34], .little);
-    const rsrc2 = std.mem.readInt(u32, bytes[0x34..0x38], .little);
-    const props = std.mem.readInt(u16, bytes[0x38..0x3A], .little);
+// ============================================================================
+// Strict JSON Closed-Key Helpers
+// ============================================================================
 
-    const wave32 = ((props >> 10) & 1) != 0;
-    const wave_size: u32 = if (wave32) 32 else 64;
-    const vgpr_granule: u6 = @truncate(rsrc1 & 0x3f);
-    const sgpr_granule: u4 = @truncate((rsrc1 >> 6) & 0x0f);
-    const step = try vgprGranuleStep(chip, wave_size);
-    const vgpr_hw = (@as(u32, vgpr_granule) + 1) * step;
-
-    const fp_mode: FpModeContract = .{
-        .round_mode_32 = @truncate((rsrc1 >> 12) & 0x3),
-        .round_mode_16_64 = @truncate((rsrc1 >> 14) & 0x3),
-        .denorm_mode_32 = @truncate((rsrc1 >> 16) & 0x3),
-        .denorm_mode_16_64 = @truncate((rsrc1 >> 18) & 0x3),
-        .dx10_clamp = ((rsrc1 >> 21) & 1) != 0,
-        .ieee_mode = ((rsrc1 >> 23) & 1) != 0,
-    };
-
-    return .{
-        .group_segment_fixed_size = group_seg,
-        .private_segment_fixed_size = private_seg,
-        .kernarg_size = kernarg_sz,
-        .kernel_code_entry_byte_offset = entry_off,
-        .vgpr_granule = vgpr_granule,
-        .sgpr_granule = sgpr_granule,
-        .vgpr_count_hw = vgpr_hw,
-        .fp_mode = fp_mode,
-        .user_sgpr_count = @truncate((rsrc2 >> 1) & 0x1f),
-        .enable_sgpr_workgroup_id_x = ((rsrc2 >> 7) & 1) != 0,
-        .enable_sgpr_kernarg_segment_ptr = ((props >> 3) & 1) != 0,
-        .enable_wavefront_size32 = wave32,
-    };
+fn expectExactKeys(obj: std.json.ObjectMap, required: []const []const u8, missing_err: HsacoError) HsacoError!void {
+    for (required) |k| {
+        if (obj.get(k) == null) return missing_err;
+    }
+    if (obj.count() != required.len) return HsacoError.UnclaimedField;
 }
 
-// ── JSON navigation helpers (strictly fail-closed) ────────────────────────────
+fn expectKnownKeys(
+    obj: std.json.ObjectMap,
+    required: []const []const u8,
+    optional: []const []const u8,
+    missing_err: HsacoError,
+) HsacoError!void {
+    for (required) |k| {
+        if (obj.get(k) == null) return missing_err;
+    }
+    var it = obj.iterator();
+    while (it.next()) |entry| {
+        const k = entry.key_ptr.*;
+        var known = false;
+        for (required) |rk| {
+            if (std.mem.eql(u8, k, rk)) {
+                known = true;
+                break;
+            }
+        }
+        if (!known) {
+            for (optional) |ok| {
+                if (std.mem.eql(u8, k, ok)) {
+                    known = true;
+                    break;
+                }
+            }
+        }
+        if (!known) return HsacoError.UnclaimedField;
+    }
+}
 
 fn getObj(v: std.json.Value) HsacoError!std.json.ObjectMap {
     return switch (v) {
-        .object => |m| m,
+        .object => |o| o,
         else => HsacoError.MalformedJson,
     };
 }
@@ -532,899 +468,1708 @@ fn getStr(v: std.json.Value) HsacoError![]const u8 {
 fn getU64(v: std.json.Value) HsacoError!u64 {
     return switch (v) {
         .integer => |n| if (n >= 0) @intCast(n) else HsacoError.MalformedJson,
+        .number_string => |s| std.fmt.parseInt(u64, s, 10) catch HsacoError.MalformedJson,
         else => HsacoError.MalformedJson,
     };
 }
 
-fn getField(map: std.json.ObjectMap, key: []const u8) HsacoError!std.json.Value {
-    return map.get(key) orelse HsacoError.MalformedJson;
+fn getI64(v: std.json.Value) HsacoError!i64 {
+    return switch (v) {
+        .integer => |n| n,
+        else => HsacoError.MalformedJson,
+    };
 }
 
-fn getNamedStr(map: std.json.ObjectMap, key: []const u8) HsacoError![]const u8 {
-    const inner = try getObj(try getField(map, key));
-    return getStr(try getField(inner, "Name"));
+fn getU64OrDecString(v: std.json.Value) HsacoError!u64 {
+    return switch (v) {
+        .integer => |n| if (n >= 0) @intCast(n) else HsacoError.MalformedJson,
+        .number_string, .string => |s| std.fmt.parseInt(u64, s, 10) catch HsacoError.MalformedJson,
+        else => HsacoError.MalformedJson,
+    };
 }
 
-fn getNamedVal(map: std.json.ObjectMap, key: []const u8) HsacoError!u64 {
-    const inner = try getObj(try getField(map, key));
-    return getU64(try getField(inner, "Value"));
-}
-
-const ParsedHeader = struct {
-    elf_type: []const u8,
-    abi_version: u64,
-    chip_flag: []const u8,
+const NamedVal = struct {
+    name: []const u8,
+    value: u64,
 };
 
-fn validateCommonElfHeader(root_obj: std.json.ObjectMap, expected_chip: []const u8) HsacoError!ParsedHeader {
-    const summary = try getObj(try getField(root_obj, "FileSummary"));
-    if (!std.mem.eql(u8, try getStr(try getField(summary, "Format")), "elf64-amdgpu")) {
-        return HsacoError.InvalidFormat;
+fn readNamedVal(v: std.json.Value) HsacoError!NamedVal {
+    const obj = try getObj(v);
+    try expectExactKeys(obj, &.{ "Name", "Value" }, HsacoError.MalformedJson);
+    return .{
+        .name = try getStr(obj.get("Name").?),
+        .value = try getU64(obj.get("Value").?),
+    };
+}
+
+const FlagDef = struct {
+    name: []const u8,
+    value: u64,
+};
+
+fn readAndVerifyFlags(v: std.json.Value, allowed: []const FlagDef, err_code: HsacoError) HsacoError!u64 {
+    const obj = try getObj(v);
+    try expectExactKeys(obj, &.{ "Value", "Flags" }, HsacoError.MalformedJson);
+    const agg = try getU64(obj.get("Value").?);
+    const items = try getArr(obj.get("Flags").?);
+    var combined: u64 = 0;
+    for (items) |item| {
+        const nv = try readNamedVal(item);
+        var matched = false;
+        for (allowed) |fd| {
+            if (std.mem.eql(u8, nv.name, fd.name) and nv.value == fd.value) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) return err_code;
+        if ((combined & nv.value) != 0) return err_code;
+        combined |= nv.value;
     }
-    if (!std.mem.eql(u8, try getStr(try getField(summary, "Arch")), "amdgcn")) {
-        return HsacoError.InvalidArchitecture;
-    }
-    if (!std.mem.eql(u8, try getStr(try getField(summary, "AddressSize")), "64bit")) {
-        return HsacoError.InvalidFormat;
+    if (combined != agg) return err_code;
+    return agg;
+}
+
+fn checkStrTabName(strtab: []const u8, offset: u64, expected_name: []const u8, err_code: HsacoError) HsacoError!void {
+    if (offset >= strtab.len) return err_code;
+    const off: usize = @intCast(offset);
+    const tail = strtab[off..];
+    const nul = std.mem.indexOfScalar(u8, tail, 0) orelse return err_code;
+    if (!std.mem.eql(u8, tail[0..nul], expected_name)) return err_code;
+}
+
+fn parseRootObject(allocator: std.mem.Allocator, raw_json: []const u8) HsacoError!struct {
+    parsed: std.json.Parsed(std.json.Value),
+    root: std.json.ObjectMap,
+} {
+    if (raw_json.len == 0) return HsacoError.EmptyInput;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return HsacoError.OutOfMemory,
+        else => return HsacoError.MalformedJson,
+    };
+    errdefer parsed.deinit();
+
+    const arr = try getArr(parsed.value);
+    if (arr.len != 1) return HsacoError.MalformedJson;
+    const root = try getObj(arr[0]);
+    try expectExactKeys(root, REQUIRED_TOP_LEVEL_KEYS, HsacoError.MissingReadobjSection);
+    return .{ .parsed = parsed, .root = root };
+}
+
+// ============================================================================
+// Parsed View Types (Closed Tables)
+// ============================================================================
+
+const ParsedSection = struct {
+    index: usize,
+    name: []const u8,
+    name_offset: u64,
+    type_name: []const u8,
+    type_value: u64,
+    flags: u64,
+    address: u64,
+    offset: u64,
+    size: u64,
+    link: u64,
+    info: u64,
+    align_val: u64,
+    entry_size: u64,
+    data_bytes: ?[]u8,
+};
+
+const ParsedSymbol = struct {
+    index: usize,
+    name: []const u8,
+    name_offset: u64,
+    value: u64,
+    size: u64,
+    binding_name: []const u8,
+    binding_value: u64,
+    type_name: []const u8,
+    type_value: u64,
+    other_value: u64,
+    section_name: []const u8,
+    section_value: u64,
+};
+
+const HeaderFacts = struct {
+    abi_version: u64,
+    phdr_count: u64,
+    shdr_count: u64,
+    shstrtab_idx: u64,
+};
+
+const SHF_FLAGS = [_]FlagDef{
+    .{ .name = "SHF_WRITE", .value = 1 },
+    .{ .name = "SHF_ALLOC", .value = 2 },
+    .{ .name = "SHF_EXECINSTR", .value = 4 },
+    .{ .name = "SHF_MERGE", .value = 16 },
+    .{ .name = "SHF_STRINGS", .value = 32 },
+    .{ .name = "SHF_INFO_LINK", .value = 64 },
+    .{ .name = "SHF_EXCLUDE", .value = 0x8000_0000 },
+};
+
+const PF_FLAGS = [_]FlagDef{
+    .{ .name = "PF_X", .value = 1 },
+    .{ .name = "PF_W", .value = 2 },
+    .{ .name = "PF_R", .value = 4 },
+};
+
+const STV_FLAGS = [_]FlagDef{
+    .{ .name = "STV_INTERNAL", .value = 1 },
+    .{ .name = "STV_HIDDEN", .value = 2 },
+    .{ .name = "STV_PROTECTED", .value = 3 },
+};
+
+fn validateHeaderAndSummary(
+    root: std.json.ObjectMap,
+    chip: ChipSpec,
+    is_relobj: bool,
+) HsacoError!HeaderFacts {
+    // 1. FileSummary
+    const fs = try getObj(root.get("FileSummary").?);
+    try expectExactKeys(fs, &.{ "File", "Format", "Arch", "AddressSize", "LoadName" }, HsacoError.MalformedJson);
+    _ = try getStr(fs.get("File").?); // FREE("input filename / <stdin>")
+    if (!std.mem.eql(u8, try getStr(fs.get("Format").?), "elf64-amdgpu")) return HsacoError.InvalidFormat;
+    if (!std.mem.eql(u8, try getStr(fs.get("Arch").?), "amdgcn")) return HsacoError.InvalidArchitecture;
+    if (!std.mem.eql(u8, try getStr(fs.get("AddressSize").?), "64bit")) return HsacoError.InvalidFormat;
+    if (!std.mem.eql(u8, try getStr(fs.get("LoadName").?), "<Not found>")) return HsacoError.UnclaimedField;
+
+    // 2. ElfHeader
+    const eh = try getObj(root.get("ElfHeader").?);
+    try expectExactKeys(eh, &.{
+        "Ident",
+        "Type",
+        "Machine",
+        "Version",
+        "Entry",
+        "ProgramHeaderOffset",
+        "SectionHeaderOffset",
+        "Flags",
+        "HeaderSize",
+        "ProgramHeaderEntrySize",
+        "ProgramHeaderCount",
+        "SectionHeaderEntrySize",
+        "SectionHeaderCount",
+        "StringTableSectionIndex",
+    }, HsacoError.MalformedJson);
+
+    // 2a. Ident
+    const ident = try getObj(eh.get("Ident").?);
+    try expectExactKeys(ident, &.{
+        "Magic",
+        "Class",
+        "DataEncoding",
+        "FileVersion",
+        "OS/ABI",
+        "ABIVersion",
+        "Unused",
+    }, HsacoError.MalformedJson);
+
+    const magic = try getObj(ident.get("Magic").?);
+    try expectExactKeys(magic, &.{ "Offset", "Bytes" }, HsacoError.MalformedJson);
+    if (try getU64(magic.get("Offset").?) != 0) return HsacoError.InvalidFormat;
+    const mbytes = try getArr(magic.get("Bytes").?);
+    const want_magic = [_]u64{ 0x7f, 'E', 'L', 'F' };
+    if (mbytes.len != 4) return HsacoError.InvalidFormat;
+    for (want_magic, 0..) |wb, i| {
+        if (try getU64(mbytes[i]) != wb) return HsacoError.InvalidFormat;
     }
 
-    const hdr = try getObj(try getField(root_obj, "ElfHeader"));
-    const ident = try getObj(try getField(hdr, "Ident"));
-    if (!std.mem.eql(u8, try getNamedStr(ident, "Class"), "64-bit") or
-        try getNamedVal(ident, "Class") != 2)
-    {
-        return HsacoError.InvalidFormat;
-    }
-    if (!std.mem.eql(u8, try getNamedStr(ident, "DataEncoding"), "LittleEndian") or
-        try getNamedVal(ident, "DataEncoding") != 1)
-    {
-        return HsacoError.InvalidFormat;
-    }
-    if (!std.mem.eql(u8, try getNamedStr(ident, "OS/ABI"), "AMDGPU_HSA") or
-        try getNamedVal(ident, "OS/ABI") != 64)
-    {
-        return HsacoError.InvalidAbi;
-    }
-    const abi_ver = try getU64(try getField(ident, "ABIVersion"));
-    // Code Object v5 = ABIVersion 3; Code Object v6 = ABIVersion 4.
-    if (abi_ver != 3 and abi_ver != 4) return HsacoError.UnsupportedCodeObjectVersion;
+    const cls = try readNamedVal(ident.get("Class").?);
+    if (!std.mem.eql(u8, cls.name, "64-bit") or cls.value != 2) return HsacoError.InvalidFormat;
+    const enc = try readNamedVal(ident.get("DataEncoding").?);
+    if (!std.mem.eql(u8, enc.name, "LittleEndian") or enc.value != 1) return HsacoError.InvalidFormat;
+    if (try getU64(ident.get("FileVersion").?) != 1) return HsacoError.InvalidFormat;
+    const osabi = try readNamedVal(ident.get("OS/ABI").?);
+    if (!std.mem.eql(u8, osabi.name, "AMDGPU_HSA") or osabi.value != 64) return HsacoError.InvalidAbi;
+    const abi_ver = try getU64(ident.get("ABIVersion").?);
+    // Pinned strictly to COv6 (ABIVersion == 4; GAP row 11).
+    if (abi_ver != 4) return HsacoError.UnsupportedCodeObjectVersion;
 
-    if (!std.mem.eql(u8, try getNamedStr(hdr, "Machine"), "EM_AMDGPU") or
-        try getNamedVal(hdr, "Machine") != 224)
-    {
-        return HsacoError.InvalidArchitecture;
+    const unused = try getObj(ident.get("Unused").?);
+    try expectExactKeys(unused, &.{ "Offset", "Bytes" }, HsacoError.MalformedJson);
+    if (try getU64(unused.get("Offset").?) != 0) return HsacoError.InvalidFormat;
+    const ubytes = try getArr(unused.get("Bytes").?);
+    if (ubytes.len != 7) return HsacoError.InvalidFormat;
+    for (ubytes) |ub| {
+        if (try getU64(ub) != 0) return HsacoError.InvalidFormat;
     }
 
-    const expected_flag = try expectedMachFlagForChip(expected_chip);
-    const flags_obj = try getObj(try getField(hdr, "Flags"));
-    const flags_arr = try getArr(try getField(flags_obj, "Flags"));
-    var matched_flag: ?[]const u8 = null;
-    var mach_flag_count: usize = 0;
-    for (flags_arr) |item| {
-        const fobj = try getObj(item);
-        const fname = try getStr(try getField(fobj, "Name"));
-        if (std.mem.startsWith(u8, fname, "EF_AMDGPU_MACH_")) {
-            mach_flag_count += 1;
-            if (std.mem.eql(u8, fname, expected_flag)) {
-                matched_flag = fname;
+    // 2b. Type, Machine, Version, Entry, header geometry
+    const etype = try getStr(eh.get("Type").?);
+    if (is_relobj) {
+        if (!std.mem.eql(u8, etype, "Relocatable (0x1)")) return HsacoError.NotRelocatableObject;
+    } else {
+        if (!std.mem.eql(u8, etype, "SharedObject (0x3)")) return HsacoError.NotSharedObject;
+    }
+
+    const mach = try readNamedVal(eh.get("Machine").?);
+    if (!std.mem.eql(u8, mach.name, "EM_AMDGPU") or mach.value != 224) return HsacoError.InvalidArchitecture;
+    if (try getU64(eh.get("Version").?) != 1) return HsacoError.InvalidFormat;
+    if (try getU64(eh.get("Entry").?) != 0) return HsacoError.InvalidFormat;
+    if (try getU64(eh.get("HeaderSize").?) != 64) return HsacoError.InvalidFormat;
+
+    const phoff = try getU64(eh.get("ProgramHeaderOffset").?);
+    const phentsize = try getU64(eh.get("ProgramHeaderEntrySize").?);
+    const phnum = try getU64(eh.get("ProgramHeaderCount").?);
+    const shoff = try getU64(eh.get("SectionHeaderOffset").?);
+    const shentsize = try getU64(eh.get("SectionHeaderEntrySize").?);
+    const shnum = try getU64OrDecString(eh.get("SectionHeaderCount").?);
+    const shstrndx = try getU64OrDecString(eh.get("StringTableSectionIndex").?);
+
+    if (is_relobj) {
+        if (phoff != 0 or phentsize != 0 or phnum != 0) return HsacoError.InvalidProgramHeader;
+    } else {
+        if (phoff != 64 or phentsize != 56 or phnum == 0) return HsacoError.InvalidProgramHeader;
+    }
+    if (shoff < 64 or shentsize != 64 or shnum == 0) return HsacoError.InvalidSectionHeader;
+
+    // 2c. e_flags — all 32 bits through EFLAGS_CLAIMS + Flags[] list exact match.
+    const flags_obj = try getObj(eh.get("Flags").?);
+    try expectExactKeys(flags_obj, &.{ "Value", "Flags" }, HsacoError.MalformedJson);
+    const eflags_val_u64 = try getU64(flags_obj.get("Value").?);
+    if (eflags_val_u64 > std.math.maxInt(u32)) return HsacoError.ChipMismatch;
+    try claims.evalEflagsClaims(@intCast(eflags_val_u64), chip);
+    const flag_arr = try getArr(flags_obj.get("Flags").?);
+    if (flag_arr.len != 1) return HsacoError.ChipMismatch;
+    const f0 = try readNamedVal(flag_arr[0]);
+    if (!std.mem.eql(u8, f0.name, chip.mach_name) or f0.value != chip.mach_value) return HsacoError.ChipMismatch;
+
+    return .{
+        .abi_version = abi_ver,
+        .phdr_count = phnum,
+        .shdr_count = shnum,
+        .shstrtab_idx = shstrndx,
+    };
+}
+
+fn freeSections(allocator: std.mem.Allocator, secs: []ParsedSection) void {
+    for (secs) |s| {
+        if (s.data_bytes) |b| allocator.free(b);
+    }
+    allocator.free(secs);
+}
+
+fn findSectionByName(secs: []const ParsedSection, name: []const u8) ?*const ParsedSection {
+    for (secs) |*s| {
+        if (std.mem.eql(u8, s.name, name)) return s;
+    }
+    return null;
+}
+
+fn parseAndValidateSections(
+    allocator: std.mem.Allocator,
+    root: std.json.ObjectMap,
+    hdr: HeaderFacts,
+    is_relobj: bool,
+    allow_cpp_sections: bool,
+) HsacoError![]ParsedSection {
+    const raw_secs = try getArr(root.get("Sections").?);
+    if (raw_secs.len != hdr.shdr_count) return HsacoError.InvalidSectionHeader;
+    if (raw_secs.len == 0 or raw_secs.len > 64) return HsacoError.InvalidSectionHeader;
+
+    var secs = try allocator.alloc(ParsedSection, raw_secs.len);
+    var init_count: usize = 0;
+    errdefer {
+        for (secs[0..init_count]) |s| {
+            if (s.data_bytes) |b| allocator.free(b);
+        }
+        allocator.free(secs);
+    }
+
+    for (raw_secs, 0..) |item, i| {
+        const wrap = try getObj(item);
+        try expectExactKeys(wrap, &.{"Section"}, HsacoError.MalformedJson);
+        const sec = try getObj(wrap.get("Section").?);
+        try expectKnownKeys(
+            sec,
+            &.{ "Index", "Name", "Type", "Flags", "Address", "Offset", "Size", "Link", "Info", "AddressAlignment", "EntrySize" },
+            &.{"SectionData"},
+            HsacoError.MalformedJson,
+        );
+
+        const idx = try getU64(sec.get("Index").?);
+        if (idx != i) return HsacoError.InvalidSectionHeader;
+        const name_nv = try readNamedVal(sec.get("Name").?);
+        const type_nv = try readNamedVal(sec.get("Type").?);
+        const flags_val = try readAndVerifyFlags(sec.get("Flags").?, &SHF_FLAGS, HsacoError.InvalidSectionHeader);
+        const addr = try getU64(sec.get("Address").?);
+        const off = try getU64(sec.get("Offset").?);
+        const sz = try getU64(sec.get("Size").?);
+        const link = try getU64(sec.get("Link").?);
+        const info = try getU64(sec.get("Info").?);
+        const align_v = try getU64(sec.get("AddressAlignment").?);
+        const esz = try getU64(sec.get("EntrySize").?);
+
+        // No duplicate section names.
+        for (secs[0..init_count]) |prev| {
+            if (std.mem.eql(u8, prev.name, name_nv.name)) return HsacoError.InvalidSectionHeader;
+        }
+
+        const is_nobits = type_nv.value == 8;
+        var owned_bytes: ?[]u8 = null;
+        if (sec.get("SectionData")) |sd_val| {
+            if (is_nobits) return HsacoError.InvalidSectionHeader;
+            const sd = try getObj(sd_val);
+            try expectExactKeys(sd, &.{ "Offset", "Bytes" }, HsacoError.MalformedJson);
+            if (try getU64(sd.get("Offset").?) != 0) return HsacoError.InvalidSectionHeader;
+            const b_arr = try getArr(sd.get("Bytes").?);
+            if (b_arr.len != sz) return HsacoError.InvalidSectionHeader;
+            const buf = try allocator.alloc(u8, b_arr.len);
+            errdefer allocator.free(buf);
+            for (b_arr, 0..) |bv, bi| {
+                const byte_u64 = try getU64(bv);
+                if (byte_u64 > 255) return HsacoError.MalformedJson;
+                buf[bi] = @intCast(byte_u64);
+            }
+            owned_bytes = buf;
+        } else {
+            if (!is_nobits) return HsacoError.InvalidSectionHeader;
+        }
+
+        secs[i] = .{
+            .index = i,
+            .name = name_nv.name,
+            .name_offset = name_nv.value,
+            .type_name = type_nv.name,
+            .type_value = type_nv.value,
+            .flags = flags_val,
+            .address = addr,
+            .offset = off,
+            .size = sz,
+            .link = link,
+            .info = info,
+            .align_val = align_v,
+            .entry_size = esz,
+            .data_bytes = owned_bytes,
+        };
+        init_count += 1;
+    }
+
+    // Verify StringTableSectionIndex points to `.shstrtab` (ET_DYN) or `.strtab` (ET_REL)
+    // and every section's `Name.Value` resolves to `Name.Name` in that string table.
+    if (hdr.shstrtab_idx >= secs.len) return HsacoError.InvalidSectionHeader;
+    const shstr_sec = &secs[@intCast(hdr.shstrtab_idx)];
+    const want_shstr_name = if (is_relobj) ".strtab" else ".shstrtab";
+    if (!std.mem.eql(u8, shstr_sec.name, want_shstr_name)) return HsacoError.InvalidSectionHeader;
+    const shstr_bytes = shstr_sec.data_bytes orelse return HsacoError.InvalidSectionHeader;
+    for (secs) |s| {
+        try checkStrTabName(shstr_bytes, s.name_offset, s.name, HsacoError.InvalidSectionHeader);
+    }
+
+    // Closed section table: validate every section's type, flags, link, info, alignment, entry size.
+    const symtab_sec = findSectionByName(secs, ".symtab");
+    const strtab_sec = findSectionByName(secs, ".strtab");
+    const dynsym_sec = findSectionByName(secs, ".dynsym");
+    const dynstr_sec = findSectionByName(secs, ".dynstr");
+    const rodata_sec = findSectionByName(secs, ".rodata");
+
+    for (secs) |s| {
+        if (s.index == 0) {
+            if (s.name.len != 0 or !std.mem.eql(u8, s.type_name, "SHT_NULL") or s.type_value != 0 or
+                s.flags != 0 or s.address != 0 or s.offset != 0 or s.size != 0 or
+                s.link != 0 or s.info != 0 or s.align_val != 0 or s.entry_size != 0)
+            {
+                return HsacoError.InvalidSectionHeader;
+            }
+            continue;
+        }
+        if ((s.flags & 2) == 0 and s.address != 0) return HsacoError.InvalidSectionHeader;
+
+        if (std.mem.eql(u8, s.name, ".text")) {
+            if (!std.mem.eql(u8, s.type_name, "SHT_PROGBITS") or s.type_value != 1 or
+                s.flags != 6 or s.size == 0 or s.link != 0 or s.info != 0 or s.entry_size != 0 or
+                s.align_val != 256)
+            {
+                return HsacoError.InvalidSectionHeader;
+            }
+            if (is_relobj and s.address != 0) return HsacoError.InvalidSectionHeader;
+            if (!is_relobj and (s.address == 0 or (s.address % 256) != 0)) return HsacoError.InvalidSectionHeader;
+        } else if (std.mem.eql(u8, s.name, ".rodata")) {
+            if (!std.mem.eql(u8, s.type_name, "SHT_PROGBITS") or s.type_value != 1 or
+                s.flags != 2 or s.size == 0 or s.link != 0 or s.info != 0 or s.entry_size != 0 or
+                s.align_val != 64)
+            {
+                return HsacoError.InvalidSectionHeader;
+            }
+            if (is_relobj and s.address != 0) return HsacoError.InvalidSectionHeader;
+            if (!is_relobj and (s.address == 0 or (s.address % 64) != 0)) return HsacoError.InvalidSectionHeader;
+        } else if (std.mem.eql(u8, s.name, ".symtab")) {
+            const st = strtab_sec orelse return HsacoError.InvalidSectionHeader;
+            if (!std.mem.eql(u8, s.type_name, "SHT_SYMTAB") or s.type_value != 2 or
+                s.flags != 0 or s.address != 0 or s.link != st.index or s.align_val != 8 or s.entry_size != 24)
+            {
+                return HsacoError.InvalidSectionHeader;
+            }
+        } else if (std.mem.eql(u8, s.name, ".strtab")) {
+            if (!std.mem.eql(u8, s.type_name, "SHT_STRTAB") or s.type_value != 3 or
+                s.flags != 0 or s.address != 0 or s.link != 0 or s.info != 0 or s.align_val != 1 or s.entry_size != 0)
+            {
+                return HsacoError.InvalidSectionHeader;
+            }
+        } else if (std.mem.eql(u8, s.name, ".comment")) {
+            if (!std.mem.eql(u8, s.type_name, "SHT_PROGBITS") or s.type_value != 1 or
+                s.flags != 48 or s.address != 0 or s.link != 0 or s.info != 0 or s.align_val != 1 or s.entry_size != 1)
+            {
+                return HsacoError.InvalidSectionHeader;
+            }
+        } else if (std.mem.eql(u8, s.name, ".note")) {
+            if (!allow_cpp_sections) return HsacoError.UnclaimedField;
+            if (!std.mem.eql(u8, s.type_name, "SHT_NOTE") or s.type_value != 7 or
+                s.flags != 2 or s.size == 0 or s.link != 0 or s.info != 0 or s.align_val != 4 or s.entry_size != 0)
+            {
+                return HsacoError.InvalidSectionHeader;
+            }
+            if (is_relobj and s.address != 0) return HsacoError.InvalidSectionHeader;
+        } else if (std.mem.eql(u8, s.name, ".bss")) {
+            if (!allow_cpp_sections) return HsacoError.UnclaimedField;
+            if (!std.mem.eql(u8, s.type_name, "SHT_NOBITS") or s.type_value != 8 or
+                s.flags != 3 or s.link != 0 or s.info != 0 or s.align_val != 1 or s.entry_size != 0)
+            {
+                return HsacoError.InvalidSectionHeader;
+            }
+            if (is_relobj and s.address != 0) return HsacoError.InvalidSectionHeader;
+        } else if (std.mem.eql(u8, s.name, ".AMDGPU.csdata")) {
+            if (!allow_cpp_sections) return HsacoError.UnclaimedField;
+            if (!std.mem.eql(u8, s.type_name, "SHT_PROGBITS") or s.type_value != 1 or
+                s.flags != 0 or s.address != 0 or s.size != 0 or s.link != 0 or s.info != 0 or
+                s.align_val != 1 or s.entry_size != 0)
+            {
+                return HsacoError.InvalidSectionHeader;
+            }
+        } else if (is_relobj and std.mem.eql(u8, s.name, ".rela.rodata")) {
+            const sym = symtab_sec orelse return HsacoError.InvalidSectionHeader;
+            const ro = rodata_sec orelse return HsacoError.InvalidSectionHeader;
+            if (!std.mem.eql(u8, s.type_name, "SHT_RELA") or s.type_value != 4 or
+                s.flags != 64 or s.address != 0 or s.link != sym.index or s.info != ro.index or
+                s.align_val != 8 or s.entry_size != 24)
+            {
+                return HsacoError.InvalidSectionHeader;
+            }
+        } else if (is_relobj and allow_cpp_sections and std.mem.eql(u8, s.name, ".note.GNU-stack")) {
+            if (!std.mem.eql(u8, s.type_name, "SHT_PROGBITS") or s.type_value != 1 or
+                s.flags != 0 or s.address != 0 or s.size != 0 or s.link != 0 or s.info != 0 or
+                s.align_val != 1 or s.entry_size != 0)
+            {
+                return HsacoError.InvalidSectionHeader;
+            }
+        } else if (is_relobj and allow_cpp_sections and std.mem.eql(u8, s.name, ".llvm_addrsig")) {
+            const sym = symtab_sec orelse return HsacoError.InvalidSectionHeader;
+            if (!std.mem.eql(u8, s.type_name, "SHT_LLVM_ADDRSIG") or s.type_value != 1879002115 or
+                s.flags != 0x8000_0000 or s.address != 0 or s.link != sym.index or s.info != 0 or
+                s.align_val != 1 or s.entry_size != 0)
+            {
+                return HsacoError.InvalidSectionHeader;
+            }
+        } else if (!is_relobj and std.mem.eql(u8, s.name, ".shstrtab")) {
+            if (!std.mem.eql(u8, s.type_name, "SHT_STRTAB") or s.type_value != 3 or
+                s.flags != 0 or s.address != 0 or s.link != 0 or s.info != 0 or s.align_val != 1 or s.entry_size != 0)
+            {
+                return HsacoError.InvalidSectionHeader;
+            }
+        } else if (!is_relobj and std.mem.eql(u8, s.name, ".dynsym")) {
+            const ds = dynstr_sec orelse return HsacoError.InvalidSectionHeader;
+            if (!std.mem.eql(u8, s.type_name, "SHT_DYNSYM") or s.type_value != 11 or
+                s.flags != 2 or s.link != ds.index or s.info != 1 or s.align_val != 8 or s.entry_size != 24)
+            {
+                return HsacoError.InvalidSectionHeader;
+            }
+        } else if (!is_relobj and std.mem.eql(u8, s.name, ".dynstr")) {
+            if (!std.mem.eql(u8, s.type_name, "SHT_STRTAB") or s.type_value != 3 or
+                s.flags != 2 or s.link != 0 or s.info != 0 or s.align_val != 1 or s.entry_size != 0)
+            {
+                return HsacoError.InvalidSectionHeader;
+            }
+        } else if (!is_relobj and std.mem.eql(u8, s.name, ".hash")) {
+            const ds = dynsym_sec orelse return HsacoError.InvalidSectionHeader;
+            if (!std.mem.eql(u8, s.type_name, "SHT_HASH") or s.type_value != 5 or
+                s.flags != 2 or s.link != ds.index or s.info != 0 or s.align_val != 4 or s.entry_size != 4)
+            {
+                return HsacoError.InvalidSectionHeader;
+            }
+        } else if (!is_relobj and std.mem.eql(u8, s.name, ".gnu.hash")) {
+            const ds = dynsym_sec orelse return HsacoError.InvalidSectionHeader;
+            if (!std.mem.eql(u8, s.type_name, "SHT_GNU_HASH") or s.type_value != 1879048182 or
+                s.flags != 2 or s.link != ds.index or s.info != 0 or s.align_val != 8 or s.entry_size != 0)
+            {
+                return HsacoError.InvalidSectionHeader;
+            }
+        } else if (!is_relobj and std.mem.eql(u8, s.name, ".dynamic")) {
+            const ds = dynstr_sec orelse return HsacoError.InvalidSectionHeader;
+            if (!std.mem.eql(u8, s.type_name, "SHT_DYNAMIC") or s.type_value != 6 or
+                s.flags != 3 or s.link != ds.index or s.info != 0 or s.align_val != 8 or s.entry_size != 16)
+            {
+                return HsacoError.InvalidSectionHeader;
+            }
+        } else if (!is_relobj and std.mem.eql(u8, s.name, ".relro_padding")) {
+            if (!std.mem.eql(u8, s.type_name, "SHT_NOBITS") or s.type_value != 8 or
+                s.flags != 3 or s.link != 0 or s.info != 0 or s.align_val != 1 or s.entry_size != 0)
+            {
+                return HsacoError.InvalidSectionHeader;
+            }
+        } else {
+            return HsacoError.UnclaimedField;
+        }
+    }
+
+    // Required core sections must be present.
+    if (findSectionByName(secs, ".text") == null) return HsacoError.InvalidSectionHeader;
+    if (rodata_sec == null) return HsacoError.MissingRodataSection;
+    if (symtab_sec == null or strtab_sec == null) return HsacoError.InvalidSectionHeader;
+    if (!is_relobj) {
+        if (dynsym_sec == null or dynstr_sec == null or
+            findSectionByName(secs, ".hash") == null or
+            findSectionByName(secs, ".gnu.hash") == null or
+            findSectionByName(secs, ".dynamic") == null or
+            findSectionByName(secs, ".shstrtab") == null)
+        {
+            return HsacoError.InvalidSectionHeader;
+        }
+    }
+    return secs;
+}
+
+fn validateProgramHeaders(
+    root: std.json.ObjectMap,
+    hdr: HeaderFacts,
+    secs: []const ParsedSection,
+    is_relobj: bool,
+    allow_note_phdr: bool,
+) HsacoError!void {
+    const ph_arr = try getArr(root.get("ProgramHeaders").?);
+    if (ph_arr.len != hdr.phdr_count) return HsacoError.InvalidProgramHeader;
+    if (is_relobj) {
+        if (ph_arr.len != 0) return HsacoError.InvalidProgramHeader;
+        return;
+    }
+
+    const LoadSeg = struct {
+        offset: u64,
+        vaddr: u64,
+        filesz: u64,
+        memsz: u64,
+        flags: u64,
+        min_vaddr: u64 = std.math.maxInt(u64),
+        min_off: u64 = std.math.maxInt(u64),
+        max_file_end: u64 = 0,
+        max_mem_end: u64 = 0,
+        sec_count: usize = 0,
+    };
+    var loads: [16]LoadSeg = undefined;
+    var load_count: usize = 0;
+
+    var saw_phdr = false;
+    var saw_dynamic = false;
+    var saw_relro = false;
+    var saw_stack = false;
+    var saw_note = false;
+
+    const dyn_sec = findSectionByName(secs, ".dynamic") orelse return HsacoError.InvalidSectionHeader;
+    const relro_sec = findSectionByName(secs, ".relro_padding");
+    const note_sec = findSectionByName(secs, ".note");
+
+    for (ph_arr) |item| {
+        const wrap = try getObj(item);
+        try expectExactKeys(wrap, &.{"ProgramHeader"}, HsacoError.MalformedJson);
+        const ph = try getObj(wrap.get("ProgramHeader").?);
+        try expectExactKeys(ph, &.{
+            "Type",
+            "Offset",
+            "VirtualAddress",
+            "PhysicalAddress",
+            "FileSize",
+            "MemSize",
+            "Flags",
+            "Alignment",
+        }, HsacoError.MalformedJson);
+
+        const ptype = try readNamedVal(ph.get("Type").?);
+        const off = try getU64(ph.get("Offset").?);
+        const vaddr = try getU64(ph.get("VirtualAddress").?);
+        const paddr = try getU64(ph.get("PhysicalAddress").?);
+        const filesz = try getU64(ph.get("FileSize").?);
+        const memsz = try getU64(ph.get("MemSize").?);
+        const flags = try readAndVerifyFlags(ph.get("Flags").?, &PF_FLAGS, HsacoError.InvalidProgramHeader);
+        const align_v = try getU64(ph.get("Alignment").?);
+
+        if (vaddr != paddr) return HsacoError.InvalidProgramHeader;
+
+        if (std.mem.eql(u8, ptype.name, "PT_PHDR") and ptype.value == 6) {
+            if (saw_phdr) return HsacoError.InvalidProgramHeader;
+            saw_phdr = true;
+            const want_sz = hdr.phdr_count * 56;
+            if (off != 64 or vaddr != 64 or filesz != want_sz or memsz != want_sz or flags != 4 or align_v != 8) {
+                return HsacoError.InvalidProgramHeader;
+            }
+        } else if (std.mem.eql(u8, ptype.name, "PT_LOAD") and ptype.value == 1) {
+            // Never allow writable + executable (PF_W | PF_X == 3).
+            if (flags != 4 and flags != 5 and flags != 6) return HsacoError.InvalidProgramHeader;
+            if (filesz > memsz or align_v != 4096) return HsacoError.InvalidProgramHeader;
+            if (load_count >= loads.len) return HsacoError.InvalidProgramHeader;
+            loads[load_count] = .{
+                .offset = off,
+                .vaddr = vaddr,
+                .filesz = filesz,
+                .memsz = memsz,
+                .flags = flags,
+            };
+            load_count += 1;
+        } else if (std.mem.eql(u8, ptype.name, "PT_DYNAMIC") and ptype.value == 2) {
+            if (saw_dynamic) return HsacoError.InvalidProgramHeader;
+            saw_dynamic = true;
+            if (off != dyn_sec.offset or vaddr != dyn_sec.address or
+                filesz != dyn_sec.size or memsz != dyn_sec.size or flags != 6 or align_v != 8)
+            {
+                return HsacoError.InvalidProgramHeader;
+            }
+        } else if (std.mem.eql(u8, ptype.name, "PT_GNU_RELRO") and ptype.value == 1685382482) {
+            if (saw_relro) return HsacoError.InvalidProgramHeader;
+            saw_relro = true;
+            const want_memsz = dyn_sec.size + (if (relro_sec) |r| r.size else 0);
+            if (off != dyn_sec.offset or vaddr != dyn_sec.address or
+                filesz != dyn_sec.size or memsz != want_memsz or flags != 4 or align_v != 1)
+            {
+                return HsacoError.InvalidProgramHeader;
+            }
+        } else if (std.mem.eql(u8, ptype.name, "PT_GNU_STACK") and ptype.value == 1685382481) {
+            if (saw_stack) return HsacoError.InvalidProgramHeader;
+            saw_stack = true;
+            if (off != 0 or vaddr != 0 or filesz != 0 or memsz != 0 or flags != 6 or align_v != 0) {
+                return HsacoError.InvalidProgramHeader;
+            }
+        } else if (std.mem.eql(u8, ptype.name, "PT_NOTE") and ptype.value == 4) {
+            if (!allow_note_phdr or saw_note) return HsacoError.UnclaimedField;
+            const ns = note_sec orelse return HsacoError.InvalidProgramHeader;
+            saw_note = true;
+            if (off != ns.offset or vaddr != ns.address or
+                filesz != ns.size or memsz != ns.size or flags != 4 or align_v != 4)
+            {
+                return HsacoError.InvalidProgramHeader;
+            }
+        } else {
+            return HsacoError.UnclaimedField;
+        }
+    }
+
+    if (!saw_phdr or !saw_dynamic or !saw_stack or load_count == 0) return HsacoError.InvalidProgramHeader;
+    if (allow_note_phdr != saw_note) return HsacoError.InvalidProgramHeader;
+
+    // Map every SHF_ALLOC section to exact one PT_LOAD matching permissions and file/vaddr stride.
+    for (secs) |s| {
+        if ((s.flags & 2) == 0) continue; // non-ALLOC
+        const want_pf: u64 = if ((s.flags & 4) != 0) 5 else if ((s.flags & 1) != 0) 6 else 4;
+        const is_nobits = s.type_value == 8;
+        const s_vend = std.math.add(u64, s.address, s.size) catch return HsacoError.InvalidProgramHeader;
+        const s_fend = std.math.add(u64, s.offset, s.size) catch return HsacoError.InvalidProgramHeader;
+
+        var matched_idx: ?usize = null;
+        for (loads[0..load_count], 0..) |*seg, li| {
+            const seg_vend = std.math.add(u64, seg.vaddr, seg.memsz) catch return HsacoError.InvalidProgramHeader;
+            if (s.address < seg.vaddr or s_vend > seg_vend) continue;
+            if (seg.flags != want_pf) return HsacoError.InvalidProgramHeader;
+            if (!is_nobits) {
+                const seg_fend = std.math.add(u64, seg.offset, seg.filesz) catch return HsacoError.InvalidProgramHeader;
+                if (s.offset < seg.offset or s_fend > seg_fend) return HsacoError.InvalidProgramHeader;
+                if (s.address - seg.vaddr != s.offset - seg.offset) return HsacoError.InvalidProgramHeader;
+                if (s_fend > seg.max_file_end) seg.max_file_end = s_fend;
+            } else {
+                const seg_fend = std.math.add(u64, seg.offset, seg.filesz) catch return HsacoError.InvalidProgramHeader;
+                if (s.offset != seg_fend) return HsacoError.InvalidProgramHeader;
+            }
+            if (s.address < seg.min_vaddr) seg.min_vaddr = s.address;
+            if (s.offset < seg.min_off) seg.min_off = s.offset;
+            if (s_vend > seg.max_mem_end) seg.max_mem_end = s_vend;
+            seg.sec_count += 1;
+            if (matched_idx != null) return HsacoError.InvalidProgramHeader;
+            matched_idx = li;
+        }
+        if (matched_idx == null) return HsacoError.InvalidProgramHeader;
+    }
+
+    // No orphan PT_LOAD mapping unclaimed bytes; exact PT_LOAD bounds derived from its sections.
+    for (loads[0..load_count], 0..) |seg, li| {
+        if (seg.sec_count == 0) return HsacoError.UnclaimedField;
+        if (li == 0 and seg.flags == 4 and seg.offset == 0 and seg.vaddr == 0) {
+            // First RO PT_LOAD maps ELF header + PHDRs + RO sections from offset 0 through max_file_end.
+            if (seg.filesz != seg.max_file_end or seg.memsz != seg.max_mem_end) {
+                return HsacoError.InvalidProgramHeader;
+            }
+        } else {
+            if (seg.vaddr != seg.min_vaddr or seg.offset != seg.min_off) {
+                return HsacoError.InvalidProgramHeader;
+            }
+            const want_filesz = if (seg.max_file_end > 0) seg.max_file_end - seg.offset else 0;
+            const want_memsz = seg.max_mem_end - seg.vaddr;
+            if (seg.filesz != want_filesz or seg.memsz != want_memsz) {
+                return HsacoError.InvalidProgramHeader;
             }
         }
     }
-    if (mach_flag_count != 1) return HsacoError.ChipMismatch;
-    const chip_flag = matched_flag orelse return HsacoError.ChipMismatch;
-
-    const elf_type = try getStr(try getField(hdr, "Type"));
-    return .{
-        .elf_type = elf_type,
-        .abi_version = abi_ver,
-        .chip_flag = chip_flag,
-    };
 }
 
-/// Validate `llvm-readobj --elf-output-style=JSON --file-headers -` of a link input object.
-/// Fails closed if the ELF is NOT `Relocatable (0x1)` (guards against the `clang++ -x hip -c`
-/// `ET_DYN` SharedObject trap where `ld.lld -shared` silently drops all C++ kernel symbols).
-pub fn validateRelocatableObjectJson(
-    allocator: std.mem.Allocator,
-    json_bytes: []const u8,
-    expected_chip: []const u8,
-) HsacoError!RelocatableReport {
-    if (json_bytes.len == 0) return HsacoError.EmptyInput;
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return HsacoError.OutOfMemory,
-        else => return HsacoError.MalformedJson,
-    };
-    defer parsed.deinit();
-
-    const files = try getArr(parsed.value);
-    if (files.len != 1) return HsacoError.MalformedJson;
-    const root_obj = try getObj(files[0]);
-
-    const hdr = try validateCommonElfHeader(root_obj, expected_chip);
-    if (!std.mem.eql(u8, hdr.elf_type, "Relocatable (0x1)")) {
-        return HsacoError.NotRelocatableObject;
+fn validateDynamicSection(
+    root: std.json.ObjectMap,
+    secs: []const ParsedSection,
+    is_relobj: bool,
+) HsacoError!void {
+    const dyn_arr = try getArr(root.get("DynamicSection").?);
+    if (is_relobj) {
+        if (dyn_arr.len != 0) return HsacoError.InvalidDynamicSection;
+        return;
     }
-    return .{
-        .chip_flag = try expectedMachFlagForChip(expected_chip),
-        .abi_version = hdr.abi_version,
-    };
+    const dyn_sec = findSectionByName(secs, ".dynamic") orelse return HsacoError.InvalidSectionHeader;
+    if (dyn_arr.len * 16 != dyn_sec.size) return HsacoError.InvalidDynamicSection;
+
+    const dynsym = findSectionByName(secs, ".dynsym") orelse return HsacoError.InvalidSectionHeader;
+    const dynstr = findSectionByName(secs, ".dynstr") orelse return HsacoError.InvalidSectionHeader;
+    const hash_s = findSectionByName(secs, ".hash") orelse return HsacoError.InvalidSectionHeader;
+    const ghash_s = findSectionByName(secs, ".gnu.hash") orelse return HsacoError.InvalidSectionHeader;
+
+    var saw_symtab = false;
+    var saw_syment = false;
+    var saw_strtab = false;
+    var saw_strsz = false;
+    var saw_ghash = false;
+    var saw_hash = false;
+    var saw_null = false;
+
+    for (dyn_arr, 0..) |item, idx| {
+        const obj = try getObj(item);
+        try expectExactKeys(obj, &.{ "Tag", "Type", "Value" }, HsacoError.MalformedJson);
+        const tag = try getU64(obj.get("Tag").?);
+        const typ = try getStr(obj.get("Type").?);
+        const val = try getU64(obj.get("Value").?);
+
+        if (std.mem.eql(u8, typ, "SYMTAB") and tag == 6) {
+            if (saw_symtab or val != dynsym.address) return HsacoError.InvalidDynamicSection;
+            saw_symtab = true;
+        } else if (std.mem.eql(u8, typ, "SYMENT") and tag == 11) {
+            if (saw_syment or val != 24) return HsacoError.InvalidDynamicSection;
+            saw_syment = true;
+        } else if (std.mem.eql(u8, typ, "STRTAB") and tag == 5) {
+            if (saw_strtab or val != dynstr.address) return HsacoError.InvalidDynamicSection;
+            saw_strtab = true;
+        } else if (std.mem.eql(u8, typ, "STRSZ") and tag == 10) {
+            if (saw_strsz or val != dynstr.size) return HsacoError.InvalidDynamicSection;
+            saw_strsz = true;
+        } else if (std.mem.eql(u8, typ, "GNU_HASH") and tag == 1879047925) {
+            if (saw_ghash or val != ghash_s.address) return HsacoError.InvalidDynamicSection;
+            saw_ghash = true;
+        } else if (std.mem.eql(u8, typ, "HASH") and tag == 4) {
+            if (saw_hash or val != hash_s.address) return HsacoError.InvalidDynamicSection;
+            saw_hash = true;
+        } else if (std.mem.eql(u8, typ, "NULL") and tag == 0) {
+            if (saw_null or val != 0 or idx != dyn_arr.len - 1) return HsacoError.InvalidDynamicSection;
+            saw_null = true;
+        } else {
+            return HsacoError.UnclaimedField;
+        }
+    }
+
+    if (!saw_symtab or !saw_syment or !saw_strtab or !saw_strsz or !saw_ghash or !saw_hash or !saw_null) {
+        return HsacoError.InvalidDynamicSection;
+    }
 }
 
-const SymMatch = struct {
-    value: u64,
-    size: u64,
-    section: []const u8,
-    binding: []const u8,
-    sym_type: []const u8,
-};
+fn parseSymbolTable(
+    allocator: std.mem.Allocator,
+    arr_val: std.json.Value,
+    secs: []const ParsedSection,
+    strtab_bytes: []const u8,
+) HsacoError![]ParsedSymbol {
+    const items = try getArr(arr_val);
+    var syms = try allocator.alloc(ParsedSymbol, items.len);
+    errdefer allocator.free(syms);
 
-fn findUniqueSymbol(
-    symbols_arr: []const std.json.Value,
-    target_name: []const u8,
-    comptime missing_err: HsacoError,
-    comptime dup_err: HsacoError,
-) HsacoError!SymMatch {
-    var found: ?SymMatch = null;
-    for (symbols_arr) |item| {
-        const wrapper = try getObj(item);
-        const sym = try getObj(try getField(wrapper, "Symbol"));
-        const name = try getNamedStr(sym, "Name");
-        if (!std.mem.eql(u8, name, target_name)) continue;
-        if (found != null) return dup_err;
-        found = .{
-            .value = try getU64(try getField(sym, "Value")),
-            .size = try getU64(try getField(sym, "Size")),
-            .section = try getNamedStr(sym, "Section"),
-            .binding = try getNamedStr(sym, "Binding"),
-            .sym_type = try getNamedStr(sym, "Type"),
+    for (items, 0..) |item, i| {
+        const wrap = try getObj(item);
+        try expectExactKeys(wrap, &.{"Symbol"}, HsacoError.MalformedJson);
+        const sym = try getObj(wrap.get("Symbol").?);
+        try expectExactKeys(sym, &.{ "Name", "Value", "Size", "Binding", "Type", "Other", "Section" }, HsacoError.MalformedJson);
+
+        const name_nv = try readNamedVal(sym.get("Name").?);
+        try checkStrTabName(strtab_bytes, name_nv.value, name_nv.name, HsacoError.InvalidEntrySymbol);
+        const bind_nv = try readNamedVal(sym.get("Binding").?);
+        const type_nv = try readNamedVal(sym.get("Type").?);
+        const other_val = try readAndVerifyFlags(sym.get("Other").?, &STV_FLAGS, HsacoError.InvalidEntrySymbol);
+        const sec_nv = try readNamedVal(sym.get("Section").?);
+
+        // Verify Binding and Type Name/Value consistency (F4-symbol-numeric-values-contradict-names).
+        const bind_ok = (std.mem.eql(u8, bind_nv.name, "Local") and bind_nv.value == 0) or
+            (std.mem.eql(u8, bind_nv.name, "Global") and bind_nv.value == 1) or
+            (std.mem.eql(u8, bind_nv.name, "Weak") and bind_nv.value == 2);
+        if (!bind_ok) return HsacoError.InvalidEntrySymbol;
+
+        const type_ok = (std.mem.eql(u8, type_nv.name, "None") and type_nv.value == 0) or
+            (std.mem.eql(u8, type_nv.name, "Object") and type_nv.value == 1) or
+            (std.mem.eql(u8, type_nv.name, "Function") and type_nv.value == 2) or
+            (std.mem.eql(u8, type_nv.name, "Section") and type_nv.value == 3) or
+            (std.mem.eql(u8, type_nv.name, "File") and type_nv.value == 4);
+        if (!type_ok) return HsacoError.InvalidEntrySymbol;
+
+        // Verify Section Name/Value consistency against parsed Sections (or special SHN_*).
+        if (sec_nv.value == 0) {
+            if (!std.mem.eql(u8, sec_nv.name, "Undefined")) return HsacoError.InvalidEntrySymbol;
+        } else if (sec_nv.value == 65521) {
+            if (!std.mem.eql(u8, sec_nv.name, "Absolute")) return HsacoError.InvalidEntrySymbol;
+        } else if (sec_nv.value == 65280) {
+            // SHN_AMDGPU_LDS is unclaimed/forbidden.
+            return HsacoError.UnclaimedField;
+        } else {
+            if (sec_nv.value >= secs.len) return HsacoError.InvalidEntrySymbol;
+            if (!std.mem.eql(u8, secs[@intCast(sec_nv.value)].name, sec_nv.name)) return HsacoError.InvalidEntrySymbol;
+        }
+
+        syms[i] = .{
+            .index = i,
+            .name = name_nv.name,
+            .name_offset = name_nv.value,
+            .value = try getU64(sym.get("Value").?),
+            .size = try getU64(sym.get("Size").?),
+            .binding_name = bind_nv.name,
+            .binding_value = bind_nv.value,
+            .type_name = type_nv.name,
+            .type_value = type_nv.value,
+            .other_value = other_val,
+            .section_name = sec_nv.name,
+            .section_value = sec_nv.value,
         };
     }
-    return found orelse missing_err;
-}
 
-/// Cross-check YAML `NT_AMDGPU_METADATA` notes when a note explicitly describes `contract.entry`.
-/// Returns true iff `contract.entry` appeared in a metadata note (and matched every checked field).
-fn crossCheckMetadataNotes(
-    root_obj: std.json.ObjectMap,
-    contract: AsmKernelContract,
-    kd: DecodedKernelDescriptor,
-    kd_name: []const u8,
-) HsacoError!struct { note_count: usize, matched: bool } {
-    const note_secs_val = root_obj.get("NoteSections") orelse return .{ .note_count = 0, .matched = false };
-    const note_secs = try getArr(note_secs_val);
-    var note_count: usize = 0;
-    var match_count: usize = 0;
-
-    for (note_secs) |sec_item| {
-        const sec_wrap = try getObj(sec_item);
-        const note_sec = try getObj(try getField(sec_wrap, "NoteSection"));
-        const notes = try getArr(try getField(note_sec, "Notes"));
-        for (notes) |n_item| {
-            const nobj = try getObj(n_item);
-            const owner = try getStr(try getField(nobj, "Owner"));
-            if (!std.mem.eql(u8, owner, "AMDGPU")) continue;
-            const ntype = try getStr(try getField(nobj, "Type"));
-            if (!std.mem.startsWith(u8, ntype, "NT_AMDGPU_METADATA")) continue;
-            note_count += 1;
-
-            const meta_val = nobj.get("AMDGPU Metadata") orelse continue;
-            const yaml_text = try getStr(meta_val);
-            match_count += try checkYamlNoteForEntry(yaml_text, contract, kd, kd_name);
-            if (match_count > 1) return HsacoError.MetadataMismatch;
-        }
-    }
-    return .{ .note_count = note_count, .matched = match_count == 1 };
-}
-
-fn checkYamlNoteForEntry(
-    yaml_text: []const u8,
-    contract: AsmKernelContract,
-    kd: DecodedKernelDescriptor,
-    kd_name: []const u8,
-) HsacoError!usize {
-    // Scan each `- ` kernel record under `amdhsa.kernels:` and cross-check if `.name:` matches.
-    var in_kernels = false;
-    var cur_name: ?[]const u8 = null;
-    var cur_sym: ?[]const u8 = null;
-    var cur_lds: ?u32 = null;
-    var cur_priv: ?u32 = null;
-    var cur_ka: ?u32 = null;
-    var cur_wave: ?u32 = null;
-    var cur_vgpr: ?u32 = null;
-    var matched_count: usize = 0;
-
-    const flush = struct {
-        fn check(
-            name_opt: ?[]const u8,
-            sym_opt: ?[]const u8,
-            lds: ?u32,
-            priv: ?u32,
-            ka: ?u32,
-            wave: ?u32,
-            vgpr: ?u32,
-            c: AsmKernelContract,
-            k: DecodedKernelDescriptor,
-            expected_kd_sym: []const u8,
-        ) HsacoError!usize {
-            const nm = name_opt orelse return 0;
-            if (!std.mem.eql(u8, nm, c.entry)) return 0;
-            if (sym_opt) |s| if (!std.mem.eql(u8, s, expected_kd_sym)) return HsacoError.MetadataMismatch;
-            if (lds) |v| if (v != k.group_segment_fixed_size) return HsacoError.MetadataMismatch;
-            if (priv) |v| if (v != k.private_segment_fixed_size) return HsacoError.MetadataMismatch;
-            if (ka) |v| if (v != k.kernarg_size) return HsacoError.MetadataMismatch;
-            if (wave) |v| if (v != c.wave_size) return HsacoError.MetadataMismatch;
-            if (vgpr) |v| if (v != c.vgpr_count) return HsacoError.MetadataMismatch;
-            return 1;
-        }
-    }.check;
-
-    var lines = std.mem.splitScalar(u8, yaml_text, '\n');
-    while (lines.next()) |raw| {
-        const line = std.mem.trimEnd(u8, raw, "\r");
-        if (std.mem.startsWith(u8, line, "amdhsa.kernels:")) {
-            in_kernels = true;
-            continue;
-        }
-        if (!in_kernels) continue;
-        if (line.len > 0 and line[0] != ' ' and line[0] != '-') {
-            matched_count += try flush(cur_name, cur_sym, cur_lds, cur_priv, cur_ka, cur_wave, cur_vgpr, contract, kd, kd_name);
-            in_kernels = false;
-            cur_name = null;
-            cur_sym = null;
-            cur_lds = null;
-            cur_priv = null;
-            cur_ka = null;
-            cur_wave = null;
-            cur_vgpr = null;
-            continue;
-        }
-        if (std.mem.startsWith(u8, line, "  - ")) {
-            matched_count += try flush(cur_name, cur_sym, cur_lds, cur_priv, cur_ka, cur_wave, cur_vgpr, contract, kd, kd_name);
-            cur_name = null;
-            cur_sym = null;
-            cur_lds = null;
-            cur_priv = null;
-            cur_ka = null;
-            cur_wave = null;
-            cur_vgpr = null;
-        }
-        const trimmed = std.mem.trimStart(u8, line, " -");
-        if (std.mem.startsWith(u8, trimmed, ".name:")) {
-            cur_name = std.mem.trim(u8, trimmed[".name:".len..], " \t'\"");
-        } else if (std.mem.startsWith(u8, trimmed, ".symbol:")) {
-            cur_sym = std.mem.trim(u8, trimmed[".symbol:".len..], " \t'\"");
-        } else if (std.mem.startsWith(u8, trimmed, ".group_segment_fixed_size:")) {
-            const s = std.mem.trim(u8, trimmed[".group_segment_fixed_size:".len..], " \t");
-            cur_lds = std.fmt.parseInt(u32, s, 10) catch return HsacoError.MetadataMismatch;
-        } else if (std.mem.startsWith(u8, trimmed, ".private_segment_fixed_size:")) {
-            const s = std.mem.trim(u8, trimmed[".private_segment_fixed_size:".len..], " \t");
-            cur_priv = std.fmt.parseInt(u32, s, 10) catch return HsacoError.MetadataMismatch;
-        } else if (std.mem.startsWith(u8, trimmed, ".kernarg_segment_size:")) {
-            const s = std.mem.trim(u8, trimmed[".kernarg_segment_size:".len..], " \t");
-            cur_ka = std.fmt.parseInt(u32, s, 10) catch return HsacoError.MetadataMismatch;
-        } else if (std.mem.startsWith(u8, trimmed, ".wavefront_size:")) {
-            const s = std.mem.trim(u8, trimmed[".wavefront_size:".len..], " \t");
-            cur_wave = std.fmt.parseInt(u32, s, 10) catch return HsacoError.MetadataMismatch;
-        } else if (std.mem.startsWith(u8, trimmed, ".vgpr_count:")) {
-            const s = std.mem.trim(u8, trimmed[".vgpr_count:".len..], " \t");
-            cur_vgpr = std.fmt.parseInt(u32, s, 10) catch return HsacoError.MetadataMismatch;
-        }
-    }
-    if (in_kernels) {
-        matched_count += try flush(cur_name, cur_sym, cur_lds, cur_priv, cur_ka, cur_wave, cur_vgpr, contract, kd, kd_name);
-    }
-    return matched_count;
-}
-
-/// Validate `llvm-readobj --elf-output-style=JSON --file-headers --symbols --sections --section-data --notes -`
-/// of a linked AMDGPU HSACO code object against `contract` and any `extra_entries` (e.g. linked C++ kernels).
-/// When `require_precise` is true (e.g. `backends.tsv` declares `precise`), both `contract.fp_mode`
-/// and the binary `.kd` descriptor must satisfy `FpModeContract.isPreciseCompatible()` (RNE + no denorm flush).
-pub fn validateHsacoJson(
-    allocator: std.mem.Allocator,
-    json_bytes: []const u8,
-    contract: AsmKernelContract,
-    require_precise: bool,
-    extra_entries: []const []const u8,
-) HsacoError!HsacoReport {
-    if (json_bytes.len == 0) return HsacoError.EmptyInput;
-    if (extra_entries.len > MAX_EXTRA_ENTRIES) return HsacoError.TooManyExtraEntries;
-    if (require_precise and !contract.fp_mode.isPreciseCompatible()) return HsacoError.NonPreciseFpMode;
-
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return HsacoError.OutOfMemory,
-        else => return HsacoError.MalformedJson,
-    };
-    defer parsed.deinit();
-
-    const files = try getArr(parsed.value);
-    if (files.len != 1) return HsacoError.MalformedJson;
-    const root_obj = try getObj(files[0]);
-
-    const hdr = try validateCommonElfHeader(root_obj, contract.chip);
-    if (!std.mem.eql(u8, hdr.elf_type, "SharedObject (0x3)")) {
-        return HsacoError.NotSharedObject;
-    }
-
-    const symbols_arr = try getArr(try getField(root_obj, "Symbols"));
-    const fn_sym = try findUniqueSymbol(
-        symbols_arr,
-        contract.entry,
-        HsacoError.MissingEntrySymbol,
-        HsacoError.DuplicateEntrySymbol,
-    );
-    if (!std.mem.eql(u8, fn_sym.binding, "Global") or
-        !std.mem.eql(u8, fn_sym.sym_type, "Function") or
-        !std.mem.eql(u8, fn_sym.section, ".text") or
-        fn_sym.size == 0)
+    // Index 0 must be the ELF null symbol.
+    if (syms.len == 0) return HsacoError.InvalidEntrySymbol;
+    const s0 = syms[0];
+    if (s0.name.len != 0 or s0.value != 0 or s0.size != 0 or
+        s0.binding_value != 0 or s0.type_value != 0 or s0.other_value != 0 or s0.section_value != 0)
     {
         return HsacoError.InvalidEntrySymbol;
     }
+    return syms;
+}
 
-    const kd_name = try std.fmt.allocPrint(allocator, "{s}.kd", .{contract.entry});
-    defer allocator.free(kd_name);
-    const kd_sym = try findUniqueSymbol(
-        symbols_arr,
-        kd_name,
-        HsacoError.MissingDescriptorSymbol,
-        HsacoError.DuplicateDescriptorSymbol,
-    );
-    if (!std.mem.eql(u8, kd_sym.binding, "Global") or
-        !std.mem.eql(u8, kd_sym.sym_type, "Object") or
-        !std.mem.eql(u8, kd_sym.section, ".rodata") or
-        kd_sym.size != KERNEL_DESCRIPTOR_BYTES)
-    {
-        return HsacoError.InvalidDescriptorSymbol;
+fn elfSysvHash(name: []const u8) u32 {
+    var h: u32 = 0;
+    for (name) |b| {
+        h = (h << 4) +% @as(u32, b);
+        const g = h & 0xf000_0000;
+        if (g != 0) h ^= g >> 24;
+        h &= ~g;
+    }
+    return h;
+}
+
+fn elfGnuHash(name: []const u8) u32 {
+    var h: u32 = 5381;
+    for (name) |b| {
+        h = (h *% 33) +% @as(u32, b);
+    }
+    return h;
+}
+
+fn validateHashTables(
+    allocator: std.mem.Allocator,
+    root: std.json.ObjectMap,
+    secs: []const ParsedSection,
+    dsyms: []const ParsedSymbol,
+    is_relobj: bool,
+) HsacoError!void {
+    const ht_obj = try getObj(root.get("HashTable").?);
+    const ght_obj = try getObj(root.get("GnuHashTable").?);
+    if (is_relobj) {
+        if (ht_obj.count() != 0 or ght_obj.count() != 0) return HsacoError.InvalidHashTable;
+        return;
     }
 
-    // Locate `.rodata` in `Sections` once so both primary and co-linked `.kd` descriptors can be read safely.
-    const sections_arr = try getArr(try getField(root_obj, "Sections"));
-    var rodata_addr: ?u64 = null;
-    var rodata_bytes_arr: ?[]const std.json.Value = null;
-    for (sections_arr) |sec_item| {
-        const sec_wrap = try getObj(sec_item);
-        const sec = try getObj(try getField(sec_wrap, "Section"));
-        const sname = try getNamedStr(sec, "Name");
-        if (!std.mem.eql(u8, sname, ".rodata")) continue;
-        rodata_addr = try getU64(try getField(sec, "Address"));
-        const sdata = try getObj(try getField(sec, "SectionData"));
-        rodata_bytes_arr = try getArr(try getField(sdata, "Bytes"));
-        break;
-    }
-    const r_addr = rodata_addr orelse return HsacoError.MissingRodataSection;
-    const r_bytes = rodata_bytes_arr orelse return HsacoError.MissingRodataSection;
+    // 1. SysV HashTable
+    try expectExactKeys(ht_obj, &.{ "Num Buckets", "Num Chains", "Buckets", "Chains" }, HsacoError.InvalidHashTable);
+    const nb = try getU64(ht_obj.get("Num Buckets").?);
+    const nc = try getU64(ht_obj.get("Num Chains").?);
+    const b_arr = try getArr(ht_obj.get("Buckets").?);
+    const c_arr = try getArr(ht_obj.get("Chains").?);
+    if (nb == 0 or nc != dsyms.len or b_arr.len != nb or c_arr.len != nc) return HsacoError.InvalidHashTable;
+    const hash_sec = findSectionByName(secs, ".hash") orelse return HsacoError.InvalidSectionHeader;
+    if (hash_sec.size != (2 + nb + nc) * 4) return HsacoError.InvalidHashTable;
 
-    const readKdBytes = struct {
-        fn call(base_addr: u64, bytes_arr: []const std.json.Value, sym_addr: u64) HsacoError![KERNEL_DESCRIPTOR_BYTES]u8 {
-            if (sym_addr < base_addr) return HsacoError.DescriptorOutOfBounds;
-            const rel_u64 = sym_addr - base_addr;
-            if (rel_u64 > bytes_arr.len) return HsacoError.DescriptorOutOfBounds;
-            const off: usize = @intCast(rel_u64);
-            if (bytes_arr.len - off < KERNEL_DESCRIPTOR_BYTES) return HsacoError.DescriptorOutOfBounds;
-            var raw: [KERNEL_DESCRIPTOR_BYTES]u8 = undefined;
-            for (0..KERNEL_DESCRIPTOR_BYTES) |i| {
-                const b = try getU64(bytes_arr[off + i]);
-                if (b > 0xff) return HsacoError.MalformedJson;
-                raw[i] = @intCast(b);
+    var buckets = try allocator.alloc(u64, b_arr.len);
+    defer allocator.free(buckets);
+    for (b_arr, 0..) |bv, i| buckets[i] = try getU64OrDecString(bv);
+
+    var chains = try allocator.alloc(u64, c_arr.len);
+    defer allocator.free(chains);
+    for (c_arr, 0..) |cv, i| chains[i] = try getU64OrDecString(cv);
+    if (chains[0] != 0) return HsacoError.InvalidHashTable;
+
+    // Walk every bucket chain: every non-null dsym must be visited exactly once in its exact hash bucket.
+    var visited = try allocator.alloc(bool, dsyms.len);
+    defer allocator.free(visited);
+    @memset(visited, false);
+    var total_visited: usize = 0;
+
+    for (buckets, 0..) |head, b_idx| {
+        var cur = head;
+        while (cur != 0) {
+            if (cur >= dsyms.len) return HsacoError.InvalidHashTable;
+            const ci: usize = @intCast(cur);
+            if (visited[ci]) return HsacoError.InvalidHashTable; // cycle or duplicate
+            if ((elfSysvHash(dsyms[ci].name) % nb) != b_idx) return HsacoError.InvalidHashTable;
+            visited[ci] = true;
+            total_visited += 1;
+            cur = chains[ci];
+        }
+    }
+    if (total_visited != dsyms.len - 1) return HsacoError.InvalidHashTable;
+
+    // 2. GNU HashTable — exact bloom filter, buckets, and chain hash values recomputed from dsyms.
+    try expectExactKeys(ght_obj, &.{
+        "Num Buckets",
+        "First Hashed Symbol Index",
+        "Num Mask Words",
+        "Shift Count",
+        "Bloom Filter",
+        "Buckets",
+        "Values",
+    }, HsacoError.InvalidHashTable);
+
+    const g_nb = try getU64(ght_obj.get("Num Buckets").?);
+    const symoff = try getU64(ght_obj.get("First Hashed Symbol Index").?);
+    const nmw = try getU64(ght_obj.get("Num Mask Words").?);
+    const shift = try getU64(ght_obj.get("Shift Count").?);
+    const bloom_arr = try getArr(ght_obj.get("Bloom Filter").?);
+    const gbuck_arr = try getArr(ght_obj.get("Buckets").?);
+    const gval_arr = try getArr(ght_obj.get("Values").?);
+
+    if (g_nb == 0 or nmw == 0 or symoff == 0 or symoff > dsyms.len or shift >= 32) return HsacoError.InvalidHashTable;
+    if (bloom_arr.len != nmw or gbuck_arr.len != g_nb or gval_arr.len != dsyms.len - symoff) {
+        return HsacoError.InvalidHashTable;
+    }
+    const ghash_sec = findSectionByName(secs, ".gnu.hash") orelse return HsacoError.InvalidSectionHeader;
+    const want_ghash_sz = 16 + nmw * 8 + g_nb * 4 + gval_arr.len * 4;
+    if (ghash_sec.size != want_ghash_sz) return HsacoError.InvalidHashTable;
+
+    var calc_bloom = try allocator.alloc(u64, @intCast(nmw));
+    defer allocator.free(calc_bloom);
+    @memset(calc_bloom, 0);
+
+    var calc_buckets = try allocator.alloc(u64, @intCast(g_nb));
+    defer allocator.free(calc_buckets);
+    @memset(calc_buckets, 0);
+
+    const hashed = dsyms[@intCast(symoff)..];
+    for (hashed, 0..) |sym, i| {
+        const h = elfGnuHash(sym.name);
+        const w: usize = @intCast((h / 64) % nmw);
+        const bit1: u6 = @intCast(h % 64);
+        const bit2: u6 = @intCast((h >> @intCast(shift)) % 64);
+        calc_bloom[w] |= (@as(u64, 1) << bit1) | (@as(u64, 1) << bit2);
+
+        const b: usize = @intCast(h % g_nb);
+        if (calc_buckets[b] == 0) {
+            calc_buckets[b] = symoff + i;
+        }
+        const is_last = (i + 1 == hashed.len) or ((elfGnuHash(hashed[i + 1].name) % g_nb) != b);
+        const want_val: u64 = (h & ~@as(u32, 1)) | @as(u32, @intFromBool(is_last));
+        if (try getU64(gval_arr[i]) != want_val) return HsacoError.InvalidHashTable;
+    }
+
+    for (bloom_arr, 0..) |bv, i| {
+        if (try getU64(bv) != calc_bloom[i]) return HsacoError.InvalidHashTable;
+    }
+    for (gbuck_arr, 0..) |bv, i| {
+        if (try getU64OrDecString(bv) != calc_buckets[i]) return HsacoError.InvalidHashTable;
+    }
+}
+
+fn readKdBytes(rodata: *const ParsedSection, kd_sym: ParsedSymbol) HsacoError![KERNEL_DESCRIPTOR_BYTES]u8 {
+    const rb = rodata.data_bytes orelse return HsacoError.MissingRodataSection;
+    if (kd_sym.value < rodata.address) return HsacoError.DescriptorOutOfBounds;
+    const rel = kd_sym.value - rodata.address;
+    const end = std.math.add(u64, rel, KERNEL_DESCRIPTOR_BYTES) catch return HsacoError.DescriptorOutOfBounds;
+    if (end > rb.len) return HsacoError.DescriptorOutOfBounds;
+    var out: [KERNEL_DESCRIPTOR_BYTES]u8 = undefined;
+    @memcpy(&out, rb[@intCast(rel)..@intCast(end)]);
+    return out;
+}
+
+fn expectedEntryOffset(fn_sym: ParsedSymbol, kd_sym: ParsedSymbol) HsacoError!i64 {
+    const fn_i: i128 = @intCast(fn_sym.value);
+    const kd_i: i128 = @intCast(kd_sym.value);
+    const diff: i128 = fn_i - kd_i;
+    if (diff < std.math.minInt(i64) or diff > std.math.maxInt(i64)) return HsacoError.EntryOffsetMismatch;
+    return @intCast(diff);
+}
+
+fn validateRelocationsEtRel(
+    root: std.json.ObjectMap,
+    secs: []const ParsedSection,
+    syms: []const ParsedSymbol,
+    kernel_names: []const []const u8,
+) HsacoError!void {
+    const rel_arr = try getArr(root.get("Relocations").?);
+    const rela_sec = findSectionByName(secs, ".rela.rodata") orelse return HsacoError.UnexpectedRelocation;
+    if (rel_arr.len != 1) return HsacoError.UnexpectedRelocation;
+    const sec_wrap = try getObj(rel_arr[0]);
+    try expectExactKeys(sec_wrap, &.{ "SectionIndex", "Relocs" }, HsacoError.MalformedJson);
+    if (try getU64(sec_wrap.get("SectionIndex").?) != rela_sec.index) return HsacoError.UnexpectedRelocation;
+    const relocs = try getArr(sec_wrap.get("Relocs").?);
+    if (relocs.len != kernel_names.len or rela_sec.size != relocs.len * 24) return HsacoError.UnexpectedRelocation;
+
+    const rodata = findSectionByName(secs, ".rodata") orelse return HsacoError.MissingRodataSection;
+    var matched: [MAX_EXTRA_ENTRIES + 1]bool = @splat(false);
+
+    for (relocs) |r_item| {
+        const r_wrap = try getObj(r_item);
+        try expectExactKeys(r_wrap, &.{"Relocation"}, HsacoError.MalformedJson);
+        const reloc = try getObj(r_wrap.get("Relocation").?);
+        try expectExactKeys(reloc, &.{ "Offset", "Type", "Symbol", "Addend" }, HsacoError.MalformedJson);
+
+        const off = try getU64(reloc.get("Offset").?);
+        const typ = try readNamedVal(reloc.get("Type").?);
+        const sym_nv = try readNamedVal(reloc.get("Symbol").?);
+        const addend = try getI64(reloc.get("Addend").?);
+
+        if (!std.mem.eql(u8, typ.name, "R_AMDGPU_REL64") or typ.value != 5 or addend != 16) {
+            return HsacoError.UnexpectedRelocation;
+        }
+        if (sym_nv.value >= syms.len) return HsacoError.UnexpectedRelocation;
+        const target_sym = syms[@intCast(sym_nv.value)];
+        if (!std.mem.eql(u8, target_sym.name, sym_nv.name)) return HsacoError.UnexpectedRelocation;
+
+        var k_idx: ?usize = null;
+        for (kernel_names, 0..) |kn, ki| {
+            if (std.mem.eql(u8, kn, sym_nv.name)) {
+                k_idx = ki;
+                break;
             }
-            return raw;
         }
-    }.call;
+        const ki = k_idx orelse return HsacoError.UnexpectedRelocation;
+        if (matched[ki]) return HsacoError.UnexpectedRelocation;
 
-    // Verify every co-linked extra kernel (e.g. C++ `.qk.hpp` entries in a combined HSACO)
-    // is unique, has Global Function in `.text` + 64-byte Global Object `.kd` in `.rodata`,
-    // and has a valid `.kd -> fn` entry-offset relocation.
-    for (extra_entries, 0..) |extra, ei| {
-        if (extra.len == 0) return HsacoError.MissingExtraEntrySymbol;
-        if (std.mem.eql(u8, extra, contract.entry)) return HsacoError.DuplicateEntrySymbol;
-        for (extra_entries[0..ei]) |prev| {
-            if (std.mem.eql(u8, prev, extra)) return HsacoError.DuplicateEntrySymbol;
+        // Find `<name>.kd` and verify relocation targets exact offset `kd_rel + 16`.
+        var kd_buf: [256]u8 = undefined;
+        const kd_name = std.fmt.bufPrint(&kd_buf, "{s}.kd", .{sym_nv.name}) catch return HsacoError.UnexpectedRelocation;
+        var kd_found: ?ParsedSymbol = null;
+        for (syms) |s| {
+            if (std.mem.eql(u8, s.name, kd_name)) {
+                kd_found = s;
+                break;
+            }
         }
-        const e_fn = try findUniqueSymbol(
-            symbols_arr,
-            extra,
-            HsacoError.MissingExtraEntrySymbol,
-            HsacoError.DuplicateEntrySymbol,
-        );
-        if (!std.mem.eql(u8, e_fn.binding, "Global") or
-            !std.mem.eql(u8, e_fn.sym_type, "Function") or
-            !std.mem.eql(u8, e_fn.section, ".text") or
-            e_fn.size == 0)
-        {
-            return HsacoError.MissingExtraEntrySymbol;
+        const kd_sym = kd_found orelse return HsacoError.MissingDescriptorSymbol;
+        if (off != (kd_sym.value - rodata.address) + 16) return HsacoError.UnexpectedRelocation;
+        matched[ki] = true;
+    }
+    for (0..kernel_names.len) |i| {
+        if (!matched[i]) return HsacoError.UnexpectedRelocation;
+    }
+}
+
+fn validateNoteSectionAndParseMetadata(
+    allocator: std.mem.Allocator,
+    root: std.json.ObjectMap,
+    secs: []const ParsedSection,
+    chip: ChipSpec,
+    expect_note: bool,
+) HsacoError!?metadata.ParsedMetadata {
+    const ns_arr = try getArr(root.get("NoteSections").?);
+    if (!expect_note) {
+        if (ns_arr.len != 0) return HsacoError.UnclaimedField;
+        return null;
+    }
+    if (ns_arr.len != 1) return HsacoError.MetadataMismatch;
+    const note_sec = findSectionByName(secs, ".note") orelse return HsacoError.MetadataMismatch;
+    const note_bytes = note_sec.data_bytes orelse return HsacoError.MetadataMismatch;
+    if (note_bytes.len < 20) return HsacoError.MetadataMismatch;
+
+    const wrap = try getObj(ns_arr[0]);
+    try expectExactKeys(wrap, &.{"NoteSection"}, HsacoError.MalformedJson);
+    const nsec = try getObj(wrap.get("NoteSection").?);
+    try expectExactKeys(nsec, &.{ "Name", "Offset", "Size", "Notes" }, HsacoError.MalformedJson);
+    if (!std.mem.eql(u8, try getStr(nsec.get("Name").?), ".note")) return HsacoError.UnclaimedField;
+    if (try getU64(nsec.get("Offset").?) != note_sec.offset) return HsacoError.MetadataMismatch;
+    if (try getU64(nsec.get("Size").?) != note_sec.size) return HsacoError.MetadataMismatch;
+
+    const notes = try getArr(nsec.get("Notes").?);
+    if (notes.len != 1) return HsacoError.MetadataMismatch;
+    const note = try getObj(notes[0]);
+    try expectExactKeys(note, &.{ "Owner", "Data size", "Type", "AMDGPU Metadata" }, HsacoError.MetadataMismatch);
+
+    if (!std.mem.eql(u8, try getStr(note.get("Owner").?), "AMDGPU")) return HsacoError.UnclaimedField;
+    if (!std.mem.eql(u8, try getStr(note.get("Type").?), "NT_AMDGPU_METADATA (AMDGPU Metadata)")) {
+        return HsacoError.UnclaimedField;
+    }
+    const data_size = try getU64(note.get("Data size").?);
+    // Cross-check ELF note header (n_namesz=7, n_descsz==Data size, n_type=32) and owner bytes "AMDGPU\0\0" inside `.note` bytes!
+    const hdr_namesz = std.mem.readInt(u32, note_bytes[0..4], .little);
+    const hdr_descsz = std.mem.readInt(u32, note_bytes[4..8], .little);
+    const hdr_type = std.mem.readInt(u32, note_bytes[8..12], .little);
+    if (hdr_namesz != 7 or hdr_descsz != data_size or hdr_type != 32) return HsacoError.MetadataMismatch;
+    if (!std.mem.eql(u8, note_bytes[12..20], "AMDGPU\x00\x00")) return HsacoError.MetadataMismatch;
+    const aligned_desc = std.mem.alignForward(u64, data_size, 4);
+    if (20 + aligned_desc != note_sec.size) return HsacoError.MetadataMismatch;
+
+    const yaml = try getStr(note.get("AMDGPU Metadata").?);
+    return try metadata.parseStrictYaml(allocator, yaml, chip);
+}
+
+fn checkMetadataMatchesKd(rec: metadata.KernelRecord, kd: DecodedKernelDescriptor, chip: ChipSpec) HsacoError!void {
+    if (rec.group_segment_fixed_size != kd.group_segment_fixed_size) return HsacoError.MetadataMismatch;
+    if (rec.private_segment_fixed_size != kd.private_segment_fixed_size) return HsacoError.MetadataMismatch;
+    if (rec.kernarg_segment_size != kd.kernarg_size) return HsacoError.MetadataMismatch;
+    const kd_wave: u32 = if (kd.enable_wavefront_size32) 32 else 64;
+    if (rec.wavefront_size != kd_wave) return HsacoError.MetadataMismatch;
+    const step: u32 = if (kd_wave == 32) chip.vgpr_granule_w32 else chip.vgpr_granule_w64;
+    const aligned = std.mem.alignForward(u32, rec.vgpr_count, step);
+    const want_gran: u32 = (aligned / step) - 1;
+    if (want_gran != kd.vgpr_granule) return HsacoError.MetadataMismatch;
+    if (rec.uses_dynamic_stack) |uds| {
+        if (uds != kd.uses_dynamic_stack) return HsacoError.MetadataMismatch;
+    }
+    if (rec.workgroup_processor_mode) |wgp| {
+        if (wgp != kd.wgp_mode) return HsacoError.MetadataMismatch;
+    }
+}
+
+fn validateSymtabAndExtractKernels(
+    syms: []const ParsedSymbol,
+    secs: []const ParsedSection,
+    expected_kernels: []const []const u8,
+    is_relobj: bool,
+    allow_hip_cuid: bool,
+    out_fns: []?ParsedSymbol,
+    out_kds: []?ParsedSymbol,
+    out_hip_cuid: *?ParsedSymbol,
+) HsacoError!void {
+    const text_sec = findSectionByName(secs, ".text") orelse return HsacoError.InvalidSectionHeader;
+    const rodata_sec = findSectionByName(secs, ".rodata") orelse return HsacoError.MissingRodataSection;
+    const symtab_sec = findSectionByName(secs, ".symtab") orelse return HsacoError.InvalidSectionHeader;
+    const dyn_sec = findSectionByName(secs, ".dynamic");
+    const bss_sec = findSectionByName(secs, ".bss");
+
+    if (symtab_sec.size != syms.len * 24) return HsacoError.InvalidSectionHeader;
+
+    // Count leading Local symbols and verify symtab.Info == first non-local index.
+    var saw_non_local = false;
+    var local_count: u64 = 0;
+    for (syms) |s| {
+        if (s.binding_value == 0) {
+            if (saw_non_local) return HsacoError.InvalidEntrySymbol;
+            local_count += 1;
+        } else {
+            saw_non_local = true;
         }
-        const e_kd_name = try std.fmt.allocPrint(allocator, "{s}.kd", .{extra});
-        defer allocator.free(e_kd_name);
-        const e_kd = try findUniqueSymbol(
-            symbols_arr,
-            e_kd_name,
-            HsacoError.MissingExtraEntrySymbol,
-            HsacoError.DuplicateDescriptorSymbol,
-        );
-        if (!std.mem.eql(u8, e_kd.binding, "Global") or
-            !std.mem.eql(u8, e_kd.sym_type, "Object") or
-            !std.mem.eql(u8, e_kd.section, ".rodata") or
-            e_kd.size != KERNEL_DESCRIPTOR_BYTES)
-        {
-            return HsacoError.MissingExtraEntrySymbol;
+    }
+    if (symtab_sec.info != local_count) return HsacoError.InvalidSectionHeader;
+
+    @memset(out_fns, null);
+    @memset(out_kds, null);
+    out_hip_cuid.* = null;
+
+    var saw_dynamic_sym = false;
+
+    for (syms[1..]) |s| {
+        // Any undefined Global/Weak symbol fails closed.
+        if (s.section_value == 0 and s.binding_value != 0) return HsacoError.UnexpectedUndefinedSymbol;
+
+        // Allowed Local symbols:
+        if (s.binding_value == 0) {
+            if (!is_relobj and std.mem.eql(u8, s.name, "_DYNAMIC")) {
+                const ds = dyn_sec orelse return HsacoError.UnclaimedField;
+                if (saw_dynamic_sym or s.type_value != 0 or s.size != 0 or s.other_value != 2 or
+                    s.section_value != ds.index or s.value != ds.address)
+                {
+                    return HsacoError.InvalidEntrySymbol;
+                }
+                saw_dynamic_sym = true;
+                continue;
+            }
+            // Local assembler `.set` constants (Absolute, Type=None, Size=0, Other=0).
+            if (s.section_value == 65521 and s.type_value == 0 and s.size == 0 and s.other_value == 0) {
+                continue;
+            }
+            return HsacoError.UnclaimedField;
         }
-        const e_kd_raw = try readKdBytes(r_addr, r_bytes, e_kd.value);
-        const e_entry_off = std.mem.readInt(i64, e_kd_raw[0x10..0x18], .little);
-        if (@as(i128, @intCast(e_kd.value)) + e_entry_off != @as(i128, @intCast(e_fn.value))) {
-            return HsacoError.EntryOffsetMismatch;
+
+        // Only Global symbols allowed (no Weak).
+        if (s.binding_value != 1) return HsacoError.UnclaimedField;
+
+        // Optional `__hip_cuid_*` in `.bss` for C++/combined objects.
+        if (allow_hip_cuid and std.mem.startsWith(u8, s.name, "__hip_cuid_")) {
+            const bs = bss_sec orelse return HsacoError.UnclaimedField;
+            if (out_hip_cuid.* != null or s.type_value != 1 or s.size != 1 or s.other_value != 0 or
+                s.section_value != bs.index or s.value != bs.address)
+            {
+                return HsacoError.InvalidEntrySymbol;
+            }
+            out_hip_cuid.* = s;
+            continue;
+        }
+
+        // Otherwise MUST belong to the closed expected kernel set (either `<name>` Function or `<name>.kd` Object).
+        if (std.mem.endsWith(u8, s.name, ".kd")) {
+            const base = s.name[0 .. s.name.len - 3];
+            var found_idx: ?usize = null;
+            for (expected_kernels, 0..) |kn, ki| {
+                if (std.mem.eql(u8, kn, base)) {
+                    found_idx = ki;
+                    break;
+                }
+            }
+            const ki = found_idx orelse return HsacoError.UnclaimedField;
+            if (out_kds[ki] != null) return HsacoError.DuplicateDescriptorSymbol;
+            if (s.type_value != 1 or s.section_value != rodata_sec.index or s.size != KERNEL_DESCRIPTOR_BYTES) {
+                return HsacoError.InvalidDescriptorSymbol;
+            }
+            if (s.other_value != 0 and s.other_value != 3) return HsacoError.InvalidDescriptorSymbol;
+            if (s.value < rodata_sec.address) return HsacoError.DescriptorOutOfBounds;
+            if ((s.value % 64) != 0) return HsacoError.DescriptorAlignmentMismatch;
+            const kd_end = std.math.add(u64, s.value - rodata_sec.address, KERNEL_DESCRIPTOR_BYTES) catch return HsacoError.DescriptorOutOfBounds;
+            if (kd_end > rodata_sec.size) return HsacoError.DescriptorOutOfBounds;
+            out_kds[ki] = s;
+        } else {
+            var found_idx: ?usize = null;
+            for (expected_kernels, 0..) |kn, ki| {
+                if (std.mem.eql(u8, kn, s.name)) {
+                    found_idx = ki;
+                    break;
+                }
+            }
+            const ki = found_idx orelse return HsacoError.UnclaimedField;
+            if (out_fns[ki] != null) return HsacoError.DuplicateEntrySymbol;
+            if (s.type_value != 2 or s.section_value != text_sec.index or s.size == 0 or (s.size % 4) != 0) {
+                return HsacoError.InvalidEntrySymbol;
+            }
+            if (s.other_value != 0 and s.other_value != 3) return HsacoError.InvalidEntrySymbol;
+            if (s.value < text_sec.address) return HsacoError.InvalidEntrySymbol;
+            if ((s.value % 256) != 0) return HsacoError.EntryAlignmentMismatch;
+            const fn_end = std.math.add(u64, s.value - text_sec.address, s.size) catch return HsacoError.InvalidEntrySymbol;
+            if (fn_end > text_sec.size) return HsacoError.InvalidEntrySymbol;
+            out_fns[ki] = s;
         }
     }
 
-    const kd_raw = try readKdBytes(r_addr, r_bytes, kd_sym.value);
-    const kd = try decodeKernelDescriptor(contract.chip, &kd_raw);
-
-    // Relocation check: kd.address + kernel_code_entry_byte_offset == fn.address.
-    const kd_addr_i: i128 = @intCast(kd_sym.value);
-    const fn_addr_i: i128 = @intCast(fn_sym.value);
-    if (kd_addr_i + kd.kernel_code_entry_byte_offset != fn_addr_i) {
-        return HsacoError.EntryOffsetMismatch;
+    // Check every expected kernel has both Function and `.kd`, and `.rodata` has 0 uncovered bytes (GAP row 40).
+    for (0..expected_kernels.len) |ki| {
+        if (out_fns[ki] == null) {
+            return if (ki == 0) HsacoError.MissingEntrySymbol else HsacoError.MissingExtraEntrySymbol;
+        }
+        if (out_kds[ki] == null) return HsacoError.MissingDescriptorSymbol;
     }
 
-    // Contract checks on `.kd` hardware descriptor.
-    if (kd.group_segment_fixed_size != contract.lds_bytes) return HsacoError.LdsSizeMismatch;
-    if (kd.private_segment_fixed_size != 0) return HsacoError.ScratchSizeMismatch;
-    if (kd.kernarg_size != contract.kernarg_bytes) return HsacoError.KernargSizeMismatch;
-    if (kd.enable_wavefront_size32 != (contract.wave_size == 32)) return HsacoError.WaveSizeMismatch;
-
-    const step = try vgprGranuleStep(contract.chip, contract.wave_size);
-    if (contract.vgpr_count == 0 or contract.vgpr_count > MAX_VGPR_COUNT) return HsacoError.VgprCountMismatch;
-    const expected_vgpr_hw = std.mem.alignForward(u32, contract.vgpr_count, step);
-    if (kd.vgpr_count_hw != expected_vgpr_hw) return HsacoError.VgprCountMismatch;
-
-    if (contract.kernarg_bytes > 0) {
-        if (!kd.enable_sgpr_kernarg_segment_ptr or kd.user_sgpr_count < 2) {
-            return HsacoError.KernargAbiMismatch;
+    // Verify all kds are disjoint and cover `.rodata` completely (zero stray bytes outside kds).
+    const expected_rodata_sz: u64 = @as(u64, expected_kernels.len) * KERNEL_DESCRIPTOR_BYTES;
+    if (rodata_sec.size != expected_rodata_sz) return HsacoError.UnclaimedRodataBytes;
+    // Verify `.bss` carries zero unclaimed bytes beyond `__hip_cuid_*`.
+    if (bss_sec) |bs| {
+        const expected_bss_sz: u64 = if (out_hip_cuid.*) |hc| hc.size else 0;
+        if (bs.size != expected_bss_sz) return HsacoError.UnclaimedField;
+    }
+    for (0..expected_kernels.len) |i| {
+        for (i + 1..expected_kernels.len) |j| {
+            if (out_kds[i].?.value == out_kds[j].?.value) return HsacoError.InvalidDescriptorSymbol;
         }
     }
+}
 
-    if (!kd.fp_mode.eql(contract.fp_mode)) return HsacoError.FpModeMismatch;
-    if (require_precise and !kd.fp_mode.isPreciseCompatible()) return HsacoError.NonPreciseFpMode;
+fn validateDynsymAgreement(
+    dsyms: []const ParsedSymbol,
+    syms: []const ParsedSymbol,
+    secs: []const ParsedSection,
+) HsacoError!void {
+    const dynsym_sec = findSectionByName(secs, ".dynsym") orelse return HsacoError.InvalidSectionHeader;
+    if (dynsym_sec.size != dsyms.len * 24) return HsacoError.InvalidSectionHeader;
 
-    const notes_res = try crossCheckMetadataNotes(root_obj, contract, kd, kd_name);
+    // Every non-null symbol in .dynsym must match an exact Global symbol in .symtab field-for-field,
+    // and every Global symbol in .symtab must appear exactly once in .dynsym.
+    var global_count: usize = 0;
+    for (syms[1..]) |s| {
+        if (s.binding_value == 1) global_count += 1;
+    }
+    if (dsyms.len != global_count + 1) return HsacoError.UnclaimedField;
+
+    for (dsyms[1..], 0..) |ds, di| {
+        if (ds.binding_value != 1) return HsacoError.UnclaimedField;
+        // No duplicates in .dynsym
+        for (dsyms[1 .. 1 + di]) |prev| {
+            if (std.mem.eql(u8, prev.name, ds.name)) return HsacoError.DuplicateEntrySymbol;
+        }
+        var found = false;
+        for (syms[1..]) |s| {
+            if (s.binding_value == 1 and std.mem.eql(u8, s.name, ds.name)) {
+                if (s.value != ds.value or s.size != ds.size or s.binding_value != ds.binding_value or
+                    s.type_value != ds.type_value or s.other_value != ds.other_value or
+                    s.section_value != ds.section_value)
+                {
+                    return HsacoError.InvalidEntrySymbol;
+                }
+                found = true;
+                break;
+            }
+        }
+        if (!found) return HsacoError.UnclaimedField;
+    }
+}
+
+// ============================================================================
+// Public Entry Points
+// ============================================================================
+
+/// Validate an assembly ET_REL link input (`llvm-readobj` JSON with `READOBJ_FLAGS`),
+/// ensuring ET_REL ELF header, all 32 `e_flags` bits, closed sections/relocations, and
+/// rejecting ET_DYN link traps.
+pub fn validateRelocatableObjectJson(
+    allocator: std.mem.Allocator,
+    raw_json: []const u8,
+    chip_name: []const u8,
+) HsacoError!RelocatableReport {
+    const chip = try claims.lookupChipSpec(chip_name);
+    var doc = try parseRootObject(allocator, raw_json);
+    defer doc.parsed.deinit();
+
+    const hdr = try validateHeaderAndSummary(doc.root, chip, true);
+    const secs = try parseAndValidateSections(allocator, doc.root, hdr, true, true);
+    defer freeSections(allocator, secs);
+    try validateProgramHeaders(doc.root, hdr, secs, true, false);
+    try validateDynamicSection(doc.root, secs, true);
+    const ht_obj = try getObj(doc.root.get("HashTable").?);
+    const ght_obj = try getObj(doc.root.get("GnuHashTable").?);
+    if (ht_obj.count() != 0 or ght_obj.count() != 0) return HsacoError.InvalidHashTable;
+    const dsyms = try getArr(doc.root.get("DynamicSymbols").?);
+    if (dsyms.len != 0) return HsacoError.InvalidEntrySymbol;
 
     return .{
-        .chip_flag = try expectedMachFlagForChip(contract.chip),
+        .chip_flag = chip.mach_name,
         .abi_version = hdr.abi_version,
-        .entry = contract.entry,
-        .fn_size_bytes = fn_sym.size,
-        .kd = kd,
-        .extra_entries_verified = extra_entries.len,
-        .metadata_note_count = notes_res.note_count,
-        .metadata_matched_entry = notes_res.matched,
     };
 }
 
-// ============================================================================
-// Unit tests on real recorded pinned llvm-readobj 19.1.1 outputs + mutations
-// ============================================================================
+pub const CppValidatedBody = struct {
+    chip_flag: []const u8,
+    abi_version: u64,
+    kernels: []CppKernelRef,
+    hip_cuid_name: ?[]const u8,
+    meta_doc: metadata.ParsedMetadata,
 
-const FIXTURE_ASM_HSACO_JSON: []const u8 = @embedFile("fixtures/asm_fixture_gfx1151.readobj.json");
-const FIXTURE_COMBINED_HSACO_JSON: []const u8 = @embedFile("fixtures/combined_fixture_smoke_gfx1151.readobj.json");
-const FIXTURE_SMOKE_ET_REL_JSON: []const u8 = @embedFile("fixtures/smoke_et_rel_gfx1151.readobj.json");
-const FIXTURE_SMOKE_ET_DYN_JSON: []const u8 = @embedFile("fixtures/smoke_et_dyn_gfx1151.readobj.json");
-
-const FIXTURE_CONTRACT: AsmKernelContract = .{
-    .rel_path = "kernels/gfx1151/qs_asm_fixture.s",
-    .chip = "gfx1151",
-    .entry = "qs_asm_fixture_noop",
-    .lds_bytes = 4096,
-    .kernarg_bytes = 32,
-    .vgpr_count = 16,
-    .wave_size = 32,
-    .fp_mode = .{
-        .round_mode_32 = 0,
-        .round_mode_16_64 = 0,
-        .denorm_mode_32 = 3,
-        .denorm_mode_16_64 = 3,
-        .ieee_mode = false,
-        .dx10_clamp = false,
-    },
+    pub fn deinit(self: *CppValidatedBody, allocator: std.mem.Allocator) void {
+        self.meta_doc.deinit(allocator);
+        allocator.free(self.kernels);
+        self.* = undefined;
+    }
 };
 
-test "hsaco_validator: ET_REL guard accepts real relocatable object and rejects real ET_DYN trap and unverified chips" {
-    const a = std.testing.allocator;
-    const rel = try validateRelocatableObjectJson(a, FIXTURE_SMOKE_ET_REL_JSON, "gfx1151");
-    try std.testing.expectEqualStrings("EF_AMDGPU_MACH_AMDGCN_GFX1151", rel.chip_flag);
-    try std.testing.expectEqual(@as(u64, 4), rel.abi_version);
-
-    // Chips without fixtures/decodes fail closed with UnknownChip.
-    try std.testing.expectError(
-        HsacoError.UnknownChip,
-        validateRelocatableObjectJson(a, FIXTURE_SMOKE_ET_REL_JSON, "gfx1201"),
-    );
-    try std.testing.expectError(
-        HsacoError.UnknownChip,
-        validateRelocatableObjectJson(a, FIXTURE_SMOKE_ET_REL_JSON, "gfx942"),
-    );
-
-    // Real `clang++ -x hip -c` ET_DYN SharedObject rejected fail-closed.
-    try std.testing.expectError(
-        HsacoError.NotRelocatableObject,
-        validateRelocatableObjectJson(a, FIXTURE_SMOKE_ET_DYN_JSON, "gfx1151"),
-    );
-}
-
-test "hsaco_validator: validates real standalone and combined asm+C++ HSACO fixtures from pinned llvm-readobj 19.1.1" {
-    const a = std.testing.allocator;
-
-    // 1. Standalone self-written asm fixture HSACO (`precise`).
-    const r1 = try validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, FIXTURE_CONTRACT, true, &.{});
-    try std.testing.expectEqualStrings("EF_AMDGPU_MACH_AMDGCN_GFX1151", r1.chip_flag);
-    try std.testing.expectEqual(@as(u64, 4), r1.abi_version);
-    try std.testing.expect(r1.fn_size_bytes > 0);
-    try std.testing.expectEqual(@as(u32, 4096), r1.kd.group_segment_fixed_size);
-    try std.testing.expectEqual(@as(u32, 32), r1.kd.kernarg_size);
-    try std.testing.expectEqual(@as(u32, 16), r1.kd.vgpr_count_hw);
-    try std.testing.expect(r1.kd.enable_wavefront_size32);
-    try std.testing.expect(r1.kd.enable_sgpr_kernarg_segment_ptr);
-    try std.testing.expect(r1.kd.enable_sgpr_workgroup_id_x);
-    try std.testing.expectEqual(@as(usize, 0), r1.metadata_note_count);
-
-    // 2. Combined asm (qs_asm_fixture_noop) + C++ (qs_smoke_kernel) HSACO.
-    const smoke_entries = [_][]const u8{
-        "qs_common_smoke_bf16",
-        "qs_common_smoke_identity_bf16",
-        "qs_common_smoke_sync_u32",
-    };
-    const r2 = try validateHsacoJson(a, FIXTURE_COMBINED_HSACO_JSON, FIXTURE_CONTRACT, true, &smoke_entries);
-    try std.testing.expectEqual(@as(usize, 3), r2.extra_entries_verified);
-    try std.testing.expectEqual(@as(usize, 1), r2.metadata_note_count);
-    try std.testing.expect(!r2.metadata_matched_entry);
-
-    // Requiring an extra entry not present in the linked HSACO fails closed.
-    try std.testing.expectError(
-        HsacoError.MissingExtraEntrySymbol,
-        validateHsacoJson(a, FIXTURE_COMBINED_HSACO_JSON, FIXTURE_CONTRACT, true, &.{"qs_dropped_cpp_kernel"}),
-    );
-    // Standalone HSACO fails if C++ smoke symbols are expected (catches silently dropped C++ object).
-    try std.testing.expectError(
-        HsacoError.MissingExtraEntrySymbol,
-        validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, FIXTURE_CONTRACT, true, &.{"qs_common_smoke_bf16"}),
-    );
-}
-
-test "hsaco_validator: rejects mutants of every checked descriptor, header, and precise FP-mode field" {
-    const a = std.testing.allocator;
-
-    // Unsupported chip rejected fail-closed.
-    var c = FIXTURE_CONTRACT;
-    c.chip = "gfx1201";
-    try std.testing.expectError(HsacoError.UnknownChip, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, true, &.{}));
-
-    // Missing entry.
-    c = FIXTURE_CONTRACT;
-    c.entry = "k_nonexistent";
-    try std.testing.expectError(HsacoError.MissingEntrySymbol, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, true, &.{}));
-
-    // LDS mismatch.
-    c = FIXTURE_CONTRACT;
-    c.lds_bytes = 4100;
-    try std.testing.expectError(HsacoError.LdsSizeMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, true, &.{}));
-
-    // Kernarg mismatch.
-    c = FIXTURE_CONTRACT;
-    c.kernarg_bytes = 40;
-    try std.testing.expectError(HsacoError.KernargSizeMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, true, &.{}));
-
-    // VGPR mismatch and upper-bound overflow guard (no alignForward u32 panic).
-    for ([_]u32{ 0, 24, MAX_VGPR_COUNT + 1, 4294967289, 4294967292, std.math.maxInt(u32) }) |bad_vgpr| {
-        c = FIXTURE_CONTRACT;
-        c.vgpr_count = bad_vgpr;
-        try std.testing.expectError(HsacoError.VgprCountMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, true, &.{}));
-    }
-
-    // Wave size mismatch.
-    c = FIXTURE_CONTRACT;
-    c.wave_size = 64;
-    try std.testing.expectError(HsacoError.WaveSizeMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, true, &.{}));
-
-    // Non-precise FP modes refused when `require_precise = true` (every rounding and denormal field).
-    inline for (.{
-        .{ .r32 = @as(u2, 1), .r16 = @as(u2, 0), .d32 = @as(u2, 3), .d16 = @as(u2, 3) },
-        .{ .r32 = @as(u2, 3), .r16 = @as(u2, 0), .d32 = @as(u2, 3), .d16 = @as(u2, 3) },
-        .{ .r32 = @as(u2, 0), .r16 = @as(u2, 2), .d32 = @as(u2, 3), .d16 = @as(u2, 3) },
-        .{ .r32 = @as(u2, 0), .r16 = @as(u2, 0), .d32 = @as(u2, 0), .d16 = @as(u2, 3) },
-        .{ .r32 = @as(u2, 0), .r16 = @as(u2, 0), .d32 = @as(u2, 1), .d16 = @as(u2, 3) },
-        .{ .r32 = @as(u2, 0), .r16 = @as(u2, 0), .d32 = @as(u2, 3), .d16 = @as(u2, 0) },
-        .{ .r32 = @as(u2, 0), .r16 = @as(u2, 0), .d32 = @as(u2, 3), .d16 = @as(u2, 2) },
-    }) |bad_fp| {
-        c = FIXTURE_CONTRACT;
-        c.fp_mode.round_mode_32 = bad_fp.r32;
-        c.fp_mode.round_mode_16_64 = bad_fp.r16;
-        c.fp_mode.denorm_mode_32 = bad_fp.d32;
-        c.fp_mode.denorm_mode_16_64 = bad_fp.d16;
-        try std.testing.expectError(HsacoError.NonPreciseFpMode, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, true, &.{}));
-        // Even with `require_precise = false`, differing from the binary `.kd` still fails FpModeMismatch.
-        try std.testing.expectError(HsacoError.FpModeMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, false, &.{}));
-    }
-
-    // `ieee_mode` and `dx10_clamp` bit mismatches fail `FpModeMismatch` even under `require_precise = true`.
-    c = FIXTURE_CONTRACT;
-    c.fp_mode.ieee_mode = true;
-    try std.testing.expectError(HsacoError.FpModeMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, true, &.{}));
-
-    c = FIXTURE_CONTRACT;
-    c.fp_mode.dx10_clamp = true;
-    try std.testing.expectError(HsacoError.FpModeMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, true, &.{}));
-
-    // Relocatable object passed where HSACO SharedObject is expected fails closed.
-    try std.testing.expectError(HsacoError.NotSharedObject, validateHsacoJson(a, FIXTURE_SMOKE_ET_REL_JSON, FIXTURE_CONTRACT, true, &.{}));
-
-    // Duplicate extra entry and empty/truncated JSON fail closed.
-    try std.testing.expectError(
-        HsacoError.DuplicateEntrySymbol,
-        validateHsacoJson(a, FIXTURE_COMBINED_HSACO_JSON, FIXTURE_CONTRACT, true, &.{ "qs_common_smoke_bf16", "qs_common_smoke_bf16" }),
-    );
-    try std.testing.expectError(HsacoError.EmptyInput, validateHsacoJson(a, "", FIXTURE_CONTRACT, true, &.{}));
-    try std.testing.expectError(HsacoError.MalformedJson, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON[0 .. FIXTURE_ASM_HSACO_JSON.len / 2], FIXTURE_CONTRACT, true, &.{}));
-    try std.testing.expectError(HsacoError.EmptyInput, validateRelocatableObjectJson(a, "", "gfx1151"));
-    try std.testing.expectError(HsacoError.MalformedJson, validateRelocatableObjectJson(a, "[]", "gfx1151"));
-}
-
-test "hsaco_validator: parseFpModeSpec, parseAsmContractsAlloc, and lookupAsmContract fail closed on malformed inputs" {
-    const a = std.testing.allocator;
-    const fp = try parseFpModeSpec("r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0");
-    try std.testing.expect(fp.eql(FIXTURE_CONTRACT.fp_mode));
-    try std.testing.expect(fp.isPreciseCompatible());
-    try std.testing.expectError(HsacoError.MalformedFpModeSpec, parseFpModeSpec(""));
-    try std.testing.expectError(HsacoError.MalformedFpModeSpec, parseFpModeSpec("r32=0,r16=0,d32=3,d16=3,ieee=0"));
-    try std.testing.expectError(HsacoError.MalformedFpModeSpec, parseFpModeSpec("r32=0,r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0"));
-    try std.testing.expectError(HsacoError.MalformedFpModeSpec, parseFpModeSpec("r32=4,r16=0,d32=3,d16=3,ieee=0,dx10=0"));
-
-    const tsv =
-        "# comment\n" ++
-        ASM_CONTRACTS_HEADER ++ "\n" ++
-        "kernels/gfx1151/qs_asm_fixture.s\tgfx1151\tqs_asm_fixture_noop\t4096\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n";
-    const rows = try parseAsmContractsAlloc(a, tsv);
-    defer a.free(rows);
-    try std.testing.expectEqual(@as(usize, 1), rows.len);
-    try std.testing.expectEqualStrings("qs_asm_fixture_noop", rows[0].entry);
-    try std.testing.expectEqual(@as(u32, 4096), rows[0].lds_bytes);
-    try std.testing.expect(rows[0].fp_mode.eql(FIXTURE_CONTRACT.fp_mode));
-
-    const found = try lookupAsmContract(a, tsv, "kernels/gfx1151/qs_asm_fixture.s");
-    try std.testing.expectEqualStrings("qs_asm_fixture_noop", found.entry);
-    try std.testing.expectError(HsacoError.ContractNotFound, lookupAsmContract(a, tsv, "kernels/gfx1151/missing.s"));
-
-    // Duplicate rel_path and unknown chip fail closed.
-    const dup_tsv = tsv ++ "kernels/gfx1151/qs_asm_fixture.s\tgfx1151\tqs_asm_fixture_noop\t4096\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n";
-    try std.testing.expectError(HsacoError.DuplicateContractPath, parseAsmContractsAlloc(a, dup_tsv));
-
-    const bad_chip_tsv =
-        ASM_CONTRACTS_HEADER ++ "\n" ++
-        "kernels/gfx1201/a.s\tgfx1201\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n";
-    try std.testing.expectError(HsacoError.UnknownChip, parseAsmContractsAlloc(a, bad_chip_tsv));
-
-    // Path traversal, dir-vs-chip mismatch, leading-dash/dot, `..`, invalid charset, invalid entry name, and vgpr overflow all fail closed.
-    for ([_][]const u8{
-        ASM_CONTRACTS_HEADER ++ "\n../../etc/x.s\tgfx1151\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n",
-        ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1201/a.s\tgfx1151\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n",
-        ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/-bad.s\tgfx1151\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n",
-        ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/.hidden.s\tgfx1151\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n",
-        ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a..b.s\tgfx1151\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n",
-        ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a$b.s\tgfx1151\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n",
-        ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a.s\tgfx1151\ta b\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n",
-        ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a.s\tgfx1151\t1abc\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n",
-        ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a.s\tgfx1151\tk_a\t0\t32\t4294967295\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n",
-    }) |bad_path_tsv| {
-        try std.testing.expectError(HsacoError.MalformedContract, parseAsmContractsAlloc(a, bad_path_tsv));
-    }
-}
-
-fn replaceFirstAlloc(allocator: std.mem.Allocator, haystack: []const u8, needle: []const u8, replacement: []const u8) ![]u8 {
-    const idx = std.mem.indexOf(u8, haystack, needle) orelse return error.TestNeedleNotFound;
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, haystack[0..idx]);
-    try out.appendSlice(allocator, replacement);
-    try out.appendSlice(allocator, haystack[idx + needle.len ..]);
-    return out.toOwnedSlice(allocator);
-}
-
-fn replaceAfterAnchorAlloc(
+/// Single-owner body for `validateCppRelocatableObjectJson`, operating on an already-parsed
+/// top-level `llvm-readobj` object map (used both by the JSON entry point and by the exhaustive
+/// zero-sampling leaf-mutation test).
+pub fn validateCppRelocatableObjectRoot(
     allocator: std.mem.Allocator,
-    haystack: []const u8,
-    anchor: []const u8,
-    needle: []const u8,
-    replacement: []const u8,
-) ![]u8 {
-    const a_idx = std.mem.indexOf(u8, haystack, anchor) orelse return error.TestAnchorNotFound;
-    const rel_idx = std.mem.indexOf(u8, haystack[a_idx..], needle) orelse return error.TestNeedleNotFound;
-    const idx = a_idx + rel_idx;
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, haystack[0..idx]);
-    try out.appendSlice(allocator, replacement);
-    try out.appendSlice(allocator, haystack[idx + needle.len ..]);
-    return out.toOwnedSlice(allocator);
-}
-
-test "hsaco_validator: kills e_flags chip-mismatch and duplicate-mach-flag mutants" {
-    const a = std.testing.allocator;
-
-    // Wrong EF_AMDGPU_MACH_* flag in binary fails ChipMismatch (both HSACO and ET_REL).
-    const wrong_flag_hsaco = try replaceFirstAlloc(
-        a,
-        FIXTURE_ASM_HSACO_JSON,
-        "\"EF_AMDGPU_MACH_AMDGCN_GFX1151\"",
-        "\"EF_AMDGPU_MACH_AMDGCN_GFX1201\"",
-    );
-    defer a.free(wrong_flag_hsaco);
-    try std.testing.expectError(
-        HsacoError.ChipMismatch,
-        validateHsacoJson(a, wrong_flag_hsaco, FIXTURE_CONTRACT, true, &.{}),
-    );
-
-    const wrong_flag_rel = try replaceFirstAlloc(
-        a,
-        FIXTURE_SMOKE_ET_REL_JSON,
-        "\"EF_AMDGPU_MACH_AMDGCN_GFX1151\"",
-        "\"EF_AMDGPU_MACH_AMDGCN_GFX1201\"",
-    );
-    defer a.free(wrong_flag_rel);
-    try std.testing.expectError(
-        HsacoError.ChipMismatch,
-        validateRelocatableObjectJson(a, wrong_flag_rel, "gfx1151"),
-    );
-
-    // Duplicate EF_AMDGPU_MACH_* flags in Flags array fails ChipMismatch.
-    const dup_flag_hsaco = try replaceFirstAlloc(
-        a,
-        FIXTURE_ASM_HSACO_JSON,
-        "{\"Name\":\"EF_AMDGPU_MACH_AMDGCN_GFX1151\",\"Value\":74}",
-        "{\"Name\":\"EF_AMDGPU_MACH_AMDGCN_GFX1151\",\"Value\":74},{\"Name\":\"EF_AMDGPU_MACH_AMDGCN_GFX1151\",\"Value\":74}",
-    );
-    defer a.free(dup_flag_hsaco);
-    try std.testing.expectError(
-        HsacoError.ChipMismatch,
-        validateHsacoJson(a, dup_flag_hsaco, FIXTURE_CONTRACT, true, &.{}),
-    );
-}
-
-test "hsaco_validator: kills primary and extra symbol shape, kd size, duplicate-primary, and entry-offset reloc mutants" {
-    const a = std.testing.allocator;
-
-    // 1. Primary function symbol shape/size mutants -> InvalidEntrySymbol.
-    const primary_fn_anchor = "\"Name\":\"qs_asm_fixture_noop\"";
-    for ([_]struct { old: []const u8, new: []const u8 }{
-        .{ .old = "\"Binding\":{\"Name\":\"Global\"", .new = "\"Binding\":{\"Name\":\"Local\"" },
-        .{ .old = "\"Type\":{\"Name\":\"Function\"", .new = "\"Type\":{\"Name\":\"Object\"" },
-        .{ .old = "\"Section\":{\"Name\":\".text\"", .new = "\"Section\":{\"Name\":\".rodata\"" },
-        .{ .old = "\"Size\":4,", .new = "\"Size\":0," },
-    }) |m| {
-        const mut = try replaceAfterAnchorAlloc(a, FIXTURE_ASM_HSACO_JSON, primary_fn_anchor, m.old, m.new);
-        defer a.free(mut);
-        try std.testing.expectError(
-            HsacoError.InvalidEntrySymbol,
-            validateHsacoJson(a, mut, FIXTURE_CONTRACT, true, &.{}),
-        );
+    root: std.json.ObjectMap,
+    chip_name: []const u8,
+    expected_entries: []const []const u8,
+) HsacoError!CppValidatedBody {
+    if (expected_entries.len == 0 or expected_entries.len > MAX_EXTRA_ENTRIES) {
+        return HsacoError.MalformedContract;
+    }
+    for (expected_entries, 0..) |e, i| {
+        if (!isValidKernelEntryName(e)) return HsacoError.MalformedContract;
+        for (expected_entries[i + 1 ..]) |o| {
+            if (std.mem.eql(u8, e, o)) return HsacoError.MalformedContract;
+        }
     }
 
-    // 2. Primary `.kd` descriptor symbol shape/size mutants -> InvalidDescriptorSymbol.
-    const primary_kd_anchor = "\"Name\":\"qs_asm_fixture_noop.kd\"";
-    for ([_]struct { old: []const u8, new: []const u8 }{
-        .{ .old = "\"Binding\":{\"Name\":\"Global\"", .new = "\"Binding\":{\"Name\":\"Local\"" },
-        .{ .old = "\"Type\":{\"Name\":\"Object\"", .new = "\"Type\":{\"Name\":\"Function\"" },
-        .{ .old = "\"Section\":{\"Name\":\".rodata\"", .new = "\"Section\":{\"Name\":\".text\"" },
-        .{ .old = "\"Size\":64,", .new = "\"Size\":32," },
-    }) |m| {
-        const mut = try replaceAfterAnchorAlloc(a, FIXTURE_ASM_HSACO_JSON, primary_kd_anchor, m.old, m.new);
-        defer a.free(mut);
-        try std.testing.expectError(
-            HsacoError.InvalidDescriptorSymbol,
-            validateHsacoJson(a, mut, FIXTURE_CONTRACT, true, &.{}),
-        );
-    }
+    const chip = try claims.lookupChipSpec(chip_name);
+    try expectExactKeys(root, REQUIRED_TOP_LEVEL_KEYS, HsacoError.MissingReadobjSection);
 
-    // 3. Primary `.kd -> fn` entry-offset relocation mutant -> EntryOffsetMismatch.
-    {
-        const mut = try replaceAfterAnchorAlloc(a, FIXTURE_ASM_HSACO_JSON, primary_fn_anchor, "\"Value\":4864,", "\"Value\":4868,");
-        defer a.free(mut);
-        try std.testing.expectError(
-            HsacoError.EntryOffsetMismatch,
-            validateHsacoJson(a, mut, FIXTURE_CONTRACT, true, &.{}),
-        );
-    }
+    const hdr = try validateHeaderAndSummary(root, chip, true);
+    const secs = try parseAndValidateSections(allocator, root, hdr, true, true);
+    defer freeSections(allocator, secs);
+    try validateProgramHeaders(root, hdr, secs, true, false);
+    try validateDynamicSection(root, secs, true);
 
-    // 4. Extra entry duplicating `contract.entry` -> DuplicateEntrySymbol.
-    try std.testing.expectError(
-        HsacoError.DuplicateEntrySymbol,
-        validateHsacoJson(a, FIXTURE_COMBINED_HSACO_JSON, FIXTURE_CONTRACT, true, &.{"qs_asm_fixture_noop"}),
+    const dsyms_arr = try getArr(root.get("DynamicSymbols").?);
+    if (dsyms_arr.len != 0) return HsacoError.InvalidEntrySymbol;
+    try validateHashTables(allocator, root, secs, &.{}, true);
+
+    const strtab = (findSectionByName(secs, ".strtab") orelse return HsacoError.InvalidSectionHeader).data_bytes orelse return HsacoError.InvalidSectionHeader;
+    const syms = try parseSymbolTable(allocator, root.get("Symbols").?, secs, strtab);
+    defer allocator.free(syms);
+
+    var fn_syms: [MAX_EXTRA_ENTRIES]?ParsedSymbol = undefined;
+    var kd_syms: [MAX_EXTRA_ENTRIES]?ParsedSymbol = undefined;
+    var hip_cuid: ?ParsedSymbol = null;
+    try validateSymtabAndExtractKernels(
+        syms,
+        secs,
+        expected_entries,
+        true,
+        true,
+        fn_syms[0..expected_entries.len],
+        kd_syms[0..expected_entries.len],
+        &hip_cuid,
     );
 
-    // 5. Extra function symbol shape/size mutants -> MissingExtraEntrySymbol.
-    const extra_entries = [_][]const u8{"qs_common_smoke_bf16"};
-    const extra_fn_anchor = "\"Name\":\"qs_common_smoke_bf16\"";
-    for ([_]struct { old: []const u8, new: []const u8 }{
-        .{ .old = "\"Binding\":{\"Name\":\"Global\"", .new = "\"Binding\":{\"Name\":\"Local\"" },
-        .{ .old = "\"Type\":{\"Name\":\"Function\"", .new = "\"Type\":{\"Name\":\"Object\"" },
-        .{ .old = "\"Section\":{\"Name\":\".text\"", .new = "\"Section\":{\"Name\":\".rodata\"" },
-        .{ .old = "\"Size\":1520,", .new = "\"Size\":0," },
-    }) |m| {
-        const mut = try replaceAfterAnchorAlloc(a, FIXTURE_COMBINED_HSACO_JSON, extra_fn_anchor, m.old, m.new);
-        defer a.free(mut);
-        try std.testing.expectError(
-            HsacoError.MissingExtraEntrySymbol,
-            validateHsacoJson(a, mut, FIXTURE_CONTRACT, true, &extra_entries),
-        );
+    try validateRelocationsEtRel(root, secs, syms, expected_entries);
+
+    var meta_doc = (try validateNoteSectionAndParseMetadata(allocator, root, secs, chip, true)) orelse return HsacoError.MetadataMismatch;
+    errdefer meta_doc.deinit(allocator);
+    if (meta_doc.kernels.len != expected_entries.len) return HsacoError.MetadataMismatch;
+
+    const rodata = findSectionByName(secs, ".rodata") orelse return HsacoError.MissingRodataSection;
+    var krefs = try allocator.alloc(CppKernelRef, expected_entries.len);
+    errdefer allocator.free(krefs);
+
+    for (expected_entries, 0..) |ename, i| {
+        const kd_bytes = try readKdBytes(rodata, kd_syms[i].?);
+        const kd = try claims.validateCppCodegenKd(&kd_bytes, chip, null);
+
+        var rec_found: ?metadata.KernelRecord = null;
+        for (meta_doc.kernels) |kr| {
+            if (std.mem.eql(u8, kr.name, ename)) {
+                rec_found = kr;
+                break;
+            }
+        }
+        const rec = rec_found orelse return HsacoError.MetadataMismatch;
+        try checkMetadataMatchesKd(rec, kd, chip);
+
+        krefs[i] = .{
+            .name = rec.name,
+            .fn_size_bytes = fn_syms[i].?.size,
+            .fn_other = fn_syms[i].?.other_value,
+            .kd_other = kd_syms[i].?.other_value,
+            .kd_bytes = kd_bytes,
+            .kd = kd,
+            .meta = rec,
+        };
     }
 
-    // 6. Extra `.kd` descriptor symbol shape/size mutants -> MissingExtraEntrySymbol.
-    const extra_kd_anchor = "\"Name\":\"qs_common_smoke_bf16.kd\"";
-    for ([_]struct { old: []const u8, new: []const u8 }{
-        .{ .old = "\"Binding\":{\"Name\":\"Global\"", .new = "\"Binding\":{\"Name\":\"Local\"" },
-        .{ .old = "\"Type\":{\"Name\":\"Object\"", .new = "\"Type\":{\"Name\":\"Function\"" },
-        .{ .old = "\"Section\":{\"Name\":\".rodata\"", .new = "\"Section\":{\"Name\":\".text\"" },
-        .{ .old = "\"Size\":64,", .new = "\"Size\":32," },
-    }) |m| {
-        const mut = try replaceAfterAnchorAlloc(a, FIXTURE_COMBINED_HSACO_JSON, extra_kd_anchor, m.old, m.new);
-        defer a.free(mut);
-        try std.testing.expectError(
-            HsacoError.MissingExtraEntrySymbol,
-            validateHsacoJson(a, mut, FIXTURE_CONTRACT, true, &extra_entries),
-        );
-    }
-
-    // 7. Extra `.kd -> fn` entry-offset relocation mutant -> EntryOffsetMismatch.
-    {
-        const mut = try replaceAfterAnchorAlloc(a, FIXTURE_COMBINED_HSACO_JSON, extra_fn_anchor, "\"Value\":9984,", "\"Value\":9988,");
-        defer a.free(mut);
-        try std.testing.expectError(
-            HsacoError.EntryOffsetMismatch,
-            validateHsacoJson(a, mut, FIXTURE_CONTRACT, true, &extra_entries),
-        );
-    }
-}
-
-test "hsaco_validator: NT_AMDGPU_METADATA cross-check passes on real C++ entry and kills per-field mutants" {
-    const a = std.testing.allocator;
-
-    // Validate the real Clang 19 C++ smoke kernel `qs_common_smoke_bf16` inside the combined HSACO
-    // (which carries an `NT_AMDGPU_METADATA` note describing it) against its exact `.kd` & metadata.
-    const smoke_contract: AsmKernelContract = .{
-        .rel_path = "kernels/gfx1151/qs_smoke_kernel.s",
-        .chip = "gfx1151",
-        .entry = "qs_common_smoke_bf16",
-        .lds_bytes = 256,
-        .kernarg_bytes = 304,
-        .vgpr_count = 12,
-        .wave_size = 32,
-        .fp_mode = .{
-            .round_mode_32 = 0,
-            .round_mode_16_64 = 0,
-            .denorm_mode_32 = 3,
-            .denorm_mode_16_64 = 3,
-            .ieee_mode = true,
-            .dx10_clamp = true,
-        },
+    return .{
+        .chip_flag = chip.mach_name,
+        .abi_version = hdr.abi_version,
+        .kernels = krefs,
+        .hip_cuid_name = if (hip_cuid) |hc| hc.name else null,
+        .meta_doc = meta_doc,
     };
-    const r = try validateHsacoJson(a, FIXTURE_COMBINED_HSACO_JSON, smoke_contract, true, &.{"qs_asm_fixture_noop"});
-    try std.testing.expectEqual(@as(usize, 1), r.metadata_note_count);
-    try std.testing.expect(r.metadata_matched_entry);
-    try std.testing.expectEqual(@as(u32, 16), r.kd.vgpr_count_hw);
+}
 
-    // Mutate each of the 6 cross-checked YAML metadata fields one at a time + duplicate `.name`;
-    // every mutant must fail closed with `MetadataMismatch`.
-    const mutants = [_]struct { old: []const u8, new: []const u8 }{
-        .{ .old = ".symbol:         qs_common_smoke_bf16.kd", .new = ".symbol:         qs_common_smoke_bf16_wrong.kd" },
-        .{ .old = ".group_segment_fixed_size: 256", .new = ".group_segment_fixed_size: 512" },
-        .{ .old = ".private_segment_fixed_size: 0", .new = ".private_segment_fixed_size: 16" },
-        .{ .old = ".kernarg_segment_size: 304", .new = ".kernarg_segment_size: 312" },
-        .{ .old = ".wavefront_size: 32", .new = ".wavefront_size: 64" },
-        .{ .old = ".vgpr_count:     12", .new = ".vgpr_count:     13" },
-        .{ .old = ".name:           qs_common_smoke_identity_bf16", .new = ".name:           qs_common_smoke_bf16" },
+/// Piece 1b: Validate a standalone C++ ET_REL object (`smoke_rel.o`) through the full claim table
+/// (ELF header, 32-bit `e_flags`, closed sections, closed symbols, `.rela.rodata` relocations,
+/// all 512 `.kd` bits via `validateCppCodegenKd`, and strict 3-level `NT_AMDGPU_METADATA` YAML).
+/// Returns the verified reference set used to check combined asm+C++ HSACO objects.
+pub fn validateCppRelocatableObjectJson(
+    allocator: std.mem.Allocator,
+    raw_json: []const u8,
+    chip_name: []const u8,
+    expected_entries: []const []const u8,
+) HsacoError!CppReferenceReport {
+    var doc = try parseRootObject(allocator, raw_json);
+    errdefer doc.parsed.deinit();
+
+    const body = try validateCppRelocatableObjectRoot(allocator, doc.root, chip_name, expected_entries);
+    return .{
+        .chip_flag = body.chip_flag,
+        .abi_version = body.abi_version,
+        .kernels = body.kernels,
+        .hip_cuid_name = body.hip_cuid_name,
+        .meta_doc = body.meta_doc,
+        .parsed_json = doc.parsed,
     };
-    for (mutants) |m| {
-        const mutated = try replaceFirstAlloc(a, FIXTURE_COMBINED_HSACO_JSON, m.old, m.new);
-        defer a.free(mutated);
-        try std.testing.expectError(
-            HsacoError.MetadataMismatch,
-            validateHsacoJson(a, mutated, smoke_contract, true, &.{"qs_asm_fixture_noop"}),
-        );
+}
+
+/// Single-owner body for `validateHsacoJson`, operating on an already-parsed top-level
+/// `llvm-readobj` object map and an optional pre-validated `CppReferenceReport`.
+pub fn validateHsacoRoot(
+    allocator: std.mem.Allocator,
+    root: std.json.ObjectMap,
+    contract: AsmKernelContract,
+    require_precise: bool,
+    cpp_ref_opt: ?*const CppReferenceReport,
+    extra_entries: []const []const u8,
+) HsacoError!HsacoReport {
+    if (extra_entries.len > MAX_EXTRA_ENTRIES) return HsacoError.TooManyExtraEntries;
+    if (!isValidKernelEntryName(contract.entry)) return HsacoError.MalformedContract;
+    if (contract.vgpr_count == 0 or contract.vgpr_count > MAX_VGPR_COUNT) return HsacoError.VgprCountMismatch;
+
+    const chip = try claims.lookupChipSpec(contract.chip);
+    const granule_step = try vgprGranuleStep(contract.chip, contract.wave_size);
+    if (require_precise and !contract.fp_mode.isPreciseCompatible()) {
+        return HsacoError.NonPreciseFpMode;
     }
+
+    const is_combined = extra_entries.len > 0;
+    if (!is_combined and cpp_ref_opt != null) return HsacoError.MalformedContract;
+    if (is_combined and cpp_ref_opt == null) return HsacoError.MissingCppReference;
+
+    // Duplicate/overlap check on extra_entries vs primary.
+    for (extra_entries, 0..) |ex, i| {
+        if (std.mem.eql(u8, ex, contract.entry)) return HsacoError.DuplicateEntrySymbol;
+        for (extra_entries[i + 1 ..]) |o| {
+            if (std.mem.eql(u8, ex, o)) return HsacoError.DuplicateEntrySymbol;
+        }
+    }
+
+    try expectExactKeys(root, REQUIRED_TOP_LEVEL_KEYS, HsacoError.MissingReadobjSection);
+
+    const hdr = try validateHeaderAndSummary(root, chip, false);
+    const secs = try parseAndValidateSections(allocator, root, hdr, false, is_combined);
+    defer freeSections(allocator, secs);
+    try validateProgramHeaders(root, hdr, secs, false, is_combined);
+    try validateDynamicSection(root, secs, false);
+
+    // ET_DYN must carry zero dynamic relocations.
+    const relocs_arr = try getArr(root.get("Relocations").?);
+    if (relocs_arr.len != 0) return HsacoError.UnexpectedRelocation;
+
+    const strtab = (findSectionByName(secs, ".strtab") orelse return HsacoError.InvalidSectionHeader).data_bytes orelse return HsacoError.InvalidSectionHeader;
+    const dynstr = (findSectionByName(secs, ".dynstr") orelse return HsacoError.InvalidSectionHeader).data_bytes orelse return HsacoError.InvalidSectionHeader;
+
+    const syms = try parseSymbolTable(allocator, root.get("Symbols").?, secs, strtab);
+    defer allocator.free(syms);
+    const dsyms = try parseSymbolTable(allocator, root.get("DynamicSymbols").?, secs, dynstr);
+    defer allocator.free(dsyms);
+
+    // Build closed kernel set: primary + extras.
+    var all_names_buf: [MAX_EXTRA_ENTRIES + 1][]const u8 = undefined;
+    all_names_buf[0] = contract.entry;
+    for (extra_entries, 0..) |ex, i| all_names_buf[1 + i] = ex;
+    const all_names = all_names_buf[0 .. 1 + extra_entries.len];
+
+    var fn_syms: [MAX_EXTRA_ENTRIES + 1]?ParsedSymbol = undefined;
+    var kd_syms: [MAX_EXTRA_ENTRIES + 1]?ParsedSymbol = undefined;
+    var hip_cuid: ?ParsedSymbol = null;
+    try validateSymtabAndExtractKernels(
+        syms,
+        secs,
+        all_names,
+        false,
+        is_combined,
+        fn_syms[0..all_names.len],
+        kd_syms[0..all_names.len],
+        &hip_cuid,
+    );
+
+    // `.dynsym` must match `.symtab` Globals field-for-field, and SysV + GNU hash tables must match `.dynsym`.
+    try validateDynsymAgreement(dsyms, syms, secs);
+    try validateHashTables(allocator, root, secs, dsyms, false);
+
+    // Validate primary kernel's 512-bit `.kd` through `KD_CLAIMS`.
+    const rodata = findSectionByName(secs, ".rodata") orelse return HsacoError.MissingRodataSection;
+    const primary_kd_bytes = try readKdBytes(rodata, kd_syms[0].?);
+    const primary_eoff = try expectedEntryOffset(fn_syms[0].?, kd_syms[0].?);
+    const aligned_vgprs = std.mem.alignForward(u32, contract.vgpr_count, granule_step);
+    const expected_vgpr_gran: u32 = (aligned_vgprs / granule_step) - 1;
+    if (expected_vgpr_gran > std.math.maxInt(u6)) return HsacoError.VgprCountMismatch;
+
+    const primary_kd = try claims.evalKdClaims(&primary_kd_bytes, .{
+        .chip = chip,
+        .require_precise = require_precise,
+        .expected_entry_offset = primary_eoff,
+        .lds_bytes = contract.lds_bytes,
+        .kernarg_bytes = contract.kernarg_bytes,
+        .vgpr_granule = @intCast(expected_vgpr_gran),
+        .wave_size = contract.wave_size,
+        .fp_mode = contract.fp_mode,
+        .sgpr_inputs = contract.sgpr_inputs,
+        .vgpr_inputs = contract.vgpr_inputs,
+    });
+
+    // Validate notes and strict 3-level metadata (0 notes for standalone asm; 1 note for combined).
+    var meta_opt = try validateNoteSectionAndParseMetadata(allocator, root, secs, chip, is_combined);
+    defer if (meta_opt) |*m| m.deinit(allocator);
+
+    // Piece 1b: verify every extra C++ kernel against its validated standalone ET_REL reference.
+    if (is_combined) {
+        const cpp_ref = cpp_ref_opt.?;
+        const comb_meta = meta_opt orelse return HsacoError.MetadataMismatch;
+
+        // `__hip_cuid_*` presence and name must match standalone C++ object.
+        if (cpp_ref.hip_cuid_name) |want_cuid| {
+            const got_cuid = hip_cuid orelse return HsacoError.CppReferenceMismatch;
+            if (!std.mem.eql(u8, got_cuid.name, want_cuid)) return HsacoError.CppReferenceMismatch;
+        } else if (hip_cuid != null) {
+            return HsacoError.CppReferenceMismatch;
+        }
+
+        // Combined metadata must cover the C++ extras ONLY; a record for the asm primary is refused.
+        if (comb_meta.kernels.len != extra_entries.len) return HsacoError.MetadataMismatch;
+        for (comb_meta.kernels) |kr| {
+            if (std.mem.eql(u8, kr.name, contract.entry)) return HsacoError.MetadataMismatch;
+        }
+
+        for (extra_entries, 0..) |ename, i| {
+            const ref = cpp_ref.kernels[i];
+            const fn_s = fn_syms[1 + i].?;
+            const kd_s = kd_syms[1 + i].?;
+
+            if (fn_s.size != ref.fn_size_bytes or fn_s.other_value != ref.fn_other or kd_s.other_value != ref.kd_other) {
+                return HsacoError.CppReferenceMismatch;
+            }
+
+            const comb_kd_bytes = try readKdBytes(rodata, kd_s);
+            const comb_eoff = try expectedEntryOffset(fn_s, kd_s);
+            // Run all 512 bits through KD_CLAIMS with C++ codegen rules first (catches individual bit flips with named errors).
+            const comb_kd = try claims.validateCppCodegenKd(&comb_kd_bytes, chip, comb_eoff);
+            // Then enforce exact 56-byte non-offset identity vs standalone C++ ET_REL (bytes 0..16 and 24..64).
+            if (!std.mem.eql(u8, comb_kd_bytes[0..16], ref.kd_bytes[0..16]) or
+                !std.mem.eql(u8, comb_kd_bytes[24..64], ref.kd_bytes[24..64]))
+            {
+                return HsacoError.CppReferenceMismatch;
+            }
+
+            // Combined metadata record must equal standalone C++ ET_REL record and match comb_kd.
+            var rec_found: ?metadata.KernelRecord = null;
+            for (comb_meta.kernels) |kr| {
+                if (std.mem.eql(u8, kr.name, ename)) {
+                    rec_found = kr;
+                    break;
+                }
+            }
+            const comb_rec = rec_found orelse return HsacoError.MetadataMismatch;
+            try checkMetadataMatchesKd(comb_rec, comb_kd, chip);
+            if (!comb_rec.eql(ref.meta)) return HsacoError.CppReferenceMismatch;
+        }
+    }
+
+    return .{
+        .chip_flag = chip.mach_name,
+        .abi_version = hdr.abi_version,
+        .entry = contract.entry,
+        .fn_size_bytes = fn_syms[0].?.size,
+        .kd = primary_kd,
+        .extra_entries_verified = extra_entries.len,
+        .metadata_note_count = if (is_combined) 1 else 0,
+        .metadata_matched_entry = false,
+    };
+}
+
+/// Validate a linked ET_DYN HSACO code object (`llvm-readobj` JSON with `READOBJ_FLAGS`)
+/// against `contract` and (when `extra_entries.len > 0`) its validated standalone C++ ET_REL
+/// reference `cpp_ref_json_opt` (Piece 1b).
+pub fn validateHsacoJson(
+    allocator: std.mem.Allocator,
+    raw_json: []const u8,
+    contract: AsmKernelContract,
+    require_precise: bool,
+    cpp_ref_json_opt: ?[]const u8,
+    extra_entries: []const []const u8,
+) HsacoError!HsacoReport {
+    const is_combined = extra_entries.len > 0;
+    if (!is_combined and cpp_ref_json_opt != null) return HsacoError.MalformedContract;
+    if (is_combined and cpp_ref_json_opt == null) return HsacoError.MissingCppReference;
+
+    // Piece 1b: validate the standalone C++ ET_REL object first through the same claim table.
+    var cpp_ref_opt: ?CppReferenceReport = if (is_combined)
+        try validateCppRelocatableObjectJson(allocator, cpp_ref_json_opt.?, contract.chip, extra_entries)
+    else
+        null;
+    defer if (cpp_ref_opt) |*cr| cr.deinit(allocator);
+
+    var doc = try parseRootObject(allocator, raw_json);
+    defer doc.parsed.deinit();
+
+    const cpp_ref_ptr: ?*const CppReferenceReport = if (cpp_ref_opt) |*cr| cr else null;
+    return try validateHsacoRoot(allocator, doc.root, contract, require_precise, cpp_ref_ptr, extra_entries);
+}
+
+test {
+    _ = @import("hsaco_validator_tests.zig");
 }

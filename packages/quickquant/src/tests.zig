@@ -55,7 +55,7 @@ test "quickquant.io: Safetensors v1 writer round-trip + end-to-end GGUF and Safe
     defer std.testing.allocator.free(aligned);
     @memcpy(aligned, st_bytes);
     var sf = try qs.SafetensorsFile.parseBuffer(std.testing.allocator, aligned, false);
-    defer sf.deinit(null);
+    defer sf.close();
     try std.testing.expectEqual(@as(usize, 2), sf.tensorCount());
 
     const g_conv = try qq.converter.convertSafetensorsToGgufBytes(std.testing.allocator, &sf, .gguf_q4_k, "demo");
@@ -205,7 +205,7 @@ test "quickquant.decode_integration: WeightPlan.fromSafetensors via quicksilver 
     defer a.free(aligned);
     @memcpy(aligned, bytes);
     var sf = try qs.SafetensorsFile.parseBuffer(a, aligned, false);
-    defer sf.deinit(null);
+    defer sf.close();
     const st = try qq.WeightPlan.fromSafetensors(&sf, "x");
     var scratch: [2]f32 = undefined;
     var out: [2]u16 = undefined;
@@ -226,7 +226,7 @@ test "quickquant.converter: FP8 and F64 Safetensors tensors are rejected, never 
     defer a.free(aligned);
     @memcpy(aligned, bytes);
     var sf = try qs.SafetensorsFile.parseBuffer(a, aligned, false);
-    defer sf.deinit(null);
+    defer sf.close();
     try std.testing.expect(sf.getMeta("fp8.weight").?.dtype == null);
     try std.testing.expect(sf.getMeta("f64.weight").?.dtype == null);
 
@@ -253,7 +253,7 @@ fn convertSingleTensorToGguf(
     defer a.free(page);
     @memcpy(page, bytes);
     var sf = try qs.SafetensorsFile.parseBuffer(a, page, false);
-    defer sf.deinit(null);
+    defer sf.close();
     const conv = try qq.converter.convertSafetensorsToGgufBytes(a, &sf, .gguf_q4_k, "demo");
     defer a.free(conv.bytes);
 }
@@ -369,7 +369,7 @@ test "quickquant.converter (#400): fp16/bf16 format override and plan decisions 
     defer a.free(aligned);
     @memcpy(aligned, st_bytes);
     var sf = try qs.SafetensorsFile.parseBuffer(a, aligned, false);
-    defer sf.deinit(null);
+    defer sf.close();
 
     // 1. --format fp16 converts F32 tensors to F16 while copying non-float I32 unchanged.
     {
@@ -383,7 +383,7 @@ test "quickquant.converter (#400): fp16/bf16 format override and plan decisions 
         defer a.free(out_page);
         @memcpy(out_page, res.bytes);
         var out_sf = try qs.SafetensorsFile.parseBuffer(a, out_page, false);
-        defer out_sf.deinit(null);
+        defer out_sf.close();
 
         const wm = out_sf.getMeta("model.layers.0.mlp.experts.0.gate_proj.weight").?;
         try std.testing.expectEqual(qs.DType.float16, wm.dtype.?);
@@ -421,7 +421,7 @@ test "quickquant.converter (#400): fp16/bf16 format override and plan decisions 
         defer a.free(out_page);
         @memcpy(out_page, res.bytes);
         var out_sf = try qs.SafetensorsFile.parseBuffer(a, out_page, false);
-        defer out_sf.deinit(null);
+        defer out_sf.close();
 
         const nm = out_sf.getMeta("model.layers.0.input_layernorm.weight").?;
         try std.testing.expectEqual(qs.DType.bfloat16, nm.dtype.?);
@@ -448,7 +448,7 @@ test "quickquant.converter (#400): fp16/bf16 format override and plan decisions 
         defer a.free(out_page);
         @memcpy(out_page, res.bytes);
         var out_sf = try qs.SafetensorsFile.parseBuffer(a, out_page, false);
-        defer out_sf.deinit(null);
+        defer out_sf.close();
 
         for (entries) |e| {
             const got_bytes = out_sf.getBytes(e.name).?;
@@ -470,7 +470,7 @@ test "quickquant.converter (#400): fp16/bf16 format override and plan decisions 
         defer a.free(page16);
         @memcpy(page16, st16);
         var sf16 = try qs.SafetensorsFile.parseBuffer(a, page16, false);
-        defer sf16.deinit(null);
+        defer sf16.close();
 
         const same = try qq.converter.convertSafetensorsBytes(a, &sf16, null, .fp16);
         defer a.free(same.bytes);
@@ -485,7 +485,7 @@ test "quickquant.converter (#400): fp16/bf16 format override and plan decisions 
         defer a.free(cross_page);
         @memcpy(cross_page, cross.bytes);
         var cross_sf = try qs.SafetensorsFile.parseBuffer(a, cross_page, false);
-        defer cross_sf.deinit(null);
+        defer cross_sf.close();
         try std.testing.expectEqual(qs.DType.bfloat16, cross_sf.getMeta("w.f16").?.dtype.?);
     }
 
@@ -516,7 +516,7 @@ test "quickquant.converter (#400): fp16/bf16 format override and plan decisions 
         defer a.free(page_sp);
         @memcpy(page_sp, st_sp);
         var sf_sp = try qs.SafetensorsFile.parseBuffer(a, page_sp, false);
-        defer sf_sp.deinit(null);
+        defer sf_sp.close();
 
         const conv = try qq.converter.convertSafetensorsBytes(a, &sf_sp, null, .fp16);
         defer a.free(conv.bytes);
@@ -527,7 +527,7 @@ test "quickquant.converter (#400): fp16/bf16 format override and plan decisions 
         defer a.free(out_page);
         @memcpy(out_page, conv.bytes);
         var out_sf = try qs.SafetensorsFile.parseBuffer(a, out_page, false);
-        defer out_sf.deinit(null);
+        defer out_sf.close();
 
         const got_f32 = out_sf.getBytes("sp.f32").?;
         try std.testing.expectEqual(@as(usize, specials.len * 2), got_f32.len);

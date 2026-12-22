@@ -731,7 +731,7 @@ test "weights: SafetensorsFile.parseBuffer valid BF16/F32 and malformed bounds r
     raw[base + 11] = 0x40;
 
     var sf = try qs.weights.SafetensorsFile.parseBuffer(std.testing.allocator, raw[0 .. base + 16], false);
-    defer sf.deinit(null);
+    defer sf.close();
     try std.testing.expectEqual(@as(usize, 2), sf.tensorCount());
 
     const w_meta = sf.getMeta("w").?;
@@ -776,7 +776,7 @@ test "weights: Safetensors __metadata__ validation and F8_E4M3/F8_E5M2/F64 dtype
     @memset(buf[8 + hdr.len ..], 0);
 
     var sf = try qs.weights.SafetensorsFile.parseBuffer(alloc, buf, false);
-    defer sf.deinit(null);
+    defer sf.close();
     try std.testing.expectEqual(@as(usize, 3), sf.tensorCount());
     try std.testing.expectEqualStrings("pt", sf.getMetadata("format").?);
     try std.testing.expectEqualStrings("hint8", sf.getMetadata("quant").?);
@@ -5601,7 +5601,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         defer ctx.pipelines.deinit();
         defer ctx.wraps.deinit();
 
-        var scratch = try qs.Arena.init(ctx.dev, 4096);
+        var scratch = try ctx.createArena(4096);
         defer scratch.deinit();
         _ = try scratch.allocTensor(&.{4}, .float32);
         const used_before = scratch.used();
@@ -7127,7 +7127,7 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
     defer ctx.pipelines.deinit();
     defer ctx.wraps.deinit();
 
-    var inputs = try qs.Arena.init(ctx.dev, 1024 * 1024);
+    var inputs = try ctx.createArena(1024 * 1024);
     defer inputs.deinit();
     const x = try inputs.allocTensor(&.{ 8, 256 }, .bfloat16);
     const r = try inputs.allocTensor(&.{ 8, 256 }, .bfloat16);
@@ -7137,7 +7137,7 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
     const x_t = try inputs.allocTensor(&.{ 256, 8 }, .bfloat16);
     const x_f32 = try inputs.allocTensor(&.{ 8, 256 }, .float32);
 
-    var scratch = try qs.Arena.init(ctx.dev, 1024 * 1024);
+    var scratch = try ctx.createArena(1024 * 1024);
     defer scratch.deinit();
 
     // 1. beginFused fuses `add -> rmsNorm` (weighted AND unweighted) into 1 launch of qs_llm_rmsnorm_residual_bf16.
@@ -7265,7 +7265,7 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
     // 8. R4 OOM safety: arena runs out at `rmsNorm` after deferred `add`; pending `add` MUST NOT be dropped.
     {
         const row_bytes = x.nbytes();
-        var tiny = try qs.Arena.init(ctx.dev, row_bytes * 4);
+        var tiny = try ctx.createArena(row_bytes * 4);
         defer tiny.deinit();
         // Fill arena so exactly one `row_bytes` allocation remains (enough for `add`, OOM on `rmsNorm`).
         while (tiny.capacity() - tiny.used() >= row_bytes * 2) {
@@ -7939,6 +7939,7 @@ test "llm preflight: every capability_only built-in is a subset of its launcher 
                         try std.testing.expect(ops_mod.rope_contract.kernels.get(.metal_fast_bf16).len > 0);
                         try std.testing.expect(ops_mod.rope_contract.kernels.get(.metal_mlx_bf16).len > 0);
                         try std.testing.expect(ops_mod.rope_contract.kernels.get(.metal_f32).len > 0);
+                        try std.testing.expect(ops_mod.rope_contract.kernels.get(.metal_mlx_f32).len > 0);
                         try expectSubset(caps.dtypes, ext_llm.rope_positions_contract.args.get(.x).dtypes);
                         try expectSubset(caps.dtypes, ops_mod.rope_contract.args.get(.x).dtypes);
                         try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
@@ -11278,6 +11279,42 @@ test "replay: binding-metadata P-W1a/P-W1b resolvePatch, Moves exact span parity
             graph.checkLiveQuiet(&.{t_handle_only}, .scheduled, .metal),
         );
     }
+}
+
+test "llm_ref.f64ToBf16: single-rounded RNE avoids double-rounding at bf16 midpoints" {
+    // 0x3e918000 is the exact midpoint between bf16 0x3e91 (16017) and 0x3e92 (16018).
+    // A value slightly below the midpoint (e.g. -0.03 f32 ULP, like L1.4 Step.rope index 1308)
+    // would double-round to 16018 via f64 -> f32 -> bf16, whereas single rounding yields 16017.
+    const mid: f64 = @as(f64, @as(f32, @bitCast(@as(u32, 0x3e91_8000))));
+    const eps_f64: f64 = 1.0e-10;
+    try std.testing.expectEqual(@as(u16, 0x3e91), qs.llm_ref.f64ToBf16(mid - eps_f64));
+    try std.testing.expectEqual(@as(u16, 0x3e92), qs.llm_ref.f64ToBf16(mid)); // exact tie -> even (0x3e92)
+    try std.testing.expectEqual(@as(u16, 0x3e92), qs.llm_ref.f64ToBf16(mid + eps_f64));
+
+    // Exact tie with even lower bit (0x3e908000 -> rounds to even 0x3e90).
+    const mid_even: f64 = @as(f64, @as(f32, @bitCast(@as(u32, 0x3e90_8000))));
+    try std.testing.expectEqual(@as(u16, 0x3e90), qs.llm_ref.f64ToBf16(mid_even - eps_f64));
+    try std.testing.expectEqual(@as(u16, 0x3e90), qs.llm_ref.f64ToBf16(mid_even));
+    try std.testing.expectEqual(@as(u16, 0x3e91), qs.llm_ref.f64ToBf16(mid_even + eps_f64));
+
+    // Negative exact ties & near-ties preserve sign and round-to-even.
+    try std.testing.expectEqual(@as(u16, 0xbe91), qs.llm_ref.f64ToBf16(-(mid - eps_f64)));
+    try std.testing.expectEqual(@as(u16, 0xbe92), qs.llm_ref.f64ToBf16(-mid));
+    try std.testing.expectEqual(@as(u16, 0xbe92), qs.llm_ref.f64ToBf16(-(mid + eps_f64)));
+
+    // Special values: +/-0, +/-Inf, overflow to Inf, NaN, smallest subnormal midpoint.
+    try std.testing.expectEqual(@as(u16, 0x0000), qs.llm_ref.f64ToBf16(0.0));
+    try std.testing.expectEqual(@as(u16, 0x8000), qs.llm_ref.f64ToBf16(-0.0));
+    try std.testing.expectEqual(@as(u16, 0x7f80), qs.llm_ref.f64ToBf16(std.math.inf(f64)));
+    try std.testing.expectEqual(@as(u16, 0xff80), qs.llm_ref.f64ToBf16(-std.math.inf(f64)));
+    try std.testing.expectEqual(@as(u16, 0x7f80), qs.llm_ref.f64ToBf16(1.0e40));
+    try std.testing.expectEqual(@as(u16, 0xff80), qs.llm_ref.f64ToBf16(-1.0e40));
+    try std.testing.expect((qs.llm_ref.f64ToBf16(std.math.nan(f64)) & 0x7fff) > 0x7f80);
+    // Smallest bf16 subnormal is 2^-133; half is 2^-134 (exact tie rounds to even 0x0000).
+    const half_sub: f64 = std.math.ldexp(@as(f64, 1.0), -134);
+    try std.testing.expectEqual(@as(u16, 0x0000), qs.llm_ref.f64ToBf16(half_sub));
+    try std.testing.expectEqual(@as(u16, 0x0001), qs.llm_ref.f64ToBf16(half_sub * 1.0001));
+    try std.testing.expectEqual(@as(u16, 0x0000), qs.llm_ref.f64ToBf16(half_sub * 0.9999));
 }
 
 test {

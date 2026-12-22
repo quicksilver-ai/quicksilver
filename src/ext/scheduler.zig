@@ -78,6 +78,10 @@ pub const DoubleBufferedScheduler = struct {
         }
     }
 
+    /// Context-free convenience constructor: attaches both ping-pong arenas to the process-wide
+    /// fallback `HoldContext`, whose fault state after `CMD_STATUS_NOT_TERMINAL` requires a
+    /// process restart to clear. Prefer `initWithContext` or `initWithHoldContext` whenever a
+    /// `Context` is in scope.
     pub fn init(dev: device.Device, arena_capacity_bytes: usize) Error!DoubleBufferedScheduler {
         return initWithHoldContext(dev, arena_capacity_bytes, hold_mod.fallbackContext());
     }

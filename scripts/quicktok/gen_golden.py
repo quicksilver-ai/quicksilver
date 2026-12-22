@@ -1,32 +1,37 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Golden parity and 100% template branch-coverage verifier for `packages/quicktok`.
+"""Golden parity and 100% template branch-coverage verifier for pure-Zig `packages/quicktok`.
 
 Fail-closed guarantees (D4/D5/D6/D8/D10):
-- Never skips on missing Python packages, missing/incompatible `libquicktok`, or missing HF files.
+- Never skips on missing Python packages, missing `quicktok-golden-driver`, or missing HF files.
 - Sweeps all 1,112,064 Unicode scalar values (0x0000..=0xD7FF, 0xE000..=0x10FFFF) unfiltered by
   Python's `unicodedata` across all pinned Apache-2.0 models (0 diffs).
 - Verifies all 4 `(add_special_tokens, encode_special_tokens)` pairs and proves raw prompt text
   cannot inject special token IDs when `encode_special_tokens=True` (D5/D6).
 - Verifies step-by-step `DecodeStream` parity (`skip_special_tokens=True/False`) across SentencePiece
   (`Metaspace`/`Strip`/`ByteFallback`/`Fuse`) and `ByteLevel` decoders.
-- Calls `libquicktok`'s `qt_normalize_chat_request` via ctypes (D10 single-owner normalizer) and
-  proves byte-exact parity against HuggingFace `transformers` `AutoTokenizer.apply_chat_template`
-  plus end-to-end `tokenize=True` double-BOS parity across all allowlisted Apache-2.0 templates.
+- Calls `packages/quicktok`'s D10 single-owner normalizer and Jinja2 template renderer via
+  `quicktok-golden-driver` (NDJSON CLI) and proves byte-exact parity against HuggingFace
+  `transformers` `AutoTokenizer.apply_chat_template` plus end-to-end `tokenize=True` double-BOS
+  parity across the 4 pinned Apache-2.0 CI golden models.
 - Enforces 100% reachable branch coverage via `coverage.py`, proving every unreached branch is
-  either a Jinja2 compiler guard or a request-layer refusal verified against `qt_normalize_chat_request`.
-- Optionally exports a manifest (`--export-zig-dir`) for Zig-side replay via `quicktok-golden-test`.
+  either a Jinja2 compiler guard or a request-layer refusal verified against `normalizeChatRequestAlloc`.
+- Optionally exports a self-contained bundle (`--export-zig-dir`) with relative model directories,
+  543 Unicode chunk SHA-256 digests, and D10 refusal cases for native 3-target replay via
+  `zig build quicktok-golden-test`.
 """
 
 from __future__ import annotations
 
 import argparse
-import ctypes
 import hashlib
 import importlib.metadata
 import json
 import os
 import re
+import shutil
+import struct
+import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -40,21 +45,11 @@ from jinja2.ext import loopcontrols
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 EXPECTED_TOKENIZERS_VER = "0.22.1"
-EXPECTED_MINIJINJA_VER = "2.24.0"
-EXPECTED_REGEX_BACKEND = "onig"
-EXPECTED_ABI_REV = 3
 EXPECTED_JINJA2_VER = "3.1.6"
 EXPECTED_MARKUPSAFE_VER = "3.0.4"
 EXPECTED_TRANSFORMERS_VER = "4.57.3"
 EXPECTED_COVERAGE_VER = "7.6.12"
 EXPECTED_HF_HUB_VER = "0.36.2"
-
-QT_OK = 0
-QT_ERR_INVALID_ARG = 1
-QT_ERR_NOT_FOUND = 6
-QT_ERR_TEMPLATE_ERROR = 10
-QT_ERR_UNSUPPORTED_FEATURE = 11
-QT_ERR_UNSUPPORTED_CONTENT_PART = 12
 
 # Pinned Apache-2.0 HuggingFace repositories and commit SHAs (D4/D8).
 MODELS = [
@@ -296,209 +291,100 @@ SPECIAL_TOKEN_KEYS = (
 FIXED_NOW_UNIX = 1700000000  # 2023-11-14T22:13:20Z
 
 
-class QtInfo(ctypes.Structure):
-    _fields_ = [
-        ("struct_size", ctypes.c_uint32),
-        ("abi_version", ctypes.c_uint32),
-        ("tokenizers_version", ctypes.c_char_p),
-        ("regex_backend", ctypes.c_char_p),
-        ("minijinja_version", ctypes.c_char_p),
-    ]
+class QtDriver:
+    """NDJSON subprocess client for `zig-out/bin/quicktok-golden-driver`."""
 
-
-class QtLib:
     def __init__(self, path: str):
-        if not os.path.isfile(path):
-            raise FileNotFoundError(f"libquicktok not found at {path}")
-        self.lib = ctypes.CDLL(path)
-        self.lib.qt_abi_version.restype = ctypes.c_uint32
-        self.lib.qt_info.argtypes = [ctypes.POINTER(QtInfo)]
-        self.lib.qt_info.restype = ctypes.c_uint32
-        self.lib.qt_last_error.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
-        self.lib.qt_last_error.restype = ctypes.c_size_t
-        self.lib.qt_tok_open_json.argtypes = [
-            ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_void_p)
-        ]
-        self.lib.qt_tok_open_json.restype = ctypes.c_uint32
-        self.lib.qt_tok_free.argtypes = [ctypes.c_void_p]
-        self.lib.qt_tok_encode.argtypes = [
-            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t,
-            ctypes.c_bool, ctypes.c_bool,
-            ctypes.POINTER(ctypes.POINTER(ctypes.c_uint32)), ctypes.POINTER(ctypes.c_size_t),
-        ]
-        self.lib.qt_tok_encode.restype = ctypes.c_uint32
-        self.lib.qt_u32_free.argtypes = [ctypes.POINTER(ctypes.c_uint32), ctypes.c_size_t]
-        self.lib.qt_bytes_free.argtypes = [ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t]
-        self.lib.qt_decode_stream_new.argtypes = [
-            ctypes.c_void_p, ctypes.c_bool, ctypes.POINTER(ctypes.c_void_p)
-        ]
-        self.lib.qt_decode_stream_new.restype = ctypes.c_uint32
-        self.lib.qt_decode_stream_step.argtypes = [
-            ctypes.c_void_p, ctypes.c_uint32,
-            ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)), ctypes.POINTER(ctypes.c_size_t),
-        ]
-        self.lib.qt_decode_stream_step.restype = ctypes.c_uint32
-        self.lib.qt_decode_stream_free.argtypes = [ctypes.c_void_p]
-        self.lib.qt_normalize_chat_request.argtypes = [
-            ctypes.c_char_p, ctypes.c_size_t,
-            ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)), ctypes.POINTER(ctypes.c_size_t),
-        ]
-        self.lib.qt_normalize_chat_request.restype = ctypes.c_uint32
-        self.lib.qt_tpl_allowlist_count.argtypes = []
-        self.lib.qt_tpl_allowlist_count.restype = ctypes.c_size_t
-        self.lib.qt_tpl_allowlist_sha256.argtypes = [ctypes.c_size_t, ctypes.c_char_p]
-        self.lib.qt_tpl_allowlist_sha256.restype = ctypes.c_uint32
-        self.lib.qt_tpl_is_allowlisted.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p]
-        self.lib.qt_tpl_is_allowlisted.restype = ctypes.c_bool
-        self.lib.qt_tpl_open.argtypes = [
-            ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t,
-            ctypes.POINTER(ctypes.c_void_p),
-        ]
-        self.lib.qt_tpl_open.restype = ctypes.c_uint32
-        self.lib.qt_tpl_render.argtypes = [
-            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t,
-            ctypes.c_int64, ctypes.c_bool,
-            ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)), ctypes.POINTER(ctypes.c_size_t),
-        ]
-        self.lib.qt_tpl_render.restype = ctypes.c_uint32
-        self.lib.qt_tpl_free.argtypes = [ctypes.c_void_p]
-
-        abi = self.lib.qt_abi_version()
-        if abi != EXPECTED_ABI_REV:
-            raise RuntimeError(f"ABI mismatch: got {abi}, expected {EXPECTED_ABI_REV}")
-        info = QtInfo(struct_size=ctypes.sizeof(QtInfo))
-        rc = self.lib.qt_info(ctypes.byref(info))
-        if rc != QT_OK:
-            raise RuntimeError(f"qt_info failed rc={rc}: {self.last_error()}")
-        if info.abi_version != EXPECTED_ABI_REV:
-            raise RuntimeError(f"qt_info abi_version mismatch: {info.abi_version}")
-        if info.tokenizers_version.decode() != EXPECTED_TOKENIZERS_VER:
-            raise RuntimeError(f"tokenizers_version mismatch: {info.tokenizers_version!r}")
-        if info.minijinja_version.decode() != EXPECTED_MINIJINJA_VER:
-            raise RuntimeError(f"minijinja_version mismatch: {info.minijinja_version!r}")
-        if info.regex_backend.decode() != EXPECTED_REGEX_BACKEND:
-            raise RuntimeError(f"regex_backend mismatch: {info.regex_backend!r}")
-
-    def last_error(self) -> str:
-        n = self.lib.qt_last_error(None, 0)
-        if n == 0:
-            return ""
-        buf = ctypes.create_string_buffer(n + 1)
-        self.lib.qt_last_error(buf, n + 1)
-        return buf.value.decode("utf-8", errors="replace")
-
-    def open_tokenizer(self, raw_bytes: bytes):
-        h = ctypes.c_void_p()
-        rc = self.lib.qt_tok_open_json(raw_bytes, len(raw_bytes), ctypes.byref(h))
-        if rc != QT_OK:
-            raise RuntimeError(f"qt_tok_open_json rc={rc}: {self.last_error()}")
-        return h
-
-    def encode(self, h, text: str, add_special: bool, encode_special: bool) -> list[int]:
-        raw = text.encode("utf-8")
-        out_p = ctypes.POINTER(ctypes.c_uint32)()
-        out_n = ctypes.c_size_t(0)
-        rc = self.lib.qt_tok_encode(
-            h, raw, len(raw), add_special, encode_special, ctypes.byref(out_p), ctypes.byref(out_n)
+        if not os.path.isfile(path) or not os.access(path, os.X_OK):
+            raise FileNotFoundError(f"quicktok-golden-driver not found or not executable at {path}")
+        self.proc = subprocess.Popen(
+            [path],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
         )
-        if rc != QT_OK:
-            raise RuntimeError(f"qt_tok_encode rc={rc}: {self.last_error()}")
-        try:
-            return [out_p[i] for i in range(out_n.value)] if out_n.value else []
-        finally:
-            self.lib.qt_u32_free(out_p, out_n.value)
 
-    def decode_stream_steps(self, h, ids: list[int], skip_special: bool) -> list[str]:
-        sh = ctypes.c_void_p()
-        rc = self.lib.qt_decode_stream_new(h, skip_special, ctypes.byref(sh))
-        if rc != QT_OK:
-            raise RuntimeError(f"qt_decode_stream_new rc={rc}: {self.last_error()}")
-        try:
-            deltas = []
-            for tid in ids:
-                out_p = ctypes.POINTER(ctypes.c_uint8)()
-                out_n = ctypes.c_size_t(0)
-                rc = self.lib.qt_decode_stream_step(sh, tid, ctypes.byref(out_p), ctypes.byref(out_n))
-                if rc != QT_OK:
-                    raise RuntimeError(f"qt_decode_stream_step rc={rc}: {self.last_error()}")
-                deltas.append(ctypes.string_at(out_p, out_n.value).decode("utf-8") if out_n.value else "")
-            return deltas
-        finally:
-            self.lib.qt_decode_stream_free(sh)
+    def close(self) -> None:
+        if self.proc.stdin:
+            self.proc.stdin.close()
+        self.proc.wait(timeout=10)
+        stderr_out = self.proc.stderr.read() if self.proc.stderr else ""
+        if self.proc.returncode != 0:
+            raise RuntimeError(f"quicktok-golden-driver exited rc={self.proc.returncode}: {stderr_out}")
 
-    def normalize_raw(self, req_obj: dict) -> tuple[int, str]:
-        raw = json.dumps(req_obj, ensure_ascii=False).encode("utf-8")
-        out_p = ctypes.POINTER(ctypes.c_uint8)()
-        out_n = ctypes.c_size_t(0)
-        rc = self.lib.qt_normalize_chat_request(raw, len(raw), ctypes.byref(out_p), ctypes.byref(out_n))
-        if rc != QT_OK:
-            return rc, self.last_error()
-        try:
-            return QT_OK, ctypes.string_at(out_p, out_n.value).decode("utf-8")
-        finally:
-            self.lib.qt_bytes_free(out_p, out_n.value)
+    def _call(self, payload: dict) -> dict:
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        self.proc.stdin.flush()
+        line = self.proc.stdout.readline()
+        if not line:
+            stderr_out = self.proc.stderr.read() if self.proc.stderr else ""
+            raise RuntimeError(f"quicktok-golden-driver closed stdout unexpectedly: {stderr_out}")
+        return json.loads(line)
+
+    def open_tokenizer(self, model_dir: str) -> None:
+        resp = self._call({"op": "open_tokenizer", "model_dir": model_dir})
+        if not resp.get("ok"):
+            raise RuntimeError(f"open_tokenizer({model_dir}) failed: {resp}")
+
+    def encode(self, text: str, add_special: bool, encode_special: bool) -> list[int]:
+        resp = self._call({
+            "op": "encode",
+            "text": text,
+            "add_special_tokens": add_special,
+            "encode_special_tokens": encode_special,
+        })
+        if not resp.get("ok"):
+            raise RuntimeError(f"encode failed: {resp}")
+        return resp["ids"]
+
+    def decode_stream_steps(self, ids: list[int], skip_special: bool) -> list[str]:
+        resp = self._call({
+            "op": "decode_stream",
+            "ids": ids,
+            "skip_special_tokens": skip_special,
+        })
+        if not resp.get("ok"):
+            raise RuntimeError(f"decode_stream failed: {resp}")
+        return resp["deltas"]
+
+    def normalize_raw(self, req_obj: dict) -> tuple[str | None, str]:
+        raw = json.dumps(req_obj, ensure_ascii=False)
+        resp = self._call({"op": "normalize", "raw_request": raw})
+        if resp.get("ok"):
+            return None, resp["normalized"]
+        return resp.get("error", "UnknownError"), resp.get("detail", "")
 
     def normalize(self, req_obj: dict) -> str:
-        rc, out = self.normalize_raw(req_obj)
-        if rc != QT_OK:
-            raise RuntimeError(f"qt_normalize_chat_request rc={rc}: {out}")
+        err, out = self.normalize_raw(req_obj)
+        if err is not None:
+            raise RuntimeError(f"normalize failed ({err}): {out}")
         return out
 
-    def allowlist_shas(self) -> list[str]:
-        count = self.lib.qt_tpl_allowlist_count()
-        if count == 0:
-            raise AssertionError("compiled libquicktok allowlist is empty")
-        shas: list[str] = []
-        seen: set[str] = set()
-        for i in range(count):
-            hex_buf = ctypes.create_string_buffer(65)
-            rc = self.lib.qt_tpl_allowlist_sha256(i, hex_buf)
-            if rc != QT_OK:
-                raise RuntimeError(f"qt_tpl_allowlist_sha256({i}) rc={rc}: {self.last_error()}")
-            s = hex_buf.raw[:64].decode("ascii")
-            if not re.fullmatch(r"[0-9a-f]{64}", s):
-                raise AssertionError(f"invalid allowlist sha256 at index {i}: {s!r}")
-            if s in seen:
-                raise AssertionError(f"duplicate allowlist sha256 at index {i}: {s}")
-            seen.add(s)
-            shas.append(s)
-        oob_buf = ctypes.create_string_buffer(65)
-        oob_rc = self.lib.qt_tpl_allowlist_sha256(count, oob_buf)
-        if oob_rc != QT_ERR_NOT_FOUND:
-            raise AssertionError(f"qt_tpl_allowlist_sha256({count}) expected QT_ERR_NOT_FOUND, got {oob_rc}")
-        return shas
+    def open_template(self, model_dir: str, variant: str | None = None) -> None:
+        resp = self._call({"op": "open_template", "model_dir": model_dir, "variant": variant})
+        if not resp.get("ok"):
+            raise RuntimeError(f"open_template({model_dir}, {variant!r}) failed: {resp}")
 
-    def is_allowlisted(self, tpl_str: str) -> tuple[bool, str]:
-        tb = tpl_str.encode("utf-8")
-        hex_buf = ctypes.create_string_buffer(65)
-        ok = self.lib.qt_tpl_is_allowlisted(tb, len(tb), hex_buf)
-        return bool(ok), hex_buf.raw[:64].decode("ascii")
+    def render_template(self, norm_json: str, now_unix: int | None = FIXED_NOW_UNIX) -> tuple[str | None, str]:
+        resp = self._call({
+            "op": "render",
+            "normalized_request": norm_json,
+            "now_unix": now_unix,
+        })
+        if resp.get("ok"):
+            return None, resp["rendered"]
+        return resp.get("error", "UnknownError"), resp.get("detail", "")
 
-    def open_template(self, tpl_str: str, special_tokens: dict):
-        tb = tpl_str.encode("utf-8")
-        sb = json.dumps(special_tokens, ensure_ascii=False).encode("utf-8")
-        h = ctypes.c_void_p()
-        rc = self.lib.qt_tpl_open(tb, len(tb), sb, len(sb), ctypes.byref(h))
-        if rc != QT_OK:
-            raise RuntimeError(f"qt_tpl_open rc={rc}: {self.last_error()}")
-        return h
 
-    def render_template(self, h, norm_json: str, now_unix: int | None = FIXED_NOW_UNIX) -> tuple[int, str]:
-        raw = norm_json.encode("utf-8")
-        out_p = ctypes.POINTER(ctypes.c_uint8)()
-        out_n = ctypes.c_size_t(0)
-        rc = self.lib.qt_tpl_render(
-            h, raw, len(raw),
-            now_unix if now_unix is not None else 0,
-            now_unix is not None,
-            ctypes.byref(out_p), ctypes.byref(out_n),
-        )
-        if rc != QT_OK:
-            return rc, self.last_error()
-        try:
-            return QT_OK, ctypes.string_at(out_p, out_n.value).decode("utf-8")
-        finally:
-            self.lib.qt_bytes_free(out_p, out_n.value)
+def hash_u32_le_hex(ids: list[int]) -> str:
+    h = hashlib.sha256()
+    if ids:
+        h.update(struct.pack(f"<{len(ids)}I", *ids))
+    return h.hexdigest()
 
 
 def verify_python_versions() -> None:
@@ -515,39 +401,32 @@ def verify_python_versions() -> None:
             raise RuntimeError(f"pinned wheel mismatch for {name}: got {actual}, expected {expected}")
 
 
-def verify_allowlist_bijection(qt: QtLib) -> None:
-    """Prove every SHA-256 in the compiled `libquicktok` allowlist has a golden entry here."""
-    found = qt.allowlist_shas()
-    rust_set = set(found)
-    golden_set = {m["sha256"] for m in MODELS}
-    if rust_set != golden_set:
-        missing_goldens = sorted(rust_set - golden_set)
-        missing_rust = sorted(golden_set - rust_set)
-        raise AssertionError(
-            f"compiled allowlist <-> MODELS sha256 mismatch: "
-            f"unverified_in_allowlist={missing_goldens}, absent_from_allowlist={missing_rust}"
-        )
-    print(f"[PASS] compiled allowlist <-> golden MODELS bijection ({len(rust_set)}/{len(rust_set)} sha256 entries)")
-
-
-def verify_d10_request_refusals(qt: QtLib) -> None:
+def verify_d10_request_refusals(qt: QtDriver) -> list[dict]:
     """Prove every D10-unreachable template branch is refused in the request layer."""
     cases = [
-        ("image_url_part", {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.invalid/a.png"}}]}]}, QT_ERR_UNSUPPORTED_CONTENT_PART),
-        ("image_part", {"messages": [{"role": "user", "content": [{"type": "image", "image": "a.png"}]}]}, QT_ERR_UNSUPPORTED_CONTENT_PART),
-        ("video_part", {"messages": [{"role": "user", "content": [{"type": "video", "video": "a.mp4"}]}]}, QT_ERR_UNSUPPORTED_CONTENT_PART),
-        ("continue_final_message", {"messages": [{"role": "user", "content": "hi"}], "continue_final_message": True}, QT_ERR_UNSUPPORTED_FEATURE),
-        ("continue_final_message_kwargs", {"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"continue_final_message": True}}, QT_ERR_UNSUPPORTED_FEATURE),
-        ("documents", {"messages": [{"role": "user", "content": "hi"}], "documents": [{"title": "d"}]}, QT_ERR_UNSUPPORTED_FEATURE),
-        ("empty_messages", {"messages": []}, QT_ERR_INVALID_ARG),
-        ("int_content", {"messages": [{"role": "user", "content": 123}]}, QT_ERR_INVALID_ARG),
-        ("malformed_tool_args", {"messages": [{"role": "assistant", "content": None, "tool_calls": [{"function": {"name": "f", "arguments": "{bad"}}]}]}, QT_ERR_INVALID_ARG),
+        ("image_url_part", {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.invalid/a.png"}}]}]}, "UnsupportedContentPart"),
+        ("image_part", {"messages": [{"role": "user", "content": [{"type": "image", "image": "a.png"}]}]}, "UnsupportedContentPart"),
+        ("video_part", {"messages": [{"role": "user", "content": [{"type": "video", "video": "a.mp4"}]}]}, "UnsupportedContentPart"),
+        ("continue_final_message", {"messages": [{"role": "user", "content": "hi"}], "continue_final_message": True}, "UnsupportedFeature"),
+        ("continue_final_message_kwargs", {"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"continue_final_message": True}}, "UnsupportedFeature"),
+        ("documents", {"messages": [{"role": "user", "content": "hi"}], "documents": [{"title": "d"}]}, "UnsupportedFeature"),
+        ("documents_kwargs", {"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"documents": [{"title": "d"}]}}, "UnsupportedFeature"),
+        ("empty_messages", {"messages": []}, "InvalidArg"),
+        ("int_content", {"messages": [{"role": "user", "content": 123}]}, "InvalidArg"),
+        ("malformed_tool_args", {"messages": [{"role": "assistant", "content": None, "tool_calls": [{"function": {"name": "f", "arguments": "{bad"}}]}]}, "InvalidArg"),
     ]
-    for cname, req, expected_rc in cases:
-        rc, diag = qt.normalize_raw(req)
-        if rc != expected_rc:
-            raise AssertionError(f"D10 refusal {cname}: expected rc={expected_rc}, got rc={rc} ({diag!r})")
-    print(f"[PASS] D10 request-layer refusals ({len(cases)}/{len(cases)} exact status codes)")
+    exported = []
+    for cname, req, expected_err in cases:
+        err, diag = qt.normalize_raw(req)
+        if err != expected_err:
+            raise AssertionError(f"D10 refusal {cname}: expected error={expected_err}, got err={err!r} ({diag!r})")
+        exported.append({
+            "name": cname,
+            "raw_request": json.dumps(req, ensure_ascii=False),
+            "expected_error": expected_err,
+        })
+    print(f"[PASS] D10 request-layer refusals ({len(cases)}/{len(cases)} exact error codes)")
+    return exported
 
 
 def fetch_model_dir(m: dict, cache_dir: str | None, offline: bool) -> str:
@@ -715,45 +594,54 @@ def build_chat_cases() -> list[tuple[str, dict]]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Verify quicktok against HF tokenizers & transformers goldens")
-    ap.add_argument("--lib", required=True, help="Path to built libquicktok.{dylib,so}")
+    ap = argparse.ArgumentParser(description="Verify pure-Zig quicktok against HF tokenizers & transformers goldens")
+    ap.add_argument("--driver", required=True, help="Path to built quicktok-golden-driver executable")
     ap.add_argument("--cache-dir", default=None, help="Optional HuggingFace cache directory")
     ap.add_argument("--offline", action="store_true", help="Require all HF files to already exist in cache")
-    ap.add_argument("--export-zig-dir", default=None, help="Write golden_manifest.json for Zig quicktok-golden-test replay")
+    ap.add_argument("--export-zig-dir", default=None, help="Write self-contained golden bundle for Zig quicktok-golden-test replay")
     args = ap.parse_args()
 
     verify_python_versions()
-    qt = QtLib(args.lib)
-    verify_allowlist_bijection(qt)
-    verify_d10_request_refusals(qt)
+    qt = QtDriver(args.driver)
+    try:
+        refusal_goldens = verify_d10_request_refusals(qt)
 
-    unicode_chunks = build_unicode_chunks()
-    chat_cases = build_chat_cases()
-    manifest_models = []
+        unicode_chunks = build_unicode_chunks()
+        chat_cases = build_chat_cases()
+        manifest_models = []
 
-    for m in MODELS:
-        print(f"\n=== {m['name']} ({m['repo_id']}@{m['revision'][:12]}) ===")
-        model_dir = fetch_model_dir(m, args.cache_dir, args.offline)
-        tok_path = os.path.join(model_dir, "tokenizer.json")
-        with open(tok_path, "rb") as f:
-            tok_bytes = f.read()
+        for m in MODELS:
+            print(f"\n=== {m['name']} ({m['repo_id']}@{m['revision'][:12]}) ===")
+            model_dir = fetch_model_dir(m, args.cache_dir, args.offline)
+            tok_path = os.path.join(model_dir, "tokenizer.json")
 
-        py_tok = tokenizers.Tokenizer.from_file(tok_path)
-        py_tok.no_truncation()
-        py_tok.no_padding()
-        qt_tok = qt.open_tokenizer(tok_bytes)
-        encode_goldens = []
-        stream_goldens = []
-        chat_goldens = []
+            py_tok = tokenizers.Tokenizer.from_file(tok_path)
+            py_tok.no_truncation()
+            py_tok.no_padding()
+            qt.open_tokenizer(model_dir)
+            encode_goldens = []
+            stream_goldens = []
+            chat_goldens = []
+            unicode_chunk_shas = []
 
-        try:
             # 1. Full 1,112,064 Unicode scalar sweep
             py_tok.encode_special_tokens = False
             for idx, chunk in enumerate(unicode_chunks):
                 py_ids = py_tok.encode(chunk, add_special_tokens=False).ids
-                qt_ids = qt.encode(qt_tok, chunk, False, False)
+                qt_ids = qt.encode(chunk, False, False)
                 if py_ids != qt_ids:
-                    raise AssertionError(f"{m['name']} unicode chunk {idx} mismatch: py={len(py_ids)} qt={len(qt_ids)}")
+                    # Find exact first differing scalar for actionable diagnostics.
+                    first_diff = ""
+                    for pos, ch in enumerate(chunk):
+                        p1 = py_tok.encode(ch, add_special_tokens=False).ids
+                        q1 = qt.encode(ch, False, False)
+                        if p1 != q1:
+                            first_diff = f" (first diff scalar U+{ord(ch):04X} at chunk[{pos}]: py={p1} qt={q1})"
+                            break
+                    raise AssertionError(
+                        f"{m['name']} unicode chunk {idx} mismatch: py={len(py_ids)} qt={len(qt_ids)}{first_diff}"
+                    )
+                unicode_chunk_shas.append(hash_u32_le_hex(qt_ids))
             print(f"  [PASS] 1,112,064 Unicode scalar sweep ({len(unicode_chunks)} chunks, 0 diffs)")
 
             # 2. All 4 (add_special_tokens, encode_special_tokens) pairs + prompt injection check
@@ -769,7 +657,7 @@ def main() -> int:
                     py_tok.encode_special_tokens = enc_sp
                     for probe in special_probes:
                         py_ids = py_tok.encode(probe, add_special_tokens=add_sp).ids
-                        qt_ids = qt.encode(qt_tok, probe, add_sp, enc_sp)
+                        qt_ids = qt.encode(probe, add_sp, enc_sp)
                         if py_ids != qt_ids:
                             raise AssertionError(
                                 f"{m['name']} mode ({add_sp},{enc_sp}) mismatch on {probe!r}: py={py_ids} qt={qt_ids}"
@@ -783,12 +671,12 @@ def main() -> int:
 
             # Explicit D5/D6 raw-prompt injection assertion:
             inj_text = f"raw {m['injection_token']} prompt"
-            inj_ids_blocked = qt.encode(qt_tok, inj_text, True, True)
+            inj_ids_blocked = qt.encode(inj_text, True, True)
             if m["injection_token_id"] in inj_ids_blocked:
                 raise AssertionError(
                     f"{m['name']} encode_special_tokens=True leaked special token ID {m['injection_token_id']}: {inj_ids_blocked}"
                 )
-            inj_ids_matched = qt.encode(qt_tok, inj_text, False, False)
+            inj_ids_matched = qt.encode(inj_text, False, False)
             if m["injection_token_id"] not in inj_ids_matched:
                 raise AssertionError(
                     f"{m['name']} encode_special_tokens=False failed to match special token ID {m['injection_token_id']}: {inj_ids_matched}"
@@ -806,7 +694,7 @@ def main() -> int:
                     ids = py_tok.encode(sample, add_special_tokens=True).ids
                     py_ds = tokenizers.decoders.DecodeStream(skip_special_tokens=skip_sp)
                     py_deltas = [(py_ds.step(py_tok, tid) or "") for tid in ids]
-                    qt_deltas = qt.decode_stream_steps(qt_tok, ids, skip_sp)
+                    qt_deltas = qt.decode_stream_steps(ids, skip_sp)
                     if py_deltas != qt_deltas:
                         raise AssertionError(
                             f"{m['name']} DecodeStream(skip={skip_sp}) mismatch on {sample!r}:\n  py={py_deltas}\n  qt={qt_deltas}"
@@ -818,7 +706,7 @@ def main() -> int:
                     })
             print("  [PASS] DecodeStream step-by-step parity (skip_special=True/False, 0 diffs)")
 
-            # 4. Chat template allowlist, transformers parity, double-BOS check, and 100% branch coverage
+            # 4. Chat template transformers parity, double-BOS check, and 100% branch coverage
             if m["template_file"]:
                 with open(os.path.join(model_dir, m["template_file"]), encoding="utf-8") as f:
                     tpl_str = f.read()
@@ -829,12 +717,9 @@ def main() -> int:
             sha = hashlib.sha256(tpl_str.encode("utf-8")).hexdigest()
             if sha != m["sha256"]:
                 raise AssertionError(f"{m['name']} template sha256 mismatch: {sha} != {m['sha256']}")
-            allow_ok, qt_sha = qt.is_allowlisted(tpl_str)
-            if not allow_ok or qt_sha != m["sha256"]:
-                raise AssertionError(f"{m['name']} qt_tpl_is_allowlisted mismatch: ok={allow_ok} sha={qt_sha}")
 
             special_tokens = load_special_tokens(model_dir)
-            qt_tpl = qt.open_template(tpl_str, special_tokens)
+            qt.open_template(model_dir, None)
             hf_tok = transformers.AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
             for sp_k, sp_v in hf_tok.special_tokens_map.items():
                 if sp_k in SPECIAL_TOKEN_KEYS and isinstance(sp_v, str) and sp_v:
@@ -851,179 +736,186 @@ def main() -> int:
             env.globals["strftime_now"] = lambda fmt: datetime.fromtimestamp(FIXED_NOW_UNIX, tz=timezone.utc).strftime(fmt)
             py_src = env.compile(tpl_str, raw=True)
 
-            try:
-                with tempfile.TemporaryDirectory() as td:
-                    py_file = os.path.join(td, f"{m['name']}_tpl.py")
-                    with open(py_file, "w", encoding="utf-8") as f:
-                        f.write(py_src)
+            with tempfile.TemporaryDirectory() as td:
+                py_file = os.path.join(td, f"{m['name']}_tpl.py")
+                with open(py_file, "w", encoding="utf-8") as f:
+                    f.write(py_src)
 
-                    cov = coverage.Coverage(branch=True, include=[py_file], data_file=None)
-                    cov.start()
-                    code = compile(py_src, py_file, "exec")
-                    cov_tpl = jinja2.Template.from_code(env, code, env.make_globals(None), None)
+                cov = coverage.Coverage(branch=True, include=[py_file], data_file=None)
+                cov.start()
+                code = compile(py_src, py_file, "exec")
+                cov_tpl = jinja2.Template.from_code(env, code, env.make_globals(None), None)
 
-                    actual_error_cases: set[str] = set()
-                    for cname, raw_req in chat_cases:
-                        norm_json = qt.normalize(raw_req)
-                        norm_obj = json.loads(norm_json)
-                        msgs = norm_obj["messages"]
-                        add_gen = norm_obj["add_generation_prompt"]
-                        tools = norm_obj.get("tools")
-                        kwargs = dict(norm_obj.get("chat_template_kwargs") or {})
+                actual_error_cases: set[str] = set()
+                for cname, raw_req in chat_cases:
+                    norm_json = qt.normalize(raw_req)
+                    norm_obj = json.loads(norm_json)
+                    msgs = norm_obj["messages"]
+                    add_gen = norm_obj["add_generation_prompt"]
+                    tools = norm_obj.get("tools")
+                    kwargs = dict(norm_obj.get("chat_template_kwargs") or {})
 
-                        qt_rc, qt_out = qt.render_template(qt_tpl, norm_json, FIXED_NOW_UNIX)
+                    qt_err, qt_out = qt.render_template(norm_json, FIXED_NOW_UNIX)
 
-                        try:
-                            hf_out = hf_tok.apply_chat_template(
-                                msgs,
-                                tools=tools,
-                                tokenize=False,
-                                add_generation_prompt=add_gen,
-                                **kwargs,
+                    try:
+                        hf_out = hf_tok.apply_chat_template(
+                            msgs,
+                            tools=tools,
+                            tokenize=False,
+                            add_generation_prompt=add_gen,
+                            **kwargs,
+                        )
+                        hf_err = None
+                    except Exception as e:
+                        hf_out = None
+                        hf_err = str(e)
+
+                    ctx = dict(special_tokens)
+                    ctx.update(kwargs)
+                    ctx["messages"] = msgs
+                    ctx["add_generation_prompt"] = add_gen
+                    if tools is not None:
+                        ctx["tools"] = tools
+                    try:
+                        cov_out = cov_tpl.render(**ctx)
+                        cov_err = None
+                    except Exception as e:
+                        cov_out = None
+                        cov_err = str(e)
+
+                    if hf_err is not None:
+                        actual_error_cases.add(cname)
+                        if cov_err is None:
+                            raise AssertionError(
+                                f"{m['name']} case {cname}: transformers raised {hf_err!r} but coverage template succeeded"
                             )
-                            hf_err = None
-                        except Exception as e:
-                            hf_out = None
-                            hf_err = str(e)
+                        if qt_err != "TemplateError":
+                            raise AssertionError(
+                                f"{m['name']} case {cname}: transformers raised {hf_err!r} but quicktok returned err={qt_err!r} ({qt_out!r})"
+                            )
+                        chat_goldens.append({
+                            "name": cname,
+                            "raw_request": json.dumps(raw_req, ensure_ascii=False),
+                            "expect_error": True,
+                        })
+                    else:
+                        if cov_err is not None:
+                            raise AssertionError(
+                                f"{m['name']} case {cname}: coverage template raised {cov_err!r} while transformers succeeded"
+                            )
+                        if cov_out != hf_out:
+                            raise AssertionError(
+                                f"{m['name']} case {cname}: coverage template output differs from transformers:\n"
+                                f"  HF:  {hf_out!r}\n  COV: {cov_out!r}"
+                            )
+                        if qt_err is not None:
+                            raise AssertionError(
+                                f"{m['name']} case {cname}: quicktok failed err={qt_err!r} ({qt_out!r}) while transformers succeeded"
+                            )
+                        if qt_out != hf_out:
+                            raise AssertionError(
+                                f"{m['name']} case {cname} DIFF:\n  HF: {hf_out!r}\n  QT: {qt_out!r}"
+                            )
+                        hf_ids = list(hf_tok.apply_chat_template(
+                            msgs,
+                            tools=tools,
+                            tokenize=True,
+                            add_generation_prompt=add_gen,
+                            **kwargs,
+                        ))
+                        qt_e2e_ids = qt.encode(qt_out, False, False)
+                        if hf_ids != qt_e2e_ids:
+                            raise AssertionError(
+                                f"{m['name']} case {cname} end-to-end tokenize/double-BOS diff: hf={hf_ids[:8]} qt={qt_e2e_ids[:8]}"
+                            )
+                        chat_goldens.append({
+                            "name": cname,
+                            "raw_request": json.dumps(raw_req, ensure_ascii=False),
+                            "expect_error": False,
+                            "rendered": qt_out,
+                            "token_ids": qt_e2e_ids,
+                        })
 
-                        ctx = dict(special_tokens)
-                        ctx.update(kwargs)
-                        ctx["messages"] = msgs
-                        ctx["add_generation_prompt"] = add_gen
-                        if tools is not None:
-                            ctx["tools"] = tools
-                        try:
-                            cov_out = cov_tpl.render(**ctx)
-                            cov_err = None
-                        except Exception as e:
-                            cov_out = None
-                            cov_err = str(e)
-
-                        if hf_err is not None:
-                            actual_error_cases.add(cname)
-                            if cov_err is None:
-                                raise AssertionError(
-                                    f"{m['name']} case {cname}: transformers raised {hf_err!r} but coverage template succeeded"
-                                )
-                            if qt_rc != QT_ERR_TEMPLATE_ERROR:
-                                raise AssertionError(
-                                    f"{m['name']} case {cname}: transformers raised {hf_err!r} but quicktok returned rc={qt_rc}"
-                                )
-                            chat_goldens.append({
-                                "name": cname,
-                                "raw_request": json.dumps(raw_req, ensure_ascii=False),
-                                "expect_error": True,
-                            })
-                        else:
-                            if cov_err is not None:
-                                raise AssertionError(
-                                    f"{m['name']} case {cname}: coverage template raised {cov_err!r} while transformers succeeded"
-                                )
-                            if cov_out != hf_out:
-                                raise AssertionError(
-                                    f"{m['name']} case {cname}: coverage template output differs from transformers:\n"
-                                    f"  HF:  {hf_out!r}\n  COV: {cov_out!r}"
-                                )
-                            if qt_rc != QT_OK:
-                                raise AssertionError(
-                                    f"{m['name']} case {cname}: quicktok failed rc={qt_rc} ({qt_out!r}) while transformers succeeded"
-                                )
-                            if qt_out != hf_out:
-                                raise AssertionError(
-                                    f"{m['name']} case {cname} DIFF:\n  HF: {hf_out!r}\n  QT: {qt_out!r}"
-                                )
-                            hf_ids = list(hf_tok.apply_chat_template(
-                                msgs,
-                                tools=tools,
-                                tokenize=True,
-                                add_generation_prompt=add_gen,
-                                **kwargs,
-                            ))
-                            qt_e2e_ids = qt.encode(qt_tok, qt_out, False, False)
-                            if hf_ids != qt_e2e_ids:
-                                raise AssertionError(
-                                    f"{m['name']} case {cname} end-to-end tokenize/double-BOS diff: hf={hf_ids[:8]} qt={qt_e2e_ids[:8]}"
-                                )
-                            chat_goldens.append({
-                                "name": cname,
-                                "raw_request": json.dumps(raw_req, ensure_ascii=False),
-                                "expect_error": False,
-                                "rendered": qt_out,
-                                "token_ids": qt_e2e_ids,
-                            })
-
-                    if actual_error_cases != m["expected_error_cases"]:
-                        raise AssertionError(
-                            f"{m['name']} error-case set mismatch: "
-                            f"actual={sorted(actual_error_cases)} expected={sorted(m['expected_error_cases'])}"
-                        )
-
-                    cov.stop()
-                    analysis = cov._analyze(py_file)
-                    py_lines = py_src.splitlines()
-                    observed_missing_branches = frozenset(
-                        (
-                            ln,
-                            py_lines[ln - 1].strip() if 0 < ln <= len(py_lines) else "",
-                            tuple(sorted(arcs)),
-                        )
-                        for ln, arcs in analysis.missing_branch_arcs().items()
+                if actual_error_cases != m["expected_error_cases"]:
+                    raise AssertionError(
+                        f"{m['name']} error-case set mismatch: "
+                        f"actual={sorted(actual_error_cases)} expected={sorted(m['expected_error_cases'])}"
                     )
-                    expected_missing_branches = m["expected_missing_branches"]
-                    if observed_missing_branches != expected_missing_branches:
-                        extra = sorted(observed_missing_branches - expected_missing_branches)
-                        stale = sorted(expected_missing_branches - observed_missing_branches)
-                        raise AssertionError(
-                            f"{m['name']} branch coverage mismatch:\n"
-                            f"  unreached_not_excused={extra}\n"
-                            f"  stale_excuses_now_reached={stale}"
-                        )
-                    observed_missing_lines = frozenset(
-                        (
-                            ln,
-                            py_lines[ln - 1].strip() if 0 < ln <= len(py_lines) else "",
-                        )
-                        for ln in analysis.missing
+
+                cov.stop()
+                analysis = cov._analyze(py_file)
+                py_lines = py_src.splitlines()
+                observed_missing_branches = frozenset(
+                    (
+                        ln,
+                        py_lines[ln - 1].strip() if 0 < ln <= len(py_lines) else "",
+                        tuple(sorted(arcs)),
                     )
-                    expected_missing_lines = m["expected_missing_lines"]
-                    if observed_missing_lines != expected_missing_lines:
-                        extra = sorted(observed_missing_lines - expected_missing_lines)
-                        stale = sorted(expected_missing_lines - observed_missing_lines)
-                        raise AssertionError(
-                            f"{m['name']} line coverage mismatch:\n"
-                            f"  unexecuted_not_excused={extra}\n"
-                            f"  stale_line_excuses_now_executed={stale}"
-                        )
-                    print(
-                        f"  [PASS] {len(chat_cases)}/{len(chat_cases)} transformers.apply_chat_template byte-exact + "
-                        f"coverage render parity + double-BOS 0 diffs + exact error set ({len(actual_error_cases)}) + "
-                        f"100% reachable branch+line coverage "
-                        f"({len(observed_missing_branches)} exact branch guards, {len(observed_missing_lines)} exact line guards)"
+                    for ln, arcs in analysis.missing_branch_arcs().items()
+                )
+                expected_missing_branches = m["expected_missing_branches"]
+                if observed_missing_branches != expected_missing_branches:
+                    extra = sorted(observed_missing_branches - expected_missing_branches)
+                    stale = sorted(expected_missing_branches - observed_missing_branches)
+                    raise AssertionError(
+                        f"{m['name']} branch coverage mismatch:\n"
+                        f"  unreached_not_excused={extra}\n"
+                        f"  stale_excuses_now_reached={stale}"
                     )
-            finally:
-                qt.lib.qt_tpl_free(qt_tpl)
-        finally:
-            qt.lib.qt_tok_free(qt_tok)
+                observed_missing_lines = frozenset(
+                    (
+                        ln,
+                        py_lines[ln - 1].strip() if 0 < ln <= len(py_lines) else "",
+                    )
+                    for ln in analysis.missing
+                )
+                expected_missing_lines = m["expected_missing_lines"]
+                if observed_missing_lines != expected_missing_lines:
+                    extra = sorted(observed_missing_lines - expected_missing_lines)
+                    stale = sorted(expected_missing_lines - observed_missing_lines)
+                    raise AssertionError(
+                        f"{m['name']} line coverage mismatch:\n"
+                        f"  unexecuted_not_excused={extra}\n"
+                        f"  stale_line_excuses_now_executed={stale}"
+                    )
+                print(
+                    f"  [PASS] {len(chat_cases)}/{len(chat_cases)} transformers.apply_chat_template byte-exact + "
+                    f"coverage render parity + double-BOS 0 diffs + exact error set ({len(actual_error_cases)}) + "
+                    f"100% reachable branch+line coverage "
+                    f"({len(observed_missing_branches)} exact branch guards, {len(observed_missing_lines)} exact line guards)"
+                )
 
-        manifest_models.append({
-            "name": m["name"],
-            "model_dir": model_dir,
-            "sha256": m["sha256"],
-            "now_unix": FIXED_NOW_UNIX,
-            "encode_cases": encode_goldens,
-            "decode_stream_cases": stream_goldens,
-            "chat_cases": chat_goldens,
-        })
+            exported_model_dir = model_dir
+            if args.export_zig_dir:
+                rel_dir = os.path.join("models", m["name"])
+                dst_dir = os.path.join(args.export_zig_dir, rel_dir)
+                os.makedirs(dst_dir, exist_ok=True)
+                for fname in m["files"]:
+                    shutil.copy2(os.path.join(model_dir, fname), os.path.join(dst_dir, fname))
+                exported_model_dir = rel_dir
 
-    if args.export_zig_dir:
-        os.makedirs(args.export_zig_dir, exist_ok=True)
-        out_path = os.path.join(args.export_zig_dir, "golden_manifest.json")
-        with open(out_path, "w", encoding="utf-8") as f:
-            json.dump({"models": manifest_models}, f, ensure_ascii=False)
-        print(f"\nWrote Zig golden manifest: {out_path}")
+            manifest_models.append({
+                "name": m["name"],
+                "model_dir": exported_model_dir,
+                "sha256": m["sha256"],
+                "now_unix": FIXED_NOW_UNIX,
+                "encode_cases": encode_goldens,
+                "decode_stream_cases": stream_goldens,
+                "chat_cases": chat_goldens,
+                "unicode_chunk_sha256s": unicode_chunk_shas,
+            })
 
-    print("\nALL QUICKTOK GOLDEN CHECKS PASSED")
-    return 0
+        if args.export_zig_dir:
+            os.makedirs(args.export_zig_dir, exist_ok=True)
+            out_path = os.path.join(args.export_zig_dir, "golden_manifest.json")
+            with open(out_path, "w", encoding="utf-8") as f:
+                json.dump({"models": manifest_models, "refusal_cases": refusal_goldens}, f, ensure_ascii=False)
+            print(f"\nWrote Zig golden bundle: {out_path}")
+
+        print("\nALL QUICKTOK GOLDEN CHECKS PASSED")
+        return 0
+    finally:
+        qt.close()
 
 
 if __name__ == "__main__":

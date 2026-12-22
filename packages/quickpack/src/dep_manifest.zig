@@ -53,16 +53,29 @@ pub fn loadDepEntrypoint(
     dir: ?*const store.Dir,
     endpoint: []const u8,
 ) !?manifest.EntrypointSpec {
+    return loadDepEntrypointForOs(allocator, io, dep_opt, dir, endpoint, null);
+}
+
+/// Resolves an entrypoint for `endpoint` and expands `{ext}` in `library` for `os_name`
+/// (`null` selects the host OS dynamic library suffix via `std.Target.dynamicLibSuffix`).
+pub fn loadDepEntrypointForOs(
+    allocator: Allocator,
+    io: std.Io,
+    dep_opt: ?*const manifest.DepSpec,
+    dir: ?*const store.Dir,
+    endpoint: []const u8,
+    os_name: ?[]const u8,
+) !?manifest.EntrypointSpec {
     if (manifest.resolveDepEntrypointWithSource(dep_opt, null, endpoint)) |resolved| {
         if (resolved.source == .consumer_specific) {
-            return try resolved.spec.clone(allocator);
+            return try resolved.spec.cloneResolved(allocator, os_name);
         }
     }
     var pkg_m_opt = if (dir) |d_h| try loadDepManifest(allocator, io, d_h) else null;
     defer if (pkg_m_opt) |*pm| pm.deinit();
     const pkg_ptr: ?*const manifest.Manifest = if (pkg_m_opt) |*pm| pm else null;
     const resolved = manifest.resolveDepEntrypoint(dep_opt, pkg_ptr, endpoint) orelse return null;
-    return try resolved.clone(allocator);
+    return try resolved.cloneResolved(allocator, os_name);
 }
 
 /// Path-string form used by tests and by non-store source directories.

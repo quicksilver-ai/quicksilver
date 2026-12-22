@@ -21,7 +21,7 @@ openssl req -x509 -newkey rsa:2048 -keyout "$TMP/key.pem" -out "$TMP/cert.pem" \
   -days 1 -nodes -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1" >/dev/null 2>&1
 
 PAYLOAD="$TMP/payload.bin"
-python3 - "$PAYLOAD" <<'PY'
+qs_run_python_block python3 - "$PAYLOAD" <<'PY'
 import sys
 with open(sys.argv[1], "wb") as fh:
     fh.write(b"quicksilver-pinned-archive-payload\n" * 200)
@@ -704,7 +704,7 @@ wf_case() {
   mkdir -p "$dir/workflows"
   cat > "$dir/workflows/w.yml" <<YAML
 name: Case
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -975,6 +975,18 @@ if [ "$HOST_KEY" = "Darwin-arm64" ]; then
     fail "F07h --verify metal-toolchain returns exit 3 when absent" "rc=$rc7h out=$out7h"
   fi
 
+  NO_XCRUN_BIN="$TMP/no-xcrun-bin"
+  mkdir -p "$NO_XCRUN_BIN"
+  ln -s "$(command -v uname)" "$NO_XCRUN_BIN/uname"
+  ln -s "$(command -v dirname)" "$NO_XCRUN_BIN/dirname"
+  rc7h2=0
+  out7h2="$(env -u CI -u DEVELOPER_DIR PATH="$NO_XCRUN_BIN" /bin/bash "$FETCH" --verify metal-toolchain 2>&1)" || rc7h2=$?
+  if [ "$rc7h2" -eq 3 ] && grep -Fq "xcrun not found on PATH" <<< "$out7h2"; then
+    pass "F07h2 --verify metal-toolchain returns exit 3 when xcrun is not on PATH"
+  else
+    fail "F07h2 --verify metal-toolchain returns exit 3 when xcrun missing" "rc=$rc7h2 out=$out7h2"
+  fi
+
   XB_SENTINEL="$TMP/xcodebuild-called"
   make_fake_xcode() {
     local apps_dir="$1" app_name="$2" mver="$3" sver="$4"
@@ -1064,6 +1076,17 @@ SH
     fail "P1 discovery picks admitted pair" "rc=$p1_rc out=$p1_out exp=$p1_exp env=$(cat "$P1_GH_ENV") err=$(cat "$TMP/p1.err" 2>/dev/null)"
   fi
 
+  P1B_GH_ENV="$TMP/p1b-gh-env"
+  : > "$P1B_GH_ENV"
+  rm -f "$XB_SENTINEL"
+  p1b_rc=0
+  p1b_out="$(env -u DEVELOPER_DIR CI=1 GITHUB_ENV="$P1B_GH_ENV" PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P1/fetch-pinned.sh" --verify metal-toolchain 2>"$TMP/p1b.err")" || p1b_rc=$?
+  if [ "$p1b_rc" -eq 0 ] && [ "$p1b_out" = "$p1_exp" ] && grep -Fqx "DEVELOPER_DIR=$P1_X_REAL" "$P1B_GH_ENV" && [ ! -e "$XB_SENTINEL" ]; then
+    pass "P1b discovery selects admitted pair and exports DEVELOPER_DIR under CI=1"
+  else
+    fail "P1b discovery under CI=1" "rc=$p1b_rc out=$p1b_out exp=$p1_exp env=$(cat "$P1B_GH_ENV") err=$(cat "$TMP/p1b.err" 2>/dev/null)"
+  fi
+
   P2_APPS="$TMP/p2-apps"
   mkdir -p "$P2_APPS"
   make_fake_xcode "$P2_APPS" "Xcode_BadComp.app" "32023.864" "27.2"
@@ -1071,13 +1094,15 @@ SH
   FX_P2="$(make_pins_fixture p2-disc)"
   printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t%s\t32023.921@27.2,32023.922@27.2\n' \
     "$HOST_KEY" "$P2_APPS" > "$FX_P2/pins.tsv"
+  P2_GH_ENV="$TMP/p2-gh-env"
+  : > "$P2_GH_ENV"
   rm -f "$XB_SENTINEL"
   p2_rc=0
-  p2_out="$(env -u DEVELOPER_DIR CI=true PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P2/fetch-pinned.sh" --verify metal-toolchain 2>&1)" || p2_rc=$?
-  if [ "$p2_rc" -eq 1 ] && grep -Fq "32023.864@27.2" <<< "$p2_out" && grep -Fq "32023.921@26.0" <<< "$p2_out" && [ ! -e "$XB_SENTINEL" ]; then
-    pass "P2 discovery refuses unadmitted compiler and unadmitted SDK, listing both found pairs without calling xcodebuild"
+  p2_out="$(env -u DEVELOPER_DIR CI=true GITHUB_ENV="$P2_GH_ENV" PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P2/fetch-pinned.sh" --verify metal-toolchain 2>&1)" || p2_rc=$?
+  if [ "$p2_rc" -eq 1 ] && grep -Fq "32023.864@27.2" <<< "$p2_out" && grep -Fq "32023.921@26.0" <<< "$p2_out" && [ ! -e "$XB_SENTINEL" ] && [ ! -s "$P2_GH_ENV" ]; then
+    pass "P2 discovery refuses unadmitted compiler and unadmitted SDK, leaving GITHUB_ENV empty and without calling xcodebuild"
   else
-    fail "P2 discovery refuses unadmitted pairs and lists all found" "rc=$p2_rc sentinel=$(test -e "$XB_SENTINEL" && echo yes || echo no) out=$p2_out"
+    fail "P2 discovery refuses unadmitted pairs and lists all found" "rc=$p2_rc sentinel=$(test -e "$XB_SENTINEL" && echo yes || echo no) env=$(cat "$P2_GH_ENV") out=$p2_out"
   fi
 
   P2B_APPS="$TMP/p2b-apps"
@@ -1086,13 +1111,15 @@ SH
   FX_P2B="$(make_pins_fixture p2b-disc)"
   printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t%s\t32023.921@27.2,32023.922@27.2\n' \
     "$HOST_KEY" "$P2B_APPS" > "$FX_P2B/pins.tsv"
+  P2B_GH_ENV="$TMP/p2b-gh-env"
+  : > "$P2B_GH_ENV"
   rm -f "$XB_SENTINEL"
   p2b_rc=0
-  p2b_out="$(env -u DEVELOPER_DIR CI=true PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P2B/fetch-pinned.sh" --verify metal-toolchain 2>&1)" || p2b_rc=$?
-  if [ "$p2b_rc" -eq 1 ] && grep -Fq "absent@26.0" <<< "$p2b_out" && [ ! -e "$XB_SENTINEL" ]; then
-    pass "P2b absent Metal toolchain on unadmitted SDK 26.0 is refused without calling xcodebuild"
+  p2b_out="$(env -u DEVELOPER_DIR CI=true GITHUB_ENV="$P2B_GH_ENV" PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P2B/fetch-pinned.sh" --verify metal-toolchain 2>&1)" || p2b_rc=$?
+  if [ "$p2b_rc" -eq 1 ] && grep -Fq "absent@26.0" <<< "$p2b_out" && [ ! -e "$XB_SENTINEL" ] && [ ! -s "$P2B_GH_ENV" ]; then
+    pass "P2b absent Metal toolchain on unadmitted SDK 26.0 is refused without calling xcodebuild or writing GITHUB_ENV"
   else
-    fail "P2b absent toolchain on unadmitted SDK must not download" "rc=$p2b_rc sentinel=$(test -e "$XB_SENTINEL" && echo yes || echo no) out=$p2b_out"
+    fail "P2b absent toolchain on unadmitted SDK must not download" "rc=$p2b_rc sentinel=$(test -e "$XB_SENTINEL" && echo yes || echo no) env=$(cat "$P2B_GH_ENV") out=$p2b_out"
   fi
 
   P2C_APPS="$TMP/p2c-apps"
@@ -1102,13 +1129,15 @@ SH
   FX_P2C="$(make_pins_fixture p2c-disc)"
   printf 'name\thost\tkind\tsource\tpin\nmetal-toolchain\t%s\txcode-metal-toolchain\t%s\t32023.921@27.2,32023.922@27.2\n' \
     "$HOST_KEY" "$P2C_APPS" > "$FX_P2C/pins.tsv"
+  P2C_GH_ENV="$TMP/p2c-gh-env"
+  : > "$P2C_GH_ENV"
   p2c_rc=0
-  p2c_out="$(DEVELOPER_DIR="$P2_APPS/Xcode_BadSdk.app/Contents/Developer" CI=true PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P2C/fetch-pinned.sh" --verify metal-toolchain 2>&1)" || p2c_rc=$?
+  p2c_out="$(DEVELOPER_DIR="$P2_APPS/Xcode_BadSdk.app/Contents/Developer" CI=true GITHUB_ENV="$P2C_GH_ENV" PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P2C/fetch-pinned.sh" --verify metal-toolchain 2>&1)" || p2c_rc=$?
   if [ "$p2c_rc" -eq 1 ] && grep -Fq "missing required sibling metal-objcopy" <<< "$p2c_out" \
-     && grep -Fq "exported DEVELOPER_DIR" <<< "$p2c_out" && grep -Fq "32023.921@26.0" <<< "$p2c_out"; then
-    pass "P2c refusal preserves sibling failure reason and lists rejected exported DEVELOPER_DIR"
+     && grep -Fq "exported DEVELOPER_DIR" <<< "$p2c_out" && grep -Fq "32023.921@26.0" <<< "$p2c_out" && [ ! -s "$P2C_GH_ENV" ]; then
+    pass "P2c refusal preserves sibling failure reason, lists rejected exported DEVELOPER_DIR, and leaves GITHUB_ENV empty"
   else
-    fail "P2c refusal diagnostics" "rc=$p2c_rc out=$p2c_out"
+    fail "P2c refusal diagnostics" "rc=$p2c_rc env=$(cat "$P2C_GH_ENV") out=$p2c_out"
   fi
 
   P3_APPS="$TMP/p3-apps"
@@ -1143,10 +1172,10 @@ SH
   p3d_keep_out="$(DEVELOPER_DIR="$P3_ALT_REAL" CI=true GITHUB_ENV="$P3D_VO_GH_ENV" PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P3/fetch-pinned.sh" --verify-only metal-toolchain 2>"$TMP/p3dk.err")" || true
   p3d_keep_f6="$(printf '%s' "$p3d_keep_out" | awk -F'\t' '{print $6}')"
   p3d_bad_comp="$P2_APPS/Xcode_BadComp.app/Contents/Developer"
-  p3d_fall_out="$(DEVELOPER_DIR="$p3d_bad_comp" CI=true PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P3/fetch-pinned.sh" --verify-only metal-toolchain 2>"$TMP/p3df.err")" || true
+  p3d_fall_out="$(DEVELOPER_DIR="$p3d_bad_comp" CI=true GITHUB_ENV="$P3D_VO_GH_ENV" PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P3/fetch-pinned.sh" --verify-only metal-toolchain 2>"$TMP/p3df.err")" || true
   p3d_fall_f6="$(printf '%s' "$p3d_fall_out" | awk -F'\t' '{print $6}')"
   p3d_bad_sdk="$P2_APPS/Xcode_BadSdk.app/Contents/Developer"
-  p3d_sdk_out="$(DEVELOPER_DIR="$p3d_bad_sdk" CI=true PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P3/fetch-pinned.sh" --verify-only metal-toolchain 2>"$TMP/p3ds.err")" || true
+  p3d_sdk_out="$(DEVELOPER_DIR="$p3d_bad_sdk" CI=true GITHUB_ENV="$P3D_VO_GH_ENV" PATH="$DISC_BIN:/usr/bin:/bin" bash "$FX_P3/fetch-pinned.sh" --verify-only metal-toolchain 2>"$TMP/p3ds.err")" || true
   p3d_sdk_f6="$(printf '%s' "$p3d_sdk_out" | awk -F'\t' '{print $6}')"
   if [ "$p3d_keep_f6" = "$P3_ALT_REAL" ] && [ ! -s "$P3D_VO_GH_ENV" ] && [ "$p3d_fall_f6" = "$P3_WIN_REAL" ] && [ "$p3d_sdk_f6" = "$P3_WIN_REAL" ] \
      && grep -Fq "ignoring exported DEVELOPER_DIR" "$TMP/p3ds.err"; then
@@ -1434,6 +1463,17 @@ check_wf_fail "F07k4 --verify on archive pin refused" "$d_zig_ver" 'expected "xc
 d_metal_bare="$(wf_case fetch-metal-bare '          bash scripts/ci/fetch-pinned.sh metal-toolchain' macos-15)"
 check_wf_fail "F07k5 bare metal-toolchain without --verify refused by workflow checker" "$d_metal_bare" 'expected "archive"'
 expect_fetch_refused "F07k6 bare metal-toolchain without --verify refused by fetch-pinned.sh" "$FETCH" "requires --verify" metal-toolchain
+
+rc7k7a=0
+out7k7a="$(bash "$FETCH" --verify zig 2>&1)" || rc7k7a=$?
+rc7k7b=0
+out7k7b="$(bash "$FETCH" --verify-only zig 2>&1)" || rc7k7b=$?
+if [ "$rc7k7a" -eq 2 ] && grep -Fq "only supported for xcode-metal-toolchain pins" <<< "$out7k7a" \
+   && [ "$rc7k7b" -eq 2 ] && grep -Fq "only supported for xcode-metal-toolchain pins" <<< "$out7k7b"; then
+  pass "F07k7 --verify and --verify-only on archive pin refused by fetch-pinned.sh with rc=2"
+else
+  fail "F07k7 --verify/--verify-only on archive pin must exit 2" "rc_a=$rc7k7a out_a=$out7k7a rc_b=$rc7k7b out_b=$out7k7b"
+fi
 
 echo "CI fetch-pinned checks: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]

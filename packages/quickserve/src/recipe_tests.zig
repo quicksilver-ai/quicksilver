@@ -1832,3 +1832,218 @@ test "S5 (#825): every shipped recipe in recipes/<backend>/ loads in qsrv with p
         try std.testing.expectEqualStrings("", res.options_json);
     }
 }
+
+test "#987: serve.engine_options resolves only explicit ./ or ../ prefixes (no key-suffix guessing) and recipe show prints canonical absolute path" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/recipes/metal/cachedir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/recipes/metal/draft.bin", .data = "draft" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/recipes/shared.bin", .data = "shared" });
+    try tmp.dir.symLink(io, "draft.bin", "proj/recipes/metal/link.bin", .{});
+
+    const recipe_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/proj/recipes/metal/apple10.yaml", .{&tmp.sub_path});
+    defer gpa.free(recipe_path);
+
+    // 1. Key-suffix guessing removed: bare strings under *_path/*_file/*_dir/path/file pass through verbatim.
+    {
+        const yaml =
+            \\serve:
+            \\  engine_options:
+            \\    cache_dir: memory
+            \\    log_file: stderr
+            \\    draft_path: draft.bin
+            \\    path: none
+            \\    file: auto
+            \\    nested:
+            \\      weights_path: nonexistent_bare.bin
+            \\
+        ;
+        var ov = try qs.recipes.parseServeBlock(gpa, yaml, recipe_path, null);
+        defer ov.deinit(gpa);
+        try std.testing.expect(ov.engine_options_json != null);
+
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, ov.engine_options_json.?, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqualStrings("memory", obj.get("cache_dir").?.string);
+        try std.testing.expectEqualStrings("stderr", obj.get("log_file").?.string);
+        try std.testing.expectEqualStrings("draft.bin", obj.get("draft_path").?.string);
+        try std.testing.expectEqualStrings("none", obj.get("path").?.string);
+        try std.testing.expectEqualStrings("auto", obj.get("file").?.string);
+        try std.testing.expectEqualStrings("nonexistent_bare.bin", obj.get("nested").?.object.get("weights_path").?.string);
+    }
+
+    // 2. Negative prefix cases: ".", "..", "..foo", and ".hidden" stay plain strings (even on *_path keys).
+    {
+        const yaml =
+            \\serve:
+            \\  engine_options:
+            \\    dot: "."
+            \\    dotdot: ".."
+            \\    dotdot_foo: "..foo"
+            \\    hidden: ".hidden"
+            \\    dot_path: "."
+            \\    dotdot_dir: ".."
+            \\    dotdot_file: "..foo"
+            \\    hidden_path: ".hidden"
+            \\
+        ;
+        var ov = try qs.recipes.parseServeBlock(gpa, yaml, recipe_path, null);
+        defer ov.deinit(gpa);
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, ov.engine_options_json.?, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqualStrings(".", obj.get("dot").?.string);
+        try std.testing.expectEqualStrings("..", obj.get("dotdot").?.string);
+        try std.testing.expectEqualStrings("..foo", obj.get("dotdot_foo").?.string);
+        try std.testing.expectEqualStrings(".hidden", obj.get("hidden").?.string);
+        try std.testing.expectEqualStrings(".", obj.get("dot_path").?.string);
+        try std.testing.expectEqualStrings("..", obj.get("dotdot_dir").?.string);
+        try std.testing.expectEqualStrings("..foo", obj.get("dotdot_file").?.string);
+        try std.testing.expectEqualStrings(".hidden", obj.get("hidden_path").?.string);
+    }
+
+    // 3. Explicit ./ and ../ prefixes resolve to canonical absolute paths under ANY key (and in lists);
+    //    missing targets and symlinks still fail closed with RelativePathMissing.
+    {
+        const yaml =
+            \\serve:
+            \\  engine_options:
+            \\    draft: ./draft.bin
+            \\    parent_asset: ../shared.bin
+            \\    cache: ./cachedir/
+            \\    items:
+            \\      - ./draft.bin
+            \\      - draft.bin
+            \\      - .hidden
+            \\
+        ;
+        var ov = try qs.recipes.parseServeBlock(gpa, yaml, recipe_path, null);
+        defer ov.deinit(gpa);
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, ov.engine_options_json.?, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+
+        const draft_val = obj.get("draft").?.string;
+        try std.testing.expect(std.fs.path.isAbsolute(draft_val));
+        try std.testing.expect(std.mem.endsWith(u8, draft_val, "/proj/recipes/metal/draft.bin"));
+        try std.testing.expect(std.mem.indexOf(u8, draft_val, "/./") == null);
+
+        const parent_val = obj.get("parent_asset").?.string;
+        try std.testing.expect(std.fs.path.isAbsolute(parent_val));
+        try std.testing.expect(std.mem.endsWith(u8, parent_val, "/proj/recipes/shared.bin"));
+        try std.testing.expect(std.mem.indexOf(u8, parent_val, "/../") == null);
+
+        const cache_val = obj.get("cache").?.string;
+        try std.testing.expect(std.fs.path.isAbsolute(cache_val));
+        try std.testing.expect(std.mem.endsWith(u8, cache_val, "/proj/recipes/metal/cachedir"));
+
+        const items = obj.get("items").?.array.items;
+        try std.testing.expectEqual(@as(usize, 3), items.len);
+        try std.testing.expectEqualStrings(draft_val, items[0].string);
+        try std.testing.expectEqualStrings("draft.bin", items[1].string);
+        try std.testing.expectEqualStrings(".hidden", items[2].string);
+    }
+    try std.testing.expectError(
+        error.RelativePathMissing,
+        qs.recipes.parseServeBlock(gpa, "serve:\n  engine_options:\n    draft: ./missing.bin\n", recipe_path, null),
+    );
+    try std.testing.expectError(
+        error.RelativePathMissing,
+        qs.recipes.parseServeBlock(gpa, "serve:\n  engine_options:\n    draft: ../missing.bin\n", recipe_path, null),
+    );
+    try std.testing.expectError(
+        error.RelativePathMissing,
+        qs.recipes.parseServeBlock(gpa, "serve:\n  engine_options:\n    draft: ./link.bin\n", recipe_path, null),
+    );
+
+    // 4. `qsrv recipe show` prints the resolved absolute path for `./draft.bin` with the recipe as its source
+    //    (and passes bare `draft.bin` verbatim).
+    {
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "proj/recipes/metal/default.yaml",
+            .data = METAL_DEFAULT_YAML,
+        });
+        const apple10_with_opts =
+            \\recipe:
+            \\  schema: 2
+            \\  extends: default
+            \\target:
+            \\  endpoint: metal
+            \\  gpu_family: apple10
+            \\serve:
+            \\  engine_options:
+            \\    draft: ./draft.bin
+            \\    draft_bare: draft.bin
+            \\
+        ;
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "proj/recipes/metal/apple10.yaml",
+            .data = apple10_with_opts,
+        });
+
+        const proj_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/proj", .{&tmp.sub_path});
+        defer gpa.free(proj_dir);
+        var rset = try qs.recipes.loadServeRecipeSet(gpa, io, null, proj_dir, null);
+        defer rset.deinit(gpa);
+
+        var apple10 = try makeApple10Profile(gpa, false);
+        defer apple10.deinit(gpa);
+
+        var diag: qs.recipes.Diagnostic = .{};
+        var resolved = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .backend_rule = "single_device",
+            .set = &rset,
+        }, &diag);
+        defer resolved.deinit(gpa);
+
+        var opts_parsed = try std.json.parseFromSlice(std.json.Value, gpa, resolved.options_json, .{});
+        defer opts_parsed.deinit();
+        const abs_draft = opts_parsed.value.object.get("draft").?.string;
+        try std.testing.expect(std.fs.path.isAbsolute(abs_draft));
+        try std.testing.expect(std.mem.endsWith(u8, abs_draft, "/proj/recipes/metal/draft.bin"));
+        try std.testing.expectEqualStrings("draft.bin", opts_parsed.value.object.get("draft_bare").?.string);
+
+        // Text `recipe show` output names the resolved absolute path with `metal/apple10` as source.
+        var text_aw: std.Io.Writer.Allocating = .init(gpa);
+        defer text_aw.deinit();
+        try qs.recipes.formatRecipeShow(gpa, &text_aw.writer, &apple10, &resolved, false);
+        const text_out = text_aw.written();
+
+        const want_draft_line = try std.fmt.allocPrint(gpa, "  engine_options.draft: (unset) -> \"{s}\" from metal/apple10\n", .{abs_draft});
+        defer gpa.free(want_draft_line);
+        try std.testing.expect(std.mem.indexOf(u8, text_out, want_draft_line) != null);
+        try std.testing.expect(std.mem.indexOf(u8, text_out, "  engine_options.draft_bare: (unset) -> \"draft.bin\" from metal/apple10\n") != null);
+
+        // JSON `recipe show --json` output carries the same resolved absolute path and recipe source.
+        var json_aw: std.Io.Writer.Allocating = .init(gpa);
+        defer json_aw.deinit();
+        try qs.recipes.formatRecipeShow(gpa, &json_aw.writer, &apple10, &resolved, true);
+        var show_json = try std.json.parseFromSlice(std.json.Value, gpa, json_aw.written(), .{});
+        defer show_json.deinit();
+
+        var saw_draft = false;
+        var saw_bare = false;
+        for (show_json.value.object.get("values").?.array.items) |entry| {
+            const k = entry.object.get("key").?.string;
+            if (std.mem.eql(u8, k, "engine_options.draft")) {
+                const eff = entry.object.get("value").?.string;
+                var eff_parsed = try std.json.parseFromSlice(std.json.Value, gpa, eff, .{});
+                defer eff_parsed.deinit();
+                try std.testing.expectEqualStrings(abs_draft, eff_parsed.value.string);
+                try std.testing.expectEqualStrings("metal/apple10", entry.object.get("source").?.string);
+                saw_draft = true;
+            } else if (std.mem.eql(u8, k, "engine_options.draft_bare")) {
+                try std.testing.expectEqualStrings("\"draft.bin\"", entry.object.get("value").?.string);
+                try std.testing.expectEqualStrings("metal/apple10", entry.object.get("source").?.string);
+                saw_bare = true;
+            }
+        }
+        try std.testing.expect(saw_draft and saw_bare);
+    }
+}

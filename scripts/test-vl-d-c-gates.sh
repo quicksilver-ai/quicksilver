@@ -239,8 +239,9 @@ env -u CI -u QS_REQUIRE_METAL_AOT DEVELOPER_DIR="$mock_dev" \
   >"$TMP/c06ak1.out" 2>"$TMP/c06ak1.err" || rc=$?
 if [ "$rc" -ne 0 ] && grep -Fq "not in admitted pins.tsv list" "$TMP/c06ak1.err" \
    && grep -Fq -- "-Dprecompile-metal=false" "$TMP/c06ak1.err" \
+   && grep -Fq "scripts/ci/pins.tsv" "$TMP/c06ak1.err" \
    && [ ! -e "$TMP/c06ak1/id.txt" ]; then
-  pass "C06ak1 unadmitted Metal compiler version (32023.1) fails closed and names opt-out"
+  pass "C06ak1 unadmitted Metal compiler version (32023.1) fails closed and names opt-out and pins.tsv"
 else
   fail "C06ak1 unadmitted Metal compiler version" "rc=$rc err=$(cat "$TMP/c06ak1.err" 2>/dev/null)"
 fi

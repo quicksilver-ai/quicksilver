@@ -342,7 +342,7 @@ test "gpu: #667 ops_norm_reduce ropeDynamic fast_lossless (bf16/f32)" {
 
     const x_bf_l = try x_bf.logical(u16);
     const x_f32_l = try x_f32.logical(f32);
-    const inv_freq_scale_f32: f32 = @floatCast(-2.0 * std.math.log2(@as(f64, base)) / @as(f64, @floatFromInt(dims)));
+    const inv_freq_scale_f64: f64 = -2.0 * std.math.log2(@as(f64, base)) / @as(f64, @floatFromInt(dims));
 
     const want_bf_dyn = try std.testing.allocator.alloc(u16, total);
     defer std.testing.allocator.free(want_bf_dyn);
@@ -407,24 +407,24 @@ test "gpu: #667 ops_norm_reduce ropeDynamic fast_lossless (bf16/f32)" {
                 for (0..H) |h_idx| {
                     for (0..S) |s_idx| {
                         const row_off = ((b_idx * H + h_idx) * S + s_idx) * D;
-                        const pos: f32 = @as(f32, @floatFromInt(md.offs[b_idx] + @as(i32, @intCast(s_idx)))) * scale;
+                        const pos: f64 = @as(f64, @floatFromInt(md.offs[b_idx] + @as(i32, @intCast(s_idx)))) * @as(f64, scale);
                         for (0..half_d) |i| {
-                            const th: f32 = pos * std.math.exp2(@as(f32, @floatFromInt(i)) * inv_freq_scale_f32);
-                            const c: f32 = @cos(th);
-                            const sn: f32 = @sin(th);
+                            const th: f64 = pos * std.math.exp2(@as(f64, @floatFromInt(i)) * inv_freq_scale_f64);
+                            const c: f64 = @cos(th);
+                            const sn: f64 = @sin(th);
                             const ia = if (traditional) 2 * i else i;
                             const ib = if (traditional) 2 * i + 1 else i + half_d;
 
-                            const xa_bf: f32 = qs.bf16ToF32(x_bf_l[row_off + ia]);
-                            const xb_bf: f32 = qs.bf16ToF32(x_bf_l[row_off + ib]);
-                            md.wbf[row_off + ia] = qs.f32ToBf16(xa_bf * c - xb_bf * sn);
-                            md.wbf[row_off + ib] = qs.f32ToBf16(xa_bf * sn + xb_bf * c);
+                            const xa_bf: f64 = qs.bf16ToF32(x_bf_l[row_off + ia]);
+                            const xb_bf: f64 = qs.bf16ToF32(x_bf_l[row_off + ib]);
+                            md.wbf[row_off + ia] = qs.llm_ref.f64ToBf16(xa_bf * c - xb_bf * sn);
+                            md.wbf[row_off + ib] = qs.llm_ref.f64ToBf16(xa_bf * sn + xb_bf * c);
 
                             const xa_f: f64 = x_f32_l[row_off + ia];
                             const xb_f: f64 = x_f32_l[row_off + ib];
-                            md.wf32[row_off + ia] = @floatCast(xa_f * @as(f64, c) - xb_f * @as(f64, sn));
-                            md.wf32[row_off + ib] = @floatCast(xa_f * @as(f64, sn) + xb_f * @as(f64, c));
-                            const fl_f = test_operands.ropePairFloor(xa_f, xb_f, @abs(@as(f64, th)));
+                            md.wf32[row_off + ia] = @floatCast(xa_f * c - xb_f * sn);
+                            md.wf32[row_off + ib] = @floatCast(xa_f * sn + xb_f * c);
+                            const fl_f = test_operands.ropePairFloor(xa_f, xb_f, @abs(th));
                             md.ff32[row_off + ia] = fl_f;
                             md.ff32[row_off + ib] = fl_f;
                         }
@@ -1467,4 +1467,382 @@ test "gpu: ops.rmsNorm H>2048 vectorized loop and scalar H%8!=0 parity (#856 PD5
         try y_u.expectBf16Floors(want_u, fl_u, test_operands.BF16_1ULP_REL);
     }
     try case.finish();
+}
+
+test "gpu: #318 rmsNorm contract, float16, large H, empty input & weight=None" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    defer qs.types.setMathOrder(null);
+    const LS = test_operands.LayoutSpec;
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const empty_opt = m.mlx_array_new();
+    defer _ = m.mlx_array_free(empty_opt);
+
+    // 1. Item 2: weight must be 1-D with exact length H in both ops.rmsNorm and mlx_fast_rms_norm.
+    {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x3180_0001 });
+        defer case.deinit();
+        const d = try case.dims(.{ .M = 3, .H = 64, .R2 = 2, .C2 = 32, .H_big = 65 });
+        const x = try case.input("x", .bfloat16, &.{ d.M, d.H }, .{
+            .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_fast),
+        });
+        const w_2d = try case.input("w_2d", .bfloat16, &.{ d.R2, d.C2 }, .{
+            .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_fast),
+        });
+        const w_big = try case.input("w_big", .bfloat16, &.{d.H_big}, .{
+            .layout = LS.fromContract(qs.ops.rms_norm_contract, .weight, .metal_fast),
+        });
+        const out = try case.scratch("out", .bfloat16, &.{ d.M, d.H }, .{
+            .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_fast),
+        });
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try std.testing.expectError(
+            qs.Error.InvalidShape,
+            qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_2d.tensor, out.tensor, 1e-6),
+        );
+        try std.testing.expectError(
+            qs.Error.InvalidShape,
+            qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_big.tensor, out.tensor, 1e-6),
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const x_m = try case.mlxInput("x_m", .float16, &.{ d.M, d.H }, .{ .layout = .packed_no_contract });
+        const w_m_2d = try case.mlxInput("w_m_2d", .float16, &.{ d.R2, d.C2 }, .{ .layout = .packed_no_contract });
+        const w_m_big = try case.mlxInput("w_m_big", .float16, &.{d.H_big}, .{ .layout = .packed_no_contract });
+        const w_m_short = try case.mlxInput("w_m_short", .float16, &.{d.C2}, .{ .layout = .packed_no_contract });
+        const x_i32 = try case.mlxInput("x_i32", .int32, &.{ d.M, d.H }, .{ .layout = .packed_no_contract });
+
+        var out_bad = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_bad);
+        try std.testing.expect(m.mlx_fast_rms_norm(&out_bad, x_m.mlx_arr.?, w_m_2d.mlx_arr.?, 1e-6, s) != 0);
+        try std.testing.expect(m.mlx_fast_rms_norm(&out_bad, x_m.mlx_arr.?, w_m_big.mlx_arr.?, 1e-6, s) != 0);
+        try std.testing.expect(m.mlx_fast_rms_norm(&out_bad, x_m.mlx_arr.?, w_m_short.mlx_arr.?, 1e-6, s) != 0);
+        try std.testing.expect(m.mlx_fast_rms_norm(&out_bad, x_i32.mlx_arr.?, empty_opt, 1e-6, s) != 0);
+
+        // 0-D scalar x must also be refused.
+        const scalar_x = m.mlx_array_new_float(1.0);
+        defer _ = m.mlx_array_free(scalar_x);
+        try std.testing.expect(m.mlx_fast_rms_norm(&out_bad, scalar_x, empty_opt, 1e-6, s) != 0);
+        try case.finish();
+    }
+
+    // 2. Items 4 & 5: exact FP16 MLX-order rounding boundary (`f16(w) * f16(x * inv_rms)` vs single-pass f32)
+    //    on both H=70 (non-multiple-of-4 tail) and H=5120 (> 4096 looped path), weighted & weight=None.
+    {
+        qs.types.setMathOrder(.mlx);
+        const f16_boundary_mlx: u16 = @bitCast(@as(f16, 1.5) * @as(f16, @floatCast(@as(f32, 3.0) * @as(f32, 0.2))));
+        const f16_boundary_single: u16 = @bitCast(@as(f16, @floatCast(@as(f32, 3.0) * @as(f32, 0.2) * @as(f32, 1.5))));
+        try std.testing.expectEqual(@as(u16, 0x3b34), f16_boundary_mlx);
+        try std.testing.expectEqual(@as(u16, 0x3b33), f16_boundary_single);
+
+        const w_palette = [_]f32{ 1.5, 2.5, 0.75, -1.25, 1.5, -1.5, 0.5, 3.5 };
+        for ([_]i32{ 70, 5120 }) |width| {
+            var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x3180_0100 ^ @as(u64, @intCast(width)) });
+            defer case.deinit();
+            const d = try case.dims(.{ .M = 2, .H = width });
+            const M: usize = @intCast(d.M);
+            const H: usize = @intCast(d.H);
+            var rng = test_operands.Rng.init(0x3180_0111 ^ @as(u64, @intCast(width)));
+
+            const x_host = try std.testing.allocator.alloc(u16, M * H);
+            defer std.testing.allocator.free(x_host);
+            const w_host = try std.testing.allocator.alloc(u16, H);
+            defer std.testing.allocator.free(w_host);
+            const want_w = try std.testing.allocator.alloc(u16, M * H);
+            defer std.testing.allocator.free(want_w);
+            const want_u = try std.testing.allocator.alloc(u16, M * H);
+            defer std.testing.allocator.free(want_u);
+
+            for (0..H) |h| {
+                const wf: f32 = if (h == 0) 1.5 else w_palette[(h + @as(usize, @intCast(rng.nextU64() & 7))) % w_palette.len];
+                w_host[h] = @bitCast(@as(f16, @floatCast(wf)));
+            }
+            var hit_boundary: usize = 0;
+            for (0..M) |row| {
+                for (0..H) |h| {
+                    const xf: f32 = if (row == 0 and h == 0) 3.0 else if ((rng.nextU64() & 1) == 0) 3.0 else -3.0;
+                    x_host[row * H + h] = @bitCast(@as(f16, @floatCast(xf)));
+                    const normed: f16 = @floatCast(xf * @as(f32, 0.2));
+                    const w_f16: f16 = @bitCast(w_host[h]);
+                    const wb: u16 = @bitCast(w_f16 * normed);
+                    const ub: u16 = @bitCast(@as(f16, 1.0) * normed);
+                    want_w[row * H + h] = wb;
+                    want_u[row * H + h] = ub;
+                    if (wb == f16_boundary_mlx) hit_boundary += 1;
+                }
+            }
+            try std.testing.expect(hit_boundary >= 1);
+
+            const x = try case.input("x", .float16, &.{ d.M, d.H }, .{
+                .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_mlx),
+                .set = .{ .literal_u16 = x_host },
+            });
+            const w = try case.input("w", .float16, &.{d.H}, .{
+                .layout = LS.fromContract(qs.ops.rms_norm_contract, .weight, .metal_mlx),
+                .set = .{ .literal_u16 = w_host },
+            });
+            const out_w = try case.output("out_w", .float16, &.{ d.M, d.H }, .{
+                .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx),
+            });
+            const out_u = try case.output("out_u", .float16, &.{ d.M, d.H }, .{
+                .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx),
+            });
+
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, out_w.tensor, 16.0);
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, null, out_u.tensor, 16.0);
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            try out_w.expectEqual(u16, want_w);
+            try out_u.expectEqual(u16, want_u);
+
+            // Same boundary through mlx_fast_rms_norm (weighted and weight=None).
+            const x_m = try case.mlxInput("x_m", .float16, &.{ d.M, d.H }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u16 = x_host },
+            });
+            const w_m = try case.mlxInput("w_m", .float16, &.{d.H}, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u16 = w_host },
+            });
+            var out_mw = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out_mw);
+            var out_mu = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out_mu);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&out_mw, x_m.mlx_arr.?, w_m.mlx_arr.?, 16.0, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&out_mu, x_m.mlx_arr.?, empty_opt, 16.0, s));
+            const p_mw = m.mlx_array_data_float16(out_mw).?;
+            const p_mu = m.mlx_array_data_float16(out_mu).?;
+            for (0..M * H) |idx| {
+                try std.testing.expectEqual(want_w[idx], @as(u16, @bitCast(p_mw[idx])));
+                try std.testing.expectEqual(want_u[idx], @as(u16, @bitCast(p_mu[idx])));
+            }
+            try case.finish();
+        }
+    }
+
+    // 3. Items 4 & 5: seeded non-uniform FP16 parity (H=70 tail & H=5120 > 4096 looped)
+    //    across both MathOrder.fast_lossless and MathOrder.mlx with analytical rmsNormFloor
+    //    and 0-ULP repeat determinism.
+    {
+        const eps: f32 = 1e-6;
+        for ([_]i32{ 70, 5120 }) |width| {
+            var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x3180_0200 ^ @as(u64, @intCast(width)) });
+            defer case.deinit();
+            const d = try case.dims(.{ .M = 3, .H = width });
+            const M: usize = @intCast(d.M);
+            const H: usize = @intCast(d.H);
+
+            const x = try case.input("x", .float16, &.{ d.M, d.H }, .{
+                .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_fast),
+            });
+            const w = try case.input("w", .float16, &.{d.H}, .{
+                .layout = LS.fromContract(qs.ops.rms_norm_contract, .weight, .metal_fast),
+            });
+            const y1_fast = try case.output("y1_fast", .float16, &.{ d.M, d.H }, .{
+                .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_fast),
+            });
+            const y2_fast = try case.output("y2_fast", .float16, &.{ d.M, d.H }, .{
+                .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_fast),
+            });
+            const y1_mlx = try case.output("y1_mlx", .float16, &.{ d.M, d.H }, .{
+                .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx),
+            });
+            const y2_mlx = try case.output("y2_mlx", .float16, &.{ d.M, d.H }, .{
+                .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx),
+            });
+
+            const xs = try x.logical(u16);
+            const ws = try w.logical(u16);
+            const want = try std.testing.allocator.alloc(u16, M * H);
+            defer std.testing.allocator.free(want);
+            const fl = try std.testing.allocator.alloc(f32, M * H);
+            defer std.testing.allocator.free(fl);
+            for (0..M) |r| {
+                var sum_sq: f64 = 0.0;
+                for (0..H) |c| {
+                    const fv: f64 = @as(f16, @bitCast(xs[r * H + c]));
+                    sum_sq += fv * fv;
+                }
+                const inv: f64 = 1.0 / @sqrt(sum_sq / @as(f64, @floatFromInt(H)) + @as(f64, eps));
+                for (0..H) |c| {
+                    const idx = r * H + c;
+                    const ref_v: f64 = @as(f64, @as(f16, @bitCast(xs[idx]))) * inv * @as(f64, @as(f16, @bitCast(ws[c])));
+                    want[idx] = @bitCast(@as(f16, @floatCast(ref_v)));
+                    fl[idx] = test_operands.rmsNormFloor(H, ref_v);
+                }
+            }
+
+            const orders = [_]qs.types.MathOrder{ .fast_lossless, .mlx };
+            const pairs = [_][2]*test_operands.Operand{ .{ y1_fast, y2_fast }, .{ y1_mlx, y2_mlx } };
+            for (orders, pairs) |ord, pair| {
+                qs.types.setMathOrder(ord);
+                for (pair) |dst| {
+                    var cb = try ctx.beginCommandBuffer(true);
+                    var enc = try cb.beginCompute();
+                    try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor, eps);
+                    enc.end();
+                    _ = try cb.commitAndWait();
+                }
+                try pair[0].expectSameAs(u16, pair[1]);
+                const rel: f32 = if (ord == .mlx) test_operands.F16_2ULP_REL else test_operands.F16_1ULP_REL;
+                try pair[0].expectF16Floors(want, fl, rel);
+                try pair[1].expectF16Floors(want, fl, rel);
+            }
+            try case.finish();
+        }
+    }
+
+    // 4. Item 6: empty inputs in mlx_fast_rms_norm return empty arrays with promoted dtype,
+    //    and invalid weight shapes are still refused on empty x.
+    {
+        qs.types.setMathOrder(.mlx);
+        var x_0_64_f16 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x_0_64_f16);
+        const sh_0_64 = [_]c_int{ 0, 64 };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&x_0_64_f16, &sh_0_64, 2, .float16, s));
+
+        var x_0_64_bf16 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x_0_64_bf16);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&x_0_64_bf16, &sh_0_64, 2, .bfloat16, s));
+
+        var w_64_f16 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(w_64_f16);
+        const sh_64 = [_]c_int{64};
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&w_64_f16, &sh_64, 1, .float16, s));
+
+        var w_64_f32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(w_64_f32);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&w_64_f32, &sh_64, 1, .float32, s));
+
+        var w_32_f16 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(w_32_f16);
+        const sh_32 = [_]c_int{32};
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&w_32_f16, &sh_32, 1, .float16, s));
+
+        // [0, 64] f16 + weight=None -> [0, 64] f16.
+        var out_e1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_e1);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&out_e1, x_0_64_f16, empty_opt, 1e-6, s));
+        try std.testing.expectEqual(@as(usize, 2), m.mlx_array_ndim(out_e1));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_dim(out_e1, 0));
+        try std.testing.expectEqual(@as(c_int, 64), m.mlx_array_dim(out_e1, 1));
+        try std.testing.expectEqual(m.mlx_dtype.float16, m.mlx_array_dtype(out_e1));
+
+        // [0, 64] bf16 + weight [64] f32 -> [0, 64] f32 (dtype promotion preserved on empty x).
+        var out_e2 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_e2);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&out_e2, x_0_64_bf16, w_64_f32, 1e-6, s));
+        try std.testing.expectEqual(@as(usize, 2), m.mlx_array_ndim(out_e2));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_dim(out_e2, 0));
+        try std.testing.expectEqual(@as(c_int, 64), m.mlx_array_dim(out_e2, 1));
+        try std.testing.expectEqual(m.mlx_dtype.float32, m.mlx_array_dtype(out_e2));
+
+        // [0, 64] f16 + wrong weight [32] -> refused.
+        var out_ebad = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_ebad);
+        try std.testing.expect(m.mlx_fast_rms_norm(&out_ebad, x_0_64_f16, w_32_f16, 1e-6, s) != 0);
+
+        // [2, 0] f16 + weight=None and weight=[0] -> [2, 0] f16.
+        var x_2_0 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(x_2_0);
+        const sh_2_0 = [_]c_int{ 2, 0 };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&x_2_0, &sh_2_0, 2, .float16, s));
+
+        var w_0 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(w_0);
+        const sh_0 = [_]c_int{0};
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&w_0, &sh_0, 1, .float16, s));
+
+        var out_e3 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_e3);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&out_e3, x_2_0, empty_opt, 1e-6, s));
+        try std.testing.expectEqual(@as(usize, 2), m.mlx_array_ndim(out_e3));
+        try std.testing.expectEqual(@as(c_int, 2), m.mlx_array_dim(out_e3, 0));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_dim(out_e3, 1));
+        try std.testing.expectEqual(m.mlx_dtype.float16, m.mlx_array_dtype(out_e3));
+
+        var out_e4 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_e4);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&out_e4, x_2_0, w_0, 1e-6, s));
+        try std.testing.expectEqual(@as(c_int, 2), m.mlx_array_dim(out_e4, 0));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_dim(out_e4, 1));
+    }
+
+    // 5. Item 6: weight=None in MLX order across bf16, f16, f32 — exact match on finite rows
+    //    (1.0 * T(x * inv_rms)) and canonical NaN propagation on NaN input rows.
+    {
+        qs.types.setMathOrder(.mlx);
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x3180_0300 });
+        defer case.deinit();
+        const d = try case.dims(.{ .M = 2, .H = 16 });
+        const M: usize = @intCast(d.M);
+        const H: usize = @intCast(d.H);
+
+        var bf_in: [32]u16 = undefined;
+        var bf_want: [32]u16 = undefined;
+        var f16_in: [32]u16 = undefined;
+        var f16_want: [32]u16 = undefined;
+        var f32_in: [32]f32 = undefined;
+        var f32_want: [32]f32 = undefined;
+        for (0..H) |h| {
+            const sgn: f32 = if ((h & 1) == 0) 3.0 else -3.0;
+            // Row 0: exact ±3.0, eps=16.0 -> inv_rms=0.2 -> ±0.6.
+            bf_in[h] = qs.f32ToBf16(sgn);
+            bf_want[h] = qs.f32ToBf16(sgn * 0.2);
+            f16_in[h] = @bitCast(@as(f16, @floatCast(sgn)));
+            f16_want[h] = @bitCast(@as(f16, 1.0) * @as(f16, @floatCast(sgn * 0.2)));
+            f32_in[h] = sgn;
+            f32_want[h] = 1.0 * (sgn * 0.2);
+            // Row 1: custom-payload NaN in h=0 propagates canonical qNaN across row 1.
+            bf_in[H + h] = if (h == 0) 0x7FC1 else qs.f32ToBf16(sgn);
+            bf_want[H + h] = 0x7FC0;
+            f16_in[H + h] = if (h == 0) 0x7E01 else @bitCast(@as(f16, @floatCast(sgn)));
+            f16_want[H + h] = 0x7E00;
+            f32_in[H + h] = if (h == 0) @bitCast(@as(u32, 0x7FC0_0001)) else sgn;
+            f32_want[H + h] = @bitCast(@as(u32, 0x7FC0_0000));
+        }
+
+        const x_bf = try case.input("x_bf", .bfloat16, &.{ d.M, d.H }, .{
+            .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_mlx),
+            .set = .{ .literal_u16 = &bf_in },
+        });
+        const y_bf = try case.output("y_bf", .bfloat16, &.{ d.M, d.H }, .{
+            .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx),
+        });
+        const x_f16 = try case.input("x_f16", .float16, &.{ d.M, d.H }, .{
+            .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_mlx),
+            .set = .{ .literal_u16 = &f16_in },
+        });
+        const y_f16 = try case.output("y_f16", .float16, &.{ d.M, d.H }, .{
+            .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx),
+        });
+        const x_f32 = try case.input("x_f32", .float32, &.{ d.M, d.H }, .{
+            .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_mlx),
+            .set = .{ .literal_f32 = &f32_in },
+        });
+        const y_f32 = try case.output("y_f32", .float32, &.{ d.M, d.H }, .{
+            .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx),
+        });
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf.tensor, null, y_bf.tensor, 16.0);
+        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_f16.tensor, null, y_f16.tensor, 16.0);
+        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_f32.tensor, null, y_f32.tensor, 16.0);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try y_bf.expectEqual(u16, &bf_want);
+        try y_f16.expectEqual(u16, &f16_want);
+        try y_f32.expectEqual(f32, &f32_want);
+        try case.finish();
+        _ = M;
+    }
 }

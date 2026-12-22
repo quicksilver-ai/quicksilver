@@ -21,6 +21,8 @@ const CountingMock = struct {
     var compile_calls: usize = 0;
     var set_kernel_calls: usize = 0;
     var dispatch_calls: usize = 0;
+    var mock_max_threads_per_block: u32 = 1024;
+    var last_block_dims: [3]u32 = .{ 0, 0, 0 };
 
     var kernel_names: [MAX_KERNELS][]const u8 = @splat("");
     var kernel_count: usize = 0;
@@ -40,6 +42,8 @@ const CountingMock = struct {
         compile_calls = 0;
         set_kernel_calls = 0;
         dispatch_calls = 0;
+        mock_max_threads_per_block = 1024;
+        last_block_dims = .{ 0, 0, 0 };
         kernel_count = 0;
         bound_count = 0;
         last_bound_name = "";
@@ -52,6 +56,7 @@ const CountingMock = struct {
         compile_calls = 0;
         set_kernel_calls = 0;
         dispatch_calls = 0;
+        last_block_dims = .{ 0, 0, 0 };
         bound_count = 0;
         dispatched_count = 0;
         bound_bufs = @splat(null);
@@ -101,7 +106,7 @@ const CountingMock = struct {
         kernel_count += 1;
         return .{
             .raw = @ptrFromInt(KERNEL_TAG_BASE + idx),
-            .max_threads_per_block = 1024,
+            .max_threads_per_block = mock_max_threads_per_block,
             .warp_size = 32,
             .static_tg_memory_bytes = null,
             .written_slots = 0,
@@ -150,11 +155,12 @@ const CountingMock = struct {
     fn encSetBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
     fn encSetSharedMem(_: *anyopaque, _: usize, _: u32) void {}
     fn encBarrier(_: *anyopaque) void {}
-    fn encLaunchBlocks(_: *anyopaque, _: [3]u32, _: [3]u32) void {
+    fn encLaunchBlocks(_: *anyopaque, _: [3]u32, block_dims: [3]u32) void {
         if (dispatched_count < MAX_BOUND) {
             dispatched_names[dispatched_count] = last_bound_name;
             dispatched_count += 1;
         }
+        last_block_dims = block_dims;
         dispatch_calls += 1;
     }
     fn encLaunchThreads(_: *anyopaque, _: [3]u32, _: [3]u32) void {
@@ -2816,14 +2822,17 @@ test "op_contract ops layout/norm/copy/kv: single-clause refusals, at_least exte
         const out = makeBufTensor(0x30000, 0, &.{ 2, 8 }, .bfloat16);
 
         CountingMock.resetCounts();
-        // Short weight (7 < 8) and short out (15 < 16) refused.
+        // Short weight (7 < 8), oversized weight (12 > 8), 2-D weight ([2, 4]), and short out (15 < 16) refused (#318).
         try std.testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(dev, &cache, &enc, x, makeBufTensor(0x20000, 0, &.{7}, .bfloat16), out, 1e-5));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(dev, &cache, &enc, x, makeBufTensor(0x20000, 0, &.{12}, .bfloat16), out, 1e-5));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(dev, &cache, &enc, x, makeBufTensor(0x20000, 0, &.{ 2, 4 }, .bfloat16), out, 1e-5));
         try std.testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(dev, &cache, &enc, x, w, makeBufTensor(0x30000, 0, &.{15}, .bfloat16), 1e-5));
         // Partial overlap out/x and out overlapping weight refused.
         try std.testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(dev, &cache, &enc, x, w, makeBufTensor(0x10000, 2, &.{ 2, 8 }, .bfloat16), 1e-5));
         try std.testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(dev, &cache, &enc, x, w, makeBufTensor(0x20000, 0, &.{ 2, 8 }, .bfloat16), 1e-5));
-        // Wrong dtype, rank 0, H == 0 refused.
-        try std.testing.expectError(Error.InvalidDType, qs.ops.rmsNorm(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .float16), null, makeBufTensor(0x30000, 0, &.{ 2, 8 }, .float16), 1e-5));
+        // Wrong dtype (int32), mismatched weight dtype, float16 on CUDA, rank 0, H == 0 refused.
+        try std.testing.expectError(Error.InvalidDType, qs.ops.rmsNorm(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .int32), null, makeBufTensor(0x30000, 0, &.{ 2, 8 }, .int32), 1e-5));
+        try std.testing.expectError(Error.InvalidDType, qs.ops.rmsNorm(cuda_dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .float16), null, makeBufTensor(0x30000, 0, &.{ 2, 8 }, .float16), 1e-5));
         try std.testing.expectError(Error.InvalidDType, qs.ops.rmsNorm(dev, &cache, &enc, x, makeBufTensor(0x20000, 0, &.{8}, .float32), out, 1e-5));
         try std.testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{}, .bfloat16), null, out, 1e-5));
         try std.testing.expectError(Error.InvalidShape, qs.ops.rmsNorm(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 0 }, .bfloat16), null, out, 1e-5));
@@ -2837,12 +2846,40 @@ test "op_contract ops layout/norm/copy/kv: single-clause refusals, at_least exte
         try std.testing.expectError(Error.UnsupportedOperation, qs.ops.rmsNorm(cuda_dev, &cache, &enc, x, w, out, 1e-5));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
-        // Larger weight (12 >= 8), larger out (24 >= 16), and exact in-place out == x accepted.
+        // Exact 1-D weight, larger out (24 >= 16), float16 on Metal, and exact in-place out == x accepted.
         qs.types.setMathOrder(.fast_lossless);
         CountingMock.resetCounts();
-        try qs.ops.rmsNorm(dev, &cache, &enc, x, makeBufTensor(0x20000, 0, &.{12}, .bfloat16), makeBufTensor(0x30000, 0, &.{24}, .bfloat16), 1e-5);
+        try qs.ops.rmsNorm(dev, &cache, &enc, x, w, makeBufTensor(0x30000, 0, &.{24}, .bfloat16), 1e-5);
         try qs.ops.rmsNorm(dev, &cache, &enc, x, w, x, 1e-5);
-        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatch_calls);
+        try qs.ops.rmsNorm(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .float16), makeBufTensor(0x20000, 0, &.{8}, .float16), makeBufTensor(0x30000, 0, &.{ 2, 8 }, .float16), 1e-5);
+        try std.testing.expectEqual(@as(usize, 3), CountingMock.dispatch_calls);
+
+        // #318 item 4: MLX-order rmsNorm reads pso.max_tg_threads for H > 4096 (never hardcoded 1024).
+        {
+            var cache_512 = qs.PipelineCache.init(std.testing.allocator);
+            defer cache_512.deinit();
+            CountingMock.resetAll();
+            CountingMock.mock_max_threads_per_block = 512;
+            defer CountingMock.mock_max_threads_per_block = 1024;
+            qs.types.setMathOrder(.mlx);
+            const x_big = makeBufTensor(0x10000, 0, &.{ 2, 8192 }, .bfloat16);
+            const w_big = makeBufTensor(0x40000, 0, &.{8192}, .bfloat16);
+            const o_big = makeBufTensor(0x80000, 0, &.{ 2, 8192 }, .bfloat16);
+            try qs.ops.rmsNorm(dev, &cache_512, &enc, x_big, w_big, o_big, 1e-5);
+            try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
+            // H <= 4096 needing more than pso.max_tg_threads also clamps to pso.max_tg_threads.
+            const x_4k = makeBufTensor(0x10000, 0, &.{ 2, 4096 }, .bfloat16);
+            const w_4k = makeBufTensor(0x40000, 0, &.{4096}, .bfloat16);
+            const o_4k = makeBufTensor(0x80000, 0, &.{ 2, 4096 }, .bfloat16);
+            try qs.ops.rmsNorm(dev, &cache_512, &enc, x_4k, w_4k, o_4k, 1e-5);
+            try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
+            // Small H=128 uses ceil(128/4)=32 threads, not max_tg_threads.
+            const x_sm = makeBufTensor(0x10000, 0, &.{ 2, 128 }, .bfloat16);
+            const w_sm = makeBufTensor(0x40000, 0, &.{128}, .bfloat16);
+            const o_sm = makeBufTensor(0x80000, 0, &.{ 2, 128 }, .bfloat16);
+            try qs.ops.rmsNorm(dev, &cache_512, &enc, x_sm, w_sm, o_sm, 1e-5);
+            try std.testing.expectEqual(@as(u32, 32), CountingMock.last_block_dims[0]);
+        }
     }
 
     // 2. embedTakeTile / takeAxisVec16Bf16: at_least out extent, alias, bad dtypes, tile_copies == 0, H%16!=0.
@@ -3209,12 +3246,13 @@ test "op_contract ops route-to-kernel table: every route binds and dispatches on
         try expectDispatchedInRoute(@TypeOf(qs.ops.copy_strided_contract), &qs.ops.copy_strided_contract, .generic_nd, CountingMock.dispatchedPipelines());
     }
 
-    // 7. rope & ropeDynamic (all 3 routes), reduceAxis (all 4 routes), softmaxAxisPrecise (all 3 routes)
+    // 7. rope & ropeDynamic (all 4 routes) + unconditional stock-MLX ropeMlx / ropeDynamicMlx, reduceAxis (all 4 routes), softmaxAxisPrecise (all 3 routes)
     {
         const rope_cases = [_]struct { ord: qs.types.MathOrder, dt: DType, r: qs.ops.RopeRoute }{
             .{ .ord = .fast_lossless, .dt = .bfloat16, .r = .metal_fast_bf16 },
             .{ .ord = .mlx, .dt = .bfloat16, .r = .metal_mlx_bf16 },
             .{ .ord = .fast_lossless, .dt = .float32, .r = .metal_f32 },
+            .{ .ord = .mlx, .dt = .float32, .r = .metal_mlx_f32 },
         };
         const off = makeBufTensor(0x30000, 0, &.{1}, .int32);
         for (rope_cases) |rc| {
@@ -3225,6 +3263,22 @@ test "op_contract ops route-to-kernel table: every route binds and dispatches on
 
             CountingMock.resetCounts();
             try qs.ops.ropeDynamic(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 1, 2, 2, 8 }, rc.dt), off, makeBufTensor(0x20000, 0, &.{ 1, 2, 2, 8 }, rc.dt), 8, false, 10000.0, 1.0);
+            try expectDispatchedInRoute(@TypeOf(qs.ops.rope_dynamic_contract), &qs.ops.rope_dynamic_contract, rc.r, CountingMock.dispatchedPipelines());
+        }
+
+        // `ropeMlx` / `ropeDynamicMlx` always select stock-MLX kernels even under `.fast_lossless`.
+        qs.types.setMathOrder(.fast_lossless);
+        const rope_mlx_cases = [_]struct { dt: DType, r: qs.ops.RopeRoute }{
+            .{ .dt = .bfloat16, .r = .metal_mlx_bf16 },
+            .{ .dt = .float32, .r = .metal_mlx_f32 },
+        };
+        for (rope_mlx_cases) |rc| {
+            CountingMock.resetCounts();
+            try qs.ops.ropeMlx(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 1, 2, 2, 8 }, rc.dt), makeBufTensor(0x20000, 0, &.{ 1, 2, 2, 8 }, rc.dt), 8, false, 10000.0, 1.0, 0);
+            try expectDispatchedInRoute(@TypeOf(qs.ops.rope_contract), &qs.ops.rope_contract, rc.r, CountingMock.dispatchedPipelines());
+
+            CountingMock.resetCounts();
+            try qs.ops.ropeDynamicMlx(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 1, 2, 2, 8 }, rc.dt), off, makeBufTensor(0x20000, 0, &.{ 1, 2, 2, 8 }, rc.dt), 8, false, 10000.0, 1.0);
             try expectDispatchedInRoute(@TypeOf(qs.ops.rope_dynamic_contract), &qs.ops.rope_dynamic_contract, rc.r, CountingMock.dispatchedPipelines());
         }
 

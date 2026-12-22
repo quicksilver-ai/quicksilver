@@ -2,7 +2,7 @@
 
 //! OpenAI-compatible `POST /v1/chat/completions` handler for `quickserve` (Part of #783 / #784 / #780).
 //!
-//! Routes chat prompt normalization (D10) and allowlisted Jinja2 template rendering (D4) strictly
+//! Routes chat prompt normalization (D10) and Jinja2 template rendering strictly
 //! through the host-owned `tokenizer.ChatTemplate` (`packages/quicktok`), then encodes the
 //! rendered prompt with `tokenizer.CHAT_ENCODE_OPTS` (`add_special_tokens=false`,
 //! `encode_special_tokens=false` — D5/D6, preventing double-BOS while recognizing control tokens).
@@ -325,7 +325,7 @@ pub const PrepareChatResult = union(enum) {
 };
 
 /// Single-owner chat prompt preparation shared by `POST /v1/chat/completions` and `qsrv bench`:
-/// parses parameters, runs D10 normalization + D4 allowlisted Jinja2 rendering via `quicktok`,
+/// parses parameters, runs D10 normalization + Jinja2 rendering via `quicktok`,
 /// encodes with `tokenizer.CHAT_ENCODE_OPTS`, and resolves `max_tokens`.
 pub fn prepareChat(
     io: std.Io,
@@ -350,7 +350,7 @@ pub fn prepareChat(
 
     const created: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
 
-    // Single-owner D10 normalization + D4 allowlisted template render.
+    // Single-owner D10 normalization + Jinja2 template render.
     const rendered_prompt = chat_template.renderAlloc(arena, body, created, chat_req.has_tools) catch |err| {
         const detail = (chat_template.lastErrorAlloc(arena) catch null);
         return .{ .err = switch (err) {
@@ -384,11 +384,6 @@ pub fn prepareChat(
                 .err_type = "invalid_request_error",
                 .param = "messages",
                 .code = "template_error",
-            },
-            error.DylibPanic => .{
-                .status = .internal_server_error,
-                .message = detail orelse "chat template runtime error",
-                .err_type = "server_error",
             },
         } };
     };

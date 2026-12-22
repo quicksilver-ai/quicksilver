@@ -3,7 +3,6 @@
 //! `qsrv` (`quickserve`) CLI entrypoint.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const qe = @import("quickengine");
 const qt = @import("quicktok");
 const qd = @import("quickdevice");
@@ -35,39 +34,6 @@ fn signalWatcherMain(read_fd: std.posix.fd_t, srv: *qs.HttpServer) void {
         if (errno == .INTR) continue;
         return;
     }
-}
-
-fn defaultQuicktokLibName() []const u8 {
-    return if (builtin.os.tag == .macos) "libquicktok.dylib" else "libquicktok.so";
-}
-
-fn openQuicktokLibrary(allocator: std.mem.Allocator, explicit_path: ?[]const u8, argv0: ?[]const u8) qt.OpenError!qt.Library {
-    if (explicit_path) |p| {
-        return qt.Library.open(p);
-    }
-    const lib_name = defaultQuicktokLibName();
-    if (argv0) |exe| {
-        if (std.fs.path.dirname(exe)) |exe_dir| {
-            // 1. Sibling of `qsrv` (e.g. packaged bundle)
-            if (std.fs.path.join(allocator, &.{ exe_dir, lib_name })) |sibling| {
-                defer allocator.free(sibling);
-                if (qt.Library.open(sibling)) |lib| return lib else |err| switch (err) {
-                    error.LibraryLoadFailed => {},
-                    else => return err,
-                }
-            } else |_| {}
-            // 2. `../lib/libquicktok.{dylib,so}` (standard `zig-out/bin/qsrv` + `zig-out/lib/...` layout)
-            if (std.fs.path.join(allocator, &.{ exe_dir, "..", "lib", lib_name })) |parent_lib| {
-                defer allocator.free(parent_lib);
-                if (qt.Library.open(parent_lib)) |lib| return lib else |err| switch (err) {
-                    error.LibraryLoadFailed => {},
-                    else => return err,
-                }
-            } else |_| {}
-        }
-    }
-    // 3. System / dynamic linker search path (`DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH` / rpath).
-    return qt.Library.open(lib_name);
 }
 
 fn isTty() bool {
@@ -315,18 +281,9 @@ pub fn main(init: std.process.Init) !void {
             qs.recipes.formatStartupLine(gpa, &stderr_writer.interface, &resolved) catch {};
             stderr_writer.interface.flush() catch {};
 
-            // Load single-owner host tokenizer/template runtime (`libquicktok`) before opening the engine (D7).
-            var qt_lib = openQuicktokLibrary(gpa, parsed.quicktok_lib_path, argv0) catch |err| {
-                std.debug.print(
-                    "qsrv: failed to load quicktok runtime ({s}); pass --quicktok-lib <path-to-{s}>\n",
-                    .{ @errorName(err), defaultQuicktokLibName() },
-                );
-                std.process.exit(1);
-            };
-            defer qt_lib.close();
-
-            var qt_tok = qt.Tokenizer.openModelDir(gpa, &qt_lib, parsed.model_dir) catch |err| {
-                const detail = qt_lib.lastErrorAlloc(gpa) catch "";
+            // Load single-owner pure-Zig host tokenizer/template runtime before opening the engine (D7).
+            var qt_tok = qt.Tokenizer.openModelDir(io, gpa, parsed.model_dir) catch |err| {
+                const detail = qt.lastErrorAlloc(gpa) catch "";
                 defer if (detail.len > 0) gpa.free(detail);
                 std.debug.print("qsrv: failed to open tokenizer from '{s}' ({s}): {s}\n", .{ parsed.model_dir, @errorName(err), detail });
                 std.process.exit(1);
@@ -341,9 +298,9 @@ pub fn main(init: std.process.Init) !void {
             var template_status: qs.TemplateStatus = .unavailable;
 
             if (parsed.chat_template_path) |tpl_path| {
-                // Explicit `--chat-template` fails closed at startup if unallowlisted or invalid (D4).
-                default_tpl = qt.Template.openFileForModelDir(gpa, &qt_lib, tpl_path, parsed.model_dir) catch |err| {
-                    const detail = qt_lib.lastErrorAlloc(gpa) catch "";
+                // Explicit `--chat-template` fails closed at startup if unreadable or invalid.
+                default_tpl = qt.Template.openFileForModelDir(gpa, tpl_path, parsed.model_dir) catch |err| {
+                    const detail = qt.lastErrorAlloc(gpa) catch "";
                     defer if (detail.len > 0) gpa.free(detail);
                     std.debug.print("qsrv: failed to open --chat-template '{s}' ({s}): {s}\n", .{ tpl_path, @errorName(err), detail });
                     std.process.exit(1);
@@ -351,9 +308,9 @@ pub fn main(init: std.process.Init) !void {
                 chat_tpl_holder = qs.ChatTemplate.initQuicktok(&default_tpl.?, null);
                 template_status = .{ .available = &chat_tpl_holder };
             } else if (parsed.chat_template_variant) |variant| {
-                // Explicit `--chat-template-variant` fails closed at startup if missing or unallowlisted (D4).
-                default_tpl = qt.Template.openModelDir(gpa, &qt_lib, parsed.model_dir, variant) catch |err| {
-                    const detail = qt_lib.lastErrorAlloc(gpa) catch "";
+                // Explicit `--chat-template-variant` fails closed at startup if missing or invalid.
+                default_tpl = qt.Template.openModelDir(gpa, parsed.model_dir, variant) catch |err| {
+                    const detail = qt.lastErrorAlloc(gpa) catch "";
                     defer if (detail.len > 0) gpa.free(detail);
                     std.debug.print("qsrv: failed to open chat template variant '{s}' from '{s}' ({s}): {s}\n", .{ variant, parsed.model_dir, @errorName(err), detail });
                     std.process.exit(1);
@@ -361,45 +318,28 @@ pub fn main(init: std.process.Init) !void {
                 chat_tpl_holder = qs.ChatTemplate.initQuicktok(&default_tpl.?, null);
                 template_status = .{ .available = &chat_tpl_holder };
             } else {
-                if (qt.Template.openModelDir(gpa, &qt_lib, parsed.model_dir, null)) |tpl| {
+                if (qt.Template.openModelDir(gpa, parsed.model_dir, null)) |tpl| {
                     default_tpl = tpl;
-                    var tool_use_refused = false;
-                    if (qt.Template.openModelDir(gpa, &qt_lib, parsed.model_dir, "tool_use")) |tu_tpl| {
+                    if (qt.Template.openModelDir(gpa, parsed.model_dir, "tool_use")) |tu_tpl| {
                         tool_use_tpl = tu_tpl;
                     } else |tu_err| switch (tu_err) {
                         error.TemplateNotFound => {},
-                        error.TemplateNotAllowlisted => {
-                            const detail = qt_lib.lastErrorAlloc(gpa) catch "";
-                            defer if (detail.len > 0) gpa.free(detail);
-                            std.log.warn("qsrv: model '{s}' tool_use chat template refused by allowlist ({s}); /v1/chat/completions disabled", .{ parsed.model_dir, detail });
-                            tool_use_refused = true;
-                        },
                         else => {
                             std.debug.print("qsrv: failed to load tool_use chat template from '{s}' ({s})\n", .{ parsed.model_dir, @errorName(tu_err) });
                             std.process.exit(1);
                         },
                     }
-                    if (tool_use_refused) {
-                        template_status = .not_allowlisted;
-                    } else {
-                        chat_tpl_holder = qs.ChatTemplate.initQuicktok(
-                            &default_tpl.?,
-                            if (tool_use_tpl != null) &tool_use_tpl.? else null,
-                        );
-                        template_status = .{ .available = &chat_tpl_holder };
-                    }
+                    chat_tpl_holder = qs.ChatTemplate.initQuicktok(
+                        &default_tpl.?,
+                        if (tool_use_tpl != null) &tool_use_tpl.? else null,
+                    );
+                    template_status = .{ .available = &chat_tpl_holder };
                 } else |err| switch (err) {
                     error.TemplateNotFound => {
                         template_status = .unavailable;
                     },
-                    error.TemplateNotAllowlisted => {
-                        const detail = qt_lib.lastErrorAlloc(gpa) catch "";
-                        defer if (detail.len > 0) gpa.free(detail);
-                        std.log.warn("qsrv: model '{s}' chat template refused by allowlist ({s}); /v1/chat/completions disabled", .{ parsed.model_dir, detail });
-                        template_status = .not_allowlisted;
-                    },
                     else => {
-                        const detail = qt_lib.lastErrorAlloc(gpa) catch "";
+                        const detail = qt.lastErrorAlloc(gpa) catch "";
                         defer if (detail.len > 0) gpa.free(detail);
                         std.debug.print("qsrv: failed to open chat template from '{s}' ({s}): {s}\n", .{ parsed.model_dir, @errorName(err), detail });
                         std.process.exit(1);
@@ -408,7 +348,7 @@ pub fn main(init: std.process.Init) !void {
             }
 
             if (is_bench and template_status != .available) {
-                std.debug.print("qsrv bench: an allowlisted chat template is required (status={s}); pass --chat-template <path>\n", .{@tagName(template_status)});
+                std.debug.print("qsrv bench: a chat template is required (status={s}); pass --chat-template <path>\n", .{@tagName(template_status)});
                 std.process.exit(1);
             }
 

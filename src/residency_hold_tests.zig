@@ -4729,3 +4729,268 @@ test "B18: completion-ID table exhaustion at 2048 in-flight CBs returns OutOfMem
     const ustatus: u32 = @bitCast(status);
     try std.testing.expect(std.c.W.IFEXITED(ustatus) and std.c.W.EXITSTATUS(ustatus) == 0);
 }
+
+test "#744: HoldList.appendOpen returns Error.Busy at MAX_OPEN / MAX_FOREIGN instead of panicking" {
+    const HoldList = qs.lifecycle.hold.HoldList;
+    const alloc = std.testing.allocator;
+
+    const NoopDrop = struct {
+        fn drop(_: *Hold) void {}
+    };
+
+    var led = qs.MemoryLedger.init(std.math.maxInt(u64));
+    defer led.deinit();
+    var dummy_q: u8 = 0;
+    const hc = try qs.HoldContext.createForQueue(@ptrCast(&dummy_q), null, null, null, &led);
+    defer hc.destroy();
+
+    // 1. Foreign HoldList cap: 511 distinct uncommitted CBs succeed, 512th returns Error.Busy
+    //    leaving both the Hold counters and the 512th HoldList unchanged; releasing one allows reuse.
+    {
+        var h = Hold.init(NoopDrop.drop, hc);
+        defer h.release();
+
+        const lists = try alloc.alloc(HoldList, Hold.MAX_OPEN);
+        defer {
+            for (lists) |*l| l.releaseAllOpen();
+            alloc.free(lists);
+        }
+        for (lists) |*l| {
+            l.* = .{};
+            try l.appendOpen(&h);
+        }
+        try std.testing.expectEqual(Hold.MAX_OPEN, h.openCount());
+        try std.testing.expectEqual(Hold.MAX_FOREIGN, h.foreignCount());
+        try std.testing.expectEqual(@as(u32, Hold.MAX_OPEN + 1), h.refCount());
+
+        // Deduplicated re-bind into an already-holding list still succeeds at cap.
+        try lists[0].appendOpen(&h);
+        try std.testing.expectEqual(Hold.MAX_OPEN, h.openCount());
+
+        // 512th distinct uncommitted CB must return Error.Busy without modifying h or extra_list.
+        var extra_list: HoldList = .{};
+        defer extra_list.releaseAllOpen();
+        try std.testing.expectError(qs.Error.Busy, extra_list.appendOpen(&h));
+        try std.testing.expectEqual(@as(usize, 0), extra_list.count());
+        try std.testing.expect(!extra_list.contains(&h));
+        try std.testing.expectEqual(Hold.MAX_OPEN, h.openCount());
+        try std.testing.expectEqual(Hold.MAX_FOREIGN, h.foreignCount());
+        try std.testing.expectEqual(@as(u32, Hold.MAX_OPEN + 1), h.refCount());
+
+        // Overflow-storage HoldList branch must also fail atomically without mutating overflow.
+        var dummy_holds: [HoldList.INLINE_CAP + 1]Hold = undefined;
+        for (&dummy_holds) |*dh| dh.* = Hold.init(NoopDrop.drop, hc);
+        defer for (&dummy_holds) |*dh| dh.release();
+        var overflow_list: HoldList = .{};
+        defer overflow_list.releaseAllOpen();
+        for (&dummy_holds) |*dh| try overflow_list.appendOpen(dh);
+        try std.testing.expectEqual(@as(usize, 1), overflow_list.overflow.items.len);
+        const before_overflow = overflow_list.count();
+        const before_overflow_items = overflow_list.overflow.items.len;
+        try std.testing.expectError(qs.Error.Busy, overflow_list.appendOpen(&h));
+        try std.testing.expectEqual(before_overflow_items, overflow_list.overflow.items.len);
+        try std.testing.expectEqual(before_overflow, overflow_list.count());
+        try std.testing.expect(!overflow_list.contains(&h));
+
+        // Releasing one open hold drops open_holds to 510, allowing extra_list to bind cleanly.
+        lists[0].releaseAllOpen();
+        try std.testing.expectEqual(@as(u32, Hold.MAX_OPEN - 1), h.openCount());
+        try extra_list.appendOpen(&h);
+        try std.testing.expectEqual(Hold.MAX_OPEN, h.openCount());
+        try std.testing.expect(extra_list.contains(&h));
+    }
+
+    // 2. Timeline HoldList cap: 511 distinct timeline CBs succeed (foreign == 0), 512th returns Error.Busy.
+    {
+        var h = Hold.init(NoopDrop.drop, hc);
+        defer h.release();
+
+        const lists = try alloc.alloc(HoldList, Hold.MAX_OPEN);
+        defer {
+            for (lists) |*l| l.releaseAllOpen();
+            alloc.free(lists);
+        }
+        for (lists) |*l| {
+            l.* = .{ .is_timeline = true };
+            try l.appendOpen(&h);
+        }
+        try std.testing.expectEqual(Hold.MAX_OPEN, h.openCount());
+        try std.testing.expectEqual(@as(u32, 0), h.foreignCount());
+
+        var extra_tl: HoldList = .{ .is_timeline = true };
+        defer extra_tl.releaseAllOpen();
+        try std.testing.expectError(qs.Error.Busy, extra_tl.appendOpen(&h));
+        try std.testing.expectEqual(@as(usize, 0), extra_tl.count());
+        try std.testing.expectEqual(Hold.MAX_OPEN, h.openCount());
+    }
+
+    // 3. Independent MAX_FOREIGN cap: 100 in-flight committed foreign CBs + 411 open foreign CBs
+    //    saturates foreign_holds (511) while open_holds is only 411; 412th open foreign CB returns
+    //    Error.Busy, while a timeline CB (which does not increment foreign_holds) still succeeds.
+    {
+        var h = Hold.init(NoopDrop.drop, hc);
+        defer h.release();
+
+        const committed_n: usize = 100;
+        const committed = try alloc.alloc(HoldList, committed_n);
+        defer {
+            for (committed) |*l| l.releaseAllGpu(hc);
+            alloc.free(committed);
+        }
+        for (committed) |*l| {
+            l.* = .{};
+            try l.appendOpen(&h);
+            l.promoteAllOpenToGpu();
+        }
+        try std.testing.expectEqual(@as(u32, 0), h.openCount());
+        try std.testing.expectEqual(@as(u32, committed_n), h.gpuCount());
+        try std.testing.expectEqual(@as(u32, committed_n), h.foreignCount());
+
+        const rem_foreign: usize = Hold.MAX_FOREIGN - committed_n;
+        const open_foreign = try alloc.alloc(HoldList, rem_foreign);
+        defer {
+            for (open_foreign) |*l| l.releaseAllOpen();
+            alloc.free(open_foreign);
+        }
+        for (open_foreign) |*l| {
+            l.* = .{};
+            try l.appendOpen(&h);
+        }
+        try std.testing.expectEqual(@as(u32, rem_foreign), h.openCount());
+        try std.testing.expectEqual(Hold.MAX_FOREIGN, h.foreignCount());
+
+        var extra_foreign: HoldList = .{};
+        defer extra_foreign.releaseAllOpen();
+        try std.testing.expectError(qs.Error.Busy, extra_foreign.appendOpen(&h));
+        try std.testing.expectEqual(@as(usize, 0), extra_foreign.count());
+
+        var tl_ok: HoldList = .{ .is_timeline = true };
+        defer tl_ok.releaseAllOpen();
+        try tl_ok.appendOpen(&h);
+        try std.testing.expectEqual(@as(u32, rem_foreign + 1), h.openCount());
+        try std.testing.expectEqual(Hold.MAX_FOREIGN, h.foreignCount());
+    }
+}
+
+// ── Test 48 (#635): per-Context recovery for AlignedWeightArena, Arena, and DoubleBufferedScheduler ──
+
+test "residency #635: NOT_TERMINAL on Context A AlignedWeightArena, Arena, and DoubleBufferedScheduler leaves fallback and Context B healthy" {
+    FakeBackend.reset();
+    const fallback = qs.lifecycle.hold.fallbackContext();
+    try std.testing.expect(!fallback.isFaulted());
+
+    const dev: qs.Device = .{
+        .vt = &FakeBackend.vt_with_handler,
+        .raw = @ptrFromInt(0x1000),
+        .info = .{ .backend = .metal, .has_unified_memory = true },
+        .env = try qs.config.snapshot(),
+        .facts = try sharedFakeFacts(),
+    };
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    // 1. Context A allocates via Context-scoped constructors, binds all into a CB, and suffers NOT_TERMINAL.
+    const hc_a = try createFakeHc();
+    var ctx_a: qs.Context = .{
+        .allocator = std.testing.allocator,
+        .dev = dev,
+        .queue = stream,
+        .pipelines = qs.PipelineCache.init(std.testing.allocator),
+        .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc_a),
+        .hold_ctx = hc_a,
+    };
+
+    var aligned_a = ctx_a.createAlignedWeightArena(std.testing.allocator);
+    var src_bytes: [64]u8 = @splat(0x3C);
+    const t_aligned_a = try aligned_a.copyAligned(dev, &src_bytes, &.{16}, .float32);
+
+    var arena_a = try ctx_a.createArena(16384);
+    const t_arena_a = try arena_a.allocTensor(&.{16}, .float32);
+
+    var sched_a = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx_a, 16384);
+    const t_sched_a0 = try sched_a.arenas[0].allocTensor(&.{16}, .float32);
+    const t_sched_a1 = try sched_a.arenas[1].allocTensor(&.{16}, .float32);
+
+    try std.testing.expectEqual(hc_a, t_aligned_a.owner.?.ctx);
+    try std.testing.expectEqual(hc_a, arena_a.ownerHold().?.ctx);
+    try std.testing.expectEqual(hc_a, sched_a.arenas[0].ownerHold().?.ctx);
+    try std.testing.expectEqual(hc_a, sched_a.arenas[1].ownerHold().?.ctx);
+
+    var cb_a = try ctx_a.beginCommandBuffer(false);
+    const raw_cb_a = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb_a);
+    {
+        var enc_a = try cb_a.beginCompute();
+        try enc_a.setTensor(t_aligned_a, 0);
+        try enc_a.setTensor(t_arena_a, 1);
+        try enc_a.setTensor(t_sched_a0, 2);
+        try enc_a.setTensor(t_sched_a1, 3);
+        enc_a.end();
+    }
+    try cb_a.commitAsync();
+    FakeBackend.fireCb(raw_cb_a, hal.CMD_STATUS_NOT_TERMINAL);
+
+    // Context A is faulted, while the process-wide fallback context stays completely clean.
+    try std.testing.expect(hc_a.isFaulted());
+    try std.testing.expect(!fallback.isFaulted());
+    try std.testing.expectError(Error.CommandBufferExecutionFailed, t_aligned_a.owner.?.waitForReuse());
+    try std.testing.expectError(Error.CommandBufferExecutionFailed, arena_a.reset());
+    try std.testing.expectError(Error.CommandBufferExecutionFailed, sched_a.arenas[0].reset());
+    try std.testing.expectError(Error.CommandBufferExecutionFailed, sched_a.arenas[1].reset());
+
+    cb_a.release();
+    sched_a.deinit();
+    arena_a.deinit();
+    aligned_a.deinit();
+    ctx_a.deinit();
+
+    // 2. Recreated Context B is healthy across all three owners.
+    const hc_b = try createFakeHc();
+    var ctx_b: qs.Context = .{
+        .allocator = std.testing.allocator,
+        .dev = dev,
+        .queue = stream,
+        .pipelines = qs.PipelineCache.init(std.testing.allocator),
+        .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeBackend.vt_with_handler, hc_b),
+        .hold_ctx = hc_b,
+    };
+    defer ctx_b.deinit();
+
+    var aligned_b = ctx_b.createAlignedWeightArena(std.testing.allocator);
+    defer aligned_b.deinit();
+    const t_aligned_b = try aligned_b.copyAligned(dev, &src_bytes, &.{16}, .float32);
+
+    var arena_b = try ctx_b.createArena(16384);
+    defer arena_b.deinit();
+    const t_arena_b = try arena_b.allocTensor(&.{16}, .float32);
+
+    var sched_b = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx_b, 16384);
+    defer sched_b.deinit();
+    const t_sched_b0 = try sched_b.arenas[0].allocTensor(&.{16}, .float32);
+    const t_sched_b1 = try sched_b.arenas[1].allocTensor(&.{16}, .float32);
+
+    try std.testing.expect(!hc_b.isFaulted());
+    try std.testing.expect(!fallback.isFaulted());
+
+    var cb_b = try ctx_b.beginCommandBuffer(false);
+    const raw_cb_b = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(raw_cb_b);
+    {
+        var enc_b = try cb_b.beginCompute();
+        try enc_b.setTensor(t_aligned_b, 0);
+        try enc_b.setTensor(t_arena_b, 1);
+        try enc_b.setTensor(t_sched_b0, 2);
+        try enc_b.setTensor(t_sched_b1, 3);
+        enc_b.end();
+    }
+    try cb_b.commitAsync();
+    FakeBackend.fireCb(raw_cb_b, 0);
+    cb_b.release();
+
+    try std.testing.expect(!hc_b.isFaulted());
+    try std.testing.expect(!fallback.isFaulted());
+    try t_aligned_b.owner.?.waitForReuse();
+    try arena_b.reset();
+    try sched_b.arenas[0].reset();
+    try sched_b.arenas[1].reset();
+    try sched_b.drainAll();
+}

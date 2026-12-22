@@ -28,9 +28,9 @@ TABLE = here/'parity-cases.tsv'
 COLUMNS = ['id','exports','form','param','dtype','shape','seeds']
 HOST_DEPENDENT = here/'parity-host-dependent.tsv'
 HOST_DEPENDENT_COLUMNS = ['id','device','remover']
-# Closed set of the 8 #919 host-dependent rows; #919 removes parity-host-dependent.tsv and this guard.
+# Closed set of the 6 remaining #919 host-dependent rows; #919 removes parity-host-dependent.tsv and this guard.
 ALLOWED_HOST_DEPENDENT_IDS = frozenset({
-    'mlx_cos', 'mlx_sin', 'mlx_log2', 'mlx_logaddexp',
+    'mlx_log2', 'mlx_logaddexp',
     'mlx_logsumexp_axis', 'mlx_random_normal', 'mlx_qqmm', 'mlx_gather_qqmm',
 })
 HOST_DEPENDENT_REMOVER = '#919'
@@ -102,6 +102,8 @@ FORMS = {
     **{f'edges_{op}': (0, (1, 1), None) for op in ('floor_divide', 'remainder', 'power', 'left_shift',
                                                   'right_shift')},
     'fedges_floor_divide': (0, (1, 1), None), 'fedges_remainder': (0, (1, 1), None),
+    'fedges_sin': (0, (1, 1), None), 'fedges_cos': (0, (1, 1), None),
+    'edges_sin': (0, (1, 1), None), 'edges_cos': (0, (1, 1), None),
     'view': (1, ANY, None), 'pad': (1, (2, 2), None), 'argpartition_axis': (1, ANY, None),
     'put_along_axis': (2, (2, 2), None), 'scatter_add_axis': (2, (2, 2), None),
     'slice_update_dynamic': (2, (2, 2), None),
@@ -240,7 +242,7 @@ def inventory(rows):
 
 
 def load_host_dependent(valid_ids, path=HOST_DEPENDENT, *, known_red_ids):
-    """Temporary allow-list for the 8 #919 host-dependent rows on Apple Paravirtual runners.
+    """Temporary allow-list for the 6 remaining #919 host-dependent rows on Apple Paravirtual runners.
     Refuses any row id outside ALLOWED_HOST_DEPENDENT_IDS, any remover other than #919, and any
     row also listed in the known-red ledger (`known_red_ids`: parse_ledger's ids, the ledger's
     one parser). #919 deletes parity-host-dependent.tsv and this guard."""
@@ -378,7 +380,7 @@ if sys.argv[1:] == ['--check']:
         except SystemExit:
             continue
         sys.exit(f'Coverage gate accepted regression {count}/{total}')
-    print(f'{len(rows)} parity cases. All native exports have test call sites. Coverage guard passed.')
+    print(f'{len(rows)} static parity test-map rows checked (no device parity run). All native exports have test call sites. Static coverage guard passed.')
     sys.exit(0)
 
 
@@ -639,7 +641,7 @@ def selftest():
     with tempfile.TemporaryDirectory() as tmpdir:
         td = Path(tmpdir)
         hdr = '# Temporary until #919.\nid\tdevice\tremover\n'
-        allowed_row = 'mlx_cos'
+        allowed_row = 'mlx_log2'
         empty_p = td/'empty.tsv'
         empty_p.write_bytes(hdr.encode())
         if load_host_dependent(set(ids), empty_p, known_red_ids=frozenset()) != {}:

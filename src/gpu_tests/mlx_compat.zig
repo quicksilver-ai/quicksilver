@@ -2487,7 +2487,7 @@ test "gpu: #1059 PR A managed_payload active memory matches safetensors bytes an
         }
         fn release(self: *@This()) void {
             if (self.refs.fetchSub(1, .acq_rel) != 1) return;
-            self.sf.deinit(null);
+            self.sf.close();
             self.unmapped.store(true, .release);
         }
         fn dtor(ctx: ?*anyopaque) callconv(.c) void {
@@ -2499,7 +2499,7 @@ test "gpu: #1059 PR A managed_payload active memory matches safetensors bytes an
     var owner: ShardOwner = .{
         .sf = try qs.weights.SafetensorsFile.openHostReadOnly(std.testing.allocator, path_z),
     };
-    defer if (!owner.unmapped.load(.acquire)) owner.sf.deinit(null);
+    defer if (!owner.unmapped.load(.acquire)) owner.sf.close();
 
     const a_slice = owner.sf.getBytes("a") orelse return error.TestUnexpectedResult;
     const b_slice = owner.sf.getBytes("b") orelse return error.TestUnexpectedResult;
@@ -2612,4 +2612,238 @@ test "gpu: #1059 PR A managed_payload active memory matches safetensors bytes an
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_active_memory(&active_post_borrow));
     try std.testing.expectEqual(active_before, active_post_borrow);
     for (borrowed, 0..) |v, i| try std.testing.expectEqual(@as(u8, @truncate(i ^ 0x5A)), v);
+}
+
+test "gpu: #397 mlx_fast_* optional array shape and bounds validation" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const ctx = try m.getContext();
+
+    var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x3970_0001 });
+    defer case.deinit();
+
+    const none = m.mlx_array_new();
+    defer _ = m.mlx_array_free(none);
+    const rope_base = m.mlx_optional_float{ .value = 10000.0, .has_value = true };
+
+    // ── 1. mlx_fast_rope & mlx_fast_rope_dynamic: optional freqs + dynamic offset ──
+    const rd = try case.dimsAllow(.{ .B = 2, .H = 3, .S = 5, .D = 64, .U = 1 }, .{ .one = &.{.U} });
+    const half_dims: i32 = @divExact(rd.D, 2);
+
+    const x_f32 = try case.mlxInput("rope_x_f32", .float32, &.{ rd.B, rd.H, rd.S, rd.D }, .{ .layout = .packed_no_contract });
+    const x_bf16 = try case.mlxInput("rope_x_bf16", .bfloat16, &.{ rd.B, rd.H, rd.S, rd.D }, .{ .layout = .packed_no_contract });
+    const freqs_short1 = try case.mlxInput("freqs_1", .float32, &.{1}, .{ .layout = .packed_no_contract });
+    const freqs_short31 = try case.mlxInput("freqs_31", .float32, &.{half_dims - 1}, .{ .layout = .packed_no_contract });
+    const freqs_long33 = try case.mlxInput("freqs_33", .float32, &.{half_dims + 1}, .{ .layout = .packed_no_contract });
+    const freqs_2d = try case.mlxInput("freqs_2d", .float32, &.{ 2, @divExact(half_dims, 2) }, .{ .layout = .packed_no_contract });
+    const freqs_2d_col = try case.mlxInput("freqs_2d_col", .float32, &.{ half_dims, 1 }, .{ .layout = .packed_no_contract });
+    var freqs_empty = m.mlx_array_new();
+    defer _ = m.mlx_array_free(freqs_empty);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&freqs_empty, &[_]c_int{0}, 1, .float32, s));
+
+    // Positive non-uniform valid freqs (1-D, len == dims/2).
+    var valid_freqs_vals: [32]f32 = undefined;
+    for (&valid_freqs_vals, 0..) |*v, i| v.* = 1.25 + @as(f32, @floatFromInt(i)) * 0.37;
+    const freqs_ok = try case.mlxInput("freqs_ok", .float32, &.{half_dims}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f32 = &valid_freqs_vals },
+    });
+
+    const off_ok_1 = try case.mlxInput("off_ok_1", .int32, &.{1}, .{ .layout = .packed_no_contract, .set = .{ .literal_i32 = &.{3} } });
+    const off_ok_b = try case.mlxInput("off_ok_b", .int32, &.{rd.B}, .{ .layout = .packed_no_contract, .set = .{ .literal_i32 = &.{ 3, 7 } } });
+    const off_2d = try case.mlxInput("off_2d", .int32, &.{ rd.B, 1 }, .{ .layout = .packed_no_contract, .set = .{ .literal_i32 = &.{ 3, 7 } } });
+    const off_f32 = try case.mlxInput("off_f32", .float32, &.{1}, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &.{3.0} } });
+    const off_bad_len = try case.mlxInput("off_bad_len", .int32, &.{rd.B + 1}, .{ .layout = .packed_no_contract, .set = .{ .literal_i32 = &.{ 1, 2, 3 } } });
+
+    const bad_freqs = [_]m.mlx_array{
+        freqs_short1.mlx_arr.?,
+        freqs_short31.mlx_arr.?,
+        freqs_long33.mlx_arr.?,
+        freqs_2d.mlx_arr.?,
+        freqs_2d_col.mlx_arr.?,
+        freqs_empty,
+    };
+    for ([_]m.mlx_array{ x_f32.mlx_arr.?, x_bf16.mlx_arr.? }) |x_arr| {
+        for (bad_freqs) |bf| {
+            var o1 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(o1);
+            try std.testing.expect(m.mlx_fast_rope(&o1, x_arr, rd.D, false, rope_base, 1.0, 3, bf, s) != 0);
+
+            var o2 = m.mlx_array_new();
+            defer _ = m.mlx_array_free(o2);
+            try std.testing.expect(m.mlx_fast_rope_dynamic(&o2, x_arr, rd.D, false, rope_base, 1.0, off_ok_1.mlx_arr.?, bf, s) != 0);
+        }
+    }
+
+    // Dynamic offset shape/dtype checks (including empty S=0 input).
+    var x_empty_s = m.mlx_array_new();
+    defer _ = m.mlx_array_free(x_empty_s);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&x_empty_s, &[_]c_int{ rd.B, rd.H, 0, rd.D }, 4, .float32, s));
+    for ([_]m.mlx_array{ off_2d.mlx_arr.?, off_f32.mlx_arr.?, off_bad_len.mlx_arr.? }) |bo| {
+        var o = m.mlx_array_new();
+        defer _ = m.mlx_array_free(o);
+        try std.testing.expect(m.mlx_fast_rope_dynamic(&o, x_f32.mlx_arr.?, rd.D, false, rope_base, 1.0, bo, none, s) != 0);
+    }
+    {
+        var o = m.mlx_array_new();
+        defer _ = m.mlx_array_free(o);
+        try std.testing.expect(m.mlx_fast_rope_dynamic(&o, x_empty_s, rd.D, false, rope_base, 1.0, off_bad_len.mlx_arr.?, none, s) != 0);
+    }
+
+    // Valid freqs control: verify every output element against host f64 reference (static + dynamic).
+    {
+        var out_s = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_s);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rope(&out_s, x_f32.mlx_arr.?, rd.D, false, rope_base, 1.0, 3, freqs_ok.mlx_arr.?, s));
+        var out_d = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_d);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rope_dynamic(&out_d, x_f32.mlx_arr.?, rd.D, false, rope_base, 1.0, off_ok_b.mlx_arr.?, freqs_ok.mlx_arr.?, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
+
+        const x_vals = try x_f32.logical(f32);
+        const got_s = m.mlx_array_data_float32(out_s).?[0..x_vals.len];
+        const got_d = m.mlx_array_data_float32(out_d).?[0..x_vals.len];
+        const B: usize = @intCast(rd.B);
+        const H: usize = @intCast(rd.H);
+        const S: usize = @intCast(rd.S);
+        const D: usize = @intCast(rd.D);
+        const half: usize = D / 2;
+        const dyn_offs = [_]i32{ 3, 7 };
+        for (0..B) |b| {
+            for (0..H) |h| {
+                for (0..S) |si| {
+                    const row_off = ((b * H + h) * S + si) * D;
+                    for (0..half) |di| {
+                        const x0: f64 = x_vals[row_off + di];
+                        const x1: f64 = x_vals[row_off + di + half];
+                        const inv_f: f64 = 1.0 / @as(f64, valid_freqs_vals[di]);
+                        const th_s: f64 = @as(f64, @floatFromInt(3 + @as(i32, @intCast(si)))) * inv_f;
+                        const th_d: f64 = @as(f64, @floatFromInt(dyn_offs[b] + @as(i32, @intCast(si)))) * inv_f;
+                        try std.testing.expectApproxEqAbs(@as(f32, @floatCast(x0 * @cos(th_s) - x1 * @sin(th_s))), got_s[row_off + di], 1e-5);
+                        try std.testing.expectApproxEqAbs(@as(f32, @floatCast(x0 * @sin(th_s) + x1 * @cos(th_s))), got_s[row_off + di + half], 1e-5);
+                        try std.testing.expectApproxEqAbs(@as(f32, @floatCast(x0 * @cos(th_d) - x1 * @sin(th_d))), got_d[row_off + di], 1e-5);
+                        try std.testing.expectApproxEqAbs(@as(f32, @floatCast(x0 * @sin(th_d) + x1 * @cos(th_d))), got_d[row_off + di + half], 1e-5);
+                    }
+                }
+            }
+        }
+    }
+
+    // ── 2. mlx_fast_scaled_dot_product_attention(_window): optional sinks & mask_arr ──
+    const sd = try case.dimsAllow(.{ .B = 2, .HQ = 6, .HKV = 3, .SQ = 4, .SK = 5, .D = 32, .U = 1 }, .{ .one = &.{.U} });
+    const q = try case.mlxInput("sdpa_q", .float32, &.{ sd.B, sd.HQ, sd.SQ, sd.D }, .{ .layout = .packed_no_contract });
+    const k = try case.mlxInput("sdpa_k", .float32, &.{ sd.B, sd.HKV, sd.SK, sd.D }, .{ .layout = .packed_no_contract });
+    const v = try case.mlxInput("sdpa_v", .float32, &.{ sd.B, sd.HKV, sd.SK, sd.D }, .{ .layout = .packed_no_contract });
+
+    const sinks_short1 = try case.mlxInput("sinks_1", .float32, &.{1}, .{ .layout = .packed_no_contract });
+    const sinks_short5 = try case.mlxInput("sinks_5", .float32, &.{sd.HQ - 1}, .{ .layout = .packed_no_contract });
+    const sinks_long7 = try case.mlxInput("sinks_7", .float32, &.{sd.HQ + 1}, .{ .layout = .packed_no_contract });
+    const sinks_2d = try case.mlxInput("sinks_2d", .float32, &.{ 1, sd.HQ }, .{ .layout = .packed_no_contract });
+    const sinks_2d_col = try case.mlxInput("sinks_2d_col", .float32, &.{ sd.HQ, 1 }, .{ .layout = .packed_no_contract });
+    const sinks_ok = try case.mlxInput("sinks_ok", .float32, &.{sd.HQ}, .{ .layout = .packed_no_contract });
+
+    const mask_5d = try case.mlxInput("mask_5d", .float32, &.{ 2, 2, 2, 2, sd.SK }, .{ .layout = .packed_no_contract });
+    const mask_bad_sk = try case.mlxInput("mask_bad_sk", .float32, &.{3}, .{ .layout = .packed_no_contract });
+    const mask_bad_hq = try case.mlxInput("mask_bad_hq", .float32, &.{ 1, sd.HQ - 1, sd.SQ, sd.SK }, .{ .layout = .packed_no_contract });
+    const mask_bad_b = try case.mlxInput("mask_bad_b", .float32, &.{ sd.B + 1, 1, sd.SQ, sd.SK }, .{ .layout = .packed_no_contract });
+    var mask_zero_sq = m.mlx_array_new();
+    defer _ = m.mlx_array_free(mask_zero_sq);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&mask_zero_sq, &[_]c_int{ 1, 1, 0, sd.SK }, 4, .float32, s));
+    const mask_ok = try case.mlxInput("mask_ok", .float32, &.{ sd.SQ, sd.SK }, .{ .layout = .packed_no_contract });
+
+    for ([_]m.mlx_array{ sinks_short1.mlx_arr.?, sinks_short5.mlx_arr.?, sinks_long7.mlx_arr.?, sinks_2d.mlx_arr.?, sinks_2d_col.mlx_arr.? }) |bs| {
+        var o = m.mlx_array_new();
+        defer _ = m.mlx_array_free(o);
+        try std.testing.expect(m.mlx_fast_scaled_dot_product_attention(&o, q.mlx_arr.?, k.mlx_arr.?, v.mlx_arr.?, 0.25, "", none, bs, false, s) != 0);
+    }
+    // mask_arr passed alongside mask_mode="causal" must be rejected.
+    {
+        var o = m.mlx_array_new();
+        defer _ = m.mlx_array_free(o);
+        try std.testing.expect(m.mlx_fast_scaled_dot_product_attention(&o, q.mlx_arr.?, k.mlx_arr.?, v.mlx_arr.?, 0.25, "causal", mask_ok.mlx_arr.?, none, false, s) != 0);
+    }
+    for ([_]m.mlx_array{ mask_5d.mlx_arr.?, mask_bad_sk.mlx_arr.?, mask_bad_hq.mlx_arr.?, mask_bad_b.mlx_arr.?, mask_zero_sq }) |bm| {
+        var o = m.mlx_array_new();
+        defer _ = m.mlx_array_free(o);
+        try std.testing.expect(m.mlx_fast_scaled_dot_product_attention(&o, q.mlx_arr.?, k.mlx_arr.?, v.mlx_arr.?, 0.25, "array", bm, none, false, s) != 0);
+    }
+    // Valid sinks + broadcastable 2-D mask control: verify against host f64 SDPA reference.
+    {
+        var o = m.mlx_array_new();
+        defer _ = m.mlx_array_free(o);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&o, q.mlx_arr.?, k.mlx_arr.?, v.mlx_arr.?, 0.25, "array", mask_ok.mlx_arr.?, sinks_ok.mlx_arr.?, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
+
+        const qv = try q.logical(f32);
+        const kv = try k.logical(f32);
+        const vv = try v.logical(f32);
+        const mv = try mask_ok.logical(f32);
+        const sv = try sinks_ok.logical(f32);
+        const got = m.mlx_array_data_float32(o).?[0..qv.len];
+        const B: usize = @intCast(sd.B);
+        const HQ: usize = @intCast(sd.HQ);
+        const HKV: usize = @intCast(sd.HKV);
+        const SQ: usize = @intCast(sd.SQ);
+        const SK: usize = @intCast(sd.SK);
+        const D: usize = @intCast(sd.D);
+        const gqa = HQ / HKV;
+        for (0..B) |b| {
+            for (0..HQ) |hq| {
+                const hkv = hq / gqa;
+                for (0..SQ) |sq| {
+                    var scores: [5]f64 = undefined;
+                    var max_sc: f64 = sv[hq];
+                    for (0..SK) |sk| {
+                        var dot: f64 = 0.0;
+                        for (0..D) |dd| {
+                            dot += @as(f64, qv[((b * HQ + hq) * SQ + sq) * D + dd]) *
+                                @as(f64, kv[((b * HKV + hkv) * SK + sk) * D + dd]);
+                        }
+                        scores[sk] = dot * 0.25 + @as(f64, mv[sq * SK + sk]);
+                        if (scores[sk] > max_sc) max_sc = scores[sk];
+                    }
+                    var denom: f64 = @exp(@as(f64, sv[hq]) - max_sc);
+                    var exps: [5]f64 = undefined;
+                    for (0..SK) |sk| {
+                        exps[sk] = @exp(scores[sk] - max_sc);
+                        denom += exps[sk];
+                    }
+                    for (0..D) |dd| {
+                        var acc: f64 = 0.0;
+                        for (0..SK) |sk| {
+                            acc += (exps[sk] / denom) * @as(f64, vv[((b * HKV + hkv) * SK + sk) * D + dd]);
+                        }
+                        try std.testing.expectApproxEqAbs(@as(f32, @floatCast(acc)), got[((b * HQ + hq) * SQ + sq) * D + dd], 1e-4);
+                    }
+                }
+            }
+        }
+    }
+
+    // ── 3. Regression: already-validated optional args on layer_norm and gated_delta_update ──
+    const ln_x = try case.mlxInput("ln_x", .float32, &.{ 2, 16 }, .{ .layout = .packed_no_contract });
+    const ln_bad_w = try case.mlxInput("ln_bad_w", .float32, &.{1}, .{ .layout = .packed_no_contract });
+    const ln_2d_w = try case.mlxInput("ln_2d_w", .float32, &.{ 1, 16 }, .{ .layout = .packed_no_contract });
+    {
+        var o = m.mlx_array_new();
+        defer _ = m.mlx_array_free(o);
+        try std.testing.expect(m.mlx_fast_layer_norm(&o, ln_x.mlx_arr.?, ln_bad_w.mlx_arr.?, none, 1e-5, s) != 0);
+        try std.testing.expect(m.mlx_fast_layer_norm(&o, ln_x.mlx_arr.?, none, ln_bad_w.mlx_arr.?, 1e-5, s) != 0);
+        try std.testing.expect(m.mlx_fast_layer_norm(&o, ln_x.mlx_arr.?, ln_2d_w.mlx_arr.?, none, 1e-5, s) != 0);
+    }
+
+    const gd_q = try case.mlxInput("gd_q", .float32, &.{ 2, 3, 2, 8 }, .{ .layout = .packed_no_contract });
+    const gd_v = try case.mlxInput("gd_v", .float32, &.{ 2, 3, 2, 10 }, .{ .layout = .packed_no_contract });
+    const gd_g = try case.mlxInput("gd_g", .float32, &.{ 2, 3, 2 }, .{ .layout = .packed_no_contract });
+    const gd_bad_init = try case.mlxInput("gd_bad_init", .float32, &.{ 2, 2, 10, 4 }, .{ .layout = .packed_no_contract });
+    const gd_bad_mask = try case.mlxInput("gd_bad_mask", .bool_, &.{ 2, 2 }, .{ .layout = .packed_no_contract });
+    {
+        var out_v = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(out_v);
+        try std.testing.expect(m.mlx_fast_gated_delta_update(&out_v, gd_q.mlx_arr.?, gd_q.mlx_arr.?, gd_v.mlx_arr.?, gd_g.mlx_arr.?, gd_g.mlx_arr.?, gd_bad_init.mlx_arr.?, none, s) != 0);
+        try std.testing.expect(m.mlx_fast_gated_delta_update(&out_v, gd_q.mlx_arr.?, gd_q.mlx_arr.?, gd_v.mlx_arr.?, gd_g.mlx_arr.?, gd_g.mlx_arr.?, none, gd_bad_mask.mlx_arr.?, s) != 0);
+    }
+
+    try case.finish();
 }

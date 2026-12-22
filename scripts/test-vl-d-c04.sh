@@ -38,7 +38,7 @@ expect_pass() {
 workflow_header() {
   cat <<'YAML'
 name: Case
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -54,7 +54,7 @@ expect_pass "C04a current .github/ tree passes pipefail check" "$ROOT/.github"
 mkdir -p "$TMP/missing-default/workflows"
 cat > "$TMP/missing-default/workflows/bad.yml" <<'YAML'
 name: Bad
-on: push
+"on": push
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -69,7 +69,7 @@ expect_fail_msg "C04b missing defaults.run.shell rejected" "$TMP/missing-default
 mkdir -p "$TMP/bad-step-shell/workflows"
 cat > "$TMP/bad-step-shell/workflows/override.yml" <<'YAML'
 name: BadStepShell
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -87,7 +87,7 @@ expect_fail_msg "C04c step shell override without pipefail rejected" "$TMP/bad-s
 mkdir -p "$TMP/bad-job-shell/workflows"
 cat > "$TMP/bad-job-shell/workflows/job-override.yml" <<'YAML'
 name: BadJobShell
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -106,7 +106,7 @@ expect_fail_msg "C04d job shell override without pipefail rejected" "$TMP/bad-jo
 mkdir -p "$TMP/bad-local-step/workflows"
 cat > "$TMP/bad-local-step/workflows/w.yml" <<'YAML'
 name: LocalStep
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -123,7 +123,7 @@ expect_fail_msg "C04i step-level local uses rejected" "$TMP/bad-local-step" \
 mkdir -p "$TMP/bad-plus-pipefail/workflows"
 cat > "$TMP/bad-plus-pipefail/workflows/neg.yml" <<'YAML'
 name: NegPipefail
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail +o pipefail {0}
@@ -139,7 +139,7 @@ expect_fail_msg "C04j +o pipefail negation rejected" "$TMP/bad-plus-pipefail" \
 mkdir -p "$TMP/bad-plus-e/workflows"
 cat > "$TMP/bad-plus-e/workflows/neg.yml" <<'YAML'
 name: NegErrexit
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -157,7 +157,7 @@ expect_fail_msg "C04k +e negation rejected" "$TMP/bad-plus-e" \
 mkdir -p "$TMP/bad-reenabled/workflows"
 cat > "$TMP/bad-reenabled/workflows/ok.yml" <<'YAML'
 name: Reenabled
-on: push
+"on": push
 defaults:
   run:
     shell: bash +e -eo pipefail {0}
@@ -173,7 +173,7 @@ expect_fail_msg "C04l shell string differing from the allowlist rejected" "$TMP/
 mkdir -p "$TMP/bad-local-uses/workflows"
 cat > "$TMP/bad-local-uses/workflows/outside.yml" <<'YAML'
 name: OutsideUses
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -190,7 +190,7 @@ expect_fail_msg "C04m local uses outside .github/ rejected" "$TMP/bad-local-uses
 mkdir -p "$TMP/bad-traversal-uses/workflows"
 cat > "$TMP/bad-traversal-uses/workflows/traversal.yml" <<'YAML'
 name: TraversalUses
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -211,7 +211,7 @@ expect_fail_msg "C04o nested .. traversal out of .github/ rejected" "$TMP/bad-tr
 mkdir -p "$TMP/good-reusable/workflows"
 cat > "$TMP/good-reusable/workflows/r.yml" <<'YAML'
 name: Reusable
-on:
+"on":
   workflow_call:
 defaults:
   run:
@@ -224,7 +224,7 @@ jobs:
 YAML
 cat > "$TMP/good-reusable/workflows/caller.yml" <<'YAML'
 name: Caller
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -252,7 +252,7 @@ expect_pass "C04p job-level reusable workflow and allowlisted actions pass" "$TM
 mkdir -p "$TMP/bad-cache-tag/workflows"
 cat > "$TMP/bad-cache-tag/workflows/w.yml" <<'YAML'
 name: BadCacheTag
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -269,7 +269,7 @@ expect_fail_msg "C04p2 unpinned actions/cache@v6 tag rejected" "$TMP/bad-cache-t
 mkdir -p "$TMP/t-expr-defaults/workflows"
 cat > "$TMP/t-expr-defaults/workflows/w.yml" <<'YAML'
 name: ExprDefaults
-on: push
+"on": push
 defaults:
   run: ${{ fromJSON('{"shell":"sh {0}"}') }}
 jobs:
@@ -284,7 +284,7 @@ expect_fail_msg "T1 expression defaults.run fails" "$TMP/t-expr-defaults" \
 mkdir -p "$TMP/t-expr-key/workflows"
 cat > "$TMP/t-expr-key/workflows/w.yml" <<'YAML'
 name: ExprKey
-on: push
+"on": push
 defaults:
   run:
     ${{ 'shell' }}: sh {0}
@@ -300,7 +300,7 @@ expect_fail_msg "T2 expression mapping key fails" "$TMP/t-expr-key" \
 mkdir -p "$TMP/t-nonmap-job/workflows"
 cat > "$TMP/t-nonmap-job/workflows/w.yml" <<'YAML'
 name: NonMapJob
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -313,7 +313,7 @@ expect_fail_msg "T3 non-mapping job fails" "$TMP/t-nonmap-job" \
 mkdir -p "$TMP/t-nonmap-step/workflows"
 cat > "$TMP/t-nonmap-step/workflows/w.yml" <<'YAML'
 name: NonMapStep
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -329,7 +329,7 @@ expect_fail_msg "T4 non-mapping step fails" "$TMP/t-nonmap-step" \
 mkdir -p "$TMP/t-nonlist-steps/workflows"
 cat > "$TMP/t-nonlist-steps/workflows/w.yml" <<'YAML'
 name: NonListSteps
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -345,7 +345,7 @@ expect_fail_msg "T5 non-list steps fails" "$TMP/t-nonlist-steps" \
 mkdir -p "$TMP/t-extra-run-key/workflows"
 cat > "$TMP/t-extra-run-key/workflows/w.yml" <<'YAML'
 name: ExtraRunKey
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -362,7 +362,7 @@ expect_fail_msg "T6 extra key in defaults.run fails" "$TMP/t-extra-run-key" \
 mkdir -p "$TMP/t-github-script/workflows"
 cat > "$TMP/t-github-script/workflows/w.yml" <<'YAML'
 name: GithubScript
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -379,7 +379,7 @@ expect_fail_msg "T7 actions/github-script fails" "$TMP/t-github-script" \
 mkdir -p "$TMP/t-nonstring-uses/workflows"
 cat > "$TMP/t-nonstring-uses/workflows/w.yml" <<'YAML'
 name: NonStringUses
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -407,7 +407,7 @@ expect_fail_msg "T10 symlinked workflows directory fails" "$TMP/t-wf-symlink/git
 
 mkdir -p "$TMP/t-subfolder/github/workflows/sub"
 cp "$TMP/good-reusable/workflows/r.yml" "$TMP/t-subfolder/github/workflows/ok.yml"
-printf 'name: Sub\non: push\n' > "$TMP/t-subfolder/github/workflows/sub/x.yml"
+printf 'name: Sub\n"on": push\n' > "$TMP/t-subfolder/github/workflows/sub/x.yml"
 expect_fail_msg "T11 workflow subfolder entry fails" "$TMP/t-subfolder/github" \
   "$TMP/t-subfolder/github/workflows/sub: entry is not a regular file"
 
@@ -426,7 +426,7 @@ expect_fail_msg "T13 symlinked workflow file fails" "$TMP/t-file-symlink/github"
 mkdir -p "$TMP/t-hidden-action/workflows"
 cat > "$TMP/t-hidden-action/workflows/w.yml" <<'YAML'
 name: HiddenAction
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -455,7 +455,7 @@ YAML
 ln -s ../../outside "$TMP/r01/github/actions/x"
 cat > "$TMP/r01/github/workflows/w.yml" <<'YAML'
 name: R01
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -482,7 +482,7 @@ runs:
 YAML
 cat > "$TMP/r02/github/workflows/w.yml" <<'YAML'
 name: R02
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -509,7 +509,7 @@ runs:
 YAML
 cat > "$TMP/r03/github/workflows/w.yml" <<'YAML'
 name: R03
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -526,7 +526,7 @@ expect_fail_msg "R03 runs.using case composite refused" "$TMP/r03/github" \
 mkdir -p "$TMP/r05/github/workflows"
 cat > "$TMP/r05/github/workflows/w.yml" <<'YAML'
 name: R05
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -545,7 +545,7 @@ expect_fail_msg "R05 generated local action refused" "$TMP/r05/github" \
 mkdir -p "$TMP/r06/github/workflows"
 cat > "$TMP/r06/github/workflows/w.yml" <<'YAML'
 name: R06
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -568,7 +568,7 @@ expect_fail_msg "R06 matrix-expanded job shell refused" "$TMP/r06/github" \
 mkdir -p "$TMP/r07/github/workflows"
 cat > "$TMP/r07/github/workflows/w.yml" <<'YAML'
 name: R07
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -586,7 +586,7 @@ expect_fail_msg "R07 repo path shell refused" "$TMP/r07/github" \
 mkdir -p "$TMP/r08/github/workflows"
 cat > "$TMP/r08/github/workflows/w.yml" <<'YAML'
 name: R08
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -610,7 +610,7 @@ runs:
 YAML
 cat > "$TMP/r09/github/workflows/w.yml" <<'YAML'
 name: R09
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -647,7 +647,7 @@ runs:
 YAML
 cat > "$TMP/r10/github/workflows/w.yml" <<'YAML'
 name: R10
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -677,7 +677,7 @@ runs:
 YAML
 cat > "$TMP/r11/github/workflows/w.yml" <<'YAML'
 name: R11
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -694,7 +694,7 @@ expect_fail_msg "R11 composite shell from input refused" "$TMP/r11/github" \
 mkdir -p "$TMP/r12/github/workflows"
 cat > "$TMP/r12/github/workflows/ok.yml" <<'YAML'
 name: R12 ok
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -706,7 +706,7 @@ jobs:
 YAML
 cat > "$TMP/r12/github/workflows/.h.yml" <<'YAML'
 name: R12 hidden
-on: push
+"on": push
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -732,7 +732,7 @@ YAML
 ln -s "$TMP/r13/outside" "$TMP/r13/github/actions/x"
 cat > "$TMP/r13/github/workflows/w.yml" <<'YAML'
 name: R13
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -760,7 +760,7 @@ YAML
 ln -s ../ci "$TMP/r14/github/actions"
 cat > "$TMP/r14/github/workflows/w.yml" <<'YAML'
 name: R14
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -787,7 +787,7 @@ runs:
 YAML
 cat > "$TMP/r15/github/workflows/w.yml" <<'YAML'
 name: R15
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -804,7 +804,7 @@ expect_fail_msg "R15 self-repository ref refused" "$TMP/r15/github" \
 mkdir -p "$TMP/n1/github/workflows"
 cat > "$TMP/n1/github/workflows/w.yml" <<'YAML'
 name: N1
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail -c "set +o pipefail; . $0" {0}
@@ -821,7 +821,7 @@ expect_fail_msg "N1 shell -c trick refused" "$TMP/n1/github" \
 mkdir -p "$TMP/n2/github/workflows"
 cat > "$TMP/n2/github/workflows/w.yml" <<'YAML'
 name: N2
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -841,7 +841,7 @@ expect_fail_msg "N2 docker:// step refused" "$TMP/n2/github" \
 mkdir -p "$TMP/t-shell-no-run/workflows"
 cat > "$TMP/t-shell-no-run/workflows/w.yml" <<'YAML'
 name: ShellNoRun
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -859,7 +859,7 @@ expect_fail_msg "T15 shell on a step without run fails" "$TMP/t-shell-no-run" \
 mkdir -p "$TMP/t-uses-suffix/workflows"
 cat > "$TMP/t-uses-suffix/workflows/w.yml" <<'YAML'
 name: UsesSuffix
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -893,7 +893,7 @@ for step_state in ok bad absent; do
       mkdir -p "$d"
       f="$d/w.yml"
       {
-        printf 'name: Combo\non: push\n'
+        printf 'name: Combo\n"on": push\n'
         case "$wf_state" in
           absent) ;;
           ok) printf 'defaults:\n  run:\n    shell: bash -eo pipefail {0}\n' ;;
@@ -954,7 +954,7 @@ fi
 mkdir -p "$TMP/p1/workflows"
 cat > "$TMP/p1/workflows/w.yml" <<'YAML'
 name: P1
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -973,7 +973,7 @@ expect_fail_msg "P1 job defaults.run without shell fails" "$TMP/p1" \
 mkdir -p "$TMP/p2/workflows"
 cat > "$TMP/p2/workflows/w.yml" <<'YAML'
 name: P2 safe
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -984,7 +984,7 @@ jobs:
       - run: echo ok
 ---
 name: P2 unsafe
-on: push
+"on": push
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -993,17 +993,17 @@ jobs:
         run: false | true
 YAML
 expect_fail_msg "P2 multi-document workflow fails" "$TMP/p2" \
-  "$TMP/p2/workflows/w.yml: must contain exactly one YAML document"
+  "$TMP/p2/workflows/w.yml: qsyaml-to-json: MultipleDocuments"
 
 mkdir -p "$TMP/p2-empty/workflows"
 : > "$TMP/p2-empty/workflows/w.yml"
 expect_fail_msg "P2 empty workflow file fails" "$TMP/p2-empty" \
-  "$TMP/p2-empty/workflows/w.yml: must contain exactly one YAML document"
+  "$TMP/p2-empty/workflows/w.yml: qsyaml-to-json: EmptyDocument"
 
 mkdir -p "$TMP/p4/workflows"
 cat > "$TMP/p4/workflows/w.yml" <<'YAML'
 name: P4
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -1022,7 +1022,7 @@ expect_fail_msg "P4 empty job shell fails" "$TMP/p4" \
 mkdir -p "$TMP/p5/workflows"
 cat > "$TMP/p5/workflows/w.yml" <<'YAML'
 name: P5
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -1039,7 +1039,7 @@ expect_fail_msg "P5 empty step shell fails" "$TMP/p5" \
 mkdir -p "$TMP/p6/workflows"
 cat > "$TMP/p6/workflows/w.yml" <<'YAML'
 name: P6
-on: push
+"on": push
 defaults: {}
 jobs:
   build:
@@ -1098,7 +1098,7 @@ fi
 mkdir -p "$TMP/p5-unadmitted/workflows"
 cat > "$TMP/p5-unadmitted/workflows/darkbloom-route.yml" <<'YAML'
 name: Route
-on:
+"on":
   workflow_call:
     inputs:
       lanes:
@@ -1114,7 +1114,7 @@ jobs:
 YAML
 cat > "$TMP/p5-unadmitted/workflows/w.yml" <<'YAML'
 name: UnadmittedFallback
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -1145,7 +1145,7 @@ make_p5_case() {
   cp "$TMP/p5-unadmitted/workflows/darkbloom-route.yml" "$dir/workflows/darkbloom-route.yml"
   cat > "$dir/workflows/w.yml" <<YAML
 name: RouteCase
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -1244,7 +1244,7 @@ make_c05_case() {
   {
     cat <<YAML
 name: C05-${name}
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
@@ -1457,19 +1457,299 @@ d_c05_ok="$(make_c05_case downloads-and-quicktok <<'YAML'
         with:
           path: |
             ${{ steps.linux-pins.outputs.zig_cache_dir }}
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            packages/quicktok/rust/target
             ${{ runner.temp }}/hf-cache
           key: test-key
 YAML
 )"
 expect_pass "C05_ok proven fetch-pinned output and quicktok paths pass" "$d_c05_ok"
 
-if out_qsa=$(bash "$ROOT/scripts/qpk-source-archive.sh" --check-workflow "$ROOT/.github/workflows/release-qpk.yml" 2>&1); then
-  pass "QSA1 qpk-source-archive.sh --check-workflow accepts current release-qpk.yml"
+# #445 (YAML PR 3): check-workflow-pipefail.rb parses exclusively via qsyaml-to-json
+# (single YAML parser, zero Psych / YAML.safe_load in Ruby). Plain typed keys
+# (on/yes/y/true, off/no/n/false, 1/01), duplicate keys, anchors/aliases, merge
+# keys ('<<'), explicit tags, and non-scalar keys are all refused fail-closed by qsyaml.
+make_y445_pair() {
+  local case_name="$1"
+  local unsafe_key="$2"
+  local safe_key="$3"
+  local d="$TMP/y445-$case_name"
+  mkdir -p "$d/workflows"
+  cat > "$d/workflows/ci.yml" <<YAML
+name: CI
+"on": push
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  ${unsafe_key}:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: unsafe
+        shell: bash -e {0}
+        run: false | true
+  ${safe_key}:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo safe
+YAML
+  printf '%s' "$d"
+}
+
+d_y01="$(make_y445_pair on-true on true)"
+expect_fail_msg "Y01 unquoted on:/true: job ids refused by qsyaml N2" "$d_y01" \
+  "$d_y01/workflows/ci.yml: qsyaml-to-json: InvalidYaml"
+
+d_y02="$(make_y445_pair yes-true yes true)"
+expect_fail_msg "Y02 unquoted yes:/true: job ids refused by qsyaml N2" "$d_y02" \
+  "$d_y02/workflows/ci.yml: qsyaml-to-json: InvalidYaml"
+
+d_y03="$(make_y445_pair off-false off false)"
+expect_fail_msg "Y03 unquoted off:/false: job ids refused by qsyaml N2" "$d_y03" \
+  "$d_y03/workflows/ci.yml: qsyaml-to-json: InvalidYaml"
+
+d_y04="$(make_y445_pair no-false no false)"
+expect_fail_msg "Y04 unquoted no:/false: job ids refused by qsyaml N2" "$d_y04" \
+  "$d_y04/workflows/ci.yml: qsyaml-to-json: InvalidYaml"
+
+d_y05="$(make_y445_pair y-true y true)"
+expect_fail_msg "Y05 unquoted y:/true: job ids refused by qsyaml N2" "$d_y05" \
+  "$d_y05/workflows/ci.yml: qsyaml-to-json: InvalidYaml"
+
+d_y06="$(make_y445_pair n-false n false)"
+expect_fail_msg "Y06 unquoted n:/false: job ids refused by qsyaml N2" "$d_y06" \
+  "$d_y06/workflows/ci.yml: qsyaml-to-json: InvalidYaml"
+
+d_y07="$(make_y445_pair int-octal 1 01)"
+expect_fail_msg "Y07 unquoted 1:/01: job ids refused by qsyaml N2" "$d_y07" \
+  "$d_y07/workflows/ci.yml: qsyaml-to-json: InvalidYaml"
+
+d_y08="$(make_y445_pair dup-job build build)"
+expect_fail_msg "Y08 duplicate job key refused by qsyaml" "$d_y08" \
+  "$d_y08/workflows/ci.yml: qsyaml-to-json: DuplicateKey"
+
+d_y09="$(make_y445_pair unquoted-and-quoted-on on '"on"')"
+expect_fail_msg "Y09 unquoted on: with quoted \"on\": refused by qsyaml" "$d_y09" \
+  "$d_y09/workflows/ci.yml: qsyaml-to-json: InvalidYaml"
+
+d_y09b="$TMP/y445-double-and-single-quoted-on"
+mkdir -p "$d_y09b/workflows"
+cat > "$d_y09b/workflows/ci.yml" <<'YAML'
+name: CI
+"on": push
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  "on":
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo safe1
+  'on':
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo safe2
+YAML
+expect_fail_msg "Y09b double-quoted \"on\": and single-quoted 'on': refused as DuplicateKey" "$d_y09b" \
+  "$d_y09b/workflows/ci.yml: qsyaml-to-json: DuplicateKey"
+
+d_y10="$TMP/y445-dup-shell"
+mkdir -p "$d_y10/workflows"
+cat > "$d_y10/workflows/ci.yml" <<'YAML'
+name: CI
+"on": push
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: unsafe
+        shell: bash -e {0}
+        shell: bash -eo pipefail {0}
+        run: false | true
+YAML
+expect_fail_msg "Y10 duplicate shell key inside step refused by qsyaml" "$d_y10" \
+  "$d_y10/workflows/ci.yml: qsyaml-to-json: DuplicateKey"
+
+d_y11="$TMP/y445-anchor-merge"
+mkdir -p "$d_y11/workflows"
+cat > "$d_y11/workflows/ci.yml" <<'YAML'
+name: CI
+"on": push
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+x-safe: &safe
+  shell: bash -eo pipefail {0}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: merged
+        <<: *safe
+        run: echo ok
+YAML
+expect_fail_msg "Y11 YAML anchors and merge keys refused by qsyaml" "$d_y11" \
+  "$d_y11/workflows/ci.yml: qsyaml-to-json: InvalidYaml"
+
+d_y11b="$TMP/y445-unanchored-merge"
+mkdir -p "$d_y11b/workflows"
+cat > "$d_y11b/workflows/ci.yml" <<'YAML'
+name: CI
+"on": push
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: merged
+        <<:
+          shell: bash -eo pipefail {0}
+        run: echo ok
+YAML
+expect_fail_msg "Y11b unanchored YAML merge key refused by qsyaml" "$d_y11b" \
+  "$d_y11b/workflows/ci.yml: qsyaml-to-json: InvalidYaml"
+
+d_y12="$TMP/y445-explicit-tag"
+mkdir -p "$d_y12/workflows"
+cat > "$d_y12/workflows/ci.yml" <<'YAML'
+name: CI
+"on": push
+defaults:
+  run:
+    shell: !!str bash -eo pipefail {0}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ok
+YAML
+expect_fail_msg "Y12 explicit YAML tags refused by qsyaml" "$d_y12" \
+  "$d_y12/workflows/ci.yml: qsyaml-to-json: InvalidYaml"
+
+d_y13="$TMP/y445-nonscalar-key"
+mkdir -p "$d_y13/workflows"
+cat > "$d_y13/workflows/ci.yml" <<'YAML'
+name: CI
+"on": push
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  ? [a, b]
+  : runs-on: ubuntu-24.04
+    steps:
+      - run: echo ok
+YAML
+expect_fail_msg "Y13 non-scalar mapping key refused by qsyaml" "$d_y13" \
+  "$d_y13/workflows/ci.yml: qsyaml-to-json: InvalidYaml"
+
+d_y14="$TMP/y445-safe-quoted-bool-ids"
+mkdir -p "$d_y14/workflows"
+cat > "$d_y14/workflows/ci.yml" <<'YAML'
+name: CI
+"on": push
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  "on":
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo on
+  "true":
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo true
+  "off":
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo off
+  "false":
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo false
+YAML
+expect_pass "Y14 compliant workflows with quoted on/true/off/false job ids pass" "$d_y14"
+
+d_y14b="$(make_y445_pair quoted-on-unsafe-true-safe '"on"' '"true"')"
+expect_fail_msg "Y14b quoted \"on\": unsafe job with quoted \"true\": safe job caught" "$d_y14b" \
+  "$d_y14b/workflows/ci.yml: jobs.on.steps[unsafe].shell: effective shell must equal"
+
+if grep -Eq 'require[[:space:]]+["'\''](yaml|psych)["'\'']|\bYAML\.|\bPsych\b' "$CHECKER"; then
+  fail "Y15 check-workflow-pipefail.rb contains no Ruby YAML/Psych parser" "found YAML/Psych reference in $CHECKER"
 else
-  fail "QSA1 qpk-source-archive.sh --check-workflow accepts current release-qpk.yml" "$out_qsa"
+  pass "Y15 check-workflow-pipefail.rb contains no Ruby YAML/Psych parser"
+fi
+
+# ── qpk-source-archive.sh --check-workflow via qsyaml-to-json ────────────────
+QSA_SCRIPT="$ROOT/scripts/qpk-source-archive.sh"
+if qsa_out="$("$QSA_SCRIPT" --check-workflow 2>&1)"; then
+  pass "QSA1 qpk-source-archive.sh --check-workflow passes on repo release-qpk.yml via qsyaml"
+else
+  fail "QSA1 qpk-source-archive.sh --check-workflow passes on repo release-qpk.yml via qsyaml" "$qsa_out"
+fi
+
+qsa_unquoted="$TMP/qsa-unquoted-on.yml"
+cat > "$qsa_unquoted" <<'YAML'
+name: Release Quickpack
+on:
+  push:
+    paths:
+      - 'packages/quickpack/**'
+      - 'packages/quickdevice/**'
+      - 'packages/qsyaml/**'
+      - 'packages/fsopen/**'
+      - 'packages/qsenv/**'
+      - 'packages/quickterm/**'
+YAML
+if qsa_out="$("$QSA_SCRIPT" --check-workflow "$qsa_unquoted" 2>&1)"; then
+  fail "QSA2 qpk-source-archive.sh refuses unquoted on: via qsyaml-to-json" "unexpected exit 0"
+elif grep -Fq "qsyaml-to-json: InvalidYaml" <<<"$qsa_out"; then
+  pass "QSA2 qpk-source-archive.sh refuses unquoted on: via qsyaml-to-json"
+else
+  fail "QSA2 qpk-source-archive.sh refuses unquoted on: via qsyaml-to-json" "$qsa_out"
+fi
+
+qsa_missing="$TMP/qsa-missing-pkg.yml"
+cat > "$qsa_missing" <<'YAML'
+name: Release Quickpack
+"on":
+  push:
+    paths:
+      - 'packages/quickpack/**'
+      - 'packages/quickdevice/**'
+      - 'packages/fsopen/**'
+      - 'packages/qsenv/**'
+      - 'packages/quickterm/**'
+YAML
+if qsa_out="$("$QSA_SCRIPT" --check-workflow "$qsa_missing" 2>&1)"; then
+  fail "QSA3 qpk-source-archive.sh catches missing package path via qsyaml-to-json" "unexpected exit 0"
+elif grep -Fq "missing 'packages/qsyaml/**'" <<<"$qsa_out"; then
+  pass "QSA3 qpk-source-archive.sh catches missing package path via qsyaml-to-json"
+else
+  fail "QSA3 qpk-source-archive.sh catches missing package path via qsyaml-to-json" "$qsa_out"
+fi
+
+qsa_flow="$TMP/qsa-flow-paths.yml"
+cat > "$qsa_flow" <<'YAML'
+name: Release Quickpack
+"on":
+  push:
+    paths: ['packages/quickpack/**', 'packages/quickdevice/**', 'packages/qsyaml/**', 'packages/fsopen/**', 'packages/qsenv/**', 'packages/quickterm/**']
+YAML
+if qsa_out="$("$QSA_SCRIPT" --check-workflow "$qsa_flow" 2>&1)"; then
+  pass "QSA4 qpk-source-archive.sh parses flow-sequence on.push.paths via qsyaml-to-json"
+else
+  fail "QSA4 qpk-source-archive.sh parses flow-sequence on.push.paths via qsyaml-to-json" "$qsa_out"
+fi
+
+if grep -Eq '\bawk\b' "$QSA_SCRIPT"; then
+  fail "QSA5 qpk-source-archive.sh contains no awk workflow parser" "found awk in $QSA_SCRIPT"
+else
+  pass "QSA5 qpk-source-archive.sh contains no awk workflow parser"
 fi
 
 echo "VL-D C04 checks: ${PASS} passed, ${FAIL} failed"

@@ -67,18 +67,6 @@ pub const NoBinopOnField = struct {
     passing_positions: []const ast.Position = &.{ .container_field_decl, .struct_init_field_name },
 };
 
-/// Requires every `pub fn` in scope taking `*param_type` to enter through the declared route/validate
-/// sequence (or a valid same-file forward to a checked function), failing closed on `anytype`,
-/// same-file type aliases, and non-canonical pointer forms.
-pub const FnRequires = struct {
-    param_type: []const u8,
-    before: []const []const u8 = &.{},
-    first: []const u8,
-    require_route_switch: bool = true,
-    forbidden_after: []const []const u8 = &.{},
-    forbid_vt_kind_after: bool = true,
-};
-
 /// Forbids listed name tokens anywhere inside the specified dotted declarations (and their
 /// nested declarations), e.g. forbidding `*Runtime` in late-path structs (`OG-2b`) or host
 /// callback names / `g_mu` inside `withOwner` sections (`OG-1b`).
@@ -250,7 +238,6 @@ pub const Rule = union(enum) {
     strings_only_in_owners: []const []const u8,
     strings_match_only_in_owners: StringsMatchOnlyInOwners,
     no_binop_on_field: NoBinopOnField,
-    fn_requires: FnRequires,
     forbid_names_in_decls: ForbidNamesInDecls,
     no_self_after_rmw: NoSelfAfterRmw,
     untrusted_git_subcommands: UntrustedGitSubcommands,

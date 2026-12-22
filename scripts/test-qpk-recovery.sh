@@ -9,7 +9,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=scripts/ci/test-lib.sh
 source "$root/scripts/ci/test-lib.sh"
-python3 -I - "${1:-./zig-out/bin/qpk}" <<'PY'
+qs_run_python_block python3 -I - "${1:-./zig-out/bin/qpk}" <<'PY'
 import os
 import json
 import shlex

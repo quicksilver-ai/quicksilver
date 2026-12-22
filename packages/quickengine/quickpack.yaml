@@ -12,35 +12,35 @@ toolchain:
 
 entrypoints:
   default:
-    library: zig-out/lib/libquickengine.dylib
+    library: zig-out/lib/libquickengine{ext}
     symbol: mlx_serve_engine_v1
     build: zig build -Doptimize=ReleaseFast
   macos-arm64:
-    library: zig-out/lib/libquickengine.dylib
+    library: zig-out/lib/libquickengine{ext}
     symbol: mlx_serve_engine_v1
     build: zig build -Doptimize=ReleaseFast
   metal:
-    library: zig-out/lib/libquickengine.dylib
+    library: zig-out/lib/libquickengine{ext}
     symbol: mlx_serve_engine_v1
     build: zig build -Doptimize=ReleaseFast
   linux-x86_64:
-    library: zig-out/lib/libquickengine.so
+    library: zig-out/lib/libquickengine{ext}
     symbol: mlx_serve_engine_v1
     build: zig build -Doptimize=ReleaseFast
   linux-arm64:
-    library: zig-out/lib/libquickengine.so
+    library: zig-out/lib/libquickengine{ext}
     symbol: mlx_serve_engine_v1
     build: zig build -Doptimize=ReleaseFast
   cuda:
-    library: zig-out/lib/libquickengine.so
+    library: zig-out/lib/libquickengine{ext}
     symbol: mlx_serve_engine_v1
     build: zig build -Doptimize=ReleaseFast
   rdna4:
-    library: zig-out/lib/libquickengine.so
+    library: zig-out/lib/libquickengine{ext}
     symbol: mlx_serve_engine_v1
     build: zig build -Doptimize=ReleaseFast
   hip:
-    library: zig-out/lib/libquickengine.so
+    library: zig-out/lib/libquickengine{ext}
     symbol: mlx_serve_engine_v1
     build: zig build -Doptimize=ReleaseFast
 

@@ -109,7 +109,7 @@ test "gpu: quickgroup-attn BF16 dense NAX SDPA f64 parity + 2-pass bit-exact han
     defer ctx.deinit();
     try common.requireNax(ctx.dev.info, "quickgroup-attn BF16 dense NAX SDPA");
 
-    var arena = try qs.Arena.init(ctx.dev, 32 * 1024 * 1024);
+    var arena = try ctx.createArena(32 * 1024 * 1024);
     defer arena.deinit();
 
     const Case = struct {
@@ -292,7 +292,7 @@ test "gpu: quickgroup-attn BF16 lane D=256 split-KV strided chain + verify tree 
     defer ctx.deinit();
     try common.requireNax(ctx.dev.info, "quickgroup-attn BF16 lane D=256");
 
-    var arena = try qs.Arena.init(ctx.dev, 48 * 1024 * 1024);
+    var arena = try ctx.createArena(48 * 1024 * 1024);
     defer arena.deinit();
 
     const h: usize = 8;
@@ -462,7 +462,7 @@ test "gpu: quickgroup-attn BF16 QKV packed-page affine 4/8-bit KV f64 parity + p
     defer ctx.deinit();
     try common.requireNax(ctx.dev.info, "quickgroup-attn BF16 QKV packed-page");
 
-    var arena = try qs.Arena.init(ctx.dev, 32 * 1024 * 1024);
+    var arena = try ctx.createArena(32 * 1024 * 1024);
     defer arena.deinit();
 
     const Case = struct { dk: usize, bits: u32, tk: usize, tq: u32, nsplit: u32 };
