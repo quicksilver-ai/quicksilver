@@ -54,6 +54,8 @@ public enum QuicksilverError: Error, LocalizedError, Equatable, Sendable {
 public enum QuicksilverRuntime {
     /// Expected C ABI version compiled from `quicksilver.h`.
     public static let expectedABIVersion: UInt32 = UInt32(QUICKSILVER_ABI_VERSION)
+    /// Expected runtime version string compiled from `quicksilver.h`.
+    public static let expectedVersionString: String = QUICKSILVER_VERSION_STRING
 
     /// Platform shared-library filename (`libquicksilver.dylib` / `libquicksilver.so` / `quicksilver.dll`).
     public static var libraryFilename: String {

@@ -73,14 +73,25 @@ jobs:
     if: github.event_name == 'pull_request'
     timeout-minutes: 10
     runs-on: ubuntu-24.04
+    outputs:
+      run_e_checks: ${{ steps.pkg-graph-trigger.outputs.run_e_checks }}
     env:
       QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-pr-fast-gate.tsv
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          fetch-depth: 0
 
-      - name: Run fast host-only checks (license, @cImport, workflow pipefail, kernel owners, zigcheck, mg1-graph-audit, fsopen)
+      - name: Evaluate package-graph E1-E4 trigger (#905 Option 2)
+        id: pkg-graph-trigger
+        run: |
+          scripts/ci/run-test scripts/ci/check-package-graph-trigger.py \
+            --base "${{ github.event.pull_request.base.sha }}" \
+            --head "${{ github.event.pull_request.head.sha }}" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Run fast host-only checks (license, @cImport, workflow pipefail, kernel owners, zigcheck, package-deps-check, fsopen)
         run: |
           ZIG_VER="0.17.1"
           zig_dir="$(mktemp -d "$RUNNER_TEMP/zig.XXXXXX")"
@@ -97,14 +108,68 @@ jobs:
           scripts/ci/run-test scripts/test-check-kernel-owners.py
           scripts/ci/run-test scripts/check-kernel-owners.py
           scripts/ci/run-test --isolated scripts/ci/test-gpu-nax-trigger.py -v
+          scripts/ci/run-test --isolated scripts/ci/test-package-graph-trigger.py -v
           scripts/ci/run-test scripts/test-check-gate-runners.py
           scripts/ci/run-test scripts/check-gate-runners.py --check-static
           zig build zigcheck -Dprecompile-metal=false
+          zig build package-deps-check -Dprecompile-metal=false
           zig build fsopen-test
           scripts/ci/run-test scripts/check-metal-backend-files.sh
 
       - name: Verify gate-runner receipts
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:pr-fast-gate --event "${{ github.event_name }}"
+
+  route-package-graph:
+    needs: [pr-fast-gate]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (github.event.pull_request.draft == false && needs.pr-fast-gate.outputs.run_e_checks == 'true')) }}
+    uses: ./.github/workflows/darkbloom-route.yml
+    permissions: {}
+    with:
+      require-darkbloom: false
+      lanes: |
+        package-graph macos_arm64 xcode-27
+
+  package-graph:
+    name: Package graph E1-E4 (macOS)
+    needs: [route-package-graph, pr-fast-gate]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (github.event.pull_request.draft == false && needs.pr-fast-gate.outputs.run_e_checks == 'true')) }}
+    timeout-minutes: 30
+    runs-on: ${{ (needs.route-package-graph.result == 'success' && fromJSON(needs.route-package-graph.outputs.routes)['package-graph']) || 'ubuntu-24.04' }}
+    env:
+      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-package-graph.tsv
+    steps:
+      - name: Verify route-package-graph succeeded
+        env:
+          ROUTE_RESULT: ${{ needs.route-package-graph.result }}
+        run: |
+          if [ "$ROUTE_RESULT" != "success" ]; then
+            echo "::error::Prerequisite route-package-graph job failed (route=$ROUTE_RESULT)"
+            exit 1
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Zig 0.17.1 and pinned Metal toolchain
+        run: |
+          ZIG_VER="0.17.1"
+          bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
+          tar -xf zig.tar.xz
+          echo "$PWD/zig-aarch64-macos-${ZIG_VER}" >> "$GITHUB_PATH"
+          "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
+          bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
+
+      - name: Materialize pinned quicktok vendor adapter via qpk
+        run: |
+          zig build qpk -Doptimize=ReleaseFast
+          bash scripts/quicktok/fetch-adapter.sh ./zig-out/bin/qpk
+
+      - name: Run package-graph E1-E4 checks (`scripts/check-package-graph.sh --e-only`)
+        run: scripts/ci/run-test scripts/check-package-graph.sh --e-only
+
+      - name: Verify gate-runner receipts
+        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:package-graph --event "${{ github.event_name }}"
 
   build-and-test-macos:
     needs: [route, seed-mlx-wheel]
@@ -149,6 +214,7 @@ jobs:
           scripts/ci/run-test scripts/test-check-kernel-owners.py
           scripts/ci/run-test scripts/check-kernel-owners.py
           scripts/ci/run-test --isolated scripts/ci/test-gpu-nax-trigger.py -v
+          scripts/ci/run-test --isolated scripts/ci/test-package-graph-trigger.py -v
           scripts/ci/run-test scripts/test-check-gate-runners.py
           scripts/ci/run-test scripts/check-gate-runners.py --check-static
           scripts/ci/run-test scripts/test-vl-d-c04.sh
@@ -193,10 +259,8 @@ jobs:
       - name: Headless unit tests & zigcheck (`-Dverify-readonly-inputs=true`, #1066)
         run: zig build test zigcheck -Dprecompile-metal=false -Dverify-readonly-inputs=true
 
-      - name: Consumer dependency fixture (path + .paths-filtered archive + Metal precompile)
-        run: |
-          scripts/ci/run-test scripts/test-consumer-fixture.sh
-          zig build mg1-graph-audit -Dprecompile-metal=false
+      - name: MG-1 build-graph audit (`zig build mg1-graph-audit`)
+        run: zig build mg1-graph-audit -Dprecompile-metal=false
 
       - name: MG-1 checker self-test suites (main push only; macOS C4b/C9 — full suites run on every PR in mg1-selftests)
         if: github.event_name == 'push'
@@ -254,7 +318,7 @@ jobs:
           ./zig-out/bin/qquant plans
           ./zig-out/bin/qquant bench
 
-      - name: Quickpack patcher differential suite (main push only)
+      - name: Quickpack patcher differential suite (main push only; full suite runs on every PR in fsopen-linux)
         if: github.event_name == 'push'
         run: |
           zig build qpk-patch-probe
@@ -422,15 +486,16 @@ jobs:
           "$sc_dir/shellcheck-v0.12.0/shellcheck" -x "${sh_files[@]}"
           scripts/ci/run-test scripts/ci/test-run-test.sh
 
-      - name: Run Quickpack Linux tests (`quickpack-test`, recovery, acceptance, projects)
+      - name: Run Quickpack Linux tests (`quickpack-test`, recovery, acceptance, projects, patcher differential)
         run: |
           test "$(zig version)" = 0.17.1
           zig build quickpack-test
-          zig build qpk quickdevice -Doptimize=ReleaseFast
+          zig build qpk quickdevice qpk-patch-probe -Doptimize=ReleaseFast
           scripts/ci/run-test scripts/check-qpk-recovery.sh
           scripts/ci/run-test scripts/check-metal-backend-files.sh
           scripts/ci/run-test scripts/test-qpk-acceptance.sh
           scripts/ci/run-test scripts/test-qpk-projects.sh
+          scripts/ci/run-test scripts/test-qpk-patch-differential.py ./zig-out/bin/qpk-patch-probe
 
       - name: Verify gate-runner receipts
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:fsopen-linux --event "${{ github.event_name }}"

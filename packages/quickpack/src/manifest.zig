@@ -8,6 +8,7 @@ const backend_catalog = @import("backend_catalog");
 const qsyaml = @import("qsyaml");
 const qpk_build_opts = @import("qpk_build_opts");
 const semver = @import("semver.zig");
+const manifest_schema = @import("manifest_schema.zig");
 const adapter = @import("adapter.zig");
 const license = @import("license.zig");
 const store = @import("store.zig");
@@ -80,61 +81,11 @@ pub const MANIFEST_FILE = "quickpack.yaml";
 pub const ADAPTED_MANIFEST_FILE = ".quickpack-adapted.yaml";
 pub const LOCK_FILE = "quickpack.lock";
 pub const STORE_DIR = ".quickpack";
-pub const DEFAULT_QS_REPO = "https://github.com/quicksilver-ai/quicksilver";
-
-pub const DepKind = enum {
-    backend,
-    weight,
-    kernel,
-    model,
-    lib,
-    asset,
-
-    pub const ALL = [_]DepKind{ .backend, .weight, .kernel, .model, .lib, .asset };
-
-    pub const SECTION_KEYS: [ALL.len][]const u8 = blk: {
-        var keys: [ALL.len][]const u8 = undefined;
-        for (ALL, 0..) |k, i| keys[i] = k.sectionPrefix();
-        break :blk keys;
-    };
-
-    comptime {
-        std.debug.assert(SECTION_KEYS.len == ALL.len);
-    }
-
-    pub fn fromString(s: []const u8) ?DepKind {
-        inline for (ALL) |k| {
-            if (std.mem.eql(u8, s, @tagName(k)) or std.mem.eql(u8, s, k.sectionPrefix())) return k;
-        }
-        return null;
-    }
-
-    pub fn sectionPrefix(self: DepKind) []const u8 {
-        return switch (self) {
-            .backend => "backends",
-            .weight => "weights",
-            .kernel => "kernels",
-            .model => "models",
-            .lib => "libs",
-            .asset => "assets",
-        };
-    }
-
-    pub fn storeSubdir(self: DepKind) []const u8 {
-        return self.sectionPrefix();
-    }
-
-    pub fn envPrefix(self: DepKind) []const u8 {
-        return switch (self) {
-            .backend => "QPK_BACKEND_",
-            .weight => "QPK_WEIGHT_",
-            .kernel => "QPK_KERNEL_",
-            .model => "QPK_MODEL_",
-            .lib => "QPK_LIB_",
-            .asset => "QPK_ASSET_",
-        };
-    }
-};
+pub const DEFAULT_QS_REPO = manifest_schema.DEFAULT_QS_REPO;
+pub const DepKind = manifest_schema.DepKind;
+pub const DEP_SECTION_KEYS = manifest_schema.DEP_SECTION_KEYS;
+pub const extractGithubSlug = manifest_schema.extractGithubSlug;
+pub const isQuicksilverRepo = manifest_schema.isQuicksilverRepo;
 
 pub const SourceKind = enum {
     hf,
@@ -902,7 +853,7 @@ pub const ToolchainSpec = struct {
 pub const Manifest = struct {
     allocator: Allocator,
     name: []u8,
-    version: []u8,
+    version: ?[]u8 = null,
     has_package_section: bool = false,
     has_explicit_name: bool = false,
     has_explicit_version: bool = false,
@@ -918,19 +869,17 @@ pub const Manifest = struct {
 
     pub fn initDefault(allocator: Allocator, pkg_name: []const u8) !Manifest {
         const name_dup = try allocator.dupe(u8, pkg_name);
-        errdefer allocator.free(name_dup);
-        const ver_dup = try allocator.dupe(u8, "0.1.0");
         return .{
             .allocator = allocator,
             .name = name_dup,
-            .version = ver_dup,
+            .version = null,
         };
     }
 
     pub fn deinit(self: *Manifest) void {
         const a = self.allocator;
         a.free(self.name);
-        a.free(self.version);
+        if (self.version) |v| a.free(v);
         if (self.description) |d| a.free(d);
         if (self.license) |l| a.free(l);
         if (self.license_policy) |*lp| lp.deinit(a);
@@ -1041,12 +990,10 @@ pub const Manifest = struct {
 
         var m: Manifest = blk: {
             const default_name = try allocator.dupe(u8, "quicksilver-app");
-            errdefer allocator.free(default_name);
-            const default_version = try allocator.dupe(u8, "0.1.0");
             break :blk .{
                 .allocator = allocator,
                 .name = default_name,
-                .version = default_version,
+                .version = null,
             };
         };
         errdefer m.deinit();
@@ -1082,7 +1029,7 @@ pub const Manifest = struct {
         }
         if (pkg_map.getOptionalString("version", null) catch return error.InvalidManifest) |v| {
             const dup_v = try allocator.dupe(u8, v);
-            allocator.free(m.version);
+            if (m.version) |old| allocator.free(old);
             m.version = dup_v;
             m.has_explicit_version = explicit_pkg_map != null;
         }
@@ -1179,6 +1126,21 @@ pub const Manifest = struct {
         }
     }
 
+    /// Builds the single-root manifest view hashed by `requestDigest`, carrying the root
+    /// manifest's `license_policy` so a policy change invalidates retained sibling roots
+    /// until a full install re-checks every package (#466 P19, D-L1).
+    pub fn requestViewForDep(self: *const Manifest, a: Allocator, dep: *const DepSpec, buf: *[1]DepSpec) Manifest {
+        var deps: std.ArrayList(DepSpec) = .initBuffer(buf);
+        deps.appendAssumeCapacity(dep.*);
+        return .{
+            .allocator = a,
+            .name = dep.name,
+            .version = dep.name,
+            .deps = deps,
+            .license_policy = self.license_policy,
+        };
+    }
+
     pub fn serialize(self: *const Manifest, allocator: Allocator) ![]u8 {
         return self.serializeOrder(allocator, true);
     }
@@ -1192,8 +1154,10 @@ pub const Manifest = struct {
 
         try w.writeAll("schema: 1\npackage:\n  name: ");
         try qsyaml.writeScalar(w, self.name);
-        try w.writeAll("\n  version: ");
-        try qsyaml.writeScalar(w, self.version);
+        if (self.version) |ver| {
+            try w.writeAll("\n  version: ");
+            try qsyaml.writeScalar(w, ver);
+        }
         try w.writeByte('\n');
         if (self.description) |d| {
             try w.writeAll("  description: ");
@@ -1693,7 +1657,8 @@ fn parseQpkPathsSectionComptime(comptime raw: []const u8, comptime section: []co
 /// Minimal repository file subsets required to build each modular backend plugin from source
 /// (`zig build quick<backend> -Doptimize=ReleaseFast`) without importing unrelated packages
 /// or the root `quickpack.yaml`.
-/// Single owner: `scripts/qpk-paths.tsv` (generated by `zig build qpk-paths-gen`).
+/// Single owner: `scripts/qpk-paths.tsv` (generated by
+/// `zig build qpk-paths-gen -Dtarget=aarch64-macos -Dprecompile-metal=true -Doptimize=ReleaseFast`).
 pub const metal_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "metal_files");
 pub const cuda_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "cuda_files");
 pub const hip_backend_files = parseQpkPathsSectionComptime(@embedFile("qpk_paths_tsv"), "hip_files");
@@ -1756,7 +1721,7 @@ pub fn parseShorthandSpec(
         const nm = if (explicit_name) |en| try a.dupe(u8, en) else try a.dupe(u8, entry.lib_name);
         var dep: DepSpec = .{ .name = nm, .kind = .backend, .source = .github };
         errdefer dep.deinit(a);
-        dep.repo = try a.dupe(u8, "quicksilver-ai/quicksilver");
+        dep.repo = try a.dupe(u8, manifest_schema.QUICKSILVER_GITHUB_SLUG);
         try applyShorthandRef(a, &dep, ref_opt, if (metal) defaultMetalBackendRev() else "main");
         for (backendFilesForKind(entry.kind)) |path| {
             const copy = try a.dupe(u8, path);
@@ -2197,7 +2162,9 @@ pub const LockEntry = struct {
                 else => return null,
             }) orelse return null;
             defer pm.deinit();
-            if (pm.version.len > 0) return try a.dupe(u8, pm.version);
+            if (pm.version) |v| {
+                if (v.len > 0) return try a.dupe(u8, v);
+            }
         }
         return null;
     }
@@ -3020,7 +2987,7 @@ pub fn generateNoticesForEntries(
     io: std.Io,
     st: *const store.Store,
     project_name: []const u8,
-    project_version: []const u8,
+    project_version: ?[]const u8,
     entries: []const LockEntry,
 ) ![]u8 {
     const inputs = try allocator.alloc(license.NoticeEntryInput, entries.len);
@@ -3243,7 +3210,7 @@ pub const LockSection = struct {
         io: std.Io,
         st: *const store.Store,
         project_name: []const u8,
-        project_version: []const u8,
+        project_version: ?[]const u8,
     ) ![]u8 {
         return generateNoticesForEntries(allocator, io, st, project_name, project_version, self.entries.items);
     }
@@ -3253,7 +3220,7 @@ pub const LockSection = struct {
         allocator: Allocator,
         io: std.Io,
         project_name: []const u8,
-        project_version: []const u8,
+        project_version: ?[]const u8,
     ) ![]u8 {
         _ = io;
         if (self.entries.items.len != 0) return error.NotInstalled;
@@ -3596,7 +3563,7 @@ pub const Lockfile = struct {
         io: std.Io,
         st: *const store.Store,
         project_name: []const u8,
-        project_version: []const u8,
+        project_version: ?[]const u8,
     ) ![]u8 {
         return generateNoticesForEntries(allocator, io, st, project_name, project_version, self.defaultEntries());
     }
@@ -3606,7 +3573,7 @@ pub const Lockfile = struct {
         allocator: Allocator,
         io: std.Io,
         project_name: []const u8,
-        project_version: []const u8,
+        project_version: ?[]const u8,
     ) ![]u8 {
         _ = io;
         var has_entries = self.entries.items.len != 0;

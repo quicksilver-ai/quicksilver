@@ -221,6 +221,10 @@ other_150=$(git -C scoped rev-parse 'other@1.5.0^{commit}')
 root_120=$(git -C scoped rev-parse 'v1.2.0^{commit}')
 
 # Local mirror of the quicksilver layout selected by backend:metal/cuda.
+# Note (#905 E4): this stub repository is strictly an approval-flow fixture (proving
+# `qpk add backend:metal` / `backend:cuda` refuse unapproved builds). It is NOT a
+# stage-completeness check of `metal_files`/`cuda_files`; E4 (`quickpack-e4-stage-test`)
+# owns real staged-build verification.
 # Derived directly from the single-owner scripts/qpk-paths.tsv (`metal_files` and `cuda_files` rows).
 mkdir -p qs
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > qs/LICENSE
@@ -2541,7 +2545,7 @@ tampered = "".join(out)
 m_text = pathlib.Path(sys.argv[2]).read_text()
 b_path = re.search(r"path: (.+)", m_text).group(1).strip()
 proj = (
-    "schema: 1\npackage:\n  name: g6m22\n  version: 0.1.0\n\nlibs:\n"
+    "schema: 1\npackage:\n  name: g6m22\n\nlibs:\n"
     f"  b:\n    source: path\n    path: {b_path}\n"
     "  x:\n    source: github\n    repo: fixture/g1x\n"
 ).encode()

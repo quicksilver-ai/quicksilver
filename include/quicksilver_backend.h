@@ -107,6 +107,16 @@ typedef enum QsKernelLang {
     QS_LANG_METALLIB = 5,
 } QsKernelLang;
 
+// Kernel compilation math policy passed to `kernel_compile` / `kernel_compile_fc`.
+// Single C owner mirrored by `quicksilver.MathMode` (`src/types.zig`) and `src/c/qs_metal.h`.
+// `QS_MATH_RELAXED` (2) is reserved and never reused; `QS_MATH_MLX_SAFE` (3) is Metal-only.
+typedef enum QsMathMode {
+    QS_MATH_FAST = 0,
+    QS_MATH_PRECISE = 1,
+    QS_MATH_RELAXED = 2,
+    QS_MATH_MLX_SAFE = 3,
+} QsMathMode;
+
 typedef struct QsBackendDeviceInfo {
     uint8_t backend;
     char name[128];
@@ -277,22 +287,22 @@ typedef struct QsBackendVTable {
     // Kernels
     int (*kernel_compile)(
         void* dev,
-        uint8_t lang,
+        uint8_t lang, // QsKernelLang
         const char* source,
         size_t source_len,
         const char* fn_name_z,
-        int32_t math_mode,
+        int32_t math_mode, // QsMathMode
         QsBackendCompiledKernel* out_kernel);
     // Optional (mandatory for QS_BACKEND_METAL, NULL if unused): `kernel_compile` with
     // function-constant values. `constants` holds `n_constants` >= 1 entries (at most 8),
     // with no index repeated.
     int (*kernel_compile_fc)(
         void* dev,
-        uint8_t lang,
+        uint8_t lang, // QsKernelLang
         const char* source,
         size_t source_len,
         const char* fn_name_z,
-        int32_t math_mode,
+        int32_t math_mode, // QsMathMode
         const QsBackendFnConstant* constants,
         uint32_t n_constants,
         QsBackendCompiledKernel* out_kernel);
@@ -343,6 +353,8 @@ typedef struct QsBackendVTable {
     // thread; never runs on a failed `cmd_commit_async` or uncommitted `cmd_release`).
     int (*cmd_add_completed_handler)(void* cmd, QsBackendCmdCompletedFn fn, void* ctx);
     int (*cmd_commit_async)(void* cmd);
+    // `cmd_wait` MUST return 0 only when the completion handler's terminal `status` is 0
+    // (never 0 on a GPU fault or `QS_BACKEND_CMD_STATUS_NOT_TERMINAL`).
     int (*cmd_wait)(void* cmd, QsBackendTiming* out_timing);
     int (*cmd_commit_and_wait)(void* cmd, QsBackendTiming* out_timing);
     void (*cmd_release)(void* cmd);

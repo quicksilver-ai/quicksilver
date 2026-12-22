@@ -4312,7 +4312,7 @@ test "teardown r3 H7 (cores): SlabPool core and ConstRingCore stay alive until l
         const pb2 = try pool.acquireForGpu(4096);
 
         // Close pool while 2 slabs are still checked out: core MUST remain alive (unpoisoned).
-        pool.closeAndRelease();
+        pool.deinit();
         try std.testing.expect(!pool.isPoisonedForTest());
 
         // First late release frees `pb1` immediately (not re-pooled); core stays alive for `pb2`.
@@ -4462,12 +4462,12 @@ test "teardown r3 review: failed alloc balances checked_out (a4), teardown evict
         try std.testing.expectError(Error.OutOfMemory, pool.acquireForGpu(4096));
         FakeBackend.g_fail_alloc.store(false, .release);
 
-        // `checked_out` MUST have rolled back to 0, so `closeAndRelease()` immediately destroys & poisons core!
-        pool.closeAndRelease();
+        // `checked_out` MUST have rolled back to 0, so `deinit()` immediately destroys & poisons core!
+        pool.deinit();
         try std.testing.expect(pool.isPoisonedForTest());
     }
 
-    // 2. Kills mutant a5 (`SlabPool.closeAndRelease` / `deinitBucketSlabLocked` skips evict+commit before purge).
+    // 2. Kills mutant a5 (`SlabPool.deinit` / `deinitBucketSlabLocked` skips evict+commit before purge).
     {
         FakeBackend.reset();
         const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = try sharedFakeFacts() };
@@ -4477,7 +4477,7 @@ test "teardown r3 review: failed alloc balances checked_out (a4), teardown evict
 
         const pool = try qs.pool.SlabPool.createHeapForTest(std.testing.allocator, dev, stream, hc);
         const pb = try pool.acquireForGpu(4096);
-        try std.testing.expect(pb.buf.isResident());
+        try std.testing.expect(pb.buf.isWired());
         pool.release(pb); // sits resident and sole-idle in bucket
 
         // Close owner gate first (exact Runtime.deinitInPlace order) and reset order counters.
@@ -4490,7 +4490,7 @@ test "teardown r3 review: failed alloc balances checked_out (a4), teardown evict
         FakeBackend.g_last_commit_seq.store(0, .release);
         FakeBackend.g_last_purge_seq.store(0, .release);
 
-        pool.closeAndRelease();
+        pool.deinit();
         try std.testing.expect(pool.isPoisonedForTest());
         try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_residency_removes.load(.acquire));
         try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_residency_commits.load(.acquire));
@@ -4543,7 +4543,7 @@ test "teardown r3 review: failed alloc balances checked_out (a4), teardown evict
         defer hc.destroy();
 
         var buf = try qs.Buffer.allocWithHoldContext(dev, 4096, hc);
-        try std.testing.expect(buf.tryMakeResident());
+        try std.testing.expect(buf.wire());
         hc.closeOwner();
 
         const rel_before = FakeBackend.g_buf_releases.load(.acquire);
@@ -5109,5 +5109,100 @@ test "#1130: setBufferHeld and setTensorAccess keep bound_inline_mask and custom
         try std.testing.expectError(qs.Error.UnsupportedOperation, enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
     } else {
         try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+    }
+}
+
+test "encoder: commitAsync post-promotion failure retires CmdState so phase is not committed and Step.finish never waits" {
+    const hc = try createFakeHc();
+    defer hc.destroy();
+
+    const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+
+    const FailSite = enum { register_id, add_handler, commit_async };
+    inline for (.{ FailSite.register_id, FailSite.add_handler, FailSite.commit_async }) |site| {
+        FakeBackend.reset();
+        qs.encoder.setTestFailRegisterIdForTest(site == .register_id);
+        defer qs.encoder.setTestFailRegisterIdForTest(false);
+        if (site == .add_handler) {
+            FakeBackend.g_fail_hook.store(true, .release);
+        } else if (site == .commit_async) {
+            FakeBackend.g_fail_commit.store(true, .release);
+        }
+        const slots_before = qs.encoder.cmdStatesLiveCountForTest();
+        var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+        defer cb.release();
+
+        const want_err: Error = switch (site) {
+            .register_id => Error.OutOfMemory,
+            .add_handler => Error.UnsupportedOperation,
+            .commit_async => Error.CommandBufferCommitFailed,
+        };
+        try std.testing.expectError(want_err, cb.commitAsync());
+        // Post-promotion failure must retire CmdState immediately: never stays .committed,
+        // wait() fails without calling backend cmdWait, and slot count returns to baseline.
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, null), cb.phase());
+        try std.testing.expectEqual(slots_before, qs.encoder.cmdStatesLiveCountForTest());
+        try std.testing.expectError(Error.UnsupportedOperation, cb.wait());
+        try std.testing.expectEqual(@as(u32, 0), FakeBackend.g_cmd_waits.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0), hc.inflightHandlers());
+    }
+
+    // Step.submit() failing in cmdCommitAsync must NOT cause Step.finish() to call cmd.wait().
+    {
+        FakeBackend.reset();
+        FakeBackend.g_fail_commit.store(true, .release);
+        var dev_vt = FakeBackend.vt_with_handler;
+        const DevMock = struct {
+            var fake_buf_mem: [16384]u8 align(16) = @splat(0);
+            fn devInit(_: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*anyopaque {
+                out_info.* = .{
+                    .max_buffer_bytes = 64 * 1024 * 1024,
+                    .recommended_working_set_bytes = 64 * 1024 * 1024,
+                    .has_unified_memory = true,
+                };
+                return @ptrFromInt(0x3000);
+            }
+            fn devRelease(_: *anyopaque) void {}
+            fn streamCreate(_: *anyopaque) Error!*anyopaque {
+                return @ptrFromInt(0x3100);
+            }
+            fn streamRelease(_: *anyopaque) void {}
+            fn bufAlloc(_: *anyopaque, len: usize, domain: hal.MemoryDomain) Error!hal.RawBuffer {
+                return .{ .raw = @ptrCast(&fake_buf_mem[0]), .host_ptr = &fake_buf_mem, .len = len, .domain = domain };
+            }
+            fn bufRelease(_: *anyopaque) void {}
+        };
+        dev_vt.deviceInitDefault = DevMock.devInit;
+        dev_vt.deviceRelease = DevMock.devRelease;
+        dev_vt.streamCreate = DevMock.streamCreate;
+        dev_vt.streamRelease = DevMock.streamRelease;
+        dev_vt.bufferAlloc = DevMock.bufAlloc;
+        dev_vt.bufferRelease = DevMock.bufRelease;
+
+        var prof: qs.quickdevice.DeviceProfile = .{};
+        defer prof.deinit(std.testing.allocator);
+        try prof.setField(std.testing.allocator, .os, .macos, .host);
+        try prof.setField(std.testing.allocator, .unified_memory, true, .host);
+        try prof.setField(std.testing.allocator, .page_size, 16384, .host);
+        try prof.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+        try prof.setField(std.testing.allocator, .total_memory_bytes, 64 * 1024 * 1024, .host);
+        try prof.setField(std.testing.allocator, .recommended_working_set_bytes, 64 * 1024 * 1024, .host);
+        const facts = try qs.device_facts.initForTest(&prof);
+        defer qs.device_facts.deinitForTest(facts);
+        var ctx = try qs.Context.initForTest(std.testing.allocator, &dev_vt, facts);
+        defer ctx.deinit();
+        var arena = try ctx.createArena(16384);
+        defer arena.deinit();
+
+        var step = try qs.llm.Step.begin(&ctx, &arena);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+
+        try std.testing.expectError(Error.CommandBufferCommitFailed, step.submit());
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, null), step.cmd.phase());
+        try step.finish();
+        try std.testing.expectEqual(@as(u32, 0), FakeBackend.g_cmd_waits.load(.acquire));
     }
 }

@@ -665,7 +665,7 @@ test "gpu: residency #528 Metal handler runs on queue-released CB with residency
 
         fn onDrop(h: *qs.Hold) void {
             const self: *@This() = @fieldParentPtr("hold", h);
-            _ = self.buf.evictResidency();
+            _ = self.buf.evict();
             self.q_res.commitResidency();
             self.buf.deinit();
             self.ran.store(true, .release);
@@ -685,7 +685,7 @@ test "gpu: residency #528 Metal handler runs on queue-released CB with residency
     defer hc.destroy();
 
     var buf = try qs.Buffer.allocWithHoldContext(dev, 4096, hc_primary);
-    _ = buf.tryMakeResident();
+    _ = buf.wire();
 
     var handler_ran: std.atomic.Value(bool) = .init(false);
     const ph = try std.heap.c_allocator.create(ProbeHold);
@@ -1010,11 +1010,11 @@ test "gpu: residency rev3.0 T13 (#668): failed NativeGraph.finalizeCapture evict
         defer hc_probe.destroy();
         var buf = try qs.Buffer.allocWithHoldContext(dev, 4096, hc_probe);
         defer buf.deinit();
-        try std.testing.expect(buf.tryMakeResident());
+        try std.testing.expect(buf.wire());
         q_stream.commitResidency();
         const contains_after_add = qs.backend.metal.residencyContainsForTest(q_raw, buf.raw) orelse return error.MissingResidencyProbe;
         try std.testing.expect(contains_after_add);
-        try std.testing.expect(buf.evictResidency());
+        try std.testing.expect(buf.evict().safe_to_purge);
         q_stream.commitResidency();
         const contains_after_evict = qs.backend.metal.residencyContainsForTest(q_raw, buf.raw) orelse return error.MissingResidencyProbe;
         try std.testing.expect(!contains_after_evict);
@@ -1754,12 +1754,12 @@ test "gpu: SlabPool registers > 768 MiB buffer in MTLResidencySet" {
         const pb = try pool.acquire(one_gib);
         defer pool.release(pb);
         ctx.queue.commitResidency();
-        try std.testing.expect(pb.buf.isResident());
+        try std.testing.expect(pb.buf.isWired());
         try expectResidencyContains(ctx.dev.raw, ctx.queue.raw, pb.buf.raw, true);
     } else {
         const pb = try pool.acquire(64 * 1024);
         defer pool.release(pb);
-        try std.testing.expectEqual(ctx.queue.supportsResidency(), pb.buf.isResident());
+        try std.testing.expectEqual(ctx.queue.supportsResidency(), pb.buf.isWired());
     }
 }
 

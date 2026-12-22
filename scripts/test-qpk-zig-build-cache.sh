@@ -151,9 +151,9 @@ backends:
       kind: raw_asset
       entrypoints:
         cpu:
-          library: libbe.$lib_ext
+          library: libquickmetal.$lib_ext
           symbol: ok
-          build: "cc -fPIC $link_flag be.c -o libbe.$lib_ext && cc extra.c -o rogue_helper"
+          build: "cc -fPIC $link_flag be.c -o libquickmetal.$lib_ext && cc extra.c -o rogue_helper"
 YAML
 
 cd "$work/z3b"

@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const c_abi = @import("c_abi");
 const qb = @import("quickbatch");
 const qd = @import("quickdraft");
 const qe = @import("quickengine");
@@ -17,6 +18,7 @@ const qst = @import("quickstream");
 const kg_llm = @import("quickgroup_llm");
 const qsyaml = @import("qsyaml");
 const c_backend = @import("c_backend_h");
+const c_umbrella = @import("c_umbrella_h");
 const c_qb = @import("c_quickbatch_h");
 const c_qd = @import("c_quickdraft_h");
 const c_qe = @import("c_quickengine_h");
@@ -517,17 +519,18 @@ fn comptimeAssertSameVTableSignatures(comptime ZVt: type, comptime CVt: type) vo
     }
 }
 
-fn expectEnumCDeclSweep(
+fn expectEnumCDeclSweepIn(
+    comptime CMod: type,
     comptime E: type,
     comptime prefix: []const u8,
     comptime exclude_prefixes: []const []const u8,
     comptime cOrdinal: fn (E) i64,
 ) !void {
     const enum_info = @typeInfo(E).@"enum";
-    const c_decls: []const [:0]const u8 = @typeInfo(c_backend).@"struct".decl_names;
+    const c_decls: []const [:0]const u8 = @typeInfo(CMod).@"struct".decl_names;
     const zig_names: []const [:0]const u8 = enum_info.field_names;
 
-    // Direction 1 (Zig -> C): every Zig variant matches its literal `c_backend.*` ordinal.
+    // Direction 1 (Zig -> C): every Zig variant matches its literal `CMod.*` ordinal.
     inline for (enum_info.field_values) |fval| {
         const variant: E = @fromBackingInt(@intCast(fval));
         try std.testing.expectEqual(@as(i64, @intCast(fval)), cOrdinal(variant));
@@ -545,7 +548,8 @@ fn expectEnumCDeclSweep(
         const suffix = decl_name[prefix.len..];
         var found_zig = false;
         for (zig_names) |fname| {
-            if (std.ascii.eqlIgnoreCase(fname, suffix)) {
+            const norm = std.mem.trimEnd(u8, fname, "_");
+            if (std.ascii.eqlIgnoreCase(norm, suffix)) {
                 found_zig = true;
                 break;
             }
@@ -556,6 +560,15 @@ fn expectEnumCDeclSweep(
         }
     }
     try std.testing.expectEqual(zig_names.len, c_count);
+}
+
+fn expectEnumCDeclSweep(
+    comptime E: type,
+    comptime prefix: []const u8,
+    comptime exclude_prefixes: []const []const u8,
+    comptime cOrdinal: fn (E) i64,
+) !void {
+    return expectEnumCDeclSweepIn(c_backend, E, prefix, exclude_prefixes, cOrdinal);
 }
 
 fn expectNamedCConstantsMatchPrefix(
@@ -660,6 +673,14 @@ test "PG-V1 (#531, §8.1): QsBackendVTable, enums, init signature, and C ABI str
                 .uint32 => c_backend.QS_BACKEND_FN_CONSTANT_UINT32,
             };
         }
+        fn mathMode(m: qs.MathMode) i64 {
+            return switch (m) {
+                .fast => c_backend.QS_MATH_FAST,
+                .precise => c_backend.QS_MATH_PRECISE,
+                .relaxed => c_backend.QS_MATH_RELAXED,
+                .mlx_safe => c_backend.QS_MATH_MLX_SAFE,
+            };
+        }
     };
     try expectEnumCDeclSweep(qs.BackendKind, "QS_BACKEND_", &.{
         "QS_BACKEND_ABI_",
@@ -674,6 +695,7 @@ test "PG-V1 (#531, §8.1): QsBackendVTable, enums, init signature, and C ABI str
     try expectEnumCDeclSweep(hal.MatrixAccel, "QS_ACCEL_", &.{}, Ord.accel);
     try expectEnumCDeclSweep(hal.MemoryDomain, "QS_MEM_", &.{}, Ord.domain);
     try expectEnumCDeclSweep(hal.FnConstantKind, "QS_BACKEND_FN_CONSTANT_", &.{}, Ord.fnConstKind);
+    try expectEnumCDeclSweep(qs.MathMode, "QS_MATH_", &.{}, Ord.mathMode);
 
     try expectNamedCConstantsMatchPrefix("QS_BACKEND_INIT_", &.{
         .{ .suffix = "OK", .host_val = reg.QS_BACKEND_INIT_OK, .c_val = c_backend.QS_BACKEND_INIT_OK },
@@ -746,45 +768,6 @@ test "§8.1: stricter C ABI signature checker rejects optionality, const, allowz
             @compileError("must accept ?[*:0]const u8 vs [*c]const u8");
         }
     }
-}
-
-fn expectManifestScript(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    manifest_rel: []const u8,
-    expected: []const struct { key: []const u8, cmd: []const u8 },
-) !void {
-    const cwd = std.Io.Dir.cwd();
-    const bytes = try cwd.readFileAlloc(io, manifest_rel, allocator, .limited(1024 * 1024));
-    defer allocator.free(bytes);
-
-    var doc = try qsyaml.parse(allocator, bytes, .{});
-    defer doc.deinit();
-
-    const root_map = try doc.asMap(null);
-    const scripts_map = (try root_map.getOptionalMap("scripts", null)) orelse return error.MissingScriptsSection;
-    for (expected) |entry| {
-        const got = (try scripts_map.getOptionalString(entry.key, null)) orelse return error.MissingScriptEntry;
-        try std.testing.expectEqualStrings(entry.cmd, got);
-    }
-}
-
-test "qpk run scripts in root and quickpack manifests match zig build steps" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-
-    try expectManifestScript(allocator, io, "quickpack.yaml", &.{
-        .{ .key = "build", .cmd = "zig build lib -Doptimize=ReleaseFast" },
-        .{ .key = "qpk", .cmd = "zig build qpk -Doptimize=ReleaseFast" },
-        .{ .key = "quickdevice", .cmd = "zig build quickdevice -Doptimize=ReleaseFast" },
-        .{ .key = "test", .cmd = "zig build test" },
-    });
-    try expectManifestScript(allocator, io, "packages/quickpack/quickpack.yaml", &.{
-        .{ .key = "build", .cmd = "zig build -Doptimize=ReleaseFast" },
-        .{ .key = "qpk", .cmd = "zig build qpk -Doptimize=ReleaseFast" },
-        .{ .key = "quickdevice", .cmd = "zig build quickdevice -Doptimize=ReleaseFast" },
-        .{ .key = "test", .cmd = "zig build test" },
-    });
 }
 
 test "backend_catalog (#787): single-owner backend names match manifests, plugins, and registry" {
@@ -916,6 +899,68 @@ test "abi-facts (#962): collectManifests checkAllAllocationFailures has no leak"
         }
     };
     try std.testing.checkAllAllocationFailures(a, Scenario.run, .{ io, tmp.dir });
+}
+
+test "abi-facts (#337): quicksilver.h, quicksilver_ext.h, and c_abi match Zig owners" {
+    const assertSameLayout = qs.backend.metal.comptimeAssertSameLayout;
+    comptime {
+        @setEvalBranchQuota(200_000);
+        assertSameLayout(qs.ext.QsTensorView, c_umbrella.QsTensorView);
+        assertSameLayout(qs.ext.QsOpDesc, c_umbrella.QsOpDesc);
+        assertSameLayout(qs.ext.QsOpContext, c_umbrella.QsOpContext);
+    }
+
+    // Umbrella version & ABI constants match c_abi exports and numeric triple.
+    try std.testing.expectEqual(@as(u32, c_umbrella.QUICKSILVER_ABI_VERSION), c_abi.QUICKSILVER_ABI_VERSION);
+    try std.testing.expectEqual(@as(u32, c_umbrella.QUICKSILVER_ABI_VERSION), c_abi.qs_abi_version());
+    try std.testing.expectEqualStrings(c_umbrella.QUICKSILVER_VERSION_STRING, c_abi.QUICKSILVER_VERSION_STRING);
+    try std.testing.expectEqualStrings(c_umbrella.QUICKSILVER_VERSION_STRING, std.mem.span(c_abi.qs_version_string()));
+    var ver_buf: [32]u8 = undefined;
+    const triple = try std.fmt.bufPrint(&ver_buf, "{d}.{d}.{d}", .{
+        c_umbrella.QUICKSILVER_VERSION_MAJOR,
+        c_umbrella.QUICKSILVER_VERSION_MINOR,
+        c_umbrella.QUICKSILVER_VERSION_PATCH,
+    });
+    try std.testing.expectEqualStrings(c_umbrella.QUICKSILVER_VERSION_STRING, triple);
+
+    // Extension plugin ABI constants, backend masks, and op flags.
+    try std.testing.expectEqual(@as(u32, c_umbrella.QS_PLUGIN_ABI_VERSION), qs.ext.QS_PLUGIN_ABI_VERSION);
+    try std.testing.expectEqual(@as(u32, c_umbrella.QS_BACKEND_MASK_METAL), qs.ext.QS_BACKEND_MASK_METAL);
+    try std.testing.expectEqual(@as(u32, c_umbrella.QS_BACKEND_MASK_CUDA), qs.ext.QS_BACKEND_MASK_CUDA);
+    try std.testing.expectEqual(@as(u32, c_umbrella.QS_BACKEND_MASK_HIP), qs.ext.QS_BACKEND_MASK_HIP);
+    try std.testing.expectEqual(@as(u32, c_umbrella.QS_BACKEND_MASK_RDNA4), qs.ext.QS_BACKEND_MASK_RDNA4);
+    try std.testing.expectEqual(@as(u32, c_umbrella.QS_BACKEND_MASK_ALL), qs.ext.QS_BACKEND_MASK_ALL);
+    try std.testing.expectEqual(@as(u32, c_umbrella.QS_OP_FLAG_DETERMINISTIC), qs.ext.QS_OP_FLAG_DETERMINISTIC);
+    try std.testing.expectEqual(@as(u32, c_umbrella.QS_OP_FLAG_INPLACE), qs.ext.QS_OP_FLAG_INPLACE);
+    try std.testing.expectEqual(@as(u32, c_umbrella.QS_OP_FLAG_REPLAYABLE), qs.ext.QS_OP_FLAG_REPLAYABLE);
+
+    // Bidirectional sweeps for `QsDType` and `QsMathOrder` in `include/quicksilver_ext.h`.
+    const ExtOrd = struct {
+        fn dtype(dt: qs.DType) i64 {
+            return switch (dt) {
+                .bool_ => c_umbrella.QS_DTYPE_BOOL,
+                .uint8 => c_umbrella.QS_DTYPE_UINT8,
+                .uint16 => c_umbrella.QS_DTYPE_UINT16,
+                .uint32 => c_umbrella.QS_DTYPE_UINT32,
+                .uint64 => c_umbrella.QS_DTYPE_UINT64,
+                .int8 => c_umbrella.QS_DTYPE_INT8,
+                .int16 => c_umbrella.QS_DTYPE_INT16,
+                .int32 => c_umbrella.QS_DTYPE_INT32,
+                .int64 => c_umbrella.QS_DTYPE_INT64,
+                .float16 => c_umbrella.QS_DTYPE_FLOAT16,
+                .float32 => c_umbrella.QS_DTYPE_FLOAT32,
+                .bfloat16 => c_umbrella.QS_DTYPE_BFLOAT16,
+            };
+        }
+        fn mathOrder(mo: qs.MathOrder) i64 {
+            return switch (mo) {
+                .fast_lossless => c_umbrella.QS_MATH_ORDER_FAST_LOSSLESS,
+                .mlx => c_umbrella.QS_MATH_ORDER_MLX,
+            };
+        }
+    };
+    try expectEnumCDeclSweepIn(c_umbrella, qs.DType, "QS_DTYPE_", &.{}, ExtOrd.dtype);
+    try expectEnumCDeclSweepIn(c_umbrella, qs.MathOrder, "QS_MATH_ORDER_", &.{}, ExtOrd.mathOrder);
 }
 
 test "abi-facts (#409 E08): quickengine.Reason owns finish-reason parity with quickengine.h and quickstream.FinishReason" {

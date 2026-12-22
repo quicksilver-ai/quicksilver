@@ -4,25 +4,25 @@
       "adapter_overlay": "adapters/mlx-serve-primitives.yaml",
       "endpoint": "metal",
       "inventory_entries": 4,
-      "inventory_sha256": "3c7abfdcc11e19d9e945ddcf9012b6ce170ded82406fde18fc4bc9165306daec",
+      "inventory_sha256": "67c37a945091eafaf89c9cc7d9aa6838fbd9a47fec8969a785b8036daeff4325",
       "lock": {
         "adapter": "raw_asset",
         "install_path": ".quickpack/libs/mlx_serve_primitives",
         "patches": [],
-        "prepared_sha256": "sha256-tree-v2:8bab845716c3d6fa06b25d7255e7caa7c41c94a7c577877ab3dbbf36bb8cffa9",
-        "sha256": "sha256-tree-v2:8bab845716c3d6fa06b25d7255e7caa7c41c94a7c577877ab3dbbf36bb8cffa9",
+        "prepared_sha256": "sha256-tree-v2:4d4924616df2ff82c67469a719269147dd254496a8c045014508f0a73466a1b8",
+        "sha256": "sha256-tree-v2:4d4924616df2ff82c67469a719269147dd254496a8c045014508f0a73466a1b8",
         "source_sha256": "sha256-tree-v2:cddd574d3dcbc92139e783a03550b2320373cb7f9b5a4fca4b1cbfa30539ee86"
       },
       "mirror_commit": "14846b21becaf154bab48c21287d1cdab4dac0c5",
-      "notices_sha256": "cc322e0d09a8fe851942a2930528c19a4e224b8872a8ef64782b205da0b3a9dd",
+      "notices_sha256": "93f03e9c330b0cbdc77af12b89e2a5931a1d65c857ed1f017e7f6570547cea1d",
       "package": "mlx_serve_primitives",
-      "preview_sha256": "15367c9e57f0aff6e92c5027fb53d5887a5eeb653c4d307413964b9dc6a1884b"
+      "preview_sha256": "3bac0f23d7e4fa8cd9ea595452cdf9b7127504eebe25edb35b7b82355aae0126"
     },
     "synthetic_metal": {
       "adapter_overlay": "adapters/mlx-serve-primitives.yaml",
       "endpoint": "metal",
       "inventory_entries": 4,
-      "inventory_sha256": "196013f5a6e1cf58809f253d81d7ade02916f0589360212827ac56dab29ca07d",
+      "inventory_sha256": "63752cc070940de17a4bc5b206b6a3898b15ff28907bc9587befc5a7e748c0b1",
       "lock": {
         "adapter": "raw_asset",
         "install_path": ".quickpack/libs/mlx_serve_primitives",
@@ -32,13 +32,13 @@
             "sha256": "1094f4a608520e6cd87446d714acc1d2a9fab625af2e03e561bfa50639443eae"
           }
         ],
-        "prepared_sha256": "sha256-tree-v2:a7fb79ab46df5b8df94149200e416eadb0d815a538ba1f319355ebbd414fdc02",
-        "sha256": "sha256-tree-v2:a7fb79ab46df5b8df94149200e416eadb0d815a538ba1f319355ebbd414fdc02",
+        "prepared_sha256": "sha256-tree-v2:6c5820876eb2ec2601a88aade7c78b51615dee528d25c3482422cd84494b0331",
+        "sha256": "sha256-tree-v2:6c5820876eb2ec2601a88aade7c78b51615dee528d25c3482422cd84494b0331",
         "source_sha256": "sha256-tree-v2:6bcff2a8fe27f099f014482bf6adfad5390f7d4b413d01bbff22b372ec70334f"
       },
-      "notices_sha256": "7dad1d9b313beee3c6751782f099af8469e4fcad57d5ba25622971cc54fdea5b",
+      "notices_sha256": "df008bf8cf6141e521b38f1fab4c603fe7d7edc97b005e27c5d3eb653b543e3d",
       "package": "mlx_serve_primitives",
-      "preview_sha256": "15367c9e57f0aff6e92c5027fb53d5887a5eeb653c4d307413964b9dc6a1884b"
+      "preview_sha256": "3bac0f23d7e4fa8cd9ea595452cdf9b7127504eebe25edb35b7b82355aae0126"
     }
   },
   "manual_gpu_command": "RUN_METAL_GPU=1 QPK_KEEP_EVIDENCE=1 scripts/ci/run-test scripts/test-adapters.sh --checkout metal \"$MLX_SERVE_DIR\"",
