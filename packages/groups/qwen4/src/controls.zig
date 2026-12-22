@@ -2064,6 +2064,122 @@ pub fn validateNaxKDim(k: u32) error{InvalidNaxKDim}!void {
     return kg_fusion.contract.validateNaxBlock256K(k);
 }
 
+pub const DagRoute = enum { metal };
+const DagArg = enum {
+    r0,
+    r1,
+    r2,
+    r3,
+    r4,
+    r5,
+    r6,
+    r7,
+    r8,
+    r9,
+    r10,
+    r11,
+    r12,
+    r13,
+    r14,
+    r15,
+    r16,
+    r17,
+    r18,
+    r19,
+    r20,
+    r21,
+    r22,
+    r23,
+    r24,
+    r25,
+    w0,
+    w1,
+    w2,
+};
+
+fn dagContract(comptime fn_name_z: [:0]const u8) qs.op_contract.OpContract(DagArg, DagRoute, void, void) {
+    const layout_rc = qs.op_contract.LayoutCap(DagRoute).initFill(.row_contiguous);
+    const ro_req: qs.op_contract.ArgContract(DagRoute) = .{
+        .role = .buffer_ro,
+        .required = true,
+        .rank = .any,
+        .dtypes = .any,
+        .dtype_as = null,
+        .layout = layout_rc,
+        .extent = .at_least,
+        .in_place_with = null,
+    };
+    const ro_opt: qs.op_contract.ArgContract(DagRoute) = .{
+        .role = .buffer_ro,
+        .required = false,
+        .rank = .any,
+        .dtypes = .any,
+        .dtype_as = null,
+        .layout = layout_rc,
+        .extent = .at_least,
+        .in_place_with = null,
+    };
+    const wo_req: qs.op_contract.ArgContract(DagRoute) = .{
+        .role = .buffer_wo,
+        .required = true,
+        .rank = .any,
+        .dtypes = .any,
+        .dtype_as = null,
+        .layout = layout_rc,
+        .extent = .at_least,
+        .in_place_with = null,
+    };
+    const wo_opt: qs.op_contract.ArgContract(DagRoute) = .{
+        .role = .buffer_wo,
+        .required = false,
+        .rank = .any,
+        .dtypes = .any,
+        .dtype_as = null,
+        .layout = layout_rc,
+        .extent = .at_least,
+        .in_place_with = null,
+    };
+    var args = std.enums.EnumArray(DagArg, qs.op_contract.ArgContract(DagRoute)).initUndefined();
+    for (std.enums.values(DagArg)) |a| {
+        args.set(a, switch (a) {
+            .r0 => ro_req,
+            .w0 => wo_req,
+            .w1, .w2 => wo_opt,
+            else => ro_opt,
+        });
+    }
+    return .{
+        .args = args,
+        .kernels = .init(.{ .metal = &.{fn_name_z} }),
+        .dims = struct {
+            fn check(_: *const qs.op_contract.Facts(DagArg), _: void) qs.op_contract.Error!qs.op_contract.Need(DagArg, void) {
+                return .{ .dims = {}, .elems = .initFill(0) };
+            }
+        }.check,
+    };
+}
+
+/// Validates operands for a single-kernel Qwen4 KGDAG launch and returns the
+/// `op_contract.Validated` witness whose `.ticket()` authorizes exclusively `fn_name_z`.
+pub fn validateDagKernel(
+    comptime fn_name_z: [:0]const u8,
+    ro: []const qs.Tensor,
+    wo: []const qs.Tensor,
+) qs.Error!qs.op_contract.Validated(DagRoute, void) {
+    const contract = comptime dagContract(fn_name_z);
+    var facts: qs.op_contract.Facts(DagArg) = .initFill(null);
+    const ro_slots = [_]DagArg{
+        .r0,  .r1,  .r2,  .r3,  .r4,  .r5,  .r6,  .r7,  .r8,  .r9,  .r10, .r11, .r12,
+        .r13, .r14, .r15, .r16, .r17, .r18, .r19, .r20, .r21, .r22, .r23, .r24, .r25,
+    };
+    const wo_slots = [_]DagArg{ .w0, .w1, .w2 };
+    std.debug.assert(ro.len >= 1 and ro.len <= ro_slots.len);
+    std.debug.assert(wo.len >= 1 and wo.len <= wo_slots.len);
+    for (ro, 0..) |t, i| facts.set(ro_slots[i], t.facts());
+    for (wo, 0..) |t, i| facts.set(wo_slots[i], t.facts());
+    return qs.op_contract.validate(&contract, .metal, &facts, {});
+}
+
 pub fn launchDagLin02(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -2085,66 +2201,70 @@ pub fn launchDagLin02(
     const ntgs: u32 = ((m + 15) / 16) * (n / bn);
     if (xs_blk_major) {
         if (bn == 32) {
+            const ticket = (try validateDagKernel(fusion_gen.nax_gemm_i8_narrow_m16_bn32_xsbm_bf16_metal_fn, &.{ xq, wq, xs, ws }, &.{y})).ticket();
             const pso = try cache.getOrCompileBundle(dev, .{
                 .fn_name_z = fusion_gen.nax_gemm_i8_narrow_m16_bn32_xsbm_bf16_metal_fn,
                 .msl_source = fusion_gen.nax_gemm_i8_narrow_m16_bn32_xsbm_bf16_metal_msl,
                 .math_mode = fusion_gen.nax_gemm_i8_narrow_m16_bn32_xsbm_bf16_metal_math_mode,
             });
             const params: g.NaxGemmI8NarrowM16Bn32XsbmBf16Params = .{ .m_dim = m, .n_dim = n, .k_dim = k };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(xq, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_xsbm_bf16.single, "x_q"));
             try enc.setTensorReadOnly(wq, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_xsbm_bf16.single, "w_q"));
             try enc.setTensorReadOnly(xs, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_xsbm_bf16.single, "x_s"));
             try enc.setTensorReadOnly(ws, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_xsbm_bf16.single, "w_s"));
             try enc.setTensor(y, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_xsbm_bf16.single, "y_out"));
             try enc.setValue(g.NaxGemmI8NarrowM16Bn32XsbmBf16Params, &params, fusionParamsSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_xsbm_bf16.single));
-            try enc.dispatchThreadgroups(.{ ntgs, 1, 1 }, .{ 128, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ ntgs, 1, 1 }, .{ 128, 1, 1 });
         } else {
+            const ticket = (try validateDagKernel(fusion_gen.nax_gemm_i8_narrow_m16_bn64_xsbm_bf16_metal_fn, &.{ xq, wq, xs, ws }, &.{y})).ticket();
             const pso = try cache.getOrCompileBundle(dev, .{
                 .fn_name_z = fusion_gen.nax_gemm_i8_narrow_m16_bn64_xsbm_bf16_metal_fn,
                 .msl_source = fusion_gen.nax_gemm_i8_narrow_m16_bn64_xsbm_bf16_metal_msl,
                 .math_mode = fusion_gen.nax_gemm_i8_narrow_m16_bn64_xsbm_bf16_metal_math_mode,
             });
             const params: g.NaxGemmI8NarrowM16Bn64XsbmBf16Params = .{ .m_dim = m, .n_dim = n, .k_dim = k };
-            enc.setPipeline(pso);
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(xq, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_xsbm_bf16.single, "x_q"));
             try enc.setTensorReadOnly(wq, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_xsbm_bf16.single, "w_q"));
             try enc.setTensorReadOnly(xs, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_xsbm_bf16.single, "x_s"));
             try enc.setTensorReadOnly(ws, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_xsbm_bf16.single, "w_s"));
             try enc.setTensor(y, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_xsbm_bf16.single, "y_out"));
             try enc.setValue(g.NaxGemmI8NarrowM16Bn64XsbmBf16Params, &params, fusionParamsSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_xsbm_bf16.single));
-            try enc.dispatchThreadgroups(.{ ntgs, 1, 1 }, .{ 128, 1, 1 });
+            try enc.launchThreadgroups(ticket, .{ ntgs, 1, 1 }, .{ 128, 1, 1 });
         }
     } else if (bn == 32) {
+        const ticket = (try validateDagKernel(fusion_gen.nax_gemm_i8_narrow_m16_bn32_bf16_metal_fn, &.{ xq, wq, xs, ws }, &.{y})).ticket();
         const pso = try cache.getOrCompileBundle(dev, .{
             .fn_name_z = fusion_gen.nax_gemm_i8_narrow_m16_bn32_bf16_metal_fn,
             .msl_source = fusion_gen.nax_gemm_i8_narrow_m16_bn32_bf16_metal_msl,
             .math_mode = fusion_gen.nax_gemm_i8_narrow_m16_bn32_bf16_metal_math_mode,
         });
         const params: g.NaxGemmI8NarrowM16Bn32Bf16Params = .{ .m_dim = m, .n_dim = n, .k_dim = k };
-        enc.setPipeline(pso);
+        try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(xq, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_bf16.single, "x_q"));
         try enc.setTensorReadOnly(wq, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_bf16.single, "w_q"));
         try enc.setTensorReadOnly(xs, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_bf16.single, "x_s"));
         try enc.setTensorReadOnly(ws, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_bf16.single, "w_s"));
         try enc.setTensor(y, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_bf16.single, "y_out"));
         try enc.setValue(g.NaxGemmI8NarrowM16Bn32Bf16Params, &params, fusionParamsSlot(g.graph_nax_gemm_i8_narrow_m16_bn32_bf16.single));
-        try enc.dispatchThreadgroups(.{ ntgs, 1, 1 }, .{ 128, 1, 1 });
+        try enc.launchThreadgroups(ticket, .{ ntgs, 1, 1 }, .{ 128, 1, 1 });
     } else {
+        const ticket = (try validateDagKernel(fusion_gen.nax_gemm_i8_narrow_m16_bn64_bf16_metal_fn, &.{ xq, wq, xs, ws }, &.{y})).ticket();
         const pso = try cache.getOrCompileBundle(dev, .{
             .fn_name_z = fusion_gen.nax_gemm_i8_narrow_m16_bn64_bf16_metal_fn,
             .msl_source = fusion_gen.nax_gemm_i8_narrow_m16_bn64_bf16_metal_msl,
             .math_mode = fusion_gen.nax_gemm_i8_narrow_m16_bn64_bf16_metal_math_mode,
         });
         const params: g.NaxGemmI8NarrowM16Bn64Bf16Params = .{ .m_dim = m, .n_dim = n, .k_dim = k };
-        enc.setPipeline(pso);
+        try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(xq, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_bf16.single, "x_q"));
         try enc.setTensorReadOnly(wq, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_bf16.single, "w_q"));
         try enc.setTensorReadOnly(xs, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_bf16.single, "x_s"));
         try enc.setTensorReadOnly(ws, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_bf16.single, "w_s"));
         try enc.setTensor(y, fusionBufSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_bf16.single, "y_out"));
         try enc.setValue(g.NaxGemmI8NarrowM16Bn64Bf16Params, &params, fusionParamsSlot(g.graph_nax_gemm_i8_narrow_m16_bn64_bf16.single));
-        try enc.dispatchThreadgroups(.{ ntgs, 1, 1 }, .{ 128, 1, 1 });
+        try enc.launchThreadgroups(ticket, .{ ntgs, 1, 1 }, .{ 128, 1, 1 });
     }
 }
 
@@ -2164,33 +2284,35 @@ pub fn launchDagLin03(
     try requireNaxDevice(dev);
     const g = kg_nax_int8.graphs;
     if (n <= 4096) {
+        const ticket = (try validateDagKernel(fusion_gen.nax_w8a16_b256f_bn32_ks4_bf16_metal_fn, &.{ x_rot, wq, ws }, &.{y})).ticket();
         const pso = try cache.getOrCompileBundle(dev, .{
             .fn_name_z = fusion_gen.nax_w8a16_b256f_bn32_ks4_bf16_metal_fn,
             .msl_source = fusion_gen.nax_w8a16_b256f_bn32_ks4_bf16_metal_msl,
             .math_mode = fusion_gen.nax_w8a16_b256f_bn32_ks4_bf16_metal_math_mode,
         });
         const params: g.NaxW8a16B256fBn32Ks4Bf16Params = .{ .m_dim = m, .n_dim = n, .k_dim = k };
-        enc.setPipeline(pso);
+        try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(x_rot, fusionBufSlot(g.graph_nax_w8a16_b256f_bn32_ks4_bf16.single, "x_rot"));
         try enc.setTensorReadOnly(wq, fusionBufSlot(g.graph_nax_w8a16_b256f_bn32_ks4_bf16.single, "w_q"));
         try enc.setTensorReadOnly(ws, fusionBufSlot(g.graph_nax_w8a16_b256f_bn32_ks4_bf16.single, "w_s"));
         try enc.setTensor(y, fusionBufSlot(g.graph_nax_w8a16_b256f_bn32_ks4_bf16.single, "y_out"));
         try enc.setValue(g.NaxW8a16B256fBn32Ks4Bf16Params, &params, fusionParamsSlot(g.graph_nax_w8a16_b256f_bn32_ks4_bf16.single));
-        try enc.dispatchThreadgroups(.{ (n + 31) / 32, (m + 15) / 16, 1 }, .{ 128, 1, 1 });
+        try enc.launchThreadgroups(ticket, .{ (n + 31) / 32, (m + 15) / 16, 1 }, .{ 128, 1, 1 });
     } else {
+        const ticket = (try validateDagKernel(fusion_gen.nax_w8a16_b256f_bf16_metal_fn, &.{ x_rot, wq, ws }, &.{y})).ticket();
         const pso = try cache.getOrCompileBundle(dev, .{
             .fn_name_z = fusion_gen.nax_w8a16_b256f_bf16_metal_fn,
             .msl_source = fusion_gen.nax_w8a16_b256f_bf16_metal_msl,
             .math_mode = fusion_gen.nax_w8a16_b256f_bf16_metal_math_mode,
         });
         const params: g.NaxW8a16B256fBf16Params = .{ .m_dim = m, .n_dim = n, .k_dim = k };
-        enc.setPipeline(pso);
+        try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(x_rot, fusionBufSlot(g.graph_nax_w8a16_b256f_bf16.single, "x_rot"));
         try enc.setTensorReadOnly(wq, fusionBufSlot(g.graph_nax_w8a16_b256f_bf16.single, "w_q"));
         try enc.setTensorReadOnly(ws, fusionBufSlot(g.graph_nax_w8a16_b256f_bf16.single, "w_s"));
         try enc.setTensor(y, fusionBufSlot(g.graph_nax_w8a16_b256f_bf16.single, "y_out"));
         try enc.setValue(g.NaxW8a16B256fBf16Params, &params, fusionParamsSlot(g.graph_nax_w8a16_b256f_bf16.single));
-        try enc.dispatchThreadgroups(.{ (n + 63) / 64, (m + 15) / 16, 1 }, .{ 128, 1, 1 });
+        try enc.launchThreadgroups(ticket, .{ (n + 63) / 64, (m + 15) / 16, 1 }, .{ 128, 1, 1 });
     }
 }
 
@@ -2214,101 +2336,107 @@ pub fn launchDagLin04(
     switch (variant) {
         .b256f_128x64_swz3 => {
             if (n == 9856 and k == 2048) {
+                const ticket = (try validateDagKernel(fusion_gen.nax_gemm_i8_b256f_128x64_n9856_k2048_bf16_metal_fn, &.{ xq, wq, xs, ws }, &.{y})).ticket();
                 const pso = try cache.getOrCompileBundle(dev, .{
                     .fn_name_z = fusion_gen.nax_gemm_i8_b256f_128x64_n9856_k2048_bf16_metal_fn,
                     .msl_source = fusion_gen.nax_gemm_i8_b256f_128x64_n9856_k2048_bf16_metal_msl,
                     .math_mode = fusion_gen.nax_gemm_i8_b256f_128x64_n9856_k2048_bf16_metal_math_mode,
                 });
                 const params: g.NaxGemmI8B256f128x64N9856K2048Bf16Params = .{ .m_dim = m, .n_dim = n, .k_dim = k };
-                enc.setPipeline(pso);
+                try enc.bindPipeline(ticket, pso);
                 try enc.setTensorReadOnly(xq, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_n9856_k2048_bf16.single, "x_q"));
                 try enc.setTensorReadOnly(wq, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_n9856_k2048_bf16.single, "w_q"));
                 try enc.setTensorReadOnly(xs, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_n9856_k2048_bf16.single, "x_s"));
                 try enc.setTensorReadOnly(ws, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_n9856_k2048_bf16.single, "w_s"));
                 try enc.setTensor(y, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_n9856_k2048_bf16.single, "y_out"));
                 try enc.setValue(g.NaxGemmI8B256f128x64N9856K2048Bf16Params, &params, fusionParamsSlot(g.graph_nax_gemm_i8_b256f_128x64_n9856_k2048_bf16.single));
-                try enc.dispatchThreadgroups(.{ ((m + 127) / 128) * ((n + 63) / 64), 1, 1 }, .{ 256, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ ((m + 127) / 128) * ((n + 63) / 64), 1, 1 }, .{ 256, 1, 1 });
             } else {
+                const ticket = (try validateDagKernel(fusion_gen.nax_gemm_i8_b256f_128x64_bf16_metal_fn, &.{ xq, wq, xs, ws }, &.{y})).ticket();
                 const pso = try cache.getOrCompileBundle(dev, .{
                     .fn_name_z = fusion_gen.nax_gemm_i8_b256f_128x64_bf16_metal_fn,
                     .msl_source = fusion_gen.nax_gemm_i8_b256f_128x64_bf16_metal_msl,
                     .math_mode = fusion_gen.nax_gemm_i8_b256f_128x64_bf16_metal_math_mode,
                 });
                 const params: g.NaxGemmI8B256f128x64Bf16Params = .{ .m_dim = m, .n_dim = n, .k_dim = k };
-                enc.setPipeline(pso);
+                try enc.bindPipeline(ticket, pso);
                 try enc.setTensorReadOnly(xq, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "x_q"));
                 try enc.setTensorReadOnly(wq, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "w_q"));
                 try enc.setTensorReadOnly(xs, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "x_s"));
                 try enc.setTensorReadOnly(ws, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "w_s"));
                 try enc.setTensor(y, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "y_out"));
                 try enc.setValue(g.NaxGemmI8B256f128x64Bf16Params, &params, fusionParamsSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single));
-                try enc.dispatchThreadgroups(.{ ((m + 127) / 128) * ((n + 63) / 64), 1, 1 }, .{ 256, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ ((m + 127) / 128) * ((n + 63) / 64), 1, 1 }, .{ 256, 1, 1 });
             }
         },
         .b256f_64x128_swz2 => {
             if (n == 12288 and k == 2048) {
+                const ticket = (try validateDagKernel(fusion_gen.nax_gemm_i8_b256f_64x128_n12288_k2048_bf16_metal_fn, &.{ xq, wq, xs, ws }, &.{y})).ticket();
                 const pso = try cache.getOrCompileBundle(dev, .{
                     .fn_name_z = fusion_gen.nax_gemm_i8_b256f_64x128_n12288_k2048_bf16_metal_fn,
                     .msl_source = fusion_gen.nax_gemm_i8_b256f_64x128_n12288_k2048_bf16_metal_msl,
                     .math_mode = fusion_gen.nax_gemm_i8_b256f_64x128_n12288_k2048_bf16_metal_math_mode,
                 });
                 const params: g.NaxGemmI8B256f64x128N12288K2048Bf16Params = .{ .m_dim = m, .n_dim = n, .k_dim = k };
-                enc.setPipeline(pso);
+                try enc.bindPipeline(ticket, pso);
                 try enc.setTensorReadOnly(xq, fusionBufSlot(g.graph_nax_gemm_i8_b256f_64x128_n12288_k2048_bf16.single, "x_q"));
                 try enc.setTensorReadOnly(wq, fusionBufSlot(g.graph_nax_gemm_i8_b256f_64x128_n12288_k2048_bf16.single, "w_q"));
                 try enc.setTensorReadOnly(xs, fusionBufSlot(g.graph_nax_gemm_i8_b256f_64x128_n12288_k2048_bf16.single, "x_s"));
                 try enc.setTensorReadOnly(ws, fusionBufSlot(g.graph_nax_gemm_i8_b256f_64x128_n12288_k2048_bf16.single, "w_s"));
                 try enc.setTensor(y, fusionBufSlot(g.graph_nax_gemm_i8_b256f_64x128_n12288_k2048_bf16.single, "y_out"));
                 try enc.setValue(g.NaxGemmI8B256f64x128N12288K2048Bf16Params, &params, fusionParamsSlot(g.graph_nax_gemm_i8_b256f_64x128_n12288_k2048_bf16.single));
-                try enc.dispatchThreadgroups(.{ ((m + 63) / 64) * ((n + 127) / 128), 1, 1 }, .{ 256, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ ((m + 63) / 64) * ((n + 127) / 128), 1, 1 }, .{ 256, 1, 1 });
             } else {
+                const ticket = (try validateDagKernel(fusion_gen.nax_gemm_i8_b256f_bf16_metal_fn, &.{ xq, wq, xs, ws }, &.{y})).ticket();
                 const pso = try cache.getOrCompileBundle(dev, .{
                     .fn_name_z = fusion_gen.nax_gemm_i8_b256f_bf16_metal_fn,
                     .msl_source = fusion_gen.nax_gemm_i8_b256f_bf16_metal_msl,
                     .math_mode = fusion_gen.nax_gemm_i8_b256f_bf16_metal_math_mode,
                 });
                 const params: g.NaxGemmI8B256fBf16Params = .{ .m_dim = m, .n_dim = n, .k_dim = k };
-                enc.setPipeline(pso);
+                try enc.bindPipeline(ticket, pso);
                 try enc.setTensorReadOnly(xq, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "x_q"));
                 try enc.setTensorReadOnly(wq, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "w_q"));
                 try enc.setTensorReadOnly(xs, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "x_s"));
                 try enc.setTensorReadOnly(ws, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "w_s"));
                 try enc.setTensor(y, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "y_out"));
                 try enc.setValue(g.NaxGemmI8B256fBf16Params, &params, fusionParamsSlot(g.graph_nax_gemm_i8_b256f_bf16.single));
-                try enc.dispatchThreadgroups(.{ ((m + 63) / 64) * ((n + 127) / 128), 1, 1 }, .{ 256, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ ((m + 63) / 64) * ((n + 127) / 128), 1, 1 }, .{ 256, 1, 1 });
             }
         },
         .br_64x128_swz2 => {
             if (n == 2048 and k == 4096) {
+                const ticket = (try validateDagKernel(fusion_gen.nax_gemm_i8_br_n2048_k4096_bf16_metal_fn, &.{ xq, wq, xs, ws }, &.{y})).ticket();
                 const pso = try cache.getOrCompileBundle(dev, .{
                     .fn_name_z = fusion_gen.nax_gemm_i8_br_n2048_k4096_bf16_metal_fn,
                     .msl_source = fusion_gen.nax_gemm_i8_br_n2048_k4096_bf16_metal_msl,
                     .math_mode = fusion_gen.nax_gemm_i8_br_n2048_k4096_bf16_metal_math_mode,
                 });
                 const params: g.NaxGemmI8BrN2048K4096Bf16Params = .{ .m_dim = m, .n_dim = n, .k_dim = k };
-                enc.setPipeline(pso);
+                try enc.bindPipeline(ticket, pso);
                 try enc.setTensorReadOnly(xq, fusionBufSlot(g.graph_nax_gemm_i8_br_n2048_k4096_bf16.single, "x_q"));
                 try enc.setTensorReadOnly(wq, fusionBufSlot(g.graph_nax_gemm_i8_br_n2048_k4096_bf16.single, "w_q"));
                 try enc.setTensorReadOnly(xs, fusionBufSlot(g.graph_nax_gemm_i8_br_n2048_k4096_bf16.single, "x_s"));
                 try enc.setTensorReadOnly(ws, fusionBufSlot(g.graph_nax_gemm_i8_br_n2048_k4096_bf16.single, "w_s"));
                 try enc.setTensor(y, fusionBufSlot(g.graph_nax_gemm_i8_br_n2048_k4096_bf16.single, "y_out"));
                 try enc.setValue(g.NaxGemmI8BrN2048K4096Bf16Params, &params, fusionParamsSlot(g.graph_nax_gemm_i8_br_n2048_k4096_bf16.single));
-                try enc.dispatchThreadgroups(.{ ((m + 63) / 64) * ((n + 127) / 128), 1, 1 }, .{ 256, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ ((m + 63) / 64) * ((n + 127) / 128), 1, 1 }, .{ 256, 1, 1 });
             } else {
+                const ticket = (try validateDagKernel(fusion_gen.nax_gemm_i8_br_bf16_metal_fn, &.{ xq, wq, xs, ws }, &.{y})).ticket();
                 const pso = try cache.getOrCompileBundle(dev, .{
                     .fn_name_z = fusion_gen.nax_gemm_i8_br_bf16_metal_fn,
                     .msl_source = fusion_gen.nax_gemm_i8_br_bf16_metal_msl,
                     .math_mode = fusion_gen.nax_gemm_i8_br_bf16_metal_math_mode,
                 });
                 const params: g.NaxGemmI8BrBf16Params = .{ .m_dim = m, .n_dim = n, .k_dim = k };
-                enc.setPipeline(pso);
+                try enc.bindPipeline(ticket, pso);
                 try enc.setTensorReadOnly(xq, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "x_q"));
                 try enc.setTensorReadOnly(wq, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "w_q"));
                 try enc.setTensorReadOnly(xs, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "x_s"));
                 try enc.setTensorReadOnly(ws, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "w_s"));
                 try enc.setTensor(y, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "y_out"));
                 try enc.setValue(g.NaxGemmI8BrBf16Params, &params, fusionParamsSlot(g.graph_nax_gemm_i8_br_bf16.single));
-                try enc.dispatchThreadgroups(.{ ((m + 63) / 64) * ((n + 127) / 128), 1, 1 }, .{ 256, 1, 1 });
+                try enc.launchThreadgroups(ticket, .{ ((m + 63) / 64) * ((n + 127) / 128), 1, 1 }, .{ 256, 1, 1 });
             }
         },
     }
@@ -2333,6 +2461,8 @@ pub fn launchDagLin04SplitK2(
     const g = kg_nax_int8.graphs;
     const s1 = g.graph_nax_gemm_i8_b256f_splitk2.two_stage.stage1;
     const s2 = g.graph_nax_gemm_i8_b256f_splitk2.two_stage.stage2;
+    const t1 = (try validateDagKernel(fusion_gen.nax_gemm_i8_b256f_splitk2_s1_metal_fn, &.{ xq, wq, xs, ws }, &.{part})).ticket();
+    const t2 = (try validateDagKernel(fusion_gen.nax_gemm_i8_b256f_splitk2_s2_metal_fn, &.{part}, &.{y})).ticket();
     const pso1 = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.nax_gemm_i8_b256f_splitk2_s1_metal_fn,
         .msl_source = fusion_gen.nax_gemm_i8_b256f_splitk2_s1_metal_msl,
@@ -2345,20 +2475,20 @@ pub fn launchDagLin04SplitK2(
     });
     const p1: g.NaxGemmI8B256fSplitK2S1Params = .{ .m_dim = m, .n_dim = n, .k_dim = k };
     const p2: g.NaxGemmI8B256fSplitK2S2Params = .{ .total_elems = m * n, .split_k = 2 };
-    enc.setPipeline(pso1);
+    try enc.bindPipeline(t1, pso1);
     try enc.setTensorReadOnly(xq, fusionBufSlot(s1, "x_q"));
     try enc.setTensorReadOnly(wq, fusionBufSlot(s1, "w_q"));
     try enc.setTensorReadOnly(xs, fusionBufSlot(s1, "x_s"));
     try enc.setTensorReadOnly(ws, fusionBufSlot(s1, "w_s"));
     try enc.setTensor(part, fusionBufSlot(s1, "y_part"));
     try enc.setValue(g.NaxGemmI8B256fSplitK2S1Params, &p1, fusionParamsSlot(s1));
-    try enc.dispatchThreadgroups(.{ ((m + 63) / 64) * ((n + 127) / 128) * 2, 1, 1 }, .{ 256, 1, 1 });
+    try enc.launchThreadgroups(t1, .{ ((m + 63) / 64) * ((n + 127) / 128) * 2, 1, 1 }, .{ 256, 1, 1 });
 
-    enc.setPipeline(pso2);
+    try enc.bindPipeline(t2, pso2);
     try enc.setTensorReadOnly(part, fusionBufSlot(s2, "part_in"));
     try enc.setTensor(y, fusionBufSlot(s2, "out_buf"));
     try enc.setValue(g.NaxGemmI8B256fSplitK2S2Params, &p2, fusionParamsSlot(s2));
-    try enc.dispatchThreadgroups(.{ (m * n + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
+    try enc.launchThreadgroups(t2, .{ (m * n + 255) / 256, 1, 1 }, .{ 256, 1, 1 });
 }
 
 pub fn launchDagMoe11(
@@ -2380,13 +2510,14 @@ pub fn launchDagMoe11(
     try requireNaxDevice(dev);
     const g = kg_nax_int8.graphs;
     if (inter == 1024 and k == 2048) {
+        const ticket = (try validateDagKernel(fusion_gen.nax_gemm_i8_swiglu_fwht_quant_i1024_k2048_metal_fn, &.{ xq, w_gu, xs, ws_gu }, &.{ act_s, act_q })).ticket();
         const pso = try cache.getOrCompileBundle(dev, .{
             .fn_name_z = fusion_gen.nax_gemm_i8_swiglu_fwht_quant_i1024_k2048_metal_fn,
             .msl_source = fusion_gen.nax_gemm_i8_swiglu_fwht_quant_i1024_k2048_metal_msl,
             .math_mode = fusion_gen.nax_gemm_i8_swiglu_fwht_quant_i1024_k2048_metal_math_mode,
         });
         const params: g.NaxGemmI8SwigluFwhtQuantI1024K2048Params = .{ .m_dim = m, .n_dim = inter, .k_dim = k, .floor_s = 1e-20 };
-        enc.setPipeline(pso);
+        try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(xq, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant_i1024_k2048.single, "x_q"));
         try enc.setTensorReadOnly(w_gu, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant_i1024_k2048.single, "w_gu"));
         try enc.setTensorReadOnly(xs, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant_i1024_k2048.single, "x_s"));
@@ -2394,15 +2525,16 @@ pub fn launchDagMoe11(
         try enc.setTensor(act_s, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant_i1024_k2048.single, "act_s"));
         try enc.setTensor(act_q, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant_i1024_k2048.single, "act_q"));
         try enc.setValue(g.NaxGemmI8SwigluFwhtQuantI1024K2048Params, &params, fusionParamsSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant_i1024_k2048.single));
-        try enc.dispatchThreadgroups(.{ ((m + 31) / 32) * (inter / 256), 1, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreadgroups(ticket, .{ ((m + 31) / 32) * (inter / 256), 1, 1 }, .{ 256, 1, 1 });
     } else {
+        const ticket = (try validateDagKernel(fusion_gen.nax_gemm_i8_swiglu_fwht_quant_metal_fn, &.{ xq, w_gu, xs, ws_gu }, &.{ act_s, act_q })).ticket();
         const pso = try cache.getOrCompileBundle(dev, .{
             .fn_name_z = fusion_gen.nax_gemm_i8_swiglu_fwht_quant_metal_fn,
             .msl_source = fusion_gen.nax_gemm_i8_swiglu_fwht_quant_metal_msl,
             .math_mode = fusion_gen.nax_gemm_i8_swiglu_fwht_quant_metal_math_mode,
         });
         const params: g.NaxGemmI8SwigluFwhtQuantParams = .{ .m_dim = m, .n_dim = inter, .k_dim = k, .floor_s = 1e-20 };
-        enc.setPipeline(pso);
+        try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(xq, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "x_q"));
         try enc.setTensorReadOnly(w_gu, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "w_gu"));
         try enc.setTensorReadOnly(xs, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "x_s"));
@@ -2410,7 +2542,7 @@ pub fn launchDagMoe11(
         try enc.setTensor(act_s, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "act_s"));
         try enc.setTensor(act_q, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "act_q"));
         try enc.setValue(g.NaxGemmI8SwigluFwhtQuantParams, &params, fusionParamsSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single));
-        try enc.dispatchThreadgroups(.{ ((m + 31) / 32) * (inter / 256), 1, 1 }, .{ 256, 1, 1 });
+        try enc.launchThreadgroups(ticket, .{ ((m + 31) / 32) * (inter / 256), 1, 1 }, .{ 256, 1, 1 });
     }
 }
 
@@ -2574,4 +2706,24 @@ test "qwen4_fus_unit: (#858 N16 D3) all 10 NAX launches refuse non-NAX DeviceInf
 
     // Zero shader compilations attempted on non-NAX hardware.
     try std.testing.expectEqual(@as(usize, 0), Spy.compile_calls);
+}
+
+test "qwen4_fus_unit: validateDagKernel authorizes only its kernel and rejects RO/WO alias (#566)" {
+    var buf_a: [64]u8 align(16) = @splat(0);
+    var buf_b: [64]u8 align(16) = @splat(0);
+    const t_ro = try qs.Tensor.initContiguous(@ptrCast(&buf_a), 0, null, &.{16}, .float32);
+    const t_wo = try qs.Tensor.initContiguous(@ptrCast(&buf_b), 0, null, &.{16}, .float32);
+
+    const expected_fn = fusion_gen.nax_gemm_i8_narrow_m16_bn32_bf16_metal_fn;
+    const wrong_fn = fusion_gen.nax_gemm_i8_narrow_m16_bn64_bf16_metal_fn;
+    const ticket = (try validateDagKernel(expected_fn, &.{t_ro}, &.{t_wo})).ticket();
+    try qs.op_contract.checkBind(ticket, qs.op_contract.kernelId(expected_fn));
+    try std.testing.expectError(
+        qs.Error.UnvalidatedDispatch,
+        qs.op_contract.checkBind(ticket, qs.op_contract.kernelId(wrong_fn)),
+    );
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        validateDagKernel(expected_fn, &.{t_ro}, &.{t_ro}),
+    );
 }
