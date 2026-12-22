@@ -31,7 +31,7 @@ qpk does not accept the `backend:rdna4` shorthand today. The [backend status](..
 
 ## Status on main
 
-The `rdna4_hsa` backend is a stub. Device creation returns `UnsupportedOperation`, so the runtime cannot open an RDNA 4 device. The stream, buffer, copy, kernel compile, event and command buffer calls also return `UnsupportedOperation`. The encoder calls, such as set kernel, set buffer, barrier and launch, do nothing. `lastError` always returns a message that says the backend is not enabled in this build.
+The [backend status](../../../docs/ARCHITECTURE.md#backend-status) table gives the status of the `rdna4_hsa` backend. Device creation returns `UnsupportedOperation`, so the runtime cannot open an RDNA 4 device. The stream, buffer, copy, kernel compile, event and command buffer calls also return `UnsupportedOperation`. The encoder calls, such as set kernel, set buffer, barrier and launch, do nothing. `lastError` always returns a message that says the backend is not enabled in this build.
 
 ## Related pages
 

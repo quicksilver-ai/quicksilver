@@ -27,7 +27,7 @@ qpk does not accept the `backend:hip` shorthand today. The [backend status](../.
 
 ## Status on main
 
-The `hip` backend is a stub. Device creation returns `UnsupportedOperation`, so the runtime cannot open a HIP device. The stream, buffer, copy, event and command buffer calls also return `UnsupportedOperation`. Kernel compiles fail in `preflightCompile`, because the backend has no run-time HIP compiler. The encoder calls, such as set kernel, set buffer, barrier and launch, do nothing. `lastError` always returns a message that says the backend is not enabled in this build.
+The [backend status](../../../docs/ARCHITECTURE.md#backend-status) table gives the status of the `hip` backend. Device creation returns `UnsupportedOperation`, so the runtime cannot open a HIP device. The stream, buffer, copy, event and command buffer calls also return `UnsupportedOperation`. Kernel compiles fail in `preflightCompile`, because the backend has no run-time HIP compiler. The encoder calls, such as set kernel, set buffer, barrier and launch, do nothing. `lastError` always returns a message that says the backend is not enabled in this build.
 
 ## Related pages
 

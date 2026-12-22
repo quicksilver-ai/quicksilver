@@ -4,7 +4,7 @@
 
 A backend is the code that drives one GPU API, such as Apple Metal or NVIDIA CUDA. A backend plugin is a shared library that gives the runtime one backend at run time. The runtime loads it, checks it and then calls it through one table of functions, the vtable. Each package in this directory holds the entry file and the `quickpack.yaml` manifest of one in-tree backend plugin. The backend code itself is in `src/backend/`.
 
-[Backend plugins](../../docs/ARCHITECTURE.md#backend-plugins) in ARCHITECTURE.md owns the plugin contract. It covers the application binary interface (ABI) version (`QS_BACKEND_ABI_VERSION`, 4 today), the entry symbol `qs_backend_plugin_init_v3`, the load checks and the refusal rules. This page does not repeat them.
+[Backend plugins](../../docs/ARCHITECTURE.md#backend-plugins) in ARCHITECTURE.md owns the plugin contract. It covers the application binary interface (ABI) version (`QS_BACKEND_ABI_VERSION`), the entry symbol `qs_backend_plugin_init_v3`, the load checks and the refusal rules. This page does not repeat them.
 
 ![Backend plugins: install with qpk, load checks, and the runtime calls through one vtable](../../docs/diagrams/backend-plugins.svg)
 
@@ -12,14 +12,14 @@ A backend is the code that drives one GPU API, such as Apple Metal or NVIDIA CUD
 
 The [backend status](../../docs/ARCHITECTURE.md#backend-status) table owns the status column. The [project scope](../../docs/EPIC.md#scope) says which backends are active.
 
-| Package | Backend kind | qpk endpoint | Build command | Status on main | README |
-| --- | --- | --- | --- | --- | --- |
-| `quickmetal` | `metal` | `metal` | `zig build quickmetal -Doptimize=ReleaseFast` | Live | [QuickMetal](quickmetal/README.md) |
-| `quickcuda` | `cuda` | `cuda` | `zig build quickcuda -Doptimize=ReleaseFast` | Partial | [QuickCUDA](quickcuda/README.md) |
-| `quickrdna4` | `rdna4_hsa` | `rdna4` | `zig build quickrdna4 -Doptimize=ReleaseFast` | Stub | [QuickRDNA4](quickrdna4/README.md) |
-| `quickhip` | `hip` | `hip` | `zig build quickhip -Doptimize=ReleaseFast` | Stub | [QuickHIP](quickhip/README.md) |
+| Package | Backend kind | qpk endpoint | README |
+| --- | --- | --- | --- |
+| `quickmetal` | `metal` | `metal` | [QuickMetal](quickmetal/README.md) |
+| `quickcuda` | `cuda` | `cuda` | [QuickCUDA](quickcuda/README.md) |
+| `quickrdna4` | `rdna4_hsa` | `rdna4` | [QuickRDNA4](quickrdna4/README.md) |
+| `quickhip` | `hip` | `hip` | [QuickHIP](quickhip/README.md) |
 
-Run each command from the repository root. Each one writes `zig-out/lib/libquick<name>` with the shared library suffix of the target, `.dylib` on macOS and `.so` on Linux. `zig build backends` builds every backend plugin. [Build Targets Reference](../../docs/ARCHITECTURE.md#6-build-targets-reference) owns the build commands.
+Each package has a build step with the package name: run `zig build <package> -Doptimize=ReleaseFast` from the repository root. It writes `zig-out/lib/lib<package>` with the shared library suffix of the target, `.dylib` on macOS and `.so` on Linux. `zig build backends` builds every backend plugin.
 
 `packages/quickdevice/src/backend_catalog.zig` is the one list of backend packages. The root build, the runtime loader and qpk all read it.
 

@@ -55,7 +55,7 @@ For each kind, the runtime uses the loaded plugin if there is one, and otherwise
 
 `QS_BACKEND_ABI_VERSION` (`include/quicksilver_backend.h`) is the plugin ABI version. Any change to the invocation contract must bump it in the same PR. The contract includes call rules, such as who frees what, not only the struct layout. For the plugin ABI, the `abi-facts-test` build step checks only that the Zig and C layouts and constants agree. Reviewers enforce the bump for call-rule changes.
 
-Before `dlopen`, the loader checks each candidate file (`fsopen.checkLoadableInDir` in `src/backend/registry.zig`), and a file that fails is recorded as `PluginLoadFailed`. The load also fails with `PluginLoadFailed` if `dlopen` fails, or if the library exports neither `qs_backend_plugin_init_v3` nor the legacy `qs_backend_plugin_init`. The loader refuses a plugin with `PluginAbiMismatch` in these cases, among other checks:
+During discovery, the loader checks each candidate file before `dlopen` (`fsopen.checkLoadableInDir` in `src/backend/registry.zig`) and records a file that fails as `PluginLoadFailed`. The load also fails with `PluginLoadFailed` if `dlopen` fails, or if the library exports neither `qs_backend_plugin_init_v3` nor the legacy `qs_backend_plugin_init`. The loader refuses a plugin with `PluginAbiMismatch` in these cases, among other checks:
 
 - Only the legacy `qs_backend_plugin_init` symbol is present. The loader refuses it without calling it.
 - `qs_backend_plugin_init_v3` is not executable code inside the opened plugin image. The loader checks this before it calls the function (`acceptCode` in `src/plugin_boundary.zig`).
