@@ -166,3 +166,55 @@ test "quickgroup-common: assemblePortableMsl and AOT sm_86 PTX emission" {
     try std.testing.expect(std.mem.indexOf(u8, QS_SMOKE_SM86_PTX, "qs_common_smoke_identity_bf16") != null);
     try std.testing.expect(std.mem.indexOf(u8, QS_SMOKE_SM86_PTX, "qs_common_smoke_sync_u32") != null);
 }
+
+test "quickgroup-common: qs_tnx_sign_bits[512] and qs_hint4_lut_g16_m8[4096] match reference bit-for-bit" {
+    // 1. Verify every single one of the 16,384 bits in qs_tnx_sign_bits[512] against SplitMix64.
+    const sign_anchor = "qs_tnx_sign_bits[512] = {";
+    const sign_pos = std.mem.indexOf(u8, QS_KERNEL_HEADER, sign_anchor) orelse return error.TestUnexpectedResult;
+    const sign_after = QS_KERNEL_HEADER[sign_pos + sign_anchor.len ..];
+    const sign_end = std.mem.indexOf(u8, sign_after, "};") orelse return error.TestUnexpectedResult;
+    const sign_body = sign_after[0..sign_end];
+
+    var word_count: usize = 0;
+    var it = std.mem.tokenizeAny(u8, sign_body, " \t\r\n,");
+    while (it.next()) |tok| {
+        if (!std.mem.startsWith(u8, tok, "0x")) continue;
+        const hex_part = if (std.mem.endsWith(u8, tok, "u")) tok[2 .. tok.len - 1] else tok[2..];
+        const got_word = try std.fmt.parseInt(u32, hex_part, 16);
+        var want_word: u32 = 0;
+        const base_k: u64 = @as(u64, @intCast(word_count)) * 32;
+        for (0..32) |bit_idx| {
+            var z: u64 = (base_k + @as(u64, @intCast(bit_idx))) +% 0x9E3779B97F4A7C15;
+            z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+            z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+            z = z ^ (z >> 31);
+            want_word |= @as(u32, @truncate(z & 1)) << @as(u5, @intCast(bit_idx));
+        }
+        try std.testing.expectEqual(want_word, got_word);
+        word_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 512), word_count);
+
+    // 2. Verify all 4,096 int8 entries of qs_hint4_lut_g16_m8[4096] against g16-m8-v1 SHA-256.
+    const m8_anchor = "qs_hint4_lut_g16_m8[4096]";
+    const m8_pos = std.mem.indexOf(u8, QS_KERNEL_HEADER, m8_anchor) orelse return error.TestUnexpectedResult;
+    const m8_endif = std.mem.indexOfPos(u8, QS_KERNEL_HEADER, m8_pos, "#endif\n") orelse return error.TestUnexpectedResult;
+    const m8_after = QS_KERNEL_HEADER[m8_endif + "#endif\n".len ..];
+    const m8_end = std.mem.indexOf(u8, m8_after, "};") orelse return error.TestUnexpectedResult;
+    const m8_body = m8_after[0..m8_end];
+
+    var raw: [4096]u8 = undefined;
+    var m8_count: usize = 0;
+    var m8_it = std.mem.tokenizeAny(u8, m8_body, " \t\r\n,");
+    while (m8_it.next()) |tok| {
+        const v = try std.fmt.parseInt(i8, tok, 10);
+        try std.testing.expect(m8_count < raw.len);
+        raw[m8_count] = @bitCast(v);
+        m8_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 4096), m8_count);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&raw, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    try std.testing.expectEqualStrings("5cce5a5b38e18face23b78ce6d3c4cdc6789b6e736924a7b72293bfc9fdccafc", &hex);
+}
