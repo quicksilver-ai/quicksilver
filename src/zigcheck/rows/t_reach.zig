@@ -83,8 +83,10 @@ test "T-REACH: test-reachability fixtures, package deps, and fail-closed root re
         \\}
         \\pub fn build(b: *std.Build) void {
         \\    const filters: []const []const u8 = &.{};
+        \\    const test_step = b.step("test", "run tests");
         \\    const root_mod = b.createModule(.{ .root_source_file = b.path("src/root.zig") });
-        \\    _ = addQsTest(b, "root-test", root_mod, filters);
+        \\    const t = addQsTest(b, "root-test", root_mod, filters);
+        \\    test_step.dependOn(&b.addRunArtifact(t).step);
         \\}
         \\
     ;
@@ -297,8 +299,10 @@ test "T-REACH: test-reachability fixtures, package deps, and fail-closed root re
             \\}
             \\pub fn build(b: *std.Build) void {
             \\    const filters: []const []const u8 = &.{};
+            \\    const test_step = b.step("test", "run tests");
             \\    const dep = b.dependency("mypkg", .{});
-            \\    _ = addQsTest(b, "mypkg-test", dep.module("mypkg_tests"), filters);
+            \\    const t = addQsTest(b, "mypkg-test", dep.module("mypkg_tests"), filters);
+            \\    test_step.dependOn(&b.addRunArtifact(t).step);
             \\}
             \\
             ,
@@ -399,5 +403,320 @@ test "T-REACH: test-reachability fixtures, package deps, and fail-closed root re
         try std.testing.expectEqualStrings("packages/x/header.zig", rep.findings.items[0].path);
         try std.testing.expectEqualStrings("T-REACH", rep.findings.items[1].row_id);
         try std.testing.expectEqualStrings("scripts/tool.zig", rep.findings.items[1].path);
+    }
+
+    // 12. Fixture 11 (#1196 b/d + receiver check): reject non-`path` method, reject `if` without `else`,
+    //     reject `dep.path(...)` non-Build receiver, accept custom `*std.Build` param name.
+    {
+        const bad_extract_builds = [_][]const u8{
+            // (b) method other than `path` on `b`
+            \\const std = @import("std");
+            \\fn addQsTest(b: *std.Build, name: []const u8, root_module: *std.Build.Module, filters: []const []const u8) *std.Build.Step.Compile {
+            \\    return b.addTest(.{ .name = name, .root_module = root_module, .filters = filters });
+            \\}
+            \\pub fn build(b: *std.Build) void {
+            \\    const filters: []const []const u8 = &.{};
+            \\    const test_step = b.step("test", "");
+            \\    const m = b.createModule(.{ .root_source_file = b.other("src/root.zig") });
+            \\    test_step.dependOn(&b.addRunArtifact(addQsTest(b, "bad-method", m, filters)).step);
+            \\}
+            \\
+            ,
+            // (d) `if` expression without `else` must evaluate to `.unknown`, not `then_val`
+            \\const std = @import("std");
+            \\fn addQsTest(b: *std.Build, name: []const u8, root_module: *std.Build.Module, filters: []const []const u8) *std.Build.Step.Compile {
+            \\    return b.addTest(.{ .name = name, .root_module = root_module, .filters = filters });
+            \\}
+            \\pub fn build(b: *std.Build) void {
+            \\    const filters: []const []const u8 = &.{};
+            \\    const test_step = b.step("test", "");
+            \\    const cond = true;
+            \\    const m = if (cond) b.createModule(.{ .root_source_file = b.path("src/root.zig") });
+            \\    test_step.dependOn(&b.addRunArtifact(addQsTest(b, "if-no-else", m, filters)).step);
+            \\}
+            \\
+            ,
+            // Receiver check: `dep.path("src/root.zig")` must NOT resolve against root `build.zig`
+            \\const std = @import("std");
+            \\fn addQsTest(b: *std.Build, name: []const u8, root_module: *std.Build.Module, filters: []const []const u8) *std.Build.Step.Compile {
+            \\    return b.addTest(.{ .name = name, .root_module = root_module, .filters = filters });
+            \\}
+            \\pub fn build(b: *std.Build) void {
+            \\    const filters: []const []const u8 = &.{};
+            \\    const test_step = b.step("test", "");
+            \\    const dep = b.dependency("foo", .{});
+            \\    const m = b.createModule(.{ .root_source_file = dep.path("src/root.zig") });
+            \\    test_step.dependOn(&b.addRunArtifact(addQsTest(b, "dep-path", m, filters)).step);
+            \\}
+            \\
+            ,
+        };
+        for (bad_extract_builds) |bsrc| {
+            var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+            defer st.deinit(a);
+            var rep: zc.Report = .{};
+            defer rep.deinit(a);
+            try zc.rules.checkBytes(a, "build.zig", bsrc, &single, NO_ALLOW, &st, &rep);
+            try zc.rules.checkBytes(a, "src/root.zig", "pub const ok = true;\n", &single, NO_ALLOW, &st, &rep);
+            try st.finalize(a, &single, NO_ALLOW, &rep);
+            try std.testing.expect(hasFindingId(&rep, "T-REACH"));
+            try std.testing.expectEqualStrings("build.zig", rep.findings.items[0].path);
+        }
+
+        // Green receiver check: arbitrary `*std.Build` parameter name (`builder`) is accepted.
+        const custom_param_build =
+            \\const std = @import("std");
+            \\fn addQsTest(b: *std.Build, name: []const u8, root_module: *std.Build.Module, filters: []const []const u8) *std.Build.Step.Compile {
+            \\    return b.addTest(.{ .name = name, .root_module = root_module, .filters = filters });
+            \\}
+            \\pub fn build(builder: *std.Build) void {
+            \\    const filters: []const []const u8 = &.{};
+            \\    const test_step = builder.step("test", "");
+            \\    const m = builder.createModule(.{ .root_source_file = builder.path("src/root.zig") });
+            \\    test_step.dependOn(&builder.addRunArtifact(addQsTest(builder, "custom-b", m, filters)).step);
+            \\}
+            \\
+        ;
+        var st_ok = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st_ok.deinit(a);
+        var rep_ok: zc.Report = .{};
+        defer rep_ok.deinit(a);
+        try zc.rules.checkBytes(a, "build.zig", custom_param_build, &single, NO_ALLOW, &st_ok, &rep_ok);
+        try zc.rules.checkBytes(a, "src/root.zig", "test \"ok\" {}\n", &single, NO_ALLOW, &st_ok, &rep_ok);
+        try st_ok.finalize(a, &single, NO_ALLOW, &rep_ok);
+        try std.testing.expectEqual(@as(usize, 0), rep_ok.findings.items.len);
+    }
+
+    // 13. Fixture 12 (#1196 e): allow-site count=0 rejects, count=2 triggers ZC-STALE.
+    {
+        const allow_zero = [_]zc.Allow{.{
+            .site = .{ .path = "src/orphan.zig" },
+            .name = zc.tests_reached.UNREACHED_ALLOW_NAME,
+            .count = 0,
+            .reason = "count zero test",
+            .remover = "unit test",
+        }};
+        var r0 = base_row;
+        r0.allow = &allow_zero;
+        const rows0 = [_]zc.Row{r0};
+        var st0 = try zc.rules.RunState.init(a, &rows0, NO_ALLOW);
+        defer st0.deinit(a);
+        var rep0: zc.Report = .{};
+        defer rep0.deinit(a);
+        try zc.rules.checkBytes(a, "build.zig", helper_build_zig, &rows0, NO_ALLOW, &st0, &rep0);
+        try zc.rules.checkBytes(a, "src/root.zig", "test \"r\" {}\n", &rows0, NO_ALLOW, &st0, &rep0);
+        try zc.rules.checkBytes(a, "src/orphan.zig", orphan_src, &rows0, NO_ALLOW, &st0, &rep0);
+        try st0.finalize(a, &rows0, NO_ALLOW, &rep0);
+        try std.testing.expect(hasFindingId(&rep0, "T-REACH"));
+
+        const allow_two = [_]zc.Allow{.{
+            .site = .{ .path = "src/orphan.zig" },
+            .name = zc.tests_reached.UNREACHED_ALLOW_NAME,
+            .count = 2,
+            .reason = "count two test",
+            .remover = "unit test",
+        }};
+        var r2 = base_row;
+        r2.allow = &allow_two;
+        const rows2 = [_]zc.Row{r2};
+        var st2 = try zc.rules.RunState.init(a, &rows2, NO_ALLOW);
+        defer st2.deinit(a);
+        var rep2: zc.Report = .{};
+        defer rep2.deinit(a);
+        try zc.rules.checkBytes(a, "build.zig", helper_build_zig, &rows2, NO_ALLOW, &st2, &rep2);
+        try zc.rules.checkBytes(a, "src/root.zig", "test \"r\" {}\n", &rows2, NO_ALLOW, &st2, &rep2);
+        try zc.rules.checkBytes(a, "src/orphan.zig", orphan_src, &rows2, NO_ALLOW, &st2, &rep2);
+        try st2.finalize(a, &rows2, NO_ALLOW, &rep2);
+        try std.testing.expect(hasFindingId(&rep2, "ZC-STALE"));
+    }
+
+    // 14. Fixture 13 (#1196 indirect addTest bypasses): local alias (`const at = b.addTest; _ = at(...)`)
+    //     and direct/aliased `b.addTest` inside a `.zig` helper imported by `build.zig` fail closed.
+    {
+        const alias_builds = [_][]const u8{
+            \\const std = @import("std");
+            \\fn addQsTest(b: *std.Build, name: []const u8, root_module: *std.Build.Module, filters: []const []const u8) *std.Build.Step.Compile {
+            \\    return b.addTest(.{ .name = name, .root_module = root_module, .filters = filters });
+            \\}
+            \\pub fn build(b: *std.Build) void {
+            \\    const m = b.createModule(.{ .root_source_file = b.path("src/root.zig") });
+            \\    const at = b.addTest;
+            \\    _ = at(.{ .name = "alias", .root_module = m });
+            \\}
+            \\
+            ,
+            \\const std = @import("std");
+            \\fn addQsTest(b: *std.Build, name: []const u8, root_module: *std.Build.Module, filters: []const []const u8) *std.Build.Step.Compile {
+            \\    return b.addTest(.{ .name = name, .root_module = root_module, .filters = filters });
+            \\}
+            \\pub fn build(b: *std.Build) void {
+            \\    const m = b.createModule(.{ .root_source_file = b.path("src/root.zig") });
+            \\    const at = &std.Build.addTest;
+            \\    _ = at(b, .{ .name = "fnptr", .root_module = m });
+            \\}
+            \\
+            ,
+        };
+        for (alias_builds) |bsrc| {
+            var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+            defer st.deinit(a);
+            var rep: zc.Report = .{};
+            defer rep.deinit(a);
+            try zc.rules.checkBytes(a, "build.zig", bsrc, &single, NO_ALLOW, &st, &rep);
+            try zc.rules.checkBytes(a, "src/root.zig", "pub const ok = true;\n", &single, NO_ALLOW, &st, &rep);
+            try st.finalize(a, &single, NO_ALLOW, &rep);
+            try std.testing.expect(hasFindingId(&rep, "T-REACH"));
+            try std.testing.expectEqualStrings("build.zig", rep.findings.items[0].path);
+        }
+
+        // Imported helper file calling `b.addTest(...)` fails closed on the helper file.
+        const build_with_helper =
+            \\const std = @import("std");
+            \\const h = @import("scripts/build_helper.zig");
+            \\fn addQsTest(b: *std.Build, name: []const u8, root_module: *std.Build.Module, filters: []const []const u8) *std.Build.Step.Compile {
+            \\    return b.addTest(.{ .name = name, .root_module = root_module, .filters = filters });
+            \\}
+            \\pub fn build(b: *std.Build) void {
+            \\    const filters: []const []const u8 = &.{};
+            \\    const test_step = b.step("test", "");
+            \\    const m = b.createModule(.{ .root_source_file = b.path("src/root.zig") });
+            \\    test_step.dependOn(&b.addRunArtifact(addQsTest(b, "root", m, filters)).step);
+            \\    h.sneaky(b, m);
+            \\}
+            \\
+        ;
+        const sneaky_helper =
+            \\const std = @import("std");
+            \\pub fn sneaky(b: *std.Build, m: *std.Build.Module) void {
+            \\    _ = b.addTest(.{ .name = "sneaky", .root_module = m });
+            \\}
+            \\
+        ;
+        var st_h = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st_h.deinit(a);
+        var rep_h: zc.Report = .{};
+        defer rep_h.deinit(a);
+        try zc.rules.checkBytes(a, "build.zig", build_with_helper, &single, NO_ALLOW, &st_h, &rep_h);
+        try zc.rules.checkBytes(a, "scripts/build_helper.zig", sneaky_helper, &single, NO_ALLOW, &st_h, &rep_h);
+        try zc.rules.checkBytes(a, "src/root.zig", "test \"ok\" {}\n", &single, NO_ALLOW, &st_h, &rep_h);
+        try st_h.finalize(a, &single, NO_ALLOW, &rep_h);
+        try std.testing.expectEqual(@as(usize, 1), rep_h.findings.items.len);
+        try std.testing.expectEqualStrings("T-REACH", rep_h.findings.items[0].row_id);
+        try std.testing.expectEqualStrings("scripts/build_helper.zig", rep_h.findings.items[0].path);
+    }
+
+    // 15. Fixture 14 (#1196 reachability of test roots):
+    //     - `addQsTest` in a dead helper not called from `build()` -> T-REACH
+    //     - `addQsTest` in `build()` not wired to a runnable step -> T-REACH
+    //     - Fixed-filter roots cover all tests (PASS) vs leave a test unmatched (T-REACH at uncovered test)
+    {
+        // Unreachable helper function
+        const dead_fn_build =
+            \\const std = @import("std");
+            \\fn addQsTest(b: *std.Build, name: []const u8, root_module: *std.Build.Module, filters: []const []const u8) *std.Build.Step.Compile {
+            \\    return b.addTest(.{ .name = name, .root_module = root_module, .filters = filters });
+            \\}
+            \\fn deadHelper(b: *std.Build) void {
+            \\    const filters: []const []const u8 = &.{};
+            \\    const s = b.step("dead", "");
+            \\    const m = b.createModule(.{ .root_source_file = b.path("src/root.zig") });
+            \\    s.dependOn(&b.addRunArtifact(addQsTest(b, "dead", m, filters)).step);
+            \\}
+            \\pub fn build(b: *std.Build) void { _ = b; }
+            \\
+        ;
+        var st_d = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st_d.deinit(a);
+        var rep_d: zc.Report = .{};
+        defer rep_d.deinit(a);
+        try zc.rules.checkBytes(a, "build.zig", dead_fn_build, &single, NO_ALLOW, &st_d, &rep_d);
+        try zc.rules.checkBytes(a, "src/root.zig", "test \"dead\" {}\n", &single, NO_ALLOW, &st_d, &rep_d);
+        try st_d.finalize(a, &single, NO_ALLOW, &rep_d);
+        try std.testing.expect(rep_d.findings.items.len >= 2); // unreachable addQsTest + unreached src/root.zig
+
+        // Unwired addQsTest (discarded return, and addRunArtifact without dependOn)
+        const unwired_builds = [_][]const u8{
+            \\const std = @import("std");
+            \\fn addQsTest(b: *std.Build, name: []const u8, root_module: *std.Build.Module, filters: []const []const u8) *std.Build.Step.Compile {
+            \\    return b.addTest(.{ .name = name, .root_module = root_module, .filters = filters });
+            \\}
+            \\pub fn build(b: *std.Build) void {
+            \\    const filters: []const []const u8 = &.{};
+            \\    const m = b.createModule(.{ .root_source_file = b.path("src/root.zig") });
+            \\    _ = addQsTest(b, "unwired", m, filters);
+            \\}
+            \\
+            ,
+            \\const std = @import("std");
+            \\fn addQsTest(b: *std.Build, name: []const u8, root_module: *std.Build.Module, filters: []const []const u8) *std.Build.Step.Compile {
+            \\    return b.addTest(.{ .name = name, .root_module = root_module, .filters = filters });
+            \\}
+            \\pub fn build(b: *std.Build) void {
+            \\    const filters: []const []const u8 = &.{};
+            \\    const m = b.createModule(.{ .root_source_file = b.path("src/root.zig") });
+            \\    _ = b.addRunArtifact(addQsTest(b, "unwired-run", m, filters));
+            \\}
+            \\
+            ,
+        };
+        for (unwired_builds) |ub| {
+            var st_u = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+            defer st_u.deinit(a);
+            var rep_u: zc.Report = .{};
+            defer rep_u.deinit(a);
+            try zc.rules.checkBytes(a, "build.zig", ub, &single, NO_ALLOW, &st_u, &rep_u);
+            try zc.rules.checkBytes(a, "src/root.zig", "test \"u\" {}\n", &single, NO_ALLOW, &st_u, &rep_u);
+            try st_u.finalize(a, &single, NO_ALLOW, &rep_u);
+            try std.testing.expect(rep_u.findings.items.len >= 2);
+            try std.testing.expectEqualStrings("T-REACH", rep_u.findings.items[0].row_id);
+        }
+
+        // Fixed-filter array loop (like env_load_order_test.zig): PASS when all tests covered, RED when one is missing.
+        const fixed_filter_build =
+            \\const std = @import("std");
+            \\fn addQsTest(b: *std.Build, name: []const u8, root_module: *std.Build.Module, filters: []const []const u8) *std.Build.Step.Compile {
+            \\    return b.addTest(.{ .name = name, .root_module = root_module, .filters = filters });
+            \\}
+            \\pub fn build(b: *std.Build) void {
+            \\    const step = b.step("test", "");
+            \\    const cases = [_]struct { name: []const u8, filter: []const u8 }{
+            \\        .{ .name = "c1", .filter = "L1: alpha" },
+            \\        .{ .name = "c2", .filter = "L2: beta" },
+            \\    };
+            \\    for (cases) |c| {
+            \\        const m = b.createModule(.{ .root_source_file = b.path("src/filtered.zig") });
+            \\        const exe = addQsTest(b, c.name, m, &.{c.filter});
+            \\        const cmd = b.addSystemCommand(&.{"env"});
+            \\        cmd.addArtifactArg(exe);
+            \\        step.dependOn(&cmd.step);
+            \\    }
+            \\}
+            \\
+        ;
+        // All tests matched -> 0 findings
+        {
+            var st_f = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+            defer st_f.deinit(a);
+            var rep_f: zc.Report = .{};
+            defer rep_f.deinit(a);
+            try zc.rules.checkBytes(a, "build.zig", fixed_filter_build, &single, NO_ALLOW, &st_f, &rep_f);
+            try zc.rules.checkBytes(a, "src/filtered.zig", "test \"L1: alpha\" {}\ntest \"L2: beta\" {}\n", &single, NO_ALLOW, &st_f, &rep_f);
+            try st_f.finalize(a, &single, NO_ALLOW, &rep_f);
+            try std.testing.expectEqual(@as(usize, 0), rep_f.findings.items.len);
+        }
+        // Unmatched test L3 -> T-REACH pointing at line 3 of src/filtered.zig
+        {
+            var st_f2 = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+            defer st_f2.deinit(a);
+            var rep_f2: zc.Report = .{};
+            defer rep_f2.deinit(a);
+            try zc.rules.checkBytes(a, "build.zig", fixed_filter_build, &single, NO_ALLOW, &st_f2, &rep_f2);
+            try zc.rules.checkBytes(a, "src/filtered.zig", "test \"L1: alpha\" {}\ntest \"L2: beta\" {}\ntest \"L3: uncovered\" {}\n", &single, NO_ALLOW, &st_f2, &rep_f2);
+            try st_f2.finalize(a, &single, NO_ALLOW, &rep_f2);
+            try std.testing.expectEqual(@as(usize, 1), rep_f2.findings.items.len);
+            try std.testing.expectEqualStrings("T-REACH", rep_f2.findings.items[0].row_id);
+            try std.testing.expectEqualStrings("src/filtered.zig", rep_f2.findings.items[0].path);
+            try std.testing.expectEqual(@as(u32, 3), rep_f2.findings.items[0].line);
+        }
     }
 }
