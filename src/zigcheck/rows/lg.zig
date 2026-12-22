@@ -155,7 +155,7 @@ test "LG-1/LG-2/LG-3: license-gate single caller, decider, and policy-reader con
         try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
     }
 
-    // 3. LG-3: license_policy confined to manifest/license/publish_gate and main.zig:{validatePublishPackage,cmdLicenses}.
+    // 3. LG-3: license_policy confined to manifest.zig and main.zig:{validatePublishPackage,cmdLicenses}.
     {
         const row = findLiveRow("LG-3") orelse return error.MissingLg3Row;
         try std.testing.expect(!row.include_tests);
