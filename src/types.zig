@@ -505,14 +505,8 @@ pub const TensorLoc = union(enum) {
 /// Lightweight non-owning view of a Metal buffer (or small inline bytes `<= 4096 B`) + tensor metadata.
 /// Copying a `Tensor` is O(1) with zero allocation and zero reference-count traffic.
 pub const Tensor = struct {
-    /// Raw `id<MTLBuffer>` pointer (retained by `Buffer`, `Arena`, or `WrapCache`), or null if `inline_ptr != null`.
-    mtl_buf: ?*anyopaque = null,
-    /// Byte offset inside `mtl_buf`.
-    byte_offset: usize = 0,
-    /// Optional host pointer for small `<= 4096 B` buffers bound via `setBytes` (avoids page-wrap).
-    inline_ptr: ?*const anyopaque = null,
-    /// Optional host CPU pointer corresponding to `mtl_buf + byte_offset` (for shared unified memory).
-    host_ptr: ?[*]u8 = null,
+    /// Tagged backing & dynamic-patch location (`#1155`); solely owned by `src/types.zig`.
+    tensor_loc: TensorLoc = .none,
     /// Optional owning GPU resource `Hold` taken automatically by `Encoder.setTensor*` at bind time.
     owner: ?*Hold = null,
 
@@ -520,39 +514,172 @@ pub const Tensor = struct {
     ndim: u8 = 0,
     shape: [MAX_DIMS]i32 = @splat(0),
     strides: [MAX_DIMS]i64 = @splat(0),
-    /// Optional dynamic patch slot ID for automatic `ReplayGraph` capture (`null` = static buffer/arena).
-    patch_id: ?u16 = null,
-    /// Additional byte offset applied on top of `patch_tensors[patch_id].byte_offset` during replay.
-    patch_rel_offset: usize = 0,
+
+    comptime {
+        if (@sizeOf(Tensor) != 160) {
+            @compileError(std.fmt.comptimePrint("Tensor size changed from 160 B to {d} B", .{@sizeOf(Tensor)}));
+        }
+    }
 
     pub inline fn mtlBuf(self: Tensor) ?*anyopaque {
-        return self.mtl_buf;
+        return self.tensor_loc.mtlBuf();
     }
 
     pub inline fn byteOffset(self: Tensor) usize {
-        return self.byte_offset;
+        return self.tensor_loc.byteOffset();
     }
 
     pub inline fn hostPtr(self: Tensor) ?[*]u8 {
-        return self.host_ptr;
+        return self.tensor_loc.hostPtr();
     }
 
     pub inline fn inlinePtr(self: Tensor) ?*const anyopaque {
-        return self.inline_ptr;
+        return self.tensor_loc.inlinePtr();
     }
 
     pub inline fn inlineBytes(self: Tensor) ?[]const u8 {
-        const ip = self.inline_ptr orelse return null;
-        const p: [*]const u8 = @ptrCast(ip);
-        return p[0..self.nbytes()];
+        return self.tensor_loc.inlineBytes();
     }
 
     pub inline fn patchId(self: Tensor) ?u16 {
-        return self.patch_id;
+        return self.tensor_loc.patchId();
     }
 
     pub inline fn patchRelOffset(self: Tensor) usize {
-        return self.patch_rel_offset;
+        return self.tensor_loc.patchRelOffset();
+    }
+
+    pub inline fn isHostOnly(self: Tensor) bool {
+        return self.tensor_loc == .host;
+    }
+
+    /// Single overflow-checked advance across every active field of `tensor_loc` (`#1155`).
+    pub fn advanceBytes(self: Tensor, delta: usize) Error!Tensor {
+        var next = self;
+        next.tensor_loc = try self.tensor_loc.advanceBytes(delta);
+        return next;
+    }
+
+    /// Replay-time advance with strict inline span bounds (`#1155`).
+    pub fn advanceForReplay(self: Tensor, delta: usize, recorded_span_len: usize) Error!Tensor {
+        var next = self;
+        next.tensor_loc = try self.tensor_loc.advanceForReplay(delta, recorded_span_len);
+        return next;
+    }
+
+    /// Rebind to a GPU buffer, deriving `host_ptr = host_base + byte_offset` (checked) and
+    /// clearing any patch tag (`#1155`).
+    pub fn rebindBuffer(
+        self: Tensor,
+        buf: *anyopaque,
+        host_base: ?[*]u8,
+        byte_offset: usize,
+        owner: ?*Hold,
+    ) Error!Tensor {
+        var next = self;
+        next.tensor_loc = try TensorLoc.rebindBuffer(buf, host_base, byte_offset);
+        next.owner = owner;
+        return next;
+    }
+
+    /// Bind a bounded inline byte slice (`<= MAX_INLINE_BYTES`, `owner = null`).
+    pub fn withInline(self: Tensor, bytes: []const u8) Error!Tensor {
+        var next = self;
+        next.tensor_loc = try TensorLoc.initInlineBytes(bytes);
+        next.owner = null;
+        return next;
+    }
+
+    /// Bind a host-only CPU/mmap pointer at `byte_offset = 0` (`owner = null`).
+    /// Callers needing a non-zero offset chain `.advanceBytes(off)`.
+    pub fn withHost(self: Tensor, ptr: [*]u8) Tensor {
+        var next = self;
+        next.tensor_loc = TensorLoc.initHost(ptr);
+        next.owner = null;
+        return next;
+    }
+
+    /// Clear backing to metadata-only `.none` (`owner = null`).
+    pub fn clearBacking(self: Tensor) Tensor {
+        var next = self;
+        next.tensor_loc = .none;
+        next.owner = null;
+        return next;
+    }
+
+    /// Tag this tensor with dynamic replay patch slot `id` (`rel_offset = 0`).
+    /// Refuses host-only `.host` tensors with `Error.UnsupportedOperation`.
+    pub fn withPatch(self: Tensor, id: u16) Error!Tensor {
+        var next = self;
+        next.tensor_loc = try self.tensor_loc.withPatch(id);
+        return next;
+    }
+
+    /// Strip any dynamic replay patch tag while preserving the underlying backing.
+    pub fn clearPatch(self: Tensor) Tensor {
+        var next = self;
+        next.tensor_loc = self.tensor_loc.clearPatch();
+        return next;
+    }
+
+    /// Resolve a recorded patched output view against a live `base` tensor: advances `base`
+    /// by `self.patchRelOffset()`, applies `self.{ dtype, ndim, shape, strides }`, and clears
+    /// any graph-scoped patch tag.
+    pub fn resolvePatchView(self: Tensor, base: Tensor) Error!Tensor {
+        var next = try base.advanceBytes(self.patchRelOffset());
+        next.dtype = self.dtype;
+        next.ndim = self.ndim;
+        next.shape = self.shape;
+        next.strides = self.strides;
+        return next.clearPatch();
+    }
+
+    /// Reinterpret a contiguous tensor's shape and dtype while preserving its `tensor_loc` and `owner`.
+    pub fn reinterpretDType(self: Tensor, dims: []const i32, dt: DType) Error!Tensor {
+        var next = try initContiguous(null, 0, null, dims, dt);
+        next.tensor_loc = self.tensor_loc;
+        next.owner = self.owner;
+        return next;
+    }
+
+    /// Construct a `Tensor` from raw C-ABI `QsTensorView` fields (`#1155`).
+    pub fn fromExternalView(
+        mtl_buf: ?*anyopaque,
+        byte_offset: usize,
+        host_ptr: ?[*]u8,
+        inline_ptr: ?*const anyopaque,
+        shape: [MAX_DIMS]i32,
+        strides: [MAX_DIMS]i64,
+        ndim: u8,
+        dtype: DType,
+    ) Error!Tensor {
+        if (ndim > MAX_DIMS) return Error.InvalidShape;
+        var total_elems: usize = 1;
+        for (0..ndim) |i| {
+            if (shape[i] < 0) return Error.InvalidShape;
+            total_elems = std.math.mul(usize, total_elems, @intCast(shape[i])) catch return Error.InvalidShape;
+        }
+        const nb = std.math.mul(usize, total_elems, dtype.byteSize()) catch return Error.InvalidShape;
+        const loc = try TensorLoc.fromExternalView(mtl_buf, byte_offset, host_ptr, inline_ptr, nb);
+        return .{
+            .tensor_loc = loc,
+            .dtype = dtype,
+            .ndim = ndim,
+            .shape = shape,
+            .strides = strides,
+        };
+    }
+
+    /// Reconcile an external C-ABI op's returned `next` tensor against its input `prev` (`#1155`):
+    /// preserves `next`'s geometry, preserves `prev.owner` iff `next.mtlBuf() != null and == prev.mtlBuf()`,
+    /// validates buffer offset/host_ptr deltas, and preserves patched `prev` slots.
+    pub fn reconcileExternalOp(prev: Tensor, next: Tensor) Error!Tensor {
+        const loc = try TensorLoc.reconcileExternalOp(prev.tensor_loc, next.tensor_loc);
+        const owner: ?*Hold = if (next.mtlBuf() != null and next.mtlBuf() == prev.mtlBuf()) prev.owner else null;
+        var out = next;
+        out.tensor_loc = loc;
+        out.owner = owner;
+        return out;
     }
 
     pub fn initContiguous(
@@ -563,10 +690,9 @@ pub const Tensor = struct {
         dtype: DType,
     ) Error!Tensor {
         if (dims.len > MAX_DIMS) return Error.InvalidShape;
+        const loc = try TensorLoc.fromExternalView(mtl_buf, byte_offset, host_ptr, null, 0);
         var t: Tensor = .{
-            .mtl_buf = mtl_buf,
-            .byte_offset = byte_offset,
-            .host_ptr = host_ptr,
+            .tensor_loc = loc,
             .dtype = dtype,
             .ndim = @intCast(dims.len),
         };
@@ -590,10 +716,11 @@ pub const Tensor = struct {
         dims: []const i32,
         dtype: DType,
     ) Error!Tensor {
-        var t = try initContiguous(null, 0, null, dims, dtype);
-        if (t.nbytes() > MAX_INLINE_BYTES) return Error.InvalidShape;
-        t.inline_ptr = data_ptr;
-        return t;
+        const t = try initContiguous(null, 0, null, dims, dtype);
+        const nb = t.nbytes();
+        if (nb > MAX_INLINE_BYTES) return Error.InvalidShape;
+        const p: [*]const u8 = @ptrCast(data_ptr);
+        return t.withInline(p[0..nb]);
     }
 
     pub fn elemCount(self: Tensor) usize {
@@ -658,7 +785,7 @@ pub const Tensor = struct {
     /// elements of `self` (handling contiguous, strided, broadcast stride-0, 0-D scalar, and
     /// negative-stride views). Returns `null` if `host_ptr == null` or the tensor has 0 elements.
     pub fn hostByteSpan(self: Tensor) ?HostByteRange {
-        const hp = self.host_ptr orelse return null;
+        const hp = self.hostPtr() orelse return null;
         const rel = self.relativeByteSpan() orelse return null;
         const base: usize = @intFromPtr(hp);
         const lo = base -| rel.back;
@@ -677,9 +804,9 @@ pub const Tensor = struct {
 
     /// Builds decoupled `op_contract.ArgFacts` so `op_contract` validates without importing `Tensor`.
     pub fn facts(self: Tensor) op_contract.ArgFacts {
-        const buf_id: usize = if (self.mtl_buf) |p|
+        const buf_id: usize = if (self.mtlBuf()) |p|
             @intFromPtr(p)
-        else if (self.inline_ptr) |p|
+        else if (self.inlinePtr()) |p|
             @intFromPtr(p)
         else
             0;
@@ -689,7 +816,7 @@ pub const Tensor = struct {
             .shape = self.shape,
             .strides = self.strides,
             .buffer_id = buf_id,
-            .byte_offset = self.byte_offset,
+            .byte_offset = self.byteOffset(),
         };
     }
 
@@ -701,11 +828,9 @@ pub const Tensor = struct {
     pub fn reshape(self: Tensor, new_dims: []const i32) Error!Tensor {
         if (!self.isRowContiguous()) return Error.InvalidShape;
         if (new_dims.len > MAX_DIMS) return Error.InvalidShape;
-        var next = try initContiguous(self.mtl_buf, self.byte_offset, self.host_ptr, new_dims, self.dtype);
-        next.inline_ptr = self.inline_ptr;
+        var next = try initContiguous(null, 0, null, new_dims, self.dtype);
+        next.tensor_loc = self.tensor_loc;
         next.owner = self.owner;
-        next.patch_id = self.patch_id;
-        next.patch_rel_offset = self.patch_rel_offset;
         if (next.elemCount() != self.elemCount()) return Error.InvalidShape;
         return next;
     }
@@ -726,11 +851,9 @@ pub const Tensor = struct {
         if (new_total != self.elemCount()) return null;
 
         if (self.isRowContiguous() or new_total == 0) {
-            var next = initContiguous(self.mtl_buf, self.byte_offset, self.host_ptr, new_dims, self.dtype) catch return null;
-            next.inline_ptr = self.inline_ptr;
+            var next = initContiguous(null, 0, null, new_dims, self.dtype) catch return null;
+            next.tensor_loc = self.tensor_loc;
             next.owner = self.owner;
-            next.patch_id = self.patch_id;
-            next.patch_rel_offset = self.patch_rel_offset;
             return next;
         }
 
@@ -793,48 +916,27 @@ pub const Tensor = struct {
         if (self.ndim == 0 or self.strides[0] < 0) return Error.InvalidShape;
         const dim0: usize = @intCast(self.shape[0]);
         if (start > dim0 or count > dim0 - start) return Error.InvalidShape;
-        const delta_elems: usize = start * @as(usize, @intCast(self.strides[0]));
-        const delta_bytes = delta_elems * self.dtype.byteSize();
-        var next = self;
+        const delta_elems = std.math.mul(usize, start, @as(usize, @intCast(self.strides[0]))) catch return Error.InvalidShape;
+        const delta_bytes = std.math.mul(usize, delta_elems, self.dtype.byteSize()) catch return Error.InvalidShape;
+        var next = try self.advanceBytes(delta_bytes);
         next.shape[0] = @intCast(count);
-        if (next.mtl_buf != null) {
-            next.byte_offset += delta_bytes;
-        }
-        if (next.patch_id != null) {
-            next.patch_rel_offset += delta_bytes;
-        }
-        if (next.host_ptr) |hp| {
-            next.host_ptr = hp + delta_bytes;
-        }
-        if (next.inline_ptr) |ip| {
-            const p: [*]const u8 = @ptrCast(ip);
-            next.inline_ptr = @ptrCast(p + delta_bytes);
-        }
         return next;
     }
 
     /// Creates a non-owning 16B-aligned byte sub-view inside a contiguous GPU-backed tensor
     /// with checked bounds and offset arithmetic so encoders track buffer dependencies.
     pub fn subviewBytes(self: Tensor, rel_offset: usize, byte_len: usize) Error!Tensor {
-        if (self.mtl_buf == null) return Error.InvalidShape;
+        if (self.mtlBuf() == null) return Error.InvalidShape;
         if (!self.isRowContiguous()) return Error.InvalidShape;
-        if ((self.byte_offset & 15) != 0) return Error.InvalidShape;
+        if ((self.byteOffset() & 15) != 0) return Error.InvalidShape;
         const end = std.math.add(usize, rel_offset, byte_len) catch return Error.InvalidShape;
         if (end > self.nbytes()) return Error.InvalidShape;
-        var view = self;
-        view.byte_offset = std.math.add(usize, self.byte_offset, rel_offset) catch return Error.InvalidShape;
-        if (view.patch_id != null) {
-            view.patch_rel_offset = std.math.add(usize, self.patch_rel_offset, rel_offset) catch return Error.InvalidShape;
-        }
-        if (view.host_ptr) |hp| {
-            view.host_ptr = hp + rel_offset;
-        }
-        return view;
+        return self.advanceBytes(rel_offset);
     }
 
     /// Typed host slice view (valid only for shared `MTLBuffer` tensors after GPU completion).
     pub fn hostSlice(self: Tensor, comptime T: type) ?[]T {
-        const ptr = self.host_ptr orelse return null;
+        const ptr = self.hostPtr() orelse return null;
         const count = self.nbytes() / @sizeOf(T);
         const aligned: [*]T = @ptrCast(@alignCast(ptr));
         return aligned[0..count];

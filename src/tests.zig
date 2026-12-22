@@ -16,7 +16,8 @@ test "mlx_nax_gemm & mlx_nax_sdpa: headless dispatch tests" {
 }
 
 test "types: Tensor contiguous shape, strides, reshape, and sliceDim0" {
-    const t = try qs.Tensor.initContiguous(null, 256, null, &.{ 4, 8, 2048 }, .bfloat16);
+    const dummy_buf: usize = 0x1000;
+    const t = try qs.Tensor.initContiguous(@ptrFromInt(dummy_buf), 256, null, &.{ 4, 8, 2048 }, .bfloat16);
     try std.testing.expectEqual(@as(u8, 3), t.ndim);
     try std.testing.expectEqual(@as(usize, 4 * 8 * 2048), t.elemCount());
     try std.testing.expectEqual(@as(usize, 4 * 8 * 2048 * 2), t.nbytes());
@@ -28,14 +29,11 @@ test "types: Tensor contiguous shape, strides, reshape, and sliceDim0" {
     const r = try t.reshape(&.{ 32, 2048 });
     try std.testing.expectEqual(@as(u8, 2), r.ndim);
     try std.testing.expectEqual(@as(i32, 32), r.shape[0]);
-    try std.testing.expectEqual(@as(usize, 256), r.byte_offset);
+    try std.testing.expectEqual(@as(usize, 256), r.byteOffset());
 
-    const dummy_buf: usize = 0x1000;
-    var owned_view = t;
-    owned_view.mtl_buf = @ptrFromInt(dummy_buf);
-    const s = try owned_view.sliceDim0(2, 2);
+    const s = try t.sliceDim0(2, 2);
     try std.testing.expectEqual(@as(i32, 2), s.shape[0]);
-    try std.testing.expectEqual(@as(usize, 256 + 2 * 8 * 2048 * 2), s.byte_offset);
+    try std.testing.expectEqual(@as(usize, 256 + 2 * 8 * 2048 * 2), s.byteOffset());
 }
 
 test "types: IEEE-754 RNE f32 <-> bf16 round-trip" {
@@ -557,16 +555,14 @@ test "ext.plugin_registry: register, freeze, invoke, re-entrant compose, arity/b
     try std.testing.expectError(qs.Error.InvalidShape, bad_sh.toTensor());
 
     // Unregistered op is rejected while frozen.
-    var out_t = sample_t;
-    out_t.patch_id = 3;
-    out_t.patch_rel_offset = 128;
+    const out_t = try (try sample_t.withPatch(3)).advanceBytes(128);
     var outs = [_]qs.Tensor{out_t};
     try std.testing.expectError(qs.Error.FunctionNotFound, reg.invokeTensors("acme.missing", null, null, null, null, &.{sample_t}, &outs, null));
 
     // A registered op invoked via invokeTensors preserves the caller's output patch fields.
     try reg.invokeTensors("acme.tensor_noop", null, null, null, null, &.{sample_t}, &outs, null);
-    try std.testing.expectEqual(@as(?u16, 3), outs[0].patch_id);
-    try std.testing.expectEqual(@as(usize, 128), outs[0].patch_rel_offset);
+    try std.testing.expectEqual(@as(?u16, 3), outs[0].patchId());
+    try std.testing.expectEqual(@as(usize, 128), outs[0].patchRelOffset());
 
     // Shutdown runs each distinct (deinit fn, userdata) once.
     try reg.shutdown();
@@ -2667,25 +2663,28 @@ test "native llm: projection contracts and backend preflight" {
 
 test "Tensor.tryReshapeView zero-copy strided views and copy fallbacks" {
     // 1. Full-Attn q_proj slice [1, 17724, 8192] from joined_qkvi [1, 17724, 9856] -> [1, 17724, 16, 512]
-    const dummy_inline: u32 = 0x12345678;
-    const q_proj: qs.Tensor = .{
-        .byte_offset = 1024,
-        .inline_ptr = &dummy_inline,
-        .patch_id = 7,
-        .patch_rel_offset = 256,
+    const dummy_buf: *anyopaque = @ptrFromInt(0x1000);
+    const q_proj_base: qs.Tensor = .{
         .dtype = .bfloat16,
         .ndim = 3,
         .shape = .{ 1, 17724, 8192, 0, 0, 0, 0, 0 },
         .strides = .{ 17724 * 9856, 9856, 1, 0, 0, 0, 0, 0 },
     };
+    const q_proj = try (try (try q_proj_base.rebindBuffer(dummy_buf, null, 768, null)).withPatch(7)).advanceBytes(256);
     const qg = q_proj.tryReshapeView(&.{ 1, 17724, 16, 512 }) orelse return error.ExpectedZeroCopyView;
     try std.testing.expectEqual(@as(u8, 4), qg.ndim);
     try std.testing.expectEqualSlices(i32, &.{ 1, 17724, 16, 512 }, qg.shapeSlice());
     try std.testing.expectEqualSlices(i64, &.{ 17724 * 9856, 9856, 512, 1 }, qg.stridesSlice());
-    try std.testing.expectEqual(@as(usize, 1024), qg.byte_offset);
-    try std.testing.expectEqual(@as(?*const anyopaque, &dummy_inline), qg.inline_ptr);
-    try std.testing.expectEqual(@as(?u16, 7), qg.patch_id);
-    try std.testing.expectEqual(@as(usize, 256), qg.patch_rel_offset);
+    try std.testing.expectEqual(@as(usize, 1024), qg.byteOffset());
+    try std.testing.expectEqual(@as(?u16, 7), qg.patchId());
+    try std.testing.expectEqual(@as(usize, 256), qg.patchRelOffset());
+
+    const dummy_inline: [512]u8 = @splat(0);
+    const q_inline = try (try (try q_proj_base.withInline(&dummy_inline)).withPatch(7)).advanceBytes(256);
+    const qg_inline = q_inline.tryReshapeView(&.{ 1, 17724, 16, 512 }) orelse return error.ExpectedZeroCopyView;
+    try std.testing.expectEqual(@as(?*const anyopaque, @ptrCast(&dummy_inline[256])), qg_inline.inlinePtr());
+    try std.testing.expectEqual(@as(?u16, 7), qg_inline.patchId());
+    try std.testing.expectEqual(@as(usize, 256), qg_inline.patchRelOffset());
 
     // 2. Non-contiguous outer + inner split with inserted/removed unit axes
     const gdn_z: qs.Tensor = .{
@@ -2726,12 +2725,12 @@ test "Tensor.tryReshapeView zero-copy strided views and copy fallbacks" {
     try std.testing.expectEqualSlices(i64, &.{ -2, -1 }, neg2.stridesSlice());
 
     // 6. 0-D scalar <-> [1] round-trip, row-contiguous, and non-contiguous zero-element tensor
-    const scalar = try qs.Tensor.initContiguous(null, 64, null, &.{}, .float32);
+    const scalar = try qs.Tensor.initContiguous(dummy_buf, 64, null, &.{}, .float32);
     const s1 = scalar.tryReshapeView(&.{1}) orelse return error.ExpectedZeroCopyView;
     try std.testing.expectEqualSlices(i32, &.{1}, s1.shapeSlice());
     const s0 = s1.tryReshapeView(&.{}) orelse return error.ExpectedZeroCopyView;
     try std.testing.expectEqual(@as(u8, 0), s0.ndim);
-    try std.testing.expectEqual(@as(usize, 64), s0.byte_offset);
+    try std.testing.expectEqual(@as(usize, 64), s0.byteOffset());
 
     const empty_strided: qs.Tensor = .{
         .dtype = .bfloat16,
@@ -3858,22 +3857,16 @@ test "native llm_ref: every public op rejects usize-overflowing shape products (
 
 test "native llm: view, slice and structured preflight errors" {
     const llm = qs.llm;
-    var base: qs.Tensor = .{
-        .mtl_buf = @ptrFromInt(0x1000),
-        .dtype = .bfloat16,
-        .ndim = 3,
-        .shape = .{ 2, 4, 8, 0, 0, 0, 0, 0 },
-        .strides = .{ 32, 8, 1, 0, 0, 0, 0, 0 },
-    };
+    var base = try qs.Tensor.initContiguous(@ptrFromInt(0x1000), 0, null, &.{ 2, 4, 8 }, .bfloat16);
     const v = try llm.view(base, &.{ 8, 8 });
     try std.testing.expectEqual(@as(u8, 2), v.ndim);
     try std.testing.expectEqualSlices(i32, &.{ 8, 8 }, v.shapeSlice());
-    try std.testing.expectEqual(@as(usize, 0), v.byte_offset);
+    try std.testing.expectEqual(@as(usize, 0), v.byteOffset());
     try std.testing.expectError(error.InvalidShape, llm.view(base, &.{ 3, 21 }));
     try std.testing.expectError(error.InvalidShape, llm.view(base, &.{}));
     const sl = try llm.slice(base, 1, 1);
     try std.testing.expectEqual(@as(i32, 1), sl.shape[0]);
-    try std.testing.expectEqual(@as(usize, 32 * 2), sl.byte_offset);
+    try std.testing.expectEqual(@as(usize, 32 * 2), sl.byteOffset());
     try std.testing.expectError(error.InvalidShape, llm.slice(base, 3, 1));
 
     // Non-contiguous strided view splits within a stride block but rejects cross-boundary merges.
@@ -5502,13 +5495,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
     const pso: qs.Pipeline = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x400), .max_tg_threads = 1024, .simd_width = 32, .static_tg_memory_bytes = null, .math_mode = .fast };
     const dummy_buf: *anyopaque = @ptrFromInt(0x300);
     var scalar: u32 = 7;
-    const dummy_tensor = qs.Tensor{
-        .mtl_buf = dummy_buf,
-        .dtype = .float32,
-        .ndim = 1,
-        .shape = .{ 4, 0, 0, 0, 0, 0, 0, 0 },
-        .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 },
-    };
+    const dummy_tensor = try qs.Tensor.initContiguous(dummy_buf, 0, null, &.{4}, .float32);
 
     // 1. RECORDING state: wait refused (K01), events allowed, release works cleanly.
     {
@@ -7463,7 +7450,7 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
         var step = try qs.llm.Step.beginFused(&ctx, &scratch);
         defer step.deinit();
         const s = try step.add(x, r);
-        var w_alias = try qs.Tensor.initContiguous(s.mtl_buf, s.byte_offset, null, &.{256}, .bfloat16);
+        var w_alias = try qs.Tensor.initContiguous(s.mtlBuf(), s.byteOffset(), null, &.{256}, .bfloat16);
         w_alias.strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 };
         _ = try step.rmsNorm(s, w_alias, 1e-6);
         try step.submit();
@@ -8996,10 +8983,10 @@ test "custom_kernel: CbC reflection encoder invariants (written_slots OR, null r
     var dummy_b: u8 = 0;
     var dummy_out: u8 = 0;
     var inline_val: u32 = 42;
-    const t_a: qs.Tensor = .{ .mtl_buf = @ptrCast(&dummy_a), .dtype = .float32, .ndim = 1, .shape = .{ 4, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } };
-    const t_b: qs.Tensor = .{ .mtl_buf = @ptrCast(&dummy_b), .dtype = .float32, .ndim = 1, .shape = .{ 4, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } };
-    const t_inline: qs.Tensor = .{ .mtl_buf = null, .inline_ptr = @ptrCast(&inline_val), .dtype = .uint32, .ndim = 1, .shape = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } };
-    const t_out: qs.Tensor = .{ .mtl_buf = @ptrCast(&dummy_out), .dtype = .float32, .ndim = 1, .shape = .{ 4, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } };
+    const t_a = try qs.Tensor.initContiguous(@ptrCast(&dummy_a), 0, null, &.{4}, .float32);
+    const t_b = try qs.Tensor.initContiguous(@ptrCast(&dummy_b), 0, null, &.{4}, .float32);
+    const t_inline = try qs.Tensor.initInline(@ptrCast(&inline_val), &.{1}, .uint32);
+    const t_out = try qs.Tensor.initContiguous(@ptrCast(&dummy_out), 0, null, &.{4}, .float32);
 
     // checkDeclaredWriteInputs refuses out-of-range bits and bit 31.
     try ck.checkDeclaredWriteInputs(0, 3);
@@ -10714,10 +10701,8 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
         var enc: qs.Encoder = .{ .vt = &FakeVt.cuda_vt, .raw = null };
         try enc.attachRecorder(&graph);
 
-        var p0_cap = t_whole;
-        p0_cap.patch_id = 0;
-        var p1_cap = t_disjoint;
-        p1_cap.patch_id = 1;
+        const p0_cap = try t_whole.withPatch(0);
+        const p1_cap = try t_disjoint.withPatch(1);
         const out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
         const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
 
@@ -10776,10 +10761,8 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
         var enc: qs.Encoder = .{ .vt = &FakeVt.metal_vt, .raw = null };
         try enc.attachRecorder(&graph);
 
-        var p0_cap = t_whole;
-        p0_cap.patch_id = 0;
-        var p1_cap = t_disjoint;
-        p1_cap.patch_id = 1;
+        const p0_cap = try t_whole.withPatch(0);
+        const p1_cap = try t_disjoint.withPatch(1);
         const out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
         const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
 
@@ -10835,8 +10818,7 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
         var enc: qs.Encoder = .{ .vt = &FakeVt.metal_vt, .raw = null };
         try enc.attachRecorder(&graph);
 
-        var p0_cap = t_disjoint;
-        p0_cap.patch_id = 0;
+        const p0_cap = try t_disjoint.withPatch(0);
         const out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
         const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
 
@@ -11205,8 +11187,7 @@ test "replay: binding-metadata C-R4 post-schedule output patch slot live alias r
         var enc: qs.Encoder = .{ .vt = &StubVt.cuda_vt, .raw = null };
         try enc.attachRecorder(&graph);
 
-        var p0_cap = try qs.Tensor.initContiguous(h_other, 0, &host_other, &.{64}, .float32);
-        p0_cap.patch_id = 0;
+        const p0_cap = try (try qs.Tensor.initContiguous(h_other, 0, &host_other, &.{64}, .float32)).withPatch(0);
         const cap_out = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
 
         enc.setPipeline(pso_cuda);
@@ -11326,8 +11307,7 @@ test "replay: binding-metadata P-W1a/P-W1b resolvePatch, Moves exact span parity
         var enc: qs.Encoder = .{ .vt = &StubVt.metal_vt, .raw = null };
         try enc.attachRecorder(&graph);
 
-        var p0_cap = try qs.Tensor.initContiguous(h1, 0, &host_a, &.{64}, .float32);
-        p0_cap.patch_id = 0;
+        const p0_cap = try (try qs.Tensor.initContiguous(h1, 0, &host_a, &.{64}, .float32)).withPatch(0);
         const cap_out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
         const t_read_b_h2 = try qs.Tensor.initContiguous(h2, 0, &host_b, &.{64}, .float32);
         const cap_out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
@@ -11366,8 +11346,7 @@ test "replay: binding-metadata P-W1a/P-W1b resolvePatch, Moves exact span parity
         var enc: qs.Encoder = .{ .vt = &StubVt.metal_vt, .raw = null };
         try enc.attachRecorder(&graph);
 
-        var p0_cap = try qs.Tensor.initContiguous(h1, 0, &host_a, &.{64}, .float32);
-        p0_cap.patch_id = 0;
+        const p0_cap = try (try qs.Tensor.initContiguous(h1, 0, &host_a, &.{64}, .float32)).withPatch(0);
         const cap_out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
         const t_write_a_h3 = try qs.Tensor.initContiguous(h3, 0, &host_a, &.{64}, .float32);
         const cap_out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
@@ -11565,6 +11544,226 @@ test "llm_ref.f64ToBf16: single-rounded RNE avoids double-rounding at bf16 midpo
     try std.testing.expectEqual(@as(u16, 0x0000), qs.llm_ref.f64ToBf16(half_sub));
     try std.testing.expectEqual(@as(u16, 0x0001), qs.llm_ref.f64ToBf16(half_sub * 1.0001));
     try std.testing.expectEqual(@as(u16, 0x0000), qs.llm_ref.f64ToBf16(half_sub * 0.9999));
+}
+
+test "#1155 TensorLoc owner: nested replay buffer+inline patch, bounds/N3, sliceDim0(.none), withPatch(.host), resolvePatchView, C-ABI reconcile" {
+    const StubVt = struct {
+        const vt = qs.backend.stubVTable(.metal);
+    };
+    const ticket = qs.op_contract.mintTestTicket();
+    const custom_kid = qs.op_contract.kernelId(qs.op_contract.CUSTOM_KERNEL_FAMILY_NAME);
+
+    var backing: [256]u8 align(16) = undefined;
+    for (&backing, 0..) |*b, i| b.* = @truncate(i);
+    const buf_raw: *anyopaque = @ptrFromInt(0x7100_0000);
+    const other_buf: *anyopaque = @ptrFromInt(0x7200_0000);
+
+    // 1. sliceDim0 on .none: start == 0 succeeds, start > 0 returns Error.InvalidShape.
+    {
+        const none_t = try qs.Tensor.initContiguous(null, 0, null, &.{ 4, 8 }, .float32);
+        const s0 = try none_t.sliceDim0(0, 2);
+        try std.testing.expectEqual(@as(i32, 2), s0.shape[0]);
+        try std.testing.expectError(qs.Error.InvalidShape, none_t.sliceDim0(1, 2));
+        try std.testing.expectError(qs.Error.InvalidShape, qs.llm.slice(none_t, 1, 2));
+    }
+
+    // 2. withPatch refuses .host with Error.UnsupportedOperation.
+    {
+        const host_t = (try qs.Tensor.initContiguous(null, 0, null, &.{8}, .float32)).withHost(&backing);
+        try std.testing.expect(host_t.isHostOnly());
+        try std.testing.expectError(qs.Error.UnsupportedOperation, host_t.withPatch(0));
+
+        // GPU Encoder.setTensor also refuses .host with Error.InvalidShape.
+        var g = qs.ReplayGraph.init(std.testing.allocator);
+        defer g.deinit();
+        var enc: qs.Encoder = .{ .vt = &StubVt.vt, .raw = null };
+        try enc.attachRecorder(&g);
+        try std.testing.expectError(qs.Error.InvalidShape, enc.setTensor(host_t, 0));
+    }
+
+    // 3. Direct setTensor refuses inline view whose nbytes() > inlineBytes().len (closes N3).
+    {
+        const small_t = try qs.Tensor.initInline(&backing, &.{4}, .float32); // 16 bytes
+        var shifted = try small_t.advanceBytes(8); // inlineBytes.len == 8, but shape still [4] -> nbytes == 16
+        var g = qs.ReplayGraph.init(std.testing.allocator);
+        defer g.deinit();
+        var enc: qs.Encoder = .{ .vt = &StubVt.vt, .raw = null };
+        try enc.attachRecorder(&g);
+        try std.testing.expectError(qs.Error.InvalidShape, enc.setTensorReadOnly(shifted, 0));
+        // Narrowing shape to match 8 bytes succeeds.
+        shifted.shape[0] = 2;
+        try enc.setTensorReadOnly(shifted, 0);
+    }
+
+    // 4. advanceForReplay inline bounds + bindPatchSlotOffset (span_len == 0) refusal on inline.
+    {
+        const pso: qs.Pipeline = .{
+            .vt = &StubVt.vt,
+            .raw = @ptrFromInt(0xA100),
+            .max_tg_threads = 1024,
+            .simd_width = 32,
+            .static_tg_memory_bytes = null,
+            .math_mode = .fast,
+        };
+        var inner = qs.ReplayGraph.init(std.testing.allocator);
+        defer inner.deinit();
+        var cb = inner.beginCmd();
+        try cb.bindPatchSlotOffset(0, 0, 8); // span_len == 0!
+        try cb.finish(pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, true, false);
+
+        var sink = qs.ReplayGraph.init(std.testing.allocator);
+        defer sink.deinit();
+        var enc: qs.Encoder = .{ .vt = &StubVt.vt, .raw = null };
+        try enc.attachRecorder(&sink);
+        const inl = try qs.Tensor.initInline(&backing, &.{8}, .float32); // 32 bytes
+        try std.testing.expectError(qs.Error.InvalidShape, inner.replay(&enc, &.{inl}));
+    }
+
+    // 5. Nested replay: buffer outer patch AND inline outer patch (combined offset_or_len,
+    //    preserved inner span_back/span_len, checkInlineSlotAllowed & bound_inline_mask).
+    {
+        const pso_plain: qs.Pipeline = .{
+            .vt = &StubVt.vt,
+            .raw = @ptrFromInt(0xA200),
+            .max_tg_threads = 1024,
+            .simd_width = 32,
+            .static_tg_memory_bytes = null,
+            .math_mode = .fast,
+        };
+        const pso_write_slot0: qs.Pipeline = .{
+            .vt = &StubVt.vt,
+            .raw = @ptrFromInt(0xA201),
+            .max_tg_threads = 1024,
+            .simd_width = 32,
+            .static_tg_memory_bytes = null,
+            .math_mode = .fast,
+            .kernel_id = custom_kid,
+            .written_slots = 0b01,
+        };
+
+        // Record inner graph with negative-stride view on patch slot 0 (non-zero rel_offset=16, span_back=12, span_len=16).
+        var inner = qs.ReplayGraph.init(std.testing.allocator);
+        defer inner.deinit();
+        var rec_in: qs.Encoder = .{ .vt = &StubVt.vt, .raw = null };
+        try rec_in.attachRecorder(&inner);
+        var neg_t = try (try qs.Tensor.initContiguous(buf_raw, 0, &backing, &.{4}, .float32)).withPatch(0);
+        neg_t.strides[0] = -1;
+        neg_t = try neg_t.advanceBytes(16); // patch_rel_offset == 16; rel_span = (back=12, fwd=4, len=16)
+        rec_in.setPipeline(pso_plain);
+        try rec_in.setTensorReadOnly(neg_t, 0);
+        try rec_in.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        try std.testing.expectEqual(@as(usize, 16), inner.bindings.items[0].offset_or_len);
+        try std.testing.expectEqual(@as(usize, 12), inner.bindings.items[0].span_back);
+        try std.testing.expectEqual(@as(usize, 16), inner.bindings.items[0].span_len);
+
+        // 5a. Outer buffer patch at rel_offset=32 (patch_id=4): combined offset_or_len == 48, span preserved!
+        var outer_buf_graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer outer_buf_graph.deinit();
+        var rec_out_buf: qs.Encoder = .{ .vt = &StubVt.vt, .raw = null };
+        try rec_out_buf.attachRecorder(&outer_buf_graph);
+        const outer_buf_pt = try (try (try qs.Tensor.initContiguous(buf_raw, 0, &backing, &.{32}, .float32)).withPatch(4)).advanceBytes(32);
+        try inner.replay(&rec_out_buf, &.{outer_buf_pt});
+        try std.testing.expectEqual(@as(usize, 1), outer_buf_graph.bindings.items.len);
+        const ob = outer_buf_graph.bindings.items[0];
+        try std.testing.expectEqual(qs.replay.BindingKind.patch_tensor, ob.kind);
+        try std.testing.expectEqual(@as(u16, 4), ob.patch_id);
+        try std.testing.expectEqual(@as(usize, 48), ob.offset_or_len);
+        try std.testing.expectEqual(@as(usize, 12), ob.span_back);
+        try std.testing.expectEqual(@as(usize, 16), ob.span_len);
+
+        // 5b. Outer inline patch at rel_offset=8 (patch_id=5): combined offset_or_len == 24, span preserved,
+        //     and bound_inline_mask / checkInlineSlotAllowed enforced against written_slots!
+        var outer_inl_graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer outer_inl_graph.deinit();
+        var rec_out_inl: qs.Encoder = .{ .vt = &StubVt.vt, .raw = null };
+        try rec_out_inl.attachRecorder(&outer_inl_graph);
+        const outer_inl_pt = try (try (try qs.Tensor.initInline(&backing, &.{16}, .float32)).withPatch(5)).advanceBytes(8); // 56 B remaining
+        try inner.replay(&rec_out_inl, &.{outer_inl_pt});
+        const oi = outer_inl_graph.bindings.items[0];
+        try std.testing.expectEqual(qs.replay.BindingKind.patch_tensor, oi.kind);
+        try std.testing.expectEqual(@as(u16, 5), oi.patch_id);
+        try std.testing.expectEqual(@as(usize, 24), oi.offset_or_len);
+        try std.testing.expectEqual(@as(usize, 12), oi.span_back);
+        try std.testing.expectEqual(@as(usize, 16), oi.span_len);
+
+        // Writing to slot 0 with an inline outer patch MUST be refused by checkInlineSlotAllowed!
+        var inner_w = qs.ReplayGraph.init(std.testing.allocator);
+        defer inner_w.deinit();
+        var rec_in_w: qs.Encoder = .{ .vt = &StubVt.vt, .raw = null };
+        try rec_in_w.attachRecorder(&inner_w);
+        const custom_ticket = qs.op_contract.mintReplayTicket();
+        try rec_in_w.bindPipeline(custom_ticket, pso_write_slot0);
+        try rec_in_w.setTensor(neg_t, 0);
+        try rec_in_w.launchThreadgroups(custom_ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        var sink_w = qs.ReplayGraph.init(std.testing.allocator);
+        defer sink_w.deinit();
+        var rec_w: qs.Encoder = .{ .vt = &StubVt.vt, .raw = null };
+        try rec_w.attachRecorder(&sink_w);
+        try std.testing.expectError(qs.Error.UnsupportedOperation, inner_w.replay(&rec_w, &.{outer_inl_pt}));
+    }
+
+    // 6. resolvePatchView: clears patch tag, shifts inline bytes, preserves target geometry.
+    {
+        const base_inl = try (try qs.Tensor.initInline(&backing, &.{16}, .float32)).withPatch(9);
+        const spec = try (try (try qs.Tensor.initContiguous(null, 0, null, &.{4}, .uint32)).withPatch(2)).advanceBytes(12);
+        const resolved = try spec.resolvePatchView(base_inl);
+        try std.testing.expectEqual(@as(?u16, null), resolved.patchId());
+        try std.testing.expectEqual(@as(usize, 0), resolved.patchRelOffset());
+        try std.testing.expectEqual(qs.DType.uint32, resolved.dtype);
+        try std.testing.expectEqual(@as(i32, 4), resolved.shape[0]);
+        try std.testing.expectEqual(@intFromPtr(&backing[12]), @intFromPtr(resolved.inlinePtr().?));
+        try std.testing.expectEqual(@as(usize, 64 - 12), resolved.inlineBytes().?.len);
+    }
+
+    // 7. patchHostRange: returns null on .none / .patch_only / discrete buffer, propagates overflow.
+    {
+        const sb: qs.replay.SlotBinding = .{ .slot = 0, .kind = .patch_tensor, .offset_or_len = 16, .span_len = 8 };
+        const none_t = try qs.Tensor.initContiguous(null, 0, null, &.{4}, .float32);
+        const patch_only_t = try none_t.withPatch(0);
+        const disc_t = try qs.Tensor.initContiguous(buf_raw, 0, null, &.{4}, .float32);
+        try std.testing.expectEqual(@as(?qs.types.HostByteRange, null), try sb.patchHostRange(none_t));
+        try std.testing.expectEqual(@as(?qs.types.HostByteRange, null), try sb.patchHostRange(patch_only_t));
+        try std.testing.expectEqual(@as(?qs.types.HostByteRange, null), try sb.patchHostRange(disc_t));
+        const sb_ovf: qs.replay.SlotBinding = .{ .slot = 0, .kind = .patch_tensor, .offset_or_len = std.math.maxInt(usize), .span_len = 8 };
+        const host_buf_t = try qs.Tensor.initContiguous(buf_raw, 16, backing[16..].ptr, &.{4}, .float32);
+        try std.testing.expectError(qs.Error.InvalidShape, sb_ovf.patchHostRange(host_buf_t));
+    }
+
+    // 8. C-ABI fromExternalView (.host round-trip) + reconcileExternalOp (geometry, owner, delta mismatch).
+    {
+        const host_t = try (try qs.Tensor.initContiguous(null, 0, null, &.{4}, .float32)).withHost(&backing).advanceBytes(12);
+        const tv = qs.ext.QsTensorView.fromTensor(host_t);
+        const rt = try tv.toTensor();
+        try std.testing.expect(rt.isHostOnly());
+        try std.testing.expectEqual(@as(usize, 12), rt.byteOffset());
+        try std.testing.expectEqual(@intFromPtr(&backing[12]), @intFromPtr(rt.hostPtr().?));
+
+        var dummy_hold = qs.Hold.initFallback(struct {
+            fn drop(_: *qs.Hold) void {}
+        }.drop);
+        const prev_buf = try (try qs.Tensor.initContiguous(null, 0, null, &.{ 2, 4 }, .float32)).rebindBuffer(buf_raw, &backing, 16, &dummy_hold);
+        const prev_patched = try prev_buf.withPatch(3);
+        const next_same = try (try qs.Tensor.initContiguous(null, 0, null, &.{4}, .uint32)).rebindBuffer(buf_raw, &backing, 32, null);
+        const rec_ok = try qs.Tensor.reconcileExternalOp(prev_patched, next_same);
+        try std.testing.expectEqual(qs.DType.uint32, rec_ok.dtype);
+        try std.testing.expectEqual(@as(u8, 1), rec_ok.ndim);
+        try std.testing.expectEqual(@as(?*qs.Hold, &dummy_hold), rec_ok.owner);
+        try std.testing.expectEqual(@as(?u16, 3), rec_ok.patchId());
+        try std.testing.expectEqual(@as(usize, 16), rec_ok.patchRelOffset());
+
+        // Different buffer clears owner on unpatched prev and fails on patched prev.
+        const next_other = try (try qs.Tensor.initContiguous(null, 0, null, &.{4}, .float32)).rebindBuffer(other_buf, &backing, 16, null);
+        const rec_other = try qs.Tensor.reconcileExternalOp(prev_buf, next_other);
+        try std.testing.expectEqual(@as(?*qs.Hold, null), rec_other.owner);
+        try std.testing.expectError(qs.Error.InvalidShape, qs.Tensor.reconcileExternalOp(prev_patched, next_other));
+
+        // Mismatched byte_offset vs host_ptr delta MUST fail with InvalidShape.
+        const bad_next = try qs.Tensor.initContiguous(buf_raw, 32, backing[16..].ptr, &.{4}, .float32);
+        try std.testing.expectError(qs.Error.InvalidShape, qs.Tensor.reconcileExternalOp(prev_buf, bad_next));
+        try std.testing.expectError(qs.Error.InvalidShape, qs.Tensor.reconcileExternalOp(prev_patched, bad_next));
+    }
 }
 
 test {

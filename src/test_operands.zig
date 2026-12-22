@@ -1540,29 +1540,24 @@ pub const Case = struct {
             const b = c.allocBuffer(layout.total_bytes) catch return Error.BufferAllocFailed;
             gpu_buf = b;
             raw_slice = b.sliceAs(u8, layout.total_bytes).?;
-            tensor = .{
-                .mtl_buf = b.raw,
-                .byte_offset = layout.byte_offset,
-                .host_ptr = if (b.ptr) |p| p + layout.byte_offset else null,
-                .owner = if (b.hold) |bh| &bh.hold else null,
+            const base: qs.Tensor = .{
                 .ndim = layout.ndim,
                 .shape = layout.shape,
                 .strides = layout.strides,
                 .dtype = dt,
             };
+            tensor = base.rebindBuffer(b.raw, b.ptr, layout.byte_offset, b.ownerHold()) catch return Error.InvalidShape;
         } else {
             const cb = try self.allocator.alignedAlloc(u8, .@"16", layout.total_bytes);
             cpu_buf = cb;
             raw_slice = cb;
-            tensor = .{
-                .mtl_buf = null,
-                .byte_offset = layout.byte_offset,
-                .host_ptr = cb.ptr + layout.byte_offset,
+            const base: qs.Tensor = .{
                 .ndim = layout.ndim,
                 .shape = layout.shape,
                 .strides = layout.strides,
                 .dtype = dt,
             };
+            tensor = base.withHost(cb.ptr).advanceBytes(layout.byte_offset) catch return Error.InvalidShape;
         }
 
         switch (kind) {
@@ -2418,7 +2413,7 @@ test "qs_test_operands: metadataTensor and non-ramp/range qwen4 helpers" {
     try std.testing.expectEqual(@as(u8, 2), mt.ndim);
     try std.testing.expectEqual(@as(i32, 2), mt.shape[0]);
     try std.testing.expectEqual(@as(i32, 16), mt.shape[1]);
-    try std.testing.expect(mt.mtl_buf == null);
+    try std.testing.expect(mt.mtlBuf() == null);
 
     var pos: [16]i32 = undefined;
     try fillI32Positions(&pos, 1, 2048, 0xA02_6000);

@@ -207,7 +207,7 @@ fn hashDispatchKey(
         h.update(n);
     }
     for (inputs) |t| {
-        h.update(&.{ t.ndim, @intFromBool(t.mtl_buf != null) });
+        h.update(&.{ t.ndim, @intFromBool(t.mtlBuf() != null) });
     }
     for (outputs) |t| {
         h.update(&.{t.ndim});

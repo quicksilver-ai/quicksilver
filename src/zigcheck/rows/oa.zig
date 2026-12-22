@@ -196,25 +196,11 @@ pub const rows = [_]Row{
         },
         .allow = &.{
             .{
-                .site = .{ .path = "src/ext/plugin_registry.zig", .decl = "QsTensorView.fromTensor" },
-                .name = "byte_offset",
-                .count = 1,
-                .reason = "copies Tensor.byte_offset into/from QsTensorView",
-                .remover = "none: QsTensorView byte_offset copy",
-            },
-            .{
                 .site = .{ .path = "src/ext/plugin_registry.zig", .decl = "QsTensorView.toTensor" },
                 .name = "byte_offset",
                 .count = 1,
                 .reason = "copies Tensor.byte_offset into/from QsTensorView",
                 .remover = "none: QsTensorView byte_offset copy",
-            },
-            .{
-                .site = .{ .path = "src/llm.zig", .decl = "overlap" },
-                .name = "byte_offset",
-                .count = 4,
-                .reason = "legacy byte_offset overlap/alignment arithmetic prior to op_contract migration",
-                .remover = "area 6 follow-up",
             },
         },
         .include_tests = false,

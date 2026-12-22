@@ -58,9 +58,9 @@ pub const StateBuffer = struct {
         const sb: StateBuffer = .{
             .handle = handle,
             .buffer_id = buffer_id,
-            .raw = t.mtl_buf,
-            .byte_offset = t.byte_offset,
-            .host_bytes = if (t.host_ptr) |p| p[0..bytes] else null,
+            .raw = t.mtlBuf(),
+            .byte_offset = t.byteOffset(),
+            .host_bytes = if (t.hostPtr()) |p| p[0..bytes] else null,
             .nbytes = bytes,
         };
         try sb.validate();

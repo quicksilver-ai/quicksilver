@@ -985,7 +985,7 @@ test "#1121 P1 (M33): MappedBacking defers munmap and Lease release across in-fl
         sf.deinit();
         // Mapping and Lease remain live while in_flight holds the wrapped window.
         try std.testing.expectEqual(@as(u64, PG), facts.ledger.reservedBytes());
-        try std.testing.expectEqualSlices(u8, &pay0, @as([*]const u8, @ptrCast(t0.host_ptr.?))[0..pay0.len]);
+        try std.testing.expectEqualSlices(u8, &pay0, @as([*]const u8, @ptrCast(t0.hostPtr().?))[0..pay0.len]);
         // Reload while in-flight refuses cleanly with MemoryBudgetExceeded.
         try std.testing.expectError(Error.MemoryBudgetExceeded, qs.SafetensorsFile.open(alloc, &ctx, single_path));
 
@@ -1022,7 +1022,7 @@ test "#1121 P1 (M33): MappedBacking defers munmap and Lease release across in-fl
 
         sharded.deinit();
         try std.testing.expectEqual(@as(u64, 2 * PG), facts.ledger.reservedBytes());
-        try std.testing.expectEqualSlices(u8, &pay0, @as([*]const u8, @ptrCast(t0.host_ptr.?))[0..pay0.len]);
+        try std.testing.expectEqualSlices(u8, &pay0, @as([*]const u8, @ptrCast(t0.hostPtr().?))[0..pay0.len]);
         try std.testing.expectError(Error.MemoryBudgetExceeded, qs.ShardedSafetensors.openDir(alloc, &ctx, sharded_dir));
 
         h0.release();
@@ -1519,8 +1519,8 @@ test "#1121 P2 (M24 + discrete AlignedWeightArena): CUDA warmSpecsImpl requests 
     defer warena.deinit();
     const payload = [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
     const t = try warena.copyAligned(&payload, &.{2}, .float32);
-    try std.testing.expect(t.host_ptr == null);
-    try std.testing.expectEqual(@as(usize, 0), t.byte_offset);
+    try std.testing.expect(t.hostPtr() == null);
+    try std.testing.expectEqual(@as(usize, 0), t.byteOffset());
     try std.testing.expectEqual(@as(usize, 2), CudaSpy.alloc_count);
     try std.testing.expectEqual(qs.MemoryDomain.device_local, CudaSpy.alloc_domains[1]);
     try std.testing.expectEqual(@as(usize, 1), CudaSpy.h2d_calls);

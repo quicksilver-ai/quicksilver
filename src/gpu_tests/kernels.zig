@@ -1867,7 +1867,7 @@ test "gpu: fc-specialize T1-T5 and function-constant specialization across MSL, 
             defer cb.release();
             var enc = try cb.beginCompute();
             try enc.bindPipeline(ticket, pso);
-            try enc.setBufferHeld(buf.raw, buf.ownerHold().?, op.tensor.byte_offset, 0);
+            try enc.setBufferHeld(buf.raw, buf.ownerHold().?, op.tensor.byteOffset(), 0);
             try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();

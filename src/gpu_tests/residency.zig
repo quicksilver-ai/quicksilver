@@ -552,13 +552,13 @@ test "gpu: residency #528 non-blocking free of in-flight Buffer, Arena, managed_
 
     var src_arena = try ctx.createArena(64 * 1024);
     const src_t = try src_arena.allocTensor(&.{64}, .uint32);
-    const src_u32: [*]u32 = @ptrCast(@alignCast(src_t.host_ptr.?));
+    const src_u32: [*]u32 = @ptrCast(@alignCast(src_t.hostPtr().?));
     for (0..64) |i| src_u32[i] = @intCast(i * 3);
 
     var dst_buf = try ctx.allocBuffer(4096);
     defer dst_buf.deinit();
     const dst_t = try dst_buf.asTensor(&.{64}, .uint32);
-    const dst_u32: [*]u32 = @ptrCast(@alignCast(dst_t.host_ptr.?));
+    const dst_u32: [*]u32 = @ptrCast(@alignCast(dst_t.hostPtr().?));
     @memset(dst_u32[0..64], 0);
 
     const tt = qs.op_contract.mintTestTicket();
@@ -767,7 +767,7 @@ test "gpu: residency rev3.0 T1b (B1) and T2/Rule 2 (G015): mlx_empty stays idle,
         defer _ = m.mlx_array_free(y);
 
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&x, a, b, gs));
-        const x_raw = m.arrayTensorForTest(x).?.mtl_buf.?;
+        const x_raw = m.arrayTensorForTest(x).?.mtlBuf().?;
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&y, x, b, gs));
         // Drop CPU ref on `x` while stream 0's timeline CB `e` still holds `x`'s slab!
         _ = m.mlx_array_free(x);
@@ -775,7 +775,7 @@ test "gpu: residency rev3.0 T1b (B1) and T2/Rule 2 (G015): mlx_empty stays idle,
         var emp = m.mlx_array_new();
         defer _ = m.mlx_array_free(emp);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_empty(&emp, &sh, 1, .float32, gs));
-        const emp_raw = m.arrayTensorForTest(emp).?.mtl_buf.?;
+        const emp_raw = m.arrayTensorForTest(emp).?.mtlBuf().?;
         try std.testing.expect(emp_raw != x_raw);
 
         // Overwrite `emp` from a foreign Context CB and commit BEFORE `e` flushes: `y` MUST remain uncorrupted!
@@ -832,7 +832,7 @@ test "gpu: residency rev3.0 T1b (B1) and T2/Rule 2 (G015): mlx_empty stays idle,
 
         var x = m.mlx_array_new();
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&x, a, b, gs));
-        const x_raw = m.arrayTensorForTest(x).?.mtl_buf.?;
+        const x_raw = m.arrayTensorForTest(x).?.mtlBuf().?;
         const x_hold = m.arrayTensorForTest(x).?.owner.?;
 
         var in_v = m.mlx_vector_array_new_value(x);
@@ -859,7 +859,7 @@ test "gpu: residency rev3.0 T1b (B1) and T2/Rule 2 (G015): mlx_empty stays idle,
         var emp = m.mlx_array_new();
         defer _ = m.mlx_array_free(emp);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_empty(&emp, &sh, 1, .float32, gs));
-        const emp_raw = m.arrayTensorForTest(emp).?.mtl_buf.?;
+        const emp_raw = m.arrayTensorForTest(emp).?.mtlBuf().?;
         try std.testing.expect(still_inflight);
         try std.testing.expect(emp_raw != x_raw);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
@@ -873,7 +873,7 @@ test "gpu: residency rev3.0 T1b (B1) and T2/Rule 2 (G015): mlx_empty stays idle,
 
         var x = m.mlx_array_new();
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&x, a, b, gs));
-        const x_raw = m.arrayTensorForTest(x).?.mtl_buf.?;
+        const x_raw = m.arrayTensorForTest(x).?.mtlBuf().?;
         const x_hold = m.arrayTensorForTest(x).?.owner.?;
         // Flush `x`'s CB asynchronously (stays in flight briefly, or at least held before free)
         // and ALSO bind `x` into a fresh open timeline CB so `open_holds >= 1` when `mlx_array_free(x)` runs!
@@ -892,7 +892,7 @@ test "gpu: residency rev3.0 T1b (B1) and T2/Rule 2 (G015): mlx_empty stays idle,
         var z = m.mlx_array_new();
         defer _ = m.mlx_array_free(z);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&z, a, b, gs));
-        const z_raw = m.arrayTensorForTest(z).?.mtl_buf.?;
+        const z_raw = m.arrayTensorForTest(z).?.mtlBuf().?;
         try std.testing.expectEqual(x_raw, z_raw);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
     }
@@ -907,7 +907,7 @@ test "gpu: residency rev3.0 T1b (B1) and T2/Rule 2 (G015): mlx_empty stays idle,
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&x, a, b, gs));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
         const x_t = m.arrayTensorForTest(x).?;
-        const x_raw = x_t.mtl_buf.?;
+        const x_raw = x_t.mtlBuf().?;
 
         var ctx_f = try qs.Context.initBackend(std.testing.allocator, .metal);
         defer ctx_f.deinit();
@@ -922,7 +922,7 @@ test "gpu: residency rev3.0 T1b (B1) and T2/Rule 2 (G015): mlx_empty stays idle,
         var z = m.mlx_array_new();
         defer _ = m.mlx_array_free(z);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&z, a, b, gs));
-        const z_raw = m.arrayTensorForTest(z).?.mtl_buf.?;
+        const z_raw = m.arrayTensorForTest(z).?.mtlBuf().?;
         try std.testing.expect(z_raw != x_raw);
 
         enc_f.end();
@@ -1149,7 +1149,7 @@ test "gpu: residency rev3.0 T1 (G035 characterization probe): 1000 rounds of FIF
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&outs_x, write_k, in_a, cfg, gs));
         var x = m.mlx_array_new();
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&x, outs_x, 0));
-        const x_raw = m.arrayTensorForTest(x).?.mtl_buf.?;
+        const x_raw = m.arrayTensorForTest(x).?.mtlBuf().?;
 
         var in_x = m.mlx_vector_array_new_value(x);
         defer if (in_x.ctx != null) { _ = m.mlx_vector_array_free(in_x); };
@@ -1182,7 +1182,7 @@ test "gpu: residency rev3.0 T1 (G035 characterization probe): 1000 rounds of FIF
         var x2 = m.mlx_array_new();
         defer _ = m.mlx_array_free(x2);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&x2, outs_x2, 0));
-        if (m.arrayTensorForTest(x2).?.mtl_buf.? == x_raw) {
+        if (m.arrayTensorForTest(x2).?.mtlBuf().? == x_raw) {
             reuse_hits += 1;
         }
 
@@ -1357,7 +1357,7 @@ test "gpu: teardown r3 G3 (P08, P11): pooled array, view, and graph-retained poo
         if (m.runtimeDeviceForTest()) |r_dev| {
             if (m.runtimeQueueForTest()) |q_stream| {
                 if (m.arrayTensorForTest(p)) |pt| {
-                    if (pt.mtl_buf) |raw| {
+                    if (pt.mtlBuf()) |raw| {
                         try expectResidencyContains(r_dev.raw, q_stream.raw, raw, true);
                     }
                 }
@@ -1427,7 +1427,7 @@ test "gpu: teardown r3 G4 (P09, P18): resident managed-payload array survives qs
         if (m.runtimeDeviceForTest()) |r_dev| {
             if (m.runtimeQueueForTest()) |q_stream| {
                 if (m.arrayTensorForTest(w1)) |wt| {
-                    try expectResidencyContains(r_dev.raw, q_stream.raw, wt.mtl_buf.?, true);
+                    try expectResidencyContains(r_dev.raw, q_stream.raw, wt.mtlBuf().?, true);
                 }
             }
         }
@@ -1837,7 +1837,7 @@ test "gpu: managed_payload residency is lazy on CPU use and registers > 8 GiB on
     if (m.runtimeDeviceForTest()) |r_dev| {
         if (m.runtimeQueueForTest()) |q_stream| {
             if (m.arrayTensorForTest(cpu_table)) |wt| {
-                if (wt.mtl_buf) |raw| {
+                if (wt.mtlBuf()) |raw| {
                     try expectResidencyContains(r_dev.raw, q_stream.raw, raw, false);
                 }
             }
@@ -1854,7 +1854,7 @@ test "gpu: managed_payload residency is lazy on CPU use and registers > 8 GiB on
             if (q_stream.supportsResidency()) {
                 try std.testing.expect(m.arrayIsResidentForTest(cpu_table));
                 if (m.arrayTensorForTest(cpu_table)) |wt| {
-                    if (wt.mtl_buf) |raw| {
+                    if (wt.mtlBuf()) |raw| {
                         try expectResidencyContains(r_dev.raw, q_stream.raw, raw, true);
                     }
                 }
@@ -2156,7 +2156,7 @@ test "gpu: #554 mlx_set_wired_limit and mlx_set_memory_limit enforce residency b
     if (m.runtimeDeviceForTest()) |r_dev| {
         if (m.runtimeQueueForTest()) |q| {
             if (m.arrayTensorForTest(w_arr)) |t| {
-                if (t.mtl_buf) |raw| {
+                if (t.mtlBuf()) |raw| {
                     try expectResidencyContains(r_dev.raw, q.raw, raw, false);
                 }
             }
@@ -2173,7 +2173,7 @@ test "gpu: #554 mlx_set_wired_limit and mlx_set_memory_limit enforce residency b
                 try std.testing.expect(m.arrayIsResidentForTest(w_arr));
                 try std.testing.expect(m.runtimeResidentBytesForTest() >= w_bytes);
                 if (m.arrayTensorForTest(w_arr)) |t| {
-                    if (t.mtl_buf) |raw| {
+                    if (t.mtlBuf()) |raw| {
                         try expectResidencyContains(r_dev.raw, q.raw, raw, true);
                     }
                 }
@@ -2186,7 +2186,7 @@ test "gpu: #554 mlx_set_wired_limit and mlx_set_memory_limit enforce residency b
                 try std.testing.expect(!m.arrayIsResidentForTest(w_arr));
                 try std.testing.expect(m.runtimeResidentBytesForTest() <= 1024 * 1024);
                 if (m.arrayTensorForTest(w_arr)) |t| {
-                    if (t.mtl_buf) |raw| {
+                    if (t.mtlBuf()) |raw| {
                         try expectResidencyContains(r_dev.raw, q.raw, raw, false);
                     }
                 }
@@ -2198,7 +2198,7 @@ test "gpu: #554 mlx_set_wired_limit and mlx_set_memory_limit enforce residency b
                 try std.testing.expect(m.arrayIsResidentForTest(w_arr));
                 try std.testing.expect(m.runtimeResidentBytesForTest() >= w_bytes);
                 if (m.arrayTensorForTest(w_arr)) |t| {
-                    if (t.mtl_buf) |raw| {
+                    if (t.mtlBuf()) |raw| {
                         try expectResidencyContains(r_dev.raw, q.raw, raw, true);
                     }
                 }
@@ -2231,7 +2231,7 @@ test "gpu: #554 mlx_set_wired_limit and mlx_set_memory_limit enforce residency b
                 try std.testing.expect(m.arrayIsResidentForTest(w2_arr));
                 try std.testing.expect(m.runtimeResidentBytesForTest() <= tight_budget);
                 if (m.arrayTensorForTest(w2_arr)) |t| {
-                    if (t.mtl_buf) |raw| {
+                    if (t.mtlBuf()) |raw| {
                         try expectResidencyContains(r_dev.raw, q.raw, raw, true);
                     }
                 }
