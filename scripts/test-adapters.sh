@@ -695,6 +695,41 @@ YAML
     grep -Fq PathEscape bad-shim.log || { echo "Expected PathEscape for project shim $bad_shim" >&2; cat bad-shim.log; exit 1; }
   done
   rm shims/trap.fifo
+
+  # #466 P20: adapter overlay over a package with its own `quickpack.yaml` wins in
+  # both `qpk run` and `qpk resolve`.
+  mkdir -p "$tmp/p20-overlay/upstream" "$tmp/p20-overlay/home"
+  cd "$tmp/p20-overlay"
+  printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
+  cat > upstream/quickpack.yaml <<'YAML'
+package:
+  name: dual_pkg
+  version: 1.0.0
+  license: MIT
+entrypoints:
+  default:
+    library: native.dylib
+YAML
+  cat > quickpack.yaml <<'YAML'
+package:
+  name: overlayapp
+  version: 0.1.0
+  license: MIT
+scripts:
+  show_entry: 'printf "%s\n" "$QPK_ENTRY_DUAL_PKG_LIB"'
+libs:
+  dual_pkg:
+    source: path
+    path: upstream
+    adapter:
+      kind: overlay
+      library: overlay.dylib
+YAML
+  QUICKPACK_HOME="$tmp/p20-overlay/home" "$qpk" install --endpoint cpu --device apple-m4
+  QUICKPACK_HOME="$tmp/p20-overlay/home" "$qpk" run --endpoint cpu --device apple-m4 show_entry >p20-run.log 2>&1 || { echo "FAIL [#466 P20 qpk run]: command failed" >&2; cat p20-run.log >&2; exit 1; }
+  grep -Fq ".quickpack/libs/dual_pkg/overlay.dylib" p20-run.log || { echo "FAIL [#466 P20 qpk run]: expected overlay.dylib" >&2; cat p20-run.log >&2; exit 1; }
+  QUICKPACK_HOME="$tmp/p20-overlay/home" "$qpk" resolve dual_pkg --endpoint cpu --device apple-m4 >p20-resolve.log 2>&1 || { echo "FAIL [#466 P20 qpk resolve]: command failed" >&2; cat p20-resolve.log >&2; exit 1; }
+  grep -Fq "library: overlay.dylib" p20-resolve.log || { echo "FAIL [#466 P20 qpk resolve]: expected overlay.dylib" >&2; cat p20-resolve.log >&2; exit 1; }
 fi
 
 

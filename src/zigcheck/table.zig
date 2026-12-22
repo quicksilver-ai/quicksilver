@@ -7241,24 +7241,10 @@ pub const rows = [_]Row{
                 .remover = "optional-read follow-up: migrate to fsopen.statOptional",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/approval.zig", .decl = "check" },
-                .name = "NotFound",
-                .count = 1,
-                .reason = "maps fsopen.Error.NotFound on approval token stat to unapproved (false)",
-                .remover = "optional-read follow-up: migrate to fsopen.statOptional",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/dep_manifest.zig", .decl = "loadDepManifestNoIo" },
-                .name = "NotInstalled",
-                .count = 2,
-                .reason = "dep_manifest optional loader returns null only on store.OpenError.NotInstalled",
-                .remover = "none: SAFE optional dep manifest owner",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/dep_manifest.zig", .decl = "loadInstalledManifest" },
+                .site = .{ .path = "packages/quickpack/src/dep_manifest.zig", .decl = "effectiveManifestNoIo" },
                 .name = "NotInstalled",
                 .count = 1,
-                .reason = "adapted manifest fallback checks native manifest only when adapted file is NotInstalled",
+                .reason = "dep_manifest optional loader continues/returns null only on store.OpenError.NotInstalled",
                 .remover = "none: SAFE optional dep manifest owner",
             },
             .{
@@ -7952,8 +7938,8 @@ pub const rows = [_]Row{
                 .site = .{ .path = "packages/quickpack/src/approval.zig", .decl = "check" },
                 .name = "switch_arm",
                 .count = 1,
-                .reason = "maps fsopen.Error.NotFound on approval token stat to unapproved (false)",
-                .remover = "optional-read follow-up: migrate to fsopen.statOptional",
+                .reason = "treats oversized corrupt permit (fsopen.Error.TooLarge) as invalid so grant atomically replaces it",
+                .remover = "none: P16 atomic permit replacement",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/cli_args.zig", .decl = "formatCmdPrefix" },
@@ -7977,17 +7963,10 @@ pub const rows = [_]Row{
                 .remover = "none: void CLI help printer",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/dep_manifest.zig", .decl = "loadDepManifestNoIo" },
-                .name = "switch_arm",
-                .count = 2,
-                .reason = "returns null only on store.OpenError.NotInstalled; all other errors propagate",
-                .remover = "none: SAFE optional dep manifest owner",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/dep_manifest.zig", .decl = "loadInstalledManifest" },
+                .site = .{ .path = "packages/quickpack/src/dep_manifest.zig", .decl = "effectiveManifestNoIo" },
                 .name = "switch_arm",
                 .count = 1,
-                .reason = "falls back from adapted to native dep manifest only on NotInstalled",
+                .reason = "continues/returns null only on store.OpenError.NotInstalled; all other errors propagate",
                 .remover = "none: SAFE optional dep manifest owner",
             },
             .{
@@ -8306,6 +8285,13 @@ pub const rows = [_]Row{
                 .remover = "none: SAFE optional project manifest helper",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/lookup.zig", .decl = "resolveEntrypoint" },
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "returns null only on LookupError.LockfileMissing when reading optional lockfile; all other errors propagate",
+                .remover = "none: SAFE optional lockfile lookup in resolveEntrypoint",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "buildScanTrust" },
                 .name = "catch",
                 .count = 1,
@@ -8384,9 +8370,9 @@ pub const rows = [_]Row{
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/manifest.zig", .decl = "LockEntry.displayVersionAlloc" },
-                .name = "catch",
-                .count = 3,
-                .reason = "best-effort display version lookup returns null when installed manifest is unavailable",
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "best-effort display version lookup returns null on non-OOM manifest errors",
                 .remover = "none: CLI display-only version helper",
             },
             .{
@@ -9357,7 +9343,8 @@ pub const rows = [_]Row{
     .{
         // Single license-gate caller boundary (license-gate rev 3 Invariant 4, #250/#1008):
         // confines `publishLicenseGate` to `publish_gate.zig`, `main.zig:validatePublishPackage`,
-        // and `main.zig:cmdLicenses` (zero allow entries).
+        // and `main.zig:cmdLicenses` (zero allow entries). LG-1..LG-3 stop accidental new
+        // callers outside owner files; deliberate aliases/wrappers inside an owner file are for review.
         .id = "LG-1",
         .added_by = "license-gate-r3",
         .scope = &.{"packages/quickpack/src/"},
