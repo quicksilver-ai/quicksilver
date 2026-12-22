@@ -1182,13 +1182,53 @@ kernel void qs_reduce_axis_bf16(
     qs_reduce_tree_float_impl(src, dst, p, tgid, tid, lane, sgi, sg_buf);
 }
 
-// Exact MathOrder.mlx BF16 Sum/Mean small/col reduction (`col_reduce_small` / `thread_reduce`):
-// Accumulates strictly in `bfloat16_t` (`op(x, acc)`) and multiplies by `bfloat16_t(1.0f / R)` for Mean.
-kernel void qs_reduce_axis_mlx_small_bf16(
-    const device bfloat16_t* src [[buffer(0)]],
-    device bfloat16_t* dst       [[buffer(1)]],
-    constant QsReduceParams& p   [[buffer(2)]],
-    uint2 gid                    [[thread_position_in_grid]]) {
+// Plan parameters computed by single owner `stockMlxReducePlan` in `src/ops.zig`
+// (matching Stock MLX 0.33.0 `mlx/backend/metal/reduce.cpp`).
+// Kernels execute the host-provided plan verbatim and never re-decide Stock MLX thresholds.
+struct QsMlxReduceParams {
+    uint outer;
+    uint reduce_len;
+    uint inner;
+    uint op;           // 0=sum, 1=mean
+    uint plan_kind;    // StockMlxReduceKind (0=identity_r1, 1=row_small, 2=col_small, 3=col_looped, 4=col_2pass, 5=col_longcolumn, 6=row_chunk, 7=all_1pass, 8=all_2pass)
+    uint outer_blocks; // col_small: min(8,R); col_2pass: 32; col_longcolumn: 32|128; all_2pass: 128|4096
+    uint chunk_len;    // all_2pass: row_size; else reduce_len
+    uint blocks;       // row/all full-chunk block count: chunk_len / (tg_x * 4)
+    uint extra;        // row/all full-chunk tail count: chunk_len - blocks * (tg_x * 4)
+    uint tg2;          // all_2pass second-pass threadgroup size: 32|1024
+};
+
+inline bfloat16_t qs_mlx_reduce_add(bfloat16_t a, bfloat16_t b) {
+    return bfloat16_t(float(a) + float(b));
+}
+inline float qs_mlx_reduce_add(float a, float b) {
+    return a + b;
+}
+inline bfloat16_t qs_mlx_reduce_mul(bfloat16_t a, bfloat16_t b) {
+    return bfloat16_t(float(a) * float(b));
+}
+inline float qs_mlx_reduce_mul(float a, float b) {
+    return a * b;
+}
+// Exact match to Stock MLX `bf16_math.h` (`instantiate_metal_simd_reduction_funcs(bfloat16_t, bfloat16_t, float)`),
+// where `metal::simd_sum(bfloat16_t)` is defined as `static_cast<bfloat16_t>(__metal_simd_sum(static_cast<float>(data)))`.
+inline bfloat16_t qs_mlx_reduce_simd_sum(bfloat16_t v) {
+    return bfloat16_t(simd_sum(float(v)));
+}
+inline float qs_mlx_reduce_simd_sum(float v) {
+    return simd_sum(v);
+}
+
+// Exact MathOrder.mlx Sum/Mean small row/column reduction (executes host `plan_kind` 0, 1, 2):
+// - `plan_kind == 0` (`identity_r1`): identity copy (preserves -0.0, matching `Reduce::eval_gpu`).
+// - `plan_kind == 2` (`col_small`): Stock MLX `col_reduce_small` (`reduce_col.h`, `lsize.y = p.outer_blocks`).
+// - `plan_kind == 1` (`row_small`): Stock MLX `row_reduce_small` / `thread_reduce` (`reduce_row.h`).
+template <typename T>
+inline void qs_reduce_mlx_small_impl(
+    const device T* src,
+    device T* dst,
+    constant QsMlxReduceParams& p,
+    uint2 gid) {
     const uint i = gid.x;
     const uint o = gid.y;
     if (i >= p.inner || o >= p.outer) return;
@@ -1197,75 +1237,283 @@ kernel void qs_reduce_axis_mlx_small_bf16(
     const size_t step = size_t(p.inner);
     const uint R = p.reduce_len;
 
-    bfloat16_t acc = bfloat16_t(0.0f);
-    for (uint r = 0u; r < R; ++r) {
-        acc = bfloat16_t(float(src[base + size_t(r) * step]) + float(acc));
+    T acc;
+    if (p.plan_kind == 0u) {
+        acc = src[base];
+    } else if (p.plan_kind == 2u) {
+        const uint ly_count = p.outer_blocks;
+        acc = T(0.0f);
+        for (uint ly = 0u; ly < ly_count; ++ly) {
+            T partial = T(0.0f);
+            for (uint r = ly; r < R; r += ly_count) {
+                partial = qs_mlx_reduce_add(src[base + size_t(r) * step], partial);
+            }
+            acc = (ly == 0u) ? partial : qs_mlx_reduce_add(partial, acc);
+        }
+    } else {
+        acc = T(0.0f);
+        for (uint r = 0u; r < R; ++r) {
+            acc = qs_mlx_reduce_add(src[base + size_t(r)], acc);
+        }
     }
     if (p.op == 1u) {
-        const bfloat16_t inv = bfloat16_t(1.0f / float(R));
-        acc = bfloat16_t(float(acc) * float(inv));
+        const T inv = T(1.0f / float(R));
+        acc = qs_mlx_reduce_mul(acc, inv);
     }
     dst[size_t(o) * size_t(p.inner) + size_t(i)] = acc;
 }
 
-// Exact MathOrder.mlx BF16 Sum/Mean contiguous row reduction (`reduce_row.h:19-59,129-162`):
-// N_READS = 4, lsize_x = min(1024, max(32, ceil(R/4) rounded up to 32)), bfloat16_t accumulation + simd_sum(bfloat16_t).
-kernel void qs_reduce_axis_mlx_row_bf16(
-    const device bfloat16_t* src [[buffer(0)]],
-    device bfloat16_t* dst       [[buffer(1)]],
-    constant QsReduceParams& p   [[buffer(2)]],
-    uint2 tgid                   [[threadgroup_position_in_grid]],
-    uint tid                     [[thread_index_in_threadgroup]],
-    uint2 lsize                  [[threads_per_threadgroup]],
-    uint lane                    [[thread_index_in_simdgroup]],
-    uint sgi                     [[simdgroup_index_in_threadgroup]],
-    uint simds_per_tg            [[simdgroups_per_threadgroup]]) {
+// Exact MathOrder.mlx Sum/Mean non-contiguous column reduction (executes host `plan_kind` 3, 4, 5):
+// - `plan_kind == 5` (`col_longcolumn`): `col_reduce_longcolumn` + 2nd-pass `col_reduce_looped<32, 32>`.
+// - `plan_kind == 4` (`col_2pass`): `col_reduce_2pass` + 2nd-pass `col_reduce_looped<32, 32>`.
+// - `plan_kind == 3` (`col_looped`): `col_reduce_looped<32, 32>`.
+template <typename T>
+inline void qs_reduce_mlx_col_impl(
+    const device T* src,
+    device T* dst,
+    constant QsMlxReduceParams& p,
+    uint2 tgid,
+    uint lane,
+    uint sgi,
+    threadgroup T* ly_buf,
+    threadgroup T* inter) {
+    const uint i = tgid.x;
     const uint o = tgid.y;
-    if (o >= p.outer) return;
+    if (i >= p.inner || o >= p.outer) return;
 
+    const size_t base = size_t(o) * size_t(p.reduce_len) * size_t(p.inner) + size_t(i);
+    const size_t step = size_t(p.inner);
     const uint R = p.reduce_len;
-    const device bfloat16_t* row = src + size_t(o) * size_t(R);
-    constexpr uint N_READS = 4u;
-    const uint stride = lsize.x * N_READS;
-    const uint blocks = R / stride;
-    const uint extra = R - blocks * stride;
 
-    const device bfloat16_t* ptr = row + tid * N_READS;
-    bfloat16_t total = bfloat16_t(0.0f);
-    for (uint b = 0u; b < blocks; ++b) {
+    if (p.plan_kind == 5u) {
+        const uint outer_blocks = p.outer_blocks;
+        constexpr uint LY_COUNT = 32u;
+        const size_t stride_r = size_t(LY_COUNT) * size_t(outer_blocks);
+        for (uint bz = sgi; bz < outer_blocks; bz += 8u) {
+            T total = T(0.0f);
+            for (size_t r = size_t(bz) * size_t(LY_COUNT) + size_t(lane); r < size_t(R); r += stride_r) {
+                total = qs_mlx_reduce_add(src[base + r * step], total);
+            }
+            ly_buf[sgi * 32u + lane] = total;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane == 0u) {
+                T bz_tot = ly_buf[sgi * 32u];
+                for (uint j = 1u; j < LY_COUNT; ++j) {
+                    bz_tot = qs_mlx_reduce_add(bz_tot, ly_buf[sgi * 32u + j]);
+                }
+                inter[bz] = bz_tot;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgi == 0u) {
+            T acc = T(0.0f);
+            for (uint bz = lane; bz < outer_blocks; bz += 32u) {
+                acc = qs_mlx_reduce_add(inter[bz], acc);
+            }
+            T tot = qs_mlx_reduce_simd_sum(acc);
+            if (lane == 0u) {
+                if (p.op == 1u) {
+                    tot = qs_mlx_reduce_mul(tot, T(1.0f / float(R)));
+                }
+                dst[size_t(o) * size_t(p.inner) + size_t(i)] = tot;
+            }
+        }
+    } else if (p.plan_kind == 4u) {
+        const uint outer_blocks = p.outer_blocks;
+        for (uint b = sgi; b < outer_blocks; b += 8u) {
+            T acc = T(0.0f);
+            for (size_t r = size_t(lane) + size_t(b) * 32ul; r < size_t(R); r += size_t(outer_blocks) * 32ul) {
+                acc = qs_mlx_reduce_add(src[base + r * step], acc);
+            }
+            const T blk = qs_mlx_reduce_simd_sum(acc);
+            if (lane == 0u) inter[b] = blk;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgi == 0u) {
+            T tot = qs_mlx_reduce_simd_sum(inter[lane]);
+            if (lane == 0u) {
+                if (p.op == 1u) {
+                    tot = qs_mlx_reduce_mul(tot, T(1.0f / float(R)));
+                }
+                dst[size_t(o) * size_t(p.inner) + size_t(i)] = tot;
+            }
+        }
+    } else {
+        T acc = T(0.0f);
+        for (size_t r = size_t(lane); r < size_t(R); r += 32ul) {
+            acc = qs_mlx_reduce_add(src[base + r * step], acc);
+        }
+        T tot = qs_mlx_reduce_simd_sum(acc);
+        if (lane == 0u) {
+            if (p.op == 1u) {
+                tot = qs_mlx_reduce_mul(tot, T(1.0f / float(R)));
+            }
+            dst[size_t(o) * size_t(p.inner) + size_t(i)] = tot;
+        }
+    }
+}
+
+template <typename T>
+inline T qs_mlx_row_chunk_reduce(
+    const device T* row,
+    size_t blocks,
+    size_t extra,
+    uint tid,
+    uint lsize_x,
+    uint lane,
+    uint sgi,
+    uint simds_per_tg,
+    threadgroup T* shared_vals) {
+    constexpr uint N_READS = 4u;
+    const size_t stride = size_t(lsize_x) * size_t(N_READS);
+
+    const device T* ptr = row + size_t(tid) * size_t(N_READS);
+    T total = T(0.0f);
+    for (size_t b = 0ul; b < blocks; ++b) {
         for (uint j = 0u; j < N_READS; ++j) {
-            total = bfloat16_t(float(ptr[j]) + float(total));
+            total = qs_mlx_reduce_add(ptr[j], total);
         }
         ptr += stride;
     }
-    const uint idx = tid * N_READS;
-    if (idx + N_READS <= extra) {
+    const size_t idx = size_t(tid) * size_t(N_READS);
+    if (idx + size_t(N_READS) <= extra) {
         for (uint j = 0u; j < N_READS; ++j) {
-            total = bfloat16_t(float(ptr[j]) + float(total));
+            total = qs_mlx_reduce_add(ptr[j], total);
         }
     } else {
-        for (uint j = 0u; idx + j < extra; ++j) {
-            total = bfloat16_t(float(ptr[j]) + float(total));
+        for (size_t j = 0ul; idx + j < extra; ++j) {
+            total = qs_mlx_reduce_add(ptr[j], total);
         }
     }
 
-    // Exact match to Stock MLX `bf16_math.h:362-378` (`instantiate_metal_simd_reduction_funcs(bfloat16_t, bfloat16_t, float)`),
-    // where `metal::simd_sum(bfloat16_t)` is defined as `static_cast<bfloat16_t>(__metal_simd_sum(static_cast<float>(data)))`.
-    total = bfloat16_t(simd_sum(float(total)));
-    threadgroup bfloat16_t shared_vals[32];
+    total = qs_mlx_reduce_simd_sum(total);
     if (simds_per_tg > 1u) {
         if (lane == 0u) shared_vals[sgi] = total;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const bfloat16_t v = (tid < simds_per_tg) ? shared_vals[tid] : bfloat16_t(0.0f);
-        total = bfloat16_t(simd_sum(float(v)));
+        const T v = (tid < simds_per_tg) ? shared_vals[tid] : T(0.0f);
+        total = qs_mlx_reduce_simd_sum(v);
     }
+    return total;
+}
+
+// Exact MathOrder.mlx Sum/Mean contiguous row reduction and 1D `all_reduce` (executes host `plan_kind` 6, 7, 8).
+// - `plan_kind == 8` (`all_2pass` pass 1): multi-threadgroup grid `(1, outer_blocks, 1)` where each
+//   threadgroup `b = tgid.y` reduces its `chunk_len` slice of `src` and writes `dst[b]` (scratch).
+// - `plan_kind == 6` (`row_chunk`) or `7` (`all_1pass` / `all_2pass` pass 2): each threadgroup
+//   `o = tgid.y` reduces row `o` of length `reduce_len` and divides by `chunk_len` when `op == 1` (`mean`).
+template <typename T>
+inline void qs_reduce_mlx_row_impl(
+    const device T* src,
+    device T* dst,
+    constant QsMlxReduceParams& p,
+    uint2 tgid,
+    uint tid,
+    uint2 lsize,
+    uint lane,
+    uint sgi,
+    uint simds_per_tg,
+    threadgroup T* shared_vals) {
+    if (p.plan_kind == 8u) {
+        const uint b = tgid.y;
+        if (b >= p.outer_blocks) return;
+        const size_t R = size_t(p.reduce_len);
+        const size_t row_size = size_t(p.chunk_len);
+        const size_t start_idx = size_t(b) * row_size;
+        const size_t actual_row = (start_idx < R) ? min(row_size, R - start_idx) : 0ul;
+        const size_t stride = size_t(lsize.x) * 4ul;
+        const size_t c_blocks = (actual_row == row_size) ? size_t(p.blocks) : (actual_row / stride);
+        const size_t c_extra = (actual_row == row_size) ? size_t(p.extra) : (actual_row - c_blocks * stride);
+        const T total = qs_mlx_row_chunk_reduce(
+            src + start_idx, c_blocks, c_extra, tid, lsize.x, lane, sgi, simds_per_tg, shared_vals);
+        if (tid == 0u) {
+            dst[b] = total;
+        }
+        return;
+    }
+
+    const uint o = tgid.y;
+    if (o >= p.outer) return;
+
+    const device T* row = src + size_t(o) * size_t(p.reduce_len);
+    T total = qs_mlx_row_chunk_reduce(
+        row, size_t(p.blocks), size_t(p.extra), tid, lsize.x, lane, sgi, simds_per_tg, shared_vals);
+
     if (tid == 0u) {
         if (p.op == 1u) {
-            const bfloat16_t inv = bfloat16_t(1.0f / float(R));
-            total = bfloat16_t(float(total) * float(inv));
+            const T inv = T(1.0f / float(p.chunk_len));
+            total = qs_mlx_reduce_mul(total, inv);
         }
         dst[o] = total;
     }
+}
+
+kernel void qs_reduce_axis_mlx_small_bf16(
+    const device bfloat16_t* src   [[buffer(0)]],
+    device bfloat16_t* dst         [[buffer(1)]],
+    constant QsMlxReduceParams& p  [[buffer(2)]],
+    uint2 gid                      [[thread_position_in_grid]]) {
+    qs_reduce_mlx_small_impl(src, dst, p, gid);
+}
+
+kernel void qs_reduce_axis_mlx_small_f32(
+    const device float* src       [[buffer(0)]],
+    device float* dst             [[buffer(1)]],
+    constant QsMlxReduceParams& p [[buffer(2)]],
+    uint2 gid                     [[thread_position_in_grid]]) {
+    qs_reduce_mlx_small_impl(src, dst, p, gid);
+}
+
+kernel void qs_reduce_axis_mlx_col_bf16(
+    const device bfloat16_t* src  [[buffer(0)]],
+    device bfloat16_t* dst        [[buffer(1)]],
+    constant QsMlxReduceParams& p [[buffer(2)]],
+    uint2 tgid                    [[threadgroup_position_in_grid]],
+    uint lane                     [[thread_index_in_simdgroup]],
+    uint sgi                      [[simdgroup_index_in_threadgroup]]) {
+    threadgroup bfloat16_t ly_buf[8 * 32];
+    threadgroup bfloat16_t inter[128];
+    qs_reduce_mlx_col_impl(src, dst, p, tgid, lane, sgi, ly_buf, inter);
+}
+
+kernel void qs_reduce_axis_mlx_col_f32(
+    const device float* src       [[buffer(0)]],
+    device float* dst             [[buffer(1)]],
+    constant QsMlxReduceParams& p [[buffer(2)]],
+    uint2 tgid                    [[threadgroup_position_in_grid]],
+    uint lane                     [[thread_index_in_simdgroup]],
+    uint sgi                      [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float ly_buf[8 * 32];
+    threadgroup float inter[128];
+    qs_reduce_mlx_col_impl(src, dst, p, tgid, lane, sgi, ly_buf, inter);
+}
+
+kernel void qs_reduce_axis_mlx_row_bf16(
+    const device bfloat16_t* src  [[buffer(0)]],
+    device bfloat16_t* dst        [[buffer(1)]],
+    constant QsMlxReduceParams& p [[buffer(2)]],
+    uint2 tgid                    [[threadgroup_position_in_grid]],
+    uint tid                      [[thread_index_in_threadgroup]],
+    uint2 lsize                   [[threads_per_threadgroup]],
+    uint lane                     [[thread_index_in_simdgroup]],
+    uint sgi                      [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg             [[simdgroups_per_threadgroup]]) {
+    threadgroup bfloat16_t shared_vals[32];
+    qs_reduce_mlx_row_impl(src, dst, p, tgid, tid, lsize, lane, sgi, simds_per_tg, shared_vals);
+}
+
+kernel void qs_reduce_axis_mlx_row_f32(
+    const device float* src       [[buffer(0)]],
+    device float* dst             [[buffer(1)]],
+    constant QsMlxReduceParams& p [[buffer(2)]],
+    uint2 tgid                    [[threadgroup_position_in_grid]],
+    uint tid                      [[thread_index_in_threadgroup]],
+    uint2 lsize                   [[threads_per_threadgroup]],
+    uint lane                     [[thread_index_in_simdgroup]],
+    uint sgi                      [[simdgroup_index_in_threadgroup]],
+    uint simds_per_tg             [[simdgroups_per_threadgroup]]) {
+    threadgroup float shared_vals[32];
+    qs_reduce_mlx_row_impl(src, dst, p, tgid, tid, lsize, lane, sgi, simds_per_tg, shared_vals);
 }
 
 kernel void qs_reduce_axis_bf16_to_f32(
