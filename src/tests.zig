@@ -8558,13 +8558,16 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     try std.testing.expectEqual(@as(u32, 0), opt_rel.macro_mask);
     try std.testing.expectEqual(@as(usize, 0), opt_rel.macros.len);
 
-    // Runtime kernel-group bundle bytes match the table byte-for-byte (G01, G02, argmax_partials).
+    // Runtime kernel-group bundle bytes match the table byte-for-byte (G01, G02, argmax_partials, fusion standalone).
     const llm_core_b = qs.ext.llm.groupLlmCoreBundle(.metal, "qs_llm_greedy_argmax_bf16");
     try std.testing.expectEqualStrings(mu.get(.kg_llm_core).source, llm_core_b.msl_source.?);
     const llm_ap_b = qs.ext.llm.groupLlmArgmaxPartialsBundle(.metal, "qs_llm_argmax_partials_f32");
     try std.testing.expectEqualStrings(mu.get(.kg_llm_argmax_partials).source, llm_ap_b.msl_source.?);
     const llm_tr_b = qs.ext.llm.groupLlmTranscendentalBundle(.metal, "qs_llm_fused_gate_up_bf16");
     try std.testing.expectEqualStrings(mu.get(.kg_llm_transcendental).source, llm_tr_b.msl_source.?);
+    const kg_fusion_standalone = @import("quickgroup_fusion_standalone_msl");
+    try std.testing.expectEqualStrings(mu.get(.kg_fusion_moe_group_dedup).source, kg_fusion_standalone.MOE_GROUP_DEDUP_MSL);
+    try std.testing.expectEqualStrings(mu.get(.kg_fusion_head_pick).source, kg_fusion_standalone.HEAD_PICK_MSL);
 
     // MathMode integer encoding must match qs.types.MathMode exactly (no silent drift).
     comptime {
