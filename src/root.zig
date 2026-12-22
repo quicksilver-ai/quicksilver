@@ -274,4 +274,9 @@ test {
     _ = mlx_nax_gemm;
     _ = ops;
     _ = ext.llm;
+    _ = weights;
+    _ = custom_kernel;
+    _ = @import("cuda/tuning.zig");
+    _ = backend.rdna4_hsa;
+    _ = backend.metal;
 }
