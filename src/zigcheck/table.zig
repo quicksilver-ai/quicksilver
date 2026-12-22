@@ -1204,7 +1204,7 @@ pub const rows = [_]Row{
                 .remover = "none: transactional activation rename/exchange",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "link" },
+                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "deleteStagedLinkDir" },
                 .name = "deleteTree",
                 .count = 1,
                 .reason = "transaction temp/journal cleanup in activation staging",
@@ -2993,7 +2993,7 @@ pub const rows = [_]Row{
                 .remover = "#909: route remaining raw path ops through fsopen",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "link" },
+                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "deleteStagedLinkDir" },
                 .name = "std.Io.Dir.cwd",
                 .count = 1,
                 .reason = "transaction temp/journal cleanup in activation staging",

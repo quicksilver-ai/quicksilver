@@ -184,18 +184,55 @@ pub fn deleteFileDurable(a: Allocator, io: std.Io, path: []const u8) !void {
     try syncParent(a, path);
 }
 
+fn deleteStagedLinkDir(io: std.Io, tmp: []const u8) void {
+    std.Io.Dir.cwd().deleteTree(io, tmp) catch {};
+}
+
+pub const StagedLink = struct {
+    allocator: Allocator,
+    io: std.Io,
+    tmp: [:0]u8,
+    src: [:0]u8,
+    dst: [:0]u8,
+
+    pub fn prepare(a: Allocator, io: std.Io, parent: []const u8, target: []const u8, path: []const u8) !StagedLink {
+        const tmp = try temporary(a, parent);
+        errdefer {
+            deleteStagedLinkDir(io, tmp);
+            a.free(tmp);
+        }
+        const src = try std.fmt.allocPrintSentinel(a, "{s}/link", .{tmp}, 0);
+        errdefer a.free(src);
+        const dst = try a.dupeSentinel(u8, path, 0);
+        errdefer a.free(dst);
+        const value = try a.dupeSentinel(u8, target, 0);
+        defer a.free(value);
+        if (symlink(value.ptr, src.ptr) != 0) return error.LinkFailed;
+        return .{
+            .allocator = a,
+            .io = io,
+            .tmp = tmp,
+            .src = src,
+            .dst = dst,
+        };
+    }
+
+    pub fn commit(self: *StagedLink) !void {
+        try moveDurable(self.allocator, self.src, self.dst);
+    }
+
+    pub fn deinit(self: *StagedLink) void {
+        deleteStagedLinkDir(self.io, self.tmp);
+        self.allocator.free(self.dst);
+        self.allocator.free(self.src);
+        self.allocator.free(self.tmp);
+    }
+};
+
 pub fn link(a: Allocator, io: std.Io, parent: []const u8, target: []const u8, path: []const u8) !void {
-    const tmp = try temporary(a, parent);
-    defer a.free(tmp);
-    defer std.Io.Dir.cwd().deleteTree(io, tmp) catch {};
-    const src = try std.fmt.allocPrintSentinel(a, "{s}/link", .{tmp}, 0);
-    defer a.free(src);
-    const dst = try a.dupeSentinel(u8, path, 0);
-    defer a.free(dst);
-    const value = try a.dupeSentinel(u8, target, 0);
-    defer a.free(value);
-    if (symlink(value.ptr, src.ptr) != 0) return error.LinkFailed;
-    try moveDurable(a, src, dst);
+    var staged = try StagedLink.prepare(a, io, parent, target, path);
+    defer staged.deinit();
+    try staged.commit();
 }
 
 // ── Unified Generation Owner, Journaled Publication & Recovery ───────────────

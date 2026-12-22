@@ -878,9 +878,9 @@ pub fn useVersion(allocator: Allocator, io: std.Io, home_env: HomeEnv, version: 
     };
     const home = try quickpackHome(allocator, home_env);
     defer allocator.free(home);
-    try activation.link(allocator, io, home, target, current_link);
 
-    // Also pin `.quickpack/runtime` if `.quickpack` exists in cwd (RT02: only NotFound skips pin).
+    // Inspect `.quickpack` and stage `.quickpack/runtime` BEFORE switching `~/.quickpack/current`
+    // so a non-writable or invalid `.quickpack` fails closed without leaving `current` switched (#977).
     const store_stat = fsopen.statOptional(allocator, fsopen.CWD, manifest.STORE_DIR, .{
         .source = .project,
         .max_bytes = 0,
@@ -888,10 +888,36 @@ pub fn useVersion(allocator: Allocator, io: std.Io, home_env: HomeEnv, version: 
         std.debug.print("qpk runtime use: cannot inspect '{s}': {s}\n", .{ manifest.STORE_DIR, @errorName(err) });
         return err;
     };
+    var proj_gen: ?activation.Generation = null;
+    defer if (proj_gen) |*g| g.deinit();
+    var proj_staged: ?activation.StagedLink = null;
+    defer if (proj_staged) |*s| s.deinit();
     if (store_stat != null) {
-        var proj_gen = try fetcher.openGeneration(allocator, io);
-        defer proj_gen.deinit();
-        try activation.link(allocator, io, manifest.STORE_DIR, target, manifest.STORE_DIR ++ "/runtime");
+        proj_gen = try fetcher.openGeneration(allocator, io);
+        proj_staged = activation.StagedLink.prepare(
+            allocator,
+            io,
+            manifest.STORE_DIR,
+            target,
+            manifest.STORE_DIR ++ "/runtime",
+        ) catch |err| {
+            std.debug.print("qpk runtime use: cannot update '{s}/runtime': {s}\n", .{ manifest.STORE_DIR, @errorName(err) });
+            return err;
+        };
+    }
+
+    var current_staged = activation.StagedLink.prepare(allocator, io, home, target, current_link) catch |err| {
+        std.debug.print("qpk runtime use: cannot update '{s}': {s}\n", .{ current_link, @errorName(err) });
+        return err;
+    };
+    defer current_staged.deinit();
+
+    try current_staged.commit();
+    if (proj_staged) |*s| {
+        s.commit() catch |err| {
+            std.debug.print("qpk runtime use: cannot update '{s}/runtime': {s}\n", .{ manifest.STORE_DIR, @errorName(err) });
+            return err;
+        };
     }
     std.debug.print("qpk: active Quicksilver runtime -> {s} ({s})\n", .{ version, target });
 }
