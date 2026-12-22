@@ -8455,6 +8455,7 @@ test "quickpack.entrypoints (#786): install scan, build command, and qpk run agr
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+    const host_os = if (builtin.os.tag == .macos) "macos" else "linux";
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -8525,7 +8526,7 @@ test "quickpack.entrypoints (#786): install scan, build command, and qpk run agr
     // 1. Request and grant approval for the build selected on endpoint `metal`.
     var req: approval.Request = .{ .name = "ep786_be" };
     var pre_le = try fetcher.installDepWithOptions(alloc, io, dep, "metal", .{
-        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = host_os, .arch = "arm64" },
         .run_builds = false,
         .request = &req,
         .enforce_approval = true,
@@ -8535,10 +8536,10 @@ test "quickpack.entrypoints (#786): install scan, build command, and qpk run agr
     try std.testing.expect(req.digest != null);
     try approval.check(alloc, io, .{ .quickpack_home = qpk_home }, req.digest.?, true);
 
-    // 2. Run approved install: build produces `libb.<ext>`, and install scan must expect `libb.<ext>`
-    //    (package `metal`), NOT `liba.<ext>` (consumer `default`).
+    // 2. Run approved install: build produces `libquickmetal.<ext>`, and install scan must expect `libquickmetal.<ext>`
+    //    (package `metal`), NOT `libquickcuda.<ext>` (consumer `default`).
     var le = try fetcher.installDepWithOptions(alloc, io, dep, "metal", .{
-        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = host_os, .arch = "arm64" },
         .run_builds = true,
         .enforce_approval = true,
         .home_env = .{ .quickpack_home = qpk_home },
@@ -8575,6 +8576,7 @@ test "quickpack.entrypoints (#786): consumer specific override with dep.build_cm
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+    const host_os = if (builtin.os.tag == .macos) "macos" else "linux";
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -8645,7 +8647,7 @@ test "quickpack.entrypoints (#786): consumer specific override with dep.build_cm
 
     var req: approval.Request = .{ .name = "ep786_ov" };
     var pre_le = try fetcher.installDepWithOptions(alloc, io, dep, "metal", .{
-        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = host_os, .arch = "arm64" },
         .run_builds = false,
         .request = &req,
         .enforce_approval = true,
@@ -8655,10 +8657,10 @@ test "quickpack.entrypoints (#786): consumer specific override with dep.build_cm
     try std.testing.expect(req.digest != null);
     try approval.check(alloc, io, .{ .quickpack_home = qpk_home }, req.digest.?, true);
 
-    // Approved install must execute `dep.build_cmd` (creating `liba.<ext>`), NOT package `metal.build`
-    // (which would create `libb.<ext>` and trip the install scan expecting `liba.<ext>`).
+    // Approved install must execute `dep.build_cmd` (creating `libquickmetal.<ext>`), NOT package `metal.build`
+    // (which would create `libquickcuda.<ext>` and trip the install scan expecting `libquickmetal.<ext>`).
     var le = try fetcher.installDepWithOptions(alloc, io, dep, "metal", .{
-        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = host_os, .arch = "arm64" },
         .run_builds = true,
         .enforce_approval = true,
         .home_env = .{ .quickpack_home = qpk_home },
