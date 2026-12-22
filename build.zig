@@ -3523,6 +3523,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_nax_bf16", .module = kg_nax_bf16_test_mod },
             .{ .name = "quickgroup_nax_int8", .module = kg_nax_int8_test_mod },
             .{ .name = "quickformats", .module = qf_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
             .{ .name = "precompiled_metallibs", .module = core.precompiled_metallibs },
             .{ .name = "fc_probe_metallib", .module = fc_probe_metallib_mod },

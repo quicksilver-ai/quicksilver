@@ -13,6 +13,8 @@
 #include "trace.inc"
 #define OK(call) do { if ((call)!=0) {fprintf(stderr,"%s failed\n",#call); exit(2);} } while(0)
 static mlx_stream s;
+// Stock's Load primitive runs on the CPU only, so the loads take a CPU stream.
+static mlx_stream load_s;
 static mlx_array none, y;
 
 typedef struct { const char *id; mlx_dtype dt; int rank; int dims[6]; int seeds[4]; int param; } row;
@@ -2610,6 +2612,202 @@ static void f_compile_softplus(const row *r) {
     run_compiled(r,softplus_closure,true,(mlx_array[]){signed_in(r,0)},1,0);
 }
 
+// mlx_moveaxis: param 0 moves axis 0 to 2, param 1 moves -1 to 0, param 2 names one axis twice.
+static void f_moveaxis(const row *r) {
+    static const int from[]={0,-1,1},to[]={2,0,-2};
+    mlx_array x=in(r,0);
+    RUN(mlx_moveaxis(&y,x,from[r->param],to[r->param],s));
+    release(x);
+}
+
+// Loading: each row writes a fixture file with the same bytes on both providers, loads it and
+// removes it. Element bytes are hashed (non-periodic); float elements keep a normal exponent
+// (no NaN, infinity or denormal) so no copy can change their bits, and bool elements are 0 or 1.
+static uint64_t mix64(uint64_t x) {
+    x+=0x9e3779b97f4a7c15ull;
+    x=(x^(x>>30))*0xbf58476d1ce4e5b9ull;
+    x=(x^(x>>27))*0x94d049bb133111ebull;
+    return x^(x>>31);
+}
+static void fill_elements(unsigned char *out,size_t count,mlx_dtype dt,int item,uint64_t salt) {
+    for(size_t i=0;i<count;i++){
+        uint64_t h=mix64(salt*0x100000001b3ull+i);
+        unsigned char *e=out+i*item;
+        for(int b=0;b<item;b++) e[b]=(unsigned char)(h>>(8*b));
+        if(dt==MLX_FLOAT32||dt==MLX_FLOAT16||dt==MLX_BFLOAT16) e[item-1]=(unsigned char)((e[item-1]&0x9f)|0x20);
+        else if(dt==MLX_BOOL) e[0]&=1;
+    }
+}
+static size_t elem_count(const int *dims,int rank) {
+    size_t n=1;
+    for(int i=0;i<rank;i++) n*=(size_t)dims[i];
+    return n;
+}
+static void temp_path(char *path,size_t size,const char *ext) {
+    static int marker;
+    int n=snprintf(path,size,"/tmp/qs_abi_load_%p%s",(void *)&marker,ext);
+    assert(n>0 && (size_t)n<size);
+}
+static void write_file(const char *path,const unsigned char *bytes,size_t n) {
+    FILE *f=fopen(path,"wb");
+    if(!f || fwrite(bytes,1,n,f)!=n || fclose(f)!=0) { fprintf(stderr,"cannot write %s\n",path); exit(2); }
+}
+
+// One tensor per dtype stock loads (F8_E4M3 and F8_E8M0 load as uint8), and an empty one.
+typedef struct { const char *name,*tag; mlx_dtype dt; int item,rank,dims[3]; } st_tensor;
+static const st_tensor st_tensors[]={
+    {"t_f32","F32",MLX_FLOAT32,4,2,{3,5}}, {"t_f16","F16",MLX_FLOAT16,2,1,{7}},
+    {"t_bf16","BF16",MLX_BFLOAT16,2,3,{2,3,4}}, {"t_i64","I64",MLX_INT64,8,1,{5}},
+    {"t_i32","I32",MLX_INT32,4,2,{4,3}}, {"t_i16","I16",MLX_INT16,2,1,{9}},
+    {"t_i8","I8",MLX_INT8,1,2,{3,3}}, {"t_u64","U64",MLX_UINT64,8,2,{2,2}},
+    {"t_u32","U32",MLX_UINT32,4,1,{6}}, {"t_u16","U16",MLX_UINT16,2,0,{0}},
+    {"t_u8","U8",MLX_UINT8,1,1,{17}}, {"t_bool","BOOL",MLX_BOOL,1,1,{11}},
+    {"t_f8e4m3","F8_E4M3",MLX_UINT8,1,2,{2,8}}, {"t_f8e8m0","F8_E8M0",MLX_UINT8,1,1,{5}},
+    {"t_empty","F32",MLX_FLOAT32,4,2,{0,3}},
+};
+#define ST_COUNT (sizeof st_tensors/sizeof st_tensors[0])
+static void load_fixture(mlx_map_string_to_array *arrays,mlx_map_string_to_string *meta) {
+    char header[2048],path[96];
+    size_t h=0,offset=0;
+    h+=snprintf(header,sizeof header,"{\"__metadata__\":{\"format\":\"mlx\",\"note\":\"a \\\"quoted\\\" value\",\"empty\":\"\"}");
+    for(size_t k=0;k<ST_COUNT;k++){
+        const st_tensor *t=&st_tensors[k];
+        size_t nb=elem_count(t->dims,t->rank)*t->item;
+        h+=snprintf(header+h,sizeof header-h,",\"%s\":{\"dtype\":\"%s\",\"shape\":[",t->name,t->tag);
+        for(int i=0;i<t->rank;i++) h+=snprintf(header+h,sizeof header-h,"%s%d",i?",":"",t->dims[i]);
+        h+=snprintf(header+h,sizeof header-h,"],\"data_offsets\":[%zu,%zu]}",offset,offset+nb);
+        offset+=nb;
+    }
+    h+=snprintf(header+h,sizeof header-h,"}");
+    while(h%8) header[h++]=' ';
+    assert(h<sizeof header);
+    unsigned char *file=malloc(8+h+offset);
+    for(int b=0;b<8;b++) file[b]=(unsigned char)((uint64_t)h>>(8*b));
+    memcpy(file+8,header,h);
+    offset=0;
+    for(size_t k=0;k<ST_COUNT;k++){
+        const st_tensor *t=&st_tensors[k];
+        size_t n=elem_count(t->dims,t->rank);
+        fill_elements(file+8+h+offset,n,t->dt,t->item,k+1);
+        offset+=n*t->item;
+    }
+    temp_path(path,sizeof path,".safetensors");
+    write_file(path,file,8+h+offset);
+    free(file);
+    OK(mlx_load_safetensors(arrays,meta,path,load_s));
+    // Stock reads lazily through its open descriptor, so the name can go now.
+    OK(remove(path));
+}
+// One tensor of the fixture (param = index in st_tensors), into maps that already exist.
+static void f_load_safetensors(const row *r) {
+    mlx_map_string_to_array arrays=mlx_map_string_to_array_new();
+    mlx_map_string_to_string meta=mlx_map_string_to_string_new();
+    load_fixture(&arrays,&meta);
+    RUN(mlx_map_string_to_array_get(&y,arrays,st_tensors[r->param].name));
+    OK(mlx_map_string_to_array_free(arrays));
+    OK(mlx_map_string_to_string_free(meta));
+}
+typedef struct { const char *key,*value; int dt,rank,dims[3]; } map_entry;
+static int entry_order(const void *a,const void *b) {
+    return strcmp(((const map_entry *)a)->key,((const map_entry *)b)->key);
+}
+static int put_text(int32_t *out,int n,const char *text) {
+    out[n++]=(int32_t)strlen(text);
+    while(*text) out[n++]=(unsigned char)*text++;
+    return n;
+}
+// Both maps walked with their iterators into empty handles, encoded in key order (stock iterates
+// in hash order): counts and end codes, then each tensor's key, dtype and shape and each
+// metadata key and value.
+static void f_load_safetensors_maps(const row *r) {
+    mlx_map_string_to_array arrays={0};
+    mlx_map_string_to_string meta={0};
+    load_fixture(&arrays,&meta);
+    map_entry entries[32],metas[8];
+    int n_arrays=0,n_meta=0,rc,again;
+    const char *key=NULL,*value=NULL;
+    mlx_array v=mlx_array_new();
+    mlx_map_string_to_array_iterator ai=mlx_map_string_to_array_iterator_new(arrays);
+    while((rc=mlx_map_string_to_array_iterator_next(&key,&v,ai))==0){
+        assert(n_arrays<32);
+        map_entry *e=&entries[n_arrays++];
+        e->key=key; e->dt=mlx_array_dtype(v); e->rank=(int)mlx_array_ndim(v);
+        for(int i=0;i<e->rank && i<3;i++) e->dims[i]=mlx_array_dim(v,i);
+    }
+    again=mlx_map_string_to_array_iterator_next(&key,&v,ai);
+    OK(mlx_map_string_to_array_iterator_free(ai));
+    int32_t out[1024];
+    int n=0;
+    out[n++]=n_arrays; out[n++]=rc; out[n++]=again;
+    qsort(entries,n_arrays,sizeof entries[0],entry_order);
+    for(int k=0;k<n_arrays;k++){
+        n=put_text(out,n,entries[k].key);
+        out[n++]=entries[k].dt; out[n++]=entries[k].rank;
+        for(int i=0;i<entries[k].rank && i<3;i++) out[n++]=entries[k].dims[i];
+    }
+    mlx_map_string_to_string_iterator si=mlx_map_string_to_string_iterator_new(meta);
+    while((rc=mlx_map_string_to_string_iterator_next(&key,&value,si))==0){
+        assert(n_meta<8);
+        metas[n_meta].key=key; metas[n_meta++].value=value;
+    }
+    again=mlx_map_string_to_string_iterator_next(&key,&value,si);
+    OK(mlx_map_string_to_string_iterator_free(si));
+    out[n++]=n_meta; out[n++]=rc; out[n++]=again;
+    qsort(metas,n_meta,sizeof metas[0],entry_order);
+    for(int k=0;k<n_meta;k++){ n=put_text(out,n,metas[k].key); n=put_text(out,n,metas[k].value); }
+    assert(n<=1024);
+    emit_ints(r->id,out,n);
+    release(v);
+    OK(mlx_map_string_to_array_free(arrays));
+    OK(mlx_map_string_to_string_free(meta));
+}
+
+// .npy files (param = index in npy_cases): every descr stock reads (incl. big-endian and the
+// bfloat16 'V2'), fortran_order, a scalar, a version 2 header and stock's two-character skip,
+// which reads the shape "(2,3)" as (2,).
+typedef struct { const char *descr; mlx_dtype dt; int item; const char *shape; int count,version,fortran; } npy_case;
+static const npy_case npy_cases[]={
+    {"<f4",MLX_FLOAT32,4,"(3, 4)",12,1,0}, {"<f2",MLX_FLOAT16,2,"(5,)",5,1,0},
+    {"<V2",MLX_BFLOAT16,2,"(2, 3)",6,1,0}, {"<i8",MLX_INT64,8,"(4,)",4,1,0},
+    {"<i4",MLX_INT32,4,"(2, 2, 2)",8,1,0}, {"<i2",MLX_INT16,2,"(3,)",3,1,0},
+    {"|i1",MLX_INT8,1,"(7,)",7,1,0}, {"<u8",MLX_UINT64,8,"(3,)",3,1,0},
+    {"<u4",MLX_UINT32,4,"(5,)",5,1,0}, {"<u2",MLX_UINT16,2,"(2, 3)",6,1,0},
+    {"|u1",MLX_UINT8,1,"(9,)",9,1,0}, {"|b1",MLX_BOOL,1,"(6,)",6,1,0},
+    {">f4",MLX_FLOAT32,4,"(2, 3)",6,1,0}, {">i2",MLX_INT16,2,"(4,)",4,1,0},
+    {">V2",MLX_BFLOAT16,2,"(3,)",3,1,0}, {"<f4",MLX_FLOAT32,4,"(3, 4)",12,1,1},
+    {"<i4",MLX_INT32,4,"()",1,1,0}, {"<f4",MLX_FLOAT32,4,"(2, 5)",10,2,0},
+    {"<u2",MLX_UINT16,2,"(2,3)",6,1,0},
+};
+static void f_load_npy(const row *r) {
+    const npy_case *c=&npy_cases[r->param];
+    char header[256],path[96];
+    int h=snprintf(header,sizeof header,"{'descr': '%s', 'fortran_order': %s, 'shape': %s, }",
+                   c->descr,c->fortran?"True":"False",c->shape);
+    size_t prefix=c->version==1?10:12;
+    while((prefix+h+1)%64) header[h++]=' ';
+    header[h++]='\n';
+    size_t nb=(size_t)c->count*c->item;
+    unsigned char *file=malloc(prefix+h+nb);
+    memcpy(file,"\x93NUMPY",6);
+    file[6]=(unsigned char)c->version; file[7]=0;
+    for(size_t b=0;b<prefix-8;b++) file[8+b]=(unsigned char)(h>>(8*b));
+    memcpy(file+prefix,header,h);
+    unsigned char *data=file+prefix+h;
+    fill_elements(data,c->count,c->dt,c->item,100+r->param);
+    if(c->descr[0]=='>')
+        for(int i=0;i<c->count;i++)
+            for(int b=0;b<c->item/2;b++){
+                unsigned char t=data[i*c->item+b];
+                data[i*c->item+b]=data[i*c->item+c->item-1-b];
+                data[i*c->item+c->item-1-b]=t;
+            }
+    temp_path(path,sizeof path,".npy");
+    write_file(path,file,prefix+h+nb);
+    free(file);
+    RUN(mlx_load(&y,path,load_s));
+    OK(remove(path));
+}
+
 #include "values.h"
 
 // Runtime invariants on both providers: asserts only. GPU names, handles and allocation counters
@@ -2688,6 +2886,7 @@ int main(void) {
     OK(qs_ext_set_math_order(PARITY_NATIVE_ORDER));
 #endif
     s=mlx_default_gpu_stream_new();
+    load_s=mlx_default_cpu_stream_new();
     y=mlx_array_new();
     mlx_set_error_handler(report_error,NULL,NULL);
     host_bit_checks();
@@ -2695,6 +2894,7 @@ int main(void) {
     memory_checks();
     #include "cases.inc"
     fprintf(stderr,"CASES END\n");
+    OK(mlx_stream_free(load_s));
     OK(mlx_stream_free(s));
     return 0;
 }
