@@ -301,8 +301,23 @@ test "quickpack.manifest: shorthand specs (Metal and rejected AMD shortcuts) and
     try std.testing.expect(d_metal_def.ref_from_default);
     try std.testing.expect(std.mem.indexOf(u8, d_metal_def.build_cmd.?, "zig build quickmetal -Doptimize=ReleaseFast") != null);
     const ep_metal = d_metal_def.resolveEntrypoint("metal").?;
-    try std.testing.expectEqualStrings("zig-out/lib/libquickmetal.dylib", ep_metal.library);
+    try std.testing.expectEqualStrings("zig-out/lib/libquickmetal{ext}", ep_metal.library);
     try std.testing.expectEqualStrings("qs_backend_plugin_init_v3", ep_metal.symbol.?);
+    const ep_metal_macos = try manifest.resolveLibraryPathAlloc(std.testing.allocator, ep_metal.library, "macos");
+    defer std.testing.allocator.free(ep_metal_macos);
+    try std.testing.expectEqualStrings("zig-out/lib/libquickmetal.dylib", ep_metal_macos);
+    const ep_metal_linux = try manifest.resolveLibraryPathAlloc(std.testing.allocator, ep_metal.library, "linux");
+    defer std.testing.allocator.free(ep_metal_linux);
+    try std.testing.expectEqualStrings("zig-out/lib/libquickmetal.so", ep_metal_linux);
+    const ep_metal_win = try manifest.resolveLibraryPathAlloc(std.testing.allocator, ep_metal.library, "windows");
+    defer std.testing.allocator.free(ep_metal_win);
+    try std.testing.expectEqualStrings("zig-out/lib/libquickmetal.dll", ep_metal_win);
+    if (try fetcher.selectExpectedBuiltLibraryRelAlloc(std.testing.allocator, &d_metal_def, null, "metal")) |built_rel| {
+        defer std.testing.allocator.free(built_rel);
+        const want_metal = try std.fmt.allocPrint(std.testing.allocator, "zig-out/lib/libquickmetal{s}", .{@import("builtin").target.dynamicLibSuffix()});
+        defer std.testing.allocator.free(want_metal);
+        try std.testing.expectEqualStrings(want_metal, built_rel);
+    } else return error.TestUnexpectedResult;
     try std.testing.expectEqual(manifest.metal_backend_files.len, d_metal_def.files.items.len);
     for (d_metal_def.files.items) |f| {
         try std.testing.expect(!std.mem.eql(u8, f, "packages/quickpack"));

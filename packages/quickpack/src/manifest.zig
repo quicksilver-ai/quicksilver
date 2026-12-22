@@ -364,6 +364,21 @@ pub fn isSafeGitUrl(u: []const u8) bool {
         std.mem.startsWith(u8, u, "git@");
 }
 
+/// Returns the dynamic library suffix for `os_name` (via `backend_catalog.dynamicLibSuffixForOsName`)
+/// or the host OS (`builtin.target.dynamicLibSuffix()`) when `os_name` is `null` (#787).
+pub fn dynamicLibSuffixForOs(os_name: ?[]const u8) []const u8 {
+    if (os_name) |os| {
+        if (backend_catalog.dynamicLibSuffixForOsName(os)) |ext| return ext;
+    }
+    return builtin.target.dynamicLibSuffix();
+}
+
+/// Expands the single `{ext}` host-suffix placeholder (`backend_catalog.LIB_EXT_PLACEHOLDER`)
+/// in an entrypoint `library:` path using `dynamicLibSuffixForOs(os_name)` (#787).
+pub fn resolveLibraryPathAlloc(a: Allocator, raw: []const u8, os_name: ?[]const u8) Allocator.Error![]u8 {
+    return std.mem.replaceOwned(u8, a, raw, backend_catalog.LIB_EXT_PLACEHOLDER, dynamicLibSuffixForOs(os_name));
+}
+
 // ── Per-Endpoint Module Entrypoints ──────────────────────────────────────────
 
 pub const EntrypointSpec = struct {
@@ -381,6 +396,23 @@ pub const EntrypointSpec = struct {
 
     pub fn clone(self: *const EntrypointSpec, a: Allocator) !EntrypointSpec {
         const lib_d = try a.dupe(u8, self.library);
+        errdefer a.free(lib_d);
+        const sym_d = if (self.symbol) |s| try a.dupe(u8, s) else null;
+        errdefer if (sym_d) |s| a.free(s);
+        const shut_d = if (self.shutdown_symbol) |s| try a.dupe(u8, s) else null;
+        errdefer if (shut_d) |s| a.free(s);
+        const build_d = if (self.build) |b| try a.dupe(u8, b) else null;
+        return .{
+            .library = lib_d,
+            .symbol = sym_d,
+            .shutdown_symbol = shut_d,
+            .build = build_d,
+        };
+    }
+
+    /// Clones the entrypoint and expands `{ext}` in `library` for `os_name` (or host OS when `null`).
+    pub fn cloneResolved(self: *const EntrypointSpec, a: Allocator, os_name: ?[]const u8) !EntrypointSpec {
+        const lib_d = try resolveLibraryPathAlloc(a, self.library, os_name);
         errdefer a.free(lib_d);
         const sym_d = if (self.symbol) |s| try a.dupe(u8, s) else null;
         errdefer if (sym_d) |s| a.free(s);
@@ -1649,9 +1681,9 @@ pub fn parseShorthandSpec(
             }
             const ep = try a.dupe(u8, entry.shorthand);
             errdefer a.free(ep);
-            const lib = try std.fmt.allocPrint(a, "zig-out/lib/{s}.dylib", .{entry.lib_stem});
+            const lib = try std.fmt.allocPrint(a, "zig-out/lib/{s}{s}", .{ entry.lib_stem, backend_catalog.LIB_EXT_PLACEHOLDER });
             errdefer a.free(lib);
-            const symbol = try a.dupe(u8, "qs_backend_plugin_init_v3");
+            const symbol = try a.dupe(u8, backend_catalog.PLUGIN_INIT_SYMBOL);
             errdefer a.free(symbol);
             try dep.entrypoints.put(a, ep, .{ .library = lib, .symbol = symbol });
         }

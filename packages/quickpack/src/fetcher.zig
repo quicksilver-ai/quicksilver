@@ -1272,19 +1272,23 @@ pub fn selectBuildCommand(
     };
 }
 
-/// Returns the relative library path (within the installed package directory)
-/// expected from an approved backend build, using the canonical dependency
-/// entrypoint selector (`manifest.resolveDepEntrypoint`).
-pub fn selectExpectedBuiltLibraryRel(
+/// Returns the host-resolved relative library path (within the installed package directory)
+/// expected from an approved backend build, using the canonical dependency entrypoint selector
+/// (`manifest.resolveDepEntrypoint`) and `{ext}` expansion (`manifest.resolveLibraryPathAlloc`).
+pub fn selectExpectedBuiltLibraryRelAlloc(
+    allocator: Allocator,
     dep: *const manifest.DepSpec,
     pkg_manifest: ?*const manifest.Manifest,
     active_endpoint: []const u8,
-) ?[]const u8 {
+) Allocator.Error!?[]u8 {
     const ep = manifest.resolveDepEntrypoint(dep, pkg_manifest, active_endpoint) orelse return null;
+    const resolved = try manifest.resolveLibraryPathAlloc(allocator, ep.library, null);
+    errdefer allocator.free(resolved);
     const suffix = builtin.target.dynamicLibSuffix();
-    if (manifest.isSafeRelPath(ep.library) and std.mem.endsWith(u8, ep.library, suffix)) {
-        return ep.library;
+    if (manifest.isSafeRelPath(resolved) and std.mem.endsWith(u8, resolved, suffix)) {
+        return resolved;
     }
+    allocator.free(resolved);
     return null;
 }
 
@@ -2814,7 +2818,8 @@ pub fn installDepWithOptions(
         var built_library: ?[]u8 = null;
         defer if (built_library) |path| allocator.free(path);
         if (ran_build and options.enforce_approval and dep.kind == .backend) {
-            if (selectExpectedBuiltLibraryRel(dep, effective_pkg_manifest, active_endpoint)) |lib_rel| {
+            if (try selectExpectedBuiltLibraryRelAlloc(allocator, dep, effective_pkg_manifest, active_endpoint)) |lib_rel| {
+                defer allocator.free(lib_rel);
                 built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, lib_rel });
             }
         }
