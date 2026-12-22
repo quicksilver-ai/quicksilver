@@ -852,14 +852,11 @@ pub const WrapCache = struct {
         dims: []const i32,
         dtype: DType,
     ) Error!Tensor {
-        var t = try Tensor.initContiguous(null, 0, null, dims, dtype);
+        const t = try Tensor.initContiguous(null, 0, null, dims, dtype);
         const nb = t.nbytes();
         const view = try self.wrapExternal(dev, data_ptr, nb);
-        t.mtl_buf = view.mtl_buf;
-        t.byte_offset = view.byte_offset;
-        t.host_ptr = @ptrCast(@constCast(data_ptr));
-        t.owner = view.owner;
-        return t;
+        const page_base: [*]u8 = @ptrFromInt(@intFromPtr(data_ptr) - view.byte_offset);
+        return t.rebindBuffer(view.mtl_buf, page_base, view.byte_offset, view.owner);
     }
 
     /// Wrap a small CPU-immutable read-only metadata tensor (`1..4096 B`) using inline `setBytes`
@@ -871,18 +868,15 @@ pub const WrapCache = struct {
         dims: []const i32,
         dtype: DType,
     ) Error!Tensor {
-        var t = try Tensor.initContiguous(null, 0, null, dims, dtype);
+        const t = try Tensor.initContiguous(null, 0, null, dims, dtype);
         const nb = t.nbytes();
         if (nb > 0 and nb <= types.MAX_INLINE_BYTES) {
-            t.inline_ptr = data_ptr;
-            return t;
+            const p: [*]const u8 = @ptrCast(data_ptr);
+            return t.withInline(p[0..nb]);
         }
         const view = try self.wrapExternal(dev, data_ptr, nb);
-        t.mtl_buf = view.mtl_buf;
-        t.byte_offset = view.byte_offset;
-        t.host_ptr = @ptrCast(@constCast(data_ptr));
-        t.owner = view.owner;
-        return t;
+        const page_base: [*]u8 = @ptrFromInt(@intFromPtr(data_ptr) - view.byte_offset);
+        return t.rebindBuffer(view.mtl_buf, page_base, view.byte_offset, view.owner);
     }
 
     /// Evict and release EVERY cached wrapper (active or retired) whose page span overlaps

@@ -54,7 +54,7 @@ pub fn checkTensor(t: qs.Tensor, expected_dtype: qs.DType, min_elems: u64) qs.Er
     if (layout != .row_contiguous) return qs.Error.InvalidShape;
     const elems = qs.op_contract.checkedElemCount(f) catch return qs.Error.InvalidShape;
     if (elems < min_elems) return qs.Error.InvalidShape;
-    if (min_elems > 0 and t.mtl_buf == null and t.inline_ptr == null) return qs.Error.InvalidShape;
+    if (min_elems > 0 and t.mtlBuf() == null and t.inlinePtr() == null) return qs.Error.InvalidShape;
 }
 
 /// Fail-closed pre-dispatch validators for all 27 Wave 2A KGDAG model-op dispatchers.

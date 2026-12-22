@@ -99,14 +99,14 @@ pub const SlotBinding = struct {
         const rel_span = t.relativeByteSpan();
         const span_back: usize = if (rel_span) |rs| rs.back else 0;
         const span_len: usize = if (rel_span) |rs| rs.len else t.nbytes();
-        if (t.patch_id) |pid| {
-            if (t.mtl_buf == null and t.inline_ptr == null) return Error.InvalidShape;
+        if (t.patchId()) |pid| {
+            if (t.mtlBuf() == null and t.inlineBytes() == null) return Error.InvalidShape;
             return .{
                 .slot = slot,
                 .kind = .patch_tensor,
                 .is_write = is_write,
                 .bind_buf = null,
-                .offset_or_len = t.patch_rel_offset,
+                .offset_or_len = t.patchRelOffset(),
                 .patch_id = pid,
                 .host_lo = 0,
                 .host_hi = 0,
@@ -114,14 +114,14 @@ pub const SlotBinding = struct {
                 .span_len = span_len,
             };
         }
-        const mb = t.mtl_buf orelse return Error.InvalidShape;
+        const mb = t.mtlBuf() orelse return Error.InvalidShape;
         const hrange = t.hostByteSpan();
         return .{
             .slot = slot,
             .kind = .buffer,
             .is_write = is_write,
             .bind_buf = mb,
-            .offset_or_len = t.byte_offset,
+            .offset_or_len = t.byteOffset(),
             .host_lo = if (hrange) |hr| hr.lo else 0,
             .host_hi = if (hrange) |hr| hr.hi else 0,
             .span_back = span_back,
@@ -144,26 +144,28 @@ pub const SlotBinding = struct {
     }
 
     /// Computes the absolute host byte range for a `.patch_tensor` binding given its `live`
-    /// patch `Tensor`, using the binding's relative offset and relative view span.
-    pub fn patchHostRange(self: SlotBinding, live: Tensor) ?types.HostByteRange {
-        const hp = live.host_ptr orelse return null;
+    /// patch `Tensor`, using `Tensor.advanceBytes` for checked offset/pointer arithmetic.
+    /// Returns `null` when `live` has no `host_ptr` (`.none`, `.patch_only`, `.inline_*`, or
+    /// discrete buffer) to preserve the scheduler's whole-patch fallback.
+    pub fn patchHostRange(self: SlotBinding, live: Tensor) Error!?types.HostByteRange {
+        if (live.hostPtr() == null) return null;
+        const advanced = try live.advanceBytes(self.offset_or_len);
         if (self.span_len > 0) {
-            const view_ptr = @intFromPtr(hp) +| self.offset_or_len;
+            const hp = advanced.hostPtr() orelse return null;
+            const view_ptr = @intFromPtr(hp);
             const lo = view_ptr -| self.span_back;
             const hi = view_ptr +| (self.span_len -| self.span_back);
             return if (hi > lo) .{ .lo = lo, .hi = hi } else null;
         }
-        return live.hostByteSpan();
+        return advanced.hostByteSpan();
     }
 
-    /// Turns a `.patch_tensor` binding into a `.buffer` binding at `live.mtl_buf`,
-    /// `live.byte_offset + rel`, and host range `[live.host_ptr + rel - span_back, +span_len)`.
+    /// Turns a `.patch_tensor` binding into a `.buffer` binding via `Tensor.advanceBytes`.
     pub fn resolvePatch(self: *SlotBinding, live: Tensor) Error!void {
         std.debug.assert(self.kind == .patch_tensor);
-        const mb = live.mtl_buf orelse return Error.InvalidShape;
-        const rel = self.offset_or_len;
-        const new_off = std.math.add(usize, live.byte_offset, rel) catch return Error.InvalidShape;
-        const hrange = self.patchHostRange(live);
+        const advanced = try live.advanceBytes(self.offset_or_len);
+        const mb = advanced.mtlBuf() orelse return Error.InvalidShape;
+        const hrange = try self.patchHostRange(live);
         if (self.span_len == 0) {
             if (live.relativeByteSpan()) |rs| {
                 self.span_back = rs.back;
@@ -172,10 +174,32 @@ pub const SlotBinding = struct {
         }
         self.kind = .buffer;
         self.bind_buf = mb;
-        self.offset_or_len = new_off;
+        self.offset_or_len = advanced.byteOffset();
         self.patch_id = 0;
         self.host_lo = if (hrange) |hr| hr.lo else 0;
         self.host_hi = if (hrange) |hr| hr.hi else 0;
+    }
+
+    /// Re-anchors an inner `.patch_tensor` binding onto an outer patched `Tensor` during nested
+    /// replay recording (`#1155`): advances `outer` via `advanceForReplay`, records the outer
+    /// `patch_id` and combined `patchRelOffset()`, and preserves `inner.span_back`/`inner.span_len`.
+    pub fn reanchorNestedPatch(inner: SlotBinding, outer: Tensor) Error!SlotBinding {
+        std.debug.assert(inner.kind == .patch_tensor);
+        const advanced = try outer.advanceForReplay(inner.offset_or_len, inner.span_len);
+        const outer_pid = advanced.patchId() orelse return Error.InvalidShape;
+        if (advanced.mtlBuf() == null and advanced.inlineBytes() == null) return Error.InvalidShape;
+        return .{
+            .slot = inner.slot,
+            .kind = .patch_tensor,
+            .is_write = inner.is_write,
+            .bind_buf = null,
+            .offset_or_len = advanced.patchRelOffset(),
+            .patch_id = outer_pid,
+            .host_lo = 0,
+            .host_hi = 0,
+            .span_back = inner.span_back,
+            .span_len = inner.span_len,
+        };
     }
 
     /// Moves a `.buffer` binding from `from` to `to`, shifting offset and host range together.
@@ -460,17 +484,16 @@ pub const ReplayGraph = struct {
 
         fn bindTensorAccess(self: *CmdBuilder, slot: u8, t: Tensor, is_write: bool) Error!void {
             if (self.binding_count == std.math.maxInt(u8)) return Error.BufferSlotOverflow;
-            if (t.patch_id != null or t.mtl_buf != null) {
+            if (t.patchId() != null or t.mtlBuf() != null) {
                 const sb = try SlotBinding.fromTensor(slot, is_write, t);
                 self.graph.bindings.append(self.graph.allocator, sb) catch return Error.OutOfMemory;
                 self.binding_count += 1;
                 return;
             }
-            if (t.inline_ptr) |p| {
+            if (t.inlineBytes()) |ib| {
                 const nb = t.nbytes();
-                if (nb == 0 or nb > types.MAX_INLINE_BYTES) return Error.InvalidShape;
-                const bytes: [*]const u8 = @ptrCast(p);
-                return self.bindBytes(slot, bytes[0..nb]);
+                if (nb == 0 or nb > types.MAX_INLINE_BYTES or nb > ib.len) return Error.InvalidShape;
+                return self.bindBytes(slot, ib[0..nb]);
             }
             return Error.InvalidShape;
         }
@@ -629,7 +652,7 @@ pub const ReplayGraph = struct {
         const prefix_max_hi = self.sched_ext_prefix_max_hi.items;
 
         for (0..n_live) |i| {
-            const bi = patch_tensors[i].mtl_buf;
+            const bi = patch_tensors[i].mtlBuf();
             const ri = if (i < n_cached) cached_spans[i] else patch_tensors[i].hostByteSpan();
             if (bi == null and ri == null) continue;
 
@@ -640,7 +663,7 @@ pub const ReplayGraph = struct {
             for (i + 1..n_live) |j| {
                 const wj: bool = if (j < n_sched) self.sched_patch_written.items[j] else true;
                 if (!wi and !wj) continue;
-                const bj = patch_tensors[j].mtl_buf;
+                const bj = patch_tensors[j].mtlBuf();
                 const rj = if (j < n_cached) cached_spans[j] else patch_tensors[j].hostByteSpan();
 
                 if (check_metal and bi != null and bj != null and bi.? != bj.?) {
@@ -719,8 +742,8 @@ pub const ReplayGraph = struct {
         if (enc.raw != null) {
             for (patch_tensors) |pt| {
                 if (pt.owner) |own| {
-                    try enc.addHoldForBuf(own, pt.mtl_buf);
-                } else if (pt.mtl_buf) |mb| {
+                    try enc.addHoldForBuf(own, pt.mtlBuf());
+                } else if (pt.mtlBuf()) |mb| {
                     enc.recordUnboundBufForDebug(mb);
                 }
             }
@@ -745,11 +768,11 @@ pub const ReplayGraph = struct {
                 var c_patches: [512]hal.ReplayPatchTensor = undefined;
                 var all_buf_patches = true;
                 for (patch_tensors, 0..) |pt, i| {
-                    if (pt.mtl_buf == null) {
+                    const mb = pt.mtlBuf() orelse {
                         all_buf_patches = false;
                         break;
-                    }
-                    c_patches[i] = .{ .mtl_buf = pt.mtl_buf, .byte_offset = pt.byte_offset };
+                    };
+                    c_patches[i] = .{ .mtl_buf = mb, .byte_offset = pt.byteOffset() };
                 }
                 if (all_buf_patches) {
                     enc.prepareDirectRawEncode();
@@ -834,25 +857,19 @@ pub const ReplayGraph = struct {
                         },
                         .patch_tensor => {
                             if (b.patch_id >= patch_tensors.len) return Error.InvalidShape;
-                            var pt = patch_tensors[b.patch_id];
-                            if (b.offset_or_len > 0) {
-                                if (pt.mtl_buf != null) {
-                                    pt.byte_offset += b.offset_or_len;
-                                } else if (pt.inline_ptr) |ip| {
-                                    const p: [*]const u8 = @ptrCast(ip);
-                                    pt.inline_ptr = @ptrCast(p + b.offset_or_len);
-                                }
-                            }
-                            if (pt.mtl_buf) |mb| {
+                            const pt = try patch_tensors[b.patch_id].advanceForReplay(b.offset_or_len, b.span_len);
+                            if (pt.mtlBuf()) |mb| {
                                 resolved_buf = mb;
-                                resolved_off = pt.byte_offset;
-                            } else {
+                                resolved_off = pt.byteOffset();
+                            } else if (pt.inlineBytes()) |ib| {
                                 if (run_len > 0) {
                                     try set_bufs_fn(raw_enc, &run_bufs, &run_offs, run_start, run_len);
                                     run_len = 0;
                                 }
-                                try enc.setTensor(pt, b.slot);
+                                try enc.setBytes(ib.ptr, ib.len, b.slot);
                                 continue;
+                            } else {
+                                return Error.InvalidShape;
                             }
                         },
                     }
@@ -877,7 +894,7 @@ pub const ReplayGraph = struct {
             } else if (enc.recorder != null) {
                 for (self.bindings.items[start..end]) |b| {
                     switch (b.kind) {
-                        .buffer => try enc.stageSlotBindingFromReplay(b),
+                        .buffer => try enc.stageSlotBindingFromReplay(b, false),
                         .inline_bytes => {
                             const slice = self.bytes_pool.items[b.bytes_pool_off .. b.bytes_pool_off + b.offset_or_len];
                             try enc.setBytes(slice.ptr, slice.len, b.slot);
@@ -885,34 +902,19 @@ pub const ReplayGraph = struct {
                         .patch_tensor => {
                             if (b.patch_id >= patch_tensors.len) return Error.InvalidShape;
                             const pt = patch_tensors[b.patch_id];
-                            if (pt.patch_id != null) {
-                                var outer_pt = pt;
-                                if (b.offset_or_len > 0) {
-                                    outer_pt.byte_offset += b.offset_or_len;
-                                    if (outer_pt.host_ptr) |hp| {
-                                        outer_pt.host_ptr = @ptrCast(@as([*]u8, @ptrCast(hp)) + b.offset_or_len);
-                                    }
-                                }
-                                if (b.is_write)
-                                    try enc.setTensor(outer_pt, b.slot)
-                                else
-                                    try enc.setTensorReadOnly(outer_pt, b.slot);
-                            } else if (pt.mtl_buf != null) {
+                            if (pt.patchId() != null) {
+                                const reanchored = try SlotBinding.reanchorNestedPatch(b, pt);
+                                try enc.stageSlotBindingFromReplay(reanchored, pt.inlineBytes() != null);
+                            } else if (pt.mtlBuf() != null) {
                                 var resolved = b;
                                 try resolved.resolvePatch(pt);
-                                try enc.stageSlotBindingFromReplay(resolved);
+                                try enc.stageSlotBindingFromReplay(resolved, false);
+                            } else if (pt.inlineBytes() != null) {
+                                const advanced = try pt.advanceForReplay(b.offset_or_len, b.span_len);
+                                const ib = advanced.inlineBytes().?;
+                                try enc.setBytes(ib.ptr, ib.len, b.slot);
                             } else {
-                                var inline_pt = pt;
-                                if (b.offset_or_len > 0) {
-                                    if (inline_pt.inline_ptr) |ip| {
-                                        const p: [*]const u8 = @ptrCast(ip);
-                                        inline_pt.inline_ptr = @ptrCast(p + b.offset_or_len);
-                                    }
-                                }
-                                if (b.is_write)
-                                    try enc.setTensor(inline_pt, b.slot)
-                                else
-                                    try enc.setTensorReadOnly(inline_pt, b.slot);
+                                return Error.InvalidShape;
                             }
                         },
                     }
@@ -927,16 +929,14 @@ pub const ReplayGraph = struct {
                         },
                         .patch_tensor => {
                             if (b.patch_id >= patch_tensors.len) return Error.InvalidShape;
-                            var pt = patch_tensors[b.patch_id];
-                            if (b.offset_or_len > 0) {
-                                if (pt.mtl_buf != null) {
-                                    pt.byte_offset += b.offset_or_len;
-                                } else if (pt.inline_ptr) |ip| {
-                                    const p: [*]const u8 = @ptrCast(ip);
-                                    pt.inline_ptr = @ptrCast(p + b.offset_or_len);
-                                }
+                            const pt = try patch_tensors[b.patch_id].advanceForReplay(b.offset_or_len, b.span_len);
+                            if (pt.mtlBuf()) |mb| {
+                                try enc.setBufferFromReplay(mb, pt.byteOffset(), b.slot);
+                            } else if (pt.inlineBytes()) |ib| {
+                                try enc.setBytes(ib.ptr, ib.len, b.slot);
+                            } else {
+                                return Error.InvalidShape;
                             }
-                            try enc.setTensor(pt, b.slot);
                         },
                     }
                 }
@@ -1053,7 +1053,7 @@ pub const ReplayGraph = struct {
             nodes.ensureTotalCapacity(a_mem, in_count + bindings.len) catch return Error.OutOfMemory;
             for (0..in_count) |pi| {
                 const pb: ?*anyopaque = if (pi < patches.len) blk: {
-                    const raw = patches[pi].mtl_buf;
+                    const raw = patches[pi].mtlBuf();
                     break :blk if (raw != null and raw.? != cap_raw) raw else null;
                 } else null;
                 nodes.appendAssumeCapacity(.{
@@ -1086,7 +1086,7 @@ pub const ReplayGraph = struct {
                             }
                         }
                         const hrange: ?types.HostByteRange = if (b.patch_id < patches.len)
-                            b.patchHostRange(patches[b.patch_id])
+                            try b.patchHostRange(patches[b.patch_id])
                         else
                             null;
                         if (hrange) |hr| {
@@ -1415,21 +1415,22 @@ pub const ReplayGraph = struct {
                 },
                 .patch_tensor => {
                     if (b.patch_id >= patch_tensors.len) return Error.InvalidShape;
-                    const pt = patch_tensors[b.patch_id];
-                    if (pt.mtl_buf) |mb| {
-                        const off = pt.byte_offset + b.offset_or_len;
+                    const base_pt = patch_tensors[b.patch_id];
+                    const pt = try base_pt.advanceForReplay(b.offset_or_len, b.span_len);
+                    if (pt.mtlBuf()) |mb| {
+                        const off = pt.byteOffset();
                         const span_back: usize = if (b.span_len > 0)
                             b.span_back
-                        else if (pt.relativeByteSpan()) |rs|
+                        else if (base_pt.relativeByteSpan()) |rs|
                             rs.back
                         else
                             0;
                         const span_len: usize = if (b.span_len > 0)
                             b.span_len
-                        else if (pt.relativeByteSpan()) |rs|
+                        else if (base_pt.relativeByteSpan()) |rs|
                             rs.len
                         else
-                            pt.nbytes();
+                            base_pt.nbytes();
                         vbinds[n_vbinds] = .{
                             .mtl_buf = mb,
                             .span_start = off -| span_back,
@@ -1470,19 +1471,11 @@ pub const ReplayGraph = struct {
                     try iso_enc.setBytes(slice.ptr, slice.len, b.slot);
                 },
                 .patch_tensor => {
-                    var pt = patch_tensors[b.patch_id];
-                    if (b.offset_or_len > 0) {
-                        if (pt.mtl_buf != null) {
-                            pt.byte_offset += b.offset_or_len;
-                        } else if (pt.inline_ptr) |ip| {
-                            const p: [*]const u8 = @ptrCast(ip);
-                            pt.inline_ptr = @ptrCast(p + b.offset_or_len);
-                        }
-                    }
-                    if (pt.mtl_buf) |mb| {
-                        try iso_enc.setBufferFromReplay(mb, pt.byte_offset, b.slot);
-                    } else if (pt.inline_ptr) |ip| {
-                        try iso_enc.setBytes(ip, pt.nbytes(), b.slot);
+                    const pt = try patch_tensors[b.patch_id].advanceForReplay(b.offset_or_len, b.span_len);
+                    if (pt.mtlBuf()) |mb| {
+                        try iso_enc.setBufferFromReplay(mb, pt.byteOffset(), b.slot);
+                    } else if (pt.inlineBytes()) |ib| {
+                        try iso_enc.setBytes(ib.ptr, ib.len, b.slot);
                     } else {
                         return Error.InvalidShape;
                     }
@@ -1711,8 +1704,8 @@ pub const ReplayGraph = struct {
             }
         }
         for (out_specs) |os| {
-            if (os.mtl_buf == cap_raw) {
-                const ai = findArenaAlloc(allocs, os.byte_offset) orelse return Error.InvalidShape;
+            if (os.mtlBuf() == cap_raw) {
+                const ai = findArenaAlloc(allocs, os.byteOffset()) orelse return Error.InvalidShape;
                 allocs[ai].used = true;
                 if (allocs[ai].first_cmd == std.math.maxInt(u32)) allocs[ai].first_cmd = 0;
                 allocs[ai].last_cmd = std.math.maxInt(u32);
@@ -1798,12 +1791,11 @@ pub const ReplayGraph = struct {
             }
         }
         for (out_specs) |*os| {
-            if (os.mtl_buf == cap_raw) {
-                const ai = findArenaAlloc(allocs, os.byte_offset) orelse return Error.InvalidShape;
-                const delta = os.byte_offset - allocs[ai].old_off;
-                os.mtl_buf = dst_raw;
-                os.byte_offset = allocs[ai].new_off + delta;
-                os.host_ptr = if (dst_ptr) |p| p + os.byte_offset else null;
+            if (os.mtlBuf() == cap_raw) {
+                const ai = findArenaAlloc(allocs, os.byteOffset()) orelse return Error.InvalidShape;
+                const delta = os.byteOffset() - allocs[ai].old_off;
+                const new_off = std.math.add(usize, allocs[ai].new_off, delta) catch return Error.InvalidShape;
+                os.* = try os.rebindBuffer(dst_raw, dst_ptr, new_off, os.owner);
             }
         }
         return compacted_hw;

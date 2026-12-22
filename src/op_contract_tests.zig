@@ -333,7 +333,7 @@ test "op_contract E01 (A5): rmsNormResidual refuses strided weight and forbidden
         const x_off = makeBufTensor(0x10000, 128, &.{ 2, 8 }, .bfloat16);
         try qs.ext.llm.rmsNormResidual(dev, &cache, &enc, x_off, residual, null, x_out, normed, 1e-5);
         try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
-        try std.testing.expectEqual(x_off.mtl_buf, CountingMock.bound_bufs[2]);
+        try std.testing.expectEqual(x_off.mtlBuf(), CountingMock.bound_bufs[2]);
         try std.testing.expectEqual(@as(usize, 128), CountingMock.bound_buf_offsets[2]);
     }
     {
@@ -1342,8 +1342,7 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
     try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
     try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
-    var bad_big_in = big_in;
-    bad_big_in.byte_offset = std.math.maxInt(u64) - 16;
+    const bad_big_in = try big_in.rebindBuffer(big_in.mtlBuf().?, null, std.math.maxInt(u64) - 16, big_in.owner);
     CountingMock.resetCounts();
     try std.testing.expectError(
         Error.InvalidShape,

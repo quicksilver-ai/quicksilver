@@ -122,7 +122,7 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
         errdefer cb.release();
         var enc = try cb.beginComputeConcurrent();
         try enc.bindPipeline(test_ticket, pso);
-        try enc.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, out_op.tensor.byte_offset, 0);
+        try enc.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, out_op.tensor.byteOffset(), 0);
         const seed: u32 = 0x1000;
         try enc.setBytes(@ptrCast(&seed), @sizeOf(u32), 1);
         try enc.launchThreads(test_ticket, .{ 64, 1, 1 }, .{ 64, 1, 1 });

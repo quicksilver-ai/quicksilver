@@ -367,7 +367,7 @@ fn dispatchFusedGateUpImpl(
         comptime std.debug.assert(@sizeOf(kg_llm.GateUpParams) == 16);
         // The shared dispatch maps flattened rows to CUDA grid.y.
         if (v.dims.M > 65535) return Error.UnsupportedOperation;
-        if (gate_up.mtl_buf == null or out.mtl_buf == null) return Error.UnsupportedOperation;
+        if (gate_up.mtlBuf() == null or out.mtlBuf() == null) return Error.UnsupportedOperation;
     }
     const params: kg_llm.GateUpParams = .{ .M = v.dims.M, .I = v.dims.I, .mode = @backingInt(kind), ._pad = 0 };
     const pso = try getGroupLlmTranscendentalPso(dev, cache, fused_gate_up_contract.kernels.get(v.route)[0]);

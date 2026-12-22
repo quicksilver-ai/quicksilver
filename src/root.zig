@@ -280,6 +280,7 @@ pub const Context = struct {
 };
 
 test {
+    _ = types;
     _ = plugin_boundary;
     _ = mlx_nax_qmm;
     _ = mlx_nax_gemm;
