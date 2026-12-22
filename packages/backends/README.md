@@ -1,6 +1,6 @@
 # Backend plugin packages
 
-**Status:** package overview for quicksilver-ai/quicksilver main, checked against 994d1177 on 2026-12-22. "We" is the Quicksilver maintainers.
+**Status:** package overview for quicksilver-ai/quicksilver main, checked against 994d1177 on 2026-12-22. We checked the Packages table, its intro sentence and the diagram's run band against d19347a2 on 2026-12-22. "We" is the Quicksilver maintainers.
 
 A backend is the code that drives one GPU API, such as Apple Metal or NVIDIA CUDA. A backend plugin is a shared library that gives the runtime one backend at run time. The runtime loads it, checks it and then calls it through one table of functions, the vtable. Each package in this directory holds the entry file and the `quickpack.yaml` manifest of one in-tree backend plugin. The backend code itself is in `src/backend/`.
 
@@ -10,14 +10,14 @@ A backend is the code that drives one GPU API, such as Apple Metal or NVIDIA CUD
 
 ## Packages
 
-The [backend status](../../docs/ARCHITECTURE.md#backend-status) table owns the status column. The [project scope](../../docs/EPIC.md#scope) says which backends are active.
+The [backend status](../../docs/ARCHITECTURE.md#backend-status) table gives each backend's status. The [project scope](../../docs/EPIC.md#scope) says which backends are active.
 
-| Package | Backend kind | qpk endpoint | README |
+| Package | Backend kind | qpk shorthand | README |
 | --- | --- | --- | --- |
-| `quickmetal` | `metal` | `metal` | [QuickMetal](quickmetal/README.md) |
-| `quickcuda` | `cuda` | `cuda` | [QuickCUDA](quickcuda/README.md) |
-| `quickrdna4` | `rdna4_hsa` | `rdna4` | [QuickRDNA4](quickrdna4/README.md) |
-| `quickhip` | `hip` | `hip` | [QuickHIP](quickhip/README.md) |
+| `quickmetal` | `metal` | `backend:metal` | [QuickMetal](quickmetal/README.md) |
+| `quickcuda` | `cuda` | `backend:cuda` | [QuickCUDA](quickcuda/README.md) |
+| `quickrdna4` | `rdna4_hsa` | `backend:rdna4` | [QuickRDNA4](quickrdna4/README.md) |
+| `quickhip` | `hip` | `backend:hip` | [QuickHIP](quickhip/README.md) |
 
 Each package has a build step with the package name: run `zig build <package> -Doptimize=ReleaseFast` from the repository root. It writes `zig-out/lib/lib<package>` with the shared library suffix of the target, `.dylib` on macOS and `.so` on Linux. `zig build backends` builds every backend plugin.
 
