@@ -72,13 +72,7 @@ fi
   cd "$TMP/hash-consumer"
   ZIG_LOCAL_CACHE_DIR="$TMP/cache-hash" \
   ZIG_GLOBAL_CACHE_DIR="$TMP/gc-hash" \
-    zig build \
-      --cache-dir "$TMP/cache-hash" \
-      --prefix "$TMP/out-hash" \
-      ${QT_ARGS[@]+"${QT_ARGS[@]}"}
-  ZIG_LOCAL_CACHE_DIR="$TMP/cache-hash" \
-  ZIG_GLOBAL_CACHE_DIR="$TMP/gc-hash" \
-    zig build test \
+    zig build install test \
       --cache-dir "$TMP/cache-hash" \
       --prefix "$TMP/out-hash" \
       ${QT_ARGS[@]+"${QT_ARGS[@]}"}
