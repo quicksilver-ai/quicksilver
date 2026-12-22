@@ -132,14 +132,14 @@ test "gpu: mlx prewarmPool, prewarmPoolSpecs, and qs_mlx_prewarm_pool C-ABI entr
     const m = qs.mlx;
 
     // budget == 0 / empty specs are strict no-ops.
-    try std.testing.expectEqual(@as(usize, 0), m.qs_mlx_prewarm_pool(0));
+    try std.testing.expectEqual(@as(usize, 0), try m.qs_mlx_prewarm_pool(0));
     try std.testing.expectEqual(@as(usize, 0), m.prewarmPool(0));
     try std.testing.expectEqual(@as(usize, 0), m.prewarmPoolSpecs(&.{}, 4 * 1024 * 1024));
 
     // Reset cache so we verify exact bytes warmed through C-ABI + Zig spec helpers.
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_clear_cache());
 
-    const c_warmed = m.qs_mlx_prewarm_pool(8 * 1024 * 1024);
+    const c_warmed = try m.qs_mlx_prewarm_pool(8 * 1024 * 1024);
     try std.testing.expect(c_warmed > 0);
     try std.testing.expect(c_warmed <= 8 * 1024 * 1024);
 
@@ -459,9 +459,9 @@ test "gpu 34: Wave 21 huge-first pool eviction, mlx_empty, 128-way concat & CB d
 
     // 4. `setStreamCbDispatches` / `qs_mlx_set_stream_cb_dispatches` tune, clamp & restore.
     const prev0 = m.setStreamCbDispatches(512);
-    const prev1 = m.qs_mlx_set_stream_cb_dispatches(99999);
+    const prev1 = try m.qs_mlx_set_stream_cb_dispatches(99999);
     try std.testing.expectEqual(@as(u32, 512), prev1);
-    const prev_clamped = m.qs_mlx_set_stream_cb_dispatches(0);
+    const prev_clamped = try m.qs_mlx_set_stream_cb_dispatches(0);
     try std.testing.expectEqual(@as(u32, 8192), prev_clamped);
     const prev2 = m.setStreamCbDispatches(prev0);
     try std.testing.expectEqual(prev0, prev2);
