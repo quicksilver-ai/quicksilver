@@ -116,7 +116,7 @@ Environment variables automatically injected by `qpk run`:
   1. Rejects path traversal (`..`, leading `/`, `.git/`, symlink escape via `lstat`/`realpath`).
   2. Runs the paranoid security scanner on every `.patch` / overlay file **before** applying.
   3. Re-runs the paranoid security scanner AND fail-closed license compliance check on the **post-patch** dependency tree **after** applying.
-  4. Computes the post-patch SHA-256 and locks every patch's `{ path, sha256 }` in `quickpack.lock` so `qpk verify` catches tampered patches or modified files bit-for-bit.
+  4. Records each patch file in `quickpack.lock` so `qpk verify` catches tampered patches or modified files bit-for-bit. The [patching guide](https://github.com/quicksilver-ai/quicksilver/blob/main/docs/QUICKPACK-PATCHES.md) owns the patch rules and the lock record.
 
 ---
 
