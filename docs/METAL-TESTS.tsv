@@ -2,10 +2,10 @@ symbol	test_sources	parity_cases
 mlx_abs	stock comparison	mlx_abs,unary.abs.uint8,unary.abs.int8,unary.abs.uint16,unary.abs.int16,unary.abs.uint32,unary.abs.int32,unary.abs.uint64,unary.abs.int64
 mlx_add	stock comparison	mlx_add,transpose.add,binary.add.bool.bool,binary.add.bool.uint8,binary.add.bool.int8,binary.add.bool.uint16,binary.add.bool.int16,binary.add.uint8.uint8,binary.add.uint8.int8,binary.add.uint8.uint16,binary.add.uint8.int16,binary.add.int8.int8,binary.add.int8.uint16,binary.add.int8.int16,binary.add.uint16.uint16,binary.add.uint16.int16,binary.add.int16.int16,binary.add.bool.uint32,binary.add.bool.int32,binary.add.bool.uint64,binary.add.bool.int64,binary.add.uint8.uint32,binary.add.uint8.int32,binary.add.uint8.uint64,binary.add.uint8.int64,binary.add.int8.uint32,binary.add.int8.int32,binary.add.int8.uint64,binary.add.int8.int64,binary.add.uint16.uint32,binary.add.uint16.int32,binary.add.uint16.uint64,binary.add.uint16.int64,binary.add.int16.uint32,binary.add.int16.int32,binary.add.int16.uint64,binary.add.int16.int64,thread_local_stream.float32,clear_streams.float32.2x17,thread_local_two_threads.float32.64x33,omlx.compile.hc_tail.prefill,omlx.compile.hc_tail.last_r17,omlx.compile.gdn_g_beta.prefill.g,omlx.compile.gdn_g_beta.prefill.beta,omlx.compile.gdn_g_beta.last_r2.g,omlx.compile.gdn_g_beta.last_r2.beta,omlx.compile.gdn_g.prefill,omlx.add.ple_int64,omlx.smoke.qlinear_f32
 mlx_addmm	stock comparison	addmm.f32,addmm.bf16,omlx.smoke.linear_f32
-mlx_all	stock comparison	mlx_all
+mlx_all	stock comparison	mlx_all,reduce_bool.all_2pass
 mlx_any_axes	stock comparison	mlx_any_axes
 mlx_arange	stock comparison	mlx_arange,arange.int64,arange.p0.float32,arange.p0.float16,arange.p0.bfloat16,arange.p0.int8,arange.p0.int16,arange.p0.int32,arange.p0.int64,arange.p1.uint8,arange.p1.uint16,arange.p1.uint32,arange.p1.uint64,arange.p1.int32,arange.p1.int64,arange.p2.float32,arange.p2.float16,arange.p2.bfloat16,arange.p2.int32,arange.p2.int64,arange.p3.float32,arange.p3.int64,arange.p3.uint64,arange.p4.float32,arange.p5.bfloat16,arange.p5.float16,arange.p6.float32,arange.p6.float16,arange.p6.bfloat16,arange.p7.float32,arange.p7.float16,arange.p7.bfloat16,arange.p8.int8,arange.p8.uint8,arange.p8.int16,arange.p8.uint16,arange.p8.int32,arange.p8.uint32,arange.p9.int16,arange.p9.uint16,arange.p9.int32,arange.p9.uint32
-mlx_argmax_axis	stock comparison	mlx_argmax_axis,omlx.argmax.greedy
+mlx_argmax_axis	stock comparison	mlx_argmax_axis,argmax.f32.2pass,argmax.bf16.2pass,argmax.i32.2pass,omlx.argmax.greedy
 mlx_argpartition_axis	stock comparison	mlx_argpartition_axis,omlx.argpartition.router,omlx.argpartition.qsa_fallback
 mlx_argsort_axis	stock comparison	mlx_argsort_axis,omlx.argsort.routes_small,omlx.argsort.routes
 mlx_array_data_bfloat16	stock comparison, ABI smoke	-
@@ -177,7 +177,7 @@ mlx_max_axis	stock comparison	mlx_max_axis
 mlx_maximum	stock comparison	mlx_maximum,omlx.maximum.ple_int64
 mlx_mean	stock comparison	mlx_mean
 mlx_mean_axes	stock comparison	mlx_mean_axes
-mlx_mean_axis	stock comparison	mlx_mean_axis,reduce_mlx.bf16.small_col_mean,reduce_mlx.bf16.small_row_mean,reduce_mlx.bf16.row_extra_mean,reduce_mlx.bf16.row_blocks_mean,omlx.mean.pooled_index_keys
+mlx_mean_axis	stock comparison	mlx_mean_axis,reduce_mlx.bf16.small_col_mean,reduce_mlx.bf16.small_row_mean,reduce_mlx.bf16.row_extra_mean,reduce_mlx.bf16.row_blocks_mean,reduce_col.bf16.col_2pass_mean,omlx.mean.pooled_index_keys
 mlx_median_axes	stock comparison	median_axes.case0.float32.5x4x7,median_axes.case0.bfloat16.5x4x7,median_axes.case0.int32.5x4x7,median_axes.case1.float32.5x4x7,median_axes.case1.bfloat16.5x4x7,median_axes.case1.int32.5x4x7,median_axes.case2.float32.5x4x7,median_axes.case2.bfloat16.5x4x7,median_axes.case2.int32.5x4x7,median_axes.case3.float32.5x4x7,median_axes.case3.bfloat16.5x4x7,median_axes.case3.int32.5x4x7,median_axes.case1.float16.6x3x8,median_axes.case3.float32.33x7x300,median_all.float32.40,median_all.float32.41,median_special.float32.24,median_special.float32.23,median_special.bfloat16.24,median_special.bfloat16.23
 mlx_metal_is_available	stock comparison, Metal checks	runtime.device
 mlx_metal_is_nax_available	stock comparison, Metal checks	runtime.nax
@@ -257,9 +257,9 @@ mlx_string_new	stock comparison, ABI smoke	mlx_array_tostring,tostring.float16,t
 mlx_string_new_data	stock comparison, ABI smoke	-
 mlx_string_set	stock comparison, ABI smoke	-
 mlx_subtract	stock comparison	mlx_subtract,omlx.subtract.logprobs,omlx.subtract.ple_int64
-mlx_sum	stock comparison	mlx_sum
+mlx_sum	stock comparison	mlx_sum,reduce_all.f32.all_2pass,reduce_all.bf16.all_2pass
 mlx_sum_axes	stock comparison	sum_axes.case0.float32.4x3x5,sum_axes.case1.float32.4x3x5,sum_axes.case2.float32.4x3x5,sum_axes.case3.float32.4x3x5,sum_axes.case4.float32.4x3x5,sum_axes.case5.float32.4x3x5,sum_axes.case6.float32.4x3x5,sum_axes.case7.float32.4x3x5,sum_axes.case2.float32.33x7x300,sum_axes.case3.float32.33x7x300,sum_axes.case4.float32.33x7x300,sum_axes.case7.float32.33x7x300,sum_axes.case2.bfloat16.8x16x128,sum_axes.case3.bfloat16.8x16x128,sum_axes.case5.bfloat16.8x16x128,sum_axes.case2.float16.6x5x70,sum_axes.case4.float16.6x5x70,sum_axes.case0.int8.4x3x5,sum_axes.case2.int32.4x3x5,sum_axes.case4.int8.4x3x5,sum_axes.case6.uint16.4x3x5,sum_axes.case5.bool.4x3x5,sum_axes.case3.int64.4x3x5,sum_axes.case7.uint64.4x3x5,axes_refusals.float32.4x9x5
-mlx_sum_axis	stock comparison	mlx_sum_axis,gdn_sumsq.bfloat16.1x6x16x128,gdn_sumsq.float32.1x6x16x128,gdn_sumsq.bfloat16.1x2048x16x128,gdn_sumsq.float32.1x2048x16x128,reduce_mlx.bf16.small_col_sum,reduce_mlx.bf16.small_row_sum,reduce_mlx.bf16.row_extra_sum,reduce_mlx.bf16.row_blocks_sum,omlx.sum.ple_gate
+mlx_sum_axis	stock comparison	mlx_sum_axis,gdn_sumsq.bfloat16.1x6x16x128,gdn_sumsq.float32.1x6x16x128,gdn_sumsq.bfloat16.1x2048x16x128,gdn_sumsq.float32.1x2048x16x128,reduce_mlx.bf16.small_col_sum,reduce_mlx.bf16.small_row_sum,reduce_mlx.bf16.row_extra_sum,reduce_mlx.bf16.row_blocks_sum,reduce_col.f32.col_looped,reduce_col.f32.col_2pass,reduce_col.bf16.col_2pass,omlx.sum.ple_gate
 mlx_swapaxes	stock comparison	mlx_swapaxes
 mlx_synchronize	stock comparison, Metal checks	-
 mlx_synchronize_default	stock comparison, Metal checks	-
