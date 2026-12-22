@@ -1,38 +1,46 @@
-//! `quicksilver.kv` — Single-owner KV validity layer.
+// SPDX-License-Identifier: Apache-2.0
+
+//! `quicksilver.kv` — Compatibility re-export of `packages/quickcache` (`quickcache`).
 //!
-//! `Ledger` (`ledger.zig`) is the authoritative host owner of every fact that makes
-//! KV-cache memory valid: sequence handles (slot + non-wrapping generation), committed
-//! sequence lengths and token histories, reference-counted physical pages, copy-on-write
-//! plans, and pinned execution leases.
+//! All pure-host KV & recurrent cache ownership (`Ledger`, `RecurrentStateSlot`, `restorePoint`)
+//! lives in standalone `packages/quickcache`.
 
-pub const ledger = @import("ledger.zig");
-pub const recurrent_slot = @import("recurrent_slot.zig");
+const quickcache = @import("quickcache");
 
-pub const Ledger = ledger.Ledger;
-pub const RecurrentStateSlot = recurrent_slot.RecurrentStateSlot;
-pub const StateBuffer = recurrent_slot.StateBuffer;
-pub const CopyCallback = recurrent_slot.CopyCallback;
-pub const RecomputeCallback = recurrent_slot.RecomputeCallback;
-pub const LaneState = recurrent_slot.LaneState;
-pub const LaneVerdict = recurrent_slot.LaneVerdict;
-pub const LedgerConfig = ledger.LedgerConfig;
-pub const LedgerStats = ledger.LedgerStats;
-pub const SeqHandle = ledger.SeqHandle;
-pub const SeqState = ledger.SeqState;
-pub const PageState = ledger.PageState;
-pub const LeaseId = ledger.LeaseId;
-pub const LeaseToken = ledger.LeaseToken;
-pub const LeaseOutcome = ledger.LeaseOutcome;
-pub const LeaseView = ledger.LeaseView;
-pub const LeaseSeqEntry = ledger.LeaseSeqEntry;
-pub const BindItem = ledger.BindItem;
-pub const BindOptions = ledger.BindOptions;
-pub const BindPlan = ledger.BindPlan;
-pub const CowCopy = ledger.CowCopy;
-pub const RewindResult = ledger.RewindResult;
-pub const EndResult = ledger.EndResult;
-pub const Error = ledger.Error;
+pub const restore_point = quickcache.restore_point;
+pub const ledger = quickcache.ledger;
+pub const recurrent_slot = quickcache.recurrent_slot;
+
+pub const StateKinds = quickcache.StateKinds;
+pub const RecurrentCheckpoint = quickcache.RecurrentCheckpoint;
+pub const RestorePoint = quickcache.RestorePoint;
+pub const restorePoint = quickcache.restorePoint;
+
+pub const Ledger = quickcache.Ledger;
+pub const RecurrentStateSlot = quickcache.RecurrentStateSlot;
+pub const StateBuffer = quickcache.StateBuffer;
+pub const CopyCallback = quickcache.CopyCallback;
+pub const RecomputeCallback = quickcache.RecomputeCallback;
+pub const LaneState = quickcache.LaneState;
+pub const LaneVerdict = quickcache.LaneVerdict;
+pub const LedgerConfig = quickcache.LedgerConfig;
+pub const LedgerStats = quickcache.LedgerStats;
+pub const SeqHandle = quickcache.SeqHandle;
+pub const SeqState = quickcache.SeqState;
+pub const PageState = quickcache.PageState;
+pub const LeaseId = quickcache.LeaseId;
+pub const LeaseToken = quickcache.LeaseToken;
+pub const LeaseOutcome = quickcache.LeaseOutcome;
+pub const LeaseView = quickcache.LeaseView;
+pub const LeaseSeqEntry = quickcache.LeaseSeqEntry;
+pub const BindItem = quickcache.BindItem;
+pub const BindOptions = quickcache.BindOptions;
+pub const BindPlan = quickcache.BindPlan;
+pub const CowCopy = quickcache.CowCopy;
+pub const RewindResult = quickcache.RewindResult;
+pub const EndResult = quickcache.EndResult;
+pub const Error = quickcache.Error;
 
 comptime {
-    _ = recurrent_slot;
+    _ = quickcache;
 }
