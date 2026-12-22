@@ -44,7 +44,7 @@ The number of hand-written fused kernels grows with the product of weight format
 | LLVM IR, AIR | LLVM IR is the compiler's intermediate form. AIR is Apple's LLVM IR form of a compiled Metal kernel. |
 | AOT | Ahead of time: compiled at build time instead of at run time. |
 | HSACO | An AMD GPU code object file (`.hsaco`) that LLVM builds for an RDNA or CDNA chip. |
-| HSA | AMD's Heterogeneous System Architecture: the GPU queue interface that ROCr implements. |
+| HSA | Heterogeneous System Architecture: the HSA Foundation's standard GPU queue interface, which ROCr implements for AMD GPUs. |
 | ROCr | The ROCm runtime library, `libhsa-runtime64.so`. `hsa_loader.zig` loads code objects through it. |
 | `qs-kg-validate` | The kernel-group AOT artifact validator ([`validate_cli.zig`](../packages/groups/common/src/validate_cli.zig)). `zig build qs-kg-validate` builds it. |
 | Mutant | A deliberately changed copy of a kernel, used to show that a check can fail. |
