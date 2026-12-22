@@ -451,7 +451,7 @@ fn commit(p: H) Error!void {
         for (c.signals.items) |signal| signalCpu(signal.event,signal.value);
     }
 }
-fn wait(p: H) Error!hal.Timing {
+fn wait(p: H, _: u64) Error!hal.Timing {
     const c = as(Command,p);
     defer c.dispose();
     try c.drain();
@@ -462,9 +462,9 @@ fn cmdRelease(p: H) void {
     if (c.submitted) c.drain() catch {};
     c.dispose();
 }
-fn commitWait(p: H) Error!hal.Timing {
+fn commitWait(p: H, spin_ns: u64) Error!hal.Timing {
     commit(p) catch |err| { cmdRelease(p); return err; };
-    return wait(p);
+    return wait(p, spin_ns);
 }
 fn unsupportedWrap(_: H,_: H,_: usize) Error!H { return error.UnsupportedOperation; }
 fn noCompletionHook(_: H, _: hal.CmdCompletedFn, _: ?H) Error!void {

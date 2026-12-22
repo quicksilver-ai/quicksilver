@@ -838,6 +838,32 @@ fn rmsNormRoute(dev: Device, x: Tensor, order: MathOrder) Error!RmsNormRoute {
     };
 }
 
+/// Fixed threadgroup shared-memory array capacity (`32` simdgroups × `32` lanes) for MLX-order
+/// block/looped reduction kernels (`local_sums[32]`, `local_max[32]`, `local_normalizer[32]`).
+pub const MLX_LOCAL_REDUCE_MAX_THREADS: u32 = 32 * 32;
+
+/// Single owner of MLX-order 1-D threadgroup sizing (`N_READS`-element-per-thread block vs looped
+/// kernels, matching Stock MLX `normalization.cpp`, `softmax.cpp`, and `logsumexp.cpp`).
+/// Rounds to SIMD groups, never exceeds `pso.maxTotalThreadsPerThreadgroup()`, and never exceeds
+/// `kernel_array_max_threads` so a larger PSO maximum cannot overrun fixed threadgroup arrays.
+pub fn mlxThreadgroupThreads(
+    pso: Pipeline,
+    axis_len: u32,
+    n_reads: u32,
+    looped_limit: u32,
+    simd_width: u32,
+    kernel_array_max_threads: u32,
+) u32 {
+    const sw: u32 = @max(simd_width, 1);
+    const array_cap: u32 = @max((kernel_array_max_threads / sw) * sw, sw);
+    const pso_cap: u32 = @max((pso.maxTotalThreadsPerThreadgroup() / sw) * sw, sw);
+    const cap: u32 = @min(pso_cap, array_cap);
+    if (axis_len > looped_limit) return cap;
+    const needed = ceilDiv(axis_len, @max(n_reads, 1));
+    const simd_rounded = @max(ceilDiv(needed, sw) * sw, sw);
+    return @min(simd_rounded, cap);
+}
+
 fn dispatchRmsNormMetal(
     dev: Device,
     cache: *PipelineCache,
@@ -869,17 +895,10 @@ fn dispatchRmsNormMetal(
     try enc.setTensorReadOnly(weight orelse x, 1);
     try enc.setTensor(out, 2);
     try enc.setValue(QsRmsNormParams, &params, 3);
-    const tg_x: u32 = if (is_mlx) blk: {
-        // Match stock MLX normalization.cpp:74-81 (RMS_N_READS=4, RMS_LOOPED_LIMIT=4096):
-        // cap at pso.maxTotalThreadsPerThreadgroup() (never hardcoded 1024). For H > 4096,
-        // stock uses the pipeline max directly; we round down to a multiple of 32 and cap at
-        // 1024 to match local_sums[32], yielding the same value on current Apple GPUs.
-        const simd_cap: u32 = @min(@max((pso.maxTotalThreadsPerThreadgroup() / 32) * 32, 32), 1024);
-        if (v.dims.H > 4096) break :blk simd_cap;
-        const needed = ceilDiv(v.dims.H, 4);
-        const simd_rounded = @max(ceilDiv(needed, 32) * 32, 32);
-        break :blk @min(simd_rounded, simd_cap);
-    } else 256;
+    const tg_x: u32 = if (is_mlx)
+        mlxThreadgroupThreads(pso, v.dims.H, 4, 4096, 32, MLX_LOCAL_REDUCE_MAX_THREADS)
+    else
+        256;
     try enc.launchThreadgroups(ticket, .{ v.dims.M, 1, 1 }, .{ tg_x, 1, 1 });
 }
 
@@ -7555,6 +7574,171 @@ pub fn reduceRowLooped3d(
     try enc.launchThreadgroups(ticket, .{ 1, v.dims.kept, 1 }, .{ plan.tg_x, 1, 1 });
 }
 
+pub const LOGSUMEXP_LOOPED_LIMIT: u32 = 4096;
+
+pub const LogsumexpLastDimArg = enum(u8) {
+    src = 0,
+    dst = 1,
+};
+
+pub const LogsumexpLastDimRoute = enum(u8) {
+    block_f32 = 0,
+    block_bf16 = 1,
+    block_f16 = 2,
+    looped_f32 = 3,
+    looped_bf16 = 4,
+    looped_f16 = 5,
+};
+
+pub const LogsumexpLastDimDims = struct {
+    n_rows: u32,
+    axis_size: u32,
+};
+
+fn logsumexpLastDimDims(
+    facts: *const op_contract.Facts(LogsumexpLastDimArg),
+    _: void,
+) op_contract.Error!op_contract.Need(LogsumexpLastDimArg, LogsumexpLastDimDims) {
+    const sf = facts.get(.src) orelse return error.InvalidShape;
+    const df = facts.get(.dst) orelse return error.InvalidShape;
+    if (sf.dtype != df.dtype) return error.InvalidDType;
+    if (sf.ndim == 0) return error.InvalidShape;
+    const axis_size = try op_contract.checkedPosDimU32(sf.shape[sf.ndim - 1]);
+    var n_rows_u64: u64 = 1;
+    for (0..sf.ndim - 1) |d| {
+        n_rows_u64 = try op_contract.checkedMulU64(n_rows_u64, try op_contract.checkedDimU32(sf.shape[d]));
+    }
+    if (n_rows_u64 > op_contract.index_limit) return error.InvalidShape;
+    const total = try op_contract.checkedElemCount(sf);
+    return .{
+        .dims = .{ .n_rows = @intCast(n_rows_u64), .axis_size = axis_size },
+        .elems = .init(.{ .src = total, .dst = n_rows_u64 }),
+    };
+}
+
+pub const logsumexp_last_dim_contract: op_contract.OpContract(LogsumexpLastDimArg, LogsumexpLastDimRoute, void, LogsumexpLastDimDims) = .{
+    .args = .init(.{
+        .src = .{
+            .role = .buffer_ro,
+            .required = true,
+            .rank = op_contract.Rank.at_least_1,
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .float32, .bfloat16, .float16 }),
+            .dtype_as = null,
+            .layout = .init(.{
+                .block_f32 = .row_contiguous,
+                .block_bf16 = .row_contiguous,
+                .block_f16 = .row_contiguous,
+                .looped_f32 = .row_contiguous,
+                .looped_bf16 = .row_contiguous,
+                .looped_f16 = .row_contiguous,
+            }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+        .dst = .{
+            .role = .buffer_wo,
+            .required = true,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .float32, .bfloat16, .float16 }),
+            .dtype_as = @intFromEnum(LogsumexpLastDimArg.src),
+            .layout = .init(.{
+                .block_f32 = .row_contiguous,
+                .block_bf16 = .row_contiguous,
+                .block_f16 = .row_contiguous,
+                .looped_f32 = .row_contiguous,
+                .looped_bf16 = .row_contiguous,
+                .looped_f16 = .row_contiguous,
+            }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
+    }),
+    .kernels = .init(.{
+        .block_f32 = &.{"qs_logsumexp_block_f32"},
+        .block_bf16 = &.{"qs_logsumexp_block_bf16"},
+        .block_f16 = &.{"qs_logsumexp_block_f16"},
+        .looped_f32 = &.{"qs_logsumexp_looped_f32"},
+        .looped_bf16 = &.{"qs_logsumexp_looped_bf16"},
+        .looped_f16 = &.{"qs_logsumexp_looped_f16"},
+    }),
+    .dims = logsumexpLastDimDims,
+};
+
+fn logsumexpLastDimRoute(dev: Device, src: Tensor, dst: Tensor) Error!LogsumexpLastDimRoute {
+    if (dev.vt.kind != .metal) return Error.UnsupportedOperation;
+    if (src.ndim == 0) return Error.InvalidShape;
+    const axis_i = src.shape[src.ndim - 1];
+    if (axis_i <= 0) return Error.InvalidShape;
+    if (dst.dtype != src.dtype) return Error.InvalidDType;
+    const looped = @as(u32, @intCast(axis_i)) > LOGSUMEXP_LOOPED_LIMIT;
+    return switch (src.dtype) {
+        .float32 => if (looped) .looped_f32 else .block_f32,
+        .bfloat16 => if (looped) .looped_bf16 else .block_bf16,
+        .float16 => if (looped) .looped_f16 else .block_f16,
+        else => Error.InvalidDType,
+    };
+}
+
+/// Stock-MLX-matched last-dimension `logsumexp` (`block_logsumexp` for `axis_size <= 4096`,
+/// single-pass online `looped_logsumexp` with `N_READS = 4` for `axis_size > 4096` or when a lower
+/// PSO maximum cannot cover `axis_size` in one block pass).
+pub fn logsumexpLastDim(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    dst: Tensor,
+) Error!void {
+    const r = try logsumexpLastDimRoute(dev, src, dst);
+    const facts: op_contract.Facts(LogsumexpLastDimArg) = .init(.{
+        .src = src.facts(),
+        .dst = dst.facts(),
+    });
+    var active_v = try op_contract.validate(&logsumexp_last_dim_contract, r, &facts, {});
+    if (active_v.dims.n_rows == 0) return;
+
+    const fn_name: [:0]const u8 = switch (active_v.route) {
+        .block_f32 => "qs_logsumexp_block_f32",
+        .block_bf16 => "qs_logsumexp_block_bf16",
+        .block_f16 => "qs_logsumexp_block_f16",
+        .looped_f32 => "qs_logsumexp_looped_f32",
+        .looped_bf16 => "qs_logsumexp_looped_bf16",
+        .looped_f16 => "qs_logsumexp_looped_f16",
+    };
+    var pso = try getGroupOpsNormReducePso(dev, cache, fn_name);
+    var tg_x: u32 = mlxThreadgroupThreads(pso, active_v.dims.axis_size, 4, LOGSUMEXP_LOOPED_LIMIT, 32, MLX_LOCAL_REDUCE_MAX_THREADS);
+    if (active_v.dims.axis_size > tg_x * 4) {
+        const looped_route: LogsumexpLastDimRoute = switch (active_v.route) {
+            .block_f32, .looped_f32 => .looped_f32,
+            .block_bf16, .looped_bf16 => .looped_bf16,
+            .block_f16, .looped_f16 => .looped_f16,
+        };
+        if (looped_route != active_v.route) {
+            active_v = try op_contract.validate(&logsumexp_last_dim_contract, looped_route, &facts, {});
+            const looped_fn: [:0]const u8 = switch (looped_route) {
+                .looped_f32 => "qs_logsumexp_looped_f32",
+                .looped_bf16 => "qs_logsumexp_looped_bf16",
+                .looped_f16 => "qs_logsumexp_looped_f16",
+                else => unreachable,
+            };
+            pso = try getGroupOpsNormReducePso(dev, cache, looped_fn);
+            tg_x = mlxThreadgroupThreads(pso, active_v.dims.axis_size, 4, 0, 32, MLX_LOCAL_REDUCE_MAX_THREADS);
+        }
+    }
+    const params: QsReduceParams = .{
+        .outer = active_v.dims.n_rows,
+        .reduce_len = active_v.dims.axis_size,
+        .inner = 1,
+        .op = 4,
+    };
+    const ticket = active_v.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(src, 0);
+    try enc.setTensor(dst, 1);
+    try enc.setValue(QsReduceParams, &params, 2);
+    try enc.launchThreadgroups(ticket, .{ active_v.dims.n_rows, 1, 1 }, .{ tg_x, 1, 1 });
+}
+
 pub const SoftmaxAxisArg = enum(u8) {
     src = 0,
     dst = 1,
@@ -7698,11 +7882,7 @@ fn dispatchSoftmaxAxisMetal(
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
             try enc.setValue(QsReduceParams, &params, 2);
-            const tg_x: u32 = if (v.dims.reduce_len <= 4096) blk: {
-                const needed = ceilDiv(v.dims.reduce_len, 4);
-                const simd_rounded = ceilDiv(needed, 32) * 32;
-                break :blk @min(@max(simd_rounded, 32), 1024);
-            } else 1024;
+            const tg_x: u32 = mlxThreadgroupThreads(pso_mlx, v.dims.reduce_len, 4, 4096, 32, MLX_LOCAL_REDUCE_MAX_THREADS);
             try enc.launchThreadgroups(ticket, .{ v.dims.outer, 1, 1 }, .{ tg_x, 1, 1 });
         },
         .small, .tree => {

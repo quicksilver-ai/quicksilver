@@ -1,4 +1,4 @@
-//! Dynamic Backend Extension Registry & C ABI Bridge (`QS_BACKEND_ABI_VERSION = 5`).
+//! Dynamic Backend Extension Registry & C ABI Bridge (`QS_BACKEND_ABI_VERSION = 6`).
 //!
 //! Enables every GPU engine backend (`quickmetal`, `quickcuda`, `quickrdna4`,
 //! `quickhip`) to be packaged, distributed, and installed independently via `quickpack`
@@ -31,7 +31,7 @@ const ReplayPatchTensor = hal.ReplayPatchTensor;
 const CmdCompletedFn = hal.CmdCompletedFn;
 const VTable = hal.VTable;
 
-pub const QS_BACKEND_ABI_VERSION: u32 = 5;
+pub const QS_BACKEND_ABI_VERSION: u32 = 6;
 
 pub const QS_BACKEND_CONFIG_FLAG_EAGER_V2: u32 = hal.BACKEND_CONFIG_FLAG_EAGER_V2;
 
@@ -180,8 +180,8 @@ pub const QsBackendVTable = extern struct {
     enc_end: ?*const fn (?*anyopaque) callconv(.c) void,
     cmd_add_completed_handler: ?*const fn (?*anyopaque, ?CmdCompletedFn, ?*anyopaque) callconv(.c) c_int,
     cmd_commit_async: ?*const fn (?*anyopaque) callconv(.c) c_int,
-    cmd_wait: ?*const fn (?*anyopaque, ?*QsBackendTiming) callconv(.c) c_int,
-    cmd_commit_and_wait: ?*const fn (?*anyopaque, ?*QsBackendTiming) callconv(.c) c_int,
+    cmd_wait: ?*const fn (?*anyopaque, u64, ?*QsBackendTiming) callconv(.c) c_int,
+    cmd_commit_and_wait: ?*const fn (?*anyopaque, u64, ?*QsBackendTiming) callconv(.c) c_int,
     cmd_release: ?*const fn (?*anyopaque) callconv(.c) void,
 
     last_error: ?*const fn (?[*]u8, usize) callconv(.c) usize,
@@ -1044,11 +1044,11 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
             const f = slotFn(c) orelse return missing_err;
             if (f(cmd) != 0) return Error.CommandBufferCommitFailed;
         }
-        fn callCmdTiming(cmd: *anyopaque) Error!Timing {
+        fn callCmdTiming(cmd: *anyopaque, spin_ns: u64) Error!Timing {
             const c = try requireC();
             const f = slotFn(c) orelse return missing_err;
             var t: QsBackendTiming = .{};
-            if (f(cmd, &t) != 0) return Error.CommandBufferExecutionFailed;
+            if (f(cmd, spin_ns, &t) != 0) return Error.CommandBufferExecutionFailed;
             return .{ .start_s = t.start_s, .end_s = t.end_s };
         }
         fn callLastError() []const u8 {
@@ -1384,9 +1384,9 @@ fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldT
             hal_fn(c) catch return -1;
             return 0;
         }
-        fn callCmdTiming(c_opt: ?*anyopaque, out_t_opt: ?*QsBackendTiming) callconv(.c) c_int {
+        fn callCmdTiming(c_opt: ?*anyopaque, spin_ns: u64, out_t_opt: ?*QsBackendTiming) callconv(.c) c_int {
             const c = c_opt orelse return -1;
-            const t = hal_fn(c) catch return -1;
+            const t = hal_fn(c, spin_ns) catch return -1;
             if (out_t_opt) |out_t| {
                 out_t.* = .{ .start_s = t.start_s, .end_s = t.end_s };
             }
@@ -1598,7 +1598,7 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
             return failBackendLoad(
                 declared,
                 &local_diag,
-                "ABI 2 plugin: rebuild against QS_BACKEND_ABI_VERSION 5 (PluginAbiMismatch): ",
+                "ABI 2 plugin: rebuild against QS_BACKEND_ABI_VERSION 6 (PluginAbiMismatch): ",
                 path_z,
                 Error.PluginAbiMismatch,
             );

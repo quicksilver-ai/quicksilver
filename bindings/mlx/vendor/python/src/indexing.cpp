@@ -974,8 +974,8 @@ void mlx_set_item(
   auto [update, starts, stops, strides] =
       mlx_compute_slice_update_args(src, obj, v);
   if (update) {
-    src.overwrite_descriptor(
-        slice_update(src, *update, starts, stops, strides));
+    // mlx-c binding: the ABI library is eager, so it is told here that src's old value ends.
+    slice_update_into(src, *update, starts, stops, strides);
     return;
   }
 

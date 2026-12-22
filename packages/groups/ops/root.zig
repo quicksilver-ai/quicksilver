@@ -8,7 +8,7 @@ pub const COPY_MSL: []const u8 = common_header.assembleStaticMsl(common_header.Q
 pub const LAYOUT_SOURCE: []const u8 = @embedFile("kernels/qs_ops_layout.qk.hpp");
 pub const LAYOUT_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, LAYOUT_SOURCE);
 pub const NORM_REDUCE_SOURCE: []const u8 = @embedFile("kernels/qs_ops_norm_reduce.qk.hpp");
-pub const NORM_REDUCE_MSL: []const u8 = common_header.inlineRopeMathStatic(NORM_REDUCE_SOURCE);
+pub const NORM_REDUCE_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, NORM_REDUCE_SOURCE);
 pub const MATMUL_MLX_SOURCE: []const u8 = @embedFile("kernels/qs_ops_matmul_mlx.qk.hpp");
 pub const MATMUL_MLX_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, MATMUL_MLX_SOURCE);
 pub const MATMUL_SOURCE: []const u8 = @embedFile("kernels/qs_ops_matmul.qk.hpp");
@@ -123,6 +123,12 @@ pub const NORM_REDUCE_ENTRIES = [_][:0]const u8{
     "qs_softmax_mlx_precise_bf16",
     "qs_softmax_mlx_precise_f32",
     "qs_softmax_mlx_bf16",
+    "qs_logsumexp_block_f32",
+    "qs_logsumexp_block_bf16",
+    "qs_logsumexp_block_f16",
+    "qs_logsumexp_looped_f32",
+    "qs_logsumexp_looped_bf16",
+    "qs_logsumexp_looped_f16",
 };
 
 pub const MATMUL_MLX_ENTRIES = [_][:0]const u8{

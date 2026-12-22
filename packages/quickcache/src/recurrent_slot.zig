@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `quicksilver.kv.RecurrentStateSlot` — Per-Lane Double-Buffered Recurrent State Owner.
+//! `quickcache.RecurrentStateSlot` — Per-Lane Double-Buffered Recurrent State Owner.
 //!
 //! Owns the committed/provisional state buffer pair for recurrent layers (such as GDN `ssm_state`)
 //! during speculative decode (Epic #464 Rev 2.8 §4.2 Area 6):
@@ -20,14 +20,13 @@
 //! - Each lane swaps independently in batched decode.
 
 const std = @import("std");
-const types = @import("../types.zig");
-const lifecycle_handle = @import("lifecycle_handle");
+const qslifecycle = @import("qslifecycle");
 const ledger = @import("ledger.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const Error = ledger.Error;
-pub const Handle = lifecycle_handle.Handle;
+pub const Handle = qslifecycle.Handle;
 
 /// Descriptor for one physical recurrent state buffer (committed or provisional).
 /// Carries its generational buffer handle/id, optional raw GPU handle and host view, byte offset,
@@ -50,9 +49,10 @@ pub const StateBuffer = struct {
         };
     }
 
-    /// Convenience constructor from a row-contiguous `Tensor` view and runtime buffer identity.
-    /// Preserves `t.byte_offset` and validates that the resulting descriptor is backed and non-empty.
-    pub fn fromTensor(t: types.Tensor, handle: Handle, buffer_id: u64) Error!StateBuffer {
+    /// Convenience constructor from any row-contiguous tensor view (`isRowContiguous`, `nbytes`,
+    /// `mtlBuf`, `byteOffset`, `hostPtr`) and runtime buffer identity.
+    /// Preserves `t.byteOffset()` and validates that the resulting descriptor is backed and non-empty.
+    pub fn fromTensor(t: anytype, handle: Handle, buffer_id: u64) Error!StateBuffer {
         if (!t.isRowContiguous()) return Error.InvalidArgument;
         const bytes = t.nbytes();
         const sb: StateBuffer = .{

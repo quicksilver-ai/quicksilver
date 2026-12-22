@@ -12,6 +12,7 @@
     },
     .dependencies = .{
         .qslifecycle = .{ .path = "../qslifecycle" },
+        .quickcache = .{ .path = "../quickcache" },
         .quickdevice = .{ .path = "../quickdevice" },
     },
 }

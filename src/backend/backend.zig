@@ -437,11 +437,13 @@ pub const VTable = struct {
     encEnd: *const fn (enc: *anyopaque) void,
     cmdAddCompletedHandler: *const fn (cmd: *anyopaque, fn_ptr: CmdCompletedFn, ctx: ?*anyopaque) Error!void,
     cmdCommitAsync: *const fn (cmd: *anyopaque) Error!void,
-    cmdWait: *const fn (cmd: *anyopaque) Error!Timing,
+    /// Polls for at most `spin_ns` before it blocks; 0 blocks at once. The caller owns the policy
+    /// (`CommandBuffer.wait_spin_ns`); a backend may ignore it.
+    cmdWait: *const fn (cmd: *anyopaque, spin_ns: u64) Error!Timing,
     /// Unused by the runtime (`CommandBuffer.commitAndWait` delegates to `commitAsync` + `wait`
     /// so every committed command buffer completes through the mandatory completion hook).
     /// Retained for C ABI v2 `QsBackendVTable` layout stability.
-    cmdCommitAndWait: *const fn (cmd: *anyopaque) Error!Timing,
+    cmdCommitAndWait: *const fn (cmd: *anyopaque, spin_ns: u64) Error!Timing,
     cmdRelease: *const fn (cmd: *anyopaque) void,
 
     lastError: *const fn () []const u8,
@@ -820,7 +822,7 @@ pub fn stubVTable(kind: BackendKind) VTable {
         fn cmdCommitAsync(_: *anyopaque) Error!void {
             return Error.UnsupportedOperation;
         }
-        fn cmdTiming(_: *anyopaque) Error!Timing {
+        fn cmdTiming(_: *anyopaque, _: u64) Error!Timing {
             return Error.UnsupportedOperation;
         }
         fn cmdRelease(_: *anyopaque) void {}

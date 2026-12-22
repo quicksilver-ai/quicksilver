@@ -913,10 +913,10 @@ test "VL-E1 R11: C ABI trampoline rejects unknown math mode and memory domain" {
             return qs.Error.UnsupportedOperation;
         }
         fn cmdCommitAsync(_: *anyopaque) qs.Error!void {}
-        fn cmdWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.backend.Timing {
             return .{};
         }
-        fn cmdCommitAndWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+        fn cmdCommitAndWait(_: *anyopaque, _: u64) qs.Error!qs.backend.Timing {
             return .{};
         }
         fn cmdRelease(_: *anyopaque) void {}
@@ -1054,10 +1054,10 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
         fn cmdAddCompletedHandler(_: *anyopaque, _: qs.backend.CmdCompletedFn, _: ?*anyopaque) qs.Error!void {
             return qs.Error.UnsupportedOperation;
         }
-        fn cmdWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.backend.Timing {
             return qs.Error.UnsupportedOperation;
         }
-        fn cmdCommitAndWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+        fn cmdCommitAndWait(_: *anyopaque, _: u64) qs.Error!qs.backend.Timing {
             return qs.Error.UnsupportedOperation;
         }
         fn cmdRelease(_: *anyopaque) void {}
@@ -1809,7 +1809,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
             return qs.Error.UnsupportedOperation;
         }
         fn cmdCommit(_: *anyopaque) qs.Error!void {}
-        fn cmdWait(_: *anyopaque) qs.Error!hal.Timing {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!hal.Timing {
             return .{};
         }
         fn lastErr() []const u8 {
@@ -2179,7 +2179,7 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
         fn encLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
         fn cmdAddCompleted(_: *anyopaque, _: hal.CmdCompletedFn, _: ?*anyopaque) qs.Error!void {}
         fn cmdCommit(_: *anyopaque) qs.Error!void {}
-        fn cmdWait(_: *anyopaque) qs.Error!hal.Timing {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!hal.Timing {
             return .{};
         }
         fn lastErr() []const u8 {
@@ -2455,7 +2455,7 @@ test "PG-V2a (#531): validatePluginVTable refuses every mandatory SLOT_MAP slot 
         fn encLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
         fn cmdAddDone(_: *anyopaque, _: hal.CmdCompletedFn, _: ?*anyopaque) qs.Error!void {}
         fn cmdCommit(_: *anyopaque) qs.Error!void {}
-        fn cmdWait(_: *anyopaque) qs.Error!hal.Timing {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!hal.Timing {
             return .{};
         }
         fn lastErr() []const u8 {
@@ -3081,11 +3081,11 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
                 f(c, 0);
             }
         }
-        fn cmdWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.backend.Timing {
             if (fail_wait) return qs.Error.CommandBufferExecutionFailed;
             return .{};
         }
-        fn cmdCommitAndWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+        fn cmdCommitAndWait(_: *anyopaque, _: u64) qs.Error!qs.backend.Timing {
             if (fail_commit) return qs.Error.CommandBufferCommitFailed;
             if (fail_wait) return qs.Error.CommandBufferExecutionFailed;
             return .{};
@@ -3889,6 +3889,7 @@ test "kv ledger P07/P08: close refuses active lease, closed ledger refuses ops, 
         .num_pages = 8,
         .page_size = 4,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
     });
     defer ledger.deinit();
 
@@ -3904,7 +3905,7 @@ test "kv ledger P07/P08: close refuses active lease, closed ledger refuses ops, 
     try std.testing.expectError(kv.Error.InvalidLease, ledger.complete(kv.LeaseToken.invalid, .ok));
     try std.testing.expectError(kv.Error.InvalidLease, ledger.complete(.{ .id = lid.id + 1 }, .ok));
     {
-        var exh = try kv.Ledger.init(std.testing.allocator, .{ .max_slots = 1, .num_pages = 2, .page_size = 4, .bytes_per_page = 4096 });
+        var exh = try kv.Ledger.init(std.testing.allocator, .{ .max_slots = 1, .num_pages = 2, .page_size = 4, .bytes_per_page = 4096, .state_kinds = .attention_only });
         defer exh.deinit();
         const hx = try exh.open();
         try exh.setNextLeaseIdForTest(std.math.maxInt(kv.LeaseId));
@@ -3945,6 +3946,7 @@ test "kv ledger P11/B08: SeqHandle generation rejects stale reuse and retires at
         .num_pages = 8,
         .page_size = 4,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
     });
     defer ledger.deinit();
 
@@ -3999,6 +4001,7 @@ test "kv ledger S03/S04/C02: auto-bind queue affinity, pipelined pending-len rea
         .num_pages = 8,
         .page_size = 4,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
     });
     defer ledger.deinit();
 
@@ -4076,6 +4079,7 @@ test "kv ledger S05: rewind is shrink-only, releases tail pages, refuses open le
         .num_pages = 8,
         .page_size = 4,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
     });
     defer ledger.deinit();
 
@@ -4109,6 +4113,7 @@ test "kv ledger S09: lease owns independent table memory across interleaved step
         .num_pages = 16,
         .page_size = 4,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
     });
     defer ledger.deinit();
 
@@ -4145,6 +4150,7 @@ test "kv ledger C01: contiguous_mode caps sequences to one page and pins until c
         .num_pages = 2,
         .page_size = 8,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
         .contiguous_mode = true,
     });
     defer ledger.deinit();
@@ -4184,6 +4190,7 @@ test "kv ledger E02/B05: copy-on-write on shared page preserves peer/radix page 
         .num_pages = 8,
         .page_size = 4,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
     });
     defer ledger.deinit();
 
@@ -4350,6 +4357,7 @@ test "kv ledger E07/B03: end(keep_len) donates only full committed pages under m
         .num_pages = 8,
         .page_size = 4,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
     });
     defer ledger.deinit();
 
@@ -4394,6 +4402,7 @@ test "kv ledger B02/B07/B10/B11: bind allocates pre-execute, cancel mid-step dra
         .num_pages = 4,
         .page_size = 4,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
     });
     defer ledger.deinit();
 
@@ -4451,6 +4460,7 @@ test "kv ledger D02: out-of-order completion advances len strictly in bind order
         .num_pages = 8,
         .page_size = 4,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
     });
     defer ledger.deinit();
 
@@ -4542,6 +4552,7 @@ test "kv ledger T01: owner-thread check enforced on all mutations and owner-gate
         .num_pages = 8,
         .page_size = 4,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
     });
     defer ledger.deinit();
 
@@ -4631,6 +4642,7 @@ test "kv ledger attachPrefix refusals: draining, uncommitted, duplicate, non-emp
         .num_pages = 8,
         .page_size = 4,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
     });
     defer ledger.deinit();
 
@@ -4672,6 +4684,7 @@ test "kv ledger attachPrefix refusals: draining, uncommitted, duplicate, non-emp
         .num_pages = 2,
         .page_size = 4,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
         .contiguous_mode = true,
     });
     defer contig.deinit();
@@ -4687,6 +4700,7 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
         .num_pages = 3,
         .page_size = 4,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
     });
     defer ledger.deinit();
 
@@ -4732,7 +4746,7 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
     var fail_idx: usize = 0;
     while (fail_idx < 48) : (fail_idx += 1) {
         var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 10000 });
-        var oom_l = try kv.Ledger.init(fa.allocator(), .{ .max_slots = 4, .num_pages = 8, .page_size = 4, .bytes_per_page = 4096 });
+        var oom_l = try kv.Ledger.init(fa.allocator(), .{ .max_slots = 4, .num_pages = 8, .page_size = 4, .bytes_per_page = 4096, .state_kinds = .attention_only });
         defer oom_l.deinit();
 
         const hs = try oom_l.open();
@@ -4785,7 +4799,7 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
     fail_idx = 0;
     while (fail_idx < 32) : (fail_idx += 1) {
         var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 10000 });
-        var oom_l = try kv.Ledger.init(fa.allocator(), .{ .max_slots = 4, .num_pages = 8, .page_size = 4, .bytes_per_page = 4096 });
+        var oom_l = try kv.Ledger.init(fa.allocator(), .{ .max_slots = 4, .num_pages = 8, .page_size = 4, .bytes_per_page = 4096, .state_kinds = .attention_only });
         defer oom_l.deinit();
 
         const hs = try oom_l.open();
@@ -4838,6 +4852,7 @@ test "kv ledger #225 P2: LeaseToken capability and abandonFaulted quarantine" {
             .num_pages = 10,
             .page_size = 4,
             .bytes_per_page = 4096,
+            .state_kinds = .attention_only,
         });
         defer ledger.deinit();
 
@@ -5014,6 +5029,7 @@ test "kv ledger #225 P2: LeaseToken capability and abandonFaulted quarantine" {
             .num_pages = 2,
             .page_size = 4,
             .bytes_per_page = 4096,
+            .state_kinds = .attention_only,
         });
         defer empty.deinit();
 
@@ -5147,7 +5163,7 @@ test "hal.KernelBundle: sourceFor precedence, preflight fail-loudly, prebuilt pr
         fn cmdCommit(_: *anyopaque) qs.Error!void {
             return qs.Error.UnsupportedOperation;
         }
-        fn cmdWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.backend.Timing {
             return .{};
         }
         fn lastErr() []const u8 {
@@ -5590,13 +5606,13 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
                 f(c, 0);
             }
         }
-        fn cmdWait(_: *anyopaque) qs.Error!qs.GpuTiming {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.GpuTiming {
             calls += 1;
             wait_calls += 1;
             if (fail_wait) return qs.Error.CommandBufferExecutionFailed;
             return .{};
         }
-        fn cmdCommitAndWait(_: *anyopaque) qs.Error!qs.GpuTiming {
+        fn cmdCommitAndWait(_: *anyopaque, _: u64) qs.Error!qs.GpuTiming {
             calls += 1;
             commit_wait_calls += 1;
             if (fail_commit_wait) return qs.Error.CommandBufferExecutionFailed;
@@ -6088,7 +6104,7 @@ test "K01-K06 (#392): old-API lifecycle regression tests (compile and fail on ma
                 f(c, 0);
             }
         }
-        fn cmdWait(_: *anyopaque) qs.Error!qs.GpuTiming {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.GpuTiming {
             backend_calls += 1;
             return .{};
         }
@@ -7430,10 +7446,10 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
                 f(c, 0);
             }
         }
-        fn cmdWait(_: *anyopaque) qs.Error!qs.GpuTiming {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.GpuTiming {
             return .{};
         }
-        fn cmdCommitAndWait(_: *anyopaque) qs.Error!qs.GpuTiming {
+        fn cmdCommitAndWait(_: *anyopaque, _: u64) qs.Error!qs.GpuTiming {
             return .{};
         }
         fn lastErr() []const u8 {
