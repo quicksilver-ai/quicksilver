@@ -3580,6 +3580,57 @@ test "native llm: backend-neutral CPU reference oracle (llm_ref)" {
     try std.testing.expectEqualSlices(u16, &.{ bf(2.0), bf(4.0), bf(1.0), bf(2.0) }, &gwd);
 }
 
+test "native llm_ref: groupedLinear q4_g64_affine rejects short scales and biases (#364)" {
+    const ref = qs.llm_ref;
+    const bf = qs.f32ToBf16;
+
+    // 2 experts, n = 1, k = 64 -> words = 8/expert (16 total), groups = 1/expert (2 total).
+    var x: [64]u16 = @splat(bf(1.0));
+    var codes: [16]u32 = undefined;
+    @memset(codes[0..8], 0x1111_1111); // expert 0: all nibbles = 1
+    @memset(codes[8..16], 0x2222_2222); // expert 1: all nibbles = 2
+    const full_scales = [_]u16{ bf(0.5), bf(0.25) };
+    const full_biases = [_]u16{ bf(0.0), bf(1.0) };
+    var out: [1]u16 = undefined;
+
+    // Short scales (only 1 group for 2 experts) must return InvalidShape rather than panicking,
+    // whether ids selects expert 1 (OOB slice) or expert 0 (in-bounds slice with truncated bank).
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.groupedLinear(&x, .{ .format = .q4_g64_affine, .codes = &codes, .scales = full_scales[0..1], .biases = &full_biases }, &[_]i32{1}, &out, 1, 1, 64, 1, null),
+    );
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.groupedLinear(&x, .{ .format = .q4_g64_affine, .codes = &codes, .scales = full_scales[0..1], .biases = &full_biases }, &[_]i32{0}, &out, 1, 1, 64, 1, null),
+    );
+
+    // Short biases (only 1 group for 2 experts) must return InvalidShape as well.
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.groupedLinear(&x, .{ .format = .q4_g64_affine, .codes = &codes, .scales = &full_scales, .biases = full_biases[0..1] }, &[_]i32{1}, &out, 1, 1, 64, 1, null),
+    );
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.groupedLinear(&x, .{ .format = .q4_g64_affine, .codes = &codes, .scales = &full_scales, .biases = full_biases[0..1] }, &[_]i32{0}, &out, 1, 1, 64, 1, null),
+    );
+
+    // Empty scales/biases must return InvalidShape.
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.groupedLinear(&x, .{ .format = .q4_g64_affine, .codes = &codes, .scales = &.{}, .biases = &full_biases }, &[_]i32{0}, &out, 1, 1, 64, 1, null),
+    );
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.groupedLinear(&x, .{ .format = .q4_g64_affine, .codes = &codes, .scales = &full_scales, .biases = &.{} }, &[_]i32{0}, &out, 1, 1, 64, 1, null),
+    );
+
+    // Control: full 2-expert scales & biases succeed and decode both experts accurately.
+    // Expert 0: 64 * 1.0 * (1 * 0.5 + 0.0) = 32.0; expert 1: 64 * 1.0 * (2 * 0.25 + 1.0) = 96.0.
+    var out2: [2]u16 = undefined;
+    try ref.groupedLinear(&x, .{ .format = .q4_g64_affine, .codes = &codes, .scales = &full_scales, .biases = &full_biases }, &[_]i32{ 1, 0 }, &out2, 1, 2, 64, 1, null);
+    try std.testing.expectEqualSlices(u16, &.{ bf(96.0), bf(32.0) }, &out2);
+}
+
 test "native llm: view, slice and structured preflight errors" {
     const llm = qs.llm;
     var base: qs.Tensor = .{
