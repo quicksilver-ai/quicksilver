@@ -78,9 +78,26 @@ fn writeValue(out: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, v: View,
 }
 
 fn formatDouble(buf: *[32]u8, x: f64) []const u8 {
-    if (std.math.isNan(x)) return copy(buf, "nan");
-    if (std.math.isInf(x)) return copy(buf, if (std.math.signbit(x)) "-inf" else "inf");
-    return formatFloat(buf, @floatCast(x));
+    const bits: u64 = @bitCast(x);
+    const biased: i32 = @intCast((bits >> 52) & 0x7ff);
+    const fraction: u64 = bits & 0x000f_ffff_ffff_ffff;
+    if (biased == 0x7ff) {
+        if (fraction != 0) return copy(buf, "nan");
+        return copy(buf, if (bits >> 63 != 0) "-inf" else "inf");
+    }
+    const neg = (bits >> 63) != 0;
+    if (biased == 0 and fraction == 0) {
+        if (neg) {
+            buf[0] = '-';
+            buf[1] = '0';
+            return buf[0..2];
+        }
+        buf[0] = '0';
+        return buf[0..1];
+    }
+    const mantissa: u64 = if (biased == 0) fraction else fraction | (@as(u64, 1) << 52);
+    const exp2: i32 = (if (biased == 0) 1 else biased) - 1075;
+    return formatExact(buf, neg, mantissa, exp2);
 }
 
 fn decimal(buf: *[32]u8, x: anytype) []const u8 {
@@ -105,20 +122,30 @@ pub fn formatFloat(buf: *[32]u8, x: f32) []const u8 {
         if (fraction != 0) return copy(buf, "nan");
         return copy(buf, if (bits >> 31 != 0) "-inf" else "inf");
     }
+    const neg = (bits >> 31) != 0;
+    if (biased == 0 and fraction == 0) {
+        if (neg) {
+            buf[0] = '-';
+            buf[1] = '0';
+            return buf[0..2];
+        }
+        buf[0] = '0';
+        return buf[0..1];
+    }
+    const mantissa: u64 = if (biased == 0) fraction else fraction | (1 << 23);
+    const exp2: i32 = (if (biased == 0) 1 else biased) - 150;
+    return formatExact(buf, neg, mantissa, exp2);
+}
+
+fn formatExact(buf: *[32]u8, neg: bool, mantissa: u64, exp2: i32) []const u8 {
     var len: usize = 0;
-    if (bits >> 31 != 0) {
+    if (neg) {
         buf[0] = '-';
         len = 1;
-    }
-    if (biased == 0 and fraction == 0) {
-        buf[len] = '0';
-        return buf[0 .. len + 1];
     }
 
     // |x| = mantissa * 2^exp2 exactly; as a decimal integer times a power of ten, that is
     // mantissa * 2^exp2 for exp2 >= 0 and mantissa * 5^-exp2 * 10^exp2 below.
-    const mantissa: u64 = if (biased == 0) fraction else fraction | (1 << 23);
-    const exp2: i32 = (if (biased == 0) 1 else biased) - 150;
     var exact = Decimal.init(mantissa);
     var point: i32 = 0;
     if (exp2 >= 0) {
@@ -200,11 +227,11 @@ fn copy(dst: []u8, src: []const u8) []const u8 {
     return dst[0..src.len];
 }
 
-/// An exact non-negative integer in base 10^9 limbs, least significant first. A float32 needs at
-/// most 2^24 * 5^149 (112 digits) or 2^24 * 2^104 (39 digits).
+/// An exact non-negative integer in base 10^9 limbs, least significant first. Covers all IEEE-754
+/// float32 and float64 values: smallest float64 subnormal is 2^-1074 (767 decimal digits <= 810).
 const Decimal = struct {
     const base: u64 = 1_000_000_000;
-    const max_limbs = 16;
+    const max_limbs = 90;
     const max_digits = max_limbs * 9;
 
     limbs: [max_limbs]u32 = @splat(0),

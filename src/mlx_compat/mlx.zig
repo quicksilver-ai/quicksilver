@@ -2638,6 +2638,14 @@ pub const ArrayBox = struct {
     /// Final resource drop when `hold.refs` reaches 0 (either on the caller thread when GPU-idle,
     /// or inside a Metal command-buffer completion handler). Takes leaf locks only (`pool.mu`,
     /// ring `mu`; never `hc.mu` and never `g_rt`), holds no raw `*Runtime`, and never waits on GPU.
+    /// Single-owner gate for host readers that interpret `self._tensor_raw.dtype`: returns
+    /// `Error.InvalidDType` for any array carrying an `unsupported_dtype` (such as CPU-only
+    /// `float64`) so readers cannot silently reinterpret its backing bytes as `.uint64`.
+    inline fn deviceDType(self: *const ArrayBox) ext.Error!ext.DType {
+        if (self.unsupported_dtype != null) return ext.Error.InvalidDType;
+        return self._tensor_raw.dtype;
+    }
+
     fn dropHold(h: *ext.Hold) void {
         const self: *ArrayBox = @fieldParentPtr("hold", h);
         self.dropSelf();
@@ -3017,18 +3025,20 @@ const libm = struct {
 };
 
 fn writeElemFromF64(dst_ptr: [*]u8, idx: usize, dt: ext.DType, v: f64) void {
+    // Match stock MLX ARM64 C++ `static_cast<DstT>(double)`: sub-64-bit integer targets convert
+    // via 64-bit signed truncating conversion (`fcvtzs x0, d0`) and keep the low bits; uint64
+    // converts via unsigned 64-bit truncating conversion (`fcvtzu x0, d0`).
+    const i64_bits: u64 = @bitCast(safeFloatToInt(i64, v));
     switch (dt) {
         .bool_ => dst_ptr[idx] = if (v != 0.0) 1 else 0,
-        // Match ARM64 C++ `static_cast<uint8_t/uint16_t>(double)` (signed 32-bit truncating
-        // conversion then low-byte/low-halfword mask) for sub-word unsigned targets.
-        .uint8 => dst_ptr[idx] = @truncate(@as(u32, @bitCast(safeFloatToInt(i32, v)))),
-        .int8 => dst_ptr[idx] = @bitCast(safeFloatToInt(i8, v)),
-        .uint16 => std.mem.writeInt(u16, dst_ptr[idx * 2 ..][0..2], @truncate(@as(u32, @bitCast(safeFloatToInt(i32, v)))), .little),
-        .int16 => std.mem.writeInt(i16, dst_ptr[idx * 2 ..][0..2], safeFloatToInt(i16, v), .little),
-        .uint32 => std.mem.writeInt(u32, dst_ptr[idx * 4 ..][0..4], safeFloatToInt(u32, v), .little),
-        .int32 => std.mem.writeInt(i32, dst_ptr[idx * 4 ..][0..4], safeFloatToInt(i32, v), .little),
+        .uint8 => dst_ptr[idx] = @truncate(i64_bits),
+        .int8 => dst_ptr[idx] = @truncate(i64_bits),
+        .uint16 => std.mem.writeInt(u16, dst_ptr[idx * 2 ..][0..2], @truncate(i64_bits), .little),
+        .int16 => std.mem.writeInt(i16, dst_ptr[idx * 2 ..][0..2], @bitCast(@as(u16, @truncate(i64_bits))), .little),
+        .uint32 => std.mem.writeInt(u32, dst_ptr[idx * 4 ..][0..4], @truncate(safeFloatToInt(u64, v)), .little),
+        .int32 => std.mem.writeInt(i32, dst_ptr[idx * 4 ..][0..4], @bitCast(@as(u32, @truncate(i64_bits))), .little),
         .uint64 => std.mem.writeInt(u64, dst_ptr[idx * 8 ..][0..8], safeFloatToInt(u64, v), .little),
-        .int64 => std.mem.writeInt(i64, dst_ptr[idx * 8 ..][0..8], safeFloatToInt(i64, v), .little),
+        .int64 => std.mem.writeInt(i64, dst_ptr[idx * 8 ..][0..8], @bitCast(i64_bits), .little),
         .float16 => std.mem.writeInt(u16, dst_ptr[idx * 2 ..][0..2], @bitCast(@as(f16, @floatCast(v))), .little),
         .bfloat16 => std.mem.writeInt(u16, dst_ptr[idx * 2 ..][0..2], ext.types.f32ToBf16(@floatCast(v)), .little),
         .float32 => std.mem.writeInt(u32, dst_ptr[idx * 4 ..][0..4], @bitCast(@as(f32, @floatCast(v))), .little),
@@ -5778,6 +5788,12 @@ fn readScalarF64(box: *ArrayBox) ext.Error!f64 {
 
 pub fn mlx_array_item_float32(res: *f32, arr: mlx_array) callconv(.c) c_int {
     const box = boxFromArr(arr) orelse return -1;
+    if (isFloat64Box(box)) {
+        if (box.storage == .empty or box.meta().elemCount() != 1) return -1;
+        const p = box.hostPtrAfterEnsure() orelse return -1;
+        @memcpy(std.mem.asBytes(res), p[0..4]);
+        return 0;
+    }
     const v = readScalarF64(box) catch return -1;
     res.* = @floatCast(v);
     return 0;
@@ -5802,9 +5818,15 @@ fn safeFloatToInt(comptime T: type, v: f64) T {
 pub fn mlx_array_item_int32(res: *i32, arr: mlx_array) callconv(.c) c_int {
     const box = boxFromArr(arr) orelse return -1;
     if (box.storage == .empty or box.meta().elemCount() != 1) return -1;
+    if (isFloat64Box(box)) {
+        const p = box.hostPtrAfterEnsure() orelse return -1;
+        @memcpy(std.mem.asBytes(res), p[0..4]);
+        return 0;
+    }
     ensureHostReadable(box) catch return -1;
     const p = box.hostPtrAfterEnsure() orelse return -1;
-    res.* = switch (box.meta().dtype) {
+    const dt = box.deviceDType() catch return -1;
+    res.* = switch (dt) {
         .int32 => std.mem.readInt(i32, p[0..4], .little),
         .uint32 => @bitCast(std.mem.readInt(u32, p[0..4], .little)),
         .int64 => @truncate(std.mem.readInt(i64, p[0..8], .little)),
@@ -5816,6 +5838,12 @@ pub fn mlx_array_item_int32(res: *i32, arr: mlx_array) callconv(.c) c_int {
 
 pub fn mlx_array_item_bool(res: *bool, arr: mlx_array) callconv(.c) c_int {
     const box = boxFromArr(arr) orelse return -1;
+    if (isFloat64Box(box)) {
+        if (box.storage == .empty or box.meta().elemCount() != 1) return -1;
+        const p = box.hostPtrAfterEnsure() orelse return -1;
+        res.* = p[0] != 0;
+        return 0;
+    }
     const v = readScalarF64(box) catch return -1;
     res.* = (v != 0.0);
     return 0;
@@ -8690,7 +8718,13 @@ fn readScalarBitsAsDType(vb: *ArrayBox, target_dt: ext.DType) ext.Error!u64 {
     if (vb.storage == .empty or vb.meta().elemCount() != 1) return ext.Error.InvalidShape;
     try ensureHostReadable(vb);
     const p = vb.hostPtrAfterEnsure() orelse return ext.Error.InvalidShape;
-    const src_dt = vb.meta().dtype;
+    if (isFloat64Box(vb)) {
+        const v: f64 = @bitCast(std.mem.readInt(u64, p[0..8], .little));
+        var out_buf: [8]u8 = @splat(0);
+        writeElemFromF64(&out_buf, 0, target_dt, v);
+        return std.mem.readInt(u64, &out_buf, .little);
+    }
+    const src_dt = try vb.deviceDType();
     if (src_dt == target_dt) {
         var raw_bits: u64 = 0;
         const bs = target_dt.byteSize();
@@ -8773,15 +8807,35 @@ fn readScalarBitsAsDType(vb: *ArrayBox, target_dt: ext.DType) ext.Error!u64 {
 }
 
 pub fn mlx_full(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, val: mlx_array, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
-    _ = s;
     const vb = boxFromArr(val) orelse return -1;
     if (vb.storage == .empty or shape_num > ext.types.MAX_DIMS) return -1;
-    const dt = toQsDType(dtype) catch return -1;
     var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     if (shape_num > 0) {
         const sp = shape orelse return -1;
         for (0..shape_num) |i| dims[i] = @intCast(sp[i]);
     }
+    if (dtype == .float64) {
+        if (!isCpuStream(s)) return failErr("[full] float64 is not supported on the GPU");
+        if (vb.meta().elemCount() == 1) {
+            const v = readScalarF64(vb) catch return -1;
+            const out = allocHostF64Box(dims[0..shape_num]) catch return -1;
+            const total = out.meta().elemCount();
+            if (total > 0) {
+                const dst: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
+                @memset(dst[0..total], v);
+            }
+            assignResult(res, out);
+            return 0;
+        }
+        var v_f64 = mlx_array_new();
+        defer _ = mlx_array_free(v_f64);
+        if (mlx_astype(&v_f64, val, .float64, s) != 0) return -1;
+        var bcast = mlx_array_new();
+        defer _ = mlx_array_free(bcast);
+        if (mlx_broadcast_to(&bcast, v_f64, shape, shape_num, s) != 0) return -1;
+        return mlx_copy(res, bcast, s);
+    }
+    const dt = toQsDType(dtype) catch return -1;
     const can_cpu_scalar = (vb.meta().elemCount() == 1 and
         !(if (tls_session) |sess| (sess.record_only and isDynamicInRecordOnlySession(vb, sess)) else false) and
         (vb.isLazy() or vb.hostPtrAfterEnsure() != null));
@@ -8919,6 +8973,7 @@ pub fn mlx_pad(
 ) callconv(.c) c_int {
     const src = boxFromArr(a) orelse return -1;
     if (src.storage == .empty) return -1;
+    if (src.unsupported_dtype != null) return failErr("[pad] float64 is not supported");
     const nd: usize = src.meta().ndim;
     if (axes_num != low_pad_num or axes_num != high_pad_num or axes_num > nd) return -1;
 
@@ -9441,64 +9496,274 @@ fn runBinaryOp(res: *mlx_array, a: mlx_array, b: mlx_array, op: u32, force_float
     return 0;
 }
 
+const HostF64BinaryMode = enum {
+    scalar_scalar,
+    scalar_vector,
+    vector_scalar,
+    vector_vector,
+    general,
+};
+
+fn isColContiguousHost(shape: []const i32, strides: []const i64) bool {
+    var acc: i64 = 1;
+    for (shape, strides) |dim, st| {
+        if (dim == 0) return true;
+        if (dim > 1) {
+            if (st != acc) return false;
+            acc *= dim;
+        }
+    }
+    return true;
+}
+
+fn sameShapeHost(a: []const i32, b: []const i32) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (x != y) return false;
+    }
+    return true;
+}
+
+inline fn opScalarF64(op: u32, va: f64, vb: f64) f64 {
+    // Matches stock MLX base_simd.h:291-319 for scalar & tail positions.
+    return switch (op) {
+        0 => va + vb,
+        1 => va - vb,
+        2 => va * vb,
+        3 => va / vb,
+        5 => if (std.math.isNan(va)) va else if (va > vb) va else vb,
+        6 => if (std.math.isNan(va)) va else if (va < vb) va else vb,
+        8 => libm.pow(va, vb),
+        else => unreachable,
+    };
+}
+
+inline fn opSimdElemF64(op: u32, va: f64, vb: f64) f64 {
+    // Matches stock MLX accelerate_simd.h:219-234 for 4-wide SIMD chunks.
+    return switch (op) {
+        0 => va + vb,
+        1 => va - vb,
+        2 => va * vb,
+        3 => va / vb,
+        5 => if (std.math.isNan(vb)) vb else if (std.math.isNan(va)) va else @max(va, vb),
+        6 => if (std.math.isNan(vb)) vb else if (std.math.isNan(va)) va else @min(va, vb),
+        else => unreachable,
+    };
+}
+
+fn applyVecOpF64(op: u32, a_ptr: [*]const f64, b_ptr: [*]const f64, dst: [*]f64, len: usize, mode: HostF64BinaryMode) void {
+    // Matches stock MLX binary.h VectorVector/VectorScalar/ScalarVector with simd::max_size<double> == 4.
+    const simd_end = len & ~@as(usize, 3);
+    var i: usize = 0;
+    if (op == 8 and comptime builtin.os.tag == .macos) {
+        while (i < simd_end) : (i += 2) {
+            const a0 = if (mode == .scalar_vector) a_ptr[0] else a_ptr[i];
+            const a1 = if (mode == .scalar_vector) a_ptr[0] else a_ptr[i + 1];
+            const b0 = if (mode == .vector_scalar) b_ptr[0] else b_ptr[i];
+            const b1 = if (mode == .vector_scalar) b_ptr[0] else b_ptr[i + 1];
+            const r = libm._simd_pow_d2(.{ a0, a1 }, .{ b0, b1 });
+            dst[i] = r[0];
+            dst[i + 1] = r[1];
+        }
+    } else if (op == 8) {
+        while (i < simd_end) : (i += 1) {
+            const va = if (mode == .scalar_vector) a_ptr[0] else a_ptr[i];
+            const vb = if (mode == .vector_scalar) b_ptr[0] else b_ptr[i];
+            dst[i] = libm.pow(va, vb);
+        }
+    } else {
+        while (i < simd_end) : (i += 1) {
+            const va = if (mode == .scalar_vector) a_ptr[0] else a_ptr[i];
+            const vb = if (mode == .vector_scalar) b_ptr[0] else b_ptr[i];
+            dst[i] = opSimdElemF64(op, va, vb);
+        }
+    }
+    while (i < len) : (i += 1) {
+        const va = if (mode == .scalar_vector) a_ptr[0] else a_ptr[i];
+        const vb = if (mode == .vector_scalar) b_ptr[0] else b_ptr[i];
+        dst[i] = opScalarF64(op, va, vb);
+    }
+}
+
+fn ensureHostF64Box(box: *ArrayBox) ext.Error!*ArrayBox {
+    if (isFloat64Box(box)) {
+        box.retain();
+        return box;
+    }
+    try ensureHostReadable(box);
+    const shp = box.meta().shapeSlice();
+    const out = try allocHostF64Box(shp);
+    errdefer out.release();
+    const total = out.meta().elemCount();
+    if (total > 0) {
+        const dst: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
+        const str = box.meta().stridesSlice();
+        const is_contig = box.meta().isRowContiguous();
+        for (0..total) |i| {
+            const off: i64 = if (is_contig) @intCast(i) else stridedElemOffset(shp, str, i);
+            dst[i] = readElemAsF64(box, off);
+        }
+    }
+    return out;
+}
+
+inline fn offsetF64Ptr(base: [*]const f64, elem_off: i64) [*]const f64 {
+    return if (elem_off >= 0) base + @as(usize, @intCast(elem_off)) else base - @as(usize, @intCast(-elem_off));
+}
+
 fn runBinaryOpHostF64(res: *mlx_array, ab_raw: *ArrayBox, bb_raw: *ArrayBox, op: u32) c_int {
     switch (op) {
         0, 1, 2, 3, 5, 6, 8 => {},
         else => return failErr("[binary] float64 is not supported for this op"),
     }
-    if (!isFloat64Box(ab_raw)) ensureHostReadable(ab_raw) catch return -1;
-    if (!isFloat64Box(bb_raw)) ensureHostReadable(bb_raw) catch return -1;
-    const bc = computeBroadcast2(ab_raw.metaTensor(), bb_raw.metaTensor()) catch return -1;
+    const ab = ensureHostF64Box(ab_raw) catch return -1;
+    defer ab.release();
+    const bb = ensureHostF64Box(bb_raw) catch return -1;
+    defer bb.release();
+
+    const bc = computeBroadcast2(ab.metaTensor(), bb.metaTensor()) catch return -1;
     const out = allocHostF64Box(bc.shape[0..bc.ndim]) catch return -1;
     const total = out.meta().elemCount();
     if (total == 0) {
         assignResult(res, out);
         return 0;
     }
+
+    const a_ptr: [*]const f64 = @ptrCast(@alignCast(ab.hostPtrAfterEnsure().?));
+    const b_ptr: [*]const f64 = @ptrCast(@alignCast(bb.hostPtrAfterEnsure().?));
     const dst: [*]f64 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
-    const shp = bc.shape[0..bc.ndim];
-    const ast = bc.a_strides[0..bc.ndim];
-    const bst = bc.b_strides[0..bc.ndim];
-    if (op == 8 and comptime builtin.os.tag == .macos) {
-        const use_simd = bc.is_contig or ab_raw.meta().elemCount() == 1 or bb_raw.meta().elemCount() == 1;
-        if (use_simd) {
-            // Match stock MLX accelerate_simd.h (max_size<double> == 4): contiguous and scalar-broadcast
-            // power runs 4-element chunks through Apple's _simd_pow_d2 and the tail through scalar pow.
-            const simd_end = total & ~@as(usize, 3);
-            var i: usize = 0;
-            while (i < simd_end) : (i += 2) {
-                const a0 = readElemAsF64(ab_raw, if (bc.is_contig) @intCast(i) else stridedElemOffset(shp, ast, i));
-                const a1 = readElemAsF64(ab_raw, if (bc.is_contig) @intCast(i + 1) else stridedElemOffset(shp, ast, i + 1));
-                const b0 = readElemAsF64(bb_raw, if (bc.is_contig) @intCast(i) else stridedElemOffset(shp, bst, i));
-                const b1 = readElemAsF64(bb_raw, if (bc.is_contig) @intCast(i + 1) else stridedElemOffset(shp, bst, i + 1));
-                const r = libm._simd_pow_d2(.{ a0, a1 }, .{ b0, b1 });
-                dst[i] = r[0];
-                dst[i + 1] = r[1];
+
+    const a_shp = ab.meta().shapeSlice();
+    const b_shp = bb.meta().shapeSlice();
+    const a_str = ab.meta().stridesSlice();
+    const b_str = bb.meta().stridesSlice();
+    const a_rc = ab.meta().isRowContiguous();
+    const b_rc = bb.meta().isRowContiguous();
+    const a_cc = isColContiguousHost(a_shp, a_str);
+    const b_cc = isColContiguousHost(b_shp, b_str);
+    const a_scalar = ab.meta().elemCount() == 1;
+    const b_scalar = bb.meta().elemCount() == 1;
+    const same_sh = sameShapeHost(a_shp, b_shp);
+
+    // Match stock MLX get_binary_op_type (mlx/backend/common/binary.h) and binary_op_cpu (cpu/binary.h).
+    if (a_scalar and b_scalar) {
+        dst[0] = opScalarF64(op, a_ptr[0], b_ptr[0]);
+        assignResult(res, out);
+        return 0;
+    }
+    if (a_scalar and (b_rc or b_cc)) {
+        if (!b_rc) {
+            out._tensor_raw.strides = bb.meta().strides;
+            out.syncStridesU();
+        }
+        applyVecOpF64(op, a_ptr, b_ptr, dst, total, .scalar_vector);
+        assignResult(res, out);
+        return 0;
+    }
+    if (b_scalar and (a_rc or a_cc)) {
+        if (!a_rc) {
+            out._tensor_raw.strides = ab.meta().strides;
+            out.syncStridesU();
+        }
+        applyVecOpF64(op, a_ptr, b_ptr, dst, total, .vector_scalar);
+        assignResult(res, out);
+        return 0;
+    }
+    if (same_sh and ((a_rc and b_rc) or (a_cc and b_cc))) {
+        if (!a_rc) {
+            out._tensor_raw.strides = ab.meta().strides;
+            out.syncStridesU();
+        }
+        applyVecOpF64(op, a_ptr, b_ptr, dst, total, .vector_vector);
+        assignResult(res, out);
+        return 0;
+    }
+
+    // General path: collapse contiguous dimensions (stock collapse_contiguous_dims) and check for a
+    // contiguous inner block of length >= 16 (stock cpu/binary.h:186-235).
+    var c_shape: [ext.types.MAX_DIMS]i32 = undefined;
+    var c_astr: [ext.types.MAX_DIMS]i64 = undefined;
+    var c_bstr: [ext.types.MAX_DIMS]i64 = undefined;
+    var c_ostr: [ext.types.MAX_DIMS]i64 = undefined;
+    var c_nd: usize = 0;
+    {
+        const out_str = out.meta().stridesSlice();
+        for (0..bc.ndim) |d| {
+            const dim = bc.shape[d];
+            if (dim == 1) continue;
+            const as = bc.a_strides[d];
+            const bs = bc.b_strides[d];
+            const os = out_str[d];
+            if (c_nd > 0 and
+                c_astr[c_nd - 1] == as * dim and
+                c_bstr[c_nd - 1] == bs * dim and
+                c_ostr[c_nd - 1] == os * dim)
+            {
+                c_shape[c_nd - 1] *= dim;
+                c_astr[c_nd - 1] = as;
+                c_bstr[c_nd - 1] = bs;
+                c_ostr[c_nd - 1] = os;
+            } else {
+                c_shape[c_nd] = dim;
+                c_astr[c_nd] = as;
+                c_bstr[c_nd] = bs;
+                c_ostr[c_nd] = os;
+                c_nd += 1;
             }
-            while (i < total) : (i += 1) {
-                const a_off: i64 = if (bc.is_contig) @intCast(i) else stridedElemOffset(shp, ast, i);
-                const b_off: i64 = if (bc.is_contig) @intCast(i) else stridedElemOffset(shp, bst, i);
-                dst[i] = libm.pow(readElemAsF64(ab_raw, a_off), readElemAsF64(bb_raw, b_off));
-            }
-            assignResult(res, out);
-            return 0;
         }
     }
-    for (0..total) |i| {
-        const a_off: i64 = if (bc.is_contig) @intCast(i) else stridedElemOffset(shp, ast, i);
-        const b_off: i64 = if (bc.is_contig) @intCast(i) else stridedElemOffset(shp, bst, i);
-        const va = readElemAsF64(ab_raw, a_off);
-        const vb = readElemAsF64(bb_raw, b_off);
-        dst[i] = switch (op) {
-            0 => va + vb,
-            1 => va - vb,
-            2 => va * vb,
-            3 => va / vb,
-            5 => if (std.math.isNan(vb)) vb else if (std.math.isNan(va)) va else @max(va, vb),
-            6 => if (std.math.isNan(vb)) vb else if (std.math.isNan(va)) va else @min(va, vb),
-            8 => libm.pow(va, vb),
-            else => unreachable,
-        };
+    if (c_nd == 0) {
+        dst[0] = opScalarF64(op, a_ptr[0], b_ptr[0]);
+        assignResult(res, out);
+        return 0;
+    }
+
+    var a_rc_dim: usize = c_nd;
+    while (a_rc_dim > 0 and c_astr[a_rc_dim - 1] == c_ostr[a_rc_dim - 1]) : (a_rc_dim -= 1) {}
+    var b_rc_dim: usize = c_nd;
+    while (b_rc_dim > 0 and c_bstr[b_rc_dim - 1] == c_ostr[b_rc_dim - 1]) : (b_rc_dim -= 1) {}
+    var a_s_dim: usize = c_nd;
+    while (a_s_dim > 0 and c_astr[a_s_dim - 1] == 0) : (a_s_dim -= 1) {}
+    var b_s_dim: usize = c_nd;
+    while (b_s_dim > 0 and c_bstr[b_s_dim - 1] == 0) : (b_s_dim -= 1) {}
+
+    var inner_mode: HostF64BinaryMode = .general;
+    var split_dim: usize = c_nd;
+    if (@max(a_rc_dim, b_rc_dim) < c_nd) {
+        inner_mode = .vector_vector;
+        split_dim = @max(a_rc_dim, b_rc_dim);
+    } else if (@max(a_rc_dim, b_s_dim) < c_nd) {
+        inner_mode = .vector_scalar;
+        split_dim = @max(a_rc_dim, b_s_dim);
+    } else if (@max(a_s_dim, b_rc_dim) < c_nd) {
+        inner_mode = .scalar_vector;
+        split_dim = @max(a_s_dim, b_rc_dim);
+    }
+    if (split_dim == 0 or c_ostr[split_dim - 1] < 16) {
+        inner_mode = .general;
+        split_dim = c_nd;
+    }
+
+    if (inner_mode != .general) {
+        const inner_len: usize = @intCast(c_ostr[split_dim - 1]);
+        const outer_total: usize = total / inner_len;
+        const o_shp = c_shape[0..split_dim];
+        const o_ast = c_astr[0..split_dim];
+        const o_bst = c_bstr[0..split_dim];
+        for (0..outer_total) |oi| {
+            const a_off = stridedElemOffset(o_shp, o_ast, oi);
+            const b_off = stridedElemOffset(o_shp, o_bst, oi);
+            applyVecOpF64(op, offsetF64Ptr(a_ptr, a_off), offsetF64Ptr(b_ptr, b_off), dst + oi * inner_len, inner_len, inner_mode);
+        }
+    } else {
+        const shp = c_shape[0..c_nd];
+        const ast = c_astr[0..c_nd];
+        const bst = c_bstr[0..c_nd];
+        for (0..total) |i| {
+            const va = offsetF64Ptr(a_ptr, stridedElemOffset(shp, ast, i))[0];
+            const vb = offsetF64Ptr(b_ptr, stridedElemOffset(shp, bst, i))[0];
+            dst[i] = opScalarF64(op, va, vb);
+        }
     }
     assignResult(res, out);
     return 0;
@@ -14875,7 +15140,10 @@ pub fn mlx_array_data_int16(arr: mlx_array) callconv(.c) ?[*]const i16 {
 }
 
 fn scalarBits(comptime T: type, res: *T, arr: mlx_array, dtype: mlx_dtype) c_int {
-    if (mlx_array_size(arr) != 1 or mlx_array_dtype(arr) != dtype) return -1;
+    const box = boxFromArr(arr) orelse return -1;
+    if (box.storage == .empty or box.meta().elemCount() != 1) return -1;
+    if (!isFloat64Box(box) and mlx_array_dtype(arr) != dtype) return -1;
+    if (isFloat64Box(box) and @sizeOf(T) > 8) return -1;
     const bytes = arrayDataReadOnly(arr) orelse return -1;
     @memcpy(std.mem.asBytes(res), bytes[0..@sizeOf(T)]);
     return 0;
