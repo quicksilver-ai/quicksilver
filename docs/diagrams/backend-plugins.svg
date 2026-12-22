@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1400" height="864" viewBox="0 0 1400 864" role="img" aria-labelledby="bp-title bp-desc">
   <title id="bp-title">Quicksilver backend plugins: install, load and run</title>
-  <desc id="bp-desc">Three bands. Install: after qpk init, qpk add backend:name (metal or cuda today), qpk resolve, qpk approve, qpk install --allow-builds and qpk verify, each with the same --endpoint, put libquickname in .quickpack/backends/. Load: the runtime scans QUICKSILVER_BACKEND_PATH, then .quickpack/backends/, checks the file with fsopen.checkLoadableInDir, opens it with plugin_boundary.open, checks the init symbol with acceptCode, calls qs_backend_plugin_init_v3 to copy out the QsBackendVTable, checks that the plugin's ABI version equals QS_BACKEND_ABI_VERSION and that the written size equals the host's QsBackendVTable size, and checks every non-null slot with acceptCode. Run: Device, Stream, Event, Pipeline, Buffer and Encoder each store the vtable that created their backend handle and call only that vtable. There is one vtable per backend kind, from quickmetal, quickcuda, quickrdna4 or quickhip. The backend status table in docs/ARCHITECTURE.md gives each backend's status.</desc>
+  <desc id="bp-desc">Three bands. Install: after qpk init, qpk add backend:name (metal or cuda today), qpk resolve, qpk approve, qpk install --allow-builds and qpk verify, each with the same --endpoint, put libquickname in .quickpack/backends/. Load: the runtime scans QUICKSILVER_BACKEND_PATH, then .quickpack/backends/, checks the file with fsopen.checkLoadableInDir during discovery, opens it with plugin_boundary.open, checks the init symbol with acceptCode, calls qs_backend_plugin_init_v3 to copy out the QsBackendVTable, checks that the plugin's ABI version equals QS_BACKEND_ABI_VERSION and that the written size equals sizeof(QsBackendVTable), and checks every non-null slot with acceptCode. Run: Device, Stream, Event, Pipeline, Buffer, CommandBuffer and Encoder each store the vtable that created their backend handle and call only that vtable. There is one vtable per backend kind, from quickmetal, quickcuda, quickrdna4 or quickhip. The backend status table in docs/ARCHITECTURE.md gives each backend's status.</desc>
   <defs>
     <style>
       .bg { fill: #0f172a; }
@@ -90,7 +90,7 @@
   <rect x="508" y="262" width="384" height="74" rx="10" fill="#1e1b4b" stroke="#818cf8" stroke-width="1.5" />
   <text x="524" y="287" class="box-title">Check the file</text>
   <text x="524" y="308" class="box-sub">fsopen.checkLoadableInDir</text>
-  <text x="524" y="326" class="box-desc">Checks the file before dlopen</text>
+  <text x="524" y="326" class="box-desc">During discovery, checks the file before dlopen</text>
   <line x1="700" y1="336" x2="700" y2="354" class="arrow-indigo" marker-end="url(#ah-indigo)" />
 
   <rect x="508" y="356" width="384" height="74" rx="10" fill="#1e1b4b" stroke="#818cf8" stroke-width="1.5" />
@@ -114,7 +114,7 @@
   <rect x="508" y="638" width="384" height="74" rx="10" fill="#1e1b4b" stroke="#818cf8" stroke-width="1.5" />
   <text x="524" y="663" class="box-title">Check the ABI version and size</text>
   <text x="524" y="684" class="box-sub">must equal QS_BACKEND_ABI_VERSION</text>
-  <text x="524" y="702" class="box-desc">Then the written size must equal the host vtable size</text>
+  <text x="524" y="702" class="box-desc">Then the written size must equal sizeof(QsBackendVTable)</text>
   <line x1="700" y1="712" x2="700" y2="730" class="arrow-indigo" marker-end="url(#ah-indigo)" />
 
   <rect x="508" y="732" width="384" height="74" rx="10" fill="#1e1b4b" stroke="#818cf8" stroke-width="1.5" />
@@ -138,10 +138,10 @@
   <text x="1098" y="230" class="box-sub">Stream</text>
   <rect x="1198" y="210" width="104" height="30" rx="6" fill="#0f172a" stroke="#38bdf8" stroke-width="1" />
   <text x="1212" y="230" class="box-sub">Event</text>
-  <rect x="970" y="250" width="120" height="30" rx="6" fill="#0f172a" stroke="#38bdf8" stroke-width="1" />
-  <text x="984" y="270" class="box-sub">Pipeline</text>
-  <rect x="1100" y="250" width="140" height="30" rx="6" fill="#0f172a" stroke="#38bdf8" stroke-width="1" />
-  <text x="1114" y="270" class="box-sub">Buffer, Encoder</text>
+  <rect x="970" y="250" width="148" height="30" rx="6" fill="#0f172a" stroke="#38bdf8" stroke-width="1" />
+  <text x="984" y="270" class="box-sub">Pipeline, Buffer</text>
+  <rect x="1128" y="250" width="194" height="30" rx="6" fill="#0f172a" stroke="#38bdf8" stroke-width="1" />
+  <text x="1142" y="270" class="box-sub">CommandBuffer, Encoder</text>
   <text x="970" y="304" class="box-desc">Each call on a backend handle goes through a vtable</text>
   <line x1="1146" y1="318" x2="1146" y2="346" class="arrow-green" marker-end="url(#ah-green)" />
 
