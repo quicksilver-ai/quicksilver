@@ -1430,6 +1430,7 @@ pub fn build(b: *std.Build) void {
     const builtin_recipes_mod = addBuiltinRecipesModule(b, target, optimize);
     const qpk_lookup_mod_opt: ?*std.Build.Module = if (qpk_dep_opt) |qpk_dep| qpk_dep.module("quickpack_lookup") else null;
 
+    var qsrv_exe_opt: ?*std.Build.Step.Compile = null;
     const quickserve_mod_opt: ?*std.Build.Module = if (qpk_lookup_mod_opt) |qpl_mod| blk: {
         const m = b.addModule("quickserve", .{
             .root_source_file = b.path("packages/quickserve/src/root.zig"),
@@ -1469,6 +1470,7 @@ pub fn build(b: *std.Build) void {
             .name = "qsrv",
             .root_module = exe_mod,
         });
+        qsrv_exe_opt = exe;
         const install_qsrv = b.addInstallArtifact(exe, .{});
         b.step("qsrv", "Build and install the qsrv (quickserve) OpenAI-compatible HTTP server binary").dependOn(&install_qsrv.step);
         b.step("quickserve", "Build and install the qsrv (quickserve) OpenAI-compatible HTTP server binary").dependOn(&install_qsrv.step);
@@ -2218,6 +2220,12 @@ pub fn build(b: *std.Build) void {
         });
         qs_serve_test_step.dependOn(&b.addRunArtifact(qs_serve_unit_tests).step);
         qs_serve_test_step.dependOn(&b.addRunArtifact(qs_serve_tests).step);
+        if (qsrv_exe_opt) |qsrv_exe| {
+            const run_qsrv_stdio = b.addSystemCommand(&.{ "scripts/ci/run-test", "scripts/test-qsrv-stdio.sh" });
+            run_qsrv_stdio.addArtifactArg(qsrv_exe);
+            run_qsrv_stdio.has_side_effects = true;
+            qs_serve_test_step.dependOn(&run_qsrv_stdio.step);
+        }
         test_step.dependOn(qs_serve_test_step);
 
         const qs_serve_tsan_qst_mod = b.createModule(.{
