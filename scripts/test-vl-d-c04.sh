@@ -1466,5 +1466,11 @@ YAML
 )"
 expect_pass "C05_ok proven fetch-pinned output and quicktok paths pass" "$d_c05_ok"
 
+if out_qsa=$(bash "$ROOT/scripts/qpk-source-archive.sh" --check-workflow "$ROOT/.github/workflows/release-qpk.yml" 2>&1); then
+  pass "QSA1 qpk-source-archive.sh --check-workflow accepts current release-qpk.yml"
+else
+  fail "QSA1 qpk-source-archive.sh --check-workflow accepts current release-qpk.yml" "$out_qsa"
+fi
+
 echo "VL-D C04 checks: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]

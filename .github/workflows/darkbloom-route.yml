@@ -26,7 +26,7 @@ name: Darkbloom Route
 # repository's calling job may grant it too: then nobody but the run itself
 # can decide the run's route once its approval sets `require_run_proof`,
 # which routes the repository only with the token.
-on:
+"on":
   workflow_call:
     inputs:
       lanes:
