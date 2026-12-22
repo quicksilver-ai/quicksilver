@@ -80,7 +80,7 @@ One `Generation` owner in [activation.zig](../packages/quickpack/src/activation.
 
 qpk flushes files and parent directories at each step. It writes `quickpack.yaml` through a temporary file and a rename, and never after a failed publish.
 
-qpk does not detect two commands that run at once. [QUICKPACK-SUPPORT.md](QUICKPACK-SUPPORT.md#upgrade-and-recover) gives the one-command rule and the commands that skip recovery. Each command that opens a `Generation` runs crash recovery first, and `qpk scan` does the same through a read-only view. If a journal remains, recovery keeps the new generation only when it verifies. Otherwise recovery restores the earlier generation that the journal names. `qpk gc` keeps the active rollback chain, slots with a `.pin` marker, and slots with unknown or incomplete metadata ([gc.zig](../packages/quickpack/src/gc.zig)).
+[QUICKPACK-SUPPORT.md](QUICKPACK-SUPPORT.md#upgrade-and-recover) owns the one-command rule and the rule for when crash recovery runs. If a journal remains, recovery keeps the new generation only when it verifies. Otherwise recovery restores the earlier generation that the journal names. `qpk gc` keeps the active rollback chain, slots with a `.pin` marker, and slots with unknown or incomplete metadata ([gc.zig](../packages/quickpack/src/gc.zig)).
 
 **Proposed.** No change.
 

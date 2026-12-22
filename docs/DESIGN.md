@@ -19,7 +19,7 @@ This history page keeps the original reasons for the design. Do not use it as a 
 | CUDA, HIP, ROCm, RDNA and Vulkan work | [ENGINE-WORKFLOWS.md](ENGINE-WORKFLOWS.md) and the epics it links |
 | Environment variables | [ENVIRONMENT.md](ENVIRONMENT.md) |
 
-This rewrite removed the status, baseline and gap sections that earlier versions of this page had. [METAL-EPIC.md](METAL-EPIC.md) owns GPU verification status. [METAL-MIGRATION-HISTORY.md](METAL-MIGRATION-HISTORY.md) keeps the original speed targets. [KERNEL-GROUPS.md](KERNEL-GROUPS.md), [METAL-EPIC.md](METAL-EPIC.md) and the epics under [ENGINE-WORKFLOWS.md](ENGINE-WORKFLOWS.md) own the open gaps.
+Earlier versions of this page had status, baseline and gap sections. The owners above now hold those facts.
 
 ## Summary
 
@@ -68,21 +68,11 @@ The direct HSA backend was for AMD GPUs without the ROCm user-space stack. The H
 
 ### Layer 2: core runtime (`src/types.zig`, `src/device.zig`, `src/buffer.zig`, `src/arena.zig`, `src/encoder.zig`)
 
-This layer ran on the host CPU. It did not allocate heap memory during steady-state decode.
-
-- `Tensor` was a view: a buffer handle, a byte offset, an optional host pointer, a `DType` and up to 8 dimensions. Views such as `reshape` copied no bytes.
-- `Buffer` had three memory domains: `unified_shared`, `device_local` and `host_pinned`. On unified memory, `copyFromHost` and `copyToHost` were plain `memcpy` calls. Discrete GPUs would use stream copies.
-- `Arena` owned one GPU buffer and gave out 256-byte-aligned scratch tensors from a bump pointer (`allocTensor`, `mark`, `restore`, `reset`).
-- `WrapCache` wrapped external unified-memory allocations, such as memory-mapped weight files or MLX arrays, as 16 KB page-aligned GPU buffers. The design said discrete GPUs would copy weights into `device_local` buffers. No weight loader existed at that commit.
-- `Encoder` bound arguments and dispatched kernels. It returned a Zig error for a buffer slot index of 31 or higher, because Metal allows 31 slots. It also returned an error when inline bytes were 0 or more than 4,096, or when a grid dimension was 0.
+This layer ran on the host CPU. It did not allocate heap memory during steady-state decode. Its types were `Tensor`, `Buffer`, `Arena`, `WrapCache` and `Encoder`. The "Core runtime and replay types" block under [Engineering details](#engineering-details) describes each one.
 
 ### Layer 3: kernel compile and replay (`src/device.zig`, `src/custom_kernel.zig`, `src/replay.zig`)
 
-This layer ran on the host CPU.
-
-- `PipelineCache` compiled `KernelBundle` sources into a thread-safe map. The map key was a Wyhash of the backend, kernel language, source, function name and math mode. On macOS, `qs_metal.m` picked Metal 4.1 on macOS 27, Metal 4.0 on macOS 26, Metal 3.2 on macOS 15 and Metal 3.1 otherwise.
-- `custom_kernel` wrapped kernel bodies in MLX-compatible Metal Shading Language (MSL) headers. `dispatchWithInit` copied the MLX `set_init_value` pre-fill. Kernel bodies from `turbonax` and `qwen4_hint8` could run without changes.
-- `ReplayGraph` stored a flat array of `DispatchCmd` records: pipeline, buffer slots, inline constants, shared memory sizes and patchable input and output slots. `enc.attachRecorder(&graph)` recorded each dispatch while the encoder also ran it. `graph.replay()` later encoded the same list with no heap allocation.
+This layer ran on the host CPU. `PipelineCache` cached compiled kernels, `custom_kernel` ran kernel bodies written for MLX, and `ReplayGraph` recorded dispatches for replay. The same details block describes them.
 
 ### Layer 4: GPU kernels (`src/metal/qs_ops.metal`, `src/ops.zig`)
 
@@ -141,6 +131,25 @@ We audited the `qwen4_hint8` plugin and the `turbonax` library. Both are outside
 - Single-stream trunk decode (`B=1`) also called a two-input concat and a dense attention fallback for contexts under 2,048 tokens.
 
 [QWEN4-PORT.md](QWEN4-PORT.md) owns the current port.
+
+</details>
+
+<details>
+<summary>Core runtime and replay types at 2bf2b0f2</summary>
+
+Layer 2, the core runtime:
+
+- `Tensor` was a view: a buffer handle, a byte offset, an optional host pointer, a `DType` and up to 8 dimensions. Views such as `reshape` copied no bytes.
+- `Buffer` had three memory domains: `unified_shared`, `device_local` and `host_pinned`. On unified memory, `copyFromHost` and `copyToHost` were plain `memcpy` calls. Discrete GPUs would use stream copies.
+- `Arena` owned one GPU buffer and gave out 256-byte-aligned scratch tensors from a bump pointer (`allocTensor`, `mark`, `restore`, `reset`).
+- `WrapCache` wrapped external unified-memory allocations, such as memory-mapped weight files or MLX arrays, as 16 KB page-aligned GPU buffers. The design said discrete GPUs would copy weights into `device_local` buffers. No weight loader existed at that commit.
+- `Encoder` bound arguments and dispatched kernels. It returned a Zig error for a buffer slot index of 31 or higher, because Metal allows 31 slots. It also returned an error when inline bytes were 0 or more than 4,096, or when a grid dimension was 0.
+
+Layer 3, kernel compile and replay:
+
+- `PipelineCache` compiled `KernelBundle` sources into a thread-safe map. The map key was a Wyhash of the backend, kernel language, source, function name and math mode. On macOS, `qs_metal.m` picked Metal 4.1 on macOS 27, Metal 4.0 on macOS 26, Metal 3.2 on macOS 15 and Metal 3.1 otherwise.
+- `custom_kernel` wrapped kernel bodies in MLX-compatible Metal Shading Language (MSL) headers. `dispatchWithInit` copied the MLX `set_init_value` pre-fill. Kernel bodies from `turbonax` and `qwen4_hint8` could run without changes.
+- `ReplayGraph` stored a flat array of `DispatchCmd` records: pipeline, buffer slots, inline constants, shared memory sizes and patchable input and output slots. `enc.attachRecorder(&graph)` recorded each dispatch while the encoder also ran it. `graph.replay()` later encoded the same list with no heap allocation.
 
 </details>
 
