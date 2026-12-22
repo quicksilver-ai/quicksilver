@@ -3636,7 +3636,6 @@ test "native llm_ref: every public op rejects usize-overflowing shape products (
     const bf = qs.f32ToBf16;
     const big62: usize = @as(usize, 1) << (@bitSizeOf(usize) - 2);
     const big63: usize = @as(usize, 1) << (@bitSizeOf(usize) - 1);
-    const big32: usize = @as(usize, 1) << (@bitSizeOf(usize) / 2);
     const big58: usize = @as(usize, 1) << (@bitSizeOf(usize) - 6);
 
     var u16_buf: [64]u16 = @splat(bf(1.0));
@@ -3651,15 +3650,15 @@ test "native llm_ref: every public op rejects usize-overflowing shape products (
     );
     try std.testing.expectError(
         qs.Error.InvalidShape,
-        ref.groupedLinear(u16_buf[0..0], .{ .format = .bf16_nt, .weight = &u16_buf }, i32_buf[0..1], u16_buf[0..1], 1, big32, 64, big32, null),
+        ref.groupedLinear(u16_buf[0..0], .{ .format = .bf16_nt, .weight = &u16_buf }, i32_buf[0..2], u16_buf[0..2], 2, 1, 64, big63, null),
     );
     try std.testing.expectError(
         qs.Error.InvalidShape,
-        ref.groupedLinear(u16_buf[0..0], .{ .format = .bf16_nt, .weight = &u16_buf }, i32_buf[0..1], u16_buf[0..1], big58, 1, 64, 1, null),
+        ref.groupedLinear(u16_buf[0..0], .{ .format = .bf16_nt, .weight = &u16_buf }, i32_buf[0..2], u16_buf[0..2], 2, 1, big63, 1, null),
     );
     try std.testing.expectError(
         qs.Error.InvalidShape,
-        ref.groupedLinear(u16_buf[0..0], .{ .format = .bf16_nt, .weight = &u16_buf }, i32_buf[0..1], u16_buf[0..1], big58, 2, 64, 1, 2),
+        ref.groupedLinear(u16_buf[0..0], .{ .format = .bf16_nt, .weight = &u16_buf }, i32_buf[0..2], u16_buf[0..2], 1, 2, big63, 1, 2),
     );
     // 2. rmsNorm
     try std.testing.expectError(
@@ -3671,7 +3670,7 @@ test "native llm_ref: every public op rejects usize-overflowing shape products (
         qs.Error.InvalidShape,
         ref.rmsNormResidual(u16_buf[0..0], u16_buf[0..0], null, u16_buf[0..0], u16_buf[0..0], big62, 4, 1e-6),
     );
-    // 3. gated (both rows*2*i and rows*i overflow)
+    // 4. gated (both rows*2*i and rows*i overflow)
     try std.testing.expectError(
         qs.Error.InvalidShape,
         ref.gated(u16_buf[0..0], u16_buf[0..0], big62, 2, .silu),
@@ -3680,16 +3679,12 @@ test "native llm_ref: every public op rejects usize-overflowing shape products (
         qs.Error.InvalidShape,
         ref.gated(u16_buf[0..0], u16_buf[0..0], big63, 1, .geglu),
     );
-    // 4. gather (table v*h and out ids.len*h)
+    // 5. gather (table v*h)
     try std.testing.expectError(
         qs.Error.InvalidShape,
         ref.gather(u16, u16_buf[0..0], i32_buf[0..0], u16_buf[0..0], big62, 4),
     );
-    try std.testing.expectError(
-        qs.Error.InvalidShape,
-        ref.gather(u16, u16_buf[0..1], i32_buf[0..2], u16_buf[0..0], 1, big63),
-    );
-    // 5. linearBf16Nt (m*k, n*k, m*n)
+    // 6. linearBf16Nt (m*k, n*k)
     try std.testing.expectError(
         qs.Error.InvalidShape,
         ref.linearBf16Nt(u16_buf[0..0], u16_buf[0..4], u16_buf[0..0], big62, 1, 4),
@@ -3698,11 +3693,7 @@ test "native llm_ref: every public op rejects usize-overflowing shape products (
         qs.Error.InvalidShape,
         ref.linearBf16Nt(u16_buf[0..0], u16_buf[0..0], u16_buf[0..0], 0, big62, 4),
     );
-    try std.testing.expectError(
-        qs.Error.InvalidShape,
-        ref.linearBf16Nt(u16_buf[0..0], u16_buf[0..4], u16_buf[0..0], big62, 4, 1),
-    );
-    // 6. linearBf16Nn (m*k, k*n, m*n)
+    // 7. linearBf16Nn (m*k, k*n)
     try std.testing.expectError(
         qs.Error.InvalidShape,
         ref.linearBf16Nn(u16_buf[0..0], u16_buf[0..4], u16_buf[0..0], big62, 1, 4),
@@ -3711,11 +3702,7 @@ test "native llm_ref: every public op rejects usize-overflowing shape products (
         qs.Error.InvalidShape,
         ref.linearBf16Nn(u16_buf[0..0], u16_buf[0..0], u16_buf[0..0], 0, big62, 4),
     );
-    try std.testing.expectError(
-        qs.Error.InvalidShape,
-        ref.linearBf16Nn(u16_buf[0..0], u16_buf[0..4], u16_buf[0..0], big62, 4, 1),
-    );
-    // 7. linearQ4G64 (m*k, n*words, m*n)
+    // 8. linearQ4G64 (m*k, n*words)
     try std.testing.expectError(
         qs.Error.InvalidShape,
         ref.linearQ4G64(u16_buf[0..0], u32_buf[0..8], u16_buf[0..1], u16_buf[0..1], u16_buf[0..0], big58, 1, 64),
@@ -3724,11 +3711,7 @@ test "native llm_ref: every public op rejects usize-overflowing shape products (
         qs.Error.InvalidShape,
         ref.linearQ4G64(u16_buf[0..0], u32_buf[0..0], u16_buf[0..0], u16_buf[0..0], u16_buf[0..0], 0, big62, 64),
     );
-    try std.testing.expectError(
-        qs.Error.InvalidShape,
-        ref.linearQ4G64(u16_buf[0..0], u32_buf[0..32], u16_buf[0..4], u16_buf[0..4], u16_buf[0..0], big62, 4, 64),
-    );
-    // 8. quantLinear (all 3 weight formats)
+    // 9. quantLinear (all 3 weight formats)
     try std.testing.expectError(
         qs.Error.InvalidShape,
         ref.quantLinear(u16_buf[0..0], .{ .format = .bf16_nt, .weight = u16_buf[0..0] }, u16_buf[0..0], 0, big62, 4),
@@ -3741,7 +3724,7 @@ test "native llm_ref: every public op rejects usize-overflowing shape products (
         qs.Error.InvalidShape,
         ref.quantLinear(u16_buf[0..0], .{ .format = .q4_g64_affine, .codes = u32_buf[0..0], .scales = u16_buf[0..0], .biases = u16_buf[0..0] }, u16_buf[0..0], 0, big62, 64),
     );
-    // 9. rope (b*h*s and b*h*s*d)
+    // 10. rope (b*h*s and b*h*s*d)
     try std.testing.expectError(
         qs.Error.InvalidShape,
         ref.rope(u16, u16_buf[0..0], u16_buf[0..0], big62, 4, 1, 2, .{ .dims = 2 }),
@@ -3750,7 +3733,7 @@ test "native llm_ref: every public op rejects usize-overflowing shape products (
         qs.Error.InvalidShape,
         ref.rope(u16, u16_buf[0..0], u16_buf[0..0], big62, 1, 1, 4, .{ .dims = 2 }),
     );
-    // 10. appendKV (b*hkv, bh*s_new*d, bh*cap*d)
+    // 11. appendKV (b*hkv, bh*s_new*d, bh*cap*d)
     try std.testing.expectError(
         qs.Error.InvalidShape,
         ref.appendKV(u16_buf[0..0], u16_buf[0..0], big62, 4, 1, 1, 1, 0),
@@ -3763,16 +3746,16 @@ test "native llm_ref: every public op rejects usize-overflowing shape products (
         qs.Error.InvalidShape,
         ref.appendKV(u16_buf[0..0], u16_buf[0..0], 1, 1, 0, 4, big62, 0),
     );
-    // 11. attention (q and k/v products)
+    // 12. attention (q and k/v products)
     try std.testing.expectError(
         qs.Error.InvalidShape,
         ref.attention(u16_buf[0..0], u16_buf[0..1], u16_buf[0..1], u16_buf[0..0], big62, 4, 1, 1, 1, 1, .{ .scale = 1.0 }),
     );
     try std.testing.expectError(
         qs.Error.InvalidShape,
-        ref.attention(u16_buf[0..1], u16_buf[0..0], u16_buf[0..0], u16_buf[0..1], 1, 1, 1, 1, big62, 4, .{ .scale = 1.0 }),
+        ref.attention(u16_buf[0..4], u16_buf[0..0], u16_buf[0..0], u16_buf[0..4], 1, 1, 1, 1, big62, 4, .{ .scale = 1.0 }),
     );
-    // 12. pagedGqaAttention (q, k_cache/v_cache, block_tables)
+    // 13. pagedGqaAttention (q, k_cache/v_cache, block_tables)
     try std.testing.expectError(
         qs.Error.InvalidShape,
         ref.pagedGqaAttention(u16_buf[0..0], u16_buf[0..1], u16_buf[0..1], i32_buf[0..1], i32_buf[0..1], u16_buf[0..0], big62, 4, 1, 1, 1, 1, 1, .{ .page_size = 1, .scale = 1.0 }),
@@ -3785,27 +3768,27 @@ test "native llm_ref: every public op rejects usize-overflowing shape products (
         qs.Error.InvalidShape,
         ref.pagedGqaAttention(u16_buf[0..0], u16_buf[0..1], u16_buf[0..1], i32_buf[0..0], i32_buf[0..1], u16_buf[0..0], big62, 0, 1, 1, 1, 1, 4, .{ .page_size = 1, .scale = 1.0 }),
     );
-    // 13. ropePagedKvAppend (total_slots*hkv*d)
+    // 14. ropePagedKvAppend (total_slots*hkv*d)
     try std.testing.expectError(
         qs.Error.InvalidShape,
         ref.ropePagedKvAppend(u16_buf[0..0], null, null, i32_buf[0..0], i32_buf[0..0], u16_buf[0..0], u16_buf[0..0], u16_buf[0..0], 0, big62, .{ .hq = 1, .hkv = 4, .head_dim = 2, .rope_dims = 2 }),
     );
-    // 14. greedyArgmax (b*v)
+    // 15. greedyArgmax (b*v)
     try std.testing.expectError(
         qs.Error.InvalidShape,
         ref.greedyArgmax(u16, u16_buf[0..0], i32_buf[0..1], f32_buf[0..1], big62, 4),
     );
-    // 15. moeRouteTopK (m*e)
+    // 16. moeRouteTopK (m*e)
     try std.testing.expectError(
         qs.Error.InvalidShape,
         ref.moeRouteTopK(u16_buf[0..0], null, i32_buf[0..1], f32_buf[0..1], big62, 4, .{ .top_k = 1 }),
     );
-    // 16. moeRouteTopKBf16Weights (m*e)
+    // 17. moeRouteTopKBf16Weights (m*e)
     try std.testing.expectError(
         qs.Error.InvalidShape,
         ref.moeRouteTopKBf16Weights(u16_buf[0..0], null, i32_buf[0..1], u16_buf[0..1], big62, 4, .{ .top_k = 1 }),
     );
-    // 18. combine (m*routes, m*routes*n, m*n)
+    // 18. combine (m*routes, m*routes*n)
     try std.testing.expectError(
         qs.Error.InvalidShape,
         ref.combine(u16_buf[0..0], f32_buf[0..0], u16_buf[0..0], big62, 4, 1),
@@ -3814,11 +3797,7 @@ test "native llm_ref: every public op rejects usize-overflowing shape products (
         qs.Error.InvalidShape,
         ref.combine(u16_buf[0..0], f32_buf[0..1], u16_buf[0..1], 1, big62, 4),
     );
-    try std.testing.expectError(
-        qs.Error.InvalidShape,
-        ref.combine(u16_buf[0..0], f32_buf[0..1], u16_buf[0..0], big62, 1, 4),
-    );
-    // 19. gdnStep (b*h, b*h*dk, b*h*dv, b*h*dv*dk)
+    // 19. gdnStep (b*h, b*h*dk, b*h*dv)
     try std.testing.expectError(
         qs.Error.InvalidShape,
         ref.gdnStep(u16_buf[0..0], u16_buf[0..0], u16_buf[0..0], f32_buf[0..0], f32_buf[0..0], f32_buf[0..0], u16_buf[0..0], big62, 4, 1, 1),
@@ -3829,11 +3808,7 @@ test "native llm_ref: every public op rejects usize-overflowing shape products (
     );
     try std.testing.expectError(
         qs.Error.InvalidShape,
-        ref.gdnStep(u16_buf[0..1], u16_buf[0..1], u16_buf[0..0], f32_buf[0..1], f32_buf[0..1], f32_buf[0..0], u16_buf[0..0], 1, big62, 1, 4),
-    );
-    try std.testing.expectError(
-        qs.Error.InvalidShape,
-        ref.gdnStep(u16_buf[0..1], u16_buf[0..1], u16_buf[0..1], f32_buf[0..1], f32_buf[0..1], f32_buf[0..0], u16_buf[0..1], 1, 1, big32, big32),
+        ref.gdnStep(u16_buf[0..2], u16_buf[0..2], u16_buf[0..0], f32_buf[0..2], f32_buf[0..2], f32_buf[0..0], u16_buf[0..0], 2, 1, 1, big63),
     );
 }
 

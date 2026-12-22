@@ -6719,6 +6719,9 @@ test "LLM-REF-LEN-1: forbids raw multiplications in .len guards and for-range bo
         "fn checkedProduct(dims: []const usize) usize { return dims.len; }\npub fn f(x: []const u16, a: usize, b: usize, c: usize) bool { return x.len < a * b * c; }\n",
         "fn checkedProduct(dims: []const usize) usize { return dims.len; }\npub fn f(x: []const u16, r: usize, h: usize) bool { return x.len < r *% h; }\n",
         "fn checkedProduct(dims: []const usize) usize { return dims.len; }\npub fn f(t: usize, r: usize) void { for (0..t * r) |_| {} }\n",
+        "fn checkedProduct(dims: []const usize) usize { return dims.len; }\npub fn f(x: []const u16, r: usize, h: usize) bool { const need = r *% h; return x.len < need; }\n",
+        "fn checkedProduct(dims: []const usize) usize { return dims.len; }\npub fn f(x: []const u16, a: usize, b: usize) bool { const t = a * b; const need = t; return x.len < need; }\n",
+        "fn checkedProduct(dims: []const usize) usize { return dims.len; }\npub fn f(t: usize, r: usize) void { const total = t * r; for (0..total) |_| {} }\n",
     };
     for (red_cases) |src| {
         try expectCleanParse(a, src);

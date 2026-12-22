@@ -2045,34 +2045,6 @@ const Walker = struct {
         return std.mem.eql(u8, tree.tokenSlice(field_tok), "len");
     }
 
-    fn reportRawMulsInExpr(self: *Walker, row_i: usize, expr: Ast.Node.Index, where: []const u8) !void {
-        var stack: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
-        defer stack.deinit(self.scratch);
-        try stack.append(self.scratch, expr);
-        var kids: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
-        defer kids.deinit(self.scratch);
-
-        while (stack.pop()) |cur| {
-            switch (self.tree.nodeTag(cur)) {
-                .mul, .mul_wrap, .mul_sat => {
-                    const tok = self.tree.nodeMainToken(cur);
-                    const cur_decl = self.tokDecl(tok);
-                    const msg = try std.fmt.allocPrint(
-                        self.allocator,
-                        "raw multiplication in {s}; compute shape products through checkedProduct (#1140)",
-                        .{where},
-                    );
-                    defer self.allocator.free(msg);
-                    try self.emitRowHitAtDecl(row_i, tok, cur_decl, "*", msg);
-                },
-                else => {},
-            }
-            kids.clearRetainingCapacity();
-            const child_slice = try ast.children(self.tree, cur, &kids, self.scratch);
-            for (child_slice) |kid| try stack.append(self.scratch, kid);
-        }
-    }
-
     fn evalNoRawMulInLenGuardRules(self: *Walker) !void {
         if (!self.has_no_raw_mul_in_len_guard_rule) return;
 
@@ -2083,18 +2055,161 @@ const Walker = struct {
             }
             if (!pathInScope(self.rel_path, row.scope)) continue;
 
+            const MulBinding = struct {
+                name: []const u8,
+                tainted_tok: ?Ast.TokenIndex,
+                depth: usize,
+            };
             const Ctx = struct {
                 walker: *Walker,
                 row_i: usize,
                 include_tests: bool,
+                bindings: std.ArrayListUnmanaged(MulBinding) = .empty,
+                depth: usize = 0,
+
+                fn isScopeNode(tag: Ast.Node.Tag) bool {
+                    return switch (tag) {
+                        .block,
+                        .block_semicolon,
+                        .block_two,
+                        .block_two_semicolon,
+                        .fn_decl,
+                        .test_decl,
+                        .container_decl,
+                        .container_decl_trailing,
+                        .container_decl_two,
+                        .container_decl_two_trailing,
+                        .container_decl_arg,
+                        .container_decl_arg_trailing,
+                        => true,
+                        else => false,
+                    };
+                }
+
+                fn lookupTainted(self_ctx: *const @This(), name: []const u8) ?Ast.TokenIndex {
+                    var i = self_ctx.bindings.items.len;
+                    while (i > 0) {
+                        i -= 1;
+                        if (std.mem.eql(u8, self_ctx.bindings.items[i].name, name)) {
+                            return self_ctx.bindings.items[i].tainted_tok;
+                        }
+                    }
+                    return null;
+                }
+
+                fn exprRawMulTok(self_ctx: *const @This(), expr: Ast.Node.Index) !?Ast.TokenIndex {
+                    const tree = self_ctx.walker.tree;
+                    const scratch = self_ctx.walker.scratch;
+                    var stack: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
+                    defer stack.deinit(scratch);
+                    try stack.append(scratch, expr);
+                    var kids: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
+                    defer kids.deinit(scratch);
+
+                    while (stack.pop()) |cur| {
+                        switch (tree.nodeTag(cur)) {
+                            .mul, .mul_wrap, .mul_sat => return tree.nodeMainToken(cur),
+                            .identifier => {
+                                const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(cur)));
+                                if (self_ctx.lookupTainted(nm)) |tok| return tok;
+                            },
+                            else => {},
+                        }
+                        kids.clearRetainingCapacity();
+                        const child_slice = try ast.children(tree, cur, &kids, scratch);
+                        for (child_slice) |kid| try stack.append(scratch, kid);
+                    }
+                    return null;
+                }
+
+                fn checkGuardExpr(self_ctx: *const @This(), expr: Ast.Node.Index, where: []const u8) !void {
+                    const tree = self_ctx.walker.tree;
+                    const scratch = self_ctx.walker.scratch;
+                    var stack: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
+                    defer stack.deinit(scratch);
+                    try stack.append(scratch, expr);
+                    var kids: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
+                    defer kids.deinit(scratch);
+
+                    while (stack.pop()) |cur| {
+                        switch (tree.nodeTag(cur)) {
+                            .mul, .mul_wrap, .mul_sat => {
+                                const tok = tree.nodeMainToken(cur);
+                                const cur_decl = self_ctx.walker.tokDecl(tok);
+                                const msg = try std.fmt.allocPrint(
+                                    self_ctx.walker.allocator,
+                                    "raw multiplication in {s}; compute shape products through checkedProduct (#1140)",
+                                    .{where},
+                                );
+                                defer self_ctx.walker.allocator.free(msg);
+                                try self_ctx.walker.emitRowHitAtDecl(self_ctx.row_i, tok, cur_decl, "*", msg);
+                            },
+                            .identifier => {
+                                const tok = tree.nodeMainToken(cur);
+                                const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tok));
+                                if (self_ctx.lookupTainted(nm) != null) {
+                                    const cur_decl = self_ctx.walker.tokDecl(tok);
+                                    const msg = try std.fmt.allocPrint(
+                                        self_ctx.walker.allocator,
+                                        "raw-multiplication local '{s}' in {s}; compute shape products through checkedProduct (#1140)",
+                                        .{ nm, where },
+                                    );
+                                    defer self_ctx.walker.allocator.free(msg);
+                                    try self_ctx.walker.emitRowHitAtDecl(self_ctx.row_i, tok, cur_decl, nm, msg);
+                                }
+                            },
+                            else => {},
+                        }
+                        kids.clearRetainingCapacity();
+                        const child_slice = try ast.children(tree, cur, &kids, scratch);
+                        for (child_slice) |kid| try stack.append(scratch, kid);
+                    }
+                }
             };
             const Hooks = struct {
                 pub fn enter(ctx: *Ctx, node: Ast.Node.Index) !bool {
                     const tree = ctx.walker.tree;
+                    const scratch = ctx.walker.scratch;
                     const main_tok = tree.nodeMainToken(node);
+                    const tag = tree.nodeTag(node);
+                    if (Ctx.isScopeNode(tag)) {
+                        ctx.depth += 1;
+                        if (tag == .fn_decl) {
+                            var pbuf: [1]Ast.Node.Index = undefined;
+                            if (tree.fullFnProto(&pbuf, tree.nodeData(node).node_and_node[0])) |proto| {
+                                var pit = proto.iterate(tree);
+                                while (pit.next()) |param| {
+                                    if (param.name_token) |nt| {
+                                        const nm = try ast.decodeIdent(scratch, tree.tokenSlice(nt));
+                                        try ctx.bindings.append(scratch, .{ .name = nm, .tainted_tok = null, .depth = ctx.depth });
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if (!ctx.include_tests and ctx.walker.tokInTest(main_tok)) return true;
 
-                    switch (tree.nodeTag(node)) {
+                    switch (tag) {
+                        .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
+                            if (tree.fullVarDecl(node)) |vd| {
+                                const name_tok = vd.ast.mut_token + 1;
+                                const nm = try ast.decodeIdent(scratch, tree.tokenSlice(name_tok));
+                                const tainted_tok = if (vd.ast.init_node.unwrap()) |init_n|
+                                    try ctx.exprRawMulTok(init_n)
+                                else
+                                    null;
+                                try ctx.bindings.append(scratch, .{ .name = nm, .tainted_tok = tainted_tok, .depth = ctx.depth });
+                            }
+                        },
+                        .assign => {
+                            const pair = tree.nodeData(node).node_and_node;
+                            if (tree.nodeTag(pair[0]) == .identifier) {
+                                const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(pair[0])));
+                                const tainted_tok = try ctx.exprRawMulTok(pair[1]);
+                                try ctx.bindings.append(scratch, .{ .name = nm, .tainted_tok = tainted_tok, .depth = ctx.depth });
+                            }
+                        },
                         .less_than,
                         .less_or_equal,
                         .greater_than,
@@ -2104,22 +2219,31 @@ const Walker = struct {
                         => {
                             const pair = tree.nodeData(node).node_and_node;
                             if (isLenFieldAccess(tree, pair[0])) {
-                                try ctx.walker.reportRawMulsInExpr(ctx.row_i, pair[1], ".len comparison");
+                                try ctx.checkGuardExpr(pair[1], ".len comparison");
                             }
                             if (isLenFieldAccess(tree, pair[1])) {
-                                try ctx.walker.reportRawMulsInExpr(ctx.row_i, pair[0], ".len comparison");
+                                try ctx.checkGuardExpr(pair[0], ".len comparison");
                             }
                         },
                         .for_range => {
                             const pair = tree.nodeData(node).node_and_opt_node;
-                            try ctx.walker.reportRawMulsInExpr(ctx.row_i, pair[0], "for range bound");
+                            try ctx.checkGuardExpr(pair[0], "for range bound");
                             if (pair[1].unwrap()) |end_node| {
-                                try ctx.walker.reportRawMulsInExpr(ctx.row_i, end_node, "for range bound");
+                                try ctx.checkGuardExpr(end_node, "for range bound");
                             }
                         },
                         else => {},
                     }
                     return true;
+                }
+
+                pub fn exit(ctx: *Ctx, node: Ast.Node.Index) !void {
+                    if (Ctx.isScopeNode(ctx.walker.tree.nodeTag(node))) {
+                        while (ctx.bindings.items.len > 0 and ctx.bindings.items[ctx.bindings.items.len - 1].depth == ctx.depth) {
+                            _ = ctx.bindings.pop();
+                        }
+                        ctx.depth -= 1;
+                    }
                 }
             };
 
@@ -2128,6 +2252,7 @@ const Walker = struct {
                 .row_i = ri,
                 .include_tests = row.include_tests,
             };
+            defer cctx.bindings.deinit(self.scratch);
             try ast.walk(self.scratch, self.tree, &cctx, Hooks);
         }
     }
