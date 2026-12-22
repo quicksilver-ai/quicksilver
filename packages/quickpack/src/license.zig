@@ -1615,13 +1615,23 @@ pub fn generateNoticesEmpty(allocator: Allocator, project_name: []const u8, proj
 }
 
 fn openNoticeDir(st: *const store.Store, e: NoticeEntryInput) !store.Dir {
-    return st.openPackageSection(e.kind, e.name) catch |err| switch (err) {
-        error.NotInstalled => return error.PackageNotInstalled,
-        error.PathEscape => {
-            std.debug.print("qpk: package folder for '{s}' is not accessible (symlink or wrong type)\n", .{e.name});
+    var opened = try st.openPackageSection(e.kind, e.name);
+    return switch (opened) {
+        .ok => |d| d,
+        .missing => |*issue| {
+            issue.deinit(st.allocator);
+            return error.PackageNotInstalled;
+        },
+        .wrong_type => |*issue| {
+            defer issue.deinit(st.allocator);
+            std.debug.print("qpk notices: package folder for '{s}' is not accessible (symlink or wrong type) ({s})\n", .{ e.name, issue.path });
             return error.PathEscape;
         },
-        error.IoFailed => return error.IoFailed,
+        .unreadable => |*issue| {
+            defer issue.deinit(st.allocator);
+            std.debug.print("qpk notices: package folder for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+            return error.IoFailed;
+        },
     };
 }
 
@@ -1656,18 +1666,23 @@ pub fn generateNotices(
     var missing: std.ArrayListUnmanaged([]const u8) = .empty;
     defer missing.deinit(allocator);
     for (entries) |e| {
-        var d = st.openPackageSection(e.kind, e.name) catch |err| switch (err) {
-            error.NotInstalled => {
+        var opened = try st.openPackageSection(e.kind, e.name);
+        defer opened.deinit(st.allocator);
+        switch (opened) {
+            .ok => {},
+            .missing => {
                 try missing.append(allocator, e.name);
                 continue;
             },
-            error.PathEscape => {
-                std.debug.print("qpk notices: package folder for '{s}' is not accessible (symlink or wrong type)\n", .{e.name});
+            .wrong_type => |issue| {
+                std.debug.print("qpk notices: package folder for '{s}' is not accessible (symlink or wrong type) ({s})\n", .{ e.name, issue.path });
                 return error.PathEscape;
             },
-            error.IoFailed => return error.IoFailed,
-        };
-        d.close();
+            .unreadable => |issue| {
+                std.debug.print("qpk notices: package folder for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                return error.IoFailed;
+            },
+        }
     }
     if (missing.items.len > 0) {
         std.debug.print("qpk notices: packages not installed:", .{});

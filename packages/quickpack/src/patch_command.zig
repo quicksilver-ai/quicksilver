@@ -38,26 +38,59 @@ fn capture(
     };
     const entry = sec.findEntry(name) orelse return error.InstallDependencyFirst;
     if (!patcher.isSafePatchTargetRel(target)) return error.InvalidPath;
-    const expected_hex = try manifest.validateLockedPin(entry);
-    var st = store.Store.open(a, ".", .live) catch |err| switch (err) {
-        error.NotInstalled => return error.InstallDependencyFirst,
-        error.PathEscape => return error.InvalidPath,
-        error.IoFailed => return error.IoFailed,
+    var opened_st = try store.Store.open(a, ".", .live);
+    defer opened_st.deinit(a);
+    const st = switch (opened_st) {
+        .ok => |*s| s,
+        .missing => return error.InstallDependencyFirst,
+        .wrong_type => |issue| {
+            std.debug.print("qpk patch: store path {s} ({s})\n", .{ issue.reason, issue.path });
+            return error.InvalidPath;
+        },
+        .unreadable => |issue| {
+            std.debug.print("qpk patch: store path {s} ({s})\n", .{ issue.reason, issue.path });
+            return error.IoFailed;
+        },
     };
-    defer st.close();
-    var pkg = st.openPackage(entry.kind, entry.name) catch |err| switch (err) {
-        error.NotInstalled => return error.InstallDependencyFirst,
-        error.PathEscape => return error.InvalidPath,
-        error.IoFailed => return error.IoFailed,
+    var opened_pkg = try st.openPackage(entry.kind, entry.name);
+    defer opened_pkg.deinit(a);
+    const pkg = switch (opened_pkg) {
+        .ok => |*d| d,
+        .missing => return error.InstallDependencyFirst,
+        .wrong_type => |issue| {
+            std.debug.print("qpk patch: package folder for '{s}' {s} ({s})\n", .{ entry.name, issue.reason, issue.path });
+            return error.InvalidPath;
+        },
+        .unreadable => |issue| {
+            std.debug.print("qpk patch: package folder for '{s}' {s} ({s})\n", .{ entry.name, issue.reason, issue.path });
+            return error.IoFailed;
+        },
     };
-    defer pkg.close();
+    var digest_out = try fetcher.verifyLockedDigest(a, pkg, entry, sec.key);
+    defer digest_out.deinit(a);
+    switch (digest_out) {
+        .match => {},
+        .mismatch => return error.ModifiedInstallation,
+        .wrong_type => |issue| {
+            std.debug.print("qpk patch: package '{s}' {s} ({s})\n", .{ entry.name, issue.reason, issue.path });
+            return error.InvalidPath;
+        },
+        .unreadable => |issue| {
+            std.debug.print("qpk patch: package '{s}' {s} ({s})\n", .{ entry.name, issue.reason, issue.path });
+            return error.IoFailed;
+        },
+    }
     // Open the target through the package handle: every intermediate component
     // and the leaf are opened without following symlinks; depth/dot segments
     // are refused by the walker.
-    const file_fd = store.openTreeRegular(a, pkg.fd, target) catch return error.InvalidPath;
+    const file_fd = store.openTreeRegular(a, pkg.fd, target) catch |err| switch (err) {
+        error.IoFailed => {
+            std.debug.print("qpk patch: '{s}/{s}' is not readable\n", .{ pkg.path, target });
+            return error.IoFailed;
+        },
+        else => return error.InvalidPath,
+    };
     defer _ = std.c.close(file_fd);
-    const hash = try fetcher.hashTreeFd(a, pkg.fd);
-    if (!std.ascii.eqlIgnoreCase(expected_hex, &hash)) return error.ModifiedInstallation;
     const content = try store.readFdAlloc(a, file_fd, 16 * 1024 * 1024);
     defer a.free(content);
     const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return error.InvalidPath;

@@ -244,9 +244,9 @@ test "golden: THIRD_PARTY_NOTICES.md output is byte-identical" {
         });
     }
     const store_mod = @import("store.zig");
-    var st = try store_mod.Store.openRoot(a, store);
-    defer st.close();
-    const notices = try lf.generateNotices(a, io, &st, "golden-app", "0.4.0");
+    var opened_st = try store_mod.Store.openRoot(a, store);
+    defer opened_st.deinit(a);
+    const notices = try lf.generateNotices(a, io, &opened_st.ok, "golden-app", "0.4.0");
     defer a.free(notices);
     try std.testing.expectEqualStrings(GOLDEN_NOTICES, notices);
 }
