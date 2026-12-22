@@ -47,7 +47,11 @@ pub const TRANSCENDENTAL_ENTRIES = [_][:0]const u8{
     "qs_llm_dense_gqa_attn_bf16",
 };
 
-// ── Single-source ABI param structs matching `.qk.hpp` kernels (zero defaults) ──
+// ── Single-source ABI constants & param structs matching `.qk.hpp` kernels (zero defaults) ──
+
+/// Maximum attention/RoPE head dimension supported by `qs_llm_transcendental.qk.hpp`
+/// (`QS_LLM_MAX_HEAD_DIM`, K30 single owner shared by kernel source and `src/ext/llm.zig`).
+pub const MAX_HEAD_DIM: u32 = 256;
 
 pub const ArgmaxParams = extern struct {
     B: u32,

@@ -463,8 +463,9 @@ QS_KERNEL qs_llm_rope_paged_kv_bf16(
         ? (row + (qs_u64)head_idx * (qs_u64)D)
         : (row + (qs_u64)(p.HQ + hkv) * (qs_u64)D);
 
-    // Load up to 256 dims into threadgroup memory for clean norm + paired RoPE.
-    QS_SHARED(float, buf, 256);
+    // Load up to QS_LLM_MAX_HEAD_DIM dims into threadgroup memory for clean norm + paired RoPE.
+#define QS_LLM_MAX_HEAD_DIM 256u
+    QS_SHARED(float, buf, QS_LLM_MAX_HEAD_DIM);
     float sum_sq = 0.0f;
     for (qs_u32 d = lane; d < D; d += 32u) {
         const float v = qs_nbf16_to_f32(src[d]);

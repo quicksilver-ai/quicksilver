@@ -1950,6 +1950,21 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const c_quickbatch_h = b.addTranslateC(.{
+        .root_source_file = b.path("packages/quickbatch/include/quickbatch.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const c_quickdraft_h = b.addTranslateC(.{
+        .root_source_file = b.path("packages/quickdraft/include/quickdraft.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const c_quickengine_h = b.addTranslateC(.{
+        .root_source_file = b.path("packages/quickengine/include/quickengine.h"),
+        .target = target,
+        .optimize = optimize,
+    });
     const quickquant_ver_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickquant/src/version.zig"),
         .target = target,
@@ -1994,8 +2009,14 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickbatch", .module = qb_test_pkg_mod },
             .{ .name = "quickdraft", .module = qd_test_pkg_mod },
+            .{ .name = "quickengine", .module = qe_mod },
+            .{ .name = "quickstream", .module = qst_serve_mod },
+            .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "c_backend_h", .module = c_backend_h.createModule() },
+            .{ .name = "c_quickbatch_h", .module = c_quickbatch_h.createModule() },
+            .{ .name = "c_quickdraft_h", .module = c_quickdraft_h.createModule() },
+            .{ .name = "c_quickengine_h", .module = c_quickengine_h.createModule() },
             .{ .name = "quickquant_version", .module = quickquant_ver_mod },
             .{ .name = "quickpack_version", .module = quickpack_ver_mod },
             .{ .name = "quickdevice_version", .module = quickdevice_ver_mod },
