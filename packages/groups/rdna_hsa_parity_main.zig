@@ -25,6 +25,7 @@ const plugin_boundary = @import("quicksilver").plugin_boundary;
 const kg_common = @import("quickgroup_common");
 const hsa = kg_common.hsa_loader;
 const rdna_sampling = @import("quickgroup_rdna_sampling");
+const rdna_attn = @import("quickgroup_rdna_attn");
 const kg_formats = @import("quickgroup_formats");
 const qf = @import("quickformats");
 
@@ -38,10 +39,12 @@ const CANARY_VAL_BITS: u32 = 0x7FC0_1234;
 
 pub const KernelChoice = enum {
     k_qsa_samp_topk,
+    k_qsa_topk,
     qs_fmt_quant_q8_1_f32,
 
     pub fn parse(s: []const u8) ?KernelChoice {
         if (std.mem.eql(u8, s, "k_qsa_samp_topk")) return .k_qsa_samp_topk;
+        if (std.mem.eql(u8, s, "k_qsa_topk")) return .k_qsa_topk;
         if (std.mem.eql(u8, s, "qs_fmt_quant_q8_1_f32")) return .qs_fmt_quant_q8_1_f32;
         return null;
     }
@@ -49,6 +52,7 @@ pub const KernelChoice = enum {
     pub fn entryName(self: KernelChoice) []const u8 {
         return switch (self) {
             .k_qsa_samp_topk => "k_qsa_samp_topk",
+            .k_qsa_topk => "k_qsa_topk",
             .qs_fmt_quant_q8_1_f32 => "qs_fmt_quant_q8_1_f32",
         };
     }
@@ -56,6 +60,7 @@ pub const KernelChoice = enum {
     pub fn referenceName(self: KernelChoice) []const u8 {
         return switch (self) {
             .k_qsa_samp_topk => "quickgroup_rdna_sampling.qsaSampTopkRef",
+            .k_qsa_topk => "quickgroup_rdna_attn.qsaTopkRef",
             .qs_fmt_quant_q8_1_f32 => "quickformats.quantizeRow(.q8_1_f32)",
         };
     }
@@ -440,6 +445,200 @@ fn runTopkParity(
     return cases.len;
 }
 
+const QsaTopkCaseSpec = struct {
+    name: []const u8,
+    pos0: u32,
+    nrows: u32,
+    ncols: u32,
+    kind: enum { specials, ties_and_signed_zero, random },
+};
+
+fn buildQsaTopkCaseInput(
+    allocator: std.mem.Allocator,
+    spec: QsaTopkCaseSpec,
+    stride: u32,
+    prng: *std.Random.DefaultPrng,
+) ![]f32 {
+    const total = @as(usize, spec.nrows) * @as(usize, stride);
+    const scores = try allocator.alloc(f32, total);
+    @memset(scores, 0.0);
+    const pos_zero: f32 = @bitCast(@as(u32, 0x0000_0000));
+    const neg_zero: f32 = @bitCast(@as(u32, 0x8000_0000));
+    const pos_inf: f32 = @bitCast(@as(u32, 0x7F80_0000));
+    const neg_inf: f32 = @bitCast(@as(u32, 0xFF80_0000));
+    const neg_sub: f32 = @bitCast(@as(u32, 0x8000_0001));
+    const pos_sub: f32 = @bitCast(@as(u32, 0x0000_0001));
+
+    for (0..spec.nrows) |r| {
+        const nv: usize = @intCast((@as(u64, spec.pos0) + @as(u64, r) + 1) >> 2);
+        const row = scores[r * @as(usize, stride) .. (r + 1) * @as(usize, stride)];
+        // Fill masked/padding tail (`c >= nv`) with +inf so any OOB read leaks into selection.
+        for (nv..@as(usize, stride)) |c| row[c] = pos_inf;
+
+        switch (spec.kind) {
+            .specials => {
+                for (0..nv) |c| {
+                    row[c] = @as(f32, @floatFromInt(@as(i32, @intCast(c % 131)) - 64)) * 0.25;
+                }
+                if (nv > 0) row[0] = neg_zero;
+                if (nv > 1) row[1] = pos_zero;
+                if (nv > 2) row[2] = pos_inf;
+                if (nv > 3) row[3] = neg_inf;
+                if (nv > 4) row[4] = neg_sub;
+                if (nv > 5) row[5] = pos_sub;
+            },
+            .ties_and_signed_zero => {
+                // Deliberate +0.0 vs -0.0 and multi-way tie boundary straddling the 512 cutoff.
+                for (0..nv) |c| {
+                    if (c < 200) {
+                        row[c] = pos_zero;
+                    } else if (c < 800) {
+                        row[c] = neg_zero;
+                    } else if ((c & 7) == 0) {
+                        row[c] = 1.5;
+                    } else {
+                        row[c] = neg_sub;
+                    }
+                }
+            },
+            .random => {
+                fillRandomLogits(prng, row[0..nv]);
+            },
+        }
+    }
+    return scores;
+}
+
+fn dispatchAndCompareQsaTopk(
+    sess: *const hsa.HsaSession,
+    kernel: hsa.KernelInfo,
+    spec: QsaTopkCaseSpec,
+    stride: u32,
+    scores: []const f32,
+    want_sel: []const u32,
+) ParityError!void {
+    const nrows_usize: usize = @intCast(spec.nrows);
+    const in_bytes = scores.len * @sizeOf(f32);
+    const out_bytes = nrows_usize * rdna_attn.ROW_SEL_BYTES;
+
+    const d_in = try sess.allocCoarseZeroed(in_bytes);
+    var timed_out = false;
+    defer if (!timed_out) sess.freeCoarse(d_in);
+    const d_out = try sess.allocCoarseZeroed(out_bytes);
+    defer if (!timed_out) sess.freeCoarse(d_out);
+
+    @memcpy(d_in, std.mem.sliceAsBytes(scores));
+    // Fill every output slot with CANARY_IDX so untouched Mode 0 tail [4..1024) and Mode 1/2 tail
+    // [4 + n_live .. 1024) are verified untouched.
+    const out_u32: [*]align(1) u32 = @ptrCast(d_out.ptr);
+    for (0..nrows_usize * rdna_attn.ROW_SEL_STRIDE_U32) |i| out_u32[i] = CANARY_IDX;
+
+    const ka: rdna_attn.QsaTopkKernarg = .{
+        .scores_ptr = @intFromPtr(d_in.ptr),
+        .sel_ptr = @intFromPtr(d_out.ptr),
+        .pos0 = spec.pos0,
+        .nrows = spec.nrows,
+        .stride = stride,
+        .ncols = spec.ncols,
+    };
+
+    sess.dispatchSync(
+        kernel,
+        .{ .workgroups_x = spec.nrows, .workgroup_size_x = 1024 },
+        std.mem.asBytes(&ka),
+        DISPATCH_TIMEOUT_NS,
+    ) catch |err| {
+        if (err == hsa.HsaError.DispatchTimeout) timed_out = true;
+        return err;
+    };
+
+    const got_u32: [*]align(1) const u32 = @ptrCast(d_out.ptr);
+    for (0..nrows_usize) |r| {
+        const base = r * rdna_attn.ROW_SEL_STRIDE_U32;
+        const w_row = want_sel[base .. base + rdna_attn.ROW_SEL_STRIDE_U32];
+        // Header words [0..4): n_live, nv, mode, threshold.
+        for (0..rdna_attn.ROW_HEADER_U32) |h| {
+            if (got_u32[base + h] != w_row[h]) return ParityError.ParityMismatch;
+        }
+        const n_live: usize = @intCast(w_row[0]);
+        const mode: u32 = w_row[2];
+        const written_end: usize = if (mode == 0) rdna_attn.ROW_HEADER_U32 else rdna_attn.ROW_HEADER_U32 + n_live;
+        for (rdna_attn.ROW_HEADER_U32..written_end) |s| {
+            if (got_u32[base + s] != w_row[s]) return ParityError.ParityMismatch;
+        }
+        for (written_end..rdna_attn.ROW_SEL_STRIDE_U32) |s| {
+            if (got_u32[base + s] != CANARY_IDX) return ParityError.ParityMismatch;
+        }
+    }
+}
+
+fn runQsaTopkParity(
+    allocator: std.mem.Allocator,
+    sess: *const hsa.HsaSession,
+    cfg: RunConfig,
+    good_kernel: hsa.KernelInfo,
+    wrong_kernel: hsa.KernelInfo,
+    inputs_hasher: *std.crypto.hash.sha2.Sha256,
+    outputs_hasher: *std.crypto.hash.sha2.Sha256,
+) ParityError!usize {
+    const full_cases = [_]QsaTopkCaseSpec{
+        // Mode 0 (nv <= 512): dense header-only, incl. nv = 0 and nv = 512 boundary.
+        .{ .name = "mode0_dense_nv0_to_5", .pos0 = 0, .nrows = 4, .ncols = 64, .kind = .specials },
+        .{ .name = "mode0_exact_512", .pos0 = 2047, .nrows = 1, .ncols = 512, .kind = .specials },
+        // Mode 1 (nv > 512 && ncols <= 1024): bitonic crossing 512 -> 513 + ties & signed zero.
+        .{ .name = "mode1_bitonic_cross_512_513", .pos0 = 2050, .nrows = 2, .ncols = 768, .kind = .specials },
+        .{ .name = "mode1_bitonic_ties_1024", .pos0 = 3200, .nrows = 2, .ncols = 1024, .kind = .ties_and_signed_zero },
+        // Mode 2 (ncols > 1024): radix select with +0/-0 tie boundary and larger random tables.
+        .{ .name = "mode2_radix_ties_signed_zero", .pos0 = 4099, .nrows = 2, .ncols = 1028, .kind = .ties_and_signed_zero },
+        .{ .name = "mode2_radix_random_4096", .pos0 = 12287, .nrows = 2, .ncols = 4096, .kind = .random },
+    };
+    const compact_cases = [_]QsaTopkCaseSpec{
+        .{ .name = "mode0_dense_nv5", .pos0 = 19, .nrows = 2, .ncols = 64, .kind = .specials },
+        .{ .name = "mode1_bitonic_cross_512_513", .pos0 = 2050, .nrows = 2, .ncols = 768, .kind = .ties_and_signed_zero },
+        .{ .name = "mode2_radix_ties_signed_zero", .pos0 = 4099, .nrows = 2, .ncols = 1028, .kind = .ties_and_signed_zero },
+    };
+    const cases: []const QsaTopkCaseSpec = if (cfg.compact_cases) &compact_cases else &full_cases;
+
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    var wrong_rejected = false;
+
+    for (cases) |spec| {
+        const stride: u32 = @intCast(rdna_attn.requiredRowStride(spec.ncols));
+        const scores = try buildQsaTopkCaseInput(allocator, spec, stride, &prng);
+        defer allocator.free(scores);
+
+        const sel_len = @as(usize, spec.nrows) * rdna_attn.ROW_SEL_STRIDE_U32;
+        const want_sel = try allocator.alloc(u32, sel_len);
+        defer allocator.free(want_sel);
+        @memset(want_sel, CANARY_IDX);
+
+        rdna_attn.qsaTopkRef(scores, want_sel, spec.pos0, spec.nrows, stride, spec.ncols) catch {
+            return ParityError.InvalidDispatchGeometry;
+        };
+
+        hashU32Le(inputs_hasher, spec.pos0);
+        hashU32Le(inputs_hasher, spec.nrows);
+        hashU32Le(inputs_hasher, stride);
+        hashU32Le(inputs_hasher, spec.ncols);
+        inputs_hasher.update(std.mem.sliceAsBytes(scores));
+        outputs_hasher.update(std.mem.sliceAsBytes(want_sel));
+
+        try dispatchAndCompareQsaTopk(sess, good_kernel, spec, stride, scores, want_sel);
+
+        if (!wrong_rejected) {
+            if (dispatchAndCompareQsaTopk(sess, wrong_kernel, spec, stride, scores, want_sel)) |_| {
+                // Still matched; continue checking remaining cases.
+            } else |err| switch (err) {
+                ParityError.ParityMismatch => wrong_rejected = true,
+                else => return err,
+            }
+        }
+    }
+
+    if (!wrong_rejected) return ParityError.PlantedWrongKernelPassed;
+    return cases.len;
+}
+
 const Q8CaseSpec = struct {
     name: []const u8,
     num_elems: u32,
@@ -612,6 +811,7 @@ pub fn runParity(allocator: std.mem.Allocator, rt: hsa.HsaRuntime, cfg: RunConfi
 
     const cases_run = switch (cfg.kernel) {
         .k_qsa_samp_topk => try runTopkParity(allocator, &sess, cfg, good_k, wrong_k, &in_hasher, &out_hasher),
+        .k_qsa_topk => try runQsaTopkParity(allocator, &sess, cfg, good_k, wrong_k, &in_hasher, &out_hasher),
         .qs_fmt_quant_q8_1_f32 => try runQ8Parity(allocator, &sess, cfg, good_k, wrong_k, &in_hasher, &out_hasher),
     };
 
@@ -672,7 +872,7 @@ pub fn formatAuditLog(
 fn usage() noreturn {
     std.debug.print(
         "usage: qs-rdna-hsa-parity \\\n" ++
-            "  --kernel <k_qsa_samp_topk|qs_fmt_quant_q8_1_f32> \\\n" ++
+            "  --kernel <k_qsa_samp_topk|k_qsa_topk|qs_fmt_quant_q8_1_f32> \\\n" ++
             "  --chip <gfx1151> \\\n" ++
             "  --hsaco-fd <fd>=3 --expected-hsaco-sha256 <64-hex> \\\n" ++
             "  --planted-wrong-fd <fd>=3 --expected-wrong-hsaco-sha256 <64-hex> \\\n" ++
@@ -853,6 +1053,41 @@ fn mockTopkHandler(ctx: ?*anyopaque, code_id: u64, pkt: *const hsa.KernelDispatc
                 },
                 .corrupt_q8_byte => {},
             }
+        }
+    }
+}
+
+fn mockQsaTopkHandler(ctx: ?*anyopaque, code_id: u64, pkt: *const hsa.KernelDispatchPacket) void {
+    const beh: *const MockGpuBehavior = @ptrCast(@alignCast(ctx.?));
+    const ka: *const rdna_attn.QsaTopkKernarg = @ptrCast(@alignCast(pkt.kernarg_address.?));
+    const scores_len = @as(usize, ka.nrows) * @as(usize, ka.stride);
+    const sel_len = @as(usize, ka.nrows) * rdna_attn.ROW_SEL_STRIDE_U32;
+    const scores: [*]const f32 = @ptrFromInt(ka.scores_ptr);
+    const dst_sel: [*]u32 = @ptrFromInt(ka.sel_ptr);
+
+    rdna_attn.qsaTopkRef(
+        scores[0..scores_len],
+        dst_sel[0..sel_len],
+        ka.pos0,
+        ka.nrows,
+        ka.stride,
+        ka.ncols,
+    ) catch @panic("qsaTopkRef failed");
+
+    const is_wrong = (code_id == 2);
+    if (is_wrong and beh.wrong_behavior == .wrong_output) {
+        dst_sel[0] ^= 1;
+    } else if (!is_wrong) {
+        switch (beh.good_behavior) {
+            .exact => {},
+            .flip_zero_sign => dst_sel[3] ^= 1, // 1-bit flip in header threshold / mode word
+            .flip_idx_bit => if (dst_sel[2] != 0) {
+                dst_sel[4] ^= 1;
+            },
+            .clobber_canary => if (dst_sel[2] == 0) {
+                dst_sel[4] = 0; // clobber untouched Mode 0 tail canary
+            },
+            .corrupt_q8_byte => {},
         }
     }
 }
@@ -1051,6 +1286,97 @@ test "rdna_hsa_parity: qs_fmt_quant_q8_1_f32 green path, 1-byte mismatch failure
         hsa.HsaError.HsaRuntimeUnavailable,
         openLiveHsaRuntime("/nonexistent/libhsa-runtime64.so.1"),
     );
+}
+
+test "rdna_hsa_parity: k_qsa_topk green path (modes 0/1/2 + ties + signed zero), 5-hash audit log, 1-bit red paths, and planted wrong-kernel enforcement" {
+    const a = std.testing.allocator;
+    const good_co = "good-qsa-topk-hsaco";
+    const wrong_co = "wrong-qsa-topk-hsaco";
+    const script_src = "#!/usr/bin/env bash\necho qsa-topk\n";
+    const good_sha = hsa.computeSha256Hex(good_co);
+    const wrong_sha = hsa.computeSha256Hex(wrong_co);
+
+    // 1. Green path across Mode 0 (nv<=512), Mode 1 (nv>512 && ncols<=1024), Mode 2 (ncols>1024) + ties + +/-0.
+    {
+        var mock = hsa.MockState.init(a);
+        defer mock.deinit();
+        mock.group_segment_size = 17920;
+        mock.kernarg_segment_size = 32;
+        var beh: MockGpuBehavior = .{ .allocator = a, .good_behavior = .exact, .wrong_behavior = .wrong_output };
+        mock.handler = mockQsaTopkHandler;
+        mock.handler_ctx = &beh;
+
+        const rep = try runParity(a, mock.runtime(), .{
+            .kernel = .k_qsa_topk,
+            .chip = "gfx1151",
+            .hsaco_bytes = good_co,
+            .expected_hsaco_sha256 = &good_sha,
+            .wrong_hsaco_bytes = wrong_co,
+            .expected_wrong_hsaco_sha256 = &wrong_sha,
+            .script_bytes = script_src,
+            .compact_cases = true,
+        });
+        try std.testing.expectEqual(@as(usize, 3), rep.cases_run);
+        try std.testing.expect(rep.wrong_kernel_rejected);
+        try std.testing.expectEqualStrings(&good_sha, &rep.hsaco_sha256);
+        try std.testing.expectEqualStrings(&wrong_sha, &rep.wrong_hsaco_sha256);
+
+        const log = try formatAuditLog(a, "gfx1151", &.{ "qs-rdna-hsa-parity", "--kernel", "k_qsa_topk" }, rep);
+        defer a.free(log);
+        try std.testing.expect(std.mem.indexOf(u8, log, "status=PASS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, log, "reference=quickgroup_rdna_attn.qsaTopkRef") != null);
+        try std.testing.expect(std.mem.indexOf(u8, log, "wrong_kernel_rejected=true") != null);
+    }
+
+    // 2. Red paths: 1-bit header flip, 1-bit selected-index flip, and clobbered Mode 0 tail canary MUST fail.
+    for ([_]@TypeOf(@as(MockGpuBehavior, undefined).good_behavior){ .flip_zero_sign, .flip_idx_bit, .clobber_canary }) |bad_mode| {
+        var mock = hsa.MockState.init(a);
+        defer mock.deinit();
+        mock.group_segment_size = 17920;
+        mock.kernarg_segment_size = 32;
+        var beh: MockGpuBehavior = .{ .allocator = a, .good_behavior = bad_mode, .wrong_behavior = .wrong_output };
+        mock.handler = mockQsaTopkHandler;
+        mock.handler_ctx = &beh;
+
+        try std.testing.expectError(
+            ParityError.ParityMismatch,
+            runParity(a, mock.runtime(), .{
+                .kernel = .k_qsa_topk,
+                .chip = "gfx1151",
+                .hsaco_bytes = good_co,
+                .expected_hsaco_sha256 = &good_sha,
+                .wrong_hsaco_bytes = wrong_co,
+                .expected_wrong_hsaco_sha256 = &wrong_sha,
+                .script_bytes = script_src,
+                .compact_cases = true,
+            }),
+        );
+    }
+
+    // 3. Red path: planted wrong kernel that matches MUST fail PlantedWrongKernelPassed.
+    {
+        var mock = hsa.MockState.init(a);
+        defer mock.deinit();
+        mock.group_segment_size = 17920;
+        mock.kernarg_segment_size = 32;
+        var beh: MockGpuBehavior = .{ .allocator = a, .good_behavior = .exact, .wrong_behavior = .secretly_exact };
+        mock.handler = mockQsaTopkHandler;
+        mock.handler_ctx = &beh;
+
+        try std.testing.expectError(
+            ParityError.PlantedWrongKernelPassed,
+            runParity(a, mock.runtime(), .{
+                .kernel = .k_qsa_topk,
+                .chip = "gfx1151",
+                .hsaco_bytes = good_co,
+                .expected_hsaco_sha256 = &good_sha,
+                .wrong_hsaco_bytes = wrong_co,
+                .expected_wrong_hsaco_sha256 = &wrong_sha,
+                .script_bytes = script_src,
+                .compact_cases = true,
+            }),
+        );
+    }
 }
 
 test "rdna_hsa_parity: every q8_1_f32 case (full and compact) stays finite and inside agreed single-owner amax range" {

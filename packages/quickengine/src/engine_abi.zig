@@ -175,7 +175,21 @@ pub const Sampling = extern struct {
 pub const GrammarKind = enum(u8) { json_object, json_schema, regex, choice, ebnf };
 pub const MediaKind = enum(u8) { image, video_frame, audio };
 pub const EventKind = enum(u8) { prefilled, tokens, finished, audio };
-pub const Reason = enum(u8) { stop, length, cancelled, failed };
+pub const Reason = enum(u8) {
+    stop,
+    length,
+    cancelled,
+    failed,
+
+    pub fn toOpenAiString(self: Reason) []const u8 {
+        return switch (self) {
+            .stop => "stop",
+            .length => "length",
+            .cancelled => "cancelled",
+            .failed => "error",
+        };
+    }
+};
 pub const Report = enum(u8) { props, metrics };
 
 pub const Grammar = extern struct {

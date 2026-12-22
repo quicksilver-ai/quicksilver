@@ -7,6 +7,10 @@
 #include "qs_kernel.h"
 #include "qs_rope_math.h"
 
+// Single kernel-side mirror of `quickgroup_llm.MAX_HEAD_DIM` (pinned by `src/abi_facts_tests.zig`).
+#define QS_LLM_MAX_HEAD_DIM 256u
+QS_STATIC_ASSERT((QS_LLM_MAX_HEAD_DIM % 32u) == 0u, "QS_LLM_MAX_HEAD_DIM must be a multiple of 32");
+
 // ---------------------------------------------------------------------------
 // ABI Parameter Structs (mirrored by `packages/groups/llm/root.zig` with zero defaults)
 // ---------------------------------------------------------------------------
@@ -463,8 +467,8 @@ QS_KERNEL qs_llm_rope_paged_kv_bf16(
         ? (row + (qs_u64)head_idx * (qs_u64)D)
         : (row + (qs_u64)(p.HQ + hkv) * (qs_u64)D);
 
-    // Load up to 256 dims into threadgroup memory for clean norm + paired RoPE.
-    QS_SHARED(float, buf, 256);
+    // Load up to QS_LLM_MAX_HEAD_DIM dims into threadgroup memory for clean norm + paired RoPE.
+    QS_SHARED(float, buf, QS_LLM_MAX_HEAD_DIM);
     float sum_sq = 0.0f;
     for (qs_u32 d = lane; d < D; d += 32u) {
         const float v = qs_nbf16_to_f32(src[d]);
@@ -628,8 +632,8 @@ QS_KERNEL qs_llm_paged_gqa_attn_bf16(
     QS_GLOBAL_CONST_PTR(qs_native_bf16) q_ptr = Q + ((((qs_u64)b * p.SQ + sq) * p.HQ + hq) * D);
     QS_GLOBAL_CONST_PTR(qs_i32) bt = block_tables + (qs_u64)b * p.max_pages;
 
-    float q_reg[8];
-    float acc[8];
+    float q_reg[QS_LLM_MAX_HEAD_DIM / 32u];
+    float acc[QS_LLM_MAX_HEAD_DIM / 32u];
     for (qs_u32 i = 0u; i < n_elem; ++i) {
         const qs_u32 d = i * 32u + lane;
         q_reg[i] = (d < D) ? qs_nbf16_to_f32(q_ptr[d]) : 0.0f;
@@ -683,7 +687,7 @@ QS_KERNEL qs_llm_paged_gqa_attn_bf16(
 }
 // ---------------------------------------------------------------------------
 // 6. Dense GQA Attention with Causal, Sliding-Window, and Softcap (`qs_llm_dense_gqa_attn_bf16`)
-//    Q [B, HQ, SQ, D], strided K/V [B, HKV, SK, D] -> O [B, HQ, SQ, D], D <= 256.
+//    Q [B, HQ, SQ, D], strided K/V [B, HKV, SK, D] -> O [B, HQ, SQ, D], D <= QS_LLM_MAX_HEAD_DIM.
 // ---------------------------------------------------------------------------
 
 QS_KERNEL qs_llm_dense_gqa_attn_bf16(
@@ -713,8 +717,8 @@ QS_KERNEL qs_llm_dense_gqa_attn_bf16(
     QS_GLOBAL_CONST_PTR(qs_native_bf16) k_base = K + (qs_u64)b * p.k_sb + (qs_u64)hkv * p.k_sh;
     QS_GLOBAL_CONST_PTR(qs_native_bf16) v_base = V + (qs_u64)b * p.v_sb + (qs_u64)hkv * p.v_sh;
 
-    float q_reg[8];
-    float acc[8];
+    float q_reg[QS_LLM_MAX_HEAD_DIM / 32u];
+    float acc[QS_LLM_MAX_HEAD_DIM / 32u];
     for (qs_u32 i = 0u; i < n_elem; ++i) {
         const qs_u32 d = i * 32u + lane;
         q_reg[i] = (d < D) ? qs_nbf16_to_f32(q_ptr[d]) : 0.0f;

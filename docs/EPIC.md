@@ -1,6 +1,6 @@
 # Quicksilver engineering tracks
 
-**Status:** roadmap page for quicksilver-ai/quicksilver main, checked against b1cdfb51 on 2026-12-21 (the AMD harness sentence against 740b80d5). We checked the Shared boundary's first two sentences against c0412d31 on 2026-12-22.
+**Status:** roadmap page for quicksilver-ai/quicksilver main, checked against b1cdfb51 on 2026-12-21 (the AMD harness sentence against 740b80d5). "We" is the Quicksilver maintainers. We checked the Shared boundary's first two sentences against c0412d31 on 2026-12-22, and its ABI term against b272be84.
 
 Each track ships on its own schedule. Each track page describes proposed behavior. The [architecture guide](ARCHITECTURE.md) describes the implementation on main. Quickpack is the package manager, and `qpk` is its command-line tool. It resolves and installs artifacts for a target. Quickdevice probes a host and writes its device profile. mlx-serve is the MLX serving host that loads the Qwen4 plugin ([Qwen4 port](QWEN4-PORT.md)).
 
@@ -27,7 +27,7 @@ The track pages in [engine workflows](ENGINE-WORKFLOWS.md#delivery-tracks) keep 
 
 ## Shared boundary
 
-Every backend implements one table of functions (`VTable`), and a backend plugin is built for one backend ABI version. The [architecture guide](ARCHITECTURE.md#layer-1-multi-backend-hardware-abstraction-layer-srcbackend) owns the table, and its [backend plugins](ARCHITECTURE.md#backend-plugins) section owns the ABI version. An endpoint is a backend name that a device profile lists, such as `metal`, `cuda`, `hip` or `rdna4`. A recipe tunes the runtime for one device ([engine workflows](ENGINE-WORKFLOWS.md)). The base configuration is a run with no recipe, so the runtime uses its default settings.
+Every backend implements one table of functions (`VTable`), and a backend plugin is built for one version of the backend ABI (application binary interface). The [architecture guide](ARCHITECTURE.md#layer-1-multi-backend-hardware-abstraction-layer-srcbackend) owns the table, and its [backend plugins](ARCHITECTURE.md#backend-plugins) section owns the ABI version. An endpoint is a backend name that a device profile lists, such as `metal`, `cuda`, `hip` or `rdna4`. A recipe tunes the runtime for one device ([engine workflows](ENGINE-WORKFLOWS.md)). The base configuration is a run with no recipe, so the runtime uses its default settings.
 
 Quickdevice reports observed capabilities and unknowns. Quickpack resolves a target and installs immutable artifacts. The runtime checks the actual device and backend ABI before it loads or schedules work, and the runtime owns kernel selection. Memory admission belongs to the quickbatch scheduler (`packages/quickbatch/src/scheduler.zig`), and `SlabPool` applies memory backpressure (`src/pool.zig`). A recipe cannot grant a missing hardware capability. Running a model must not trigger a package download or build.
 

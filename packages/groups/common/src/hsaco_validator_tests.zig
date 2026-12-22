@@ -21,6 +21,9 @@ const FIXTURE_SMOKE_ET_REL_JSON = @embedFile("fixtures/smoke_et_rel_gfx1151.read
 const FIXTURE_SMOKE_ET_DYN_JSON = @embedFile("fixtures/smoke_et_dyn_gfx1151.readobj.json");
 const FIXTURE_ASM_HSACO_JSON = @embedFile("fixtures/asm_fixture_gfx1151.readobj.json");
 const FIXTURE_COMBINED_HSACO_JSON = @embedFile("fixtures/combined_fixture_smoke_gfx1151.readobj.json");
+const FIXTURE_SMOKE_ET_REL_GFX1201_JSON = @embedFile("fixtures/smoke_et_rel_gfx1201.readobj.json");
+const FIXTURE_ASM_HSACO_GFX1201_JSON = @embedFile("fixtures/asm_fixture_gfx1201.readobj.json");
+const FIXTURE_COMBINED_HSACO_GFX1201_JSON = @embedFile("fixtures/combined_fixture_smoke_gfx1201.readobj.json");
 
 const SMOKE_ENTRIES = [_][]const u8{
     "qs_common_smoke_bf16",
@@ -142,7 +145,8 @@ test "hsaco_validator: claim-table completeness and positive controls on real LL
     const rel = try hsaco.validateRelocatableObjectJson(a, FIXTURE_SMOKE_ET_REL_JSON, "gfx1151");
     try std.testing.expectEqualStrings("EF_AMDGPU_MACH_AMDGCN_GFX1151", rel.chip_flag);
     try std.testing.expectEqual(@as(u64, 4), rel.abi_version);
-    try std.testing.expectError(HsacoError.UnknownChip, hsaco.validateRelocatableObjectJson(a, FIXTURE_SMOKE_ET_REL_JSON, "gfx1201"));
+    try std.testing.expectError(HsacoError.ChipMismatch, hsaco.validateRelocatableObjectJson(a, FIXTURE_SMOKE_ET_REL_JSON, "gfx1201"));
+    try std.testing.expectError(HsacoError.UnknownChip, hsaco.validateRelocatableObjectJson(a, FIXTURE_SMOKE_ET_REL_JSON, "gfx1250"));
     try std.testing.expectError(HsacoError.NotRelocatableObject, hsaco.validateRelocatableObjectJson(a, FIXTURE_SMOKE_ET_DYN_JSON, "gfx1151"));
 
     // 2. Standalone C++ ET_REL object validates through the full claim table (Piece 1b).
@@ -976,4 +980,74 @@ test "hsaco_validator: exact-error coverage for missing symbols, consistent RWX 
             hsaco.validateHsacoJson(a, no_args_comb, FIXTURE_CONTRACT, true, FIXTURE_SMOKE_ET_REL_JSON, &SMOKE_ENTRIES),
         );
     }
+}
+
+test "hsaco_validator: gfx1201 (RDNA 4) claim-table admission, standalone + combined fixtures, and cross-chip rejection" {
+    const a = std.testing.allocator;
+    const contract_1201: hsaco.AsmKernelContract = .{
+        .rel_path = "kernels/gfx1201/qs_asm_fixture.s",
+        .chip = "gfx1201",
+        .entry = "qs_asm_fixture_noop",
+        .lds_bytes = 4096,
+        .kernarg_bytes = 32,
+        .vgpr_count = 16,
+        .wave_size = 32,
+        .fp_mode = .{
+            .round_mode_32 = 0,
+            .round_mode_16_64 = 0,
+            .denorm_mode_32 = 3,
+            .denorm_mode_16_64 = 3,
+            .ieee_mode = false,
+            .dx10_clamp = false,
+        },
+        .sgpr_inputs = .{ .kernarg_ptr = true, .wg_id_x = true },
+        .vgpr_inputs = .x,
+    };
+
+    // Positive: gfx1201 standalone, C++ ET_REL, and combined HSACO all pass full claim-table validation.
+    var cpp_ref_1201 = try hsaco.validateCppRelocatableObjectJson(a, FIXTURE_SMOKE_ET_REL_GFX1201_JSON, "gfx1201", &SMOKE_ENTRIES);
+    defer cpp_ref_1201.deinit(a);
+    try std.testing.expectEqual(@as(usize, 3), cpp_ref_1201.kernels.len);
+    const st_1201 = try hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_GFX1201_JSON, contract_1201, true, null, &.{});
+    try std.testing.expectEqual(@as(u32, 4096), st_1201.kd.group_segment_fixed_size);
+    try std.testing.expectEqual(@as(u32, 32), st_1201.kd.kernarg_size);
+
+    const comb_1201 = try hsaco.validateHsacoJson(
+        a,
+        FIXTURE_COMBINED_HSACO_GFX1201_JSON,
+        contract_1201,
+        true,
+        FIXTURE_SMOKE_ET_REL_GFX1201_JSON,
+        &SMOKE_ENTRIES,
+    );
+    try std.testing.expectEqual(@as(u32, 4096), comb_1201.kd.group_segment_fixed_size);
+
+    // Cross-chip rejection: gfx1201 binary under gfx1151 contract and gfx1151 binary under gfx1201 contract.
+    try std.testing.expectError(
+        HsacoError.ChipMismatch,
+        hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_GFX1201_JSON, FIXTURE_CONTRACT, true, null, &.{}),
+    );
+    // Reserved-zero GFX12 rsrc1 IEEE/DX10 rejection: contract declaring ieee=1 on gfx1201 fails closed.
+    var bad_ieee_1201 = contract_1201;
+    bad_ieee_1201.fp_mode.ieee_mode = true;
+    try std.testing.expectError(
+        HsacoError.FpModeMismatch,
+        hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_GFX1201_JSON, bad_ieee_1201, true, null, &.{}),
+    );
+    try std.testing.expectError(
+        HsacoError.ChipMismatch,
+        hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, contract_1201, true, null, &.{}),
+    );
+    try std.testing.expectError(
+        HsacoError.ChipMismatch,
+        hsaco.validateCppRelocatableObjectJson(a, FIXTURE_SMOKE_ET_REL_GFX1201_JSON, "gfx1151", &SMOKE_ENTRIES),
+    );
+
+    // Unadmitted chip (gfx1250) still fails closed as UnknownChip.
+    var contract_1250 = contract_1201;
+    contract_1250.chip = "gfx1250";
+    try std.testing.expectError(
+        HsacoError.UnknownChip,
+        hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_GFX1201_JSON, contract_1250, true, null, &.{}),
+    );
 }

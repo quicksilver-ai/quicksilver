@@ -261,7 +261,7 @@ test "#1056 (N1): charged=true wrapped shard wiring has zero double-count, honor
     try std.testing.expectEqual(@as(u64, 2 * PG), admitted_bytes);
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredBytes());
 
-    const n_wrapped = try sf.makeResident();
+    const n_wrapped = try sf.wire();
     try std.testing.expectEqual(@as(usize, 2), n_wrapped);
     try std.testing.expectEqual(@as(usize, 2), spy.adds);
     try std.testing.expectEqual(@as(usize, 1), spy.commits);
@@ -297,13 +297,13 @@ test "#1056 (N1): charged=true wrapped shard wiring has zero double-count, honor
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.snapshot().wired_unreserved);
     try std.testing.expectEqual(@as(usize, 2), spy.rems);
 
-    // 4. Starting with wired_limit = 1 page: makeResident wraps both windows, wires only 1.
+    // 4. Starting with wired_limit = 1 page: wire wraps both windows, wires only 1.
     var ctx2 = try qs.Context.initFromDeviceAndStream(alloc, dev, queue);
     defer ctx2.deinit();
     var sf2 = try qs.SafetensorsFile.open(alloc, &ctx2, path);
     defer sf2.deinit();
     const adds_before = spy.adds;
-    const n2 = try sf2.makeResident();
+    const n2 = try sf2.wire();
     try std.testing.expectEqual(@as(usize, 2), n2);
     try std.testing.expectEqual(adds_before + 1, spy.adds);
     try std.testing.expectEqual(@as(u64, PG), facts.ledger.wiredBytes());
@@ -664,8 +664,8 @@ test "#395 (W02/W04): Context-bound close() evicts wraps, commits residency befo
     const bufs = [_][]align(std.heap.page_size_min) const u8{ buf0, buf1 };
     var sharded = try qs.ShardedSafetensors.parseFromBuffersForContext(alloc, &ctx, &bufs);
 
-    // W02: makeAllShardsResident -> close() evicts both wraps and commits residency strictly before release.
-    try std.testing.expectEqual(@as(usize, 2), try sharded.makeAllShardsResident());
+    // W02: wireAll -> deinit() evicts both wraps and commits residency strictly before release.
+    try std.testing.expectEqual(@as(usize, 2), try sharded.wireAll());
     try std.testing.expectEqual(@as(usize, 2), ctx.wraps.count());
     try std.testing.expectEqual(@as(usize, 2), spy.wrap_calls);
     try std.testing.expectEqual(@as(usize, 2), spy.adds);
@@ -691,7 +691,7 @@ test "#395 (W02/W04): Context-bound close() evicts wraps, commits residency befo
     try std.testing.expectEqual(@as(usize, 1), ctx.wraps.count());
 }
 
-test "#395 (W06): partial failure in makeAllShardsResident and multi-window makeResident rolls back wraps and residency" {
+test "#395 (W06): partial failure in wireAll and multi-window wire rolls back wraps and residency" {
     const alloc = std.testing.allocator;
     const PG: usize = 16384;
 
@@ -724,7 +724,7 @@ test "#395 (W06): partial failure in makeAllShardsResident and multi-window make
     var ctx = try qs.Context.initFromDeviceAndStream(alloc, dev, queue);
     defer ctx.deinit();
 
-    // Case A: multi-shard partial failure on 2nd shard in makeAllShardsResident().
+    // Case A: multi-shard partial failure on 2nd shard in wireAll().
     const hdr0 =
         \\{"w0":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}
     ;
@@ -741,7 +741,7 @@ test "#395 (W06): partial failure in makeAllShardsResident and multi-window make
     var sharded = try qs.ShardedSafetensors.parseFromBuffersForContext(alloc, &ctx, &bufs);
     defer sharded.deinit();
 
-    try std.testing.expectError(Error.BufferWrapFailed, sharded.makeAllShardsResident());
+    try std.testing.expectError(Error.BufferWrapFailed, sharded.wireAll());
     try std.testing.expectEqual(@as(usize, 0), ctx.wraps.count());
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredBytes());
     try std.testing.expectEqual(@as(usize, 1), spy.adds);
@@ -751,7 +751,7 @@ test "#395 (W06): partial failure in makeAllShardsResident and multi-window make
     try std.testing.expectEqual(@as(usize, 0), spy.released_before_commit);
     try std.testing.expect(spy.last_event_was_commit);
 
-    // Case B: single-shard multi-window partial failure on 2nd page window in SafetensorsFile.makeResident().
+    // Case B: single-shard multi-window partial failure on 2nd page window in SafetensorsFile.wire().
     const hdr_multi =
         \\{"w0":{"dtype":"F32","shape":[4],"data_offsets":[0,16]},"w1":{"dtype":"F32","shape":[4],"data_offsets":[16384,16400]}}
     ;
@@ -771,7 +771,7 @@ test "#395 (W06): partial failure in makeAllShardsResident and multi-window make
     var sf_multi = try qs.SafetensorsFile.parseBufferForContext(alloc, &ctx, buf_multi, false);
     defer sf_multi.deinit();
 
-    try std.testing.expectError(Error.BufferWrapFailed, sf_multi.makeResident());
+    try std.testing.expectError(Error.BufferWrapFailed, sf_multi.wire());
     try std.testing.expectEqual(@as(usize, 0), ctx.wraps.count());
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredBytes());
     try std.testing.expectEqual(@as(usize, 1), spy.adds);
@@ -818,12 +818,12 @@ test "#395 (W08): AlignedWeightArena.deinit() automatically evicts residency and
     const raw_w = [_]u8{ 0, 0, 0x80, 0x3F, 0, 0, 0, 0x40 }; // [1.0f, 2.0f]
     const shape = [_]i32{2};
 
-    // Case A: idle slab is evicted and committed strictly before bufferRelease on arena.deinit().
-    var arena = qs.AlignedWeightArena.initWithHoldContext(alloc, ctx.holdContext());
+    // Case A: idle slab is wired+auto-committed on creation and evicted+committed strictly before bufferRelease on arena.deinit().
+    var arena = ctx.createAlignedWeightArena(alloc);
     arena.next_slab_bytes = PG;
-    _ = try arena.copyAligned(dev, &raw_w, &shape, .float32);
-    try std.testing.expect(arena.takeResidencyDirty());
+    _ = try arena.copyAligned(&raw_w, &shape, .float32);
     try std.testing.expectEqual(@as(usize, 1), spy.adds);
+    try std.testing.expectEqual(@as(usize, 1), spy.commits);
     try std.testing.expectEqual(@as(u64, PG), facts.ledger.wiredBytes());
 
     arena.deinit();
@@ -835,9 +835,9 @@ test "#395 (W08): AlignedWeightArena.deinit() automatically evicts residency and
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredBytes());
 
     // Case B: in-flight GPU ref defers eviction+release across arena.deinit(), then evicts before release on drop.
-    var arena2 = qs.AlignedWeightArena.initWithHoldContext(alloc, ctx.holdContext());
+    var arena2 = ctx.createAlignedWeightArena(alloc);
     arena2.next_slab_bytes = PG;
-    const t_aligned = try arena2.copyAligned(dev, &raw_w, &shape, .float32);
+    const t_aligned = try arena2.copyAligned(&raw_w, &shape, .float32);
     const in_flight = t_aligned.owner.?;
     in_flight.retain();
 
@@ -891,7 +891,7 @@ test "#1121 P1 (M18): Context.deinit evicts cached resident wraps before bufferR
     defer alloc.free(page_mem);
     @memset(page_mem, 0);
 
-    const res = try ctx.wraps.wrapExternalResident(dev, page_mem.ptr, PG, false);
+    const res = try ctx.wraps.wrapAndWire(dev, page_mem.ptr, PG, null);
     try std.testing.expect(res.wired);
     ctx.commitResidency();
     try std.testing.expectEqual(@as(usize, 1), spy.adds);
@@ -1049,7 +1049,9 @@ test "#1121 P1 (N1): page-rounded admission overflow maps to MemoryBudgetExceede
     const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/ovf.safetensors", .{&tmp.sub_path});
     defer alloc.free(path);
 
-    var prof = try makeUnifiedProfile(alloc, PG, 64 * 1024 * 1024, null, 64 * 1024 * 1024);
+    // Use maxInt(u64) budget so an un-rounded size (`maxInt(u64) - 4`) would PASS budget admission
+    // and invoke `mapFn`; only `alignUpChecked` overflow rejects it with `MemoryBudgetExceeded` and 0 mmaps.
+    var prof = try makeUnifiedProfile(alloc, PG, std.math.maxInt(u64), null, std.math.maxInt(u64));
     defer prof.deinit(alloc);
     const facts = try qs.device_facts.initForTest(&prof);
     defer qs.device_facts.deinitForTest(facts);
@@ -1225,9 +1227,9 @@ test "#1121 P1 (D5): discrete LeaseDomain.host_mapped is independent of VRAM and
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
     try std.testing.expectEqual(@as(u64, 3 * PG), facts.ledger.hostMappedReservedBytes());
 
-    // 2. KvPool.init charges VRAM reserved ONLY (host_mapped_reserved unchanged).
+    // 2. KvPool.init charges VRAM reserved ONLY (host_mapped_reserved unchanged) and binds ctx.holdContext().
     //    4 pages * 16 slots * 2 heads * 8 dim * 2 B = 2048 B per K/V buffer (4096 B actual).
-    var kv = try qs.ext.KvPool.init(alloc, dev, .{
+    var kv = try qs.ext.KvPool.init(alloc, &ctx, .{
         .num_layers = 1,
         .num_pages = 4,
         .page_size = 16,
@@ -1237,13 +1239,15 @@ test "#1121 P1 (D5): discrete LeaseDomain.host_mapped is independent of VRAM and
     });
     var kv_closed = false;
     defer if (!kv_closed) kv.deinit();
+    try std.testing.expectEqual(ctx.holdContext(), kv.k_bufs[0].ownerHold().?.ctx);
+    try std.testing.expectEqual(qs.ResidencyPolicy.never, kv.k_bufs[0].hold.?.policy);
     try std.testing.expectEqual(@as(u64, 4096), facts.ledger.reservedBytes());
     try std.testing.expectEqual(@as(u64, 3 * PG), facts.ledger.hostMappedReservedBytes());
 
     // 3. Buffer wire on residencyAdd == null is a 0-charge no-op.
     var b = try ctx.allocBuffer(PG);
     defer b.deinit();
-    try std.testing.expect(!b.tryMakeResident());
+    try std.testing.expect(!b.wire());
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredBytes());
     const ev = b.evict();
     try std.testing.expect(!ev.was_wired);
@@ -1331,13 +1335,14 @@ test "#1121 P1 (M06/G2): Buffer.evict EvictResult, ResidencyPolicy.never, and Re
     try std.testing.expectEqual(qs.ResidencyState.wired, b1.hold.?.residency_slot.state.load(.acquire));
     try std.testing.expect(b1.isResident());
 
-    // 4. ResidencyPolicy.never on allocCovered refuses wiring unconditionally.
+    // 4. ResidencyPolicy.never on allocBufferWithPolicy refuses wiring unconditionally.
     var lease = try facts.ledger.lease(PG, .device);
     defer lease.release();
-    var cov = try qs.Buffer.allocCovered(dev, PG, &lease);
+    var cov = try ctx.allocBufferWithPolicy(PG, .never, &lease);
     defer cov.deinit();
+    try std.testing.expectEqual(ctx.holdContext(), cov.ownerHold().?.ctx);
     try std.testing.expectEqual(qs.ResidencyPolicy.never, cov.hold.?.policy);
-    try std.testing.expect(!cov.tryMakeResident());
+    try std.testing.expect(!cov.wire());
     try std.testing.expectEqual(@as(u64, PG), facts.ledger.wiredBytes()); // only b1
 
     // 5. Wired buffer evicted AFTER closeOwner() -> was_wired=true, safe_to_purge=false (compat evictResidency == false).
@@ -1420,7 +1425,7 @@ test "#1121 P1 (M08): WrapCache.deinit drops entries strictly outside WrapCache.
 
     var wraps = qs.WrapCache.initWithVTableAndHoldContext(alloc, &vt, hc);
     LockSpy.wraps_ptr = &wraps;
-    const res = try wraps.wrapExternalResident(dev, page_mem.ptr, PG, false);
+    const res = try wraps.wrapAndWire(dev, page_mem.ptr, PG, null);
     try std.testing.expect(res.wired);
 
     // On unmodified main, WrapCache.deinit holds `wraps.mu` across `hold.release()`, so
@@ -1431,4 +1436,93 @@ test "#1121 P1 (M08): WrapCache.deinit drops entries strictly outside WrapCache.
     try std.testing.expectEqual(@as(usize, 1), LockSpy.rel_calls);
     try std.testing.expectEqual(@as(usize, 0), LockSpy.rem_saw_locked);
     try std.testing.expectEqual(@as(usize, 0), LockSpy.rel_saw_locked);
+}
+
+test "#1121 P2 (M24 + discrete AlignedWeightArena): CUDA warmSpecsImpl requests unified_shared and discrete copyAligned uses copyFromHost" {
+    const alloc = std.testing.allocator;
+    const PG: usize = 4096;
+
+    const CudaSpy = struct {
+        var alloc_domains: [8]qs.MemoryDomain = @splat(.device_local);
+        var alloc_count: usize = 0;
+        var h2d_calls: usize = 0;
+        var last_h2d_off: usize = 0;
+        var last_h2d_bytes: [16]u8 = @splat(0);
+        var backing: [262144]u8 align(4096) = @splat(0xEE);
+
+        fn reset() void {
+            alloc_count = 0;
+            h2d_calls = 0;
+            last_h2d_off = 0;
+            @memset(&last_h2d_bytes, 0);
+            @memset(&backing, 0xEE);
+        }
+
+        fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) Error!hal.RawBuffer {
+            if (alloc_count < alloc_domains.len) {
+                alloc_domains[alloc_count] = domain;
+            }
+            alloc_count += 1;
+            return .{
+                .raw = @ptrFromInt(0x80000 + alloc_count * 64),
+                .host_ptr = if (domain == .unified_shared) @ptrCast(&backing) else null,
+                .len = len,
+                .domain = domain,
+            };
+        }
+        fn bufRelease(_: *anyopaque) void {}
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, dst_len: usize, dst_off: usize, src: []const u8) Error!void {
+            if (dst_off + src.len > dst_len) return Error.InvalidShape;
+            h2d_calls += 1;
+            last_h2d_off = dst_off;
+            const n = @min(src.len, last_h2d_bytes.len);
+            @memcpy(last_h2d_bytes[0..n], src[0..n]);
+        }
+    };
+    CudaSpy.reset();
+
+    var prof: qd.DeviceProfile = .{};
+    defer prof.deinit(alloc);
+    try prof.setField(alloc, .page_size, PG, .host);
+    try prof.setField(alloc, .total_memory_bytes, 24 * 1024 * 1024 * 1024, .host);
+    try prof.setField(alloc, .max_buffer_bytes, 24 * 1024 * 1024 * 1024, .host);
+    try prof.setField(alloc, .recommended_working_set_bytes, 21 * 1024 * 1024 * 1024, .host);
+    try prof.setField(alloc, .unified_memory, false, .host);
+    const facts = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(facts);
+
+    var vt = hal.stubVTable(.cuda);
+    vt.bufferAlloc = CudaSpy.bufAlloc;
+    vt.bufferRelease = CudaSpy.bufRelease;
+    vt.copyH2D = CudaSpy.copyH2D;
+
+    var ctx = try qs.Context.initForTest(alloc, &vt, facts);
+    defer ctx.deinit();
+    // Match real built-in CUDA (`src/backend/cuda.zig:78`): discrete VRAM (`has_unified_memory = false`).
+    ctx.dev.info.has_unified_memory = false;
+
+    // 1. M24: SlabPool.warmSpecsImpl on CUDA MUST allocate `.unified_shared` and fault every 4 KiB page.
+    const pool = try ctx.createPool(alloc);
+    defer pool.deinit();
+    const specs = [_]qs.SlabPool.WarmSpec{.{ .bytes = 65536, .count = 1 }};
+    const warmed = pool.warmSpecs(&specs, 256 * 1024);
+    try std.testing.expectEqual(@as(usize, 65536), warmed);
+    try std.testing.expectEqual(@as(usize, 1), CudaSpy.alloc_count);
+    try std.testing.expectEqual(qs.MemoryDomain.unified_shared, CudaSpy.alloc_domains[0]);
+    // Page 0 and page 1 (4 KiB offset, strictly below 16 KiB Apple page stride) were both touched.
+    try std.testing.expectEqual(@as(u8, 0), CudaSpy.backing[0]);
+    try std.testing.expectEqual(@as(u8, 0), CudaSpy.backing[4096]);
+
+    // 2. Discrete AlignedWeightArena allocates `.device_local` and uploads via `copyFromHost` (`host_ptr == null`).
+    var warena = ctx.createAlignedWeightArena(alloc);
+    warena.next_slab_bytes = PG;
+    defer warena.deinit();
+    const payload = [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
+    const t = try warena.copyAligned(&payload, &.{2}, .float32);
+    try std.testing.expect(t.host_ptr == null);
+    try std.testing.expectEqual(@as(usize, 0), t.byte_offset);
+    try std.testing.expectEqual(@as(usize, 2), CudaSpy.alloc_count);
+    try std.testing.expectEqual(qs.MemoryDomain.device_local, CudaSpy.alloc_domains[1]);
+    try std.testing.expectEqual(@as(usize, 1), CudaSpy.h2d_calls);
+    try std.testing.expectEqualSlices(u8, &payload, CudaSpy.last_h2d_bytes[0..payload.len]);
 }

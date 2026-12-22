@@ -81,25 +81,25 @@ test "nax_bf16: composable NaxBf16MatmulCore NT and NN parity vs qs_bf16_gemm_na
         const N: usize = sh.n;
         const K: usize = sh.k;
 
-        var bx = try qs.Buffer.alloc(ctx.dev, M * K * 2);
+        var bx = try ctx.allocBuffer(M * K * 2);
         defer bx.deinit();
-        var bw_nt = try qs.Buffer.alloc(ctx.dev, N * K * 2);
+        var bw_nt = try ctx.allocBuffer(N * K * 2);
         defer bw_nt.deinit();
-        var bw_nn = try qs.Buffer.alloc(ctx.dev, K * N * 2);
+        var bw_nn = try ctx.allocBuffer(K * N * 2);
         defer bw_nn.deinit();
 
-        var by_fus_nt = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_fus_nt = try ctx.allocBuffer(M * N * 2);
         defer by_fus_nt.deinit();
-        var by_fus_nt_det = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_fus_nt_det = try ctx.allocBuffer(M * N * 2);
         defer by_fus_nt_det.deinit();
-        var by_prod_nt = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_prod_nt = try ctx.allocBuffer(M * N * 2);
         defer by_prod_nt.deinit();
 
-        var by_fus_nn = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_fus_nn = try ctx.allocBuffer(M * N * 2);
         defer by_fus_nn.deinit();
-        var by_fus_nn_det = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_fus_nn_det = try ctx.allocBuffer(M * N * 2);
         defer by_fus_nn_det.deinit();
-        var by_prod_nn = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_prod_nn = try ctx.allocBuffer(M * N * 2);
         defer by_prod_nn.deinit();
 
         const x_h = bx.sliceAs(u16, M * K).?;
@@ -227,11 +227,11 @@ test "nax_bf16: composable NaxBf16MatmulCore NT and NN parity vs qs_bf16_gemm_na
 
     // Empty-shape safety: zero M, N, or K must early-return without touching output buffer.
     {
-        var bx = try qs.Buffer.alloc(ctx.dev, 16 * 2);
+        var bx = try ctx.allocBuffer(16 * 2);
         defer bx.deinit();
-        var bw = try qs.Buffer.alloc(ctx.dev, 16 * 2);
+        var bw = try ctx.allocBuffer(16 * 2);
         defer bw.deinit();
-        var by = try qs.Buffer.alloc(ctx.dev, 16 * 2);
+        var by = try ctx.allocBuffer(16 * 2);
         defer by.deinit();
         const tx = try bx.asTensor(&.{ 4, 4 }, .bfloat16);
         const tw = try bw.asTensor(&.{ 4, 4 }, .bfloat16);
@@ -350,20 +350,20 @@ test "nax_bf16: composable MLX affine Q4_G64, Q8_G64, Q2_G64 parity vs f64 refer
             const words_per_row: usize = K / pack;
             const ng64: usize = K / 64;
 
-            var bx = try qs.Buffer.alloc(ctx.dev, M * K * 2);
+            var bx = try ctx.allocBuffer(M * K * 2);
             defer bx.deinit();
-            var bw_q = try qs.Buffer.alloc(ctx.dev, N * words_per_row * 4);
+            var bw_q = try ctx.allocBuffer(N * words_per_row * 4);
             defer bw_q.deinit();
-            var bw_s = try qs.Buffer.alloc(ctx.dev, N * ng64 * 2);
+            var bw_s = try ctx.allocBuffer(N * ng64 * 2);
             defer bw_s.deinit();
-            var bw_b = try qs.Buffer.alloc(ctx.dev, N * ng64 * 2);
+            var bw_b = try ctx.allocBuffer(N * ng64 * 2);
             defer bw_b.deinit();
 
-            var by_fus = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+            var by_fus = try ctx.allocBuffer(M * N * 2);
             defer by_fus.deinit();
-            var by_fus_det = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+            var by_fus_det = try ctx.allocBuffer(M * N * 2);
             defer by_fus_det.deinit();
-            var by_prod = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+            var by_prod = try ctx.allocBuffer(M * N * 2);
             defer by_prod.deinit();
 
             const x_h = bx.sliceAs(u16, M * K).?;
@@ -494,15 +494,15 @@ test "nax_bf16: composable MLX affine Q4_G64, Q8_G64, Q2_G64 parity vs f64 refer
 
     // Empty-shape & non-multiple-of-64 K safety: early-return without touching output buffer.
     {
-        var bx = try qs.Buffer.alloc(ctx.dev, 64 * 2);
+        var bx = try ctx.allocBuffer(64 * 2);
         defer bx.deinit();
-        var bw_q = try qs.Buffer.alloc(ctx.dev, 64 * 4);
+        var bw_q = try ctx.allocBuffer(64 * 4);
         defer bw_q.deinit();
-        var bw_s = try qs.Buffer.alloc(ctx.dev, 64 * 2);
+        var bw_s = try ctx.allocBuffer(64 * 2);
         defer bw_s.deinit();
-        var bw_b = try qs.Buffer.alloc(ctx.dev, 64 * 2);
+        var bw_b = try ctx.allocBuffer(64 * 2);
         defer bw_b.deinit();
-        var by = try qs.Buffer.alloc(ctx.dev, 16 * 2);
+        var by = try ctx.allocBuffer(16 * 2);
         defer by.deinit();
 
         const tx = try bx.asTensor(&.{ 1, 64 }, .bfloat16);
@@ -605,21 +605,21 @@ test "nax_bf16: swappable epilogues (residual, bias, silu) across dense NT and M
         const N: usize = sh.n;
         const K: usize = sh.k;
 
-        var bx = try qs.Buffer.alloc(ctx.dev, M * K * 2);
+        var bx = try ctx.allocBuffer(M * K * 2);
         defer bx.deinit();
-        var bw = try qs.Buffer.alloc(ctx.dev, N * K * 2);
+        var bw = try ctx.allocBuffer(N * K * 2);
         defer bw.deinit();
-        var bres = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var bres = try ctx.allocBuffer(M * N * 2);
         defer bres.deinit();
-        var bbias = try qs.Buffer.alloc(ctx.dev, N * 2);
+        var bbias = try ctx.allocBuffer(N * 2);
         defer bbias.deinit();
-        var by_res = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_res = try ctx.allocBuffer(M * N * 2);
         defer by_res.deinit();
-        var by_res_det = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_res_det = try ctx.allocBuffer(M * N * 2);
         defer by_res_det.deinit();
-        var by_bias = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_bias = try ctx.allocBuffer(M * N * 2);
         defer by_bias.deinit();
-        var by_bias_det = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_bias_det = try ctx.allocBuffer(M * N * 2);
         defer by_bias_det.deinit();
 
         const x_h = bx.sliceAs(u16, M * K).?;
@@ -715,24 +715,24 @@ test "nax_bf16: swappable epilogues (residual, bias, silu) across dense NT and M
         const words_per_row: usize = K / 8;
         const ng64: usize = K / 64;
 
-        var bx = try qs.Buffer.alloc(ctx.dev, M * K * 2);
+        var bx = try ctx.allocBuffer(M * K * 2);
         defer bx.deinit();
-        var bw_q = try qs.Buffer.alloc(ctx.dev, N * words_per_row * 4);
+        var bw_q = try ctx.allocBuffer(N * words_per_row * 4);
         defer bw_q.deinit();
-        var bw_s = try qs.Buffer.alloc(ctx.dev, N * ng64 * 2);
+        var bw_s = try ctx.allocBuffer(N * ng64 * 2);
         defer bw_s.deinit();
-        var bw_b = try qs.Buffer.alloc(ctx.dev, N * ng64 * 2);
+        var bw_b = try ctx.allocBuffer(N * ng64 * 2);
         defer bw_b.deinit();
-        var bres = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var bres = try ctx.allocBuffer(M * N * 2);
         defer bres.deinit();
 
-        var by_res = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_res = try ctx.allocBuffer(M * N * 2);
         defer by_res.deinit();
-        var by_res_det = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_res_det = try ctx.allocBuffer(M * N * 2);
         defer by_res_det.deinit();
-        var by_silu = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_silu = try ctx.allocBuffer(M * N * 2);
         defer by_silu.deinit();
-        var by_silu_det = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_silu_det = try ctx.allocBuffer(M * N * 2);
         defer by_silu_det.deinit();
 
         const x_h = bx.sliceAs(u16, M * K).?;
@@ -852,21 +852,21 @@ test "nax_bf16: swappable epilogues (residual, bias, silu) across dense NT and M
 
     // 3. Empty-shape & invalid-K early return across all 4 composed graphs.
     {
-        var bx = try qs.Buffer.alloc(ctx.dev, 64 * 2);
+        var bx = try ctx.allocBuffer(64 * 2);
         defer bx.deinit();
-        var bw = try qs.Buffer.alloc(ctx.dev, 64 * 2);
+        var bw = try ctx.allocBuffer(64 * 2);
         defer bw.deinit();
-        var bw_q = try qs.Buffer.alloc(ctx.dev, 64 * 4);
+        var bw_q = try ctx.allocBuffer(64 * 4);
         defer bw_q.deinit();
-        var bw_s = try qs.Buffer.alloc(ctx.dev, 64 * 2);
+        var bw_s = try ctx.allocBuffer(64 * 2);
         defer bw_s.deinit();
-        var bw_b = try qs.Buffer.alloc(ctx.dev, 64 * 2);
+        var bw_b = try ctx.allocBuffer(64 * 2);
         defer bw_b.deinit();
-        var bres = try qs.Buffer.alloc(ctx.dev, 16 * 2);
+        var bres = try ctx.allocBuffer(16 * 2);
         defer bres.deinit();
-        var bbias = try qs.Buffer.alloc(ctx.dev, 16 * 2);
+        var bbias = try ctx.allocBuffer(16 * 2);
         defer bbias.deinit();
-        var by = try qs.Buffer.alloc(ctx.dev, 16 * 2);
+        var by = try ctx.allocBuffer(16 * 2);
         defer by.deinit();
 
         const tx = try bx.asTensor(&.{ 1, 64 }, .bfloat16);
@@ -1022,7 +1022,7 @@ test "nax_bf16: swappable format loaders (FP8 E4M3, GGUF Q4_0, GGUF Q8_0, MXFP4 
         const K: usize = sh.k;
         const k_blocks: usize = K / 32;
 
-        var bx = try qs.Buffer.alloc(ctx.dev, M * K * 2);
+        var bx = try ctx.allocBuffer(M * K * 2);
         defer bx.deinit();
         const x_h = bx.sliceAs(u16, M * K).?;
         for (x_h) |*v| v.* = qs.f32ToBf16(randUniform(&st, -1.25, 1.25));
@@ -1039,9 +1039,9 @@ test "nax_bf16: swappable format loaders (FP8 E4M3, GGUF Q4_0, GGUF Q8_0, MXFP4 
         }
 
         // 1. FP8 E4M3 (row-major [N, K] u8 + per-row f32 scales[N])
-        var bw_fp8 = try qs.Buffer.alloc(ctx.dev, N * K);
+        var bw_fp8 = try ctx.allocBuffer(N * K);
         defer bw_fp8.deinit();
-        var bs_fp8 = try qs.Buffer.alloc(ctx.dev, N * 4);
+        var bs_fp8 = try ctx.allocBuffer(N * 4);
         defer bs_fp8.deinit();
         const w_fp8_h = bw_fp8.sliceAs(u8, N * K).?;
         const s_fp8_h = bs_fp8.sliceAs(f32, N).?;
@@ -1065,7 +1065,7 @@ test "nax_bf16: swappable format loaders (FP8 E4M3, GGUF Q4_0, GGUF Q8_0, MXFP4 
         }
 
         // 2. GGUF Q4_0 (row-major [N, K/32] 18-byte blocks)
-        var bw_q4 = try qs.Buffer.alloc(ctx.dev, N * k_blocks * 18);
+        var bw_q4 = try ctx.allocBuffer(N * k_blocks * 18);
         defer bw_q4.deinit();
         const w_q4_h = bw_q4.sliceAs(u8, N * k_blocks * 18).?;
         const w_ref_q4 = try std.testing.allocator.alloc(f32, N * K);
@@ -1077,7 +1077,7 @@ test "nax_bf16: swappable format loaders (FP8 E4M3, GGUF Q4_0, GGUF Q8_0, MXFP4 
         }
 
         // 3. GGUF Q8_0 (row-major [N, K/32] 34-byte blocks)
-        var bw_q8 = try qs.Buffer.alloc(ctx.dev, N * k_blocks * 34);
+        var bw_q8 = try ctx.allocBuffer(N * k_blocks * 34);
         defer bw_q8.deinit();
         const w_q8_h = bw_q8.sliceAs(u8, N * k_blocks * 34).?;
         const w_ref_q8 = try std.testing.allocator.alloc(f32, N * K);
@@ -1089,7 +1089,7 @@ test "nax_bf16: swappable format loaders (FP8 E4M3, GGUF Q4_0, GGUF Q8_0, MXFP4 
         }
 
         // 4. OCP MXFP4 (row-major [N, K/32] 17-byte blocks: [0..15] packed nibbles low-first + [16] e8m0)
-        var bw_mx = try qs.Buffer.alloc(ctx.dev, N * k_blocks * 17);
+        var bw_mx = try ctx.allocBuffer(N * k_blocks * 17);
         defer bw_mx.deinit();
         const w_mx_h = bw_mx.sliceAs(u8, N * k_blocks * 17).?;
         const w_ref_mx = try std.testing.allocator.alloc(f32, N * K);
@@ -1100,21 +1100,21 @@ test "nax_bf16: swappable format loaders (FP8 E4M3, GGUF Q4_0, GGUF Q8_0, MXFP4 
             try qf.dequantizeRow(.mxfp4, row_bytes, w_ref_mx[n_idx * K .. (n_idx + 1) * K]);
         }
 
-        var by_fp8_1 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_fp8_1 = try ctx.allocBuffer(M * N * 2);
         defer by_fp8_1.deinit();
-        var by_fp8_2 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_fp8_2 = try ctx.allocBuffer(M * N * 2);
         defer by_fp8_2.deinit();
-        var by_q4_1 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_q4_1 = try ctx.allocBuffer(M * N * 2);
         defer by_q4_1.deinit();
-        var by_q4_2 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_q4_2 = try ctx.allocBuffer(M * N * 2);
         defer by_q4_2.deinit();
-        var by_q8_1 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_q8_1 = try ctx.allocBuffer(M * N * 2);
         defer by_q8_1.deinit();
-        var by_q8_2 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_q8_2 = try ctx.allocBuffer(M * N * 2);
         defer by_q8_2.deinit();
-        var by_mx_1 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_mx_1 = try ctx.allocBuffer(M * N * 2);
         defer by_mx_1.deinit();
-        var by_mx_2 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_mx_2 = try ctx.allocBuffer(M * N * 2);
         defer by_mx_2.deinit();
 
         const tw_fp8 = try bw_fp8.asTensor(&.{@intCast(N * K)}, .uint8);
@@ -1238,13 +1238,13 @@ test "nax_bf16: swappable format loaders (FP8 E4M3, GGUF Q4_0, GGUF Q8_0, MXFP4 
         const N: usize = 64;
         const K: usize = 64;
 
-        var bx = try qs.Buffer.alloc(ctx.dev, M * K * 2);
+        var bx = try ctx.allocBuffer(M * K * 2);
         defer bx.deinit();
-        var bw_fp8 = try qs.Buffer.alloc(ctx.dev, N * K);
+        var bw_fp8 = try ctx.allocBuffer(N * K);
         defer bw_fp8.deinit();
-        var bs_fp8 = try qs.Buffer.alloc(ctx.dev, N * 4);
+        var bs_fp8 = try ctx.allocBuffer(N * 4);
         defer bs_fp8.deinit();
-        var by = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by = try ctx.allocBuffer(M * N * 2);
         defer by.deinit();
 
         const x_h = bx.sliceAs(u16, M * K).?;
@@ -1329,11 +1329,11 @@ test "nax_bf16: swappable format loaders (FP8 E4M3, GGUF Q4_0, GGUF Q8_0, MXFP4 
         const K: usize = 64;
         const k_blocks: usize = K / 32;
 
-        var bx = try qs.Buffer.alloc(ctx.dev, M * K * 2);
+        var bx = try ctx.allocBuffer(M * K * 2);
         defer bx.deinit();
-        var bw_mx = try qs.Buffer.alloc(ctx.dev, N * k_blocks * 17);
+        var bw_mx = try ctx.allocBuffer(N * k_blocks * 17);
         defer bw_mx.deinit();
-        var by = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by = try ctx.allocBuffer(M * N * 2);
         defer by.deinit();
 
         const x_h = bx.sliceAs(u16, M * K).?;
@@ -1408,13 +1408,13 @@ test "nax_bf16: swappable format loaders (FP8 E4M3, GGUF Q4_0, GGUF Q8_0, MXFP4 
 
     // Empty-shape early-return safety across all four format-loader graphs (M=0, N=0, K=0).
     {
-        var bx = try qs.Buffer.alloc(ctx.dev, 32 * 2);
+        var bx = try ctx.allocBuffer(32 * 2);
         defer bx.deinit();
-        var bw = try qs.Buffer.alloc(ctx.dev, 64);
+        var bw = try ctx.allocBuffer(64);
         defer bw.deinit();
-        var bs = try qs.Buffer.alloc(ctx.dev, 16);
+        var bs = try ctx.allocBuffer(16);
         defer bs.deinit();
-        var by = try qs.Buffer.alloc(ctx.dev, 16 * 2);
+        var by = try ctx.allocBuffer(16 * 2);
         defer by.deinit();
         const tx = try bx.asTensor(&.{ 1, 32 }, .bfloat16);
         const tw = try bw.asTensor(&.{64}, .uint8);
@@ -1508,15 +1508,15 @@ test "nax_bf16: FP8-Block128 (2D 128x128 scales) GPU parity across M>64 non-alig
         const nb_n: usize = (N + 127) / 128;
         const nb_k: usize = (K + 127) / 128;
 
-        var bx = try qs.Buffer.alloc(ctx.dev, M * K * 2);
+        var bx = try ctx.allocBuffer(M * K * 2);
         defer bx.deinit();
-        var bw_fp8 = try qs.Buffer.alloc(ctx.dev, N * K);
+        var bw_fp8 = try ctx.allocBuffer(N * K);
         defer bw_fp8.deinit();
-        var bs_fp8 = try qs.Buffer.alloc(ctx.dev, nb_n * nb_k * 4);
+        var bs_fp8 = try ctx.allocBuffer(nb_n * nb_k * 4);
         defer bs_fp8.deinit();
-        var by1 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by1 = try ctx.allocBuffer(M * N * 2);
         defer by1.deinit();
-        var by2 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by2 = try ctx.allocBuffer(M * N * 2);
         defer by2.deinit();
 
         const x_h = bx.sliceAs(u16, M * K).?;
@@ -1599,13 +1599,13 @@ test "nax_bf16: FP8-Block128 (2D 128x128 scales) GPU parity across M>64 non-alig
 
     // Empty-shape early-return safety (M=0, N=0, K=0).
     {
-        var bx = try qs.Buffer.alloc(ctx.dev, 32 * 2);
+        var bx = try ctx.allocBuffer(32 * 2);
         defer bx.deinit();
-        var bw = try qs.Buffer.alloc(ctx.dev, 64);
+        var bw = try ctx.allocBuffer(64);
         defer bw.deinit();
-        var bs = try qs.Buffer.alloc(ctx.dev, 16);
+        var bs = try ctx.allocBuffer(16);
         defer bs.deinit();
-        var by = try qs.Buffer.alloc(ctx.dev, 16 * 2);
+        var by = try ctx.allocBuffer(16 * 2);
         defer by.deinit();
         const tx = try bx.asTensor(&.{ 1, 32 }, .bfloat16);
         const tw = try bw.asTensor(&.{64}, .uint8);
@@ -1700,23 +1700,23 @@ test "nax_bf16: narrow BM=16 in-TG Split-K decode core GPU parity across M=1,5,1
         const ng64: usize = K / 64;
         const k_blocks32: usize = K / 32;
 
-        var bx = try qs.Buffer.alloc(ctx.dev, M * K * 2);
+        var bx = try ctx.allocBuffer(M * K * 2);
         defer bx.deinit();
-        var bw_bf = try qs.Buffer.alloc(ctx.dev, N * K * 2);
+        var bw_bf = try ctx.allocBuffer(N * K * 2);
         defer bw_bf.deinit();
-        var bres = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var bres = try ctx.allocBuffer(M * N * 2);
         defer bres.deinit();
-        var bw_q4 = try qs.Buffer.alloc(ctx.dev, N * words_q4 * 4);
+        var bw_q4 = try ctx.allocBuffer(N * words_q4 * 4);
         defer bw_q4.deinit();
-        var bs_q4 = try qs.Buffer.alloc(ctx.dev, N * ng64 * 2);
+        var bs_q4 = try ctx.allocBuffer(N * ng64 * 2);
         defer bs_q4.deinit();
-        var bb_q4 = try qs.Buffer.alloc(ctx.dev, N * ng64 * 2);
+        var bb_q4 = try ctx.allocBuffer(N * ng64 * 2);
         defer bb_q4.deinit();
-        var bw_fp8 = try qs.Buffer.alloc(ctx.dev, N * K);
+        var bw_fp8 = try ctx.allocBuffer(N * K);
         defer bw_fp8.deinit();
-        var bs_fp8 = try qs.Buffer.alloc(ctx.dev, nb_n * nb_k * 4);
+        var bs_fp8 = try ctx.allocBuffer(nb_n * nb_k * 4);
         defer bs_fp8.deinit();
-        var bw_mx = try qs.Buffer.alloc(ctx.dev, N * k_blocks32 * 17);
+        var bw_mx = try ctx.allocBuffer(N * k_blocks32 * 17);
         defer bw_mx.deinit();
 
         const x_h = bx.sliceAs(u16, M * K).?;
@@ -1765,21 +1765,21 @@ test "nax_bf16: narrow BM=16 in-TG Split-K decode core GPU parity across M=1,5,1
             try qf.dequantizeRow(.mxfp4, row_b, w_ref_mx[ni * K .. (ni + 1) * K]);
         }
 
-        var by_nt1 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_nt1 = try ctx.allocBuffer(M * N * 2);
         defer by_nt1.deinit();
-        var by_nt2 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_nt2 = try ctx.allocBuffer(M * N * 2);
         defer by_nt2.deinit();
-        var by_res = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_res = try ctx.allocBuffer(M * N * 2);
         defer by_res.deinit();
-        var by_q4_1 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_q4_1 = try ctx.allocBuffer(M * N * 2);
         defer by_q4_1.deinit();
-        var by_q4_2 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_q4_2 = try ctx.allocBuffer(M * N * 2);
         defer by_q4_2.deinit();
-        var by_silu = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_silu = try ctx.allocBuffer(M * N * 2);
         defer by_silu.deinit();
-        var by_fp8 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_fp8 = try ctx.allocBuffer(M * N * 2);
         defer by_fp8.deinit();
-        var by_mx = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_mx = try ctx.allocBuffer(M * N * 2);
         defer by_mx.deinit();
 
         const tx = try bx.asTensor(&.{ @intCast(M), @intCast(K) }, .bfloat16);
@@ -1920,13 +1920,13 @@ test "nax_bf16: narrow BM=16 in-TG Split-K decode core GPU parity across M=1,5,1
         const K: usize = sh.k;
         const nb_n: usize = (N + 127) / 128;
         const nb_k: usize = (K + 127) / 128;
-        var bx = try qs.Buffer.alloc(ctx.dev, M * K * 2);
+        var bx = try ctx.allocBuffer(M * K * 2);
         defer bx.deinit();
-        var bw_fp8 = try qs.Buffer.alloc(ctx.dev, N * K);
+        var bw_fp8 = try ctx.allocBuffer(N * K);
         defer bw_fp8.deinit();
-        var bs_fp8 = try qs.Buffer.alloc(ctx.dev, nb_n * nb_k * 4);
+        var bs_fp8 = try ctx.allocBuffer(nb_n * nb_k * 4);
         defer bs_fp8.deinit();
-        var by = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by = try ctx.allocBuffer(M * N * 2);
         defer by.deinit();
         const x_h = bx.sliceAs(u16, M * K).?;
         const w_h = bw_fp8.sliceAs(u8, N * K).?;
@@ -1982,11 +1982,11 @@ test "nax_bf16: narrow BM=16 in-TG Split-K decode core GPU parity across M=1,5,1
         const M: usize = sh.m;
         const N: usize = sh.n;
         const K: usize = sh.k;
-        var bx = try qs.Buffer.alloc(ctx.dev, M * K * 2);
+        var bx = try ctx.allocBuffer(M * K * 2);
         defer bx.deinit();
-        var bw = try qs.Buffer.alloc(ctx.dev, N * K * 2);
+        var bw = try ctx.allocBuffer(N * K * 2);
         defer bw.deinit();
-        var by = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by = try ctx.allocBuffer(M * N * 2);
         defer by.deinit();
         const x_h = bx.sliceAs(u16, M * K).?;
         const w_h = bw.sliceAs(u16, N * K).?;
@@ -2085,28 +2085,28 @@ test "nax_bf16: MoE grouped-GEMM and weighted scatter-add GPU parity across empt
     const tt = qs.op_contract.mintTestTicket();
     var st: u64 = 0xBF16_0E0E_7777;
 
-    var b_offsets = try qs.Buffer.alloc(ctx.dev, (E + 1) * 4);
+    var b_offsets = try ctx.allocBuffer((E + 1) * 4);
     defer b_offsets.deinit();
-    var b_tok_idx = try qs.Buffer.alloc(ctx.dev, total_assign * 4);
+    var b_tok_idx = try ctx.allocBuffer(total_assign * 4);
     defer b_tok_idx.deinit();
-    var b_rweights = try qs.Buffer.alloc(ctx.dev, total_assign * 4);
+    var b_rweights = try ctx.allocBuffer(total_assign * 4);
     defer b_rweights.deinit();
-    var bx = try qs.Buffer.alloc(ctx.dev, num_tokens * K * 2);
+    var bx = try ctx.allocBuffer(num_tokens * K * 2);
     defer bx.deinit();
 
-    var bw_bf = try qs.Buffer.alloc(ctx.dev, E * N * K * 2);
+    var bw_bf = try ctx.allocBuffer(E * N * K * 2);
     defer bw_bf.deinit();
-    var bw_q4 = try qs.Buffer.alloc(ctx.dev, E * N * words_q4 * 4);
+    var bw_q4 = try ctx.allocBuffer(E * N * words_q4 * 4);
     defer bw_q4.deinit();
-    var bs_q4 = try qs.Buffer.alloc(ctx.dev, E * N * ng64 * 2);
+    var bs_q4 = try ctx.allocBuffer(E * N * ng64 * 2);
     defer bs_q4.deinit();
-    var bb_q4 = try qs.Buffer.alloc(ctx.dev, E * N * ng64 * 2);
+    var bb_q4 = try ctx.allocBuffer(E * N * ng64 * 2);
     defer bb_q4.deinit();
-    var bw_fp8 = try qs.Buffer.alloc(ctx.dev, E * N * K);
+    var bw_fp8 = try ctx.allocBuffer(E * N * K);
     defer bw_fp8.deinit();
-    var bs_fp8 = try qs.Buffer.alloc(ctx.dev, E * nb_n * nb_k * 4);
+    var bs_fp8 = try ctx.allocBuffer(E * nb_n * nb_k * 4);
     defer bs_fp8.deinit();
-    var bw_mx = try qs.Buffer.alloc(ctx.dev, E * N * k_blocks32 * 17);
+    var bw_mx = try ctx.allocBuffer(E * N * k_blocks32 * 17);
     defer bw_mx.deinit();
 
     const offsets_h = b_offsets.sliceAs(u32, E + 1).?;
@@ -2168,21 +2168,21 @@ test "nax_bf16: MoE grouped-GEMM and weighted scatter-add GPU parity across empt
         try qf.dequantizeRow(.mxfp4, rb, w_ref_mx[row_i * K .. (row_i + 1) * K]);
     }
 
-    var by_nt1 = try qs.Buffer.alloc(ctx.dev, total_assign * N * 2);
+    var by_nt1 = try ctx.allocBuffer(total_assign * N * 2);
     defer by_nt1.deinit();
-    var by_nt2 = try qs.Buffer.alloc(ctx.dev, total_assign * N * 2);
+    var by_nt2 = try ctx.allocBuffer(total_assign * N * 2);
     defer by_nt2.deinit();
-    var by_nt_sc = try qs.Buffer.alloc(ctx.dev, num_tokens * N * 4);
+    var by_nt_sc = try ctx.allocBuffer(num_tokens * N * 4);
     defer by_nt_sc.deinit();
-    var by_q4 = try qs.Buffer.alloc(ctx.dev, total_assign * N * 2);
+    var by_q4 = try ctx.allocBuffer(total_assign * N * 2);
     defer by_q4.deinit();
-    var by_q4_sc = try qs.Buffer.alloc(ctx.dev, num_tokens * N * 4);
+    var by_q4_sc = try ctx.allocBuffer(num_tokens * N * 4);
     defer by_q4_sc.deinit();
-    var by_fp8 = try qs.Buffer.alloc(ctx.dev, total_assign * N * 2);
+    var by_fp8 = try ctx.allocBuffer(total_assign * N * 2);
     defer by_fp8.deinit();
-    var by_mx = try qs.Buffer.alloc(ctx.dev, total_assign * N * 2);
+    var by_mx = try ctx.allocBuffer(total_assign * N * 2);
     defer by_mx.deinit();
-    var by_mx_sc = try qs.Buffer.alloc(ctx.dev, num_tokens * N * 4);
+    var by_mx_sc = try ctx.allocBuffer(num_tokens * N * 4);
     defer by_mx_sc.deinit();
 
     @memset(by_nt_sc.sliceAs(f32, num_tokens * N).?, 0.0);
@@ -2459,15 +2459,15 @@ test "nax_bf16: typed runtime dispatch and live Metal PSO occupancy-floor gate a
         const N: usize = sh.n;
         const K: usize = sh.k;
 
-        var bx = try qs.Buffer.alloc(ctx.dev, M * K * 2);
+        var bx = try ctx.allocBuffer(M * K * 2);
         defer bx.deinit();
-        var bw = try qs.Buffer.alloc(ctx.dev, N * K * 2);
+        var bw = try ctx.allocBuffer(N * K * 2);
         defer bw.deinit();
-        var bb = try qs.Buffer.alloc(ctx.dev, N * 2);
+        var bb = try ctx.allocBuffer(N * 2);
         defer bb.deinit();
-        var by1 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by1 = try ctx.allocBuffer(M * N * 2);
         defer by1.deinit();
-        var by2 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by2 = try ctx.allocBuffer(M * N * 2);
         defer by2.deinit();
 
         const x_h = bx.sliceAs(u16, M * K).?;
@@ -2528,23 +2528,23 @@ test "nax_bf16: typed runtime dispatch and live Metal PSO occupancy-floor gate a
         const nb_n: usize = (N + 127) / 128;
         const nb_k: usize = (K + 127) / 128;
 
-        var bx = try qs.Buffer.alloc(ctx.dev, M * K * 2);
+        var bx = try ctx.allocBuffer(M * K * 2);
         defer bx.deinit();
-        var bw_q = try qs.Buffer.alloc(ctx.dev, N * words_per_row * 4);
+        var bw_q = try ctx.allocBuffer(N * words_per_row * 4);
         defer bw_q.deinit();
-        var bw_s = try qs.Buffer.alloc(ctx.dev, N * ng64 * 2);
+        var bw_s = try ctx.allocBuffer(N * ng64 * 2);
         defer bw_s.deinit();
-        var bw_b = try qs.Buffer.alloc(ctx.dev, N * ng64 * 2);
+        var bw_b = try ctx.allocBuffer(N * ng64 * 2);
         defer bw_b.deinit();
-        var bres = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var bres = try ctx.allocBuffer(M * N * 2);
         defer bres.deinit();
-        var bw_fp8 = try qs.Buffer.alloc(ctx.dev, N * K);
+        var bw_fp8 = try ctx.allocBuffer(N * K);
         defer bw_fp8.deinit();
-        var bs_fp8 = try qs.Buffer.alloc(ctx.dev, nb_n * nb_k * 4);
+        var bs_fp8 = try ctx.allocBuffer(nb_n * nb_k * 4);
         defer bs_fp8.deinit();
-        var bw_q40 = try qs.Buffer.alloc(ctx.dev, N * k_blocks * 18);
+        var bw_q40 = try ctx.allocBuffer(N * k_blocks * 18);
         defer bw_q40.deinit();
-        var bw_mx = try qs.Buffer.alloc(ctx.dev, N * k_blocks * 17);
+        var bw_mx = try ctx.allocBuffer(N * k_blocks * 17);
         defer bw_mx.deinit();
 
         const x_h = bx.sliceAs(u16, M * K).?;
@@ -2595,15 +2595,15 @@ test "nax_bf16: typed runtime dispatch and live Metal PSO occupancy-floor gate a
             try qf.dequantizeRow(.mxfp4, mx_row, w_ref_mx[ni * K .. (ni + 1) * K]);
         }
 
-        var by_disp = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_disp = try ctx.allocBuffer(M * N * 2);
         defer by_disp.deinit();
-        var by_ref = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_ref = try ctx.allocBuffer(M * N * 2);
         defer by_ref.deinit();
-        var by_fp8 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_fp8 = try ctx.allocBuffer(M * N * 2);
         defer by_fp8.deinit();
-        var by_q40 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_q40 = try ctx.allocBuffer(M * N * 2);
         defer by_q40.deinit();
-        var by_mx = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_mx = try ctx.allocBuffer(M * N * 2);
         defer by_mx.deinit();
 
         const tx = try bx.asTensor(&.{ @intCast(M), @intCast(K) }, .bfloat16);
@@ -2678,23 +2678,23 @@ test "nax_bf16: typed runtime dispatch and live Metal PSO occupancy-floor gate a
         const nb_n: usize = (N + 127) / 128;
         const nb_k: usize = (K + 127) / 128;
 
-        var bx = try qs.Buffer.alloc(ctx.dev, M * K * 2);
+        var bx = try ctx.allocBuffer(M * K * 2);
         defer bx.deinit();
-        var bw_q4 = try qs.Buffer.alloc(ctx.dev, N * words_q4 * 4);
+        var bw_q4 = try ctx.allocBuffer(N * words_q4 * 4);
         defer bw_q4.deinit();
-        var bs_q4 = try qs.Buffer.alloc(ctx.dev, N * ng64 * 2);
+        var bs_q4 = try ctx.allocBuffer(N * ng64 * 2);
         defer bs_q4.deinit();
-        var bb_q4 = try qs.Buffer.alloc(ctx.dev, N * ng64 * 2);
+        var bb_q4 = try ctx.allocBuffer(N * ng64 * 2);
         defer bb_q4.deinit();
-        var bw_fp8 = try qs.Buffer.alloc(ctx.dev, N * K);
+        var bw_fp8 = try ctx.allocBuffer(N * K);
         defer bw_fp8.deinit();
-        var bs_fp8 = try qs.Buffer.alloc(ctx.dev, nb_n * nb_k * 4);
+        var bs_fp8 = try ctx.allocBuffer(nb_n * nb_k * 4);
         defer bs_fp8.deinit();
-        var by_silu1 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_silu1 = try ctx.allocBuffer(M * N * 2);
         defer by_silu1.deinit();
-        var by_silu2 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_silu2 = try ctx.allocBuffer(M * N * 2);
         defer by_silu2.deinit();
-        var by_fp8 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_fp8 = try ctx.allocBuffer(M * N * 2);
         defer by_fp8.deinit();
 
         const x_h = bx.sliceAs(u16, M * K).?;
@@ -2788,19 +2788,19 @@ test "nax_bf16: typed runtime dispatch and live Metal PSO occupancy-floor gate a
         const K: usize = 128;
         const k_blocks: usize = K / 32;
 
-        var b_off = try qs.Buffer.alloc(ctx.dev, (E + 1) * 4);
+        var b_off = try ctx.allocBuffer((E + 1) * 4);
         defer b_off.deinit();
-        var b_tok = try qs.Buffer.alloc(ctx.dev, total_assign * 4);
+        var b_tok = try ctx.allocBuffer(total_assign * 4);
         defer b_tok.deinit();
-        var b_rw = try qs.Buffer.alloc(ctx.dev, total_assign * 4);
+        var b_rw = try ctx.allocBuffer(total_assign * 4);
         defer b_rw.deinit();
-        var bx = try qs.Buffer.alloc(ctx.dev, num_tokens * K * 2);
+        var bx = try ctx.allocBuffer(num_tokens * K * 2);
         defer bx.deinit();
-        var bw_mx = try qs.Buffer.alloc(ctx.dev, E * N * k_blocks * 17);
+        var bw_mx = try ctx.allocBuffer(E * N * k_blocks * 17);
         defer bw_mx.deinit();
-        var by_grp = try qs.Buffer.alloc(ctx.dev, total_assign * N * 2);
+        var by_grp = try ctx.allocBuffer(total_assign * N * 2);
         defer by_grp.deinit();
-        var by_sc = try qs.Buffer.alloc(ctx.dev, num_tokens * N * 4);
+        var by_sc = try ctx.allocBuffer(num_tokens * N * 4);
         defer by_sc.deinit();
 
         const off_h = b_off.sliceAs(u32, E + 1).?;
@@ -2886,17 +2886,17 @@ test "nax_bf16: typed runtime dispatch and live Metal PSO occupancy-floor gate a
 
     // 6. Fail-closed runtime refusal checks on live encoder (dense, narrow, and MoE).
     {
-        var bx = try qs.Buffer.alloc(ctx.dev, 16 * 32 * 2);
+        var bx = try ctx.allocBuffer(16 * 32 * 2);
         defer bx.deinit();
-        var bw = try qs.Buffer.alloc(ctx.dev, 64 * 18);
+        var bw = try ctx.allocBuffer(64 * 18);
         defer bw.deinit();
-        var bb = try qs.Buffer.alloc(ctx.dev, 64 * 2);
+        var bb = try ctx.allocBuffer(64 * 2);
         defer bb.deinit();
-        var by = try qs.Buffer.alloc(ctx.dev, 16 * 64 * 2);
+        var by = try ctx.allocBuffer(16 * 64 * 2);
         defer by.deinit();
-        var b_off = try qs.Buffer.alloc(ctx.dev, 2 * 4);
+        var b_off = try ctx.allocBuffer(2 * 4);
         defer b_off.deinit();
-        var b_tok = try qs.Buffer.alloc(ctx.dev, 4 * 4);
+        var b_tok = try ctx.allocBuffer(4 * 4);
         defer b_tok.deinit();
 
         const tx = try bx.asTensor(&.{ 16, 32 }, .bfloat16);
@@ -2993,19 +2993,19 @@ test "gpu: nax_bf16 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
         const K = tc.k;
         const nb = K / 32;
 
-        var bx = try qs.Buffer.alloc(ctx.dev, M * K * 2);
+        var bx = try ctx.allocBuffer(M * K * 2);
         defer bx.deinit();
-        var bw_blk = try qs.Buffer.alloc(ctx.dev, N * nb * 17);
+        var bw_blk = try ctx.allocBuffer(N * nb * 17);
         defer bw_blk.deinit();
-        var bw_nib = try qs.Buffer.alloc(ctx.dev, N * (K / 2));
+        var bw_nib = try ctx.allocBuffer(N * (K / 2));
         defer bw_nib.deinit();
-        var bw_scl = try qs.Buffer.alloc(ctx.dev, N * nb);
+        var bw_scl = try ctx.allocBuffer(N * nb);
         defer bw_scl.deinit();
-        var by_ref = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_ref = try ctx.allocBuffer(M * N * 2);
         defer by_ref.deinit();
-        var by_u8 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_u8 = try ctx.allocBuffer(M * N * 2);
         defer by_u8.deinit();
-        var by_u32 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        var by_u32 = try ctx.allocBuffer(M * N * 2);
         defer by_u32.deinit();
 
         const x_h = bx.sliceAs(u16, M * K).?;
@@ -3094,29 +3094,29 @@ test "gpu: nax_bf16 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
         const K: usize = 128;
         const nb: usize = K / 32;
 
-        var b_off = try qs.Buffer.alloc(ctx.dev, (E + 1) * 4);
+        var b_off = try ctx.allocBuffer((E + 1) * 4);
         defer b_off.deinit();
-        var b_tok = try qs.Buffer.alloc(ctx.dev, total_assign * 4);
+        var b_tok = try ctx.allocBuffer(total_assign * 4);
         defer b_tok.deinit();
-        var b_rw = try qs.Buffer.alloc(ctx.dev, total_assign * 4);
+        var b_rw = try ctx.allocBuffer(total_assign * 4);
         defer b_rw.deinit();
-        var bx = try qs.Buffer.alloc(ctx.dev, num_tokens * K * 2);
+        var bx = try ctx.allocBuffer(num_tokens * K * 2);
         defer bx.deinit();
-        var bw_blk = try qs.Buffer.alloc(ctx.dev, E * N * nb * 17);
+        var bw_blk = try ctx.allocBuffer(E * N * nb * 17);
         defer bw_blk.deinit();
-        var bw_nib = try qs.Buffer.alloc(ctx.dev, E * N * (K / 2));
+        var bw_nib = try ctx.allocBuffer(E * N * (K / 2));
         defer bw_nib.deinit();
-        var bw_scl = try qs.Buffer.alloc(ctx.dev, E * N * nb);
+        var bw_scl = try ctx.allocBuffer(E * N * nb);
         defer bw_scl.deinit();
-        var by_grp_ref = try qs.Buffer.alloc(ctx.dev, total_assign * N * 2);
+        var by_grp_ref = try ctx.allocBuffer(total_assign * N * 2);
         defer by_grp_ref.deinit();
-        var by_grp_u8 = try qs.Buffer.alloc(ctx.dev, total_assign * N * 2);
+        var by_grp_u8 = try ctx.allocBuffer(total_assign * N * 2);
         defer by_grp_u8.deinit();
-        var by_grp_u32 = try qs.Buffer.alloc(ctx.dev, total_assign * N * 2);
+        var by_grp_u32 = try ctx.allocBuffer(total_assign * N * 2);
         defer by_grp_u32.deinit();
-        var by_sc_ref = try qs.Buffer.alloc(ctx.dev, num_tokens * N * 4);
+        var by_sc_ref = try ctx.allocBuffer(num_tokens * N * 4);
         defer by_sc_ref.deinit();
-        var by_sc_u32 = try qs.Buffer.alloc(ctx.dev, num_tokens * N * 4);
+        var by_sc_u32 = try ctx.allocBuffer(num_tokens * N * 4);
         defer by_sc_u32.deinit();
 
         const off_h = b_off.sliceAs(u32, E + 1).?;

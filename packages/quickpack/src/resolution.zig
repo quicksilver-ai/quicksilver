@@ -283,7 +283,7 @@ pub fn preflight(
                         return error.IoFailed;
                     },
                 };
-                var child_m_opt = dep_manifest.loadInstalledManifest(a, io, pkg, e.adapter != null) catch |err| switch (err) {
+                var child_m_opt = dep_manifest.effectiveManifest(a, io, pkg, e.adapter) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => return error.InvalidTransitiveManifest,
                 };

@@ -13,9 +13,15 @@ const qs = @import("quicksilver");
 const c_abi = @import("c_abi");
 const qb = @import("quickbatch");
 const qd = @import("quickdraft");
+const qe = @import("quickengine");
+const qst = @import("quickstream");
+const kg_llm = @import("quickgroup_llm");
 const qsyaml = @import("qsyaml");
 const c_backend = @import("c_backend_h");
 const c_umbrella = @import("c_umbrella_h");
+const c_qb = @import("c_quickbatch_h");
+const c_qd = @import("c_quickdraft_h");
+const c_qe = @import("c_quickengine_h");
 
 const quickquant_version = @import("quickquant_version");
 const quickpack_version = @import("quickpack_version");
@@ -107,6 +113,10 @@ const PACKAGE_SPECS = [_]PackageSpec{
     .{
         .manifest_rel = "packages/groups/rdna_sampling/quickpack.yaml",
         .source = .{ .exempt = "native AMD RDNA assembly sampling kernel group package; no Zig/C package semver constant" },
+    },
+    .{
+        .manifest_rel = "packages/groups/rdna_attn/quickpack.yaml",
+        .source = .{ .exempt = "native AMD RDNA assembly attention kernel group package; no Zig/C package semver constant" },
     },
     .{ .manifest_rel = "packages/quickbatch/quickpack.yaml", .source = .quickbatch_live },
     .{
@@ -990,4 +1000,90 @@ test "abi-facts (#337): quicksilver.h, quicksilver_ext.h, and c_abi match Zig ow
     };
     try expectEnumCDeclSweepIn(c_umbrella, qs.DType, "QS_DTYPE_", &.{}, ExtOrd.dtype);
     try expectEnumCDeclSweepIn(c_umbrella, qs.MathOrder, "QS_MATH_ORDER_", &.{}, ExtOrd.mathOrder);
+}
+
+test "abi-facts (#409 E08): quickengine.Reason owns finish-reason parity with quickengine.h and quickstream.FinishReason" {
+    // 1. quickengine.Reason <-> packages/quickengine/include/quickengine.h (MlxServeReason)
+    try std.testing.expectEqual(@as(usize, 4), @typeInfo(qe.Reason).@"enum".field_names.len);
+    try std.testing.expectEqual(@as(c_uint, @intFromEnum(qe.Reason.stop)), @as(c_uint, @intCast(c_qe.MLX_SERVE_REASON_STOP)));
+    try std.testing.expectEqual(@as(c_uint, @intFromEnum(qe.Reason.length)), @as(c_uint, @intCast(c_qe.MLX_SERVE_REASON_LENGTH)));
+    try std.testing.expectEqual(@as(c_uint, @intFromEnum(qe.Reason.cancelled)), @as(c_uint, @intCast(c_qe.MLX_SERVE_REASON_CANCELLED)));
+    try std.testing.expectEqual(@as(c_uint, @intFromEnum(qe.Reason.failed)), @as(c_uint, @intCast(c_qe.MLX_SERVE_REASON_FAILED)));
+
+    // 2. Every non-.none quickstream.FinishReason maps 1-to-1 with quickengine.Reason and
+    //    emits the exact same OpenAI finish_reason string.
+    try std.testing.expectEqual(@as(usize, 5), @typeInfo(qst.FinishReason).@"enum".field_names.len);
+    try std.testing.expectEqual(@as(?[]const u8, null), qst.FinishReason.none.toOpenAiString());
+    const pairs = [_]struct { eng: qe.Reason, stream: qst.FinishReason }{
+        .{ .eng = .stop, .stream = .stop },
+        .{ .eng = .length, .stream = .length },
+        .{ .eng = .cancelled, .stream = .cancelled },
+        .{ .eng = .failed, .stream = .error_ },
+    };
+    for (pairs) |p| {
+        try std.testing.expectEqualStrings(p.eng.toOpenAiString(), p.stream.toOpenAiString().?);
+    }
+}
+
+test "abi-facts (#409 K30-K36): C headers and kernel source match single Zig owners" {
+    // 1. quickbatch.h <-> packages/quickbatch
+    try std.testing.expectEqual(@as(u64, qb.c_abi.QB_ABI_VERSION), @as(u64, c_qb.QB_ABI_VERSION));
+    try std.testing.expectEqual(@as(u64, qb.MAX_BATCH_SIZE), @as(u64, c_qb.QB_MAX_BATCH_SIZE));
+    try std.testing.expectEqual(@as(u64, qb.scheduler.MAX_DECODE_SHARE_BPS), @as(u64, c_qb.QB_MAX_DECODE_SHARE_BPS));
+    try std.testing.expectEqual(@as(u64, qb.c_abi.QB_HANDLE_INVALID), @as(u64, c_qb.QB_HANDLE_INVALID));
+    try std.testing.expectEqual(@as(c_int, qb.c_abi.QB_OK), @as(c_int, c_qb.QB_OK));
+    try std.testing.expectEqual(@as(c_int, qb.c_abi.QB_ERR_INVALID_ARG), @as(c_int, c_qb.QB_ERR_INVALID_ARG));
+    try std.testing.expectEqual(@as(c_int, qb.c_abi.QB_ERR_OUT_OF_MEMORY), @as(c_int, c_qb.QB_ERR_OUT_OF_MEMORY));
+    try std.testing.expectEqual(@as(c_int, qb.c_abi.QB_ERR_NOT_FOUND), @as(c_int, c_qb.QB_ERR_NOT_FOUND));
+    try std.testing.expectEqual(@as(c_int, qb.c_abi.QB_ERR_INVALID_STATE), @as(c_int, c_qb.QB_ERR_INVALID_STATE));
+    try std.testing.expectEqual(@as(c_int, qb.c_abi.QB_ERR_CAPACITY_FULL), @as(c_int, c_qb.QB_ERR_CAPACITY_FULL));
+    try std.testing.expectEqual(@as(c_int, qb.c_abi.QB_ERR_REFUSED_MEMORY), @as(c_int, c_qb.QB_ERR_REFUSED_MEMORY));
+    try std.testing.expectEqual(@as(c_int, qb.c_abi.QB_ERR_STALE_HANDLE), @as(c_int, c_qb.QB_ERR_STALE_HANDLE));
+    try std.testing.expectEqual(@as(c_int, qb.c_abi.QB_ERR_DUPLICATE_ID), @as(c_int, c_qb.QB_ERR_DUPLICATE_ID));
+    try std.testing.expectEqual(@as(u64, qb.scheduler.SUBMIT_FLAG_EXCLUSIVE), @as(u64, c_qb.QB_SUBMIT_FLAG_EXCLUSIVE));
+    try std.testing.expectEqual(@as(u64, qb.scheduler.SUBMIT_FLAG_SKIP_PREFIX_CACHE), @as(u64, c_qb.QB_SUBMIT_FLAG_SKIP_PREFIX_CACHE));
+    try std.testing.expectEqual(@as(u64, qb.scheduler.SUBMIT_FLAG_SPECULATIVE), @as(u64, c_qb.QB_SUBMIT_FLAG_SPECULATIVE));
+    try std.testing.expectEqual(@as(u64, qb.scheduler.STEP_ITEM_FLAG_PREFIX_RESTORED), @as(u64, c_qb.QB_STEP_FLAG_PREFIX_RESTORED));
+    try std.testing.expectEqual(@as(u64, qb.scheduler.STEP_ITEM_FLAG_LAST_PREFILL_CHUNK), @as(u64, c_qb.QB_STEP_FLAG_LAST_PREFILL_CHUNK));
+    try std.testing.expectEqual(@as(u64, qb.scheduler.STEP_ITEM_FLAG_SPECULATIVE), @as(u64, c_qb.QB_STEP_FLAG_SPECULATIVE));
+
+    // 2. quickdraft.h <-> packages/quickdraft (and shared B=64 slot ceiling with quickbatch)
+    try std.testing.expectEqual(@as(u64, qd.c_abi.QD_ABI_VERSION), @as(u64, c_qd.QD_ABI_VERSION));
+    try std.testing.expectEqual(@as(u64, qd.MAX_TREE_NODES), @as(u64, c_qd.QD_MAX_TREE_NODES));
+    try std.testing.expectEqual(@as(u64, qd.planner.MAX_TRACKED_DEPTH), @as(u64, c_qd.QD_MAX_TRACKED_DEPTH));
+    try std.testing.expectEqual(@as(u64, qd.MAX_POOL_SLOTS), @as(u64, c_qd.QD_MAX_POOL_SLOTS));
+    try std.testing.expectEqual(@as(usize, qb.MAX_BATCH_SIZE), qd.MAX_POOL_SLOTS);
+    try std.testing.expectEqual(@as(u64, qd.c_abi.QD_HANDLE_INVALID), @as(u64, c_qd.QD_HANDLE_INVALID));
+    try std.testing.expectEqual(@as(c_int, qd.c_abi.QD_OK), @as(c_int, c_qd.QD_OK));
+    try std.testing.expectEqual(@as(c_int, qd.c_abi.QD_ERR_INVALID_ARG), @as(c_int, c_qd.QD_ERR_INVALID_ARG));
+    try std.testing.expectEqual(@as(c_int, qd.c_abi.QD_ERR_FULL), @as(c_int, c_qd.QD_ERR_FULL));
+    try std.testing.expectEqual(@as(c_int, qd.c_abi.QD_ERR_INVALID_SHAPE), @as(c_int, c_qd.QD_ERR_INVALID_SHAPE));
+    try std.testing.expectEqual(@as(c_int, qd.c_abi.QD_ERR_EMPTY), @as(c_int, c_qd.QD_ERR_EMPTY));
+    try std.testing.expectEqual(@as(c_int, qd.c_abi.QD_ERR_ALLOC), @as(c_int, c_qd.QD_ERR_ALLOC));
+    try std.testing.expectEqual(@as(c_int, qd.c_abi.QD_ERR_NOT_FOUND), @as(c_int, c_qd.QD_ERR_NOT_FOUND));
+    try std.testing.expectEqual(@as(c_int, qd.c_abi.QD_ERR_INVALID_TREE), @as(c_int, c_qd.QD_ERR_INVALID_TREE));
+    try std.testing.expectEqual(@as(c_int, qd.c_abi.QD_ERR_INVALID_STATE), @as(c_int, c_qd.QD_ERR_INVALID_STATE));
+    try std.testing.expectEqual(@as(c_int, qd.c_abi.QD_ERR_STALE_SLOT), @as(c_int, c_qd.QD_ERR_STALE_SLOT));
+
+    // 3. quickengine.h <-> packages/quickengine
+    try std.testing.expectEqual(@as(u64, qe.version), @as(u64, c_qe.MLX_SERVE_ENGINE_ABI_VERSION));
+    try std.testing.expectEqual(@as(u64, qe.no_token), @as(u64, c_qe.MLX_SERVE_NO_TOKEN));
+    try std.testing.expectEqual(@as(u64, qe.kv_configured), @as(u64, c_qe.MLX_SERVE_KV_CONFIGURED));
+    try std.testing.expectEqual(@as(c_uint, @intFromEnum(qe.Verdict.Code.ok)), @as(c_uint, @intCast(c_qe.MLX_SERVE_OK)));
+    try std.testing.expectEqual(@as(c_uint, @intFromEnum(qe.Verdict.Code.unsupported)), @as(c_uint, @intCast(c_qe.MLX_SERVE_UNSUPPORTED)));
+    try std.testing.expectEqual(@as(c_uint, @intFromEnum(qe.Verdict.Code.too_large)), @as(c_uint, @intCast(c_qe.MLX_SERVE_TOO_LARGE)));
+    try std.testing.expectEqual(@as(c_uint, @intFromEnum(qe.Verdict.Code.busy)), @as(c_uint, @intCast(c_qe.MLX_SERVE_BUSY)));
+    try std.testing.expectEqual(@as(c_uint, @intFromEnum(qe.Verdict.Code.failed)), @as(c_uint, @intCast(c_qe.MLX_SERVE_FAILED)));
+
+    // 4. K30: `qs_llm_transcendental.qk.hpp` file-scope `#define QS_LLM_MAX_HEAD_DIM` matches
+    //    `quickgroup_llm.MAX_HEAD_DIM` and sizes the RoPE shared buffer plus both paged and dense
+    //    GQA per-lane register arrays (`q_reg` and `acc`).
+    var expected_def_buf: [64]u8 = undefined;
+    const expected_def = try std.fmt.bufPrint(&expected_def_buf, "#define QS_LLM_MAX_HEAD_DIM {d}u", .{kg_llm.MAX_HEAD_DIM});
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, kg_llm.TRANSCENDENTAL_SOURCE, expected_def));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, kg_llm.TRANSCENDENTAL_SOURCE, "QS_SHARED(float, buf, QS_LLM_MAX_HEAD_DIM);"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, kg_llm.TRANSCENDENTAL_SOURCE, "float q_reg[QS_LLM_MAX_HEAD_DIM / 32u];"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, kg_llm.TRANSCENDENTAL_SOURCE, "float acc[QS_LLM_MAX_HEAD_DIM / 32u];"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, kg_llm.TRANSCENDENTAL_SOURCE, "q_reg[8]"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, kg_llm.TRANSCENDENTAL_SOURCE, "acc[8]"));
 }

@@ -39,8 +39,12 @@ extern "C" {
 
 typedef struct QsBackendConfig {
     uint32_t flags;
-    // Metal language version computed by the host from `capability.metalLanguageVersion(obs)`
-    // (encoded as `(major << 16) | minor`; 0 lets the backend observe/compute its default).
+    // Metal language version encoded as `(major << 16) | minor`.
+    // For the built-in Metal backend, 0 lets the backend observe/compute its default.
+    // For Metal backend plugins, `src/backend/registry.zig` (`callDeviceInitDefault`) derives
+    // this field from the host observation via `capability.metalLanguageVersion(host_obs)` when
+    // the caller passes 0, and fails device creation with `PluginAbiMismatch` if the plugin's
+    // reported raw observation derives a different Metal language version.
     // Non-Metal backends ignore this field (0).
     uint32_t metal_language_version;
 } QsBackendConfig;
