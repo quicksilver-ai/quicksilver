@@ -17,10 +17,12 @@
 //!   - R4: Every `quickpack.yaml` `dependencies:` covers cross-package `@import`, `.cpp_header`
 //!         / composable header references (resolved via `KERNEL_UNITS`), and C/C++/MSL `#include`
 //!         references, is acyclic, and has zero stale waivers or allowlist entries (#905).
-//!   - R5: Quicksilver-owned kernels (`packages/groups/` and `src/metal/qs_prelude.h`) must not
-//!         call hardware `sin`/`cos`/`exp2` directly; they must use `qs_rope_math.h` (#1123).
-//!         Only explicit out-of-scope MLX-parity, Qwen4 fusion, attention-softmax `exp2`, and
-//!         `qs_kernel.h` wrapper definitions are allowlisted with exact call counts.
+//!   - R5: Quicksilver-owned kernels under `packages/groups/` must not call hardware
+//!         `sin`/`cos`/`sincos`/`sinpi`/`cospi`/`exp2` directly; they must use `qs_rope_math.h`
+//!         (#1123). Checked over the C/C++ line-spliced, comment-stripped, `#define`-aware token
+//!         stream. Only explicit out-of-scope MLX-parity, Qwen4 fusion, attention-softmax `exp2`,
+//!         and `qs_kernel.h` wrapper definitions are allowlisted with exact call counts.
+//!         (`src/metal/qs_prelude.h` is pinned MLX-verbatim by SHA-256 in `check-kernel-owners.py`.)
 
 const std = @import("std");
 const fsopen = @import("fsopen");
@@ -1159,10 +1161,17 @@ fn isIdentCont(c: u8) bool {
 fn classifyHwTrigIdent(ident: []const u8) ?HwTrigKind {
     if (std.mem.eql(u8, ident, "sin") or
         std.mem.eql(u8, ident, "cos") or
+        std.mem.eql(u8, ident, "sincos") or
+        std.mem.eql(u8, ident, "sinpi") or
+        std.mem.eql(u8, ident, "cospi") or
         std.mem.eql(u8, ident, "sinf") or
         std.mem.eql(u8, ident, "cosf") or
+        std.mem.eql(u8, ident, "sincosf") or
+        std.mem.eql(u8, ident, "sinpif") or
+        std.mem.eql(u8, ident, "cospif") or
         std.mem.eql(u8, ident, "__sinf") or
         std.mem.eql(u8, ident, "__cosf") or
+        std.mem.eql(u8, ident, "__sincosf") or
         std.mem.eql(u8, ident, "qs_sin_f32") or
         std.mem.eql(u8, ident, "qs_cos_f32") or
         std.mem.eql(u8, ident, "qs_sin_precise_f32") or
@@ -1191,159 +1200,347 @@ pub const HwTrigCounts = struct {
     sincos: usize = 0,
     exp2: usize = 0,
     first_line: usize = 0,
-    first_ident: []const u8 = "",
+    first_ident_buf: [64]u8 = undefined,
+    first_ident_len: usize = 0,
     first_kind: HwTrigKind = .sincos,
+
+    pub fn firstIdent(self: *const HwTrigCounts) []const u8 {
+        return self.first_ident_buf[0..self.first_ident_len];
+    }
+
+    fn record(self: *HwTrigCounts, line: u32, ident: []const u8, kind: HwTrigKind) void {
+        if (self.sincos == 0 and self.exp2 == 0) {
+            self.first_line = line;
+            const n = @min(ident.len, self.first_ident_buf.len);
+            @memcpy(self.first_ident_buf[0..n], ident[0..n]);
+            self.first_ident_len = n;
+            self.first_kind = kind;
+        }
+        switch (kind) {
+            .sincos => self.sincos += 1,
+            .exp2 => self.exp2 += 1,
+        }
+    }
 };
 
-/// Scan C++/MSL source for direct calls to hardware `sin`/`cos`/`exp2` outside comments,
-/// string/char literals, preprocessor directives, member accesses, and function declarations.
-pub fn countHwTrigCalls(bytes: []const u8) HwTrigCounts {
-    var counts: HwTrigCounts = .{};
-    var i: usize = 0;
-    var line: usize = 1;
-    var at_line_start = true;
-    var prev_was_type_ident = false;
-    var prev_was_member_op = false;
-    var prev_was_scope_op = false;
+const CppTokenKind = enum {
+    hash_bol,
+    newline,
+    ident,
+    lparen,
+    rparen,
+    scope_op,
+    member_op,
+    punct,
+};
 
+const CppToken = struct {
+    kind: CppTokenKind,
+    text: []const u8,
+    line: u32,
+    adjacent_to_prev: bool,
+};
+
+const SplicedSource = struct {
+    bytes: []u8,
+    lines: []u32,
+
+    fn deinit(self: *SplicedSource, a: std.mem.Allocator) void {
+        a.free(self.bytes);
+        a.free(self.lines);
+    }
+};
+
+/// C/C++ translation phase 2: fold physical line splices (`\` + `\r?\n`) while preserving
+/// exact 1-based physical line numbers for diagnostics.
+fn spliceCppLines(a: std.mem.Allocator, raw: []const u8) !SplicedSource {
+    var out_bytes: std.ArrayList(u8) = .empty;
+    errdefer out_bytes.deinit(a);
+    var out_lines: std.ArrayList(u32) = .empty;
+    errdefer out_lines.deinit(a);
+    try out_bytes.ensureTotalCapacity(a, raw.len);
+    try out_lines.ensureTotalCapacity(a, raw.len);
+
+    var i: usize = 0;
+    var line: u32 = 1;
+    while (i < raw.len) {
+        if (raw[i] == '\\' and i + 1 < raw.len and raw[i + 1] == '\n') {
+            line += 1;
+            i += 2;
+            continue;
+        }
+        if (raw[i] == '\\' and i + 2 < raw.len and raw[i + 1] == '\r' and raw[i + 2] == '\n') {
+            line += 1;
+            i += 3;
+            continue;
+        }
+        try out_bytes.append(a, raw[i]);
+        try out_lines.append(a, line);
+        if (raw[i] == '\n') line += 1;
+        i += 1;
+    }
+    return .{
+        .bytes = try out_bytes.toOwnedSlice(a),
+        .lines = try out_lines.toOwnedSlice(a),
+    };
+}
+
+/// C/C++ translation phase 3: strip comments and string/char literals and emit a flat token
+/// stream so call detection never depends on raw whitespace/newline/comment layout.
+fn tokenizeCpp(a: std.mem.Allocator, bytes: []const u8, lines: []const u32) ![]CppToken {
+    var toks: std.ArrayList(CppToken) = .empty;
+    errdefer toks.deinit(a);
+
+    var i: usize = 0;
+    var at_bol = true;
+    var saw_sep = true;
     while (i < bytes.len) {
         const c = bytes[i];
+        const ln = lines[i];
         if (c == '\n') {
-            line += 1;
-            at_line_start = true;
+            try toks.append(a, .{ .kind = .newline, .text = bytes[i .. i + 1], .line = ln, .adjacent_to_prev = false });
+            at_bol = true;
+            saw_sep = true;
             i += 1;
             continue;
         }
         if (c == ' ' or c == '\t' or c == '\r') {
+            saw_sep = true;
             i += 1;
             continue;
         }
         // Line comment.
         if (c == '/' and i + 1 < bytes.len and bytes[i + 1] == '/') {
+            saw_sep = true;
             i += 2;
             while (i < bytes.len and bytes[i] != '\n') : (i += 1) {}
             continue;
         }
         // Block comment.
         if (c == '/' and i + 1 < bytes.len and bytes[i + 1] == '*') {
+            saw_sep = true;
             i += 2;
             while (i + 1 < bytes.len) : (i += 1) {
-                if (bytes[i] == '\n') line += 1;
                 if (bytes[i] == '*' and bytes[i + 1] == '/') {
                     i += 2;
                     break;
                 }
+            } else {
+                i = bytes.len;
             }
             continue;
         }
-        // Preprocessor directive line (respecting `\` continuations).
-        if (at_line_start and c == '#') {
-            at_line_start = false;
-            prev_was_type_ident = false;
-            prev_was_member_op = false;
-            prev_was_scope_op = false;
-            while (i < bytes.len) {
-                if (bytes[i] == '\\' and i + 1 < bytes.len and bytes[i + 1] == '\n') {
-                    line += 1;
-                    i += 2;
-                    continue;
-                }
-                if (bytes[i] == '\\' and i + 2 < bytes.len and bytes[i + 1] == '\r' and bytes[i + 2] == '\n') {
-                    line += 1;
-                    i += 3;
-                    continue;
-                }
-                if (bytes[i] == '\n') break;
-                i += 1;
-            }
-            continue;
-        }
-        at_line_start = false;
-        // String or char literal.
+        // String or char literal (emitted as opaque punct token).
         if (c == '"' or c == '\'') {
             const quote = c;
+            const start = i;
             i += 1;
             while (i < bytes.len) {
                 if (bytes[i] == '\\' and i + 1 < bytes.len) {
-                    if (bytes[i + 1] == '\n') line += 1;
                     i += 2;
                     continue;
                 }
-                if (bytes[i] == '\n') line += 1;
                 if (bytes[i] == quote) {
                     i += 1;
                     break;
                 }
                 i += 1;
             }
-            prev_was_type_ident = false;
-            prev_was_member_op = false;
-            prev_was_scope_op = false;
+            try toks.append(a, .{ .kind = .punct, .text = bytes[start..i], .line = ln, .adjacent_to_prev = !saw_sep });
+            at_bol = false;
+            saw_sep = false;
+            continue;
+        }
+        if (at_bol and c == '#') {
+            try toks.append(a, .{ .kind = .hash_bol, .text = bytes[i .. i + 1], .line = ln, .adjacent_to_prev = false });
+            at_bol = false;
+            saw_sep = false;
+            i += 1;
             continue;
         }
         if (c == ':' and i + 1 < bytes.len and bytes[i + 1] == ':') {
-            prev_was_scope_op = true;
-            prev_was_member_op = false;
-            prev_was_type_ident = false;
+            try toks.append(a, .{ .kind = .scope_op, .text = bytes[i .. i + 2], .line = ln, .adjacent_to_prev = !saw_sep });
+            at_bol = false;
+            saw_sep = false;
             i += 2;
             continue;
         }
-        if (c == '.' or (c == '-' and i + 1 < bytes.len and bytes[i + 1] == '>')) {
-            prev_was_member_op = true;
-            prev_was_scope_op = false;
-            prev_was_type_ident = false;
-            i += if (c == '.') @as(usize, 1) else @as(usize, 2);
+        if (c == '.') {
+            try toks.append(a, .{ .kind = .member_op, .text = bytes[i .. i + 1], .line = ln, .adjacent_to_prev = !saw_sep });
+            at_bol = false;
+            saw_sep = false;
+            i += 1;
+            continue;
+        }
+        if (c == '-' and i + 1 < bytes.len and bytes[i + 1] == '>') {
+            try toks.append(a, .{ .kind = .member_op, .text = bytes[i .. i + 2], .line = ln, .adjacent_to_prev = !saw_sep });
+            at_bol = false;
+            saw_sep = false;
+            i += 2;
+            continue;
+        }
+        if (c == '(') {
+            try toks.append(a, .{ .kind = .lparen, .text = bytes[i .. i + 1], .line = ln, .adjacent_to_prev = !saw_sep });
+            at_bol = false;
+            saw_sep = false;
+            i += 1;
+            continue;
+        }
+        if (c == ')') {
+            try toks.append(a, .{ .kind = .rparen, .text = bytes[i .. i + 1], .line = ln, .adjacent_to_prev = !saw_sep });
+            at_bol = false;
+            saw_sep = false;
+            i += 1;
             continue;
         }
         if (isIdentStart(c)) {
             const start = i;
             i += 1;
             while (i < bytes.len and isIdentCont(bytes[i])) : (i += 1) {}
-            const ident = bytes[start..i];
-            // Peek ahead past horizontal whitespace for '('.
-            var j = i;
-            while (j < bytes.len and (bytes[j] == ' ' or bytes[j] == '\t')) : (j += 1) {}
-            const is_call_paren = j < bytes.len and bytes[j] == '(';
-            const is_decl = prev_was_type_ident and !prev_was_scope_op;
-            if (is_call_paren and !prev_was_member_op and !is_decl) {
-                if (classifyHwTrigIdent(ident)) |kind| {
-                    if (counts.sincos == 0 and counts.exp2 == 0) {
-                        counts.first_line = line;
-                        counts.first_ident = ident;
-                        counts.first_kind = kind;
-                    }
-                    switch (kind) {
-                        .sincos => counts.sincos += 1,
-                        .exp2 => counts.exp2 += 1,
-                    }
-                }
-            }
-            // Only mark as potential return type if not followed by `::` (which starts a qualifier)
-            // and not an expression keyword (`return`, `else`, `case`, `throw`).
-            var k = i;
-            while (k < bytes.len and (bytes[k] == ' ' or bytes[k] == '\t')) : (k += 1) {}
-            const followed_by_scope = k + 1 < bytes.len and bytes[k] == ':' and bytes[k + 1] == ':';
-            prev_was_type_ident = !followed_by_scope and !is_call_paren and !isExprKeyword(ident);
-            prev_was_member_op = false;
-            prev_was_scope_op = false;
+            try toks.append(a, .{ .kind = .ident, .text = bytes[start..i], .line = ln, .adjacent_to_prev = !saw_sep });
+            at_bol = false;
+            saw_sep = false;
             continue;
         }
-        // Any other punctuation resets identifier-type state.
-        prev_was_type_ident = false;
-        prev_was_member_op = false;
-        prev_was_scope_op = false;
+        try toks.append(a, .{ .kind = .punct, .text = bytes[i .. i + 1], .line = ln, .adjacent_to_prev = !saw_sep });
+        at_bol = false;
+        saw_sep = false;
         i += 1;
+    }
+    return toks.toOwnedSlice(a);
+}
+
+fn nextSignificantToken(tokens: []const CppToken, start: usize) ?usize {
+    var j = start;
+    while (j < tokens.len) : (j += 1) {
+        if (tokens[j].kind != .newline) return j;
+    }
+    return null;
+}
+
+/// Returns the `HwTrigKind` if `body` is a pure scope-qualified reference to a forbidden
+/// hardware trig identifier or an existing macro alias (e.g. `sin`, `metal::sin`,
+/// `metal::fast::sinpi`, `MYSIN`).
+fn classifyMacroAliasBody(
+    body: []const CppToken,
+    aliases: *const std.StringHashMap(HwTrigKind),
+) ?HwTrigKind {
+    if (body.len == 0) return null;
+    const last = body[body.len - 1];
+    if (last.kind != .ident) return null;
+    const kind = classifyHwTrigIdent(last.text) orelse aliases.get(last.text) orelse return null;
+    for (body[0 .. body.len - 1]) |tok| {
+        if (tok.kind != .ident and tok.kind != .scope_op) return null;
+    }
+    return kind;
+}
+
+fn scanTrigTokens(
+    tokens: []const CppToken,
+    aliases: *const std.StringHashMap(HwTrigKind),
+    counts: *HwTrigCounts,
+    is_macro_body: bool,
+) void {
+    var prev_was_type_ident = false;
+    var prev_was_member_op = false;
+    var prev_was_scope_op = false;
+
+    for (tokens, 0..) |tok, idx| {
+        switch (tok.kind) {
+            .newline => continue,
+            .scope_op => {
+                prev_was_scope_op = true;
+                prev_was_member_op = false;
+                prev_was_type_ident = false;
+            },
+            .member_op => {
+                prev_was_member_op = true;
+                prev_was_scope_op = false;
+                prev_was_type_ident = false;
+            },
+            .ident => {
+                const nxt = nextSignificantToken(tokens, idx + 1);
+                const is_call_paren = nxt != null and tokens[nxt.?].kind == .lparen;
+                const followed_by_scope = nxt != null and tokens[nxt.?].kind == .scope_op;
+                const is_decl = !is_macro_body and prev_was_type_ident and !prev_was_scope_op;
+                if (is_call_paren and !prev_was_member_op and !is_decl) {
+                    if (classifyHwTrigIdent(tok.text) orelse aliases.get(tok.text)) |kind| {
+                        counts.record(tok.line, tok.text, kind);
+                    }
+                }
+                prev_was_type_ident = !followed_by_scope and !is_call_paren and !isExprKeyword(tok.text);
+                prev_was_member_op = false;
+                prev_was_scope_op = false;
+            },
+            .lparen, .rparen, .punct, .hash_bol => {
+                prev_was_type_ident = false;
+                prev_was_member_op = false;
+                prev_was_scope_op = false;
+            },
+        }
+    }
+}
+
+/// Scan C++/MSL source over its line-spliced, comment-stripped, `#define`-aware token stream
+/// for direct or macro-wrapped/aliased calls to hardware `sin`/`cos`/`sincos`/`sinpi`/`cospi`/`exp2`.
+pub fn countHwTrigCalls(a: std.mem.Allocator, bytes: []const u8) !HwTrigCounts {
+    var spliced = try spliceCppLines(a, bytes);
+    defer spliced.deinit(a);
+    const tokens = try tokenizeCpp(a, spliced.bytes, spliced.lines);
+    defer a.free(tokens);
+
+    var aliases = std.StringHashMap(HwTrigKind).init(a);
+    defer aliases.deinit();
+
+    var counts: HwTrigCounts = .{};
+    var i: usize = 0;
+    while (i < tokens.len) {
+        if (tokens[i].kind == .hash_bol) {
+            var end_i = i + 1;
+            while (end_i < tokens.len and tokens[end_i].kind != .newline) : (end_i += 1) {}
+            const dir = tokens[i + 1 .. end_i];
+            if (dir.len >= 2 and dir[0].kind == .ident and std.mem.eql(u8, dir[0].text, "define") and dir[1].kind == .ident) {
+                const macro_name = dir[1].text;
+                if (dir.len >= 3 and dir[2].kind == .lparen and dir[2].adjacent_to_prev) {
+                    // Function-like macro: skip parameter list up to matching `)` and scan body.
+                    var p_idx: usize = 3;
+                    while (p_idx < dir.len and dir[p_idx].kind != .rparen) : (p_idx += 1) {}
+                    const body = if (p_idx < dir.len) dir[p_idx + 1 ..] else dir[dir.len..];
+                    _ = aliases.remove(macro_name);
+                    scanTrigTokens(body, &aliases, &counts, true);
+                } else {
+                    // Object-like macro: scan body and record scope-qualified trig aliases.
+                    const body = dir[2..];
+                    scanTrigTokens(body, &aliases, &counts, true);
+                    if (classifyMacroAliasBody(body, &aliases)) |alias_kind| {
+                        try aliases.put(macro_name, alias_kind);
+                    } else {
+                        _ = aliases.remove(macro_name);
+                    }
+                }
+            } else if (dir.len >= 2 and dir[0].kind == .ident and std.mem.eql(u8, dir[0].text, "undef") and dir[1].kind == .ident) {
+                _ = aliases.remove(dir[1].text);
+            }
+            i = if (end_i < tokens.len) end_i + 1 else tokens.len;
+            continue;
+        }
+        // Contiguous non-directive token span (newlines skipped inside `scanTrigTokens`).
+        var span_end = i;
+        while (span_end < tokens.len and tokens[span_end].kind != .hash_bol) : (span_end += 1) {}
+        scanTrigTokens(tokens[i..span_end], &aliases, &counts, false);
+        i = span_end;
     }
     return counts;
 }
 
 fn checkHwTrigCalls(
+    a: std.mem.Allocator,
     rel: []const u8,
     bytes: []const u8,
     allowlist: AllowlistConfig,
     hits: *AllowlistHits,
-) CheckError!void {
-    const counts = countHwTrigCalls(bytes);
+) !void {
+    const counts = try countHwTrigCalls(a, bytes);
     for (allowlist.hw_trig_allowlist, 0..) |entry, idx| {
         if (std.mem.eql(u8, entry.rel_path, rel)) {
             hits.hw_trig_allowlist[idx] += 1;
@@ -1370,7 +1567,7 @@ fn checkHwTrigCalls(
         logFail(
             allowlist.quiet,
             "[kernel-groups-check] R5 FAIL {s}:{d}: forbidden hardware {s} call '{s}' (sin/cos={d}, exp2={d}); Quicksilver-owned kernels must use qs_rope_math.h\n",
-            .{ rel, counts.first_line, @tagName(counts.first_kind), counts.first_ident, counts.sincos, counts.exp2 },
+            .{ rel, counts.first_line, @tagName(counts.first_kind), counts.firstIdent(), counts.sincos, counts.exp2 },
         );
         return error.ForbiddenHardwareTrigCall;
     }
@@ -1514,7 +1711,7 @@ const PackageScanVisitor = struct {
             const bytes = try fsopen.readAlloc(a, dir_fd, name, .{ .source = .project, .max_bytes = 4 * 1024 * 1024 });
             defer a.free(bytes);
             try scanCppIncludes(a, self.packages, self.kernel_groups, self.pkg, rel, bytes, self.allowlist, self.hits);
-            try checkHwTrigCalls(rel, bytes, self.allowlist, self.hits);
+            try checkHwTrigCalls(a, rel, bytes, self.allowlist, self.hits);
         }
     }
 };
@@ -2241,24 +2438,6 @@ pub fn checkTree(
         walkGroupTree(a, gdir.fd, rel, &pkg_v) catch |err| {
             recordErr(&first_err, err);
         };
-    }
-
-    // ── R5: also check src/metal/qs_prelude.h when present in repo_root_fd ──
-    if (fsopen.openDirBeneath(a, repo_root_fd, "src/metal")) |metal_dir_val| {
-        var metal_dir = metal_dir_val;
-        defer metal_dir.close();
-        if (fsopen.readAlloc(a, metal_dir.fd, "qs_prelude.h", .{ .source = .project, .max_bytes = 4 * 1024 * 1024 })) |prelude_bytes| {
-            defer a.free(prelude_bytes);
-            checkHwTrigCalls("src/metal/qs_prelude.h", prelude_bytes, allowlist, &hits) catch |err| {
-                recordErr(&first_err, err);
-            };
-        } else |err| switch (err) {
-            error.NotFound => {},
-            else => recordErr(&first_err, err),
-        }
-    } else |err| switch (err) {
-        error.NotFound => {},
-        else => recordErr(&first_err, err),
     }
 
     validatePackages(a, packages.items, exceptions, q) catch |err| {
@@ -3140,10 +3319,11 @@ test "kernel-groups-check: R4 enforces KERNEL_UNITS header ownership, qs_fusion_
     }
 }
 
-test "kernel-groups-check: R5 rejects direct hardware sin/cos/exp2 in Quicksilver-owned kernels and qs_prelude.h" {
+test "kernel-groups-check: R5 rejects direct hardware sin/cos/exp2 in Quicksilver-owned kernels" {
     const a = std.testing.allocator;
 
-    // 1. Direct metal::sin/cos/exp2 or unqualified sin/cos/exp2 or qs_cos_f32 in a group kernel fails closed.
+    // 1. Direct calls, alternate trig names (sincos/sinpi/cospi), macro-wrapped/aliased calls,
+    //    line splices, and newline/comment-split calls in a group kernel all fail closed.
     for ([_][]const u8{
         "kernel void k() { float y = metal::sin(1.0f); }\n",
         "kernel void k() { float y = metal::fast::cos(1.0f); }\n",
@@ -3151,6 +3331,16 @@ test "kernel-groups-check: R5 rejects direct hardware sin/cos/exp2 in Quicksilve
         "kernel void k() { float y = cos(1.0f); }\n",
         "kernel void k() { float y = qs_sin_f32(1.0f); }\n",
         "kernel void k() { float y = qs_exp2_f32(1.0f); }\n",
+        "kernel void k() { float c; float y = metal::sincos(1.0f, c); }\n",
+        "kernel void k() { float y = metal::sinpi(1.0f); }\n",
+        "kernel void k() { float y = metal::fast::cospi(1.0f); }\n",
+        "#define MYSIN(x) metal::sin(x)\nkernel void k() { float y = MYSIN(1.0f); }\n",
+        "#define MYSIN(x) \\\n  metal::cos \\\n  (x)\nkernel void k() { float y = MYSIN(1.0f); }\n",
+        "#define MYSIN metal::sin\nkernel void k() { float y = MYSIN(1.0f); }\n",
+        "kernel void k() { float y = metal::sin\n(1.0f); }\n",
+        "kernel void k() { float y = metal::cos /* split */ (1.0f); }\n",
+        "kernel void k() { float y = metal::sin // split\n (1.0f); }\n",
+        "kernel void k() { float y = si\\\nn(1.0f); }\n",
     }) |bad_src| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -3162,7 +3352,7 @@ test "kernel-groups-check: R5 rejects direct hardware sin/cos/exp2 in Quicksilve
         );
     }
 
-    // 2. Direct hardware call in src/metal/qs_prelude.h fails closed, while qs_rope_math.h delegation passes.
+    // 2. Comments, string literals, member calls, declarations, #undef'd aliases, and qs_rope_math.h pass.
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -3170,19 +3360,18 @@ test "kernel-groups-check: R5 rejects direct hardware sin/cos/exp2 in Quicksilve
         try writeTmpFile(
             a,
             tmp.dir.handle,
-            "repo/src/metal/qs_prelude.h",
-            "namespace metal {\nMETAL_FUNC bfloat16_t sin(bfloat16_t x) { return bfloat16_t(metal::sin(float(x))); }\n}\n",
-        );
-        try std.testing.expectError(
-            error.ForbiddenHardwareTrigCall,
-            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
-        );
-
-        try writeTmpFile(
-            a,
-            tmp.dir.handle,
-            "repo/src/metal/qs_prelude.h",
-            "namespace metal {\n// comment mentioning metal::sin(x) and exp2(x)\nMETAL_FUNC bfloat16_t sin(bfloat16_t x) { return qs_rope_df_to_bf16(qs_rope_df_sincos_f32(float(x)).b); }\n}\n",
+            "repo/packages/groups/llm/kernels/qs_llm_core.qk.hpp",
+            \\// comment mentioning metal::sin(x), metal::sincos(x, c), exp2(x)
+            \\/* block comment metal::cospi(x) */
+            \\#define TEMP_TRIG metal::sin
+            \\#undef TEMP_TRIG
+            \\float sin(float x);
+            \\kernel void k() {
+            \\    const char* s = "metal::sin(1.0f)";
+            \\    float a = obj.sin(1.0f) + ptr->cos(1.0f) + TEMP_TRIG(1.0f);
+            \\    bfloat b = qs_rope_bf16_sin(bfloat(a)) + qs_rope_bf16_cos(bfloat(a));
+            \\}
+            \\
         );
         try runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST);
     }

@@ -24,9 +24,7 @@ const Encoder = encoder.Encoder;
 /// hash verification for read-only custom-kernel inputs (#875).
 pub const VERIFY_READONLY_INPUTS: bool = qs_image_opts.verify_readonly_inputs;
 
-const common_header = @import("quickgroup_common_header");
-
-pub const PRELUDE_MSL: []const u8 = common_header.inlineRopeMathStatic(@embedFile("metal/qs_prelude.h"));
+pub const PRELUDE_MSL = @embedFile("metal/qs_prelude.h");
 
 /// Matches MLX's `max_constant_array_size = 8` for `constant` vs `device` input address space.
 pub const MAX_CONSTANT_ARRAY_SIZE: usize = 8;

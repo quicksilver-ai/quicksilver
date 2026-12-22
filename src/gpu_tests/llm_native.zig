@@ -285,12 +285,11 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
                             dd,
                             false,
                         );
-                        const rope_q_floor: f64 = 0.0;
                         const idx = q_row_off + dd;
                         const wf = qs.bf16ToF32(y_ref[idx]);
                         const gf = qs.bf16ToF32(y_got[idx]);
                         try std.testing.expect(std.math.isFinite(gf));
-                        try std.testing.expect(@abs(@as(f64, wf) - @as(f64, gf)) <= @as(f64, floor) + rope_q_floor + @as(f64, test_operands.BF16_1ULP_REL) * @abs(@as(f64, wf)));
+                        try std.testing.expect(@abs(@as(f64, wf) - @as(f64, gf)) <= @as(f64, floor) + @as(f64, test_operands.BF16_1ULP_REL) * @abs(@as(f64, wf)));
                     }
                 }
             }
@@ -2225,14 +2224,14 @@ test "gpu: #1123 qs_llm_rope_paged_kv_bf16 exact 0-ULP parity vs f64 llm_ref" {
             M,
             total_slots,
             .{
-                .hq = HQ,
-                .hkv = HKV,
-                .head_dim = D,
-                .rope_dims = rope_dims,
-                .rope_theta = 10000.0,
-                .traditional = traditional,
-                .pos_scale = 1.0,
-                .eps = 1e-6,
+                .hq = cfg.hq,
+                .hkv = cfg.hkv,
+                .head_dim = cfg.head_dim,
+                .rope_dims = cfg.rope_dims,
+                .rope_theta = cfg.rope_theta,
+                .traditional = cfg.traditional,
+                .pos_scale = cfg.pos_scale,
+                .eps = cfg.eps,
             },
         );
 
@@ -2258,5 +2257,87 @@ test "gpu: #1123 qs_llm_rope_paged_kv_bf16 exact 0-ULP parity vs f64 llm_ref" {
         try std.testing.expectEqualSlices(u16, ref_q, q_out.hostSlice(u16).?);
         try std.testing.expectEqualSlices(u16, ref_k, k_cache.hostSlice(u16).?);
         try std.testing.expectEqualSlices(u16, ref_v, v_cache.hostSlice(u16).?);
+    }
+}
+
+test "gpu: #1123 qs_rope_math.h bf16 sin/cos exact 0-ULP across all 65,536 patterns (precise & fast)" {
+    const kg_common = @import("quickgroup_common");
+    const msl_src = comptime kg_common.assembleStaticMsl(
+        kg_common.QS_KERNEL_HEADER,
+        \\#include "qs_kernel.h"
+        \\#include "qs_rope_math.h"
+        \\extern "C" kernel void qs_test_rope_bf16_sincos(
+        \\    const device bfloat* x [[buffer(0)]],
+        \\    device bfloat* y_sin [[buffer(1)]],
+        \\    device bfloat* y_cos [[buffer(2)]],
+        \\    uint i [[thread_position_in_grid]])
+        \\{
+        \\    if (i < 65536u) {
+        \\        const bfloat v = x[i];
+        \\        y_sin[i] = qs_rope_bf16_sin(v);
+        \\        y_cos[i] = qs_rope_bf16_cos(v);
+        \\    }
+        \\}
+        \\
+    );
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try qs.Arena.init(ctx.dev, 4 * 1024 * 1024);
+    defer arena.deinit();
+
+    const N: usize = 65536;
+    const x = try arena.allocTensor(&.{@intCast(N)}, .bfloat16);
+    const out_sin = try arena.allocTensor(&.{@intCast(N)}, .bfloat16);
+    const out_cos = try arena.allocTensor(&.{@intCast(N)}, .bfloat16);
+
+    const x_s = x.hostSlice(u16).?;
+    for (0..N) |i| x_s[i] = @intCast(i);
+
+    const want_sin = try std.testing.allocator.alloc(u16, N);
+    defer std.testing.allocator.free(want_sin);
+    const want_cos = try std.testing.allocator.alloc(u16, N);
+    defer std.testing.allocator.free(want_cos);
+
+    for (0..N) |i| {
+        const bits: u16 = @intCast(i);
+        const xf: f64 = qs.bf16ToF32(bits);
+        if (std.math.isNan(xf) or std.math.isInf(xf)) {
+            want_sin[i] = 0x7fc0;
+            want_cos[i] = 0x7fc0;
+        } else {
+            want_sin[i] = qs.llm_ref.f64ToBf16(@sin(xf));
+            want_cos[i] = qs.llm_ref.f64ToBf16(@cos(xf));
+        }
+    }
+
+    inline for ([_]qs.MathMode{ .precise, .fast }) |mode| {
+        @memset(out_sin.hostSlice(u16).?, 0);
+        @memset(out_cos.hostSlice(u16).?, 0);
+
+        const pso = try ctx.pipelines.getOrCompile(ctx.dev, msl_src, "qs_test_rope_bf16_sincos", mode);
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso);
+        try enc.setTensor(x, 0);
+        try enc.setTensor(out_sin, 1);
+        try enc.setTensor(out_cos, 2);
+        try enc.dispatchThreads(.{ @intCast(N), 1, 1 }, .{ 256, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const got_sin = out_sin.hostSlice(u16).?;
+        const got_cos = out_cos.hostSlice(u16).?;
+        for (0..N) |i| {
+            const bits: u16 = @intCast(i);
+            const xf: f64 = qs.bf16ToF32(bits);
+            if (std.math.isNan(xf) or std.math.isInf(xf)) {
+                try std.testing.expect((got_sin[i] & 0x7fff) > 0x7f80);
+                try std.testing.expect((got_cos[i] & 0x7fff) > 0x7f80);
+            } else {
+                try std.testing.expectEqual(want_sin[i], got_sin[i]);
+                try std.testing.expectEqual(want_cos[i], got_cos[i]);
+            }
+        }
     }
 }
