@@ -1435,14 +1435,22 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "qslifecycle", .module = qslifecycle_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+        },
     });
     const qd_test_pkg_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickdraft/src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quicksilver", .module = qs_test_mod }},
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "qslifecycle", .module = qslifecycle_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+        },
     });
     _ = b.addModule("quickbatch", .{
         .root_source_file = b.path("packages/quickbatch/src/root.zig"),
@@ -1904,10 +1912,19 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quickdraft", .module = qd_test_pkg_mod }},
+        .imports = &.{
+            .{ .name = "quickdraft", .module = qd_test_pkg_mod },
+            .{ .name = "qslifecycle", .module = qslifecycle_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+        },
+    });
+    qd_test_mod.addAnonymousImport("quickdraft_header", .{
+        .root_source_file = b.path("packages/quickdraft/include/quickdraft.h"),
     });
     const qd_tests = addQsTest(b, "quickdraft-test", qd_test_mod, filters);
-    test_step.dependOn(&b.addRunArtifact(qd_tests).step);
+    const run_qd_tests = b.addRunArtifact(qd_tests);
+    test_step.dependOn(&run_qd_tests.step);
+    b.step("quickdraft-test", "Run quickdraft headless CPU unit tests").dependOn(&run_qd_tests.step);
 
     const qb_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickbatch/src/tests.zig"),
@@ -2128,7 +2145,7 @@ pub fn build(b: *std.Build) void {
     _ = run_gen_env_docs_smoke.addOutputFileArg("ENVIRONMENT.md");
     qsenv_test_step.dependOn(&run_gen_env_docs_smoke.step);
 
-    const check_env_names_cmd = b.addSystemCommand(&.{ "python3", "scripts/check-env-names.py", "--self-test", "--names-exe" });
+    const check_env_names_cmd = b.addSystemCommand(&.{ "scripts/ci/run-test", "scripts/check-env-names.py", "--self-test", "--names-exe" });
     check_env_names_cmd.setCwd(b.path("."));
     check_env_names_cmd.addFileArg(qsenv_gen_docs_exe.getEmittedBin());
     check_env_names_cmd.addArg("--repo-root");
@@ -3129,6 +3146,38 @@ pub fn build(b: *std.Build) void {
     const kg_rdna_sampling_step = b.step("quickgroup-rdna-sampling-test", "Run quickgroup-rdna-sampling provenance, ABI, and CPU reference tests");
     kg_rdna_sampling_step.dependOn(&run_kg_rdna_sampling.step);
     test_step.dependOn(kg_rdna_sampling_step);
+
+    // Standalone direct-ROCr HSA parity harness for AMD RDNA kernel groups (#207, #310).
+    const rdna_hsa_parity_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/rdna_hsa_parity_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_common", .module = kg_common_mod },
+            .{ .name = "quickgroup_rdna_sampling", .module = kg_rdna_sampling_mod },
+            .{ .name = "quickgroup_formats", .module = kg_formats_mod },
+            .{ .name = "quickformats", .module = qf_mod },
+        },
+    });
+    const rdna_hsa_parity_exe = b.addExecutable(.{
+        .name = "qs-rdna-hsa-parity",
+        .root_module = rdna_hsa_parity_mod,
+    });
+    const install_rdna_hsa_parity = b.addInstallArtifact(rdna_hsa_parity_exe, .{});
+    b.step("qs-rdna-hsa-parity", "Build standalone direct-ROCr HSA parity harness for RDNA kernel groups").dependOn(&install_rdna_hsa_parity.step);
+
+    const rdna_hsa_parity_tests = b.addTest(.{
+        .filters = filters,
+        .name = "rdna-hsa-parity-test",
+        .root_module = rdna_hsa_parity_mod,
+    });
+    const run_rdna_hsa_parity_tests = b.addRunArtifact(rdna_hsa_parity_tests);
+    const rdna_hsa_parity_test_step = b.step("rdna-hsa-parity-test", "Run headless mock-HSA parity harness unit tests");
+    rdna_hsa_parity_test_step.dependOn(&run_rdna_hsa_parity_tests.step);
+    test_step.dependOn(rdna_hsa_parity_test_step);
 
     // Host AOT Metal precompiler CLI (`zig-out/bin/qs-aot`), also exercised by scripts/test-vl-d-c-gates.sh.
     const qs_aot_exe_shared = core.qs_aot_exe.?;

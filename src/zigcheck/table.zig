@@ -5381,8 +5381,8 @@ pub const rows = [_]Row{
                 "Storage",
                 "ArrayBox",
                 "GraphResources",
-                "BufferHold",
-                "WrapEntry",
+                "GpuHold",
+                "MappedBacking",
             },
             .names = &.{
                 .{ .exact = "Runtime" },
@@ -6807,6 +6807,192 @@ pub const rows = [_]Row{
             },
         },
     },
+    // #976 / #1086: live store directory access and classification are owned by `store.zig`
+    // (`store.Store.open*`) and `manifest.zig` (`STORE_DIR`). Any new caller touching `STORE_DIR`
+    // must either go through `store.Store` or declare a justified writer/display allow entry.
+    .{
+        .id = "QPK-STORE-1",
+        .added_by = "store-read-owner-976",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/store.zig" },
+            .{ .path = "packages/quickpack/src/manifest.zig" },
+        },
+        .allow = &.{
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "InstallOptions" },
+                .name = "STORE_DIR",
+                .count = 1,
+                .reason = "default store_root option value for install",
+                .remover = "none: install option default",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installTransactional" },
+                .name = "STORE_DIR",
+                .count = 4,
+                .reason = "writer transaction target for live dir ensure, runtime copy, partial copy, and prior-live rollback hash",
+                .remover = "none: transaction publish writer",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "makeUniqueStagingDir" },
+                .name = "STORE_DIR",
+                .count = 1,
+                .reason = "staging directory path under .quickpack/.staging",
+                .remover = "none: writer staging path",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "pkg_journal_cfg" },
+                .name = "STORE_DIR",
+                .count = 1,
+                .reason = "Generation JournalConfig live_rel target name",
+                .remover = "none: Generation journal config",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "extractArchiveSubdir" },
+                .name = "STORE_DIR",
+                .count = 1,
+                .reason = "staging directory path for archive extraction",
+                .remover = "none: writer staging path",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/lookup.zig", .decl = "normalizedStoreRoot" },
+                .name = "STORE_DIR",
+                .count = 4,
+                .reason = "formats canonical store root path string",
+                .remover = "none: path formatter",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdClean" },
+                .name = "STORE_DIR",
+                .count = 2,
+                .reason = "deletes and reports .quickpack store directory",
+                .remover = "none: store clean writer",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdInit" },
+                .name = "STORE_DIR",
+                .count = 4,
+                .reason = "creates initial .quickpack subdirectories during qpk init",
+                .remover = "none: store init writer",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdScan" },
+                .name = "STORE_DIR",
+                .count = 1,
+                .reason = "computes absolute store root path to classify scan target",
+                .remover = "none: scan target classification",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdVerify" },
+                .name = "STORE_DIR",
+                .count = 3,
+                .reason = "diagnostic label and runtimeLibrariesForSectionCmd argument",
+                .remover = "none: verify display and owner helper call",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "hasStoreDirSegment" },
+                .name = "STORE_DIR",
+                .count = 1,
+                .reason = "checks path segment equality against STORE_DIR name",
+                .remover = "none: string path segment predicate",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "runInstallWithGen" },
+                .name = "STORE_DIR",
+                .count = 1,
+                .reason = "passes live store root name to runtimeLibrariesForSectionCmd",
+                .remover = "none: passes store root to owner helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "verifyStoreTrusted" },
+                .name = "STORE_DIR",
+                .count = 1,
+                .reason = "passes store root name to fetcher.verifyGenerationEntries",
+                .remover = "none: passes store root to owner helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/runner.zig", .decl = "runScriptImpl" },
+                .name = "STORE_DIR",
+                .count = 3,
+                .reason = "sets QUICKPACK_ROOT env var and formats user diagnostic hint",
+                .remover = "none: runner env and display",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/runtime.zig", .decl = "resolve" },
+                .name = "STORE_DIR",
+                .count = 1,
+                .reason = "formats store_path display string alongside Store.openOptional",
+                .remover = "none: runtime resolution display string",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/runtime.zig", .decl = "useVersion" },
+                .name = "STORE_DIR",
+                .count = 2,
+                .reason = "writes .quickpack/runtime symlink after Store.open(.live) confirms .ok",
+                .remover = "none: runtime pin writer",
+            },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "STORE_DIR" },
+                },
+            },
+        },
+    },
+    // #976 / #1086: literal ".quickpack" store path forms (`.quickpack`, `.quickpack/...`,
+    // `./.quickpack`, `.../.quickpack`) are confined to `manifest.zig` (`STORE_DIR`) and
+    // `store.zig`, with explicit allow entries for `~/.quickpack` home path and test helpers.
+    .{
+        .id = "QPK-STORE-2",
+        .added_by = "store-read-owner-976",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/store.zig" },
+            .{ .path = "packages/quickpack/src/manifest.zig" },
+        },
+        .allow = &.{
+            .{
+                .site = .{ .path = "packages/quickpack/src/runtime.zig", .decl = "quickpackHomeOptional" },
+                .name = "{s}/.quickpack",
+                .count = 1,
+                .reason = "formats user global ~/.quickpack home directory path",
+                .remover = "none: global user home path",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/tests.zig", .decl = "walkPackagesQuickpackManifests" },
+                .name = ".quickpack",
+                .count = 1,
+                .reason = "test helper skips .quickpack dirs while walking workspace manifests",
+                .remover = "none: test helper directory skip",
+            },
+        },
+        .include_tests = false,
+        .rule = .{
+            .strings_match_only_in_owners = .{
+                .exact = &.{".quickpack"},
+                .prefixes = &.{ ".quickpack/", "./.quickpack" },
+                .suffixes = &.{ "/.quickpack", "/.quickpack/" },
+            },
+        },
+    },
+    // #976 / #1086: ScanView must never cache or expose a second live-store decision (`LiveState`/`live_state`).
+    .{
+        .id = "QPK-STORE-3",
+        .added_by = "store-read-owner-976",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "LiveState" },
+                    .{ .exact = "live_state" },
+                },
+            },
+        },
+    },
     .{
         .id = "QPK-ARGV-1",
         .added_by = "qpk-argv",
@@ -7127,8 +7313,8 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "rollback" },
                 .name = "NoPreviousInstallation",
-                .count = 2,
-                .reason = "emits domain NoPreviousInstallation when rollback slot or lockfile readOptional returns null",
+                .count = 3,
+                .reason = "emits domain NoPreviousInstallation when live store, rollback slot, or lockfile is absent",
                 .remover = "none: domain absent error producer",
             },
             .{
@@ -7319,13 +7505,6 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "maps Opened.missing on package lookup to LookupError.NotInstalled",
                 .remover = "none: lookup package resolution",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "buildScanTrust" },
-                .name = "NotDir",
-                .count = 1,
-                .reason = "labels fsopen.Error.NotDir as PathEscape in scan trust refusal diagnostic",
-                .remover = "none: scan trust diagnostic label",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdInit" },
@@ -7751,8 +7930,8 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "openCommon" },
                 .name = "else_err",
-                .count = 4,
-                .reason = "records fsopen refusal error into LiveState.refused / FileRead.refused for typed caller inspection",
+                .count = 2,
+                .reason = "records fsopen refusal error into FileRead.refused for typed caller inspection",
                 .remover = "none: Generation/ScanView three-way result owner",
             },
             .{
@@ -8192,9 +8371,9 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "buildScanTrust" },
                 .name = "catch",
-                .count = 2,
-                .reason = "#692: a refused store is reported as HIGH findings",
-                .remover = "none: scan trust refuses store binaries into HIGH findings (#692)",
+                .count = 1,
+                .reason = "#692: store trust verification failure revokes native binary trust so scanner runs",
+                .remover = "none: scan trust revokes store binaries into HIGH findings (#692)",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdInit" },
@@ -8502,6 +8681,13 @@ pub const rows = [_]Row{
                 .name = "catch",
                 .count = 2,
                 .reason = "maps fsopen errors to typed Opened(Store) via mapFsOutcome in single store open owner",
+                .remover = "none: single store open owner",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/store.zig", .decl = "Store.probeDirBeneath" },
+                .name = "catch",
+                .count = 1,
+                .reason = "maps fsopen errors to typed Opened(Dir) via mapFsOutcome in single store open owner",
                 .remover = "none: single store open owner",
             },
             .{
@@ -9099,6 +9285,70 @@ pub const rows = [_]Row{
                 .test_roots = &.{"src/zigcheck/tests.zig"},
                 .test_support = &.{"src/zigcheck/tests.zig"},
                 .uncovered = &ep1_uncovered.zigcheck,
+            },
+        },
+    },
+    .{
+        // Retired Phase 1 GPU memory names (#1121 P1): `BufferHold`/`WrapEntry` unified into
+        // `GpuHold`, `BufferCharge` unified into `Lease`, un-gated `markResident` deleted.
+        .id = "MEM-P1",
+        .added_by = "gpu-memory-class-1121-p1",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{},
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "BufferHold" },
+                    .{ .exact = "WrapEntry" },
+                    .{ .exact = "BufferCharge" },
+                    .{ .exact = "markResident" },
+                },
+            },
+        },
+    },
+    .{
+        // Retired Phase 1 `Reservation` token (#1121 P1), scoped to the GPU memory/buffer/weights/
+        // mlx modules (excluding `src/kv/` so unrelated KV lease terminology stays unblocked).
+        .id = "MEM-P1a",
+        .added_by = "gpu-memory-class-1121-p1",
+        .scope = &.{
+            "src/device_facts.zig",
+            "src/buffer.zig",
+            "src/weights.zig",
+            "src/root.zig",
+            "src/ext/",
+            "src/pool.zig",
+            "src/arena.zig",
+            "src/mlx_compat/",
+        },
+        .owners = &.{},
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "Reservation" },
+                },
+            },
+        },
+    },
+    .{
+        // Retired Phase 1 teardown verb on weight loaders (#1121 D4): forbids re-declaring
+        // `fn close` (`SafetensorsFile.close`, `ShardedSafetensors.close`) in `src/weights.zig`.
+        .id = "MEM-P1b",
+        .added_by = "gpu-memory-class-1121-p1",
+        .scope = &.{"src/weights.zig"},
+        .owners = &.{},
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "close" },
+                },
+                .fn_decls_only = true,
             },
         },
     },

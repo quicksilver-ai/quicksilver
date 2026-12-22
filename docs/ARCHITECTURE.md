@@ -1,6 +1,6 @@
 # Quicksilver Architecture and ABI Guide
 
-**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against d69de523 (the qpk recipe sentence against cc360cf3) on 2026-12-21. It describes the code on main, not plans. "We" is the Quicksilver maintainers.
+**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against d69de523 (the qpk recipe sentence against cc360cf3; the Determinism Rules against fd33ab65) on 2026-12-21. It describes the code on main, not plans. "We" is the Quicksilver maintainers.
 
 ## Summary
 

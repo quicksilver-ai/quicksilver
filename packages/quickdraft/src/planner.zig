@@ -16,7 +16,10 @@
 //! - Best-first marginal-EV Splash-Tree fan-out budget allocator (`allocateSplashTreeBudget`).
 
 const std = @import("std");
+const lifecycle = @import("qslifecycle");
 const tree_mod = @import("tree.zig");
+
+pub const Handle = lifecycle.Handle;
 
 pub const MAX_TREE_NODES = tree_mod.MAX_TREE_NODES;
 pub const MAX_TRACKED_DEPTH: usize = 16;
@@ -93,12 +96,20 @@ pub fn sigmoidF32(x_val: f32) f32 {
 
 // ── Per-Slot & Per-Depth Online EMA Acceptance Tracker ───────────────────────
 
+const SlotStatEntry = struct {
+    occupied: bool = false,
+    handle: Handle = Handle.invalid,
+    ema_accepted: f32 = 0.0,
+    rounds: u32 = 0,
+    last_seq: u64 = 0,
+};
+
 pub const AcceptanceTracker = struct {
     alpha: f32 = default_ema_alpha,
     depth_ema: [MAX_TRACKED_DEPTH]f32 = @splat(0.65),
     depth_samples: [MAX_TRACKED_DEPTH]u32 = @splat(0),
-    slot_ema_accepted: [MAX_TRACKED_SLOTS]f32 = @splat(0.0),
-    slot_rounds: [MAX_TRACKED_SLOTS]u32 = @splat(0),
+    slot_stats: [MAX_TRACKED_SLOTS]SlotStatEntry = @splat(.{}),
+    slot_seq: u64 = 0,
 
     pub fn init(alpha: f32) AcceptanceTracker {
         const a = if (std.math.isFinite(alpha) and alpha > 0.0 and alpha <= 1.0) alpha else default_ema_alpha;
@@ -110,32 +121,70 @@ pub const AcceptanceTracker = struct {
         self.* = init(a);
     }
 
-    pub fn resetSlot(self: *AcceptanceTracker, slot_idx: usize) void {
-        if (slot_idx >= MAX_TRACKED_SLOTS) return;
-        self.slot_ema_accepted[slot_idx] = 0.0;
-        self.slot_rounds[slot_idx] = 0;
+    fn findSlotEntryConst(self: *const AcceptanceTracker, slot_handle: Handle) ?*const SlotStatEntry {
+        if (!slot_handle.isValid()) return null;
+        for (&self.slot_stats) |*e| {
+            if (e.occupied and Handle.eql(e.handle, slot_handle)) return e;
+        }
+        return null;
     }
 
-    /// Record one verification round for `slot_idx` with `drafted_len` proposed drafts
+    fn findOrAllocSlotEntry(self: *AcceptanceTracker, slot_handle: Handle) ?*SlotStatEntry {
+        if (!slot_handle.isValid()) return null;
+        var free_idx: ?usize = null;
+        var lru_idx: usize = 0;
+        var lru_seq: u64 = std.math.maxInt(u64);
+        for (&self.slot_stats, 0..) |*e, idx| {
+            if (e.occupied) {
+                if (Handle.eql(e.handle, slot_handle)) return e;
+                if (e.last_seq < lru_seq) {
+                    lru_seq = e.last_seq;
+                    lru_idx = idx;
+                }
+            } else if (free_idx == null) {
+                free_idx = idx;
+            }
+        }
+        const dst = free_idx orelse lru_idx;
+        self.slot_stats[dst] = .{
+            .occupied = true,
+            .handle = slot_handle,
+        };
+        return &self.slot_stats[dst];
+    }
+
+    pub fn resetSlot(self: *AcceptanceTracker, slot_handle: Handle) void {
+        if (!slot_handle.isValid()) return;
+        for (&self.slot_stats) |*e| {
+            if (e.occupied and Handle.eql(e.handle, slot_handle)) {
+                e.* = .{};
+                return;
+            }
+        }
+    }
+
+    /// Record one verification round for `slot_handle` with `drafted_len` proposed drafts
     /// and `accepted_drafts` accepted drafts.
     ///
     /// Strictly respects observed-label eligibility: only depths `0 .. min(accepted_drafts, drafted_len - 1)`
     /// are observed (`d < accepted_drafts` -> 1.0, `d == accepted_drafts` -> 0.0).
     pub fn observeRound(
         self: *AcceptanceTracker,
-        slot_idx: usize,
+        slot_handle: Handle,
         drafted_len: usize,
         accepted_drafts: usize,
     ) void {
         const acc_clamped = @min(accepted_drafts, drafted_len);
-        if (slot_idx < MAX_TRACKED_SLOTS) {
+        if (self.findOrAllocSlotEntry(slot_handle)) |entry| {
             const acc_f: f32 = @floatFromInt(acc_clamped);
-            self.slot_rounds[slot_idx] +|= 1;
-            if (self.slot_rounds[slot_idx] == 1) {
-                self.slot_ema_accepted[slot_idx] = acc_f;
+            self.slot_seq +|= 1;
+            entry.last_seq = self.slot_seq;
+            entry.rounds +|= 1;
+            if (entry.rounds == 1) {
+                entry.ema_accepted = acc_f;
             } else {
-                self.slot_ema_accepted[slot_idx] =
-                    (1.0 - self.alpha) * self.slot_ema_accepted[slot_idx] + self.alpha * acc_f;
+                entry.ema_accepted =
+                    (1.0 - self.alpha) * entry.ema_accepted + self.alpha * acc_f;
             }
         }
 
@@ -161,9 +210,9 @@ pub const AcceptanceTracker = struct {
         return std.math.clamp(self.depth_ema[idx], 0.0, 1.0);
     }
 
-    pub fn slotAcceptedEma(self: *const AcceptanceTracker, slot_idx: usize) f32 {
-        if (slot_idx >= MAX_TRACKED_SLOTS) return 0.0;
-        return self.slot_ema_accepted[slot_idx];
+    pub fn slotAcceptedEma(self: *const AcceptanceTracker, slot_handle: Handle) f32 {
+        const entry = self.findSlotEntryConst(slot_handle) orelse return 0.0;
+        return entry.ema_accepted;
     }
 
     /// Expected committed tokens `1 + sum_{d=0}^{width-2} prod_{k=0}^{d} p_accept[k]`
@@ -1420,19 +1469,19 @@ pub const SpecPlanner = struct {
             if (std.math.isFinite(mean_emitted)) {
                 const clamped_drafts = std.math.clamp(mean_emitted - 1.0, 0.0, @as(f32, @floatFromInt(width - 1)));
                 const mean_drafts_acc: usize = @intFromFloat(@round(clamped_drafts));
-                self.tracker.observeRound(0, @as(usize, width - 1), mean_drafts_acc);
+                self.tracker.observeRound(Handle.invalid, @as(usize, width - 1), mean_drafts_acc);
             }
         }
     }
 
     pub fn recordDraftOutcome(
         self: *SpecPlanner,
-        slot_idx: usize,
+        slot_handle: Handle,
         raw_probs: []const f32,
         accepted_drafts: usize,
         is_sampled: bool,
     ) usize {
-        self.tracker.observeRound(slot_idx, raw_probs.len, accepted_drafts);
+        self.tracker.observeRound(slot_handle, raw_probs.len, accepted_drafts);
         return self.budget.recordOutcome(raw_probs, accepted_drafts, is_sampled);
     }
 

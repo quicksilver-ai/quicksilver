@@ -2,6 +2,8 @@
 
 `packages/qsyaml` is the single YAML parser for all Quicksilver product code and repository tooling. It parses a strict, documented subset of YAML 1.1/1.2 with zero C dependencies (`std`-only) and refuses everything outside the subset. Every accepted input produces identical parse events and scalar values under the libyaml and Psych of every admitted CI runner (checked continuously by the CI oracle).
 
+Scripts in other languages parse YAML through the `qsyaml-to-json` command (`packages/qsyaml/src/json_cli.zig`, built by `zig build qsyaml-to-json`). It reads one document from stdin and writes JSON with the same typing rules. For example, `scripts/check-workflow-pipefail.rb` parses each workflow file this way and has no YAML parser of its own. The exception is the parser's own test oracle (`packages/qsyaml/oracle.rb`), which uses Ruby's Psych on purpose to compare results.
+
 The table below is kept byte-identical to the module doc comment in `packages/qsyaml/src/qsyaml.zig` (enforced by `qsyaml-doc-parity-test`).
 
 ## Normative Subset Table

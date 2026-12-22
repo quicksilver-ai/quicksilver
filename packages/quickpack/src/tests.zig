@@ -4004,13 +4004,12 @@ test "quickpack.activation: ScanView preserves refused live store while Generati
     };
 
     // Without pending: Generation.open refuses symlinked live dir (T3b), while openScanView
-    // returns a read-only ScanView exposing live() -> IsSymlink, lock() -> IsSymlink (L01),
-    // and manifest() -> real bytes (T3).
+    // returns a read-only ScanView exposing lock() -> IsSymlink (L01) and manifest() -> real bytes
+    // (T3); live-store classification is owned exclusively by `store.Store.open`.
     try std.testing.expectError(error.PathEscape, activation.Generation.open(alloc, io, cfg));
     {
         var view = try activation.Generation.openScanView(alloc, io, cfg);
         defer view.deinit();
-        try std.testing.expectError(fsopen.Error.IsSymlink, view.live());
         try std.testing.expectError(fsopen.Error.IsSymlink, view.lock());
         const m_bytes = (try view.manifest()).?;
         try std.testing.expect(std.mem.indexOf(u8, m_bytes, "name: demo") != null);
@@ -4026,6 +4025,69 @@ test "quickpack.activation: ScanView preserves refused live store while Generati
     const after_pending = try cwd.readFileAlloc(io, pending, alloc, .limited(64));
     defer alloc.free(after_pending);
     try std.testing.expectEqualStrings("pending-keep", after_pending);
+}
+
+test "#976: mode-000 live dir refuses Generation.open (IoFailed), allows openScanView, and triggers RecoveryRequired on pending discard" {
+    if (std.c.geteuid() == 0) return;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(base);
+
+    const hist = try std.fmt.allocPrint(alloc, "{s}/.qpk-history", .{base});
+    defer alloc.free(hist);
+    const live_dir = try std.fmt.allocPrint(alloc, "{s}/.quickpack", .{base});
+    defer alloc.free(live_dir);
+    const live_dir_z = try alloc.dupeSentinel(u8, live_dir, 0);
+    defer alloc.free(live_dir_z);
+    const manifest_path = try std.fmt.allocPrint(alloc, "{s}/quickpack.yaml", .{base});
+    defer alloc.free(manifest_path);
+    const lock_path = try std.fmt.allocPrint(alloc, "{s}/quickpack.lock", .{base});
+    defer alloc.free(lock_path);
+
+    try cwd.createDirPath(io, hist);
+    try cwd.createDirPath(io, live_dir);
+    try cwd.writeFile(io, .{ .sub_path = manifest_path, .data = "package:\n  name: demo976\n  version: 0.1.0\n" });
+
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(live_dir_z.ptr, 0));
+    defer _ = std.c.chmod(live_dir_z.ptr, 0o755);
+
+    const Dummy = struct {
+        fn verify(_: std.mem.Allocator, _: std.Io, _: []const u8, _: []const u8) !void {}
+    };
+    const cfg: activation.JournalConfig = .{
+        .anchor_fd = fsopen.CWD,
+        .anchor_path = ".",
+        .history_rel = hist,
+        .live_rel = live_dir,
+        .marker_name = ".qpk-lock",
+        .external_target = lock_path,
+        .manifest_target = manifest_path,
+        .verify_fn = Dummy.verify,
+    };
+
+    // Without pending: Generation.open refuses mode-000 live dir with IoFailed; openScanView succeeds
+    // so `qpk scan` can report the unreadable store as a HIGH finding via store.Store.open.
+    try std.testing.expectError(error.IoFailed, activation.Generation.open(alloc, io, cfg));
+    {
+        var view = try activation.Generation.openScanView(alloc, io, cfg);
+        defer view.deinit();
+        const m_bytes = (try view.manifest()).?;
+        try std.testing.expect(std.mem.indexOf(u8, m_bytes, "name: demo976") != null);
+    }
+
+    // With pending present: discardPendingJournal refuses with RecoveryRequired and leaves pending intact.
+    const pending = try std.fmt.allocPrint(alloc, "{s}/pending", .{hist});
+    defer alloc.free(pending);
+    try cwd.writeFile(io, .{ .sub_path = pending, .data = "pending-mode000" });
+    try std.testing.expectError(error.RecoveryRequired, activation.discardPendingJournal(alloc, io, cfg));
+    const kept = try cwd.readFileAlloc(io, pending, alloc, .limited(64));
+    defer alloc.free(kept);
+    try std.testing.expectEqualStrings("pending-mode000", kept);
 }
 test "quickpack.fetcher: R24 single-owner pin rule refuses moving refs, unpinned locks, and floating defaults" {
     const alloc = std.testing.allocator;

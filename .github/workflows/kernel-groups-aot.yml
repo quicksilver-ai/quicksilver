@@ -31,6 +31,8 @@ defaults:
 jobs:
   aot-cuda-rdna4-cdna-ir:
     runs-on: ubuntu-24.04
+    env:
+      QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-aot.tsv
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -74,3 +76,6 @@ jobs:
           rm -rf "${FUSION_OUT}"
           zig-out/bin/qs-fusion-gen --device-msl "${FUSION_OUT}" packages/groups/*/kernels/*.qkh.hpp
           scripts/ci/run-test scripts/check-kernel-groups-aot.sh --validator zig-out/bin/qs-kg-validate --fusion-dir "${FUSION_OUT}"
+
+      - name: Verify gate-runner receipts
+        run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:kernel-groups-aot.yml:aot-cuda-rdna4-cdna-ir --event "${{ github.event_name }}"

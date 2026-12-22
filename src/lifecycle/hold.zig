@@ -325,23 +325,60 @@ pub const Hold = struct {
     }
 };
 
-/// Embedded residency membership record owned by a GPU-visible resource (`BufferHold`,
-/// `WrapEntry`, or `ArrayBox`) and registered with its `HoldContext`'s residency table (`#554`, `#1056`).
+/// Static wiring policy for a GPU-visible resource (`#1121` G2).
+pub const ResidencyPolicy = enum {
+    allow,
+    /// Never wires into any backend residency set (e.g. `KvPool` buffers per `#1056` AC2).
+    never,
+};
+
+/// Live residency membership state of a `ResidencySlot` (`#1121` G2).
+pub const ResidencyState = enum(u8) {
+    unwired,
+    wired,
+    /// Tracked in `HoldContext.residency_slots` for FIFO auto-rewire on `syncWiredToLedger()`.
+    /// Entered both on budget-denied wire (when `keep_tracked_on_deny == true`) and when
+    /// `syncWiredToLedger()` LIFO-unwires a previously `.wired` slot.
+    denied_tracked,
+};
+
+/// Structured outcome of a residency eviction (`#1121` M06).
+pub const EvictResult = struct {
+    /// True iff the slot transitioned out of `.wired`.
+    was_wired: bool,
+    /// True iff it is safe to call `vt.bufferPurge` (either not wired, or removal + commit
+    /// succeeded while the owner gate was open). False ONLY if `.wired` and `OWNER_CLOSED`.
+    safe_to_purge: bool,
+};
+
+/// Embedded residency membership record owned by a GPU-visible resource (`GpuHold` or
+/// `ArrayBox`) and registered with its `HoldContext`'s residency table (`#554`, `#1056`, `#1121`).
 /// Enables dynamic `syncWiredToLedger` shrinking (unwiring live allocations down to `wired_limit`)
 /// and growing (re-wiring tracked allocations when capacity returns) without heap allocations per
 /// entry and with O(1) swap-remove on resource drop.
 pub const ResidencySlot = struct {
     raw: ?*anyopaque = null,
     bytes: usize = 0,
+    state: std.atomic.Value(ResidencyState) = .init(.unwired),
+    /// Compatibility mirror kept in sync with `state == .wired` until Phase 3 migrates `mlx.zig`.
     resident: std.atomic.Value(bool) = .init(false),
     tracked_atomic: std.atomic.Value(bool) = .init(false),
     tracked: bool = false,
-    /// True iff `bytes` is already counted in `MemoryLedger.reserved` (e.g., `WrapEntry` windows
+    /// True iff `bytes` is already counted in `MemoryLedger.reserved` (e.g., wrapped windows
     /// of an admitted `SafetensorsFile`, `#1056` N1) so wiring checks `wired_limit` without
     /// double-counting against `reserved`.
     charged: bool = false,
     index: usize = 0,
     last_failed_epoch: std.atomic.Value(u64) = .init(0),
+
+    pub inline fn isWired(self: *const ResidencySlot) bool {
+        return self.state.load(.acquire) == .wired;
+    }
+
+    inline fn setStateLocked(self: *ResidencySlot, next: ResidencyState) void {
+        self.state.store(next, .release);
+        self.resident.store(next == .wired, .release);
+    }
 };
 
 const UnwireMode = enum {
@@ -508,22 +545,23 @@ pub const HoldContext = struct {
             while (i > 0 and led.wiredBytes() > limit) {
                 i -= 1;
                 const slot = self.residency_slots.items[i];
-                if (!slot.resident.load(.monotonic)) continue;
-                if (!self.unwireSlotLocked(slot, .remove_no_commit)) break;
+                if (slot.state.load(.monotonic) != .wired) continue;
+                const res = self.unwireSlotLocked(slot, .remove_no_commit);
+                if (!res.safe_to_purge) break;
                 dirty = true;
                 unwired_any = true;
             }
         }
 
         for (self.residency_slots.items) |slot| {
-            if (slot.resident.load(.monotonic) or slot.bytes == 0) continue;
+            if (slot.state.load(.monotonic) == .wired or slot.bytes == 0) continue;
             const raw = slot.raw orelse continue;
             if (!led.tryReserveWired(slot.bytes, slot.charged)) continue;
             if (!self.addResident(raw)) {
                 led.releaseWired(slot.bytes, slot.charged);
                 break;
             }
-            slot.resident.store(true, .release);
+            slot.setStateLocked(.wired);
             slot.last_failed_epoch.store(0, .release);
             dirty = true;
         }
@@ -532,7 +570,7 @@ pub const HoldContext = struct {
         if (unwired_any) {
             const ep = led.currentEpoch();
             for (self.residency_slots.items) |slot| {
-                if (!slot.resident.load(.monotonic)) {
+                if (slot.state.load(.monotonic) != .wired) {
                     slot.last_failed_epoch.store(ep, .release);
                 }
             }
@@ -599,13 +637,18 @@ pub const HoldContext = struct {
         slot.tracked_atomic.store(false, .release);
     }
 
-    /// Single owner of residency unwire + `MemoryLedger.releaseWired` decrement (`#1056` §2.7).
+    /// Single owner of residency unwire + `MemoryLedger.releaseWired` decrement (`#1056` §2.7, `#1121` M06).
     /// Caller MUST hold `self.residency_mu`.
-    fn unwireSlotLocked(self: *HoldContext, slot: *ResidencySlot, mode: UnwireMode) bool {
+    fn unwireSlotLocked(self: *HoldContext, slot: *ResidencySlot, mode: UnwireMode) EvictResult {
         if (mode != .remove_no_commit) {
             self.untrackSlotLocked(slot);
         }
-        if (!slot.resident.load(.monotonic)) return true;
+        if (slot.state.load(.monotonic) != .wired) {
+            if (mode != .remove_no_commit) {
+                slot.setStateLocked(.unwired);
+            }
+            return .{ .was_wired = false, .safe_to_purge = true };
+        }
         const bytes = slot.bytes;
         const charged = slot.charged;
         const ok: bool = switch (mode) {
@@ -615,24 +658,24 @@ pub const HoldContext = struct {
             },
             .remove_no_commit => blk: {
                 const raw = slot.raw orelse break :blk false;
-                if (!self.removeResidentNoCommit(raw)) return false;
+                if (!self.removeResidentNoCommit(raw)) return .{ .was_wired = false, .safe_to_purge = false };
                 break :blk true;
             },
             .already_evicted_at_teardown => true,
         };
-        slot.resident.store(false, .release);
+        slot.setStateLocked(if (mode == .remove_no_commit) .denied_tracked else .unwired);
         if (self.ledger) |led| {
             if (bytes > 0) led.releaseWired(bytes, charged);
         }
-        return ok;
+        return .{ .was_wired = true, .safe_to_purge = ok };
     }
 
     /// Admit `slot` (`raw`, `bytes`) into the owning queue's residency set under `self.ledger`
     /// (`#1056` single owner) and track it in `residency_slots` so `syncWiredToLedger` can
     /// unwire/rewire it dynamically.
     /// - `keep_tracked_on_deny`: when true (e.g. `.managed_payload` weights), a budget-denied slot
-    ///   stays tracked so raising `wired_limit` later automatically wires it.
-    /// - `charged`: when true (`WrapEntry` windows of a shard already counted in `ledger.reserved`,
+    ///   stays tracked (`.denied_tracked`) so raising `wired_limit` later automatically wires it.
+    /// - `charged`: when true (wrapped windows of a shard already counted in `ledger.reserved`,
     ///   N1), checks `wired + bytes <= wired_limit` without double-counting against `reserved`.
     pub fn admitSlot(
         self: *HoldContext,
@@ -647,7 +690,7 @@ pub const HoldContext = struct {
         _ = std.c.pthread_mutex_lock(&self.residency_mu);
         defer _ = std.c.pthread_mutex_unlock(&self.residency_mu);
 
-        if (slot.resident.load(.monotonic)) return true;
+        if (slot.state.load(.monotonic) == .wired) return true;
 
         if (led.tryReserveWired(bytes, charged)) {
             if (!self.trackSlotLocked(slot)) {
@@ -662,7 +705,7 @@ pub const HoldContext = struct {
             slot.raw = raw;
             slot.bytes = bytes;
             slot.charged = charged;
-            slot.resident.store(true, .release);
+            slot.setStateLocked(.wired);
             slot.last_failed_epoch.store(0, .release);
             return true;
         }
@@ -671,26 +714,84 @@ pub const HoldContext = struct {
             slot.raw = raw;
             slot.bytes = bytes;
             slot.charged = charged;
-            _ = self.trackSlotLocked(slot);
+            if (self.trackSlotLocked(slot)) {
+                slot.setStateLocked(.denied_tracked);
+            }
         }
         slot.last_failed_epoch.store(led.currentEpoch(), .release);
         return false;
     }
 
-    /// Idempotently untrack and evict `slot` from the owning queue's residency set (`#554`, `#1056`).
+    /// Idempotently untrack and evict `slot` from the owning queue's residency set (`#554`, `#1056`, `#1121`).
     /// MUST be called before releasing `slot.raw` or freeing the struct embedding `slot`.
-    /// Returns `true` iff no eviction was needed or eviction ran while the owner gate was open.
-    pub fn evictSlot(self: *HoldContext, slot: *ResidencySlot) bool {
-        if (!slot.tracked_atomic.load(.acquire) and !slot.resident.load(.acquire)) return true;
+    pub fn evictSlotDetailed(self: *HoldContext, slot: *ResidencySlot) EvictResult {
+        if (!slot.tracked_atomic.load(.acquire) and slot.state.load(.acquire) == .unwired) {
+            return .{ .was_wired = false, .safe_to_purge = true };
+        }
         _ = std.c.pthread_mutex_lock(&self.residency_mu);
         defer _ = std.c.pthread_mutex_unlock(&self.residency_mu);
         return self.unwireSlotLocked(slot, .evict_live);
     }
 
+    /// Compatibility wrapper returning `evictSlotDetailed(slot).safe_to_purge` (`#1121` P1–P2).
+    pub fn evictSlot(self: *HoldContext, slot: *ResidencySlot) bool {
+        return self.evictSlotDetailed(slot).safe_to_purge;
+    }
+
+    /// Owner-teardown residency eviction without commit (`#1121` G3 / M18):
+    /// MUST be called ONLY by the owning `Context` / `Runtime` strictly AFTER `closeOwner()` and
+    /// `waitForInflightHandlers()` have returned (asserted in debug/safe builds) and BEFORE
+    /// `queue.deinit()` or `bufferRelease`. Removes `slot.raw` directly from `owner_queue_raw`
+    /// when `.wired`, untracks `slot`, transitions state to `.unwired`, and releases `ledger.wired`.
+    /// Returns `true` iff a residency removal was queued and caller must follow up with
+    /// `commitResidencyAtOwnerTeardown()` before releasing backend buffers.
+    pub fn evictSlotAtOwnerTeardownNoCommit(self: *HoldContext, slot: *ResidencySlot) bool {
+        std.debug.assert((self.owner_users.load(.acquire) & OWNER_CLOSED) != 0);
+        std.debug.assert(self.inflightHandlers() == 0);
+        if (!slot.tracked_atomic.load(.acquire) and slot.state.load(.acquire) == .unwired) return false;
+        _ = std.c.pthread_mutex_lock(&self.residency_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.residency_mu);
+        self.untrackSlotLocked(slot);
+        if (slot.state.load(.monotonic) != .wired) {
+            slot.setStateLocked(.unwired);
+            return false;
+        }
+        var removed = false;
+        if (self.hasOwnerResidency()) {
+            if (slot.raw) |raw| {
+                self.owner_residency_remove.?(self.owner_queue_raw.?, raw);
+                removed = true;
+            }
+        }
+        const bytes = slot.bytes;
+        const charged = slot.charged;
+        slot.setStateLocked(.unwired);
+        if (self.ledger) |led| {
+            if (bytes > 0) led.releaseWired(bytes, charged);
+        }
+        return removed;
+    }
+
+    /// Commits batched owner-teardown residency removals directly on `owner_queue_raw` after
+    /// `closeOwner()` and `waitForInflightHandlers()` and before `bufferRelease` / `queue.deinit()`.
+    pub fn commitResidencyAtOwnerTeardown(self: *HoldContext) void {
+        std.debug.assert((self.owner_users.load(.acquire) & OWNER_CLOSED) != 0);
+        std.debug.assert(self.inflightHandlers() == 0);
+        if (!self.hasOwnerResidency()) return;
+        self.owner_residency_commit.?(self.owner_queue_raw.?);
+    }
+
+    /// Single-slot owner-teardown residency eviction (`remove` + `commit`, `#1121` G3).
+    pub fn evictSlotAtOwnerTeardown(self: *HoldContext, slot: *ResidencySlot) void {
+        if (self.evictSlotAtOwnerTeardownNoCommit(slot)) {
+            self.commitResidencyAtOwnerTeardown();
+        }
+    }
+
     /// Untrack and clear `slot` after owner-teardown eviction (called by `SlabPool.closeAndRelease`
     /// and `ConstRingCore.closeAndRelease` after `closeOwner()`).
     pub fn clearSlotAfterOwnerTeardown(self: *HoldContext, slot: *ResidencySlot) void {
-        if (!slot.tracked_atomic.load(.acquire) and !slot.resident.load(.acquire)) return;
+        if (!slot.tracked_atomic.load(.acquire) and slot.state.load(.acquire) == .unwired) return;
         _ = std.c.pthread_mutex_lock(&self.residency_mu);
         defer _ = std.c.pthread_mutex_unlock(&self.residency_mu);
         _ = self.unwireSlotLocked(slot, .already_evicted_at_teardown);
