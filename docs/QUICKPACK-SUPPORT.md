@@ -2,7 +2,7 @@
 
 [Roadmap](QUICKPACK-EPIC.md) · [Dependency graph](QUICKPACK-GRAPH.md) · [Patching](QUICKPACK-PATCHES.md) · [Adapters](QUICKPACK-ADAPTERS.md) · [Profiles](../packages/quickdevice/README.md) · [Verification](QUICKPACK-VERIFICATION.md)
 
-**Status:** support guide for quicksilver-ai/quicksilver main, checked against 539f9af4 (the `qpk gc` retention rule against cc360cf3; the recovery-test pointer against fd33ab65) on 2026-12-21. "We" is the Quicksilver maintainers. We checked the direct-file license line against c0412d31 on 2026-12-22. We checked it again, with the slot pin paragraph, against b272be84 on 2026-12-22.
+**Status:** support guide for quicksilver-ai/quicksilver main, checked against 539f9af4 (the `qpk gc` retention rule against 97c36ea; the recovery-test pointer against fd33ab65) on 2026-12-21. "We" is the Quicksilver maintainers. We checked the direct-file license line against c0412d31 on 2026-12-22. We checked it again, with the slot pin paragraph, against b272be84 on 2026-12-22.
 
 This page tells you which platforms the Quickpack release supports and how to check the publisher key before you install it. It then gives the procedures to upgrade and recover a project, add local and URL dependencies, and reproduce the acceptance test. Quickpack (`qpk`) is the package manager. Quickdevice is the device-probe tool that ships with it ([profiles](../packages/quickdevice/README.md)). [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md) explains the design. Its [Terms](QUICKPACK-DESIGN.md#terms) table defines lock, section, generation, slot and permit.
 
@@ -99,7 +99,7 @@ Always use the `install-qpk.sh` from the release tag that you install. The insta
 
 Run `qpk gc --dry-run` to see which history slots `qpk gc` would remove. `qpk gc` keeps the active rollback chain, pinned slots and slots with unknown or incomplete metadata. It also keeps the rollback chain behind each kept slot (`packages/quickpack/src/gc.zig`).
 
-To pin a slot, create a `.pin` entry directly inside the slot directory, at `.qpk-history/<id>/.pin`. A `.pin` at `<id>/store/.pin` does not protect the slot. The pin stays outside `<id>/store/`, so it does not change the tree digest that rollback verifies. `qpk rollback` swaps `<id>/store/` with `.quickpack`. The `.pin` stays with the slot, so it then protects the generation that the slot holds.
+To pin a slot, create a `.pin` entry directly inside the slot directory, at `.qpk-history/<id>/.pin`. A `.pin` at `<id>/store/.pin` does not protect the slot. When `qpk gc` removes such a slot, or `qpk gc --dry-run` would remove it, the command prints a notice. The notice names the slot and `<id>/.pin`. The pin stays outside `<id>/store/`, so it does not change the tree digest in `<id>/digest` that rollback verifies. `qpk rollback` swaps `<id>/store/` with `.quickpack`. The `.pin` stays with the slot, so it then protects the generation that the slot holds.
 
 Patches use strict `git apply -p1` rules. The [patching guide](QUICKPACK-PATCHES.md#unified-diff-format) owns those rules and the command that regenerates a refused patch.
 

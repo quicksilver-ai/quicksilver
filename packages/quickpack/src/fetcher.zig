@@ -2671,7 +2671,7 @@ pub fn installDepWithOptions(
     if (dep.version) |ver_range| {
         if (dep.source != .github and dep.source != .git) {
             const declared_ver: ?[]const u8 = if (effective_pkg_manifest) |pm|
-                (if (semver.Version.parse(pm.version)) |_| pm.version else |_| null)
+                (if (pm.version) |ver| (if (semver.Version.parse(ver)) |_| ver else |_| null) else null)
             else
                 null;
             const got_ver = declared_ver orelse {
@@ -3324,9 +3324,11 @@ const GraphResolver = struct {
         var pm_opt = dep_manifest.effectiveManifest(a, self.io, pkg, adapter_kind) catch return null;
         defer if (pm_opt) |*pm| pm.deinit();
         if (pm_opt) |*pm| {
-            if (semver.Version.parse(pm.version)) |_| {
-                return a.dupe(u8, pm.version) catch null;
-            } else |_| {}
+            if (pm.version) |ver| {
+                if (semver.Version.parse(ver)) |_| {
+                    return a.dupe(u8, ver) catch null;
+                } else |_| {}
+            }
         }
         return null;
     }

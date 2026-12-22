@@ -902,7 +902,7 @@ pub const ToolchainSpec = struct {
 pub const Manifest = struct {
     allocator: Allocator,
     name: []u8,
-    version: []u8,
+    version: ?[]u8 = null,
     has_package_section: bool = false,
     has_explicit_name: bool = false,
     has_explicit_version: bool = false,
@@ -918,19 +918,17 @@ pub const Manifest = struct {
 
     pub fn initDefault(allocator: Allocator, pkg_name: []const u8) !Manifest {
         const name_dup = try allocator.dupe(u8, pkg_name);
-        errdefer allocator.free(name_dup);
-        const ver_dup = try allocator.dupe(u8, "0.1.0");
         return .{
             .allocator = allocator,
             .name = name_dup,
-            .version = ver_dup,
+            .version = null,
         };
     }
 
     pub fn deinit(self: *Manifest) void {
         const a = self.allocator;
         a.free(self.name);
-        a.free(self.version);
+        if (self.version) |v| a.free(v);
         if (self.description) |d| a.free(d);
         if (self.license) |l| a.free(l);
         if (self.license_policy) |*lp| lp.deinit(a);
@@ -1041,12 +1039,10 @@ pub const Manifest = struct {
 
         var m: Manifest = blk: {
             const default_name = try allocator.dupe(u8, "quicksilver-app");
-            errdefer allocator.free(default_name);
-            const default_version = try allocator.dupe(u8, "0.1.0");
             break :blk .{
                 .allocator = allocator,
                 .name = default_name,
-                .version = default_version,
+                .version = null,
             };
         };
         errdefer m.deinit();
@@ -1082,7 +1078,7 @@ pub const Manifest = struct {
         }
         if (pkg_map.getOptionalString("version", null) catch return error.InvalidManifest) |v| {
             const dup_v = try allocator.dupe(u8, v);
-            allocator.free(m.version);
+            if (m.version) |old| allocator.free(old);
             m.version = dup_v;
             m.has_explicit_version = explicit_pkg_map != null;
         }
@@ -1192,8 +1188,10 @@ pub const Manifest = struct {
 
         try w.writeAll("schema: 1\npackage:\n  name: ");
         try qsyaml.writeScalar(w, self.name);
-        try w.writeAll("\n  version: ");
-        try qsyaml.writeScalar(w, self.version);
+        if (self.version) |ver| {
+            try w.writeAll("\n  version: ");
+            try qsyaml.writeScalar(w, ver);
+        }
         try w.writeByte('\n');
         if (self.description) |d| {
             try w.writeAll("  description: ");
@@ -2198,7 +2196,9 @@ pub const LockEntry = struct {
                 else => return null,
             }) orelse return null;
             defer pm.deinit();
-            if (pm.version.len > 0) return try a.dupe(u8, pm.version);
+            if (pm.version) |v| {
+                if (v.len > 0) return try a.dupe(u8, v);
+            }
         }
         return null;
     }
@@ -3021,7 +3021,7 @@ pub fn generateNoticesForEntries(
     io: std.Io,
     st: *const store.Store,
     project_name: []const u8,
-    project_version: []const u8,
+    project_version: ?[]const u8,
     entries: []const LockEntry,
 ) ![]u8 {
     const inputs = try allocator.alloc(license.NoticeEntryInput, entries.len);
@@ -3244,7 +3244,7 @@ pub const LockSection = struct {
         io: std.Io,
         st: *const store.Store,
         project_name: []const u8,
-        project_version: []const u8,
+        project_version: ?[]const u8,
     ) ![]u8 {
         return generateNoticesForEntries(allocator, io, st, project_name, project_version, self.entries.items);
     }
@@ -3254,7 +3254,7 @@ pub const LockSection = struct {
         allocator: Allocator,
         io: std.Io,
         project_name: []const u8,
-        project_version: []const u8,
+        project_version: ?[]const u8,
     ) ![]u8 {
         _ = io;
         if (self.entries.items.len != 0) return error.NotInstalled;
@@ -3597,7 +3597,7 @@ pub const Lockfile = struct {
         io: std.Io,
         st: *const store.Store,
         project_name: []const u8,
-        project_version: []const u8,
+        project_version: ?[]const u8,
     ) ![]u8 {
         return generateNoticesForEntries(allocator, io, st, project_name, project_version, self.defaultEntries());
     }
@@ -3607,7 +3607,7 @@ pub const Lockfile = struct {
         allocator: Allocator,
         io: std.Io,
         project_name: []const u8,
-        project_version: []const u8,
+        project_version: ?[]const u8,
     ) ![]u8 {
         _ = io;
         var has_entries = self.entries.items.len != 0;

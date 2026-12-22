@@ -80,7 +80,7 @@ test "quickpack.yaml: parse sections, nested maps, sequences, JSON flow, comment
     defer m.deinit();
 
     try std.testing.expectEqualStrings("qwen4-serve", m.name);
-    try std.testing.expectEqualStrings("0.3.0", m.version);
+    try std.testing.expectEqualStrings("0.3.0", m.version.?);
     try std.testing.expectEqualStrings("Qwen4 serving stack", m.description.?);
     try std.testing.expectEqualStrings("0.1.0", m.toolchain.?.quicksilver);
     try std.testing.expectEqualStrings("mlx-serve --model $QPK_WEIGHT_QWEN4_HINT4L", m.findScript("serve").?);
@@ -1636,7 +1636,7 @@ test "quickpack.adapter: ROCm/plasm inline adapter, endpoints filter, and YAML r
     try std.testing.expectEqualStrings("cpp", adapted.language.?);
     try std.testing.expectEqualStrings("include/plasm.h", adapted.header.?);
     const synth_m = &adapted.manifest.?;
-    try std.testing.expectEqualStrings("0.9.0", synth_m.version);
+    try std.testing.expectEqualStrings("0.9.0", synth_m.version.?);
     try std.testing.expectEqualStrings("qs_plasm_rdna4_init", synth_m.resolveEntrypoint("rdna4-gfx1201").?.symbol.?);
     try std.testing.expectEqualStrings("qs_plasm_init", synth_m.resolveEntrypoint("hip").?.symbol.?);
     try std.testing.expectEqualStrings("build/libplasm.so", synth_m.resolveEntrypoint("hip").?.library);
@@ -11314,6 +11314,76 @@ test "#466 (P13): gc pin marker is <slot>/.pin outside hashed store and survives
     try cwd.deleteFile(io, prev_pin);
     const rep3 = try gc.collect(alloc, io, false);
     try std.testing.expectEqual(@as(usize, 1), rep3.removed);
+}
+
+test "#466 F-P26: missing Manifest.version is null and consumer SemVer range against versionless path dep is refused" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. P26 probe: Manifest without version parses with version == null and omits version on serialize.
+    {
+        var parsed = try manifest.Manifest.parseFromYaml(alloc, "package:\n  name: x\n");
+        defer parsed.deinit();
+        try std.testing.expect(parsed.version == null);
+        const ser = try parsed.serialize(alloc);
+        defer alloc.free(ser);
+        try std.testing.expect(std.mem.indexOf(u8, ser, "version:") == null);
+
+        var def_m = try manifest.Manifest.initDefault(alloc, "x");
+        defer def_m.deinit();
+        try std.testing.expect(def_m.version == null);
+
+        // Notices for a versionless project omit "@0.1.0".
+        const notices_empty = try license.generateNoticesEmpty(alloc, "x", null);
+        defer alloc.free(notices_empty);
+        try std.testing.expect(std.mem.indexOf(u8, notices_empty, "**x**") != null);
+        try std.testing.expect(std.mem.indexOf(u8, notices_empty, "0.1.0") == null);
+    }
+
+    // 2. Consumer SemVer range ^0.1.0 against a versionless path dep is refused.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(cwd);
+    const orig_cwd = try alloc.dupeSentinel(u8, cwd, 0);
+    defer alloc.free(orig_cwd);
+    const root_z = try std.fmt.allocPrintSentinel(alloc, "{s}/.zig-cache/tmp/{s}", .{ cwd, &tmp.sub_path }, 0);
+    defer alloc.free(root_z);
+
+    try tmp.dir.createDirPath(io, "upstream");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "upstream/quickpack.yaml",
+        .data = "package:\n  name: versionless_pkg\n  license: MIT\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "upstream/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    const root_yaml =
+        \\package:
+        \\  name: consumer_app
+        \\libs:
+        \\  versionless_pkg:
+        \\    source: path
+        \\    path: upstream
+        \\    version: "^0.1.0"
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = root_yaml });
+
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(root_z.ptr));
+    defer _ = std.c.chdir(orig_cwd.ptr);
+
+    var m = try manifest.Manifest.parseFromYaml(alloc, root_yaml);
+    defer m.deinit();
+    var lf = manifest.Lockfile.init(alloc);
+    defer lf.deinit();
+    try std.testing.expectError(
+        fetcher.FetchError.VersionResolutionFailed,
+        fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{
+            .target_triple = .{ .backend = "cpu", .os = "macos", .arch = "arm64" },
+        }),
+    );
 }
 
 test "#466 P20: LockEntry.displayVersionAlloc routes through effectiveManifestNoIo and does not fall back on symlinked adapted manifest" {
