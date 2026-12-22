@@ -102,7 +102,7 @@ pub fn ensureProvenanceVerifiedOnce() !void {
 // `ck.dispatch` runs `generateSource` + `computeShapeInfosWithHeader` over the full MSL source
 // (up to 1.43 MB for `qsa.metal`) on every call. Under microbench's warm-up loop (up to 5,000
 // submits per pair on fast ~4 us kernels), re-parsing 1.43 MB per submit burns tens of seconds
-// of CPU per pair. Caching `(pso, shape_infos, write_set)` keyed by `(dev, cache, desc metadata,
+// of CPU per pair. Caching `(pso, shape_infos)` keyed by `(dev, cache, desc metadata,
 // write_inputs, input/output dtypes+ndims, template_args)` and clearing on row boundaries
 // (`beginRow`/`endRow`) keeps the exact same compiled PSO and GPU work with zero per-submit
 // heap allocation or source scanning.

@@ -41,6 +41,8 @@ const CliEnv = struct {
             .endpoint = self.cfg.get(.endpoint),
             .device = self.cfg.get(.qpk_device),
             .home = self.cfg.get(.home),
+            .target_os = self.cfg.get(.qpk_target_os),
+            .target_arch = self.cfg.get(.qpk_target_arch),
         };
     }
 
@@ -2946,7 +2948,11 @@ pub fn main(init: std.process.Init) !void {
             return;
         }
         const handler: Handler = handlerFor(parsed.spec.id);
-        return handler(&ctx, &parsed);
+        handler(&ctx, &parsed) catch |err| {
+            if (err == error.UnknownTargetTriple) std.process.exit(2);
+            return err;
+        };
+        return;
     }
 
     // npm-style shorthand: if `cmd` is not a flag and matches a `scripts:` entry in `quickpack.yaml`, run it.
@@ -2967,7 +2973,11 @@ pub fn main(init: std.process.Init) !void {
             };
             defer parsed.deinit(gpa);
             const handler: Handler = handlerFor(parsed.spec.id);
-            return handler(&ctx, &parsed);
+            handler(&ctx, &parsed) catch |err| {
+                if (err == error.UnknownTargetTriple) std.process.exit(2);
+                return err;
+            };
+            return;
         }
     }
 

@@ -4917,6 +4917,8 @@ test "quickpack.runner: qpk run exports dep env and entrypoints only for depende
         \\schema_version: 1
         \\device_id: test-cuda-gpu
         \\vendor: nvidia
+        \\os: linux
+        \\arch: x86_64
         \\endpoints: [cuda]
         \\
     ;
@@ -9941,6 +9943,129 @@ test "#953 R5: profileOsName and profileArchName refuse .unknown without host fa
     p.arch = .x86_64;
     try std.testing.expectEqualStrings("linux", try target_context.profileOsName(&p));
     try std.testing.expectEqualStrings("x86_64", try target_context.profileArchName(&p));
+}
+
+test "unknown-device prompt: non-TTY refuses with list+commands, TTY picks row 2 without saving, matching precedes unsupported" {
+    const target_context = @import("target_context.zig");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const proj_dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(proj_dir);
+
+    // Seed an incompatible CUDA recipe without os/arch (like repo's recipes/cuda/sm86-rtx-3090.yaml).
+    try tmp.dir.createDirPath(io, "recipes/cuda");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "recipes/cuda/sm86-rtx-3090.yaml",
+        .data =
+        \\recipe:
+        \\  schema: 2
+        \\target:
+        \\  vendor: nvidia
+        \\  chip: "NVIDIA GeForce RTX 3090"
+        \\  gpu_family: sm86
+        \\
+        ,
+    });
+
+    const h100_entry = quickdevice.probe.findCatalogEntryById("nvidia-h100").?;
+    var h100_prof = try quickdevice.probe.catalogEntryToProfile(alloc, h100_entry);
+    defer h100_prof.deinit(alloc);
+    try std.testing.expectEqual(quickdevice.Os.unknown, h100_prof.os);
+    try std.testing.expectEqual(quickdevice.Arch.unknown, h100_prof.arch);
+
+    var decl_id: declaration.Declaration = .{
+        .device = .{ .id = try alloc.dupe(u8, "nvidia-h100") },
+    };
+    defer decl_id.deinit(alloc);
+
+    // 1. Non-TTY with no lock: returns UnknownTargetTriple, lists platform table rows + sm86 note + exact declare commands.
+    {
+        var r = std.Io.Reader.fixed("");
+        var aw: std.Io.Writer.Allocating = .init(alloc);
+        defer aw.deinit();
+        try std.testing.expectError(
+            error.UnknownTargetTriple,
+            target_context.resolveUnknownTripleWithIo(alloc, io, tmp.dir.handle, proj_dir, &decl_id, &h100_prof, "cuda", &r, &aw.writer, false),
+        );
+        const out = aw.written();
+        try std.testing.expect(std.mem.indexOf(u8, out, "cuda/linux/x86_64") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "cuda/linux/arm64") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "no recipe (unsupported)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "recipe: sm86-rtx-3090") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "does not match this device: unsupported") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "quickdevice declare --file nvidia-h100-linux-x86_64.yaml --device-id nvidia-h100 --os linux --arch x86_64") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "quickdevice declare --file nvidia-h100-linux-arm64.yaml --device-id nvidia-h100 --os linux --arch arm64") != null);
+    }
+
+    // 2. TTY: bare Enter repeats prompt without picking row 1; explicit "2" returns cuda/linux/arm64 and saves nothing.
+    {
+        var r1 = std.Io.Reader.fixed("\n2\n");
+        var aw1: std.Io.Writer.Allocating = .init(alloc);
+        defer aw1.deinit();
+        const p1 = try target_context.resolveUnknownTripleWithIo(alloc, io, tmp.dir.handle, proj_dir, &decl_id, &h100_prof, "cuda", &r1, &aw1.writer, true);
+        try std.testing.expectEqualStrings("linux", p1.os);
+        try std.testing.expectEqualStrings("arm64", p1.arch);
+        try std.testing.expect(std.mem.indexOf(u8, aw1.written(), "(default)") == null);
+        try std.testing.expect(std.mem.indexOf(u8, aw1.written(), "Pick [1-2]: ") != null);
+        try std.testing.expect(std.mem.indexOf(u8, aw1.written(), "Please enter a number between 1 and 2.\n") != null);
+
+        var r2 = std.Io.Reader.fixed("1\n");
+        var aw2: std.Io.Writer.Allocating = .init(alloc);
+        defer aw2.deinit();
+        const p2 = try target_context.resolveUnknownTripleWithIo(alloc, io, tmp.dir.handle, proj_dir, &decl_id, &h100_prof, "cuda", &r2, &aw2.writer, true);
+        try std.testing.expectEqualStrings("linux", p2.os);
+        try std.testing.expectEqualStrings("x86_64", p2.arch);
+        try std.testing.expect(std.mem.indexOf(u8, aw2.written(), "Pick [1-2]: ") != null);
+    }
+
+    // 3. With a lock section for cuda/linux/arm64, that matching row precedes unsupported cuda/linux/x86_64.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "quickpack.lock",
+        .data =
+        \\version: 4
+        \\sections:
+        \\  cuda/linux/arm64:
+        \\    backend: cuda
+        \\    os: linux
+        \\    arch: arm64
+        \\    provided_backends: [cuda]
+        \\    resolution: null
+        \\    packages: {}
+        \\
+        ,
+    });
+    {
+        var plan = try target_context.buildTargetChoicePlan(alloc, io, tmp.dir.handle, proj_dir, &h100_prof, "cuda");
+        defer plan.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 2), plan.rows.len);
+        try std.testing.expect(plan.rows[0].matching);
+        try std.testing.expectEqualStrings("cuda/linux/arm64", plan.rows[0].label);
+        try std.testing.expectEqualStrings("in your lock", plan.rows[0].detail);
+        try std.testing.expect(!plan.rows[1].matching);
+        try std.testing.expectEqualStrings("cuda/linux/x86_64", plan.rows[1].label);
+        try std.testing.expectEqualStrings("no recipe (unsupported)", plan.rows[1].detail);
+        try std.testing.expectEqual(@as(usize, 1), plan.notes.len);
+        try std.testing.expectEqualStrings("recipe: sm86-rtx-3090", plan.notes[0].label);
+    }
+
+    // 4. Profile file without os/arch emits --file <path> --os ... --arch ... declare command.
+    var decl_file: declaration.Declaration = .{
+        .device = .{ .file = try alloc.dupe(u8, "my-gpu.yaml") },
+    };
+    defer decl_file.deinit(alloc);
+    {
+        var r = std.Io.Reader.fixed("");
+        var aw: std.Io.Writer.Allocating = .init(alloc);
+        defer aw.deinit();
+        try std.testing.expectError(
+            error.UnknownTargetTriple,
+            target_context.resolveUnknownTripleWithIo(alloc, io, tmp.dir.handle, proj_dir, &decl_file, &h100_prof, "cuda", &r, &aw.writer, false),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "quickdevice declare --file my-gpu.yaml --os linux --arch arm64") != null);
+    }
 }
 
 test "#953 §1: DependencyTargetUnsupported fires directly after expectOnly even with invalid kind" {

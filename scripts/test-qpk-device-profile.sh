@@ -393,7 +393,7 @@ assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
 # and `quickdevice` + `qpk` decode \b and \f identically.
 esc_profile = os.path.join(rt_dir, 'esc-532.yaml')
 p = subprocess.run(
-    [qd_bin, 'declare', '--file', esc_profile, '--no-metal', '--name', 'a\x08b\x0cc'],
+    [qd_bin, 'declare', '--file', esc_profile, '--no-metal', '--os', 'linux', '--arch', 'x86_64', '--name', 'a\x08b\x0cc'],
     cwd=rt_dir, env=clean_env, capture_output=True, text=True, timeout=5,
 )
 assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
@@ -496,9 +496,9 @@ for idx, (slug, text, want_key, want_msg_tokens) in enumerate(refusal_cases):
 
 # Cross-tool acceptance parity: overrides: null, unknown scalar key, sole device: wrapper.
 for idx, (slug, text) in enumerate([
-    ('overrides_null', 'schema_version: 1\ndevice_id: parity-dev\nvendor: apple\nendpoints: [metal]\noverrides: null\n'),
-    ('unknown_scalar', 'schema_version: 1\ndevice_id: parity-dev\nvendor: apple\nendpoints: [metal]\nslc_exclusive_bytes: 67108864\n'),
-    ('device_wrapper', 'device:\n  schema_version: 1\n  device_id: parity-dev\n  vendor: apple\n  endpoints: [metal]\n'),
+    ('overrides_null', 'schema_version: 1\ndevice_id: parity-dev\nvendor: apple\nos: macos\narch: arm64\nendpoints: [metal]\noverrides: null\n'),
+    ('unknown_scalar', 'schema_version: 1\ndevice_id: parity-dev\nvendor: apple\nos: macos\narch: arm64\nendpoints: [metal]\nslc_exclusive_bytes: 67108864\n'),
+    ('device_wrapper', 'device:\n  schema_version: 1\n  device_id: parity-dev\n  vendor: apple\n  os: macos\n  arch: arm64\n  endpoints: [metal]\n'),
 ]):
     fpath = os.path.join(p620_dir, f'a{idx:02d}.yaml')
     with open(fpath, 'w') as fh:
@@ -606,7 +606,7 @@ assert 'Specify --endpoint' not in err_text, err_text
 
 # #826 S1: packages/backends/quickcuda (`default:` + `cuda:`) provides ONLY `cuda`.
 quickcuda_dir = os.path.join(repo, 'packages', 'backends', 'quickcuda')
-cuda_fixture = write('cuda_rtx3090.yaml', 'schema_version: 1\ndevice_id: nvidia-rtx-3090\nvendor: nvidia\nendpoints: [cuda]\n')
+cuda_fixture = write('cuda_rtx3090.yaml', 'schema_version: 1\ndevice_id: nvidia-rtx-3090\nvendor: nvidia\nos: linux\narch: x86_64\nendpoints: [cuda]\n')
 p_cuda_ok = subprocess.run(
     [qpk, 'resolve', '--device', cuda_fixture],
     cwd=quickcuda_dir, env=clean_env, capture_output=True, text=True, timeout=10,

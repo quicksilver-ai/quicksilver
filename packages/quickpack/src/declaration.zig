@@ -20,6 +20,8 @@ const Allocator = std.mem.Allocator;
 pub const ENDPOINT_VAR: [:0]const u8 = qsenv.name(.endpoint);
 pub const DEVICE_VAR: [:0]const u8 = qsenv.name(.qpk_device);
 pub const DEVICE_ID_VAR: [:0]const u8 = qsenv.name(.qpk_device_id);
+pub const TARGET_OS_VAR: [:0]const u8 = qsenv.name(.qpk_target_os);
+pub const TARGET_ARCH_VAR: [:0]const u8 = qsenv.name(.qpk_target_arch);
 
 pub const OUTPUT_ENDPOINT_VAR: [:0]const u8 = qsenv.name(.qpk_endpoint);
 pub const QUICKPACK_ROOT_VAR: [:0]const u8 = qsenv.name(.quickpack_root);
@@ -31,11 +33,13 @@ pub const QUICKSILVER_BACKEND_PATH_VAR: [:0]const u8 = qsenv.name(.backend_path)
 pub const OUTPUT_KEYS_VAR: [:0]const u8 = qsenv.name(.qpk_output_keys);
 pub const HF_TOKEN_VAR: [:0]const u8 = qsenv.name(.hf_token);
 
-/// The three boundary declaration/device variables cleared before `Declaration.exportTo`.
+/// The boundary declaration/device variables cleared before `Declaration.exportTo`.
 pub const TARGET_VARS = [_][:0]const u8{
     ENDPOINT_VAR,
     DEVICE_VAR,
     DEVICE_ID_VAR,
+    TARGET_OS_VAR,
+    TARGET_ARCH_VAR,
 };
 
 /// Single reserved-key set refused in adapter `env:`.
@@ -44,6 +48,8 @@ pub const RESERVED_KEYS = [_][:0]const u8{
     ENDPOINT_VAR,
     DEVICE_VAR,
     DEVICE_ID_VAR,
+    TARGET_OS_VAR,
+    TARGET_ARCH_VAR,
     OUTPUT_ENDPOINT_VAR,
     QUICKPACK_ROOT_VAR,
     QUICKPACK_HOME_VAR,
@@ -140,17 +146,25 @@ pub const Declaration = struct {
         return self.device.eql(other.device);
     }
 
+    pub const TargetOsArch = struct {
+        os: []const u8,
+        arch: []const u8,
+    };
+
     /// Clears all `TARGET_VARS` from `env_map` and writes this `Declaration` losslessly
     /// for a child script or hook process.
     ///
     /// - `QUICKSILVER_ENDPOINT` is written only when an explicit endpoint was declared.
     /// - `QPK_DEVICE` carries an `.id` declaration OR a `.file` declaration's lexically-absolute path.
     /// - `QPK_DEVICE_ID` carries `resolved_device_id` when a device was declared (output for scripts).
+    /// - `QPK_TARGET_OS` / `QPK_TARGET_ARCH` carry the resolved OS/arch for a declared device in the
+    ///   child environment only (nothing on disk) so nested `qpk` calls keep the same target.
     pub fn exportTo(
         self: *const Declaration,
         allocator: Allocator,
         env_map: *std.process.Environ.Map,
         resolved_device_id: ?[]const u8,
+        target_os_arch: ?TargetOsArch,
     ) Allocator.Error!void {
         _ = allocator;
         for (TARGET_VARS) |key| {
@@ -171,12 +185,20 @@ pub const Declaration = struct {
                     else
                         id;
                     try env_map.put(DEVICE_ID_VAR, out_id);
+                    if (target_os_arch) |ta| {
+                        if (ta.os.len > 0) try env_map.put(TARGET_OS_VAR, ta.os);
+                        if (ta.arch.len > 0) try env_map.put(TARGET_ARCH_VAR, ta.arch);
+                    }
                 }
             },
             .file => |path| {
                 try env_map.put(DEVICE_VAR, path);
                 if (resolved_device_id) |rid| {
                     if (rid.len > 0) try env_map.put(DEVICE_ID_VAR, rid);
+                }
+                if (target_os_arch) |ta| {
+                    if (ta.os.len > 0) try env_map.put(TARGET_OS_VAR, ta.os);
+                    if (ta.arch.len > 0) try env_map.put(TARGET_ARCH_VAR, ta.arch);
                 }
             },
         }
@@ -189,6 +211,8 @@ pub const EnvInput = struct {
     endpoint: ?[]const u8 = null,
     device: ?[]const u8 = null,
     home: ?[]const u8 = null,
+    target_os: ?[]const u8 = null,
+    target_arch: ?[]const u8 = null,
 };
 
 fn nonEmptyOpt(val: ?[]const u8) ?[]const u8 {
@@ -375,7 +399,7 @@ test "declaration: round-trip property across endpoint x device x recipes with s
             try child_env.put(DEVICE_VAR, "stale-child-dev");
             try child_env.put(DEVICE_ID_VAR, "stale-child-id");
 
-            try parent_decl.exportTo(alloc, &child_env, parent_probe.device_id orelse parent_probe.device);
+            try parent_decl.exportTo(alloc, &child_env, parent_probe.device_id orelse parent_probe.device, null);
 
             // Verify no stale values survived.
             if (ep_case == .none) {
@@ -481,7 +505,7 @@ test "declaration: D2 dual env device refusal, lexical join without '..' folding
     }
 
     // 4. RESERVED_KEYS exact membership (9 keys; PATH is NOT reserved).
-    try std.testing.expectEqual(@as(usize, 9), RESERVED_KEYS.len);
+    try std.testing.expectEqual(@as(usize, 11), RESERVED_KEYS.len);
     for (RESERVED_KEYS) |k| try std.testing.expect(isReservedKey(k));
     try std.testing.expect(!isReservedKey("PATH"));
     try std.testing.expect(!isReservedKey("qpk_device"));

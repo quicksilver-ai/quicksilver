@@ -1313,7 +1313,7 @@ test "fsopen (C07, C08): loadBackendPlugin and scanBackendDir refuse bare/@ name
     try std.testing.expect(!wctx.rescued.load(.acquire));
 }
 
-test "PG-V3 (#531): Metal plugins load under versioned ABI-3; incomplete/bad-ABI/bad-size Metal plugins fail loudly with PluginAbiMismatch; CUDA unaffected" {
+test "PG-V3 (#531): Metal plugins load under versioned ABI-4; incomplete/bad-ABI/bad-size Metal plugins fail loudly with PluginAbiMismatch; CUDA unaffected" {
     const Probe = struct {
         fn expectImageRemainsMapped(path: [:0]const u8) !void {
             const still_mapped = dlopen(path.ptr, rtld_noload_mode);
@@ -1494,7 +1494,7 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-3; incomplete/bad-ABI
         const diag = reg.lastDiscoveryError();
         // Pre-ABI mismatch checks abi_ver in the host-owned copy without fabricating plugin_size=0.
         try std.testing.expect(std.mem.indexOf(u8, diag, "plugin_abi=99") != null);
-        try std.testing.expect(std.mem.indexOf(u8, diag, "host_abi=3") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag, "host_abi=4") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "plugin_size=") == null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "host_size=") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "pg0_bad_abi") != null);
@@ -1502,35 +1502,36 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-3; incomplete/bad-ABI
         if (reg.loadedBackendName(.cuda)) |nm| try std.testing.expect(!std.mem.eql(u8, nm, "wrong_abi_plugin"));
         reg.clearDiscoveryFailuresForTest();
 
-        // Explicit legacy ABI-2 plugin reporting the full current struct_size must be refused on ABI 3.
-        const abi2_src =
+        // Explicit older ABI-3 plugin reporting the full current struct_size must be refused on ABI 4
+        // with a clear PluginAbiMismatch diagnostic rather than running without written_slots reflection (#1082).
+        const abi3_src =
             \\#include "quicksilver_backend.h"
             \\static size_t dummy_err(char* buf, size_t cap) { if (buf && cap > 0) buf[0] = '\0'; return 0; }
             \\static const QsBackendVTable g_vt = {
             \\    .struct_size = sizeof(QsBackendVTable),
             \\    .kind = QS_BACKEND_CUDA,
-            \\    .name = "legacy_abi2_plugin",
-            \\    .version = "2.0.0",
+            \\    .name = "legacy_abi3_plugin",
+            \\    .version = "3.0.0",
             \\    .last_error = dummy_err,
             \\};
             \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
             \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
             \\    *out_vt = g_vt;
             \\    *out_written = sizeof(QsBackendVTable);
-            \\    *out_abi = 2;
+            \\    *out_abi = 3;
             \\    return 0;
             \\}
         ;
-        const abi2_path = try compileSharedC(allocator, &tmp, root, "pg_v1_legacy_abi2", abi2_src);
-        defer allocator.free(abi2_path);
+        const abi3_path = try compileSharedC(allocator, &tmp, root, "pg_v1_legacy_abi3", abi3_src);
+        defer allocator.free(abi3_path);
 
-        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPluginRecorded(abi2_path));
-        const abi2_diag = reg.lastDiscoveryError();
-        try std.testing.expect(std.mem.indexOf(u8, abi2_diag, "plugin_abi=2") != null);
-        try std.testing.expect(std.mem.indexOf(u8, abi2_diag, "host_abi=3") != null);
-        try std.testing.expect(std.mem.indexOf(u8, abi2_diag, "pg_v1_legacy_abi2") != null);
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPluginRecorded(abi3_path));
+        const abi3_diag = reg.lastDiscoveryError();
+        try std.testing.expect(std.mem.indexOf(u8, abi3_diag, "plugin_abi=3") != null);
+        try std.testing.expect(std.mem.indexOf(u8, abi3_diag, "host_abi=4") != null);
+        try std.testing.expect(std.mem.indexOf(u8, abi3_diag, "pg_v1_legacy_abi3") != null);
         try std.testing.expectEqual(cuda_loaded_before, reg.isDynamicallyLoaded(.cuda));
-        if (reg.loadedBackendName(.cuda)) |nm| try std.testing.expect(!std.mem.eql(u8, nm, "legacy_abi2_plugin"));
+        if (reg.loadedBackendName(.cuda)) |nm| try std.testing.expect(!std.mem.eql(u8, nm, "legacy_abi3_plugin"));
         reg.clearDiscoveryFailuresForTest();
 
         const bad_size_src =
@@ -2883,7 +2884,7 @@ test "plugin-vtable §5.1 B03 (B1): legacy 2-arg ABI-2 qs_backend_plugin_init is
 
     try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(legacy_path));
     try std.testing.expect(reg.hasLoadFailure(.metal));
-    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "ABI 2 plugin: rebuild against QS_BACKEND_ABI_VERSION 3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "ABI 2 plugin: rebuild against QS_BACKEND_ABI_VERSION 4") != null);
 
     // 2. Shared library with NEITHER `qs_backend_plugin_init_v3` nor `qs_backend_plugin_init`
     //    must keep existing `PluginLoadFailed` behavior (not `PluginAbiMismatch`).

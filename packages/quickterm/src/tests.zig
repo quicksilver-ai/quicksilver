@@ -5,7 +5,6 @@
 const std = @import("std");
 const qt = @import("quickterm");
 
-
 test "quickterm: renderChoices and readChoice support 2 sections, unavailable items, re-prompt, and non-TTY auto-select" {
     const gpa = std.testing.allocator;
 
@@ -82,6 +81,46 @@ test "quickterm: formatStatusLine prints chain, values count, and available vari
         "qsrv: device=apple-m5-ultra-512 backend=metal chain=metal/default -> metal/apple10 values=3; variants available: long-context (--variant long-context), low-mem (--variant low-mem)\n",
         aw.written(),
     );
+}
+
+test "quickterm: readChoiceOptional with null default rejects empty Enter and requires explicit number" {
+    const gpa = std.testing.allocator;
+    const rows = [_]qt.ChoiceItem{
+        .{ .label = "cuda/linux/x86_64", .detail = "no recipe (unsupported)", .selectable = true },
+        .{ .label = "cuda/linux/arm64", .detail = "no recipe (unsupported)", .selectable = true },
+    };
+    const notes = [_]qt.ChoiceItem{
+        .{ .label = "recipe: sm86-rtx-3090", .selectable = false, .unavailable_reason = "unsupported" },
+    };
+    const sections = [_]qt.ChoiceSection{
+        .{ .heading = "Unsupported targets", .items = &rows },
+        .{ .heading = "Recipes without OS/arch", .items = &notes },
+    };
+
+    // Non-TTY with null default fails closed instead of auto-selecting row 1.
+    {
+        var r = std.Io.Reader.fixed("");
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try std.testing.expectError(
+            error.InvalidDefault,
+            qt.readChoiceOptional(&r, &aw.writer, "Choose target", &sections, null, false),
+        );
+    }
+
+    // Empty Enter repeats the prompt and never selects a row; explicit "2" selects row 2.
+    {
+        var r = std.Io.Reader.fixed("\n\n2\n");
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        const sel = try qt.readChoiceOptional(&r, &aw.writer, "Choose target", &sections, null, true);
+        try std.testing.expectEqual(@as(usize, 0), sel.section_index);
+        try std.testing.expectEqual(@as(usize, 1), sel.item_index);
+        const out = aw.written();
+        try std.testing.expect(std.mem.indexOf(u8, out, "(default)") == null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "Pick [1-2]: ") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "Please enter a number between 1 and 2.\n") != null);
+    }
 }
 
 test "quickterm (#826 S1d golden): qpk backend menu and qsrv recipe menu share exact layout and canonical status-line format" {

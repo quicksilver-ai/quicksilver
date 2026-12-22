@@ -124,6 +124,10 @@ pub const VarId = enum(usize) {
 
     // ── qsrv CLI ─────────────────────────────────────────────────────────────
     qsrv_recipe = 21,
+
+    // ── Ephemeral child-env target OS/arch carry-through (qpk run) ───────────
+    qpk_target_os = 22,
+    qpk_target_arch = 23,
 };
 
 pub const VarSpec = struct {
@@ -392,6 +396,28 @@ pub const TABLE = [_]VarSpec{
         .consumer = "packages/quickserve/src/main.zig",
         .doc = "Forced recipe name for `qsrv` (same semantics as `--recipe`; CLI flag takes precedence).",
     },
+    .{
+        .id = .qpk_target_os,
+        .name = "QPK_TARGET_OS",
+        .kind = .path,
+        .direction = .read_export,
+        .images = .{ .qpk = true },
+        .default_path = null,
+        .grammar_hint = "target OS (`linux`, `macos`, `windows`)",
+        .consumer = "packages/quickpack/src/target_context.zig + declaration.zig",
+        .doc = "Target OS carried in the child environment by `qpk run` for a declared device so nested `qpk` calls keep the same target without re-prompting.",
+    },
+    .{
+        .id = .qpk_target_arch,
+        .name = "QPK_TARGET_ARCH",
+        .kind = .path,
+        .direction = .read_export,
+        .images = .{ .qpk = true },
+        .default_path = null,
+        .grammar_hint = "target CPU architecture (`x86_64`, `arm64`)",
+        .consumer = "packages/quickpack/src/target_context.zig + declaration.zig",
+        .doc = "Target CPU architecture carried in the child environment by `qpk run` for a declared device so nested `qpk` calls keep the same target without re-prompting.",
+    },
 };
 
 comptime {
@@ -564,6 +590,8 @@ pub const Config = struct {
     path: []const u8 = defaultValue(.path),
     quicksilver_lib: ?[]const u8 = defaultValue(.quicksilver_lib),
     qsrv_recipe: ?[]const u8 = defaultValue(.qsrv_recipe),
+    qpk_target_os: ?[]const u8 = defaultValue(.qpk_target_os),
+    qpk_target_arch: ?[]const u8 = defaultValue(.qpk_target_arch),
 
     /// Compile-time default config (equivalent to every variable unset or empty).
     pub const defaults: Config = .{};
@@ -668,6 +696,8 @@ pub const Config = struct {
             .quicksilver_lib => cfg.quicksilver_lib = parsed,
             .qpk_device_id, .qpk_endpoint, .quickpack_root, .qpk_runtime_lib, .qpk_output_keys => comptime unreachable,
             .qsrv_recipe => cfg.qsrv_recipe = parsed,
+            .qpk_target_os => cfg.qpk_target_os = parsed,
+            .qpk_target_arch => cfg.qpk_target_arch = parsed,
         }
     }
 
@@ -697,6 +727,8 @@ pub const Config = struct {
             .quicksilver_lib => self.quicksilver_lib,
             .qpk_device_id, .qpk_endpoint, .quickpack_root, .qpk_runtime_lib, .qpk_output_keys => comptime unreachable,
             .qsrv_recipe => self.qsrv_recipe,
+            .qpk_target_os => self.qpk_target_os,
+            .qpk_target_arch => self.qpk_target_arch,
         };
     }
 
@@ -727,6 +759,8 @@ pub const Config = struct {
             .quicksilver_lib => next.quicksilver_lib = val,
             .qpk_device_id, .qpk_endpoint, .quickpack_root, .qpk_runtime_lib, .qpk_output_keys => comptime unreachable,
             .qsrv_recipe => next.qsrv_recipe = val,
+            .qpk_target_os => next.qpk_target_os = val,
+            .qpk_target_arch => next.qpk_target_arch = val,
         }
         return next;
     }

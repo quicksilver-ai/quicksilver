@@ -107,7 +107,7 @@ static const LegacyVTable g_vt = {
     .version = "0.0.2",
 };
 /* Exact 2-argument ABI-2 signature from origin/main:include/quicksilver_backend.h.
- * If the ABI-3 host ever called this with 4 args (passing out_cap as arg 2), writing
+ * If the ABI-4 host ever called this with 4 args (passing out_cap as arg 2), writing
  * `*out_abi_version = 2` would dereference out_cap (~0x1c0) and SIGSEGV. */
 int qs_backend_plugin_init(const LegacyVTable **out_vtable, uint32_t *out_abi_version) {
     *out_vtable = &g_vt;

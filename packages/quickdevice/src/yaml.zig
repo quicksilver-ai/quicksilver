@@ -820,12 +820,11 @@ pub fn mergeDeclaredYaml(
 /// catalog `--device <id>`) onto `probed` through `mergeFrom` + `ScalarField` (#826).
 /// - An explicitly empty/unknown declared fixture (all scalar fields unset and all lists empty,
 ///   e.g. `fixtures/unknown.yaml`) returns a clone of `declared` without inheriting live GPU facts.
-/// - A cross-vendor or cross-OS declaration starts from a clean host-only baseline (preserving
-///   unoverridden host `os`/`os_version`/`arch`/`cpu_cores`) so host GPU features never leak
-///   onto a different vendor's declared device.
-/// - Same-platform declarations merge directly via `mergeFrom(allocator, probed, &ov, .declared)`,
-///   preserving live observed host facts and live `.host`/`.metal` attested feature origins in
-///   one single place.
+/// - Same-platform declarations merge via `mergeFrom` while clearing host `os`/`arch` so
+///   undeclared target OS/architecture values stay `.unknown` (`.missing`) and live
+///   `.host`/`.metal` attested feature origins are preserved in one single place.
+/// - Cross-vendor / cross-OS declarations start from an empty standalone profile so host
+///   OS/arch/CPU facts never leak onto a declared remote device.
 pub fn mergeDeclaredProfile(
     allocator: Allocator,
     probed: *const DeviceProfile,
@@ -898,35 +897,31 @@ pub fn mergeDeclaredProfile(
     const same_hw_platform = same_vendor and same_os;
 
     if (same_hw_platform) {
-        if (!declared_sets_identity) {
-            return mergeFrom(allocator, probed, &ov, .declared);
-        }
-        // Identity fields (classified by `prof.isIdentityField`) travel as one group: if the
-        // declared file sets any of them, drop all probed identity fields before applying the
-        // overlay so live and declared identities never mix.
         var base = try probed.clone(allocator);
         defer base.deinit(allocator);
-        if (declared.standalone) base.standalone = true;
-        inline for (std.enums.values(prof.ScalarField)) |idf| {
-            if (comptime prof.isIdentityField(idf)) {
-                try base.setField(allocator, idf, prof.canonicalUnset(idf), .missing);
+        if (declared_sets_identity) {
+            // Identity fields (classified by `prof.isIdentityField`) travel as one group: if the
+            // declared file sets any of them, drop all probed identity fields before applying the
+            // overlay so live and declared identities never mix.
+            if (declared.standalone) base.standalone = true;
+            inline for (std.enums.values(prof.ScalarField)) |idf| {
+                if (comptime prof.isIdentityField(idf)) {
+                    try base.setField(allocator, idf, prof.canonicalUnset(idf), .missing);
+                }
             }
         }
+        // A declared device never inherits the host's os or arch.
+        try base.setField(allocator, .os, prof.canonicalUnset(.os), .missing);
+        try base.setField(allocator, .arch, prof.canonicalUnset(.arch), .missing);
         return mergeFrom(allocator, &base, &ov, .declared);
     }
 
-    // Cross-vendor / cross-OS declaration: carry only host-level OS/arch/CPU facts as baseline.
+    // Cross-vendor / cross-OS declaration: never copy host os/arch or host OS/CPU facts.
     var host_base: DeviceProfile = .{
         .schema_version = probed.schema_version,
         .standalone = true,
     };
     defer host_base.deinit(allocator);
-    inline for (.{ prof.ScalarField.os, prof.ScalarField.os_version, prof.ScalarField.arch, prof.ScalarField.cpu_cores }) |hf| {
-        const horig = probed.getOrigin(hf);
-        if (horig != .missing) {
-            try host_base.setField(allocator, hf, probed.getField(hf), horig);
-        }
-    }
     return mergeFrom(allocator, &host_base, &ov, .declared);
 }
 

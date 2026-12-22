@@ -69,6 +69,8 @@ cat >"$work/device.yaml" <<'YAML'
 schema_version: 1
 device_id: s3-box
 vendor: apple
+os: macos
+arch: arm64
 endpoints: [cpu]
 overrides:
   QUICKSILVER_ENDPOINT: cpu
