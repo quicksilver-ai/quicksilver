@@ -928,7 +928,8 @@ pub const Manifest = struct {
         for (list.items) |existing| {
             if (std.mem.eql(u8, existing, canon)) return;
         }
-        try list.append(a, try a.dupe(u8, canon));
+        try list.ensureUnusedCapacity(a, 1);
+        list.appendAssumeCapacity(try a.dupe(u8, canon));
     }
 
     /// Collects the deduplicated, sorted canonical backend names declared by this
@@ -1948,8 +1949,9 @@ pub const LockEntry = struct {
             for (edges_d.items) |*ed| ed.deinit(a);
             edges_d.deinit(a);
         }
+        try edges_d.ensureTotalCapacity(a, self.edges.items.len);
         for (self.edges.items) |*ed| {
-            try edges_d.append(a, try ed.clone(a));
+            edges_d.appendAssumeCapacity(try ed.clone(a));
         }
         return .{
             .name = name_d,
@@ -2495,7 +2497,8 @@ pub fn appendUniqueOwnedStr(a: Allocator, list: *std.ArrayListUnmanaged([]u8), v
     for (list.items) |existing| {
         if (std.mem.eql(u8, existing, value)) return;
     }
-    try list.append(a, try a.dupe(u8, value));
+    try list.ensureUnusedCapacity(a, 1);
+    list.appendAssumeCapacity(try a.dupe(u8, value));
 }
 
 pub fn sortOwnedStrings(items: [][]u8) void {
@@ -2976,8 +2979,10 @@ pub const LockSection = struct {
         var out = try initCopy(a, self.key, self.backend, self.os, self.arch);
         out.resolution = self.resolution;
         errdefer out.deinit(a);
-        for (self.provided_backends.items) |b| try out.provided_backends.append(a, try a.dupe(u8, b));
-        for (self.entries.items) |*e| try out.entries.append(a, try e.clone(a));
+        try out.provided_backends.ensureTotalCapacity(a, self.provided_backends.items.len);
+        for (self.provided_backends.items) |b| out.provided_backends.appendAssumeCapacity(try a.dupe(u8, b));
+        try out.entries.ensureTotalCapacity(a, self.entries.items.len);
+        for (self.entries.items) |*e| out.entries.appendAssumeCapacity(try e.clone(a));
         return out;
     }
 
@@ -3177,14 +3182,17 @@ pub const Lockfile = struct {
         out.resolution = self.resolution;
         out.legacy_version = self.legacy_version;
         out.earlier_v4_dropped_sections = self.earlier_v4_dropped_sections;
+        try out.earlier_v4_dropped_triples.ensureTotalCapacity(a, self.earlier_v4_dropped_triples.items.len);
         for (self.earlier_v4_dropped_triples.items) |t| {
-            try out.earlier_v4_dropped_triples.append(a, try a.dupe(u8, t));
+            out.earlier_v4_dropped_triples.appendAssumeCapacity(try a.dupe(u8, t));
         }
+        try out.sections.ensureTotalCapacity(a, self.sections.items.len);
         for (self.sections.items) |*s| {
-            try out.sections.append(a, try s.clone(a));
+            out.sections.appendAssumeCapacity(try s.clone(a));
         }
+        try out.entries.ensureTotalCapacity(a, self.entries.items.len);
         for (self.entries.items) |*e| {
-            try out.entries.append(a, try e.clone(a));
+            out.entries.appendAssumeCapacity(try e.clone(a));
         }
         return out;
     }
@@ -3689,4 +3697,144 @@ test "DepKind.SECTION_KEYS drives manifest sections and fromString" {
     try std.testing.expectEqual(@as(usize, 1), dep_m.deps.items.len);
     try std.testing.expectEqual(DepKind.asset, dep_m.deps.items[0].kind);
     try std.testing.expect(DepKind.fromString("dependencies") == null);
+}
+
+const test_oom_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const test_oom_base_id = BASE_INPUTS_PREFIX ++ test_oom_sha;
+const test_oom_lock_yaml =
+    \\version: 4
+    \\sections:
+    \\  metal/macos/arm64:
+    \\    backend: metal
+    \\    os: macos
+    \\    arch: arm64
+    \\    provided_backends:
+    \\      - cpu
+    \\      - metal
+    \\    resolution: null
+    \\    packages:
+    \\      parent_a:
+    \\        kind: libs
+    \\        source: path
+    \\        resolved: path:upstream/parent_a
+    \\        base_identity_sha256: "
+++ test_oom_base_id ++
+    \\"
+    \\        install_path: .quickpack/libs/parent_a
+    \\        sha256: "sha256-tree-v2:
+++ test_oom_sha ++
+    \\"
+    \\        edges:
+    \\          - from: "root:app"
+    \\            want: head
+    \\      demo:
+    \\        kind: libs
+    \\        source: path
+    \\        resolved: path:upstream
+    \\        base_identity_sha256: "
+++ test_oom_base_id ++
+    \\"
+    \\        install_path: .quickpack/libs/demo
+    \\        sha256: "sha256-tree-v2:
+++ test_oom_sha ++
+    \\"
+    \\        edges:
+    \\          - from: "root:app"
+    \\            want: head
+    \\          - from: "parent_a"
+    \\            want: "^1.0.0"
+    \\
+;
+
+fn populateTestOomLockFixture(gpa: Allocator, lf: *Lockfile) !void {
+    try lf.earlier_v4_dropped_triples.append(gpa, try gpa.dupe(u8, "cuda/linux/x86_64"));
+    try lf.entries.append(gpa, try lf.sections.items[0].entries.items[0].clone(gpa));
+    try lf.entries.append(gpa, try lf.sections.items[0].entries.items[1].clone(gpa));
+}
+
+test "#962: LockEntry.clone is OOM-safe" {
+    const gpa = std.testing.allocator;
+    var lf = try Lockfile.decodeForReader(gpa, test_oom_lock_yaml);
+    defer lf.deinit();
+    try populateTestOomLockFixture(gpa, &lf);
+    const Helpers = struct {
+        fn cloneEntry(a: Allocator, entry: *const LockEntry) !void {
+            var c = try entry.clone(a);
+            c.deinit(a);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(gpa, Helpers.cloneEntry, .{&lf.sections.items[0].entries.items[1]});
+}
+
+test "#962: LockSection.clone is OOM-safe" {
+    const gpa = std.testing.allocator;
+    var lf = try Lockfile.decodeForReader(gpa, test_oom_lock_yaml);
+    defer lf.deinit();
+    try populateTestOomLockFixture(gpa, &lf);
+    const Helpers = struct {
+        fn cloneSection(a: Allocator, sec: *const LockSection) !void {
+            var c = try sec.clone(a);
+            c.deinit(a);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(gpa, Helpers.cloneSection, .{&lf.sections.items[0]});
+}
+
+test "#962: Lockfile.clone is OOM-safe" {
+    const gpa = std.testing.allocator;
+    var lf = try Lockfile.decodeForReader(gpa, test_oom_lock_yaml);
+    defer lf.deinit();
+    try populateTestOomLockFixture(gpa, &lf);
+    const Helpers = struct {
+        fn cloneLockfile(a: Allocator, src: *const Lockfile) !void {
+            var c = try src.clone(a);
+            c.deinit();
+        }
+    };
+    try std.testing.checkAllAllocationFailures(gpa, Helpers.cloneLockfile, .{&lf});
+}
+
+test "#962: appendUniqueOwnedStr is OOM-safe" {
+    const gpa = std.testing.allocator;
+    const Helpers = struct {
+        fn appendStr(a: Allocator) !void {
+            var list: std.ArrayListUnmanaged([]u8) = .empty;
+            defer {
+                for (list.items) |s| a.free(s);
+                list.deinit(a);
+            }
+            try appendUniqueOwnedStr(a, &list, "alpha");
+            try appendUniqueOwnedStr(a, &list, "beta");
+            try appendUniqueOwnedStr(a, &list, "gamma");
+        }
+    };
+    try std.testing.checkAllAllocationFailures(gpa, Helpers.appendStr, .{});
+}
+
+test "#962: appendCanonicalBackendUnique via providedBackendsAlloc is OOM-safe" {
+    const gpa = std.testing.allocator;
+    var m = try Manifest.parseFromYaml(gpa,
+        \\package:
+        \\  name: oom-app
+        \\  version: 0.1.0
+        \\entrypoints:
+        \\  metal:
+        \\    library: lib/m.dylib
+        \\  cuda:
+        \\    library: lib/c.so
+        \\  cpu:
+        \\    library: lib/cpu.so
+        \\
+    );
+    defer m.deinit();
+    const Helpers = struct {
+        fn providedBackends(a: Allocator, man: *const Manifest) !void {
+            const list = try man.providedBackendsAlloc(a);
+            defer {
+                for (list) |item| a.free(item);
+                if (list.len > 0) a.free(list);
+            }
+        }
+    };
+    try std.testing.checkAllAllocationFailures(gpa, Helpers.providedBackends, .{&m});
 }

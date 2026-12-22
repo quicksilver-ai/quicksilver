@@ -2814,8 +2814,7 @@ fn cmdSkillInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
 fn cmdClean(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     _ = parsed;
-    var gen = try fetcher.openGeneration(ctx.gpa, ctx.io);
-    defer gen.deinit();
+    try fetcher.prepareClean(ctx.gpa, ctx.io);
     try std.Io.Dir.cwd().deleteTree(ctx.io, manifest.STORE_DIR);
     std.debug.print("qpk: removed '{s}/'\n", .{manifest.STORE_DIR});
 }

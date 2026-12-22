@@ -10427,6 +10427,46 @@ test "quickpack.license (R2): Rust crate with LICENSE + LICENSE-MIT + LICENSE-AP
     try std.testing.expect(std.mem.indexOf(u8, bad_rep.block_reason.?, "could not be parsed") != null);
 }
 
+test "#966: prepareClean refuses symlinked .quickpack before touching journal, and discards stuck pending journal on real store" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const old_cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(old_cwd);
+    const old_cwd_z = try alloc.dupeSentinel(u8, old_cwd, 0);
+    defer alloc.free(old_cwd_z);
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(tmp_abs);
+    const tmp_abs_z = try alloc.dupeSentinel(u8, tmp_abs, 0);
+    defer alloc.free(tmp_abs_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(tmp_abs_z.ptr));
+    defer _ = std.c.chdir(old_cwd_z.ptr);
+
+    try cwd.createDirPath(io, ".qpk-history");
+    try cwd.createDirPath(io, ".quickpack-real");
+    try cwd.writeFile(io, .{ .sub_path = ".qpk-history/pending", .data = "version: 99\n" });
+    try cwd.writeFile(io, .{ .sub_path = ".qpk-history/journal", .data = "v1\nstage=.qpk-history/missing\ninode=1\n" });
+
+    // 1. Symlinked `.quickpack`: prepareClean MUST fail closed BEFORE deleting `.qpk-history/pending` or `journal`.
+    try cwd.symLink(io, ".quickpack-real", ".quickpack", .{ .is_directory = true });
+    try std.testing.expectError(error.RecoveryRequired, fetcher.prepareClean(alloc, io));
+    const pend_st = try fsopen.statOptional(alloc, fsopen.CWD, ".qpk-history/pending", .{ .source = .project, .max_bytes = 0 }, .file);
+    try std.testing.expect(pend_st != null);
+    const jour_st = try fsopen.statOptional(alloc, fsopen.CWD, ".qpk-history/journal", .{ .source = .project, .max_bytes = 0 }, .file);
+    try std.testing.expect(jour_st != null);
+
+    // 2. Real `.quickpack` directory: prepareClean discards stuck pending/journal cleanly.
+    try cwd.deleteFile(io, ".quickpack");
+    try cwd.rename(".quickpack-real", cwd, ".quickpack", io);
+    try fetcher.prepareClean(alloc, io);
+    try std.testing.expect((try fsopen.statOptional(alloc, fsopen.CWD, ".qpk-history/pending", .{ .source = .project, .max_bytes = 0 }, .file)) == null);
+    try std.testing.expect((try fsopen.statOptional(alloc, fsopen.CWD, ".qpk-history/journal", .{ .source = .project, .max_bytes = 0 }, .file)) == null);
+}
+
 test {
     std.testing.refAllDecls(scanner);
     std.testing.refAllDecls(semver);
