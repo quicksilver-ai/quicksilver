@@ -1,6 +1,6 @@
 # Project-local dependency graphs
 
-**Status:** user guide for quicksilver-ai/quicksilver main, checked against ad28b44c on 2026-12-21 (the partial-install batch sentence against c0412d31 on 2026-12-22). "We" is the Quicksilver maintainers. We checked the `request_sha256` sentences against 275fca6e on 2026-12-22.
+**Status:** user guide for quicksilver-ai/quicksilver main, checked against ad28b44c on 2026-12-21 (the partial-install batch sentence against c0412d31 on 2026-12-22). "We" is the Quicksilver maintainers. We checked the `request_sha256` sentences against 275fca6e on 2026-12-22. We checked the license policy digest sentence against da63d42b on 2026-12-22.
 
 Quickpack installs a project's dependencies into a flat store under `.quickpack/`, with one folder per package kind. Requesters that agree on a version share one package directory. A second version gets a sibling directory with a suffixed name. This page explains how qpk shares and names these directories, how to inspect the graph, and how partial installs behave.
 
@@ -45,7 +45,7 @@ The graph walk keeps its own stack, so graph depth has no fixed limit. A lock fi
 
 Run `qpk install ../math ../codec` to add both local sources in one [generation](QUICKPACK-DESIGN.md#terms). A missing source stops the batch. [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#fetch-scan-and-build) says which commands apply the license policy. A Git branch, tag or range inside these sources must already be in the lock. Otherwise the install fails with `UnboundEdge`. Use `qpk add ../codec --name codec_v2` for a second source with the same inferred name.
 
-A named install keeps the slots that untouched project roots reach. Reinstalling a parent reuses compatible shared children, even when only a suffixed slot remains. Each root edge in the lock stores `request_sha256`, the digest of that root's request in the manifest. The digest also covers the project's license policy (`Manifest.requestViewForDep` in `manifest.zig`), so a policy change makes every root edge stale.
+A named install keeps the slots that untouched project roots reach. Reinstalling a parent reuses compatible shared children, even when only a suffixed slot remains. Each root edge in the lock stores `request_sha256`, the digest of that root's request in the manifest. The digest also covers the project's license policy (`Manifest.requestViewForDep` in [manifest.zig](../packages/quickpack/src/manifest.zig)), so a policy change makes the `request_sha256` of every root edge differ from the manifest.
 
 An unfiltered `qpk install` on a partial lock completes it. It writes the section's `resolution` fingerprint only when the `request_sha256` of every root edge matches the manifest. Frozen and offline installs check that fingerprint ([the lock](QUICKPACK-DESIGN.md#the-lock)). After a manifest change, run `qpk lock` or `qpk update`.
 
