@@ -303,6 +303,7 @@ int32_t      qd_batch_pool_pack_trees(
     size_t               out_cap,
     QdPackedBatchInfo*   out_info
 );
+/* Callers must copy slot_handle and round from QdPackedBatchInfo into verify_res before calling. */
 int32_t      qd_batch_pool_commit_slot(
     QdBatchPool*          pool,
     const QdVerifyResult* verify_res,

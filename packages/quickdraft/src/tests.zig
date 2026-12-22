@@ -972,3 +972,116 @@ test "quickdraft.tree: buildCausalMaskBitset and buildAncestorPaths reject overf
     try tree.buildAncestorPaths(&four_paths, 2);
     try std.testing.expectEqualSlices(i32, &.{ 0, 0, 0, 1 }, &four_paths);
 }
+
+test "quickdraft.pool: packTrees refuses kv_pos + depth i32 overflow without mutating slots (Zig & C ABI)" {
+    // 1. Zig API: kv_pos = INT32_MAX with 2-node tree (depth 1) and kv_pos = 2^31 with 1-node tree.
+    const pool = try qd.BatchDraftPool.create(std.testing.allocator, 8);
+    defer pool.destroy();
+    const h_ok = try pool.registerSlot(10, 32, 1, .ngram);
+    const h_max = try pool.registerSlot(std.math.maxInt(i32), 32, 2, .ngram);
+    const h_hi = try pool.registerSlot(@as(u32, std.math.maxInt(i32)) + 1, 32, 3, .ngram);
+    const h_fit = try pool.registerSlot(std.math.maxInt(i32) - 1, 32, 4, .ngram);
+
+    var t1 = qd.TreeDraft.initRoot(10);
+    var t2 = qd.TreeDraft.initRoot(20);
+    _ = try t2.addChild(0, 21, 0.9); // max_depth = 1
+    var t3 = qd.TreeDraft.initRoot(30);
+    const c1 = try t3.addChild(0, 31, 0.9);
+    _ = try t3.addChild(c1, 32, 0.8); // max_depth = 2
+
+    var toks: [16]i32 = undefined;
+    var pos: [16]i32 = undefined;
+    var par: [16]i32 = undefined;
+
+    // Single slot at INT32_MAX with depth-1 tree -> InvalidShape, slot stays .ready with active_round == 0.
+    try std.testing.expectError(
+        qd.DrafterError.InvalidShape,
+        pool.packTrees(&.{h_max}, &.{&t2}, false, &toks, &pos, &par),
+    );
+    try std.testing.expectEqual(qd.SlotState.ready, pool.slotState(h_max).?.state);
+    try std.testing.expectEqual(@as(u32, 0), pool.slotState(h_max).?.active_round);
+
+    // Multi-slot batch [h_ok, h_max] (padded) -> InvalidShape, zero partial mutation on h_ok or h_max.
+    try std.testing.expectError(
+        qd.DrafterError.InvalidShape,
+        pool.packTrees(&.{ h_ok, h_max }, &.{ &t3, &t2 }, true, &toks, &pos, &par),
+    );
+    try std.testing.expectEqual(qd.SlotState.ready, pool.slotState(h_ok).?.state);
+    try std.testing.expectEqual(@as(u32, 0), pool.slotState(h_ok).?.active_round);
+    try std.testing.expectEqual(qd.SlotState.ready, pool.slotState(h_max).?.state);
+    try std.testing.expectEqual(@as(u32, 0), pool.slotState(h_max).?.active_round);
+
+    // kv_pos = 2^31 (cannot fit in i32 even at depth 0) -> InvalidShape, slot stays .ready.
+    try std.testing.expectError(
+        qd.DrafterError.InvalidShape,
+        pool.packTrees(&.{h_hi}, &.{&t1}, false, &toks, &pos, &par),
+    );
+    try std.testing.expectEqual(qd.SlotState.ready, pool.slotState(h_hi).?.state);
+    try std.testing.expectEqual(@as(u32, 0), pool.slotState(h_hi).?.active_round);
+
+    // Exact boundary control: kv_pos = INT32_MAX - 1 with depth-1 tree (padded to width 3) succeeds.
+    const packed_ok = try pool.packTrees(&.{ h_ok, h_fit }, &.{ &t3, &t2 }, true, &toks, &pos, &par);
+    try std.testing.expectEqual(@as(usize, 2), packed_ok.slot_count);
+    try std.testing.expectEqual(@as(i32, std.math.maxInt(i32) - 1), pos[3]);
+    try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), pos[4]);
+    try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), pos[5]); // pad_pos = base_pos + max_depth
+
+    // 2. C ABI: register at INT32_MAX and 2^31 -> QD_ERR_INVALID_SHAPE, slot remains .ready.
+    const c = qd.c_abi;
+    const cpool = c.qd_batch_pool_create(4) orelse return error.UnexpectedNull;
+    defer c.qd_batch_pool_destroy(cpool);
+
+    const ct1 = c.qd_tree_create() orelse return error.UnexpectedNull;
+    defer c.qd_tree_destroy(ct1);
+    try std.testing.expectEqual(c.QD_OK, c.qd_tree_reset(ct1, 10));
+
+    const ct2 = c.qd_tree_create() orelse return error.UnexpectedNull;
+    defer c.qd_tree_destroy(ct2);
+    try std.testing.expectEqual(c.QD_OK, c.qd_tree_reset(ct2, 20));
+    var ch: u16 = 0;
+    try std.testing.expectEqual(c.QD_OK, c.qd_tree_add_child(ct2, 0, 21, 0.9, &ch));
+
+    var ch_max: u64 = c.QD_HANDLE_INVALID;
+    const cfg_max = c.QdSlotConfig{
+        .initial_kv_pos = std.math.maxInt(i32),
+        .max_new_tokens = 32,
+        .anchor_token = 20,
+        .drafter_kind = 2, // ngram
+    };
+    try std.testing.expectEqual(c.QD_OK, c.qd_batch_pool_register_slot(cpool, &cfg_max, &ch_max));
+
+    var ch_hi: u64 = c.QD_HANDLE_INVALID;
+    const cfg_hi = c.QdSlotConfig{
+        .initial_kv_pos = @as(u32, std.math.maxInt(i32)) + 1,
+        .max_new_tokens = 32,
+        .anchor_token = 10,
+        .drafter_kind = 2, // ngram
+    };
+    try std.testing.expectEqual(c.QD_OK, c.qd_batch_pool_register_slot(cpool, &cfg_hi, &ch_hi));
+
+    var p_off: [1]u32 = undefined;
+    var p_wid: [1]u16 = undefined;
+    var p_info: c.QdPackedBatchInfo = .{};
+
+    // INT32_MAX + depth 1 -> QD_ERR_INVALID_SHAPE and non-empty qd_last_error.
+    try std.testing.expectEqual(
+        c.QD_ERR_INVALID_SHAPE,
+        c.qd_batch_pool_pack_trees(cpool, &[_]u64{ch_max}, &[_]?*const c.QdTree{ct2}, 1, false, &toks, &pos, &par, &p_off, &p_wid, toks.len, &p_info),
+    );
+    try std.testing.expect(std.mem.span(c.qd_last_error()).len > 0);
+
+    // 2^31 + depth 0 -> QD_ERR_INVALID_SHAPE.
+    try std.testing.expectEqual(
+        c.QD_ERR_INVALID_SHAPE,
+        c.qd_batch_pool_pack_trees(cpool, &[_]u64{ch_hi}, &[_]?*const c.QdTree{ct1}, 1, false, &toks, &pos, &par, &p_off, &p_wid, toks.len, &p_info),
+    );
+    try std.testing.expect(std.mem.span(c.qd_last_error()).len > 0);
+
+    // Slot ch_max is still .ready (round 1): packing a depth-0 tree (INT32_MAX + 0) succeeds.
+    try std.testing.expectEqual(
+        c.QD_OK,
+        c.qd_batch_pool_pack_trees(cpool, &[_]u64{ch_max}, &[_]?*const c.QdTree{ct1}, 1, false, &toks, &pos, &par, &p_off, &p_wid, toks.len, &p_info),
+    );
+    try std.testing.expectEqual(@as(u32, 1), p_info.slot_rounds[0]);
+    try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), pos[0]);
+}

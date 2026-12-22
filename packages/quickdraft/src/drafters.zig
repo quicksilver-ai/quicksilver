@@ -1057,13 +1057,18 @@ pub const BatchDraftPool = struct {
         }
 
         var resolved: [MAX_POOL_SLOTS]*PoolSlot = undefined;
-        for (slot_handles, 0..) |h, i| {
+        for (slot_handles, trees, 0..) |h, t, i| {
             for (slot_handles[0..i]) |prev| {
                 if (Handle.eql(prev, h)) return DrafterError.InvalidState;
             }
             const s = self.slots.resolve(h) orelse return DrafterError.StaleSlot;
             if (s.state != .ready) return DrafterError.InvalidState;
             if (s.round_issuer.exhausted) return DrafterError.InvalidState;
+            const base_pos = std.math.cast(i32, s.kv_pos) orelse return DrafterError.InvalidShape;
+            _ = std.math.add(i32, base_pos, @as(i32, t.max_depth)) catch return DrafterError.InvalidShape;
+            for (t.nodes[0..t.len]) |nd| {
+                _ = std.math.add(i32, base_pos, @as(i32, nd.depth)) catch return DrafterError.InvalidShape;
+            }
             resolved[i] = s;
         }
 
@@ -1197,6 +1202,9 @@ pub const BatchDraftPool = struct {
     /// Validate-then-mutate batch commit: pairs each `verify_res` entry to its `packed_batch`
     /// slot by `(Handle, round)`, validates every slot first (zero partial mutation on failure),
     /// and commits all slots into `out_kv_ops` in `packed_batch` order.
+    /// If any slot was removed via `removeSlot` between pack and commit, the entire batch fails
+    /// with `DrafterError.StaleSlot` and the remaining live slots stay `.packed` so the caller
+    /// can commit them individually via `commitSingleSlot`.
     pub fn unpackAndCommit(
         self: *BatchDraftPool,
         packed_batch: *const PackedDraftBatch,
