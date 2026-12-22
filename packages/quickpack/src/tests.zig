@@ -2730,7 +2730,7 @@ test "quickpack.device: quickdevice.yaml capability schema, attested features, a
         const qd = @import("quickdevice");
         const yaml_text = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, qd_path, alloc, .limited(64 * 1024));
         defer alloc.free(yaml_text);
-        var dp = try qd.parseProfileYaml(alloc, yaml_text);
+        var dp = try qd.parseCompleteProfile(alloc, yaml_text, null);
         defer dp.deinit(alloc);
 
         var m5_info: qd.probe.QdObservation = .{

@@ -434,18 +434,20 @@ with open(os.path.join(p620_dir, 'quickpack.yaml'), 'w') as fh:
     fh.write('package:\n  name: p620\n  version: 0.1.0\n')
 key_re = re.compile(r"\(key '([^']+)'\):\s*([^\n]+)")
 
-refusal_cases = [
-    ('alias_id', 'id: apple-m5\nendpoints: [metal]\n', 'id', ['device_id']),
-    ('alias_model', 'model: "Apple M5"\nendpoints: [metal]\n', 'model', ['chip']),
-    ('alias_family', 'family: apple10\nendpoints: [metal]\n', 'family', ['gpu_family']),
-    ('alias_cores', 'cores: 40\nendpoints: [metal]\n', 'cores', ['gpu_cores']),
-    ('alias_memory_gb', 'memory_gb: 64\nendpoints: [metal]\n', 'memory_gb', ['vram_gb']),
-    ('alias_vram_gib', 'vram_gib: 64\nendpoints: [metal]\n', 'vram_gib', ['vram_gb']),
-    ('alias_memory_gib', 'memory_gib: 64\nendpoints: [metal]\n', 'memory_gib', ['vram_gb']),
-    ('alias_total_gb', 'total_gb: 64\nendpoints: [metal]\n', 'total_gb', ['vram_gb']),
-    ('alias_supported_endpoints', 'supported_endpoints: [metal]\n', 'supported_endpoints', ['endpoints']),
-    ('alias_endpoint', 'endpoint: metal\nendpoints: [metal]\n', 'endpoint', ['endpoints']),
-    ('alias_default_endpoint', 'default_endpoint: metal\nendpoints: [metal]\n', 'default_endpoint', ['endpoints']),
+# #866: derive retired-alias refusal cases directly from yaml.zig's single RETIRED_ALIASES table.
+yaml_src_path = os.path.join(repo, 'packages', 'quickdevice', 'src', 'yaml.zig')
+with open(yaml_src_path, 'r') as fh:
+    yaml_src = fh.read()
+retired_block = re.search(r'const RETIRED_ALIASES = \[_\]RetiredAlias\{(.*?)\n\};', yaml_src, re.S)
+assert retired_block is not None, 'RETIRED_ALIASES table not found in packages/quickdevice/src/yaml.zig'
+retired_entries = re.findall(r'\.alias\s*=\s*"([^"]+)"\s*,\s*\.guidance\s*=\s*"([^"]+)"', retired_block.group(1))
+assert len(retired_entries) >= 11, ('unexpected RETIRED_ALIASES count', retired_entries)
+retired_alias_cases = [
+    (f'alias_{alias}', f'{alias}: x\nendpoints: [metal]\n', alias, [guidance])
+    for alias, guidance in retired_entries
+]
+
+refusal_cases = retired_alias_cases + [
     ('map_endpoints', 'endpoints:\n  metal: true\n', 'endpoints', ['list']),
     ('map_features', 'endpoints: [metal]\nfeatures:\n  nax: true\n', 'features', ['list']),
     ('map_tags', 'endpoints: [metal]\ntags:\n  fast: true\n', 'tags', ['list']),
@@ -509,6 +511,28 @@ for idx, (slug, text) in enumerate([
     assert p_qpk.returncode == 0, (slug, 'qpk failed', p_qpk.stdout, p_qpk.stderr)
     qd_obj = json.loads(p_qd.stdout)
     assert qd_obj['device_id'] == 'parity-dev' and qd_obj['vendor'] == 'apple' and qd_obj['endpoints'] == ['metal'], (slug, qd_obj)
+
+# #866: `quickdevice declare --file` refuses overlay keys and retired aliases with the exact
+# same `(key '...')` diagnostic as `show --file` and leaves the existing file untouched.
+for slug, bad_text, want_key, want_tok in [
+    ('decl_overlay_key', 'schema_version: 1\nendpoints: [metal]\nadd_features: [nax_int8]\n', 'add_features', 'overlay'),
+    ('decl_retired_alias', 'schema_version: 1\nid: apple-m5\nendpoints: [metal]\n', 'id', 'device_id'),
+]:
+    fpath = os.path.join(p620_dir, f'{slug}.yaml')
+    with open(fpath, 'w') as fh:
+        fh.write(bad_text)
+    p_show = subprocess.run([qd_bin, 'show', '--file', fpath], cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=5)
+    p_decl = subprocess.run([qd_bin, 'declare', '--file', fpath, '--no-metal', '--tag', 'extra'], cwd=p620_dir, env=clean_env, capture_output=True, text=True, timeout=5)
+    out_show = p_show.stdout + p_show.stderr
+    out_decl = p_decl.stdout + p_decl.stderr
+    assert p_show.returncode != 0 and p_decl.returncode != 0, (slug, p_show.returncode, p_decl.returncode, out_decl)
+    m_show = key_re.search(out_show)
+    m_decl = key_re.search(out_decl)
+    assert m_show is not None and m_decl is not None, (slug, out_show, out_decl)
+    assert m_show.group(1) == m_decl.group(1) == want_key, (slug, m_show.group(1), m_decl.group(1))
+    assert m_show.group(2) == m_decl.group(2) and want_tok in m_decl.group(2), (slug, m_show.group(2), m_decl.group(2))
+    with open(fpath, 'r') as fh:
+        assert fh.read() == bad_text, (slug, 'declare modified refused file')
 
 # #620 Test 5: `quickdevice declare` refuses invalid endpoints/override keys before writing.
 for slug, extra_args in [
