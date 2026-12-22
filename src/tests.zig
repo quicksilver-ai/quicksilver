@@ -1111,6 +1111,102 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
     try std.testing.expectEqual(@as(usize, 0x710), @intFromPtr(ck.raw));
     try std.testing.expectEqual(@as(u32, 0), ck.warp_size);
     try std.testing.expectEqual(@as(?u32, null), ck.static_tg_memory_bytes);
+    try std.testing.expectEqual(@as(?u32, null), ck.written_slots);
+}
+
+test "backend ABI v4 (#1082): written_slots and has_written_slots roundtrip through both kernel_compile and kernel_compile_fc adapters" {
+    const reg = qs.BackendRegistry;
+    const hal = qs.backend;
+    defer reg.registerCBridgeForTest(.hip, null);
+
+    const Harness = struct {
+        var next_ws: ?u32 = null;
+        var released: usize = 0;
+
+        fn compile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!hal.CompiledKernel {
+            return .{
+                .raw = @ptrFromInt(0x810),
+                .max_threads_per_block = 512,
+                .warp_size = 32,
+                .static_tg_memory_bytes = null,
+                .written_slots = next_ws,
+            };
+        }
+        fn compileFc(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode, _: *const hal.FnConstants) qs.Error!hal.CompiledKernel {
+            return .{
+                .raw = @ptrFromInt(0x820),
+                .max_threads_per_block = 512,
+                .warp_size = 32,
+                .static_tg_memory_bytes = null,
+                .written_slots = next_ws,
+            };
+        }
+        fn kernelRelease(_: *anyopaque) void {
+            released += 1;
+        }
+        fn badFlagCompile(_: ?*anyopaque, _: u8, _: ?[*]const u8, _: usize, _: ?[*:0]const u8, _: i32, out_k_opt: ?*reg.QsBackendCompiledKernel) callconv(.c) c_int {
+            const out_k = out_k_opt orelse return -1;
+            out_k.* = .{ .raw = @ptrFromInt(0x830), .max_threads_per_block = 256, .warp_size = 32, .written_slots = 0b1, .has_written_slots = 2 };
+            return 0;
+        }
+        fn badFlagCompileFc(_: ?*anyopaque, _: u8, _: ?[*]const u8, _: usize, _: ?[*:0]const u8, _: i32, _: ?[*]const reg.QsBackendFnConstant, _: u32, out_k_opt: ?*reg.QsBackendCompiledKernel) callconv(.c) c_int {
+            const out_k = out_k_opt orelse return -1;
+            out_k.* = .{ .raw = @ptrFromInt(0x840), .max_threads_per_block = 256, .warp_size = 32, .written_slots = 0b1, .has_written_slots = 9 };
+            return 0;
+        }
+
+        const base_vt: hal.VTable = blk: {
+            var v = hal.stubVTable(.hip);
+            v.kernelCompile = compile;
+            v.kernelCompileFc = compileFc;
+            v.kernelRelease = kernelRelease;
+            break :blk v;
+        };
+    };
+
+    const exported = reg.exportZigVTable(&Harness.base_vt, "4.0.0");
+    reg.registerCBridgeForTest(.hip, &exported);
+    const dyn_vt = try hal.getVTable(.hip);
+    var fc: hal.FnConstants = .{};
+    try fc.putBool(0, true);
+
+    // 1. null -> has_written_slots=0 -> null across both compile and compileFc.
+    Harness.next_ws = null;
+    {
+        const ck1 = try dyn_vt.kernelCompile(@ptrFromInt(0x1), .msl, "s", "k", .fast);
+        try std.testing.expectEqual(@as(?u32, null), ck1.written_slots);
+        const ck2 = try dyn_vt.kernelCompileFc.?(@ptrFromInt(0x1), .msl, "s", "k", .fast, &fc);
+        try std.testing.expectEqual(@as(?u32, null), ck2.written_slots);
+    }
+
+    // 2. 0 -> has_written_slots=1, written_slots=0 (distinct from null!) across both adapters.
+    Harness.next_ws = 0;
+    {
+        const ck1 = try dyn_vt.kernelCompile(@ptrFromInt(0x1), .msl, "s", "k", .fast);
+        try std.testing.expectEqual(@as(?u32, 0), ck1.written_slots);
+        const ck2 = try dyn_vt.kernelCompileFc.?(@ptrFromInt(0x1), .msl, "s", "k", .fast, &fc);
+        try std.testing.expectEqual(@as(?u32, 0), ck2.written_slots);
+    }
+
+    // 3. Non-zero bitmask (0b1010) roundtrips intact across both adapters.
+    Harness.next_ws = 0b1010;
+    {
+        const ck1 = try dyn_vt.kernelCompile(@ptrFromInt(0x1), .msl, "s", "k", .fast);
+        try std.testing.expectEqual(@as(?u32, 0b1010), ck1.written_slots);
+        const ck2 = try dyn_vt.kernelCompileFc.?(@ptrFromInt(0x1), .msl, "s", "k", .fast, &fc);
+        try std.testing.expectEqual(@as(?u32, 0b1010), ck2.written_slots);
+    }
+
+    // 4. Invalid has_written_slots (> 1) fails closed with PluginAbiMismatch and releases kernel handle.
+    Harness.released = 0;
+    var bad_c = exported;
+    bad_c.kernel_compile = Harness.badFlagCompile;
+    bad_c.kernel_compile_fc = Harness.badFlagCompileFc;
+    reg.registerCBridgeForTest(.hip, &bad_c);
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, dyn_vt.kernelCompile(@ptrFromInt(0x1), .msl, "s", "k", .fast));
+    try std.testing.expectEqual(@as(usize, 1), Harness.released);
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, dyn_vt.kernelCompileFc.?(@ptrFromInt(0x1), .msl, "s", "k", .fast, &fc));
+    try std.testing.expectEqual(@as(usize, 2), Harness.released);
 }
 
 test "VL-E1 R12: backend discovery records failed plugin loads and refuses silent fallback" {

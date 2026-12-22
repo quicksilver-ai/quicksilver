@@ -1,4 +1,4 @@
-//! Dynamic Backend Extension Registry & C ABI Bridge (`QS_BACKEND_ABI_VERSION = 3`).
+//! Dynamic Backend Extension Registry & C ABI Bridge (`QS_BACKEND_ABI_VERSION = 4`).
 //!
 //! Enables every GPU engine backend (`quickmetal`, `quickcuda`, `quickrdna4`,
 //! `quickhip`) to be packaged, distributed, and installed independently via `quickpack`
@@ -31,7 +31,7 @@ const ReplayPatchTensor = hal.ReplayPatchTensor;
 const CmdCompletedFn = hal.CmdCompletedFn;
 const VTable = hal.VTable;
 
-pub const QS_BACKEND_ABI_VERSION: u32 = 3;
+pub const QS_BACKEND_ABI_VERSION: u32 = 4;
 
 pub const QS_BACKEND_CONFIG_FLAG_EAGER_V2: u32 = hal.BACKEND_CONFIG_FLAG_EAGER_V2;
 
@@ -96,6 +96,9 @@ pub const QsBackendCompiledKernel = extern struct {
     raw: ?*anyopaque = null,
     max_threads_per_block: u32 = 0,
     warp_size: u32 = 0,
+    written_slots: u32 = 0,
+    has_written_slots: u8 = 0,
+    _pad: [3]u8 = @splat(0),
 };
 
 pub const QS_BACKEND_FN_CONSTANT_BOOL: u8 = 0;
@@ -421,7 +424,7 @@ fn validatePluginVTableWithImage(
     return kind;
 }
 
-/// Versioned C ABI entry-point symbol exported by every ABI-3 backend plugin.
+/// Versioned copy-out C ABI entry-point symbol exported by every ABI-3+ backend plugin.
 pub const INIT_SYMBOL_V3: [:0]const u8 = "qs_backend_plugin_init_v3";
 /// Legacy ABI-2 unversioned entry-point symbol: checked ONLY for presence (never cast or called)
 /// so pre-v3 plugins fail cleanly with `PluginAbiMismatch` instead of crashing on the old 2-arg ABI.
@@ -907,13 +910,19 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
             if (f(dev, @backingInt(lang), src.ptr, src.len, fn_z.ptr, @backingInt(mm), &ck) != 0) {
                 return Error.PipelineCompileFailed;
             }
+            const raw = ck.raw orelse return Error.PipelineCompileFailed;
+            if (ck.has_written_slots > 1) {
+                if (c.kernel_release) |rel| rel(raw);
+                return Error.PluginAbiMismatch;
+            }
             return .{
-                .raw = ck.raw orelse return Error.PipelineCompileFailed,
+                .raw = raw,
                 .max_threads_per_block = ck.max_threads_per_block,
                 .warp_size = ck.warp_size,
-                // ABI v2 QsBackendCompiledKernel does not carry static threadgroup memory length;
+                // ABI v4 QsBackendCompiledKernel does not carry static threadgroup memory length;
                 // set explicitly to null so occupancy-floor gates fail closed.
                 .static_tg_memory_bytes = null,
+                .written_slots = if (ck.has_written_slots != 0) ck.written_slots else null,
             };
         }
         fn callKernelCompileFc(dev: *anyopaque, lang: KernelLanguage, src: []const u8, fn_z: [:0]const u8, mm: MathMode, fc: *const hal.FnConstants) Error!CompiledKernel {
@@ -921,15 +930,21 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
             const f = slotFn(c) orelse return missing_err;
             const cs = fc.slice();
             var ck: QsBackendCompiledKernel = .{};
-            const raw: ?[*]const QsBackendFnConstant = if (cs.len == 0) null else @ptrCast(cs.ptr);
-            if (f(dev, @backingInt(lang), src.ptr, src.len, fn_z.ptr, @backingInt(mm), raw, @intCast(cs.len), &ck) != 0) {
+            const raw_cs: ?[*]const QsBackendFnConstant = if (cs.len == 0) null else @ptrCast(cs.ptr);
+            if (f(dev, @backingInt(lang), src.ptr, src.len, fn_z.ptr, @backingInt(mm), raw_cs, @intCast(cs.len), &ck) != 0) {
                 return Error.PipelineCompileFailed;
             }
+            const raw = ck.raw orelse return Error.PipelineCompileFailed;
+            if (ck.has_written_slots > 1) {
+                if (c.kernel_release) |rel| rel(raw);
+                return Error.PluginAbiMismatch;
+            }
             return .{
-                .raw = ck.raw orelse return Error.PipelineCompileFailed,
+                .raw = raw,
                 .max_threads_per_block = ck.max_threads_per_block,
                 .warp_size = ck.warp_size,
                 .static_tg_memory_bytes = null,
+                .written_slots = if (ck.has_written_slots != 0) ck.written_slots else null,
             };
         }
         fn callEventValue(ev: *anyopaque) u64 {
@@ -1219,7 +1234,14 @@ fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldT
             const lang = std.enums.fromInt(KernelLanguage, lang_u) orelse return -1;
             const mm = std.enums.fromInt(MathMode, mm_i) orelse return -1;
             const ck = hal_fn(d, lang, src_slice, std.mem.span(fn_z), mm) catch return -1;
-            out_k.* = .{ .raw = ck.raw, .max_threads_per_block = ck.max_threads_per_block, .warp_size = ck.warp_size };
+            out_k.* = .{
+                .raw = ck.raw,
+                .max_threads_per_block = ck.max_threads_per_block,
+                .warp_size = ck.warp_size,
+                .written_slots = ck.written_slots orelse 0,
+                .has_written_slots = if (ck.written_slots != null) 1 else 0,
+                ._pad = @splat(0),
+            };
             return 0;
         }
         fn callKernelCompileFc(d_opt: ?*anyopaque, lang_u: u8, src_opt: ?[*]const u8, src_len: usize, fn_z_opt: ?[*:0]const u8, mm_i: i32, cs_opt: ?[*]const QsBackendFnConstant, n_cs: u32, out_k_opt: ?*QsBackendCompiledKernel) callconv(.c) c_int {
@@ -1240,7 +1262,14 @@ fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldT
                 fc.put(.{ .index = c.index, .kind = c_kind, .value = c.value }) catch return -1;
             }
             const ck = hal_fn(d, lang, src_slice, std.mem.span(fn_z), mm, &fc) catch return -1;
-            out_k.* = .{ .raw = ck.raw, .max_threads_per_block = ck.max_threads_per_block, .warp_size = ck.warp_size };
+            out_k.* = .{
+                .raw = ck.raw,
+                .max_threads_per_block = ck.max_threads_per_block,
+                .warp_size = ck.warp_size,
+                .written_slots = ck.written_slots orelse 0,
+                .has_written_slots = if (ck.written_slots != null) 1 else 0,
+                ._pad = @splat(0),
+            };
             return 0;
         }
         fn callEventValue(e_opt: ?*anyopaque) callconv(.c) u64 {
@@ -1523,7 +1552,7 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
         if (has_legacy) {
             _ = setLastLoadDiag(
                 pre_abi_kind,
-                "ABI 2 plugin: rebuild against QS_BACKEND_ABI_VERSION 3 (PluginAbiMismatch): ",
+                "ABI 2 plugin: rebuild against QS_BACKEND_ABI_VERSION 4 (PluginAbiMismatch): ",
                 path_z,
             );
             return Error.PluginAbiMismatch;

@@ -94,11 +94,10 @@ void qs_mlx_commit_residency(void);
 uint32_t qs_mlx_set_stream_cb_dispatches(uint32_t max_dispatches);
 // Explicitly declare which input buffer slots (bit `i` = input `i`, `0 <= i < num_inputs`,
 // `i < 31`) a custom Metal kernel (`mlx_fast_metal_kernel.ctx`) mutates in place (#875).
-// Pass `0` for strictly read-only inputs or `0xFFFFFFFFu` to mark the kernel undeclared.
-// An undeclared kernel is treated by `WriteSet.resolve` as potentially writing every mutable
-// buffer-bound input; immutable MLX-compat storage (`.managed_payload` weights and `.tiny_const`
-// host constants <= 4 KiB) is treated as not written when undeclared (matching MLX's contract;
-// callers that mutate a small host-created array must copy it first).
+// Declared writable inputs are emitted as `device T*` in the generated MSL signature; all
+// other inputs default to read-only `const device T*`, and runtime ordering, barriers, and
+// write epochs read compiled Metal pipeline reflection (`written_slots`).
+// Pass `0` (or legacy `0xFFFFFFFFu`, normalized to `0`) for strictly read-only inputs.
 // Refuses any mask with bits set at or above `num_inputs` (or bit 31 when != `0xFFFFFFFFu`),
 // and refuses calls after the kernel's first `apply`.
 // Returns 0 on success, -1 on invalid arguments or post-apply call (sets `qs_ext_last_error()`).

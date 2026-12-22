@@ -1,4 +1,4 @@
-// Quicksilver Dynamic Backend Extension C ABI (`QS_BACKEND_ABI_VERSION = 3`).
+// Quicksilver Dynamic Backend Extension C ABI (`QS_BACKEND_ABI_VERSION = 4`).
 //
 // Every GPU engine backend (`quickmetal`, `quickcuda`, `quickrdna4`,
 // `quickhip`) compiles as an independent shared library (`.dylib` / `.so`) installed
@@ -31,7 +31,7 @@ extern "C" {
 #endif
 
 // Bump QS_BACKEND_ABI_VERSION in the same PR for any change to the invocation contract or layout.
-#define QS_BACKEND_ABI_VERSION 3u
+#define QS_BACKEND_ABI_VERSION 4u
 
 // Configuration flags passed to `device_init_default`.
 // Unknown/reserved bits MUST be refused with `QS_BACKEND_INIT_ERR_CONFIG`.
@@ -144,6 +144,12 @@ typedef struct QsBackendCompiledKernel {
     void* raw;
     uint32_t max_threads_per_block;
     uint32_t warp_size;
+    // Bitmask of buffer binding slots (0..30) with write access reported by backend reflection
+    // when `has_written_slots == 1`. Must be 0 (unavailable / fail-closed) or 1; any other
+    // value is refused with PluginAbiMismatch.
+    uint32_t written_slots;
+    uint8_t has_written_slots;
+    uint8_t _pad[3];
 } QsBackendCompiledKernel;
 
 typedef enum QsBackendFnConstantKind {
