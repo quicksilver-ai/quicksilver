@@ -107,8 +107,9 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
     // 124 live kernels moved (5 dead/unreachable kernels deleted from legacy qs_elem_ops.metal),
     // plus 6 arange kernels for the integer dtypes stock MLX accepts, plus 5 binary kernels for
     // bool, uint8, int8, uint16 and int16 (stock computes binary ops in the output dtype), plus 6
-    // integer unary kernels for uint8, int8, uint16, int16, int64 and uint64.
-    try std.testing.expectEqual(@as(usize, 141), total_entries);
+    // integer unary kernels for uint8, int8, uint16, int16, int64 and uint64, plus the clear and claim
+    // passes of put_along_axis.
+    try std.testing.expectEqual(@as(usize, 143), total_entries);
     try std.testing.expect(kg_elem.sourceFor("qs_elem_softmax_axis_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_elem_softmax_axis_bf16") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_elem_reduce_axis_f32") == null);
