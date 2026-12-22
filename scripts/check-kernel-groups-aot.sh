@@ -1329,12 +1329,68 @@ EOF
     { "$LLVM_READOBJ_BIN" "${READOBJ_FLAGS[@]}" - < "$FIX_COMB"; printf '\0'; cat "$FIX_CPP_JSON"; } | \
         "$VALIDATOR_BIN" hsaco qs_asm_fixture_noop gfx1151 4096 32 16 32 precise r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0 kernarg_ptr,wg_id_x x --cpp-ref-stdin "$SMOKE_ENTRIES"
 
+    # Live CDNA 3 (gfx942) positive self-check: C++ ET_REL + standalone asm + combined HSACO.
+    FIX942_ASM="${TMP_DIR}/qs_asm_fixture_gfx942.s"
+    cat > "$FIX942_ASM" <<'EOF'
+.amdgcn_target "amdgcn-amd-amdhsa--gfx942"
+.text
+.globl qs_asm_fixture_noop
+.p2align 8
+.type qs_asm_fixture_noop,@function
+qs_asm_fixture_noop:
+    s_endpgm
+.Lqs_asm_fixture_noop_end:
+.size qs_asm_fixture_noop, .Lqs_asm_fixture_noop_end-qs_asm_fixture_noop
+
+.rodata
+.p2align 6
+.amdhsa_kernel qs_asm_fixture_noop
+    .amdhsa_user_sgpr_kernarg_segment_ptr 1
+    .amdhsa_system_sgpr_workgroup_id_x 1
+    .amdhsa_kernarg_size 32
+    .amdhsa_group_segment_fixed_size 4096
+    .amdhsa_ieee_mode 0
+    .amdhsa_dx10_clamp 0
+    .amdhsa_float_denorm_mode_32 3
+    .amdhsa_float_denorm_mode_16_64 3
+    .amdhsa_accum_offset 16
+    .amdhsa_next_free_vgpr 16
+    .amdhsa_next_free_sgpr 16
+.end_amdhsa_kernel
+EOF
+    FIX942_OBJ="${TMP_DIR}/qs_asm_fixture_gfx942.o"
+    FIX942_HSACO="${TMP_DIR}/qs_asm_fixture_gfx942.hsaco"
+    FIX942_CPP_ASM="${TMP_DIR}/smoke_rel_gfx942.s"
+    FIX942_CPP_OBJ="${TMP_DIR}/smoke_rel_gfx942.o"
+    FIX942_CPP_JSON="${TMP_DIR}/smoke_rel_gfx942.json"
+    FIX942_COMB="${TMP_DIR}/combined_gfx942.hsaco"
+    "$CLANG_C_BIN" --target=amdgcn-amd-amdhsa -mcpu=gfx942 -mcode-object-version=6 -c -o "$FIX942_OBJ" -- "$FIX942_ASM"
+    "$LLD_BIN" -shared "$FIX942_OBJ" -o "$FIX942_HSACO"
+    "$LLVM_READOBJ_BIN" "${READOBJ_FLAGS[@]}" - < "$FIX942_HSACO" | \
+        "$VALIDATOR_BIN" hsaco qs_asm_fixture_noop gfx942 4096 32 16 64 precise r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0 kernarg_ptr,wg_id_x x --sgpr-count 24
+    "$CLANG_BIN" -x hip --offload-arch=gfx942 -mcode-object-version=6 \
+        --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
+        -cuid=0000000000000000 \
+        -std=c++14 -O2 -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
+        -I"$INC_DIR" -S "${INC_DIR}/qs_smoke_kernel.qk.hpp" -o "$FIX942_CPP_ASM"
+    "$CLANG_C_BIN" --target=amdgcn-amd-amdhsa -mcpu=gfx942 -mcode-object-version=6 -c -o "$FIX942_CPP_OBJ" -- "$FIX942_CPP_ASM"
+    "$LLVM_READOBJ_BIN" "${READOBJ_FLAGS[@]}" - < "$FIX942_CPP_OBJ" > "$FIX942_CPP_JSON"
+    "$VALIDATOR_BIN" relobj gfx942 < "$FIX942_CPP_JSON"
+    "$VALIDATOR_BIN" cpp-relobj gfx942 "$SMOKE_ENTRIES" < "$FIX942_CPP_JSON"
+    "$LLD_BIN" -shared "$FIX942_OBJ" "$FIX942_CPP_OBJ" -o "$FIX942_COMB"
+    { "$LLVM_READOBJ_BIN" "${READOBJ_FLAGS[@]}" - < "$FIX942_COMB"; printf '\0'; cat "$FIX942_CPP_JSON"; } | \
+        "$VALIDATOR_BIN" hsaco qs_asm_fixture_noop gfx942 4096 32 16 64 precise r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0 kernarg_ptr,wg_id_x x --sgpr-count 24 --cpp-ref-stdin "$SMOKE_ENTRIES"
+
     # Negative fixture 3: unverified chip, non-precise FP mode (contract + real assembled denorm-flush binary),
     # mutated FP bit, malformed asm_contracts.tsv, and dropped C++ symbols must fail closed with exact diagnostics.
     expect_validator_error "hsaco rejects unadmitted chip gfx1250" "UnknownChip" "$FIX_HSACO_JSON" \
         "$VALIDATOR_BIN" hsaco qs_asm_fixture_noop gfx1250 4096 32 16 32 precise r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0 kernarg_ptr,wg_id_x x
     expect_validator_error "hsaco rejects cross-chip gfx1151 binary under gfx1201 contract" "ChipMismatch" "$FIX_HSACO_JSON" \
         "$VALIDATOR_BIN" hsaco qs_asm_fixture_noop gfx1201 4096 32 16 32 precise r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0 kernarg_ptr,wg_id_x x
+    expect_validator_error "hsaco rejects cross-chip gfx1151 binary under gfx942 contract" "ChipMismatch" "$FIX_HSACO_JSON" \
+        "$VALIDATOR_BIN" hsaco qs_asm_fixture_noop gfx942 4096 32 16 64 precise r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0 kernarg_ptr,wg_id_x x --sgpr-count 24
+    expect_validator_error "hsaco rejects wave32 on gfx942" "UnsupportedWaveSize" "$FIX_HSACO_JSON" \
+        "$VALIDATOR_BIN" hsaco qs_asm_fixture_noop gfx942 4096 32 16 32 precise r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0 kernarg_ptr,wg_id_x x --sgpr-count 24
     expect_validator_error "hsaco rejects non-precise denorm flush under precise" "NonPreciseFpMode" "$FIX_HSACO_JSON" \
         "$VALIDATOR_BIN" hsaco qs_asm_fixture_noop gfx1151 4096 32 16 32 precise r32=0,r16=0,d32=0,d16=3,ieee=0,dx10=0 kernarg_ptr,wg_id_x x
     expect_validator_error "hsaco rejects mutated FP ieee=1" "FpModeMismatch" "$FIX_HSACO_JSON" \
@@ -1431,9 +1487,9 @@ EOF
                 exit 1
             fi
             case "$ASM_CHIP" in
-                gfx1151)
+                gfx1151|gfx942)
                     if [ "$ASM_BE" != "hip" ]; then
-                        echo "[kg-aot] ERROR: gfx1151 assembly file '${ASRC}' must declare backend 'hip' only (got '${ASM_BE}')" >&2
+                        echo "[kg-aot] ERROR: ${ASM_CHIP} assembly file '${ASRC}' must declare backend 'hip' only (got '${ASM_BE}')" >&2
                         exit 1
                     fi
                     ;;

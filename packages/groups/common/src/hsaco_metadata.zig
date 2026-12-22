@@ -72,6 +72,7 @@ pub const KernelRecord = struct {
     uniform_work_group_size: ?u32 = null,
     sgpr_spill_count: ?u32 = null,
     vgpr_spill_count: ?u32 = null,
+    agpr_count: ?u32 = null,
     reqd_workgroup_size: ?[3]u32 = null,
     language: ?[]const u8 = null,
     language_version: ?[2]u32 = null,
@@ -93,6 +94,7 @@ pub const KernelRecord = struct {
         if (a.uniform_work_group_size != b.uniform_work_group_size) return false;
         if (a.sgpr_spill_count != b.sgpr_spill_count) return false;
         if (a.vgpr_spill_count != b.vgpr_spill_count) return false;
+        if (a.agpr_count != b.agpr_count) return false;
         if (!std.meta.eql(a.reqd_workgroup_size, b.reqd_workgroup_size)) return false;
         if (!optStrEql(a.language, b.language)) return false;
         if (!std.meta.eql(a.language_version, b.language_version)) return false;
@@ -331,6 +333,7 @@ const KernelBuilder = struct {
     uniform_work_group_size: ?u32 = null,
     sgpr_spill_count: ?u32 = null,
     vgpr_spill_count: ?u32 = null,
+    agpr_count: ?u32 = null,
     reqd_workgroup_size: ?[3]u32 = null,
     reqd_wg_len: usize = 0,
     language: ?[]const u8 = null,
@@ -409,6 +412,11 @@ const KernelBuilder = struct {
             const u = try parseYamlU32(val);
             if (u != 0) return HsacoError.MetadataMismatch;
             self.vgpr_spill_count = u;
+        } else if (std.mem.eql(u8, key, ".agpr_count")) {
+            if (self.agpr_count != null) return HsacoError.MetadataMismatch;
+            const u = try parseYamlU32(val);
+            if (u > claims.MAX_VGPR_COUNT) return HsacoError.MetadataMismatch;
+            self.agpr_count = u;
         } else if (std.mem.eql(u8, key, ".language")) {
             if (self.language != null) return HsacoError.MetadataMismatch;
             self.language = try unquoteYamlScalar(val);
@@ -466,6 +474,7 @@ const KernelBuilder = struct {
             .uniform_work_group_size = self.uniform_work_group_size,
             .sgpr_spill_count = self.sgpr_spill_count,
             .vgpr_spill_count = self.vgpr_spill_count,
+            .agpr_count = self.agpr_count,
             .reqd_workgroup_size = self.reqd_workgroup_size,
             .language = self.language,
             .language_version = self.language_version,

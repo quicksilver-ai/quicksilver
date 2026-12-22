@@ -24,6 +24,9 @@ const FIXTURE_COMBINED_HSACO_JSON = @embedFile("fixtures/combined_fixture_smoke_
 const FIXTURE_SMOKE_ET_REL_GFX1201_JSON = @embedFile("fixtures/smoke_et_rel_gfx1201.readobj.json");
 const FIXTURE_ASM_HSACO_GFX1201_JSON = @embedFile("fixtures/asm_fixture_gfx1201.readobj.json");
 const FIXTURE_COMBINED_HSACO_GFX1201_JSON = @embedFile("fixtures/combined_fixture_smoke_gfx1201.readobj.json");
+const FIXTURE_SMOKE_ET_REL_GFX942_JSON = @embedFile("fixtures/smoke_et_rel_gfx942.readobj.json");
+const FIXTURE_ASM_HSACO_GFX942_JSON = @embedFile("fixtures/asm_fixture_gfx942.readobj.json");
+const FIXTURE_COMBINED_HSACO_GFX942_JSON = @embedFile("fixtures/combined_fixture_smoke_gfx942.readobj.json");
 
 const SMOKE_ENTRIES = [_][]const u8{
     "qs_common_smoke_bf16",
@@ -1050,4 +1053,140 @@ test "hsaco_validator: gfx1201 (RDNA 4) claim-table admission, standalone + comb
         HsacoError.UnknownChip,
         hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_GFX1201_JSON, contract_1250, true, null, &.{}),
     );
+}
+
+test "hsaco_validator: gfx942 (CDNA 3) claim-table admission, standalone + combined fixtures, wave32 refusal, and cross-chip rejection" {
+    const a = std.testing.allocator;
+    const contract_942: hsaco.AsmKernelContract = .{
+        .rel_path = "kernels/gfx942/qs_asm_fixture.s",
+        .chip = "gfx942",
+        .entry = "qs_asm_fixture_noop",
+        .lds_bytes = 4096,
+        .kernarg_bytes = 32,
+        .vgpr_count = 16,
+        .sgpr_count = 24,
+        .wave_size = 64,
+        .fp_mode = .{
+            .round_mode_32 = 0,
+            .round_mode_16_64 = 0,
+            .denorm_mode_32 = 3,
+            .denorm_mode_16_64 = 3,
+            .ieee_mode = false,
+            .dx10_clamp = false,
+        },
+        .sgpr_inputs = .{ .kernarg_ptr = true, .wg_id_x = true },
+        .vgpr_inputs = .x,
+    };
+
+    // Positive: gfx942 standalone, C++ ET_REL (wave64 + agpr_count=0 + sgpr/accum granules), and combined HSACO pass.
+    var cpp_ref_942 = try hsaco.validateCppRelocatableObjectJson(a, FIXTURE_SMOKE_ET_REL_GFX942_JSON, "gfx942", &SMOKE_ENTRIES);
+    defer cpp_ref_942.deinit(a);
+    try std.testing.expectEqual(@as(usize, 3), cpp_ref_942.kernels.len);
+    for (cpp_ref_942.kernels) |k| {
+        try std.testing.expect(!k.kd.enable_wavefront_size32);
+        try std.testing.expectEqual(@as(u1, 0), k.kd.wgp_mode);
+        try std.testing.expectEqual(@as(?u32, 0), k.meta.agpr_count);
+    }
+
+    const st_942 = try hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_GFX942_JSON, contract_942, true, null, &.{});
+    try std.testing.expectEqual(@as(u32, 4096), st_942.kd.group_segment_fixed_size);
+    try std.testing.expectEqual(@as(u32, 32), st_942.kd.kernarg_size);
+    try std.testing.expect(!st_942.kd.enable_wavefront_size32);
+    try std.testing.expectEqual(@as(u6, 3), st_942.kd.accum_offset_granule);
+    try std.testing.expectEqual(@as(u4, 2), st_942.kd.sgpr_granule);
+
+    const comb_942 = try hsaco.validateHsacoJson(
+        a,
+        FIXTURE_COMBINED_HSACO_GFX942_JSON,
+        contract_942,
+        true,
+        FIXTURE_SMOKE_ET_REL_GFX942_JSON,
+        &SMOKE_ENTRIES,
+    );
+    try std.testing.expectEqual(@as(u32, 4096), comb_942.kd.group_segment_fixed_size);
+    try std.testing.expectEqual(@as(usize, 3), comb_942.extra_entries_verified);
+
+    // Wave32 refusal: gfx942 is wave64-only, so contract wave_size=32 fails closed.
+    var bad_wave32 = contract_942;
+    bad_wave32.wave_size = 32;
+    try std.testing.expectError(
+        HsacoError.UnsupportedWaveSize,
+        hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_GFX942_JSON, bad_wave32, true, null, &.{}),
+    );
+
+    // SGPR contract discipline: gfx942 requires explicit sgpr_count; gfx1151 rejects non-null sgpr_count.
+    var missing_sgpr = contract_942;
+    missing_sgpr.sgpr_count = null;
+    try std.testing.expectError(
+        HsacoError.MalformedContract,
+        hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_GFX942_JSON, missing_sgpr, true, null, &.{}),
+    );
+    var bad_rdna_sgpr = FIXTURE_CONTRACT;
+    bad_rdna_sgpr.sgpr_count = 16;
+    try std.testing.expectError(
+        HsacoError.MalformedContract,
+        hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, bad_rdna_sgpr, true, null, &.{}),
+    );
+
+    // Cross-chip rejection: gfx942 binary under gfx1151/gfx1201 contracts and vice versa.
+    try std.testing.expectError(
+        HsacoError.ChipMismatch,
+        hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_GFX942_JSON, FIXTURE_CONTRACT, true, null, &.{}),
+    );
+    try std.testing.expectError(
+        HsacoError.ChipMismatch,
+        hsaco.validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, contract_942, true, null, &.{}),
+    );
+    try std.testing.expectError(
+        HsacoError.ChipMismatch,
+        hsaco.validateCppRelocatableObjectJson(a, FIXTURE_SMOKE_ET_REL_GFX942_JSON, "gfx1151", &SMOKE_ENTRIES),
+    );
+
+    // Exhaustive 512-bit KD flip on gfx942 standalone fixture (covers CDNA3 rsrc3.ACCUM_OFFSET,
+    // rsrc1.SGPR_GRANULE, rsrc1.WGP_MODE, props.ENABLE_WAVEFRONT_SIZE32, and all reserved bits).
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, FIXTURE_ASM_HSACO_GFX942_JSON, .{});
+        defer parsed.deinit();
+        const root = &parsed.value.array.items[0].object;
+        const ro_bytes = try findRodataBytesArray(root);
+        try std.testing.expectEqual(@as(usize, 64), ro_bytes.items.len);
+
+        for (0..512) |bit| {
+            const byte_idx = bit >> 3;
+            const mask: i64 = @as(i64, 1) << @intCast(bit & 7);
+            const orig = ro_bytes.items[byte_idx].integer;
+            ro_bytes.items[byte_idx].integer = orig ^ mask;
+            defer ro_bytes.items[byte_idx].integer = orig;
+
+            const mut_json = try serializeJson(a, parsed.value);
+            defer a.free(mut_json);
+
+            const want_err = expectedErrorForKdBit(bit, false);
+            try std.testing.expectError(
+                want_err,
+                hsaco.validateHsacoJson(a, mut_json, contract_942, true, null, &.{}),
+            );
+        }
+    }
+
+    // Exhaustive 32-bit e_flags flip on gfx942 standalone fixture (covers MACH_GFX942, XNACK_V4, SRAMECC_V4).
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, FIXTURE_ASM_HSACO_GFX942_JSON, .{});
+        defer parsed.deinit();
+        const flags_obj = &parsed.value.array.items[0].object.getPtr("ElfHeader").?.object.getPtr("Flags").?.object;
+        const orig_val = flags_obj.get("Value").?.integer;
+
+        for (0..32) |bit| {
+            const mask: i64 = @as(i64, 1) << @intCast(bit);
+            flags_obj.getPtr("Value").?.integer = orig_val ^ mask;
+            defer flags_obj.getPtr("Value").?.integer = orig_val;
+
+            const mut_json = try serializeJson(a, parsed.value);
+            defer a.free(mut_json);
+            try std.testing.expectError(
+                HsacoError.ChipMismatch,
+                hsaco.validateHsacoJson(a, mut_json, contract_942, true, null, &.{}),
+            );
+        }
+    }
 }

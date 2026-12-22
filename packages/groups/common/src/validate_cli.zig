@@ -10,7 +10,7 @@
 //!   qs-kg-validate parse-contract <rel_path> (reads asm_contracts.tsv from stdin, emits named key=value lines)
 //!   qs-kg-validate relobj <chip>  (reads `llvm-readobj $(qs-kg-validate readobj-flags) -` from stdin)
 //!   qs-kg-validate cpp-relobj <chip> <entries_csv> (validates standalone C++ ET_REL object from stdin)
-//!   qs-kg-validate hsaco <entry> <chip> <lds_bytes> <kernarg_bytes> <vgpr_count> <wave_size> <math_mode> <fp_spec> <sgpr_inputs> <vgpr_inputs> [--cpp-ref-stdin <extra_entries_csv>]
+//!   qs-kg-validate hsaco <entry> <chip> <lds_bytes> <kernarg_bytes> <vgpr_count> <wave_size> <math_mode> <fp_spec> <sgpr_inputs> <vgpr_inputs> [--sgpr-count <n>] [--cpp-ref-stdin <extra_entries_csv>]
 //!                  (reads `llvm-readobj $(qs-kg-validate readobj-flags) -` from stdin; with `--cpp-ref-stdin`, stdin is `<hsaco_json>\0<cpp_relobj_json>`)
 
 const std = @import("std");
@@ -32,7 +32,7 @@ fn usage() noreturn {
             "  qs-kg-validate parse-contract <rel_path>\n" ++
             "  qs-kg-validate relobj <chip>\n" ++
             "  qs-kg-validate cpp-relobj <chip> <entries_csv>\n" ++
-            "  qs-kg-validate hsaco <entry> <chip> <lds_bytes> <kernarg_bytes> <vgpr_count> <wave_size> <math_mode> <fp_spec> <sgpr_inputs> <vgpr_inputs> [--cpp-ref-stdin <extra_entries_csv>]\n",
+            "  qs-kg-validate hsaco <entry> <chip> <lds_bytes> <kernarg_bytes> <vgpr_count> <wave_size> <math_mode> <fp_spec> <sgpr_inputs> <vgpr_inputs> [--sgpr-count <n>] [--cpp-ref-stdin <extra_entries_csv>]\n",
         .{},
     );
     std.process.exit(2);
@@ -184,7 +184,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, mode, "hsaco")) {
-        if (args.len != 12 and args.len != 14) usage();
+        if (args.len < 12 or args.len > 16 or (args.len % 2) != 0) usage();
         const entry = args[2];
         const chip = args[3];
         const lds_bytes = std.fmt.parseInt(u32, args[4], 10) catch fail(mode, hsaco.HsacoError.MalformedContract);
@@ -203,10 +203,19 @@ pub fn main(init: std.process.Init) !void {
         var extra_buf: [hsaco.MAX_EXTRA_ENTRIES][]const u8 = undefined;
         var extras: []const []const u8 = &.{};
         var with_cpp_ref = false;
-        if (args.len == 14) {
-            if (!std.mem.eql(u8, args[12], "--cpp-ref-stdin")) usage();
-            extras = parseEntriesCsv(args[13], &extra_buf) catch |err| fail(mode, err);
-            with_cpp_ref = true;
+        var sgpr_count: ?u32 = null;
+        var ai: usize = 12;
+        while (ai < args.len) : (ai += 2) {
+            if (std.mem.eql(u8, args[ai], "--cpp-ref-stdin")) {
+                if (with_cpp_ref) usage();
+                extras = parseEntriesCsv(args[ai + 1], &extra_buf) catch |err| fail(mode, err);
+                with_cpp_ref = true;
+            } else if (std.mem.eql(u8, args[ai], "--sgpr-count")) {
+                if (sgpr_count != null) usage();
+                sgpr_count = std.fmt.parseInt(u32, args[ai + 1], 10) catch fail(mode, hsaco.HsacoError.MalformedContract);
+            } else {
+                usage();
+            }
         }
 
         const raw_all = readStdinBounded(allocator, init.io, MAX_READOBJ_STDIN_BYTES * 2) catch |err| fail(mode, err);
@@ -230,6 +239,7 @@ pub fn main(init: std.process.Init) !void {
             .lds_bytes = lds_bytes,
             .kernarg_bytes = kernarg_bytes,
             .vgpr_count = vgpr_count,
+            .sgpr_count = sgpr_count,
             .wave_size = wave_size,
             .fp_mode = fp_mode,
             .sgpr_inputs = sgpr_inputs,
