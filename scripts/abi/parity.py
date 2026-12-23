@@ -193,6 +193,7 @@ FORMS = {
     'compile_swiglu': (2, ANY, None), 'compile_silu': (1, ANY, None), 'compile_softplus': (1, ANY, None),
     'rope': (1, (4, 4), None), 'rope_dynamic': (1, (4, 4), 'int'),
     'rope_partial': (1, (4, 4), (0, 1)), 'rope_dynamic_partial': (1, (4, 4), (0, 1, 2, 3)),
+    'rope_freqs': (1, (4, 4), (0, 1, 2)), 'rope_dynamic_freqs': (1, (4, 4), (0, 1, 2, 3)),
     'reduce_mlx_bf16': (0, (2, 3), (0, 1, 2, 3)),
     'softmax_last': (1, ANY, None), 'softmax_shifted': (1, (2, 4), (0, 1)),
     'sdpa': (3, (4, 4), None), 'sdpa_masked_sinks': (4, (4, 4), None),
