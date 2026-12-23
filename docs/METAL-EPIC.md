@@ -83,11 +83,11 @@ This section is the one list of reporting rules for Metal performance work. Othe
 8. Report readiness, cold start, TTFT (time to first token), p50/p95/p99 inter-token latency, peak bytes and replay misses. Keep GPU timing in separate columns from client timing.
 9. Report B=1 short context, B=1 at 16K context and the B=64 sweep in separate tables.
 10. Label pending results as pending.
-11. Guard against GPU power-state and cache artifacts in microbenchmarks and synthetic harnesses (especially on multi-die Apple Silicon such as M5 Ultra, #1389):
-    - Warm up for at least 50 ms immediately before the first timed sample; never time a kernel right after an idle pause (a pause of 60 ms or longer drops the GPU to an idle power state, up to ~3× slower on light memory streams).
-    - Run candidate and baseline in the same dispatch neighborhood using ABBA order (forward pass then reverse pass), and never interleave synthetic ALU probes inside a timed bandwidth loop (they artificially raise the GPU clock).
-    - Stay well outside the 96–192 MiB system-level cache (SLC) cliff when measuring SLC residency (< 96 MiB total working set) or DRAM bandwidth (> 256 MiB total working set).
-    - Before claiming a win in a synthetic loop, verify that the baseline arm reproduces the real model's measured speed and kernel shapes.
+11. Guard microbenchmarks and synthetic harnesses against GPU power-state and cache artifacts. On M5 Ultra ([issue #1389](https://github.com/quicksilver-ai/quicksilver/issues/1389)):
+    - Warm up before the first timed sample (at least 50 ms on M5 Ultra). Never time a kernel right after an idle pause. On M5 Ultra, a pause of 60 ms or longer drops the GPU to an idle state, where an ALU probe ran 2.56× slower.
+    - Run candidate and baseline in the same dispatch neighborhood using ABBA order (forward pass, then reverse pass). Never interleave synthetic ALU probes inside a timed bandwidth loop, as they raise the GPU clock. Light wide-grid memory streams such as BF16 GEMV can stay at about 340 GB/s while heavier kernels reach about 1,030 GB/s.
+    - Stay outside the system-level cache (SLC) cliff. On M5 Ultra, the cliff starts between 64 and 96 MiB. Keep SLC working sets at 64 MiB or smaller and DRAM working sets above 256 MiB.
+    - Before claiming a win in a synthetic loop, verify that the baseline reproduces the real model's measured speed and kernel shapes.
 
 ## Metal safety rules in the code today
 
