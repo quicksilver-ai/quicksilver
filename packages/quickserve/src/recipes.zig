@@ -1083,8 +1083,10 @@ pub fn resolveServeConfig(
         mc_src = "flag";
     }
     if (input.flags.memory_budget_mb) |v| {
-        mb_val = v;
-        mb_src = "flag";
+        if (v > 0) {
+            mb_val = v;
+            mb_src = "flag";
+        }
     }
 
     // Narrow-only clamp against hardware `alloc_ceiling` (#1028): no knob may exceed the OS-safe ceiling.
