@@ -323,13 +323,21 @@ pub fn getGroupOpsMatmulFastPsoForTest(dev: Device, cache: *PipelineCache, fn_na
     return getGroupOpsMatmulFastPso(dev, cache, fn_name_z, order);
 }
 
-fn getGroupOpsSdpaPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
-    const bundle: KernelBundle = .{
+pub fn groupOpsSdpaBundleForTest(fn_name_z: [:0]const u8) KernelBundle {
+    if (comptime !@import("builtin").is_test) @compileError("groupOpsSdpaBundleForTest is test-only");
+    return groupOpsSdpaBundle(fn_name_z);
+}
+
+fn groupOpsSdpaBundle(fn_name_z: [:0]const u8) KernelBundle {
+    return .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_ops.SDPA_MSL,
         .math_mode = unitPrimaryMathMode(.kg_ops_sdpa),
     };
-    return cache.getOrCompileBundle(dev, bundle);
+}
+
+fn getGroupOpsSdpaPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    return cache.getOrCompileBundle(dev, groupOpsSdpaBundle(fn_name_z));
 }
 
 fn getNaxOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {

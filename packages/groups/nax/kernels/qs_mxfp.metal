@@ -90,80 +90,8 @@ struct QsGemmNtWidenParams {
 };
 
 // ============================================================================
-// Exact Bit-Level Codec Helpers: FP4 E2M1, UE8M0
-// (Single-owner OCP FP8 E4M3FN helpers live in `qs_kernel.h`.)
+// Single-owner OCP FP8 E4M3FN, FP4 E2M1, and UE8M0 helpers live in `qs_kernel.h`.
 // ============================================================================
-
-// E2M1 decode: {0, 0.5, 1, 1.5, 2, 3, 4, 6} with sign bit (-0 kept for code 8).
-inline float qs_e2m1_to_float(uint c) {
-    const float v = float(as_type<half>(ushort((c & 0x7u) << 9))) * 16384.0f;
-    return (c & 0x8u) ? -v : v;
-}
-
-// Pairwise E2M1 decode of nibbles `j` and `j+4` of `w`, scaled by 2^-14.
-inline float2 qs_e2m1x2_x2m14(uint w, int j) {
-    const uint v = w >> (4 * j);
-    return float2(as_type<half2>(((v & 0x00070007u) << 9) | ((v & 0x00080008u) << 12)));
-}
-
-// E2M1 encode: exact RNE to {0, 0.5, 1, 1.5, 2, 3, 4, 6} with sign bit (ties to even code index).
-// Matches MLX fp4.h: NaN saturates to max magnitude (0x7) while the block scale encodes NaN (0xFF / 0x7F).
-inline uint qs_float_to_e2m1(float x) {
-    if (metal::isnan(x)) return 0x7u;
-    const uint sign = (as_type<uint>(x) >> 28) & 0x8u;
-    const float a = metal::abs(x);
-    uint code;
-    if (a <= 0.25f) {
-        code = 0u;
-    } else if (a < 0.75f) {
-        code = 1u;
-    } else if (a <= 1.25f) {
-        code = 2u;
-    } else if (a < 1.75f) {
-        code = 3u;
-    } else if (a <= 2.5f) {
-        code = 4u;
-    } else if (a < 3.5f) {
-        code = 5u;
-    } else if (a <= 5.0f) {
-        code = 6u;
-    } else {
-        code = 7u;
-    }
-    return sign | code;
-}
-
-// UE8M0 scale decode: exact MLX convention (0 -> 2^-127 [0x00400000], 255 -> NaN [0x7FC00000], else e << 23).
-inline float qs_e8m0_to_float(uint e) {
-    return as_type<float>(e == 0u ? 0x00400000u : (e == 0xFFu ? 0x7FC00000u : (e << 23)));
-}
-
-// Exact bit-level ceil(log2(raw)) biased by +127 into UE8M0 [0..254], or 0xFF for NaN/Inf.
-inline uchar qs_ceil_log2_e8m0(float raw) {
-    if (metal::isnan(raw) || metal::isinf(raw)) return 0xFFu;
-    const uint bits = as_type<uint>(raw) & 0x7FFFFFFFu;
-    if (bits == 0u) return 0u;
-    if (bits >= 0x7F000000u) return 254u; // >= 2^127 (finite)
-    if (bits < 0x00800000u) {
-        return (bits <= 0x00400000u) ? 0u : 1u;
-    }
-    const uint e = bits >> 23;
-    const uint m = bits & 0x7FFFFFu;
-    if (m == 0u) return uchar(e);
-    return uchar(min(e + 1u, 254u));
-}
-
-// Exact division `v / 2^(exp_u8 - 127)` without subnormal flushing across exp_u8 in [0..254].
-inline float qs_div_by_e8m0(float v, uint exp_u8) {
-    if (exp_u8 == 0xFFu) return NAN;
-    if (exp_u8 == 0u) {
-        return v * as_type<float>(254u << 23); // * 2^+127
-    }
-    if (exp_u8 == 254u) {
-        return (v * as_type<float>(1u << 23)) * 0.5f; // * 2^-126 * 0.5 = * 2^-127
-    }
-    return v * as_type<float>((254u - exp_u8) << 23);
-}
 
 // Generic typed float load/store helpers (`dtype`: 0 = f32, 1 = bf16, 2 = f16).
 inline float qs_load_f(const device uchar* raw, size_t idx, uint dt) {
@@ -220,7 +148,7 @@ kernel void qs_dequant_mxfp8(
 
     const uint ng = p.K >> 5;
     const uint g = k0 >> 5;
-    const float sc = qs_e8m0_to_float(uint(scales[size_t(r) * size_t(ng) + size_t(g)]));
+    const float sc = qs_fmt_e8m0_to_f32(qs_u8(scales[size_t(r) * size_t(ng) + size_t(g)]));
     const size_t base = size_t(r) * size_t(p.K) + size_t(k0);
     const bool al4 = ((reinterpret_cast<ulong>(w_raw) & 3ul) == 0ul);
     const uint w32 = qs_load_u32(w_raw + base, al4);
@@ -247,7 +175,7 @@ kernel void qs_dequant_mxfp4(
 
     const uint ng = p.K >> 5;
     const uint g = k0 >> 5;
-    const float sc = qs_e8m0_to_float(uint(scales[size_t(r) * size_t(ng) + size_t(g)]));
+    const float sc = qs_fmt_e8m0_to_f32(qs_u8(scales[size_t(r) * size_t(ng) + size_t(g)]));
     const size_t w_byte = size_t(r) * size_t(p.K >> 1) + size_t(k0 >> 1);
     const bool al4 = ((reinterpret_cast<ulong>(w_raw) & 3ul) == 0ul);
     const uint w32 = qs_load_u32(w_raw + w_byte, al4);
@@ -255,7 +183,7 @@ kernel void qs_dequant_mxfp4(
     const size_t out_base = size_t(r) * size_t(p.K) + size_t(k0);
     #pragma clang loop unroll(full)
     for (uint i = 0u; i < 8u; ++i) {
-        const float v = qs_e2m1_to_float((w32 >> (4u * i)) & 0xFu) * sc;
+        const float v = qs_fmt_e2m1_to_f32(qs_u8((w32 >> (4u * i)) & 0xFu)) * sc;
         qs_store_f(out_raw, out_base + i, v, p.out_dtype);
     }
 }
@@ -285,7 +213,7 @@ kernel void qs_dequant_nvfp4(
     const size_t out_base = size_t(r) * size_t(p.K) + size_t(k0);
     #pragma clang loop unroll(full)
     for (uint i = 0u; i < 8u; ++i) {
-        const float v = qs_e2m1_to_float((w32 >> (4u * i)) & 0xFu) * sc;
+        const float v = qs_fmt_e2m1_to_f32(qs_u8((w32 >> (4u * i)) & 0xFu)) * sc;
         qs_store_f(out_raw, out_base + i, v, p.out_dtype);
     }
 }
@@ -317,17 +245,17 @@ kernel void qs_quant_mxfp8(
         amax = metal::fmax(amax, metal::abs(v));
     }
 
-    const uchar exp_u8 = has_nan ? 0xFFu : qs_ceil_log2_e8m0(amax / 448.0f);
+    const uchar exp_u8 = has_nan ? 0xFFu : qs_fmt_choose_e8m0(amax / 448.0f);
     scales[size_t(r) * size_t(ng) + size_t(g)] = exp_u8;
 
     const uint words_per_row = p.K >> 2;
     const size_t q_base = size_t(r) * size_t(words_per_row) + size_t(g) * 8ul;
     for (uint wi = 0u; wi < 8u; ++wi) {
         const uint k = wi * 4u;
-        const uchar b0 = qs_fmt_f32_to_fp8_e4m3(qs_div_by_e8m0(vals[k + 0u], uint(exp_u8)));
-        const uchar b1 = qs_fmt_f32_to_fp8_e4m3(qs_div_by_e8m0(vals[k + 1u], uint(exp_u8)));
-        const uchar b2 = qs_fmt_f32_to_fp8_e4m3(qs_div_by_e8m0(vals[k + 2u], uint(exp_u8)));
-        const uchar b3 = qs_fmt_f32_to_fp8_e4m3(qs_div_by_e8m0(vals[k + 3u], uint(exp_u8)));
+        const uchar b0 = qs_fmt_f32_to_fp8_e4m3(qs_fmt_div_by_e8m0(vals[k + 0u], qs_u8(exp_u8)));
+        const uchar b1 = qs_fmt_f32_to_fp8_e4m3(qs_fmt_div_by_e8m0(vals[k + 1u], qs_u8(exp_u8)));
+        const uchar b2 = qs_fmt_f32_to_fp8_e4m3(qs_fmt_div_by_e8m0(vals[k + 2u], qs_u8(exp_u8)));
+        const uchar b3 = qs_fmt_f32_to_fp8_e4m3(qs_fmt_div_by_e8m0(vals[k + 3u], qs_u8(exp_u8)));
         w_q[q_base + wi] = uint(b0) | (uint(b1) << 8) | (uint(b2) << 16) | (uint(b3) << 24);
     }
 }
@@ -355,7 +283,7 @@ kernel void qs_quant_mxfp4(
         amax = metal::fmax(amax, metal::abs(v));
     }
 
-    const uchar exp_u8 = has_nan ? 0xFFu : qs_ceil_log2_e8m0(amax / 6.0f);
+    const uchar exp_u8 = has_nan ? 0xFFu : qs_fmt_choose_e8m0(amax / 6.0f);
     scales[size_t(r) * size_t(ng) + size_t(g)] = exp_u8;
 
     const uint words_per_row = p.K >> 3;
@@ -365,7 +293,7 @@ kernel void qs_quant_mxfp4(
         const uint k = wi * 8u;
         #pragma clang loop unroll(full)
         for (uint j = 0u; j < 8u; ++j) {
-            const uint nib = qs_float_to_e2m1(qs_div_by_e8m0(vals[k + j], uint(exp_u8)));
+            const uint nib = uint(qs_fmt_f32_to_e2m1(qs_fmt_div_by_e8m0(vals[k + j], qs_u8(exp_u8))));
             packed |= (nib & 0xFu) << (j * 4u);
         }
         w_q[q_base + wi] = packed;
@@ -407,7 +335,7 @@ kernel void qs_quant_nvfp4(
         const uint k = wi * 8u;
         #pragma clang loop unroll(full)
         for (uint j = 0u; j < 8u; ++j) {
-            const uint nib = qs_float_to_e2m1(vals[k + j] * inv_sc);
+            const uint nib = uint(qs_fmt_f32_to_e2m1(vals[k + j] * inv_sc));
             packed |= (nib & 0xFu) << (j * 4u);
         }
         w_q[q_base + wi] = packed;
@@ -455,7 +383,7 @@ kernel void qs_mxfp8_qmv(
         const bool x_al8 = ((reinterpret_cast<ulong>(x_bf) & 7ul) == 0ul);
         if (al8 && x_al8) {
             for (uint g = kl; g < ng; g += 8u) {
-                const float sc = qs_e8m0_to_float(uint(s_row[g]));
+                const float sc = qs_fmt_e8m0_to_f32(qs_u8(s_row[g]));
                 const device uchar* wg = w_row + size_t(g) * 32ul;
                 const device bfloat16_t* xg = x_bf + size_t(g) * 32ul;
                 uint w_arr[8];
@@ -486,7 +414,7 @@ kernel void qs_mxfp8_qmv(
             }
         } else {
             for (uint g = kl; g < ng; g += 8u) {
-                const float sc = qs_e8m0_to_float(uint(s_row[g]));
+                const float sc = qs_fmt_e8m0_to_f32(qs_u8(s_row[g]));
                 const device uchar* wg = w_row + size_t(g) * 32ul;
                 const device bfloat16_t* xg = x_bf + size_t(g) * 32ul;
                 float g_acc = 0.0f;
@@ -505,7 +433,7 @@ kernel void qs_mxfp8_qmv(
         }
     } else {
         for (uint g = kl; g < ng; g += 8u) {
-            const float sc = qs_e8m0_to_float(uint(s_row[g]));
+            const float sc = qs_fmt_e8m0_to_f32(qs_u8(s_row[g]));
             const device uchar* wg = w_row + size_t(g) * 32ul;
             const size_t xg_off = x_row_off + size_t(g) * 32ul;
             float g_acc = 0.0f;
@@ -572,7 +500,7 @@ inline void qs_mxfp8_qmv_multi_impl(
         const bool x_al8 = ((reinterpret_cast<ulong>(x_bf0) & 7ul) == 0ul) && ((x_rs & 3ul) == 0ul);
         if (al8 && x_al8) {
             for (uint g = kl; g < ng; g += 8u) {
-                const float sc = qs_e8m0_to_float(uint(s_row[g]));
+                const float sc = qs_fmt_e8m0_to_f32(qs_u8(s_row[g]));
                 const device uchar* wg = w_row + size_t(g) * 32ul;
                 uint w_arr[8];
                 if (al16) {
@@ -610,7 +538,7 @@ inline void qs_mxfp8_qmv_multi_impl(
             }
         } else {
             for (uint g = kl; g < ng; g += 8u) {
-                const float sc = qs_e8m0_to_float(uint(s_row[g]));
+                const float sc = qs_fmt_e8m0_to_f32(qs_u8(s_row[g]));
                 const device uchar* wg = w_row + size_t(g) * 32ul;
                 float g_acc[RM];
                 #pragma clang loop unroll(full)
@@ -636,7 +564,7 @@ inline void qs_mxfp8_qmv_multi_impl(
         }
     } else {
         for (uint g = kl; g < ng; g += 8u) {
-            const float sc = qs_e8m0_to_float(uint(s_row[g]));
+            const float sc = qs_fmt_e8m0_to_f32(qs_u8(s_row[g]));
             const device uchar* wg = w_row + size_t(g) * 32ul;
             float g_acc[RM];
             #pragma clang loop unroll(full)
@@ -729,17 +657,17 @@ kernel void qs_mxfp4_qmv(
     if (p.io_dtype == 1u) {
         const device bfloat16_t* x_bf = reinterpret_cast<const device bfloat16_t*>(x_raw) + x_row_off;
         for (uint g = kl; g < ng; g += 8u) {
-            const float sc = qs_e8m0_to_float(uint(s_row[g]));
+            const float sc = qs_fmt_e8m0_to_f32(qs_u8(s_row[g]));
             const device uchar* wg = w_row + size_t(g) * 16ul;
             const device bfloat16_t* xg = x_bf + size_t(g) * 32ul;
             float g_acc = 0.0f;
             #pragma clang loop unroll(full)
             for (uint wi = 0u; wi < 4u; ++wi) {
                 const uint w32 = qs_load_u32(wg + wi * 4u, al4);
-                const float2 p0 = qs_e2m1x2_x2m14(w32, 0) * 16384.0f;
-                const float2 p1 = qs_e2m1x2_x2m14(w32, 1) * 16384.0f;
-                const float2 p2 = qs_e2m1x2_x2m14(w32, 2) * 16384.0f;
-                const float2 p3 = qs_e2m1x2_x2m14(w32, 3) * 16384.0f;
+                const float2 p0 = qs_fmt_e2m1x2_x2m14(w32, 0) * 16384.0f;
+                const float2 p1 = qs_fmt_e2m1x2_x2m14(w32, 1) * 16384.0f;
+                const float2 p2 = qs_fmt_e2m1x2_x2m14(w32, 2) * 16384.0f;
+                const float2 p3 = qs_fmt_e2m1x2_x2m14(w32, 3) * 16384.0f;
                 const uint k = wi * 8u;
                 g_acc += float(xg[k + 0u]) * p0.x + float(xg[k + 1u]) * p1.x +
                          float(xg[k + 2u]) * p2.x + float(xg[k + 3u]) * p3.x +
@@ -750,17 +678,17 @@ kernel void qs_mxfp4_qmv(
         }
     } else {
         for (uint g = kl; g < ng; g += 8u) {
-            const float sc = qs_e8m0_to_float(uint(s_row[g]));
+            const float sc = qs_fmt_e8m0_to_f32(qs_u8(s_row[g]));
             const device uchar* wg = w_row + size_t(g) * 16ul;
             const size_t xg_off = x_row_off + size_t(g) * 32ul;
             float g_acc = 0.0f;
             #pragma clang loop unroll(full)
             for (uint wi = 0u; wi < 4u; ++wi) {
                 const uint w32 = qs_load_u32(wg + wi * 4u, al4);
-                const float2 p0 = qs_e2m1x2_x2m14(w32, 0) * 16384.0f;
-                const float2 p1 = qs_e2m1x2_x2m14(w32, 1) * 16384.0f;
-                const float2 p2 = qs_e2m1x2_x2m14(w32, 2) * 16384.0f;
-                const float2 p3 = qs_e2m1x2_x2m14(w32, 3) * 16384.0f;
+                const float2 p0 = qs_fmt_e2m1x2_x2m14(w32, 0) * 16384.0f;
+                const float2 p1 = qs_fmt_e2m1x2_x2m14(w32, 1) * 16384.0f;
+                const float2 p2 = qs_fmt_e2m1x2_x2m14(w32, 2) * 16384.0f;
+                const float2 p3 = qs_fmt_e2m1x2_x2m14(w32, 3) * 16384.0f;
                 const size_t k = xg_off + wi * 8u;
                 g_acc += qs_load_f(x_raw, k + 0u, p.io_dtype) * p0.x +
                          qs_load_f(x_raw, k + 1u, p.io_dtype) * p1.x +
@@ -817,7 +745,7 @@ inline void qs_mxfp4_qmv_multi_impl(
     if (p.io_dtype == 1u) {
         const device bfloat16_t* x_bf0 = reinterpret_cast<const device bfloat16_t*>(x_raw) + x_b_off;
         for (uint g = kl; g < ng; g += 8u) {
-            const float sc = qs_e8m0_to_float(uint(s_row[g]));
+            const float sc = qs_fmt_e8m0_to_f32(qs_u8(s_row[g]));
             const device uchar* wg = w_row + size_t(g) * 16ul;
             float g_acc[RM];
             #pragma clang loop unroll(full)
@@ -826,10 +754,10 @@ inline void qs_mxfp4_qmv_multi_impl(
             #pragma clang loop unroll(full)
             for (uint wi = 0u; wi < 4u; ++wi) {
                 const uint w32 = qs_load_u32(wg + wi * 4u, al4);
-                const float2 p0 = qs_e2m1x2_x2m14(w32, 0) * 16384.0f;
-                const float2 p1 = qs_e2m1x2_x2m14(w32, 1) * 16384.0f;
-                const float2 p2 = qs_e2m1x2_x2m14(w32, 2) * 16384.0f;
-                const float2 p3 = qs_e2m1x2_x2m14(w32, 3) * 16384.0f;
+                const float2 p0 = qs_fmt_e2m1x2_x2m14(w32, 0) * 16384.0f;
+                const float2 p1 = qs_fmt_e2m1x2_x2m14(w32, 1) * 16384.0f;
+                const float2 p2 = qs_fmt_e2m1x2_x2m14(w32, 2) * 16384.0f;
+                const float2 p3 = qs_fmt_e2m1x2_x2m14(w32, 3) * 16384.0f;
                 const size_t k_off = g_off + size_t(wi) * 8u;
                 #pragma clang loop unroll(full)
                 for (uint rm = 0u; rm < RM; ++rm) {
@@ -845,7 +773,7 @@ inline void qs_mxfp4_qmv_multi_impl(
         }
     } else {
         for (uint g = kl; g < ng; g += 8u) {
-            const float sc = qs_e8m0_to_float(uint(s_row[g]));
+            const float sc = qs_fmt_e8m0_to_f32(qs_u8(s_row[g]));
             const device uchar* wg = w_row + size_t(g) * 16ul;
             float g_acc[RM];
             #pragma clang loop unroll(full)
@@ -854,10 +782,10 @@ inline void qs_mxfp4_qmv_multi_impl(
             #pragma clang loop unroll(full)
             for (uint wi = 0u; wi < 4u; ++wi) {
                 const uint w32 = qs_load_u32(wg + wi * 4u, al4);
-                const float2 p0 = qs_e2m1x2_x2m14(w32, 0) * 16384.0f;
-                const float2 p1 = qs_e2m1x2_x2m14(w32, 1) * 16384.0f;
-                const float2 p2 = qs_e2m1x2_x2m14(w32, 2) * 16384.0f;
-                const float2 p3 = qs_e2m1x2_x2m14(w32, 3) * 16384.0f;
+                const float2 p0 = qs_fmt_e2m1x2_x2m14(w32, 0) * 16384.0f;
+                const float2 p1 = qs_fmt_e2m1x2_x2m14(w32, 1) * 16384.0f;
+                const float2 p2 = qs_fmt_e2m1x2_x2m14(w32, 2) * 16384.0f;
+                const float2 p3 = qs_fmt_e2m1x2_x2m14(w32, 3) * 16384.0f;
                 const size_t k_off = g_off + size_t(wi) * 8u;
                 #pragma clang loop unroll(full)
                 for (uint rm = 0u; rm < RM; ++rm) {
@@ -948,10 +876,10 @@ kernel void qs_nvfp4_qmv(
         #pragma clang loop unroll(full)
         for (uint wi = 0u; wi < 2u; ++wi) {
             const uint w32 = qs_load_u32(wg + wi * 4u, al4);
-            const float2 p0 = qs_e2m1x2_x2m14(w32, 0) * 16384.0f;
-            const float2 p1 = qs_e2m1x2_x2m14(w32, 1) * 16384.0f;
-            const float2 p2 = qs_e2m1x2_x2m14(w32, 2) * 16384.0f;
-            const float2 p3 = qs_e2m1x2_x2m14(w32, 3) * 16384.0f;
+            const float2 p0 = qs_fmt_e2m1x2_x2m14(w32, 0) * 16384.0f;
+            const float2 p1 = qs_fmt_e2m1x2_x2m14(w32, 1) * 16384.0f;
+            const float2 p2 = qs_fmt_e2m1x2_x2m14(w32, 2) * 16384.0f;
+            const float2 p3 = qs_fmt_e2m1x2_x2m14(w32, 3) * 16384.0f;
             const size_t k = xg_off + wi * 8u;
             g_acc += qs_load_f(x_raw, k + 0u, p.io_dtype) * p0.x +
                      qs_load_f(x_raw, k + 1u, p.io_dtype) * p1.x +
@@ -1075,17 +1003,17 @@ kernel void qs_gather_qmm_mxfp4(
     if (p.io_dtype == 1u) {
         const device bfloat16_t* x_bf = reinterpret_cast<const device bfloat16_t*>(x_raw) + x_row_off;
         for (uint g = kl; g < ng; g += 8u) {
-            const float sc = qs_e8m0_to_float(uint(s_row[g]));
+            const float sc = qs_fmt_e8m0_to_f32(qs_u8(s_row[g]));
             const device uchar* wg = w_row + size_t(g) * 16ul;
             const device bfloat16_t* xg = x_bf + size_t(g) * 32ul;
             float g_acc = 0.0f;
             #pragma clang loop unroll(full)
             for (uint wi = 0u; wi < 4u; ++wi) {
                 const uint w32 = qs_load_u32(wg + wi * 4u, al4);
-                const float2 p0 = qs_e2m1x2_x2m14(w32, 0) * 16384.0f;
-                const float2 p1 = qs_e2m1x2_x2m14(w32, 1) * 16384.0f;
-                const float2 p2 = qs_e2m1x2_x2m14(w32, 2) * 16384.0f;
-                const float2 p3 = qs_e2m1x2_x2m14(w32, 3) * 16384.0f;
+                const float2 p0 = qs_fmt_e2m1x2_x2m14(w32, 0) * 16384.0f;
+                const float2 p1 = qs_fmt_e2m1x2_x2m14(w32, 1) * 16384.0f;
+                const float2 p2 = qs_fmt_e2m1x2_x2m14(w32, 2) * 16384.0f;
+                const float2 p3 = qs_fmt_e2m1x2_x2m14(w32, 3) * 16384.0f;
                 const uint k = wi * 8u;
                 g_acc += float(xg[k + 0u]) * p0.x + float(xg[k + 1u]) * p1.x +
                          float(xg[k + 2u]) * p2.x + float(xg[k + 3u]) * p3.x +
@@ -1096,17 +1024,17 @@ kernel void qs_gather_qmm_mxfp4(
         }
     } else {
         for (uint g = kl; g < ng; g += 8u) {
-            const float sc = qs_e8m0_to_float(uint(s_row[g]));
+            const float sc = qs_fmt_e8m0_to_f32(qs_u8(s_row[g]));
             const device uchar* wg = w_row + size_t(g) * 16ul;
             const size_t xg_off = x_row_off + size_t(g) * 32ul;
             float g_acc = 0.0f;
             #pragma clang loop unroll(full)
             for (uint wi = 0u; wi < 4u; ++wi) {
                 const uint w32 = qs_load_u32(wg + wi * 4u, al4);
-                const float2 p0 = qs_e2m1x2_x2m14(w32, 0) * 16384.0f;
-                const float2 p1 = qs_e2m1x2_x2m14(w32, 1) * 16384.0f;
-                const float2 p2 = qs_e2m1x2_x2m14(w32, 2) * 16384.0f;
-                const float2 p3 = qs_e2m1x2_x2m14(w32, 3) * 16384.0f;
+                const float2 p0 = qs_fmt_e2m1x2_x2m14(w32, 0) * 16384.0f;
+                const float2 p1 = qs_fmt_e2m1x2_x2m14(w32, 1) * 16384.0f;
+                const float2 p2 = qs_fmt_e2m1x2_x2m14(w32, 2) * 16384.0f;
+                const float2 p3 = qs_fmt_e2m1x2_x2m14(w32, 3) * 16384.0f;
                 const size_t k = xg_off + wi * 8u;
                 g_acc += qs_load_f(x_raw, k + 0u, p.io_dtype) * p0.x +
                          qs_load_f(x_raw, k + 1u, p.io_dtype) * p1.x +
@@ -1173,7 +1101,7 @@ kernel void qs_gather_qmm_mxfp8(
     if (p.io_dtype == 1u) {
         const device bfloat16_t* x_bf = reinterpret_cast<const device bfloat16_t*>(x_raw) + x_row_off;
         for (uint g = kl; g < ng; g += 8u) {
-            const float sc = qs_e8m0_to_float(uint(s_row[g]));
+            const float sc = qs_fmt_e8m0_to_f32(qs_u8(s_row[g]));
             const device uchar* wg = w_row + size_t(g) * 32ul;
             const device bfloat16_t* xg = x_bf + size_t(g) * 32ul;
             float g_acc = 0.0f;
@@ -1191,7 +1119,7 @@ kernel void qs_gather_qmm_mxfp8(
         }
     } else {
         for (uint g = kl; g < ng; g += 8u) {
-            const float sc = qs_e8m0_to_float(uint(s_row[g]));
+            const float sc = qs_fmt_e8m0_to_f32(qs_u8(s_row[g]));
             const device uchar* wg = w_row + size_t(g) * 32ul;
             const size_t xg_off = x_row_off + size_t(g) * 32ul;
             float g_acc = 0.0f;
@@ -1266,10 +1194,10 @@ kernel void qs_gather_qmm_nvfp4(
         #pragma clang loop unroll(full)
         for (uint wi = 0u; wi < 2u; ++wi) {
             const uint w32 = qs_load_u32(wg + wi * 4u, al4);
-            const float2 p0 = qs_e2m1x2_x2m14(w32, 0) * 16384.0f;
-            const float2 p1 = qs_e2m1x2_x2m14(w32, 1) * 16384.0f;
-            const float2 p2 = qs_e2m1x2_x2m14(w32, 2) * 16384.0f;
-            const float2 p3 = qs_e2m1x2_x2m14(w32, 3) * 16384.0f;
+            const float2 p0 = qs_fmt_e2m1x2_x2m14(w32, 0) * 16384.0f;
+            const float2 p1 = qs_fmt_e2m1x2_x2m14(w32, 1) * 16384.0f;
+            const float2 p2 = qs_fmt_e2m1x2_x2m14(w32, 2) * 16384.0f;
+            const float2 p3 = qs_fmt_e2m1x2_x2m14(w32, 3) * 16384.0f;
             const size_t k = xg_off + wi * 8u;
             g_acc += qs_load_f(x_raw, k + 0u, p.io_dtype) * p0.x +
                      qs_load_f(x_raw, k + 1u, p.io_dtype) * p1.x +
@@ -1403,7 +1331,7 @@ inline void qs_unpack_mxfp8_16_to_sm_code(
             dst_u4[0] = uint4(as_type<uint2>(b0), as_type<uint2>(b1));
             dst_u4[1] = uint4(as_type<uint2>(b2), as_type<uint2>(b3));
         } else {
-            const float sc = qs_e8m0_to_float(s_code);
+            const float sc = qs_fmt_e8m0_to_f32(qs_u8(s_code));
             const vec<bfloat16_t, 4> b0 = vec<bfloat16_t, 4>(qs_fmt_fp8_e4m3x4_to_f32x4(w0) * sc);
             const vec<bfloat16_t, 4> b1 = vec<bfloat16_t, 4>(qs_fmt_fp8_e4m3x4_to_f32x4(w1) * sc);
             const vec<bfloat16_t, 4> b2 = vec<bfloat16_t, 4>(qs_fmt_fp8_e4m3x4_to_f32x4(w2) * sc);
@@ -1451,10 +1379,10 @@ inline void qs_unpack_fp4_16_to_sm(
         #pragma clang loop unroll(full)
         for (uint wi = 0u; wi < 2u; ++wi) {
             const uint w32 = qs_load_u32(w_ptr + wi * 4u, al4);
-            const float2 p0 = qs_e2m1x2_x2m14(w32, 0) * 16384.0f;
-            const float2 p1 = qs_e2m1x2_x2m14(w32, 1) * 16384.0f;
-            const float2 p2 = qs_e2m1x2_x2m14(w32, 2) * 16384.0f;
-            const float2 p3 = qs_e2m1x2_x2m14(w32, 3) * 16384.0f;
+            const float2 p0 = qs_fmt_e2m1x2_x2m14(w32, 0) * 16384.0f;
+            const float2 p1 = qs_fmt_e2m1x2_x2m14(w32, 1) * 16384.0f;
+            const float2 p2 = qs_fmt_e2m1x2_x2m14(w32, 2) * 16384.0f;
+            const float2 p3 = qs_fmt_e2m1x2_x2m14(w32, 3) * 16384.0f;
             const float4 q0 = float4(p0.x, p1.x, p2.x, p3.x) * sc;
             const float4 q1 = float4(p0.y, p1.y, p2.y, p3.y) * sc;
             const vec<bfloat16_t, 4> b0 = vec<bfloat16_t, 4>(q0);
@@ -2012,7 +1940,7 @@ kernel void qs_mxfp4_qmm_nax(
     if (ng32 > 0) {
         {
             threadgroup uint4* dst_u4 = (threadgroup uint4*)(smB[0] + row_b * SMB_STRIDE + half_idx * 16u);
-            const float sc0 = valid_n ? qs_e8m0_to_float(uint(s_row[0])) : 0.0f;
+            const float sc0 = valid_n ? qs_fmt_e8m0_to_f32(qs_u8(s_row[0])) : 0.0f;
             qs_unpack_fp4_16_to_sm(dst_u4, w_row, sc0, valid_n, al4);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2024,7 +1952,7 @@ kernel void qs_mxfp4_qmm_nax(
 
             if (has_nxt) {
                 threadgroup uint4* dst_u4 = (threadgroup uint4*)(smB[nxt_buf] + row_b * SMB_STRIDE + half_idx * 16u);
-                const float sc_nxt = valid_n ? qs_e8m0_to_float(uint(s_row[g + 1])) : 0.0f;
+                const float sc_nxt = valid_n ? qs_fmt_e8m0_to_f32(qs_u8(s_row[g + 1])) : 0.0f;
                 qs_unpack_fp4_16_to_sm(dst_u4, w_row + size_t(g + 1) * 16ul, sc_nxt, valid_n, al4);
             }
 

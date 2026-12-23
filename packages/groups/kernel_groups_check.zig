@@ -88,8 +88,8 @@ pub const HW_TRIG_ALLOWLIST = [_]HwTrigAllowlistEntry{
     .{
         .rel_path = "packages/groups/elem/kernels/qs_elem_nn_sdpa.qk.hpp",
         .sincos_calls = 4,
-        .exp2_calls = 4,
-        .reason = "stock-MLX fallback qs_elem_rope_{bf16,f32} + MXFP4 e8m0 scale",
+        .exp2_calls = 2,
+        .reason = "stock-MLX fallback qs_elem_rope_{bf16,f32}",
     },
     .{
         .rel_path = "packages/groups/elem/kernels/qs_elem_unary_binary.qk.hpp",
