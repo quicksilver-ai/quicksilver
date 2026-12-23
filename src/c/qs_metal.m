@@ -923,26 +923,8 @@ QS_HIDDEN int qs_buffer_copy_to_host(void* queue, void* buf, void* dst, size_t l
             memcpy(dst, direct, len);
             return 0;
         }
-        id<MTLDevice> dev = [q device];
-        if (!dev) return -1;
-        id<MTLBuffer> staging = [dev newBufferWithLength:len options:MTLResourceStorageModeShared];
-        if (!staging) return -1;
-        id<MTLCommandBuffer> cb = [q commandBuffer];
-        if (!cb) return -1;
-        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-        if (!blit) return -1;
-        [blit copyFromBuffer:src sourceOffset:0 toBuffer:staging destinationOffset:0 size:len];
-        [blit endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if ([cb status] != MTLCommandBufferStatusCompleted) {
-            qs_record_cmdbuf_failure(cb, "Metal blit command buffer failed");
-            return -2;
-        }
-        void* stg_ptr = [staging contents];
-        if (stg_ptr == NULL) return -1;
-        memcpy(dst, stg_ptr, len);
-        return 0;
+        // Fail closed rather than allocating an untracked staging MTLBuffer (#1028).
+        return -1;
     }
 }
 

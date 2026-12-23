@@ -344,7 +344,9 @@ test "#1056 (N3): wiredHeadroom prevents futile SlabPool trim when reserved fill
     vt.residencyRemove = FakePool.resRem;
     vt.residencyCommit = FakePool.resCommit;
 
-    var prof = try makeUnifiedProfile(alloc, 16384, 16 * SLAB, null, 10 * SLAB);
+    // Two-limit profile (#1028): alloc_ceiling = 14 * SLAB (enough for allocations),
+    // wired_ceiling = 10 * SLAB (tight residency limit).
+    var prof = try makeUnifiedProfile(alloc, 16384, 16 * SLAB, 16 * SLAB, 10 * SLAB);
     defer prof.deinit(alloc);
     const facts = try qs.device_facts.initForTest(&prof);
     defer qs.device_facts.deinitForTest(facts);
@@ -369,33 +371,39 @@ test "#1056 (N3): wiredHeadroom prevents futile SlabPool trim when reserved fill
     try std.testing.expect(pb1.buf.isWired());
     pool.release(pb1);
 
-    // Reserve 9 * SLAB -> only 1 * SLAB of budget remains for unreserved wiring (`wiredHeadroom == 0`).
+    // Reserve + wire 9 * SLAB of charged weights -> wired = 10 * SLAB (`wiredLimitHeadroom == 0`,
+    // only 1 * SLAB of idle wired slabs exist in pool).
     var res9 = try facts.ledger.lease(9 * SLAB, .device);
     defer res9.release();
-    try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredHeadroom());
+    try std.testing.expect(facts.ledger.tryReserveWired(9 * SLAB, true));
+    var res9_wired = true;
+    defer if (res9_wired) facts.ledger.releaseWired(9 * SLAB, true);
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredLimitHeadroom());
 
-    // Acquiring 2 * SLAB cannot fit even if pb1 were trimmed -> MUST NOT evict pb1!
+    // Acquiring 2 * SLAB cannot fit in wired_limit even if pb1 (1 * SLAB) were trimmed -> MUST NOT evict pb1!
     const rems_before = FakePool.rems.load(.acquire);
     const pb2 = try pool.acquireExactIdle(2 * SLAB);
     defer std.heap.c_allocator.free(pb2.buf.ptr.?[0..pb2.buf.len]);
     try std.testing.expect(!pb2.buf.isWired());
     try std.testing.expectEqual(rems_before, FakePool.rems.load(.acquire));
-    try std.testing.expectEqual(@as(u64, SLAB), facts.ledger.wiredBytes());
+    try std.testing.expectEqual(@as(u64, 10 * SLAB), facts.ledger.wiredBytes());
 
     // Acquiring 1 * SLAB CAN fit by trimming idle pb1 -> evicts pb1 and wires pb3.
     const pb3 = try pool.acquireExactIdle(SLAB);
     defer std.heap.c_allocator.free(pb3.buf.ptr.?[0..pb3.buf.len]);
     try std.testing.expect(pb3.buf.isWired());
     try std.testing.expectEqual(rems_before + 1, FakePool.rems.load(.acquire));
-    try std.testing.expectEqual(@as(u64, SLAB), facts.ledger.wiredBytes());
+    try std.testing.expectEqual(@as(u64, 10 * SLAB), facts.ledger.wiredBytes());
     pool.release(pb3);
     pool.release(pb2);
 
     // Charged weight windows filling a lowered `wired_limit` MUST NOT trigger futile idle-slab trim:
     // Release `res9`, pool one idle wired slab (`pb_idle`), wire 2 * SLAB of charged weight windows,
-    // and lower `wired_limit` to 3 * SLAB (2 * SLAB charged + 1 * SLAB idle = 3 * SLAB), so
-    // `wiredUnreservedCap() == 1 * SLAB`. Requesting 2 * SLAB cannot fit even if `pb_idle` were
-    // evicted -> `pb_idle` MUST stay wired (0 removes, `wiredBytes == 3 * SLAB`).
+    // and lower `wired_limit` to 3 * SLAB (2 * SLAB charged + 1 * SLAB idle = 3 * SLAB).
+    // Requesting 2 * SLAB cannot fit even if `pb_idle` were evicted -> `pb_idle` MUST stay wired
+    // (0 removes, `wiredBytes == 3 * SLAB`).
+    facts.ledger.releaseWired(9 * SLAB, true);
+    res9_wired = false;
     res9.release();
     const pb_idle = try pool.acquireForGpu(SLAB);
     defer if (!pb_idle.from_pool) std.heap.c_allocator.free(pb_idle.buf.ptr.?[0..pb_idle.buf.len]);
@@ -404,7 +412,6 @@ test "#1056 (N3): wiredHeadroom prevents futile SlabPool trim when reserved fill
     try std.testing.expect(facts.ledger.tryReserveWired(2 * SLAB, true));
     defer facts.ledger.releaseWired(2 * SLAB, true);
     _ = try facts.ledger.setWiredLimit(3 * SLAB);
-    try std.testing.expectEqual(@as(u64, SLAB), facts.ledger.wiredUnreservedCap());
     try std.testing.expectEqual(@as(u64, 3 * SLAB), facts.ledger.wiredBytes());
     const rems_before_charged = FakePool.rems.load(.acquire);
     const pb4 = try pool.acquireExactIdle(2 * SLAB);
@@ -454,7 +461,9 @@ test "#1056 (D1/D5): two Contexts share one DeviceFacts ceiling and late drop co
     vt.residencyRemove = MockCtx.resRem;
     vt.residencyCommit = MockCtx.resCommit;
 
-    var prof = try makeUnifiedProfile(alloc, 16384, 16 * SLAB, null, 2 * SLAB);
+    // Two-limit profile (#1028): alloc_ceiling = 3.5 * SLAB (allows allocating b1, b2, b3),
+    // wired_ceiling = 2 * SLAB (only 2 slabs can be wired simultaneously across ctx1 + ctx2).
+    var prof = try makeUnifiedProfile(alloc, 16384, 16 * SLAB, 4 * SLAB, 2 * SLAB);
     defer prof.deinit(alloc);
     const facts = try qs.device_facts.initForTest(&prof);
     defer qs.device_facts.deinitForTest(facts);
@@ -955,11 +964,11 @@ test "#1121 P1 (M33): MappedBacking defers munmap and Lease release across in-fl
     defer alloc.free(sharded_dir);
 
     // 1. Single-file reload while CB holds wrapped window:
-    //    Budget = exact 1 * PG. In-flight hold keeps mmap + Lease alive across sf.deinit(),
-    //    so immediate reload returns MemoryBudgetExceeded; dropping hold unmaps & releases Lease,
-    //    allowing reload to succeed.
+    //    Start with 2*PG ceiling to exercise unbacked WrapCache -> MappedBacking lease handoff
+    //    (proving `attachBackingIfMissingLocked` releases the duplicate unbacked lease so reserved
+    //    drops back to 1*PG), then narrow to 1*PG so reload refuses until in_flight drops.
     {
-        var prof = try makeUnifiedProfile(alloc, PG, 64 * 1024 * 1024, null, PG);
+        var prof = try makeUnifiedProfile(alloc, PG, 64 * 1024 * 1024, null, 2 * PG);
         defer prof.deinit(alloc);
         const facts = try qs.device_facts.initForTest(&prof);
         defer qs.device_facts.deinitForTest(facts);
@@ -974,15 +983,21 @@ test "#1121 P1 (M33): MappedBacking defers munmap and Lease release across in-fl
         defer ctx.deinit();
 
         var sf = try qs.SafetensorsFile.open(alloc, &ctx, single_path);
+        var sf_closed = false;
+        defer if (!sf_closed) sf.deinit();
         try std.testing.expectEqual(@as(u64, PG), facts.ledger.reservedBytes());
         // Simulate prior unbacked WrapCache hit on the same address, then SafetensorsFile.wrapTensor
-        // attaches MappedBacking onto the cached entry!
+        // attaches MappedBacking onto the cached entry and releases the duplicate unbacked lease!
         _ = try ctx.wraps.wrapExternal(dev, @ptrCast(sf.data.ptr), sf.data.len);
+        try std.testing.expectEqual(@as(u64, 2 * PG), facts.ledger.reservedBytes());
         const t0 = try sf.wrapTensor("w0");
+        try std.testing.expectEqual(@as(u64, PG), facts.ledger.reservedBytes());
+        _ = facts.ledger.setAllocLimitReturningPrevious(PG);
         const in_flight = t0.owner.?;
         in_flight.retain();
 
         sf.deinit();
+        sf_closed = true;
         // Mapping and Lease remain live while in_flight holds the wrapped window.
         try std.testing.expectEqual(@as(u64, PG), facts.ledger.reservedBytes());
         try std.testing.expectEqualSlices(u8, &pay0, @as([*]const u8, @ptrCast(t0.hostPtr().?))[0..pay0.len]);
@@ -1244,15 +1259,18 @@ test "#1121 P1 (D5): discrete LeaseDomain.host_mapped is independent of VRAM and
     try std.testing.expectEqual(@as(u64, 4096), facts.ledger.reservedBytes());
     try std.testing.expectEqual(@as(u64, 3 * PG), facts.ledger.hostMappedReservedBytes());
 
-    // 3. Buffer wire on residencyAdd == null is a 0-charge no-op.
+    // 3. Buffer wire on residencyAdd == null is a 0-charge no-op (while buffer alloc itself is leased).
     var b = try ctx.allocBuffer(PG);
-    defer b.deinit();
+    var b_closed = false;
+    defer if (!b_closed) b.deinit();
     try std.testing.expect(!b.wire());
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredBytes());
     const ev = b.evict();
     try std.testing.expect(!ev.was_wired);
     try std.testing.expect(ev.safe_to_purge);
 
+    b.deinit();
+    b_closed = true;
     kv_v.deinit();
     kv_k.deinit();
     kv_closed = true;
@@ -1660,4 +1678,364 @@ test "#1121 P3: inline GpuHold(.external) single drop order, wireTracked auto-re
     td_buf.evictAtOwnerTeardown();
     try std.testing.expect(!td_buf.isWired());
     try std.testing.expectEqualStrings("RC", OrderSpy.events[0..OrderSpy.count]);
+}
+
+test "#1028: two-limit alloc_ceiling vs wired_ceiling table with 4..32 GiB macOS reserve" {
+    const alloc = std.testing.allocator;
+    const gib: u64 = 1024 * 1024 * 1024;
+    const mib: u64 = 1024 * 1024;
+
+    // 1. 16 GiB Mac: 4 GiB OS reserve floor -> alloc_ceiling = 12 GiB.
+    {
+        // Stock ws (~10.7 GiB) < 12 GiB: wired_ceiling = ws, alloc_ceiling = 12 GiB.
+        const stock_ws = 10956 * mib;
+        var p = try makeUnifiedProfile(alloc, 16384, 8 * gib, 16 * gib, stock_ws);
+        defer p.deinit(alloc);
+        const f = try qs.device_facts.initForTest(&p);
+        defer qs.device_facts.deinitForTest(f);
+        try std.testing.expectEqual(@as(u64, 12 * gib), f.ledger.allocCeilingBytes());
+        try std.testing.expectEqual(@as(u64, 12 * gib), f.ledger.effectiveAllocLimitBytes());
+        try std.testing.expectEqual(stock_ws, f.ledger.budgetBytes());
+        try std.testing.expectEqual(stock_ws, f.ledger.wiredLimit());
+    }
+    {
+        // Raised iogpu.wired_limit_mb (15 GiB) -> both ceilings clamp to 12 GiB.
+        var p = try makeUnifiedProfile(alloc, 16384, 8 * gib, 16 * gib, 15 * gib);
+        defer p.deinit(alloc);
+        const f = try qs.device_facts.initForTest(&p);
+        defer qs.device_facts.deinitForTest(f);
+        try std.testing.expectEqual(@as(u64, 12 * gib), f.ledger.allocCeilingBytes());
+        try std.testing.expectEqual(@as(u64, 12 * gib), f.ledger.budgetBytes());
+    }
+
+    // 2. 64 GiB Mac: 8 GiB reserve -> alloc_ceiling = 56 GiB; stock ws = 48 GiB.
+    {
+        var p = try makeUnifiedProfile(alloc, 16384, 32 * gib, 64 * gib, 48 * gib);
+        defer p.deinit(alloc);
+        const f = try qs.device_facts.initForTest(&p);
+        defer qs.device_facts.deinitForTest(f);
+        try std.testing.expectEqual(@as(u64, 56 * gib), f.ledger.allocCeilingBytes());
+        try std.testing.expectEqual(@as(u64, 48 * gib), f.ledger.budgetBytes());
+    }
+
+    // 3. 128 GiB Mac: 16 GiB reserve -> alloc_ceiling = 112 GiB; stock ws = 96 GiB.
+    {
+        var p = try makeUnifiedProfile(alloc, 16384, 64 * gib, 128 * gib, 96 * gib);
+        defer p.deinit(alloc);
+        const f = try qs.device_facts.initForTest(&p);
+        defer qs.device_facts.deinitForTest(f);
+        try std.testing.expectEqual(@as(u64, 112 * gib), f.ledger.allocCeilingBytes());
+        try std.testing.expectEqual(@as(u64, 96 * gib), f.ledger.budgetBytes());
+    }
+
+    // 4. 512 GiB Mac (m512, wired_limit_mb=512000 = 500 GiB): 32 GiB reserve -> both 480 GiB.
+    {
+        var p = try makeUnifiedProfile(alloc, 16384, 256 * gib, 512 * gib, 500 * gib);
+        defer p.deinit(alloc);
+        const f = try qs.device_facts.initForTest(&p);
+        defer qs.device_facts.deinitForTest(f);
+        try std.testing.expectEqual(@as(u64, 480 * gib), f.ledger.allocCeilingBytes());
+        try std.testing.expectEqual(@as(u64, 480 * gib), f.ledger.budgetBytes());
+    }
+}
+
+test "#1028: PS-5 Buffer.alloc and PS-4 unbacked wrap fail with OutOfMemory BEFORE backend calls" {
+    const alloc = std.testing.allocator;
+    const PG: usize = 16384;
+
+    var spy: WeightsCloseSpy = .{};
+    defer spy.deinit(alloc);
+    WeightsCloseSpy.g_spy = &spy;
+    defer WeightsCloseSpy.g_spy = null;
+
+    // Small fake ceiling: 3 * PG (48 KiB), never near real RAM.
+    var prof = try makeUnifiedProfile(alloc, PG, 64 * PG, null, 3 * PG);
+    defer prof.deinit(alloc);
+    const facts = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(facts);
+
+    var vt = hal.stubVTable(.metal);
+    vt.deviceRelease = WeightsCloseSpy.noopRel;
+    vt.streamRelease = WeightsCloseSpy.noopRel;
+    vt.bufferAlloc = WeightsCloseSpy.bufAlloc;
+    vt.bufferWrapHostNoCopy = WeightsCloseSpy.wrapNoCopy;
+    vt.bufferRelease = WeightsCloseSpy.bufRelease;
+    vt.residencyAdd = WeightsCloseSpy.resAdd;
+    vt.residencyRemove = WeightsCloseSpy.resRem;
+    vt.residencyCommit = WeightsCloseSpy.resCommit;
+
+    const dev: qs.Device = .{
+        .vt = &vt,
+        .raw = @ptrCast(&spy),
+        .info = .{ .backend = .metal, .has_unified_memory = true, .max_buffer_bytes = 64 * PG },
+        .env = try qs.config.snapshot(),
+        .facts = facts,
+    };
+    var ctx = try qs.Context.initFromDeviceAndStream(alloc, dev, .{ .vt = &vt, .raw = @ptrCast(&spy) });
+    defer ctx.deinit();
+
+    // 1. PS-5: alloc 2*PG succeeds; second 2*PG fails with OutOfMemory BEFORE bufferAlloc is called!
+    var b1 = try ctx.allocBuffer(2 * PG);
+    try std.testing.expectEqual(@as(usize, 1), spy.alloc_calls);
+    try std.testing.expectEqual(@as(u64, 2 * PG), facts.ledger.reservedBytes());
+    try std.testing.expectEqual(@as(u64, PG), facts.ledger.allocHeadroom());
+
+    try std.testing.expectError(Error.OutOfMemory, ctx.allocBuffer(2 * PG));
+    try std.testing.expectEqual(@as(usize, 1), spy.alloc_calls); // ZERO backend alloc on OOM!
+    try std.testing.expectEqual(@as(u64, 2 * PG), facts.ledger.reservedBytes());
+
+    // 2. PS-4: unbacked WrapCache.wrapExternal takes remaining 1*PG; next 1*PG fails BEFORE wrapNoCopy!
+    const host_pages = try alloc.alignedAlloc(u8, .fromByteUnits(PG), 2 * PG);
+    defer alloc.free(host_pages);
+    @memset(host_pages, 0);
+
+    _ = try ctx.wraps.wrapExternal(dev, host_pages.ptr, PG);
+    try std.testing.expectEqual(@as(usize, 1), spy.wrap_calls);
+    try std.testing.expectEqual(@as(u64, 3 * PG), facts.ledger.reservedBytes());
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.allocHeadroom());
+
+    try std.testing.expectError(Error.OutOfMemory, ctx.wraps.wrapExternal(dev, host_pages.ptr + PG, PG));
+    try std.testing.expectEqual(@as(usize, 1), spy.wrap_calls); // ZERO backend wrap on OOM!
+
+    try std.testing.expectError(Error.OutOfMemory, qs.buffer.wrapHostRange(dev, host_pages.ptr + PG, PG, .round_out));
+    try std.testing.expectEqual(@as(usize, 1), spy.wrap_calls);
+
+    // 3. Releasing b1 restores 2*PG headroom so subsequent alloc succeeds.
+    b1.deinit();
+    try std.testing.expectEqual(@as(u64, PG), facts.ledger.reservedBytes());
+    try std.testing.expectEqual(@as(u64, 2 * PG), facts.ledger.allocHeadroom());
+    var b2 = try ctx.allocBuffer(2 * PG);
+    defer b2.deinit();
+    try std.testing.expectEqual(@as(usize, 2), spy.alloc_calls);
+}
+
+test "#1028: SlabPool evicts idle slabs on allocHeadroom miss and fails cleanly when live fills ceiling" {
+    const alloc = std.testing.allocator;
+    const SLAB: usize = 64 * 1024;
+
+    var spy: WeightsCloseSpy = .{};
+    defer spy.deinit(alloc);
+    WeightsCloseSpy.g_spy = &spy;
+    defer WeightsCloseSpy.g_spy = null;
+
+    // Small fake ceiling: 3 * SLAB (192 KiB).
+    var prof = try makeUnifiedProfile(alloc, 16384, 16 * SLAB, null, 3 * SLAB);
+    defer prof.deinit(alloc);
+    const facts = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(facts);
+
+    var vt = hal.stubVTable(.metal);
+    vt.deviceRelease = WeightsCloseSpy.noopRel;
+    vt.streamRelease = WeightsCloseSpy.noopRel;
+    vt.bufferAlloc = WeightsCloseSpy.bufAlloc;
+    vt.bufferRelease = WeightsCloseSpy.bufRelease;
+    vt.residencyAdd = WeightsCloseSpy.resAdd;
+    vt.residencyRemove = WeightsCloseSpy.resRem;
+    vt.residencyCommit = WeightsCloseSpy.resCommit;
+
+    const dev: qs.Device = .{
+        .vt = &vt,
+        .raw = @ptrCast(&spy),
+        .info = .{ .backend = .metal, .has_unified_memory = true, .max_buffer_bytes = 16 * SLAB },
+        .env = try qs.config.snapshot(),
+        .facts = facts,
+    };
+    const queue: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&spy) };
+    const hc = try qs.HoldContext.createForQueue(queue.raw, WeightsCloseSpy.resAdd, WeightsCloseSpy.resRem, WeightsCloseSpy.resCommit, &facts.ledger);
+    defer hc.destroy();
+
+    var pool = try qs.SlabPool.initWithHoldContext(alloc, dev, queue, hc);
+    defer pool.deinit();
+
+    // 1. Pool two idle 1*SLAB slabs (occupies 2*SLAB of 3*SLAB ceiling).
+    const s1 = try pool.acquireForGpu(SLAB);
+    const s2 = try pool.acquireForGpu(SLAB);
+    pool.release(s1);
+    pool.release(s2);
+    try std.testing.expectEqual(@as(u64, 2 * SLAB), facts.ledger.reservedBytes());
+    try std.testing.expectEqual(@as(usize, 2 * SLAB), pool.pooledBytes());
+
+    // 2. Acquire 2*SLAB (miss in 128 KiB class): pool MUST evict an idle 64 KiB slab so 2*SLAB fits!
+    const s_big = try pool.acquireForGpu(2 * SLAB);
+    try std.testing.expectEqual(@as(usize, 2 * SLAB), s_big.capacity);
+    try std.testing.expect(facts.ledger.reservedBytes() <= 3 * SLAB);
+
+    // 3. While s_big (2*SLAB) is LIVE, requesting another 2*SLAB cannot fit even after draining idle slabs -> OutOfMemory before bufferAlloc!
+    const allocs_before_oom = spy.alloc_calls;
+    try std.testing.expectError(Error.OutOfMemory, pool.acquireForGpu(2 * SLAB));
+    try std.testing.expectEqual(allocs_before_oom, spy.alloc_calls);
+    try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+
+    // 4. Releasing s_big puts it in pool; acquiring exact 3*SLAB evicts s_big and succeeds!
+    pool.release(s_big);
+    const s_exact = try pool.acquireExactIdle(3 * SLAB);
+    try std.testing.expectEqual(@as(u64, 3 * SLAB), facts.ledger.reservedBytes());
+    pool.release(s_exact);
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
+}
+
+test "#1028: Stock-compatible clamping in setAllocLimitReturningPrevious and setWiredLimitWithRawCap" {
+    const alloc = std.testing.allocator;
+    const gib: u64 = 1024 * 1024 * 1024;
+
+    var p = try makeUnifiedProfile(alloc, 16384, 256 * gib, 512 * gib, 500 * gib);
+    defer p.deinit(alloc);
+    const f = try qs.device_facts.initForTest(&p);
+    defer qs.device_facts.deinitForTest(f);
+
+    // Hardware ceilings on 512 GiB (ws = 500 GiB): alloc_ceiling = 480 GiB, wired_ceiling = 480 GiB.
+    try std.testing.expectEqual(@as(u64, 480 * gib), f.ledger.allocCeilingBytes());
+    try std.testing.expectEqual(@as(u64, 480 * gib), f.ledger.effectiveAllocLimitBytes());
+
+    // 1. mlx_set_memory_limit semantics: accepts any u64, returns previous configured, clamps internally <= alloc_ceiling.
+    try std.testing.expectEqual(@as(u64, 480 * gib), f.ledger.setAllocLimitReturningPrevious(16 * gib));
+    try std.testing.expectEqual(@as(u64, 16 * gib), f.ledger.effectiveAllocLimitBytes());
+    // Attempting to raise above alloc_ceiling (e.g. 1000 GiB) succeeds & returns 16 GiB, but stays clamped to 480 GiB!
+    try std.testing.expectEqual(@as(u64, 16 * gib), f.ledger.setAllocLimitReturningPrevious(1000 * gib));
+    try std.testing.expectEqual(@as(u64, 480 * gib), f.ledger.effectiveAllocLimitBytes());
+    // Next call sees the stored 1000 GiB as previous configured value (Stock MLX parity).
+    try std.testing.expectEqual(@as(u64, 1000 * gib), f.ledger.setAllocLimitReturningPrevious(64 * gib));
+    try std.testing.expectEqual(@as(u64, 64 * gib), f.ledger.effectiveAllocLimitBytes());
+    f.ledger.resetAllocLimitToDefault();
+    try std.testing.expectEqual(@as(u64, 480 * gib), f.ledger.effectiveAllocLimitBytes());
+
+    // 2. mlx_set_wired_limit semantics: refuses > raw_ws (500 GiB); accepts & clamps (480 GiB, 500 GiB] to 480 GiB.
+    try std.testing.expectError(Error.MemoryBudgetExceeded, f.ledger.setWiredLimitWithRawCap(500 * gib + 1, 500 * gib));
+    const r1 = try f.ledger.setWiredLimitWithRawCap(490 * gib, 500 * gib);
+    try std.testing.expectEqual(@as(u64, 0), r1.prev);
+    try std.testing.expect(r1.clamped);
+    try std.testing.expectEqual(@as(u64, 480 * gib), f.ledger.wiredLimit());
+
+    const r2 = try f.ledger.setWiredLimitWithRawCap(400 * gib, 500 * gib);
+    try std.testing.expectEqual(@as(u64, 490 * gib), r2.prev);
+    try std.testing.expect(!r2.clamped);
+    try std.testing.expectEqual(@as(u64, 400 * gib), f.ledger.wiredLimit());
+
+    // 3. External qsrv budget (`setExternalBudget`) is narrow-only and holds even if mlx_set_memory_limit widens.
+    try std.testing.expectEqual(@as(u64, 200 * gib), f.ledger.setExternalBudget(200 * gib));
+    try std.testing.expectEqual(@as(u64, 200 * gib), f.ledger.effectiveAllocLimitBytes());
+    _ = f.ledger.setAllocLimitReturningPrevious(480 * gib);
+    try std.testing.expectEqual(@as(u64, 200 * gib), f.ledger.effectiveAllocLimitBytes());
+    // Attempting to widen external budget above hardware alloc_ceiling (480 GiB) clamps to 480 GiB.
+    try std.testing.expectEqual(@as(u64, 480 * gib), f.ledger.setExternalBudget(600 * gib));
+    try std.testing.expectEqual(@as(u64, 480 * gib), f.ledger.setExternalBudget(0));
+
+    // 4. MLX v0.33.0 `set_memory_limit(0)` parity: stores 0 (next call returns 0), does NOT
+    //    hard-refuse allocations (stays bounded by min(alloc_ceiling, external_budget)).
+    try std.testing.expectEqual(@as(u64, 480 * gib), f.ledger.setAllocLimitReturningPrevious(0));
+    try std.testing.expectEqual(@as(u64, 480 * gib), f.ledger.effectiveAllocLimitBytes());
+    var l0 = try f.ledger.lease(16384, .device);
+    l0.release();
+    try std.testing.expectEqual(@as(u64, 0), f.ledger.setAllocLimitReturningPrevious(64 * gib));
+    try std.testing.expectEqual(@as(u64, 64 * gib), f.ledger.effectiveAllocLimitBytes());
+}
+
+test "#1028 (review #1 & #3): WrapCache host-OOM leaks 0 lease bytes; small SlabPool miss waits for in-flight GPU drop" {
+    const alloc = std.testing.allocator;
+    const PG: usize = 16384;
+    const SLAB: usize = 64 * 1024;
+
+    var spy: WeightsCloseSpy = .{};
+    defer spy.deinit(alloc);
+    WeightsCloseSpy.g_spy = &spy;
+    defer WeightsCloseSpy.g_spy = null;
+
+    var vt = hal.stubVTable(.metal);
+    vt.deviceRelease = WeightsCloseSpy.noopRel;
+    vt.streamRelease = WeightsCloseSpy.noopRel;
+    vt.bufferAlloc = WeightsCloseSpy.bufAlloc;
+    vt.bufferWrapHostNoCopy = WeightsCloseSpy.wrapNoCopy;
+    vt.bufferRelease = WeightsCloseSpy.bufRelease;
+    vt.residencyAdd = WeightsCloseSpy.resAdd;
+    vt.residencyRemove = WeightsCloseSpy.resRem;
+    vt.residencyCommit = WeightsCloseSpy.resCommit;
+
+    // Part A (review #1): Failing host allocator in WrapCache must release `wrap_lease` (0 leaked bytes).
+    {
+        var prof = try makeUnifiedProfile(alloc, PG, 16 * PG, null, 4 * PG);
+        defer prof.deinit(alloc);
+        const facts = try qs.device_facts.initForTest(&prof);
+        defer qs.device_facts.deinitForTest(facts);
+
+        const dev: qs.Device = .{
+            .vt = &vt,
+            .raw = @ptrCast(&spy),
+            .info = .{ .backend = .metal, .has_unified_memory = true, .max_buffer_bytes = 16 * PG },
+            .env = try qs.config.snapshot(),
+            .facts = facts,
+        };
+        const queue: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&spy) };
+        const hc = try qs.HoldContext.createForQueue(queue.raw, WeightsCloseSpy.resAdd, WeightsCloseSpy.resRem, WeightsCloseSpy.resCommit, &facts.ledger);
+        defer hc.destroy();
+
+        var fail_alloc = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        var wraps = qs.buffer.WrapCache.initWithVTableAndHoldContext(fail_alloc.allocator(), &vt, hc);
+        defer wraps.deinit();
+
+        const host_page = try alloc.alignedAlloc(u8, .fromByteUnits(PG), PG);
+        defer alloc.free(host_page);
+        @memset(host_page, 0);
+
+        try std.testing.expectError(Error.OutOfMemory, wraps.wrapExternal(dev, host_page.ptr, PG));
+        try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
+    }
+
+    // Part B (review #3): Small miss (< 16 MiB) near ceiling waits once for in-flight GPU completion
+    // that drops a dead buffer, then succeeds instead of returning spurious OutOfMemory.
+    {
+        var prof = try makeUnifiedProfile(alloc, PG, 16 * SLAB, null, 2 * SLAB);
+        defer prof.deinit(alloc);
+        const facts = try qs.device_facts.initForTest(&prof);
+        defer qs.device_facts.deinitForTest(facts);
+
+        const dev: qs.Device = .{
+            .vt = &vt,
+            .raw = @ptrCast(&spy),
+            .info = .{ .backend = .metal, .has_unified_memory = true, .max_buffer_bytes = 16 * SLAB },
+            .env = try qs.config.snapshot(),
+            .facts = facts,
+        };
+        const queue: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&spy) };
+        const hc = try qs.HoldContext.createForQueue(queue.raw, WeightsCloseSpy.resAdd, WeightsCloseSpy.resRem, WeightsCloseSpy.resCommit, &facts.ledger);
+        defer hc.destroy();
+
+        var pool = try qs.SlabPool.initWithHoldContext(alloc, dev, queue, hc);
+        defer pool.deinit();
+
+        // Fill ceiling (2 * SLAB): s_live (1 * SLAB) stays checked out; s_dead (1 * SLAB) is held
+        // only by an in-flight GPU completion handler and returned to the pool.
+        const s_live = try pool.acquireForGpu(SLAB);
+        const s_dead = try pool.acquireForGpu(SLAB);
+        const dead_hold = s_dead.buf.ownerHold().?;
+        try std.testing.expect(hc.beginHandler() != null);
+        dead_hold.retain();
+        pool.release(s_dead);
+
+        // Background thread completes the in-flight CB, dropping dead_hold and calling endHandler().
+        const Completer = struct {
+            hc: *qs.HoldContext,
+            h: *qs.lifecycle.hold.Hold,
+            fn run(self: @This()) void {
+                var ts: std.c.timespec = .{ .sec = 0, .nsec = 15 * std.time.ns_per_ms };
+                _ = std.c.nanosleep(&ts, null);
+                self.h.release();
+                self.hc.endHandler();
+            }
+        };
+        const th = try std.Thread.spawn(.{}, Completer.run, .{Completer{ .hc = hc, .h = dead_hold }});
+
+        // Request a small 1.5*SLAB miss (64 KiB < 96 KiB < 16 MiB): cannot reuse 64 KiB bucket,
+        // hits OutOfMemory on first try, waits for in-flight completion to drop s_dead, and succeeds!
+        // Wait: ceiling is 2*SLAB and s_live holds 1*SLAB, so requesting 1*SLAB via acquireExactIdle
+        // (small miss bypassing buckets) fits cleanly once s_dead drops!
+        const s_next = try pool.acquireExactIdle(SLAB);
+        th.join();
+
+        try std.testing.expectEqual(@as(usize, SLAB), s_next.capacity);
+        try std.testing.expect(pool.backpressureWaitCount() >= 1);
+        pool.release(s_next);
+        pool.release(s_live);
+        pool.clearCache();
+        try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
+    }
 }

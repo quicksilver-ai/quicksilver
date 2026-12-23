@@ -79,7 +79,8 @@ class CiPathRouterTests(unittest.TestCase):
                 plan = self._decide([path])
                 self.assertFalse(plan["docs_only"])
                 self.assertTrue(plan["run_builds"])
-                self.assertEqual(plan["outputs"], {"docs_only": "false", "run_builds": "true"})
+                self.assertEqual(plan["outputs"]["docs_only"], "false")
+                self.assertEqual(plan["outputs"]["run_builds"], "true")
 
     def test_02_plain_unreferenced_doc_and_docs_image_skip_builds(self) -> None:
         # Use a temp repo so committed test literals cannot self-match via `git grep HEAD`.
@@ -99,7 +100,8 @@ class CiPathRouterTests(unittest.TestCase):
             plan = self._decide(["docs/note.md", "docs/diagram.png"], repo=repo)
             self.assertTrue(plan["docs_only"])
             self.assertFalse(plan["run_builds"])
-            self.assertEqual(plan["outputs"], {"docs_only": "true", "run_builds": "false"})
+            self.assertEqual(plan["outputs"]["docs_only"], "true")
+            self.assertEqual(plan["outputs"]["run_builds"], "false")
 
     def test_03_empty_diff_and_non_pr_events_always_run_builds(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -110,11 +112,15 @@ class CiPathRouterTests(unittest.TestCase):
             _commit_all(repo, "init", env)
 
             self.assertTrue(self._decide([], repo=repo)["run_builds"])
+            self.assertEqual(self._decide([], repo=repo)["parity_scope"], "full")
+            self.assertEqual(self._decide([], repo=repo)["gpu_test_scope"], "full")
             for event in ("push", "merge_group"):
                 with self.subTest(event=event):
                     plan = self._decide(["docs/note.md"], event=event, repo=repo)
                     self.assertFalse(plan["docs_only"])
                     self.assertTrue(plan["run_builds"])
+                    self.assertEqual(plan["parity_scope"], "full")
+                    self.assertEqual(plan["gpu_test_scope"], "full")
 
     def test_04_root_file_basename_and_subdir_references_trigger_builds(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -167,7 +173,8 @@ class CiPathRouterTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
             self.assertTrue(json.loads(res.stdout)["docs_only"])
             kv = dict(ln.split("=", 1) for ln in gh_out.read_text(encoding="utf-8").splitlines())
-            self.assertEqual(kv, {"docs_only": "true", "run_builds": "false"})
+            self.assertEqual(kv["docs_only"], "true")
+            self.assertEqual(kv["run_builds"], "false")
 
             # Commit 2: delete referenced doc -> base tree still names it -> runs builds.
             (repo / "docs" / "ref.md").unlink()
@@ -286,6 +293,9 @@ class CiPathRouterTests(unittest.TestCase):
             "EVENT_NAME": "pull_request",
             "RES_PLAN": "success",
             "RUN_BUILDS": "true",
+            "BATCH_TREE_VERIFIED": "false",
+            "PARITY_SCOPE": "scoped",
+            "GPU_TEST_SCOPE": "scoped",
             "RES_ROUTE": "success",
             "RES_SEED": "success",
             "RES_CPU": "success",
@@ -312,17 +322,43 @@ class CiPathRouterTests(unittest.TestCase):
         push_mac = {
             **base_mac,
             "EVENT_NAME": "push",
+            "PARITY_SCOPE": "full",
+            "GPU_TEST_SCOPE": "full",
             "RES_FAST_GATE": "skipped",
             "RUN_E_CHECKS": "",
         }
+        push_batch_verified_mac = {
+            **push_mac,
+            "RUN_BUILDS": "false",
+            "BATCH_TREE_VERIFIED": "true",
+            "RES_ROUTE": "skipped",
+            "RES_SEED": "skipped",
+            "RES_CPU": "skipped",
+            "RES_GPU": "skipped",
+            "RES_ROUTE_PKG": "skipped",
+            "RES_PKG_GRAPH": "skipped",
+        }
         merge_group_mac = {**push_mac, "EVENT_NAME": "merge_group"}
 
-        # Happy paths: PR with package-graph run, PR with package-graph skip, docs-only PR, push, merge_group.
+        # Happy paths: PR with package-graph run, PR with package-graph skip, docs-only PR, push, batch-verified push, merge_group.
         self.assertEqual(run_agg(macos_script, base_mac), 0)
         self.assertEqual(run_agg(macos_script, pr_skip_pkg_mac), 0)
         self.assertEqual(run_agg(macos_script, docs_mac), 0)
         self.assertEqual(run_agg(macos_script, push_mac), 0)
+        self.assertEqual(run_agg(macos_script, push_batch_verified_mac), 0)
         self.assertEqual(run_agg(macos_script, merge_group_mac), 0)
+
+        # Non-PR events must fail closed if parity_scope or gpu_test_scope is not `full`,
+        # or if batch_tree_verified is true on non-push, or if run_builds=false without batch_tree_verified=true.
+        self.assertNotEqual(run_agg(macos_script, {**push_mac, "PARITY_SCOPE": "scoped"}), 0)
+        self.assertNotEqual(run_agg(macos_script, {**push_mac, "GPU_TEST_SCOPE": "scoped"}), 0)
+        self.assertNotEqual(run_agg(macos_script, {**merge_group_mac, "PARITY_SCOPE": "scoped"}), 0)
+        self.assertNotEqual(run_agg(macos_script, {**base_mac, "PARITY_SCOPE": ""}), 0)
+        self.assertNotEqual(run_agg(macos_script, {**base_mac, "GPU_TEST_SCOPE": "bogus"}), 0)
+        self.assertNotEqual(run_agg(macos_script, {**push_batch_verified_mac, "EVENT_NAME": "merge_group"}), 0)
+        self.assertNotEqual(run_agg(macos_script, {**push_batch_verified_mac, "BATCH_TREE_VERIFIED": "false"}), 0)
+        self.assertNotEqual(run_agg(macos_script, {**base_mac, "BATCH_TREE_VERIFIED": "true"}), 0)
+        self.assertNotEqual(run_agg(macos_script, {**base_mac, "BATCH_TREE_VERIFIED": ""}), 0)
 
         # ci-plan / macOS build parts fail-closed checks.
         self.assertNotEqual(run_agg(macos_script, {**docs_mac, "EVENT_NAME": "push"}), 0)
@@ -360,6 +396,7 @@ class CiPathRouterTests(unittest.TestCase):
             "EVENT_NAME": "pull_request",
             "RES_PLAN": "success",
             "RUN_BUILDS": "true",
+            "BATCH_TREE_VERIFIED": "false",
             "RES_STATIC": "success",
             "RES_TSAN": "success",
             "RES_FSOPEN": "success",
@@ -375,9 +412,16 @@ class CiPathRouterTests(unittest.TestCase):
             "RES_QPK": "skipped",
             "RES_QPK_PROJECTS": "skipped",
         }
+        push_batch_verified_lin = {
+            **docs_lin,
+            "EVENT_NAME": "push",
+            "BATCH_TREE_VERIFIED": "true",
+        }
         self.assertEqual(run_agg(linux_script, base_lin), 0)
         self.assertEqual(run_agg(linux_script, docs_lin), 0)
+        self.assertEqual(run_agg(linux_script, push_batch_verified_lin), 0)
         self.assertNotEqual(run_agg(linux_script, {**docs_lin, "EVENT_NAME": "push"}), 0)
+        self.assertNotEqual(run_agg(linux_script, {**push_batch_verified_lin, "EVENT_NAME": "merge_group"}), 0)
         self.assertNotEqual(run_agg(linux_script, {**docs_lin, "RES_PLAN": "cancelled"}), 0)
         self.assertNotEqual(run_agg(linux_script, {**base_lin, "RUN_BUILDS": ""}), 0)
         for bad in ("failure", "cancelled", "skipped", ""):
@@ -467,6 +511,361 @@ class CiPathRouterTests(unittest.TestCase):
             self.assertFalse(self._decide(["./src/notes.md"], repo=repo)["docs_only"])
             # Live repo referenced doc with `./` prefix still runs builds.
             self.assertFalse(self._decide(["./docs/" + "ENVIRONMENT.md"])["docs_only"])
+
+    def test_11_scoped_kernel_and_package_prs_narrow_parity_and_gpu_tests(self) -> None:
+        # Non-GPU package PR (quickpack/quickserve only) -> smoke-only parity + smoke GPU filter.
+        qpk = self._decide(["packages/quickpack/src/main.zig", "packages/quickserve/src/tests.zig"])
+        self.assertEqual(qpk["parity_scope"], "scoped")
+        self.assertEqual(qpk["parity_exports"], [])
+        self.assertEqual(qpk["gpu_test_scope"], "scoped")
+        self.assertEqual(qpk["gpu_test_filters"], ["gpu_tests.device_nax.test."])
+
+        # SDPA kernel PR -> scoped to SDPA exports + SDPA GPU filters.
+        sdpa = self._decide(["packages/groups/ops/kernels/qs_mlx_steel_attention_nax_bf16.metal", "src/mlx_nax_sdpa.zig"])
+        self.assertEqual(sdpa["parity_scope"], "scoped")
+        self.assertIn("mlx_fast_scaled_dot_product_attention", sdpa["parity_exports"])
+        self.assertNotIn("mlx_matmul", sdpa["parity_exports"])
+        self.assertEqual(sdpa["gpu_test_scope"], "scoped")
+        self.assertIn("gpu_tests.sdpa.test.", sdpa["gpu_test_filters"])
+
+        # Softmax kernel PR -> scoped to norm family.
+        sm = self._decide(["packages/groups/ops/kernels/qs_mlx_softmax.metal"])
+        self.assertEqual(sm["parity_scope"], "scoped")
+        self.assertIn("mlx_softmax_axis", sm["parity_exports"])
+        self.assertIn("gpu_tests.norm_reduce.test.", sm["gpu_test_filters"])
+
+    def test_12_unmapped_kernel_shared_headers_and_core_paths_fail_closed_full(self) -> None:
+        # #1427 acceptance criterion: a changed kernel without a mapped row, shared headers,
+        # core runtime paths, and packages imported by core src/ (quickdevice, quickformats,
+        # fsopen, qsyaml, qslifecycle) MUST run the full set.
+        must_full = [
+            "packages/groups/ops/kernels/qs_mlx_brand_new_unmapped.metal",
+            "packages/groups/elem/kernels/qs_unknown_op.qk.hpp",
+            "packages/mlx_stock_metal/mlx/backend/metal/kernels/bf16.h",
+            "packages/mlx_stock_metal/mlx/backend/metal/kernels/utils.h",
+            "packages/groups/common/include/qs_kernel.h",
+            "packages/quickdevice/src/capability.zig",
+            "packages/quickformats/src/root.zig",
+            "packages/fsopen/src/fsopen.zig",
+            "packages/qsyaml/src/qsyaml.zig",
+            "packages/qslifecycle/src/root.zig",
+            "src/encoder.zig",
+            "src/buffer.zig",
+            "src/device.zig",
+            "src/backend/backend.zig",
+            "scripts/ci/ci-path-router.py",
+            ".github/workflows/ci.yml",
+            "scripts/qs_aot.zig",
+        ]
+        for path in must_full:
+            with self.subTest(path=path):
+                plan = self._decide([path])
+                self.assertEqual(plan["parity_scope"], "full", plan)
+                self.assertEqual(plan["gpu_test_scope"], "full", plan)
+
+        # Even a mapped kernel fails closed to full on push / merge_group.
+        for event in ("push", "merge_group"):
+            plan = self._decide(["packages/groups/ops/kernels/qs_mlx_softmax.metal"], event=event)
+            self.assertEqual(plan["parity_scope"], "full")
+            self.assertEqual(plan["gpu_test_scope"], "full")
+
+    def test_13_hub_file_diff_scoping_and_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "repo"
+            env = _init_git_repo(repo)
+            (repo / "src" / "mlx_compat").mkdir(parents=True)
+            (repo / "scripts" / "abi").mkdir(parents=True)
+            (repo / "src" / "mlx_compat" / "exports.zig").write_text(
+                'pub const exports = .{ "mlx_fast_scaled_dot_product_attention", "mlx_softmax_axis" };\n',
+                encoding="utf-8",
+            )
+            (repo / "scripts" / "abi" / "parity-cases.tsv").write_text(
+                "id\texports\tform\tparam\tdtype\tshape\tseeds\n"
+                "attention.bf16\tmlx_fast_scaled_dot_product_attention\tsdpa\t-\tbfloat16\t1x1x5x64\t1,2,3\n"
+                "mlx_softmax_axis\tmlx_softmax_axis\taxis\t-\tfloat32\t2x17\t1\n",
+                encoding="utf-8",
+            )
+            (repo / "src" / "ops.zig").write_text(
+                "pub fn sdpaMlxBf16Map() void {\n"
+                "    const x = 1;\n"
+                "    _ = x;\n"
+                "}\n"
+                "pub fn dispatchInferenceAlloc() void {\n"
+                "    const y = 1;\n"
+                "    _ = y;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (repo / "scripts" / "abi" / "parity.c").write_text(
+                "static void f_sdpa(const row *r) {\n"
+                "    (void)r;\n"
+                "}\n"
+                "int main(void) {\n"
+                "    return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            base_sha = _commit_all(repo, "base", env)
+
+            # Edit inside sdpaMlxBf16Map + f_sdpa + add a parity row -> scoped to sdpa!
+            (repo / "src" / "ops.zig").write_text(
+                "pub fn sdpaMlxBf16Map() void {\n"
+                "    const x = 2;\n"
+                "    _ = x;\n"
+                "}\n"
+                "pub fn dispatchInferenceAlloc() void {\n"
+                "    const y = 1;\n"
+                "    _ = y;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (repo / "scripts" / "abi" / "parity.c").write_text(
+                "static void f_sdpa(const row *r) {\n"
+                "    int k = 1; (void)k; (void)r;\n"
+                "}\n"
+                "int main(void) {\n"
+                "    return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            scoped_sha = _commit_all(repo, "scoped sdpa edit", env)
+            res_ok = self._run(
+                "--repo", str(repo), "--event", "pull_request",
+                "--base", base_sha, "--head", scoped_sha, "--json",
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            d_ok = json.loads(res_ok.stdout)
+            self.assertEqual(d_ok["parity_scope"], "scoped", d_ok)
+            self.assertEqual(d_ok["parity_exports"], ["mlx_fast_scaled_dot_product_attention"])
+            self.assertIn("gpu_tests.sdpa.test.", d_ok["gpu_test_filters"])
+
+            # Edit inside shared dispatchInferenceAlloc -> MUST fail closed to full!
+            (repo / "src" / "ops.zig").write_text(
+                "pub fn sdpaMlxBf16Map() void {\n"
+                "    const x = 2;\n"
+                "    _ = x;\n"
+                "}\n"
+                "pub fn dispatchInferenceAlloc() void {\n"
+                "    const y = 2;\n"
+                "    _ = y;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            shared_sha = _commit_all(repo, "shared helper edit", env)
+            res_shared = self._run(
+                "--repo", str(repo), "--event", "pull_request",
+                "--base", base_sha, "--head", shared_sha, "--json",
+            )
+            self.assertEqual(res_shared.returncode, 0, res_shared.stderr)
+            d_shared = json.loads(res_shared.stdout)
+            self.assertEqual(d_shared["parity_scope"], "full", d_shared)
+            self.assertEqual(d_shared["gpu_test_scope"], "full", d_shared)
+
+            # Edit inside parity.c main() -> MUST fail closed to full!
+            (repo / "src" / "ops.zig").write_text(
+                "pub fn sdpaMlxBf16Map() void {\n"
+                "    const x = 2;\n"
+                "    _ = x;\n"
+                "}\n"
+                "pub fn dispatchInferenceAlloc() void {\n"
+                "    const y = 1;\n"
+                "    _ = y;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (repo / "scripts" / "abi" / "parity.c").write_text(
+                "static void f_sdpa(const row *r) {\n"
+                "    int k = 1; (void)k; (void)r;\n"
+                "}\n"
+                "int main(void) {\n"
+                "    return 1;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            harness_sha = _commit_all(repo, "harness main edit", env)
+            res_h = self._run(
+                "--repo", str(repo), "--event", "pull_request",
+                "--base", base_sha, "--head", harness_sha, "--json",
+            )
+            self.assertEqual(res_h.returncode, 0, res_h.stderr)
+            self.assertEqual(json.loads(res_h.stdout)["parity_scope"], "full")
+
+    def test_14_live_repo_kernel_map_integrity(self) -> None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ci_path_router", ROUTER)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # No stale kernel paths or GPU test files.
+        stale_k = [p for p in mod.KERNEL_PATH_EXACT if not (REPO_ROOT / p).is_file()]
+        self.assertEqual(stale_k, [], f"stale KERNEL_PATH_EXACT entries: {stale_k}")
+        stale_t = [p for p in mod.GPU_TEST_FILE_MAP if not (REPO_ROOT / p).is_file()]
+        self.assertEqual(stale_t, [], f"stale GPU_TEST_FILE_MAP entries: {stale_t}")
+
+        # Every family's exports exist in exports.zig and appear in parity-cases.tsv.
+        native = mod._load_native_exports(REPO_ROOT, None)
+        _, table_exps = mod._load_parity_table_info(REPO_ROOT, None)
+        for fam, entry in mod.FAMILIES.items():
+            self.assertTrue(entry["exports"], f"family {fam} has no exports")
+            missing_nat = sorted(set(entry["exports"]) - native)
+            self.assertEqual(missing_nat, [], f"family {fam} exports not in exports.zig: {missing_nat}")
+            self.assertTrue(set(entry["exports"]) & table_exps, f"family {fam} has no rows in parity-cases.tsv")
+
+        # Symbol classifier collision guards (review #1436):
+        self.assertIsNone(mod._classify_zig_symbol("computeOuterAxisInner"))
+        self.assertEqual(mod._classify_zig_symbol("mlx_outer"), ("matmul",))
+        self.assertEqual(mod._classify_zig_symbol("mlx_maximum"), ("elem_unary_binary",))
+        self.assertEqual(mod._classify_zig_symbol("mlx_minimum"), ("elem_unary_binary",))
+        self.assertEqual(mod._classify_zig_symbol("mlx_max_axis"), ("reduce",))
+
+    def test_15_ci_yml_and_nax_trigger_wire_scopes_and_batch_branch(self) -> None:
+        ci_text = CI_YML.read_text(encoding="utf-8")
+        self.assertIn("'ci-batch/**'", ci_text)
+        for out_key in ("batch_tree_verified", "parity_scope", "parity_exports", "parity_rows", "gpu_test_scope", "gpu_test_filters"):
+            self.assertIn(f"steps.plan.outputs.{out_key}", ci_text)
+            self.assertIn(f"needs.ci-plan.outputs.{out_key}", ci_text)
+        nax_text = (REPO_ROOT / ".github" / "workflows" / "gpu-nax-trigger.yml").read_text(encoding="utf-8")
+        self.assertIn("'ci-batch/**'", nax_text)
+        self.assertIn("quicksilver/gpu-nax-batch", nax_text)
+        self.assertIn("--check-batch-tree", nax_text)
+
+    def test_16_match_verified_batch_run_identical_tree_and_fail_closed(self) -> None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ci_path_router", ROUTER)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        tree = "a" * 40
+        other_tree = "b" * 40
+        bsha = "c" * 40
+        good_runs = {
+            "workflow_runs": [{
+                "id": 999,
+                "event": "push",
+                "conclusion": "success",
+                "head_branch": "ci-batch/20261223T140000Z-1-1",
+                "head_sha": bsha,
+                "head_commit": {"tree_id": tree},
+            }]
+        }
+        good_jobs = lambda _rid: {"jobs": [
+            {"name": "build-and-test-macos", "conclusion": "success"},
+            {"name": "fsopen Linux tests", "conclusion": "success"},
+        ]}
+        good_statuses = lambda _sha: [{"context": "quicksilver/gpu-nax-batch", "state": "success"}]
+
+        ok, why = mod.match_verified_batch_run(tree, good_runs, good_jobs, good_statuses)
+        self.assertTrue(ok, why)
+        self.assertIn("ci-batch/", why)
+
+        # Fail closed on tree mismatch, non-batch branch, missing job, failed NAX status, or missing API data.
+        self.assertFalse(mod.match_verified_batch_run(other_tree, good_runs, good_jobs, good_statuses)[0])
+        non_batch = {"workflow_runs": [{**good_runs["workflow_runs"][0], "head_branch": "main"}]}
+        self.assertFalse(mod.match_verified_batch_run(tree, non_batch, good_jobs, good_statuses)[0])
+        bad_jobs = lambda _rid: {"jobs": [{"name": "build-and-test-macos", "conclusion": "success"}]}
+        self.assertFalse(mod.match_verified_batch_run(tree, good_runs, bad_jobs, good_statuses)[0])
+        bad_nax = lambda _sha: [{"context": "quicksilver/gpu-nax-batch", "state": "pending"}]
+        self.assertFalse(mod.match_verified_batch_run(tree, good_runs, good_jobs, bad_nax)[0])
+        self.assertFalse(mod.match_verified_batch_run(tree, None, good_jobs, good_statuses)[0])
+
+        # decide() sets run_builds=false ONLY on push with batch_tree_verified=True.
+        p_ok = mod.decide(REPO_ROOT, "push", [], ["HEAD"], batch_tree_verified=True, batch_reason="ok")
+        self.assertFalse(p_ok["run_builds"])
+        self.assertTrue(p_ok["batch_tree_verified"])
+        self.assertEqual(p_ok["outputs"]["batch_tree_verified"], "true")
+        self.assertEqual(p_ok["outputs"]["run_builds"], "false")
+
+        # Never skips on merge_group even if batch_tree_verified=True.
+        mg = mod.decide(REPO_ROOT, "merge_group", [], ["HEAD"], batch_tree_verified=True, batch_reason="ok")
+        self.assertTrue(mg["run_builds"])
+        self.assertFalse(mg["batch_tree_verified"])
+
+    def test_17_edited_mlx_exports_go_straight_to_parity_exports_or_fail_closed(self) -> None:
+        # Regression test for PR #1436 review finding: editing mlx_maximum, mlx_minimum,
+        # mlx_cumsum_axis, mlx_cumprod_axis, mlx_linspace_endpoint, or an unmapped mlx_*
+        # helper in src/mlx_compat/mlx.zig MUST either include that exact export in
+        # parity_exports or fail closed to full (never misroute to another family).
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "repo"
+            env = _init_git_repo(repo)
+            (repo / "src" / "mlx_compat").mkdir(parents=True)
+            (repo / "scripts" / "abi").mkdir(parents=True)
+            (repo / "src" / "mlx_compat" / "exports.zig").write_text(
+                'pub const exports = .{\n'
+                '  "mlx_maximum",\n'
+                '  "mlx_minimum",\n'
+                '  "mlx_cumsum_axis",\n'
+                '  "mlx_cumprod_axis",\n'
+                '  "mlx_linspace",\n'
+                '  "mlx_no_rows_export",\n'
+                '};\n',
+                encoding="utf-8",
+            )
+            (repo / "scripts" / "abi" / "parity-cases.tsv").write_text(
+                "id\texports\tform\tparam\tdtype\tshape\tseeds\n"
+                "mlx_maximum\tmlx_maximum\tbinary\t-\tfloat32\t2x17\t1,2\n"
+                "mlx_minimum\tmlx_minimum\tbinary\t-\tfloat32\t2x17\t1,2\n"
+                "mlx_cumsum_axis\tmlx_cumsum_axis\tcumsum_axis\t-\tfloat32\t2x17\t1\n"
+                "mlx_cumprod_axis\tmlx_cumprod_axis\tcumprod_axis\t0\tfloat32\t2x17\t1\n"
+                "mlx_linspace\tmlx_linspace\tlinspace\t0\tfloat32\t17\t-\n",
+                encoding="utf-8",
+            )
+            base_mlx = (
+                "pub fn mlx_maximum() i32 { return 5; }\n"
+                "pub fn mlx_minimum() i32 { return 6; }\n"
+                "pub fn mlx_cumsum_axis() i32 { return 1; }\n"
+                "pub fn mlx_cumprod_axis() i32 { return 1; }\n"
+                "pub fn mlx_linspace_endpoint() i32 { return 1; }\n"
+                "pub fn mlx_fast_gated_delta_update() i32 { return 1; }\n"
+                "pub fn mlx_no_rows_export() i32 { return 1; }\n"
+            )
+            (repo / "src" / "mlx_compat" / "mlx.zig").write_text(base_mlx, encoding="utf-8")
+            base_sha = _commit_all(repo, "base", env)
+
+            # 1. Mutant in mlx_maximum (5 -> 6): MUST include mlx_maximum in parity_exports!
+            #    (Also check mlx_minimum, mlx_cumsum_axis, mlx_cumprod_axis, mlx_linspace_endpoint.)
+            for old_line, new_line, want_exp in [
+                ("pub fn mlx_maximum() i32 { return 5; }", "pub fn mlx_maximum() i32 { return 6; }", "mlx_maximum"),
+                ("pub fn mlx_minimum() i32 { return 6; }", "pub fn mlx_minimum() i32 { return 5; }", "mlx_minimum"),
+                ("pub fn mlx_cumsum_axis() i32 { return 1; }", "pub fn mlx_cumsum_axis() i32 { return 2; }", "mlx_cumsum_axis"),
+                ("pub fn mlx_cumprod_axis() i32 { return 1; }", "pub fn mlx_cumprod_axis() i32 { return 2; }", "mlx_cumprod_axis"),
+                ("pub fn mlx_linspace_endpoint() i32 { return 1; }", "pub fn mlx_linspace_endpoint() i32 { return 2; }", "mlx_linspace"),
+            ]:
+                with self.subTest(want_exp=want_exp):
+                    (repo / "src" / "mlx_compat" / "mlx.zig").write_text(
+                        base_mlx.replace(old_line, new_line, 1), encoding="utf-8"
+                    )
+                    head_sha = _commit_all(repo, f"edit {want_exp}", env)
+                    res = self._run(
+                        "--repo", str(repo), "--event", "pull_request",
+                        "--base", base_sha, "--head", head_sha, "--json",
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    plan = json.loads(res.stdout)
+                    self.assertEqual(plan["parity_scope"], "scoped", plan)
+                    self.assertIn(want_exp, plan["parity_exports"], plan)
+
+            # 2. Unmapped mlx_* helper (mlx_fast_gated_delta_update) and native export with 0 rows
+            #    (mlx_no_rows_export) MUST fail closed to full!
+            for old_line, new_line in [
+                ("pub fn mlx_fast_gated_delta_update() i32 { return 1; }", "pub fn mlx_fast_gated_delta_update() i32 { return 2; }"),
+                ("pub fn mlx_no_rows_export() i32 { return 1; }", "pub fn mlx_no_rows_export() i32 { return 2; }"),
+            ]:
+                with self.subTest(case=old_line):
+                    (repo / "src" / "mlx_compat" / "mlx.zig").write_text(
+                        base_mlx.replace(old_line, new_line, 1), encoding="utf-8"
+                    )
+                    head_sha = _commit_all(repo, "edit unmapped", env)
+                    res = self._run(
+                        "--repo", str(repo), "--event", "pull_request",
+                        "--base", base_sha, "--head", head_sha, "--json",
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    plan = json.loads(res.stdout)
+                    self.assertEqual(plan["parity_scope"], "full", plan)
+                    self.assertEqual(plan["gpu_test_scope"], "full", plan)
 
 
 if __name__ == "__main__":

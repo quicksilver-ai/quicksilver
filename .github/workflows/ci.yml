@@ -2,7 +2,7 @@ name: Quicksilver CI
 
 "on":
   push:
-    branches: [main]
+    branches: [main, 'ci-batch/**']
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
@@ -28,9 +28,19 @@ jobs:
     name: Plan CI parts from changed paths
     timeout-minutes: 5
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      statuses: read
     outputs:
       docs_only: ${{ steps.plan.outputs.docs_only }}
       run_builds: ${{ steps.plan.outputs.run_builds }}
+      batch_tree_verified: ${{ steps.plan.outputs.batch_tree_verified }}
+      parity_scope: ${{ steps.plan.outputs.parity_scope }}
+      parity_exports: ${{ steps.plan.outputs.parity_exports }}
+      parity_rows: ${{ steps.plan.outputs.parity_rows }}
+      gpu_test_scope: ${{ steps.plan.outputs.gpu_test_scope }}
+      gpu_test_filters: ${{ steps.plan.outputs.gpu_test_filters }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -39,11 +49,17 @@ jobs:
 
       - name: Decide docs-only skip vs full CI builds (fail-closed)
         id: plan
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_API_URL: ${{ github.api_url }}
         run: |
           python3 -I scripts/ci/ci-path-router.py \
             --event "${{ github.event_name }}" \
             --base "${{ github.event.pull_request.base.sha }}" \
             --head "${{ github.event.pull_request.head.sha }}" \
+            --ref "${{ github.ref }}" \
+            --repo-name "${{ github.repository }}" \
+            --check-batch-tree \
             --github-output "$GITHUB_OUTPUT"
 
   route:
@@ -173,8 +189,8 @@ jobs:
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:pr-fast-gate --event "${{ github.event_name }}"
 
   route-package-graph:
-    needs: [pr-fast-gate]
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (github.event.pull_request.draft == false && needs.pr-fast-gate.outputs.run_e_checks == 'true')) }}
+    needs: [ci-plan, pr-fast-gate]
+    if: ${{ !cancelled() && needs.ci-plan.outputs.run_builds == 'true' && (github.event_name != 'pull_request' || (github.event.pull_request.draft == false && needs.pr-fast-gate.outputs.run_e_checks == 'true')) }}
     uses: ./.github/workflows/darkbloom-route.yml
     permissions: {}
     with:
@@ -184,8 +200,8 @@ jobs:
 
   package-graph:
     name: Package graph E1-E4 (macOS)
-    needs: [route-package-graph, pr-fast-gate]
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (github.event.pull_request.draft == false && needs.pr-fast-gate.outputs.run_e_checks == 'true')) }}
+    needs: [ci-plan, route-package-graph, pr-fast-gate]
+    if: ${{ !cancelled() && needs.ci-plan.outputs.run_builds == 'true' && (github.event_name != 'pull_request' || (github.event.pull_request.draft == false && needs.pr-fast-gate.outputs.run_e_checks == 'true')) }}
     timeout-minutes: 60
     runs-on: ${{ (needs.route-package-graph.result == 'success' && fromJSON(needs.route-package-graph.outputs.routes)['package-graph']) || 'ubuntu-24.04' }}
     env:
@@ -423,7 +439,26 @@ jobs:
           scripts/ci/run-test scripts/check-kernel-groups-aot.sh --metal --fusion-dir "${FUSION_OUT}"
 
       - name: Compile Metal GPU test binary (`zig build gpu-test-build`)
-        run: zig build gpu-test-build -Doptimize=ReleaseFast -Dprecompile-metal=true
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GPU_TEST_SCOPE: ${{ needs.ci-plan.outputs.gpu_test_scope }}
+          GPU_TEST_FILTERS: ${{ needs.ci-plan.outputs.gpu_test_filters }}
+        run: |
+          filter_args=()
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$GPU_TEST_SCOPE" = "scoped" ]; then
+            IFS=',' read -r -a _filters <<< "$GPU_TEST_FILTERS"
+            for f in "${_filters[@]+"${_filters[@]}"}"; do
+              [ -n "$f" ] && filter_args+=("-Dqs-filter=${f}")
+            done
+            if [ "${#filter_args[@]}" -eq 0 ]; then
+              echo "::error::gpu_test_scope=scoped but gpu_test_filters is empty (fail-closed)"
+              exit 1
+            fi
+            echo "Scoped GPU test build (${#filter_args[@]} filters): ${filter_args[*]}"
+          else
+            echo "Full GPU test build (event=${EVENT_NAME}, scope=${GPU_TEST_SCOPE})"
+          fi
+          zig build gpu-test-build -Doptimize=ReleaseFast -Dprecompile-metal=true "${filter_args[@]+"${filter_args[@]}"}"
 
       - name: Run Metal GPU test binary with skip allow-list (Lane A)
         run: |
@@ -484,6 +519,11 @@ jobs:
       # Last, so a parity failure hides no other result. Fails, never skips, without a GPU: both
       # providers must report the same Metal device.
       - name: MLX parity against stock MLX 0.33.0 (`scripts/abi/parity.py`, every math-order default, AOT on and off; `scripts/check-math-order.sh`)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PARITY_SCOPE: ${{ needs.ci-plan.outputs.parity_scope }}
+          PARITY_EXPORTS: ${{ needs.ci-plan.outputs.parity_exports }}
+          PARITY_ROWS: ${{ needs.ci-plan.outputs.parity_rows }}
         run: |
           zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true -Dprecompile-metal=false --prefix "$RUNNER_TEMP/qs-jit"
           zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true
@@ -493,7 +533,20 @@ jobs:
           python3 -I bindings/mlx/tools/gen_api.py "$RUNNER_TEMP/oracle" --check
           python3 -I bindings/mlx/tools/unexported.py --check
           python3 scripts/abi/dtype-rules.py "$RUNNER_TEMP/oracle"
-          python3 scripts/abi/parity.py "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle" "$RUNNER_TEMP/qs-jit/lib"
+          parity_args=()
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$PARITY_SCOPE" = "scoped" ]; then
+            parity_args+=(--scoped)
+            if [ -n "$PARITY_EXPORTS" ]; then
+              parity_args+=(--scope-exports "$PARITY_EXPORTS")
+            fi
+            if [ -n "$PARITY_ROWS" ]; then
+              parity_args+=(--scope-rows "$PARITY_ROWS")
+            fi
+            echo "Scoped MLX parity: ${parity_args[*]}"
+          else
+            echo "Full MLX parity (event=${EVENT_NAME}, scope=${PARITY_SCOPE})"
+          fi
+          python3 scripts/abi/parity.py "${parity_args[@]+"${parity_args[@]}"}" "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle" "$RUNNER_TEMP/qs-jit/lib"
           QUICKSILVER_MATH_ORDER=mlx scripts/ci/run-test scripts/check-math-order.sh "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle/lib"
 
       - name: Verify gate-runner receipts
@@ -510,6 +563,9 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           RES_PLAN: ${{ needs.ci-plan.result }}
           RUN_BUILDS: ${{ needs.ci-plan.outputs.run_builds }}
+          BATCH_TREE_VERIFIED: ${{ needs.ci-plan.outputs.batch_tree_verified }}
+          PARITY_SCOPE: ${{ needs.ci-plan.outputs.parity_scope }}
+          GPU_TEST_SCOPE: ${{ needs.ci-plan.outputs.gpu_test_scope }}
           RES_ROUTE: ${{ needs.route.result }}
           RES_SEED: ${{ needs.seed-mlx-wheel.result }}
           RES_CPU: ${{ needs.macos-cpu.result }}
@@ -520,13 +576,33 @@ jobs:
           RES_PKG_GRAPH: ${{ needs.package-graph.result }}
         run: |
           failed=0
-          echo "  ci-plan: ${RES_PLAN:-missing} (event=${EVENT_NAME}, run_builds=${RUN_BUILDS:-missing})"
+          echo "  ci-plan: ${RES_PLAN:-missing} (event=${EVENT_NAME}, run_builds=${RUN_BUILDS:-missing}, batch_tree_verified=${BATCH_TREE_VERIFIED:-missing}, parity=${PARITY_SCOPE:-missing}, gpu=${GPU_TEST_SCOPE:-missing})"
           if [ "$RES_PLAN" != "success" ]; then
             echo "::error::Prerequisite ci-plan did not succeed (result=${RES_PLAN:-missing})"
             failed=1
           fi
-          if [ "$EVENT_NAME" != "pull_request" ] && [ "$RUN_BUILDS" != "true" ]; then
-            echo "::error::Non-PR event '${EVENT_NAME}' must run all builds (run_builds=${RUN_BUILDS:-missing})"
+          if [ "$BATCH_TREE_VERIFIED" != "true" ] && [ "$BATCH_TREE_VERIFIED" != "false" ]; then
+            echo "::error::Invalid ci-plan batch_tree_verified flag (${BATCH_TREE_VERIFIED:-missing})"
+            failed=1
+          fi
+          if [ "$EVENT_NAME" != "push" ] && [ "$BATCH_TREE_VERIFIED" = "true" ]; then
+            echo "::error::batch_tree_verified=true is only valid on push (event=${EVENT_NAME})"
+            failed=1
+          fi
+          if [ "$EVENT_NAME" != "pull_request" ] && [ "$RUN_BUILDS" != "true" ] && [ "$BATCH_TREE_VERIFIED" != "true" ]; then
+            echo "::error::Non-PR event '${EVENT_NAME}' must run all builds unless batch_tree_verified=true (run_builds=${RUN_BUILDS:-missing})"
+            failed=1
+          fi
+          if [ "$EVENT_NAME" != "pull_request" ] && { [ "$PARITY_SCOPE" != "full" ] || [ "$GPU_TEST_SCOPE" != "full" ]; }; then
+            echo "::error::Non-PR event '${EVENT_NAME}' must run full parity and GPU tests (parity=${PARITY_SCOPE:-missing}, gpu=${GPU_TEST_SCOPE:-missing})"
+            failed=1
+          fi
+          if [ "$PARITY_SCOPE" != "full" ] && [ "$PARITY_SCOPE" != "scoped" ]; then
+            echo "::error::Invalid ci-plan parity_scope (${PARITY_SCOPE:-missing})"
+            failed=1
+          fi
+          if [ "$GPU_TEST_SCOPE" != "full" ] && [ "$GPU_TEST_SCOPE" != "scoped" ]; then
+            echo "::error::Invalid ci-plan gpu_test_scope (${GPU_TEST_SCOPE:-missing})"
             failed=1
           fi
           if [ "$RUN_BUILDS" != "true" ] && [ "$RUN_BUILDS" != "false" ]; then
@@ -545,7 +621,7 @@ jobs:
               echo "::error::macOS CI part '${name}' did not succeed (result=${res:-missing})"
               failed=1
             elif [ "$RUN_BUILDS" = "false" ] && [ "$res" != "skipped" ]; then
-              echo "::error::Docs-skipped macOS CI part '${name}' had unexpected result (result=${res:-missing})"
+              echo "::error::Skipped macOS CI part '${name}' had unexpected result (result=${res:-missing})"
               failed=1
             fi
           done
@@ -567,7 +643,11 @@ jobs:
               echo "::error::Non-PR event '${EVENT_NAME}' expected pr-fast-gate skipped (result=${RES_FAST_GATE:-missing})"
               failed=1
             fi
-            expect_pkg_graph="true"
+            if [ "$RUN_BUILDS" = "true" ]; then
+              expect_pkg_graph="true"
+            elif [ "$BATCH_TREE_VERIFIED" = "true" ]; then
+              expect_pkg_graph="false"
+            fi
           fi
           for entry in \
             "route-package-graph:${RES_ROUTE_PKG}" \
@@ -886,6 +966,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           RES_PLAN: ${{ needs.ci-plan.result }}
           RUN_BUILDS: ${{ needs.ci-plan.outputs.run_builds }}
+          BATCH_TREE_VERIFIED: ${{ needs.ci-plan.outputs.batch_tree_verified }}
           RES_STATIC: ${{ needs.static-checks-linux.result }}
           RES_TSAN: ${{ needs.tsan-linux.result }}
           RES_FSOPEN: ${{ needs.fsopen-core-linux.result }}
@@ -893,13 +974,21 @@ jobs:
           RES_QPK_PROJECTS: ${{ needs.quickpack-projects-linux.result }}
         run: |
           failed=0
-          echo "  ci-plan: ${RES_PLAN:-missing} (event=${EVENT_NAME}, run_builds=${RUN_BUILDS:-missing})"
+          echo "  ci-plan: ${RES_PLAN:-missing} (event=${EVENT_NAME}, run_builds=${RUN_BUILDS:-missing}, batch_tree_verified=${BATCH_TREE_VERIFIED:-missing})"
           if [ "$RES_PLAN" != "success" ]; then
             echo "::error::Prerequisite ci-plan did not succeed (result=${RES_PLAN:-missing})"
             failed=1
           fi
-          if [ "$EVENT_NAME" != "pull_request" ] && [ "$RUN_BUILDS" != "true" ]; then
-            echo "::error::Non-PR event '${EVENT_NAME}' must run all builds (run_builds=${RUN_BUILDS:-missing})"
+          if [ "$BATCH_TREE_VERIFIED" != "true" ] && [ "$BATCH_TREE_VERIFIED" != "false" ]; then
+            echo "::error::Invalid ci-plan batch_tree_verified flag (${BATCH_TREE_VERIFIED:-missing})"
+            failed=1
+          fi
+          if [ "$EVENT_NAME" != "push" ] && [ "$BATCH_TREE_VERIFIED" = "true" ]; then
+            echo "::error::batch_tree_verified=true is only valid on push (event=${EVENT_NAME})"
+            failed=1
+          fi
+          if [ "$EVENT_NAME" != "pull_request" ] && [ "$RUN_BUILDS" != "true" ] && [ "$BATCH_TREE_VERIFIED" != "true" ]; then
+            echo "::error::Non-PR event '${EVENT_NAME}' must run all builds unless batch_tree_verified=true (run_builds=${RUN_BUILDS:-missing})"
             failed=1
           fi
           if [ "$RUN_BUILDS" != "true" ] && [ "$RUN_BUILDS" != "false" ]; then

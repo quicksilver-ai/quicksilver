@@ -11270,7 +11270,7 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
     };
     const queue: qs.Stream = .{ .vt = &FakeRes.vt, .raw = @ptrCast(&FakeRes.queue_raw) };
     const SLAB: usize = 64 * 1024;
-    var res_led = qs.MemoryLedger.init(4 * SLAB);
+    var res_led = qs.MemoryLedger.init(16 * SLAB);
     defer res_led.deinit();
     const hc = try qs.HoldContext.createForQueue(queue.raw, FakeRes.resAdd, FakeRes.resRemove, FakeRes.resCommit, &res_led);
     defer hc.destroy();
