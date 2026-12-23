@@ -3486,7 +3486,9 @@ test "gpu: #397 mlx_fast_* optional array shape and bounds validation" {
     }
 
     // ── 2. mlx_fast_scaled_dot_product_attention(_window): optional sinks & mask_arr ──
-    const sd = try case.dimsAllow(.{ .B = 2, .HQ = 6, .HKV = 3, .SQ = 4, .SK = 5, .D = 32, .U = 1 }, .{ .one = &.{.U} });
+    // Use D=64 (a Stock MLX fused vector head dim) so the control executes pure FP32 `sdpa_vector`
+    // within 1e-4 of f64 rather than Stock MLX's unfused TF32 NAX matmul fallback (D=32).
+    const sd = try case.dimsAllow(.{ .B = 2, .HQ = 6, .HKV = 3, .SQ = 4, .SK = 5, .D = 64, .U = 1 }, .{ .one = &.{.U} });
     const q = try case.mlxInput("sdpa_q", .float32, &.{ sd.B, sd.HQ, sd.SQ, sd.D }, .{ .layout = .packed_no_contract });
     const k = try case.mlxInput("sdpa_k", .float32, &.{ sd.B, sd.HKV, sd.SK, sd.D }, .{ .layout = .packed_no_contract });
     const v = try case.mlxInput("sdpa_v", .float32, &.{ sd.B, sd.HKV, sd.SK, sd.D }, .{ .layout = .packed_no_contract });
