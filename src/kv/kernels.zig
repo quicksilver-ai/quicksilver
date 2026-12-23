@@ -812,6 +812,25 @@ pub fn dispatchPagedGqaAttention(
     try enc.launchThreadgroups(ticket, .{ v.dims.SQ, v.dims.HQ, v.dims.B }, .{ 32, 1, 1 });
 }
 
+/// Returns `true` when `kernel_id` matches any ledger-governed KV kernel owned by this module.
+/// Derived directly from the four `op_contract` kernel tables above so there is no second name list.
+pub fn isKvKernelId(kernel_id: u64) bool {
+    if (kernel_id == 0) return false;
+    inline for (.{
+        kv_cow_copy_contract.kernels,
+        paged_append_contract.kernels,
+        rope_paged_kv_contract.kernels,
+        paged_gqa_attn_contract.kernels,
+    }) |route_table| {
+        inline for (std.enums.values(MetalOnlyRoute)) |route| {
+            for (route_table.get(route)) |name| {
+                if (kernel_id == op_contract.pipelineKernelId(name)) return true;
+            }
+        }
+    }
+    return false;
+}
+
 /// Test-only GPU verification of the Metal kernel defensive bounds guards inside `src/kv/kernels.zig`:
 /// 1. `qs_llm_rope_paged_kv_bf16` skips negative and out-of-range `slot_mapping` entries (0-ULP exact).
 /// 2. `qs_llm_paged_kv_append_bf16` skips negative and out-of-range `slot_mapping` entries (0-ULP exact).
