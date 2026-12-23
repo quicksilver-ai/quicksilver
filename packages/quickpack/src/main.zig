@@ -141,6 +141,9 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const io = ctx.io;
     const pkg_name_opt = parsed.positional(0);
     const force = parsed.has("--force");
+    const pkg_name = pkg_name_opt orelse "quicksilver-app";
+    var m = try manifest.Manifest.initDefault(allocator, pkg_name);
+    defer m.deinit();
     if (!force) {
         if (fsopen.statNoFollow(allocator, fsopen.CWD, manifest.MANIFEST_FILE)) |_| {
             std.debug.print("qpk init: '{s}' already exists (remove it or pass --force to overwrite)\n", .{manifest.MANIFEST_FILE});
@@ -153,9 +156,6 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             },
         }
     }
-    const pkg_name = pkg_name_opt orelse "quicksilver-app";
-    var m = try manifest.Manifest.initDefault(allocator, pkg_name);
-    defer m.deinit();
     {
         const script_name = try allocator.dupe(u8, "info");
         errdefer allocator.free(script_name);
@@ -1698,10 +1698,6 @@ fn validatePublishPackage(
 
     if (!m.has_package_section or !m.has_explicit_name) {
         std.debug.print("qpk publish: '{s}' must declare explicit package.name\n", .{mpath});
-        return error.InvalidName;
-    }
-    if (!manifest.isSafeName(m.name)) {
-        std.debug.print("qpk publish: invalid package.name '{s}'\n", .{m.name});
         return error.InvalidName;
     }
     if (!m.has_explicit_version or m.version == null) {
