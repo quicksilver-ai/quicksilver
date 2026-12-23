@@ -594,6 +594,7 @@ pub const infallible_symbols = [_][]const u8{
     "qs_abi_version",
     "qs_version_string",
     "qs_mlx_commit_residency",
+    "qs_ext_set_memory_budget",
     "qs_ext_arena_destroy",
     "qs_ext_graph_destroy",
 };
