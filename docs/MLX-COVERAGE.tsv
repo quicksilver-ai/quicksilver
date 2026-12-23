@@ -88,9 +88,9 @@ mlx_array_tostring	defer	int (mlx_string *, const mlx_array)	native	fn(*mlx_stri
 mlx_as_strided	retain-native	int (mlx_array *, const mlx_array, const int *, size_t, const int64_t *, size_t, size_t, const mlx_stream)	native	fn(*mlx_array, mlx_array, ?[*]const c_int, usize, ?[*]const i64, usize, usize, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_astype	protect-qwen	int (mlx_array *, const mlx_array, mlx_dtype, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_dtype, mlx_stream) callconv(.c) c_int	src/attn.zig,src/common.zig,src/dflash2.zig,src/draft_overlap.zig,src/gdn.zig,src/hessian.zig,src/hint8_linear.zig,src/hint8_moe.zig,src/load.zig,src/model.zig,src/mtp.zig,src/native_blocks.zig,src/ple_gpu_gather.zig	scripts/abi/parity.c:main,scripts/abi/parity.c:make,scripts/math-order.c:main,src/gpu_tests/runtime.zig:gpu: Wave 3B NativeGraph multi-round output lifetime & self-feedback 0-ULP vs PG=0	device	none
 mlx_async_eval	protect-qwen	int (const mlx_vector_array)	native	fn(mlx_vector_array) callconv(.c) c_int	src/attn.zig,src/draft_overlap.zig,src/hint8_moe.zig,src/model.zig,src/mtp.zig,src/precompiled_graph.zig,src/round_writes.zig	scripts/abi/parity.c:runtime_checks,scripts/metal-inference.c:runtime,src/gpu_tests/mlx_compat.zig:gpu: mlx_async_eval coalescing preserves exact host readback flush semantics	device	none
-mlx_atleast_1d	defer	int (mlx_array *, const mlx_array, const mlx_stream)	missing	-	-	-	none	none
-mlx_atleast_2d	defer	int (mlx_array *, const mlx_array, const mlx_stream)	missing	-	-	-	none	none
-mlx_atleast_3d	defer	int (mlx_array *, const mlx_array, const mlx_stream)	missing	-	-	-	none	none
+mlx_atleast_1d	retain-native	int (mlx_array *, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
+mlx_atleast_2d	retain-native	int (mlx_array *, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
+mlx_atleast_3d	retain-native	int (mlx_array *, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_bartlett	mlx-non-llm	int (mlx_array *, int, const mlx_stream)	missing	-	-	-	none	none
 mlx_bitwise_and	retain-native	int (mlx_array *, const mlx_array, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main,src/gpu_tests/mlx_compat.zig:gpu: #505 mlx bitwise and shift ops refuse float dtypes before dispatch	device	none
 mlx_bitwise_invert	retain-native	int (mlx_array *, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
@@ -203,9 +203,9 @@ mlx_device_new	retain-native	mlx_device (void)	native	fn() callconv(.c) mlx_devi
 mlx_device_new_type	protect-qwen	mlx_device (mlx_device_type, int)	native	fn(mlx_device_type, c_int) callconv(.c) mlx_device	src/hint8_moe.zig	scripts/abi/parity.c:runtime_checks,scripts/metal-inference.c:main	device	none
 mlx_device_set	retain-native	int (mlx_device *, const mlx_device)	native	fn(*mlx_device, mlx_device) callconv(.c) c_int	-	scripts/abi/parity.c:runtime_checks,scripts/metal-inference.c:runtime	export-only	none
 mlx_device_tostring	defer	int (mlx_string *, mlx_device)	missing	-	-	-	none	none
-mlx_diag	defer	int (mlx_array *, const mlx_array, int, const mlx_stream)	missing	-	-	-	none	none
-mlx_diagonal	defer	int (mlx_array *, const mlx_array, int, int, int, const mlx_stream)	missing	-	-	-	none	none
-mlx_diff	defer	int (mlx_array *, const mlx_array, int, int, const mlx_stream)	missing	-	-	-	none	none
+mlx_diag	retain-native	int (mlx_array *, const mlx_array, int, const mlx_stream)	native	fn(*mlx_array, mlx_array, c_int, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
+mlx_diagonal	retain-native	int (mlx_array *, const mlx_array, int, int, int, const mlx_stream)	native	fn(*mlx_array, mlx_array, c_int, c_int, c_int, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
+mlx_diff	retain-native	int (mlx_array *, const mlx_array, int, int, const mlx_stream)	native	fn(*mlx_array, mlx_array, c_int, c_int, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_disable_compile	defer	int (void)	missing	-	-	-	none	none
 mlx_distributed_all_gather	defer	int (mlx_array *, const mlx_array, const mlx_distributed_group, const mlx_stream)	missing	-	-	-	none	none
 mlx_distributed_all_max	defer	int (mlx_array *, const mlx_array, const mlx_distributed_group, const mlx_stream)	missing	-	-	-	none	none
@@ -292,9 +292,9 @@ mlx_fft_rfft2	mlx-non-llm	int (mlx_array *, const mlx_array, const int *, size_t
 mlx_fft_rfftfreq	mlx-non-llm	int (mlx_array *, int, double, const mlx_stream)	missing	-	-	-	none	none
 mlx_fft_rfftn	mlx-non-llm	int (mlx_array *, const mlx_array, const int *, size_t, const int *, size_t, mlx_fft_norm, const mlx_stream)	missing	-	-	-	none	none
 mlx_flatten	retain-native	int (mlx_array *, const mlx_array, int, int, const mlx_stream)	native	fn(*mlx_array, mlx_array, c_int, c_int, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
-mlx_flip	defer	int (mlx_array *, const mlx_array, const mlx_stream)	missing	-	-	-	none	none
-mlx_flip_axes	defer	int (mlx_array *, const mlx_array, const int *, size_t, const mlx_stream)	missing	-	-	-	none	none
-mlx_flip_axis	defer	int (mlx_array *, const mlx_array, int, const mlx_stream)	missing	-	-	-	none	none
+mlx_flip	retain-native	int (mlx_array *, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
+mlx_flip_axes	retain-native	int (mlx_array *, const mlx_array, const int *, size_t, const mlx_stream)	native	fn(*mlx_array, mlx_array, ?[*]const c_int, usize, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
+mlx_flip_axis	retain-native	int (mlx_array *, const mlx_array, int, const mlx_stream)	native	fn(*mlx_array, mlx_array, c_int, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_floor	retain-native	int (mlx_array *, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_floor_divide	protect-qwen	int (mlx_array *, const mlx_array, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	src/hint8_moe.zig	scripts/abi/parity.c:main	device	none
 mlx_from_fp8	inference-extension	int (mlx_array *, const mlx_array, mlx_dtype, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_dtype, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main,scripts/metal-inference.c:fp8	device	none
@@ -353,10 +353,10 @@ mlx_io_writer_new	defer	mlx_io_writer (void *, mlx_io_vtable)	missing	-	-	-	none
 mlx_io_writer_tostring	defer	int (mlx_string *, mlx_io_writer)	missing	-	-	-	none	none
 mlx_isclose	defer	int (mlx_array *, const mlx_array, const mlx_array, double, double, bool, const mlx_stream)	missing	-	-	-	none	none
 mlx_isfinite	protect-qwen	int (mlx_array *, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	src/mtp.zig	scripts/abi/parity.c:main	device	none
-mlx_isinf	defer	int (mlx_array *, const mlx_array, const mlx_stream)	missing	-	-	-	none	none
+mlx_isinf	retain-native	int (mlx_array *, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_isnan	retain-native	int (mlx_array *, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
-mlx_isneginf	defer	int (mlx_array *, const mlx_array, const mlx_stream)	missing	-	-	-	none	none
-mlx_isposinf	defer	int (mlx_array *, const mlx_array, const mlx_stream)	missing	-	-	-	none	none
+mlx_isneginf	retain-native	int (mlx_array *, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
+mlx_isposinf	retain-native	int (mlx_array *, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_jvp	mlx-non-llm	int (mlx_vector_array *, mlx_vector_array *, const mlx_closure, const mlx_vector_array, const mlx_vector_array)	missing	-	-	-	none	none
 mlx_kron	defer	int (mlx_array *, const mlx_array, const mlx_array, const mlx_stream)	missing	-	-	-	none	none
 mlx_left_shift	retain-native	int (mlx_array *, const mlx_array, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main,src/gpu_tests/mlx_compat.zig:gpu: #505 mlx bitwise and shift ops refuse float dtypes before dispatch	device	none
@@ -422,7 +422,7 @@ mlx_map_string_to_string_new	retain-native	mlx_map_string_to_string (void)	nativ
 mlx_map_string_to_string_set	defer	int (mlx_map_string_to_string *, const mlx_map_string_to_string)	missing	-	-	-	none	none
 mlx_masked_scatter	defer	int (mlx_array *, const mlx_array, const mlx_array, const mlx_array, const mlx_stream)	missing	-	-	-	none	none
 mlx_matmul	protect-qwen	int (mlx_array *, const mlx_array, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	src/dflash2.zig,src/hessian.zig,src/hint8_linear.zig,src/hint8_moe.zig,src/mtp.zig,src/native_blocks.zig	scripts/abi/parity.c:main	device	none
-mlx_matrix_transpose	defer	int (mlx_array *, const mlx_array, const mlx_stream)	missing	-	-	-	none	none
+mlx_matrix_transpose	retain-native	int (mlx_array *, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_max	protect-qwen	int (mlx_array *, const mlx_array, bool, const mlx_stream)	native	fn(*mlx_array, mlx_array, bool, mlx_stream) callconv(.c) c_int	src/model.zig,src/mtp.zig	scripts/abi/parity.c:main	device	none
 mlx_max_axes	retain-native	int (mlx_array *, const mlx_array, const int *, size_t, bool, const mlx_stream)	native	fn(*mlx_array, mlx_array, ?[*]const c_int, usize, bool, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_max_axis	protect-qwen	int (mlx_array *, const mlx_array, int, bool, const mlx_stream)	native	fn(*mlx_array, mlx_array, c_int, bool, mlx_stream) callconv(.c) c_int	src/attn.zig,src/dflash2.zig,src/mtp.zig	scripts/abi/parity.c:main	device	none
@@ -430,9 +430,9 @@ mlx_maximum	protect-qwen	int (mlx_array *, const mlx_array, const mlx_array, con
 mlx_mean	retain-native	int (mlx_array *, const mlx_array, bool, const mlx_stream)	native	fn(*mlx_array, mlx_array, bool, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_mean_axes	retain-native	int (mlx_array *, const mlx_array, const int *, size_t, bool, const mlx_stream)	native	fn(*mlx_array, mlx_array, ?[*]const c_int, usize, bool, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_mean_axis	protect-qwen	int (mlx_array *, const mlx_array, int, bool, const mlx_stream)	native	fn(*mlx_array, mlx_array, c_int, bool, mlx_stream) callconv(.c) c_int	src/attn.zig,src/dflash2.zig,src/hc.zig,src/model.zig,src/mtp.zig	scripts/abi/parity.c:main	device	none
-mlx_median	defer	int (mlx_array *, const mlx_array, bool, const mlx_stream)	missing	-	-	-	none	none
+mlx_median	retain-native	int (mlx_array *, const mlx_array, bool, const mlx_stream)	native	fn(*mlx_array, mlx_array, bool, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_median_axes	retain-native	int (mlx_array *, const mlx_array, const int *, size_t, bool, const mlx_stream)	native	fn(*mlx_array, mlx_array, ?[*]const c_int, usize, bool, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
-mlx_median_axis	defer	int (mlx_array *, const mlx_array, int, bool, const mlx_stream)	missing	-	-	-	none	none
+mlx_median_axis	retain-native	int (mlx_array *, const mlx_array, int, bool, const mlx_stream)	native	fn(*mlx_array, mlx_array, c_int, bool, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_meshgrid	retain-native	int (mlx_vector_array *, const mlx_vector_array, bool, const char *, const mlx_stream)	native	fn(*mlx_vector_array, mlx_vector_array, bool, ?[*:0]const u8, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_metal_get_metallib_path	defer	int (mlx_string *)	missing	-	-	-	none	none
 mlx_metal_is_available	retain-native	int (bool *)	native	fn(*bool) callconv(.c) c_int	-	scripts/abi/parity.c:runtime_checks,scripts/metal-inference.c:runtime	device	none
@@ -446,7 +446,7 @@ mlx_min_axis	retain-native	int (mlx_array *, const mlx_array, int, bool, const m
 mlx_minimum	protect-qwen	int (mlx_array *, const mlx_array, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	src/dflash2.zig,src/mtp.zig	scripts/abi/parity.c:main	device	none
 mlx_moveaxis	retain-native	int (mlx_array *, const mlx_array, int, int, const mlx_stream)	native	fn(*mlx_array, mlx_array, c_int, c_int, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main,src/gpu_tests/mlx_compat.zig:gpu: mlx_moveaxis refusals and transpose view	device	none
 mlx_multiply	protect-qwen	int (mlx_array *, const mlx_array, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	src/attn.zig,src/common.zig,src/dflash2.zig,src/gdn.zig,src/hc.zig,src/hint8_linear.zig,src/hint8_moe.zig,src/load.zig,src/model.zig,src/mtp.zig,src/native_blocks.zig,src/ple.zig	scripts/abi/parity.c:main,src/gpu_tests/runtime.zig:gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx_full/mlx_pad + ensureHostReadable 0-ULP vs serial,src/gpu_tests/runtime.zig:gpu: Wave 3B NativeGraph multi-round output lifetime & self-feedback 0-ULP vs PG=0	device	none
-mlx_nan_to_num	defer	int (mlx_array *, const mlx_array, float, mlx_optional_float, mlx_optional_float, const mlx_stream)	missing	-	-	-	none	none
+mlx_nan_to_num	retain-native	int (mlx_array *, const mlx_array, float, mlx_optional_float, mlx_optional_float, const mlx_stream)	native	fn(*mlx_array, mlx_array, f32, mlx_optional_float, mlx_optional_float, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_negative	protect-qwen	int (mlx_array *, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	src/dflash2.zig,src/gdn.zig,src/hint8_moe.zig,src/model.zig,src/mtp.zig	scripts/abi/parity.c:main	device	none
 mlx_node_namer_free	defer	int (mlx_node_namer)	missing	-	-	-	none	none
 mlx_node_namer_get_name	defer	int (const char **, mlx_node_namer, const mlx_array)	missing	-	-	-	none	none
@@ -598,11 +598,11 @@ mlx_tile	protect-qwen	int (mlx_array *, const mlx_array, const int *, size_t, co
 mlx_to_fp8	inference-extension	int (mlx_array *, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main,scripts/metal-inference.c:fp8	device	none
 mlx_topk	retain-native	int (mlx_array *, const mlx_array, int, const mlx_stream)	native	fn(*mlx_array, mlx_array, c_int, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_topk_axis	retain-native	int (mlx_array *, const mlx_array, int, int, const mlx_stream)	native	fn(*mlx_array, mlx_array, c_int, c_int, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
-mlx_trace	defer	int (mlx_array *, const mlx_array, const mlx_stream)	missing	-	-	-	none	none
-mlx_trace_axes	defer	int (mlx_array *, const mlx_array, int, int, int, mlx_dtype, const mlx_stream)	missing	-	-	-	none	none
+mlx_trace	retain-native	int (mlx_array *, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
+mlx_trace_axes	retain-native	int (mlx_array *, const mlx_array, int, int, int, mlx_dtype, const mlx_stream)	native	fn(*mlx_array, mlx_array, c_int, c_int, c_int, mlx_dtype, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_transpose	protect-qwen	int (mlx_array *, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	src/dflash2.zig,src/draft_overlap.zig,src/hessian.zig,src/hint8_linear.zig,src/load.zig,src/model.zig,src/mtp.zig	scripts/abi/parity.c:main,src/gpu_tests/mlx_compat.zig:gpu: Wave 5 Lane C mlx_eval epoch-aware flush + scalar zeros/ones + vectorized fill + strided concat + full-overwrite slice_update	device	none
 mlx_transpose_axes	protect-qwen	int (mlx_array *, const mlx_array, const int *, size_t, const mlx_stream)	native	fn(*mlx_array, mlx_array, ?[*]const c_int, usize, mlx_stream) callconv(.c) c_int	src/attn.zig,src/dflash2.zig,src/gdn.zig,src/hc.zig,src/hessian.zig,src/hint8_moe.zig,src/load.zig,src/model.zig,src/mtp.zig	scripts/abi/parity.c:main,src/gpu_tests/residency.zig:gpu 34: Wave 21 huge-first pool eviction, mlx_empty, 128-way concat & CB dispatch tuning	device	none
-mlx_tri	defer	int (mlx_array *, int, int, int, mlx_dtype, const mlx_stream)	missing	-	-	-	none	none
+mlx_tri	retain-native	int (mlx_array *, int, int, int, mlx_dtype, const mlx_stream)	native	fn(*mlx_array, c_int, c_int, c_int, mlx_dtype, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_tril	retain-native	int (mlx_array *, const mlx_array, int, const mlx_stream)	native	fn(*mlx_array, mlx_array, c_int, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_triu	retain-native	int (mlx_array *, const mlx_array, int, const mlx_stream)	native	fn(*mlx_array, mlx_array, c_int, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_trunc	defer	int (mlx_array *, const mlx_array, const mlx_stream)	missing	-	-	-	none	none
