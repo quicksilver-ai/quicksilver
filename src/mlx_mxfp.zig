@@ -79,13 +79,6 @@ pub fn computeWeightK(mode: Mode, w_dtype: DType, last_dim: i32) Error!u32 {
     return k;
 }
 
-pub const QsMxfpQuantParams = extern struct {
-    rows: u32,
-    K: u32,
-    in_dtype: u32,
-    _pad0: u32 = 0,
-};
-
 pub const QsMxfpQmvParams = extern struct {
     B: u32,
     M: u32,
@@ -139,7 +132,6 @@ pub const QsGemmNtWidenParams = extern struct {
 };
 
 comptime {
-    if (@sizeOf(QsMxfpQuantParams) != 16) @compileError("QsMxfpQuantParams ABI size mismatch");
     if (@sizeOf(QsMxfpQmvParams) != 48) @compileError("QsMxfpQmvParams ABI size mismatch");
     if (@sizeOf(QsMxfpQmmNaxParams) != 32) @compileError("QsMxfpQmmNaxParams ABI size mismatch");
     if (@sizeOf(QsMxfpGatherQmmParams) != 48) @compileError("QsMxfpGatherQmmParams ABI size mismatch");
@@ -179,6 +171,79 @@ fn fpDequantBundle(fn_name_z: [:0]const u8) KernelBundle {
 
 fn getFpDequantPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
     return cache.getOrCompileBundle(dev, fpDequantBundle(fn_name_z));
+}
+
+fn fpQuantBundle(fn_name_z: [:0]const u8) KernelBundle {
+    return .{
+        .fn_name_z = fn_name_z,
+        .msl_source = metal_units.get(.kg_ops_fp_quantize_mlx).source,
+        .math_mode = .mlx_stock,
+    };
+}
+
+fn getFpQuantPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    return cache.getOrCompileBundle(dev, fpQuantBundle(fn_name_z));
+}
+
+/// Stage 1 decision function matching Stock MLX 0.33.0 `get_quantize_kernel_dims`
+/// (`mlx/backend/metal/quantized.cpp:203-233`, `dequantize = false`):
+/// `per_thread = max(group_size / 32, 1)`, `nthreads = (rows * K) / per_thread`,
+/// `use_2d = nthreads > UINT_MAX`, `gx_2d = K / per_thread`.
+pub const StockQuantizeDims = struct {
+    per_thread: u32,
+    nthreads: u64,
+    use_2d: bool,
+    gx_2d: u32,
+};
+
+pub fn stockQuantizeDims(rows: u32, K: u32, group_size: u32) StockQuantizeDims {
+    const per_thread: u32 = @max(group_size / 32, 1);
+    const nthreads: u64 = (@as(u64, rows) * @as(u64, K)) / per_thread;
+    return .{
+        .per_thread = per_thread,
+        .nthreads = nthreads,
+        .use_2d = nthreads > std.math.maxInt(u32),
+        .gx_2d = K / per_thread,
+    };
+}
+
+pub fn stockDequantizeDims(rows: u32, K: u32, bits: u32) StockQuantizeDims {
+    const pack_factor: u32 = if (bits == 3 or bits == 5) 8 else if (bits == 6) 4 else 8 / bits;
+    const nthreads: u64 = (@as(u64, rows) * @as(u64, K)) / pack_factor;
+    return .{
+        .per_thread = pack_factor,
+        .nthreads = nthreads,
+        .use_2d = nthreads > std.math.maxInt(u32),
+        .gx_2d = K / pack_factor,
+    };
+}
+
+pub fn stockFpQuantKernelName(mode: Mode, in_dt: DType, has_global_scale: bool) Error![:0]const u8 {
+    return switch (mode) {
+        .mxfp8 => switch (in_dt) {
+            .float32 => "mxfp8_quantize_float_gs_32_b_8_hgs_0",
+            .float16 => "mxfp8_quantize_half_gs_32_b_8_hgs_0",
+            .bfloat16 => "mxfp8_quantize_bfloat16_t_gs_32_b_8_hgs_0",
+            else => Error.InvalidDType,
+        },
+        .mxfp4 => switch (in_dt) {
+            .float32 => "mxfp4_quantize_float_gs_32_b_4_hgs_0",
+            .float16 => "mxfp4_quantize_half_gs_32_b_4_hgs_0",
+            .bfloat16 => "mxfp4_quantize_bfloat16_t_gs_32_b_4_hgs_0",
+            else => Error.InvalidDType,
+        },
+        .nvfp4 => if (has_global_scale) switch (in_dt) {
+            .float32 => "nvfp4_quantize_float_gs_16_b_4_hgs_1",
+            .float16 => "nvfp4_quantize_half_gs_16_b_4_hgs_1",
+            .bfloat16 => "nvfp4_quantize_bfloat16_t_gs_16_b_4_hgs_1",
+            else => Error.InvalidDType,
+        } else switch (in_dt) {
+            .float32 => "nvfp4_quantize_float_gs_16_b_4_hgs_0",
+            .float16 => "nvfp4_quantize_half_gs_16_b_4_hgs_0",
+            .bfloat16 => "nvfp4_quantize_bfloat16_t_gs_16_b_4_hgs_0",
+            else => Error.InvalidDType,
+        },
+    };
 }
 
 fn stockFpDequantKernelName(mode: Mode, out_dt: DType, has_global_scale: bool) Error![:0]const u8 {
@@ -273,9 +338,24 @@ const quant_contract = op_contract.OpContract(QUANT_ARG, Mode, QuantDequantScala
         .scales = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.only(.uint8), .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
     }),
     .kernels = .init(.{
-        .mxfp8 = &.{"qs_quant_mxfp8"},
-        .mxfp4 = &.{"qs_quant_mxfp4"},
-        .nvfp4 = &.{"qs_quant_nvfp4"},
+        .mxfp8 = &.{
+            "mxfp8_quantize_float_gs_32_b_8_hgs_0",
+            "mxfp8_quantize_half_gs_32_b_8_hgs_0",
+            "mxfp8_quantize_bfloat16_t_gs_32_b_8_hgs_0",
+        },
+        .mxfp4 = &.{
+            "mxfp4_quantize_float_gs_32_b_4_hgs_0",
+            "mxfp4_quantize_half_gs_32_b_4_hgs_0",
+            "mxfp4_quantize_bfloat16_t_gs_32_b_4_hgs_0",
+        },
+        .nvfp4 = &.{
+            "nvfp4_quantize_float_gs_16_b_4_hgs_0",
+            "nvfp4_quantize_half_gs_16_b_4_hgs_0",
+            "nvfp4_quantize_bfloat16_t_gs_16_b_4_hgs_0",
+            "nvfp4_quantize_float_gs_16_b_4_hgs_1",
+            "nvfp4_quantize_half_gs_16_b_4_hgs_1",
+            "nvfp4_quantize_bfloat16_t_gs_16_b_4_hgs_1",
+        },
     }),
     .dims = struct {
         fn check(facts: *const op_contract.Facts(QUANT_ARG), s: QuantDequantScalars) op_contract.Error!op_contract.Need(QUANT_ARG, void) {
@@ -573,9 +653,10 @@ fn quantWithCaller(
     order: MathOrder,
     caller: MathCaller,
 ) Error!void {
+    _ = order;
+    _ = caller;
     if (K == 0 or (K % mode.groupSize()) != 0) return Error.InvalidShape;
     if (rows == 0) return;
-    const in_dt = try dtypeCode(x.dtype);
     const facts: op_contract.Facts(QUANT_ARG) = .init(.{
         .x = x.facts(),
         .w_q = w_q.facts(),
@@ -583,24 +664,22 @@ fn quantWithCaller(
     });
     const v = try op_contract.validate(&quant_contract, mode, &facts, .{ .rows = rows, .K = K, .mode = mode });
     const ticket = v.ticket();
-    const fn_name: [:0]const u8 = switch (v.route) {
-        .mxfp8 => "qs_quant_mxfp8",
-        .mxfp4 => "qs_quant_mxfp4",
-        .nvfp4 => "qs_quant_nvfp4",
-    };
-    const pso = try getPso(dev, cache, fn_name, order, caller);
-    const params: QsMxfpQuantParams = .{
-        .rows = rows,
-        .K = K,
-        .in_dtype = in_dt,
-    };
-    const ng: u32 = K / mode.groupSize();
+    const fn_name = try stockFpQuantKernelName(v.route, x.dtype, false);
+    const pso = try getFpQuantPso(dev, cache, fn_name);
+    const dims = stockQuantizeDims(rows, K, mode.groupSize());
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensor(w_q, 1);
     try enc.setTensor(scales, 2);
-    try enc.setValue(QsMxfpQuantParams, &params, 3);
-    try enc.launchThreads(ticket, .{ ng, rows, 1 }, .{ @min(ng, 64), 1, 1 });
+    try enc.setTensorReadOnly(x, 3);
+    if (!dims.use_2d) {
+        const nt: u32 = @intCast(dims.nthreads);
+        const tg_x: u32 = @min(pso.maxTotalThreadsPerThreadgroup(), nt);
+        try enc.launchThreads(ticket, .{ nt, 1, 1 }, .{ tg_x, 1, 1 });
+    } else {
+        const tg_x: u32 = @min(pso.maxTotalThreadsPerThreadgroup(), dims.gx_2d);
+        try enc.launchThreads(ticket, .{ dims.gx_2d, rows, 1 }, .{ tg_x, 1, 1 });
+    }
 }
 
 fn resolveXStrides(x: Tensor, B: u32) Error!struct { bs: u32, rs: u32 } {

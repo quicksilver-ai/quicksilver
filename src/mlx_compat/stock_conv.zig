@@ -565,6 +565,23 @@ pub fn dispatch_conv_1D(dt: FloatDType, p: MLXConvParams(1)) ext.Error!Route1D {
 pub const Depthwise2D = struct {
     dtype: FloatDType,
     conv_params: MLXConvParams(2),
+
+    const tc = 8;
+    const tw = 8;
+    const th = 4;
+
+    pub fn kernelName(self: Depthwise2D) KernelName {
+        return KernelName.print("depthwise_conv_2d_{s}", .{typeName(self.dtype)});
+    }
+
+    pub fn grid(self: Depthwise2D) ext.Error![3]u32 {
+        const p = &self.conv_params;
+        return .{
+            @intCast(@divTrunc(p.C, tc)),
+            @intCast(ceildiv(p.oS[1], tw)),
+            @intCast(try product(&.{ ceildiv(p.oS[0], th), p.N })),
+        };
+    }
 };
 
 pub const Route2D = union(enum) {
@@ -726,9 +743,9 @@ fn bindInWtOut(comptime unit: Unit, ctx: *root.Context, enc: *ext.Encoder, dt: F
         inline else => |t| {
             return try stock_contract.bindInWtOut(comptime dtypeOf(t), comptime convNames(unit, @tagName(t)), ctx, enc, .{
                 .unit = switch (unit) {
-                    .conv => .kg_ops_mlx_conv,
-                    .steel_conv => .kg_ops_mlx_steel_conv,
-                    .steel_conv_general => .kg_ops_mlx_steel_conv_general,
+                    .conv => .kg_ops_conv_mlx,
+                    .steel_conv => .kg_ops_steel_conv_mlx,
+                    .steel_conv_general => .kg_ops_steel_conv_general_mlx,
                     .steel_conv_3d => .kg_ops_mlx_steel_conv_3d,
                 },
                 .name = name.sliceZ(),
@@ -747,7 +764,7 @@ fn bindInOut(ctx: *root.Context, enc: *ext.Encoder, dt: FloatDType, name: *const
                 "naive_unfold_nd_" ++ tn ++ "_1",                      "naive_unfold_nd_" ++ tn ++ "_2",                     "naive_unfold_nd_" ++ tn ++ "_3",
                 "naive_unfold_transpose_nd_" ++ tn ++ "_1",            "naive_unfold_transpose_nd_" ++ tn ++ "_2",           "naive_unfold_transpose_nd_" ++ tn ++ "_3",
                 "winograd_conv_2d_weight_transform_" ++ tn ++ "_bc32", "winograd_conv_2d_input_transform_" ++ tn ++ "_bc32", "winograd_conv_2d_output_transform_" ++ tn ++ "_bo32",
-            }, ctx, enc, .{ .unit = .kg_ops_mlx_conv, .name = name.sliceZ() }, in, out, elems);
+            }, ctx, enc, .{ .unit = .kg_ops_conv_mlx, .name = name.sliceZ() }, in, out, elems);
         },
     }
 }
@@ -796,25 +813,18 @@ pub fn encodeDepthwise1D(ctx: *root.Context, enc: *ext.Encoder, d: *const Depthw
 /// `depthwise_conv_2D_gpu` (conv.cpp:1301-1364).
 pub fn encodeDepthwise2D(ctx: *root.Context, enc: *ext.Encoder, d: *const Depthwise2D, in: ext.Tensor, wt: ext.Tensor, out: ext.Tensor) ext.Error!void {
     const p = &d.conv_params;
-    const tc = 8;
-    const tw = 8;
-    const th = 4;
     var fc: root.FnConstants = .{};
     try fc.putInt32(0, p.wS[0]);
     try fc.putInt32(1, p.wS[1]);
     try fc.putInt32(10, p.str[0]);
     try fc.putInt32(11, p.str[1]);
-    try fc.putInt32(100, th);
-    try fc.putInt32(101, tw);
+    try fc.putInt32(100, Depthwise2D.th);
+    try fc.putInt32(101, Depthwise2D.tw);
     try fc.putBool(200, p.flip);
-    const name = KernelName.print("depthwise_conv_2d_{s}", .{typeName(d.dtype)});
+    const name = d.kernelName();
     const b = try bindInWtOut(.conv, ctx, enc, d.dtype, &name, &fc, in, wt, out, convElems(&d.conv_params));
     try enc.setValue(MLXConvParams(2), p, 3);
-    try enc.launchThreadgroups(b.v.ticket(), .{
-        @intCast(@divTrunc(p.C, tc)),
-        @intCast(ceildiv(p.oS[1], tw)),
-        @intCast(try product(&.{ ceildiv(p.oS[0], th), p.N })),
-    }, .{ tc, tw, th });
+    try enc.launchThreadgroups(b.v.ticket(), try d.grid(), .{ Depthwise2D.tc, Depthwise2D.tw, Depthwise2D.th });
 }
 
 /// The weight transform of `winograd_conv_2D_gpu` (conv.cpp:1103-1130). `wt` is [O, 3, 3, C].
