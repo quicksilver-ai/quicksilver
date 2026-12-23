@@ -6727,6 +6727,8 @@ pub fn installTransactional(
         return count;
     }
 
+    // Fires with a populated staging slot after copy/extract/build work completes and
+    // before receipt/verify/publish, complementing `enospc:stage` on an empty slot.
     try checkpoint("enospc:copy-extract");
 
     // Prune receipt entries for removed, unvisited, or no-longer-built packages and write

@@ -169,8 +169,13 @@ def inject(root, args, fault):
         before = live()
         require(before[0] == b"new\n" and before[1] != old[1], "upgrade missing")
         consistent(before)
+    slots_before = sorted(p.name for p in Path(".qpk-history").iterdir() if p.name.startswith("qpk-"))
     run(args, fault)
     after = live()
+    if fault in ("enospc:stage", "enospc:copy-extract"):
+        slots_after = sorted(p.name for p in Path(".qpk-history").iterdir() if p.name.startswith("qpk-"))
+        require(slots_after == slots_before,
+                f"{fault} leaked staging slot in .qpk-history: {slots_before} -> {slots_after}")
     exchanged_faults = ("crash:exchanged", "crash:published", "fail:after-exchange", "fail:after-commit")
     if fault in exchanged_faults:
         if args == rollback:
@@ -912,9 +917,8 @@ def t7_publication_class(root):
 
 
 def t15_enospc_gc_and_clean(root):
-    # Create 3 generations so the oldest slot is unreachable by `.qpk-previous` chain
-    # (live -> gen2 -> gen1? Actually rollback chain keeps ancestors; create a branch via
-    # rollback + new install so gen2 becomes unreachable and eligible for `qpk gc`).
+    # Roll back to gen1 then install gen3 so gen2 becomes an unreachable history slot
+    # that `qpk gc` can delete.
     seed(root, "t15-enospc-gc-clean")
     patch.write_text("gen1\n")
     run(install)
