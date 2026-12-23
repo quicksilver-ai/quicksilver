@@ -1094,3 +1094,37 @@ test "fsopen: flock shared/exclusive/try_exclusive, renameExclusiveAtZ, read-onl
     try std.testing.expect(try fsopen.removeTreeAt(a, dst_parent.fd, "entryA"));
     try std.testing.expect(!(try fsopen.removeTreeAt(a, dst_parent.fd, "entryA")));
 }
+
+test "error-path: replaceFileTracked reports rename status across refusal and commit (#1402)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_rel = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root_rel);
+    var root_dir = try fsopen.openDir(a, fsopen.CWD, root_rel, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+
+    // Pre-rename refusal (`IsSymlink`): renamed_out stays false.
+    try fsopen.createSymlinkAtZ(root_dir.fd, "target.txt", "link.yaml");
+    var renamed = true;
+    try std.testing.expectError(
+        fsopen.Error.IsSymlink,
+        fsopen.replaceFileTracked(a, root_dir.fd, "link.yaml", "nope\n", .{ .source = .project, .max_bytes = 64 }, &renamed),
+    );
+    try std.testing.expect(!renamed);
+
+    // Pre-rename refusal (`PathEscape`): renamed_out stays false.
+    renamed = true;
+    try std.testing.expectError(
+        fsopen.Error.PathEscape,
+        fsopen.replaceFileTracked(a, root_dir.fd, "../escape.yaml", "nope\n", .{ .source = .project, .max_bytes = 64 }, &renamed),
+    );
+    try std.testing.expect(!renamed);
+
+    // Successful replacement sets renamed_out = true.
+    try fsopen.replaceFileTracked(a, root_dir.fd, "ok.yaml", "committed\n", .{ .source = .project, .max_bytes = 64 }, &renamed);
+    try std.testing.expect(renamed);
+    const got = try fsopen.readAlloc(a, root_dir.fd, "ok.yaml", .{ .source = .project, .max_bytes = 64 });
+    defer a.free(got);
+    try std.testing.expectEqualStrings("committed\n", got);
+}
