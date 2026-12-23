@@ -933,7 +933,7 @@ pub fn routeMatmulF32(call: MatmulF32Call) MatmulF32Route {
     const devc = call.arch_size;
     const ta_ch: u8 = if (call.transpose_a) 't' else 'n';
     const tb_ch: u8 = if (call.transpose_b) 't' else 'n';
-    const fused_use_out_source = call.has_c;
+    const fused_use_out_source = call.has_c and (call.alpha != 0.0 or call.beta != 1.0);
     const fused_do_axpby = fused_use_out_source and (call.alpha != 1.0 or call.beta != 1.0);
     const splitk_do_axpby = call.has_c and (call.alpha != 1.0 or call.beta != 0.0);
 

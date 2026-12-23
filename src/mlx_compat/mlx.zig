@@ -15167,6 +15167,7 @@ fn f32AddMM(
     c_sb_in: i64,
     ldc_in: i64,
     fdc_in: i64,
+    c_batch_collapsed: bool,
     alpha: f32,
     beta: f32,
 ) ext.Error!?*ArrayBox {
@@ -15238,7 +15239,7 @@ fn f32AddMM(
     var eff_a_sb: i64 = a_sb;
     var eff_b_sb: i64 = b_sb;
     var eff_c_sb: i64 = c_sb_in;
-    if (eff_batch > 1 and !transpose_a and lda_i64 == @as(i64, K) and
+    if (c_batch_collapsed and eff_batch > 1 and !transpose_a and lda_i64 == @as(i64, K) and
         eff_a_sb == @as(i64, M) * @as(i64, K) and
         eff_c_sb == @as(i64, M) * ldc_in and
         eff_b_sb == 0)
@@ -15478,6 +15479,34 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
     const N: u32 = @intCast(bb.meta().shape[b_nd - 1]);
     if (K != bK) return -1;
 
+    // Stock `ops.cpp:6211`: when `a.ndim > 2`, `b.ndim == 2`, and `c.ndim <= 1`, reshape `a` to
+    // `(-1, K)` (view when strides merge, copy otherwise) before AddMM, then restore output shape.
+    if (c_opt) |ca| {
+        if (a_nd > 2 and b_nd == 2) {
+            if (deviceBoxFromArr("runMatmulImpl", ca)) |cb_r| {
+                if (cb_r.storage != .empty and cb_r.meta().ndim <= 1) {
+                    var orig_out: [ext.types.MAX_DIMS]c_int = @splat(0);
+                    var flat_m: i64 = 1;
+                    for (0..a_nd - 1) |i| {
+                        orig_out[i] = @intCast(ab.meta().shape[i]);
+                        flat_m *= ab.meta().shape[i];
+                    }
+                    orig_out[a_nd - 1] = @intCast(N);
+                    const flat_m_i32 = std.math.cast(c_int, flat_m) orelse return -1;
+                    const flat_shape = [2]c_int{ flat_m_i32, @intCast(K) };
+                    const gpu_s = mlx_default_gpu_stream_new();
+                    var a_2d = mlx_array_new();
+                    defer _ = mlx_array_free(a_2d);
+                    if (mlx_reshape(&a_2d, arrFromBox(ab), &flat_shape, 2, gpu_s) != 0) return -1;
+                    var out_2d = mlx_array_new();
+                    defer _ = mlx_array_free(out_2d);
+                    if (runMatmulImpl(&out_2d, a_2d, arrFromBox(bb), ca, alpha, beta) != 0) return -1;
+                    return mlx_reshape(res, out_2d, &orig_out, a_nd, gpu_s);
+                }
+            }
+        }
+    }
+
     // Fast path: 2D or unit-batch weight `b` (e.g. [K, N], [1, K, N], or zero-copy transposed view of [..., N, K]) -> NAX!
     var b_unit_batch = true;
     for (0..b_nd - 2) |di| {
@@ -15640,18 +15669,23 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
             }
         }
     }
-    const out_batch_nd: usize = @max(@max(a_batch_nd, b_batch_nd), c_batch_nd);
+    const out_batch_nd: usize = @max(a_batch_nd, b_batch_nd);
     const out_nd: usize = out_batch_nd + 2;
     if (out_nd > ext.types.MAX_DIMS) return -1;
+    // Stock `ops.cpp:6273`: `c` must broadcast to `(a @ b)` output shape; never grow output batch dims.
+    if (c_batch_nd > out_batch_nd) return failErr("[addmm] input c must broadcast to the output shape");
 
     var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     var batch: u32 = 1;
     for (0..out_batch_nd) |i| {
         const da: i32 = if (i + a_batch_nd >= out_batch_nd) ab.meta().shape[i + a_batch_nd - out_batch_nd] else 1;
         const db: i32 = if (i + b_batch_nd >= out_batch_nd) bb.meta().shape[i + b_batch_nd - out_batch_nd] else 1;
-        const dc: i32 = if (cb_meta_opt) |cb_r| (if (i + c_batch_nd >= out_batch_nd) cb_r.meta().shape[i + c_batch_nd - out_batch_nd] else 1) else 1;
-        const dmax: i32 = @max(@max(da, db), dc);
-        if ((da != dmax and da != 1) or (db != dmax and db != 1) or (dc != dmax and dc != 1)) return -1;
+        const dmax: i32 = @max(da, db);
+        if ((da != dmax and da != 1) or (db != dmax and db != 1)) return -1;
+        if (cb_meta_opt) |cb_r| {
+            const dc: i32 = if (i + c_batch_nd >= out_batch_nd) cb_r.meta().shape[i + c_batch_nd - out_batch_nd] else 1;
+            if (dc != dmax and dc != 1) return failErr("[addmm] input c must broadcast to the output shape");
+        }
         out_dims[i] = dmax;
         batch *= @intCast(out_dims[i]);
     }
@@ -15776,6 +15810,7 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
     var c_sb: i64 = 0;
     var c_ldc: i64 = @intCast(N);
     var c_fdc: i64 = 1;
+    var c_batch_collapsed: bool = false;
     if (c_opt) |ca| {
         const cb_raw = deviceBoxFromArr("runMatmulImpl", ca) orelse return -1;
         if (cb_raw.storage != .empty) {
@@ -15833,11 +15868,13 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
                     c_sb = cur_c_sb;
                     c_ldc = ldc_v;
                     c_fdc = fdc_v;
+                    c_batch_collapsed = true;
                 } else {
                     c_box = ensureContiguousBox(c_bc_box) catch return -1;
                     c_sb = if (out_batch_nd > 0) @as(i64, @intCast(M)) * @as(i64, @intCast(N)) else 0;
                     c_ldc = @intCast(N);
                     c_fdc = 1;
+                    c_batch_collapsed = false;
                 }
             } else {
                 c_box = ensureContiguousBox(c_bc_box) catch return -1;
@@ -15846,7 +15883,7 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
     }
 
     if (dt == .float32 and c_box != null) {
-        if (f32AddMM(a_work, b_work, c_box.?, gen_out_spec, batch, M, N, K, a_sb, b_sb, c_sb, c_ldc, c_fdc, alpha, beta) catch return -1) |out| {
+        if (f32AddMM(a_work, b_work, c_box.?, gen_out_spec, batch, M, N, K, a_sb, b_sb, c_sb, c_ldc, c_fdc, c_batch_collapsed, alpha, beta) catch return -1) |out| {
             assignResult(res, out);
             return 0;
         }

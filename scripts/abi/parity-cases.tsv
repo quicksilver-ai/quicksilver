@@ -1079,6 +1079,10 @@ addmm_f32.splitk_nn_axpby	mlx_addmm	addmm_f32	32001	float32	32x512	188,189,190
 addmm_f32.splitk_nt_eq	mlx_transpose_axes+mlx_addmm	addmm_f32	24110	float32	20x512	191,192,193
 addmm_f32.splitk_tn_beta0	mlx_transpose_axes+mlx_addmm	addmm_f32	32212	float32	32x512	194,195,196
 addmm_f32.splitk_tt_t_bias	mlx_transpose_axes+mlx_addmm	addmm_f32	44363	float32	48x515	197,198,199
+addmm_f32.fused_a0_b1	mlx_addmm	addmm_f32	32005	float32	32x64	200,201,202
+addmm_f32.reshape_slice_a_b2d	mlx_slice+mlx_transpose_axes+mlx_addmm	addmm_f32	64800	float32	3x1x512	203,204,205
+addmm_f32.refusal_extra_c_batch	mlx_addmm	addmm_f32_refusal	6	float32	4x8	206,207,208
+addmm_f32.rank4_c_bcast_no_collapse	mlx_transpose_axes+mlx_addmm	addmm_f32	64950	float32	2x3x1x512	209,210,211
 rms.f32	mlx_fast_rms_norm	rms_norm	-	float32	1x1x5x64	11,13
 rms.bf16	mlx_fast_rms_norm	rms_norm	-	bfloat16	1x1x5x64	11,13
 rms_mlx.f32.single_w	mlx_fast_rms_norm	rms_norm_mlx_w	5	float32	2x67	11,13
