@@ -8935,7 +8935,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_take_axis_u8").?.modes[0]);
     try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_conv1d_f32").?.modes[0]);
     try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_isfinite_bf16").?.modes[0]);
-    try std.testing.expectEqual(mu.MathMode.precise, mu.elemUnitFor("qs_copy_into_slice_u8").?.modes[0]);
+    try std.testing.expectEqual(mu.MathMode.precise, mu.elemUnitFor("qs_tile_general_u8").?.modes[0]);
     try std.testing.expect(mu.elemUnitFor("qs_nonexistent_elem_entry") == null);
 
     // Getter mode enforcement (#922 PR 1a / #1210 / #919 / #520 MM-2a): ops SDPA forwards its
@@ -8966,7 +8966,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     );
     try std.testing.expectEqual(
         qs.MathMode.mlx_stock,
-        (try qs.mlx.elemBundleForTest("qs_copy_into_slice_u8")).math_mode,
+        (try qs.mlx.elemBundleForTest("qs_tile_general_u8")).math_mode,
     );
     try std.testing.expectError(error.FunctionNotFound, qs.mlx.elemBundleForTest("qs_nonexistent_elem_entry"));
     try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source, .precise));
@@ -9132,10 +9132,10 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
     sites[n] = .{
         .name = "mlx.getElemPso (precise unit)",
         .bundles = .{
-            try qs.mlx.elemBundle("qs_copy_into_slice_u8", .fast_lossless, .native),
-            try qs.mlx.elemBundle("qs_copy_into_slice_u8", .mlx, .native),
-            try qs.mlx.elemBundle("qs_copy_into_slice_u8", .fast_lossless, .mlx_abi),
-            try qs.mlx.elemBundle("qs_copy_into_slice_u8", .mlx, .mlx_abi),
+            try qs.mlx.elemBundle("qs_tile_general_u8", .fast_lossless, .native),
+            try qs.mlx.elemBundle("qs_tile_general_u8", .mlx, .native),
+            try qs.mlx.elemBundle("qs_tile_general_u8", .fast_lossless, .mlx_abi),
+            try qs.mlx.elemBundle("qs_tile_general_u8", .mlx, .mlx_abi),
         },
         .native_fast = .precise,
         .native_mlx = .precise,
@@ -9321,6 +9321,7 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     var arena = try ctx.createArena(4 * 1024 * 1024);
     defer arena.deinit();
     const x = try arena.allocTensor(&.{ 4, 64 }, .bfloat16);
+    const ids_i32 = try arena.allocTensor(&.{4}, .int32);
     const w = try arena.allocTensor(&.{64}, .bfloat16);
     const y = try arena.allocTensor(&.{ 4, 64 }, .bfloat16);
     const y_f32 = try arena.allocTensor(&.{ 4, 64 }, .float32);
@@ -9359,7 +9360,7 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
 
     // Site 1: ops.getGroupOpsCopyPso
     try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, x, y_f32);
-    try qs.ops.mlx_abi.cast(ctx.dev, &ctx.pipelines, &enc, x, y_f32);
+    try qs.ops.mlx_abi.embedTake(ctx.dev, &ctx.pipelines, &enc, x, ids_i32, y);
     // Site 2: ops.getGroupOpsLayoutPso
     try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x, x, y, .add);
     try qs.ops.mlx_abi.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x, x, y, .add);
@@ -9414,7 +9415,7 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     qs.setMathOrder(.fast_lossless);
     try std.testing.expectEqual(qs.MathOrder.fast_lossless, try qs.defaultOrder());
     _ = try qs.mlx.getElemPsoForTest(ctx.dev, &ctx.pipelines, "qs_isfinite_bf16");
-    _ = try qs.mlx.getElemPsoForTest(ctx.dev, &ctx.pipelines, "qs_copy_into_slice_u8");
+    _ = try qs.mlx.getElemPsoForTest(ctx.dev, &ctx.pipelines, "qs_tile_general_u8");
     enc.end();
 
     const expected_modes = [_]qs.MathMode{
@@ -14321,6 +14322,62 @@ test "stock_route.BatchDims.collapse merges the axes MLX's collapse_contiguous_d
     const all_ones = B.collapse(&.{ 1, 1 }, &.{ 7, 3 }, &.{ 2, 9 }, null);
     try std.testing.expectEqual(@as(u32, 1), all_ones.ndim);
     try std.testing.expectEqual(@as(i64, 0), all_ones.a[0]);
+}
+
+test "stock_copy.planCopy and mapStockCopyUnit match Stock MLX 0.33.0 copy.cpp routing (#1369)" {
+    const sc = qs.mlx.stock_copy;
+    try std.testing.expectEqual(@as(u32, 1), sc.get_work_per_thread(.bfloat16, 1024));
+    try std.testing.expectEqual(@as(u32, 4), sc.get_work_per_thread(.bfloat16, 65536));
+    try std.testing.expectEqual(@as(u32, 8), sc.get_work_per_thread(.uint8, 65536));
+    try std.testing.expectEqual(@as(u32, 2), sc.get_work_per_thread(.float32, 65536));
+    try std.testing.expectEqual(@as(u32, 1), sc.get_work_per_thread(.int64, 100000));
+
+    // Vector copy & cast (small vs >=65536 wpt, 8-byte dst always base v_copy)
+    const p_v_small = try sc.planCopy(.float32, .bfloat16, &.{ 4, 64 }, &.{ 64, 1 }, &.{ 64, 1 }, 256, 256, .Vector, false);
+    try std.testing.expectEqualStrings("v_copyfloat32bfloat16", p_v_small.fnNameZ());
+    try std.testing.expectEqual(qs.metal_units.UnitId.kg_elem_mlx_copy_cast_to_bf16, p_v_small.unit);
+
+    const p_v_wpt = try sc.planCopy(.float32, .float16, &.{ 256, 512 }, &.{ 512, 1 }, &.{ 512, 1 }, 131072, 131072, .Vector, false);
+    try std.testing.expectEqualStrings("vn_copyfloat32float16", p_v_wpt.fnNameZ());
+    try std.testing.expectEqual(@as(u32, 4), p_v_wpt.wpt);
+    try std.testing.expectEqual(qs.metal_units.UnitId.kg_elem_mlx_copy_cast_to_float, p_v_wpt.unit);
+
+    const p_v_i64 = try sc.planCopy(.int32, .int64, &.{100000}, &.{1}, &.{1}, 100000, 100000, .Vector, false);
+    try std.testing.expectEqualStrings("v_copyint32int64", p_v_i64.fnNameZ());
+    try std.testing.expectEqual(qs.metal_units.UnitId.kg_elem_mlx_copy_cast_to_i64, p_v_i64.unit);
+
+    // Scalar fill (small vs >=65536 wpt)
+    const p_s_small = try sc.planCopy(.bfloat16, .bfloat16, &.{ 2, 16 }, &.{}, &.{}, 1, 32, .Scalar, false);
+    try std.testing.expectEqualStrings("s_copybfloat16bfloat16", p_s_small.fnNameZ());
+    try std.testing.expectEqual(qs.metal_units.UnitId.kg_elem_mlx_copy_same, p_s_small.unit);
+
+    const p_s_wpt = try sc.planCopy(.bfloat16, .bfloat16, &.{ 1024, 128 }, &.{}, &.{}, 1, 131072, .Scalar, false);
+    try std.testing.expectEqualStrings("sn_copybfloat16bfloat16", p_s_wpt.fnNameZ());
+    try std.testing.expectEqual(@as(u32, 4), p_s_wpt.wpt);
+
+    // General transpose collapses to 2D g2_copy; 4D strided GeneralGeneral uses ggn2_copy
+    const p_g2 = try sc.planCopy(.float16, .float16, &.{ 3, 5 }, &.{ 1, 3 }, &.{ 5, 1 }, 15, 15, .General, false);
+    try std.testing.expectEqualStrings("g2_copyfloat16float16", p_g2.fnNameZ());
+
+    const p_gg4 = try sc.planCopy(
+        .bfloat16,
+        .bfloat16,
+        &.{ 2, 3, 4, 5 },
+        &.{ 200, 50, 10, 2 },
+        &.{ 300, 70, 14, 3 },
+        120,
+        1000,
+        .GeneralGeneral,
+        false,
+    );
+    try std.testing.expectEqualStrings("ggn2_copybfloat16bfloat16", p_gg4.fnNameZ());
+    try std.testing.expectEqual(@as(u32, 2), p_gg4.wpt);
+
+    // Cross-dtype GeneralGeneral must fail closed
+    try std.testing.expectError(
+        qs.Error.InvalidDType,
+        sc.planCopy(.float16, .float32, &.{4}, &.{1}, &.{1}, 4, 4, .GeneralGeneral, false),
+    );
 }
 
 test {

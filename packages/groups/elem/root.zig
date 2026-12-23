@@ -33,8 +33,6 @@ pub const UNARY_BINARY_ENTRIES = [_][:0]const u8{
     "qs_isfinite_bf16",
     "qs_isfinite_f32",
     "qs_isfinite_f16",
-    "qs_cast_any",
-    "qs_copy_strided_u64",
 };
 
 pub const MOVEMENT_ENTRIES = [_][:0]const u8{
@@ -53,18 +51,10 @@ pub const MOVEMENT_ENTRIES = [_][:0]const u8{
     "qs_arange_u16",
     "qs_arange_u32",
     "qs_arange_u64",
-    "qs_fill_u8",
-    "qs_fill_u16",
-    "qs_fill_u64",
-    "qs_fill_u128x4",
     "qs_pad_u8",
     "qs_pad_u16",
     "qs_pad_u32",
     "qs_pad_u64",
-    "qs_elem_slice_update_u8",
-    "qs_elem_slice_update_u16",
-    "qs_elem_slice_update_u32",
-    "qs_elem_slice_update_u64",
     "qs_dyn_slice_update_u8",
     "qs_dyn_slice_update_u16",
     "qs_dyn_slice_update_u32",
@@ -72,11 +62,6 @@ pub const MOVEMENT_ENTRIES = [_][:0]const u8{
 };
 
 pub const REDUCE_TILE_ENTRIES = [_][:0]const u8{
-    "qs_copy_into_slice_u8",
-    "qs_copy_into_slice_u16",
-    "qs_copy_into_slice_u16x4",
-    "qs_copy_into_slice_u32",
-    "qs_copy_into_slice_u64",
     "qs_tile_general_u8",
     "qs_tile_general_u16",
     "qs_tile_general_u32",

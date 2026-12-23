@@ -10062,16 +10062,6 @@ pub const mlx_abi = struct {
     ) Error!void {
         return matmulWithCaller(dev, cache, enc, a, b, out, transpose_b, order, .mlx_abi);
     }
-    pub fn concatAxis(
-        dev: Device,
-        cache: *PipelineCache,
-        enc: *Encoder,
-        inputs: []const Tensor,
-        out: Tensor,
-        axis: usize,
-    ) Error!void {
-        return concatAxisWithCaller(dev, cache, enc, inputs, out, axis, .mlx_abi);
-    }
     pub fn elemwiseBf16(
         dev: Device,
         cache: *PipelineCache,
@@ -10082,42 +10072,6 @@ pub const mlx_abi = struct {
         op: ElemwiseBf16Op,
     ) Error!void {
         return elemwiseBf16WithCaller(dev, cache, enc, a, b, out, op, .mlx_abi);
-    }
-    pub fn fillU32(
-        dev: Device,
-        cache: *PipelineCache,
-        enc: *Encoder,
-        out: Tensor,
-        value: u32,
-    ) Error!void {
-        return fillU32WithCaller(dev, cache, enc, out, value, .mlx_abi);
-    }
-    pub fn fillAny(
-        dev: Device,
-        cache: *PipelineCache,
-        enc: *Encoder,
-        out: Tensor,
-        value: f32,
-    ) Error!void {
-        return fillAnyWithCaller(dev, cache, enc, out, value, .mlx_abi);
-    }
-    pub fn cast(
-        dev: Device,
-        cache: *PipelineCache,
-        enc: *Encoder,
-        src: Tensor,
-        dst: Tensor,
-    ) Error!void {
-        return castWithCaller(dev, cache, enc, src, dst, .mlx_abi);
-    }
-    pub fn copyStrided(
-        dev: Device,
-        cache: *PipelineCache,
-        enc: *Encoder,
-        src: Tensor,
-        dst: Tensor,
-    ) Error!void {
-        return copyStridedWithCaller(dev, cache, enc, src, dst, .mlx_abi);
     }
     pub fn sdpa(
         dev: Device,
@@ -10251,26 +10205,6 @@ pub const mlx_abi = struct {
         order: MathOrder,
     ) Error!void {
         return softmaxAxisPreciseWithCaller(dev, cache, enc, src, dst, axis, precise, order, .mlx_abi);
-    }
-    pub fn sliceUpdate(
-        dev: Device,
-        cache: *PipelineCache,
-        enc: *Encoder,
-        dst: Tensor,
-        update: Tensor,
-        starts: []const i32,
-    ) Error!void {
-        return sliceUpdateWithCaller(dev, cache, enc, dst, update, starts, .mlx_abi);
-    }
-    pub fn sliceUpdateInplace(
-        dev: Device,
-        cache: *PipelineCache,
-        enc: *Encoder,
-        dst: Tensor,
-        update: Tensor,
-        starts: []const i32,
-    ) Error!void {
-        return sliceUpdateInplaceWithCaller(dev, cache, enc, dst, update, starts, .mlx_abi);
     }
     pub fn getNaxOpPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {
         if (comptime !@import("builtin").is_test) @compileError("getNaxOpPsoForTest is test-only");

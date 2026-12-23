@@ -163,7 +163,7 @@ FORMS = {
     'ones': (0, ANY, None), 'zeros': (0, ANY, None), 'cummax_axis': (1, (2, 2), None),
     'cumsum_axis': (1, (2, 2), None), 'softmax_axes': (1, (2, 2), None),
     'transpose_add': (1, (2, 2), None), 'transpose_contiguous': (1, (2, 2), None),
-    'astype': (1, ANY, 'dtype'), 'layer_norm': (1, ANY, None),
+    'astype': (1, ANY, 'dtype'), 'copy_ext1': (1, (2, 4), (0, 1, 6)), 'copy_ext2': (2, (2, 4), (2, 3, 4, 5, 7)), 'layer_norm': (1, ANY, None),
     'layer_norm_affine': (3, (2, 2), None), 'topk': (1, ANY, None),
     'topk_axis': (1, (2, 2), None), 'split_concat': (1, ANY, None), 'split_stack': (1, ANY, None),
     'concat_mixed': (2, ANY, 'dtype'),
