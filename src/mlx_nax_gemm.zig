@@ -6,7 +6,8 @@
 //!   - Case 3 (`splitk`): `gemm_splitk_nax` (`64x64x256_2x2`) + `gemm_splitk_accum` (`f32 -> bf16`)
 //!   - Case 4 (`fused`):  `gemm_fused_nax` (M5 Ultra `128x64x512` / `64x128x512`; Max/Pro `64x128x256`)
 //!
-//! Pipeline math mode is owned by `math_mode.resolveFromOrder` (`.native` follows `fromOrder(order)`;
+//! Pipeline math mode is owned by `math_mode.resolvePrimaryMode` (`.native` uses the units'
+//! declared `.precise` primary mode under both `.fast_lossless` and `.mlx`, `#520` MM-2b;
 //! `.mlx_abi` compiles `.mlx_stock`), and kernels require `dev.info.supportsNax()` (Metal 4.0 / Apple9+ / M5 NAX MPP).
 
 const std = @import("std");
@@ -345,11 +346,23 @@ pub fn splitKScratchElemsFor(M: u32, N: u32, K: u32, transpose_b: bool) usize {
     return splitKScratchElems(M, N, K);
 }
 
+const PRIMARY_MODE = blk: {
+    const m = metal_units.primaryMode(.qs_mlx_nax_gemm_thin);
+    std.debug.assert(m == metal_units.primaryMode(.qs_mlx_nax_gemm_splitk));
+    std.debug.assert(m == metal_units.primaryMode(.qs_mlx_nax_gemm_fused));
+    std.debug.assert(m == metal_units.primaryMode(.qs_mlx_nax_splitk_accum));
+    break :blk m;
+};
+
+/// Site 4 (#520 MM-2b): compiles all 4 `qs_mlx_nax_gemm_*` / `splitk_accum` units in their
+/// declared `primaryMode` (`.precise`, M5 Max ABBA: thin 1.010x, splitk 1.009x, fused 0.988x,
+/// 0 diffs) for native callers and `.mlx_stock` for `mlx_abi`.
 pub fn bundle(src: []const u8, fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) KernelBundle {
+    _ = order;
     return .{
         .fn_name_z = fn_name_z,
         .msl_source = src,
-        .math_mode = types.resolveFromOrder(caller, order),
+        .math_mode = types.resolvePrimaryMode(caller, PRIMARY_MODE),
     };
 }
 
