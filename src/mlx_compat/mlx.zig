@@ -11087,6 +11087,9 @@ fn copyBoxContiguous(src: *ArrayBox) ext.Error!*ArrayBox {
 
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor) ext.Error!void {
+            if (comptime @import("builtin").is_test) {
+                _ = g_copy_box_dispatches_for_test.fetchAdd(1, .monotonic);
+            }
             return encodeTensorCopy(ctx, enc, st, outs[0].outputTensor());
         }
     };
@@ -11121,6 +11124,7 @@ fn ensureContiguousLogical(src: *LogicalBox) ext.Error!*LogicalBox {
 
 var g_cast_any_dispatches_for_test: std.atomic.Value(u64) = .init(0);
 var g_cast_box_dispatches_for_test: std.atomic.Value(u64) = .init(0);
+var g_copy_box_dispatches_for_test: std.atomic.Value(u64) = .init(0);
 
 pub fn castAnyDispatchCountForTest() u64 {
     comptime {
@@ -11134,6 +11138,13 @@ pub fn castBoxDispatchCountForTest() u64 {
         if (!@import("builtin").is_test) @compileError("castBoxDispatchCountForTest is test-only");
     }
     return g_cast_box_dispatches_for_test.load(.monotonic);
+}
+
+pub fn copyBoxDispatchCountForTest() u64 {
+    comptime {
+        if (!@import("builtin").is_test) @compileError("copyBoxDispatchCountForTest is test-only");
+    }
+    return g_copy_box_dispatches_for_test.load(.monotonic);
 }
 
 fn castBox(src: *ArrayBox, target_dt: ext.DType) ext.Error!*ArrayBox {
@@ -18009,6 +18020,10 @@ const QuantKernel = struct {
     /// bf16 gather_qmm: row m of out is x[gi.lhs[m]] times w[gi.rhs[m]]^T.
     fn gatherQmm(qd: QuantDims, gi: GatherIndices, xb: *ArrayBox, wb: *ArrayBox, sb: *ArrayBox, bb: *ArrayBox, spec: OutputSpec) ext.Error!*ArrayBox {
         if (gi.count == 0 or qd.n_len == 0) return allocOutputBox(spec.dims, spec.dt);
+        const lc = try ensureContiguousBox(gi.lhs);
+        defer lc.release();
+        const rc = try ensureContiguousBox(gi.rhs);
+        defer rc.release();
         const Runner = struct {
             fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, l_t: ext.Tensor, r_t: ext.Tensor, p: QsGatherMmParams) ext.Error!void {
                 const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_gather_qmm_affine_bf16");
@@ -18024,7 +18039,7 @@ const QuantKernel = struct {
                 try enc.dispatchThreadgroups(.{ p.M, ceilDiv(p.N, 8), 1 }, .{ 64, 1, 1 });
             }
         };
-        return encodeOpAlloc1(&.{ xb, wb, sb, bb, gi.lhs, gi.rhs }, spec, Runner.run, .{ try xb.gpuTensor(), try wb.gpuTensor(), try sb.gpuTensor(), try bb.gpuTensor(), try gi.lhs.gpuTensor(), try gi.rhs.gpuTensor(), gatherParams(qd, gi.count, gi) });
+        return encodeOpAlloc1(&.{ xb, wb, sb, bb, lc, rc }, spec, Runner.run, .{ try xb.gpuTensor(), try wb.gpuTensor(), try sb.gpuTensor(), try bb.gpuTensor(), try lc.gpuTensor(), try rc.gpuTensor(), gatherParams(qd, gi.count, gi) });
     }
 };
 
@@ -18825,9 +18840,10 @@ fn gatherMatmulRows(res: *mlx_array, a_rows: mlx_array, b_sel: mlx_array, gi: Ga
 }
 
 /// Batch indices for gather_mm and gather_qmm, built as stock builds them (ops.cpp
-/// indices_or_default and the broadcast after it). `lhs` and `rhs` are contiguous arrays of
-/// `count` elements in the row-major order of `shape`: int32 for signed input indices, so the
-/// kernel's qs_read_idx wraps negatives, and uint32 otherwise.
+/// indices_or_default and the broadcast after it). `lhs` and `rhs` are strided/broadcast views of
+/// `count` logical elements in `shape` (with non-negative strides): int32 for signed input indices
+/// and uint32 otherwise. Callers whose kernel requires flat contiguous index buffers materialize
+/// them locally; strided stock kernels consume these views directly with zero copy dispatches.
 const GatherIndices = struct {
     lhs: *ArrayBox,
     rhs: *ArrayBox,
@@ -18849,14 +18865,18 @@ fn gatherIndexDType(dt: ext.DType) ?ext.DType {
     };
 }
 
-/// A given index array cast to int32 or uint32, or arange(prod(batch)) reshaped to `batch`
+/// A given index array cast to int32 or uint32 (retaining strided layout when non-negative,
+/// materializing only reversed negative-stride views), or arange(prod(batch)) reshaped to `batch`
 /// when absent.
 fn gatherIndexOrDefault(given: ?*ArrayBox, batch: []const i32) ext.Error!*ArrayBox {
     if (given) |g| {
         const dt = gatherIndexDType(g.meta().dtype) orelse return ext.Error.InvalidDType;
-        const gc = try ensureContiguousBox(g);
-        defer gc.release();
-        return castBox(gc, dt);
+        if (hasNegativeNonSingletonStride(g.meta())) {
+            const gc = try ensureContiguousBox(g);
+            defer gc.release();
+            return castBox(gc, dt);
+        }
+        return castBox(g, dt);
     }
     var total: usize = 1;
     for (batch) |d| total = std.math.mul(usize, total, @intCast(d)) catch return ext.Error.InvalidShape;
@@ -18871,8 +18891,8 @@ fn gatherIndexOrDefault(given: ?*ArrayBox, batch: []const i32) ext.Error!*ArrayB
     return makeViewBox(flat, t);
 }
 
-/// Broadcasts lhs against rhs (each defaulted from its operand's batch shape) and materializes
-/// both. Fails with InvalidShape when the shapes do not broadcast, as stock does.
+/// Broadcasts lhs against rhs (each defaulted from its operand's batch shape) as strided views
+/// with no copy. Fails with InvalidShape when the shapes do not broadcast, as stock does.
 fn gatherBroadcastIndices(lhs: ?*ArrayBox, rhs: ?*ArrayBox, a_batch: []const i32, b_batch: []const i32) ext.Error!GatherIndices {
     const l = try gatherIndexOrDefault(lhs, a_batch);
     defer l.release();
@@ -18888,21 +18908,16 @@ fn gatherBroadcastIndices(lhs: ?*ArrayBox, rhs: ?*ArrayBox, a_batch: []const i32
     lt.strides = bc.a_strides;
     rt.strides = bc.b_strides;
     const lv = try makeViewBox(l, lt);
-    defer lv.release();
+    errdefer lv.release();
     const rv = try makeViewBox(r, rt);
-    defer rv.release();
-    const lc = try ensureContiguousBox(lv);
-    errdefer lc.release();
-    const rc = try ensureContiguousBox(rv);
+    errdefer rv.release();
+    const count = std.math.cast(u32, lv.meta().elemCount()) orelse return ext.Error.InvalidShape;
     return .{
-        .lhs = lc,
-        .rhs = rc,
+        .lhs = lv,
+        .rhs = rv,
         .shape = bc.shape,
         .ndim = bc.ndim,
-        .count = std.math.cast(u32, lc.meta().elemCount()) orelse {
-            rc.release();
-            return ext.Error.InvalidShape;
-        },
+        .count = count,
     };
 }
 
@@ -19073,6 +19088,8 @@ pub fn mlx_gather_mm(
         const b_stride_batch: i64 = if (b_op.nd > 2) b_op.strides[b_op.nd - 3] else @intCast(b_op.box.meta().elemCount());
         const num_groups: u32 = @intCast(b_batch_elems);
 
+        const rhs_c = ensureContiguousBox(rhs_u32) catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices });
+        defer rhs_c.release();
         const plan = stock_matmul_ext.planGatherMmRhs(
             fdt,
             gi.count,
@@ -19091,10 +19108,10 @@ pub fn mlx_gather_mm(
         };
         const outs = encodeOpAllocN(
             2,
-            &.{ a_rhs, b_op.box, rhs_u32 },
+            &.{ a_rhs, b_op.box, rhs_c },
             .{ .{ .dims = &off_dims, .dt = .int32 }, .{ .dims = out_dims[0..out_nd], .dt = out_dt } },
             Runner.run,
-            .{ plan, fdt, (a_rhs.gpuTensor() catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices })), (b_op.box.gpuTensor() catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices })), (rhs_u32.gpuTensor() catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices })), gi.count, N, K, ldb, b_stride_batch, num_groups },
+            .{ plan, fdt, (a_rhs.gpuTensor() catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices })), (b_op.box.gpuTensor() catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices })), (rhs_c.gpuTensor() catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices })), gi.count, N, K, ldb, b_stride_batch, num_groups },
         ) catch |err_val| return failOpErr("mlx_gather_mm", err_val, &.{ a, b, lhs_indices, rhs_indices });
         outs[0].release();
         assignResult(res, outs[1]);
@@ -19363,7 +19380,9 @@ pub fn mlx_gather_qmm(
                     };
                     defer x_rc.release();
 
-                    const rhs_u32 = castBox(gi.rhs, .uint32) catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
+                    const rhs_c = ensureContiguousBox(gi.rhs) catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
+                    defer rhs_c.release();
+                    const rhs_u32 = castBox(rhs_c, .uint32) catch |err_val| return failOpErr("mlx_gather_qmm", err_val, &.{ x, w, scales, biases, lhs_indices, rhs_indices, global_scale });
                     defer rhs_u32.release();
 
                     const m_rows: i32 = b_i32;
@@ -26125,45 +26144,56 @@ fn mxfpGatherQmm(
     const has_lhs = (lhs_b_raw != null and lhs_b_raw.?.storage != .empty);
     const has_rhs = (rhs_b_raw != null and rhs_b_raw.?.storage != .empty);
 
+    if (has_lhs and !integerIndex(lhs_b_raw.?)) return failErr("mlx_gather_qmm: invalid lhs_indices");
+    if (has_rhs and !integerIndex(rhs_b_raw.?)) return failErr("mlx_gather_qmm: invalid rhs_indices");
+
     var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
+    var bcast_c: [ext.types.MAX_DIMS]c_int = @splat(0);
     var batch_nd: usize = 0;
-    var lhs_c: ?*ArrayBox = null;
-    defer if (lhs_c) |l| l.release();
-    var rhs_c: ?*ArrayBox = null;
-    defer if (rhs_c) |r| r.release();
 
     if (has_lhs and has_rhs) {
         var bcast: MatrixShape = undefined;
         batch_nd = matrixBatch(&bcast, getShape(lhs_indices), getShape(rhs_indices)) orelse return failErr("mlx_gather_qmm: index broadcast mismatch");
         if (batch_nd + 2 > ext.types.MAX_DIMS) return failErr("mlx_gather_qmm: output ndim exceeds MAX_DIMS");
-        for (0..batch_nd) |i| out_dims[i] = bcast[i];
-        lhs_c = prepareGatherIndexBox(lhs_indices, bcast[0..batch_nd], s) orelse return failErr("mlx_gather_qmm: invalid lhs_indices");
-        rhs_c = prepareGatherIndexBox(rhs_indices, bcast[0..batch_nd], s) orelse return failErr("mlx_gather_qmm: invalid rhs_indices");
+        for (0..batch_nd) |i| {
+            out_dims[i] = bcast[i];
+            bcast_c[i] = bcast[i];
+        }
     } else if (has_rhs) {
         var x_batch_c: [ext.types.MAX_DIMS]c_int = @splat(0);
         for (0..x_nd - 2) |i| x_batch_c[i] = @intCast(xb_raw.meta().shape[i]);
         var bcast: MatrixShape = undefined;
         batch_nd = matrixBatch(&bcast, x_batch_c[0 .. x_nd - 2], getShape(rhs_indices)) orelse return failErr("mlx_gather_qmm: index broadcast mismatch");
         if (batch_nd + 2 > ext.types.MAX_DIMS) return failErr("mlx_gather_qmm: output ndim exceeds MAX_DIMS");
-        for (0..batch_nd) |i| out_dims[i] = bcast[i];
-        rhs_c = prepareGatherIndexBox(rhs_indices, bcast[0..batch_nd], s) orelse return failErr("mlx_gather_qmm: invalid rhs_indices");
+        for (0..batch_nd) |i| {
+            out_dims[i] = bcast[i];
+            bcast_c[i] = bcast[i];
+        }
     } else if (has_lhs) {
-        lhs_c = prepareGatherIndexBox(lhs_indices, null, s) orelse return failErr("mlx_gather_qmm: invalid lhs_indices");
-        batch_nd = lhs_c.?.meta().ndim;
+        batch_nd = lhs_b_raw.?.meta().ndim;
         if (batch_nd + 2 > ext.types.MAX_DIMS) return failErr("mlx_gather_qmm: output ndim exceeds MAX_DIMS");
-        for (0..batch_nd) |i| out_dims[i] = lhs_c.?.meta().shape[i];
+        for (0..batch_nd) |i| {
+            out_dims[i] = lhs_b_raw.?.meta().shape[i];
+            bcast_c[i] = @intCast(out_dims[i]);
+        }
     } else {
         batch_nd = x_nd - 2;
-        for (0..batch_nd) |i| out_dims[i] = xb_raw.meta().shape[i];
+        for (0..batch_nd) |i| {
+            out_dims[i] = xb_raw.meta().shape[i];
+            bcast_c[i] = @intCast(out_dims[i]);
+        }
     }
     out_dims[batch_nd] = @intCast(R);
     out_dims[batch_nd + 1] = @intCast(N);
     const out_nd: usize = batch_nd + 2;
 
-    const M_batch: u32 = if (rhs_c) |rc|
-        (std.math.cast(u32, rc.meta().elemCount()) orelse return failErr("mlx_gather_qmm: M_batch overflow"))
-    else if (lhs_c) |lc|
-        (std.math.cast(u32, lc.meta().elemCount()) orelse return failErr("mlx_gather_qmm: M_batch overflow"))
+    var m_batch_u64: u64 = 1;
+    for (0..batch_nd) |i| {
+        if (out_dims[i] < 0) return failErr("mlx_gather_qmm: M_batch overflow");
+        m_batch_u64 = std.math.mul(u64, m_batch_u64, @intCast(out_dims[i])) catch return failErr("mlx_gather_qmm: M_batch overflow");
+    }
+    const M_batch: u32 = if (has_lhs or has_rhs)
+        (std.math.cast(u32, m_batch_u64) orelse return failErr("mlx_gather_qmm: M_batch overflow"))
     else
         lhs_batches;
 
@@ -26220,7 +26250,9 @@ fn mxfpGatherQmm(
                 };
                 defer x_rc.release();
 
-                const rhs_u32 = castBox(rhs_c.?, .uint32) catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
+                const rhs_c = prepareGatherIndexBox(rhs_indices, bcast_c[0..batch_nd], s) orelse return failErr("mlx_gather_qmm: invalid rhs_indices");
+                defer rhs_c.release();
+                const rhs_u32 = castBox(rhs_c, .uint32) catch |e| return failOpErr("mlx_gather_qmm", e, &.{ x, w, scales });
                 defer rhs_u32.release();
 
                 const offset_dims = [_]i32{e_i32};
@@ -26349,6 +26381,19 @@ fn mxfpGatherQmm(
             },
             .legacy_fallback => {},
         }
+    }
+
+    var lhs_c: ?*ArrayBox = null;
+    defer if (lhs_c) |l| l.release();
+    var rhs_c: ?*ArrayBox = null;
+    defer if (rhs_c) |r| r.release();
+    if (has_lhs and has_rhs) {
+        lhs_c = prepareGatherIndexBox(lhs_indices, bcast_c[0..batch_nd], s) orelse return failErr("mlx_gather_qmm: invalid lhs_indices");
+        rhs_c = prepareGatherIndexBox(rhs_indices, bcast_c[0..batch_nd], s) orelse return failErr("mlx_gather_qmm: invalid rhs_indices");
+    } else if (has_rhs) {
+        rhs_c = prepareGatherIndexBox(rhs_indices, bcast_c[0..batch_nd], s) orelse return failErr("mlx_gather_qmm: invalid rhs_indices");
+    } else if (has_lhs) {
+        lhs_c = prepareGatherIndexBox(lhs_indices, null, s) orelse return failErr("mlx_gather_qmm: invalid lhs_indices");
     }
 
     var xb: *ArrayBox = undefined;

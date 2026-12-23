@@ -8057,3 +8057,226 @@ test "gpu: #1351 mlx_compile fuses SwigluOAI with captured alpha/limit, edge mat
         try case.finish();
     }
 }
+
+test "gpu: strided gather_qmm and gather_mm pass lhs/rhs indices without copy dispatches" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const ctx = try m.getContext();
+    var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x1369_571d });
+    defer case.deinit();
+    _ = try case.dimsAllow(.{ .U1 = 1, .U2 = 1, .U3 = 1 }, .{ .one = &.{ .U1, .U2, .U3 }, .equal = &.{ .{ .U1, .U2 }, .{ .U1, .U3 }, .{ .U2, .U3 } } });
+
+    const E: usize = 6;
+    const N: usize = 64;
+    const K: usize = 128;
+
+    // Build deterministic bf16 expert weights [E, N, K] and transposed [E, K, N] for gather_mm.
+    var w_host: [E * N * K]u16 = undefined;
+    var w_t_host: [E * K * N]u16 = undefined;
+    for (0..E) |e| for (0..N) |n| for (0..K) |k| {
+        const val: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((e * 13 + n * 7 + k * 5) % 15)) - 7)) * 0.25;
+        const b = qs.f32ToBf16(val);
+        w_host[(e * N + n) * K + k] = b;
+        w_t_host[(e * K + k) * N + n] = b;
+    };
+    const w_bf16 = (try case.mlxInput("w_bf16", .bfloat16, &.{ E, N, K }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &w_host } })).mlx_arr.?;
+    const w_dense = (try case.mlxInput("w_dense", .bfloat16, &.{ E, K, N }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &w_t_host } })).mlx_arr.?;
+
+    // Quantize once into mxfp4 (gs=32, b=4), mxfp8 (gs=32, b=8), and affine (gs=64, b=4).
+    const no_arr = m.mlx_array_new();
+    defer _ = m.mlx_array_free(no_arr);
+
+    const QuantBundle = struct {
+        mode: [*:0]const u8,
+        gs: c_int,
+        bits: c_int,
+        wq: m.mlx_array,
+        sc: m.mlx_array,
+        bi: m.mlx_array,
+
+        fn init(w_in: m.mlx_array, mode: [*:0]const u8, gs: c_int, bits: c_int, has_bi: bool, st: m.mlx_stream) !@This() {
+            const none = m.mlx_array_new();
+            defer _ = m.mlx_array_free(none);
+            var qv = m.mlx_vector_array_new();
+            defer _ = m.mlx_vector_array_free(qv);
+            try std.testing.expectEqual(
+                @as(c_int, 0),
+                m.mlx_quantize(&qv, w_in, m.mlx_optional_int.some(gs), m.mlx_optional_int.some(bits), mode, none, st),
+            );
+            var wq = m.mlx_array_new();
+            errdefer _ = m.mlx_array_free(wq);
+            var sc = m.mlx_array_new();
+            errdefer _ = m.mlx_array_free(sc);
+            var bi = m.mlx_array_new();
+            errdefer _ = m.mlx_array_free(bi);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&wq, qv, 0));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&sc, qv, 1));
+            if (has_bi) {
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&bi, qv, 2));
+            }
+            // Materialize quantized weights upfront so copy counter reflects only gather_qmm.
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(wq));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(sc));
+            if (has_bi) try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(bi));
+            return .{ .mode = mode, .gs = gs, .bits = bits, .wq = wq, .sc = sc, .bi = bi };
+        }
+
+        fn deinit(self: @This()) void {
+            _ = m.mlx_array_free(self.wq);
+            _ = m.mlx_array_free(self.sc);
+            _ = m.mlx_array_free(self.bi);
+        }
+    };
+
+    const bundles = [_]QuantBundle{
+        try QuantBundle.init(w_bf16, "mxfp4", 32, 4, false, s),
+        try QuantBundle.init(w_bf16, "mxfp8", 32, 8, false, s),
+        try QuantBundle.init(w_bf16, "affine", 64, 4, true, s),
+    };
+    defer for (bundles) |b| b.deinit();
+
+    // Shared x pools: 1-row [1, 1, 1, K] (gpt-oss decode) and 4-row [4, 1, K].
+    var x4_host: [4 * K]u16 = undefined;
+    for (0..4) |r| for (0..K) |k| {
+        x4_host[r * K + k] = qs.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast((r * 17 + k * 3) % 11)) - 5)) * 0.5);
+    };
+    const x1 = (try case.mlxInput("x1", .bfloat16, &.{ 1, 1, 1, K }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = x4_host[0..K] } })).mlx_arr.?;
+    const x4 = (try case.mlxInput("x4", .bfloat16, &.{ 4, 1, K }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &x4_host } })).mlx_arr.?;
+
+    // Helper: run gather_qmm (for all 3 bundles) + gather_mm with strided indices vs contiguous
+    // reference indices, asserting bit-exact outputs and optional zero-copy dispatch count.
+    const checkPair = struct {
+        fn run(
+            st: m.mlx_stream,
+            bs: []const QuantBundle,
+            w_d: m.mlx_array,
+            x_in: m.mlx_array,
+            lhs_strided: m.mlx_array,
+            rhs_strided: m.mlx_array,
+            lhs_ref: m.mlx_array,
+            rhs_ref: m.mlx_array,
+            out_elems: usize,
+            expect_zero_copies: bool,
+        ) !void {
+            const none = m.mlx_array_new();
+            defer _ = m.mlx_array_free(none);
+
+            for (bs) |b| {
+                var ref = m.mlx_array_new();
+                defer _ = m.mlx_array_free(ref);
+                try std.testing.expectEqual(
+                    @as(c_int, 0),
+                    m.mlx_gather_qmm(&ref, x_in, b.wq, b.sc, b.bi, lhs_ref, rhs_ref, true, m.mlx_optional_int.some(b.gs), m.mlx_optional_int.some(b.bits), b.mode, none, false, st),
+                );
+                const ref_data = m.mlx_array_data_bfloat16(ref).?[0..out_elems];
+
+                const copies_before = m.copyBoxDispatchCountForTest();
+                var got = m.mlx_array_new();
+                defer _ = m.mlx_array_free(got);
+                try std.testing.expectEqual(
+                    @as(c_int, 0),
+                    m.mlx_gather_qmm(&got, x_in, b.wq, b.sc, b.bi, lhs_strided, rhs_strided, true, m.mlx_optional_int.some(b.gs), m.mlx_optional_int.some(b.bits), b.mode, none, false, st),
+                );
+                const copies_after = m.copyBoxDispatchCountForTest();
+                if (expect_zero_copies) {
+                    try std.testing.expectEqual(@as(u64, 0), copies_after - copies_before);
+                }
+                const got_data = m.mlx_array_data_bfloat16(got).?[0..out_elems];
+                try std.testing.expectEqualSlices(u16, ref_data, got_data);
+            }
+
+            // Also verify mlx_gather_mm (gather_mv path) on the exact same strided indices.
+            var ref_mm = m.mlx_array_new();
+            defer _ = m.mlx_array_free(ref_mm);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_gather_mm(&ref_mm, x_in, w_d, lhs_ref, rhs_ref, false, st));
+            const ref_mm_data = m.mlx_array_data_bfloat16(ref_mm).?[0..out_elems];
+
+            const mm_copies_before = m.copyBoxDispatchCountForTest();
+            var got_mm = m.mlx_array_new();
+            defer _ = m.mlx_array_free(got_mm);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_gather_mm(&got_mm, x_in, w_d, lhs_strided, rhs_strided, false, st));
+            const mm_copies_after = m.copyBoxDispatchCountForTest();
+            if (expect_zero_copies) {
+                try std.testing.expectEqual(@as(u64, 0), mm_copies_after - mm_copies_before);
+            }
+            const got_mm_data = m.mlx_array_data_bfloat16(got_mm).?[0..out_elems];
+            try std.testing.expectEqualSlices(u16, ref_mm_data, got_mm_data);
+        }
+    }.run;
+
+    // Case A (gpt-oss decode): x=[1,1,1,K], lhs_indices=null (broadcast [1,1]->[1,1,4]),
+    // rhs_indices=[1,1,4] non-contiguous slice from [1,1,8] (strides [8,8,1], uint32).
+    {
+        const rhs_wide = (try case.mlxInput("rhs_wide", .uint32, &.{ 1, 1, 8 }, .{
+            .set = .{ .literal_u32 = &.{ 5, 2, 0, 4, 1, 3, 2, 5 } },
+        })).mlx_arr.?;
+        var rhs_slice = m.mlx_array_new();
+        defer _ = m.mlx_array_free(rhs_slice);
+        try std.testing.expectEqual(
+            @as(c_int, 0),
+            m.mlx_slice(&rhs_slice, rhs_wide, &[_]c_int{ 0, 0, 2 }, 3, &[_]c_int{ 1, 1, 6 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s),
+        );
+        const lhs_ref = (try case.mlxInput("a_lhs_ref", .uint32, &.{ 1, 1, 4 }, .{ .set = .{ .literal_u32 = &.{ 0, 0, 0, 0 } } })).mlx_arr.?;
+        const rhs_ref = (try case.mlxInput("a_rhs_ref", .uint32, &.{ 1, 1, 4 }, .{ .set = .{ .literal_u32 = &.{ 0, 4, 1, 3 } } })).mlx_arr.?;
+        try checkPair(s, &bundles, w_dense, x1, no_arr, rhs_slice, lhs_ref, rhs_ref, 4 * N, true);
+    }
+
+    // Case B (2D cross-broadcast, batch_ndims == 2): lhs [2,1], rhs [1,3] -> [2,3] via elem_to_loc_broadcast.
+    {
+        const lhs_21 = (try case.mlxInput("b_lhs_21", .uint32, &.{ 2, 1 }, .{ .set = .{ .literal_u32 = &.{ 3, 1 } } })).mlx_arr.?;
+        const rhs_13 = (try case.mlxInput("b_rhs_13", .uint32, &.{ 1, 3 }, .{ .set = .{ .literal_u32 = &.{ 4, 0, 5 } } })).mlx_arr.?;
+        const lhs_ref = (try case.mlxInput("b_lhs_ref", .uint32, &.{ 2, 3 }, .{ .set = .{ .literal_u32 = &.{ 3, 3, 3, 1, 1, 1 } } })).mlx_arr.?;
+        const rhs_ref = (try case.mlxInput("b_rhs_ref", .uint32, &.{ 2, 3 }, .{ .set = .{ .literal_u32 = &.{ 4, 0, 5, 4, 0, 5 } } })).mlx_arr.?;
+        try checkPair(s, &bundles, w_dense, x4, lhs_21, rhs_13, lhs_ref, rhs_ref, 6 * N, true);
+    }
+
+    // Case C (transposed non-contiguous views): [3,2].T -> [2,3] (strides [1,2]).
+    {
+        const lhs_src = (try case.mlxInput("c_lhs_src", .uint32, &.{ 3, 2 }, .{ .set = .{ .literal_u32 = &.{ 0, 2, 1, 3, 2, 0 } } })).mlx_arr.?;
+        const rhs_src = (try case.mlxInput("c_rhs_src", .uint32, &.{ 3, 2 }, .{ .set = .{ .literal_u32 = &.{ 5, 1, 3, 4, 0, 2 } } })).mlx_arr.?;
+        var lhs_t = m.mlx_array_new();
+        defer _ = m.mlx_array_free(lhs_t);
+        var rhs_t = m.mlx_array_new();
+        defer _ = m.mlx_array_free(rhs_t);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose(&lhs_t, lhs_src, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose(&rhs_t, rhs_src, s));
+        const lhs_ref = (try case.mlxInput("c_lhs_ref", .uint32, &.{ 2, 3 }, .{ .set = .{ .literal_u32 = &.{ 0, 1, 2, 2, 3, 0 } } })).mlx_arr.?;
+        const rhs_ref = (try case.mlxInput("c_rhs_ref", .uint32, &.{ 2, 3 }, .{ .set = .{ .literal_u32 = &.{ 5, 3, 0, 1, 4, 2 } } })).mlx_arr.?;
+        try checkPair(s, &bundles, w_dense, x4, lhs_t, rhs_t, lhs_ref, rhs_ref, 6 * N, true);
+    }
+
+    // Case D (0-D scalar indices): ndim == 0, normalizes to batch_ndims == 1, shape {1}, strides {0}.
+    {
+        const lhs_0 = (try case.mlxInput("d_lhs_0", .uint32, &.{}, .{ .set = .{ .literal_u32 = &.{2} } })).mlx_arr.?;
+        const rhs_0 = (try case.mlxInput("d_rhs_0", .uint32, &.{}, .{ .set = .{ .literal_u32 = &.{4} } })).mlx_arr.?;
+        const lhs_ref = (try case.mlxInput("d_lhs_ref", .uint32, &.{1}, .{ .set = .{ .literal_u32 = &.{2} } })).mlx_arr.?;
+        const rhs_ref = (try case.mlxInput("d_rhs_ref", .uint32, &.{1}, .{ .set = .{ .literal_u32 = &.{4} } })).mlx_arr.?;
+        try checkPair(s, &bundles, w_dense, x4, lhs_0, rhs_0, lhs_ref, rhs_ref, 1 * N, true);
+    }
+
+    // Case E (negative-stride reversed slice): safely materialized before kernel dispatch.
+    {
+        const rhs_src = (try case.mlxInput("e_rhs_src", .uint32, &.{ 1, 1, 4 }, .{ .set = .{ .literal_u32 = &.{ 1, 5, 2, 3 } } })).mlx_arr.?;
+        var rhs_rev = m.mlx_array_new();
+        defer _ = m.mlx_array_free(rhs_rev);
+        try std.testing.expectEqual(
+            @as(c_int, 0),
+            m.mlx_slice(&rhs_rev, rhs_src, &[_]c_int{ 0, 0, 3 }, 3, &[_]c_int{ 1, 1, -5 }, 3, &[_]c_int{ 1, 1, -1 }, 3, s),
+        );
+        const lhs_ref = (try case.mlxInput("e_lhs_ref", .uint32, &.{ 1, 1, 4 }, .{ .set = .{ .literal_u32 = &.{ 0, 0, 0, 0 } } })).mlx_arr.?;
+        const rhs_ref = (try case.mlxInput("e_rhs_ref", .uint32, &.{ 1, 1, 4 }, .{ .set = .{ .literal_u32 = &.{ 3, 2, 5, 1 } } })).mlx_arr.?;
+        try checkPair(s, &bundles, w_dense, x1, no_arr, rhs_rev, lhs_ref, rhs_ref, 4 * N, false);
+    }
+
+    // Case F (signed int32 broadcast with negative index wrap): lhs [-1, 0], rhs [0, -1, 2].
+    {
+        const lhs_i32 = (try case.mlxInput("f_lhs_i32", .int32, &.{ 2, 1 }, .{ .set = .{ .literal_i32 = &.{ -1, 0 } } })).mlx_arr.?;
+        const rhs_i32 = (try case.mlxInput("f_rhs_i32", .int32, &.{ 1, 3 }, .{ .set = .{ .literal_i32 = &.{ 0, -1, 2 } } })).mlx_arr.?;
+        const lhs_ref = (try case.mlxInput("f_lhs_ref", .uint32, &.{ 2, 3 }, .{ .set = .{ .literal_u32 = &.{ 3, 3, 3, 0, 0, 0 } } })).mlx_arr.?;
+        const rhs_ref = (try case.mlxInput("f_rhs_ref", .uint32, &.{ 2, 3 }, .{ .set = .{ .literal_u32 = &.{ 0, 5, 2, 0, 5, 2 } } })).mlx_arr.?;
+        try checkPair(s, &bundles, w_dense, x4, lhs_i32, rhs_i32, lhs_ref, rhs_ref, 6 * N, false);
+    }
+
+    try case.finish();
+}
