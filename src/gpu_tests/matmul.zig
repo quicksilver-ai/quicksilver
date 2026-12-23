@@ -2348,6 +2348,10 @@ test "gpu: #1369 mlx_addmm adds the right elements of a column c sliced from a w
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1369_0001 });
+    defer case.deinit();
     const rows = 5;
     const inner = 7;
     const wide = 3;
@@ -2357,12 +2361,9 @@ test "gpu: #1369 mlx_addmm adds the right elements of a column c sliced from a w
     for (&a_data, 0..) |*v, i| v.* = @floatFromInt(i % 11);
     for (&b_data, 0..) |*v, i| v.* = @floatFromInt(i + 1);
     for (&c_data, 0..) |*v, i| v.* = @floatFromInt(100 * (i + 1));
-    const a = m.mlx_array_new_data(&a_data, &[_]c_int{ rows, inner }, 2, .float32);
-    defer _ = m.mlx_array_free(a);
-    const b = m.mlx_array_new_data(&b_data, &[_]c_int{ inner, 1 }, 2, .float32);
-    defer _ = m.mlx_array_free(b);
-    const c_wide = m.mlx_array_new_data(&c_data, &[_]c_int{ rows, wide }, 2, .float32);
-    defer _ = m.mlx_array_free(c_wide);
+    const a = (try case.mlxInput("a", .float32, &.{ rows, inner }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &a_data } })).mlx_arr.?;
+    const b = (try case.mlxInput("b", .float32, &.{ inner, 1 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &b_data } })).mlx_arr.?;
+    const c_wide = (try case.mlxInput("c_wide", .float32, &.{ rows, wide }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &c_data } })).mlx_arr.?;
     var c = m.mlx_array_new();
     defer _ = m.mlx_array_free(c);
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&c, c_wide, &[_]c_int{ 0, 1 }, 2, &[_]c_int{ rows, 2 }, 2, &[_]c_int{ 1, 1 }, 2, s));
@@ -2395,6 +2396,7 @@ test "gpu: #1369 mlx_addmm adds the right elements of a column c sliced from a w
             }
         }
     }
+    try case.finish();
 }
 
 test "gpu: #579 f32 mlx_matmul of a strided view of a keeps its batch stride" {
