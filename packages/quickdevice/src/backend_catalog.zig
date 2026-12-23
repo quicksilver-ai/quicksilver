@@ -38,6 +38,18 @@ pub const SharedLibTarget = struct {
     format: ?SharedLibFormat,
 };
 
+/// Single owner mapping a Zig `std.Target.Os.Tag` (or any enum with `.macos`, `.linux`,
+/// `.windows` tags) to its canonical Quicksilver target OS name without importing `std`
+/// or `builtin` (#1315).
+pub fn osNameFromTag(os_tag: anytype) []const u8 {
+    return switch (os_tag) {
+        .macos => "macos",
+        .linux => "linux",
+        .windows => "windows",
+        else => "unknown",
+    };
+}
+
 /// Single owner mapping a concrete target OS name (`"macos"`, `"darwin"`, `"linux"`, `"windows"`)
 /// to both its dynamic library suffix and expected shared-library binary format (#787, #1315).
 /// Never falls back to the host OS: empty or unknown OS names return `null`.

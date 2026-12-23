@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const backend_catalog = @import("backend_catalog");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
 const store = @import("store.zig");
@@ -271,17 +272,6 @@ pub fn resolvePackage(
     };
 }
 
-/// Current-process OS name used only at the in-process `resolveEntrypoint` loader boundary
-/// (host, because `resolveEntrypoint` locates a shared library on disk for this process to `dlopen`).
-fn inProcessOsName() []const u8 {
-    return switch (builtin.os.tag) {
-        .macos => "macos",
-        .linux => "linux",
-        .windows => "windows",
-        else => "unknown",
-    };
-}
-
 /// Resolves an installed package's active entrypoint for `endpoint` to load into this process.
 /// - Reads optional `<project_dir>/quickpack.yaml` for consumer overrides and declared `DepKind`.
 /// - Opens `<project_dir>/.quickpack/<kind>/<name>` under `fsopen` containment.
@@ -371,7 +361,7 @@ pub fn resolveEntrypoint(
     defer if (lf_opt) |*lf| lf.deinit();
 
     const adapter_kind = dep_manifest.adapterKindForEntry(if (lf_opt) |*lf| lf else null, null, dep_opt, name);
-    var ep = (dep_manifest.loadDepEntrypoint(a, io, dep_opt, &pkg_dir, endpoint, inProcessOsName(), adapter_kind) catch |err| switch (err) {
+    var ep = (dep_manifest.loadDepEntrypoint(a, io, dep_opt, &pkg_dir, endpoint, backend_catalog.osNameFromTag(builtin.os.tag), adapter_kind) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.FileTooBig => return error.FileTooBig,
         error.PathEscape => return error.PathEscape,

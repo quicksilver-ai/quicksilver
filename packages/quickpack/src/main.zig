@@ -3,6 +3,8 @@
 //! and Quicksilver toolchain updates).
 
 const std = @import("std");
+const builtin = @import("builtin");
+const backend_catalog = @import("backend_catalog");
 const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
 const qsenv = @import("qsenv");
@@ -1060,16 +1062,6 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     std.debug.print("qpk verify: all {d} package(s) verified bit-for-bit.\n", .{ok});
 }
 
-/// Host OS name used ONLY when reading legacy v1-v3 lockfiles that lack per-section OS fields.
-fn legacyLockProcessOsName() []const u8 {
-    return switch (@import("builtin").os.tag) {
-        .macos => "macos",
-        .linux => "linux",
-        .windows => "windows",
-        else => "unknown",
-    };
-}
-
 const SelectedLockSection = struct {
     entries: []const manifest.LockEntry,
     section_key: ?[]const u8 = null,
@@ -1092,7 +1084,7 @@ fn selectTargetLockSection(
     emit_uncovered: bool,
 ) !SelectedLockSection {
     if (lf.isLegacy() or lf.sections.items.len == 0) {
-        return .{ .entries = lf.defaultEntries(), .section_key = null, .target_os = legacyLockProcessOsName() };
+        return .{ .entries = lf.defaultEntries(), .section_key = null, .target_os = backend_catalog.osNameFromTag(builtin.os.tag) };
     }
     var tc = try target_context.resolveTargetContext(
         allocator,

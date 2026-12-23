@@ -17,6 +17,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
+const backend_catalog = @import("backend_catalog");
 const quickdevice = @import("quickdevice");
 const quickterm = @import("quickterm");
 const declaration = @import("declaration.zig");
@@ -107,15 +108,6 @@ pub const PickedOsArch = struct {
     os: []const u8,
     arch: []const u8,
 };
-
-fn hostOsName() []const u8 {
-    return switch (builtin.os.tag) {
-        .macos => "macos",
-        .linux => "linux",
-        .windows => "windows",
-        else => "unknown",
-    };
-}
 
 fn hostArchName() []const u8 {
     return switch (builtin.cpu.arch) {
@@ -625,7 +617,7 @@ pub fn resolveTargetContext(
 
     const picked: PickedOsArch = if (decl.device == .none)
         .{
-            .os = if (probe.device_profile.os != .unknown) probe.device_profile.os.asString() else hostOsName(),
+            .os = if (probe.device_profile.os != .unknown) probe.device_profile.os.asString() else backend_catalog.osNameFromTag(builtin.os.tag),
             .arch = if (probe.device_profile.arch != .unknown) probe.device_profile.arch.asString() else hostArchName(),
         }
     else if (probe.device_profile.os != .unknown and probe.device_profile.arch != .unknown)

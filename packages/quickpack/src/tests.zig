@@ -12166,13 +12166,30 @@ test "#1315: cross-OS install, wiring, runtimeLibraries, verify, and qpk run use
         defer alloc.free(wired_rel);
         _ = try std.Io.Dir.cwd().statFile(io, wired_rel, .{});
 
-        // 2. Lock section verify + runtimeLibrariesForSection must pass using target section OS.
+        // 2. Lock section verify + runtimeLibrariesForSection (write mode from empty flat dir + read mode)
+        // must wire and verify the target section's OS suffix (kills N4 if target OS is forced to host/macos).
         const lock_txt = try std.Io.Dir.cwd().readFileAlloc(io, "quickpack.lock", alloc, .limited(256 * 1024));
         defer alloc.free(lock_txt);
         var lf = try manifest.Lockfile.decodeForReader(alloc, lock_txt);
         defer lf.deinit();
         const sec = lf.sectionFor(triple) orelse return error.TestUnexpectedResult;
+        try std.Io.Dir.cwd().deleteFile(io, wired_rel);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, wired_rel, .{}));
+        try fetcher.runtimeLibrariesForSection(alloc, ".quickpack", sec, io);
+        _ = try std.Io.Dir.cwd().statFile(io, wired_rel, .{});
         try fetcher.runtimeLibrariesForSection(alloc, ".quickpack", sec, null);
+
+        // 2b. `runtimeLibrariesForSectionCmd` (`qpk verify` path) must verify the target-OS library
+        // and fail closed with `HashMismatch` if the wired library is tampered (kills mutant at 5813).
+        try fetcher.runtimeLibrariesForSectionCmd(alloc, ".quickpack", sec, "qpk verify");
+        const orig_wired = try std.Io.Dir.cwd().readFileAlloc(io, wired_rel, alloc, .limited(64 * 1024));
+        defer alloc.free(orig_wired);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = wired_rel, .data = "tampered-bytes" });
+        try std.testing.expectError(
+            error.HashMismatch,
+            fetcher.runtimeLibrariesForSectionCmd(alloc, ".quickpack", sec, "qpk verify"),
+        );
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = wired_rel, .data = orig_wired });
 
         // 3. `qpk run` exports QPK_ENTRY_XOS_BE_LIB with the target OS suffix.
         const BaseEnvPtr = @typeInfo(@TypeOf(runner.runScriptWithOverrides)).@"fn".param_types[2].?;
@@ -12338,5 +12355,118 @@ test "#1315: unrelated overlay or consumer endpoint does not turn heuristic adap
                 .home_env = .{ .quickpack_home = qpk_home },
             }),
         );
+    }
+}
+
+test "#1315: standalone installDepWithOptions wires Linux kernel and backend .so using target OS (kills N2)" {
+    const approval = @import("approval.zig");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const elf_printf = "printf '\\177ELF\\002\\001\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\003\\000' && dd if=/dev/zero bs=46 count=1 2>/dev/null";
+
+    const orig_cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(orig_cwd);
+    const orig_cwd_z = try alloc.dupeSentinel(u8, orig_cwd, 0);
+    defer alloc.free(orig_cwd_z);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_rel = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root_rel);
+    const proj_dir = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ orig_cwd, root_rel });
+    defer alloc.free(proj_dir);
+    const proj_dir_z = try alloc.dupeSentinel(u8, proj_dir, 0);
+    defer alloc.free(proj_dir_z);
+
+    try tmp.dir.createDirPath(io, "ksrc");
+    try tmp.dir.createDirPath(io, "bsrc");
+    try tmp.dir.createDirPath(io, "qpk_home");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ksrc/LICENSE", .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bsrc/LICENSE", .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n" });
+    const ksrc_yaml = try std.fmt.allocPrint(alloc,
+        \\package:
+        \\  name: linux_kern
+        \\  version: 0.1.0
+        \\  kind: kernel
+        \\  license: MIT
+        \\entrypoints:
+        \\  cuda:
+        \\    library: liblinux_kern{{ext}}
+        \\    symbol: kern_ping
+        \\    build: ({s}) > liblinux_kern.so
+        \\
+    , .{elf_printf});
+    defer alloc.free(ksrc_yaml);
+    const bsrc_yaml = try std.fmt.allocPrint(alloc,
+        \\package:
+        \\  name: linux_be
+        \\  version: 0.1.0
+        \\  kind: backend
+        \\  license: MIT
+        \\entrypoints:
+        \\  cuda:
+        \\    library: libquickcuda{{ext}}
+        \\    symbol: qs_backend_plugin_init_v3
+        \\    build: ({s}) > libquickcuda.so
+        \\
+    , .{elf_printf});
+    defer alloc.free(bsrc_yaml);
+    try tmp.dir.writeFile(io, .{ .sub_path = "ksrc/quickpack.yaml", .data = ksrc_yaml });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bsrc/quickpack.yaml", .data = bsrc_yaml });
+
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(proj_dir_z.ptr));
+    defer _ = std.c.chdir(orig_cwd_z.ptr);
+
+    const qpk_home = try std.fmt.allocPrint(alloc, "{s}/qpk_home", .{proj_dir});
+    defer alloc.free(qpk_home);
+    const linux_triple = manifest.TargetTriple{ .backend = "cuda", .os = "linux", .arch = "x86_64" };
+
+    var m = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: standalone-n2
+        \\  version: 0.1.0
+        \\kernels:
+        \\  linux_kern:
+        \\    source: path
+        \\    path: ./ksrc
+        \\backends:
+        \\  linux_be:
+        \\    source: path
+        \\    path: ./bsrc
+        \\
+    );
+    defer m.deinit();
+
+    // Standalone `installDepWithOptions` (`defer_wiring = false`) must wire both the kernel
+    // `.so` into `plugins/` and the backend `.so` into `backends/` using `target_triple.os`.
+    const cases = [_]struct { name: []const u8, wired: []const u8 }{
+        .{ .name = "linux_kern", .wired = ".store_n2/plugins/liblinux_kern.so" },
+        .{ .name = "linux_be", .wired = ".store_n2/backends/libquickcuda.so" },
+    };
+    for (cases) |c| {
+        const dep = m.findDepConst(c.name).?;
+        var req: approval.Request = .{ .name = c.name };
+        var pre = try fetcher.installDepWithOptions(alloc, io, dep, "cuda", .{
+            .target_triple = linux_triple,
+            .store_root = ".store_n2",
+            .defer_wiring = false,
+            .run_builds = false,
+            .request = &req,
+            .enforce_approval = true,
+            .home_env = .{ .quickpack_home = qpk_home },
+        });
+        defer pre.deinit(alloc);
+        try approval.check(alloc, io, .{ .quickpack_home = qpk_home }, req.digest.?, true);
+        var built = try fetcher.installDepWithOptions(alloc, io, dep, "cuda", .{
+            .target_triple = linux_triple,
+            .store_root = ".store_n2",
+            .defer_wiring = false,
+            .run_builds = true,
+            .enforce_approval = true,
+            .home_env = .{ .quickpack_home = qpk_home },
+        });
+        defer built.deinit(alloc);
+        _ = try std.Io.Dir.cwd().statFile(io, c.wired, .{});
     }
 }

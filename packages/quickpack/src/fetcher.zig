@@ -2908,7 +2908,13 @@ pub fn installDepWithOptions(
             if (try selectExpectedBuiltLibraryAlloc(allocator, dep, effective_pkg_manifest, active_endpoint, options.target_triple.os)) |sel_val| {
                 var sel = sel_val;
                 defer sel.deinit(allocator);
-                const fmt = sel.format orelse return FetchError.SecurityScanFailed;
+                const fmt = sel.format orelse {
+                    std.debug.print(
+                        "qpk: target OS '{s}' has no supported shared-library format verifier; refusing built library '{s}' for '{s}'\n",
+                        .{ options.target_triple.os, sel.rel_path, dep.name },
+                    );
+                    return FetchError.SecurityScanFailed;
+                };
                 const has_explicit_entrypoint = isExplicitBuiltEntrypoint(sel.source, adapted.manifest != null, overlay_ptr);
                 if (try verifyBuiltSharedLibrary(allocator, install_rel, sel.rel_path, dep.name, has_explicit_entrypoint, fmt)) {
                     built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, sel.rel_path });
@@ -5265,20 +5271,9 @@ fn childPath(a: Allocator, root: []const u8, name: []const u8) ![:0]u8 {
     return std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ root, name }, 0);
 }
 
-/// Explicit host OS name used ONLY for legacy v1-v3 lockfiles that carry no section OS field
-/// (host-only by construction in v1-v3). Never used for v4 lock sections or installs.
-fn legacyLockProcessOsName() []const u8 {
-    return switch (builtin.os.tag) {
-        .macos => "macos",
-        .linux => "linux",
-        .windows => "windows",
-        else => "unknown",
-    };
-}
-
 fn lockfileDefaultOs(lf: *const manifest.Lockfile) []const u8 {
     if (!lf.isLegacy() and lf.sections.items.len > 0) return lf.sections.items[0].os;
-    return legacyLockProcessOsName();
+    return backend_catalog.osNameFromTag(builtin.os.tag);
 }
 
 fn storeHasExtraPackages(
@@ -5450,7 +5445,7 @@ fn verifyPackagePayload(a: Allocator, _: std.Io, live_dir: []const u8, payload: 
     });
     defer lf.deinit();
     if (lf.isLegacy()) {
-        try verifySectionAgainstStore(a, live_dir, lf.entries.items, legacyLockProcessOsName(), true);
+        try verifySectionAgainstStore(a, live_dir, lf.entries.items, backend_catalog.osNameFromTag(builtin.os.tag), true);
         return;
     }
     const report_unexpected = lf.sections.items.len <= 1;
@@ -6327,7 +6322,7 @@ pub fn rollback(allocator: Allocator, io: std.Io) !void {
     const actual = try sha256Path(allocator, stage);
     if (!std.ascii.eqlIgnoreCase(expected_hex, &actual)) return error.HashMismatch;
     if (slot_lock.lock.isLegacy()) {
-        try verifySectionAgainstStore(allocator, stage, slot_lock.lock.entries.items, legacyLockProcessOsName(), true);
+        try verifySectionAgainstStore(allocator, stage, slot_lock.lock.entries.items, backend_catalog.osNameFromTag(builtin.os.tag), true);
     } else {
         // #953 R2: a section passes only if every entry verifies AND the store holds no
         // package outside that section (so a zero-entry section passes only for an empty store).
