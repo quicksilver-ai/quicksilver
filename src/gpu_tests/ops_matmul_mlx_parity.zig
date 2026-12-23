@@ -185,7 +185,7 @@ fn runWideCase(
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ops.bf16GemvWideBatchedMlx(
+    try qs.ops.gemvWideBatchedMlx(
         ctx.dev,
         &ctx.pipelines,
         &enc,

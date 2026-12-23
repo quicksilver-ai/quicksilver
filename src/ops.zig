@@ -1073,6 +1073,14 @@ pub const BF16_GEMV_WIDE_KERNELS = [_][:0]const u8{
     "qs_bf16_mlx_gemv_wide_nv5_kl16_bf16",
 };
 
+const F32_GEMV_WIDE_KERNELS = [_][:0]const u8{
+    "qs_f32_mlx_gemv_wide_nv2_kl32_f32",
+    "qs_f32_mlx_gemv_wide_nv3_kl32_f32",
+    "qs_f32_mlx_gemv_wide_nv4_kl32_f32",
+    "qs_f32_mlx_gemv_wide_nv3_kl16_f32",
+    "qs_f32_mlx_gemv_wide_nv4_kl16_f32",
+};
+
 pub const BF16_GEMV_NO_TRANS_KERNELS = [_][:0]const u8{
     "qs_bf16_mlx_gemv_bm1_bn1_sm8_sn4_tm1_tn4",
     "qs_bf16_mlx_gemv_bm1_bn1_sm8_sn4_tm4_tn4",
@@ -1279,8 +1287,15 @@ fn bf16DotProductMlxWithCaller(
     }
 }
 
-/// Exact Stock MLX `gemv_wide_config` (`matmul.cpp:1413-1468`) eligibility predicate for BF16 NT matmuls.
-pub fn canUseBf16GemvWideMlx(
+/// Vectors one register tile holds in stock's `gemv_wide_config`: 5 for bf16, 4 for f32.
+fn gemvWideTileCap(dtype: types.DType) u32 {
+    return if (dtype == .float32) 4 else 5;
+}
+
+/// Exact Stock MLX `gemv_wide_config` (`matmul.cpp:1472-1533`) eligibility predicate for bf16 and f32 NT matmuls,
+/// without its GPU generation check.
+pub fn canUseGemvWideMlx(
+    dtype: types.DType,
     M: u32,
     N: u32,
     K: u32,
@@ -1291,24 +1306,26 @@ pub fn canUseBf16GemvWideMlx(
     a_batch_stride: i64,
     b_batch_stride: i64,
 ) bool {
-    if (M < 2 or M > 15 or N <= 1 or K == 0 or (K % 4) != 0) return false;
-    if ((a_byte_offset & 7) != 0 or (b_byte_offset & 7) != 0) return false;
+    if (dtype != .bfloat16 and dtype != .float32) return false;
+    if (M < 2 or M > 3 * gemvWideTileCap(dtype) or N <= 1 or K == 0 or (K % 4) != 0) return false;
+    const vec4_bytes = 4 * dtype.byteSize();
+    if (a_byte_offset % vec4_bytes != 0 or b_byte_offset % vec4_bytes != 0) return false;
     if ((a_ld & 3) != 0 or (b_ld & 3) != 0) return false;
     if (@rem(a_batch_stride, 4) != 0 or @rem(b_batch_stride, 4) != 0) return false;
     return true;
 }
 
-pub const Bf16GemvWideArg = enum(u8) {
+pub const GemvWideArg = enum(u8) {
     a = 0,
     b = 1,
     out = 2,
 };
 
-pub const Bf16GemvWideRoute = enum(u8) {
+pub const GemvWideRoute = enum(u8) {
     metal = 0,
 };
 
-pub const Bf16GemvWideScalars = struct {
+pub const GemvWideScalars = struct {
     batch: u32,
     M: u32,
     N: u32,
@@ -1320,7 +1337,7 @@ pub const Bf16GemvWideScalars = struct {
     out_batch_stride: i64,
 };
 
-pub const Bf16GemvWideDims = struct {
+pub const GemvWideDims = struct {
     batch: u32,
     M: u32,
     N: u32,
@@ -1329,10 +1346,10 @@ pub const Bf16GemvWideDims = struct {
     b_ld: u32,
 };
 
-fn bf16GemvWideBatchedMlxDims(
-    facts: *const op_contract.Facts(Bf16GemvWideArg),
-    s: Bf16GemvWideScalars,
-) op_contract.Error!op_contract.Need(Bf16GemvWideArg, Bf16GemvWideDims) {
+fn gemvWideBatchedMlxDims(
+    facts: *const op_contract.Facts(GemvWideArg),
+    s: GemvWideScalars,
+) op_contract.Error!op_contract.Need(GemvWideArg, GemvWideDims) {
     const af = facts.get(.a) orelse return error.InvalidShape;
     const bf = facts.get(.b) orelse return error.InvalidShape;
     const of = facts.get(.out) orelse return error.InvalidShape;
@@ -1343,7 +1360,8 @@ fn bf16GemvWideBatchedMlxDims(
             .elems = .init(.{ .a = 0, .b = 0, .out = 0 }),
         };
     }
-    if (!canUseBf16GemvWideMlx(
+    if (!canUseGemvWideMlx(
+        af.dtype,
         s.M,
         s.N,
         s.K,
@@ -1380,18 +1398,18 @@ fn bf16GemvWideBatchedMlxDims(
     };
 }
 
-pub const bf16_gemv_wide_batched_mlx_contract: op_contract.OpContract(
-    Bf16GemvWideArg,
-    Bf16GemvWideRoute,
-    Bf16GemvWideScalars,
-    Bf16GemvWideDims,
+pub const gemv_wide_batched_mlx_contract: op_contract.OpContract(
+    GemvWideArg,
+    GemvWideRoute,
+    GemvWideScalars,
+    GemvWideDims,
 ) = .{
     .args = .init(.{
         .a = .{
             .role = .buffer_ro,
             .required = true,
             .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
             .dtype_as = null,
             .layout = .init(.{ .metal = .strided }),
             .extent = .at_least,
@@ -1401,8 +1419,8 @@ pub const bf16_gemv_wide_batched_mlx_contract: op_contract.OpContract(
             .role = .buffer_ro,
             .required = true,
             .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(Bf16GemvWideArg.a),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
+            .dtype_as = @intFromEnum(GemvWideArg.a),
             .layout = .init(.{ .metal = .strided }),
             .extent = .at_least,
             .in_place_with = null,
@@ -1411,27 +1429,27 @@ pub const bf16_gemv_wide_batched_mlx_contract: op_contract.OpContract(
             .role = .buffer_wo,
             .required = true,
             .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(Bf16GemvWideArg.a),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
+            .dtype_as = @intFromEnum(GemvWideArg.a),
             .layout = .init(.{ .metal = .strided }),
             .extent = .at_least,
             .in_place_with = null,
         },
     }),
     .kernels = .init(.{
-        .metal = &BF16_GEMV_WIDE_KERNELS,
+        .metal = &(BF16_GEMV_WIDE_KERNELS ++ F32_GEMV_WIDE_KERNELS),
     }),
-    .dims = bf16GemvWideBatchedMlxDims,
+    .dims = gemvWideBatchedMlxDims,
 };
 
-fn bf16GemvWideBatchedMlxRoute(dev: Device) Error!Bf16GemvWideRoute {
+fn gemvWideBatchedMlxRoute(dev: Device) Error!GemvWideRoute {
     return switch (dev.vt.kind) {
         .metal => .metal,
         .cuda, .hip, .rdna4_hsa => Error.UnsupportedOperation,
     };
 }
 
-fn dispatchBf16GemvWideBatchedMlxMetal(
+fn dispatchGemvWideBatchedMlxMetal(
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
@@ -1441,27 +1459,35 @@ fn dispatchBf16GemvWideBatchedMlxMetal(
     a_batch_stride: i64,
     b_batch_stride: i64,
     out_batch_stride: i64,
-    v: op_contract.Validated(Bf16GemvWideRoute, Bf16GemvWideDims),
+    v: op_contract.Validated(GemvWideRoute, GemvWideDims),
     caller: MathCaller,
 ) Error!void {
     if (v.dims.batch == 0) return;
     const M = v.dims.M;
     const N = v.dims.N;
     const K = v.dims.K;
-    const passes: u32 = ceilDiv(M, 5);
+    const f32_in = a.dtype == .float32;
+    const passes: u32 = ceilDiv(M, gemvWideTileCap(a.dtype));
     const vecs_per_tg: u32 = ceilDiv(M, passes);
     const vocab_wide = N >= 65536;
     const full_simd = (passes == 1) or (N <= 64);
     const k_lanes: u32 = if (full_simd) 32 else 16;
     const grid_x: u32 = if (vocab_wide) 1 else passes;
 
-    const fn_name: [:0]const u8 = if (k_lanes == 32) switch (vecs_per_tg) {
+    // `k_lanes == 16` requires two passes or more, where `ceilDiv(M, passes) >= 3` always.
+    const fn_name: [:0]const u8 = if (f32_in) (if (k_lanes == 32) switch (vecs_per_tg) {
+        2 => "qs_f32_mlx_gemv_wide_nv2_kl32_f32",
+        3 => "qs_f32_mlx_gemv_wide_nv3_kl32_f32",
+        else => "qs_f32_mlx_gemv_wide_nv4_kl32_f32",
+    } else switch (vecs_per_tg) {
+        3 => "qs_f32_mlx_gemv_wide_nv3_kl16_f32",
+        else => "qs_f32_mlx_gemv_wide_nv4_kl16_f32",
+    }) else if (k_lanes == 32) switch (vecs_per_tg) {
         2 => "qs_bf16_mlx_gemv_wide_nv2_kl32_bf16",
         3 => "qs_bf16_mlx_gemv_wide_nv3_kl32_bf16",
         4 => "qs_bf16_mlx_gemv_wide_nv4_kl32_bf16",
         else => "qs_bf16_mlx_gemv_wide_nv5_kl32_bf16",
     } else switch (vecs_per_tg) {
-        // `k_lanes == 16` requires `passes >= 2` (`M >= 6`), where `ceilDiv(M, passes) >= 3` always.
         3 => "qs_bf16_mlx_gemv_wide_nv3_kl16_bf16",
         4 => "qs_bf16_mlx_gemv_wide_nv4_kl16_bf16",
         else => "qs_bf16_mlx_gemv_wide_nv5_kl16_bf16",
@@ -1487,9 +1513,9 @@ fn dispatchBf16GemvWideBatchedMlxMetal(
     try enc.launchThreadgroups(ticket, .{ grid_x, ceilDiv(N, 4), v.dims.batch }, .{ 32, k_lanes / 8, 1 });
 }
 
-/// Exact Stock MLX 0.33.0 BF16 `gemv_wide` (`matmul.cpp:1470-1559`, `gemv.h:782-965`)
-/// with full batching support (`out[b, M, N] = a[b, M, K] @ b[b, N, K]^T`, `2 <= M <= 15, N > 1, K % 4 == 0`).
-pub fn bf16GemvWideBatchedMlx(
+/// Exact Stock MLX 0.33.0 `gemv_wide` for bf16 and f32 (`matmul.cpp:1535-1625`, `gemv.h:782-965`)
+/// with full batching support (`out[b, M, N] = a[b, M, K] @ b[b, N, K]^T`, `2 <= M <= 15` for bf16 and 12 for f32, `N > 1, K % 4 == 0`).
+pub fn gemvWideBatchedMlx(
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
@@ -1506,10 +1532,10 @@ pub fn bf16GemvWideBatchedMlx(
     b_batch_stride: i64,
     out_batch_stride: i64,
 ) Error!void {
-    return bf16GemvWideBatchedMlxWithCaller(dev, cache, enc, a, b, out, batch, M, N, K, a_ld, b_ld, a_batch_stride, b_batch_stride, out_batch_stride, .native);
+    return gemvWideBatchedMlxWithCaller(dev, cache, enc, a, b, out, batch, M, N, K, a_ld, b_ld, a_batch_stride, b_batch_stride, out_batch_stride, .native);
 }
 
-fn bf16GemvWideBatchedMlxWithCaller(
+fn gemvWideBatchedMlxWithCaller(
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
@@ -1527,13 +1553,13 @@ fn bf16GemvWideBatchedMlxWithCaller(
     out_batch_stride: i64,
     caller: MathCaller,
 ) Error!void {
-    const r = try bf16GemvWideBatchedMlxRoute(dev);
-    const facts: op_contract.Facts(Bf16GemvWideArg) = .init(.{
+    const r = try gemvWideBatchedMlxRoute(dev);
+    const facts: op_contract.Facts(GemvWideArg) = .init(.{
         .a = a.facts(),
         .b = b.facts(),
         .out = out.facts(),
     });
-    const scalars: Bf16GemvWideScalars = .{
+    const scalars: GemvWideScalars = .{
         .batch = batch,
         .M = M,
         .N = N,
@@ -1544,9 +1570,9 @@ fn bf16GemvWideBatchedMlxWithCaller(
         .b_batch_stride = b_batch_stride,
         .out_batch_stride = out_batch_stride,
     };
-    const v = try op_contract.validate(&bf16_gemv_wide_batched_mlx_contract, r, &facts, scalars);
+    const v = try op_contract.validate(&gemv_wide_batched_mlx_contract, r, &facts, scalars);
     switch (v.route) {
-        .metal => try dispatchBf16GemvWideBatchedMlxMetal(
+        .metal => try dispatchGemvWideBatchedMlxMetal(
             dev,
             cache,
             enc,
@@ -2054,7 +2080,7 @@ fn bf16GemmNtRoute(
     if (is_mlx) {
         if (M == 1 and N == 1) return .mlx_dot;
         if (M >= 2 and M <= 15 and N > 1 and
-            canUseBf16GemvWideMlx(M, N, K, op_contract.byteOffset(x.facts()), op_contract.byteOffset(w_nk.facts()), K, K, 0, 0))
+            canUseGemvWideMlx(.bfloat16, M, N, K, op_contract.byteOffset(x.facts()), op_contract.byteOffset(w_nk.facts()), K, K, 0, 0))
         {
             return .mlx_gemv_wide;
         }
@@ -2163,7 +2189,7 @@ fn bf16GemmNtWithCaller(
     const v = try op_contract.validate(&bf16_gemm_nt_contract, r, &facts, {});
     switch (v.route) {
         .mlx_dot => try bf16DotProductMlxWithCaller(dev, cache, enc, x, w_nk, y, v.dims.K, caller),
-        .mlx_gemv_wide => try bf16GemvWideBatchedMlxWithCaller(dev, cache, enc, x, w_nk, y, 1, v.dims.M, v.dims.N, v.dims.K, v.dims.K, v.dims.K, 0, 0, 0, caller),
+        .mlx_gemv_wide => try gemvWideBatchedMlxWithCaller(dev, cache, enc, x, w_nk, y, 1, v.dims.M, v.dims.N, v.dims.K, v.dims.K, v.dims.K, 0, 0, 0, caller),
         .mlx_gemv_n1 => try bf16GemvMlxWithCaller(dev, cache, enc, x, w_nk, y, 1, v.dims.K, v.dims.M, v.dims.K, 0, 0, 0, false, caller),
         .mlx_gemv_m1 => try bf16GemvMlxWithCaller(dev, cache, enc, w_nk, x, y, 1, v.dims.K, v.dims.N, v.dims.K, 0, 0, 0, false, caller),
         .mlx_nax, .fast_nax_mlx => try mlx_nax_gemm.bf16GemmMlxNaxWithCaller(dev, cache, enc, x, w_nk, y, null, true, order, caller),
@@ -9390,7 +9416,7 @@ pub const mlx_abi = struct {
     ) Error!void {
         return bf16DotProductMlxWithCaller(dev, cache, enc, a, b, out, K, .mlx_abi);
     }
-    pub fn bf16GemvWideBatchedMlx(
+    pub fn gemvWideBatchedMlx(
         dev: Device,
         cache: *PipelineCache,
         enc: *Encoder,
@@ -9407,7 +9433,7 @@ pub const mlx_abi = struct {
         b_batch_stride: i64,
         out_batch_stride: i64,
     ) Error!void {
-        return bf16GemvWideBatchedMlxWithCaller(dev, cache, enc, a, b, out, batch, M, N, K, a_ld, b_ld, a_batch_stride, b_batch_stride, out_batch_stride, .mlx_abi);
+        return gemvWideBatchedMlxWithCaller(dev, cache, enc, a, b, out, batch, M, N, K, a_ld, b_ld, a_batch_stride, b_batch_stride, out_batch_stride, .mlx_abi);
     }
     pub fn bf16GemvMlx(
         dev: Device,
