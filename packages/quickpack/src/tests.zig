@@ -8510,6 +8510,10 @@ test "quickpack.entrypoints (#786): install scan, build command, and qpk run agr
     const io = std.testing.io;
     const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
     const host_os = if (builtin.os.tag == .macos) "macos" else "linux";
+    const fake_shlib_printf = if (builtin.os.tag == .macos)
+        "printf '\\317\\372\\355\\376\\014\\000\\000\\001\\000\\000\\000\\000\\006\\000\\000\\000'"
+    else
+        "printf '\\177ELF\\002\\001\\001\\000\\000\\000\\000\\000\\000\\000\\000\\000\\003\\000' && dd if=/dev/zero bs=46 count=1 2>/dev/null";
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -8535,9 +8539,9 @@ test "quickpack.entrypoints (#786): install scan, build command, and qpk run agr
         \\  metal:
         \\    library: zig-out/lib/libquickmetal{s}
         \\    symbol: ep786_b_init
-        \\    build: "mkdir -p zig-out/lib && printf '\\177ELF\\000\\000\\000\\000' > zig-out/lib/libquickmetal{s}"
+        \\    build: mkdir -p zig-out/lib && ({s}) > zig-out/lib/libquickmetal{s}
         \\
-    , .{ suffix, suffix });
+    , .{ suffix, fake_shlib_printf, suffix });
     defer alloc.free(pkg_yaml);
 
     const consumer_yaml = try std.fmt.allocPrint(alloc,
@@ -8631,6 +8635,10 @@ test "quickpack.entrypoints (#786): consumer specific override with dep.build_cm
     const io = std.testing.io;
     const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
     const host_os = if (builtin.os.tag == .macos) "macos" else "linux";
+    const fake_shlib_printf = if (builtin.os.tag == .macos)
+        "printf '\\317\\372\\355\\376\\014\\000\\000\\001\\000\\000\\000\\000\\006\\000\\000\\000'"
+    else
+        "printf '\\177ELF\\002\\001\\001\\000\\000\\000\\000\\000\\000\\000\\000\\000\\003\\000' && dd if=/dev/zero bs=46 count=1 2>/dev/null";
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -8656,9 +8664,9 @@ test "quickpack.entrypoints (#786): consumer specific override with dep.build_cm
         \\  metal:
         \\    library: zig-out/lib/libquickcuda{s}
         \\    symbol: ep786_pkg_metal
-        \\    build: "mkdir -p zig-out/lib && printf '\\177ELF\\000\\000\\000\\000' > zig-out/lib/libquickcuda{s}"
+        \\    build: mkdir -p zig-out/lib && ({s}) > zig-out/lib/libquickcuda{s}
         \\
-    , .{ suffix, suffix });
+    , .{ suffix, fake_shlib_printf, suffix });
     defer alloc.free(pkg_yaml);
 
     const consumer_yaml = try std.fmt.allocPrint(alloc,
@@ -8671,13 +8679,13 @@ test "quickpack.entrypoints (#786): consumer specific override with dep.build_cm
         \\  ep786_ov:
         \\    source: path
         \\    path: ./dep_src
-        \\    build: "mkdir -p zig-out/lib && printf '\\177ELF\\000\\000\\000\\000' > zig-out/lib/libquickmetal{s}"
+        \\    build: mkdir -p zig-out/lib && ({s}) > zig-out/lib/libquickmetal{s}
         \\    entrypoints:
         \\      metal:
         \\        library: zig-out/lib/libquickmetal{s}
         \\        symbol: ep786_consumer_metal
         \\
-    , .{ suffix, suffix });
+    , .{ fake_shlib_printf, suffix, suffix });
     defer alloc.free(consumer_yaml);
 
     try tmp.dir.createDirPath(io, "dep_src");

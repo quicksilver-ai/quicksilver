@@ -967,10 +967,96 @@ pub fn runParanoidScan(allocator: Allocator, target_path: []const u8, dep_name: 
 }
 
 // At most the single declared entrypoint shared library produced by an approved build
-// (any package kind) is exempted from `unexpected-native-binary`. Pre-build scans,
-// `--no-build` installs, symlinks (`symlink-detected`), and any second native binary
-// produced by the build's process group (killed by `tools.zig` before `admitTree` and
-// post-build scanning) still use the strict policy.
+// (any package kind) is exempted from `unexpected-native-binary`, and only after
+// `verifyBuiltSharedLibrary` confirms it exists as a regular file whose header is a
+// genuine shared library (`MH_DYLIB` on macOS, non-PIE `ET_DYN` without `PT_INTERP` on
+// Linux). Pre-build scans, `--no-build` installs, symlinks (`symlink-detected`), non-shared
+// binaries, missing declared outputs, and any second native binary produced by the build's
+// process group (killed by `tools.zig` before `admitTree` and post-build scanning) still
+// use the strict policy.
+fn verifyBuiltSharedLibrary(
+    allocator: Allocator,
+    install_rel: []const u8,
+    lib_rel: []const u8,
+    dep_name: []const u8,
+    require_exists: bool,
+) FetchError!bool {
+    var pkg = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
+    defer pkg.close();
+    const st_opt = fsopen.statOptional(allocator, pkg.fd, lib_rel, .{
+        .source = .project,
+        .max_bytes = 0,
+    }, .file) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return FetchError.OutOfMemory,
+        fsopen.Error.IsSymlink => {
+            std.debug.print(
+                "qpk: declared entrypoint library '{s}' for '{s}' is a symlink (symlink-detected)\n",
+                .{ lib_rel, dep_name },
+            );
+            return FetchError.SecurityScanFailed;
+        },
+        fsopen.Error.NotRegular => {
+            std.debug.print(
+                "qpk: declared entrypoint library '{s}' for '{s}' is not a regular file\n",
+                .{ lib_rel, dep_name },
+            );
+            return FetchError.SecurityScanFailed;
+        },
+        else => {
+            std.debug.print(
+                "qpk: failed to inspect declared entrypoint library '{s}' for '{s}' ({s})\n",
+                .{ lib_rel, dep_name, @errorName(err) },
+            );
+            return FetchError.SecurityScanFailed;
+        },
+    };
+    const st = st_opt orelse {
+        if (!require_exists) return false;
+        std.debug.print(
+            "qpk: approved build for '{s}' did not produce declared entrypoint library '{s}'\n",
+            .{ dep_name, lib_rel },
+        );
+        return FetchError.SecurityScanFailed;
+    };
+    if (st.size == 0) {
+        std.debug.print(
+            "qpk: built entrypoint '{s}' for '{s}' is not a valid shared library\n",
+            .{ lib_rel, dep_name },
+        );
+        return FetchError.SecurityScanFailed;
+    }
+    var mapped = fsopen.mapReadOnly(allocator, pkg.fd, lib_rel, .{
+        .source = .project,
+        .max_bytes = std.math.maxInt(usize),
+    }) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return FetchError.OutOfMemory,
+        fsopen.Error.IsSymlink => {
+            std.debug.print(
+                "qpk: declared entrypoint library '{s}' for '{s}' is a symlink (symlink-detected)\n",
+                .{ lib_rel, dep_name },
+            );
+            return FetchError.SecurityScanFailed;
+        },
+        else => {
+            std.debug.print(
+                "qpk: failed to map declared entrypoint library '{s}' for '{s}' ({s})\n",
+                .{ lib_rel, dep_name, @errorName(err) },
+            );
+            return FetchError.SecurityScanFailed;
+        },
+    };
+    defer mapped.close();
+    const fmt = scanner.hostSharedLibFormat() orelse return FetchError.SecurityScanFailed;
+    if (!scanner.isValidSharedLibraryBytes(mapped.data, fmt)) {
+        std.debug.print(
+            "qpk: built entrypoint '{s}' for '{s}' is not a valid shared library\n",
+            .{ lib_rel, dep_name },
+        );
+        return FetchError.SecurityScanFailed;
+    }
+    return true;
+}
+
 fn scanPackage(
     allocator: Allocator,
     target_path: []const u8,
@@ -2775,7 +2861,12 @@ pub fn installDepWithOptions(
         if (ran_build and options.enforce_approval) {
             if (try selectExpectedBuiltLibraryRelAlloc(allocator, dep, effective_pkg_manifest, active_endpoint)) |lib_rel| {
                 defer allocator.free(lib_rel);
-                built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, lib_rel });
+                const has_explicit_entrypoint = (adapted.manifest == null) or
+                    (dep.entrypoints.count() > 0) or
+                    (if (overlay_ptr) |ov| ov.entrypoints.count() > 0 else false);
+                if (try verifyBuiltSharedLibrary(allocator, install_rel, lib_rel, dep.name, has_explicit_entrypoint)) {
+                    built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, lib_rel });
+                }
             }
         }
         try scanPackage(allocator, install_rel, dep.name, built_library);
@@ -7467,5 +7558,48 @@ test "error-path: validateBackendEntrypoint, validateBackendLibraries" {
             try validateBackendLibraries(a, path, d_noep, null, "metal", "macos");
         }
     }.runVal, .{ pkg_rel, dep_ep, dep_noep });
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: verifyBuiltSharedLibrary" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg/subdir");
+    const good_bytes: []const u8 = if (builtin.os.tag == .macos)
+        "\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x06\x00\x00\x00"
+    else blk_elf: {
+        var b: [64]u8 = @splat(0);
+        @memcpy(b[0..4], "\x7fELF");
+        b[4] = 2;
+        b[5] = 1;
+        b[16] = 3;
+        break :blk_elf &b;
+    };
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/libok.so", .data = good_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/libtext.so", .data = "not-a-shlib" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/libempty.so", .data = "" });
+    try tmp.dir.symLink(io, "libok.so", "pkg/liblink.so", .{});
+
+    const pkg_rel = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/pkg", .{&tmp.sub_path});
+    defer gpa.free(pkg_rel);
+
+    try std.testing.expect(try verifyBuiltSharedLibrary(gpa, pkg_rel, "libok.so", "demo", true));
+    try std.testing.expect(!try verifyBuiltSharedLibrary(gpa, pkg_rel, "missing.so", "demo", false));
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltSharedLibrary(gpa, pkg_rel, "missing.so", "demo", true));
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltSharedLibrary(gpa, pkg_rel, "libtext.so", "demo", true));
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltSharedLibrary(gpa, pkg_rel, "libtext.so", "demo", false));
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltSharedLibrary(gpa, pkg_rel, "libempty.so", "demo", true));
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltSharedLibrary(gpa, pkg_rel, "liblink.so", "demo", true));
+    try std.testing.expectError(FetchError.SecurityScanFailed, verifyBuiltSharedLibrary(gpa, pkg_rel, "subdir", "demo", true));
+
+    const runs = try qsgate.run(struct {
+        fn runCheck(a: Allocator, path: []const u8) !void {
+            _ = try verifyBuiltSharedLibrary(a, path, "libok.so", "demo", true);
+        }
+    }.runCheck, .{pkg_rel});
     try std.testing.expect(runs >= 2);
 }
