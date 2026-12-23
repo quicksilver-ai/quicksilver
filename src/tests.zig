@@ -16474,6 +16474,91 @@ test "compile_fuse (#1351 PR 2): extra activations, hc_act, gdn_g, and gdn_g_bet
             try std.testing.expectEqual(@as(u16, 0), msf2.in0);
             try std.testing.expectEqual(@as(u16, 1), msf2.in1.?);
         }
+
+        // GPT-OSS / MiniMax SwigluOAI(gate, x, alpha, limit) with captured scalars
+        {
+            const sb = qs.mlx.stock_binary;
+            const dts2 = [_]qs.DType{ dt, dt };
+            const param_sets = [_][2]f32{ .{ 1.702, 7.0 }, .{ 1.5, 5.0 } };
+            for (param_sets) |ps| {
+                const alpha = ps[0];
+                const limit = ps[1];
+                // inputs: 0 = gate, 1 = x
+                const n_oai = [_]cf.TapeNode{
+                    .{ .op = .minimum, .dtype = dt, .lhs = .{ .input = 0 }, .rhs = sc(dt, limit) }, // 0: g_cl
+                    .{ .op = .maximum, .dtype = dt, .lhs = .{ .input = 1 }, .rhs = sc(dt, -limit) }, // 1: x_lo
+                    .{ .op = .minimum, .dtype = dt, .lhs = .{ .node = 1 }, .rhs = sc(dt, limit) }, // 2: x_cl
+                    .{ .op = .add, .dtype = dt, .lhs = .{ .node = 2 }, .rhs = sc(dt, 1.0) }, // 3: x_p1
+                    .{ .op = .multiply, .dtype = dt, .lhs = sc(dt, alpha), .rhs = .{ .node = 0 } }, // 4: alpha * g_cl
+                    .{ .op = .sigmoid, .dtype = dt, .lhs = .{ .node = 4 } }, // 5: sig
+                    .{ .op = .multiply, .dtype = dt, .lhs = .{ .node = 0 }, .rhs = .{ .node = 5 } }, // 6: glu
+                    .{ .op = .multiply, .dtype = dt, .lhs = .{ .node = 3 }, .rhs = .{ .node = 6 } }, // 7: out
+                };
+                const mo = cf.matchChain(&n_oai, 7, &dts2) orelse return error.ExpectedMatch;
+                try std.testing.expectEqual(cf.ChainKind.swiglu_oai, mo.kind);
+                try std.testing.expectEqual(dt, mo.dtype);
+                try std.testing.expectEqual(@as(u16, 0), mo.in0);
+                try std.testing.expectEqual(@as(u16, 1), mo.in1.?);
+                try std.testing.expectEqual(cf.f32ToDTypeBits(dt, alpha).?, mo.scalar0_bits);
+                try std.testing.expectEqual(cf.f32ToDTypeBits(dt, limit).?, mo.scalar1_bits);
+                try std.testing.expectEqual(cf.f32ToDTypeBits(dt, -limit).?, mo.scalar2_bits);
+
+                // Commutative outer multiply & alpha multiply orders also match
+                var n_oai_comm = n_oai;
+                n_oai_comm[4].lhs = .{ .node = 0 };
+                n_oai_comm[4].rhs = sc(dt, alpha);
+                n_oai_comm[6].lhs = .{ .node = 5 };
+                n_oai_comm[6].rhs = .{ .node = 0 };
+                n_oai_comm[7].lhs = .{ .node = 6 };
+                n_oai_comm[7].rhs = .{ .node = 3 };
+                const moc = cf.matchChain(&n_oai_comm, 7, &dts2) orelse return error.ExpectedMatch;
+                try std.testing.expectEqual(cf.ChainKind.swiglu_oai, moc.kind);
+                try std.testing.expectEqual(@as(u16, 0), moc.in0);
+                try std.testing.expectEqual(@as(u16, 1), moc.in1.?);
+
+                // Negative / mutant checks: mismatched limits, asymmetric clip, wrong +1, reversed min/max, mixed dtypes
+                var bad_gate_lim = n_oai;
+                bad_gate_lim[0].rhs = sc(dt, limit + 1.0);
+                try std.testing.expectEqual(@as(?cf.MatchResult, null), cf.matchChain(&bad_gate_lim, 7, &dts2));
+
+                var bad_asym_clip = n_oai;
+                bad_asym_clip[1].rhs = sc(dt, -(limit - 1.0));
+                try std.testing.expectEqual(@as(?cf.MatchResult, null), cf.matchChain(&bad_asym_clip, 7, &dts2));
+
+                var bad_add = n_oai;
+                bad_add[3].rhs = sc(dt, 2.0);
+                try std.testing.expectEqual(@as(?cf.MatchResult, null), cf.matchChain(&bad_add, 7, &dts2));
+
+                var bad_min_order = n_oai;
+                bad_min_order[0].lhs = sc(dt, limit);
+                bad_min_order[0].rhs = .{ .input = 0 };
+                try std.testing.expectEqual(@as(?cf.MatchResult, null), cf.matchChain(&bad_min_order, 7, &dts2));
+
+                var bad_max_order = n_oai;
+                bad_max_order[1].lhs = sc(dt, -limit);
+                bad_max_order[1].rhs = .{ .input = 1 };
+                try std.testing.expectEqual(@as(?cf.MatchResult, null), cf.matchChain(&bad_max_order, 7, &dts2));
+
+                var bad_clip_order = n_oai;
+                bad_clip_order[1] = .{ .op = .minimum, .dtype = dt, .lhs = .{ .input = 1 }, .rhs = sc(dt, limit) };
+                bad_clip_order[2] = .{ .op = .maximum, .dtype = dt, .lhs = .{ .node = 1 }, .rhs = sc(dt, -limit) };
+                try std.testing.expectEqual(@as(?cf.MatchResult, null), cf.matchChain(&bad_clip_order, 7, &dts2));
+
+                const other_dt: qs.DType = if (dt == .float32) .bfloat16 else .float32;
+                const dts_mix = [_]qs.DType{ dt, other_dt };
+                try std.testing.expectEqual(@as(?cf.MatchResult, null), cf.matchChain(&n_oai, 7, &dts_mix));
+            }
+
+            // stock_binary kernel availability & naming for fused_swiglu_oai
+            const shp = [_]i32{ 2, 16 };
+            const str = [_]i64{ 16, 1 };
+            const dense: sb.ArrayLayout = .{ .data_size = 32, .contiguous = true, .row_contiguous = true, .col_contiguous = false };
+            const p_oai = sb.planBinary(.fused_swiglu_oai, dt, 2, &shp, &str, &str, dense, dense, 32) orelse return error.ExpectedPlan;
+            try std.testing.expect(std.mem.startsWith(u8, p_oai.fnNameZ(), "vv_FusedSwigluOai"));
+            try std.testing.expect(sb.hasStockKernel(.fused_swiglu_oai, dt));
+            try std.testing.expect(!sb.hasStockKernel(.fused_swiglu_oai, .int32));
+            try std.testing.expect(!sb.hasStockKernel(.fused_swiglu_oai, .bool_));
+        }
     }
 }
 
