@@ -1,6 +1,7 @@
 package:
   name: quickhip
   version: 0.1.0
+  publish: false
   kind: backend
   license: Apache-2.0
   description: "AMD ROCm/HIP / hipRTC / hipGraph GPU Backend Extension for Quicksilver"
