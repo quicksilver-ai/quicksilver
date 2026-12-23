@@ -3805,12 +3805,20 @@ test "gpu: nax_int8 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
             // Confirm PD5 refuses e8m0=254 and unreadable host bytes at weight admission on both dense formats.
             blk[16] = 254;
             scl[0] = 254;
-            const bad_blk_t = try qs.Tensor.initContiguous(op_w_blk.tensor.mtlBuf(), 0, blk.ptr, &.{ @intCast(N), @intCast(nb * 17) }, .uint8);
-            const bad_scl_t = try qs.Tensor.initContiguous(op_w_scl.tensor.mtlBuf(), 0, scl.ptr, &.{ @intCast(N), @intCast(nb) }, .uint8);
-            const unread_blk_t = try qs.Tensor.initContiguous(op_w_blk.tensor.mtlBuf(), 0, null, &.{ @intCast(N), @intCast(nb * 17) }, .uint8);
-            const unread_scl_t = try qs.Tensor.initContiguous(op_w_scl.tensor.mtlBuf(), 0, null, &.{ @intCast(N), @intCast(nb) }, .uint8);
-            try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.admitMxfp4G32(bad_blk_t));
-            try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.admitMxfp4Split(op_w_nib_u8.tensor, bad_scl_t));
+            const bad_blk_op = try case.input("bad_blk", .uint8, &.{ @intCast(N), @intCast(nb * 17) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u8 = blk },
+            });
+            const bad_scl_op = try case.input("bad_scl", .uint8, &.{ @intCast(N), @intCast(nb) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u8 = scl },
+            });
+            var unread_blk_t = op_w_blk.tensor;
+            unread_blk_t.tensor_loc.buffer.host_ptr = null;
+            var unread_scl_t = op_w_scl.tensor;
+            unread_scl_t.tensor_loc.buffer.host_ptr = null;
+            try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.admitMxfp4G32(bad_blk_op.tensor));
+            try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.admitMxfp4Split(op_w_nib_u8.tensor, bad_scl_op.tensor));
             try std.testing.expectError(error.UnreadableMxfp4Weight, disp.admitMxfp4G32(unread_blk_t));
             try std.testing.expectError(error.UnreadableMxfp4Weight, disp.admitMxfp4Split(op_w_nib_u8.tensor, unread_scl_t));
         }
@@ -3936,10 +3944,16 @@ test "gpu: nax_int8 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
             // Confirm PD5 refuses e8m0=254 at weight admission on both GEMV formats.
             blk[16] = 254;
             scl[0] = 254;
-            const bad_blk_t = try qs.Tensor.initContiguous(op_w_blk.tensor.mtlBuf(), 0, blk.ptr, &.{ @intCast(N), @intCast(nb * 17) }, .uint8);
-            const bad_scl_t = try qs.Tensor.initContiguous(op_w_scl.tensor.mtlBuf(), 0, scl.ptr, &.{ @intCast(N), @intCast(nb) }, .uint8);
-            try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.admitMxfp4G32(bad_blk_t));
-            try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.admitMxfp4Split(op_w_nib_u32.tensor, bad_scl_t));
+            const bad_blk_op = try case.input("bad_blk_gemv", .uint8, &.{ @intCast(N), @intCast(nb * 17) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u8 = blk },
+            });
+            const bad_scl_op = try case.input("bad_scl_gemv", .uint8, &.{ @intCast(N), @intCast(nb) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u8 = scl },
+            });
+            try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.admitMxfp4G32(bad_blk_op.tensor));
+            try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.admitMxfp4Split(op_w_nib_u32.tensor, bad_scl_op.tensor));
         }
         try markChecked(op_y_ref);
         try markChecked(op_y_u8);
@@ -4104,20 +4118,25 @@ test "gpu: nax_int8 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
         const sc_ref_bits = std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(sc_ref));
         const sc_u32_bits = std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(sc_u32));
         try std.testing.expectEqualSlices(u32, sc_ref_bits, sc_u32_bits);
+        // Confirm PD5 refuses e8m0=254 at weight admission on both MoE formats.
+        blk[16] = 254;
+        scl[0] = 254;
+        const bad_blk_op = try case.input("bad_blk_moe", .uint8, &.{ @intCast(E), @intCast(N), @intCast(nb * 17) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = blk },
+        });
+        const bad_scl_op = try case.input("bad_scl_moe", .uint8, &.{ @intCast(E), @intCast(N), @intCast(nb) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u8 = scl },
+        });
+        try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.admitMxfp4G32(bad_blk_op.tensor));
+        try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.admitMxfp4Split(op_w_nib_u32.tensor, bad_scl_op.tensor));
         try markChecked(op_y_grp_ref);
         try markChecked(op_y_grp_u8);
         try markChecked(op_y_grp_u32);
         try markChecked(op_y_sc_ref);
         try markChecked(op_y_sc_u32);
         try case.finish();
-
-        // Confirm PD5 refuses e8m0=254 at weight admission on both MoE formats.
-        blk[16] = 254;
-        scl[0] = 254;
-        const bad_blk_t = try qs.Tensor.initContiguous(op_w_blk.tensor.mtlBuf(), 0, blk.ptr, &.{ @intCast(E), @intCast(N), @intCast(nb * 17) }, .uint8);
-        const bad_scl_t = try qs.Tensor.initContiguous(op_w_scl.tensor.mtlBuf(), 0, scl.ptr, &.{ @intCast(E), @intCast(N), @intCast(nb) }, .uint8);
-        try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.admitMxfp4G32(bad_blk_t));
-        try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.admitMxfp4Split(op_w_nib_u32.tensor, bad_scl_t));
     }
     std.debug.print("[nax_int8_mxfp4_split] 0-ULP bit-exact parity + occupancy gate passed across dense, GEMV, and skewed MoE\n", .{});
 }
