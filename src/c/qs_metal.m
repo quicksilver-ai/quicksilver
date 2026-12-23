@@ -1002,7 +1002,7 @@ typedef struct QsPrecompiledDataEntry {
 } QsPrecompiledDataEntry;
 
 #define QS_LIB_CACHE_CAP 2048
-#define QS_PRECOMPILED_DATA_CAP 256
+#define QS_PRECOMPILED_DATA_CAP 1024
 static pthread_mutex_t g_lib_cache_mu = PTHREAD_MUTEX_INITIALIZER;
 static QsLibCacheEntry g_lib_cache[QS_LIB_CACHE_CAP];
 static int g_lib_cache_count = 0;

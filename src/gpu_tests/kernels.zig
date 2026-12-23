@@ -2373,6 +2373,8 @@ test "gpu: #562 D1 custom kernel compiles .mlx_safe under both fast_lossless and
     try case.finish();
 }
 
+var g_shared_lib_test_buf: [131072]u8 = undefined;
+
 test "gpu: registerPrecompiledLibrary shares one MTLLibrary handle and tracks runtime JIT compiles by name" {
     const fc_probe_metallib = @import("fc_probe_metallib");
 
@@ -2400,13 +2402,18 @@ test "gpu: registerPrecompiledLibrary shares one MTLLibrary handle and tracks ru
     if (comptime fc_probe_metallib.precompile_enabled and fc_probe_metallib.entries.len >= 1) {
         const probe_bytes = fc_probe_metallib.entries[0].metallib;
         try std.testing.expect(std.mem.startsWith(u8, probe_bytes, "MTLB"));
+        try std.testing.expect(probe_bytes.len <= g_shared_lib_test_buf.len);
+        // Copy into a distinct process-lifetime buffer so this test is independent of whether
+        // earlier tests in the same process already loaded `fc_probe_metallib.entries[0].metallib`.
+        @memcpy(g_shared_lib_test_buf[0..probe_bytes.len], probe_bytes);
+        const owned_probe = g_shared_lib_test_buf[0..probe_bytes.len];
         const fake_src_a = "// qs-aot-shared-lib-test-unit-A\n";
         const fake_src_b = "// qs-aot-shared-lib-test-unit-B\n";
         const manifest = [_]qs.PrecompiledEntry{
             qs.PrecompiledEntry.init(qs.metal_units.sourceSha256(fake_src_a), lv, .fast),
             qs.PrecompiledEntry.init(qs.metal_units.sourceSha256(fake_src_b), lv, .mlx_safe),
         };
-        try ctx.dev.registerPrecompiledLibrary(probe_bytes, &manifest);
+        try ctx.dev.registerPrecompiledLibrary(owned_probe, &manifest);
 
         const rt_before = ctx.dev.runtimeCompileCount();
         const loaded_before = mc.C.call(.qs_library_precompiled_loaded_count, .{});
@@ -2417,6 +2424,8 @@ test "gpu: registerPrecompiledLibrary shares one MTLLibrary handle and tracks ru
         try fc_a.putUint32(2, 7);
         var p_a = try ctx.dev.compileKernelFc(.msl, fake_src_a, "fc_shared_a_k", .fast, &fc_a);
         defer p_a.deinit();
+        const loaded_after_a = mc.C.call(.qs_library_precompiled_loaded_count, .{});
+        try std.testing.expectEqual(loaded_before + 1, loaded_after_a);
 
         var fc_signed: qs.FnConstants = .{};
         try fc_signed.putInt32(3, -7);
@@ -2424,7 +2433,7 @@ test "gpu: registerPrecompiledLibrary shares one MTLLibrary handle and tracks ru
         defer p_b.deinit();
 
         try std.testing.expectEqual(rt_before, ctx.dev.runtimeCompileCount());
-        try std.testing.expectEqual(loaded_before + 1, mc.C.call(.qs_library_precompiled_loaded_count, .{}));
+        try std.testing.expectEqual(loaded_after_a, mc.C.call(.qs_library_precompiled_loaded_count, .{}));
         try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
             fake_src_a.ptr,

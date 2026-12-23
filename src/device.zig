@@ -255,8 +255,10 @@ pub const Device = struct {
         return self.compileKernel(.msl, source, fn_name_z, math_mode);
     }
 
-    /// Register one precompiled shader library archive (`bytes`) with its `entries` manifest.
-    /// Every manifest entry resolves to the same shared backend library handle for `(dev, bytes)`.
+    /// Register one precompiled shader library archive (`bytes`) with its `entries` manifest
+    /// into the process-wide precompiled registry. `bytes` MUST remain valid for the lifetime
+    /// of the process (e.g. static `@embedFile` storage). Every manifest entry resolves to the
+    /// same shared backend library handle per `(dev, bytes, len)`.
     pub fn registerPrecompiledLibrary(
         self: Device,
         bytes: []const u8,

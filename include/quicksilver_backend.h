@@ -315,8 +315,10 @@ typedef struct QsBackendVTable {
         uint32_t n_constants,
         QsBackendCompiledKernel* out_kernel);
     // Optional (mandatory for QS_BACKEND_METAL, NULL if unused): register one precompiled
-    // library archive (`bytes`, `len`) with its manifest (`entries`, `n_entries`).
-    // All manifest entries share a single backend library handle for `(dev, bytes, len)`.
+    // library archive (`bytes`, `len`) with its manifest (`entries`, `n_entries`) into the
+    // process-wide precompiled registry. `bytes` MUST remain valid for the lifetime of the
+    // process (e.g. static `@embedFile` storage). All manifest entries share a single backend
+    // library handle per `(dev, bytes, len)`.
     int (*kernel_register_precompiled)(
         void* dev,
         const uint8_t* bytes,
