@@ -2141,10 +2141,21 @@ const Runtime = struct {
         self.med_ring = ConstRingCore.create(&self.ctx, MED_CONST_SLOT_BYTES, MED_CONST_NUM_SLOTS);
         errdefer if (self.med_ring) |mr| mr.deinit(&self.ctx);
         self.shutting_down = .init(false);
-        const memory_default = defaultMemoryLimit(self.ctx.holdContext().allocCeilingBytes());
-        self.memory_limit = .init(memory_default);
-        // MLX's default cache limit is its memory limit (max_pool_size_ = block_limit_).
-        _ = self.pool.setCacheLimit(memory_default);
+        // Report MLX v0.33.0's exact default (`min(1.5 * raw_ws, 0.95 * hw.memsize)`) for
+        // `mlx_set_memory_limit` / `mlx_set_cache_limit` parity (`runtime.limits`), while
+        // `MemoryLedger` and `rt.memory_limit` hard-clamp all allocations to `<= alloc_ceiling` (#1028).
+        const raw_ws = if (self.ctx.dev.facts) |f|
+            (f.workingSetBytes() orelse self.ctx.holdContext().budgetBytes())
+        else
+            self.ctx.holdContext().budgetBytes();
+        const stock_default = defaultMemoryLimit(raw_ws);
+        const effective_default = if (self.ctx.holdContext().ledger) |led| blk: {
+            _ = led.setAllocLimitReturningPrevious(@intCast(stock_default));
+            break :blk std.math.lossyCast(usize, led.effectiveAllocLimitBytes());
+        } else stock_default;
+        self.memory_limit = .init(effective_default);
+        // MLX's default cache limit equals its reported default memory limit (`max_pool_size_ = block_limit_`).
+        _ = self.pool.setCacheLimit(stock_default);
         var stream_ev = try self.ctx.dev.createEvent();
         errdefer stream_ev.deinit();
         if (g_next_stream_rt_id.load(.monotonic) >= RuntimeEpoch.MAX_RT_ID) return ext.Error.UnsupportedOperation;
@@ -6528,10 +6539,20 @@ pub fn mlx_clear_cache() callconv(.c) c_int {
     return 0;
 }
 
-/// Default total GPU memory limit (`#1028`): the hardware `alloc_ceiling` computed by
-/// `DeviceFacts` (`total_memory_bytes - clamp(total / 8, 4 GiB, 32 GiB)` on macOS UMA).
-fn defaultMemoryLimit(alloc_ceiling: u64) usize {
-    return std.math.lossyCast(usize, alloc_ceiling);
+/// MLX v0.33.0's reported default memory limit (`mlx/backend/metal/allocator.cpp:66`):
+/// `min(1.5 * recommended working set, 0.95 * physical memory)`.
+/// Stored as `configured_alloc_limit` / `max_pool_size` for Stock MLX API parity while
+/// `MemoryLedger` hard-clamps effective allocations to `<= alloc_ceiling` (`#1028`).
+fn defaultMemoryLimit(recommended: u64) usize {
+    var limit = 1.5 * @as(f64, @floatFromInt(recommended));
+    if (builtin.os.tag.isDarwin()) {
+        var memsize: u64 = 0;
+        var len: usize = @sizeOf(u64);
+        if (std.c.sysctlbyname("hw.memsize", &memsize, &len, null, 0) == 0) {
+            limit = @min(limit, 0.95 * @as(f64, @floatFromInt(memsize)));
+        }
+    }
+    return std.math.lossyCast(usize, limit);
 }
 
 var g_wired_limit_clamp_warned: std.atomic.Value(bool) = .init(false);
