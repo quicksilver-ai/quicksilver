@@ -826,6 +826,8 @@ pub fn installVersion(
         try fetcher.checkpoint("enospc:runtime-marker");
         try activation.writeFileDurable(allocator, io, marker, record);
         try fetcher.checkpoint("crash:runtime-prepared");
+    } else {
+        try fetcher.checkpoint("enospc:runtime-cold-move");
     }
     const pub_res = gen.publishWithHooks(
         dest,
