@@ -5443,7 +5443,7 @@ test "gpu: #1059 PR B lazy mlx_random_normal_broadcast and mlx_stop_gradient" {
     try case.finish();
 }
 
-test "#1259 mlx_gather: single dispatch for 3-index int64/narrow/strided gathers and safe OOB clamping" {
+test "#1259 mlx_gather: single dispatch for 3-index int64/narrow/strided gathers, and the mixed-index refusal" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
     const ctx = try m.getContext();
@@ -5484,36 +5484,14 @@ test "#1259 mlx_gather: single dispatch for 3-index int64/narrow/strided gathers
     try std.testing.expectEqual(@as(i32, 0), got_narrow[10]);
     try std.testing.expectEqual(@as(i32, 210), got_narrow[15]);
 
-    const oob_i64_host = [_]i64{
-        (@as(i64, 1) << 32) | 2,
-        -(@as(i64, 1) << 32) | 1,
-        std.math.minInt(i64),
-        4,
-        -5,
-        2, // valid control
-    };
-    const oob_u64_host = [_]u64{
-        (@as(u64, 1) << 32) | 3,
-        6,
-        std.math.maxInt(u64),
-        (@as(u64, 1) << 63) | 1,
-        100,
-        3, // valid control
-    };
-    const oob_i64 = (try case.mlxInput("oob_i64", .int64, &.{6}, .{ .layout = .packed_no_contract, .set = .{ .literal_i64 = &oob_i64_host } })).mlx_arr.?;
-    const oob_u64 = (try case.mlxInput("oob_u64", .uint64, &.{6}, .{ .layout = .packed_no_contract, .set = .{ .literal_u64 = &oob_u64_host } })).mlx_arr.?;
-    const vec_oob = m.mlx_vector_array_new_data(&[_]m.mlx_array{ oob_i64, oob_u64 }, 2);
-    defer _ = m.mlx_vector_array_free(vec_oob);
-    var out_oob = m.mlx_array_new();
-    defer _ = m.mlx_array_free(out_oob);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_gather(&out_oob, src, vec_oob, &axes2, 2, &[_]c_int{ 1, 1, 1 }, 3, s));
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_oob));
-    const got_oob = m.mlx_array_data_int32(out_oob).?;
-    // First 5 elements are OOB on both axes -> clamp to (0, 0, 0) = 0; element 5 is valid (2, 3, 0) = 230.
-    for (0..5) |idx_k| {
-        try std.testing.expectEqual(@as(i32, 0), got_oob[idx_k]);
-    }
-    try std.testing.expectEqual(@as(i32, 230), got_oob[5]);
+    // Stock promotes int64 with uint64 to float32 and refuses (ops.cpp:3860).
+    const mix_i64 = (try case.mlxInput("mix_i64", .int64, &.{2}, .{ .layout = .packed_no_contract, .set = .{ .literal_i64 = &.{ 0, 1 } } })).mlx_arr.?;
+    const mix_u64 = (try case.mlxInput("mix_u64", .uint64, &.{2}, .{ .layout = .packed_no_contract, .set = .{ .literal_u64 = &.{ 0, 1 } } })).mlx_arr.?;
+    const vec_mix = m.mlx_vector_array_new_data(&[_]m.mlx_array{ mix_i64, mix_u64 }, 2);
+    defer _ = m.mlx_vector_array_free(vec_mix);
+    var out_mix = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out_mix);
+    try std.testing.expectEqual(@as(c_int, -1), m.mlx_gather(&out_mix, src, vec_mix, &axes2, 2, &[_]c_int{ 1, 1, 1 }, 3, s));
     try case.finish();
 }
 
