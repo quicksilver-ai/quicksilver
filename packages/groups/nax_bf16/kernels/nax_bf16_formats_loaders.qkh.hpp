@@ -7,64 +7,7 @@
 //   - Mxfp4SplitWeightLoader (zero-copy split nibbles [N, K/2] u8/[N, K/8] u32 + scales [N, K/32] u8 UE8M0)
 // Requires `qs_kernel.h` to be concatenated/included before this unit.
 
-// ── Format-specific inline scalar/block decoders (FP8 E4M3FN / GGUF Q4_0 / Q8_0 live in qs_kernel.h) ──
-
-// OCP FP4 E2M1 nibble (bit 3 = sign, bits 0..2 = {0, 0.5, 1, 1.5, 2, 3, 4, 6}) -> f32.
-QS_FUNC QS_FORCEINLINE float qs_fmt_e2m1_to_f32(qs_u8 nib) {
-    const qs_u32 sign = ((qs_u32)(nib & 0x08u)) << 28u;
-    const qs_u32 m = (qs_u32)(nib & 0x07u);
-    qs_u32 mag_bits = 0x00000000u;
-    switch (m) {
-        case 0u: mag_bits = 0x00000000u; break; // 0.0
-        case 1u: mag_bits = 0x3f000000u; break; // 0.5
-        case 2u: mag_bits = 0x3f800000u; break; // 1.0
-        case 3u: mag_bits = 0x3fc00000u; break; // 1.5
-        case 4u: mag_bits = 0x40000000u; break; // 2.0
-        case 5u: mag_bits = 0x40400000u; break; // 3.0
-        case 6u: mag_bits = 0x40800000u; break; // 4.0
-        default: mag_bits = 0x40c00000u; break; // 6.0
-    }
-    return qs_bits_to_f32(sign | mag_bits);
-}
-
-// OCP MXFP4 scaled nibble decoder with exact bit-decode for e8m0 == 0.
-// For e8m0 == 0, ((qs_u32)e8m0 << 23u) yields +0.0f rather than 2^-127 (FP32 subnormal), so
-// e8m0 == 0 must be decoded explicitly: codes 4..7 ({2,3,4,6} * 2^-127) yield normal FP32/BF16
-// values ({2^-126, 1.5*2^-126, 2^-125, 1.5*2^-125}), while codes 1..3 yield FP32 subnormals
-// (as does e8m0 == 1 with code 1 on the multiply path).
-QS_FUNC QS_FORCEINLINE float qs_fmt_mxfp4_scale_nib_f32(qs_u8 nib, qs_u8 e8m0) {
-    if (e8m0 == 255u) {
-        return qs_bits_to_f32(0x7fc00000u);
-    }
-    if (e8m0 == 0u) {
-        const qs_u32 sign = ((qs_u32)(nib & 0x08u)) << 28u;
-        const qs_u32 m = (qs_u32)(nib & 0x07u);
-        qs_u32 mag_bits = 0x00000000u;
-        switch (m) {
-            case 0u: mag_bits = 0x00000000u; break; // 0.0
-            case 1u: mag_bits = 0x00200000u; break; // 0.5 * 2^-127
-            case 2u: mag_bits = 0x00400000u; break; // 1.0 * 2^-127
-            case 3u: mag_bits = 0x00600000u; break; // 1.5 * 2^-127
-            case 4u: mag_bits = 0x00800000u; break; // 2.0 * 2^-127 = 2^-126 (normal)
-            case 5u: mag_bits = 0x00c00000u; break; // 3.0 * 2^-127 = 1.5 * 2^-126 (normal)
-            case 6u: mag_bits = 0x01000000u; break; // 4.0 * 2^-127 = 2^-125 (normal)
-            default: mag_bits = 0x01400000u; break; // 6.0 * 2^-127 = 1.5 * 2^-125 (normal)
-        }
-        return qs_bits_to_f32(sign | mag_bits);
-    }
-    const float scale = qs_bits_to_f32(((qs_u32)e8m0) << 23u);
-    return qs_fmt_e2m1_to_f32(nib) * scale;
-}
-
-// OCP MXFP4 element decoder: 17-byte block (16B interleaved E2M1 pairs [0..15] + u8 e8m0 at [16]).
-QS_FUNC QS_FORCEINLINE float qs_fmt_mxfp4_elem_to_f32(
-    QS_GLOBAL_CONST_PTR(qs_u8) blk_ptr,
-    qs_u32 elem_in_blk
-) {
-    const qs_u8 packed = blk_ptr[elem_in_blk >> 1u];
-    const qs_u8 nib = ((elem_in_blk & 1u) == 0u) ? (qs_u8)(packed & 0x0Fu) : (qs_u8)((packed >> 4u) & 0x0Fu);
-    return qs_fmt_mxfp4_scale_nib_f32(nib, blk_ptr[16u]);
-}
+// ── Format-specific inline scalar/block decoders (FP8 E4M3FN, GGUF Q4_0/Q8_0, OCP MXFP4/E2M1/E8M0 live in qs_kernel.h) ──
 
 namespace qs_hooks {
 
@@ -411,21 +354,12 @@ static QS_DEVICE QS_FORCEINLINE void qs_mxfp4_store_tgp_bf16(
 ) {
     threadgroup bfloat* dst = smB + (size_t)row * (size_t)SMB_STRIDE + (size_t)(half_idx << 4);
     if (valid) {
-        if (e8m0 == 0u || e8m0 == 255u) {
+        const float scale = qs_fmt_e8m0_to_f32(e8m0);
 #pragma clang loop unroll(full)
-            for (int j = 0; j < 8; ++j) {
-                const qs_u8 packed = q[j];
-                dst[j * 2 + 0] = bfloat(qs_fmt_mxfp4_scale_nib_f32((qs_u8)(packed & 0x0Fu), e8m0));
-                dst[j * 2 + 1] = bfloat(qs_fmt_mxfp4_scale_nib_f32((qs_u8)((packed >> 4u) & 0x0Fu), e8m0));
-            }
-        } else {
-            const float scale = qs_bits_to_f32(((qs_u32)e8m0) << 23u);
-#pragma clang loop unroll(full)
-            for (int j = 0; j < 8; ++j) {
-                const qs_u8 packed = q[j];
-                dst[j * 2 + 0] = bfloat(qs_fmt_e2m1_to_f32((qs_u8)(packed & 0x0Fu)) * scale);
-                dst[j * 2 + 1] = bfloat(qs_fmt_e2m1_to_f32((qs_u8)((packed >> 4u) & 0x0Fu)) * scale);
-            }
+        for (int j = 0; j < 8; ++j) {
+            const qs_u8 packed = q[j];
+            dst[j * 2 + 0] = bfloat(qs_fmt_e2m1_to_f32((qs_u8)(packed & 0x0Fu)) * scale);
+            dst[j * 2 + 1] = bfloat(qs_fmt_e2m1_to_f32((qs_u8)((packed >> 4u) & 0x0Fu)) * scale);
         }
     } else {
 #pragma clang loop unroll(full)

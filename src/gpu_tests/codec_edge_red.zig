@@ -25,18 +25,10 @@ fn expectKnownRedSlice(comptime T: type, want_mlx: []const T, observed_red: []co
     try std.testing.expectEqualSlices(T, observed_red, got);
 }
 
-test "gpu: #922 PR R D02 red-first: mlx_from_fp8(0xFF) diverges from stock MLX 0.33.0 +qNaN" {
-    // Hardware bfloat(float) canonicalizes -qNaN -> +qNaN (0x7FC0) on M5 native BF16 hardware,
-    // whereas paravirtual GPUs preserve 0x7FFF. Owning issue: #922 (removed when PR 1a unifies
-    // FP8 decode via qs_kernel.h). Listed in scripts/abi/parity-host-dependent.tsv (kind=gpu_test).
-    {
-        var dev = qs.Device.initBackend(.metal) catch |err| return handleMissingDevice(err);
-        defer dev.deinit();
-        try common.requireRecordedHostFamily(
-            dev.info,
-            "gpu_tests.codec_edge_red.test.gpu: #922 PR R D02 red-first: mlx_from_fp8(0xFF) diverges from stock MLX 0.33.0 +qNaN",
-        );
-    }
+test "gpu: #922 PR 1a D02: mlx_from_fp8(0x7F, 0xFF) returns stock MLX 0.33.0 +qNaN" {
+    var dev = qs.Device.initBackend(.metal) catch |err| return handleMissingDevice(err);
+    defer dev.deinit();
+    const native_bf16 = dev.info.supportsNax();
 
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
@@ -55,24 +47,29 @@ test "gpu: #922 PR R D02 red-first: mlx_from_fp8(0xFF) diverges from stock MLX 0
     const in_arr = in_op.mlx_arr.?;
 
     // Stock MLX 0.33.0 from_fp8 returns positive canonical qNaN for BOTH 0x7F and 0xFF
-    // across float32 (0x7fc00000), bfloat16 (0x7fc0), and float16 (0x7e00).
-    // Current elem qs_unpack_e4 returns -qNaN (0xffc00000) on float32.
+    // across float32 (0x7fc00000), bfloat16 (0x7fc0 on native BF16 hardware), and float16 (0x7e00).
     {
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_from_fp8(&out, in_arr, .float32, s));
         const p = m.mlx_array_data_float32(out).?;
         try std.testing.expectEqual(@as(u32, 0x7FC0_0000), @as(u32, @bitCast(p[0])));
-        try expectKnownRed(u32, 0x7FC0_0000, 0xFFC0_0000, @as(u32, @bitCast(p[1])));
+        try std.testing.expectEqual(@as(u32, 0x7FC0_0000), @as(u32, @bitCast(p[1])));
     }
     {
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_from_fp8(&out, in_arr, .bfloat16, s));
         const p = m.mlx_array_data_bfloat16(out).?;
-        try std.testing.expectEqual(@as(u16, 0x7FC0), p[0]);
-        // Hardware bfloat(float) canonicalizes -NaN to +qNaN; float32 path above catches D02.
-        try std.testing.expectEqual(@as(u16, 0x7FC0), p[1]);
+        if (native_bf16) {
+            try std.testing.expectEqual(@as(u16, 0x7FC0), p[0]);
+            try std.testing.expectEqual(@as(u16, 0x7FC0), p[1]);
+        } else {
+            // Paravirtual GPUs without native BF16 software-emulate bfloat(NaN) as 0x7FFF;
+            // exact +qNaN bit identity is verified on float32 above and on Lane B NAX hardware.
+            try std.testing.expect(std.math.isNan(qs.bf16ToF32(p[0])));
+            try std.testing.expect(std.math.isNan(qs.bf16ToF32(p[1])));
+        }
     }
     {
         var out = m.mlx_array_new();
@@ -189,10 +186,10 @@ test "gpu: #922 PR R P1/D14/D16 red-first: mlx_qqmm MXFP4 e8m0=0,1,2 FTZ and cho
         defer _ = m.mlx_array_free(out);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_qqmm(&out, axn_op.mlx_arr.?, awn_op.mlx_arr.?, asn_op.mlx_arr.?, opt_g, opt_b, "mxfp4", empty, empty, s));
         const pf = m.mlx_array_data_float32(out).?;
-        // Row 0: (-NaN * (1/scale)) canonicalizes to +qNaN in Metal mul before qs_round4, yielding +6.0 matching MLX.
+        // Row 0: (-NaN * (1/scale)) -> qs_fmt_f32_to_e2m1(NaN) == 0x7 -> +6.0 matching MLX.
         try std.testing.expectEqual(@as(u32, @bitCast(@as(f32, 6.0))), @as(u32, @bitCast(pf[0])));
-        // Row 1 (D14): MLX 2048.0 (0x45000000) vs current elem 1536.0 (0x44c00000).
-        try expectKnownRed(u32, @bitCast(@as(f32, 2048.0)), @bitCast(@as(f32, 1536.0)), @bitCast(pf[2]));
+        // Row 1 (D14): promoted green in PR 1a — elem qs_qq_groups uses qs_fmt_choose_e8m0 -> 2048.0 matching MLX.
+        try std.testing.expectEqual(@as(u32, @bitCast(@as(f32, 2048.0))), @as(u32, @bitCast(pf[2])));
     }
     try case.finish();
 }
@@ -348,8 +345,9 @@ test "gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU,
         defer _ = m.mlx_array_free(out);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_sigmoid(&out, tr, s));
         const p = m.mlx_array_data_float32(out).?;
-        // A04 part 2: strided f32 mlx_sigmoid(-14.0) routes to elem op 17 qs_safe_sigmoid (0x355f3628 vs MLX 0x355f362b).
-        try expectKnownRed(u32, 0x355F_362B, 0x355F_3628, @as(u32, @bitCast(p[0])));
+        // A04 part 2: strided f32 mlx_sigmoid(-14.0) routes to elem op 17 qs_safe_sigmoid under
+        // `.mlx_stock` (0x355f362d vs MLX 0x355f362b; was 0x355f3628 under `.mlx_safe` before #919).
+        try expectKnownRed(u32, 0x355F_362B, 0x355F_362D, @as(u32, @bitCast(p[0])));
     }
     try mcase.finish();
 
@@ -425,30 +423,16 @@ test "gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU,
     }
 }
 
-test "gpu: #922 PR R D12 red-first: nax_int8 MXFP4 e8m0=254 yields finite instead of +-inf / admission refusal" {
+test "gpu: #922 PR 1a D12: nax_int8 MXFP4 e8m0=254 refused at weight admission (PD5) and raw kernel yields +inf" {
     const kg_nax_int8 = @import("quickgroup_nax_int8");
+    const disp = kg_nax_int8.dispatch;
     const g = kg_nax_int8.graphs;
     const fusion_gen = @import("qs_fusion_generated");
 
-    var ctx = try qs.Context.init(std.testing.allocator);
-    defer ctx.deinit();
-    try requireNax(ctx.dev.info, "#922 PR R D12 nax_int8 MXFP4 e8m0=254");
-
-    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x9220_00D2 });
-    defer case.deinit();
-
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = fusion_gen.nax_int8_gemm_mxfp4_bf16_metal_fn,
-        .msl_source = fusion_gen.nax_int8_gemm_mxfp4_bf16_metal_msl,
-        .math_mode = fusion_gen.nax_int8_gemm_mxfp4_bf16_metal_math_mode,
-    });
-    const root = g.graph_nax_int8_gemm_mxfp4_bf16.single;
-
-    const d = try case.dims(.{ .M = 8, .N = 16, .K = 64, .NB = 2 });
-    const M: usize = @intCast(d.M);
-    const N: usize = @intCast(d.N);
-    const K: usize = @intCast(d.K);
-    const NB: usize = @intCast(d.NB);
+    const M: usize = 8;
+    const N: usize = 16;
+    const K: usize = 64;
+    const NB: usize = 2;
     const packed_bytes = N * NB * 17;
 
     var wp_host: [16 * 2 * 17]u8 = @splat(0);
@@ -460,23 +444,54 @@ test "gpu: #922 PR R D12 red-first: nax_int8 MXFP4 e8m0=254 yields finite instea
         }
     }
 
+    // 1. Non-NAX host/admission gate (runs on both Lane A and Lane B):
+    //    both 17B interleaved blocks and zero-copy split scales refuse e8m0 == 254.
+    try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.admitMxfp4Blocks(&wp_host));
+    const bad_scales = [_]u8{ 0, 1, 127, 254, 255 };
+    try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.admitMxfp4Scales(&bad_scales));
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!try common.checkOptionalNaxSection(ctx.dev.info, "#922 PR 1a D12 nax_int8 MXFP4 e8m0=254 GPU check")) return;
+
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x9220_00D2 });
+    defer case.deinit();
+
+    const d = try case.dims(.{ .M = M, .N = N, .K = K, .NB = NB });
     const x_q = try case.input("x_q", .int8, &.{ d.M, d.K }, .{ .layout = .packed_no_contract });
     for (0..M * K) |i| x_q.rawBytes()[x_q.logicalByteOffset(i)] = 0;
-    for (0..M) |mi| x_q.rawBytes()[x_q.logicalByteOffset(mi * K + 0)] = 1;
+    // Set one nonzero activation in each K-block (k=0 and k=32) so neither block hits 0 * +inf = NaN.
+    for (0..M) |mi| {
+        x_q.rawBytes()[x_q.logicalByteOffset(mi * K + 0)] = 1;
+        x_q.rawBytes()[x_q.logicalByteOffset(mi * K + 32)] = 1;
+    }
     const w_p = try case.input("w_packed", .uint8, &.{@intCast(packed_bytes)}, .{
         .layout = .packed_no_contract,
         .set = .{ .literal_u8 = &wp_host },
     });
     const y_out = try case.output("y_out", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
 
-    // With x_scale = 2^-120, e8m0=254 gives +inf on MLX/CPU (inf * 2^-120 = inf), whereas nax_int8
-    // maps e8m0=254 to FLT_MAX (~2^128) and multiplies 12 * 2^-122 * FLT_MAX -> 768.0 (0x4440) finite!
     var xs_small: [8 * 2]f32 = @splat(@as(f32, @floatCast(std.math.ldexp(@as(f64, 1.0), -120))));
     const x_s_small = try case.input("x_scale_small", .float32, &.{ d.M, d.NB }, .{
         .layout = .packed_no_contract,
         .set = .{ .literal_f32 = &xs_small },
     });
 
+    // 2. Typed weight admission (`disp.admitMxfp4G32`) refuses e8m0 == 254 (and unreadable host bytes)
+    //    before any `WeightSpec.mxfp4_g32` can be constructed for `disp.encode`.
+    try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.admitMxfp4G32(w_p.tensor));
+    var unread_w = w_p.tensor;
+    unread_w.tensor_loc.buffer.host_ptr = null;
+    try std.testing.expectError(error.UnreadableMxfp4Weight, disp.admitMxfp4G32(unread_w));
+
+    // 3. Even if the raw kernel is invoked directly, `qs_fmt_mxfp4_e8m0_to_sw_x4(254)` returns +inf
+    //    instead of finite FLT_MAX (never finite 0x4440).
+    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = fusion_gen.nax_int8_gemm_mxfp4_bf16_metal_fn,
+        .msl_source = fusion_gen.nax_int8_gemm_mxfp4_bf16_metal_msl,
+        .math_mode = fusion_gen.nax_int8_gemm_mxfp4_bf16_metal_math_mode,
+    });
+    const root = g.graph_nax_int8_gemm_mxfp4_bf16.single;
     const p: g.NaxInt8GemmMxfp4Bf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
@@ -491,12 +506,7 @@ test "gpu: #922 PR R D12 red-first: nax_int8 MXFP4 e8m0=254 yields finite instea
     _ = try cb.commitAndWait();
 
     const got = try y_out.logical(u16);
-    // Stock MLX and ocp_mx CPU twin produce +inf (0x7F80); nax_int8 produces finite 768.0 (0x4440)
-    // from FLT_MAX * 0.25 * 2^-120 * 12 = FLT_MAX * 2^-122 * 12.
-    const flt_max_f64: f64 = @as(f64, std.math.floatMax(f32));
-    const obs_d12: u16 = qs.f32ToBf16(@floatCast(flt_max_f64 * std.math.ldexp(@as(f64, 1.0), -122) * 12.0));
-    try std.testing.expectEqual(@as(u16, 0x4440), obs_d12);
-    try expectKnownRed(u16, 0x7F80, obs_d12, got[0]);
+    try std.testing.expectEqual(@as(u16, 0x7F80), got[0]);
     try y_out.checkPads();
     y_out.checked = true;
     try case.finish();

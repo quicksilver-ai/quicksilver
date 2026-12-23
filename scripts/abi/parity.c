@@ -1465,6 +1465,124 @@ static void f_gather_qmm(const row *r) {
     release(packed); release(scales); release(biases); release(a); release(ids);
     release(pw); release(sw); release(bw);
 }
+static mlx_array make_bf16_hashed_shape(const int *dims,int rank,int seed) {
+    size_t n=1;
+    for(int i=0;i<rank;i++) n*=(size_t)dims[i];
+    uint16_t *data=malloc(n*2);
+    uint32_t key=mix32((uint32_t)seed);
+    for(size_t i=0;i<n;i++) {
+        uint32_t h=mix32((uint32_t)i^key);
+        float v=(1.f+(float)(h&0xffffu)/65536.f)*(float)(1u<<((h>>16)%5u))/8.f;
+        if(h>>31) v=-v;
+        data[i]=bf16_bits(v);
+    }
+    mlx_array x=mlx_array_new_data(data,dims,rank,MLX_BFLOAT16);
+    free(data);
+    return x;
+}
+// Direct packed affine weights/scales/biases (used for large E=256 real-pack shapes without
+// materializing >512 MiB on host, and for b2 where symmetric hashed quantize makes q*s+b exact in bf16).
+// E=0 makes 2-D arrays.
+static void make_packed_affine(int E,int N,int K,int gs,int bits,int seed,
+                               mlx_array *pw,mlx_array *sw,mlx_array *bw) {
+    const int skip=E==0, rank=3-skip;
+    if(skip) E=1;
+    int kw=(K*bits)/32, kg=K/gs;
+    size_t nw=(size_t)E*(size_t)N*(size_t)kw;
+    size_t ng=(size_t)E*(size_t)N*(size_t)kg;
+    uint32_t *wdata=malloc(nw*4);
+    uint16_t *sdata=malloc(ng*2), *bdata=malloc(ng*2);
+    uint32_t kw_key=mix32((uint32_t)seed), ks_key=mix32((uint32_t)seed^0x9e3779b9u), kb_key=mix32((uint32_t)seed^0x85ebca6bu);
+    for(size_t i=0;i<nw;i++) wdata[i]=mix32((uint32_t)i^kw_key);
+    for(size_t i=0;i<ng;i++) {
+        uint32_t hs=mix32((uint32_t)i^ks_key), hb=mix32((uint32_t)i^kb_key);
+        float sv=(0.05f+(float)(hs&0xfffu)/8192.f)*(float)(1u<<((hs>>12)%3u));
+        float bv=((float)(hb&0xfffu)/4096.f - 0.5f)*0.5f;
+        sdata[i]=bf16_bits(sv);
+        bdata[i]=bf16_bits(bv);
+    }
+    *pw=mlx_array_new_data(wdata,(int[]){E,N,kw}+skip,rank,MLX_UINT32);
+    *sw=mlx_array_new_data(sdata,(int[]){E,N,kg}+skip,rank,MLX_BFLOAT16);
+    *bw=mlx_array_new_data(bdata,(int[]){E,N,kg}+skip,rank,MLX_BFLOAT16);
+    free(wdata); free(sdata); free(bdata);
+}
+// Sorted/route-boundary bf16 affine gather_qmm cases (#579 slice 3):
+// shape = Bx1xK (x), seeds = (w_seed, x_seed), param selects the exact (E, N, gs, sorted, counts) case.
+static void f_gather_qmm_sorted(const row *r) {
+    static const int canary_counts[8]={70,0,5,33,64,17,140,11};
+    static const int bm64_counts[8]={0,1,129,0,64,15,290,61};
+    static const int ak_counts[8]={0,1,12,0,15,1,7,4};
+    static const int small_counts[8]={0,1,9,0,11,1,6,4};
+    static const int below_counts[16]={0,1,7,0,5,1,0,8,4,0,6,1,9,0,3,3};
+    note_input(r,r->dt);
+    int B=r->dims[0], K=r->dims[2];
+    int E=8, N=128, gs=64, bits=4;
+    bool sorted=true, direct_pack=false;
+    uint32_t *ids=malloc((size_t)B*sizeof(uint32_t));
+    int pos=0;
+    switch(r->param) {
+        case 1: E=8; N=96;  gs=64; for(int e=0;e<8;e++) for(int i=0;i<canary_counts[e];i++) ids[pos++]=(uint32_t)e; break;
+        case 2: E=8; N=1024; gs=64; for(int e=0;e<8;e++) for(int i=0;i<bm64_counts[e];i++) ids[pos++]=(uint32_t)e; break;
+        case 3: E=8; N=2048; gs=64; for(int e=0;e<8;e++) for(int i=0;i<bm64_counts[e];i++) ids[pos++]=(uint32_t)e; break;
+        case 4: // Real-pack gate+up: E=256, N=1024, K=2048, M=1056 (uneven ascending with empty & 1-row experts)
+        case 5: // Real-pack down:    E=256, N=2048, K=512,  M=1056
+            E=256; N=(r->param==4 ? 1024 : 2048); gs=64; direct_pack=true;
+            for(int e=0;e<256;e++) {
+                int cnt=(e%4==0)?0:((e%4==1)?1:((e%4==2)?4:11)); // sum over 64 quads = 64*(0+1+4+11) = 1024; add 32 to e=7
+                if(e==7) cnt+=32;
+                for(int i=0;i<cnt;i++) ids[pos++]=(uint32_t)e;
+            }
+            break;
+        case 6: E=8; N=96;  gs=32; for(int e=0;e<8;e++) for(int i=0;i<ak_counts[e];i++) ids[pos++]=(uint32_t)e; break;
+        case 7: E=8; N=128; gs=64; sorted=true;  for(int e=0;e<8;e++) for(int i=0;i<small_counts[e];i++) ids[pos++]=(uint32_t)e; break;
+        case 8: E=8; N=128; gs=64; sorted=false; for(int e=0;e<8;e++) for(int i=0;i<small_counts[e];i++) ids[pos++]=(uint32_t)e; break;
+        case 9: E=16; N=128; gs=64; sorted=true; for(int e=0;e<16;e++) for(int i=0;i<below_counts[e];i++) ids[pos++]=(uint32_t)e; break;
+        case 10: E=8; N=128; gs=64;  bits=2; direct_pack=true; for(int e=0;e<8;e++) for(int i=0;i<canary_counts[e];i++) ids[pos++]=(uint32_t)e; break;
+        case 11: E=8; N=128; gs=64;  bits=3; for(int e=0;e<8;e++) for(int i=0;i<canary_counts[e];i++) ids[pos++]=(uint32_t)e; break;
+        case 12: E=8; N=128; gs=64;  bits=5; for(int e=0;e<8;e++) for(int i=0;i<canary_counts[e];i++) ids[pos++]=(uint32_t)e; break;
+        case 13: E=8; N=128; gs=64;  bits=6; for(int e=0;e<8;e++) for(int i=0;i<canary_counts[e];i++) ids[pos++]=(uint32_t)e; break;
+        case 14: E=8; N=128; gs=64;  bits=8; for(int e=0;e<8;e++) for(int i=0;i<canary_counts[e];i++) ids[pos++]=(uint32_t)e; break;
+        case 15: E=8; N=128; gs=128; bits=4; for(int e=0;e<8;e++) for(int i=0;i<canary_counts[e];i++) ids[pos++]=(uint32_t)e; break;
+        default: fprintf(stderr,"bad gather_qmm_sorted param %d\n",r->param); exit(3);
+    }
+    if(pos!=B) { fprintf(stderr,"gather_qmm_sorted count mismatch %d != %d\n",pos,B); exit(3); }
+    mlx_array x=make_bf16_hashed_shape(r->dims,r->rank,r->seeds[1]);
+    mlx_array idx=mlx_array_new_data(ids,&B,1,MLX_UINT32);
+    free(ids);
+    mlx_array pw,sw,bw;
+    mlx_optional_int ogs={gs,true};
+    mlx_optional_int obits={bits,true};
+    if(direct_pack) {
+        make_packed_affine(E,N,K,gs,bits,r->seeds[0],&pw,&sw,&bw);
+    } else {
+        mlx_array w=make_bf16_hashed_shape((int[]){E,N,K},3,r->seeds[0]);
+        quantize_w(w,ogs,obits,&pw,&sw,&bw);
+    }
+    RUN(mlx_gather_qmm(&y,x,pw,sw,bw,none,idx,true,ogs,obits,"affine",none,sorted,s));
+    release(x); release(idx); release(pw); release(sw); release(bw);
+}
+// bf16 affine quantized_matmul: dims = M,K; param = N*1000 + group size; seeds = w,x.
+// skip = elements of x's buffer before its first one, so x is a contiguous view at a byte offset.
+static void qmm_bf16_form(const row *r,int bits,int skip) {
+    int N=r->param/1000, gs=r->param%1000, M=r->dims[0], K=r->dims[1];
+    note_input(r,r->dt);
+    mlx_array x,pw,sw,bw;
+    if(skip==0) x=make_bf16_hashed_shape((int[]){1,M,K},3,r->seeds[1]);
+    else {
+        mlx_array flat=make_bf16_hashed_shape((int[]){M*K+skip},1,r->seeds[1]),view=mlx_array_new();
+        x=mlx_array_new();
+        OK(mlx_slice(&view,flat,(int[]){skip},1,(int[]){M*K+skip},1,(int[]){1},1,s));
+        OK(mlx_reshape(&x,view,(int[]){1,M,K},3,s));
+        release(flat); release(view);
+    }
+    mlx_optional_int ogs={gs,true},ob={bits,true};
+    make_packed_affine(0,N,r->dims[1],gs,bits,r->seeds[0],&pw,&sw,&bw);
+    RUN(mlx_quantized_matmul(&y,x,pw,sw,bw,true,ogs,ob,"affine",s));
+    release(x); release(pw); release(sw); release(bw);
+}
+static void f_qmm_b6(const row *r) { qmm_bf16_form(r,6,0); }
+static void f_qmm_b8(const row *r) { qmm_bf16_form(r,8,0); }
+static void f_qmm_b8_offset(const row *r) { qmm_bf16_form(r,8,1); }
 static void f_dequantize(const row *r) {
     mlx_array packed,scales,biases;
     quantize(r,&packed,&scales,&biases);

@@ -15,6 +15,7 @@ const Error = types.Error;
 const Tensor = types.Tensor;
 const Device = device.Device;
 const MathOrder = types.MathOrder;
+const MathCaller = types.MathCaller;
 const Pipeline = device.Pipeline;
 const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
@@ -76,18 +77,21 @@ comptime {
 
 const ceilDiv = types.ceilDiv;
 
-fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {
-    const bundle: KernelBundle = .{
+pub fn bundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) KernelBundle {
+    return .{
         .fn_name_z = fn_name_z,
         .msl_source = SOURCE,
-        .math_mode = if (order == .mlx) .precise else .fast,
+        .math_mode = types.resolveMode(caller, order, .fast, .precise),
     };
-    return cache.getOrCompileBundle(dev, bundle);
+}
+
+fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Error!Pipeline {
+    return cache.getOrCompileBundle(dev, bundle(fn_name_z, order, caller));
 }
 
 pub fn getPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {
     if (comptime !@import("builtin").is_test) @compileError("getPsoForTest is test-only");
-    return getPso(dev, cache, fn_name_z, order);
+    return getPso(dev, cache, fn_name_z, order, .native);
 }
 
 /// Matches upstream `scaled_dot_product_attention.cpp:1024,1041-1043`:
@@ -208,6 +212,7 @@ fn fullSdpaMlxNaxImpl(
     is_causal: bool,
     ql_off: i32,
     order: MathOrder,
+    caller: MathCaller,
 ) Error!void {
     const bq: u32 = 64;
     const bk: u32 = 32;
@@ -255,7 +260,7 @@ fn fullSdpaMlxNaxImpl(
     const wm: u32 = 4;
     const wn: u32 = if (dims.D == 256) 2 else 1;
 
-    const pso = try getPso(dev, cache, fn_name_z, order);
+    const pso = try getPso(dev, cache, fn_name_z, order, caller);
     try enc.bindPipeline(t, pso);
     try enc.setTensorReadOnly(q, 0);
     try enc.setTensorReadOnly(k, 1);
@@ -428,11 +433,12 @@ fn dispatchFullSdpaNaxMetal(
     is_causal: bool,
     val: op_contract.Validated(FullSdpaNaxRoute, FullSdpaNaxDims),
     order: MathOrder,
+    caller: MathCaller,
 ) Error!void {
     const d = val.dims.sdpa;
     if (!supportsFullNax(d.D)) return Error.UnsupportedOperation;
     if (d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0) return;
-    return fullSdpaMlxNaxImpl(dev, cache, enc, val.ticket(), d, q, k, v, o, scale, is_causal, val.dims.ql_off, order);
+    return fullSdpaMlxNaxImpl(dev, cache, enc, val.ticket(), d, q, k, v, o, scale, is_causal, val.dims.ql_off, order, caller);
 }
 
 /// Full Self-Attention NAX (`attention_nax_dsplit` for D=256; `attention_nax` for D=128, D=64)
@@ -451,6 +457,23 @@ pub fn fullSdpaMlxNaxWithOffset(
     causal_offset: u32,
     order: MathOrder,
 ) Error!void {
+    return fullSdpaMlxNaxWithOffsetCaller(dev, cache, enc, q, k, v, o, scale, is_causal, causal_offset, order, .native);
+}
+
+pub fn fullSdpaMlxNaxWithOffsetCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    o: Tensor,
+    scale: f32,
+    is_causal: bool,
+    causal_offset: u32,
+    order: MathOrder,
+    caller: MathCaller,
+) Error!void {
     const r = try mlxNaxSdpaRoute(dev);
     const facts: op_contract.Facts(FullSdpaNaxArg) = .init(.{
         .q = q.facts(),
@@ -460,7 +483,7 @@ pub fn fullSdpaMlxNaxWithOffset(
     });
     const val = try op_contract.validate(&full_sdpa_nax_contract, r, &facts, causal_offset);
     switch (val.route) {
-        .metal_nax => try dispatchFullSdpaNaxMetal(dev, cache, enc, q, k, v, o, scale, is_causal, val, order),
+        .metal_nax => try dispatchFullSdpaNaxMetal(dev, cache, enc, q, k, v, o, scale, is_causal, val, order, caller),
     }
 }
 
@@ -479,6 +502,22 @@ pub fn fullSdpaMlxNax(
     is_causal: bool,
     order: MathOrder,
 ) Error!void {
+    return fullSdpaMlxNaxWithCaller(dev, cache, enc, q, k, v, o, scale, is_causal, order, .native);
+}
+
+fn fullSdpaMlxNaxWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    o: Tensor,
+    scale: f32,
+    is_causal: bool,
+    order: MathOrder,
+    caller: MathCaller,
+) Error!void {
     const r = try mlxNaxSdpaRoute(dev);
     const facts: op_contract.Facts(FullSdpaNaxArg) = .init(.{
         .q = q.facts(),
@@ -488,7 +527,7 @@ pub fn fullSdpaMlxNax(
     });
     const val = try op_contract.validate(&full_sdpa_nax_right_aligned_contract, r, &facts, {});
     switch (val.route) {
-        .metal_nax => try dispatchFullSdpaNaxMetal(dev, cache, enc, q, k, v, o, scale, is_causal, val, order),
+        .metal_nax => try dispatchFullSdpaNaxMetal(dev, cache, enc, q, k, v, o, scale, is_causal, val, order, caller),
     }
 }
 
@@ -672,6 +711,7 @@ fn dispatchSplitSdpaNaxMetal(
     is_causal: bool,
     val: op_contract.Validated(SplitSdpaNaxRoute, SplitSdpaNaxDims),
     order: MathOrder,
+    caller: MathCaller,
 ) Error!void {
     const dims = val.dims.sdpa;
     if (!supportsFullNax(dims.D)) return Error.UnsupportedOperation;
@@ -726,7 +766,7 @@ fn dispatchSplitSdpaNaxMetal(
     const wn: u32 = if (dims.D == 256) 2 else 1;
 
     const ticket = val.ticket();
-    const pso1 = try getPso(dev, cache, split_fn_z, order);
+    const pso1 = try getPso(dev, cache, split_fn_z, order, caller);
     try enc.bindPipeline(ticket, pso1);
     try enc.setTensorReadOnly(q, 0);
     try enc.setTensorReadOnly(k, 1);
@@ -746,7 +786,7 @@ fn dispatchSplitSdpaNaxMetal(
         .blocks = @intCast(val.dims.blocks),
         .out_strides = .{ o.strides[0], o.strides[1], o.strides[2] },
     };
-    const pso2 = try getPso(dev, cache, reduce_fn_z, order);
+    const pso2 = try getPso(dev, cache, reduce_fn_z, order, caller);
     try enc.bindPipeline(ticket, pso2);
     try enc.setTensorReadOnly(partials, 0);
     try enc.setTensorReadOnly(sums, 1);
@@ -777,6 +817,25 @@ pub fn splitSdpaMlxNax(
     is_causal: bool,
     order: MathOrder,
 ) Error!void {
+    return splitSdpaMlxNaxWithCaller(dev, cache, enc, q, k, v, partials, sums, maxs, o, scale, is_causal, order, .native);
+}
+
+pub fn splitSdpaMlxNaxWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    partials: Tensor,
+    sums: Tensor,
+    maxs: Tensor,
+    o: Tensor,
+    scale: f32,
+    is_causal: bool,
+    order: MathOrder,
+    caller: MathCaller,
+) Error!void {
     const r = try splitSdpaNaxRoute(dev);
     const facts: op_contract.Facts(SplitSdpaNaxArg) = .init(.{
         .q = q.facts(),
@@ -789,6 +848,16 @@ pub fn splitSdpaMlxNax(
     });
     const val = try op_contract.validate(&split_sdpa_nax_contract, r, &facts, dev.info);
     switch (val.route) {
-        .metal_nax => try dispatchSplitSdpaNaxMetal(dev, cache, enc, q, k, v, partials, sums, maxs, o, scale, is_causal, val, order),
+        .metal_nax => try dispatchSplitSdpaNaxMetal(dev, cache, enc, q, k, v, partials, sums, maxs, o, scale, is_causal, val, order, caller),
     }
 }
+
+/// `mlx_*` C-ABI entrypoints selecting `.mlx_stock` via `MathCaller.mlx_abi` (`#562` D1 / `#919`).
+pub const mlx_abi = struct {
+    pub fn fullSdpaMlxNax(dev: Device, cache: *PipelineCache, enc: *Encoder, q: Tensor, k: Tensor, v: Tensor, o: Tensor, scale: f32, is_causal: bool, order: MathOrder) Error!void {
+        return fullSdpaMlxNaxWithCaller(dev, cache, enc, q, k, v, o, scale, is_causal, order, .mlx_abi);
+    }
+    pub fn splitSdpaMlxNax(dev: Device, cache: *PipelineCache, enc: *Encoder, q: Tensor, k: Tensor, v: Tensor, partials: Tensor, sums: Tensor, maxs: Tensor, o: Tensor, scale: f32, is_causal: bool, order: MathOrder) Error!void {
+        return splitSdpaMlxNaxWithCaller(dev, cache, enc, q, k, v, partials, sums, maxs, o, scale, is_causal, order, .mlx_abi);
+    }
+};

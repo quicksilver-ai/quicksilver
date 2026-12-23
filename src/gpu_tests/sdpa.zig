@@ -1783,15 +1783,9 @@ fn expectSdpaOwnerMatchesMlx(
     const q = try case.input("q", .bfloat16, &.{ B, HQ, SQ, D }, .{ .layout = LS.fromContract(C, .q, route0) });
     const k = try case.input("k", .bfloat16, &.{ B, HKV, SK, D }, .{ .layout = LS.fromContract(C, .k, route0) });
     const v = try case.input("v", .bfloat16, &.{ B, HKV, SK, D }, .{ .layout = LS.fromContract(C, .v, route0) });
-
-    const q_dims = [_]c_int{ B, HQ, SQ, D };
-    const kv_dims = [_]c_int{ B, HKV, SK, D };
-    const qa = m.mlx_array_new_data((try q.logical(u16)).ptr, &q_dims, 4, .bfloat16);
-    defer _ = m.mlx_array_free(qa);
-    const ka = m.mlx_array_new_data((try k.logical(u16)).ptr, &kv_dims, 4, .bfloat16);
-    defer _ = m.mlx_array_free(ka);
-    const va = m.mlx_array_new_data((try v.logical(u16)).ptr, &kv_dims, 4, .bfloat16);
-    defer _ = m.mlx_array_free(va);
+    const qa = (try case.mlxInput("qa", .bfloat16, &.{ B, HQ, SQ, D }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = try q.logical(u16) } })).mlx_arr.?;
+    const ka = (try case.mlxInput("ka", .bfloat16, &.{ B, HKV, SK, D }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = try k.logical(u16) } })).mlx_arr.?;
+    const va = (try case.mlxInput("va", .bfloat16, &.{ B, HKV, SK, D }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = try v.logical(u16) } })).mlx_arr.?;
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
 
     for (causal_modes) |causal| {
@@ -1818,7 +1812,7 @@ fn expectSdpaOwnerMatchesMlx(
         {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            try qs.ops.sdpaMlxBf16(ctx.dev, &ctx.pipelines, &enc, kernel, q.tensor, k.tensor, v.tensor, scratch_buf[0..scratch_plan.len], out.tensor, scale, causal, qs.mlx.abi_order);
+            try qs.ops.mlx_abi.sdpaMlxBf16(ctx.dev, &ctx.pipelines, &enc, kernel, q.tensor, k.tensor, v.tensor, scratch_buf[0..scratch_plan.len], out.tensor, scale, causal, qs.mlx.abi_order);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1938,19 +1932,14 @@ test "gpu: #562 #1302 ops.sdpaMlxBf16 is bit-identical to mlx_fast_scaled_dot_pr
             try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, k_str.tensor, k_c.tensor);
             try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, v_str.tensor, v_c.tensor);
             enc.memoryBarrierBuffers();
-            try qs.ops.sdpaMlxBf16(ctx.dev, &ctx.pipelines, &enc, kernel, q.tensor, k_c.tensor, v_c.tensor, scratch_buf[0..scratch_plan.len], out.tensor, scale, true, qs.mlx.abi_order);
+            try qs.ops.mlx_abi.sdpaMlxBf16(ctx.dev, &ctx.pipelines, &enc, kernel, q.tensor, k_c.tensor, v_c.tensor, scratch_buf[0..scratch_plan.len], out.tensor, scale, true, qs.mlx.abi_order);
             enc.end();
             _ = try cb.commitAndWait();
         }
         const m = qs.mlx;
-        const q_dims = [_]c_int{ d.B, d.HQ, d.SQ, 256 };
-        const kv_dims = [_]c_int{ d.B, d.HKV, d.SK, 256 };
-        const qa = m.mlx_array_new_data((try q.logical(u16)).ptr, &q_dims, 4, .bfloat16);
-        defer _ = m.mlx_array_free(qa);
-        const ka = m.mlx_array_new_data((try k_str.logical(u16)).ptr, &kv_dims, 4, .bfloat16);
-        defer _ = m.mlx_array_free(ka);
-        const va = m.mlx_array_new_data((try v_str.logical(u16)).ptr, &kv_dims, 4, .bfloat16);
-        defer _ = m.mlx_array_free(va);
+        const qa = (try case.mlxInput("qa", .bfloat16, &.{ d.B, d.HQ, d.SQ, 256 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = try q.logical(u16) } })).mlx_arr.?;
+        const ka = (try case.mlxInput("ka", .bfloat16, &.{ d.B, d.HKV, d.SK, 256 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = try k_str.logical(u16) } })).mlx_arr.?;
+        const va = (try case.mlxInput("va", .bfloat16, &.{ d.B, d.HKV, d.SK, 256 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = try v_str.logical(u16) } })).mlx_arr.?;
         var res = m.mlx_array_new();
         defer _ = m.mlx_array_free(res);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&res, qa, ka, va, scale, "causal", m.mlx_array_new(), m.mlx_array_new(), false, s));

@@ -27,7 +27,7 @@
 
 const std = @import("std");
 const lifecycle = @import("qslifecycle");
-const restore_point = @import("quickcache").restore_point;
+const restore_point = @import("restore_point.zig");
 
 const Allocator = std.mem.Allocator;
 pub const Handle = lifecycle.Handle;
