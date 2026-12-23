@@ -13,7 +13,7 @@ if [ ! -x "$QPK_BIN" ]; then
 fi
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-tag-qpk.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT
+trap 'chmod -R u+rwx "$TMP" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 
 PASS=0
 FAIL=0
@@ -243,7 +243,7 @@ libs:
     rev: "5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8"
 YAML
 cat > "$R_VAL/quickpack.lock" <<'YAML'
-version: 4
+version: 5
 sections:
   metal/macos/arm64:
     backend: metal
@@ -258,7 +258,7 @@ sections:
         base_identity_sha256: "qpk-base-inputs-v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         commit: 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8
         install_path: .quickpack/libs/dep1
-        sha256: sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        prepared_sha256: sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         edges:
           - from: "root:pkg-a"
             want: "rev:5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8"

@@ -256,7 +256,7 @@ pub const rows = [_]Row{
                 .remover = "none: lookup directory open helper",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/lookup.zig", .decl = "readLockfileV4" },
+                .site = .{ .path = "packages/quickpack/src/lookup.zig", .decl = "readLockfileV5" },
                 .name = "NotInstalled",
                 .count = 1,
                 .reason = "maps store.OpenError.NotInstalled on quickpack.lock to LookupError.LockfileMissing",
@@ -936,7 +936,7 @@ pub const rows = [_]Row{
                 .remover = "none: resolver candidate filter",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "hashTreeFd" },
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "hashTreeFdMode" },
                 .name = "catch",
                 .count = 2,
                 .reason = "fixed-size octal mode stack buffer bufPrint cannot overflow for masked mode bits",

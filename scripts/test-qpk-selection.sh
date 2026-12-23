@@ -6,7 +6,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 source "$root/scripts/ci/test-lib.sh"
 qpk=$PWD/zig-out/bin/qpk
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'chmod -R u+rwx "$tmp" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 cd "$tmp"
 mkdir -p upstream/src/core upstream/tests
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
@@ -2342,7 +2342,7 @@ for args in "install" "install --frozen" "install --offline" "verify"; do
   grep -q "qpk lock" v2fail.log
 done
 "$qpk" lock
-grep -q '^version: 4$' quickpack.lock
+grep -q '^version: 5$' quickpack.lock
 grep -Fq "commit: $g2x_v130_sha" quickpack.lock
 test "$(cat .quickpack/libs/x/data.txt)" = v1.3.0
 "$qpk" install --frozen
@@ -2557,7 +2557,7 @@ assert pkg_m, tampered
 pkgs_canon = ("packages:\n" + "\n".join(line[4:] for line in pkg_m.group(1).splitlines()) + "\n").encode()
 h = hashlib.sha256()
 recipes = hashlib.sha256(b"").digest()
-for field in (b"qpk-resolution-v4", proj, sec_key, b"no-build", recipes, pkgs_canon):
+for field in (b"qpk-resolution-v5", proj, sec_key, b"no-build", recipes, pkgs_canon):
     h.update(struct.pack("<Q", len(field)))
     h.update(field)
 new_res = h.hexdigest()

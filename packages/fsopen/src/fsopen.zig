@@ -188,6 +188,7 @@ pub const SyncMethod = enum {
 
 const c_sys = struct {
     extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
+    extern "c" fn flock(fd: c_int, operation: c_int) c_int;
     extern "c" fn fsync(fd: c_int) c_int;
     extern "c" fn fchmod(fd: c_int, mode: std.c.mode_t) c_int;
     extern "c" fn fchmodat(dirfd: c_int, pathname: [*:0]const u8, mode: std.c.mode_t, flags: c_int) c_int;
@@ -201,6 +202,21 @@ const c_sys = struct {
     extern "c" fn umask(mask: std.c.mode_t) std.c.mode_t;
     extern "c" fn getpid() c_int;
 };
+
+const darwin_sys = if (builtin.os.tag == .macos) struct {
+    extern "c" fn renameatx_np(fromfd: c_int, from: [*:0]const u8, tofd: c_int, to: [*:0]const u8, flags: c_uint) c_int;
+    extern "c" fn clonefileat(src_dirfd: c_int, src: [*:0]const u8, dst_dirfd: c_int, dst: [*:0]const u8, flags: c_uint) c_int;
+    const RENAME_EXCL: c_uint = 4;
+    const CLONE_NOFOLLOW: c_uint = 1;
+} else struct {};
+
+const LOCK_SH: c_int = 1;
+const LOCK_EX: c_int = 2;
+const LOCK_NB: c_int = 4;
+const LOCK_UN: c_int = 8;
+const LINUX_RENAME_NOREPLACE: usize = 1;
+const LINUX_FICLONE: usize = 0x40049409;
+const MAX_TREE_DEPTH: usize = 64;
 
 const AT_REMOVEDIR: c_int = if (builtin.os.tag == .linux) std.os.linux.AT.REMOVEDIR else std.c.AT.REMOVEDIR;
 
@@ -1462,4 +1478,513 @@ pub fn isExecutableFile(allocator: Allocator, path: []const u8) bool {
     if (std.c.access(path_z.ptr, std.c.X_OK) != 0) return false;
     const st = statFollow(allocator, CWD, path) catch return false;
     return st.kind == .file;
+}
+
+pub const LockMode = enum {
+    shared,
+    exclusive,
+    try_exclusive,
+};
+
+/// Advisory `flock(2)` guard anchored to an open regular file descriptor.
+pub const FileLock = struct {
+    fd: Fd,
+
+    pub fn release(self: *FileLock) void {
+        if (self.fd >= 0) {
+            _ = c_sys.flock(self.fd, LOCK_UN);
+            _ = std.c.close(self.fd);
+            self.fd = -1;
+        }
+    }
+};
+
+/// Opens (or creates `0o600`) single-component lock file `name` under `dir_fd` with
+/// `O_NOFOLLOW | O_CLOEXEC` and acquires an advisory `flock(2)`.
+/// Returns `null` ONLY for `.try_exclusive` when another holder holds a conflicting lock.
+pub fn openAndLockAt(allocator: Allocator, dir_fd: Fd, name: []const u8, mode: LockMode) Error!?FileLock {
+    if (!isSafePathComponent(name)) return Error.PathEscape;
+    const name_z = try allocator.dupeSentinel(u8, name, 0);
+    defer allocator.free(name_z);
+    const fd = std.posix.openatZ(dir_fd, name_z.ptr, .{
+        .ACCMODE = .RDWR,
+        .CREAT = true,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
+    }, 0o600) catch |err| return mapPosixOpenErr(err);
+    errdefer _ = std.c.close(fd);
+
+    const st = try fstatFd(fd);
+    if (st.kind != .file) return Error.NotRegular;
+
+    const op: c_int = switch (mode) {
+        .shared => LOCK_SH,
+        .exclusive => LOCK_EX,
+        .try_exclusive => LOCK_EX | LOCK_NB,
+    };
+    while (true) {
+        const rc = c_sys.flock(fd, op);
+        if (rc == 0) return FileLock{ .fd = fd };
+        const e = std.posix.errno(rc);
+        if (e == .INTR) continue;
+        if (mode == .try_exclusive and e == .AGAIN) {
+            _ = std.c.close(fd);
+            return null;
+        }
+        return mapErrno(e);
+    }
+}
+
+pub const RenameExclOutcome = enum {
+    renamed,
+    already_exists,
+};
+
+/// Atomically renames single-component `old_name` (under `old_dir_fd`) to `new_name`
+/// (under `new_dir_fd`) ONLY if `new_name` does not already exist:
+/// - macOS: `renameatx_np(..., RENAME_EXCL)`
+/// - Linux: `renameat2(..., RENAME_NOREPLACE)`
+/// Returns `.already_exists` on `EEXIST` without touching the existing destination.
+pub fn renameExclusiveAtZ(
+    old_dir_fd: Fd,
+    old_name: [:0]const u8,
+    new_dir_fd: Fd,
+    new_name: [:0]const u8,
+) Error!RenameExclOutcome {
+    if (!isSafePathComponent(old_name) or !isSafePathComponent(new_name)) return Error.PathEscape;
+    switch (builtin.os.tag) {
+        .macos => {
+            const rc = darwin_sys.renameatx_np(old_dir_fd, old_name.ptr, new_dir_fd, new_name.ptr, darwin_sys.RENAME_EXCL);
+            if (rc == 0) return .renamed;
+            const e = std.posix.errno(rc);
+            if (e == .EXIST) return .already_exists;
+            return mapErrno(e);
+        },
+        .linux => {
+            const old_u: usize = @bitCast(@as(isize, old_dir_fd));
+            const new_u: usize = @bitCast(@as(isize, new_dir_fd));
+            const rc = std.os.linux.syscall5(
+                .renameat2,
+                old_u,
+                @intFromPtr(old_name.ptr),
+                new_u,
+                @intFromPtr(new_name.ptr),
+                LINUX_RENAME_NOREPLACE,
+            );
+            const e = std.os.linux.errno(rc);
+            if (e == .SUCCESS) return .renamed;
+            if (e == .EXIST) return .already_exists;
+            return mapErrno(e);
+        },
+        else => return Error.Io,
+    }
+}
+
+/// Creates a single-component child directory under `dir_fd` with `mode` and opens it with `O_NOFOLLOW`.
+pub fn createAndOpenDirAt(allocator: Allocator, dir_fd: Fd, name: []const u8, mode: u32) Error!Dir {
+    if (!isSafePathComponent(name)) return Error.PathEscape;
+    const name_z = try allocator.dupeSentinel(u8, name, 0);
+    defer allocator.free(name_z);
+    const rc = c_sys.mkdirat(dir_fd, name_z.ptr, @intCast(mode));
+    if (rc != 0) {
+        const e = std.posix.errno(rc);
+        if (e != .EXIST) return mapErrno(e);
+    }
+    const fd = std.posix.openatZ(dir_fd, name_z.ptr, DIR_NOFOLLOW_FLAGS, 0) catch |err| return mapPosixOpenErr(err);
+    return Dir{ .fd = fd };
+}
+
+pub const CloneMode = enum {
+    clonefile,
+    ficlone,
+    copy,
+
+    pub fn label(self: CloneMode) []const u8 {
+        return switch (self) {
+            .clonefile => "clonefile",
+            .ficlone => "ficlone",
+            .copy => "copy",
+        };
+    }
+};
+
+pub const CloneOptions = struct {
+    /// Forces the handle-based regular-file copy fallback (used by tests to verify fallback parity).
+    force_copy_fallback: bool = false,
+    /// When true, recreates relative symlinks verbatim via `symlinkat` (still refusing absolute targets).
+    preserve_relative_symlinks: bool = false,
+};
+
+fn copyFileHandleStream(src_fd: Fd, dst_fd: Fd) Error!void {
+    var buf: [64 * 1024]u8 = undefined;
+    while (true) {
+        const n_rc = std.c.read(src_fd, &buf, buf.len);
+        if (n_rc == 0) return;
+        if (n_rc < 0) {
+            const e = std.posix.errno(n_rc);
+            if (e == .INTR) continue;
+            return mapErrno(e);
+        }
+        const n: usize = @intCast(n_rc);
+        var off: usize = 0;
+        while (off < n) {
+            const w_rc = std.c.write(dst_fd, buf[off..n].ptr, n - off);
+            if (w_rc < 0) {
+                const e = std.posix.errno(w_rc);
+                if (e == .INTR) continue;
+                return mapErrno(e);
+            }
+            if (w_rc == 0) return Error.Io;
+            off += @intCast(w_rc);
+        }
+    }
+}
+
+fn cloneOrCopyFileAt(
+    src_dir_fd: Fd,
+    dst_dir_fd: Fd,
+    name_z: [:0]const u8,
+    src_mode: u32,
+    opts: CloneOptions,
+) Error!CloneMode {
+    // Preserve group/other/exec permission bits (masked to `0o7757`, matching `sha256-tree-v2`)
+    // while ensuring owner read+write (`0o600`) so cloned project files remain writable and
+    // retain exact mode parity across `0o600`, `0o644`, `0o700`, `0o755`, etc.
+    const writable_mode: u32 = ((src_mode & 0o7757) | 0o600) & 0o7757;
+
+    if (!opts.force_copy_fallback and builtin.os.tag == .macos) {
+        const rc = darwin_sys.clonefileat(src_dir_fd, name_z.ptr, dst_dir_fd, name_z.ptr, darwin_sys.CLONE_NOFOLLOW);
+        if (rc == 0) {
+            const ch_rc = c_sys.fchmodat(dst_dir_fd, name_z.ptr, @intCast(writable_mode), std.c.AT.SYMLINK_NOFOLLOW);
+            if (ch_rc != 0) return mapErrno(std.posix.errno(ch_rc));
+            return .clonefile;
+        }
+        const e = std.posix.errno(rc);
+        switch (e) {
+            .XDEV, .OPNOTSUPP, .INVAL => {},
+            else => return mapErrno(e),
+        }
+    }
+
+    const src_fd = std.posix.openatZ(src_dir_fd, name_z.ptr, .{
+        .ACCMODE = .RDONLY,
+        .NOFOLLOW = true,
+        .NONBLOCK = true,
+        .NOCTTY = true,
+        .CLOEXEC = true,
+    }, 0) catch |err| return mapPosixOpenErr(err);
+    defer _ = std.c.close(src_fd);
+
+    const st = try fstatFd(src_fd);
+    if (st.kind != .file) return Error.NotRegular;
+
+    const dst_fd = std.posix.openatZ(dst_dir_fd, name_z.ptr, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .EXCL = true,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
+    }, @intCast(writable_mode)) catch |err| return mapPosixOpenErr(err);
+    defer _ = std.c.close(dst_fd);
+
+    if (!opts.force_copy_fallback and builtin.os.tag == .linux) {
+        const dst_u: usize = @bitCast(@as(isize, dst_fd));
+        const src_u: usize = @bitCast(@as(isize, src_fd));
+        const ioctl_rc = std.os.linux.syscall3(.ioctl, dst_u, LINUX_FICLONE, src_u);
+        const e = std.os.linux.errno(ioctl_rc);
+        if (e == .SUCCESS) {
+            try chmodFd(dst_fd, writable_mode);
+            return .ficlone;
+        }
+        switch (e) {
+            .XDEV, .OPNOTSUPP, .INVAL, .NOSYS => {},
+            else => return mapErrno(e),
+        }
+    }
+
+    try copyFileHandleStream(src_fd, dst_fd);
+    try chmodFd(dst_fd, writable_mode);
+    return .copy;
+}
+
+fn cloneOrCopyTreeRec(
+    allocator: Allocator,
+    src_dir_fd: Fd,
+    dst_dir_fd: Fd,
+    opts: CloneOptions,
+    depth: usize,
+    used_mode: *?CloneMode,
+) Error!void {
+    if (depth > MAX_TREE_DEPTH) return Error.PathEscape;
+    var it = try iterate(allocator, src_dir_fd);
+    defer it.deinit();
+    while (try it.next()) |ent| {
+        if (!isSafePathComponent(ent.name)) return Error.PathEscape;
+        const name_z = try allocator.dupeSentinel(u8, ent.name, 0);
+        defer allocator.free(name_z);
+        switch (ent.kind) {
+            .directory => {
+                const dir_mode: u32 = ((ent.stat.mode & 0o7757) | 0o700) & 0o7757;
+                const mk_rc = c_sys.mkdirat(dst_dir_fd, name_z.ptr, @intCast(dir_mode));
+                if (mk_rc != 0) return mapErrno(std.posix.errno(mk_rc));
+                const sub_src = std.posix.openatZ(src_dir_fd, name_z.ptr, DIR_NOFOLLOW_FLAGS, 0) catch |err| return mapPosixOpenErr(err);
+                defer _ = std.c.close(sub_src);
+                const sub_dst = std.posix.openatZ(dst_dir_fd, name_z.ptr, DIR_NOFOLLOW_FLAGS, 0) catch |err| return mapPosixOpenErr(err);
+                defer _ = std.c.close(sub_dst);
+                try chmodFd(sub_dst, dir_mode);
+                try cloneOrCopyTreeRec(allocator, sub_src, sub_dst, opts, depth + 1, used_mode);
+            },
+            .file => {
+                const m = try cloneOrCopyFileAt(src_dir_fd, dst_dir_fd, name_z, ent.stat.mode, opts);
+                if (used_mode.* == null or m == .copy) {
+                    used_mode.* = m;
+                }
+            },
+            .symlink => {
+                if (!opts.preserve_relative_symlinks) return Error.IsSymlink;
+                const target = try readLinkAt(allocator, src_dir_fd, ent.name);
+                defer allocator.free(target);
+                if (target.len == 0 or target[0] == '/') return Error.IsSymlink;
+                const target_z = try allocator.dupeSentinel(u8, target, 0);
+                defer allocator.free(target_z);
+                const sl_rc = c_sys.symlinkat(target_z.ptr, dst_dir_fd, name_z.ptr);
+                if (sl_rc != 0) return mapErrno(std.posix.errno(sl_rc));
+            },
+            .other => return Error.NotRegular,
+        }
+    }
+}
+
+/// Recursively materializes a verified directory tree from `src_dir_fd` into empty directory
+/// `dst_dir_fd` using handle-based CoW clone (`clonefileat(CLONE_NOFOLLOW)` on macOS,
+/// `ioctl(FICLONE)` on Linux) with a handle-based regular-file copy fallback on cross-FS or
+/// unsupported filesystems. Never creates hard links or symlinks; refuses any symlink or
+/// special file inside `src_dir_fd`. Destination files/dirs are created writable (`0644`/`0755`).
+pub fn cloneOrCopyTreeAt(
+    allocator: Allocator,
+    src_dir_fd: Fd,
+    dst_dir_fd: Fd,
+    opts: CloneOptions,
+) Error!CloneMode {
+    var used_mode: ?CloneMode = null;
+    try cloneOrCopyTreeRec(allocator, src_dir_fd, dst_dir_fd, opts, 0, &used_mode);
+    if (used_mode) |m| return m;
+    if (opts.force_copy_fallback) return .copy;
+    return switch (builtin.os.tag) {
+        .macos => .clonefile,
+        .linux => .ficlone,
+        else => .copy,
+    };
+}
+
+fn chmodTreeReadOnlyRec(allocator: Allocator, dir_fd: Fd, depth: usize) Error!void {
+    if (depth > MAX_TREE_DEPTH) return Error.PathEscape;
+    var it = try iterate(allocator, dir_fd);
+    defer it.deinit();
+    while (try it.next()) |ent| {
+        if (!isSafePathComponent(ent.name)) return Error.PathEscape;
+        const name_z = try allocator.dupeSentinel(u8, ent.name, 0);
+        defer allocator.free(name_z);
+        switch (ent.kind) {
+            .directory => {
+                const sub = std.posix.openatZ(dir_fd, name_z.ptr, DIR_NOFOLLOW_FLAGS, 0) catch |err| return mapPosixOpenErr(err);
+                defer _ = std.c.close(sub);
+                try chmodTreeReadOnlyRec(allocator, sub, depth + 1);
+                const ro_dir_mode: u32 = ((ent.stat.mode & 0o7555) | 0o500) & 0o7555;
+                try chmodFd(sub, ro_dir_mode);
+            },
+            .file => {
+                const ro_mode: u32 = ((ent.stat.mode & 0o7555) | 0o400) & 0o7555;
+                const fd = std.posix.openatZ(dir_fd, name_z.ptr, .{
+                    .ACCMODE = .RDONLY,
+                    .NOFOLLOW = true,
+                    .NONBLOCK = true,
+                    .NOCTTY = true,
+                    .CLOEXEC = true,
+                }, 0) catch |err| return mapPosixOpenErr(err);
+                defer _ = std.c.close(fd);
+                const st = try fstatFd(fd);
+                if (st.kind != .file) return Error.NotRegular;
+                try chmodFd(fd, ro_mode);
+            },
+            .symlink => {},
+            .other => return Error.NotRegular,
+        }
+    }
+}
+
+/// Recursively sets every regular file in `dir_fd` read-only (`0444`, or `0555` if executable)
+/// and every subdirectory `0555` (post-order). Leaves `dir_fd` itself writable so it can be
+/// renamed across parent directories (which updates `..`); call `chmodFd(dir_fd, 0o555)` or
+/// `chmodDirNoFollowAtZ` after the rename. Refuses symlinks.
+pub fn chmodTreeChildrenReadOnlyAt(allocator: Allocator, dir_fd: Fd) Error!void {
+    try chmodTreeReadOnlyRec(allocator, dir_fd, 0);
+}
+
+/// Recursively sets every regular file in `dir_fd` read-only (`0444`, or `0555` if executable)
+/// and every directory `0555` (post-order, including `dir_fd` itself). Refuses symlinks.
+pub fn chmodTreeReadOnlyAt(allocator: Allocator, dir_fd: Fd) Error!void {
+    try chmodTreeReadOnlyRec(allocator, dir_fd, 0);
+    try chmodFd(dir_fd, 0o555);
+}
+
+fn chmodTreeWritableRec(allocator: Allocator, dir_fd: Fd, depth: usize) Error!void {
+    if (depth > MAX_TREE_DEPTH) return Error.PathEscape;
+    try chmodFd(dir_fd, 0o700);
+    var it = try iterate(allocator, dir_fd);
+    defer it.deinit();
+    while (try it.next()) |ent| {
+        if (!isSafePathComponent(ent.name)) return Error.PathEscape;
+        const name_z = try allocator.dupeSentinel(u8, ent.name, 0);
+        defer allocator.free(name_z);
+        switch (ent.kind) {
+            .directory => {
+                const sub = std.posix.openatZ(dir_fd, name_z.ptr, DIR_NOFOLLOW_FLAGS, 0) catch |err| return mapPosixOpenErr(err);
+                defer _ = std.c.close(sub);
+                try chmodTreeWritableRec(allocator, sub, depth + 1);
+            },
+            .file => {
+                const rw_mode: u32 = if ((ent.stat.mode & 0o111) != 0) 0o700 else 0o600;
+                const fd = std.posix.openatZ(dir_fd, name_z.ptr, .{
+                    .ACCMODE = .RDONLY,
+                    .NOFOLLOW = true,
+                    .NONBLOCK = true,
+                    .NOCTTY = true,
+                    .CLOEXEC = true,
+                }, 0) catch |err| return mapPosixOpenErr(err);
+                defer _ = std.c.close(fd);
+                const st = try fstatFd(fd);
+                if (st.kind == .file) try chmodFd(fd, rw_mode);
+            },
+            .symlink, .other => {},
+        }
+    }
+}
+
+/// Recursively restores owner write/execute permissions (`0700` dirs, `0600`/`0700` files)
+/// in pre-order so a read-only store or staging tree can be deleted cleanly.
+pub fn chmodTreeWritableAt(allocator: Allocator, dir_fd: Fd) Error!void {
+    try chmodTreeWritableRec(allocator, dir_fd, 0);
+}
+
+fn fsyncLeafFd(fd: Fd) Error!void {
+    const rc = c_sys.fsync(fd);
+    if (rc == 0) return;
+    const err = std.posix.errno(rc);
+    if (isUnsupportedSyncErr(err)) return;
+    return Error.Io;
+}
+
+fn syncTreeRec(allocator: Allocator, dir_fd: Fd, depth: usize) Error!void {
+    if (depth > MAX_TREE_DEPTH) return Error.PathEscape;
+    var it = try iterate(allocator, dir_fd);
+    defer it.deinit();
+    while (try it.next()) |ent| {
+        if (!isSafePathComponent(ent.name)) return Error.PathEscape;
+        const name_z = try allocator.dupeSentinel(u8, ent.name, 0);
+        defer allocator.free(name_z);
+        switch (ent.kind) {
+            .directory => {
+                const sub = std.posix.openatZ(dir_fd, name_z.ptr, DIR_NOFOLLOW_FLAGS, 0) catch |err| return mapPosixOpenErr(err);
+                defer _ = std.c.close(sub);
+                try syncTreeRec(allocator, sub, depth + 1);
+            },
+            .file => {
+                const fd = std.posix.openatZ(dir_fd, name_z.ptr, .{
+                    .ACCMODE = .RDONLY,
+                    .NOFOLLOW = true,
+                    .NONBLOCK = true,
+                    .NOCTTY = true,
+                    .CLOEXEC = true,
+                }, 0) catch |err| return mapPosixOpenErr(err);
+                defer _ = std.c.close(fd);
+                const st = try fstatFd(fd);
+                if (st.kind != .file) return Error.NotRegular;
+                try fsyncLeafFd(fd);
+            },
+            .symlink => {},
+            .other => return Error.NotRegular,
+        }
+    }
+    try fsyncLeafFd(dir_fd);
+}
+
+/// Recursively flushes every regular file and directory below `dir_fd` via `fsync`,
+/// then issues a final durability barrier (`F_FULLFSYNC` on macOS, `fsync` on Linux) on `dir_fd`.
+pub fn syncTreeAt(allocator: Allocator, dir_fd: Fd) Error!void {
+    try syncTreeRec(allocator, dir_fd, 0);
+    _ = try syncFd(dir_fd);
+}
+
+fn removeTreeContentsRec(allocator: Allocator, dir_fd: Fd, depth: usize) Error!void {
+    if (depth > MAX_TREE_DEPTH) return Error.PathEscape;
+    tryChmodFd(dir_fd, 0o700);
+    var names: std.ArrayListUnmanaged(struct { name: []u8, is_dir: bool }) = .empty;
+    defer {
+        for (names.items) |item| allocator.free(item.name);
+        names.deinit(allocator);
+    }
+    {
+        var it = try iterate(allocator, dir_fd);
+        defer it.deinit();
+        while (try it.next()) |ent| {
+            if (!isSafePathComponent(ent.name)) return Error.PathEscape;
+            const name_dup = try allocator.dupe(u8, ent.name);
+            errdefer allocator.free(name_dup);
+            try names.append(allocator, .{
+                .name = name_dup,
+                .is_dir = ent.kind == .directory,
+            });
+        }
+    }
+    for (names.items) |item| {
+        const name_z = try allocator.dupeSentinel(u8, item.name, 0);
+        defer allocator.free(name_z);
+        if (item.is_dir) {
+            const sub = std.posix.openatZ(dir_fd, name_z.ptr, DIR_NOFOLLOW_FLAGS, 0) catch |err| return mapPosixOpenErr(err);
+            defer _ = std.c.close(sub);
+            try removeTreeContentsRec(allocator, sub, depth + 1);
+            try unlinkAtZ(dir_fd, name_z, true);
+        } else {
+            try unlinkAtZ(dir_fd, name_z, false);
+        }
+    }
+}
+
+/// Recursively removes single-component `name` (file, symlink, or read-only directory tree)
+/// below `parent_fd` without following symlinks. Returns `false` if already absent.
+pub fn removeTreeAt(allocator: Allocator, parent_fd: Fd, name: []const u8) Error!bool {
+    if (!isSafePathComponent(name)) return Error.PathEscape;
+    const name_z = try allocator.dupeSentinel(u8, name, 0);
+    defer allocator.free(name_z);
+    const st = statAtZ(parent_fd, name_z.ptr, false) catch |err| switch (err) {
+        Error.NotFound => return false,
+        else => return err,
+    };
+    if (st.kind != .directory) {
+        try unlinkWithWritableParentAtZ(parent_fd, name_z, false);
+        return true;
+    }
+    const sub = std.posix.openatZ(parent_fd, name_z.ptr, DIR_NOFOLLOW_FLAGS, 0) catch |err| return mapPosixOpenErr(err);
+    defer _ = std.c.close(sub);
+    try removeTreeContentsRec(allocator, sub, 0);
+    try unlinkWithWritableParentAtZ(parent_fd, name_z, true);
+    return true;
+}
+
+/// Best-effort cleanup wrapper around `removeTreeAt` for `defer` staging teardown.
+pub fn deleteTreeBestEffortAt(allocator: Allocator, parent_fd: Fd, name: []const u8) void {
+    _ = removeTreeAt(allocator, parent_fd, name) catch {};
+}
+
+/// Best-effort cleanup wrapper removing a project-relative directory tree via `removeTreeAt`.
+pub fn deleteRelTreeBestEffort(allocator: Allocator, rel_path: []const u8) void {
+    const trimmed = std.mem.trimEnd(u8, rel_path, "/");
+    if (trimmed.len == 0) return;
+    const slash = std.mem.lastIndexOfScalar(u8, trimmed, '/');
+    const parent = if (slash) |idx| (if (idx == 0) "/" else trimmed[0..idx]) else ".";
+    const leaf = if (slash) |idx| trimmed[idx + 1 ..] else trimmed;
+    var pdir = openDir(allocator, CWD, parent, .{ .source = .typed, .max_bytes = 0 }) catch return;
+    defer pdir.close();
+    _ = removeTreeAt(allocator, pdir.fd, leaf) catch {};
 }

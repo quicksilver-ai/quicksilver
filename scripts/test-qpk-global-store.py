@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""End-to-end tests for #1272 per-user content-addressed store, Lock v5, and global mode.
+
+Verifies:
+  1. Two projects sharing `$QUICKPACK_HOME/store/` execute a package build ONCE, reuse
+     `store/built/<build_key>/` via handle-based CoW clone (independent inodes), and produce
+     byte-identical portable Lock v5 `quickpack.lock` (`version: 5`, no post-build `sha256:`,
+     zero `$QUICKPACK_HOME/store` paths in manifest, lockfile, `qpk path`, or `qpk run` env).
+  2. Mutating a file in Project A's `.quickpack/` does NOT mutate `$QUICKPACK_HOME/store/` or
+     Project B, and causes `qpk verify` in Project A to fail closed via `.quickpack/.qpk-receipt`.
+  3. Deleting `.quickpack/.qpk-receipt` for a built package causes `qpk verify` to fail closed.
+  4. Isolated scratch build (#1315 item 3 Option A): a detached background child spawned by a
+     `build:` command writing late into its build directory never reaches `.quickpack/` or
+     `store/built/<build_key>/tree/`, and `qpk verify` passes bit-for-bit.
+  5. `--local` opts out of `$QUICKPACK_HOME/store/` completely (nothing written to `store/`).
+  6. `--rebuild` ignores `store/built/<build_key>`, executes the build fresh, updates the
+     project's `.quickpack/.qpk-receipt`, and refreshes `store/built/`.
+  7. `-g` / `--global` (`add -g`, `install -g`, `list -g`, `verify -g`, `path -g`) works from
+     an empty directory with no local `quickpack.yaml`, and `qpk path -g` prints
+     `$QUICKPACK_HOME/global/.quickpack/...` (never `$QUICKPACK_HOME/store/...`).
+  8. Store tamper detection: mutating a file inside `store/built/<build_key>/tree/` causes
+     a new project's `qpk install` to fail closed with `StoreCorrupted` and a `qpk store gc`
+     hint; `qpk store gc` removes the corrupted entry so the next install succeeds.
+  9. `qpk store path` and `qpk store gc [--dry-run] [--all]` sweep orphan `.staging/` dirs,
+     retain entries referenced by CWD + `$QUICKPACK_HOME/global/`, and remove everything on `--all`.
+ 10. Lockfile v4 -> v5 policy matrix:
+     - `verify`, `install --frozen`, `run`, `rollback` refuse v4 with migration hint;
+     - `list`, `tree` allow v4;
+     - `lock` and `install` rewrite v4 -> v5 and print a one-line migration notice.
+ 11. Concurrent `qpk install` + `qpk store gc` under `flock` complete cleanly with zero
+     corruption and passing `qpk verify`.
+"""
+
+import concurrent.futures
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+MIT_LICENSE = (
+    "MIT License\n\n"
+    "Copyright (c) 2026 Fixture Authors\n\n"
+    "Permission is hereby granted, free of charge, to any person obtaining a copy\n"
+    "of this software and associated documentation files (the \"Software\"), to deal\n"
+    "in the Software without restriction.\n"
+)
+
+
+def run_qpk(qpk: str, args: list[str], cwd: Path, env: dict[str, str], check: bool = True) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(
+        [qpk, *args],
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if check and proc.returncode != 0:
+        raise AssertionError(
+            f"qpk {' '.join(args)} failed (rc={proc.returncode}) in {cwd}\n"
+            f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        )
+    return proc
+
+
+def make_env(qpk_home: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    env["QUICKPACK_HOME"] = str(qpk_home)
+    env["QUICKSILVER_ENDPOINT"] = "cpu"
+    env.pop("QPK_DEVICE", None)
+    return env
+
+
+def make_buildable_pkg(pkg_dir: Path, counter_file: Path, tag: str = "v1") -> None:
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "LICENSE").write_text(MIT_LICENSE)
+    (pkg_dir / "src.txt").write_text(f"source-{tag}\n")
+    (pkg_dir / "quickpack.yaml").write_text(
+        f"package:\n"
+        f"  name: demobuild\n"
+        f"  version: 0.1.0\n"
+        f"  license: MIT\n"
+        f"entrypoints:\n"
+        f"  default:\n"
+        f"    library: out/artifact.txt\n"
+        f"    build: \"mkdir -p out && echo built-{tag}-$(date +%s%N) > out/artifact.txt && echo x >> {counter_file}\"\n"
+    )
+
+
+def write_project_manifest(proj_dir: Path, name: str, pkg_dir: Path) -> None:
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    (proj_dir / "quickpack.yaml").write_text(
+        f"package:\n"
+        f"  name: {name}\n"
+        f"  version: 0.1.0\n"
+        f"  license: MIT\n"
+        f"scripts:\n"
+        f"  dumpenv: \"env\"\n"
+        f"libs:\n"
+        f"  demobuild:\n"
+        f"    source: path\n"
+        f"    path: {pkg_dir}\n"
+    )
+
+
+def count_lines(p: Path) -> int:
+    if not p.exists():
+        return 0
+    return len([ln for ln in p.read_text().splitlines() if ln.strip()])
+
+
+def make_writable_tree(root: Path) -> None:
+    for dirpath, dirnames, filenames in os.walk(root):
+        os.chmod(dirpath, 0o700)
+        for fn in filenames:
+            fp = Path(dirpath) / fn
+            if not fp.is_symlink():
+                os.chmod(fp, 0o600)
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print("usage: test-qpk-global-store.py <path-to-qpk>", file=sys.stderr)
+        return 2
+    qpk = str(Path(sys.argv[1]).resolve())
+
+    with tempfile.TemporaryDirectory(prefix="qpk-global-store-") as td:
+        root = Path(td).resolve()
+        qpk_home = root / "home"
+        env = make_env(qpk_home)
+
+        pkg_dir = root / "pkg-demobuild"
+        counter = root / "build.count"
+        make_buildable_pkg(pkg_dir, counter)
+
+        # ── 1. Two projects share store/src and store/built: build runs ONCE ──
+        proj_a = root / "proj-a"
+        proj_b = root / "proj-b"
+        write_project_manifest(proj_a, "shared-app", pkg_dir)
+        write_project_manifest(proj_b, "shared-app", pkg_dir)
+
+        run_qpk(qpk, ["lock", "--endpoint", "cpu"], proj_a, env)
+        run_qpk(qpk, ["approve", "demobuild", "--endpoint", "cpu"], proj_a, env)
+        r_a = run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_a, env)
+        assert count_lines(counter) == 1, f"expected 1 build, got {count_lines(counter)}"
+
+        # Lock v5 checks: version: 5, prepared_sha256 present, NO post-build sha256:, NO store path.
+        lock_a = (proj_a / "quickpack.lock").read_text()
+        assert "\nversion: 5\n" in lock_a, lock_a
+        assert "prepared_sha256:" in lock_a, lock_a
+        assert "\n        sha256:" not in lock_a, f"v5 lock must not emit post-build sha256:\n{lock_a}"
+        assert str(qpk_home / "store") not in lock_a, f"store path leaked into lock:\n{lock_a}"
+        assert (proj_a / ".quickpack" / ".qpk-receipt").is_file(), "missing .quickpack/.qpk-receipt"
+
+        # Project B installs the same dependency: reuses global permit + store/built -> 0 new builds!
+        run_qpk(qpk, ["lock", "--endpoint", "cpu"], proj_b, env)
+        r_b = run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_b, env)
+        assert count_lines(counter) == 1, f"expected cached build reuse (still 1), got {count_lines(counter)}"
+        assert "materialized from shared store" in (r_b.stdout + r_b.stderr), r_b.stderr
+
+        lock_b = (proj_b / "quickpack.lock").read_text()
+        assert lock_a == lock_b, f"portable v5 locks diverged!\nA:\n{lock_a}\nB:\n{lock_b}"
+
+        # Independent inodes (CoW clone or copy — NEVER hard link or symlink out of project).
+        art_a = proj_a / ".quickpack" / "libs" / "demobuild" / "out" / "artifact.txt"
+        art_b = proj_b / ".quickpack" / "libs" / "demobuild" / "out" / "artifact.txt"
+        assert art_a.read_text() == art_b.read_text(), "built artifact content mismatch"
+        st_a, st_b = os.lstat(art_a), os.lstat(art_b)
+        assert not stat.S_ISLNK(st_a.st_mode) and not stat.S_ISLNK(st_b.st_mode)
+        assert st_a.st_ino != st_b.st_ino, "projects must NOT share hard-linked inodes"
+        assert st_a.st_nlink == 1 and st_b.st_nlink == 1, "projects must NOT use hard links"
+
+        # Path-isolation invariant across `qpk path` and `qpk run` env.
+        p_out = run_qpk(qpk, ["path", "demobuild"], proj_a, env).stdout.strip()
+        assert p_out == ".quickpack/libs/demobuild", f"unexpected qpk path: {p_out}"
+        env_out = run_qpk(qpk, ["run", "--endpoint", "cpu", "dumpenv"], proj_a, env).stdout
+        assert str(qpk_home / "store") not in env_out, f"store path leaked into qpk run env:\n{env_out}"
+
+        # Verify passes in both projects.
+        run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_a, env)
+        run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_b, env)
+        print("PASS 1: shared store single build, CoW isolation, byte-identical v5 locks, path isolation")
+
+        # ── 2 & 3. Project mutation caught via .qpk-receipt; deleting receipt fails closed ──
+        orig_art = art_a.read_text()
+        art_a.write_text("tampered-in-project-a\n")
+        # Project B and store are completely unaffected!
+        assert art_b.read_text() == orig_art, "mutating project A mutated project B!"
+        run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_b, env)
+        bad_va = run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_a, env, check=False)
+        assert bad_va.returncode != 0, "qpk verify should fail on tampered built file"
+
+        # Restore file, then delete `.qpk-receipt` -> verify must STILL fail closed!
+        art_a.write_text(orig_art)
+        run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_a, env)
+        (proj_a / ".quickpack" / ".qpk-receipt").unlink()
+        bad_norec = run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_a, env, check=False)
+        assert bad_norec.returncode != 0, "qpk verify should fail closed when .qpk-receipt is deleted"
+        print("PASS 2-3: CoW mutation isolation + receipt tamper/deletion fail-closed")
+
+        # ── 4. Isolated scratch build (#1315 item 3 Option A): detached child late-write ──
+        late_pkg = root / "pkg-late-child"
+        late_pkg.mkdir()
+        (late_pkg / "LICENSE").write_text(MIT_LICENSE)
+        late_marker = root / "detached-child-ran"
+        (late_pkg / "quickpack.yaml").write_text(
+            "package:\n"
+            "  name: latepkg\n"
+            "  version: 0.1.0\n"
+            "  license: MIT\n"
+            "entrypoints:\n"
+            "  default:\n"
+            "    library: out/ok.txt\n"
+            f"    build: \"mkdir -p out && echo ok > out/ok.txt && (nohup sh -c 'sleep 0.25; echo LATE > out/late_drop.txt; echo ran > {late_marker}' </dev/null >/dev/null 2>&1 &)\"\n"
+        )
+        proj_late = root / "proj-late"
+        proj_late.mkdir()
+        (proj_late / "quickpack.yaml").write_text(
+            f"package:\n  name: late-app\n  version: 0.1.0\n  license: MIT\n"
+            f"libs:\n  latepkg:\n    source: path\n    path: {late_pkg}\n"
+        )
+        run_qpk(qpk, ["lock", "--endpoint", "cpu"], proj_late, env)
+        run_qpk(qpk, ["approve", "latepkg", "--endpoint", "cpu"], proj_late, env)
+        run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_late, env)
+        # Wait for the detached child to finish writing into whatever cwd it held.
+        time.sleep(0.5)
+        assert not (proj_late / ".quickpack" / "libs" / "latepkg" / "out" / "late_drop.txt").exists(), \
+            "detached build child escaped into .quickpack/!"
+        # Also verify no late_drop.txt exists anywhere under store/built/.
+        for p in (qpk_home / "store" / "built").rglob("late_drop.txt"):
+            raise AssertionError(f"detached build child escaped into shared store: {p}")
+        run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_late, env)
+        print("PASS 4: isolated scratch build blocks detached background child late writes")
+
+        # ── 5. `--local` bypasses `$QUICKPACK_HOME/store/` completely ──
+        local_home = root / "home-local"
+        local_env = make_env(local_home)
+        proj_local = root / "proj-local"
+        write_project_manifest(proj_local, "local-app", pkg_dir)
+        run_qpk(qpk, ["lock", "--local", "--endpoint", "cpu"], proj_local, local_env)
+        run_qpk(qpk, ["approve", "demobuild", "--endpoint", "cpu"], proj_local, local_env)
+        run_qpk(qpk, ["install", "--local", "--endpoint", "cpu"], proj_local, local_env)
+        assert not (local_home / "store").exists(), "--local must not create or populate $QUICKPACK_HOME/store/"
+        run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_local, local_env)
+        print("PASS 5: --local bypasses shared store completely")
+
+        # ── 6. `--rebuild` forces fresh build and refreshes receipt + store ──
+        before_builds = count_lines(counter)
+        before_art = art_b.read_text()
+        time.sleep(0.05)
+        run_qpk(qpk, ["install", "--rebuild", "--endpoint", "cpu"], proj_b, env)
+        assert count_lines(counter) == before_builds + 1, "--rebuild did not run build fresh"
+        assert art_b.read_text() != before_art, "--rebuild did not update project artifact"
+        run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_b, env)
+        print("PASS 6: --rebuild forces fresh build and updates project receipt + store")
+
+        # ── 7. `-g` / `--global` works from an empty directory ──
+        empty_dir = root / "empty-cwd"
+        empty_dir.mkdir()
+        run_qpk(qpk, ["add", "-g", f"path:{pkg_dir}", "--kind", "lib", "--name", "demobuild", "--endpoint", "cpu"], empty_dir, env)
+        run_qpk(qpk, ["install", "-g", "--endpoint", "cpu"], empty_dir, env)
+        g_list = run_qpk(qpk, ["list", "-g", "--endpoint", "cpu"], empty_dir, env).stdout + \
+            run_qpk(qpk, ["list", "-g", "--endpoint", "cpu"], empty_dir, env).stderr
+        assert "demobuild" in g_list, g_list
+        run_qpk(qpk, ["verify", "-g", "--endpoint", "cpu"], empty_dir, env)
+        g_path = run_qpk(qpk, ["path", "-g", "demobuild"], empty_dir, env).stdout.strip()
+        expected_g_path = str(qpk_home / "global" / ".quickpack" / "libs" / "demobuild")
+        assert g_path == expected_g_path, f"unexpected qpk path -g: {g_path} != {expected_g_path}"
+        assert str(qpk_home / "store") not in g_path, "qpk path -g leaked store path"
+        assert Path(g_path).is_dir()
+        print("PASS 7: -g/--global add/install/list/verify/path from empty CWD")
+
+        # ── 8 & 9. Store tamper detection -> StoreCorrupted -> healed by `qpk store gc` ──
+        store_path_out = run_qpk(qpk, ["store", "path"], empty_dir, env).stdout.strip()
+        assert store_path_out == str(qpk_home / "store"), store_path_out
+        built_entries = [p for p in (qpk_home / "store" / "built").iterdir() if p.is_dir()]
+        assert len(built_entries) >= 1
+        # Tamper with the first built entry's artifact.
+        target_built = built_entries[0]
+        # Find the demobuild built entry specifically.
+        demobuild_built = None
+        for be in built_entries:
+            if (be / "tree" / "out" / "artifact.txt").exists():
+                demobuild_built = be
+                break
+        assert demobuild_built is not None
+        make_writable_tree(demobuild_built)
+        (demobuild_built / "tree" / "out" / "artifact.txt").write_text("CORRUPTED-STORE-BYTES\n")
+
+        proj_c = root / "proj-c"
+        write_project_manifest(proj_c, "shared-app", pkg_dir)
+        run_qpk(qpk, ["lock", "--endpoint", "cpu"], proj_c, env)
+        bad_c = run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_c, env, check=False)
+        assert bad_c.returncode != 0, "tampered store/built entry MUST fail closed"
+        assert "store corruption detected" in (bad_c.stdout + bad_c.stderr).lower() or "StoreCorrupted" in (bad_c.stdout + bad_c.stderr), bad_c.stderr
+
+        # Also plant an orphan staging dir to verify gc sweeps it.
+        orphan_stg = qpk_home / "store" / ".staging" / "s-orphan-test"
+        orphan_stg.mkdir(parents=True)
+        (orphan_stg / "junk").write_text("orphan\n")
+
+        dry_gc = run_qpk(qpk, ["store", "gc", "--dry-run"], empty_dir, env)
+        assert orphan_stg.exists(), "--dry-run must not delete staging dir"
+        assert demobuild_built.exists(), "--dry-run must not delete corrupted entry"
+        assert "would remove" in (dry_gc.stdout + dry_gc.stderr)
+
+        real_gc = run_qpk(qpk, ["store", "gc"], empty_dir, env)
+        assert not orphan_stg.exists(), "gc must sweep orphan staging dir"
+        assert not demobuild_built.exists(), "gc must remove corrupted built entry"
+        # After gc healed the store, Project C installs cleanly!
+        run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_c, env)
+        run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_c, env)
+
+        # `qpk store gc --all` removes every src and built entry.
+        run_qpk(qpk, ["store", "gc", "--all"], empty_dir, env)
+        assert list((qpk_home / "store" / "src").iterdir()) == []
+        assert list((qpk_home / "store" / "built").iterdir()) == []
+        print("PASS 8-9: store tamper detection, store path, store gc [--dry-run] [--all]")
+
+        # ── 10. Lockfile v4 -> v5 refusal & migration matrix ──
+        proj_v4 = root / "proj-v4"
+        write_project_manifest(proj_v4, "v4-mig-app", pkg_dir)
+        run_qpk(qpk, ["lock", "--endpoint", "cpu"], proj_v4, env)
+        v5_text = (proj_v4 / "quickpack.lock").read_text()
+        # Craft a valid triple-keyed v4 lockfile (version: 4 + sha256:).
+        v4_text = v5_text.replace("version: 5\n", "version: 4\n").replace("        prepared_sha256:", "        sha256:")
+        (proj_v4 / "quickpack.lock").write_text(v4_text)
+
+        # Strict commands refuse v4 with LegacyLockfile + migration hint.
+        for strict_args in (
+            ["verify", "--endpoint", "cpu"],
+            ["install", "--frozen", "--endpoint", "cpu"],
+            ["run", "--endpoint", "cpu", "dumpenv"],
+        ):
+            r = run_qpk(qpk, strict_args, proj_v4, env, check=False)
+            out = r.stdout + r.stderr
+            assert r.returncode != 0, f"expected v4 refusal for {strict_args}: {out}"
+            assert "v4 lockfile" in out and "migrate to v5" in out, f"missing v4 hint for {strict_args}: {out}"
+
+        # Read-only inspect commands (`list`, `tree`) allow v4.
+        run_qpk(qpk, ["list", "--endpoint", "cpu"], proj_v4, env)
+        run_qpk(qpk, ["tree"], proj_v4, env)
+
+        # Mutating command (`lock`) rewrites v4 -> v5 and prints one-line migration notice.
+        r_mig = run_qpk(qpk, ["lock", "--endpoint", "cpu"], proj_v4, env)
+        mig_out = r_mig.stdout + r_mig.stderr
+        assert "migrated quickpack.lock from v4 to v5" in mig_out, mig_out
+        assert "\nversion: 5\n" in (proj_v4 / "quickpack.lock").read_text()
+        run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_v4, env)
+        run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_v4, env)
+        print("PASS 10: Lockfile v4 -> v5 refusal, read-only allow, and rewrite migration notice")
+
+        # ── 11. Concurrent `qpk install` + `qpk store gc` under flock ──
+        conc_projs = []
+        for idx in range(4):
+            cp = root / f"proj-conc-{idx}"
+            write_project_manifest(cp, "shared-app", pkg_dir)
+            run_qpk(qpk, ["lock", "--endpoint", "cpu"], cp, env)
+            conc_projs.append(cp)
+
+        def worker(idx: int) -> None:
+            if idx == 4:
+                run_qpk(qpk, ["store", "gc"], empty_dir, env)
+            else:
+                run_qpk(qpk, ["install", "--endpoint", "cpu"], conc_projs[idx], env)
+                run_qpk(qpk, ["verify", "--endpoint", "cpu"], conc_projs[idx], env)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+            futs = [ex.submit(worker, i) for i in range(5)]
+            for f in futs:
+                f.result()
+        print("PASS 11: concurrent qpk install + qpk store gc under flock")
+
+    print("PASS test-qpk-global-store: all #1272 + #1315-item-3 checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

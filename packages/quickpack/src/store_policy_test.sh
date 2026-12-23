@@ -163,7 +163,7 @@ for s in ("qpk-base-inputs-v1", "name", dep, "kind", "libs", "source", "github",
     b = s.encode()
     h.update(struct.pack("<Q", len(b)) + b)
 base_id = "qpk-base-inputs-v1:" + h.hexdigest()
-print(f"""version: 4
+print(f"""version: 5
 sections:
   metal/macos/arm64:
     backend: metal
@@ -178,7 +178,7 @@ sections:
         base_identity_sha256: "{base_id}"
         commit: {commit}
         install_path: .quickpack/libs/{dep}
-        sha256: {tree_sha}
+        prepared_sha256: {tree_sha}
         edges:
           - from: "root:{proj}"
             want: "rev:{commit}"
@@ -386,7 +386,7 @@ if grep -q BLOCKED log; then
     echo "publish of sub read the cwd store instead of the package store" >&2
     exit 1
 fi
-printf 'version: 4\nsections: {}\n' > packages/sub/quickpack.lock
+printf 'version: 5\nsections: {}\n' > packages/sub/quickpack.lock
 git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture add packages/sub/quickpack.lock
 git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture commit -qm empty-sub-lock
 reject "$qpk" publish --check --endpoint metal --device apple-m4
@@ -706,8 +706,8 @@ case "$(uname)" in
     Darwin) scan_suffix=dylib; scan_link=-dynamiclib ;;
     Linux) scan_suffix=so; scan_link=-shared ;;
 esac
-mkdir -p "$work/scan589/src" "$work/scan589/upstream" "$work/scan589/backend_src" "$work/scan589/home"
-export QUICKPACK_HOME="$work/scan589/home"
+mkdir -p "$work/scan589/src" "$work/scan589/upstream" "$work/scan589/backend_src" "$work/scan589-home"
+export QUICKPACK_HOME="$work/scan589-home"
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/scan589/LICENSE"
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/scan589/upstream/LICENSE"
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/scan589/backend_src/LICENSE"
@@ -909,8 +909,8 @@ fi
 
 # (c) Malformed quickpack.lock must fail closed identically (rc 1) for both store-root
 # (`qpk scan .quickpack`, `qpk scan`) and project-root (`qpk scan .`), even with zero native binaries.
-mkdir -p "$work/scan692_lock/upstream" "$work/scan692_lock/home"
-export QUICKPACK_HOME="$work/scan692_lock/home"
+mkdir -p "$work/scan692_lock/upstream" "$work/scan692_lock-home"
+export QUICKPACK_HOME="$work/scan692_lock-home"
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/scan692_lock/LICENSE"
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/scan692_lock/upstream/LICENSE"
 printf 'hello\n' > "$work/scan692_lock/upstream/data.txt"
@@ -1006,8 +1006,8 @@ rm -rf .git hook_alias
 
 # (b2) Two-library fixture: tampering ONLY one flat copy revokes trust for BOTH libraries
 # (single fail-closed trust exit path calls clearTrustedSet).
-mkdir -p "$work/scan692_two/be1" "$work/scan692_two/be2" "$work/scan692_two/home"
-export QUICKPACK_HOME="$work/scan692_two/home"
+mkdir -p "$work/scan692_two/be1" "$work/scan692_two/be2" "$work/scan692_two-home"
+export QUICKPACK_HOME="$work/scan692_two-home"
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/scan692_two/LICENSE"
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/scan692_two/be1/LICENSE"
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/scan692_two/be2/LICENSE"
@@ -1057,8 +1057,8 @@ grep -Fq "$two_proj_real/.quickpack/backends/be2/libquickcuda.$scan_suffix" log
 
 # ── #1086: single-owner locked-package store reads (Rows 1-4, Cases A-E) ────────
 # Fixture for Rows 1, 2, and 4: libs/fixture with LICENSE, data, and a cpu entrypoint.
-mkdir -p "$work/store1086/upstream" "$work/store1086/outside/libs/fixture" "$work/store1086/home"
-export QUICKPACK_HOME="$work/store1086/home"
+mkdir -p "$work/store1086/upstream" "$work/store1086/outside/libs/fixture" "$work/store1086-home"
+export QUICKPACK_HOME="$work/store1086-home"
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/store1086/LICENSE"
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/store1086/upstream/LICENSE"
 printf 'fixture-data\n' > "$work/store1086/upstream/data"
@@ -1232,7 +1232,7 @@ if [ "$(id -u)" -ne 0 ]; then
     # Row 3: one unreadable wired backend package + one tampered libs package ->
     # BOTH `qpk scan .` and `qpk scan .quickpack` MUST still report `digest-mismatch` for libs!
     cd "$work/scan589"
-    export QUICKPACK_HOME="$work/scan589/home"
+    export QUICKPACK_HOME="$work/scan589-home"
     chmod 000 .quickpack/backends/be/be.c
     printf 'TAMPERED-1086\n' >> .quickpack/libs/p/p.txt
     for target in "." ".quickpack"; do
@@ -1288,7 +1288,7 @@ grep -Fq "[HIGH] .quickpack (path-escape)" log
 
 # (3) Manifest present, regular-file .quickpack, WITH lockfile -> qpk scan . exits 2 with HIGH path-escape.
 cat > quickpack.lock <<'YAML'
-version: 4
+version: 5
 sections:
   cpu/macos/arm64:
     backend: cpu
@@ -1319,7 +1319,7 @@ grep -Fq "[HIGH] .quickpack (path-escape)" log || {
 # (4) Refused store (regular-file .quickpack) + lockfile with NO matching target section ->
 #     store outcome MUST win (HIGH + exit 2), NOT NoSectionForBackend (exit 1).
 cat > quickpack.lock <<'YAML'
-version: 4
+version: 5
 sections:
   cuda/windows/x86_64:
     backend: cuda
