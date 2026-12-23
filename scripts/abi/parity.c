@@ -3766,6 +3766,36 @@ static void emit_saved_file(const char *id,int rc,const char *path) {
     emit(id,a);
     release(a);
 }
+// A result keeps the memory order MLX gives it: its strides, then the float32 sum over it, whose kernel (and rounding)
+// depends on that order. The input is transposed (batch and row axes swapped, the last axis dense for 5 to 8).
+static mlx_array layout_op(const row *r,int k) {
+    mlx_array x=make_with(r->dt,r->dims,r->rank,r->seeds[0],signed_value),v=mlx_array_new(),y=mlx_array_new();
+    if(k<5) OK(mlx_transpose(&v,x,s)); else OK(mlx_transpose_axes(&v,x,(int[]){1,0,2},3,s));
+    mlx_array none={0};
+    switch(k){
+        case 0: OK(mlx_astype(&y,v,r->dt==MLX_FLOAT32?MLX_BFLOAT16:MLX_FLOAT32,s)); break;
+        case 1: OK(mlx_exp(&y,v,s)); break;
+        case 2: OK(mlx_add(&y,v,v,s)); break;
+        case 3: { mlx_array c=mlx_array_new_float(1.5f); OK(mlx_multiply(&y,v,c,s)); release(c); break; }
+        case 4: OK(mlx_softmax_axis(&y,v,-1,false,s)); break;
+        case 5: OK(mlx_softmax_axis(&y,v,-1,true,s)); break;
+        case 6: OK(mlx_fast_rms_norm(&y,v,none,1e-5f,s)); break;
+        case 7: OK(mlx_fast_layer_norm(&y,v,none,none,1e-5f,s)); break;
+        case 8: OK(mlx_astype(&y,v,r->dt==MLX_FLOAT32?MLX_BFLOAT16:MLX_FLOAT32,s)); break;
+        default: exit(3);
+    }
+    release(x); release(v);
+    return y;
+}
+static void f_layout_strides(const row *r) { mlx_array y=layout_op(r,r->param); emit_strides(r->id,y); release(y); }
+static void f_layout_sum(const row *r) {
+    mlx_array y=layout_op(r,r->param),f=mlx_array_new(),t=mlx_array_new();
+    OK(mlx_astype(&f,y,MLX_FLOAT32,s));
+    OK(mlx_sum(&t,f,false,s));
+    emit(r->id,t);
+    release(y); release(f); release(t);
+}
+static void f_layout_value(const row *r) { mlx_array y=layout_op(r,r->param); emit(r->id,y); release(y); }
 // Streams in memory for the mlx_io_* exports.
 typedef struct { uint8_t data[65536]; size_t len,pos; int freed; } mem_io;
 static bool mem_ok(void *d){ (void)d; return true; }

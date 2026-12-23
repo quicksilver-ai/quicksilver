@@ -6723,10 +6723,10 @@ pub fn mlx_get_array_buffer_size(res: *usize, arrays: mlx_vector_array) callconv
     defer seen.deinit(std.heap.c_allocator);
     var total: usize = 0;
     for (v.items.items) |a| {
-        const box = rawBoxFromArr(a) orelse return failErr("expected a non-empty mlx_array");
+        const box = deviceBoxFromArr("get_array_buffer_size", a) orelse return -1;
         if (box.storage == .empty) return failErr("expected a non-empty mlx_array");
         const e = seen.getOrPut(std.heap.c_allocator, @intFromPtr(box.rootBox())) catch return failErr("mlx_get_array_buffer_size: out of memory");
-        if (!e.found_existing) total += boxBufferBytes(@ptrCast(box));
+        if (!e.found_existing) total += boxBufferBytes(box.toLogical());
     }
     res.* = total;
     return 0;
@@ -8355,7 +8355,7 @@ fn saveNpyImpl(target: SaveTarget, a: mlx_array) !void {
     std.mem.writeInt(u32, head[8..12], @intCast(hdr.items.len), .little);
     const nbytes = m.nbytes();
     const data: []const u8 = if (nbytes == 0) &.{} else blk: {
-        const t = &box.rawConst()._tensor_raw;
+        const t = box.raw().outputTensor();
         const p: [*]const u8 = t.hostPtr() orelse @ptrCast(t.inlinePtr() orelse return error.UnreadableBuffer);
         break :blk p[0..nbytes];
     };
@@ -9230,15 +9230,19 @@ fn castBox(src: *ArrayBox, target_dt: ext.DType) ext.Error!*ArrayBox {
 
     const nd: usize = src.meta().ndim;
     const dst_tmp = try ext.Tensor.initContiguous(null, 0, null, src.meta().shapeSlice(), target_dt);
-    const ctype: stock_copy.CopyType = if (src.meta().isRowContiguous()) .Vector else .General;
+    // Stock `AsType::eval_gpu` + `set_copy_output_data` (`mlx/backend/common/copy.h:25-48`): a contiguous input is
+    // cast in memory order, and the result keeps its strides, data_size and flags.
+    const l = src.layout();
+    const ctype: stock_copy.CopyType = if (l.flags.contiguous) .Vector else .General;
+    const n_in: u64 = if (l.flags.contiguous) l.data_size else total;
     const plan = try stock_copy.planCopy(
         src.meta().dtype,
         target_dt,
         src.meta().shape[0..nd],
         src.meta().strides[0..nd],
         dst_tmp.strides[0..nd],
-        total,
-        total,
+        n_in,
+        n_in,
         ctype,
         false,
     );
@@ -9251,7 +9255,7 @@ fn castBox(src: *ArrayBox, target_dt: ext.DType) ext.Error!*ArrayBox {
             return stock_copy.encodeCopyInplace(ctx, enc, st, outs[0].outputTensor(), &pl);
         }
     };
-    return encodeOpAlloc1(&.{src}, .{ .dims = src.meta().shapeSlice(), .dt = target_dt }, Runner.run, .{ (try src.gpuTensor()), plan });
+    return encodeOpAlloc1(&.{src}, .{ .dims = src.meta().shapeSlice(), .dt = target_dt, .layout = if (l.flags.contiguous) l else null }, Runner.run, .{ (try src.gpuTensor()), plan });
 }
 
 const BcastInfo2 = struct {
@@ -14119,28 +14123,56 @@ pub fn mlx_std(res: *mlx_array, a: mlx_array, keepdims: bool, ddof: c_int, s: ml
     return mlx_std_axes(res, a, if (nd > 0) &all_axes else null, nd, keepdims, ddof, s);
 }
 
+/// Stock's `set_output` of RMSNorm and LayerNorm (`mlx/backend/metal/normalization.cpp:30-52`) and, without
+/// `check_rows`, of Softmax (`softmax.cpp:28-46`): the array itself when the last axis is dense in memory, whatever
+/// the order of the others, else a row-contiguous copy. The result has the returned array's layout, and the kernel
+/// runs over `data_size / last` rows.
+fn denseLastAxisBox(x: *ArrayBox, check_rows: bool) ext.Error!*ArrayBox {
+    const l = x.layout();
+    const nd: usize = l.ndim;
+    var keep = l.flags.contiguous and l.strides[nd - 1] == 1;
+    if (keep and check_rows and nd > 1) {
+        const st = l.strides[nd - 2];
+        keep = st == 0 or st == l.shape[nd - 1] or l.shape[nd - 2] == 1;
+    }
+    if (!keep) return copyBoxContiguous(x);
+    x.retain();
+    return x;
+}
+
+/// The data of `t` as (rows, last) in memory order.
+fn denseRowsTensor(t: ext.Tensor, data_size: usize, last: i32) ext.Error!ext.Tensor {
+    var r = t;
+    r.ndim = 2;
+    r.shape = @splat(0);
+    r.strides = @splat(0);
+    r.shape[0] = std.math.cast(i32, data_size / @as(usize, @intCast(last))) orelse return ext.Error.InvalidShape;
+    r.shape[1] = last;
+    r.strides[0] = last;
+    r.strides[1] = 1;
+    return r;
+}
+
 fn softmaxLastDimKernel(res: *mlx_array, src_raw: *ArrayBox, precise: bool) c_int {
-    const src_c = ensureContiguousBox(src_raw) catch return -1;
-    defer src_c.release();
-    const nd: usize = src_c.meta().ndim;
+    const nd: usize = src_raw.meta().ndim;
     if (nd == 0) return -1;
 
     // Match Stock MLX `at_least_float(a.dtype())`: preserve f16/bf16/f32 natively,
     // promote integer/bool inputs to f32.
-    const work_dt: ext.DType = switch (src_c.meta().dtype) {
-        .float16 => .float16,
-        .bfloat16 => .bfloat16,
-        else => .float32,
-    };
-    const src = castBox(src_c, work_dt) catch return -1;
+    const work_dt: ext.DType = if (isFloatDType(src_raw.meta().dtype)) src_raw.meta().dtype else .float32;
+    const cast = castBox(src_raw, work_dt) catch return -1;
+    defer cast.release();
+    const src = denseLastAxisBox(cast, false) catch return -1;
     defer src.release();
+    const l = src.layout();
+    const last = l.shape[nd - 1];
 
     const Runner = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, ax_u: usize, prec: bool) ext.Error!void {
-            return ext.ops.mlx_abi.softmaxAxisPrecise(ctx.dev, &ctx.pipelines, enc, st, outs[0].outputTensor(), ax_u, prec, abi_order);
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, n: usize, w: i32, prec: bool) ext.Error!void {
+            return ext.ops.mlx_abi.softmaxAxisPrecise(ctx.dev, &ctx.pipelines, enc, try denseRowsTensor(st, n, w), try denseRowsTensor(outs[0].outputTensor(), n, w), 1, prec, abi_order);
         }
     };
-    const out = encodeOpAlloc1(&.{src}, .{ .dims = src.meta().shapeSlice(), .dt = work_dt }, Runner.run, .{ (src.gpuTensor() catch return -1), nd - 1, precise }) catch return -1;
+    const out = encodeOpAlloc1(&.{src}, .{ .dims = src.meta().shapeSlice(), .dt = work_dt, .layout = l }, Runner.run, .{ (src.gpuTensor() catch return -1), l.data_size, last, precise }) catch return -1;
     assignResult(res, out);
     return 0;
 }
@@ -17900,7 +17932,7 @@ pub fn mlx_fast_rms_norm(res: *mlx_array, x: mlx_array, weight: mlx_array, eps: 
     const axis_size: u32 = std.math.cast(u32, last_dim) orelse return failErr("mlx_fast_rms_norm: axis_size exceeds u32");
     const xc = castBox(xb_raw, dt) catch return -1;
     defer xc.release();
-    const xb = ensureContiguousBox(xc) catch return -1;
+    const xb = denseLastAxisBox(xc, true) catch return -1;
     defer xb.release();
     const wp: ?PreparedNormParam = if (wb_raw) |w_raw|
         (prepareStockNormParam(w_raw, dt) catch return -1)
@@ -17909,7 +17941,7 @@ pub fn mlx_fast_rms_norm(res: *mlx_array, x: mlx_array, weight: mlx_array, eps: 
     defer if (wp) |p| p.box.release();
     const w_tensor: ?ext.Tensor = if (wp) |p| (p.box.gpuTensor() catch return -1) else null;
     const w_stride: u32 = if (wp) |p| p.stride else 0;
-    const n_rows: usize = xb.meta().elemCount() / @as(usize, axis_size);
+    const n_rows: usize = xb.layout().data_size / @as(usize, axis_size);
     const xt = xb.gpuTensor() catch return -1;
 
     const Runner = struct {
@@ -17954,9 +17986,9 @@ pub fn mlx_fast_rms_norm(res: *mlx_array, x: mlx_array, weight: mlx_array, eps: 
         }
     };
     const out = if (wp) |p|
-        encodeOpAlloc1(&.{ xb, p.box }, .{ .dims = xb.meta().shapeSlice(), .dt = dt }, Runner.run, .{ xt, w_tensor, dt, eps, axis_size, w_stride, n_rows }) catch return -1
+        encodeOpAlloc1(&.{ xb, p.box }, .{ .dims = xb.meta().shapeSlice(), .dt = dt, .layout = xb.layout() }, Runner.run, .{ xt, w_tensor, dt, eps, axis_size, w_stride, n_rows }) catch return -1
     else
-        encodeOpAlloc1(&.{xb}, .{ .dims = xb.meta().shapeSlice(), .dt = dt }, Runner.run, .{ xt, w_tensor, dt, eps, axis_size, w_stride, n_rows }) catch return -1;
+        encodeOpAlloc1(&.{xb}, .{ .dims = xb.meta().shapeSlice(), .dt = dt, .layout = xb.layout() }, Runner.run, .{ xt, w_tensor, dt, eps, axis_size, w_stride, n_rows }) catch return -1;
     assignResult(res, out);
     return 0;
 }
@@ -21104,7 +21136,7 @@ pub fn mlx_fast_layer_norm(out: *mlx_array, a: mlx_array, weight: mlx_array, bia
 
     const xc = castBox(x_raw, dt) catch return -1;
     defer xc.release();
-    const xb = ensureContiguousBox(xc) catch return -1;
+    const xb = denseLastAxisBox(xc, true) catch return -1;
     defer xb.release();
     const wp: ?PreparedNormParam = if (w_raw) |w| (prepareStockNormParam(w, dt) catch return -1) else null;
     defer if (wp) |p| p.box.release();
@@ -21116,7 +21148,7 @@ pub fn mlx_fast_layer_norm(out: *mlx_array, a: mlx_array, weight: mlx_array, bia
     const bt: ?ext.Tensor = if (bp) |p| (p.box.gpuTensor() catch return -1) else null;
     const w_stride: u32 = if (wp) |p| p.stride else 0;
     const b_stride: u32 = if (bp) |p| p.stride else 0;
-    const n_rows: usize = xb.meta().elemCount() / @as(usize, axis_size);
+    const n_rows: usize = xb.layout().data_size / @as(usize, axis_size);
 
     var ins_buf: [3]*ArrayBox = undefined;
     var ins_len: usize = 0;
@@ -21178,7 +21210,7 @@ pub fn mlx_fast_layer_norm(out: *mlx_array, a: mlx_array, weight: mlx_array, bia
     };
     const res_box = encodeOpAlloc1(
         ins_buf[0..ins_len],
-        .{ .dims = xb.meta().shapeSlice(), .dt = dt },
+        .{ .dims = xb.meta().shapeSlice(), .dt = dt, .layout = xb.layout() },
         Runner.run,
         .{ xt, wt, bt, dt, eps, axis_size, w_stride, b_stride, n_rows },
     ) catch return -1;
