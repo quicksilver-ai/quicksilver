@@ -6162,34 +6162,37 @@ test "gpu: #1313 mlx_quantize reads bf16/f16/f32 directly (exact 2/4/6/8-bit and
         }
     }
 
-    for (dtypes) |dt| {
-        var w_f32: [ROWS * COLS]f32 = undefined;
-        var w_bf16: [ROWS * COLS]u16 = undefined;
-        var w_f16: [ROWS * COLS]u16 = undefined;
-        for (0..ROWS * COLS) |i| {
-            switch (dt) {
-                .bfloat16 => {
-                    const b = qs.f32ToBf16(base_f32[i]);
-                    w_bf16[i] = b;
-                    w_f32[i] = @bitCast(@as(u32, b) << 16);
-                },
-                .float16 => {
-                    const h: f16 = @floatCast(base_f32[i]);
-                    w_f16[i] = @bitCast(h);
-                    w_f32[i] = @floatCast(h);
-                },
-                .float32 => w_f32[i] = base_f32[i],
-                else => unreachable,
+    {
+        const ctx = try m.getContext();
+        var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x1313_0001 });
+        defer case.deinit();
+
+        for (dtypes) |dt| {
+            var w_f32: [ROWS * COLS]f32 = undefined;
+            var w_bf16: [ROWS * COLS]u16 = undefined;
+            var w_f16: [ROWS * COLS]u16 = undefined;
+            for (0..ROWS * COLS) |i| {
+                switch (dt) {
+                    .bfloat16 => {
+                        const b = qs.f32ToBf16(base_f32[i]);
+                        w_bf16[i] = b;
+                        w_f32[i] = @bitCast(@as(u32, b) << 16);
+                    },
+                    .float16 => {
+                        const h: f16 = @floatCast(base_f32[i]);
+                        w_f16[i] = @bitCast(h);
+                        w_f32[i] = @floatCast(h);
+                    },
+                    .float32 => w_f32[i] = base_f32[i],
+                    else => unreachable,
+                }
             }
-        }
-        const sh = [_]c_int{ ROWS, COLS };
-        const w_arr = switch (dt) {
-            .bfloat16 => m.mlx_array_new_data(@ptrCast(&w_bf16), &sh, 2, .bfloat16),
-            .float16 => m.mlx_array_new_data(@ptrCast(&w_f16), &sh, 2, .float16),
-            .float32 => m.mlx_array_new_data(@ptrCast(&w_f32), &sh, 2, .float32),
-            else => unreachable,
-        };
-        defer _ = m.mlx_array_free(w_arr);
+            const w_arr = (switch (dt) {
+                .bfloat16 => try case.mlxInput("w_bf16", .bfloat16, &.{ ROWS, COLS }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &w_bf16 } }),
+                .float16 => try case.mlxInput("w_f16", .float16, &.{ ROWS, COLS }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &w_f16 } }),
+                .float32 => try case.mlxInput("w_f32", .float32, &.{ ROWS, COLS }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &w_f32 } }),
+                else => unreachable,
+            }).mlx_arr.?;
 
         for (gs_list) |gs| {
             const ng: usize = COLS / gs;
@@ -6300,6 +6303,8 @@ test "gpu: #1313 mlx_quantize reads bf16/f16/f32 directly (exact 2/4/6/8-bit and
                 }
             }
         }
+        }
+        try case.finish();
     }
 
     // Peak-memory ceiling on the 248320 x 2048 bf16 6-bit case (#1313):
