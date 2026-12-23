@@ -77,6 +77,8 @@ pub const OwnedHostProbe = struct {
     /// `"probed"` or `"declared"` for concise one-line command diagnostics.
     origin_label: []const u8 = "probed",
     overlay_note: ?[]u8 = null,
+    /// True when backend resolution fell back to `cpu` due to no usable GPU backend (#1400).
+    cpu_fallback: bool = false,
 
     pub fn deinit(self: *OwnedHostProbe, a: Allocator) void {
         if (self.name) |v| a.free(v);
@@ -458,11 +460,9 @@ pub fn loadDeviceProfileFile(
         else => return err,
     };
     defer res.deinit(allocator);
-    if (res.rule == .cpu_fallback) {
-        std.debug.print("qpk: {s}\n", .{CPU_FALLBACK_NOTICE});
-    }
 
-    const next = try ownedHostProbeFromDeviceProfile(allocator, &res.profile, file_path, res.backend);
+    var next = try ownedHostProbeFromDeviceProfile(allocator, &res.profile, file_path, res.backend);
+    next.cpu_fallback = (res.rule == .cpu_fallback);
     out.deinit(allocator);
     out.* = next;
     try setOptDup(allocator, &out.profile_path, file_path);
@@ -710,7 +710,7 @@ pub fn resolveDeclarationWithEnvAlloc(
         }
     };
     defer res.deinit(allocator);
-    if (res.overlay_note.len > 0 or res.rule == .cpu_fallback) {
+    if (res.overlay_note.len > 0) {
         if (formatQpkStatusLineAlloc(allocator, &res, catalog_id != null)) |line| {
             defer allocator.free(line);
             std.debug.print("{s}", .{line});
@@ -722,6 +722,7 @@ pub fn resolveDeclarationWithEnvAlloc(
     if (catalog_id != null) {
         out.origin_label = "declared";
     }
+    out.cpu_fallback = (res.rule == .cpu_fallback);
     if (res.overlay_note.len > 0) {
         out.overlay_note = try allocator.dupe(u8, res.overlay_note);
     }
@@ -787,15 +788,28 @@ pub fn printDeviceSummaryLine(
     const id_label = probe.gpu_family orelse probe.device_id orelse probe.device orelse "cpu";
     const chip_label = probe.chip orelse "unknown";
 
-    std.debug.print("qpk: device {s} \"{s}\" ({s}), backend {s}; target {s}/{s}/{s}\n", .{
-        id_label,
-        chip_label,
-        probe.origin_label,
-        probe.endpoint,
-        triple.backend,
-        triple.os,
-        triple.arch,
-    });
+    if (probe.cpu_fallback) {
+        std.debug.print("qpk: device {s} \"{s}\" ({s}), backend {s}; target {s}/{s}/{s}; {s}\n", .{
+            id_label,
+            chip_label,
+            probe.origin_label,
+            probe.endpoint,
+            triple.backend,
+            triple.os,
+            triple.arch,
+            CPU_FALLBACK_NOTICE,
+        });
+    } else {
+        std.debug.print("qpk: device {s} \"{s}\" ({s}), backend {s}; target {s}/{s}/{s}\n", .{
+            id_label,
+            chip_label,
+            probe.origin_label,
+            probe.endpoint,
+            triple.backend,
+            triple.os,
+            triple.arch,
+        });
+    }
 }
 
 test "#415 (Test 5): presence agreement across quickdevice, devmatch.MatchProfile, and qpk OwnedHostProbe" {
