@@ -957,6 +957,16 @@ reduce_mlx.bf16.row_extra_sum	mlx_sum_axis	reduce_mlx_bf16	0	bfloat16	2x133	-
 reduce_mlx.bf16.row_extra_mean	mlx_mean_axis	reduce_mlx_bf16	1	bfloat16	2x133	-
 reduce_mlx.bf16.row_blocks_sum	mlx_sum_axis	reduce_mlx_bf16	0	bfloat16	2x4103	-
 reduce_mlx.bf16.row_blocks_mean	mlx_mean_axis	reduce_mlx_bf16	1	bfloat16	2x4103	-
+reduce_col.f32.col_looped	mlx_sum_axis	axis_keepdims	-	float32	2x100x67	29
+reduce_col.f32.col_2pass	mlx_sum_axis	axis_keepdims	-	float32	2x512x67	31
+reduce_col.bf16.col_2pass	mlx_sum_axis	axis_keepdims	-	bfloat16	2x512x67	37
+reduce_col.bf16.col_2pass_mean	mlx_mean_axis	axis_keepdims	-	bfloat16	2x512x67	41
+reduce_all.f32.all_2pass	mlx_sum	flag	-	float32	2x8197	43
+reduce_all.bf16.all_2pass	mlx_sum	flag	-	bfloat16	2x8197	47
+reduce_bool.all_2pass	mlx_all	flag	-	bool	2x8197	53
+argmax.f32.2pass	mlx_argmax_axis	axis_keepdims	-	float32	2x5003	59
+argmax.bf16.2pass	mlx_argmax_axis	axis_keepdims	-	bfloat16	2x5003	61
+argmax.i32.2pass	mlx_argmax_axis	axis_keepdims	-	int32	2x5003	67
 softmax.f32	mlx_softmax_axis	softmax_last	-	float32	1x1x5x64	11
 softmax.bf16	mlx_softmax_axis	softmax_last	-	bfloat16	1x1x5x64	11
 softmax_mlx.bf16.precise_row	mlx_softmax_axis	softmax_shifted	1	bfloat16	2x133	11
