@@ -11905,7 +11905,8 @@ fn quantAdmit(a: QuantArgs) ?QuantDims {
     };
 
     if (a.op == .quantize) {
-        // Stock reads w as float, computes in f32 and stores scales and biases in w.dtype.
+        // Stock reads w directly in its dtype, computes in f32, and stores scales/biases in w.dtype (#1313).
+        qd.compute_dtype = wt.dtype;
         qd.out_dtype = wt.dtype;
         return qd;
     }
@@ -11998,10 +11999,15 @@ const QuantKernel = struct {
             errdefer sc.release();
             return .{ wq, sc, try allocOutputBox(specs[2].dims, specs[2].dt) };
         }
-        if (wb.meta().dtype != .float32) return ext.Error.InvalidDType;
+        const fn_name: [:0]const u8 = switch (wb.meta().dtype) {
+            .bfloat16 => "qs_quantize_affine_bf16",
+            .float16 => "qs_quantize_affine_f16",
+            .float32 => "qs_quantize_affine_f32",
+            else => return ext.Error.InvalidDType,
+        };
         const Runner = struct {
-            fn run(ctx: *root.Context, enc: *ext.Encoder, os: []const *ArrayBox, wt: ext.Tensor, p: QsQuantParams) ext.Error!void {
-                const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_quantize_affine_f32");
+            fn run(ctx: *root.Context, enc: *ext.Encoder, os: []const *ArrayBox, wt: ext.Tensor, p: QsQuantParams, nm: [:0]const u8) ext.Error!void {
+                const pso = try getElemPso(ctx.dev, &ctx.pipelines, nm);
                 enc.setPipeline(pso);
                 try enc.setTensorReadOnly(wt, 0);
                 try enc.setTensor(os[0].outputTensor(), 1);
@@ -12009,10 +12015,11 @@ const QuantKernel = struct {
                 try enc.setTensor(os[2].outputTensor(), 3);
                 try enc.setValue(QsQuantParams, &p, 4);
                 const ng_v = p.K / p.group_size;
-                try enc.dispatchThreads(.{ ng_v, p.rows, 1 }, .{ @min(ng_v, 64), 1, 1 });
+                const tg_groups: u32 = @min(ng_v, 4);
+                try enc.dispatchThreadgroups(.{ ceilDiv(ng_v, 4), p.rows, 1 }, .{ tg_groups * 32, 1, 1 });
             }
         };
-        return encodeOpAllocN(3, &.{wb}, specs, Runner.run, .{ try wb.gpuTensor(), quantParams(qd) });
+        return encodeOpAllocN(3, &.{wb}, specs, Runner.run, .{ try wb.gpuTensor(), quantParams(qd), fn_name });
     }
 
     fn dequantize(qd: QuantDims, wb: *ArrayBox, sb: *ArrayBox, bb: *ArrayBox, spec: OutputSpec) ext.Error!*ArrayBox {
@@ -12130,32 +12137,18 @@ fn gatherDequantizeSelected(qd: QuantDims, gi: GatherIndices, w: mlx_array, scal
 fn materializeAffineQuantGroup(wb_raw: *ArrayBox, qd: QuantDims) ext.Error![3]*ArrayBox {
     const wb_c = try ensureContiguousBox(wb_raw);
     defer wb_c.release();
-    const wb = try castBox(wb_c, qd.compute_dtype);
-    defer wb.release();
 
-    const nd = wb.meta().ndim;
-    var q_dims = wb.meta().shape;
+    const nd = wb_c.meta().ndim;
+    var q_dims = wb_c.meta().shape;
     q_dims[nd - 1] = qd.packed_dim;
-    var sb_dims = wb.meta().shape;
+    var sb_dims = wb_c.meta().shape;
     sb_dims[nd - 1] = qd.groups_dim;
 
-    const outs = try QuantKernel.quantize(qd, wb, .{
+    return QuantKernel.quantize(qd, wb_c, .{
         .{ .dims = q_dims[0..nd], .dt = .uint32 },
-        .{ .dims = sb_dims[0..nd], .dt = qd.compute_dtype },
-        .{ .dims = sb_dims[0..nd], .dt = qd.compute_dtype },
+        .{ .dims = sb_dims[0..nd], .dt = qd.out_dtype },
+        .{ .dims = sb_dims[0..nd], .dt = qd.out_dtype },
     });
-    const wq = outs[0];
-    const sc_c = outs[1];
-    const bi_c = outs[2];
-    errdefer wq.release();
-    defer {
-        sc_c.release();
-        bi_c.release();
-    }
-    const sc = try castBox(sc_c, qd.out_dtype);
-    errdefer sc.release();
-    const bi = try castBox(bi_c, qd.out_dtype);
-    return .{ wq, sc, bi };
 }
 
 pub fn mlx_quantize(
