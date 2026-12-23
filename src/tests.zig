@@ -5236,8 +5236,8 @@ test "hal.KernelBundle: sourceFor precedence, preflight fail-loudly, prebuilt pr
                 .copyD2H = copyD2H,
                 .kernelCompile = kCompile,
                 .kernelCompileFc = null,
-            .kernelRegisterPrecompiled = null,
-            .kernelRuntimeCompileEntry = null,
+                .kernelRegisterPrecompiled = null,
+                .kernelRuntimeCompileEntry = null,
                 .kernelRelease = noopRel,
                 .eventCreate = evCreate,
                 .eventRelease = noopRel,
@@ -11554,8 +11554,8 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
                 .copyD2H = undefined,
                 .kernelCompile = undefined,
                 .kernelCompileFc = null,
-            .kernelRegisterPrecompiled = null,
-            .kernelRuntimeCompileEntry = null,
+                .kernelRegisterPrecompiled = null,
+                .kernelRuntimeCompileEntry = null,
                 .kernelRelease = undefined,
                 .eventCreate = undefined,
                 .eventRelease = undefined,
@@ -15890,6 +15890,140 @@ test "#1231 Row 6 & Row 7a: map iterator return codes and cross-thread ErrFrame 
     th.join();
     try std.testing.expect(!m.slice_a_test.activeErrFrameForTest());
     try std.testing.expectEqual(@as(usize, 64), cap.calls);
+}
+
+test "#1231: user closures and error handlers run outside outer ErrFrame without losing or doubling errors" {
+    const m = qs.mlx;
+    const ErrCap = struct {
+        calls: usize = 0,
+        len: usize = 0,
+        buf: [1024]u8 = @splat(0),
+        reenter_once: bool = false,
+        saw_no_frame_in_handler: bool = false,
+
+        fn onErr(msg_z: ?[*:0]const u8, data: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(data.?));
+            self.calls += 1;
+            if (!m.slice_a_test.activeErrFrameForTest()) self.saw_no_frame_in_handler = true;
+            const s = if (msg_z) |p| std.mem.span(p) else "";
+            const n = @min(s.len, self.buf.len);
+            @memcpy(self.buf[0..n], s[0..n]);
+            self.len = n;
+            if (self.reenter_once) {
+                self.reenter_once = false;
+                var out = m.mlx_array_new();
+                defer _ = m.mlx_array_free(out);
+                const empty = m.mlx_array_new();
+                defer _ = m.mlx_array_free(empty);
+                _ = m.mlx_reshape(&out, empty, &[_]c_int{1}, 1, m.mlx_default_cpu_stream_new());
+            }
+        }
+        fn msg(self: *const @This()) []const u8 {
+            return self.buf[0..self.len];
+        }
+        fn reset(self: *@This()) void {
+            self.calls = 0;
+            self.len = 0;
+            self.reenter_once = false;
+            self.saw_no_frame_in_handler = false;
+            var drain: [1024]u8 = undefined;
+            _ = m.takeError(&drain);
+        }
+    };
+
+    const ClosureCtx = struct {
+        ret_rc: c_int,
+        inner_rc: c_int = 99,
+        saw_no_frame: bool = false,
+
+        fn fun(res: *m.mlx_vector_array, _: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(payload.?));
+            self.saw_no_frame = !m.slice_a_test.activeErrFrameForTest();
+            var out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out);
+            const vals = [_]f64{ 1, 2, 3, 4 };
+            const f = m.mlx_array_new_data(&vals, &[_]c_int{4}, 1, .float64);
+            defer _ = m.mlx_array_free(f);
+            self.inner_rc = m.mlx_reshape(&out, f, &[_]c_int{ 2, 2 }, 2, m.mlx_default_gpu_stream_new());
+            res.* = m.mlx_vector_array_new();
+            return self.ret_rc;
+        }
+    };
+
+    var cap: ErrCap = .{};
+    m.mlx_set_error_handler(&ErrCap.onErr, &cap, null);
+    defer m.mlx_set_error_handler(null, null, null);
+    defer cap.reset();
+
+    const empty_in = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(empty_in);
+
+    // (a) Direct closure: failing inner mlx_reshape, closure returns 0 -> rc==0, calls==1, message names float64.
+    {
+        var cctx: ClosureCtx = .{ .ret_rc = 0 };
+        const cls = m.mlx_closure_new_func_payload(&ClosureCtx.fun, &cctx, null);
+        defer _ = m.mlx_closure_free(cls);
+        var out_v = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(out_v);
+        cap.reset();
+        const rc = m.mlx_closure_apply(&out_v, cls, empty_in);
+        try std.testing.expectEqual(@as(c_int, 0), rc);
+        try std.testing.expect(cctx.saw_no_frame);
+        try std.testing.expect(cctx.inner_rc != 0);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "float64") != null);
+        try std.testing.expect(m.errorPending());
+    }
+
+    // (b) Direct closure: failing inner mlx_reshape, closure returns -1 -> rc==-1, calls==1 (no duplicate fallback).
+    {
+        var cctx: ClosureCtx = .{ .ret_rc = -1 };
+        const cls = m.mlx_closure_new_func_payload(&ClosureCtx.fun, &cctx, null);
+        defer _ = m.mlx_closure_free(cls);
+        var out_v = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(out_v);
+        cap.reset();
+        const rc = m.mlx_closure_apply(&out_v, cls, empty_in);
+        try std.testing.expectEqual(@as(c_int, -1), rc);
+        try std.testing.expect(cctx.saw_no_frame);
+        try std.testing.expect(cctx.inner_rc != 0);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "float64") != null);
+    }
+
+    // (c) Compiled closure (mlx_compile -> mlx_closure_apply): both ret_rc==0 and ret_rc==-1.
+    for ([_]c_int{ 0, -1 }) |ret_rc| {
+        var cctx: ClosureCtx = .{ .ret_rc = ret_rc };
+        const raw_cls = m.mlx_closure_new_func_payload(&ClosureCtx.fun, &cctx, null);
+        defer _ = m.mlx_closure_free(raw_cls);
+        var comp_cls: m.mlx_closure = .{};
+        defer _ = m.mlx_closure_free(comp_cls);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&comp_cls, raw_cls, false));
+        var out_v = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(out_v);
+        cap.reset();
+        const rc = m.mlx_closure_apply(&out_v, comp_cls, empty_in);
+        try std.testing.expectEqual(ret_rc, rc);
+        try std.testing.expect(cctx.saw_no_frame);
+        try std.testing.expect(cctx.inner_rc != 0);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "float64") != null);
+    }
+
+    // (d) Error handler re-entry: a failing call made from inside the user error handler runs
+    //     with tls_err_frame == null and reaches the handler itself (calls == 2).
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        const empty = m.mlx_array_new();
+        defer _ = m.mlx_array_free(empty);
+        cap.reset();
+        cap.reenter_once = true;
+        try std.testing.expectEqual(@as(c_int, -1), m.mlx_reshape(&out, empty, &[_]c_int{1}, 1, m.mlx_default_cpu_stream_new()));
+        try std.testing.expect(cap.saw_no_frame_in_handler);
+        try std.testing.expectEqual(@as(usize, 2), cap.calls);
+    }
+    try std.testing.expect(!m.slice_a_test.activeErrFrameForTest());
 }
 
 test {

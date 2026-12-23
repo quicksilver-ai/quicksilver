@@ -189,6 +189,23 @@ pub const ErrFrame = struct {
 
 threadlocal var tls_err_frame: ?*ErrFrame = null;
 
+/// Named user-callback boundary (#1231): suspends any active `ErrFrame` before entering
+/// user-supplied callbacks (`mlx_closure_apply` -> `cb.fun`, `commitGlobalError` -> `handler`)
+/// so failing MLX calls made by user code open their own root frame and reach the error handler.
+const SuspendedErrFrame = struct {
+    saved: ?*ErrFrame,
+
+    fn enter() SuspendedErrFrame {
+        const saved = tls_err_frame;
+        tls_err_frame = null;
+        return .{ .saved = saved };
+    }
+
+    fn exit(self: SuspendedErrFrame) void {
+        tls_err_frame = self.saved;
+    }
+};
+
 /// Clears error text captured by a speculative inner call that the caller recovered from
 /// (#1231 Condition 3). Must be called at every refuse-then-recover site before continuing.
 pub fn clearRecoveredError() void {
@@ -242,16 +259,24 @@ fn commitGlobalError(msg: []const u8) void {
     @memcpy(cur_buf[0..cur_n], msg[0..cur_n]);
     cur_buf[cur_n] = 0;
 
-    _ = std.c.pthread_mutex_lock(&g_err_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_err_mu);
-    if (!g_err_latched.load(.acquire)) {
-        @memcpy(g_err_buf[0..cur_n], cur_buf[0..cur_n]);
-        g_err_buf[cur_n] = 0;
-        g_err_len = cur_n;
-        g_err_latched.store(true, .release);
+    var handler: mlx_error_handler_func = null;
+    var handler_data: ?*anyopaque = null;
+    {
+        _ = std.c.pthread_mutex_lock(&g_err_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_err_mu);
+        if (!g_err_latched.load(.acquire)) {
+            @memcpy(g_err_buf[0..cur_n], cur_buf[0..cur_n]);
+            g_err_buf[cur_n] = 0;
+            g_err_len = cur_n;
+            g_err_latched.store(true, .release);
+        }
+        handler = g_err_handler;
+        handler_data = g_err_handler_data;
     }
-    if (g_err_handler) |h| {
-        h(@ptrCast(&cur_buf), g_err_handler_data);
+    if (handler) |h| {
+        const susp = SuspendedErrFrame.enter();
+        defer susp.exit();
+        h(@ptrCast(&cur_buf), handler_data);
     }
 }
 
@@ -8303,8 +8328,8 @@ fn finishCompileTape(tape: *CompileTape, closure_rc: c_int) c_int {
     const max_live = live_indices[live_count - 1];
     for (0..@as(usize, max_live) + 1) |i| {
         if (tape.nodes[i].out_box.mat_state.load(.acquire) != 0) {
-            const real_box = replayCompileNode(tape.nodes[i]) catch return if (closure_rc != 0) closure_rc else -1;
-            bindLazyBoxToReal(tape.nodes[i].out_box, real_box) catch return if (closure_rc != 0) closure_rc else -1;
+            const real_box = replayCompileNode(tape.nodes[i]) catch |err_val| return if (closure_rc != 0) closure_rc else failOpErr("finishCompileTape", err_val, &.{});
+            bindLazyBoxToReal(tape.nodes[i].out_box, real_box) catch |err_val| return if (closure_rc != 0) closure_rc else failOpErr("finishCompileTape", err_val, &.{});
         }
     }
     return closure_rc;
@@ -8403,7 +8428,11 @@ pub fn mlx_closure_free(cls: mlx_closure) callconv(.c) c_int {
 
 pub fn mlx_closure_apply(res: *mlx_vector_array, cls: mlx_closure, input: mlx_vector_array) callconv(.c) c_int {
     const cb: *ClosureBox = @ptrCast(@alignCast(cls.ctx orelse return failOp("mlx_closure_apply", "invalid argument", &.{})));
-    const inner = cb.compiled_inner orelse return cb.fun(res, input, cb.payload);
+    const inner = cb.compiled_inner orelse {
+        const susp = SuspendedErrFrame.enter();
+        defer susp.exit();
+        return cb.fun(res, input, cb.payload);
+    };
 
     // Nested compiled closures (e.g. `swiglu` calling `nn.silu`, `geglu` calling `nn.gelu_approx`)
     // inline into the active outer tape so the entire chain fuses into one kernel.

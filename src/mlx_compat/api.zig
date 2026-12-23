@@ -9,6 +9,10 @@ const builtin = @import("builtin");
 const std = @import("std");
 const raw = @import("mlx.zig");
 
+fn isNonZeroCInt(rc: c_int) bool {
+    return rc != 0;
+}
+
 fn isIterErr(rc: c_int) bool {
     return rc == 1;
 }
@@ -290,11 +294,11 @@ pub const NativeGraph = raw.NativeGraph;
 pub const elemBundle = raw.elemBundle;
 pub const elemBundleForTest = raw.elemBundleForTest;
 pub const getElemPsoForTest = raw.getElemPsoForTest;
-pub const mlx_metal_is_available = raw.mlx_metal_is_available;
+pub const mlx_metal_is_available = Wrap("mlx_metal_is_available", raw.mlx_metal_is_available).call;
 pub const mlx_device_new = raw.mlx_device_new;
 pub const mlx_device_new_type = raw.mlx_device_new_type;
 pub const mlx_device_free = raw.mlx_device_free;
-pub const mlx_device_is_available = raw.mlx_device_is_available;
+pub const mlx_device_is_available = Wrap("mlx_device_is_available", raw.mlx_device_is_available).call;
 pub const mlx_device_get_type = raw.mlx_device_get_type;
 pub const mlx_get_default_device = raw.mlx_get_default_device;
 pub const mlx_set_default_device = Wrap("mlx_set_default_device", raw.mlx_set_default_device).call;
@@ -412,7 +416,7 @@ pub const mlx_vector_string_new_data = raw.mlx_vector_string_new_data;
 pub const mlx_vector_string_free = raw.mlx_vector_string_free;
 pub const mlx_closure_new_func_payload = raw.mlx_closure_new_func_payload;
 pub const mlx_closure_free = raw.mlx_closure_free;
-pub const mlx_closure_apply = Wrap("mlx_closure_apply", raw.mlx_closure_apply).call;
+pub const mlx_closure_apply = WrapCheck("mlx_closure_apply", isNonZeroCInt, false, raw.mlx_closure_apply).call;
 pub const mlx_compile = Wrap("mlx_compile", raw.mlx_compile).call;
 pub const mlx_detail_compile_clear_cache = Wrap("mlx_detail_compile_clear_cache", raw.mlx_detail_compile_clear_cache).call;
 pub const mlx_map_string_to_array_new = raw.mlx_map_string_to_array_new;
@@ -717,7 +721,6 @@ const infallible_cint_decls = [_][]const u8{
     "mlx_device_free",
     "mlx_device_get_type",
     "mlx_device_info_free",
-    "mlx_device_is_available",
     "mlx_fast_metal_kernel_config_free",
     "mlx_fast_metal_kernel_free",
     "mlx_get_active_memory",
@@ -728,7 +731,6 @@ const infallible_cint_decls = [_][]const u8{
     "mlx_map_string_to_array_iterator_free",
     "mlx_map_string_to_string_free",
     "mlx_map_string_to_string_iterator_free",
-    "mlx_metal_is_available",
     "mlx_metal_is_nax_available",
     "mlx_random_seed",
     "mlx_reset_peak_memory",
