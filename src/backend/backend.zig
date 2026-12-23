@@ -112,13 +112,13 @@ pub const KernelBundle = struct {
     }
 
     /// Fail loudly at preflight when a target backend has no loadable artifact, has an empty payload,
-    /// requests `.mlx_safe` on a non-Metal backend (Metal-only), or requests `.precise`/`.mlx_safe`
-    /// on a prebuilt binary (math mode is `unknown` until verified precision lands).
+    /// requests a Metal-only mode (`.mlx_safe`/`.mlx_stock`) on a non-Metal backend, or requests a
+    /// non-`.fast` mode on a prebuilt binary (math mode is `unknown` until verified precision lands).
     pub fn preflight(self: KernelBundle, kind: BackendKind) Error!void {
         const entry = self.sourceFor(kind) orelse return Error.UnsupportedOperation;
         if (entry.src.len == 0) return Error.PipelineCompileFailed;
-        if (self.math_mode == .mlx_safe and kind != .metal) return Error.UnsupportedOperation;
-        if (entry.lang.isPrebuilt() and (self.math_mode == .precise or self.math_mode == .mlx_safe)) return Error.PipelineCompileFailed;
+        if (self.math_mode.isMetalOnly() and kind != .metal) return Error.UnsupportedOperation;
+        if (entry.lang.isPrebuilt() and self.math_mode.forbidsPrebuilt()) return Error.PipelineCompileFailed;
     }
 };
 

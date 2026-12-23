@@ -26,6 +26,7 @@ const metal_verify_record = @import("metal_verify_record");
 
 const IDENTITY_FORMAT = "qs-aot-identity-v1";
 const PROBE_FORMAT = "qs-aot-probe-v2";
+const UNIT_DUMP_FORMAT = "qs-aot-unit-dump-v1";
 
 const MathFlagKind = enum {
     fmetal_math_mode,
@@ -322,7 +323,8 @@ fn parseMode(s: []const u8) !metal_units.MathMode {
     if (std.mem.eql(u8, s, "fast")) return .fast;
     if (std.mem.eql(u8, s, "precise")) return .precise;
     if (std.mem.eql(u8, s, "mlx_safe")) return .mlx_safe;
-    std.debug.print("[qs-aot] ERROR: unknown mode '{s}' (expected fast|precise|mlx_safe)\n", .{s});
+    if (std.mem.eql(u8, s, "mlx_stock")) return .mlx_stock;
+    std.debug.print("[qs-aot] ERROR: unknown mode '{s}' (expected fast|precise|mlx_safe|mlx_stock)\n", .{s});
     return error.InvalidMathMode;
 }
 
@@ -1690,7 +1692,7 @@ fn compileOneJob(ctx: *WorkerCtx, idx: usize) void {
             argv.append(ctx.allocator, opts.metal_fp32_functions_flag) catch return;
         },
         .fmath_mode, .legacy_fast_math => {
-            if (job.mode == .precise or job.mode == .mlx_safe) {
+            if (job.mode != .fast) {
                 job.err_msg = std.fmt.allocPrint(
                     ctx.allocator,
                     "refusing mislabelled entry for '{s}' mode '{s}': legacy math flag kind '{s}' cannot express '{s}'",
@@ -1765,6 +1767,145 @@ pub fn main(init: std.process.Init) !void {
     };
 }
 
+fn metalStdName(s: metal_units.MetalStd) []const u8 {
+    return switch (s) {
+        .metal3_2 => "metal3.2",
+        .metal4_0 => "metal4.0",
+    };
+}
+
+fn sanitizeUnitFilename(allocator: std.mem.Allocator, idx: usize, name: []const u8) ![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    const prefix = try std.fmt.allocPrint(allocator, "unit_{d:0>3}_", .{idx});
+    defer allocator.free(prefix);
+    try out.appendSlice(allocator, prefix);
+    for (name) |c| {
+        const ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '.' or c == '_' or c == '-';
+        try out.append(allocator, if (ok) c else '_');
+    }
+    if (!std.mem.endsWith(u8, out.items, ".metal")) {
+        try out.appendSlice(allocator, ".metal");
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+const DumpModeRecord = struct {
+    mode: []const u8,
+    cli_flags: []const []const u8,
+    metal_math_mode_flag: []const u8,
+    metal_fp32_functions_flag: []const u8,
+    macros: []const []const u8,
+    metal_api_math_mode: []const u8,
+    metal_fp_functions: []const u8,
+    macro_mask: u32,
+};
+
+const DumpUnitRecord = struct {
+    id: ?[]const u8,
+    name: []const u8,
+    source_file: []const u8,
+    source_sha256: [64]u8,
+    metal_std: []const u8,
+    std_flag: []const u8,
+    lang_ver: u32,
+    aot: []const u8,
+    is_generated: bool,
+    entries: []const []const u8,
+    modes: []const DumpModeRecord,
+};
+
+const DumpManifest = struct {
+    format: []const u8,
+    units: []const DumpUnitRecord,
+};
+
+/// Emit every unit's assembled MSL source, math-mode compile flags, and entry points directly
+/// from `metal_units` + `metal_units.compileOptions` (single owner; zero duplicate tables).
+fn writeUnitDump(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    out_dir: std.Io.Dir,
+    units: []const metal_units.Unit,
+) !void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const aa = arena_state.allocator();
+
+    const dumped = try aa.alloc(DumpUnitRecord, units.len);
+    for (units, 0..) |u, idx| {
+        const src_file = try sanitizeUnitFilename(aa, idx, u.name);
+        {
+            var f = try out_dir.createFile(io, src_file, .{});
+            defer f.close(io);
+            try f.writeStreamingAll(io, u.source);
+        }
+
+        const sha_hex = std.fmt.bytesToHex(metal_units.sourceSha256(u.source), .lower);
+
+        const entries_slice: []const []const u8 = if (u.entries.len > 0) blk: {
+            const arr = try aa.alloc([]const u8, u.entries.len);
+            for (u.entries, 0..) |e, ei| arr[ei] = e;
+            break :blk arr;
+        } else if (u.fn_name) |fn_n| blk: {
+            const arr = try aa.alloc([]const u8, 1);
+            arr[0] = fn_n;
+            break :blk arr;
+        } else &.{};
+
+        const mode_recs = try aa.alloc(DumpModeRecord, u.modes.len);
+        for (u.modes, 0..) |mode, mi| {
+            const opts = metal_units.compileOptions(mode, u.metal_std);
+            mode_recs[mi] = .{
+                .mode = mode.name(),
+                .cli_flags = opts.cli_flags,
+                .metal_math_mode_flag = opts.metal_math_mode_flag,
+                .metal_fp32_functions_flag = opts.metal_fp32_functions_flag,
+                .macros = opts.macros,
+                .metal_api_math_mode = @tagName(opts.metal_api_math_mode),
+                .metal_fp_functions = @tagName(opts.metal_fp_functions),
+                .macro_mask = opts.macro_mask,
+            };
+        }
+
+        dumped[idx] = .{
+            .id = if (u.id) |uid| @tagName(uid) else null,
+            .name = u.name,
+            .source_file = src_file,
+            .source_sha256 = sha_hex,
+            .metal_std = metalStdName(u.metal_std),
+            .std_flag = u.metal_std.stdFlag(),
+            .lang_ver = u.metal_std.langVer(),
+            .aot = @tagName(u.aot),
+            .is_generated = u.is_generated,
+            .entries = entries_slice,
+            .modes = mode_recs,
+        };
+    }
+
+    const manifest: DumpManifest = .{
+        .format = UNIT_DUMP_FORMAT,
+        .units = dumped,
+    };
+    const json_bytes = try std.json.Stringify.valueAlloc(aa, manifest, .{ .whitespace = .indent_2 });
+
+    const tmp_name = ".manifest.json.tmp";
+    {
+        var f = try out_dir.createFile(io, tmp_name, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, json_bytes);
+        try f.writeStreamingAll(io, "\n");
+    }
+    try out_dir.rename(tmp_name, out_dir, "manifest.json", io);
+}
+
+fn runDumpUnitsMode(gpa: std.mem.Allocator, io: std.Io, out_dir_path: []const u8) !void {
+    try std.Io.Dir.cwd().createDirPath(io, out_dir_path);
+    var out_dir = try std.Io.Dir.cwd().openDir(io, out_dir_path, .{});
+    defer out_dir.close(io);
+    try writeUnitDump(gpa, io, out_dir, &metal_units.units);
+}
+
 fn runMain(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
@@ -1774,6 +1915,15 @@ fn runMain(init: std.process.Init) !void {
     var it = try init.minimal.args.iterateAllocator(gpa);
     defer it.deinit();
     while (it.next()) |a| try args.append(gpa, a);
+
+    // Inspection dump: --dump-units <out_dir>
+    if (args.items.len >= 2 and std.mem.eql(u8, args.items[1], "--dump-units")) {
+        if (args.items.len != 3) {
+            std.debug.print("usage: qs-aot --dump-units <out_dir>\n", .{});
+            return error.UsageFailure;
+        }
+        return runDumpUnitsMode(gpa, io, args.items[2]);
+    }
 
     // Step 1: --identity <base_record_out> <fetch_pinned_sh> [--hash-cache <cache_file>]
     if (args.items.len >= 2 and std.mem.eql(u8, args.items[1], "--identity")) {
@@ -2078,7 +2228,7 @@ fn runMain(init: std.process.Init) !void {
         const tail = try std.fmt.allocPrint(
             gpa,
             " }},\n        .lang_ver = 0x{x:0>8},\n        .math_mode = {d},\n        .metallib = @embedFile(\"{s}\"),\n    }},\n",
-            .{ job.lang_ver, @intFromEnum(job.mode), job.lib_filename },
+            .{ job.lang_ver, @backingInt(job.mode), job.lib_filename },
         );
         defer gpa.free(tail);
         try zig_out.appendSlice(gpa, tail);
@@ -2110,4 +2260,65 @@ test "qs_aot: parseVerifyStdout conforms to metal_verify_record single-owner rul
             try std.testing.expectEqualStrings("/dev/dir", parsed.developer_dir);
         }
     }
+}
+
+test "qs_aot: writeUnitDump emits assembled LLM sources, compile flags, and entry points" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeUnitDump(allocator, io, tmp.dir, &metal_units.units);
+
+    const raw_manifest = try tmp.dir.readFileAlloc(io, "manifest.json", allocator, .limited(8 * 1024 * 1024));
+    defer allocator.free(raw_manifest);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw_manifest, .{});
+    defer parsed.deinit();
+
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings(UNIT_DUMP_FORMAT, root.get("format").?.string);
+
+    const units_arr = root.get("units").?.array.items;
+    try std.testing.expectEqual(metal_units.units.len, units_arr.len);
+
+    var saw_core = false;
+    var saw_argmax = false;
+    var saw_trans = false;
+    for (units_arr) |uval| {
+        const uobj = uval.object;
+        const id_val = uobj.get("id").?;
+        if (id_val != .string) continue;
+        const id_str = id_val.string;
+        if (std.mem.eql(u8, id_str, "kg_llm_core")) saw_core = true;
+        if (std.mem.eql(u8, id_str, "kg_llm_argmax_partials")) saw_argmax = true;
+        if (std.mem.eql(u8, id_str, "kg_llm_transcendental")) {
+            saw_trans = true;
+            const src_file = uobj.get("source_file").?.string;
+            const dumped_msl = try tmp.dir.readFileAlloc(io, src_file, allocator, .limited(8 * 1024 * 1024));
+            defer allocator.free(dumped_msl);
+            const expected_unit = metal_units.get(.kg_llm_transcendental);
+            try std.testing.expectEqualStrings(expected_unit.source, dumped_msl);
+            try std.testing.expect(std.mem.indexOf(u8, dumped_msl, "#include \"qs_kernel.h\"") == null);
+            try std.testing.expect(std.mem.indexOf(u8, dumped_msl, "#include \"qs_rope_math.h\"") == null);
+
+            const entries_arr = uobj.get("entries").?.array.items;
+            try std.testing.expectEqual(expected_unit.entries.len, entries_arr.len);
+            for (expected_unit.entries, entries_arr) |exp_e, got_e| {
+                try std.testing.expectEqualStrings(exp_e, got_e.string);
+            }
+
+            const modes_arr = uobj.get("modes").?.array.items;
+            try std.testing.expectEqual(expected_unit.modes.len, modes_arr.len);
+            const expected_opts = metal_units.compileOptions(expected_unit.modes[0], expected_unit.metal_std);
+            const cli_arr = modes_arr[0].object.get("cli_flags").?.array.items;
+            try std.testing.expectEqual(expected_opts.cli_flags.len, cli_arr.len);
+            for (expected_opts.cli_flags, cli_arr) |exp_f, got_f| {
+                try std.testing.expectEqualStrings(exp_f, got_f.string);
+            }
+        }
+    }
+    try std.testing.expect(saw_core);
+    try std.testing.expect(saw_argmax);
+    try std.testing.expect(saw_trans);
 }

@@ -394,6 +394,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         "packages/groups/gather/kernels/qs_mlx_gather_offsets.metal",
         "packages/groups/gather/kernels/qs_mlx_quantized_gather.metal",
         "packages/groups/gather/kernels/qs_mlx_quantized_gather_nax.metal",
+        "packages/groups/gather/kernels/qs_mlx_quantized_qmm_nax.metal",
+        "packages/groups/gather/kernels/qs_mlx_quantized_qmm.metal",
     }) |wrapper| {
         flatten_gather.addFileArg(b.path(wrapper));
     }
@@ -3426,7 +3428,20 @@ pub fn build(b: *std.Build) void {
     const qs_aot_install = b.addInstallArtifact(qs_aot_exe_shared, .{});
     b.step("qs-aot-build", "Build the host AOT Metal precompiler CLI (qs-aot)").dependOn(&qs_aot_install.step);
     const run_qs_aot_unit = b.addRunArtifact(addQsTest(b, "qs-aot-unit-test", qs_aot_exe_shared.root_module, filters));
+    b.step("qs-aot-unit-test", "Run host AOT Metal precompiler (qs-aot) unit tests").dependOn(&run_qs_aot_unit.step);
     test_step.dependOn(&run_qs_aot_unit.step);
+
+    // Single-owner build dump of assembled Metal unit sources, math-mode flags, and entry points (#1297).
+    const run_dump_units = b.addRunArtifact(qs_aot_exe_shared);
+    run_dump_units.setName("dump-metal-units");
+    run_dump_units.addArg("--dump-units");
+    const dump_units_dir = run_dump_units.addOutputDirectoryArg("metal_units_dump");
+    const install_dump_units = b.addInstallDirectory(.{
+        .source_dir = dump_units_dir,
+        .install_dir = .prefix,
+        .install_subdir = "metal_units_dump",
+    });
+    b.step("dump-metal-units", "Dump assembled Metal unit sources, compile flags, and entry points from metal_units").dependOn(&install_dump_units.step);
 
     // Direct 3-step Metal AOT precompiler step (identity -> probes -> metallibs), exercised by scripts/test-toolchain-identity.sh.
     const precompile_metallibs_step = b.step("precompile-metallibs", "Run the 3-step Metal AOT precompiler (identity -> probes -> metallibs)");

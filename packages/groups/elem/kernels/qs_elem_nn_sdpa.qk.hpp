@@ -1049,30 +1049,13 @@ kernel void qs_sdpa_masked_mlx_2pass_2_bf16(
     }
 }
 
-// E4M3FN. Keep the sign bit for zero, use nearest-even, saturate infinities.
-inline uchar qs_pack_e4(float x) {
-    uint magnitude = as_type<uint>(x) & 0x7fffffffu;
-    uint sign = (as_type<uint>(x) >> 24) & 128u;
-    if (magnitude > 0x7f800000u) return uchar(sign | 127u);
-    if (magnitude >= 0x43e00000u) return uchar(sign | 126u);
-    if (magnitude < 0x3c800000u) return uchar(sign | uint(rint(abs(x) * 512.f)));
-    uint rounded = (magnitude + 0x7ffffu + ((magnitude >> 20) & 1u)) >> 20;
-    return uchar(sign | (rounded - 960u));
-}
-inline float qs_unpack_e4(uchar byte) {
-    uint sign = uint(byte & 128u) << 24;
-    uint mag = byte & 127u;
-    if (mag == 127u) return as_type<float>(sign | 0x7fc00000u);
-    uint bits = mag < 8u ? as_type<uint>(float(mag) / 512.f) : ((mag + 960u) << 20);
-    return as_type<float>(sign | bits);
-}
 kernel void qs_encode_fp8(device const float* x [[buffer(0)]], device uchar* y [[buffer(1)]],
                          constant uint* p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
-    y[i] = qs_pack_e4(x[i]);
+    y[i] = qs_fmt_f32_to_fp8_e4m3(x[i]);
 }
 kernel void qs_decode_fp8(device const uchar* x [[buffer(0)]], device float* y [[buffer(1)]],
                          constant uint* p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
-    y[i] = qs_unpack_e4(x[i]);
+    y[i] = qs_fmt_fp8_e4m3_to_f32(x[i]);
 }
 
 // Each thread owns one state row across the entire sequence.
@@ -1193,15 +1176,6 @@ kernel void qs_mask_mm(device const float* a [[buffer(0)]], device const float* 
     y[id]=acc*om;
 }
 
-constant float qs_levels[8]={0.f,.5f,1.f,1.5f,2.f,3.f,4.f,6.f};
-inline float qs_round4(float x) {
-    float a=abs(x);
-    for (uint i=0; i<7; ++i) {
-        float mid=(qs_levels[i]+qs_levels[i+1])*.5f;
-        if (a<mid || (a==mid && !(i&1))) return copysign(qs_levels[i],x);
-    }
-    return copysign(6.f,x);
-}
 kernel void qs_qq_groups(device const uint* data [[buffer(0)]], device const uchar* scales [[buffer(1)]],
     device const float* global [[buffer(2)]], device float* dst [[buffer(3)]],
     constant uint* p [[buffer(4)]], uint id [[thread_position_in_grid]]) {
@@ -1210,12 +1184,12 @@ kernel void qs_qq_groups(device const uint* data [[buffer(0)]], device const uch
     bool nv=size==16;
     float scale=0.f;
     if (p[2]) {
-        scale=nv?qs_unpack_e4(scales[id]):(scales[id]==255?NAN:exp2(float(scales[id])-127.f));
+        scale=nv?qs_fmt_fp8_e4m3_to_f32(scales[id]):qs_fmt_e8m0_to_f32(scales[id]);
     } else {
         float mx=0.f;
         for (uint i=0;i<size;++i) mx=max(mx,abs(as_type<float>(data[base+i])));
         float raw=(mx/(bits==4?6.f:448.f))*enc;
-        scale=nv?qs_unpack_e4(qs_pack_e4(raw)):exp2(clamp(ceil(log2(raw)),-127.f,127.f));
+        scale=nv?qs_fmt_fp8_e4m3_to_f32(qs_fmt_f32_to_fp8_e4m3(raw)):qs_fmt_e8m0_to_f32(qs_fmt_choose_e8m0(raw));
     }
     float decoded=scale/enc;
     if (p[2]) decoded=p[3]?scale*(global[0]/2688.f):scale;
@@ -1224,10 +1198,10 @@ kernel void qs_qq_groups(device const uint* data [[buffer(0)]], device const uch
         float val;
         if (p[2]) {
             uint code=(data[pos/(32/bits)] >> ((pos%(32/bits))*bits)) & ((1u<<bits)-1);
-            val=bits==4?qs_levels[code&7]*(code&8?-1.f:1.f):qs_unpack_e4(uchar(code));
+            val=bits==4?qs_fmt_e2m1_to_f32(qs_u8(code)):qs_fmt_fp8_e4m3_to_f32(qs_u8(code));
         } else {
             float x=scale==0.f?0.f:as_type<float>(data[pos])*(enc/scale);
-            val=bits==4?qs_round4(x):qs_unpack_e4(qs_pack_e4(x));
+            val=bits==4?qs_fmt_e2m1_to_f32(qs_fmt_f32_to_e2m1(x)):qs_fmt_fp8_e4m3_to_f32(qs_fmt_f32_to_fp8_e4m3(x));
         }
         float v=decoded*val;
         dst[pos]=p[4]==9?float(half(v)):p[4]==11?float(bfloat16_t(v)):v;

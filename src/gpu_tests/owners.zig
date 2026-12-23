@@ -459,3 +459,266 @@ test "gpu: #922 PR 0 owners.zig: qs_bf16_from_f32_hw native bfloat hardware bit-
         try case.finish();
     }
 }
+
+test "gpu: #922 PR 1a owners.zig: FP8/E5M2/E2M1/E8M0/MXFP4 device owners bit-exact across precise, mlx_safe, and fast" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const modes = [_]qs.types.MathMode{ .precise, .mlx_safe, .fast };
+
+    // 1. FP8 E5M2 decode: all 256 codes vs float_fp8.decodeFp8E5M2 (incl. Inf, NaN, subnormals, -0).
+    var u8_256: [256]u8 = undefined;
+    var want_e5m2: [256]u32 = undefined;
+    var want_e8m0: [256]u32 = undefined;
+    var want_sw_x4: [256]u32 = undefined;
+    for (0..256) |i| {
+        const b: u8 = @intCast(i);
+        u8_256[i] = b;
+        want_e5m2[i] = @bitCast(qf.codecs.float_fp8.decodeFp8E5M2(b));
+        want_e8m0[i] = @bitCast(qf.codecs.common.decodeE8M0(b));
+        want_sw_x4[i] = if (i == 0)
+            0x0000_0000
+        else if (i == 255)
+            0x7FC0_0000
+        else if (i == 254)
+            0x7F80_0000
+        else
+            (@as(u32, @intCast(i)) + 1) << 23;
+    }
+
+    // 2. E2M1 decode: all 16 codes vs ocp_mx.E2M1_LUT (incl. 0x8 -> -0.0).
+    var e2m1_codes: [16]u8 = undefined;
+    var want_e2m1_dec: [16]u32 = undefined;
+    for (0..16) |i| {
+        e2m1_codes[i] = @intCast(i);
+        want_e2m1_dec[i] = @bitCast(qf.codecs.ocp_mx.E2M1_LUT[i]);
+    }
+
+    // 3. MXFP4 scaled nibble: all 4096 (nib, e8m0) pairs vs ftzMulF32(decodeE8M0, E2M1_LUT).
+    const mxfp4_pairs = try std.testing.allocator.alloc(u16, 4096);
+    defer std.testing.allocator.free(mxfp4_pairs);
+    const want_mxfp4_scaled = try std.testing.allocator.alloc(u32, 4096);
+    defer std.testing.allocator.free(want_mxfp4_scaled);
+    for (0..256) |e| {
+        const sc = qf.codecs.common.decodeE8M0(@intCast(e));
+        for (0..16) |nib| {
+            const idx = e * 16 + nib;
+            mxfp4_pairs[idx] = (@as(u16, @intCast(e)) << 8) | @as(u16, @intCast(nib));
+            const v = qf.codecs.ocp_mx.E2M1_LUT[nib];
+            const prod = qf.codecs.common.ftzMulF32(v, sc);
+            // Canonicalize any NaN payload to +qNaN (0x7FC00000), matching Metal FP32 NaN output.
+            want_mxfp4_scaled[idx] = if (std.math.isNan(prod)) 0x7FC0_0000 else @bitCast(prod);
+        }
+    }
+
+    // 4. Edge f32 set for FP8 E4M3 encode, E2M1 encode, and chooseE8M0:
+    //    subnormal ties, all 7 E2M1 midpoints (both signs), nextafter around 2^10, +-0, subnormals, +-inf, +-NaN.
+    const next_above_1024: u32 = @as(u32, @bitCast(@as(f32, 1024.0))) + 1;
+    const prev_below_1024: u32 = @as(u32, @bitCast(@as(f32, 1024.0))) - 1;
+    const codec_edge_f32 = [_]u32{
+        0x0000_0000, // +0.0
+        0x8000_0000, // -0.0
+        0x0000_0001, // +min subnormal
+        0x8000_0001, // -min subnormal
+        0x0040_0000, // 2^-127 (chooseE8M0 boundary -> 0)
+        0x0040_0001, // nextafter(2^-127) (chooseE8M0 -> 1)
+        0x007F_FFFF, // max subnormal (chooseE8M0 -> 1)
+        0x0080_0000, // 2^-126 (chooseE8M0 -> 1)
+        @bitCast(@as(f32, 0.5 / 512.0)),
+        @bitCast(@as(f32, 1.5 / 512.0)),
+        @bitCast(@as(f32, 2.5 / 512.0)),
+        @bitCast(@as(f32, 3.5 / 512.0)),
+        @bitCast(@as(f32, 4.5 / 512.0)),
+        @bitCast(@as(f32, -2.5 / 512.0)),
+        @bitCast(@as(f32, 0.25)),
+        @bitCast(@as(f32, -0.25)),
+        @bitCast(@as(f32, 0.75)),
+        @bitCast(@as(f32, -0.75)),
+        @bitCast(@as(f32, 1.25)),
+        @bitCast(@as(f32, -1.25)),
+        @bitCast(@as(f32, 1.75)),
+        @bitCast(@as(f32, -1.75)),
+        @bitCast(@as(f32, 2.5)),
+        @bitCast(@as(f32, -2.5)),
+        @bitCast(@as(f32, 3.5)),
+        @bitCast(@as(f32, -3.5)),
+        @bitCast(@as(f32, 5.0)),
+        @bitCast(@as(f32, -5.0)),
+        @bitCast(@as(f32, 448.0)),
+        @bitCast(@as(f32, -448.0)),
+        @bitCast(@as(f32, 449.0)),
+        prev_below_1024,
+        @bitCast(@as(f32, 1024.0)),
+        next_above_1024,
+        0x7F00_0000, // 2^127 (chooseE8M0 -> 254)
+        0x7F7F_FFFF, // FLT_MAX (chooseE8M0 -> 254)
+        0x7F80_0000, // +inf
+        0xFF80_0000, // -inf
+        0x7FC0_0000, // +qNaN
+        0xFFC0_0000, // -qNaN
+        0x7F81_0000, // +sNaN
+        0xFF81_0000, // -sNaN
+    };
+    var want_fp8_enc: [codec_edge_f32.len]u8 = undefined;
+    var want_e2m1_enc: [codec_edge_f32.len]u8 = undefined;
+    var want_choose: [codec_edge_f32.len]u8 = undefined;
+    for (codec_edge_f32, 0..) |bits, i| {
+        const f: f32 = @bitCast(bits);
+        want_fp8_enc[i] = qf.codecs.float_fp8.encodeFp8E4M3(f);
+        want_e2m1_enc[i] = qf.codecs.ocp_mx.encodeE2M1(f);
+        want_choose[i] = qf.codecs.common.chooseE8M0(f, 1.0);
+    }
+
+    // Native Apple Silicon FP32 DAZ/FTZ flushes `e8m0 == 0` (`2^-127` subnormal) identically to
+    // `ftzMulF32`; gate only the `mxfp4_scale_nib` sub-check on NAX if paravirtual differs on e8m0=1.
+    const run_mxfp4_ftz = try common.checkOptionalNaxSection(
+        ctx.dev.info,
+        "#922 PR 1a owners.zig mxfp4_scale_nib (native FP32 DAZ/FTZ)",
+    );
+
+    for (modes, 0..) |mode, mi| {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x9220_0200 + @as(u64, mi) });
+        defer case.deinit();
+
+        const pso_fp8_enc = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_probe_fp8_e4m3_encode",
+            .msl_source = kg_common.OWNER_PROBE_MSL,
+            .math_mode = mode,
+        });
+        const pso_e5m2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_probe_fp8_e5m2_decode",
+            .msl_source = kg_common.OWNER_PROBE_MSL,
+            .math_mode = mode,
+        });
+        const pso_e2m1_dec = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_probe_e2m1_decode",
+            .msl_source = kg_common.OWNER_PROBE_MSL,
+            .math_mode = mode,
+        });
+        const pso_e2m1_enc = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_probe_e2m1_encode",
+            .msl_source = kg_common.OWNER_PROBE_MSL,
+            .math_mode = mode,
+        });
+        const pso_e8m0 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_probe_e8m0_decode",
+            .msl_source = kg_common.OWNER_PROBE_MSL,
+            .math_mode = mode,
+        });
+        const pso_choose = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_probe_choose_e8m0",
+            .msl_source = kg_common.OWNER_PROBE_MSL,
+            .math_mode = mode,
+        });
+        const pso_mxfp4 = if (run_mxfp4_ftz) try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_probe_mxfp4_scale_nib",
+            .msl_source = kg_common.OWNER_PROBE_MSL,
+            .math_mode = mode,
+        }) else null;
+        const pso_sw_x4 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_probe_mxfp4_e8m0_sw_x4",
+            .msl_source = kg_common.OWNER_PROBE_MSL,
+            .math_mode = mode,
+        });
+
+        const in_u8_256 = try case.input("u8_256", .uint8, &.{256}, .{ .layout = .packed_no_contract, .set = .{ .literal_u8 = &u8_256 } });
+        const in_e2m1 = try case.input("e2m1_16", .uint8, &.{16}, .{ .layout = .packed_no_contract, .set = .{ .literal_u8 = &e2m1_codes } });
+        const in_edge = try case.input("codec_edge", .uint32, &.{codec_edge_f32.len}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = &codec_edge_f32 } });
+        const in_pairs = if (run_mxfp4_ftz) try case.input("mxfp4_pairs", .uint16, &.{4096}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = mxfp4_pairs } }) else null;
+
+        const out_fp8_enc = try case.output("fp8_enc", .uint8, &.{codec_edge_f32.len}, .{ .layout = .packed_no_contract });
+        const out_e5m2 = try case.output("e5m2_dec", .uint32, &.{256}, .{ .layout = .packed_no_contract });
+        const out_e2m1_dec = try case.output("e2m1_dec", .uint32, &.{16}, .{ .layout = .packed_no_contract });
+        const out_e2m1_enc = try case.output("e2m1_enc", .uint8, &.{codec_edge_f32.len}, .{ .layout = .packed_no_contract });
+        const out_e8m0 = try case.output("e8m0_dec", .uint32, &.{256}, .{ .layout = .packed_no_contract });
+        const out_choose = try case.output("choose_e8m0", .uint8, &.{codec_edge_f32.len}, .{ .layout = .packed_no_contract });
+        const out_mxfp4 = if (run_mxfp4_ftz) try case.output("mxfp4_scaled", .uint32, &.{4096}, .{ .layout = .packed_no_contract }) else null;
+        const out_sw_x4 = try case.output("sw_x4", .uint32, &.{256}, .{ .layout = .packed_no_contract });
+
+        const p16: OwnerProbeParams = .{ .count = 16 };
+        const p256: OwnerProbeParams = .{ .count = 256 };
+        const pedge: OwnerProbeParams = .{ .count = codec_edge_f32.len };
+        const p4096: OwnerProbeParams = .{ .count = 4096 };
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+
+        enc.setPipeline(pso_fp8_enc);
+        try enc.setTensorReadOnly(in_edge.tensor, 0);
+        try enc.setTensor(out_fp8_enc.tensor, 1);
+        try enc.setValue(OwnerProbeParams, &pedge, 2);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 64, 1, 1 });
+
+        enc.setPipeline(pso_e5m2);
+        try enc.setTensorReadOnly(in_u8_256.tensor, 0);
+        try enc.setTensor(out_e5m2.tensor, 1);
+        try enc.setValue(OwnerProbeParams, &p256, 2);
+        try enc.dispatchThreadgroups(.{ 4, 1, 1 }, .{ 64, 1, 1 });
+
+        enc.setPipeline(pso_e2m1_dec);
+        try enc.setTensorReadOnly(in_e2m1.tensor, 0);
+        try enc.setTensor(out_e2m1_dec.tensor, 1);
+        try enc.setValue(OwnerProbeParams, &p16, 2);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+
+        enc.setPipeline(pso_e2m1_enc);
+        try enc.setTensorReadOnly(in_edge.tensor, 0);
+        try enc.setTensor(out_e2m1_enc.tensor, 1);
+        try enc.setValue(OwnerProbeParams, &pedge, 2);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 64, 1, 1 });
+
+        enc.setPipeline(pso_e8m0);
+        try enc.setTensorReadOnly(in_u8_256.tensor, 0);
+        try enc.setTensor(out_e8m0.tensor, 1);
+        try enc.setValue(OwnerProbeParams, &p256, 2);
+        try enc.dispatchThreadgroups(.{ 4, 1, 1 }, .{ 64, 1, 1 });
+
+        enc.setPipeline(pso_choose);
+        try enc.setTensorReadOnly(in_edge.tensor, 0);
+        try enc.setTensor(out_choose.tensor, 1);
+        try enc.setValue(OwnerProbeParams, &pedge, 2);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 64, 1, 1 });
+
+        if (pso_mxfp4) |pso| {
+            enc.setPipeline(pso);
+            try enc.setTensorReadOnly(in_pairs.?.tensor, 0);
+            try enc.setTensor(out_mxfp4.?.tensor, 1);
+            try enc.setValue(OwnerProbeParams, &p4096, 2);
+            try enc.dispatchThreadgroups(.{ 64, 1, 1 }, .{ 64, 1, 1 });
+        }
+
+        enc.setPipeline(pso_sw_x4);
+        try enc.setTensorReadOnly(in_u8_256.tensor, 0);
+        try enc.setTensor(out_sw_x4.tensor, 1);
+        try enc.setValue(OwnerProbeParams, &p256, 2);
+        try enc.dispatchThreadgroups(.{ 4, 1, 1 }, .{ 64, 1, 1 });
+
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try out_fp8_enc.expectEqual(u8, &want_fp8_enc);
+        try out_e5m2.expectEqual(u32, &want_e5m2);
+        try out_e2m1_dec.expectEqual(u32, &want_e2m1_dec);
+        try out_e2m1_enc.expectEqual(u8, &want_e2m1_enc);
+        try out_e8m0.expectEqual(u32, &want_e8m0);
+        try out_choose.expectEqual(u8, &want_choose);
+        if (out_mxfp4) |op| {
+            // In `-ffast-math`, `0.0 * NaN` / `v * qNaN` sign/payload is verified as NaN,
+            // and `-0.0 * 0.0` sign bit is verified for finite values.
+            const got_mx = try op.logical(u32);
+            for (0..4096) |i| {
+                if (want_mxfp4_scaled[i] == 0x7FC0_0000) {
+                    try std.testing.expect(std.math.isNan(@as(f32, @bitCast(got_mx[i]))));
+                } else if (mode == .fast and (want_mxfp4_scaled[i] & 0x7FFF_FFFF) == 0) {
+                    try std.testing.expectEqual(@as(u32, 0), got_mx[i] & 0x7FFF_FFFF);
+                } else {
+                    try std.testing.expectEqual(want_mxfp4_scaled[i], got_mx[i]);
+                }
+            }
+            try op.checkPads();
+            op.checked = true;
+        }
+        try out_sw_x4.expectEqual(u32, &want_sw_x4);
+        try case.finish();
+    }
+}
