@@ -5846,6 +5846,54 @@ static void f_conv_refusals(const row *r) {
     release(xi); release(e); release(x5); release(w5); release(out); release(x);
 }
 
+// Hadamard transform over the last axis, m*2^k long. param 0 default scale, 1 scale 0.5, 2 scale 1,
+// 3 transposed input, 4 the last axis sliced from a wider array, 5 a scalar, 6 a scalar with scale 1.
+static void f_hadamard(const row *r) {
+    mlx_array x=signed_in(r,0),v=mlx_array_new();
+    mlx_optional_float sc={0};
+    if(r->param==1) sc=(mlx_optional_float){.value=.5f,.has_value=true};
+    if(r->param==2 || r->param==6) sc=(mlx_optional_float){.value=1.f,.has_value=true};
+    if(r->param==3) OK(mlx_transpose(&v,x,s));
+    else if(r->param==4) OK(mlx_slice(&v,x,(int[]){0,0},2,(int[]){r->dims[0],r->dims[1]/2},2,(int[]){1,1},2,s));
+    else if(r->param>=5) OK(mlx_reshape(&v,x,NULL,0,s));
+    RUN(mlx_hadamard_transform(&y,r->param>=3?v:x,sc,s));
+    release(v); release(x);
+}
+// param = 10*inverse + k: k 0 rolls the last axis, 1 axes {0,-1}, 2 no axes, 3 {-1,-1}.
+static void f_fftshift(const row *r) {
+    static const int ax[4][2]={{-1,0},{0,-1},{0,0},{-1,-1}};
+    static const size_t nax[4]={1,2,0,2};
+    int k=r->param%10;
+    mlx_array x=in(r,0);
+    if(r->param>=10) RUN(mlx_fft_ifftshift(&y,x,ax[k],nax[k],s));
+    else RUN(mlx_fft_fftshift(&y,x,ax[k],nax[k],s));
+    release(x);
+}
+// The output is the row: dims[0] elements of fftfreq (param 0) or rfftfreq (1: n even, 2: n odd).
+static void f_fftfreq(const row *r) {
+    int n=r->dims[0];
+    if(r->param==0) RUN(mlx_fft_fftfreq(&y,n,0.3,s));
+    else RUN(mlx_fft_rfftfreq(&y,2*(n-1)+(r->param==2),0.3,s));
+}
+static void f_fft_hadamard_refusals(const row *r) {
+    mlx_array x=in(r,0),out=mlx_array_new(),e=mlx_array_new(),odd=mlx_array_new();
+    int32_t refused[8];
+    OK(mlx_ones(&e,(int[]){0,4},2,r->dt,s));
+    OK(mlx_ones(&odd,(int[]){4,0},2,r->dt,s));
+    mlx_set_error_handler(ignore_error,NULL,NULL);
+    refused[0]=mlx_hadamard_transform(&out,e,(mlx_optional_float){0},s)!=0;
+    refused[1]=mlx_hadamard_transform(&out,odd,(mlx_optional_float){0},s)!=0;
+    refused[2]=mlx_fft_fftfreq(&out,0,1.,s)!=0;
+    refused[3]=mlx_fft_fftfreq(&out,4,0.,s)!=0;
+    refused[4]=mlx_fft_rfftfreq(&out,-1,1.,s)!=0;
+    refused[5]=mlx_fft_rfftfreq(&out,4,0.,s)!=0;
+    refused[6]=mlx_fft_fftshift(&out,x,(int[]){2},1,s)!=0;
+    refused[7]=mlx_fft_ifftshift(&out,x,(int[]){-3},1,s)!=0;
+    mlx_set_error_handler(report_error,NULL,NULL);
+    emit_ints(r->id,refused,8);
+    release(x); release(out); release(e); release(odd);
+}
+
 // Runtime invariants on both providers: asserts only. GPU names, handles and allocation counters
 // are process-specific; the compared rows are in cases.inc.
 static void runtime_checks(void) {

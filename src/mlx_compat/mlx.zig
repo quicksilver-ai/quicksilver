@@ -33,6 +33,7 @@ pub const stock_binary = @import("stock_binary.zig");
 pub const stock_reduce = @import("stock_reduce.zig");
 pub const stock_scan = @import("stock_scan.zig");
 pub const stock_conv = @import("stock_conv.zig");
+pub const stock_hadamard = @import("stock_hadamard.zig");
 pub const order_window = @import("order_window.zig");
 
 /// The one math order of the `mlx_*` ABI (#562): everything reached from this file runs stock
@@ -17059,6 +17060,99 @@ pub fn mlx_conv_transpose2d(res: *mlx_array, input: mlx_array, weight: mlx_array
 
 pub fn mlx_conv_transpose3d(res: *mlx_array, input: mlx_array, weight: mlx_array, stride_0: c_int, stride_1: c_int, stride_2: c_int, padding_0: c_int, padding_1: c_int, padding_2: c_int, dilation_0: c_int, dilation_1: c_int, dilation_2: c_int, output_padding_0: c_int, output_padding_1: c_int, output_padding_2: c_int, groups: c_int, s: mlx_stream) callconv(.c) c_int {
     return runConvTranspose(3, res, input, weight, .{ stride_0, stride_1, stride_2 }, .{ padding_0, padding_1, padding_2 }, .{ dilation_0, dilation_1, dilation_2 }, .{ output_padding_0, output_padding_1, output_padding_2 }, groups, s);
+}
+
+/// `hadamard_transform` (mlx/ops.cpp:542-569).
+pub fn mlx_hadamard_transform(res: *mlx_array, a: mlx_array, scale_: mlx_optional_float, s: mlx_stream) callconv(.c) c_int {
+    const src = deviceBoxFromArr("hadamard_transform", a) orelse return -1;
+    if (src.storage == .empty) return failErr("[hadamard_transform] the array handle is empty");
+    const size = src.meta().elemCount();
+    if (size == 0) return failErr("[hadamard_transform] Does not support empty arrays.");
+    const nd = src.meta().ndim;
+    const n: i32 = if (nd > 0) src.meta().shape[nd - 1] else 1;
+    const scale: f32 = if (scale_.has_value) scale_.value else @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(n))));
+    const dt: ext.DType = if (isFloatDType(src.meta().dtype)) src.meta().dtype else .float32;
+    if (n == 1) {
+        if (scale == 1) return mlx_array_set(res, a);
+        const scale_f32 = mlx_array_new_float(scale);
+        defer _ = mlx_array_free(scale_f32);
+        var factor = mlx_array_new();
+        defer _ = mlx_array_free(factor);
+        if (mlx_astype(&factor, scale_f32, fromQsDType(dt), s) != 0) return -1;
+        return mlx_multiply(res, a, factor, s);
+    }
+    const plan = stock_hadamard.decompose(@intCast(n)) orelse return failErr("[hadamard] Only supports n = m*2^k where m in (1, 12, 20, 28) and k <= 26.");
+    const fdt = stock_route.FloatDType.fromDType(dt) orelse return failErr("[hadamard_transform] unsupported dtype");
+    const cast = castBox(src, dt) catch |e| return failErr(@errorName(e));
+    defer cast.release();
+    const in = ensureContiguousBox(cast) catch |e| return failErr(@errorName(e));
+    defer in.release();
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, f: stock_route.FloatDType, p: stock_hadamard.Plan, total: u64, sc: f32, it: ext.Tensor) ext.Error!void {
+            return stock_hadamard.encode(ctx, enc, f, p, total, sc, it, outs[0].outputTensor());
+        }
+    };
+    const in_t = in.gpuTensor() catch |e| return failErr(@errorName(e));
+    const out = encodeOpAlloc1(&.{in}, .{ .dims = in.meta().shapeSlice(), .dt = dt }, Runner.run, .{ fdt, plan, size, scale, in_t }) catch |e| return failErr(@errorName(e));
+    assignResult(res, out);
+    return 0;
+}
+
+/// `fftshift_impl` (mlx/fft.cpp:228-256): a roll by half of each axis, which takes every dtype.
+fn runFftShift(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, inverse: bool, s: mlx_stream) c_int {
+    const src = deviceBoxFromArr("fftshift", a) orelse return -1;
+    if (src.storage == .empty) return failErr("[fftshift] the array handle is empty");
+    if (axes_num == 0) return mlx_array_set(res, a);
+    const ax = (axes orelse return failErr("[fftshift] the axes pointer is null"))[0..axes_num];
+    const shifts = std.heap.c_allocator.alloc(c_int, axes_num) catch return failErr("OutOfMemory");
+    defer std.heap.c_allocator.free(shifts);
+    for (ax, shifts) |axis, *shift| {
+        const i = normAxis(axis, src.meta().ndim) orelse return failErr("[fftshift] Invalid axis for the array's dimensions.");
+        const half = @divTrunc(src.meta().shape[i], 2);
+        shift.* = if (inverse) -half else half;
+    }
+    return mlx_roll_axes(res, a, shifts.ptr, axes_num, ax.ptr, axes_num, s);
+}
+
+pub fn mlx_fft_fftshift(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, s: mlx_stream) callconv(.c) c_int {
+    return runFftShift(res, a, axes, axes_num, false, s);
+}
+
+pub fn mlx_fft_ifftshift(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, s: mlx_stream) callconv(.c) c_int {
+    return runFftShift(res, a, axes, axes_num, true, s);
+}
+
+/// `fftfreq` and `rfftfreq` (mlx/fft.cpp:301-352) with mlx-c's dtype, float32.
+fn runFftFreq(res: *mlx_array, n: c_int, d: f64, real: bool, s: mlx_stream) c_int {
+    if (n <= 0) return failErr("[fftfreq] `n` must be greater than 0.");
+    if (d == 0) return failErr("[fftfreq] `d` must be non-zero.");
+    const len: f64 = @floatFromInt(n);
+    var freqs = mlx_array_new();
+    defer _ = mlx_array_free(freqs);
+    if (real) {
+        if (mlx_arange(&freqs, 0, @floatFromInt(@divTrunc(n, 2) + 1), 1, .float32, s) != 0) return -1;
+    } else {
+        var pos = mlx_array_new();
+        defer _ = mlx_array_free(pos);
+        var neg = mlx_array_new();
+        defer _ = mlx_array_free(neg);
+        if (mlx_arange(&pos, 0, @floatFromInt(@divTrunc(@as(i64, n) + 1, 2)), 1, .float32, s) != 0) return -1;
+        if (mlx_arange(&neg, @floatFromInt(-@divTrunc(n, 2)), 0, 1, .float32, s) != 0) return -1;
+        const parts = mlx_vector_array_new_data(&[_]mlx_array{ pos, neg }, 2);
+        defer _ = mlx_vector_array_free(parts);
+        if (mlx_concatenate_axis(&freqs, parts, 0, s) != 0) return -1;
+    }
+    const scale = mlx_array_new_float(@floatCast(1.0 / (len * d)));
+    defer _ = mlx_array_free(scale);
+    return mlx_multiply(res, freqs, scale, s);
+}
+
+pub fn mlx_fft_fftfreq(res: *mlx_array, n: c_int, d: f64, s: mlx_stream) callconv(.c) c_int {
+    return runFftFreq(res, n, d, false, s);
+}
+
+pub fn mlx_fft_rfftfreq(res: *mlx_array, n: c_int, d: f64, s: mlx_stream) callconv(.c) c_int {
+    return runFftFreq(res, n, d, true, s);
 }
 
 // ── Fast NN Ops: RMSNorm, LayerNorm, RoPE, RoPE Dynamic, SDPA ───────────────

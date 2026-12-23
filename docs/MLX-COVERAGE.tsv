@@ -277,19 +277,19 @@ mlx_fast_rope_dynamic	protect-qwen	int (mlx_array *, const mlx_array, int, bool,
 mlx_fast_scaled_dot_product_attention	protect-qwen	int (mlx_array *, const mlx_array, const mlx_array, const mlx_array, float, int, const char *, const mlx_array, const mlx_array, bool, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_array, mlx_array, f32, c_int, ?[*:0]const u8, mlx_array, mlx_array, bool, mlx_stream) callconv(.c) c_int	src/attn.zig,src/dflash2.zig,src/model.zig,src/mtp.zig,src/native_blocks.zig	scripts/abi/parity.c:main	device	none
 mlx_fft_fft	mlx-non-llm	int (mlx_array *, const mlx_array, int, int, mlx_fft_norm, const mlx_stream)	missing	-	-	-	none	none
 mlx_fft_fft2	mlx-non-llm	int (mlx_array *, const mlx_array, const int *, size_t, const int *, size_t, mlx_fft_norm, const mlx_stream)	missing	-	-	-	none	none
-mlx_fft_fftfreq	mlx-non-llm	int (mlx_array *, int, double, const mlx_stream)	missing	-	-	-	none	none
+mlx_fft_fftfreq	retain-native	int (mlx_array *, int, double, const mlx_stream)	native	fn(*mlx_array, c_int, f64, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_fft_fftn	mlx-non-llm	int (mlx_array *, const mlx_array, const int *, size_t, const int *, size_t, mlx_fft_norm, const mlx_stream)	missing	-	-	-	none	none
-mlx_fft_fftshift	mlx-non-llm	int (mlx_array *, const mlx_array, const int *, size_t, const mlx_stream)	missing	-	-	-	none	none
+mlx_fft_fftshift	retain-native	int (mlx_array *, const mlx_array, const int *, size_t, const mlx_stream)	native	fn(*mlx_array, mlx_array, ?[*]const c_int, usize, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_fft_ifft	mlx-non-llm	int (mlx_array *, const mlx_array, int, int, mlx_fft_norm, const mlx_stream)	missing	-	-	-	none	none
 mlx_fft_ifft2	mlx-non-llm	int (mlx_array *, const mlx_array, const int *, size_t, const int *, size_t, mlx_fft_norm, const mlx_stream)	missing	-	-	-	none	none
 mlx_fft_ifftn	mlx-non-llm	int (mlx_array *, const mlx_array, const int *, size_t, const int *, size_t, mlx_fft_norm, const mlx_stream)	missing	-	-	-	none	none
-mlx_fft_ifftshift	mlx-non-llm	int (mlx_array *, const mlx_array, const int *, size_t, const mlx_stream)	missing	-	-	-	none	none
+mlx_fft_ifftshift	retain-native	int (mlx_array *, const mlx_array, const int *, size_t, const mlx_stream)	native	fn(*mlx_array, mlx_array, ?[*]const c_int, usize, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_fft_irfft	mlx-non-llm	int (mlx_array *, const mlx_array, int, int, mlx_fft_norm, const mlx_stream)	missing	-	-	-	none	none
 mlx_fft_irfft2	mlx-non-llm	int (mlx_array *, const mlx_array, const int *, size_t, const int *, size_t, mlx_fft_norm, const mlx_stream)	missing	-	-	-	none	none
 mlx_fft_irfftn	mlx-non-llm	int (mlx_array *, const mlx_array, const int *, size_t, const int *, size_t, mlx_fft_norm, const mlx_stream)	missing	-	-	-	none	none
 mlx_fft_rfft	mlx-non-llm	int (mlx_array *, const mlx_array, int, int, mlx_fft_norm, const mlx_stream)	missing	-	-	-	none	none
 mlx_fft_rfft2	mlx-non-llm	int (mlx_array *, const mlx_array, const int *, size_t, const int *, size_t, mlx_fft_norm, const mlx_stream)	missing	-	-	-	none	none
-mlx_fft_rfftfreq	mlx-non-llm	int (mlx_array *, int, double, const mlx_stream)	missing	-	-	-	none	none
+mlx_fft_rfftfreq	retain-native	int (mlx_array *, int, double, const mlx_stream)	native	fn(*mlx_array, c_int, f64, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_fft_rfftn	mlx-non-llm	int (mlx_array *, const mlx_array, const int *, size_t, const int *, size_t, mlx_fft_norm, const mlx_stream)	missing	-	-	-	none	none
 mlx_flatten	retain-native	int (mlx_array *, const mlx_array, int, int, const mlx_stream)	native	fn(*mlx_array, mlx_array, c_int, c_int, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_flip	defer	int (mlx_array *, const mlx_array, const mlx_stream)	missing	-	-	-	none	none
@@ -319,7 +319,7 @@ mlx_get_peak_memory	retain-native	int (size_t *)	native	fn(*usize) callconv(.c) 
 mlx_get_streams	defer	int (mlx_vector_stream *)	missing	-	-	-	none	none
 mlx_greater	protect-qwen	int (mlx_array *, const mlx_array, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	src/mtp.zig	scripts/abi/parity.c:main	device	none
 mlx_greater_equal	protect-qwen	int (mlx_array *, const mlx_array, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	src/dflash2.zig	scripts/abi/parity.c:main	device	none
-mlx_hadamard_transform	defer	int (mlx_array *, const mlx_array, mlx_optional_float, const mlx_stream)	missing	-	-	-	none	none
+mlx_hadamard_transform	retain-native	int (mlx_array *, const mlx_array, mlx_optional_float, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_optional_float, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_hamming	mlx-non-llm	int (mlx_array *, int, const mlx_stream)	missing	-	-	-	none	none
 mlx_hanning	mlx-non-llm	int (mlx_array *, int, const mlx_stream)	missing	-	-	-	none	none
 mlx_identity	defer	int (mlx_array *, int, mlx_dtype, const mlx_stream)	missing	-	-	-	none	none

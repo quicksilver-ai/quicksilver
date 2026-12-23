@@ -170,6 +170,7 @@ pub const UnitId = enum {
     kg_ops_mlx_all_steel_gemm_thin_nax,
     kg_ops_mlx_all_unary,
     kg_ops_mlx_all_fence,
+    kg_ops_mlx_hadamard,
 };
 
 pub const HeaderInput = kg_llm.HeaderInput;
@@ -1182,6 +1183,13 @@ pub const static_units = [_]Unit{
         .id = .kg_ops_mlx_all_fence,
         .name = "qs_mlx_all_fence.metal",
         .source = kg_ops_steel_msl.qs_mlx_all_fence,
+        .modes = &.{.mlx_stock},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_ops_mlx_hadamard,
+        .name = "qs_mlx_hadamard.metal",
+        .source = kg_ops_steel_msl.qs_mlx_hadamard,
         .modes = &.{.mlx_stock},
         .metal_std = .metal3_2,
     },

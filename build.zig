@@ -495,6 +495,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         "packages/groups/ops/kernels/qs_mlx_gated_delta_update_vjp.metal",
         "packages/groups/ops/kernels/qs_mlx_gather_mm_offsets.metal",
         "packages/groups/ops/kernels/qs_mlx_gemv_masked.metal",
+        "packages/groups/ops/kernels/qs_mlx_hadamard.metal",
         "packages/groups/ops/kernels/qs_mlx_logsumexp.metal",
         "packages/groups/ops/kernels/qs_mlx_random.metal",
         "packages/groups/ops/kernels/qs_mlx_scaled_dot_product_attention.metal",
