@@ -9398,6 +9398,194 @@ pub fn mlx_broadcast_arrays(res: *mlx_vector_array, inputs: mlx_vector_array, s:
     return 0;
 }
 
+/// Stock's meshgrid (ops.cpp): reshapes each input to a 1-D axis in an N-D grid (swapping the
+/// first two axes when indexing == "xy" and N > 1) and broadcasts when !sparse.
+pub fn mlx_meshgrid(
+    res: *mlx_vector_array,
+    arrays: mlx_vector_array,
+    sparse: bool,
+    indexing: ?[*:0]const u8,
+    s: mlx_stream,
+) callconv(.c) c_int {
+    const idx_ptr = indexing orelse return failErr("[meshgrid] indexing pointer is null");
+    const idx_str = std.mem.span(idx_ptr);
+    const is_xy = std.mem.eql(u8, idx_str, "xy");
+    if (!is_xy and !std.mem.eql(u8, idx_str, "ij")) {
+        return failErr("[meshgrid] Invalid indexing value. Valid values are 'xy' and 'ij'.");
+    }
+    const vec: *VecArrayBox = @ptrCast(@alignCast(arrays.ctx orelse return failErr("[meshgrid] the vector handle is empty")));
+    const items = vec.items.items;
+    const ndim = items.len;
+    if (ndim > ext.types.MAX_DIMS) return failErr("[meshgrid] too many input arrays");
+
+    const shaped_vec = mlx_vector_array_new();
+    if (shaped_vec.ctx == null) return -1;
+    if (ndim == 0) {
+        if (res.ctx != null) _ = mlx_vector_array_free(res.*);
+        res.* = shaped_vec;
+        return 0;
+    }
+
+    for (items, 0..) |item, i| {
+        const box = logicalBoxFromArr("mlx_meshgrid", item) orelse {
+            _ = mlx_vector_array_free(shaped_vec);
+            return -1;
+        };
+        if (box.isEmpty()) {
+            _ = mlx_vector_array_free(shaped_vec);
+            return failErr("[meshgrid] an input handle is empty");
+        }
+        if (box.meta().dtype == .complex64) {
+            _ = mlx_vector_array_free(shaped_vec);
+            return failErr("[meshgrid] complex64 is not supported");
+        }
+        if (box.meta().dtype == .float64 and !isCpuStream(s)) {
+            _ = mlx_vector_array_free(shaped_vec);
+            return failErr("[meshgrid] float64 is not supported on the GPU");
+        }
+        const elem_cnt = std.math.cast(c_int, box.meta().elemCount()) orelse {
+            _ = mlx_vector_array_free(shaped_vec);
+            return failErr("[meshgrid] input array size overflow");
+        };
+        var shp: [ext.types.MAX_DIMS]c_int = @splat(1);
+        const target_ax: usize = if (is_xy and ndim > 1 and i == 0)
+            1
+        else if (is_xy and ndim > 1 and i == 1)
+            0
+        else
+            i;
+        shp[target_ax] = elem_cnt;
+        var r = mlx_array_new();
+        defer _ = mlx_array_free(r);
+        if (mlx_reshape(&r, item, &shp, ndim, s) != 0 or mlx_vector_array_append_value(shaped_vec, r) != 0) {
+            _ = mlx_vector_array_free(shaped_vec);
+            return -1;
+        }
+    }
+
+    if (sparse) {
+        if (res.ctx != null) _ = mlx_vector_array_free(res.*);
+        res.* = shaped_vec;
+        return 0;
+    }
+    defer _ = mlx_vector_array_free(shaped_vec);
+    return mlx_broadcast_arrays(res, shaped_vec, s);
+}
+
+fn sumRollShifts(shift: ?[*]const c_int, shift_num: usize) ?c_int {
+    if (shift_num == 0) return 0;
+    const sp = shift orelse return null;
+    var total: i64 = 0;
+    for (0..shift_num) |i| {
+        total = std.math.add(i64, total, sp[i]) catch return null;
+    }
+    return std.math.cast(c_int, total);
+}
+
+/// Stock's roll (ops.cpp): circularly shifts elements along each axis in `axes` by the
+/// corresponding entry in `shift` via two slices and concatenate.
+pub fn mlx_roll_axes(
+    res: *mlx_array,
+    a: mlx_array,
+    shift: ?[*]const c_int,
+    shift_num: usize,
+    axes: ?[*]const c_int,
+    axes_num: usize,
+    s: mlx_stream,
+) callconv(.c) c_int {
+    const src = deviceBoxFromArr("roll_axes", a) orelse return -1;
+    if (src.storage == .empty) return failErr("[roll] the array handle is empty");
+    if (axes_num == 0) return mlx_array_set(res, a);
+    if (shift_num < axes_num) return failErr("[roll] At least one shift value per axis is required.");
+    const ap = axes orelse return failErr("[roll] axes pointer is null");
+    const sp = shift orelse return failErr("[roll] shift pointer is null");
+    const nd: usize = src.meta().ndim;
+
+    var cur = mlx_array_new();
+    defer _ = mlx_array_free(cur);
+    if (mlx_array_set(&cur, a) != 0) return -1;
+
+    var base_stops: [ext.types.MAX_DIMS]c_int = @splat(0);
+    for (0..nd) |d| base_stops[d] = @intCast(src.meta().shape[d]);
+    const steps: [ext.types.MAX_DIMS]c_int = @splat(1);
+
+    for (0..axes_num) |i| {
+        const ax = normAxis(ap[i], nd) orelse return failErr("[roll] Invalid axis for array dimensions.");
+        const size: i64 = src.meta().shape[ax];
+        if (size == 0) continue;
+        const sh64: i64 = sp[i];
+        const split_index: i64 = if (sh64 < 0) @rem(-sh64, size) else size - @rem(sh64, size);
+        if (split_index == 0 or split_index == size) continue;
+
+        var starts: [ext.types.MAX_DIMS]c_int = @splat(0);
+        var stops = base_stops;
+        starts[ax] = @intCast(split_index);
+        var tail = mlx_array_new();
+        defer _ = mlx_array_free(tail);
+        if (mlx_slice(&tail, cur, &starts, nd, &stops, nd, &steps, nd, s) != 0) return -1;
+
+        starts[ax] = 0;
+        stops[ax] = @intCast(split_index);
+        var head = mlx_array_new();
+        defer _ = mlx_array_free(head);
+        if (mlx_slice(&head, cur, &starts, nd, &stops, nd, &steps, nd, s) != 0) return -1;
+
+        const pair = [_]mlx_array{ tail, head };
+        const vec = mlx_vector_array_new_data(&pair, 2);
+        if (vec.ctx == null) return -1;
+        defer _ = mlx_vector_array_free(vec);
+
+        var next = mlx_array_new();
+        if (mlx_concatenate_axis(&next, vec, @intCast(ax), s) != 0) {
+            _ = mlx_array_free(next);
+            return -1;
+        }
+        _ = mlx_array_free(cur);
+        cur = next;
+    }
+    return mlx_array_set(res, cur);
+}
+
+pub fn mlx_roll_axis(
+    res: *mlx_array,
+    a: mlx_array,
+    shift: ?[*]const c_int,
+    shift_num: usize,
+    axis: c_int,
+    s: mlx_stream,
+) callconv(.c) c_int {
+    const total = sumRollShifts(shift, shift_num) orelse return failErr("[roll] invalid or overflowing shift");
+    const shifts = [_]c_int{total};
+    const axes = [_]c_int{axis};
+    return mlx_roll_axes(res, a, &shifts, 1, &axes, 1, s);
+}
+
+pub fn mlx_roll(
+    res: *mlx_array,
+    a: mlx_array,
+    shift: ?[*]const c_int,
+    shift_num: usize,
+    s: mlx_stream,
+) callconv(.c) c_int {
+    const src = deviceBoxFromArr("roll", a) orelse return -1;
+    if (src.storage == .empty) return failErr("[roll] the array handle is empty");
+    const total = sumRollShifts(shift, shift_num) orelse return failErr("[roll] invalid or overflowing shift");
+    var orig_shape: [ext.types.MAX_DIMS]c_int = @splat(0);
+    const orig_nd: usize = src.meta().ndim;
+    for (0..orig_nd) |i| orig_shape[i] = @intCast(src.meta().shape[i]);
+
+    var flat = mlx_array_new();
+    defer _ = mlx_array_free(flat);
+    if (mlx_flatten(&flat, a, 0, -1, s) != 0) return -1;
+
+    const shifts = [_]c_int{total};
+    const axes = [_]c_int{0};
+    var rolled = mlx_array_new();
+    defer _ = mlx_array_free(rolled);
+    if (mlx_roll_axes(&rolled, flat, &shifts, 1, &axes, 1, s) != 0) return -1;
+    return mlx_reshape(res, rolled, &orig_shape, orig_nd, s);
+}
+
 pub fn mlx_as_strided(
     res: *mlx_array,
     a: mlx_array,
@@ -10957,6 +11145,15 @@ pub fn mlx_repeat_axis(res: *mlx_array, arr: mlx_array, repeats: c_int, axis: c_
     if (src.storage == .empty or repeats < 0) return -1;
     const nd: usize = src.meta().ndim;
     const ax = normAxis(axis, nd) orelse return -1;
+    if (repeats == 0) {
+        var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
+        for (0..nd) |i| out_dims[i] = src.meta().shape[i];
+        out_dims[ax] = 0;
+        const out_empty = allocOutputBox(out_dims[0..nd], src.meta().dtype) catch return -1;
+        assignResult(res, out_empty);
+        return 0;
+    }
+    if (repeats == 1) return mlx_array_set(res, arr);
     var exp_arr = mlx_array_new();
     defer _ = mlx_array_free(exp_arr);
     if (mlx_expand_dims(&exp_arr, arr, @intCast(ax + 1), s) != 0) return -1;
@@ -10969,8 +11166,18 @@ pub fn mlx_repeat_axis(res: *mlx_array, arr: mlx_array, repeats: c_int, axis: c_
     if (mlx_broadcast_to(&bcast, exp_arr, &b_shape, nd + 1, s) != 0) return -1;
     var out_shape: [ext.types.MAX_DIMS]c_int = @splat(0);
     for (0..nd) |i| out_shape[i] = @intCast(src.meta().shape[i]);
-    out_shape[ax] *= repeats;
+    out_shape[ax] = std.math.mul(c_int, out_shape[ax], repeats) catch return failErr("[repeat] output axis size overflow");
     return mlx_reshape(res, bcast, &out_shape, nd, s);
+}
+
+pub fn mlx_repeat(res: *mlx_array, arr: mlx_array, repeats: c_int, s: mlx_stream) callconv(.c) c_int {
+    const src = deviceBoxFromArr("repeat", arr) orelse return -1;
+    if (src.storage == .empty) return failErr("[repeat] the array handle is empty");
+    if (repeats < 0) return failErr("[repeat] Number of repeats cannot be negative");
+    var flat = mlx_array_new();
+    defer _ = mlx_array_free(flat);
+    if (mlx_flatten(&flat, arr, 0, -1, s) != 0) return -1;
+    return mlx_repeat_axis(res, flat, repeats, 0, s);
 }
 
 fn fillBitsFromF64(dt: ext.DType, val_f64: f64) u64 {
@@ -11255,6 +11462,118 @@ pub fn mlx_ones(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype
         allocFillBoxConstant(dims[0..shape_num], dt, 1.0, null)) catch return -1;
     assignResult(res, out);
     return 0;
+}
+
+pub fn mlx_ones_like_dtype(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
+    const ab = deviceBoxFromArr("ones_like_dtype", a) orelse return -1;
+    if (ab.storage == .empty) return failErr("[ones_like] the array handle is empty");
+    var dims: [ext.types.MAX_DIMS]c_int = undefined;
+    for (ab.meta().shapeSlice(), 0..) |d, i| dims[i] = d;
+    return mlx_ones(res, &dims, ab.meta().ndim, dtype, s);
+}
+
+pub fn mlx_ones_like(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    const ab = deviceBoxFromArr("ones_like", a) orelse return -1;
+    if (ab.storage == .empty) return failErr("[ones_like] the array handle is empty");
+    return mlx_ones_like_dtype(res, a, fromQsDType(ab.meta().dtype), s);
+}
+
+fn triIdxDType(start: i64, stop: i64) mlx_dtype {
+    const min32: i64 = std.math.minInt(i32);
+    const max32: i64 = std.math.maxInt(i32);
+    return if (start >= min32 and start <= max32 and stop >= min32 and stop <= max32) .int32 else .int64;
+}
+
+/// Stock's eye (ops.cpp): N x M matrix with ones on the k-th diagonal (col - row == k) and zeros elsewhere.
+pub fn mlx_eye(res: *mlx_array, n: c_int, m: c_int, k: c_int, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
+    if (n < 0 or m < 0) return failErr("[eye] N and M must be positive integers.");
+    _ = toQsDType(dtype) catch return -1;
+    const dims = [_]c_int{ n, m };
+    const n64: i64 = n;
+    const m64: i64 = m;
+    const k64: i64 = k;
+    if (n == 0 or m == 0 or k64 >= m64 or -k64 >= n64) {
+        return mlx_zeros(res, &dims, 2, dtype, s);
+    }
+    const r_start: i64 = -k64;
+    const r_stop: i64 = m64 - k64;
+    const idx_dt = triIdxDType(r_start, r_stop);
+
+    var rows_1d = mlx_array_new();
+    defer _ = mlx_array_free(rows_1d);
+    if (mlx_arange(&rows_1d, 0.0, @floatFromInt(n64), 1.0, idx_dt, s) != 0) return -1;
+    var rows = mlx_array_new();
+    defer _ = mlx_array_free(rows);
+    if (mlx_expand_dims(&rows, rows_1d, 1, s) != 0) return -1;
+
+    var cols_1d = mlx_array_new();
+    defer _ = mlx_array_free(cols_1d);
+    if (mlx_arange(&cols_1d, @floatFromInt(r_start), @floatFromInt(r_stop), 1.0, idx_dt, s) != 0) return -1;
+    var cols = mlx_array_new();
+    defer _ = mlx_array_free(cols);
+    if (mlx_expand_dims(&cols, cols_1d, 0, s) != 0) return -1;
+
+    var mask = mlx_array_new();
+    defer _ = mlx_array_free(mask);
+    if (mlx_equal(&mask, rows, cols, s) != 0) return -1;
+    if (dtype == .bool_) return mlx_array_set(res, mask);
+    return mlx_astype(res, mask, dtype, s);
+}
+
+fn runTriMask(comptime is_upper: bool, res: *mlx_array, x: mlx_array, k: c_int, s: mlx_stream) c_int {
+    const op_name = if (is_upper) "triu" else "tril";
+    const src = deviceBoxFromArr(op_name, x) orelse return -1;
+    if (src.storage == .empty) return failErr("[" ++ op_name ++ "] the array handle is empty");
+    const nd: usize = src.meta().ndim;
+    if (nd < 2) return failErr("[" ++ op_name ++ "] array must be at least 2-D");
+    if (src.meta().elemCount() == 0) return mlx_copy(res, x, s);
+
+    const h: i64 = src.meta().shape[nd - 2];
+    const w: i64 = src.meta().shape[nd - 1];
+    const k64: i64 = k;
+    if (!is_upper) {
+        if (k64 >= w - 1) return mlx_copy(res, x, s);
+        if (k64 <= -h) return mlx_zeros_like(res, x, s);
+    } else {
+        if (k64 <= -(h - 1)) return mlx_copy(res, x, s);
+        if (k64 >= w) return mlx_zeros_like(res, x, s);
+    }
+
+    const r_start: i64 = -k64;
+    const r_stop: i64 = w - k64;
+    const idx_dt = triIdxDType(r_start, r_stop);
+
+    var l_1d = mlx_array_new();
+    defer _ = mlx_array_free(l_1d);
+    if (mlx_arange(&l_1d, 0.0, @floatFromInt(h), 1.0, idx_dt, s) != 0) return -1;
+    var l = mlx_array_new();
+    defer _ = mlx_array_free(l);
+    if (mlx_expand_dims(&l, l_1d, 1, s) != 0) return -1;
+
+    var r_1d = mlx_array_new();
+    defer _ = mlx_array_free(r_1d);
+    if (mlx_arange(&r_1d, @floatFromInt(r_start), @floatFromInt(r_stop), 1.0, idx_dt, s) != 0) return -1;
+    var r = mlx_array_new();
+    defer _ = mlx_array_free(r);
+    if (mlx_expand_dims(&r, r_1d, 0, s) != 0) return -1;
+
+    var mask = mlx_array_new();
+    defer _ = mlx_array_free(mask);
+    const cmp_rc = if (is_upper) mlx_less_equal(&mask, l, r, s) else mlx_greater_equal(&mask, l, r, s);
+    if (cmp_rc != 0) return -1;
+
+    var zero = mlx_array_new();
+    defer _ = mlx_array_free(zero);
+    if (mlx_zeros(&zero, null, 0, fromQsDType(src.meta().dtype), s) != 0) return -1;
+    return mlx_where(res, mask, x, zero, s);
+}
+
+pub fn mlx_tril(res: *mlx_array, x: mlx_array, k: c_int, s: mlx_stream) callconv(.c) c_int {
+    return runTriMask(false, res, x, k, s);
+}
+
+pub fn mlx_triu(res: *mlx_array, x: mlx_array, k: c_int, s: mlx_stream) callconv(.c) c_int {
+    return runTriMask(true, res, x, k, s);
 }
 
 fn isDynamicInRecordOnlySession(vb: *ArrayBox, sess: *const ActiveSession) bool {
@@ -12370,6 +12689,19 @@ fn runBinaryOpLogical(comptime op_name: []const u8, res: *mlx_array, a: mlx_arra
 pub fn mlx_add(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpLogical("mlx_add", res, a, b, 0, false, s); }
 pub fn mlx_subtract(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpLogical("mlx_subtract", res, a, b, 1, false, s); }
 pub fn mlx_multiply(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpLogical("mlx_multiply", res, a, b, 2, false, s); }
+
+/// Stock's outer (ops.cpp): outer product of two 1-D arrays via reshape(a, (M, 1)) * b.
+pub fn mlx_outer(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    const ab = deviceBoxFromArr("outer", a) orelse return -1;
+    const bb = deviceBoxFromArr("outer", b) orelse return -1;
+    if (ab.storage == .empty or bb.storage == .empty) return failErr("[outer] the array handle is empty");
+    if (ab.meta().ndim != 1 or bb.meta().ndim != 1) return failErr("[outer] Inputs must be 1-D arrays.");
+    const a_shape = [_]c_int{ @intCast(ab.meta().shape[0]), 1 };
+    var a_col = mlx_array_new();
+    defer _ = mlx_array_free(a_col);
+    if (mlx_reshape(&a_col, a, &a_shape, 2, s) != 0) return -1;
+    return mlx_multiply(res, a_col, b, s);
+}
 pub fn mlx_divide(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpLogical("mlx_divide", res, a, b, 3, true, s); }
 pub fn mlx_floor_divide(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runBinaryOp("floor_divide", res, a, b, 4, false); }
 pub fn mlx_maximum(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpLogical("mlx_maximum", res, a, b, 5, false, s); }
@@ -13447,6 +13779,26 @@ pub fn mlx_argmax_axis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: boo
     return 0;
 }
 
+/// Stock's argmax (ops.cpp): flattens `a` to 1-D, reduces along axis 0, and preserves `a.ndim()`
+/// singleton dims when `keepdims && a.ndim() > 0` (0-d always squeezes to 0-d).
+pub fn mlx_argmax(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int {
+    const src = deviceBoxFromArr("argmax", a) orelse return -1;
+    if (src.storage == .empty) return failErr("[argmax] the array handle is empty");
+    if (src.meta().elemCount() == 0) return failErr("[argmax] Cannot argmax reduce zero size array.");
+    const nd: usize = src.meta().ndim;
+    var flat = mlx_array_new();
+    defer _ = mlx_array_free(flat);
+    if (mlx_flatten(&flat, a, 0, -1, s) != 0) return -1;
+    var idx = mlx_array_new();
+    defer _ = mlx_array_free(idx);
+    if (mlx_argmax_axis(&idx, flat, 0, true, s) != 0) return -1;
+    if (keepdims and nd > 0) {
+        var out_shape: [ext.types.MAX_DIMS]c_int = @splat(1);
+        return mlx_reshape(res, idx, &out_shape, nd, s);
+    }
+    return mlx_squeeze(res, idx, s);
+}
+
 fn runCumAxis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, is_max: bool, is_prod: bool, out_dt_opt: mlx_optional_dtype) c_int {
     const src_raw = deviceBoxFromArr("runCumAxis", a) orelse return -1;
     if (src_raw.storage == .empty) return failErr("[cum] the array handle is empty");
@@ -13456,14 +13808,16 @@ fn runCumAxis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusi
     const ax = normAxis(axis, nd) orelse return failErr("[cum] axis out of bounds");
     const oai = computeOuterAxisInner(src_c.meta().shapeSlice(), ax);
 
-    const target_dt: ext.DType = if (out_dt_opt.has_value) (toQsDType(out_dt_opt.value) catch return -1) else src_c.meta().dtype;
+    const cast_dt: ext.DType = if (out_dt_opt.has_value) (toQsDType(out_dt_opt.value) catch return -1) else src_c.meta().dtype;
+    // Stock ops.cpp cumsum: `auto x = dtype ? astype(a, *dtype) : a; auto out_type = x.dtype() == bool_ ? int32 : x.dtype();`
+    const target_dt: ext.DType = if (!is_max and !is_prod and cast_dt == .bool_) .int32 else cast_dt;
     if (oai.outer * oai.inner == 0 or oai.axis_len == 0) {
         const out_empty = allocOutputBox(src_c.meta().shapeSlice(), target_dt) catch return -1;
         assignResult(res, out_empty);
         return 0;
     }
 
-    const src_t = if (src_c.meta().dtype != target_dt) (castBox(src_c, target_dt) catch return -1) else blk: {
+    const src_t = if (src_c.meta().dtype != cast_dt) (castBox(src_c, cast_dt) catch return -1) else blk: {
         src_c.retain();
         break :blk src_c;
     };
@@ -13540,6 +13894,13 @@ fn runCumAxis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusi
 
 pub fn mlx_cumsum_axis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, dtype: mlx_optional_dtype, _: mlx_stream) callconv(.c) c_int {
     return runCumAxis(res, a, axis, reverse, inclusive, false, false, dtype);
+}
+
+pub fn mlx_cumsum(res: *mlx_array, a: mlx_array, reverse: bool, inclusive: bool, dtype: mlx_optional_dtype, s: mlx_stream) callconv(.c) c_int {
+    var flat = mlx_array_new();
+    defer _ = mlx_array_free(flat);
+    if (mlx_flatten(&flat, a, 0, -1, s) != 0) return -1;
+    return mlx_cumsum_axis(res, flat, 0, reverse, inclusive, dtype, s);
 }
 
 pub fn mlx_cumprod_axis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, dtype: mlx_optional_dtype, _: mlx_stream) callconv(.c) c_int {
