@@ -2,7 +2,7 @@
 
 //! Shared generational handle & slab-backed `SlotTable(T)` owner (pure std-only Zig, zero libc).
 //!
-//! Layout and generation rules match `kv.SeqHandle` (`src/kv/ledger.zig`):
+//! Layout and generation rules match `quickcache.SeqHandle` (`packages/quickcache/src/ledger.zig`):
 //! - `Handle = packed struct(u64) { slot: u32, generation: u32 }`.
 //! - `generation == 0` is always invalid (`Handle.invalid = .{ .slot = maxInt(u32), .generation = 0 }`).
 //! - New slots start at `generation == 1`.

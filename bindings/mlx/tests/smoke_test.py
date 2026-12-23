@@ -136,6 +136,24 @@ def setitem(mx, np):
     return {"a": a, "b": b, "c": c}
 
 
+@case("indexing-set")
+def setitem_keeps_other_holders(mx, np):
+    """Cache writes update in place when nothing else holds the array; every holder of the old
+    value must still read it, and reads after a write must see the write."""
+    a = det(mx, np, (1, 2, 64, 32), mx.bfloat16, 5)
+    x = det(mx, np, (1, 2, 1, 32), mx.bfloat16, 6)
+    out = {}
+    for i in range(4):
+        a[..., i:i + 1, :] = x + i
+        out[f"write{i}"] = a * 1
+    view, shared, host = a[..., :8, :], mx.array(a), np.array(a.astype(mx.float32))
+    alias = a
+    a[..., 4:5, :] = x
+    a[..., 5:6, :] = a[..., 4:5, :] * 2
+    a[..., 1:9, :] = a[..., 0:8, :]
+    return {**out, "view": view, "shared": shared, "host": host, "alias": alias, "a": a}
+
+
 # --- ops ------------------------------------------------------------------
 
 @case("ops")

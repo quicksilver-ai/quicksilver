@@ -51,6 +51,9 @@ def check_package(pkg_dir: pathlib.Path, required_entries: tuple[str, ...] = REQ
             continue
         pinned[rel] = digest
 
+    if not pinned:
+        errors.append("MANIFEST.sha256: manifest has no entries")
+
     for req in required_entries:
         if req not in pinned:
             errors.append(f"MANIFEST.sha256: missing required entry {req!r}")

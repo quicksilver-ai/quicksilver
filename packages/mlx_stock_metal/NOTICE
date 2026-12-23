@@ -1,8 +1,9 @@
-Stock MLX 0.33.0 Metal Preamble (`packages/mlx_stock_metal/`)
+Stock MLX 0.33.0 Metal Sources (`packages/mlx_stock_metal/`)
 
-This package contains verbatim Metal preamble source (`jit/utils_preamble.metal`)
-extracted directly from Apple Inc.'s MLX 0.33.0 (`mlx-metal` wheel, pinned by
-SHA-256 in `scripts/ci/pins.tsv`), distributed under the MIT License:
+This package contains verbatim Metal headers and preamble sources extracted
+directly from Apple Inc.'s MLX 0.33.0 (`mlx-metal` wheel, pinned by SHA-256 in
+`scripts/ci/pins.tsv`), verified by `MANIFEST.sha256`, and distributed under
+the MIT License:
 
 Copyright © 2023-2025 Apple Inc.
 

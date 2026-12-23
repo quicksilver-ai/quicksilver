@@ -468,9 +468,12 @@ pub const ValueSet = union(enum) {
     /// Accumulation-order-sensitive values (~2^10 magnitude spread, cause X).
     order_sensitive,
     /// Explicit literal edge-case values.
+    literal_bool: []const bool,
     literal_u8: []const u8,
     literal_i8: []const i8,
+    literal_i16: []const i16,
     literal_u16: []const u16,
+    literal_f16: []const f16,
     literal_u32: []const u32,
     literal_i32: []const i32,
     literal_i64: []const i64,
@@ -1600,6 +1603,11 @@ pub const Case = struct {
         var rng = Rng.init(seed ^ 0xA11C_E001);
 
         switch (set) {
+            .literal_bool => |vals| {
+                if (op.dtype != .bool_) return Error.UnsupportedDType;
+                if (vals.len != n) return Error.LiteralLengthMismatch;
+                for (vals, 0..) |v, i| raw[op.logicalByteOffset(i)] = @intFromBool(v);
+            },
             .literal_u8 => |vals| {
                 if (op.dtype != .uint8 and op.dtype != .bool_) return Error.UnsupportedDType;
                 if (vals.len != n) return Error.LiteralLengthMismatch;
@@ -1610,12 +1618,29 @@ pub const Case = struct {
                 if (vals.len != n) return Error.LiteralLengthMismatch;
                 for (vals, 0..) |v, i| raw[op.logicalByteOffset(i)] = @bitCast(v);
             },
+            .literal_i16 => |vals| {
+                if (op.dtype != .int16) return Error.UnsupportedDType;
+                if (vals.len != n) return Error.LiteralLengthMismatch;
+                for (vals, 0..) |v, i| {
+                    const off = op.logicalByteOffset(i);
+                    @memcpy(raw[off .. off + 2], std.mem.asBytes(&v));
+                }
+            },
             .literal_u16 => |vals| {
                 if (op.dtype != .uint16 and op.dtype != .bfloat16 and op.dtype != .float16) return Error.UnsupportedDType;
                 if (vals.len != n) return Error.LiteralLengthMismatch;
                 for (vals, 0..) |v, i| {
                     const off = op.logicalByteOffset(i);
                     @memcpy(raw[off .. off + 2], std.mem.asBytes(&v));
+                }
+            },
+            .literal_f16 => |vals| {
+                if (op.dtype != .float16) return Error.UnsupportedDType;
+                if (vals.len != n) return Error.LiteralLengthMismatch;
+                for (vals, 0..) |v, i| {
+                    const off = op.logicalByteOffset(i);
+                    const bits: u16 = @bitCast(v);
+                    @memcpy(raw[off .. off + 2], std.mem.asBytes(&bits));
                 }
             },
             .literal_u32 => |vals| {
@@ -1800,6 +1825,64 @@ pub const Case = struct {
             );
             if (rc != 0 or view.ctx == null) return Error.MlxCreateFailed;
             op.mlx_arr = view;
+        }
+        return op;
+    }
+
+    /// Build a 0-D scalar `mlx_array` input backed by a padded, non-zero-offset buffer via
+    /// `mlx_as_strided(..., shape_num = 0)`.
+    pub fn mlxScalar(self: *Case, name: []const u8, dt: qs.DType, set: ValueSet) Error!*Operand {
+        const seed = mixRoleSeed(self.seed, name, self.operands.items.len);
+        const saved_allow = self.allowed_unit_dims;
+        self.allowed_unit_dims = @max(saved_allow, 1);
+        defer self.allowed_unit_dims = saved_allow;
+
+        const op = try self.allocOperand(name, .mlx_input, dt, &.{1}, .packed_no_contract, 1);
+        try writeLogicalValues(op, set, seed);
+
+        if (self.ctx != null) {
+            const mlx_dt = try toMlxDType(dt);
+            const eb = op.layout.elem_bytes;
+            const total_elems = op.layout.total_bytes / eb;
+            const offset_elems = op.layout.byte_offset / eb;
+            const flat_shape = [_]c_int{@intCast(total_elems)};
+            const flat = qs.mlx.mlx_array_new_data(op.rawBytes().ptr, &flat_shape, 1, mlx_dt);
+            if (flat.ctx == null) return Error.MlxCreateFailed;
+            defer _ = qs.mlx.mlx_array_free(flat);
+
+            const stream = qs.mlx.mlx_default_gpu_stream_new();
+            defer _ = qs.mlx.mlx_stream_free(stream);
+            var view = qs.mlx.mlx_array_new();
+            const rc = qs.mlx.mlx_as_strided(&view, flat, null, 0, null, 0, offset_elems, stream);
+            if (rc != 0 or view.ctx == null) return Error.MlxCreateFailed;
+            op.mlx_arr = view;
+        }
+        return op;
+    }
+
+    /// Build a zero-element `mlx_array` with the given shape (must have `shape.len >= 1`,
+    /// all dims `>= 0`, and at least one dim equal to `0`).
+    pub fn mlxEmpty(self: *Case, name: []const u8, dt: qs.DType, shape: []const i32) Error!*Operand {
+        if (shape.len == 0 or shape.len > MAX_DIMS) return Error.InvalidShape;
+        var has_zero = false;
+        var c_shape: [MAX_DIMS]c_int = @splat(0);
+        for (shape, 0..) |dim, i| {
+            if (dim < 0) return Error.InvalidShape;
+            if (dim == 0) has_zero = true;
+            c_shape[i] = @intCast(dim);
+        }
+        if (!has_zero) return Error.InvalidShape;
+
+        const saved_allow = self.allowed_unit_dims;
+        self.allowed_unit_dims = @max(saved_allow, 1);
+        defer self.allowed_unit_dims = saved_allow;
+
+        const op = try self.allocOperand(name, .mlx_input, dt, &.{1}, .packed_no_contract, 1);
+        if (self.ctx != null) {
+            const mlx_dt = try toMlxDType(dt);
+            const arr = qs.mlx.mlx_array_new_data(op.rawBytes().ptr, &c_shape, @intCast(shape.len), mlx_dt);
+            if (arr.ctx == null) return Error.MlxCreateFailed;
+            op.mlx_arr = arr;
         }
         return op;
     }
@@ -2481,5 +2564,58 @@ test "qs_test_operands: literal_i8 round-trip and dtype guard" {
         .layout = .packed_no_contract,
         .set = .{ .literal_i8 = &vals },
     }));
+    try case.finish();
+}
+
+test "qs_test_operands: literal_bool/i16/f16, mlxScalar, and mlxEmpty guards" {
+    var case = try Case.init(null, std.testing.allocator, .{ .seed = 0x5d9a_1809 });
+    defer case.deinit();
+
+    const bools = [_]bool{ true, false, true };
+    const b_op = try case.input("b_lit", .bool_, &.{3}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_bool = &bools },
+    });
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0, 1 }, try b_op.logical(u8));
+    try std.testing.expectError(Error.UnsupportedDType, case.input("b_bad", .uint8, &.{3}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_bool = &bools },
+    }));
+
+    const i16s = [_]i16{ -32768, -4, 0, 7, 32767 };
+    const i16_op = try case.input("i16_lit", .int16, &.{5}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_i16 = &i16s },
+    });
+    try std.testing.expectEqualSlices(i16, &i16s, try i16_op.logical(i16));
+    try std.testing.expectError(Error.UnsupportedDType, case.input("i16_bad", .uint16, &.{5}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_i16 = &i16s },
+    }));
+
+    const f16s = [_]f16{ -1.5, 0.25, 3.0 };
+    const f16_op = try case.input("f16_lit", .float16, &.{3}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f16 = &f16s },
+    });
+    const got_f16_bits = try f16_op.logical(u16);
+    for (f16s, got_f16_bits) |w, g| try std.testing.expectEqual(@as(u16, @bitCast(w)), g);
+    try std.testing.expectError(Error.UnsupportedDType, case.input("f16_bad", .bfloat16, &.{3}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_f16 = &f16s },
+    }));
+
+    // mlxScalar works without inflating allowed_unit_dims.
+    const sc = try case.mlxScalar("sc", .float32, .{ .literal_f32 = &.{1.75} });
+    try std.testing.expectEqualSlices(f32, &.{1.75}, try sc.logical(f32));
+    try std.testing.expectError(Error.DimTooSmall, case.input("unit_rejected", .float32, &.{1}, .{}));
+
+    // mlxEmpty requires at least one zero dim and non-negative dims.
+    _ = try case.mlxEmpty("empty_1d", .float32, &.{0});
+    _ = try case.mlxEmpty("empty_2d", .float32, &.{ 2, 0 });
+    try std.testing.expectError(Error.InvalidShape, case.mlxEmpty("not_empty", .float32, &.{2}));
+    try std.testing.expectError(Error.InvalidShape, case.mlxEmpty("neg_dim", .float32, &.{ -1, 0 }));
+    try std.testing.expectError(Error.InvalidShape, case.mlxEmpty("zero_rank", .float32, &.{}));
+
     try case.finish();
 }

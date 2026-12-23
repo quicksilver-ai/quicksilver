@@ -189,7 +189,6 @@ mlx_tri	tri
 mlx_tril	tril
 mlx_triu	triu
 mlx_trunc	trunc
-mlx_unflatten	unflatten
 mlx_unique	unique
 mlx_unstack	unstack
 mlx_unstack_axis	unstack

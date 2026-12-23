@@ -45,30 +45,7 @@ QS_FUNC QS_FORCEINLINE qs_u32 qs_fmt_pack_bf16x2(qs_bf16 lo, qs_bf16 hi) {
     return ((qs_u32)lo.bits) | (((qs_u32)hi.bits) << 16u);
 }
 
-QS_FUNC QS_FORCEINLINE float qs_fmt_ldexp_pow2(qs_i32 exp_signed) {
-    const qs_u32 bits = (qs_u32)(exp_signed + 127) << 23u;
-    return qs_bits_to_f32(bits);
-}
-
-// ── OCP FP8 E5M2 scalar decoder (bit-exact with quickformats/src/codecs/float_fp8.zig) ──
-
-QS_FUNC QS_FORCEINLINE float qs_fmt_decode_fp8_e5m2_scalar(qs_u8 bits) {
-    const qs_u32 sign = ((qs_u32)(bits & 0x80u)) << 24u;
-    const qs_u32 exp = (qs_u32)((bits >> 2u) & 0x1Fu);
-    const qs_u32 mant = (qs_u32)(bits & 0x03u);
-    if (exp == 0x1Fu) {
-        if (mant == 0u) return qs_bits_to_f32(sign | 0x7f800000u);
-        return qs_bits_to_f32(0x7fc00000u);
-    }
-    if (exp == 0u) {
-        const float s = (sign != 0u) ? -1.0f : 1.0f;
-        return s * ((float)mant * qs_fmt_ldexp_pow2(-16));
-    }
-    const qs_u32 f32_exp = (exp + 112u) << 23u;
-    return qs_bits_to_f32(sign | f32_exp | (mant << 21u));
-}
-
-// ── Prologue Loader Hook for fusion composition ──
+// ── Prologue Loader Hook for fusion composition (single-owner E5M2 decoder lives in qs_kernel.h) ──
 
 struct QsFmtFp8E5M2Loader {
     struct Params {
@@ -77,7 +54,7 @@ struct QsFmtFp8E5M2Loader {
         qs_u32 group_size;
     };
     static QS_DEVICE QS_FORCEINLINE float load(qs_u32 idx, QS_CONST_REF(Params) p) {
-        const float v = qs_fmt_decode_fp8_e5m2_scalar(p.raw[idx]);
+        const float v = qs_fmt_fp8_e5m2_to_f32(p.raw[idx]);
         return v * p.scales[idx / p.group_size];
     }
 };
@@ -101,10 +78,10 @@ QS_KERNEL qs_fmt_decode_fp8_e5m2_bf16(
     if (base + 4u <= p.num_elems && in_grp + 4u <= gs) {
         const qs_u32 raw4 = ((QS_GLOBAL_CONST_PTR(qs_u32))raw)[tid];
         const float sc = scales[base / gs];
-        const qs_bf16 b0 = qs_f32_to_bf16_rne(qs_fmt_decode_fp8_e5m2_scalar((qs_u8)(raw4 & 0xFFu)) * sc);
-        const qs_bf16 b1 = qs_f32_to_bf16_rne(qs_fmt_decode_fp8_e5m2_scalar((qs_u8)((raw4 >> 8u) & 0xFFu)) * sc);
-        const qs_bf16 b2 = qs_f32_to_bf16_rne(qs_fmt_decode_fp8_e5m2_scalar((qs_u8)((raw4 >> 16u) & 0xFFu)) * sc);
-        const qs_bf16 b3 = qs_f32_to_bf16_rne(qs_fmt_decode_fp8_e5m2_scalar((qs_u8)((raw4 >> 24u) & 0xFFu)) * sc);
+        const qs_bf16 b0 = qs_f32_to_bf16_rne(qs_fmt_fp8_e5m2_to_f32((qs_u8)(raw4 & 0xFFu)) * sc);
+        const qs_bf16 b1 = qs_f32_to_bf16_rne(qs_fmt_fp8_e5m2_to_f32((qs_u8)((raw4 >> 8u) & 0xFFu)) * sc);
+        const qs_bf16 b2 = qs_f32_to_bf16_rne(qs_fmt_fp8_e5m2_to_f32((qs_u8)((raw4 >> 16u) & 0xFFu)) * sc);
+        const qs_bf16 b3 = qs_f32_to_bf16_rne(qs_fmt_fp8_e5m2_to_f32((qs_u8)((raw4 >> 24u) & 0xFFu)) * sc);
         QS_GLOBAL_PTR(qs_u32) out2 = (QS_GLOBAL_PTR(qs_u32))out;
         out2[tid * 2u + 0u] = qs_fmt_pack_bf16x2(b0, b1);
         out2[tid * 2u + 1u] = qs_fmt_pack_bf16x2(b2, b3);
@@ -197,57 +174,24 @@ QS_KERNEL qs_fmt_decode_gguf_q4_k_bf16(
     if (base >= p.num_elems) return;
 
     const qs_u64 boff = (qs_u64)sb * 144u;
-    QS_GLOBAL_CONST_PTR(qs_u32) hdr = (QS_GLOBAL_CONST_PTR(qs_u32))&blocks[boff];
-    const qs_u32 dd = hdr[0];
-    const qs_u32 w0 = hdr[1]; // scales[0..3]
-    const qs_u32 w1 = hdr[2]; // scales[4..7]
-    const qs_u32 w2 = hdr[3]; // scales[8..11]
-
-    qs_f16 d_h, dmin_h;
-    d_h.bits = (qs_u16)(dd & 0xFFFFu);
-    dmin_h.bits = (qs_u16)(dd >> 16u);
-    const float d = qs_f16_to_f32(d_h);
-    const float dmin = qs_f16_to_f32(dmin_h);
+    const QsGgufQ4KHeader h = qs_gguf_q4_k_read_header(&blocks[boff]);
 
     QS_GLOBAL_CONST_PTR(qs_u8) qs_ptr = &blocks[boff + 16u];
 
     // Chunk 0 (sub-blocks 0, 1) and Chunk 1 (sub-blocks 2, 3)
     for (qs_u32 c = 0u; c < 2u; ++c) {
-        const qs_u32 sh0 = (c * 2u) * 8u;
-        const qs_u32 sh1 = sh0 + 8u;
-        const float s0 = d * (float)((w0 >> sh0) & 63u);
-        const float m0 = dmin * (float)((w1 >> sh0) & 63u);
-        const float s1 = d * (float)((w0 >> sh1) & 63u);
-        const float m1 = dmin * (float)((w1 >> sh1) & 63u);
-
-        const qs_u8 qbyte = qs_ptr[c * 32u + lane];
-        const float v0 = s0 * (float)(qbyte & 0x0Fu) - m0;
-        const float v1 = s1 * (float)((qbyte >> 4u) & 0x0Fu) - m1;
-        out[base + c * 64u + lane] = qs_f32_to_bf16_rne(v0);
-        out[base + c * 64u + 32u + lane] = qs_f32_to_bf16_rne(v1);
+        const QsGgufQ4KChunkScales sm = qs_gguf_q4_k_chunk_scales_lo(h, c);
+        const QsGgufQ4KPair pair = qs_gguf_q4_k_decode_pair(qs_ptr[c * 32u + lane], sm);
+        out[base + c * 64u + lane] = qs_f32_to_bf16_rne(pair.lo);
+        out[base + c * 64u + 32u + lane] = qs_f32_to_bf16_rne(pair.hi);
     }
 
     // Chunk 2 (sub-blocks 4, 5) and Chunk 3 (sub-blocks 6, 7)
     for (qs_u32 c = 0u; c < 2u; ++c) {
-        const qs_u32 sh0 = (c * 2u) * 8u;
-        const qs_u32 sh1 = sh0 + 8u;
-        const qs_u32 b2_0 = (w2 >> sh0) & 0xFFu;
-        const qs_u32 b2_1 = (w2 >> sh1) & 0xFFu;
-        const qs_u32 sc0 = (b2_0 & 0x0Fu) | (((w0 >> (sh0 + 6u)) & 0x03u) << 4u);
-        const qs_u32 mn0 = (b2_0 >> 4u) | (((w1 >> (sh0 + 6u)) & 0x03u) << 4u);
-        const qs_u32 sc1 = (b2_1 & 0x0Fu) | (((w0 >> (sh1 + 6u)) & 0x03u) << 4u);
-        const qs_u32 mn1 = (b2_1 >> 4u) | (((w1 >> (sh1 + 6u)) & 0x03u) << 4u);
-
-        const float s0 = d * (float)sc0;
-        const float m0 = dmin * (float)mn0;
-        const float s1 = d * (float)sc1;
-        const float m1 = dmin * (float)mn1;
-
+        const QsGgufQ4KChunkScales sm = qs_gguf_q4_k_chunk_scales_hi(h, c);
         const qs_u32 chunk = c + 2u;
-        const qs_u8 qbyte = qs_ptr[chunk * 32u + lane];
-        const float v0 = s0 * (float)(qbyte & 0x0Fu) - m0;
-        const float v1 = s1 * (float)((qbyte >> 4u) & 0x0Fu) - m1;
-        out[base + chunk * 64u + lane] = qs_f32_to_bf16_rne(v0);
-        out[base + chunk * 64u + 32u + lane] = qs_f32_to_bf16_rne(v1);
+        const QsGgufQ4KPair pair = qs_gguf_q4_k_decode_pair(qs_ptr[chunk * 32u + lane], sm);
+        out[base + chunk * 64u + lane] = qs_f32_to_bf16_rne(pair.lo);
+        out[base + chunk * 64u + 32u + lane] = qs_f32_to_bf16_rne(pair.hi);
     }
 }

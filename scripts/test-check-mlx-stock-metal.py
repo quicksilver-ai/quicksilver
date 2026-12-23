@@ -91,10 +91,10 @@ def main() -> int:
             print(f"FAIL negative test 3 (dropped row): expected missing required entry, got {e3}", file=sys.stderr)
             return 1
 
-        # 5. Multi-header subdirectory tree passes when pinned, fails on 1 edited byte.
+        # 5. Multi-header subdirectory tree passes when pinned, fails on 1 edited byte or missing file.
         pkg4 = copy_pkg(base / "t4")
-        h1 = pkg4 / "mlx" / "backend" / "metal" / "kernels" / "steel" / "gemm.h"
-        h2 = pkg4 / "mlx" / "backend" / "metal" / "kernels" / "defines.h"
+        h1 = pkg4 / "mlx" / "backend" / "metal" / "kernels" / "steel" / "synthetic_tree_a.h"
+        h2 = pkg4 / "mlx" / "backend" / "metal" / "kernels" / "synthetic_tree_b.h"
         h1.parent.mkdir(parents=True, exist_ok=True)
         h1_bytes = b"// stock gemm header\n"
         h2_bytes = b"// stock defines header\n"
@@ -103,8 +103,8 @@ def main() -> int:
         mp4 = pkg4 / "MANIFEST.sha256"
         mp4.write_text(
             mp4.read_text(encoding="utf-8")
-            + f"{hashlib.sha256(h1_bytes).hexdigest()}  mlx/backend/metal/kernels/steel/gemm.h\n"
-            + f"{hashlib.sha256(h2_bytes).hexdigest()}  mlx/backend/metal/kernels/defines.h\n",
+            + f"{hashlib.sha256(h1_bytes).hexdigest()}  mlx/backend/metal/kernels/steel/synthetic_tree_a.h\n"
+            + f"{hashlib.sha256(h2_bytes).hexdigest()}  mlx/backend/metal/kernels/synthetic_tree_b.h\n",
             encoding="utf-8",
         )
         e4 = mod.check_package(pkg4)
@@ -115,6 +115,11 @@ def main() -> int:
         e4b = mod.check_package(pkg4)
         if not any("SHA-256 mismatch" in e for e in e4b):
             print(f"FAIL test 4b (edited tree header): expected SHA-256 mismatch, got {e4b}", file=sys.stderr)
+            return 1
+        h2.unlink()
+        e4c = mod.check_package(pkg4)
+        if not any("listed file missing on disk" in e for e in e4c):
+            print(f"FAIL test 4c (missing listed file): expected missing file error, got {e4c}", file=sys.stderr)
             return 1
 
         # 6. Editing BOTH utils_preamble.metal and MANIFEST.sha256 passes manifest self-check
@@ -145,7 +150,28 @@ def main() -> int:
             print(f"FAIL test 5c (file+manifest tamper vs stock): expected failure, got ok={ok_tamper} msg={msg_tamper}", file=sys.stderr)
             return 1
 
-    print("test-check-mlx-stock-metal: PASS (live repo + tree + 6 negative tamper tests)")
+        # 7. sync-mlx-stock-metal.py write mode must preserve all other header rows in MANIFEST.sha256.
+        pkg6 = copy_pkg(base / "t6")
+        extra_h = pkg6 / "mlx" / "backend" / "metal" / "kernels" / "extra_keep.h"
+        extra_bytes = b"// keep me across sync\n"
+        extra_h.write_bytes(extra_bytes)
+        extra_row = f"{hashlib.sha256(extra_bytes).hexdigest()}  mlx/backend/metal/kernels/extra_keep.h"
+        mp6 = pkg6 / "MANIFEST.sha256"
+        mp6.write_text(mp6.read_text(encoding="utf-8") + extra_row + "\n", encoding="utf-8")
+        sync_mod.sync_preamble(fake_lib, pkg6, REPO_ROOT / "scripts" / "ci" / "pins.tsv")
+        after_lines = set(mp6.read_text(encoding="utf-8").splitlines())
+        if extra_row not in after_lines:
+            print("FAIL test 6a (sync write mode dropped extra header row)", file=sys.stderr)
+            return 1
+        if not any("mlx/backend/metal/kernels/defines.h" in ln for ln in after_lines):
+            print("FAIL test 6b (sync write mode dropped existing header rows)", file=sys.stderr)
+            return 1
+        e6 = mod.check_package(pkg6)
+        if e6:
+            print(f"FAIL test 6c (post-sync check_package): {e6}", file=sys.stderr)
+            return 1
+
+    print("test-check-mlx-stock-metal: PASS (live repo + tree + sync write preservation + 7 negative tamper tests)")
     return 0
 
 

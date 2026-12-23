@@ -87,6 +87,10 @@ const PACKAGE_SPECS = [_]PackageSpec{
         .source = .{ .exempt = "kernel group graph/codegen package; no Zig/C package semver constant" },
     },
     .{
+        .manifest_rel = "packages/groups/gather/quickpack.yaml",
+        .source = .{ .exempt = "Metal gather kernel group package; no Zig/C package semver constant" },
+    },
+    .{
         .manifest_rel = "packages/groups/llm/quickpack.yaml",
         .source = .{ .exempt = "portable qs.llm kernel group package; no Zig/C package semver constant" },
     },
@@ -682,6 +686,7 @@ test "PG-V1 (#531, §8.1): QsBackendVTable, enums, init signature, and C ABI str
                 .fast => c_backend.QS_MATH_FAST,
                 .precise => c_backend.QS_MATH_PRECISE,
                 .mlx_safe => c_backend.QS_MATH_MLX_SAFE,
+                .mlx_stock => c_backend.QS_MATH_MLX_STOCK,
             };
         }
     };
