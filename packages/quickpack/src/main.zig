@@ -347,6 +347,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .build_path = ctx.cli_env.buildPath(),
         });
         try fetcher.checkpoint("crash:before-manifest");
+        try fetcher.checkpoint("enospc:manifest-write");
     }
     try gen.writeManifest(proposed);
     std.debug.print("qpk: removed '{s}' from {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
@@ -608,6 +609,7 @@ fn runInstallWithGen(
 
     if (preloaded_proposed orelse inline_proposed) |proposed| {
         try fetcher.checkpoint("crash:before-manifest");
+        try fetcher.checkpoint("enospc:manifest-write");
         try gen.writeManifest(proposed);
     }
 

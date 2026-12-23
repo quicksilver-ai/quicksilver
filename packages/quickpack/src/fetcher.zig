@@ -105,6 +105,45 @@ fn replaceDirFromStaging(allocator: Allocator, src_rel: []const u8, dst_rel: []c
     fsopen.renameAtZ(fsopen.CWD, src_z, fsopen.CWD, dst_z) catch return FetchError.IoFailed;
 }
 
+const CommitOutcome = enum { moved, exchanged };
+
+/// Atomically publishes a verified staging directory into `final_rel`:
+/// - Sets directory mode `0o755` (checked; never publishes a `0o700` staging directory).
+/// - When `final_rel` does not exist: moves `staged_rel` -> `final_rel` (`.moved`).
+/// - When `final_rel` exists as a directory: atomically swaps `staged_rel` <-> `final_rel`
+///   (`.exchanged`), leaving the previous tree at `staged_rel` for cleanup.
+/// - Refuses any non-directory target (e.g. symlink) with `PathEscape`.
+/// Note: standalone API commits are non-destructive on error but are NOT crash-durable
+/// (unlike transactional `qpk install`, which commits through the `activation.zig` journal).
+/// Flat `plugins/` and `backends/` runtime copies are published exclusively by the
+/// transactional path (`runtimeLibrariesEntries` on the private `stage/` + `activation.Generation.publish`).
+fn commitStagedInstall(allocator: Allocator, staged_rel: []const u8, final_rel: []const u8) FetchError!CommitOutcome {
+    const staged_parent_rel = parentDirOf(staged_rel);
+    var staged_parent = store.Dir.openPath(allocator, staged_parent_rel) catch |err| return hashMapErr(err);
+    defer staged_parent.close();
+    const staged_base_z = try allocator.dupeSentinel(u8, std.fs.path.basename(staged_rel), 0);
+    defer allocator.free(staged_base_z);
+    fsopen.chmodDirNoFollowAtZ(staged_parent.fd, staged_base_z, 0o755) catch return FetchError.IoFailed;
+
+    const final_parent_rel = parentDirOf(final_rel);
+    var final_parent = store.Dir.openPath(allocator, final_parent_rel) catch |err| return hashMapErr(err);
+    defer final_parent.close();
+    const final_base = std.fs.path.basename(final_rel);
+    const existing = fsopen.statOptional(allocator, final_parent.fd, final_base, .{ .source = .project, .max_bytes = 0 }, .directory) catch |err| return hashMapFsErr(err);
+
+    const staged_z = try allocator.dupeSentinel(u8, staged_rel, 0);
+    defer allocator.free(staged_z);
+    const final_z = try allocator.dupeSentinel(u8, final_rel, 0);
+    defer allocator.free(final_z);
+
+    if (existing != null) {
+        fsopen.exchangeZ(staged_z, final_z) catch return FetchError.IoFailed;
+        return .exchanged;
+    }
+    fsopen.renameAtZ(fsopen.CWD, staged_z, fsopen.CWD, final_z) catch return FetchError.IoFailed;
+    return .moved;
+}
+
 pub const RebuiltRefresh = struct {
     kind: manifest.DepKind,
     slot_name: []u8,
@@ -394,7 +433,6 @@ pub const InstallOptions = struct {
     prompt_approval: bool = false,
     request: ?*approval.Request = null,
     enforce_approval: bool = false,
-    defer_wiring: bool = false,
     remove_root: ?[]const u8 = null,
     /// When true (filtered operations and `qpk remove`), preserve the existing section's
     /// `build_mode` instead of resetting it from current run flags (#1355).
@@ -2605,6 +2643,13 @@ fn validateOptionalSha256Pin(dep: *const manifest.DepSpec) FetchError!void {
     }
 }
 
+/// Installs a single dependency into `options.store_root`.
+/// Stages every fetch, scan, patch, adapter, and build step inside a sibling `.staging/`
+/// directory and commits into `<store>/<kind>/<name>` only after all checks pass, so a
+/// mid-way failure leaves any previous standalone install and its wired libraries intact.
+/// Builds run in disposable scratch directories and must produce relocatable outputs.
+/// Note: standalone calls are non-destructive on error but not crash-durable; CLI installs
+/// use transactional `activation.zig` journaled publishing.
 pub fn installDepWithOptions(
     allocator: Allocator,
     io: std.Io,
@@ -2671,8 +2716,8 @@ pub fn installDepWithOptions(
     if (store_root.len == 0) return FetchError.IoFailed;
 
     // Writer path under the caller's store root (stage under the writer lock, or a test fixture).
-    const install_rel = try store.packagePath(allocator, store_root, dep.kind, options.store_name orelse dep.name);
-    defer allocator.free(install_rel);
+    const final_install_rel = try store.packagePath(allocator, store_root, dep.kind, options.store_name orelse dep.name);
+    defer allocator.free(final_install_rel);
 
     const parent_dir = try store.kindPath(allocator, store_root, dep.kind);
     defer allocator.free(parent_dir);
@@ -2691,6 +2736,13 @@ pub fn installDepWithOptions(
     cwd.createDirPath(io, plugins_dir) catch return FetchError.IoFailed;
     cwd.createDirPath(io, bin_dir) catch return FetchError.IoFailed;
 
+    // Stage into a private sibling directory under `.staging/` so any failure leaves an
+    // existing `final_install_rel` (and any wired plugins/backends) untouched (#53).
+    const install_rel = try makeUniqueStagingDirIn(allocator, io, staging_parent, "dep", dep.name);
+    defer allocator.free(install_rel);
+    var keep_staged_dir = false;
+    defer if (!keep_staged_dir) fsopen.deleteRelTreeBestEffort(allocator, install_rel);
+
     var resolved: ?[]u8 = null;
     errdefer if (resolved) |r| allocator.free(r);
     var resolved_commit: ?[]u8 = null;
@@ -2699,9 +2751,6 @@ pub fn installDepWithOptions(
     var url_dest_file: ?[]u8 = null;
     defer if (url_dest_file) |df| allocator.free(df);
     var computed_pre_digest: ?[64]u8 = null;
-
-    // Clean up partially downloaded or hash-mismatched installs on any error.
-    errdefer cwd.deleteTree(io, install_rel) catch {};
 
     // Pre-fetch shared-store source hit (#1272): for pinned remote dependencies with no
     // local patches or explicit adapter overlay (where `locked_src == locked_prep`), reuse
@@ -3358,11 +3407,6 @@ pub fn installDepWithOptions(
     if (dep.kind == .backend) {
         try validateBackendLibraries(allocator, install_rel, dep, effective_pkg_manifest, active_endpoint, options.target_triple.os);
     }
-    // Standalone API callers have no transaction to publish the runtime copies.
-    if (!options.defer_wiring) {
-        if (dep.kind == .kernel) try wireSharedLibsIn(allocator, io, store_root, install_rel, "plugins", options.target_triple.os);
-        if (dep.kind == .backend) try wireSharedLibsIn(allocator, io, store_root, install_rel, "backends", options.target_triple.os);
-    }
 
     // Publish built tree to shared store and record per-generation `.qpk-receipt` (#1272).
     if (ran_build) {
@@ -3436,6 +3480,16 @@ pub fn installDepWithOptions(
     const subdir_dup = if (dep.subdir) |sd| try allocator.dupe(u8, sd) else null;
     errdefer if (subdir_dup) |sd| allocator.free(sd);
     const sha_dup = try allocator.dupe(u8, prepared_sha);
+    errdefer allocator.free(sha_dup);
+
+    // Commit staged tree into `final_install_rel` only after all verification, builds, and
+    // allocations have succeeded (#53). Flat `plugins/` and `backends/` copies are owned
+    // solely by the transactional path (`runtimeLibrariesEntries` on private `stage/` +
+    // `activation.Generation.publish`), so standalone installs never mutate live flat dirs.
+    const commit_outcome = try commitStagedInstall(allocator, install_rel, final_install_rel);
+    if (commit_outcome == .moved) {
+        keep_staged_dir = true;
+    }
 
     return .{
         .name = name_dup,
@@ -4533,7 +4587,6 @@ const GraphResolver = struct {
                     .store_root = cache_root,
                     .run_builds = false,
                     .enforce_approval = self.options.enforce_approval,
-                    .defer_wiring = true,
                     .request = null,
                     .target_triple = self.options.target_triple,
                     .section_key = self.options.section_key,
@@ -4592,7 +4645,6 @@ const GraphResolver = struct {
                 .any_ran_build = self.options.any_ran_build,
                 .prompt_approval = self.options.prompt_approval,
                 .enforce_approval = self.options.enforce_approval,
-                .defer_wiring = self.options.defer_wiring,
                 .request = self.options.request,
                 .target_triple = self.options.target_triple,
                 .section_key = self.options.section_key,
@@ -4958,16 +5010,6 @@ const GraphResolver = struct {
                 .copy_src = src_dir,
                 .copy_dst = dst_dir,
             });
-            if (!self.options.defer_wiring) {
-                const backends_dir = try store.flatPath(a, store_root, .backends);
-                defer a.free(backends_dir);
-                const plugins_dir = try store.flatPath(a, store_root, .plugins);
-                defer a.free(plugins_dir);
-                cwd.createDirPath(self.io, backends_dir) catch return FetchError.IoFailed;
-                cwd.createDirPath(self.io, plugins_dir) catch return FetchError.IoFailed;
-                if (node.kind == .kernel) try wireSharedLibsIn(a, self.io, store_root, dst_dir, "plugins", self.options.target_triple.os);
-                if (node.kind == .backend) try wireSharedLibsIn(a, self.io, store_root, dst_dir, "backends", self.options.target_triple.os);
-            }
         }
     }
 
@@ -5274,38 +5316,6 @@ pub fn installManifestDeps(
         try lockfile.upsertSection(new_sec);
     }
     return final_res.installed_count;
-}
-
-fn wireSharedLibsIn(
-    allocator: Allocator,
-    io: std.Io,
-    store_root: []const u8,
-    install_rel: []const u8,
-    target_subdir: []const u8,
-    target_os: []const u8,
-) FetchError!void {
-    const suffix = try manifest.dynamicLibSuffixForOs(target_os);
-    var pkg = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
-    defer pkg.close();
-    var files = try collectFilesInDir(allocator, &pkg);
-    defer {
-        for (files.items) |f| allocator.free(f);
-        files.deinit(allocator);
-    }
-    for (files.items) |rel| {
-        if (!std.mem.endsWith(u8, rel, suffix)) continue;
-        const base = if (std.mem.lastIndexOfScalar(u8, rel, '/')) |i| rel[i + 1 ..] else rel;
-        if (!manifest.isSafeName(base)) continue;
-        const src = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, rel });
-        defer allocator.free(src);
-        const dst = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{ store_root, target_subdir, base });
-        defer allocator.free(dst);
-        try tools.runVoid(allocator, io, .copy_fs, .{
-            .copy_mode = .force,
-            .copy_src = src,
-            .copy_dst = dst,
-        });
-    }
 }
 
 // Bomb-protection defaults: large enough for whole-repository archives,
@@ -6669,7 +6679,6 @@ pub fn installTransactional(
     var opts = options;
     opts.store_root = stage;
     opts.enforce_approval = true;
-    opts.defer_wiring = true;
     opts.target_triple = triple;
     opts.section_key = options.section_key orelse options.expected_section_key orelse section_key;
     opts.any_ran_build = &any_ran_build_flag;
@@ -6726,6 +6735,10 @@ pub fn installTransactional(
         try approval.check(allocator, io, options.home_env, request.digest orelse return error.NoMatchingBuild, true);
         return count;
     }
+
+    // Fires with a populated staging slot after copy/extract/build work completes and
+    // before receipt/verify/publish, complementing `enospc:stage` on an empty slot.
+    try checkpoint("enospc:copy-extract");
 
     // Prune receipt entries for removed, unvisited, or no-longer-built packages and write
     // `stage/.qpk-receipt` BEFORE `verifyGenerationEntries` so every built package is verified
@@ -8336,6 +8349,36 @@ test "error-path: replaceDirFromStaging" {
             try replaceDirFromStaging(a, s, d);
         }
     }.runRep, .{ io, src, dst });
+    try std.testing.expect(runs >= 1);
+}
+
+test "error-path: commitStagedInstall" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(base);
+    const staged = try std.fmt.allocPrint(gpa, "{s}/stg/dep", .{base});
+    defer gpa.free(staged);
+    const final = try std.fmt.allocPrint(gpa, "{s}/fin/dep", .{base});
+    defer gpa.free(final);
+
+    const runs = try qsgate.run(struct {
+        fn runCommit(a: Allocator, io_h: std.Io, s: []const u8, f: []const u8) !void {
+            const cwd = std.Io.Dir.cwd();
+            cwd.deleteTree(io_h, s) catch {};
+            cwd.deleteTree(io_h, f) catch {};
+            try cwd.createDirPath(io_h, s);
+            try cwd.createDirPath(io_h, parentDirOf(f));
+            const out1 = try commitStagedInstall(a, s, f);
+            try std.testing.expectEqual(CommitOutcome.moved, out1);
+            try cwd.createDirPath(io_h, s);
+            const out2 = try commitStagedInstall(a, s, f);
+            try std.testing.expectEqual(CommitOutcome.exchanged, out2);
+        }
+    }.runCommit, .{ io, staged, final });
     try std.testing.expect(runs >= 1);
 }
 

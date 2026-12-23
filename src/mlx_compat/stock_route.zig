@@ -871,8 +871,143 @@ pub fn encodeGatherQmv(
 }
 
 // ============================================================================
-// Float32 matrix-matrix multiply (`M > 1, N > 1`): stock MLX 0.33.0 steel GEMM
+// Matmul and AddMM in float16, bfloat16 and float32: MLX 0.33.0's routes
+// (`mlx/backend/metal/matmul.cpp`) onto MLX's own kernels
 // ============================================================================
+
+const MAX_DIMS = op_contract.MAX_DIMS;
+const Strides = [MAX_DIMS]i64;
+
+/// MLX's `type_to_name`.
+fn typeName(dtype: FloatDType) []const u8 {
+    return switch (dtype) {
+        .float16 => "float16",
+        .bfloat16 => "bfloat16",
+        .float32 => "float32",
+    };
+}
+
+fn steelUnit(dtype: FloatDType) metal_units.UnitId {
+    return switch (dtype) {
+        .float16 => .kg_ops_steel_gemm_f16,
+        .bfloat16 => .kg_ops_steel_gemm_bf16,
+        .float32 => .kg_ops_steel_gemm_f32,
+    };
+}
+
+fn steelNaxUnit(dtype: FloatDType) metal_units.UnitId {
+    return switch (dtype) {
+        .float16 => .kg_ops_steel_gemm_f16_nax,
+        .bfloat16 => .kg_ops_steel_gemm_bf16_nax,
+        .float32 => .kg_ops_steel_gemm_f32_nax,
+    };
+}
+
+fn steelSplitKNaxUnit(dtype: FloatDType) metal_units.UnitId {
+    return switch (dtype) {
+        .float16 => .kg_ops_steel_gemm_splitk_f16_nax,
+        .bfloat16 => .kg_ops_steel_gemm_splitk_bf16_nax,
+        .float32 => .kg_ops_steel_gemm_splitk_f32_nax,
+    };
+}
+
+fn gemvUnit(dtype: FloatDType) metal_units.UnitId {
+    return switch (dtype) {
+        .float16 => .kg_ops_gemv_f16,
+        .bfloat16 => .kg_ops_gemv_bf16,
+        .float32 => .kg_ops_gemv_f32,
+    };
+}
+
+/// Batch shape and element strides after MLX's `collapse_batches` (`common/matmul.h`).
+pub const BatchDims = struct {
+    ndim: u32,
+    shape: [MAX_DIMS]i32,
+    a: Strides,
+    b: Strides,
+    c: Strides,
+
+    /// One matrix: shape {1}, strides {0}.
+    pub const one: BatchDims = .{
+        .ndim = 1,
+        .shape = @splat(1),
+        .a = @splat(0),
+        .b = @splat(0),
+        .c = @splat(0),
+    };
+
+    pub fn last(self: *const BatchDims, strides: *const Strides) i64 {
+        return strides[self.ndim - 1];
+    }
+
+    pub fn count(self: *const BatchDims) ?u32 {
+        var n: u64 = 1;
+        for (self.shape[0..self.ndim]) |d| {
+            if (d <= 0) return null;
+            n = std.math.mul(u64, n, @intCast(d)) catch return null;
+        }
+        return std.math.cast(u32, n);
+    }
+
+    /// MLX's `collapse_contiguous_dims` over the batch axes of a, b and (for addmm) c.
+    pub fn collapse(shape: []const i32, a: []const i64, b: []const i64, c: ?[]const i64) BatchDims {
+        if (shape.len == 0) return one;
+        var out = one;
+        out.ndim = 0;
+        // `open`: the current group already holds an axis that is not 1.
+        var open = false;
+        var size: i64 = shape[0];
+        for (shape, 0..) |dim, i| {
+            if (i > 0) {
+                size *|= dim;
+                const joins = a[i] * dim == a[i - 1] and b[i] * dim == b[i - 1] and
+                    (if (c) |cs| cs[i] * dim == cs[i - 1] else true) and size <= std.math.maxInt(i32);
+                if (!joins) {
+                    size = dim;
+                    open = false;
+                }
+            }
+            if (dim == 1) continue;
+            const g = if (open) out.ndim - 1 else out.ndim;
+            out.shape[g] = if (open) out.shape[g] * dim else dim;
+            out.a[g] = a[i];
+            out.b[g] = b[i];
+            if (c) |cs| out.c[g] = cs[i];
+            if (!open) out.ndim += 1;
+            open = true;
+        }
+        return if (out.ndim == 0) one else out;
+    }
+};
+
+/// Refuses an operand whose kernel reads would leave its view: `rows` by `cols` elements at
+/// strides `row_stride` and `col_stride`, repeated over the batch.
+fn checkMatmulAccess(
+    f: op_contract.ArgFacts,
+    batch: *const BatchDims,
+    batch_strides: *const Strides,
+    rows: i64,
+    cols: i64,
+    row_stride: i64,
+    col_stride: i64,
+) op_contract.Error!void {
+    const span = try op_contract.computeSpan(f);
+    if (span.elems == 0) return error.InvalidShape;
+    var lo: i128 = 0;
+    var hi: i128 = 0;
+    const add = struct {
+        fn add(l: *i128, h: *i128, extent: i64, stride: i64) void {
+            const d = (@as(i128, extent) - 1) * stride;
+            if (d < 0) l.* += d else h.* += d;
+        }
+    }.add;
+    add(&lo, &hi, rows, row_stride);
+    add(&lo, &hi, cols, col_stride);
+    for (batch.shape[0..batch.ndim], batch_strides[0..batch.ndim]) |d, s| add(&lo, &hi, d, s);
+    const elem_bytes: i128 = @intCast(f.dtype.byteSize());
+    const base: i128 = @intCast(f.byte_offset);
+    if (base + lo * elem_bytes < span.byte_lo or base + (hi + 1) * elem_bytes > span.byte_hi) return error.InvalidShape;
+}
 
 /// Exact ABI match to `mlx::steel::GEMMParams` (`steel/gemm/params.h`).
 pub const GemmParams = extern struct {
@@ -936,18 +1071,20 @@ comptime {
     std.debug.assert(@offsetOf(GemmAddMMParams, "beta") == 20);
 }
 
-pub const AddMMBiasArgs = struct {
+/// `beta * c` of an addmm: strides of c's last two axes.
+pub const AddMMBias = struct {
     ldc: i32,
     fdc: i32,
-    c_batch_stride: i64,
     alpha: f32,
     beta: f32,
 };
 
-pub const MatmulF32Call = struct {
+pub const MatmulCall = struct {
+    dtype: FloatDType,
     m: i32,
     n: i32,
     k: i32,
+    ldb: i32,
     batch_size_out: i32,
     batch_ndim: i32 = 1,
     transpose_a: bool,
@@ -962,7 +1099,9 @@ pub const MatmulF32Call = struct {
     beta: f32 = 0.0,
 };
 
+/// One-pass GEMM: `steel_gemm_fused`, `steel_gemm_fused_nax` and `steel_gemm_thin_nax`.
 pub const SteelFusedPlan = struct {
+    dtype: FloatDType,
     unit: metal_units.UnitId,
     math_mode: root.MathMode,
     bm: i32,
@@ -973,7 +1112,9 @@ pub const SteelFusedPlan = struct {
     swizzle_log: i32,
     tiles_n: i32,
     tiles_m: i32,
-    has_batch: bool,
+    k_iterations: i32,
+    /// Function constant 10; the thin kernel does not have it.
+    has_batch: ?bool,
     use_out_source: bool = false,
     do_axpby: bool = false,
     align_m: bool,
@@ -985,7 +1126,7 @@ pub const SteelFusedPlan = struct {
 
     pub fn fnConstants(self: SteelFusedPlan) root.FnConstants {
         var fc: root.FnConstants = .{};
-        fc.putBool(10, self.has_batch) catch unreachable;
+        if (self.has_batch) |hb| fc.putBool(10, hb) catch unreachable;
         fc.putBool(100, self.use_out_source) catch unreachable;
         fc.putBool(110, self.do_axpby) catch unreachable;
         fc.putBool(200, self.align_m) catch unreachable;
@@ -995,7 +1136,9 @@ pub const SteelFusedPlan = struct {
     }
 };
 
+/// Two-pass GEMM: float32 partial products over slices of K, then their sum in the output type.
 pub const SteelSplitKPlan = struct {
+    dtype: FloatDType,
     unit: metal_units.UnitId,
     accum_unit: metal_units.UnitId,
     math_mode: root.MathMode,
@@ -1033,19 +1176,21 @@ pub const SteelSplitKPlan = struct {
     }
 };
 
-pub const MatmulF32Route = union(enum) {
+pub const MatmulRoute = union(enum) {
     fused_nax: SteelFusedPlan,
+    thin_nax: SteelFusedPlan,
     splitk_nax: SteelSplitKPlan,
     fused: SteelFusedPlan,
     splitk: SteelSplitKPlan,
-    legacy_fallback,
+    /// Not a GEMM (`min(M, N) <= 1` or an empty operand), or too large for MLX's 32-bit sizes.
+    invalid,
 };
 
 fn ceilDivI32(a: i32, b: i32) i32 {
     return @divTrunc(a + b - 1, b);
 }
 
-/// Exact port of `std::min(std::max(2, next_power_of_2(ratio)), 32)` (`matmul.cpp:552`).
+/// Exact port of `std::min(std::max(2, next_power_of_2(ratio)), 32)` (`matmul.cpp:569`).
 fn splitKPartitionsNonNax(ratio: i32) i32 {
     if (ratio <= 2) return 2;
     if (ratio >= 32) return 32;
@@ -1054,21 +1199,20 @@ fn splitKPartitionsNonNax(ratio: i32) i32 {
     return @intCast(@min(p2, 32));
 }
 
-/// Stock MLX 0.33.0 route selection for `float32` `M > 1, N > 1` matmul (`matmul.cpp:995-1155`).
-pub fn routeMatmulF32(call: MatmulF32Call) MatmulF32Route {
-    if (call.m <= 1 or call.n <= 1 or call.k <= 0 or call.batch_size_out <= 0 or call.batch_ndim <= 0) {
-        return .legacy_fallback;
-    }
+/// `steel_matmul_axpby` (`matmul.cpp:922-1155`) after the batch axes are collapsed.
+pub fn routeMatmul(call: MatmulCall) MatmulRoute {
+    if (call.m <= 1 or call.n <= 1 or call.k <= 0 or call.batch_size_out <= 0 or call.batch_ndim <= 0) return .invalid;
 
-    const use_nax = call.supports_nax and call.enable_tf32;
+    const use_nax = call.supports_nax and (call.enable_tf32 or call.dtype != .float32);
     const devc = call.arch_size;
     const ta_ch: u8 = if (call.transpose_a) 't' else 'n';
     const tb_ch: u8 = if (call.transpose_b) 't' else 'n';
-    const fused_use_out_source = call.has_c and (call.alpha != 0.0 or call.beta != 1.0);
-    const fused_do_axpby = fused_use_out_source and (call.alpha != 1.0 or call.beta != 1.0);
+    const tname = typeName(call.dtype);
+    const use_out_source = call.has_c and (call.alpha != 0.0 or call.beta != 1.0);
+    const fused_do_axpby = use_out_source and (call.alpha != 1.0 or call.beta != 1.0);
     const splitk_do_axpby = call.has_c and (call.alpha != 1.0 or call.beta != 0.0);
 
-    // Case 1: non-NAX SIMD split-K (`matmul.cpp:1009`)
+    // Case 1: split-K without NAX (`matmul.cpp:1009`)
     if (!use_nax and call.batch_size_out == 1) {
         const tm16: i64 = @divTrunc(@as(i64, call.m) + 15, 16);
         const tn16: i64 = @divTrunc(@as(i64, call.n) + 15, 16);
@@ -1085,34 +1229,19 @@ pub fn routeMatmulF32(call: MatmulF32Call) MatmulF32Route {
             const tn32: i64 = @divTrunc(@as(i64, call.n) + 31, 32);
             const ratio_i64 = @divTrunc(@as(i64, tk16), tm32 * tn32);
             const split_k_partitions = splitKPartitionsNonNax(@intCast(@min(ratio_i64, 32)));
-            const partition_stride = std.math.mul(i32, call.m, call.n) catch return .legacy_fallback;
-            _ = std.math.mul(i32, split_k_partitions, partition_stride) catch return .legacy_fallback;
+            const partition_stride = std.math.mul(i32, call.m, call.n) catch return .invalid;
+            _ = std.math.mul(i32, split_k_partitions, partition_stride) catch return .invalid;
             const gemm_k_iters = @divTrunc(@divTrunc(call.k, bk), split_k_partitions);
-            const partition_size = gemm_k_iters * bk;
 
             const mn_aligned = (@rem(call.m, bm) == 0) and (@rem(call.n, bn) == 0);
             const k_aligned = (@rem(call.k, bk) == 0);
             const tn = ceilDivI32(call.n, bn);
             const tm = ceilDivI32(call.m, bm);
 
-            const name = KernelName.print(
-                "steel_gemm_splitk_{c}{c}_float32_float32_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}_MN_{c}aligned_K_{c}aligned",
-                .{
-                    ta_ch,
-                    tb_ch,
-                    bm,
-                    bn,
-                    bk,
-                    wm,
-                    wn,
-                    @as(u8, if (mn_aligned) 't' else 'n'),
-                    @as(u8, if (k_aligned) 't' else 'n'),
-                },
-            );
-
             return .{ .splitk = .{
-                .unit = .kg_ops_steel_gemm_f32,
-                .accum_unit = .kg_ops_steel_gemm_f32,
+                .dtype = call.dtype,
+                .unit = steelUnit(call.dtype),
+                .accum_unit = steelUnit(call.dtype),
                 .math_mode = .mlx_safe,
                 .bm = bm,
                 .bn = bn,
@@ -1124,7 +1253,7 @@ pub fn routeMatmulF32(call: MatmulF32Call) MatmulF32Route {
                 .tiles_m = tm,
                 .split_k_partitions = split_k_partitions,
                 .split_k_partition_stride = partition_stride,
-                .split_k_partition_size = partition_size,
+                .split_k_partition_size = gemm_k_iters * bk,
                 .gemm_k_iterations_aligned = gemm_k_iters,
                 .do_axpby = splitk_do_axpby,
                 .align_m = mn_aligned,
@@ -1132,14 +1261,50 @@ pub fn routeMatmulF32(call: MatmulF32Call) MatmulF32Route {
                 .use_fn_constants = false,
                 .grid = .{ @intCast(tn), @intCast(tm), @intCast(split_k_partitions) },
                 .group_dims = .{ 32, @intCast(wn), @intCast(wm) },
-                .kernel_name = name,
+                .kernel_name = KernelName.print(
+                    "steel_gemm_splitk_{c}{c}_{s}_float32_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}_MN_{c}aligned_K_{c}aligned",
+                    .{ ta_ch, tb_ch, tname, bm, bn, bk, wm, wn, @as(u8, if (mn_aligned) 't' else 'n'), @as(u8, if (k_aligned) 't' else 'n') },
+                ),
             } };
         }
     }
 
-    // Case 2 (`steel_gemm_thin_nax`) is skipped for `float32` (`matmul.cpp:1032`).
+    // Case 2: few output rows or columns, 16-bit types only (`matmul.cpp:1031-1094`)
+    if (use_nax and call.batch_size_out == 1 and !call.transpose_a and call.dtype != .float32 and
+        (call.n <= 64 or (call.m <= 64 and call.transpose_b)) and
+        (call.transpose_b or @as(i64, call.k) * @as(i64, call.ldb) <= std.math.maxInt(i32)))
+    {
+        const sn: i32 = if (call.m < 2048) 1 else 2;
+        const ks: i32 = @divExact(4, sn);
+        const tm = ceilDivI32(call.m, 32);
+        const tn = ceilDivI32(call.n, 32 * sn);
+        const groups = std.math.mul(i32, tm, tn) catch return .invalid;
+        return .{ .thin_nax = .{
+            .dtype = call.dtype,
+            .unit = if (call.dtype == .bfloat16) .kg_ops_steel_gemm_thin_bf16_nax else .kg_ops_steel_gemm_thin_f16_nax,
+            .math_mode = .mlx_safe,
+            .bm = 32,
+            .bn = 32 * sn,
+            .bk = 64,
+            .wm = 1,
+            .wn = sn,
+            .swizzle_log = 0,
+            .tiles_n = tn,
+            .tiles_m = tm,
+            .k_iterations = ceilDivI32(ceilDivI32(call.k, 64), ks),
+            .has_batch = null,
+            .use_out_source = use_out_source,
+            .do_axpby = fused_do_axpby,
+            .align_m = (@rem(call.m, 32) == 0),
+            .align_n = (@rem(call.n, 32 * sn) == 0),
+            .align_k = (@rem(call.k, 64) == 0),
+            .grid = .{ @intCast(groups), 1, 1 },
+            .group_dims = .{ @intCast(32 * sn * ks), 1, 1 },
+            .kernel_name = KernelName.print("steel_gemm_thin_nax_n{c}_{s}_um2_un2_sm1_sn{d}_ks{d}", .{ tb_ch, tname, sn, ks }),
+        } };
+    }
 
-    // Case 3: NAX split-K (`matmul.cpp:1098-1100`, `steel_gemm_splitk_axpby_nax` :749-862)
+    // Case 3: split-K with NAX (`matmul.cpp:1097`, `steel_gemm_splitk_axpby_nax` :705-915)
     if (use_nax and call.batch_size_out == 1) {
         const max_mn: i64 = @max(call.m, call.n);
         const k64: i64 = call.k;
@@ -1186,12 +1351,11 @@ pub fn routeMatmulF32(call: MatmulF32Call) MatmulF32Route {
             } else if (call.k <= 4096) {
                 part_size = 2048;
             }
-            if (part_size <= 0) return .legacy_fallback;
+            if (part_size <= 0) return .invalid;
 
             const split_k_partitions = ceilDivI32(call.k, part_size);
-            const partition_stride = std.math.mul(i32, call.m, call.n) catch return .legacy_fallback;
-            _ = std.math.mul(i32, split_k_partitions, partition_stride) catch return .legacy_fallback;
-            const bk_iters_per_partition = @divTrunc(part_size, bk);
+            const partition_stride = std.math.mul(i32, call.m, call.n) catch return .invalid;
+            _ = std.math.mul(i32, split_k_partitions, partition_stride) catch return .invalid;
 
             const tn = ceilDivI32(call.n, bn);
             const tm = ceilDivI32(call.m, bm);
@@ -1201,18 +1365,14 @@ pub fn routeMatmulF32(call: MatmulF32Call) MatmulF32Route {
                 (if (tm <= 3) @as(i32, 0) else @as(i32, 1));
             const tile: i32 = @as(i32, 1) << @intCast(swizzle_log);
             const tm_swizzled = ceilDivI32(tm, tile);
-            const tn_swizzled = std.math.mul(i32, tn, tile) catch return .legacy_fallback;
-            const tiles_per_part = std.math.mul(i32, tn_swizzled, tm_swizzled) catch return .legacy_fallback;
-            const grid_x = std.math.mul(i32, tiles_per_part, split_k_partitions) catch return .legacy_fallback;
-
-            const name = KernelName.print(
-                "steel_gemm_splitk_nax_{c}{c}_float32_float32_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}",
-                .{ ta_ch, tb_ch, bm, bn, bk, wm, wn },
-            );
+            const tn_swizzled = std.math.mul(i32, tn, tile) catch return .invalid;
+            const tiles_per_part = std.math.mul(i32, tn_swizzled, tm_swizzled) catch return .invalid;
+            const grid_x = std.math.mul(i32, tiles_per_part, split_k_partitions) catch return .invalid;
 
             return .{ .splitk_nax = .{
-                .unit = .kg_ops_steel_gemm_splitk_f32_nax,
-                .accum_unit = .kg_ops_steel_gemm_f32,
+                .dtype = call.dtype,
+                .unit = steelSplitKNaxUnit(call.dtype),
+                .accum_unit = steelUnit(call.dtype),
                 .math_mode = .mlx_safe,
                 .bm = bm,
                 .bn = bn,
@@ -1225,479 +1385,360 @@ pub fn routeMatmulF32(call: MatmulF32Call) MatmulF32Route {
                 .split_k_partitions = split_k_partitions,
                 .split_k_partition_stride = partition_stride,
                 .split_k_partition_size = part_size,
-                .gemm_k_iterations_aligned = bk_iters_per_partition,
+                .gemm_k_iterations_aligned = @divTrunc(part_size, bk),
                 .do_axpby = splitk_do_axpby,
                 .align_m = (@rem(call.m, bm) == 0),
                 .align_n = (@rem(call.n, bn) == 0),
                 .use_fn_constants = true,
                 .grid = .{ @intCast(grid_x), 1, 1 },
                 .group_dims = .{ 32, @intCast(wn), @intCast(wm) },
-                .kernel_name = name,
+                .kernel_name = KernelName.print(
+                    "steel_gemm_splitk_nax_{c}{c}_{s}_float32_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}",
+                    .{ ta_ch, tb_ch, tname, bm, bn, bk, wm, wn },
+                ),
             } };
         }
     }
 
-    // Regular NAX fused GEMM (`steel_matmul_regular_axpby_nax`, `matmul.cpp:193-330`)
+    var bm: i32 = undefined;
+    var bn: i32 = undefined;
+    var bk: i32 = undefined;
+    var wm: i32 = undefined;
+    var wn: i32 = undefined;
     if (use_nax) {
-        var bm: i32 = 128;
-        var bn: i32 = 128;
-        var bk: i32 = 512;
-        var wm: i32 = 4;
-        var wn: i32 = 4;
-
+        // `steel_matmul_regular_axpby_nax` (`matmul.cpp:206-232`)
+        bm, bn, bk, wm, wn = .{ 128, 128, 512, 4, 4 };
         if (devc == 's' or devc == 'c') {
             bk = if (call.k >= 8192 and @as(i64, call.k) > @as(i64, call.m) + @as(i64, call.n)) 64 else 256;
             bm = 64;
             wm = 2;
         } else if (devc == 'd') {
             if (call.n > call.m) {
-                bm = 128;
                 bn = 64;
-                wm = 4;
                 wn = 2;
             } else {
                 bm = 64;
-                bn = 128;
                 wm = 2;
-                wn = 4;
             }
         }
-
-        const tn = ceilDivI32(call.n, bn);
-        const tm = ceilDivI32(call.m, bm);
-        const swizzle_log: i32 = if (devc == 's' or devc == 'c')
-            2
-        else if (devc == 'd')
-            (if (call.m > call.n) @as(i32, 0) else @as(i32, 2))
-        else
-            (if (tm <= 3) @as(i32, 0) else @as(i32, 1));
-
-        const tile: i32 = @as(i32, 1) << @intCast(swizzle_log);
-        const grid_x = std.math.mul(i32, tn, tile) catch return .legacy_fallback;
-        const grid_y = ceilDivI32(tm, tile);
-
-        const name = KernelName.print(
-            "steel_gemm_fused_nax_{c}{c}_float32_float32_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}",
-            .{ ta_ch, tb_ch, bm, bn, bk, wm, wn },
-        );
-
-        return .{ .fused_nax = .{
-            .unit = .kg_ops_steel_gemm_f32_nax,
-            .math_mode = .mlx_safe,
-            .bm = bm,
-            .bn = bn,
-            .bk = bk,
-            .wm = wm,
-            .wn = wn,
-            .swizzle_log = swizzle_log,
-            .tiles_n = tn,
-            .tiles_m = tm,
-            .has_batch = call.batch_ndim > 1,
-            .use_out_source = fused_use_out_source,
-            .do_axpby = fused_do_axpby,
-            .align_m = (@rem(call.m, bm) == 0),
-            .align_n = (@rem(call.n, bn) == 0),
-            .align_k = (@rem(call.k, bk) == 0),
-            .grid = .{ @intCast(grid_x), @intCast(grid_y), @intCast(call.batch_size_out) },
-            .group_dims = .{ 32, @intCast(wn), @intCast(wm) },
-            .kernel_name = name,
-        } };
-    }
-
-    // Regular non-NAX fused GEMM (`steel_matmul_regular_axpby` + `GEMM_TPARAM_MACRO`, `matmul.cpp:82-171, 385-505`)
-    var bm: i32 = 64;
-    var bn: i32 = 64;
-    var bk: i32 = 16;
-    var wm: i32 = 2;
-    var wn: i32 = 2;
-
-    if (devc == 'g' or devc == 'p') {
-        if (!call.transpose_a and call.transpose_b) {
-            bm = 64;
-            bn = 32;
-            bk = 32;
-            wm = 2;
-            wn = 2;
-        }
-    } else if (devc == 'd') {
-        const total_mn: u64 = @as(u64, @intCast(call.batch_size_out)) * @as(u64, @intCast(call.m)) * @as(u64, @intCast(call.n));
-        if (total_mn < (@as(u64, 1) << 20)) {
-            if (!call.transpose_a and call.transpose_b) {
-                bm = 32;
-                bn = 64;
-                bk = 16;
-                wm = 1;
-                wn = 2;
+    } else {
+        // `steel_matmul_regular_axpby` with `GEMM_TPARAM_MACRO` (`matmul.cpp:91-172, 393-406`)
+        const half_type = call.dtype != .float32;
+        const nt = !call.transpose_a and call.transpose_b;
+        bm, bn, bk, wm, wn = .{ 64, 64, 16, 2, 2 };
+        if (devc == 'g' or devc == 'p') {
+            if (nt) {
+                bm, bn, bk, wm, wn = .{ 64, 32, 32, 2, 2 };
+            } else if (half_type) {
+                bm, bn, bk, wm, wn = .{ 64, 64, 16, 1, 2 };
+            }
+        } else if (devc == 'd') {
+            const total_mn = @as(u64, @intCast(call.batch_size_out)) * @as(u64, @intCast(call.m)) * @as(u64, @intCast(call.n));
+            if (total_mn >= (@as(u64, 1) << 20)) {
+                if (half_type) {
+                    if (2 * @as(i64, @max(call.m, call.n)) > call.k) {
+                        bm, bn, bk, wm, wn = .{ 64, 64, 16, 1, 2 };
+                    } else if (nt) {
+                        bm, bn, bk, wm, wn = .{ 64, 32, 32, 2, 2 };
+                    } else {
+                        bm, bn, bk, wm, wn = .{ 32, 64, 16, 1, 2 };
+                    }
+                }
+            } else if (half_type) {
+                if (nt) {
+                    bm, bn, bk, wm, wn = .{ 64, 32, 32, 2, 2 };
+                } else {
+                    bm, bn, bk, wm, wn = .{ 64, 64, 16, 1, 2 };
+                }
+            } else if (nt) {
+                bm, bn, bk, wm, wn = .{ 32, 64, 16, 1, 2 };
             } else {
-                bm = 64;
-                bn = 32;
-                bk = 32;
-                wm = 2;
-                wn = 2;
+                bm, bn, bk, wm, wn = .{ 64, 32, 32, 2, 2 };
             }
         }
-    }
-
-    if (call.m <= 32 and @as(i64, call.batch_size_out) * @as(i64, call.k) * @as(i64, call.n) >= (1 << 18)) {
-        bm = 32;
-        bn = 32;
-        bk = 16;
-        wm = 2;
-        wn = 2;
+        if (call.m <= 32 and @as(i64, call.batch_size_out) * @as(i64, call.k) * @as(i64, call.n) >= (1 << 18)) {
+            bm, bn, bk, wm, wn = .{ 32, 32, 16, 2, 2 };
+        }
     }
 
     const tn = ceilDivI32(call.n, bn);
     const tm = ceilDivI32(call.m, bm);
-    const name = KernelName.print(
-        "steel_gemm_fused_{c}{c}_float32_float32_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}",
-        .{ ta_ch, tb_ch, bm, bn, bk, wm, wn },
-    );
+    const swizzle_log: i32 = if (!use_nax)
+        0
+    else if (devc == 's' or devc == 'c')
+        2
+    else if (devc == 'd')
+        (if (call.m > call.n) @as(i32, 0) else @as(i32, 2))
+    else
+        (if (tm <= 3) @as(i32, 0) else @as(i32, 1));
+    const tile: i32 = @as(i32, 1) << @intCast(swizzle_log);
+    const grid_x = std.math.mul(i32, tn, tile) catch return .invalid;
+    const grid_y = ceilDivI32(tm, tile);
 
-    return .{ .fused = .{
-        .unit = .kg_ops_steel_gemm_f32,
+    const plan: SteelFusedPlan = .{
+        .dtype = call.dtype,
+        .unit = if (use_nax) steelNaxUnit(call.dtype) else steelUnit(call.dtype),
         .math_mode = .mlx_safe,
         .bm = bm,
         .bn = bn,
         .bk = bk,
         .wm = wm,
         .wn = wn,
-        .swizzle_log = 0,
+        .swizzle_log = swizzle_log,
         .tiles_n = tn,
         .tiles_m = tm,
+        .k_iterations = @divTrunc(call.k, bk),
         .has_batch = call.batch_ndim > 1,
-        .use_out_source = fused_use_out_source,
+        .use_out_source = use_out_source,
         .do_axpby = fused_do_axpby,
         .align_m = (@rem(call.m, bm) == 0),
         .align_n = (@rem(call.n, bn) == 0),
         .align_k = (@rem(call.k, bk) == 0),
-        .grid = .{ @intCast(tn), @intCast(tm), @intCast(call.batch_size_out) },
+        .grid = .{ @intCast(grid_x), @intCast(grid_y), @intCast(call.batch_size_out) },
         .group_dims = .{ 32, @intCast(wn), @intCast(wm) },
-        .kernel_name = name,
-    } };
+        .kernel_name = KernelName.print(
+            "steel_gemm_fused_{s}{c}{c}_{s}_{s}_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}",
+            .{ if (use_nax) "nax_" else "", ta_ch, tb_ch, tname, tname, bm, bn, bk, wm, wn },
+        ),
+    };
+    return if (use_nax) .{ .fused_nax = plan } else .{ .fused = plan };
 }
 
-const SteelGemmF32Arg = enum { a, b, c, y_out };
-const SteelGemmF32Route = enum { fused, splitk, fused_nax, splitk_nax };
-const SteelGemmF32Dims = struct {
-    batch: u32,
-    m: u32,
-    n: u32,
-    k: u32,
-    lda: u32,
-    ldb: u32,
-    a_sb: i64,
-    b_sb: i64,
+const TRANSPOSES = [_][]const u8{ "nn", "nt", "tn", "tt" };
+
+fn steelNames(comptime fmt: []const u8, comptime cfgs: []const [5]i32) [cfgs.len * 4][:0]const u8 {
+    @setEvalBranchQuota(400_000);
+    var out: [cfgs.len * 4][:0]const u8 = undefined;
+    for (cfgs, 0..) |c, i| {
+        for (TRANSPOSES, 0..) |t, j| out[i * 4 + j] = std.fmt.comptimePrint(fmt, .{ t, c[0], c[1], c[2], c[3], c[4] });
+    }
+    return out;
+}
+
+const MatmulArg = enum { a, b, c, y_out };
+const SteelFusedRoute = enum { fused, fused_nax };
+const SteelThinRoute = enum { thin_nax };
+const SteelSplitKRoute = enum { splitk, splitk_nax };
+const MatmulDims = struct {
+    batch: BatchDims,
+    batch_size: u32,
+    m: i32,
+    n: i32,
+    k: i32,
+    lda: i32,
+    ldb: i32,
     transpose_a: bool,
     transpose_b: bool,
-    split_k: u32,
-    has_c: bool = false,
-    ldc: i32 = 0,
-    fdc: i32 = 0,
-    c_sb: i64 = 0,
+    split_k: u32 = 1,
+    bias: ?AddMMBias = null,
 };
 
-fn checkBiasAccess(
-    f: op_contract.ArgFacts,
-    batch: u32,
-    rows: u32,
-    cols: u32,
-    ldc: i32,
-    fdc: i32,
-    batch_stride: i64,
-) op_contract.Error!void {
-    if (batch == 0 or rows == 0 or cols == 0) return;
-    const span = try op_contract.computeSpan(f);
-    if (span.elems == 0) return error.InvalidShape;
-    const b_delta: i128 = (@as(i128, batch) - 1) * @as(i128, batch_stride);
-    const r_delta: i128 = (@as(i128, rows) - 1) * @as(i128, ldc);
-    const c_delta: i128 = (@as(i128, cols) - 1) * @as(i128, fdc);
-    const min_off: i128 = @min(@as(i128, 0), b_delta) + @min(@as(i128, 0), r_delta) + @min(@as(i128, 0), c_delta);
-    const max_off: i128 = @max(@as(i128, 0), b_delta) + @max(@as(i128, 0), r_delta) + @max(@as(i128, 0), c_delta);
-    const elem_bytes: i128 = @intCast(f.dtype.byteSize());
-    const base: i128 = @intCast(f.byte_offset);
-    if (base + min_off * elem_bytes < @as(i128, span.byte_lo) or
-        base + (max_off + 1) * elem_bytes > @as(i128, span.byte_hi))
-    {
-        return error.InvalidShape;
-    }
-}
-
-const STEEL_FUSED_F32_KERNELS: [13][:0]const u8 = blk: {
-    const tnames = [_][]const u8{ "nn", "nt", "tn", "tt" };
-    const cfgs = [_][5]i32{
-        .{ 64, 64, 16, 2, 2 },
-        .{ 32, 32, 16, 2, 2 },
-        .{ 64, 32, 32, 2, 2 },
-    };
-    var out: [13][:0]const u8 = undefined;
-    var i: usize = 0;
-    for (cfgs) |c| {
-        for (tnames) |tn| {
-            out[i] = std.fmt.comptimePrint(
-                "steel_gemm_fused_{s}_float32_float32_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}",
-                .{ tn, c[0], c[1], c[2], c[3], c[4] },
-            );
-            i += 1;
-        }
-    }
-    out[i] = "steel_gemm_fused_nt_float32_float32_bm32_bn64_bk16_wm1_wn2";
-    break :blk out;
-};
-
-const STEEL_SPLITK_F32_KERNELS: [64][:0]const u8 = blk: {
-    const tnames = [_][]const u8{ "nn", "nt", "tn", "tt" };
-    const shapes = [_][2]i32{ .{ 16, 16 }, .{ 16, 32 }, .{ 32, 16 }, .{ 32, 32 } };
-    const flags = [_]u8{ 't', 'n' };
-    var out: [64][:0]const u8 = undefined;
-    var i: usize = 0;
-    for (shapes) |s| {
-        for (tnames) |tn| {
-            for (flags) |mn_f| {
-                for (flags) |k_f| {
-                    out[i] = std.fmt.comptimePrint(
-                        "steel_gemm_splitk_{s}_float32_float32_bm{d}_bn{d}_bk16_wm2_wn2_MN_{c}aligned_K_{c}aligned",
-                        .{ tn, s[0], s[1], mn_f, k_f },
-                    );
-                    i += 1;
-                }
-            }
-        }
-    }
-    break :blk out;
-};
-
-const STEEL_FUSED_F32_NAX_KERNELS: [20][:0]const u8 = blk: {
-    const tnames = [_][]const u8{ "nn", "nt", "tn", "tt" };
-    const cfgs = [_][5]i32{
-        .{ 128, 128, 512, 4, 4 },
-        .{ 64, 128, 256, 2, 4 },
-        .{ 64, 128, 64, 2, 4 },
-        .{ 128, 64, 512, 4, 2 },
-        .{ 64, 128, 512, 2, 4 },
-    };
-    var out: [20][:0]const u8 = undefined;
-    var i: usize = 0;
-    for (cfgs) |c| {
-        for (tnames) |tn| {
-            out[i] = std.fmt.comptimePrint(
-                "steel_gemm_fused_nax_{s}_float32_float32_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}",
-                .{ tn, c[0], c[1], c[2], c[3], c[4] },
-            );
-            i += 1;
-        }
-    }
-    break :blk out;
-};
-
-const STEEL_SPLITK_F32_NAX_KERNELS: [16][:0]const u8 = blk: {
-    const tnames = [_][]const u8{ "nn", "nt", "tn", "tt" };
-    const cfgs = [_][5]i32{
-        .{ 64, 64, 256, 2, 2 },
-        .{ 128, 128, 512, 4, 4 },
-        .{ 128, 64, 512, 4, 2 },
-        .{ 64, 128, 512, 2, 4 },
-    };
-    var out: [16][:0]const u8 = undefined;
-    var i: usize = 0;
-    for (cfgs) |c| {
-        for (tnames) |tn| {
-            out[i] = std.fmt.comptimePrint(
-                "steel_gemm_splitk_nax_{s}_float32_float32_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}",
-                .{ tn, c[0], c[1], c[2], c[3], c[4] },
-            );
-            i += 1;
-        }
-    }
-    break :blk out;
-};
-
-fn steelGemmF32Dims(
-    facts: *const op_contract.Facts(SteelGemmF32Arg),
-    d: SteelGemmF32Dims,
-) op_contract.Error!op_contract.Need(SteelGemmF32Arg, SteelGemmF32Dims) {
-    if (d.batch == 0 or d.m <= 1 or d.n <= 1 or d.k == 0 or d.split_k == 0) return error.InvalidShape;
+fn matmulDims(facts: *const op_contract.Facts(MatmulArg), d: MatmulDims) op_contract.Error!op_contract.Need(MatmulArg, MatmulDims) {
+    if (d.batch_size == 0 or d.m < 1 or d.n < 1 or d.k < 1 or d.split_k == 0) return error.InvalidShape;
+    if (d.split_k > 1 and d.batch_size != 1) return error.InvalidShape;
     const af = facts.get(.a).?;
     const bf = facts.get(.b).?;
-    const a_rows = if (d.transpose_a) d.k else d.m;
-    const a_cols = if (d.transpose_a) d.m else d.k;
-    const b_rows = if (d.transpose_b) d.n else d.k;
-    const b_cols = if (d.transpose_b) d.k else d.n;
-    try op_contract.checkStridedAccess(af, d.batch, a_rows, a_cols, d.lda, d.a_sb);
-    try op_contract.checkStridedAccess(bf, d.batch, b_rows, b_cols, d.ldb, d.b_sb);
-    const c_elems: u64 = if (d.has_c) blk: {
+    const as: [2]i64 = if (d.transpose_a) .{ 1, d.lda } else .{ d.lda, 1 };
+    const bs: [2]i64 = if (d.transpose_b) .{ 1, d.ldb } else .{ d.ldb, 1 };
+    try checkMatmulAccess(af, &d.batch, &d.batch.a, d.m, d.k, as[0], as[1]);
+    try checkMatmulAccess(bf, &d.batch, &d.batch.b, d.k, d.n, bs[0], bs[1]);
+    const c_elems: u64 = if (d.bias) |bias| blk: {
         const cf = facts.get(.c) orelse return error.InvalidShape;
-        try checkBiasAccess(cf, d.batch, d.m, d.n, d.ldc, d.fdc, d.c_sb);
+        try checkMatmulAccess(cf, &d.batch, &d.batch.c, d.m, d.n, bias.ldc, bias.fdc);
         break :blk try op_contract.checkedElemCount(cf);
     } else 0;
-    const mn = try op_contract.checkedMulU64(d.m, d.n);
-    const out_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(d.batch, mn), d.split_k);
+    const mn = try op_contract.checkedMulU64(@intCast(d.m), @intCast(d.n));
     return .{
         .dims = d,
         .elems = .init(.{
             .a = try op_contract.checkedElemCount(af),
             .b = try op_contract.checkedElemCount(bf),
             .c = c_elems,
-            .y_out = out_elems,
+            .y_out = try op_contract.checkedMulU64(try op_contract.checkedMulU64(d.batch_size, mn), d.split_k),
         }),
     };
 }
 
-const steel_gemm_f32_contract: op_contract.OpContract(
-    SteelGemmF32Arg,
-    SteelGemmF32Route,
-    SteelGemmF32Dims,
-    SteelGemmF32Dims,
-) = .{
-    .args = .init(.{
-        .a = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.float32),
-            .dtype_as = null,
-            .layout = .init(.{
-                .fused = .strided,
-                .splitk = .strided,
-                .fused_nax = .strided,
-                .splitk_nax = .strided,
-            }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-        .b = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.float32),
-            .dtype_as = null,
-            .layout = .init(.{
-                .fused = .strided,
-                .splitk = .strided,
-                .fused_nax = .strided,
-                .splitk_nax = .strided,
-            }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-        .c = .{
-            .role = .buffer_ro,
-            .required = false,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.float32),
-            .dtype_as = null,
-            .layout = .init(.{
-                .fused = .strided,
-                .splitk = .strided,
-                .fused_nax = .strided,
-                .splitk_nax = .strided,
-            }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-        .y_out = .{
-            .role = .buffer_wo,
-            .required = true,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.float32),
-            .dtype_as = null,
-            .layout = .init(.{
-                .fused = .row_contiguous,
-                .splitk = .row_contiguous,
-                .fused_nax = .row_contiguous,
-                .splitk_nax = .row_contiguous,
-            }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-    }),
-    .kernels = .init(.{
-        .fused = &STEEL_FUSED_F32_KERNELS,
-        .splitk = &STEEL_SPLITK_F32_KERNELS,
-        .fused_nax = &STEEL_FUSED_F32_NAX_KERNELS,
-        .splitk_nax = &STEEL_SPLITK_F32_NAX_KERNELS,
-    }),
-    .dims = steelGemmF32Dims,
-};
+fn matmulArg(comptime Route: type, role: op_contract.OperandRole, required: bool, dtype: ext.DType) op_contract.ArgContract(Route) {
+    return .{
+        .role = role,
+        .required = required,
+        .rank = op_contract.Rank.any,
+        .dtypes = .only(dtype),
+        .dtype_as = null,
+        .layout = .initFill(if (role == .buffer_wo) .row_contiguous else .strided),
+        .extent = .exact,
+        .in_place_with = null,
+    };
+}
 
-const SteelSplitKAccumF32Arg = enum { partials, c, y_out };
-const SteelSplitKAccumF32Route = enum { accum_f32, accum_f32_axpby };
-const SteelSplitKAccumF32Dims = struct {
-    m: u32,
-    n: u32,
-    split_k: u32,
-    do_axpby: bool = false,
-    ldc: i32 = 0,
-    fdc: i32 = 0,
-};
-const STEEL_SPLITK_ACCUM_F32_KERNEL: [:0]const u8 = "steel_gemm_splitk_accum_float32_float32";
-const STEEL_SPLITK_ACCUM_F32_AXPBY_KERNEL: [:0]const u8 = "steel_gemm_splitk_accum_float32_float32_axbpy";
+/// The contracts of one element type: the only kernels each route may launch.
+fn MatmulContracts(comptime dtype: FloatDType) type {
+    return struct {
+        const t = typeName(dtype);
+        const dt = dtype.toDType();
 
-fn steelSplitKAccumF32Dims(
-    facts: *const op_contract.Facts(SteelSplitKAccumF32Arg),
-    d: SteelSplitKAccumF32Dims,
-) op_contract.Error!op_contract.Need(SteelSplitKAccumF32Arg, SteelSplitKAccumF32Dims) {
+        const fused_names = switch (dtype) {
+            .float32 => steelNames("steel_gemm_fused_{s}_float32_float32_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}", &.{
+                .{ 64, 64, 16, 2, 2 }, .{ 32, 32, 16, 2, 2 }, .{ 64, 32, 32, 2, 2 },
+            }) ++ [1][:0]const u8{"steel_gemm_fused_nt_float32_float32_bm32_bn64_bk16_wm1_wn2"},
+            .float16, .bfloat16 => steelNames("steel_gemm_fused_{s}_" ++ t ++ "_" ++ t ++ "_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}", &.{
+                .{ 64, 64, 16, 2, 2 }, .{ 64, 64, 16, 1, 2 }, .{ 64, 32, 32, 2, 2 }, .{ 32, 64, 16, 1, 2 }, .{ 32, 32, 16, 2, 2 },
+            }),
+        };
+        const fused_nax_names = steelNames("steel_gemm_fused_nax_{s}_" ++ t ++ "_" ++ t ++ "_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}", &.{
+            .{ 128, 128, 512, 4, 4 }, .{ 64, 128, 256, 2, 4 }, .{ 64, 128, 64, 2, 4 }, .{ 128, 64, 512, 4, 2 }, .{ 64, 128, 512, 2, 4 },
+        });
+        /// Not for float32: MLX has no thin kernel for it, and nothing refers to this then.
+        const thin_names = [_][:0]const u8{
+            "steel_gemm_thin_nax_nn_" ++ t ++ "_um2_un2_sm1_sn1_ks4",
+            "steel_gemm_thin_nax_nt_" ++ t ++ "_um2_un2_sm1_sn1_ks4",
+            "steel_gemm_thin_nax_nn_" ++ t ++ "_um2_un2_sm1_sn2_ks2",
+            "steel_gemm_thin_nax_nt_" ++ t ++ "_um2_un2_sm1_sn2_ks2",
+        };
+        const splitk_names: [64][:0]const u8 = blk: {
+            @setEvalBranchQuota(400_000);
+            var out: [64][:0]const u8 = undefined;
+            var i: usize = 0;
+            for ([_][2]i32{ .{ 16, 16 }, .{ 16, 32 }, .{ 32, 16 }, .{ 32, 32 } }) |s| {
+                for (TRANSPOSES) |tr| {
+                    for ([_]u8{ 't', 'n' }) |mn_f| {
+                        for ([_]u8{ 't', 'n' }) |k_f| {
+                            out[i] = std.fmt.comptimePrint(
+                                "steel_gemm_splitk_{s}_" ++ t ++ "_float32_bm{d}_bn{d}_bk16_wm2_wn2_MN_{c}aligned_K_{c}aligned",
+                                .{ tr, s[0], s[1], mn_f, k_f },
+                            );
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            break :blk out;
+        };
+        const splitk_nax_names = steelNames("steel_gemm_splitk_nax_{s}_" ++ t ++ "_float32_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}", &.{
+            .{ 64, 64, 256, 2, 2 }, .{ 128, 128, 512, 4, 4 }, .{ 128, 64, 512, 4, 2 }, .{ 64, 128, 512, 2, 4 },
+        });
+        const accum_name: [:0]const u8 = "steel_gemm_splitk_accum_" ++ t ++ "_float32";
+        const accum_axpby_name: [:0]const u8 = accum_name ++ "_axbpy";
+
+        const steel_fused_contract: op_contract.OpContract(MatmulArg, SteelFusedRoute, MatmulDims, MatmulDims) = .{
+            .args = .init(.{
+                .a = matmulArg(SteelFusedRoute, .buffer_ro, true, dt),
+                .b = matmulArg(SteelFusedRoute, .buffer_ro, true, dt),
+                .c = matmulArg(SteelFusedRoute, .buffer_ro, false, dt),
+                .y_out = matmulArg(SteelFusedRoute, .buffer_wo, true, dt),
+            }),
+            .kernels = .init(.{ .fused = &fused_names, .fused_nax = &fused_nax_names }),
+            .dims = matmulDims,
+        };
+        const steel_thin_contract: op_contract.OpContract(MatmulArg, SteelThinRoute, MatmulDims, MatmulDims) = .{
+            .args = .init(.{
+                .a = matmulArg(SteelThinRoute, .buffer_ro, true, dt),
+                .b = matmulArg(SteelThinRoute, .buffer_ro, true, dt),
+                .c = matmulArg(SteelThinRoute, .buffer_ro, false, dt),
+                .y_out = matmulArg(SteelThinRoute, .buffer_wo, true, dt),
+            }),
+            .kernels = .init(.{ .thin_nax = &thin_names }),
+            .dims = matmulDims,
+        };
+        /// First pass of split-K: the partial products are float32 for every element type.
+        const steel_splitk_contract: op_contract.OpContract(MatmulArg, SteelSplitKRoute, MatmulDims, MatmulDims) = .{
+            .args = .init(.{
+                .a = matmulArg(SteelSplitKRoute, .buffer_ro, true, dt),
+                .b = matmulArg(SteelSplitKRoute, .buffer_ro, true, dt),
+                .c = matmulArg(SteelSplitKRoute, .buffer_ro, false, dt),
+                .y_out = matmulArg(SteelSplitKRoute, .buffer_wo, true, .float32),
+            }),
+            .kernels = .init(.{ .splitk = &splitk_names, .splitk_nax = &splitk_nax_names }),
+            .dims = matmulDims,
+        };
+        const steel_accum_contract: op_contract.OpContract(SteelAccumArg, SteelAccumRoute, SteelAccumDims, SteelAccumDims) = .{
+            .args = .init(.{
+                .partials = matmulArg(SteelAccumRoute, .buffer_ro, true, .float32),
+                .c = matmulArg(SteelAccumRoute, .buffer_ro, false, dt),
+                .y_out = matmulArg(SteelAccumRoute, .buffer_wo, true, dt),
+            }),
+            .kernels = .init(.{ .accum = &.{accum_name}, .accum_axpby = &.{accum_axpby_name} }),
+            .dims = steelAccumDims,
+        };
+
+        const gemv_wide_names: []const [:0]const u8 = blk: {
+            const base = [_][:0]const u8{
+                "gemv_wide_" ++ t ++ "_nv2_kl32", "gemv_wide_" ++ t ++ "_nv3_kl32", "gemv_wide_" ++ t ++ "_nv4_kl32",
+                "gemv_wide_" ++ t ++ "_nv3_kl16", "gemv_wide_" ++ t ++ "_nv4_kl16",
+            };
+            if (dtype == .float32) break :blk &base;
+            break :blk &(base ++ [_][:0]const u8{ "gemv_wide_" ++ t ++ "_nv5_kl32", "gemv_wide_" ++ t ++ "_nv5_kl16" });
+        };
+        const gemv_names: [56][:0]const u8 = blk: {
+            @setEvalBranchQuota(400_000);
+            const gemv_cfgs = [_][6]u32{
+                .{ 1, 8, 1, 32, 4, 4 }, .{ 1, 8, 1, 32, 1, 4 }, .{ 1, 1, 8, 4, 4, 4 }, .{ 1, 1, 8, 4, 1, 4 },
+                .{ 4, 1, 1, 32, 1, 4 }, .{ 4, 1, 1, 32, 4, 4 }, .{ 8, 1, 1, 32, 4, 4 },
+            };
+            const gemv_t_cfgs = [_][6]u32{
+                .{ 1, 2, 8, 4, 4, 1 },  .{ 1, 2, 8, 4, 4, 4 },  .{ 1, 4, 8, 4, 4, 4 }, .{ 1, 8, 8, 4, 4, 4 },
+                .{ 1, 16, 8, 4, 4, 4 }, .{ 1, 16, 4, 8, 4, 4 }, .{ 4, 2, 8, 4, 4, 4 },
+            };
+            var out: [56][:0]const u8 = undefined;
+            var i: usize = 0;
+            for ([_][]const u8{ "gemv_", "gemv_t_" }, [_][]const [6]u32{ &gemv_cfgs, &gemv_t_cfgs }) |prefix, cfgs| {
+                for (cfgs) |c| {
+                    for ([_]u32{ 0, 1 }) |nc| {
+                        for ([_]u32{ 0, 1 }) |ax| {
+                            out[i] = std.fmt.comptimePrint(
+                                "{s}" ++ t ++ "_bm{d}_bn{d}_sm{d}_sn{d}_tm{d}_tn{d}_nc{d}_axpby{d}",
+                                .{ prefix, c[0], c[1], c[2], c[3], c[4], c[5], nc, ax },
+                            );
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            break :blk out;
+        };
+        const gemv_contract: op_contract.OpContract(MatmulArg, GemvRoute, MatmulDims, MatmulDims) = .{
+            .args = .init(.{
+                .a = matmulArg(GemvRoute, .buffer_ro, true, dt),
+                .b = matmulArg(GemvRoute, .buffer_ro, true, dt),
+                .c = matmulArg(GemvRoute, .buffer_ro, false, dt),
+                .y_out = matmulArg(GemvRoute, .buffer_wo, true, dt),
+            }),
+            .kernels = .init(.{ .gemv = &gemv_names, .gemv_wide = gemv_wide_names }),
+            .dims = matmulDims,
+        };
+        const dot_contract: op_contract.OpContract(DotArg, DotRoute, DotDims, DotDims) = .{
+            .args = .init(.{
+                .a = matmulArg(DotRoute, .buffer_ro, true, dt),
+                .b = matmulArg(DotRoute, .buffer_ro, true, dt),
+                .partials = matmulArg(DotRoute, .buffer_wo, true, .float32),
+            }),
+            .kernels = .init(.{ .dot = &.{"dot_product_" ++ t ++ "_it32_tg512_sg16"} }),
+            .dims = dotDims,
+        };
+    };
+}
+
+const SteelAccumArg = enum { partials, c, y_out };
+const SteelAccumRoute = enum { accum, accum_axpby };
+const SteelAccumDims = struct { m: i32, n: i32, split_k: u32, bias: ?AddMMBias };
+
+fn steelAccumDims(facts: *const op_contract.Facts(SteelAccumArg), d: SteelAccumDims) op_contract.Error!op_contract.Need(SteelAccumArg, SteelAccumDims) {
     if (d.m <= 1 or d.n <= 1 or d.split_k < 2) return error.InvalidShape;
-    const c_elems: u64 = if (d.do_axpby) blk: {
+    const c_elems: u64 = if (d.bias) |bias| blk: {
         const cf = facts.get(.c) orelse return error.InvalidShape;
-        try checkBiasAccess(cf, 1, d.m, d.n, d.ldc, d.fdc, 0);
+        const single = BatchDims.one;
+        try checkMatmulAccess(cf, &single, &single.c, d.m, d.n, bias.ldc, bias.fdc);
         break :blk try op_contract.checkedElemCount(cf);
     } else 0;
-    const mn = try op_contract.checkedMulU64(d.m, d.n);
+    const mn = try op_contract.checkedMulU64(@intCast(d.m), @intCast(d.n));
     return .{
         .dims = d,
-        .elems = .init(.{
-            .partials = try op_contract.checkedMulU64(mn, d.split_k),
-            .c = c_elems,
-            .y_out = mn,
-        }),
+        .elems = .init(.{ .partials = try op_contract.checkedMulU64(mn, d.split_k), .c = c_elems, .y_out = mn }),
     };
 }
 
-const steel_splitk_accum_f32_contract: op_contract.OpContract(
-    SteelSplitKAccumF32Arg,
-    SteelSplitKAccumF32Route,
-    SteelSplitKAccumF32Dims,
-    SteelSplitKAccumF32Dims,
-) = .{
-    .args = .init(.{
-        .partials = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.float32),
-            .dtype_as = null,
-            .layout = .init(.{ .accum_f32 = .row_contiguous, .accum_f32_axpby = .row_contiguous }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-        .c = .{
-            .role = .buffer_ro,
-            .required = false,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.float32),
-            .dtype_as = null,
-            .layout = .init(.{ .accum_f32 = .strided, .accum_f32_axpby = .strided }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-        .y_out = .{
-            .role = .buffer_wo,
-            .required = true,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.float32),
-            .dtype_as = null,
-            .layout = .init(.{ .accum_f32 = .row_contiguous, .accum_f32_axpby = .row_contiguous }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-    }),
-    .kernels = .init(.{
-        .accum_f32 = &.{STEEL_SPLITK_ACCUM_F32_KERNEL},
-        .accum_f32_axpby = &.{STEEL_SPLITK_ACCUM_F32_AXPBY_KERNEL},
-    }),
-    .dims = steelSplitKAccumF32Dims,
-};
-
+/// MLX's `get_block_dims(N, M, 1)`.
 fn getBlockDims2d(dim0: u32, dim1: u32, max_threads: u32) [3]u32 {
     var bx: u32 = 1;
     var by: u32 = 1;
@@ -1711,80 +1752,67 @@ fn getBlockDims2d(dim0: u32, dim1: u32, max_threads: u32) [3]u32 {
     return .{ bx, by, 1 };
 }
 
-pub const MatmulF32EncodeArgs = struct {
-    batch: u32,
+pub const MatmulEncodeArgs = struct {
+    batch: BatchDims,
+    batch_size: u32,
     m: i32,
     n: i32,
     k: i32,
     lda: i32,
     ldb: i32,
-    a_batch_stride: i64,
-    b_batch_stride: i64,
     transpose_a: bool,
     transpose_b: bool,
-    bias: ?AddMMBiasArgs = null,
+    bias: ?AddMMBias = null,
+
+    fn dims(self: MatmulEncodeArgs, split_k: u32, uses_c: bool) MatmulDims {
+        return .{
+            .batch = self.batch,
+            .batch_size = self.batch_size,
+            .m = self.m,
+            .n = self.n,
+            .k = self.k,
+            .lda = self.lda,
+            .ldb = self.ldb,
+            .transpose_a = self.transpose_a,
+            .transpose_b = self.transpose_b,
+            .split_k = split_k,
+            .bias = if (uses_c) self.bias else null,
+        };
+    }
 };
 
-/// Encodes stock MLX 0.33.0 `float32` `M > 1, N > 1` steel GEMM / AddMM (fused or split-K, NAX or non-NAX).
-pub fn encodeMatmulF32(
+/// Encodes `routeMatmul`'s choice: one fused or thin pass, or split-K and its sum.
+pub fn encodeMatmul(
     ctx: *root.Context,
     enc: *ext.Encoder,
-    route: MatmulF32Route,
+    route: MatmulRoute,
     a: ext.Tensor,
     b: ext.Tensor,
     c_opt: ?ext.Tensor,
     partials_opt: ?ext.Tensor,
     y_out: ext.Tensor,
-    args: MatmulF32EncodeArgs,
+    args: MatmulEncodeArgs,
 ) ext.Error!void {
-    if (args.m <= 1 or args.n <= 1 or args.k <= 0 or args.lda < 0 or args.ldb < 0 or args.batch == 0) {
-        return error.InvalidShape;
-    }
-    const m_u: u32 = @intCast(args.m);
-    const n_u: u32 = @intCast(args.n);
-    const k_u: u32 = @intCast(args.k);
-    const lda_u: u32 = @intCast(args.lda);
-    const ldb_u: u32 = @intCast(args.ldb);
-
     switch (route) {
-        .fused, .fused_nax => |plan| {
-            if (plan.has_batch) return error.UnsupportedOperation;
-            const contract_route: SteelGemmF32Route = if (route == .fused_nax) .fused_nax else .fused;
-            const bias_args = if (plan.use_out_source) (args.bias orelse return error.InvalidShape) else null;
-            const c_tensor = if (plan.use_out_source) (c_opt orelse return error.InvalidShape) else null;
-            const facts: op_contract.Facts(SteelGemmF32Arg) = .init(.{
+        .fused, .fused_nax, .thin_nax => |plan| {
+            if (plan.use_out_source and (c_opt == null or args.bias == null)) return error.InvalidShape;
+            const facts: op_contract.Facts(MatmulArg) = .init(.{
                 .a = a.facts(),
                 .b = b.facts(),
-                .c = if (c_tensor) |ct| ct.facts() else null,
+                .c = if (plan.use_out_source) c_opt.?.facts() else null,
                 .y_out = y_out.facts(),
             });
-            const v = try op_contract.validate(&steel_gemm_f32_contract, contract_route, &facts, .{
-                .batch = args.batch,
-                .m = m_u,
-                .n = n_u,
-                .k = k_u,
-                .lda = lda_u,
-                .ldb = ldb_u,
-                .a_sb = args.a_batch_stride,
-                .b_sb = args.b_batch_stride,
-                .transpose_a = args.transpose_a,
-                .transpose_b = args.transpose_b,
-                .split_k = 1,
-                .has_c = plan.use_out_source,
-                .ldc = if (bias_args) |ba| ba.ldc else 0,
-                .fdc = if (bias_args) |ba| ba.fdc else 0,
-                .c_sb = if (bias_args) |ba| ba.c_batch_stride else 0,
-            });
-            const ticket = v.ticket();
+            const dims = args.dims(1, plan.use_out_source);
+            const ticket = if (route == .thin_nax) switch (plan.dtype) {
+                .float32 => return error.InvalidShape,
+                inline .float16, .bfloat16 => |dt| (try op_contract.validate(&MatmulContracts(dt).steel_thin_contract, .thin_nax, &facts, dims)).ticket(),
+            } else switch (plan.dtype) {
+                inline else => |dt| (try op_contract.validate(&MatmulContracts(dt).steel_fused_contract, if (route == .fused_nax) .fused_nax else .fused, &facts, dims)).ticket(),
+            };
             const fc = plan.fnConstants();
-            const pso = try ctx.pipelines.getOrCompileStaticFc(
-                ctx.dev,
-                .msl,
-                metal_units.get(plan.unit).source,
-                plan.kernel_name.sliceZ(),
-                plan.math_mode,
-                &fc,
-            );
+            const pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &fc);
+            // The thin route leaves its batch fields zero (`matmul.cpp:1077`).
+            const thin = plan.has_batch == null;
             const params: GemmParams = .{
                 .M = args.m,
                 .N = args.n,
@@ -1794,93 +1822,71 @@ pub fn encodeMatmulF32(
                 .ldd = args.n,
                 .tiles_n = plan.tiles_n,
                 .tiles_m = plan.tiles_m,
-                .batch_stride_a = args.a_batch_stride,
-                .batch_stride_b = args.b_batch_stride,
-                .batch_stride_d = @as(i64, args.m) * @as(i64, args.n),
+                .batch_stride_a = if (thin) 0 else args.batch.last(&args.batch.a),
+                .batch_stride_b = if (thin) 0 else args.batch.last(&args.batch.b),
+                .batch_stride_d = if (thin) 0 else @as(i64, args.m) * @as(i64, args.n),
                 .swizzle_log = plan.swizzle_log,
-                .gemm_k_iterations_aligned = @divTrunc(args.k, plan.bk),
-                .batch_ndim = 1,
+                .gemm_k_iterations_aligned = plan.k_iterations,
+                .batch_ndim = if (thin) 0 else @intCast(args.batch.ndim),
             };
             try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(a, 0);
             try enc.setTensorReadOnly(b, 1);
             try enc.setTensor(y_out, 3);
             try enc.setValue(GemmParams, &params, 4);
+            if (plan.has_batch orelse false) {
+                // The kernel reads a's, b's and c's strides one after the other.
+                const nd = args.batch.ndim;
+                var strides: [3 * MAX_DIMS]i64 = @splat(0);
+                @memcpy(strides[0..nd], args.batch.a[0..nd]);
+                @memcpy(strides[nd..][0..nd], args.batch.b[0..nd]);
+                @memcpy(strides[2 * nd ..][0..nd], args.batch.c[0..nd]);
+                try enc.setValue([MAX_DIMS]i32, &args.batch.shape, 6);
+                try enc.setValue([3 * MAX_DIMS]i64, &strides, 7);
+            }
             if (plan.use_out_source) {
-                const ba = bias_args.?;
+                const bias = args.bias.?;
                 const addmm_params: GemmAddMMParams = .{
-                    .ldc = ba.ldc,
-                    .fdc = ba.fdc,
-                    .batch_stride_c = ba.c_batch_stride,
-                    .alpha = ba.alpha,
-                    .beta = ba.beta,
+                    .ldc = bias.ldc,
+                    .fdc = bias.fdc,
+                    .batch_stride_c = args.batch.last(&args.batch.c),
+                    .alpha = bias.alpha,
+                    .beta = bias.beta,
                 };
-                try enc.setTensorReadOnly(c_tensor.?, 2);
+                try enc.setTensorReadOnly(c_opt.?, 2);
                 try enc.setValue(GemmAddMMParams, &addmm_params, 5);
             }
             try enc.launchThreadgroups(ticket, plan.grid, plan.group_dims);
         },
         .splitk, .splitk_nax => |plan| {
             const partials = partials_opt orelse return error.InvalidShape;
-            const contract_route: SteelGemmF32Route = if (route == .splitk_nax) .splitk_nax else .splitk;
-            const split_k_u: u32 = @intCast(plan.split_k_partitions);
-            const bias_args = if (plan.do_axpby) (args.bias orelse return error.InvalidShape) else null;
-            const c_tensor = if (plan.do_axpby) (c_opt orelse return error.InvalidShape) else null;
-            const facts: op_contract.Facts(SteelGemmF32Arg) = .init(.{
-                .a = a.facts(),
-                .b = b.facts(),
-                .c = null,
-                .y_out = partials.facts(),
-            });
-            // Validate and compile both passes before binding or launching pass 1 so any error
-            // leaves the encoder untouched.
-            const v = try op_contract.validate(&steel_gemm_f32_contract, contract_route, &facts, .{
-                .batch = 1,
-                .m = m_u,
-                .n = n_u,
-                .k = k_u,
-                .lda = lda_u,
-                .ldb = ldb_u,
-                .a_sb = 0,
-                .b_sb = 0,
-                .transpose_a = args.transpose_a,
-                .transpose_b = args.transpose_b,
-                .split_k = split_k_u,
-            });
-            const accum_facts: op_contract.Facts(SteelSplitKAccumF32Arg) = .init(.{
+            if (plan.do_axpby and (c_opt == null or args.bias == null)) return error.InvalidShape;
+            const contract_route: SteelSplitKRoute = if (route == .splitk_nax) .splitk_nax else .splitk;
+            const accum_route: SteelAccumRoute = if (plan.do_axpby) .accum_axpby else .accum;
+            const split_k: u32 = @intCast(plan.split_k_partitions);
+            const facts: op_contract.Facts(MatmulArg) = .init(.{ .a = a.facts(), .b = b.facts(), .c = null, .y_out = partials.facts() });
+            const accum_facts: op_contract.Facts(SteelAccumArg) = .init(.{
                 .partials = partials.facts(),
-                .c = if (c_tensor) |ct| ct.facts() else null,
+                .c = if (plan.do_axpby) c_opt.?.facts() else null,
                 .y_out = y_out.facts(),
             });
-            const accum_route: SteelSplitKAccumF32Route = if (plan.do_axpby) .accum_f32_axpby else .accum_f32;
-            const accum_v = try op_contract.validate(&steel_splitk_accum_f32_contract, accum_route, &accum_facts, .{
-                .m = m_u,
-                .n = n_u,
-                .split_k = split_k_u,
-                .do_axpby = plan.do_axpby,
-                .ldc = if (bias_args) |ba| ba.ldc else 0,
-                .fdc = if (bias_args) |ba| ba.fdc else 0,
-            });
-            const ticket = v.ticket();
-            const accum_ticket = accum_v.ticket();
+            // Validate and compile both passes before launching the first, so an error leaves
+            // the encoder untouched.
+            const ticket, const accum_ticket, const accum_kname = switch (plan.dtype) {
+                inline else => |dt| .{
+                    (try op_contract.validate(&MatmulContracts(dt).steel_splitk_contract, contract_route, &facts, args.dims(split_k, false))).ticket(),
+                    (try op_contract.validate(&MatmulContracts(dt).steel_accum_contract, accum_route, &accum_facts, .{
+                        .m = args.m,
+                        .n = args.n,
+                        .split_k = split_k,
+                        .bias = if (plan.do_axpby) args.bias else null,
+                    })).ticket(),
+                    if (plan.do_axpby) MatmulContracts(dt).accum_axpby_name else MatmulContracts(dt).accum_name,
+                },
+            };
             const fc = plan.fnConstants();
-            const pso = try ctx.pipelines.getOrCompileStaticFc(
-                ctx.dev,
-                .msl,
-                metal_units.get(plan.unit).source,
-                plan.kernel_name.sliceZ(),
-                plan.math_mode,
-                &fc,
-            );
-            const accum_kname = if (plan.do_axpby) STEEL_SPLITK_ACCUM_F32_AXPBY_KERNEL else STEEL_SPLITK_ACCUM_F32_KERNEL;
-            const accum_pso = try ctx.pipelines.getOrCompileStaticFc(
-                ctx.dev,
-                .msl,
-                metal_units.get(plan.accum_unit).source,
-                accum_kname,
-                plan.math_mode,
-                &.none,
-            );
+            const pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &fc);
+            const accum_pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(plan.accum_unit).source, accum_kname, plan.math_mode, &.none);
             const params: GemmSplitKParams = .{
                 .M = args.m,
                 .N = args.n,
@@ -1912,242 +1918,155 @@ pub fn encodeMatmulF32(
             try enc.setValue(i32, &plan.split_k_partition_stride, 3);
             try enc.setValue(i32, &args.n, 4);
             if (plan.do_axpby) {
-                const ba = bias_args.?;
-                try enc.setTensorReadOnly(c_tensor.?, 5);
-                try enc.setValue(i32, &ba.ldc, 6);
-                try enc.setValue(i32, &ba.fdc, 7);
-                try enc.setValue(f32, &ba.alpha, 8);
-                try enc.setValue(f32, &ba.beta, 9);
+                const bias = args.bias.?;
+                try enc.setTensorReadOnly(c_opt.?, 5);
+                try enc.setValue(i32, &bias.ldc, 6);
+                try enc.setValue(i32, &bias.fdc, 7);
+                try enc.setValue(f32, &bias.alpha, 8);
+                try enc.setValue(f32, &bias.beta, 9);
             }
-            const accum_grid: [3]u32 = .{ n_u, m_u, 1 };
-            try enc.launchThreads(accum_ticket, accum_grid, getBlockDims2d(n_u, m_u, accum_pso.max_tg_threads));
+            const n_u: u32 = @intCast(args.n);
+            const m_u: u32 = @intCast(args.m);
+            try enc.launchThreads(accum_ticket, .{ n_u, m_u, 1 }, getBlockDims2d(n_u, m_u, accum_pso.max_tg_threads));
         },
-        .legacy_fallback => return error.UnsupportedOperation,
+        .invalid => return error.InvalidShape,
     }
 }
 
-// ============================================================================
-// Float32 GEMV-wide and GEMV/GEMVT (AddMM / Matmul, `matmul.cpp:1244-1620`)
-// ============================================================================
+// ---------------------------------------------------------------------------
+// Matrix by vector: `gemv_wide`, `gemv` and `gemv_t`
+// ---------------------------------------------------------------------------
 
-pub const GemvWideF32Call = struct {
-    m: u32,
-    n: u32,
-    k: u32,
-    batch: u32,
-    mat_ld: u32,
-    vec_ld: u32,
-    mat_offset: usize,
-    vec_offset: usize,
-    mat_batch_stride: i64,
-    vec_batch_stride: i64,
+const GemvRoute = enum { gemv, gemv_wide };
+
+pub const GemvWideCall = struct {
+    dtype: FloatDType,
+    m: i32,
+    n: i32,
+    k: i32,
+    batch: BatchDims,
+    batch_size: u32,
+    /// Leading dimension and byte offset of b (the matrix) and a (the vectors).
+    ldb: i32,
+    lda: i32,
+    b_offset: usize,
+    a_offset: usize,
     arch_gen: u32,
     has_c: bool,
 };
 
-pub const GemvWideF32Plan = struct {
+pub const GemvWidePlan = struct {
+    dtype: FloatDType,
     unit: metal_units.UnitId,
     math_mode: root.MathMode,
     vecs_per_tg: u32,
     k_lanes: u32,
+    has_batch: bool,
     do_axpby: bool,
     grid: [3]u32,
     group_dims: [3]u32,
     kernel_name: KernelName,
 
-    pub fn fnConstants(self: GemvWideF32Plan) root.FnConstants {
+    pub fn fnConstants(self: GemvWidePlan) root.FnConstants {
         var fc: root.FnConstants = .{};
-        fc.putBool(0, false) catch unreachable;
+        fc.putBool(0, self.has_batch) catch unreachable;
         fc.putBool(1, self.do_axpby) catch unreachable;
         return fc;
     }
 };
 
-/// Stock MLX 0.33.0 `gemv_wide_config` for `float32` (`matmul.cpp:1472-1532`).
-pub fn routeGemvWideF32(call: GemvWideF32Call) ?GemvWideF32Plan {
+/// `gemv_wide_config` (`matmul.cpp:1466-1532`) for a not transposed and b transposed.
+pub fn routeGemvWide(call: GemvWideCall) ?GemvWidePlan {
     if (call.arch_gen < 15) return null;
-    if (call.m <= 1 or call.n <= 1 or call.k == 0 or call.batch == 0 or call.k % 4 != 0) return null;
-    if (call.mat_offset % 16 != 0 or call.vec_offset % 16 != 0) return null;
-    if (call.mat_ld % 4 != 0 or call.vec_ld % 4 != 0) return null;
-    if (@rem(call.mat_batch_stride, 4) != 0 or @rem(call.vec_batch_stride, 4) != 0) return null;
-    const passes = root.types.ceilDiv(call.m, 4);
+    if (call.m <= 1 or call.n <= 1 or call.k <= 0 or call.batch_size == 0 or @rem(call.k, 4) != 0) return null;
+    const vec4_bytes: usize = 4 * call.dtype.byteSize();
+    if (call.b_offset % vec4_bytes != 0 or call.a_offset % vec4_bytes != 0) return null;
+    if (@rem(call.ldb, 4) != 0 or @rem(call.lda, 4) != 0) return null;
+    for (call.batch.a[0..call.batch.ndim], call.batch.b[0..call.batch.ndim]) |a, b| {
+        if (@rem(a, 4) != 0 or @rem(b, 4) != 0) return null;
+    }
+    const m: u32 = @intCast(call.m);
+    const n: u32 = @intCast(call.n);
+    const tile_cap: u32 = if (call.dtype == .float32) 4 else 5;
+    const passes = root.types.ceilDiv(m, tile_cap);
     if (passes > 3) return null;
-    const vecs_per_tg = root.types.ceilDiv(call.m, passes);
-    const full_simd = (passes == 1 or call.n <= 64);
-    const k_lanes: u32 = if (full_simd) 32 else 16;
-    const grid_x: u32 = if (call.n >= 65536) 1 else passes;
+    const vecs_per_tg = root.types.ceilDiv(m, passes);
+    const k_lanes: u32 = if (passes == 1 or n <= 64) 32 else 16;
     return .{
-        .unit = .kg_ops_gemv_f32,
+        .dtype = call.dtype,
+        .unit = gemvUnit(call.dtype),
         .math_mode = .mlx_safe,
         .vecs_per_tg = vecs_per_tg,
         .k_lanes = k_lanes,
+        .has_batch = call.batch.ndim != 1,
         .do_axpby = call.has_c,
-        .grid = .{ grid_x, root.types.ceilDiv(call.n, 4), call.batch },
+        .grid = .{ if (n >= 65536) 1 else passes, root.types.ceilDiv(n, 4), call.batch_size },
         .group_dims = .{ 32, k_lanes / 8, 1 },
-        .kernel_name = KernelName.print("gemv_wide_float32_nv{d}_kl{d}", .{ vecs_per_tg, k_lanes }),
+        .kernel_name = KernelName.print("gemv_wide_{s}_nv{d}_kl{d}", .{ typeName(call.dtype), vecs_per_tg, k_lanes }),
     };
 }
 
-const GemvWideF32Arg = enum { mat, vec, bias, y_out };
-const GemvWideF32Route = enum { wide_f32 };
-const GemvWideF32Dims = struct {
-    batch: u32,
-    m: u32,
-    n: u32,
-    k: u32,
-    mat_ld: u32,
-    vec_ld: u32,
-    mat_sb: i64,
-    vec_sb: i64,
-    has_c: bool,
-    ldc: i32,
-    fdc: i32,
-    c_sb: i64,
-};
-
-const GEMV_WIDE_F32_KERNELS = [_][:0]const u8{
-    "gemv_wide_float32_nv2_kl32",
-    "gemv_wide_float32_nv3_kl32",
-    "gemv_wide_float32_nv4_kl32",
-    "gemv_wide_float32_nv3_kl16",
-    "gemv_wide_float32_nv4_kl16",
-};
-
-fn gemvWideF32Dims(
-    facts: *const op_contract.Facts(GemvWideF32Arg),
-    d: GemvWideF32Dims,
-) op_contract.Error!op_contract.Need(GemvWideF32Arg, GemvWideF32Dims) {
-    if (d.batch == 0 or d.m <= 1 or d.n <= 1 or d.k == 0) return error.InvalidShape;
-    const mf = facts.get(.mat).?;
-    const vf = facts.get(.vec).?;
-    try op_contract.checkStridedAccess(mf, d.batch, d.n, d.k, d.mat_ld, d.mat_sb);
-    try op_contract.checkStridedAccess(vf, d.batch, d.m, d.k, d.vec_ld, d.vec_sb);
-    const c_elems: u64 = if (d.has_c) blk: {
-        const bf = facts.get(.bias) orelse return error.InvalidShape;
-        try checkBiasAccess(bf, d.batch, d.m, d.n, d.ldc, d.fdc, d.c_sb);
-        break :blk try op_contract.checkedElemCount(bf);
-    } else 0;
-    const mn = try op_contract.checkedMulU64(d.m, d.n);
-    return .{
-        .dims = d,
-        .elems = .init(.{
-            .mat = try op_contract.checkedElemCount(mf),
-            .vec = try op_contract.checkedElemCount(vf),
-            .bias = c_elems,
-            .y_out = try op_contract.checkedMulU64(d.batch, mn),
-        }),
-    };
-}
-
-const gemv_wide_f32_contract: op_contract.OpContract(
-    GemvWideF32Arg,
-    GemvWideF32Route,
-    GemvWideF32Dims,
-    GemvWideF32Dims,
-) = .{
-    .args = .init(.{
-        .mat = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.any, .dtypes = .only(.float32), .dtype_as = null, .layout = .initFill(.strided), .extent = .exact, .in_place_with = null },
-        .vec = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.any, .dtypes = .only(.float32), .dtype_as = null, .layout = .initFill(.strided), .extent = .exact, .in_place_with = null },
-        .bias = .{ .role = .buffer_ro, .required = false, .rank = op_contract.Rank.any, .dtypes = .only(.float32), .dtype_as = null, .layout = .initFill(.strided), .extent = .exact, .in_place_with = null },
-        .y_out = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.any, .dtypes = .only(.float32), .dtype_as = null, .layout = .initFill(.row_contiguous), .extent = .exact, .in_place_with = null },
-    }),
-    .kernels = .init(.{ .wide_f32 = &GEMV_WIDE_F32_KERNELS }),
-    .dims = gemvWideF32Dims,
-};
-
-pub const GemvWideF32EncodeArgs = struct {
-    batch: u32,
-    m: i32,
-    n: i32,
-    k: i32,
-    mat_ld: i32,
-    vec_ld: i32,
-    mat_batch_stride: i64,
-    vec_batch_stride: i64,
-    bias: ?AddMMBiasArgs = null,
-};
-
-/// Encodes Stock MLX 0.33.0 `gemv_wide_float32` (`matmul.cpp:1535-1620`).
-pub fn encodeGemvWideF32(
-    ctx: *root.Context,
-    enc: *ext.Encoder,
-    plan: GemvWideF32Plan,
-    mat: ext.Tensor,
-    vec: ext.Tensor,
-    bias_opt: ?ext.Tensor,
-    y_out: ext.Tensor,
-    args: GemvWideF32EncodeArgs,
-) ext.Error!void {
-    if (args.batch == 0 or args.m <= 1 or args.n <= 1 or args.k <= 0 or args.mat_ld < 0 or args.vec_ld < 0) {
-        return error.InvalidShape;
-    }
-    const bias_args = if (plan.do_axpby) (args.bias orelse return error.InvalidShape) else null;
-    const bias_t = if (plan.do_axpby) (bias_opt orelse return error.InvalidShape) else null;
-    const facts: op_contract.Facts(GemvWideF32Arg) = .init(.{
-        .mat = mat.facts(),
-        .vec = vec.facts(),
-        .bias = if (bias_t) |bt| bt.facts() else null,
+fn validateGemv(dtype: FloatDType, route: GemvRoute, a: ext.Tensor, b: ext.Tensor, c_opt: ?ext.Tensor, y_out: ext.Tensor, uses_c: bool, args: MatmulEncodeArgs) op_contract.Error!op_contract.Validated(GemvRoute, MatmulDims) {
+    if (uses_c and (c_opt == null or args.bias == null)) return error.InvalidShape;
+    const facts: op_contract.Facts(MatmulArg) = .init(.{
+        .a = a.facts(),
+        .b = b.facts(),
+        .c = if (uses_c) c_opt.?.facts() else null,
         .y_out = y_out.facts(),
     });
-    const v = try op_contract.validate(&gemv_wide_f32_contract, .wide_f32, &facts, .{
-        .batch = args.batch,
-        .m = @intCast(args.m),
-        .n = @intCast(args.n),
-        .k = @intCast(args.k),
-        .mat_ld = @intCast(args.mat_ld),
-        .vec_ld = @intCast(args.vec_ld),
-        .mat_sb = args.mat_batch_stride,
-        .vec_sb = args.vec_batch_stride,
-        .has_c = plan.do_axpby,
-        .ldc = if (bias_args) |ba| ba.ldc else 0,
-        .fdc = if (bias_args) |ba| ba.fdc else 0,
-        .c_sb = if (bias_args) |ba| ba.c_batch_stride else 0,
-    });
-    const fc = plan.fnConstants();
-    const pso = try ctx.pipelines.getOrCompileStaticFc(
-        ctx.dev,
-        .msl,
-        metal_units.get(plan.unit).source,
-        plan.kernel_name.sliceZ(),
-        plan.math_mode,
-        &fc,
-    );
-    const batch_ndim: i32 = 1;
-    const batch_shape = [1]i32{@intCast(args.batch)};
-    const vec_bs = [1]i64{args.vec_batch_stride};
-    const mat_bs = [1]i64{args.mat_batch_stride};
+    return switch (dtype) {
+        inline else => |dt| op_contract.validate(&MatmulContracts(dt).gemv_contract, route, &facts, args.dims(1, uses_c)),
+    };
+}
 
-    try enc.bindPipeline(v.ticket(), pso);
-    try enc.setTensorReadOnly(mat, 0);
-    try enc.setTensorReadOnly(vec, 1);
+/// Encodes `gemv_wide` (`matmul.cpp:1535-1620`): b is the matrix, the rows of a are the vectors.
+pub fn encodeGemvWide(
+    ctx: *root.Context,
+    enc: *ext.Encoder,
+    plan: GemvWidePlan,
+    a: ext.Tensor,
+    b: ext.Tensor,
+    c_opt: ?ext.Tensor,
+    y_out: ext.Tensor,
+    args: MatmulEncodeArgs,
+) ext.Error!void {
+    const v = try validateGemv(plan.dtype, .gemv_wide, a, b, c_opt, y_out, plan.do_axpby, args);
+    const ticket = v.ticket();
+    const fc = plan.fnConstants();
+    const pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &fc);
+    const batch_ndim: i32 = @intCast(args.batch.ndim);
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(b, 0);
+    try enc.setTensorReadOnly(a, 1);
     try enc.setTensor(y_out, 3);
     try enc.setValue(i32, &args.k, 4);
     try enc.setValue(i32, &args.n, 5);
     try enc.setValue(i32, &args.m, 6);
-    try enc.setValue(i32, &args.mat_ld, 7);
-    try enc.setValue(i32, &args.vec_ld, 8);
+    try enc.setValue(i32, &args.ldb, 7);
+    try enc.setValue(i32, &args.lda, 8);
     try enc.setValue(i32, &batch_ndim, 11);
-    try enc.setValue([1]i32, &batch_shape, 12);
-    try enc.setValue([1]i64, &vec_bs, 13);
-    try enc.setValue([1]i64, &mat_bs, 14);
+    try enc.setValue([MAX_DIMS]i32, &args.batch.shape, 12);
+    try enc.setValue(Strides, &args.batch.a, 13);
+    try enc.setValue(Strides, &args.batch.b, 14);
     if (plan.do_axpby) {
-        const ba = bias_args.?;
-        const bias_bs = [1]i64{ba.c_batch_stride};
-        try enc.setTensorReadOnly(bias_t.?, 2);
-        try enc.setValue(f32, &ba.alpha, 9);
-        try enc.setValue(f32, &ba.beta, 10);
-        try enc.setValue([1]i64, &bias_bs, 15);
-        try enc.setValue(i32, &ba.ldc, 16);
-        try enc.setValue(i32, &ba.fdc, 17);
+        const bias = args.bias.?;
+        try enc.setTensorReadOnly(c_opt.?, 2);
+        try enc.setValue(f32, &bias.alpha, 9);
+        try enc.setValue(f32, &bias.beta, 10);
+        try enc.setValue(Strides, &args.batch.c, 15);
+        try enc.setValue(i32, &bias.ldc, 16);
+        try enc.setValue(i32, &bias.fdc, 17);
     }
-    try enc.launchThreadgroups(v.ticket(), plan.grid, plan.group_dims);
+    try enc.launchThreadgroups(ticket, plan.grid, plan.group_dims);
 }
 
-pub const GemvF32Call = struct {
-    m: u32,
-    n: u32,
-    k: u32,
-    batch: u32,
+pub const GemvCall = struct {
+    dtype: FloatDType,
+    m: i32,
+    n: i32,
+    k: i32,
+    batch_size: u32,
+    batch_ndim: u32 = 1,
     transpose_a: bool,
     transpose_b: bool,
     has_c: bool,
@@ -2155,27 +2074,25 @@ pub const GemvF32Call = struct {
     beta: f32 = 0.0,
 };
 
-pub const GemvF32Plan = struct {
+pub const GemvPlan = struct {
+    dtype: FloatDType,
     unit: metal_units.UnitId,
     math_mode: root.MathMode,
     is_b_matrix: bool,
     transpose_mat: bool,
     do_axpby: bool,
-    out_vec_len: u32,
     grid: [3]u32,
     group_dims: [3]u32,
     kernel_name: KernelName,
 };
 
-/// Stock MLX 0.33.0 `gemv_axbpy` route selection for `float32` `min(M, N) == 1` (`matmul.cpp:1244-1365`).
-pub fn routeGemvF32(call: GemvF32Call) ?GemvF32Plan {
-    if (call.batch == 0 or call.m == 0 or call.n == 0 or call.k == 0 or @min(call.m, call.n) != 1) {
-        return null;
-    }
+/// `gemv_axbpy` (`matmul.cpp:1250-1412`) for `min(M, N) == 1`.
+pub fn routeGemv(call: GemvCall) ?GemvPlan {
+    if (call.batch_size == 0 or call.k <= 0 or @min(call.m, call.n) != 1) return null;
     const is_b_matrix = (call.n != 1);
     const transpose_mat = if (is_b_matrix) !call.transpose_b else call.transpose_a;
-    const in_vec_len = call.k;
-    const out_vec_len = if (is_b_matrix) call.n else call.m;
+    const in_vec_len: u32 = @intCast(call.k);
+    const out_vec_len: u32 = @intCast(if (is_b_matrix) call.n else call.m);
     const do_axpby = call.has_c and (call.alpha != 1.0 or call.beta != 0.0);
 
     var bm: u32 = 1;
@@ -2184,13 +2101,12 @@ pub fn routeGemvF32(call: GemvF32Call) ?GemvF32Plan {
     var sn: u32 = 32;
     var tm: u32 = 4;
     var tn: u32 = 4;
-    var n_out_per_tgp: u32 = 0;
-
-    const kname: KernelName = if (transpose_mat) blk_t: {
+    var n_out_per_tgp: u32 = undefined;
+    if (transpose_mat) {
         tn = if (out_vec_len < 4) 1 else 4;
         const large_mat = (in_vec_len >= 8192 and out_vec_len >= 2048);
         const sg_cols: u32 = (if (large_mat) @as(u32, 8) else 4) * tn;
-        const n_simdgroups: u64 = @as(u64, call.batch) * root.types.ceilDiv(out_vec_len, sg_cols);
+        const n_simdgroups: u64 = @as(u64, call.batch_size) * root.types.ceilDiv(out_vec_len, sg_cols);
         const few_simdgroups = (tn == 4 and in_vec_len >= 256 and n_simdgroups < 128);
         if (large_mat and !few_simdgroups) {
             sm = 4;
@@ -2212,222 +2128,119 @@ pub fn routeGemvF32(call: GemvF32Call) ?GemvF32Plan {
             bn = 2;
         }
         n_out_per_tgp = bn * sn * tn;
-        break :blk_t KernelName.print(
-            "gemv_t_float32_bm{d}_bn{d}_sm{d}_sn{d}_tm{d}_tn{d}_nc0_axpby{d}",
-            .{ bm, bn, sm, sn, tm, tn, @intFromBool(do_axpby) },
-        );
-    } else blk_n: {
+    } else {
         bm = if (out_vec_len >= 4096) 8 else 4;
-        sn = 32;
         if (in_vec_len <= 64) {
             bm = 1;
             sm = 8;
             sn = 4;
-        } else if (in_vec_len >= 16 * out_vec_len) {
+        } else if (in_vec_len >= 16 * @as(u64, out_vec_len)) {
             bm = 1;
             bn = 8;
         }
         tm = if (out_vec_len < 4) 1 else 4;
         n_out_per_tgp = bm * sm * tm;
-        break :blk_n KernelName.print(
-            "gemv_float32_bm{d}_bn{d}_sm{d}_sn{d}_tm{d}_tn{d}_nc0_axpby{d}",
-            .{ bm, bn, sm, sn, tm, tn, @intFromBool(do_axpby) },
-        );
-    };
+    }
 
     return .{
-        .unit = .kg_ops_gemv_f32,
+        .dtype = call.dtype,
+        .unit = gemvUnit(call.dtype),
         .math_mode = .mlx_safe,
         .is_b_matrix = is_b_matrix,
         .transpose_mat = transpose_mat,
         .do_axpby = do_axpby,
-        .out_vec_len = out_vec_len,
-        .grid = .{ root.types.ceilDiv(out_vec_len, n_out_per_tgp), 1, call.batch },
+        .grid = .{ root.types.ceilDiv(out_vec_len, n_out_per_tgp), 1, call.batch_size },
         .group_dims = .{ 32, bn, bm },
-        .kernel_name = kname,
-    };
-}
-
-const GemvF32Arg = enum { mat, vec, bias, y_out };
-const GemvF32Route = enum { gemv_f32 };
-const GemvF32Dims = struct {
-    batch: u32,
-    in_vec_len: u32,
-    out_vec_len: u32,
-    mat_ld: u32,
-    transpose_mat: bool,
-    mat_sb: i64,
-    vec_sb: i64,
-    do_axpby: bool,
-    bias_stride: i32,
-    c_sb: i64,
-};
-
-const GEMV_F32_KERNELS: [28][:0]const u8 = blk: {
-    const gemv_cfgs = [_][6]u32{
-        .{ 1, 8, 1, 32, 4, 4 },
-        .{ 1, 8, 1, 32, 1, 4 },
-        .{ 1, 1, 8, 4, 4, 4 },
-        .{ 1, 1, 8, 4, 1, 4 },
-        .{ 4, 1, 1, 32, 1, 4 },
-        .{ 4, 1, 1, 32, 4, 4 },
-        .{ 8, 1, 1, 32, 4, 4 },
-    };
-    const gemv_t_cfgs = [_][6]u32{
-        .{ 1, 2, 8, 4, 4, 1 },
-        .{ 1, 2, 8, 4, 4, 4 },
-        .{ 1, 4, 8, 4, 4, 4 },
-        .{ 1, 8, 8, 4, 4, 4 },
-        .{ 1, 16, 8, 4, 4, 4 },
-        .{ 1, 16, 4, 8, 4, 4 },
-        .{ 4, 2, 8, 4, 4, 4 },
-    };
-    var out: [28][:0]const u8 = undefined;
-    var i: usize = 0;
-    for (gemv_cfgs) |c| {
-        for ([_]u32{ 0, 1 }) |ax| {
-            out[i] = std.fmt.comptimePrint(
-                "gemv_float32_bm{d}_bn{d}_sm{d}_sn{d}_tm{d}_tn{d}_nc0_axpby{d}",
-                .{ c[0], c[1], c[2], c[3], c[4], c[5], ax },
-            );
-            i += 1;
-        }
-    }
-    for (gemv_t_cfgs) |c| {
-        for ([_]u32{ 0, 1 }) |ax| {
-            out[i] = std.fmt.comptimePrint(
-                "gemv_t_float32_bm{d}_bn{d}_sm{d}_sn{d}_tm{d}_tn{d}_nc0_axpby{d}",
-                .{ c[0], c[1], c[2], c[3], c[4], c[5], ax },
-            );
-            i += 1;
-        }
-    }
-    std.debug.assert(i == out.len);
-    break :blk out;
-};
-
-fn gemvF32Dims(
-    facts: *const op_contract.Facts(GemvF32Arg),
-    d: GemvF32Dims,
-) op_contract.Error!op_contract.Need(GemvF32Arg, GemvF32Dims) {
-    if (d.batch == 0 or d.in_vec_len == 0 or d.out_vec_len == 0) return error.InvalidShape;
-    const mf = facts.get(.mat).?;
-    const vf = facts.get(.vec).?;
-    const mat_rows = if (d.transpose_mat) d.in_vec_len else d.out_vec_len;
-    const mat_cols = if (d.transpose_mat) d.out_vec_len else d.in_vec_len;
-    try op_contract.checkStridedAccess(mf, d.batch, mat_rows, mat_cols, d.mat_ld, d.mat_sb);
-    try op_contract.checkStridedAccess(vf, d.batch, 1, d.in_vec_len, d.in_vec_len, d.vec_sb);
-    const c_elems: u64 = if (d.do_axpby) blk: {
-        const bf = facts.get(.bias) orelse return error.InvalidShape;
-        try checkBiasAccess(bf, d.batch, 1, d.out_vec_len, 0, d.bias_stride, d.c_sb);
-        break :blk try op_contract.checkedElemCount(bf);
-    } else 0;
-    return .{
-        .dims = d,
-        .elems = .init(.{
-            .mat = try op_contract.checkedElemCount(mf),
-            .vec = try op_contract.checkedElemCount(vf),
-            .bias = c_elems,
-            .y_out = try op_contract.checkedMulU64(d.batch, d.out_vec_len),
+        .kernel_name = KernelName.print("gemv_{s}{s}_bm{d}_bn{d}_sm{d}_sn{d}_tm{d}_tn{d}_nc{d}_axpby{d}", .{
+            if (transpose_mat) "t_" else "",       typeName(call.dtype), bm, bn, sm, sn, tm, tn,
+            @intFromBool(call.batch_ndim != 1), @intFromBool(do_axpby),
         }),
     };
 }
 
-const gemv_f32_contract: op_contract.OpContract(
-    GemvF32Arg,
-    GemvF32Route,
-    GemvF32Dims,
-    GemvF32Dims,
-) = .{
-    .args = .init(.{
-        .mat = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.any, .dtypes = .only(.float32), .dtype_as = null, .layout = .initFill(.strided), .extent = .exact, .in_place_with = null },
-        .vec = .{ .role = .buffer_ro, .required = true, .rank = op_contract.Rank.any, .dtypes = .only(.float32), .dtype_as = null, .layout = .initFill(.strided), .extent = .exact, .in_place_with = null },
-        .bias = .{ .role = .buffer_ro, .required = false, .rank = op_contract.Rank.any, .dtypes = .only(.float32), .dtype_as = null, .layout = .initFill(.strided), .extent = .exact, .in_place_with = null },
-        .y_out = .{ .role = .buffer_wo, .required = true, .rank = op_contract.Rank.any, .dtypes = .only(.float32), .dtype_as = null, .layout = .initFill(.row_contiguous), .extent = .exact, .in_place_with = null },
-    }),
-    .kernels = .init(.{ .gemv_f32 = &GEMV_F32_KERNELS }),
-    .dims = gemvF32Dims,
-};
-
-pub const GemvF32EncodeArgs = struct {
-    batch: u32,
-    in_vec_len: i32,
-    out_vec_len: i32,
-    mat_ld: i32,
-    mat_batch_stride: i64,
-    vec_batch_stride: i64,
-    bias_batch_stride: i64 = 0,
-    bias_stride: i32 = 0,
-    alpha: f32 = 1.0,
-    beta: f32 = 0.0,
-};
-
-/// Encodes Stock MLX 0.33.0 `gemv_float32` / `gemv_t_float32` (`matmul.cpp:1376-1402`).
-pub fn encodeGemvF32(
+/// Encodes `gemv` or `gemv_t` (`matmul.cpp:1376-1412`).
+pub fn encodeGemv(
     ctx: *root.Context,
     enc: *ext.Encoder,
-    plan: GemvF32Plan,
-    mat: ext.Tensor,
-    vec: ext.Tensor,
-    bias_opt: ?ext.Tensor,
+    plan: GemvPlan,
+    a: ext.Tensor,
+    b: ext.Tensor,
+    c_opt: ?ext.Tensor,
     y_out: ext.Tensor,
-    args: GemvF32EncodeArgs,
+    args: MatmulEncodeArgs,
 ) ext.Error!void {
-    if (args.batch == 0 or args.in_vec_len <= 0 or args.out_vec_len <= 0 or args.mat_ld < 0) {
-        return error.InvalidShape;
-    }
-    const bias_t = if (plan.do_axpby) (bias_opt orelse return error.InvalidShape) else null;
-    const facts: op_contract.Facts(GemvF32Arg) = .init(.{
-        .mat = mat.facts(),
-        .vec = vec.facts(),
-        .bias = if (bias_t) |bt| bt.facts() else null,
-        .y_out = y_out.facts(),
-    });
-    const v = try op_contract.validate(&gemv_f32_contract, .gemv_f32, &facts, .{
-        .batch = args.batch,
-        .in_vec_len = @intCast(args.in_vec_len),
-        .out_vec_len = @intCast(args.out_vec_len),
-        .mat_ld = @intCast(args.mat_ld),
-        .transpose_mat = plan.transpose_mat,
-        .mat_sb = args.mat_batch_stride,
-        .vec_sb = args.vec_batch_stride,
-        .do_axpby = plan.do_axpby,
-        .bias_stride = args.bias_stride,
-        .c_sb = args.bias_batch_stride,
-    });
-    const pso = try ctx.pipelines.getOrCompileStaticFc(
-        ctx.dev,
-        .msl,
-        metal_units.get(plan.unit).source,
-        plan.kernel_name.sliceZ(),
-        plan.math_mode,
-        &.none,
-    );
-    const batch_ndim: i32 = 1;
-    const batch_shape = [1]i32{@intCast(args.batch)};
-    const vec_bs = [1]i64{args.vec_batch_stride};
-    const mat_bs = [1]i64{args.mat_batch_stride};
-
-    try enc.bindPipeline(v.ticket(), pso);
-    try enc.setTensorReadOnly(mat, 0);
-    try enc.setTensorReadOnly(vec, 1);
+    const v = try validateGemv(plan.dtype, .gemv, a, b, c_opt, y_out, plan.do_axpby, args);
+    const ticket = v.ticket();
+    const pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(plan.unit).source, plan.kernel_name.sliceZ(), plan.math_mode, &.none);
+    const batch_ndim: i32 = @intCast(args.batch.ndim);
+    const out_vec_len: i32 = if (plan.is_b_matrix) args.n else args.m;
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(if (plan.is_b_matrix) b else a, 0);
+    try enc.setTensorReadOnly(if (plan.is_b_matrix) a else b, 1);
     try enc.setTensor(y_out, 3);
-    try enc.setValue(i32, &args.in_vec_len, 4);
-    try enc.setValue(i32, &args.out_vec_len, 5);
-    try enc.setValue(i32, &args.mat_ld, 6);
+    try enc.setValue(i32, &args.k, 4);
+    try enc.setValue(i32, &out_vec_len, 5);
+    try enc.setValue(i32, if (plan.is_b_matrix) &args.ldb else &args.lda, 6);
     try enc.setValue(i32, &batch_ndim, 9);
-    try enc.setValue([1]i32, &batch_shape, 10);
-    try enc.setValue([1]i64, &vec_bs, 11);
-    try enc.setValue([1]i64, &mat_bs, 12);
+    try enc.setValue([MAX_DIMS]i32, &args.batch.shape, 10);
+    try enc.setValue(Strides, if (plan.is_b_matrix) &args.batch.a else &args.batch.b, 11);
+    try enc.setValue(Strides, if (plan.is_b_matrix) &args.batch.b else &args.batch.a, 12);
     if (plan.do_axpby) {
-        const bias_bs = [1]i64{args.bias_batch_stride};
-        try enc.setTensorReadOnly(bias_t.?, 2);
-        try enc.setValue(f32, &args.alpha, 7);
-        try enc.setValue(f32, &args.beta, 8);
-        try enc.setValue([1]i64, &bias_bs, 13);
-        try enc.setValue(i32, &args.bias_stride, 14);
+        const bias = args.bias.?;
+        // Deliberate difference from MLX 0.33.0, which always steps by c's last stride
+        // (`matmul.cpp:1408`). For a column that is the wrong one: a column sliced from a wider array
+        // has its step in the row stride, and MLX reads other elements. GPU test: "#1369 mlx_addmm adds
+        // the right elements of a column c sliced from a wider array".
+        const bias_stride: i32 = if (plan.is_b_matrix) bias.fdc else bias.ldc;
+        try enc.setTensorReadOnly(c_opt.?, 2);
+        try enc.setValue(f32, &bias.alpha, 7);
+        try enc.setValue(f32, &bias.beta, 8);
+        try enc.setValue(Strides, &args.batch.c, 13);
+        try enc.setValue(i32, &bias_stride, 14);
     }
-    try enc.launchThreadgroups(v.ticket(), plan.grid, plan.group_dims);
+    try enc.launchThreadgroups(ticket, plan.grid, plan.group_dims);
+}
+
+// ---------------------------------------------------------------------------
+// Vector by vector: `dot_product` (`matmul.cpp:1194-1248`)
+// ---------------------------------------------------------------------------
+
+const DotArg = enum { a, b, partials };
+const DotRoute = enum { dot };
+const DotDims = struct { k: u32 };
+
+const DOT_GROUP_THREADS: u32 = 512;
+const DOT_ITEMS_PER_THREAD: u32 = 32;
+
+/// float32 partial sums `encodeDot` writes, one per threadgroup; the caller adds them up.
+pub fn dotPartials(k: u32) u32 {
+    return root.types.ceilDiv(root.types.ceilDiv(k, DOT_ITEMS_PER_THREAD), DOT_GROUP_THREADS);
+}
+
+fn dotDims(facts: *const op_contract.Facts(DotArg), d: DotDims) op_contract.Error!op_contract.Need(DotArg, DotDims) {
+    if (d.k == 0 or d.k > std.math.maxInt(i32)) return error.InvalidShape;
+    const single = BatchDims.one;
+    try checkMatmulAccess(facts.get(.a).?, &single, &single.a, 1, d.k, 0, 1);
+    try checkMatmulAccess(facts.get(.b).?, &single, &single.b, 1, d.k, 0, 1);
+    return .{ .dims = d, .elems = .init(.{ .a = d.k, .b = d.k, .partials = dotPartials(d.k) }) };
+}
+
+pub fn encodeDot(ctx: *root.Context, enc: *ext.Encoder, dtype: FloatDType, a: ext.Tensor, b: ext.Tensor, partials: ext.Tensor, k: u32) ext.Error!void {
+    const facts: op_contract.Facts(DotArg) = .init(.{ .a = a.facts(), .b = b.facts(), .partials = partials.facts() });
+    const ticket, const kname = switch (dtype) {
+        inline else => |dt| .{
+            (try op_contract.validate(&MatmulContracts(dt).dot_contract, .dot, &facts, .{ .k = k })).ticket(),
+            @as([:0]const u8, "dot_product_" ++ comptime typeName(dt) ++ "_it32_tg512_sg16"),
+        },
+    };
+    const pso = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, metal_units.get(.kg_ops_dot).source, kname, .mlx_safe, &.none);
+    const n: i32 = @intCast(k);
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(a, 0);
+    try enc.setTensorReadOnly(b, 1);
+    try enc.setTensor(partials, 2);
+    try enc.setValue(i32, &n, 3);
+    try enc.launchThreads(ticket, .{ dotPartials(k) * DOT_GROUP_THREADS, 1, 1 }, .{ DOT_GROUP_THREADS, 1, 1 });
 }
 
 pub const QmmCall = struct {
@@ -2484,10 +2297,10 @@ pub const QmmPlan = struct {
         return !self.transpose and self.split_k > 1;
     }
 
-    /// True when pass 2 is reduced by the caller via `mlx_sum_axis(axis=0)` (`f32` `qvm_splitk`).
-    /// `f16` `qvm_splitk` runs its own pass-2 `half` reduction inside `encodeQmm`.
+    /// True when pass 2 is reduced by the caller via `mlx_sum_axis(axis=0)` (`f32` and `bf16`
+    /// `qvm_splitk`). `f16` `qvm_splitk` runs its own pass-2 `half` reduction inside `encodeQmm`.
     pub fn usesExternalQvmSplitKReduce(self: QmmPlan) bool {
-        return self.isQvmSplitK() and self.dtype == .float32;
+        return self.isQvmSplitK() and self.dtype != .float16;
     }
 
     pub fn accumKernelName(self: QmmPlan) [:0]const u8 {
@@ -2685,7 +2498,7 @@ fn qmmPlainUnit(dtype: FloatDType) metal_units.UnitId {
 fn qmvPlainUnit(dtype: FloatDType) metal_units.UnitId {
     return switch (dtype) {
         .float16 => .kg_gather_quantized_qmv_f16,
-        .bfloat16 => .kg_gather_quantized_qmm,
+        .bfloat16 => .kg_gather_quantized_qmv_bf16,
         .float32 => .kg_gather_quantized_qmv_f32,
     };
 }
@@ -2790,38 +2603,12 @@ pub fn chooseQmm(call: QmmCall) MlxQmmChoice {
     return .{ .qmm_t = .{ .aligned_n = call.n % 32 == 0 } };
 }
 
-/// Availability table for bf16 vendored kernels instantiated under `packages/groups/gather/`:
-/// - gs in {64, 128}, bits == 8: transposed vectors and matrices (`#579`).
-/// - gs in {64, 128}, bits == 6: transposed vectors (`#579`).
-/// - gs == 64, bits in {2, 4}: `affine_qmv_fast` and `affine_qmv` single-row decode (`#1360`).
-/// Never alters MLX's choice; uninstantiated choices decline to `.legacy_fallback`.
-fn isBf16StockAvailable(call: QmmCall, choice: MlxQmmChoice) bool {
-    if (call.group_size == 64 and (call.bits == 4 or call.bits == 2)) {
-        return switch (choice) {
-            .qmv_fast, .qmv => true,
-            else => false,
-        };
-    }
-    if (call.group_size != 64 and call.group_size != 128) return false;
-    return switch (call.bits) {
-        8 => switch (choice) {
-            .qmv_wide, .qmv_fast, .qmv, .qmv_nax, .qmv_mma, .qmm_t_nax_splitk, .qmm_t_nax, .qmm_t_splitk, .qmm_t => true,
-            else => false,
-        },
-        6 => switch (choice) {
-            .qmv_wide, .qmv_fast, .qmv, .qmv_nax, .qmv_mma => true,
-            else => false,
-        },
-        else => false,
-    };
-}
-
 /// Layer 2: maps MLX's exact `MlxQmmChoice` to an instantiated vendored kernel plan (`.stock`)
-/// or declines to `.legacy_fallback` when that kernel is not yet instantiated. Never changes
-/// MLX's choice.
+/// or declines to `.legacy_fallback` when that choice is unsupported or opt-in (`qmm_int_nax`).
+/// Never changes MLX's choice. All three float dtypes (`float16`, `bfloat16`, `float32`) cover
+/// every default affine choice across `group_size in {32, 64, 128}` and `bits in {2, 3, 4, 5, 6, 8}`.
 pub fn mapQmmChoice(call: QmmCall, choice: MlxQmmChoice) QmmRoute {
     if (choice == .unsupported or choice == .qmm_int_nax) return .legacy_fallback;
-    if (call.dtype == .bfloat16 and !isBf16StockAvailable(call, choice)) return .legacy_fallback;
 
     const type_string = call.dtype.typeString();
     return .{ .stock = switch (choice) {
@@ -3088,7 +2875,10 @@ fn qmmSplitKPlan(call: QmmCall, split_k: u32, aligned_n: bool) QmmPlan {
 }
 
 const QmmArg = enum { w, scales, biases, x, y };
-const QmmKernel = enum { nax, plain };
+const QmmBf16NaxKernel = enum { nax_bf16 };
+const QmmBf16PlainKernel = enum { qmm_bf16 };
+const QmvBf16Kernel = enum { qmv_bf16 };
+const QmvWideBf16Kernel = enum { qmv_wide_bf16 };
 const QmmF32NaxKernel = enum { nax_f32 };
 const QmmF32PlainKernel = enum { qmm_f32 };
 const QmvF32Kernel = enum { qmv_f32 };
@@ -3108,37 +2898,96 @@ const QmmDims = struct {
     transpose: bool,
 };
 
-const QMM_NAX_KERNELS: [16][:0]const u8 = blk: {
-    var out: [16][:0]const u8 = undefined;
-    for ([_]u32{ 64, 128 }, 0..) |gs, g| {
-        for ([_][]const u8{
-            "_gs_{d}_b_8_hgs_0_alN_0_batch_0_bm_32_bn_64_wm_2_wn_2",
-            "_gs_{d}_b_8_hgs_0_alN_1_batch_0_bm_32_bn_64_wm_2_wn_2",
-            "_gs_{d}_b_8_hgs_0_alN_0_batch_0_bm_64_bn_64_wm_2_wn_2",
-            "_gs_{d}_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_2_wn_2",
-            "_gs_{d}_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1",
-            "_splitk",
-        }, 0..) |fmt, i| out[g * 6 + i] = if (i == 5)
-            std.fmt.comptimePrint("affine_qmm_t_nax_splitk_bfloat16_t_gs_{d}_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", .{gs})
-        else
-            std.fmt.comptimePrint("affine_qmm_t_nax_bfloat16_t" ++ fmt, .{gs});
+const F32_GROUP_SIZES = [_]u32{ 32, 64, 128 };
+const F32_BITS = [_]u32{ 2, 3, 4, 5, 6, 8 };
+
+const QMM_NAX_BF16_KERNELS: [141][:0]const u8 = blk: {
+    @setEvalBranchQuota(120_000);
+    var out: [141][:0]const u8 = undefined;
+    var i: usize = 0;
+    for (F32_GROUP_SIZES) |gs| {
+        for (F32_BITS) |b| {
+            for ([_]u32{ 32, 64 }) |bm| {
+                for ([_]u32{ 0, 1 }) |al| {
+                    out[i] = std.fmt.comptimePrint(
+                        "affine_qmm_t_nax_bfloat16_t_gs_{d}_b_{d}_hgs_0_alN_{d}_batch_0_bm_{d}_bn_64_wm_2_wn_2",
+                        .{ gs, b, al, bm },
+                    );
+                    i += 1;
+                }
+            }
+            out[i] = std.fmt.comptimePrint(
+                "affine_qmm_t_nax_bfloat16_t_gs_{d}_b_{d}_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1",
+                .{ gs, b },
+            );
+            out[i + 1] = std.fmt.comptimePrint(
+                "affine_qmm_t_nax_splitk_bfloat16_t_gs_{d}_b_{d}_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1",
+                .{ gs, b },
+            );
+            out[i + 2] = std.fmt.comptimePrint(
+                "affine_qmm_n_nax_bfloat16_t_gs_{d}_b_{d}_hgs_0_alN_0_batch_0_bm_64_bn_64_wm_2_wn_2",
+                .{ gs, b },
+            );
+            i += 3;
+        }
+        for ([_]u32{ 3, 4, 5, 6, 8 }) |b| {
+            out[i] = std.fmt.comptimePrint(
+                "affine_qmv_nax_bfloat16_t_gs_{d}_b_{d}_hgs_0_wk_8_bn_32",
+                .{ gs, b },
+            );
+            i += 1;
+        }
     }
-    for ([_][2]u32{ .{ 64, 6 }, .{ 64, 8 }, .{ 128, 6 }, .{ 128, 8 } }, 12..) |k, i|
-        out[i] = std.fmt.comptimePrint("affine_qmv_nax_bfloat16_t_gs_{d}_b_{d}_hgs_0_wk_8_bn_32", .{ k[0], k[1] });
+    std.debug.assert(i == out.len);
     break :blk out;
 };
 
-const QMM_PLAIN_KERNELS: [66][:0]const u8 = blk: {
-    @setEvalBranchQuota(50_000);
-    var out: [66][:0]const u8 = undefined;
+const QMM_BF16_KERNELS: [144][:0]const u8 = blk: {
+    @setEvalBranchQuota(100_000);
+    var out: [144][:0]const u8 = undefined;
     var i: usize = 0;
-    for ([_]u32{ 64, 128 }) |gs| {
-        for ([_]u32{ 0, 1 }) |al| {
-            out[i] = std.fmt.comptimePrint("affine_qmm_t_splitk_bfloat16_t_gs_{d}_b_8_hgs_0_alN_{d}_batch_0_bm_32_bn_32", .{ gs, al });
-            out[i + 1] = std.fmt.comptimePrint("affine_qmm_t_bfloat16_t_gs_{d}_b_8_hgs_0_alN_{d}_batch_0_bm_32_bn_32", .{ gs, al });
-            i += 2;
+    for (F32_GROUP_SIZES) |gs| {
+        for (F32_BITS) |b| {
+            for ([_]u32{ 0, 1 }) |al| {
+                out[i] = std.fmt.comptimePrint(
+                    "affine_qmm_t_bfloat16_t_gs_{d}_b_{d}_hgs_0_alN_{d}_batch_0_bm_32_bn_32",
+                    .{ gs, b, al },
+                );
+                out[i + 1] = std.fmt.comptimePrint(
+                    "affine_qmm_t_splitk_bfloat16_t_gs_{d}_b_{d}_hgs_0_alN_{d}_batch_0_bm_32_bn_32",
+                    .{ gs, b, al },
+                );
+                i += 2;
+            }
+            out[i] = std.fmt.comptimePrint(
+                "affine_qmm_n_bfloat16_t_gs_{d}_b_{d}_hgs_0_alN_0_batch_0_bm_32_bn_32",
+                .{ gs, b },
+            );
+            out[i + 1] = std.fmt.comptimePrint(
+                "affine_qvm_bfloat16_t_gs_{d}_b_{d}_hgs_0_batch_0",
+                .{ gs, b },
+            );
+            out[i + 2] = std.fmt.comptimePrint(
+                "affine_qvm_splitk_bfloat16_t_gs_{d}_b_{d}_hgs_0_spk_8",
+                .{ gs, b },
+            );
+            out[i + 3] = std.fmt.comptimePrint(
+                "affine_qvm_splitk_bfloat16_t_gs_{d}_b_{d}_hgs_0_spk_32",
+                .{ gs, b },
+            );
+            i += 4;
         }
-        for ([_]u32{ 6, 8 }) |b| {
+    }
+    std.debug.assert(i == out.len);
+    break :blk out;
+};
+
+const QMV_BF16_KERNELS: [123][:0]const u8 = blk: {
+    @setEvalBranchQuota(120_000);
+    var out: [123][:0]const u8 = undefined;
+    var i: usize = 0;
+    for (F32_GROUP_SIZES) |gs| {
+        for (F32_BITS) |b| {
             for ([_][]const u8{ "16_tm_1", "16_tm_2", "32_tm_1" }) |bn_tm| {
                 out[i] = std.fmt.comptimePrint("affine_qmv_mma_bfloat16_t_gs_{d}_b_{d}_hgs_0_wk_4_bn_{s}", .{ gs, b, bn_tm });
                 i += 1;
@@ -3149,17 +2998,11 @@ const QMM_PLAIN_KERNELS: [66][:0]const u8 = blk: {
                 out[i] = std.fmt.comptimePrint("affine_qmv_fast_bfloat16_t_gs_{d}_b_{d}_hgs_0_batch_0_pr_{d}_r_4", .{ gs, b, pr });
                 i += 1;
             }
-            for (2..9) |nv| {
-                out[i] = std.fmt.comptimePrint("affine_qmv_wide_bfloat16_t_gs_{d}_b_{d}_hgs_0_nv_{d}_kl_8_batch_0", .{ gs, b, nv });
-                i += 1;
-            }
         }
     }
-    for ([_]u32{ 2, 4 }) |b| {
-        out[i] = std.fmt.comptimePrint("affine_qmv_bfloat16_t_gs_64_b_{d}_hgs_0_batch_0_pr_0_r_4", .{b});
-        i += 1;
-        for ([_]u32{ 0, 1 }) |pr| {
-            out[i] = std.fmt.comptimePrint("affine_qmv_fast_bfloat16_t_gs_64_b_{d}_hgs_0_batch_0_pr_{d}_r_4", .{ b, pr });
+    for ([_][2]u32{ .{ 32, 64 }, .{ 32, 128 }, .{ 64, 64 }, .{ 64, 128 }, .{ 128, 128 } }) |gd| {
+        for ([_]u32{ 2, 4, 8 }) |b| {
+            out[i] = std.fmt.comptimePrint("affine_qmv_quad_bfloat16_t_gs_{d}_b_{d}_d_{d}_batch_0", .{ gd[0], b, gd[1] });
             i += 1;
         }
     }
@@ -3167,8 +3010,21 @@ const QMM_PLAIN_KERNELS: [66][:0]const u8 = blk: {
     break :blk out;
 };
 
-const F32_GROUP_SIZES = [_]u32{ 32, 64, 128 };
-const F32_BITS = [_]u32{ 2, 3, 4, 5, 6, 8 };
+const QMV_WIDE_BF16_KERNELS: [126][:0]const u8 = blk: {
+    @setEvalBranchQuota(120_000);
+    var out: [126][:0]const u8 = undefined;
+    var i: usize = 0;
+    for (F32_GROUP_SIZES) |gs| {
+        for (F32_BITS) |b| {
+            for (2..9) |nv| {
+                out[i] = std.fmt.comptimePrint("affine_qmv_wide_bfloat16_t_gs_{d}_b_{d}_hgs_0_nv_{d}_kl_8_batch_0", .{ gs, b, nv });
+                i += 1;
+            }
+        }
+    }
+    std.debug.assert(i == out.len);
+    break :blk out;
+};
 
 const QMM_NAX_F32_KERNELS: [126][:0]const u8 = blk: {
     @setEvalBranchQuota(100_000);
@@ -3451,20 +3307,24 @@ fn stockArg(comptime Kernel: type, role: op_contract.OperandRole, dtypes: op_con
     };
 }
 
-const qmm_contract: op_contract.OpContract(QmmArg, QmmKernel, QmmDims, QmmDims) = .{
-    .args = .init(.{
-        .w = stockArg(QmmKernel, .buffer_ro, .only(.uint32)),
-        .scales = stockArg(QmmKernel, .buffer_ro, .only(.bfloat16)),
-        .biases = stockArg(QmmKernel, .buffer_ro, .only(.bfloat16)),
-        .x = stockArg(QmmKernel, .buffer_ro, .only(.bfloat16)),
-        .y = stockArg(QmmKernel, .buffer_wo, .fromSlice(&.{ .bfloat16, .float32 })),
-    }),
-    .kernels = .init(.{
-        .nax = &QMM_NAX_KERNELS,
-        .plain = &QMM_PLAIN_KERNELS,
-    }),
-    .dims = qmmDims,
-};
+fn qmmBf16Contract(comptime K: type, comptime kernels: []const [:0]const u8) op_contract.OpContract(QmmArg, K, QmmDims, QmmDims) {
+    return .{
+        .args = .init(.{
+            .w = stockArg(K, .buffer_ro, .only(.uint32)),
+            .scales = stockArg(K, .buffer_ro, .only(.bfloat16)),
+            .biases = stockArg(K, .buffer_ro, .only(.bfloat16)),
+            .x = stockArg(K, .buffer_ro, .only(.bfloat16)),
+            .y = stockArg(K, .buffer_wo, .fromSlice(&.{ .bfloat16, .float32 })),
+        }),
+        .kernels = .initFill(kernels),
+        .dims = qmmDims,
+    };
+}
+
+const qmm_bf16_nax_contract = qmmBf16Contract(QmmBf16NaxKernel, &QMM_NAX_BF16_KERNELS);
+const qmm_bf16_plain_contract = qmmBf16Contract(QmmBf16PlainKernel, &QMM_BF16_KERNELS);
+const qmv_bf16_contract = qmmBf16Contract(QmvBf16Kernel, &QMV_BF16_KERNELS);
+const qmv_wide_bf16_contract = qmmBf16Contract(QmvWideBf16Kernel, &QMV_WIDE_BF16_KERNELS);
 
 fn qmmF32Contract(comptime K: type, comptime kernels: []const [:0]const u8) op_contract.OpContract(QmmArg, K, QmmDims, QmmDims) {
     return .{
@@ -3579,8 +3439,12 @@ pub fn encodeQmm(
         .transpose = plan.transpose,
     };
     const ticket = switch (plan.unit) {
-        .kg_gather_quantized_qmm => (try op_contract.validate(&qmm_contract, .plain, &facts, dims)).ticket(),
-        .kg_gather_quantized_qmm_nax => (try op_contract.validate(&qmm_contract, .nax, &facts, dims)).ticket(),
+        .kg_gather_quantized_qmm => (try op_contract.validate(&qmm_bf16_plain_contract, .qmm_bf16, &facts, dims)).ticket(),
+        .kg_gather_quantized_qmm_nax => (try op_contract.validate(&qmm_bf16_nax_contract, .nax_bf16, &facts, dims)).ticket(),
+        .kg_gather_quantized_qmv_bf16 => if (plan.is_qmv_wide)
+            (try op_contract.validate(&qmv_wide_bf16_contract, .qmv_wide_bf16, &facts, dims)).ticket()
+        else
+            (try op_contract.validate(&qmv_bf16_contract, .qmv_bf16, &facts, dims)).ticket(),
         .kg_gather_quantized_qmm_f32 => (try op_contract.validate(&qmm_f32_plain_contract, .qmm_f32, &facts, dims)).ticket(),
         .kg_gather_quantized_qmm_f32_nax => (try op_contract.validate(&qmm_f32_nax_contract, .nax_f32, &facts, dims)).ticket(),
         .kg_gather_quantized_qmv_f32 => if (plan.is_qmv_wide)

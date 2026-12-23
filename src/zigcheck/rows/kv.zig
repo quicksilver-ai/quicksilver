@@ -22,6 +22,8 @@ pub const rows = [_]Row{
                 .names = &.{
                     .{ .exact = "step_cmd" },
                     .{ .exact = "step_kv_lease" },
+                    .{ .exact = "capture_graph" },
+                    .{ .exact = "capture_active" },
                 },
             },
         },
@@ -44,6 +46,10 @@ pub const rows = [_]Row{
             .names_only_in_owners = .{
                 .names = &.{
                     .{ .exact = "prepareLeaseTables" },
+                    .{ .exact = "prepareCaptureTables" },
+                    .{ .exact = "preparePaddedLeaseTables" },
+                    .{ .exact = "bindKvPaddedForReplay" },
+                    .{ .exact = "replayEncodedKvGraph" },
                     .{ .exact = "encodeCowCopies" },
                     .{ .exact = "encodePagedAppend" },
                     .{ .exact = "encodeRopePagedAppend" },
@@ -51,6 +57,28 @@ pub const rows = [_]Row{
                     .{ .exact = "LeaseGpuTables" },
                     .{ .exact = "k_layers" },
                     .{ .exact = "v_layers" },
+                },
+            },
+        },
+    },
+    .{
+        // #225 Lane B: `ReplayGraph.replayWithModeForKvPool` bypasses the public KV-graph refusal
+        // only after `KvPool.replay` binds a fresh KV lease and fills reserved table patch slots,
+        // and `ReplayGraph.kv_capture` is written only by `src/replay.zig` and `src/llm.zig`.
+        .id = "KV-3",
+        .added_by = "kv-ownership-lane-b",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "src/replay.zig" },
+            .{ .path = "src/llm.zig" },
+        },
+        .allow = &.{},
+        .include_tests = true,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "replayWithModeForKvPool" },
+                    .{ .exact = "kv_capture" },
                 },
             },
         },
@@ -136,6 +164,35 @@ test "KV-1/KV-2: Step.step_cmd and KvPool internal privacy boundaries (#225 Lane
         defer st.deinit(a);
         try zc.rules.checkBytes(a, "src/llm.zig", green, &single, NO_ALLOW, &st, &rep);
         try zc.rules.checkBytes(a, "src/kv/pool.zig", green, &single, NO_ALLOW, &st, &rep);
+        try st.finalize(a, &single, NO_ALLOW, &rep);
+        try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
+    }
+
+    // 3. KV-3: `replayWithModeForKvPool` and `kv_capture` are forbidden outside `src/replay.zig` and `src/llm.zig` (including tests).
+    {
+        const row = findLiveRow("KV-3") orelse return error.MissingKv3Row;
+        try std.testing.expect(row.include_tests);
+        const single = [_]zc.Row{row};
+
+        const red_srcs = [_][]const u8{
+            "pub fn f(g: anytype) void { _ = g.replayWithModeForKvPool; }\n",
+            "pub fn f(g: anytype) void { g.kv_capture = null; }\n",
+        };
+        for (red_srcs) |red| {
+            try expectCleanParse(a, red);
+            var red_rep = try zc.checkSource(a, "src/gpu_tests/llm_native.zig", red, &single, NO_ALLOW);
+            defer red_rep.deinit(a);
+            try std.testing.expect(hasFindingId(&red_rep, "KV-3"));
+        }
+
+        const green = "pub fn ok(g: anytype) void { _ = g.replayWithModeForKvPool; _ = g.kv_capture; }\n";
+        try expectCleanParse(a, green);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st.deinit(a);
+        try zc.rules.checkBytes(a, "src/replay.zig", green, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "src/llm.zig", green, &single, NO_ALLOW, &st, &rep);
         try st.finalize(a, &single, NO_ALLOW, &rep);
         try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
     }

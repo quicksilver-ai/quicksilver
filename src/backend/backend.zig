@@ -228,18 +228,26 @@ pub const DeviceInfo = struct {
         return capability.appleChipFamily(self.observation);
     }
 
-    /// Single-owner Apple GPU architecture generation (`MTLDevice.architecture.name`, e.g. 17 for M5)
-    /// delegating strictly to `capability.archGen`. Returns `0` when absent.
-    pub fn archGen(self: DeviceInfo) u32 {
+    /// Single-owner Apple GPU architecture generation delegating strictly to
+    /// `capability.archGen`. Returns `0` when absent/malformed or on non-Metal backends.
+    pub fn gpuArchGen(self: DeviceInfo) u32 {
         if (self.backend != .metal) return 0;
-        return capability.archGen(self.observation);
+        var obs = self.observation;
+        if (obs.archNameSlice().len == 0 and self.arch_name_len > 0) {
+            obs.setArchName(self.archName());
+        }
+        return capability.archGen(obs);
     }
 
     /// Single-owner Apple GPU architecture suffix (`'d'` Ultra, `'s'` Max, `'c'` Pro, `'g'`/`'p'` Base/Phone)
     /// delegating strictly to `capability.archSuffix`. Returns `0` when absent.
     pub fn archSuffix(self: DeviceInfo) u8 {
         if (self.backend != .metal) return 0;
-        return capability.archSuffix(self.observation);
+        var obs = self.observation;
+        if (obs.archNameSlice().len == 0 and self.arch_name_len > 0) {
+            obs.setArchName(self.archName());
+        }
+        return capability.archSuffix(obs);
     }
 };
 

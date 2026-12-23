@@ -18,6 +18,8 @@ const kg_fusion_msl = @import("quickgroup_fusion_msl");
 const kg_fusion_standalone_msl = @import("quickgroup_fusion_standalone_msl");
 const kg_gather_msl = @import("quickgroup_gather_msl");
 const kg_ops_steel_msl = @import("quickgroup_ops_steel_msl");
+const kg_elem_mlx_msl = @import("quickgroup_elem_mlx_msl");
+const kg_elem_stock_msl = @import("quickgroup_elem_stock_msl");
 
 /// Single-owner math-mode and Metal-std definitions re-exported from `src/backend/math_mode.zig`.
 pub const MetalStd = math_mode.MetalStd;
@@ -79,6 +81,7 @@ pub const UnitId = enum {
     kg_gather_fp_quantized,
     kg_gather_fp_quantized_nax,
     kg_gather_quantized_qmm,
+    kg_gather_quantized_qmv_bf16,
     kg_gather_quantized_qmm_nax,
     kg_gather_quantized_qmm_f32,
     kg_gather_quantized_qmv_f32,
@@ -90,9 +93,24 @@ pub const UnitId = enum {
     kg_ops_steel_gemm_f32_nax,
     kg_ops_steel_gemm_splitk_f32_nax,
     kg_ops_gemv_f32,
+    kg_ops_steel_gemm_bf16,
+    kg_ops_steel_gemm_bf16_nax,
+    kg_ops_steel_gemm_splitk_bf16_nax,
+    kg_ops_steel_gemm_thin_bf16_nax,
+    kg_ops_gemv_bf16,
+    kg_ops_steel_gemm_f16,
+    kg_ops_steel_gemm_f16_nax,
+    kg_ops_steel_gemm_splitk_f16_nax,
+    kg_ops_steel_gemm_thin_f16_nax,
+    kg_ops_gemv_f16,
+    kg_ops_dot,
     kg_ops_rope_mlx,
     kg_ops_sdpa_vector_bf16,
-    kg_ops_steel_attn_nax_bf16,
+    kg_elem_unary_mlx,
+    kg_elem_mlx_binary_float,
+    kg_elem_mlx_binary_int,
+    kg_elem_mlx_binary_cmp,
+    kg_ops_steel_attention_nax_bf16,
 };
 
 pub const HeaderInput = kg_llm.HeaderInput;
@@ -486,6 +504,13 @@ pub const static_units = [_]Unit{
         .metal_std = .metal3_2,
     },
     .{
+        .id = .kg_gather_quantized_qmv_bf16,
+        .name = "qs_mlx_quantized_qmv_bf16.metal",
+        .source = kg_gather_msl.qs_mlx_quantized_qmv_bf16,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal3_2,
+    },
+    .{
         .id = .kg_gather_quantized_qmm_nax,
         .name = "qs_mlx_quantized_qmm_nax.metal",
         .source = kg_gather_msl.qs_mlx_quantized_qmm_nax,
@@ -563,6 +588,83 @@ pub const static_units = [_]Unit{
         .metal_std = .metal3_2,
     },
     .{
+        .id = .kg_ops_steel_gemm_bf16,
+        .name = "qs_mlx_steel_gemm_bf16.metal",
+        .source = kg_ops_steel_msl.qs_mlx_steel_gemm_bf16,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_ops_steel_gemm_bf16_nax,
+        .name = "qs_mlx_steel_gemm_bf16_nax.metal",
+        .source = kg_ops_steel_msl.qs_mlx_steel_gemm_bf16_nax,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal4_0,
+    },
+    .{
+        .id = .kg_ops_steel_gemm_splitk_bf16_nax,
+        .name = "qs_mlx_steel_gemm_splitk_bf16_nax.metal",
+        .source = kg_ops_steel_msl.qs_mlx_steel_gemm_splitk_bf16_nax,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal4_0,
+    },
+    .{
+        .id = .kg_ops_steel_gemm_thin_bf16_nax,
+        .name = "qs_mlx_steel_gemm_thin_bf16_nax.metal",
+        .source = kg_ops_steel_msl.qs_mlx_steel_gemm_thin_bf16_nax,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal4_0,
+    },
+    .{
+        .id = .kg_ops_gemv_bf16,
+        .name = "qs_mlx_gemv_bf16.metal",
+        .source = kg_ops_steel_msl.qs_mlx_gemv_bf16,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_ops_steel_gemm_f16,
+        .name = "qs_mlx_steel_gemm_f16.metal",
+        .source = kg_ops_steel_msl.qs_mlx_steel_gemm_f16,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_ops_steel_gemm_f16_nax,
+        .name = "qs_mlx_steel_gemm_f16_nax.metal",
+        .source = kg_ops_steel_msl.qs_mlx_steel_gemm_f16_nax,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal4_0,
+    },
+    .{
+        .id = .kg_ops_steel_gemm_splitk_f16_nax,
+        .name = "qs_mlx_steel_gemm_splitk_f16_nax.metal",
+        .source = kg_ops_steel_msl.qs_mlx_steel_gemm_splitk_f16_nax,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal4_0,
+    },
+    .{
+        .id = .kg_ops_steel_gemm_thin_f16_nax,
+        .name = "qs_mlx_steel_gemm_thin_f16_nax.metal",
+        .source = kg_ops_steel_msl.qs_mlx_steel_gemm_thin_f16_nax,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal4_0,
+    },
+    .{
+        .id = .kg_ops_gemv_f16,
+        .name = "qs_mlx_gemv_f16.metal",
+        .source = kg_ops_steel_msl.qs_mlx_gemv_f16,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_ops_dot,
+        .name = "qs_mlx_dot.metal",
+        .source = kg_ops_steel_msl.qs_mlx_dot,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal3_2,
+    },
+    .{
         .id = .kg_ops_rope_mlx,
         .name = "qs_mlx_rope.metal",
         .source = kg_ops_steel_msl.qs_mlx_rope,
@@ -577,10 +679,38 @@ pub const static_units = [_]Unit{
         .metal_std = .metal3_2,
     },
     .{
-        .id = .kg_ops_steel_attn_nax_bf16,
-        .name = "qs_mlx_steel_attn_nax_bf16.metal",
-        .source = kg_ops_steel_msl.qs_mlx_steel_attn_nax_bf16,
-        .modes = &.{ .precise, .fast, .mlx_stock },
+        .id = .kg_elem_unary_mlx,
+        .name = "qs_mlx_unary.metal",
+        .source = kg_elem_stock_msl.qs_mlx_unary,
+        .modes = &.{ .mlx_safe, .mlx_stock },
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_elem_mlx_binary_float,
+        .name = "qs_mlx_binary_float.metal",
+        .source = kg_elem_mlx_msl.qs_mlx_binary_float,
+        .modes = &.{ .mlx_safe, .mlx_stock },
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_elem_mlx_binary_int,
+        .name = "qs_mlx_binary_int.metal",
+        .source = kg_elem_mlx_msl.qs_mlx_binary_int,
+        .modes = &.{ .mlx_safe, .mlx_stock },
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_elem_mlx_binary_cmp,
+        .name = "qs_mlx_binary_cmp.metal",
+        .source = kg_elem_mlx_msl.qs_mlx_binary_cmp,
+        .modes = &.{ .mlx_safe, .mlx_stock },
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_ops_steel_attention_nax_bf16,
+        .name = "qs_mlx_steel_attention_nax_bf16.metal",
+        .source = kg_ops_steel_msl.qs_mlx_steel_attention_nax_bf16,
+        .modes = &.{ .mlx_safe, .mlx_stock },
         .metal_std = .metal4_0,
     },
 };

@@ -468,6 +468,8 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(map_id_path);
     const map_sc_path = try std.fs.path.join(allocator, &.{ dev_dir_path, "smoke_map_scaled_metal.metal" });
     defer allocator.free(map_sc_path);
+    const map_typed_path = try std.fs.path.join(allocator, &.{ dev_dir_path, "smoke_map_typed_smem_tidx_metal.metal" });
+    defer allocator.free(map_typed_path);
     const rope_empty_path = try std.fs.path.join(allocator, &.{ dev_dir_path, "smoke_rope_empty_metal.metal" });
     defer allocator.free(rope_empty_path);
 
@@ -477,6 +479,7 @@ pub fn main(init: std.process.Init) !void {
 
     const map_id_mode = try mathModeForGraphId("smoke_map_identity");
     const map_sc_mode = try mathModeForGraphId("smoke_map_scaled");
+    const map_typed_mode = try mathModeForGraphId("smoke_map_typed_smem_tidx");
     const rope_empty_mode = try mathModeForGraphId("smoke_rope_empty");
 
     const map_id_src = try cwd.readFileAlloc(io, map_id_path, allocator, .limited(4 * 1024 * 1024));
@@ -523,6 +526,8 @@ pub fn main(init: std.process.Init) !void {
         defer allocator.free(ll_map_mut);
         const ll_map_sc = try std.fs.path.join(allocator, &.{ work_dir, "zo_map_sc_nvptx.ll" });
         defer allocator.free(ll_map_sc);
+        const ll_map_typed = try std.fs.path.join(allocator, &.{ work_dir, "zo_map_typed_nvptx.ll" });
+        defer allocator.free(ll_map_typed);
         const ll_rope_gen = try std.fs.path.join(allocator, &.{ work_dir, "zo_rope_gen_nvptx.ll" });
         defer allocator.free(ll_rope_gen);
         const ll_rope_dir = try std.fs.path.join(allocator, &.{ work_dir, "zo_rope_dir_nvptx.ll" });
@@ -534,15 +539,32 @@ pub fn main(init: std.process.Init) !void {
         try compileNvptxIr(allocator, io, zig_exe, map_id_mode, p_map_dir, ll_map_dir);
         try compileNvptxIr(allocator, io, zig_exe, map_id_mode, p_map_mut, ll_map_mut);
         try compileNvptxIr(allocator, io, zig_exe, map_sc_mode, map_sc_path, ll_map_sc);
+        try compileNvptxIr(allocator, io, zig_exe, map_typed_mode, map_typed_path, ll_map_typed);
         try compileNvptxIr(allocator, io, zig_exe, rope_empty_mode, p_rope_gen, ll_rope_gen);
         try compileNvptxIr(allocator, io, zig_exe, rope_empty_mode, p_rope_dir, ll_rope_dir);
         try compileNvptxIr(allocator, io, zig_exe, rope_empty_mode, p_rope_mut, ll_rope_mut);
 
-        // Verify smoke_map_scaled emitted its real kernel symbol too.
-        const ir_sc = try cwd.readFileAlloc(io, ll_map_sc, allocator, .limited(4 * 1024 * 1024));
-        defer allocator.free(ir_sc);
-        const n_sc = try extractNormalizedFnAndAttrsIr(allocator, ir_sc, "qs_fus__smoke_map_scaled");
-        defer allocator.free(n_sc);
+        // Verify smoke_map_scaled and smoke_map_typed_smem_tidx emitted their real NVPTX kernel symbols
+        // (and all 9 typed shared globals compile cleanly on CUDA/NVPTX with align 16).
+        for ([_]struct { path: []const u8, sym: []const u8, check_typed: bool }{
+            .{ .path = ll_map_sc, .sym = "qs_fus__smoke_map_scaled", .check_typed = false },
+            .{ .path = ll_map_typed, .sym = "qs_fus__smoke_map_typed_smem_tidx", .check_typed = true },
+        }) |item| {
+            const ir_txt = try cwd.readFileAlloc(io, item.path, allocator, .limited(4 * 1024 * 1024));
+            defer allocator.free(ir_txt);
+            const norm = try extractNormalizedFnAndAttrsIr(allocator, ir_txt, item.sym);
+            defer allocator.free(norm);
+            if (item.check_typed) {
+                inline for (fusion.graphs.SMOKE_TYPED_SMEM_DECLS) |decl| {
+                    const sym_needle = "qs__tg_" ++ decl.name;
+                    if (std.mem.indexOf(u8, ir_txt, sym_needle) == null) {
+                        std.debug.print("[zero-overhead] FAIL (nvptx-typed-smem): missing shared global {s}\n", .{sym_needle});
+                        return error.MissingTypedSmemGlobal;
+                    }
+                }
+                std.debug.print("[zero-overhead] PASS (nvptx-typed-smem-tidx): all 9 SmemElemType shared globals compiled ({d} bytes)\n", .{norm.len});
+            }
+        }
 
         // Proof 1: MapCore (empty prologue/epilogue chains) == real MapCore direct baseline.
         {
@@ -591,12 +613,18 @@ pub fn main(init: std.process.Init) !void {
                 defer allocator.free(air_map_id);
                 const air_map_sc = try std.fs.path.join(allocator, &.{ work_dir, "smoke_map_scaled.air" });
                 defer allocator.free(air_map_sc);
+                const air_map_typed = try std.fs.path.join(allocator, &.{ work_dir, "smoke_map_typed_smem_tidx.air" });
+                defer allocator.free(air_map_typed);
+                const ll_map_typed_air = try std.fs.path.join(allocator, &.{ work_dir, "smoke_map_typed_smem_tidx.ll" });
+                defer allocator.free(ll_map_typed_air);
                 const air_rope = try std.fs.path.join(allocator, &.{ work_dir, "smoke_rope_empty.air" });
                 defer allocator.free(air_rope);
 
                 // AOT compile every `--device-msl` Metal row to `.air`.
                 try compileMetalAir(allocator, io, metal_bin, "metal3.2", map_id_mode, false, map_id_path, air_map_id);
                 try compileMetalAir(allocator, io, metal_bin, "metal3.2", map_sc_mode, false, map_sc_path, air_map_sc);
+                try compileMetalAir(allocator, io, metal_bin, "metal3.2", map_typed_mode, false, map_typed_path, air_map_typed);
+                try compileMetalAir(allocator, io, metal_bin, "metal3.2", map_typed_mode, true, map_typed_path, ll_map_typed_air);
                 try compileMetalAir(allocator, io, metal_bin, "metal3.2", rope_empty_mode, false, rope_empty_path, air_rope);
 
                 // Zero-overhead Metal AIR textual IR proofs (direct `metal -S -emit-llvm`, no `llvm-dis`).
@@ -610,8 +638,40 @@ pub fn main(init: std.process.Init) !void {
                 try compileMetalAir(allocator, io, metal_bin, "metal3.2", map_id_mode, true, p_map_dir, ll_map_dir);
                 try compileMetalAir(allocator, io, metal_bin, "metal3.2", map_id_mode, true, p_map_mut, ll_map_mut);
                 {
-                    const ir_g = try cwd.readFileAlloc(io, ll_map_gen, allocator, .limited(4 * 1024 * 1024));
-                    defer allocator.free(ir_g);
+                    var map_irs: [2][]u8 = undefined;
+                    const map_paths = [2][]const u8{ ll_map_typed_air, ll_map_gen };
+                    for (map_paths, 0..) |mp, i| {
+                        map_irs[i] = try cwd.readFileAlloc(io, mp, allocator, .limited(4 * 1024 * 1024));
+                    }
+                    defer allocator.free(map_irs[0]);
+                    defer allocator.free(map_irs[1]);
+                    {
+                        const ir_typed_air = map_irs[0];
+                        const n_typed_air = try extractNormalizedFnAndAttrsIr(allocator, ir_typed_air, "qs_fus__smoke_map_typed_smem_tidx");
+                        defer allocator.free(n_typed_air);
+                        if (std.mem.indexOf(u8, ir_typed_air, "air.thread_index_in_threadgroup") == null) {
+                            std.debug.print("[zero-overhead] FAIL (metal-air-typed-smem-tidx): missing air.thread_index_in_threadgroup\n", .{});
+                            return error.MissingMetalTidxAttr;
+                        }
+                        if (std.mem.indexOf(u8, n_typed_air, "alloca ") != null) {
+                            std.debug.print("[zero-overhead] FAIL (metal-air-typed-smem-tidx): unexpected alloca in Metal AIR\n", .{});
+                            return error.UnexpectedAllocaInMetalAir;
+                        }
+                        inline for (fusion.graphs.SMOKE_TYPED_SMEM_DECLS) |decl| {
+                            const sym_needle = "qs__tg_" ++ decl.name;
+                            const line_pos = std.mem.indexOf(u8, ir_typed_air, sym_needle) orelse {
+                                std.debug.print("[zero-overhead] FAIL (metal-air-typed-smem-tidx): missing {s}\n", .{sym_needle});
+                                return error.MissingTypedSmemGlobal;
+                            };
+                            const line_end = std.mem.indexOfScalarPos(u8, ir_typed_air, line_pos, '\n') orelse ir_typed_air.len;
+                            if (std.mem.indexOf(u8, ir_typed_air[line_pos..line_end], "align 16") == null) {
+                                std.debug.print("[zero-overhead] FAIL (metal-air-typed-smem-tidx): {s} missing align 16\n", .{sym_needle});
+                                return error.MissingAlign16OnTypedSmem;
+                            }
+                        }
+                        std.debug.print("[zero-overhead] PASS (metal-air-typed-smem-tidx): all 9 SmemElemType addrspace(3) globals align 16 + tidx + 0 allocas ({d} bytes)\n", .{n_typed_air.len});
+                    }
+                    const ir_g = map_irs[1];
                     const ir_d = try cwd.readFileAlloc(io, ll_map_dir, allocator, .limited(4 * 1024 * 1024));
                     defer allocator.free(ir_d);
                     const ir_m = try cwd.readFileAlloc(io, ll_map_mut, allocator, .limited(4 * 1024 * 1024));

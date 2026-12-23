@@ -812,21 +812,25 @@ pub fn dispatchPagedGqaAttention(
     try enc.launchThreadgroups(ticket, .{ v.dims.SQ, v.dims.HQ, v.dims.B }, .{ 32, 1, 1 });
 }
 
-const kv_kernel_ids: []const u64 = blk: {
+fn contractKernelIds(comptime route_table: anytype) []const u64 {
     @setEvalBranchQuota(100_000);
     var ids: []const u64 = &.{};
-    for (.{
-        kv_cow_copy_contract.kernels,
-        paged_append_contract.kernels,
-        rope_paged_kv_contract.kernels,
-        paged_gqa_attn_contract.kernels,
-    }) |route_table| {
-        for (std.enums.values(MetalOnlyRoute)) |route| {
-            ids = ids ++ op_contract.comptimeKernelIds(route_table.get(route));
-        }
+    for (std.enums.values(MetalOnlyRoute)) |route| {
+        ids = ids ++ op_contract.comptimeKernelIds(route_table.get(route));
     }
-    break :blk ids;
-};
+    return ids;
+}
+
+const kv_cow_copy_kernel_ids = contractKernelIds(kv_cow_copy_contract.kernels);
+const paged_append_kernel_ids = contractKernelIds(paged_append_contract.kernels);
+const rope_paged_kv_kernel_ids = contractKernelIds(rope_paged_kv_contract.kernels);
+const paged_gqa_attn_kernel_ids = contractKernelIds(paged_gqa_attn_contract.kernels);
+
+const kv_kernel_ids: []const u64 =
+    kv_cow_copy_kernel_ids ++
+    paged_append_kernel_ids ++
+    rope_paged_kv_kernel_ids ++
+    paged_gqa_attn_kernel_ids;
 
 /// Returns `true` when `kernel_id` matches any ledger-governed KV kernel owned by this module.
 /// Derived once at comptime from the four `op_contract` kernel tables above (zero runtime hashing
@@ -837,6 +841,37 @@ pub fn isKvKernelId(kernel_id: u64) bool {
         if (kernel_id == id) return true;
     }
     return false;
+}
+
+pub const KvTableRole = enum(u8) {
+    block_tables,
+    slot_mapping,
+    seq_lens,
+};
+
+/// Returns which ledger-owned KV table role (`block_tables`, `slot_mapping`, `seq_lens`) is bound
+/// at `(kernel_id, slot)`, or `null` for any other kernel or buffer slot (`#225` Lane B).
+/// Derived at comptime from the kernel contracts and argument slot enums above.
+pub fn kvTableRoleForBinding(kernel_id: u64, slot: u8) ?KvTableRole {
+    if (kernel_id == 0) return null;
+    inline for (paged_append_kernel_ids) |id| {
+        if (kernel_id == id) {
+            return if (slot == @backingInt(PagedAppendArg.slot_mapping)) .slot_mapping else null;
+        }
+    }
+    inline for (rope_paged_kv_kernel_ids) |id| {
+        if (kernel_id == id) {
+            return if (slot == @backingInt(RopePagedKvArg.slot_mapping)) .slot_mapping else null;
+        }
+    }
+    inline for (paged_gqa_attn_kernel_ids) |id| {
+        if (kernel_id == id) {
+            if (slot == @backingInt(PagedGqaAttnArg.block_tables)) return .block_tables;
+            if (slot == @backingInt(PagedGqaAttnArg.seq_lens)) return .seq_lens;
+            return null;
+        }
+    }
+    return null;
 }
 
 /// Test-only GPU verification of the Metal kernel defensive bounds guards inside `src/kv/kernels.zig`:

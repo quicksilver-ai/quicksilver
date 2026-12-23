@@ -23,7 +23,7 @@ pub var test_post_exchange_hook: ?*const fn (from: []const u8, to: []const u8) a
 pub var test_post_move_hook: ?*const fn (from: []const u8, to: []const u8) anyerror!void = null;
 pub var test_post_delete_hook: ?*const fn (path: []const u8) anyerror!void = null;
 
-fn checkpoint(point: []const u8) !void {
+pub fn checkpoint(point: []const u8) !void {
     const root = @import("root");
     if (@hasDecl(root, "inject")) try root.inject(point);
 }
@@ -1571,6 +1571,7 @@ pub const Generation = struct {
         });
         defer hdir.close();
 
+        try checkpoint("enospc:clean");
         try trashSlot(a, cfg.anchor_fd, cfg.live_rel, hdir.fd);
         sweepTrashBestEffort(a, hdir.fd);
     }

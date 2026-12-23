@@ -1,7 +1,7 @@
 // Copyright © 2023-2024 Apple Inc.
 // Instantiation macros from MLX v0.33.0 kernels/quantized_nax.metal (MIT), verbatim; the kernel bodies
-// come from the vendored wheel headers. bf16 affine quantized_matmul, transpose=true: 8-bit matrices, and
-// 6 to 16 rows at 6 and 8 bits (#579).
+// come from the vendored wheel headers. bfloat16 affine quantized_matmul NAX kernels
+// (qmm_t_nax incl. staged wm=4,wn=1, qmm_t_nax_splitk staged, qmm_n_nax, and qmv_nax) for Metal 4.0 (#579, #1358).
 
 // clang-format off
 #include "mlx/backend/metal/kernels/utils.h"
@@ -37,19 +37,29 @@
       8,                                                                            \
       32)
 
-instantiate_qmv_nax(bfloat16_t, 64, 6)
-instantiate_qmv_nax(bfloat16_t, 64, 8)
-instantiate_qmv_nax(bfloat16_t, 128, 6)
-instantiate_qmv_nax(bfloat16_t, 128, 8)
+// Stock MLX 0.33.0 non-batched bfloat16 NAX kernels (quantized_nax.metal:44-101).
+#define qs_qmm_bf16_nax(group_size, bits)                                                       \
+  instantiate_qmm(affine_qmm_t_nax, bfloat16_t, group_size, bits, 0, 0, 32, 64, 2, 2)           \
+  instantiate_qmm(affine_qmm_t_nax, bfloat16_t, group_size, bits, 1, 0, 32, 64, 2, 2)           \
+  instantiate_qmm(affine_qmm_t_nax, bfloat16_t, group_size, bits, 0, 0, 64, 64, 2, 2)           \
+  instantiate_qmm(affine_qmm_t_nax, bfloat16_t, group_size, bits, 1, 0, 64, 64, 2, 2)           \
+  instantiate_qmm(affine_qmm_t_nax, bfloat16_t, group_size, bits, 1, 0, 64, 64, 4, 1)           \
+  instantiate_qmm(affine_qmm_t_nax_splitk, bfloat16_t, group_size, bits, 1, 0, 64, 64, 4, 1)    \
+  instantiate_qmm(affine_qmm_n_nax, bfloat16_t, group_size, bits, 0, 0, 64, 64, 2, 2)
 
-// Non-batched kernels qmm_nax and qmm_splitk_nax pick for bf16 (quantized.cpp:1027-1132, 1557-1712).
-#define qs_qmm_nax(type, group_size, bits)                                              \
-  instantiate_qmm(affine_qmm_t_nax, type, group_size, bits, 0, 0, 32, 64, 2, 2)         \
-  instantiate_qmm(affine_qmm_t_nax, type, group_size, bits, 1, 0, 32, 64, 2, 2)         \
-  instantiate_qmm(affine_qmm_t_nax, type, group_size, bits, 0, 0, 64, 64, 2, 2)         \
-  instantiate_qmm(affine_qmm_t_nax, type, group_size, bits, 1, 0, 64, 64, 2, 2)         \
-  instantiate_qmm(affine_qmm_t_nax, type, group_size, bits, 1, 0, 64, 64, 4, 1)         \
-  instantiate_qmm(affine_qmm_t_nax_splitk, type, group_size, bits, 1, 0, 64, 64, 4, 1)
+#define qs_qmm_bf16_nax_all_bits(group_size)     \
+  qs_qmm_bf16_nax(group_size, 2)                 \
+  qs_qmm_bf16_nax(group_size, 3)                 \
+  qs_qmm_bf16_nax(group_size, 4)                 \
+  qs_qmm_bf16_nax(group_size, 5)                 \
+  qs_qmm_bf16_nax(group_size, 6)                 \
+  qs_qmm_bf16_nax(group_size, 8)                 \
+  instantiate_qmv_nax(bfloat16_t, group_size, 3) \
+  instantiate_qmv_nax(bfloat16_t, group_size, 4) \
+  instantiate_qmv_nax(bfloat16_t, group_size, 5) \
+  instantiate_qmv_nax(bfloat16_t, group_size, 6) \
+  instantiate_qmv_nax(bfloat16_t, group_size, 8)
 
-qs_qmm_nax(bfloat16_t, 64, 8)
-qs_qmm_nax(bfloat16_t, 128, 8) // clang-format on
+qs_qmm_bf16_nax_all_bits(32)
+qs_qmm_bf16_nax_all_bits(64)
+qs_qmm_bf16_nax_all_bits(128) // clang-format on

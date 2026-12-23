@@ -202,13 +202,13 @@ test "git-meta #1: archive with nested .GIT/hooks and .git/objects dylib strips 
     var lock = try fetcher.installDepWithOptions(alloc, io, &dep, "cpu", .{
         .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" },
         .store_root = store_root,
-        .defer_wiring = false,
     });
     defer lock.deinit(alloc);
 
     const installed = try std.fmt.allocPrint(alloc, "{s}/backends/arc_pkg", .{store_root});
     defer alloc.free(installed);
     try assertNoGitMetadataInTree(alloc, installed);
+    try fetcher.runtimeLibrariesEntries(alloc, store_root, &.{lock}, "macos", io, null);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "store/backends/libqs_backend_x.dylib", .{}));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "store/backends/libqs_backend_x.so", .{}));
 }
@@ -694,13 +694,13 @@ test "git-meta #9: build_cmd writing x/.git/objects/lib.dylib is stripped before
         .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" },
         .store_root = store_root,
         .run_builds = true,
-        .defer_wiring = false,
     });
     defer lock.deinit(alloc);
 
     const installed = try std.fmt.allocPrint(alloc, "{s}/kernels/build_git_pkg", .{store_root});
     defer alloc.free(installed);
     try assertNoGitMetadataInTree(alloc, installed);
+    try fetcher.runtimeLibrariesEntries(alloc, store_root, &.{lock}, "macos", io, null);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "store/plugins/libevil.dylib", .{}));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "store/plugins/libevil.so", .{}));
 }

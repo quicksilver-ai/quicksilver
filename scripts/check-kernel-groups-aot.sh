@@ -779,7 +779,7 @@ if [ "$MODE" = "metal" ]; then
         # MLX-order bf16 max/min/cummax kernel re-introduces runtime float->bfloat fptrunc on NaN
         # (which yields 0x7FFF on pre-native-BF16 Paravirtual GPUs instead of Stock MLX's 0x7FC0).
         case "$(basename "$KSRC")" in
-            qs_elem_unary_binary.qk.hpp|qs_elem_reduce_tile.qk.hpp|qs_ops_norm_reduce.qk.hpp)
+            qs_elem_reduce_tile.qk.hpp|qs_ops_norm_reduce.qk.hpp)
                 LL_FILE="${TMP_DIR}/${KTAG}_${KMM}.ll"
                 metal_mm_flags_for_mode "$KMM"
                 "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" \
@@ -809,15 +809,9 @@ def collect_ir(root):
     return "\n".join(out)
 
 # Per-kernel AIR invariants:
-# - Binary bf16 max/min (ops 5 & 6): native bfloat `fcmp ogt bfloat` AND `fcmp olt bfloat`
-#   present independently (each op checked separately, so reverting either op 5 or op 6 fails)
-#   plus capped `fptrunc ... to bfloat` (only non-max/min arithmetic ops cast from float).
 # - Reduce bf16 max/min & cummax: literal `0xR7FC0`/`32704` per max/min branch plus capped fptrunc.
+# (Binary bf16 max/min now run verbatim Stock MLX kernels in qs_mlx_binary_float.metal, #1362.)
 rules = {
-    "qs_elem_unary_binary.qk.hpp": [
-        ("qs_bin_bf16", {"ogt": 1, "olt": 1, "max_fp": 4}),
-        ("qs_bin_bf16_bcast_v8", {"ogt": 2, "olt": 2, "max_fp": 7}),
-    ],
     "qs_elem_reduce_tile.qk.hpp": [
         ("qs_cum_axis_bf16", {"qnan": 1, "max_fp": 4}),
     ],
