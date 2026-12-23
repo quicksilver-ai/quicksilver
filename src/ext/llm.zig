@@ -2451,7 +2451,10 @@ test "ext.llm: resolveGroupMathMode delegates to metal_units.llmUnitMathMode" {
 }
 
 test "ext.llm: every dispatched kernel literal matches quickgroup-llm or quickgroup-elem entries" {
-    const src: [:0]const u8 = @embedFile("llm.zig");
+    const sources = [_]struct { label: []const u8, src: [:0]const u8 }{
+        .{ .label = "ext/llm.zig", .src = @embedFile("llm.zig") },
+        .{ .label = "kv/kernels.zig", .src = @embedFile("../kv/kernels.zig") },
+    };
     var known = std.StringHashMap(void).init(std.testing.allocator);
     defer known.deinit();
     for (kg_llm.CORE_ENTRIES) |e| try known.put(e, {});
@@ -2461,30 +2464,32 @@ test "ext.llm: every dispatched kernel literal matches quickgroup-llm or quickgr
     var dispatched = std.StringHashMap(void).init(std.testing.allocator);
     defer dispatched.deinit();
     const prefix = "qs" ++ "_";
-    var tok = std.zig.Tokenizer.init(src);
-    while (true) {
-        const t = tok.next();
-        if (t.tag == .eof) break;
-        if (t.tag != .string_literal) continue;
-        const raw = src[t.loc.start..t.loc.end];
-        if (raw.len < 2 + prefix.len) continue;
-        const inner = raw[1 .. raw.len - 1];
-        if (!std.mem.startsWith(u8, inner, prefix)) continue;
-        if (!known.contains(inner)) {
-            std.debug.print("ext/llm.zig: unknown kernel literal '{s}'\n", .{inner});
-            return error.UnknownKernelLiteral;
+    for (sources) |item| {
+        var tok = std.zig.Tokenizer.init(item.src);
+        while (true) {
+            const t = tok.next();
+            if (t.tag == .eof) break;
+            if (t.tag != .string_literal) continue;
+            const raw = item.src[t.loc.start..t.loc.end];
+            if (raw.len < 2 + prefix.len) continue;
+            const inner = raw[1 .. raw.len - 1];
+            if (!std.mem.startsWith(u8, inner, prefix)) continue;
+            if (!known.contains(inner)) {
+                std.debug.print("{s}: unknown kernel literal '{s}'\n", .{ item.label, inner });
+                return error.UnknownKernelLiteral;
+            }
+            try dispatched.put(inner, {});
         }
-        try dispatched.put(inner, {});
     }
     for (kg_llm.CORE_ENTRIES) |e| {
         if (!dispatched.contains(e)) {
-            std.debug.print("ext/llm.zig: unused quickgroup-llm core entry '{s}'\n", .{e});
+            std.debug.print("ext/llm.zig+kv/kernels.zig: unused quickgroup-llm core entry '{s}'\n", .{e});
             return error.UnusedKernelEntry;
         }
     }
     for (kg_llm.TRANSCENDENTAL_ENTRIES) |e| {
         if (!dispatched.contains(e)) {
-            std.debug.print("ext/llm.zig: unused quickgroup-llm transcendental entry '{s}'\n", .{e});
+            std.debug.print("ext/llm.zig+kv/kernels.zig: unused quickgroup-llm transcendental entry '{s}'\n", .{e});
             return error.UnusedKernelEntry;
         }
     }

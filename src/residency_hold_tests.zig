@@ -5168,7 +5168,7 @@ test "encoder: commitAsync post-promotion failure retires CmdState so phase is n
         defer std.heap.c_allocator.destroy(raw_cb);
 
         try std.testing.expectError(Error.CommandBufferCommitFailed, step.submit());
-        try std.testing.expectEqual(@as(?qs.encoder.Phase, null), step.cmd.phase());
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, null), step.phase());
         try step.finish();
         try std.testing.expectEqual(@as(u32, 0), FakeBackend.g_cmd_waits.load(.acquire));
     }
@@ -5292,7 +5292,21 @@ test "#225 Part 3: Step KV lease normal submit+wait, finish-without-wait, duplic
     });
     defer ledger.deinit();
 
-    const seq = try ledger.open();
+    var pool = try qs.kv.KvPool.init(alloc, &env1.ctx, &ledger, .{
+        .num_layers = 2,
+        .num_kv_heads = 2,
+        .head_dim = 16,
+    });
+    defer pool.deinit();
+
+    // A second KvPool on a different Context/queue MUST fail closed at init with WrongQueue.
+    try std.testing.expectError(qs.kv.Error.WrongQueue, qs.kv.KvPool.init(alloc, &env2.ctx, &ledger, .{
+        .num_layers = 2,
+        .num_kv_heads = 2,
+        .head_dim = 16,
+    }));
+
+    const seq = try pool.open();
     const toks_a = [_]i32{ 10, 11, 12 };
     const toks_b = [_]i32{ 13, 14 };
 
@@ -5303,23 +5317,23 @@ test "#225 Part 3: Step KV lease normal submit+wait, finish-without-wait, duplic
         defer std.heap.c_allocator.destroy(raw_cb);
         defer step.deinit();
 
-        const view = try step.bindKv(&ledger, &.{.{ .seq = seq, .append = 3, .tokens = &toks_a }}, .{});
+        const lease = try step.bindKv(&pool, &.{.{ .seq = seq, .append = 3, .tokens = &toks_a }}, .{});
         try std.testing.expect(step.hasKvLease());
         try std.testing.expect(step.kvLeaseView() != null);
-        try std.testing.expectEqual(@as(i32, 3), view.seq_lens[0]);
+        try std.testing.expectEqual(@as(i32, 3), lease.view.seq_lens[0]);
         try std.testing.expectEqual(@as(u32, 1), ledger.stats().active_leases);
         try std.testing.expectEqual(@as(u32, 1), ledger.stats().pinned_pages);
 
         // Duplicate bind on same Step refuses with ActiveLease.
-        try std.testing.expectError(qs.kv.Error.ActiveLease, step.bindKv(&ledger, &.{.{ .seq = seq, .append = 1 }}, .{}));
+        try std.testing.expectError(qs.kv.Error.ActiveLease, step.bindKv(&pool, &.{.{ .seq = seq, .append = 1 }}, .{}));
 
-        // Second Context with a distinct queueId refuses with QueueMismatch.
+        // Second Context with a distinct queueId refuses with WrongQueue.
         {
             var other_step = try qs.llm.Step.begin(&env2.ctx, &arena2);
             const raw_cb2 = FakeBackend.g_last_cb.load(.acquire).?;
             defer std.heap.c_allocator.destroy(raw_cb2);
             defer other_step.deinit();
-            try std.testing.expectError(qs.kv.Error.WrongQueue, other_step.bindKv(&ledger, &.{.{ .seq = seq, .append = 1 }}, .{}));
+            try std.testing.expectError(qs.kv.Error.WrongQueue, other_step.bindKv(&pool, &.{.{ .seq = seq, .append = 1 }}, .{}));
         }
 
         try step.submit();
@@ -5343,7 +5357,7 @@ test "#225 Part 3: Step KV lease normal submit+wait, finish-without-wait, duplic
         const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(raw_cb);
 
-        _ = try step.bindKv(&ledger, &.{.{ .seq = seq, .append = 2, .tokens = &toks_b }}, .{});
+        _ = try step.bindKv(&pool, &.{.{ .seq = seq, .append = 2, .tokens = &toks_b }}, .{});
         try step.submit();
         FakeBackend.fireCb(raw_cb, 0);
         try step.finish();
@@ -5354,7 +5368,8 @@ test "#225 Part 3: Step KV lease normal submit+wait, finish-without-wait, duplic
         try std.testing.expectEqual(@as(u32, 5), try ledger.seqLen(seq));
     }
 
-    _ = try ledger.end(seq, 0, null);
+    _ = try pool.end(seq, 0, null);
+    try pool.close();
     try ledger.close();
 }
 
@@ -5378,8 +5393,15 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
     });
     defer ledger.deinit();
 
+    var pool = try qs.kv.KvPool.init(alloc, &env.ctx, &ledger, .{
+        .num_layers = 2,
+        .num_kv_heads = 2,
+        .head_dim = 16,
+    });
+    defer pool.deinit();
+
     // Seed a shared partial prefix page via radix donation + attachPrefix + rewind so COW is exercised on cancel.
-    const seq_a = try ledger.open();
+    const seq_a = try pool.open();
     const pfx = [_]i32{ 1, 2, 3, 4 };
     const t4 = [_]i32{ 21, 22, 23, 24 };
     const t3 = [_]i32{ 31, 32, 33 };
@@ -5390,19 +5412,19 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
         const raw_cb0 = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(raw_cb0);
         defer s0.deinit();
-        _ = try s0.bindKv(&ledger, &.{.{ .seq = seq_a, .append = 4, .tokens = &pfx }}, .{});
+        _ = try s0.bindKv(&pool, &.{.{ .seq = seq_a, .append = 4, .tokens = &pfx }}, .{});
         try s0.submit();
         FakeBackend.fireCb(raw_cb0, 0);
         _ = try s0.wait();
     }
     var donated: [1]u32 = undefined;
-    const end_a = try ledger.end(seq_a, 4, &donated);
+    const end_a = try pool.end(seq_a, 4, &donated);
     try std.testing.expectEqual(@as(u32, 1), end_a.donated_pages);
     const pfx_pid = donated[0];
 
-    const seq_b = try ledger.open();
-    try std.testing.expectEqual(@as(u32, 4), try ledger.attachPrefix(seq_b, &.{pfx_pid}, &pfx));
-    _ = try ledger.rewind(seq_b, 2);
+    const seq_b = try pool.open();
+    try std.testing.expectEqual(@as(u32, 4), try pool.attachPrefix(seq_b, &.{pfx_pid}, &pfx));
+    _ = try pool.rewind(seq_b, 2);
     const free_before = ledger.stats().free_pages;
 
     // Row 3a: Unsubmitted finish rolls back COW + tail pages and keeps seq_b live at len=2.
@@ -5411,8 +5433,8 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
         const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(raw_cb);
 
-        const view = try step.bindKv(&ledger, &.{.{ .seq = seq_b, .append = 4, .tokens = &t4 }}, .{});
-        try std.testing.expectEqual(@as(usize, 1), view.cow_copies.len);
+        const lease = try step.bindKv(&pool, &.{.{ .seq = seq_b, .append = 4, .tokens = &t4 }}, .{});
+        try std.testing.expectEqual(@as(usize, 1), lease.view.cow_copies.len);
         try std.testing.expect(ledger.stats().free_pages < free_before);
 
         try step.finish();
@@ -5432,9 +5454,9 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
         const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(raw_cb);
 
-        _ = try step.bindKv(&ledger, &.{.{ .seq = seq_b, .append = 4, .tokens = &t4 }}, .{});
+        _ = try step.bindKv(&pool, &.{.{ .seq = seq_b, .append = 4, .tokens = &t4 }}, .{});
         try std.testing.expectError(Error.CommandBufferCommitFailed, step.submit());
-        try std.testing.expectEqual(@as(?qs.encoder.Phase, null), step.cmd.phase());
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, null), step.phase());
 
         try step.finish();
         try std.testing.expect(!step.hasKvLease());
@@ -5450,7 +5472,7 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
         defer std.heap.c_allocator.destroy(raw_cb1);
         defer step1.deinit();
 
-        _ = try step1.bindKv(&ledger, &.{.{ .seq = seq_b, .append = 3, .tokens = &t3 }}, .{});
+        _ = try step1.bindKv(&pool, &.{.{ .seq = seq_b, .append = 3, .tokens = &t3 }}, .{});
         try std.testing.expect(step1.hasKvLease());
 
         // Trigger an op failure inside Step AFTER validation so `errdefer self.abortRecording()` runs:
@@ -5480,8 +5502,8 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
         defer std.heap.c_allocator.destroy(raw_cb2);
         defer step2.deinit();
 
-        const view2 = try step2.bindKv(&ledger, &.{.{ .seq = seq_b, .append = 1, .tokens = &t1 }}, .{});
-        try std.testing.expectEqual(@as(u32, 2), view2.entries[0].start_pos);
+        const lease2 = try step2.bindKv(&pool, &.{.{ .seq = seq_b, .append = 1, .tokens = &t1 }}, .{});
+        try std.testing.expectEqual(@as(u32, 2), lease2.view.entries[0].start_pos);
         try step2.submit();
         FakeBackend.fireCb(raw_cb2, 0);
         _ = try step2.wait();
@@ -5495,7 +5517,7 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
         defer std.heap.c_allocator.destroy(raw_cb);
         defer step.deinit();
 
-        _ = try step.bindKv(&ledger, &.{.{ .seq = seq_b, .append = 2, .tokens = &t2 }}, .{});
+        _ = try step.bindKv(&pool, &.{.{ .seq = seq_b, .append = 2, .tokens = &t2 }}, .{});
         try std.testing.expectError(Error.CommandBufferExecutionFailed, step.wait());
         try std.testing.expect(step.hasKvLease());
         try std.testing.expectEqual(@as(u32, 1), ledger.stats().active_leases);
@@ -5509,8 +5531,9 @@ test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1
         try std.testing.expectEqual(@as(u32, 5), try ledger.seqLen(seq_b));
     }
 
-    _ = try ledger.end(seq_b, 0, null);
+    _ = try pool.end(seq_b, 0, null);
     try ledger.releaseRadixPage(pfx_pid);
+    try pool.close();
     try ledger.close();
 }
 
@@ -5536,14 +5559,21 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
         });
         defer ledger.deinit();
 
-        const seq = try ledger.open();
+        var pool = try qs.kv.KvPool.init(alloc, &env.ctx, &ledger, .{
+            .num_layers = 2,
+            .num_kv_heads = 2,
+            .head_dim = 16,
+        });
+        defer pool.deinit();
+
+        const seq = try pool.open();
         var step = try qs.llm.Step.begin(&env.ctx, &arena);
         const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(raw_cb);
         defer step.deinit();
 
         const t3 = [_]i32{ 1, 2, 3 };
-        _ = try step.bindKv(&ledger, &.{.{ .seq = seq, .append = 3, .tokens = &t3 }}, .{});
+        _ = try step.bindKv(&pool, &.{.{ .seq = seq, .append = 3, .tokens = &t3 }}, .{});
         try step.submit();
         FakeBackend.g_fail_wait.store(true, .release);
         FakeBackend.fireCb(raw_cb, 1); // Terminal GPU error (status != -2), HoldContext is NOT faulted.
@@ -5556,8 +5586,9 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
         try std.testing.expectEqual(@as(u32, 0), ledger.stats().pinned_pages);
         try std.testing.expectEqual(qs.kv.SeqState.failed, try ledger.seqState(seq));
 
-        _ = try ledger.end(seq, 0, null);
+        _ = try pool.end(seq, 0, null);
         try std.testing.expectEqual(@as(u32, 8), ledger.stats().free_pages);
+        try pool.close();
         try ledger.close();
     }
 
@@ -5584,8 +5615,15 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
         });
         defer ledger.deinit();
 
-        const seq1 = try ledger.open();
-        const seq2 = try ledger.open();
+        var pool = try qs.kv.KvPool.init(alloc, &env.ctx, &ledger, .{
+            .num_layers = 2,
+            .num_kv_heads = 2,
+            .head_dim = 16,
+        });
+        defer pool.deinit();
+
+        const seq1 = try pool.open();
+        const seq2 = try pool.open();
 
         const t4a = [_]i32{ 1, 2, 3, 4 };
         const t4b = [_]i32{ 5, 6, 7, 8 };
@@ -5593,14 +5631,14 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
         const cb1 = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(cb1);
         defer step1.deinit();
-        _ = try step1.bindKv(&ledger, &.{.{ .seq = seq1, .append = 4, .tokens = &t4a }}, .{});
+        _ = try step1.bindKv(&pool, &.{.{ .seq = seq1, .append = 4, .tokens = &t4a }}, .{});
         try step1.submit();
 
         var step2 = try qs.llm.Step.begin(&env.ctx, &arena2);
         const cb2 = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(cb2);
         defer step2.deinit();
-        _ = try step2.bindKv(&ledger, &.{.{ .seq = seq2, .append = 4, .tokens = &t4b }}, .{});
+        _ = try step2.bindKv(&pool, &.{.{ .seq = seq2, .append = 4, .tokens = &t4b }}, .{});
         try step2.submit();
 
         const free_while_pinned = ledger.stats().free_pages;
@@ -5635,6 +5673,7 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
         try std.testing.expect(!step2.hasKvLease());
 
         // Close & deinit succeed cleanly without tripping active_leases assertion.
+        try pool.close();
         try ledger.close();
     }
 
@@ -5657,13 +5696,20 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
         });
         defer ledger.deinit();
 
-        const seq = try ledger.open();
+        var pool = try qs.kv.KvPool.init(alloc, &env.ctx, &ledger, .{
+            .num_layers = 2,
+            .num_kv_heads = 2,
+            .head_dim = 16,
+        });
+        defer pool.deinit();
+
+        const seq = try pool.open();
         var step = try qs.llm.Step.begin(&env.ctx, &arena);
         const cb = FakeBackend.g_last_cb.load(.acquire).?;
         defer std.heap.c_allocator.destroy(cb);
 
         const t4 = [_]i32{ 1, 2, 3, 4 };
-        _ = try step.bindKv(&ledger, &.{.{ .seq = seq, .append = 4, .tokens = &t4 }}, .{});
+        _ = try step.bindKv(&pool, &.{.{ .seq = seq, .append = 4, .tokens = &t4 }}, .{});
         try step.submit();
         FakeBackend.g_fail_wait.store(true, .release);
         FakeBackend.fireCb(cb, -2);
@@ -5673,6 +5719,7 @@ test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delay
         try std.testing.expect(ledger.isFaulted());
         try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
         try std.testing.expectEqual(@as(u32, 7), ledger.stats().free_pages); // Quarantined!
+        try pool.close();
         try ledger.close();
     }
 }
@@ -5697,14 +5744,21 @@ test "#225 Part 3: off-owner-thread Step.wait() and Step.finish() return Busy an
     });
     defer ledger.deinit();
 
-    const seq = try ledger.open();
+    var pool = try qs.kv.KvPool.init(alloc, &env.ctx, &ledger, .{
+        .num_layers = 2,
+        .num_kv_heads = 2,
+        .head_dim = 16,
+    });
+    defer pool.deinit();
+
+    const seq = try pool.open();
     var step = try qs.llm.Step.begin(&env.ctx, &arena);
     const cb = FakeBackend.g_last_cb.load(.acquire).?;
     defer std.heap.c_allocator.destroy(cb);
     defer step.deinit();
 
     const t2 = [_]i32{ 1, 2 };
-    _ = try step.bindKv(&ledger, &.{.{ .seq = seq, .append = 2, .tokens = &t2 }}, .{});
+    _ = try step.bindKv(&pool, &.{.{ .seq = seq, .append = 2, .tokens = &t2 }}, .{});
     try step.submit();
 
     const WrongThreadState = struct {
@@ -5729,7 +5783,7 @@ test "#225 Part 3: off-owner-thread Step.wait() and Step.finish() return Busy an
     try std.testing.expect(wt.finish_was_busy);
     // Neither call cleared kv_lease or retired the command buffer!
     try std.testing.expect(step.hasKvLease());
-    try std.testing.expectEqual(@as(?qs.encoder.Phase, .committed), step.cmd.phase());
+    try std.testing.expectEqual(@as(?qs.encoder.Phase, .committed), step.phase());
     try std.testing.expectEqual(@as(u32, 1), ledger.stats().active_leases);
 
     // Owner thread completes cleanly afterward.
@@ -5739,7 +5793,147 @@ test "#225 Part 3: off-owner-thread Step.wait() and Step.finish() return Busy an
     try std.testing.expectEqual(@as(u32, 2), try ledger.seqLen(seq));
     try step.finish();
 
-    _ = try ledger.end(seq, 0, null);
+    _ = try pool.end(seq, 0, null);
+    try pool.close();
+    try ledger.close();
+}
+
+test "#225 Lane A: KvPool close (P08), Phase 1 table-alloc rollback, Phase 2 CoW failure abort, and lease validation" {
+    const alloc = std.testing.allocator;
+    FakeBackend.reset();
+
+    var env: StepKvTestEnv = undefined;
+    try env.initInPlace(alloc);
+    defer env.deinit(alloc);
+    var arena = try env.ctx.createArena(65536);
+    defer arena.deinit();
+
+    var ledger = try qs.kv.Ledger.init(alloc, .{
+        .max_slots = 4,
+        .num_pages = 8,
+        .page_size = 4,
+        .bytes_per_page = try qs.kv.KvPool.bytesPerPage(.{
+            .num_layers = 2,
+            .num_kv_heads = 2,
+            .head_dim = 16,
+        }, 4),
+        .state_kinds = .attention_only,
+        .enforce_owner_thread = true,
+    });
+    defer ledger.deinit();
+
+    var pool = try qs.kv.KvPool.init(alloc, &env.ctx, &ledger, .{
+        .num_layers = 2,
+        .num_kv_heads = 2,
+        .head_dim = 16,
+    });
+    defer pool.deinit();
+
+    // Seed shared page for CoW testing.
+    const seq_a = try pool.open();
+    const pfx = [_]i32{ 10, 20, 30, 40 };
+    {
+        var s0 = try qs.llm.Step.begin(&env.ctx, &arena);
+        const cb0 = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb0);
+        defer s0.deinit();
+        const l0 = try s0.bindKv(&pool, &.{.{ .seq = seq_a, .append = 4, .tokens = &pfx }}, .{});
+        // P08: pool.close() MUST refuse while a lease is active.
+        try std.testing.expectError(qs.kv.Error.ActiveLease, pool.close());
+        // Out-of-range layer and mismatched lease id MUST fail closed.
+        const k_in = try arena.allocTensor(&.{ 4, 2, 16 }, .bfloat16);
+        const v_in = try arena.allocTensor(&.{ 4, 2, 16 }, .bfloat16);
+        try std.testing.expectError(Error.InvalidShape, s0.pagedAppend(l0, 2, k_in, v_in));
+        var bad_lease = l0;
+        bad_lease.id = l0.id + 99;
+        try std.testing.expectError(Error.InvalidShape, s0.pagedAppend(bad_lease, 0, k_in, v_in));
+        // Valid layer append + attention encode cleanly through KvPool.
+        try s0.pagedAppend(l0, 0, k_in, v_in);
+        const q_in = try arena.allocTensor(&.{ 1, 1, 4, 16 }, .bfloat16);
+        _ = try s0.pagedAttention(l0, 0, q_in, .{ .scale = 0.25 });
+        try s0.submit();
+        FakeBackend.fireCb(cb0, 0);
+        _ = try s0.wait();
+    }
+    var donated: [1]u32 = undefined;
+    _ = try pool.end(seq_a, 4, &donated);
+    const pfx_pid = donated[0];
+
+    const seq_b = try pool.open();
+    try std.testing.expectEqual(@as(u32, 4), try pool.attachPrefix(seq_b, &.{pfx_pid}, &pfx));
+    _ = try pool.rewind(seq_b, 2);
+    const free_before = ledger.stats().free_pages;
+
+    // Phase 1 rollback: table buffer allocation failure rolls back ledger lease cleanly & leaves Step .encoding.
+    {
+        var step = try qs.llm.Step.begin(&env.ctx, &arena);
+        const cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb);
+        defer step.deinit();
+
+        FakeBackend.g_fail_alloc.store(true, .release);
+        defer FakeBackend.g_fail_alloc.store(false, .release);
+
+        const t2 = [_]i32{ 50, 60 };
+        try std.testing.expectError(Error.OutOfMemory, step.bindKv(&pool, &.{.{ .seq = seq_b, .append = 2, .tokens = &t2 }}, .{}));
+        try std.testing.expect(!step.hasKvLease());
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, .encoding), step.phase());
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+        try std.testing.expectEqual(free_before, ledger.stats().free_pages);
+    }
+
+    // Phase 2 failure: CoW kernel compile failure aborts Step (phase == null) & rolls back COW + tail pages.
+    {
+        const FailCompile = struct {
+            fn compile(_: *anyopaque, _: hal.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) Error!hal.CompiledKernel {
+                return Error.PipelineCompileFailed;
+            }
+        };
+        const saved_compile = env.vt.kernelCompile;
+        env.vt.kernelCompile = FailCompile.compile;
+        defer env.vt.kernelCompile = saved_compile;
+
+        var step = try qs.llm.Step.begin(&env.ctx, &arena);
+        const cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb);
+        defer step.deinit();
+
+        const t3 = [_]i32{ 70, 80, 90 };
+        try std.testing.expectError(Error.PipelineCompileFailed, step.bindKv(&pool, &.{.{ .seq = seq_b, .append = 3, .tokens = &t3 }}, .{}));
+        try std.testing.expect(!step.hasKvLease());
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, null), step.phase());
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+        try std.testing.expectEqual(free_before, ledger.stats().free_pages);
+        try std.testing.expectEqual(qs.kv.SeqState.live, try ledger.seqState(seq_b));
+        try std.testing.expectEqual(@as(u32, 2), try ledger.seqLen(seq_b));
+    }
+
+    // Read-only lease refuses pagedAppend with M > 0.
+    {
+        var step = try qs.llm.Step.begin(&env.ctx, &arena);
+        const cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb);
+        defer step.deinit();
+
+        const ro_lease = try step.bindKv(&pool, &.{.{ .seq = seq_b, .append = 0 }}, .{});
+        const k_one = try arena.allocTensor(&.{ 1, 2, 16 }, .bfloat16);
+        const v_one = try arena.allocTensor(&.{ 1, 2, 16 }, .bfloat16);
+        try std.testing.expectError(Error.InvalidShape, step.pagedAppend(ro_lease, 0, k_one, v_one));
+        try step.finish();
+    }
+
+    // Closed KvPool refuses open() and bindKv().
+    _ = try pool.end(seq_b, 0, null);
+    try ledger.releaseRadixPage(pfx_pid);
+    try pool.close();
+    try std.testing.expectError(qs.kv.Error.InvalidState, pool.open());
+    {
+        var step = try qs.llm.Step.begin(&env.ctx, &arena);
+        const cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb);
+        defer step.deinit();
+        try std.testing.expectError(qs.kv.Error.InvalidState, step.bindKv(&pool, &.{}, .{}));
+    }
     try ledger.close();
 }
 
