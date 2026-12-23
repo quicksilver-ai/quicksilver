@@ -893,6 +893,7 @@ pub const Manifest = struct {
     has_package_section: bool = false,
     has_explicit_name: bool = false,
     has_explicit_version: bool = false,
+    package_kind: ?DepKind = null,
     publishable: bool = true,
     description: ?[]u8 = null,
     license: ?[]u8 = null,
@@ -1051,7 +1052,12 @@ pub const Manifest = struct {
         m.has_package_section = explicit_pkg_map != null;
         const pkg_map: *const qsyaml.Map = if (explicit_pkg_map) |pm| blk_pm: {
             pm.expectOnly(&PACKAGE_KEYS, null) catch return error.InvalidManifest;
-            _ = pm.getOptionalString("kind", null) catch return error.InvalidManifest;
+            if (pm.getOptionalString("kind", null) catch return error.InvalidManifest) |pk| {
+                m.package_kind = if (std.mem.eql(u8, pk, "library") or std.mem.eql(u8, pk, "libraries"))
+                    .lib
+                else
+                    DepKind.fromString(pk);
+            }
             _ = pm.getOptionalString("header", null) catch return error.InvalidManifest;
             _ = pm.getOptionalString("language", null) catch return error.InvalidManifest;
             _ = pm.getOptionalString("cli", null) catch return error.InvalidManifest;

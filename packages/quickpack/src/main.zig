@@ -271,6 +271,35 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         existing_lock.deinit();
     }
 
+    // When `--kind` was not specified on a `git`/`github` spec (excluding `backend:*`),
+    // inspect the fetched package's `package.kind` in a disposable staging dir before
+    // writing `quickpack.yaml` (#1399).
+    if (explicit_kind == null and !no_install and (dep.source == .git or dep.source == .github) and !std.mem.startsWith(u8, spec_str, "backend:")) {
+        const hist = fetcher.pkg_journal_cfg.history_rel;
+        var hdir = try fsopen.makeDirBeneath(allocator, fsopen.CWD, hist, .{ .source = .project, .max_bytes = 0 });
+        hdir.close();
+        const probe_root = try activation.temporary(allocator, hist);
+        defer allocator.free(probe_root);
+        defer fsopen.deleteRelTreeBestEffort(allocator, probe_root);
+        var probed_entry = try fetcher.installDepWithOptions(allocator, io, &dep, "default", .{
+            .allow_resolution = true,
+            .store_root = probe_root,
+            .run_builds = false,
+            .enforce_approval = false,
+            .target_triple = .{ .backend = "default", .os = "linux", .arch = "x86_64" },
+            .tool_env = ctx.cli_env.toolEnv(),
+            .home_env = ctx.cli_env.homeEnv(),
+        });
+        defer probed_entry.deinit(allocator);
+        const probed_pkg = try store.packagePath(allocator, probe_root, dep.kind, dep.name);
+        defer allocator.free(probed_pkg);
+        var pm_opt = try dep_manifest.loadDepManifestAt(allocator, io, probed_pkg);
+        defer if (pm_opt) |*pm| pm.deinit();
+        if (pm_opt) |*pm| {
+            if (pm.package_kind) |declared_kind| dep.kind = declared_kind;
+        }
+    }
+
     const dep_name = try allocator.dupe(u8, dep.name);
     defer allocator.free(dep_name);
 
