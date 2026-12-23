@@ -8,7 +8,6 @@ kind	id	device	remover
 gpu_test	gpu_tests.sdpa.test.gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, affine + null weight/bias) bit-exact vs Stock MLX 0.33.0	M5	#667
 gpu_test	gpu_tests.sdpa.test.gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_{1,2}_bf16) bit-exact vs Stock MLX 0.33.0	M5	#667
 gpu_test	gpu_tests.mlx_compat.test.gpu: #667 qs_elem_slice4b threefry_gen normal (mlx_random_normal) exact vs Stock MLX 0.33.0	M5	#667
-gpu_test	gpu_tests.codec_edge_red.test.gpu: #922 PR R D02 red-first: mlx_from_fp8(0xFF) diverges from stock MLX 0.33.0 +qNaN	M5	#922
 gpu_test	gpu_tests.codec_edge_red.test.gpu: #922 PR R P1/D14/D16 red-first: mlx_qqmm MXFP4 e8m0=0,1,2 FTZ and chooseE8M0 round-up	M5	#922
 gpu_test	gpu_tests.codec_edge_red.test.gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU, and GeGLU vs stock MLX 0.33.0	M5	#922
 gpu_test	gpu_tests.matmul.test.gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + gather 0-ULP	M5	#667

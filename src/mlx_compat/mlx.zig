@@ -27,6 +27,7 @@ const qf = @import("quickformats");
 const kg_elem = @import("quickgroup_elem");
 pub const dtype_rules = @import("dtype_rules.zig");
 pub const array_format = @import("array_format.zig");
+pub const stock_route = @import("stock_route.zig");
 
 /// The one math order of the `mlx_*` ABI (#562): everything reached from this file runs stock
 /// MLX's order, whatever the process default (`QUICKSILVER_MATH_ORDER`, `qs_ext_set_math_order`).
@@ -717,6 +718,8 @@ const ActiveStream = struct {
     open_epoch: std.atomic.Value(u64) = .init(EPOCH_NONE),
     next_hold_token: u64 = 0,
     pending_dispatches: u32 = 0,
+    /// Elements of the distinct buffers bound by the open eager CB (`noteBindLocked`).
+    pending_elems: u64 = 0,
     cb_has_heavy_op: bool = false,
     cb_has_graph_replay: bool = false,
     prefill_early_kicked: bool = false,
@@ -752,6 +755,7 @@ const ActiveStream = struct {
         event: ext.Event,
         unretained_cb: bool,
         hold_ctx: *ext.HoldContext,
+        flush_policy: root.FlushPolicy,
     ) void {
         self.mu = std.c.PTHREAD_MUTEX_INITIALIZER;
         self.open_cv = std.c.PTHREAD_COND_INITIALIZER;
@@ -767,10 +771,11 @@ const ActiveStream = struct {
         self.open_epoch = .init(EPOCH_NONE);
         self.next_hold_token = 0;
         self.pending_dispatches = 0;
+        self.pending_elems = 0;
         self.cb_has_heavy_op = false;
         self.cb_has_graph_replay = false;
         self.prefill_early_kicked = false;
-        self.flush_policy = root.FlushPolicy.defaults;
+        self.flush_policy = flush_policy;
         self.wave_engine.enabled = false;
         self.wave_engine.reset();
         self.wave_engine.barrier_count = 0;
@@ -1179,6 +1184,7 @@ const ActiveStream = struct {
             .use_concurrent = use_concurrent,
         } });
         self.pending_dispatches = 0;
+        self.pending_elems = 0;
         self.cb_has_heavy_op = false;
         self.cb_has_graph_replay = false;
         self.wave_engine.enabled = barrierTrackingEnabled(use_concurrent);
@@ -1445,9 +1451,18 @@ const ActiveStream = struct {
         );
     }
 
+    /// Counts a box the open eager CB is about to bind, once per root buffer and CB, as stock's
+    /// `CommandEncoder::set_input_array` does. Call it before `markUsed` / `markWritten`.
+    inline fn noteBindLocked(self: *ActiveStream, box: *ArrayBox, ep: u64) void {
+        if (!self.flush_policy.usesMlxRule()) return;
+        if (box.rootBox().use_epochs[0].load(.monotonic) == ep) return;
+        self.pending_elems += box.meta().elemCount();
+    }
+
     inline fn shouldFlushEagerLocked(self: *const ActiveStream) bool {
         return self.flush_policy.shouldFlush(
             self.pending_dispatches,
+            self.pending_elems,
             self.cb_has_heavy_op,
             self.prefill_early_kicked,
             self.cb_has_graph_replay,
@@ -1536,6 +1551,7 @@ const ActiveStream = struct {
                 self.clearOpenSlotLocked();
                 const was_heavy = self.cb_has_heavy_op;
                 self.pending_dispatches = 0;
+                self.pending_elems = 0;
                 self.cb_has_heavy_op = false;
                 self.cb_has_graph_replay = false;
                 if (was_heavy) {
@@ -1766,6 +1782,14 @@ const ActiveStream = struct {
     }
 };
 
+/// MLX operations commit as stock MLX does.
+fn streamFlushPolicy(dev: root.Device) root.FlushPolicy {
+    return switch (dev.info.skuTier()) {
+        .max, .ultra => .forChip(true),
+        .base, .pro => .forChip(false),
+    };
+}
+
 const Runtime = struct {
     ctx: root.Context,
     pool: *root.pool.SlabPool,
@@ -1799,6 +1823,7 @@ const Runtime = struct {
             stream_ev,
             self.ctx.dev.env.unretained_cb,
             self.ctx.holdContext(),
+            streamFlushPolicy(self.ctx.dev),
         );
         self.streams[0].owns_event = true;
         self.pool.setBackpressure(
@@ -3094,8 +3119,12 @@ fn encodeOpImpl(
     defer _ = std.c.pthread_mutex_unlock(&st.mu);
     try st.openEagerLocked();
     const ep = st.openEpochLocked();
-    for (inputs) |ib| ib.markUsed(ep);
+    for (inputs) |ib| {
+        st.noteBindLocked(ib, ep);
+        ib.markUsed(ep);
+    }
     for (eff_outputs) |ob| {
+        st.noteBindLocked(ob, ep);
         ob.markWritten(ep);
         if (work_elems_override == null and root.flush_policy.isHeavyOp(ob.meta().elemCount())) {
             st.cb_has_heavy_op = true;
@@ -3365,6 +3394,7 @@ fn encodeCustomOp(
     try st.openEagerLocked();
     const ep = st.openEpochLocked();
     for (inputs, 0..) |ib, idx| {
+        st.noteBindLocked(ib, ep);
         if (input_access.isWritten(idx)) {
             ib.markWritten(ep);
         } else {
@@ -3372,6 +3402,7 @@ fn encodeCustomOp(
         }
     }
     for (eff_outputs) |ob| {
+        st.noteBindLocked(ob, ep);
         ob.markWritten(ep);
         if (root.flush_policy.isHeavyOp(ob.meta().elemCount())) {
             st.cb_has_heavy_op = true;
@@ -4508,6 +4539,11 @@ pub fn elemBundle(fn_name_z: [:0]const u8, order: root.types.MathOrder, caller: 
     };
 }
 
+pub fn elemBundleForTest(fn_name_z: [:0]const u8) ext.Error!ext.KernelBundle {
+    if (comptime !@import("builtin").is_test) @compileError("elemBundleForTest is test-only");
+    return elemBundle(fn_name_z, abi_order, .native);
+}
+
 fn getElemPso(dev: ext.Device, cache: *ext.PipelineCache, fn_name_z: [:0]const u8) ext.Error!ext.Pipeline {
     return cache.getOrCompileBundle(dev, try elemBundle(fn_name_z, abi_order, abi_caller));
 }
@@ -5080,7 +5116,7 @@ pub fn qs_mlx_commit_residency() void {
 /// Adjust the primary GPU stream's eager CB dispatch threshold (`flush_policy.decode_dispatches`)
 /// at runtime (e.g. lifting from `48` to `512` during `B >= 2` eager warmup/drain rounds so
 /// 600-dispatch batched rounds are not fragmented into ~15 tiny command buffers).
-/// Passing `0` restores the default (`48`).
+/// Passing `0` or `48` restores the default: stock MLX's commit rule.
 /// Returns the previous threshold (or `48` without persisting if called before runtime init).
 pub fn setStreamCbDispatches(max_dispatches: u32) u32 {
     const rt = g_rt orelse return root.FlushPolicy.defaults.decode_dispatches;
@@ -5088,8 +5124,7 @@ pub fn setStreamCbDispatches(max_dispatches: u32) u32 {
     _ = std.c.pthread_mutex_lock(&st.mu);
     defer _ = std.c.pthread_mutex_unlock(&st.mu);
     const prev = st.flush_policy.decode_dispatches;
-    const next = st.flush_policy.withDecodeOverride(max_dispatches) catch unreachable;
-    st.flush_policy = next;
+    st.flush_policy = st.flush_policy.withDecodeOverride(max_dispatches) catch unreachable;
     return prev;
 }
 
@@ -10151,9 +10186,11 @@ fn runReduceAxis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, op:
         return 0;
     }
 
-    // Fast path via Lane 0C `ext.ops.reduceAxisWithScratch` (allocates scratch when Stock MLX
-    // `all_2pass` spreads Pass 1 across `128`/`4096` threadgroups).
-    if (op <= 4 and (work_dt == .bfloat16 or work_dt == .float32 or (work_dt == .int32 and op != 4))) {
+    // Fast path via Lane 0C `ext.ops.reduceAxisWithScratch` (allocates scratch when
+    // `stockMlxReducePlan` selects multi-threadgroup `all_2pass` or `col_2pass`, including bool `all`/`any`).
+    if ((op <= 4 and (work_dt == .bfloat16 or work_dt == .float32 or (work_dt == .int32 and op != 4))) or
+        ((op == 5 or op == 6) and work_dt == .bool_))
+    {
         const rop: ext.ops.ReduceOp = @enumFromInt(op);
         const ctx_r = getContext() catch return -1;
         const out_spec: OutputSpec = .{ .dims = out_dims[0..out_nd], .dt = work_dt };
@@ -10187,12 +10224,11 @@ fn runReduceAxis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, op:
     }
 
     const fn_name: [:0]const u8 = switch (work_dt) {
-        // Every valid (work_dt, op) combination for f32/bf16/i32 takes the `ext.ops.reduceAxis` fast path above.
-        .float32, .bfloat16, .int32 => unreachable,
+        // Every valid (work_dt, op) combination for f32/bf16/i32/bool takes `ext.ops.reduceAxisWithScratch` above.
+        .float32, .bfloat16, .int32, .bool_ => unreachable,
         .uint32 => "qs_reduce_axis_u32",
         .int64 => "qs_reduce_axis_i64",
         .uint64 => "qs_reduce_axis_u64",
-        .bool_ => "qs_reduce_axis_bool",
         else => return -1,
     };
     const params: QsReduceParams = .{ .outer = oai.outer, .axis_len = oai.axis_len, .inner = oai.inner, .op = op };
@@ -10448,6 +10484,94 @@ pub fn mlx_sum_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_n
     }
     if (axes_num == 1) return mlx_sum_axis(res, a, @intCast(normAxis(ap[0], nd).?), keepdims, s);
     if (axes_num == nd) return mlx_sum(res, a, keepdims, s);
+
+    // Collapse any contiguous reduced axes [lo..hi] in place without transposing so leading/middle
+    // contiguous multi-axis reductions preserve Stock MLX's column reduction order (zero copy).
+    var lo_ax: usize = nd;
+    var hi_ax: usize = 0;
+    for (0..nd) |d| if (reduced[d]) {
+        if (d < lo_ax) lo_ax = d;
+        if (d > hi_ax) hi_ax = d;
+    };
+    if (hi_ax - lo_ax + 1 == axes_num) {
+        var merged_len: i64 = 1;
+        for (lo_ax..hi_ax + 1) |d| merged_len *= src.meta().shape[d];
+        const merged_c = std.math.cast(c_int, merged_len) orelse return -1;
+        var flat_sh: [ext.types.MAX_DIMS]c_int = @splat(0);
+        var f_nd: usize = 0;
+        for (0..lo_ax) |d| {
+            flat_sh[f_nd] = @intCast(src.meta().shape[d]);
+            f_nd += 1;
+        }
+        flat_sh[f_nd] = merged_c;
+        f_nd += 1;
+        for (hi_ax + 1..nd) |d| {
+            flat_sh[f_nd] = @intCast(src.meta().shape[d]);
+            f_nd += 1;
+        }
+        var flat = mlx_array_new();
+        defer _ = mlx_array_free(flat);
+        if (mlx_reshape(&flat, a, &flat_sh, f_nd, s) != 0) return -1;
+        if (!keepdims) return mlx_sum_axis(res, flat, @intCast(lo_ax), false, s);
+        var summed = mlx_array_new();
+        defer _ = mlx_array_free(summed);
+        if (mlx_sum_axis(&summed, flat, @intCast(lo_ax), false, s) != 0) return -1;
+        var keep: [ext.types.MAX_DIMS]c_int = undefined;
+        for (0..nd) |d| keep[d] = if (reduced[d]) 1 else src.meta().shape[d];
+        return mlx_reshape(res, summed, &keep, nd, s);
+    }
+
+    // Match Stock MLX `row_reduce_looped` for `[R_outer, K, R_inner]` non-contiguous reductions
+    // where reduced axes split around a single contiguous kept block and `R_inner > 64` (zero copy).
+    if (reduced[nd - 1] and (src.meta().dtype == .float32 or src.meta().dtype == .bfloat16)) blk_nr: {
+        var k_lo: usize = nd;
+        var k_hi: usize = 0;
+        var k_cnt: usize = 0;
+        for (0..nd) |d| if (!reduced[d]) {
+            if (d < k_lo) k_lo = d;
+            if (d > k_hi) k_hi = d;
+            k_cnt += 1;
+        };
+        if (k_cnt == 0 or k_lo == 0 or k_hi + 1 >= nd or (k_hi - k_lo + 1) != k_cnt) break :blk_nr;
+        var r_outer: i64 = 1;
+        for (0..k_lo) |d| r_outer *= src.meta().shape[d];
+        var kept_len: i64 = 1;
+        for (k_lo..k_hi + 1) |d| kept_len *= src.meta().shape[d];
+        var r_inner: i64 = 1;
+        for (k_hi + 1..nd) |d| r_inner *= src.meta().shape[d];
+        if (r_outer <= 0 or kept_len <= 0 or r_inner <= 64) break :blk_nr;
+        const r_outer_c = std.math.cast(c_int, r_outer) orelse break :blk_nr;
+        const kept_c = std.math.cast(c_int, kept_len) orelse break :blk_nr;
+        const r_inner_c = std.math.cast(c_int, r_inner) orelse break :blk_nr;
+        if (std.math.cast(u32, kept_len * r_inner) == null) break :blk_nr;
+
+        const src_c = ensureContiguousBox(src) catch return -1;
+        defer src_c.release();
+        const sh3 = [_]i32{ r_outer_c, kept_c, r_inner_c };
+        const st_raw = src_c.gpuTensor() catch return -1;
+        const st3 = st_raw.reshape(&sh3) catch return -1;
+
+        var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
+        var out_nd: usize = 0;
+        if (keepdims) {
+            out_nd = nd;
+            for (0..nd) |d| out_dims[d] = if (reduced[d]) 1 else src.meta().shape[d];
+        } else {
+            for (k_lo..k_hi + 1) |d| {
+                out_dims[out_nd] = src.meta().shape[d];
+                out_nd += 1;
+            }
+        }
+        const RunnerNr = struct {
+            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor) ext.Error!void {
+                return ext.ops.mlx_abi.reduceRowLooped3d(ctx.dev, &ctx.pipelines, enc, st, outs[0].outputTensor());
+            }
+        };
+        const out = encodeOpAlloc1(&.{src_c}, .{ .dims = out_dims[0..out_nd], .dt = src_c.meta().dtype }, RunnerNr.run, .{st3}) catch return -1;
+        assignResult(res, out);
+        return 0;
+    }
+
     var perm: [ext.types.MAX_DIMS]c_int = undefined;
     var merged: [ext.types.MAX_DIMS]c_int = undefined;
     var kept_shape: [ext.types.MAX_DIMS]c_int = undefined;
@@ -10672,24 +10796,26 @@ pub fn mlx_argmax_axis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: boo
         assignResult(res, out_empty);
         return 0;
     }
-    const fn_name: [:0]const u8 = switch (work_dt) {
-        .bfloat16 => "qs_argmax_axis_bf16",
-        .float32 => "qs_argmax_axis_f32",
-        .int32 => "qs_argmax_axis_i32",
-        else => unreachable,
-    };
-    const params: QsReduceParams = .{ .outer = oai.outer, .axis_len = oai.axis_len, .inner = oai.inner, .op = 7 };
+    const ctx_am = getContext() catch return -1;
+    const out_spec: OutputSpec = .{ .dims = out_dims[0..out_nd], .dt = .uint32 };
+    const scratch_elems = ext.ops.argmaxAxisScratchElems(ctx_am.dev, src.metaTensor(), ax) catch 0;
     const Runner = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, p: QsReduceParams, nm: [:0]const u8) ext.Error!void {
-            const pso = try getElemPso(ctx.dev, &ctx.pipelines, nm);
-            enc.setPipeline(pso);
-            try enc.setTensorReadOnly(st, 0);
-            try enc.setTensor(outs[0].outputTensor(), 1);
-            try enc.setValue(QsReduceParams, &p, 2);
-            try enc.dispatchThreadgroups(.{ p.outer * p.inner, 1, 1 }, .{ 256, 1, 1 });
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, ax_u: usize) ext.Error!void {
+            const ot = if (outs.len == 2) outs[1].outputTensor() else outs[0].outputTensor();
+            const sc: ?ext.Tensor = if (outs.len == 2) outs[0].outputTensor() else null;
+            return ext.ops.mlx_abi.argmaxAxisWithScratch(ctx.dev, &ctx.pipelines, enc, st, ot, ax_u, sc);
         }
     };
-    const out = encodeOpAlloc1(&.{src}, .{ .dims = out_dims[0..out_nd], .dt = .uint32 }, Runner.run, .{ (src.gpuTensor() catch return -1), params, fn_name }) catch return -1;
+    const st = src.gpuTensor() catch return -1;
+    const out: *ArrayBox = if (scratch_elems > 0) blk_sc: {
+        const s_dims = [_]i32{@intCast(scratch_elems)};
+        const outs = encodeOpAllocN(2, &.{src}, .{
+            .{ .dims = &s_dims, .dt = .uint32 },
+            out_spec,
+        }, Runner.run, .{ st, ax }) catch return -1;
+        outs[0].release();
+        break :blk_sc outs[1];
+    } else encodeOpAlloc1(&.{src}, out_spec, Runner.run, .{ st, ax }) catch return -1;
     assignResult(res, out);
     return 0;
 }
@@ -11697,6 +11823,7 @@ const QuantDims = struct {
     n_dim: i32,
     /// w.shape[0] for gather_qmm, 1 otherwise.
     e_len: u32,
+    e_dim: i32,
     /// Product of x.shape[:-1] for quantized_matmul and gather_qmm, 0 otherwise.
     x_rows: u32,
     x_rows_dim: i32,
@@ -11714,6 +11841,7 @@ const QuantDims = struct {
     fn expertRows(qd: QuantDims, experts: u32) QuantDims {
         var d = qd;
         d.e_len = experts;
+        d.e_dim = @intCast(experts);
         d.w_rows = experts * qd.n_len;
         return d;
     }
@@ -11787,6 +11915,7 @@ fn quantAdmit(a: QuantArgs) ?QuantDims {
         .n_len = @intCast(rows),
         .n_dim = rows,
         .e_len = 1,
+        .e_dim = 1,
         .x_rows = 0,
         .x_rows_dim = 0,
         .compute_dtype = .float32,
@@ -11820,6 +11949,7 @@ fn quantAdmit(a: QuantArgs) ?QuantDims {
     qd.n_len = @intCast(qd.n_dim);
     if (a.op == .gather_qmm) {
         if (wt.shape[0] == 0) return quantRefuse(a.op, "w.shape[0] must be positive");
+        qd.e_dim = wt.shape[0];
         qd.e_len = @intCast(wt.shape[0]);
     }
     const xb = optionalBox(a.x) orelse return quantRefuse(a.op, "x is missing");
@@ -13065,7 +13195,8 @@ pub fn mlx_gather_qmm(
     if (boxFromArr(global_scale)) |gs_box| {
         if (gs_box.storage != .empty) return failErr("mlx_gather_qmm: global_scale is unsupported");
     }
-    _ = sorted_indices;
+    const has_lhs_idx = optionalBox(lhs_indices) != null;
+    const has_rhs_idx = optionalBox(rhs_indices) != null;
     const qd = quantAdmit(.{
         .op = .gather_qmm,
         .x = x,
@@ -13076,7 +13207,7 @@ pub fn mlx_gather_qmm(
         .bits = bits,
         .mode = mode,
         .transpose = transpose_w,
-        .has_indices = optionalBox(lhs_indices) != null or optionalBox(rhs_indices) != null,
+        .has_indices = has_lhs_idx or has_rhs_idx,
     }) orelse return -1;
 
     const xb_c = ensureContiguousBox(boxFromArr(x).?) catch return -1;
@@ -13113,6 +13244,120 @@ pub fn mlx_gather_qmm(
     defer bb_c.release();
     const bb = castBox(bb_c, .bfloat16) catch return -1;
     defer bb.release();
+
+    // Route-class slice 3 (#579): single route owner selects stock MLX 0.33.0's grouped
+    // `affine_gather_qmm_rhs_nax` (NAX) or `affine_gather_qmm_rhs` (non-NAX) for sorted bf16
+    // affine gather_qmm when stock's condition holds. Like stock MLX, `sorted_indices=true`
+    // trusts the flag (`gather_mm_offsets` binary-searches `rhs_indices`), so unsorted, negative,
+    // or out-of-range indices follow stock behavior rather than the legacy wrap/clamp fallback.
+    if (gi.count > 0 and qd.n_len > 0) blk_route: {
+        const b_i32 = std.math.cast(i32, gi.count) orelse break :blk_route;
+        const fdt = stock_route.FloatDType.fromDType(qd.out_dtype) orelse break :blk_route;
+        {
+            const rt = getRuntime() catch return -1;
+            const route = stock_route.routeGatherQmm(.{
+                .mode = .affine,
+                .dtype = fdt,
+                .bits = @intCast(qd.bits),
+                .group_size = @intCast(qd.group_size),
+                .transpose = transpose_w,
+                .m = xb.meta().shape[xb.meta().ndim - 2],
+                .b = b_i32,
+                .e = qd.e_dim,
+                .n = qd.n_dim,
+                .k = qd.k_dim,
+                .sorted_indices = sorted_indices,
+                .has_lhs_indices = has_lhs_idx,
+                .has_rhs_indices = has_rhs_idx,
+                .supports_nax = rt.ctx.dev.info.supportsNax(),
+            });
+            switch (route) {
+                .rhs => |plan| {
+                    // quantized.cpp:2139-2150: broadcast x with rhs_indices when batch counts differ.
+                    // Deliberate divergence from stock quantized.cpp:2766 (which passes pre-broadcast
+                    // M = x.size()/K and leaves remaining rows unwritten): we compute all B rows and
+                    // select bm from B/E — do not change this branch to reproduce stock's partial write.
+                    const x_rc = if (qd.x_rows == gi.count) blk_x: {
+                        xb.retain();
+                        break :blk_x xb;
+                    } else blk_x: {
+                        var bcast_x: [ext.types.MAX_DIMS]c_int = @splat(0);
+                        for (0..gi.ndim) |i| bcast_x[i] = @intCast(gi.shape[i]);
+                        bcast_x[gi.ndim] = xb.meta().shape[xb.meta().ndim - 2];
+                        bcast_x[gi.ndim + 1] = qd.k_dim;
+                        var xv = mlx_array_new();
+                        defer _ = mlx_array_free(xv);
+                        if (mlx_broadcast_to(&xv, arrFromBox(xb), &bcast_x, gi.ndim + 2, s) != 0) return -1;
+                        const xvb = boxFromArr(xv) orelse return -1;
+                        break :blk_x ensureContiguousBox(xvb) catch return -1;
+                    };
+                    defer x_rc.release();
+
+                    const rhs_u32 = castBox(gi.rhs, .uint32) catch return -1;
+                    defer rhs_u32.release();
+
+                    const m_rows: i32 = b_i32;
+                    const e_dim: i32 = qd.e_dim;
+                    const offset_dims = [_]i32{e_dim};
+                    const Runner = struct {
+                        fn run(
+                            ctx: *root.Context,
+                            enc: *ext.Encoder,
+                            outs: []const *ArrayBox,
+                            pl: stock_route.RhsPlan,
+                            xt: ext.Tensor,
+                            wt_: ext.Tensor,
+                            st: ext.Tensor,
+                            bt: ext.Tensor,
+                            idx: ext.Tensor,
+                            m_r: i32,
+                            n_d: i32,
+                            k_d: i32,
+                            e_d: i32,
+                        ) ext.Error!void {
+                            try stock_route.encodeGatherQmmRhs(
+                                ctx,
+                                enc,
+                                pl,
+                                xt,
+                                wt_,
+                                st,
+                                bt,
+                                idx,
+                                outs[0].outputTensor(),
+                                outs[1].outputTensor(),
+                                m_r,
+                                n_d,
+                                k_d,
+                                e_d,
+                            );
+                        }
+                    };
+                    const x_t = x_rc.gpuTensor() catch return -1;
+                    const w_t = wb.gpuTensor() catch return -1;
+                    const s_t = sb.gpuTensor() catch return -1;
+                    const b_t = bb.gpuTensor() catch return -1;
+                    const idx_t = rhs_u32.gpuTensor() catch return -1;
+                    const outs = encodeOpAllocN(
+                        2,
+                        &.{ x_rc, wb, sb, bb, rhs_u32 },
+                        .{
+                            .{ .dims = &offset_dims, .dt = .int32 },
+                            .{ .dims = out_dims[0 .. gi.ndim + 2], .dt = qd.out_dtype },
+                        },
+                        Runner.run,
+                        .{ plan, x_t, w_t, s_t, b_t, idx_t, m_rows, qd.n_dim, qd.k_dim, e_dim },
+                    ) catch return -1;
+                    outs[0].release();
+                    defer outs[1].release();
+                    assignRetained(res, outs[1]);
+                    return 0;
+                },
+                .legacy_fallback => {},
+            }
+        }
+    }
+
     const out = QuantKernel.gatherQmm(qd, gi, xb, wb, sb, bb, .{ .dims = out_dims[0 .. gi.ndim + 2], .dt = qd.out_dtype }) catch return -1;
     defer out.release();
     assignRetained(res, out);
@@ -15758,14 +16003,14 @@ pub const slice_a_test = struct {
             queue.vt.residencyCommit,
             &test_ledger,
         );
-        self.initInPlace(queue, null, event, false, hc);
+        self.initInPlace(queue, null, event, false, hc, .defaults);
         self.owns_test_hold_ctx = true;
     }
 
     pub fn initInPlaceWithHoldContext(self: *EpochStream, queue: ext.Stream, event: ext.Event, hold_ctx: ?*ext.HoldContext) ext.Error!void {
         if (comptime !@import("builtin").is_test) @compileError("test-only");
         if (hold_ctx) |hc| {
-            self.initInPlace(queue, null, event, false, hc);
+            self.initInPlace(queue, null, event, false, hc, .defaults);
         } else {
             const hc = try ext.HoldContext.createForQueue(
                 queue.raw,
@@ -15774,7 +16019,7 @@ pub const slice_a_test = struct {
                 queue.vt.residencyCommit,
                 &test_ledger,
             );
-            self.initInPlace(queue, null, event, false, hc);
+            self.initInPlace(queue, null, event, false, hc, .defaults);
             self.owns_test_hold_ctx = true;
         }
     }
@@ -15793,7 +16038,7 @@ pub const slice_a_test = struct {
             queue.vt.residencyCommit,
             &test_ledger,
         );
-        self.initInPlace(queue, residency_stream, event, false, hc);
+        self.initInPlace(queue, residency_stream, event, false, hc, .defaults);
         self.owns_test_hold_ctx = true;
     }
 

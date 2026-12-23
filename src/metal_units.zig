@@ -16,6 +16,7 @@ const kg_common_smoke_msl = @import("quickgroup_common_smoke_msl");
 const kg_attn_msl = @import("quickgroup_attn_msl");
 const kg_fusion_msl = @import("quickgroup_fusion_msl");
 const kg_fusion_standalone_msl = @import("quickgroup_fusion_standalone_msl");
+const kg_gather_msl = @import("quickgroup_gather_msl");
 
 /// Single-owner math-mode and Metal-std definitions re-exported from `src/backend/math_mode.zig`.
 pub const MetalStd = math_mode.MetalStd;
@@ -71,6 +72,9 @@ pub const UnitId = enum {
     kg_attn_qkv_packed_bf16,
     kg_fusion_moe_group_dedup,
     kg_fusion_head_pick,
+    kg_gather_offsets,
+    kg_gather_quantized,
+    kg_gather_quantized_nax,
 };
 
 pub const Unit = struct {
@@ -405,6 +409,27 @@ pub const static_units = [_]Unit{
         .id = .kg_attn_qkv_packed_bf16,
         .name = "attn_qkv_packed_bf16.metal",
         .source = kg_attn_msl.QKV_PACKED_UNIT_MSL,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal4_0,
+    },
+    .{
+        .id = .kg_gather_offsets,
+        .name = "qs_mlx_gather_offsets.metal",
+        .source = kg_gather_msl.qs_mlx_gather_offsets,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_gather_quantized,
+        .name = "qs_mlx_quantized_gather.metal",
+        .source = kg_gather_msl.qs_mlx_quantized_gather,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_gather_quantized_nax,
+        .name = "qs_mlx_quantized_gather_nax.metal",
+        .source = kg_gather_msl.qs_mlx_quantized_gather_nax,
         .modes = &.{.mlx_safe},
         .metal_std = .metal4_0,
     },

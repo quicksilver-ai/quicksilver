@@ -574,6 +574,39 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
             try out_op.expectEqual(u16, want_bf16);
             try case.finish();
         }
+
+        // Exhaustive 256-code OCP FP8 E5M2 parity including +-inf, NaNs, subnormals, and +-0 (scale = 1.0).
+        {
+            var b_raw = try ctx.allocBuffer(256);
+            defer b_raw.deinit();
+            var b_sc = try ctx.allocBuffer(4);
+            defer b_sc.deinit();
+            var b_out = try ctx.allocBuffer(256 * 2);
+            defer b_out.deinit();
+
+            const raw_h = b_raw.sliceAs(u8, 256).?;
+            for (0..256) |i| raw_h[i] = @intCast(i);
+            b_sc.sliceAs(f32, 1).?[0] = 1.0;
+
+            const p: kg_fmt.Fp8E5M2DecodeParams = .{ .num_elems = 256, .group_size = 256 };
+            const geo = kg_fmt.launchGeometryFp8E5M2(256);
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            enc.setPipeline(pso);
+            try enc.setBufferHeld(b_raw.raw, b_raw.ownerHold().?, 0, 0);
+            try enc.setBufferHeld(b_sc.raw, b_sc.ownerHold().?, 0, 1);
+            try enc.setBufferHeld(b_out.raw, b_out.ownerHold().?, 0, 2);
+            try enc.setValue(kg_fmt.Fp8E5M2DecodeParams, &p, 3);
+            try enc.dispatchThreads(.{ geo.grid_x, 1, 1 }, .{ geo.tg_x, 1, 1 });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const out_h = b_out.sliceAs(u16, 256).?;
+            for (0..256) |i| {
+                const fv = qf.codecs.float_fp8.decodeFp8E5M2(@intCast(i));
+                try std.testing.expectEqual(qs.f32ToBf16(fv), out_h[i]);
+            }
+        }
     }
 
     // 2-4. GGUF Q4_0, Q8_0, Q4_K -> BF16 (bit-exact against quickformats.decode_cpu.WeightPlan.bf16 on 4x2048)
