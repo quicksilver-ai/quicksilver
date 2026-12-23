@@ -1,0 +1,59 @@
+"""Tests of sweep.py's case list and comparison. No mlx needed."""
+import contextlib
+import importlib.util
+import io
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+
+spec = importlib.util.spec_from_file_location("sweep", Path(__file__).with_name("sweep.py"))
+sweep = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sweep)
+
+
+class Sweep(unittest.TestCase):
+    def cmp(self, stock, ours):
+        with tempfile.TemporaryDirectory() as d:
+            paths = [Path(d, "stock"), Path(d, "ours")]
+            for path, rows in zip(paths, (stock, ours)):
+                path.write_text("".join("\t".join(r) + "\n" for r in rows))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = sweep.cmp(SimpleNamespace(stock=paths[0], ours=paths[1], limit=1))
+            return code, out.getvalue()
+
+    def test_every_case_has_its_own_name(self):
+        names = [sweep.key(*c) for c in sweep.cases()]
+        self.assertGreater(len(names), 1000)
+        self.assertEqual(len(names), len(set(names)))
+
+    def test_known_differences_are_cases(self):
+        names = {sweep.key(*c) for c in sweep.cases()}
+        self.assertIn("qmm dtype=bfloat16 bits=4 group=64 m=2048 n=32 k=2560", names)
+        self.assertIn("sdpa dtype=bfloat16 dim=256 heads=8 kv=4 q=2048 keys=3071 mask=bool", names)
+
+    def test_equal(self):
+        rows = [["a", "x", "k1"], ["b", "y", "k2"]]
+        self.assertEqual(self.cmp(rows, [["a", "x", "q1"], ["b", "y", "k2"]])[0], 0)
+
+    def test_other_bits(self):
+        code, out = self.cmp([["a", "x", "k1"], ["b", "y", "k1"]], [["a", "z", "q1"], ["b", "w", "q1"]])
+        self.assertEqual(code, 1)
+        self.assertIn("2 cases, 2 with other bits", out)
+        self.assertIn("1 more", out)
+        self.assertIn("2     2  k1  ->  q1", out)
+
+    def test_a_call_that_only_we_refuse_differs(self):
+        code, out = self.cmp([["a", "x", "k1"]], [["a", "error", "no"]])
+        self.assertEqual(code, 1)
+        self.assertIn("refused by stock 0, by ours 1", out)
+
+    def test_nothing_or_other_cases_is_not_a_pass(self):
+        self.assertEqual(self.cmp([], [])[0], 1)
+        with self.assertRaises(SystemExit):
+            self.cmp([["a", "x", "k"]], [["b", "x", "k"]])
+
+
+if __name__ == "__main__":
+    unittest.main()
