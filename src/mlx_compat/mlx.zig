@@ -1006,9 +1006,7 @@ const ActiveStream = struct {
         const hctx: *HandlerCtx = @ptrCast(@alignCast(ctx_raw orelse return));
         const st = hctx.stream orelse return;
         const ep = hctx.epoch;
-        const cause: []const u8 = if (status != 0) blk: {
-            break :blk if (g_rt) |rt| rt.ctx.dev.vt.lastError() else root.device.lastError();
-        } else "";
+        const cause: []const u8 = if (status != 0) st.queue.vt.lastError() else "";
         st.completeEpochWithCause(ep, status == 0, cause);
     }
 
@@ -1045,11 +1043,27 @@ const ActiveStream = struct {
         self.recordFailedEpochLocked(ep, "");
     }
 
-    fn attachFailedEpochCause(self: *ActiveStream, ep: u64, cause: []const u8) void {
-        if (ep == EPOCH_NONE or cause.len == 0) return;
+    /// Attach a synchronous-wait cause to an epoch ONLY if the completion handler already recorded
+    /// `ep` as failed. Never inserts a new failed epoch: `completeEpoch` is the single owner of
+    /// Fact 2 (`isEpochFailed` / `isEpochSucceeded`).
+    fn attachFailedEpochCauseIfFailed(self: *ActiveStream, ep: u64, cause: []const u8) void {
+        if (ep == EPOCH_NONE or cause.len == 0 or self.failed_count.load(.acquire) == 0) return;
         _ = std.c.pthread_mutex_lock(&self.handler_mu);
         defer _ = std.c.pthread_mutex_unlock(&self.handler_mu);
-        self.recordFailedEpochLocked(ep, cause);
+        const items = self.failed_epochs.items;
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (items[mid].epoch < ep) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo < items.len and items[lo].epoch == ep) {
+            items[lo].setCause(cause);
+        }
     }
 
     fn copyFailedEpochCause(self: *ActiveStream, ep: u64, out_buf: *[768]u8) []const u8 {
@@ -1784,13 +1798,17 @@ const ActiveStream = struct {
                 var wait_cb = self.inflight[slot_idx].cb.?;
                 self.inflight[slot_idx] = .{};
                 const need_wait = !self.isEpochTerminal(ep) or (want_timing and ep == target_epoch);
+                var wait_cause_buf: [768]u8 = undefined;
+                var wait_cause_len: usize = 0;
                 if (need_wait) {
                     if (wait_cb.wait()) |t| {
                         if (want_timing and ep == target_epoch) timing = t;
                     } else |e| {
                         if (e == error.CommandBufferExecutionFailed) {
-                            const cause = if (g_rt) |rt| rt.ctx.dev.vt.lastError() else root.device.lastError();
-                            self.attachFailedEpochCause(ep, cause);
+                            const cause = self.queue.vt.lastError();
+                            const n = @min(cause.len, wait_cause_buf.len);
+                            @memcpy(wait_cause_buf[0..n], cause[0..n]);
+                            wait_cause_len = n;
                         } else {
                             recordZigError(e);
                         }
@@ -1800,6 +1818,9 @@ const ActiveStream = struct {
                     wait_cb.release();
                 }
                 self.waitUntilHandled(ep);
+                if (wait_cause_len > 0) {
+                    self.attachFailedEpochCauseIfFailed(ep, wait_cause_buf[0..wait_cause_len]);
+                }
                 self.advanceCompletedEpoch(ep);
                 self.prefill_early_kicked = false;
             } else {
