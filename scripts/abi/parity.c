@@ -1695,6 +1695,135 @@ static void matmul_form(const row *r,int which) {
 static void f_segmented_mm(const row *r) { matmul_form(r,0); }
 static void f_block_masked_mm(const row *r) { matmul_form(r,1); }
 static void f_qqmm(const row *r) { matmul_form(r,2); }
+static mlx_array make_mixed_float(mlx_dtype dt,const int *dims,int rank,int seed);
+// Extended segmented_mm coverage (#1369): dims = {M, K, N}; param:
+// 0=nn 2-seg, 1=nt 2-seg, 2=tn 3-seg, 3=tt 3-seg, 4=nt 4-seg (incl empty), 5=nt non-contig segments slice.
+static void f_segmented_mm_ext(const row *r) {
+    int M=r->dims[0], K=r->dims[1], N=r->dims[2], p=r->param;
+    int ta=(p==2||p==3), tb=(p==1||p==3||p==4||p==5);
+    note_input(r,r->dt);
+    mlx_array a_raw=make_mixed_float(r->dt,(int[]){ta?K:M,ta?M:K},2,r->seeds[0]);
+    mlx_array b_raw=make_mixed_float(r->dt,(int[]){tb?N:K,tb?K:N},2,r->seeds[1]);
+    mlx_array a=a_raw, b=b_raw, at=mlx_array_new(), bt=mlx_array_new();
+    if(ta) { OK(mlx_transpose(&at,a_raw,s)); a=at; }
+    if(tb) { OK(mlx_transpose(&bt,b_raw,s)); b=bt; }
+    mlx_array seg=mlx_array_new(), seg_raw=mlx_array_new();
+    if(p<=1) {
+        int32_t d[4]={0,K/3,K/3,K};
+        seg=mlx_array_new_data(d,(int[]){2,2},2,MLX_INT32);
+    } else if(p<=3) {
+        int32_t d[6]={0,K/4,K/4,(3*K)/4,(3*K)/4,K};
+        seg=mlx_array_new_data(d,(int[]){3,2},2,MLX_INT32);
+    } else if(p==4) {
+        int32_t d[8]={0,0,0,17,17,K/2,K/2,K};
+        seg=mlx_array_new_data(d,(int[]){4,2},2,MLX_INT32);
+    } else {
+        int32_t d[4]={0,17,K/2,K};
+        seg_raw=mlx_array_new_data(d,(int[]){4},1,MLX_INT32);
+        OK(mlx_as_strided(&seg,seg_raw,(int[]){3,2},2,(int64_t[]){1,1},2,0,s));
+    }
+    RUN(mlx_segmented_mm(&y,a,b,seg,s));
+    release(a_raw); release(b_raw); release(at); release(bt); release(seg); release(seg_raw);
+}
+static mlx_array make_block_mask(mlx_dtype dt,int B,int rows,int cols,int rank,int seed) {
+    int dims[3];
+    if(rank==2) { dims[0]=rows; dims[1]=cols; }
+    else { dims[0]=B; dims[1]=rows; dims[2]=cols; }
+    size_t n=(size_t)(rank==2?1:B)*(size_t)rows*(size_t)cols;
+    if(dt==MLX_BOOL) {
+        bool *data=malloc(n*sizeof(bool));
+        for(size_t i=0;i<n;i++) data[i]=(((i*7u+(size_t)seed)%3u)!=0u);
+        mlx_array m=mlx_array_new_data(data,dims,rank,MLX_BOOL);
+        free(data);
+        return m;
+    }
+    return make_mixed_float(dt,dims,rank,seed);
+}
+// Extended block_masked_mm + gemv_masked coverage (#1369): dims = {B, M, K, N}; param:
+// 0=bs32 nn out:bool, 1=bs32 nt out:bool, 2=bs64 nt all:bool, 3=bs32 nt all:float,
+// 4=bs32 nn op:bool, 5=bs32 nt lhs:bool only, 6=bs32 tn out:bool rhs:float,
+// 7=bs64 tt out:float, 8=bs32 nt nomask, 9=bs32 nn out:bool op:float.
+static void f_block_masked_mm_ext(const row *r) {
+    int B=r->dims[0], M=r->dims[1], K=r->dims[2], N=r->dims[3], p=r->param;
+    int bs=(p==2||p==7)?64:32;
+    int ta=(p==6||p==7), tb=(p==1||p==2||p==3||p==5||p==7||p==8);
+    int rank=(B>1)?3:2;
+    int adims[3], bdims[3];
+    if(rank==2) { adims[0]=ta?K:M; adims[1]=ta?M:K; bdims[0]=tb?N:K; bdims[1]=tb?K:N; }
+    else { adims[0]=B; adims[1]=ta?K:M; adims[2]=ta?M:K; bdims[0]=B; bdims[1]=tb?N:K; bdims[2]=tb?K:N; }
+    note_input(r,r->dt);
+    mlx_array a_raw=make_mixed_float(r->dt,adims,rank,r->seeds[0]);
+    mlx_array b_raw=make_mixed_float(r->dt,bdims,rank,r->seeds[1]);
+    mlx_array a=a_raw, b=b_raw, at=mlx_array_new(), bt=mlx_array_new();
+    int ax2[2]={1,0}, ax3[3]={0,2,1};
+    const int *ax=(rank==2)?ax2:ax3;
+    if(ta) { OK(mlx_transpose_axes(&at,a_raw,ax,rank,s)); a=at; }
+    if(tb) { OK(mlx_transpose_axes(&bt,b_raw,ax,rank,s)); b=bt; }
+    int bm=(M+bs-1)/bs, bn=(N+bs-1)/bs, bk=(K+bs-1)/bs;
+    mlx_array om=none, lm=none, rm=none;
+    int has_om=(p==0||p==1||p==2||p==3||p==6||p==7||p==9);
+    int has_lm=(p==2||p==3||p==4||p==5||p==9);
+    int has_rm=(p==2||p==3||p==4||p==6||p==9);
+    mlx_dtype om_dt=(p==3||p==7)?r->dt:MLX_BOOL;
+    mlx_dtype op_dt=(p==3||p==6||p==9)?r->dt:MLX_BOOL;
+    if(has_om) om=make_block_mask(om_dt,B,bm,bn,rank,r->seeds[0]+3);
+    if(has_lm) lm=make_block_mask(op_dt,B,bm,bk,rank,r->seeds[1]+5);
+    if(has_rm) rm=make_block_mask(op_dt,B,bk,bn,rank,r->seeds[0]+7);
+    RUN(mlx_block_masked_mm(&y,a,b,bs,om,lm,rm,s));
+    release(a_raw); release(b_raw); release(at); release(bt);
+    if(has_om) release(om);
+    if(has_lm) release(lm);
+    if(has_rm) release(rm);
+}
+// Extended gather_mm coverage (#1369): dims = {E, M, K, N}; param:
+// 0=rhs_sorted nn (a=(M,1,K), lhs=none), 1=rhs_sorted nt (a=(M,1,K), lhs=none),
+// 2=gather_mv nn (M=1, unsorted), 3=gather_mv nt (M=1, unsorted), 4=gather_mv is_mv (N=1),
+// 5=gather_mm_wide (nt, M=2..8, N>=64), 6=steel nn, 7=steel nt,
+// 8=steel tn 2D batch (2x3, has_batch=true), 9=steel tt lhs=none.
+static void f_gather_mm_ext(const row *r) {
+    int E=r->dims[0], M=r->dims[1], K=r->dims[2], N=r->dims[3], p=r->param;
+    note_input(r,r->dt);
+    int ta=(p==8||p==9), tb=(p==1||p==3||p==5||p==7||p==9);
+    int ax3[3]={0,2,1};
+    if(p<=1) {
+        int R=M;
+        mlx_array a=make_mixed_float(r->dt,(int[]){R,1,K},3,r->seeds[0]);
+        mlx_array b_raw=make_mixed_float(r->dt,(int[]){E,tb?N:K,tb?K:N},3,r->seeds[1]);
+        mlx_array b=b_raw, bt=mlx_array_new();
+        if(tb) { OK(mlx_transpose_axes(&bt,b_raw,ax3,3,s)); b=bt; }
+        int32_t *ri_d=malloc((size_t)R*sizeof(int32_t));
+        for(int i=0;i<R;i++) ri_d[i]=(i*E)/R;
+        mlx_array ri=mlx_array_new_data(ri_d,(int[]){R},1,MLX_INT32);
+        free(ri_d);
+        RUN(mlx_gather_mm(&y,a,b,none,ri,true,s));
+        release(a); release(b_raw); release(bt); release(ri);
+        return;
+    }
+    int a_batch=(p==9)?3:E;
+    mlx_array a_raw=make_mixed_float(r->dt,(int[]){a_batch,ta?K:M,ta?M:K},3,r->seeds[0]);
+    mlx_array b_raw=make_mixed_float(r->dt,(int[]){E,tb?N:K,tb?K:N},3,r->seeds[1]);
+    mlx_array a=a_raw, b=b_raw, at=mlx_array_new(), bt=mlx_array_new();
+    if(ta) { OK(mlx_transpose_axes(&at,a_raw,ax3,3,s)); a=at; }
+    if(tb) { OK(mlx_transpose_axes(&bt,b_raw,ax3,3,s)); b=bt; }
+    mlx_array li=none, ri=none;
+    if(p==8) {
+        int32_t ld[6]={0,1%E,2%E,1%E,0,2%E}, rd[6]={2%E,0,1%E,0,2%E,1%E};
+        li=mlx_array_new_data(ld,(int[]){2,3},2,MLX_INT32);
+        ri=mlx_array_new_data(rd,(int[]){2,3},2,MLX_INT32);
+    } else if(p==9) {
+        int32_t rd[3]={E-1,0,1%E};
+        ri=mlx_array_new_data(rd,(int[]){3},1,MLX_INT32);
+    } else {
+        int cnt=(p==2||p==3)?4:3;
+        int32_t ld[4]={E-1,0,1%E,2%E}, rd[4]={1%E,E-1,0,1%E};
+        li=mlx_array_new_data(ld,(int[]){cnt},1,MLX_INT32);
+        ri=mlx_array_new_data(rd,(int[]){cnt},1,MLX_INT32);
+    }
+    RUN(mlx_gather_mm(&y,a,b,li,ri,false,s));
+    release(a_raw); release(b_raw); release(at); release(bt);
+    if(p!=9) release(li);
+    release(ri);
+}
 // a: (E,1,K) seeds[0]; w: (E,32,K) seeds[1].
 static void f_gather_qqmm(const row *r) {
     mlx_array a=in(r,0),w=RAMP(r->dt,r->seeds[1],r->dims[0],32,r->dims[2]),ids=expert_ids();

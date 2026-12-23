@@ -15126,6 +15126,303 @@ test "stock_conv1d.routeConv1d matches stock MLX 0.33.0 conv_1D_gpu dispatch rul
     }
 }
 
+test "stock_route (#1000): non-NAX plain MXFP8 and MXFP4 quantized_matmul routing" {
+    const sr = qs.mlx.stock_route;
+
+    const base_m4: sr.QmmCall = .{
+        .mode = .mxfp8,
+        .dtype = .bfloat16,
+        .bits = 8,
+        .group_size = 32,
+        .transpose = true,
+        .m = 1,
+        .n = 256,
+        .k = 256,
+        .x_offset = 0,
+        .w_offset = 0,
+        .supports_nax = false,
+        .enable_tf32 = true,
+        .arch_gen = 16,
+        .arch_size = 's',
+        .gpu_cores = 40,
+    };
+
+    // 1. Both #1000 rows on non-NAX (M4 Max and Apple Paravirtual arch_gen=0) route to Stock mxfp8_qmm_t.
+    for ([_]struct { gen: u32, size: u8 }{ .{ .gen = 16, .size = 's' }, .{ .gen = 0, .size = 0 } }) |arch| {
+        var c1 = base_m4;
+        c1.arch_gen = arch.gen;
+        c1.arch_size = arch.size;
+        c1.m = 1920;
+        c1.n = 1024;
+        c1.k = 128;
+        const p1 = sr.routeQmm(c1).stock;
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_all_fp_quantized, p1.unit);
+        try std.testing.expectEqual(qs.MathMode.mlx_stock, p1.math_mode);
+        try std.testing.expectEqual(@as(u32, 1), p1.split_k);
+        try std.testing.expectEqualStrings("mxfp8_qmm_t_bfloat16_t_gs_32_b_8_hgs_0_alN_1_batch_0_bm_32_bn_32", p1.kernel_name.slice());
+
+        var c2 = c1;
+        c2.m = 1024;
+        c2.n = 1280;
+        c2.k = 64;
+        const p2 = sr.routeQmm(c2).stock;
+        try std.testing.expectEqualStrings("mxfp8_qmm_t_bfloat16_t_gs_32_b_8_hgs_0_alN_1_batch_0_bm_32_bn_32", p2.kernel_name.slice());
+    }
+
+    // 2. qmv_quad (K=64/128, has_third_input=false), qmv_fast (pr_0/pr_1), qmv (unaligned K).
+    {
+        var c = base_m4;
+        c.k = 128;
+        const pq = sr.routeQmm(c).stock;
+        try std.testing.expect(!pq.has_third_input);
+        try std.testing.expectEqualStrings("mxfp8_qmv_quad_bfloat16_t_gs_32_b_8_d_128_batch_0", pq.kernel_name.slice());
+
+        c.k = 256;
+        c.n = 260;
+        const pf = sr.routeQmm(c).stock;
+        try std.testing.expect(pf.has_third_input);
+        try std.testing.expectEqualStrings("mxfp8_qmv_fast_bfloat16_t_gs_32_b_8_hgs_0_batch_0_pr_1_r_4", pf.kernel_name.slice());
+
+        c.k = 320;
+        c.n = 256;
+        try std.testing.expectEqualStrings("mxfp8_qmv_bfloat16_t_gs_32_b_8_hgs_0_batch_0_pr_0_r_4", sr.routeQmm(c).stock.kernel_name.slice());
+    }
+
+    // 3. fp qmv_wide: runs on ALL gens (even gen 13 and Paravirtual 0), tile_cap=5, kl=16, rows_per_tg=4.
+    {
+        var c = base_m4;
+        c.arch_gen = 0;
+        c.arch_size = 0;
+        c.m = 4;
+        c.n = 256;
+        c.k = 256;
+        const pw4 = sr.routeQmm(c).stock;
+        try std.testing.expectEqualStrings("mxfp8_qmv_wide_bfloat16_t_gs_32_b_8_hgs_0_nv_4_kl_16_batch_0", pw4.kernel_name.slice());
+        try std.testing.expectEqual([3]u32{ 1, 64, 1 }, pw4.grid);
+
+        c.m = 8;
+        const pw8 = sr.routeQmm(c).stock;
+        try std.testing.expectEqualStrings("mxfp8_qmv_wide_bfloat16_t_gs_32_b_8_hgs_0_nv_4_kl_16_batch_0", pw8.kernel_name.slice());
+        try std.testing.expectEqual([3]u32{ 2, 64, 1 }, pw8.grid);
+    }
+
+    // 4. fp qmv_mma: min_rows=6 (M=5 stays on qmv_wide!), wk=8 on gen>=15 vs wk=4 on gen<15, tm=1/2.
+    {
+        var c = base_m4;
+        c.mode = .mxfp4;
+        c.bits = 4;
+        c.n = 2048;
+        c.k = 2048;
+        c.m = 5;
+        try std.testing.expectEqualStrings("mxfp4_qmv_wide_bfloat16_t_gs_32_b_4_hgs_0_nv_5_kl_16_batch_0", sr.routeQmm(c).stock.kernel_name.slice());
+
+        c.m = 6;
+        const pm_g16 = sr.routeQmm(c).stock;
+        try std.testing.expectEqualStrings("mxfp4_qmv_mma_bfloat16_t_gs_32_b_4_hgs_0_wk_8_bn_16_tm_1", pm_g16.kernel_name.slice());
+        try std.testing.expectEqual([3]u32{ 32, 8, 1 }, pm_g16.group_dims);
+
+        c.m = 10;
+        c.arch_gen = 14;
+        const pm_g14 = sr.routeQmm(c).stock;
+        try std.testing.expectEqualStrings("mxfp4_qmv_mma_bfloat16_t_gs_32_b_4_hgs_0_wk_4_bn_16_tm_2", pm_g14.kernel_name.slice());
+        try std.testing.expectEqual([3]u32{ 32, 4, 1 }, pm_g14.group_dims);
+    }
+
+    // 5. non-NAX split-K and Fp4HalfLoader 64x64 tile (`mxfp4`, `float16`).
+    {
+        var c = base_m4;
+        c.m = 32;
+        c.n = 256;
+        c.k = 2048;
+        const psk = sr.routeQmm(c).stock;
+        try std.testing.expect(psk.split_k > 1);
+        try std.testing.expectEqualStrings("mxfp8_qmm_t_splitk_bfloat16_t_gs_32_b_8_hgs_0_alN_1_batch_0_bm_32_bn_32", psk.kernel_name.slice());
+
+        var cf = base_m4;
+        cf.mode = .mxfp4;
+        cf.bits = 4;
+        cf.dtype = .float16;
+        cf.m = 512;
+        cf.n = 2048;
+        cf.k = 1024;
+        const p64 = sr.routeQmm(cf).stock;
+        try std.testing.expectEqualStrings("mxfp4_qmm_t_float16_t_gs_32_b_4_hgs_0_alN_1_batch_0_bm_64_bn_64", p64.kernel_name.slice());
+        try std.testing.expectEqual([3]u32{ 32, 8, 1 }, p64.grid);
+    }
+
+    // 6. Non-transposed: qmm_n (M>=4), qvm (M<4, K<1024), qvm_splitk (M<4, K>=1024 -> spk=8 / K>8192 -> spk=32).
+    {
+        var c = base_m4;
+        c.transpose = false;
+        c.m = 16;
+        c.n = 256;
+        c.k = 256;
+        try std.testing.expectEqualStrings("mxfp8_qmm_n_bfloat16_t_gs_32_b_8_hgs_0_alN_0_batch_0_bm_32_bn_32", sr.routeQmm(c).stock.kernel_name.slice());
+
+        c.m = 2;
+        c.k = 512;
+        try std.testing.expectEqualStrings("mxfp8_qvm_bfloat16_t_gs_32_b_8_hgs_0_batch_0", sr.routeQmm(c).stock.kernel_name.slice());
+
+        c.k = 2048;
+        try std.testing.expectEqualStrings("mxfp8_qvm_splitk_bfloat16_t_gs_32_b_8_hgs_0_spk_8", sr.routeQmm(c).stock.kernel_name.slice());
+
+        c.k = 9216;
+        try std.testing.expectEqualStrings("mxfp8_qvm_splitk_bfloat16_t_gs_32_b_8_hgs_0_spk_32", sr.routeQmm(c).stock.kernel_name.slice());
+    }
+
+    // 7. NAX devices (`supports_nax=true`) keep exact Layer-1 chooseQmm and decline to legacy_fallback in Layer-2.
+    {
+        var c = base_m4;
+        c.supports_nax = true;
+        c.arch_gen = 17;
+        c.m = 1920;
+        c.n = 1024;
+        c.k = 128;
+        try std.testing.expectEqual(std.meta.Tag(sr.MlxQmmChoice).qmm_t_nax, std.meta.activeTag(sr.chooseQmm(c)));
+        try std.testing.expectEqual(sr.QmmRoute.legacy_fallback, sr.routeQmm(c));
+
+        c.m = 1;
+        c.n = 64;
+        c.k = 64;
+        try std.testing.expectEqual(std.meta.Tag(sr.MlxQmmChoice).qmv_quad, std.meta.activeTag(sr.chooseQmm(c)));
+        try std.testing.expectEqual(sr.QmmRoute.legacy_fallback, sr.routeQmm(c));
+
+        c.m = 4;
+        c.k = 256;
+        try std.testing.expectEqual(std.meta.Tag(sr.MlxQmmChoice).qmv_wide, std.meta.activeTag(sr.chooseQmm(c)));
+        try std.testing.expectEqual(sr.QmmRoute.legacy_fallback, sr.routeQmm(c));
+
+        c.transpose = false;
+        c.m = 8;
+        c.k = 64;
+        try std.testing.expectEqual(std.meta.Tag(sr.MlxQmmChoice).qmm_n, std.meta.activeTag(sr.chooseQmm(c)));
+        try std.testing.expectEqual(sr.QmmRoute.legacy_fallback, sr.routeQmm(c));
+    }
+}
+
+test "stock_matmul_ext (#1369): segmented_mm, block_masked_mm/gemv_masked, gather_mm routing" {
+    const sm = qs.mlx.stock_matmul_ext;
+
+    // 1. segmented_mm: NAX (bk=64/128/256) vs non-NAX (GEMM_TPARAM_MACRO).
+    {
+        const p_nax_64 = sm.planSegmentedMm(.{
+            .dtype = .bfloat16,
+            .m = 64,
+            .n = 64,
+            .k = 128,
+            .batch_size_out = 2,
+            .transpose_a = false,
+            .transpose_b = true,
+            .segments_contiguous = true,
+            .supports_nax = true,
+            .enable_tf32 = true,
+            .arch_size = 's',
+        });
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_steel_gemm_segmented_nax, p_nax_64.unit);
+        try std.testing.expectEqual(@as(u32, 64), p_nax_64.bk);
+        try std.testing.expectEqualStrings("steel_segmented_mm_nax_nt_bfloat16_bfloat16_bm64_bn64_bk64_wm2_wn2", p_nax_64.kernel_name.slice());
+
+        const p_nax_256 = sm.planSegmentedMm(.{
+            .dtype = .float16,
+            .m = 128,
+            .n = 128,
+            .k = 260,
+            .batch_size_out = 1,
+            .transpose_a = true,
+            .transpose_b = true,
+            .segments_contiguous = false,
+            .supports_nax = true,
+            .enable_tf32 = true,
+            .arch_size = 's',
+        });
+        try std.testing.expectEqual(@as(u32, 256), p_nax_256.bk);
+        try std.testing.expect(!p_nax_256.segments_contiguous);
+        try std.testing.expectEqualStrings("steel_segmented_mm_nax_tt_float16_float16_bm64_bn64_bk256_wm2_wn2", p_nax_256.kernel_name.slice());
+
+        const p_non_nax = sm.planSegmentedMm(.{
+            .dtype = .float32,
+            .m = 19,
+            .n = 37,
+            .k = 70,
+            .batch_size_out = 2,
+            .transpose_a = false,
+            .transpose_b = true,
+            .segments_contiguous = true,
+            .supports_nax = false,
+            .enable_tf32 = true,
+            .arch_size = 's',
+        });
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_steel_gemm_segmented, p_non_nax.unit);
+        try std.testing.expectEqualStrings("steel_segmented_mm_nt_float32_float32_bm64_bn64_bk16_wm2_wn2", p_non_nax.kernel_name.slice());
+    }
+
+    // 2. block_masked_mm: gemv_masked (M=1/N=1, incl. tn=1 small-N) vs steel_gemm_block.
+    {
+        const p_gemv = sm.planBlockMaskedMm(.{
+            .dtype = .bfloat16,
+            .block_size = 32,
+            .out_mask = .bool_,
+            .op_mask = .nomask,
+            .m = 1,
+            .n = 3,
+            .k = 132,
+            .transpose_a = false,
+            .transpose_b = false,
+            .batch_ndim = 1,
+            .batch_size_out = 1,
+        }).gemv_masked;
+        try std.testing.expect(p_gemv.transpose_mat);
+        try std.testing.expectEqualStrings("gemv_t_outmask_bool__opmask_nomask_bfloat16_bm1_bn1_sm8_sn4_tm4_tn1_nc0", p_gemv.kernel_name.slice());
+
+        const p_steel = sm.planBlockMaskedMm(.{
+            .dtype = .bfloat16,
+            .block_size = 64,
+            .out_mask = .bool_,
+            .op_mask = .bool_,
+            .m = 70,
+            .n = 95,
+            .k = 130,
+            .transpose_a = false,
+            .transpose_b = true,
+            .batch_ndim = 1,
+            .batch_size_out = 1,
+        }).steel_masked;
+        try std.testing.expectEqualStrings(
+            "steel_gemm_block_outmask_bool__opmask_bool__nt_bfloat16_bfloat16_bm64_bn64_bk16_wm2_wn2_MN_naligned_K_naligned",
+            p_steel.kernel_name.slice(),
+        );
+    }
+
+    // 3. gather_mm: rhs_nax (bm=16/32/64), rhs non-NAX, gather_mv, gather_mm_wide, steel_gather_mm.
+    {
+        const p_rhs_nax_16 = sm.planGatherMmRhs(.bfloat16, 12, 64, 64, 4, false, true, true);
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_steel_gemm_gather_nax, p_rhs_nax_16.unit);
+        try std.testing.expectEqual(@as(u32, 16), p_rhs_nax_16.bm);
+        try std.testing.expectEqualStrings("steel_gather_mm_rhs_nax_nn_bfloat16_bfloat16_bm16_bn128_bk128_wm1_wn4", p_rhs_nax_16.kernel_name.slice());
+
+        const p_rhs_nax_64 = sm.planGatherMmRhs(.float16, 400, 96, 128, 4, true, true, true);
+        try std.testing.expectEqual(@as(u32, 64), p_rhs_nax_64.bm);
+        try std.testing.expectEqualStrings("steel_gather_mm_rhs_nax_nt_float16_float16_bm64_bn128_bk128_wm2_wn4", p_rhs_nax_64.kernel_name.slice());
+
+        const p_rhs_non_nax = sm.planGatherMmRhs(.float32, 40, 37, 70, 3, true, false, true);
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_ops_mlx_steel_gemm_gather, p_rhs_non_nax.unit);
+        try std.testing.expectEqualStrings("steel_gather_mm_rhs_nt_float32_float32_bm16_bn64_bk16_wm1_wn2", p_rhs_non_nax.kernel_name.slice());
+
+        const p_mv = sm.planGatherMv(.bfloat16, 67, 132, 4, false, true);
+        try std.testing.expect(!p_mv.transpose_mat);
+        try std.testing.expectEqualStrings("gemv_gather_bfloat16_bm4_bn1_sm1_sn32_tm4_tn4", p_mv.kernel_name.slice());
+
+        const a_bstr = [_]i64{ 4 * 64 };
+        const b_bstr = [_]i64{ 64 * 64 };
+        const p_wide = sm.planGatherMmWide(.bfloat16, 4, 64, 64, 3, 64, 64, 0, 0, &a_bstr, &b_bstr, 17).?;
+        try std.testing.expectEqualStrings("gemv_wide_gather_bfloat16_nv4_kl32", p_wide.kernel_name.slice());
+
+        const p_steel = sm.planGatherMmSteel(.float16, 17, 35, 68, 2, 6, true, false, 's');
+        try std.testing.expect(p_steel.has_batch);
+        try std.testing.expectEqualStrings("steel_gather_mm_tn_float16_float16_bm64_bn64_bk16_wm1_wn2", p_steel.kernel_name.slice());
+    }
+}
+
 test {
     _ = @import("pagesize_slice_b_tests.zig");
     _ = @import("memory_budget_owner_tests.zig");
