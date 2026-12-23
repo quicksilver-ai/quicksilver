@@ -12832,15 +12832,14 @@ test "stock_route (#579): bf16 affine quantized_matmul takes stock's kernels at 
     try std.testing.expectEqual(.metal3_2, qs.metal_units.get(sr.SPLITK_ACCUM_UNIT).metal_std);
 
     // Every other route of dispatch_qmm_t stays on the existing path.
-    var calls: [7]sr.QmmCall = @splat(base);
+    var calls: [6]sr.QmmCall = @splat(base);
     calls[0].m = 0;
     calls[1].bits = 4; // mlx_nax_qmm.zig owns b4 and b2 at group 64
     calls[2].group_size = 32;
     calls[3].transpose = false;
-    calls[4].dtype = .float16;
-    calls[5].m = 1; // qmv_quad (bf16 stays legacy_fallback)
-    calls[5].k = 128;
-    calls[6].bits = 6; // 6-bit matrices
+    calls[4].m = 1; // qmv_quad (bf16 stays legacy_fallback)
+    calls[4].k = 128;
+    calls[5].bits = 6; // 6-bit matrices
     for (calls) |call| try std.testing.expect(sr.routeQmm(call) == .legacy_fallback);
 }
 
@@ -12991,6 +12990,161 @@ test "stock_route (#579): float32 affine quantized_matmul routes (NAX + non-NAX,
         .{ .mode = .affine, .dtype = .float32, .bits = 6, .group_size = 128, .transpose = true, .m = 128, .n = 2048, .k = 1024, .x_offset = 0, .w_offset = 0, .supports_nax = false, .arch_gen = 13, .arch_size = 's', .gpu_cores = 32 },
         .{ .mode = .affine, .dtype = .float32, .bits = 4, .group_size = 32, .transpose = false, .m = 8, .n = 128, .k = 128, .x_offset = 0, .w_offset = 0, .supports_nax = false, .arch_gen = 15, .arch_size = 'd', .gpu_cores = 60 },
         .{ .mode = .affine, .dtype = .float32, .bits = 2, .group_size = 128, .transpose = false, .m = 1, .n = 128, .k = 8256, .x_offset = 0, .w_offset = 0, .supports_nax = false, .arch_gen = 0, .arch_size = 0, .gpu_cores = 10 },
+    };
+    for (non_nax_probes) |probe| {
+        const p = sr.routeQmm(probe).stock;
+        try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.unit).metal_std);
+        try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.accum_unit).metal_std);
+    }
+}
+
+test "stock_route (#579): float16 affine quantized_matmul routes (NAX + non-NAX, transpose + non-transpose)" {
+    const sr = qs.mlx.stock_route;
+    const base: sr.QmmCall = .{
+        .mode = .affine,
+        .dtype = .float16,
+        .bits = 4,
+        .group_size = 64,
+        .transpose = true,
+        .m = 64,
+        .n = 256,
+        .k = 1024,
+        .x_offset = 0,
+        .w_offset = 0,
+        .supports_nax = true,
+        .enable_tf32 = true,
+        .arch_gen = 17,
+        .arch_size = 's',
+        .gpu_cores = 40,
+    };
+
+    // 1. qmv_quad (K=64/128, power-of-two bits) — includes omlx.smoke.qmm_f16 (4x64 @ 32x64^T b4 g64).
+    {
+        var c = base;
+        c.m = 4;
+        c.n = 32;
+        c.k = 64;
+        const p = sr.routeQmm(c).stock;
+        try std.testing.expectEqualStrings("affine_qmv_quad_float16_t_gs_64_b_4_d_64_batch_0", p.kernel_name.slice());
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized_qmv_f16, p.unit);
+        try std.testing.expect(!p.takes_m);
+        try std.testing.expect(!p.is_qmv_wide);
+        try std.testing.expectEqual([3]u32{ 32, 1, 1 }, p.group_dims);
+    }
+
+    // 2. qmv_nax (NAX, bits in {3,4,5,6,8}) vs b2 decline vs x_offset % 16 != 0 decline vs non-NAX qmv_mma.
+    {
+        var c = base;
+        c.m = 4;
+        c.n = 1024;
+        c.k = 1024;
+        const nax_b4 = sr.routeQmm(c).stock;
+        try std.testing.expectEqualStrings("affine_qmv_nax_float16_t_gs_64_b_4_hgs_0_wk_8_bn_32", nax_b4.kernel_name.slice());
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized_qmm_f16_nax, nax_b4.unit);
+
+        // b2 declines qmv_nax on NAX and falls through to qmv_wide.
+        c.bits = 2;
+        c.m = 6;
+        const nax_b2 = sr.routeQmm(c).stock;
+        try std.testing.expectEqualStrings("affine_qmv_wide_float16_t_gs_64_b_2_hgs_0_nv_6_kl_8_batch_0", nax_b2.kernel_name.slice());
+        try std.testing.expect(nax_b2.is_qmv_wide);
+
+        // Unaligned x_offset (2 bytes, % 16 != 0) declines qmv_nax -> qmv_wide.
+        c.bits = 4;
+        c.x_offset = 2;
+        const off_dec = sr.routeQmm(c).stock;
+        try std.testing.expectEqualStrings("affine_qmv_wide_float16_t_gs_64_b_4_hgs_0_nv_6_kl_8_batch_0", off_dec.kernel_name.slice());
+
+        // Non-NAX gen 16 -> qmv_mma bn=16 tm=1 (N*K >= 2^20); gen 14 -> qmv_mma bn=32 tm=1 (N*K >= 2^21); M=10 -> bn=16 tm=2.
+        c.x_offset = 0;
+        c.supports_nax = false;
+        c.arch_gen = 16;
+        try std.testing.expectEqualStrings("affine_qmv_mma_float16_t_gs_64_b_4_hgs_0_wk_4_bn_16_tm_1", sr.routeQmm(c).stock.kernel_name.slice());
+        c.arch_gen = 14;
+        c.k = 2048;
+        try std.testing.expectEqualStrings("affine_qmv_mma_float16_t_gs_64_b_4_hgs_0_wk_4_bn_32_tm_1", sr.routeQmm(c).stock.kernel_name.slice());
+        c.m = 10;
+        try std.testing.expectEqualStrings("affine_qmv_mma_float16_t_gs_64_b_4_hgs_0_wk_4_bn_16_tm_2", sr.routeQmm(c).stock.kernel_name.slice());
+    }
+
+    // 3. NAX staged (wm=4, wn=1) vs TGP (wm=2, wn=2) on unaligned x_offset and unaligned N, plus split-K copy_x.
+    {
+        var c = base;
+        c.m = 40;
+        c.n = 256;
+        c.k = 1024;
+        const sk = sr.routeQmm(c).stock;
+        try std.testing.expectEqualStrings("affine_qmm_t_nax_splitk_float16_t_gs_64_b_4_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", sk.kernel_name.slice());
+        try std.testing.expectEqualStrings("steel_gemm_splitk_accum_float16_float32", sk.accumKernelName());
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized_qmm_f16, sk.accum_unit);
+        try std.testing.expectEqual([3]u32{ 128, 1, 1 }, sk.group_dims);
+        try std.testing.expect(!sk.copy_x);
+
+        // Unaligned x_offset in split-K sets copy_x=true and still selects staged wm=4,wn=1.
+        c.x_offset = 2;
+        const sk_off = sr.routeQmm(c).stock;
+        try std.testing.expectEqualStrings("affine_qmm_t_nax_splitk_float16_t_gs_64_b_4_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", sk_off.kernel_name.slice());
+        try std.testing.expect(sk_off.copy_x);
+
+        // Non-split-K (K=64) with aligned x_offset -> staged; unaligned x_offset -> TGP bm=64 wm=2 wn=2, copy_x=false.
+        c.n = 128;
+        c.k = 64;
+        c.x_offset = 0;
+        try std.testing.expectEqualStrings("affine_qmm_t_nax_float16_t_gs_64_b_4_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1", sr.routeQmm(c).stock.kernel_name.slice());
+        c.x_offset = 2;
+        const tgp64 = sr.routeQmm(c).stock;
+        try std.testing.expectEqualStrings("affine_qmm_t_nax_float16_t_gs_64_b_4_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_2_wn_2", tgp64.kernel_name.slice());
+        try std.testing.expect(!tgp64.copy_x);
+        try std.testing.expectEqual([3]u32{ 32, 2, 2 }, tgp64.group_dims);
+
+        // M=28 <= 32, N=2112 > 2048 (vector_limit=25), K=64, x_offset=2 -> TGP bm=32 wm=2 wn=2.
+        c.m = 28;
+        c.n = 2112;
+        c.k = 64;
+        c.bits = 8;
+        const tgp32 = sr.routeQmm(c).stock;
+        try std.testing.expectEqualStrings("affine_qmm_t_nax_float16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_32_bn_64_wm_2_wn_2", tgp32.kernel_name.slice());
+    }
+
+    // 4. Non-transposed: qmm_n_nax, qmm_n, qvm, qvm_splitk (spk=8, spk=32; scratchBytes == 0).
+    {
+        var c = base;
+        c.transpose = false;
+        c.m = 8;
+        c.n = 128;
+        c.k = 128;
+        try std.testing.expectEqualStrings("affine_qmm_n_nax_float16_t_gs_64_b_4_hgs_0_alN_0_batch_0_bm_64_bn_64_wm_2_wn_2", sr.routeQmm(c).stock.kernel_name.slice());
+        c.supports_nax = false;
+        try std.testing.expectEqualStrings("affine_qmm_n_float16_t_gs_64_b_4_hgs_0_alN_0_batch_0_bm_32_bn_32", sr.routeQmm(c).stock.kernel_name.slice());
+        c.m = 2;
+        c.k = 256;
+        const qvm = sr.routeQmm(c).stock;
+        try std.testing.expectEqualStrings("affine_qvm_float16_t_gs_64_b_4_hgs_0_batch_0", qvm.kernel_name.slice());
+        try std.testing.expectEqual([3]u32{ 2, 2, 1 }, qvm.grid);
+        c.k = 1024;
+        const spk8 = sr.routeQmm(c).stock;
+        try std.testing.expectEqualStrings("affine_qvm_splitk_float16_t_gs_64_b_4_hgs_0_spk_8", spk8.kernel_name.slice());
+        try std.testing.expectEqualStrings("qvm_splitk_accum_float16_spk_8", spk8.accumKernelName());
+        try std.testing.expect(spk8.isQvmSplitK());
+        try std.testing.expect(!spk8.usesExternalQvmSplitKReduce());
+        try std.testing.expectEqual(qs.DType.float16, spk8.partialDType());
+        try std.testing.expectEqual(@as(usize, 2 * 128 * 8 * 2), try spk8.scratchBytes(c.m, c.n));
+        try std.testing.expectEqual([3]u32{ 2, 2, 8 }, spk8.grid);
+        c.k = 8256;
+        const spk32 = sr.routeQmm(c).stock;
+        try std.testing.expectEqualStrings("affine_qvm_splitk_float16_t_gs_64_b_4_hgs_0_spk_32", spk32.kernel_name.slice());
+        try std.testing.expectEqualStrings("qvm_splitk_accum_float16_spk_32", spk32.accumKernelName());
+        try std.testing.expectEqual([3]u32{ 2, 2, 32 }, spk32.grid);
+    }
+
+    // 5. Invariant: every non-NAX float16 route and its split-K accum unit must be Metal 3.2.
+    const non_nax_probes = [_]sr.QmmCall{
+        .{ .mode = .affine, .dtype = .float16, .bits = 4, .group_size = 64, .transpose = true, .m = 4, .n = 32, .k = 64, .x_offset = 0, .w_offset = 0, .supports_nax = false, .arch_gen = 0, .arch_size = 0, .gpu_cores = 10 },
+        .{ .mode = .affine, .dtype = .float16, .bits = 4, .group_size = 64, .transpose = true, .m = 4, .n = 1024, .k = 1024, .x_offset = 0, .w_offset = 0, .supports_nax = false, .arch_gen = 16, .arch_size = 's', .gpu_cores = 40 },
+        .{ .mode = .affine, .dtype = .float16, .bits = 8, .group_size = 128, .transpose = true, .m = 40, .n = 256, .k = 1024, .x_offset = 0, .w_offset = 0, .supports_nax = false, .arch_gen = 14, .arch_size = 'g', .gpu_cores = 10 },
+        .{ .mode = .affine, .dtype = .float16, .bits = 5, .group_size = 32, .transpose = true, .m = 40, .n = 70, .k = 32, .x_offset = 0, .w_offset = 0, .supports_nax = false, .arch_gen = 13, .arch_size = 's', .gpu_cores = 32 },
+        .{ .mode = .affine, .dtype = .float16, .bits = 4, .group_size = 64, .transpose = false, .m = 8, .n = 128, .k = 128, .x_offset = 0, .w_offset = 0, .supports_nax = false, .arch_gen = 15, .arch_size = 'd', .gpu_cores = 60 },
+        .{ .mode = .affine, .dtype = .float16, .bits = 8, .group_size = 64, .transpose = false, .m = 1, .n = 128, .k = 8256, .x_offset = 0, .w_offset = 0, .supports_nax = false, .arch_gen = 0, .arch_size = 0, .gpu_cores = 10 },
     };
     for (non_nax_probes) |probe| {
         const p = sr.routeQmm(probe).stock;
