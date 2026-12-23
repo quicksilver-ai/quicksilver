@@ -1,6 +1,6 @@
 # Quicksilver Metal execution design
 
-**Status:** proposal page (not implemented) for quicksilver-ai/quicksilver main, checked against dad826d5 on 2026-12-21. "We" is the Quicksilver maintainers. We checked the Inference state section and the KLD gloss against aab72e36 on 2026-12-22, and the replay batch conditions against 562671dd. We checked the KV graph refusal, `KvPool.replay` and the compaction sentence against 7b13f91a on 2026-12-23.
+**Status:** proposal page (not implemented) for quicksilver-ai/quicksilver main, checked against dad826d5 on 2026-12-21. "We" is the Quicksilver maintainers. We checked the Inference state section and the KLD gloss against aab72e36 on 2026-12-22, and the replay batch conditions against 562671dd. We checked the KV graph refusal, `KvPool.replay` and the compaction sentence against 7b13f91a on 2026-12-23, and the `MemoryLedger` paragraph against a00864f4 on 2026-12-23.
 
 This proposal refines the [decode flow](DESIGN.md#4-decode-flow) of the first design (commit 2bf2b0f2) for Apple Silicon. It would keep direct Zig encoding, the existing replay path and the existing MLX boundary. It would put lifetime and validation decisions in one submission layer, shared by eager execution and replay. No submission layer exists today. Each section below states the proposal and then names the nearest code that exists today.
 
@@ -36,7 +36,9 @@ The proposal would give each stream a bounded ring of submission slots. A caller
 
 The submission layer would charge live allocations once per device: persistent weights, state, scratch, exports and cached resources. It would cap both bytes and submission slots. Under pressure it would evict idle graphs and buffers, then retry the allocation once. On failure it would report the requested and available bytes. Unload would close admission, invalidate lookup entries and drain outstanding work before it destroys resources.
 
-**Code today:** [SlabPool.setBackpressure](../src/pool.zig) applies hold-based backpressure against a memory limit for large cache misses. In [hold.zig](../src/lifecycle/hold.zig), `HoldContext.closeOwner` closes the owner gate and waits until active owner sections exit. `HoldContext.waitForInflightHandlers` waits until every in-flight completion handler has finished. `Arena.reset` and `Arena.restore` ([arena.zig](../src/arena.zig)) call `Hold.waitForReuse` first, so a busy arena is not reused. No per-device charge across all allocation kinds and no eviction of idle graphs exist.
+**Code today:** [SlabPool.setBackpressure](../src/pool.zig) applies hold-based backpressure against a memory limit for large cache misses. In [hold.zig](../src/lifecycle/hold.zig), `HoldContext.closeOwner` closes the owner gate and waits until active owner sections exit. `HoldContext.waitForInflightHandlers` waits until every in-flight completion handler has finished. `Arena.reset` and `Arena.restore` ([arena.zig](../src/arena.zig)) call `Hold.waitForReuse` first, so a busy arena is not reused.
+
+One `MemoryLedger` per device ([device_facts.zig](../src/device_facts.zig)) admits each buffer allocation before the backend call. It also admits each host wrap that no backing lease covers (`allocDomainWithHoldContext` and `wrapHostRange` in [buffer.zig](../src/buffer.zig)). The ledger has two limits. The allocation ceiling is total memory minus an OS reserve (`effectiveAllocCeiling` in [profile.zig](../packages/quickdevice/src/profile.zig)). The wired-residency ceiling is at most the allocation ceiling. `qsrv` can only lower the allocation limit ([ENVIRONMENT.md](ENVIRONMENT.md)). When allocation headroom is too small for a cache miss, `SlabPool` evicts idle slabs first. No eviction of idle graphs exists.
 
 ## Replay validity and ordering
 
