@@ -40,6 +40,20 @@ pub const BufferRef = struct {
     }
 };
 
+/// True iff two ops must keep their order: one of them writes a buffer that the other one uses, or a buffer is unknown.
+pub fn opsConflict(a: []const BufferRef, b: []const BufferRef) bool {
+    for (a) |x| {
+        if (x.is_inline) continue;
+        if (x.buf_raw == 0) return true;
+        for (b) |y| {
+            if (y.is_inline) continue;
+            if (y.buf_raw == 0) return true;
+            if (x.buf_raw == y.buf_raw and (x.is_write or y.is_write)) return true;
+        }
+    }
+    return false;
+}
+
 /// Dynamic intra-CB hazard tracker for `MTLDispatchTypeConcurrent` encoders.
 pub const WaveEngine = struct {
     enabled: bool = false,
@@ -84,6 +98,28 @@ pub const WaveEngine = struct {
         return true;
     }
 
+    /// The hazard rule: true iff an op with these accesses must wait for the ops of the current wave. Changes nothing.
+    pub fn needsBarrier(self: *const WaveEngine, refs: []const BufferRef) bool {
+        const dirty_slice = self.dirty_writes[0..self.dirty_len];
+        const reads_slice = self.recent_reads[0..self.reads_len];
+        for (refs) |r| {
+            if (r.buf_raw == 0) {
+                if (r.is_inline) continue;
+                // Unexpected non-inline null handle: force conservative barrier if any prior wave activity.
+                if (self.hasPendingActivity()) return true;
+                continue;
+            }
+            if (r.is_managed and !r.is_write) {
+                // Immutable weight-read fast path: skip O(N) scan when no managed buffer was written.
+                if (self.dirty_has_managed and containsRaw(dirty_slice, r.buf_raw)) return true;
+                continue;
+            }
+            if (containsRaw(dirty_slice, r.buf_raw)) return true;
+            if (r.is_write and ((r.is_managed and self.read_any_managed) or containsRaw(reads_slice, r.buf_raw))) return true;
+        }
+        return false;
+    }
+
     /// Evaluate RAW/WAR/WAW hazards for one eager op and update tracked sets.
     /// Returns `true` iff the caller must emit `memoryBarrierBuffers()` before dispatching the op.
     pub fn prepareOp(
@@ -92,38 +128,7 @@ pub const WaveEngine = struct {
     ) bool {
         if (!self.enabled) return false;
 
-        var need_barrier = false;
-        const dirty_slice = self.dirty_writes[0..self.dirty_len];
-        const reads_slice = self.recent_reads[0..self.reads_len];
-
-        for (refs) |r| {
-            if (r.buf_raw == 0) {
-                if (r.is_inline) continue;
-                // Unexpected non-inline null handle: force conservative barrier if any prior wave activity.
-                if (self.hasPendingActivity()) {
-                    need_barrier = true;
-                    break;
-                }
-                continue;
-            }
-            if (r.is_managed and !r.is_write) {
-                // Immutable weight-read fast path: skip O(N) scan when no managed buffer was written.
-                if (self.dirty_has_managed and containsRaw(dirty_slice, r.buf_raw)) {
-                    need_barrier = true;
-                    break;
-                }
-                continue;
-            }
-            if (containsRaw(dirty_slice, r.buf_raw)) {
-                need_barrier = true;
-                break;
-            }
-            if (r.is_write and ((r.is_managed and self.read_any_managed) or containsRaw(reads_slice, r.buf_raw))) {
-                need_barrier = true;
-                break;
-            }
-        }
-
+        var need_barrier = self.needsBarrier(refs);
         if (need_barrier) {
             self.barrier_count += 1;
             self.reset();

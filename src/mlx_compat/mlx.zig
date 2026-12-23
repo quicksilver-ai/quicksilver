@@ -29,6 +29,7 @@ pub const dtype_rules = @import("dtype_rules.zig");
 pub const array_format = @import("array_format.zig");
 pub const host_f64_ops = @import("host_f64_ops.zig");
 pub const stock_route = @import("stock_route.zig");
+pub const order_window = @import("order_window.zig");
 
 /// The one math order of the `mlx_*` ABI (#562): everything reached from this file runs stock
 /// MLX's order, whatever the process default (`QUICKSILVER_MATH_ORDER`, `qs_ext_set_math_order`).
@@ -546,6 +547,7 @@ fn wavePrepareOp(
         idx += 1;
     }
 
+    if (order_window.forEncoder(enc)) |w| return w.beginOp(enc, refs);
     if (we.prepareOp(refs)) {
         enc.memoryBarrierBuffers();
     }
@@ -563,6 +565,7 @@ fn wavePrepareGraphReplay(
     has_managed_retained: bool,
     ext_write_has_managed: bool,
 ) void {
+    if (order_window.forEncoder(enc)) |w| w.flush();
     if (!we.enabled) return;
     var n_outs: usize = 0;
     for (fresh_outs) |opt_ob| {
@@ -759,6 +762,8 @@ const ActiveStream = struct {
     prefill_early_kicked: bool = false,
     flush_policy: root.FlushPolicy = root.FlushPolicy.defaults,
     wave_engine: root.WaveEngine = .{},
+    /// Puts independent operations of the open eager command buffer next to each other.
+    window: ?*order_window.Window = null,
     inflight: [INFLIGHT_RING_LEN]InflightCb = @splat(.{}),
     completed_epoch: std.atomic.Value(u64) = .init(EPOCH_NONE),
     submitted_epoch: std.atomic.Value(u64) = .init(EPOCH_NONE),
@@ -842,6 +847,7 @@ const ActiveStream = struct {
         self.wave_engine.enabled = false;
         self.wave_engine.reset();
         self.wave_engine.barrier_count = 0;
+        self.window = null;
         @memset(&self.inflight, .{});
         self.completed_epoch = .init(EPOCH_NONE);
         self.submitted_epoch = .init(EPOCH_NONE);
@@ -899,6 +905,11 @@ const ActiveStream = struct {
         std.debug.assert(self.handled_through.load(.acquire) >= self.submitted_epoch.load(.acquire));
         std.debug.assert(self.hold_ctx.inflightHandlers() == 0);
 
+        if (self.window) |w| {
+            w.deinit();
+            std.heap.c_allocator.destroy(w);
+            self.window = null;
+        }
         if (self.owns_event) {
             self.event.deinit();
             self.owns_event = false;
@@ -1342,7 +1353,8 @@ const ActiveStream = struct {
         }
 
         const use_concurrent = true;
-        const enc = try cb.beginComputeConcurrent();
+        var enc = try cb.beginComputeConcurrent();
+        if (self.window) |w| w.open(&enc);
         const ep = self.nextEpoch();
         self.setOpenSlotLocked(.{ .eager = .{
             .cb = cb,
@@ -2020,6 +2032,9 @@ const Runtime = struct {
             streamFlushPolicy(self.ctx.dev),
         );
         self.streams[0].owns_event = true;
+        const window = try std.heap.c_allocator.create(order_window.Window);
+        window.init(self.ctx.queue.vt, &self.streams[0].wave_engine, order_window.EAGER_CAP);
+        self.streams[0].window = window;
         self.pool.setBackpressure(
             &g_active_bytes,
             &self.memory_limit,
@@ -5665,29 +5680,35 @@ pub const NativeGraph = struct {
                 }
                 ext.device.Stream.flushResidencyForVerify(rt.ctx.queue.vt, rt.ctx.queue.raw);
             }
-            self.graph.replayWithMode(enc, pts, barrier_mode) catch |e| {
-                if (bt_enabled) {
-                    enc.memoryBarrierBuffers();
-                    rt.streams[0].wave_engine.barrier_count += 1;
-                    rt.streams[0].wave_engine.reset();
-                }
-                return e;
-            };
+            {
+                // A graph's commands carry the backend's own table and their own barriers.
+                const window = order_window.forEncoder(enc);
+                if (window) |w| w.beginDirect(enc);
+                defer if (window) |w| w.endDirect(enc);
+                self.graph.replayWithMode(enc, pts, barrier_mode) catch |e| {
+                    if (bt_enabled) {
+                        enc.memoryBarrierBuffers();
+                        rt.streams[0].wave_engine.barrier_count += 1;
+                        rt.streams[0].wave_engine.reset();
+                    }
+                    return e;
+                };
 
-            if (any_copy_out) {
-                if (bt_enabled) enc.memoryBarrierBuffers();
-                for (self.out_specs.items, 0..) |os, i| {
-                    if (self.out_direct_patch_ids.items[i] == null) {
-                        if (fresh_outs[i]) |fb| {
-                            if (os.elemCount() > 0) {
-                                encodeTensorCopy(&rt.ctx, enc, os, fb.outputTensor()) catch |e| {
-                                    if (bt_enabled) {
-                                        enc.memoryBarrierBuffers();
-                                        rt.streams[0].wave_engine.barrier_count += 1;
-                                        rt.streams[0].wave_engine.reset();
-                                    }
-                                    return e;
-                                };
+                if (any_copy_out) {
+                    if (bt_enabled) enc.memoryBarrierBuffers();
+                    for (self.out_specs.items, 0..) |os, i| {
+                        if (self.out_direct_patch_ids.items[i] == null) {
+                            if (fresh_outs[i]) |fb| {
+                                if (os.elemCount() > 0) {
+                                    encodeTensorCopy(&rt.ctx, enc, os, fb.outputTensor()) catch |e| {
+                                        if (bt_enabled) {
+                                            enc.memoryBarrierBuffers();
+                                            rt.streams[0].wave_engine.barrier_count += 1;
+                                            rt.streams[0].wave_engine.reset();
+                                        }
+                                        return e;
+                                    };
+                                }
                             }
                         }
                     }

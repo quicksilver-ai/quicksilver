@@ -9716,6 +9716,266 @@ test "WaveEngine: graph replay entry/exit and back-to-back exec_arena barrier" {
     try std.testing.expectEqual(@as(u32, 4), w.barrierCount());
 }
 
+/// Backend stand-in for the order window tests: logs what reaches the encoder.
+const WindowLog = struct {
+    const wave = qs.wave_engine;
+    const Window = qs.mlx.order_window.Window;
+    const Event = union(enum) { barrier, kernel: usize, bytes: u8, tgmem: usize, launch, end };
+    var log: std.ArrayListUnmanaged(Event) = .empty;
+    var raw: u8 = 0;
+
+    fn put(e: Event) void {
+        log.append(std.testing.allocator, e) catch unreachable;
+    }
+    fn setKernel(_: *anyopaque, k: *anyopaque) void {
+        put(.{ .kernel = @intFromPtr(k) });
+    }
+    fn setBuffer(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
+    fn setBytes(_: *anyopaque, p: *const anyopaque, _: usize, _: u32) void {
+        put(.{ .bytes = @as(*const u8, @ptrCast(p)).* });
+    }
+    fn setSharedMem(_: *anyopaque, len: usize, _: u32) void {
+        put(.{ .tgmem = len });
+    }
+    fn barrier(_: *anyopaque) void {
+        put(.barrier);
+    }
+    fn launch(_: *anyopaque, _: [3]u32, _: [3]u32) void {
+        put(.launch);
+    }
+    fn end(_: *anyopaque) void {
+        put(.end);
+    }
+
+    vt: qs.backend.VTable = undefined,
+    engine: wave.WaveEngine = .{ .enabled = true },
+    window: Window = undefined,
+    enc: qs.Encoder = undefined,
+
+    fn start(self: *WindowLog, cap: usize) void {
+        log = .empty;
+        self.vt.encSetKernel = setKernel;
+        self.vt.encSetBuffer = setBuffer;
+        self.vt.encSetBytes = setBytes;
+        self.vt.encSetSharedMem = setSharedMem;
+        self.vt.encBarrier = barrier;
+        self.vt.encLaunchBlocks = launch;
+        self.vt.encLaunchThreads = launch;
+        self.vt.encEnd = end;
+        self.window.init(&self.vt, &self.engine, cap);
+        self.enc.raw = &raw;
+        self.enc.vt = &self.vt;
+        self.window.open(&self.enc);
+    }
+    fn stop(self: *WindowLog) void {
+        self.window.deinit();
+        log.deinit(std.testing.allocator);
+    }
+    /// Encodes operation `id` through the encoder's own table, as every `mlx_*` operation does.
+    fn op(self: *WindowLog, id: u8, declared: []const wave.BufferRef, bound: []const usize) void {
+        self.window.beginOp(&self.enc, declared);
+        self.enc.vt.encSetKernel(&raw, @ptrFromInt(id));
+        for (bound, 0..) |b, slot| self.enc.vt.encSetBuffer(&raw, @ptrFromInt(b), 0, @intCast(slot));
+        const v = id; // gone after this call: the window must have copied it
+        self.enc.vt.encSetBytes(&raw, &v, 1, 9);
+        self.enc.vt.encLaunchThreads(&raw, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+    }
+    fn close(self: *WindowLog) void {
+        self.enc.vt.encEnd(&raw);
+    }
+    fn r(b: usize) wave.BufferRef {
+        return .{ .buf_raw = b };
+    }
+    fn w(b: usize) wave.BufferRef {
+        return .{ .buf_raw = b, .is_write = true };
+    }
+    /// The operations in the order they reached the backend, with 0 for a barrier.
+    fn order(buf: []u8) []const u8 {
+        var n: usize = 0;
+        for (log.items) |e| switch (e) {
+            .barrier => {
+                buf[n] = 0;
+                n += 1;
+            },
+            .kernel => |k| {
+                buf[n] = @intCast(k);
+                n += 1;
+            },
+            else => {},
+        };
+        return buf[0..n];
+    }
+};
+
+test "order window: independent chains share waves, a single chain keeps its order and its barriers" {
+    const L = WindowLog;
+    var buf: [32]u8 = undefined;
+    {
+        // Two chains, one after the other: 1 -> 2 -> 3 and 4 -> 5 -> 6. Program order needs 4 barriers.
+        var t: L = .{};
+        t.start(8);
+        defer t.stop();
+        t.op(1, &.{ L.r(16), L.w(32) }, &.{});
+        t.op(2, &.{ L.r(32), L.w(48) }, &.{});
+        t.op(3, &.{ L.r(48), L.w(64) }, &.{});
+        t.op(4, &.{ L.r(16), L.w(80) }, &.{});
+        t.op(5, &.{ L.r(80), L.w(96) }, &.{});
+        t.op(6, &.{ L.r(96), L.w(112) }, &.{});
+        try std.testing.expectEqual(@as(usize, 0), L.log.items.len); // held until the encoder ends
+        t.close();
+        try std.testing.expectEqualSlices(u8, &.{ 1, 4, 0, 2, 5, 0, 3, 6 }, L.order(&buf));
+        try std.testing.expect(L.log.items[L.log.items.len - 1] == .end);
+    }
+    {
+        var t: L = .{};
+        t.start(8);
+        defer t.stop();
+        t.op(1, &.{ L.r(16), L.w(32) }, &.{});
+        t.op(2, &.{ L.r(32), L.w(48) }, &.{});
+        t.op(3, &.{ L.r(48), L.w(32) }, &.{}); // writes what 2 reads and 1 wrote
+        t.close();
+        try std.testing.expectEqualSlices(u8, &.{ 1, 0, 2, 0, 3 }, L.order(&buf));
+    }
+}
+
+test "order window: a buffer that is bound but not declared counts as written" {
+    const L = WindowLog;
+    var buf: [32]u8 = undefined;
+    var t: L = .{};
+    t.start(8);
+    defer t.stop();
+    t.op(1, &.{ L.r(16), L.w(32) }, &.{ 16, 32 });
+    t.op(2, &.{ L.r(32), L.w(48) }, &.{ 32, 48, 64 }); // 64 is not declared
+    t.op(3, &.{ L.r(64), L.w(80) }, &.{ 64, 80 }); // without the rule it would run beside 1
+    t.close();
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0, 2, 0, 3 }, L.order(&buf));
+    try std.testing.expectEqual(@as(u64, 1), t.window.n_undeclared);
+}
+
+test "order window: random programs keep every conflicting pair in order with a barrier between" {
+    const L = WindowLog;
+    const n_ops = 40;
+    var prng = std.Random.DefaultPrng.init(579);
+    const rnd = prng.random();
+    var moved: u64 = 0;
+    var spilled: u64 = 0;
+    for (0..300) |_| {
+        var refs: [n_ops][3]L.wave.BufferRef = undefined;
+        var t: L = .{};
+        t.start(1 + rnd.uintLessThan(usize, 16));
+        defer t.stop();
+        for (&refs, 0..) |*rs, i| {
+            for (rs) |*x| x.* = .{ .buf_raw = 16 * (1 + rnd.uintLessThan(usize, 24)), .is_write = false };
+            rs[2].is_write = true;
+            t.op(@intCast(i + 1), rs, &.{});
+            if (rnd.uintLessThan(u8, 12) == 0) for (0..150) |_| t.enc.vt.encLaunchThreads(&L.raw, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+        }
+        t.close();
+        spilled += t.window.n_spilled;
+        var pos: [n_ops]usize = @splat(0);
+        var wave_of: [n_ops]usize = @splat(0);
+        var seen: usize = 0;
+        var waves: usize = 0;
+        for (L.log.items, 0..) |e, at| switch (e) {
+            .barrier => waves += 1,
+            .kernel => |k| {
+                seen += 1;
+                pos[k - 1] = at;
+                wave_of[k - 1] = waves;
+                try std.testing.expectEqual(@as(u8, @intCast(k)), L.log.items[at + 1].bytes);
+            },
+            else => {},
+        };
+        try std.testing.expectEqual(@as(usize, n_ops), seen);
+        for (0..n_ops) |j| for (0..j) |i| {
+            var clash = false;
+            for (refs[i]) |a| for (refs[j]) |b| {
+                if (a.buf_raw == b.buf_raw and (a.is_write or b.is_write)) clash = true;
+            };
+            if (clash) try std.testing.expect(pos[i] < pos[j] and wave_of[i] < wave_of[j]);
+        };
+        moved += t.window.n_moved;
+    }
+    try std.testing.expect(moved > 1000 and spilled > 100); // the check above is empty if nothing moves
+}
+
+test "order window: size 0 leaves the encoder alone, size 1 is program order" {
+    const L = WindowLog;
+    var off: L = .{};
+    off.start(0);
+    try std.testing.expect(off.enc.vt == &off.vt);
+    try std.testing.expect(qs.mlx.order_window.forEncoder(&off.enc) == null);
+    off.stop();
+
+    var one: L = .{};
+    one.start(1);
+    defer one.stop();
+    one.op(1, &.{L.w(32)}, &.{});
+    one.op(2, &.{ L.r(32), L.w(48) }, &.{});
+    one.op(3, &.{L.w(64)}, &.{});
+    one.close();
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0, 2, 3 }, L.order(&buf));
+}
+
+test "order window: an operation that is too large for its record is sent whole, between barriers" {
+    const L = WindowLog;
+    const big: [4000]u8 = @splat(7);
+    // Too many commands, too many bytes, too many declared buffers, too many undeclared ones.
+    for (0..4) |case| {
+        var t: L = .{};
+        t.start(8);
+        defer t.stop();
+        t.op(1, &.{ L.r(16), L.w(32) }, &.{});
+        var many: [80]L.wave.BufferRef = undefined;
+        for (&many, 0..) |*x, i| x.* = L.r(16 * (i + 100));
+        t.op(2, if (case == 2) &many else &.{L.w(48)}, &.{});
+        const extra: usize = switch (case) {
+            0 => 200,
+            1 => 3,
+            2 => 0,
+            else => 90,
+        };
+        for (0..extra) |i| switch (case) {
+            0 => t.enc.vt.encLaunchThreads(&L.raw, .{ 1, 1, 1 }, .{ 1, 1, 1 }),
+            1 => t.enc.vt.encSetBytes(&L.raw, &big, big.len, 1),
+            else => t.enc.vt.encSetBuffer(&L.raw, @ptrFromInt(16 * (i + 500)), 0, 1),
+        };
+        t.op(3, &.{ L.r(16), L.w(64) }, &.{}); // independent, but it stays behind the large one
+        t.close();
+        var buf: [8]u8 = undefined;
+        try std.testing.expectEqualSlices(u8, &.{ 1, 0, 2, 0, 3 }, L.order(&buf));
+        try std.testing.expectEqual(@as(u64, 1), t.window.n_spilled);
+        var launches: usize = 0;
+        var sevens: usize = 0;
+        for (L.log.items) |e| switch (e) {
+            .launch => launches += 1,
+            .bytes => |b| sevens += @intFromBool(b == 7),
+            else => {},
+        };
+        try std.testing.expectEqual(@as(usize, if (case == 0) 203 else 3), launches);
+        try std.testing.expectEqual(@as(usize, if (case == 1) 3 else 0), sevens);
+    }
+}
+
+test "order window: threadgroup memory of one operation does not reach its new neighbour; direct encoding flushes first" {
+    const L = WindowLog;
+    var t: L = .{};
+    t.start(8);
+    defer t.stop();
+    t.op(1, &.{L.w(16)}, &.{});
+    t.enc.vt.encSetSharedMem(&L.raw, 128, 3);
+    t.op(2, &.{L.w(32)}, &.{});
+    t.window.beginDirect(&t.enc);
+    try std.testing.expect(t.enc.vt == &t.vt);
+    const want = [_]L.Event{ .{ .kernel = 1 }, .{ .bytes = 1 }, .launch, .{ .tgmem = 128 }, .{ .tgmem = 0 }, .{ .kernel = 2 }, .{ .bytes = 2 }, .launch };
+    try std.testing.expectEqualDeep(@as([]const L.Event, &want), L.log.items);
+    t.enc.bound_tgmem_mask = 0;
+    t.window.endDirect(&t.enc);
+    try std.testing.expect(qs.mlx.order_window.forEncoder(&t.enc) == &t.window);
+    t.close();
+}
+
 test "encoder: live XOR recording refuses attachRecorder on live encoder and verifyLive dual state" {
     var graph = qs.ReplayGraph.init(std.testing.allocator);
     defer graph.deinit();
