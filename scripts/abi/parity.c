@@ -3855,6 +3855,7 @@ static void emit_saved_file(const char *id,int rc,const char *path) {
 // A result keeps the memory order MLX gives it: its strides, then the float32 sum over it, whose kernel (and rounding)
 // depends on that order. The input is transposed (batch and row axes swapped, the last axis dense for 5 to 8).
 static mlx_array layout_op(const row *r,int k) {
+    note_input(r,r->dt);
     mlx_array x=make_with(r->dt,r->dims,r->rank,r->seeds[0],signed_value),v=mlx_array_new(),y=mlx_array_new();
     if(k<5) OK(mlx_transpose(&v,x,s)); else OK(mlx_transpose_axes(&v,x,(int[]){1,0,2},3,s));
     mlx_array none={0};

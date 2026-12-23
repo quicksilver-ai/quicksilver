@@ -8733,7 +8733,9 @@ fn saveSafetensorsImpl(target: SaveTarget, pm: *MapStrArrBox, mm: *MapStrStrBox)
 fn saveNpyImpl(target: SaveTarget, a: mlx_array) !void {
     var c = mlx_array_new();
     defer _ = mlx_array_free(c);
-    if (mlx_contiguous(&c, a, true, mlx_default_cpu_stream_new()) != 0) return error.InvalidArray;
+    // Stock copies on the default device, so float64 is refused while that is the GPU.
+    const s = if (g_default_dev_type == .cpu) mlx_default_cpu_stream_new() else mlx_default_gpu_stream_new();
+    if (mlx_contiguous(&c, a, true, s) != 0) return error.InvalidArray;
     const box = logicalBoxFromArr("mlx_save", c) orelse return error.InvalidArray;
     if (box.isEmpty()) return error.InvalidArray;
     try box.ensureHostReadable();
@@ -8783,13 +8785,19 @@ fn saveNpyImpl(target: SaveTarget, a: mlx_array) !void {
 }
 
 pub fn mlx_save(file: [*:0]const u8, a: mlx_array) callconv(.c) c_int {
-    saveNpyImpl(.{ .file = file }, a) catch |err| return failWithError("mlx_save", err);
+    saveNpyImpl(.{ .file = file }, a) catch |err| {
+        _ = failWithError("mlx_save", err);
+        return 1;
+    };
     return 0;
 }
 
 pub fn mlx_save_writer(out_stream: mlx_io_writer, a: mlx_array) callconv(.c) c_int {
     const io = readyIo(out_stream.ctx, "[save] Failed to open ") orelse return -1;
-    saveNpyImpl(.{ .writer = io }, a) catch |err| return failWithError("mlx_save_writer", err);
+    saveNpyImpl(.{ .writer = io }, a) catch |err| {
+        _ = failWithError("mlx_save_writer", err);
+        return 1;
+    };
     return 0;
 }
 
