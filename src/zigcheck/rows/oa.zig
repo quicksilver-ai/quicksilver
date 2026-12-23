@@ -333,7 +333,7 @@ pub const rows = [_]Row{
         .owners = &.{
             .{ .path = "src/encoder.zig" },
             .{ .path = "src/replay.zig", .decl = "ReplayGraph.bakeReplayBatch" },
-            .{ .path = "src/replay.zig", .decl = "ReplayGraph.replayWithMode" },
+            .{ .path = "src/replay.zig", .decl = "ReplayGraph.replayWithModeForKvPool" },
             // Holds back and reorders commands that `Encoder` has already validated (#579).
             .{ .path = "src/mlx_compat/order_window.zig" },
             .{ .path = "src/backend/backend.zig" },
@@ -810,7 +810,7 @@ test "OA-V1, OA-V1-W, OA-V1-OLD, OA-V1-Z2: validate* camel_prefix semantics, wit
             try zc.rules.checkBytes(
                 a,
                 "src/replay.zig",
-                "pub const ReplayGraph = struct { pub fn bakeReplayBatch() void {} pub fn replayWithMode() void {} };\n",
+                "pub const ReplayGraph = struct { pub fn bakeReplayBatch() void {} pub fn replayWithModeForKvPool() void {} };\n",
                 &single_z2,
                 NO_ALLOW,
                 &st_z,

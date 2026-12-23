@@ -169,8 +169,13 @@ def inject(root, args, fault):
         before = live()
         require(before[0] == b"new\n" and before[1] != old[1], "upgrade missing")
         consistent(before)
+    slots_before = sorted(p.name for p in Path(".qpk-history").iterdir() if p.name.startswith("qpk-"))
     run(args, fault)
     after = live()
+    if fault in ("enospc:stage", "enospc:copy-extract"):
+        slots_after = sorted(p.name for p in Path(".qpk-history").iterdir() if p.name.startswith("qpk-"))
+        require(slots_after == slots_before,
+                f"{fault} leaked staging slot in .qpk-history: {slots_before} -> {slots_after}")
     exchanged_faults = ("crash:exchanged", "crash:published", "fail:after-exchange", "fail:after-commit")
     if fault in exchanged_faults:
         if args == rollback:
@@ -253,6 +258,7 @@ def p08_add_and_remove_manifest_after_commit(root):
     all_crashes = (
         "crash:locked", "crash:staged", "crash:draft", "crash:pending",
         "crash:exchanged", "crash:published", "crash:before-manifest",
+        "enospc:manifest-write",
     )
     for point in all_crashes:
         seed(root, f"p08-add-{point.replace(':', '-')}")
@@ -262,7 +268,7 @@ def p08_add_and_remove_manifest_after_commit(root):
         run(("add", "path:upstream2", "--name", "extra"), point)
         require(manifest_file.read_bytes() == before_yaml,
                 f"qpk add mutated quickpack.yaml on {point}")
-        if point in ("crash:published", "crash:before-manifest"):
+        if point in ("crash:published", "crash:before-manifest", "enospc:manifest-write"):
             # Lock committed with extra, manifest still lacks it: --frozen refuses, install repairs.
             proc = start(("install", "--frozen"))
             out, _ = proc.communicate(timeout=30)
@@ -369,7 +375,7 @@ def property_single_process(root):
         "enospc:stage", "enospc:draft", "enospc:publish",
         "fail:after-exchange", "fail:after-commit",
     )
-    manifest_faults = common_install_faults + ("crash:before-manifest",)
+    manifest_faults = common_install_faults + ("crash:before-manifest", "enospc:manifest-write")
     rollback_faults = (
         "crash:locked", "crash:draft", "crash:pending", "crash:exchanged",
         "crash:published", "enospc:draft", "enospc:publish",
@@ -910,13 +916,100 @@ def t7_publication_class(root):
     print("PASS T10-rollback-restored-pin-and-manifest-warning", flush=True)
 
 
+def t15_enospc_gc_and_clean(root):
+    # Roll back to gen1 then install gen3 so gen2 becomes an unreachable history slot
+    # that `qpk gc` can delete.
+    seed(root, "t15-enospc-gc-clean")
+    patch.write_text("gen1\n")
+    run(install)
+    patch.write_text("gen2\n")
+    run(install)
+    # Roll back to gen1 and install gen3 so gen2 is now an unreachable history slot.
+    run(rollback)
+    patch.write_text("gen3\n")
+    run(install)
+    snap_before_gc = live()
+    hist_dir = Path(".qpk-history")
+    slots_before = sorted(p.name for p in hist_dir.iterdir() if p.name.startswith("qpk-"))
+    require(len(slots_before) >= 2, f"expected >=2 history slots before gc, got {slots_before}")
+
+    # 1. ENOSPC during `qpk gc` delete preserves live store, history, and passes `qpk verify`.
+    run(("gc",), "enospc:gc-delete")
+    consistent(snap_before_gc)
+    slots_after_fail = sorted(p.name for p in hist_dir.iterdir() if p.name.startswith("qpk-"))
+    require(slots_after_fail == slots_before,
+            f"enospc:gc-delete altered history slots: {slots_before} -> {slots_after_fail}")
+    run(("verify",))
+
+    # Re-running `qpk gc` cleanly succeeds and removes the unreachable slot.
+    run(("gc",))
+    consistent(snap_before_gc)
+    slots_after_gc = sorted(p.name for p in hist_dir.iterdir() if p.name.startswith("qpk-"))
+    require(len(slots_after_gc) < len(slots_before),
+            f"clean qpk gc did not remove unreachable slot: {slots_before} -> {slots_after_gc}")
+    run(("verify",))
+    print("PASS t15-enospc-gc-delete", flush=True)
+
+    # 2. ENOSPC during `qpk clean` preserves live `.quickpack/` intact and passes `qpk verify`.
+    run(("clean",), "enospc:clean")
+    consistent(snap_before_gc)
+    run(("verify",))
+
+    # Re-running `qpk clean` removes `.quickpack/` cleanly.
+    run(("clean",))
+    require(not Path(".quickpack").exists(), "qpk clean did not remove .quickpack")
+    print("PASS t15-enospc-clean", flush=True)
+
+
+def t16_enospc_patch_edit_manifest(root):
+    # #1397: `qpk patch edit` hitting ENOSPC on manifest write leaves quickpack.yaml
+    # unchanged, cleans up a newly created orphan patch file, and preserves a pre-existing
+    # file kept by `qpk patch remove`; clean retries succeed in both cases.
+    seed(root, "t16-enospc-patch-edit")
+    overlay = Path("patches/fixture/data")
+    old_yaml = manifest_file.read_bytes()
+    require(not overlay.exists(), "overlay should not exist before fresh patch edit")
+
+    run(("patch", "edit", "fixture", "data"), "enospc:manifest-write")
+    require(manifest_file.read_bytes() == old_yaml,
+            "patch edit mutated quickpack.yaml on enospc:manifest-write")
+    require(not overlay.exists(),
+            "patch edit leaked newly created orphan file on enospc:manifest-write")
+
+    # Clean retry succeeds and creates + registers the overlay.
+    run(("patch", "edit", "fixture", "data"))
+    require(overlay.exists(), "clean retry of patch edit did not create overlay")
+    overlay.write_text("user-custom-edit\n")
+    run(("patch", "remove", "fixture", "patches/fixture/data"))
+    require(overlay.read_text() == "user-custom-edit\n",
+            "patch remove did not preserve kept overlay file")
+
+    # ENOSPC while re-registering a pre-existing file must NOT delete user's kept file.
+    yaml_removed = manifest_file.read_bytes()
+    run(("patch", "edit", "fixture", "data"), "enospc:manifest-write")
+    require(manifest_file.read_bytes() == yaml_removed,
+            "patch edit re-register mutated quickpack.yaml on enospc:manifest-write")
+    require(overlay.exists() and overlay.read_text() == "user-custom-edit\n",
+            "patch edit deleted or modified pre-existing file on enospc:manifest-write")
+
+    # Clean retry re-registers the kept file without overwriting user edits.
+    run(("patch", "edit", "fixture", "data"))
+    require(overlay.read_text() == "user-custom-edit\n",
+            "clean retry of patch edit overwrote kept user edits")
+    run(("install", "--no-build", "fixture"))
+    require(Path(".quickpack/kernels/fixture/data").read_text() == "user-custom-edit\n",
+            "re-registered overlay did not apply on install")
+    run(("verify",))
+    print("PASS t16-enospc-patch-edit-manifest", flush=True)
+
+
 original = Path.cwd()
 with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
     root = Path(tmp).resolve()
     try:
         for args in (install, rollback):
             if args == install:
-                for fault in ("crash:locked", "crash:staged", "enospc:stage"):
+                for fault in ("crash:locked", "crash:staged", "enospc:stage", "enospc:copy-extract"):
                     inject(root, args, fault)
             for fault in ("crash:draft", "crash:pending", "crash:exchanged",
                           "crash:published", "enospc:draft", "enospc:publish",
@@ -930,6 +1023,8 @@ with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
         property_single_process(root)
         t6_optional_read_recovery(root)
         t7_publication_class(root)
+        t15_enospc_gc_and_clean(root)
+        t16_enospc_patch_edit_manifest(root)
     finally:
         os.chdir(original)
         for cur, dirs, files in os.walk(root):

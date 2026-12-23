@@ -933,7 +933,7 @@ fn encodeColArgs(enc: *ext.Encoder, args: *const ColReduceArgs) ext.Error!void {
 
 fn dispatchThreadgroupsInSlices(
     enc: *ext.Encoder,
-    ticket: op_contract.DispatchTicket,
+    ticket: anytype,
     n_groups: u64,
     group_size: u32,
     bn: i64,
@@ -1008,7 +1008,7 @@ pub fn encodeInitReduce(
 }
 
 const BoundPass = struct {
-    ticket: op_contract.DispatchTicket,
+    v: op_contract.Validated(SingleRoute, OutElems),
     max_tg: u32,
 };
 
@@ -1028,7 +1028,6 @@ fn encodePassWithContract(
         .out = out_t.facts(),
     });
     const v = try op_contract.validate(&contract, .stock, &facts, .{ .out_elems = out_elems });
-    const ticket = v.ticket();
     const pso = try ctx.pipelines.getOrCompileStaticFc(
         ctx.dev,
         .msl,
@@ -1037,10 +1036,10 @@ fn encodePassWithContract(
         .mlx_stock,
         &.none,
     );
-    try enc.bindPipeline(ticket, pso);
+    try enc.bindPipeline(v.ticket(), pso);
     try enc.setTensorReadOnly(in_t, 0);
     try enc.setTensor(out_t, 1);
-    return .{ .ticket = ticket, .max_tg = pso.maxTotalThreadsPerThreadgroup() };
+    return .{ .v = v, .max_tg = pso.maxTotalThreadsPerThreadgroup() };
 }
 
 fn bindAndPrepare(
@@ -1093,7 +1092,7 @@ pub fn encodeReduce(
             try enc.setValue(u64, &rsz, 3);
             const reads = (in_size + REDUCE_N_READS - 1) / REDUCE_N_READS;
             const tg: u32 = @intCast(((reads + 31) / 32) * 32);
-            try enc.launchThreads(prep.ticket, .{ tg, 1, 1 }, .{ tg, 1, 1 });
+            try enc.launchThreads(prep.v.ticket(), .{ tg, 1, 1 }, .{ tg, 1, 1 });
         },
         .all_2pass => {
             const inter = scratch_opt orelse return ext.Error.InvalidShape;
@@ -1106,7 +1105,7 @@ pub fn encodeReduce(
             const tg1: u32 = @intCast(((reads + 31) / 32) * 32);
             try enc.setValue(u64, &sz, 2);
             try enc.setValue(u64, &row_sz, 3);
-            try enc.launchThreads(prep1.ticket, .{ tg1, @intCast(n_rows), 1 }, .{ tg1, 1, 1 });
+            try enc.launchThreads(prep1.v.ticket(), .{ tg1, @intCast(n_rows), 1 }, .{ tg1, 1, 1 });
 
             if (enc.recorder == null) enc.memoryBarrierBuffers();
 
@@ -1115,7 +1114,7 @@ pub fn encodeReduce(
             var inter_sz: u64 = n_rows;
             try enc.setValue(u64, &inter_sz, 2);
             try enc.setValue(u64, &inter_sz, 3);
-            try enc.launchThreads(prep2.ticket, .{ dec.all_2pass_tg2, 1, 1 }, .{ dec.all_2pass_tg2, 1, 1 });
+            try enc.launchThreads(prep2.v.ticket(), .{ dec.all_2pass_tg2, 1, 1 }, .{ dec.all_2pass_tg2, 1, 1 });
         },
         .row_small => {
             const kn = formatKernelName(&name_buf, .row_small, dec.op, dec.in_type, dec.large, dec.kernel_ndim);
@@ -1126,9 +1125,9 @@ pub fn encodeReduce(
                 dec.row_args.non_row_reductions <= 8)
             {
                 const tg: u32 = @min(out_grid[0], 1024);
-                try enc.launchThreads(prep.ticket, .{ out_grid[0], out_grid[1], 1 }, .{ tg, 1, 1 });
+                try enc.launchThreads(prep.v.ticket(), .{ out_grid[0], out_grid[1], 1 }, .{ tg, 1, 1 });
             } else {
-                try enc.launchThreads(prep.ticket, .{ 32, out_grid[0], out_grid[1] }, .{ 32, 1, 1 });
+                try enc.launchThreads(prep.v.ticket(), .{ 32, out_grid[0], out_grid[1] }, .{ 32, 1, 1 });
             }
         },
         .row_simple => {
@@ -1142,7 +1141,7 @@ pub fn encodeReduce(
             out_grid[0] = @intCast((@as(u64, out_grid[0]) + REDUCE_N_WRITES - 1) / REDUCE_N_WRITES);
             var tg = threadgroup_size_from_row_size(dec.row_args.row_size);
             if (in_t.dtype.byteSize() == 8) tg = @min(tg, 512);
-            try enc.launchThreads(prep.ticket, .{ tg, out_grid[0], out_grid[1] }, .{ tg, 1, 1 });
+            try enc.launchThreads(prep.v.ticket(), .{ tg, out_grid[0], out_grid[1] }, .{ tg, 1, 1 });
         },
         .row_looped => {
             const kn = formatKernelName(&name_buf, .row_looped, dec.op, dec.in_type, dec.large, dec.kernel_ndim);
@@ -1150,7 +1149,7 @@ pub fn encodeReduce(
             try encodeRowArgs(enc, &dec.row_args);
             const out_grid = try get_2d_grid_dims_common(out_shape, out_strides);
             const tg = threadgroup_size_from_row_size(dec.row_args.row_size);
-            try enc.launchThreads(prep.ticket, .{ tg, out_grid[0], out_grid[1] }, .{ tg, 1, 1 });
+            try enc.launchThreads(prep.v.ticket(), .{ tg, out_grid[0], out_grid[1] }, .{ tg, 1, 1 });
         },
         .col_small => {
             const kn = formatKernelName(&name_buf, .col_small, dec.op, dec.in_type, dec.large, dec.kernel_ndim);
@@ -1164,7 +1163,7 @@ pub fn encodeReduce(
             const tg_y: u32 = @intCast(@min(@as(u64, 8), @min(@as(u64, prep.max_tg) / tg_x, total)));
             const out_grid = try output_grid_for_col_reduce(out_shape, out_strides, dec.col_args.reduction_stride);
             const gx: u32 = @intCast((blocks + tg_x - 1) / tg_x);
-            try enc.launchThreadgroups(prep.ticket, .{ gx, out_grid[0], out_grid[1] }, .{ tg_x, tg_y, 1 });
+            try enc.launchThreadgroups(prep.v.ticket(), .{ gx, out_grid[0], out_grid[1] }, .{ tg_x, tg_y, 1 });
         },
         .col_longcolumn => {
             const inter = scratch_opt orelse return ext.Error.InvalidShape;
@@ -1179,7 +1178,7 @@ pub fn encodeReduce(
             const tg_x: u32 = @intCast(dec.col_args.reduction_stride);
             const tg_y: u32 = @intCast(@min(@as(u64, 32), (total + outer_blocks - 1) / outer_blocks));
             const out_grid = try output_grid_for_col_reduce(out_shape, out_strides, dec.col_args.reduction_stride);
-            try enc.launchThreadgroups(prep1.ticket, .{ out_grid[0], out_grid[1], @intCast(outer_blocks) }, .{ tg_x, tg_y, 1 });
+            try enc.launchThreadgroups(prep1.v.ticket(), .{ out_grid[0], out_grid[1], @intCast(outer_blocks) }, .{ tg_x, tg_y, 1 });
 
             if (enc.recorder == null) enc.memoryBarrierBuffers();
 
@@ -1188,7 +1187,7 @@ pub fn encodeReduce(
             const prep2 = try bindAndPrepare(ctx, enc, dec.op, dec.out_type, inter, out_t, out_size, kn2);
             const args2 = ColReduceArgs.initIntermediate(outer_blocks, out_size);
             try encodeColArgs(enc, &args2);
-            try dispatchThreadgroupsInSlices(enc, prep2.ticket, (out_size + 31) / 32, 256, 32, 1, 1);
+            try dispatchThreadgroupsInSlices(enc, prep2.v.ticket(), (out_size + 31) / 32, 256, 32, 1, 1);
         },
         .col_2pass => {
             const inter = scratch_opt orelse return ext.Error.InvalidShape;
@@ -1203,7 +1202,7 @@ pub fn encodeReduce(
             const out_grid = try output_grid_for_col_reduce(out_shape, out_strides, dec.col_args.reduction_stride);
             try dispatchThreadgroupsInSlices(
                 enc,
-                prep1.ticket,
+                prep1.v.ticket(),
                 (stride_u + 31) / 32,
                 256,
                 32,
@@ -1218,7 +1217,7 @@ pub fn encodeReduce(
             const prep2 = try bindAndPrepare(ctx, enc, dec.op, dec.out_type, inter, out_t, out_size, kn2);
             const args2 = ColReduceArgs.initIntermediate(outer_blocks, out_size);
             try encodeColArgs(enc, &args2);
-            try dispatchThreadgroupsInSlices(enc, prep2.ticket, (out_size + 31) / 32, 256, 32, 1, 1);
+            try dispatchThreadgroupsInSlices(enc, prep2.v.ticket(), (out_size + 31) / 32, 256, 32, 1, 1);
         },
         .col_looped => {
             const kn = formatKernelName(&name_buf, .col_looped, dec.op, dec.in_type, dec.large, dec.kernel_ndim);
@@ -1226,7 +1225,7 @@ pub fn encodeReduce(
             try encodeColArgs(enc, &dec.col_args);
             const stride_u: u64 = @intCast(dec.col_args.reduction_stride);
             const out_grid = try output_grid_for_col_reduce(out_shape, out_strides, dec.col_args.reduction_stride);
-            try dispatchThreadgroupsInSlices(enc, prep.ticket, (stride_u + 31) / 32, 256, 32, out_grid[0], out_grid[1]);
+            try dispatchThreadgroupsInSlices(enc, prep.v.ticket(), (stride_u + 31) / 32, 256, 32, out_grid[0], out_grid[1]);
         },
     }
 }

@@ -347,6 +347,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .build_path = ctx.cli_env.buildPath(),
         });
         try fetcher.checkpoint("crash:before-manifest");
+        try fetcher.checkpoint("enospc:manifest-write");
     }
     try gen.writeManifest(proposed);
     std.debug.print("qpk: removed '{s}' from {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
@@ -608,6 +609,7 @@ fn runInstallWithGen(
 
     if (preloaded_proposed orelse inline_proposed) |proposed| {
         try fetcher.checkpoint("crash:before-manifest");
+        try fetcher.checkpoint("enospc:manifest-write");
         try gen.writeManifest(proposed);
     }
 
@@ -2922,9 +2924,13 @@ fn runPatchOp(ctx: *Ctx, op: patch_command.Op, parsed: *const cli_args.Parsed) a
     defer gen.deinit();
     var project = try parseManifestFromGen(ctx.gpa, &gen);
     defer project.deinit();
-    if (try patch_command.run(ctx.gpa, ctx.io, &gen, &project, op, dep, target_or_path, ctx.cli_env.targetEnv())) {
+    var res = try patch_command.run(ctx.gpa, ctx.io, &gen, &project, op, dep, target_or_path, ctx.cli_env.targetEnv());
+    defer res.deinit(ctx.gpa);
+    if (res.mutated) {
+        errdefer if (res.created_path) |cp| fsopen.deleteRelTreeBestEffort(ctx.gpa, cp);
         const proposed = try project.serialize(ctx.gpa);
         defer ctx.gpa.free(proposed);
+        try fetcher.checkpoint("enospc:manifest-write");
         try gen.writeManifest(proposed);
         std.debug.print("Updated quickpack.yaml. Reinstall {s} to refresh quickpack.lock.\n", .{dep});
     }

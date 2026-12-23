@@ -140,7 +140,6 @@ pub const quickpack = [_]root.Site{
     .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "verifyRuntimeLibrariesTrusted" },
     .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "verifySectionAgainstStore" },
     .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "verifyStoreHasNoExtraPackages" },
-    .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "wireSharedLibsIn" },
     .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "writeNoticesFile" },
     .{ .path = "packages/quickpack/src/gc.zig", .decl = "child" },
     .{ .path = "packages/quickpack/src/gc.zig", .decl = "collect" },

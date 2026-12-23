@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Single-owner qs_erfinv shared by qs_elem_unary_binary.qk.hpp and qs_elem_index_sort_quant.qk.hpp.
+// Single-owner qs_erfinv used by qs_elem_index_sort_quant.qk.hpp.
 // Derived from Apple MLX 0.33.0 kernels/erf.h (MIT License, Copyright (c) 2023-2024 Apple Inc.).
 inline float qs_erfinv(float a) {
   auto t = metal::fma(a, 0.0f - a, 1.0f);

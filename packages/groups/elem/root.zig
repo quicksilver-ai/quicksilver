@@ -17,7 +17,7 @@ fn inlineErfinv(comptime src: []const u8) []const u8 {
 }
 
 pub const UNARY_BINARY_SOURCE: []const u8 = @embedFile("kernels/qs_elem_unary_binary.qk.hpp");
-pub const UNARY_BINARY_MSL: []const u8 = inlineErfinv(common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, UNARY_BINARY_SOURCE));
+pub const UNARY_BINARY_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, UNARY_BINARY_SOURCE);
 pub const MOVEMENT_SOURCE: []const u8 = @embedFile("kernels/qs_elem_movement.qk.hpp");
 pub const MOVEMENT_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, MOVEMENT_SOURCE);
 pub const REDUCE_TILE_SOURCE: []const u8 = @embedFile("kernels/qs_elem_reduce_tile.qk.hpp");
@@ -30,43 +30,9 @@ pub const BACKENDS_MANIFEST: []const u8 = @embedFile("backends.tsv");
 pub const PACKAGE_MANIFEST: []const u8 = @embedFile("quickpack.yaml");
 
 pub const UNARY_BINARY_ENTRIES = [_][:0]const u8{
-    "qs_unary_bf16",
-    "qs_unary_f32",
-    "qs_unary_f16",
-    "qs_unary_u8",
-    "qs_unary_i8",
-    "qs_unary_u16",
-    "qs_unary_i16",
-    "qs_unary_i32",
-    "qs_unary_u32",
-    "qs_unary_i64",
-    "qs_unary_u64",
-    "qs_unary_bool",
     "qs_isfinite_bf16",
     "qs_isfinite_f32",
     "qs_isfinite_f16",
-    "qs_bin_bf16",
-    "qs_bin_bf16_bcast_v8",
-    "qs_bin_f32",
-    "qs_bin_f16",
-    "qs_bin_bool",
-    "qs_bin_u8",
-    "qs_bin_i8",
-    "qs_bin_u16",
-    "qs_bin_i16",
-    "qs_bin_i32",
-    "qs_bin_u32",
-    "qs_bin_i64",
-    "qs_bin_u64",
-    "qs_cmp_bf16",
-    "qs_cmp_f32",
-    "qs_cmp_f16",
-    "qs_cmp_i32",
-    "qs_cmp_u32",
-    "qs_cmp_i64",
-    "qs_cmp_u64",
-    "qs_cmp_u8",
-    "qs_logical_bool",
     "qs_cast_any",
     "qs_copy_strided_u64",
 };
@@ -171,13 +137,8 @@ pub const INDEX_SORT_QUANT_ENTRIES = [_][:0]const u8{
 };
 
 pub const NN_SDPA_ENTRIES = [_][:0]const u8{
-    "qs_elem_rope_bf16",
-    "qs_elem_rope_f32",
     "qs_conv1d_bf16",
     "qs_conv1d_f32",
-    "qs_matmul_gen_bf16",
-    "qs_matmul_gen_f32",
-    "qs_matmul_gen_f16",
     "qs_sdpa_masked_bf16",
     "qs_sdpa_masked_f32",
     "qs_sdpa_masked_mlx_bf16",

@@ -87,18 +87,6 @@ pub const HW_TRIG_ALLOWLIST = [_]HwTrigAllowlistEntry{
         .reason = "stock-MLX parity qs_rope_exec_mlx_{bf16,f32} only",
     },
     .{
-        .rel_path = "packages/groups/elem/kernels/qs_elem_nn_sdpa.qk.hpp",
-        .sincos_calls = 4,
-        .exp2_calls = 2,
-        .reason = "stock-MLX fallback qs_elem_rope_{bf16,f32}",
-    },
-    .{
-        .rel_path = "packages/groups/elem/kernels/qs_elem_unary_binary.qk.hpp",
-        .sincos_calls = 2,
-        .exp2_calls = 0,
-        .reason = "stock-MLX unary mlx_cos/mlx_sin (#1095)",
-    },
-    .{
         .rel_path = "packages/groups/fusion/kernels/head_norm_rope_core.qkh.hpp",
         .sincos_calls = 8,
         .exp2_calls = 1,

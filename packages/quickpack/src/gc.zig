@@ -182,6 +182,7 @@ pub fn collect(allocator: Allocator, io: std.Io, dry_run: bool) !Report {
             std.debug.print("qpk gc: note: ignoring legacy {s}/store/.pin; pins now live at {s}/.pin\n", .{ slot.path, slot.path });
         }
         if (!dry_run) {
+            try activation.checkpoint("enospc:gc-delete");
             try activation.trashSlot(a, dir.fd, entry.key_ptr.*, dir.fd);
             report.removed += 1;
         }
