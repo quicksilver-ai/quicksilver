@@ -2969,11 +2969,15 @@ fn runPatchOp(ctx: *Ctx, op: patch_command.Op, parsed: *const cli_args.Parsed) a
     var res = try patch_command.run(ctx.gpa, ctx.io, &gen, &project, op, dep, target_or_path, ctx.cli_env.targetEnv());
     defer res.deinit(ctx.gpa);
     if (res.mutated) {
-        errdefer if (res.created_path) |cp| fsopen.deleteRelTreeBestEffort(ctx.gpa, cp);
+        var manifest_renamed = false;
+        errdefer if (!manifest_renamed) {
+            if (res.created_path) |cp| fsopen.deleteRelTreeBestEffort(ctx.gpa, cp);
+        };
         const proposed = try project.serialize(ctx.gpa);
         defer ctx.gpa.free(proposed);
         try fetcher.checkpoint("enospc:manifest-write");
-        try gen.writeManifest(proposed);
+        try gen.writeManifestTracked(proposed, &manifest_renamed);
+        try fetcher.checkpoint("fail:manifest-post-rename-sync");
         std.debug.print("Updated quickpack.yaml. Reinstall {s} to refresh quickpack.lock.\n", .{dep});
     }
 }
