@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# End-to-end tests K1-K9 for the 3-step fail-closed Metal toolchain identity design (r2.1).
+# End-to-end tests K1-K10 for the 3-step fail-closed Metal toolchain identity design (r2.1).
 # Drives the REAL repo `build.zig` (`zig build precompile-metallibs --cache-dir ...`) so
 # mutants in `build.zig` (such as disabling `has_side_effects` on Step 1) are killed directly.
 set -euo pipefail
@@ -616,5 +616,90 @@ else
   fail "K9 AIR target-triple parity" "$k9_err"
 fi
 
-echo "Toolchain-identity gates (K1-K9): ${PASS} passed, ${FAIL} failed"
+# K10: Byte-reproducible metallib invariance under unit-list index shifts and different output directories (#1406).
+# Builds a function-constant Metal kernel (which emits `_GLOBAL__sub_I_<src_name>` in AIR/metallib) twice:
+#   - Run A: `[alpha]` in `$k10_dir/out_a`
+#   - Run B: `[dummy, alpha]` (shifting alpha's index 0 -> 1) in `$k10_dir/out_b_longer_dir`
+# Alpha's compiled `.metallib` MUST be byte-equal between Run A and Run B, contain no index-based
+# `_GLOBAL__sub_I_job_<N>` ctor symbol, and embed no build-directory path.
+k10_dir="$TMP/k10-repro"
+mkdir -p "$k10_dir/out_a" "$k10_dir/out_b_longer_dir"
+k10_err=""
+if [ -n "$k9_err" ]; then
+  k10_err="skipped because K9 failed ($k9_err)"
+else
+  cat > "$k10_dir/fc_unit.metal" <<'MSL'
+#include <metal_stdlib>
+using namespace metal;
+constant bool align_q [[function_constant(200)]];
+constant int mode_tag [[function_constant(201)]];
+kernel void _qs_k10_fc_kernel(device float* y [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+  float v = y[i];
+  if (align_q) v += float(mode_tag);
+  y[i] = v;
+}
+MSL
+  cat > "$k10_dir/dummy.metal" <<'MSL'
+#include <metal_stdlib>
+using namespace metal;
+kernel void _qs_k10_dummy(device int* p [[buffer(0)]]) { p[0] = 7; }
+MSL
+  k10_base="$k10_dir/base_record.txt"
+  k10_probe="$k10_dir/probe_record.txt"
+  if ! DEVELOPER_DIR="$k9_dev" "$QS_AOT" --identity "$k10_base" "$FETCH_PINNED" >"$k10_dir/id.out" 2>"$k10_dir/id.err"; then
+    k10_err="qs-aot --identity failed: $(cat "$k10_dir/id.err")"
+  elif ! "$QS_AOT" --probe "$k10_probe" "$k10_base" "$FETCH_PINNED" --need-metal4=0 >"$k10_dir/pr.out" 2>"$k10_dir/pr.err"; then
+    k10_err="qs-aot --probe failed: $(cat "$k10_dir/pr.err")"
+  elif ! "$QS_AOT" "$k10_dir/out_a" --identity-file "$k10_base" --probe-file "$k10_probe" \
+        --test-unit "alpha:mlx_safe:metal3.2:$k10_dir/fc_unit.metal" >"$k10_dir/a.out" 2>"$k10_dir/a.err"; then
+    k10_err="qs-aot Run A (without dummy) failed: $(cat "$k10_dir/a.err")"
+  elif ! "$QS_AOT" "$k10_dir/out_b_longer_dir" --identity-file "$k10_base" --probe-file "$k10_probe" \
+        --test-unit "dummy:fast:metal3.2:$k10_dir/dummy.metal" \
+        --test-unit "alpha:mlx_safe:metal3.2:$k10_dir/fc_unit.metal" >"$k10_dir/b.out" 2>"$k10_dir/b.err"; then
+    k10_err="qs-aot Run B (with prepended dummy) failed: $(cat "$k10_dir/b.err")"
+  else
+    k10_extract_lib() {
+      local manifest="$1" target="$2" cur=""
+      while IFS= read -r line; do
+        case "$line" in
+          *".name = \""*)
+            cur="${line#*\"}"
+            cur="${cur%%\"*}"
+            ;;
+          *"@embedFile(\""*)
+            if [ "$cur" = "$target" ]; then
+              local f="${line#*@embedFile(\"}"
+              printf '%s\n' "${f%%\"*}"
+              return 0
+            fi
+            ;;
+        esac
+      done < "$manifest"
+      return 1
+    }
+    k10_fa="$(k10_extract_lib "$k10_dir/out_a/precompiled_metallibs.zig" "alpha" || true)"
+    k10_fb="$(k10_extract_lib "$k10_dir/out_b_longer_dir/precompiled_metallibs.zig" "alpha" || true)"
+    k10_la="$k10_dir/out_a/$k10_fa"
+    k10_lb="$k10_dir/out_b_longer_dir/$k10_fb"
+    if [ -z "$k10_fa" ] || [ -z "$k10_fb" ] || [ ! -s "$k10_la" ] || [ ! -s "$k10_lb" ]; then
+      k10_err="missing alpha metallib in manifest (a='$k10_fa' b='$k10_fb')"
+    elif ! cmp -s "$k10_la" "$k10_lb"; then
+      k10_ha="$(shasum -a 256 "$k10_la" | awk '{print $1}')"
+      k10_hb="$(shasum -a 256 "$k10_lb" | awk '{print $1}')"
+      k10_err="alpha metallib bytes drifted when prepending a dummy unit / changing out_dir (a=$k10_fa:$k10_ha b=$k10_fb:$k10_hb)"
+    elif grep -aoE '_GLOBAL__sub_I_job_[0-9]+' "$k10_la" >/dev/null 2>&1; then
+      k10_err="alpha metallib embeds index-based _GLOBAL__sub_I_job_<N> symbol"
+    elif grep -aFq "$k10_dir" "$k10_la" 2>/dev/null; then
+      k10_err="alpha metallib embeds build directory path '$k10_dir'"
+    fi
+  fi
+fi
+
+if [ -z "$k10_err" ]; then
+  pass "K10 prepending a dummy unit and changing out_dir leaves unchanged function-constant metallib byte-equal ($k10_fa == $k10_fb)"
+else
+  fail "K10 metallib byte-reproducibility under unit shift" "$k10_err"
+fi
+
+echo "Toolchain-identity gates (K1-K10): ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]
