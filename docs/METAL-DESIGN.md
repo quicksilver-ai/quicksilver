@@ -60,7 +60,7 @@ For ordering, the submission layer would run concurrent waves only after it prov
 - the table is valid, matches the current commands and bindings, and was baked for the same backend vtable;
 - the encoder is live, not recording, and its backend fills the `encReplayBatch` slot;
 - every patch tensor has a buffer, and the patch count is within the fast-path limit;
-- the build does not verify read-only inputs (`-Dverify-readonly-inputs`).
+- the build does not set `-Dverify-readonly-inputs`.
 
 Otherwise `replayWithMode` encodes each command in a loop. For each command, that loop checks the pipeline vtable before it binds the pipeline. It checks the patch ID, the slot bounds and the inline byte length as it binds each argument. `replay` uses `BarrierMode.scheduled` by default, and `BarrierMode.every_cmd` is the conservative mode for unmodeled aliasing. `scheduleConcurrentGraph` builds the waves, and `compactGraphArena` compacts the scratch arena.
 

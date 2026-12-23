@@ -86,7 +86,7 @@ This section owns what has landed and what is planned. Landed: `packages/quickca
   - Planned: `SlotPool` and `Scheduler` (in `packages/quickbatch`) and `RadixPrefixCache` (in `packages/quickcache`) borrow the same `*Ledger`. Today none of them imports the ledger.
   - Landed: `QB_ABI_VERSION` (`packages/quickbatch/include/quickbatch.h`) and `QS_MODEL_ABI_VERSION` (`packages/quickengine/include/quickengine.h`) own the current versions. Slot, radix node and radix pin handles are generation-tagged `u64` values (`qslifecycle.Handle`, the same `{ slot, generation }` layout as `SeqHandle`). A stale handle returns `QB_ERR_STALE_HANDLE`.
   - Planned: `qb_ledger_create`/`destroy`, `qb_lease_bind`/`qb_lease_complete` for external executors, and a radix trim that returns only freed bytes. Today `qb_radix_trim` returns `freed_bytes`, but it can still write freed page IDs to `out_freed_pages`.
-  - Landed: `quickengine` `model_abi_version` is 2 (`packages/quickengine/src/model_vtable.zig`): `u64` handles, `free_slot(seq, keep_len, key)`, and `trim` dispatched through the worker inbox. `memory_stats` is the plugin hook, and only the worker thread calls it. The runtime publishes its result as an atomic snapshot, and `memory()` reads that snapshot from any thread (`packages/quickengine/include/quickengine.h`).
+  - Landed: the `quickengine` model vtable (`packages/quickengine/src/model_vtable.zig`) has `u64` handles, `free_slot(seq, keep_len, key)`, and `trim` dispatched through the worker inbox. `memory_stats` is the plugin hook, and only the worker thread calls it. The runtime publishes its result as an atomic snapshot, and `memory()` reads that snapshot from any thread (`packages/quickengine/include/quickengine.h`).
 
 ## 6. Concurrency Contract
 
