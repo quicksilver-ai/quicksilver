@@ -30,7 +30,41 @@ pub const array_format = @import("array_format.zig");
 pub const host_f64_ops = @import("host_f64_ops.zig");
 pub const stock_route = @import("stock_route.zig");
 pub const stock_matmul_ext = @import("stock_matmul_ext.zig");
+pub const random_ext = @import("random_ext.zig");
+pub const ops_compositions = @import("ops_compositions.zig");
 pub const stock_binary = @import("stock_binary.zig");
+
+// Forwarded #1369 exports (implementations in `random_ext.zig` and `ops_compositions.zig`).
+pub fn mlx_random_bernoulli(res: *mlx_array, p: mlx_array, shape: ?[*]const c_int, shape_num: usize, key: mlx_array, s: mlx_stream) callconv(.c) c_int { return random_ext.mlx_random_bernoulli(res, p, shape, shape_num, key, s); }
+pub fn mlx_random_gumbel(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype, key: mlx_array, s: mlx_stream) callconv(.c) c_int { return random_ext.mlx_random_gumbel(res, shape, shape_num, dtype, key, s); }
+pub fn mlx_random_laplace(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype, loc: f32, scale: f32, key: mlx_array, s: mlx_stream) callconv(.c) c_int { return random_ext.mlx_random_laplace(res, shape, shape_num, dtype, loc, scale, key, s); }
+pub fn mlx_random_permutation(res: *mlx_array, x: mlx_array, axis: c_int, key: mlx_array, s: mlx_stream) callconv(.c) c_int { return random_ext.mlx_random_permutation(res, x, axis, key, s); }
+pub fn mlx_random_permutation_arange(res: *mlx_array, x: c_int, key: mlx_array, s: mlx_stream) callconv(.c) c_int { return random_ext.mlx_random_permutation_arange(res, x, key, s); }
+pub fn mlx_random_truncated_normal(res: *mlx_array, lower: mlx_array, upper: mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype, key: mlx_array, s: mlx_stream) callconv(.c) c_int { return random_ext.mlx_random_truncated_normal(res, lower, upper, shape, shape_num, dtype, key, s); }
+pub fn mlx_allclose(res: *mlx_array, a: mlx_array, b: mlx_array, rtol: f64, atol: f64, equal_nan: bool, s: mlx_stream) callconv(.c) c_int { return ops_compositions.mlx_allclose(res, a, b, rtol, atol, equal_nan, s); }
+pub fn mlx_bartlett(res: *mlx_array, M: c_int, s: mlx_stream) callconv(.c) c_int { return ops_compositions.mlx_bartlett(res, M, s); }
+pub fn mlx_blackman(res: *mlx_array, M: c_int, s: mlx_stream) callconv(.c) c_int { return ops_compositions.mlx_blackman(res, M, s); }
+pub fn mlx_concatenate(res: *mlx_array, arrays: mlx_vector_array, s: mlx_stream) callconv(.c) c_int { return ops_compositions.mlx_concatenate(res, arrays, s); }
+pub fn mlx_count_nonzero(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int { return ops_compositions.mlx_count_nonzero(res, a, keepdims, s); }
+pub fn mlx_count_nonzero_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, keepdims: bool, s: mlx_stream) callconv(.c) c_int { return ops_compositions.mlx_count_nonzero_axes(res, a, axes, axes_num, keepdims, s); }
+pub fn mlx_count_nonzero_axis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, s: mlx_stream) callconv(.c) c_int { return ops_compositions.mlx_count_nonzero_axis(res, a, axis, keepdims, s); }
+pub fn mlx_einsum(res: *mlx_array, subscripts: ?[*:0]const u8, operands: mlx_vector_array, s: mlx_stream) callconv(.c) c_int { return ops_compositions.mlx_einsum(res, subscripts, operands, s); }
+pub fn mlx_full_like(res: *mlx_array, a: mlx_array, vals: mlx_array, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int { return ops_compositions.mlx_full_like(res, a, vals, dtype, s); }
+pub fn mlx_hamming(res: *mlx_array, M: c_int, s: mlx_stream) callconv(.c) c_int { return ops_compositions.mlx_hamming(res, M, s); }
+pub fn mlx_hanning(res: *mlx_array, M: c_int, s: mlx_stream) callconv(.c) c_int { return ops_compositions.mlx_hanning(res, M, s); }
+pub fn mlx_identity(res: *mlx_array, n: c_int, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int { return ops_compositions.mlx_identity(res, n, dtype, s); }
+pub fn mlx_inner(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return ops_compositions.mlx_inner(res, a, b, s); }
+pub fn mlx_isclose(res: *mlx_array, a: mlx_array, b: mlx_array, rtol: f64, atol: f64, equal_nan: bool, s: mlx_stream) callconv(.c) c_int { return ops_compositions.mlx_isclose(res, a, b, rtol, atol, equal_nan, s); }
+pub fn mlx_kron(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return ops_compositions.mlx_kron(res, a, b, s); }
+pub fn mlx_number_of_elements(res: *mlx_array, x: mlx_array, axes: ?[*]const c_int, axes_num: usize, inverted: bool, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int { return ops_compositions.mlx_number_of_elements(res, x, axes, axes_num, inverted, dtype, s); }
+pub fn mlx_pad_symmetric(res: *mlx_array, a: mlx_array, pad_width: c_int, pad_value: mlx_array, mode: ?[*:0]const u8, s: mlx_stream) callconv(.c) c_int { return ops_compositions.mlx_pad_symmetric(res, a, pad_width, pad_value, mode, s); }
+pub fn mlx_stack(res: *mlx_array, arrays: mlx_vector_array, s: mlx_stream) callconv(.c) c_int { return ops_compositions.mlx_stack(res, arrays, s); }
+pub fn mlx_tensordot(res: *mlx_array, a: mlx_array, b: mlx_array, axes_a: ?[*]const c_int, axes_a_num: usize, axes_b: ?[*]const c_int, axes_b_num: usize, s: mlx_stream) callconv(.c) c_int { return ops_compositions.mlx_tensordot(res, a, b, axes_a, axes_a_num, axes_b, axes_b_num, s); }
+pub fn mlx_tensordot_axis(res: *mlx_array, a: mlx_array, b: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int { return ops_compositions.mlx_tensordot_axis(res, a, b, axis, s); }
+pub fn mlx_unique(res: *mlx_vector_array, x: mlx_array, buffer_size: c_int, return_index: bool, return_inverse: bool, return_counts: bool, pad_value: mlx_array, s: mlx_stream) callconv(.c) c_int { return ops_compositions.mlx_unique(res, x, buffer_size, return_index, return_inverse, return_counts, pad_value, s); }
+pub fn mlx_unstack(res: *mlx_vector_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int { return ops_compositions.mlx_unstack(res, a, s); }
+pub fn mlx_unstack_axis(res: *mlx_vector_array, a: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int { return ops_compositions.mlx_unstack_axis(res, a, axis, s); }
+pub fn mlx_vecdot(res: *mlx_array, a: mlx_array, b: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int { return ops_compositions.mlx_vecdot(res, a, b, axis, s); }
 pub const stock_reduce = @import("stock_reduce.zig");
 pub const order_window = @import("order_window.zig");
 
@@ -207,7 +241,7 @@ fn recordZigError(e: anyerror) void {
     recordError(@errorName(e));
 }
 
-fn failErr(msg: []const u8) c_int {
+pub fn failErr(msg: []const u8) c_int {
     recordError(msg);
     return -1;
 }

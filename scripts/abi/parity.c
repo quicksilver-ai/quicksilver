@@ -1541,6 +1541,188 @@ static void categorical_form(const row *r,int which) {
 static void f_random_categorical(const row *r) { categorical_form(r,0); }
 static void f_random_categorical_shape(const row *r) { categorical_form(r,1); }
 static void f_random_categorical_num_samples(const row *r) { categorical_form(r,2); }
+// #1369 random.cpp extensions: 0=bernoulli(scalar p), 1=bernoulli(array p), 2=gumbel, 3=laplace,
+// 4=truncated_normal, 5=permutation_arange, 6=permutation(axis=0), 7=permutation(axis=1).
+static void f_random_ext_1369(const row *r) {
+    mlx_array key=key_of(r->seeds[0]);
+    int p=r->param;
+    if(p==0) {
+        mlx_array prob=mlx_array_new_float(0.35f), prob_dt=mlx_array_new();
+        OK(mlx_astype(&prob_dt,prob,r->dt,s));
+        RUN(mlx_random_bernoulli(&y,prob_dt,r->dims,(size_t)r->rank,key,s));
+        release(prob); release(prob_dt);
+    } else if(p==1) {
+        float pv[4]={0.0f,0.25f,0.75f,1.0f};
+        mlx_array p0=mlx_array_new_data(pv,(int[]){1,4},2,MLX_FLOAT32), pd=mlx_array_new();
+        OK(mlx_astype(&pd,p0,r->dt,s));
+        RUN(mlx_random_bernoulli(&y,pd,r->dims,(size_t)r->rank,key,s));
+        release(p0); release(pd);
+    } else if(p==2) {
+        RUN(mlx_random_gumbel(&y,r->dims,(size_t)r->rank,r->dt,key,s));
+    } else if(p==3) {
+        RUN(mlx_random_laplace(&y,r->dims,(size_t)r->rank,r->dt,0.5f,2.0f,key,s));
+    } else if(p==4) {
+        mlx_array lo=mlx_array_new_float(-1.25f), hi=mlx_array_new_float(1.75f);
+        RUN(mlx_random_truncated_normal(&y,lo,hi,r->dims,(size_t)r->rank,r->dt,key,s));
+        release(lo); release(hi);
+    } else if(p==5) {
+        RUN(mlx_random_permutation_arange(&y,r->dims[0],key,s));
+    } else {
+        mlx_array x=in(r,1);
+        RUN(mlx_random_permutation(&y,x,p==6?0:1,key,s));
+        release(x);
+    }
+    release(key);
+}
+// #1369 ops.cpp misc compositions:
+// 0=identity, 1=full_like(scalar), 2=full_like(bcast), 3=concatenate(no-axis), 4=stack(no-axis),
+// 5=unstack(no-axis), 6=unstack_axis(-1), 7=pad_symmetric(constant), 8=pad_symmetric(edge),
+// 9=isclose(equal_nan=false, edge inf/nan), 10=isclose(equal_nan=true),
+// 11=allclose(false), 12=allclose(true), 13=count_nonzero, 14=count_nonzero_axis,
+// 15=count_nonzero_axes, 16=number_of_elements(normal), 17=number_of_elements(inverted).
+static void f_ops_misc_1369(const row *r) {
+    int p=r->param;
+    if(p==0) {
+        RUN(mlx_identity(&y,r->dims[0],r->dt,s));
+    } else if(p==1||p==2) {
+        mlx_array a=in(r,0);
+        mlx_array v=(p==1)?mlx_array_new_float(3.25f):RAMP(MLX_FLOAT32,r->seeds[1],1,r->dims[r->rank-1]);
+        RUN(mlx_full_like(&y,a,v,r->dt,s));
+        release(a); release(v);
+    } else if(p==3||p==4) {
+        mlx_array a=in(r,0), b=in(r,1);
+        mlx_vector_array vec=mlx_vector_array_new_data((mlx_array[]){a,b},2);
+        if(p==3) RUN(mlx_concatenate(&y,vec,s));
+        else RUN(mlx_stack(&y,vec,s));
+        OK(mlx_vector_array_free(vec));
+        release(a); release(b);
+    } else if(p==5||p==6) {
+        mlx_array a=in(r,0);
+        mlx_vector_array out=mlx_vector_array_new();
+        if(p==5) OK(mlx_unstack(&out,a,s));
+        else OK(mlx_unstack_axis(&out,a,-1,s));
+        RUN(mlx_vector_array_get(&y,out,p==5?0:1));
+        OK(mlx_vector_array_free(out));
+        release(a);
+    } else if(p==7||p==8) {
+        mlx_array a=in(r,0), pv=mlx_array_new_float(-2.0f);
+        RUN(mlx_pad_symmetric(&y,a,2,pv,p==7?"constant":"edge",s));
+        release(a); release(pv);
+    } else if(p>=9&&p<=12) {
+        if(r->dt==MLX_INT32) {
+            int32_t ad[6]={0,1,2,100,1000,10000}, bd[6]={0,1,3,100,1000,10001};
+            mlx_array a=mlx_array_new_data(ad,(int[]){2,3},2,MLX_INT32), b=mlx_array_new_data(bd,(int[]){2,3},2,MLX_INT32);
+            if(p<=10) RUN(mlx_isclose(&y,a,b,1e-5,1e-8,p==10,s));
+            else RUN(mlx_allclose(&y,a,b,1e-5,1e-8,p==12,s));
+            release(a); release(b);
+        } else {
+            float inf=1.0f/0.0f, nanv=0.0f/0.0f;
+            float ad[8]={1.0f,1.000001f,2.0f,inf,-inf,inf,nanv,0.0f};
+            float bd[8]={1.0f,1.0f,     2.5f,inf,-inf,-inf,nanv,1e-9f};
+            mlx_array a0=mlx_array_new_data(ad,(int[]){2,4},2,MLX_FLOAT32), b0=mlx_array_new_data(bd,(int[]){2,4},2,MLX_FLOAT32);
+            mlx_array a=mlx_array_new(), b=mlx_array_new();
+            OK(mlx_astype(&a,a0,r->dt,s)); OK(mlx_astype(&b,b0,r->dt,s));
+            if(p<=10) RUN(mlx_isclose(&y,a,b,1e-4,1e-6,p==10,s));
+            else RUN(mlx_allclose(&y,a,b,1e-4,1e-6,p==12,s));
+            release(a0); release(b0); release(a); release(b);
+        }
+    } else if(p>=13&&p<=15) {
+        mlx_array a0=in(r,0), zero=mlx_array_new_int(0), mask=mlx_array_new(), a=mlx_array_new();
+        mlx_array zdt=mlx_array_new(); OK(mlx_astype(&zdt,zero,r->dt,s));
+        // Zero out ~half the elements so count_nonzero exercises both zero and nonzero.
+        mlx_array thr=mlx_array_new_float(0.0f), thr_dt=mlx_array_new();
+        OK(mlx_astype(&thr_dt,thr,r->dt,s));
+        OK(mlx_greater(&mask,a0,thr_dt,s));
+        OK(mlx_where(&a,mask,a0,zdt,s));
+        if(p==13) RUN(mlx_count_nonzero(&y,a,false,s));
+        else if(p==14) RUN(mlx_count_nonzero_axis(&y,a,1,true,s));
+        else RUN(mlx_count_nonzero_axes(&y,a,(int[]){0,2},2,false,s));
+        release(a0); release(zero); release(zdt); release(thr); release(thr_dt); release(mask); release(a);
+    } else {
+        mlx_array a=in(r,0);
+        int ax[2]={0,2};
+        RUN(mlx_number_of_elements(&y,a,ax,2,p==17,p==17?MLX_FLOAT32:r->dt,s));
+        release(a);
+    }
+}
+// #1369 window functions: 0=bartlett, 1=hanning, 2=hamming, 3=blackman, 4=bartlett(0).
+static void f_windows_1369(const row *r) {
+    int p=r->param;
+    if(p==4) { RUN_EMPTY(mlx_bartlett(&y,0,s)); return; }
+    int M=r->dims[0];
+    if(p==0) RUN(mlx_bartlett(&y,M,s));
+    else if(p==1) RUN(mlx_hanning(&y,M,s));
+    else if(p==2) RUN(mlx_hamming(&y,M,s));
+    else RUN(mlx_blackman(&y,M,s));
+}
+// #1369 tensor/contraction ops:
+// 0=kron, 1=tensordot, 2=tensordot_axis, 3=inner, 4=vecdot,
+// 5=einsum("ij,jk->ik"), 6=einsum("bij,bjk->bik"), 7=einsum("ii->i"),
+// 8=einsum("...ij,...jk->...ik"), 9=einsum("ij,jk,kl->il"), 10=einsum("ij,kj").
+static void f_tensor_ops_1369(const row *r) {
+    int p=r->param;
+    if(p==0) {
+        mlx_array a=in(r,0), b=RAMP(r->dt,r->seeds[1],2,3);
+        RUN(mlx_kron(&y,a,b,s));
+        release(a); release(b);
+    } else if(p==1) {
+        mlx_array a=in(r,0), b=RAMP(r->dt,r->seeds[1],r->dims[1],r->dims[2],5);
+        RUN(mlx_tensordot(&y,a,b,(int[]){1,2},2,(int[]){0,1},2,s));
+        release(a); release(b);
+    } else if(p==2) {
+        mlx_array a=in(r,0), b=RAMP(r->dt,r->seeds[1],r->dims[1],r->dims[2],5);
+        RUN(mlx_tensordot_axis(&y,a,b,2,s));
+        release(a); release(b);
+    } else if(p==3) {
+        mlx_array a=in(r,0), b=RAMP(r->dt,r->seeds[1],4,r->dims[1]);
+        RUN(mlx_inner(&y,a,b,s));
+        release(a); release(b);
+    } else if(p==4) {
+        mlx_array a=in(r,0), b=in(r,1);
+        RUN(mlx_vecdot(&y,a,b,-1,s));
+        release(a); release(b);
+    } else if(p==5||p==10) {
+        mlx_array a=in(r,0), b=RAMP(r->dt,r->seeds[1],p==5?r->dims[1]:5,p==5?5:r->dims[1]);
+        mlx_vector_array ops=mlx_vector_array_new_data((mlx_array[]){a,b},2);
+        RUN(mlx_einsum(&y,p==5?"ij,jk->ik":"ij,kj",ops,s));
+        OK(mlx_vector_array_free(ops));
+        release(a); release(b);
+    } else if(p==6||p==8) {
+        mlx_array a=in(r,0), b=RAMP(r->dt,r->seeds[1],r->dims[0],r->dims[2],5);
+        mlx_vector_array ops=mlx_vector_array_new_data((mlx_array[]){a,b},2);
+        RUN(mlx_einsum(&y,p==6?"bij,bjk->bik":"...ij,...jk->...ik",ops,s));
+        OK(mlx_vector_array_free(ops));
+        release(a); release(b);
+    } else if(p==7) {
+        mlx_array a=in(r,0);
+        mlx_vector_array ops=mlx_vector_array_new_data((mlx_array[]){a},1);
+        RUN(mlx_einsum(&y,"ii->i",ops,s));
+        OK(mlx_vector_array_free(ops));
+        release(a);
+    } else {
+        mlx_array a=in(r,0), b=RAMP(r->dt,r->seeds[1],r->dims[1],6), c=RAMP(r->dt,r->seeds[0]+r->seeds[1],6,4);
+        mlx_vector_array ops=mlx_vector_array_new_data((mlx_array[]){a,b,c},3);
+        RUN(mlx_einsum(&y,"ij,jk,kl->il",ops,s));
+        OK(mlx_vector_array_free(ops));
+        release(a); release(b); release(c);
+    }
+}
+// #1369 unique: 0=vals(default fill), 1=vals(custom fill), 2=return_index, 3=return_inverse, 4=return_counts, 5=all(counts).
+static void f_unique_1369(const row *r) {
+    int p=r->param;
+    int32_t d[8]={5,2,5,1,2,5,3,1};
+    mlx_array a0=mlx_array_new_data(d,(int[]){2,4},2,MLX_INT32), a=mlx_array_new();
+    OK(mlx_astype(&a,a0,r->dt,s));
+    mlx_array fv=(p==1)?mlx_array_new_int(-9):none;
+    mlx_vector_array out=mlx_vector_array_new();
+    bool ri=(p==2||p==5), rinv=(p==3||p==5), rc=(p==4||p==5);
+    OK(mlx_unique(&out,a,6,ri,rinv,rc,fv,s));
+    size_t pick=(p<=1)?0:(p==5?3:1);
+    RUN(mlx_vector_array_get(&y,out,pick));
+    OK(mlx_vector_array_free(out));
+    release(a0); release(a);
+    if(p==1) release(fv);
+}
 
 static mlx_array expert_ids(void) { return mlx_array_new_data((int32_t[]){0,1},(int[]){2},1,MLX_INT32); }
 // a: (E,1,K) ramp seeds[0]; b: (E,K,32) ramp seeds[1].
