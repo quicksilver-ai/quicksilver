@@ -220,6 +220,8 @@ FORMS = {
     'compile_hc_act': (1, (2, 2), None), 'compile_hc_tail': (2, (2, 2), None),
     'compile_gdn_g': (3, (3, 3), None), 'compile_gdn_g_beta': (4, (3, 3), (0, 1)),
     'compile_swiglu': (2, ANY, None), 'compile_silu': (1, ANY, None), 'compile_softplus': (1, ANY, None),
+    'compile_gelu': (1, ANY, None), 'compile_gelu_approx': (1, ANY, None), 'compile_gelu_fast': (1, ANY, None),
+    'compile_geglu': (2, ANY, None),
     'rope': (1, (4, 4), None), 'rope_dynamic': (1, (4, 4), 'int'),
     'rope_partial': (1, (4, 4), (0, 1)), 'rope_dynamic_partial': (1, (4, 4), (0, 1, 2, 3)),
     'rope_freqs': (1, (4, 4), (0, 1, 2)), 'rope_dynamic_freqs': (1, (4, 4), (0, 1, 2, 3)),

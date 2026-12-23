@@ -519,6 +519,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         "packages/groups/elem/kernels/qs_mlx_copy_cast_to_i32.metal",
         "packages/groups/elem/kernels/qs_mlx_copy_cast_to_i64.metal",
         "packages/groups/elem/kernels/qs_mlx_sort.metal",
+        "packages/groups/elem/kernels/qs_mlx_compiled_act.metal",
     }) |wrapper| {
         flatten_elem_stock.addFileArg(b.path(wrapper));
     }
