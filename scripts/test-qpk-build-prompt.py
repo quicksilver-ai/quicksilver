@@ -24,7 +24,10 @@ Verifies:
      - (8c) a symlink at the declared path is refused (`symlink-detected` / `PathEscape`);
      - (8d) with `--no-build`, nothing is exempt (defense-in-depth alongside pre-build scan);
      - (8e) a background child spawned in the build's process group is killed before post-build
-       scanning and tree hashing so it cannot drop an unscanned native binary afterwards.
+       scanning and tree hashing so it cannot drop an unscanned native binary afterwards;
+     - (8f) Ctrl-C (SIGINT) on a controlling PTY with `qpk` as foreground process group is
+       forwarded to the build's isolated process group, killing the build before `qpk` exits
+       with SIGINT status.
 """
 
 import os
@@ -32,6 +35,7 @@ import platform
 import pty
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -520,6 +524,107 @@ def main():
         assert not (bg_dir / "extra_exe").exists(), "8e background child survived and dropped extra_exe"
         r_ver = run_no_tty([qpk, "verify", "--endpoint", "cpu", "--device", "apple-m4"], proj_bg, env)
         assert r_ver.returncode == 0, f"8e verify failed after background child kill: {r_ver.stderr}"
+
+        # 8f. Ctrl-C on a controlling PTY with qpk as the foreground process group must forward
+        # SIGINT to the build's isolated process group, kill the build, and exit with SIGINT.
+        # (run_with_pty cannot test this because its PTY is not the child's controlling terminal.)
+        kpkg_ctrlc = work / "kdemo_ctrlc"
+        kpkg_ctrlc.mkdir()
+        (kpkg_ctrlc / "LICENSE").write_text("MIT License\nPermission is hereby granted, free of charge.\n")
+        (kpkg_ctrlc / "quickpack.yaml").write_text(
+            "package:\n"
+            "  name: kdemo_ctrlc\n"
+            "  version: 0.1.0\n"
+            "  kind: lib\n"
+            "  license: MIT\n"
+        )
+        ctrlc_marker = work / "ctrlc_late_marker"
+        proj_ctrlc = work / "proj_ctrlc"
+        proj_ctrlc.mkdir()
+        assert run_no_tty([qpk, "init", "proj_ctrlc"], proj_ctrlc, env).returncode == 0
+        r = run_no_tty(
+            [qpk, "add", f"path:{kpkg_ctrlc}", "--build", f"sleep 3; touch {ctrlc_marker}", "--endpoint", "cpu"],
+            proj_ctrlc,
+            env_add,
+        )
+        assert r.returncode == 0, f"8f add failed: {r.stderr}"
+
+        child_env = dict(env)
+        child_env.pop("QPK_DEVICE", None)
+        leader_pid, master_fd = pty.fork()
+        if leader_pid == 0:
+            os.chdir(proj_ctrlc)
+            signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+            c_pid = os.fork()
+            if c_pid == 0:
+                os.setpgid(0, 0)
+                os.tcsetpgrp(0, os.getpid())
+                signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+                os.execve(
+                    qpk,
+                    [qpk, "install", "--endpoint", "cpu", "--device", "apple-m4"],
+                    child_env,
+                )
+            os.setpgid(c_pid, c_pid)
+            _, st = os.waitpid(c_pid, 0)
+            os.write(1, f"\n[qpk_wait_status={st}]\n".encode())
+            # Keep the session leader alive like an interactive shell until the test finishes
+            # checking the late marker (parent writes a byte / closes master_fd to release us).
+            select.select([0], [], [], 10.0)
+            os._exit(0)
+
+        pty_buf = bytearray()
+        approved_at = None
+        int_sent_at = None
+        wait_status = None
+        deadline = time.monotonic() + 40.0
+        try:
+            while time.monotonic() < deadline:
+                rlist, _, _ = select.select([master_fd], [], [], 0.1)
+                if rlist:
+                    try:
+                        chunk = os.read(master_fd, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    pty_buf.extend(chunk)
+                if approved_at is None and b"[y/N]" in pty_buf:
+                    os.write(master_fd, b"y\n")
+                    approved_at = time.monotonic()
+                if approved_at is not None and int_sent_at is None and time.monotonic() - approved_at >= 0.8:
+                    os.write(master_fd, b"\x03")
+                    int_sent_at = time.monotonic()
+                if b"[qpk_wait_status=" in pty_buf:
+                    idx = pty_buf.index(b"[qpk_wait_status=") + len(b"[qpk_wait_status=")
+                    end = pty_buf.find(b"]", idx)
+                    if end != -1:
+                        wait_status = int(pty_buf[idx:end].decode())
+                        break
+
+            pty_text = pty_buf.decode("utf-8", errors="replace")
+            assert approved_at is not None, f"8f never saw approval prompt:\n{pty_text}"
+            assert int_sent_at is not None, f"8f never sent Ctrl-C:\n{pty_text}"
+            assert wait_status is not None, f"8f qpk did not exit after Ctrl-C:\n{pty_text}"
+            assert os.WIFSIGNALED(wait_status) and os.WTERMSIG(wait_status) == signal.SIGINT, (
+                f"8f expected SIGINT exit status, got raw wait status {wait_status}:\n{pty_text}"
+            )
+            # Wait past the 3s sleep while the session leader stays alive so any surviving
+            # build process would create the marker.
+            rem_sleep = (approved_at + 4.0) - time.monotonic()
+            if rem_sleep > 0:
+                time.sleep(rem_sleep)
+            assert not ctrlc_marker.exists(), "8f build process survived Ctrl-C and wrote late marker"
+        finally:
+            try:
+                os.write(master_fd, b"\n")
+            except OSError:
+                pass
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+            os.waitpid(leader_pid, 0)
 
         print("PASS test-qpk-build-prompt: all #1271 + scanner-policy checks passed")
         return 0
