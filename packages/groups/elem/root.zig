@@ -17,7 +17,7 @@ fn inlineErfinv(comptime src: []const u8) []const u8 {
 }
 
 pub const UNARY_BINARY_SOURCE: []const u8 = @embedFile("kernels/qs_elem_unary_binary.qk.hpp");
-pub const UNARY_BINARY_MSL: []const u8 = inlineErfinv(common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, UNARY_BINARY_SOURCE));
+pub const UNARY_BINARY_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, UNARY_BINARY_SOURCE);
 pub const MOVEMENT_SOURCE: []const u8 = @embedFile("kernels/qs_elem_movement.qk.hpp");
 pub const MOVEMENT_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, MOVEMENT_SOURCE);
 pub const REDUCE_TILE_SOURCE: []const u8 = @embedFile("kernels/qs_elem_reduce_tile.qk.hpp");
@@ -30,18 +30,6 @@ pub const BACKENDS_MANIFEST: []const u8 = @embedFile("backends.tsv");
 pub const PACKAGE_MANIFEST: []const u8 = @embedFile("quickpack.yaml");
 
 pub const UNARY_BINARY_ENTRIES = [_][:0]const u8{
-    "qs_unary_bf16",
-    "qs_unary_f32",
-    "qs_unary_f16",
-    "qs_unary_u8",
-    "qs_unary_i8",
-    "qs_unary_u16",
-    "qs_unary_i16",
-    "qs_unary_i32",
-    "qs_unary_u32",
-    "qs_unary_i64",
-    "qs_unary_u64",
-    "qs_unary_bool",
     "qs_isfinite_bf16",
     "qs_isfinite_f32",
     "qs_isfinite_f16",

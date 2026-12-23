@@ -43,7 +43,8 @@ ITEM_BYTES = [1, 1, 2, 4, 8, 1, 2, 4, 8, 2, 4, 8, 2, 8]
 GENERIC = {'unary': (1,'','in'), 'binary': (2,'','in'), 'axis': (1,'1,','in'), 'flag': (1,'true,','in'),
            'axis_keepdims': (1,'1,true,','in'),
            'unary_hashed': (1,'','in_hashed'), 'binary_hashed': (2,'','in_hashed'),
-           'unary_special': (1,'','in_special'), 'binary_special': (2,'','in_special')}
+           'unary_special': (1,'','in_special'), 'binary_special': (2,'','in_special'),
+           'unary_all16': (1,'','in_all16')}
 # Exports no row can call on both providers, each with its reason. Every other export must run.
 UNCALLABLE = {}
 # Input construction and emit() reach these in every row; a row lists everything else it reaches.
@@ -66,6 +67,9 @@ FORMS = {
     'unary': (1, ANY, None), 'binary': (2, ANY, None), 'flag': (1, ANY, None),
     'unary_hashed': (1, ANY, None), 'binary_hashed': (2, ANY, None),
     'unary_special': (1, (1, 1), None), 'binary_special': (2, (1, 1), None),
+    'unary_all16': (1, (1, 1), None), 'round_all16': (0, (1, 1), (0, 1, 2)),
+    'unary_strided_1d': (1, (1, 1), (0, 1, 2, 3)), 'unary_strided_2d': (1, (2, 2), (0, 1, 2, 3)),
+    'unary_strided_3d': (1, (3, 3), (0, 1, 2, 3)),
     'zeros_like': (1, ANY, None), 'zeros_like_dtype': (1, ANY, 'dtype'),
     'linspace': (0, (1, 1), (0, 1, 2, 3, 4)), 'thread_local_stream': (1, ANY, None),
     'sum_axes': (1, (3, 3), tuple(range(8))), 'split_sections': (1, (3, 3), tuple(range(8))),

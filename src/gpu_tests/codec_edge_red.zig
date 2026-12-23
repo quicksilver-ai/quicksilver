@@ -305,11 +305,10 @@ test "gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU,
     var mcase = try test_operands.Case.init(&mctx, std.testing.allocator, .{ .seed = 0x9220_00A4 });
     defer mcase.deinit();
 
-    // A04 part 1: mlx_sigmoid on the 5 exact f16 kill inputs from Step 0 P5.
+    // A04 part 1: mlx_sigmoid on the 5 exact f16 kill inputs from Step 0 P5 (now green via Stock unary_ops.h Sigmoid).
     {
         const in_f16 = [_]u16{ 0x9600, 0x9B00, 0xA0C0, 0xA1C0, 0xB13F };
         const want_mlx = [_]u16{ 0x37FF, 0x37FD, 0x37F7, 0x37F4, 0x3759 };
-        const obs_red = [_]u16{ 0x37FE, 0x37FC, 0x37F6, 0x37F5, 0x3758 };
         const a_op = try mcase.mlxInput("sig_f16", .float16, &.{5}, .{
             .layout = .packed_no_contract,
             .set = .{ .literal_u16 = &in_f16 },
@@ -319,11 +318,11 @@ test "gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU,
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_sigmoid(&out, a_op.mlx_arr.?, s));
         const p = m.mlx_array_data_float16(out).?;
         for (0..5) |i| {
-            try expectKnownRed(u16, want_mlx[i], obs_red[i], @as(u16, @bitCast(p[i])));
+            try std.testing.expectEqual(want_mlx[i], @as(u16, @bitCast(p[i])));
         }
     }
 
-    // A04 part 2: strided f32 mlx_sigmoid(-14.0) routes to elem op 17 qs_safe_sigmoid (0x355F3628 vs MLX 0x355F362B).
+    // A04 part 2: strided f32 mlx_sigmoid(-14.0) (now green via Stock unary_ops.h g_Sigmoid_float32: 0x355F362B).
     {
         const mat = [_]f32{ -14.0, -13.72, -13.44, -13.23 };
         const a_op = try mcase.mlxInput("sig_f32", .float32, &.{ 2, 2 }, .{
@@ -337,9 +336,7 @@ test "gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU,
         defer _ = m.mlx_array_free(out);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_sigmoid(&out, tr, s));
         const p = m.mlx_array_data_float32(out).?;
-        // A04 part 2: strided f32 mlx_sigmoid(-14.0) routes to elem op 17 qs_safe_sigmoid under
-        // `.mlx_stock` (0x355f362d vs MLX 0x355f362b; was 0x355f3628 under `.mlx_safe` before #919).
-        try expectKnownRed(u32, 0x355F_362B, 0x355F_362D, @as(u32, @bitCast(p[0])));
+        try std.testing.expectEqual(@as(u32, 0x355F_362B), @as(u32, @bitCast(p[0])));
     }
     try mcase.finish();
 

@@ -490,6 +490,59 @@ static mlx_array in_special(const row *r,int k) {
     free(data);
     return a;
 }
+// All 65,536 16-bit patterns (0x0000..0xFFFF) for exhaustive float16 / bfloat16 unary parity.
+static mlx_array in_all16(const row *r,int k) {
+    (void)k;
+    note_input(r,r->dt);
+    assert((r->dt==MLX_FLOAT16 || r->dt==MLX_BFLOAT16) && r->rank==1 && r->dims[0]==65536);
+    uint16_t *data=malloc(65536*sizeof(uint16_t));
+    for(uint32_t i=0;i<65536;i++) data[i]=(uint16_t)i;
+    mlx_array a=mlx_array_new_data(data,r->dims,1,r->dt);
+    free(data);
+    return a;
+}
+static void f_round_all16(const row *r) {
+    static const int decs[3]={0,1,-1};
+    mlx_array x=in_all16(r,0);
+    RUN(mlx_round(&y,x,decs[r->param],s));
+    release(x);
+}
+static void run_strided_unary_op(const row *r,mlx_array v) {
+    switch(r->param){
+        case 0: RUN(mlx_sigmoid(&y,v,s)); break;
+        case 1: RUN(mlx_exp(&y,v,s)); break;
+        case 2: RUN(mlx_tanh(&y,v,s)); break;
+        case 3: RUN(mlx_log1p(&y,v,s)); break;
+        default: exit(3);
+    }
+}
+static void f_unary_strided_1d(const row *r) {
+    note_input(r,r->dt);
+    mlx_array base=make_with(r->dt,r->dims,1,r->seeds[0],signed_value);
+    mlx_array v=mlx_array_new();
+    OK(mlx_slice(&v,base,(int[]){0},1,r->dims,1,(int[]){2},1,s));
+    release(base);
+    run_strided_unary_op(r,v);
+    release(v);
+}
+static void f_unary_strided_2d(const row *r) {
+    note_input(r,r->dt);
+    mlx_array base=make_with(r->dt,r->dims,2,r->seeds[0],signed_value);
+    mlx_array v=mlx_array_new();
+    OK(mlx_transpose(&v,base,s));
+    release(base);
+    run_strided_unary_op(r,v);
+    release(v);
+}
+static void f_unary_strided_3d(const row *r) {
+    note_input(r,r->dt);
+    mlx_array base=make_with(r->dt,r->dims,3,r->seeds[0],signed_value);
+    mlx_array v=mlx_array_new();
+    OK(mlx_transpose_axes(&v,base,(int[]){2,0,1},3,s));
+    release(base);
+    run_strided_unary_op(r,v);
+    release(v);
+}
 X_FORM(f_zeros_like,mlx_zeros_like(&y,x,s))
 X_FORM(f_zeros_like_dtype,mlx_zeros_like_dtype(&y,x,(mlx_dtype)r->param,s))
 // Case 2 is the mel-filter call in mlx_audio dsp.py.
