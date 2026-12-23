@@ -2465,13 +2465,13 @@ test "gpu: #1309 failed command buffer reports Metal status, NSError domain/code
         const ctx = try m.getContext();
         var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x1309_0002 });
         defer case.deinit();
-        const a = (try case.mlxInput("a", .float32, &.{1}, .{
+        const a = (try case.mlxInput("a", .float32, &.{4}, .{
             .layout = .packed_no_contract,
-            .set = .{ .literal_f32 = &.{3.0} },
+            .set = .{ .literal_f32 = &.{ 3.0, 3.0, 3.0, 3.0 } },
         })).mlx_arr.?;
-        const b = (try case.mlxInput("b", .float32, &.{1}, .{
+        const b = (try case.mlxInput("b", .float32, &.{4}, .{
             .layout = .packed_no_contract,
-            .set = .{ .literal_f32 = &.{4.0} },
+            .set = .{ .literal_f32 = &.{ 4.0, 4.0, 4.0, 4.0 } },
         })).mlx_arr.?;
         // Ensure any prior eager work is flushed before arming the next CB wait event.
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
@@ -2505,7 +2505,7 @@ test "gpu: #1309 failed command buffer reports Metal status, NSError domain/code
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&ok_out, a, b, s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(ok_out));
         const ok_ptr = m.mlx_array_data_float32(ok_out) orelse return error.TestExpectedEqual;
-        try std.testing.expectEqual(@as(f32, 7.0), ok_ptr[0]);
+        try std.testing.expectEqualSlices(f32, &.{ 7.0, 7.0, 7.0, 7.0 }, ok_ptr[0..4]);
         try case.finish();
     }
 }
