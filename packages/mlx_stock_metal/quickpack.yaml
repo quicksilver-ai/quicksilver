@@ -16,3 +16,18 @@ endpoints:
 
 scripts:
   test: zig build test
+
+# MLX 0.33.0. To move to another MLX commit: scripts/update-mlx-kernels.py <sha>
+kernels:
+  mlx_kernels:
+    source: github
+    repo: ml-explore/mlx
+    rev: e3bfb83227c593f289824ee011d1e13e1f44ceb7
+    files: [mlx/backend/metal/kernels]
+    adapter: adapters/mlx.yaml
+  mlx_routes:
+    source: github
+    repo: ml-explore/mlx
+    rev: e3bfb83227c593f289824ee011d1e13e1f44ceb7
+    files: [mlx/backend/metal/binary.cpp, mlx/backend/metal/conv.cpp, mlx/backend/metal/copy.cpp, mlx/backend/metal/cross_entropy.cpp, mlx/backend/metal/fft.cpp, mlx/backend/metal/gated_delta_update.cpp, mlx/backend/metal/hadamard.cpp, mlx/backend/metal/indexing.cpp, mlx/backend/metal/logsumexp.cpp, mlx/backend/metal/matmul.cpp, mlx/backend/metal/normalization.cpp, mlx/backend/metal/primitives.cpp, mlx/backend/metal/quantized.cpp, mlx/backend/metal/reduce.cpp, mlx/backend/metal/rope.cpp, mlx/backend/metal/scaled_dot_product_attention.cpp, mlx/backend/metal/scan.cpp, mlx/backend/metal/softmax.cpp, mlx/backend/metal/slicing.cpp, mlx/backend/metal/sort.cpp, mlx/backend/metal/ternary.cpp, mlx/backend/metal/unary.cpp, mlx/backend/metal/utils.cpp, mlx/backend/common, mlx/ops.cpp, mlx/fast.cpp, mlx/random.cpp]
+    adapter: adapters/mlx.yaml
