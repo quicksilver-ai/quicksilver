@@ -14374,21 +14374,45 @@ pub fn mlx_quantized_matmul(
         }
     }
     const qd = quantAdmit(.{ .op = .quantized_matmul, .x = x, .w = w, .scales = scales, .biases = biases, .group_size = group_size, .bits = bits, .mode = mode, .transpose = transpose }) orelse return -1;
+    if (qd.out_dtype == .float32) {
+        const xb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", x).?) catch return -1;
+        defer xb.release();
+        var out_dims: [ext.types.MAX_DIMS]i32 = xb.meta().shape;
+        const out_last = if (transpose) qd.n_dim else qd.k_dim;
+        out_dims[xb.meta().ndim - 1] = out_last;
+        const out_spec: OutputSpec = .{ .dims = out_dims[0..xb.meta().ndim], .dt = .float32 };
+        if (qd.x_rows == 0 or out_last == 0) {
+            var sh: [ext.types.MAX_DIMS]c_int = @splat(0);
+            for (0..xb.meta().ndim) |i| sh[i] = @intCast(out_dims[i]);
+            return mlx_zeros(res, &sh, xb.meta().ndim, .float32, s);
+        }
+        const wb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", w).?) catch return -1;
+        defer wb.release();
+        const sb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", scales).?) catch return -1;
+        defer sb.release();
+        const bb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", biases).?) catch return -1;
+        defer bb.release();
+        const x_f32 = castBox(xb, .float32) catch return -1;
+        defer x_f32.release();
+        const s_f32 = castBox(sb, .float32) catch return -1;
+        defer s_f32.release();
+        const b_f32 = castBox(bb, .float32) catch return -1;
+        defer b_f32.release();
+        const out = (qmmStock(qd, transpose, x_f32, wb, s_f32, b_f32, out_spec, s) catch return -1) orelse return -1;
+        assignResult(res, out);
+        return 0;
+    }
     if (!transpose or !bf16KernelAdmits(qd.out_dtype)) {
         const wd_box = dequantizeAdmitted(qd, w, scales, biases) catch return -1;
         const wd = arrFromBox(wd_box);
         defer _ = mlx_array_free(wd);
-        // Temporary bypass (#579): keep f32 quantized_matmul's dequant fallback on
-        // the legacy generic matmul path so `omlx.smoke.qlinear_f32` keeps its exact
-        // host-independent known-red digest across all GPUs until the f32 quantized
-        // matmul route replaces this fallback.
         if (transpose) {
             var wd_t = mlx_array_new();
             defer _ = mlx_array_free(wd_t);
             if (mlx_swapaxes(&wd_t, wd, -1, -2, s) != 0) return -1;
-            return runMatmulImpl(res, x, wd_t, null, 1.0, 0.0, false);
+            return mlx_matmul(res, x, wd_t, s);
         }
-        return runMatmulImpl(res, x, wd, null, 1.0, 0.0, false);
+        return mlx_matmul(res, x, wd, s);
     }
 
     const xb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", x).?) catch return -1;
@@ -14468,7 +14492,7 @@ pub fn mlx_quantized_matmul(
             }
             break :blk_qmm encodeOpAlloc1(&.{ x_bf, wb, s_bf, b_bf }, out_spec, RunnerQ2.run, .{ x_bf_t, wb_t, s_bf_t, b_bf_t }) catch return -1;
         }
-    } else (qmmStock(qd, transpose, x_bf, wb, s_bf, b_bf, out_spec) catch return -1) orelse
+    } else (qmmStock(qd, transpose, x_bf, wb, s_bf, b_bf, out_spec, s) catch return -1) orelse
         (QuantKernel.qmmGeneric(qd, x_bf, wb, s_bf, b_bf, out_spec) catch return -1);
     defer out.release();
 
@@ -14476,10 +14500,14 @@ pub fn mlx_quantized_matmul(
     return 0;
 }
 
-/// quantized_matmul through stock's NAX matrix kernels; null when `stock_route.routeQmm` picks
-/// another route. Inputs are row contiguous.
-fn qmmStock(qd: QuantDims, transpose: bool, xb: *ArrayBox, wb: *ArrayBox, sb: *ArrayBox, bb: *ArrayBox, spec: OutputSpec) ext.Error!?*ArrayBox {
+/// quantized_matmul through stock MLX 0.33.0's kernels (NAX and non-NAX); null when
+/// `stock_route.routeQmm` selects `legacy_fallback`. Inputs are row contiguous.
+fn qmmStock(qd: QuantDims, transpose: bool, xb: *ArrayBox, wb: *ArrayBox, sb: *ArrayBox, bb: *ArrayBox, spec: OutputSpec, s: mlx_stream) ext.Error!?*ArrayBox {
     const dtype = stock_route.FloatDType.fromDType(spec.dt) orelse return null;
+    const n_len: u32 = if (transpose) qd.n_len else qd.k_len;
+    const k_len: u32 = if (transpose) qd.k_len else qd.n_len;
+    const n_dim: i32 = if (transpose) qd.n_dim else qd.k_dim;
+    const k_dim: i32 = if (transpose) qd.k_dim else qd.n_dim;
     const x_off = (try xb.gpuTensor()).byteOffset();
     const w_off = (try wb.gpuTensor()).byteOffset();
     const plan = blk_route: {
@@ -14493,11 +14521,12 @@ fn qmmStock(qd: QuantDims, transpose: bool, xb: *ArrayBox, wb: *ArrayBox, sb: *A
             .group_size = qd.group_size,
             .transpose = transpose,
             .m = qd.x_rows,
-            .n = qd.n_len,
-            .k = qd.k_len,
+            .n = n_len,
+            .k = k_len,
             .x_offset = x_off,
             .w_offset = w_off,
             .supports_nax = dev.info.supportsNax(),
+            .enable_tf32 = true,
             .arch_gen = root.capability.archGen(dev.info.observation),
             .arch_size = root.capability.archSuffix(dev.info.observation),
             .gpu_cores = root.mlx_nax_qmm.gpuCoreCount(dev),
@@ -14513,12 +14542,34 @@ fn qmmStock(qd: QuantDims, transpose: bool, xb: *ArrayBox, wb: *ArrayBox, sb: *A
     defer x_in.release();
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, pl: stock_route.QmmPlan, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, m_: u32, n_: i32, k_: i32) ext.Error!void {
-            const partials: ?ext.Tensor = if (outs.len == 2) outs[0].outputTensor() else null;
+            const partials: ?ext.Tensor = if (outs.len == 2 or pl.isQvmSplitK()) outs[0].outputTensor() else null;
             return stock_route.encodeQmm(ctx, enc, pl, xt, wt, st, bt, partials, outs[outs.len - 1].outputTensor(), m_, n_, k_);
         }
     };
-    const args = .{ plan, try x_in.gpuTensor(), try wb.gpuTensor(), try sb.gpuTensor(), try bb.gpuTensor(), qd.x_rows, qd.n_dim, qd.k_dim };
-    const partial_bytes = try plan.scratchBytes(qd.x_rows, qd.n_len);
+    const args = .{ plan, try x_in.gpuTensor(), try wb.gpuTensor(), try sb.gpuTensor(), try bb.gpuTensor(), qd.x_rows, n_dim, k_dim };
+    if (plan.isQvmSplitK()) {
+        // quantized.cpp:890-945: pass 1 writes {split_k, M, N} float32 partials, pass 2 sums axis 0.
+        const inter_dims = [_]i32{ @intCast(plan.split_k), qd.x_rows_dim, n_dim };
+        const inter = try encodeOpAlloc1(&.{ x_in, wb, sb, bb }, .{ .dims = &inter_dims, .dt = .float32 }, Runner.run, args);
+        defer inter.release();
+        var summed = mlx_array_new();
+        defer _ = mlx_array_free(summed);
+        if (mlx_sum_axis(&summed, arrFromBox(inter), 0, false, s) != 0) return ext.Error.CommandBufferExecutionFailed;
+        if (spec.dims.len == 2) {
+            const out_box = deviceBoxFromArr("qmmStock", summed) orelse return ext.Error.CommandBufferExecutionFailed;
+            out_box.retain();
+            return out_box;
+        }
+        var sh: [ext.types.MAX_DIMS]c_int = @splat(0);
+        for (0..spec.dims.len) |i| sh[i] = @intCast(spec.dims[i]);
+        var reshaped = mlx_array_new();
+        defer _ = mlx_array_free(reshaped);
+        if (mlx_reshape(&reshaped, summed, &sh, spec.dims.len, s) != 0) return ext.Error.CommandBufferExecutionFailed;
+        const out_box = deviceBoxFromArr("qmmStock", reshaped) orelse return ext.Error.CommandBufferExecutionFailed;
+        out_box.retain();
+        return out_box;
+    }
+    const partial_bytes = try plan.scratchBytes(qd.x_rows, n_len);
     if (partial_bytes == 0) return try encodeOpAlloc1(&.{ x_in, wb, sb, bb }, spec, Runner.run, args);
     const partial_dims = [_]i32{std.math.cast(i32, partial_bytes / @sizeOf(f32)) orelse return ext.Error.InvalidShape};
     const outs = try encodeOpAllocN(2, &.{ x_in, wb, sb, bb }, .{ .{ .dims = &partial_dims, .dt = .float32 }, spec }, Runner.run, args);
@@ -14753,7 +14804,7 @@ fn f32MatmulMN(
     }
 }
 
-fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array, alpha: f32, beta: f32, use_f32_stock_routes: bool) c_int {
+fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array, alpha: f32, beta: f32) c_int {
     const ab_raw = deviceBoxFromArr("runMatmulImpl", a) orelse return -1;
     const bb_raw = deviceBoxFromArr("runMatmulImpl", b) orelse return -1;
     if (ab_raw.storage == .empty or bb_raw.storage == .empty) return -1;
@@ -15070,7 +15121,7 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
         }
     }
 
-    if (use_f32_stock_routes and dt == .float32 and c_box == null and alpha == 1.0) {
+    if (dt == .float32 and c_box == null and alpha == 1.0) {
         if (f32GemvWide(a_work, b_work, gen_out_spec, batch, M, N, K, a_sb, b_sb) catch return -1) |out| {
             assignResult(res, out);
             return 0;
@@ -15285,12 +15336,12 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
 
 pub fn mlx_matmul(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
     _ = s;
-    return runMatmulImpl(res, a, b, null, 1.0, 0.0, true);
+    return runMatmulImpl(res, a, b, null, 1.0, 0.0);
 }
 
 pub fn mlx_addmm(res: *mlx_array, c: mlx_array, a: mlx_array, b: mlx_array, alpha: f32, beta: f32, s: mlx_stream) callconv(.c) c_int {
     _ = s;
-    return runMatmulImpl(res, a, b, c, alpha, beta, true);
+    return runMatmulImpl(res, a, b, c, alpha, beta);
 }
 
 /// Result dtype of an affine quantized matmul, as stock computes it (ops.cpp
@@ -15445,7 +15496,7 @@ pub fn mlx_gather_mm(
     // Stock gathers only when an index array is given; otherwise it returns matmul(a, b).
     const lhs_opt = optionalDeviceBox("gather_mm", lhs_indices) catch return -1;
     const rhs_opt = optionalDeviceBox("gather_mm", rhs_indices) catch return -1;
-    if (lhs_opt == null and rhs_opt == null) return runMatmulImpl(res, a, b, null, 1.0, 0.0, true);
+    if (lhs_opt == null and rhs_opt == null) return runMatmulImpl(res, a, b, null, 1.0, 0.0);
     const ab_raw = deviceBoxFromArr("gather_mm", a) orelse return -1;
     const bb_raw = deviceBoxFromArr("gather_mm", b) orelse return -1;
     if (ab_raw.storage == .empty or bb_raw.storage == .empty or bb_raw.meta().ndim != 3) return -1;

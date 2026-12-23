@@ -1682,6 +1682,60 @@ static void qmm_bf16_form(const row *r,int bits,int skip) {
 static void f_qmm_b6(const row *r) { qmm_bf16_form(r,6,0); }
 static void f_qmm_b8(const row *r) { qmm_bf16_form(r,8,0); }
 static void f_qmm_b8_offset(const row *r) { qmm_bf16_form(r,8,1); }
+// Full-mantissa float32 affine quantized_matmul (#579): dims = M,K;
+// param = N*10000 + group_size*10 + bits; seeds = w,x.
+static mlx_array make_f32_full_mantissa(const int *dims,int rank,int seed) {
+    size_t n=1;
+    for(int i=0;i<rank;i++) n*=(size_t)dims[i];
+    float *d=malloc(n*sizeof(float)); assert(d);
+    for(size_t i=0;i<n;i++) {
+        uint32_t h=(uint32_t)((i+1u)*2654435761u^(uint32_t)seed*40503u);
+        h^=h>>16; h*=0x7feb352du; h^=h>>15; h*=0x846ca68bu; h^=h>>16;
+        d[i]=((float)(h&0x00ffffffu)*(1.0f/16777216.0f)-0.5f)*2.0f;
+    }
+    mlx_array a=mlx_array_new_data(d,dims,rank,MLX_FLOAT32);
+    free(d);
+    return a;
+}
+static void make_f32_packed_affine(int rows,int q_axis,int gs,int bits,int seed,
+                                   mlx_array *pw,mlx_array *sw,mlx_array *bw) {
+    int kw=(q_axis*bits)/32, kg=q_axis/gs;
+    size_t nw=(size_t)rows*(size_t)kw, ng=(size_t)rows*(size_t)kg;
+    uint32_t *wdata=malloc(nw*sizeof(uint32_t));
+    float *sdata=malloc(ng*sizeof(float)), *bdata=malloc(ng*sizeof(float));
+    assert(wdata&&sdata&&bdata);
+    for(size_t i=0;i<nw;i++) {
+        uint32_t h=(uint32_t)((i+1u)*2654435761u^(uint32_t)seed*2246822519u);
+        h^=h>>16; h*=0x7feb352du; h^=h>>15; h*=0x846ca68bu; h^=h>>16;
+        wdata[i]=h;
+    }
+    for(size_t i=0;i<ng;i++) {
+        uint32_t h1=(uint32_t)((i+1u)*2246822519u^(uint32_t)seed*3266489917u);
+        h1^=h1>>16; h1*=0x7feb352du; h1^=h1>>15;
+        uint32_t h2=h1*0x846ca68bu+0x9e3779b9u;
+        h2^=h2>>16;
+        sdata[i]=0.005f+(float)(h1&0x00ffffffu)*(0.095f/16777216.0f);
+        bdata[i]=((float)(h2&0x00ffffffu)*(1.0f/16777216.0f)-0.5f)*0.5f;
+    }
+    *pw=mlx_array_new_data(wdata,(int[]){rows,kw},2,MLX_UINT32);
+    *sw=mlx_array_new_data(sdata,(int[]){rows,kg},2,MLX_FLOAT32);
+    *bw=mlx_array_new_data(bdata,(int[]){rows,kg},2,MLX_FLOAT32);
+    free(wdata); free(sdata); free(bdata);
+}
+static void qmm_f32_form(const row *r,bool transpose) {
+    int N=r->param/10000, rem=r->param%10000, gs=rem/10, bits=rem%10;
+    int M=r->dims[0], K=r->dims[1];
+    note_input(r,r->dt);
+    mlx_array x=make_f32_full_mantissa((int[]){M,K},2,r->seeds[1]);
+    mlx_array pw,sw,bw;
+    if(transpose) make_f32_packed_affine(N,K,gs,bits,r->seeds[0],&pw,&sw,&bw);
+    else make_f32_packed_affine(K,N,gs,bits,r->seeds[0],&pw,&sw,&bw);
+    mlx_optional_int ogs={gs,true}, ob={bits,true};
+    RUN(mlx_quantized_matmul(&y,x,pw,sw,bw,transpose,ogs,ob,"affine",s));
+    release(x); release(pw); release(sw); release(bw);
+}
+static void f_qmm_f32_t(const row *r) { qmm_f32_form(r,true); }
+static void f_qmm_f32_n(const row *r) { qmm_f32_form(r,false); }
 static void f_dequantize(const row *r) {
     mlx_array packed,scales,biases;
     quantize(r,&packed,&scales,&biases);
