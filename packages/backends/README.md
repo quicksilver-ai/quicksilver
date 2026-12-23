@@ -1,6 +1,6 @@
 # Backend plugin packages
 
-**Status:** package overview for quicksilver-ai/quicksilver main, checked against 994d1177 on 2026-12-22. We checked the Packages table, its intro sentence and the diagram's run band against d19347a2 on 2026-12-22. "We" is the Quicksilver maintainers.
+**Status:** package overview for quicksilver-ai/quicksilver main, checked against 994d1177 on 2026-12-22. We checked the Packages table, its intro sentence and the diagram's run band against d19347a2 on 2026-12-22. We checked the Install with qpk paragraph and the diagram's install band against e0e1752c on 2026-12-22. "We" is the Quicksilver maintainers.
 
 A backend is the code that drives one GPU API, such as Apple Metal or NVIDIA CUDA. A backend plugin is a shared library that gives the runtime one backend at run time. The runtime loads it, checks it and then calls it through one table of functions, the vtable. Each package in this directory holds the entry file and the `quickpack.yaml` manifest of one in-tree backend plugin. The backend code itself is in `src/backend/`.
 

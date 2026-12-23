@@ -1,6 +1,6 @@
 # Quicksilver Metal epic
 
-**Status:** epic page (outcome, gates and status) for quicksilver-ai/quicksilver main. "We" is the Quicksilver maintainers. We checked the whole page against 562671dd on 2026-12-22, and the MLX-C gate section and the inference extensions check against f721f4ed. Active ([scope](EPIC.md#scope)).
+**Status:** epic page (outcome, gates and status) for quicksilver-ai/quicksilver main. "We" is the Quicksilver maintainers. We checked the whole page against 562671dd on 2026-12-22, and the MLX-C gate section and the inference extensions check against f721f4ed on 2026-12-22. Active ([scope](EPIC.md#scope)).
 
 [Roadmap](EPIC.md) · [Execution design proposal](METAL-DESIGN.md) · [Design history](DESIGN.md) · [Migration history](METAL-MIGRATION-HISTORY.md)
 
