@@ -1353,3 +1353,16 @@ omlx.smoke.qmm_f16	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_ve
 omlx.smoke.linear_f32	mlx_transpose+mlx_addmm	linear_bias	8	float32	2x64	14,12,13
 omlx.smoke.qlinear_f32	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul+mlx_add	qlinear_b8g64	8	float32	2x64	12,14,13
 omlx.sdpa.fused_refusal.q_gt_k	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_fused_refusal	32	bfloat16	1x2x16x256	11,19,31
+order.softmax.last4.float32	mlx_softmax_axis	order_softmax	0	float32	6x4	-
+order.softmax.last4.bfloat16	mlx_softmax_axis	order_softmax	0	bfloat16	6x4	-
+order.softmax.last4.float16	mlx_softmax_axis	order_softmax	0	float16	6x4	-
+order.softmax.ax0_small.float32	mlx_softmax_axis	order_softmax	1	float32	4x7	-
+order.softmax.ax0_small.bfloat16	mlx_softmax_axis	order_softmax	1	bfloat16	4x7	-
+order.softmax.ax0_small.float16	mlx_softmax_axis	order_softmax	1	float16	4x7	-
+order.softmax.ax0_tree.float32	mlx_softmax_axis	order_softmax	1	float32	64x7	-
+order.softmax.ax0_tree.bfloat16	mlx_softmax_axis	order_softmax	1	bfloat16	64x7	-
+order.softmax.ax0_tree.float16	mlx_softmax_axis	order_softmax	1	float16	64x7	-
+order.softmax.wide5000.float32	mlx_softmax_axis	order_softmax	0	float32	6x5000	-
+order.softmax.wide5000.bfloat16	mlx_softmax_axis	order_softmax	0	bfloat16	6x5000	-
+order.softmax.bf16_nonprecise.last4	mlx_softmax_axis	order_softmax	2	bfloat16	6x4	-
+order.softmax.bf16_nonprecise.ax0_small	mlx_softmax_axis	order_softmax	3	bfloat16	4x7	-

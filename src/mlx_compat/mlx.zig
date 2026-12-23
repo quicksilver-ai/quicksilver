@@ -10755,9 +10755,37 @@ pub fn mlx_any_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_n
     return mlx_array_set(res, cur);
 }
 
-pub fn mlx_softmax_axis(res: *mlx_array, a: mlx_array, axis: c_int, precise: bool, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_softmax_axis(res: *mlx_array, a: mlx_array, axis: c_int, precise: bool, s: mlx_stream) callconv(.c) c_int {
     const src_raw = boxFromArr(a) orelse return -1;
     if (src_raw.storage == .empty) return -1;
+    const nd_raw: usize = src_raw.meta().ndim;
+    const ax_raw = normAxis(axis, nd_raw) orelse return -1;
+    const oai_raw = computeOuterAxisInner(src_raw.meta().shapeSlice(), ax_raw);
+    if (oai_raw.outer * oai_raw.inner > 0 and oai_raw.axis_len > 0 and oai_raw.inner > 1) {
+        // Non-last axis: match Stock MLX 0.33.0 (`mlx/ops.cpp:softmax`), which computes
+        // `exp(x - max(x, axis, keepdims=true)) / sum(exp(...), axis, keepdims=true)` in
+        // f32 when `precise=true` or in the input dtype when `precise=false`.
+        const orig_dt = src_raw.meta().dtype;
+        const upcast = precise and orig_dt != .float32;
+        var work = mlx_array_new();
+        defer _ = mlx_array_free(work);
+        if (upcast) {
+            if (mlx_astype(&work, a, .float32, s) != 0) return -1;
+        } else {
+            if (mlx_array_set(&work, a) != 0) return -1;
+        }
+        var parts: [5]mlx_array = @splat(.{});
+        defer for (parts) |part| {
+            _ = mlx_array_free(part);
+        };
+        if (mlx_max_axis(&parts[0], work, @intCast(ax_raw), true, s) != 0 or
+            mlx_subtract(&parts[1], work, parts[0], s) != 0 or
+            mlx_exp(&parts[2], parts[1], s) != 0 or
+            mlx_sum_axis(&parts[3], parts[2], @intCast(ax_raw), true, s) != 0 or
+            mlx_divide(&parts[4], parts[2], parts[3], s) != 0) return -1;
+        if (upcast) return mlx_astype(res, parts[4], fromQsDType(orig_dt), s);
+        return mlx_array_set(res, parts[4]);
+    }
     const src_c = ensureContiguousBox(src_raw) catch return -1;
     defer src_c.release();
     const nd: usize = src_c.meta().ndim;

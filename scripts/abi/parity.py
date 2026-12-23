@@ -135,6 +135,7 @@ FORMS = {
     'order_clip': (0, (1, 1), None),
     'order_reduce_minmax': (0, (2, 2), (0, 1)),
     'order_cummax': (0, (2, 2), (0, 1, 2, 3)),
+    'order_softmax': (0, (2, 2), (0, 1, 2, 3)),
     'view': (1, ANY, None), 'pad': (1, (2, 2), None), 'argpartition_axis': (1, ANY, None),
     'put_along_axis': (2, (2, 2), None), 'scatter_add_axis': (2, (2, 2), None),
     'slice_update_dynamic': (2, (2, 2), None),
