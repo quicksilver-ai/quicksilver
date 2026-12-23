@@ -24,6 +24,7 @@ pub const families = [_]Family{
     .{ .name = "ep1", .mod = @import("rows/ep1.zig") },
     .{ .name = "fs", .mod = @import("rows/fs.zig") },
     .{ .name = "fus", .mod = @import("rows/fus.zig") },
+    .{ .name = "kv", .mod = @import("rows/kv.zig") },
     .{ .name = "lg", .mod = @import("rows/lg.zig") },
     .{ .name = "llm_ref", .mod = @import("rows/llm_ref.zig") },
     .{ .name = "mem", .mod = @import("rows/mem.zig") },
@@ -489,6 +490,7 @@ test {
     _ = @import("rows/ep1.zig");
     _ = @import("rows/fs.zig");
     _ = @import("rows/fus.zig");
+    _ = @import("rows/kv.zig");
     _ = @import("rows/lg.zig");
     _ = @import("rows/llm_ref.zig");
     _ = @import("rows/mem.zig");
