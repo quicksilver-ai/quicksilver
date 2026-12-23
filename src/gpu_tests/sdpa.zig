@@ -2819,7 +2819,6 @@ test "gpu: #1395 NAX D=512 steel_attention_dsplit bit-exact vs Stock MLX 0.33.0"
 test "gpu: SDPA set_transposed_output zero-copy transpose+reshape, strided Q, and lazy-fill slice_update" {
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return common.handleMissingDevice(err);
     defer ctx.deinit();
-    if (!ctx.dev.info.supportsNax()) return error.SkipZigTest;
 
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
@@ -2827,9 +2826,9 @@ test "gpu: SDPA set_transposed_output zero-copy transpose+reshape, strided Q, an
     const none = m.mlx_array_new();
     defer _ = m.mlx_array_free(none);
 
-    // 1. Full NAX SDPA emits Stock's transposed output strides {HQ*SQ*D, D, HQ*D, 1}, so
+    // 1. Full NAX BF16 SDPA emits Stock's transposed output strides {HQ*SQ*D, D, HQ*D, 1}, so
     //    `output.transpose(0, 2, 1, 3).reshape(B, SQ, HQ*D)` is a zero-copy row-contiguous view.
-    {
+    if (ctx.dev.info.supportsNax()) {
         const B: u32 = 1;
         const HQ: u32 = 8;
         const HKV: u32 = 2;
@@ -2990,6 +2989,44 @@ test "gpu: SDPA set_transposed_output zero-copy transpose+reshape, strided Q, an
                     try std.testing.expectEqual(want, upd_u16[idx]);
                 }
             }
+        }
+    }
+
+    // 3. Dtype-changing `mlx_view` (narrow f32->bf16 and widen bf16->f32) of a lazy fill must NOT
+    //    take the root's raw fill bits directly in `copyBoxContiguous` (`#1442` review finding).
+    {
+        const dims4 = [_]c_int{4};
+        // Narrow: f32 1.0 (0x3F800000) viewed as bf16 -> [0x0000, 0x3F80] pairs (little-endian).
+        var ones_f32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ones_f32);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&ones_f32, &dims4, 1, .float32, s));
+        var v_bf16 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(v_bf16);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_view(&v_bf16, ones_f32, .bfloat16, s));
+        var cp_bf16 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(cp_bf16);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&cp_bf16, v_bf16, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(cp_bf16));
+        const got_bf16 = m.mlx_array_data_bfloat16(cp_bf16).?[0..8];
+        for (0..4) |i| {
+            try std.testing.expectEqual(@as(u16, 0x0000), got_bf16[2 * i]);
+            try std.testing.expectEqual(@as(u16, 0x3F80), got_bf16[2 * i + 1]);
+        }
+
+        // Widen: bf16 1.0 (0x3F80) viewed as f32 -> 0x3F803F80 words.
+        var ones_bf16 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ones_bf16);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&ones_bf16, &dims4, 1, .bfloat16, s));
+        var v_f32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(v_f32);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_view(&v_f32, ones_bf16, .float32, s));
+        var cp_f32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(cp_f32);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&cp_f32, v_f32, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(cp_f32));
+        const got_f32: [*]const u32 = @ptrCast(m.mlx_array_data_float32(cp_f32).?);
+        for (0..2) |i| {
+            try std.testing.expectEqual(@as(u32, 0x3F803F80), got_f32[i]);
         }
     }
 }

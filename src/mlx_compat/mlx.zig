@@ -3417,6 +3417,23 @@ pub const ArrayBox = struct {
         self.layout_flags = LayoutFlags.forContiguous(self._tensor_raw.shapeSlice());
     }
 
+    /// Assign explicit dense strides (covering `elemCount()` elements bijectively) on a freshly
+    /// allocated output box (e.g. Stock SDPA `set_transposed_output`).
+    fn setDenseStrides(self: *ArrayBox, dims: []const i32, st: []const i64) void {
+        const nd = st.len;
+        std.debug.assert(nd == self._tensor_raw.ndim);
+        for (0..nd) |d| {
+            self._tensor_raw.strides[d] = st[d];
+        }
+        self.syncStridesU();
+        const cc = checkContiguityLayout(dims, st);
+        self.layout_flags = .{
+            .contiguous = true,
+            .row_contiguous = cc.row_contiguous,
+            .col_contiguous = cc.col_contiguous,
+        };
+    }
+
     inline fn toLogical(self: *ArrayBox) *LogicalBox {
         return @ptrCast(self);
     }
@@ -3510,6 +3527,8 @@ pub const ArrayBox = struct {
         if (self.mat_state.load(.acquire) == 0) return null;
         var cur = self;
         while (cur.storage == .view_of) cur = cur.storage.view_of.parent;
+        // A dtype-changing `mlx_view` (narrow or widen) changes element bit layout.
+        if (cur._tensor_raw.dtype != self._tensor_raw.dtype or cur.logical_dtype != self.logical_dtype) return null;
         return switch (cur.storage) {
             .lazy_init => |spec| switch (spec.op) {
                 .fill => |f| f.bits,
@@ -4503,22 +4522,6 @@ const OutputSpec = struct {
     strides: ?[]const i64 = null,
 };
 
-fn applyOutputSpecStrides(box: *ArrayBox, spec: OutputSpec) void {
-    const st = spec.strides orelse return;
-    const nd = st.len;
-    std.debug.assert(nd == box._tensor_raw.ndim);
-    for (0..nd) |d| {
-        box._tensor_raw.strides[d] = st[d];
-    }
-    box.syncStridesU();
-    const cc = checkContiguityLayout(spec.dims, st);
-    box.layout_flags = .{
-        .contiguous = true,
-        .row_contiguous = cc.row_contiguous,
-        .col_contiguous = cc.col_contiguous,
-    };
-}
-
 /// Encodes an op onto the active `ActiveSession` encoder or onto the primary `ActiveStream`
 /// (adaptive CB cadence and asynchronous CB commits with ZERO host waits).
 fn encodeOp(
@@ -4591,7 +4594,7 @@ fn encodeOpImpl(
         if (comptime has_alloc) {
             for (alloc_specs, 0..) |spec, i| {
                 alloc_out[i] = try allocBoxWithPolicy(spec.dims, spec.dt, true);
-                applyOutputSpecStrides(alloc_out[i], spec);
+                if (spec.strides) |st| alloc_out[i].setDenseStrides(spec.dims, st);
                 n_alloc = i + 1;
             }
         }
@@ -4629,7 +4632,7 @@ fn encodeOpImpl(
                 const need_bytes = pooledMinBytes(tmp_t.nbytes());
                 const pb = try rt.pool.acquireForGpuTimeline(need_bytes);
                 alloc_out[i] = try wrapPooledBox(rt, pb, spec.dims, spec.dt);
-                applyOutputSpecStrides(alloc_out[i], spec);
+                if (spec.strides) |st| alloc_out[i].setDenseStrides(spec.dims, st);
                 n_alloc = i + 1;
             }
         }
