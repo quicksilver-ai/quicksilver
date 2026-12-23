@@ -79,15 +79,6 @@ pub fn computeWeightK(mode: Mode, w_dtype: DType, last_dim: i32) Error!u32 {
     return k;
 }
 
-pub const QsMxfpDequantParams = extern struct {
-    rows: u32,
-    K: u32,
-    out_dtype: u32,
-    has_global_scale: u32 = 0,
-    _pad0: u32 = 0,
-    _pad1: u32 = 0,
-};
-
 pub const QsMxfpQuantParams = extern struct {
     rows: u32,
     K: u32,
@@ -148,7 +139,6 @@ pub const QsGemmNtWidenParams = extern struct {
 };
 
 comptime {
-    if (@sizeOf(QsMxfpDequantParams) != 24) @compileError("QsMxfpDequantParams ABI size mismatch");
     if (@sizeOf(QsMxfpQuantParams) != 16) @compileError("QsMxfpQuantParams ABI size mismatch");
     if (@sizeOf(QsMxfpQmvParams) != 48) @compileError("QsMxfpQmvParams ABI size mismatch");
     if (@sizeOf(QsMxfpQmmNaxParams) != 32) @compileError("QsMxfpQmmNaxParams ABI size mismatch");
@@ -179,6 +169,46 @@ fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: Ma
     return cache.getOrCompileBundle(dev, bundle(fn_name_z, order, caller));
 }
 
+fn fpDequantBundle(fn_name_z: [:0]const u8) KernelBundle {
+    return .{
+        .fn_name_z = fn_name_z,
+        .msl_source = metal_units.get(.kg_ops_fp_dequantize_mlx).source,
+        .math_mode = .mlx_stock,
+    };
+}
+
+fn getFpDequantPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    return cache.getOrCompileBundle(dev, fpDequantBundle(fn_name_z));
+}
+
+fn stockFpDequantKernelName(mode: Mode, out_dt: DType, has_global_scale: bool) Error![:0]const u8 {
+    return switch (mode) {
+        .mxfp8 => switch (out_dt) {
+            .float32 => "mxfp8_dequantize_float_gs_32_b_8_hgs_0",
+            .float16 => "mxfp8_dequantize_half_gs_32_b_8_hgs_0",
+            .bfloat16 => "mxfp8_dequantize_bfloat16_t_gs_32_b_8_hgs_0",
+            else => Error.InvalidDType,
+        },
+        .mxfp4 => switch (out_dt) {
+            .float32 => "mxfp4_dequantize_float_gs_32_b_4_hgs_0",
+            .float16 => "mxfp4_dequantize_half_gs_32_b_4_hgs_0",
+            .bfloat16 => "mxfp4_dequantize_bfloat16_t_gs_32_b_4_hgs_0",
+            else => Error.InvalidDType,
+        },
+        .nvfp4 => if (has_global_scale) switch (out_dt) {
+            .float32 => "nvfp4_dequantize_float_gs_16_b_4_hgs_1",
+            .float16 => "nvfp4_dequantize_half_gs_16_b_4_hgs_1",
+            .bfloat16 => "nvfp4_dequantize_bfloat16_t_gs_16_b_4_hgs_1",
+            else => Error.InvalidDType,
+        } else switch (out_dt) {
+            .float32 => "nvfp4_dequantize_float_gs_16_b_4_hgs_0",
+            .float16 => "nvfp4_dequantize_half_gs_16_b_4_hgs_0",
+            .bfloat16 => "nvfp4_dequantize_bfloat16_t_gs_16_b_4_hgs_0",
+            else => Error.InvalidDType,
+        },
+    };
+}
+
 fn resolveSwizzleLog(tiles_m: u32, tiles_n: u32) u32 {
     if (tiles_m < 2 or tiles_n < 2) return 0;
     if (tiles_m >= 8 and tiles_n >= 8) return 3;
@@ -200,9 +230,24 @@ const dequant_contract = op_contract.OpContract(DEQUANT_ARG, Mode, QuantDequantS
         .out = .{ .role = .buffer_wo, .required = true, .rank = .at_least_1, .dtypes = op_contract.DTypeSet.all_floats, .dtype_as = null, .layout = layoutAll(Mode, .row_contiguous), .extent = .at_least, .in_place_with = null },
     }),
     .kernels = .init(.{
-        .mxfp8 = &.{"qs_dequant_mxfp8"},
-        .mxfp4 = &.{"qs_dequant_mxfp4"},
-        .nvfp4 = &.{"qs_dequant_nvfp4"},
+        .mxfp8 = &.{
+            "mxfp8_dequantize_float_gs_32_b_8_hgs_0",
+            "mxfp8_dequantize_half_gs_32_b_8_hgs_0",
+            "mxfp8_dequantize_bfloat16_t_gs_32_b_8_hgs_0",
+        },
+        .mxfp4 = &.{
+            "mxfp4_dequantize_float_gs_32_b_4_hgs_0",
+            "mxfp4_dequantize_half_gs_32_b_4_hgs_0",
+            "mxfp4_dequantize_bfloat16_t_gs_32_b_4_hgs_0",
+        },
+        .nvfp4 = &.{
+            "nvfp4_dequantize_float_gs_16_b_4_hgs_0",
+            "nvfp4_dequantize_half_gs_16_b_4_hgs_0",
+            "nvfp4_dequantize_bfloat16_t_gs_16_b_4_hgs_0",
+            "nvfp4_dequantize_float_gs_16_b_4_hgs_1",
+            "nvfp4_dequantize_half_gs_16_b_4_hgs_1",
+            "nvfp4_dequantize_bfloat16_t_gs_16_b_4_hgs_1",
+        },
     }),
     .dims = struct {
         fn check(facts: *const op_contract.Facts(DEQUANT_ARG), s: QuantDequantScalars) op_contract.Error!op_contract.Need(DEQUANT_ARG, void) {
@@ -463,9 +508,10 @@ fn dequantWithCaller(
     order: MathOrder,
     caller: MathCaller,
 ) Error!void {
+    _ = order;
+    _ = caller;
     if (K == 0 or (K % mode.groupSize()) != 0) return Error.InvalidShape;
     if (rows == 0) return;
-    const out_dt = try dtypeCode(out.dtype);
     const facts: op_contract.Facts(DEQUANT_ARG) = .init(.{
         .w = w.facts(),
         .scales = scales.facts(),
@@ -474,28 +520,28 @@ fn dequantWithCaller(
     });
     const v = try op_contract.validate(&dequant_contract, mode, &facts, .{ .rows = rows, .K = K, .mode = mode });
     const ticket = v.ticket();
-    const fn_name: [:0]const u8 = switch (v.route) {
-        .mxfp8 => "qs_dequant_mxfp8",
-        .mxfp4 => "qs_dequant_mxfp4",
-        .nvfp4 => "qs_dequant_nvfp4",
-    };
-    const pso = try getPso(dev, cache, fn_name, order, caller);
-    const params: QsMxfpDequantParams = .{
-        .rows = rows,
-        .K = K,
-        .out_dtype = out_dt,
-        .has_global_scale = if (mode == .nvfp4 and global_scale != null) 1 else 0,
-    };
-    const elems_per_thread: u32 = if (mode == .mxfp8) 4 else 8;
-    const gx: u32 = K / elems_per_thread;
+    const has_gs: bool = (mode == .nvfp4 and global_scale != null);
+    const fn_name = try stockFpDequantKernelName(v.route, out.dtype, has_gs);
+    const pso = try getFpDequantPso(dev, cache, fn_name);
+    // Verbatim Stock MLX `fp_dequantize` (`quantized.cpp:203-232`):
+    // `pack_factor = 1` for 8-bit (`mxfp8`), `2` for 4-bit (`mxfp4`/`nvfp4`).
+    const pack_factor: u64 = if (mode == .mxfp8) 1 else 2;
+    const nthreads: u64 = (@as(u64, rows) * @as(u64, K)) / pack_factor;
     const gs_t = global_scale orelse w;
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(w, 0);
     try enc.setTensorReadOnly(scales, 1);
     try enc.setTensorReadOnly(gs_t, 2);
     try enc.setTensor(out, 3);
-    try enc.setValue(QsMxfpDequantParams, &params, 4);
-    try enc.launchThreads(ticket, .{ gx, rows, 1 }, .{ @min(gx, 256), 1, 1 });
+    if (nthreads <= std.math.maxInt(u32)) {
+        const nt: u32 = @intCast(nthreads);
+        const tg_x: u32 = @min(pso.maxTotalThreadsPerThreadgroup(), nt);
+        try enc.launchThreads(ticket, .{ nt, 1, 1 }, .{ tg_x, 1, 1 });
+    } else {
+        const gx: u32 = @intCast(@as(u64, K) / pack_factor);
+        const tg_x: u32 = @min(pso.maxTotalThreadsPerThreadgroup(), gx);
+        try enc.launchThreads(ticket, .{ gx, rows, 1 }, .{ tg_x, 1, 1 });
+    }
 }
 
 /// Quantize `[..., rows, K]` (`bf16`/`f16`/`f32`) -> `(w_u32, scales_u8)`.
