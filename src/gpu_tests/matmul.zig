@@ -2355,6 +2355,7 @@ test "gpu: #1369 mlx_addmm adds the right elements of a column c sliced from a w
     const rows = 5;
     const inner = 7;
     const wide = 3;
+    _ = try case.dimsAllow(.{ .rows = rows, .inner = inner, .wide = wide, .column = 1 }, .{ .one = &.{.column} });
     var a_data: [rows * inner]f32 = undefined;
     var b_data: [inner]f32 = undefined;
     var c_data: [rows * wide]f32 = undefined;
