@@ -302,6 +302,8 @@ kernel void qs_scatter_add_i32(const device uint* idx [[buffer(0)]], const devic
 }
 
 // ---------------------------------------------------------------------------
+// 9. Affine Bitstream Unpack Helper (exact MLX bit-for-bit affine format)
+//    group_size in {32, 64, 128}, bits in {2, 3, 4, 5, 6, 8}.
 // ---------------------------------------------------------------------------
 
 // Code k of a row stored as MLX's contiguous LSB-first bitstream. Exact for bits in

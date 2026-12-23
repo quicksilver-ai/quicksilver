@@ -52,7 +52,6 @@ kernels/qs_mlx_scaled_dot_product_attention.metal	metal	mlx_stock
 kernels/qs_mlx_scaled_dot_product_attention_vjp.metal	metal	mlx_stock
 kernels/qs_mlx_scan.metal	metal	mlx_stock
 kernels/qs_mlx_searchsorted.metal	metal	mlx_stock
-kernels/qs_mlx_sort.metal	metal	mlx_stock
 kernels/qs_mlx_steel_attention.metal	metal	mlx_stock
 kernels/qs_mlx_steel_attention_nax.metal	metal	mlx_stock
 kernels/qs_mlx_steel_conv.metal	metal	mlx_stock

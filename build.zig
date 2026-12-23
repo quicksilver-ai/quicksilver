@@ -503,7 +503,6 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         "packages/groups/ops/kernels/qs_mlx_scaled_dot_product_attention_vjp.metal",
         "packages/groups/ops/kernels/qs_mlx_scan.metal",
         "packages/groups/ops/kernels/qs_mlx_searchsorted.metal",
-        "packages/groups/ops/kernels/qs_mlx_sort.metal",
         "packages/groups/ops/kernels/qs_mlx_steel_attention.metal",
         "packages/groups/ops/kernels/qs_mlx_steel_attention_nax.metal",
         "packages/groups/ops/kernels/qs_mlx_steel_conv.metal",
