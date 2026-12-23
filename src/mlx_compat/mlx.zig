@@ -7009,7 +7009,11 @@ pub fn mlx_set_memory_limit(res: *usize, limit: usize) callconv(.c) c_int {
 pub fn mlx_get_memory_limit(res: *usize) callconv(.c) c_int {
     const lease = RuntimeOwner.acquireOrInit() catch return failErr("mlx_get_memory_limit: no GPU runtime");
     defer lease.release();
-    res.* = lease.rt.memory_limit.load(.acquire);
+    // The limit as set; `rt.memory_limit` is the clamped one that allocations obey.
+    res.* = if (lease.rt.ctx.holdContext().ledger) |led|
+        std.math.lossyCast(usize, led.configuredAllocLimitBytes())
+    else
+        lease.rt.memory_limit.load(.acquire);
     return 0;
 }
 
