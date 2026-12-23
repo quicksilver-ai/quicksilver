@@ -2579,7 +2579,7 @@ test "gpu: #579 f32 mlx_matmul strided-a view preserves batch stride when f32Gem
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
-    const cases = [_]struct { B: usize, M: usize, K: usize, N: usize, shared_b: bool }{
+    const cases = [_]struct { B: i32, M: i32, K: i32, N: i32, shared_b: bool }{
         // f32GemvWide declines (rows=32 > 12), f32MatmulMN takes steel_gemm_fused.
         .{ .B = 2, .M = 16, .K = 8, .N = 8, .shared_b = true },
         // f32GemvWide declines (K=6 not multiple of 4), f32MatmulMN folds B=2,M=1 -> eff_m=2.
@@ -2587,16 +2587,32 @@ test "gpu: #579 f32 mlx_matmul strided-a view preserves batch stride when f32Gem
         // Both f32GemvWide (K=6) and f32MatmulMN (non-shared b, M=1) decline -> qs_matmul_gen_f32.
         .{ .B = 2, .M = 1, .K = 6, .N = 8, .shared_b = false },
     };
-    for (cases, 0..) |tc, ci| {
+    inline for (cases, 0..) |tc, ci| {
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5790_0001 + @as(u64, ci) });
         defer case.deinit();
 
-        const a_buf = try std.testing.allocator.alloc(f32, tc.B * tc.M * (2 * tc.K));
+        const b_batches_i32: i32 = if (tc.shared_b) 1 else tc.B;
+        const d = try case.dimsAllow(
+            .{ .B = tc.B, .M = tc.M, .K = tc.K, .K2 = 2 * tc.K, .N = tc.N, .BB = b_batches_i32 },
+            comptime switch (ci) {
+                0 => .{ .one = &.{.BB}, .equal = &.{ .{ .M, .K2 }, .{ .K, .N } } },
+                1 => .{ .one = &.{ .M, .BB }, .equal = &.{.{ .M, .BB }} },
+                else => .{ .one = &.{.M}, .equal = &.{.{ .B, .BB }} },
+            },
+        );
+        const B: usize = @intCast(d.B);
+        const M: usize = @intCast(d.M);
+        const K: usize = @intCast(d.K);
+        const K2: usize = @intCast(d.K2);
+        const N: usize = @intCast(d.N);
+        const b_batches: usize = @intCast(d.BB);
+
+        const a_buf = try std.testing.allocator.alloc(f32, B * M * K2);
         defer std.testing.allocator.free(a_buf);
-        for (0..tc.B) |bi| {
-            for (0..tc.M) |mi| {
-                for (0..2 * tc.K) |ki| {
-                    const idx = (bi * tc.M + mi) * (2 * tc.K) + ki;
+        for (0..B) |bi| {
+            for (0..M) |mi| {
+                for (0..K2) |ki| {
+                    const idx = (bi * M + mi) * K2 + ki;
                     // Distinct small integers per batch/row/col so any wrong batch stride fails immediately.
                     a_buf[idx] = if (ki % 2 == 0)
                         @floatFromInt(@as(i32, @intCast(((bi + 1) * 7 + mi * 3 + (ki / 2)) % 11)) - 5)
@@ -2605,19 +2621,18 @@ test "gpu: #579 f32 mlx_matmul strided-a view preserves batch stride when f32Gem
                 }
             }
         }
-        const b_batches: usize = if (tc.shared_b) 1 else tc.B;
-        const b_buf = try std.testing.allocator.alloc(f32, b_batches * tc.N * tc.K);
+        const b_buf = try std.testing.allocator.alloc(f32, b_batches * N * K);
         defer std.testing.allocator.free(b_buf);
         for (0..b_batches) |bi| {
-            for (0..tc.N) |ni| {
-                for (0..tc.K) |ki| {
-                    const idx = (bi * tc.N + ni) * tc.K + ki;
+            for (0..N) |ni| {
+                for (0..K) |ki| {
+                    const idx = (bi * N + ni) * K + ki;
                     b_buf[idx] = @floatFromInt(@as(i32, @intCast(((bi + 2) * 5 + ni * 2 + ki) % 7)) - 3);
                 }
             }
         }
 
-        const a_raw_op = try case.mlxInput("a_raw", .float32, &.{ @intCast(tc.B), @intCast(tc.M), @intCast(2 * tc.K) }, .{
+        const a_raw_op = try case.mlxInput("a_raw", .float32, &.{ d.B, d.M, d.K2 }, .{
             .layout = .packed_no_contract,
             .set = .{ .literal_f32 = a_buf },
         });
@@ -2629,14 +2644,14 @@ test "gpu: #579 f32 mlx_matmul strided-a view preserves batch stride when f32Gem
             a_raw,
             &[_]c_int{ 0, 0, 0 },
             3,
-            &[_]c_int{ @intCast(tc.B), @intCast(tc.M), @intCast(2 * tc.K) },
+            &[_]c_int{ d.B, d.M, d.K2 },
             3,
             &[_]c_int{ 1, 1, 2 },
             3,
             s,
         ));
 
-        const b_raw_op = try case.mlxInput("b_raw", .float32, &.{ @intCast(b_batches), @intCast(tc.N), @intCast(tc.K) }, .{
+        const b_raw_op = try case.mlxInput("b_raw", .float32, &.{ d.BB, d.N, d.K }, .{
             .layout = .packed_no_contract,
             .set = .{ .literal_f32 = b_buf },
         });
@@ -2651,17 +2666,17 @@ test "gpu: #579 f32 mlx_matmul strided-a view preserves batch stride when f32Gem
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
 
         const got = m.mlx_array_data_float32(out).?;
-        for (0..tc.B) |bi| {
+        for (0..B) |bi| {
             const b_bi: usize = if (tc.shared_b) 0 else bi;
-            for (0..tc.M) |mi| {
-                for (0..tc.N) |ni| {
+            for (0..M) |mi| {
+                for (0..N) |ni| {
                     var acc: f32 = 0.0;
-                    for (0..tc.K) |ki| {
-                        const av = a_buf[(bi * tc.M + mi) * (2 * tc.K) + 2 * ki];
-                        const bv = b_buf[(b_bi * tc.N + ni) * tc.K + ki];
+                    for (0..K) |ki| {
+                        const av = a_buf[(bi * M + mi) * K2 + 2 * ki];
+                        const bv = b_buf[(b_bi * N + ni) * K + ki];
                         acc += av * bv;
                     }
-                    const oidx = (bi * tc.M + mi) * tc.N + ni;
+                    const oidx = (bi * M + mi) * N + ni;
                     try std.testing.expectEqual(acc, got[oidx]);
                 }
             }
