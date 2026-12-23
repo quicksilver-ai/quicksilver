@@ -6971,12 +6971,12 @@ pub fn sdpaMlxMapWithOpts(
         .{ .two_pass = mlx_nax_sdpa.stockSdpa2PassBlocks(devc, gqa_factor, SQ, SK, window_size, is_causal) }
     else
         .vector;
-    const split_fallback: SdpaMlxBf16Kernel = if (force_fused or @as(u64, SQ) * @as(u64, gqa_factor) <= 32)
+    const vec_extra_ok = if (has_extra) (supportsStockSdpaVectorBf16(D) and stockSdpaVectorShapeOk(HQ, HKV, SQ, SK)) else D <= 256;
+    const split_fallback: SdpaMlxBf16Kernel = if (vec_extra_ok and (force_fused or @as(u64, SQ) * @as(u64, gqa_factor) <= 32))
         vector_fallback
     else
         .unfused;
-    const vec_extra_ok = if (has_extra) (supportsStockSdpaVectorBf16(D) and stockSdpaVectorShapeOk(HQ, HKV, SQ, SK)) else D <= 256;
-    const wide_fallback: ?SdpaMlxBf16Kernel = if (D > 256) .unfused else if (has_extra) null else .generic;
+    const wide_fallback: ?SdpaMlxBf16Kernel = if (D > 256 or has_extra) .unfused else .generic;
 
     return switch (choice) {
         .unfused => .{ .available = .unfused },
@@ -6991,11 +6991,11 @@ pub fn sdpaMlxMapWithOpts(
         .vector_2pass => if (vec_extra_ok)
             .{ .available = .{ .two_pass = mlx_nax_sdpa.stockSdpa2PassBlocks(devc, gqa_factor, SQ, SK, window_size, is_causal) } }
         else
-            recordUnavailableSdpaChoice(.vector_2pass, if (D > 256) .unfused else if (has_extra) null else .unfused),
+            recordUnavailableSdpaChoice(.vector_2pass, .unfused),
         .vector => if (vec_extra_ok)
             .{ .available = .vector }
         else
-            recordUnavailableSdpaChoice(.vector, if (D > 256) .unfused else if (has_extra) null else .unfused),
+            recordUnavailableSdpaChoice(.vector, .unfused),
         .full_nax => blk_fn: {
             if (is_causal and !has_mask_arr and SQ > SK) {
                 break :blk_fn recordUnavailableSdpaChoice(.full_nax, wide_fallback);

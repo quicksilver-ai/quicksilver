@@ -88,22 +88,7 @@ pub const rows = [_]Row{
             .{ .path = "src/ops.zig", .decl = "mlxThreadgroupThreadsWithMax" },
             .{ .path = "src/ops.zig", .decl = "mlxRequiredThreadgroupThreads" },
         },
-        .allow = &.{
-            .{
-                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "mlx_fast_scaled_dot_product_attention_window.RunnerMasked2P2.run" },
-                .name = "dispatchThreadgroups",
-                .count = 1,
-                .reason = "pre-existing masked SDPA BN=32 launch in mlx.zig; keep mlx.zig untouched here",
-                .remover = "mlx.zig threadgroup-owner follow-up",
-            },
-            .{
-                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "mlx_fast_scaled_dot_product_attention_window" },
-                .name = "tg_x",
-                .count = 1,
-                .reason = "pre-existing masked SDPA BN=32 launch in mlx.zig; keep mlx.zig untouched here",
-                .remover = "mlx.zig threadgroup-owner follow-up",
-            },
-        },
+        .allow = &.{},
         .include_tests = false,
         .rule = .{ .no_literal_launch_size = .{ .forbidden_value = 1024 } },
     },
