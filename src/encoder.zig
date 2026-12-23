@@ -61,6 +61,7 @@ pub const Phase = enum(u8) {
 
 const HandlerPayload = struct {
     hold_ctx: *HoldContext,
+    vt: ?*const hal.VTable = null,
     user_fn: ?hal.CmdCompletedFn,
     user_ctx: ?*anyopaque,
     holds: HoldList,
@@ -273,8 +274,19 @@ fn onCmdBufCompletedTrampoline(ctx_raw: ?*anyopaque, status: c_int) callconv(.c)
     const r = payload.ready.swap(0, .acq_rel);
     if (r != 1) @panic("quicksilver: completion trampoline fired before payload ready or twice");
     const hc = payload.hold_ctx;
+    const vt = payload.vt;
     const user_fn = payload.user_fn;
     const user_ctx = payload.user_ctx;
+    if (status != 0) {
+        if (vt) |v| {
+            const detail = v.lastError();
+            if (detail.len > 0) {
+                std.log.warn("quicksilver: command buffer completion failed (status={d}): {s}", .{ status, detail });
+            } else {
+                std.log.warn("quicksilver: command buffer completion failed (status={d})", .{status});
+            }
+        }
+    }
 
     runCompletionSequence(&payload.holds, hc, user_fn, user_ctx, status, payload);
 
@@ -805,6 +817,7 @@ pub const CommandBuffer = struct {
         if (need_cap_wait) hc.retain();
         defer if (need_cap_wait) hc.unref();
 
+        payload.vt = self.vt;
         payload.ready.store(1, .release);
         const host_id = g_payload_pool.registerId(payload) catch |e| {
             self.abortFailedCommit(raw, payload, hc, null);

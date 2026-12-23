@@ -6,9 +6,8 @@
 //!   - Case 3 (`splitk`): `gemm_splitk_nax` (`64x64x256_2x2`) + `gemm_splitk_accum` (`f32 -> bf16`)
 //!   - Case 4 (`fused`):  `gemm_fused_nax` (M5 Ultra `128x64x512` / `64x128x512`; Max/Pro `64x128x256`)
 //!
-//! Pipelines compile with `.math_mode = .precise` (`MTLMathModeSafe`) under `MathOrder.mlx`
-//! and `.math_mode = .fast` (`MTLMathModeFast`) under default `MathOrder.fast_lossless`, and
-//! require `dev.info.supportsNax()` (Metal 4.0 / Apple9+ / M5 NAX MPP).
+//! Pipeline math mode is owned by `math_mode.resolveFromOrder` (`.native` follows `fromOrder(order)`;
+//! `.mlx_abi` compiles `.mlx_stock`), and kernels require `dev.info.supportsNax()` (Metal 4.0 / Apple9+ / M5 NAX MPP).
 
 const std = @import("std");
 const op_contract = @import("op_contract");
@@ -350,7 +349,7 @@ pub fn bundle(src: []const u8, fn_name_z: [:0]const u8, order: MathOrder, caller
     return .{
         .fn_name_z = fn_name_z,
         .msl_source = src,
-        .math_mode = types.resolveMode(caller, order, .fast, .precise),
+        .math_mode = types.resolveFromOrder(caller, order),
     };
 }
 

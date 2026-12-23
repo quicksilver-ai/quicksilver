@@ -9,8 +9,8 @@
 //!   - `qmv_wide_vec`: vectorized `uint32_t` / `uint16_t` + `uint4` exact MLX `affine_qmv_wide`
 //!   - `qmv_fast`: exact MLX `affine_qmv_fast` for `Q2-G64 M=1`
 //!
-//! Pipelines compile with `.math_mode = .precise` (`MTLMathModeSafe`) under `MathOrder.mlx`
-//! and `.math_mode = .fast` (`MTLMathModeFast`) under default `MathOrder.fast_lossless`.
+//! Pipeline math mode is owned by `math_mode.resolveFromOrder` (`SOURCE`) and
+//! `math_mode.resolveOrderMode` (`NAX_OPS_SOURCE`).
 
 const std = @import("std");
 const op_contract = @import("op_contract");
@@ -506,7 +506,7 @@ pub fn bundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) Ker
     return .{
         .fn_name_z = fn_name_z,
         .msl_source = SOURCE,
-        .math_mode = types.resolveMode(caller, order, .fast, .precise),
+        .math_mode = types.resolveFromOrder(caller, order),
     };
 }
 
@@ -528,7 +528,7 @@ pub fn naxOpsBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCalle
     return .{
         .fn_name_z = fn_name_z,
         .msl_source = NAX_OPS_SOURCE,
-        .math_mode = types.resolveMode(caller, order, .fast, metal_units.primaryMode(.qs_nax_ops)),
+        .math_mode = types.resolveOrderMode(caller, order, metal_units.primaryMode(.qs_nax_ops)),
     };
 }
 

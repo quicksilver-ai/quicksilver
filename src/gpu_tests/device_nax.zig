@@ -612,7 +612,7 @@ test "gpu 35: Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX 0-ULP parity & 4 KiB MedConstR
         defer bm128_lo_cache.deinit();
 
         const order: qs.MathOrder = .fast_lossless;
-        const math_mode: qs.MathMode = if (order == .mlx) .precise else .fast;
+        const math_mode: qs.MathMode = qs.math_mode.fromOrder(order);
         const bm64_key = qs.PipelineCache.hashStaticKey(
             ctx.dev.vt.kind,
             .msl,
