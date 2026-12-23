@@ -137,6 +137,9 @@ pub const Window = struct {
     }
 
     pub fn endDirect(self: *Window, enc: *root.ext.Encoder) void {
+        // A replay that verifies a custom kernel ends the encoder and opens a new one.
+        self.raw = enc.raw;
+        g_open = self;
         self.shared_mask = enc.bound_tgmem_mask;
         enc.vt = &self.table;
     }
@@ -271,7 +274,7 @@ pub fn forEncoder(enc: *const root.ext.Encoder) ?*Window {
 
 fn windowOf(enc: *anyopaque) *Window {
     const w = g_open.?;
-    std.debug.assert(w.raw == enc);
+    if (w.raw != enc) @panic("order window: commands for another encoder");
     return w;
 }
 
