@@ -87,7 +87,7 @@ This section owns what has landed and what is planned. These items have landed:
   - Zig has no private fields, so `zigcheck` rows `KV-1` and `KV-2` keep `Step.step_cmd` and the internal encode, table and buffer members of `KvPool` out of other code.
   - The public `ext.llm.ropePagedKvAppendForTest` and `ext.llm.pagedGqaAttentionForTest` helpers and their contracts are deleted. Metal preflight advertises `.paged_kv` on `.attention` and `.append_kv` through the ledger-backed path.
 
-Planned: Lane B, and the Lane C C-ABI items marked Planned below.
+Planned: the rest of Lane B, and the Lane C C-ABI items marked Planned below.
 
 - **Lane A (ledger-backed `KvPool`, `Step`, `DoubleBufferedScheduler`, contiguous mode)**: Landed (see the landed list above). `kTensor`, `vTensor`, flat views, `PagedKVCache`, `PagedSequence`, `allocPage`/`freePage`, public `unpin`, page generations, and `ext.llm.*ForTest` paged helpers are deleted; `recordCustom` and plugins receive no KV access.
 - **Lane B (Replay)**: Partially landed.

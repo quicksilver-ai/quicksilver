@@ -49,7 +49,7 @@ Each lock entry (`LockEntry`) records the source, the resolved location, the com
 
 `qpk install --frozen` and `qpk install --offline` both check the fingerprint against the manifest first (`checkFingerprint` in [resolution.zig](../packages/quickpack/src/resolution.zig)). If the store holds every locked package, they verify the store and stop. Otherwise `--offline` fails with `StoreMiss` and makes no network request. `--frozen` fetches the missing packages. It fails with `FrozenResolutionMismatch` if the result changes the fingerprint or the section key. An offline miss names the package digest and its chain from the project root (`scripts/test-qpk-graph.sh`).
 
-**Proposed.** The lock must not hold timestamps, credentials or absolute host paths. This rule is a target. Only the lock's install path (`LockEntry.install_path`) has a fixed relative form today.
+**Proposed.** The lock must not hold timestamps, credentials or absolute host paths. This rule is a target. Only the lock's `install_path` key (written from `lockInstallPath` in store.zig) has a fixed relative form today.
 
 ## Fetch, scan and build
 
