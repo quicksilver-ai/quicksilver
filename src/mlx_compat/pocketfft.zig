@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! 1-to-1 port of Stock MLX v0.33.0's `mlx/3rdparty/pocketfft.h` `sincos_2pibyn` and `cfftp<float>`
-//! for bit-exact Rader (`b_q_fft`) and Bluestein (`w_q`) CPU constants and CPU-stream FFTs (#1369).
+//! 1-to-1 port of Stock MLX v0.33.0's `mlx/3rdparty/pocketfft.h`: `sincos_2pibyn`,
+//! `cfftp<float>`, `rfftp<float>`, `fftblue<float>`, and `pocketfft_c`/`pocketfft_r`
+//! for bit-exact Rader/Bluestein constants and CPU-stream `c2c`/`r2c`/`c2r` FFTs (#1369).
 
 const std = @import("std");
 
@@ -52,7 +53,7 @@ inline fn specialMul(comptime fwd: bool, v1: Complex, v2: Complex) Complex {
     else
         .{
             .r = @mulAdd(f32, v1.r, v2.r, -(v1.i * v2.i)),
-            .i = @mulAdd(f32, v1.i, v2.r, v1.r * v2.i),
+            .i = @mulAdd(f32, v1.r, v2.i, v1.i * v2.r),
         };
 }
 
@@ -716,7 +717,7 @@ fn passg(
 
 /// 1D complex-to-complex FFT matching `pocketfft::cfftp<float>::exec` (`pocketfft.h:826-1540`).
 /// Performs an in-place transform on `c` of length `c.len` with scale `fct` and direction `fwd`.
-pub fn c2c1dInplace(allocator: std.mem.Allocator, c: []Complex, fct: f32, fwd: bool) !void {
+pub fn cfftp1dInplace(allocator: std.mem.Allocator, c: []Complex, fct: f32, fwd: bool) !void {
     @setFloatMode(.strict);
     const length = c.len;
     if (length == 0) return;
@@ -849,4 +850,1139 @@ pub fn c2c1dInplace(allocator: std.mem.Allocator, c: []Complex, fct: f32, fwd: b
     } else if (fct != 1.0) {
         for (0..length) |i| c[i] = Complex.scale(c[i], fct);
     }
+}
+
+// ── Stock `pocketfft::util` (`pocketfft.h:369-458`) ──────────────────────────
+
+pub fn largestPrimeFactor(n_in: usize) usize {
+    var n = n_in;
+    var res: usize = 1;
+    while ((n & 1) == 0) {
+        res = 2;
+        n >>= 1;
+    }
+    var x: usize = 3;
+    while (x * x <= n) : (x += 2) {
+        while (n % x == 0) {
+            res = x;
+            n /= x;
+        }
+    }
+    if (n > 1) res = n;
+    return res;
+}
+
+pub fn costGuess(n_in: usize) f64 {
+    @setFloatMode(.strict);
+    const lfp: f64 = 1.1;
+    const ni = n_in;
+    var n = n_in;
+    var result: f64 = 0.0;
+    while ((n & 1) == 0) {
+        result += 2.0;
+        n >>= 1;
+    }
+    var x: usize = 3;
+    while (x * x <= n) : (x += 2) {
+        while (n % x == 0) {
+            const xf: f64 = @floatFromInt(x);
+            result += if (x <= 5) xf else lfp * xf;
+            n /= x;
+        }
+    }
+    if (n > 1) {
+        const nf: f64 = @floatFromInt(n);
+        result += if (n <= 5) nf else lfp * nf;
+    }
+    return result * @as(f64, @floatFromInt(ni));
+}
+
+/// Smallest composite of 2, 3, 5, 7 and 11 which is >= `n` (`pocketfft.h:401-427`).
+pub fn goodSizeCmplx(n: usize) usize {
+    if (n <= 12) return n;
+    var bestfac: usize = 2 * n;
+    var f11: usize = 1;
+    while (f11 < bestfac) : (f11 *= 11) {
+        var f117: usize = f11;
+        while (f117 < bestfac) : (f117 *= 7) {
+            var f1175: usize = f117;
+            while (f1175 < bestfac) : (f1175 *= 5) {
+                var x: usize = f1175;
+                while (x < n) x *= 2;
+                while (true) {
+                    if (x < n) {
+                        x *= 3;
+                    } else if (x > n) {
+                        if (x < bestfac) bestfac = x;
+                        if ((x & 1) != 0) break;
+                        x >>= 1;
+                    } else {
+                        return n;
+                    }
+                }
+            }
+        }
+    }
+    return bestfac;
+}
+
+/// Stock `pocketfft_c<T0>` Bluestein cost-model decision (`pocketfft.h:2475-2488`).
+pub fn useBluesteinCmplx(length: usize) bool {
+    @setFloatMode(.strict);
+    const tmp: usize = if (length < 50) 0 else largestPrimeFactor(length);
+    if (tmp * tmp <= length) return false;
+    const comp1 = costGuess(length);
+    var comp2 = 2.0 * costGuess(goodSizeCmplx(2 * length - 1));
+    comp2 *= 1.5;
+    return comp2 < comp1;
+}
+
+/// Stock `pocketfft_r<T0>` Bluestein cost-model decision (`pocketfft.h:2512-2525`).
+pub fn useBluesteinReal(length: usize) bool {
+    @setFloatMode(.strict);
+    const tmp: usize = if (length < 50) 0 else largestPrimeFactor(length);
+    if (tmp * tmp <= length) return false;
+    const comp1 = 0.5 * costGuess(length);
+    var comp2 = 2.0 * costGuess(goodSizeCmplx(2 * length - 1));
+    comp2 *= 1.5;
+    return comp2 < comp1;
+}
+
+// ── Stock `pocketfft::rfftp<float>` (`pocketfft.h:1552-2354`) ────────────────
+
+inline fn pmF(a: *f32, b: *f32, c: f32, d: f32) void {
+    @setFloatMode(.strict);
+    a.* = c + d;
+    b.* = c - d;
+}
+
+inline fn mpInplaceF(a: *f32, b: *f32) void {
+    @setFloatMode(.strict);
+    const t = a.*;
+    a.* = t - b.*;
+    b.* = t + b.*;
+}
+
+inline fn mulpm(a: *f32, b: *f32, c: f32, d: f32, e: f32, f: f32) void {
+    @setFloatMode(.strict);
+    a.* = @mulAdd(f32, c, e, d * f);
+    b.* = @mulAdd(f32, c, f, -(d * e));
+}
+
+inline fn rearrangeF(rx: *f32, ix: *f32, ry: *f32, iy: *f32) void {
+    @setFloatMode(.strict);
+    const t1 = rx.* + ry.*;
+    const t2 = ry.* - rx.*;
+    const t3 = ix.* + iy.*;
+    const t4 = ix.* - iy.*;
+    rx.* = t1;
+    ix.* = t3;
+    ry.* = t4;
+    iy.* = t2;
+}
+
+fn radf2(ido: usize, l1: usize, cc: []const f32, ch: []f32, wa: []const f32) void {
+    @setFloatMode(.strict);
+    for (0..l1) |k| {
+        pmF(&ch[ido * (2 * k)], &ch[ido - 1 + ido * (1 + 2 * k)], cc[ido * k], cc[ido * (k + l1)]);
+    }
+    if ((ido & 1) == 0) {
+        for (0..l1) |k| {
+            ch[ido * (1 + 2 * k)] = -cc[ido - 1 + ido * (k + l1)];
+            ch[ido - 1 + ido * (2 * k)] = cc[ido - 1 + ido * k];
+        }
+    }
+    if (ido <= 2) return;
+    for (0..l1) |k| {
+        var i: usize = 2;
+        while (i < ido) : (i += 2) {
+            const ic = ido - i;
+            var tr2: f32 = undefined;
+            var ti2: f32 = undefined;
+            mulpm(&tr2, &ti2, wa[i - 2], wa[i - 1], cc[i - 1 + ido * (k + l1)], cc[i + ido * (k + l1)]);
+            pmF(&ch[i - 1 + ido * (2 * k)], &ch[ic - 1 + ido * (1 + 2 * k)], cc[i - 1 + ido * k], tr2);
+            pmF(&ch[i + ido * (2 * k)], &ch[ic + ido * (1 + 2 * k)], ti2, cc[i + ido * k]);
+        }
+    }
+}
+
+fn radf3(ido: usize, l1: usize, cc: []const f32, ch: []f32, wa: []const f32) void {
+    @setFloatMode(.strict);
+    const taur: f32 = -0.5;
+    const taui: f32 = 0.8660254037844386467637231707529362;
+    const wa1_off = ido - 1;
+
+    for (0..l1) |k| {
+        const c0 = cc[ido * k];
+        const c1 = cc[ido * (k + l1)];
+        const c2 = cc[ido * (k + 2 * l1)];
+        const cr2 = c1 + c2;
+        ch[ido * (3 * k)] = c0 + cr2;
+        ch[ido * (2 + 3 * k)] = taui * (c2 - c1);
+        ch[ido - 1 + ido * (1 + 3 * k)] = @mulAdd(f32, taur, cr2, c0);
+    }
+    if (ido == 1) return;
+    for (0..l1) |k| {
+        var i: usize = 2;
+        while (i < ido) : (i += 2) {
+            const ic = ido - i;
+            var dr2: f32 = undefined;
+            var di2: f32 = undefined;
+            var dr3: f32 = undefined;
+            var di3: f32 = undefined;
+            mulpm(&dr2, &di2, wa[i - 2], wa[i - 1], cc[i - 1 + ido * (k + l1)], cc[i + ido * (k + l1)]);
+            mulpm(&dr3, &di3, wa[wa1_off + i - 2], wa[wa1_off + i - 1], cc[i - 1 + ido * (k + 2 * l1)], cc[i + ido * (k + 2 * l1)]);
+            rearrangeF(&dr2, &di2, &dr3, &di3);
+            const c0r = cc[i - 1 + ido * k];
+            const c0i = cc[i + ido * k];
+            ch[i - 1 + ido * (3 * k)] = c0r + dr2;
+            ch[i + ido * (3 * k)] = c0i + di2;
+            const tr2 = @mulAdd(f32, taur, dr2, c0r);
+            const ti2 = @mulAdd(f32, taur, di2, c0i);
+            const tr3 = taui * dr3;
+            const ti3 = taui * di3;
+            pmF(&ch[i - 1 + ido * (2 + 3 * k)], &ch[ic - 1 + ido * (1 + 3 * k)], tr2, tr3);
+            pmF(&ch[i + ido * (2 + 3 * k)], &ch[ic + ido * (1 + 3 * k)], ti3, ti2);
+        }
+    }
+}
+
+fn radf4(ido: usize, l1: usize, cc: []const f32, ch: []f32, wa: []const f32) void {
+    @setFloatMode(.strict);
+    const hsqt2: f32 = 0.707106781186547524400844362104849;
+    const w1 = ido - 1;
+    const w2 = 2 * (ido - 1);
+
+    for (0..l1) |k| {
+        var tr1: f32 = undefined;
+        var tr2: f32 = undefined;
+        pmF(&tr1, &ch[ido * (2 + 4 * k)], cc[ido * (k + 3 * l1)], cc[ido * (k + l1)]);
+        pmF(&tr2, &ch[ido - 1 + ido * (1 + 4 * k)], cc[ido * k], cc[ido * (k + 2 * l1)]);
+        pmF(&ch[ido * (4 * k)], &ch[ido - 1 + ido * (3 + 4 * k)], tr2, tr1);
+    }
+    if ((ido & 1) == 0) {
+        for (0..l1) |k| {
+            const c1 = cc[ido - 1 + ido * (k + l1)];
+            const c3 = cc[ido - 1 + ido * (k + 3 * l1)];
+            const ti1 = -hsqt2 * (c1 + c3);
+            const tr1 = hsqt2 * (c1 - c3);
+            pmF(&ch[ido - 1 + ido * (4 * k)], &ch[ido - 1 + ido * (2 + 4 * k)], cc[ido - 1 + ido * k], tr1);
+            pmF(&ch[ido * (3 + 4 * k)], &ch[ido * (1 + 4 * k)], ti1, cc[ido - 1 + ido * (k + 2 * l1)]);
+        }
+    }
+    if (ido <= 2) return;
+    for (0..l1) |k| {
+        var i: usize = 2;
+        while (i < ido) : (i += 2) {
+            const ic = ido - i;
+            var cr2: f32 = undefined;
+            var ci2: f32 = undefined;
+            var cr3: f32 = undefined;
+            var ci3: f32 = undefined;
+            var cr4: f32 = undefined;
+            var ci4: f32 = undefined;
+            mulpm(&cr2, &ci2, wa[i - 2], wa[i - 1], cc[i - 1 + ido * (k + l1)], cc[i + ido * (k + l1)]);
+            mulpm(&cr3, &ci3, wa[w1 + i - 2], wa[w1 + i - 1], cc[i - 1 + ido * (k + 2 * l1)], cc[i + ido * (k + 2 * l1)]);
+            mulpm(&cr4, &ci4, wa[w2 + i - 2], wa[w2 + i - 1], cc[i - 1 + ido * (k + 3 * l1)], cc[i + ido * (k + 3 * l1)]);
+            var tr1: f32 = undefined;
+            var tr4: f32 = undefined;
+            var ti1: f32 = undefined;
+            var ti4: f32 = undefined;
+            var tr2: f32 = undefined;
+            var tr3: f32 = undefined;
+            var ti2: f32 = undefined;
+            var ti3: f32 = undefined;
+            pmF(&tr1, &tr4, cr4, cr2);
+            pmF(&ti1, &ti4, ci2, ci4);
+            pmF(&tr2, &tr3, cc[i - 1 + ido * k], cr3);
+            pmF(&ti2, &ti3, cc[i + ido * k], ci3);
+            pmF(&ch[i - 1 + ido * (4 * k)], &ch[ic - 1 + ido * (3 + 4 * k)], tr2, tr1);
+            pmF(&ch[i + ido * (4 * k)], &ch[ic + ido * (3 + 4 * k)], ti1, ti2);
+            pmF(&ch[i - 1 + ido * (2 + 4 * k)], &ch[ic - 1 + ido * (1 + 4 * k)], tr3, ti4);
+            pmF(&ch[i + ido * (2 + 4 * k)], &ch[ic + ido * (1 + 4 * k)], tr4, ti3);
+        }
+    }
+}
+
+fn radf5(ido: usize, l1: usize, cc: []const f32, ch: []f32, wa: []const f32) void {
+    @setFloatMode(.strict);
+    const tr11: f32 = 0.3090169943749474241022934171828191;
+    const ti11: f32 = 0.9510565162951535721164393333793821;
+    const tr12: f32 = -0.8090169943749474241022934171828191;
+    const ti12: f32 = 0.5877852522924731291687059546390728;
+    const w1 = ido - 1;
+    const w2 = 2 * (ido - 1);
+    const w3 = 3 * (ido - 1);
+
+    for (0..l1) |k| {
+        var cr2: f32 = undefined;
+        var ci5: f32 = undefined;
+        var cr3: f32 = undefined;
+        var ci4: f32 = undefined;
+        pmF(&cr2, &ci5, cc[ido * (k + 4 * l1)], cc[ido * (k + l1)]);
+        pmF(&cr3, &ci4, cc[ido * (k + 3 * l1)], cc[ido * (k + 2 * l1)]);
+        const c0 = cc[ido * k];
+        ch[ido * (5 * k)] = c0 + cr2 + cr3;
+        ch[ido - 1 + ido * (1 + 5 * k)] = @mulAdd(f32, tr12, cr3, @mulAdd(f32, tr11, cr2, c0));
+        ch[ido * (2 + 5 * k)] = @mulAdd(f32, ti11, ci5, ti12 * ci4);
+        ch[ido - 1 + ido * (3 + 5 * k)] = @mulAdd(f32, tr11, cr3, @mulAdd(f32, tr12, cr2, c0));
+        ch[ido * (4 + 5 * k)] = @mulAdd(f32, ti12, ci5, -(ti11 * ci4));
+    }
+    if (ido == 1) return;
+    for (0..l1) |k| {
+        var i: usize = 2;
+        var ic: usize = ido - 2;
+        while (i < ido) : ({
+            i += 2;
+            ic -%= 2;
+        }) {
+            var dr2: f32 = undefined;
+            var di2: f32 = undefined;
+            var dr3: f32 = undefined;
+            var di3: f32 = undefined;
+            var dr4: f32 = undefined;
+            var di4: f32 = undefined;
+            var dr5: f32 = undefined;
+            var di5: f32 = undefined;
+            mulpm(&dr2, &di2, wa[i - 2], wa[i - 1], cc[i - 1 + ido * (k + l1)], cc[i + ido * (k + l1)]);
+            mulpm(&dr3, &di3, wa[w1 + i - 2], wa[w1 + i - 1], cc[i - 1 + ido * (k + 2 * l1)], cc[i + ido * (k + 2 * l1)]);
+            mulpm(&dr4, &di4, wa[w2 + i - 2], wa[w2 + i - 1], cc[i - 1 + ido * (k + 3 * l1)], cc[i + ido * (k + 3 * l1)]);
+            mulpm(&dr5, &di5, wa[w3 + i - 2], wa[w3 + i - 1], cc[i - 1 + ido * (k + 4 * l1)], cc[i + ido * (k + 4 * l1)]);
+            rearrangeF(&dr2, &di2, &dr5, &di5);
+            rearrangeF(&dr3, &di3, &dr4, &di4);
+            const c0r = cc[i - 1 + ido * k];
+            const c0i = cc[i + ido * k];
+            ch[i - 1 + ido * (5 * k)] = c0r + dr2 + dr3;
+            ch[i + ido * (5 * k)] = c0i + di2 + di3;
+            const tr2 = @mulAdd(f32, tr12, dr3, @mulAdd(f32, tr11, dr2, c0r));
+            const ti2 = @mulAdd(f32, tr12, di3, @mulAdd(f32, tr11, di2, c0i));
+            const tr3 = @mulAdd(f32, tr11, dr3, @mulAdd(f32, tr12, dr2, c0r));
+            const ti3 = @mulAdd(f32, tr11, di3, @mulAdd(f32, tr12, di2, c0i));
+            const tr5 = @mulAdd(f32, ti11, dr5, ti12 * dr4);
+            const ti5 = @mulAdd(f32, ti11, di5, ti12 * di4);
+            const tr4 = @mulAdd(f32, ti12, dr5, -(ti11 * dr4));
+            const ti4 = @mulAdd(f32, ti12, di5, -(ti11 * di4));
+            pmF(&ch[i - 1 + ido * (2 + 5 * k)], &ch[ic - 1 + ido * (1 + 5 * k)], tr2, tr5);
+            pmF(&ch[i + ido * (2 + 5 * k)], &ch[ic + ido * (1 + 5 * k)], ti5, ti2);
+            pmF(&ch[i - 1 + ido * (4 + 5 * k)], &ch[ic - 1 + ido * (3 + 5 * k)], tr3, tr4);
+            pmF(&ch[i + ido * (4 + 5 * k)], &ch[ic + ido * (3 + 5 * k)], ti4, ti3);
+        }
+    }
+}
+
+fn radfg(ido: usize, ip: usize, l1: usize, cc: []f32, ch: []f32, wa: []const f32, csarr: []const f32) void {
+    @setFloatMode(.strict);
+    const cdim = ip;
+    const ipph = (ip + 1) / 2;
+    const idl1 = ido * l1;
+
+    if (ido > 1) {
+        var j: usize = 1;
+        var jc: usize = ip - 1;
+        while (j < ipph) : ({
+            j += 1;
+            jc -= 1;
+        }) {
+            const is = (j - 1) * (ido - 1);
+            const is2 = (jc - 1) * (ido - 1);
+            for (0..l1) |k| {
+                var idij = is;
+                var idij2 = is2;
+                var i: usize = 1;
+                while (i + 1 < ido) : (i += 2) {
+                    const t1 = cc[i + ido * (k + l1 * j)];
+                    const t2 = cc[i + 1 + ido * (k + l1 * j)];
+                    const t3 = cc[i + ido * (k + l1 * jc)];
+                    const t4 = cc[i + 1 + ido * (k + l1 * jc)];
+                    const x1 = @mulAdd(f32, wa[idij], t1, wa[idij + 1] * t2);
+                    const x2 = @mulAdd(f32, wa[idij], t2, -(wa[idij + 1] * t1));
+                    const x3 = @mulAdd(f32, wa[idij2], t3, wa[idij2 + 1] * t4);
+                    const x4 = @mulAdd(f32, wa[idij2], t4, -(wa[idij2 + 1] * t3));
+                    pmF(&cc[i + ido * (k + l1 * j)], &cc[i + 1 + ido * (k + l1 * jc)], x3, x1);
+                    pmF(&cc[i + 1 + ido * (k + l1 * j)], &cc[i + ido * (k + l1 * jc)], x2, x4);
+                    idij += 2;
+                    idij2 += 2;
+                }
+            }
+        }
+    }
+
+    {
+        var j: usize = 1;
+        var jc: usize = ip - 1;
+        while (j < ipph) : ({
+            j += 1;
+            jc -= 1;
+        }) {
+            for (0..l1) |k| {
+                mpInplaceF(&cc[ido * (k + l1 * jc)], &cc[ido * (k + l1 * j)]);
+            }
+        }
+    }
+
+    {
+        var l: usize = 1;
+        var lc: usize = ip - 1;
+        while (l < ipph) : ({
+            l += 1;
+            lc -= 1;
+        }) {
+            for (0..idl1) |ik| {
+                ch[ik + idl1 * l] = @mulAdd(f32, csarr[4 * l], cc[ik + idl1 * 2], @mulAdd(f32, csarr[2 * l], cc[ik + idl1], cc[ik]));
+                ch[ik + idl1 * lc] = @mulAdd(f32, csarr[2 * l + 1], cc[ik + idl1 * (ip - 1)], csarr[4 * l + 1] * cc[ik + idl1 * (ip - 2)]);
+            }
+            var iang = 2 * l;
+            var j: usize = 3;
+            var jc: usize = ip - 3;
+            while (j + 3 < ipph) : ({
+                j += 4;
+                jc -= 4;
+            }) {
+                iang += l;
+                if (iang >= ip) iang -= ip;
+                const ar1 = csarr[2 * iang];
+                const ai1 = csarr[2 * iang + 1];
+                iang += l;
+                if (iang >= ip) iang -= ip;
+                const ar2 = csarr[2 * iang];
+                const ai2 = csarr[2 * iang + 1];
+                iang += l;
+                if (iang >= ip) iang -= ip;
+                const ar3 = csarr[2 * iang];
+                const ai3 = csarr[2 * iang + 1];
+                iang += l;
+                if (iang >= ip) iang -= ip;
+                const ar4 = csarr[2 * iang];
+                const ai4 = csarr[2 * iang + 1];
+                for (0..idl1) |ik| {
+                    const sum_r = @mulAdd(f32, ar4, cc[ik + idl1 * (j + 3)], @mulAdd(f32, ar3, cc[ik + idl1 * (j + 2)], @mulAdd(f32, ar1, cc[ik + idl1 * j], ar2 * cc[ik + idl1 * (j + 1)])));
+                    const sum_i = @mulAdd(f32, ai4, cc[ik + idl1 * (jc - 3)], @mulAdd(f32, ai3, cc[ik + idl1 * (jc - 2)], @mulAdd(f32, ai1, cc[ik + idl1 * jc], ai2 * cc[ik + idl1 * (jc - 1)])));
+                    ch[ik + idl1 * l] += sum_r;
+                    ch[ik + idl1 * lc] += sum_i;
+                }
+            }
+            while (j + 1 < ipph) : ({
+                j += 2;
+                jc -= 2;
+            }) {
+                iang += l;
+                if (iang >= ip) iang -= ip;
+                const ar1 = csarr[2 * iang];
+                const ai1 = csarr[2 * iang + 1];
+                iang += l;
+                if (iang >= ip) iang -= ip;
+                const ar2 = csarr[2 * iang];
+                const ai2 = csarr[2 * iang + 1];
+                for (0..idl1) |ik| {
+                    ch[ik + idl1 * l] += @mulAdd(f32, ar1, cc[ik + idl1 * j], ar2 * cc[ik + idl1 * (j + 1)]);
+                    ch[ik + idl1 * lc] += @mulAdd(f32, ai1, cc[ik + idl1 * jc], ai2 * cc[ik + idl1 * (jc - 1)]);
+                }
+            }
+            while (j < ipph) : ({
+                j += 1;
+                jc -= 1;
+            }) {
+                iang += l;
+                if (iang >= ip) iang -= ip;
+                const ar = csarr[2 * iang];
+                const ai = csarr[2 * iang + 1];
+                for (0..idl1) |ik| {
+                    ch[ik + idl1 * l] = @mulAdd(f32, ar, cc[ik + idl1 * j], ch[ik + idl1 * l]);
+                    ch[ik + idl1 * lc] = @mulAdd(f32, ai, cc[ik + idl1 * jc], ch[ik + idl1 * lc]);
+                }
+            }
+        }
+    }
+
+    for (0..idl1) |ik| ch[ik] = cc[ik];
+    for (1..ipph) |j| {
+        for (0..idl1) |ik| ch[ik] += cc[ik + idl1 * j];
+    }
+
+    for (0..l1) |k| {
+        for (0..ido) |i| {
+            cc[i + ido * (cdim * k)] = ch[i + ido * k];
+        }
+    }
+    {
+        var j: usize = 1;
+        var jc: usize = ip - 1;
+        while (j < ipph) : ({
+            j += 1;
+            jc -= 1;
+        }) {
+            const j2 = 2 * j - 1;
+            for (0..l1) |k| {
+                cc[ido - 1 + ido * (j2 + cdim * k)] = ch[ido * (k + l1 * j)];
+                cc[ido * (j2 + 1 + cdim * k)] = ch[ido * (k + l1 * jc)];
+            }
+        }
+    }
+    if (ido == 1) return;
+    {
+        var j: usize = 1;
+        var jc: usize = ip - 1;
+        while (j < ipph) : ({
+            j += 1;
+            jc -= 1;
+        }) {
+            const j2 = 2 * j - 1;
+            for (0..l1) |k| {
+                var i: usize = 1;
+                var ic: usize = ido - 3;
+                while (i + 1 < ido) : ({
+                    i += 2;
+                    ic -%= 2;
+                }) {
+                    cc[i + ido * (j2 + 1 + cdim * k)] = ch[i + ido * (k + l1 * j)] + ch[i + ido * (k + l1 * jc)];
+                    cc[ic + ido * (j2 + cdim * k)] = ch[i + ido * (k + l1 * j)] - ch[i + ido * (k + l1 * jc)];
+                    cc[i + 1 + ido * (j2 + 1 + cdim * k)] = ch[i + 1 + ido * (k + l1 * j)] + ch[i + 1 + ido * (k + l1 * jc)];
+                    cc[ic + 1 + ido * (j2 + cdim * k)] = ch[i + 1 + ido * (k + l1 * jc)] - ch[i + 1 + ido * (k + l1 * j)];
+                }
+            }
+        }
+    }
+}
+
+fn radb2(ido: usize, l1: usize, cc: []const f32, ch: []f32, wa: []const f32) void {
+    @setFloatMode(.strict);
+    for (0..l1) |k| {
+        pmF(&ch[ido * k], &ch[ido * (k + l1)], cc[ido * (2 * k)], cc[ido - 1 + ido * (1 + 2 * k)]);
+    }
+    if ((ido & 1) == 0) {
+        for (0..l1) |k| {
+            ch[ido - 1 + ido * k] = 2.0 * cc[ido - 1 + ido * (2 * k)];
+            ch[ido - 1 + ido * (k + l1)] = -2.0 * cc[ido * (1 + 2 * k)];
+        }
+    }
+    if (ido <= 2) return;
+    for (0..l1) |k| {
+        var i: usize = 2;
+        while (i < ido) : (i += 2) {
+            const ic = ido - i;
+            var tr2: f32 = undefined;
+            var ti2: f32 = undefined;
+            pmF(&ch[i - 1 + ido * k], &tr2, cc[i - 1 + ido * (2 * k)], cc[ic - 1 + ido * (1 + 2 * k)]);
+            pmF(&ti2, &ch[i + ido * k], cc[i + ido * (2 * k)], cc[ic + ido * (1 + 2 * k)]);
+            mulpm(&ch[i + ido * (k + l1)], &ch[i - 1 + ido * (k + l1)], wa[i - 2], wa[i - 1], ti2, tr2);
+        }
+    }
+}
+
+fn radb3(ido: usize, l1: usize, cc: []const f32, ch: []f32, wa: []const f32) void {
+    @setFloatMode(.strict);
+    const taur: f32 = -0.5;
+    const taui: f32 = 0.8660254037844386467637231707529362;
+    const w1 = ido - 1;
+
+    for (0..l1) |k| {
+        const c0 = cc[ido * (3 * k)];
+        const tr2 = 2.0 * cc[ido - 1 + ido * (1 + 3 * k)];
+        const cr2 = @mulAdd(f32, taur, tr2, c0);
+        ch[ido * k] = c0 + tr2;
+        const ci3 = (2.0 * taui) * cc[ido * (2 + 3 * k)];
+        pmF(&ch[ido * (k + 2 * l1)], &ch[ido * (k + l1)], cr2, ci3);
+    }
+    if (ido == 1) return;
+    for (0..l1) |k| {
+        var i: usize = 2;
+        var ic: usize = ido - 2;
+        while (i < ido) : ({
+            i += 2;
+            ic -%= 2;
+        }) {
+            const tr2 = cc[i - 1 + ido * (2 + 3 * k)] + cc[ic - 1 + ido * (1 + 3 * k)];
+            const ti2 = cc[i + ido * (2 + 3 * k)] - cc[ic + ido * (1 + 3 * k)];
+            const c0r = cc[i - 1 + ido * (3 * k)];
+            const c0i = cc[i + ido * (3 * k)];
+            const cr2 = @mulAdd(f32, taur, tr2, c0r);
+            const ci2 = @mulAdd(f32, taur, ti2, c0i);
+            ch[i - 1 + ido * k] = c0r + tr2;
+            ch[i + ido * k] = c0i + ti2;
+            const cr3 = taui * (cc[i - 1 + ido * (2 + 3 * k)] - cc[ic - 1 + ido * (1 + 3 * k)]);
+            const ci3 = taui * (cc[i + ido * (2 + 3 * k)] + cc[ic + ido * (1 + 3 * k)]);
+            var dr2: f32 = undefined;
+            var dr3: f32 = undefined;
+            var di2: f32 = undefined;
+            var di3: f32 = undefined;
+            pmF(&dr3, &dr2, cr2, ci3);
+            pmF(&di2, &di3, ci2, cr3);
+            mulpm(&ch[i + ido * (k + l1)], &ch[i - 1 + ido * (k + l1)], wa[i - 2], wa[i - 1], di2, dr2);
+            mulpm(&ch[i + ido * (k + 2 * l1)], &ch[i - 1 + ido * (k + 2 * l1)], wa[w1 + i - 2], wa[w1 + i - 1], di3, dr3);
+        }
+    }
+}
+
+fn radb4(ido: usize, l1: usize, cc: []const f32, ch: []f32, wa: []const f32) void {
+    @setFloatMode(.strict);
+    const sqrt2: f32 = 1.414213562373095048801688724209698;
+    const w1 = ido - 1;
+    const w2 = 2 * (ido - 1);
+
+    for (0..l1) |k| {
+        var tr1: f32 = undefined;
+        var tr2: f32 = undefined;
+        pmF(&tr2, &tr1, cc[ido * (4 * k)], cc[ido - 1 + ido * (3 + 4 * k)]);
+        const tr3 = 2.0 * cc[ido - 1 + ido * (1 + 4 * k)];
+        const tr4 = 2.0 * cc[ido * (2 + 4 * k)];
+        pmF(&ch[ido * k], &ch[ido * (k + 2 * l1)], tr2, tr3);
+        pmF(&ch[ido * (k + 3 * l1)], &ch[ido * (k + l1)], tr1, tr4);
+    }
+    if ((ido & 1) == 0) {
+        for (0..l1) |k| {
+            var tr1: f32 = undefined;
+            var tr2: f32 = undefined;
+            var ti1: f32 = undefined;
+            var ti2: f32 = undefined;
+            pmF(&ti1, &ti2, cc[ido * (3 + 4 * k)], cc[ido * (1 + 4 * k)]);
+            pmF(&tr2, &tr1, cc[ido - 1 + ido * (4 * k)], cc[ido - 1 + ido * (2 + 4 * k)]);
+            ch[ido - 1 + ido * k] = tr2 + tr2;
+            ch[ido - 1 + ido * (k + l1)] = sqrt2 * (tr1 - ti1);
+            ch[ido - 1 + ido * (k + 2 * l1)] = ti2 + ti2;
+            ch[ido - 1 + ido * (k + 3 * l1)] = -sqrt2 * (tr1 + ti1);
+        }
+    }
+    if (ido <= 2) return;
+    for (0..l1) |k| {
+        var i: usize = 2;
+        while (i < ido) : (i += 2) {
+            const ic = ido - i;
+            var tr1: f32 = undefined;
+            var tr2: f32 = undefined;
+            var tr3: f32 = undefined;
+            var tr4: f32 = undefined;
+            var ti1: f32 = undefined;
+            var ti2: f32 = undefined;
+            var ti3: f32 = undefined;
+            var ti4: f32 = undefined;
+            var cr2: f32 = undefined;
+            var cr3: f32 = undefined;
+            var cr4: f32 = undefined;
+            var ci2: f32 = undefined;
+            var ci3: f32 = undefined;
+            var ci4: f32 = undefined;
+            pmF(&tr2, &tr1, cc[i - 1 + ido * (4 * k)], cc[ic - 1 + ido * (3 + 4 * k)]);
+            pmF(&ti1, &ti2, cc[i + ido * (4 * k)], cc[ic + ido * (3 + 4 * k)]);
+            pmF(&tr4, &ti3, cc[i + ido * (2 + 4 * k)], cc[ic + ido * (1 + 4 * k)]);
+            pmF(&tr3, &ti4, cc[i - 1 + ido * (2 + 4 * k)], cc[ic - 1 + ido * (1 + 4 * k)]);
+            pmF(&ch[i - 1 + ido * k], &cr3, tr2, tr3);
+            pmF(&ch[i + ido * k], &ci3, ti2, ti3);
+            pmF(&cr4, &cr2, tr1, tr4);
+            pmF(&ci2, &ci4, ti1, ti4);
+            mulpm(&ch[i + ido * (k + l1)], &ch[i - 1 + ido * (k + l1)], wa[i - 2], wa[i - 1], ci2, cr2);
+            mulpm(&ch[i + ido * (k + 2 * l1)], &ch[i - 1 + ido * (k + 2 * l1)], wa[w1 + i - 2], wa[w1 + i - 1], ci3, cr3);
+            mulpm(&ch[i + ido * (k + 3 * l1)], &ch[i - 1 + ido * (k + 3 * l1)], wa[w2 + i - 2], wa[w2 + i - 1], ci4, cr4);
+        }
+    }
+}
+
+fn radb5(ido: usize, l1: usize, cc: []const f32, ch: []f32, wa: []const f32) void {
+    @setFloatMode(.strict);
+    const tr11: f32 = 0.3090169943749474241022934171828191;
+    const ti11: f32 = 0.9510565162951535721164393333793821;
+    const tr12: f32 = -0.8090169943749474241022934171828191;
+    const ti12: f32 = 0.5877852522924731291687059546390728;
+    const w1 = ido - 1;
+    const w2 = 2 * (ido - 1);
+    const w3 = 3 * (ido - 1);
+
+    for (0..l1) |k| {
+        const ti5 = cc[ido * (2 + 5 * k)] + cc[ido * (2 + 5 * k)];
+        const ti4 = cc[ido * (4 + 5 * k)] + cc[ido * (4 + 5 * k)];
+        const tr2 = cc[ido - 1 + ido * (1 + 5 * k)] + cc[ido - 1 + ido * (1 + 5 * k)];
+        const tr3 = cc[ido - 1 + ido * (3 + 5 * k)] + cc[ido - 1 + ido * (3 + 5 * k)];
+        const c0 = cc[ido * (5 * k)];
+        ch[ido * k] = c0 + tr2 + tr3;
+        const cr2 = @mulAdd(f32, tr12, tr3, @mulAdd(f32, tr11, tr2, c0));
+        const cr3 = @mulAdd(f32, tr11, tr3, @mulAdd(f32, tr12, tr2, c0));
+        var ci4: f32 = undefined;
+        var ci5: f32 = undefined;
+        mulpm(&ci5, &ci4, ti5, ti4, ti11, ti12);
+        pmF(&ch[ido * (k + 4 * l1)], &ch[ido * (k + l1)], cr2, ci5);
+        pmF(&ch[ido * (k + 3 * l1)], &ch[ido * (k + 2 * l1)], cr3, ci4);
+    }
+    if (ido == 1) return;
+    for (0..l1) |k| {
+        var i: usize = 2;
+        var ic: usize = ido - 2;
+        while (i < ido) : ({
+            i += 2;
+            ic -%= 2;
+        }) {
+            var tr2: f32 = undefined;
+            var tr3: f32 = undefined;
+            var tr4: f32 = undefined;
+            var tr5: f32 = undefined;
+            var ti2: f32 = undefined;
+            var ti3: f32 = undefined;
+            var ti4: f32 = undefined;
+            var ti5: f32 = undefined;
+            pmF(&tr2, &tr5, cc[i - 1 + ido * (2 + 5 * k)], cc[ic - 1 + ido * (1 + 5 * k)]);
+            pmF(&ti5, &ti2, cc[i + ido * (2 + 5 * k)], cc[ic + ido * (1 + 5 * k)]);
+            pmF(&tr3, &tr4, cc[i - 1 + ido * (4 + 5 * k)], cc[ic - 1 + ido * (3 + 5 * k)]);
+            pmF(&ti4, &ti3, cc[i + ido * (4 + 5 * k)], cc[ic + ido * (3 + 5 * k)]);
+            const c0r = cc[i - 1 + ido * (5 * k)];
+            const c0i = cc[i + ido * (5 * k)];
+            ch[i - 1 + ido * k] = c0r + tr2 + tr3;
+            ch[i + ido * k] = c0i + ti2 + ti3;
+            const cr2 = @mulAdd(f32, tr12, tr3, @mulAdd(f32, tr11, tr2, c0r));
+            const ci2 = @mulAdd(f32, tr12, ti3, @mulAdd(f32, tr11, ti2, c0i));
+            const cr3 = @mulAdd(f32, tr11, tr3, @mulAdd(f32, tr12, tr2, c0r));
+            const ci3 = @mulAdd(f32, tr11, ti3, @mulAdd(f32, tr12, ti2, c0i));
+            var cr4: f32 = undefined;
+            var cr5: f32 = undefined;
+            var ci4: f32 = undefined;
+            var ci5: f32 = undefined;
+            mulpm(&cr5, &cr4, tr5, tr4, ti11, ti12);
+            mulpm(&ci5, &ci4, ti5, ti4, ti11, ti12);
+            var dr2: f32 = undefined;
+            var dr3: f32 = undefined;
+            var dr4: f32 = undefined;
+            var dr5: f32 = undefined;
+            var di2: f32 = undefined;
+            var di3: f32 = undefined;
+            var di4: f32 = undefined;
+            var di5: f32 = undefined;
+            pmF(&dr4, &dr3, cr3, ci4);
+            pmF(&di3, &di4, ci3, cr4);
+            pmF(&dr5, &dr2, cr2, ci5);
+            pmF(&di2, &di5, ci2, cr5);
+            mulpm(&ch[i + ido * (k + l1)], &ch[i - 1 + ido * (k + l1)], wa[i - 2], wa[i - 1], di2, dr2);
+            mulpm(&ch[i + ido * (k + 2 * l1)], &ch[i - 1 + ido * (k + 2 * l1)], wa[w1 + i - 2], wa[w1 + i - 1], di3, dr3);
+            mulpm(&ch[i + ido * (k + 3 * l1)], &ch[i - 1 + ido * (k + 3 * l1)], wa[w2 + i - 2], wa[w2 + i - 1], di4, dr4);
+            mulpm(&ch[i + ido * (k + 4 * l1)], &ch[i - 1 + ido * (k + 4 * l1)], wa[w3 + i - 2], wa[w3 + i - 1], di5, dr5);
+        }
+    }
+}
+
+fn radbg(ido: usize, ip: usize, l1: usize, cc: []f32, ch: []f32, wa: []const f32, csarr: []const f32) void {
+    @setFloatMode(.strict);
+    const cdim = ip;
+    const ipph = (ip + 1) / 2;
+    const idl1 = ido * l1;
+
+    for (0..l1) |k| {
+        for (0..ido) |i| {
+            ch[i + ido * k] = cc[i + ido * (cdim * k)];
+        }
+    }
+    {
+        var j: usize = 1;
+        var jc: usize = ip - 1;
+        while (j < ipph) : ({
+            j += 1;
+            jc -= 1;
+        }) {
+            const j2 = 2 * j - 1;
+            for (0..l1) |k| {
+                ch[ido * (k + l1 * j)] = 2.0 * cc[ido - 1 + ido * (j2 + cdim * k)];
+                ch[ido * (k + l1 * jc)] = 2.0 * cc[ido * (j2 + 1 + cdim * k)];
+            }
+        }
+    }
+    if (ido != 1) {
+        var j: usize = 1;
+        var jc: usize = ip - 1;
+        while (j < ipph) : ({
+            j += 1;
+            jc -= 1;
+        }) {
+            const j2 = 2 * j - 1;
+            for (0..l1) |k| {
+                var i: usize = 1;
+                var ic: usize = ido - 3;
+                while (i + 1 < ido) : ({
+                    i += 2;
+                    ic -%= 2;
+                }) {
+                    ch[i + ido * (k + l1 * j)] = cc[i + ido * (j2 + 1 + cdim * k)] + cc[ic + ido * (j2 + cdim * k)];
+                    ch[i + ido * (k + l1 * jc)] = cc[i + ido * (j2 + 1 + cdim * k)] - cc[ic + ido * (j2 + cdim * k)];
+                    ch[i + 1 + ido * (k + l1 * j)] = cc[i + 1 + ido * (j2 + 1 + cdim * k)] - cc[ic + 1 + ido * (j2 + cdim * k)];
+                    ch[i + 1 + ido * (k + l1 * jc)] = cc[i + 1 + ido * (j2 + 1 + cdim * k)] + cc[ic + 1 + ido * (j2 + cdim * k)];
+                }
+            }
+        }
+    }
+
+    {
+        var l: usize = 1;
+        var lc: usize = ip - 1;
+        while (l < ipph) : ({
+            l += 1;
+            lc -= 1;
+        }) {
+            for (0..idl1) |ik| {
+                cc[ik + idl1 * l] = @mulAdd(f32, csarr[4 * l], ch[ik + idl1 * 2], @mulAdd(f32, csarr[2 * l], ch[ik + idl1], ch[ik]));
+                cc[ik + idl1 * lc] = @mulAdd(f32, csarr[2 * l + 1], ch[ik + idl1 * (ip - 1)], csarr[4 * l + 1] * ch[ik + idl1 * (ip - 2)]);
+            }
+            var iang = 2 * l;
+            var j: usize = 3;
+            var jc: usize = ip - 3;
+            while (j + 3 < ipph) : ({
+                j += 4;
+                jc -= 4;
+            }) {
+                iang += l;
+                if (iang >= ip) iang -= ip;
+                const ar1 = csarr[2 * iang];
+                const ai1 = csarr[2 * iang + 1];
+                iang += l;
+                if (iang >= ip) iang -= ip;
+                const ar2 = csarr[2 * iang];
+                const ai2 = csarr[2 * iang + 1];
+                iang += l;
+                if (iang >= ip) iang -= ip;
+                const ar3 = csarr[2 * iang];
+                const ai3 = csarr[2 * iang + 1];
+                iang += l;
+                if (iang >= ip) iang -= ip;
+                const ar4 = csarr[2 * iang];
+                const ai4 = csarr[2 * iang + 1];
+                for (0..idl1) |ik| {
+                    const sum_r = @mulAdd(f32, ar4, ch[ik + idl1 * (j + 3)], @mulAdd(f32, ar3, ch[ik + idl1 * (j + 2)], @mulAdd(f32, ar1, ch[ik + idl1 * j], ar2 * ch[ik + idl1 * (j + 1)])));
+                    const sum_i = @mulAdd(f32, ai4, ch[ik + idl1 * (jc - 3)], @mulAdd(f32, ai3, ch[ik + idl1 * (jc - 2)], @mulAdd(f32, ai1, ch[ik + idl1 * jc], ai2 * ch[ik + idl1 * (jc - 1)])));
+                    cc[ik + idl1 * l] += sum_r;
+                    cc[ik + idl1 * lc] += sum_i;
+                }
+            }
+            while (j + 1 < ipph) : ({
+                j += 2;
+                jc -= 2;
+            }) {
+                iang += l;
+                if (iang >= ip) iang -= ip;
+                const ar1 = csarr[2 * iang];
+                const ai1 = csarr[2 * iang + 1];
+                iang += l;
+                if (iang >= ip) iang -= ip;
+                const ar2 = csarr[2 * iang];
+                const ai2 = csarr[2 * iang + 1];
+                for (0..idl1) |ik| {
+                    cc[ik + idl1 * l] += @mulAdd(f32, ar1, ch[ik + idl1 * j], ar2 * ch[ik + idl1 * (j + 1)]);
+                    cc[ik + idl1 * lc] += @mulAdd(f32, ai1, ch[ik + idl1 * jc], ai2 * ch[ik + idl1 * (jc - 1)]);
+                }
+            }
+            while (j < ipph) : ({
+                j += 1;
+                jc -= 1;
+            }) {
+                iang += l;
+                if (iang >= ip) iang -= ip;
+                const war = csarr[2 * iang];
+                const wai = csarr[2 * iang + 1];
+                for (0..idl1) |ik| {
+                    cc[ik + idl1 * l] = @mulAdd(f32, war, ch[ik + idl1 * j], cc[ik + idl1 * l]);
+                    cc[ik + idl1 * lc] = @mulAdd(f32, wai, ch[ik + idl1 * jc], cc[ik + idl1 * lc]);
+                }
+            }
+        }
+    }
+
+    for (1..ipph) |j| {
+        for (0..idl1) |ik| ch[ik] += ch[ik + idl1 * j];
+    }
+    {
+        var j: usize = 1;
+        var jc: usize = ip - 1;
+        while (j < ipph) : ({
+            j += 1;
+            jc -= 1;
+        }) {
+            for (0..l1) |k| {
+                pmF(&ch[ido * (k + l1 * jc)], &ch[ido * (k + l1 * j)], cc[ido * (k + l1 * j)], cc[ido * (k + l1 * jc)]);
+            }
+        }
+    }
+    if (ido == 1) return;
+    {
+        var j: usize = 1;
+        var jc: usize = ip - 1;
+        while (j < ipph) : ({
+            j += 1;
+            jc -= 1;
+        }) {
+            for (0..l1) |k| {
+                var i: usize = 1;
+                while (i + 1 < ido) : (i += 2) {
+                    ch[i + ido * (k + l1 * j)] = cc[i + ido * (k + l1 * j)] - cc[i + 1 + ido * (k + l1 * jc)];
+                    ch[i + ido * (k + l1 * jc)] = cc[i + ido * (k + l1 * j)] + cc[i + 1 + ido * (k + l1 * jc)];
+                    ch[i + 1 + ido * (k + l1 * j)] = cc[i + 1 + ido * (k + l1 * j)] + cc[i + ido * (k + l1 * jc)];
+                    ch[i + 1 + ido * (k + l1 * jc)] = cc[i + 1 + ido * (k + l1 * j)] - cc[i + ido * (k + l1 * jc)];
+                }
+            }
+        }
+    }
+    for (1..ip) |j| {
+        const is = (j - 1) * (ido - 1);
+        for (0..l1) |k| {
+            var idij = is;
+            var i: usize = 1;
+            while (i + 1 < ido) : (i += 2) {
+                const t1 = ch[i + ido * (k + l1 * j)];
+                const t2 = ch[i + 1 + ido * (k + l1 * j)];
+                ch[i + ido * (k + l1 * j)] = @mulAdd(f32, wa[idij], t1, -(wa[idij + 1] * t2));
+                ch[i + 1 + ido * (k + l1 * j)] = @mulAdd(f32, wa[idij], t2, wa[idij + 1] * t1);
+                idij += 2;
+            }
+        }
+    }
+}
+
+/// 1D real FFTPACK transform matching `pocketfft::rfftp<float>::exec` (`pocketfft.h:2234-2354`).
+pub fn rfftp1dInplace(allocator: std.mem.Allocator, c: []f32, fct: f32, r2hc: bool) !void {
+    @setFloatMode(.strict);
+    const length = c.len;
+    if (length == 0) return;
+    if (length == 1) {
+        c[0] *= fct;
+        return;
+    }
+
+    var fact_buf: [64]FctData = undefined;
+    var fact_len: usize = 0;
+    var rem = length;
+    while ((rem % 4) == 0) {
+        fact_buf[fact_len] = .{ .fct = 4 };
+        fact_len += 1;
+        rem >>= 2;
+    }
+    if ((rem % 2) == 0) {
+        rem >>= 1;
+        fact_buf[fact_len] = .{ .fct = 2 };
+        fact_len += 1;
+        std.mem.swap(usize, &fact_buf[0].fct, &fact_buf[fact_len - 1].fct);
+    }
+    var divisor: usize = 3;
+    while (divisor * divisor <= rem) : (divisor += 2) {
+        while (rem % divisor == 0) {
+            fact_buf[fact_len] = .{ .fct = divisor };
+            fact_len += 1;
+            rem /= divisor;
+        }
+    }
+    if (rem > 1) {
+        fact_buf[fact_len] = .{ .fct = rem };
+        fact_len += 1;
+    }
+    const facts = fact_buf[0..fact_len];
+
+    var tw_size: usize = 0;
+    {
+        var l1: usize = 1;
+        for (facts) |f| {
+            const ip = f.fct;
+            const ido = length / (l1 * ip);
+            tw_size += (ip - 1) * (ido - 1);
+            if (ip > 5) tw_size += 2 * ip;
+            l1 *= ip;
+        }
+    }
+    const mem = try allocator.alloc(f32, tw_size);
+    defer allocator.free(mem);
+
+    var twid = try SinCos2PiByN.init(allocator, length);
+    defer twid.deinit(allocator);
+    {
+        var l1: usize = 1;
+        var ptr: usize = 0;
+        for (facts, 0..) |*f, k| {
+            const ip = f.fct;
+            const ido = length / (l1 * ip);
+            if (k + 1 < facts.len) {
+                f.tw_off = ptr;
+                ptr += (ip - 1) * (ido - 1);
+                for (1..ip) |j| {
+                    var i: usize = 1;
+                    while (i <= (ido - 1) / 2) : (i += 1) {
+                        const tv = twid.at(j * l1 * i);
+                        mem[f.tw_off + (j - 1) * (ido - 1) + 2 * i - 2] = tv.r;
+                        mem[f.tw_off + (j - 1) * (ido - 1) + 2 * i - 1] = tv.i;
+                    }
+                }
+            }
+            if (ip > 5) {
+                f.tws_off = ptr;
+                ptr += 2 * ip;
+                mem[f.tws_off] = 1.0;
+                mem[f.tws_off + 1] = 0.0;
+                var i: usize = 2;
+                var ic: usize = 2 * ip - 2;
+                while (i <= ic) : ({
+                    i += 2;
+                    ic -%= 2;
+                }) {
+                    const tv = twid.at((i / 2) * (length / ip));
+                    mem[f.tws_off + i] = tv.r;
+                    mem[f.tws_off + i + 1] = tv.i;
+                    mem[f.tws_off + ic] = tv.r;
+                    mem[f.tws_off + ic + 1] = -tv.i;
+                }
+            }
+            l1 *= ip;
+        }
+    }
+
+    const ch = try allocator.alloc(f32, length);
+    defer allocator.free(ch);
+    var p1: []f32 = c;
+    var p2: []f32 = ch;
+
+    if (r2hc) {
+        var l1 = length;
+        for (0..facts.len) |k1| {
+            const k = facts.len - k1 - 1;
+            const ip = facts[k].fct;
+            const ido = length / l1;
+            l1 /= ip;
+            const tw = mem[facts[k].tw_off..];
+            if (ip == 4) {
+                radf4(ido, l1, p1, p2, tw);
+            } else if (ip == 2) {
+                radf2(ido, l1, p1, p2, tw);
+            } else if (ip == 3) {
+                radf3(ido, l1, p1, p2, tw);
+            } else if (ip == 5) {
+                radf5(ido, l1, p1, p2, tw);
+            } else {
+                radfg(ido, ip, l1, p1, p2, tw, mem[facts[k].tws_off..]);
+                std.mem.swap([]f32, &p1, &p2);
+            }
+            std.mem.swap([]f32, &p1, &p2);
+        }
+    } else {
+        var l1: usize = 1;
+        for (0..facts.len) |k| {
+            const ip = facts[k].fct;
+            const ido = length / (ip * l1);
+            const tw = mem[facts[k].tw_off..];
+            if (ip == 4) {
+                radb4(ido, l1, p1, p2, tw);
+            } else if (ip == 2) {
+                radb2(ido, l1, p1, p2, tw);
+            } else if (ip == 3) {
+                radb3(ido, l1, p1, p2, tw);
+            } else if (ip == 5) {
+                radb5(ido, l1, p1, p2, tw);
+            } else {
+                radbg(ido, ip, l1, p1, p2, tw, mem[facts[k].tws_off..]);
+            }
+            std.mem.swap([]f32, &p1, &p2);
+            l1 *= ip;
+        }
+    }
+
+    if (p1.ptr != c.ptr) {
+        if (fct != 1.0) {
+            for (0..length) |i| c[i] = fct * p1[i];
+        } else {
+            @memcpy(c, p1);
+        }
+    } else if (fct != 1.0) {
+        for (0..length) |i| c[i] *= fct;
+    }
+}
+
+// ── Stock `pocketfft::fftblue<float>` (`pocketfft.h:2361-2462`) ──────────────
+
+fn fftblueExec(comptime fwd: bool, allocator: std.mem.Allocator, c: []Complex, fct: f32) !void {
+    @setFloatMode(.strict);
+    const n = c.len;
+    const n2 = goodSizeCmplx(2 * n - 1);
+
+    const bk = try allocator.alloc(Complex, n);
+    defer allocator.free(bk);
+    {
+        var tmp = try SinCos2PiByN.init(allocator, 2 * n);
+        defer tmp.deinit(allocator);
+        bk[0] = .{ .r = 1.0, .i = 0.0 };
+        var coeff: usize = 0;
+        for (1..n) |m| {
+            coeff += 2 * m - 1;
+            if (coeff >= 2 * n) coeff -= 2 * n;
+            bk[m] = tmp.at(coeff);
+        }
+    }
+
+    const tbkf = try allocator.alloc(Complex, n2);
+    defer allocator.free(tbkf);
+    const xn2: f32 = 1.0 / @as(f32, @floatFromInt(n2));
+    tbkf[0] = Complex.scale(bk[0], xn2);
+    for (1..n) |m| {
+        const v = Complex.scale(bk[m], xn2);
+        tbkf[m] = v;
+        tbkf[n2 - m] = v;
+    }
+    for (n..n2 - n + 1) |m| tbkf[m] = .{ .r = 0.0, .i = 0.0 };
+    try cfftp1dInplace(allocator, tbkf, 1.0, true);
+    const bkf = tbkf[0 .. n2 / 2 + 1];
+
+    const akf = try allocator.alloc(Complex, n2);
+    defer allocator.free(akf);
+    for (0..n) |m| akf[m] = specialMul(fwd, c[m], bk[m]);
+    const zero = Complex.scale(akf[0], 0.0);
+    for (n..n2) |m| akf[m] = zero;
+
+    try cfftp1dInplace(allocator, akf, 1.0, true);
+
+    akf[0] = specialMul(!fwd, akf[0], bkf[0]);
+    for (1..(n2 + 1) / 2) |m| {
+        akf[m] = specialMul(!fwd, akf[m], bkf[m]);
+        akf[n2 - m] = specialMul(!fwd, akf[n2 - m], bkf[m]);
+    }
+    if ((n2 & 1) == 0) {
+        akf[n2 / 2] = specialMul(!fwd, akf[n2 / 2], bkf[n2 / 2]);
+    }
+
+    try cfftp1dInplace(allocator, akf, 1.0, false);
+
+    for (0..n) |m| {
+        c[m] = Complex.scale(specialMul(fwd, akf[m], bk[m]), fct);
+    }
+}
+
+fn fftblueExecR(allocator: std.mem.Allocator, c: []f32, fct: f32, fwd: bool) !void {
+    @setFloatMode(.strict);
+    const n = c.len;
+    const tmp = try allocator.alloc(Complex, n);
+    defer allocator.free(tmp);
+    if (fwd) {
+        const zero: f32 = 0.0 * c[0];
+        for (0..n) |m| tmp[m] = .{ .r = c[m], .i = zero };
+        try fftblueExec(true, allocator, tmp, fct);
+        c[0] = tmp[0].r;
+        const flat: [*]const f32 = @ptrCast(tmp.ptr);
+        for (0..n - 1) |i| c[1 + i] = flat[2 + i];
+    } else {
+        tmp[0] = .{ .r = c[0], .i = c[0] * 0.0 };
+        const flat: [*]f32 = @ptrCast(tmp.ptr);
+        for (0..n - 1) |i| flat[2 + i] = c[1 + i];
+        if ((n & 1) == 0) tmp[n / 2].i = 0.0 * c[0];
+        var m: usize = 1;
+        while (2 * m < n) : (m += 1) {
+            tmp[n - m] = .{ .r = tmp[m].r, .i = -tmp[m].i };
+        }
+        try fftblueExec(false, allocator, tmp, fct);
+        for (0..n) |k| c[k] = tmp[k].r;
+    }
+}
+
+/// Stock `pocketfft_c<float>::exec` (`pocketfft.h:2463-2495`): chooses `cfftp` or `fftblue`
+/// by MLX's exact cost model.
+pub fn c2c1dInplace(allocator: std.mem.Allocator, c: []Complex, fct: f32, fwd: bool) !void {
+    if (c.len == 0) return;
+    if (useBluesteinCmplx(c.len)) {
+        if (fwd) return fftblueExec(true, allocator, c, fct);
+        return fftblueExec(false, allocator, c, fct);
+    }
+    return cfftp1dInplace(allocator, c, fct, fwd);
+}
+
+/// Stock `pocketfft_r<float>::exec` (`pocketfft.h:2500-2532`): chooses `rfftp` or `fftblue::exec_r`
+/// by MLX's exact cost model.
+pub fn r2r1dInplace(allocator: std.mem.Allocator, c: []f32, fct: f32, r2hc: bool) !void {
+    if (c.len == 0) return;
+    if (useBluesteinReal(c.len)) {
+        return fftblueExecR(allocator, c, fct, r2hc);
+    }
+    return rfftp1dInplace(allocator, c, fct, r2hc);
 }

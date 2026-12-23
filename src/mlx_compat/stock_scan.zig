@@ -87,6 +87,7 @@ pub const ScanDecision = struct {
     contiguous: bool,
     kernel_name: KernelName,
     in_type: ext.DType,
+    out_type: ext.DType,
     size: u64,
     stride: i64,
     stride_blocks: i64,
@@ -127,6 +128,7 @@ pub fn decideScan(
     d.op = op;
     d.contiguous = strides[axis] == 1;
     d.in_type = in_type;
+    d.out_type = out_type;
     d.size = @intCast(shape[axis]);
     d.stride = strides[axis];
     d.stride_blocks = @divFloor(d.stride + 31, 32);
@@ -167,25 +169,68 @@ fn kernelNames(comptime op: ReduceType, comptime in_type: ext.DType, comptime ou
     }
 }
 
+var g_last_scan_kernel_buf_for_test: [64]u8 = @splat(0);
+var g_last_scan_kernel_len_for_test: usize = 0;
+
+pub fn lastScanKernelNameForTest() []const u8 {
+    comptime {
+        if (!@import("builtin").is_test) @compileError("lastScanKernelNameForTest is test-only");
+    }
+    return g_last_scan_kernel_buf_for_test[0..g_last_scan_kernel_len_for_test];
+}
+
+pub fn resetLastScanKernelNameForTest() void {
+    comptime {
+        if (!@import("builtin").is_test) @compileError("resetLastScanKernelNameForTest is test-only");
+    }
+    g_last_scan_kernel_len_for_test = 0;
+}
+
+fn dispatchScanTyped(
+    comptime op: ReduceType,
+    comptime in_type: ext.DType,
+    comptime out_type: ext.DType,
+    ctx: *root.Context,
+    enc: *ext.Encoder,
+    d: *const ScanDecision,
+    in: ext.Tensor,
+    out: ext.Tensor,
+) ext.Error!void {
+    if (comptime @import("builtin").is_test) {
+        const s = d.kernel_name.slice();
+        @memcpy(g_last_scan_kernel_buf_for_test[0..s.len], s);
+        g_last_scan_kernel_len_for_test = s.len;
+    }
+    const n: u64 = @intCast(d.data_size);
+    const b = try stock_contract.bindInOut(in_type, out_type, comptime kernelNames(op, in_type, out_type), ctx, enc, .{
+        .unit = .kg_ops_mlx_scan,
+        .name = d.kernel_name.sliceZ(),
+    }, in, out, .{ .in = n, .out = n });
+    try enc.setValue(u64, &d.size, 2);
+    if (!d.contiguous) {
+        try enc.setValue(i64, &d.stride, 3);
+        try enc.setValue(i64, &d.stride_blocks, 4);
+        try enc.setValue(i64, &d.data_size, 5);
+    }
+    const tg = d.threadGroupSize(b.max_total_threads);
+    try enc.launchThreads(b.v.ticket(), .{ tg, d.grid[0], d.grid[1] }, .{ tg, 1, 1 });
+}
+
 pub fn encodeScan(ctx: *root.Context, enc: *ext.Encoder, d: *const ScanDecision, in: ext.Tensor, out: ext.Tensor) ext.Error!void {
+    if (d.op == .sum and d.in_type == .bool_) {
+        return switch (d.out_type) {
+            .int32 => dispatchScanTyped(.sum, .bool_, .int32, ctx, enc, d, in, out),
+            .uint32 => dispatchScanTyped(.sum, .bool_, .uint32, ctx, enc, d, in, out),
+            else => ext.Error.InvalidDType,
+        };
+    }
+    if (d.out_type != d.in_type) return ext.Error.InvalidDType;
     switch (d.op) {
         inline else => |op| switch (d.in_type) {
             inline else => |in_type| {
                 if (op == .logaddexp and in_type != .float16 and in_type != .bfloat16 and in_type != .float32) return ext.Error.InvalidDType;
-                const out_type: ext.DType = if (op == .sum and in_type == .bool_) .int32 else in_type;
-                const n: u64 = @intCast(d.data_size);
-                const b = try stock_contract.bindInOut(in_type, out_type, comptime kernelNames(op, in_type, out_type), ctx, enc, .{
-                    .unit = .kg_ops_mlx_scan,
-                    .name = d.kernel_name.sliceZ(),
-                }, in, out, .{ .in = n, .out = n });
-                try enc.setValue(u64, &d.size, 2);
-                if (!d.contiguous) {
-                    try enc.setValue(i64, &d.stride, 3);
-                    try enc.setValue(i64, &d.stride_blocks, 4);
-                    try enc.setValue(i64, &d.data_size, 5);
-                }
-                const tg = d.threadGroupSize(b.max_total_threads);
-                try enc.launchThreads(b.v.ticket(), .{ tg, d.grid[0], d.grid[1] }, .{ tg, 1, 1 });
+                if (op == .sum and in_type == .bool_) unreachable;
+                return dispatchScanTyped(op, in_type, in_type, ctx, enc, d, in, out);
             },
         },
     }
