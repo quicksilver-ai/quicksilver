@@ -6731,6 +6731,12 @@ test "gpu: #1231 mlx_take_along_axis and GPU op failures record op, error, shape
         defer _ = m.mlx_array_free(ok_vec);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&ok_vec, fa, fb, s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(ok_vec));
+
+        // Drain the intentionally-failed epoch from ActiveStream.synced_through so subsequent
+        // tests calling `mlx_synchronize(m.gpuStream())` start clean.
+        try std.testing.expectEqual(@as(c_int, -1), m.mlx_synchronize(s));
+        _ = m.takeError(&lbuf);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
     }
 
     try case.finish();
