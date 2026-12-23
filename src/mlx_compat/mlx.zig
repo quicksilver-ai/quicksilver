@@ -17152,34 +17152,89 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     defer ac_sdpa.release();
     const ctx_sdpa = ac_sdpa.ctx;
 
-    // Single-owner BF16 SDPA routing (`ops.sdpaMlxBf16Kernel` / `ops.sdpaMlxBf16Scratch` / `ops.mlx_abi.sdpaMlxBf16`, #562/#1302):
-    // ops decides the kernel and sizes/dispatches the fused ones; unfused stays once in `runUnfusedSdpaMlxBf16`.
+    // Single-owner BF16 SDPA routing (`ops.sdpaMlxBf16Kernel` / `ops.sdpaMlxBf16Scratch` / `ops.mlx_abi.sdpaMlxBf16`, #562/#1302/#1358):
+    // ops decides the kernel and sizes/dispatches the fused ones (including masked NAX full attention);
+    // unfused stays once in `runUnfusedSdpaMlxBf16`.
     if (window_size < 0 and work_dt == .bfloat16 and !has_sinks) {
         if (ext.ops.sdpaMlxBf16Kernel(ctx_sdpa.dev.info, B, HQ, HKV, SQ, SK, D, is_causal, has_mask_arr, force_fused)) |kernel| {
             if (kernel == .unfused) {
                 return runUnfusedSdpaMlxBf16(res, qb, kb, vb, scale, is_causal, if (has_mask_arr) mb_raw else null);
             }
             const sdpa_spec: OutputSpec = .{ .dims = qb.meta().shapeSlice(), .dt = work_dt };
-            const RunnerSdpaMlx = struct {
-                fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, kt: ext.Tensor, vt: ext.Tensor, kern: ext.ops.SdpaMlxBf16Kernel, sc: f32, caus: bool) ext.Error!void {
-                    const scratch: [3]?ext.Tensor = if (outs.len == 4) .{ outs[0].outputTensor(), outs[1].outputTensor(), outs[2].outputTensor() } else .{ null, null, null };
-                    return ext.ops.mlx_abi.sdpaMlxBf16(ctx.dev, &ctx.pipelines, enc, kern, qt, kt, vt, scratch, outs[outs.len - 1].outputTensor(), sc, caus, abi_order);
+            const out: *ArrayBox = if (has_mask_arr) blk_nax_mask: {
+                const mb = mb_raw.?;
+                const m_typed: *ArrayBox = if (mb.meta().dtype == .bool_ or mb.meta().dtype == .bfloat16 or mb.meta().dtype == .float32) blk_mt: {
+                    mb.retain();
+                    break :blk_mt mb;
+                } else (castBox(mb, .bfloat16) catch return -1);
+                defer m_typed.release();
+
+                // Stock MLX `steel_attention_nax.h` loads mask rows with unit inner stride (`kL` stride == 1).
+                // Materialize broadcast-along-SK, non-unit-inner-stride, or negative-stride masks to [B, HQ, SQ, SK].
+                const m_meta0 = m_typed.meta();
+                const m_nd0 = m_meta0.ndim;
+                var neg_stride = false;
+                for (0..m_nd0) |mi| {
+                    if (m_meta0.strides[mi] < 0) neg_stride = true;
                 }
+                const last_ok = m_nd0 >= 1 and m_meta0.shape[m_nd0 - 1] == @as(i32, @intCast(SK)) and m_meta0.strides[m_nd0 - 1] == 1 and !neg_stride;
+                const m_ready: *ArrayBox = if (last_ok) blk_mr: {
+                    m_typed.retain();
+                    break :blk_mr m_typed;
+                } else blk_mbc: {
+                    const target_4d = [_]c_int{ @intCast(B), @intCast(HQ), @intCast(SQ), @intCast(SK) };
+                    var bcast_arr = mlx_array_new();
+                    defer _ = mlx_array_free(bcast_arr);
+                    if (mlx_broadcast_to(&bcast_arr, arrFromBox(m_typed), &target_4d, 4, mlx_default_gpu_stream_new()) != 0) return -1;
+                    const bc_box = deviceBoxFromArr("sdpa_mask_bcast", bcast_arr) orelse return -1;
+                    break :blk_mbc ensureContiguousBox(bc_box) catch return -1;
+                };
+                defer m_ready.release();
+
+                const mt_gpu = m_ready.gpuTensor() catch return -1;
+                const m_nd = mt_gpu.ndim;
+                const m_sq: i64 = if (m_nd >= 2 and mt_gpu.shape[m_nd - 2] == @as(i32, @intCast(SQ))) mt_gpu.strides[m_nd - 2] else 0;
+                const m_sh: i64 = if (m_nd >= 3 and mt_gpu.shape[m_nd - 3] == @as(i32, @intCast(HQ))) mt_gpu.strides[m_nd - 3] else 0;
+                const m_sb: i64 = if (m_nd >= 4 and mt_gpu.shape[m_nd - 4] == @as(i32, @intCast(B))) mt_gpu.strides[m_nd - 4] else 0;
+                const m_strides = [3]i64{ m_sb, m_sh, m_sq };
+
+                const RunnerSdpaMlxMasked = struct {
+                    fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, kt: ext.Tensor, vt: ext.Tensor, m_t: ext.Tensor, ms: [3]i64, kern: ext.ops.SdpaMlxBf16Kernel, sc: f32, caus: bool) ext.Error!void {
+                        return ext.ops.mlx_abi.sdpaMlxBf16Masked(ctx.dev, &ctx.pipelines, enc, kern, qt, kt, vt, .{ null, null, null }, outs[0].outputTensor(), m_t, ms, sc, caus, abi_order);
+                    }
+                };
+                break :blk_nax_mask encodeOpAlloc1(&.{ qb, kb, vb, m_ready }, sdpa_spec, RunnerSdpaMlxMasked.run, .{
+                    (qb.gpuTensor() catch return -1),
+                    (kb.gpuTensor() catch return -1),
+                    (vb.gpuTensor() catch return -1),
+                    mt_gpu,
+                    m_strides,
+                    kernel,
+                    scale,
+                    is_causal,
+                }) catch return -1;
+            } else blk_unmasked: {
+                const RunnerSdpaMlx = struct {
+                    fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, kt: ext.Tensor, vt: ext.Tensor, kern: ext.ops.SdpaMlxBf16Kernel, sc: f32, caus: bool) ext.Error!void {
+                        const scratch: [3]?ext.Tensor = if (outs.len == 4) .{ outs[0].outputTensor(), outs[1].outputTensor(), outs[2].outputTensor() } else .{ null, null, null };
+                        return ext.ops.mlx_abi.sdpaMlxBf16(ctx.dev, &ctx.pipelines, enc, kern, qt, kt, vt, scratch, outs[outs.len - 1].outputTensor(), sc, caus, abi_order);
+                    }
+                };
+                const args = .{ (qb.gpuTensor() catch return -1), (kb.gpuTensor() catch return -1), (vb.gpuTensor() catch return -1), kernel, scale, is_causal };
+                const scr_opt = ext.ops.sdpaMlxBf16Scratch(kernel, B, HQ, SQ, D) catch return -1;
+                break :blk_unmasked if (scr_opt) |scr| blk_scr: {
+                    const outs = encodeOpAllocN(4, &.{ qb, kb, vb }, .{
+                        .{ .dims = scr[0].shape(), .dt = scr[0].dtype },
+                        .{ .dims = scr[1].shape(), .dt = scr[1].dtype },
+                        .{ .dims = scr[2].shape(), .dt = scr[2].dtype },
+                        sdpa_spec,
+                    }, RunnerSdpaMlx.run, args) catch return -1;
+                    outs[0].release();
+                    outs[1].release();
+                    outs[2].release();
+                    break :blk_scr outs[3];
+                } else encodeOpAlloc1(&.{ qb, kb, vb }, sdpa_spec, RunnerSdpaMlx.run, args) catch return -1;
             };
-            const args = .{ (qb.gpuTensor() catch return -1), (kb.gpuTensor() catch return -1), (vb.gpuTensor() catch return -1), kernel, scale, is_causal };
-            const scr_opt = ext.ops.sdpaMlxBf16Scratch(kernel, B, HQ, SQ, D) catch return -1;
-            const out: *ArrayBox = if (scr_opt) |scr| blk_scr: {
-                const outs = encodeOpAllocN(4, &.{ qb, kb, vb }, .{
-                    .{ .dims = scr[0].shape(), .dt = scr[0].dtype },
-                    .{ .dims = scr[1].shape(), .dt = scr[1].dtype },
-                    .{ .dims = scr[2].shape(), .dt = scr[2].dtype },
-                    sdpa_spec,
-                }, RunnerSdpaMlx.run, args) catch return -1;
-                outs[0].release();
-                outs[1].release();
-                outs[2].release();
-                break :blk_scr outs[3];
-            } else encodeOpAlloc1(&.{ qb, kb, vb }, sdpa_spec, RunnerSdpaMlx.run, args) catch return -1;
             defer out.release();
             if (qb_raw.meta().dtype != .bfloat16) {
                 const casted = castBox(out, qb_raw.meta().dtype) catch return -1;

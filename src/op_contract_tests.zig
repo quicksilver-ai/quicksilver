@@ -102,12 +102,15 @@ const CountingMock = struct {
     fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) Error!void {}
 
     fn kernelCompile(
-        _: *anyopaque,
-        _: hal.KernelLanguage,
-        _: []const u8,
+        dev: *anyopaque,
+        lang: hal.KernelLanguage,
+        src: []const u8,
         fn_name_z: [:0]const u8,
         math_mode: qs.types.MathMode,
     ) Error!hal.CompiledKernel {
+        _ = dev;
+        _ = lang;
+        _ = src;
         compile_calls += 1;
         last_compile_math_mode = math_mode;
         if (kernel_count >= MAX_KERNELS) return Error.OutOfMemory;
@@ -121,6 +124,17 @@ const CountingMock = struct {
             .static_tg_memory_bytes = null,
             .written_slots = 0,
         };
+    }
+
+    fn kernelCompileFc(
+        dev: *anyopaque,
+        lang: hal.KernelLanguage,
+        src: []const u8,
+        fn_name_z: [:0]const u8,
+        math_mode: qs.types.MathMode,
+        _: *const hal.FnConstants,
+    ) Error!hal.CompiledKernel {
+        return kernelCompile(dev, lang, src, fn_name_z, math_mode);
     }
 
     fn kernelRelease(_: *anyopaque) void {}
@@ -224,7 +238,7 @@ const CountingMock = struct {
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
             .kernelCompile = kernelCompile,
-            .kernelCompileFc = null,
+            .kernelCompileFc = kernelCompileFc,
             .kernelRelease = kernelRelease,
             .eventCreate = eventCreate,
             .eventRelease = eventRelease,
@@ -2393,12 +2407,19 @@ test "op_contract SDPA: denseSdpaBf16, denseSdpaMlx2PassBf16, flashSdpaPrefillBf
         try std.testing.expectError(Error.UnsupportedOperation, qs.mlx_nax_sdpa.fullSdpaMlxNax(dev_non_nax, &cache, &enc, q_iu, k_iu, v_iu, o_iu, 0.125, true, .fast_lossless));
         try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_sdpa.fullSdpaMlxNax(dev_nax, &cache, &enc, q_iu, k_iu, v_iu, q_iu, 0.125, true, .fast_lossless));
         try std.testing.expectError(Error.InvalidShape, qs.mlx_nax_sdpa.fullSdpaMlxNax(dev_nax, &cache, &enc, makeStridedTensor(0x10000, 0, &.{ 1, 8, 16, 64 }, &.{ 32768, 4096, 256, 2 }, .bfloat16), k_iu, v_iu, o_iu, 0.125, true, .fast_lossless));
+        const q80 = makeBufTensor(0x10000, 0, &.{ 1, 8, 16, 80 }, .bfloat16);
+        const k80 = makeBufTensor(0x20000, 0, &.{ 1, 2, 32, 80 }, .bfloat16);
+        const v80 = makeBufTensor(0x30000, 0, &.{ 1, 2, 32, 80 }, .bfloat16);
+        const o80 = makeBufTensor(0x40000, 0, &.{ 1, 8, 16, 80 }, .bfloat16);
+        try std.testing.expectError(Error.UnsupportedOperation, qs.mlx_nax_sdpa.fullSdpaMlxNax(dev_nax, &cache, &enc, q80, k80, v80, o80, 0.125, true, .fast_lossless));
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
         const q96 = makeBufTensor(0x10000, 0, &.{ 1, 8, 16, 96 }, .bfloat16);
         const k96 = makeBufTensor(0x20000, 0, &.{ 1, 2, 32, 96 }, .bfloat16);
         const v96 = makeBufTensor(0x30000, 0, &.{ 1, 2, 32, 96 }, .bfloat16);
         const o96 = makeBufTensor(0x40000, 0, &.{ 1, 8, 16, 96 }, .bfloat16);
-        try std.testing.expectError(Error.UnsupportedOperation, qs.mlx_nax_sdpa.fullSdpaMlxNax(dev_nax, &cache, &enc, q96, k96, v96, o96, 0.125, true, .fast_lossless));
-        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+        try qs.mlx_nax_sdpa.fullSdpaMlxNax(dev_nax, &cache, &enc, q96, k96, v96, o96, 0.125, true, .fast_lossless);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
         try qs.mlx_nax_sdpa.fullSdpaMlxNax(dev_nax, &cache, &enc, q_iu, k_iu, v_iu, o_iu, 0.125, true, .fast_lossless);
@@ -3658,19 +3679,37 @@ test "op_contract: #1302 sdpaMlxBf16Kernel, sdpaMlxBf16Scratch, and sdpaMlxBf16 
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .full_nax), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 12, 64, 256, true, false, true));
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .generic), qs.ops.sdpaMlxBf16Kernel(m4_max, 1, 16, 2, 12, 64, 256, true, false, true));
 
-    // SQ > 8 at D = 128, 96, 192, and causal SQ > SK.
+    // SQ > 8 at D = 128, 96, 192, unsupported head dims, and causal SQ > SK.
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .full_nax), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 12, 64, 128, true, false, false));
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .generic), qs.ops.sdpaMlxBf16Kernel(m4_max, 1, 16, 2, 12, 64, 128, true, false, false));
-    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .generic), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 12, 64, 96, true, false, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .full_nax), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 12, 64, 96, true, false, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .generic), qs.ops.sdpaMlxBf16Kernel(m4_max, 1, 16, 2, 12, 64, 96, true, false, false));
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 12, 64, 192, true, false, false));
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 16, 8, 128, true, false, false));
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .generic), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 16, 8, 128, true, false, true));
+    // Unsupported head dims fall back to .unfused on both full and vector paths (Stock use_fallback R2/R4).
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 8, 4, 16, 64, 32, false, false, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 8, 4, 1, 64, 80, false, false, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .generic), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 8, 4, 16, 64, 80, false, false, false));
 
-    // Array mask: unfused shapes still select .unfused; fused masked shapes return null (general masked path).
+    // Non-NAX D = 256 causal SQ >= 2048 rule (Stock use_fallback Branch B): SQ == SK -> fused, SQ != SK -> unfused.
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .generic), qs.ops.sdpaMlxBf16Kernel(m4_max, 1, 8, 4, 2048, 2048, 256, true, false, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m4_max, 1, 8, 4, 2048, 3071, 256, true, false, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m4_max, 1, 8, 4, 2048, 2048, 256, false, true, false));
+
+    // Array mask (#1358): Stock complete use_fallback rule allows NAX full attention at D=256 when
+    // SQ >= 1024 or (SQ >= 512 and B*HQ >= 8), and for D in {64, 96, 128} at SQ > 8.
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 12, 64, 256, false, true, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 8, 4, 511, 512, 256, false, true, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 4, 2, 512, 512, 256, false, true, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .full_nax), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 8, 4, 512, 512, 256, false, true, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .full_nax), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 8, 4, 700, 1723, 256, false, true, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .full_nax), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 8, 4, 2048, 3071, 256, false, true, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .full_nax), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 4, 2, 1024, 1024, 256, false, true, false));
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 6, 256, 256, false, true, false));
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, null), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 1, 64, 128, false, true, false));
-    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, null), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 12, 64, 128, false, true, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .full_nax), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 12, 64, 128, false, true, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, null), qs.ops.sdpaMlxBf16Kernel(m4_max, 1, 16, 2, 12, 64, 128, false, true, false));
 
     // Scratch sizing: 3 specs for .split_nax and .two_pass; null for .vector, .full_nax, .generic, .unfused.
     const sn_scr = (try qs.ops.sdpaMlxBf16Scratch(k_sn, 1, 16, 6, 256)).?;
@@ -3718,4 +3757,18 @@ test "op_contract: #1302 sdpaMlxBf16Kernel, sdpaMlxBf16Scratch, and sdpaMlxBf16 
     CountingMock.resetCounts();
     try qs.ops.mlx_abi.sdpaMlxBf16(dev_nax, &cache, &enc, .full_nax, q, k, v, no_scratch, o, 0.0625, true, .fast_lossless);
     try std.testing.expectEqual(@as(?qs.types.MathMode, .mlx_stock), CountingMock.last_compile_math_mode);
+
+    // Masked NAX full attention (#1358): dispatches steel_attention_dsplit with bool and bfloat16 masks,
+    // rejects non-.full_nax kernels.
+    const m_bool = makeBufTensor(0x50000, 0, &.{ 1, 1, 6, 64 }, .bool_);
+    const m_bf16 = makeBufTensor(0x60000, 0, &.{ 1, 1, 6, 64 }, .bfloat16);
+    CountingMock.resetCounts();
+    try qs.ops.mlx_abi.sdpaMlxBf16Masked(dev_nax, &cache, &enc, .full_nax, q, k, v, no_scratch, o, m_bool, .{ 0, 0, 64 }, 0.0625, false, .mlx);
+    try std.testing.expectEqual(@as(?qs.types.MathMode, .mlx_stock), CountingMock.last_compile_math_mode);
+    try std.testing.expectEqualStrings("steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbool", CountingMock.last_bound_name);
+    CountingMock.resetCounts();
+    try qs.ops.mlx_abi.sdpaMlxBf16Masked(dev_nax, &cache, &enc, .full_nax, q, k, v, no_scratch, o, m_bf16, .{ 0, 0, 64 }, 0.0625, false, .mlx);
+    try std.testing.expectEqual(@as(?qs.types.MathMode, .mlx_stock), CountingMock.last_compile_math_mode);
+    try std.testing.expectEqualStrings("steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbfloat16", CountingMock.last_bound_name);
+    try std.testing.expectError(Error.UnsupportedOperation, qs.ops.mlx_abi.sdpaMlxBf16Masked(dev_nax, &cache, &enc, .vector, q, k, v, no_scratch, o, m_bool, .{ 0, 0, 64 }, 0.0625, false, .mlx));
 }

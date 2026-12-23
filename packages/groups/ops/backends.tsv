@@ -12,3 +12,4 @@ kernels/qs_mlx_steel_gemm_f32.metal	metal	mlx_safe
 kernels/qs_mlx_steel_gemm_f32_nax.metal	metal	mlx_safe
 kernels/qs_mlx_steel_gemm_splitk_f32_nax.metal	metal	mlx_safe
 kernels/qs_mlx_gemv_f32.metal	metal	mlx_safe
+kernels/qs_mlx_steel_attention_nax_bf16.metal	metal	mlx_safe
