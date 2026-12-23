@@ -6911,8 +6911,13 @@ pub fn resetSdpaStockUnavailableCounts() void {
     for (&g_sdpa_stock_unavailable_counts) |*c| c.store(0, .monotonic);
 }
 
-fn recordUnavailableSdpaChoice(choice: StockSdpaChoice, fallback: ?SdpaMlxBf16Kernel) SdpaMlxBf16MapResult {
+/// Records that Stock MLX chose `choice` on a path where that kernel is not yet available.
+pub fn recordSdpaStockUnavailable(choice: StockSdpaChoice) void {
     _ = g_sdpa_stock_unavailable_counts[@intFromEnum(choice)].fetchAdd(1, .monotonic);
+}
+
+fn recordUnavailableSdpaChoice(choice: StockSdpaChoice, fallback: ?SdpaMlxBf16Kernel) SdpaMlxBf16MapResult {
+    recordSdpaStockUnavailable(choice);
     return .{ .unavailable = .{ .mlx_choice = choice, .fallback = fallback } };
 }
 

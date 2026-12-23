@@ -1,6 +1,7 @@
-# License: MIT (Copyright Apple Inc.); see NOTICE.
-# Wheel SHA-256: a9d7fdb8586e99280ab25e3d9b978a00951f8147e8f23e2cec54c85bbd299fb7
+# Stock MLX 0.33.0 Metal files extracted verbatim from the pinned mlx-metal wheel.
 # Wheel pin (scripts/ci/pins.tsv): https://files.pythonhosted.org/packages/ca/61/cf1053951a27d0026b634f4ad46b860ff082404c44836e24a6af7ea80d0e/mlx_metal-0.33.0-py3-none-macosx_26_0_arm64.whl
+# Wheel SHA-256: a9d7fdb8586e99280ab25e3d9b978a00951f8147e8f23e2cec54c85bbd299fb7
+# License: MIT (Copyright Apple Inc.); see NOTICE.
 ec70ca7b8330eaf43786cdbeba2b816440611341c2ea48cfdef55ae8e4d358b1  jit/utils_preamble.metal
 036a586af92b869a94f0b67e54590abf935e87f99290db46daed86cd8941e429  mlx/backend/metal/kernels/arg_reduce.metal
 4c35ea2798a2335502865247aee878149fc9ada0d7e84c05d771baef0c7fcc60  mlx/backend/metal/kernels/atomic.h
@@ -37,7 +38,11 @@ b2e04e377fdad1d645581f9beeaf9cbb06d1ad32926161e06cbc15240caf12bf  mlx/backend/me
 329033fce3428009e52d4b380da074c1c3899472b33aeeaa443d83e093795d1f  mlx/backend/metal/kernels/sdpa_vector.h
 cb233fe42a7358f5f658c9a1ef52cd2ee9dd3786ddfad01793a976d58f4d4051  mlx/backend/metal/kernels/softmax.h
 d19231c66973edc3944f12529d1cc393029e7f7262b914907c710ef9dbcb39e2  mlx/backend/metal/kernels/softmax.metal
+67722214ff487ec95df675e2f135ccd7fbe639b6eb6ab98b14bcefa58d66ba95  mlx/backend/metal/kernels/steel/attn/attn.h
+6c5261ceae4a38808b2cc5d247f598a6d353f5b7411cbe0856de703dbe98c495  mlx/backend/metal/kernels/steel/attn/kernels/steel_attention.h
 4c8d4c7b8126cfcf24e4c0867fc2213c3f66fef78849acc2372a07795f864baf  mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h
+e435f413d71d44ca4ad72a59d192046be77388f63936179c58882286f4cc5dab  mlx/backend/metal/kernels/steel/attn/loader.h
+6f22866c76a1f15cf27681d3a8700f3419412a954d00e0810c87f7dac82ddeab  mlx/backend/metal/kernels/steel/attn/mma.h
 fb10bcae44095e9fed5c81213d03527dd5fe5ac11be11ec7784bd357c6f317ec  mlx/backend/metal/kernels/steel/attn/nax.h
 f03c6ed73d7298fa69b75a49e7eec54954b6fafd59530a1f175934215412ed80  mlx/backend/metal/kernels/steel/attn/params.h
 6479114663c5923a7ee2f9fc1cf9d5e99e680d47d793251749989056a8a63141  mlx/backend/metal/kernels/steel/attn/transforms.h
@@ -70,4 +75,3 @@ d4c36298145d1c5617a94f07dbfabf6ac932afe2fd7ea0c9291f1fb385c5404a  mlx/backend/me
 fb952a2c30a6d0cd01f6c61e852cc15e426b286475de8ff139bb65b8d9001c8c  mlx/backend/metal/kernels/unary.h
 a0c07cf52aa5c35fa865b8f057727fc2518cffc695ba2a49b44366218bbc7681  mlx/backend/metal/kernels/unary_ops.h
 e40473c36e2f2e7ba250b29e8dbbe3c150ce207379e57a2818e916b343e9f2cf  mlx/backend/metal/kernels/utils.h
-# Stock MLX 0.33.0 Metal files extracted verbatim from the pinned mlx-metal wheel.
