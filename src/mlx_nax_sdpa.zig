@@ -610,7 +610,10 @@ fn dispatchFullSdpaNaxMetal(
     return fullSdpaMlxNaxImpl(dev, cache, enc, val.ticket(), d, q, k, v, o, scale, is_causal, val.dims.ql_off, order, caller);
 }
 
-pub fn fullSdpaMlxNaxWithMaskCaller(
+/// Stock MLX 0.33.0 NAX full self-attention (`steel_attention_nax` for `D in {64, 96, 128}`,
+/// `steel_attention_dsplit` for `D == 256`), with optional bool/bfloat16 array mask.
+/// Always dispatches the vendored Stock MLX kernel (no D=96 special case).
+pub fn fullSdpaMlxNaxStockCaller(
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
@@ -622,12 +625,8 @@ pub fn fullSdpaMlxNaxWithMaskCaller(
     mask_strides: [3]i64,
     scale: f32,
     is_causal: bool,
-    order: MathOrder,
     caller: MathCaller,
 ) Error!void {
-    if (mask_opt == null and !(q.ndim == 4 and q.shape[3] == 96)) {
-        return fullSdpaMlxNaxWithCaller(dev, cache, enc, q, k, v, o, scale, is_causal, order, caller);
-    }
     if (mask_opt) |m| {
         if (m.ndim == 0 or m.strides[m.ndim - 1] != 1) return Error.InvalidShape;
     }
@@ -1063,8 +1062,8 @@ pub const mlx_abi = struct {
     pub fn fullSdpaMlxNax(dev: Device, cache: *PipelineCache, enc: *Encoder, q: Tensor, k: Tensor, v: Tensor, o: Tensor, scale: f32, is_causal: bool, order: MathOrder) Error!void {
         return fullSdpaMlxNaxWithCaller(dev, cache, enc, q, k, v, o, scale, is_causal, order, .mlx_abi);
     }
-    pub fn fullSdpaMlxNaxWithMask(dev: Device, cache: *PipelineCache, enc: *Encoder, q: Tensor, k: Tensor, v: Tensor, o: Tensor, mask_opt: ?Tensor, mask_strides: [3]i64, scale: f32, is_causal: bool, order: MathOrder) Error!void {
-        return fullSdpaMlxNaxWithMaskCaller(dev, cache, enc, q, k, v, o, mask_opt, mask_strides, scale, is_causal, order, .mlx_abi);
+    pub fn fullSdpaMlxNaxStock(dev: Device, cache: *PipelineCache, enc: *Encoder, q: Tensor, k: Tensor, v: Tensor, o: Tensor, mask_opt: ?Tensor, mask_strides: [3]i64, scale: f32, is_causal: bool) Error!void {
+        return fullSdpaMlxNaxStockCaller(dev, cache, enc, q, k, v, o, mask_opt, mask_strides, scale, is_causal, .mlx_abi);
     }
     pub fn splitSdpaMlxNax(dev: Device, cache: *PipelineCache, enc: *Encoder, q: Tensor, k: Tensor, v: Tensor, partials: Tensor, sums: Tensor, maxs: Tensor, o: Tensor, scale: f32, is_causal: bool, order: MathOrder) Error!void {
         return splitSdpaMlxNaxWithCaller(dev, cache, enc, q, k, v, partials, sums, maxs, o, scale, is_causal, order, .mlx_abi);

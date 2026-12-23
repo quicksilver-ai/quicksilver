@@ -1779,6 +1779,7 @@ fn expectSdpaOwnerMatchesMlx(
         .two_pass => .metal_two_pass,
         .vector => .metal_vector,
         .full_nax => .metal_full_nax,
+        .full_nax_stock => .metal_full_nax_stock,
         .generic => .metal_generic,
     };
     const q = try case.input("q", .bfloat16, &.{ B, HQ, SQ, D }, .{ .layout = LS.fromContract(C, .q, route0) });
@@ -1798,6 +1799,7 @@ fn expectSdpaOwnerMatchesMlx(
             .two_pass => .metal_two_pass,
             .vector => .metal_vector,
             .full_nax => .metal_full_nax,
+            .full_nax_stock => .metal_full_nax_stock,
             .generic => .metal_generic,
         };
         var scratch: [3]?qs.Tensor = .{ null, null, null };
@@ -1883,12 +1885,12 @@ test "gpu: #562 #1302 ops.sdpaMlxBf16 covers every fused branch and non-NAX rout
         try case.finish();
     }
 
-    // 6. Full NAX on Apple10 / generic on non-NAX (D=96), and generic on every GPU (D=80).
+    // 6. Stock NAX on Apple10 / generic on non-NAX (D=96), and generic on every GPU (D=80).
     {
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0562_0008 });
         defer case.deinit();
         const d = try case.dims(.{ .B = 2, .HQ = 8, .HKV = 4, .SQ = 12, .SK = 64 });
-        const want_tag: std.meta.Tag(qs.ops.SdpaMlxBf16Kernel) = if (ctx.dev.info.supportsNax()) .full_nax else .generic;
+        const want_tag: std.meta.Tag(qs.ops.SdpaMlxBf16Kernel) = if (ctx.dev.info.supportsNax()) .full_nax_stock else .generic;
         try expectSdpaOwnerMatchesMlx(&ctx, s, &case, d.B, d.HQ, d.HKV, d.SQ, d.SK, 96, &both, want_tag);
         try case.finish();
     }
@@ -2046,7 +2048,7 @@ test "gpu: #1358 masked BF16 NAX SDPA (D=256 bool/bf16 + D=128/96/64) bit-exact 
         const hq: u32 = c.hkv * 2;
         const is_causal = (c.mask_kind == .causal);
         const has_mask = (c.mask_kind != .none and c.mask_kind != .causal);
-        try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .full_nax), qs.ops.sdpaMlxBf16Kernel(ctx.dev.info, 1, hq, c.hkv, c.sq, c.sk, c.d, is_causal, has_mask, false));
+        try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .full_nax_stock), qs.ops.sdpaMlxBf16Kernel(ctx.dev.info, 1, hq, c.hkv, c.sq, c.sk, c.d, is_causal, has_mask, false));
 
         var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = 0x1358_0001 + @as(u64, @intCast(ci)) });
         defer case.deinit();
