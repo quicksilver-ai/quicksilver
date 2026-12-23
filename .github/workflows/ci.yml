@@ -472,7 +472,9 @@ jobs:
         run: |
           zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true -Dprecompile-metal=false --prefix "$RUNNER_TEMP/qs-jit"
           zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true
+          zig build precompile-metallibs -Doptimize=ReleaseFast -Dprecompile-metal=true
           bash scripts/abi/oracle.sh "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle"
+          scripts/ci/run-test scripts/check-bf16-fptrunc-air.py --metallibs-dir zig-out/precompiled_metallibs --stock-metallib "$RUNNER_TEMP/oracle/lib/mlx.metallib"
           python3 -I bindings/mlx/tools/gen_api.py "$RUNNER_TEMP/oracle" --check
           python3 -I bindings/mlx/tools/unexported.py --check
           python3 scripts/abi/dtype-rules.py "$RUNNER_TEMP/oracle"

@@ -232,7 +232,7 @@ kernel void qs_fill_bf16(
     constant QsElemParams& p [[buffer(1)]],
     uint tid                 [[thread_position_in_grid]]) {
     if (tid >= p.count) return;
-    out[tid] = bfloat16_t(p.val_f);
+    ((device ushort*)out)[tid] = qs_f32_to_bf16_mlx_qnan_bits(p.val_f);
 }
 
 kernel void qs_fill_u32(
@@ -258,15 +258,14 @@ kernel void qs_fill_bf16_vec8(
     const size_t base = size_t(tid) * 8ul;
     const size_t cnt = size_t(p.count);
     if (base >= cnt) return;
-    const bfloat16_t bv = bfloat16_t(p.val_f);
+    const ushort raw16 = qs_f32_to_bf16_mlx_qnan_bits(p.val_f);
     if (base + 8ul <= cnt && ((reinterpret_cast<ulong>(out) & 15ul) == 0ul)) {
-        const ushort raw16 = as_type<ushort>(bv);
         const uint packed = uint(raw16) | (uint(raw16) << 16u);
         *(device uint4*)(out + base) = uint4(packed);
     } else {
         const size_t lim = min(8ul, cnt - base);
         for (size_t i = 0ul; i < lim; ++i) {
-            out[base + i] = bv;
+            ((device ushort*)out)[base + i] = raw16;
         }
     }
 }
@@ -505,7 +504,7 @@ kernel void qs_cast_i32_to_bf16(
     constant QsElemParams& p [[buffer(2)]],
     uint tid                 [[thread_position_in_grid]]) {
     if (tid >= p.count) return;
-    dst[tid] = bfloat16_t(float(src[tid]));
+    dst[tid] = bfloat16_t(src[tid]);
 }
 
 kernel void qs_cast_bf16_to_i32(
