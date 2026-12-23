@@ -5963,7 +5963,7 @@ pub fn elemBundle(fn_name_z: [:0]const u8, order: root.types.MathOrder, caller: 
 
 pub fn elemBundleForTest(fn_name_z: [:0]const u8) ext.Error!ext.KernelBundle {
     if (comptime !@import("builtin").is_test) @compileError("elemBundleForTest is test-only");
-    return elemBundle(fn_name_z, abi_order, .native);
+    return elemBundle(fn_name_z, abi_order, abi_caller);
 }
 
 fn getElemPso(dev: ext.Device, cache: *ext.PipelineCache, fn_name_z: [:0]const u8) ext.Error!ext.Pipeline {
