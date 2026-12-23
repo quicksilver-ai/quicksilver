@@ -482,7 +482,7 @@ jobs:
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:macos-gpu --event "${{ github.event_name }}"
 
   build-and-test-macos:
-    needs: [ci-plan, route, seed-mlx-wheel, macos-cpu, macos-gpu]
+    needs: [ci-plan, route, seed-mlx-wheel, macos-cpu, macos-gpu, pr-fast-gate, route-package-graph, package-graph]
     if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     timeout-minutes: 5
     runs-on: ubuntu-24.04
@@ -496,6 +496,10 @@ jobs:
           RES_SEED: ${{ needs.seed-mlx-wheel.result }}
           RES_CPU: ${{ needs.macos-cpu.result }}
           RES_GPU: ${{ needs.macos-gpu.result }}
+          RES_FAST_GATE: ${{ needs.pr-fast-gate.result }}
+          RUN_E_CHECKS: ${{ needs.pr-fast-gate.outputs.run_e_checks }}
+          RES_ROUTE_PKG: ${{ needs.route-package-graph.result }}
+          RES_PKG_GRAPH: ${{ needs.package-graph.result }}
         run: |
           failed=0
           echo "  ci-plan: ${RES_PLAN:-missing} (event=${EVENT_NAME}, run_builds=${RUN_BUILDS:-missing})"
@@ -522,8 +526,49 @@ jobs:
             if [ "$RUN_BUILDS" = "true" ] && [ "$res" != "success" ]; then
               echo "::error::macOS CI part '${name}' did not succeed (result=${res:-missing})"
               failed=1
-            elif [ "$RUN_BUILDS" = "false" ] && [ "$res" != "skipped" ] && [ "$res" != "success" ]; then
+            elif [ "$RUN_BUILDS" = "false" ] && [ "$res" != "skipped" ]; then
               echo "::error::Docs-skipped macOS CI part '${name}' had unexpected result (result=${res:-missing})"
+              failed=1
+            fi
+          done
+          echo "  pr-fast-gate: event=${EVENT_NAME:-missing} result=${RES_FAST_GATE:-missing} run_e_checks=${RUN_E_CHECKS:-missing}"
+          expect_pkg_graph=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ "$RES_FAST_GATE" != "success" ]; then
+              echo "::error::PR prerequisite pr-fast-gate did not succeed (result=${RES_FAST_GATE:-missing})"
+              failed=1
+            fi
+            if [ "$RUN_E_CHECKS" = "true" ] || [ "$RUN_E_CHECKS" = "false" ]; then
+              expect_pkg_graph="$RUN_E_CHECKS"
+            else
+              echo "::error::Invalid pr-fast-gate run_e_checks flag (${RUN_E_CHECKS:-missing})"
+              failed=1
+            fi
+          else
+            if [ "$RES_FAST_GATE" != "skipped" ]; then
+              echo "::error::Non-PR event '${EVENT_NAME}' expected pr-fast-gate skipped (result=${RES_FAST_GATE:-missing})"
+              failed=1
+            fi
+            expect_pkg_graph="true"
+          fi
+          for entry in \
+            "route-package-graph:${RES_ROUTE_PKG}" \
+            "package-graph:${RES_PKG_GRAPH}"; do
+            name="${entry%%:*}"
+            res="${entry#*:}"
+            echo "  ${name}: expect_pkg_graph=${expect_pkg_graph:-missing} result=${res:-missing}"
+            if [ "$expect_pkg_graph" = "true" ]; then
+              if [ "$res" != "success" ]; then
+                echo "::error::Package-graph CI part '${name}' did not succeed (result=${res:-missing})"
+                failed=1
+              fi
+            elif [ "$expect_pkg_graph" = "false" ]; then
+              if [ "$res" != "skipped" ]; then
+                echo "::error::Skipped package-graph CI part '${name}' had unexpected result (result=${res:-missing})"
+                failed=1
+              fi
+            else
+              echo "::error::Cannot verify '${name}' without valid trigger state (result=${res:-missing})"
               failed=1
             fi
           done
