@@ -227,6 +227,28 @@ pub const DeviceInfo = struct {
         if (self.backend != .metal) return null;
         return capability.appleChipFamily(self.observation);
     }
+
+    /// Single-owner Apple GPU architecture generation delegating strictly to
+    /// `capability.archGen`. Returns `0` when absent/malformed or on non-Metal backends.
+    pub fn gpuArchGen(self: DeviceInfo) u32 {
+        if (self.backend != .metal) return 0;
+        var obs = self.observation;
+        if (obs.archNameSlice().len == 0 and self.arch_name_len > 0) {
+            obs.setArchName(self.archName());
+        }
+        return capability.archGen(obs);
+    }
+
+    /// Single-owner Apple GPU architecture suffix delegating strictly to
+    /// `capability.archSuffix` (`'g'` base, `'p'` phone, `'s'` Max, `'d'` Ultra, `0` unknown/PV).
+    pub fn gpuArchSuffix(self: DeviceInfo) u8 {
+        if (self.backend != .metal) return 0;
+        var obs = self.observation;
+        if (obs.archNameSlice().len == 0 and self.arch_name_len > 0) {
+            obs.setArchName(self.archName());
+        }
+        return capability.archSuffix(obs);
+    }
 };
 
 pub const CompiledKernel = struct {

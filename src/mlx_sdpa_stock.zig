@@ -1,13 +1,14 @@
-//! Vendored Stock MLX 0.33.0 SDPA Decision Owner & Float16/Float32 Metal Dispatchers
+//! Vendored Stock MLX 0.33.0 Float16/Float32 SDPA Kernel Mapping & Metal Dispatchers
 //! (`#1345 PR 2`, `#1356`, `#1369`, `#579`).
 //!
 //! Architecture (two strict layers):
-//!   Layer 1 — Pure 1:1 port of Apple MLX 0.33.0 `scaled_dot_product_attention.cpp`
-//!     (`visibleKeys`, `stockSdpa2PassBlocks`, `stockUseNaxSplit`, `stockUseSplit`,
-//!      `stockHasFusedKernel`, `stockUseFallback`, `chooseStockSdpa`).
-//!     Covers `float16`, `bfloat16`, and `float32` uniformly with zero device-probing side effects.
-//!   Layer 2 — Quicksilver `op_contract`-validated Metal dispatchers mapping `StockSdpaChoice`
-//!     onto the verbatim vendored Stock MLX 0.33.0 kernels in `packages/mlx_stock_metal/`:
+//!   Layer 1 — Single-owner Stock MLX 0.33.0 decision functions in `ops.zig` (`#1374`):
+//!     `ops.has_fused_kernel`, `ops.use_split`, `ops.use_nax_split`, `ops.use_fallback`,
+//!     `ops.stockSdpaVisibleKeys`, `ops.stockSdpaChoice`, and `mlx_nax_sdpa.mlxSdpa2PassBlocks`.
+//!     This module NEVER duplicates Layer-1 routing logic.
+//!   Layer 2 — This module maps `ops.StockSdpaChoice` to `float16`/`float32` launch parameters
+//!     (`planStockSdpaF16F32`) and dispatches through `op_contract`-validated Metal pipelines
+//!     compiled from verbatim vendored Stock MLX 0.33.0 headers in `packages/mlx_stock_metal/`:
 //!       - `sdpa_vector.h` (`sdpa_vector`, `sdpa_vector_2pass_1`, `sdpa_vector_2pass_1_gqa`,
 //!         `sdpa_vector_2pass_2`, `sdpa_split_reduce`)
 //!       - `steel/attn/kernels/steel_attention_nax.h` (`attention_nax`, `attention_nax_dsplit`,
@@ -23,6 +24,7 @@ const types = @import("types.zig");
 const device = @import("device.zig");
 const encoder = @import("encoder.zig");
 const ops = @import("ops.zig");
+const mlx_nax_sdpa = @import("mlx_nax_sdpa.zig");
 const metal_units = @import("metal_units");
 
 const Error = types.Error;
@@ -35,32 +37,10 @@ const Encoder = encoder.Encoder;
 const ceilDiv = types.ceilDiv;
 
 // ══════════════════════════════════════════════════════════════════════════════
-// Layer 1: Pure Stock MLX 0.33.0 Decision Functions
+// Layer 2 Mapping: ops.StockSdpaChoice -> Float16/Float32 Launch Parameters
 // ══════════════════════════════════════════════════════════════════════════════
 
-pub const StockSdpaCall = struct {
-    dtype: types.DType,
-    B: u32,
-    HQ: u32,
-    HKV: u32,
-    SQ: u32,
-    SK: u32,
-    D: u32,
-    is_causal: bool,
-    has_arr_mask: bool,
-    has_sinks: bool,
-    window_size: i32,
-    force_fused: bool,
-    supports_nax: bool,
-    /// Stock MLX `env::enable_tf32()` default (`mlx/utils.h:193`) is `true`.
-    enable_tf32: bool = true,
-    /// Apple Silicon generation (`13` = M1, `14` = M2, `15` = M3, `16` = M4, `17` = M5; `0` = unknown/PV).
-    arch_gen: u32,
-    /// Trailing letter of `MTLDevice.architecture.name` (`'g'` base, `'p'` Pro, `'s'` Max, `'d'` Ultra, `0` unknown/PV).
-    arch_size: u8,
-};
-
-pub const StockSdpaChoice = union(enum) {
+pub const StockSdpaF16F32Plan = union(enum) {
     refuse_force_fused,
     unfused,
     split_nax: struct {
@@ -103,233 +83,160 @@ pub const StockSdpaChoice = union(enum) {
     },
 };
 
-/// Upper bound on the number of keys one query reads (`scaled_dot_product_attention.cpp:694-700`).
-pub fn visibleKeys(sk: u32, sq: u32, window_size: i32, csl: bool) u32 {
-    if (window_size <= 0) return sk;
-    const w: u64 = @intCast(window_size);
-    const span: u64 = if (csl) w else 2 * w;
-    const vis: u64 = span + @as(u64, sq) - 1;
-    return @intCast(@min(@as(u64, sk), vis));
-}
-
-/// Exact Stock MLX 0.33.0 2-pass block count (`scaled_dot_product_attention.cpp:840-867`).
-/// Keys strictly on `arch_size` (`d.get_architecture().back()`: `'s'` Max, `'d'` Ultra, else default)
-/// and `n_keys = visibleKeys(SK, SQ, window_size, csl)`.
-pub fn stockSdpa2PassBlocks(arch_size: u8, n_simds: u32, n_keys: u32) u32 {
-    if (arch_size == 's') {
-        if (n_keys > 1024 and n_simds > 4) {
-            if (n_keys <= 8192) return 128;
-            if (n_keys <= 32768) return 256;
-            if (n_keys <= 65536) return 512;
-            return 1024;
-        }
-        return 64;
-    } else if (arch_size == 'd') {
-        if (n_simds <= 2 and n_keys > 8192) return 256;
-        if (n_simds >= 6) {
-            if (n_keys >= 16384 and n_keys < 65536) return 512;
-            if (n_keys >= 65536) return 1024;
-        }
-        return 128;
-    } else {
-        return if (n_simds >= 4) 64 else 32;
-    }
-}
-
-/// Exact Stock MLX 0.33.0 `use_nax_split` (`scaled_dot_product_attention.cpp:38-41`).
-pub fn stockUseNaxSplit(call: StockSdpaCall) bool {
-    return call.supports_nax and (call.D % 32 == 0) and (call.enable_tf32 or call.dtype != .float32);
-}
-
-fn supportsFullHeadDim(D: u32) bool {
-    return D == 64 or D == 72 or D == 80 or D == 96 or D == 128 or D == 192 or D == 256;
-}
-
-fn supportsVectorHeadDim(D: u32) bool {
-    return D == 64 or D == 96 or D == 128 or D == 192 or D == 256;
-}
-
-/// Exact Stock MLX 0.33.0 `use_split` (`scaled_dot_product_attention.cpp:44-63`).
-pub fn stockUseSplit(call: StockSdpaCall) bool {
-    if (call.HKV == 0 or (call.HQ % call.HKV) != 0) return false;
-    if (!supportsFullHeadDim(call.D)) return false;
-    if (call.SQ == 0 or call.SQ > 8) return false;
-    const gqa: u64 = call.HQ / call.HKV;
-    const rows: u64 = @as(u64, call.SQ) * gqa;
-    if (rows <= 32 or rows > 128) return false;
-    if (!(stockUseNaxSplit(call) or call.HKV > 1)) return false;
-    if (call.SK < 128) return false;
-    if (call.has_arr_mask or call.has_sinks or call.window_size > 0) return false;
-    return true;
-}
-
-/// Exact Stock MLX 0.33.0 `has_fused_kernel` (`scaled_dot_product_attention.cpp:1185-1315`, `D_q == D_v <= 256`).
-pub fn stockHasFusedKernel(call: StockSdpaCall) bool {
-    if (call.B == 0 or call.HQ == 0 or call.HKV == 0 or call.SQ == 0 or call.SK == 0) return false;
-    if ((call.HQ % call.HKV) != 0) return false;
-    if (call.dtype != .float16 and call.dtype != .bfloat16 and call.dtype != .float32) return false;
-    const has_mask = call.is_causal or call.has_arr_mask;
-    if (call.SQ > 8) {
-        if (!supportsFullHeadDim(call.D)) return false;
-        if (has_mask and !call.has_arr_mask and !(call.SQ <= call.SK and call.is_causal)) return false;
-        return true;
-    } else {
-        if (!supportsVectorHeadDim(call.D)) return false;
-        if (call.SQ > call.SK) return false;
-        const gqa: u64 = call.HQ / call.HKV;
-        const rows: u64 = @as(u64, call.SQ) * gqa;
-        if (!stockUseSplit(call) and rows > 32) return false;
-        return true;
-    }
-}
-
-/// Exact Stock MLX 0.33.0 `ScaledDotProductAttention::use_fallback` (`scaled_dot_product_attention.cpp:1680-1778`).
-pub fn stockUseFallback(call: StockSdpaCall) bool {
-    const has_fused = stockHasFusedKernel(call);
-    if (call.force_fused) return false;
-    if (!has_fused) return true;
-
-    const nax_dtype_ok = call.supports_nax and (call.enable_tf32 or call.dtype != .float32);
-    const bh: u64 = @as(u64, call.B) * @as(u64, call.HQ);
-
-    if (nax_dtype_ok and call.D == 256 and (call.is_causal or call.has_arr_mask)) {
-        if (call.SQ >= 1024) return false;
-        if ((call.dtype == .float16 or call.dtype == .bfloat16) and call.SQ >= 512 and bh >= 8) {
-            return false;
-        }
+/// Maps the single-owner Layer-1 `ops.stockSdpaChoice` (`#1374`) to concrete `float16`/`float32`
+/// Stock MLX 0.33.0 tile/block launch parameters.
+pub fn planStockSdpaF16F32(
+    info: device.DeviceInfo,
+    shape: ops.StockSdpaShape,
+    is_causal: bool,
+    has_arr_mask: bool,
+    has_sinks: bool,
+    window_size: i32,
+    force_fused: bool,
+    enable_tf32: bool,
+) StockSdpaF16F32Plan {
+    const has_mask = is_causal or has_arr_mask;
+    const has_fused = ops.has_fused_kernel(
+        info,
+        shape,
+        has_mask,
+        has_arr_mask,
+        is_causal,
+        has_sinks,
+        window_size,
+        false,
+        enable_tf32,
+    );
+    if (force_fused and !has_fused) return .refuse_force_fused;
+    if (shape.B == 0 or shape.H == 0 or shape.kvH == 0 or shape.qL == 0 or shape.kL == 0 or (shape.H % shape.kvH) != 0) {
+        return .unfused;
     }
 
-    if (!call.supports_nax and (call.dtype == .float16 or call.dtype == .bfloat16) and
-        call.is_causal and call.D == 256 and call.SQ >= 2048 and call.SQ == call.SK)
-    {
-        return false;
-    }
+    const choice = ops.stockSdpaChoice(
+        info,
+        shape,
+        has_mask,
+        has_arr_mask,
+        is_causal,
+        has_sinks,
+        window_size,
+        false,
+        force_fused,
+        enable_tf32,
+    );
 
-    if (call.SQ > 8) {
-        return call.D == 192 or call.D == 256;
-    }
-    const gqa: u64 = call.HQ / call.HKV;
-    const rows: u64 = @as(u64, call.SQ) * gqa;
-    if (rows > 32 and rows <= 128) return false;
-    return call.D == 192;
-}
+    const gqa: u32 = shape.H / shape.kvH;
+    const arch_gen = info.gpuArchGen();
+    const arch_size = info.gpuArchSuffix();
 
-/// Complete Layer-1 Stock MLX 0.33.0 SDPA route choice (`scaled_dot_product_attention.cpp`).
-pub fn chooseStockSdpa(call: StockSdpaCall) StockSdpaChoice {
-    const has_fused = stockHasFusedKernel(call);
-    if (call.force_fused and !has_fused) return .refuse_force_fused;
-    if (stockUseFallback(call)) return .unfused;
-
-    const gqa: u32 = call.HQ / call.HKV;
-
-    // 1. Split attention (`SQ <= 8`, `32 < SQ * gqa <= 128`, unmasked/no-sinks/no-window, `SK >= 128`).
-    if (stockUseSplit(call)) {
-        const nax = stockUseNaxSplit(call);
-        var bq: u32 = if (nax) 16 else 32;
-        var bk: u32 = 32;
-        var wm: u32 = if (nax) 1 else 4;
-        var wn: u32 = if (nax) (if (call.D == 256) 2 else 1) else (if (call.D >= 128) 2 else 1);
-        var target_tgs: u32 = if (nax) 320 else 160;
-
-        if (!nax and call.D == 256) {
-            const before_m3 = call.arch_gen != 0 and call.arch_gen < 15;
-            const ultra = call.arch_size == 'd';
-            if (call.dtype == .float32) {
-                bk = 16;
-            } else if (@as(u64, gqa) * @as(u64, call.SQ) <= 48 and call.SK >= 8192) {
-                bq = 48;
-                wm = 6;
-                wn = if (before_m3 and call.dtype == .bfloat16) 2 else 1;
-                target_tgs = if (before_m3 and ultra) 320 else 160;
-            } else if (call.SK >= 1024 and !(before_m3 and ultra)) {
-                bk = 16;
-            }
-        }
-        if (call.arch_size == 'g' or call.arch_size == 'p') {
-            target_tgs /= 2;
-        }
-
-        const row_groups: u32 = ceilDiv(gqa * call.SQ, bq);
-        const nk: u32 = ceilDiv(call.SK, bk);
-        const current_tgs: u32 = @max(@as(u32, 1), call.B * call.HKV * row_groups);
-        const blocks0: u32 = @max(@as(u32, 1), target_tgs / current_tgs);
-        const split_blocks: u32 = ceilDiv(nk, blocks0);
-        const blocks: u32 = ceilDiv(nk, split_blocks);
-
-        if (nax) {
-            return .{ .split_nax = .{
+    return switch (choice) {
+        .unfused, .full_blocked_d512 => .unfused,
+        .split_nax => blk_sn: {
+            const bq: u32 = 16;
+            const bk: u32 = 32;
+            const wn: u32 = if (shape.D == 256) 2 else 1;
+            var target_tgs: u32 = 320;
+            if (arch_size == 'g' or arch_size == 'p') target_tgs /= 2;
+            const row_groups: u32 = ceilDiv(gqa * shape.qL, bq);
+            const nk: u32 = ceilDiv(shape.kL, bk);
+            const current_tgs: u32 = @max(@as(u32, 1), shape.B * shape.kvH * row_groups);
+            const blocks0: u32 = @max(@as(u32, 1), target_tgs / current_tgs);
+            const split_blocks: u32 = ceilDiv(nk, blocks0);
+            const blocks: u32 = ceilDiv(nk, split_blocks);
+            break :blk_sn .{ .split_nax = .{
                 .blocks = blocks,
                 .split_blocks = split_blocks,
                 .row_groups = row_groups,
                 .bk = bk,
                 .wn = wn,
             } };
-        }
-        return .{ .split_steel = .{
-            .blocks = blocks,
-            .split_blocks = split_blocks,
-            .row_groups = row_groups,
-            .bq = bq,
-            .bk = bk,
-            .wm = wm,
-            .wn = wn,
-        } };
-    }
-
-    // 2. Vector attention (`SQ <= 8`, `SQ * gqa <= 32`, `SQ <= SK`).
-    if (call.SQ <= 8) {
-        const csl = call.is_causal and call.SQ > 1;
-        const n_keys = visibleKeys(call.SK, call.SQ, call.window_size, csl);
-        const n_simds: u32 = gqa * call.SQ;
-        const blocks = stockSdpa2PassBlocks(call.arch_size, n_simds, n_keys);
-        const use_2pass = (((call.arch_size == 'd' or call.arch_size == 's') and n_keys >= 1024) or
-            (call.HKV < call.HQ and n_keys >= 4096));
-        if (use_2pass) {
-            const gqa_dims = (gqa == 8 and (call.D == 64 or call.D == 128)) or
-                ((gqa == 12 or gqa == 16) and call.D == 128);
-            const use_gqa_p1 = !call.has_arr_mask and !call.has_sinks and call.window_size <= 0 and
-                call.SQ == 1 and call.SK >= 8192 and gqa_dims;
-            return .{ .vector_2pass = .{
+        },
+        .split_metal => blk_sm: {
+            var bq: u32 = 32;
+            var bk: u32 = 32;
+            var wm: u32 = 4;
+            var wn: u32 = if (shape.D >= 128) 2 else 1;
+            var target_tgs: u32 = 160;
+            if (shape.D == 256) {
+                const before_m3 = arch_gen != 0 and arch_gen < 15;
+                const ultra = arch_size == 'd';
+                if (shape.dtype == .float32) {
+                    bk = 16;
+                } else if (@as(u64, gqa) * @as(u64, shape.qL) <= 48 and shape.kL >= 8192) {
+                    bq = 48;
+                    wm = 6;
+                    wn = if (before_m3 and shape.dtype == .bfloat16) 2 else 1;
+                    target_tgs = if (before_m3 and ultra) 320 else 160;
+                } else if (shape.kL >= 1024 and !(before_m3 and ultra)) {
+                    bk = 16;
+                }
+            }
+            if (arch_size == 'g' or arch_size == 'p') target_tgs /= 2;
+            const row_groups: u32 = ceilDiv(gqa * shape.qL, bq);
+            const nk: u32 = ceilDiv(shape.kL, bk);
+            const current_tgs: u32 = @max(@as(u32, 1), shape.B * shape.kvH * row_groups);
+            const blocks0: u32 = @max(@as(u32, 1), target_tgs / current_tgs);
+            const split_blocks: u32 = ceilDiv(nk, blocks0);
+            const blocks: u32 = ceilDiv(nk, split_blocks);
+            break :blk_sm .{ .split_steel = .{
+                .blocks = blocks,
+                .split_blocks = split_blocks,
+                .row_groups = row_groups,
+                .bq = bq,
+                .bk = bk,
+                .wm = wm,
+                .wn = wn,
+            } };
+        },
+        .vector_2pass => blk_v2: {
+            const csl = is_causal and shape.qL > 1;
+            const n_keys = ops.stockSdpaVisibleKeys(shape.kL, shape.qL, window_size, csl);
+            const blocks = mlx_nax_sdpa.mlxSdpa2PassBlocks(info, gqa, shape.qL, n_keys);
+            const gqa_dims = (gqa == 8 and (shape.D == 64 or shape.D == 128)) or
+                ((gqa == 12 or gqa == 16) and shape.D == 128);
+            const use_gqa_p1 = !has_arr_mask and !has_sinks and window_size <= 0 and
+                shape.qL == 1 and shape.kL >= 8192 and gqa_dims;
+            break :blk_v2 .{ .vector_2pass = .{
                 .csl = csl,
                 .blocks = blocks,
                 .use_gqa_p1 = use_gqa_p1,
             } };
-        }
-        return .{ .vector_1pass = .{
-            .csl = csl,
-            .fallback_2pass_blocks = blocks,
-        } };
-    }
-
-    // 3. Full attention (`SQ > 8`).
-    // `scaled_dot_product_attention.cpp:450-452`: NAX for D in {64, 96, 128, 256} when `enable_tf32 || dtype != f32`.
-    if (call.supports_nax and
-        (call.D == 64 or call.D == 96 or call.D == 128 or call.D == 256) and
-        (call.enable_tf32 or call.dtype != .float32))
-    {
-        const dsplit = (call.D == 256);
-        return .{ .full_nax = .{
-            .bq = 64,
-            .bk = 32,
-            .wm = 4,
-            .wn = if (dsplit) 2 else 1,
-            .dsplit = dsplit,
-        } };
-    }
-
-    // Non-NAX Steel full attention (`scaled_dot_product_attention.cpp:547-556`).
-    const bk: u32 = if (call.D == 256 and call.dtype != .float32 and call.arch_size == 'd')
-        32
-    else if (call.D < 128)
-        32
-    else
-        16;
-    return .{ .full_steel = .{
-        .bq = 32,
-        .bk = bk,
-        .wm = 4,
-        .wn = if (call.D == 256) 2 else 1,
-    } };
+        },
+        .vector => blk_v1: {
+            const csl = is_causal and shape.qL > 1;
+            const n_keys = ops.stockSdpaVisibleKeys(shape.kL, shape.qL, window_size, csl);
+            const blocks = mlx_nax_sdpa.mlxSdpa2PassBlocks(info, gqa, shape.qL, n_keys);
+            break :blk_v1 .{ .vector_1pass = .{
+                .csl = csl,
+                .fallback_2pass_blocks = blocks,
+            } };
+        },
+        .full_nax => blk_fn: {
+            if (shape.D == 512) break :blk_fn .unfused;
+            const dsplit = (shape.D == 256);
+            break :blk_fn .{ .full_nax = .{
+                .bq = 64,
+                .bk = 32,
+                .wm = 4,
+                .wn = if (dsplit) 2 else 1,
+                .dsplit = dsplit,
+            } };
+        },
+        .full_steel, .full_nax_pad96 => blk_fs: {
+            const bk: u32 = if (shape.D == 256 and shape.dtype != .float32 and arch_size == 'd')
+                32
+            else if (shape.D < 128)
+                32
+            else
+                16;
+            break :blk_fs .{ .full_steel = .{
+                .bq = 32,
+                .bk = bk,
+                .wm = 4,
+                .wn = if (shape.D == 256) 2 else 1,
+            } };
+        },
+    };
 }
 
 // ══════════════════════════════════════════════════════════════════════════════

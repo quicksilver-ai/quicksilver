@@ -3966,6 +3966,74 @@ test "gpu: #1190 PR C softmax NaN and +-inf exact (ops.softmaxAxis small/tree an
     }
 }
 
+test "gpu: #1328 bf16 zero-fptrunc reduce minmax (small & tree) payload NaN, signed zero, subnormal" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    const LS = test_operands.LayoutSpec;
+
+    inline for (.{ .{ 16, .small }, .{ 64, .tree } }) |cfg| {
+        const cols: usize = cfg[0];
+        const route = cfg[1];
+        const rows: usize = 6;
+        var host: [rows * cols]u16 = undefined;
+        for (0..cols) |c| {
+            // row 0: payload NaN 0x7fc5 among ordinary values
+            host[0 * cols + c] = if (c == cols / 2) 0x7fc5 else 0x3fc0;
+            // row 1: -qNaN 0xffc0 among ordinary values
+            host[1 * cols + c] = if (c == cols / 2) 0xffc0 else 0xbfc0;
+            // row 2: +0.0 first then -0.0 -> Stock MLX tie-break keeps first arg: max=+0.0, min=+0.0;
+            //        (row 5 tests all -0.0; order.{max,min}_axis.* parity rows verify both +-0 orders vs Stock).
+            host[2 * cols + c] = if (c == 0) 0x0000 else 0x8000;
+            // row 3: subnormals 0x8001, 0x0001 + min normal 0x0080 -> max = 0x0080, min = 0x8000 (FTZ -0.0) or 0x8001
+            host[3 * cols + c] = if (c == 0) 0x8001 else if (c == cols / 2) 0x0080 else 0x0001;
+            // row 4: ordinary [-1.5, +1.5]
+            host[4 * cols + c] = if ((c & 1) == 0) 0xbfc0 else 0x3fc0;
+            // row 5: all -0.0
+            host[5 * cols + c] = 0x8000;
+        }
+
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1328_0300 + cols });
+        defer case.deinit();
+        const d = try case.dims(.{ .R = @as(i32, @intCast(rows)), .C = @as(i32, @intCast(cols)) });
+        const src = try case.input("src", .bfloat16, &.{ d.R, d.C }, .{
+            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .src, route),
+            .set = .{ .literal_u16 = &host },
+        });
+        const out_max = try case.output("out_max", .bfloat16, &.{d.R}, .{
+            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, route),
+        });
+        const out_min = try case.output("out_min", .bfloat16, &.{d.R}, .{
+            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, route),
+        });
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src.tensor, out_max.tensor, 1, .max, .fast_lossless);
+        try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src.tensor, out_min.tensor, 1, .min, .fast_lossless);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const got_max = try out_max.logical(u16);
+        const got_min = try out_min.logical(u16);
+        // NaN rows produce NaN (bit-exact vs Stock MLX is verified in bf16_edge.reduce.{max,min}.* parity rows).
+        try std.testing.expect((got_max[0] & 0x7fff) > 0x7f80);
+        try std.testing.expect((got_min[0] & 0x7fff) > 0x7f80);
+        try std.testing.expect((got_max[1] & 0x7fff) > 0x7f80);
+        try std.testing.expect((got_min[1] & 0x7fff) > 0x7f80);
+        try std.testing.expectEqual(@as(u16, 0x0000), got_max[2]);
+        try std.testing.expectEqual(@as(u16, 0x0000), got_min[2]);
+        try std.testing.expectEqual(@as(u16, 0x0080), got_max[3]);
+        try std.testing.expect(got_min[3] == 0x8000 or got_min[3] == 0x8001);
+        try std.testing.expectEqual(@as(u16, 0x3fc0), got_max[4]);
+        try std.testing.expectEqual(@as(u16, 0xbfc0), got_min[4]);
+        try std.testing.expectEqual(@as(u16, 0x8000), got_max[5]);
+        try std.testing.expectEqual(@as(u16, 0x8000), got_min[5]);
+        try out_max.expectEqual(u16, got_max);
+        try out_min.expectEqual(u16, got_min);
+        try case.finish();
+    }
+}
+
 test "gpu: #1356 f16 mlx_fast_rope zero-cast single-dispatch (stock MLX rope.metal)" {
     if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
     const m = qs.mlx;

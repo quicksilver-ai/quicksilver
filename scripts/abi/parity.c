@@ -499,6 +499,73 @@ static mlx_array in_special(const row *r,int k) {
     free(data);
     return a;
 }
+// All 65,536 16-bit patterns (0x0000..0xFFFF) for exhaustive float16 / bfloat16 unary parity.
+static mlx_array in_all16(const row *r,int k) {
+    (void)k;
+    note_input(r,r->dt);
+    assert((r->dt==MLX_FLOAT16 || r->dt==MLX_BFLOAT16) && r->rank==1 && r->dims[0]==65536);
+    uint16_t *data=malloc(65536*sizeof(uint16_t));
+    for(uint32_t i=0;i<65536;i++) data[i]=(uint16_t)i;
+    mlx_array a=mlx_array_new_data(data,r->dims,1,r->dt);
+    free(data);
+    return a;
+}
+static void f_round_all16(const row *r) {
+    static const int decs[3]={0,1,-1};
+    mlx_array x=in_all16(r,0);
+    RUN(mlx_round(&y,x,decs[r->param],s));
+    release(x);
+}
+static void f_round_decimals(const row *r) {
+    mlx_array x=in(r,0);
+    RUN(mlx_round(&y,x,r->param,s));
+    release(x);
+}
+static void run_strided_unary_op(const row *r,mlx_array v) {
+    switch(r->param){
+        case 0: RUN(mlx_sigmoid(&y,v,s)); break;
+        case 1: RUN(mlx_exp(&y,v,s)); break;
+        case 2: RUN(mlx_tanh(&y,v,s)); break;
+        case 3: RUN(mlx_log1p(&y,v,s)); break;
+        default: exit(3);
+    }
+}
+static void f_unary_strided_1d(const row *r) {
+    note_input(r,r->dt);
+    mlx_array base=make_with(r->dt,r->dims,1,r->seeds[0],signed_value);
+    mlx_array v=mlx_array_new();
+    OK(mlx_slice(&v,base,(int[]){0},1,r->dims,1,(int[]){2},1,s));
+    release(base);
+    run_strided_unary_op(r,v);
+    release(v);
+}
+static void f_unary_strided_2d(const row *r) {
+    note_input(r,r->dt);
+    mlx_array base=make_with(r->dt,r->dims,2,r->seeds[0],signed_value);
+    mlx_array v=mlx_array_new();
+    OK(mlx_transpose(&v,base,s));
+    release(base);
+    run_strided_unary_op(r,v);
+    release(v);
+}
+static void f_unary_strided_3d(const row *r) {
+    note_input(r,r->dt);
+    mlx_array base=make_with(r->dt,r->dims,3,r->seeds[0],signed_value);
+    mlx_array v=mlx_array_new();
+    OK(mlx_transpose_axes(&v,base,(int[]){2,0,1},3,s));
+    release(base);
+    run_strided_unary_op(r,v);
+    release(v);
+}
+static void f_unary_strided_4d(const row *r) {
+    note_input(r,r->dt);
+    mlx_array base=make_with(r->dt,r->dims,4,r->seeds[0],signed_value);
+    mlx_array v=mlx_array_new();
+    OK(mlx_transpose_axes(&v,base,(int[]){2,0,3,1},4,s));
+    release(base);
+    run_strided_unary_op(r,v);
+    release(v);
+}
 X_FORM(f_zeros_like,mlx_zeros_like(&y,x,s))
 X_FORM(f_zeros_like_dtype,mlx_zeros_like_dtype(&y,x,(mlx_dtype)r->param,s))
 X_FORM(f_ones_like,mlx_ones_like(&y,x,s))
@@ -1002,6 +1069,80 @@ static void f_order_cummax(const row *r) {
     RUN(mlx_cummax_axis(&y,x,1,rev,incl,s));
     release(x);
 }
+// #1328 bf16 edge inputs: +0, -0, +min_subnormal, -min_subnormal, +max_subnormal,
+// +0.5, -0.5, +1.5, -1.5, +100.0, -100.0, +inf, -inf, +qNaN, -qNaN, +payload qNaN (0x7fc5).
+static const uint16_t bf16_edge16[16]={
+    0x0000u,0x8000u,0x0001u,0x8001u,0x007fu,0x3f00u,0xbf00u,0x3fc0u,
+    0xbfc0u,0x42c8u,0xc2c8u,0x7f80u,0xff80u,0x7fc0u,0xffc0u,0x7fc5u};
+static float bf16_edge_f32(uint16_t bits) {
+    uint32_t u=(uint32_t)bits<<16;
+    float f;
+    memcpy(&f,&u,4);
+    return f;
+}
+static void f_bf16_edge_fill(const row *r) {
+    static const uint16_t vals[4]={0x3fc0u,0x8000u,0x0000u,0x7fc0u};
+    note_input(r,r->dt);
+    mlx_array v=mlx_array_new_float(bf16_edge_f32(vals[r->param]));
+    RUN(mlx_full(&y,r->dims,r->rank,v,r->dt,s));
+    release(v);
+}
+static void f_bf16_edge_cast_i32(const row *r) {
+    static const int32_t vals[20]={
+        0,-1,1,255,256,257,258,259,-257,-258,65535,65536,
+        16777215,16777216,2147483647,(-2147483647-1),1073741823,-1073741823,
+        1077936129,-1077936129};
+    note_input(r,r->dt);
+    int n=r->dims[0];
+    int32_t *buf=malloc((size_t)n*sizeof(int32_t));
+    for(int i=0;i<n;i++) buf[i]=vals[i%20];
+    mlx_array x=mlx_array_new_data(buf,r->dims,1,MLX_INT32);
+    free(buf);
+    RUN(mlx_astype(&y,x,MLX_BFLOAT16,s));
+    release(x);
+}
+static void f_bf16_edge_binary(const row *r) {
+    note_input(r,r->dt);
+    int n=r->dims[0];
+    uint16_t *ab=malloc((size_t)n*sizeof(uint16_t)),*bb=malloc((size_t)n*sizeof(uint16_t));
+    for(int i=0;i<n;i++){
+        if(n<16){ ab[i]=bf16_edge16[(i*3+1)%16]; bb[i]=bf16_edge16[(i*5+2)%16]; }
+        else { ab[i]=bf16_edge16[(i/16)%16]; bb[i]=bf16_edge16[i%16]; }
+    }
+    mlx_array a=mlx_array_new_data(ab,r->dims,1,MLX_BFLOAT16);
+    mlx_array b=mlx_array_new_data(bb,r->dims,1,MLX_BFLOAT16);
+    free(ab); free(bb);
+    if(r->param==0) RUN(mlx_add(&y,a,b,s));
+    else RUN(mlx_multiply(&y,a,b,s));
+    release(a); release(b);
+}
+static void f_bf16_edge_reduce(const row *r) {
+    note_input(r,r->dt);
+    size_t outer=(size_t)r->dims[0],R=(size_t)r->dims[1];
+    uint16_t *buf=malloc(outer*R*sizeof(uint16_t));
+    for(size_t o=0;o<outer;o++){
+        for(size_t k=0;k<R;k++){
+            size_t slot=o%8;
+            uint16_t v;
+            switch(slot){
+                case 0: v=bf16_edge16[(k%6)+5]; break; // ordinary finite (+0.5..-100)
+                case 1: v=(k&1)?0x0001u:0x007fu; break; // positive subnormals
+                case 2: v=(k&1)?0x8001u:0x0001u; break; // signed subnormals
+                case 3: v=0x8000u; break; // all -0.0
+                case 4: v=(k==R/2)?0x0000u:0x8000u; break; // -0.0 + +0.0
+                case 5: v=(k==R/3)?0x7fc5u:0x3fc0u; break; // +payload qNaN 0x7fc5
+                case 6: v=(k==R/2)?0xffc0u:0xbfc0u; break; // -qNaN 0xffc0
+                default: v=(k==0)?0xff80u:((k==R-1)?0x7f80u:bf16_edge16[(k%4)+5]); break; // +-inf + finite
+            }
+            buf[o*R+k]=v;
+        }
+    }
+    mlx_array x=mlx_array_new_data(buf,r->dims,2,MLX_BFLOAT16);
+    free(buf);
+    if(r->param==2) RUN(mlx_max_axis(&y,x,1,false,s));
+    else RUN(mlx_min_axis(&y,x,1,false,s));
+    release(x);
+}
 static mlx_array make_order_argmax_in(const row *r) {
     note_input(r,r->dt);
     int rows=r->dims[0],cols=r->dims[1];
@@ -1392,21 +1533,48 @@ static mlx_array make_f32_mixed(const int *dims,int rank,int seed) {
     free(data);
     return x;
 }
-// a: (1,B,M,K) seeds[0]; w: (1,1,param=N,K) seeds[1], shared by the batch, used transposed. f32 gemv_wide.
-static void f_matmul_f32_wide(const row *r) {
+// Host f16 values in +-[0.5, 2) with full mantissas.
+static mlx_array make_f16_mixed(const int *dims,int rank,int seed) {
+    size_t n=1;
+    for(int i=0;i<rank;i++) n*=(size_t)dims[i];
+    uint16_t *data=malloc(n*sizeof(uint16_t));
+    uint32_t v=(uint32_t)seed*2654435761u+1u;
+    for(size_t i=0;i<n;i++) { v=v*1664525u+1013904223u; data[i]=(uint16_t)(((v>>31)<<15)|(0x3800u+((v>>16)&0x7ffu))); }
+    mlx_array x=mlx_array_new_data(data,dims,rank,MLX_FLOAT16);
+    free(data);
+    return x;
+}
+static mlx_array make_mixed_float(mlx_dtype dt,const int *dims,int rank,int seed) {
+    if(dt==MLX_FLOAT32) return make_f32_mixed(dims,rank,seed);
+    if(dt==MLX_BFLOAT16) return make_bf16_mixed(dims,rank,seed);
+    return make_f16_mixed(dims,rank,seed);
+}
+// a: (1,B,M,K) seeds[0]; w: (1,1,param=N,K) seeds[1], shared by the batch, used transposed. gemv_wide.
+static void f_matmul_wide(const row *r) {
     int adims[4]={1,r->dims[0],r->dims[1],r->dims[2]},wdims[4]={1,1,r->param,r->dims[2]};
     note_input(r,r->dt);
-    mlx_array a=make_f32_mixed(adims,4,r->seeds[0]),w=make_f32_mixed(wdims,4,r->seeds[1]),wt=mlx_array_new();
+    mlx_array a=make_mixed_float(r->dt,adims,4,r->seeds[0]),w=make_mixed_float(r->dt,wdims,4,r->seeds[1]),wt=mlx_array_new();
     OK(mlx_transpose_axes(&wt,w,(int[]){0,1,3,2},4,s));
     RUN(mlx_matmul(&y,a,wt,s));
     release(a); release(w); release(wt);
 }
-// shape: BxMxKxN, full-mantissa f32 inputs.
-// param: 0=nn, 1=nt, 2=tn, 3=tt, 4=nn shared-B fold, 5=nt shared-B fold, 6=nt shared-B with a inner-stride-2 slice.
-static void f_matmul_f32_mn(const row *r) {
+// shape: BxMxKxN, mixed-sign inputs.
+// param: 0=nn, 1=nt, 2=tn, 3=tt, 4=nn shared-B fold, 5=nt shared-B fold, 6=nt shared-B with a inner-stride-2 slice,
+//        7=nn and 8=nt with batch axes (B,1) by (1,3), 9=addmm (2.5, 0.5) of 8 with c (3,1,N).
+static void f_matmul_mn(const row *r) {
     int B=r->dims[0], M=r->dims[1], K=r->dims[2], N=r->dims[3], p=r->param;
     int ta=(p==2||p==3), tb=(p==1||p==3||p==5||p==6), shared_b=(p==4||p==5||p==6), stride2_a=(p==6);
     note_input(r,r->dt);
+    if(p>=7) {
+        int nt=(p!=7);
+        mlx_array x=make_mixed_float(r->dt,(int[]){B,1,M,K},4,r->seeds[0]), z=make_mixed_float(r->dt,(int[]){1,3,nt?N:K,nt?K:N},4,r->seeds[1]);
+        mlx_array c=make_mixed_float(r->dt,(int[]){3,1,N},3,r->seeds[1]), zt=mlx_array_new();
+        if(nt) OK(mlx_transpose_axes(&zt,z,(int[]){0,1,3,2},4,s));
+        if(p==9) RUN(mlx_addmm(&y,c,x,zt,2.5f,0.5f,s));
+        else RUN(mlx_matmul(&y,x,nt?zt:z,s));
+        release(x); release(z); release(c); release(zt);
+        return;
+    }
     int rank=(B>1||shared_b)?3:2;
     int adims[3], bdims[3];
     if(rank==2) {
@@ -1416,7 +1584,7 @@ static void f_matmul_f32_mn(const row *r) {
         adims[0]=B; adims[1]=ta?K:M; adims[2]=ta?M:(stride2_a?2*K:K);
         bdims[0]=shared_b?1:B; bdims[1]=tb?N:K; bdims[2]=tb?K:N;
     }
-    mlx_array a_raw=make_f32_mixed(adims,rank,r->seeds[0]), b_raw=make_f32_mixed(bdims,rank,r->seeds[1]);
+    mlx_array a_raw=make_mixed_float(r->dt,adims,rank,r->seeds[0]), b_raw=make_mixed_float(r->dt,bdims,rank,r->seeds[1]);
     mlx_array a=a_raw, b=b_raw, at=mlx_array_new(), bt=mlx_array_new();
     int ax2[2]={1,0}, ax3[3]={0,2,1};
     const int *ax=(rank==2)?ax2:ax3;
@@ -1445,13 +1613,13 @@ static void f_addmm(const row *r) {
     RUN(mlx_addmm(&y,a,a,b,1,1,s));
     release(a); release(b);
 }
-// shape: MxK (rank 2), BxMxK (rank 3), or B0xB1xMxK (rank 4), full-mantissa f32 inputs.
+// shape: MxK (rank 2), BxMxK (rank 3), or B0xB1xMxK (rank 4), mixed-sign inputs.
 // param = N * 1000 + trans_mode * 100 + bias_kind * 10 + ab_kind:
 //   trans_mode: 0=nn, 1=nt, 2=tn, 3=tt, 4=nt shared-B, 5=nn shared-B, 6=nt stride2-a, 7=nt offset4-a,
 //               8=nt 2D-b with last-token sliced rank-3 a (ops.cpp:6211 reshape), 9=nt 2D-b (rank 4)
 //   bias_kind:  0=(N,), 1=(M,N), 2=(1,), 3=(M,1), 4=(B,M,N), 5=(B,1,N) [or (B1,1,N) for rank 4], 6=(N,M)^T
 //   ab_kind:    0=(1,1), 1=(2.5,0.5), 2=(1,0), 3=(0,0.75), 4=(-1.25,-0.5), 5=(0,1)
-static void f_addmm_f32(const row *r) {
+static void f_addmm_mn(const row *r) {
     int rank=r->rank;
     int B0=(rank==4)?r->dims[0]:1;
     int B=(rank==4)?r->dims[1]:((rank==3)?r->dims[0]:1);
@@ -1477,8 +1645,8 @@ static void f_addmm_f32(const row *r) {
         if(b_2d) { bdims[0]=tb?N:K; bdims[1]=tb?K:N; }
         else { bdims[0]=shared_b?1:B0; bdims[1]=shared_b?1:B; bdims[2]=tb?N:K; bdims[3]=tb?K:N; }
     }
-    mlx_array a_raw=make_f32_mixed(adims,rank,r->seeds[0]);
-    mlx_array b_raw=make_f32_mixed(bdims,b_rank,r->seeds[1]);
+    mlx_array a_raw=make_mixed_float(r->dt,adims,rank,r->seeds[0]);
+    mlx_array b_raw=make_mixed_float(r->dt,bdims,b_rank,r->seeds[1]);
     mlx_array a=a_raw, b=b_raw, at=mlx_array_new(), bt=mlx_array_new();
     int ax2[2]={1,0}, ax3[3]={0,2,1}, ax4[4]={0,1,3,2};
     const int *ax=(rank==2)?ax2:((rank==3)?ax3:ax4);
@@ -1508,17 +1676,17 @@ static void f_addmm_f32(const row *r) {
         b=bt;
     }
     mlx_array c_raw=mlx_array_new(), ct=mlx_array_new(), c;
-    if(bk==0) { int cd[1]={N}; c_raw=make_f32_mixed(cd,1,r->seeds[2]); c=c_raw; }
-    else if(bk==1) { int cd[2]={M,N}; c_raw=make_f32_mixed(cd,2,r->seeds[2]); c=c_raw; }
-    else if(bk==2) { int cd[1]={1}; c_raw=make_f32_mixed(cd,1,r->seeds[2]); c=c_raw; }
-    else if(bk==3) { int cd[2]={M,1}; c_raw=make_f32_mixed(cd,2,r->seeds[2]); c=c_raw; }
-    else if(bk==4) { int cd[3]={B,M,N}; c_raw=make_f32_mixed(cd,3,r->seeds[2]); c=c_raw; }
-    else if(bk==5) { int cd[3]={B,1,N}; c_raw=make_f32_mixed(cd,3,r->seeds[2]); c=c_raw; }
-    else { int cd[2]={N,M}; c_raw=make_f32_mixed(cd,2,r->seeds[2]); OK(mlx_transpose_axes(&ct,c_raw,ax2,2,s)); c=ct; }
+    if(bk==0) { int cd[1]={N}; c_raw=make_mixed_float(r->dt,cd,1,r->seeds[2]); c=c_raw; }
+    else if(bk==1) { int cd[2]={M,N}; c_raw=make_mixed_float(r->dt,cd,2,r->seeds[2]); c=c_raw; }
+    else if(bk==2) { int cd[1]={1}; c_raw=make_mixed_float(r->dt,cd,1,r->seeds[2]); c=c_raw; }
+    else if(bk==3) { int cd[2]={M,1}; c_raw=make_mixed_float(r->dt,cd,2,r->seeds[2]); c=c_raw; }
+    else if(bk==4) { int cd[3]={B,M,N}; c_raw=make_mixed_float(r->dt,cd,3,r->seeds[2]); c=c_raw; }
+    else if(bk==5) { int cd[3]={B,1,N}; c_raw=make_mixed_float(r->dt,cd,3,r->seeds[2]); c=c_raw; }
+    else { int cd[2]={N,M}; c_raw=make_mixed_float(r->dt,cd,2,r->seeds[2]); OK(mlx_transpose_axes(&ct,c_raw,ax2,2,s)); c=ct; }
     RUN(mlx_addmm(&y,c,a,b,alpha,beta,s));
     release(a_raw); release(b_raw); release(at); release(bt); release(c_raw); release(ct);
 }
-static void f_addmm_f32_refusal(const row *r) {
+static void f_addmm_refusal(const row *r) {
     int M=r->dims[0], K=r->dims[1], N=r->param;
     note_input(r,r->dt);
     mlx_array a=make_f32_mixed(r->dims,2,r->seeds[0]);
@@ -1527,6 +1695,134 @@ static void f_addmm_f32_refusal(const row *r) {
     mlx_array c=make_f32_mixed(cdims,3,r->seeds[2]);
     REFUSAL(mlx_addmm(&y,c,a,b,1.f,1.f,s));
     release(a); release(b); release(c);
+}
+// 1-D operand mlx_matmul parity (#1337): shape = BxMxKxN.
+// param: 0=[M,K]@[K], 1=[K]@[K,N], 2=[K]@[K]->0D, 3=[B,M,K]@[K], 4=[K]@[B,K,N],
+//        5=[K,M]^T@[K], 6=[K]@[N,K]^T, 7=[M,K]@b[::2], 8=a[::2]@[K,N].
+static void f_matmul_1d(const row *r) {
+    int B=r->dims[0], M=r->dims[1], K=r->dims[2], N=r->dims[3], p=r->param;
+    note_input(r,r->dt);
+    mlx_array a_raw=mlx_array_new(), b_raw=mlx_array_new(), a_v=mlx_array_new(), b_v=mlx_array_new();
+    mlx_array a=mlx_array_new(), b=mlx_array_new();
+    if(p==0) {
+        a_raw=make_mixed_float(r->dt,(int[]){M,K},2,r->seeds[0]);
+        b_raw=make_mixed_float(r->dt,(int[]){K},1,r->seeds[1]);
+        a=a_raw; b=b_raw;
+    } else if(p==1) {
+        a_raw=make_mixed_float(r->dt,(int[]){K},1,r->seeds[0]);
+        b_raw=make_mixed_float(r->dt,(int[]){K,N},2,r->seeds[1]);
+        a=a_raw; b=b_raw;
+    } else if(p==2) {
+        a_raw=make_mixed_float(r->dt,(int[]){K},1,r->seeds[0]);
+        b_raw=make_mixed_float(r->dt,(int[]){K},1,r->seeds[1]);
+        a=a_raw; b=b_raw;
+    } else if(p==3) {
+        a_raw=make_mixed_float(r->dt,(int[]){B,M,K},3,r->seeds[0]);
+        b_raw=make_mixed_float(r->dt,(int[]){K},1,r->seeds[1]);
+        a=a_raw; b=b_raw;
+    } else if(p==4) {
+        a_raw=make_mixed_float(r->dt,(int[]){K},1,r->seeds[0]);
+        b_raw=make_mixed_float(r->dt,(int[]){B,K,N},3,r->seeds[1]);
+        a=a_raw; b=b_raw;
+    } else if(p==5) {
+        a_raw=make_mixed_float(r->dt,(int[]){K,M},2,r->seeds[0]);
+        b_raw=make_mixed_float(r->dt,(int[]){K},1,r->seeds[1]);
+        OK(mlx_transpose(&a_v,a_raw,s));
+        a=a_v; b=b_raw;
+    } else if(p==6) {
+        a_raw=make_mixed_float(r->dt,(int[]){K},1,r->seeds[0]);
+        b_raw=make_mixed_float(r->dt,(int[]){N,K},2,r->seeds[1]);
+        OK(mlx_transpose(&b_v,b_raw,s));
+        a=a_raw; b=b_v;
+    } else if(p==7) {
+        a_raw=make_mixed_float(r->dt,(int[]){M,K},2,r->seeds[0]);
+        b_raw=make_mixed_float(r->dt,(int[]){2*K},1,r->seeds[1]);
+        OK(mlx_slice(&b_v,b_raw,(int[]){0},1,(int[]){2*K},1,(int[]){2},1,s));
+        a=a_raw; b=b_v;
+    } else {
+        a_raw=make_mixed_float(r->dt,(int[]){2*K},1,r->seeds[0]);
+        b_raw=make_mixed_float(r->dt,(int[]){K,N},2,r->seeds[1]);
+        OK(mlx_slice(&a_v,a_raw,(int[]){0},1,(int[]){2*K},1,(int[]){2},1,s));
+        a=a_v; b=b_raw;
+    }
+    RUN(mlx_matmul(&y,a,b,s));
+    release(a_raw); release(b_raw); release(a_v); release(b_v);
+}
+// 1-D operand mlx_addmm parity (#1337): shape = BxMxKxN.
+// param: 0=c[M]+a[M,K]@b[K] (1,1), 1=c[M]+a[M,K]@b[K] (0.75,-1.25), 2=c[N]+a[K]@b[K,N] (0.75,-1.25),
+//        3=c[]+a[K]@b[K]->0D (0.75,-1.25), 4=c[B,M]+a[B,M,K]@b[K] (0.75,-1.25),
+//        5=c[B,N]+a[K]@b[B,K,N] (0.75,-1.25), 6=c[1]+a[M,K]@b[K] (0.75,-1.25),
+//        7=c[N]+a[K]@b[N,K]^T (0.75,-1.25), 8=c[M](f32)+a[M,K](bf16)@b[K](bf16),
+//        9=c[M]+a[M,K]@b[K] (1.0,0.0), 10=c[1]+a[B,M,K]@b[K] (0.75,-1.25).
+static void f_addmm_1d(const row *r) {
+    int B=r->dims[0], M=r->dims[1], K=r->dims[2], N=r->dims[3], p=r->param;
+    note_input(r,r->dt);
+    float alpha=(p==0||p==9)?1.0f:0.75f;
+    float beta=(p==0)?1.0f:(p==9?0.0f:-1.25f);
+    mlx_array a_raw=mlx_array_new(), b_raw=mlx_array_new(), b_v=mlx_array_new(), c=mlx_array_new();
+    mlx_array a=mlx_array_new(), b=mlx_array_new();
+    if(p==0||p==1||p==6||p==8||p==9) {
+        mlx_dtype ab_dt=(p==8)?MLX_BFLOAT16:r->dt;
+        a_raw=make_mixed_float(ab_dt,(int[]){M,K},2,r->seeds[0]);
+        b_raw=make_mixed_float(ab_dt,(int[]){K},1,r->seeds[1]);
+        if(p==6) c=make_mixed_float(r->dt,(int[]){1},1,r->seeds[2]);
+        else c=make_mixed_float(r->dt,(int[]){M},1,r->seeds[2]);
+        a=a_raw; b=b_raw;
+    } else if(p==2) {
+        a_raw=make_mixed_float(r->dt,(int[]){K},1,r->seeds[0]);
+        b_raw=make_mixed_float(r->dt,(int[]){K,N},2,r->seeds[1]);
+        c=make_mixed_float(r->dt,(int[]){N},1,r->seeds[2]);
+        a=a_raw; b=b_raw;
+    } else if(p==3) {
+        a_raw=make_mixed_float(r->dt,(int[]){K},1,r->seeds[0]);
+        b_raw=make_mixed_float(r->dt,(int[]){K},1,r->seeds[1]);
+        c=make_mixed_float(r->dt,NULL,0,r->seeds[2]);
+        a=a_raw; b=b_raw;
+    } else if(p==4||p==10) {
+        a_raw=make_mixed_float(r->dt,(int[]){B,M,K},3,r->seeds[0]);
+        b_raw=make_mixed_float(r->dt,(int[]){K},1,r->seeds[1]);
+        if(p==10) c=make_mixed_float(r->dt,(int[]){1},1,r->seeds[2]);
+        else c=make_mixed_float(r->dt,(int[]){B,M},2,r->seeds[2]);
+        a=a_raw; b=b_raw;
+    } else if(p==5) {
+        a_raw=make_mixed_float(r->dt,(int[]){K},1,r->seeds[0]);
+        b_raw=make_mixed_float(r->dt,(int[]){B,K,N},3,r->seeds[1]);
+        c=make_mixed_float(r->dt,(int[]){B,N},2,r->seeds[2]);
+        a=a_raw; b=b_raw;
+    } else {
+        a_raw=make_mixed_float(r->dt,(int[]){K},1,r->seeds[0]);
+        b_raw=make_mixed_float(r->dt,(int[]){N,K},2,r->seeds[1]);
+        OK(mlx_transpose(&b_v,b_raw,s));
+        c=make_mixed_float(r->dt,(int[]){N},1,r->seeds[2]);
+        a=a_raw; b=b_v;
+    }
+    RUN(mlx_addmm(&y,c,a,b,alpha,beta,s));
+    release(a_raw); release(b_raw); release(b_v); release(c);
+}
+static void f_matmul_1d_refusals(const row *r) {
+    note_input(r,r->dt);
+    mlx_array s0=make_mixed_float(r->dt,NULL,0,r->seeds[0]);
+    mlx_array v4=make_mixed_float(r->dt,(int[]){4},1,r->seeds[0]);
+    mlx_array v5=make_mixed_float(r->dt,(int[]){5},1,r->seeds[0]);
+    mlx_array v1=make_mixed_float(r->dt,(int[]){1},1,r->seeds[0]);
+    mlx_array m3x4=make_mixed_float(r->dt,(int[]){3,4},2,r->seeds[0]);
+    mlx_array c2x3=make_mixed_float(r->dt,(int[]){2,3},2,r->seeds[0]);
+    mlx_array b2x3x4=make_mixed_float(r->dt,(int[]){2,3,4},3,r->seeds[0]);
+    mlx_array v3=make_mixed_float(r->dt,(int[]){3},1,r->seeds[0]);
+    mlx_array out=mlx_array_new();
+    uint8_t refused[8];
+    refused[0]=mlx_matmul(&out,s0,v4,s)!=0;
+    refused[1]=mlx_matmul(&out,v4,s0,s)!=0;
+    refused[2]=mlx_matmul(&out,m3x4,v5,s)!=0;
+    refused[3]=mlx_addmm(&out,s0,s0,v4,1,1,s)!=0;
+    refused[4]=mlx_addmm(&out,s0,v4,s0,1,1,s)!=0;
+    refused[5]=mlx_addmm(&out,v1,v4,v4,1,1,s)!=0;
+    refused[6]=mlx_addmm(&out,c2x3,m3x4,v4,1,1,s)!=0;
+    refused[7]=mlx_addmm(&out,v3,b2x3x4,v4,1,1,s)!=0;
+    y=mlx_array_new_data(refused,(int[]){8},1,MLX_UINT8);
+    emit(r->id,y);
+    release(out); release(s0); release(v4); release(v5); release(v1);
+    release(m3x4); release(c2x3); release(b2x3x4); release(v3);
 }
 // x: (B,H,T,D) seeds[0]; weight: (D) seeds[1].
 static void f_rms_norm(const row *r) {
@@ -1672,6 +1968,101 @@ static void f_reduce_mlx_bf16(const row *r) {
     if(r->param&1) RUN(mlx_mean_axis(&y,x,axis,false,s));
     else RUN(mlx_sum_axis(&y,x,axis,false,s));
     release(x);
+}
+static void f_stock_binary_1362(const row *r) {
+    int p=r->param;
+    note_input(r,r->dt);
+    if(p==0||p==1||p==2||p==3||p==4||p==5){
+        mlx_array x=in(r,0), sc=make(r->dt,(int[]){1},1,r->seeds[1]);
+        mlx_array sc0=mlx_array_new();
+        OK(mlx_reshape(&sc0,sc,(int[]){},0,s));
+        release(sc);
+        if(p==0||p==4) RUN(mlx_add(&y,sc0,x,s));
+        else if(p==1) RUN(mlx_add(&y,x,sc0,s));
+        else if(p==2||p==5) RUN(mlx_multiply(&y,x,sc0,s));
+        else {
+            mlx_array p3=mlx_array_new_float(3.0f), p3c=mlx_array_new();
+            OK(mlx_astype(&p3c,p3,r->dt,s));
+            RUN(mlx_power(&y,x,p3c,s));
+            release(p3c); release(p3);
+        }
+        release(sc0); release(x);
+    } else if(p==6){
+        mlx_array a=in(r,0), b=in(r,1);
+        RUN(mlx_add(&y,a,b,s));
+        release(b); release(a);
+    } else if(p==7||p==8){
+        int n1=r->dims[0]+1;
+        mlx_array a_raw=make(r->dt,&n1,1,r->seeds[0]), a=mlx_array_new();
+        OK(mlx_slice(&a,a_raw,(int[]){1},1,(int[]){n1},1,(int[]){1},1,s));
+        release(a_raw);
+        if(p==7){
+            mlx_array one=mlx_array_new_float(1.0f), onec=mlx_array_new();
+            OK(mlx_astype(&onec,one,r->dt,s));
+            RUN(mlx_add(&y,onec,a,s));
+            release(onec); release(one);
+        } else {
+            mlx_array b_raw=make(r->dt,&n1,1,r->seeds[1]), b=mlx_array_new();
+            OK(mlx_slice(&b,b_raw,(int[]){1},1,(int[]){n1},1,(int[]){1},1,s));
+            release(b_raw);
+            RUN(mlx_add(&y,a,b,s));
+            release(b);
+        }
+        release(a);
+    } else if(p==9){
+        int n2=r->dims[0]*2;
+        mlx_array a_raw=make(r->dt,&n2,1,r->seeds[0]), b_raw=make(r->dt,&n2,1,r->seeds[1]);
+        mlx_array a=mlx_array_new(), b=mlx_array_new();
+        OK(mlx_slice(&a,a_raw,(int[]){0},1,(int[]){n2},1,(int[]){2},1,s));
+        OK(mlx_slice(&b,b_raw,(int[]){0},1,(int[]){n2},1,(int[]){2},1,s));
+        release(a_raw); release(b_raw);
+        RUN(mlx_add(&y,a,b,s));
+        release(b); release(a);
+    } else if(p==10){
+        mlx_array a=in(r,0);
+        int bdims[2]={1,r->dims[1]};
+        mlx_array b=make(r->dt,bdims,2,r->seeds[1]);
+        RUN(mlx_add(&y,a,b,s));
+        release(b); release(a);
+    } else if(p==11){
+        int tdims[2]={r->dims[1],r->dims[0]};
+        mlx_array a_raw=make(r->dt,tdims,2,r->seeds[0]), b_raw=make(r->dt,tdims,2,r->seeds[1]);
+        mlx_array a=mlx_array_new(), b=mlx_array_new();
+        OK(mlx_transpose_axes(&a,a_raw,(int[]){1,0},2,s));
+        OK(mlx_transpose_axes(&b,b_raw,(int[]){1,0},2,s));
+        release(a_raw); release(b_raw);
+        RUN(mlx_add(&y,a,b,s));
+        release(b); release(a);
+    } else if(p==12){
+        mlx_array a=in(r,0);
+        int bdims[3]={r->dims[0],1,r->dims[2]};
+        mlx_array b=make(r->dt,bdims,3,r->seeds[1]);
+        RUN(mlx_multiply(&y,a,b,s));
+        release(b); release(a);
+    } else if(p==13||p==15){
+        int adims[4]={r->dims[0],1,r->dims[2],r->dims[3]};
+        int bdims[4]={1,r->dims[1],r->dims[2],1};
+        mlx_array a=make(r->dt,adims,4,r->seeds[0]), b=make(r->dt,bdims,4,r->seeds[1]);
+        if(p==13) RUN(mlx_add(&y,a,b,s));
+        else RUN(mlx_equal(&y,a,b,s));
+        release(b); release(a);
+    } else if(p==14){
+        mlx_array a=in(r,0), b=in(r,1);
+        RUN(mlx_greater(&y,a,b,s));
+        release(b); release(a);
+    } else if(p==16){
+        mlx_array a=in(r,0), b=in(r,1);
+        RUN(mlx_logical_and(&y,a,b,s));
+        release(b); release(a);
+    } else {
+        mlx_array a1=make(r->dt,(int[]){1},1,r->seeds[0]), b1=make(r->dt,(int[]){1},1,r->seeds[1]);
+        mlx_array a=mlx_array_new(), b=mlx_array_new();
+        OK(mlx_reshape(&a,a1,(int[]){},0,s));
+        OK(mlx_reshape(&b,b1,(int[]){},0,s));
+        release(a1); release(b1);
+        RUN(mlx_add(&y,a,b,s));
+        release(b); release(a);
+    }
 }
 X_FORM(f_softmax_last,mlx_softmax_axis(&y,x,-1,true,s))
 // +100.0-shifted logits spanning non-integer negative deltas; chunk 1 (k>=4096) shifts up by +1.5

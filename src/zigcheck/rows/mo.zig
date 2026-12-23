@@ -17,6 +17,7 @@ pub const rows = [_]Row{
             .{ .path = "src/device.zig", .decl = "Device.defaultOrder" },
             .{ .path = "src/llm.zig", .decl = "Step.begin" },
             .{ .path = "src/llm.zig", .decl = "Step.beginWithWait" },
+            .{ .path = "src/llm.zig", .decl = "Step.beginCapture" },
         },
         .allow = &.{
             .{
