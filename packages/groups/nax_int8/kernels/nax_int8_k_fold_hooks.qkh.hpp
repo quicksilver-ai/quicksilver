@@ -770,9 +770,7 @@ struct GgufQ80InlineScaleFold {
             const qs_u32 col = idx % BN;
             const int cc = metal::min(n0 + (int)col, N - 1);
             const size_t blk_idx = (size_t)cc * nb_total + (kb0 + (size_t)(g0 + (int)blk));
-            qs_f16 d_f16;
-            d_f16.bits = *reinterpret_cast<const device qs_u16*>(base_u8 + blk_idx * 34ul);
-            sw[idx] = qs_f16_to_f32(d_f16);
+            sw[idx] = qs_gguf_q8_0_read_scale(base_u8 + blk_idx * 34ul);
         }
     }
 

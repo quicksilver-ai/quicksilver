@@ -18,8 +18,9 @@
 
 const std = @import("std");
 const lifecycle = @import("qslifecycle");
-const restore_point = @import("quickcache").restore_point;
-const radix_mod = @import("radix_cache.zig");
+const quickcache = @import("quickcache");
+const restore_point = quickcache.restore_point;
+const radix_mod = quickcache.radix_cache;
 const slot_mod = @import("slot_pool.zig");
 
 const Allocator = std.mem.Allocator;

@@ -14,7 +14,7 @@ const hal = qs.backend;
 /// Counting mock HAL backend that records kernel compilations, bound pipeline names,
 /// and dispatch counts across all backends without touching GPU hardware.
 const CountingMock = struct {
-    const MAX_KERNELS = 64;
+    const MAX_KERNELS = 256;
     const MAX_BOUND = 64;
     const KERNEL_TAG_BASE: usize = 0x100000;
 
@@ -1563,7 +1563,7 @@ test "op_contract GEMM/QMM: single-clause failures, strided refusals, at_least e
         try expectDispatchedInList(CountingMock.dispatchedPipelines(), qs.ops.bf16_dot_product_mlx_contract.kernels.get(.metal));
     }
 
-    // 2. bf16GemvWideBatchedMlx: dtype, canUse checks, ld < K, raw-stride OOB, alias, batch==0.
+    // 2. gemvWideBatchedMlx: dtype, canUse checks, ld < K, raw-stride OOB, alias, batch==0.
     {
         const a = makeBufTensor(0x10000, 0, &.{ 2, 64 }, .bfloat16);
         const b = makeBufTensor(0x20000, 0, &.{ 8, 64 }, .bfloat16);
@@ -1572,24 +1572,24 @@ test "op_contract GEMM/QMM: single-clause failures, strided refusals, at_least e
         const a_bad_inner = makeStridedTensor(0x10000, 0, &.{ 2, 64 }, &.{ 128, 2 }, .bfloat16);
 
         CountingMock.resetCounts();
-        try std.testing.expectError(Error.InvalidDType, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 64 }, .float16), b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
-        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a_unaligned, b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
-        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 1, 2, 8, 64, 60, 64, 0, 0, 0));
-        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 1024, 0, 16));
-        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a_bad_inner, b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
-        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), 1, 2, 8, 64, 64, 64, 0, 0, 0));
-        try std.testing.expectError(Error.UnsupportedOperation, qs.ops.bf16GemvWideBatchedMlx(cuda_dev, &cache, &enc, a, b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
+        try std.testing.expectError(Error.InvalidDType, qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 64 }, .float16), b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a_unaligned, b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 1, 2, 8, 64, 60, 64, 0, 0, 0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 1024, 0, 16));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a_bad_inner, b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), 1, 2, 8, 64, 64, 64, 0, 0, 0));
+        try std.testing.expectError(Error.UnsupportedOperation, qs.ops.gemvWideBatchedMlx(cuda_dev, &cache, &enc, a, b, out, 1, 2, 8, 64, 64, 64, 0, 0, 0));
         // batch == 0 returns cleanly with 0 dispatches.
-        try qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 0, 2, 8, 64, 64, 64, 0, 0, 0);
+        try qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 0, 2, 8, 64, 64, 64, 0, 0, 0);
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
         // Valid broadcast batch_stride == 0 and strided transposed b succeed.
         const b_trans = makeStridedTensor(0x20000, 0, &.{ 64, 8 }, &.{ 1, 64 }, .bfloat16);
         const out_b2 = makeBufTensor(0x30000, 0, &.{ 2, 2, 8 }, .bfloat16);
         CountingMock.resetCounts();
-        try qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b_trans, out_b2, 2, 2, 8, 64, 64, 64, 0, 0, 16);
+        try qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b_trans, out_b2, 2, 2, 8, 64, 64, 64, 0, 0, 16);
         try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
-        try expectDispatchedInList(CountingMock.dispatchedPipelines(), qs.ops.bf16_gemv_wide_batched_mlx_contract.kernels.get(.metal));
+        try expectDispatchedInList(CountingMock.dispatchedPipelines(), qs.ops.gemv_wide_batched_mlx_contract.kernels.get(.metal));
     }
 
     // 3. bf16GemvMlx: dtype, ld < cols, OOB mat_ld / batch_stride, non-unit vec inner stride, alias.
@@ -2208,23 +2208,23 @@ test "op_contract GEMM/GEMV strided access: isolated per-argument OOB checks ref
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
-    // 2. bf16GemvWideBatchedMlx: isolate a, b, and out OOB one at a time.
+    // 2. gemvWideBatchedMlx: isolate a, b, and out OOB one at a time.
     {
         const a = makeBufTensor(0x10000, 0, &.{ 2, 2, 64 }, .bfloat16);
         const b = makeBufTensor(0x20000, 0, &.{ 2, 8, 64 }, .bfloat16);
         const out = makeBufTensor(0x30000, 0, &.{ 2, 2, 8 }, .bfloat16);
 
         CountingMock.resetCounts();
-        try qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 512, 16);
+        try qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 512, 16);
         try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
 
         CountingMock.resetCounts();
         // a OOB only (a_batch_stride = 132 -> 260 > 256; remains 4-aligned for eligibility).
-        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 132, 512, 16));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 132, 512, 16));
         // b OOB only (b_batch_stride = 516 -> 1028 > 1024; remains 4-aligned for eligibility).
-        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 516, 16));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 516, 16));
         // out OOB only (out_batch_stride = 17 -> 33 > 32).
-        try std.testing.expectError(Error.InvalidShape, qs.ops.bf16GemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 512, 17));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.gemvWideBatchedMlx(dev_non_nax, &cache, &enc, a, b, out, 2, 2, 8, 64, 64, 64, 128, 512, 17));
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
@@ -3182,14 +3182,14 @@ test "stockMlxReducePlan: single-owner Stock MLX 0.33.0 boundary splits (#1209, 
 
         const p32 = qs.ops.stockMlxReducePlan(.{ .outer = 2, .reduce_len = 32, .inner = 5, .all_reduce = false }, 2);
         try std.testing.expectEqual(qs.ops.StockMlxReduceKind.col_looped, p32.kind);
-        try std.testing.expectEqual(@as(u32, 32), p32.tg_x);
+        try std.testing.expectEqual(@as(u32, 1024), p32.tg_x);
 
         const p256 = qs.ops.stockMlxReducePlan(.{ .outer = 2, .reduce_len = 256, .inner = 5, .all_reduce = false }, 2);
         try std.testing.expectEqual(qs.ops.StockMlxReduceKind.col_looped, p256.kind);
 
         const p257_2p = qs.ops.stockMlxReducePlan(.{ .outer = 2, .reduce_len = 257, .inner = 5, .all_reduce = false }, 2);
         try std.testing.expectEqual(qs.ops.StockMlxReduceKind.col_2pass, p257_2p.kind);
-        try std.testing.expectEqual(@as(u32, 256), p257_2p.tg_x);
+        try std.testing.expectEqual(@as(u32, 1024), p257_2p.tg_x);
         try std.testing.expectEqual(@as(u32, 32), p257_2p.outer_blocks);
 
         // out_size / 32 == 1024 -> stays col_looped (not < 1024).
@@ -3272,20 +3272,22 @@ test "stockMlxReducePlan: single-owner Stock MLX 0.33.0 boundary splits (#1209, 
         try std.testing.expectEqual(@as(u32, 0), a137.blocks);
         try std.testing.expectEqual(@as(u32, 137), a137.extra);
 
-        const a4096 = qs.ops.stockMlxReducePlan(.{ .outer = 1, .reduce_len = 4096, .inner = 1, .all_reduce = true }, 4);
+        const a4096_dims: qs.ops.ReduceAxisDims = .{ .outer = 1, .reduce_len = 4096, .inner = 1, .all_reduce = true };
+        const a4096 = qs.ops.stockMlxReducePlan(a4096_dims, 4);
         try std.testing.expectEqual(qs.ops.StockMlxReduceKind.all_1pass, a4096.kind);
         try std.testing.expectEqual(@as(u32, 1024), a4096.tg_x);
         try std.testing.expectEqual(@as(u32, 1), a4096.blocks);
         try std.testing.expectEqual(@as(u32, 0), a4096.extra);
-        try std.testing.expectEqual(@as(u32, 0), a4096.scratchElems());
+        try std.testing.expectEqual(@as(u32, 0), a4096.scratchElems(a4096_dims));
 
-        const a5000 = qs.ops.stockMlxReducePlan(.{ .outer = 1, .reduce_len = 5000, .inner = 1, .all_reduce = true }, 2);
+        const a5000_dims: qs.ops.ReduceAxisDims = .{ .outer = 1, .reduce_len = 5000, .inner = 1, .all_reduce = true };
+        const a5000 = qs.ops.stockMlxReducePlan(a5000_dims, 2);
         try std.testing.expectEqual(qs.ops.StockMlxReduceKind.all_2pass, a5000.kind);
         try std.testing.expectEqual(@as(u32, 128), a5000.outer_blocks);
         try std.testing.expectEqual(@as(u32, 40), a5000.chunk_len);
         try std.testing.expectEqual(@as(u32, 32), a5000.tg_x);
         try std.testing.expectEqual(@as(u32, 32), a5000.tg2);
-        try std.testing.expectEqual(@as(u32, 128), a5000.scratchElems());
+        try std.testing.expectEqual(@as(u32, 128), a5000.scratchElems(a5000_dims));
         const p2_5000 = a5000.pass2Params(5000, .mean);
         try std.testing.expectEqual(@as(u32, 7), p2_5000.plan_kind);
         try std.testing.expectEqual(@as(u32, 128), p2_5000.reduce_len);
@@ -3293,18 +3295,19 @@ test "stockMlxReducePlan: single-owner Stock MLX 0.33.0 boundary splits (#1209, 
         try std.testing.expectEqual(@as(u32, 1), p2_5000.blocks);
         try std.testing.expectEqual(@as(u32, 0), p2_5000.extra);
 
-        const a_big_f32 = qs.ops.stockMlxReducePlan(.{ .outer = 1, .reduce_len = 16_777_217, .inner = 1, .all_reduce = true }, 4);
+        const a_big_dims: qs.ops.ReduceAxisDims = .{ .outer = 1, .reduce_len = 16_777_217, .inner = 1, .all_reduce = true };
+        const a_big_f32 = qs.ops.stockMlxReducePlan(a_big_dims, 4);
         try std.testing.expectEqual(qs.ops.StockMlxReduceKind.all_2pass, a_big_f32.kind);
         try std.testing.expectEqual(@as(u32, 4096), a_big_f32.outer_blocks);
         try std.testing.expectEqual(@as(u32, 1024), a_big_f32.tg_x);
         try std.testing.expectEqual(@as(u32, 1024), a_big_f32.tg2);
-        try std.testing.expectEqual(@as(u32, 4096), a_big_f32.scratchElems());
+        try std.testing.expectEqual(@as(u32, 4096), a_big_f32.scratchElems(a_big_dims));
         const p2_big = a_big_f32.pass2Params(16_777_217, .sum);
         try std.testing.expectEqual(@as(u32, 4096), p2_big.reduce_len);
         try std.testing.expectEqual(@as(u32, 16_777_217), p2_big.chunk_len);
     }
 
-    // Contract + multi-TG 2-pass dispatch check for all_2pass scratch enforcement.
+    // Contract + multi-TG 2-pass dispatch checks for all_2pass, col_2pass, bool all/any, and argmax.
     {
         const vt = CountingMock.makeVTable(.metal);
         const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
@@ -3336,6 +3339,71 @@ test "stockMlxReducePlan: single-owner Stock MLX 0.33.0 boundary splits (#1209, 
         try qs.ops.reduceAxisWithScratch(dev, &cache, &enc, src_5000, dst_1, 0, .mean, sc_ok, .mlx);
         try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatchedPipelines().len);
         try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .mlx_row_f32, CountingMock.dispatchedPipelines());
+
+        // col_2pass BN=32 multi-TG scratch contract + 2-pass dispatch.
+        const col_src = makeBufTensor(0x10000, 0, &.{ 2, 512, 64 }, .float32);
+        const col_dst = makeBufTensor(0x20000, 0, &.{ 2, 64 }, .float32);
+        const col_sc_ok = makeBufTensor(0x30000, 0, &.{4096}, .float32);
+        const col_sc_short = makeBufTensor(0x30000, 0, &.{4095}, .float32);
+        try std.testing.expectEqual(@as(u32, 4096), try qs.ops.reduceAxisScratchElems(dev, col_src, col_dst, 1, .sum, .mlx));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.reduceAxis(dev, &cache, &enc, col_src, col_dst, 1, .sum, .mlx));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.reduceAxisWithScratch(dev, &cache, &enc, col_src, col_dst, 1, .sum, col_sc_short, .mlx));
+        CountingMock.resetCounts();
+        try qs.ops.reduceAxisWithScratch(dev, &cache, &enc, col_src, col_dst, 1, .mean, col_sc_ok, .mlx);
+        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatchedPipelines().len);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .mlx_col_f32, CountingMock.dispatchedPipelines());
+
+        // bool all/any routes under stockMlxReducePlan (all_2pass, col_2pass, col_looped).
+        const b_src = makeBufTensor(0x10000, 0, &.{5000}, .bool_);
+        const b_dst = makeBufTensor(0x20000, 0, &.{1}, .bool_);
+        const b_sc = makeBufTensor(0x30000, 0, &.{128}, .bool_);
+        try std.testing.expectEqual(@as(u32, 128), try qs.ops.reduceAxisScratchElems(dev, b_src, b_dst, 0, .all, .mlx));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.reduceAxis(dev, &cache, &enc, b_src, b_dst, 0, .all, .mlx));
+        CountingMock.resetCounts();
+        try qs.ops.reduceAxisWithScratch(dev, &cache, &enc, b_src, b_dst, 0, .any, b_sc, .mlx);
+        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatchedPipelines().len);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .bool_row, CountingMock.dispatchedPipelines());
+
+        const bc_src = makeBufTensor(0x10000, 0, &.{ 2, 512, 64 }, .bool_);
+        const bc_dst = makeBufTensor(0x20000, 0, &.{ 2, 64 }, .bool_);
+        const bc_sc = makeBufTensor(0x30000, 0, &.{4096}, .bool_);
+        try std.testing.expectEqual(@as(u32, 4096), try qs.ops.reduceAxisScratchElems(dev, bc_src, bc_dst, 1, .all, .mlx));
+        CountingMock.resetCounts();
+        try qs.ops.reduceAxisWithScratch(dev, &cache, &enc, bc_src, bc_dst, 1, .all, bc_sc, .mlx);
+        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatchedPipelines().len);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .bool_col, CountingMock.dispatchedPipelines());
+
+        // argmaxAxisWithScratch: 2-pass (248320 vocab row) + 1-pass (strided / small).
+        const am_big = makeBufTensor(0x10000, 0, &.{ 1, 248320 }, .bfloat16);
+        const am_dst = makeBufTensor(0x20000, 0, &.{1}, .uint32);
+        const am_sc_ok = makeBufTensor(0x30000, 0, &.{256}, .uint32);
+        const am_sc_short = makeBufTensor(0x30000, 0, &.{255}, .uint32);
+        const am_sc_alias = makeBufTensor(0x20000, 0, &.{256}, .uint32);
+        try std.testing.expectEqual(@as(u32, 256), try qs.ops.argmaxAxisScratchElems(dev, am_big, 1));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.argmaxAxis(dev, &cache, &enc, am_big, am_dst, 1));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.argmaxAxisWithScratch(dev, &cache, &enc, am_big, am_dst, 1, am_sc_short));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.argmaxAxisWithScratch(dev, &cache, &enc, am_big, am_dst, 1, am_sc_alias));
+        CountingMock.resetCounts();
+        try qs.ops.argmaxAxisWithScratch(dev, &cache, &enc, am_big, am_dst, 1, am_sc_ok);
+        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatchedPipelines().len);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.argmax_axis_contract), &qs.ops.argmax_axis_contract, .two_pass_bf16, CountingMock.dispatchedPipelines());
+
+        const am_small = makeBufTensor(0x10000, 0, &.{ 2, 64, 5 }, .float32);
+        const am_small_dst = makeBufTensor(0x20000, 0, &.{ 2, 5 }, .uint32);
+        try std.testing.expectEqual(@as(u32, 0), try qs.ops.argmaxAxisScratchElems(dev, am_small, 1));
+        CountingMock.resetCounts();
+        try qs.ops.argmaxAxis(dev, &cache, &enc, am_small, am_small_dst, 1);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatchedPipelines().len);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.argmax_axis_contract), &qs.ops.argmax_axis_contract, .one_pass_f32, CountingMock.dispatchedPipelines());
+
+        // reduceRowLooped3d: [33, 7, 300] f32 and [8, 16, 128] bf16 ({0, 2} non-contiguous row sum).
+        const nr_f32 = makeBufTensor(0x10000, 0, &.{ 33, 7, 300 }, .float32);
+        const nr_f32_dst = makeBufTensor(0x20000, 0, &.{7}, .float32);
+        try std.testing.expectError(Error.InvalidShape, qs.ops.reduceRowLooped3d(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 8, 16, 64 }, .float32), makeBufTensor(0x20000, 0, &.{16}, .float32)));
+        CountingMock.resetCounts();
+        try qs.ops.reduceRowLooped3d(dev, &cache, &enc, nr_f32, nr_f32_dst);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatchedPipelines().len);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_row_looped_3d_contract), &qs.ops.reduce_row_looped_3d_contract, .f32, CountingMock.dispatchedPipelines());
     }
 
     // logsumexpLastDim contract + block (<= 4096) vs looped (> 4096) dispatch check across f32/bf16/f16.
