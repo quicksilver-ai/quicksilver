@@ -203,8 +203,9 @@ pub fn hashBytesExcludingSpans(bytes: []const u8, excluded: []const ByteSpan) Er
 }
 
 /// Hash the full backing `MTLBuffer` while skipping `excluded` byte spans.
-/// Uses direct host memory for `MTLStorageModeShared` buffers and copies `MTLStorageModePrivate`
-/// buffers to a temporary shared staging buffer on `queue_raw` first.
+/// Uses direct host memory for `MTLStorageModeShared` buffers; fails closed on
+/// `MTLStorageModePrivate` buffers (`[src contents] == NULL`) because `qs_buffer_copy_to_host`
+/// does not allocate an untracked staging buffer (#1028).
 pub fn hashMetalBufferExcluding(
     queue_raw: *anyopaque,
     mtl_buf: *anyopaque,

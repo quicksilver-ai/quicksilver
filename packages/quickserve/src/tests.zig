@@ -4693,3 +4693,79 @@ test "#1413: source gate forbids bare mode mutations outside FakeEngineState.set
     }
     try std.testing.expectEqual(@as(usize, 2), count);
 }
+
+test "#1028: EngineHost.open refuses over-budget model via load_bytes BEFORE calling table.open" {
+    const gpa = std.testing.allocator;
+
+    const Spy = struct {
+        var open_calls: usize = 0;
+
+        fn probe(_: qe.Str, _: qe.Str, out: *qe.Verdict) callconv(.c) bool {
+            out.* = qe.Verdict.ok;
+            return true;
+        }
+        fn loadBytes(_: *const qe.Open, bytes: *u64) callconv(.c) qe.Verdict {
+            bytes.* = 16 * 1024 * 1024;
+            return qe.Verdict.ok;
+        }
+        fn open(_: *const qe.Open, _: *qe.Info, out: *qe.Verdict) callconv(.c) ?*anyopaque {
+            open_calls += 1;
+            out.* = qe.Verdict.refuse(.failed, "should not be reached");
+            return null;
+        }
+        fn close(_: *anyopaque) callconv(.c) void {}
+        fn submit(_: *anyopaque, _: u64, _: *const qe.Request, _: qe.Sink) callconv(.c) qe.Verdict {
+            return qe.Verdict.ok;
+        }
+        fn cancel(_: *anyopaque, _: u64) callconv(.c) void {}
+        fn status(_: *anyopaque, out: *qe.Status) callconv(.c) void {
+            out.* = .{};
+        }
+        fn memory(_: *anyopaque, out: *qe.Memory) callconv(.c) void {
+            out.* = .{};
+        }
+        fn reportJson(_: *anyopaque, _: qe.Report, out: *qe.Str) callconv(.c) void {
+            out.* = .{};
+        }
+        fn trim(_: *anyopaque, _: u64) callconv(.c) u64 {
+            return 0;
+        }
+
+        const table: qe.Engine = .{
+            .size = @sizeOf(qe.Engine),
+            .version = qe.version,
+            .probe = probe,
+            .load_bytes = loadBytes,
+            .open = open,
+            .close = close,
+            .submit = submit,
+            .cancel = cancel,
+            .step = null,
+            .status = status,
+            .memory = memory,
+            .report_json = reportJson,
+            .trim = trim,
+            .media_rows = null,
+            .embed = null,
+            .decide = null,
+            .tokenize = null,
+            .token_bytes = null,
+            .chat_template = null,
+            .render = null,
+            .admission = null,
+            .context_for = null,
+        };
+    };
+    Spy.open_calls = 0;
+
+    var v: qe.Verdict = .{};
+    try std.testing.expectError(
+        error.EngineOpenFailed,
+        qs.EngineHost.open(gpa, &Spy.table, .{
+            .model_dir = "/models/oversized",
+            .memory_budget = 8 * 1024 * 1024, // 8 MiB < 16 MiB load_bytes
+        }, 0, &v),
+    );
+    try std.testing.expectEqual(@as(usize, 0), Spy.open_calls);
+    try std.testing.expect(std.mem.indexOf(u8, qe.items(u8, v.why), "load_bytes") != null);
+}

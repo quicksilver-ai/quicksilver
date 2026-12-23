@@ -1667,4 +1667,15 @@ test "#1028: SchedulerConfig.withPostWeightBudget narrows KV budget by weights +
     // Zero total budget is a no-op.
     const unchanged = narrowed.withPostWeightBudget(0, 80 * 1024, 12 * 1024);
     try std.testing.expectEqual(@as(u64, 8192), unchanged.memory_budget_bytes);
+
+    // C ABI export `qb_scheduler_config_apply_post_weight_budget` wires through to Scheduler.
+    var c_cfg: c_abi.QbSchedulerConfig = undefined;
+    c_abi.qb_scheduler_config_default(&c_cfg);
+    c_cfg.total_kv_pages = 16;
+    c_cfg.bytes_per_page = 1024;
+    c_cfg.state_kinds = .attention_only;
+    c_abi.qb_scheduler_config_apply_post_weight_budget(&c_cfg, 100 * 1024, 80 * 1024, 12 * 1024);
+    try std.testing.expectEqual(@as(u64, 8192), c_cfg.memory_budget_bytes);
+    const sched = c_abi.qb_scheduler_create(&c_cfg) orelse return error.TestUnexpectedResult;
+    defer c_abi.qb_scheduler_destroy(sched);
 }

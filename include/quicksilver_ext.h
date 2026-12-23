@@ -87,6 +87,12 @@ const char* qs_ext_last_error(void);
 int qs_ext_set_math_order(int order);
 int qs_ext_get_math_order(void);
 
+// Narrow-only external host/server GPU memory budget (e.g. `qsrv --memory-budget-mb`, #1028).
+// Applies `budget_bytes` to all joined and future device `MemoryLedger` instances (clamped
+// `<= alloc_ceiling`; pass 0 to clear) and trims any active runtime pool. Strictly infallible;
+// clears `qs_ext_last_error()` and returns the resulting effective allocation limit in bytes.
+uint64_t qs_ext_set_memory_budget(uint64_t budget_bytes);
+
 // Generic SlabPool Warmbuffer: pre-allocates, page-faults, and registers Metal residency for a
 // balanced slab ladder (`64 KiB .. 64 MiB`) up to `budget_bytes`. Initializes the runtime lazily
 // if needed; returns total bytes warmed. When `budget_bytes == 0`, returns 0 and clears

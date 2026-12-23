@@ -237,8 +237,10 @@ const verify_c_impl = struct {
         };
     }
 
-    /// Copy a Metal buffer (including `MTLStorageModePrivate` via a shared staging blit on `queue`)
-    /// into `dst` for `-Dverify-readonly-inputs` hashing (#875).
+    /// Copy a host-visible (`MTLStorageModeShared`) Metal buffer into `dst` for
+    /// `-Dverify-readonly-inputs` hashing (#875). Fails closed (`Error.CommandBufferExecutionFailed`)
+    /// on `MTLStorageModePrivate` buffers (`[src contents] == NULL`) rather than allocating an
+    /// untracked staging `MTLBuffer` (#1028).
     pub fn copyBufferToHostForVerify(queue: *anyopaque, buf: *anyopaque, dst: []u8) Error!void {
         if (comptime !is_macos) return Error.UnsupportedOperation;
         if (dst.len == 0) return;

@@ -98,6 +98,24 @@ pub const Lease = struct {
         if (n > 0) l.releaseReserved(n, dom);
     }
 
+    /// Transfers another lease's reserved bytes into `self` (on the same ledger/domain) and clears
+    /// `other` without touching the ledger mutex. Used when an enclosing `WrapCache` span retires
+    /// covered sub-spans so pages are never double-counted (`#1028`).
+    pub fn absorb(self: *Lease, other: *Lease) void {
+        if (other.ledger == null or other.reserved == 0) {
+            other.* = .{};
+            return;
+        }
+        if (self.ledger == null) {
+            self.* = other.*;
+            other.* = .{};
+            return;
+        }
+        std.debug.assert(self.ledger == other.ledger and self.domain == other.domain);
+        self.reserved +|= other.reserved;
+        other.* = .{};
+    }
+
     /// Reconciles this lease after a backend allocation returned `actual_bytes` (which may be
     /// rounded up or down relative to the pre-leased `self.reserved`). Never refuses post-alloc.
     pub fn reconcileActual(self: *Lease, actual_bytes: u64) void {
@@ -545,6 +563,31 @@ pub const DeviceFacts = struct {
 var g_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_entries: [MAX_ENTRIES]?*DeviceFacts = @splat(null);
 var g_entry_count: usize = 0;
+/// Process-wide narrow-only external budget (`qsrv` `--memory-budget-mb` / `qs_ext_set_memory_budget`, `#1028`).
+/// Applied to every already-joined `DeviceFacts.ledger` and inherited by any future `DeviceFacts`
+/// created in this process (0 = no external cap).
+var g_process_external_budget: std.atomic.Value(u64) = .init(0);
+
+pub fn processExternalBudget() u64 {
+    return g_process_external_budget.load(.acquire);
+}
+
+/// Narrow every joined device's `MemoryLedger` and record the external budget for all future
+/// devices/contexts opened in this process (`#1028`). Narrow-only (`<= alloc_ceiling`); pass `0`
+/// to clear. Returns the first joined device's resulting effective allocation limit (or
+/// `budget_bytes` if no device has been joined yet).
+pub fn setProcessExternalBudget(budget_bytes: u64) u64 {
+    g_process_external_budget.store(budget_bytes, .release);
+    _ = std.c.pthread_mutex_lock(&g_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_mu);
+    var first_eff: ?u64 = null;
+    for (g_entries[0..g_entry_count]) |slot| {
+        const ent = slot orelse continue;
+        const eff = ent.ledger.setExternalBudget(budget_bytes);
+        if (first_eff == null) first_eff = eff;
+    }
+    return first_eff orelse budget_bytes;
+}
 
 threadlocal var tl_diag_buf: [256]u8 = @splat(0);
 threadlocal var tl_diag_len: usize = 0;
@@ -614,6 +657,10 @@ fn createFactsHeap(
         .ledger = MemoryLedger.initWithCeilings(alloc_ceiling, wired_ceiling, hm_budget, is_discrete),
         .is_test = is_test,
     };
+    const proc_budget = g_process_external_budget.load(.acquire);
+    if (proc_budget > 0) {
+        _ = ent.ledger.setExternalBudget(proc_budget);
+    }
     @memcpy(ent.join_key_buf[0..klen], join_key[0..klen]);
     return ent;
 }

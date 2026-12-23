@@ -878,7 +878,7 @@ QS_HIDDEN int qs_buffer_copy_to_host(void* queue, void* buf, void* dst, size_t l
     if (queue == NULL || buf == NULL || (len > 0 && dst == NULL)) return -1;
     if (len == 0) return 0;
     @autoreleasepool {
-        id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)queue;
+        (void)queue;
         id<MTLBuffer> src = (__bridge id<MTLBuffer>)buf;
         if ((size_t)[src length] < len) return -1;
         void* direct = [src contents];
