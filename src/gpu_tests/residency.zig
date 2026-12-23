@@ -2538,9 +2538,45 @@ test "gpu: #777 T3+T4 NativeGraph replay/finalize and NativeDirectSession fail c
 
         try m.initBackend(.metal);
 
-        // Open capture finalizeCapture must fail closed and unwind tls_session.
+        // Open capture bindDynamic and finalizeCapture must both fail closed on rt_id mismatch.
+        try std.testing.expectError(qs.Error.UnsupportedOperation, ng2.bindDynamic(tmpl));
         try std.testing.expectError(qs.Error.UnsupportedOperation, ng2.finalizeCapture(&.{sum}));
         try std.testing.expect(m.currentSession() == null);
+    }
+
+    // Open capture bindDynamic must also fail closed after shutdown() (no active Runtime).
+    {
+        const tmpl = m.mlx_array_new_data(&vals, &sh, 1, .float32);
+        defer _ = m.mlx_array_free(tmpl);
+        var ng3 = m.NativeGraph.init(std.testing.allocator);
+        defer ng3.deinit();
+        try ng3.beginCaptureDefault();
+        m.shutdown();
+        try std.testing.expectError(qs.Error.UnsupportedOperation, ng3.bindDynamic(tmpl));
+        ng3.abortCapture();
+        try std.testing.expect(m.currentSession() == null);
+        try m.initBackend(.metal);
+    }
+
+    // Managed payload destructor calling shutdown() on Metal must return cleanly (no Debug assert/deadlock).
+    {
+        const backing = try std.testing.allocator.alignedAlloc(f32, .fromByteUnits(16384), 4096);
+        defer std.testing.allocator.free(backing);
+        @memset(backing, 1.0);
+        const Dtor = struct {
+            called: std.atomic.Value(u32) = .init(0),
+            fn run(raw: ?*anyopaque) callconv(.c) void {
+                const st: *@This() = @ptrCast(@alignCast(raw.?));
+                m.shutdown();
+                _ = st.called.fetchAdd(1, .acq_rel);
+            }
+        };
+        var d: Dtor = .{};
+        const msh = [_]c_int{4096};
+        const marr = m.mlx_array_new_data_managed_payload(backing.ptr, &msh, 1, .float32, @ptrCast(&d), Dtor.run);
+        try std.testing.expect(marr.ctx != null);
+        _ = m.mlx_array_free(marr);
+        try std.testing.expectEqual(@as(u32, 1), d.called.load(.acquire));
     }
 
     // Finalized ng1 from the old Runtime must fail closed on every replay entry point.
@@ -3757,4 +3793,59 @@ test "gpu: #1059 PR A managed_payload active memory matches safetensors bytes an
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_active_memory(&active_post_borrow));
     try std.testing.expectEqual(active_before, active_post_borrow);
     for (borrowed, 0..) |v, i| try std.testing.expectEqual(@as(u8, @truncate(i ^ 0x5A)), v);
+}
+
+test "gpu: NativeGraph replay of a verified custom kernel, then eager operations (#1341)" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+    const N: usize = 1024;
+    var init_vals: [N]u32 = undefined;
+    for (&init_vals, 0..) |*v, i| v.* = @intCast(i);
+    const sh = [_]c_int{@intCast(N)};
+    const in_names = m.mlx_vector_string_new_data(&.{"x"}, 1);
+    defer _ = m.mlx_vector_string_free(in_names);
+    const out_names = m.mlx_vector_string_new_data(&.{"y"}, 1);
+    defer _ = m.mlx_vector_string_free(out_names);
+    const cfg = m.mlx_fast_metal_kernel_config_new();
+    defer _ = m.mlx_fast_metal_kernel_config_free(cfg);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_add_output_arg(cfg, &sh, 1, .uint32));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(N), 1, 1));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+    const k = m.mlx_fast_metal_kernel_new("replay_then_eager_plus_one", in_names, out_names,
+        \\uint i = thread_position_in_grid.x;
+        \\if (i < 1024u) { y[i] = x[i] + 1u; }
+    , "", true, false);
+    defer _ = m.mlx_fast_metal_kernel_free(k);
+    const x = m.mlx_array_new_data(&init_vals, &sh, 1, .uint32);
+    defer _ = m.mlx_array_free(x);
+
+    var ng = m.NativeGraph.init(std.testing.allocator);
+    defer ng.deinit();
+    try ng.beginCaptureDefault();
+    const dyn_x = try ng.bindDynamic(x);
+    defer _ = m.mlx_array_free(dyn_x);
+    const in_v = m.mlx_vector_array_new_value(dyn_x);
+    defer _ = m.mlx_vector_array_free(in_v);
+    var outs = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(outs);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&outs, k, in_v, cfg, gs));
+    var y = m.mlx_array_new();
+    defer _ = m.mlx_array_free(y);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&y, outs, 0));
+    try ng.finalizeCapture(&.{y});
+
+    // An eager op first, so the eager encoder (and its window) is open when the graph replays.
+    var a = m.mlx_array_new();
+    defer _ = m.mlx_array_free(a);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&a, x, x, gs));
+    var r = [_]m.mlx_array{m.mlx_array_new()};
+    defer _ = m.mlx_array_free(r[0]);
+    _ = try ng.replayAsync(&.{x}, &r);
+    var z = m.mlx_array_new();
+    defer _ = m.mlx_array_free(z);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&z, r[0], a, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    const got = m.mlx_array_data_uint32(z) orelse return error.NullHostData;
+    for (0..N) |i| try std.testing.expectEqual(@as(u32, @intCast(3 * i + 1)), got[i]);
 }

@@ -326,11 +326,14 @@ fn getGroupOpsMatmulMlxPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]co
     return cache.getOrCompileBundle(dev, groupOpsMatmulMlxBundle(fn_name_z, caller));
 }
 
+/// Site 1 (#520 MM-2b): compiles `kg_ops_matmul` in its declared `primaryMode` (`.precise`,
+/// M5 Max ABBA: `bf16_base_m1` 0.999x, `bf16_bm8_m8` 1.004x) for native callers and `.mlx_stock` for `mlx_abi`.
 pub fn groupOpsMatmulFastBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) KernelBundle {
+    _ = order;
     return .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_ops.MATMUL_MSL,
-        .math_mode = types.resolveMode(caller, order, .fast, unitPrimaryMathMode(.kg_ops_matmul)),
+        .math_mode = types.resolvePrimaryMode(caller, unitPrimaryMathMode(.kg_ops_matmul)),
     };
 }
 
@@ -361,11 +364,14 @@ fn getGroupOpsSdpaPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u
     return cache.getOrCompileBundle(dev, groupOpsSdpaBundle(fn_name_z, caller));
 }
 
+/// Site 2 (#520 MM-2b): compiles `qs_nax_ops` in its declared `primaryMode` (`.mlx_safe`,
+/// M5 Max ABBA: `ops_nax_bf16_m32_k8k` 0.996x) for native callers and `.mlx_stock` for `mlx_abi`.
 pub fn naxOpBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) KernelBundle {
+    _ = order;
     return .{
         .fn_name_z = fn_name_z,
         .msl_source = NAX_OPS_MSL,
-        .math_mode = types.resolveMode(caller, order, .fast, unitPrimaryMathMode(.qs_nax_ops)),
+        .math_mode = types.resolvePrimaryMode(caller, unitPrimaryMathMode(.qs_nax_ops)),
     };
 }
 

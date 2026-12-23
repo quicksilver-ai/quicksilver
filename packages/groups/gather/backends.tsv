@@ -10,3 +10,6 @@ kernels/qs_mlx_quantized_qmm_nax.metal	metal	mlx_safe
 kernels/qs_mlx_quantized_qmm_f32.metal	metal	mlx_safe
 kernels/qs_mlx_quantized_qmv_f32.metal	metal	mlx_safe
 kernels/qs_mlx_quantized_qmm_f32_nax.metal	metal	mlx_safe
+kernels/qs_mlx_quantized_qmm_f16.metal	metal	mlx_safe
+kernels/qs_mlx_quantized_qmv_f16.metal	metal	mlx_safe
+kernels/qs_mlx_quantized_qmm_f16_nax.metal	metal	mlx_safe

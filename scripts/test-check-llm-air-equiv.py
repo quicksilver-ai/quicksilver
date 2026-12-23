@@ -182,6 +182,66 @@ class CheckLlmAirEquivTests(unittest.TestCase):
                 return u
         raise AssertionError(f"unit {unit_id!r} not found in shared dump")
 
+    def _make_trailer_repo(self, name: str, commit_messages: list[str]) -> tuple[Path, str]:
+        """Create a tiny git repo with a base commit followed by commits with `commit_messages`."""
+        repo = self.tmp / name
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True)
+        (repo / "marker.txt").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test",
+                "commit",
+                "-qm",
+                "base commit",
+            ],
+            check=True,
+        )
+        base_sha = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+        ).strip()
+        for idx, msg in enumerate(commit_messages):
+            (repo / "marker.txt").write_text(f"step {idx}\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repo),
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test",
+                    "commit",
+                    "-qm",
+                    msg,
+                ],
+                check=True,
+            )
+        head_sha = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+        ).strip()
+        return repo, f"{base_sha}..{head_sha}"
+
+    @staticmethod
+    def _mutate_unit_source(dump_dir: Path, data: dict, unit_id: str, suffix: str) -> None:
+        unit = CheckLlmAirEquivTests._find_unit(data, unit_id)
+        src_path = dump_dir / unit["source_file"]
+        updated = src_path.read_text(encoding="utf-8") + suffix
+        src_path.write_text(updated, encoding="utf-8")
+        unit["source_sha256"] = hashlib.sha256(updated.encode("utf-8")).hexdigest()
+
     def test_default_core_invocation_succeeds_from_build_dump(self) -> None:
         res = _run_checker(
             [
@@ -757,6 +817,370 @@ class CheckLlmAirEquivTests(unittest.TestCase):
         self.assertNotIn("Traceback", res.stderr)
         for pair in expected_entries:
             self.assertIn(f"[PASS] {pair}", res.stdout)
+
+    def test_undeclared_kernel_change_prints_exact_trailer_hint(self) -> None:
+        """#1340: undeclared kernel AIR change fails and prints the exact AIR-Change trailer to add."""
+        cand_dir, m_path, data = self._copy_shared_dump("cand-1340-undeclared")
+        self._mutate_unit_source(cand_dir, data, "kg_llm_core", "\n// air mutation\n")
+        m_path.write_text(json.dumps(data), encoding="utf-8")
+
+        res = _run_checker(
+            [
+                "--baseline-dump",
+                str(self._shared_dump),
+                "--candidate-dump",
+                str(cand_dir),
+                "--skip-negative",
+            ],
+            mock_bin=self.mock_bin,
+        )
+        self.assertNotEqual(res.returncode, 0, f"expected undeclared change to fail:\n{res.stdout}")
+        self.assertNotIn("Traceback", res.stderr)
+        self.assertIn("AIR-Change: kg_llm_core #<issue>", res.stdout)
+
+    def test_declared_unit_trailer_passes_and_prints_declared_summary(self) -> None:
+        """#1340: adding AIR-Change: <unit_id> #<issue> passes and lists the unit as [DECLARED] with diff summary."""
+        cand_dir, m_path, data = self._copy_shared_dump("cand-1340-declared")
+        self._mutate_unit_source(cand_dir, data, "kg_llm_core", "\n// intentional air change\n")
+        m_path.write_text(json.dumps(data), encoding="utf-8")
+        repo, rev_range = self._make_trailer_repo(
+            "repo-1340-declared",
+            ["feat(llm): intentional core kernel update\n\nAIR-Change: kg_llm_core #1340\nCloses #1340"],
+        )
+
+        res = _run_checker(
+            [
+                "--repo-root",
+                str(repo),
+                "--baseline-dump",
+                str(self._shared_dump),
+                "--candidate-dump",
+                str(cand_dir),
+                "--trailer-range",
+                rev_range,
+                "--skip-negative",
+            ],
+            mock_bin=self.mock_bin,
+        )
+        self.assertEqual(res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+        self.assertNotIn("Traceback", res.stderr)
+        self.assertIn("[DECLARED] kg_llm_core", res.stdout)
+        self.assertIn("#1340", res.stdout)
+        self.assertIn("Declared AIR changes", res.stdout)
+        self.assertIn("diff=", res.stdout)
+
+    def test_declared_unit_without_change_fails(self) -> None:
+        """#1340: declaring AIR-Change for a unit with no AIR/flag/entry change fails."""
+        repo, rev_range = self._make_trailer_repo(
+            "repo-1340-unchanged",
+            ["chore(llm): stale declaration\n\nAIR-Change: kg_llm_core #1340"],
+        )
+
+        res = _run_checker(
+            [
+                "--repo-root",
+                str(repo),
+                "--baseline-dump",
+                str(self._shared_dump),
+                "--candidate-dump",
+                str(self._shared_dump),
+                "--trailer-range",
+                rev_range,
+                "--skip-negative",
+            ],
+            mock_bin=self.mock_bin,
+        )
+        self.assertNotEqual(res.returncode, 0, f"expected unchanged declared unit to fail:\n{res.stdout}")
+        self.assertNotIn("Traceback", res.stderr)
+        self.assertIn("[FAIL]", res.stdout + res.stderr)
+        self.assertIn("no AIR, flag, or entry-point change", res.stdout + res.stderr)
+
+    def test_trailer_without_issue_number_or_wildcard_fails(self) -> None:
+        """#1340: missing/invalid issue number, wildcards, and unknown unit IDs all fail closed."""
+        cand_dir, m_path, data = self._copy_shared_dump("cand-1340-bad-trailers")
+        self._mutate_unit_source(cand_dir, data, "kg_llm_core", "\n// mutation\n")
+        m_path.write_text(json.dumps(data), encoding="utf-8")
+
+        bad_trailers = [
+            ("missing_issue", "AIR-Change: kg_llm_core"),
+            ("no_hash_issue", "AIR-Change: kg_llm_core 1340"),
+            ("zero_issue", "AIR-Change: kg_llm_core #0"),
+            ("extra_tokens", "AIR-Change: kg_llm_core #1340 extra"),
+            ("wildcard_star", "AIR-Change: * #1340"),
+            ("wildcard_all", "AIR-Change: all #1340"),
+            ("header_wildcard", "AIR-Change: header:packages/groups/* #1340"),
+            ("unknown_unit", "AIR-Change: kg_llm_nonexistent #1340"),
+        ]
+        for label, trailer_line in bad_trailers:
+            with self.subTest(case=label):
+                repo, rev_range = self._make_trailer_repo(
+                    f"repo-1340-bad-{label}",
+                    [f"feat(llm): test {label}\n\n{trailer_line}"],
+                )
+                res = _run_checker(
+                    [
+                        "--repo-root",
+                        str(repo),
+                        "--baseline-dump",
+                        str(self._shared_dump),
+                        "--candidate-dump",
+                        str(cand_dir),
+                        "--trailer-range",
+                        rev_range,
+                        "--skip-negative",
+                    ],
+                    mock_bin=self.mock_bin,
+                )
+                self.assertNotEqual(res.returncode, 0, f"{label} unexpectedly passed:\n{res.stdout}")
+                self.assertNotIn("Traceback", res.stderr)
+                self.assertIn("[FAIL]", res.stderr + res.stdout)
+
+    def test_flag_only_change_requires_declaration_and_passes_when_declared(self) -> None:
+        """#1340: compile-flag-only change (math_mode.zig) fails without trailer and passes with trailer."""
+        cand_dir, m_path, data = self._copy_shared_dump("cand-1340-flag-only")
+        trans_u = self._find_unit(data, "kg_llm_transcendental")
+        trans_u["modes"][0]["mode"] = "precise"
+        trans_u["modes"][0]["cli_flags"] = [
+            "-fmetal-math-mode=safe",
+            "-fmetal-math-fp32-functions=precise",
+            "-DQS_REQUIRE_PRECISE=1",
+        ]
+        m_path.write_text(json.dumps(data), encoding="utf-8")
+
+        res_undeclared = _run_checker(
+            [
+                "--baseline-dump",
+                str(self._shared_dump),
+                "--candidate-dump",
+                str(cand_dir),
+                "--skip-negative",
+            ],
+            mock_bin=self.mock_bin,
+        )
+        self.assertNotEqual(res_undeclared.returncode, 0, f"expected undeclared flag change to fail:\n{res_undeclared.stdout}")
+        self.assertIn("AIR-Change: kg_llm_transcendental #<issue>", res_undeclared.stdout)
+
+        repo, rev_range = self._make_trailer_repo(
+            "repo-1340-flag-declared",
+            ["feat(metal): switch transcendental math mode\n\nAIR-Change: kg_llm_transcendental #1340"],
+        )
+        res_declared = _run_checker(
+            [
+                "--repo-root",
+                str(repo),
+                "--baseline-dump",
+                str(self._shared_dump),
+                "--candidate-dump",
+                str(cand_dir),
+                "--trailer-range",
+                rev_range,
+                "--skip-negative",
+            ],
+            mock_bin=self.mock_bin,
+        )
+        self.assertEqual(res_declared.returncode, 0, f"stdout:\n{res_declared.stdout}\nstderr:\n{res_declared.stderr}")
+        self.assertIn("[DECLARED] kg_llm_transcendental", res_declared.stdout)
+
+    def test_header_trailer_scope_and_anti_wildcard_enforcement(self) -> None:
+        """#1340: AIR-Change: header:<path> #<issue> covers only including units when the header actually changed."""
+        rope_hdr = "packages/groups/common/include/qs_rope_math.h"
+        kernel_hdr = "packages/groups/common/include/qs_kernel.h"
+
+        # Case A: qs_rope_math.h changed + kg_llm_transcendental AIR changed -> PASS with header trailer.
+        cand_ok, m_ok, data_ok = self._copy_shared_dump("cand-1340-hdr-ok")
+        self._mutate_unit_source(cand_ok, data_ok, "kg_llm_transcendental", "\n// rope math change\n")
+        for hdr in self._find_unit(data_ok, "kg_llm_transcendental")["headers"]:
+            if hdr["path"] == rope_hdr:
+                hdr["sha256"] = "a" * 64
+        m_ok.write_text(json.dumps(data_ok), encoding="utf-8")
+        repo_ok, range_ok = self._make_trailer_repo(
+            "repo-1340-hdr-ok",
+            [f"feat(llm): update rope math header\n\nAIR-Change: header:{rope_hdr} #1340"],
+        )
+        res_ok = _run_checker(
+            [
+                "--repo-root",
+                str(repo_ok),
+                "--baseline-dump",
+                str(self._shared_dump),
+                "--candidate-dump",
+                str(cand_ok),
+                "--trailer-range",
+                range_ok,
+                "--skip-negative",
+            ],
+            mock_bin=self.mock_bin,
+        )
+        self.assertEqual(res_ok.returncode, 0, f"stdout:\n{res_ok.stdout}\nstderr:\n{res_ok.stderr}")
+        self.assertIn("[DECLARED] kg_llm_transcendental", res_ok.stdout)
+        self.assertIn(f"header:{rope_hdr}", res_ok.stdout)
+
+        # Case B: qs_rope_math.h changed, but kg_llm_core ALSO changed (core does not include qs_rope_math.h) -> FAIL.
+        cand_leak, m_leak, data_leak = self._copy_shared_dump("cand-1340-hdr-leak")
+        self._mutate_unit_source(cand_leak, data_leak, "kg_llm_transcendental", "\n// rope math change\n")
+        self._mutate_unit_source(cand_leak, data_leak, "kg_llm_core", "\n// unrelated core change\n")
+        for hdr in self._find_unit(data_leak, "kg_llm_transcendental")["headers"]:
+            if hdr["path"] == rope_hdr:
+                hdr["sha256"] = "b" * 64
+        m_leak.write_text(json.dumps(data_leak), encoding="utf-8")
+        res_leak = _run_checker(
+            [
+                "--repo-root",
+                str(repo_ok),
+                "--baseline-dump",
+                str(self._shared_dump),
+                "--candidate-dump",
+                str(cand_leak),
+                "--trailer-range",
+                range_ok,
+                "--skip-negative",
+            ],
+            mock_bin=self.mock_bin,
+        )
+        self.assertNotEqual(res_leak.returncode, 0, f"header:qs_rope_math.h must not cover kg_llm_core:\n{res_leak.stdout}")
+        self.assertIn("AIR-Change: kg_llm_core #<issue>", res_leak.stdout)
+
+        # Case C: anti-wildcard — kg_llm_core changed, qs_kernel.h NOT modified, header:qs_kernel.h declared -> FAIL.
+        cand_wild, m_wild, data_wild = self._copy_shared_dump("cand-1340-hdr-wild")
+        self._mutate_unit_source(cand_wild, data_wild, "kg_llm_core", "\n// direct core change\n")
+        m_wild.write_text(json.dumps(data_wild), encoding="utf-8")
+        repo_wild, range_wild = self._make_trailer_repo(
+            "repo-1340-hdr-wild",
+            [f"feat(llm): attempt wildcard via unchanged header\n\nAIR-Change: header:{kernel_hdr} #1340"],
+        )
+        res_wild = _run_checker(
+            [
+                "--repo-root",
+                str(repo_wild),
+                "--baseline-dump",
+                str(self._shared_dump),
+                "--candidate-dump",
+                str(cand_wild),
+                "--trailer-range",
+                range_wild,
+                "--skip-negative",
+            ],
+            mock_bin=self.mock_bin,
+        )
+        self.assertNotEqual(res_wild.returncode, 0, f"unmodified header must not act as wildcard:\n{res_wild.stdout}")
+        self.assertIn("was not modified", res_wild.stdout + res_wild.stderr)
+
+        # Case D: header sha changed (comment-only), but 0 units changed AIR/flags/entries -> FAIL.
+        cand_noop, m_noop, data_noop = self._copy_shared_dump("cand-1340-hdr-noop")
+        for hdr in self._find_unit(data_noop, "kg_llm_transcendental")["headers"]:
+            if hdr["path"] == rope_hdr:
+                hdr["sha256"] = "c" * 64
+        m_noop.write_text(json.dumps(data_noop), encoding="utf-8")
+        res_noop = _run_checker(
+            [
+                "--repo-root",
+                str(repo_ok),
+                "--baseline-dump",
+                str(self._shared_dump),
+                "--candidate-dump",
+                str(cand_noop),
+                "--trailer-range",
+                range_ok,
+                "--skip-negative",
+            ],
+            mock_bin=self.mock_bin,
+        )
+        self.assertNotEqual(res_noop.returncode, 0, f"header declaration with 0 changed units must fail:\n{res_noop.stdout}")
+        self.assertIn("no AIR, flag, or entry-point change", res_noop.stdout + res_noop.stderr)
+
+    def test_prose_air_change_in_commit_body_is_ignored(self) -> None:
+        """#1340: AIR-Change mentioned in commit prose (not trailer block) neither satisfies nor fails a check."""
+        repo, rev_range = self._make_trailer_repo(
+            "repo-1340-prose",
+            [
+                "docs(ci): describe trailer format\n\n"
+                "Prose paragraph mentioning:\n"
+                "AIR-Change: kg_llm_core #1340\n"
+                "is not a commit trailer block.\n\n"
+                "Closes #1340"
+            ],
+        )
+        # Unchanged dumps + prose mention -> PASS (not treated as unused trailer).
+        res_same = _run_checker(
+            [
+                "--repo-root",
+                str(repo),
+                "--baseline-dump",
+                str(self._shared_dump),
+                "--candidate-dump",
+                str(self._shared_dump),
+                "--trailer-range",
+                rev_range,
+                "--skip-negative",
+            ],
+            mock_bin=self.mock_bin,
+        )
+        self.assertEqual(res_same.returncode, 0, f"prose should be ignored:\n{res_same.stdout}\n{res_same.stderr}")
+
+        # Changed dump + prose mention only -> FAIL (prose cannot declare a change).
+        cand_dir, m_path, data = self._copy_shared_dump("cand-1340-prose-change")
+        self._mutate_unit_source(cand_dir, data, "kg_llm_core", "\n// real change\n")
+        m_path.write_text(json.dumps(data), encoding="utf-8")
+        res_diff = _run_checker(
+            [
+                "--repo-root",
+                str(repo),
+                "--baseline-dump",
+                str(self._shared_dump),
+                "--candidate-dump",
+                str(cand_dir),
+                "--trailer-range",
+                rev_range,
+                "--skip-negative",
+            ],
+            mock_bin=self.mock_bin,
+        )
+        self.assertNotEqual(res_diff.returncode, 0, f"prose must not satisfy declaration:\n{res_diff.stdout}")
+
+    @unittest.skipUnless(_has_real_metal(), "real xcrun metal compiler unavailable")
+    def test_real_metal_comment_only_change_passes_without_declaration_and_fails_if_declared(self) -> None:
+        """#1340: comment-only source change with identical real-Metal AIR passes undeclared and fails if declared."""
+        cand_dir, m_path, data = self._copy_shared_dump("cand-1340-comment-only")
+        self._mutate_unit_source(cand_dir, data, "kg_llm_core", "\n// comment-only edit with identical AIR\n")
+        m_path.write_text(json.dumps(data), encoding="utf-8")
+
+        # Undeclared: PASS!
+        res_pass = _run_checker(
+            [
+                "--baseline-dump",
+                str(self._shared_dump),
+                "--candidate-dump",
+                str(cand_dir),
+                "--skip-negative",
+                "--unit",
+                "core",
+            ]
+        )
+        self.assertEqual(res_pass.returncode, 0, f"stdout:\n{res_pass.stdout}\nstderr:\n{res_pass.stderr}")
+        self.assertNotIn("[DECLARED]", res_pass.stdout)
+
+        # Declared despite identical AIR: FAIL!
+        repo, rev_range = self._make_trailer_repo(
+            "repo-1340-comment-declared",
+            ["style(llm): comment edit\n\nAIR-Change: kg_llm_core #1340"],
+        )
+        res_fail = _run_checker(
+            [
+                "--repo-root",
+                str(repo),
+                "--baseline-dump",
+                str(self._shared_dump),
+                "--candidate-dump",
+                str(cand_dir),
+                "--trailer-range",
+                rev_range,
+                "--skip-negative",
+                "--unit",
+                "core",
+            ]
+        )
+        self.assertNotEqual(res_fail.returncode, 0, f"comment-only change with AIR-Change trailer must fail:\n{res_fail.stdout}")
+        self.assertIn("no AIR, flag, or entry-point change", res_fail.stdout + res_fail.stderr)
 
 
 if __name__ == "__main__":

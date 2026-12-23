@@ -5,8 +5,8 @@
 //! Zero dependency on MLX or vendored MLX `steel/` headers. All kernels live in
 //! `packages/groups/nax/kernels/qs_mxfp.metal` (single-owner `quickgroup-nax` unit,
 //! AOT-precompiled via `precompiled_metallibs` when Metal 4 is available, with transparent
-//! runtime compilation fallback) and compile with `.math_mode = .mlx_safe` when the caller's
-//! `order` is `.mlx`, or `.fast` otherwise.
+//! runtime compilation fallback) with pipeline math mode owned by `math_mode.resolveOrderMode`
+//! (`.native` follows `fromOrder(.fast_lossless)` / `metal_units.primaryMode(.qs_mxfp)`; `.mlx_abi` compiles `.mlx_stock`).
 
 const std = @import("std");
 const types = @import("types.zig");
@@ -24,6 +24,7 @@ const Pipeline = device.Pipeline;
 const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
+const metal_units = @import("metal_units");
 
 pub const SOURCE: []const u8 = @import("quickgroup_nax").MXFP_MSL;
 
@@ -159,11 +160,18 @@ inline fn ceilDiv(a: u32, b: u32) u32 {
     return if (a == 0) 0 else (a - 1) / b + 1;
 }
 
+/// Site 3 (#520 D5 exception): native `fast_lossless` stays `.fast` because Apple M5 Ultra
+/// two-process 12-round ABBA confirms `.mlx_safe` regresses QMV/QMM in both processes (0 diffs):
+/// `mxfp8_qmv_m8_4k` 14.20/14.17us -> 15.62/15.63us (+10.00% / +10.28%),
+/// `mxfp8_qmv_m1_4k` 10.30/6.91us -> 10.96/7.31us (+6.38% / +5.77%),
+/// `mxfp4_qmv_m1_4k` 5.98/6.01us -> 6.15/6.17us (+2.89% / +2.77%),
+/// `mxfp4_qmm_m32_4k` 58.62/58.47us -> 59.63/59.48us (+1.73% / +1.72%).
+/// `mlx_abi` compiles `.mlx_stock` per `#562` D1 / `#919`.
 pub fn bundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) KernelBundle {
     return .{
         .fn_name_z = fn_name_z,
         .msl_source = SOURCE,
-        .math_mode = types.resolveMode(caller, order, .fast, .mlx_safe),
+        .math_mode = types.resolveOrderMode(caller, order, metal_units.primaryMode(.qs_mxfp)),
     };
 }
 

@@ -1,6 +1,6 @@
 # Backend plugin packages
 
-**Status:** package overview for quicksilver-ai/quicksilver main, checked against 994d1177 on 2026-12-22. We checked the Packages table, its intro sentence and the diagram's run band against d19347a2 on 2026-12-22. "We" is the Quicksilver maintainers.
+**Status:** package overview for quicksilver-ai/quicksilver main, checked against 994d1177 on 2026-12-22. We checked the Packages table, its intro sentence and the diagram's run band against d19347a2 on 2026-12-22. We checked the Install with qpk paragraph and the diagram's install band against e0e1752c on 2026-12-22. "We" is the Quicksilver maintainers.
 
 A backend is the code that drives one GPU API, such as Apple Metal or NVIDIA CUDA. A backend plugin is a shared library that gives the runtime one backend at run time. The runtime loads it, checks it and then calls it through one table of functions, the vtable. Each package in this directory holds the entry file and the `quickpack.yaml` manifest of one in-tree backend plugin. The backend code itself is in `src/backend/`.
 
@@ -37,7 +37,7 @@ QUICKSILVER_BACKEND_PATH="$PWD/zig-out/lib" <your program>
 
 qpk is the Quicksilver package manager. A backend shorthand, `backend:<name>`, makes qpk fetch the backend package from this repository and build it. The [backend status](../../docs/ARCHITECTURE.md#backend-status) table says which shorthands qpk accepts. [Resolve the graph](../../docs/QUICKPACK-DESIGN.md#resolve-the-graph) owns the shorthand rules.
 
-qpk runs no build until you approve it. The QuickMetal README gives the [tested install flow](quickmetal/README.md#install-with-qpk): `init`, `add`, `resolve`, `approve`, `install`, `verify`, and an offline `install`. It also says [which revision qpk installs](quickmetal/README.md#which-revision-qpk-installs).
+qpk runs no build until you approve it, at the `qpk install` prompt or with `qpk approve`. The QuickMetal README gives the [tested install flow](quickmetal/README.md#install-with-qpk): `init`, `add`, `resolve`, `install`, `verify`, and an offline `install`. Headless runs add `qpk approve` before `install`. It also says [which revision qpk installs](quickmetal/README.md#which-revision-qpk-installs).
 
 qpk copies the built library to `.quickpack/backends/`, where the runtime finds it. `qpk run` adds that directory to `QUICKSILVER_BACKEND_PATH` for its child process. [Upgrade and recover](../../docs/QUICKPACK-SUPPORT.md#upgrade-and-recover) owns the approval rules.
 

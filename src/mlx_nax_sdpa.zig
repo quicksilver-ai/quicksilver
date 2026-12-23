@@ -3,8 +3,7 @@
 //!
 //! Ported from Apple MLX `scaled_dot_product_attention.cpp` + `steel_attention_nax.h` +
 //! `sdpa_vector.h` (`sdpa_split_reduce`), MIT License.
-//! Pipelines compile with `.math_mode = .precise` (`MTLMathModeSafe`) under `MathOrder.mlx`
-//! and `.math_mode = .fast` (`MTLMathModeFast`) under default `MathOrder.fast_lossless`.
+//! Pipeline math mode is owned by `math_mode.resolveFromOrder`.
 
 const std = @import("std");
 const op_contract = @import("op_contract");
@@ -77,11 +76,17 @@ comptime {
 
 const ceilDiv = types.ceilDiv;
 
+/// Site 7 (#520 D5 exception): native `fast_lossless` stays `.fast` because D=256 full NAX
+/// (`qs_mlx_attn_nax_dsplit_bf16_d256`) regresses across all three safe modes on Apple M5 Max
+/// (8-round interleaved ABBA: S=1024 `437.0us -> 466.2us` +6.69% `.mlx_safe` / `465.0us` +6.42%
+/// `.mlx_stock` / `459.9us` +5.24% `.precise`; S=2048 `1475.9us -> 1550.2us` +5.03% `.mlx_safe` /
+/// `1558.8us` +5.61% `.mlx_stock` / `1519.5us` +2.95% `.precise`; `safe_vs_stock=0` diffs).
+/// `mlx_abi` (`mlx_fast_scaled_dot_product_attention`) compiles `.mlx_stock` per `#562` D1 / `#919`.
 pub fn bundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) KernelBundle {
     return .{
         .fn_name_z = fn_name_z,
         .msl_source = SOURCE,
-        .math_mode = types.resolveMode(caller, order, .fast, .precise),
+        .math_mode = types.resolveFromOrder(caller, order),
     };
 }
 

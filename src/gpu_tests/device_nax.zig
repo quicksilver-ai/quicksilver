@@ -537,22 +537,23 @@ test "gpu: NAX int8->int32 Q4-G64 accumulator boundary" {
     try std.testing.expectEqual(qs.f32ToBf16(975_360.0), (try y_bf16.logical(u16))[0]);
     try y_bf16.expectBf16Floors(ref_bf16, fl_bf16, test_operands.BF16_2ULP_REL);
 
-    // Same guarantee under `.fast_lossless` (`ops.q4G64GemmWithScratch` fast path).
+    // Same guarantee under `.fast_lossless` (`ops.q4G64GemmWithScratch` fast path; MM-2b Site 5 compiles `.precise`).
     var fast_cache = qs.PipelineCache.init(std.testing.allocator);
     defer fast_cache.deinit();
+    const fast_qmm_mode = qs.mlx_nax_qmm.bundle("qs_q4_g64_mlx_qmm_t_nax_staged_bf16", .fast_lossless, .native).math_mode;
     const staged_fast_key = qs.PipelineCache.hashStaticKey(
         ctx.dev.vt.kind,
         .msl,
         qs.mlx_nax_qmm.SOURCE,
         "qs_q4_g64_mlx_qmm_t_nax_staged_bf16",
-        .fast,
+        fast_qmm_mode,
     );
     const int8_fast_key = qs.PipelineCache.hashStaticKey(
         ctx.dev.vt.kind,
         .msl,
         qs.mlx_nax_qmm.SOURCE,
         "qs_q4_g64_mlx_qmm_t_int_nax_bf16",
-        .fast,
+        fast_qmm_mode,
     );
     var cb_fast = try ctx.beginCommandBuffer(true);
     var enc_fast = try cb_fast.beginCompute();
@@ -612,7 +613,7 @@ test "gpu 35: Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX 0-ULP parity & 4 KiB MedConstR
         defer bm128_lo_cache.deinit();
 
         const order: qs.MathOrder = .fast_lossless;
-        const math_mode: qs.MathMode = if (order == .mlx) .precise else .fast;
+        const math_mode: qs.MathMode = qs.mlx_nax_qmm.bundle("qs_q4_g64_mlx_qmm_t_int_nax_bf16", order, .native).math_mode;
         const bm64_key = qs.PipelineCache.hashStaticKey(
             ctx.dev.vt.kind,
             .msl,

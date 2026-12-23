@@ -113,6 +113,9 @@ pub const SourceKind = enum {
     }
 };
 
+/// Human-readable summary of the `isSafeName` character and structure rules.
+pub const PACKAGE_NAME_RULES = "allowed: 1..128 ASCII [A-Za-z0-9._-], no leading '-', not '.' or '..', no '..', and not a .git metadata name";
+
 /// Validates safe single-component names (dep names, runtime versions, filenames):
 /// non-empty, ASCII `[A-Za-z0-9._-]`, not `.`/`..`, no `..`, not starting with `-`,
 /// and not matching `isGitMetadataSegment`.
@@ -125,6 +128,15 @@ pub fn isSafeName(s: []const u8) bool {
         if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.')) return false;
     }
     return true;
+}
+
+/// Single owner for validating root `package.name` values (#1300).
+/// Called by `Manifest.initDefault` (`qpk init`) and `Manifest.parseFromYaml`.
+pub fn validatePackageName(name: []const u8) error{InvalidName}!void {
+    if (!isSafeName(name)) {
+        std.debug.print("qpk: invalid package.name '{s}' ({s})\n", .{ name, PACKAGE_NAME_RULES });
+        return error.InvalidName;
+    }
 }
 
 /// Validates safe lowercase endpoint identifiers (`default`, `metal`, `rdna4`, `rdna4-gfx1201`, `cuda`, `hip`, `cpu`):
@@ -880,6 +892,7 @@ pub const Manifest = struct {
     deps: std.ArrayListUnmanaged(DepSpec) = .empty,
 
     pub fn initDefault(allocator: Allocator, pkg_name: []const u8) !Manifest {
+        try validatePackageName(pkg_name);
         const name_dup = try allocator.dupe(u8, pkg_name);
         return .{
             .allocator = allocator,
@@ -1034,6 +1047,7 @@ pub const Manifest = struct {
         } else root_map;
 
         if (pkg_map.getOptionalString("name", null) catch return error.InvalidManifest) |n| {
+            try validatePackageName(n);
             const dup_n = try allocator.dupe(u8, n);
             allocator.free(m.name);
             m.name = dup_n;
@@ -3969,5 +3983,40 @@ test "error-path: Manifest.providedBackendsAlloc" {
             }
         }
     }.providedBackends, .{&m});
+    try std.testing.expect(runs >= 2);
+}
+
+test "error-path: validatePackageName" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    try validatePackageName("control-app");
+    try validatePackageName("pkg_1.2");
+
+    for ([_][]const u8{ "", "a b", "a/b", "a..b", "root:x", ".git", ".GIT", "-x", ".", ".." }) |bad| {
+        try std.testing.expectError(error.InvalidName, validatePackageName(bad));
+        try std.testing.expectError(error.InvalidName, Manifest.initDefault(gpa, bad));
+    }
+
+    // Both `package.name` and root-level `name:` go through `validatePackageName` (#1300).
+    try std.testing.expectError(error.InvalidName, Manifest.parseFromYaml(gpa, "package:\n  name: \"\"\n"));
+    try std.testing.expectError(error.InvalidName, Manifest.parseFromYaml(gpa, "package:\n  name: \"a b\"\n"));
+    try std.testing.expectError(error.InvalidName, Manifest.parseFromYaml(gpa, "name: \"\"\n"));
+    try std.testing.expectError(error.InvalidName, Manifest.parseFromYaml(gpa, "name: \"a b\"\n"));
+
+    var ok_init = try Manifest.initDefault(gpa, "control-app");
+    defer ok_init.deinit();
+    try std.testing.expectEqualStrings("control-app", ok_init.name);
+
+    var ok_parse = try Manifest.parseFromYaml(gpa, "package:\n  name: control-app\n");
+    defer ok_parse.deinit();
+    try std.testing.expectEqualStrings("control-app", ok_parse.name);
+
+    const runs = try qsgate.run(struct {
+        fn runCheck(a: Allocator) !void {
+            try validatePackageName("control-app");
+            var m = try Manifest.initDefault(a, "control-app");
+            defer m.deinit();
+        }
+    }.runCheck, .{});
     try std.testing.expect(runs >= 2);
 }
