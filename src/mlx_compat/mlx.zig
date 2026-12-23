@@ -20691,10 +20691,13 @@ fn mxfpGatherQmm(
         lhs_c = prepareGatherIndexBox(lhs_indices, bcast[0..batch_nd], s) orelse return failErr("mlx_gather_qmm: invalid lhs_indices");
         rhs_c = prepareGatherIndexBox(rhs_indices, bcast[0..batch_nd], s) orelse return failErr("mlx_gather_qmm: invalid rhs_indices");
     } else if (has_rhs) {
-        rhs_c = prepareGatherIndexBox(rhs_indices, null, s) orelse return failErr("mlx_gather_qmm: invalid rhs_indices");
-        batch_nd = rhs_c.?.meta().ndim;
+        var x_batch_c: [ext.types.MAX_DIMS]c_int = @splat(0);
+        for (0..x_nd - 2) |i| x_batch_c[i] = @intCast(xb_raw.meta().shape[i]);
+        var bcast: MatrixShape = undefined;
+        batch_nd = matrixBatch(&bcast, x_batch_c[0 .. x_nd - 2], getShape(rhs_indices)) orelse return failErr("mlx_gather_qmm: index broadcast mismatch");
         if (batch_nd + 2 > ext.types.MAX_DIMS) return failErr("mlx_gather_qmm: output ndim exceeds MAX_DIMS");
-        for (0..batch_nd) |i| out_dims[i] = rhs_c.?.meta().shape[i];
+        for (0..batch_nd) |i| out_dims[i] = bcast[i];
+        rhs_c = prepareGatherIndexBox(rhs_indices, bcast[0..batch_nd], s) orelse return failErr("mlx_gather_qmm: invalid rhs_indices");
     } else if (has_lhs) {
         lhs_c = prepareGatherIndexBox(lhs_indices, null, s) orelse return failErr("mlx_gather_qmm: invalid lhs_indices");
         batch_nd = lhs_c.?.meta().ndim;
@@ -20715,11 +20718,11 @@ fn mxfpGatherQmm(
     else
         lhs_batches;
 
-    // Stock MLX 0.33.0 single route owner (#1337) for bf16 MXFP8 R==1 gather_qmm:
-    // - sorted grouped `mxfp8_gather_qmm_rhs_nax` (NAX, bm 32/64) or `mxfp8_gather_qmm_rhs`
+    // Stock MLX 0.33.0 single route owner (#1337, #579) for bf16 MXFP8/MXFP4 R==1 gather_qmm:
+    // - sorted grouped `{mxfp8,mxfp4}_gather_qmm_rhs_nax` (NAX, bm 32/64) or `{mxfp8,mxfp4}_gather_qmm_rhs`
     //   (non-NAX, bm 16) when `B >= 16 && sorted_indices && !has_lhs && has_rhs && B/E >= 4`;
-    // - Metal 3.2 `mxfp8_gather_qmv{,_fast}` otherwise (both NAX and non-NAX).
-    if (mode == .mxfp8 and M_batch > 0 and R == 1 and N > 0 and gs_c == null and xb_raw.meta().dtype == .bfloat16) blk_mxfp_route: {
+    // - Metal 3.2 `{mxfp8,mxfp4}_gather_qmv{,_fast}` otherwise (both NAX and non-NAX).
+    if ((mode == .mxfp8 or mode == .mxfp4) and M_batch > 0 and R == 1 and N > 0 and gs_c == null and xb_raw.meta().dtype == .bfloat16) blk_mxfp_route: {
         if (lhs_batches == 0) return failErr("mlx_gather_qmm: zero lhs_batches");
         const b_i32 = std.math.cast(i32, M_batch) orelse break :blk_mxfp_route;
         const e_i32 = std.math.cast(i32, E) orelse break :blk_mxfp_route;
@@ -20732,9 +20735,9 @@ fn mxfpGatherQmm(
             break :blk_nax ac.ctx.dev.info.supportsNax();
         };
         const route = stock_route.routeGatherQmm(.{
-            .mode = .mxfp8,
+            .mode = if (mode == .mxfp8) .mxfp8 else .mxfp4,
             .dtype = .bfloat16,
-            .bits = 8,
+            .bits = @intCast(b),
             .group_size = 32,
             .transpose = transpose_w,
             .m = 1,
