@@ -9843,10 +9843,13 @@ fn runSliceUpdateOp(
 
     var slice_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     var total: u32 = 1;
+    var has_neg_strides = false;
+    var full_slice = true;
     for (0..nd) |d| {
         const dim: i64 = src.meta().shape[d];
         const step: i64 = sr_p[d];
         if (step == 0) return -1;
+        if (step < 0) has_neg_strides = true;
         const len: i64 = if (step > 0) blk_p: {
             const s0 = clampSliceIdx(st_p[d], dim);
             const s1 = clampSliceIdx(sp_p[d], dim);
@@ -9863,25 +9866,14 @@ fn runSliceUpdateOp(
         };
         const len_u32 = std.math.cast(u32, len) orelse return -1;
         slice_dims[d] = @intCast(len);
+        if (slice_dims[d] != src.meta().shape[d]) full_slice = false;
         total = std.math.mul(u32, total, len_u32) catch return -1;
     }
 
-    // Validate `update` is broadcastable into `slice_dims` (stock MLX refuses broadcasting
-    // `slice_dims` up to a larger `update`).
-    const upd_nd: usize = upd_raw.meta().ndim;
-    if (upd_nd > nd) {
-        for (0..upd_nd - nd) |d| {
-            if (upd_raw.meta().shape[d] != 1) return failErr("[" ++ op_name ++ "] cannot broadcast update into slice shape");
-        }
-    }
-    for (0..nd) |d| {
-        if (d + upd_nd >= nd) {
-            const ui = d + upd_nd - nd;
-            const ud = upd_raw.meta().shape[ui];
-            if (ud != slice_dims[d] and ud != 1) {
-                return failErr("[" ++ op_name ++ "] cannot broadcast update into slice shape");
-            }
-        }
+    // Match stock ops.cpp:986 (`broadcast_to(astype(update), upd_shape)`): refuse when `update`
+    // has more dims than the slice or any right-aligned dim cannot broadcast into `slice_dims`.
+    if (!broadcastsInto(upd_raw, slice_dims[0..nd])) {
+        return failErr("[" ++ op_name ++ "] cannot broadcast update into slice shape");
     }
     if (total == 0) {
         const out_empty = copyBoxContiguous(src) catch return -1;
@@ -9898,16 +9890,6 @@ fn runSliceUpdateOp(
         if (mlx_array_set(&upd_cast, update_arr) != 0) return -1;
     }
 
-    // Squeeze any leading size-1 dims if `upd_nd > nd` so binary op result has exact shape `slice_dims`.
-    if (upd_nd > nd) {
-        var sq_sh: [ext.types.MAX_DIMS]c_int = @splat(0);
-        for (0..nd) |d| sq_sh[d] = upd_raw.meta().shape[d + upd_nd - nd];
-        var reshaped = mlx_array_new();
-        defer _ = mlx_array_free(reshaped);
-        if (mlx_reshape(&reshaped, upd_cast, &sq_sh, nd, s) != 0) return -1;
-        if (mlx_array_set(&upd_cast, reshaped) != 0) return -1;
-    }
-
     var combined = mlx_array_new();
     defer _ = mlx_array_free(combined);
     {
@@ -9921,6 +9903,22 @@ fn runSliceUpdateOp(
             .prod => mlx_multiply(&combined, cur, upd_cast, s),
         };
         if (bin_rc != 0) return -1;
+    }
+    // Match stock ops.cpp:988-1001 + reduction/ops.h Max/Min: full positive-stride slices run
+    // binary maximum/minimum (preserving input NaN bits); partial or negative-stride slices run
+    // SliceUpdate with reduction Max/Min, which canonicalizes any NaN result to quiet NaN.
+    const is_full_pos_slice = !has_neg_strides and full_slice;
+    if (!is_full_pos_slice and (op == .max or op == .min) and isFloatDType(src.meta().dtype)) {
+        var is_nan = mlx_array_new();
+        defer _ = mlx_array_free(is_nan);
+        if (mlx_isnan(&is_nan, combined, s) != 0) return -1;
+        const qnan = floatScalar(std.math.nan(f64), src.meta().dtype);
+        if (qnan.ctx == null) return -1;
+        defer _ = mlx_array_free(qnan);
+        var canonical = mlx_array_new();
+        defer _ = mlx_array_free(canonical);
+        if (mlx_where(&canonical, is_nan, qnan, combined, s) != 0) return -1;
+        if (mlx_array_set(&combined, canonical) != 0) return -1;
     }
     // `cur` is now released, so `mlx_slice_update` can still donate `src_arr` if `res.ctx == src_arr.ctx`.
     return mlx_slice_update(res, src_arr, combined, start, start_num, stop, stop_num, strides, strides_num, s);
@@ -12779,8 +12777,8 @@ fn runReduceAxis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, op:
     }
 
     const fn_name: [:0]const u8 = switch (work_dt) {
-        // Every valid (work_dt, op) combination for f32/bf16/f16-prod/i32/bool takes `ext.ops.reduceAxisWithScratch` above.
-        .float32, .bfloat16, .float16, .int32, .bool_ => unreachable,
+        // Every valid (work_dt, op) combination for f32/bf16/i32/bool takes `ext.ops.reduceAxisWithScratch` above.
+        .float32, .bfloat16, .int32, .bool_ => unreachable,
         .uint32 => "qs_reduce_axis_u32",
         .int64 => "qs_reduce_axis_i64",
         .uint64 => "qs_reduce_axis_u64",
@@ -13276,10 +13274,23 @@ pub fn mlx_var_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_n
     var v_sum = mlx_array_new();
     defer _ = mlx_array_free(v_sum);
     if (mlx_sum_axes(&v_sum, sq, axes, axes_num, keepdims, s) != 0) return -1;
-    const denom_f64: f64 = @max(0.0, numel - @as(f64, @floatFromInt(ddof)));
-    const denom = floatScalar(denom_f64, out_dt);
-    if (denom.ctx == null) return -1;
+    // Match stock ops.cpp:2536-2544: round numel and ddof to `out_dt` first, then subtract
+    // and clamp with `maximum(..., 0)` in `out_dt`.
+    const numel_arr = floatScalar(numel, out_dt);
+    if (numel_arr.ctx == null) return -1;
+    defer _ = mlx_array_free(numel_arr);
+    const ddof_arr = floatScalar(@floatFromInt(ddof), out_dt);
+    if (ddof_arr.ctx == null) return -1;
+    defer _ = mlx_array_free(ddof_arr);
+    const zero_arr = floatScalar(0.0, out_dt);
+    if (zero_arr.ctx == null) return -1;
+    defer _ = mlx_array_free(zero_arr);
+    var sub_denom = mlx_array_new();
+    defer _ = mlx_array_free(sub_denom);
+    if (mlx_subtract(&sub_denom, numel_arr, ddof_arr, s) != 0) return -1;
+    var denom = mlx_array_new();
     defer _ = mlx_array_free(denom);
+    if (mlx_maximum(&denom, sub_denom, zero_arr, s) != 0) return -1;
     return mlx_divide(res, v_sum, denom, s);
 }
 

@@ -3543,7 +3543,8 @@ static void f_var_axes(const row *r) {
 }
 static void f_std_axes(const row *r) {
     mlx_array x=make_reduce_in(r);
-    RUN(mlx_std_axes(&y,x,sum_cases[r->param].axes,sum_cases[r->param].n,sum_cases[r->param].keep,r->param&1,s));
+    if(r->param==8) RUN(mlx_std_axes(&y,x,sum_cases[5].axes,sum_cases[5].n,sum_cases[5].keep,-1,s));
+    else RUN(mlx_std_axes(&y,x,sum_cases[r->param].axes,sum_cases[r->param].n,sum_cases[r->param].keep,r->param&1,s));
     release(x);
 }
 static void f_var_empty(const row *r) {
@@ -3667,12 +3668,36 @@ static void f_slice_update_op_special(const row *r) {
     RUN(call_slice_update_op(r->param,&y,src,upd,(int[]){0,0},2,(int[]){2,4},2,(int[]){1,2},2));
     release(upd); release(src);
 }
+// param: 0=partial max, 1=partial min, 2=full-pos max, 3=full-pos min.
+// Tests -NaN and payload NaN in both src and update to verify partial slices canonicalize
+// NaN (matching SliceUpdate Max/Min) while full positive-stride slices preserve input NaN bits.
+static void f_slice_update_op_nan_bits(const row *r) {
+    note_input(r,r->dt);
+    const float nnan=order_val_at(7), pnan=order_val_at(8);
+    const float svals[8]={nnan, 1.5f, pnan, -2.0f, 3.0f, nnan, -1.0f, pnan};
+    const float uvals_part[4]={2.0f, -0.5f, nnan, pnan};
+    const float uvals_full[8]={2.0f, nnan, -0.5f, pnan, nnan, 1.0f, pnan, 0.5f};
+    int op=(r->param&1)==0?1:2;
+    bool full=(r->param>=2);
+    mlx_array src=make_float_bits(r->dt,(int[]){2,4},2,svals,8);
+    if(full){
+        mlx_array upd=make_float_bits(r->dt,(int[]){2,4},2,uvals_full,8);
+        RUN(call_slice_update_op(op,&y,src,upd,(int[]){0,0},2,(int[]){2,4},2,(int[]){1,1},2));
+        release(upd);
+    }else{
+        mlx_array upd=make_float_bits(r->dt,(int[]){2,2},2,uvals_part,4);
+        RUN(call_slice_update_op(op,&y,src,upd,(int[]){0,0},2,(int[]){2,4},2,(int[]){1,2},2));
+        release(upd);
+    }
+    release(src);
+}
 static void f_slice_update_op_refusals(const row *r) {
     mlx_array src=in(r,0), out=mlx_array_new();
     mlx_array big=make(r->dt,(int[]){4,4},2,r->seeds[1]);
     mlx_array ok=make(r->dt,(int[]){2,2},2,r->seeds[1]);
+    mlx_array extra_dim=make(r->dt,(int[]){1,2,2},3,r->seeds[1]);
     mlx_set_error_handler(ignore_error,NULL,NULL);
-    int32_t refused[8];
+    int32_t refused[12];
     // Oversized update that cannot broadcast into (2,2) slice:
     refused[0]=mlx_slice_update_add(&out,src,big,(int[]){0,0},2,(int[]){2,2},2,(int[]){1,1},2,s)!=0;
     refused[1]=mlx_slice_update_max(&out,src,big,(int[]){0,0},2,(int[]){2,2},2,(int[]){1,1},2,s)!=0;
@@ -3684,9 +3709,14 @@ static void f_slice_update_op_refusals(const row *r) {
     // Wrong start/stop length:
     refused[6]=mlx_slice_update_min(&out,src,ok,(int[]){0},1,(int[]){2,2},2,(int[]){1,1},2,s)!=0;
     refused[7]=mlx_slice_update_prod(&out,src,ok,(int[]){0,0},2,(int[]){2},1,(int[]){1,1},2,s)!=0;
+    // Update with more dims than slice (leading size-1 dim): stock refuses via broadcast_to:
+    refused[8]=mlx_slice_update_add(&out,src,extra_dim,(int[]){0,0},2,(int[]){2,2},2,(int[]){1,1},2,s)!=0;
+    refused[9]=mlx_slice_update_max(&out,src,extra_dim,(int[]){0,0},2,(int[]){2,2},2,(int[]){1,1},2,s)!=0;
+    refused[10]=mlx_slice_update_min(&out,src,extra_dim,(int[]){0,0},2,(int[]){2,2},2,(int[]){1,1},2,s)!=0;
+    refused[11]=mlx_slice_update_prod(&out,src,extra_dim,(int[]){0,0},2,(int[]){2,2},2,(int[]){1,1},2,s)!=0;
     mlx_set_error_handler(report_error,NULL,NULL);
-    emit_ints(r->id,refused,8);
-    release(big); release(ok); release(out); release(src);
+    emit_ints(r->id,refused,12);
+    release(extra_dim); release(big); release(ok); release(out); release(src);
 }
 
 static void f_device(const row *r) {
