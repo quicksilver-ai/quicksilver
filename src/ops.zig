@@ -191,16 +191,6 @@ const QsMlxReduceParams = extern struct {
     tg2: u32,
 };
 
-const QsArgmaxParams = extern struct {
-    outer: u32,
-    reduce_len: u32,
-    inner: u32,
-    outer_blocks: u32,
-    chunk_len: u32,
-    blocks: u32,
-    extra: u32,
-};
-
 const QsSliceUpdateParams = extern struct {
     total: u32,
     ndim: u32,
@@ -311,6 +301,32 @@ pub fn groupOpsNormReduceBundle(fn_name_z: [:0]const u8, caller: MathCaller) Ker
 
 fn getGroupOpsNormReducePso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, caller: MathCaller) Error!Pipeline {
     return cache.getOrCompileBundle(dev, groupOpsNormReduceBundle(fn_name_z, caller));
+}
+
+pub fn groupOpsSoftmaxMlxBundle(fn_name_z: [:0]const u8, caller: MathCaller) KernelBundle {
+    _ = caller;
+    return .{
+        .fn_name_z = fn_name_z,
+        .msl_source = metal_units.get(.kg_ops_softmax_mlx).source,
+        .math_mode = .mlx_stock,
+    };
+}
+
+fn getGroupOpsSoftmaxMlxPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, caller: MathCaller) Error!Pipeline {
+    return cache.getOrCompileBundle(dev, groupOpsSoftmaxMlxBundle(fn_name_z, caller));
+}
+
+pub fn groupOpsArgReduceMlxBundle(fn_name_z: [:0]const u8, caller: MathCaller) KernelBundle {
+    _ = caller;
+    return .{
+        .fn_name_z = fn_name_z,
+        .msl_source = metal_units.get(.kg_ops_arg_reduce_mlx).source,
+        .math_mode = .mlx_stock,
+    };
+}
+
+fn getGroupOpsArgReduceMlxPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, caller: MathCaller) Error!Pipeline {
+    return cache.getOrCompileBundle(dev, groupOpsArgReduceMlxBundle(fn_name_z, caller));
 }
 
 pub fn groupOpsMatmulMlxBundle(fn_name_z: [:0]const u8, caller: MathCaller) KernelBundle {
@@ -1090,7 +1106,6 @@ fn dispatchRmsNormMetal(
     out: Tensor,
     eps: f32,
     v: op_contract.Validated(RmsNormRoute, RmsNormDims),
-    caller: MathCaller,
 ) Error!void {
     if (v.dims.M == 0) return;
     const params: QsRmsNormParams = .{
@@ -1106,7 +1121,7 @@ fn dispatchRmsNormMetal(
         .float32 => if (is_mlx) "qs_rms_norm_mlx_f32" else "qs_rms_norm_f32",
         else => unreachable,
     };
-    const pso = try getGroupOpsNormReducePso(dev, cache, fn_name, caller);
+    const pso = try getGroupOpsNormReducePso(dev, cache, fn_name, .native);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
@@ -1177,20 +1192,6 @@ pub fn rmsNorm(
     eps: f32,
     order: MathOrder,
 ) Error!void {
-    return rmsNormWithCaller(dev, cache, enc, x, weight, out, eps, order, .native);
-}
-
-fn rmsNormWithCaller(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    x: Tensor,
-    weight: ?Tensor,
-    out: Tensor,
-    eps: f32,
-    order: MathOrder,
-    caller: MathCaller,
-) Error!void {
     const r = try rmsNormRoute(dev, x, order);
     const facts: op_contract.Facts(RmsNormArg) = .init(.{
         .x = x.facts(),
@@ -1199,7 +1200,7 @@ fn rmsNormWithCaller(
     });
     const v = try op_contract.validate(&rms_norm_contract, r, &facts, r);
     switch (v.route) {
-        .metal_fast, .metal_mlx => try dispatchRmsNormMetal(dev, cache, enc, x, weight, out, eps, v, caller),
+        .metal_fast, .metal_mlx => try dispatchRmsNormMetal(dev, cache, enc, x, weight, out, eps, v),
         .cuda => try dispatchRmsNormCuda(dev, cache, enc, x, weight, out, eps, v),
     }
 }
@@ -8490,44 +8491,84 @@ pub fn reduceAxis(
 pub const ArgmaxAxisArg = enum(u8) {
     src = 0,
     dst = 1,
-    scratch = 2,
 };
 
 pub const ArgmaxAxisRoute = enum(u8) {
-    one_pass_bf16 = 0,
-    one_pass_f32 = 1,
-    one_pass_i32 = 2,
-    two_pass_bf16 = 3,
-    two_pass_f32 = 4,
-    two_pass_i32 = 5,
+    mlx_stock = 0,
 };
 
 pub const ArgmaxAxisScalars = struct {
     axis: usize,
-    is_two_pass: bool = false,
 };
 
 pub const ArgmaxAxisDims = struct {
     outer: u32,
     reduce_len: u32,
     inner: u32,
+    total_out: u32,
 };
 
-fn argmaxUseTwoPass(dims: ArgmaxAxisDims) bool {
-    return dims.inner == 1 and dims.outer > 0 and dims.outer <= 16 and dims.reduce_len > 4096;
+const ARG_REDUCE_DTYPES = op_contract.DTypeSet.fromSlice(&.{
+    .bool_,
+    .uint8,
+    .uint16,
+    .uint32,
+    .uint64,
+    .int8,
+    .int16,
+    .int32,
+    .int64,
+    .float16,
+    .float32,
+    .bfloat16,
+});
+
+fn isArgReduceDTypeSupported(dt: types.DType) bool {
+    return switch (dt) {
+        .bool_,
+        .uint8,
+        .uint16,
+        .uint32,
+        .uint64,
+        .int8,
+        .int16,
+        .int32,
+        .int64,
+        .float16,
+        .float32,
+        .bfloat16,
+        => true,
+    };
 }
 
-fn argmaxPlanWithLimit(reduce_len: u32, elem_bytes: u32, pso_max_threads: u32) StockMlxReducePlan {
-    return stockMlxReducePlanWithLimit(.{
-        .outer = 1,
-        .reduce_len = reduce_len,
-        .inner = 1,
-        .all_reduce = true,
-    }, elem_bytes, pso_max_threads);
-}
-
-fn argmaxPlan(reduce_len: u32, elem_bytes: u32) StockMlxReducePlan {
-    return argmaxPlanWithLimit(reduce_len, elem_bytes, MLX_LOCAL_REDUCE_MAX_THREADS);
+fn stockArgReduceKernelName(dt: types.DType, is_max: bool) [:0]const u8 {
+    return if (is_max) switch (dt) {
+        .bool_ => "argmax_bool_",
+        .uint8 => "argmax_uint8",
+        .uint16 => "argmax_uint16",
+        .uint32 => "argmax_uint32",
+        .uint64 => "argmax_uint64",
+        .int8 => "argmax_int8",
+        .int16 => "argmax_int16",
+        .int32 => "argmax_int32",
+        .int64 => "argmax_int64",
+        .float16 => "argmax_float16",
+        .float32 => "argmax_float32",
+        .bfloat16 => "argmax_bfloat16",
+    } else switch (dt) {
+        .bool_ => "argmin_bool_",
+        .uint8 => "argmin_uint8",
+        .uint16 => "argmin_uint16",
+        .uint32 => "argmin_uint32",
+        .uint64 => "argmin_uint64",
+        .int8 => "argmin_int8",
+        .int16 => "argmin_int16",
+        .int32 => "argmin_int32",
+        .int64 => "argmin_int64",
+        .float16 => "argmin_float16",
+        .float32 => "argmin_float32",
+        .bfloat16 => "argmin_bfloat16",
+    };
 }
 
 fn argmaxAxisDims(
@@ -8548,34 +8589,19 @@ fn argmaxAxisDims(
     if (outer_u > op_contract.index_limit or inner_u > op_contract.index_limit) return error.InvalidShape;
     const expected_dst = try op_contract.checkedMulU64(outer_u, inner_u);
     if (expected_dst > op_contract.index_limit) return error.InvalidShape;
-    const dims: ArgmaxAxisDims = .{
-        .outer = @intCast(outer_u),
-        .reduce_len = reduce_len,
-        .inner = @intCast(inner_u),
-    };
-    const need_scratch: u32 = if (s.is_two_pass) blk: {
-        const plan = argmaxPlan(reduce_len, reduceElemBytes(sf.dtype));
-        break :blk 2 * dims.outer * plan.outer_blocks;
-    } else 0;
-    if (need_scratch > 0 and facts.get(.scratch) == null) return error.InvalidShape;
     return .{
-        .dims = dims,
+        .dims = .{
+            .outer = @intCast(outer_u),
+            .reduce_len = reduce_len,
+            .inner = @intCast(inner_u),
+            .total_out = @intCast(expected_dst),
+        },
         .elems = .init(.{
             .src = try op_contract.checkedElemCount(sf),
             .dst = expected_dst,
-            .scratch = need_scratch,
         }),
     };
 }
-
-const ARGMAX_LAYOUT_RC = op_contract.LayoutCap(ArgmaxAxisRoute).init(.{
-    .one_pass_bf16 = .row_contiguous,
-    .one_pass_f32 = .row_contiguous,
-    .one_pass_i32 = .row_contiguous,
-    .two_pass_bf16 = .row_contiguous,
-    .two_pass_f32 = .row_contiguous,
-    .two_pass_i32 = .row_contiguous,
-});
 
 pub const argmax_axis_contract: op_contract.OpContract(
     ArgmaxAxisArg,
@@ -8588,9 +8614,9 @@ pub const argmax_axis_contract: op_contract.OpContract(
             .role = .buffer_ro,
             .required = true,
             .rank = op_contract.Rank.at_least_1,
-            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32, .int32 }),
+            .dtypes = ARG_REDUCE_DTYPES,
             .dtype_as = null,
-            .layout = ARGMAX_LAYOUT_RC,
+            .layout = op_contract.LayoutCap(ArgmaxAxisRoute).init(.{ .mlx_stock = .strided }),
             .extent = .exact,
             .in_place_with = null,
         },
@@ -8600,103 +8626,58 @@ pub const argmax_axis_contract: op_contract.OpContract(
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.fromSlice(&.{.uint32}),
             .dtype_as = null,
-            .layout = ARGMAX_LAYOUT_RC,
-            .extent = .at_least,
-            .in_place_with = null,
-        },
-        .scratch = .{
-            .role = .buffer_rw,
-            .required = false,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.fromSlice(&.{.uint32}),
-            .dtype_as = null,
-            .layout = ARGMAX_LAYOUT_RC,
+            .layout = op_contract.LayoutCap(ArgmaxAxisRoute).init(.{ .mlx_stock = .row_contiguous }),
             .extent = .at_least,
             .in_place_with = null,
         },
     }),
     .kernels = .init(.{
-        .one_pass_bf16 = &.{"qs_argmax_axis_1p_bf16"},
-        .one_pass_f32 = &.{"qs_argmax_axis_1p_f32"},
-        .one_pass_i32 = &.{"qs_argmax_axis_1p_i32"},
-        .two_pass_bf16 = &.{ "qs_argmax_axis_p1_bf16", "qs_argmax_axis_p2_f32" },
-        .two_pass_f32 = &.{ "qs_argmax_axis_p1_f32", "qs_argmax_axis_p2_f32" },
-        .two_pass_i32 = &.{ "qs_argmax_axis_p1_i32", "qs_argmax_axis_p2_i32" },
+        .mlx_stock = &.{
+            "argmax_bool_",
+            "argmax_uint8",
+            "argmax_uint16",
+            "argmax_uint32",
+            "argmax_uint64",
+            "argmax_int8",
+            "argmax_int16",
+            "argmax_int32",
+            "argmax_int64",
+            "argmax_float16",
+            "argmax_float32",
+            "argmax_bfloat16",
+            "argmin_bool_",
+            "argmin_uint8",
+            "argmin_uint16",
+            "argmin_uint32",
+            "argmin_uint64",
+            "argmin_int8",
+            "argmin_int16",
+            "argmin_int32",
+            "argmin_int64",
+            "argmin_float16",
+            "argmin_float32",
+            "argmin_bfloat16",
+        },
     }),
     .dims = argmaxAxisDims,
 };
 
 fn argmaxAxisRoute(dev: Device, src: Tensor, axis: usize) Error!ArgmaxAxisRoute {
+    _ = axis;
     return switch (dev.vt.kind) {
-        .metal => blk: {
-            if (src.dtype != .bfloat16 and src.dtype != .float32 and src.dtype != .int32) return Error.InvalidDType;
-            var two_pass = false;
-            if (src.ndim > 0 and src.ndim <= op_contract.MAX_DIMS and axis < src.ndim) {
-                const reduce_len = op_contract.checkedPosDimU32(src.shape[axis]) catch 0;
-                var outer_u: u64 = 1;
-                var ok = reduce_len > 0;
-                for (0..axis) |d| {
-                    const dim_u = op_contract.checkedDimU32(src.shape[d]) catch {
-                        ok = false;
-                        break;
-                    };
-                    outer_u = op_contract.checkedMulU64(outer_u, dim_u) catch {
-                        ok = false;
-                        break;
-                    };
-                }
-                var inner_u: u64 = 1;
-                for (axis + 1..src.ndim) |d| {
-                    const dim_u = op_contract.checkedDimU32(src.shape[d]) catch {
-                        ok = false;
-                        break;
-                    };
-                    inner_u = op_contract.checkedMulU64(inner_u, dim_u) catch {
-                        ok = false;
-                        break;
-                    };
-                }
-                if (ok and outer_u <= op_contract.index_limit and inner_u <= op_contract.index_limit) {
-                    two_pass = argmaxUseTwoPass(.{
-                        .outer = @intCast(outer_u),
-                        .reduce_len = reduce_len,
-                        .inner = @intCast(inner_u),
-                    });
-                }
-            }
-            break :blk switch (src.dtype) {
-                .bfloat16 => if (two_pass) .two_pass_bf16 else .one_pass_bf16,
-                .float32 => if (two_pass) .two_pass_f32 else .one_pass_f32,
-                .int32 => if (two_pass) .two_pass_i32 else .one_pass_i32,
-                else => unreachable,
-            };
-        },
+        .metal => if (isArgReduceDTypeSupported(src.dtype)) .mlx_stock else Error.InvalidDType,
         .cuda, .hip, .rdna4_hsa => Error.UnsupportedOperation,
     };
 }
 
-/// Single owner for the scratch element count (in `uint32` elements) required by
-/// `argmaxAxisWithScratch`: returns `2 * outer * outer_blocks` (`stockMlxReducePlan`) for
-/// multi-TG 2-pass contiguous row argmax (`inner == 1`, `outer <= 16`, `R > 4096`), and `0` otherwise.
+/// Stock MLX `arg_reduce.metal` is a single-pass strided kernel requiring zero scratch.
 pub fn argmaxAxisScratchElems(dev: Device, src: Tensor, axis: usize) Error!u32 {
-    const r = try argmaxAxisRoute(dev, src, axis);
-    const two_pass = switch (r) {
-        .two_pass_bf16, .two_pass_f32, .two_pass_i32 => true,
-        .one_pass_bf16, .one_pass_f32, .one_pass_i32 => false,
-    };
-    if (!two_pass) return 0;
-    const reduce_len = op_contract.checkedPosDimU32(src.shape[axis]) catch return 0;
-    var outer_u: u64 = 1;
-    for (0..axis) |d| {
-        const dim_u = op_contract.checkedDimU32(src.shape[d]) catch return 0;
-        outer_u = op_contract.checkedMulU64(outer_u, dim_u) catch return 0;
-    }
-    const plan = argmaxPlan(reduce_len, reduceElemBytes(src.dtype));
-    return 2 * @as(u32, @intCast(outer_u)) * plan.outer_blocks;
+    _ = try argmaxAxisRoute(dev, src, axis);
+    return 0;
 }
 
-/// Deterministic lowest-index-wins ArgMax along arbitrary `axis` (`bfloat16`, `float32`, `int32`
-/// -> `uint32`) with optional `uint32` scratch tensor for multi-TG 2-pass rows (`argmaxAxisScratchElems`).
+/// Deterministic lowest-index-wins ArgMax along arbitrary `axis` (all 12 Stock MLX dtypes
+/// -> `uint32`, verbatim `arg_reduce.metal`, zero scratch).
 pub fn argmaxAxisWithScratch(
     dev: Device,
     cache: *PipelineCache,
@@ -8706,103 +8687,84 @@ pub fn argmaxAxisWithScratch(
     axis: usize,
     scratch_opt: ?Tensor,
 ) Error!void {
-    return argmaxAxisWithScratchWithCaller(dev, cache, enc, src, dst, axis, scratch_opt, .native);
+    _ = scratch_opt;
+    return argReduceAxisWithCaller(dev, cache, enc, src, dst, axis, true, .native);
 }
 
-fn argmaxAxisWithScratchWithCaller(
+fn argReduceAxisWithCaller(
     dev: Device,
     cache: *PipelineCache,
     enc: *Encoder,
     src: Tensor,
     dst: Tensor,
     axis: usize,
-    scratch_opt: ?Tensor,
+    is_max: bool,
     caller: MathCaller,
 ) Error!void {
     const r = try argmaxAxisRoute(dev, src, axis);
-    const is_two_pass = switch (r) {
-        .two_pass_bf16, .two_pass_f32, .two_pass_i32 => true,
-        .one_pass_bf16, .one_pass_f32, .one_pass_i32 => false,
-    };
     const facts: op_contract.Facts(ArgmaxAxisArg) = .init(.{
         .src = src.facts(),
         .dst = dst.facts(),
-        .scratch = if (scratch_opt) |sc| sc.facts() else null,
     });
-    const scalars: ArgmaxAxisScalars = .{ .axis = axis, .is_two_pass = is_two_pass };
+    const scalars: ArgmaxAxisScalars = .{ .axis = axis };
     const v = try op_contract.validate(&argmax_axis_contract, r, &facts, scalars);
-    if (v.dims.outer == 0 or v.dims.inner == 0) return;
-    const ticket = v.ticket();
-    switch (v.route) {
-        .two_pass_bf16, .two_pass_f32, .two_pass_i32 => {
-            const sc = scratch_opt orelse return Error.InvalidShape;
-            const p1_name: [:0]const u8 = switch (v.route) {
-                .two_pass_bf16 => "qs_argmax_axis_p1_bf16",
-                .two_pass_f32 => "qs_argmax_axis_p1_f32",
-                .two_pass_i32 => "qs_argmax_axis_p1_i32",
-                else => unreachable,
-            };
-            const p2_name: [:0]const u8 = if (v.route == .two_pass_i32) "qs_argmax_axis_p2_i32" else "qs_argmax_axis_p2_f32";
-            const pso1 = try getGroupOpsNormReducePso(dev, cache, p1_name, caller);
-            const pso2 = try getGroupOpsNormReducePso(dev, cache, p2_name, caller);
-            const plan = argmaxPlanWithLimit(v.dims.reduce_len, reduceElemBytes(src.dtype), pso1.maxTotalThreadsPerThreadgroup());
-            const tg2 = mlxThreadgroupThreads(pso2, plan.outer_blocks, 4, std.math.maxInt(u32), 32, MLX_LOCAL_REDUCE_MAX_THREADS);
-            const ap: QsArgmaxParams = .{
-                .outer = v.dims.outer,
-                .reduce_len = v.dims.reduce_len,
-                .inner = 1,
-                .outer_blocks = plan.outer_blocks,
-                .chunk_len = plan.chunk_len,
-                .blocks = plan.blocks,
-                .extra = plan.extra,
-            };
-            try enc.bindPipeline(ticket, pso1);
-            try enc.setTensorReadOnly(src, 0);
-            try enc.setTensor(sc, 1);
-            try enc.setValue(QsArgmaxParams, &ap, 2);
-            try enc.launchThreadgroups(ticket, .{ 1, v.dims.outer, plan.outer_blocks }, .{ plan.tg_x, 1, 1 });
-            if (enc.recorder == null) enc.memoryBarrierBuffers();
+    if (v.dims.total_out == 0) return;
 
-            try enc.bindPipeline(ticket, pso2);
-            try enc.setTensorReadOnly(sc, 0);
-            try enc.setTensor(dst, 1);
-            try enc.setValue(QsArgmaxParams, &ap, 2);
-            try enc.launchThreadgroups(ticket, .{ 1, v.dims.outer, 1 }, .{ tg2, 1, 1 });
-        },
-        .one_pass_bf16, .one_pass_f32, .one_pass_i32 => {
-            const fn_name: [:0]const u8 = switch (v.route) {
-                .one_pass_bf16 => "qs_argmax_axis_1p_bf16",
-                .one_pass_f32 => "qs_argmax_axis_1p_f32",
-                .one_pass_i32 => "qs_argmax_axis_1p_i32",
-                else => unreachable,
-            };
-            const pso = try getGroupOpsNormReducePso(dev, cache, fn_name, caller);
-            const tg_x: u32 = if (v.dims.inner == 1)
-                mlxThreadgroupThreads(pso, v.dims.reduce_len, 4, std.math.maxInt(u32), 32, MLX_LOCAL_REDUCE_MAX_THREADS)
-            else
-                256;
-            const stride: u32 = tg_x * 4;
-            const blocks: u32 = if (v.dims.inner == 1) v.dims.reduce_len / stride else 0;
-            const extra: u32 = if (v.dims.inner == 1) v.dims.reduce_len - blocks * stride else v.dims.reduce_len;
-            const ap: QsArgmaxParams = .{
-                .outer = v.dims.outer,
-                .reduce_len = v.dims.reduce_len,
-                .inner = v.dims.inner,
-                .outer_blocks = 1,
-                .chunk_len = v.dims.reduce_len,
-                .blocks = blocks,
-                .extra = extra,
-            };
-            try enc.bindPipeline(ticket, pso);
-            try enc.setTensorReadOnly(src, 0);
-            try enc.setTensor(dst, 1);
-            try enc.setValue(QsArgmaxParams, &ap, 2);
-            try enc.launchThreadgroups(ticket, .{ v.dims.inner, v.dims.outer, 1 }, .{ tg_x, 1, 1 });
-        },
+    const pso = try getGroupOpsArgReduceMlxPso(dev, cache, stockArgReduceKernelName(src.dtype, is_max), caller);
+    const tg_x: u32 = mlxThreadgroupThreads(
+        pso,
+        v.dims.reduce_len,
+        4,
+        std.math.maxInt(u32),
+        32,
+        MLX_LOCAL_REDUCE_MAX_THREADS,
+    );
+
+    const out_ndim: usize = src.ndim - 1;
+    var shape_no_ax: [op_contract.MAX_DIMS]i32 = @splat(0);
+    var in_strides_no_ax: [op_contract.MAX_DIMS]i64 = @splat(0);
+    var out_strides_no_ax: [op_contract.MAX_DIMS]i64 = @splat(0);
+    var pos: usize = 0;
+    for (0..src.ndim) |d| {
+        if (d == axis) continue;
+        shape_no_ax[pos] = src.shape[d];
+        in_strides_no_ax[pos] = src.strides[d];
+        pos += 1;
     }
+    if (out_ndim > 0) {
+        var st_acc: i64 = 1;
+        var k: usize = out_ndim;
+        while (k > 0) {
+            k -= 1;
+            out_strides_no_ax[k] = st_acc;
+            st_acc *= shape_no_ax[k];
+        }
+    }
+    const axis_stride: i64 = src.strides[axis];
+    const axis_size: usize = @intCast(v.dims.reduce_len);
+    const zero_i32: i32 = 0;
+    const zero_i64: i64 = 0;
+
+    const ticket = v.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(src, 0);
+    try enc.setTensor(dst, 1);
+    if (out_ndim == 0) {
+        try enc.setValue(i32, &zero_i32, 2);
+        try enc.setValue(i64, &zero_i64, 3);
+        try enc.setValue(i64, &zero_i64, 4);
+    } else {
+        try enc.setBytes(std.mem.sliceAsBytes(shape_no_ax[0..out_ndim]).ptr, out_ndim * @sizeOf(i32), 2);
+        try enc.setBytes(std.mem.sliceAsBytes(in_strides_no_ax[0..out_ndim]).ptr, out_ndim * @sizeOf(i64), 3);
+        try enc.setBytes(std.mem.sliceAsBytes(out_strides_no_ax[0..out_ndim]).ptr, out_ndim * @sizeOf(i64), 4);
+    }
+    try enc.setValue(usize, &out_ndim, 5);
+    try enc.setValue(i64, &axis_stride, 6);
+    try enc.setValue(usize, &axis_size, 7);
+    try enc.launchThreads(ticket, .{ tg_x, v.dims.total_out, 1 }, .{ tg_x, 1, 1 });
 }
 
-/// Compatibility wrapper for single-pass ArgMax (`scratch_opt = null`).
+/// Deterministic single-pass ArgMax along arbitrary `axis` (`arg_reduce.metal`, all 12 dtypes).
 pub fn argmaxAxis(
     dev: Device,
     cache: *PipelineCache,
@@ -8811,7 +8773,19 @@ pub fn argmaxAxis(
     dst: Tensor,
     axis: usize,
 ) Error!void {
-    return argmaxAxisWithScratch(dev, cache, enc, src, dst, axis, null);
+    return argReduceAxisWithCaller(dev, cache, enc, src, dst, axis, true, .native);
+}
+
+/// Deterministic single-pass ArgMin along arbitrary `axis` (`arg_reduce.metal`, all 12 dtypes).
+pub fn argminAxis(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    dst: Tensor,
+    axis: usize,
+) Error!void {
+    return argReduceAxisWithCaller(dev, cache, enc, src, dst, axis, false, .native);
 }
 
 pub const ReduceRowLooped3dArg = enum(u8) {
@@ -9154,6 +9128,7 @@ pub const SoftmaxAxisDims = struct {
 
 fn isSoftmaxDTypePairSupported(src_dt: types.DType, dst_dt: types.DType) bool {
     if (src_dt == .bfloat16 and (dst_dt == .bfloat16 or dst_dt == .float32)) return true;
+    if (src_dt == .float16 and dst_dt == .float16) return true;
     if (src_dt == .float32 and dst_dt == .float32) return true;
     return false;
 }
@@ -9204,7 +9179,7 @@ pub const softmax_axis_contract: op_contract.OpContract(
             .role = .buffer_ro,
             .required = true,
             .rank = op_contract.Rank.at_least_1,
-            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16, .float32 }),
             .dtype_as = null,
             .layout = SOFTMAX_LAYOUT_RC,
             .extent = .exact,
@@ -9214,7 +9189,7 @@ pub const softmax_axis_contract: op_contract.OpContract(
             .role = .buffer_wo,
             .required = true,
             .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16, .float32 }),
             .dtype_as = null,
             .layout = SOFTMAX_LAYOUT_RC,
             .extent = .exact,
@@ -9222,12 +9197,38 @@ pub const softmax_axis_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .mlx_row = &.{ "qs_softmax_mlx_precise_f32", "qs_softmax_mlx_precise_bf16", "qs_softmax_mlx_bf16" },
+        .mlx_row = &.{
+            "block_softmax_float32",
+            "looped_softmax_float32",
+            "block_softmax_float16",
+            "looped_softmax_float16",
+            "block_softmax_bfloat16",
+            "looped_softmax_bfloat16",
+            "block_softmax_precise_float16",
+            "looped_softmax_precise_float16",
+            "block_softmax_precise_bfloat16",
+            "looped_softmax_precise_bfloat16",
+        },
         .small = &.{ "qs_softmax_axis_small_bf16", "qs_softmax_axis_small_bf16_to_f32", "qs_softmax_axis_small_f32" },
         .tree = &.{ "qs_softmax_axis_bf16", "qs_softmax_axis_bf16_to_f32", "qs_softmax_axis_f32" },
     }),
     .dims = softmaxAxisDims,
 };
+
+fn stockSoftmaxKernelName(dt: types.DType, precise: bool, looped: bool) [:0]const u8 {
+    return switch (dt) {
+        .float32 => if (looped) "looped_softmax_float32" else "block_softmax_float32",
+        .float16 => if (precise)
+            (if (looped) "looped_softmax_precise_float16" else "block_softmax_precise_float16")
+        else
+            (if (looped) "looped_softmax_float16" else "block_softmax_float16"),
+        .bfloat16 => if (precise)
+            (if (looped) "looped_softmax_precise_bfloat16" else "block_softmax_precise_bfloat16")
+        else
+            (if (looped) "looped_softmax_bfloat16" else "block_softmax_bfloat16"),
+        else => unreachable,
+    };
+}
 
 fn softmaxAxisRoute(dev: Device, src: Tensor, dst: Tensor, axis: usize, order: MathOrder) Error!SoftmaxAxisRoute {
     return switch (dev.vt.kind) {
@@ -9240,9 +9241,12 @@ fn softmaxAxisRoute(dev: Device, src: Tensor, dst: Tensor, axis: usize, order: M
                 const dim_u = op_contract.checkedDimU32(src.shape[d]) catch break :blk .tree;
                 inner_u = op_contract.checkedMulU64(inner_u, dim_u) catch break :blk .tree;
             }
-            if (order == .mlx and inner_u == 1 and src.dtype == dst.dtype and (src.dtype == .bfloat16 or src.dtype == .float32)) {
+            if (order == .mlx and inner_u == 1 and src.dtype == dst.dtype and
+                (src.dtype == .bfloat16 or src.dtype == .float16 or src.dtype == .float32))
+            {
                 break :blk .mlx_row;
             }
+            if (src.dtype == .float16 or dst.dtype == .float16) return Error.InvalidDType;
             if (reduce_len <= 32) break :blk .small;
             break :blk .tree;
         },
@@ -9270,21 +9274,55 @@ fn dispatchSoftmaxAxisMetal(
     const ticket = v.ticket();
     switch (v.route) {
         .mlx_row => {
-            const pso_mlx = try getGroupOpsNormReducePso(
+            // Verbatim Stock MLX 0.33.0 softmax dispatch (`mlx/backend/metal/softmax.cpp`):
+            // `axis_size <= 4096` -> `block_softmax_*` (fallback to `looped_softmax_*` if a
+            // device caps `max_tg_threads` so `4 * tg_x < axis_size`); `axis_size > 4096` ->
+            // `looped_softmax_*` with `tg_x = min(pso.max_tg_threads, 1024)`.
+            const SOFTMAX_LOOPED_LIMIT: u32 = 4096;
+            const axis_size_i32: i32 = @intCast(v.dims.reduce_len);
+            var looped: bool = v.dims.reduce_len > SOFTMAX_LOOPED_LIMIT;
+            var pso = try getGroupOpsSoftmaxMlxPso(
                 dev,
                 cache,
-                if (src.dtype == .float32) "qs_softmax_mlx_precise_f32" else if (precise) "qs_softmax_mlx_precise_bf16" else "qs_softmax_mlx_bf16",
+                stockSoftmaxKernelName(src.dtype, precise, looped),
                 caller,
             );
-            const tg_x: u32 = mlxThreadgroupThreads(pso_mlx, v.dims.reduce_len, 4, 4096, 32, MLX_LOCAL_REDUCE_MAX_THREADS);
-            var mlx_params = params;
-            // Force looped path whenever one N_READS=4 block pass cannot cover reduce_len
-            // (matches the kernel's `p.op == 0u && R <= 4u * lsize` guard).
-            mlx_params.op = if (v.dims.reduce_len > tg_x * 4) 1 else 0;
-            try enc.bindPipeline(ticket, pso_mlx);
+            var tg_x: u32 = mlxThreadgroupThreads(
+                pso,
+                v.dims.reduce_len,
+                4,
+                if (looped) 0 else SOFTMAX_LOOPED_LIMIT,
+                32,
+                MLX_LOCAL_REDUCE_MAX_THREADS,
+            );
+            if (!looped and v.dims.reduce_len > tg_x * 4) {
+                looped = true;
+                pso = try getGroupOpsSoftmaxMlxPso(
+                    dev,
+                    cache,
+                    stockSoftmaxKernelName(src.dtype, precise, true),
+                    caller,
+                );
+                tg_x = mlxThreadgroupThreads(
+                    pso,
+                    v.dims.reduce_len,
+                    4,
+                    0,
+                    32,
+                    MLX_LOCAL_REDUCE_MAX_THREADS,
+                );
+            }
+            // Stock MLX `softmax_looped` (`softmax.h:113-163`) writes `local_max[simd_group_id]`
+            // and reduces across all 32 simd lanes without pre-zeroing `local_max[0..31]`, so it
+            // requires a full 32-simdgroup (1024-thread) threadgroup. Fail closed if a device caps
+            // `max_tg_threads < 1024` rather than reading uninitialized threadgroup memory.
+            if (looped and tg_x < MLX_LOCAL_REDUCE_MAX_THREADS) {
+                return Error.ThreadgroupSizeExceeded;
+            }
+            try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
-            try enc.setValue(QsReduceParams, &mlx_params, 2);
+            try enc.setValue(i32, &axis_size_i32, 2);
             try enc.launchThreadgroups(ticket, .{ v.dims.outer, 1, 1 }, .{ tg_x, 1, 1 });
         },
         .small, .tree => {
@@ -10242,18 +10280,6 @@ pub const mlx_abi = struct {
     ) Error!void {
         return embedTakeWithCaller(dev, cache, enc, table, ids, out, .mlx_abi);
     }
-    pub fn rmsNorm(
-        dev: Device,
-        cache: *PipelineCache,
-        enc: *Encoder,
-        x: Tensor,
-        weight: ?Tensor,
-        out: Tensor,
-        eps: f32,
-        order: MathOrder,
-    ) Error!void {
-        return rmsNormWithCaller(dev, cache, enc, x, weight, out, eps, order, .mlx_abi);
-    }
     pub fn bf16DotProductMlx(
         dev: Device,
         cache: *PipelineCache,
@@ -10490,7 +10516,28 @@ pub const mlx_abi = struct {
         axis: usize,
         scratch_opt: ?Tensor,
     ) Error!void {
-        return argmaxAxisWithScratchWithCaller(dev, cache, enc, src, dst, axis, scratch_opt, .mlx_abi);
+        _ = scratch_opt;
+        return argReduceAxisWithCaller(dev, cache, enc, src, dst, axis, true, .mlx_abi);
+    }
+    pub fn argmaxAxis(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        src: Tensor,
+        dst: Tensor,
+        axis: usize,
+    ) Error!void {
+        return argReduceAxisWithCaller(dev, cache, enc, src, dst, axis, true, .mlx_abi);
+    }
+    pub fn argminAxis(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        src: Tensor,
+        dst: Tensor,
+        axis: usize,
+    ) Error!void {
+        return argReduceAxisWithCaller(dev, cache, enc, src, dst, axis, false, .mlx_abi);
     }
     pub fn softmaxAxisPrecise(
         dev: Device,
