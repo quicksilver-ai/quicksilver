@@ -242,8 +242,9 @@ const verify_c_impl = struct {
     pub fn copyBufferToHostForVerify(queue: *anyopaque, buf: *anyopaque, dst: []u8) Error!void {
         if (comptime !is_macos) return Error.UnsupportedOperation;
         if (dst.len == 0) return;
-        if (C.call(.qs_buffer_copy_to_host, .{ queue, buf, dst.ptr, dst.len }) != 0) {
-            logCmdBufFailure("metal.copyBufferToHostForVerify");
+        const rc = C.call(.qs_buffer_copy_to_host, .{ queue, buf, dst.ptr, dst.len });
+        if (rc != 0) {
+            if (rc == -2) logCmdBufFailure("metal.copyBufferToHostForVerify");
             return Error.CommandBufferExecutionFailed;
         }
     }

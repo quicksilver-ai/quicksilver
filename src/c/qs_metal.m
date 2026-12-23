@@ -32,12 +32,6 @@ _Static_assert(QS_MTL_FP_FUNCTIONS_PRECISE == (uint32_t)MTLMathFloatingPointFunc
 #include <string.h>
 
 static _Thread_local char g_qs_err[1024];
-static _Thread_local char g_qs_err_snap[1024];
-static _Thread_local uint64_t g_qs_err_gen_local = 0;
-static _Atomic uint64_t g_qs_err_gen_global = 0;
-static pthread_mutex_t g_qs_cmdbuf_err_mu = PTHREAD_MUTEX_INITIALIZER;
-static char g_qs_cmdbuf_err[1024];
-static uint64_t g_qs_cmdbuf_err_gen = 0;
 
 static void set_err(const char* msg) {
     if (msg == NULL) {
@@ -45,7 +39,6 @@ static void set_err(const char* msg) {
         return;
     }
     snprintf(g_qs_err, sizeof(g_qs_err), "%s", msg);
-    g_qs_err_gen_local = atomic_fetch_add_explicit(&g_qs_err_gen_global, 1ULL, memory_order_relaxed) + 1ULL;
 }
 
 static void set_err_ns(const char* prefix, NSError* err) {
@@ -54,7 +47,6 @@ static void set_err_ns(const char* prefix, NSError* err) {
     } else {
         snprintf(g_qs_err, sizeof(g_qs_err), "%s", prefix);
     }
-    g_qs_err_gen_local = atomic_fetch_add_explicit(&g_qs_err_gen_global, 1ULL, memory_order_relaxed) + 1ULL;
 }
 
 static const char* qs_mtl_cmdbuf_status_name(NSInteger st) {
@@ -75,7 +67,7 @@ static const char* qs_mtl_cmdbuf_error_name(NSInteger code) {
         case MTLCommandBufferErrorInternal: return "Internal";
         case MTLCommandBufferErrorTimeout: return "Timeout";
         case MTLCommandBufferErrorPageFault: return "PageFault";
-        case 4: return "AccessRevoked";
+        case 4: /* MTLCommandBufferErrorAccessRevoked (deprecated) */ return "AccessRevoked";
         case MTLCommandBufferErrorNotPermitted: return "NotPermitted";
         case MTLCommandBufferErrorOutOfMemory: return "OutOfMemory";
         case MTLCommandBufferErrorInvalidResource: return "InvalidResource";
@@ -231,15 +223,7 @@ static void qs_format_cmdbuf_failure(id<MTLCommandBuffer> b, const char* site, c
 }
 
 static void qs_record_cmdbuf_failure(id<MTLCommandBuffer> b, const char* site) {
-    char buf[1024];
-    qs_format_cmdbuf_failure(b, site, buf, sizeof(buf));
-    snprintf(g_qs_err, sizeof(g_qs_err), "%s", buf);
-    const uint64_t gen = atomic_fetch_add_explicit(&g_qs_err_gen_global, 1ULL, memory_order_relaxed) + 1ULL;
-    g_qs_err_gen_local = gen;
-    pthread_mutex_lock(&g_qs_cmdbuf_err_mu);
-    snprintf(g_qs_cmdbuf_err, sizeof(g_qs_cmdbuf_err), "%s", buf);
-    g_qs_cmdbuf_err_gen = gen;
-    pthread_mutex_unlock(&g_qs_cmdbuf_err_mu);
+    qs_format_cmdbuf_failure(b, site, g_qs_err, sizeof(g_qs_err));
 }
 
 static MTLDataType fn_constant_type(uint8_t kind) {
@@ -378,14 +362,7 @@ static void* qs_make_pipeline(
 #pragma GCC poison newFunctionWithName newFunctionWithDescriptor newComputePipelineStateWithDescriptor newComputePipelineStateWithFunction
 
 QS_HIDDEN const char* qs_metal_last_error(void) {
-    pthread_mutex_lock(&g_qs_cmdbuf_err_mu);
-    const uint64_t cb_gen = g_qs_cmdbuf_err_gen;
-    const bool use_cb = (cb_gen > g_qs_err_gen_local) && (g_qs_cmdbuf_err[0] != '\0');
-    if (use_cb) {
-        snprintf(g_qs_err_snap, sizeof(g_qs_err_snap), "%s", g_qs_cmdbuf_err);
-    }
-    pthread_mutex_unlock(&g_qs_cmdbuf_err_mu);
-    return use_cb ? g_qs_err_snap : g_qs_err;
+    return g_qs_err;
 }
 
 QS_HIDDEN void* qs_device_default(void) {
@@ -923,7 +900,7 @@ QS_HIDDEN int qs_buffer_copy_to_host(void* queue, void* buf, void* dst, size_t l
         [cb waitUntilCompleted];
         if ([cb status] != MTLCommandBufferStatusCompleted) {
             qs_record_cmdbuf_failure(cb, "Metal blit command buffer failed");
-            return -1;
+            return -2;
         }
         void* stg_ptr = [staging contents];
         if (stg_ptr == NULL) return -1;

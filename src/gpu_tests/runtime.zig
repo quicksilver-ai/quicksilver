@@ -2333,53 +2333,87 @@ test "gpu: #1309 failed command buffer reports Metal status, NSError domain/code
         \\}
     ;
 
-    // 1. Direct Context / CommandBuffer path: an unsignaled MTLSharedEvent wait times out in Metal
-    //    (deterministic MTLCommandBufferStatusError / MTLCommandBufferErrorTimeout on Apple Silicon
-    //    and Paravirtual GPUs without UB or GPU hang), surfacing status, domain, code, and msg.
+    // 1. Direct Context / CommandBuffer path on a worker thread: an unsignaled MTLSharedEvent
+    //    wait times out in Metal (deterministic MTLCommandBufferStatusError / Timeout), surfacing
+    //    status, domain, code, and msg on that thread, recovering on the same Context, and NOT
+    //    contaminating another thread's lastError() (e.g. a subsequent main-thread missing-function
+    //    compile error still reports "not found").
     {
-        var ctx = try qs.Context.initBackend(std.testing.allocator, .metal);
-        defer ctx.deinit();
+        const WorkerState = struct {
+            failed_ok: bool = false,
+            err_matched: bool = false,
+            recovered_ok: bool = false,
+        };
+        const Worker = struct {
+            fn run(st: *WorkerState) void {
+                var ctx = qs.Context.initBackend(std.heap.page_allocator, .metal) catch return;
+                defer ctx.deinit();
 
-        const pso_ok = try ctx.pipelines.getOrCompile(ctx.dev, ok_msl, "qs_1309_ok_k", .precise);
-        var out_buf = try ctx.allocBuffer(256);
-        defer out_buf.deinit();
-        const out_u32 = out_buf.sliceAs(u32, 4).?;
-        @memset(out_u32[0..4], 0);
+                const pso_ok = ctx.pipelines.getOrCompile(ctx.dev, ok_msl, "qs_1309_ok_k", .precise) catch return;
+                var out_buf = ctx.allocBuffer(256) catch return;
+                defer out_buf.deinit();
+                const out_u32 = out_buf.sliceAs(u32, 4) orelse return;
+                @memset(out_u32[0..4], 0);
 
-        const tt = qs.op_contract.mintTestTicket();
-        var never_ev = try ctx.dev.createSharedEvent();
-        defer never_ev.deinit();
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            defer cb.release();
-            cb.wait_spin_ns = 0;
-            try cb.waitSharedEvent(never_ev, 1);
-            var enc = try cb.beginCompute();
-            try enc.bindPipeline(tt, pso_ok);
-            try enc.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 0);
-            try enc.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
-            enc.end();
-            try std.testing.expectError(error.CommandBufferExecutionFailed, cb.commitAndWait());
-        }
+                const tt = qs.op_contract.mintTestTicket();
+                var never_ev = ctx.dev.createSharedEvent() catch return;
+                defer never_ev.deinit();
+                {
+                    var cb = ctx.beginCommandBuffer(false) catch return;
+                    defer cb.release();
+                    cb.wait_spin_ns = 0;
+                    cb.waitSharedEvent(never_ev, 1) catch return;
+                    var enc = cb.beginCompute() catch return;
+                    enc.bindPipeline(tt, pso_ok) catch return;
+                    enc.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 0) catch return;
+                    enc.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }) catch return;
+                    enc.end();
+                    if (cb.commitAndWait()) |_| {
+                        return;
+                    } else |e| {
+                        st.failed_ok = (e == error.CommandBufferExecutionFailed);
+                    }
+                }
 
-        const detail = qs.lastError();
-        try std.testing.expect(std.mem.indexOf(u8, detail, "status=5(Error)") != null);
-        try std.testing.expect(std.mem.indexOf(u8, detail, "domain=MTLCommandBufferErrorDomain") != null);
-        try std.testing.expect(std.mem.indexOf(u8, detail, "code=2(Timeout)") != null);
-        try std.testing.expect(std.mem.indexOf(u8, detail, "msg=\"") != null);
+                const detail = qs.lastError();
+                st.err_matched =
+                    (std.mem.indexOf(u8, detail, "status=5(Error)") != null) and
+                    (std.mem.indexOf(u8, detail, "domain=MTLCommandBufferErrorDomain") != null) and
+                    (std.mem.indexOf(u8, detail, "code=2(Timeout)") != null) and
+                    (std.mem.indexOf(u8, detail, "msg=\"") != null);
 
-        // Process & same Context remain usable immediately after a terminal GPU fault.
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            defer cb.release();
-            var enc = try cb.beginCompute();
-            try enc.bindPipeline(tt, pso_ok);
-            try enc.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 0);
-            try enc.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        try std.testing.expectEqual(@as(u32, 0xCAFEBABE), out_u32[0]);
+                // Process & same Context remain usable immediately after a terminal GPU fault.
+                {
+                    var cb = ctx.beginCommandBuffer(false) catch return;
+                    defer cb.release();
+                    var enc = cb.beginCompute() catch return;
+                    enc.bindPipeline(tt, pso_ok) catch return;
+                    enc.setBufferHeld(out_buf.raw, out_buf.ownerHold().?, 0, 0) catch return;
+                    enc.launchThreads(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }) catch return;
+                    enc.end();
+                    _ = cb.commitAndWait() catch return;
+                }
+                st.recovered_ok = (out_u32[0] == 0xCAFEBABE);
+            }
+        };
+        var ws: WorkerState = .{};
+        const th = try std.Thread.spawn(.{}, Worker.run, .{&ws});
+        th.join();
+        try std.testing.expect(ws.failed_ok);
+        try std.testing.expect(ws.err_matched);
+        try std.testing.expect(ws.recovered_ok);
+
+        // Cross-thread isolation: main thread's subsequent unrelated compile error MUST NOT be
+        // masked by the worker thread's command buffer timeout.
+        var main_ctx = try qs.Context.initBackend(std.testing.allocator, .metal);
+        defer main_ctx.deinit();
+        try std.testing.expectError(
+            error.PipelineCompileFailed,
+            main_ctx.pipelines.getOrCompile(main_ctx.dev, ok_msl, "qs_1309_missing_k", .precise),
+        );
+        const main_err = qs.lastError();
+        try std.testing.expect(std.mem.indexOf(u8, main_err, "not found") != null);
+        try std.testing.expect(std.mem.indexOf(u8, main_err, "Timeout") == null);
     }
 
     // 2. MLX path: real failing Metal command buffer inside mlx_array_eval propagates Metal cause

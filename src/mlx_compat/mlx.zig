@@ -183,19 +183,17 @@ fn recordError(msg: []const u8) void {
     }
 }
 
-fn recordZigError(e: anyerror) void {
-    if (e == error.CommandBufferExecutionFailed) {
-        const detail = if (g_rt) |rt|
-            rt.ctx.dev.vt.lastError()
-        else
-            root.device.lastError();
-        if (detail.len > 0) {
-            var buf: [1024]u8 = undefined;
-            const msg = std.fmt.bufPrint(&buf, "{s}: {s}", .{ @errorName(e), detail }) catch @errorName(e);
-            recordError(msg);
-            return;
-        }
+fn recordZigErrorWithCause(e: anyerror, cause: []const u8) void {
+    if (cause.len > 0) {
+        var buf: [1024]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "{s}: {s}", .{ @errorName(e), cause }) catch @errorName(e);
+        recordError(msg);
+        return;
     }
+    recordError(@errorName(e));
+}
+
+fn recordZigError(e: anyerror) void {
     recordError(@errorName(e));
 }
 
@@ -761,7 +759,9 @@ const ActiveStream = struct {
     handled_slots: [INFLIGHT_RING_LEN]u64 = @splat(EPOCH_NONE),
     faulted_slots: [INFLIGHT_RING_LEN]u64 = @splat(EPOCH_NONE),
     handler_ctxs: [INFLIGHT_RING_LEN]HandlerCtx = @splat(.{}),
-    failed_epochs: std.ArrayListUnmanaged(u64) = .empty,
+    /// Sorted ascending list of epochs that completed with a GPU fault or commit/abort failure,
+    /// each paired with its own thread-captured Metal diagnostic (never shared across epochs).
+    failed_epochs: std.ArrayListUnmanaged(FailedEpoch) = .empty,
     failed_count: std.atomic.Value(usize) = .init(0),
 
     // Direct-session metadata owned by `ActiveStream` while `open == .external` (`.session`).
@@ -770,6 +770,29 @@ const ActiveStream = struct {
     session_total_dispatches: u32 = 0,
     unretained_cb: bool = false,
     external_session: ActiveSession = undefined,
+
+    const FailedEpoch = struct {
+        epoch: u64,
+        cause_len: u16 = 0,
+        cause: [768]u8 = undefined,
+
+        fn fromCause(ep: u64, cause: []const u8) FailedEpoch {
+            var out: FailedEpoch = .{ .epoch = ep };
+            out.setCause(cause);
+            return out;
+        }
+
+        fn setCause(self: *FailedEpoch, cause: []const u8) void {
+            if (cause.len == 0 or self.cause_len > 0) return;
+            const n = @min(cause.len, self.cause.len);
+            @memcpy(self.cause[0..n], cause[0..n]);
+            self.cause_len = @intCast(n);
+        }
+
+        fn slice(self: *const FailedEpoch) []const u8 {
+            return self.cause[0..self.cause_len];
+        }
+    };
 
     fn initInPlace(
         self: *ActiveStream,
@@ -983,25 +1006,32 @@ const ActiveStream = struct {
         const hctx: *HandlerCtx = @ptrCast(@alignCast(ctx_raw orelse return));
         const st = hctx.stream orelse return;
         const ep = hctx.epoch;
-        st.completeEpoch(ep, status == 0);
+        const cause: []const u8 = if (status != 0) blk: {
+            break :blk if (g_rt) |rt| rt.ctx.dev.vt.lastError() else root.device.lastError();
+        } else "";
+        st.completeEpochWithCause(ep, status == 0, cause);
     }
 
-    /// Insert `ep` into the sorted ascending `failed_epochs` list under `handler_mu`.
-    fn recordFailedEpochLocked(self: *ActiveStream, ep: u64) void {
+    /// Insert `ep` (and its per-epoch cause, if any) into the sorted ascending `failed_epochs`
+    /// list under `handler_mu`. Never attaches an earlier epoch's error to a different epoch.
+    fn recordFailedEpochLocked(self: *ActiveStream, ep: u64, cause: []const u8) void {
         if (ep == EPOCH_NONE) return;
         const items = self.failed_epochs.items;
         var lo: usize = 0;
         var hi: usize = items.len;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            if (items[mid] < ep) {
+            if (items[mid].epoch < ep) {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
-        if (lo < items.len and items[lo] == ep) return;
-        self.failed_epochs.insert(std.heap.c_allocator, lo, ep) catch {
+        if (lo < items.len and items[lo].epoch == ep) {
+            items[lo].setCause(cause);
+            return;
+        }
+        self.failed_epochs.insert(std.heap.c_allocator, lo, FailedEpoch.fromCause(ep, cause)) catch {
             // Even on OOM, bump failed_count so readers never falsely report success.
             _ = self.failed_count.fetchAdd(1, .release);
             return;
@@ -1012,7 +1042,71 @@ const ActiveStream = struct {
     fn recordFailedEpoch(self: *ActiveStream, ep: u64) void {
         _ = std.c.pthread_mutex_lock(&self.handler_mu);
         defer _ = std.c.pthread_mutex_unlock(&self.handler_mu);
-        self.recordFailedEpochLocked(ep);
+        self.recordFailedEpochLocked(ep, "");
+    }
+
+    fn attachFailedEpochCause(self: *ActiveStream, ep: u64, cause: []const u8) void {
+        if (ep == EPOCH_NONE or cause.len == 0) return;
+        _ = std.c.pthread_mutex_lock(&self.handler_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.handler_mu);
+        self.recordFailedEpochLocked(ep, cause);
+    }
+
+    fn copyFailedEpochCause(self: *ActiveStream, ep: u64, out_buf: *[768]u8) []const u8 {
+        if (ep == EPOCH_NONE or self.failed_count.load(.acquire) == 0) return "";
+        _ = std.c.pthread_mutex_lock(&self.handler_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.handler_mu);
+        const items = self.failed_epochs.items;
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (items[mid].epoch < ep) {
+                lo = mid + 1;
+            } else if (items[mid].epoch > ep) {
+                hi = mid;
+            } else {
+                const src = items[mid].slice();
+                @memcpy(out_buf[0..src.len], src);
+                return out_buf[0..src.len];
+            }
+        }
+        return "";
+    }
+
+    fn copyFirstFailedCauseInRange(self: *ActiveStream, lo_exclusive: u64, hi_inclusive: u64, out_buf: *[768]u8) []const u8 {
+        if (hi_inclusive <= lo_exclusive or self.failed_count.load(.acquire) == 0) return "";
+        _ = std.c.pthread_mutex_lock(&self.handler_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.handler_mu);
+        const items = self.failed_epochs.items;
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (items[mid].epoch <= lo_exclusive) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo < items.len and items[lo].epoch <= hi_inclusive) {
+            const src = items[lo].slice();
+            @memcpy(out_buf[0..src.len], src);
+            return out_buf[0..src.len];
+        }
+        return "";
+    }
+
+    fn recordFailedEpochError(self: *ActiveStream, ep: u64) void {
+        var cause_buf: [768]u8 = undefined;
+        const cause = self.copyFailedEpochCause(ep, &cause_buf);
+        recordZigErrorWithCause(ext.Error.CommandBufferExecutionFailed, cause);
+    }
+
+    fn recordFailedRangeError(self: *ActiveStream, lo_exclusive: u64, hi_inclusive: u64) void {
+        var cause_buf: [768]u8 = undefined;
+        const cause = self.copyFirstFailedCauseInRange(lo_exclusive, hi_inclusive, &cause_buf);
+        recordZigErrorWithCause(ext.Error.CommandBufferExecutionFailed, cause);
     }
 
     /// Lock-free fast path (D2): returns `false` without locking when `failed_count == 0`.
@@ -1030,9 +1124,9 @@ const ActiveStream = struct {
         var hi: usize = items.len;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            if (items[mid] < ep) {
+            if (items[mid].epoch < ep) {
                 lo = mid + 1;
-            } else if (items[mid] > ep) {
+            } else if (items[mid].epoch > ep) {
                 hi = mid;
             } else {
                 return true;
@@ -1054,13 +1148,13 @@ const ActiveStream = struct {
         var hi: usize = items.len;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            if (items[mid] <= lo_exclusive) {
+            if (items[mid].epoch <= lo_exclusive) {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
-        return lo < items.len and items[lo] <= hi_inclusive;
+        return lo < items.len and items[lo].epoch <= hi_inclusive;
     }
 
     /// Records completion of epoch `ep` (`ok == true` for success, `false` for GPU fault/abort),
@@ -1068,6 +1162,10 @@ const ActiveStream = struct {
     /// epoch in that prefix strictly AFTER every earlier epoch is terminal/handled.
     /// Takes ONLY the leaf lock `handler_mu` (never `self.mu`).
     fn completeEpoch(self: *ActiveStream, ep: u64, ok: bool) void {
+        self.completeEpochWithCause(ep, ok, "");
+    }
+
+    fn completeEpochWithCause(self: *ActiveStream, ep: u64, ok: bool, cause: []const u8) void {
         var to_cpu_signal: u64 = EPOCH_NONE;
         {
             _ = std.c.pthread_mutex_lock(&self.handler_mu);
@@ -1078,7 +1176,7 @@ const ActiveStream = struct {
             const already_handled = (ep == EPOCH_NONE or ep <= cur_ht or self.handled_slots[slot_idx] == ep);
             if (!already_handled) {
                 if (!ok) {
-                    self.recordFailedEpochLocked(ep);
+                    self.recordFailedEpochLocked(ep, cause);
                     self.faulted_slots[slot_idx] = ep;
                 }
                 self.handled_slots[slot_idx] = ep;
@@ -1099,7 +1197,7 @@ const ActiveStream = struct {
                     self.handled_through.store(next_ht, .release);
                 }
             } else if (!ok and ep != EPOCH_NONE) {
-                self.recordFailedEpochLocked(ep);
+                self.recordFailedEpochLocked(ep, cause);
             }
             _ = std.c.pthread_cond_broadcast(&self.handler_cv);
         }
@@ -1331,6 +1429,7 @@ const ActiveStream = struct {
             _ = self.makeCommittedEpochTerminalAndHandledLocked(cur_ep, false);
             self.prefill_early_kicked = false;
             if (self.isEpochFailed(cur_ep)) {
+                self.recordFailedEpochError(cur_ep);
                 self.clearOpenSlotLocked();
                 self.onExternalSessionReleased();
                 _ = std.c.pthread_cond_broadcast(&self.open_cv);
@@ -1604,6 +1703,7 @@ const ActiveStream = struct {
         const target_ep = self.submitted_epoch.load(.acquire);
         self.synced_through = target_ep;
         if (self.hasFailedInRange(prev_synced, target_ep)) {
+            self.recordFailedRangeError(prev_synced, target_ep);
             return ext.Error.CommandBufferExecutionFailed;
         }
     }
@@ -1688,7 +1788,12 @@ const ActiveStream = struct {
                     if (wait_cb.wait()) |t| {
                         if (want_timing and ep == target_epoch) timing = t;
                     } else |e| {
-                        recordZigError(e);
+                        if (e == error.CommandBufferExecutionFailed) {
+                            const cause = if (g_rt) |rt| rt.ctx.dev.vt.lastError() else root.device.lastError();
+                            self.attachFailedEpochCause(ep, cause);
+                        } else {
+                            recordZigError(e);
+                        }
                         // Installed handler records fault + CPU-signal; waitUntilHandled guarantees terminal.
                     }
                 } else {
@@ -1772,7 +1877,7 @@ const ActiveStream = struct {
             timing = self.waitForEpochTerminalLocked(target_epoch, true);
         }
         if (self.isEpochFailed(target_epoch)) {
-            recordZigError(ext.Error.CommandBufferExecutionFailed);
+            self.recordFailedEpochError(target_epoch);
             return ext.Error.CommandBufferExecutionFailed;
         }
         return timing;
@@ -2723,7 +2828,7 @@ fn ensureHostReadable(box: *ArrayBox) ext.Error!void {
         const wes = rb.snapshotWriteEpochs();
         if (g_rt) |rt| {
             rt.waitForEpochs(wes) catch |e| {
-                recordZigError(e);
+                if (e != error.CommandBufferExecutionFailed) recordZigError(e);
                 return e;
             };
         }
@@ -2732,7 +2837,7 @@ fn ensureHostReadable(box: *ArrayBox) ext.Error!void {
     const wes = rb.snapshotWriteEpochs();
     if (g_rt) |rt| {
         rt.waitForEpochs(wes) catch |e| {
-            recordZigError(e);
+            if (e != error.CommandBufferExecutionFailed) recordZigError(e);
             return e;
         };
     }
@@ -4814,7 +4919,7 @@ pub fn mlx_eval(vec: mlx_vector_array) callconv(.c) c_int {
     const rt = g_rt orelse return 0;
     const eps = vecWriteEpochs(vec) orelse return 0;
     rt.waitForEpochs(eps) catch |e| {
-        recordZigError(e);
+        if (e != error.CommandBufferExecutionFailed) recordZigError(e);
         return -1;
     };
     return 0;
@@ -4864,7 +4969,7 @@ pub fn mlx_array_eval(arr: mlx_array) callconv(.c) c_int {
     if (!any) return 0;
     // Fact 2 ("E succeeded"): flush if needed, wait until handled, and refuse failed/aborted epochs (S07, D2).
     rt.waitForEpochs(wes) catch |e| {
-        recordZigError(e);
+        if (e != error.CommandBufferExecutionFailed) recordZigError(e);
         return -1;
     };
     return 0;
@@ -4876,7 +4981,7 @@ pub fn mlx_synchronize(s: mlx_stream) callconv(.c) c_int {
     if (tls_session != null) return 0;
     if (g_rt) |rt| {
         rt.syncAllStreams() catch |e| {
-            recordZigError(e);
+            if (e != error.CommandBufferExecutionFailed) recordZigError(e);
             return -1;
         };
     }
