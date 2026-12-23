@@ -1,6 +1,6 @@
 # KV-Cache Validity and Single-Owner Ledger Specification
 
-Status: design (`#225`, parent `#111`). The `Ledger` (section 4) and its tests in `packages/quickcache/src/tests.zig` and `src/tests.zig` have landed. Section 5 says which lanes have landed and which are planned. Checked against fd33ab65 on 2026-12-21. "We" is the Quicksilver maintainers. We checked the Lane A `KvPool` sentences against 84df38f4 on 2026-12-22. We checked sections 3 and 4 against 2c5ec40e on 2026-12-22. We checked the `KvPool` and `*ForTest` sentences in sections 2, 5 and 8 against 8b0c2aa6 on 2026-12-22. We checked the section 5 re-export and Lane C sentences against aab72e36 on 2026-12-22.  
+Status: design (`#225`, parent `#111`). The `Ledger` (section 4) and its tests in `packages/quickcache/src/tests.zig` and `src/tests.zig` have landed. Section 5 says which lanes have landed and which are planned. Checked against fd33ab65 on 2026-12-21. "We" is the Quicksilver maintainers. We checked the Lane A `KvPool` sentences against 84df38f4 on 2026-12-22. We checked sections 3 and 4 against 2c5ec40e on 2026-12-22. We checked the `KvPool` and `*ForTest` sentences in sections 2, 5 and 8 against 8b0c2aa6 on 2026-12-22. We checked the section 5 landed list and Lane C against f721f4ed on 2026-12-22.  
 Implementation root: `packages/quickcache/src/ledger.zig` (`quickcache.Ledger`, re-exported as `quicksilver.kv.Ledger`)
 
 ## 1. Core Invariant
@@ -72,11 +72,11 @@ Only `bind()` increments `pins` and only `complete(token, outcome)` decrements `
 
 ## 5. Integration Architecture (Lanes A, B, C)
 
-This section owns what has landed and what is planned. Four items have landed:
+This section owns what has landed and what is planned. These items have landed:
 
 - `packages/quickcache` (`#409` steps 2A–2B): `Ledger`, `RecurrentStateSlot`, `RadixPrefixCache`, `restorePoint`, and standalone tests. `src/kv/root.zig` re-exports the ledger types, `RecurrentStateSlot` and `restorePoint`, but not `RadixPrefixCache`.
-- `#409` step 1: it deleted the legacy `src/ext/kv_pool.zig`, `llm.KV` and `Step.appendKV`. It fenced raw `ext.llm.ropePagedKvAppend`/`ext.llm.pagedGqaAttention` behind `builtin.is_test`-only `*ForTest` helpers.
-- `#409` step 3: `SlotPool` and `Scheduler` in `packages/quickbatch` are backed by a shared `*quickcache.Ledger` through `initWithLedger`. The duplicate `kv_len`, `kv_pages`, page allocator and `ssm_checkpoints` are gone. Radix pages are tracked with `retainRadixPage` and `releaseRadixPage`. Owner-thread checks are enforced (`B09`), and sequences end before slot teardown (`B08`).
+- `#409` step 1 deleted the legacy `src/ext/kv_pool.zig`, `llm.KV` and `Step.appendKV`. It fenced raw `ext.llm.ropePagedKvAppend`/`ext.llm.pagedGqaAttention` behind `builtin.is_test`-only `*ForTest` helpers.
+- `#409` step 3: `SlotPool` and `Scheduler` in `packages/quickbatch` borrow a shared `*quickcache.Ledger` through `initWithLedger`. A standalone `init` allocates and owns its own `Ledger`. `SlotPool` keeps no copy of the KV length, the page list, a page allocator or the recurrent checkpoints. The scheduler retains radix pages with `Ledger.retainCommittedPages` and releases them with `Ledger.releaseRadixPage`. Every `SlotPool` mutator other than `deinit` checks the owner thread. `SlotPool.release` ends the ledger sequence before it removes the slot state.
 - `#225` phase 2 part 3: monotonic `Context.queueId()`, and `Step`-owned `{ledger, token}` lease binding via `Step.bindKv`. Completion runs on the owner thread in `Step.wait`, `Step.finish` and `Step.abortRecording`.
 
 Planned: `KvPool`, `pagedAppend`/`pagedAttention`/`src/kv/kernels.zig` (Lane A remainder), Lane B, and the Lane C C-ABI items marked Planned below.
@@ -90,7 +90,7 @@ Planned: `KvPool`, `pagedAppend`/`pagedAttention`/`src/kv/kernels.zig` (Lane A r
 - **Lane B (Replay)**: Planned. Today no `pool.replay` exists; replay goes through `ReplayGraph` (`src/replay.zig`).
   - Captured KV graphs tag the three table tensors with reserved patch IDs and record `(B, S, max_pages)`. `graph.replay` refuses KV graphs; only `pool.replay(step, graph, seqs, patches)` replays them by binding a lease with `pad_max_pages = max_pages` and `max_pages_limit = max_pages`. Column padding (`max_pages`) is performed by `Ledger.bind`; batch-row padding (`B` padded to the captured shape with inert rows) belongs to `KvPool.replay`. Arena compaction does not move patch tensors.
 - **Lane C (`quickbatch` C ABI, `quickengine` model vtable)**:
-  - Landed (`#409` step 3): `SlotPool` and `Scheduler` (in `packages/quickbatch`) borrow a shared `*quickcache.Ledger` (`initWithLedger`; standalone `init` allocates and owns an internal `Ledger`). `SlotPool` retains zero duplicate `kv_len`, `kv_pages`, page allocator, or `ssm_checkpoints`; radix cache entries retain/release pages in the shared ledger via `retainRadixPage` / `releaseRadixPage`.
+  - Landed (`#409` step 3): `SlotPool` and `Scheduler` share one `*quickcache.Ledger`, as the landed list above says.
   - Landed: `QB_ABI_VERSION` (`packages/quickbatch/include/quickbatch.h`) and `QS_MODEL_ABI_VERSION` (`packages/quickengine/include/quickengine.h`) own the current versions. Slot, radix node and radix pin handles are generation-tagged `u64` values (`qslifecycle.Handle`, the same `{ slot, generation }` layout as `SeqHandle`). A stale handle returns `QB_ERR_STALE_HANDLE`.
   - Planned: `qb_ledger_create`/`destroy`, `qb_lease_bind`/`qb_lease_complete` for external executors, and a radix trim that returns only freed bytes. Today `qb_radix_trim` returns `freed_bytes`, but it can still write freed page IDs to `out_freed_pages`.
   - Landed: the `quickengine` model vtable (`packages/quickengine/src/model_vtable.zig`) has `u64` handles, `free_slot(seq, keep_len, key)`, and `trim` dispatched through the worker inbox. `memory_stats` is the plugin hook, and only the worker thread calls it. The runtime publishes its result as an atomic snapshot, and `memory()` reads that snapshot from any thread (`packages/quickengine/include/quickengine.h`).
