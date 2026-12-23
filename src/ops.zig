@@ -983,7 +983,6 @@ fn dispatchRmsNormMetal(
     out: Tensor,
     eps: f32,
     v: op_contract.Validated(RmsNormRoute, RmsNormDims),
-    caller: MathCaller,
 ) Error!void {
     if (v.dims.M == 0) return;
     const params: QsRmsNormParams = .{
@@ -999,7 +998,7 @@ fn dispatchRmsNormMetal(
         .float32 => if (is_mlx) "qs_rms_norm_mlx_f32" else "qs_rms_norm_f32",
         else => unreachable,
     };
-    const pso = try getGroupOpsNormReducePso(dev, cache, fn_name, caller);
+    const pso = try getGroupOpsNormReducePso(dev, cache, fn_name, .native);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(x, 0);
@@ -1070,20 +1069,6 @@ pub fn rmsNorm(
     eps: f32,
     order: MathOrder,
 ) Error!void {
-    return rmsNormWithCaller(dev, cache, enc, x, weight, out, eps, order, .native);
-}
-
-fn rmsNormWithCaller(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    x: Tensor,
-    weight: ?Tensor,
-    out: Tensor,
-    eps: f32,
-    order: MathOrder,
-    caller: MathCaller,
-) Error!void {
     const r = try rmsNormRoute(dev, x, order);
     const facts: op_contract.Facts(RmsNormArg) = .init(.{
         .x = x.facts(),
@@ -1092,7 +1077,7 @@ fn rmsNormWithCaller(
     });
     const v = try op_contract.validate(&rms_norm_contract, r, &facts, r);
     switch (v.route) {
-        .metal_fast, .metal_mlx => try dispatchRmsNormMetal(dev, cache, enc, x, weight, out, eps, v, caller),
+        .metal_fast, .metal_mlx => try dispatchRmsNormMetal(dev, cache, enc, x, weight, out, eps, v),
         .cuda => try dispatchRmsNormCuda(dev, cache, enc, x, weight, out, eps, v),
     }
 }
@@ -9981,18 +9966,6 @@ pub const mlx_abi = struct {
         out: Tensor,
     ) Error!void {
         return embedTakeWithCaller(dev, cache, enc, table, ids, out, .mlx_abi);
-    }
-    pub fn rmsNorm(
-        dev: Device,
-        cache: *PipelineCache,
-        enc: *Encoder,
-        x: Tensor,
-        weight: ?Tensor,
-        out: Tensor,
-        eps: f32,
-        order: MathOrder,
-    ) Error!void {
-        return rmsNormWithCaller(dev, cache, enc, x, weight, out, eps, order, .mlx_abi);
     }
     pub fn bf16DotProductMlx(
         dev: Device,
