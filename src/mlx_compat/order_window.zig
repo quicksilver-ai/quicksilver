@@ -16,9 +16,9 @@ const root = @import("../root.zig");
 const wave = root.wave_engine;
 const VTable = root.backend.VTable;
 
-/// Window of the eager `mlx_*` stream. Qwen4 decode needs 71.4 barriers per 100 operations in program order, 57.6 at 8
-/// and 57.3 at 16.
-pub const EAGER_CAP = 8;
+/// Window of the eager `mlx_*` stream, in operations. Gemma 3 4B decode, with no false waits from the pool: 163 tok/s at 8,
+/// 165 at 16.
+pub const EAGER_CAP = 16;
 pub const MAX_CAP = 16;
 const MAX_CMDS = 128;
 const MAX_BYTES = 4096;
