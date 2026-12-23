@@ -6194,115 +6194,115 @@ test "gpu: #1313 mlx_quantize reads bf16/f16/f32 directly (exact 2/4/6/8-bit and
                 else => unreachable,
             }).mlx_arr.?;
 
-        for (gs_list) |gs| {
-            const ng: usize = COLS / gs;
-            for (bits_list) |bits| {
-                const words_per_row: usize = (COLS * bits) / 32;
-                var ref_wq: [ROWS * 32]u32 = @splat(0);
-                var ref_sc_f32: [ROWS * 4]f32 = @splat(0);
-                var ref_bi_f32: [ROWS * 4]f32 = @splat(0);
-                const n_bins: f32 = @floatFromInt((@as(u32, 1) << @intCast(bits)) - 1);
-                const eps: f32 = 1e-7;
+            for (gs_list) |gs| {
+                const ng: usize = COLS / gs;
+                for (bits_list) |bits| {
+                    const words_per_row: usize = (COLS * bits) / 32;
+                    var ref_wq: [ROWS * 32]u32 = @splat(0);
+                    var ref_sc_f32: [ROWS * 4]f32 = @splat(0);
+                    var ref_bi_f32: [ROWS * 4]f32 = @splat(0);
+                    const n_bins: f32 = @floatFromInt((@as(u32, 1) << @intCast(bits)) - 1);
+                    const eps: f32 = 1e-7;
 
-                for (0..ROWS) |r| {
-                    var q_out_idx: usize = r * words_per_row;
-                    for (0..ng) |g| {
-                        const base = r * COLS + g * gs;
-                        var w_min: f32 = std.math.inf(f32);
-                        var w_max: f32 = -std.math.inf(f32);
-                        for (0..gs) |i| {
-                            const v = w_f32[base + i];
-                            if (v < w_min) w_min = v;
-                            if (v > w_max) w_max = v;
-                        }
-                        var scale = @max((w_max - w_min) / n_bins, eps);
-                        const side = @abs(w_min) > @abs(w_max);
-                        if (!side) scale = -scale;
-                        const edge = if (side) w_min else w_max;
-                        const q0 = @round(edge / scale);
-                        const at_zero = (q0 == 0.0);
-                        scale = if (at_zero) scale else (edge / q0);
-                        const bias: f32 = if (at_zero) 0.0 else edge;
-                        ref_sc_f32[r * ng + g] = scale;
-                        ref_bi_f32[r * ng + g] = bias;
+                    for (0..ROWS) |r| {
+                        var q_out_idx: usize = r * words_per_row;
+                        for (0..ng) |g| {
+                            const base = r * COLS + g * gs;
+                            var w_min: f32 = std.math.inf(f32);
+                            var w_max: f32 = -std.math.inf(f32);
+                            for (0..gs) |i| {
+                                const v = w_f32[base + i];
+                                if (v < w_min) w_min = v;
+                                if (v > w_max) w_max = v;
+                            }
+                            var scale = @max((w_max - w_min) / n_bins, eps);
+                            const side = @abs(w_min) > @abs(w_max);
+                            if (!side) scale = -scale;
+                            const edge = if (side) w_min else w_max;
+                            const q0 = @round(edge / scale);
+                            const at_zero = (q0 == 0.0);
+                            scale = if (at_zero) scale else (edge / q0);
+                            const bias: f32 = if (at_zero) 0.0 else edge;
+                            ref_sc_f32[r * ng + g] = scale;
+                            ref_bi_f32[r * ng + g] = bias;
 
-                        var packed_w: u32 = 0;
-                        var bit_off: u32 = 0;
-                        for (0..gs) |i| {
-                            const v = w_f32[base + i];
-                            const q: u32 = @intFromFloat(std.math.clamp(@round((v - bias) / scale), 0.0, n_bins));
-                            packed_w |= q << @intCast(bit_off);
-                            bit_off += bits;
-                            if (bit_off >= 32) {
-                                ref_wq[q_out_idx] = packed_w;
-                                q_out_idx += 1;
-                                bit_off -= 32;
-                                packed_w = if (bit_off == 0) 0 else (q >> @intCast(bits - bit_off));
+                            var packed_w: u32 = 0;
+                            var bit_off: u32 = 0;
+                            for (0..gs) |i| {
+                                const v = w_f32[base + i];
+                                const q: u32 = @intFromFloat(std.math.clamp(@round((v - bias) / scale), 0.0, n_bins));
+                                packed_w |= q << @intCast(bit_off);
+                                bit_off += bits;
+                                if (bit_off >= 32) {
+                                    ref_wq[q_out_idx] = packed_w;
+                                    q_out_idx += 1;
+                                    bit_off -= 32;
+                                    packed_w = if (bit_off == 0) 0 else (q >> @intCast(bits - bit_off));
+                                }
                             }
                         }
                     }
-                }
 
-                var qvec = m.mlx_vector_array_new();
-                defer _ = m.mlx_vector_array_free(qvec);
-                try std.testing.expectEqual(
-                    @as(c_int, 0),
-                    m.mlx_quantize(
-                        &qvec,
-                        w_arr,
-                        .{ .value = @intCast(gs), .has_value = true },
-                        .{ .value = @intCast(bits), .has_value = true },
-                        "affine",
-                        null_arr,
-                        s,
-                    ),
-                );
-                var wq_arr = m.mlx_array_new();
-                var sc_arr = m.mlx_array_new();
-                var bi_arr = m.mlx_array_new();
-                defer {
-                    _ = m.mlx_array_free(wq_arr);
-                    _ = m.mlx_array_free(sc_arr);
-                    _ = m.mlx_array_free(bi_arr);
-                }
-                try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&wq_arr, qvec, 0));
-                try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&sc_arr, qvec, 1));
-                try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&bi_arr, qvec, 2));
+                    var qvec = m.mlx_vector_array_new();
+                    defer _ = m.mlx_vector_array_free(qvec);
+                    try std.testing.expectEqual(
+                        @as(c_int, 0),
+                        m.mlx_quantize(
+                            &qvec,
+                            w_arr,
+                            .{ .value = @intCast(gs), .has_value = true },
+                            .{ .value = @intCast(bits), .has_value = true },
+                            "affine",
+                            null_arr,
+                            s,
+                        ),
+                    );
+                    var wq_arr = m.mlx_array_new();
+                    var sc_arr = m.mlx_array_new();
+                    var bi_arr = m.mlx_array_new();
+                    defer {
+                        _ = m.mlx_array_free(wq_arr);
+                        _ = m.mlx_array_free(sc_arr);
+                        _ = m.mlx_array_free(bi_arr);
+                    }
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&wq_arr, qvec, 0));
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&sc_arr, qvec, 1));
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&bi_arr, qvec, 2));
 
-                const got_wq = try elemSlice4aEvalAndRead(u32, wq_arr, ROWS * words_per_row);
-                try std.testing.expectEqualSlices(u32, ref_wq[0 .. ROWS * words_per_row], got_wq);
+                    const got_wq = try elemSlice4aEvalAndRead(u32, wq_arr, ROWS * words_per_row);
+                    try std.testing.expectEqualSlices(u32, ref_wq[0 .. ROWS * words_per_row], got_wq);
 
-                switch (dt) {
-                    .bfloat16 => {
-                        const got_sc = try elemSlice4aEvalAndRead(u16, sc_arr, ROWS * ng);
-                        const got_bi = try elemSlice4aEvalAndRead(u16, bi_arr, ROWS * ng);
-                        for (0..ROWS * ng) |idx| {
-                            try std.testing.expectEqual(qs.f32ToBf16(ref_sc_f32[idx]), got_sc[idx]);
-                            try std.testing.expectEqual(qs.f32ToBf16(ref_bi_f32[idx]), got_bi[idx]);
-                        }
-                    },
-                    .float16 => {
-                        const got_sc = try elemSlice4aEvalAndRead(u16, sc_arr, ROWS * ng);
-                        const got_bi = try elemSlice4aEvalAndRead(u16, bi_arr, ROWS * ng);
-                        for (0..ROWS * ng) |idx| {
-                            const want_sc: u16 = @bitCast(@as(f16, @floatCast(ref_sc_f32[idx])));
-                            const want_bi: u16 = @bitCast(@as(f16, @floatCast(ref_bi_f32[idx])));
-                            try std.testing.expectEqual(want_sc, got_sc[idx]);
-                            try std.testing.expectEqual(want_bi, got_bi[idx]);
-                        }
-                    },
-                    .float32 => {
-                        const got_sc = try elemSlice4aEvalAndRead(f32, sc_arr, ROWS * ng);
-                        const got_bi = try elemSlice4aEvalAndRead(f32, bi_arr, ROWS * ng);
-                        for (0..ROWS * ng) |idx| {
-                            try std.testing.expectEqual(@as(u32, @bitCast(ref_sc_f32[idx])), @as(u32, @bitCast(got_sc[idx])));
-                            try std.testing.expectEqual(@as(u32, @bitCast(ref_bi_f32[idx])), @as(u32, @bitCast(got_bi[idx])));
-                        }
-                    },
-                    else => unreachable,
+                    switch (dt) {
+                        .bfloat16 => {
+                            const got_sc = try elemSlice4aEvalAndRead(u16, sc_arr, ROWS * ng);
+                            const got_bi = try elemSlice4aEvalAndRead(u16, bi_arr, ROWS * ng);
+                            for (0..ROWS * ng) |idx| {
+                                try std.testing.expectEqual(qs.f32ToBf16(ref_sc_f32[idx]), got_sc[idx]);
+                                try std.testing.expectEqual(qs.f32ToBf16(ref_bi_f32[idx]), got_bi[idx]);
+                            }
+                        },
+                        .float16 => {
+                            const got_sc = try elemSlice4aEvalAndRead(u16, sc_arr, ROWS * ng);
+                            const got_bi = try elemSlice4aEvalAndRead(u16, bi_arr, ROWS * ng);
+                            for (0..ROWS * ng) |idx| {
+                                const want_sc: u16 = @bitCast(@as(f16, @floatCast(ref_sc_f32[idx])));
+                                const want_bi: u16 = @bitCast(@as(f16, @floatCast(ref_bi_f32[idx])));
+                                try std.testing.expectEqual(want_sc, got_sc[idx]);
+                                try std.testing.expectEqual(want_bi, got_bi[idx]);
+                            }
+                        },
+                        .float32 => {
+                            const got_sc = try elemSlice4aEvalAndRead(f32, sc_arr, ROWS * ng);
+                            const got_bi = try elemSlice4aEvalAndRead(f32, bi_arr, ROWS * ng);
+                            for (0..ROWS * ng) |idx| {
+                                try std.testing.expectEqual(@as(u32, @bitCast(ref_sc_f32[idx])), @as(u32, @bitCast(got_sc[idx])));
+                                try std.testing.expectEqual(@as(u32, @bitCast(ref_bi_f32[idx])), @as(u32, @bitCast(got_bi[idx])));
+                            }
+                        },
+                        else => unreachable,
+                    }
                 }
             }
-        }
         }
         try case.finish();
     }
