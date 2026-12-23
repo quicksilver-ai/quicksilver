@@ -18,11 +18,6 @@ scripts:
   test: zig build quickgroup-elem-test
 
 dependencies:
-  mlx-stock-metal:
-    source: github
-    repo: quicksilver-ai/quicksilver
-    subdir: packages/mlx_stock_metal
-    version: "^0.1.0"
   quickgroup-common:
     source: github
     repo: quicksilver-ai/quicksilver

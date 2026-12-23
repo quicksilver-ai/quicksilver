@@ -1222,7 +1222,10 @@ pub fn checkRepoPackageDeps(
             }
 
             // 4c. Unused check (must match at least one import, test imports included, or R4 ref).
-            if (!rec.all_refs.contains(dep.key)) {
+            // An outside `kernels:` pin of a package that commits its copy (MANIFEST.sha256) has no import to find.
+            const committed_pin = std.mem.eql(u8, dep.section, "kernels") and !dep.isInTree() and
+                fileExistsBeneath(a, repo_fd, rec.dir_rel, "MANIFEST.sha256");
+            if (!committed_pin and !rec.all_refs.contains(dep.key)) {
                 logFail(
                     opts.quiet,
                     "[package-deps-check] A1 FAIL {s}: unused dependency '{s}.{s}' (never imported or included by package)\n",
@@ -1654,6 +1657,29 @@ test "package-deps-check: A1 missing, unused, no-manifest, range, zon-unused (ca
         var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
         defer repo.close();
         try std.testing.expectError(error.MissingManifestDependency, checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, base_opts));
+    }
+
+    // Case 7a-0: an outside kernels pin is unused without a committed copy, and fine with one.
+    for ([_]bool{ false, true }) |committed| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedA1A2Fixture(a, tmp.dir.handle);
+        try writeFixture(a, tmp.dir.handle, "repo/packages/quickterm/quickpack.yaml",
+            \\package:
+            \\  name: quickterm
+            \\  version: 0.2.0
+            \\kernels:
+            \\  ext_k:
+            \\    source: github
+            \\    repo: example/ext-k
+            \\    rev: abc
+            \\
+        );
+        if (committed) try writeFixture(a, tmp.dir.handle, "repo/packages/quickterm/MANIFEST.sha256", "");
+        var repo = try fsopen.openDirBeneath(a, tmp.dir.handle, "repo");
+        defer repo.close();
+        const got = checkRepoPackageDeps(a, std.testing.io, repo.fd, FIXTURE_IMPORTS_TSV, base_opts);
+        if (committed) try got else try std.testing.expectError(error.UnusedManifestDependency, got);
     }
 
     // Case 7a: unused dependency.
