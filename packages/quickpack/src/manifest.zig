@@ -2249,9 +2249,10 @@ pub fn validateLockedCommit(entry: *const LockEntry) error{UnpinnedLockEntry}!vo
 /// Single owner for validating an immutable locked dependency pin:
 /// requires a `sha256-tree-v2` content digest for every entry AND a full commit SHA for
 /// remote sources (`.github`, `.git`, `.hf`). Returns the 64-hex tree digest slice.
+/// On Lock v5 `entry.sha256` mirrors `prepared_sha256`; on legacy Lock v4 it holds the v4
+/// on-disk `sha256` so read-only `qpk licenses` and `qpk notices` verify v4 built trees cleanly.
 pub fn validateLockedPin(entry: *const LockEntry) error{ LegacyDigest, UnsupportedDigestAlgorithm, InvalidLockfile, UnpinnedLockEntry }![]const u8 {
-    const raw = entry.prepared_sha256 orelse entry.sha256;
-    const hex = try requireTreeDigestV2(raw, entry.name);
+    const hex = try requireTreeDigestV2(entry.sha256, entry.name);
     try validateLockedCommit(entry);
     return hex;
 }

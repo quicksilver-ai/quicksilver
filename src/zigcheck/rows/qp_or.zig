@@ -936,11 +936,18 @@ pub const rows = [_]Row{
                 .remover = "none: resolver candidate filter",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "parallelHashWorker" },
+                .name = "catch",
+                .count = 1,
+                .reason = "std.Thread worker entry point returns void; records first hashRelFile error atomically in ctx.err_code for hashTreeFdMode to return after join",
+                .remover = "none: cross-thread error transport in parallel tree hasher",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "hashTreeFdMode" },
                 .name = "catch",
-                .count = 2,
-                .reason = "fixed-size octal mode stack buffer bufPrint cannot overflow for masked mode bits",
-                .remover = "none: infallible fixed-buffer formatting",
+                .count = 4,
+                .reason = "fixed-size octal mode bufPrint cannot overflow (2), plus getCpuCount/Thread.spawn fall back to single-threaded hashing (2) without dropping hash errors",
+                .remover = "none: infallible bufPrint and serial fallback on thread spawn failure",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installDepWithOptions" },

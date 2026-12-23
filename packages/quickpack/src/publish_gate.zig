@@ -241,6 +241,7 @@ fn loadStoreLock(
         .command = "",
         .missing = .refuse,
         .legacy_v1 = if (mode == .report) .allow else .refuse,
+        .v4 = if (mode == .report) .allow else .refuse,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {

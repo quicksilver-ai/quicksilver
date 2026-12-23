@@ -491,6 +491,7 @@ const TreeEntry = struct {
     rel: []u8,
     kind: TreeEntryKind,
     mode: u32,
+    size: u64 = 0,
 };
 
 fn hashMapErr(err: store.OpenError) FetchError {
@@ -682,23 +683,76 @@ fn hashMapFsErr(err: fsopen.Error) FetchError {
     };
 }
 
+/// Minimum total regular-file bytes required before `hashTreeFdMode` fans out per-file
+/// SHA-256 across worker threads. Keeps tiny source/config packages on the zero-overhead
+/// single-threaded path while scaling multi-file/multi-GB packs across all CPU cores.
+const PARALLEL_HASH_MIN_BYTES: u64 = 1024 * 1024;
+
+const ParallelHashErr = enum(u8) {
+    none = 0,
+    io_failed = 1,
+    path_escape = 2,
+    out_of_memory = 3,
+};
+
+const FileWorkItem = struct {
+    entry_idx: usize,
+    result_idx: usize,
+};
+
+const ParallelHashCtx = struct {
+    root_fd: std.posix.fd_t,
+    entries: []const TreeEntry,
+    work_items: []const FileWorkItem,
+    results: []RelFileHash,
+    next: std.atomic.Value(usize),
+    err_code: std.atomic.Value(u8),
+};
+
+fn parallelHashWorker(ctx: *ParallelHashCtx) void {
+    var scratch_buf: [16 * 1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&scratch_buf);
+    while (true) {
+        if (ctx.err_code.load(.acquire) != @backingInt(ParallelHashErr.none)) return;
+        const slot = ctx.next.fetchAdd(1, .monotonic);
+        if (slot >= ctx.work_items.len) return;
+        const item = ctx.work_items[slot];
+        fba.reset();
+        const rf = hashRelFile(fba.allocator(), ctx.root_fd, ctx.entries[item.entry_idx].rel) catch |err| {
+            const code: u8 = switch (err) {
+                FetchError.OutOfMemory => @backingInt(ParallelHashErr.out_of_memory),
+                FetchError.PathEscape => @backingInt(ParallelHashErr.path_escape),
+                else => @backingInt(ParallelHashErr.io_failed),
+            };
+            _ = ctx.err_code.cmpxchgStrong(@backingInt(ParallelHashErr.none), code, .acq_rel, .acquire);
+            return;
+        };
+        ctx.results[item.result_idx] = rf;
+    }
+}
+
 /// Hash a directory tree through an open directory handle. Every entry is
 /// opened relative to the handle without following symlinks (file opens use
 /// O_NOFOLLOW | O_NONBLOCK and fstat S_IFREG). Fields entering the digest are
 /// identical to the path-based walk: rel, kind, mode & 0o7757, content hash or
 /// link text.
 pub fn hashTreeFd(allocator: Allocator, root_fd: std.posix.fd_t) FetchError![64]u8 {
-    return hashTreeFdMode(allocator, root_fd, false);
+    return hashTreeFdMode(allocator, root_fd, false, PARALLEL_HASH_MIN_BYTES);
 }
 
 /// Variant of `hashTreeFd` for immutable read-only shared-store entries (`0o444`/`0o555`)
 /// that restores owner-write (`0o200`) when computing the canonical `sha256-tree-v2` digest
 /// so verified read-only store trees match writable materialized project trees bit-for-bit.
 pub fn hashTreeFdRestoreOwnerWrite(allocator: Allocator, root_fd: std.posix.fd_t) FetchError![64]u8 {
-    return hashTreeFdMode(allocator, root_fd, true);
+    return hashTreeFdMode(allocator, root_fd, true, PARALLEL_HASH_MIN_BYTES);
 }
 
-fn hashTreeFdMode(allocator: Allocator, root_fd: std.posix.fd_t, restore_owner_write: bool) FetchError![64]u8 {
+fn hashTreeFdMode(
+    allocator: Allocator,
+    root_fd: std.posix.fd_t,
+    restore_owner_write: bool,
+    parallel_min_bytes: u64,
+) FetchError![64]u8 {
     var entries: std.ArrayListUnmanaged(TreeEntry) = .empty;
     defer {
         for (entries.items) |e| allocator.free(e.rel);
@@ -711,11 +765,87 @@ fn hashTreeFdMode(allocator: Allocator, root_fd: std.posix.fd_t, restore_owner_w
         }
     }.lessThan);
 
+    var file_count: usize = 0;
+    var total_bytes: u64 = 0;
+    for (entries.items) |entry| {
+        if (entry.kind == .reg) {
+            file_count += 1;
+            total_bytes +|= entry.size;
+        }
+    }
+
+    const cpu_count: usize = if (file_count >= 2 and total_bytes >= parallel_min_bytes)
+        (std.Thread.getCpuCount() catch 1)
+    else
+        1;
+
+    var prehashed: ?[]RelFileHash = null;
+    defer if (prehashed) |buf| allocator.free(buf);
+
+    if (file_count >= 2 and total_bytes >= parallel_min_bytes and cpu_count > 1) {
+        const file_hashes = try allocator.alloc(RelFileHash, file_count);
+        prehashed = file_hashes;
+
+        const work_items = try allocator.alloc(FileWorkItem, file_count);
+        defer allocator.free(work_items);
+        var file_idx: usize = 0;
+        for (entries.items, 0..) |entry, entry_idx| {
+            if (entry.kind == .reg) {
+                work_items[file_idx] = .{ .entry_idx = entry_idx, .result_idx = file_idx };
+                file_idx += 1;
+            }
+        }
+        // Schedule largest files first so dynamic work-stealing avoids tail stragglers.
+        std.mem.sort(FileWorkItem, work_items, entries.items, struct {
+            fn desc(items: []const TreeEntry, lhs: FileWorkItem, rhs: FileWorkItem) bool {
+                return items[lhs.entry_idx].size > items[rhs.entry_idx].size;
+            }
+        }.desc);
+
+        const worker_count = @min(cpu_count, file_count);
+        const helper_count = worker_count - 1;
+        const threads = try allocator.alloc(std.Thread, helper_count);
+        defer allocator.free(threads);
+
+        var ctx: ParallelHashCtx = .{
+            .root_fd = root_fd,
+            .entries = entries.items,
+            .work_items = work_items,
+            .results = file_hashes,
+            .next = std.atomic.Value(usize).init(0),
+            .err_code = std.atomic.Value(u8).init(@backingInt(ParallelHashErr.none)),
+        };
+
+        var spawned: usize = 0;
+        for (0..helper_count) |i| {
+            threads[i] = std.Thread.spawn(.{}, parallelHashWorker, .{&ctx}) catch break;
+            spawned += 1;
+        }
+        // Calling thread participates as a worker so even if spawn fails completely, all files finish.
+        parallelHashWorker(&ctx);
+        for (threads[0..spawned]) |t| t.join();
+
+        const raw_err = ctx.err_code.load(.acquire);
+        if (raw_err != @backingInt(ParallelHashErr.none)) {
+            return switch (@as(ParallelHashErr, @fromBackingInt(@intCast(raw_err)))) {
+                .none => unreachable,
+                .out_of_memory => FetchError.OutOfMemory,
+                .path_escape => FetchError.PathEscape,
+                .io_failed => FetchError.IoFailed,
+            };
+        }
+    }
+
     var h = std.crypto.hash.sha2.Sha256.init(.{});
+    var file_cursor: usize = 0;
     for (entries.items) |entry| {
         switch (entry.kind) {
             .reg => {
-                const rf = try hashRelFile(allocator, root_fd, entry.rel);
+                const rf = if (prehashed) |buf| blk: {
+                    const r = buf[file_cursor];
+                    file_cursor += 1;
+                    break :blk r;
+                } else try hashRelFile(allocator, root_fd, entry.rel);
                 // Preserve owner/group/other/exec/world-write/special mode bits while
                 // remaining portable across umask 0022 and 0002 (group-write bit 0o020).
                 // The mode is the one fstat gives on the opened fd.
@@ -905,7 +1035,12 @@ fn collectTreeEntriesFdRec(
                 try collectTreeEntriesFdRec(allocator, sub_fd, child_rel, out, depth + 1);
             },
             .file => {
-                try out.append(allocator, .{ .rel = child_rel, .kind = .reg, .mode = ent.stat.mode & 0o7777 });
+                try out.append(allocator, .{
+                    .rel = child_rel,
+                    .kind = .reg,
+                    .mode = ent.stat.mode & 0o7777,
+                    .size = ent.stat.size,
+                });
                 transferred = true;
             },
             .symlink => {
@@ -8045,6 +8180,7 @@ test "error-path: hashTreeFdRestoreOwnerWrite" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "hi\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "there\n" });
     const base = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     defer gpa.free(base);
     var dir = try fsopen.openDir(gpa, fsopen.CWD, base, .{ .source = .project, .max_bytes = 0 });
@@ -8052,7 +8188,73 @@ test "error-path: hashTreeFdRestoreOwnerWrite" {
     const runs = try qsgate.run(struct {
         fn runHash(a: Allocator, fd: fsopen.Fd) !void {
             _ = try hashTreeFdRestoreOwnerWrite(a, fd);
+            _ = try hashTreeFdMode(a, fd, true, 0);
         }
     }.runHash, .{dir.fd});
     try std.testing.expect(runs >= 1);
+}
+
+test "quickpack.fetcher: hashTreeFdMode parallel parity and worker read-error propagation" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "tree/sub/deep");
+    try tmp.dir.createDirPath(io, "tree/empty_dir");
+
+    // Create > 1 MiB across 4 regular files with varied sizes and permissions,
+    // plus an empty directory and an internal relative symlink.
+    const sizes = [_]usize{ 400 * 1024, 550 * 1024, 300 * 1024, 123 };
+    const paths = [_][]const u8{
+        "tree/sub/a.bin",
+        "tree/sub/deep/b.bin",
+        "tree/d.bin",
+        "tree/c.txt",
+    };
+    for (paths, sizes, 0..) |p, sz, idx| {
+        const buf = try gpa.alloc(u8, sz);
+        defer gpa.free(buf);
+        for (buf, 0..) |*byte, i| {
+            byte.* = @truncate((i *% 31 +% idx *% 97) ^ (i >> 8));
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = p, .data = buf });
+    }
+    const base = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/tree", .{&tmp.sub_path});
+    defer gpa.free(base);
+
+    // Vary file modes (executable + owner-only 0o600) and add a relative symlink.
+    const b_path_z = try std.fmt.allocPrintSentinel(gpa, "{s}/sub/deep/b.bin", .{base}, 0);
+    defer gpa.free(b_path_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(b_path_z.ptr, 0o755));
+    const c_path_z = try std.fmt.allocPrintSentinel(gpa, "{s}/c.txt", .{base}, 0);
+    defer gpa.free(c_path_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(c_path_z.ptr, 0o600));
+    const link_path_z = try std.fmt.allocPrintSentinel(gpa, "{s}/link_to_c", .{base}, 0);
+    defer gpa.free(link_path_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink("c.txt", link_path_z.ptr));
+
+    var dir = try fsopen.openDir(gpa, fsopen.CWD, base, .{ .source = .project, .max_bytes = 0 });
+    defer dir.close();
+
+    // 1. Bit-identical sha256-tree-v2 between serial and parallel paths for both modes.
+    const serial_rw = try hashTreeFdMode(gpa, dir.fd, false, std.math.maxInt(u64));
+    const parallel_rw = try hashTreeFdMode(gpa, dir.fd, false, PARALLEL_HASH_MIN_BYTES);
+    const public_rw = try hashTreeFd(gpa, dir.fd);
+    try std.testing.expectEqualStrings(&serial_rw, &parallel_rw);
+    try std.testing.expectEqualStrings(&serial_rw, &public_rw);
+
+    const serial_ro = try hashTreeFdMode(gpa, dir.fd, true, std.math.maxInt(u64));
+    const parallel_ro = try hashTreeFdMode(gpa, dir.fd, true, PARALLEL_HASH_MIN_BYTES);
+    const public_ro = try hashTreeFdRestoreOwnerWrite(gpa, dir.fd);
+    try std.testing.expectEqualStrings(&serial_ro, &parallel_ro);
+    try std.testing.expectEqualStrings(&serial_ro, &public_ro);
+
+    // 2. Worker read error fails the entire hash cleanly with zero leaks.
+    if (std.c.geteuid() != 0) {
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(c_path_z.ptr, 0o000));
+        defer _ = std.c.chmod(c_path_z.ptr, 0o600);
+        try std.testing.expectError(FetchError.IoFailed, hashTreeFdMode(gpa, dir.fd, false, 0));
+        try std.testing.expectError(FetchError.IoFailed, hashTreeFdMode(gpa, dir.fd, true, PARALLEL_HASH_MIN_BYTES));
+    }
 }

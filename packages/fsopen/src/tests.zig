@@ -954,6 +954,57 @@ test "fsopen: flock shared/exclusive/try_exclusive, renameExclusiveAtZ, read-onl
     try std.testing.expect((try fsopen.openAndLockAt(a, root_dir.fd, ".lock", .try_exclusive)) == null);
     ex.release();
 
+    // Blocking `.exclusive` must actually hold LOCK_EX:
+    // - `.try_exclusive` returns null while `.exclusive` is held.
+    // - A `.shared` lock from another process blocks until `.exclusive` is released.
+    {
+        const c_proc = struct {
+            extern "c" fn fork() std.c.pid_t;
+            extern "c" fn _exit(status: c_int) noreturn;
+        };
+        var ex_blk = (try fsopen.openAndLockAt(a, root_dir.fd, ".lock", .exclusive)).?;
+        var ex_blk_held = true;
+        defer if (ex_blk_held) ex_blk.release();
+        try std.testing.expect((try fsopen.openAndLockAt(a, root_dir.fd, ".lock", .try_exclusive)) == null);
+
+        var pfd: [2]std.posix.fd_t = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&pfd));
+        const pid = c_proc.fork();
+        try std.testing.expect(pid >= 0);
+        if (pid == 0) {
+            // Close inherited exclusive lock fd so only the parent holds the lock's open file description.
+            _ = std.c.close(ex_blk.fd);
+            _ = std.c.close(pfd[0]);
+            const sh_child = fsopen.openAndLockAt(a, root_dir.fd, ".lock", .shared) catch c_proc._exit(2);
+            if (sh_child == null) c_proc._exit(3);
+            var held = sh_child.?;
+            const byte = [_]u8{'1'};
+            _ = std.c.write(pfd[1], &byte, byte.len);
+            held.release();
+            _ = std.c.close(pfd[1]);
+            c_proc._exit(0);
+        }
+        _ = std.c.close(pfd[1]);
+        defer _ = std.c.close(pfd[0]);
+
+        var poll_fds = [_]std.posix.pollfd{.{ .fd = pfd[0], .events = std.posix.POLL.IN, .revents = 0 }};
+        const ready_while_held = try std.posix.poll(&poll_fds, 150);
+        try std.testing.expectEqual(@as(usize, 0), ready_while_held);
+
+        ex_blk.release();
+        ex_blk_held = false;
+
+        const ready_after_release = try std.posix.poll(&poll_fds, 5000);
+        try std.testing.expectEqual(@as(usize, 1), ready_after_release);
+        var got: [1]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 1), try std.posix.read(pfd[0], &got));
+        try std.testing.expectEqual(@as(u8, '1'), got[0]);
+        var status: c_int = 0;
+        const waited = std.c.waitpid(pid, &status, 0);
+        try std.testing.expectEqual(pid, waited);
+        try std.testing.expectEqual(@as(c_int, 0), status);
+    }
+
     // Unsafe lock name refused.
     try std.testing.expectError(fsopen.Error.PathEscape, fsopen.openAndLockAt(a, root_dir.fd, "../.lock", .shared));
 

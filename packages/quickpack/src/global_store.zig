@@ -1198,3 +1198,58 @@ test "error-path: gcStore" {
     }.runFn, .{home_env});
     try std.testing.expect(runs >= 1);
 }
+
+test "quickpack.global_store: moved built/src entries fail StoreCorrupted on marker key mismatch" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+    const home_path = try std.fmt.allocPrint(a, "{s}/qpk-home", .{tmp_abs});
+    defer a.free(home_path);
+    const home_env: runtime.HomeEnv = .{ .quickpack_home = home_path };
+
+    try tmp.dir.createDirPath(io, "built");
+    try tmp.dir.writeFile(io, .{ .sub_path = "built/o.bin", .data = "compiled\n" });
+    var tmp_dir = try fsopen.openDir(a, fsopen.CWD, tmp_abs, .{ .source = .typed, .max_bytes = 0 });
+    defer tmp_dir.close();
+    var bdir = try fsopen.openDirBeneath(a, tmp_dir.fd, "built");
+    defer bdir.close();
+    const src_digest = try hashTreeFd(a, bdir.fd);
+
+    const key_a: [64]u8 = "1111111111111111111111111111111111111111111111111111111111111111".*;
+    const key_b: [64]u8 = "2222222222222222222222222222222222222222222222222222222222222222".*;
+    const prep: [64]u8 = "3333333333333333333333333333333333333333333333333333333333333333".*;
+
+    var gs = try GlobalStore.open(a, home_env, .shared);
+    defer gs.close();
+
+    // 1. Publish valid store/built/<key_a>, rename dir to <key_b> (marker.key still <key_a>,
+    //    marker.prepared_sha256 and tree hash still match): tryCloneBuilt(<key_b>) MUST fail StoreCorrupted.
+    _ = try gs.publishBuilt(&key_a, &prep, bdir.fd);
+    const key_a_z = try a.dupeSentinel(u8, &key_a, 0);
+    defer a.free(key_a_z);
+    const key_b_z = try a.dupeSentinel(u8, &key_b, 0);
+    defer a.free(key_b_z);
+    try std.testing.expectEqual(
+        fsopen.RenameExclOutcome.renamed,
+        try fsopen.renameExclusiveAtZ(gs.built_dir.fd, key_a_z, gs.built_dir.fd, key_b_z),
+    );
+    const dst_name = try fsopen.makeTempDirAt(a, tmp_dir.fd, "dst-");
+    defer a.free(dst_name);
+    defer fsopen.deleteTreeBestEffortAt(a, tmp_dir.fd, dst_name);
+    var dst_dir = try fsopen.openDirBeneath(a, tmp_dir.fd, dst_name);
+    defer dst_dir.close();
+    try std.testing.expectError(error.StoreCorrupted, gs.tryCloneBuilt(&key_b, &prep, dst_dir.fd));
+
+    // 2. Publish valid store/src/<src_digest>, rename dir to <key_b>: tryCloneSrc(<key_b>) MUST fail StoreCorrupted.
+    try gs.publishSrc(&src_digest, bdir.fd);
+    const src_z = try a.dupeSentinel(u8, &src_digest, 0);
+    defer a.free(src_z);
+    try std.testing.expectEqual(
+        fsopen.RenameExclOutcome.renamed,
+        try fsopen.renameExclusiveAtZ(gs.src_dir.fd, src_z, gs.src_dir.fd, key_b_z),
+    );
+    try std.testing.expectError(error.StoreCorrupted, gs.tryCloneSrc(&key_b, dst_dir.fd));
+}

@@ -36,6 +36,8 @@ Verifies:
      override `prepared_sha256` for a source-only (non-built) package.
  14. Dropping `build:` on a package then running filtered `qpk install <pkg>` prunes the
      stale `.qpk-receipt` entry cleanly so `verifyGenerationEntries` and `qpk verify` pass.
+ 15. Store marker `key == dir name` check: moving a valid `store/built/<keyA>` entry to
+     `store/built/<keyB>` fails closed with `StoreCorrupted` when an install wants `<keyB>`.
 """
 
 import concurrent.futures
@@ -43,6 +45,7 @@ import hashlib
 import http.server
 import io
 import os
+import shutil
 import re
 import stat
 import subprocess
@@ -214,11 +217,50 @@ def main() -> int:
         assert bad_norec.returncode != 0, "qpk verify should fail closed when .qpk-receipt is deleted"
         print("PASS 2-3: CoW mutation isolation + receipt tamper/deletion fail-closed")
 
-        # ── 4. Isolated scratch build (#1315 item 3 Option A): detached child late-write ──
+        # ── 4. Isolated scratch build (#1315 item 3 Option A): setsid detached child late-write ──
         late_pkg = root / "pkg-late-child"
         late_pkg.mkdir()
         (late_pkg / "LICENSE").write_text(MIT_LICENSE)
         late_marker = root / "detached-child-ran"
+        late_spawner = root / "spawn-late-child.py"
+        # Spawn a child in its OWN session (setsid / start_new_session=True) so it survives the
+        # build runner's process-group kill. It keeps an ALREADY-OPEN writable fd to
+        # `out/late_drop.txt` (which even chmod 0444 cannot block on the same inode!) AND holds
+        # `build_work` as its CWD. After `qpk install` finishes, it writes `"LATE\n"` to that fd,
+        # attempts to create `out/late_drop2.txt`, and writes `late_marker` to prove it ran.
+        # Only copying `build_work` -> fresh-inode `build_clean` blocks this late write.
+        late_spawner.write_text(
+            "import os, pathlib, subprocess, sys, time\n"
+            "if len(sys.argv) == 2 and sys.argv[1] == '--child':\n"
+            "    time.sleep(0.35)\n"
+            "    os.write(3, b'LATE\\n')\n"
+            "    os.close(3)\n"
+            "    try:\n"
+            "        pathlib.Path('out/late_drop2.txt').write_text('LATE2\\n')\n"
+            "    except OSError:\n"
+            "        pass\n"
+            "    pathlib.Path(os.environ['LATE_MARKER']).write_text('ran\\n')\n"
+            "else:\n"
+            "    pathlib.Path('out').mkdir(parents=True, exist_ok=True)\n"
+            "    pathlib.Path('out/ok.txt').write_text('ok\\n')\n"
+            "    fd = os.open('out/late_drop.txt', os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)\n"
+            "    if fd != 3:\n"
+            "        os.dup2(fd, 3)\n"
+            "        os.close(fd)\n"
+            "    os.set_inheritable(3, True)\n"
+            "    env_c = dict(os.environ)\n"
+            "    env_c['LATE_MARKER'] = sys.argv[1]\n"
+            "    subprocess.Popen(\n"
+            "        [sys.executable, __file__, '--child'],\n"
+            "        pass_fds=(3,),\n"
+            "        start_new_session=True,\n"
+            "        stdin=subprocess.DEVNULL,\n"
+            "        stdout=subprocess.DEVNULL,\n"
+            "        stderr=subprocess.DEVNULL,\n"
+            "        env=env_c,\n"
+            "    )\n"
+            "    os.close(3)\n"
+        )
         (late_pkg / "quickpack.yaml").write_text(
             "package:\n"
             "  name: latepkg\n"
@@ -227,7 +269,7 @@ def main() -> int:
             "entrypoints:\n"
             "  default:\n"
             "    library: out/ok.txt\n"
-            f"    build: \"mkdir -p out && echo ok > out/ok.txt && (nohup sh -c 'sleep 0.25; echo LATE > out/late_drop.txt; echo ran > {late_marker}' </dev/null >/dev/null 2>&1 &)\"\n"
+            f"    build: \"'{sys.executable}' '{late_spawner}' '{late_marker}'\"\n"
         )
         proj_late = root / "proj-late"
         proj_late.mkdir()
@@ -238,15 +280,22 @@ def main() -> int:
         run_qpk(qpk, ["lock", "--endpoint", "cpu"], proj_late, env)
         run_qpk(qpk, ["approve", "latepkg", "--endpoint", "cpu"], proj_late, env)
         run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_late, env)
-        # Wait for the detached child to finish writing into whatever cwd it held.
-        time.sleep(0.5)
-        assert not (proj_late / ".quickpack" / "libs" / "latepkg" / "out" / "late_drop.txt").exists(), \
-            "detached build child escaped into .quickpack/!"
-        # Also verify no late_drop.txt exists anywhere under store/built/.
+        # Wait for the setsid child to actually execute after qpk install returned.
+        deadline = time.monotonic() + 5.0
+        while not late_marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert late_marker.exists(), "setsid detached build child did not run after build exit"
+        drop_file = proj_late / ".quickpack" / "libs" / "latepkg" / "out" / "late_drop.txt"
+        assert drop_file.read_text() == "", f"setsid child wrote through open fd into .quickpack: {drop_file.read_text()!r}"
+        assert not (proj_late / ".quickpack" / "libs" / "latepkg" / "out" / "late_drop2.txt").exists(), \
+            "setsid child created late_drop2.txt inside .quickpack/!"
+        # Also verify no late write reached any entry under store/built/.
         for p in (qpk_home / "store" / "built").rglob("late_drop.txt"):
-            raise AssertionError(f"detached build child escaped into shared store: {p}")
+            assert p.read_text() == "", f"setsid child corrupted store/built entry via open fd: {p}"
+        for p in (qpk_home / "store" / "built").rglob("late_drop2.txt"):
+            raise AssertionError(f"setsid child escaped into shared store: {p}")
         run_qpk(qpk, ["verify", "--endpoint", "cpu"], proj_late, env)
-        print("PASS 4: isolated scratch build blocks detached background child late writes")
+        print("PASS 4: isolated scratch build blocks setsid detached child late writes (including open fd)")
 
         # ── 5. `--local` bypasses `$QUICKPACK_HOME/store/` completely ──
         local_home = root / "home-local"
@@ -336,17 +385,28 @@ def main() -> int:
         # ── 10. Lockfile v4 -> v5 refusal & migration matrix ──
         proj_v4 = root / "proj-v4"
         write_project_manifest(proj_v4, "v4-mig-app", pkg_dir)
-        run_qpk(qpk, ["lock", "--endpoint", "cpu"], proj_v4, env)
+        run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_v4, env)
         v5_text = (proj_v4 / "quickpack.lock").read_text()
-        # Craft a valid triple-keyed v4 lockfile (version: 4, no build_mode:, sha256:).
+        # Craft a valid main-installed v4 lockfile for a built package:
+        # `version: 4`, no `build_mode:` / `built:`, `sha256:` = built tree digest,
+        # `prepared_sha256:` = pre-build digest, mirrored in `.quickpack/.qpk-lock` and no `.qpk-receipt`.
+        receipt_txt = (proj_v4 / ".quickpack/.qpk-receipt").read_text()
+        m_built_hex = re.search(r'built_tree_sha256:\s*"?([0-9a-f]{64})"?', receipt_txt)
+        assert m_built_hex, receipt_txt
+        built_v4_digest = f"sha256-tree-v2:{m_built_hex.group(1)}"
         v4_text = (
             v5_text.replace("version: 5\n", "version: 4\n")
             .replace("    build_mode: build\n", "")
             .replace("    build_mode: no-build\n", "")
             .replace("        built: true\n", "")
-            .replace("        prepared_sha256:", "        sha256:")
+            .replace(
+                "        prepared_sha256:",
+                f"        sha256: {built_v4_digest}\n        prepared_sha256:",
+            )
         )
         (proj_v4 / "quickpack.lock").write_text(v4_text)
+        (proj_v4 / ".quickpack/.qpk-lock").write_text(v4_text)
+        (proj_v4 / ".quickpack/.qpk-receipt").unlink()
 
         # Strict commands refuse v4 with LegacyLockfile + migration hint.
         for strict_args in (
@@ -359,9 +419,16 @@ def main() -> int:
             assert r.returncode != 0, f"expected v4 refusal for {strict_args}: {out}"
             assert "v4 lockfile" in out and "migrate to v5" in out, f"missing v4 hint for {strict_args}: {out}"
 
-        # Read-only inspect commands (`list`, `tree`) allow v4.
+        # Read-only inspect commands (`list`, `tree`, `licenses`, `notices`) allow v4 (even with built dep!).
         run_qpk(qpk, ["list", "--endpoint", "cpu"], proj_v4, env)
         run_qpk(qpk, ["tree"], proj_v4, env)
+        r_lic = run_qpk(qpk, ["licenses", "--endpoint", "cpu"], proj_v4, env)
+        lic_out = r_lic.stdout + r_lic.stderr
+        assert "MISMATCH" not in lic_out, f"v4 licenses should verify cleanly without store mismatch:\n{lic_out}"
+        assert "demobuild" in lic_out, f"v4 licenses missing demobuild:\n{lic_out}"
+        r_not = run_qpk(qpk, ["notices", "--endpoint", "cpu"], proj_v4, env)
+        not_out = r_not.stdout + r_not.stderr
+        assert "demobuild" in not_out, f"v4 notices missing demobuild:\n{not_out}"
 
         # Mutating command (`lock`) rewrites v4 -> v5 and prints one-line migration notice.
         r_mig = run_qpk(qpk, ["lock", "--endpoint", "cpu"], proj_v4, env)
@@ -605,7 +672,94 @@ def main() -> int:
         run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_n1, env)
         assert not (p_n1 / ".quickpack/.qpk-receipt").exists(), "stale receipt must be pruned when no built packages remain"
         assert (p_n1 / ".quickpack/libs/pa/out/artifact.txt").read_text() == "prebuilt-v2\n"
-        print("PASS 14: N1 filtered install after dropping build: prunes stale .qpk-receipt cleanly")
+
+        # Also cover `qpk install --no-build pa` and `qpk update pa` pruning stale receipts on partial runs.
+        (p_n1 / "quickpack.yaml").write_text(
+            f"package:\n"
+            f"  name: n1-app\n"
+            f"  version: 0.1.0\n"
+            f"  license: MIT\n"
+            f"libs:\n"
+            f"  pa:\n"
+            f"    source: path\n"
+            f"    path: {pa_dir}\n"
+            f"    build: \"mkdir -p out && cp src.txt out/artifact.txt\"\n"
+            f"  pb:\n"
+            f"    source: path\n"
+            f"    path: {pb_dir}\n"
+        )
+        run_qpk(qpk, ["approve", "pa", "--endpoint", "cpu"], p_n1, env)
+        run_qpk(qpk, ["install", "--endpoint", "cpu"], p_n1, env)
+        assert (p_n1 / ".quickpack/.qpk-receipt").exists()
+        run_qpk(qpk, ["install", "--no-build", "pa", "--endpoint", "cpu"], p_n1, env)
+        run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_n1, env)
+        assert not (p_n1 / ".quickpack/.qpk-receipt").exists()
+        run_qpk(qpk, ["install", "--endpoint", "cpu"], p_n1, env)
+        assert (p_n1 / ".quickpack/.qpk-receipt").exists()
+        run_qpk(qpk, ["update", "pa", "--endpoint", "cpu"], p_n1, env)
+        run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_n1, env)
+        assert not (p_n1 / ".quickpack/.qpk-receipt").exists()
+        print("PASS 14: N1 partial install/no-build/update prunes stale .qpk-receipt cleanly")
+
+        # ── 15. Marker key == dir name check (global_store.zig:330) ──
+        # Produce two distinct valid store/built/<key> entries for the same `prepared_sha256`
+        # (via consumer build: overrides), move valid <keyA> to <keyB>, and verify an install
+        # wanting <keyB> fails closed with StoreCorrupted (`marker key mismatch`).
+        home_k = root / "home-keycheck"
+        env_k = make_env(home_k)
+        proj_k1 = root / "proj-k1"
+        proj_k1.mkdir()
+        (proj_k1 / "quickpack.yaml").write_text(
+            f"package:\n"
+            f"  name: keycheck-1\n"
+            f"  version: 0.1.0\n"
+            f"  license: MIT\n"
+            f"libs:\n"
+            f"  demobuild:\n"
+            f"    source: path\n"
+            f"    path: {pkg_dir}\n"
+            f"    build: \"mkdir -p out && cp src.txt out/artifact.txt && echo k1 > out/tag.txt\"\n"
+        )
+        proj_k2 = root / "proj-k2"
+        proj_k2.mkdir()
+        (proj_k2 / "quickpack.yaml").write_text(
+            f"package:\n"
+            f"  name: keycheck-2\n"
+            f"  version: 0.1.0\n"
+            f"  license: MIT\n"
+            f"libs:\n"
+            f"  demobuild:\n"
+            f"    source: path\n"
+            f"    path: {pkg_dir}\n"
+            f"    build: \"mkdir -p out && cp src.txt out/artifact.txt && echo k2 > out/tag.txt\"\n"
+        )
+        run_qpk(qpk, ["lock", "--endpoint", "cpu"], proj_k1, env_k)
+        run_qpk(qpk, ["approve", "demobuild", "--endpoint", "cpu"], proj_k1, env_k)
+        run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_k1, env_k)
+
+        run_qpk(qpk, ["lock", "--endpoint", "cpu"], proj_k2, env_k)
+        run_qpk(qpk, ["approve", "demobuild", "--endpoint", "cpu"], proj_k2, env_k)
+        run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_k2, env_k)
+
+        m_k1 = re.search(r'build_key:\s*"?([0-9a-f]{64})"?', (proj_k1 / ".quickpack/.qpk-receipt").read_text())
+        m_k2 = re.search(r'build_key:\s*"?([0-9a-f]{64})"?', (proj_k2 / ".quickpack/.qpk-receipt").read_text())
+        assert m_k1 and m_k2, "missing build_key in receipts"
+        key_a, key_b = m_k1.group(1), m_k2.group(1)
+        assert key_a != key_b, "expected distinct build keys for distinct consumer build commands"
+
+        built_root = home_k / "store" / "built"
+        # Replace store/built/<key_b> with valid store/built/<key_a> (marker.key == key_a != key_b,
+        # while marker.prepared_sha256 and tree hash still match).
+        make_writable_tree(built_root / key_b)
+        shutil.rmtree(built_root / key_b)
+        os.rename(built_root / key_a, built_root / key_b)
+
+        shutil.rmtree(proj_k2 / ".quickpack")
+        r_bad_key = run_qpk(qpk, ["install", "--endpoint", "cpu"], proj_k2, env_k, check=False)
+        out_bad_key = r_bad_key.stdout + r_bad_key.stderr
+        assert r_bad_key.returncode != 0, f"expected StoreCorrupted on moved built/<key> entry:\n{out_bad_key}"
+        assert "marker key mismatch" in out_bad_key or "corrupted" in out_bad_key.lower(), out_bad_key
+        print("PASS 15: moved store/built/<key> entry refused with StoreCorrupted (marker key mismatch)")
 
     print("PASS test-qpk-global-store: all #1272 + #1315-item-3 checks passed")
     return 0
