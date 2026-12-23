@@ -4,7 +4,7 @@ The same mlx-lm code runs once per library. Every mlx call is recorded with the 
 output bits. An operation is wrong if its inputs are equal on both libraries and its output is not.
 
   opdiff.py run <model dir> <prompt.txt> <out.tsv>   record one library (the one that `import mlx.core` finds)
-  opdiff.py cmp <stock.tsv> <ours.tsv>               list the operations that differ; exit 1 if there are any
+  opdiff.py cmp <stock.tsv> <ours.tsv>               list the operations that differ; exit 0 only if the runs are equal
 
 See opdiff.md.
 """
@@ -62,13 +62,14 @@ class Recorder:
                 result = fn(*args, **kwargs)
                 outputs = list(self.leaves(result))
                 self.mx.eval(outputs)
-                options = ",".join(f"{k}={v}" for k, v in kwargs.items() if isinstance(v, (bool, int, float, str)))
+                scalars = [*enumerate(args), *kwargs.items()]
+                options = ",".join(f"{k}={v}" for k, v in scalars if isinstance(v, (bool, int, float, str)))
                 fields = (
                     str(self.count),
                     self.phase,
                     name,
                     " ".join(map(self.describe, inputs)),
-                    options,
+                    options.replace("\t", "\\t").replace("\n", "\\n"),
                     " ".join(before),
                     " ".join(map(self.describe, outputs)),
                     " ".join(map(self.digest, outputs)),
@@ -127,39 +128,59 @@ def run(args):
     print(f"mlx {mx.__version__}: {len(ids)} prompt tokens, {rec.count} calls, picked {picked}")
 
 
+FIELDS = 8  # call, phase, name, input types, options, input hashes, output types, output hashes
+
+
 def compare(stock, ours):
-    """Returns (calls, calls with equal inputs, {operation: [first call, phase, times]}, where the lists split)."""
+    """Compares two records call by call.
+
+    calls       calls that both runs make, up to `split`
+    comparable  those with equal input bits
+    wrong       {(name, options, phase kind, output type): [first call's fields, times]} for equal inputs, other output
+    unequal     fields of the first call with other inputs, or None
+    split       number of the first call that is not the same function on the same shapes, or None
+    """
     calls = comparable = 0
-    wrong, split = {}, None
+    wrong, unequal, split = {}, None, None
     for a, b in zip(stock, ours):
-        if a[2:4] != b[2:4]:
-            split = a[0]
+        if a[2:5] != b[2:5]:
+            split = calls
             break
         calls += 1
         if a[5] != b[5]:
+            unequal = unequal or a
             continue
         comparable += 1
-        if a[7] != b[7]:
-            wrong.setdefault((a[2], a[3], a[4], a[6]), [a[0], a[1], 0])[2] += 1
+        if a[6:8] != b[6:8]:
+            wrong.setdefault((a[2], a[4], a[1].rstrip("0123456789"), a[6]), [a, 0])[1] += 1
     if split is None and len(stock) != len(ours):
-        split = str(calls)
-    return calls, comparable, wrong, split
+        split = calls
+    return calls, comparable, wrong, unequal, split
+
+
+def read(path):
+    with open(path) as f:
+        rows = [line.rstrip("\n").split("\t") for line in f]
+    for n, row in enumerate(rows, 1):
+        if len(row) != FIELDS:
+            sys.exit(f"{path}:{n}: {len(row)} fields, expected {FIELDS}")
+    return rows
 
 
 def cmp(args):
-    def read(path):
-        with open(path) as f:
-            return [line.rstrip("\n").split("\t") for line in f]
-
-    calls, comparable, wrong, split = compare(read(args.stock), read(args.ours))
+    calls, comparable, wrong, unequal, split = compare(read(args.stock), read(args.ours))
     print(f"{calls} calls, {comparable} of them with equal inputs, {len(wrong)} operations differ")
+    for (name, options, _, outputs), (first, times) in wrong.items():
+        print(f"  {name}({first[3]}) {options} -> {outputs}: {times} times, first at call {first[0]} in {first[1]}")
+    if unequal:
+        print(f"first call with other inputs: {unequal[0]} in {unequal[1]}, {unequal[2]}({unequal[3]})")
+        if not any(int(first[0]) < int(unequal[0]) for first, _ in wrong.values()):
+            print("the cause is an operation before that call which opdiff does not record")
     if split is not None:
-        print(f"the two runs make different calls from call {split} on")
-    for (name, inputs, options, outputs), (first, phase, times) in wrong.items():
-        print(f"  {name}({inputs}) {options} -> {outputs}: {times} times, first at call {first} in {phase}")
+        print(f"the runs make different calls from call {split} on")
     if calls == 0:
         print("nothing was compared")
-    return 1 if wrong or split is not None or calls == 0 else 0
+    return 1 if wrong or unequal or split is not None or calls == 0 else 0
 
 
 def main():
