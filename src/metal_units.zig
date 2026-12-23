@@ -87,6 +87,7 @@ pub const UnitId = enum {
     kg_ops_steel_gemm_f32,
     kg_ops_steel_gemm_f32_nax,
     kg_ops_steel_gemm_splitk_f32_nax,
+    kg_ops_gemv_f32,
 };
 
 pub const HeaderInput = kg_llm.HeaderInput;
@@ -534,6 +535,13 @@ pub const static_units = [_]Unit{
         .source = kg_ops_steel_msl.qs_mlx_steel_gemm_splitk_f32_nax,
         .modes = &.{.mlx_safe},
         .metal_std = .metal4_0,
+    },
+    .{
+        .id = .kg_ops_gemv_f32,
+        .name = "qs_mlx_gemv_f32.metal",
+        .source = kg_ops_steel_msl.qs_mlx_gemv_f32,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal3_2,
     },
 };
 
