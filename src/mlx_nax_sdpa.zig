@@ -131,58 +131,108 @@ pub fn getPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8
     return getPso(dev, cache, fn_name_z, order, .native);
 }
 
-/// Matches upstream `scaled_dot_product_attention.cpp:1024,1041-1043`:
-/// NAX target threadgroups = 320 on Pro/Max/Ultra (`devc == 'c' || 's' || 'd'`),
-/// halved to 160 only on base GPUs (`devc == 'g' || devc == 'p'`).
-pub fn targetTgsForInfo(info: device.DeviceInfo) u32 {
+/// Single-owner Stock MLX 0.33.0 architecture suffix letter (`d.get_architecture().back()`):
+/// reads `MTLDevice.architecture.name` suffix via `DeviceInfo.archSuffix()` when observed,
+/// falling back to `skuTier()` only when no architecture string is populated (synthetic unit tests).
+pub fn stockArchChar(info: device.DeviceInfo) u8 {
+    const obs_suffix = info.archSuffix();
+    if (obs_suffix != 0) return obs_suffix;
     return switch (info.skuTier()) {
-        .pro, .max, .ultra => 320,
-        .base => 160,
+        .ultra => 'd',
+        .max => 's',
+        .pro => 'c',
+        .base => 'g',
     };
 }
 
-/// Stock MLX `scaled_dot_product_attention.cpp`: Max and Ultra take the 2-pass vector kernel from
-/// 1024 keys, every SKU with GQA from 4096.
-pub fn shouldUseMlxSdpa2Pass(info: device.DeviceInfo, hq: u32, hkv: u32, sk: u32) bool {
-    const sku = info.skuTier();
-    const is_max_or_ultra = sku == .ultra or sku == .max;
-    return (is_max_or_ultra and sk >= 1024) or (hkv < hq and sk >= 4096);
+/// 1:1 port of Stock MLX 0.33.0 `mlx/backend/metal/scaled_dot_product_attention.cpp:712-718`
+/// (`visible_keys`): upper bound on the number of keys one query reads.
+pub fn stockVisibleKeys(n: u32, q_len: u32, window_size: i32, do_causal: bool) u32 {
+    if (window_size <= 0) return n;
+    const ws: u64 = @intCast(window_size);
+    const span: u64 = if (do_causal) ws else 2 * ws;
+    const bounded: u64 = span + @as(u64, q_len) - 1;
+    return @intCast(@min(@as(u64, n), bounded));
 }
 
-/// Stock MLX `scaled_dot_product_attention.cpp:833-870` 2-pass block count per SKU.
-pub fn mlxSdpa2PassBlocks(info: device.DeviceInfo, gqa_factor: u32, sq: u32, sk: u32) u32 {
-    const n_simds: u32 = gqa_factor * sq;
-    switch (info.skuTier()) {
-        .ultra => {
-            var b_cnt: u32 = 128;
-            if (n_simds <= 2 and sk > 8192) {
+/// 1:1 port of Stock MLX 0.33.0 `mlx/backend/metal/scaled_dot_product_attention.cpp:1066,1081-1083`:
+/// NAX target threadgroups = 320 on Pro/Max/Ultra (`devc == 'c' || 's' || 'd'`),
+/// halved to 160 only on base/phone GPUs (`devc == 'g' || devc == 'p'`).
+pub fn targetTgsForInfo(info: device.DeviceInfo) u32 {
+    const devc = stockArchChar(info);
+    return if (devc == 'g' or devc == 'p') 160 else 320;
+}
+
+/// 1:1 port of Stock MLX 0.33.0 `mlx/backend/metal/scaled_dot_product_attention.cpp:2017-2023`:
+/// routes vector SDPA to the 2-pass kernel when `(devc == 'd' || devc == 's') && n_keys >= 1024`
+/// or `hkv < hq && n_keys >= 4096`, with `csl = do_causal && q_len > 1`.
+pub fn stockShouldUseSdpa2Pass(
+    devc: u8,
+    hq: u32,
+    hkv: u32,
+    q_len: u32,
+    k_len: u32,
+    window_size: i32,
+    do_causal: bool,
+) bool {
+    const csl = do_causal and q_len > 1;
+    const n_keys = stockVisibleKeys(k_len, q_len, window_size, csl);
+    return ((devc == 'd' or devc == 's') and n_keys >= 1024) or (hkv < hq and n_keys >= 4096);
+}
+
+/// Non-windowed convenience wrapper over `stockShouldUseSdpa2Pass`.
+pub fn shouldUseMlxSdpa2Pass(info: device.DeviceInfo, hq: u32, hkv: u32, sk: u32) bool {
+    return stockShouldUseSdpa2Pass(stockArchChar(info), hq, hkv, 1, sk, -1, false);
+}
+
+/// 1:1 port of Stock MLX 0.33.0 `mlx/backend/metal/scaled_dot_product_attention.cpp:862-897`:
+/// 2-pass block count selected from `devc = d.get_architecture().back()`, `n_simds = gqa * qL`,
+/// and `n_keys = visible_keys(N, qL, window_size, do_causal && qL > 1)`.
+pub fn stockSdpa2PassBlocks(
+    devc: u8,
+    gqa_factor: u32,
+    q_len: u32,
+    k_len: u32,
+    window_size: i32,
+    do_causal: bool,
+) u32 {
+    const csl = do_causal and q_len > 1;
+    const n_simds: u32 = gqa_factor * q_len;
+    const n_keys: u32 = stockVisibleKeys(k_len, q_len, window_size, csl);
+    if (devc == 's') {
+        var b_cnt: u32 = 64;
+        if (n_keys > 1024 and n_simds > 4) {
+            if (n_keys <= 8192) {
+                b_cnt = 128;
+            } else if (n_keys <= 32768) {
                 b_cnt = 256;
-            } else if (n_simds >= 6) {
-                if (sk >= 16384 and sk < 65536) {
-                    b_cnt = 512;
-                } else if (sk >= 65536) {
-                    b_cnt = 1024;
-                }
+            } else if (n_keys <= 65536) {
+                b_cnt = 512;
+            } else {
+                b_cnt = 1024;
             }
-            return b_cnt;
-        },
-        .max => {
-            var b_cnt: u32 = 64;
-            if (sk > 1024 and n_simds > 4) {
-                if (sk <= 8192) {
-                    b_cnt = 128;
-                } else if (sk <= 32768) {
-                    b_cnt = 256;
-                } else if (sk <= 65536) {
-                    b_cnt = 512;
-                } else {
-                    b_cnt = 1024;
-                }
+        }
+        return b_cnt;
+    } else if (devc == 'd') {
+        var b_cnt: u32 = 128;
+        if (n_simds <= 2 and n_keys > 8192) {
+            b_cnt = 256;
+        } else if (n_simds >= 6) {
+            if (n_keys >= 16384 and n_keys < 65536) {
+                b_cnt = 512;
+            } else if (n_keys >= 65536) {
+                b_cnt = 1024;
             }
-            return b_cnt;
-        },
-        .pro, .base => return if (n_simds >= 4) 64 else 32,
+        }
+        return b_cnt;
+    } else {
+        return if (n_simds >= 4) 64 else 32;
     }
+}
+
+/// Non-windowed convenience wrapper over `stockSdpa2PassBlocks`.
+pub fn mlxSdpa2PassBlocks(info: device.DeviceInfo, gqa_factor: u32, sq: u32, sk: u32) u32 {
+    return stockSdpa2PassBlocks(stockArchChar(info), gqa_factor, sq, sk, -1, false);
 }
 
 /// Returns true for head dimensions implemented by the exact MLX NAX split kernels.
@@ -273,14 +323,17 @@ fn fullSdpaMlxNaxImpl(
 
     const sk_i32 = std.math.cast(i32, dims.SK) orelse return Error.InvalidShape;
     const sq_i32 = std.math.cast(i32, dims.SQ) orelse return Error.InvalidShape;
+    const b_i32 = std.math.cast(i32, dims.B) orelse return Error.InvalidShape;
+    const h_i32 = std.math.cast(i32, dims.HQ) orelse return Error.InvalidShape;
+    const gqa_i32: i32 = @intCast(dims.HQ / dims.HKV);
 
     const params: QsMlxAttnParams = .{
-        .B = std.math.cast(i32, dims.B) orelse return Error.InvalidShape,
-        .H = std.math.cast(i32, dims.HQ) orelse return Error.InvalidShape,
+        .B = b_i32,
+        .H = h_i32,
         .D = @intCast(dims.D),
         .qL = sq_i32,
         .kL = sk_i32,
-        .gqa_factor = @intCast(dims.HQ / dims.HKV),
+        .gqa_factor = gqa_i32,
         .scale = scale,
         .NQ = @intCast(nq),
         .NK = @intCast(nk),

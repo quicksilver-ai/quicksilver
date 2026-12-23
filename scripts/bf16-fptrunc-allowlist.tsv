@@ -52,6 +52,7 @@ qs_mlx_reduce_minmax.metal	*	stock_converts	all_reduce_maxbfloat16
 qs_mlx_reduce_sum_prod.metal	*	stock_converts	all_reduce_sumbfloat16
 qs_mlx_rms_norm.metal	*	stock_converts	rmsbfloat16
 qs_mlx_rope.metal	*	stock_converts	rope_single_bfloat16
+qs_mlx_sdpa_vector_bf16.metal	*	stock_converts	sdpa_vector_bfloat16_t_128_128
 qs_mlx_softmax.metal	*	stock_converts	block_softmax_bfloat16
 qs_mlx_steel_attention_nax_bf16.metal	*	stock_converts	sdpa_vector_bfloat16_t_128_128
 qs_mlx_steel_gemm_bf16.metal	*	stock_converts	steel_gemm_fused_nax_nn_bfloat16_bfloat16_bm64_bn64_bk256_wm2_wn2

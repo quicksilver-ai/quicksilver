@@ -23,6 +23,8 @@ const CountingMock = struct {
     var set_kernel_calls: usize = 0;
     var dispatch_calls: usize = 0;
     var mock_max_threads_per_block: u32 = 1024;
+    var mock_cap_kernel_name: ?[]const u8 = null;
+    var mock_cap_max_tg: u32 = 1024;
     var last_block_dims: [3]u32 = .{ 0, 0, 0 };
     var last_bytes_slot2: [64]u8 = @splat(0);
     var last_bytes_slot2_len: usize = 0;
@@ -50,6 +52,8 @@ const CountingMock = struct {
         set_kernel_calls = 0;
         dispatch_calls = 0;
         mock_max_threads_per_block = 1024;
+        mock_cap_kernel_name = null;
+        mock_cap_max_tg = 1024;
         last_block_dims = .{ 0, 0, 0 };
         last_bytes_slot2 = @splat(0);
         last_bytes_slot2_len = 0;
@@ -125,9 +129,13 @@ const CountingMock = struct {
         const idx = kernel_count;
         kernel_names[idx] = fn_name_z;
         kernel_count += 1;
+        const max_tg: u32 = if (mock_cap_kernel_name) |cap_nm|
+            (if (std.mem.eql(u8, fn_name_z, cap_nm)) mock_cap_max_tg else mock_max_threads_per_block)
+        else
+            mock_max_threads_per_block;
         return .{
             .raw = @ptrFromInt(KERNEL_TAG_BASE + idx),
-            .max_threads_per_block = mock_max_threads_per_block,
+            .max_threads_per_block = max_tg,
             .warp_size = 32,
             .static_tg_memory_bytes = null,
             .written_slots = 0,
@@ -1773,15 +1781,15 @@ test "op_contract T1K: mlx_nax_sdpa route ticket enforces its kernel list and re
     try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
     try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
-    // 2. End-to-end headless dispatch of `fullSdpaMlxNaxWithOffset` binds and launches all 3 route
-    //    variants (`d64`, `d128`, `d256`) under `val.ticket()`.
+    // 2. End-to-end headless dispatch of `fullSdpaMlxNaxWithOffset` (native) vs `mlx_abi.fullSdpaMlxNax`
+    //    verifies native callers stay on `qs_mlx_attn_nax_*` while `mlx_abi` dispatches vendored `steel_attention_*`.
     CountingMock.resetCounts();
-    const dims_cases = [_]struct { d: i32, name: []const u8 }{
+    const native_nax_cases = [_]struct { d: i32, name: []const u8 }{
         .{ .d = 64, .name = "qs_mlx_attn_nax_bf16_d64" },
         .{ .d = 128, .name = "qs_mlx_attn_nax_bf16_d128" },
         .{ .d = 256, .name = "qs_mlx_attn_nax_dsplit_bf16_d256" },
     };
-    for (dims_cases) |cs| {
+    for (native_nax_cases) |cs| {
         const q = makeBufTensor(0x500000, 0, &.{ 1, 16, 32, cs.d }, .bfloat16);
         const k = makeBufTensor(0x600000, 0, &.{ 1, 2, 64, cs.d }, .bfloat16);
         const v = makeBufTensor(0x700000, 0, &.{ 1, 2, 64, cs.d }, .bfloat16);
@@ -1789,10 +1797,142 @@ test "op_contract T1K: mlx_nax_sdpa route ticket enforces its kernel list and re
         try qs.mlx_nax_sdpa.fullSdpaMlxNaxWithOffset(dev, &cache, &enc, q, k, v, o, 0.125, true, 32, .fast_lossless);
     }
     try std.testing.expectEqual(@as(usize, 3), CountingMock.dispatch_calls);
-    const dispatched = CountingMock.dispatchedPipelines();
-    try std.testing.expectEqual(@as(usize, 3), dispatched.len);
-    for (dims_cases, 0..) |cs, idx| {
-        try std.testing.expectEqualStrings(cs.name, dispatched[idx]);
+    const native_dispatched = CountingMock.dispatchedPipelines();
+    for (native_nax_cases, 0..) |cs, idx| {
+        try std.testing.expectEqualStrings(cs.name, native_dispatched[idx]);
+    }
+
+    CountingMock.resetCounts();
+    const stock_nax_cases = [_]struct { d: i32, name: []const u8 }{
+        .{ .d = 64, .name = "steel_attention_nax_bfloat16_bq64_bk32_bd64_wm4_wn1_maskbfloat16" },
+        .{ .d = 96, .name = "steel_attention_nax_bfloat16_bq64_bk32_bd96_wm4_wn1_maskbfloat16" },
+        .{ .d = 128, .name = "steel_attention_nax_bfloat16_bq64_bk32_bd128_wm4_wn1_maskbfloat16" },
+        .{ .d = 256, .name = "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbfloat16" },
+    };
+    for (stock_nax_cases) |cs| {
+        const q = makeBufTensor(0x500000, 0, &.{ 1, 16, 32, cs.d }, .bfloat16);
+        const k = makeBufTensor(0x600000, 0, &.{ 1, 2, 64, cs.d }, .bfloat16);
+        const v = makeBufTensor(0x700000, 0, &.{ 1, 2, 64, cs.d }, .bfloat16);
+        const o = makeBufTensor(0x800000, 0, &.{ 1, 16, 32, cs.d }, .bfloat16);
+        try qs.mlx_nax_sdpa.mlx_abi.fullSdpaMlxNaxStock(dev, &cache, &enc, q, k, v, o, null, .{ 0, 0, 0 }, 0.125, true);
+    }
+    const stock_dispatched = CountingMock.dispatchedPipelines();
+    try std.testing.expectEqual(@as(usize, stock_nax_cases.len), stock_dispatched.len);
+    for (stock_nax_cases, 0..) |cs, idx| {
+        try std.testing.expectEqualStrings(cs.name, stock_dispatched[idx]);
+    }
+
+    // 3. #1345: Native `denseSdpaBf16` and `denseSdpaMlx2PassBf16` stay on native qs_dense_sdpa_mlx_*;
+    //    `ops.mlx_abi` dispatches vendored Stock MLX bf16 sdpa_vector single-pass, 2-pass (incl. _gqa),
+    //    masked 1-pass/2-pass, and falls back for non-specialized D or SQ > 8 (.generic).
+    {
+        // Native callers stay strictly on native kernels.
+        CountingMock.resetCounts();
+        for ([_]i32{ 64, 96, 128, 256 }) |d| {
+            const q = makeBufTensor(0x510000, 0, &.{ 1, 8, 2, d }, .bfloat16);
+            const k = makeBufTensor(0x610000, 0, &.{ 1, 2, 67, d }, .bfloat16);
+            const v = makeBufTensor(0x710000, 0, &.{ 1, 2, 67, d }, .bfloat16);
+            const o = makeBufTensor(0x810000, 0, &.{ 1, 8, 2, d }, .bfloat16);
+            try qs.ops.denseSdpaBf16(dev, &cache, &enc, q, k, v, o, 0.125, true, 65);
+        }
+        for (CountingMock.dispatchedPipelines()) |name| {
+            try std.testing.expectEqualStrings("qs_dense_sdpa_mlx_bf16", name);
+        }
+
+        CountingMock.resetCounts();
+        {
+            const q = makeBufTensor(0x520000, 0, &.{ 1, 8, 2, 128 }, .bfloat16);
+            const k = makeBufTensor(0x620000, 0, &.{ 1, 2, 4099, 128 }, .bfloat16);
+            const v = makeBufTensor(0x720000, 0, &.{ 1, 2, 4099, 128 }, .bfloat16);
+            const po = makeBufTensor(0x820000, 0, &.{ 8, 2, 64, 128 }, .bfloat16);
+            const pm = makeBufTensor(0x920000, 0, &.{ 8, 2, 64 }, .float32);
+            const pl = makeBufTensor(0xa20000, 0, &.{ 8, 2, 64 }, .float32);
+            const o = makeBufTensor(0xb20000, 0, &.{ 1, 8, 2, 128 }, .bfloat16);
+            try qs.ops.denseSdpaMlx2PassBf16(dev, &cache, &enc, q, k, v, po, pm, pl, o, 0.125, true, 4097, 64);
+        }
+        const nat_2p = CountingMock.dispatchedPipelines();
+        try std.testing.expectEqual(@as(usize, 2), nat_2p.len);
+        try std.testing.expectEqualStrings("qs_dense_sdpa_mlx_2pass_1_bf16", nat_2p[0]);
+        try std.testing.expectEqualStrings("qs_dense_sdpa_mlx_2pass_2_bf16", nat_2p[1]);
+
+        // mlx_abi single-pass vector (64, 96, 128, 256), non-specialized D=32, and SQ=12 > 8 (.generic).
+        CountingMock.resetCounts();
+        const vec_cases = [_]struct { sq: i32, d: i32, name: []const u8 }{
+            .{ .sq = 2, .d = 64, .name = "sdpa_vector_bfloat16_t_64_64" },
+            .{ .sq = 2, .d = 96, .name = "sdpa_vector_bfloat16_t_96_96" },
+            .{ .sq = 2, .d = 128, .name = "sdpa_vector_bfloat16_t_128_128" },
+            .{ .sq = 2, .d = 256, .name = "sdpa_vector_bfloat16_t_256_256" },
+            .{ .sq = 2, .d = 32, .name = "qs_dense_sdpa_mlx_bf16" },
+            .{ .sq = 12, .d = 128, .name = "qs_dense_sdpa_mlx_bf16" },
+        };
+        for (vec_cases) |cs| {
+            const q = makeBufTensor(0x510000, 0, &.{ 1, 8, cs.sq, cs.d }, .bfloat16);
+            const k = makeBufTensor(0x610000, 0, &.{ 1, 2, 67, cs.d }, .bfloat16);
+            const v = makeBufTensor(0x710000, 0, &.{ 1, 2, 67, cs.d }, .bfloat16);
+            const o = makeBufTensor(0x810000, 0, &.{ 1, 8, cs.sq, cs.d }, .bfloat16);
+            try qs.ops.mlx_abi.sdpa(dev, &cache, &enc, q, k, v, o, 0.125, true, @intCast(67 - cs.sq), .mlx);
+        }
+        const vec_disp = CountingMock.dispatchedPipelines();
+        try std.testing.expectEqual(@as(usize, vec_cases.len), vec_disp.len);
+        for (vec_cases, 0..) |cs, idx| {
+            try std.testing.expectEqualStrings(cs.name, vec_disp[idx]);
+        }
+
+        // mlx_abi 2-pass head sizes 64, 96, 128, 256 + gqa8/gqa12/gqa16 (including SK=8191 vs 8192 boundary) + fallback D=32.
+        CountingMock.resetCounts();
+        const tp_cases = [_]struct { hq: i32, hkv: i32, sq: i32, sk: i32, d: i32, blocks: u32, max_tg: u32, p1: []const u8, p2: []const u8 }{
+            .{ .hq = 8, .hkv = 2, .sq = 2, .sk = 4099, .d = 64, .blocks = 64, .max_tg = 1024, .p1 = "sdpa_vector_2pass_1_bfloat16_t_64_64", .p2 = "sdpa_vector_2pass_2_bfloat16_t_64" },
+            .{ .hq = 8, .hkv = 2, .sq = 2, .sk = 4099, .d = 96, .blocks = 64, .max_tg = 1024, .p1 = "sdpa_vector_2pass_1_bfloat16_t_96_96", .p2 = "sdpa_vector_2pass_2_bfloat16_t_96" },
+            .{ .hq = 8, .hkv = 2, .sq = 1, .sk = 4099, .d = 128, .blocks = 64, .max_tg = 1024, .p1 = "sdpa_vector_2pass_1_bfloat16_t_128_128", .p2 = "sdpa_vector_2pass_2_bfloat16_t_128" },
+            .{ .hq = 8, .hkv = 2, .sq = 2, .sk = 4099, .d = 256, .blocks = 64, .max_tg = 1024, .p1 = "sdpa_vector_2pass_1_bfloat16_t_256_256", .p2 = "sdpa_vector_2pass_2_bfloat16_t_256" },
+            .{ .hq = 8, .hkv = 1, .sq = 1, .sk = 8191, .d = 128, .blocks = 64, .max_tg = 1024, .p1 = "sdpa_vector_2pass_1_bfloat16_t_128_128", .p2 = "sdpa_vector_2pass_2_bfloat16_t_128" },
+            .{ .hq = 8, .hkv = 1, .sq = 1, .sk = 8192, .d = 128, .blocks = 64, .max_tg = 1024, .p1 = "sdpa_vector_2pass_1_gqa_8_bfloat16_t_128_128", .p2 = "sdpa_vector_2pass_2_bfloat16_t_128" },
+            .{ .hq = 12, .hkv = 1, .sq = 1, .sk = 8195, .d = 128, .blocks = 64, .max_tg = 1024, .p1 = "sdpa_vector_2pass_1_gqa_12_bfloat16_t_128_128", .p2 = "sdpa_vector_2pass_2_bfloat16_t_128" },
+            .{ .hq = 16, .hkv = 1, .sq = 1, .sk = 8195, .d = 128, .blocks = 64, .max_tg = 1024, .p1 = "sdpa_vector_2pass_1_gqa_16_bfloat16_t_128_128", .p2 = "sdpa_vector_2pass_2_bfloat16_t_128" },
+            .{ .hq = 8, .hkv = 2, .sq = 2, .sk = 4099, .d = 32, .blocks = 64, .max_tg = 1024, .p1 = "qs_dense_sdpa_mlx_2pass_1_bf16", .p2 = "qs_dense_sdpa_mlx_2pass_2_bf16" },
+        };
+        for (tp_cases) |cs| {
+            CountingMock.mock_max_threads_per_block = cs.max_tg;
+            const q = makeBufTensor(0x520000, 0, &.{ 1, cs.hq, cs.sq, cs.d }, .bfloat16);
+            const k = makeBufTensor(0x620000, 0, &.{ 1, cs.hkv, cs.sk, cs.d }, .bfloat16);
+            const v = makeBufTensor(0x720000, 0, &.{ 1, cs.hkv, cs.sk, cs.d }, .bfloat16);
+            const po = makeBufTensor(0x820000, 0, &.{ cs.hq, cs.sq, @intCast(cs.blocks), cs.d }, .bfloat16);
+            const pm = makeBufTensor(0x920000, 0, &.{ cs.hq, cs.sq, @intCast(cs.blocks) }, .float32);
+            const pl = makeBufTensor(0xa20000, 0, &.{ cs.hq, cs.sq, @intCast(cs.blocks) }, .float32);
+            const o = makeBufTensor(0xb20000, 0, &.{ 1, cs.hq, cs.sq, cs.d }, .bfloat16);
+            try qs.ops.mlx_abi.sdpaMlxBf16(dev, &cache, &enc, .{ .two_pass = cs.blocks }, q, k, v, .{ po, pm, pl }, o, 0.125, true, .mlx);
+        }
+        const tp_disp = CountingMock.dispatchedPipelines();
+        try std.testing.expectEqual(@as(usize, tp_cases.len * 2), tp_disp.len);
+        for (tp_cases, 0..) |cs, idx| {
+            try std.testing.expectEqualStrings(cs.p1, tp_disp[idx * 2]);
+            try std.testing.expectEqualStrings(cs.p2, tp_disp[idx * 2 + 1]);
+        }
+
+        // D=256 _tk1 fallback when `sdpa_vector_2pass_1_bfloat16_t_256_256` reports max_tg < 32*gqa*SQ.
+        {
+            var tk1_cache = qs.PipelineCache.init(std.testing.allocator);
+            defer tk1_cache.deinit();
+            CountingMock.resetCounts();
+            CountingMock.mock_cap_kernel_name = "sdpa_vector_2pass_1_bfloat16_t_256_256";
+            CountingMock.mock_cap_max_tg = 512;
+            defer {
+                CountingMock.mock_cap_kernel_name = null;
+                CountingMock.mock_cap_max_tg = 1024;
+            }
+            const q = makeBufTensor(0x520000, 0, &.{ 1, 16, 2, 256 }, .bfloat16);
+            const k = makeBufTensor(0x620000, 0, &.{ 1, 1, 4099, 256 }, .bfloat16);
+            const v = makeBufTensor(0x720000, 0, &.{ 1, 1, 4099, 256 }, .bfloat16);
+            const po = makeBufTensor(0x820000, 0, &.{ 16, 2, 64, 256 }, .bfloat16);
+            const pm = makeBufTensor(0x920000, 0, &.{ 16, 2, 64 }, .float32);
+            const pl = makeBufTensor(0xa20000, 0, &.{ 16, 2, 64 }, .float32);
+            const o = makeBufTensor(0xb20000, 0, &.{ 1, 16, 2, 256 }, .bfloat16);
+            try qs.ops.mlx_abi.sdpaMlxBf16(dev, &tk1_cache, &enc, .{ .two_pass = 64 }, q, k, v, .{ po, pm, pl }, o, 0.0625, true, .mlx);
+            const tk1_disp = CountingMock.dispatchedPipelines();
+            try std.testing.expectEqual(@as(usize, 2), tk1_disp.len);
+            try std.testing.expectEqualStrings("sdpa_vector_2pass_1_bfloat16_t_256_256_tk1", tk1_disp[0]);
+            try std.testing.expectEqualStrings("sdpa_vector_2pass_2_bfloat16_t_256", tk1_disp[1]);
+        }
     }
 }
 
@@ -3825,14 +3965,14 @@ test "op_contract: #1302 sdpaMlxBf16Kernel, sdpaMlxBf16Scratch, and sdpaMlxBf16 
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 511, 520, 256, true, false, false));
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 512, 520, 256, false, false, false));
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 4, 1, 512, 520, 256, true, false, false));
-    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .full_nax), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 512, 520, 256, true, false, false));
-    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .full_nax), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 4, 1, 1024, 1024, 256, true, false, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .full_nax_stock), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 512, 520, 256, true, false, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .full_nax_stock), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 4, 1, 1024, 1024, 256, true, false, false));
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m4_max, 1, 16, 2, 512, 520, 256, true, false, false));
-    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .full_nax), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 12, 64, 256, true, false, true));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .full_nax_stock), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 12, 64, 256, true, false, true));
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .generic), qs.ops.sdpaMlxBf16Kernel(m4_max, 1, 16, 2, 12, 64, 256, true, false, true));
 
     // SQ > 8 at D = 128, 96, 192, unsupported head dims, and causal SQ > SK.
-    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .full_nax), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 12, 64, 128, true, false, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .full_nax_stock), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 12, 64, 128, true, false, false));
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .generic), qs.ops.sdpaMlxBf16Kernel(m4_max, 1, 16, 2, 12, 64, 128, true, false, false));
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .full_nax_stock), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 12, 64, 96, true, false, false));
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .generic), qs.ops.sdpaMlxBf16Kernel(m4_max, 1, 16, 2, 12, 64, 96, true, false, false));
@@ -3903,13 +4043,38 @@ test "op_contract: #1302 sdpaMlxBf16Kernel, sdpaMlxBf16Scratch, and sdpaMlxBf16 
     try std.testing.expectError(Error.InvalidShape, qs.ops.sdpaMlxBf16(dev_nax, &cache, &enc, k_sn, q, k, v, no_scratch, o, 0.0625, true, .mlx));
     try std.testing.expectError(Error.InvalidShape, qs.ops.sdpaMlxBf16(dev_nax, &cache, &enc, k_2p_max, q, k, v, no_scratch, o, 0.0625, true, .mlx));
 
-    // Caller switch on .metal_full_nax: native .fast_lossless compiles .fast, mlx_abi compiles .mlx_stock.
+    // Caller switch on .metal_full_nax D=256 (native vs mlx_abi) and .metal_full_nax_stock D=256:
     CountingMock.resetCounts();
     try qs.ops.sdpaMlxBf16(dev_nax, &cache, &enc, .full_nax, q, k, v, no_scratch, o, 0.0625, true, .fast_lossless);
     try std.testing.expectEqual(@as(?qs.types.MathMode, .fast), CountingMock.last_compile_math_mode);
+    try std.testing.expectEqualStrings("qs_mlx_attn_nax_dsplit_bf16_d256", CountingMock.dispatchedPipelines()[0]);
     CountingMock.resetCounts();
     try qs.ops.mlx_abi.sdpaMlxBf16(dev_nax, &cache, &enc, .full_nax, q, k, v, no_scratch, o, 0.0625, true, .fast_lossless);
     try std.testing.expectEqual(@as(?qs.types.MathMode, .mlx_stock), CountingMock.last_compile_math_mode);
+    try std.testing.expectEqualStrings("qs_mlx_attn_nax_dsplit_bf16_d256", CountingMock.dispatchedPipelines()[0]);
+    CountingMock.resetCounts();
+    try qs.ops.mlx_abi.sdpaMlxBf16(dev_nax, &cache, &enc, .full_nax_stock, q, k, v, no_scratch, o, 0.0625, true, .mlx);
+    try std.testing.expectEqual(@as(?qs.types.MathMode, .mlx_stock), CountingMock.last_compile_math_mode);
+    try std.testing.expectEqualStrings("steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbfloat16", CountingMock.dispatchedPipelines()[0]);
+    try std.testing.expectEqual([3]u32{ 32, 4, 2 }, CountingMock.last_block_dims);
+
+    // #1383 / #1345 unmasked causal D=256 NAX prefill (Qwen3.5 / Gemma 3 prompt shapes: q=2048, k=4096 & 16384):
+    // mlx_abi MUST pick `.full_nax_stock` and dispatch Stock MLX's dsplit kernel (`wn=2`), NEVER legacy `qs_mlx_attn_nax_dsplit_bf16_d256`.
+    for ([_]u32{ 4096, 16384 }) |sk_256| {
+        const picked_256 = qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 32, 2, 2048, sk_256, 256, true, false, false).?;
+        try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.full_nax_stock, picked_256);
+        const q256 = makeBufTensor(0x10000, 0, &.{ 1, 32, 2048, 256 }, .bfloat16);
+        const k256 = makeBufTensor(0x20000, 0, &.{ 1, 2, @intCast(sk_256), 256 }, .bfloat16);
+        const v256 = makeBufTensor(0x30000, 0, &.{ 1, 2, @intCast(sk_256), 256 }, .bfloat16);
+        const o256 = makeBufTensor(0x40000, 0, &.{ 1, 32, 2048, 256 }, .bfloat16);
+        CountingMock.resetCounts();
+        try qs.ops.mlx_abi.sdpaMlxBf16(dev_nax, &cache, &enc, picked_256, q256, k256, v256, no_scratch, o256, 0.0625, true, .mlx);
+        if (sk_256 == 4096) {
+            try std.testing.expectEqual(@as(?qs.types.MathMode, .mlx_stock), CountingMock.last_compile_math_mode);
+        }
+        try std.testing.expectEqualStrings("steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbfloat16", CountingMock.dispatchedPipelines()[0]);
+        try std.testing.expectEqual([3]u32{ 32, 4, 2 }, CountingMock.last_block_dims);
+    }
 
     // Stock NAX full attention (#1358): dispatches steel_attention_dsplit with bool and bfloat16 masks,
     // dispatches stock NAX D=96 through .full_nax_stock (leaving native supportsFullNax(96) == false),
@@ -4083,6 +4248,21 @@ test "op_contract: #1358 #1374 1-to-1 MLX v0.33.0 use_split, has_fused_kernel, u
     try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16Kernel).two_pass, std.meta.activeTag(qs.ops.sdpaMlxBf16Kernel(m1_base, 1, 16, 2, 2, 4096, 128, false, false, false).?));
     try std.testing.expectEqual(@as(u64, 4), qs.ops.sdpaStockUnavailableCount(.split_metal));
 
+    // #1352 / #1383 condition (a): d128_sq3 HKV=2 (B=1, HQ=8, HKV=2, SQ=3, SK=4099, D=128, causal)
+    // on arch_gen == 0 ("Apple Paravirtual device", max_vector_rows = 8 < rows = 12):
+    // Stock MLX chooses `.split_metal`; Quicksilver records `.unavailable(.split_metal, .{ .two_pass = 64 })` until #1352 vendors non-NAX attention_split.
+    try std.testing.expectEqual(@as(u32, 0), unknown_arch.gpuArchGen());
+    try std.testing.expectEqual(
+        qs.ops.StockSdpaChoice.split_metal,
+        qs.ops.stockSdpaChoice(unknown_arch, mk(1, 8, 2, 3, 4099, 128, 128, .bfloat16), true, false, true, false, -1, false, false, false),
+    );
+    const map_pv_d128_sq3_hkv2 = qs.ops.sdpaMlxBf16Map(unknown_arch, 1, 8, 2, 3, 4099, 128, true, false, false).?;
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).unavailable, std.meta.activeTag(map_pv_d128_sq3_hkv2));
+    try std.testing.expectEqual(qs.ops.StockSdpaChoice.split_metal, map_pv_d128_sq3_hkv2.unavailable.mlx_choice);
+    try std.testing.expectEqualStrings("MLX chose split_metal, not available", map_pv_d128_sq3_hkv2.unavailable.message());
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .{ .two_pass = 64 }), map_pv_d128_sq3_hkv2.unavailable.fallback);
+    try std.testing.expectEqual(@as(u64, 5), qs.ops.sdpaStockUnavailableCount(.split_metal));
+
     // NAX D=72/80 pad-to-96 (`sdpa_full_self_attention_metal` pad_default: qL>=512 && kL>=512 && !causal && !mask && !sinks && !lse && half/bf16).
     try std.testing.expectEqual(qs.ops.StockSdpaChoice.full_nax_pad96, qs.ops.stockSdpaChoice(m5_max, mk(1, 8, 4, 512, 512, 80, 80, .bfloat16), false, false, false, false, -1, false, false, false));
     try std.testing.expectEqual(qs.ops.StockSdpaChoice.full_nax_pad96, qs.ops.stockSdpaChoice(m5_max, mk(1, 8, 4, 512, 512, 72, 72, .float16), false, false, false, false, -1, false, false, false));
@@ -4115,4 +4295,85 @@ test "op_contract: #1358 #1374 1-to-1 MLX v0.33.0 use_split, has_fused_kernel, u
     try std.testing.expectEqual(qs.ops.StockSdpaChoice.full_nax, map_d512_nax.unavailable.mlx_choice);
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .generic), map_d512_nax.unavailable.fallback);
     try std.testing.expectEqual(@as(u64, 1), qs.ops.sdpaStockUnavailableCount(.full_nax));
+}
+
+test "op_contract: #1345 Stock MLX 0.33.0 SDPA 2-pass decision & block count per architecture letter" {
+    const mns = qs.mlx_nax_sdpa;
+
+    // Architecture suffix derivation via observed MTLDevice.architecture.name (overrides generic Paravirtual name).
+    const ArchRow = struct {
+        arch_name: []const u8,
+        devc: u8,
+        tgs: u32,
+        use_2p_1024_mha: bool,
+        use_2p_4096_gqa: bool,
+        blks_ns2_sk16k: u32,
+        blks_ns4_sk4k: u32,
+        blks_ns8_sk4k: u32,
+        blks_ns8_sk16k: u32,
+        blks_ns8_sk64k: u32,
+        blks_ns8_sk80k: u32,
+    };
+    const rows = [_]ArchRow{
+        // 'g': base Mac / Paravirtual base
+        .{ .arch_name = "applegpu_g15g", .devc = 'g', .tgs = 160, .use_2p_1024_mha = false, .use_2p_4096_gqa = true, .blks_ns2_sk16k = 32, .blks_ns4_sk4k = 64, .blks_ns8_sk4k = 64, .blks_ns8_sk16k = 64, .blks_ns8_sk64k = 64, .blks_ns8_sk80k = 64 },
+        // 'p': phone / Paravirtual phone
+        .{ .arch_name = "applegpu_g17p", .devc = 'p', .tgs = 160, .use_2p_1024_mha = false, .use_2p_4096_gqa = true, .blks_ns2_sk16k = 32, .blks_ns4_sk4k = 64, .blks_ns8_sk4k = 64, .blks_ns8_sk16k = 64, .blks_ns8_sk64k = 64, .blks_ns8_sk80k = 64 },
+        // 'c': Pro
+        .{ .arch_name = "applegpu_g16c", .devc = 'c', .tgs = 320, .use_2p_1024_mha = false, .use_2p_4096_gqa = true, .blks_ns2_sk16k = 32, .blks_ns4_sk4k = 64, .blks_ns8_sk4k = 64, .blks_ns8_sk16k = 64, .blks_ns8_sk64k = 64, .blks_ns8_sk80k = 64 },
+        // 's': Max
+        .{ .arch_name = "applegpu_g17s", .devc = 's', .tgs = 320, .use_2p_1024_mha = true, .use_2p_4096_gqa = true, .blks_ns2_sk16k = 64, .blks_ns4_sk4k = 64, .blks_ns8_sk4k = 128, .blks_ns8_sk16k = 256, .blks_ns8_sk64k = 512, .blks_ns8_sk80k = 1024 },
+        // 'd': Ultra
+        .{ .arch_name = "applegpu_g17d", .devc = 'd', .tgs = 320, .use_2p_1024_mha = true, .use_2p_4096_gqa = true, .blks_ns2_sk16k = 256, .blks_ns4_sk4k = 128, .blks_ns8_sk4k = 128, .blks_ns8_sk16k = 512, .blks_ns8_sk64k = 1024, .blks_ns8_sk80k = 1024 },
+    };
+    for (rows) |r| {
+        var info: qs.device.DeviceInfo = .{ .backend = .metal };
+        info.observation.setName("Apple Paravirtual device");
+        info.observation.setArchName(r.arch_name);
+        try std.testing.expectEqual(r.devc, mns.stockArchChar(info));
+        try std.testing.expectEqual(r.tgs, mns.targetTgsForInfo(info));
+        try std.testing.expectEqual(r.use_2p_1024_mha, mns.stockShouldUseSdpa2Pass(r.devc, 8, 8, 1, 1024, -1, true));
+        try std.testing.expectEqual(r.use_2p_4096_gqa, mns.stockShouldUseSdpa2Pass(r.devc, 8, 2, 1, 4096, -1, true));
+        try std.testing.expectEqual(r.blks_ns2_sk16k, mns.stockSdpa2PassBlocks(r.devc, 2, 1, 16384, -1, true));
+        try std.testing.expectEqual(r.blks_ns4_sk4k, mns.stockSdpa2PassBlocks(r.devc, 4, 1, 4096, -1, true));
+        try std.testing.expectEqual(r.blks_ns8_sk4k, mns.stockSdpa2PassBlocks(r.devc, 8, 1, 4096, -1, true));
+        try std.testing.expectEqual(r.blks_ns8_sk16k, mns.stockSdpa2PassBlocks(r.devc, 8, 1, 16384, -1, true));
+        try std.testing.expectEqual(r.blks_ns8_sk64k, mns.stockSdpa2PassBlocks(r.devc, 8, 1, 65536, -1, true));
+        try std.testing.expectEqual(r.blks_ns8_sk80k, mns.stockSdpa2PassBlocks(r.devc, 8, 1, 80000, -1, true));
+    }
+
+    // visible_keys & window_size routing (`scaled_dot_product_attention.cpp:712-718, 2017-2023`):
+    // SK=4099 with causal window=513 and SQ=2 -> visible_keys = min(4099, 513 + 2 - 1) = 514 (< 1024 -> 1-pass!).
+    try std.testing.expectEqual(@as(u32, 514), mns.stockVisibleKeys(4099, 2, 513, true));
+    try std.testing.expectEqual(@as(u32, 1027), mns.stockVisibleKeys(4099, 2, 513, false));
+    try std.testing.expect(!mns.stockShouldUseSdpa2Pass('d', 4, 2, 2, 4099, 513, true));
+    try std.testing.expect(mns.stockShouldUseSdpa2Pass('d', 4, 2, 2, 4099, 1500, true));
+    // Single-token causal window: csl = do_causal && SQ > 1 = false -> span = 2*window_size.
+    try std.testing.expect(mns.stockShouldUseSdpa2Pass('d', 4, 2, 1, 4099, 513, true));
+
+    // Vector shape gate (`scaled_dot_product_attention.cpp:1300-1312, 1950`) and single-owner stockSdpaChoice:
+    try std.testing.expect(qs.ops.stockSdpaVectorShapeOk(8, 2, 8, 64)); // SQ=8, gqa=4, SQ*gqa=32, SQ<=SK
+    try std.testing.expect(!qs.ops.stockSdpaVectorShapeOk(8, 2, 9, 64)); // SQ > 8 rejected
+    try std.testing.expect(!qs.ops.stockSdpaVectorShapeOk(8, 1, 6, 64)); // SQ*gqa = 48 > 32 rejected
+    try std.testing.expect(!qs.ops.stockSdpaVectorShapeOk(4, 2, 6, 4)); // SQ > SK rejected
+
+    var m5_info: qs.device.DeviceInfo = .{ .backend = .metal, .matrix_accel = .apple_nax };
+    m5_info.observation.setArchName("applegpu_g17s");
+    const mk = struct {
+        fn s(B: u32, H: u32, kvH: u32, qL: u32, kL: u32, D: u32) qs.ops.StockSdpaShape {
+            return .{ .B = B, .H = H, .kvH = kvH, .qL = qL, .kL = kL, .D = D, .V_D = D, .dtype = .bfloat16 };
+        }
+    }.s;
+    // Sinks with SQ*gqa=48 > 32 -> .unfused (never vector or split_nax).
+    try std.testing.expectEqual(qs.ops.StockSdpaChoice.unfused, qs.ops.stockSdpaChoice(m5_info, mk(1, 8, 1, 6, 64, 128), true, false, true, true, -1, false, false, false));
+    // Non-causal sinks with SQ=6 > SK=4 -> .unfused.
+    try std.testing.expectEqual(qs.ops.StockSdpaChoice.unfused, qs.ops.stockSdpaChoice(m5_info, mk(1, 4, 2, 6, 4, 128), false, false, false, true, -1, false, false, false));
+    // Sinks with SQ=12, D=256 -> .unfused.
+    try std.testing.expectEqual(qs.ops.StockSdpaChoice.unfused, qs.ops.stockSdpaChoice(m5_info, mk(1, 4, 2, 12, 64, 256), true, false, true, true, -1, false, false, false));
+    // Valid vector sinks (SQ=2, gqa=2, SK=64) -> .vector (fused).
+    try std.testing.expectEqual(qs.ops.StockSdpaChoice.vector, qs.ops.stockSdpaChoice(m5_info, mk(1, 4, 2, 2, 64, 128), true, false, true, true, -1, false, false, false));
+    // Windowed visible_keys < 1024 <= SK -> .vector (not .vector_2pass).
+    try std.testing.expectEqual(qs.ops.StockSdpaChoice.vector, qs.ops.stockSdpaChoice(m5_info, mk(2, 4, 2, 2, 4099, 128), true, false, true, false, 513, false, false, false));
+    // Windowed visible_keys >= 1024 -> .vector_2pass.
+    try std.testing.expectEqual(qs.ops.StockSdpaChoice.vector_2pass, qs.ops.stockSdpaChoice(m5_info, mk(2, 4, 2, 2, 4099, 128), true, false, true, false, 1500, false, false, false));
 }

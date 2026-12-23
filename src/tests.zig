@@ -9211,6 +9211,9 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
             count += 1;
             return .{ .raw = @ptrFromInt(0x400 + idx * 0x10), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = null };
         }
+        fn kernCompileFc(raw: *anyopaque, lang: qs.KernelLanguage, src: []const u8, fn_name_z: [:0]const u8, mode: qs.MathMode, _: *const qs.backend.FnConstants) qs.Error!qs.backend.CompiledKernel {
+            return kernCompile(raw, lang, src, fn_name_z, mode);
+        }
         fn evCreate(_: *anyopaque) qs.Error!*anyopaque {
             return @ptrFromInt(0x500);
         }
@@ -9266,7 +9269,7 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
             .kernelCompile = kernCompile,
-            .kernelCompileFc = null,
+            .kernelCompileFc = kernCompileFc,
             .kernelRelease = noop1,
             .eventCreate = evCreate,
             .eventRelease = noop1,
@@ -9449,6 +9452,9 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     for (expected_modes, 0..) |want, i| {
         try std.testing.expectEqual(want, Rec.entries[i].mode);
     }
+    // Site 6 isolation (#1345): native ops.sdpa keeps qs_dense_sdpa_mlx_bf16; mlx_abi.sdpa compiles vendored sdpa_vector.
+    try std.testing.expectEqualStrings("qs_dense_sdpa_mlx_bf16", Rec.entries[10].name);
+    try std.testing.expectEqualStrings("sdpa_vector_bfloat16_t_64_64", Rec.entries[11].name);
 }
 
 test "flush_policy: defaults, validate boundaries, withDecodeOverride, limitFor, and shouldFlush" {
