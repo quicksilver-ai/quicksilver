@@ -2719,17 +2719,31 @@ static void f_sdpa_window(const row *r) {
 #endif
     release(q); release(k); release(v);
 }
-// Masked/sinks vector/2-pass SDPA: k, v are (B,HKV,SK,D) (seeds[0], seeds[2]);
-// gqa=2, sq = (SK>=1024 ? 2 : 3); param bit 0: 0=bool mask, 1=float mask; bit 1: sinks.
+// Masked / sinks vector & 2-pass SDPA: k, v are (B,HKV,SK,D) (seeds[0], seeds[2]);
+// gqa=2; param: 0=bool mask, 1=float/bf16 mask, 2=bool+sinks, 3=float/bf16+sinks,
+// 4=B>=2 nonstandard batch-stride K/V & bool mask (swapaxes 0<->1) to verify contiguous copy.
 static void f_sdpa_masked_vec(const row *r) {
     const int *d=r->dims;
-    int hq=d[1]*2, sk=d[2], sq=(sk>=1024 ? 2 : 3);
-    bool is_fmask=(r->param&1)!=0, use_sinks=(r->param&2)!=0;
-    mlx_array k=signed_in(r,0), v=signed_in(r,2);
+    int hq=d[1]*2, sk=d[2];
+    bool nonstd_batch=(r->param==4);
+    int sq=(nonstd_batch || sk>=1024) ? 2 : 3;
+    bool is_fmask=(r->param==1 || r->param==3);
+    bool use_sinks=(r->param==2 || r->param==3);
+    mlx_array k=none, v=none;
+    if(nonstd_batch) {
+        note_input(r,r->dt);
+        mlx_array kr=make_with(r->dt,(int[]){d[1],d[0],sk,d[3]},4,r->seeds[0],signed_value);
+        mlx_array vr=make_with(r->dt,(int[]){d[1],d[0],sk,d[3]},4,r->seeds[2],signed_value);
+        OK(mlx_swapaxes(&k,kr,0,1,s));
+        OK(mlx_swapaxes(&v,vr,0,1,s));
+        release(kr); release(vr);
+    } else {
+        k=signed_in(r,0); v=signed_in(r,2);
+    }
     mlx_array q=make_with(r->dt,(int[]){d[0],hq,sq,d[3]},4,r->seeds[1],signed_value);
     int mdims[4]={d[0],hq,sq,sk};
     size_t mn=(size_t)d[0]*(size_t)hq*(size_t)sq*(size_t)sk;
-    mlx_array mask;
+    mlx_array mask=none;
     if(!is_fmask) {
         unsigned char *bdata=malloc(mn);
         for(size_t i=0;i<mn;i++) {
@@ -2737,7 +2751,14 @@ static void f_sdpa_masked_vec(const row *r) {
             bool keep=(s_k <= sk - sq + s_q) && (((s_k + s_q*3 + (int)r->seeds[3]) % 17) != 0);
             bdata[i]=keep ? 1 : 0;
         }
-        mask=mlx_array_new_data(bdata,mdims,4,MLX_BOOL);
+        if(nonstd_batch) {
+            int rmdims[4]={hq,d[0],sq,sk};
+            mlx_array mr=mlx_array_new_data(bdata,rmdims,4,MLX_BOOL);
+            OK(mlx_swapaxes(&mask,mr,0,1,s));
+            release(mr);
+        } else {
+            mask=mlx_array_new_data(bdata,mdims,4,MLX_BOOL);
+        }
         free(bdata);
     } else {
         unsigned char *mdata=malloc(mn*4);
@@ -2757,6 +2778,71 @@ static void f_sdpa_masked_vec(const row *r) {
     RUN(sdpa_call(q,k,v,scale,"array",mask,sinks,false));
     release(q); release(k); release(v); release(mask);
     if(use_sinks) release(sinks);
+}
+// Sliding-window causal vector/2-pass SDPA: k, v are (B,HKV,SK,D) (seeds[0], seeds[2]);
+// gqa=2, sq=2, window_size=param, causal="causal". Compared bit-for-bit against stock's window call.
+static void f_sdpa_window_vec(const row *r) {
+    const int *d=r->dims;
+    int hq=d[1]*2, sq=2;
+    mlx_array k=signed_in(r,0), v=signed_in(r,2);
+    mlx_array q=make_with(r->dt,(int[]){d[0],hq,sq,d[3]},4,r->seeds[1],signed_value);
+    float scale=(float)(1.0/sqrt((double)d[3]));
+#ifdef OLD_SDPA
+    RUN(mlx_fast_scaled_dot_product_attention(&y,q,k,v,scale,"causal",none,none,false,s));
+#else
+    RUN(mlx_fast_scaled_dot_product_attention(&y,q,k,v,scale,r->param,"causal",none,none,false,s));
+#endif
+    release(q); release(k); release(v);
+}
+// Sinks GQA SDPA (prefill NAX FC 302, decode 1-pass/2-pass, and unfused shapes):
+// k, v are (B,HKV,SK,D) (seeds[0], seeds[2]); param = gqa * 10000 + sq * 10 + mode
+// (mode: 0=nomask, 1=causal, 2=bool_mask [B,1,SQ,SK]); sinks (HQ) from seeds[3].
+static void f_sdpa_sinks_gqa(const row *r) {
+    const int *d=r->dims;
+    int mode=r->param%10, sq=(r->param/10)%1000, gqa=r->param/10000;
+    int hq=gqa*d[1], sk=d[2];
+    mlx_array k=signed_in(r,0), v=signed_in(r,2);
+    mlx_array q=make_with(r->dt,(int[]){d[0],hq,sq,d[3]},4,r->seeds[1],signed_value);
+    mlx_array sinks=make_with(r->dt,&hq,1,r->seeds[3],sk>=1024 ? sdpa_sink_value : signed_value);
+    mlx_array mask_arr=none;
+    const char *mm="";
+    if(mode==1) {
+        mm="causal";
+    } else if(mode==2) {
+        mm="array";
+        int mdims[4]={d[0],1,sq,sk};
+        size_t mn=(size_t)d[0]*(size_t)sq*(size_t)sk;
+        bool *mdata=malloc(mn);
+        for(size_t i=0;i<mn;i++) {
+            int s_q=(int)((i/(size_t)sk)%(size_t)sq), s_k=(int)(i%(size_t)sk);
+            mdata[i]=(s_k <= sk - sq + s_q) && (((s_k + s_q*7 + (int)r->seeds[3]) % 17) != 0);
+        }
+        mask_arr=mlx_array_new_data(mdata,mdims,4,MLX_BOOL);
+        free(mdata);
+    }
+    float scale=(float)(1.0/sqrt((double)d[3]));
+    RUN(sdpa_call(q,k,v,scale,mm,mask_arr,sinks,false));
+    release(q); release(k); release(v); release(sinks);
+    if(mode==2) release(mask_arr);
+}
+// Sliding-window + sinks GQA=8 SDPA (gpt-oss prefill FC 302+304 and decode FC 25+27):
+// k, v are (B,HKV,SK,D) (seeds[0], seeds[2]); param = window_size * 10000 + sq * 10 + causal_bit;
+// sinks (8*HKV) from seeds[3].
+static void f_sdpa_window_sinks(const row *r) {
+    const int *d=r->dims;
+    int causal=r->param%10, sq=(r->param/10)%1000, win=r->param/10000;
+    int hq=8*d[1], sk=d[2];
+    mlx_array k=signed_in(r,0), v=signed_in(r,2);
+    mlx_array q=make_with(r->dt,(int[]){d[0],hq,sq,d[3]},4,r->seeds[1],signed_value);
+    mlx_array sinks=make_with(r->dt,&hq,1,r->seeds[3],sk>=1024 ? sdpa_sink_value : signed_value);
+    float scale=(float)(1.0/sqrt((double)d[3]));
+    const char *mm=causal ? "causal" : "";
+#ifdef OLD_SDPA
+    RUN(mlx_fast_scaled_dot_product_attention(&y,q,k,v,scale,mm,none,sinks,false,s));
+#else
+    RUN(mlx_fast_scaled_dot_product_attention(&y,q,k,v,scale,win,mm,none,sinks,false,s));
+#endif
+    release(q); release(k); release(v); release(sinks);
 }
 // Masked/sinks prefill (SQ > 8) or high-GQA sinks unfused SDPA:
 // param = sq * 10 + flags (bit 0: float mask vs bool mask; bit 1: sinks; bit 2: gqa=8 vs gqa=2).
