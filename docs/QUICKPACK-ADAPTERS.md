@@ -63,7 +63,7 @@ This manual check runs the pinned SwiGLU body (a gated activation function) on a
 
 The harness verifies the reinstalled package. It checks the SHA-256 of the installed SwiGLU body, then compiles the probe (`scripts/qpk-metal-probe.m`). The probe compiles the body into a minimal Metal kernel at run time. The CPU reference uses the same half-precision sigmoid table and rounds after each multiplication. The probe checks every output and the 13 guard elements past the end of the grid. It writes `metal two/metal-result.txt` in the evidence directory, one level above the `first/` and `repeat/` snapshot directories.
 
-A historical manual run at the pinned revision, on an Apple M5 Ultra host, matched all 2,035 results bit for bit. The probe prints an `order-sensitive` count: the number of reference results that change when the two multiplications are reassociated. As with the inventory run above, this run is not CI gate evidence. It checks one primitive and its operation order. It does not validate the whole model or the upstream runtime.
+A historical manual run at the pinned revision, on an Apple M5 Ultra host, matched all 2,035 results bit for bit. The probe prints an `order-sensitive` count: the number of reference results that change when the two multiplications are reassociated. As with the inventory run above, this run is not CI gate evidence, and no receipt of it is committed. It checks one primitive and its operation order. It does not validate the whole model or the upstream runtime.
 
 ## Pin a kernel from another repository
 
