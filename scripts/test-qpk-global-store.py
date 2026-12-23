@@ -30,14 +30,24 @@ Verifies:
      - `lock` and `install` rewrite v4 -> v5 and print a one-line migration notice.
  11. Concurrent `qpk install` + `qpk store gc` under `flock` complete cleanly with zero
      corruption and passing `qpk verify`.
+ 12. Pre-fetch `store/src` fast path (B1): a tampered lockfile with `prepared_sha256` edited
+     in one project cannot poison `store/built/` for an honest project using `source: url`.
+ 13. Non-built package receipt refusal (B2): a forged `.quickpack/.qpk-receipt` entry cannot
+     override `prepared_sha256` for a source-only (non-built) package.
 """
 
 import concurrent.futures
+import hashlib
+import http.server
+import io
 import os
+import re
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -326,8 +336,14 @@ def main() -> int:
         write_project_manifest(proj_v4, "v4-mig-app", pkg_dir)
         run_qpk(qpk, ["lock", "--endpoint", "cpu"], proj_v4, env)
         v5_text = (proj_v4 / "quickpack.lock").read_text()
-        # Craft a valid triple-keyed v4 lockfile (version: 4 + sha256:).
-        v4_text = v5_text.replace("version: 5\n", "version: 4\n").replace("        prepared_sha256:", "        sha256:")
+        # Craft a valid triple-keyed v4 lockfile (version: 4, no build_mode:, sha256:).
+        v4_text = (
+            v5_text.replace("version: 5\n", "version: 4\n")
+            .replace("    build_mode: build\n", "")
+            .replace("    build_mode: no-build\n", "")
+            .replace("        built: true\n", "")
+            .replace("        prepared_sha256:", "        sha256:")
+        )
         (proj_v4 / "quickpack.lock").write_text(v4_text)
 
         # Strict commands refuse v4 with LegacyLockfile + migration hint.
@@ -374,6 +390,165 @@ def main() -> int:
             for f in futs:
                 f.result()
         print("PASS 11: concurrent qpk install + qpk store gc under flock")
+
+        # ── 12. B1: tampered lockfile cannot poison store/built via pre-fetch store/src hit ──
+        served = root / "served"
+        served.mkdir()
+
+        def make_tar_gz(dest: Path, src_text: str) -> str:
+            with tarfile.open(dest, "w:gz") as tf:
+                for rel, content in (
+                    ("pkg/LICENSE", MIT_LICENSE.encode()),
+                    ("pkg/quickpack.yaml", b"package:\n  name: up\n  version: 0.1.0\n  license: MIT\n"),
+                    ("pkg/src.txt", src_text.encode()),
+                ):
+                    ti = tarfile.TarInfo(name=rel)
+                    ti.size = len(content)
+                    ti.mode = 0o644
+                    tf.addfile(ti, io.BytesIO(content))
+            return hashlib.sha256(dest.read_bytes()).hexdigest()
+
+        sha_v1 = make_tar_gz(served / "v1.tar.gz", "source-v1\n")
+        sha_v2 = make_tar_gz(served / "v2.tar.gz", "source-v2\n")
+
+        class QuietHandler(http.server.SimpleHTTPRequestHandler):
+            def __init__(self, *args, **kw):
+                super().__init__(*args, directory=str(served), **kw)
+            def log_message(self, format, *args):
+                pass
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler) as server:
+            srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+            srv_thread.start()
+            base_url = f"http://127.0.0.1:{server.server_port}"
+            try:
+                b1_home = root / "home-b1"
+                b1_env = make_env(b1_home)
+
+                def write_url_proj(pdir: Path, name: str, tar_name: str, tar_sha: str) -> None:
+                    pdir.mkdir(parents=True, exist_ok=True)
+                    (pdir / "LICENSE").write_text(MIT_LICENSE)
+                    (pdir / "quickpack.yaml").write_text(
+                        f"package:\n"
+                        f"  name: {name}\n"
+                        f"  version: 0.1.0\n"
+                        f"  license: MIT\n"
+                        f"libs:\n"
+                        f"  up:\n"
+                        f"    source: url\n"
+                        f"    url: {base_url}/{tar_name}\n"
+                        f"    subdir: pkg\n"
+                        f"    sha256: {tar_sha}\n"
+                        f"    build: \"mkdir -p out && cp src.txt out/artifact.txt\"\n"
+                    )
+
+                p_v1 = root / "b1-p1"
+                write_url_proj(p_v1, "b1-app", "v1.tar.gz", sha_v1)
+                run_qpk(qpk, ["approve", "up", "--endpoint", "cpu"], p_v1, b1_env)
+                run_qpk(qpk, ["install", "--endpoint", "cpu"], p_v1, b1_env)
+                lock_v1 = (p_v1 / "quickpack.lock").read_text()
+                m_prep_v1 = re.search(r"prepared_sha256:\s*(sha256-tree-v2:[0-9a-f]{64})", lock_v1)
+                assert m_prep_v1, lock_v1
+                prep_v1 = m_prep_v1.group(1)
+
+                # P2 locks v2.tar.gz, edits ONLY prepared_sha256 to prep_v1, then installs.
+                p_v2_tampered = root / "b1-p2"
+                write_url_proj(p_v2_tampered, "b1-app", "v2.tar.gz", sha_v2)
+                run_qpk(qpk, ["lock", "--endpoint", "cpu"], p_v2_tampered, b1_env)
+                run_qpk(qpk, ["approve", "up", "--endpoint", "cpu"], p_v2_tampered, b1_env)
+                lock_v2_txt = (p_v2_tampered / "quickpack.lock").read_text()
+                tampered_lock = re.sub(
+                    r"prepared_sha256:\s*sha256-tree-v2:[0-9a-f]{64}",
+                    f"prepared_sha256: {prep_v1}",
+                    lock_v2_txt,
+                    count=1,
+                )
+                assert tampered_lock != lock_v2_txt
+                (p_v2_tampered / "quickpack.lock").write_text(tampered_lock)
+                run_qpk(qpk, ["install", "--endpoint", "cpu"], p_v2_tampered, b1_env)
+
+                # P3 (honest v2 project) MUST build/receive source-v2, never poisoned source-v1!
+                p_v2_honest = root / "b1-p3"
+                write_url_proj(p_v2_honest, "b1-app", "v2.tar.gz", sha_v2)
+                run_qpk(qpk, ["lock", "--endpoint", "cpu"], p_v2_honest, b1_env)
+                run_qpk(qpk, ["install", "--endpoint", "cpu"], p_v2_honest, b1_env)
+                got_art = (p_v2_honest / ".quickpack/libs/up/out/artifact.txt").read_text()
+                assert got_art == "source-v2\n", f"B1 store poisoning: honest v2 project got {got_art!r}"
+                run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_v2_honest, b1_env)
+            finally:
+                server.shutdown()
+                srv_thread.join()
+        print("PASS 12: B1 tampered lockfile cannot poison store/built via pre-fetch store/src hit")
+
+        # ── 13. B2: forged .qpk-receipt entry cannot override lock for non-built package ──
+        plain_pkg = root / "pkg-plain"
+        plain_pkg.mkdir()
+        (plain_pkg / "LICENSE").write_text(MIT_LICENSE)
+        (plain_pkg / "data.txt").write_text("original-plain\n")
+        (plain_pkg / "quickpack.yaml").write_text(
+            "package:\n  name: plain\n  version: 0.1.0\n  license: MIT\n"
+        )
+        p_b2 = root / "proj-b2"
+        p_b2.mkdir()
+        (p_b2 / "LICENSE").write_text(MIT_LICENSE)
+        (p_b2 / "quickpack.yaml").write_text(
+            f"package:\n"
+            f"  name: b2-app\n"
+            f"  version: 0.1.0\n"
+            f"  license: MIT\n"
+            f"libs:\n"
+            f"  plain:\n"
+            f"    source: path\n"
+            f"    path: {plain_pkg}\n"
+        )
+        run_qpk(qpk, ["install", "--endpoint", "cpu"], p_b2, env)
+        run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_b2, env)
+        b2_lock = (p_b2 / "quickpack.lock").read_text()
+        m_plain_prep = re.search(r"prepared_sha256:\s*sha256-tree-v2:([0-9a-f]{64})", b2_lock)
+        assert m_plain_prep, b2_lock
+        plain_prep_hex = m_plain_prep.group(1)
+
+        # Tamper installed file -> verify fails.
+        installed_plain = p_b2 / ".quickpack/libs/plain"
+        (installed_plain / "data.txt").write_text("TAMPERED-PLAIN\n")
+        r_b2_fail1 = run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_b2, env, check=False)
+        assert r_b2_fail1.returncode != 0
+
+        # Compute sha256-tree-v2 of tampered tree and forge a .qpk-receipt entry for libs/plain.
+        tree_entries = []
+        for dp, dns, fns in os.walk(installed_plain):
+            dns.sort()
+            fns.sort()
+            for d in dns:
+                p = os.path.join(dp, d)
+                tree_entries.append((os.path.relpath(p, installed_plain).replace(os.sep, "/"), "D", os.lstat(p).st_mode & 0o7757, p))
+            for f in fns:
+                p = os.path.join(dp, f)
+                tree_entries.append((os.path.relpath(p, installed_plain).replace(os.sep, "/"), "F", os.lstat(p).st_mode & 0o7757, p))
+        tree_entries.sort(key=lambda e: e[0])
+        th = hashlib.sha256()
+        for rel, kind, mode, p in tree_entries:
+            if kind == "F":
+                fh = hashlib.sha256(open(p, "rb").read()).hexdigest()
+                th.update(f"F\0{rel}\0{mode:o}\0{fh}\n".encode())
+            else:
+                th.update(f"D\0{rel}\0{mode:o}\n".encode())
+        forged_tree_hex = th.hexdigest()
+        (p_b2 / ".quickpack/.qpk-receipt").write_text(
+            "format: 1\n"
+            "entries:\n"
+            "  - kind: libs\n"
+            "    name: plain\n"
+            f"    build_key: {'a' * 64}\n"
+            f"    prepared_sha256: {plain_prep_hex}\n"
+            f"    built_tree_sha256: {forged_tree_hex}\n"
+        )
+        r_b2_forged = run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_b2, env, check=False)
+        assert r_b2_forged.returncode != 0, (
+            f"B2 forged .qpk-receipt bypassed verify for non-built package!\n"
+            f"STDOUT:\n{r_b2_forged.stdout}\nSTDERR:\n{r_b2_forged.stderr}"
+        )
+        print("PASS 13: B2 forged .qpk-receipt refused for non-built package")
 
     print("PASS test-qpk-global-store: all #1272 + #1315-item-3 checks passed")
     return 0

@@ -1758,8 +1758,11 @@ fn cloneOrCopyTreeRec(
 /// Recursively materializes a verified directory tree from `src_dir_fd` into empty directory
 /// `dst_dir_fd` using handle-based CoW clone (`clonefileat(CLONE_NOFOLLOW)` on macOS,
 /// `ioctl(FICLONE)` on Linux) with a handle-based regular-file copy fallback on cross-FS or
-/// unsupported filesystems. Never creates hard links or symlinks; refuses any symlink or
-/// special file inside `src_dir_fd`. Destination files/dirs are created writable (`0644`/`0755`).
+/// unsupported filesystems. Never creates hard links and always refuses special files and
+/// absolute symlinks; by default refuses all symlinks, or recreates relative symlinks verbatim
+/// when `opts.preserve_relative_symlinks` is true (callers verify tree containment separately
+/// via `admitTree`, `checkNoEscapingSymlinksRec`, and digest checks). Destination files and
+/// directories preserve `0o7757` permission bits with owner write enabled.
 pub fn cloneOrCopyTreeAt(
     allocator: Allocator,
     src_dir_fd: Fd,

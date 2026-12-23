@@ -395,6 +395,9 @@ pub const InstallOptions = struct {
     enforce_approval: bool = false,
     defer_wiring: bool = false,
     remove_root: ?[]const u8 = null,
+    /// When true (filtered operations and `qpk remove`), preserve the existing section's
+    /// `build_mode` instead of resetting it from current run flags (#1355).
+    preserve_section_build_mode: bool = false,
     /// Active `(backend, os, arch)` lock-section triple (#953 R5, required — computed once by `target_context`).
     target_triple: manifest.TargetTriple,
     /// Canonical sorted backends declared by `quickpack.yaml` (written to Lock v4 `provided_backends`).
@@ -790,21 +793,49 @@ pub fn verifyLockedDigest(
     receipt_opt: ?*const receipt_mod.Receipt,
 ) !DigestOutcome {
     const expected_prepared = try manifest.validateLockedPin(entry);
-    const expected_tree_hex: []const u8 = if (receipt_opt) |rec| blk_rec: {
-        if (rec.find(entry.kind, entry.name)) |re| {
-            if (!std.ascii.eqlIgnoreCase(&re.prepared_sha256, expected_prepared)) {
+    const expected_tree_hex: []const u8 = if (entry.built) blk_rec: {
+        // Built entry in Lock v5: MUST verify against a matching `.quickpack/.qpk-receipt`
+        // entry whose `prepared_sha256` equals the lockfile's `prepared_sha256`.
+        const rec = receipt_opt orelse return .{
+            .mismatch = .{
+                .expected = try manifest.formatTreeDigestV2(allocator, expected_prepared),
+                .actual = @splat('0'),
+                .section = section,
+            },
+        };
+        const re = rec.find(entry.kind, entry.name) orelse return .{
+            .mismatch = .{
+                .expected = try manifest.formatTreeDigestV2(allocator, expected_prepared),
+                .actual = @splat('0'),
+                .section = section,
+            },
+        };
+        if (!std.ascii.eqlIgnoreCase(&re.prepared_sha256, expected_prepared)) {
+            return .{
+                .mismatch = .{
+                    .expected = try manifest.formatTreeDigestV2(allocator, expected_prepared),
+                    .actual = re.prepared_sha256,
+                    .section = section,
+                },
+            };
+        }
+        break :blk_rec &re.built_tree_sha256;
+    } else blk_no_rec: {
+        // Non-built entry (source-only or `no-build` section): `.qpk-receipt` MUST NOT override
+        // `prepared_sha256`. Any forged/unexpected receipt entry for this package fails closed.
+        if (receipt_opt) |rec| {
+            if (rec.find(entry.kind, entry.name)) |re| {
                 return .{
                     .mismatch = .{
                         .expected = try manifest.formatTreeDigestV2(allocator, expected_prepared),
-                        .actual = re.prepared_sha256,
+                        .actual = re.built_tree_sha256,
                         .section = section,
                     },
                 };
             }
-            break :blk_rec &re.built_tree_sha256;
         }
-        break :blk_rec expected_prepared;
-    } else expected_prepared;
+        break :blk_no_rec expected_prepared;
+    };
 
     const actual_hex = hashTreeFd(allocator, pkg.fd) catch |err| switch (err) {
         FetchError.OutOfMemory => return error.OutOfMemory,
@@ -2406,13 +2437,16 @@ pub fn installDepWithOptions(
     errdefer cwd.deleteTree(io, install_rel) catch {};
 
     // Pre-fetch shared-store source hit (#1272): for pinned remote dependencies with no
-    // local patches or explicit adapter overlay, reuse `store/src/<prepared_sha256>` directly
-    // via handle-based CoW clone without touching the network.
+    // local patches or explicit adapter overlay (where `locked_src == locked_prep`), reuse
+    // `store/src/<prepared_sha256>` directly via handle-based CoW clone without touching
+    // the network. Digests are always derived from the verified clone, never trusted from
+    // mismatched lock fields (prevents cross-project `store/built` poisoning).
     var cloned_from_src_store = false;
     if (options.global_store) |gs| {
         if (options.locked_prepared_sha256) |locked_prep| {
             if (options.locked_source_sha256) |locked_src| {
-                if (options.locked_adapter == null and
+                if (std.mem.eql(u8, &locked_src, &locked_prep) and
+                    options.locked_adapter == null and
                     dep.source != .path and
                     !options.allow_update and
                     dep.patches.items.len == 0 and
@@ -2432,11 +2466,15 @@ pub fn installDepWithOptions(
                     dst_dir.close();
                     switch (lookup) {
                         .hit => |h| {
+                            const cloned_digest = try sha256Path(allocator, install_rel);
+                            if (!std.mem.eql(u8, &cloned_digest, &locked_prep)) {
+                                return FetchError.StoreCorrupted;
+                            }
                             cloned_from_src_store = true;
                             if (options.clone_mode_reported) |slot| {
                                 if (slot.* == null) slot.* = h.clone_mode;
                             }
-                            computed_pre_digest = locked_src;
+                            computed_pre_digest = cloned_digest;
                             resolved = try depNormalizedLocationAlloc(allocator, dep);
                             if (eff_commit) |c| resolved_commit = try lowerHexAlloc(allocator, c);
                         },
@@ -2843,7 +2881,11 @@ pub fn installDepWithOptions(
         try validateBackendEntrypoint(allocator, dep, effective_pkg_manifest, active_endpoint, options.target_triple.os);
     }
 
-    if (wrote_adapter_files) try runParanoidScan(allocator, install_rel, dep.name);
+    if (wrote_adapter_files) {
+        try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
+        try runParanoidScan(allocator, install_rel, dep.name);
+        try scanPackage(allocator, install_rel, dep.name, null);
+    }
 
     const effective_build = selectBuildCommand(dep, effective_pkg_manifest, active_endpoint);
     const prepared = if (wrote_adapter_files or applied_patches.items.len > 0) try sha256Path(allocator, install_rel) else pre_digest;
@@ -3023,11 +3065,11 @@ pub fn installDepWithOptions(
             try admitTree(allocator, install_rel);
         }
     }
-    if (ran_build or wrote_adapter_files) {
+    if (ran_build) {
         try checkNoEscapingSymlinksRec(allocator, install_rel, real_install, 0);
         var built_library: ?[]u8 = null;
         defer if (built_library) |path| allocator.free(path);
-        if (ran_build and options.enforce_approval) {
+        if (options.enforce_approval) {
             if (try selectExpectedBuiltLibraryRelAlloc(allocator, dep, effective_pkg_manifest, active_endpoint)) |lib_rel| {
                 defer allocator.free(lib_rel);
                 built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, lib_rel });
@@ -3131,6 +3173,7 @@ pub fn installDepWithOptions(
         .sha256 = sha_dup,
         .source_sha256 = source_sha,
         .prepared_sha256 = prepared_sha,
+        .built = ran_build,
     };
 }
 
@@ -6304,6 +6347,24 @@ pub fn installTransactional(
         rebuilt_refreshes.deinit(allocator);
     }
 
+    // Single-owner section `build_mode` policy (#1355):
+    // - Filtered runs (`install <name>`, `add`, `update <name>`, `lock <name>`) and `qpk remove`
+    //   read `prior_sec.buildMode()` and keep it instead of guessing from current run flags.
+    // - Only a full install/lock/update (or v1-v4 migration) sets or changes `build_mode`.
+    // - If a filtered install runs a build in an existing `no-build` section, it escalates to a
+    //   full install for that section in `build` mode with a one-line notice.
+    const prior_mode_opt: ?manifest.BuildMode = if (!full_rewrite and prior_sec_opt != null)
+        prior_sec_opt.?.buildMode()
+    else
+        null;
+    const preserve_mode = (is_partial or options.preserve_section_build_mode) and prior_mode_opt != null;
+    var section_mode: manifest.BuildMode = if (preserve_mode)
+        prior_mode_opt.?
+    else if (options.explicit_allow_builds)
+        .build
+    else
+        .no_build;
+
     var any_ran_build_flag = false;
     var opts = options;
     opts.store_root = stage;
@@ -6312,6 +6373,10 @@ pub fn installTransactional(
     opts.target_triple = triple;
     opts.section_key = options.section_key orelse options.expected_section_key orelse section_key;
     opts.any_ran_build = &any_ran_build_flag;
+    opts.explicit_allow_builds = section_mode.allowsBuilds();
+    if (use_clean_remove and preserve_mode and section_mode == .build) {
+        opts.run_builds = true;
+    }
     opts.global_store = if (gs_opt) |*gs| gs else null;
     opts.stage_receipt = &stage_receipt;
     opts.clone_mode_reported = &clone_mode_reported;
@@ -6326,9 +6391,22 @@ pub fn installTransactional(
     else blk_run: {
         const upd_filter: []const []const u8 = if (opts.allow_update and options.remove_root == null) filter else &.{};
         const res = try runGraphResolution(allocator, io, m, &working_lock, effective_filter, upd_filter, endpoint, opts);
-        if (!res.escalate) break :blk_run res.installed_count;
-        // Partial run escalated to a full run: reset stage to clean and walk all roots,
-        // preserving `upd_filter` and reusing `shared_git` / `shared_hf` (0 extra ls-remote!).
+        const build_escalation = !did_full_walk and section_mode == .no_build and any_ran_build_flag;
+        if (!res.escalate and !build_escalation) break :blk_run res.installed_count;
+        // Partial run escalated to a full run (either transitive conflict or a filtered build
+        // inside a `no-build` section): reset stage to clean and walk all roots in the section's
+        // target mode, preserving `upd_filter` and reusing `shared_git` / `shared_hf`.
+        if (build_escalation) {
+            std.debug.print(
+                "qpk: switching section '{s}' from no-build to build mode (running full install for section)\n",
+                .{section_key},
+            );
+            section_mode = .build;
+            opts.explicit_allow_builds = true;
+        } else if (section_mode == .no_build and any_ran_build_flag) {
+            section_mode = .build;
+            opts.explicit_allow_builds = true;
+        }
         did_full_walk = true;
         stage_receipt.deinit();
         stage_receipt = receipt_mod.Receipt.init(allocator);
@@ -6406,21 +6484,13 @@ pub fn installTransactional(
 
     // A filtered operation can still cover the entire active project.
     const root_from = try manifest.formatRootFromAlloc(a, m.name);
-    const final_lock_builds = options.explicit_allow_builds or any_ran_build_flag;
-    if (final_lock_builds and !options.explicit_allow_builds) {
-        // At least one dependency ran a build under default-build `qpk install` (#1271):
-        // stamp root edges visited in this run with `"build"` so `complete` and `qpk-resolution-v4`
-        // agree uniformly without falsely certifying unvisited siblings on a filtered install.
+    if (did_full_walk and !preserve_mode and section_mode == .no_build and any_ran_build_flag) {
+        // At least one dependency ran a build during a full default-build `qpk install` (#1271):
+        // promote the section to `build` mode and stamp every root edge with `"build"`.
+        section_mode = .build;
         var stamp_opts = opts;
         stamp_opts.explicit_allow_builds = true;
         for (working_lock.entries.items) |*entry| {
-            const was_visited = did_full_walk or effective_filter.len == 0 or blk_v: {
-                for (effective_filter) |fnm| {
-                    if (std.mem.eql(u8, fnm, entry.name)) break :blk_v true;
-                }
-                break :blk_v false;
-            };
-            if (!was_visited) continue;
             for (entry.edges.items) |*edge| {
                 if (std.mem.eql(u8, edge.from, root_from)) {
                     if (m.findDepConst(entry.name)) |d| {
@@ -6435,31 +6505,19 @@ pub fn installTransactional(
         const root = m.findDepConst(entry.name) orelse break false;
         if (!root.matchesEndpoint(endpoint)) break false;
     } else true;
-    var resolved_builds = final_lock_builds;
     const complete = blk: {
         if (!no_extra_roots) break :blk false;
-        const try_modes: []const bool = if (options.remove_root != null and !final_lock_builds)
-            &.{ false, true }
-        else
-            &.{final_lock_builds};
-        for (try_modes) |rb| {
-            var probe_opts = opts;
-            probe_opts.explicit_allow_builds = rb;
-            const ok_mode = for (m.deps.items) |*d| {
-                if (!d.matchesEndpoint(endpoint)) continue;
-                const e = working_lock.findEntry(d.name) orelse break false;
-                const redge = e.rootEdge() orelse break false;
-                if (!std.mem.eql(u8, redge.from, root_from)) break false;
-                const request = redge.request_sha256 orelse break false;
-                if (!std.mem.eql(u8, &request, &try requestDigest(a, m, d, endpoint, probe_opts))) break false;
-                if (e.kind != d.kind or e.source != d.source) break false;
-            } else true;
-            if (ok_mode) {
-                resolved_builds = rb;
-                break :blk true;
-            }
-        }
-        break :blk false;
+        var probe_opts = opts;
+        probe_opts.explicit_allow_builds = section_mode.allowsBuilds();
+        break :blk for (m.deps.items) |*d| {
+            if (!d.matchesEndpoint(endpoint)) continue;
+            const e = working_lock.findEntry(d.name) orelse break false;
+            const redge = e.rootEdge() orelse break false;
+            if (!std.mem.eql(u8, redge.from, root_from)) break false;
+            const request = redge.request_sha256 orelse break false;
+            if (!std.mem.eql(u8, &request, &try requestDigest(a, m, d, endpoint, probe_opts))) break false;
+            if (e.kind != d.kind or e.source != d.source) break false;
+        } else true;
     };
 
     {
@@ -6480,11 +6538,12 @@ pub fn installTransactional(
             }
         }
         manifest.sortOwnedStrings(new_section.provided_backends.items);
+        new_section.build_mode = section_mode;
         new_section.entries = working_lock.entries;
         working_lock.entries = .empty;
 
         new_section.resolution = if (complete)
-            try new_section.fingerprintOrder(allocator, m, resolved_builds, options.inputs_digest, options.sort_lists)
+            try new_section.fingerprintOrder(allocator, m, new_section.buildMode().allowsBuilds(), options.inputs_digest, options.sort_lists)
         else
             null;
         if (options.expected_fingerprint) |expected| {

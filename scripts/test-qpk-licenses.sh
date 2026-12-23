@@ -214,6 +214,7 @@ sections:
     backend: metal
     os: macos
     arch: arm64
+    build_mode: no-build
     resolution: "${RES_SHA}"
     packages:
       gpl:

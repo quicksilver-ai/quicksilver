@@ -692,6 +692,7 @@ test "error-path: publishLicenseGate" {
         \\    arch: arm64
         \\    provided_backends:
         \\      - metal
+        \\    build_mode: no-build
         \\    resolution: null
         \\    packages:
         \\      dep:

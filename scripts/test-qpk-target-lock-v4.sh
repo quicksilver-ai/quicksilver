@@ -883,6 +883,7 @@ sections:
     backend: metal
     os: macos
     arch: arm64
+    build_mode: no-build
     resolution: "${RES_SHA}"
     packages:
       common_lib:
@@ -911,6 +912,7 @@ sections:
     backend: cuda
     os: linux
     arch: x86_64
+    build_mode: no-build
     resolution: "${RES_SHA}"
     packages:
       common_lib:

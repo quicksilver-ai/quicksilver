@@ -5,6 +5,7 @@ sections:
     backend: cpu
     os: linux
     arch: arm64
+    build_mode: no-build
     resolution: "7e3c2328b0634463f237ffe8fb57170603a68ac137832be2cf4fcc38fa1a7e60"
     packages:
       mlx_serve_text:
@@ -25,6 +26,7 @@ sections:
     backend: cpu
     os: linux
     arch: x86_64
+    build_mode: no-build
     resolution: "0e6fd11268f4fe102d1cbf75621e38b850500c97375558d61a6af1d4d1da6b55"
     packages:
       mlx_serve_text:
@@ -45,6 +47,7 @@ sections:
     backend: cpu
     os: macos
     arch: arm64
+    build_mode: no-build
     resolution: "3702ac13f3177cc93781f66421e264d528a188a1bc68082114e7916c1f156d72"
     packages:
       mlx_serve_text:
@@ -65,6 +68,7 @@ sections:
     backend: cuda
     os: linux
     arch: arm64
+    build_mode: no-build
     resolution: "f25cbd04dba3c30a2f3940539561fcae917fe7b3c1f65ca2ed48c9eaced845bc"
     packages:
       mlx_serve_text:
@@ -85,6 +89,7 @@ sections:
     backend: cuda
     os: linux
     arch: x86_64
+    build_mode: no-build
     resolution: "95878603211ce3797877089d2aa12226e32ff7809e1069ea28a5a60f87d10cf5"
     packages:
       mlx_serve_text:
@@ -105,6 +110,7 @@ sections:
     backend: metal
     os: macos
     arch: arm64
+    build_mode: no-build
     resolution: "832b31187c4e3282d9d30bf159d2090d237bee94ae0e7e2512b1feeb90457374"
     packages:
       mlx_serve_text:

@@ -1039,6 +1039,7 @@ test "quickpack_lookup: resolveEntrypoint #466 P20 honors lock adapter overlay f
         \\    backend: cpu
         \\    os: macos
         \\    arch: arm64
+        \\    build_mode: no-build
         \\    resolution: null
         \\    packages:
         \\      trans_pkg:

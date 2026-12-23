@@ -5089,6 +5089,7 @@ test "qsyaml: lockfile golden key parity (v1, v2 & v3) and N1 null/absent/value 
             .backend = try alloc.dupe(u8, "metal"),
             .os = try alloc.dupe(u8, "macos"),
             .arch = try alloc.dupe(u8, "arm64"),
+            .build_mode = .build,
             .resolution = h1.*,
         };
         errdefer sec.deinit(alloc);
@@ -5107,6 +5108,7 @@ test "qsyaml: lockfile golden key parity (v1, v2 & v3) and N1 null/absent/value 
             .sha256 = try alloc.dupe(u8, "sha256-tree-v2:" ++ h2),
             .source_sha256 = try alloc.dupe(u8, "sha256-tree-v2:" ++ h3),
             .prepared_sha256 = try alloc.dupe(u8, "sha256-tree-v2:" ++ h2),
+            .built = true,
         };
         try entry.patches.append(alloc, .{
             .path = try alloc.dupe(u8, "patches/fix.patch"),
@@ -5134,12 +5136,12 @@ test "qsyaml: lockfile golden key parity (v1, v2 & v3) and N1 null/absent/value 
 
     const secs_map = try root_map.getMap("sections", null);
     const sec_map = try secs_map.getMap("metal/macos/arm64", null);
-    try sec_map.expectOnly(&manifest.LOCK_V4_SECTION_KEYS, null);
-    try std.testing.expectEqual(manifest.LOCK_V4_SECTION_KEYS.len, sec_map.entries.count());
+    try sec_map.expectOnly(&manifest.LOCK_V5_SECTION_KEYS, null);
+    try std.testing.expectEqual(manifest.LOCK_V5_SECTION_KEYS.len, sec_map.entries.count());
 
     const pkgs_map = try sec_map.getMap("packages", null);
     const ent_map = try pkgs_map.getMap("fullpkg", null);
-    try ent_map.expectOnly(&manifest.LOCK_V4_ENTRY_KEYS, null);
+    try ent_map.expectOnly(&manifest.LOCK_V5_ENTRY_KEYS, null);
     try std.testing.expectEqual(manifest.LOCK_V5_ENTRY_KEYS.len, ent_map.entries.count());
 
     const patches_list = try ent_map.getList("patches", null);

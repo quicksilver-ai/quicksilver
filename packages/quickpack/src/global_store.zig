@@ -598,7 +598,10 @@ pub const GlobalStore = struct {
         if (st_opt == null) return;
         var store_dir = fsopen.openDirBeneath(a, anchor.dir.fd, "store") catch |err| return mapFsErr(err);
         defer store_dir.close();
-        var lock = (fsopen.openAndLockAt(a, store_dir.fd, ".lock", .try_exclusive) catch |err| return mapFsErr(err)) orelse return;
+        var lock = (fsopen.openAndLockAt(a, store_dir.fd, ".lock", .try_exclusive) catch |err| return mapFsErr(err)) orelse {
+            std.debug.print("qpk: shared store is busy; refreshed project build only (shared store entry kept until next --rebuild)\n", .{});
+            return;
+        };
         defer lock.release();
         var src_dir = fsopen.createAndOpenDirAt(a, store_dir.fd, "src", 0o700) catch |err| return mapFsErr(err);
         defer src_dir.close();

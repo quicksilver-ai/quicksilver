@@ -319,10 +319,10 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const triple = rc.triple();
     const rewriting_earlier_v4 = lock.earlier_v4_dropped_sections > 0;
     const sec_opt = lock.sectionFor(triple);
-    const dep_in_current = !rewriting_earlier_v4 and (lock.findEntry(dep_name) != null or
-        (sec_opt != null and sec_opt.?.findEntry(dep_name) != null));
-    // Whenever a lockfile exists and `quickpack.yaml` changes, re-resolve (or create) the
-    // current triple's section so its manifest fingerprint cannot go stale (#953).
+    const has_current_sec = !rewriting_earlier_v4 and !lock.isLegacy() and !lock.v4_lock and sec_opt != null;
+    // Whenever a lockfile exists and `quickpack.yaml` changes, update (or create) the
+    // current triple's section so its manifest fingerprint cannot go stale (#953) while
+    // preserving the section's existing `build_mode` (#1355).
     if (lock_read.bytes != null) {
         const inputs = try resolution.prepare(&m);
         const provided_backends = try m.providedBackendsAlloc(allocator);
@@ -331,8 +331,9 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             if (provided_backends.len > 0) allocator.free(provided_backends);
         }
         _ = try fetcher.installTransactionalWithGen(allocator, io, &gen, &m, lock, &.{}, triple.backend, .{
-            .remove_root = if (dep_in_current) dep_name else null,
-            .allow_resolution = rewriting_earlier_v4 or !dep_in_current,
+            .remove_root = if (has_current_sec) dep_name else null,
+            .preserve_section_build_mode = has_current_sec,
+            .allow_resolution = !has_current_sec,
             .target_triple = triple,
             .earlier_v4 = lock_policy.earlier_v4,
             .v4_policy = lock_policy.v4,

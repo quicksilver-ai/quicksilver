@@ -169,6 +169,7 @@ sections:
     backend: metal
     os: macos
     arch: arm64
+    build_mode: no-build
     resolution: "0000000000000000000000000000000000000000000000000000000000000000"
     packages:
       {dep}:
@@ -1294,18 +1295,21 @@ sections:
     backend: cpu
     os: macos
     arch: arm64
+    build_mode: no-build
     resolution: "0000000000000000000000000000000000000000000000000000000000000000"
     packages: {}
   cpu/linux/x86_64:
     backend: cpu
     os: linux
     arch: x86_64
+    build_mode: no-build
     resolution: "0000000000000000000000000000000000000000000000000000000000000000"
     packages: {}
   cpu/linux/arm64:
     backend: cpu
     os: linux
     arch: arm64
+    build_mode: no-build
     resolution: "0000000000000000000000000000000000000000000000000000000000000000"
     packages: {}
 YAML
@@ -1325,6 +1329,7 @@ sections:
     backend: cuda
     os: windows
     arch: x86_64
+    build_mode: no-build
     resolution: "0000000000000000000000000000000000000000000000000000000000000000"
     packages: {}
 YAML

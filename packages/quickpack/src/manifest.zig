@@ -48,6 +48,9 @@ pub const LOCK_V4_ROOT_KEYS = [_][]const u8{ "version", "sections" };
 pub const LOCK_V4_SECTION_KEYS = [_][]const u8{
     "backend", "os", "arch", "provided_backends", "resolution", "packages",
 };
+pub const LOCK_V5_SECTION_KEYS = [_][]const u8{
+    "backend", "os", "arch", "provided_backends", "build_mode", "resolution", "packages",
+};
 pub const EARLIER_V4_SECTION_KEYS = [_][]const u8{
     "gpu_family", "chip", "attested_features", "matched_targets",
 };
@@ -71,14 +74,14 @@ pub const LOCK_V4_ENTRY_KEYS = [_][]const u8{
     "limits",               "install_path", "sha256",   "source_sha256",
     "prepared_sha256",      "edges",
 };
-/// Lock v5 (#1272) keeps `quickpack.lock` portable across machines/OSes by removing
-/// machine-local post-build `sha256:` (built outputs are verified via `.quickpack/.qpk-receipt`)
-/// and requiring `prepared_sha256` on every entry.
+/// Lock v5 (#1272, #1355) keeps `quickpack.lock` portable across machines/OSes by removing
+/// machine-local post-build `sha256:` (built outputs are verified via `.quickpack/.qpk-receipt`),
+/// requiring `prepared_sha256` on every entry, and recording `built: true` when a build ran.
 pub const LOCK_V5_ENTRY_KEYS = [_][]const u8{
     "kind",                 "source",       "resolved",      "subdir",
     "base_identity_sha256", "commit",       "adapter",       "patches",
     "limits",               "install_path", "source_sha256", "prepared_sha256",
-    "edges",
+    "built",                "edges",
 };
 pub const LOCK_EDGE_KEYS = [_][]const u8{ "from", "want", "tag", "request_sha256" };
 pub const LOCK_PATCH_KEYS = [_][]const u8{ "path", "sha256" };
@@ -1998,6 +2001,9 @@ pub const LockEntry = struct {
     /// Independently owned hex digests.
     source_sha256: ?[]u8 = null,
     prepared_sha256: ?[]u8 = null,
+    /// True in Lock v5 only when this entry's installed artifact was produced by executing
+    /// its `build:` step (so verification uses `.quickpack/.qpk-receipt` rather than `prepared_sha256`).
+    built: bool = false,
     /// Incoming dependency edges targeting this slot. Replaces `required_by`, `transitive`,
     /// `request_sha256`, `git_ref`, and `version`.
     edges: std.ArrayListUnmanaged(LockEdge) = .empty,
@@ -2072,6 +2078,7 @@ pub const LockEntry = struct {
             .sha256 = sha_d,
             .source_sha256 = src_sha_d,
             .prepared_sha256 = prep_sha_d,
+            .built = self.built,
             .edges = edges_d,
         };
     }
@@ -2829,6 +2836,11 @@ fn parsePackagesMap(
         };
         errdefer allocator.free(s_d);
 
+        const entry_built: bool = if (schema == .v5)
+            (tbl.getOptionalBool("built", null) catch return error.InvalidLockfile) orelse false
+        else
+            false;
+
         var edges: std.ArrayListUnmanaged(LockEdge) = .empty;
         errdefer {
             for (edges.items) |*ed| ed.deinit(allocator);
@@ -2895,6 +2907,7 @@ fn parsePackagesMap(
             .sha256 = s_d,
             .source_sha256 = source_digest,
             .prepared_sha256 = prepared_digest,
+            .built = entry_built,
             .edges = edges,
         });
     }
@@ -2972,6 +2985,9 @@ fn writePackagesMap(
         const portable_prepared = e.prepared_sha256 orelse e.sha256;
         try w.print("\n{s}    prepared_sha256: ", .{base_indent});
         try qsyaml.writeScalar(w, portable_prepared);
+        if (e.built) {
+            try w.print("\n{s}    built: true", .{base_indent});
+        }
         if (e.edges.items.len > 0) {
             const edge_order = try allocator.alloc(usize, e.edges.items.len);
             defer allocator.free(edge_order);
@@ -3048,14 +3064,43 @@ pub fn generateNoticesForEntries(
     return license.generateNotices(allocator, io, st, project_name, project_version, inputs);
 }
 
+pub const BuildMode = enum {
+    no_build,
+    build,
+
+    pub fn asString(self: BuildMode) []const u8 {
+        return switch (self) {
+            .no_build => "no-build",
+            .build => "build",
+        };
+    }
+
+    pub fn fromString(s: []const u8) ?BuildMode {
+        if (std.mem.eql(u8, s, "no-build")) return .no_build;
+        if (std.mem.eql(u8, s, "build")) return .build;
+        return null;
+    }
+
+    pub fn allowsBuilds(self: BuildMode) bool {
+        return self == .build;
+    }
+};
+
 pub const LockSection = struct {
     key: []u8,
     backend: []u8,
     os: []u8,
     arch: []u8,
     provided_backends: std.ArrayListUnmanaged([]u8) = .empty,
+    build_mode: BuildMode = .no_build,
     resolution: ?[64]u8 = null,
     entries: std.ArrayListUnmanaged(LockEntry) = .empty,
+
+    /// Single owner for reading a lock section's build mode (#1355).
+    /// Every writer and verifier calls this instead of guessing from flags or digests.
+    pub fn buildMode(self: *const LockSection) BuildMode {
+        return self.build_mode;
+    }
 
     pub fn deinit(self: *LockSection, a: Allocator) void {
         a.free(self.key);
@@ -3092,6 +3137,7 @@ pub const LockSection = struct {
 
     pub fn clone(self: *const LockSection, a: Allocator) Allocator.Error!LockSection {
         var out = try initCopy(a, self.key, self.backend, self.os, self.arch);
+        out.build_mode = self.build_mode;
         out.resolution = self.resolution;
         errdefer out.deinit(a);
         try out.provided_backends.ensureTotalCapacity(a, self.provided_backends.items.len);
@@ -3191,8 +3237,9 @@ pub const LockSection = struct {
         builds: bool,
     };
 
-    /// Pure read-only `"qpk-resolution-v4"` fingerprint check for `self` relative to `project_dir_fd`
+    /// Pure read-only `"qpk-resolution-v5"` fingerprint check for `self` relative to `project_dir_fd`
     /// (zero `fetcher.zig` / CWD dependencies; shared by `resolution.zig` and `quickpack_lookup`).
+    /// Always reads `self.buildMode()` rather than guessing `{false, true}` (#1355).
     pub fn checkFingerprintInDir(
         self: *const LockSection,
         a: Allocator,
@@ -3201,23 +3248,21 @@ pub const LockSection = struct {
         fixed_builds: ?bool,
     ) !?SectionFingerprintMatch {
         const locked = self.resolution orelse return error.IncompleteResolution;
-        const build_modes: []const bool = if (fixed_builds) |b|
-            (if (b) &.{true} else &.{false})
-        else
-            &.{ false, true };
+        const sec_builds = self.buildMode().allowsBuilds();
+        if (fixed_builds) |fb| {
+            if (fb != sec_builds) return null;
+        }
 
         const inputs = try prepareInputsInDir(m, project_dir_fd);
         for ([_]bool{ true, false }) |sort_lists| {
-            for (build_modes) |builds| {
-                const candidate = try self.fingerprintOrder(a, m, builds, inputs, sort_lists);
-                if (std.mem.eql(u8, &locked, &candidate)) {
-                    return .{
-                        .expected = candidate,
-                        .inputs = inputs,
-                        .sort_lists = sort_lists,
-                        .builds = builds,
-                    };
-                }
+            const candidate = try self.fingerprintOrder(a, m, sec_builds, inputs, sort_lists);
+            if (std.mem.eql(u8, &locked, &candidate)) {
+                return .{
+                    .expected = candidate,
+                    .inputs = inputs,
+                    .sort_lists = sort_lists,
+                    .builds = sec_builds,
+                };
             }
         }
         return null;
@@ -3236,6 +3281,11 @@ pub const LockSection = struct {
         defer a.free(expected_key);
         if (!std.mem.eql(u8, self.key, expected_key)) return error.InvalidLockfile;
         try validateLockEntries(a, self.entries.items, true);
+        if (self.build_mode == .no_build) {
+            for (self.entries.items) |*e| {
+                if (e.built) return error.InvalidLockfile;
+            }
+        }
     }
 
     pub fn generateNotices(
@@ -3486,12 +3536,13 @@ pub const Lockfile = struct {
             }
 
             const entry_schema: LockEntrySchema = if (version == 5) .v5 else .v4;
+            const section_keys: []const []const u8 = if (version == 5) &LOCK_V5_SECTION_KEYS else &LOCK_V4_SECTION_KEYS;
             var sit = secs_map.entries.iterator();
             while (sit.next()) |skv| {
                 const sec_key = skv.key_ptr.*;
                 if (sec_key.len == 0) return error.InvalidLockfile;
                 const stbl = skv.value_ptr.asMap(sec_key, null) catch return error.InvalidLockfile;
-                stbl.expectOnly(&LOCK_V4_SECTION_KEYS, null) catch return error.InvalidLockfile;
+                stbl.expectOnly(section_keys, null) catch return error.InvalidLockfile;
 
                 const backend_s = stbl.getString("backend", null) catch return error.InvalidLockfile;
                 const os_s = stbl.getString("os", null) catch return error.InvalidLockfile;
@@ -3499,6 +3550,11 @@ pub const Lockfile = struct {
 
                 var sec = try LockSection.initCopy(allocator, sec_key, backend_s, os_s, arch_s);
                 errdefer sec.deinit(allocator);
+
+                if (version == 5) {
+                    const bm_s = stbl.getString("build_mode", null) catch return error.InvalidLockfile;
+                    sec.build_mode = BuildMode.fromString(bm_s) orelse return error.InvalidLockfile;
+                }
 
                 if (stbl.getOptionalList("provided_backends", null) catch return error.InvalidLockfile) |arr| {
                     for (arr) |item| {
@@ -3588,6 +3644,7 @@ pub const Lockfile = struct {
                 try w.writeAll("    provided_backends:\n");
                 try writeStringList(w, allocator, sec.provided_backends.items, true);
             }
+            try w.print("    build_mode: {s}\n", .{sec.buildMode().asString()});
             if (sec.resolution) |res| {
                 try w.print("    resolution: \"{s}\"\n", .{&res});
             } else {
@@ -3716,19 +3773,48 @@ test "Q1 v4 lock binds section_key, target predicates, and build mode with canon
     var m = try Manifest.parseFromYaml(a, "package:\n  name: demo\n");
     defer m.deinit();
     const recipes: [32]u8 = @splat(0);
+    sec.build_mode = .build;
     sec.resolution = try sec.fingerprint(a, &m, true, recipes);
     const bytes = try lf.serialize(a);
     defer a.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\n    build_mode: build\n") != null);
     var parsed = try Lockfile.decodeForReader(a, bytes);
     defer parsed.deinit();
     const again = try parsed.serialize(a);
     defer a.free(again);
     try std.testing.expectEqualStrings(bytes, again);
     const psec = parsed.findSection("metal/macos/arm64").?;
+    try std.testing.expectEqual(BuildMode.build, psec.buildMode());
     const same = try psec.fingerprint(a, &m, true, recipes);
     const skipped = try psec.fingerprint(a, &m, false, recipes);
     try std.testing.expectEqualStrings(&psec.resolution.?, &same);
     try std.testing.expect(!std.mem.eql(u8, &same, &skipped));
+    // Lock v5 requires valid `build_mode: build | no-build` on every section (#1355).
+    const v5_missing_bm =
+        \\version: 5
+        \\sections:
+        \\  metal/macos/arm64:
+        \\    backend: metal
+        \\    os: macos
+        \\    arch: arm64
+        \\    resolution: null
+        \\    packages: {}
+        \\
+    ;
+    try std.testing.expectError(error.InvalidLockfile, Lockfile.decodeForReader(a, v5_missing_bm));
+    const v5_bad_bm =
+        \\version: 5
+        \\sections:
+        \\  metal/macos/arm64:
+        \\    backend: metal
+        \\    os: macos
+        \\    arch: arm64
+        \\    build_mode: maybe
+        \\    resolution: null
+        \\    packages: {}
+        \\
+    ;
+    try std.testing.expectError(error.InvalidLockfile, Lockfile.decodeForReader(a, v5_bad_bm));
 }
 
 test "Q1 optional source and prepared digests round trip and reject malformed values" {
@@ -3767,7 +3853,7 @@ test "Q1 optional source and prepared digests round trip and reject malformed va
     }
     // Lock v5 explicitly rejects legacy post-build `sha256:` key and missing `prepared_sha256:`.
     const v5_with_sha =
-        "version: 5\nsections:\n  metal/macos/arm64:\n    backend: metal\n    os: macos\n    arch: arm64\n    resolution: null\n    packages:\n      demo:\n        kind: libs\n        source: path\n        resolved: path:upstream\n        base_identity_sha256: \"" ++ base_id ++ "\"\n        install_path: .quickpack/libs/demo\n        sha256: \"sha256-tree-v2:" ++ prepared ++ "\"\n        prepared_sha256: \"sha256-tree-v2:" ++ prepared ++ "\"\n        edges:\n          - from: \"root:app\"\n            want: head\n";
+        "version: 5\nsections:\n  metal/macos/arm64:\n    backend: metal\n    os: macos\n    arch: arm64\n    build_mode: no-build\n    resolution: null\n    packages:\n      demo:\n        kind: libs\n        source: path\n        resolved: path:upstream\n        base_identity_sha256: \"" ++ base_id ++ "\"\n        install_path: .quickpack/libs/demo\n        sha256: \"sha256-tree-v2:" ++ prepared ++ "\"\n        prepared_sha256: \"sha256-tree-v2:" ++ prepared ++ "\"\n        edges:\n          - from: \"root:app\"\n            want: head\n";
     try std.testing.expectError(error.InvalidLockfile, Lockfile.decodeForReader(a, v5_with_sha));
     for ([_][]const u8{
         base ++ "        source_sha256: null\n",
