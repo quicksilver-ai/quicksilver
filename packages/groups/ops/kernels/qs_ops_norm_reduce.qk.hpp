@@ -957,6 +957,16 @@ struct QsReduceParams {
     uint op; // 0=sum, 1=mean, 2=max, 3=min, 4=logsumexp
 };
 
+template <typename OutT>
+inline OutT qs_store_reduce_mlx_order(float v) {
+    return OutT(v);
+}
+
+template <>
+inline bfloat16_t qs_store_reduce_mlx_order<bfloat16_t>(float v) {
+    return as_type<bfloat16_t>(qs_f32_to_bf16_mlx_qnan_bits(v));
+}
+
 template <typename InT, typename OutT>
 inline void qs_reduce_small_float_impl(
     const device InT* src,
@@ -1002,7 +1012,8 @@ inline void qs_reduce_small_float_impl(
                 acc = qs_fmax_mlx_ge(acc, float(src[base + size_t(r) * step]));
             }
         }
-        res = acc;
+        dst[size_t(o) * size_t(p.inner) + size_t(i)] = qs_store_reduce_mlx_order<OutT>(acc);
+        return;
     } else if (p.op == 3u) {
         float acc = INFINITY;
         float nan_chk = 0.0f;
@@ -1017,7 +1028,8 @@ inline void qs_reduce_small_float_impl(
                 acc = qs_fmin_mlx_le(acc, float(src[base + size_t(r) * step]));
             }
         }
-        res = acc;
+        dst[size_t(o) * size_t(p.inner) + size_t(i)] = qs_store_reduce_mlx_order<OutT>(acc);
+        return;
     } else {
         // op == 4: logsumexp (matches stock logsumexp.h: finite_min max, fast::exp, precise log)
         float m = -3.402823466e+38f;
@@ -1109,7 +1121,7 @@ inline void qs_reduce_tree_float_impl(
         if (tid == 0u) {
             float tot = sg_buf[0];
             for (uint s = 1u; s < 8u; ++s) tot = qs_fmax_mlx_ge(tot, sg_buf[s]);
-            dst[size_t(o) * size_t(p.inner) + size_t(i)] = OutT(tot);
+            dst[size_t(o) * size_t(p.inner) + size_t(i)] = qs_store_reduce_mlx_order<OutT>(tot);
         }
     } else if (p.op == 3u) {
         float a0 = INFINITY, a1 = INFINITY, a2 = INFINITY, a3 = INFINITY;
@@ -1147,7 +1159,7 @@ inline void qs_reduce_tree_float_impl(
         if (tid == 0u) {
             float tot = sg_buf[0];
             for (uint s = 1u; s < 8u; ++s) tot = qs_fmin_mlx_le(tot, sg_buf[s]);
-            dst[size_t(o) * size_t(p.inner) + size_t(i)] = OutT(tot);
+            dst[size_t(o) * size_t(p.inner) + size_t(i)] = qs_store_reduce_mlx_order<OutT>(tot);
         }
     } else {
         // op == 4: logsumexp (2-pass numerically stable deterministic reduction matching stock logsumexp.h)

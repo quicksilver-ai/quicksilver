@@ -775,6 +775,68 @@ if [ "$MODE" = "metal" ]; then
         test -s "$LIB_FILE"
         # Prove the declared math_mode actually reached the Metal compile for this unit.
         verify_metal_math_mode_probe "$METAL_BIN" "metal3.2" "$KMM" "$KTAG" -I"$INC_DIR" -I"$KDIR"
+        # #1190 bf16 NaN canonicalization AIR gate: fail deterministically on every Mac if any
+        # MLX-order bf16 max/min/cummax kernel re-introduces runtime float->bfloat fptrunc on NaN
+        # (which yields 0x7FFF on pre-native-BF16 Paravirtual GPUs instead of Stock MLX's 0x7FC0).
+        case "$(basename "$KSRC")" in
+            qs_elem_unary_binary.qk.hpp|qs_elem_reduce_tile.qk.hpp|qs_ops_norm_reduce.qk.hpp)
+                LL_FILE="${TMP_DIR}/${KTAG}_${KMM}.ll"
+                metal_mm_flags_for_mode "$KMM"
+                "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" \
+                    -I"$INC_DIR" -I"$KDIR" -S -emit-llvm "$MSL_FILE" -o "$LL_FILE"
+                python3 - "$LL_FILE" "$(basename "$KSRC")" <<'PY'
+import re, sys
+ir = open(sys.argv[1], "r", encoding="utf-8").read()
+src = sys.argv[2]
+defs = {}
+for m in re.finditer(r"define\b[^\n]*@([A-Za-z0-9_$.]+)\b.*?\n\}\n", ir, re.S):
+    defs[m.group(1)] = m.group(0)
+
+def collect_ir(root):
+    if root not in defs:
+        return None
+    seen, stack, out = set(), [root], []
+    while stack:
+        fn = stack.pop()
+        if fn in seen or fn not in defs:
+            continue
+        seen.add(fn)
+        body = defs[fn]
+        out.append(body)
+        for callee in re.findall(r"@([A-Za-z0-9_$.]+)\s*\(", body):
+            if callee in defs and callee not in seen:
+                stack.append(callee)
+    return "\n".join(out)
+
+# (kernel_name, min_0x7fc0_literals, max_fptrunc_to_bfloat)
+rules = {
+    "qs_elem_unary_binary.qk.hpp": [
+        ("qs_bin_bf16", 3, 4),
+        ("qs_bin_bf16_bcast_v8", 2, 7),
+    ],
+    "qs_elem_reduce_tile.qk.hpp": [
+        ("qs_cum_axis_bf16", 1, 4),
+    ],
+    "qs_ops_norm_reduce.qk.hpp": [
+        ("qs_reduce_axis_small_bf16", 2, 1),
+        ("qs_reduce_axis_bf16", 2, 3),
+    ],
+}[src]
+for name, min_qnan, max_fp in rules:
+    body = collect_ir(name)
+    if body is None:
+        sys.exit(f"[kg-aot] FAIL #1190 AIR check: missing @{name} in {src}")
+    qnan_hits = sum(1 for l in body.splitlines() if ("0xR7FC0" in l or "32704" in l))
+    fp_hits = sum(1 for l in body.splitlines() if ("fptrunc" in l and "to bfloat" in l))
+    if qnan_hits < min_qnan or fp_hits > max_fp:
+        sys.exit(
+            f"[kg-aot] FAIL #1190 AIR check @{name}: 0x7FC0_refs={qnan_hits} (need >={min_qnan}), "
+            f"fptrunc_to_bfloat={fp_hits} (need <={max_fp})"
+        )
+    print(f"[kg-aot] verified #1190 bf16 NaN AIR @{name} (0x7FC0_refs={qnan_hits}, fptrunc_to_bfloat={fp_hits})")
+PY
+                ;;
+        esac
         METAL_QK_COUNT=$((METAL_QK_COUNT + 1))
         echo "[kg-aot] compiled target=metal std=metal3.2 kernel=${KTAG} math_mode=${KMM} (verified)"
     done

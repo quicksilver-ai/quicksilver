@@ -875,6 +875,34 @@ QS_FUNC QS_FORCEINLINE qs_u16 qs_fmin_mlx_lt_f16_bits(qs_u16 ua, qs_u16 ub) {
     if (qs_isnan_f16_bits(ub)) return ub;
     return (qs_f16_bits_to_order_key(ua) < qs_f16_bits_to_order_key(ub)) ? ua : ub;
 }
+// Native bf16 bitwise max/min matching MLX binary_ops.h Maximum<bfloat> / Minimum<bfloat>
+// without a runtime float->bfloat fptrunc (which yields 0x7FFF on pre-native-BF16 / Paravirtual
+// GPUs instead of Stock MLX's canonical 0x7FC0) while preserving +-0 ties and subnormals.
+QS_FUNC QS_FORCEINLINE qs_u16 qs_qnan_bf16_bits() {
+    return 0x7FC0u;
+}
+QS_FUNC QS_FORCEINLINE bool qs_isnan_bf16_bits(qs_u16 u) {
+    return (u & 0x7FFFu) > 0x7F80u;
+}
+QS_FUNC QS_FORCEINLINE qs_u16 qs_bf16_bits_to_order_key(qs_u16 u) {
+    if ((u & 0x7FFFu) == 0u) return 0x8000u;
+    return ((u & 0x8000u) != 0u) ? (qs_u16)(~u) : (qs_u16)(u ^ 0x8000u);
+}
+QS_FUNC QS_FORCEINLINE qs_u16 qs_fmax_mlx_gt_bf16_bits(qs_u16 ua, qs_u16 ub) {
+    if (qs_isnan_bf16_bits(ua) || qs_isnan_bf16_bits(ub)) return qs_qnan_bf16_bits();
+    return (qs_bf16_bits_to_order_key(ua) > qs_bf16_bits_to_order_key(ub)) ? ua : ub;
+}
+QS_FUNC QS_FORCEINLINE qs_u16 qs_fmin_mlx_lt_bf16_bits(qs_u16 ua, qs_u16 ub) {
+    if (qs_isnan_bf16_bits(ua) || qs_isnan_bf16_bits(ub)) return qs_qnan_bf16_bits();
+    return (qs_bf16_bits_to_order_key(ua) < qs_bf16_bits_to_order_key(ub)) ? ua : ub;
+}
+// Canonical bf16 store for float-accumulated MLX ordering ops (reduce max/min, cummax):
+// emits literal 0x7FC0 on NaN and bitwise RNE otherwise (zero runtime float->bfloat fptrunc),
+// matching Stock MLX 0.33.0's literal 0xR7FC0 across native-BF16 and Paravirtual GPUs.
+QS_FUNC QS_FORCEINLINE qs_u16 qs_f32_to_bf16_mlx_qnan_bits(float v) {
+    if (qs_isnan_f32(v)) return qs_qnan_bf16_bits();
+    return qs_f32_to_bf16_rne(v).bits;
+}
 // Deterministic 32-lane SIMD max/min (lane 0 output) matching MLX NaN propagation
 // and strict lowest-lane-wins ±0 tie-breaking via ascending-stride shuffle-down.
 QS_FUNC QS_FORCEINLINE float qs_simd32_max_mlx_f32(float v) {
