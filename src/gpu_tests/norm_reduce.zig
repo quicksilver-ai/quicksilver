@@ -2017,6 +2017,9 @@ test "gpu: #1190 PR A float ordering exact (cummax, reduce max/min, binary max/m
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
+    const ctx = try m.getContext();
+    var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x1190_0001 });
+    defer case.deinit();
 
     const POS0: u32 = 0x0000_0000;
     const NEG0: u32 = 0x8000_0000;
@@ -2053,11 +2056,9 @@ test "gpu: #1190 PR A float ordering exact (cummax, reduce max/min, binary max/m
         want_min_f32[k] = orderFminLt(a, b);
     };
     {
-        const dims = [_]c_int{@intCast(npairs)};
-        const a_f32 = m.mlx_array_new_data(&pair_a_f32, &dims, 1, .float32);
-        defer _ = m.mlx_array_free(a_f32);
-        const b_f32 = m.mlx_array_new_data(&pair_b_f32, &dims, 1, .float32);
-        defer _ = m.mlx_array_free(b_f32);
+        const dims_i32 = [_]i32{@intCast(npairs)};
+        const a_f32 = (try case.mlxInput("bin_a_f32", .float32, &dims_i32, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(&pair_a_f32)) } })).mlx_arr.?;
+        const b_f32 = (try case.mlxInput("bin_b_f32", .float32, &dims_i32, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(&pair_b_f32)) } })).mlx_arr.?;
         var out_max = m.mlx_array_new();
         defer _ = m.mlx_array_free(out_max);
         var out_min = m.mlx_array_new();
@@ -2072,11 +2073,9 @@ test "gpu: #1190 PR A float ordering exact (cummax, reduce max/min, binary max/m
         try std.testing.expectEqualSlices(u32, &want_min_f32, got_min);
 
         for ([_]bool{ true, false }) |is_bf16| {
-            const dt: m.mlx_dtype = if (is_bf16) .bfloat16 else .float16;
-            const a16 = m.mlx_array_new_data(if (is_bf16) &pair_a_bf else &pair_a_f16, &dims, 1, dt);
-            defer _ = m.mlx_array_free(a16);
-            const b16 = m.mlx_array_new_data(if (is_bf16) &pair_b_bf else &pair_b_f16, &dims, 1, dt);
-            defer _ = m.mlx_array_free(b16);
+            const dt: qs.DType = if (is_bf16) .bfloat16 else .float16;
+            const a16 = (try case.mlxInput(if (is_bf16) "bin_a_bf" else "bin_a_f16", dt, &dims_i32, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = if (is_bf16) &pair_a_bf else &pair_a_f16 } })).mlx_arr.?;
+            const b16 = (try case.mlxInput(if (is_bf16) "bin_b_bf" else "bin_b_f16", dt, &dims_i32, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = if (is_bf16) &pair_b_bf else &pair_b_f16 } })).mlx_arr.?;
             var om = m.mlx_array_new();
             defer _ = m.mlx_array_free(om);
             var on = m.mlx_array_new();
@@ -2102,16 +2101,13 @@ test "gpu: #1190 PR A float ordering exact (cummax, reduce max/min, binary max/m
         const clo = [_]u32{ NEG1, NEG1, NEG1, NNAN, PNAN, NEG1, POS0, NEG0, NEG1, NEG1, NEG1, NEG1, NEG1, NEG1, NEG0 };
         const chi = [_]u32{ POS1, POS1, POS1, POS1, POS1, NNAN, POS1, POS1, POS0, NEG0, POS1, POS1, POS1, POS1, POS0 };
         const nclip = cx.len;
-        const dims = [_]c_int{@intCast(nclip)};
+        const dims_i32 = [_]i32{@intCast(nclip)};
         var want_clip: [nclip]u32 = undefined;
         for (0..nclip) |k| want_clip[k] = orderFminLt(orderFmaxGt(cx[k], clo[k]), chi[k]);
 
-        const ax = m.mlx_array_new_data(&cx, &dims, 1, .float32);
-        defer _ = m.mlx_array_free(ax);
-        const alo = m.mlx_array_new_data(&clo, &dims, 1, .float32);
-        defer _ = m.mlx_array_free(alo);
-        const ahi = m.mlx_array_new_data(&chi, &dims, 1, .float32);
-        defer _ = m.mlx_array_free(ahi);
+        const ax = (try case.mlxInput("clip_x_f32", .float32, &dims_i32, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(&cx)) } })).mlx_arr.?;
+        const alo = (try case.mlxInput("clip_lo_f32", .float32, &dims_i32, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(&clo)) } })).mlx_arr.?;
+        const ahi = (try case.mlxInput("clip_hi_f32", .float32, &dims_i32, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(&chi)) } })).mlx_arr.?;
         var oc = m.mlx_array_new();
         defer _ = m.mlx_array_free(oc);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_clip(&oc, ax, alo, ahi, s));
@@ -2120,7 +2116,7 @@ test "gpu: #1190 PR A float ordering exact (cummax, reduce max/min, binary max/m
         try std.testing.expectEqualSlices(u32, &want_clip, got);
 
         for ([_]bool{ true, false }) |is_bf16| {
-            const dt: m.mlx_dtype = if (is_bf16) .bfloat16 else .float16;
+            const dt: qs.DType = if (is_bf16) .bfloat16 else .float16;
             var x16: [nclip]u16 = undefined;
             var lo16: [nclip]u16 = undefined;
             var hi16: [nclip]u16 = undefined;
@@ -2129,12 +2125,9 @@ test "gpu: #1190 PR A float ordering exact (cummax, reduce max/min, binary max/m
                 lo16[k] = if (is_bf16) f32BitsToBf16Bits(clo[k]) else f32BitsToF16Bits(clo[k]);
                 hi16[k] = if (is_bf16) f32BitsToBf16Bits(chi[k]) else f32BitsToF16Bits(chi[k]);
             }
-            const ax16 = m.mlx_array_new_data(&x16, &dims, 1, dt);
-            defer _ = m.mlx_array_free(ax16);
-            const alo16 = m.mlx_array_new_data(&lo16, &dims, 1, dt);
-            defer _ = m.mlx_array_free(alo16);
-            const ahi16 = m.mlx_array_new_data(&hi16, &dims, 1, dt);
-            defer _ = m.mlx_array_free(ahi16);
+            const ax16 = (try case.mlxInput(if (is_bf16) "clip_x_bf" else "clip_x_f16", dt, &dims_i32, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &x16 } })).mlx_arr.?;
+            const alo16 = (try case.mlxInput(if (is_bf16) "clip_lo_bf" else "clip_lo_f16", dt, &dims_i32, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &lo16 } })).mlx_arr.?;
+            const ahi16 = (try case.mlxInput(if (is_bf16) "clip_hi_bf" else "clip_hi_f16", dt, &dims_i32, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &hi16 } })).mlx_arr.?;
             var oc16 = m.mlx_array_new();
             defer _ = m.mlx_array_free(oc16);
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_clip(&oc16, ax16, alo16, ahi16, s));
@@ -2212,9 +2205,8 @@ test "gpu: #1190 PR A float ordering exact (cummax, reduce max/min, binary max/m
             want_rmin[r] = mn;
         }
 
-        const dims = [_]c_int{ @intCast(rows), @intCast(R) };
-        const ax_f32 = m.mlx_array_new_data(data_f32.ptr, &dims, 2, .float32);
-        defer _ = m.mlx_array_free(ax_f32);
+        const dims_i32 = [_]i32{ @intCast(rows), @intCast(R) };
+        const ax_f32 = (try case.mlxInput("red_f32", .float32, &dims_i32, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(data_f32)) } })).mlx_arr.?;
         var omax = m.mlx_array_new();
         defer _ = m.mlx_array_free(omax);
         var omin = m.mlx_array_new();
@@ -2229,12 +2221,11 @@ test "gpu: #1190 PR A float ordering exact (cummax, reduce max/min, binary max/m
         try std.testing.expectEqualSlices(u32, &want_rmin, gmin);
 
         for ([_]bool{ true, false }) |is_bf16| {
-            const dt: m.mlx_dtype = if (is_bf16) .bfloat16 else .float16;
+            const dt: qs.DType = if (is_bf16) .bfloat16 else .float16;
             const d16 = try std.testing.allocator.alloc(u16, rows * R);
             defer std.testing.allocator.free(d16);
             for (0..rows * R) |i| d16[i] = if (is_bf16) f32BitsToBf16Bits(data_f32[i]) else f32BitsToF16Bits(data_f32[i]);
-            const ax16 = m.mlx_array_new_data(d16.ptr, &dims, 2, dt);
-            defer _ = m.mlx_array_free(ax16);
+            const ax16 = (try case.mlxInput(if (is_bf16) "red_bf" else "red_f16", dt, &dims_i32, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = d16 } })).mlx_arr.?;
             var om16 = m.mlx_array_new();
             defer _ = m.mlx_array_free(om16);
             var on16 = m.mlx_array_new();
@@ -2287,9 +2278,8 @@ test "gpu: #1190 PR A float ordering exact (cummax, reduce max/min, binary max/m
             want_umax[r] = mx;
             want_umin[r] = mn;
         }
-        const dims = [_]c_int{ @intCast(urows), @intCast(R) };
-        const ax_f32 = m.mlx_array_new_data(data_f32.ptr, &dims, 2, .float32);
-        defer _ = m.mlx_array_free(ax_f32);
+        const dims_i32 = [_]i32{ @intCast(urows), @intCast(R) };
+        const ax_f32 = (try case.mlxInput("unroll_f32", .float32, &dims_i32, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(data_f32)) } })).mlx_arr.?;
         var omax = m.mlx_array_new();
         defer _ = m.mlx_array_free(omax);
         var omin = m.mlx_array_new();
@@ -2304,12 +2294,11 @@ test "gpu: #1190 PR A float ordering exact (cummax, reduce max/min, binary max/m
         try std.testing.expectEqualSlices(u32, &want_umin, gmin);
 
         for ([_]bool{ true, false }) |is_bf16| {
-            const dt: m.mlx_dtype = if (is_bf16) .bfloat16 else .float16;
+            const dt: qs.DType = if (is_bf16) .bfloat16 else .float16;
             const d16 = try std.testing.allocator.alloc(u16, urows * R);
             defer std.testing.allocator.free(d16);
             for (0..urows * R) |i| d16[i] = if (is_bf16) f32BitsToBf16Bits(data_f32[i]) else f32BitsToF16Bits(data_f32[i]);
-            const ax16 = m.mlx_array_new_data(d16.ptr, &dims, 2, dt);
-            defer _ = m.mlx_array_free(ax16);
+            const ax16 = (try case.mlxInput(if (is_bf16) "unroll_bf" else "unroll_f16", dt, &dims_i32, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = d16 } })).mlx_arr.?;
             var om16 = m.mlx_array_new();
             defer _ = m.mlx_array_free(om16);
             var on16 = m.mlx_array_new();
@@ -2354,9 +2343,8 @@ test "gpu: #1190 PR A float ordering exact (cummax, reduce max/min, binary max/m
             for (0..R) |c| data_f32[3 * R + c] = if (c < 100) NINF else if (c < 200) NEG0 else if (c < 256) POS0 else PINF;
         }
 
-        const dims = [_]c_int{ @intCast(rows), @intCast(R) };
-        const ax_f32 = m.mlx_array_new_data(data_f32.ptr, &dims, 2, .float32);
-        defer _ = m.mlx_array_free(ax_f32);
+        const dims_i32 = [_]i32{ @intCast(rows), @intCast(R) };
+        const ax_f32 = (try case.mlxInput("cum_f32", .float32, &dims_i32, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(data_f32)) } })).mlx_arr.?;
         const d_bf = try std.testing.allocator.alloc(u16, rows * R);
         defer std.testing.allocator.free(d_bf);
         const d_f16 = try std.testing.allocator.alloc(u16, rows * R);
@@ -2365,10 +2353,8 @@ test "gpu: #1190 PR A float ordering exact (cummax, reduce max/min, binary max/m
             d_bf[i] = f32BitsToBf16Bits(data_f32[i]);
             d_f16[i] = f32BitsToF16Bits(data_f32[i]);
         }
-        const ax_bf = m.mlx_array_new_data(d_bf.ptr, &dims, 2, .bfloat16);
-        defer _ = m.mlx_array_free(ax_bf);
-        const ax_f16 = m.mlx_array_new_data(d_f16.ptr, &dims, 2, .float16);
-        defer _ = m.mlx_array_free(ax_f16);
+        const ax_bf = (try case.mlxInput("cum_bf", .bfloat16, &dims_i32, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = d_bf } })).mlx_arr.?;
+        const ax_f16 = (try case.mlxInput("cum_f16", .float16, &dims_i32, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = d_f16 } })).mlx_arr.?;
 
         const want = try std.testing.allocator.alloc(u32, rows * R);
         defer std.testing.allocator.free(want);
@@ -2410,6 +2396,7 @@ test "gpu: #1190 PR A float ordering exact (cummax, reduce max/min, binary max/m
             }
         };
     }
+    try case.finish();
 }
 
 fn mlx1209Sm64(x0: u64) u64 {
@@ -3097,7 +3084,7 @@ test "gpu: reduce follow-up bool all/any (1pass/2pass/col_2pass) and argmax (1pa
     }
 }
 
-test "gpu: #1190 PR C softmax NaN and +-inf exact (small, tree, mlx_row last/non-last/wide5000, f32/bf16/f16)" {
+test "gpu: #1190 PR C softmax NaN and +-inf exact (ops.softmaxAxis small/tree and mlx_softmax_axis axis=0, f32/bf16/f16)" {
     const m = qs.mlx;
     const ctx = try m.getContext();
     const LS = test_operands.LayoutSpec;
@@ -3232,16 +3219,19 @@ test "gpu: #1190 PR C softmax NaN and +-inf exact (small, tree, mlx_row last/non
                     @bitCast(@as(f32, 0.25));
             }
         }
-        const dims = [_]c_int{ @intCast(R), @intCast(C) };
+        var mlx_case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x1190_0c10 ^ @as(u64, R) });
+        defer mlx_case.deinit();
         // f32
         {
-            const a = m.mlx_array_new_data(data_f32.ptr, &dims, 2, .float32);
-            defer _ = m.mlx_array_free(a);
+            const a_op = try mlx_case.mlxInput("sm_f32", .float32, &.{ @intCast(R), @intCast(C) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_f32 = @ptrCast(data_f32) },
+            });
             var y = m.mlx_array_new();
             defer _ = m.mlx_array_free(y);
             var yc = m.mlx_array_new();
             defer _ = m.mlx_array_free(yc);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_softmax_axis(&y, a, 0, true, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_softmax_axis(&y, a_op.mlx_arr.?, 0, true, s));
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&yc, y, false, s));
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(yc));
             const p: [*]const u32 = @ptrCast(m.mlx_array_data_float32(yc).?);
@@ -3256,19 +3246,21 @@ test "gpu: #1190 PR C softmax NaN and +-inf exact (small, tree, mlx_row last/non
         // bf16 (precise=true and precise=false) + f16 (precise=true)
         const d16 = try std.testing.allocator.alloc(u16, R * C);
         defer std.testing.allocator.free(d16);
-        for ([_]struct { dt: m.mlx_dtype, prec: bool, qnan: u16, is_bf: bool }{
-            .{ .dt = .bfloat16, .prec = true, .qnan = QNAN_BF16, .is_bf = true },
-            .{ .dt = .bfloat16, .prec = false, .qnan = QNAN_BF16, .is_bf = true },
-            .{ .dt = .float16, .prec = true, .qnan = QNAN_F16, .is_bf = false },
+        for ([_]struct { name: []const u8, dt: qs.ext.DType, prec: bool, qnan: u16, is_bf: bool }{
+            .{ .name = "sm_bf16_p1", .dt = .bfloat16, .prec = true, .qnan = QNAN_BF16, .is_bf = true },
+            .{ .name = "sm_bf16_p0", .dt = .bfloat16, .prec = false, .qnan = QNAN_BF16, .is_bf = true },
+            .{ .name = "sm_f16_p1", .dt = .float16, .prec = true, .qnan = QNAN_F16, .is_bf = false },
         }) |cfg| {
             for (0..R * C) |i| d16[i] = if (cfg.is_bf) f32BitsToBf16Bits(data_f32[i]) else f32BitsToF16Bits(data_f32[i]);
-            const a = m.mlx_array_new_data(d16.ptr, &dims, 2, cfg.dt);
-            defer _ = m.mlx_array_free(a);
+            const a_op = try mlx_case.mlxInput(cfg.name, cfg.dt, &.{ @intCast(R), @intCast(C) }, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u16 = d16 },
+            });
             var y = m.mlx_array_new();
             defer _ = m.mlx_array_free(y);
             var yc = m.mlx_array_new();
             defer _ = m.mlx_array_free(yc);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_softmax_axis(&y, a, 0, cfg.prec, s));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_softmax_axis(&y, a_op.mlx_arr.?, 0, cfg.prec, s));
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&yc, y, false, s));
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(yc));
             const p: [*]const u16 = if (cfg.is_bf)
@@ -3291,5 +3283,6 @@ test "gpu: #1190 PR C softmax NaN and +-inf exact (small, tree, mlx_row last/non
                 }
             }
         }
+        try mlx_case.finish();
     }
 }

@@ -14,7 +14,7 @@ const hal = qs.backend;
 /// Counting mock HAL backend that records kernel compilations, bound pipeline names,
 /// and dispatch counts across all backends without touching GPU hardware.
 const CountingMock = struct {
-    const MAX_KERNELS = 128;
+    const MAX_KERNELS = 256;
     const MAX_BOUND = 64;
     const KERNEL_TAG_BASE: usize = 0x100000;
 
