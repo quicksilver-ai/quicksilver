@@ -2513,3 +2513,278 @@ test "gpu: #579 f32 mlx_matmul of a strided view of a keeps its batch stride" {
         try case.finish();
     }
 }
+
+fn decodeE8M0Scale(e: u8) f64 {
+    return std.math.ldexp(@as(f64, 1.0), @as(i32, e) - 127);
+}
+
+fn decodeFp4E2M1(nib: u4) f64 {
+    const mag = [8]f64{ 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0 };
+    const v = mag[nib & 7];
+    return if ((nib & 8) != 0) -v else v;
+}
+
+fn decodeFp8E4M3(b: u8) f64 {
+    const sign: f64 = if ((b & 0x80) != 0) -1.0 else 1.0;
+    const exp: i32 = @intCast((b >> 3) & 0xf);
+    const mant: u32 = b & 0x7;
+    if (exp == 0) return sign * std.math.ldexp(@as(f64, @floatFromInt(mant)) / 8.0, -6);
+    return sign * std.math.ldexp(1.0 + @as(f64, @floatFromInt(mant)) / 8.0, exp - 7);
+}
+
+test "gpu: #1000 non-NAX Stock MLX fp_quantized mxfp8/mxfp4 quantized_matmul (all 10 routes + #1000 shapes)" {
+    const sr = qs.mlx.stock_route;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const CaseSpec = struct {
+        mode: sr.QuantMode,
+        dtype: sr.FloatDType,
+        transpose: bool,
+        m: u32,
+        n: u32,
+        k: u32,
+        arch_gen: u32 = 16,
+        arch_size: u8 = 's',
+        want_kernel: []const u8,
+    };
+
+    const specs = [_]CaseSpec{
+        // 1. qmv_quad (d=64, d=128)
+        .{ .mode = .mxfp8, .dtype = .bfloat16, .transpose = true, .m = 1, .n = 64, .k = 64, .want_kernel = "mxfp8_qmv_quad_bfloat16_t_gs_32_b_8_d_64_batch_0" },
+        .{ .mode = .mxfp4, .dtype = .float16, .transpose = true, .m = 1, .n = 64, .k = 128, .want_kernel = "mxfp4_qmv_quad_float16_t_gs_32_b_4_d_128_batch_0" },
+        // 2. qmv_fast (pr_0 and pr_1)
+        .{ .mode = .mxfp8, .dtype = .float32, .transpose = true, .m = 1, .n = 64, .k = 256, .want_kernel = "mxfp8_qmv_fast_float_gs_32_b_8_hgs_0_batch_0_pr_0_r_4" },
+        .{ .mode = .mxfp4, .dtype = .bfloat16, .transpose = true, .m = 1, .n = 68, .k = 512, .want_kernel = "mxfp4_qmv_fast_bfloat16_t_gs_32_b_4_hgs_0_batch_0_pr_1_r_4" },
+        // 3. qmv (non-fast K)
+        .{ .mode = .mxfp8, .dtype = .float16, .transpose = true, .m = 1, .n = 64, .k = 160, .want_kernel = "mxfp8_qmv_float16_t_gs_32_b_8_hgs_0_batch_0_pr_0_r_4" },
+        .{ .mode = .mxfp4, .dtype = .float32, .transpose = true, .m = 1, .n = 64, .k = 256, .want_kernel = "mxfp4_qmv_float_gs_32_b_4_hgs_0_batch_0_pr_0_r_4" },
+        // 4. qmv_wide (kl_16, nv=4 and nv=3)
+        .{ .mode = .mxfp8, .dtype = .bfloat16, .transpose = true, .m = 4, .n = 64, .k = 256, .want_kernel = "mxfp8_qmv_wide_bfloat16_t_gs_32_b_8_hgs_0_nv_4_kl_16_batch_0" },
+        .{ .mode = .mxfp4, .dtype = .float16, .transpose = true, .m = 3, .n = 64, .k = 256, .want_kernel = "mxfp4_qmv_wide_float16_t_gs_32_b_4_hgs_0_nv_3_kl_16_batch_0" },
+        // 5. qmv_mma (gen16 wk=8 tm=1 and gen14 wk=4 tm=2)
+        .{ .mode = .mxfp8, .dtype = .bfloat16, .transpose = true, .m = 8, .n = 2048, .k = 2048, .arch_gen = 16, .want_kernel = "mxfp8_qmv_mma_bfloat16_t_gs_32_b_8_hgs_0_wk_8_bn_16_tm_1" },
+        .{ .mode = .mxfp4, .dtype = .float16, .transpose = true, .m = 12, .n = 2048, .k = 2048, .arch_gen = 14, .want_kernel = "mxfp4_qmv_mma_float16_t_gs_32_b_4_hgs_0_wk_4_bn_16_tm_2" },
+        // 6. qmm_t_splitk (+ steel_gemm_splitk_accum across bf16/f16/f32)
+        .{ .mode = .mxfp8, .dtype = .bfloat16, .transpose = true, .m = 16, .n = 64, .k = 256, .want_kernel = "mxfp8_qmm_t_splitk_bfloat16_t_gs_32_b_8_hgs_0_alN_1_batch_0_bm_32_bn_32" },
+        .{ .mode = .mxfp4, .dtype = .float16, .transpose = true, .m = 16, .n = 64, .k = 256, .want_kernel = "mxfp4_qmm_t_splitk_float16_t_gs_32_b_4_hgs_0_alN_1_batch_0_bm_32_bn_32" },
+        .{ .mode = .mxfp8, .dtype = .float32, .transpose = true, .m = 16, .n = 64, .k = 256, .want_kernel = "mxfp8_qmm_t_splitk_float_gs_32_b_8_hgs_0_alN_1_batch_0_bm_32_bn_32" },
+        // 7. qmm_t 32x32 (both #1000 shapes + unaligned N)
+        .{ .mode = .mxfp8, .dtype = .bfloat16, .transpose = true, .m = 1920, .n = 1024, .k = 128, .want_kernel = "mxfp8_qmm_t_bfloat16_t_gs_32_b_8_hgs_0_alN_1_batch_0_bm_32_bn_32" },
+        .{ .mode = .mxfp8, .dtype = .bfloat16, .transpose = true, .m = 1024, .n = 1280, .k = 64, .want_kernel = "mxfp8_qmm_t_bfloat16_t_gs_32_b_8_hgs_0_alN_1_batch_0_bm_32_bn_32" },
+        .{ .mode = .mxfp4, .dtype = .bfloat16, .transpose = true, .m = 1024, .n = 516, .k = 64, .want_kernel = "mxfp4_qmm_t_bfloat16_t_gs_32_b_4_hgs_0_alN_0_batch_0_bm_32_bn_32" },
+        // 8. qmm_t 64x64 Fp4HalfLoader
+        .{ .mode = .mxfp4, .dtype = .float16, .transpose = true, .m = 256, .n = 2560, .k = 64, .want_kernel = "mxfp4_qmm_t_float16_t_gs_32_b_4_hgs_0_alN_1_batch_0_bm_64_bn_64" },
+        // 9. qmm_n (non-transposed matrix)
+        .{ .mode = .mxfp8, .dtype = .bfloat16, .transpose = false, .m = 8, .n = 64, .k = 64, .want_kernel = "mxfp8_qmm_n_bfloat16_t_gs_32_b_8_hgs_0_alN_0_batch_0_bm_32_bn_32" },
+        .{ .mode = .mxfp4, .dtype = .float32, .transpose = false, .m = 8, .n = 64, .k = 64, .want_kernel = "mxfp4_qmm_n_float_gs_32_b_4_hgs_0_alN_0_batch_0_bm_32_bn_32" },
+        // 10. qvm + qvm_splitk (spk=8 bf16/f16 and spk=32 f32 with ragged final block)
+        .{ .mode = .mxfp8, .dtype = .float16, .transpose = false, .m = 2, .n = 64, .k = 128, .want_kernel = "mxfp8_qvm_float16_t_gs_32_b_8_hgs_0_batch_0" },
+        .{ .mode = .mxfp8, .dtype = .bfloat16, .transpose = false, .m = 1, .n = 64, .k = 1024, .want_kernel = "mxfp8_qvm_splitk_bfloat16_t_gs_32_b_8_hgs_0_spk_8" },
+        .{ .mode = .mxfp8, .dtype = .float16, .transpose = false, .m = 1, .n = 64, .k = 1024, .want_kernel = "mxfp8_qvm_splitk_float16_t_gs_32_b_8_hgs_0_spk_8" },
+        .{ .mode = .mxfp4, .dtype = .float32, .transpose = false, .m = 1, .n = 64, .k = 8224, .want_kernel = "mxfp4_qvm_splitk_float_gs_32_b_4_hgs_0_spk_32" },
+    };
+
+    inline for (specs, 0..) |tc, ci| {
+        const bits: u32 = if (tc.mode == .mxfp8) 8 else 4;
+        const gs: u32 = 32;
+
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1000_0001 + @as(u64, ci) });
+        defer case.deinit();
+        _ = try case.dimsAllow(.{ .ONE = 1 }, .{ .one = &.{.ONE} });
+        var rng = test_operands.Rng.init(0x1000_beef_0001 + @as(u64, ci));
+
+        const w_rows: usize = if (tc.transpose) tc.n else tc.k;
+        const q_axis: usize = if (tc.transpose) tc.k else tc.n;
+        const w_cols_u32: usize = q_axis * bits / 32;
+        const s_cols: usize = q_axis / gs;
+
+        const w_host = try std.testing.allocator.alloc(u32, w_rows * w_cols_u32);
+        defer std.testing.allocator.free(w_host);
+        for (w_host) |*word| {
+            var v: u32 = 0;
+            if (tc.mode == .mxfp8) {
+                for (0..4) |bi| {
+                    // Valid finite E4M3fn codes in moderate exponent range (exp 4..8, avoiding NaN 0x7f/0xff).
+                    const r = rng.nextU64();
+                    const sign_bit: u8 = if ((r & 1) != 0) 0x80 else 0;
+                    const exp_bits: u8 = @intCast(4 + ((r >> 1) % 5));
+                    const mant_bits: u8 = @intCast((r >> 4) & 7);
+                    const b: u8 = sign_bit | (exp_bits << 3) | mant_bits;
+                    v |= @as(u32, b) << @intCast(bi * 8);
+                }
+            } else {
+                v = @truncate(rng.nextU64());
+            }
+            word.* = v;
+        }
+        const s_host = try std.testing.allocator.alloc(u8, w_rows * s_cols);
+        defer std.testing.allocator.free(s_host);
+        for (s_host) |*sv| sv.* = @intCast(125 + (rng.nextU64() % 5)); // 0.25 .. 4.0
+
+        const x_elems: usize = @as(usize, tc.m) * @as(usize, tc.k);
+        const dt = comptime tc.dtype.toDType();
+        const x_op = switch (dt) {
+            .float32 => blk: {
+                const buf = try std.testing.allocator.alloc(f32, x_elems);
+                defer std.testing.allocator.free(buf);
+                for (buf) |*xv| xv.* = rngRange(&rng, -1.5, 1.5);
+                break :blk try case.input("x", .float32, &.{ @intCast(tc.m), @intCast(tc.k) }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = buf } });
+            },
+            .float16 => blk: {
+                const buf = try std.testing.allocator.alloc(u16, x_elems);
+                defer std.testing.allocator.free(buf);
+                for (buf) |*xv| xv.* = @bitCast(@as(f16, @floatCast(rngRange(&rng, -1.5, 1.5))));
+                break :blk try case.input("x", .float16, &.{ @intCast(tc.m), @intCast(tc.k) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = buf } });
+            },
+            .bfloat16 => blk: {
+                const buf = try std.testing.allocator.alloc(u16, x_elems);
+                defer std.testing.allocator.free(buf);
+                for (buf) |*xv| xv.* = qs.f32ToBf16(rngRange(&rng, -1.5, 1.5));
+                break :blk try case.input("x", .bfloat16, &.{ @intCast(tc.m), @intCast(tc.k) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = buf } });
+            },
+            else => unreachable,
+        };
+        const w_op = try case.input("w", .uint32, &.{ @intCast(w_rows), @intCast(w_cols_u32) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = w_host } });
+        const s_op = try case.input("s", .uint8, &.{ @intCast(w_rows), @intCast(s_cols) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u8 = s_host } });
+
+        const route = sr.routeQmm(.{
+            .mode = tc.mode,
+            .dtype = tc.dtype,
+            .bits = bits,
+            .group_size = gs,
+            .transpose = tc.transpose,
+            .m = tc.m,
+            .n = tc.n,
+            .k = tc.k,
+            .x_offset = x_op.tensor.byteOffset(),
+            .w_offset = w_op.tensor.byteOffset(),
+            .supports_nax = false,
+            .arch_gen = tc.arch_gen,
+            .arch_size = tc.arch_size,
+            .gpu_cores = 16,
+        });
+        const plan = switch (route) {
+            .stock => |p| p,
+            .legacy_fallback => return error.TestUnexpectedResult,
+        };
+        try std.testing.expectEqualStrings(tc.want_kernel, plan.kernel_name.slice());
+
+        const y_op = if (!plan.usesExternalQvmSplitKReduce())
+            try case.output("y", dt, &.{ @intCast(tc.m), @intCast(tc.n) }, .{ .layout = .packed_no_contract })
+        else
+            null;
+        const partials_op = if (plan.split_k > 1)
+            try case.output("partials", if (plan.usesExternalQvmSplitKReduce()) dt else plan.partialDType(), &.{ @intCast(plan.split_k), @intCast(tc.m), @intCast(tc.n) }, .{ .layout = .packed_no_contract })
+        else
+            null;
+        const out_tensor = if (y_op) |yo| yo.tensor else partials_op.?.tensor;
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try sr.encodeQmm(
+            &ctx,
+            &enc,
+            plan,
+            x_op.tensor,
+            w_op.tensor,
+            s_op.tensor,
+            s_op.tensor,
+            if (partials_op) |p| p.tensor else null,
+            out_tensor,
+            tc.m,
+            @intCast(tc.n),
+            @intCast(tc.k),
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const x_log = switch (dt) {
+            .float32 => try x_op.logical(f32),
+            .float16 => try x_op.logical(f16),
+            .bfloat16 => try x_op.logical(u16),
+            else => unreachable,
+        };
+        const out_op = if (plan.usesExternalQvmSplitKReduce()) partials_op.? else y_op.?;
+        const y_log = switch (dt) {
+            .float32 => try out_op.logical(f32),
+            .float16 => try out_op.logical(f16),
+            .bfloat16 => try out_op.logical(u16),
+            else => unreachable,
+        };
+        const tol: f64 = switch (dt) {
+            .bfloat16 => 0.02,
+            .float16 => 0.005,
+            .float32 => 1e-4,
+            else => unreachable,
+        };
+
+        // Check representative boundary rows/cols (first, mid, last, and partial-tile edges).
+        const m_probes = [_]usize{ 0, tc.m / 2, tc.m - 1 };
+        const n_probes = [_]usize{ 0, 1, 31, 32, tc.n / 2, tc.n - 1 };
+        for (m_probes) |mi| {
+            for (n_probes) |ni| {
+                if (ni >= tc.n) continue;
+                var ref: f64 = 0.0;
+                var abs_sum: f64 = 0.0;
+                for (0..tc.k) |ki| {
+                    const xv: f64 = switch (dt) {
+                        .float32 => @as(f64, x_log[mi * tc.k + ki]),
+                        .float16 => @as(f64, @floatCast(x_log[mi * tc.k + ki])),
+                        .bfloat16 => @as(f64, qs.bf16ToF32(x_log[mi * tc.k + ki])),
+                        else => unreachable,
+                    };
+                    const wr = if (tc.transpose) ni else ki;
+                    const wc = if (tc.transpose) ki else ni;
+                    const sc = decodeE8M0Scale(s_host[wr * s_cols + (wc / gs)]);
+                    const wv: f64 = if (tc.mode == .mxfp8) blk_w: {
+                        const word = w_host[wr * w_cols_u32 + (wc / 4)];
+                        const b: u8 = @intCast((word >> @intCast((wc % 4) * 8)) & 0xff);
+                        break :blk_w decodeFp8E4M3(b) * sc;
+                    } else blk_w: {
+                        const word = w_host[wr * w_cols_u32 + (wc / 8)];
+                        const nib: u4 = @intCast((word >> @intCast((wc % 8) * 4)) & 0xf);
+                        break :blk_w decodeFp4E2M1(nib) * sc;
+                    };
+                    const term = xv * wv;
+                    ref += term;
+                    abs_sum += @abs(term);
+                }
+                const got: f64 = if (plan.usesExternalQvmSplitKReduce()) blk_g: {
+                    var sum: f64 = 0.0;
+                    const mn: usize = @as(usize, tc.m) * @as(usize, tc.n);
+                    for (0..plan.split_k) |sk| {
+                        const idx = sk * mn + mi * tc.n + ni;
+                        sum += switch (dt) {
+                            .float32 => @as(f64, y_log[idx]),
+                            .float16 => @as(f64, @floatCast(y_log[idx])),
+                            .bfloat16 => @as(f64, qs.bf16ToF32(y_log[idx])),
+                            else => unreachable,
+                        };
+                    }
+                    break :blk_g sum;
+                } else blk_g: {
+                    const idx = mi * tc.n + ni;
+                    break :blk_g switch (dt) {
+                        .float32 => @as(f64, y_log[idx]),
+                        .float16 => @as(f64, @floatCast(y_log[idx])),
+                        .bfloat16 => @as(f64, qs.bf16ToF32(y_log[idx])),
+                        else => unreachable,
+                    };
+                };
+                try std.testing.expect(std.math.isFinite(got));
+                const err_bound = @max(tol * @max(@abs(ref), abs_sum * 1e-2), 1e-3);
+                try std.testing.expectApproxEqAbs(ref, got, err_bound);
+            }
+        }
+        if (y_op) |yo| {
+            try yo.checkPads();
+            yo.checked = true;
+        }
+        if (partials_op) |po| {
+            try po.checkPads();
+            po.checked = true;
+        }
+        try case.finish();
+    }
+}

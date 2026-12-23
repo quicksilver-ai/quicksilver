@@ -15380,14 +15380,35 @@ pub fn mlx_quantized_matmul(
     return 0;
 }
 
-/// quantized_matmul through stock MLX 0.33.0's kernels (NAX and non-NAX); null when
-/// `stock_route.routeQmm` selects `legacy_fallback`. Inputs are row contiguous.
+/// quantized_matmul through stock MLX 0.33.0's kernels (NAX and non-NAX for affine; non-NAX for
+/// mxfp8/mxfp4); returns null when `stock_route.routeQmm` selects `legacy_fallback`.
 fn qmmStock(qd: QuantDims, transpose: bool, xb: *ArrayBox, wb: *ArrayBox, sb: *ArrayBox, bb: *ArrayBox, spec: OutputSpec, s: mlx_stream) ext.Error!?*ArrayBox {
-    const dtype = stock_route.FloatDType.fromDType(spec.dt) orelse return null;
     const n_len: u32 = if (transpose) qd.n_len else qd.k_len;
     const k_len: u32 = if (transpose) qd.k_len else qd.n_len;
     const n_dim: i32 = if (transpose) qd.n_dim else qd.k_dim;
     const k_dim: i32 = if (transpose) qd.k_dim else qd.n_dim;
+    return qmmStockForMode(.affine, qd.bits, qd.group_size, qd.x_rows, qd.x_rows_dim, n_len, n_dim, k_len, k_dim, transpose, xb, wb, sb, bb, spec, s);
+}
+
+fn qmmStockForMode(
+    mode: stock_route.QuantMode,
+    bits: u32,
+    group_size: u32,
+    m_rows: u32,
+    m_dim: i32,
+    n_len: u32,
+    n_dim: i32,
+    k_len: u32,
+    k_dim: i32,
+    transpose: bool,
+    xb: *ArrayBox,
+    wb: *ArrayBox,
+    sb: *ArrayBox,
+    bb: *ArrayBox,
+    spec: OutputSpec,
+    s: mlx_stream,
+) ext.Error!?*ArrayBox {
+    const dtype = stock_route.FloatDType.fromDType(spec.dt) orelse return null;
     const x_off = (try xb.gpuTensor()).byteOffset();
     const w_off = (try wb.gpuTensor()).byteOffset();
     const plan = blk_route: {
@@ -15395,12 +15416,12 @@ fn qmmStock(qd: QuantDims, transpose: bool, xb: *ArrayBox, wb: *ArrayBox, sb: *A
         defer ac.release();
         const dev = ac.ctx.dev;
         break :blk_route switch (stock_route.routeQmm(.{
-            .mode = .affine,
+            .mode = mode,
             .dtype = dtype,
-            .bits = qd.bits,
-            .group_size = qd.group_size,
+            .bits = bits,
+            .group_size = group_size,
             .transpose = transpose,
-            .m = qd.x_rows,
+            .m = m_rows,
             .n = n_len,
             .k = k_len,
             .x_offset = x_off,
@@ -15426,10 +15447,10 @@ fn qmmStock(qd: QuantDims, transpose: bool, xb: *ArrayBox, wb: *ArrayBox, sb: *A
             return stock_route.encodeQmm(ctx, enc, pl, xt, wt, st, bt, partials, outs[outs.len - 1].outputTensor(), m_, n_, k_);
         }
     };
-    const args = .{ plan, try x_in.gpuTensor(), try wb.gpuTensor(), try sb.gpuTensor(), try bb.gpuTensor(), qd.x_rows, n_dim, k_dim };
+    const args = .{ plan, try x_in.gpuTensor(), try wb.gpuTensor(), try sb.gpuTensor(), try bb.gpuTensor(), m_rows, n_dim, k_dim };
     if (plan.usesExternalQvmSplitKReduce()) {
-        // quantized.cpp:873, 890-945: pass 1 writes {split_k, M, N} float32 partials, pass 2 sums axis 0.
-        const inter_dims = [_]i32{ @intCast(plan.split_k), qd.x_rows_dim, n_dim };
+        // quantized.cpp:873, 890-945: pass 1 writes {split_k, M, N} partials, pass 2 sums axis 0.
+        const inter_dims = [_]i32{ @intCast(plan.split_k), m_dim, n_dim };
         const inter = try encodeOpAlloc1(&.{ x_in, wb, sb, bb }, .{ .dims = &inter_dims, .dt = spec.dt }, Runner.run, args);
         defer inter.release();
         var summed = mlx_array_new();
@@ -15449,7 +15470,7 @@ fn qmmStock(qd: QuantDims, transpose: bool, xb: *ArrayBox, wb: *ArrayBox, sb: *A
         out_box.retain();
         return out_box;
     }
-    const partial_elems = try plan.scratchElems(qd.x_rows, n_len);
+    const partial_elems = try plan.scratchElems(m_rows, n_len);
     if (partial_elems == 0) return try encodeOpAlloc1(&.{ x_in, wb, sb, bb }, spec, Runner.run, args);
     const partial_dims = [_]i32{std.math.cast(i32, partial_elems) orelse return ext.Error.InvalidShape};
     const outs = try encodeOpAllocN(2, &.{ x_in, wb, sb, bb }, .{ .{ .dims = &partial_dims, .dt = plan.partialDType() }, spec }, Runner.run, args);
@@ -20203,7 +20224,43 @@ fn mxfpQuantizedMatmul(
     if (xb_raw.storage == .empty or wb_raw.storage == .empty or sb_raw.storage == .empty) return failErr("mlx_quantized_matmul: empty input");
     if (!isFloatDType(xb_raw.meta().dtype) or sb_raw.meta().dtype != .uint8) return failErr("mlx_quantized_matmul: invalid x/scales dtype");
 
+    const stock_fp_mode: ?stock_route.QuantMode = switch (mode) {
+        .mxfp8 => .mxfp8,
+        .mxfp4 => .mxfp4,
+        .nvfp4 => null,
+    };
+
     if (!transpose) {
+        // Non-NAX 2-D plain MXFP8 / MXFP4 non-transposed quantized_matmul via stock MLX 0.33.0
+        // (`fp_qmm_n` / `fp_qvm` / `fp_qvm_splitk`; #1000).
+        if (stock_fp_mode) |sm| blk_nt_stock: {
+            const x_nd_nt = xb_raw.meta().ndim;
+            const w_nd_nt = wb_raw.meta().ndim;
+            if (x_nd_nt < 2 or w_nd_nt != 2 or sb_raw.meta().ndim != 2) break :blk_nt_stock;
+            const n_unpacked = root.mlx_mxfp.computeWeightK(mode, wb_raw.meta().dtype, wb_raw.meta().shape[1]) catch break :blk_nt_stock;
+            const k_dim_nt = wb_raw.meta().shape[0];
+            if (k_dim_nt <= 0 or xb_raw.meta().shape[x_nd_nt - 1] != k_dim_nt) break :blk_nt_stock;
+            const ng_nt: i32 = @intCast(n_unpacked / gs);
+            if (sb_raw.meta().shape[0] != k_dim_nt or sb_raw.meta().shape[1] != ng_nt) break :blk_nt_stock;
+            const k_len_nt: u32 = @intCast(k_dim_nt);
+            const m_nt = std.math.cast(u32, xb_raw.meta().elemCount() / k_len_nt) orelse break :blk_nt_stock;
+            const m_dim_nt = std.math.cast(i32, m_nt) orelse break :blk_nt_stock;
+            const n_dim_nt = std.math.cast(i32, n_unpacked) orelse break :blk_nt_stock;
+            if (m_nt == 0 or n_unpacked == 0) break :blk_nt_stock;
+            const xb_nt = ensureContiguousBox(xb_raw) catch |e| return failErr(@errorName(e));
+            defer xb_nt.release();
+            const wb_nt = ensureContiguousBox(wb_raw) catch |e| return failErr(@errorName(e));
+            defer wb_nt.release();
+            const sb_nt = ensureContiguousBox(sb_raw) catch |e| return failErr(@errorName(e));
+            defer sb_nt.release();
+            var out_dims_nt: [ext.types.MAX_DIMS]i32 = xb_nt.meta().shape;
+            out_dims_nt[x_nd_nt - 1] = n_dim_nt;
+            const out_nt = qmmStockForMode(sm, b, gs, m_nt, m_dim_nt, n_unpacked, n_dim_nt, k_len_nt, k_dim_nt, false, xb_nt, wb_nt, sb_nt, sb_nt, .{ .dims = out_dims_nt[0..x_nd_nt], .dt = xb_nt.meta().dtype }, s) catch |e| return failErr(@errorName(e));
+            if (out_nt) |out_box| {
+                assignResult(res, out_box);
+                return 0;
+            }
+        }
         const mode_cstr: [*:0]const u8 = switch (mode) {
             .mxfp8 => "mxfp8",
             .mxfp4 => "mxfp4",
@@ -20260,6 +20317,22 @@ fn mxfpQuantizedMatmul(
     defer wb.release();
     const sb = ensureContiguousBox(sb_raw) catch |e| return failErr(@errorName(e));
     defer sb.release();
+
+    // Non-NAX 2-D plain MXFP8 / MXFP4 transposed quantized_matmul via stock MLX 0.33.0 (#1000).
+    if (B == 1 and M > 0 and N > 0 and w_nd == 2) {
+        if (stock_fp_mode) |sm| {
+            const m_dim = std.math.cast(i32, M) orelse return failErr("mlx_quantized_matmul: M overflow");
+            const n_dim = std.math.cast(i32, N) orelse return failErr("mlx_quantized_matmul: N overflow");
+            const k_dim = std.math.cast(i32, K) orelse return failErr("mlx_quantized_matmul: K overflow");
+            const xb_c = ensureContiguousBox(xb) catch |e| return failErr(@errorName(e));
+            defer xb_c.release();
+            const stock_out = qmmStockForMode(sm, b, gs, M, m_dim, N, n_dim, K, k_dim, true, xb_c, wb, sb, sb, .{ .dims = out_dims[0..x_nd], .dt = xb_c.meta().dtype }, s) catch |e| return failErr(@errorName(e));
+            if (stock_out) |out_box| {
+                assignResult(res, out_box);
+                return 0;
+            }
+        }
+    }
 
     const out = allocOutputBox(out_dims[0..x_nd], xb.meta().dtype) catch |e| return failErr(@errorName(e));
     defer out.release();
