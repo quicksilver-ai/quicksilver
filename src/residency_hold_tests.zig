@@ -6210,7 +6210,7 @@ test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/re
     // Capture recorded exact KvCaptureMeta and did NOT mutate the ledger.
     try std.testing.expect(graph.isKvGraph());
     try std.testing.expectEqual(@as(usize, 2), graph.cmdCount());
-    const meta = graph.kv_capture orelse return error.TestUnexpectedResult;
+    const meta = graph.kvCaptureMeta() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(pool.id, meta.pool_id);
     try std.testing.expectEqual(CAP_B, meta.batch_size);
     try std.testing.expectEqual(CAP_S, meta.slot_mapping_len);
@@ -6389,6 +6389,137 @@ test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/re
         try std.testing.expectEqual(@as(u32, 3), try ledger.seqLen(seq2));
         try std.testing.expect((try ledger.seqPages(seq2))[0] != p0);
         try st_cow.finish();
+    }
+
+    // Reserved KV patch-ID collision enforcement (blocking review finding on #1388):
+    // 1. Capture with `reserved_patch_base = 1` while caller `pos_patch` uses ID 1 MUST fail,
+    //    wipe `kv_capture` so the graph cannot be replayed, and leave 0 active leases.
+    {
+        var bad_graph = qs.ReplayGraph.init(alloc);
+        defer bad_graph.deinit();
+        var cap_bad = try qs.llm.Step.beginCapture(&env.ctx, &cap_arena, &bad_graph);
+        defer cap_bad.deinit();
+        const cap_lease = try cap_bad.bindKvForCapture(&pool, .{
+            .batch_size = CAP_B,
+            .slot_mapping_len = CAP_S,
+            .max_pages = CAP_MAX_PAGES,
+            .reserved_patch_base = 1,
+        });
+        const q_rot = try cap_bad.ropePagedAppend(cap_lease, 0, qkv_patch, null, null, pos_patch, rcfg);
+        const q_4d = try cap_bad.view(q_rot, &.{ CAP_B, 1, HQ, D });
+        _ = try cap_bad.pagedAttention(cap_lease, 0, q_4d, acfg);
+        try std.testing.expectError(Error.InvalidShape, cap_bad.finish());
+        try std.testing.expectEqual(@as(?qs.replay.KvCaptureMeta, null), bad_graph.kvCaptureMeta());
+        try std.testing.expectEqual(@as(usize, 0), bad_graph.cmdCount());
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+
+        var st_bad = try qs.llm.Step.begin(&env.ctx, &live_arena);
+        const cb_bad = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb_bad);
+        defer st_bad.deinit();
+        try std.testing.expectError(
+            Error.UnsupportedOperation,
+            pool.replay(&st_bad, &bad_graph, &.{.{ .seq = seq1, .append = 1, .tokens = &.{7} }}, live_patches[0..1]),
+        );
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+        try st_bad.finish();
+    }
+
+    // 2. Pre-bind collision: a caller op using patch ID 1 recorded BEFORE `bindKvForCapture`
+    //    with `reserved_patch_base = 1` is refused immediately at `bindKvForCapture`.
+    {
+        var pre_graph = qs.ReplayGraph.init(alloc);
+        defer pre_graph.deinit();
+        var cap_pre = try qs.llm.Step.beginCapture(&env.ctx, &cap_arena, &pre_graph);
+        defer cap_pre.deinit();
+        const a_patch = try (try cap_arena.allocTensor(&.{4}, .bfloat16)).withPatch(1);
+        const b_raw = try cap_arena.allocTensor(&.{4}, .bfloat16);
+        _ = try cap_pre.add(a_patch, b_raw);
+        try std.testing.expectError(Error.InvalidShape, cap_pre.bindKvForCapture(&pool, .{
+            .batch_size = CAP_B,
+            .slot_mapping_len = CAP_S,
+            .max_pages = CAP_MAX_PAGES,
+            .reserved_patch_base = 1,
+        }));
+        try std.testing.expectEqual(@as(?qs.replay.KvCaptureMeta, null), pre_graph.kvCaptureMeta());
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+    }
+
+    // 3. Post-capture collision (e.g. converting an output/caller slot via `toPatch` into a
+    //    reserved patch ID `[base, base+3)` or `>= base+3`): `KvPool.replay` refuses BEFORE
+    //    binding any lease (0 active leases).
+    {
+        var post_graph = qs.ReplayGraph.init(alloc);
+        defer post_graph.deinit();
+        var cap_post = try qs.llm.Step.beginCapture(&env.ctx, &cap_arena, &post_graph);
+        defer cap_post.deinit();
+        const cap_lease = try cap_post.bindKvForCapture(&pool, .{
+            .batch_size = CAP_B,
+            .slot_mapping_len = CAP_S,
+            .max_pages = CAP_MAX_PAGES,
+            .reserved_patch_base = 2,
+        });
+        const q_rot = try cap_post.ropePagedAppend(cap_lease, 0, qkv_patch, null, null, pos_patch, rcfg);
+        const q_4d = try cap_post.view(q_rot, &.{ CAP_B, 1, HQ, D });
+        _ = try cap_post.pagedAttention(cap_lease, 0, q_4d, acfg);
+        try cap_post.finish();
+
+        // Find the caller `positions` patch binding (ID 1) and retarget it into reserved ID 2,
+        // then above-reserved ID 5; both MUST be refused by `KvPool.replay` with 0 active leases.
+        var pos_bind: ?*qs.replay.SlotBinding = null;
+        for (post_graph.bindings.items) |*b| {
+            if (b.kind == .patch_tensor and b.patch_id == 1) {
+                pos_bind = b;
+                break;
+            }
+        }
+        const pb = pos_bind orelse return error.TestUnexpectedResult;
+
+        var st_post = try qs.llm.Step.begin(&env.ctx, &live_arena);
+        const cb_post = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb_post);
+        defer st_post.deinit();
+
+        pb.patch_id = 2; // collides with reserved block_tables slot
+        try std.testing.expectError(
+            Error.InvalidShape,
+            pool.replay(&st_post, &post_graph, &.{.{ .seq = seq1, .append = 1, .tokens = &.{8} }}, &live_patches),
+        );
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+
+        pb.patch_id = 5; // sits above reserved [2, 5)
+        try std.testing.expectError(
+            Error.InvalidShape,
+            pool.replay(&st_post, &post_graph, &.{.{ .seq = seq1, .append = 1, .tokens = &.{8} }}, &live_patches),
+        );
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+        try st_post.finish();
+    }
+
+    // 4. Aborted capture (`abortRecording` on failed dispatch) clears `kv_capture` and commands
+    //    so a partially recorded graph can never be replayed.
+    {
+        var abort_graph = qs.ReplayGraph.init(alloc);
+        defer abort_graph.deinit();
+        var cap_ab = try qs.llm.Step.beginCapture(&env.ctx, &cap_arena, &abort_graph);
+        defer cap_ab.deinit();
+        const cap_lease = try cap_ab.bindKvForCapture(&pool, .{
+            .batch_size = CAP_B,
+            .slot_mapping_len = CAP_S,
+            .max_pages = CAP_MAX_PAGES,
+            .reserved_patch_base = 2,
+        });
+        const q_rot = try cap_ab.ropePagedAppend(cap_lease, 0, qkv_patch, null, null, pos_patch, rcfg);
+        const q_4d = try cap_ab.view(q_rot, &.{ CAP_B, 1, HQ, D });
+        // Invalid negative softcap fails inside `encodePagedAttention` and triggers `abortRecording`.
+        try std.testing.expectError(Error.InvalidShape, cap_ab.pagedAttention(cap_lease, 0, q_4d, .{
+            .scale = 0.25,
+            .is_causal = true,
+            .softcap = -1.0,
+        }));
+        try std.testing.expectEqual(@as(?qs.replay.KvCaptureMeta, null), abort_graph.kvCaptureMeta());
+        try std.testing.expectEqual(@as(usize, 0), abort_graph.cmdCount());
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
     }
 
     _ = try pool.end(seq1, 0, null);

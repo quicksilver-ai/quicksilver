@@ -474,6 +474,54 @@ pub const ReplayGraph = struct {
         return self.cmds.items.len;
     }
 
+    /// Read-only view of captured KV replay metadata (`kv_capture` itself is confined to
+    /// `src/replay.zig` and `src/llm.zig` by `zigcheck` `KV-3`).
+    pub fn kvCaptureMeta(self: *const ReplayGraph) ?KvCaptureMeta {
+        return self.kv_capture;
+    }
+
+    /// Returns `true` if any recorded `.patch_tensor` binding already uses a patch ID `>= min_patch_id`.
+    pub fn hasPatchIdAtOrAbove(self: *const ReplayGraph, min_patch_id: u16) bool {
+        for (self.bindings.items) |b| {
+            if (b.kind == .patch_tensor and b.patch_id >= min_patch_id) return true;
+        }
+        return false;
+    }
+
+    /// Validates that every reserved KV table patch ID (`>= meta.block_tables_patch_id`) appears
+    /// exclusively at the exact matching table slot of a KV kernel (with offset 0), and that every
+    /// KV kernel table slot uses its matching reserved patch ID (`#225` Lane B).
+    /// Prevents caller input patches or post-capture output patches from silently aliasing live KV
+    /// tables at `KvPool.replay`.
+    pub fn checkKvReservedPatches(self: *const ReplayGraph) Error!void {
+        const meta = self.kv_capture orelse return Error.UnsupportedOperation;
+        if (meta.slot_mapping_patch_id != meta.block_tables_patch_id + 1 or
+            meta.seq_lens_patch_id != meta.block_tables_patch_id + 2 or
+            @as(usize, meta.seq_lens_patch_id) >= 512)
+        {
+            return Error.InvalidShape;
+        }
+        for (self.cmds.items) |cmd| {
+            const start: usize = cmd.binding_start;
+            const end: usize = start + cmd.binding_count;
+            if (end > self.bindings.items.len) return Error.InvalidShape;
+            for (self.bindings.items[start..end]) |b| {
+                if (kv_kernels.kvTableRoleForBinding(cmd.pso.kernel_id, b.slot)) |role| {
+                    const expected_id: u16 = switch (role) {
+                        .block_tables => meta.block_tables_patch_id,
+                        .slot_mapping => meta.slot_mapping_patch_id,
+                        .seq_lens => meta.seq_lens_patch_id,
+                    };
+                    if (b.kind != .patch_tensor or b.patch_id != expected_id or b.offset_or_len != 0) {
+                        return Error.InvalidShape;
+                    }
+                } else if (b.kind == .patch_tensor and b.patch_id >= meta.block_tables_patch_id) {
+                    return Error.InvalidShape;
+                }
+            }
+        }
+    }
+
     /// Returns `true` when this graph contains any ledger-governed KV kernel dispatch
     /// (`src/kv/kernels.zig`). KV graphs are refused by `ReplayGraph.replay` and `replayWithMode`
     /// so callers cannot replay stale KV tables without a fresh ledger lease (`#225` Lane B).

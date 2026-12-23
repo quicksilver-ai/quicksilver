@@ -330,6 +330,11 @@ pub const KvPool = struct {
     /// with inert sentinels (`block_tables = -1`, `slot_mapping = -1`, `seq_lens = 0`), encodes
     /// any live copy-on-write page copies before replaying, fills the 3 reserved KV table patch
     /// slots, and replays `graph` onto `step`.
+    ///
+    /// Caller contract: `KvPool.replay` validates `items.len <= meta.batch_size` and
+    /// `sum(item.append) <= meta.slot_mapping_len`, plus reserved patch-ID isolation; callers
+    /// must preserve the captured per-row append/query layout (for example `SQ = 1` per row for a
+    /// decode graph so causal attention masks match each row's appended tokens).
     pub fn replay(
         self: *KvPool,
         step: *qs.llm.Step,
@@ -341,6 +346,7 @@ pub const KvPool = struct {
     }
 
     /// Variant of `KvPool.replay` selecting an explicit `ReplayGraph.BarrierMode`.
+    /// See `KvPool.replay` for the per-row append/query layout contract.
     pub fn replayWithMode(
         self: *KvPool,
         step: *qs.llm.Step,
@@ -349,7 +355,7 @@ pub const KvPool = struct {
         patches: []const Tensor,
         barrier_mode: qs.ReplayGraph.BarrierMode,
     ) (Error || quickcache.Error)!void {
-        const meta = graph.kv_capture orelse return Error.UnsupportedOperation;
+        const meta = graph.kvCaptureMeta() orelse return Error.UnsupportedOperation;
         if (meta.pool_id != self.id) return Error.UnsupportedOperation;
         if (self.closed) return quickcache.Error.InvalidState;
         if (meta.batch_size == 0 or meta.max_pages == 0) return Error.InvalidShape;
@@ -360,6 +366,7 @@ pub const KvPool = struct {
         {
             return Error.InvalidShape;
         }
+        try graph.checkKvReservedPatches();
         if (items.len == 0 or items.len > meta.batch_size) return Error.InvalidShape;
         var total_appends: u64 = 0;
         for (items) |it| {
