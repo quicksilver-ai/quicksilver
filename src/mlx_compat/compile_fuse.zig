@@ -75,10 +75,8 @@ pub const ChainKind = enum(u8) {
     geglu_exact,
     geglu_fast,
     // Extra 1-input activations & Qwen4 hc_act (qs_mlx_compiled_extra.metal)
-    relu,
     relu2,
     relu6,
-    softplus,
     log_sigmoid,
     softsign,
     mish,
@@ -105,10 +103,8 @@ pub const ChainKind = enum(u8) {
             .gelu_approx => "FusedGeluApprox",
             .gelu_approx_plain => "FusedGeluApproxPlain",
             .gelu_fast_approx => "FusedGeluFastApprox",
-            .relu => "FusedRelu",
             .relu2 => "FusedRelu2",
             .relu6 => "FusedRelu6",
-            .softplus => "FusedSoftplus",
             .log_sigmoid => "FusedLogSigmoid",
             .softsign => "FusedSoftsign",
             .mish => "FusedMish",
@@ -238,6 +234,15 @@ fn matchCommutativeConst(n: TapeNode, expected_op: TapeOp, dt: ext.DType, val: f
     if (n.op != expected_op or n.dtype != dt) return null;
     const rhs = n.rhs orelse return null;
     if (isScalarVal(n.lhs, dt, val)) return rhs;
+    if (isScalarVal(rhs, dt, val)) return n.lhs;
+    return null;
+}
+
+/// Match `op(a, const_val)` strictly with `const_val` on the RHS (for `maximum`/`minimum`,
+/// whose signed-zero and NaN tie-breaking depends on operand order).
+fn matchRhsConst(n: TapeNode, expected_op: TapeOp, dt: ext.DType, val: f32) ?Operand {
+    if (n.op != expected_op or n.dtype != dt) return null;
+    const rhs = n.rhs orelse return null;
     if (isScalarVal(rhs, dt, val)) return n.lhs;
     return null;
 }
@@ -494,10 +499,10 @@ fn matchSoftplus(nodes: []const TapeNode, idx: u16, dt: ext.DType) ?Operand {
     return matchCommutativeConst(nodes[idx], .logaddexp, dt, 0.0);
 }
 
-/// Match `nn.relu(x) = maximum(x, 0)`.
+/// Match `nn.relu(x) = maximum(x, 0)` (const strictly on RHS to preserve signed-zero semantics).
 fn matchRelu(nodes: []const TapeNode, idx: u16, dt: ext.DType) ?Operand {
     if (idx >= nodes.len) return null;
-    return matchCommutativeConst(nodes[idx], .maximum, dt, 0.0);
+    return matchRhsConst(nodes[idx], .maximum, dt, 0.0);
 }
 
 /// Match `nn.relu2(x) = square(maximum(x, 0))`.
@@ -509,21 +514,12 @@ fn matchRelu2(nodes: []const TapeNode, idx: u16, dt: ext.DType) ?Operand {
     return matchRelu(nodes, n.lhs.node, dt);
 }
 
-/// Match `minimum(maximum(x, lo), hi)` or `maximum(minimum(x, hi), lo)`.
+/// Match `minimum(maximum(x, lo), hi)` with constants strictly on RHS (matching the fused kernels).
 fn matchClamp(nodes: []const TapeNode, idx: u16, dt: ext.DType, lo: f32, hi: f32) ?Operand {
     if (idx >= nodes.len) return null;
-    const outer = nodes[idx];
-    if (matchCommutativeConst(outer, .minimum, dt, hi)) |inner_op| {
-        if (inner_op == .node and inner_op.node < idx) {
-            return matchCommutativeConst(nodes[inner_op.node], .maximum, dt, lo);
-        }
-    }
-    if (matchCommutativeConst(outer, .maximum, dt, lo)) |inner_op| {
-        if (inner_op == .node and inner_op.node < idx) {
-            return matchCommutativeConst(nodes[inner_op.node], .minimum, dt, hi);
-        }
-    }
-    return null;
+    const inner_op = matchRhsConst(nodes[idx], .minimum, dt, hi) orelse return null;
+    if (inner_op != .node or inner_op.node >= idx) return null;
+    return matchRhsConst(nodes[inner_op.node], .maximum, dt, lo);
 }
 
 /// Match `nn.log_sigmoid(x) = -softplus(-x)`.
@@ -632,7 +628,7 @@ fn matchCelu1(nodes: []const TapeNode, idx: u16, dt: ext.DType) ?Operand {
         const div_rhs = div_n.rhs orelse continue;
         if (!isScalarVal(div_rhs, dt, 1.0)) continue;
         if (div_n.lhs != .node or div_n.lhs.node >= exp_n.lhs.node) continue;
-        const neg_x = matchCommutativeConst(nodes[div_n.lhs.node], .minimum, dt, 0.0) orelse continue;
+        const neg_x = matchRhsConst(nodes[div_n.lhs.node], .minimum, dt, 0.0) orelse continue;
         if (neg_x.eql(cand_x)) return cand_x;
     }
     return null;
@@ -890,16 +886,6 @@ pub fn matchChain(
     if (matchClamp(nodes, root_idx, dt, -1.0, 1.0)) |op| {
         if (inputIdWithDType(op, ext_input_dtypes, dt)) |in0| {
             return .{ .kind = .hard_tanh, .dtype = dt, .in0 = in0 };
-        }
-    }
-    if (matchRelu(nodes, root_idx, dt)) |op| {
-        if (inputIdWithDType(op, ext_input_dtypes, dt)) |in0| {
-            return .{ .kind = .relu, .dtype = dt, .in0 = in0 };
-        }
-    }
-    if (matchSoftplus(nodes, root_idx, dt)) |op| {
-        if (inputIdWithDType(op, ext_input_dtypes, dt)) |in0| {
-            return .{ .kind = .softplus, .dtype = dt, .in0 = in0 };
         }
     }
     if (matchGdnG(nodes, root_idx, ext_input_dtypes)) |gm| {

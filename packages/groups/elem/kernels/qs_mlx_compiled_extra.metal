@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Prebuilt fused elementwise chains for `mlx_compile` (#1351 PR 2):
-// remaining `nn` activations (`relu`, `relu2`, `relu6`, `softplus`, `log_sigmoid`,
+// remaining multi-op `nn` activations (`relu2`, `relu6`, `log_sigmoid`,
 // `softsign`, `mish`, `hardswish`, `hard_tanh`, `celu`), Qwen4 `hc_act`, and
-// Qwen3.5 GDN `compute_g` / `_compute_g_beta`.
+// Qwen3.5 GDN `swiglu_f32` / `compute_g` / `_compute_g_beta`.
 // Composes verbatim Stock MLX v0.33.0 `unary_ops.h` and `binary_ops.h` functors
 // under `.mlx_safe` (matching Stock's JIT `Compiled::eval_gpu`).
 
@@ -12,14 +12,6 @@
 #include "mlx/backend/metal/kernels/binary_ops.h"
 #include "mlx/backend/metal/kernels/unary.h"
 #include "mlx/backend/metal/kernels/binary.h"
-
-// nn.relu(x): maximum(x, 0)
-struct FusedRelu {
-  template <typename T>
-  T operator()(T x) thread {
-    return Maximum()(x, static_cast<T>(0.0f));
-  }
-};
 
 // nn.relu2(x): square(maximum(x, 0))
 struct FusedRelu2 {
@@ -36,14 +28,6 @@ struct FusedRelu6 {
   T operator()(T x) thread {
     T r = Maximum()(x, static_cast<T>(0.0f));
     return Minimum()(r, static_cast<T>(6.0f));
-  }
-};
-
-// nn.softplus(x): logaddexp(x, 0)
-struct FusedSoftplus {
-  template <typename T>
-  T operator()(T x) thread {
-    return LogAddExp()(x, static_cast<T>(0.0f));
   }
 };
 
@@ -198,10 +182,8 @@ template <typename T, typename T_alog>
   instantiate_extra_u1_type(opname, op, float16, float16_t)      \
   instantiate_extra_u1_type(opname, op, float32, float)
 
-instantiate_extra_u1_float(FusedRelu, FusedRelu)
 instantiate_extra_u1_float(FusedRelu2, FusedRelu2)
 instantiate_extra_u1_float(FusedRelu6, FusedRelu6)
-instantiate_extra_u1_float(FusedSoftplus, FusedSoftplus)
 instantiate_extra_u1_float(FusedLogSigmoid, FusedLogSigmoid)
 instantiate_extra_u1_float(FusedSoftsign, FusedSoftsign)
 instantiate_extra_u1_float(FusedMish, FusedMish)
@@ -227,12 +209,8 @@ instantiate_extra_u1_float(FusedHcAct, FusedHcAct)
   instantiate_kernel("g3_" #op #tname, binary_g_nd3, type, type, op, int)   \
   instantiate_kernel("g3large_" #op #tname, binary_g_nd3, type, type, op)
 
-#define instantiate_extra_b2_float(op)               \
-  instantiate_extra_b2_type(op, float16, half)       \
-  instantiate_extra_b2_type(op, float32, float)      \
-  instantiate_extra_b2_type(op, bfloat16, bfloat16_t)
-
-instantiate_extra_b2_float(FusedSwigluF32)
+instantiate_extra_b2_type(FusedSwigluF32, float16, half)
+instantiate_extra_b2_type(FusedSwigluF32, bfloat16, bfloat16_t)
 
 instantiate_kernel("compiled_gdn_g_bfloat16_bfloat16", compiled_gdn_g, bfloat16_t, bfloat16_t)
 instantiate_kernel("compiled_gdn_g_bfloat16_float32", compiled_gdn_g, bfloat16_t, float)

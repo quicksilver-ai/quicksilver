@@ -5236,8 +5236,8 @@ test "hal.KernelBundle: sourceFor precedence, preflight fail-loudly, prebuilt pr
                 .copyD2H = copyD2H,
                 .kernelCompile = kCompile,
                 .kernelCompileFc = null,
-            .kernelRegisterPrecompiled = null,
-            .kernelRuntimeCompileEntry = null,
+                .kernelRegisterPrecompiled = null,
+                .kernelRuntimeCompileEntry = null,
                 .kernelRelease = noopRel,
                 .eventCreate = evCreate,
                 .eventRelease = noopRel,
@@ -11554,8 +11554,8 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
                 .copyD2H = undefined,
                 .kernelCompile = undefined,
                 .kernelCompileFc = null,
-            .kernelRegisterPrecompiled = null,
-            .kernelRuntimeCompileEntry = null,
+                .kernelRegisterPrecompiled = null,
+                .kernelRuntimeCompileEntry = null,
                 .kernelRelease = undefined,
                 .eventCreate = undefined,
                 .eventRelease = undefined,
@@ -15460,31 +15460,40 @@ test "compile_fuse (#1351 PR 2): extra activations, hc_act, gdn_g, and gdn_g_bet
         }.make;
         const dts1 = [_]qs.DType{dt};
 
-        // relu, relu2, relu6, hard_tanh, softplus
+        // Single-op chains (relu, softplus) must NOT fuse (stock compile.cpp skips single primitives).
         {
             const n_relu = [_]cf.TapeNode{.{ .op = .maximum, .dtype = dt, .lhs = .{ .input = 0 }, .rhs = sc(dt, 0.0) }};
-            try std.testing.expectEqual(cf.ChainKind.relu, (cf.matchChain(&n_relu, 0, &dts1) orelse return error.ExpectedMatch).kind);
+            try std.testing.expectEqual(@as(?cf.MatchResult, null), cf.matchChain(&n_relu, 0, &dts1));
+
+            const n_sp = [_]cf.TapeNode{.{ .op = .logaddexp, .dtype = dt, .lhs = .{ .input = 0 }, .rhs = sc(dt, 0.0) }};
+            try std.testing.expectEqual(@as(?cf.MatchResult, null), cf.matchChain(&n_sp, 0, &dts1));
 
             const n_relu2 = [_]cf.TapeNode{
                 .{ .op = .maximum, .dtype = dt, .lhs = .{ .input = 0 }, .rhs = sc(dt, 0.0) },
                 .{ .op = .square, .dtype = dt, .lhs = .{ .node = 0 } },
             };
             try std.testing.expectEqual(cf.ChainKind.relu2, (cf.matchChain(&n_relu2, 1, &dts1) orelse return error.ExpectedMatch).kind);
+            // Swapped maximum(0, x) must not fuse (signed-zero tie-break differs).
+            var n_relu2_swap = n_relu2;
+            n_relu2_swap[0].lhs = sc(dt, 0.0);
+            n_relu2_swap[0].rhs = .{ .input = 0 };
+            try std.testing.expectEqual(@as(?cf.MatchResult, null), cf.matchChain(&n_relu2_swap, 1, &dts1));
 
             const n_relu6 = [_]cf.TapeNode{
                 .{ .op = .maximum, .dtype = dt, .lhs = .{ .input = 0 }, .rhs = sc(dt, 0.0) },
                 .{ .op = .minimum, .dtype = dt, .lhs = .{ .node = 0 }, .rhs = sc(dt, 6.0) },
             };
             try std.testing.expectEqual(cf.ChainKind.relu6, (cf.matchChain(&n_relu6, 1, &dts1) orelse return error.ExpectedMatch).kind);
+            var n_relu6_swap = n_relu6;
+            n_relu6_swap[0].lhs = sc(dt, 0.0);
+            n_relu6_swap[0].rhs = .{ .input = 0 };
+            try std.testing.expectEqual(@as(?cf.MatchResult, null), cf.matchChain(&n_relu6_swap, 1, &dts1));
 
             const n_ht = [_]cf.TapeNode{
                 .{ .op = .maximum, .dtype = dt, .lhs = .{ .input = 0 }, .rhs = sc(dt, -1.0) },
                 .{ .op = .minimum, .dtype = dt, .lhs = .{ .node = 0 }, .rhs = sc(dt, 1.0) },
             };
             try std.testing.expectEqual(cf.ChainKind.hard_tanh, (cf.matchChain(&n_ht, 1, &dts1) orelse return error.ExpectedMatch).kind);
-
-            const n_sp = [_]cf.TapeNode{.{ .op = .logaddexp, .dtype = dt, .lhs = .{ .input = 0 }, .rhs = sc(dt, 0.0) }};
-            try std.testing.expectEqual(cf.ChainKind.softplus, (cf.matchChain(&n_sp, 0, &dts1) orelse return error.ExpectedMatch).kind);
         }
 
         // log_sigmoid, softsign, mish, hardswish, celu1, hc_act

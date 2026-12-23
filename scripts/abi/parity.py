@@ -223,7 +223,7 @@ FORMS = {
     'rms_norm_mlx_nw': (1, (2, 4), (5, 6)), 'rms_norm_w32': (2, (2, 4), (5, 6)),
     'rms_norm_ext': (2, (2, 2), (0, 1, 2)),
     'compile_hc_act': (1, (2, 2), None), 'compile_hc_tail': (2, (2, 2), None),
-    'compile_gdn_g': (3, (3, 3), None), 'compile_gdn_g_beta': (4, (3, 3), (0, 1)),
+    'compile_gdn_g': (3, (3, 3), (0, 1)), 'compile_gdn_g_beta': (4, (3, 3), (0, 1, 2, 3)),
     'compile_swiglu': (2, ANY, None), 'compile_silu': (1, ANY, None), 'compile_softplus': (1, ANY, None),
     'compile_gelu': (1, ANY, None), 'compile_gelu_approx': (1, ANY, None), 'compile_gelu_fast': (1, ANY, None),
     'compile_geglu': (2, ANY, None),

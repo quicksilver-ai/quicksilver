@@ -5910,14 +5910,17 @@ static void f_compile_hc_act(const row *r) { run_compiled(r,hc_act,true,(mlx_arr
 static void f_compile_hc_tail(const row *r) {
     run_compiled(r,hc_tail,false,(mlx_array[]){signed_in(r,0),signed_in(r,1)},2,0);
 }
-// a: the row (seeds[0]); A_log, dt_bias: (heads) seeds[1], seeds[2].
+// a: the row (seeds[0]); A_log, dt_bias: (heads) seeds[1], seeds[2]. param: 0 = A_log in r->dt, 1 = A_log in f32.
 static void f_compile_gdn_g(const row *r) {
-    run_compiled(r,gdn_g,true,(mlx_array[]){signed_heads(r,1),signed_in(r,0),signed_heads(r,2)},3,0);
+    mlx_array a_log=(r->param==1)?make_with(MLX_FLOAT32,&r->dims[r->rank-1],1,r->seeds[1],signed_value):signed_heads(r,1);
+    run_compiled(r,gdn_g,true,(mlx_array[]){a_log,signed_in(r,0),signed_heads(r,2)},3,0);
 }
-// a, b: the row (seeds[0], seeds[1]); A_log, dt_bias: (heads) seeds[2], seeds[3]. param: 0 = g, 1 = beta.
+// a, b: the row (seeds[0], seeds[1]); A_log, dt_bias: (heads) seeds[2], seeds[3].
+// param: 0/1 = g/beta with A_log in r->dt; 2/3 = g/beta with A_log in f32.
 static void f_compile_gdn_g_beta(const row *r) {
     mlx_array a=signed_in(r,0),b=signed_in(r,1);
-    run_compiled(r,gdn_g_beta,true,(mlx_array[]){signed_heads(r,2),a,b,signed_heads(r,3)},4,r->param);
+    mlx_array a_log=(r->param>=2)?make_with(MLX_FLOAT32,&r->dims[r->rank-1],1,r->seeds[2],signed_value):signed_heads(r,2);
+    run_compiled(r,gdn_g_beta,true,(mlx_array[]){a_log,a,b,signed_heads(r,3)},4,r->param&1);
 }
 // gate: seeds[0], x: seeds[1].
 static void f_compile_swiglu(const row *r) {

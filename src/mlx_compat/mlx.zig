@@ -8257,6 +8257,9 @@ fn resolveGdnLayout(
     else
         return null;
 
+    // Bound head-vector ranks to `pair.a.ndim` so broadcasting never raises output rank above `a`.
+    if (al_m.ndim > pair.a.meta().ndim or pair.dt_bias.meta().ndim > pair.a.meta().ndim) return null;
+
     const total = std.math.cast(u32, pair.a.meta().elemCount()) orelse return null;
     if (total == 0) return null;
     return .{ .a = pair.a, .dt_bias = pair.dt_bias, .total = total, .heads = heads };
@@ -8352,10 +8355,8 @@ fn dispatchFusedChainInputs(ext_inputs: []const *ArrayBox, m: compile_fuse.Match
         .gelu_approx => runStockUnaryUnit(.kg_elem_mlx_compiled_act, .mlx_safe, "compiled_gelu_approx", "FusedGeluApprox", .float_only, &out_arr, arrFromBox(in0), true),
         .gelu_approx_plain => runStockUnaryUnit(.kg_elem_mlx_compiled_act, .mlx_safe, "compiled_gelu_approx_plain", "FusedGeluApproxPlain", .float_only, &out_arr, arrFromBox(in0), true),
         .gelu_fast_approx => runStockUnaryUnit(.kg_elem_mlx_compiled_act, .mlx_safe, "compiled_gelu_fast_approx", "FusedGeluFastApprox", .float_only, &out_arr, arrFromBox(in0), true),
-        .relu => runStockUnaryUnit(.kg_elem_mlx_compiled_extra, .mlx_safe, "compiled_relu", "FusedRelu", .float_only, &out_arr, arrFromBox(in0), true),
         .relu2 => runStockUnaryUnit(.kg_elem_mlx_compiled_extra, .mlx_safe, "compiled_relu2", "FusedRelu2", .float_only, &out_arr, arrFromBox(in0), true),
         .relu6 => runStockUnaryUnit(.kg_elem_mlx_compiled_extra, .mlx_safe, "compiled_relu6", "FusedRelu6", .float_only, &out_arr, arrFromBox(in0), true),
-        .softplus => runStockUnaryUnit(.kg_elem_mlx_compiled_extra, .mlx_safe, "compiled_softplus", "FusedSoftplus", .float_only, &out_arr, arrFromBox(in0), true),
         .log_sigmoid => runStockUnaryUnit(.kg_elem_mlx_compiled_extra, .mlx_safe, "compiled_log_sigmoid", "FusedLogSigmoid", .float_only, &out_arr, arrFromBox(in0), true),
         .softsign => runStockUnaryUnit(.kg_elem_mlx_compiled_extra, .mlx_safe, "compiled_softsign", "FusedSoftsign", .float_only, &out_arr, arrFromBox(in0), true),
         .mish => runStockUnaryUnit(.kg_elem_mlx_compiled_extra, .mlx_safe, "compiled_mish", "FusedMish", .float_only, &out_arr, arrFromBox(in0), true),
@@ -8396,7 +8397,9 @@ fn assignOutVecBoxes(res: *mlx_vector_array, boxes: []const *ArrayBox) c_int {
     return 0;
 }
 
-fn executeCachedPlan(plan: *const CachedCompilePlan, in_boxes: []const *ArrayBox, res: *mlx_vector_array) c_int {
+/// Returns `null` when a cached fused dispatch refuses the call's input layout (e.g. a transposed
+/// tensor with the same shape), signalling the caller to fall back to the trace/eager path.
+fn executeCachedPlan(plan: *const CachedCompilePlan, in_boxes: []const *ArrayBox, res: *mlx_vector_array) ?c_int {
     var resolved_ext: [compile_fuse.MAX_TAPE_INPUTS]*ArrayBox = undefined;
     for (0..plan.ext_len) |i| {
         resolved_ext[i] = switch (plan.ext_sources[i]) {
@@ -8407,13 +8410,13 @@ fn executeCachedPlan(plan: *const CachedCompilePlan, in_boxes: []const *ArrayBox
 
     switch (plan.kind) {
         .fused_one => |m| {
-            const out_box = dispatchFusedChainInputs(resolved_ext[0..plan.ext_len], m) catch return -1;
+            const out_box = dispatchFusedChainInputs(resolved_ext[0..plan.ext_len], m) catch return null;
             defer out_box.release();
             compile_fuse.recordFused(m.kind);
             return assignOutVecBoxes(res, &.{out_box});
         },
         .fused_two => |ft| {
-            const out_boxes = dispatchFusedGdnGBetaInputs(resolved_ext[0..plan.ext_len], ft.match) catch return -1;
+            const out_boxes = dispatchFusedGdnGBetaInputs(resolved_ext[0..plan.ext_len], ft.match) catch return null;
             defer {
                 out_boxes[0].release();
                 out_boxes[1].release();
@@ -8902,7 +8905,9 @@ pub fn mlx_closure_apply(res: *mlx_vector_array, cls: mlx_closure, input: mlx_ve
     // Trace-once fast path: reuse cached plan without re-invoking the user closure.
     if (maybe_key) |key| {
         if (cb.lookupPlan(key)) |plan| {
-            return executeCachedPlan(plan, in_boxes[0..n_in], res);
+            if (executeCachedPlan(plan, in_boxes[0..n_in], res)) |cached_rc| {
+                return cached_rc;
+            }
         }
     }
 
