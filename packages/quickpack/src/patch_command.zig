@@ -7,6 +7,7 @@ const manifest = @import("manifest.zig");
 const patcher = @import("patcher.zig");
 const patchsrc = @import("patchsrc.zig");
 const fetcher = @import("fetcher.zig");
+const receipt_mod = @import("receipt.zig");
 const store = @import("store.zig");
 const target_context = @import("target_context.zig");
 const eq = std.mem.eql;
@@ -66,7 +67,13 @@ fn capture(
             return error.IoFailed;
         },
     };
-    var digest_out = try fetcher.verifyLockedDigest(a, pkg, entry, sec.key);
+    var rec = receipt_mod.Receipt.readOptionalFromStoreFd(a, st.fd) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.PathEscape => return error.InvalidPath,
+        else => return error.ModifiedInstallation,
+    };
+    defer rec.deinit();
+    var digest_out = try fetcher.verifyLockedDigest(a, pkg, entry, sec.key, &rec);
     defer digest_out.deinit(a);
     switch (digest_out) {
         .match => {},

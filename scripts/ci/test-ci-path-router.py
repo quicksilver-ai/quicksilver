@@ -242,7 +242,25 @@ class CiPathRouterTests(unittest.TestCase):
                 "seed-mlx-wheel": "RES_SEED",
                 "macos-cpu": "RES_CPU",
                 "macos-gpu": "RES_GPU",
+                "route-package-graph": "RES_ROUTE_PKG",
+                "package-graph": "RES_PKG_GRAPH",
             },
+        )
+        macos_body = extract_job_block("build-and-test-macos")
+        self.assertRegex(
+            macos_body,
+            r"(?m)^\s+needs:\s*\[[^\]]*\bpr-fast-gate\b[^\]]*\]",
+            "build-and-test-macos needs: missing pr-fast-gate",
+        )
+        self.assertRegex(
+            macos_body,
+            r"(?m)^\s+RES_FAST_GATE:\s*\$\{\{\s*needs\.pr-fast-gate\.result\s*\}\}\s*$",
+            "build-and-test-macos env missing RES_FAST_GATE: ${{ needs.pr-fast-gate.result }}",
+        )
+        self.assertRegex(
+            macos_body,
+            r"(?m)^\s+RUN_E_CHECKS:\s*\$\{\{\s*needs\.pr-fast-gate\.outputs\.run_e_checks\s*\}\}\s*$",
+            "build-and-test-macos env missing RUN_E_CHECKS: ${{ needs.pr-fast-gate.outputs.run_e_checks }}",
         )
         linux_script = assert_aggregator_wiring(
             "fsopen-linux",
@@ -272,23 +290,71 @@ class CiPathRouterTests(unittest.TestCase):
             "RES_SEED": "success",
             "RES_CPU": "success",
             "RES_GPU": "success",
+            "RES_FAST_GATE": "success",
+            "RUN_E_CHECKS": "true",
+            "RES_ROUTE_PKG": "success",
+            "RES_PKG_GRAPH": "success",
+        }
+        pr_skip_pkg_mac = {
+            **base_mac,
+            "RUN_E_CHECKS": "false",
+            "RES_ROUTE_PKG": "skipped",
+            "RES_PKG_GRAPH": "skipped",
         }
         docs_mac = {
-            **base_mac,
+            **pr_skip_pkg_mac,
             "RUN_BUILDS": "false",
             "RES_ROUTE": "skipped",
             "RES_SEED": "skipped",
             "RES_CPU": "skipped",
             "RES_GPU": "skipped",
         }
+        push_mac = {
+            **base_mac,
+            "EVENT_NAME": "push",
+            "RES_FAST_GATE": "skipped",
+            "RUN_E_CHECKS": "",
+        }
+        merge_group_mac = {**push_mac, "EVENT_NAME": "merge_group"}
+
+        # Happy paths: PR with package-graph run, PR with package-graph skip, docs-only PR, push, merge_group.
         self.assertEqual(run_agg(macos_script, base_mac), 0)
+        self.assertEqual(run_agg(macos_script, pr_skip_pkg_mac), 0)
         self.assertEqual(run_agg(macos_script, docs_mac), 0)
+        self.assertEqual(run_agg(macos_script, push_mac), 0)
+        self.assertEqual(run_agg(macos_script, merge_group_mac), 0)
+
+        # ci-plan / macOS build parts fail-closed checks.
         self.assertNotEqual(run_agg(macos_script, {**docs_mac, "EVENT_NAME": "push"}), 0)
         self.assertNotEqual(run_agg(macos_script, {**docs_mac, "RES_PLAN": "failure"}), 0)
         self.assertNotEqual(run_agg(macos_script, {**base_mac, "RUN_BUILDS": ""}), 0)
         for bad in ("failure", "cancelled", "skipped", ""):
             self.assertNotEqual(run_agg(macos_script, {**base_mac, "RES_CPU": bad}), 0)
-        self.assertNotEqual(run_agg(macos_script, {**docs_mac, "RES_GPU": "failure"}), 0)
+        for bad in ("failure", "cancelled", "success", ""):
+            self.assertNotEqual(run_agg(macos_script, {**docs_mac, "RES_GPU": bad}), 0)
+
+        # pr-fast-gate fail-closed checks (PR must succeed; non-PR must be skipped).
+        for bad in ("failure", "cancelled", "skipped", ""):
+            self.assertNotEqual(run_agg(macos_script, {**base_mac, "RES_FAST_GATE": bad}), 0)
+            self.assertNotEqual(run_agg(macos_script, {**docs_mac, "RES_FAST_GATE": bad}), 0)
+        for bad in ("", "maybe"):
+            self.assertNotEqual(run_agg(macos_script, {**base_mac, "RUN_E_CHECKS": bad}), 0)
+        for bad in ("failure", "cancelled", "success", ""):
+            self.assertNotEqual(run_agg(macos_script, {**push_mac, "RES_FAST_GATE": bad}), 0)
+
+        # route-package-graph & package-graph fail-closed checks:
+        # - trigger=run (PR RUN_E_CHECKS=true, push, merge_group): only `success` passes.
+        for bad in ("failure", "cancelled", "skipped", ""):
+            self.assertNotEqual(run_agg(macos_script, {**base_mac, "RES_ROUTE_PKG": bad}), 0)
+            self.assertNotEqual(run_agg(macos_script, {**base_mac, "RES_PKG_GRAPH": bad}), 0)
+            self.assertNotEqual(run_agg(macos_script, {**push_mac, "RES_ROUTE_PKG": bad}), 0)
+            self.assertNotEqual(run_agg(macos_script, {**push_mac, "RES_PKG_GRAPH": bad}), 0)
+            self.assertNotEqual(run_agg(macos_script, {**merge_group_mac, "RES_PKG_GRAPH": bad}), 0)
+        # - trigger=skip (PR RUN_E_CHECKS=false): only `skipped` passes (red, cancelled, missing, or unexpected success fail).
+        for bad in ("failure", "cancelled", "success", ""):
+            self.assertNotEqual(run_agg(macos_script, {**pr_skip_pkg_mac, "RES_ROUTE_PKG": bad}), 0)
+            self.assertNotEqual(run_agg(macos_script, {**pr_skip_pkg_mac, "RES_PKG_GRAPH": bad}), 0)
+            self.assertNotEqual(run_agg(macos_script, {**docs_mac, "RES_PKG_GRAPH": bad}), 0)
 
         base_lin = {
             "EVENT_NAME": "pull_request",

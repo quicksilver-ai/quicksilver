@@ -3025,6 +3025,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         var fail_commit: bool = false;
         var fail_wait: bool = false;
         var event_counter: usize = 0;
+        var buf_counter: usize = 0;
 
         fn deviceInitDefault(_: qs.backend.BackendConfig, _: *qs.DeviceInfo) qs.Error!*anyopaque {
             return @ptrFromInt(0x3000);
@@ -3035,7 +3036,8 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         }
         fn streamRelease(_: *anyopaque) void {}
         fn bufferAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
-            return .{ .raw = @ptrFromInt(0x1000), .host_ptr = null, .len = len, .domain = domain };
+            buf_counter += 1;
+            return .{ .raw = @ptrFromInt(0x10000 + buf_counter * 0x10000), .host_ptr = null, .len = len, .domain = domain };
         }
         fn bufferWrapHostNoCopy(_: *anyopaque, _: *anyopaque, _: usize) qs.Error!*anyopaque {
             return @ptrFromInt(0x1100);
@@ -3194,20 +3196,24 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
 
     var prof_sched: qs.quickdevice.DeviceProfile = .{};
     defer prof_sched.deinit(std.testing.allocator);
+    try prof_sched.setField(std.testing.allocator, .os, .macos, .host);
+    try prof_sched.setField(std.testing.allocator, .unified_memory, true, .host);
     try prof_sched.setField(std.testing.allocator, .page_size, 16384, .host);
     try prof_sched.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof_sched.setField(std.testing.allocator, .total_memory_bytes, 64 * 1024 * 1024, .host);
     try prof_sched.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
     const facts_sched = try qs.device_facts.initForTest(&prof_sched);
     defer qs.device_facts.deinitForTest(facts_sched);
-    const dev: qs.Device = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000), .info = .{}, .env = try qs.config.snapshot(), .facts = facts_sched };
     const alloc = std.testing.allocator;
+    var ctx = try qs.Context.initForTest(alloc, &Mock.vtable, facts_sched);
+    defer ctx.deinit();
 
     // 1. Corrected L3 vertical slice: acquire -> double-acquire rejected -> abort -> acquire ->
     //    commit -> overlapped acquire -> commit -> wait/retire both slots.
     {
         var rec: Recorder = .{ .alloc = alloc };
         defer rec.buf.deinit(alloc);
-        var sched = try qs.ext.DoubleBufferedScheduler.initWithHoldContext(dev, 16384, qs.lifecycle.hold.fallbackContext());
+        var sched = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx, 16384);
         defer sched.deinit();
         const sink: qs.ext.DoubleBufferedScheduler.TraceSink = .{ .ctx = @ptrCast(&rec), .recordFn = Recorder.record };
         sched.trace_sink = &sink;
@@ -3222,7 +3228,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         // Second acquisition before commit/abort MUST be rejected (prevents duplicate signal_value).
         try std.testing.expectError(qs.Error.UnsupportedOperation, sched.beginRound());
         // Reset while recording MUST be rejected.
-        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.resetTimeline(dev));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.resetTimeline(ctx.dev));
 
         // Abort releases reservation without advancing committed_timeline.
         try sched.abortRound(t0);
@@ -3235,29 +3241,28 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         try std.testing.expectEqual(@as(u64, 0), t1.wait_value);
         try std.testing.expectEqual(@as(u64, 1), t1.signal_value);
 
-        const mock_stream: qs.Stream = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000) };
-
         // Stale aborted ticket t0 MUST be rejected.
-        var cb_stale = try qs.CommandBuffer.begin(mock_stream, false);
-        defer cb_stale.release();
-        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t0, &cb_stale));
-        try std.testing.expect(cb_stale.raw != null);
+        var step_stale = try qs.llm.Step.begin(&ctx, t1.arena);
+        defer step_stale.deinit();
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t0, &step_stale));
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, .encoding), step_stale.phase());
+        try step_stale.finish();
 
         // Commit slot 1 -> committed_timeline advances to 1.
-        var cb1 = try qs.CommandBuffer.begin(mock_stream, false);
-        errdefer cb1.release();
-        try sched.submitAsync(t1, &cb1);
-        try std.testing.expect(cb1.raw == null);
-        try std.testing.expect(!cb1.handle.isValid());
-        // R2-5 test 2a: errdefer release() on moved-from copy is a no-op; scheduler's in-flight CB stays committed.
-        cb1.release();
+        var step1 = try qs.llm.Step.begin(&ctx, t1.arena);
+        defer step1.deinit();
+        try sched.submitAsync(t1, &step1);
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, null), step1.phase());
+        // R2-5 test 2a: defer deinit() on moved-from Step is a no-op; scheduler's in-flight Step stays committed.
+        step1.deinit();
         try std.testing.expectEqual(qs.encoder.Phase.committed, sched.inflight[1].?.phase().?);
         try std.testing.expectEqual(@as(u64, 1), sched.committed_timeline);
 
         // Double commit of t1 MUST be rejected.
-        var cb_dup = try qs.CommandBuffer.begin(mock_stream, false);
-        defer cb_dup.release();
-        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t1, &cb_dup));
+        var step_dup = try qs.llm.Step.begin(&ctx, t1.arena);
+        defer step_dup.deinit();
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t1, &step_dup));
+        try step_dup.finish();
 
         // Overlapped acquisition on slot 0 while slot 1 is still in flight.
         const t2 = try sched.beginRound();
@@ -3269,18 +3274,19 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         // Forged repeated signal_value=1 MUST be rejected.
         var forged = t2;
         forged.signal_value = 1;
-        var cb_forged = try qs.CommandBuffer.begin(mock_stream, false);
-        defer cb_forged.release();
-        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(forged, &cb_forged));
+        var step_forged = try qs.llm.Step.begin(&ctx, t2.arena);
+        defer step_forged.deinit();
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(forged, &step_forged));
+        try step_forged.finish();
 
         // Commit slot 0 -> committed_timeline advances to 2.
-        var cb2 = try qs.CommandBuffer.begin(mock_stream, false);
-        errdefer cb2.release();
-        try sched.submitAsync(t2, &cb2);
+        var step2 = try qs.llm.Step.beginWithWait(&ctx, t2.arena, t2.event, t2.wait_value);
+        defer step2.deinit();
+        try sched.submitAsync(t2, &step2);
         try std.testing.expectEqual(@as(u64, 2), sched.committed_timeline);
 
         // Reset while in-flight MUST be rejected.
-        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.resetTimeline(dev));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.resetTimeline(ctx.dev));
 
         _ = try sched.waitSlot(1);
         _ = try sched.waitSlot(0);
@@ -3304,35 +3310,34 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
     {
         var rec: Recorder = .{ .alloc = alloc };
         defer rec.buf.deinit(alloc);
-        var sched = try qs.ext.DoubleBufferedScheduler.initWithHoldContext(dev, 16384, qs.lifecycle.hold.fallbackContext());
+        var sched = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx, 16384);
         defer sched.deinit();
         const sink: qs.ext.DoubleBufferedScheduler.TraceSink = .{ .ctx = @ptrCast(&rec), .recordFn = Recorder.record };
         sched.trace_sink = &sink;
         defer sched.trace_sink = null;
 
-        const mock_stream: qs.Stream = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000) };
         const old_ev_raw = sched.event.raw;
         const t0 = try sched.beginRound();
-        var cb0 = try qs.CommandBuffer.begin(mock_stream, false);
-        errdefer cb0.release();
+        var step0 = try qs.llm.Step.begin(&ctx, t0.arena);
+        defer step0.deinit();
         Mock.fail_wait = true;
         defer Mock.fail_wait = false;
-        try sched.submitAsync(t0, &cb0);
+        try sched.submitAsync(t0, &step0);
 
         try std.testing.expectError(qs.Error.CommandBufferExecutionFailed, sched.waitSlot(0));
         try std.testing.expect(sched.poisoned);
         try std.testing.expectError(qs.Error.UnsupportedOperation, sched.beginRound());
 
         Mock.fail_wait = false;
-        try sched.resetTimeline(dev);
+        try sched.resetTimeline(ctx.dev);
         try std.testing.expect(!sched.poisoned);
         try std.testing.expectEqual(@as(u64, 0), sched.committed_timeline);
         try std.testing.expect(sched.event.raw != old_ev_raw);
 
         const t1 = try sched.beginRound();
-        var cb1 = try qs.CommandBuffer.begin(mock_stream, false);
-        errdefer cb1.release();
-        try sched.submitAsync(t1, &cb1);
+        var step1 = try qs.llm.Step.begin(&ctx, t1.arena);
+        defer step1.deinit();
+        try sched.submitAsync(t1, &step1);
 
         const expected_recovery =
             "acquire\t0\t1\t0\t1\tnone\n" ++
@@ -3348,47 +3353,61 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
 
     // 3. u64 timeline overflow MUST reject acquisition without wrapping.
     {
-        var sched = try qs.ext.DoubleBufferedScheduler.initWithHoldContext(dev, 16384, qs.lifecycle.hold.fallbackContext());
+        var sched = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx, 16384);
         defer sched.deinit();
         sched.committed_timeline = std.math.maxInt(u64);
         try std.testing.expectError(qs.Error.UnsupportedOperation, sched.beginRound());
     }
 
-    // 4. K20 (#409): submitAsync MUST refuse a command buffer holding the other slot's scratch arena
+    // 4. K20 (#409): submitAsync MUST refuse a Step bound to or holding the other slot's scratch arena
     //    or a forged ticket.arena pointer without mutating scheduler state; the ticket's own arena succeeds.
     {
-        var sched = try qs.ext.DoubleBufferedScheduler.initWithHoldContext(dev, 16384, qs.lifecycle.hold.fallbackContext());
+        var sched = try qs.ext.DoubleBufferedScheduler.initWithContext(&ctx, 16384);
         defer sched.deinit();
-        const mock_stream: qs.Stream = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000) };
 
         const t0 = try sched.beginRound();
         try std.testing.expectEqual(@as(u1, 0), t0.slot);
         try std.testing.expectEqual(&sched.arenas[0], t0.arena);
 
-        // Command buffer holding the OTHER slot's scratch arena (`arenas[1]`) MUST be refused at submitAsync.
-        var cb_wrong = try qs.CommandBuffer.begin(mock_stream, false);
-        defer cb_wrong.release();
-        try cb_wrong.addHold(sched.arenas[1].ownerHold().?);
-        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t0, &cb_wrong));
-        try std.testing.expect(cb_wrong.raw != null);
+        // Step bound to the OTHER slot's scratch arena (`arenas[1]`) MUST be refused at submitAsync.
+        var step_wrong = try qs.llm.Step.begin(&ctx, &sched.arenas[1]);
+        defer step_wrong.deinit();
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t0, &step_wrong));
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, .encoding), step_wrong.phase());
         try std.testing.expectEqual(@as(?u1, 0), sched.recording_slot);
         try std.testing.expectEqual(@as(u64, 0), sched.committed_timeline);
         try std.testing.expect(sched.inflight[0] == null);
+        try step_wrong.finish();
+
+        // K20 cross-slot hold: Step begun on `t0.arena` (`arenas[0]`) that reads a tensor allocated
+        // in `arenas[1]` passes `step.scratch == t0.arena` and MUST be refused by `step.hasHold(other_hold)`.
+        const x_other = try sched.arenas[1].allocTensor(&.{ 1, 8 }, .bfloat16);
+        var step_cross = try qs.llm.Step.begin(&ctx, t0.arena);
+        defer step_cross.deinit();
+        _ = try step_cross.rmsNorm(x_other, null, 1e-6);
+        try std.testing.expect(step_cross.hasHold(sched.arenas[1].ownerHold().?));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t0, &step_cross));
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, .encoding), step_cross.phase());
+        try std.testing.expectEqual(@as(?u1, 0), sched.recording_slot);
+        try std.testing.expectEqual(@as(u64, 0), sched.committed_timeline);
+        try std.testing.expect(sched.inflight[0] == null);
+        try step_cross.finish();
+        try t0.arena.reset();
+        try sched.arenas[1].reset();
 
         // Forged ticket.arena pointing to the other slot's arena MUST be refused by both abortRound and submitAsync.
         var t0_forged = t0;
         t0_forged.arena = &sched.arenas[1];
         try std.testing.expectError(qs.Error.UnsupportedOperation, sched.abortRound(t0_forged));
 
-        var cb_ok = try qs.CommandBuffer.begin(mock_stream, false);
-        errdefer cb_ok.release();
-        try cb_ok.addHold(t0.arena.ownerHold().?);
-        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t0_forged, &cb_ok));
-        try std.testing.expect(cb_ok.raw != null);
+        var step_ok = try qs.llm.Step.begin(&ctx, t0.arena);
+        defer step_ok.deinit();
+        try std.testing.expectError(qs.Error.UnsupportedOperation, sched.submitAsync(t0_forged, &step_ok));
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, .encoding), step_ok.phase());
 
-        // Submitting cb_ok with the valid ticket (holding only t0.arena) succeeds cleanly.
-        try sched.submitAsync(t0, &cb_ok);
-        try std.testing.expect(cb_ok.raw == null);
+        // Submitting step_ok with the valid ticket (holding only t0.arena) succeeds cleanly.
+        try sched.submitAsync(t0, &step_ok);
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, null), step_ok.phase());
         try std.testing.expectEqual(@as(u64, 1), sched.committed_timeline);
         _ = try sched.waitSlot(0);
     }
@@ -6015,13 +6034,13 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         const used_before = scratch.used();
 
         var step = try qs.llm.Step.begin(&ctx, &scratch);
-        try std.testing.expectEqual(qs.encoder.Phase.encoding, step.cmd.phase().?);
+        try std.testing.expectEqual(qs.encoder.Phase.encoding, step.phase().?);
         try std.testing.expectError(qs.Error.CommandBufferExecutionFailed, step.wait());
         _ = try scratch.allocTensor(&.{8}, .float32);
         try std.testing.expect(scratch.used() > used_before);
 
         try step.submit();
-        try std.testing.expectEqual(qs.encoder.Phase.committed, step.cmd.phase().?);
+        try std.testing.expectEqual(qs.encoder.Phase.committed, step.phase().?);
         try std.testing.expectError(qs.Error.CommandBufferCommitFailed, step.submit());
         try std.testing.expectError(qs.Error.EncoderBeginFailed, step.view(dummy_tensor, &.{4}));
         _ = try step.wait();
@@ -7713,7 +7732,7 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
         _ = try step.add(x, r);
         Mock.fail_next_compile = true;
         try std.testing.expectError(qs.Error.PipelineCompileFailed, step.flushPending());
-        try std.testing.expect(step.cmd.phase() == null);
+        try std.testing.expect(step.phase() == null);
     }
 
     // 10. Layer 1 `Step.map`: single-owner fail-closed semantics + R6 shape validation on `.mul`/`.silu_mul`.
@@ -7820,18 +7839,22 @@ test "llm preflight: frozen KernelRegistry and DeviceProfile drive Metal, CUDA, 
             .{ .layer = 2, .op = .grouped_linear, .weight_format = .bf16_nt },
         }),
     );
-    // #409 step 1: paged launchers are test-only until a Ledger GPU pool backs them,
-    // so Metal preflight must refuse .paged_kv on .attention and .append_kv.
+    // #225 Lane A: Ledger-backed KvPool + Step paged KV is live on Metal,
+    // so Metal preflight accepts .paged_kv on .attention and .append_kv.
     for ([_]qs.MathOrder{ .mlx, .fast_lossless }) |ord| {
         for ([_]llm.Op{ .attention, .append_kv }) |kv_op| {
-            const paged_err = (try llm.preflightWithDeviceProfile(reg, &metal_profile, .metal, ord, &.{
-                .{ .layer = 1, .op = kv_op, .state_mode = .paged_kv },
-            })) orelse return error.TestUnexpectedResult;
-            try std.testing.expectEqual(llm.PreflightReason.unsupported_state_mode, paged_err.reason);
-            const direct_err = llm.preflight(.metal, ord, &.{
-                .{ .layer = 1, .op = kv_op, .state_mode = .paged_kv },
-            }) orelse return error.TestUnexpectedResult;
-            try std.testing.expectEqual(llm.PreflightReason.unsupported_state_mode, direct_err.reason);
+            try std.testing.expectEqual(
+                @as(?llm.PreflightError, null),
+                try llm.preflightWithDeviceProfile(reg, &metal_profile, .metal, ord, &.{
+                    .{ .layer = 1, .op = kv_op, .state_mode = .paged_kv },
+                }),
+            );
+            try std.testing.expectEqual(
+                @as(?llm.PreflightError, null),
+                llm.preflight(.metal, ord, &.{
+                    .{ .layer = 1, .op = kv_op, .state_mode = .paged_kv },
+                }),
+            );
         }
     }
     const metal_dt = (try llm.preflightWithDeviceProfile(reg, &metal_profile, .metal, .fast_lossless, &.{
@@ -8220,7 +8243,6 @@ test "llm preflight: exhaustive 19,968-tuple comparison against legacy preflight
     var total: usize = 0;
     var diff_a_count: usize = 0;
     var diff_b_count: usize = 0;
-    var diff_c_count: usize = 0;
     var newly_accepted: usize = 0;
     var unexpected_diff: usize = 0;
 
@@ -8275,20 +8297,6 @@ test "llm preflight: exhaustive 19,968-tuple comparison against legacy preflight
                                 continue;
                             }
 
-                            // Diff (c): #409 step 1 dropped .paged_kv from built-in Metal .attention/.append_kv
-                            // because the raw paged launchers are test-only until a Ledger GPU pool backs them.
-                            const is_diff_c = be == .metal and
-                                (op == .attention or op == .append_kv) and
-                                dt == .bfloat16 and
-                                wf == null and
-                                sm == .paged_kv and
-                                old_r == null and
-                                new_r == .unsupported_state_mode;
-                            if (is_diff_c) {
-                                diff_c_count += 1;
-                                continue;
-                            }
-
                             unexpected_diff += 1;
                         }
                     }
@@ -8304,8 +8312,6 @@ test "llm preflight: exhaustive 19,968-tuple comparison against legacy preflight
     try std.testing.expectEqual(@as(usize, 6), diff_a_count);
     // Diff (b): 11 unimplemented CUDA ops * 12 dtypes * 4 weight_formats * 4 state_modes = 2112 tuples.
     try std.testing.expectEqual(@as(usize, 2112), diff_b_count);
-    // Diff (c): 2 Metal KV ops (.attention, .append_kv) * 2 math orders * 1 dtype (bf16) * 1 wf (null) * 1 sm (.paged_kv) = 4 tuples.
-    try std.testing.expectEqual(@as(usize, 4), diff_c_count);
 }
 
 test "llm preflight: every capability_only built-in is a subset of its launcher OpContract (or named unmigrated ops.* exception)" {
@@ -8384,22 +8390,24 @@ test "llm preflight: every capability_only built-in is a subset of its launcher 
                         try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
                     },
                     .attention => {
-                        // Two public launchers on Metal (#409 step 1 moved pagedGqaAttentionForTest to test-only):
-                        // 1. Migrated dense GQA launcher `ext.llm.denseGqaAttention` (`dense_gqa_attn_contract`).
-                        // 2. Named unmigrated launcher exception: `ops.sdpa` (unmigrated in src/ops.zig; bfloat16).
+                        // Public Metal attention paths (#225 Lane A):
+                        // 1. Dense GQA launcher `ext.llm.denseGqaAttention` (`dense_gqa_attn_contract`).
+                        // 2. Named unmigrated launcher exception: `ops.sdpa` (bfloat16).
+                        // 3. Ledger-backed paged GQA attention via `qs.kv.KvPool` + `Step.pagedAttention` (`src/kv/kernels.zig`).
                         try std.testing.expect(ext_llm.dense_gqa_attn_contract.kernels.get(.metal).len > 0);
                         try expectSubset(caps.dtypes, ext_llm.dense_gqa_attn_contract.args.get(.q).dtypes);
-                        // State modes: dense/contiguous KV only; paged_kv (test-only) and recurrent are forbidden.
-                        const allowed_sm = llm.stateModeBit(.none) | llm.stateModeBit(.contiguous_kv);
+                        // State modes: dense, contiguous KV, and Ledger-backed paged KV; recurrent is forbidden.
+                        const allowed_sm = llm.stateModeBit(.none) | llm.stateModeBit(.contiguous_kv) | llm.stateModeBit(.paged_kv);
                         try std.testing.expectEqual(@as(u8, 0), caps.state_modes_mask & ~allowed_sm);
                     },
                     .append_kv => {
-                        // One public launcher on Metal (#409 step 1 moved ropePagedKvAppendForTest to test-only):
-                        // Contiguous KV launcher `ops.kvAppendPairBf16` (`kv_append_pair_contract`).
+                        // Public Metal KV append paths (#225 Lane A):
+                        // 1. Contiguous KV launcher `ops.kvAppendPairBf16` (`kv_append_pair_contract`).
+                        // 2. Ledger-backed paged KV append via `qs.kv.KvPool` + `Step.{pagedAppend,ropePagedAppend}` (`src/kv/kernels.zig`).
                         try std.testing.expect(ops_mod.kv_append_pair_contract.kernels.get(.fused).len > 0);
                         try std.testing.expect(ops_mod.kv_append_pair_contract.kernels.get(.split).len > 0);
                         try expectSubset(caps.dtypes, ops_mod.kv_append_pair_contract.args.get(.k_src).dtypes);
-                        const allowed_sm = llm.stateModeBit(.none) | llm.stateModeBit(.contiguous_kv);
+                        const allowed_sm = llm.stateModeBit(.none) | llm.stateModeBit(.contiguous_kv) | llm.stateModeBit(.paged_kv);
                         try std.testing.expectEqual(@as(u8, 0), caps.state_modes_mask & ~allowed_sm);
                     },
                     .top_k => {
@@ -8925,7 +8933,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     }
     try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_where_u8").?.modes[0]);
     try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_take_axis_u8").?.modes[0]);
-    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_elem_rope_bf16").?.modes[0]);
+    try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_conv1d_f32").?.modes[0]);
     try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_unary_bf16").?.modes[0]);
     try std.testing.expectEqual(mu.MathMode.precise, mu.elemUnitFor("qs_copy_into_slice_u8").?.modes[0]);
     try std.testing.expect(mu.elemUnitFor("qs_nonexistent_elem_entry") == null);
@@ -13117,13 +13125,142 @@ test "stock_route (#579): bf16 affine quantized_matmul takes stock's kernels at 
     // Every other route of dispatch_qmm_t stays on the existing path.
     var calls: [6]sr.QmmCall = @splat(base);
     calls[0].m = 0;
-    calls[1].bits = 4; // mlx_nax_qmm.zig owns b4 and b2 at group 64
+    calls[1].bits = 4; // many-row b4 matrices stay on legacy cascade until PR B
     calls[2].group_size = 32;
     calls[3].transpose = false;
     calls[4].m = 1; // qmv_quad (bf16 stays legacy_fallback)
     calls[4].k = 128;
     calls[5].bits = 6; // 6-bit matrices
     for (calls) |call| try std.testing.expect(sr.routeQmm(call) == .legacy_fallback);
+}
+
+test "stock_route (#1360): bf16 4-bit and 2-bit single-row decode + 1-to-1 MLX decision/mapping split" {
+    const sr = qs.mlx.stock_route;
+    const base: sr.QmmCall = .{
+        .mode = .affine,
+        .dtype = .bfloat16,
+        .bits = 4,
+        .group_size = 64,
+        .transpose = true,
+        .m = 1,
+        .n = 2048,
+        .k = 2048,
+        .x_offset = 0,
+        .w_offset = 0,
+        .supports_nax = true,
+        .arch_gen = 17,
+        .arch_size = 's',
+        .gpu_cores = 40,
+    };
+
+    // 1. Single-row bf16 4-bit and 2-bit decode (gs=64): qmv_fast (pr=0, pr=1) and qmv (K % 512 != 0),
+    //    including unaligned w_offset (4B) and x_offset (2B), on both NAX and non-NAX GPUs.
+    for ([_]struct {
+        bits: u32,
+        n: u32,
+        k: u32,
+        x_off: usize = 0,
+        w_off: usize = 0,
+        supports_nax: bool = true,
+        arch_gen: u32 = 17,
+        arch_size: u8 = 's',
+        choice: sr.MlxQmmChoice,
+        name: []const u8,
+    }{
+        .{ .bits = 4, .n = 2048, .k = 2048, .choice = .{ .qmv_fast = .{ .partial_rows = false } }, .name = "affine_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4" },
+        .{ .bits = 4, .n = 10240, .k = 2560, .choice = .{ .qmv_fast = .{ .partial_rows = false } }, .name = "affine_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4" },
+        .{ .bits = 4, .n = 1003, .k = 2048, .choice = .{ .qmv_fast = .{ .partial_rows = true } }, .name = "affine_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_1_r_4" },
+        .{ .bits = 4, .n = 35, .k = 2048, .w_off = 4, .x_off = 2, .choice = .{ .qmv_fast = .{ .partial_rows = true } }, .name = "affine_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_1_r_4" },
+        .{ .bits = 4, .n = 2048, .k = 2112, .choice = .qmv, .name = "affine_qmv_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4" },
+        .{ .bits = 4, .n = 1003, .k = 2112, .w_off = 4, .x_off = 2, .choice = .qmv, .name = "affine_qmv_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4" },
+        .{ .bits = 2, .n = 2048, .k = 2048, .choice = .{ .qmv_fast = .{ .partial_rows = false } }, .name = "affine_qmv_fast_bfloat16_t_gs_64_b_2_hgs_0_batch_0_pr_0_r_4" },
+        .{ .bits = 2, .n = 1003, .k = 2048, .w_off = 4, .choice = .{ .qmv_fast = .{ .partial_rows = true } }, .name = "affine_qmv_fast_bfloat16_t_gs_64_b_2_hgs_0_batch_0_pr_1_r_4" },
+        .{ .bits = 2, .n = 2048, .k = 2112, .choice = .qmv, .name = "affine_qmv_bfloat16_t_gs_64_b_2_hgs_0_batch_0_pr_0_r_4" },
+        .{ .bits = 2, .n = 35, .k = 2112, .supports_nax = false, .arch_gen = 14, .arch_size = 'g', .choice = .qmv, .name = "affine_qmv_bfloat16_t_gs_64_b_2_hgs_0_batch_0_pr_0_r_4" },
+        .{ .bits = 4, .n = 2048, .k = 2048, .supports_nax = false, .arch_gen = 16, .arch_size = 'g', .w_off = 4, .choice = .{ .qmv_fast = .{ .partial_rows = false } }, .name = "affine_qmv_fast_bfloat16_t_gs_64_b_4_hgs_0_batch_0_pr_0_r_4" },
+    }) |c| {
+        var call = base;
+        call.bits = c.bits;
+        call.n = c.n;
+        call.k = c.k;
+        call.x_offset = c.x_off;
+        call.w_offset = c.w_off;
+        call.supports_nax = c.supports_nax;
+        call.arch_gen = c.arch_gen;
+        call.arch_size = c.arch_size;
+        try std.testing.expectEqual(c.choice, sr.chooseQmm(call));
+        const p = sr.routeQmm(call).stock;
+        try std.testing.expectEqualStrings(c.name, p.kernel_name.slice());
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized_qmm, p.unit);
+        try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.unit).metal_std);
+        try std.testing.expectEqual(@as(u32, 1), p.split_k);
+        try std.testing.expect(!p.takes_m);
+        try std.testing.expect(!p.copy_x);
+        try std.testing.expectEqual([3]u32{ 1, (c.n + 7) / 8, 1 }, p.grid);
+        try std.testing.expectEqual([3]u32{ 32, 2, 1 }, p.group_dims);
+    }
+
+    // 2. Layer-1 / Layer-2 separation: chooseQmm returns MLX's exact choice even when PR A leaves
+    //    that choice uninstantiated for bf16 b4/b2; mapQmmChoice declines without altering the choice.
+    {
+        // K=64 and K=128 choose qmv_quad, declined for bf16 in PR A.
+        var c_quad = base;
+        c_quad.k = 128;
+        try std.testing.expectEqual(sr.MlxQmmChoice.qmv_quad, sr.chooseQmm(c_quad));
+        try std.testing.expect(sr.mapQmmChoice(c_quad, .qmv_quad) == .legacy_fallback);
+
+        // #1358 width 32 and width 96: use_qmm_nax_splitk refuses N % 64 != 0, so MLX picks non-NAX qmm_t_splitk.
+        var c_n32 = base;
+        c_n32.m = 2048;
+        c_n32.n = 32;
+        c_n32.k = 2560;
+        const ch32 = sr.chooseQmm(c_n32);
+        try std.testing.expectEqual(sr.MlxQmmChoice{ .qmm_t_splitk = .{ .split_k = 8, .aligned_n = true } }, ch32);
+        try std.testing.expect(sr.mapQmmChoice(c_n32, ch32) == .legacy_fallback);
+
+        var c_n96 = base;
+        c_n96.m = 64;
+        c_n96.n = 96;
+        c_n96.k = 2048;
+        const ch96 = sr.chooseQmm(c_n96);
+        try std.testing.expectEqual(sr.MlxQmmChoice{ .qmm_t_splitk = .{ .split_k = 32, .aligned_n = true } }, ch96);
+        try std.testing.expect(sr.mapQmmChoice(c_n96, ch96) == .legacy_fallback);
+
+        // Unaligned w_offset refuses qmv_nax (M=6, N=1024, K=2048) -> falls to qmv_wide on gen >= 15.
+        var c_mma = base;
+        c_mma.m = 6;
+        c_mma.n = 1024;
+        c_mma.k = 2048;
+        try std.testing.expectEqual(sr.MlxQmmChoice.qmv_nax, sr.chooseQmm(c_mma));
+        c_mma.w_offset = 4;
+        try std.testing.expectEqual(sr.MlxQmmChoice{ .qmv_wide = .{ .vecs_per_tg = 6 } }, sr.chooseQmm(c_mma));
+        try std.testing.expect(sr.routeQmm(c_mma) == .legacy_fallback);
+
+        // Opt-in MLX_ENABLE_INT8_QMM: Layer 1 chooses qmm_int_nax, Layer 2 declines (not instantiated).
+        var c_int8 = base;
+        c_int8.m = 128;
+        c_int8.n = 2048;
+        c_int8.k = 2048;
+        c_int8.enable_int8_qmm = true;
+        const ch_int = sr.chooseQmm(c_int8);
+        try std.testing.expect(ch_int == .qmm_int_nax);
+        try std.testing.expect(sr.mapQmmChoice(c_int8, ch_int) == .legacy_fallback);
+
+        // Other group sizes (gs=32, gs=128) for bf16 b4 stay on legacy_fallback in PR A.
+        var c_gs32 = base;
+        c_gs32.group_size = 32;
+        try std.testing.expectEqual(sr.MlxQmmChoice{ .qmv_fast = .{ .partial_rows = false } }, sr.chooseQmm(c_gs32));
+        try std.testing.expect(sr.routeQmm(c_gs32) == .legacy_fallback);
+    }
+
+    // 3. DeviceInfo.gpuCoreCount mirrors SKU fallback without depending on mlx_nax_qmm.
+    {
+        var info: qs.device.DeviceInfo = .{};
+        info.observation.setName("Apple M5 Ultra");
+        try std.testing.expectEqual(@as(u32, 80), info.gpuCoreCount());
+        info.gpu_core_count = 64;
+        try std.testing.expectEqual(@as(u32, 64), info.gpuCoreCount());
+    }
 }
 
 test "stock_route (#579): float32 affine quantized_matmul routes (NAX + non-NAX, transpose + non-transpose)" {
@@ -13697,6 +13834,81 @@ test "stock_route (#579 slice 3): sorted bf16 affine gather_qmm route conditions
         var c_f32 = base;
         c_f32.dtype = .float32;
         try std.testing.expect(sr.routeGatherQmm(c_f32) == .legacy_fallback);
+    }
+
+    // MXFP8 (8-bit, group_size=32, bf16): NAX bm=32/64, non-NAX bm=16, qmv fast/slow, and fallbacks (#1337).
+    {
+        const mxfp_base: sr.GatherQmmCall = .{
+            .mode = .mxfp8,
+            .dtype = .bfloat16,
+            .bits = 8,
+            .group_size = 32,
+            .transpose = true,
+            .m = 1,
+            .b = 340,
+            .e = 8,
+            .n = 128,
+            .k = 256,
+            .sorted_indices = true,
+            .has_lhs_indices = false,
+            .has_rhs_indices = true,
+            .supports_nax = true,
+        };
+        const p32 = sr.routeGatherQmm(mxfp_base).rhs;
+        try std.testing.expectEqual(sr.QuantMode.mxfp8, p32.mode);
+        try std.testing.expect(p32.use_nax);
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_fp_quantized_nax, p32.unit);
+        try std.testing.expectEqual(.metal4_0, qs.metal_units.get(p32.unit).metal_std);
+        try std.testing.expectEqual(@as(i32, 32), p32.bm);
+        try std.testing.expect(p32.align_n);
+        try std.testing.expect(p32.align_k);
+        try std.testing.expectEqualStrings("mxfp8_gather_qmm_rhs_nax_bfloat16_t_gs_32_b_8_hgs_0_t_1_bm_32_bn_64", p32.kernel_name.slice());
+
+        var mxfp64 = mxfp_base;
+        mxfp64.b = 560;
+        mxfp64.n = 1024;
+        const p64 = sr.routeGatherQmm(mxfp64).rhs;
+        try std.testing.expectEqual(@as(i32, 64), p64.bm);
+        try std.testing.expectEqualStrings("mxfp8_gather_qmm_rhs_nax_bfloat16_t_gs_32_b_8_hgs_0_t_1_bm_64_bn_64", p64.kernel_name.slice());
+
+        var mxfp_nonax = mxfp_base;
+        mxfp_nonax.supports_nax = false;
+        mxfp_nonax.n = 80;
+        mxfp_nonax.k = 96;
+        const pn = sr.routeGatherQmm(mxfp_nonax).rhs;
+        try std.testing.expectEqual(sr.QuantMode.mxfp8, pn.mode);
+        try std.testing.expect(!pn.use_nax);
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_fp_quantized, pn.unit);
+        try std.testing.expectEqual(.metal3_2, qs.metal_units.get(pn.unit).metal_std);
+        try std.testing.expectEqual(@as(i32, 16), pn.bm);
+        try std.testing.expectEqual(@as(i32, 32), pn.bn);
+        try std.testing.expectEqual(@as(i32, 32), pn.bk);
+        try std.testing.expect(!pn.align_n);
+        try std.testing.expect(pn.align_k);
+        try std.testing.expectEqualStrings("mxfp8_gather_qmm_rhs_bfloat16_t_gs_32_b_8_hgs_0_t_1", pn.kernel_name.slice());
+
+        var mxfp_qmv_fast = mxfp_base;
+        mxfp_qmv_fast.sorted_indices = false;
+        const pqf = sr.routeGatherQmm(mxfp_qmv_fast).qmv;
+        try std.testing.expectEqual(sr.QuantMode.mxfp8, pqf.mode);
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_fp_quantized, pqf.unit);
+        try std.testing.expectEqual(.metal3_2, qs.metal_units.get(pqf.unit).metal_std);
+        try std.testing.expect(pqf.fast);
+        try std.testing.expectEqualStrings("mxfp8_gather_qmv_fast_bfloat16_t_gs_32_b_8_hgs_0", pqf.kernel_name.slice());
+
+        var mxfp_qmv_slow = mxfp_qmv_fast;
+        mxfp_qmv_slow.k = 128; // K % 256 != 0 -> slow gather_qmv
+        const pqs = sr.routeGatherQmm(mxfp_qmv_slow).qmv;
+        try std.testing.expect(!pqs.fast);
+        try std.testing.expectEqualStrings("mxfp8_gather_qmv_bfloat16_t_gs_32_b_8_hgs_0", pqs.kernel_name.slice());
+
+        var mxfp_bad_gs = mxfp_base;
+        mxfp_bad_gs.group_size = 64;
+        try std.testing.expect(sr.routeGatherQmm(mxfp_bad_gs) == .legacy_fallback);
+
+        var mxfp_bad_bits = mxfp_base;
+        mxfp_bad_bits.bits = 4;
+        try std.testing.expect(sr.routeGatherQmm(mxfp_bad_bits) == .legacy_fallback);
     }
 }
 

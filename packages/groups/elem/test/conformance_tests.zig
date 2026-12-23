@@ -112,7 +112,9 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
     // put_along_axis, 4 single-dispatch gather kernels by element width (qs_gather_{u8,u16,u32,u64}),
     // and 2 direct affine quantize kernels (qs_quantize_affine_{bf16,f16}, #1313), plus 1 native
     // bfloat sort gather kernel (qs_take_along_bf16, #1190).
-    try std.testing.expectEqual(@as(usize, 156), total_entries);
+    try std.testing.expectEqual(@as(usize, 154), total_entries);
+    try std.testing.expect(kg_elem.sourceFor("qs_elem_rope_bf16") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_elem_rope_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_elem_softmax_axis_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_elem_softmax_axis_bf16") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_elem_reduce_axis_f32") == null);

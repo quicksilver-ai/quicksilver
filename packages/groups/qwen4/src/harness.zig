@@ -604,6 +604,7 @@ pub const numElems = test_operands.numElems;
 pub const OwnedTensor = test_operands.OwnedTensor;
 pub const allocOut = test_operands.allocOut;
 pub const allocZeroOut = test_operands.allocZeroOut;
+pub const allocArena = test_operands.allocArena;
 pub const fillBf16 = test_operands.fillBf16;
 pub const makeBf16 = test_operands.makeBf16;
 pub const fillF32 = test_operands.fillF32;

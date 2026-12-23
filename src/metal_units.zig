@@ -76,6 +76,8 @@ pub const UnitId = enum {
     kg_gather_offsets,
     kg_gather_quantized,
     kg_gather_quantized_nax,
+    kg_gather_fp_quantized,
+    kg_gather_fp_quantized_nax,
     kg_gather_quantized_qmm,
     kg_gather_quantized_qmm_nax,
     kg_gather_quantized_qmm_f32,
@@ -88,6 +90,7 @@ pub const UnitId = enum {
     kg_ops_steel_gemm_f32_nax,
     kg_ops_steel_gemm_splitk_f32_nax,
     kg_ops_gemv_f32,
+    kg_ops_rope_mlx,
     kg_ops_steel_attention_nax_bf16,
 };
 
@@ -461,6 +464,20 @@ pub const static_units = [_]Unit{
         .metal_std = .metal4_0,
     },
     .{
+        .id = .kg_gather_fp_quantized,
+        .name = "qs_mlx_fp_gather.metal",
+        .source = kg_gather_msl.qs_mlx_fp_gather,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_gather_fp_quantized_nax,
+        .name = "qs_mlx_fp_gather_nax.metal",
+        .source = kg_gather_msl.qs_mlx_fp_gather_nax,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal4_0,
+    },
+    .{
         .id = .kg_gather_quantized_qmm,
         .name = "qs_mlx_quantized_qmm.metal",
         .source = kg_gather_msl.qs_mlx_quantized_qmm,
@@ -542,6 +559,13 @@ pub const static_units = [_]Unit{
         .name = "qs_mlx_gemv_f32.metal",
         .source = kg_ops_steel_msl.qs_mlx_gemv_f32,
         .modes = &.{.mlx_safe},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_ops_rope_mlx,
+        .name = "qs_mlx_rope.metal",
+        .source = kg_ops_steel_msl.qs_mlx_rope,
+        .modes = &.{ .mlx_safe, .mlx_stock },
         .metal_std = .metal3_2,
     },
     .{

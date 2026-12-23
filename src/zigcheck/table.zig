@@ -24,6 +24,7 @@ pub const families = [_]Family{
     .{ .name = "ep1", .mod = @import("rows/ep1.zig") },
     .{ .name = "fs", .mod = @import("rows/fs.zig") },
     .{ .name = "fus", .mod = @import("rows/fus.zig") },
+    .{ .name = "kv", .mod = @import("rows/kv.zig") },
     .{ .name = "lg", .mod = @import("rows/lg.zig") },
     .{ .name = "llm_ref", .mod = @import("rows/llm_ref.zig") },
     .{ .name = "mem", .mod = @import("rows/mem.zig") },
@@ -428,13 +429,6 @@ pub const computed_allow = [_]Allow{
         .remover = "ZC2 / c_abi_symbols",
     },
     .{
-        .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "runReduceAxis" },
-        .name = "@enumFromInt",
-        .count = 1,
-        .reason = "maps bounded reduce op code (op <= 4) to ext.ops.ReduceOp",
-        .remover = "KA-3 launch-contract op enum",
-    },
-    .{
         .site = .{ .path = "src/test_operands.zig", .decl = "Case.dimsAllow" },
         .name = "@field",
         .count = 1,
@@ -489,6 +483,7 @@ test {
     _ = @import("rows/ep1.zig");
     _ = @import("rows/fs.zig");
     _ = @import("rows/fus.zig");
+    _ = @import("rows/kv.zig");
     _ = @import("rows/lg.zig");
     _ = @import("rows/llm_ref.zig");
     _ = @import("rows/mem.zig");

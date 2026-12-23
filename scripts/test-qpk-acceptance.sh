@@ -163,6 +163,12 @@ kernels:
         require((hidden / "data").read_text() == "original\n", "source mutated")
         for name, path in tools.items():
             require(sha(path) == receipt["tools"][name]["sha256"], name + " changed during run")
+        for cur, dirs, files in os.walk(quickpack_home):
+            os.chmod(cur, 0o700)
+            for fn in files:
+                p = Path(cur) / fn
+                if not p.is_symlink():
+                    os.chmod(p, 0o600)
     receipt["status"] = "passed"
 except BaseException as exc:
     receipt["error"] = str(exc)

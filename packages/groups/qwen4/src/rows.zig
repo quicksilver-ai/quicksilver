@@ -2607,13 +2607,15 @@ pub fn Rows(comptime Runner: type) type {
                     try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
                 }
 
-                // 3. ropePagedKvAppendForTest (HQ=16, HKV=2, D=256, M=8)
+                // 3. Step.ropePagedAppend (HQ=16, HKV=2, D=256, M=8) via KvPool
+                // Re-pinned in CTRL_FIDELITY.tsv under #225: hashes q_out + full K/V cache
+                // read back via KvPool.readLayerKv (196608 bytes = 65536 q + 65536 K + 65536 V).
                 {
                     const hq: i32 = 16;
                     const hkv: i32 = 2;
                     const d: i32 = 256;
                     const m: i32 = 8;
-                    const rcfg: qs.ext.llm.RopeConfig = .{ .hq = hq, .hkv = hkv, .head_dim = d, .rope_dims = 64, .rope_theta = 10_000_000.0, .eps = 1e-6 };
+                    const rcfg: qs.kv.RopeAppendConfig = .{ .hq = @intCast(hq), .rope_dims = 64, .rope_theta = 10_000_000.0, .eps = 1e-6 };
                     var qkv = try h.makeBf16(&qctx, &.{ m, (hq + 2 * hkv) * d }, 0x901_4000 +% seed_idx * 17, dist);
                     defer qkv.deinit();
                     var qn = try h.makeBf16(&qctx, &.{d}, 0x901_4100 +% seed_idx * 19, dist);
@@ -2622,8 +2624,6 @@ pub fn Rows(comptime Runner: type) type {
                     defer kn.deinit();
                     var pos = try h.makeI32Positions(&qctx, m, 1, 512, 0x901_4300 +% seed_idx * 27);
                     defer pos.deinit();
-                    var slot = try h.makeI32UniqueRange(&qctx, m, 0, 64, 0x901_4400 +% seed_idx * 29);
-                    defer slot.deinit();
                     var qa = try h.allocZeroOut(&qctx, &.{ m, hq, d }, .bfloat16);
                     defer qa.deinit();
                     var qb = try h.allocZeroOut(&qctx, &.{ m, hq, d }, .bfloat16);
@@ -2637,26 +2637,69 @@ pub fn Rows(comptime Runner: type) type {
                     var vb = try h.allocZeroOut(&qctx, &.{ 4, 16, hkv, d }, .bfloat16);
                     defer vb.deinit();
 
+                    const bpp = try qs.kv.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = @intCast(hkv), .head_dim = @intCast(d) }, 16);
+                    var led_a = try qs.kv.Ledger.init(allocator, .{ .max_slots = 2, .num_pages = 4, .page_size = 16, .bytes_per_page = bpp, .state_kinds = .attention_only, .enforce_owner_thread = true });
+                    defer led_a.deinit();
+                    var pool_a = try qs.kv.KvPool.init(allocator, &qctx, &led_a, .{ .num_layers = 1, .num_kv_heads = @intCast(hkv), .head_dim = @intCast(d) });
+                    defer pool_a.deinit();
+                    var led_b = try qs.kv.Ledger.init(allocator, .{ .max_slots = 2, .num_pages = 4, .page_size = 16, .bytes_per_page = bpp, .state_kinds = .attention_only, .enforce_owner_thread = true });
+                    defer led_b.deinit();
+                    var pool_b = try qs.kv.KvPool.init(allocator, &qctx, &led_b, .{ .num_layers = 1, .num_kv_heads = @intCast(hkv), .head_dim = @intCast(d) });
+                    defer pool_b.deinit();
+                    var arena_a = try h.allocArena(&qctx, 4 * 1024 * 1024);
+                    defer arena_a.deinit();
+                    var arena_b = try h.allocArena(&qctx, 4 * 1024 * 1024);
+                    defer arena_b.deinit();
+                    const seq_a = try pool_a.open();
+                    defer _ = pool_a.end(seq_a, 0, null) catch {};
+                    const seq_b = try pool_b.open();
+                    defer _ = pool_b.end(seq_b, 0, null) catch {};
+                    const toks = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+
                     const Ctx = struct {
                         q: *qs.Context,
+                        pool_a: *qs.kv.KvPool,
+                        pool_b: *qs.kv.KvPool,
+                        arena_a: *qs.Arena,
+                        arena_b: *qs.Arena,
+                        seq_a: qs.kv.SeqHandle,
+                        seq_b: qs.kv.SeqHandle,
+                        toks: []const i32,
                         qkv: qs.Tensor,
                         qn: qs.Tensor,
                         kn: qs.Tensor,
                         pos: qs.Tensor,
-                        slot: qs.Tensor,
                         qa: h.OwnedTensor,
                         qb: h.OwnedTensor,
                         ka: h.OwnedTensor,
                         kb: h.OwnedTensor,
                         va: h.OwnedTensor,
                         vb: h.OwnedTensor,
-                        cfg: qs.ext.llm.RopeConfig,
-                        fn encA(p: *@This(), e: *qs.Encoder) anyerror!void { try qs.ext.llm.ropePagedKvAppendForTest(p.q.dev, &p.q.pipelines, e, p.qkv, p.qn, p.kn, p.pos, p.slot, p.qa.tensor, p.ka.tensor, p.va.tensor, p.cfg); }
-                        fn encB(p: *@This(), e: *qs.Encoder) anyerror!void { try qs.ext.llm.ropePagedKvAppendForTest(p.q.dev, &p.q.pipelines, e, p.qkv, p.qn, p.kn, p.pos, p.slot, p.qb.tensor, p.kb.tensor, p.vb.tensor, p.cfg); }
-                        fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
+                        cfg: qs.kv.RopeAppendConfig,
+                        fn runA(p: *@This()) anyerror!void {
+                            _ = try p.pool_a.rewind(p.seq_a, 0);
+                            var st = try qs.llm.Step.begin(p.q, p.arena_a);
+                            defer st.deinit();
+                            const l = try st.bindKv(p.pool_a, &.{.{ .seq = p.seq_a, .append = 8, .tokens = p.toks }}, .{});
+                            const q_rot = try st.ropePagedAppend(l, 0, p.qkv, p.qn, p.kn, p.pos, p.cfg);
+                            try st.submit();
+                            _ = try st.wait();
+                            @memcpy(p.qa.tensor.hostSlice(u16).?, q_rot.hostSlice(u16).?);
+                            try p.pool_a.readLayerKv(0, p.ka.bytesMut(), p.va.bytesMut());
+                        }
                         fn runB(p: *@This()) anyerror!void {
                             try h.candidateStubSubmit("QS-01/rope_kv", p, struct {
-                                fn go(s: *@This().P) anyerror!void { try h.submitOne(s.q, s, encB); }
+                                fn go(s: *@This().P) anyerror!void {
+                                    _ = try s.pool_b.rewind(s.seq_b, 0);
+                                    var st = try qs.llm.Step.begin(s.q, s.arena_b);
+                                    defer st.deinit();
+                                    const l = try st.bindKv(s.pool_b, &.{.{ .seq = s.seq_b, .append = 8, .tokens = s.toks }}, .{});
+                                    const q_rot = try st.ropePagedAppend(l, 0, s.qkv, s.qn, s.kn, s.pos, s.cfg);
+                                    try st.submit();
+                                    _ = try st.wait();
+                                    @memcpy(s.qb.tensor.hostSlice(u16).?, q_rot.hostSlice(u16).?);
+                                    try s.pool_b.readLayerKv(0, s.kb.bytesMut(), s.vb.bytesMut());
+                                }
                                 const P = @TypeOf(p.*);
                             }.go);
                         }
@@ -2664,52 +2707,118 @@ pub fn Rows(comptime Runner: type) type {
                             return h.mergeCmp(h.compareTensorsBitExact(p.qa, p.qb), h.mergeCmp(h.compareTensorsBitExact(p.ka, p.kb), h.compareTensorsBitExact(p.va, p.vb)));
                         }
                     };
-                    var c: Ctx = .{ .q = &qctx, .qkv = qkv.tensor, .qn = qn.tensor, .kn = kn.tensor, .pos = pos.tensor, .slot = slot.tensor, .qa = qa, .qb = qb, .ka = ka, .kb = kb, .va = va, .vb = vb, .cfg = rcfg };
+                    var c: Ctx = .{ .q = &qctx, .pool_a = &pool_a, .pool_b = &pool_b, .arena_a = &arena_a, .arena_b = &arena_b, .seq_a = seq_a, .seq_b = seq_b, .toks = &toks, .qkv = qkv.tensor, .qn = qn.tensor, .kn = kn.tensor, .pos = pos.tensor, .qa = qa, .qb = qb, .ka = ka, .kb = kb, .va = va, .vb = vb, .cfg = rcfg };
                     const key = try std.fmt.bufPrint(&kbuf, "QS-01/rope_paged_kv_M8_D256_{s}", .{dist.tag()});
                     try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
                 }
 
-                // 4. pagedGqaAttentionForTest (B=1, SQ=1, HQ=16, HKV=2, D=256, page_size=16, seq=64)
+                // 4. Step.pagedAttention (B=1, SQ=1, HQ=16, HKV=2, D=256, page_size=16, seq=64) via KvPool
                 {
                     const d: i32 = 256;
-                    const pcfg: qs.ext.llm.PagedAttnConfig = .{ .page_size = 16, .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(d))), .is_causal = true };
+                    const pcfg: qs.kv.PagedAttentionConfig = .{ .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(d))), .is_causal = true };
                     var qt = try h.makeBf16(&qctx, &.{ 1, 1, 16, d }, 0x901_5000 +% seed_idx * 17, dist);
                     defer qt.deinit();
                     var kp = try h.makeBf16(&qctx, &.{ 4, 16, 2, d }, 0x901_5100 +% seed_idx * 19, dist);
                     defer kp.deinit();
                     var vp = try h.makeBf16(&qctx, &.{ 4, 16, 2, d }, 0x901_5200 +% seed_idx * 23, dist);
                     defer vp.deinit();
-                    var bt = try h.makeI32Slice(&qctx, &.{ 1, 4 }, &.{ 2, 0, 3, 1 });
-                    defer bt.deinit();
-                    var sl = try h.makeI32Slice(&qctx, &.{1}, &.{64});
-                    defer sl.deinit();
+                    var kp_seq = try h.allocZeroOut(&qctx, &.{ 64, 2, d }, .bfloat16);
+                    defer kp_seq.deinit();
+                    var vp_seq = try h.allocZeroOut(&qctx, &.{ 64, 2, d }, .bfloat16);
+                    defer vp_seq.deinit();
+                    // Reorder physical pages {2, 0, 3, 1} into logical token order [0..64) so KvPool
+                    // holds the exact same logical K/V sequence as the pinned CTRL_FIDELITY.tsv golden.
+                    const page_order = [_]usize{ 2, 0, 3, 1 };
+                    const page_elems: usize = 16 * 2 * @as(usize, @intCast(d));
+                    const kp_src = kp.tensor.hostSlice(u16).?;
+                    const vp_src = vp.tensor.hostSlice(u16).?;
+                    const kp_dst = kp_seq.tensor.hostSlice(u16).?;
+                    const vp_dst = vp_seq.tensor.hostSlice(u16).?;
+                    for (page_order, 0..) |pg, li| {
+                        @memcpy(kp_dst[li * page_elems .. (li + 1) * page_elems], kp_src[pg * page_elems .. (pg + 1) * page_elems]);
+                        @memcpy(vp_dst[li * page_elems .. (li + 1) * page_elems], vp_src[pg * page_elems .. (pg + 1) * page_elems]);
+                    }
                     var oa = try h.allocZeroOut(&qctx, &.{ 1, 1, 16, d }, .bfloat16);
                     defer oa.deinit();
                     var ob = try h.allocZeroOut(&qctx, &.{ 1, 1, 16, d }, .bfloat16);
                     defer ob.deinit();
 
+                    const bpp = try qs.kv.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = 2, .head_dim = @intCast(d) }, 16);
+                    var led_a = try qs.kv.Ledger.init(allocator, .{ .max_slots = 2, .num_pages = 4, .page_size = 16, .bytes_per_page = bpp, .state_kinds = .attention_only, .enforce_owner_thread = true });
+                    defer led_a.deinit();
+                    var pool_a = try qs.kv.KvPool.init(allocator, &qctx, &led_a, .{ .num_layers = 1, .num_kv_heads = 2, .head_dim = @intCast(d) });
+                    defer pool_a.deinit();
+                    var led_b = try qs.kv.Ledger.init(allocator, .{ .max_slots = 2, .num_pages = 4, .page_size = 16, .bytes_per_page = bpp, .state_kinds = .attention_only, .enforce_owner_thread = true });
+                    defer led_b.deinit();
+                    var pool_b = try qs.kv.KvPool.init(allocator, &qctx, &led_b, .{ .num_layers = 1, .num_kv_heads = 2, .head_dim = @intCast(d) });
+                    defer pool_b.deinit();
+                    var arena_a = try h.allocArena(&qctx, 4 * 1024 * 1024);
+                    defer arena_a.deinit();
+                    var arena_b = try h.allocArena(&qctx, 4 * 1024 * 1024);
+                    defer arena_b.deinit();
+                    const seq_a = try pool_a.open();
+                    defer _ = pool_a.end(seq_a, 0, null) catch {};
+                    const seq_b = try pool_b.open();
+                    defer _ = pool_b.end(seq_b, 0, null) catch {};
+                    var toks64: [64]i32 = undefined;
+                    for (&toks64, 0..) |*t, i| t.* = @intCast(i + 1);
+                    {
+                        var st = try qs.llm.Step.begin(&qctx, &arena_a);
+                        defer st.deinit();
+                        const l = try st.bindKv(&pool_a, &.{.{ .seq = seq_a, .append = 64, .tokens = &toks64 }}, .{});
+                        try st.pagedAppend(l, 0, kp_seq.tensor, vp_seq.tensor);
+                        try st.submit();
+                        _ = try st.wait();
+                    }
+                    {
+                        var st = try qs.llm.Step.begin(&qctx, &arena_b);
+                        defer st.deinit();
+                        const l = try st.bindKv(&pool_b, &.{.{ .seq = seq_b, .append = 64, .tokens = &toks64 }}, .{});
+                        try st.pagedAppend(l, 0, kp_seq.tensor, vp_seq.tensor);
+                        try st.submit();
+                        _ = try st.wait();
+                    }
+
                     const Ctx = struct {
                         q: *qs.Context,
+                        pool_a: *qs.kv.KvPool,
+                        pool_b: *qs.kv.KvPool,
+                        arena_a: *qs.Arena,
+                        arena_b: *qs.Arena,
+                        seq_a: qs.kv.SeqHandle,
+                        seq_b: qs.kv.SeqHandle,
                         qt: qs.Tensor,
-                        kp: qs.Tensor,
-                        vp: qs.Tensor,
-                        bt: qs.Tensor,
-                        sl: qs.Tensor,
                         oa: h.OwnedTensor,
                         ob: h.OwnedTensor,
-                        cfg: qs.ext.llm.PagedAttnConfig,
-                        fn encA(p: *@This(), e: *qs.Encoder) anyerror!void { try qs.ext.llm.pagedGqaAttentionForTest(p.q.dev, &p.q.pipelines, e, p.qt, p.kp, p.vp, p.bt, p.sl, p.oa.tensor, p.cfg); }
-                        fn encB(p: *@This(), e: *qs.Encoder) anyerror!void { try qs.ext.llm.pagedGqaAttentionForTest(p.q.dev, &p.q.pipelines, e, p.qt, p.kp, p.vp, p.bt, p.sl, p.ob.tensor, p.cfg); }
-                        fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
+                        cfg: qs.kv.PagedAttentionConfig,
+                        fn runA(p: *@This()) anyerror!void {
+                            var st = try qs.llm.Step.begin(p.q, p.arena_a);
+                            defer st.deinit();
+                            const l = try st.bindKv(p.pool_a, &.{.{ .seq = p.seq_a, .append = 0 }}, .{});
+                            const out = try st.pagedAttention(l, 0, p.qt, p.cfg);
+                            try st.submit();
+                            _ = try st.wait();
+                            @memcpy(p.oa.tensor.hostSlice(u16).?, out.hostSlice(u16).?);
+                        }
                         fn runB(p: *@This()) anyerror!void {
                             try h.candidateStubSubmit("QS-01/paged_gqa", p, struct {
-                                fn go(s: *@This().P) anyerror!void { try h.submitOne(s.q, s, encB); }
+                                fn go(s: *@This().P) anyerror!void {
+                                    var st = try qs.llm.Step.begin(s.q, s.arena_b);
+                                    defer st.deinit();
+                                    const l = try st.bindKv(s.pool_b, &.{.{ .seq = s.seq_b, .append = 0 }}, .{});
+                                    const out = try st.pagedAttention(l, 0, s.qt, s.cfg);
+                                    try st.submit();
+                                    _ = try st.wait();
+                                    @memcpy(s.ob.tensor.hostSlice(u16).?, out.hostSlice(u16).?);
+                                }
                                 const P = @TypeOf(p.*);
                             }.go);
                         }
-                        fn check(p: *@This()) h.BitCmp { return h.compareTensorsBitExact(p.oa, p.ob); }
+                        fn check(p: *@This()) h.BitCmp {
+                            return h.compareTensorsBitExact(p.oa, p.ob);
+                        }
                     };
-                    var c: Ctx = .{ .q = &qctx, .qt = qt.tensor, .kp = kp.tensor, .vp = vp.tensor, .bt = bt.tensor, .sl = sl.tensor, .oa = oa, .ob = ob, .cfg = pcfg };
+                    var c: Ctx = .{ .q = &qctx, .pool_a = &pool_a, .pool_b = &pool_b, .arena_a = &arena_a, .arena_b = &arena_b, .seq_a = seq_a, .seq_b = seq_b, .qt = qt.tensor, .oa = oa, .ob = ob, .cfg = pcfg };
                     const key = try std.fmt.bufPrint(&kbuf, "QS-01/paged_gqa_attn_S64_D256_{s}", .{dist.tag()});
                     try Runner.runPair(key, "bf16", &c, Ctx.runA, Ctx.runB, Ctx.check);
                 }

@@ -932,3 +932,165 @@ test "fsopen: makeTempDirAt, createUniqueSymlinkAt, and chmodDirNoFollowAtZ" {
     try fsopen.unlinkAtZ(root_dir.fd, d1, true);
     try fsopen.unlinkAtZ(root_dir.fd, d2, true);
 }
+
+test "fsopen: flock shared/exclusive/try_exclusive, renameExclusiveAtZ, read-only chmod, syncTree, cloneOrCopyTreeAt" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+
+    var root_dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+
+    // 1. flock: two shared locks coexist; try_exclusive fails while shared is held, succeeds after release.
+    var sh1 = (try fsopen.openAndLockAt(a, root_dir.fd, ".lock", .shared)).?;
+    var sh2 = (try fsopen.openAndLockAt(a, root_dir.fd, ".lock", .shared)).?;
+    try std.testing.expect((try fsopen.openAndLockAt(a, root_dir.fd, ".lock", .try_exclusive)) == null);
+    sh1.release();
+    try std.testing.expect((try fsopen.openAndLockAt(a, root_dir.fd, ".lock", .try_exclusive)) == null);
+    sh2.release();
+    var ex = (try fsopen.openAndLockAt(a, root_dir.fd, ".lock", .try_exclusive)).?;
+    try std.testing.expect((try fsopen.openAndLockAt(a, root_dir.fd, ".lock", .try_exclusive)) == null);
+    ex.release();
+
+    // Blocking `.exclusive` must actually hold LOCK_EX:
+    // - `.try_exclusive` returns null while `.exclusive` is held.
+    // - A `.shared` lock from another process blocks until `.exclusive` is released.
+    {
+        const c_proc = struct {
+            extern "c" fn fork() std.c.pid_t;
+            extern "c" fn _exit(status: c_int) noreturn;
+        };
+        var ex_blk = (try fsopen.openAndLockAt(a, root_dir.fd, ".lock", .exclusive)).?;
+        var ex_blk_held = true;
+        defer if (ex_blk_held) ex_blk.release();
+        try std.testing.expect((try fsopen.openAndLockAt(a, root_dir.fd, ".lock", .try_exclusive)) == null);
+
+        var pfd: [2]std.posix.fd_t = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&pfd));
+        const pid = c_proc.fork();
+        try std.testing.expect(pid >= 0);
+        if (pid == 0) {
+            // Close inherited exclusive lock fd so only the parent holds the lock's open file description.
+            _ = std.c.close(ex_blk.fd);
+            _ = std.c.close(pfd[0]);
+            const sh_child = fsopen.openAndLockAt(a, root_dir.fd, ".lock", .shared) catch c_proc._exit(2);
+            if (sh_child == null) c_proc._exit(3);
+            var held = sh_child.?;
+            const byte = [_]u8{'1'};
+            _ = std.c.write(pfd[1], &byte, byte.len);
+            held.release();
+            _ = std.c.close(pfd[1]);
+            c_proc._exit(0);
+        }
+        _ = std.c.close(pfd[1]);
+        defer _ = std.c.close(pfd[0]);
+
+        var poll_fds = [_]std.posix.pollfd{.{ .fd = pfd[0], .events = std.posix.POLL.IN, .revents = 0 }};
+        const ready_while_held = try std.posix.poll(&poll_fds, 150);
+        try std.testing.expectEqual(@as(usize, 0), ready_while_held);
+
+        ex_blk.release();
+        ex_blk_held = false;
+
+        const ready_after_release = try std.posix.poll(&poll_fds, 5000);
+        try std.testing.expectEqual(@as(usize, 1), ready_after_release);
+        var got: [1]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 1), try std.posix.read(pfd[0], &got));
+        try std.testing.expectEqual(@as(u8, '1'), got[0]);
+        var status: c_int = 0;
+        const waited = std.c.waitpid(pid, &status, 0);
+        try std.testing.expectEqual(pid, waited);
+        try std.testing.expectEqual(@as(c_int, 0), status);
+    }
+
+    // Unsafe lock name refused.
+    try std.testing.expectError(fsopen.Error.PathEscape, fsopen.openAndLockAt(a, root_dir.fd, "../.lock", .shared));
+
+    // 2. Populate staging tree, chmod read-only, syncTreeAt, renameExclusiveAtZ.
+    var stg_parent = try fsopen.createAndOpenDirAt(a, root_dir.fd, "staging", 0o700);
+    defer stg_parent.close();
+    var dst_parent = try fsopen.createAndOpenDirAt(a, root_dir.fd, "final", 0o700);
+    defer dst_parent.close();
+
+    var s1 = try fsopen.createAndOpenDirAt(a, stg_parent.fd, "tmp1", 0o755);
+    var s1_sub = try fsopen.createAndOpenDirAt(a, s1.fd, "sub", 0o755);
+    try fsopen.replaceFile(a, s1.fd, "hello.txt", "hello world\n", .{ .source = .project, .max_bytes = 0 });
+    try fsopen.replaceFile(a, s1_sub.fd, "run.sh", "#!/bin/sh\necho ok\n", .{ .source = .project, .max_bytes = 0 });
+    try fsopen.replaceFile(a, s1_sub.fd, "private.txt", "secret-mode\n", .{ .source = .project, .max_bytes = 0 });
+    try fsopen.chmodAtZ(s1_sub.fd, "private.txt", 0o600);
+    try fsopen.chmodAtZ(s1_sub.fd, "run.sh", 0o755);
+    s1_sub.close();
+    try fsopen.chmodTreeChildrenReadOnlyAt(a, s1.fd);
+    try fsopen.syncTreeAt(a, s1.fd);
+    s1.close();
+
+    // First exclusive rename publishes; lock down top directory after cross-parent move.
+    try std.testing.expectEqual(
+        fsopen.RenameExclOutcome.renamed,
+        try fsopen.renameExclusiveAtZ(stg_parent.fd, "tmp1", dst_parent.fd, "entryA"),
+    );
+    try fsopen.chmodDirNoFollowAtZ(dst_parent.fd, "entryA", 0o555);
+
+    // Second exclusive rename onto existing entry returns .already_exists without overwriting.
+    var s2 = try fsopen.createAndOpenDirAt(a, stg_parent.fd, "tmp2", 0o755);
+    try fsopen.replaceFile(a, s2.fd, "hello.txt", "loser\n", .{ .source = .project, .max_bytes = 0 });
+    s2.close();
+    try std.testing.expectEqual(
+        fsopen.RenameExclOutcome.already_exists,
+        try fsopen.renameExclusiveAtZ(stg_parent.fd, "tmp2", dst_parent.fd, "entryA"),
+    );
+    try std.testing.expect(try fsopen.removeTreeAt(a, stg_parent.fd, "tmp2"));
+
+    // Winner bytes untouched & read-only, plus native CoW clone and forced copy fallback.
+    {
+        var winner = try fsopen.openDirBeneath(a, dst_parent.fd, "entryA");
+        defer winner.close();
+        const w_bytes = try fsopen.readAlloc(a, winner.fd, "hello.txt", .{ .source = .project, .max_bytes = 64 });
+        defer a.free(w_bytes);
+        try std.testing.expectEqualStrings("hello world\n", w_bytes);
+        const w_st = try fsopen.statNoFollow(a, winner.fd, "hello.txt");
+        try std.testing.expectEqual(@as(u32, 0o444), w_st.mode & 0o777);
+        const w_priv_st = try fsopen.statNoFollow(a, winner.fd, "sub/private.txt");
+        try std.testing.expectEqual(@as(u32, 0o400), w_priv_st.mode & 0o777);
+
+        // 3. Clone (native CoW or copy) AND forced copy fallback produce independent writable copies.
+        for ([_]bool{ false, true }) |force_copy| {
+            const clone_name = if (force_copy) "copy_dst" else "clone_dst";
+            var clone_dst = try fsopen.createAndOpenDirAt(a, root_dir.fd, clone_name, 0o755);
+            defer clone_dst.close();
+            const mode = try fsopen.cloneOrCopyTreeAt(a, winner.fd, clone_dst.fd, .{ .force_copy_fallback = force_copy });
+            if (force_copy) {
+                try std.testing.expectEqual(fsopen.CloneMode.copy, mode);
+            } else if (@import("builtin").os.tag == .macos) {
+                try std.testing.expectEqual(fsopen.CloneMode.clonefile, mode);
+            }
+            const c_st = try fsopen.statNoFollow(a, clone_dst.fd, "hello.txt");
+            try std.testing.expect(c_st.ino != w_st.ino); // NEVER a hard link!
+            try std.testing.expectEqual(@as(u32, 0o644), c_st.mode & 0o777);
+            const exec_st = try fsopen.statNoFollow(a, clone_dst.fd, "sub/run.sh");
+            try std.testing.expectEqual(@as(u32, 0o755), exec_st.mode & 0o777);
+            const priv_st = try fsopen.statNoFollow(a, clone_dst.fd, "sub/private.txt");
+            try std.testing.expectEqual(@as(u32, 0o600), priv_st.mode & 0o777);
+
+            // Mutating the project clone must NOT alter the read-only store entry!
+            try fsopen.replaceFile(a, clone_dst.fd, "hello.txt", "project edit\n", .{ .source = .project, .max_bytes = 0 });
+            const after_winner = try fsopen.readAlloc(a, winner.fd, "hello.txt", .{ .source = .project, .max_bytes = 64 });
+            defer a.free(after_winner);
+            try std.testing.expectEqualStrings("hello world\n", after_winner);
+        }
+    }
+
+    // 4. Symlink inside source tree is refused by cloneOrCopyTreeAt.
+    var bad_src = try fsopen.createAndOpenDirAt(a, root_dir.fd, "bad_src", 0o755);
+    defer bad_src.close();
+    try fsopen.createSymlinkAtZ(bad_src.fd, "/etc/hosts", "escape");
+    var bad_dst = try fsopen.createAndOpenDirAt(a, root_dir.fd, "bad_dst", 0o755);
+    defer bad_dst.close();
+    try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.cloneOrCopyTreeAt(a, bad_src.fd, bad_dst.fd, .{}));
+
+    // 5. removeTreeAt deletes read-only tree cleanly.
+    try std.testing.expect(try fsopen.removeTreeAt(a, dst_parent.fd, "entryA"));
+    try std.testing.expect(!(try fsopen.removeTreeAt(a, dst_parent.fd, "entryA")));
+}
