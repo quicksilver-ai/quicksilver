@@ -1751,5 +1751,140 @@ else
   fail "F08g5 kernel-groups-aot.yml contract" "rc=$rc8g5 paths_rc=$rc8g5_paths out=$out8g5"
 fi
 
+# ── F09: multi-source mirrors, -C - resume on partial transfer, early slow abort ──
+# F09a: live pins.tsv declares >=2 https:// sources for every zig host row.
+f09a_ok=1
+for zhost in Darwin-arm64 Linux-x86_64 Linux-aarch64; do
+  zsrc="$(awk -F'\t' -v h="$zhost" '$1=="zig" && $2==h && $3=="archive" {print $4; exit}' "$ROOT/scripts/ci/pins.tsv")"
+  case "$zsrc" in
+    https://*,https://*) ;;
+    *) f09a_ok=0 ;;
+  esac
+done
+if [ "$f09a_ok" -eq 1 ]; then
+  pass "F09a pins.tsv provides primary + mirror https:// sources for every zig host"
+else
+  fail "F09a pins.tsv must provide >=2 https:// sources for every zig host"
+fi
+
+# F09b: malformed mirror lists in pins.tsv (http mirror, empty slot, duplicate URL) are refused.
+FX_MIRROR_HTTP="$(make_pins_fixture mirror-http)"
+printf 'name\thost\tkind\tsource\tpin\ngood\t%s\tarchive\thttps://127.0.0.1:%s/a.bin,http://127.0.0.1:%s/b.bin\t%s\n' \
+  "$HOST_KEY" "$PORT" "$PORT" "$GOOD_SHA" > "$FX_MIRROR_HTTP/pins.tsv"
+expect_fetch_refused "F09b1 http:// mirror URL in comma list refused" "$FX_MIRROR_HTTP/fetch-pinned.sh" "https://" good "$BAD_DIR/m1.bin"
+
+FX_MIRROR_EMPTY="$(make_pins_fixture mirror-empty)"
+printf 'name\thost\tkind\tsource\tpin\ngood\t%s\tarchive\thttps://127.0.0.1:%s/a.bin,\t%s\n' \
+  "$HOST_KEY" "$PORT" "$GOOD_SHA" > "$FX_MIRROR_EMPTY/pins.tsv"
+expect_fetch_refused "F09b2 trailing comma in archive source refused" "$FX_MIRROR_EMPTY/fetch-pinned.sh" "https://" good "$BAD_DIR/m2.bin"
+
+FX_MIRROR_DUP="$(make_pins_fixture mirror-dup)"
+printf 'name\thost\tkind\tsource\tpin\ngood\t%s\tarchive\thttps://127.0.0.1:%s/a.bin,https://127.0.0.1:%s/a.bin\t%s\n' \
+  "$HOST_KEY" "$PORT" "$PORT" "$GOOD_SHA" > "$FX_MIRROR_DUP/pins.tsv"
+expect_fetch_refused "F09b3 duplicate mirror URL in archive source refused" "$FX_MIRROR_DUP/fetch-pinned.sh" "unique" good "$BAD_DIR/m3.bin"
+
+# F09c: partial transfer on primary URL fails (e.g. curl rc=28 slow-transfer abort) and
+# resumes with -C - from mirror 2, verifying exact SHA-256 and passing --speed-limit/--speed-time.
+RESUME_BIN="$TMP/resume-curl-bin"
+RESUME_LOG="$TMP/resume-curl.log"
+mkdir -p "$RESUME_BIN"
+RESUME_PAYLOAD="first-half-payload-bytes::second-half-payload-bytes"
+RESUME_HALF1="first-half-payload-bytes::"
+RESUME_HALF2="second-half-payload-bytes"
+RESUME_SHA="$(printf '%s' "$RESUME_PAYLOAD" | shasum -a 256 | awk '{print $1}')"
+cat > "$RESUME_BIN/curl" <<SH
+#!/bin/sh
+out=""
+resume=0
+speed_lim=""
+speed_time=""
+url=""
+while [ "\$#" -gt 0 ]; do
+  case "\$1" in
+    -o) out="\$2"; shift 2 ;;
+    -C) resume=1; shift 2 ;;
+    --speed-limit) speed_lim="\$2"; shift 2 ;;
+    --speed-time) speed_time="\$2"; shift 2 ;;
+    --) shift; url="\$1"; break ;;
+    *) url="\$1"; shift ;;
+  esac
+done
+printf 'url=%s resume=%s speed_limit=%s speed_time=%s\n' "\$url" "\$resume" "\$speed_lim" "\$speed_time" >> "$RESUME_LOG"
+case "\$url" in
+  */primary.bin)
+    printf '%s' '$RESUME_HALF1' > "\$out"
+    exit 28
+    ;;
+  */mirror2.bin)
+    if [ "\$resume" -ne 1 ]; then
+      echo "expected -C - on mirror resume" >&2
+      exit 99
+    fi
+    printf '%s' '$RESUME_HALF2' >> "\$out"
+    exit 0
+    ;;
+esac
+exit 22
+SH
+chmod 755 "$RESUME_BIN/curl"
+FX_RESUME="$(make_pins_fixture resume-mirror)"
+printf 'name\thost\tkind\tsource\tpin\nres\t%s\tarchive\thttps://primary.example/primary.bin,https://mirror.example/mirror2.bin\t%s\n' \
+  "$HOST_KEY" "$RESUME_SHA" > "$FX_RESUME/pins.tsv"
+rc9c=0
+PATH="$RESUME_BIN:$PATH" bash "$FX_RESUME/fetch-pinned.sh" res "$OUT_DIR/resumed.bin" >"$TMP/t9c.log" 2>&1 || rc9c=$?
+if [ "$rc9c" -eq 0 ] \
+   && [ "$(cat "$OUT_DIR/resumed.bin" 2>/dev/null)" = "$RESUME_PAYLOAD" ] \
+   && grep -Fq "url=https://primary.example/primary.bin resume=0 speed_limit=131072 speed_time=20" "$RESUME_LOG" \
+   && grep -Fq "url=https://mirror.example/mirror2.bin resume=1 speed_limit=131072 speed_time=20" "$RESUME_LOG"; then
+  pass "F09c slow/partial primary fails over to mirror with -C - resume and verifies SHA256"
+else
+  fail "F09c resume + mirror failover failed" "rc=$rc9c log=$(cat "$TMP/t9c.log" 2>/dev/null) curl=$(cat "$RESUME_LOG" 2>/dev/null)"
+fi
+
+# F09d: SHA256 mismatch on primary truncates poisoned partial bytes before falling over to mirror 2 (no -C -).
+CORRUPT_BIN="$TMP/corrupt-mirror-curl-bin"
+CORRUPT_LOG="$TMP/corrupt-mirror-curl.log"
+mkdir -p "$CORRUPT_BIN"
+cat > "$CORRUPT_BIN/curl" <<SH
+#!/bin/sh
+out=""
+resume=0
+url=""
+while [ "\$#" -gt 0 ]; do
+  case "\$1" in
+    -o) out="\$2"; shift 2 ;;
+    -C) resume=1; shift 2 ;;
+    --) shift; url="\$1"; break ;;
+    *) url="\$1"; shift ;;
+  esac
+done
+printf 'url=%s resume=%s\n' "\$url" "\$resume" >> "$CORRUPT_LOG"
+case "\$url" in
+  */primary.bin)
+    printf 'poisoned-wrong-bytes' > "\$out"
+    exit 0
+    ;;
+  */mirror2.bin)
+    if [ "\$resume" -ne 0 ]; then
+      echo "must NOT pass -C - after SHA256 mismatch" >&2
+      exit 98
+    fi
+    printf '%s' '$RESUME_PAYLOAD' > "\$out"
+    exit 0
+    ;;
+esac
+exit 22
+SH
+chmod 755 "$CORRUPT_BIN/curl"
+rc9d=0
+PATH="$CORRUPT_BIN:$PATH" bash "$FX_RESUME/fetch-pinned.sh" res "$OUT_DIR/corrupt-failover.bin" >"$TMP/t9d.log" 2>&1 || rc9d=$?
+if [ "$rc9d" -eq 0 ] \
+   && [ "$(cat "$OUT_DIR/corrupt-failover.bin" 2>/dev/null)" = "$RESUME_PAYLOAD" ] \
+   && grep -Fq "url=https://mirror.example/mirror2.bin resume=0" "$CORRUPT_LOG"; then
+  pass "F09d SHA256 mismatch on primary wipes partial bytes and downloads clean copy from mirror 2"
+else
+  fail "F09d corrupt primary failover failed" "rc=$rc9d log=$(cat "$TMP/t9d.log" 2>/dev/null) curl=$(cat "$CORRUPT_LOG" 2>/dev/null)"
+fi
+
 echo "CI fetch-pinned checks: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]
