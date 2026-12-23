@@ -2164,14 +2164,15 @@ test "E04 (#409): submit refuses duplicate active (running or waiting) request I
     try std.testing.expectEqual(@as(usize, 4), reused_cancelled_col.emittedTokens().len);
 }
 
-test "#1028: EngineRuntime.open refuses models whose active memory exceeds Open.memory_budget" {
+test "#1028: EngineRuntime.open refuses over-budget models BEFORE calling vtable.open" {
     ensureMockRegistered();
 
     const eng: *const abi.Engine = &qe.mlx_serve_engine_v1;
     var th: TestHost = .{};
     const host = th.host();
 
-    // MockModel reports 16 MiB active; 8 MiB budget must refuse cleanly.
+    // MockModel reports 16 MiB load_bytes; 8 MiB budget must refuse BEFORE MockModel.open runs!
+    MockModel.last_opened.store(null, .release);
     const o_tight: abi.Open = .{
         .model_dir = abi.Str.of("mock://1028-tight"),
         .model_type = .{},
@@ -2187,12 +2188,14 @@ test "#1028: EngineRuntime.open refuses models whose active memory exceeds Open.
     var v: abi.Verdict = .{};
     try std.testing.expect(eng.open(&o_tight, &info, &v) == null);
     try std.testing.expectEqual(abi.Verdict.Code.failed, v.code);
-    try std.testing.expect(std.mem.indexOf(u8, abi.items(u8, v.why), "memory_budget") != null);
+    try std.testing.expect(std.mem.indexOf(u8, abi.items(u8, v.why), "load_bytes") != null);
+    try std.testing.expectEqual(@as(?*MockModel, null), MockModel.last_opened.load(.acquire));
 
-    // 16 MiB budget fits 16 MiB active and opens cleanly.
+    // 16 MiB budget fits 16 MiB load_bytes and 16 MiB active, and opens cleanly.
     var o_fit = o_tight;
     o_fit.memory_budget = 16 * 1024 * 1024;
     v = .{};
     const handle = eng.open(&o_fit, &info, &v) orelse return error.OpenFailed;
+    try std.testing.expect(MockModel.last_opened.load(.acquire) != null);
     eng.close(handle);
 }

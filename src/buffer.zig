@@ -742,18 +742,26 @@ pub const WrapCache = struct {
 
         // Count strictly-enclosed active sub-spans to retire (partial overlaps stay active and untouched).
         var n_enclosed: usize = 0;
+        var enclosed_lease_bytes: u64 = 0;
         for (self.spans.items) |sp| {
             if (sp.page_base >= bounds.base and sp.page_end <= req_end) {
                 n_enclosed += 1;
+                enclosed_lease_bytes +|= sp.entry.owned_lease.reserved;
             }
         }
 
         // Unbacked wraps (not covered by a `MappedBacking.lease`) must admit against `MemoryLedger`
-        // BEFORE calling `bufferWrapHostNoCopy` (`#1028`).
+        // BEFORE calling `bufferWrapHostNoCopy` (`#1028`). When retiring strictly-enclosed sub-spans,
+        // lease only the net delta above their existing leases and keep each retired sub-span's own
+        // lease attached to its live `GpuHold` so partial `invalidateRange` never drops a live wrap's
+        // accounting to 0 and enclosing spans never double-count near the ceiling.
         var wrap_lease: device_facts.Lease = .{};
         if (backing == null) {
             if (self.hold_ctx.ledger) |led| {
-                wrap_lease = led.lease(@intCast(bounds.len), .device) catch return Error.OutOfMemory;
+                const need_delta = @as(u64, @intCast(bounds.len)) -| enclosed_lease_bytes;
+                if (need_delta > 0) {
+                    wrap_lease = led.lease(need_delta, .device) catch return Error.OutOfMemory;
+                }
             }
         }
         errdefer wrap_lease.release();
@@ -779,13 +787,8 @@ pub const WrapCache = struct {
             self.retired.ensureUnusedCapacity(self.allocator, n_enclosed) catch return Error.OutOfMemory;
         }
 
-        // Transfer lease ownership only past the final fallible host allocation so `errdefer
-        // wrap_lease.release()` always reclaims it on host-allocator failure.
-        ent.owned_lease = wrap_lease;
-        wrap_lease = .{};
-
-        // Atomically retire strictly-enclosed sub-spans (never releasing them here; they stay alive
-        // in `self.retired` until `invalidateRange` or `deinit`), then insert the enclosing span.
+        // Atomically retire strictly-enclosed sub-spans (never releasing their MTLBuffers or leases
+        // here; both stay alive in `self.retired` until `invalidateRange` or `deinit`).
         var rebuild_from: usize = self.spans.items.len;
         if (n_enclosed > 0) {
             var write_idx: usize = 0;
@@ -801,6 +804,11 @@ pub const WrapCache = struct {
             }
             self.spans.items.len = write_idx;
         }
+
+        // Transfer lease ownership only past the final fallible host allocation so `errdefer
+        // wrap_lease.release()` always reclaims it on host-allocator failure.
+        ent.owned_lease = wrap_lease;
+        wrap_lease = .{};
 
         // Insert into `self.spans` ordered by `(page_base ASC, page_end DESC)`.
         var ins_idx: usize = 0;
