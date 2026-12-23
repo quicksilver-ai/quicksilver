@@ -119,6 +119,17 @@ const CountingMock = struct {
         };
     }
 
+    fn kernelCompileFc(
+        dev: *anyopaque,
+        lang: hal.KernelLanguage,
+        source: []const u8,
+        fn_name_z: [:0]const u8,
+        mm: qs.types.MathMode,
+        _: *const hal.FnConstants,
+    ) Error!hal.CompiledKernel {
+        return kernelCompile(dev, lang, source, fn_name_z, mm);
+    }
+
     fn kernelRelease(_: *anyopaque) void {}
     fn eventCreate(_: *anyopaque) Error!*anyopaque {
         return @ptrFromInt(0x4000);
@@ -220,7 +231,7 @@ const CountingMock = struct {
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
             .kernelCompile = kernelCompile,
-            .kernelCompileFc = null,
+            .kernelCompileFc = kernelCompileFc,
             .kernelRelease = kernelRelease,
             .eventCreate = eventCreate,
             .eventRelease = eventRelease,
@@ -1486,8 +1497,8 @@ test "op_contract T1K: mlx_nax_sdpa route ticket enforces its kernel list and re
     //    variants (`d64`, `d128`, `d256`) under `val.ticket()`.
     CountingMock.resetCounts();
     const dims_cases = [_]struct { d: i32, name: []const u8 }{
-        .{ .d = 64, .name = "qs_mlx_attn_nax_bf16_d64" },
-        .{ .d = 128, .name = "qs_mlx_attn_nax_bf16_d128" },
+        .{ .d = 64, .name = "steel_attention_bfloat16_bq64_bk32_bd64_bv64_wm4_wn1_maskbfloat16" },
+        .{ .d = 128, .name = "steel_attention_bfloat16_bq64_bk32_bd128_bv128_wm4_wn1_maskbfloat16" },
         .{ .d = 256, .name = "qs_mlx_attn_nax_dsplit_bf16_d256" },
     };
     for (dims_cases) |cs| {
@@ -1502,6 +1513,81 @@ test "op_contract T1K: mlx_nax_sdpa route ticket enforces its kernel list and re
     try std.testing.expectEqual(@as(usize, 3), dispatched.len);
     for (dims_cases, 0..) |cs, idx| {
         try std.testing.expectEqualStrings(cs.name, dispatched[idx]);
+    }
+
+    // 3. #1345: Vendored Stock MLX bf16 sdpa_vector single-pass, 2-pass (including _tk1 and _gqa),
+    //    masked 1-pass/2-pass, and fallback for non-specialized D / non-multiple-of-32 blocks.
+    {
+        CountingMock.resetCounts();
+        const vec_cases = [_]struct { d: i32, name: []const u8 }{
+            .{ .d = 64, .name = "sdpa_vector_bfloat16_t_64_64" },
+            .{ .d = 96, .name = "sdpa_vector_bfloat16_t_96_96" },
+            .{ .d = 128, .name = "sdpa_vector_bfloat16_t_128_128" },
+            .{ .d = 256, .name = "sdpa_vector_bfloat16_t_256_256" },
+            .{ .d = 32, .name = "qs_dense_sdpa_mlx_bf16" },
+        };
+        for (vec_cases) |cs| {
+            const q = makeBufTensor(0x510000, 0, &.{ 1, 8, 2, cs.d }, .bfloat16);
+            const k = makeBufTensor(0x610000, 0, &.{ 1, 2, 67, cs.d }, .bfloat16);
+            const v = makeBufTensor(0x710000, 0, &.{ 1, 2, 67, cs.d }, .bfloat16);
+            const o = makeBufTensor(0x810000, 0, &.{ 1, 8, 2, cs.d }, .bfloat16);
+            try qs.ops.denseSdpaBf16(dev, &cache, &enc, q, k, v, o, 0.125, true, 65);
+        }
+        const vec_disp = CountingMock.dispatchedPipelines();
+        try std.testing.expectEqual(@as(usize, vec_cases.len), vec_disp.len);
+        for (vec_cases, 0..) |cs, idx| {
+            try std.testing.expectEqualStrings(cs.name, vec_disp[idx]);
+        }
+
+        // 2-pass head sizes 64, 96, 128, 256 + gqa8/gqa12/gqa16 + D=256 _tk1 fallback when max_tg < 32*gqa*SQ.
+        CountingMock.resetCounts();
+        const tp_cases = [_]struct { hq: i32, hkv: i32, sq: i32, sk: i32, d: i32, blocks: u32, max_tg: u32, p1: []const u8, p2: []const u8 }{
+            .{ .hq = 8, .hkv = 2, .sq = 2, .sk = 4099, .d = 64, .blocks = 64, .max_tg = 1024, .p1 = "sdpa_vector_2pass_1_bfloat16_t_64_64", .p2 = "sdpa_vector_2pass_2_bfloat16_t_64" },
+            .{ .hq = 8, .hkv = 2, .sq = 2, .sk = 4099, .d = 96, .blocks = 64, .max_tg = 1024, .p1 = "sdpa_vector_2pass_1_bfloat16_t_96_96", .p2 = "sdpa_vector_2pass_2_bfloat16_t_96" },
+            .{ .hq = 8, .hkv = 2, .sq = 1, .sk = 4099, .d = 128, .blocks = 64, .max_tg = 1024, .p1 = "sdpa_vector_2pass_1_bfloat16_t_128_128", .p2 = "sdpa_vector_2pass_2_bfloat16_t_128" },
+            .{ .hq = 8, .hkv = 2, .sq = 2, .sk = 4099, .d = 256, .blocks = 64, .max_tg = 1024, .p1 = "sdpa_vector_2pass_1_bfloat16_t_256_256", .p2 = "sdpa_vector_2pass_2_bfloat16_t_256" },
+            .{ .hq = 8, .hkv = 1, .sq = 1, .sk = 8195, .d = 128, .blocks = 64, .max_tg = 1024, .p1 = "sdpa_vector_2pass_1_gqa_8_bfloat16_t_128_128", .p2 = "sdpa_vector_2pass_2_bfloat16_t_128" },
+            .{ .hq = 12, .hkv = 1, .sq = 1, .sk = 8195, .d = 128, .blocks = 64, .max_tg = 1024, .p1 = "sdpa_vector_2pass_1_gqa_12_bfloat16_t_128_128", .p2 = "sdpa_vector_2pass_2_bfloat16_t_128" },
+            .{ .hq = 16, .hkv = 1, .sq = 1, .sk = 8195, .d = 128, .blocks = 64, .max_tg = 1024, .p1 = "sdpa_vector_2pass_1_gqa_16_bfloat16_t_128_128", .p2 = "sdpa_vector_2pass_2_bfloat16_t_128" },
+            .{ .hq = 8, .hkv = 2, .sq = 2, .sk = 4099, .d = 32, .blocks = 64, .max_tg = 1024, .p1 = "qs_dense_sdpa_mlx_2pass_1_bf16", .p2 = "qs_dense_sdpa_mlx_2pass_2_bf16" },
+        };
+        for (tp_cases) |cs| {
+            CountingMock.mock_max_threads_per_block = cs.max_tg;
+            const q = makeBufTensor(0x520000, 0, &.{ 1, cs.hq, cs.sq, cs.d }, .bfloat16);
+            const k = makeBufTensor(0x620000, 0, &.{ 1, cs.hkv, cs.sk, cs.d }, .bfloat16);
+            const v = makeBufTensor(0x720000, 0, &.{ 1, cs.hkv, cs.sk, cs.d }, .bfloat16);
+            const po = makeBufTensor(0x820000, 0, &.{ cs.hq, cs.sq, @intCast(cs.blocks), cs.d }, .bfloat16);
+            const pm = makeBufTensor(0x920000, 0, &.{ cs.hq, cs.sq, @intCast(cs.blocks) }, .float32);
+            const pl = makeBufTensor(0xa20000, 0, &.{ cs.hq, cs.sq, @intCast(cs.blocks) }, .float32);
+            const o = makeBufTensor(0xb20000, 0, &.{ 1, cs.hq, cs.sq, cs.d }, .bfloat16);
+            try qs.ops.denseSdpaMlx2PassBf16(dev, &cache, &enc, q, k, v, po, pm, pl, o, 0.125, true, @intCast(cs.sk - cs.sq), cs.blocks);
+        }
+        const tp_disp = CountingMock.dispatchedPipelines();
+        try std.testing.expectEqual(@as(usize, tp_cases.len * 2), tp_disp.len);
+        for (tp_cases, 0..) |cs, idx| {
+            try std.testing.expectEqualStrings(cs.p1, tp_disp[idx * 2]);
+            try std.testing.expectEqualStrings(cs.p2, tp_disp[idx * 2 + 1]);
+        }
+
+        // Masked 1-pass and 2-pass vendored bf16 dispatch.
+        CountingMock.resetCounts();
+        const mq = makeBufTensor(0x530000, 0, &.{ 1, 8, 2, 128 }, .bfloat16);
+        const mk = makeBufTensor(0x630000, 0, &.{ 1, 2, 4099, 128 }, .bfloat16);
+        const mv = makeBufTensor(0x730000, 0, &.{ 1, 2, 4099, 128 }, .bfloat16);
+        const mm = makeBufTensor(0x830000, 0, &.{ 1, 8, 2, 4099 }, .bool_);
+        const ms = makeBufTensor(0x930000, 0, &.{8}, .bfloat16);
+        const mo = makeBufTensor(0xa30000, 0, &.{ 1, 8, 2, 128 }, .bfloat16);
+        const mpo = makeBufTensor(0xb30000, 0, &.{ 8, 2, 64, 128 }, .bfloat16);
+        const mpm = makeBufTensor(0xc30000, 0, &.{ 8, 2, 64 }, .float32);
+        const mpl = makeBufTensor(0xd30000, 0, &.{ 8, 2, 64 }, .float32);
+        const mp: qs.ops.SdpaVectorMaskParams = .{ .m_sk = 1, .m_sq = 4099, .m_sh = 2 * 4099 };
+        try qs.ops.mlx_abi.sdpaVectorMaskedBf16(dev, &cache, &enc, mq, mk, mv, mm, ms, mo, 0.08838835, mp);
+        try qs.ops.mlx_abi.sdpaVectorMasked2PassBf16(dev, &cache, &enc, mq, mk, mv, mm, ms, mpo, mpm, mpl, mo, 0.08838835, 64, mp);
+        const m_disp = CountingMock.dispatchedPipelines();
+        try std.testing.expectEqual(@as(usize, 3), m_disp.len);
+        try std.testing.expectEqualStrings("sdpa_vector_bfloat16_t_128_128", m_disp[0]);
+        try std.testing.expectEqualStrings("sdpa_vector_2pass_1_bfloat16_t_128_128", m_disp[1]);
+        try std.testing.expectEqualStrings("sdpa_vector_2pass_2_bfloat16_t_128", m_disp[2]);
     }
 }
 

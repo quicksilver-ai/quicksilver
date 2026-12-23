@@ -432,6 +432,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         "packages/groups/ops/kernels/qs_mlx_steel_gemm_f32.metal",
         "packages/groups/ops/kernels/qs_mlx_steel_gemm_f32_nax.metal",
         "packages/groups/ops/kernels/qs_mlx_steel_gemm_splitk_f32_nax.metal",
+        "packages/groups/ops/kernels/qs_mlx_sdpa_vector_bf16.metal",
+        "packages/groups/ops/kernels/qs_mlx_steel_attn_nax_bf16.metal",
     }) |wrapper| {
         flatten_ops_steel.addFileArg(b.path(wrapper));
     }

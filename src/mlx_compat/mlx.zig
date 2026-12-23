@@ -16799,6 +16799,119 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
 
     const gen_sdpa_spec: OutputSpec = .{ .dims = qb.meta().shapeSlice(), .dt = work_dt };
 
+    // Fast vendored Stock MLX 0.33.0 bf16 vector path for masked / sinks / windowed SDPA
+    // (head sizes 64, 96, 128, 256; single-pass and 2-pass with TK prefetch loop).
+    if (work_dt == .bfloat16 and ext.ops.supportsStockSdpaVectorBf16(D) and (!is_causal or SK >= SQ)) blk_stock_masked: {
+        const kv_batch_ok = (B == 1) or
+            (kb.meta().strides[0] == @as(i64, @intCast(HKV)) * kb.meta().strides[1] and
+                vb.meta().strides[0] == @as(i64, @intCast(HKV)) * vb.meta().strides[1]);
+        if (!kv_batch_ok) break :blk_stock_masked;
+
+        var stock_mask_box: ?*ArrayBox = null;
+        defer if (stock_mask_box) |m| m.release();
+        var sm_sk: i32 = 0;
+        var sm_sq: i32 = 0;
+        var sm_sh: i32 = 0;
+        if (has_mask_arr) {
+            const mb = mb_raw.?;
+            if (mb.meta().dtype == .bool_ or mb.meta().dtype == .bfloat16) {
+                mb.retain();
+                stock_mask_box = mb;
+            } else {
+                stock_mask_box = castBox(mb, .bfloat16) catch return -1;
+            }
+            const mt_s = stock_mask_box.?.gpuTensor() catch return -1;
+            const m_nd = mt_s.ndim;
+            var raw_sk: i64 = 0;
+            var raw_sq: i64 = 0;
+            var raw_sh: i64 = 0;
+            var raw_sb: i64 = 0;
+            if (m_nd >= 1) raw_sk = if (mt_s.shape[m_nd - 1] == @as(i32, @intCast(SK))) mt_s.strides[m_nd - 1] else 0;
+            if (m_nd >= 2) raw_sq = if (mt_s.shape[m_nd - 2] == @as(i32, @intCast(SQ))) mt_s.strides[m_nd - 2] else 0;
+            if (m_nd >= 3) raw_sh = if (mt_s.shape[m_nd - 3] == @as(i32, @intCast(HQ))) mt_s.strides[m_nd - 3] else 0;
+            if (m_nd >= 4) raw_sb = if (mt_s.shape[m_nd - 4] == @as(i32, @intCast(B))) mt_s.strides[m_nd - 4] else 0;
+            if (B > 1 and raw_sb != @as(i64, @intCast(HQ)) * raw_sh) break :blk_stock_masked;
+            sm_sk = std.math.cast(i32, raw_sk) orelse break :blk_stock_masked;
+            sm_sq = std.math.cast(i32, raw_sq) orelse break :blk_stock_masked;
+            sm_sh = std.math.cast(i32, raw_sh) orelse break :blk_stock_masked;
+        }
+
+        var stock_sink_box: ?*ArrayBox = null;
+        defer if (stock_sink_box) |s_b| s_b.release();
+        if (has_sinks) {
+            const sc = castBox(sb_raw.?, .bfloat16) catch return -1;
+            defer sc.release();
+            stock_sink_box = ensureContiguousBox(sc) catch return -1;
+        }
+
+        var stock_ins: [5]*ArrayBox = undefined;
+        var n_sins: usize = 0;
+        stock_ins[n_sins] = qb;
+        n_sins += 1;
+        stock_ins[n_sins] = kb;
+        n_sins += 1;
+        stock_ins[n_sins] = vb;
+        n_sins += 1;
+        if (stock_mask_box) |m| {
+            stock_ins[n_sins] = m;
+            n_sins += 1;
+        }
+        if (stock_sink_box) |sb| {
+            stock_ins[n_sins] = sb;
+            n_sins += 1;
+        }
+
+        const mt_opt: ?ext.Tensor = if (stock_mask_box) |m| (m.gpuTensor() catch return -1) else null;
+        const st_opt: ?ext.Tensor = if (stock_sink_box) |sb| (sb.gpuTensor() catch return -1) else null;
+        const mp: ext.ops.SdpaVectorMaskParams = .{
+            .is_causal = is_causal,
+            .window_size = @intCast(window_size),
+            .m_sk = sm_sk,
+            .m_sq = sm_sq,
+            .m_sh = sm_sh,
+        };
+        const gqa_factor: u32 = HQ / HKV;
+        const use_2pass = SQ <= 8 and
+            @as(u64, gqa_factor) * @as(u64, SQ) <= 32 and
+            root.mlx_nax_sdpa.shouldUseMlxSdpa2Pass(ctx_sdpa.dev.info, HQ, HKV, SK);
+
+        const stock_out: *ArrayBox = if (use_2pass) blk_sm2p: {
+            const blocks = root.mlx_nax_sdpa.mlxSdpa2PassBlocks(ctx_sdpa.dev.info, gqa_factor, SQ, SK);
+            const pm_dims = [_]i32{ @intCast(B * HQ), @intCast(SQ), @intCast(blocks) };
+            const po_dims = [_]i32{ @intCast(B * HQ), @intCast(SQ), @intCast(blocks), @intCast(D) };
+            const RunnerStockM2P = struct {
+                fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, kt: ext.Tensor, vt: ext.Tensor, mo: ?ext.Tensor, so: ?ext.Tensor, sc: f32, blks: u32, mpar: ext.ops.SdpaVectorMaskParams) ext.Error!void {
+                    return ext.ops.mlx_abi.sdpaVectorMasked2PassBf16(ctx.dev, &ctx.pipelines, enc, qt, kt, vt, mo, so, outs[0].outputTensor(), outs[1].outputTensor(), outs[2].outputTensor(), outs[3].outputTensor(), sc, blks, mpar);
+                }
+            };
+            const outs = encodeOpAllocN(4, stock_ins[0..n_sins], .{
+                .{ .dims = &po_dims, .dt = .bfloat16 },
+                .{ .dims = &pm_dims, .dt = .float32 },
+                .{ .dims = &pm_dims, .dt = .float32 },
+                gen_sdpa_spec,
+            }, RunnerStockM2P.run, .{ (qb.gpuTensor() catch return -1), (kb.gpuTensor() catch return -1), (vb.gpuTensor() catch return -1), mt_opt, st_opt, scale, blocks, mp }) catch return -1;
+            outs[0].release();
+            outs[1].release();
+            outs[2].release();
+            break :blk_sm2p outs[3];
+        } else blk_sm1p: {
+            const RunnerStockM1P = struct {
+                fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, kt: ext.Tensor, vt: ext.Tensor, mo: ?ext.Tensor, so: ?ext.Tensor, sc: f32, mpar: ext.ops.SdpaVectorMaskParams) ext.Error!void {
+                    return ext.ops.mlx_abi.sdpaVectorMaskedBf16(ctx.dev, &ctx.pipelines, enc, qt, kt, vt, mo, so, outs[0].outputTensor(), sc, mpar);
+                }
+            };
+            break :blk_sm1p encodeOpAlloc1(stock_ins[0..n_sins], gen_sdpa_spec, RunnerStockM1P.run, .{ (qb.gpuTensor() catch return -1), (kb.gpuTensor() catch return -1), (vb.gpuTensor() catch return -1), mt_opt, st_opt, scale, mp }) catch return -1;
+        };
+        defer stock_out.release();
+        if (work_dt != qb_raw.meta().dtype) {
+            const casted = castBox(stock_out, qb_raw.meta().dtype) catch return -1;
+            assignResult(res, casted);
+            return 0;
+        }
+        assignRetained(res, stock_out);
+        return 0;
+    }
+
     // General masked / sinks / f32 SDPA path (e.g. DFlash2 tree mask!)
     var mask_kind: u32 = if (is_causal) 1 else 0;
     var m_sb: i64 = 0;

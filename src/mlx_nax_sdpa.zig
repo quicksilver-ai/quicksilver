@@ -22,6 +22,7 @@ const KernelBundle = device.KernelBundle;
 const metal_units = @import("metal_units");
 
 pub const SOURCE: []const u8 = metal_units.get(.qs_mlx_nax_sdpa).source;
+pub const STEEL_ATTN_NAX_BF16_SOURCE: []const u8 = metal_units.get(.kg_ops_steel_attn_nax_bf16).source;
 
 pub const SplitNaxBlocks = struct {
     blocks: u32,
@@ -66,12 +67,45 @@ const QsMlxSplitReduceParams = extern struct {
     out_strides: [3]i64,
 };
 
+/// Exact layout match to vendored `mlx/backend/metal/kernels/steel/attn/params.h` (`mlx::steel::AttnParams`).
+const SteelAttnParams = extern struct {
+    B: i32,
+    H: i32,
+    D: i32,
+
+    qL: i32,
+    kL: i32,
+
+    gqa_factor: i32,
+    scale: f32,
+
+    NQ: i32,
+    NK: i32,
+
+    NQ_aligned: i32,
+    NK_aligned: i32,
+
+    qL_rem: i32,
+    kL_rem: i32,
+    qL_off: i32,
+
+    Q_strides: [3]i64,
+    K_strides: [3]i64,
+    V_strides: [3]i64,
+    O_strides: [3]i64,
+};
+
 comptime {
     std.debug.assert(@sizeOf(QsMlxAttnParams) == 168);
     std.debug.assert(@offsetOf(QsMlxAttnParams, "Q_strides") == 72);
     std.debug.assert(@offsetOf(QsMlxAttnParams, "O_strides") == 144);
     std.debug.assert(@sizeOf(QsMlxSplitReduceParams) == 32);
     std.debug.assert(@offsetOf(QsMlxSplitReduceParams, "out_strides") == 8);
+    std.debug.assert(@sizeOf(SteelAttnParams) == 152);
+    std.debug.assert(@offsetOf(SteelAttnParams, "Q_strides") == 56);
+    std.debug.assert(@offsetOf(SteelAttnParams, "K_strides") == 80);
+    std.debug.assert(@offsetOf(SteelAttnParams, "V_strides") == 104);
+    std.debug.assert(@offsetOf(SteelAttnParams, "O_strides") == 128);
 }
 
 const ceilDiv = types.ceilDiv;
@@ -214,14 +248,70 @@ fn fullSdpaMlxNaxImpl(
 
     const sk_i32 = std.math.cast(i32, dims.SK) orelse return Error.InvalidShape;
     const sq_i32 = std.math.cast(i32, dims.SQ) orelse return Error.InvalidShape;
+    const b_i32 = std.math.cast(i32, dims.B) orelse return Error.InvalidShape;
+    const h_i32 = std.math.cast(i32, dims.HQ) orelse return Error.InvalidShape;
+    const gqa_i32: i32 = @intCast(dims.HQ / dims.HKV);
+
+    if (dims.D == 128 or dims.D == 64) {
+        const params: SteelAttnParams = .{
+            .B = b_i32,
+            .H = h_i32,
+            .D = @intCast(dims.D),
+            .qL = sq_i32,
+            .kL = sk_i32,
+            .gqa_factor = gqa_i32,
+            .scale = scale,
+            .NQ = @intCast(nq),
+            .NK = @intCast(nk),
+            .NQ_aligned = @intCast(nq_aligned),
+            .NK_aligned = @intCast(nk_aligned),
+            .qL_rem = @intCast(ql_rem),
+            .kL_rem = @intCast(kl_rem),
+            .qL_off = ql_off,
+            .Q_strides = .{ q.strides[0], q.strides[1], q.strides[2] },
+            .K_strides = .{ k.strides[0], k.strides[1], k.strides[2] },
+            .V_strides = .{ v.strides[0], v.strides[1], v.strides[2] },
+            .O_strides = .{ o.strides[0], o.strides[1], o.strides[2] },
+        };
+        var fc: device.FnConstants = .{};
+        fc.putBool(200, ql_rem == 0) catch unreachable; // align_Q
+        fc.putBool(201, kl_rem == 0) catch unreachable; // align_K
+        fc.putBool(300, false) catch unreachable; // has_mask
+        fc.putBool(301, is_causal) catch unreachable; // do_causal
+        fc.putBool(302, false) catch unreachable; // has_sinks
+        fc.putBool(303, false) catch unreachable; // save_lse
+        fc.putInt32(304, -1) catch unreachable; // window_size
+
+        const fn_name_z: [:0]const u8 = if (dims.D == 128)
+            "steel_attention_bfloat16_bq64_bk32_bd128_bv128_wm4_wn1_maskbfloat16"
+        else
+            "steel_attention_bfloat16_bq64_bk32_bd64_bv64_wm4_wn1_maskbfloat16";
+
+        const pso = try cache.getOrCompileStaticFc(
+            dev,
+            .msl,
+            STEEL_ATTN_NAX_BF16_SOURCE,
+            fn_name_z,
+            types.resolveFromOrder(caller, order),
+            &fc,
+        );
+        try enc.bindPipeline(t, pso);
+        try enc.setTensorReadOnly(q, 0);
+        try enc.setTensorReadOnly(k, 1);
+        try enc.setTensorReadOnly(v, 2);
+        try enc.setTensor(o, 3);
+        try enc.setValue(SteelAttnParams, &params, 4);
+        try enc.launchThreadgroups(t, .{ nq, dims.HQ, dims.B }, .{ 32, 4, 1 });
+        return;
+    }
 
     const params: QsMlxAttnParams = .{
-        .B = std.math.cast(i32, dims.B) orelse return Error.InvalidShape,
-        .H = std.math.cast(i32, dims.HQ) orelse return Error.InvalidShape,
+        .B = b_i32,
+        .H = h_i32,
         .D = @intCast(dims.D),
         .qL = sq_i32,
         .kL = sk_i32,
-        .gqa_factor = @intCast(dims.HQ / dims.HKV),
+        .gqa_factor = gqa_i32,
         .scale = scale,
         .NQ = @intCast(nq),
         .NK = @intCast(nk),
@@ -242,12 +332,10 @@ fn fullSdpaMlxNaxImpl(
 
     const fn_name_z: [:0]const u8 = switch (dims.D) {
         256 => "qs_mlx_attn_nax_dsplit_bf16_d256",
-        128 => "qs_mlx_attn_nax_bf16_d128",
-        64 => "qs_mlx_attn_nax_bf16_d64",
         else => return Error.UnsupportedOperation,
     };
     const wm: u32 = 4;
-    const wn: u32 = if (dims.D == 256) 2 else 1;
+    const wn: u32 = 2;
 
     const pso = try getPso(dev, cache, fn_name_z, order, caller);
     try enc.bindPipeline(t, pso);
@@ -374,8 +462,8 @@ const full_sdpa_nax_args: std.enums.EnumArray(FullSdpaNaxArg, op_contract.ArgCon
 const full_sdpa_nax_kernels: std.enums.EnumArray(FullSdpaNaxRoute, []const [:0]const u8) = .init(.{
     .metal_nax = &.{
         "qs_mlx_attn_nax_dsplit_bf16_d256",
-        "qs_mlx_attn_nax_bf16_d128",
-        "qs_mlx_attn_nax_bf16_d64",
+        "steel_attention_bfloat16_bq64_bk32_bd128_bv128_wm4_wn1_maskbfloat16",
+        "steel_attention_bfloat16_bq64_bk32_bd64_bv64_wm4_wn1_maskbfloat16",
     },
 });
 
