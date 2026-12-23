@@ -523,6 +523,8 @@ pub const EngineRuntime = struct {
     max_draft_tokens: u32 = 0,
     embedding_dims: u32 = 0,
     memory_budget: u64 = 0,
+    /// Post-weight remaining KV/transient memory budget (`memory_budget -| post_open_active`, `#1028`).
+    kv_memory_budget_bytes: u64 = 0,
 
     eos_owned: []u32 = &.{},
     name_buf: [64]u8 = undefined,
@@ -569,6 +571,17 @@ pub const EngineRuntime = struct {
         if (!vtable.validate()) {
             out_verdict.* = abi.Verdict.refuse(.failed, "invalid QsModelVtable");
             return null;
+        }
+
+        // Preflight check BEFORE spawning worker or calling `vtable.open` (#1028): refuse models
+        // whose declared `load_bytes` exceeds `o.memory_budget` without loading weights.
+        if (o.memory_budget > 0) {
+            var est_bytes: u64 = 0;
+            const lbv = vtable.load_bytes(o, &est_bytes);
+            if (lbv.isOk() and est_bytes > o.memory_budget) {
+                out_verdict.* = abi.Verdict.refuse(.failed, "model load_bytes exceeds memory_budget");
+                return null;
+            }
         }
 
         const rt = gpa.create(EngineRuntime) catch {
@@ -644,7 +657,9 @@ pub const EngineRuntime = struct {
             return;
         }
 
-        // Enforce Open.memory_budget against post-load active bytes (#1028).
+        // Enforce Open.memory_budget against post-load active bytes and record remaining
+        // post-weight KV/transient budget (#1028).
+        var kv_budget_bytes: u64 = 0;
         if (o.memory_budget > 0) {
             var post_open_mem: abi.Memory = .{};
             self.vtable.memory_stats(model_handle, &post_open_mem);
@@ -653,6 +668,7 @@ pub const EngineRuntime = struct {
                 self.finishOpenHandshake(handshake, false, abi.Verdict.refuse(.failed, "model active memory exceeds memory_budget"));
                 return;
             }
+            kv_budget_bytes = o.memory_budget -| post_open_mem.active;
         }
 
         const ctx_win: u32 = if (m_info.context_window > 0)
@@ -704,6 +720,7 @@ pub const EngineRuntime = struct {
         self.max_draft_tokens = draft_cap;
         self.embedding_dims = m_info.embedding_dims;
         self.memory_budget = o.memory_budget;
+        self.kv_memory_budget_bytes = kv_budget_bytes;
         self.eos_owned = eos_owned;
         self.inbox.max_waiting = @max(eff_conc * 4, 16);
 

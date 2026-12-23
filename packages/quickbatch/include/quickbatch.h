@@ -369,6 +369,14 @@ int32_t  qb_slot_pool_stats(const QbSlotPool* handle, QbSlotPoolStats* out_stats
 // `bytes_per_page == 0`, or invalid `state_kinds` returns `NULL`).
 
 void         qb_scheduler_config_default(QbSchedulerConfig* out_cfg);
+// Narrow `cfg->memory_budget_bytes` to the post-weight remaining budget:
+// `total_budget_bytes -| (weight_bytes +| fixed_scratch_bytes)` (no-op when `total_budget_bytes == 0`, #1028).
+void         qb_scheduler_config_apply_post_weight_budget(
+    QbSchedulerConfig* cfg,
+    uint64_t total_budget_bytes,
+    uint64_t weight_bytes,
+    uint64_t fixed_scratch_bytes
+);
 QbScheduler* qb_scheduler_create(const QbSchedulerConfig* cfg);
 QbScheduler* qb_scheduler_create_with_ledger(const QbSchedulerConfig* cfg, QbLedger* ledger);
 void         qb_scheduler_destroy(QbScheduler* handle);

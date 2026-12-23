@@ -89,6 +89,7 @@ pub const exported_symbols: []const []const u8 = &.{
     "qb_slot_decoding_handles",
     "qb_slot_pool_stats",
     "qb_scheduler_config_default",
+    "qb_scheduler_config_apply_post_weight_budget",
     "qb_scheduler_create",
     "qb_scheduler_create_with_ledger",
     "qb_scheduler_destroy",
@@ -110,6 +111,7 @@ pub const infallible_symbols: []const []const u8 = &.{
     "qb_radix_destroy",
     "qb_slot_pool_destroy",
     "qb_scheduler_config_default",
+    "qb_scheduler_config_apply_post_weight_budget",
     "qb_scheduler_destroy",
 };
 
@@ -756,6 +758,16 @@ fn schedulerConfigDefaultImpl(out_cfg: ?*QbSchedulerConfig) void {
     };
 }
 
+fn schedulerConfigApplyPostWeightBudgetImpl(
+    cfg_ptr: ?*QbSchedulerConfig,
+    total_budget_bytes: u64,
+    weight_bytes: u64,
+    fixed_scratch_bytes: u64,
+) void {
+    const cfg = cfg_ptr orelse return;
+    cfg.* = cfg.withPostWeightBudget(total_budget_bytes, weight_bytes, fixed_scratch_bytes);
+}
+
 fn schedulerCreateImpl(cfg_ptr: ?*const QbSchedulerConfig) ApiError!*QbScheduler {
     const p = cfg_ptr orelse return error.InvalidArg;
     const cfg: QbSchedulerConfig = p.*;
@@ -1233,6 +1245,20 @@ pub export fn qb_slot_pool_stats(handle: ?*const QbSlotPool, out_stats: ?*QbSlot
 
 pub export fn qb_scheduler_config_default(out_cfg: ?*QbSchedulerConfig) callconv(.c) void {
     Err.callValue(void, schedulerConfigDefaultImpl, .{out_cfg});
+}
+
+pub export fn qb_scheduler_config_apply_post_weight_budget(
+    cfg: ?*QbSchedulerConfig,
+    total_budget_bytes: u64,
+    weight_bytes: u64,
+    fixed_scratch_bytes: u64,
+) callconv(.c) void {
+    Err.callValue(void, schedulerConfigApplyPostWeightBudgetImpl, .{
+        cfg,
+        total_budget_bytes,
+        weight_bytes,
+        fixed_scratch_bytes,
+    });
 }
 
 pub export fn qb_scheduler_create(cfg_ptr: ?*const QbSchedulerConfig) callconv(.c) ?*QbScheduler {

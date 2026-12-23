@@ -34,7 +34,7 @@ pub const kernel_groups = struct {
     pub const ResolvedKernel = kg_impl.ResolvedKernel;
     pub const DispatchTable = kg_impl.DispatchTable;
 };
-pub const mlx = @import("mlx_compat/mlx.zig");
+pub const mlx = @import("mlx_compat/api.zig");
 pub const math_mode = @import("math_mode");
 pub const metal_units = @import("metal_units");
 pub const op_contract = @import("op_contract");
@@ -217,7 +217,7 @@ pub const Context = struct {
             stream.vt.residencyCommit,
             try dev.ledger(),
         );
-        return .{
+        var ctx: Context = .{
             .id = Context.nextId(),
             .allocator = allocator,
             .dev = dev,
@@ -227,6 +227,11 @@ pub const Context = struct {
             .hold_ctx = hold_ctx,
             .queue_id = qid,
         };
+        const ext_budget = device_facts.processExternalBudget();
+        if (ext_budget > 0) {
+            _ = ctx.applyMemoryBudget(ext_budget);
+        }
+        return ctx;
     }
 
     pub fn deinit(self: *Context) void {

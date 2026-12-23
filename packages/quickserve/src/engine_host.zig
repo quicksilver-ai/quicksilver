@@ -80,6 +80,9 @@ pub const EngineHost = struct {
     info: qe.Info,
     host_state: *HostCallbackState,
     dynlib: ?std.DynLib = null,
+    /// Optional `qs_ext_set_memory_budget` symbol resolved from a dynamic engine plugin so
+    /// `qsrv` narrows `libquicksilver`'s `MemoryLedger` before `table.open` and clears it on `close`.
+    budget_setter: ?*const fn (u64) callconv(.c) u64 = null,
     served_name_buf: []u8,
     created_unix: i64,
     next_req_id: std.atomic.Value(u64) = .init(1),
@@ -148,6 +151,27 @@ pub const EngineHost = struct {
         var info: qe.Info = std.mem.zeroes(qe.Info);
         info.size = @sizeOf(qe.Info);
         var verdict: qe.Verdict = .{};
+
+        // Preflight check BEFORE calling `table.open` (#1028): refuse models whose declared
+        // `load_bytes` exceeds `cfg.memory_budget` without loading weights into GPU memory.
+        if (cfg.memory_budget > 0) {
+            var est_bytes: u64 = 0;
+            const lbv = table.load_bytes(&open_args, &est_bytes);
+            if (lbv.isOk() and est_bytes > cfg.memory_budget) {
+                host_state.opening.store(false, .release);
+                if (out_verdict) |ov| {
+                    var msg_buf: [256]u8 = undefined;
+                    const msg = std.fmt.bufPrint(
+                        &msg_buf,
+                        "model load_bytes ({d} bytes) exceeds memory_budget ({d} bytes)",
+                        .{ est_bytes, cfg.memory_budget },
+                    ) catch "model load_bytes exceeds memory_budget";
+                    ov.* = .{ .code = .failed, .why = qe.Str.of(msg) };
+                    copyVerdictWhyToHost(ov);
+                }
+                return error.EngineOpenFailed;
+            }
+        }
 
         const handle = table.open(&open_args, &info, &verdict) orelse {
             host_state.opening.store(false, .release);
@@ -225,11 +249,25 @@ pub const EngineHost = struct {
                 return error.EngineSymbolNotFound;
             };
 
+        // Narrow `libquicksilver`'s device `MemoryLedger` BEFORE `table.open` loads weights (#1028)
+        // when the dynamic engine plugin exports/links `qs_ext_set_memory_budget`.
+        const budget_setter: ?*const fn (u64) callconv(.c) u64 = if (cfg.memory_budget > 0)
+            lib.lookup(*const fn (u64) callconv(.c) u64, "qs_ext_set_memory_budget")
+        else
+            null;
+        if (budget_setter) |set_fn| {
+            _ = set_fn(cfg.memory_budget);
+        }
+        errdefer if (budget_setter) |set_fn| {
+            _ = set_fn(0);
+        };
+
         // Never `dlclose` once plugin code (`table.open`) has been invoked: loaded plugins may
         // register static state, threads, or async callbacks (process-lifetime residency invariant).
         // `open()` already copies any refusal `verdict.why` into host-owned storage (Q05).
         var host = try open(allocator, table_ptr, cfg, created_unix, out_verdict);
         host.dynlib = lib;
+        host.budget_setter = budget_setter;
         return host;
     }
 
@@ -239,6 +277,9 @@ pub const EngineHost = struct {
     /// the process (never calls `dlclose` after plugin code has executed).
     pub fn close(self: *EngineHost) void {
         self.table.close(self.handle);
+        if (self.budget_setter) |set_fn| {
+            _ = set_fn(0);
+        }
         self.allocator.free(self.served_name_buf);
         self.allocator.destroy(self.host_state);
         self.* = undefined;

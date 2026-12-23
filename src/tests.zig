@@ -15627,6 +15627,611 @@ test "compile_fuse (#1351 PR 2): extra activations, hc_act, gdn_g, and gdn_g_bet
     }
 }
 
+test "#1231: views made from bufferless tensors are refused where created with op, error, and shape/dtype" {
+    const m = qs.mlx;
+    const ErrCap = struct {
+        calls: usize = 0,
+        len: usize = 0,
+        buf: [1024]u8 = @splat(0),
+
+        fn onErr(msg_z: ?[*:0]const u8, data: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(data.?));
+            self.calls += 1;
+            const s = if (msg_z) |p| std.mem.span(p) else "";
+            const n = @min(s.len, self.buf.len);
+            @memcpy(self.buf[0..n], s[0..n]);
+            self.len = n;
+        }
+
+        fn reset(self: *@This()) void {
+            self.calls = 0;
+            self.len = 0;
+            var drain: [1024]u8 = undefined;
+            _ = m.takeError(&drain);
+        }
+
+        fn msg(self: *const @This()) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
+
+    var cap: ErrCap = .{};
+    m.mlx_set_error_handler(&ErrCap.onErr, &cap, null);
+    defer m.mlx_set_error_handler(null, null, null);
+    defer cap.reset();
+
+    const s = m.mlx_default_cpu_stream_new();
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+
+    // 1. Non-empty tensor with no backing buffer (`TensorLoc == .none` via `fromArenaTensor`).
+    const raw_1d = try qs.Tensor.initContiguous(null, 0, null, &.{4}, .float32);
+    const no_buf_1d = try m.fromArenaTensor(raw_1d);
+    defer _ = m.mlx_array_free(no_buf_1d);
+
+    const raw_2d = try qs.Tensor.initContiguous(null, 0, null, &.{ 1, 4 }, .bfloat16);
+    const no_buf_2d = try m.fromArenaTensor(raw_2d);
+    defer _ = m.mlx_array_free(no_buf_2d);
+
+    const raw_0d = try qs.Tensor.initContiguous(null, 0, null, &.{}, .float32);
+    const no_buf_0d = try m.fromArenaTensor(raw_0d);
+    defer _ = m.mlx_array_free(no_buf_0d);
+
+    const checkRefusal = struct {
+        fn run(c: *ErrCap, rc: c_int, want_op: []const u8, want_err: []const u8, want_shape: []const u8) !void {
+            try std.testing.expectEqual(@as(c_int, -1), rc);
+            try std.testing.expectEqual(@as(usize, 1), c.calls);
+            try std.testing.expect(std.mem.indexOf(u8, c.msg(), want_op) != null);
+            try std.testing.expect(std.mem.indexOf(u8, c.msg(), want_err) != null);
+            try std.testing.expect(std.mem.indexOf(u8, c.msg(), want_shape) != null);
+        }
+    }.run;
+
+    cap.reset();
+    try checkRefusal(&cap, m.mlx_reshape(&out, no_buf_1d, &[_]c_int{ 2, 2 }, 2, s), "mlx_reshape", "NoBackingBuffer", "float32[4]");
+
+    cap.reset();
+    try checkRefusal(&cap, m.mlx_broadcast_to(&out, no_buf_1d, &[_]c_int{ 2, 4 }, 2, s), "mlx_broadcast_to", "NoBackingBuffer", "float32[4]");
+
+    cap.reset();
+    try checkRefusal(&cap, m.mlx_slice(&out, no_buf_1d, &[_]c_int{0}, 1, &[_]c_int{2}, 1, &[_]c_int{1}, 1, s), "mlx_slice", "NoBackingBuffer", "float32[4]");
+
+    cap.reset();
+    try checkRefusal(&cap, m.mlx_slice(&out, no_buf_0d, null, 0, null, 0, null, 0, s), "mlx_slice", "NoBackingBuffer", "float32[]");
+
+    cap.reset();
+    try checkRefusal(&cap, m.mlx_transpose(&out, no_buf_2d, s), "mlx_transpose_axes", "NoBackingBuffer", "bfloat16[1,4]");
+
+    cap.reset();
+    try checkRefusal(&cap, m.mlx_transpose_axes(&out, no_buf_2d, &[_]c_int{ 1, 0 }, 2, s), "mlx_transpose_axes", "NoBackingBuffer", "bfloat16[1,4]");
+
+    cap.reset();
+    try checkRefusal(&cap, m.mlx_swapaxes(&out, no_buf_2d, 0, 1, s), "mlx_transpose_axes", "NoBackingBuffer", "bfloat16[1,4]");
+
+    cap.reset();
+    try checkRefusal(&cap, m.mlx_moveaxis(&out, no_buf_2d, 0, 0, s), "mlx_moveaxis", "NoBackingBuffer", "bfloat16[1,4]");
+
+    cap.reset();
+    try checkRefusal(&cap, m.mlx_expand_dims(&out, no_buf_1d, 0, s), "mlx_expand_dims_axes", "NoBackingBuffer", "float32[4]");
+
+    cap.reset();
+    try checkRefusal(&cap, m.mlx_squeeze(&out, no_buf_2d, s), "mlx_squeeze_axes", "NoBackingBuffer", "bfloat16[1,4]");
+
+    cap.reset();
+    try checkRefusal(&cap, m.mlx_as_strided(&out, no_buf_1d, &[_]c_int{4}, 1, &[_]i64{1}, 1, 0, s), "mlx_as_strided", "NoBackingBuffer", "float32[4]");
+
+    cap.reset();
+    try checkRefusal(&cap, m.mlx_view(&out, no_buf_1d, .int32, s), "mlx_view", "NoBackingBuffer", "float32[4]");
+
+    cap.reset();
+    try checkRefusal(&cap, m.mlx_stop_gradient(&out, no_buf_1d, s), "mlx_stop_gradient", "NoBackingBuffer", "float32[4]");
+
+    // Nested mlx_slice inside mlx_split_sections must fire the handler exactly once (calls == 1),
+    // naming mlx_split_sections and preserving the inner NoBackingBuffer reason (never leaking stale text).
+    var split_vec = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(split_vec);
+    cap.reset();
+    try checkRefusal(&cap, m.mlx_split_sections(&split_vec, no_buf_1d, &[_]c_int{2}, 1, 0, s), "mlx_split_sections", "NoBackingBuffer", "float32[4]");
+    var latched_split: [1024]u8 = undefined;
+    const latched_s = m.takeError(&latched_split) orelse return error.TestExpectedEqual;
+    try std.testing.expect(std.mem.indexOf(u8, latched_s, "mlx_split_sections") != null);
+    try std.testing.expect(std.mem.indexOf(u8, latched_s, "NoBackingBuffer") != null);
+
+    // 2. Zero-element host float64 arrays still permit 0-element views on CPU, while non-empty
+    //    as_strided views over a 0-byte host buffer are refused with NoBackingBuffer.
+    const zf64 = m.mlx_array_new_data(null, &[_]c_int{ 0, 2 }, 2, .float64);
+    defer _ = m.mlx_array_free(zf64);
+    cap.reset();
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_reshape(&out, zf64, &[_]c_int{ 2, 0 }, 2, s));
+    try std.testing.expectEqual(@as(usize, 0), cap.calls);
+    cap.reset();
+    try checkRefusal(&cap, m.mlx_as_strided(&out, zf64, &[_]c_int{2}, 1, &[_]i64{0}, 1, 0, s), "mlx_as_strided", "NoBackingBuffer", "float64[0,2]");
+}
+
+test "#1231: runtime error-recording check catches unrecorded -1 and passes across failing mlx_* exports" {
+    const m = qs.mlx;
+    const ErrCap = struct {
+        calls: usize = 0,
+        len: usize = 0,
+        buf: [1024]u8 = @splat(0),
+
+        fn onErr(msg_z: ?[*:0]const u8, data: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(data.?));
+            self.calls += 1;
+            const s = if (msg_z) |p| std.mem.span(p) else "";
+            const n = @min(s.len, self.buf.len);
+            @memcpy(self.buf[0..n], s[0..n]);
+            self.len = n;
+        }
+
+        fn reset(self: *@This()) void {
+            self.calls = 0;
+            self.len = 0;
+            var drain: [1024]u8 = undefined;
+            _ = m.takeError(&drain);
+        }
+
+        fn msg(self: *const @This()) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
+
+    const assertRecorded = struct {
+        fn check(c: *const ErrCap, rc: c_int, want_fn: []const u8) !void {
+            if (rc != -1) return error.ExpectedFailure;
+            if (c.calls == 0 or c.len == 0) return error.UnrecordedFailure;
+            if (c.calls != 1) return error.DuplicateErrorCallback;
+            if (std.mem.indexOf(u8, c.msg(), want_fn) == null) return error.MissingFunctionName;
+        }
+    }.check;
+
+    var cap: ErrCap = .{};
+    m.mlx_set_error_handler(&ErrCap.onErr, &cap, null);
+    defer m.mlx_set_error_handler(null, null, null);
+    defer cap.reset();
+
+    // Negative proof: the checker itself fails closed when a -1 return records no message.
+    cap.reset();
+    try std.testing.expectError(error.UnrecordedFailure, assertRecorded(&cap, -1, "mlx_fake"));
+
+    const s = m.mlx_default_gpu_stream_new();
+    const empty = m.mlx_array_new();
+    defer _ = m.mlx_array_free(empty);
+    const null_arr: m.mlx_array = .{ .ctx = null };
+    const f64_vals = [_]f64{ 1.0, 2.0, 3.0, 4.0 };
+    const f64_arr = m.mlx_array_new_data(&f64_vals, &[_]c_int{ 2, 2 }, 2, .float64);
+    defer _ = m.mlx_array_free(f64_arr);
+    const empty_vec = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(empty_vec);
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    var out_vec = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(out_vec);
+
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_take_along_axis(&out, empty, empty, 0, s), "mlx_take_along_axis");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_take_along_axis(&out, null_arr, empty, 0, s), "mlx_take_along_axis");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_take_along_axis(&out, f64_arr, empty, 0, s), "mlx_take_along_axis");
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "float64[2,2]") != null);
+
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_put_along_axis(&out, empty, empty, empty, 0, s), "mlx_put_along_axis");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_scatter_add_axis(&out, empty, empty, empty, 0, s), "mlx_scatter_add_axis");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_take(&out, empty, empty, s), "mlx_take");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_reshape(&out, empty, &[_]c_int{1}, 1, s), "mlx_reshape");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_broadcast_to(&out, empty, &[_]c_int{1}, 1, s), "broadcast_to");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_slice(&out, empty, null, 0, null, 0, null, 0, s), "mlx_slice");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_transpose(&out, empty, s), "mlx_transpose");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_swapaxes(&out, empty, 0, 1, s), "mlx_swapaxes");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_moveaxis(&out, empty, 0, 1, s), "moveaxis");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_expand_dims(&out, empty, 0, s), "mlx_expand_dims");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_squeeze(&out, empty, s), "mlx_squeeze");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_as_strided(&out, empty, &[_]c_int{1}, 1, &[_]i64{1}, 1, 0, s), "mlx_as_strided");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_view(&out, empty, .float32, s), "mlx_view");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_matmul(&out, empty, empty, s), "mlx_matmul");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_addmm(&out, empty, empty, empty, 1.0, 1.0, s), "mlx_addmm");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_add(&out, empty, empty, s), "mlx_add");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_bitwise_and(&out, empty, empty, s), "bitwise_and");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_astype(&out, empty, .float32, s), "mlx_astype");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_sum_axis(&out, empty, 0, false, s), "mlx_sum_axis");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_concatenate_axis(&out, empty_vec, 0, s), "mlx_concatenate_axis");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_split(&out_vec, empty, 2, 0, s), "mlx_split");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_split_sections(&out_vec, empty, &[_]c_int{1}, 1, 0, s), "split");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_pad(&out, empty, &[_]c_int{0}, 1, &[_]c_int{0}, 1, &[_]c_int{0}, 1, empty, "constant", s), "mlx_pad");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_softmax_axis(&out, empty, 0, false, s), "mlx_softmax_axis");
+    var out2 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out2);
+    const bad_key_vals = [_]u32{ 1, 2, 3 };
+    const bad_key = m.mlx_array_new_data(&bad_key_vals, &[_]c_int{3}, 1, .uint32);
+    defer _ = m.mlx_array_free(bad_key);
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_random_split(&out, &out2, bad_key, s), "mlx_random_split");
+    {
+        var str_out = m.mlx_string_new();
+        defer _ = m.mlx_string_free(str_out);
+        cap.reset();
+        try assertRecorded(&cap, m.mlx_array_tostring(&str_out, empty), "tostring");
+        var i32_out: i32 = 0;
+        cap.reset();
+        try assertRecorded(&cap, m.mlx_array_item_int32(&i32_out, empty), "mlx_array_item_int32");
+        var f32_out: f32 = 0;
+        cap.reset();
+        try assertRecorded(&cap, m.mlx_array_item_float32(&f32_out, empty), "mlx_array_item_float32");
+    }
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_quantize(&out_vec, empty, .{ .value = 64, .has_value = true }, .{ .value = 4, .has_value = true }, "affine", null_arr, s), "mlx_quantize");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_quantized_matmul(&out, empty, empty, empty, empty, true, .{ .value = 64, .has_value = true }, .{ .value = 4, .has_value = true }, "affine", s), "mlx_quantized_matmul");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_gather_qmm(&out, empty, empty, empty, empty, null_arr, null_arr, true, .{ .value = 64, .has_value = true }, .{ .value = 4, .has_value = true }, "affine", null_arr, false, s), "mlx_gather_qmm");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_gather_qmm(&out, empty, empty, empty, null_arr, null_arr, null_arr, true, .{ .value = 32, .has_value = true }, .{ .value = 8, .has_value = true }, "mxfp8", null_arr, false, s), "mlx_gather_qmm");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_fast_rms_norm(&out, empty, null_arr, 1e-5, s), "mlx_fast_rms_norm");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_fast_layer_norm(&out, empty, null_arr, null_arr, 1e-5, s), "mlx_fast_layer_norm");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_fast_rope(&out, empty, 2, false, .{ .value = 10000.0, .has_value = true }, 1.0, 0, null_arr, s), "mlx_fast_rope");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_fast_scaled_dot_product_attention(&out, empty, empty, empty, 1.0, "", null_arr, null_arr, false, s), "mlx_fast_scaled_dot_product_attention");
+    cap.reset();
+    try assertRecorded(&cap, m.mlx_fast_metal_kernel_apply(&out_vec, .{ .ctx = null }, empty_vec, .{ .ctx = null }, s), "mlx_fast_metal_kernel_apply");
+}
+
+test "#1231 Row 5: swallowed stream-drain flush error leaves no ErrFrame or global error behind" {
+    const m = qs.mlx;
+    const sa = m.slice_a_test;
+    const Stub = struct {
+        var dummy_q: u8 = 0;
+        var dummy_e: u8 = 0;
+        var vt: qs.backend.VTable = undefined;
+        fn failCommit(_: *anyopaque) qs.ext.Error!void {
+            return qs.ext.Error.CommandBufferCommitFailed;
+        }
+        fn noopEncoder(_: *anyopaque) qs.ext.Error!*anyopaque {
+            return @ptrCast(&dummy_q);
+        }
+        fn noopEnd(_: *anyopaque) void {}
+        fn noopBegin(_: *anyopaque, _: bool) qs.ext.Error!*anyopaque {
+            return @ptrCast(&dummy_q);
+        }
+        fn noopRelease(_: *anyopaque) void {}
+        fn noopSig(_: *anyopaque, _: *anyopaque, _: u64) qs.ext.Error!void {}
+        fn noopAddHandler(_: *anyopaque, _: qs.backend.CmdCompletedFn, _: ?*anyopaque) qs.ext.Error!void {}
+        fn noopEventVal(_: *anyopaque) u64 {
+            return 0;
+        }
+        fn noopEventSet(_: *anyopaque, _: u64) void {}
+    };
+    Stub.vt = qs.backend.stubVTable(.metal);
+    Stub.vt.cmdBegin = Stub.noopBegin;
+    Stub.vt.cmdBeginCompute = Stub.noopEncoder;
+    Stub.vt.encEnd = Stub.noopEnd;
+    Stub.vt.cmdSignalEvent = Stub.noopSig;
+    Stub.vt.cmdAddCompletedHandler = Stub.noopAddHandler;
+    Stub.vt.cmdCommitAsync = Stub.failCommit;
+    Stub.vt.cmdRelease = Stub.noopRelease;
+    Stub.vt.eventValue = Stub.noopEventVal;
+    Stub.vt.eventSignalCpu = Stub.noopEventSet;
+
+    const ErrCap = struct {
+        calls: usize = 0,
+        len: usize = 0,
+        buf: [1024]u8 = @splat(0),
+        fn onErr(msg_z: ?[*:0]const u8, data: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(data.?));
+            self.calls += 1;
+            const s = if (msg_z) |p| std.mem.span(p) else "";
+            const n = @min(s.len, self.buf.len);
+            @memcpy(self.buf[0..n], s[0..n]);
+            self.len = n;
+        }
+        fn reset(self: *@This()) void {
+            self.calls = 0;
+            self.len = 0;
+            var drain: [1024]u8 = undefined;
+            _ = m.takeError(&drain);
+        }
+        fn msg(self: *const @This()) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
+    var cap: ErrCap = .{};
+    m.mlx_set_error_handler(&ErrCap.onErr, &cap, null);
+    defer m.mlx_set_error_handler(null, null, null);
+    defer cap.reset();
+
+    const queue: qs.Stream = .{ .vt = &Stub.vt, .raw = @ptrCast(&Stub.dummy_q) };
+    const ev: qs.Event = .{ .vt = &Stub.vt, .raw = @ptrCast(&Stub.dummy_e), .owned = false };
+    var st: sa.EpochStream = undefined;
+    try sa.initInPlace(&st, queue, ev);
+    _ = try sa.openEager(&st);
+    cap.reset();
+    sa.deinit(&st);
+    try std.testing.expect(!sa.activeErrFrameForTest());
+    try std.testing.expectEqual(@as(usize, 0), cap.calls);
+    try std.testing.expect(!m.errorPending());
+
+    // Subsequent failing call reports ONLY its own failure.
+    const empty = m.mlx_array_new();
+    defer _ = m.mlx_array_free(empty);
+    var qvec = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(qvec);
+    const cs = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(cs);
+    try std.testing.expectEqual(@as(c_int, -1), m.mlx_quantize(&qvec, empty, .{ .value = 7, .has_value = true }, .{ .value = 4, .has_value = true }, "affine", m.mlx_array_new(), cs));
+    try std.testing.expectEqual(@as(usize, 1), cap.calls);
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "mlx_quantize") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "CommandBufferCommitFailed") == null);
+}
+
+test "#1231 Row 6 & Row 7a: map iterator return codes and cross-thread ErrFrame isolation" {
+    const m = qs.mlx;
+    const ErrCap = struct {
+        mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+        calls: usize = 0,
+        len: usize = 0,
+        buf: [1024]u8 = @splat(0),
+        fn onErr(msg_z: ?[*:0]const u8, data: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(data.?));
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            self.calls += 1;
+            const s = if (msg_z) |p| std.mem.span(p) else "";
+            const n = @min(s.len, self.buf.len);
+            @memcpy(self.buf[0..n], s[0..n]);
+            self.len = n;
+        }
+        fn reset(self: *@This()) void {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            self.calls = 0;
+            self.len = 0;
+            var drain: [1024]u8 = undefined;
+            _ = m.takeError(&drain);
+        }
+    };
+    var cap: ErrCap = .{};
+    m.mlx_set_error_handler(&ErrCap.onErr, &cap, null);
+    defer m.mlx_set_error_handler(null, null, null);
+    defer cap.reset();
+
+    // Row 6: mlx_map_string_to_array_iterator_next returns 0 (item), 2 (end, 0 errors), 1 (error, 1 callback).
+    const mp = m.mlx_map_string_to_array_new();
+    defer _ = m.mlx_map_string_to_array_free(mp);
+    const v_arr = m.mlx_array_new_float(3.0);
+    defer _ = m.mlx_array_free(v_arr);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_insert(mp, "k1", v_arr));
+    const it = m.mlx_map_string_to_array_iterator_new(mp);
+    defer _ = m.mlx_map_string_to_array_iterator_free(it);
+    var k_out: ?[*:0]const u8 = null;
+    var a_out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(a_out);
+    cap.reset();
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_iterator_next(&k_out, &a_out, it));
+    try std.testing.expectEqual(@as(c_int, 2), m.mlx_map_string_to_array_iterator_next(&k_out, &a_out, it));
+    try std.testing.expectEqual(@as(usize, 0), cap.calls);
+    try std.testing.expectEqual(@as(c_int, 1), m.mlx_map_string_to_array_iterator_next(&k_out, &a_out, .{}));
+    try std.testing.expectEqual(@as(usize, 1), cap.calls);
+    try std.testing.expect(!m.slice_a_test.activeErrFrameForTest());
+
+    // Row 7a: Thread A failing `mlx_add` does not pollute Thread B's `ErrFrame` on `mlx_reshape`.
+    cap.reset();
+    const Worker = struct {
+        fn run() void {
+            const s_w = m.mlx_default_cpu_stream_new();
+            defer _ = m.mlx_stream_free(s_w);
+            const e_w = m.mlx_array_new();
+            defer _ = m.mlx_array_free(e_w);
+            var out_w = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out_w);
+            for (0..32) |_| {
+                _ = m.mlx_add(&out_w, e_w, e_w, s_w);
+            }
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Worker.run, .{});
+    const s_m = m.mlx_default_cpu_stream_new();
+    defer _ = m.mlx_stream_free(s_m);
+    const e_m = m.mlx_array_new();
+    defer _ = m.mlx_array_free(e_m);
+    var out_m = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out_m);
+    for (0..32) |_| {
+        try std.testing.expectEqual(@as(c_int, -1), m.mlx_reshape(&out_m, e_m, &[_]c_int{1}, 1, s_m));
+    }
+    th.join();
+    try std.testing.expect(!m.slice_a_test.activeErrFrameForTest());
+    try std.testing.expectEqual(@as(usize, 64), cap.calls);
+}
+
+test "#1231: user closures and error handlers run outside outer ErrFrame without losing or doubling errors" {
+    const m = qs.mlx;
+    const ErrCap = struct {
+        calls: usize = 0,
+        len: usize = 0,
+        buf: [1024]u8 = @splat(0),
+        saw_no_frame_in_handler: bool = false,
+
+        fn onErr(msg_z: ?[*:0]const u8, data: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(data.?));
+            self.calls += 1;
+            if (!m.slice_a_test.activeErrFrameForTest()) self.saw_no_frame_in_handler = true;
+            const s = if (msg_z) |p| std.mem.span(p) else "";
+            const n = @min(s.len, self.buf.len);
+            @memcpy(self.buf[0..n], s[0..n]);
+            self.len = n;
+        }
+        fn msg(self: *const @This()) []const u8 {
+            return self.buf[0..self.len];
+        }
+        fn reset(self: *@This()) void {
+            self.calls = 0;
+            self.len = 0;
+            self.saw_no_frame_in_handler = false;
+            var drain: [1024]u8 = undefined;
+            _ = m.takeError(&drain);
+        }
+    };
+
+    const ClosureCtx = struct {
+        ret_rc: c_int,
+        inner_rc: c_int = 99,
+        saw_no_frame: bool = false,
+
+        fn fun(res: *m.mlx_vector_array, _: m.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(payload.?));
+            self.saw_no_frame = !m.slice_a_test.activeErrFrameForTest();
+            var out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out);
+            const vals = [_]f64{ 1, 2, 3, 4 };
+            const f = m.mlx_array_new_data(&vals, &[_]c_int{4}, 1, .float64);
+            defer _ = m.mlx_array_free(f);
+            self.inner_rc = m.mlx_reshape(&out, f, &[_]c_int{ 2, 2 }, 2, m.mlx_default_gpu_stream_new());
+            res.* = m.mlx_vector_array_new();
+            return self.ret_rc;
+        }
+    };
+
+    var cap: ErrCap = .{};
+    m.mlx_set_error_handler(&ErrCap.onErr, &cap, null);
+    defer m.mlx_set_error_handler(null, null, null);
+    defer cap.reset();
+
+    const empty_in = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(empty_in);
+
+    // (a) Direct closure: failing inner mlx_reshape, closure returns 0 -> rc==0, calls==1, message names float64.
+    {
+        var cctx: ClosureCtx = .{ .ret_rc = 0 };
+        const cls = m.mlx_closure_new_func_payload(&ClosureCtx.fun, &cctx, null);
+        defer _ = m.mlx_closure_free(cls);
+        var out_v = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(out_v);
+        cap.reset();
+        const rc = m.mlx_closure_apply(&out_v, cls, empty_in);
+        try std.testing.expectEqual(@as(c_int, 0), rc);
+        try std.testing.expect(cctx.saw_no_frame);
+        try std.testing.expect(cctx.inner_rc != 0);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "float64") != null);
+        try std.testing.expect(m.errorPending());
+    }
+
+    // (b) Direct closure: failing inner mlx_reshape, closure returns -1 -> rc==-1, calls==1 (no duplicate fallback).
+    {
+        var cctx: ClosureCtx = .{ .ret_rc = -1 };
+        const cls = m.mlx_closure_new_func_payload(&ClosureCtx.fun, &cctx, null);
+        defer _ = m.mlx_closure_free(cls);
+        var out_v = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(out_v);
+        cap.reset();
+        const rc = m.mlx_closure_apply(&out_v, cls, empty_in);
+        try std.testing.expectEqual(@as(c_int, -1), rc);
+        try std.testing.expect(cctx.saw_no_frame);
+        try std.testing.expect(cctx.inner_rc != 0);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "float64") != null);
+    }
+
+    // (c) Compiled closure (mlx_compile -> mlx_closure_apply): both ret_rc==0 and ret_rc==-1.
+    for ([_]c_int{ 0, -1 }) |ret_rc| {
+        var cctx: ClosureCtx = .{ .ret_rc = ret_rc };
+        const raw_cls = m.mlx_closure_new_func_payload(&ClosureCtx.fun, &cctx, null);
+        defer _ = m.mlx_closure_free(raw_cls);
+        var comp_cls: m.mlx_closure = .{};
+        defer _ = m.mlx_closure_free(comp_cls);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&comp_cls, raw_cls, false));
+        var out_v = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(out_v);
+        cap.reset();
+        const rc = m.mlx_closure_apply(&out_v, comp_cls, empty_in);
+        try std.testing.expectEqual(ret_rc, rc);
+        try std.testing.expect(cctx.saw_no_frame);
+        try std.testing.expect(cctx.inner_rc != 0);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expect(cap.saw_no_frame_in_handler);
+        try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "float64") != null);
+    }
+    try std.testing.expect(!m.slice_a_test.activeErrFrameForTest());
+}
+
+test "#1231: concurrent mlx_set_error_handler dtor waits until in-flight error handler returns" {
+    const m = qs.mlx;
+    const S = struct {
+        extern "c" fn usleep(usec: c_uint) c_int;
+        var entered = std.atomic.Value(bool).init(false);
+        var dtor_ran = std.atomic.Value(bool).init(false);
+        var dtor_during = std.atomic.Value(bool).init(false);
+
+        fn onErr(_: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+            entered.store(true, .release);
+            var i: usize = 0;
+            while (i < 50) : (i += 1) {
+                if (dtor_ran.load(.acquire)) {
+                    dtor_during.store(true, .release);
+                    return;
+                }
+                _ = usleep(1000);
+            }
+        }
+        fn dtor(_: ?*anyopaque) callconv(.c) void {
+            dtor_ran.store(true, .release);
+        }
+        fn other(_: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {}
+        fn swapper() void {
+            while (!entered.load(.acquire)) _ = usleep(100);
+            m.mlx_set_error_handler(&other, null, null);
+        }
+    };
+    S.entered.store(false, .release);
+    S.dtor_ran.store(false, .release);
+    S.dtor_during.store(false, .release);
+
+    var dummy: u8 = 0;
+    m.mlx_set_error_handler(&S.onErr, &dummy, &S.dtor);
+    defer {
+        m.mlx_set_error_handler(null, null, null);
+        var drain: [1024]u8 = undefined;
+        _ = m.takeError(&drain);
+    }
+    const t = try std.Thread.spawn(.{}, S.swapper, .{});
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    const vals = [_]f64{ 1, 2, 3, 4 };
+    const f = m.mlx_array_new_data(&vals, &[_]c_int{4}, 1, .float64);
+    defer _ = m.mlx_array_free(f);
+    try std.testing.expectEqual(@as(c_int, -1), m.mlx_reshape(&out, f, &[_]c_int{ 2, 2 }, 2, m.mlx_default_gpu_stream_new()));
+    t.join();
+    try std.testing.expect(S.dtor_ran.load(.acquire));
+    try std.testing.expect(!S.dtor_during.load(.acquire));
+}
+
 test {
     _ = @import("pagesize_slice_b_tests.zig");
     _ = @import("memory_budget_owner_tests.zig");

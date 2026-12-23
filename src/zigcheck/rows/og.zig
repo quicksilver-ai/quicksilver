@@ -64,6 +64,7 @@ pub const rows = [_]Row{
             .{ .path = "src/root.zig", .decl = "Context.commitResidency" },
             .{ .path = "src/lifecycle/hold.zig" },
             .{ .path = "src/encoder.zig", .decl = "CommandBuffer.begin" },
+            .{ .path = "src/mlx_compat/api.zig", .decl = "commitResidency" },
             .{ .path = "src/mlx_compat/mlx.zig", .decl = "ActiveStream.commitAndTrackLocked" },
             .{ .path = "src/mlx_compat/mlx.zig", .decl = "commitResidency" },
             .{ .path = "src/mlx_compat/mlx.zig", .decl = "qs_mlx_commit_residency" },

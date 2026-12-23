@@ -84,9 +84,10 @@ This section is the one list of reporting rules for Metal performance work. Othe
 9. Report B=1 short context, B=1 at 16K context and the B=64 sweep in separate tables.
 10. Label pending results as pending.
 11. Guard microbenchmarks and synthetic harnesses against GPU power-state and cache artifacts. On M5 Ultra ([issue #1389](https://github.com/quicksilver-ai/quicksilver/issues/1389)):
-    - Warm up before the first timed sample (at least 50 ms on M5 Ultra). Never time a kernel right after an idle pause. On M5 Ultra, a pause of 60 ms or longer drops the GPU to an idle state, where an ALU probe (a compute-only probe with no memory traffic) ran 2.56× slower.
-    - Run candidate and baseline next to each other in ABBA order (A, B, B, A: a forward pass, then a reverse pass). Never interleave synthetic ALU probes inside a timed bandwidth loop, as they can raise the GPU clock. Light wide-grid memory streams such as a BF16 GEMV (matrix-vector multiply) can stay at about 340 GB/s while heavier kernels reach about 1,030 GB/s.
-    - Stay outside the system-level cache (SLC) cliff. On M5 Ultra, the cliff starts between 64 and 96 MiB for a single read stream; issue #1389 also gives the curve for three buffers. Keep SLC working sets at 64 MiB or smaller and main-memory (DRAM) working sets above 256 MiB.
+    - Warm up for at least 50 ms before the first timed sample. Never time a kernel right after an idle pause. A pause of 60 ms or longer drops the GPU to an idle state. In that state, an ALU probe (a compute-only probe with no memory traffic) ran 2.56× slower.
+    - Run candidate and baseline next to each other in ABBA order (A, B, B, A: a forward pass, then a reverse pass).
+    - Never interleave synthetic ALU probes inside a timed bandwidth loop, as they can raise the GPU clock. Light memory streams over a wide grid, such as a BF16 GEMV (matrix-vector multiply), can stay at about 340 GB/s while heavier kernels reach about 1,030 GB/s.
+    - Stay outside the system-level cache (SLC) cliff. The cliff starts between 64 and 96 MiB for a single read stream; issue #1389 also gives the curve for three buffers. Keep the bytes a test reads and writes at 64 MiB or less for an SLC test, and above 256 MiB for a main-memory (DRAM) test.
     - Before claiming a win in a synthetic loop, verify that the baseline reproduces the real model's measured speed and kernel shapes.
 
 ## Metal safety rules in the code today

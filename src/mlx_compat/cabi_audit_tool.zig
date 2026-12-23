@@ -149,6 +149,7 @@ comptime {
         checkSig("qs_ext_last_error", ext_h_c.qs_ext_last_error, c_abi.qs_ext_last_error),
         checkSig("qs_ext_set_math_order", ext_h_c.qs_ext_set_math_order, c_abi.qs_ext_set_math_order),
         checkSig("qs_ext_get_math_order", ext_h_c.qs_ext_get_math_order, c_abi.qs_ext_get_math_order),
+        checkSig("qs_ext_set_memory_budget", ext_h_c.qs_ext_set_memory_budget, c_abi.qs_ext_set_memory_budget),
         checkSig("qs_mlx_prewarm_pool", ext_h_c.qs_mlx_prewarm_pool, c_abi.qs_mlx_prewarm_pool),
         checkSig("qs_mlx_commit_residency", ext_h_c.qs_mlx_commit_residency, c_abi.qs_mlx_commit_residency),
         checkSig("qs_mlx_set_stream_cb_dispatches", ext_h_c.qs_mlx_set_stream_cb_dispatches, c_abi.qs_mlx_set_stream_cb_dispatches),
