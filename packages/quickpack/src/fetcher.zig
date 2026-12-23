@@ -9309,6 +9309,7 @@ test "error-path: purgeWeightHistoryClones, detachWeight, pruneWeight, cloneStor
             defer lf_copy.deinit();
             try detachWeight(a, &lf_copy, "ep-weight", "w1");
             _ = try pruneWeight(a, &lf_copy, "ep-weight", "w1", stg);
+            fsopen.deleteRelTreeBestEffort(a, stg);
             try cloneStoreToStage(a, io_in, stg, "w1");
             var opened_st = try store.Store.openOptional(a, ".", .live);
             defer opened_st.deinit(a);

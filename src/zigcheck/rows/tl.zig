@@ -133,6 +133,20 @@ pub const rows = [_]Row{
                 .remover = "none: std.Thread.spawn signal watcher",
             },
             .{
+                .site = .{ .path = "packages/quickserve/src/main.zig", .decl = "runQpkInstallWeight" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "delegates opt-in weight pack download to qpk install --weight after explicit TTY [y/N] confirmation (#1456)",
+                .remover = "none: qsrv delegates weight installs to qpk",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/main.zig", .decl = "runQpkInstallWeight" },
+                .name = "argv",
+                .count = 1,
+                .reason = "passes qpk install --weight <name> [--endpoint <ep>] argv after explicit TTY [y/N] confirmation (#1456)",
+                .remover = "none: qsrv delegates weight installs to qpk",
+            },
+            .{
                 .site = .{ .path = "packages/quickserve/src/tests.zig", .decl = "fakeOpen" },
                 .name = "spawn",
                 .count = 1,

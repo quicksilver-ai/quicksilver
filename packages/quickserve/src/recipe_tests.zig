@@ -2498,3 +2498,300 @@ test "qpk model engine lookup (#1455): 0, 1, >1 models on and off a terminal, ro
         try std.testing.expect(std.mem.endsWith(u8, res.engine_library_path.?, "/zig-out/lib/libqwen4.dylib"));
     }
 }
+
+test "serve.weight (#1456): schema parsing, inheritance across recipe chains, invalid name refusal, and trace" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Invalid serve.weight names fail closed.
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.InvalidServeValue, qs.recipes.parseServeBlock(
+            gpa,
+            "serve:\n  weight: ../escape\n",
+            "recipes/metal/bad.yaml",
+            &diag,
+        ));
+    }
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.InvalidServeValue, qs.recipes.parseServeBlock(
+            gpa,
+            "serve:\n  weight: 123\n",
+            "recipes/metal/bad.yaml",
+            &diag,
+        ));
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg/recipes/metal");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "pkg/recipes/metal/default.yaml",
+        .data =
+        \\recipe:
+        \\  schema: 2
+        \\target:
+        \\  vendor: apple
+        \\  os: macos
+        \\  arch: arm64
+        \\serve:
+        \\  context: 16384
+        \\  weight: qwen4-oq4e
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "pkg/recipes/metal/apple10@hint8.yaml",
+        .data =
+        \\recipe:
+        \\  schema: 2
+        \\  extends: default
+        \\target:
+        \\  vendor: apple
+        \\  os: macos
+        \\  arch: arm64
+        \\  gpu_family: apple10
+        \\serve:
+        \\  weight: qwen4-hint8
+        \\  engine_options:
+        \\    route: hint8
+        \\
+        ,
+    });
+    const pkg_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/pkg", .{&tmp.sub_path});
+    defer gpa.free(pkg_dir);
+
+    var rset = try qs.recipes.loadServeRecipeSet(gpa, io, pkg_dir, null, null);
+    defer rset.deinit(gpa);
+
+    var dev = try qd.testProfile(gpa, .{
+        .name = "apple-m5-max",
+        .vendor = qd.Vendor.apple,
+        .arch = qd.Arch.arm64,
+        .os = qd.Os.macos,
+        .gpu_family = "apple10",
+        .endpoints = @as([]const []const u8, &.{"metal"}),
+    }, .host);
+    defer dev.deinit(gpa);
+
+    // Base recipe sets weight=qwen4-oq4e.
+    {
+        var resolved = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &dev,
+            .backend = "metal",
+            .set = &rset,
+        }, null);
+        defer resolved.deinit(gpa);
+        try std.testing.expectEqualStrings("qwen4-oq4e", resolved.weight.?);
+    }
+
+    // Variant child overrides weight -> qwen4-hint8 and records trace provenance.
+    {
+        var resolved = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &dev,
+            .backend = "metal",
+            .set = &rset,
+            .variant = "hint8",
+        }, null);
+        defer resolved.deinit(gpa);
+        try std.testing.expectEqualStrings("qwen4-hint8", resolved.weight.?);
+        var saw_weight_trace = false;
+        for (resolved.traces) |t| {
+            if (std.mem.eql(u8, t.key, "weight")) {
+                try std.testing.expectEqualStrings("qwen4-hint8", t.effective_value);
+                try std.testing.expectEqualStrings("metal/apple10@hint8", t.source);
+                saw_weight_trace = true;
+            }
+        }
+        try std.testing.expect(saw_weight_trace);
+    }
+}
+
+test "optional weight prompt (#1456): recipe serve.weight disambiguates, prompts with size on TTY, refuses non-TTY, and picks from optional catalog" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const FakeInstaller = struct {
+        var call_count: usize = 0;
+        var last_weight_buf: [64]u8 = undefined;
+        var last_weight_len: usize = 0;
+        var last_endpoint_buf: [32]u8 = undefined;
+        var last_endpoint_len: usize = 0;
+
+        fn reset() void {
+            call_count = 0;
+            last_weight_len = 0;
+            last_endpoint_len = 0;
+        }
+
+        fn install(alloc: std.mem.Allocator, io_in: std.Io, project_dir: []const u8, weight_name: []const u8, endpoint: ?[]const u8) anyerror!void {
+            call_count += 1;
+            @memcpy(last_weight_buf[0..weight_name.len], weight_name);
+            last_weight_len = weight_name.len;
+            if (endpoint) |ep| {
+                @memcpy(last_endpoint_buf[0..ep.len], ep);
+                last_endpoint_len = ep.len;
+            }
+            const dir_path = try std.fmt.allocPrint(alloc, "{s}/.quickpack/weights/{s}", .{ project_dir, weight_name });
+            defer alloc.free(dir_path);
+            try std.Io.Dir.cwd().createDirPath(io_in, dir_path);
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/.quickpack/models/qwen4");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/quickpack.yaml",
+        .data = "package:\n  name: app\n  version: 0.1.0\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/.quickpack/models/qwen4/quickpack.yaml",
+        .data =
+        \\package:
+        \\  name: qwen4
+        \\  kind: model
+        \\  version: 0.1.0
+        \\weights:
+        \\  qwen4-hint8:
+        \\    source: hf://org/qwen4-hint8@rev1
+        \\    optional: true
+        \\    size: 24 GiB
+        \\  qwen4-oq4e:
+        \\    source: hf://org/qwen4-oq4e@rev2
+        \\    optional: true
+        \\    size: 16 GiB
+        \\
+        ,
+    });
+    const proj_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/proj", .{&tmp.sub_path});
+    defer gpa.free(proj_dir);
+    const eng_dir = try std.fmt.allocPrint(gpa, "{s}/.quickpack/models/qwen4", .{proj_dir});
+    defer gpa.free(eng_dir);
+
+    // 1. Uninstalled recipe serve.weight OFF TTY: never installs; fails closed naming size, source, and exact qpk command.
+    FakeInstaller.reset();
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = proj_dir,
+            .recipe_weight = "qwen4-hint8",
+            .recipe_label = "metal/apple10@hint8",
+            .engine_package_dir = eng_dir,
+            .endpoint = "metal",
+            .picker = null,
+            .install_weight_fn = FakeInstaller.install,
+        }, &diag));
+        try std.testing.expectEqual(@as(usize, 0), FakeInstaller.call_count);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "24 GiB") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qpk install --weight qwen4-hint8") != null);
+    }
+
+    // 2. Uninstalled recipe serve.weight ON TTY, user answers 'n' (and empty Enter): shows size, never installs.
+    FakeInstaller.reset();
+    for ([_][]const u8{ "n\n", "\n" }) |ans| {
+        var r = std.Io.Reader.fixed(ans);
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.WeightInstallDeclined, qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = proj_dir,
+            .recipe_weight = "qwen4-hint8",
+            .recipe_label = "metal/apple10@hint8",
+            .engine_package_dir = eng_dir,
+            .endpoint = "metal",
+            .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
+            .install_weight_fn = FakeInstaller.install,
+        }, &diag));
+        try std.testing.expectEqual(@as(usize, 0), FakeInstaller.call_count);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "24 GiB") != null);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "[y/N]") != null);
+    }
+
+    // 3. No recipe_weight + 0 installed weights + 2 optional weights: off TTY fails closed listing names & sizes;
+    //    on TTY shows sizes in picker, picks 2 (qwen4-oq4e), confirms 'y', and installs ONLY qwen4-oq4e.
+    FakeInstaller.reset();
+    {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.ModelPackMissing, qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = proj_dir,
+            .engine_package_dir = eng_dir,
+            .endpoint = "metal",
+            .picker = null,
+            .install_weight_fn = FakeInstaller.install,
+        }, &diag));
+        try std.testing.expectEqual(@as(usize, 0), FakeInstaller.call_count);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qwen4-hint8 (24 GiB)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qwen4-oq4e (16 GiB)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "qpk install --weight <name>") != null);
+    }
+    {
+        var r = std.Io.Reader.fixed("2\ny\n");
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = proj_dir,
+            .engine_package_dir = eng_dir,
+            .endpoint = "metal",
+            .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
+            .install_weight_fn = FakeInstaller.install,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), FakeInstaller.call_count);
+        try std.testing.expectEqualStrings("qwen4-oq4e", FakeInstaller.last_weight_buf[0..FakeInstaller.last_weight_len]);
+        try std.testing.expectEqualStrings("metal", FakeInstaller.last_endpoint_buf[0..FakeInstaller.last_endpoint_len]);
+        try std.testing.expectEqualStrings("qwen4-oq4e", res.package_name.?);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "24 GiB") != null);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "16 GiB") != null);
+    }
+
+    // 4. Uninstalled recipe serve.weight (qwen4-hint8) ON TTY, user answers 'y': installs and resolves.
+    FakeInstaller.reset();
+    {
+        var r = std.Io.Reader.fixed("y\n");
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = proj_dir,
+            .recipe_weight = "qwen4-hint8",
+            .recipe_label = "metal/apple10@hint8",
+            .engine_package_dir = eng_dir,
+            .endpoint = "metal",
+            .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
+            .install_weight_fn = FakeInstaller.install,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), FakeInstaller.call_count);
+        try std.testing.expectEqualStrings("qwen4-hint8", FakeInstaller.last_weight_buf[0..FakeInstaller.last_weight_len]);
+        try std.testing.expectEqualStrings("qwen4-hint8", res.package_name.?);
+    }
+
+    // 5. Now BOTH qwen4-hint8 and qwen4-oq4e are installed: recipe serve.weight disambiguates with ZERO prompting,
+    //    and explicit --model flag still beats recipe serve.weight.
+    FakeInstaller.reset();
+    {
+        var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = proj_dir,
+            .recipe_weight = "qwen4-hint8",
+            .engine_package_dir = eng_dir,
+            .picker = null,
+            .install_weight_fn = FakeInstaller.install,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), FakeInstaller.call_count);
+        try std.testing.expectEqualStrings("qwen4-hint8", res.package_name.?);
+    }
+    {
+        var res = try qs.recipes.resolveProjectModel(gpa, io, .{
+            .project_dir = proj_dir,
+            .model_arg = "qwen4-oq4e",
+            .recipe_weight = "qwen4-hint8",
+            .engine_package_dir = eng_dir,
+            .picker = null,
+            .install_weight_fn = FakeInstaller.install,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqualStrings("qwen4-oq4e", res.package_name.?);
+    }
+}

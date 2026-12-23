@@ -124,6 +124,11 @@ pub const STDERR_TAIL_CAP: usize = 8 * 1024;
 pub const MAX_ARCHIVE_LINE_BYTES: usize = 64 * 1024;
 pub const NON_DOWNLOAD_DEADLINE_MS: u64 = 120 * 1000;
 pub const MAX_HF_TOKEN_BYTES: usize = 4096;
+/// Headroom added to HF tree JSON file sizes for curl's `--max-filesize` because `curl -L`
+/// enforces `--max-filesize` against intermediate HTTP 302 redirect response bodies as well as
+/// the final payload (e.g. a 116-byte `generation_config.json` fails with curl 56 on a 200-byte
+/// Hugging Face 302 redirect body without headroom).
+pub const HF_REDIRECT_BODY_HEADROOM: u64 = 64 * 1024;
 const MAX_PARENT_GIT_CONFIG: usize = 256;
 
 /// Single comptime policy table for every external tool invocation in qpk.
@@ -1583,7 +1588,8 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
             if (purpose == .hf_download) {
                 if (args.max_filesize) |sz| {
                     if (sz > 0) {
-                        const sz_str = std.fmt.bufPrint(&max_fs_buf, "{d}", .{sz}) catch return Error.IoFailed;
+                        const capped = sz +| HF_REDIRECT_BODY_HEADROOM;
+                        const sz_str = std.fmt.bufPrint(&max_fs_buf, "{d}", .{capped}) catch return Error.IoFailed;
                         try argv.appendSlice(allocator, &.{ "--max-filesize", sz_str });
                     }
                 }
