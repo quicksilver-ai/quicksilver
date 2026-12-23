@@ -249,7 +249,7 @@ fn fromSlotErr(err: slot_mod.Error) ApiError {
     return switch (err) {
         error.InvalidConfig, error.InvalidPage, error.InvalidRollback => error.InvalidArg,
         error.StaleHandle => error.StaleHandle,
-        error.InvalidTransition, error.DoubleFree => error.InvalidState,
+        error.InvalidTransition, error.DoubleFree, error.WrongThread, error.ActiveLease => error.InvalidState,
         error.PoolExhausted, error.OutOfKvPages => error.CapacityFull,
         error.OutOfMemory => error.OutOfMemory,
     };
@@ -261,7 +261,7 @@ fn fromSchedErr(err: sched_mod.Error) ApiError {
         error.DuplicateRequestId => error.DuplicateId,
         error.RequestNotFound => error.NotFound,
         error.StaleHandle => error.StaleHandle,
-        error.InvalidPhase => error.InvalidState,
+        error.InvalidPhase, error.WrongThread, error.ActiveLease => error.InvalidState,
         error.RefusedMemory => error.RefusedMemory,
         error.OutOfKvPages => error.CapacityFull,
         error.OutOfMemory => error.OutOfMemory,
@@ -570,8 +570,7 @@ fn slotReleaseImpl(handle: ?*QbSlotPool, slot_handle: u64) ApiError!c_int {
 fn slotInfoImpl(handle: ?*const QbSlotPool, slot_handle: u64, out_info: ?*QbSlotInfo) ApiError!c_int {
     const pool = try asSlotPoolConst(handle);
     const out = out_info orelse return error.InvalidArg;
-    const s = pool.getConst(Handle.fromU64(slot_handle)) catch |err| return fromSlotErr(err);
-    out.* = s.info();
+    out.* = pool.slotInfo(Handle.fromU64(slot_handle)) catch |err| return fromSlotErr(err);
     return QB_OK;
 }
 
@@ -735,7 +734,8 @@ fn schedulerRecordStepNsImpl(handle: ?*QbScheduler, step_kind: u8, elapsed_ns: u
 
 fn schedulerCancelImpl(handle: ?*QbScheduler, request_id: u64) ApiError!c_int {
     const sched = try asScheduler(handle);
-    if (!sched.cancel(request_id)) return error.NotFound;
+    const cancelled = sched.cancel(request_id) catch |err| return fromSchedErr(err);
+    if (!cancelled) return error.NotFound;
     return QB_OK;
 }
 
@@ -745,7 +745,7 @@ fn schedulerEvictCacheImpl(
     out_trim: ?*QbTrimResult,
 ) ApiError!c_int {
     const sched = try asScheduler(handle);
-    const res = sched.evictFromCache(want_bytes);
+    const res = sched.evictFromCache(want_bytes) catch |err| return fromSchedErr(err);
     if (out_trim) |o| o.* = res;
     return QB_OK;
 }
