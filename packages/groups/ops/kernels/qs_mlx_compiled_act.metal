@@ -145,6 +145,197 @@ struct FusedGegluFast {
   }
 };
 
+// Captured target-dtype scalar bits for parameterized compiled binary chains.
+struct SwigluOaiParams {
+  uint32_t alpha_bits;
+  uint32_t limit_bits;
+  uint32_t neg_limit_bits;
+};
+
+template <typename T>
+inline T swiglu_oai_bits(uint32_t bits);
+template <>
+inline float swiglu_oai_bits<float>(uint32_t bits) {
+  return as_type<float>(bits);
+}
+template <>
+inline half swiglu_oai_bits<half>(uint32_t bits) {
+  return as_type<half>(static_cast<uint16_t>(bits));
+}
+template <>
+inline bfloat16_t swiglu_oai_bits<bfloat16_t>(uint32_t bits) {
+  return as_type<bfloat16_t>(static_cast<uint16_t>(bits));
+}
+
+// GPT-OSS / MiniMax SwigluOAI(gate, x, alpha, limit):
+//   gate = minimum(gate, limit)
+//   x = clip(x, -limit, limit)  // minimum(maximum(x, -limit), limit)
+//   return (x + 1.0) * (gate * sigmoid(alpha * gate))
+struct FusedSwigluOai {
+  template <typename T>
+  T operator()(T gate, T x, SwigluOaiParams p) thread {
+    T c_alpha = swiglu_oai_bits<T>(p.alpha_bits);
+    T c_limit = swiglu_oai_bits<T>(p.limit_bits);
+    T c_neg_limit = swiglu_oai_bits<T>(p.neg_limit_bits);
+    T c_1 = static_cast<T>(1.0f);
+    T x_lo = Maximum()(x, c_neg_limit);
+    T x_cl = Minimum()(x_lo, c_limit);
+    T x_p1 = Add()(x_cl, c_1);
+    T g = Minimum()(gate, c_limit);
+    T ag = Multiply()(c_alpha, g);
+    T sg = Sigmoid()(ag);
+    T glu = Multiply()(g, sg);
+    return Multiply()(x_p1, glu);
+  }
+};
+
+template <typename T, typename U, typename Op, typename P>
+[[kernel]] void binary_param_ss(
+    device const T* a,
+    device const T* b,
+    device U* c,
+    constant const P& params,
+    uint index [[thread_position_in_grid]]) {
+  c[index] = Op()(a[0], b[0], params);
+}
+
+template <typename T, typename U, typename Op, typename P, int N = WorkPerThread<T>::n>
+[[kernel]] void binary_param_sv(
+    device const T* a,
+    device const T* b,
+    device U* c,
+    constant uint& size,
+    constant const P& params,
+    uint index [[thread_position_in_grid]]) {
+  index *= N;
+  if (N > 1 && index + N > size) {
+    for (int i = 0; index + i < size; ++i) {
+      c[index + i] = Op()(a[0], b[index + i], params);
+    }
+  } else {
+    for (int i = 0; i < N; ++i) {
+      c[index + i] = Op()(a[0], b[index + i], params);
+    }
+  }
+}
+
+template <typename T, typename U, typename Op, typename P, int N = WorkPerThread<T>::n>
+[[kernel]] void binary_param_vs(
+    device const T* a,
+    device const T* b,
+    device U* c,
+    constant uint& size,
+    constant const P& params,
+    uint index [[thread_position_in_grid]]) {
+  index *= N;
+  if (N > 1 && index + N > size) {
+    for (int i = 0; index + i < size; ++i) {
+      c[index + i] = Op()(a[index + i], b[0], params);
+    }
+  } else {
+    for (int i = 0; i < N; ++i) {
+      c[index + i] = Op()(a[index + i], b[0], params);
+    }
+  }
+}
+
+template <typename T, typename U, typename Op, typename P, int N = WorkPerThread<T>::n>
+[[kernel]] void binary_param_vv(
+    device const T* a,
+    device const T* b,
+    device U* c,
+    constant uint& size,
+    constant const P& params,
+    uint index [[thread_position_in_grid]]) {
+  index *= N;
+  if (N > 1 && index + N > size) {
+    for (int i = 0; index + i < size; ++i) {
+      c[index + i] = Op()(a[index + i], b[index + i], params);
+    }
+  } else {
+    for (int i = 0; i < N; ++i) {
+      c[index + i] = Op()(a[index + i], b[index + i], params);
+    }
+  }
+}
+
+template <typename T, typename U, typename Op, typename P, typename IdxT = int64_t>
+[[kernel]] void binary_param_g_nd1(
+    device const T* a,
+    device const T* b,
+    device U* c,
+    constant const int64_t& a_stride,
+    constant const int64_t& b_stride,
+    constant const P& params,
+    uint index [[thread_position_in_grid]]) {
+  auto a_idx = elem_to_loc_1<IdxT>(index, a_stride);
+  auto b_idx = elem_to_loc_1<IdxT>(index, b_stride);
+  c[index] = Op()(a[a_idx], b[b_idx], params);
+}
+
+template <typename T, typename U, typename Op, typename P, typename IdxT = int64_t>
+[[kernel]] void binary_param_g_nd2(
+    device const T* a,
+    device const T* b,
+    device U* c,
+    constant const int64_t a_strides[2],
+    constant const int64_t b_strides[2],
+    constant const P& params,
+    uint2 index [[thread_position_in_grid]],
+    uint2 grid_dim [[threads_per_grid]]) {
+  auto a_idx = elem_to_loc_2<IdxT>(index, a_strides);
+  auto b_idx = elem_to_loc_2<IdxT>(index, b_strides);
+  IdxT out_idx = index.x + IdxT(grid_dim.x) * index.y;
+  c[out_idx] = Op()(a[a_idx], b[b_idx], params);
+}
+
+template <typename T, typename U, typename Op, typename P, typename IdxT = int64_t>
+[[kernel]] void binary_param_g_nd3(
+    device const T* a,
+    device const T* b,
+    device U* c,
+    constant const int64_t a_strides[3],
+    constant const int64_t b_strides[3],
+    constant const P& params,
+    uint3 index [[thread_position_in_grid]],
+    uint3 grid_dim [[threads_per_grid]]) {
+  auto a_idx = elem_to_loc_3<IdxT>(index, a_strides);
+  auto b_idx = elem_to_loc_3<IdxT>(index, b_strides);
+  IdxT out_idx = index.x + grid_dim.x * (index.y + IdxT(grid_dim.y) * index.z);
+  c[out_idx] = Op()(a[a_idx], b[b_idx], params);
+}
+
+template <
+    typename T,
+    typename U,
+    typename Op,
+    typename P,
+    int N = 1,
+    typename IdxT = int64_t>
+[[kernel]] void binary_param_g(
+    device const T* a,
+    device const T* b,
+    device U* c,
+    constant const int* shape,
+    constant const int64_t* a_strides,
+    constant const int64_t* b_strides,
+    constant const int& ndim,
+    constant const P& params,
+    uint3 index [[thread_position_in_grid]],
+    uint3 grid_dim [[threads_per_grid]]) {
+  auto idx = elem_to_loc_2_nd<IdxT>(
+      {N * index.x, index.y, index.z}, shape, a_strides, b_strides, ndim);
+  auto xshape = shape[ndim - 1];
+  IdxT out_idx = N * index.x + xshape * (index.y + IdxT(grid_dim.y) * index.z);
+  IdxT a_xstride = a_strides[ndim - 1];
+  IdxT b_xstride = b_strides[ndim - 1];
+  for (int i = 0; i < N && (int(N * index.x) + i) < xshape; ++i) {
+    c[out_idx++] = Op()(a[idx.x], b[idx.y], params);
+    idx.x += a_xstride;
+    idx.y += b_xstride;
+  }
+}
+
 // Names and variants of MLX's unary.metal:8-21.
 #define instantiate_compiled_u1_type(opname, op, tname, type)                                   \
   instantiate_kernel("vn_" #opname #tname #tname, unary_v, type, type, op)                      \
@@ -191,4 +382,25 @@ instantiate_compiled_b2_float(FusedGeglu)
 instantiate_compiled_b2_float(FusedGegluPlain)
 instantiate_compiled_b2_float(FusedGegluExact)
 instantiate_compiled_b2_float(FusedGegluFast)
+
+#define instantiate_compiled_b2_param_type(op, ptype, tname, type)                     \
+  instantiate_kernel("ss_" #op #tname, binary_param_ss, type, type, op, ptype)         \
+  instantiate_kernel("sv_" #op #tname, binary_param_sv, type, type, op, ptype, 1)      \
+  instantiate_kernel("vs_" #op #tname, binary_param_vs, type, type, op, ptype, 1)      \
+  instantiate_kernel("vv_" #op #tname, binary_param_vv, type, type, op, ptype, 1)      \
+  instantiate_kernel("svn_" #op #tname, binary_param_sv, type, type, op, ptype)        \
+  instantiate_kernel("vsn_" #op #tname, binary_param_vs, type, type, op, ptype)        \
+  instantiate_kernel("vvn_" #op #tname, binary_param_vv, type, type, op, ptype)        \
+  instantiate_kernel("gn2_" #op #tname, binary_param_g, type, type, op, ptype, 2, int) \
+  instantiate_kernel("gn4large_" #op #tname, binary_param_g, type, type, op, ptype, 4) \
+  instantiate_kernel("g1_" #op #tname, binary_param_g_nd1, type, type, op, ptype, int) \
+  instantiate_kernel("g1large_" #op #tname, binary_param_g_nd1, type, type, op, ptype) \
+  instantiate_kernel("g2_" #op #tname, binary_param_g_nd2, type, type, op, ptype, int) \
+  instantiate_kernel("g2large_" #op #tname, binary_param_g_nd2, type, type, op, ptype) \
+  instantiate_kernel("g3_" #op #tname, binary_param_g_nd3, type, type, op, ptype, int) \
+  instantiate_kernel("g3large_" #op #tname, binary_param_g_nd3, type, type, op, ptype)
+
+instantiate_compiled_b2_param_type(FusedSwigluOai, SwigluOaiParams, float16, half)
+instantiate_compiled_b2_param_type(FusedSwigluOai, SwigluOaiParams, float32, float)
+instantiate_compiled_b2_param_type(FusedSwigluOai, SwigluOaiParams, bfloat16, bfloat16_t)
 // clang-format on

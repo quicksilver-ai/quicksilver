@@ -68,6 +68,7 @@ pub const ChainKind = enum(u8) {
     gelu_fast_approx,
     // 2-input gated activations (in0 = gate, in1 = x)
     swiglu,
+    swiglu_oai,
     geglu,
     geglu_plain,
     geglu_exact,
@@ -76,7 +77,7 @@ pub const ChainKind = enum(u8) {
     pub fn isBinary(self: ChainKind) bool {
         return switch (self) {
             .silu, .gelu, .gelu_approx, .gelu_approx_plain, .gelu_fast_approx => false,
-            .swiglu, .geglu, .geglu_plain, .geglu_exact, .geglu_fast => true,
+            .swiglu, .swiglu_oai, .geglu, .geglu_plain, .geglu_exact, .geglu_fast => true,
         };
     }
 
@@ -94,6 +95,7 @@ pub const ChainKind = enum(u8) {
     pub fn stockBinaryOp(self: ChainKind) ?stock_binary.BinaryOp {
         return switch (self) {
             .swiglu => .fused_swiglu,
+            .swiglu_oai => .fused_swiglu_oai,
             .geglu => .fused_geglu,
             .geglu_plain => .fused_geglu_plain,
             .geglu_exact => .fused_geglu_exact,
@@ -108,6 +110,9 @@ pub const MatchResult = struct {
     dtype: ext.DType,
     in0: u16,
     in1: ?u16 = null,
+    scalar0_bits: u32 = 0,
+    scalar1_bits: u32 = 0,
+    scalar2_bits: u32 = 0,
 };
 
 pub const CHAIN_KIND_COUNT: usize = @typeInfo(ChainKind).@"enum".field_names.len;
@@ -450,6 +455,85 @@ fn inputIdWithDType(op: Operand, ext_input_dtypes: []const ext.DType, dt: ext.DT
     return id;
 }
 
+fn matchRhsAnyScalar(n: TapeNode, expected_op: TapeOp, dt: ext.DType) ?struct { lhs: Operand, bits: u32 } {
+    if (n.op != expected_op or n.dtype != dt) return null;
+    const rhs = n.rhs orelse return null;
+    if (rhs == .scalar_bits) return .{ .lhs = n.lhs, .bits = rhs.scalar_bits };
+    return null;
+}
+
+fn matchCommutativeAnyScalar(n: TapeNode, expected_op: TapeOp, dt: ext.DType) ?struct { operand: Operand, bits: u32 } {
+    if (n.op != expected_op or n.dtype != dt) return null;
+    const rhs = n.rhs orelse return null;
+    if (n.lhs == .scalar_bits and rhs != .scalar_bits) return .{ .operand = rhs, .bits = n.lhs.scalar_bits };
+    if (rhs == .scalar_bits and n.lhs != .scalar_bits) return .{ .operand = n.lhs, .bits = rhs.scalar_bits };
+    return null;
+}
+
+fn negateScalarBits(dt: ext.DType, bits: u32) ?u32 {
+    return switch (dt) {
+        .float32 => bits ^ 0x8000_0000,
+        .float16, .bfloat16 => bits ^ 0x8000,
+        else => null,
+    };
+}
+
+fn matchSwigluOai(nodes: []const TapeNode, root_idx: u16, ext_input_dtypes: []const ext.DType) ?MatchResult {
+    if (root_idx >= nodes.len) return null;
+    const root = nodes[root_idx];
+    const dt = root.dtype;
+    if (!isSupportedFloat(dt) or root.op != .multiply) return null;
+    const rhs = root.rhs orelse return null;
+
+    const pairs = [2][2]Operand{ .{ root.lhs, rhs }, .{ rhs, root.lhs } };
+    for (pairs) |pair| {
+        const xp1_op = pair[0];
+        const glu_op = pair[1];
+        if (xp1_op != .node or xp1_op.node >= root_idx) continue;
+        if (glu_op != .node or glu_op.node >= root_idx) continue;
+
+        const x_cl_op = matchCommutativeConst(nodes[xp1_op.node], .add, dt, 1.0) orelse continue;
+        if (x_cl_op != .node or x_cl_op.node >= xp1_op.node) continue;
+        const x_min = matchRhsAnyScalar(nodes[x_cl_op.node], .minimum, dt) orelse continue;
+        if (x_min.lhs != .node or x_min.lhs.node >= x_cl_op.node) continue;
+        const x_max = matchRhsAnyScalar(nodes[x_min.lhs.node], .maximum, dt) orelse continue;
+        const expected_neg = negateScalarBits(dt, x_min.bits) orelse continue;
+        if (x_max.bits != expected_neg) continue;
+        const in1 = inputIdWithDType(x_max.lhs, ext_input_dtypes, dt) orelse continue;
+
+        const glu = nodes[glu_op.node];
+        if (glu.op != .multiply or glu.dtype != dt) continue;
+        const grhs = glu.rhs orelse continue;
+        const g_pairs = [2][2]Operand{ .{ glu.lhs, grhs }, .{ grhs, glu.lhs } };
+        for (g_pairs) |gp| {
+            const g_cl_op = gp[0];
+            const sg_op = gp[1];
+            if (g_cl_op != .node or g_cl_op.node >= glu_op.node) continue;
+            if (sg_op != .node or sg_op.node >= glu_op.node) continue;
+            const sgn = nodes[sg_op.node];
+            if (sgn.op != .sigmoid or sgn.dtype != dt) continue;
+            if (sgn.lhs != .node or sgn.lhs.node >= sg_op.node) continue;
+            const ag = matchCommutativeAnyScalar(nodes[sgn.lhs.node], .multiply, dt) orelse continue;
+            if (!ag.operand.eql(g_cl_op)) continue;
+
+            const g_min = matchRhsAnyScalar(nodes[g_cl_op.node], .minimum, dt) orelse continue;
+            if (g_min.bits != x_min.bits) continue;
+            const in0 = inputIdWithDType(g_min.lhs, ext_input_dtypes, dt) orelse continue;
+
+            return .{
+                .kind = .swiglu_oai,
+                .dtype = dt,
+                .in0 = in0,
+                .in1 = in1,
+                .scalar0_bits = ag.bits,
+                .scalar1_bits = g_min.bits,
+                .scalar2_bits = x_max.bits,
+            };
+        }
+    }
+    return null;
+}
+
 /// Match a single live output root `root_idx` against the prebuilt chain table.
 /// Returns `null` if the graph rooted at `root_idx` is not in the table or mixes dtypes.
 pub fn matchChain(
@@ -486,6 +570,9 @@ pub fn matchChain(
         if (inputIdWithDType(op, ext_input_dtypes, dt)) |in0| {
             return .{ .kind = .gelu_fast_approx, .dtype = dt, .in0 = in0 };
         }
+    }
+    if (matchSwigluOai(nodes, root_idx, ext_input_dtypes)) |so| {
+        return so;
     }
 
     // 2-input gated activations: `act(gate) * x` or `x * act(gate)`

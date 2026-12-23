@@ -49,6 +49,7 @@ pub const BinaryOp = enum {
     arctan2,
     // Prebuilt fused compiled activations (`qs_mlx_compiled_act.metal`, #1351)
     fused_swiglu,
+    fused_swiglu_oai,
     fused_geglu,
     fused_geglu_plain,
     fused_geglu_exact,
@@ -83,6 +84,7 @@ pub const BinaryOp = enum {
             .divmod => "DivMod",
             .arctan2 => "ArcTan2",
             .fused_swiglu => "FusedSwiglu",
+            .fused_swiglu_oai => "FusedSwigluOai",
             .fused_geglu => "FusedGeglu",
             .fused_geglu_plain => "FusedGegluPlain",
             .fused_geglu_exact => "FusedGegluExact",
@@ -92,9 +94,13 @@ pub const BinaryOp = enum {
 
     pub fn isFusedCompiled(self: BinaryOp) bool {
         return switch (self) {
-            .fused_swiglu, .fused_geglu, .fused_geglu_plain, .fused_geglu_exact, .fused_geglu_fast => true,
+            .fused_swiglu, .fused_swiglu_oai, .fused_geglu, .fused_geglu_plain, .fused_geglu_exact, .fused_geglu_fast => true,
             else => false,
         };
+    }
+
+    pub fn hasExtraParams(self: BinaryOp) bool {
+        return self == .fused_swiglu_oai;
     }
 
     pub fn isCompareOrLogical(self: BinaryOp) bool {
@@ -381,6 +387,12 @@ pub fn get_kernel_name(
 // Stage 2: Mapping Stock MLX's choice to vendored Quicksilver Metal units
 // ---------------------------------------------------------------------------
 
+pub const BinaryExtraParams = extern struct {
+    p0: u32 = 0,
+    p1: u32 = 0,
+    p2: u32 = 0,
+};
+
 pub const BinaryPlan = struct {
     op: BinaryOp,
     dt: ext.DType,
@@ -388,6 +400,7 @@ pub const BinaryPlan = struct {
     large: bool,
     wpt: u32,
     total: u32,
+    extra_params: BinaryExtraParams = .{},
     fn_buf: [64]u8 = undefined,
     fn_len: usize = 0,
     collapsed: CollapsedBinary = .{},
@@ -650,27 +663,47 @@ fn encodeBinaryWithContract(
             try enc.setValue([8]i64, &astr, 4);
             try enc.setValue([8]i64, &bstr, 5);
             try enc.setValue(i32, &nd_i, 6);
+            if (comptime op.hasExtraParams()) {
+                var ep = plan.extra_params;
+                try enc.setValue(BinaryExtraParams, &ep, 7);
+            }
             dim0 = (dim0 + plan.wpt - 1) / plan.wpt;
         } else if (nd == 1) {
             var as0: i64 = plan.collapsed.a_strides[0];
             var bs0: i64 = plan.collapsed.b_strides[0];
             try enc.setValue(i64, &as0, 3);
             try enc.setValue(i64, &bs0, 4);
+            if (comptime op.hasExtraParams()) {
+                var ep = plan.extra_params;
+                try enc.setValue(BinaryExtraParams, &ep, 5);
+            }
         } else if (nd == 2) {
             var astr: [2]i64 = .{ plan.collapsed.a_strides[0], plan.collapsed.a_strides[1] };
             var bstr: [2]i64 = .{ plan.collapsed.b_strides[0], plan.collapsed.b_strides[1] };
             try enc.setValue([2]i64, &astr, 3);
             try enc.setValue([2]i64, &bstr, 4);
+            if (comptime op.hasExtraParams()) {
+                var ep = plan.extra_params;
+                try enc.setValue(BinaryExtraParams, &ep, 5);
+            }
         } else {
             var astr: [3]i64 = .{ plan.collapsed.a_strides[0], plan.collapsed.a_strides[1], plan.collapsed.a_strides[2] };
             var bstr: [3]i64 = .{ plan.collapsed.b_strides[0], plan.collapsed.b_strides[1], plan.collapsed.b_strides[2] };
             try enc.setValue([3]i64, &astr, 3);
             try enc.setValue([3]i64, &bstr, 4);
+            if (comptime op.hasExtraParams()) {
+                var ep = plan.extra_params;
+                try enc.setValue(BinaryExtraParams, &ep, 5);
+            }
         }
 
         const tg = get_block_dims_common(dim0, dim1, rest, 10);
         try enc.launchThreads(ticket, .{ dim0, dim1, rest }, .{ tg[0], tg[1], tg[2] });
     } else if (plan.bopt == .ScalarScalar) {
+        if (comptime op.hasExtraParams()) {
+            var ep = plan.extra_params;
+            try enc.setValue(BinaryExtraParams, &ep, 3);
+        }
         const tg: u32 = @min(plan.total, 1024);
         try enc.launchThreads(ticket, .{ plan.total, 1, 1 }, .{ tg, 1, 1 });
     } else {
@@ -678,6 +711,10 @@ fn encodeBinaryWithContract(
         const nthreads: u32 = (plan.total + plan.wpt - 1) / plan.wpt;
         const tg: u32 = @min(nthreads, 1024);
         try enc.setValue(u32, &sz, 3);
+        if (comptime op.hasExtraParams()) {
+            var ep = plan.extra_params;
+            try enc.setValue(BinaryExtraParams, &ep, 4);
+        }
         try enc.launchThreads(ticket, .{ nthreads, 1, 1 }, .{ tg, 1, 1 });
     }
 }

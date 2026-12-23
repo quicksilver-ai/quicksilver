@@ -8601,6 +8601,14 @@ fn dispatchFusedChain(tape: *const CompileTape, m: compile_fuse.MatchResult) ext
             const bin_op = m.kind.stockBinaryOp().?;
             break :blk runStockBinaryDirect(&out_arr, in0, in1, m.dtype, bin_op);
         },
+        .swiglu_oai => blk: {
+            const in1 = tape.ext_inputs[m.in1.?];
+            break :blk runStockBinaryDirectWithParams(&out_arr, in0, in1, m.dtype, .fused_swiglu_oai, .{
+                .p0 = m.scalar0_bits,
+                .p1 = m.scalar1_bits,
+                .p2 = m.scalar2_bits,
+            });
+        },
     };
     if (rc != 0) return ext.Error.InvalidShape;
     return deviceBoxFromArr("dispatchFusedChain", out_arr) orelse ext.Error.InvalidShape;
@@ -14008,6 +14016,17 @@ fn runStockBinaryDirect(
     dt: ext.DType,
     bin_op: stock_binary.BinaryOp,
 ) c_int {
+    return runStockBinaryDirectWithParams(res, ab, bb, dt, bin_op, .{});
+}
+
+fn runStockBinaryDirectWithParams(
+    res: *mlx_array,
+    ab: *ArrayBox,
+    bb: *ArrayBox,
+    dt: ext.DType,
+    bin_op: stock_binary.BinaryOp,
+    extra_params: stock_binary.BinaryExtraParams,
+) c_int {
     const bc = computeBroadcast2(ab.layout(), bb.layout()) catch return -1;
     const out_tmp = ext.Tensor.initContiguous(null, 0, null, bc.shape[0..bc.ndim], dt) catch return -1;
     const total: u32 = std.math.cast(u32, out_tmp.elemCount()) orelse return -1;
@@ -14018,7 +14037,7 @@ fn runStockBinaryDirect(
     }
     const la = broadcastLayout(ab.layout(), bc.shape[0..bc.ndim]);
     const lb = broadcastLayout(bb.layout(), bc.shape[0..bc.ndim]);
-    const plan = stock_binary.planBinary(
+    var plan = stock_binary.planBinary(
         bin_op,
         dt,
         bc.ndim,
@@ -14029,6 +14048,7 @@ fn runStockBinaryDirect(
         binaryLayout(lb),
         total,
     ) orelse return -1;
+    plan.extra_params = extra_params;
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, at: ext.Tensor, bt: ext.Tensor, pl: stock_binary.BinaryPlan) ext.Error!void {
             return stock_binary.encodeBinary(ctx, enc, at, bt, outs[0].outputTensor(), pl);
