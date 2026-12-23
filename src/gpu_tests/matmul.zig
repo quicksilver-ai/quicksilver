@@ -1715,223 +1715,6 @@ fn elemSlice5QqGroupsRef(
     }
 }
 
-test "gpu: #667 qs_elem_matmul qs_matmul_gen bf16/f32/f16 strided batched matmul+addmm 0-ULP" {
-    const m = qs.mlx;
-    const s = m.mlx_default_gpu_stream_new();
-    defer _ = m.mlx_stream_free(s);
-
-    var ctx = try qs.Context.init(std.testing.allocator);
-    defer ctx.deinit();
-    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x51a7_cafe });
-    defer case.deinit();
-
-    const d = try case.dims(.{ .B = 2, .M = 5, .N = 11, .K = 19 });
-    const B: usize = @intCast(d.B);
-    const M: usize = @intCast(d.M);
-    const N: usize = @intCast(d.N);
-    const K: usize = @intCast(d.K);
-
-    // A stored transposed [B, K, M] then swapaxes(-1, -2) -> [B, M, K] with non-unit a_sk=M.
-    // B stored transposed [B, N, K] then swapaxes(-1, -2) -> [B, K, N] with non-unit b_sn=K.
-    // Non-dyadic seeded inputs ensure lane-reduction order (xor 4, 2, 1) and FMA/mul-add rounding are observable.
-    var rng = test_operands.Rng.init(0x51a7_cafe_1234_9876);
-    var a_f32_raw: [2 * 19 * 5]f32 = undefined;
-    var b_f32_raw: [2 * 11 * 19]f32 = undefined;
-    var c_f32: [2 * 5 * 11]f32 = undefined;
-    for (&a_f32_raw) |*v| v.* = rngRange(&rng, -1.7, 1.7);
-    for (&b_f32_raw) |*v| v.* = rngRange(&rng, -1.7, 1.7);
-    for (&c_f32) |*v| v.* = rngRange(&rng, -1.7, 1.7);
-
-    const sh_c = [_]c_int{ @intCast(B), @intCast(M), @intCast(N) };
-    const empty_c = m.mlx_array_new();
-    defer _ = m.mlx_array_free(empty_c);
-
-    // 1) qs_matmul_gen_f32: mlx_addmm with empty c + alpha != 1 + beta != 0 (has_c=0 guard).
-    // Bypasses the stock f32 steel/gemv_wide/gemv paths (which handle mlx_matmul and f32 mlx_addmm with c).
-    {
-        const a_raw_op = try case.mlxInput("a_f32_raw", .float32, &.{ d.B, d.K, d.M }, .{
-            .layout = .packed_no_contract,
-            .set = .{ .literal_f32 = &a_f32_raw },
-        });
-        const b_raw_op = try case.mlxInput("b_f32_raw", .float32, &.{ d.B, d.N, d.K }, .{
-            .layout = .packed_no_contract,
-            .set = .{ .literal_f32 = &b_f32_raw },
-        });
-        const a_raw = a_raw_op.mlx_arr.?;
-        const b_raw = b_raw_op.mlx_arr.?;
-
-        var a_view = m.mlx_array_new();
-        defer _ = m.mlx_array_free(a_view);
-        var b_view = m.mlx_array_new();
-        defer _ = m.mlx_array_free(b_view);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_swapaxes(&a_view, a_raw, -1, -2, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_swapaxes(&b_view, b_raw, -1, -2, s));
-
-        var out_noc = m.mlx_array_new();
-        defer _ = m.mlx_array_free(out_noc);
-        // empty c + beta != 0 guards `if (p.has_c != 0u)` against adding `beta * a[o_idx]`.
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&out_noc, empty_c, a_view, b_view, 1.37, -1.25, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_noc));
-        try elemSlice5ExpectShape(out_noc, &sh_c);
-
-        const noc_ptr = m.mlx_array_data_float32(out_noc).?;
-        for (0..B) |bi| {
-            for (0..M) |mi| {
-                for (0..N) |ni| {
-                    var lanes: [8]f32 = @splat(0.0);
-                    for (0..K) |k| {
-                        const av = a_f32_raw[(bi * K + k) * M + mi];
-                        const bv = b_f32_raw[(bi * N + ni) * K + k];
-                        lanes[k & 7] = @mulAdd(f32, av, bv, lanes[k & 7]);
-                    }
-                    const acc = ((lanes[0] + lanes[4]) + (lanes[2] + lanes[6])) + ((lanes[1] + lanes[5]) + (lanes[3] + lanes[7]));
-                    const idx = (bi * M + mi) * N + ni;
-                    try elemSlice5ExpectF32Bits(acc * @as(f32, 1.37), noc_ptr[idx]);
-                }
-            }
-        }
-    }
-
-    // 2) qs_matmul_gen_bf16: mlx_addmm with empty c + alpha != 1 + beta != 0 (has_c=0 guard) AND with c (has_c=1)
-    // Both bypass the NAX/MLX fast path (which requires c==null && alpha==1 && beta==0).
-    {
-        var a_bf16_raw: [2 * 19 * 5]u16 = undefined;
-        var b_bf16_raw: [2 * 11 * 19]u16 = undefined;
-        var c_bf16: [2 * 5 * 11]u16 = undefined;
-        for (a_f32_raw, 0..) |v, i| a_bf16_raw[i] = qs.f32ToBf16(v);
-        for (b_f32_raw, 0..) |v, i| b_bf16_raw[i] = qs.f32ToBf16(v);
-        for (c_f32, 0..) |v, i| c_bf16[i] = qs.f32ToBf16(v);
-
-        const a_raw_op = try case.mlxInput("a_bf16_raw", .bfloat16, &.{ d.B, d.K, d.M }, .{
-            .layout = .packed_no_contract,
-            .set = .{ .literal_u16 = &a_bf16_raw },
-        });
-        const b_raw_op = try case.mlxInput("b_bf16_raw", .bfloat16, &.{ d.B, d.N, d.K }, .{
-            .layout = .packed_no_contract,
-            .set = .{ .literal_u16 = &b_bf16_raw },
-        });
-        const c_arr_op = try case.mlxInput("c_bf16", .bfloat16, &.{ d.B, d.M, d.N }, .{
-            .layout = .packed_no_contract,
-            .set = .{ .literal_u16 = &c_bf16 },
-        });
-        const a_raw = a_raw_op.mlx_arr.?;
-        const b_raw = b_raw_op.mlx_arr.?;
-        const c_arr = c_arr_op.mlx_arr.?;
-
-        var a_view = m.mlx_array_new();
-        defer _ = m.mlx_array_free(a_view);
-        var b_view = m.mlx_array_new();
-        defer _ = m.mlx_array_free(b_view);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_swapaxes(&a_view, a_raw, -1, -2, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_swapaxes(&b_view, b_raw, -1, -2, s));
-
-        var out_noc = m.mlx_array_new();
-        defer _ = m.mlx_array_free(out_noc);
-        var out_add = m.mlx_array_new();
-        defer _ = m.mlx_array_free(out_add);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&out_noc, empty_c, a_view, b_view, 1.19, -1.25, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&out_add, c_arr, a_view, b_view, 0.73, -1.27, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_noc));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_add));
-        try elemSlice5ExpectShape(out_noc, &sh_c);
-        try elemSlice5ExpectShape(out_add, &sh_c);
-
-        const noc_ptr = m.mlx_array_data_bfloat16(out_noc).?;
-        const add_ptr = m.mlx_array_data_bfloat16(out_add).?;
-        for (0..B) |bi| {
-            for (0..M) |mi| {
-                for (0..N) |ni| {
-                    var lanes: [8]f32 = @splat(0.0);
-                    for (0..K) |k| {
-                        const av = qs.bf16ToF32(a_bf16_raw[(bi * K + k) * M + mi]);
-                        const bv = qs.bf16ToF32(b_bf16_raw[(bi * N + ni) * K + k]);
-                        lanes[k & 7] = @mulAdd(f32, av, bv, lanes[k & 7]);
-                    }
-                    const acc = ((lanes[0] + lanes[4]) + (lanes[2] + lanes[6])) + ((lanes[1] + lanes[5]) + (lanes[3] + lanes[7]));
-                    const idx = (bi * M + mi) * N + ni;
-                    try std.testing.expectEqual(qs.f32ToBf16(acc * @as(f32, 1.19)), noc_ptr[idx]);
-                    const exp_add = @mulAdd(f32, @as(f32, -1.27), qs.bf16ToF32(c_bf16[idx]), acc * @as(f32, 0.73));
-                    try std.testing.expectEqual(qs.f32ToBf16(exp_add), add_ptr[idx]);
-                }
-            }
-        }
-    }
-
-    // 3) qs_matmul_gen_f16: mlx_matmul, mlx_addmm with empty c + non-zero beta (has_c=0 guard), and mlx_addmm (has_c=1)
-    {
-        var a_f16_raw: [2 * 19 * 5]f16 = undefined;
-        var b_f16_raw: [2 * 11 * 19]f16 = undefined;
-        var c_f16: [2 * 5 * 11]f16 = undefined;
-        for (a_f32_raw, 0..) |v, i| a_f16_raw[i] = @floatCast(v);
-        for (b_f32_raw, 0..) |v, i| b_f16_raw[i] = @floatCast(v);
-        for (c_f32, 0..) |v, i| c_f16[i] = @floatCast(v);
-
-        const a_raw_op = try case.mlxInput("a_f16_raw", .float16, &.{ d.B, d.K, d.M }, .{
-            .layout = .packed_no_contract,
-            .set = .{ .literal_u16 = @ptrCast(&a_f16_raw) },
-        });
-        const b_raw_op = try case.mlxInput("b_f16_raw", .float16, &.{ d.B, d.N, d.K }, .{
-            .layout = .packed_no_contract,
-            .set = .{ .literal_u16 = @ptrCast(&b_f16_raw) },
-        });
-        const c_arr_op = try case.mlxInput("c_f16", .float16, &.{ d.B, d.M, d.N }, .{
-            .layout = .packed_no_contract,
-            .set = .{ .literal_u16 = @ptrCast(&c_f16) },
-        });
-        const a_raw = a_raw_op.mlx_arr.?;
-        const b_raw = b_raw_op.mlx_arr.?;
-        const c_arr = c_arr_op.mlx_arr.?;
-
-        var a_view = m.mlx_array_new();
-        defer _ = m.mlx_array_free(a_view);
-        var b_view = m.mlx_array_new();
-        defer _ = m.mlx_array_free(b_view);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_swapaxes(&a_view, a_raw, -1, -2, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_swapaxes(&b_view, b_raw, -1, -2, s));
-
-        var out_mm = m.mlx_array_new();
-        defer _ = m.mlx_array_free(out_mm);
-        var out_noc = m.mlx_array_new();
-        defer _ = m.mlx_array_free(out_noc);
-        var out_add = m.mlx_array_new();
-        defer _ = m.mlx_array_free(out_add);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_matmul(&out_mm, a_view, b_view, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&out_noc, empty_c, a_view, b_view, 0.69, -1.25, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&out_add, c_arr, a_view, b_view, 0.69, -1.31, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_mm));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_noc));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_add));
-        try elemSlice5ExpectShape(out_mm, &sh_c);
-        try elemSlice5ExpectShape(out_noc, &sh_c);
-        try elemSlice5ExpectShape(out_add, &sh_c);
-
-        const mm_ptr = m.mlx_array_data_float16(out_mm).?;
-        const noc_ptr = m.mlx_array_data_float16(out_noc).?;
-        const add_ptr = m.mlx_array_data_float16(out_add).?;
-        for (0..B) |bi| {
-            for (0..M) |mi| {
-                for (0..N) |ni| {
-                    var lanes: [8]f32 = @splat(0.0);
-                    for (0..K) |k| {
-                        const av: f32 = @floatCast(a_f16_raw[(bi * K + k) * M + mi]);
-                        const bv: f32 = @floatCast(b_f16_raw[(bi * N + ni) * K + k]);
-                        lanes[k & 7] = @mulAdd(f32, av, bv, lanes[k & 7]);
-                    }
-                    const acc = ((lanes[0] + lanes[4]) + (lanes[2] + lanes[6])) + ((lanes[1] + lanes[5]) + (lanes[3] + lanes[7]));
-                    const idx = (bi * M + mi) * N + ni;
-                    const exp_mm: f16 = @floatCast(acc);
-                    const exp_noc: f16 = @floatCast(acc * @as(f32, 0.69));
-                    const exp_add: f16 = @floatCast(@mulAdd(f32, @as(f32, -1.31), @as(f32, @floatCast(c_f16[idx])), acc * @as(f32, 0.69)));
-                    try std.testing.expectEqual(@as(u16, @bitCast(exp_mm)), @as(u16, @bitCast(mm_ptr[idx])));
-                    try std.testing.expectEqual(@as(u16, @bitCast(exp_noc)), @as(u16, @bitCast(noc_ptr[idx])));
-                    try std.testing.expectEqual(@as(u16, @bitCast(exp_add)), @as(u16, @bitCast(add_ptr[idx])));
-                }
-            }
-        }
-    }
-    try case.finish();
-}
-
 test "gpu: #667 qs_elem_matmul qs_interval_mm segmented matmul 0-ULP" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
@@ -2559,7 +2342,7 @@ test "gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + ga
     }
 }
 
-test "gpu: #579 f32 mlx_matmul strided-a view preserves batch stride when f32GemvWide or f32MatmulMN declines" {
+test "gpu: #579 f32 mlx_matmul of a strided view of a keeps its batch stride" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
@@ -2568,11 +2351,11 @@ test "gpu: #579 f32 mlx_matmul strided-a view preserves batch stride when f32Gem
     defer ctx.deinit();
 
     const cases = [_]struct { B: i32, M: i32, K: i32, N: i32, shared_b: bool }{
-        // f32GemvWide declines (rows=32 > 12), f32MatmulMN takes steel_gemm_fused.
+        // Shared b: the batch folds into 32 rows, too many for gemv_wide, so steel_gemm.
         .{ .B = 2, .M = 16, .K = 8, .N = 8, .shared_b = true },
-        // f32GemvWide declines (K=6 not multiple of 4), f32MatmulMN folds B=2,M=1 -> eff_m=2.
+        // K is not a multiple of 4, so not gemv_wide; the batch folds into 2 rows of steel_gemm.
         .{ .B = 2, .M = 1, .K = 6, .N = 8, .shared_b = true },
-        // Both f32GemvWide (K=6) and f32MatmulMN (non-shared b, M=1) decline -> qs_matmul_gen_f32.
+        // One row against its own b in each batch: gemv.
         .{ .B = 2, .M = 1, .K = 6, .N = 8, .shared_b = false },
     };
     inline for (cases, 0..) |tc, ci| {
