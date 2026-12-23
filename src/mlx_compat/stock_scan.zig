@@ -5,10 +5,10 @@
 //! 2. `encodeScan`: runs that kernel from MLX's own `scan.metal` (unit `kg_ops_mlx_scan`).
 
 const std = @import("std");
-const metal_units = @import("metal_units");
 const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
 const stock_reduce = @import("stock_reduce.zig");
+const stock_contract = @import("stock_contract.zig");
 const KernelName = @import("stock_route.zig").KernelName;
 
 /// `Scan::ReduceType` (mlx/primitives.h).
@@ -83,6 +83,7 @@ pub fn get_2d_grid_dims_common_divisor(shape: []const i32, strides: []const i64,
 }
 
 pub const ScanDecision = struct {
+    op: ReduceType,
     contiguous: bool,
     kernel_name: KernelName,
     in_type: ext.DType,
@@ -123,6 +124,7 @@ pub fn decideScan(
     inclusive: bool,
 ) ext.Error!ScanDecision {
     var d: ScanDecision = undefined;
+    d.op = op;
     d.contiguous = strides[axis] == 1;
     d.in_type = in_type;
     d.size = @intCast(shape[axis]);
@@ -149,17 +151,42 @@ pub fn decideScan(
     return d;
 }
 
-pub fn encodeScan(ctx: *root.Context, enc: *ext.Encoder, d: *const ScanDecision, in: ext.Tensor, out: ext.Tensor) ext.Error!void {
-    const pso = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, metal_units.get(.kg_ops_mlx_scan).source, d.kernel_name.sliceZ(), .mlx_stock);
-    enc.setPipeline(pso);
-    try enc.setTensorReadOnly(in, 0);
-    try enc.setTensor(out, 1);
-    try enc.setValue(u64, &d.size, 2);
-    if (!d.contiguous) {
-        try enc.setValue(i64, &d.stride, 3);
-        try enc.setValue(i64, &d.stride_blocks, 4);
-        try enc.setValue(i64, &d.data_size, 5);
+/// The eight kernels of one reduction and type pair.
+fn kernelNames(comptime op: ReduceType, comptime in_type: ext.DType, comptime out_type: ext.DType) []const [:0]const u8 {
+    comptime {
+        @setEvalBranchQuota(10_000);
+        var names: []const [:0]const u8 = &.{};
+        for (.{ "contig_scan_", "strided_scan_" }) |layout| {
+            for (.{ "", "reverse_" }) |direction| {
+                for (.{ "inclusive_", "exclusive_" }) |mode| {
+                    names = names ++ &[_][:0]const u8{layout ++ direction ++ mode ++ @tagName(op) ++ "_" ++ typeToName(in_type) ++ "_" ++ typeToName(out_type)};
+                }
+            }
+        }
+        return names;
     }
-    const tg = d.threadGroupSize(pso.maxTotalThreadsPerThreadgroup());
-    try enc.dispatchThreads(.{ tg, d.grid[0], d.grid[1] }, .{ tg, 1, 1 });
+}
+
+pub fn encodeScan(ctx: *root.Context, enc: *ext.Encoder, d: *const ScanDecision, in: ext.Tensor, out: ext.Tensor) ext.Error!void {
+    switch (d.op) {
+        inline else => |op| switch (d.in_type) {
+            inline else => |in_type| {
+                if (op == .logaddexp and in_type != .float16 and in_type != .bfloat16 and in_type != .float32) return ext.Error.InvalidDType;
+                const out_type: ext.DType = if (op == .sum and in_type == .bool_) .int32 else in_type;
+                const n: u64 = @intCast(d.data_size);
+                const b = try stock_contract.bindInOut(in_type, out_type, comptime kernelNames(op, in_type, out_type), ctx, enc, .{
+                    .unit = .kg_ops_mlx_scan,
+                    .name = d.kernel_name.sliceZ(),
+                }, in, out, .{ .in = n, .out = n });
+                try enc.setValue(u64, &d.size, 2);
+                if (!d.contiguous) {
+                    try enc.setValue(i64, &d.stride, 3);
+                    try enc.setValue(i64, &d.stride_blocks, 4);
+                    try enc.setValue(i64, &d.data_size, 5);
+                }
+                const tg = d.threadGroupSize(b.max_total_threads);
+                try enc.launchThreads(b.v.ticket(), .{ tg, d.grid[0], d.grid[1] }, .{ tg, 1, 1 });
+            },
+        },
+    }
 }
