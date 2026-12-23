@@ -1566,6 +1566,51 @@ static void f_gated_delta(const row *r) {
     OK(mlx_vector_array_free(out));
     release(qk); release(v); release(gate); release(beta);
 }
+static float gd_small_signed(size_t i,int seed) { return 0.25f*signed_value(i,seed); }
+static float gd_decay(size_t i,int seed) { return 0.50f+0.45f*(float)(((int64_t)i*seed+7)%89)/88.0f; }
+static float gd_beta(size_t i,int seed) { return 0.05f+0.30f*(float)(((int64_t)i*seed+11)%83)/82.0f; }
+// Stock gated_delta_update coverage (#1369): dims = (B,T,Hk,Dk), Dv=Dk, Hv=Hk*hv_mult.
+// param = out_idx + 10*hv_mult + 100*flags (flags: 1=init_state, 2=vectorized_g, 4=mask, 8=noncontig_q).
+static void f_gated_delta_stock(const row *r) {
+    const int *d=r->dims;
+    int out_idx=r->param%10;
+    int hv_mult=(r->param/10)%10;
+    int flags=r->param/100;
+    bool use_init=(flags&1)!=0, vec_g=(flags&2)!=0, use_mask=(flags&4)!=0, noncontig_q=(flags&8)!=0;
+    int B=d[0], T=d[1], Hk=d[2], Dk=d[3], Hv=Hk*hv_mult, Dv=Dk;
+    mlx_array q=none;
+    if(noncontig_q) {
+        mlx_array qr=make_with(r->dt,(int[]){B,Hk,T,Dk},4,r->seeds[0],gd_small_signed);
+        OK(mlx_swapaxes(&q,qr,1,2,s));
+        release(qr);
+    } else {
+        q=make_with(r->dt,(int[]){B,T,Hk,Dk},4,r->seeds[0],gd_small_signed);
+    }
+    mlx_array k=make_with(r->dt,(int[]){B,T,Hk,Dk},4,r->seeds[0]+7,gd_small_signed);
+    mlx_array v=make_with(r->dt,(int[]){B,T,Hv,Dv},4,r->seeds[1],gd_small_signed);
+    mlx_array g=vec_g
+        ? make_with(MLX_FLOAT32,(int[]){B,T,Hv,Dk},4,r->seeds[2],gd_decay)
+        : make_with(MLX_FLOAT32,(int[]){B,T,Hv},3,r->seeds[2],gd_decay);
+    mlx_array beta=make_with(MLX_FLOAT32,(int[]){B,T,Hv},3,r->seeds[3],gd_beta);
+    mlx_array h0=use_init
+        ? make_with(MLX_FLOAT32,(int[]){B,Hv,Dv,Dk},4,r->seeds[1]+19,gd_small_signed)
+        : none;
+    mlx_array mask=none;
+    if(use_mask) {
+        size_t mn=(size_t)B*(size_t)T;
+        bool *md=malloc(mn);
+        for(size_t i=0;i<mn;i++) md[i]=(((int)i+r->seeds[3])%3)!=0;
+        mask=mlx_array_new_data(md,(int[]){B,T},2,MLX_BOOL);
+        free(md);
+    }
+    mlx_vector_array out=mlx_vector_array_new();
+    OK(mlx_fast_gated_delta_update(&out,q,k,v,g,beta,h0,mask,s));
+    RUN(mlx_vector_array_get(&y,out,out_idx));
+    OK(mlx_vector_array_free(out));
+    release(q); release(k); release(v); release(g); release(beta);
+    if(use_init) release(h0);
+    if(use_mask) release(mask);
+}
 // x: (1,K) seeds[0]; w: (N,K) seeds[1], N = 32, or param for block_masked_mm.
 static void matmul_form(const row *r,int which) {
     int k=r->dims[1],n=which==1?r->param:32;

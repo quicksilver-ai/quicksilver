@@ -31,6 +31,8 @@ pub const host_f64_ops = @import("host_f64_ops.zig");
 pub const stock_route = @import("stock_route.zig");
 pub const stock_binary = @import("stock_binary.zig");
 pub const stock_reduce = @import("stock_reduce.zig");
+pub const stock_gated_delta = @import("stock_gated_delta.zig");
+pub const stock_sdpa_blocked = @import("stock_sdpa_blocked.zig");
 pub const order_window = @import("order_window.zig");
 
 /// The one math order of the `mlx_*` ABI (#562): everything reached from this file runs stock
@@ -17126,10 +17128,10 @@ fn steelMatmulDirect(
 }
 
 /// Non-NAX blocked causal D=512 SDPA matching Stock MLX 0.33.0 `sdpa_full_self_attention_blocked`
-/// (`mlx/backend/metal/scaled_dot_product_attention.cpp:102-235`):
-/// processes 256 query rows per tile (`M = gqa * rows`, `batch = B * kvH`) using `steel_matmul`
-/// directly (`stock_route.routeMatmul` / `encodeMatmul`, never `gemv_wide`/`gemv`), `Limits<T>::finite_min`
-/// causal masking, and `precise=true` softmax for `bfloat16` and `float16` (#1395).
+/// (`mlx/backend/metal/scaled_dot_product_attention.cpp:106-237`):
+/// processes 256 query rows per tile (`M = gqa * rows`, `batch = B * kvH`) using verbatim
+/// `sdpa_blocked_scale_copy_{bfloat16,float16}`, `steel_matmul` directly,
+/// `sdpa_blocked_causal_mask_{bfloat16,float16}`, and `precise=true` softmax (#1395, #1369).
 fn runBlockedSdpaD512Mlx(
     res: *mlx_array,
     qb: *ArrayBox,
@@ -17140,6 +17142,7 @@ fn runBlockedSdpaD512Mlx(
     const s = mlx_default_gpu_stream_new();
     const dt = qb.meta().dtype;
     const fdt = stock_route.FloatDType.fromDType(dt) orelse return failErr("mlx_fast_sdpa: blocked d512 requires floating-point dtype");
+    const bdt = stock_sdpa_blocked.BlockedDType.fromDType(dt) orelse return failErr("mlx_fast_sdpa: blocked d512 requires bfloat16 or float16");
     const B: c_int = @intCast(qb.meta().shape[0]);
     const HQ: c_int = @intCast(qb.meta().shape[1]);
     const SQ: c_int = @intCast(qb.meta().shape[2]);
@@ -17149,9 +17152,15 @@ fn runBlockedSdpaD512Mlx(
     const gqa: c_int = @divExact(HQ, HKV);
     const block_rows: c_int = 256;
 
-    // Ensure K and V have unit inner stride and non-negative outer strides for direct `steel_matmul`.
+    // Ensure Q, K, V have unit inner stride and non-negative outer strides for `sdpa_blocked_scale_copy` / `steel_matmul`.
+    const q_ok = qb.meta().strides[3] == 1 and qb.meta().strides[0] >= 0 and qb.meta().strides[1] >= 0 and qb.meta().strides[2] >= 0;
     const k_ok = kb.meta().strides[3] == 1 and kb.meta().strides[0] >= 0 and kb.meta().strides[1] >= 0 and kb.meta().strides[2] >= 0;
     const v_ok = vb.meta().strides[3] == 1 and vb.meta().strides[0] >= 0 and vb.meta().strides[1] >= 0 and vb.meta().strides[2] >= 0;
+    const q_ready = if (q_ok) blk_qr: {
+        qb.retain();
+        break :blk_qr qb;
+    } else (ensureContiguousBox(qb) catch return failErr("mlx_fast_sdpa: blocked d512 q contiguous copy failed"));
+    defer q_ready.release();
     const k_ready = if (k_ok) blk_kr: {
         kb.retain();
         break :blk_kr kb;
@@ -17163,18 +17172,50 @@ fn runBlockedSdpaD512Mlx(
     } else (ensureContiguousBox(vb) catch return failErr("mlx_fast_sdpa: blocked d512 v contiguous copy failed"));
     defer v_ready.release();
 
+    const q_strides = [4]i64{
+        q_ready.meta().strides[0],
+        q_ready.meta().strides[1],
+        q_ready.meta().strides[2],
+        q_ready.meta().strides[3],
+    };
     const ldb_k = std.math.cast(i32, k_ready.meta().strides[2]) orelse return failErr("mlx_fast_sdpa: blocked d512 k stride overflow");
     const ldb_v = std.math.cast(i32, v_ready.meta().strides[2]) orelse return failErr("mlx_fast_sdpa: blocked d512 v stride overflow");
     const batch_shape = [_]i32{ @intCast(B), @intCast(HKV) };
     const k_batch_strides = [_]i64{ k_ready.meta().strides[0], k_ready.meta().strides[1] };
     const v_batch_strides = [_]i64{ v_ready.meta().strides[0], v_ready.meta().strides[1] };
 
-    const scale_arr = makeSdpaScalarArray(dt, scale);
-    if (scale_arr.ctx == null) return failErr("mlx_fast_sdpa: blocked d512 scale allocation failed");
-    defer _ = mlx_array_free(scale_arr);
-    const min_arr = makeSdpaFiniteMinArray(dt);
-    if (min_arr.ctx == null) return failErr("mlx_fast_sdpa: blocked d512 finite_min allocation failed");
-    defer _ = mlx_array_free(min_arr);
+    const ScaleCopyRunner = struct {
+        fn run(
+            ctx: *root.Context,
+            enc: *ext.Encoder,
+            outs: []const *ArrayBox,
+            bd: stock_sdpa_blocked.BlockedDType,
+            qt: ext.Tensor,
+            sc: f32,
+            qst: [4]i64,
+            b_u: u32,
+            h_u: u32,
+            r_u: u32,
+            d_u: u32,
+            off_u: u32,
+        ) ext.Error!void {
+            return stock_sdpa_blocked.encodeScaleCopy(ctx, enc, bd, qt, outs[0].outputTensor(), sc, qst, b_u, h_u, r_u, d_u, off_u);
+        }
+    };
+    const CausalMaskRunner = struct {
+        fn run(
+            ctx: *root.Context,
+            enc: *ext.Encoder,
+            bd: stock_sdpa_blocked.BlockedDType,
+            st: ext.Tensor,
+            b_u: u32,
+            h_u: u32,
+            r_u: u32,
+            c_u: u32,
+        ) ext.Error!void {
+            return stock_sdpa_blocked.encodeCausalMask(ctx, enc, bd, st, b_u, h_u, r_u, c_u);
+        }
+    };
 
     const blocks_vec = mlx_vector_array_new();
     if (blocks_vec.ctx == null) return failErr("mlx_fast_sdpa: blocked d512 vector allocation failed");
@@ -17184,23 +17225,16 @@ fn runBlockedSdpaD512Mlx(
     while (q_offset < SQ) : (q_offset += block_rows) {
         const rows: c_int = @min(block_rows, SQ - q_offset);
         const columns: c_int = @min(SK, SK - SQ + q_offset + rows);
-        const ones4 = [_]c_int{ 1, 1, 1, 1 };
 
-        // 1. Slice and scale query tile: [B, HQ, rows, D], matching `sdpa_blocked_scale_copy`.
-        const q_start = [_]c_int{ 0, 0, q_offset, 0 };
-        const q_stop = [_]c_int{ B, HQ, q_offset + rows, D };
-        var q_slice = mlx_array_new();
-        defer _ = mlx_array_free(q_slice);
-        if (mlx_slice(&q_slice, arrFromBox(qb), &q_start, 4, &q_stop, 4, &ones4, 4, s) != 0) {
-            return failErr("mlx_fast_sdpa: blocked d512 q slice failed");
-        }
-        var q_scaled = mlx_array_new();
-        defer _ = mlx_array_free(q_scaled);
-        if (mlx_multiply(&q_scaled, q_slice, scale_arr, s) != 0) {
-            return failErr("mlx_fast_sdpa: blocked d512 q scale failed");
-        }
-        const q_scaled_box = deviceBoxFromArr("sdpa_b512_qs", q_scaled) orelse return failErr("mlx_fast_sdpa: blocked d512 q scaled box missing");
-        const q_block_box = ensureContiguousBox(q_scaled_box) catch return failErr("mlx_fast_sdpa: blocked d512 q contiguous copy failed");
+        // 1. Verbatim `sdpa_blocked_scale_copy_{bfloat16,float16}` (`scaled_dot_product_attention.cpp:150-163`).
+        const qt = q_ready.gpuTensor() catch return failErr("mlx_fast_sdpa: blocked d512 q tensor failed");
+        const q_block_dims = [_]i32{ @intCast(B), @intCast(HQ), @intCast(rows), @intCast(D) };
+        const q_block_box = encodeOpAlloc1(
+            &.{q_ready},
+            .{ .dims = &q_block_dims, .dt = dt },
+            ScaleCopyRunner.run,
+            .{ bdt, qt, scale, q_strides, @as(u32, @intCast(B)), @as(u32, @intCast(HQ)), @as(u32, @intCast(rows)), @as(u32, @intCast(D)), @as(u32, @intCast(q_offset)) },
+        ) catch return failErr("mlx_fast_sdpa: blocked d512 sdpa_blocked_scale_copy failed");
         defer q_block_box.release();
 
         // 2. Direct `steel_matmul` for Q @ K^T (`scaled_dot_product_attention.cpp:168-184`).
@@ -17226,37 +17260,19 @@ fn runBlockedSdpaD512Mlx(
         ) catch return failErr("mlx_fast_sdpa: blocked d512 Q@K^T steel_matmul failed");
         defer scores_box.release();
 
-        // 3. Apply causal mask on the trailing [rows, rows] triangle (`column > row` -> finite_min).
-        const diag_off: i64 = @as(i64, columns) - @as(i64, rows);
-        var q_idx_1d = mlx_array_new();
-        defer _ = mlx_array_free(q_idx_1d);
-        if (mlx_arange(&q_idx_1d, @floatFromInt(diag_off), @floatFromInt(diag_off + @as(i64, rows)), 1.0, .int32, s) != 0) {
-            return failErr("mlx_fast_sdpa: blocked d512 q arange failed");
-        }
-        var k_idx_1d = mlx_array_new();
-        defer _ = mlx_array_free(k_idx_1d);
-        if (mlx_arange(&k_idx_1d, 0.0, @floatFromInt(columns), 1.0, .int32, s) != 0) {
-            return failErr("mlx_fast_sdpa: blocked d512 k arange failed");
-        }
-        var q_idx = mlx_array_new();
-        defer _ = mlx_array_free(q_idx);
-        if (mlx_expand_dims(&q_idx, q_idx_1d, 1, s) != 0) return failErr("mlx_fast_sdpa: blocked d512 q expand_dims failed");
-        var k_idx = mlx_array_new();
-        defer _ = mlx_array_free(k_idx);
-        if (mlx_expand_dims(&k_idx, k_idx_1d, 0, s) != 0) return failErr("mlx_fast_sdpa: blocked d512 k expand_dims failed");
-        var mask = mlx_array_new();
-        defer _ = mlx_array_free(mask);
-        if (mlx_greater_equal(&mask, q_idx, k_idx, s) != 0) return failErr("mlx_fast_sdpa: blocked d512 causal compare failed");
-        var scores_masked = mlx_array_new();
-        defer _ = mlx_array_free(scores_masked);
-        if (mlx_where(&scores_masked, mask, arrFromBox(scores_box), min_arr, s) != 0) {
-            return failErr("mlx_fast_sdpa: blocked d512 causal where failed");
-        }
+        // 3. Verbatim in-place `sdpa_blocked_causal_mask_{bfloat16,float16}` (`scaled_dot_product_attention.cpp:186-194`).
+        const scores_t = scores_box.outputTensor();
+        encodeOp(
+            &.{scores_box},
+            &.{scores_box},
+            CausalMaskRunner.run,
+            .{ bdt, scores_t, @as(u32, @intCast(B)), @as(u32, @intCast(HQ)), @as(u32, @intCast(rows)), @as(u32, @intCast(columns)) },
+        ) catch return failErr("mlx_fast_sdpa: blocked d512 sdpa_blocked_causal_mask failed");
 
-        // 4. Precise softmax along keys, then direct `steel_matmul` for probs @ V (`cpp:204-220`).
+        // 4. Precise softmax along keys, then direct `steel_matmul` for probs @ V (`cpp:196-220`).
         var probs_4d = mlx_array_new();
         defer _ = mlx_array_free(probs_4d);
-        if (mlx_softmax_axis(&probs_4d, scores_masked, -1, true, s) != 0) {
+        if (mlx_softmax_axis(&probs_4d, arrFromBox(scores_box), -1, true, s) != 0) {
             return failErr("mlx_fast_sdpa: blocked d512 softmax failed");
         }
         const probs_raw_box = deviceBoxFromArr("sdpa_b512_pr", probs_4d) orelse return failErr("mlx_fast_sdpa: blocked d512 probs box missing");
@@ -19455,7 +19471,206 @@ fn hasDims(x: *ArrayBox, expected: []const i32) bool {
     return std.mem.eql(i32, x.meta().shapeSlice(), expected);
 }
 
-pub fn mlx_fast_gated_delta_update(out: *mlx_vector_array, q: mlx_array, k: mlx_array, v: mlx_array, gates: mlx_array, beta: mlx_array, initial: mlx_array, mask: mlx_array, _: mlx_stream) callconv(.c) c_int {
+/// Stock MLX v0.33.0 unfused `gated_delta_update` fallback (`mlx/fast.cpp:1143-1228`),
+/// used when `(Hk, Dk, Hv, Dv)` is outside `supported_gated_delta_shape` or `MLX_GATED_DELTA_FALLBACK=1`.
+fn runGatedDeltaFallbackMlx(
+    out: *mlx_vector_array,
+    q_in: *ArrayBox,
+    k_in: *ArrayBox,
+    v_in: *ArrayBox,
+    g_in: *ArrayBox,
+    beta_in: *ArrayBox,
+    h0_in: *ArrayBox,
+    mask_in: ?*ArrayBox,
+    out_dt: ext.DType,
+    s: mlx_stream,
+) c_int {
+    const qs_dims = q_in.meta().shapeSlice();
+    const vs = v_in.meta().shapeSlice();
+    const T: c_int = @intCast(vs[1]);
+    const hk: c_int = @intCast(qs_dims[2]);
+    const hv: c_int = @intCast(vs[2]);
+    const out_mlx_dt = fromQsDType(out_dt);
+
+    var q_work = mlx_array_new();
+    var k_work = mlx_array_new();
+    defer _ = mlx_array_free(q_work);
+    defer _ = mlx_array_free(k_work);
+    if (hv != hk) {
+        const rep = @divExact(hv, hk);
+        if (mlx_repeat_axis(&q_work, arrFromBox(q_in), rep, 2, s) != 0) return -1;
+        if (mlx_repeat_axis(&k_work, arrFromBox(k_in), rep, 2, s) != 0) return -1;
+    } else {
+        if (mlx_array_set(&q_work, arrFromBox(q_in)) != 0) return -1;
+        if (mlx_array_set(&k_work, arrFromBox(k_in)) != 0) return -1;
+    }
+
+    var state = mlx_array_new();
+    defer _ = mlx_array_free(state);
+    if (mlx_array_set(&state, arrFromBox(h0_in)) != 0) return -1;
+
+    const zero = mlx_array_new_float(0.0);
+    defer _ = mlx_array_free(zero);
+
+    const outputs_vec = mlx_vector_array_new();
+    if (outputs_vec.ctx == null) return -1;
+    defer _ = mlx_vector_array_free(outputs_vec);
+
+    const sliceTimeStep = struct {
+        fn getT(dst: *mlx_array, src: mlx_array, t_idx: c_int, stream: mlx_stream) c_int {
+            const box = deviceBoxFromArr("gd_fb_t", src) orelse return -1;
+            const sh = box.meta().shapeSlice();
+            var start: [ext.types.MAX_DIMS]c_int = @splat(0);
+            var stop: [ext.types.MAX_DIMS]c_int = @splat(0);
+            var ones: [ext.types.MAX_DIMS]c_int = @splat(1);
+            for (sh, 0..) |d, i| stop[i] = @intCast(d);
+            start[1] = t_idx;
+            stop[1] = t_idx + 1;
+            var sl = mlx_array_new();
+            defer _ = mlx_array_free(sl);
+            if (mlx_slice(&sl, src, &start, sh.len, &stop, sh.len, &ones, sh.len, stream) != 0) return -1;
+            return mlx_squeeze_axis(dst, sl, 1, stream);
+        }
+    }.getT;
+
+    var t_idx: c_int = 0;
+    while (t_idx < T) : (t_idx += 1) {
+        var q_t = mlx_array_new();
+        var k_t = mlx_array_new();
+        var v_t = mlx_array_new();
+        var g_t = mlx_array_new();
+        var beta_t = mlx_array_new();
+        var mask_t = mlx_array_new();
+        defer _ = mlx_array_free(q_t);
+        defer _ = mlx_array_free(k_t);
+        defer _ = mlx_array_free(v_t);
+        defer _ = mlx_array_free(g_t);
+        defer _ = mlx_array_free(beta_t);
+        defer _ = mlx_array_free(mask_t);
+
+        if (sliceTimeStep(&q_t, q_work, t_idx, s) != 0) return -1;
+        if (sliceTimeStep(&k_t, k_work, t_idx, s) != 0) return -1;
+        if (sliceTimeStep(&v_t, arrFromBox(v_in), t_idx, s) != 0) return -1;
+        if (sliceTimeStep(&g_t, arrFromBox(g_in), t_idx, s) != 0) return -1;
+        if (sliceTimeStep(&beta_t, arrFromBox(beta_in), t_idx, s) != 0) return -1;
+        if (mask_in) |mb| {
+            if (sliceTimeStep(&mask_t, arrFromBox(mb), t_idx, s) != 0) return -1;
+        }
+
+        // decay: [B,H,1,1] if scalar g else [B,H,1,Dk]
+        var decay = mlx_array_new();
+        defer _ = mlx_array_free(decay);
+        if (g_in.meta().ndim == 3) {
+            var d1 = mlx_array_new();
+            defer _ = mlx_array_free(d1);
+            if (mlx_expand_dims(&d1, g_t, -1, s) != 0) return -1;
+            if (mlx_expand_dims(&decay, d1, -1, s) != 0) return -1;
+        } else {
+            if (mlx_expand_dims(&decay, g_t, -2, s) != 0) return -1;
+        }
+
+        var state_next = mlx_array_new();
+        defer _ = mlx_array_free(state_next);
+        if (mlx_multiply(&state_next, state, decay, s) != 0) return -1;
+
+        var k_exp = mlx_array_new();
+        defer _ = mlx_array_free(k_exp);
+        if (mlx_expand_dims(&k_exp, k_t, -2, s) != 0) return -1;
+
+        var sk_prod = mlx_array_new();
+        defer _ = mlx_array_free(sk_prod);
+        if (mlx_multiply(&sk_prod, state_next, k_exp, s) != 0) return -1;
+
+        var kv = mlx_array_new();
+        defer _ = mlx_array_free(kv);
+        if (mlx_sum_axis(&kv, sk_prod, -1, false, s) != 0) return -1;
+
+        var delta0 = mlx_array_new();
+        defer _ = mlx_array_free(delta0);
+        if (mlx_subtract(&delta0, v_t, kv, s) != 0) return -1;
+
+        var beta_exp = mlx_array_new();
+        defer _ = mlx_array_free(beta_exp);
+        if (mlx_expand_dims(&beta_exp, beta_t, -1, s) != 0) return -1;
+
+        var delta = mlx_array_new();
+        defer _ = mlx_array_free(delta);
+        if (mlx_multiply(&delta, delta0, beta_exp, s) != 0) return -1;
+
+        var delta_exp = mlx_array_new();
+        defer _ = mlx_array_free(delta_exp);
+        if (mlx_expand_dims(&delta_exp, delta, -1, s) != 0) return -1;
+
+        var upd = mlx_array_new();
+        defer _ = mlx_array_free(upd);
+        if (mlx_multiply(&upd, delta_exp, k_exp, s) != 0) return -1;
+
+        var state_upd = mlx_array_new();
+        defer _ = mlx_array_free(state_upd);
+        if (mlx_add(&state_upd, state_next, upd, s) != 0) return -1;
+
+        if (mask_in != null) {
+            var m1 = mlx_array_new();
+            var m2 = mlx_array_new();
+            var m3 = mlx_array_new();
+            defer _ = mlx_array_free(m1);
+            defer _ = mlx_array_free(m2);
+            defer _ = mlx_array_free(m3);
+            if (mlx_expand_dims(&m1, mask_t, -1, s) != 0) return -1;
+            if (mlx_expand_dims(&m2, m1, -1, s) != 0) return -1;
+            if (mlx_expand_dims(&m3, m2, -1, s) != 0) return -1;
+            var state_masked = mlx_array_new();
+            defer _ = mlx_array_free(state_masked);
+            if (mlx_where(&state_masked, m3, state_upd, state, s) != 0) return -1;
+            if (mlx_array_set(&state, state_masked) != 0) return -1;
+        } else {
+            if (mlx_array_set(&state, state_upd) != 0) return -1;
+        }
+
+        var q_exp = mlx_array_new();
+        defer _ = mlx_array_free(q_exp);
+        if (mlx_expand_dims(&q_exp, q_t, -2, s) != 0) return -1;
+
+        var sq_prod = mlx_array_new();
+        defer _ = mlx_array_free(sq_prod);
+        if (mlx_multiply(&sq_prod, state, q_exp, s) != 0) return -1;
+
+        var o_t = mlx_array_new();
+        defer _ = mlx_array_free(o_t);
+        if (mlx_sum_axis(&o_t, sq_prod, -1, false, s) != 0) return -1;
+
+        if (mask_in != null) {
+            var om1 = mlx_array_new();
+            var om2 = mlx_array_new();
+            defer _ = mlx_array_free(om1);
+            defer _ = mlx_array_free(om2);
+            if (mlx_expand_dims(&om1, mask_t, -1, s) != 0) return -1;
+            if (mlx_expand_dims(&om2, om1, -1, s) != 0) return -1;
+            var o_masked = mlx_array_new();
+            defer _ = mlx_array_free(o_masked);
+            if (mlx_where(&o_masked, om2, o_t, zero, s) != 0) return -1;
+            if (mlx_array_set(&o_t, o_masked) != 0) return -1;
+        }
+
+        var o_cast = mlx_array_new();
+        defer _ = mlx_array_free(o_cast);
+        if (mlx_astype(&o_cast, o_t, out_mlx_dt, s) != 0) return -1;
+        if (mlx_vector_array_append_value(outputs_vec, o_cast) != 0) return -1;
+    }
+
+    var y_out = mlx_array_new();
+    defer _ = mlx_array_free(y_out);
+    if (mlx_stack_axis(&y_out, outputs_vec, 1, s) != 0) return -1;
+
+    const pair = [_]mlx_array{ y_out, state };
+    const result = mlx_vector_array_new_data(&pair, 2);
+    if (result.ctx == null) return -1;
+    _ = mlx_vector_array_free(out.*);
+    out.* = result;
+    return 0;
+}
+
+pub fn mlx_fast_gated_delta_update(out: *mlx_vector_array, q: mlx_array, k: mlx_array, v: mlx_array, gates: mlx_array, beta: mlx_array, initial: mlx_array, mask: mlx_array, stream: mlx_stream) callconv(.c) c_int {
     const qb = (optionalDeviceBox("gated_delta_update", q) catch return -1) orelse return -1;
     const kb = (optionalDeviceBox("gated_delta_update", k) catch return -1) orelse return -1;
     const vb = (optionalDeviceBox("gated_delta_update", v) catch return -1) orelse return -1;
@@ -19463,52 +19678,207 @@ pub fn mlx_fast_gated_delta_update(out: *mlx_vector_array, q: mlx_array, k: mlx_
     const bb = (optionalDeviceBox("gated_delta_update", beta) catch return -1) orelse return -1;
     const init_box = optionalDeviceBox("gated_delta_update", initial) catch return -1;
     const mb = optionalDeviceBox("gated_delta_update", mask) catch return -1;
+
     const qs_dims = qb.meta().shapeSlice();
     const vs = vb.meta().shapeSlice();
     if (qs_dims.len != 4 or vs.len != 4 or !hasDims(kb, qs_dims) or
         !std.mem.eql(i32, qs_dims[0..2], vs[0..2])) return -1;
+    const B = vs[0];
+    const T = vs[1];
     const hk = qs_dims[2];
     const dk = qs_dims[3];
     const hv = vs[2];
     const dv = vs[3];
-    if (hk <= 0 or hv <= 0 or @rem(hv, hk) != 0 or dv <= 0 or dk <= 0 or vs[1] == 0) return -1;
-    const state_shape = [_]i32{ vs[0], hv, dv, dk };
-    if (!hasDims(bb, vs[0..3]) or (!hasDims(gb, vs[0..3]) and !hasDims(gb, &.{ vs[0], vs[1], hv, dk }))) return -1;
+    if (B < 0 or T < 0 or hk <= 0 or hv <= 0 or @rem(hv, hk) != 0 or dv <= 0 or dk <= 0) return -1;
+    const state_shape = [_]i32{ B, hv, dv, dk };
+    if (!hasDims(bb, vs[0..3]) or (!hasDims(gb, vs[0..3]) and !hasDims(gb, &.{ B, T, hv, dk }))) return -1;
     if (init_box) |ib| if (!hasDims(ib, &state_shape)) return -1;
     if (mb) |m| if (!hasDims(m, vs[0..2])) return -1;
+
+    // Dtype promotion (`mlx/fast.cpp:1105-1117`): q/k/v -> out_dtype, g/beta/h0 -> float32, mask -> bool.
     const promoted = dtype_rules.promote(qb.meta().dtype, kb.meta().dtype);
-    const dtype: ext.DType = if (isFloatDType(promoted)) promoted else .float32;
-    var inputs: [7]*ArrayBox = undefined;
-    var used: usize = 0;
-    defer for (inputs[0..used]) |item| item.release();
-    for ([_]*ArrayBox{ qb, kb, vb, gb, bb, init_box orelse qb, mb orelse qb }, 0..) |item, i| {
-        const typed = castBox(item, if (i < 3) dtype else if (i == 6 and mb != null) .bool_ else item.meta().dtype) catch return -1;
-        defer typed.release();
-        inputs[i] = denseAs(typed, .float32) catch return -1;
-        used += 1;
+    const out_dt: ext.DType = if (isFloatDType(promoted)) promoted else dtype_rules.promote(promoted, .float32);
+    const fdt = stock_gated_delta.FloatDType.fromDType(out_dt) orelse return -1;
+
+    const q_typed = castBox(qb, out_dt) catch return -1;
+    defer q_typed.release();
+    const k_typed = castBox(kb, out_dt) catch return -1;
+    defer k_typed.release();
+    const v_typed = castBox(vb, out_dt) catch return -1;
+    defer v_typed.release();
+    const g_typed = castBox(gb, .float32) catch return -1;
+    defer g_typed.release();
+    const b_typed = castBox(bb, .float32) catch return -1;
+    defer b_typed.release();
+
+    const s = if (stream.ctx != null) stream else mlx_default_gpu_stream_new();
+    const h0_typed: *ArrayBox = if (init_box) |ib|
+        castBox(ib, .float32) catch return -1
+    else blk_z: {
+        var z_arr = mlx_array_new();
+        defer _ = mlx_array_free(z_arr);
+        const z_dims = [_]c_int{ @intCast(B), @intCast(hv), @intCast(dv), @intCast(dk) };
+        if (mlx_zeros(&z_arr, &z_dims, 4, .float32, s) != 0) return -1;
+        const zb = deviceBoxFromArr("gd_h0_zeros", z_arr) orelse return -1;
+        zb.retain();
+        break :blk_z zb;
+    };
+    defer h0_typed.release();
+
+    const m_typed: ?*ArrayBox = if (mb) |m| (castBox(m, .bool_) catch return -1) else null;
+    defer if (m_typed) |mt| mt.release();
+
+    // Empty sequence or batch (`gated_delta_update.cpp:103-112`): y is empty, hf = copy(h0).
+    if (B == 0 or T == 0) {
+        var y_empty = mlx_array_new();
+        defer _ = mlx_array_free(y_empty);
+        const y_dims = [_]c_int{ @intCast(B), @intCast(T), @intCast(hv), @intCast(dv) };
+        if (mlx_zeros(&y_empty, &y_dims, 4, fromQsDType(out_dt), s) != 0) return -1;
+        var hf_arr = mlx_array_new();
+        defer _ = mlx_array_free(hf_arr);
+        if (B == 0) {
+            const st_dims = [_]c_int{ 0, @intCast(hv), @intCast(dv), @intCast(dk) };
+            if (mlx_zeros(&hf_arr, &st_dims, 4, .float32, s) != 0) return -1;
+        } else {
+            const hf_copy = ensureContiguousBox(h0_typed) catch return -1;
+            defer hf_copy.release();
+            if (mlx_array_set(&hf_arr, arrFromBox(hf_copy)) != 0) return -1;
+        }
+        const pair = [_]mlx_array{ y_empty, hf_arr };
+        const result = mlx_vector_array_new_data(&pair, 2);
+        if (result.ctx == null) return -1;
+        _ = mlx_vector_array_free(out.*);
+        out.* = result;
+        return 0;
     }
-    var p: InferenceParams = @splat(0);
-    for ([_]i32{ vs[1], hk, dk, hv, dv }, 0..) |dim, i| p[i] = @intCast(dim);
-    p[5] = @intFromBool(gb.meta().ndim == 4);
-    p[6] = @intFromBool(init_box != null);
-    p[7] = @intFromBool(mb != null);
-    const state_tmp = ext.Tensor.initContiguous(null, 0, null, &state_shape, .float32) catch return -1;
-    const outs = dispatchInferenceAlloc(2, "qs_gated_delta", &inputs, .{
-        .{ .dims = vs, .dt = .float32 },
-        .{ .dims = &state_shape, .dt = .float32 },
-    }, p, state_tmp.elemCount() / p[2]) catch return -1;
-    const y = outs[0];
-    defer y.release();
-    const state = outs[1];
-    defer state.release();
-    const cast = castBox(y, dtype) catch return -1;
-    defer cast.release();
-    const pair = [_]mlx_array{ arrFromBox(cast), arrFromBox(state) };
-    const result = mlx_vector_array_new_data(&pair, 2);
-    if (result.ctx == null) return -1;
-    _ = mlx_vector_array_free(out.*);
-    out.* = result;
-    return 0;
+
+    const supports_nax: bool = blk_nax: {
+        const lease = RuntimeOwner.acquireOrInit() catch break :blk_nax false;
+        defer lease.release();
+        break :blk_nax lease.rt.ctx.dev.info.supportsNax();
+    };
+    const plan = stock_gated_delta.planGatedDelta(.{
+        .dtype = fdt,
+        .B = B,
+        .T = T,
+        .Hk = hk,
+        .Dk = dk,
+        .Hv = hv,
+        .Dv = dv,
+        .vectorized_g = g_typed.meta().ndim == 4,
+        .has_mask = m_typed != null,
+        .supports_nax = supports_nax,
+        .enable_tf32 = true,
+        .env_chunk = -1,
+        .env_ckpt = 16,
+        .env_fallback = false,
+        .is_gpu = true,
+    }) catch return -1;
+
+    switch (plan) {
+        .fallback => return runGatedDeltaFallbackMlx(out, q_typed, k_typed, v_typed, g_typed, b_typed, h0_typed, m_typed, out_dt, s),
+        .kernel => |kp| {
+            const q_rc = ensureContiguousBox(q_typed) catch return -1;
+            defer q_rc.release();
+            const k_rc = ensureContiguousBox(k_typed) catch return -1;
+            defer k_rc.release();
+            const v_rc = ensureContiguousBox(v_typed) catch return -1;
+            defer v_rc.release();
+            const h0_rc = ensureContiguousBox(h0_typed) catch return -1;
+            defer h0_rc.release();
+            const g_rc = ensureContiguousBox(g_typed) catch return -1;
+            defer g_rc.release();
+            const b_rc = ensureContiguousBox(b_typed) catch return -1;
+            defer b_rc.release();
+            const m_rc: ?*ArrayBox = if (m_typed) |mt| (ensureContiguousBox(mt) catch return -1) else null;
+            defer if (m_rc) |mr| mr.release();
+
+            const qt = q_rc.gpuTensor() catch return -1;
+            const kt = k_rc.gpuTensor() catch return -1;
+            const vt = v_rc.gpuTensor() catch return -1;
+            const h0t = h0_rc.gpuTensor() catch return -1;
+            const gt = g_rc.gpuTensor() catch return -1;
+            const bt = b_rc.gpuTensor() catch return -1;
+            const mt: ?ext.Tensor = if (m_rc) |mr| (mr.gpuTensor() catch return -1) else null;
+
+            const Runner = struct {
+                fn run(
+                    ctx: *root.Context,
+                    enc: *ext.Encoder,
+                    outs: []const *ArrayBox,
+                    p: stock_gated_delta.KernelPlan,
+                    q_t: ext.Tensor,
+                    k_t: ext.Tensor,
+                    v_t: ext.Tensor,
+                    h0_t: ext.Tensor,
+                    g_t: ext.Tensor,
+                    b_t: ext.Tensor,
+                    m_t: ?ext.Tensor,
+                ) ext.Error!void {
+                    const dummy_t: ?ext.Tensor = if (outs.len == 3) outs[2].outputTensor() else null;
+                    return stock_gated_delta.encodeGatedDelta(
+                        ctx,
+                        enc,
+                        p,
+                        q_t,
+                        k_t,
+                        v_t,
+                        h0_t,
+                        g_t,
+                        b_t,
+                        outs[0].outputTensor(),
+                        outs[1].outputTensor(),
+                        m_t,
+                        dummy_t,
+                    );
+                }
+            };
+
+            var in_buf: [7]*ArrayBox = .{ q_rc, k_rc, v_rc, h0_rc, g_rc, b_rc, undefined };
+            const in_slice: []const *ArrayBox = if (m_rc) |mr| blk_m: {
+                in_buf[6] = mr;
+                break :blk_m in_buf[0..7];
+            } else in_buf[0..6];
+
+            const y_spec: OutputSpec = .{ .dims = vs, .dt = out_dt };
+            const hf_spec: OutputSpec = .{ .dims = &state_shape, .dt = .float32 };
+
+            var y_box: *ArrayBox = undefined;
+            var hf_box: *ArrayBox = undefined;
+            if (kp.kind == .nax_chunk) {
+                const dummy_dims = [_]i32{1};
+                const outs = encodeOpAllocN(
+                    3,
+                    in_slice,
+                    .{ y_spec, hf_spec, .{ .dims = &dummy_dims, .dt = .float32 } },
+                    Runner.run,
+                    .{ kp, qt, kt, vt, h0t, gt, bt, mt },
+                ) catch return -1;
+                y_box = outs[0];
+                hf_box = outs[1];
+                outs[2].release();
+            } else {
+                const outs = encodeOpAllocN(
+                    2,
+                    in_slice,
+                    .{ y_spec, hf_spec },
+                    Runner.run,
+                    .{ kp, qt, kt, vt, h0t, gt, bt, mt },
+                ) catch return -1;
+                y_box = outs[0];
+                hf_box = outs[1];
+            }
+            defer y_box.release();
+            defer hf_box.release();
+
+            const pair = [_]mlx_array{ arrFromBox(y_box), arrFromBox(hf_box) };
+            const result = mlx_vector_array_new_data(&pair, 2);
+            if (result.ctx == null) return -1;
+            _ = mlx_vector_array_free(out.*);
+            out.* = result;
+            return 0;
+        },
+    }
 }
 
 const MatrixShape = [ext.types.MAX_DIMS]c_int;
