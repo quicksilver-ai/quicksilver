@@ -293,6 +293,7 @@ class CiPathRouterTests(unittest.TestCase):
             "EVENT_NAME": "pull_request",
             "RES_PLAN": "success",
             "RUN_BUILDS": "true",
+            "BATCH_TREE_VERIFIED": "false",
             "PARITY_SCOPE": "scoped",
             "GPU_TEST_SCOPE": "scoped",
             "RES_ROUTE": "success",
@@ -326,21 +327,38 @@ class CiPathRouterTests(unittest.TestCase):
             "RES_FAST_GATE": "skipped",
             "RUN_E_CHECKS": "",
         }
+        push_batch_verified_mac = {
+            **push_mac,
+            "RUN_BUILDS": "false",
+            "BATCH_TREE_VERIFIED": "true",
+            "RES_ROUTE": "skipped",
+            "RES_SEED": "skipped",
+            "RES_CPU": "skipped",
+            "RES_GPU": "skipped",
+            "RES_ROUTE_PKG": "skipped",
+            "RES_PKG_GRAPH": "skipped",
+        }
         merge_group_mac = {**push_mac, "EVENT_NAME": "merge_group"}
 
-        # Happy paths: PR with package-graph run, PR with package-graph skip, docs-only PR, push, merge_group.
+        # Happy paths: PR with package-graph run, PR with package-graph skip, docs-only PR, push, batch-verified push, merge_group.
         self.assertEqual(run_agg(macos_script, base_mac), 0)
         self.assertEqual(run_agg(macos_script, pr_skip_pkg_mac), 0)
         self.assertEqual(run_agg(macos_script, docs_mac), 0)
         self.assertEqual(run_agg(macos_script, push_mac), 0)
+        self.assertEqual(run_agg(macos_script, push_batch_verified_mac), 0)
         self.assertEqual(run_agg(macos_script, merge_group_mac), 0)
 
-        # Non-PR events must fail closed if parity_scope or gpu_test_scope is not `full`.
+        # Non-PR events must fail closed if parity_scope or gpu_test_scope is not `full`,
+        # or if batch_tree_verified is true on non-push, or if run_builds=false without batch_tree_verified=true.
         self.assertNotEqual(run_agg(macos_script, {**push_mac, "PARITY_SCOPE": "scoped"}), 0)
         self.assertNotEqual(run_agg(macos_script, {**push_mac, "GPU_TEST_SCOPE": "scoped"}), 0)
         self.assertNotEqual(run_agg(macos_script, {**merge_group_mac, "PARITY_SCOPE": "scoped"}), 0)
         self.assertNotEqual(run_agg(macos_script, {**base_mac, "PARITY_SCOPE": ""}), 0)
         self.assertNotEqual(run_agg(macos_script, {**base_mac, "GPU_TEST_SCOPE": "bogus"}), 0)
+        self.assertNotEqual(run_agg(macos_script, {**push_batch_verified_mac, "EVENT_NAME": "merge_group"}), 0)
+        self.assertNotEqual(run_agg(macos_script, {**push_batch_verified_mac, "BATCH_TREE_VERIFIED": "false"}), 0)
+        self.assertNotEqual(run_agg(macos_script, {**base_mac, "BATCH_TREE_VERIFIED": "true"}), 0)
+        self.assertNotEqual(run_agg(macos_script, {**base_mac, "BATCH_TREE_VERIFIED": ""}), 0)
 
         # ci-plan / macOS build parts fail-closed checks.
         self.assertNotEqual(run_agg(macos_script, {**docs_mac, "EVENT_NAME": "push"}), 0)
@@ -378,6 +396,7 @@ class CiPathRouterTests(unittest.TestCase):
             "EVENT_NAME": "pull_request",
             "RES_PLAN": "success",
             "RUN_BUILDS": "true",
+            "BATCH_TREE_VERIFIED": "false",
             "RES_STATIC": "success",
             "RES_TSAN": "success",
             "RES_FSOPEN": "success",
@@ -393,9 +412,16 @@ class CiPathRouterTests(unittest.TestCase):
             "RES_QPK": "skipped",
             "RES_QPK_PROJECTS": "skipped",
         }
+        push_batch_verified_lin = {
+            **docs_lin,
+            "EVENT_NAME": "push",
+            "BATCH_TREE_VERIFIED": "true",
+        }
         self.assertEqual(run_agg(linux_script, base_lin), 0)
         self.assertEqual(run_agg(linux_script, docs_lin), 0)
+        self.assertEqual(run_agg(linux_script, push_batch_verified_lin), 0)
         self.assertNotEqual(run_agg(linux_script, {**docs_lin, "EVENT_NAME": "push"}), 0)
+        self.assertNotEqual(run_agg(linux_script, {**push_batch_verified_lin, "EVENT_NAME": "merge_group"}), 0)
         self.assertNotEqual(run_agg(linux_script, {**docs_lin, "RES_PLAN": "cancelled"}), 0)
         self.assertNotEqual(run_agg(linux_script, {**base_lin, "RUN_BUILDS": ""}), 0)
         for bad in ("failure", "cancelled", "skipped", ""):
@@ -682,12 +708,65 @@ class CiPathRouterTests(unittest.TestCase):
     def test_15_ci_yml_and_nax_trigger_wire_scopes_and_batch_branch(self) -> None:
         ci_text = CI_YML.read_text(encoding="utf-8")
         self.assertIn("'ci-batch/**'", ci_text)
-        for out_key in ("parity_scope", "parity_exports", "parity_rows", "gpu_test_scope", "gpu_test_filters"):
+        for out_key in ("batch_tree_verified", "parity_scope", "parity_exports", "parity_rows", "gpu_test_scope", "gpu_test_filters"):
             self.assertIn(f"steps.plan.outputs.{out_key}", ci_text)
             self.assertIn(f"needs.ci-plan.outputs.{out_key}", ci_text)
         nax_text = (REPO_ROOT / ".github" / "workflows" / "gpu-nax-trigger.yml").read_text(encoding="utf-8")
         self.assertIn("'ci-batch/**'", nax_text)
         self.assertIn("quicksilver/gpu-nax-batch", nax_text)
+        self.assertIn("--check-batch-tree", nax_text)
+
+    def test_16_match_verified_batch_run_identical_tree_and_fail_closed(self) -> None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ci_path_router", ROUTER)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        tree = "a" * 40
+        other_tree = "b" * 40
+        bsha = "c" * 40
+        good_runs = {
+            "workflow_runs": [{
+                "id": 999,
+                "event": "push",
+                "conclusion": "success",
+                "head_branch": "ci-batch/20261223T140000Z-1-1",
+                "head_sha": bsha,
+                "head_commit": {"tree_id": tree},
+            }]
+        }
+        good_jobs = lambda _rid: {"jobs": [
+            {"name": "build-and-test-macos", "conclusion": "success"},
+            {"name": "fsopen-linux", "conclusion": "success"},
+        ]}
+        good_statuses = lambda _sha: [{"context": "quicksilver/gpu-nax-batch", "state": "success"}]
+
+        ok, why = mod.match_verified_batch_run(tree, good_runs, good_jobs, good_statuses)
+        self.assertTrue(ok, why)
+        self.assertIn("ci-batch/", why)
+
+        # Fail closed on tree mismatch, non-batch branch, missing job, failed NAX status, or missing API data.
+        self.assertFalse(mod.match_verified_batch_run(other_tree, good_runs, good_jobs, good_statuses)[0])
+        non_batch = {"workflow_runs": [{**good_runs["workflow_runs"][0], "head_branch": "main"}]}
+        self.assertFalse(mod.match_verified_batch_run(tree, non_batch, good_jobs, good_statuses)[0])
+        bad_jobs = lambda _rid: {"jobs": [{"name": "build-and-test-macos", "conclusion": "success"}]}
+        self.assertFalse(mod.match_verified_batch_run(tree, good_runs, bad_jobs, good_statuses)[0])
+        bad_nax = lambda _sha: [{"context": "quicksilver/gpu-nax-batch", "state": "pending"}]
+        self.assertFalse(mod.match_verified_batch_run(tree, good_runs, good_jobs, bad_nax)[0])
+        self.assertFalse(mod.match_verified_batch_run(tree, None, good_jobs, good_statuses)[0])
+
+        # decide() sets run_builds=false ONLY on push with batch_tree_verified=True.
+        p_ok = mod.decide(REPO_ROOT, "push", [], ["HEAD"], batch_tree_verified=True, batch_reason="ok")
+        self.assertFalse(p_ok["run_builds"])
+        self.assertTrue(p_ok["batch_tree_verified"])
+        self.assertEqual(p_ok["outputs"]["batch_tree_verified"], "true")
+        self.assertEqual(p_ok["outputs"]["run_builds"], "false")
+
+        # Never skips on merge_group even if batch_tree_verified=True.
+        mg = mod.decide(REPO_ROOT, "merge_group", [], ["HEAD"], batch_tree_verified=True, batch_reason="ok")
+        self.assertTrue(mg["run_builds"])
+        self.assertFalse(mg["batch_tree_verified"])
 
 
 if __name__ == "__main__":

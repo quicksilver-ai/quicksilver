@@ -28,9 +28,14 @@ jobs:
     name: Plan CI parts from changed paths
     timeout-minutes: 5
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      statuses: read
     outputs:
       docs_only: ${{ steps.plan.outputs.docs_only }}
       run_builds: ${{ steps.plan.outputs.run_builds }}
+      batch_tree_verified: ${{ steps.plan.outputs.batch_tree_verified }}
       parity_scope: ${{ steps.plan.outputs.parity_scope }}
       parity_exports: ${{ steps.plan.outputs.parity_exports }}
       parity_rows: ${{ steps.plan.outputs.parity_rows }}
@@ -44,11 +49,17 @@ jobs:
 
       - name: Decide docs-only skip vs full CI builds (fail-closed)
         id: plan
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_API_URL: ${{ github.api_url }}
         run: |
           python3 -I scripts/ci/ci-path-router.py \
             --event "${{ github.event_name }}" \
             --base "${{ github.event.pull_request.base.sha }}" \
             --head "${{ github.event.pull_request.head.sha }}" \
+            --ref "${{ github.ref }}" \
+            --repo-name "${{ github.repository }}" \
+            --check-batch-tree \
             --github-output "$GITHUB_OUTPUT"
 
   route:
@@ -163,8 +174,8 @@ jobs:
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:pr-fast-gate --event "${{ github.event_name }}"
 
   route-package-graph:
-    needs: [pr-fast-gate]
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (github.event.pull_request.draft == false && needs.pr-fast-gate.outputs.run_e_checks == 'true')) }}
+    needs: [ci-plan, pr-fast-gate]
+    if: ${{ !cancelled() && needs.ci-plan.outputs.run_builds == 'true' && (github.event_name != 'pull_request' || (github.event.pull_request.draft == false && needs.pr-fast-gate.outputs.run_e_checks == 'true')) }}
     uses: ./.github/workflows/darkbloom-route.yml
     permissions: {}
     with:
@@ -174,8 +185,8 @@ jobs:
 
   package-graph:
     name: Package graph E1-E4 (macOS)
-    needs: [route-package-graph, pr-fast-gate]
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (github.event.pull_request.draft == false && needs.pr-fast-gate.outputs.run_e_checks == 'true')) }}
+    needs: [ci-plan, route-package-graph, pr-fast-gate]
+    if: ${{ !cancelled() && needs.ci-plan.outputs.run_builds == 'true' && (github.event_name != 'pull_request' || (github.event.pull_request.draft == false && needs.pr-fast-gate.outputs.run_e_checks == 'true')) }}
     timeout-minutes: 60
     runs-on: ${{ (needs.route-package-graph.result == 'success' && fromJSON(needs.route-package-graph.outputs.routes)['package-graph']) || 'ubuntu-24.04' }}
     env:
@@ -537,6 +548,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           RES_PLAN: ${{ needs.ci-plan.result }}
           RUN_BUILDS: ${{ needs.ci-plan.outputs.run_builds }}
+          BATCH_TREE_VERIFIED: ${{ needs.ci-plan.outputs.batch_tree_verified }}
           PARITY_SCOPE: ${{ needs.ci-plan.outputs.parity_scope }}
           GPU_TEST_SCOPE: ${{ needs.ci-plan.outputs.gpu_test_scope }}
           RES_ROUTE: ${{ needs.route.result }}
@@ -549,13 +561,21 @@ jobs:
           RES_PKG_GRAPH: ${{ needs.package-graph.result }}
         run: |
           failed=0
-          echo "  ci-plan: ${RES_PLAN:-missing} (event=${EVENT_NAME}, run_builds=${RUN_BUILDS:-missing}, parity=${PARITY_SCOPE:-missing}, gpu=${GPU_TEST_SCOPE:-missing})"
+          echo "  ci-plan: ${RES_PLAN:-missing} (event=${EVENT_NAME}, run_builds=${RUN_BUILDS:-missing}, batch_tree_verified=${BATCH_TREE_VERIFIED:-missing}, parity=${PARITY_SCOPE:-missing}, gpu=${GPU_TEST_SCOPE:-missing})"
           if [ "$RES_PLAN" != "success" ]; then
             echo "::error::Prerequisite ci-plan did not succeed (result=${RES_PLAN:-missing})"
             failed=1
           fi
-          if [ "$EVENT_NAME" != "pull_request" ] && [ "$RUN_BUILDS" != "true" ]; then
-            echo "::error::Non-PR event '${EVENT_NAME}' must run all builds (run_builds=${RUN_BUILDS:-missing})"
+          if [ "$BATCH_TREE_VERIFIED" != "true" ] && [ "$BATCH_TREE_VERIFIED" != "false" ]; then
+            echo "::error::Invalid ci-plan batch_tree_verified flag (${BATCH_TREE_VERIFIED:-missing})"
+            failed=1
+          fi
+          if [ "$EVENT_NAME" != "push" ] && [ "$BATCH_TREE_VERIFIED" = "true" ]; then
+            echo "::error::batch_tree_verified=true is only valid on push (event=${EVENT_NAME})"
+            failed=1
+          fi
+          if [ "$EVENT_NAME" != "pull_request" ] && [ "$RUN_BUILDS" != "true" ] && [ "$BATCH_TREE_VERIFIED" != "true" ]; then
+            echo "::error::Non-PR event '${EVENT_NAME}' must run all builds unless batch_tree_verified=true (run_builds=${RUN_BUILDS:-missing})"
             failed=1
           fi
           if [ "$EVENT_NAME" != "pull_request" ] && { [ "$PARITY_SCOPE" != "full" ] || [ "$GPU_TEST_SCOPE" != "full" ]; }; then
@@ -586,7 +606,7 @@ jobs:
               echo "::error::macOS CI part '${name}' did not succeed (result=${res:-missing})"
               failed=1
             elif [ "$RUN_BUILDS" = "false" ] && [ "$res" != "skipped" ]; then
-              echo "::error::Docs-skipped macOS CI part '${name}' had unexpected result (result=${res:-missing})"
+              echo "::error::Skipped macOS CI part '${name}' had unexpected result (result=${res:-missing})"
               failed=1
             fi
           done
@@ -608,7 +628,11 @@ jobs:
               echo "::error::Non-PR event '${EVENT_NAME}' expected pr-fast-gate skipped (result=${RES_FAST_GATE:-missing})"
               failed=1
             fi
-            expect_pkg_graph="true"
+            if [ "$RUN_BUILDS" = "true" ]; then
+              expect_pkg_graph="true"
+            elif [ "$BATCH_TREE_VERIFIED" = "true" ]; then
+              expect_pkg_graph="false"
+            fi
           fi
           for entry in \
             "route-package-graph:${RES_ROUTE_PKG}" \
@@ -927,6 +951,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           RES_PLAN: ${{ needs.ci-plan.result }}
           RUN_BUILDS: ${{ needs.ci-plan.outputs.run_builds }}
+          BATCH_TREE_VERIFIED: ${{ needs.ci-plan.outputs.batch_tree_verified }}
           RES_STATIC: ${{ needs.static-checks-linux.result }}
           RES_TSAN: ${{ needs.tsan-linux.result }}
           RES_FSOPEN: ${{ needs.fsopen-core-linux.result }}
@@ -934,13 +959,21 @@ jobs:
           RES_QPK_PROJECTS: ${{ needs.quickpack-projects-linux.result }}
         run: |
           failed=0
-          echo "  ci-plan: ${RES_PLAN:-missing} (event=${EVENT_NAME}, run_builds=${RUN_BUILDS:-missing})"
+          echo "  ci-plan: ${RES_PLAN:-missing} (event=${EVENT_NAME}, run_builds=${RUN_BUILDS:-missing}, batch_tree_verified=${BATCH_TREE_VERIFIED:-missing})"
           if [ "$RES_PLAN" != "success" ]; then
             echo "::error::Prerequisite ci-plan did not succeed (result=${RES_PLAN:-missing})"
             failed=1
           fi
-          if [ "$EVENT_NAME" != "pull_request" ] && [ "$RUN_BUILDS" != "true" ]; then
-            echo "::error::Non-PR event '${EVENT_NAME}' must run all builds (run_builds=${RUN_BUILDS:-missing})"
+          if [ "$BATCH_TREE_VERIFIED" != "true" ] && [ "$BATCH_TREE_VERIFIED" != "false" ]; then
+            echo "::error::Invalid ci-plan batch_tree_verified flag (${BATCH_TREE_VERIFIED:-missing})"
+            failed=1
+          fi
+          if [ "$EVENT_NAME" != "push" ] && [ "$BATCH_TREE_VERIFIED" = "true" ]; then
+            echo "::error::batch_tree_verified=true is only valid on push (event=${EVENT_NAME})"
+            failed=1
+          fi
+          if [ "$EVENT_NAME" != "pull_request" ] && [ "$RUN_BUILDS" != "true" ] && [ "$BATCH_TREE_VERIFIED" != "true" ]; then
+            echo "::error::Non-PR event '${EVENT_NAME}' must run all builds unless batch_tree_verified=true (run_builds=${RUN_BUILDS:-missing})"
             failed=1
           fi
           if [ "$RUN_BUILDS" != "true" ] && [ "$RUN_BUILDS" != "false" ]; then

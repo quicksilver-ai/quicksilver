@@ -27,12 +27,19 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import os
 import pathlib
 import re
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+BATCH_BRANCH_PREFIX = "ci-batch/"
+BATCH_NAX_CONTEXT = "quicksilver/gpu-nax-batch"
+BATCH_REQUIRED_JOBS = ("build-and-test-macos", "fsopen-linux")
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp"})
 SMOKE_GPU_FILTER = "gpu_tests.device_nax.test."
 MAX_EXPLICIT_PARITY_ROWS = 200
@@ -1487,6 +1494,107 @@ def _plan_pr_scopes(
     )
 
 
+def _gh_api_json(api_url: str, path: str, token: str) -> object | None:
+    if not api_url.startswith("https://") or not token:
+        return None
+    req = urllib.request.Request(
+        f"{api_url.rstrip('/')}/{path.lstrip('/')}",
+        method="GET",
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            if resp.status < 200 or resp.status >= 300:
+                return None
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, ValueError, OSError):
+        return None
+
+
+def match_verified_batch_run(
+    head_tree: str,
+    runs_payload: object,
+    fetch_jobs,
+    fetch_statuses,
+) -> tuple[bool, str]:
+    """Pure verifier: returns (True, reason) iff a green `ci-batch/*` push run already verified `head_tree`
+    across all required CI jobs AND `quicksilver/gpu-nax-batch`. Fail-closed on any mismatch or error."""
+    if not SHA40_RE.match(head_tree) or not isinstance(runs_payload, dict):
+        return False, "invalid tree or runs payload"
+    runs = runs_payload.get("workflow_runs")
+    if not isinstance(runs, list):
+        return False, "missing workflow_runs"
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        if run.get("event") != "push" or run.get("conclusion") != "success":
+            continue
+        branch = str(run.get("head_branch") or "")
+        if not branch.startswith(BATCH_BRANCH_PREFIX):
+            continue
+        hc = run.get("head_commit") or {}
+        if not isinstance(hc, dict) or hc.get("tree_id") != head_tree:
+            continue
+        batch_sha = str(run.get("head_sha") or "")
+        run_id = run.get("id")
+        if not SHA40_RE.match(batch_sha) or not isinstance(run_id, int):
+            continue
+        jobs_payload = fetch_jobs(run_id)
+        if not isinstance(jobs_payload, dict) or not isinstance(jobs_payload.get("jobs"), list):
+            continue
+        job_conclusions = {str(j.get("name") or ""): str(j.get("conclusion") or "") for j in jobs_payload["jobs"] if isinstance(j, dict)}
+        if not all(job_conclusions.get(req) == "success" for req in BATCH_REQUIRED_JOBS):
+            continue
+        statuses = fetch_statuses(batch_sha)
+        if not isinstance(statuses, list):
+            continue
+        nax_state = None
+        for st in statuses:
+            if isinstance(st, dict) and st.get("context") == BATCH_NAX_CONTEXT:
+                nax_state = st.get("state")
+                break
+        if nax_state != "success":
+            continue
+        return True, f"identical tree {head_tree[:12]} already verified green by {branch} ({batch_sha[:12]}, run {run_id})"
+    return False, f"no green ci-batch run matching tree {head_tree[:12]}"
+
+
+def verify_green_batch_for_tree(
+    repo: pathlib.Path,
+    repo_name: str,
+    api_url: str,
+    token: str,
+    ref: str,
+    head_sha: str = "",
+) -> tuple[bool, str]:
+    """Fail-closed check on `push` to `refs/heads/main`: did a `ci-batch/*` push already pass full CI + NAX on this exact tree?"""
+    if ref != "refs/heads/main":
+        return False, f"ref={ref or '<unset>'} is not refs/heads/main"
+    if not REPO_RE.match(repo_name) or not token:
+        return False, "missing repository name or GITHUB_TOKEN"
+    target = head_sha if SHA40_RE.match(head_sha) else "HEAD"
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", f"{target}^{{tree}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    head_tree = proc.stdout.strip()
+    if proc.returncode != 0 or not SHA40_RE.match(head_tree):
+        return False, "could not resolve HEAD tree SHA"
+    runs_payload = _gh_api_json(api_url, f"repos/{repo_name}/actions/workflows/ci.yml/runs?event=push&status=success&per_page=30", token)
+    return match_verified_batch_run(
+        head_tree,
+        runs_payload,
+        lambda rid: _gh_api_json(api_url, f"repos/{repo_name}/actions/runs/{rid}/jobs?per_page=100", token),
+        lambda sha: _gh_api_json(api_url, f"repos/{repo_name}/commits/{sha}/statuses?per_page=100", token),
+    )
+
+
 def decide(
     repo: pathlib.Path,
     event: str,
@@ -1495,16 +1603,27 @@ def decide(
     *,
     base_sha: str = "",
     head_sha: str = "",
+    batch_tree_verified: bool = False,
+    batch_reason: str = "",
 ) -> dict[str, object]:
+    batch_ok = bool(event == "push" and batch_tree_verified)
     if event != "pull_request":
-        docs_only, reason = False, f"event={event} always runs all builds"
-        parity_scope, parity_exports, parity_rows = "full", [], []
-        gpu_test_scope, gpu_test_filters = "full", []
-        scope_reason = f"event={event} always runs full parity and GPU tests"
+        if batch_ok:
+            docs_only = False
+            run_builds = False
+            reason = f"batch-tree-verified: {batch_reason}"
+            parity_scope, parity_exports, parity_rows = "full", [], []
+            gpu_test_scope, gpu_test_filters = "full", []
+            scope_reason = "skipped redundant main build (identical tree already verified green on ci-batch)"
+        else:
+            docs_only, run_builds, reason = False, True, f"event={event} always runs all builds"
+            parity_scope, parity_exports, parity_rows = "full", [], []
+            gpu_test_scope, gpu_test_filters = "full", []
+            scope_reason = f"event={event} always runs full parity and GPU tests"
     else:
         files = [_norm(p) for p in changed_files if p.strip()]
         if not files:
-            docs_only, reason = False, "empty diff (fail-closed: run all builds)"
+            docs_only, run_builds, reason = False, True, "empty diff (fail-closed: run all builds)"
             parity_scope, parity_exports, parity_rows = "full", [], []
             gpu_test_scope, gpu_test_filters = "full", []
             scope_reason = "empty diff (fail-closed: full)"
@@ -1512,24 +1631,25 @@ def decide(
             needles = list(dict.fromkeys(n for p in files for n in needles_for_path(p)))
             exclude = set(files)
             if any(is_referenced_in_tree(repo, t, needles, exclude) for t in trees):
-                docs_only, reason = False, "changed doc is referenced in repo -> run all builds"
+                docs_only, run_builds, reason = False, True, "changed doc is referenced in repo -> run all builds"
                 parity_scope, parity_exports, parity_rows, gpu_test_scope, gpu_test_filters, scope_reason = _plan_pr_scopes(
                     repo, files, base_sha, head_sha
                 )
             else:
-                docs_only, reason = True, f"docs-only ({len(files)} unreferenced doc/image file(s))"
+                docs_only, run_builds, reason = True, False, f"docs-only ({len(files)} unreferenced doc/image file(s))"
                 parity_scope, parity_exports, parity_rows = "scoped", [], []
                 gpu_test_scope, gpu_test_filters = "scoped", [SMOKE_GPU_FILTER]
                 scope_reason = "docs-only (builds skipped)"
         else:
-            docs_only, reason = False, "non-doc path changed -> run all builds"
+            docs_only, run_builds, reason = False, True, "non-doc path changed -> run all builds"
             parity_scope, parity_exports, parity_rows, gpu_test_scope, gpu_test_filters, scope_reason = _plan_pr_scopes(
                 repo, files, base_sha, head_sha
             )
 
     outputs = {
         "docs_only": "true" if docs_only else "false",
-        "run_builds": "false" if docs_only else "true",
+        "run_builds": "true" if run_builds else "false",
+        "batch_tree_verified": "true" if batch_ok else "false",
         "parity_scope": parity_scope,
         "parity_exports": ",".join(parity_exports),
         "parity_rows": ",".join(parity_rows),
@@ -1539,7 +1659,8 @@ def decide(
     return {
         "event": event,
         "docs_only": docs_only,
-        "run_builds": not docs_only,
+        "run_builds": run_builds,
+        "batch_tree_verified": batch_ok,
         "reason": reason,
         "parity_scope": parity_scope,
         "parity_exports": parity_exports,
@@ -1557,6 +1678,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--repo", default=".", type=pathlib.Path)
     ap.add_argument("--base", default="")
     ap.add_argument("--head", default="")
+    ap.add_argument("--ref", default="")
+    ap.add_argument("--repo-name", default="")
+    ap.add_argument("--api-url", default=os.environ.get("GITHUB_API_URL", "https://api.github.com"))
+    ap.add_argument("--check-batch-tree", action="store_true")
     ap.add_argument("--changed-files-stdin", action="store_true")
     ap.add_argument("--github-output", default="")
     ap.add_argument("--json", action="store_true")
@@ -1564,6 +1689,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         changed, trees = [], ["HEAD"]
         base_sha, head_sha = "", ""
+        batch_ok, batch_reason = False, ""
         if args.event == "pull_request":
             if args.changed_files_stdin:
                 changed = [ln.strip() for ln in sys.stdin.read().splitlines() if ln.strip()]
@@ -1571,7 +1697,25 @@ def main(argv: list[str] | None = None) -> int:
                 changed = git_changed_files(args.repo, args.base, args.head)
                 trees = [args.base, args.head]
                 base_sha, head_sha = args.base, args.head
-        plan = decide(args.repo, args.event, changed, trees, base_sha=base_sha, head_sha=head_sha)
+        elif args.event == "push" and args.check_batch_tree:
+            batch_ok, batch_reason = verify_green_batch_for_tree(
+                args.repo,
+                args.repo_name,
+                args.api_url,
+                os.environ.get("GITHUB_TOKEN", ""),
+                args.ref,
+                args.head,
+            )
+        plan = decide(
+            args.repo,
+            args.event,
+            changed,
+            trees,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            batch_tree_verified=batch_ok,
+            batch_reason=batch_reason,
+        )
     except (ValueError, RuntimeError) as exc:
         sys.stderr.write(f"ci-path-router: ERROR: {exc}\n")
         return 2

@@ -24,6 +24,7 @@ name: GPU NAX Trigger (Lane B)
 
 permissions:
   contents: read
+  actions: read
   statuses: write
 
 defaults:
@@ -130,6 +131,7 @@ jobs:
                 --ref "$PUSH_REF" \
                 --repo "$REPO" \
                 --paths-file scripts/ci/gpu-nax-paths.txt \
+                --check-batch-tree \
                 --target-url "$TARGET_URL" \
                 --post
               ;;

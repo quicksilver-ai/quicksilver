@@ -117,6 +117,79 @@ def find_triggering_paths(changed_files: list[str], exclude_patterns: list[str])
     return triggering
 
 
+def _api_get_json(api_url: str, path: str, token: str) -> object | None:
+    if not api_url.startswith("https://") or not token:
+        return None
+    req = urllib.request.Request(
+        f"{api_url.rstrip('/')}/{path.lstrip('/')}",
+        method="GET",
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            if resp.status < 200 or resp.status >= 300:
+                return None
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, ValueError, OSError):
+        return None
+
+
+def find_verified_batch_sha_for_tree(
+    head_tree: str,
+    runs_payload: object,
+    fetch_statuses,
+) -> str | None:
+    """Return matching ci-batch SHA iff a green ci-batch push run already passed `quicksilver/gpu-nax-batch` on `head_tree`."""
+    if not SHA40_RE.match(head_tree) or not isinstance(runs_payload, dict):
+        return None
+    runs = runs_payload.get("workflow_runs")
+    if not isinstance(runs, list):
+        return None
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        if run.get("event") != "push" or run.get("conclusion") != "success":
+            continue
+        branch = str(run.get("head_branch") or "")
+        if not branch.startswith("ci-batch/"):
+            continue
+        hc = run.get("head_commit") or {}
+        if not isinstance(hc, dict) or hc.get("tree_id") != head_tree:
+            continue
+        batch_sha = str(run.get("head_sha") or "")
+        if not SHA40_RE.match(batch_sha):
+            continue
+        statuses = fetch_statuses(batch_sha)
+        if not isinstance(statuses, list):
+            continue
+        for st in statuses:
+            if isinstance(st, dict) and st.get("context") == CONTEXT_BATCH:
+                if st.get("state") == "success":
+                    return batch_sha
+                break
+    return None
+
+
+def check_batch_nax_for_main_tree(*, api_url: str, repo: str, sha: str, token: str) -> str | None:
+    """Fail-closed check: return verified ci-batch SHA for `sha^{tree}`, or None."""
+    if not token:
+        return None
+    proc = subprocess.run(["git", "rev-parse", f"{sha}^{{tree}}"], capture_output=True, text=True, check=False)
+    head_tree = proc.stdout.strip()
+    if proc.returncode != 0 or not SHA40_RE.match(head_tree):
+        return None
+    runs_payload = _api_get_json(api_url, f"repos/{repo}/actions/workflows/ci.yml/runs?event=push&status=success&per_page=30", token)
+    return find_verified_batch_sha_for_tree(
+        head_tree,
+        runs_payload,
+        lambda bsha: _api_get_json(api_url, f"repos/{repo}/commits/{bsha}/statuses?per_page=100", token),
+    )
+
+
 def decide_status(
     *,
     event: str,
@@ -127,6 +200,7 @@ def decide_status(
     exclude_patterns: list[str],
     context_override: str | None = None,
     ref: str = "",
+    verified_batch_sha: str | None = None,
 ) -> tuple[str, str, str, list[str]]:
     if not SHA40_RE.match(sha):
         raise ValueError(f"invalid 40-char commit SHA: {sha!r}")
@@ -134,8 +208,11 @@ def decide_status(
         raise ValueError(f"invalid repository name: {repo!r}")
 
     if event == "push":
-        ctx = CONTEXT_BATCH if ref.startswith(BATCH_REF_PREFIX) else CONTEXT_MAIN
-        return ctx, "pending", DESC_QUEUED, []
+        if ref.startswith(BATCH_REF_PREFIX):
+            return CONTEXT_BATCH, "pending", DESC_QUEUED, []
+        if ref == "refs/heads/main" and verified_batch_sha and SHA40_RE.match(verified_batch_sha):
+            return CONTEXT_MAIN, "success", f"verified on identical tree via ci-batch {verified_batch_sha[:8]}", []
+        return CONTEXT_MAIN, "pending", DESC_QUEUED, []
 
     if event == "workflow_dispatch":
         ctx = context_override or CONTEXT_PR
@@ -220,6 +297,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--paths-file", required=True, type=pathlib.Path, help="Path to gpu-nax-paths.txt")
     parser.add_argument("--context", default="", help="Context override for workflow_dispatch")
     parser.add_argument("--ref", default="", help="Git ref for push events (e.g. refs/heads/ci-batch/...)")
+    parser.add_argument("--check-batch-tree", action="store_true", help="Reuse green ci-batch NAX result for identical main tree")
     parser.add_argument("--git-diff", action="store_true", help="Read changed files from git diff base...sha")
     parser.add_argument("--changed-files-stdin", action="store_true", help="Read changed files from stdin")
     parser.add_argument("--post", action="store_true", help="POST status to GitHub API using GITHUB_TOKEN")
@@ -241,6 +319,15 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     raise ValueError("pull_request requires --git-diff or --changed-files-stdin")
 
+        verified_batch_sha: str | None = None
+        if args.event == "push" and args.ref == "refs/heads/main" and args.check_batch_tree:
+            verified_batch_sha = check_batch_nax_for_main_tree(
+                api_url=args.api_url,
+                repo=args.repo,
+                sha=args.sha,
+                token=os.environ.get("GITHUB_TOKEN", ""),
+            )
+
         context, state, description, triggering = decide_status(
             event=args.event,
             sha=args.sha,
@@ -250,6 +337,7 @@ def main(argv: list[str] | None = None) -> int:
             exclude_patterns=exclude_patterns,
             context_override=args.context or None,
             ref=args.ref,
+            verified_batch_sha=verified_batch_sha,
         )
     except (ValueError, RuntimeError) as exc:
         sys.stderr.write(f"gpu-nax-trigger: {exc}\n")

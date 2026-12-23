@@ -152,6 +152,44 @@ class GpuNaxTriggerTests(unittest.TestCase):
         self.assertEqual(data["state"], "pending")
         self.assertEqual(data["description"], "queued for the NAX GPU lane")
 
+    def test_main_push_reuses_green_batch_nax_for_identical_tree(self) -> None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("gpu_nax_trigger", SCRIPT)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        tree = "1" * 40
+        bsha = "2" * 40
+        runs = {
+            "workflow_runs": [{
+                "event": "push",
+                "conclusion": "success",
+                "head_branch": "ci-batch/20261223T140000Z-1-1",
+                "head_sha": bsha,
+                "head_commit": {"tree_id": tree},
+            }]
+        }
+        good_st = lambda _s: [{"context": "quicksilver/gpu-nax-batch", "state": "success"}]
+        self.assertEqual(mod.find_verified_batch_sha_for_tree(tree, runs, good_st), bsha)
+        # Fail closed on pending NAX status or different tree.
+        self.assertIsNone(mod.find_verified_batch_sha_for_tree(tree, runs, lambda _s: [{"context": "quicksilver/gpu-nax-batch", "state": "pending"}]))
+        self.assertIsNone(mod.find_verified_batch_sha_for_tree("3" * 40, runs, good_st))
+
+        ctx, st, desc, _ = mod.decide_status(
+            event="push",
+            sha=SHA,
+            repo=REPO,
+            head_repo=None,
+            changed_files=[],
+            exclude_patterns=[],
+            ref="refs/heads/main",
+            verified_batch_sha=bsha,
+        )
+        self.assertEqual(ctx, "quicksilver/gpu-nax-main")
+        self.assertEqual(st, "success")
+        self.assertIn(bsha[:8], desc)
+
     def test_workflow_dispatch_valid_and_invalid_sha(self) -> None:
         res_ok = self._run(
             "--event", "workflow_dispatch",
