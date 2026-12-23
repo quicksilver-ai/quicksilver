@@ -70,6 +70,7 @@ jobs:
           key: qs-linux-x86_64-zig-${{ steps.zig-pin.outputs.zig_sha }}
 
       - name: Install pinned Zig 0.17.1
+        timeout-minutes: 10
         run: |
           test "$(uname -s)-$(uname -m)" = "Linux-x86_64"
           zig_tmp="$(mktemp -d "$RUNNER_TEMP/zig.XXXXXX")"
@@ -159,6 +160,7 @@ jobs:
           key: qs-${{ matrix.target }}-zig-${{ steps.zig-pin.outputs.zig_sha }}
 
       - name: Verify native host and install pinned Zig 0.17.1
+        timeout-minutes: 10
         run: |
           test "$(uname -s)-$(uname -m)" = "${{ matrix.host }}"
           zig_tmp="$(mktemp -d "$RUNNER_TEMP/zig.XXXXXX")"
