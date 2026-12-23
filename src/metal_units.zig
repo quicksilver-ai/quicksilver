@@ -198,6 +198,7 @@ pub fn llmUnitMathMode(is_metal: bool, declared: kg_llm.UnitMathMode) MathMode {
     return switch (declared) {
         .precise => .precise,
         .mlx_safe => if (is_metal) .mlx_safe else .precise,
+        .mlx_stock => if (is_metal) .mlx_stock else .precise,
     };
 }
 
@@ -779,21 +780,21 @@ pub const static_units = [_]Unit{
         .id = .kg_ops_conv_mlx,
         .name = "qs_mlx_conv.metal",
         .source = kg_ops_steel_msl.qs_mlx_conv,
-        .modes = &.{ .mlx_safe, .mlx_stock },
+        .modes = &.{.mlx_stock},
         .metal_std = .metal3_2,
     },
     .{
         .id = .kg_ops_steel_conv_mlx,
         .name = "qs_mlx_steel_conv.metal",
         .source = kg_ops_steel_msl.qs_mlx_steel_conv,
-        .modes = &.{ .mlx_safe, .mlx_stock },
+        .modes = &.{.mlx_stock},
         .metal_std = .metal3_2,
     },
     .{
         .id = .kg_ops_steel_conv_general_mlx,
         .name = "qs_mlx_steel_conv_general.metal",
         .source = kg_ops_steel_msl.qs_mlx_steel_conv_general,
-        .modes = &.{ .mlx_safe, .mlx_stock },
+        .modes = &.{.mlx_stock},
         .metal_std = .metal3_2,
     },
     .{

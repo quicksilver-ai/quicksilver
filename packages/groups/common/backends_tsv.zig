@@ -13,6 +13,8 @@ const std = @import("std");
 pub const UnitMathMode = enum {
     precise,
     mlx_safe,
+    /// MLX 0.33.0's own kernels, compiled with MLX's own options.
+    mlx_stock,
 
     pub fn name(self: UnitMathMode) []const u8 {
         return @tagName(self);
@@ -115,10 +117,12 @@ pub fn parseRow(trimmed_line: []const u8) ParseError!Row {
         .precise
     else if (std.mem.eql(u8, mm_str, "mlx_safe"))
         .mlx_safe
+    else if (std.mem.eql(u8, mm_str, "mlx_stock"))
+        .mlx_stock
     else
         return error.UnknownMathMode;
 
-    if (mode == .mlx_safe and !backends.isMetalOnly()) return error.NonMetalMlxSafe;
+    if (mode != .precise and !backends.isMetalOnly()) return error.NonMetalMlxSafe;
     return .{
         .rel_path = rel,
         .backends_raw = bes_raw,
