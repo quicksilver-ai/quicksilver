@@ -15029,8 +15029,10 @@ fn matmulStock(
     const at = try a.checkTranspose(m == 1);
     const bt = try b.checkTranspose(n == 1);
     if (c_opt) |c| {
-        // The kernels take c's steps as they are; MLX reads a column of c at its last stride, which
-        // is only right when the last two strides agree.
+        // Deliberate difference from MLX 0.33.0: `gemv_axbpy` steps through c by its last stride
+        // (`matmul.cpp:1408`), also when c is a column. If the column's two strides differ, as in a
+        // column sliced from a wider array, MLX reads the wrong elements. Copy c then, which makes
+        // them agree.
         const ldc = c.strides[c.nd - 2];
         const fdc = c.strides[c.nd - 1];
         var readable = ldc >= 0 and fdc >= 0 and (n != 1 or m == 1 or ldc == fdc);

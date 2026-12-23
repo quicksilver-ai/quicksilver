@@ -2342,6 +2342,61 @@ test "gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + ga
     }
 }
 
+test "gpu: #1369 mlx_addmm adds the right elements of a column c sliced from a wider array" {
+    // MLX 0.33.0 steps through this c by its last stride, 1 instead of 3 (`matmul.cpp:1408`), so
+    // the expected values come from the CPU. All values are small integers: no rounding, no order.
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const rows = 5;
+    const inner = 7;
+    const wide = 3;
+    var a_data: [rows * inner]f32 = undefined;
+    var b_data: [inner]f32 = undefined;
+    var c_data: [rows * wide]f32 = undefined;
+    for (&a_data, 0..) |*v, i| v.* = @floatFromInt(i % 11);
+    for (&b_data, 0..) |*v, i| v.* = @floatFromInt(i + 1);
+    for (&c_data, 0..) |*v, i| v.* = @floatFromInt(100 * (i + 1));
+    const a = m.mlx_array_new_data(&a_data, &[_]c_int{ rows, inner }, 2, .float32);
+    defer _ = m.mlx_array_free(a);
+    const b = m.mlx_array_new_data(&b_data, &[_]c_int{ inner, 1 }, 2, .float32);
+    defer _ = m.mlx_array_free(b);
+    const c_wide = m.mlx_array_new_data(&c_data, &[_]c_int{ rows, wide }, 2, .float32);
+    defer _ = m.mlx_array_free(c_wide);
+    var c = m.mlx_array_new();
+    defer _ = m.mlx_array_free(c);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&c, c_wide, &[_]c_int{ 0, 1 }, 2, &[_]c_int{ rows, 2 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    for ([_]m.mlx_dtype{ .float32, .float16, .bfloat16 }) |dt| {
+        var at = m.mlx_array_new();
+        defer _ = m.mlx_array_free(at);
+        var ct = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ct);
+        var bt = m.mlx_array_new();
+        defer _ = m.mlx_array_free(bt);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&at, a, dt, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&bt, b, dt, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&ct, c, dt, s));
+        var y = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&y, if (dt == .float32) c else ct, at, bt, 1.0, 1.0, s));
+        var y32 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y32);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&y32, y, .float32, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(y32));
+        const got = m.mlx_array_data_float32(y32).?;
+        for (0..rows) |i| {
+            var want: f32 = c_data[i * wide + 1];
+            for (0..inner) |k| want += a_data[i * inner + k] * b_data[k];
+            // bf16 has 8 significant bits, so its result is `want` rounded once.
+            if (dt == .bfloat16) {
+                try std.testing.expectApproxEqRel(want, got[i], 1.0 / 128.0);
+            } else {
+                try std.testing.expectEqual(want, got[i]);
+            }
+        }
+    }
+}
+
 test "gpu: #579 f32 mlx_matmul of a strided view of a keeps its batch stride" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
