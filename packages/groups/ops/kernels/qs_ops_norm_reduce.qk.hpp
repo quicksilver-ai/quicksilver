@@ -2683,7 +2683,7 @@ inline void qs_softmax_mlx_precise(
         return;
     }
 
-    // Looped path for R > 4096 matching Stock MLX `softmax_looped` (`softmax.h:101-190`).
+    // Looped path for p.op != 0u or R > 4u * lsize matching Stock MLX `softmax_looped` (`softmax.h:101-190`).
     const device T* row_in = src + size_t(gid) * size_t(R);
     device T* row_out = dst + size_t(gid) * size_t(R);
     if (sgi == 0u) {

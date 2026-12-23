@@ -3096,3 +3096,198 @@ test "gpu: reduce follow-up bool all/any (1pass/2pass/col_2pass) and argmax (1pa
         try case.finish();
     }
 }
+
+test "gpu: #667 ops_norm_reduce softmaxAxis mlx looped fallback at 512-thread limit" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    const LS = test_operands.LayoutSpec;
+
+    var cache_512 = qs.PipelineCache.init(std.testing.allocator);
+    defer cache_512.deinit();
+
+    // Populate cache_512 with the three MLX softmax pipelines via a tiny warm-up, then
+    // cap every cached pipeline's max_tg_threads to 512 so R in (2048, 4096] exercises
+    // both the host op=1 dispatch and the kernel's `p.op == 0u && R <= 4u * lsize` guard.
+    {
+        var warm = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1314_0001 });
+        defer warm.deinit();
+        const zeros_bf: [64]u16 = @splat(0);
+        const zeros_f32: [64]f32 = @splat(0.0);
+        const w_bf = try warm.input("w_bf", .bfloat16, &.{ 2, 32 }, .{
+            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .src, .mlx_row),
+            .set = .{ .literal_u16 = &zeros_bf },
+        });
+        const w_f32 = try warm.input("w_f32", .float32, &.{ 2, 32 }, .{
+            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .src, .mlx_row),
+            .set = .{ .literal_f32 = &zeros_f32 },
+        });
+        const wo_p = try warm.output("wo_p", .bfloat16, &.{ 2, 32 }, .{
+            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .dst, .mlx_row),
+        });
+        const wo_np = try warm.output("wo_np", .bfloat16, &.{ 2, 32 }, .{
+            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .dst, .mlx_row),
+        });
+        const wo_f32 = try warm.output("wo_f32", .float32, &.{ 2, 32 }, .{
+            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .dst, .mlx_row),
+        });
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.softmaxAxisPrecise(ctx.dev, &cache_512, &enc, w_bf.tensor, wo_p.tensor, 1, true, .mlx);
+        try qs.ops.softmaxAxisPrecise(ctx.dev, &cache_512, &enc, w_bf.tensor, wo_np.tensor, 1, false, .mlx);
+        try qs.ops.softmaxAxisPrecise(ctx.dev, &cache_512, &enc, w_f32.tensor, wo_f32.tensor, 1, true, .mlx);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const u32_1_32: [64]f32 = @splat(1.0 / 32.0);
+        const bf_1_32: [64]u16 = @splat(qs.f32ToBf16(1.0 / 32.0));
+        try wo_p.expectNear(u16, &bf_1_32, 1e-3, 2e-2);
+        try wo_np.expectNear(u16, &bf_1_32, 2e-3, 5e-2);
+        try wo_f32.expectNear(f32, &u32_1_32, 1e-5, 1e-4);
+        try warm.finish();
+    }
+
+    try std.testing.expect(cache_512.map.count() >= 3);
+    var it = cache_512.map.valueIterator();
+    while (it.next()) |ep| {
+        ep.*.pipe.max_tg_threads = 512;
+    }
+
+    const row_lens = [_]usize{ 3000, 4096 };
+    for (row_lens) |R| {
+        const outer: usize = 2;
+        const total = outer * R;
+        const bf_host = try std.testing.allocator.alloc(u16, total);
+        defer std.testing.allocator.free(bf_host);
+        const f32_host = try std.testing.allocator.alloc(f32, total);
+        defer std.testing.allocator.free(f32_host);
+
+        var rng = test_operands.Rng.init(0x1314_5120 ^ @as(u64, R));
+        for (0..outer) |o| {
+            for (0..R) |r| {
+                const idx = o * R + r;
+                // Place peaks past 2048 (R - 1 in row 0, 2049 in row 1) so taking the single-pass
+                // block path at lsize=512 leaves [2048..R) poisoned and corrupts the normalizer.
+                const v: f32 = if (o == 0 and r == R - 1)
+                    6.0
+                else if (o == 1 and r == 100)
+                    5.0
+                else if (o == 1 and r == 2049)
+                    4.5
+                else
+                    @as(f32, @floatFromInt(@as(i32, @intCast(rng.nextU64() % 23)) - 11)) * 0.25;
+                bf_host[idx] = qs.f32ToBf16(v);
+                f32_host[idx] = v;
+            }
+        }
+
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1314_5121 ^ @as(u64, R) });
+        defer case.deinit();
+        const src_bf = try case.input("src_bf", .bfloat16, &.{ @intCast(outer), @intCast(R) }, .{
+            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .src, .mlx_row),
+            .set = .{ .literal_u16 = bf_host },
+        });
+        const src_f32 = try case.input("src_f32", .float32, &.{ @intCast(outer), @intCast(R) }, .{
+            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .src, .mlx_row),
+            .set = .{ .literal_f32 = f32_host },
+        });
+        const dst_p = try case.output("dst_p", .bfloat16, &.{ @intCast(outer), @intCast(R) }, .{
+            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .dst, .mlx_row),
+        });
+        const dst_np = try case.output("dst_np", .bfloat16, &.{ @intCast(outer), @intCast(R) }, .{
+            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .dst, .mlx_row),
+        });
+        const dst_f32 = try case.output("dst_f32", .float32, &.{ @intCast(outer), @intCast(R) }, .{
+            .layout = LS.fromContract(qs.ops.softmax_axis_contract, .dst, .mlx_row),
+        });
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.softmaxAxisPrecise(ctx.dev, &cache_512, &enc, src_bf.tensor, dst_p.tensor, 1, true, .mlx);
+        try qs.ops.softmaxAxisPrecise(ctx.dev, &cache_512, &enc, src_bf.tensor, dst_np.tensor, 1, false, .mlx);
+        try qs.ops.softmaxAxisPrecise(ctx.dev, &cache_512, &enc, src_f32.tensor, dst_f32.tensor, 1, true, .mlx);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const want_bf = try std.testing.allocator.alloc(u16, total);
+        defer std.testing.allocator.free(want_bf);
+        const want_f32 = try std.testing.allocator.alloc(f32, total);
+        defer std.testing.allocator.free(want_f32);
+        for (0..outer) |o| {
+            var m_bf: f64 = -std.math.inf(f64);
+            var m_f: f64 = -std.math.inf(f64);
+            for (0..R) |r| {
+                const idx = o * R + r;
+                m_bf = @max(m_bf, @as(f64, qs.bf16ToF32(bf_host[idx])));
+                m_f = @max(m_f, @as(f64, f32_host[idx]));
+            }
+            var s_bf: f64 = 0.0;
+            var s_f: f64 = 0.0;
+            for (0..R) |r| {
+                const idx = o * R + r;
+                s_bf += @exp(@as(f64, qs.bf16ToF32(bf_host[idx])) - m_bf);
+                s_f += @exp(@as(f64, f32_host[idx]) - m_f);
+            }
+            for (0..R) |r| {
+                const idx = o * R + r;
+                want_bf[idx] = qs.f32ToBf16(@floatCast(@exp(@as(f64, qs.bf16ToF32(bf_host[idx])) - m_bf) / s_bf));
+                want_f32[idx] = @floatCast(@exp(@as(f64, f32_host[idx]) - m_f) / s_f);
+            }
+        }
+
+        // Verify every element 0..R (including [2048..R)) against CPU f64 reference.
+        try dst_p.expectNear(u16, want_bf, 5e-4, 2e-2);
+        try dst_np.expectNear(u16, want_bf, 2e-3, 8e-2);
+        try dst_f32.expectNear(f32, want_f32, 1e-5, 1e-4);
+        try case.finish();
+    }
+
+    // Also exercise 1D all_2pass sum (n_rows=4096) at max_tg_threads=512 so pass2 runs with
+    // blocks=2, extra=0 (reverting pass2Params to blocks=1 drops the second half of outer_blocks).
+    {
+        const R_big: usize = (1 << 24) + 4; // > 64 MiB in f32 -> n_rows = 4096
+        const half: usize = R_big / 2;
+        const big_host = try std.testing.allocator.alloc(f32, R_big);
+        defer std.testing.allocator.free(big_host);
+        @memset(big_host[0..half], 0.25);
+        @memset(big_host[half..], 0.5);
+        const want_sum: f32 = @as(f32, @floatFromInt(half)) * 0.25 + @as(f32, @floatFromInt(R_big - half)) * 0.5;
+
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1314_5122 });
+        defer case.deinit();
+        _ = try case.dimsAllow(.{ .U = @as(i32, 1) }, .{ .one = &.{.U} });
+        const src_big = try case.input("src_big", .float32, &.{@intCast(R_big)}, .{
+            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .src, .mlx_row_f32),
+            .set = .{ .literal_f32 = big_host },
+        });
+        const dst_big = try case.output("dst_big", .float32, &.{1}, .{
+            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, .mlx_row_f32),
+        });
+        const sc_elems = try qs.ops.reduceAxisScratchElems(ctx.dev, src_big.tensor, dst_big.tensor, 0, .sum, .mlx);
+        try std.testing.expectEqual(@as(u32, 4096), sc_elems);
+        const sc_big = try case.scratch("sc_big", .float32, &.{@intCast(sc_elems)}, .{
+            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .scratch, .mlx_row_f32),
+        });
+
+        // Warm up qs_reduce_axis_mlx_row_f32 into cache_512 and cap its max_tg_threads to 512.
+        {
+            var cb_w = try ctx.beginCommandBuffer(true);
+            var enc_w = try cb_w.beginCompute();
+            try qs.ops.reduceAxisWithScratch(ctx.dev, &cache_512, &enc_w, src_big.tensor, dst_big.tensor, 0, .sum, sc_big.tensor, .mlx);
+            enc_w.end();
+            _ = try cb_w.commitAndWait();
+        }
+        var it2 = cache_512.map.valueIterator();
+        while (it2.next()) |ep| {
+            ep.*.pipe.max_tg_threads = 512;
+        }
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.reduceAxisWithScratch(ctx.dev, &cache_512, &enc, src_big.tensor, dst_big.tensor, 0, .sum, sc_big.tensor, .mlx);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try dst_big.expectEqual(f32, &.{want_sum});
+        try case.finish();
+    }
+}

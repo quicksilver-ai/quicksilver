@@ -3565,17 +3565,28 @@ test "stockMlxReducePlan: single-owner Stock MLX 0.33.0 boundary splits (#1209, 
                     .math_mode = .precise,
                     .kernel_id = op_contract.kernelId("qs_test_limit_512"),
                 };
+                // Direct helper check independent of Encoder's own launch-owner guard.
+                try std.testing.expectError(Error.ThreadgroupSizeExceeded, qs.ops.mlxRequiredThreadgroupThreads(pso_512, 1024));
+                try std.testing.expectEqual(@as(u32, 512), try qs.ops.mlxRequiredThreadgroupThreads(pso_512, 512));
+
                 var cb_lim = try qs.CommandBuffer.begin(stream, true);
                 var enc_lim = try cb_lim.beginCompute();
-                defer enc_lim.end();
+                // Fresh encoder before any bindPipeline starts with current_max_tg == 0 and fails closed.
+                try std.testing.expectEqual(@as(u32, 0), enc_lim.current_max_tg);
+                try std.testing.expectError(Error.FunctionNotFound, enc_lim.launchThreadgroups(ticket_512, .{ 1, 1, 1 }, .{ 32, 1, 1 }));
                 try enc_lim.bindPipeline(ticket_512, pso_512);
                 try std.testing.expectError(Error.ThreadgroupSizeExceeded, enc_lim.launchThreadgroups(ticket_512, .{ 1, 1, 1 }, .{ 1024, 1, 1 }));
                 try std.testing.expectError(Error.ThreadgroupSizeExceeded, enc_lim.launchThreads(ticket_512, .{ 64, 1, 1 }, .{ 1024, 1, 1 }));
                 try enc_lim.launchThreadgroups(ticket_512, .{ 1, 1, 1 }, .{ 512, 1, 1 });
                 try enc_lim.launchThreads(ticket_512, .{ 64, 1, 1 }, .{ 512, 1, 1 });
                 enc_lim.invalidateCachedState();
-                // Without a bound pipeline (current_max_tg == 0), dispatch fails closed.
+                // After invalidateCachedState(), current_max_tg == 0 fails closed.
                 try std.testing.expectError(Error.ThreadgroupSizeExceeded, enc_lim.launchThreadgroups(ticket_512, .{ 1, 1, 1 }, .{ 32, 1, 1 }));
+                // Rebind and end(): end() resets current_max_tg back to 0.
+                try enc_lim.bindPipeline(ticket_512, pso_512);
+                try std.testing.expectEqual(@as(u32, 512), enc_lim.current_max_tg);
+                enc_lim.end();
+                try std.testing.expectEqual(@as(u32, 0), enc_lim.current_max_tg);
             }
 
             // 7. Larger PSO maximum (2048) never overruns kernel's fixed local_max[32]/local_sums[32] (1024).
