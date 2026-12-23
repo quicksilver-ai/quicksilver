@@ -1369,8 +1369,15 @@ test "quickbatch (#409 Step 3, B10/B11): shared Ledger across Scheduler, SlotPoo
         try std.testing.expectEqual(@as(u32, 2), try ledger.pageRefs(pid0)); // seq1 + radix
         try std.testing.expectEqual(@as(u32, 1), try ledger.pageRadixRefs(pid1));
 
-        // Finish request 1 via decode EOS -> seq1 ends, radix still holds pid0 & pid1 (refs == 1).
+        // Borrowed shared ledger: commitDecode WITHOUT an external executor lease MUST fail
+        // with InvalidPhase and leave seqLen unchanged (host never fabricates a GPU commit).
         const dec1 = try sched.planNextStep();
+        try std.testing.expectError(qb.scheduler.Error.InvalidPhase, sched.commitDecode(dec1.items[0].slot_handle, &.{90}, true, 0));
+        try std.testing.expectEqual(@as(u32, 8), try ledger.seqLen(seq1));
+
+        // Drive decode token 90 externally through Ledger.bind(42, ...) + complete, then commitDecode.
+        const tok_dec1 = try ledger.bind(42, &.{.{ .seq = seq1, .append = 1, .tokens = &.{90} }}, .{});
+        try ledger.complete(tok_dec1, .ok);
         try std.testing.expect(try sched.commitDecode(dec1.items[0].slot_handle, &.{90}, true, 0));
         try std.testing.expectEqual(@as(u32, 1), try ledger.pageRefs(pid0));
         try std.testing.expectEqual(@as(u32, 1), try ledger.pageRadixRefs(pid0));
@@ -1462,10 +1469,47 @@ test "quickbatch (#409 Step 3, B08/B09): owner-thread refusal and ledger.end fai
     try std.testing.expect(sched.slotForRequest(1) != null);
 
     // B08: if ledger.end fails (e.g. sequence was already ended externally -> StaleHandle),
-    // releaseImmediate / cancel propagates the error instead of swallowing it and does NOT
-    // silently corrupt or drop the slot before ledger.end succeeds.
+    // releaseImmediate / cancel propagates the error instead of swallowing it and intentionally
+    // keeps the slot intact (caller must not break ledger ownership; deinit reclaims on teardown).
     _ = try ledger.end(seq, 0, null);
     try std.testing.expectError(qb.scheduler.Error.StaleHandle, sched.cancel(1));
     try std.testing.expectEqual(@as(usize, 1), sched.activeSlotCount());
     try std.testing.expect(sched.slotForRequest(1) != null);
+}
+
+test "quickbatch (#409 Step 3): borrowed unbound ledger refuses host commit and never claims queue 1" {
+    const a = std.testing.allocator;
+    var ledger = try qc.Ledger.init(a, .{
+        .max_slots = 2,
+        .num_pages = 8,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
+    });
+    defer ledger.deinit();
+
+    var pool = try qb.SlotPool.initWithLedger(a, .{
+        .max_slots = 2,
+        .total_pages = 8,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
+    }, &ledger);
+    defer pool.deinit();
+
+    const p = [_]i32{ 1, 2, 3, 4 };
+    const h = try pool.acquire(1, &p, 4, 1, 0);
+    // Host advancePrefill without an executor commit on a borrowed ledger MUST fail cleanly
+    // and MUST NOT bind queue 1 on the shared ledger.
+    try std.testing.expectError(qb.slot_pool.Error.InvalidTransition, pool.advancePrefill(h, 4, 0));
+    try std.testing.expectEqual(@as(u32, 0), try pool.kvLen(h));
+    try ledger.bindQueue(2);
+
+    // Once the real executor binds & completes on queue 2, advancePrefill succeeds.
+    const seq = try pool.seqHandle(h);
+    const tok = try ledger.bind(2, &.{.{ .seq = seq, .append = 4, .tokens = &p }}, .{});
+    try ledger.complete(tok, .ok);
+    try pool.advancePrefill(h, 4, 0);
+    try std.testing.expectEqual(@as(u32, 4), try pool.kvLen(h));
+    try pool.releaseImmediate(h);
 }

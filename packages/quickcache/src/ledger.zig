@@ -411,11 +411,6 @@ pub const Ledger = struct {
         return self.cfg;
     }
 
-    /// Returns the bound GPU queue id if `bindQueue` / `bind` has already bound one, else `null`.
-    pub fn boundQueueId(self: *const Ledger) ?u64 {
-        return if (self.queue_bound) self.bound_queue_id else null;
-    }
-
     /// True once `abandonFaulted()` has quarantined this ledger after an unproven GPU fault.
     pub fn isFaulted(self: *const Ledger) bool {
         return self.faulted;

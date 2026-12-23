@@ -166,6 +166,10 @@ pub const SlotPool = struct {
     /// borrowed when created via `initWithLedger`).
     ledger: *Ledger,
     owns_ledger: bool,
+    /// True ONLY when this pool (or its owning standalone `Scheduler.init`) owns an internal
+    /// host-only `Ledger`; false on any externally borrowed shared ledger (`initWithLedger`),
+    /// where only the GPU executor may bind/commit KV writes.
+    allow_host_commit: bool,
     slots: SlotTable(Slot) = .{},
 
     // O(1) dense compacted active/phase slot handle arrays (bounded by `cfg.max_slots`).
@@ -198,6 +202,7 @@ pub const SlotPool = struct {
 
         var pool = try initWithLedger(allocator, cfg, owned_ledger);
         pool.owns_ledger = true;
+        pool.allow_host_commit = true;
         return pool;
     }
 
@@ -235,6 +240,7 @@ pub const SlotPool = struct {
             .cfg = cfg,
             .ledger = ledger,
             .owns_ledger = false,
+            .allow_host_commit = false,
             .active_slots = active_slots,
             .prefilling_slots = prefilling_slots,
             .decoding_slots = decoding_slots,
@@ -369,11 +375,11 @@ pub const SlotPool = struct {
         s.phase_pos = INVALID_POS;
     }
 
-    fn appendCommittedToLedger(self: *SlotPool, seq: SeqHandle, tokens: []const i32) Error!void {
+    fn appendCommittedToOwnedLedger(self: *SlotPool, seq: SeqHandle, tokens: []const i32) Error!void {
+        std.debug.assert(self.allow_host_commit);
         if (tokens.len == 0) return;
-        const qid = self.ledger.boundQueueId() orelse DEFAULT_HOST_QUEUE_ID;
         const tok = self.ledger.bind(
-            qid,
+            DEFAULT_HOST_QUEUE_ID,
             &.{.{
                 .seq = seq,
                 .append = @intCast(tokens.len),
@@ -467,6 +473,8 @@ pub const SlotPool = struct {
 
     /// Release a `.finishing` slot. Ends the authoritative sequence in `self.ledger` FIRST and
     /// propagates any ledger error before modifying or retiring slot state (`#409` B08).
+    /// Failing closed intentionally keeps the slot intact if an external caller broke ownership
+    /// (e.g. double-ended `s.seq`); `deinit` reclaims remaining slot buffers on teardown.
     pub fn release(self: *SlotPool, handle: Handle) Error!void {
         self.ledger.checkOwnerThread() catch return Error.WrongThread;
         const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
@@ -564,7 +572,10 @@ pub const SlotPool = struct {
         const new_pre = @min(s.prompt_len, s.prefilled_tokens +| tokens_processed);
 
         if (cur_len < new_pre) {
-            try self.appendCommittedToLedger(s.seq, s.tokens.items[cur_len..new_pre]);
+            // Borrowed shared ledger: only the GPU executor may bind/commit KV writes; host
+            // callers must never fabricate a queue id or advance `len` past GPU-written KV.
+            if (!self.allow_host_commit) return Error.InvalidTransition;
+            try self.appendCommittedToOwnedLedger(s.seq, s.tokens.items[cur_len..new_pre]);
         } else if (cur_len == new_pre) {
             // Shared-ledger path: external executor already bound + completed this chunk.
             const ledger_toks = self.ledger.seqTokens(s.seq) catch |err| return mapLedgerErr(err);
@@ -603,7 +614,12 @@ pub const SlotPool = struct {
         s.tokens.ensureUnusedCapacity(self.allocator, new_tokens.len) catch return Error.OutOfMemory;
 
         if (cur_len == expected_prev) {
-            try self.appendCommittedToLedger(s.seq, new_tokens);
+            // Borrowed shared ledger: only the GPU executor may bind/commit KV writes.
+            if (!self.allow_host_commit) {
+                if (new_tokens.len > 0) return Error.InvalidTransition;
+            } else {
+                try self.appendCommittedToOwnedLedger(s.seq, new_tokens);
+            }
         } else if (cur_len == expected_new) {
             // Shared-ledger path: external executor already bound + completed these tokens.
             const ledger_toks = self.ledger.seqTokens(s.seq) catch |err| return mapLedgerErr(err);

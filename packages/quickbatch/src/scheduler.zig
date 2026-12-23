@@ -267,6 +267,7 @@ pub const Scheduler = struct {
 
         var sched = try initWithLedger(allocator, cfg, owned_ledger);
         sched.owns_ledger = true;
+        sched.slot_pool.allow_host_commit = true;
         return sched;
     }
 
@@ -431,11 +432,13 @@ pub const Scheduler = struct {
             const rem = want_bytes - total.freed_bytes;
             const res = self.radix_cache.trimCollect(rem, &buf);
             if (res.freed_pages == 0) break;
+            var released_pages: u32 = 0;
             for (buf[0..res.freed_pages]) |pid| {
-                self.ledger.releaseRadixPage(pid) catch {};
+                self.ledger.releaseRadixPage(pid) catch continue;
+                released_pages += 1;
             }
-            total.freed_bytes += res.freed_bytes;
-            total.freed_pages += res.freed_pages;
+            total.freed_bytes += @as(u64, released_pages) * self.cfg.bytes_per_page;
+            total.freed_pages += released_pages;
             total.evicted_nodes += res.evicted_nodes;
         }
         return total;
@@ -1097,14 +1100,16 @@ pub const Scheduler = struct {
         const s = try self.resolveActiveSlot(slot_handle);
         if (s.phase != .prefilling) return Error.InvalidPhase;
 
-        const target_len = @min(s.prompt_len, s.prefilled_tokens +| tokens_processed);
-        const need_pages = self.slot_pool.pagesForTokens(target_len);
-        const cur_pages: u32 = @intCast((self.slot_pool.pageTable(slot_handle) catch return Error.StaleHandle).len);
-        if (need_pages > cur_pages) {
-            const delta = need_pages - cur_pages;
-            if (self.slot_pool.freePageCount() < delta) {
-                const deficit_pages = delta - self.slot_pool.freePageCount();
-                _ = try self.evictFromCache(@as(u64, deficit_pages) * self.cfg.bytes_per_page);
+        if (self.owns_ledger) {
+            const target_len = @min(s.prompt_len, s.prefilled_tokens +| tokens_processed);
+            const need_pages = self.slot_pool.pagesForTokens(target_len);
+            const cur_pages: u32 = @intCast((self.slot_pool.pageTable(slot_handle) catch return Error.StaleHandle).len);
+            if (need_pages > cur_pages) {
+                const delta = need_pages - cur_pages;
+                if (self.slot_pool.freePageCount() < delta) {
+                    const deficit_pages = delta - self.slot_pool.freePageCount();
+                    _ = try self.evictFromCache(@as(u64, deficit_pages) * self.cfg.bytes_per_page);
+                }
             }
         }
 
@@ -1142,15 +1147,17 @@ pub const Scheduler = struct {
         const s = try self.resolveActiveSlot(slot_handle);
         if (s.phase != .decoding) return Error.InvalidPhase;
 
-        const cur_len = self.slot_pool.kvLen(slot_handle) catch return Error.StaleHandle;
-        const target_len = cur_len +| @as(u32, @intCast(accepted_tokens.len));
-        const need_pages = self.slot_pool.pagesForTokens(target_len);
-        const cur_pages: u32 = @intCast((self.slot_pool.pageTable(slot_handle) catch return Error.StaleHandle).len);
-        if (need_pages > cur_pages) {
-            const delta = need_pages - cur_pages;
-            if (self.slot_pool.freePageCount() < delta) {
-                const deficit_pages = delta - self.slot_pool.freePageCount();
-                _ = try self.evictFromCache(@as(u64, deficit_pages) * self.cfg.bytes_per_page);
+        if (self.owns_ledger) {
+            const cur_len = self.slot_pool.kvLen(slot_handle) catch return Error.StaleHandle;
+            const target_len = cur_len +| @as(u32, @intCast(accepted_tokens.len));
+            const need_pages = self.slot_pool.pagesForTokens(target_len);
+            const cur_pages: u32 = @intCast((self.slot_pool.pageTable(slot_handle) catch return Error.StaleHandle).len);
+            if (need_pages > cur_pages) {
+                const delta = need_pages - cur_pages;
+                if (self.slot_pool.freePageCount() < delta) {
+                    const deficit_pages = delta - self.slot_pool.freePageCount();
+                    _ = try self.evictFromCache(@as(u64, deficit_pages) * self.cfg.bytes_per_page);
+                }
             }
         }
 
