@@ -5802,6 +5802,85 @@ CLOSURE(geglu_closure)
     OP(o,mlx_multiply,gelu_approx_op(&p,gate),x);
     YIELD(o);
 CLOSURE_END
+// Additional mlx.nn compiled activations (#1351 PR 2).
+CLOSURE(relu2_closure)
+    ARG(x,0);
+    PY_SCALAR(zero,x,0.0f);
+    OP(r,mlx_maximum,x,zero);
+    OP(o,mlx_square,r);
+    YIELD(o);
+CLOSURE_END
+CLOSURE(relu6_closure)
+    ARG(x,0);
+    PY_SCALAR(zero,x,0.0f);
+    PY_SCALAR(six,x,6.0f);
+    OP(r,mlx_maximum,x,zero);
+    OP(o,mlx_minimum,r,six);
+    YIELD(o);
+CLOSURE_END
+CLOSURE(log_sigmoid_closure)
+    ARG(x,0);
+    OP(nx,mlx_negative,x);
+    OP(o,mlx_negative,softplus(&p,nx));
+    YIELD(o);
+CLOSURE_END
+CLOSURE(softsign_closure)
+    ARG(x,0);
+    PY_SCALAR(one,x,1.0f);
+    OP(ax,mlx_abs,x);
+    OP(d,mlx_add,one,ax);
+    OP(o,mlx_divide,x,d);
+    YIELD(o);
+CLOSURE_END
+CLOSURE(mish_closure)
+    ARG(x,0);
+    OP(th,mlx_tanh,softplus(&p,x));
+    OP(o,mlx_multiply,x,th);
+    YIELD(o);
+CLOSURE_END
+CLOSURE(hardswish_closure)
+    ARG(x,0);
+    PY_SCALAR(zero,x,0.0f);
+    PY_SCALAR(three,x,3.0f);
+    PY_SCALAR(six,x,6.0f);
+    OP(s3,mlx_add,x,three);
+    OP(mx,mlx_maximum,s3,zero);
+    OP(mn,mlx_minimum,mx,six);
+    OP(pr,mlx_multiply,x,mn);
+    OP(o,mlx_divide,pr,six);
+    YIELD(o);
+CLOSURE_END
+CLOSURE(hard_tanh_closure)
+    ARG(x,0);
+    PY_SCALAR(m1,x,-1.0f);
+    PY_SCALAR(p1,x,1.0f);
+    OP(lo,mlx_maximum,x,m1);
+    OP(o,mlx_minimum,lo,p1);
+    YIELD(o);
+CLOSURE_END
+CLOSURE(celu1_closure)
+    ARG(x,0);
+    PY_SCALAR(zero,x,0.0f);
+    PY_SCALAR(one,x,1.0f);
+    OP(pos,mlx_maximum,x,zero);
+    OP(neg,mlx_minimum,x,zero);
+    OP(dv,mlx_divide,neg,one);
+    OP(ex,mlx_exp,dv);
+    OP(sb,mlx_subtract,ex,one);
+    OP(sc,mlx_multiply,one,sb);
+    OP(o,mlx_add,pos,sc);
+    YIELD(o);
+CLOSURE_END
+// Qwen3.5 GDN gated-RMSNorm: (silu(z.astype(f32)) * y.astype(f32)).astype(T).
+CLOSURE(swiglu_f32_closure)
+    ARG(z,0); ARG(y,1);
+    mlx_dtype dt=mlx_array_dtype(z);
+    OP(z32,mlx_astype,z,MLX_FLOAT32);
+    OP(y32,mlx_astype,y,MLX_FLOAT32);
+    OP(pr,mlx_multiply,silu(&p,z32),y32);
+    OP(o,mlx_astype,pr,dt);
+    YIELD(o);
+CLOSURE_END
 #undef ARG
 #undef OP
 #undef YIELD
@@ -5853,6 +5932,121 @@ static void f_compile_gelu_approx(const row *r) { run_compiled(r,gelu_approx_clo
 static void f_compile_gelu_fast(const row *r) { run_compiled(r,gelu_fast_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
 static void f_compile_geglu(const row *r) {
     run_compiled(r,geglu_closure,true,(mlx_array[]){signed_in(r,0),signed_in(r,1)},2,0);
+}
+static void f_compile_relu2(const row *r) { run_compiled(r,relu2_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
+static void f_compile_relu6(const row *r) { run_compiled(r,relu6_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
+static void f_compile_log_sigmoid(const row *r) { run_compiled(r,log_sigmoid_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
+static void f_compile_softsign(const row *r) { run_compiled(r,softsign_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
+static void f_compile_mish(const row *r) { run_compiled(r,mish_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
+static void f_compile_hardswish(const row *r) { run_compiled(r,hardswish_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
+static void f_compile_hard_tanh(const row *r) { run_compiled(r,hard_tanh_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
+static void f_compile_celu1(const row *r) { run_compiled(r,celu1_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
+static void f_compile_swiglu_f32(const row *r) {
+    run_compiled(r,swiglu_f32_closure,true,(mlx_array[]){signed_in(r,0),signed_in(r,1)},2,0);
+}
+
+typedef struct { mlx_array *w; int calls; } trace_cap_ctx;
+static int trace_cap_closure(mlx_vector_array *out,const mlx_vector_array in,void *payload) {
+    trace_cap_ctx *c=(trace_cap_ctx*)payload;
+    c->calls++;
+    mlx_array x=mlx_array_new(),sum=mlx_array_new();
+    OK(mlx_vector_array_get(&x,in,0));
+    OK(mlx_add(&sum,x,*c->w,s));
+    if(out->ctx) OK(mlx_vector_array_free(*out));
+    *out=mlx_vector_array_new_value(sum);
+    release(sum); release(x);
+    return 0;
+}
+typedef struct { const int *dims; int rank; mlx_dtype dt; int calls; } trace_rand_ctx;
+static int trace_rand_closure(mlx_vector_array *out,const mlx_vector_array in,void *payload) {
+    trace_rand_ctx *c=(trace_rand_ctx*)payload;
+    c->calls++;
+    mlx_array x=mlx_array_new(),lo=mlx_array_new_float(0.0f),hi=mlx_array_new_float(1.0f);
+    mlx_array empty_key=mlx_array_new(),u=mlx_array_new(),sum=mlx_array_new();
+    OK(mlx_vector_array_get(&x,in,0));
+    OK(mlx_random_uniform(&u,lo,hi,c->dims,c->rank,c->dt,empty_key,s));
+    OK(mlx_add(&sum,x,u,s));
+    if(out->ctx) OK(mlx_vector_array_free(*out));
+    *out=mlx_vector_array_new_value(sum);
+    release(sum); release(u); release(empty_key); release(hi); release(lo); release(x);
+    return 0;
+}
+static void f_compile_trace_once(const row *r) {
+    mlx_array x=in(r,0);
+    if(r->param==0){
+        float w10v[4]={10.0f,10.0f,10.0f,10.0f},w20v[4]={20.0f,20.0f,20.0f,20.0f};
+        mlx_array w10=mlx_array_new_data(w10v,(int[]){4},1,MLX_FLOAT32);
+        mlx_array w20=mlx_array_new_data(w20v,(int[]){4},1,MLX_FLOAT32);
+        trace_cap_ctx ctx={&w10,0};
+        mlx_closure eager=mlx_closure_new_func_payload(trace_cap_closure,&ctx,NULL),compiled={0};
+        OK(mlx_compile(&compiled,eager,false));
+        OK(mlx_closure_free(eager));
+        mlx_vector_array ins=mlx_vector_array_new_value(x),o1=mlx_vector_array_new(),o2=mlx_vector_array_new();
+        OK(mlx_closure_apply(&o1,compiled,ins));
+        ctx.w=&w20;
+        OK(mlx_closure_apply(&o2,compiled,ins));
+        assert(ctx.calls==1);
+        RUN(mlx_vector_array_get(&y,o2,0));
+        OK(mlx_vector_array_free(o2)); OK(mlx_vector_array_free(o1)); OK(mlx_vector_array_free(ins));
+        OK(mlx_closure_free(compiled));
+        release(w20); release(w10);
+    }else if(r->param==1){
+        trace_rand_ctx ctx={r->dims,r->rank,r->dt,0};
+        mlx_closure eager=mlx_closure_new_func_payload(trace_rand_closure,&ctx,NULL),compiled={0};
+        OK(mlx_compile(&compiled,eager,false));
+        OK(mlx_closure_free(eager));
+        mlx_vector_array ins=mlx_vector_array_new_value(x),o1=mlx_vector_array_new(),o2=mlx_vector_array_new();
+        OK(mlx_closure_apply(&o1,compiled,ins));
+        OK(mlx_closure_apply(&o2,compiled,ins));
+        mlx_array a1=mlx_array_new(),a2=mlx_array_new(),eq=mlx_array_new();
+        OK(mlx_vector_array_get(&a1,o1,0));
+        OK(mlx_vector_array_get(&a2,o2,0));
+        OK(mlx_array_equal(&eq,a1,a2,false,s));
+        OK(mlx_array_eval(eq));
+        int32_t res[2]={ctx.calls,(int32_t)(mlx_array_data_bool(eq)[0]?1:0)};
+        emit_ints(r->id,res,2);
+        release(eq); release(a2); release(a1);
+        OK(mlx_vector_array_free(o2)); OK(mlx_vector_array_free(o1)); OK(mlx_vector_array_free(ins));
+        OK(mlx_closure_free(compiled));
+    }else{
+        float x1v[4]={1.0f,2.0f,3.0f,4.0f},w10v[4]={10.0f,10.0f,10.0f,10.0f},w20v[4]={20.0f,20.0f,20.0f,20.0f};
+        mlx_array x1=mlx_array_new_data(x1v,(int[]){4},1,MLX_FLOAT32);
+        mlx_array w10=mlx_array_new_data(w10v,(int[]){4},1,MLX_FLOAT32);
+        mlx_array w20=mlx_array_new_data(w20v,(int[]){4},1,MLX_FLOAT32);
+        mlx_vector_array ins=mlx_vector_array_new_value(x1);
+        OK(mlx_disable_compile());
+        trace_cap_ctx c1={&w10,0};
+        mlx_closure e1=mlx_closure_new_func_payload(trace_cap_closure,&c1,NULL),comp1={0};
+        OK(mlx_compile(&comp1,e1,false)); OK(mlx_closure_free(e1));
+        mlx_vector_array d1=mlx_vector_array_new(),d2=mlx_vector_array_new();
+        OK(mlx_closure_apply(&d1,comp1,ins));
+        c1.w=&w20;
+        OK(mlx_closure_apply(&d2,comp1,ins));
+        mlx_array a_dis=mlx_array_new();
+        OK(mlx_vector_array_get(&a_dis,d2,0));
+        OK(mlx_array_eval(a_dis));
+        int32_t dis_v=(int32_t)mlx_array_data_float32(a_dis)[0];
+        OK(mlx_enable_compile());
+        trace_cap_ctx c2={&w10,0};
+        mlx_closure e2=mlx_closure_new_func_payload(trace_cap_closure,&c2,NULL),comp2={0};
+        OK(mlx_compile(&comp2,e2,false)); OK(mlx_closure_free(e2));
+        mlx_vector_array e_o1=mlx_vector_array_new(),e_o2=mlx_vector_array_new();
+        OK(mlx_closure_apply(&e_o1,comp2,ins));
+        c2.w=&w20;
+        OK(mlx_closure_apply(&e_o2,comp2,ins));
+        mlx_array a_en=mlx_array_new();
+        OK(mlx_vector_array_get(&a_en,e_o2,0));
+        OK(mlx_array_eval(a_en));
+        int32_t en_v=(int32_t)mlx_array_data_float32(a_en)[0];
+        int32_t res[4]={c1.calls,dis_v,c2.calls,en_v};
+        emit_ints(r->id,res,4);
+        release(a_en); release(a_dis);
+        OK(mlx_vector_array_free(e_o2)); OK(mlx_vector_array_free(e_o1)); OK(mlx_closure_free(comp2));
+        OK(mlx_vector_array_free(d2)); OK(mlx_vector_array_free(d1)); OK(mlx_closure_free(comp1));
+        OK(mlx_vector_array_free(ins));
+        release(w20); release(w10); release(x1);
+    }
+    release(x);
 }
 
 // mlx_moveaxis: param 0 moves axis 0 to 2, param 1 moves -1 to 0, param 2 names one axis twice.

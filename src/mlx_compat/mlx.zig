@@ -2851,6 +2851,7 @@ const LazyInitSpec = struct {
         },
         quant_out: struct { group: *LazyQuantGroup, slot: u8 },
         compile_node: struct { tape: *CompileTape, node_idx: u16 },
+        compile_arg: struct { tape: *CompileTape, arg_idx: u8, backing: *ArrayBox },
     },
 
     fn deinit(self: *LazyInitSpec) void {
@@ -2868,6 +2869,10 @@ const LazyInitSpec = struct {
             },
             .quant_out => |q| q.group.release(),
             .compile_node => |c| c.tape.release(),
+            .compile_arg => |ca| {
+                ca.tape.release();
+                ca.backing.release();
+            },
         }
         std.heap.c_allocator.destroy(self);
     }
@@ -3699,6 +3704,38 @@ pub const ArrayBox = struct {
         spec.deinit();
     }
 
+    fn makeCompileArgProxy(backing: *ArrayBox, tape: *CompileTape, arg_idx: u8) ext.Error!*ArrayBox {
+        const spec = std.heap.c_allocator.create(LazyInitSpec) catch return ext.Error.OutOfMemory;
+        tape.retain();
+        backing.retain();
+        spec.* = .{ .op = .{ .compile_arg = .{ .tape = tape, .arg_idx = arg_idx, .backing = backing } } };
+        const box = std.heap.c_allocator.create(ArrayBox) catch {
+            spec.deinit();
+            return ext.Error.OutOfMemory;
+        };
+        box.* = .{
+            ._tensor_raw = backing._tensor_raw.clearBacking(),
+            .storage = .{ .lazy_init = spec },
+            .mat_state = .init(1),
+            .logical_dtype = backing.logical_dtype,
+            .layout_flags = backing.layout_flags,
+            .data_size = backing.data_size,
+        };
+        box.syncStridesU();
+        return box;
+    }
+
+    fn compileArgOf(self: *const ArrayBox, tape: *const CompileTape) ?struct { arg_idx: u8, backing: *ArrayBox } {
+        if (self.mat_state.load(.acquire) == 0) return null;
+        return switch (self.storage) {
+            .lazy_init => |spec| switch (spec.op) {
+                .compile_arg => |ca| if (ca.tape == tape) .{ .arg_idx = ca.arg_idx, .backing = ca.backing } else null,
+                else => null,
+            },
+            else => null,
+        };
+    }
+
     inline fn gpuTensor(self: *ArrayBox) ext.Error!ext.Tensor {
         _ = try toQsDType(self.logical_dtype);
         try self.materializeIfLazy();
@@ -4352,6 +4389,12 @@ fn materializeLazySpec(dims: []const i32, dt: ext.DType, spec: *LazyInitSpec) ex
             materializeRandomNormal(dims, dt, n.key, n.loc, n.scale),
         .quant_out => |q| materializeQuantSlot(q.group, q.slot),
         .compile_node => |c| materializeCompileNode(c.tape, c.node_idx),
+        .compile_arg => |ca| blk: {
+            ca.tape.escaped = true;
+            try ca.backing.materializeIfLazy();
+            ca.backing.retain();
+            break :blk ca.backing;
+        },
     };
 }
 
@@ -7809,8 +7852,88 @@ pub fn mlx_vector_string_free(vec: mlx_vector_string) callconv(.c) c_int {
     return 0;
 }
 
-// Closures & compile (#1351: elementwise chain fusion into prebuilt kernels inside `mlx_compile`)
+// Closures & compile (#1351: elementwise chain fusion + trace-once caching + enable/disable switch)
 const ClosureFn = *const fn (*mlx_vector_array, mlx_vector_array, ?*anyopaque) callconv(.c) c_int;
+
+var g_compile_enabled: std.atomic.Value(bool) = .init(true);
+
+const MAX_CLOSURE_ARGS: usize = 32;
+const MAX_CACHED_ARGS: usize = 16;
+const MAX_CACHED_PLANS: usize = 16;
+const MAX_CACHED_OUTPUTS: usize = 8;
+
+const CompileCacheKey = struct {
+    n_args: u8,
+    dtypes: [MAX_CACHED_ARGS]ext.DType = @splat(.float32),
+    ndims: [MAX_CACHED_ARGS]u8 = @splat(0),
+    shapes: [MAX_CACHED_ARGS][ext.types.MAX_DIMS]i32 = @splat(@splat(0)),
+};
+
+const CachedExtSource = union(enum) {
+    arg: u8,
+    captured: *ArrayBox,
+};
+
+const CachedReplayOperand = union(enum) {
+    node: u16,
+    arg: u8,
+    captured: *ArrayBox,
+};
+
+const CachedReplayNode = struct {
+    op: compile_fuse.TapeOp,
+    dtype: ext.DType,
+    force_float: bool,
+    lhs: CachedReplayOperand,
+    rhs: ?CachedReplayOperand,
+};
+
+const CachedOutput = union(enum) {
+    node: u16,
+    arg: u8,
+    const_box: *ArrayBox,
+};
+
+const CachedCompilePlan = struct {
+    key: CompileCacheKey,
+    ext_sources: [compile_fuse.MAX_TAPE_INPUTS]CachedExtSource = undefined,
+    ext_len: usize = 0,
+    kind: union(enum) {
+        fused_one: compile_fuse.MatchResult,
+        fused_two: struct {
+            match: compile_fuse.TwoOutputMatch,
+            out0_is_g: bool,
+        },
+        replay: struct {
+            nodes: [compile_fuse.MAX_TAPE_NODES]CachedReplayNode = undefined,
+            node_len: usize = 0,
+            outputs: [MAX_CACHED_OUTPUTS]CachedOutput = undefined,
+            out_len: usize = 0,
+        },
+    },
+
+    fn deinit(self: *CachedCompilePlan) void {
+        for (self.ext_sources[0..self.ext_len]) |es| {
+            if (es == .captured) es.captured.release();
+        }
+        switch (self.kind) {
+            .fused_one, .fused_two => {},
+            .replay => |rp| {
+                for (rp.nodes[0..rp.node_len]) |rn| {
+                    if (rn.lhs == .captured) rn.lhs.captured.release();
+                    if (rn.rhs) |r| {
+                        if (r == .captured) r.captured.release();
+                    }
+                }
+                for (rp.outputs[0..rp.out_len]) |o| {
+                    if (o == .const_box) o.const_box.release();
+                }
+            },
+        }
+        std.heap.c_allocator.destroy(self);
+    }
+};
+
 const ClosureBox = struct {
     refcount: std.atomic.Value(u32) = .init(1),
     fun: ClosureFn,
@@ -7818,12 +7941,19 @@ const ClosureBox = struct {
     dtor: ?*const fn (?*anyopaque) callconv(.c) void,
     compiled_inner: ?*ClosureBox = null,
     shapeless: bool = false,
+    cache_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    plans: [MAX_CACHED_PLANS]?*CachedCompilePlan = @splat(null),
+    plan_len: usize = 0,
 
     fn retain(self: *ClosureBox) void {
         _ = self.refcount.fetchAdd(1, .monotonic);
     }
     fn release(self: *ClosureBox) void {
         if (self.refcount.fetchSub(1, .acq_rel) == 1) {
+            for (self.plans[0..self.plan_len]) |maybe_p| {
+                if (maybe_p) |p| p.deinit();
+            }
+            _ = std.c.pthread_mutex_destroy(&self.cache_mu);
             if (self.compiled_inner) |inner| {
                 inner.release();
             } else if (self.dtor) |d| {
@@ -7832,14 +7962,42 @@ const ClosureBox = struct {
             std.heap.c_allocator.destroy(self);
         }
     }
-};
 
-const MAX_CLOSURE_ARGS: usize = 32;
+    fn lookupPlan(self: *ClosureBox, key: CompileCacheKey) ?*CachedCompilePlan {
+        _ = std.c.pthread_mutex_lock(&self.cache_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.cache_mu);
+        for (self.plans[0..self.plan_len]) |maybe_p| {
+            const p = maybe_p orelse continue;
+            if (std.meta.eql(p.key, key)) return p;
+        }
+        return null;
+    }
+
+    fn insertPlan(self: *ClosureBox, plan: *CachedCompilePlan) void {
+        _ = std.c.pthread_mutex_lock(&self.cache_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.cache_mu);
+        for (self.plans[0..self.plan_len]) |maybe_p| {
+            const p = maybe_p orelse continue;
+            if (std.meta.eql(p.key, plan.key)) {
+                plan.deinit();
+                return;
+            }
+        }
+        if (self.plan_len < MAX_CACHED_PLANS) {
+            self.plans[self.plan_len] = plan;
+            self.plan_len += 1;
+        } else {
+            plan.deinit();
+        }
+    }
+};
 
 const RecordedCompileNode = struct {
     meta_node: compile_fuse.TapeNode,
     raw_a: *ArrayBox,
     raw_b: ?*ArrayBox = null,
+    arg_a: ?u8 = null,
+    arg_b: ?u8 = null,
     out_box: *ArrayBox,
     force_float: bool = false,
 };
@@ -7850,10 +8008,12 @@ const CompileTape = struct {
     closure_arg_len: usize = 0,
     ext_inputs: [compile_fuse.MAX_TAPE_INPUTS]*ArrayBox = undefined,
     ext_input_dtypes: [compile_fuse.MAX_TAPE_INPUTS]ext.DType = undefined,
+    ext_arg_idx: [compile_fuse.MAX_TAPE_INPUTS]?u8 = @splat(null),
     ext_input_len: usize = 0,
     nodes: [compile_fuse.MAX_TAPE_NODES]RecordedCompileNode = undefined,
     node_len: usize = 0,
     counted_unfused: bool = false,
+    escaped: bool = false,
     torn_down: bool = false,
 
     fn retain(self: *CompileTape) void {
@@ -7884,6 +8044,7 @@ const CompileTape = struct {
     }
 
     fn isClosureArg(self: *const CompileTape, box: *const ArrayBox) bool {
+        if (box.compileArgOf(self) != null) return true;
         const p = @intFromPtr(box);
         for (self.closure_arg_ptrs[0..self.closure_arg_len]) |a| {
             if (a == p) return true;
@@ -7898,15 +8059,20 @@ const CompileTape = struct {
         return null;
     }
 
-    fn internInput(self: *CompileTape, box: *ArrayBox) ?u16 {
+    fn internInput(self: *CompileTape, box: *ArrayBox, arg_idx: ?u8) ?u16 {
         for (self.ext_inputs[0..self.ext_input_len], 0..) |existing, i| {
-            if (existing == box) return @intCast(i);
+            if (arg_idx != null) {
+                if (self.ext_arg_idx[i] == arg_idx) return @intCast(i);
+            } else {
+                if (self.ext_arg_idx[i] == null and existing == box) return @intCast(i);
+            }
         }
         if (self.ext_input_len >= compile_fuse.MAX_TAPE_INPUTS) return null;
         const id: u16 = @intCast(self.ext_input_len);
         box.retain();
         self.ext_inputs[self.ext_input_len] = box;
         self.ext_input_dtypes[self.ext_input_len] = box.meta().dtype;
+        self.ext_arg_idx[self.ext_input_len] = arg_idx;
         self.ext_input_len += 1;
         return id;
     }
@@ -7949,7 +8115,11 @@ fn boxRootIsTape(box: *const ArrayBox, tape: *const CompileTape) bool {
     while (true) {
         switch (cur.storage) {
             .view_of => |v| cur = v.parent,
-            .lazy_init => |spec| return spec.op == .compile_node and spec.op.compile_node.tape == tape,
+            .lazy_init => |spec| return switch (spec.op) {
+                .compile_node => |c| c.tape == tape,
+                .compile_arg => |ca| ca.tape == tape,
+                else => false,
+            },
             else => return false,
         }
     }
@@ -7959,17 +8129,22 @@ fn classifyOperand(tape: *CompileTape, box: *ArrayBox, target_dt: ext.DType) ?co
     if (tape.findNode(box)) |node_idx| {
         return .{ .node = node_idx };
     }
-    // If `box` is a view (e.g. slice) of a recorded node in this tape, materialize it first so
-    // it has a real GPU buffer and becomes a normal external input for subsequent ops.
+    if (box.compileArgOf(tape)) |ca| {
+        const id = tape.internInput(ca.backing, ca.arg_idx) orelse return null;
+        return .{ .input = id };
+    }
+    // If `box` is a view (e.g. slice) of a recorded node or arg in this tape, materialize it first so
+    // it has a real GPU buffer and marks the tape as escaped (no trace-once caching).
     if (box.mat_state.load(.acquire) != 0 and boxRootIsTape(box, tape)) {
         box.materializeIfLazy() catch return null;
+        tape.escaped = true;
     }
     if (!tape.isClosureArg(box)) {
         if (tryReadConstScalarBits(box, target_dt)) |bits| {
             return .{ .scalar_bits = bits };
         }
     }
-    const id = tape.internInput(box) orelse return null;
+    const id = tape.internInput(box, null) orelse return null;
     return .{ .input = id };
 }
 
@@ -7977,33 +8152,47 @@ fn bindLazyBoxToReal(lazy_box: *ArrayBox, real_box: *ArrayBox) ext.Error!void {
     return lazy_box.bindLazyToReal(real_box);
 }
 
-fn replayCompileNode(n: RecordedCompileNode) ext.Error!*ArrayBox {
+fn replayOp(
+    op: compile_fuse.TapeOp,
+    dtype: ext.DType,
+    force_float: bool,
+    raw_a: *ArrayBox,
+    raw_b: ?*ArrayBox,
+) ext.Error!*ArrayBox {
     var out_arr = mlx_array_new();
     const s = mlx_default_gpu_stream_new();
-    const a_arr = arrFromBox(n.raw_a);
-    const rc: c_int = switch (n.meta_node.op) {
+    const a_arr = arrFromBox(raw_a);
+    const rc: c_int = switch (op) {
         .sigmoid => runStockUnaryUnit(.kg_elem_unary_mlx, .mlx_stock, "sigmoid", "Sigmoid", .float_only, &out_arr, a_arr, true),
         .tanh => runStockUnaryUnit(.kg_elem_unary_mlx, .mlx_stock, "tanh", "Tanh", .float_only, &out_arr, a_arr, true),
         .erf => runStockUnaryUnit(.kg_elem_unary_mlx, .mlx_stock, "erf", "Erf", .float_only, &out_arr, a_arr, true),
         .exp => runStockUnaryUnit(.kg_elem_unary_mlx, .mlx_stock, "exp", "Exp", .float_only, &out_arr, a_arr, true),
+        .abs => runStockUnaryUnit(.kg_elem_unary_mlx, .mlx_stock, "abs", "Abs", .float_and_int, &out_arr, a_arr, false),
         .negative => runStockUnaryUnit(.kg_elem_unary_mlx, .mlx_stock, "negative", "Negative", .float_and_int, &out_arr, a_arr, false),
         .square => runStockUnaryUnit(.kg_elem_unary_mlx, .mlx_stock, "square", "Square", .float_and_int, &out_arr, a_arr, false),
         .stop_gradient => mlx_stop_gradient(&out_arr, a_arr, s),
-        .add => runBinaryOpEager("add", &out_arr, a_arr, arrFromBox(n.raw_b.?), 0, n.force_float),
-        .subtract => runBinaryOpEager("subtract", &out_arr, a_arr, arrFromBox(n.raw_b.?), 1, n.force_float),
-        .multiply => runBinaryOpEager("multiply", &out_arr, a_arr, arrFromBox(n.raw_b.?), 2, n.force_float),
-        .divide => runBinaryOpEager("divide", &out_arr, a_arr, arrFromBox(n.raw_b.?), 3, n.force_float),
-        .maximum => runBinaryOpEager("maximum", &out_arr, a_arr, arrFromBox(n.raw_b.?), 5, n.force_float),
-        .minimum => runBinaryOpEager("minimum", &out_arr, a_arr, arrFromBox(n.raw_b.?), 6, n.force_float),
-        .logaddexp => runBinaryOpEager("logaddexp", &out_arr, a_arr, arrFromBox(n.raw_b.?), 7, n.force_float),
-        .power => runBinaryOpEager("power", &out_arr, a_arr, arrFromBox(n.raw_b.?), 8, n.force_float),
+        .astype => mlx_astype(&out_arr, a_arr, fromQsDType(dtype), s),
+        .add => runBinaryOpEager("add", &out_arr, a_arr, arrFromBox(raw_b.?), 0, force_float),
+        .subtract => runBinaryOpEager("subtract", &out_arr, a_arr, arrFromBox(raw_b.?), 1, force_float),
+        .multiply => runBinaryOpEager("multiply", &out_arr, a_arr, arrFromBox(raw_b.?), 2, force_float),
+        .divide => runBinaryOpEager("divide", &out_arr, a_arr, arrFromBox(raw_b.?), 3, force_float),
+        .maximum => runBinaryOpEager("maximum", &out_arr, a_arr, arrFromBox(raw_b.?), 5, force_float),
+        .minimum => runBinaryOpEager("minimum", &out_arr, a_arr, arrFromBox(raw_b.?), 6, force_float),
+        .logaddexp => runBinaryOpEager("logaddexp", &out_arr, a_arr, arrFromBox(raw_b.?), 7, force_float),
+        .power => runBinaryOpEager("power", &out_arr, a_arr, arrFromBox(raw_b.?), 8, force_float),
     };
     if (rc != 0) return ext.Error.InvalidShape;
     const box = deviceBoxFromArr("replayCompileNode", out_arr) orelse return ext.Error.InvalidShape;
     return box;
 }
 
+fn replayCompileNode(n: RecordedCompileNode) ext.Error!*ArrayBox {
+    return replayOp(n.meta_node.op, n.meta_node.dtype, n.force_float, n.raw_a, n.raw_b);
+}
+
 fn materializeCompileNode(tape: *CompileTape, target_idx: u16) ext.Error!*ArrayBox {
+    if (tape.torn_down or target_idx >= tape.node_len) return ext.Error.InvalidShape;
+    tape.escaped = true;
     const saved = tls_compile_scope;
     tls_compile_scope = null;
     defer tls_compile_scope = saved;
@@ -8023,28 +8212,340 @@ fn materializeCompileNode(tape: *CompileTape, target_idx: u16) ext.Error!*ArrayB
     return replayCompileNode(tape.nodes[target_idx]);
 }
 
-fn dispatchFusedChain(tape: *const CompileTape, m: compile_fuse.MatchResult) ext.Error!*ArrayBox {
+fn gdnKernelName(comptime with_beta: bool, a_dt: ext.DType, a_log_dt: ext.DType) ?[:0]const u8 {
+    const pfx = if (with_beta) "compiled_gdn_g_beta_" else "compiled_gdn_g_";
+    return switch (a_dt) {
+        .bfloat16 => switch (a_log_dt) {
+            .bfloat16 => pfx ++ "bfloat16_bfloat16",
+            .float32 => pfx ++ "bfloat16_float32",
+            else => null,
+        },
+        .float16 => switch (a_log_dt) {
+            .float16 => pfx ++ "float16_float16",
+            .float32 => pfx ++ "float16_float32",
+            else => null,
+        },
+        .float32 => if (a_log_dt == .float32) pfx ++ "float32_float32" else null,
+        else => null,
+    };
+}
+
+fn isHeadVector(box: *const ArrayBox, heads_i: i32) bool {
+    const m = box.meta();
+    if (m.ndim < 1 or !m.isRowContiguous()) return false;
+    return m.shape[m.ndim - 1] == heads_i and m.elemCount() == @as(u64, @intCast(heads_i));
+}
+
+fn resolveGdnLayout(
+    a_log: *ArrayBox,
+    c0: *ArrayBox,
+    c1: *ArrayBox,
+) ?struct { a: *ArrayBox, dt_bias: *ArrayBox, total: u32, heads: u32 } {
+    const al_m = a_log.meta();
+    if (al_m.ndim < 1 or !al_m.isRowContiguous()) return null;
+    const heads_i = al_m.shape[al_m.ndim - 1];
+    if (heads_i <= 0 or al_m.elemCount() != @as(u64, @intCast(heads_i))) return null;
+    const heads: u32 = @intCast(heads_i);
+
+    const c0_1d = isHeadVector(c0, heads_i);
+    const c1_1d = isHeadVector(c1, heads_i);
+    const Pair = struct { a: *ArrayBox, dt_bias: *ArrayBox };
+    const pair: Pair = if (c1_1d and c0.meta().ndim >= 1 and c0.meta().shape[c0.meta().ndim - 1] == heads_i and c0.meta().isRowContiguous())
+        .{ .a = c0, .dt_bias = c1 }
+    else if (c0_1d and c1.meta().ndim >= 1 and c1.meta().shape[c1.meta().ndim - 1] == heads_i and c1.meta().isRowContiguous())
+        .{ .a = c1, .dt_bias = c0 }
+    else
+        return null;
+
+    const total = std.math.cast(u32, pair.a.meta().elemCount()) orelse return null;
+    if (total == 0) return null;
+    return .{ .a = pair.a, .dt_bias = pair.dt_bias, .total = total, .heads = heads };
+}
+
+fn dispatchFusedGdnGInputs(ext_inputs: []const *ArrayBox, m: compile_fuse.MatchResult) ext.Error!*ArrayBox {
+    const a_log = ext_inputs[m.in0];
+    const c0 = ext_inputs[m.in1.?];
+    const c1 = ext_inputs[m.in2.?];
+    const lay = resolveGdnLayout(a_log, c0, c1) orelse return ext.Error.InvalidShape;
+    const fn_name = gdnKernelName(false, m.dtype, m.aux_dtype.?) orelse return ext.Error.UnsupportedDType;
+
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, al_t: ext.Tensor, a_t: ext.Tensor, db_t: ext.Tensor, total: u32, heads: u32, nm: [:0]const u8) ext.Error!void {
+            const pso = try ctx.pipelines.getOrCompileStaticFc(
+                ctx.dev,
+                .msl,
+                root.metal_units.get(.kg_elem_mlx_compiled_extra).source,
+                nm,
+                .mlx_safe,
+                &.none,
+            );
+            enc.setPipeline(pso);
+            try enc.setTensorReadOnly(al_t, 0);
+            try enc.setTensorReadOnly(a_t, 1);
+            try enc.setTensorReadOnly(db_t, 2);
+            try enc.setTensor(outs[0].outputTensor(), 3);
+            try enc.setValue(u32, &total, 4);
+            try enc.setValue(u32, &heads, 5);
+            try enc.dispatchThreads(.{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
+        }
+    };
+    return encodeOpAlloc1(
+        &.{ a_log, lay.a, lay.dt_bias },
+        .{ .dims = lay.a.meta().shapeSlice(), .dt = .float32 },
+        Runner.run,
+        .{ try a_log.gpuTensor(), try lay.a.gpuTensor(), try lay.dt_bias.gpuTensor(), lay.total, lay.heads, fn_name },
+    );
+}
+
+fn dispatchFusedGdnGBetaInputs(ext_inputs: []const *ArrayBox, m: compile_fuse.TwoOutputMatch) ext.Error![2]*ArrayBox {
+    const a_log = ext_inputs[m.in_a_log];
+    const c0 = ext_inputs[m.in_a_cand0];
+    const c1 = ext_inputs[m.in_a_cand1];
+    const b = ext_inputs[m.in_b];
+    const lay = resolveGdnLayout(a_log, c0, c1) orelse return ext.Error.InvalidShape;
+    if (!b.meta().isRowContiguous() or b.meta().ndim != lay.a.meta().ndim or !std.mem.eql(i32, b.meta().shapeSlice(), lay.a.meta().shapeSlice())) {
+        return ext.Error.InvalidShape;
+    }
+    const fn_name = gdnKernelName(true, m.dtype, m.a_log_dtype) orelse return ext.Error.UnsupportedDType;
+
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, al_t: ext.Tensor, a_t: ext.Tensor, b_t: ext.Tensor, db_t: ext.Tensor, total: u32, heads: u32, nm: [:0]const u8) ext.Error!void {
+            const pso = try ctx.pipelines.getOrCompileStaticFc(
+                ctx.dev,
+                .msl,
+                root.metal_units.get(.kg_elem_mlx_compiled_extra).source,
+                nm,
+                .mlx_safe,
+                &.none,
+            );
+            enc.setPipeline(pso);
+            try enc.setTensorReadOnly(al_t, 0);
+            try enc.setTensorReadOnly(a_t, 1);
+            try enc.setTensorReadOnly(b_t, 2);
+            try enc.setTensorReadOnly(db_t, 3);
+            try enc.setTensor(outs[0].outputTensor(), 4);
+            try enc.setTensor(outs[1].outputTensor(), 5);
+            try enc.setValue(u32, &total, 6);
+            try enc.setValue(u32, &heads, 7);
+            try enc.dispatchThreads(.{ total, 1, 1 }, .{ @min(total, 256), 1, 1 });
+        }
+    };
+    return encodeOpAllocN(
+        2,
+        &.{ a_log, lay.a, b, lay.dt_bias },
+        .{
+            .{ .dims = lay.a.meta().shapeSlice(), .dt = .float32 },
+            .{ .dims = lay.a.meta().shapeSlice(), .dt = m.dtype },
+        },
+        Runner.run,
+        .{ try a_log.gpuTensor(), try lay.a.gpuTensor(), try b.gpuTensor(), try lay.dt_bias.gpuTensor(), lay.total, lay.heads, fn_name },
+    );
+}
+
+fn dispatchFusedChainInputs(ext_inputs: []const *ArrayBox, m: compile_fuse.MatchResult) ext.Error!*ArrayBox {
+    if (m.kind == .gdn_g) return dispatchFusedGdnGInputs(ext_inputs, m);
     var out_arr = mlx_array_new();
-    const in0 = tape.ext_inputs[m.in0];
+    const in0 = ext_inputs[m.in0];
     const rc: c_int = switch (m.kind) {
         .silu => runStockUnaryUnit(.kg_elem_mlx_compiled_act, .mlx_safe, "compiled_silu", "FusedSilu", .float_only, &out_arr, arrFromBox(in0), true),
         .gelu => runStockUnaryUnit(.kg_elem_mlx_compiled_act, .mlx_safe, "compiled_gelu", "FusedGelu", .float_only, &out_arr, arrFromBox(in0), true),
         .gelu_approx => runStockUnaryUnit(.kg_elem_mlx_compiled_act, .mlx_safe, "compiled_gelu_approx", "FusedGeluApprox", .float_only, &out_arr, arrFromBox(in0), true),
         .gelu_approx_plain => runStockUnaryUnit(.kg_elem_mlx_compiled_act, .mlx_safe, "compiled_gelu_approx_plain", "FusedGeluApproxPlain", .float_only, &out_arr, arrFromBox(in0), true),
         .gelu_fast_approx => runStockUnaryUnit(.kg_elem_mlx_compiled_act, .mlx_safe, "compiled_gelu_fast_approx", "FusedGeluFastApprox", .float_only, &out_arr, arrFromBox(in0), true),
-        .swiglu, .geglu, .geglu_plain, .geglu_exact, .geglu_fast => blk: {
-            const in1 = tape.ext_inputs[m.in1.?];
+        .relu => runStockUnaryUnit(.kg_elem_mlx_compiled_extra, .mlx_safe, "compiled_relu", "FusedRelu", .float_only, &out_arr, arrFromBox(in0), true),
+        .relu2 => runStockUnaryUnit(.kg_elem_mlx_compiled_extra, .mlx_safe, "compiled_relu2", "FusedRelu2", .float_only, &out_arr, arrFromBox(in0), true),
+        .relu6 => runStockUnaryUnit(.kg_elem_mlx_compiled_extra, .mlx_safe, "compiled_relu6", "FusedRelu6", .float_only, &out_arr, arrFromBox(in0), true),
+        .softplus => runStockUnaryUnit(.kg_elem_mlx_compiled_extra, .mlx_safe, "compiled_softplus", "FusedSoftplus", .float_only, &out_arr, arrFromBox(in0), true),
+        .log_sigmoid => runStockUnaryUnit(.kg_elem_mlx_compiled_extra, .mlx_safe, "compiled_log_sigmoid", "FusedLogSigmoid", .float_only, &out_arr, arrFromBox(in0), true),
+        .softsign => runStockUnaryUnit(.kg_elem_mlx_compiled_extra, .mlx_safe, "compiled_softsign", "FusedSoftsign", .float_only, &out_arr, arrFromBox(in0), true),
+        .mish => runStockUnaryUnit(.kg_elem_mlx_compiled_extra, .mlx_safe, "compiled_mish", "FusedMish", .float_only, &out_arr, arrFromBox(in0), true),
+        .hardswish => runStockUnaryUnit(.kg_elem_mlx_compiled_extra, .mlx_safe, "compiled_hardswish", "FusedHardswish", .float_only, &out_arr, arrFromBox(in0), true),
+        .hard_tanh => runStockUnaryUnit(.kg_elem_mlx_compiled_extra, .mlx_safe, "compiled_hard_tanh", "FusedHardTanh", .float_only, &out_arr, arrFromBox(in0), true),
+        .celu1 => runStockUnaryUnit(.kg_elem_mlx_compiled_extra, .mlx_safe, "compiled_celu1", "FusedCelu1", .float_only, &out_arr, arrFromBox(in0), true),
+        .hc_act => runStockUnaryUnit(.kg_elem_mlx_compiled_extra, .mlx_safe, "compiled_hc_act", "FusedHcAct", .float_only, &out_arr, arrFromBox(in0), true),
+        .swiglu, .swiglu_f32, .geglu, .geglu_plain, .geglu_exact, .geglu_fast => blk: {
+            const in1 = ext_inputs[m.in1.?];
             const bin_op = m.kind.stockBinaryOp().?;
             break :blk runStockBinaryDirect(&out_arr, in0, in1, m.dtype, bin_op);
         },
+        .gdn_g, .gdn_g_beta => unreachable,
     };
     if (rc != 0) return ext.Error.InvalidShape;
     return deviceBoxFromArr("dispatchFusedChain", out_arr) orelse ext.Error.InvalidShape;
 }
 
-fn finishCompileTape(tape: *CompileTape, closure_rc: c_int) c_int {
+fn fillCachedExtSources(plan: *CachedCompilePlan, tape: *const CompileTape) void {
+    plan.ext_len = tape.ext_input_len;
+    for (0..tape.ext_input_len) |i| {
+        if (tape.ext_arg_idx[i]) |arg_idx| {
+            plan.ext_sources[i] = .{ .arg = arg_idx };
+        } else {
+            tape.ext_inputs[i].retain();
+            plan.ext_sources[i] = .{ .captured = tape.ext_inputs[i] };
+        }
+    }
+}
+
+fn assignOutVecBoxes(res: *mlx_vector_array, boxes: []const *ArrayBox) c_int {
+    var arrs: [MAX_CACHED_OUTPUTS]mlx_array = undefined;
+    for (boxes, 0..) |b, i| arrs[i] = arrFromBox(b);
+    const nv = mlx_vector_array_new_data(&arrs, boxes.len);
+    if (nv.ctx == null) return -1;
+    if (res.ctx != null) _ = mlx_vector_array_free(res.*);
+    res.* = nv;
+    return 0;
+}
+
+fn executeCachedPlan(plan: *const CachedCompilePlan, in_boxes: []const *ArrayBox, res: *mlx_vector_array) c_int {
+    var resolved_ext: [compile_fuse.MAX_TAPE_INPUTS]*ArrayBox = undefined;
+    for (0..plan.ext_len) |i| {
+        resolved_ext[i] = switch (plan.ext_sources[i]) {
+            .arg => |idx| in_boxes[idx],
+            .captured => |b| b,
+        };
+    }
+
+    switch (plan.kind) {
+        .fused_one => |m| {
+            const out_box = dispatchFusedChainInputs(resolved_ext[0..plan.ext_len], m) catch return -1;
+            defer out_box.release();
+            compile_fuse.recordFused(m.kind);
+            return assignOutVecBoxes(res, &.{out_box});
+        },
+        .fused_two => |ft| {
+            const out_boxes = dispatchFusedGdnGBetaInputs(resolved_ext[0..plan.ext_len], ft.match) catch return -1;
+            defer {
+                out_boxes[0].release();
+                out_boxes[1].release();
+            }
+            compile_fuse.recordFused(ft.match.kind);
+            const ordered: [2]*ArrayBox = if (ft.out0_is_g) .{ out_boxes[0], out_boxes[1] } else .{ out_boxes[1], out_boxes[0] };
+            return assignOutVecBoxes(res, &ordered);
+        },
+        .replay => |rp| {
+            if (rp.node_len > 0) compile_fuse.recordUnfused();
+            var node_outs: [compile_fuse.MAX_TAPE_NODES]*ArrayBox = undefined;
+            var built: usize = 0;
+            defer {
+                var k: usize = built;
+                while (k > 0) {
+                    k -= 1;
+                    node_outs[k].release();
+                }
+            }
+            for (0..rp.node_len) |i| {
+                const rn = rp.nodes[i];
+                const ra: *ArrayBox = switch (rn.lhs) {
+                    .node => |ni| node_outs[ni],
+                    .arg => |ai| in_boxes[ai],
+                    .captured => |b| b,
+                };
+                const rb: ?*ArrayBox = if (rn.rhs) |r| switch (r) {
+                    .node => |ni| node_outs[ni],
+                    .arg => |ai| in_boxes[ai],
+                    .captured => |b| b,
+                } else null;
+                node_outs[i] = replayOp(rn.op, rn.dtype, rn.force_float, ra, rb) catch return -1;
+                built = i + 1;
+            }
+            var outs: [MAX_CACHED_OUTPUTS]*ArrayBox = undefined;
+            for (0..rp.out_len) |oi| {
+                outs[oi] = switch (rp.outputs[oi]) {
+                    .node => |ni| node_outs[ni],
+                    .arg => |ai| in_boxes[ai],
+                    .const_box => |b| b,
+                };
+            }
+            return assignOutVecBoxes(res, outs[0..rp.out_len]);
+        },
+    }
+}
+
+fn finishCompileTape(
+    cb: *ClosureBox,
+    tape: *CompileTape,
+    closure_rc: c_int,
+    res: *mlx_vector_array,
+    maybe_key: ?CompileCacheKey,
+) c_int {
     defer tape.releaseOwnedBoxes();
-    if (tape.node_len == 0) return closure_rc;
+
+    // Inspect outputs in `res`: unwrap direct `.compile_arg` proxies (so no proxy escapes) and
+    // record output mapping (`node`, `arg`, or `const_box`) for trace-once plan caching.
+    var out_kind: [MAX_CACHED_OUTPUTS]CachedOutput = undefined;
+    var out_len: usize = 0;
+    var outputs_cacheable = (closure_rc == 0 and maybe_key != null and res.ctx != null);
+    if (res.ctx) |rctx| {
+        const rvec: *VecArrayBox = @ptrCast(@alignCast(rctx));
+        if (rvec.items.items.len > MAX_CACHED_OUTPUTS) outputs_cacheable = false;
+        for (rvec.items.items, 0..) |*item, oi| {
+            const lb: *LogicalBox = @ptrCast(@alignCast(item.ctx orelse {
+                outputs_cacheable = false;
+                continue;
+            }));
+            const ob = lb.raw();
+            if (ob.compileArgOf(tape)) |ca| {
+                // Replace proxy in `res` with real backing box so no `.compile_arg` escapes.
+                ca.backing.retain();
+                ob.release();
+                item.* = arrFromBox(ca.backing);
+                if (oi < MAX_CACHED_OUTPUTS) {
+                    out_kind[oi] = .{ .arg = ca.arg_idx };
+                    out_len = oi + 1;
+                }
+            } else if (tape.findNode(ob)) |ni| {
+                if (oi < MAX_CACHED_OUTPUTS) {
+                    out_kind[oi] = .{ .node = ni };
+                    out_len = oi + 1;
+                }
+            } else {
+                // Any view derived from `tape` (e.g. slice/reshape of an arg or tape node)
+                // means an unrecorded view op ran on a traced value -> cannot cache.
+                if (boxRootIsTape(ob, tape)) {
+                    tape.escaped = true;
+                    outputs_cacheable = false;
+                }
+                if (ob.storage == .empty) outputs_cacheable = false;
+                if (toQsDType(ob.logical_dtype)) |_| {} else |_| outputs_cacheable = false;
+                if (oi < MAX_CACHED_OUTPUTS) {
+                    out_kind[oi] = .{ .const_box = ob };
+                    out_len = oi + 1;
+                }
+            }
+        }
+    }
+
+    if (tape.node_len == 0) {
+        if (outputs_cacheable and !tape.escaped) {
+            if (maybe_key) |key| {
+                if (std.heap.c_allocator.create(CachedCompilePlan)) |plan| {
+                    plan.* = .{
+                        .key = key,
+                        .kind = .{ .replay = .{ .node_len = 0, .out_len = 0 } },
+                    };
+                    var ok = true;
+                    for (0..out_len) |oi| {
+                        plan.kind.replay.outputs[oi] = out_kind[oi];
+                        if (out_kind[oi] == .const_box) {
+                            const b = out_kind[oi].const_box;
+                            b.materializeIfLazy() catch {
+                                ok = false;
+                                break;
+                            };
+                            b.retain();
+                        }
+                        plan.kind.replay.out_len = oi + 1;
+                    }
+                    if (ok) {
+                        cb.insertPlan(plan);
+                    } else {
+                        plan.deinit();
+                    }
+                } else |_| {}
+            }
+        }
+        return closure_rc;
+    }
 
     // Count internal tape references to each node's `out_box`: 1 for `nodes[i].out_box` itself
     // plus every later node `j > i` whose `raw_a` or `raw_b` points to `nodes[i].out_box`.
@@ -8080,9 +8581,53 @@ fn finishCompileTape(tape: *CompileTape, closure_rc: c_int) c_int {
             root_idx,
             tape.ext_input_dtypes[0..tape.ext_input_len],
         )) |matched| {
-            if (dispatchFusedChain(tape, matched)) |real_box| {
+            if (dispatchFusedChainInputs(tape.ext_inputs[0..tape.ext_input_len], matched)) |real_box| {
                 bindLazyBoxToReal(tape.nodes[root_idx].out_box, real_box) catch return -1;
                 compile_fuse.recordFused(matched.kind);
+                if (outputs_cacheable and !tape.escaped and out_len == 1 and out_kind[0] == .node and out_kind[0].node == root_idx) {
+                    if (maybe_key) |key| {
+                        if (std.heap.c_allocator.create(CachedCompilePlan)) |plan| {
+                            plan.* = .{ .key = key, .kind = .{ .fused_one = matched } };
+                            fillCachedExtSources(plan, tape);
+                            cb.insertPlan(plan);
+                        } else |_| {}
+                    }
+                }
+                return 0;
+            } else |_| {}
+        }
+    } else if (closure_rc == 0 and live_count == 2) {
+        var meta_nodes: [compile_fuse.MAX_TAPE_NODES]compile_fuse.TapeNode = undefined;
+        for (0..tape.node_len) |i| meta_nodes[i] = tape.nodes[i].meta_node;
+        if (compile_fuse.matchTwoOutputChain(
+            meta_nodes[0..tape.node_len],
+            live_indices[0],
+            live_indices[1],
+            tape.ext_input_dtypes[0..tape.ext_input_len],
+        )) |matched2| {
+            if (dispatchFusedGdnGBetaInputs(tape.ext_inputs[0..tape.ext_input_len], matched2)) |real_boxes| {
+                bindLazyBoxToReal(tape.nodes[matched2.g_root].out_box, real_boxes[0]) catch {
+                    real_boxes[1].release();
+                    return -1;
+                };
+                bindLazyBoxToReal(tape.nodes[matched2.beta_root].out_box, real_boxes[1]) catch return -1;
+                compile_fuse.recordFused(matched2.kind);
+                if (outputs_cacheable and !tape.escaped and out_len == 2 and out_kind[0] == .node and out_kind[1] == .node) {
+                    const out0_g = (out_kind[0].node == matched2.g_root and out_kind[1].node == matched2.beta_root);
+                    const out0_b = (out_kind[0].node == matched2.beta_root and out_kind[1].node == matched2.g_root);
+                    if (out0_g or out0_b) {
+                        if (maybe_key) |key| {
+                            if (std.heap.c_allocator.create(CachedCompilePlan)) |plan| {
+                                plan.* = .{
+                                    .key = key,
+                                    .kind = .{ .fused_two = .{ .match = matched2, .out0_is_g = out0_g } },
+                                };
+                                fillCachedExtSources(plan, tape);
+                                cb.insertPlan(plan);
+                            } else |_| {}
+                        }
+                    }
+                }
                 return 0;
             } else |_| {}
         }
@@ -8100,6 +8645,66 @@ fn finishCompileTape(tape: *CompileTape, closure_rc: c_int) c_int {
             bindLazyBoxToReal(tape.nodes[i].out_box, real_box) catch return if (closure_rc != 0) closure_rc else -1;
         }
     }
+
+    // Cache unfused pure-tape plan so subsequent calls trace once and freeze captured/random tensors.
+    if (outputs_cacheable and !tape.escaped) {
+        if (maybe_key) |key| {
+            if (std.heap.c_allocator.create(CachedCompilePlan)) |plan| {
+                const n_cnt: usize = @as(usize, max_live) + 1;
+                plan.* = .{
+                    .key = key,
+                    .kind = .{ .replay = .{ .node_len = n_cnt, .out_len = out_len } },
+                };
+                for (0..n_cnt) |i| {
+                    const tn = tape.nodes[i];
+                    const lhs_op: CachedReplayOperand = if (tape.findNode(tn.raw_a)) |ni|
+                        .{ .node = ni }
+                    else if (tn.arg_a) |ai|
+                        .{ .arg = ai }
+                    else blk: {
+                        tn.raw_a.retain();
+                        break :blk .{ .captured = tn.raw_a };
+                    };
+                    const rhs_op: ?CachedReplayOperand = if (tn.raw_b) |rb|
+                        (if (tape.findNode(rb)) |ni|
+                            CachedReplayOperand{ .node = ni }
+                        else if (tn.arg_b) |bi|
+                            CachedReplayOperand{ .arg = bi }
+                        else blk: {
+                            rb.retain();
+                            break :blk CachedReplayOperand{ .captured = rb };
+                        })
+                    else
+                        null;
+                    plan.kind.replay.nodes[i] = .{
+                        .op = tn.meta_node.op,
+                        .dtype = tn.meta_node.dtype,
+                        .force_float = tn.force_float,
+                        .lhs = lhs_op,
+                        .rhs = rhs_op,
+                    };
+                }
+                plan.kind.replay.out_len = 0;
+                var out_ok = true;
+                for (0..out_len) |oi| {
+                    plan.kind.replay.outputs[oi] = out_kind[oi];
+                    if (out_kind[oi] == .const_box) {
+                        out_kind[oi].const_box.materializeIfLazy() catch {
+                            out_ok = false;
+                            break;
+                        };
+                        out_kind[oi].const_box.retain();
+                    }
+                    plan.kind.replay.out_len = oi + 1;
+                }
+                if (out_ok) {
+                    cb.insertPlan(plan);
+                } else {
+                    plan.deinit();
+                }
+            } else |_| {}
+        }
+    }
     return closure_rc;
 }
 
@@ -8109,10 +8714,13 @@ fn tryRecordCompileUnary(op: compile_fuse.TapeOp, res: *mlx_array, a: mlx_array)
     const ab = deviceBoxFromArr("compile_unary", a) orelse return null;
     if (ab.storage == .empty) return null;
     const dt = ab.meta().dtype;
-    if (dt != .bfloat16 and dt != .float16 and dt != .float32) return null;
+    const int_ok = (op == .abs or op == .negative or op == .square or op == .stop_gradient);
+    if (dt != .bfloat16 and dt != .float16 and dt != .float32 and !(int_ok and dt != .bool_)) return null;
     if (ab.meta().elemCount() == 0) return null;
     if (op == .stop_gradient and !ab.meta().isRowContiguous()) return null;
 
+    const ca = ab.compileArgOf(tape);
+    const raw_a = if (ca) |c| c.backing else ab;
     const lhs_op = classifyOperand(tape, ab, dt) orelse return null;
     const idx: u16 = @intCast(tape.node_len);
 
@@ -8123,12 +8731,49 @@ fn tryRecordCompileUnary(op: compile_fuse.TapeOp, res: *mlx_array, a: mlx_array)
         spec.deinit();
         return -1;
     };
-    ab.retain();
+    raw_a.retain();
     out_box.retain();
     tape.nodes[idx] = .{
         .meta_node = .{ .op = op, .dtype = dt, .lhs = lhs_op, .rhs = null },
-        .raw_a = ab,
+        .raw_a = raw_a,
         .raw_b = null,
+        .arg_a = if (ca) |c| c.arg_idx else null,
+        .arg_b = null,
+        .out_box = out_box,
+    };
+    tape.node_len += 1;
+    assignResult(res, out_box);
+    return 0;
+}
+
+fn tryRecordCompileAstype(res: *mlx_array, a: mlx_array, dst_dt: ext.DType) ?c_int {
+    const tape = tls_compile_scope orelse return null;
+    if (tape.node_len >= compile_fuse.MAX_TAPE_NODES) return null;
+    const ab = deviceBoxFromArr("compile_astype", a) orelse return null;
+    if (ab.storage == .empty) return null;
+    const src_dt = ab.meta().dtype;
+    if (ab.meta().elemCount() == 0) return null;
+
+    const ca = ab.compileArgOf(tape);
+    const raw_a = if (ca) |c| c.backing else ab;
+    const lhs_op = classifyOperand(tape, ab, src_dt) orelse return null;
+    const idx: u16 = @intCast(tape.node_len);
+
+    const spec = std.heap.c_allocator.create(LazyInitSpec) catch return -1;
+    tape.retain();
+    spec.* = .{ .op = .{ .compile_node = .{ .tape = tape, .node_idx = idx } } };
+    const out_box = makeLazyInitBox(ab.meta().shapeSlice(), dst_dt, spec) catch {
+        spec.deinit();
+        return -1;
+    };
+    raw_a.retain();
+    out_box.retain();
+    tape.nodes[idx] = .{
+        .meta_node = .{ .op = .astype, .dtype = dst_dt, .lhs = lhs_op, .rhs = null },
+        .raw_a = raw_a,
+        .raw_b = null,
+        .arg_a = if (ca) |c| c.arg_idx else null,
+        .arg_b = null,
         .out_box = out_box,
     };
     tape.node_len += 1;
@@ -8145,13 +8790,18 @@ fn tryRecordCompileBinary(op: compile_fuse.TapeOp, force_float: bool, res: *mlx_
 
     var dt = dtype_rules.promote(ab.meta().dtype, bb.meta().dtype);
     if (force_float and !isFloatDType(dt)) dt = .float32;
-    if (dt != .bfloat16 and dt != .float16 and dt != .float32) return null;
+    const int_ok = (op == .add or op == .subtract or op == .multiply or op == .maximum or op == .minimum);
+    if (dt != .bfloat16 and dt != .float16 and dt != .float32 and !(int_ok and dt != .bool_)) return null;
 
     const bc = computeBroadcast2(ab.layout(), bb.layout()) catch return null;
     const out_tmp = ext.Tensor.initContiguous(null, 0, null, bc.shape[0..bc.ndim], dt) catch return null;
     const total = std.math.cast(u32, out_tmp.elemCount()) orelse return null;
     if (total == 0) return null;
 
+    const ca = ab.compileArgOf(tape);
+    const cb_arg = bb.compileArgOf(tape);
+    const raw_a = if (ca) |c| c.backing else ab;
+    const raw_b = if (cb_arg) |c| c.backing else bb;
     const lhs_op = classifyOperand(tape, ab, dt) orelse return null;
     const rhs_op = classifyOperand(tape, bb, dt) orelse return null;
     const idx: u16 = @intCast(tape.node_len);
@@ -8163,13 +8813,15 @@ fn tryRecordCompileBinary(op: compile_fuse.TapeOp, force_float: bool, res: *mlx_
         spec.deinit();
         return -1;
     };
-    ab.retain();
-    bb.retain();
+    raw_a.retain();
+    raw_b.retain();
     out_box.retain();
     tape.nodes[idx] = .{
         .meta_node = .{ .op = op, .dtype = dt, .lhs = lhs_op, .rhs = rhs_op },
-        .raw_a = ab,
-        .raw_b = bb,
+        .raw_a = raw_a,
+        .raw_b = raw_b,
+        .arg_a = if (ca) |c| c.arg_idx else null,
+        .arg_b = if (cb_arg) |c| c.arg_idx else null,
         .out_box = out_box,
         .force_float = force_float,
     };
@@ -8198,10 +8850,60 @@ pub fn mlx_closure_apply(res: *mlx_vector_array, cls: mlx_closure, input: mlx_ve
     const cb: *ClosureBox = @ptrCast(@alignCast(cls.ctx orelse return -1));
     const inner = cb.compiled_inner orelse return cb.fun(res, input, cb.payload);
 
+    if (!g_compile_enabled.load(.acquire)) {
+        return mlx_closure_apply(res, .{ .ctx = @ptrCast(inner) }, input);
+    }
+
     // Nested compiled closures (e.g. `swiglu` calling `nn.silu`, `geglu` calling `nn.gelu_approx`)
     // inline into the active outer tape so the entire chain fuses into one kernel.
     if (tls_compile_scope != null) {
         return mlx_closure_apply(res, .{ .ctx = @ptrCast(inner) }, input);
+    }
+
+    // Extract device input boxes and build trace-once cache key (matching Stock MLX's signature).
+    var in_boxes: [MAX_CACHED_ARGS]*ArrayBox = undefined;
+    var n_in: usize = 0;
+    var maybe_key: ?CompileCacheKey = null;
+    if (input.ctx) |vctx| {
+        const vec: *VecArrayBox = @ptrCast(@alignCast(vctx));
+        if (vec.items.items.len <= MAX_CACHED_ARGS) {
+            var key: CompileCacheKey = .{ .n_args = @intCast(vec.items.items.len) };
+            var key_ok = true;
+            for (vec.items.items, 0..) |item, i| {
+                const lb: *LogicalBox = @ptrCast(@alignCast(item.ctx orelse {
+                    key_ok = false;
+                    break;
+                }));
+                const ab = lb.raw();
+                if (ab.storage == .empty) {
+                    key_ok = false;
+                    break;
+                }
+                const dt = toQsDType(ab.logical_dtype) catch {
+                    key_ok = false;
+                    break;
+                };
+                in_boxes[i] = ab;
+                key.dtypes[i] = dt;
+                key.ndims[i] = ab.meta().ndim;
+                if (!cb.shapeless) {
+                    for (0..ab.meta().ndim) |d| key.shapes[i][d] = ab.meta().shape[d];
+                }
+            }
+            if (key_ok) {
+                n_in = vec.items.items.len;
+                maybe_key = key;
+            }
+        }
+    } else {
+        maybe_key = .{ .n_args = 0 };
+    }
+
+    // Trace-once fast path: reuse cached plan without re-invoking the user closure.
+    if (maybe_key) |key| {
+        if (cb.lookupPlan(key)) |plan| {
+            return executeCachedPlan(plan, in_boxes[0..n_in], res);
+        }
     }
 
     const tape = std.heap.c_allocator.create(CompileTape) catch {
@@ -8210,23 +8912,75 @@ pub fn mlx_closure_apply(res: *mlx_vector_array, cls: mlx_closure, input: mlx_ve
     tape.* = .{};
     defer tape.release();
 
-    if (input.ctx) |vctx| {
+    // Wrap closure inputs in lazy `.compile_arg` proxies so any unrecorded op touching an input
+    // marks `tape.escaped = true`, guaranteeing we only cache pure-tape / frozen-constant plans.
+    var proxy_vec: mlx_vector_array = .{ .ctx = null };
+    var call_input = input;
+    var proxies: [MAX_CACHED_ARGS]*ArrayBox = undefined;
+    var proxy_count: usize = 0;
+    defer {
+        for (proxies[0..proxy_count]) |p| p.release();
+        if (proxy_vec.ctx != null) _ = mlx_vector_array_free(proxy_vec);
+    }
+
+    if (maybe_key != null and n_in > 0) {
+        var proxy_arrs: [MAX_CACHED_ARGS]mlx_array = undefined;
+        var ok = true;
+        for (0..n_in) |i| {
+            const p = ArrayBox.makeCompileArgProxy(in_boxes[i], tape, @intCast(i)) catch {
+                ok = false;
+                break;
+            };
+            proxies[proxy_count] = p;
+            proxy_count += 1;
+            proxy_arrs[i] = arrFromBox(p);
+            tape.closure_arg_ptrs[i] = @intFromPtr(p);
+        }
+        if (ok) {
+            proxy_vec = mlx_vector_array_new_data(&proxy_arrs, n_in);
+            if (proxy_vec.ctx != null) {
+                tape.closure_arg_len = n_in;
+                call_input = proxy_vec;
+            } else {
+                tape.escaped = true;
+            }
+        } else {
+            tape.escaped = true;
+        }
+    } else if (input.ctx) |vctx| {
         const vec: *VecArrayBox = @ptrCast(@alignCast(vctx));
         const n = @min(vec.items.items.len, MAX_CLOSURE_ARGS);
         for (0..n) |i| {
             tape.closure_arg_ptrs[i] = @intFromPtr(vec.items.items[i].ctx);
         }
         tape.closure_arg_len = n;
+        tape.escaped = true;
     }
 
     tls_compile_scope = tape;
-    const rc = mlx_closure_apply(res, .{ .ctx = @ptrCast(inner) }, input);
+    const rc = mlx_closure_apply(res, .{ .ctx = @ptrCast(inner) }, call_input);
     tls_compile_scope = null;
-    return finishCompileTape(tape, rc);
+    return finishCompileTape(cb, tape, rc, res, maybe_key);
+}
+
+pub fn mlx_disable_compile() callconv(.c) c_int {
+    g_compile_enabled.store(false, .release);
+    return 0;
+}
+
+pub fn mlx_enable_compile() callconv(.c) c_int {
+    g_compile_enabled.store(true, .release);
+    return 0;
 }
 
 pub fn mlx_compile(res: *mlx_closure, fun: mlx_closure, shapeless: bool) callconv(.c) c_int {
     const inner: *ClosureBox = @ptrCast(@alignCast(fun.ctx orelse return -1));
+    if (!g_compile_enabled.load(.acquire)) {
+        inner.retain();
+        if (res.ctx != null) _ = mlx_closure_free(res.*);
+        res.* = .{ .ctx = @ptrCast(inner) };
+        return 0;
+    }
     const wrapper = std.heap.c_allocator.create(ClosureBox) catch return -1;
     inner.retain();
     wrapper.* = .{
@@ -12271,6 +13025,9 @@ pub fn mlx_astype(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream
     }
     const dev = ab.asDevice("astype") orelse return -1;
     const dt = toQsDType(dtype) catch return -1;
+    if (tls_compile_scope != null) {
+        if (tryRecordCompileAstype(res, a, dt)) |rc| return rc;
+    }
     const out = castBox(dev, dt) catch return -1;
     assignResult(res, out);
     return 0;
@@ -12586,6 +13343,9 @@ pub fn mlx_abs(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int 
     const ab = deviceBoxFromArr("abs", a) orelse return -1;
     if (ab.storage == .empty) return -1;
     if (ab.meta().dtype == .bool_) return mlx_copy(res, a, s);
+    if (tls_compile_scope != null) {
+        if (tryRecordCompileUnary(.abs, res, a)) |rc| return rc;
+    }
     return runStockUnary("abs", "Abs", .float_and_int, res, a, false);
 }
 pub fn mlx_sqrt(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int {

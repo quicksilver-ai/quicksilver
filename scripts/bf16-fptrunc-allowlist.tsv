@@ -33,6 +33,7 @@ qs_llm_core.qk.hpp	*	native_only	-
 qs_llm_transcendental.qk.hpp	*	native_only	-
 qs_mlx_binary_float.metal	*	stock_converts	vv_Powerbfloat16
 qs_mlx_compiled_act.metal	*	stock_converts	v_Sigmoidbfloat16bfloat16
+qs_mlx_compiled_extra.metal	*	stock_converts	v_Sigmoidbfloat16bfloat16
 qs_mlx_conv.metal	*	stock_converts	depthwise_conv_1d_bfloat16
 qs_mlx_copy_cast_to_bf16.metal	*	stock_converts	v_copyfloat32bfloat16
 qs_mlx_fp_dequantize.metal	*	stock_converts	mxfp4_dequantize_bfloat16_t_gs_32_b_4_hgs_0

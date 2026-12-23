@@ -206,7 +206,7 @@ mlx_device_tostring	defer	int (mlx_string *, mlx_device)	missing	-	-	-	none	none
 mlx_diag	defer	int (mlx_array *, const mlx_array, int, const mlx_stream)	missing	-	-	-	none	none
 mlx_diagonal	defer	int (mlx_array *, const mlx_array, int, int, int, const mlx_stream)	missing	-	-	-	none	none
 mlx_diff	defer	int (mlx_array *, const mlx_array, int, int, const mlx_stream)	missing	-	-	-	none	none
-mlx_disable_compile	defer	int (void)	missing	-	-	-	none	none
+mlx_disable_compile	retain-native	int (void)	native	fn() callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_distributed_all_gather	defer	int (mlx_array *, const mlx_array, const mlx_distributed_group, const mlx_stream)	missing	-	-	-	none	none
 mlx_distributed_all_max	defer	int (mlx_array *, const mlx_array, const mlx_distributed_group, const mlx_stream)	missing	-	-	-	none	none
 mlx_distributed_all_min	defer	int (mlx_array *, const mlx_array, const mlx_distributed_group, const mlx_stream)	missing	-	-	-	none	none
@@ -229,7 +229,7 @@ mlx_divmod	defer	int (mlx_vector_array *, const mlx_array, const mlx_array, cons
 mlx_dtype_size	retain-native	size_t (mlx_dtype)	native	fn(mlx_dtype) callconv(.c) usize	-	scripts/abi/parity.c:scalar_and_container_checks,scripts/mlx-abi-smoke.c:scalar_and_container_checks	export-only	none
 mlx_einsum	defer	int (mlx_array *, const char *, const mlx_vector_array, const mlx_stream)	missing	-	-	-	none	none
 mlx_empty	extension	-	native	fn(*mlx_array, ?[*]const c_int, usize, mlx_dtype, mlx_stream) callconv(.c) c_int	src/native_cache.zig	scripts/metal-inference.c:runtime,src/gpu_tests/residency.zig:gpu 34: Wave 21 huge-first pool eviction, mlx_empty, 128-way concat & CB dispatch tuning	export-only	none
-mlx_enable_compile	defer	int (void)	missing	-	-	-	none	none
+mlx_enable_compile	retain-native	int (void)	native	fn() callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_equal	protect-qwen	int (mlx_array *, const mlx_array, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	src/model.zig	scripts/abi/parity.c:main	device	none
 mlx_erf	retain-native	int (mlx_array *, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_erfinv	retain-native	int (mlx_array *, const mlx_array, const mlx_stream)	native	fn(*mlx_array, mlx_array, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
