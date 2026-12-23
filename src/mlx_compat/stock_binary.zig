@@ -44,6 +44,8 @@ pub const BinaryOp = enum {
     nan_equal,
     logical_and,
     logical_or,
+    /// Two outputs: planned and encoded by `stock_binary_two.zig`.
+    divmod,
 
     pub fn stockName(self: BinaryOp) []const u8 {
         return switch (self) {
@@ -71,6 +73,7 @@ pub const BinaryOp = enum {
             .nan_equal => "NaNEqual",
             .logical_and => "LogicalAnd",
             .logical_or => "LogicalOr",
+            .divmod => "DivMod",
         };
     }
 
@@ -377,6 +380,7 @@ pub const BinaryPlan = struct {
 /// Map a Stock MLX binary op + dtype to the vendored Metal unit that owns its instantiations.
 /// Returns `null` if the op/dtype combination is not vendored in `packages/groups/elem`.
 pub fn mapStockBinaryUnit(op: BinaryOp, dt: ext.DType) ?metal_units.UnitId {
+    if (op == .divmod) return null;
     if (op.isCompareOrLogical()) {
         if (op == .nan_equal) {
             return switch (dt) {

@@ -40,10 +40,8 @@ mlx_diag	diag
 mlx_diagonal	diagonal
 mlx_diff	diff
 mlx_disable_compile	src/compile.cpp
-mlx_divmod	divmod
 mlx_einsum	einsum
 mlx_enable_compile	src/compile.cpp
-mlx_fast_cross_entropy	fast::cross_entropy
 mlx_fast_cuda_kernel_config_add_output_arg	src/kernels.cpp
 mlx_fast_cuda_kernel_config_add_template_arg_bool	src/kernels.cpp
 mlx_fast_cuda_kernel_config_add_template_arg_dtype	src/kernels.cpp

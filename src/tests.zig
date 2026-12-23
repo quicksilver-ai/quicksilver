@@ -14368,6 +14368,45 @@ test "stock_ternary (#1369): Select picks MLX 0.33.0's kernel, layout and grid" 
     try std.testing.expectEqual(@as(usize, 4), d4.collapsed.ndim);
 }
 
+test "stock_binary_two, logsumexp, searchsorted, cross_entropy, random (#1369): kernel names" {
+    const st = qs.mlx.stock_binary_two;
+    const flags = struct {
+        fn go(strides: []const i64, data_size: u64, contiguous: bool, row: bool, col: bool) st.Operand {
+            var o: st.Operand = .{ .strides = @splat(0), .layout = .{ .data_size = data_size, .contiguous = contiguous, .row_contiguous = row, .col_contiguous = col } };
+            @memcpy(o.strides[0..strides.len], strides);
+            return o;
+        }
+    }.go;
+    const scalar = flags(&.{ 0, 0 }, 1, true, false, false);
+    const row = flags(&.{ 13, 1 }, 65, true, true, false);
+    const col = flags(&.{ 1, 5 }, 65, true, false, true);
+    // Gapless, but neither row- nor column-major, as a permuted 3-D array is.
+    const perm = flags(&.{ 1, 5 }, 65, true, false, false);
+    const sh = [_]i32{ 5, 13 };
+    const Case = struct { name: []const u8, dt: qs.DType, a: st.Operand, b: st.Operand, out: st.OutLayout };
+    for ([_]Case{
+        .{ .name = "ss_DivModfloat32", .dt = .float32, .a = scalar, .b = scalar, .out = .a },
+        .{ .name = "sv_DivModint8", .dt = .int8, .a = scalar, .b = perm, .out = .b },
+        .{ .name = "vs_DivModuint16", .dt = .uint16, .a = perm, .b = scalar, .out = .a },
+        .{ .name = "vv_DivModbfloat16", .dt = .bfloat16, .a = col, .b = col, .out = .a },
+        .{ .name = "g2_DivModint64", .dt = .int64, .a = row, .b = col, .out = .row_major },
+    }) |c| {
+        const d = st.decideDivMod(c.dt, &sh, c.a, c.b);
+        try std.testing.expectEqualStrings(c.name, d.name.sliceZ());
+        try std.testing.expectEqual(c.out, d.out);
+    }
+    const big = flags(&.{1}, 70001, true, true, true);
+    try std.testing.expectEqualStrings("vvn_DivModfloat16", st.decideDivMod(.float16, &.{70001}, big, big).name.sliceZ());
+    try std.testing.expectEqualStrings("vv_DivModuint64", st.decideDivMod(.uint64, &.{70001}, big, big).name.sliceZ());
+
+    try std.testing.expectEqualStrings("block_logsumexp_float16", qs.mlx.stock_logsumexp.kernelName(.float16, 4096).sliceZ());
+    try std.testing.expectEqualStrings("looped_logsumexp_bfloat16", qs.mlx.stock_logsumexp.kernelName(.bfloat16, 4097).sliceZ());
+    try std.testing.expectEqualStrings("searchsorted_bool__right", qs.mlx.stock_searchsorted.kernelName(.bool_, true).sliceZ());
+    try std.testing.expectEqualStrings("cross_entropy_float32", qs.mlx.stock_cross_entropy.kernelName(.float32).sliceZ());
+    try std.testing.expectEqualStrings("arangeuint8", qs.mlx.stock_arange.kernelName(.uint8).sliceZ());
+    try std.testing.expectEqualStrings("rbits", qs.mlx.stock_random.kernelName(false));
+}
+
 test "stock_kernel (#1369): collapse, 2-D grids and row slices match MLX 0.33.0" {
     const sk = qs.mlx.stock_kernel;
     const strides = struct {

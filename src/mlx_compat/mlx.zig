@@ -37,6 +37,8 @@ pub const stock_arange = @import("stock_arange.zig");
 pub const stock_logsumexp = @import("stock_logsumexp.zig");
 pub const stock_random = @import("stock_random.zig");
 pub const stock_searchsorted = @import("stock_searchsorted.zig");
+pub const stock_binary_two = @import("stock_binary_two.zig");
+pub const stock_cross_entropy = @import("stock_cross_entropy.zig");
 pub const order_window = @import("order_window.zig");
 
 /// The one math order of the `mlx_*` ABI (#562): everything reached from this file runs stock
@@ -12934,18 +12936,30 @@ fn failStockKernel(name: []const u8, e: anyerror) c_int {
     return failErr(std.fmt.bufPrint(&buf, "MLX chose {s}, not available: {s}", .{ name, @errorName(e) }) catch name);
 }
 
-/// Encodes a kernel that writes `layout.data_size` elements in memory order, and returns the array
-/// those elements form in `layout` (stock's `out.set_data(buffer, data_size, strides, flags)`).
-fn encodeInLayout(inputs: []const *ArrayBox, layout: TensorLayout, dt: ext.DType, comptime body: anytype, args: anytype) ext.Error!*ArrayBox {
+/// Encodes a kernel that writes `layout.data_size` elements in memory order to each of `N` outputs,
+/// and returns the arrays those elements form in `layout` (stock's
+/// `out.set_data(buffer, data_size, strides, flags)`).
+fn encodeAllInLayout(comptime N: usize, inputs: []const *ArrayBox, layout: TensorLayout, dt: ext.DType, comptime body: anytype, args: anytype) ext.Error![N]*ArrayBox {
     const shape = layout.shapeSlice();
     const row_major = try ext.Tensor.initContiguous(null, 0, null, shape, dt);
     if (layout.data_size == row_major.elemCount() and std.mem.eql(i64, layout.stridesSlice(), row_major.strides[0..shape.len])) {
-        return encodeOpAlloc1(inputs, .{ .dims = shape, .dt = dt }, body, args);
+        return encodeOpAllocN(N, inputs, @splat(.{ .dims = shape, .dt = dt }), body, args);
     }
     const flat_dims = [_]i32{std.math.cast(i32, layout.data_size) orelse return ext.Error.InvalidShape};
-    const flat = try encodeOpAlloc1(inputs, .{ .dims = &flat_dims, .dt = dt }, body, args);
-    defer flat.release();
-    return (try makeLogicalView(flat.toLogical(), layout)).raw();
+    const flat = try encodeOpAllocN(N, inputs, @splat(.{ .dims = &flat_dims, .dt = dt }), body, args);
+    defer for (flat) |f| f.release();
+    var out: [N]*ArrayBox = undefined;
+    var n: usize = 0;
+    errdefer for (out[0..n]) |o| o.release();
+    for (flat) |f| {
+        out[n] = (try makeLogicalView(f.toLogical(), layout)).raw();
+        n += 1;
+    }
+    return out;
+}
+
+fn encodeInLayout(inputs: []const *ArrayBox, layout: TensorLayout, dt: ext.DType, comptime body: anytype, args: anytype) ext.Error!*ArrayBox {
+    return (try encodeAllInLayout(1, inputs, layout, dt, body, args))[0];
 }
 
 fn rowMajorLayout(shape: []const i32) TensorLayout {
@@ -18427,6 +18441,93 @@ pub fn mlx_searchsorted(res: *mlx_array, sorted_sequence: mlx_array, values: mlx
         v.gpuTensor() catch |e| return failErr(@errorName(e)),
         right,
     }) catch |e| return failStockKernel(stock_searchsorted.kernelName(dt, right).sliceZ(), e);
+    assignResult(res, out);
+    return 0;
+}
+
+/// Stock's `divmod` (mlx/ops.cpp:3449-3462) and `DivMod::eval_gpu` (mlx/backend/metal/binary.cpp).
+pub fn mlx_divmod(res: *mlx_vector_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    const ab_raw = deviceBoxFromArr("divmod", a) orelse return -1;
+    const bb_raw = deviceBoxFromArr("divmod", b) orelse return -1;
+    if (ab_raw.storage == .empty or bb_raw.storage == .empty) return failErr("[divmod] an array handle is empty");
+    const dt = dtype_rules.promote(ab_raw.meta().dtype, bb_raw.meta().dtype);
+    const ab = astypeKeepLayout(ab_raw, dt) catch |e| return failErr(@errorName(e));
+    defer ab.release();
+    const bb = astypeKeepLayout(bb_raw, dt) catch |e| return failErr(@errorName(e));
+    defer bb.release();
+    const bs = broadcastShapes(&.{ ab.meta().shapeSlice(), bb.meta().shapeSlice() }) orelse
+        return failErr("[broadcast_shapes] Shapes cannot be broadcast.");
+    const shape = bs.slice();
+    const al = broadcastLayout(ab.layout(), shape);
+    const bl = broadcastLayout(bb.layout(), shape);
+
+    var outs: [2]*ArrayBox = undefined;
+    if (std.mem.indexOfScalar(i32, shape, 0) != null) {
+        outs[0] = allocOutputBox(shape, dt) catch |e| return failErr(@errorName(e));
+        outs[1] = allocOutputBox(shape, dt) catch |e| {
+            outs[0].release();
+            return failErr(@errorName(e));
+        };
+    } else {
+        const d = stock_binary_two.decideDivMod(
+            dt,
+            shape,
+            .{ .strides = al.strides, .layout = stockLayoutOf(al) },
+            .{ .strides = bl.strides, .layout = stockLayoutOf(bl) },
+        );
+        const out_layout = switch (d.out) {
+            .a => al,
+            .b => bl,
+            .row_major => rowMajorLayout(shape),
+        };
+        const Runner = struct {
+            fn run(ctx: *root.Context, enc: *ext.Encoder, o: []const *ArrayBox, dec: stock_binary_two.Decision, at: ext.Tensor, bt: ext.Tensor, l: TensorLayout) ext.Error!void {
+                return stock_binary_two.encodeDivMod(ctx, enc, dec, at, bt, .{ o[0].outputTensor(), o[1].outputTensor() }, l.shapeSlice(), l.stridesSlice());
+            }
+        };
+        outs = encodeAllInLayout(2, &.{ ab, bb }, out_layout, dt, Runner.run, .{
+            d,
+            ab.gpuTensor() catch |e| return failErr(@errorName(e)),
+            bb.gpuTensor() catch |e| return failErr(@errorName(e)),
+            out_layout,
+        }) catch |e| return failStockKernel(d.name.sliceZ(), e);
+    }
+    defer for (outs) |o| o.release();
+    const vec = mlx_vector_array_new_data(&.{ arrFromBox(outs[0]), arrFromBox(outs[1]) }, 2);
+    if (vec.ctx == null) return failErr("OutOfMemory");
+    if (res.ctx != null) _ = mlx_vector_array_free(res.*);
+    res.* = vec;
+    return 0;
+}
+
+/// Stock's `fast::cross_entropy` (mlx/fast.cpp:190-241) and `CrossEntropy::eval_gpu`
+/// (mlx/backend/metal/cross_entropy.cpp:46-86).
+pub fn mlx_fast_cross_entropy(res: *mlx_array, logits: mlx_array, targets: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    const lb = deviceBoxFromArr("cross_entropy", logits) orelse return -1;
+    const tb = deviceBoxFromArr("cross_entropy", targets) orelse return -1;
+    if (lb.storage == .empty or tb.storage == .empty) return failErr("[cross_entropy] an array handle is empty");
+    if (lb.meta().ndim < 1) return failErr("[cross_entropy] logits must have at least 1 dimension but got input with 0 dimensions.");
+    const rows = lb.meta().shapeSlice()[0 .. lb.meta().ndim - 1];
+    if (!std.mem.eql(i32, tb.meta().shapeSlice(), rows)) return failErr("[cross_entropy] targets shape does not match logits shape with the last axis removed.");
+    if (!isFloatDType(lb.meta().dtype)) return failErr("[cross_entropy] Received unsupported logits type.");
+    if (isFloatDType(tb.meta().dtype) or tb.meta().dtype == .bool_) return failErr("[cross_entropy] targets must be integer class indices.");
+    if (lb.meta().elemCount() == 0) return failErr("[cross_entropy] Received empty array.");
+
+    const in = ensureContiguousBox(lb) catch |e| return failErr(@errorName(e));
+    defer in.release();
+    const t_cast = castBox(tb, .int32) catch |e| return failErr(@errorName(e));
+    defer t_cast.release();
+    const t = ensureContiguousBox(t_cast) catch |e| return failErr(@errorName(e));
+    defer t.release();
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, it: ext.Tensor, tt: ext.Tensor) ext.Error!void {
+            return stock_cross_entropy.encodeCrossEntropy(ctx, enc, it, tt, outs[0].outputTensor());
+        }
+    };
+    const out = encodeOpAlloc1(&.{ in, t }, .{ .dims = rows, .dt = .float32 }, Runner.run, .{
+        in.gpuTensor() catch |e| return failErr(@errorName(e)),
+        t.gpuTensor() catch |e| return failErr(@errorName(e)),
+    }) catch |e| return failStockKernel(stock_cross_entropy.kernelName(in.meta().dtype).sliceZ(), e);
     assignResult(res, out);
     return 0;
 }
