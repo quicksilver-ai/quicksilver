@@ -1097,6 +1097,9 @@ pub const MatmulCall = struct {
     has_c: bool = false,
     alpha: f32 = 1.0,
     beta: f32 = 0.0,
+    /// Direct `steel_matmul` callers (e.g. `sdpa_full_self_attention_blocked`) may pass `m == 1`
+    /// on trailing query tiles without falling back to GEMV (`scaled_dot_product_attention.cpp:168-221`).
+    allow_m1: bool = false,
 };
 
 /// One-pass GEMM: `steel_gemm_fused`, `steel_gemm_fused_nax` and `steel_gemm_thin_nax`.
@@ -1201,7 +1204,8 @@ fn splitKPartitionsNonNax(ratio: i32) i32 {
 
 /// `steel_matmul_axpby` (`matmul.cpp:922-1155`) after the batch axes are collapsed.
 pub fn routeMatmul(call: MatmulCall) MatmulRoute {
-    if (call.m <= 1 or call.n <= 1 or call.k <= 0 or call.batch_size_out <= 0 or call.batch_ndim <= 0) return .invalid;
+    const min_m: i32 = if (call.allow_m1) 1 else 2;
+    if (call.m < min_m or call.n <= 1 or call.k <= 0 or call.batch_size_out <= 0 or call.batch_ndim <= 0) return .invalid;
 
     const use_nax = call.supports_nax and (call.enable_tf32 or call.dtype != .float32);
     const devc = call.arch_size;
@@ -1724,7 +1728,7 @@ const SteelAccumRoute = enum { accum, accum_axpby };
 const SteelAccumDims = struct { m: i32, n: i32, split_k: u32, bias: ?AddMMBias };
 
 fn steelAccumDims(facts: *const op_contract.Facts(SteelAccumArg), d: SteelAccumDims) op_contract.Error!op_contract.Need(SteelAccumArg, SteelAccumDims) {
-    if (d.m <= 1 or d.n <= 1 or d.split_k < 2) return error.InvalidShape;
+    if (d.m < 1 or d.n <= 1 or d.split_k < 2) return error.InvalidShape;
     const c_elems: u64 = if (d.bias) |bias| blk: {
         const cf = facts.get(.c) orelse return error.InvalidShape;
         const single = BatchDims.one;

@@ -5524,8 +5524,18 @@ fn sdpaCoreDims(
     vf: op_contract.ArgFacts,
     of: op_contract.ArgFacts,
 ) op_contract.Error!SdpaValidatedDims {
+    return sdpaCoreDimsMaxD(qf, kf, vf, of, 256);
+}
+
+fn sdpaCoreDimsMaxD(
+    qf: op_contract.ArgFacts,
+    kf: op_contract.ArgFacts,
+    vf: op_contract.ArgFacts,
+    of: op_contract.ArgFacts,
+    max_d: u32,
+) op_contract.Error!SdpaValidatedDims {
     const sd = try op_contract.sdpaDims(qf, kf, vf, of);
-    if (sd.D == 0 or sd.D > 256) return error.InvalidShape;
+    if (sd.D == 0 or sd.D > max_d) return error.InvalidShape;
     if (kf.strides[0] < 0 or kf.strides[1] < 0 or kf.strides[2] < 0) return error.InvalidShape;
     if (vf.strides[0] < 0 or vf.strides[1] < 0 or vf.strides[2] < 0) return error.InvalidShape;
     return .{
@@ -6559,6 +6569,7 @@ fn sdpaWithCaller(
 /// and code standing in for it make (#562, #1302, #1358).
 pub const SdpaMlxBf16Kernel = union(enum) {
     unfused,
+    blocked_d512,
     split_nax: mlx_nax_sdpa.SplitNaxBlocks,
     two_pass: u32,
     vector,
@@ -6918,35 +6929,40 @@ fn recordUnavailableSdpaChoice(choice: StockSdpaChoice, fallback: ?SdpaMlxBf16Ke
     return .{ .unavailable = .{ .mlx_choice = choice, .fallback = fallback } };
 }
 
-/// Maps Stock MLX v0.33.0's pure decision (`stockSdpaChoice`) to Quicksilver's available
-/// BF16 SDPA kernels without altering MLX's recorded choice (#562, #1302, #1358).
-pub fn sdpaMlxBf16Map(
+/// Single dtype-aware owner mapping Stock MLX v0.33.0's pure `StockSdpaChoice` to Quicksilver's
+/// currently available SDPA kernels without altering MLX's recorded choice (#562, #1302, #1358, #1395).
+/// Every unavailable Stock MLX choice across all dtypes (`bfloat16`, `float16`, `float32`) is
+/// recorded in `sdpaStockUnavailableCount`.
+pub fn sdpaMlxMap(
     info: device.DeviceInfo,
-    B: u32,
-    HQ: u32,
-    HKV: u32,
-    SQ: u32,
-    SK: u32,
-    D: u32,
+    shape: StockSdpaShape,
     is_causal: bool,
     has_mask_arr: bool,
     force_fused: bool,
 ) ?SdpaMlxBf16MapResult {
+    const B = shape.B;
+    const HQ = shape.H;
+    const HKV = shape.kvH;
+    const SQ = shape.qL;
+    const SK = shape.kL;
+    const D = shape.D;
     if (B == 0 or HQ == 0 or HKV == 0 or SQ == 0 or SK == 0 or D == 0 or (HQ % HKV) != 0) return null;
 
-    const shape: StockSdpaShape = .{
-        .B = B,
-        .H = HQ,
-        .kvH = HKV,
-        .qL = SQ,
-        .kL = SK,
-        .D = D,
-        .V_D = D,
-        .dtype = .bfloat16,
-    };
     const has_mask = is_causal or has_mask_arr;
     const choice = stockSdpaChoice(info, shape, has_mask, has_mask_arr, is_causal, false, -1, false, force_fused, false);
     if (info.backend != .metal and choice != .unfused) return null;
+
+    if (shape.dtype != .bfloat16) {
+        return switch (choice) {
+            .unfused => .{ .available = .unfused },
+            .full_blocked_d512 => if (shape.dtype == .float16)
+                .{ .available = .blocked_d512 }
+            else
+                recordUnavailableSdpaChoice(.full_blocked_d512, .unfused),
+            else => recordUnavailableSdpaChoice(choice, .unfused),
+        };
+    }
+
     const gqa_factor: u32 = HQ / HKV;
     const devc = mlx_nax_sdpa.stockArchChar(info);
     const vector_fallback: SdpaMlxBf16Kernel = if (mlx_nax_sdpa.stockShouldUseSdpa2Pass(devc, HQ, HKV, SQ, SK, -1, is_causal))
@@ -6965,14 +6981,14 @@ pub fn sdpaMlxBf16Map(
         else
             recordUnavailableSdpaChoice(.split_nax, split_fallback),
         .split_metal => recordUnavailableSdpaChoice(.split_metal, split_fallback),
-        .vector_2pass => if (!has_mask_arr)
+        .vector_2pass => if (!has_mask_arr and D <= 256)
             .{ .available = .{ .two_pass = mlx_nax_sdpa.stockSdpa2PassBlocks(devc, gqa_factor, SQ, SK, -1, is_causal) } }
         else
-            recordUnavailableSdpaChoice(.vector_2pass, null),
-        .vector => if (!has_mask_arr)
+            recordUnavailableSdpaChoice(.vector_2pass, if (has_mask_arr) null else .unfused),
+        .vector => if (!has_mask_arr and D <= 256)
             .{ .available = .vector }
         else
-            recordUnavailableSdpaChoice(.vector, null),
+            recordUnavailableSdpaChoice(.vector, if (has_mask_arr) null else .unfused),
         .full_nax => blk_fn: {
             if (is_causal and !has_mask_arr and SQ > SK) {
                 break :blk_fn recordUnavailableSdpaChoice(.full_nax, .generic);
@@ -6984,13 +7000,53 @@ pub fn sdpaMlxBf16Map(
         },
         .full_nax_pad96 => recordUnavailableSdpaChoice(.full_nax_pad96, if (has_mask_arr) null else .generic),
         .full_steel => recordUnavailableSdpaChoice(.full_steel, if (has_mask_arr) null else .generic),
-        .full_blocked_d512 => recordUnavailableSdpaChoice(.full_blocked_d512, .unfused),
+        .full_blocked_d512 => .{ .available = .blocked_d512 },
     };
 }
 
+/// Single dtype-aware SDPA kernel selector delegating to `sdpaMlxMap` (#1395).
+pub fn sdpaMlxKernel(
+    info: device.DeviceInfo,
+    shape: StockSdpaShape,
+    is_causal: bool,
+    has_mask_arr: bool,
+    force_fused: bool,
+) ?SdpaMlxBf16Kernel {
+    const mapped = sdpaMlxMap(info, shape, is_causal, has_mask_arr, force_fused) orelse return null;
+    return switch (mapped) {
+        .available => |k| k,
+        .unavailable => |u| u.fallback,
+    };
+}
+
+/// Maps Stock MLX v0.33.0's pure decision (`stockSdpaChoice`) to Quicksilver's available
+/// BF16 SDPA kernels without altering MLX's recorded choice (#562, #1302, #1358).
+pub fn sdpaMlxBf16Map(
+    info: device.DeviceInfo,
+    B: u32,
+    HQ: u32,
+    HKV: u32,
+    SQ: u32,
+    SK: u32,
+    D: u32,
+    is_causal: bool,
+    has_mask_arr: bool,
+    force_fused: bool,
+) ?SdpaMlxBf16MapResult {
+    return sdpaMlxMap(info, .{
+        .B = B,
+        .H = HQ,
+        .kvH = HKV,
+        .qL = SQ,
+        .kL = SK,
+        .D = D,
+        .V_D = D,
+        .dtype = .bfloat16,
+    }, is_causal, has_mask_arr, force_fused);
+}
+
 /// Single owner of bf16 `mlx_fast_scaled_dot_product_attention` kernel choice (non-windowed, no sinks).
-/// Delegates to `sdpaMlxBf16Map` (which runs MLX v0.33.0's 1-to-1 `use_split` / `has_fused_kernel` /
-/// `use_fallback` decision first and maps to available kernels as a separate step).
+/// Delegates to `sdpaMlxBf16Map` (which delegates to `sdpaMlxMap`).
 pub fn sdpaMlxBf16Kernel(
     info: device.DeviceInfo,
     B: u32,
@@ -7040,7 +7096,7 @@ pub fn sdpaMlxBf16Scratch(kernel: SdpaMlxBf16Kernel, B: u32, HQ: u32, SQ: u32, D
             const stats: SdpaMlxBf16ScratchSpec = .{ .dims = .{ bh, sq, n, 0, 0 }, .ndim = 3 };
             break :blk .{ .{ .dims = .{ bh, sq, n, d, 0 }, .ndim = 4, .dtype = .bfloat16 }, stats, stats };
         },
-        .vector, .full_nax, .full_nax_stock, .generic, .unfused => null,
+        .vector, .full_nax, .full_nax_stock, .generic, .unfused, .blocked_d512 => null,
     };
 }
 
@@ -7056,7 +7112,7 @@ pub const SdpaMlxBf16Route = enum(u8) {
 fn sdpaMlxBf16Route(dev: Device, kernel: SdpaMlxBf16Kernel) Error!SdpaMlxBf16Route {
     if (dev.vt.kind != .metal) return Error.UnsupportedOperation;
     return switch (kernel) {
-        .unfused => Error.UnsupportedOperation,
+        .unfused, .blocked_d512 => Error.UnsupportedOperation,
         .split_nax => .metal_split_nax,
         .two_pass => .metal_two_pass,
         .vector => .metal_vector,
@@ -7074,7 +7130,7 @@ fn sdpaMlxBf16Dims(
     const kf = facts.get(.k) orelse return error.InvalidShape;
     const vf = facts.get(.v) orelse return error.InvalidShape;
     const of = facts.get(.out) orelse return error.InvalidShape;
-    const dims = try sdpaCoreDims(qf, kf, vf, of);
+    const dims = try sdpaCoreDimsMaxD(qf, kf, vf, of, 512);
     return .{
         .dims = dims,
         .elems = .init(.{
@@ -7190,6 +7246,8 @@ pub const sdpa_mlx_bf16_contract: op_contract.OpContract(
             "steel_attention_nax_bfloat16_bq64_bk32_bd128_wm4_wn1_maskbfloat16",
             "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbool",
             "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbfloat16",
+            "steel_attention_dsplit_bfloat16_bq32_bk32_bd512_wm2_wn4_maskbool",
+            "steel_attention_dsplit_bfloat16_bq32_bk32_bd512_wm2_wn4_maskbfloat16",
         },
         .metal_generic = &.{"qs_dense_sdpa_mlx_bf16"},
     }),
@@ -7262,6 +7320,7 @@ fn sdpaMlxBf16WithCaller(
     });
     const val = try op_contract.validate(&sdpa_mlx_bf16_contract, r, &facts, {});
     const sd = val.dims.sdpa;
+    if (val.route != .metal_full_nax_stock and sd.D > 256) return Error.InvalidShape;
     const causal_offset: u32 = if (is_causal and sd.SK >= sd.SQ) sd.SK - sd.SQ else 0;
     if (mask_opt != null and val.route != .metal_full_nax_stock) return Error.UnsupportedOperation;
     switch (val.route) {
