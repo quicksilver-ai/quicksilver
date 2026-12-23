@@ -2698,6 +2698,31 @@ static void f_conv1d_dw_k4(const row *r) {
     RUN(mlx_conv1d(&y,x,w,1,0,r->param,c,s));
     release(x); release(w);
 }
+// Stock MLX 0.33.0 conv_1D_gpu branch matrix (`conv.cpp:1395-1597`): param selects one route/shape config.
+static void f_conv1d_spec(const row *r) {
+    int c=r->dims[2];
+    int o=c, kw=4, st=1, pad=0, dil=1, g=c;
+    switch (r->param) {
+        case 0: o=c;  kw=4;  st=1; pad=0;  dil=1; g=c; break; // depthwise_1d (unpadded)
+        case 1: o=c;  kw=5;  st=1; pad=2;  dil=1; g=c; break; // depthwise_1d (padded, K <= L_out)
+        case 2: o=c;  kw=5;  st=2; pad=1;  dil=1; g=c; break; // depthwise_2d (stride=2, K<=7, C%8==0)
+        case 3: o=c;  kw=5;  st=1; pad=2;  dil=1; g=c; break; // depthwise_2d (K > L_out boundary)
+        case 4: o=32; kw=4;  st=1; pad=1;  dil=1; g=1; break; // implicit_2d aligned small filter
+        case 5: o=32; kw=17; st=1; pad=0;  dil=1; g=1; break; // implicit_2d aligned large filter (wS[0]>16)
+        case 6: o=4;  kw=3;  st=2; pad=1;  dil=2; g=2; break; // implicit_2d grouped small channel (C_per_g=3)
+        case 7: o=16; kw=9;  st=1; pad=4;  dil=1; g=1; break; // pad_in_channels_2d (C=8, N*L_out>=256, K>=9)
+        case 8: o=16; kw=5;  st=1; pad=2;  dil=1; g=1; break; // implicit_2d_general (C=8, N*L_out>=256, K<9)
+        case 9: o=16; kw=3;  st=1; pad=0;  dil=1; g=1; break; // explicit_nd2 (C=8, N*L_out<256)
+        case 10: o=7; kw=3;  st=1; pad=1;  dil=1; g=1; break; // explicit_nd1 (unaligned C=5, O=7)
+        case 11: o=21; kw=3; st=1; pad=1;  dil=1; g=3; break; // explicit_group_nd1 (groups=3, C=15, O=21)
+        case 12: o=c; kw=3;  st=1; pad=-2; dil=1; g=c; break; // negative padding (slices input)
+        case 13: o=1; kw=3;  st=1; pad=0;  dil=1; g=1; break; // explicit_nd1 unit M=1, N=1
+        default: exit(2);
+    }
+    mlx_array x=signed_in(r,0),w=make_with(r->dt,(int[]){o,kw,c/g},3,r->seeds[1],signed_value);
+    RUN(mlx_conv1d(&y,x,w,st,pad,dil,g,s));
+    release(x); release(w);
+}
 // argpartition on the last axis with kth = -param (the top param entries end the row).
 static void f_argpartition_last(const row *r) {
     mlx_array x=signed_in(r,0);
