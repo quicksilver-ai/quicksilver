@@ -816,8 +816,8 @@ rules = {
         ("qs_cum_axis_bf16", {"qnan": 1, "max_fp": 4}),
     ],
     "qs_ops_norm_reduce.qk.hpp": [
-        ("qs_reduce_axis_small_bf16", {"qnan": 2, "max_fp": 1}),
-        ("qs_reduce_axis_bf16", {"qnan": 2, "max_fp": 3}),
+        ("qs_reduce_axis_small_minmax_bf16", {"qnan": 2, "max_fp": 0}),
+        ("qs_reduce_axis_minmax_bf16", {"qnan": 2, "max_fp": 0}),
     ],
 }[src]
 for name, req in rules:

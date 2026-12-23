@@ -3730,8 +3730,8 @@ pub const elemwise_bf16_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal_v8 = &.{"qs_elemwise_bf16_v8"},
-        .metal_scalar = &.{"qs_elemwise_bf16"},
+        .metal_v8 = &.{ "qs_elemwise_bf16_v8", "qs_elemwise_gate_mul_bf16_v8" },
+        .metal_scalar = &.{ "qs_elemwise_bf16", "qs_elemwise_gate_mul_bf16" },
     }),
     .dims = elemwiseBf16Dims,
 };
@@ -3767,7 +3767,9 @@ fn dispatchElemwiseBf16Metal(
 ) Error!void {
     if (v.dims.count == 0) return;
     const params: QsElemParams = .{ .count = v.dims.count, .op = op_code, .val_f = 0, .val_u = 0 };
-    const pso = try getGroupOpsLayoutPso(dev, cache, elemwise_bf16_contract.kernels.get(v.route)[0], caller);
+    const ks = elemwise_bf16_contract.kernels.get(v.route);
+    const fn_name = if (op_code == 2) ks[1] else ks[0];
+    const pso = try getGroupOpsLayoutPso(dev, cache, fn_name, caller);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a, 0);
@@ -3942,8 +3944,8 @@ pub const elemwise_broadcast_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .fast_bf16 = &.{ "qs_elemwise_bf16_v8", "qs_elemwise_bf16" },
-        .bcast_bf16 = &.{"qs_elemwise_bcast_bf16"},
+        .fast_bf16 = &.{ "qs_elemwise_bf16_v8", "qs_elemwise_bf16", "qs_elemwise_gate_mul_bf16_v8", "qs_elemwise_gate_mul_bf16" },
+        .bcast_bf16 = &.{ "qs_elemwise_bcast_bf16", "qs_elemwise_bcast_gate_mul_bf16" },
         .bcast_f32 = &.{"qs_elemwise_bcast_f32"},
     }),
     .dims = elemwiseBroadcastDims,
@@ -4011,7 +4013,9 @@ fn dispatchElemwiseBroadcastMetal(
         .a_strides = v.dims.a_strides,
         .b_strides = v.dims.b_strides,
     };
-    const pso = try getGroupOpsLayoutPso(dev, cache, elemwise_broadcast_contract.kernels.get(v.route)[0], .native);
+    const ks = elemwise_broadcast_contract.kernels.get(v.route);
+    const fn_name = if (v.route == .bcast_bf16 and op == .silu_mul) ks[1] else ks[0];
+    const pso = try getGroupOpsLayoutPso(dev, cache, fn_name, .native);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a, 0);
@@ -7637,8 +7641,8 @@ pub const reduce_axis_contract: op_contract.OpContract(
     .kernels = .init(.{
         .mlx_small_bf16 = &.{"qs_reduce_axis_mlx_small_bf16"},
         .mlx_row_bf16 = &.{"qs_reduce_axis_mlx_row_bf16"},
-        .small = &.{ "qs_reduce_axis_small_bf16", "qs_reduce_axis_small_bf16_to_f32", "qs_reduce_axis_small_f32", "qs_reduce_axis_small_i32" },
-        .tree = &.{ "qs_reduce_axis_bf16", "qs_reduce_axis_bf16_to_f32", "qs_reduce_axis_f32", "qs_reduce_axis_i32" },
+        .small = &.{ "qs_reduce_axis_small_bf16", "qs_reduce_axis_small_minmax_bf16", "qs_reduce_axis_small_bf16_to_f32", "qs_reduce_axis_small_f32", "qs_reduce_axis_small_i32" },
+        .tree = &.{ "qs_reduce_axis_bf16", "qs_reduce_axis_minmax_bf16", "qs_reduce_axis_bf16_to_f32", "qs_reduce_axis_f32", "qs_reduce_axis_i32" },
         .mlx_col_bf16 = &.{"qs_reduce_axis_mlx_col_bf16"},
         .mlx_small_f32 = &.{"qs_reduce_axis_mlx_small_f32"},
         .mlx_col_f32 = &.{"qs_reduce_axis_mlx_col_f32"},
@@ -8105,8 +8109,12 @@ fn dispatchReduceAxisMetal(
         },
         .small, .tree => {
             const small = v.route == .small;
+            const is_minmax = (op == .max or op == .min);
             const fn_name: [:0]const u8 = if (src.dtype == .bfloat16 and dst.dtype == .bfloat16)
-                (if (small) "qs_reduce_axis_small_bf16" else "qs_reduce_axis_bf16")
+                (if (is_minmax)
+                    (if (small) "qs_reduce_axis_small_minmax_bf16" else "qs_reduce_axis_minmax_bf16")
+                else
+                    (if (small) "qs_reduce_axis_small_bf16" else "qs_reduce_axis_bf16"))
             else if (src.dtype == .bfloat16 and dst.dtype == .float32)
                 (if (small) "qs_reduce_axis_small_bf16_to_f32" else "qs_reduce_axis_bf16_to_f32")
             else if (src.dtype == .float32 and dst.dtype == .float32)

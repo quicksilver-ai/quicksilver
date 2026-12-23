@@ -2,9 +2,9 @@
 
 //! `quickbatch` — Production Continuous Batching Scheduler & Slot Pool.
 //!
-//! Standalone serving scheduler package with zero GPU/runtime dependencies and a pinned C ABI v3
+//! Standalone serving scheduler package with zero GPU/runtime dependencies and a pinned C ABI v4
 //! (`include/quickbatch.h`) backed by `qslifecycle` (`Handle` / `SlotTable`), `quickcache`
-//! (`RadixPrefixCache` / `restorePoint` / `StateKinds`), and `cabi_error`:
+//! (`Ledger` / `RadixPrefixCache` / `restorePoint` / `StateKinds`), and `cabi_error`:
 //! - `slot_pool`: strict `free -> prefilling -> decoding -> finishing -> free` slot lifecycle
 //!   backed by generation-tagged `Handle`s (`SlotTable(Slot)`), ref-counted physical KV page
 //!   allocator, SSM/GDN checkpoint rollback, and O(1) active-slot compaction for `B=1..64`.
@@ -13,7 +13,7 @@
 //!   chunked prefill + decode interleaving, handle-checked commits, and zero-allocation `B=1..64`
 //!   `StepPlan` formation.
 //! - `c_abi`: pinned `extern struct` + `callconv(.c)` exports (`qb_last_error`, `qb_version`,
-//!   `qb_radix_*`, `qb_slot_*`, `qb_scheduler_*`).
+//!   `qb_ledger_*`, `qb_radix_*`, `qb_slot_*`, `qb_scheduler_*`).
 
 const lifecycle = @import("qslifecycle");
 

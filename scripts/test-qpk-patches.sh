@@ -52,6 +52,21 @@ grep -qx refreshed "$file"
 test -f "$overlay"
 "$qpk" install demo
 cmp upstream/src/value.txt "$file"
+# #1397: re-running `qpk patch edit` re-registers the kept file without overwriting user edits,
+# while still refusing a symlink placed at the patch path.
+"$qpk" patch edit demo src/value.txt
+grep -qx refreshed "$overlay"
+"$qpk" patch list demo 2>&1 | grep -F "$overlay"
+"$qpk" install demo
+grep -qx refreshed "$file"
+"$qpk" verify
+"$qpk" patch remove demo "$overlay"
+rm -f "$overlay"
+ln -s ../../../upstream/src/value.txt "$overlay"
+reject "$qpk" patch edit demo src/value.txt
+unlink "$overlay"
+"$qpk" install demo
+cmp upstream/src/value.txt "$file"
 cat > fix.patch <<'PATCH'
 --- a/src/value.txt
 +++ b/src/value.txt
