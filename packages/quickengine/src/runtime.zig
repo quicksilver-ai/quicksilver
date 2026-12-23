@@ -522,6 +522,7 @@ pub const EngineRuntime = struct {
     prefill_chunk_size: u32 = 1,
     max_draft_tokens: u32 = 0,
     embedding_dims: u32 = 0,
+    memory_budget: u64 = 0,
 
     eos_owned: []u32 = &.{},
     name_buf: [64]u8 = undefined,
@@ -643,6 +644,17 @@ pub const EngineRuntime = struct {
             return;
         }
 
+        // Enforce Open.memory_budget against post-load active bytes (#1028).
+        if (o.memory_budget > 0) {
+            var post_open_mem: abi.Memory = .{};
+            self.vtable.memory_stats(model_handle, &post_open_mem);
+            if (post_open_mem.active > o.memory_budget) {
+                self.vtable.close(model_handle);
+                self.finishOpenHandshake(handshake, false, abi.Verdict.refuse(.failed, "model active memory exceeds memory_budget"));
+                return;
+            }
+        }
+
         const ctx_win: u32 = if (m_info.context_window > 0)
             m_info.context_window
         else if (o.context > 0)
@@ -691,6 +703,7 @@ pub const EngineRuntime = struct {
         self.prefill_chunk_size = chunk_sz;
         self.max_draft_tokens = draft_cap;
         self.embedding_dims = m_info.embedding_dims;
+        self.memory_budget = o.memory_budget;
         self.eos_owned = eos_owned;
         self.inbox.max_waiting = @max(eff_conc * 4, 16);
 

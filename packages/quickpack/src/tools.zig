@@ -79,8 +79,10 @@ pub const Purpose = enum {
     zip_extract,
     copy_fs,
     build_dep,
+    build_dep_argv,
     zig_build_runtime,
     runner_script,
+    runner_argv,
 };
 
 pub const EnvPolicy = enum {
@@ -221,6 +223,15 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
         .stdout_mode = .discard,
         .deadline_ms = null,
     },
+    .build_dep_argv = .{
+        .tool = "",
+        .env_policy = .build,
+        .uses_hf_secret = false,
+        .inherit_stdio = true,
+        .isolate_process_group = true,
+        .stdout_mode = .discard,
+        .deadline_ms = null,
+    },
     .zig_build_runtime = .{
         .tool = "zig",
         .env_policy = .build,
@@ -229,10 +240,20 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
         .stdout_mode = .discard,
         .deadline_ms = null,
     },
-    // The one row that takes a caller-built env map (`Args.script_env`), because `qpk run`
-    // passes the user's environment plus qpk's exports. `runner.zig` is the sole caller.
+    // The rows that take a caller-built env map (`Args.script_env`), because `qpk run` / `qpk build`
+    // pass the user's environment plus qpk's exports. `runner.zig` is the sole caller.
     .runner_script = .{
         .tool = "/bin/sh",
+        .env_policy = .script,
+        .uses_hf_secret = false,
+        .inherit_stdin = true,
+        .inherit_stdio = true,
+        .return_nonzero_status = true,
+        .stdout_mode = .discard,
+        .deadline_ms = null,
+    },
+    .runner_argv = .{
+        .tool = "",
         .env_policy = .script,
         .uses_hf_secret = false,
         .inherit_stdin = true,
@@ -359,6 +380,8 @@ pub const Args = struct {
     copy_dst: ?[]const u8 = null,
     /// Shell command string (`build_dep`, `runner_script`).
     build_cmd: ?[]const u8 = null,
+    /// Direct executable + arguments vector (`build_dep_argv`, `runner_argv`; zero shell).
+    build_argv: []const []const u8 = &.{},
     /// Zig CLI arguments (`zig_build_runtime`).
     zig_args: []const []const u8 = &.{},
     /// Scratch HOME/TMPDIR/ZIG_LOCAL_CACHE_DIR root path (`build_dep`, `zig_build_runtime`).
@@ -367,7 +390,7 @@ pub const Args = struct {
     zig_global_cache_dir: ?[]const u8 = null,
     /// Overlay + recipe extra environment pairs (`build_dep`, `zig_build_runtime`).
     extra_env: []const ExtraEnvPair = &.{},
-    /// Caller-built environment map, permitted ONLY for `.runner_script` (`runner.zig`).
+    /// Caller-built environment map, permitted ONLY for `.runner_script` / `.runner_argv` (`runner.zig`).
     script_env: ?*const std.process.Environ.Map = null,
     /// Test-only deadline override (ignored in non-test builds).
     test_deadline_ms: ?u64 = null,
@@ -909,7 +932,7 @@ fn terminateChildGroupAndExit(
     };
     std.posix.sigaction(sig, &dfl, null);
     _ = std.c.pthread_kill(std.c.pthread_self(), sig);
-    std.process.exit(@intCast(128 + @intFromEnum(sig)));
+    std.process.exit(@intCast(128 + @backingInt(sig)));
 }
 
 fn killProcessGroupAndDrain(pgid: std.posix.pid_t) void {
@@ -1436,7 +1459,24 @@ pub fn openBatch(allocator: Allocator, io: std.Io, comptime purpose: Purpose, ar
     var child_env = try buildChildEnv(allocator, spec, args);
     defer child_env.deinit();
 
-    const exe_path = try resolveExecutableAlloc(allocator, spec.tool, child_env.get("PATH") orelse "/usr/bin:/bin");
+    const effective_tool = switch (purpose) {
+        .build_dep_argv, .runner_argv => blk_t: {
+            if (args.build_argv.len == 0 or args.build_argv[0].len == 0) return Error.IoFailed;
+            break :blk_t args.build_argv[0];
+        },
+        else => spec.tool,
+    };
+    const exe_path = blk_exe: {
+        if (std.mem.indexOfScalar(u8, effective_tool, '/') != null and !std.fs.path.isAbsolute(effective_tool)) {
+            if (args.cwd == .path) {
+                const rel_check = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ args.cwd.path, effective_tool });
+                defer allocator.free(rel_check);
+                if (!fsopen.isExecutableFile(allocator, rel_check)) return Error.ToolNotFound;
+                break :blk_exe try allocator.dupe(u8, effective_tool);
+            }
+        }
+        break :blk_exe try resolveExecutableAlloc(allocator, effective_tool, child_env.get("PATH") orelse "/usr/bin:/bin");
+    };
     defer allocator.free(exe_path);
 
     var argv: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -1487,7 +1527,24 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
     var child_env = try buildChildEnv(allocator, spec, args);
     defer child_env.deinit();
 
-    const exe_path = try resolveExecutableAlloc(allocator, spec.tool, child_env.get("PATH") orelse "/usr/bin:/bin");
+    const effective_tool = switch (purpose) {
+        .build_dep_argv, .runner_argv => blk_t: {
+            if (args.build_argv.len == 0 or args.build_argv[0].len == 0) return Error.IoFailed;
+            break :blk_t args.build_argv[0];
+        },
+        else => spec.tool,
+    };
+    const exe_path = blk_exe: {
+        if (std.mem.indexOfScalar(u8, effective_tool, '/') != null and !std.fs.path.isAbsolute(effective_tool)) {
+            if (args.cwd == .path) {
+                const rel_check = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ args.cwd.path, effective_tool });
+                defer allocator.free(rel_check);
+                if (!fsopen.isExecutableFile(allocator, rel_check)) return Error.ToolNotFound;
+                break :blk_exe try allocator.dupe(u8, effective_tool);
+            }
+        }
+        break :blk_exe try resolveExecutableAlloc(allocator, effective_tool, child_env.get("PATH") orelse "/usr/bin:/bin");
+    };
     defer allocator.free(exe_path);
 
     var argv: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -1600,9 +1657,10 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
             const cmd = args.build_cmd orelse return Error.IoFailed;
             try argv.appendSlice(allocator, &.{ "-c", cmd });
         },
-        .zig_build_runtime => {
-            if (args.zig_args.len == 0) return Error.IoFailed;
-            try argv.appendSlice(allocator, args.zig_args);
+        .zig_build_runtime, .build_dep_argv, .runner_argv => {
+            const tail = if (purpose == .zig_build_runtime) args.zig_args else args.build_argv[1..];
+            if (purpose == .zig_build_runtime and tail.len == 0) return Error.IoFailed;
+            try argv.appendSlice(allocator, tail);
         },
     }
 
@@ -1620,7 +1678,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
     return spawnAndRun(
         allocator,
         io,
-        spec.tool,
+        effective_tool,
         argv.items,
         args.cwd,
         &child_env,
@@ -1628,7 +1686,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
         spec.inherit_stdin,
         spec.inherit_stdio,
         spec.return_nonzero_status,
-        purpose == .runner_script,
+        purpose == .runner_script or purpose == .runner_argv,
         spec.isolate_process_group,
         effective_stdout_mode,
         effective_max_entries,

@@ -139,7 +139,32 @@ pub const SchedulerConfig = extern struct {
     state_kinds: StateKinds,
     /// Pinned C ABI version (populated by `qb_scheduler_config_default` and checked once in `c_abi.zig`).
     abi_version: u32 = 0,
+
+    /// Narrow `memory_budget_bytes` to the post-weight remaining budget (`#1028`):
+    /// `remaining = total_budget_bytes -| (weight_bytes +| fixed_scratch_bytes)`.
+    /// No-op when `total_budget_bytes == 0`. Narrow-only if `self.memory_budget_bytes > 0`.
+    pub fn withPostWeightBudget(
+        self: SchedulerConfig,
+        total_budget_bytes: u64,
+        weight_bytes: u64,
+        fixed_scratch_bytes: u64,
+    ) SchedulerConfig {
+        if (total_budget_bytes == 0) return self;
+        const remaining = postWeightMemoryBudget(total_budget_bytes, weight_bytes, fixed_scratch_bytes);
+        var next = self;
+        next.memory_budget_bytes = if (self.memory_budget_bytes > 0)
+            @min(self.memory_budget_bytes, remaining)
+        else
+            remaining;
+        return next;
+    }
 };
+
+/// Single-owner post-weight KV/transient budget helper (`#1028`):
+/// `total_budget_bytes -| (weight_bytes +| fixed_scratch_bytes)`.
+pub fn postWeightMemoryBudget(total_budget_bytes: u64, weight_bytes: u64, fixed_scratch_bytes: u64) u64 {
+    return total_budget_bytes -| (weight_bytes +| fixed_scratch_bytes);
+}
 
 pub const SubmitRequest = struct {
     request_id: u64,

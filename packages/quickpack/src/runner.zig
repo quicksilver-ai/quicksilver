@@ -10,6 +10,7 @@
 //! - `QPK_ENTRY_<UPPER_NAME>_LIB` and `QPK_ENTRY_<UPPER_NAME>_SYMBOL` for every installed dependency matching the active endpoint with a resolvable entrypoint!
 
 const std = @import("std");
+const fsopen = @import("fsopen");
 const declaration = @import("declaration.zig");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
@@ -59,6 +60,31 @@ fn runShellCommand(
     });
     defer res.deinit(allocator);
     return tools.statusToExitCode(res.status);
+}
+
+fn runBuildCommand(
+    allocator: Allocator,
+    io: std.Io,
+    cmd: manifest.BuildCommandView,
+    extra_args: []const []const u8,
+    env_map: anytype,
+) !u8 {
+    switch (cmd) {
+        .shell => |s| return runShellCommand(allocator, io, s, extra_args, env_map),
+        .exec => |base_args| {
+            var full_args: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer full_args.deinit(allocator);
+            try full_args.ensureTotalCapacity(allocator, base_args.len + extra_args.len);
+            full_args.appendSliceAssumeCapacity(base_args);
+            full_args.appendSliceAssumeCapacity(extra_args);
+            var res = try tools.run(allocator, io, .runner_argv, .{
+                .build_argv = full_args.items,
+                .script_env = env_map,
+            });
+            defer res.deinit(allocator);
+            return tools.statusToExitCode(res.status);
+        },
+    }
 }
 
 /// Typed environment values resolved once at CLI startup via `qsenv` and forwarded to `runner`.
@@ -111,6 +137,33 @@ pub fn runScriptWithDeclaration(
     );
 }
 
+const ScriptEnvMap = @typeInfo(@typeInfo(@FieldType(tools.Args, "script_env")).optional.child).pointer.child;
+
+/// Runs local `qpk build` with a pre-resolved `TargetContext` (#1274), sharing the exact
+/// `manifest.resolveBuildCommand` owner, `.quickpack` / `QPK_*` env injection, lockfile check,
+/// and `prebuild` / `postbuild` hooks with `qpk run build`.
+pub fn runBuildWithDeclaration(
+    allocator: Allocator,
+    io: std.Io,
+    base_env: *const ScriptEnvMap,
+    run_env: RunEnv,
+    m_opt: ?*manifest.Manifest,
+    extra_args: []const []const u8,
+    tc: *const target_context.TargetContext,
+) !u8 {
+    return runScriptImpl(
+        allocator,
+        io,
+        base_env,
+        run_env,
+        if (m_opt) |m| m else null,
+        "build",
+        extra_args,
+        tc,
+        if (m_opt) |m| .{ .manifest = m } else null,
+    );
+}
+
 /// Runs `script_name` with optional explicit endpoint/device overrides injected into
 /// the child process environment.
 pub fn runScriptWithOverrides(
@@ -144,13 +197,33 @@ fn runScriptImpl(
     io: std.Io,
     base_env: *const std.process.Environ.Map,
     run_env: RunEnv,
-    m: *const manifest.Manifest,
+    m_opt: ?*const manifest.Manifest,
     script_name: []const u8,
     extra_args: []const []const u8,
     tc: *const target_context.TargetContext,
     lock_check: ?LockCheck,
 ) !u8 {
-    const main_cmd = m.findScript(script_name) orelse return error.ScriptNotFound;
+    const is_build = std.mem.eql(u8, script_name, "build");
+    const triple = tc.triple();
+    const main_cmd: manifest.BuildCommandView = if (is_build) blk_b: {
+        const has_build_zig = (try fsopen.statOptional(
+            allocator,
+            fsopen.CWD,
+            "build.zig",
+            .{ .source = .project, .max_bytes = 0 },
+            .file,
+        )) != null;
+        break :blk_b manifest.resolveBuildCommand(.{
+            .mode = .local,
+            .pkg = m_opt,
+            .endpoint = triple.backend,
+            .target_os = triple.os,
+            .has_build_zig = has_build_zig,
+        }) orelse return error.NoBuildDefined;
+    } else blk_s: {
+        const m = m_opt orelse return error.ScriptNotFound;
+        break :blk_s .{ .shell = m.findScript(script_name) orelse return error.ScriptNotFound };
+    };
 
     // Recover any interrupted journal before reading the active store.
     var gen = try fetcher.openGeneration(allocator, io);
@@ -213,7 +286,6 @@ fn runScriptImpl(
     defer allocator.free(new_path);
     try env.put("PATH", new_path);
 
-    const triple = tc.triple();
     const active_endpoint = triple.backend;
     try env.put(declaration.OUTPUT_ENDPOINT_VAR, active_endpoint);
 
@@ -248,7 +320,8 @@ fn runScriptImpl(
             return error.IoFailed;
         },
     };
-    for (m.deps.items) |*d| {
+    const deps_slice: []const manifest.DepSpec = if (m_opt) |m| m.deps.items else &.{};
+    for (deps_slice) |*d| {
         // Dependencies excluded by `endpoints:` are not installed for this backend,
         // so their env vars and entrypoints must not be exported either.
         if (!d.matchesEndpoint(active_endpoint)) continue;
@@ -364,24 +437,74 @@ fn runScriptImpl(
     // Run optional `pre<script>` hook.
     const pre_name = try std.fmt.allocPrint(allocator, "pre{s}", .{script_name});
     defer allocator.free(pre_name);
-    if (m.findScript(pre_name)) |pre_cmd| {
-        std.debug.print("qpk> [{s}] {s}\n", .{ pre_name, pre_cmd });
-        const pre_rc = try runShellCommand(allocator, io, pre_cmd, &.{}, &env);
-        if (pre_rc != 0) return pre_rc;
+    if (m_opt) |m| {
+        if (m.findScript(pre_name)) |pre_cmd| {
+            std.debug.print("qpk> [{s}] {s}\n", .{ pre_name, pre_cmd });
+            const pre_rc = try runShellCommand(allocator, io, pre_cmd, &.{}, &env);
+            if (pre_rc != 0) return pre_rc;
+        }
     }
 
-    std.debug.print("qpk> [{s}] {s}\n", .{ script_name, main_cmd });
-    const rc = try runShellCommand(allocator, io, main_cmd, extra_args, &env);
+    var disp_aw: std.Io.Writer.Allocating = .init(allocator);
+    defer disp_aw.deinit();
+    try main_cmd.writeDisplay(&disp_aw.writer);
+    std.debug.print("qpk> [{s}] {s}\n", .{ script_name, disp_aw.written() });
+    const rc = try runBuildCommand(allocator, io, main_cmd, extra_args, &env);
     if (rc != 0) return rc;
 
     // Run optional `post<script>` hook.
     const post_name = try std.fmt.allocPrint(allocator, "post{s}", .{script_name});
     defer allocator.free(post_name);
-    if (m.findScript(post_name)) |post_cmd| {
-        std.debug.print("qpk> [{s}] {s}\n", .{ post_name, post_cmd });
-        const post_rc = try runShellCommand(allocator, io, post_cmd, &.{}, &env);
-        if (post_rc != 0) return post_rc;
+    if (m_opt) |m| {
+        if (m.findScript(post_name)) |post_cmd| {
+            std.debug.print("qpk> [{s}] {s}\n", .{ post_name, post_cmd });
+            const post_rc = try runShellCommand(allocator, io, post_cmd, &.{}, &env);
+            if (post_rc != 0) return post_rc;
+        }
     }
 
     return 0;
+}
+
+test "error-path: runBuildCommand, runBuildWithDeclaration" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var env_map = ScriptEnvMap.init(gpa);
+    defer env_map.deinit();
+    try env_map.put("PATH", "/usr/bin:/bin");
+
+    // Non-existent executable fails closed via ToolNotFound.
+    try std.testing.expectError(
+        tools.Error.ToolNotFound,
+        runBuildCommand(gpa, io, .{ .exec = &.{"qpk-nonexistent-build-tool-xyz"} }, &.{}, &env_map),
+    );
+
+    // Run `runBuildWithDeclaration` with an explicit argv build_script so it executes without touching repo build.zig.
+    var m = try manifest.Manifest.parseFromYaml(gpa,
+        \\package:
+        \\  name: build-demo
+        \\scripts:
+        \\  build: ["/bin/sh", "-c", "true"]
+        \\
+    );
+    defer m.deinit();
+    var tc = try target_context.resolveTargetContext(gpa, io, .{}, &m, "cpu", null);
+    defer tc.deinit(gpa);
+    const runs = try qsgate.run(struct {
+        fn runBoth(
+            a: Allocator,
+            io_h: std.Io,
+            env: *const ScriptEnvMap,
+            man: *manifest.Manifest,
+            tctx: *const target_context.TargetContext,
+        ) !void {
+            const rc = try runBuildCommand(a, io_h, .{ .exec = &.{ "/bin/sh", "-c", "true" } }, &.{}, env);
+            try std.testing.expectEqual(@as(u8, 0), rc);
+            const brc = try runBuildWithDeclaration(a, io_h, env, .{}, man, &.{}, tctx);
+            try std.testing.expectEqual(@as(u8, 0), brc);
+        }
+    }.runBoth, .{ io, &env_map, &m, &tc });
+    try std.testing.expect(runs >= 2);
 }
