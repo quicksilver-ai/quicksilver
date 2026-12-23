@@ -1,6 +1,6 @@
 # Quicksilver Architecture and ABI Guide
 
-**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against c0412d31 on 2026-12-22 (the qpk recipe sentence against cc360cf3, the Determinism Rules against fd33ab65). It describes the code on main, not plans. "We" is the Quicksilver maintainers. We checked the device configuration paragraph and the section 4 license and lock links against b272be84, and the backend status paragraph against 84df38f4, on 2026-12-22. We checked the `Tensor` row and the HSA term against da63d42b on 2026-12-22. We checked the Layer 3 operation paragraphs against 8b0c2aa6 on 2026-12-22. We checked the backend plugins diagram link and the load checks against 994d1177 on 2026-12-22. We checked the discovery file-check sentences against d19347a2 on 2026-12-22. We checked the backend plugins diagram against cbcb65dc on 2026-12-22, and the runtime object list against 74cfb143 on 2026-12-22. We checked the quickcache paragraph against aab72e36 on 2026-12-22. We checked the CUDA math modes and Math Order Selection against f721f4ed, and Precision Rules against 0f0ebceb, on 2026-12-22.
+**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against c0412d31 on 2026-12-22 (the qpk recipe sentence against cc360cf3, the Determinism Rules against fd33ab65). It describes the code on main, not plans. "We" is the Quicksilver maintainers. We checked the device configuration paragraph and the section 4 license and lock links against b272be84, and the backend status paragraph against 84df38f4, on 2026-12-22. We checked the `Tensor` row and the HSA term against da63d42b on 2026-12-22. We checked the Layer 3 operation paragraphs against 8b0c2aa6 on 2026-12-22. We checked the backend plugins diagram link and the load checks against 994d1177 on 2026-12-22. We checked the discovery file-check sentences against d19347a2 on 2026-12-22. We checked the backend plugins diagram against cbcb65dc on 2026-12-22, and the runtime object list against 74cfb143 on 2026-12-22. We checked the quickcache paragraph against aab72e36 on 2026-12-22. We checked the CUDA math modes and Math Order Selection against f721f4ed, and Precision Rules against 0f0ebceb, on 2026-12-22. The maintainers set the `mlx_*` kernel rule on 2026-12-22.
 
 ## Summary
 
@@ -144,6 +144,10 @@ zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true
 ```
 
 This command builds `zig-out/lib/libquicksilver.dylib` on macOS or `zig-out/lib/libquicksilver.so` on Linux.
+
+### Which kernels the `mlx_*` layer runs
+
+The `mlx_*` layer runs MLX 0.33.0's own Metal kernels, from the vendored source in `packages/mlx_stock_metal`. MLX's own selection rules choose the kernel; `src/mlx_compat/stock_route.zig` holds those routes. A Quicksilver kernel stays on this path only when it is measured faster and bit-identical, with a speed table and bit proof for each kernel. A PR that routes an operation to the stock kernel also deletes the Quicksilver kernel it replaces from the `mlx_*` path. Native Quicksilver callers, such as the Qwen4 server and TurboNAX, keep their own kernels. [Issue #1369](https://github.com/quicksilver-ai/quicksilver/issues/1369) tracks the operations that still use Quicksilver kernels on this path.
 
 ### Exported Symbols
 
