@@ -171,4 +171,12 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
     try std.testing.expect(kg_elem.sourceFor("qs_matmul_gen_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_matmul_gen_f16") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_nonexistent_elem_kernel") == null);
+
+    // Single-owner header tracking (#1364): `inlineErfinv` appends `qs_erfinv.h` in the same splice step.
+    try std.testing.expectEqual(@as(usize, 1), kg_elem.UNARY_BINARY_HEADERS.len);
+    try std.testing.expectEqualStrings("packages/groups/common/include/qs_kernel.h", kg_elem.UNARY_BINARY_HEADERS[0].path);
+    try std.testing.expectEqual(@as(usize, 2), kg_elem.INDEX_SORT_QUANT_HEADERS.len);
+    try std.testing.expectEqualStrings("packages/groups/common/include/qs_kernel.h", kg_elem.INDEX_SORT_QUANT_HEADERS[0].path);
+    try std.testing.expectEqualStrings("packages/groups/elem/kernels/qs_erfinv.h", kg_elem.INDEX_SORT_QUANT_HEADERS[1].path);
+    try std.testing.expect(std.mem.indexOf(u8, kg_elem.INDEX_SORT_QUANT_MSL, kg_elem.INDEX_SORT_QUANT_HEADERS[1].source) != null);
 }
