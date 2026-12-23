@@ -164,7 +164,7 @@ mlx_count_nonzero_axes	defer	int (mlx_array *, const mlx_array, const int *, siz
 mlx_count_nonzero_axis	defer	int (mlx_array *, const mlx_array, int, bool, const mlx_stream)	missing	-	-	-	none	none
 mlx_cuda_get_arch_list	outside-metal	int (mlx_vector_string *)	native	fn(*mlx_vector_string) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_cuda_is_available	outside-metal	int (bool *)	native	fn(*bool) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
-mlx_cummax	defer	int (mlx_array *, const mlx_array, bool, bool, const mlx_stream)	missing	-	-	-	none	none
+mlx_cummax	retain-native	int (mlx_array *, const mlx_array, bool, bool, const mlx_stream)	native	fn(*mlx_array, mlx_array, bool, bool, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_cummax_axis	retain-native	int (mlx_array *, const mlx_array, int, bool, bool, const mlx_stream)	native	fn(*mlx_array, mlx_array, c_int, bool, bool, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_cummin	retain-native	int (mlx_array *, const mlx_array, bool, bool, const mlx_stream)	native	fn(*mlx_array, mlx_array, bool, bool, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_cummin_axis	retain-native	int (mlx_array *, const mlx_array, int, bool, bool, const mlx_stream)	native	fn(*mlx_array, mlx_array, c_int, bool, bool, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
@@ -437,9 +437,9 @@ mlx_meshgrid	retain-native	int (mlx_vector_array *, const mlx_vector_array, bool
 mlx_metal_get_metallib_path	defer	int (mlx_string *)	missing	-	-	-	none	none
 mlx_metal_is_available	retain-native	int (bool *)	native	fn(*bool) callconv(.c) c_int	-	scripts/abi/parity.c:runtime_checks,scripts/metal-inference.c:runtime	device	none
 mlx_metal_is_nax_available	inference-extension	int (bool *)	native	fn(*bool) callconv(.c) c_int	-	scripts/metal-inference.c:main	device	none
-mlx_metal_set_metallib_path	defer	int (const char *)	missing	-	-	-	none	none
-mlx_metal_start_capture	defer	int (const char *)	missing	-	-	-	none	none
-mlx_metal_stop_capture	defer	int (void)	missing	-	-	-	none	none
+mlx_metal_set_metallib_path	retain-native	int (const char *)	native	fn(?[*:0]const u8) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
+mlx_metal_start_capture	retain-native	int (const char *)	native	fn(?[*:0]const u8) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
+mlx_metal_stop_capture	retain-native	int (void)	native	fn() callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_min	retain-native	int (mlx_array *, const mlx_array, bool, const mlx_stream)	native	fn(*mlx_array, mlx_array, bool, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_min_axes	retain-native	int (mlx_array *, const mlx_array, const int *, size_t, bool, const mlx_stream)	native	fn(*mlx_array, mlx_array, ?[*]const c_int, usize, bool, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
 mlx_min_axis	retain-native	int (mlx_array *, const mlx_array, int, bool, const mlx_stream)	native	fn(*mlx_array, mlx_array, c_int, bool, mlx_stream) callconv(.c) c_int	-	scripts/abi/parity.c:main	device	none
