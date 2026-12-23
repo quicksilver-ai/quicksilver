@@ -881,7 +881,21 @@ fn astypeComplex64Cpu(res: *mlx_array, src: *LogicalBox, dst_dt: mlx_dtype) c_in
 
 // -- Complex64 unary (`Conjugate`, `Real`, `Imag`) via `kg_ops_mlx_all_unary` -
 
-pub const ComplexUnaryOp = enum { Conjugate, Real, Imag };
+pub const ComplexUnaryOp = enum {
+    Conjugate,
+    Abs,
+    Real,
+    Imag,
+
+    fn keepsComplex(op: ComplexUnaryOp) bool {
+        return op == .Conjugate or op == .Abs;
+    }
+};
+
+/// `std::abs(std::complex<float>)`, which MLX's CPU abs calls.
+const libm = struct {
+    extern "c" fn hypotf(x: f32, y: f32) f32;
+};
 
 const UnaryComplexArg = enum { in, out };
 const UnaryDims = struct { total: u64 };
@@ -892,10 +906,10 @@ fn unaryDimsFn(_: *const op_contract.Facts(UnaryComplexArg), d: UnaryDims) op_co
 }
 
 fn unaryComplexContract(comptime op: ComplexUnaryOp) op_contract.OpContract(UnaryComplexArg, StockRoute, UnaryDims, UnaryDims) {
-    const out_dt: ext.DType = if (op == .Conjugate) .uint64 else .float32;
-    const out_name: []const u8 = if (op == .Conjugate) "complex64" else "float32";
-    const names: []const [:0]const u8 = if (op == .Conjugate)
-        &.{ "v_Conjugatecomplex64complex64", "v2_Conjugatecomplex64complex64", "gn1_Conjugatecomplex64complex64", "gn4large_Conjugatecomplex64complex64" }
+    const out_dt: ext.DType = if (comptime op.keepsComplex()) .uint64 else .float32;
+    const out_name: []const u8 = if (comptime op.keepsComplex()) "complex64" else "float32";
+    const names: []const [:0]const u8 = if (comptime op.keepsComplex())
+        &.{ "v_" ++ @tagName(op) ++ "complex64complex64", "v2_" ++ @tagName(op) ++ "complex64complex64", "gn1_" ++ @tagName(op) ++ "complex64complex64", "gn4large_" ++ @tagName(op) ++ "complex64complex64" }
     else
         &.{ "v_" ++ @tagName(op) ++ "complex64" ++ out_name, "vn_" ++ @tagName(op) ++ "complex64" ++ out_name, "v2_" ++ @tagName(op) ++ "complex64" ++ out_name, "gn1_" ++ @tagName(op) ++ "complex64" ++ out_name, "gn4large_" ++ @tagName(op) ++ "complex64" ++ out_name };
     return .{
@@ -930,7 +944,7 @@ fn gpuUnaryComplex64(src_in: *LogicalBox, comptime op: ComplexUnaryOp) ext.Error
     const src = try mlx.ensureGpuComplex64Box(src_in);
     defer src.release();
     const sm = src.meta();
-    const out_mlx: mlx_dtype = if (op == .Conjugate) .complex64 else .float32;
+    const out_mlx: mlx_dtype = if (comptime op.keepsComplex()) .complex64 else .float32;
     const contiguous = sm.flags.contiguous and sm.data_size > 0;
     const out_layout = if (contiguous) src.layout() else try contiguousLayout(sm.shapeSlice());
     const out = try allocLogicalGpuWithLayout(out_layout, out_mlx, true);
@@ -938,7 +952,6 @@ fn gpuUnaryComplex64(src_in: *LogicalBox, comptime op: ComplexUnaryOp) ext.Error
     const total: u64 = if (contiguous) sm.data_size else sm.elemCount();
     if (total == 0) return out;
 
-    const out_bs: u32 = @intCast(dtypeBytes(out_mlx));
     var large = false;
     var wpt: u32 = 1;
     var grid: [3]u32 = .{ 1, 1, 1 };
@@ -949,7 +962,7 @@ fn gpuUnaryComplex64(src_in: *LogicalBox, comptime op: ComplexUnaryOp) ext.Error
 
     if (contiguous) {
         large = total > std.math.maxInt(u32);
-        wpt = if (total < (1 << 16)) 1 else @max(@as(u32, 1), 8 / out_bs);
+        wpt = 1; // get_work_per_thread(in.dtype()): 8 bytes per element
         prefix = if (large) "v2" else if (wpt > 1) "vn" else "v";
         if (large) {
             const g = stock_unary.computeUnaryV2Grid(sm.shapeSlice(), sm.stridesSlice(), wpt) orelse return ext.Error.InvalidShape;
@@ -978,7 +991,7 @@ fn gpuUnaryComplex64(src_in: *LogicalBox, comptime op: ComplexUnaryOp) ext.Error
     }
 
     var fn_buf: [64]u8 = @splat(0);
-    const out_name: []const u8 = if (op == .Conjugate) "complex64" else "float32";
+    const out_name: []const u8 = if (comptime op.keepsComplex()) "complex64" else "float32";
     const fn_s = std.fmt.bufPrint(&fn_buf, "{s}_{s}complex64{s}", .{ prefix, @tagName(op), out_name }) catch return ext.Error.InvalidShape;
     fn_buf[fn_s.len] = 0;
 
@@ -1056,15 +1069,15 @@ pub fn unaryComplex64(res: *mlx_array, a: mlx_array, comptime op: ComplexUnaryOp
         src.ensureHostReadable() catch |err_val| return mlx.failOpErr("unaryComplex64", err_val, &.{a});
         const sm = src.meta();
         const total = sm.elemCount();
-        const out_mlx: mlx_dtype = if (op == .Conjugate) .complex64 else .float32;
+        const out_mlx: mlx_dtype = if (comptime op.keepsComplex()) .complex64 else .float32;
         const out = allocLogicalGpuContiguous(sm.shapeSlice(), out_mlx, false) catch |err_val| return mlx.failOpErr("unaryComplex64", err_val, &.{a});
         if (total > 0) {
             const sp: [*]const Complex = @ptrCast(@alignCast(src.hostPtrAfterEnsure().?));
-            if (op == .Conjugate) {
+            if (comptime op.keepsComplex()) {
                 const dp: [*]Complex = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));
                 for (0..total) |i| {
                     const off: usize = @intCast(if (sm.flags.row_contiguous) @as(i64, @intCast(i)) else stridedOff(sm.shapeSlice(), sm.stridesSlice(), i));
-                    dp[i] = .{ .r = sp[off].r, .i = -sp[off].i };
+                    dp[i] = if (op == .Conjugate) .{ .r = sp[off].r, .i = -sp[off].i } else .{ .r = libm.hypotf(sp[off].r, sp[off].i), .i = 0 };
                 }
             } else {
                 const dp: [*]f32 = @ptrCast(@alignCast(out.hostPtrAfterEnsure().?));

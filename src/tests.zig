@@ -15357,6 +15357,22 @@ fn makeStockIndexingTestMeta(dt: qs.DType, dims: []const i32, row_contig: bool) 
     };
 }
 
+test "elementsAreDistinct refuses broadcast and overlapping layouts" {
+    const distinct = qs.mlx.slice_a_test.elementsAreDistinctForTest;
+    try std.testing.expect(distinct(&.{ 3, 4 }, &.{ 4, 1 }));
+    try std.testing.expect(distinct(&.{ 4, 3 }, &.{ 1, 4 }));
+    try std.testing.expect(distinct(&.{ 3, 4 }, &.{ -8, 2 }));
+    try std.testing.expect(distinct(&.{ 1, 4 }, &.{ 0, 1 }));
+    try std.testing.expect(!distinct(&.{ 3, 4 }, &.{ 0, 1 }));
+    try std.testing.expect(!distinct(&.{ 3, 4 }, &.{ 2, 1 }));
+}
+
+test "a run-time kernel is logged once per name" {
+    try std.testing.expect(qs.mlx.stock_indexing.firstJitTail("qs_test_tail_a"));
+    try std.testing.expect(!qs.mlx.stock_indexing.firstJitTail("qs_test_tail_a"));
+    try std.testing.expect(qs.mlx.stock_indexing.firstJitTail("qs_test_tail_b"));
+}
+
 test "stock_indexing (#1369): decideGather, decideGatherAxis, decideScatterAxis, decideScatter, decideMaskedScatter" {
     const si = qs.mlx.stock_indexing;
 
@@ -16704,7 +16720,7 @@ test "#1231: runtime error-recording check catches unrecorded -1 and passes acro
     const bad_key = m.mlx_array_new_data(&bad_key_vals, &[_]c_int{3}, 1, .uint32);
     defer _ = m.mlx_array_free(bad_key);
     cap.reset();
-    try assertRecorded(&cap, m.mlx_random_split(&out, &out2, bad_key, s), "mlx_random_split");
+    try assertRecorded(&cap, m.mlx_random_split(&out, &out2, bad_key, s), "[");
     {
         var str_out = m.mlx_string_new();
         defer _ = m.mlx_string_free(str_out);

@@ -42,9 +42,22 @@ pub fn resetJitDispatchCount() void {
     g_jit_tail_dispatches.store(0, .monotonic);
 }
 
+/// Names already logged, by hash. A full table stops logging; the counter never stops.
+var g_jit_tail_logged: [64]std.atomic.Value(u64) = @splat(std.atomic.Value(u64).init(0));
+
+pub fn firstJitTail(kernel_name: []const u8) bool {
+    const h = std.hash.Wyhash.hash(0, kernel_name) | 1;
+    for (&g_jit_tail_logged) |*slot| {
+        const seen = slot.cmpxchgStrong(0, h, .monotonic, .monotonic) orelse return true;
+        if (seen == h) return false;
+    }
+    return false;
+}
+
+/// Counts every dispatch and logs each kernel name once.
 fn recordJitTail(kernel_name: []const u8) void {
-    const n = g_jit_tail_dispatches.fetchAdd(1, .monotonic) + 1;
-    std.debug.print("[stock_indexing] runtime-compiled tail kernel #{d}: {s}\n", .{ n, kernel_name });
+    _ = g_jit_tail_dispatches.fetchAdd(1, .monotonic);
+    if (firstJitTail(kernel_name)) std.debug.print("[stock_indexing] kernel compiled at run time: {s}\n", .{kernel_name});
 }
 
 pub const KernelName = struct {

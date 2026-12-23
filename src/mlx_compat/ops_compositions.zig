@@ -102,7 +102,7 @@ pub fn mlx_unstack_axis(res: *mlx_vector_array, a: mlx_array, axis: c_int, s: ml
     const ax: c_int = @intCast(ax_u);
     const n = mlx.mlx_array_dim(a, ax);
     const out_vec = mlx.mlx_vector_array_new();
-    errdefer _ = mlx.mlx_vector_array_free(out_vec);
+    if (out_vec.ctx == null) return mlx.failErr("out of memory");
     if (n > 0) {
         var parts = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(parts);
@@ -1627,18 +1627,19 @@ pub fn mlx_einsum(
         @memcpy(cur_subs[0..n_ops], subs[0..n_ops]);
         var path_cost: u64 = 0;
 
-        while (cur_len > 1) {
-            var found = false;
-            var best_removed: i128 = std.math.minInt(i128);
-            var best_cost: u64 = std.math.maxInt(u64);
-            var best_mask: CharMask = 0;
-            var best_x: usize = 0;
-            var best_y: usize = 0;
+        // greedy_path (einsum.cpp:172-345). A candidate keeps the size, cost and output it had when it was added,
+        // and later rounds add only pairs with the newest term. Both decide which pair is contracted next.
+        const Candidate = struct { removed: i128, cost: u64, mask: CharMask, x: usize, y: usize };
+        var cands: [32 * 31 / 2]Candidate = undefined;
+        var n_cands: usize = 0;
+        var first_round = true;
 
+        while (cur_len > 1) {
             for (0..2) |pass| {
-                if (pass == 1 and found) break;
-                for (0..cur_len) |p1| {
-                    for (p1 + 1..cur_len) |p2| {
+                if (pass == 1 and n_cands > 0) break; // outer products only when nothing else is left
+                const last = cur_len - 1;
+                for (0..last) |p1| {
+                    for ((if (first_round) p1 + 1 else last)..cur_len) |p2| {
                         const shared = (cur_subs[p1].mask & cur_subs[p2].mask) != 0;
                         if (pass == 0 and !shared) continue;
                         const contractions = cur_subs[p1].mask | cur_subs[p2].mask;
@@ -1654,16 +1655,19 @@ pub fn mlx_einsum(
                         if (path_cost +| cost > cost_limit) continue;
                         const s1: i128 = termSizeMask(cur_subs[p1].mask, &dim_map);
                         const s2: i128 = termSizeMask(cur_subs[p2].mask, &dim_map);
-                        const removed: i128 = s1 + s2 - @as(i128, new_size);
-                        if (!found or removed > best_removed or (removed == best_removed and cost < best_cost)) {
-                            found = true;
-                            best_removed = removed;
-                            best_cost = cost;
-                            best_mask = new_mask;
-                            best_x = p1;
-                            best_y = p2;
-                        }
+                        cands[n_cands] = .{ .removed = s1 + s2 - @as(i128, new_size), .cost = cost, .mask = new_mask, .x = p1, .y = p2 };
+                        n_cands += 1;
                     }
+                }
+            }
+            first_round = false;
+
+            const found = n_cands > 0;
+            var best: Candidate = undefined;
+            if (found) {
+                best = cands[0];
+                for (cands[1..n_cands]) |c| {
+                    if (c.removed > best.removed or (c.removed == best.removed and c.cost < best.cost)) best = c;
                 }
             }
 
@@ -1684,7 +1688,7 @@ pub fn mlx_einsum(
             // Build sorted output subscript for intermediate term (sorted by dim_map[c] ascending).
             var obuf: [MAX_DIMS]u8 = undefined;
             var olen: usize = 0;
-            var mm = best_mask;
+            var mm = best.mask;
             while (mm != 0) {
                 const b: u6 = @intCast(@ctz(mm));
                 obuf[olen] = bitChar(b);
@@ -1704,26 +1708,38 @@ pub fn mlx_einsum(
             const new_out = EinsumSub.setFrom(obuf[0..olen]) catch return mlx.failErr("[einsum] intermediate rank exceeds MAX_DIMS");
 
             var st: PathStep = .{};
-            st.in_subs[0] = cur_subs[best_x];
-            st.in_subs[1] = cur_subs[best_y];
+            st.in_subs[0] = cur_subs[best.x];
+            st.in_subs[1] = cur_subs[best.y];
             st.in_len = 2;
-            st.pos[0] = best_x;
-            st.pos[1] = best_y;
+            st.pos[0] = best.x;
+            st.pos[1] = best.y;
             st.pos_len = 2;
             st.out_sub = new_out;
             steps[n_steps] = st;
             n_steps += 1;
 
-            // Remove best_y then best_x, append new_out.
+            // Remove best.y then best.x, append new_out.
             var write: usize = 0;
             for (0..cur_len) |k| {
-                if (k == best_x or k == best_y) continue;
+                if (k == best.x or k == best.y) continue;
                 cur_subs[write] = cur_subs[k];
                 write += 1;
             }
             cur_subs[write] = new_out;
             cur_len = write + 1;
-            path_cost +|= best_cost;
+            path_cost +|= best.cost;
+
+            // Drop the candidates that used a contracted term and renumber the rest.
+            var kept: usize = 0;
+            for (cands[0..n_cands]) |c| {
+                if (c.x == best.x or c.x == best.y or c.y == best.x or c.y == best.y) continue;
+                var moved = c;
+                moved.x -= @as(usize, @intFromBool(c.x > best.x)) + @intFromBool(c.x > best.y);
+                moved.y -= @as(usize, @intFromBool(c.y > best.x)) + @intFromBool(c.y > best.y);
+                cands[kept] = moved;
+                kept += 1;
+            }
+            n_cands = kept;
         }
         steps[n_steps - 1].out_sub = final_out;
     }

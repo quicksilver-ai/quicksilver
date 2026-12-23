@@ -362,43 +362,8 @@ FAMILIES: dict[str, dict[str, tuple[str, ...]]] = {
 
 # ---- Explicit kernel & op-file mapping. Any kernel file NOT listed here fails closed to `full`. ----
 KERNEL_PATH_EXACT: dict[str, tuple[str, ...]] = {
-    # Whole-file ports of MLX's kernels. A file that is not listed runs the full set.
-    "packages/groups/ops/kernels/qs_mlx_scaled_dot_product_attention.metal": ("sdpa",),
-    "packages/groups/ops/kernels/qs_mlx_scaled_dot_product_attention_vjp.metal": ("sdpa",),
-    "packages/groups/ops/kernels/qs_mlx_steel_attention.metal": ("sdpa",),
-    "packages/groups/ops/kernels/qs_mlx_steel_attention_nax.metal": ("sdpa",),
-    "packages/groups/ops/kernels/qs_mlx_all_dot.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_all_gemv.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_all_steel_gemm_fused.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_all_steel_gemm_fused_nax.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_all_steel_gemm_splitk.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_all_steel_gemm_splitk_nax.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_all_steel_gemm_thin_nax.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_gather_mm_offsets.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_gemv_masked.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_steel_gemm_gather.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_steel_gemm_gather_nax.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_steel_gemm_masked.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_steel_gemm_segmented.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_steel_gemm_segmented_nax.metal": ("matmul",),
-    "packages/groups/ops/kernels/qs_mlx_all_quantized.metal": ("quant",),
-    "packages/groups/ops/kernels/qs_mlx_all_quantized_nax.metal": ("quant",),
-    "packages/groups/ops/kernels/qs_mlx_all_fp_quantized.metal": ("quant",),
-    "packages/groups/ops/kernels/qs_mlx_all_fp_quantized_nax.metal": ("quant",),
-    "packages/groups/ops/kernels/qs_mlx_quantize.metal": ("quant",),
-    "packages/groups/ops/kernels/qs_mlx_fp_quantize.metal": ("quant",),
-    "packages/groups/ops/kernels/qs_mlx_all_layer_norm.metal": ("norm",),
-    "packages/groups/ops/kernels/qs_mlx_all_rms_norm.metal": ("norm",),
-    "packages/groups/ops/kernels/qs_mlx_all_softmax.metal": ("norm",),
-    "packages/groups/ops/kernels/qs_mlx_logsumexp.metal": ("norm",),
-    "packages/groups/ops/kernels/qs_mlx_all_reduce.metal": ("reduce",),
-    "packages/groups/ops/kernels/qs_mlx_all_rope.metal": ("rope",),
-    "packages/groups/ops/kernels/qs_mlx_all_unary.metal": ("elem_unary_binary",),
-    "packages/groups/ops/kernels/qs_mlx_all_binary.metal": ("elem_unary_binary",),
-    "packages/groups/ops/kernels/qs_mlx_copy.metal": ("movement",),
-    "packages/groups/ops/kernels/qs_mlx_sort.metal": ("index_sort_scan_rand",),
-    "packages/groups/ops/kernels/qs_mlx_scan.metal": ("index_sort_scan_rand",),
-    "packages/groups/ops/kernels/qs_mlx_random.metal": ("index_sort_scan_rand",),
+    # The whole-file ports of MLX's kernels (`packages/groups/ops/kernels/qs_mlx_*.metal`) are left out on
+    # purpose: one file serves many exports, so a change to it runs the full set.
     # Attention / SDPA
     "packages/groups/attn/kernels/bf16/attn_dense_nax_bf16.metal": ("sdpa",),
     "packages/groups/attn/kernels/bf16/attn_lane_bf16.metal": ("sdpa",),
@@ -489,12 +454,6 @@ KERNEL_PATH_GLOBS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("packages/groups/nax/kernels/qs_mlx_nax_sdpa*.metal", ("sdpa",)),
     ("packages/groups/ops/kernels/qs_mlx_sdpa*.metal", ("sdpa",)),
     ("packages/groups/ops/kernels/qs_mlx_steel_attention*.metal", ("sdpa",)),
-    # Matmul / GEMM / GEMV / dot
-    ("packages/groups/nax/kernels/qs_mlx_nax_gemm*.metal", ("matmul",)),
-    ("packages/groups/nax/kernels/qs_mlx_nax_splitk*.metal", ("matmul",)),
-    ("packages/groups/ops/kernels/qs_mlx_dot*.metal", ("matmul",)),
-    ("packages/groups/ops/kernels/qs_mlx_gemv*.metal", ("matmul",)),
-    ("packages/groups/ops/kernels/qs_mlx_steel_gemm*.metal", ("matmul",)),
     # Quant / QMM / QMV / Gather-QMM / MXFP
     ("packages/groups/gather/kernels/qs_mlx_fp_gather*.metal", ("quant",)),
     ("packages/groups/gather/kernels/qs_mlx_gather_offsets*.metal", ("quant",)),
@@ -506,18 +465,11 @@ KERNEL_PATH_GLOBS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("packages/groups/ops/kernels/qs_mlx_layer_norm*.metal", ("norm",)),
     ("packages/groups/ops/kernels/qs_mlx_rms_norm*.metal", ("norm",)),
     ("packages/groups/ops/kernels/qs_mlx_softmax*.metal", ("norm",)),
-    # Reduce / ArgReduce
-    ("packages/groups/elem/kernels/qs_mlx_reduce_*.metal", ("reduce",)),
-    ("packages/groups/ops/kernels/qs_mlx_arg_reduce*.metal", ("reduce",)),
     # RoPE
     ("packages/groups/ops/kernels/qs_mlx_rope*.metal", ("rope",)),
-    # Unary / Binary / Compiled elementwise
-    ("packages/groups/elem/kernels/qs_erfinv.h", ("elem_unary_binary",)),
-    ("packages/groups/elem/kernels/qs_mlx_binary_*.metal", ("elem_unary_binary",)),
-    ("packages/groups/elem/kernels/qs_mlx_unary*.metal", ("elem_unary_binary",)),
+    # Compiled elementwise
     ("packages/groups/elem/kernels/qs_mlx_compiled*.metal", ("elem_unary_binary", "fusion")),
-    # Conv1d
-    ("packages/groups/ops/kernels/qs_mlx_conv*.metal", ("llm_conv",)),
+    ("packages/groups/elem/kernels/qs_erfinv.h", ("elem_unary_binary",)),
 )
 
 # Fusion / NAX-composable kernel globs (explicitly mapped to `fusion` family).
@@ -538,8 +490,6 @@ OP_ZIG_EXACT: dict[str, tuple[str, ...]] = {
     "src/mlx_mxfp.zig": ("quant",),
     "src/quant_admit_rows.zig": ("quant",),
     "src/rms_reference.zig": ("norm",),
-    "src/mlx_compat/stock_reduce.zig": ("reduce",),
-    "src/mlx_compat/stock_binary.zig": ("elem_unary_binary",),
     "src/mlx_compat/host_f64_ops.zig": ("host_f64_io",),
     "src/mlx_compat/host_f64_ops.tsv": ("host_f64_io",),
     "src/mlx_compat/array_format.zig": ("host_f64_io",),

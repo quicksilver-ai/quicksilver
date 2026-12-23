@@ -7060,6 +7060,78 @@ static void f_slice_update_op(const row *r) {
     RUN(call_slice_update_op(op,&y,src,upd,st,2,sp,2,sd,2));
     release(upd); release(src);
 }
+// #1369 inputs where a port that is right on dense real arrays goes wrong: a broadcast source or destination,
+// a reversed complex64 view, -0.0 in L, an outer-product einsum, complex norms, .npy of float64 and complex64.
+// 0-3: slice_update_{add,max,min,prod} into row 1 of a broadcast. 4: slice_update into the broadcast. 5: into a
+// transposed source. 6: into a cast of the broadcast. 7: scatter_add_axis, 8: put_along_axis on the broadcast.
+// 9: einsum. 10: lu. 11: reversed complex64 slice on the CPU. 12: norm_l2, 13: "fro" norm of complex64.
+// 14: save complex64, 15: save float64.
+static void f_stock_edges_1369(const row *r) {
+    int p=r->param;
+    static const float rowv[4]={1.5f,-2.0f,3.25f,0.5f}, updv[4]={0.25f,4.0f,-1.0f,2.0f};
+    static const float cv[8]={3.0f,-4.0f,0.1f,0.7f,-1.5f,2.25f,1e-3f,-5.0f};
+    if(p<=8) {
+        mlx_array one=mlx_array_new_data(rowv,(int[]){1,4},2,MLX_FLOAT32), src=mlx_array_new();
+        mlx_array upd=mlx_array_new_data(updv,(int[]){1,4},2,MLX_FLOAT32);
+        const int st[2]={1,0},sp[2]={2,4},sd[2]={1,1};
+        if(p==5) {
+            mlx_array x=RAMP(MLX_FLOAT32,7,4,3);
+            OK(mlx_transpose(&src,x,s)); release(x);
+        } else OK(mlx_broadcast_to(&src,one,(int[]){3,4},2,s));
+        if(p==6) {
+            mlx_array c=mlx_array_new();
+            OK(mlx_astype(&c,src,MLX_FLOAT16,s)); OK(mlx_array_set(&src,c)); release(c);
+        }
+        if(p<=3) RUN(call_slice_update_op(p,&y,src,upd,st,2,sp,2,sd,2));
+        else if(p<=6) RUN(mlx_slice_update(&y,src,upd,st,2,sp,2,sd,2,s));
+        else {
+            static const int32_t iv[4]={1,2,1,0};
+            mlx_array idx=mlx_array_new_data(iv,(int[]){1,4},2,MLX_INT32);
+            if(p==7) RUN(mlx_scatter_add_axis(&y,src,idx,upd,0,s));
+            else RUN(mlx_put_along_axis(&y,src,idx,upd,0,s));
+            release(idx);
+        }
+        release(upd); release(src); release(one);
+    } else if(p==9) {
+        mlx_array a=RAMP(MLX_FLOAT32,3,2), b=RAMP(MLX_FLOAT32,5,3), c=RAMP(MLX_FLOAT32,7,5), d=RAMP(MLX_FLOAT32,11,7);
+        mlx_vector_array ops=mlx_vector_array_new_data((mlx_array[]){a,b,c,d},4);
+        RUN(mlx_einsum(&y,"a,b,c,d->abcd",ops,s));
+        OK(mlx_vector_array_free(ops));
+        release(a); release(b); release(c); release(d);
+    } else if(p==10) {
+        static const float m[4]={0.0f,1.0f,-2.0f,1.0f};
+        mlx_array a=mlx_array_new_data(m,(int[]){2,2},2,MLX_FLOAT32);
+        mlx_vector_array v=mlx_vector_array_new();
+        OK(mlx_linalg_lu(&v,a,cpu_s));
+        RUN(mlx_vector_array_get(&y,v,1));
+        OK(mlx_vector_array_free(v)); release(a);
+    } else if(p==15) {
+        static mem_io m; memset(&m,0,sizeof m);
+        static const double dv[3]={0.1,-2.5,1e200};
+        mlx_array x=mlx_array_new_data(dv,(int[]){3},1,MLX_FLOAT64);
+        mlx_device cpu=mlx_device_new_type(MLX_CPU,0), gpu=mlx_device_new_type(MLX_GPU,0);
+        mlx_io_writer w=mlx_io_writer_new(&m,mem_vtable);
+        OK(mlx_set_default_device(cpu));
+        OK(mlx_save_writer(w,x));
+        OK(mlx_set_default_device(gpu));
+        OK(mlx_io_writer_free(w)); OK(mlx_device_free(cpu)); OK(mlx_device_free(gpu));
+        emit_bytes(r->id,m.data,m.len);
+        release(x);
+    } else {
+        mlx_array a=mlx_array_new_data(cv,(int[]){2,2},2,MLX_COMPLEX64);
+        if(p==11) RUN(mlx_slice(&y,a,(int[]){0,1},2,(int[]){2,-3},2,(int[]){1,-1},2,cpu_s));
+        else if(p==12) RUN(mlx_linalg_norm_l2(&y,a,(int[]){-1},1,false,s));
+        else if(p==13) RUN(mlx_linalg_norm_matrix(&y,a,"fro",(int[]){0,1},2,false,s));
+        else {
+            static mem_io m; memset(&m,0,sizeof m);
+            mlx_io_writer w=mlx_io_writer_new(&m,mem_vtable);
+            OK(mlx_save_writer(w,a));
+            OK(mlx_io_writer_free(w));
+            emit_bytes(r->id,m.data,m.len);
+        }
+        release(a);
+    }
+}
 static void f_slice_update_neg(const row *r) {
     mlx_array src=signed_in(r,0);
     if(r->param==0){

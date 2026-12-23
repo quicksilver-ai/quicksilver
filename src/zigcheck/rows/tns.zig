@@ -91,7 +91,6 @@ pub const rows = [_]Row{
             .{ .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "mlx_async_eval" }, .name = "raw", .count = 1, .reason = "materializeIfLazy on logical box without reading dtype", .remover = "#1342" },
             .{ .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "mlx_array_eval" }, .name = "raw", .count = 4, .reason = "materialize/write-epoch sync on logical box without reading dtype", .remover = "#1342" },
             .{ .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "_mlx_array_is_available" }, .name = "raw", .count = 1, .reason = "snapshotWriteEpochs on logical box without reading dtype", .remover = "#1342" },
-            .{ .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "saveNpyImpl" }, .name = "raw", .count = 1, .reason = "outputTensor backing check on logical box", .remover = "#1342" },
             .{ .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "boxBufferBytes" }, .name = "rawConst", .count = 1, .reason = "rootBoxConst backing byte size without reading dtype", .remover = "#1342" },
             .{ .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "mlx_full" }, .name = "raw", .count = 1, .reason = "isDynamicInRecordOnlySession check on logical scalar box", .remover = "#1342" },
             .{ .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "runStrideTwoTransposeConv" }, .name = "raw", .count = 1, .reason = "device-dtype weight view created from ArrayBox.toLogical", .remover = "#1342" },

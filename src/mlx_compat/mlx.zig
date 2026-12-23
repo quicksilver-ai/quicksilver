@@ -325,6 +325,7 @@ fn frameHoldsMlxText() bool {
 
 fn writeFrameError(msg: []const u8, cause_err: ?anyerror) void {
     const f = tls_err_frame orelse return;
+    if (frameHoldsMlxText()) return;
     const n = @min(msg.len, f.buf.len - 1);
     if (n > 0) @memcpy(f.buf[0..n], msg[0..n]);
     f.buf[n] = 0;
@@ -356,6 +357,7 @@ fn takeFrameCause(expected_err: ?anyerror, dst: *[1024]u8) []const u8 {
     const n = f.len;
     const match = (n > 0) and (expected_err == null or f.cause_err == expected_err);
     if (match) @memcpy(dst[0..n], f.buf[0..n]);
+    if (frameHoldsMlxText()) return if (match) dst[0..n] else "";
     f.len = 0;
     f.cause_err = null;
     return if (match) dst[0..n] else "";
@@ -469,7 +471,6 @@ fn appendArrSummary(buf: []u8, pos: *usize, arr: mlx_array) void {
 }
 
 pub fn failOp(op: []const u8, reason: []const u8, arrs: []const mlx_array) c_int {
-    if (frameHoldsMlxText()) return -1;
     var buf: [1024]u8 = undefined;
     var pos: usize = 0;
     appendErrStr(&buf, &pos, op);
@@ -487,7 +488,6 @@ pub fn failOp(op: []const u8, reason: []const u8, arrs: []const mlx_array) c_int
 }
 
 pub fn failOpErr(op: []const u8, err: anyerror, arrs: []const mlx_array) c_int {
-    if (frameHoldsMlxText()) return -1;
     var cause_buf: [1024]u8 = undefined;
     const cause = takeFrameCause(err, &cause_buf);
     if (cause.len > 0) {
@@ -517,7 +517,6 @@ fn failOpFmt(op: []const u8, arrs: []const mlx_array, comptime fmt: []const u8, 
 }
 
 pub fn failOpInner(op: []const u8, arrs: []const mlx_array) c_int {
-    if (frameHoldsMlxText()) return -1;
     var inner_buf: [1024]u8 = undefined;
     const inner = takeFrameCause(null, &inner_buf);
     if (inner.len > 0) {
@@ -904,7 +903,7 @@ inline fn pooledMinBytes(nbytes: usize) usize {
     return @max(nbytes, root.types.MIN_METAL_BUFFER_LEN);
 }
 inline fn boxToWaveRef(b: *const ArrayBox, is_write: bool) root.wave_engine.BufferRef {
-    const bt = b.outputTensor();
+    const bt = b.boundTensor();
     const is_inline = (bt.mtlBuf() == null and (bt.inlinePtr() != null or bt.elemCount() == 0));
     const is_managed = switch (b.rootBoxConst().storage) {
         .managed_payload => true,
@@ -2098,7 +2097,7 @@ const ActiveStream = struct {
     inline fn noteBindLocked(self: *ActiveStream, box: *ArrayBox, ep: RuntimeEpoch) void {
         if (!self.flush_policy.usesMlxRule()) return;
         if (box.rootBox().use_epochs[0].load(.monotonic).eql(ep)) return;
-        self.pending_elems += box.meta().elemCount();
+        self.pending_elems += box.layout().elemCount(); // meta() refuses complex64
     }
 
     fn noteSynchronized(self: *ActiveStream) void {
@@ -3504,9 +3503,9 @@ pub const LogicalBox = opaque {
 
 fn recordUnsupportedDTypeError(comptime op_name: []const u8, dt: mlx_dtype) void {
     switch (dt) {
-        .float64 => writeFrameError("[" ++ op_name ++ "] float64 is not supported", null),
-        .complex64 => writeFrameError("[" ++ op_name ++ "] complex64 is not supported", null),
-        else => writeFrameError("[" ++ op_name ++ "] unsupported dtype", null),
+        .float64 => writeFrameError(op_name ++ ": float64 is not supported", null),
+        .complex64 => writeFrameError(op_name ++ ": complex64 is not supported", null),
+        else => writeFrameError(op_name ++ ": unsupported dtype", null),
     }
 }
 
@@ -4178,6 +4177,12 @@ pub const ArrayBox = struct {
             return self._tensor_raw;
         }
         return self.gpuTensor();
+    }
+
+    /// The tensor for hazard tracking, which asks only where the bytes are: any dtype, complex64 included.
+    inline fn boundTensor(self: *const ArrayBox) ext.Tensor {
+        std.debug.assert(self.mat_state.load(.acquire) == 0);
+        return self._tensor_raw;
     }
 
     inline fn outputTensor(self: *const ArrayBox) ext.Tensor {
@@ -5151,8 +5156,8 @@ fn copyHostComplex64Contiguous(src: *LogicalBox) ext.Error!*LogicalBox {
     const shp = src.meta().shapeSlice();
     const str = src.meta().stridesSlice();
     for (0..total) |i| {
-        const off: usize = @intCast(stridedElemOffset(shp, str, i));
-        dst_u64[i] = src_u64[off];
+        const off = stridedElemOffset(shp, str, i); // negative on a reversed axis
+        dst_u64[i] = (if (off >= 0) src_u64 + @as(usize, @intCast(off)) else src_u64 - @as(usize, @intCast(-off)))[0];
     }
     return out;
 }
@@ -5390,7 +5395,7 @@ fn encodeOpImpl(
     for (eff_outputs) |ob| {
         st.noteBindLocked(ob, ep);
         ob.markWritten(ep);
-        if (work_elems_override == null and root.flush_policy.isHeavyOp(ob.meta().elemCount())) {
+        if (work_elems_override == null and root.flush_policy.isHeavyOp(ob.layout().elemCount())) {
             st.cb_has_heavy_op = true;
         }
     }
@@ -5673,7 +5678,7 @@ fn encodeCustomOp(
     for (eff_outputs) |ob| {
         st.noteBindLocked(ob, ep);
         ob.markWritten(ep);
-        if (root.flush_policy.isHeavyOp(ob.meta().elemCount())) {
+        if (root.flush_policy.isHeavyOp(ob.layout().elemCount())) {
             st.cb_has_heavy_op = true;
         }
     }
@@ -7783,7 +7788,7 @@ pub fn mlx_version(str: *mlx_string) callconv(.c) c_int {
 /// array's pending writes are done.
 pub fn mlx_array_tostring(str: *mlx_string, arr: mlx_array) callconv(.c) c_int {
     const box = logicalBoxFromArr("mlx_array_tostring", arr) orelse return failOp("mlx_array_tostring", "null array handle", &.{arr});
-    if (box.isEmpty()) return failErr("[tostring] the array handle is empty");
+    if (box.isEmpty()) return failErr("the array handle is empty");
     box.ensureHostReadable() catch |err_val| return failOpErr("mlx_array_tostring", err_val, &.{arr});
     const nothing = [_]u8{0};
     const base: [*]const u8 = box.hostPtrAfterEnsure() orelse if (box.meta().elemCount() == 0) &nothing else return failErr("[tostring] the array has no host-readable storage");
@@ -9692,10 +9697,6 @@ pub fn mlx_closure_apply(res: *mlx_vector_array, cls: mlx_closure, input: mlx_ve
         return cb.fun(res, input, cb.payload);
     };
 
-    if (!g_compile_enabled.load(.acquire)) {
-        return mlx_closure_apply(res, .{ .ctx = @ptrCast(inner) }, input);
-    }
-
     // Nested compiled closures (e.g. `swiglu` calling `nn.silu`, `geglu` calling `nn.gelu_approx`)
     // inline into the active outer tape so the entire chain fuses into one kernel.
     if (tls_compile_scope != null) {
@@ -10289,8 +10290,7 @@ fn saveNpyImpl(target: SaveTarget, a: mlx_array) !void {
     std.mem.writeInt(u32, head[8..12], @intCast(hdr.items.len), .little);
     const nbytes = m.nbytes();
     const data: []const u8 = if (nbytes == 0) &.{} else blk: {
-        const t = box.raw().outputTensor();
-        const p: [*]const u8 = t.hostPtr() orelse @ptrCast(t.inlinePtr() orelse return error.UnreadableBuffer);
+        const p = box.hostPtrAfterEnsure() orelse return error.UnreadableBuffer;
         break :blk p[0..nbytes];
     };
     try target.write(".npy", &.{ head[0 .. 8 + len_size], hdr.items, data });
@@ -11173,6 +11173,65 @@ fn copyBoxStock(src: *ArrayBox, target_dt: ext.DType) ext.Error!*ArrayBox {
     return encodeOpAlloc1(&.{src}, .{ .dims = src.meta().shapeSlice(), .dt = target_dt, .layout = if (l.flags.contiguous) l else null }, Runner.run, .{ (try src.gpuTensor()), plan });
 }
 
+/// The copy a slice update writes into (`SliceUpdate::eval_gpu`, indexing.cpp:734-737, and
+/// `DynamicSliceUpdate::eval_gpu`). It keeps `src`'s strides only when `src` is contiguous and holds every element
+/// once, so no two elements of the result share memory. Never write into `copyBoxStock`'s result: it keeps stride-0
+/// axes. Scatter, scatter_axis and masked_scatter copy row-major, as MLX does: `copyBoxContiguous`.
+fn copyBoxForWrite(src: *ArrayBox) ext.Error!*ArrayBox {
+    const total = src.meta().elemCount();
+    const dt = src.meta().dtype;
+    if (total == 0) return allocOutputBox(src.meta().shapeSlice(), dt);
+    if (src.lazyFillScalar()) |fill| return allocFillBoxScalar(src.meta().shapeSlice(), fill.src_dt, dt, fill.bits);
+    try src.materializeIfLazy();
+
+    const nd: usize = src.meta().ndim;
+    const dst_tmp = try ext.Tensor.initContiguous(null, 0, null, src.meta().shapeSlice(), dt);
+    const l = src.layout();
+    const keep_layout = (l.data_size != 1) and l.flags.contiguous and (total == l.data_size);
+    const ctype: stock_copy.CopyType = if (l.data_size == 1)
+        .Scalar
+    else if (keep_layout)
+        .Vector
+    else
+        .General;
+    const plan = try stock_copy.planCopy(
+        dt,
+        dt,
+        src.meta().shape[0..nd],
+        src.meta().strides[0..nd],
+        dst_tmp.strides[0..nd],
+        l.data_size,
+        total,
+        ctype,
+        false,
+    );
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, pl: stock_copy.CopyPlan) ext.Error!void {
+            return stock_copy.encodeCopyInplace(ctx, enc, st, outs[0].outputTensor(), &pl);
+        }
+    };
+    return encodeOpAlloc1(&.{src}, .{ .dims = src.meta().shapeSlice(), .dt = dt, .layout = if (keep_layout) l else null }, Runner.run, .{ (try src.gpuTensor()), plan });
+}
+
+/// True when no two elements of `m` share memory. A broadcast (stride 0) or an overlapping view is not a
+/// destination: writing one element would change others.
+fn elementsAreDistinct(shape: []const i32, strides: []const i64) bool {
+    var used: [ext.types.MAX_DIMS]bool = @splat(false);
+    var reach: u64 = 0; // offset of the last element over the axes taken so far
+    for (0..shape.len) |_| {
+        var best: ?usize = null;
+        for (shape, strides, 0..) |n, st, d| {
+            if (n <= 1 or used[d]) continue;
+            if (best == null or @abs(st) < @abs(strides[best.?])) best = d;
+        }
+        const d = best orelse return true;
+        used[d] = true;
+        if (@abs(strides[d]) <= reach) return false;
+        reach +|= @abs(strides[d]) *| @as(u64, @intCast(shape[d] - 1));
+    }
+    return true;
+}
+
 const BcastInfo2 = struct {
     ndim: usize,
     shape: [ext.types.MAX_DIMS]i32 = @splat(0),
@@ -11500,7 +11559,7 @@ pub fn mlx_squeeze(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_
 /// target axis is 1), and an empty result has row-major strides.
 pub fn mlx_broadcast_to(res: *mlx_array, a: mlx_array, shape: ?[*]const c_int, shape_num: usize, s: mlx_stream) callconv(.c) c_int {
     const src = logicalBoxFromArr("mlx_broadcast_to", a) orelse return failOp("mlx_broadcast_to", "null array handle", &.{a});
-    if (src.isEmpty()) return failErr("[broadcast_to] the array handle is empty");
+    if (src.isEmpty()) return failErr("the array handle is empty");
     if (src.meta().dtype == .complex64) return failErr("[broadcast_to] complex64 is not supported");
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[broadcast_to] float64 is not supported on the GPU");
     if (shape_num > ext.types.MAX_DIMS) return failErr("[broadcast_to] the shape has more dimensions than Quicksilver stores");
@@ -11508,7 +11567,7 @@ pub fn mlx_broadcast_to(res: *mlx_array, a: mlx_array, shape: ?[*]const c_int, s
     var target_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     const lead = shape_num - src.meta().ndim;
     if (shape_num > 0) {
-        const sp = shape orelse return failErr("[broadcast_to] the shape pointer is null");
+        const sp = shape orelse return failErr("the shape pointer is null");
         for (sp[0..shape_num], 0..) |target_d, i| {
             if (target_d < 0) return failErr("[broadcast_to] the shape has a negative dimension");
             target_dims[i] = target_d;
@@ -11572,7 +11631,7 @@ pub fn mlx_meshgrid(
     indexing: ?[*:0]const u8,
     s: mlx_stream,
 ) callconv(.c) c_int {
-    const idx_ptr = indexing orelse return failErr("[meshgrid] indexing pointer is null");
+    const idx_ptr = indexing orelse return failErr("indexing pointer is null");
     const idx_str = std.mem.span(idx_ptr);
     const is_xy = std.mem.eql(u8, idx_str, "xy");
     if (!is_xy and !std.mem.eql(u8, idx_str, "ij")) {
@@ -11659,11 +11718,11 @@ pub fn mlx_roll_axes(
     s: mlx_stream,
 ) callconv(.c) c_int {
     const src = deviceBoxFromArr("roll_axes", a) orelse return failDeviceBox("mlx_roll_axes", a);
-    if (src.storage == .empty) return failErr("[roll] the array handle is empty");
+    if (src.storage == .empty) return failErr("the array handle is empty");
     if (axes_num == 0) return mlx_array_set(res, a);
     if (shift_num < axes_num) return failErr("[roll] At least one shift value per axis is required.");
-    const ap = axes orelse return failErr("[roll] axes pointer is null");
-    const sp = shift orelse return failErr("[roll] shift pointer is null");
+    const ap = axes orelse return failErr("axes pointer is null");
+    const sp = shift orelse return failErr("shift pointer is null");
     const nd: usize = src.meta().ndim;
 
     var cur = mlx_array_new();
@@ -11733,7 +11792,7 @@ pub fn mlx_roll(
     s: mlx_stream,
 ) callconv(.c) c_int {
     const src = deviceBoxFromArr("roll", a) orelse return failDeviceBox("mlx_roll", a);
-    if (src.storage == .empty) return failErr("[roll] the array handle is empty");
+    if (src.storage == .empty) return failErr("the array handle is empty");
     const total = sumRollShifts(shift, shift_num) orelse return failErr("[roll] invalid or overflowing shift");
     var orig_shape: [ext.types.MAX_DIMS]c_int = @splat(0);
     const orig_nd: usize = src.meta().ndim;
@@ -12065,7 +12124,7 @@ pub fn mlx_slice_update(
         return failOp("mlx_slice_update", "cannot broadcast update into slice shape", &.{ src_arr, update_arr });
     }
     if (total_elems == 0) {
-        const out_empty = copyBoxContiguous(src) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
+        const out_empty = copyBoxForWrite(src) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
         assignResult(res, out_empty);
         return 0;
     }
@@ -12103,7 +12162,7 @@ pub fn mlx_slice_update(
         return 0;
     }
 
-    const out = copyBoxContiguous(src) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
+    const out = copyBoxForWrite(src) catch |err_val| return failOpErr("mlx_slice_update", err_val, &.{ src_arr, update_arr });
     defer out.release();
 
     // Stock MLX SliceUpdate::eval_gpu (`indexing.cpp:740-757`): prepare_slice + copy_gpu_inplace(GeneralGeneral).
@@ -12197,10 +12256,10 @@ fn runSliceUpdateOp(
     // Match stock ops.cpp:986 (`broadcast_to(astype(update), upd_shape)`): refuse when `update`
     // has more dims than the slice or any right-aligned dim cannot broadcast into `slice_dims`.
     if (!broadcastsInto(upd_raw, slice_dims[0..nd])) {
-        return failErr("[" ++ op_name ++ "] cannot broadcast update into slice shape");
+        return failErr("cannot broadcast update into slice shape");
     }
     if (total == 0) {
-        const out_empty = copyBoxContiguous(src) catch |err_val| return failOpErr(op_name, err_val, &.{ src_arr, update_arr });
+        const out_empty = copyBoxForWrite(src) catch |err_val| return failOpErr(op_name, err_val, &.{ src_arr, update_arr });
         assignResult(res, out_empty);
         return 0;
     }
@@ -12230,7 +12289,7 @@ fn runSliceUpdateOp(
     }
 
     // SliceUpdate::eval_gpu (indexing.cpp:733-860): copy the source, then one kernel updates the slice in place.
-    const out = copyBoxStock(src, src.meta().dtype) catch |err_val| return failOpErr(op_name, err_val, &.{ src_arr, update_arr });
+    const out = copyBoxForWrite(src) catch |err_val| return failOpErr(op_name, err_val, &.{ src_arr, update_arr });
     defer out.release();
     var out_offset: i64 = 0;
     var out_strides: [ext.types.MAX_DIMS]i64 = @splat(0);
@@ -12342,6 +12401,7 @@ pub fn mlx_slice_update_inplace(
     if (dst_box.storage == .empty or upd_raw.storage == .empty) return failOp("mlx_slice_update_inplace", "empty array", &.{ dst, update });
     const nd: usize = dst_box.meta().ndim;
     if (start_num != nd or stop_num != nd or strides_num != nd or nd == 0) return failOp("mlx_slice_update_inplace", "invalid argument", &.{ dst, update });
+    if (!elementsAreDistinct(dst_box.meta().shapeSlice(), dst_box.meta().stridesSlice())) return failOp("mlx_slice_update_inplace", "elements of the destination share memory", &.{ dst, update });
 
     var upd_owned: ?*ArrayBox = null;
     defer if (upd_owned) |u| u.release();
@@ -12420,44 +12480,6 @@ pub fn mlx_slice_update_inplace(
     return 0;
 }
 
-/// Stock `DynamicSliceUpdate::eval_gpu` (`mlx/backend/gpu/primitives.cpp:139-143`) +
-/// `set_copy_output_data` (`mlx/backend/common/copy.h:25-48`): copy `src` into a fresh output buffer
-/// keeping `src`'s strides iff `data_size != 1 && flags.contiguous && size == data_size`.
-fn copyBoxForDynamicSliceUpdate(src: *ArrayBox) ext.Error!*ArrayBox {
-    try src.materializeIfLazy();
-    const total = src.meta().elemCount();
-    const dt = src.meta().dtype;
-    if (total == 0) return allocOutputBox(src.meta().shapeSlice(), dt);
-
-    const nd: usize = src.meta().ndim;
-    const dst_tmp = try ext.Tensor.initContiguous(null, 0, null, src.meta().shapeSlice(), dt);
-    const l = src.layout();
-    const keep_layout = (l.data_size != 1) and l.flags.contiguous and (total == l.data_size);
-    const ctype: stock_copy.CopyType = if (l.data_size == 1)
-        .Scalar
-    else if (keep_layout)
-        .Vector
-    else
-        .General;
-    const plan = try stock_copy.planCopy(
-        dt,
-        dt,
-        src.meta().shape[0..nd],
-        src.meta().strides[0..nd],
-        dst_tmp.strides[0..nd],
-        l.data_size,
-        total,
-        ctype,
-        false,
-    );
-    const Runner = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, pl: stock_copy.CopyPlan) ext.Error!void {
-            return stock_copy.encodeCopyInplace(ctx, enc, st, outs[0].outputTensor(), &pl);
-        }
-    };
-    return encodeOpAlloc1(&.{src}, .{ .dims = src.meta().shapeSlice(), .dt = dt, .layout = if (keep_layout) l else null }, Runner.run, .{ (try src.gpuTensor()), plan });
-}
-
 fn computeDynamicOffsetBox(
     st_raw: *ArrayBox,
     strides_arr: [ext.types.MAX_DIMS]i64,
@@ -12496,11 +12518,11 @@ pub fn mlx_slice_dynamic(
 ) callconv(.c) c_int {
     const src = deviceBoxFromArr("slice_dynamic", a) orelse return failDeviceBox("mlx_slice_dynamic", a);
     const st_raw = deviceBoxFromArr("slice_dynamic", start) orelse return failDeviceBox("mlx_slice_dynamic", start);
-    if (src.storage == .empty or st_raw.storage == .empty) return failErr("[slice] the array handle is empty");
+    if (src.storage == .empty or st_raw.storage == .empty) return failErr("the array handle is empty");
 
     const nd: usize = src.meta().ndim;
-    const axes_slice: []const c_int = if (axes_num == 0) &.{} else (axes orelse return failErr("[slice] axes pointer is null"))[0..axes_num];
-    const size_slice: []const c_int = if (slice_size_num == 0) &.{} else (slice_size orelse return failErr("[slice] slice_size pointer is null"))[0..slice_size_num];
+    const axes_slice: []const c_int = if (axes_num == 0) &.{} else (axes orelse return failErr("axes pointer is null"))[0..axes_num];
+    const size_slice: []const c_int = if (slice_size_num == 0) &.{} else (slice_size orelse return failErr("slice_size pointer is null"))[0..slice_size_num];
 
     const norm = stock_slicing.normalizeDynamicSliceInputs(
         nd,
@@ -12568,10 +12590,10 @@ pub fn mlx_slice_update_dynamic(
     const src = deviceBoxFromArr("slice_update_dynamic", src_arr) orelse return failDeviceBox("mlx_slice_update_dynamic", src_arr);
     const upd_raw = deviceBoxFromArr("slice_update_dynamic", update_arr) orelse return failDeviceBox("mlx_slice_update_dynamic", update_arr);
     const st_raw = deviceBoxFromArr("slice_update_dynamic", start_arr) orelse return failDeviceBox("mlx_slice_update_dynamic", start_arr);
-    if (src.storage == .empty or upd_raw.storage == .empty or st_raw.storage == .empty) return failErr("[slice_update] the array handle is empty");
+    if (src.storage == .empty or upd_raw.storage == .empty or st_raw.storage == .empty) return failErr("the array handle is empty");
 
     const nd: usize = src.meta().ndim;
-    const axes_slice: []const c_int = if (axes_num == 0) &.{} else (axes orelse return failErr("[slice_update] axes pointer is null"))[0..axes_num];
+    const axes_slice: []const c_int = if (axes_num == 0) &.{} else (axes orelse return failErr("axes pointer is null"))[0..axes_num];
     const norm = stock_slicing.normalizeDynamicSliceInputs(
         nd,
         st_raw.meta().ndim,
@@ -12610,7 +12632,7 @@ pub fn mlx_slice_update_dynamic(
     upd_cast.materializeIfLazy() catch |err_val| return failOpErr("mlx_slice_update_dynamic", err_val, &.{ src_arr, update_arr, start_arr });
     const upd_bc_layout = broadcastLayout(upd_cast.layout(), up_shape[0..nd]);
 
-    const out = copyBoxForDynamicSliceUpdate(src) catch |err_val| return failOpErr("mlx_slice_update_dynamic", err_val, &.{ src_arr, update_arr, start_arr });
+    const out = copyBoxForWrite(src) catch |err_val| return failOpErr("mlx_slice_update_dynamic", err_val, &.{ src_arr, update_arr, start_arr });
     defer out.release();
 
     const plan = stock_copy.planCopy(
@@ -12961,7 +12983,7 @@ pub fn mlx_stack_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_int, s:
 /// axis gives the input and a 0-d array gives shape [1].
 pub fn mlx_flatten(res: *mlx_array, a: mlx_array, start_axis: c_int, end_axis: c_int, s: mlx_stream) callconv(.c) c_int {
     const src = logicalBoxFromArr("mlx_flatten", a) orelse return failOp("mlx_flatten", "null array handle", &.{a});
-    if (src.isEmpty()) return failErr("[flatten] the array handle is empty");
+    if (src.isEmpty()) return failErr("the array handle is empty");
     if (src.meta().dtype == .complex64) return failErr("[flatten] complex64 is not supported");
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[flatten] float64 is not supported on the GPU");
     const nd: c_int = @intCast(src.meta().ndim);
@@ -12990,9 +13012,9 @@ pub fn mlx_flatten(res: *mlx_array, a: mlx_array, start_axis: c_int, end_axis: c
 /// Stock's unflatten (ops.cpp, `Unflatten::output_shape`): one axis split into `shape`, where one entry may be -1.
 pub fn mlx_unflatten(res: *mlx_array, a: mlx_array, axis: c_int, shape: ?[*]const c_int, shape_num: usize, s: mlx_stream) callconv(.c) c_int {
     const src = logicalBoxFromArr("mlx_unflatten", a) orelse return failOp("mlx_unflatten", "null array handle", &.{a});
-    if (src.isEmpty()) return failErr("[unflatten] the array handle is empty");
+    if (src.isEmpty()) return failErr("the array handle is empty");
     if (shape_num == 0) return failErr("[unflatten] Shape to unflatten to cannot be empty.");
-    const new = (shape orelse return failErr("[unflatten] the shape pointer is null"))[0..shape_num];
+    const new = (shape orelse return failErr("the shape pointer is null"))[0..shape_num];
     const nd: usize = src.meta().ndim;
     const ax = normAxis(axis, nd) orelse return failErr("[unflatten] Invalid axes for the array's dimensions.");
     const len: i64 = src.meta().shape[ax];
@@ -13030,11 +13052,11 @@ pub fn mlx_unflatten(res: *mlx_array, a: mlx_array, axis: c_int, shape: ?[*]cons
 /// at_least_float, for an even count) is taken; a NaN anywhere in a float row gives NaN.
 pub fn mlx_median_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, keepdims: bool, s: mlx_stream) callconv(.c) c_int {
     const src = deviceBoxFromArr("median_axes", a) orelse return failDeviceBox("mlx_median_axes", a);
-    if (src.storage == .empty) return failErr("[median] the array handle is empty");
+    if (src.storage == .empty) return failErr("the array handle is empty");
     const nd: usize = src.meta().ndim;
     // No axes: stock's flatten(transpose(a), ndim, ndim) refuses start after end.
     if (axes_num == 0 and nd > 0) return failErr("[flatten] start_axis must be less than or equal to end_axis");
-    const ap: [*]const c_int = if (axes_num > 0) (axes orelse return failErr("[median] the axes pointer is null")) else undefined;
+    const ap: [*]const c_int = if (axes_num > 0) (axes orelse return failErr("the axes pointer is null")) else undefined;
     var is_axis: [ext.types.MAX_DIMS]bool = @splat(false);
     for (0..axes_num) |i| {
         const ax = normAxis(ap[i], nd) orelse return failErr("[median] axis is out of bounds for the array's dimensions.");
@@ -13142,10 +13164,10 @@ pub fn mlx_clear_streams() callconv(.c) c_int {
 /// indices give the input alone.
 pub fn mlx_split_sections(res: *mlx_vector_array, a: mlx_array, indices: ?[*]const c_int, indices_num: usize, axis: c_int, s: mlx_stream) callconv(.c) c_int {
     const src = logicalBoxFromArr("mlx_split_sections", a) orelse return failOp("mlx_split_sections", "null array handle", &.{a});
-    if (src.isEmpty()) return failErr("[split] the array handle is empty");
+    if (src.isEmpty()) return failErr("the array handle is empty");
     const nd: usize = src.meta().ndim;
     const ax = normAxis(axis, nd) orelse return failErr("[split] axis out of bounds");
-    const ip: [*]const c_int = if (indices_num > 0) (indices orelse return failErr("[split] the indices pointer is null")) else undefined;
+    const ip: [*]const c_int = if (indices_num > 0) (indices orelse return failErr("the indices pointer is null")) else undefined;
     const out_vec = mlx_vector_array_new();
     if (out_vec.ctx == null) return failOp("mlx_split_sections", "allocation failed", &.{a});
     var starts: [ext.types.MAX_DIMS]c_int = @splat(0);
@@ -13359,7 +13381,7 @@ pub fn mlx_repeat_axis(res: *mlx_array, arr: mlx_array, repeats: c_int, axis: c_
 
 pub fn mlx_repeat(res: *mlx_array, arr: mlx_array, repeats: c_int, s: mlx_stream) callconv(.c) c_int {
     const src = deviceBoxFromArr("repeat", arr) orelse return failDeviceBox("mlx_repeat", arr);
-    if (src.storage == .empty) return failErr("[repeat] the array handle is empty");
+    if (src.storage == .empty) return failErr("the array handle is empty");
     if (repeats < 0) return failErr("[repeat] Number of repeats cannot be negative");
     var flat = mlx_array_new();
     defer _ = mlx_array_free(flat);
@@ -13508,7 +13530,7 @@ pub fn mlx_zeros(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtyp
 /// Stock's zeros_like(a, dtype): zeros of a's shape in `dtype`.
 pub fn mlx_zeros_like_dtype(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
     const ab = logicalBoxFromArr("mlx_zeros_like_dtype", a) orelse return failOp("mlx_zeros_like_dtype", "null array handle", &.{a});
-    if (ab.isEmpty()) return failErr("[zeros_like] the array handle is empty");
+    if (ab.isEmpty()) return failErr("the array handle is empty");
     var dims: [ext.types.MAX_DIMS]c_int = undefined;
     for (ab.meta().shapeSlice(), 0..) |d, i| dims[i] = d;
     return mlx_zeros(res, &dims, ab.meta().ndim, dtype, s);
@@ -13516,7 +13538,7 @@ pub fn mlx_zeros_like_dtype(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: 
 
 pub fn mlx_zeros_like(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     const ab = logicalBoxFromArr("mlx_zeros_like", a) orelse return failOp("mlx_zeros_like", "null array handle", &.{a});
-    if (ab.isEmpty()) return failErr("[zeros_like] the array handle is empty");
+    if (ab.isEmpty()) return failErr("the array handle is empty");
     return mlx_zeros_like_dtype(res, a, ab.meta().dtype, s);
 }
 
@@ -13624,7 +13646,7 @@ pub fn mlx_ones(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype
 
 pub fn mlx_ones_like_dtype(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
     const ab = deviceBoxFromArr("ones_like_dtype", a) orelse return failDeviceBox("mlx_ones_like_dtype", a);
-    if (ab.storage == .empty) return failErr("[ones_like] the array handle is empty");
+    if (ab.storage == .empty) return failErr("the array handle is empty");
     var dims: [ext.types.MAX_DIMS]c_int = undefined;
     for (ab.meta().shapeSlice(), 0..) |d, i| dims[i] = d;
     return mlx_ones(res, &dims, ab.meta().ndim, dtype, s);
@@ -13632,7 +13654,7 @@ pub fn mlx_ones_like_dtype(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: m
 
 pub fn mlx_ones_like(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     const ab = deviceBoxFromArr("ones_like", a) orelse return failDeviceBox("mlx_ones_like", a);
-    if (ab.storage == .empty) return failErr("[ones_like] the array handle is empty");
+    if (ab.storage == .empty) return failErr("the array handle is empty");
     return mlx_ones_like_dtype(res, a, fromQsDType(ab.meta().dtype), s);
 }
 
@@ -13645,7 +13667,7 @@ fn triIdxDType(start: i64, stop: i64) mlx_dtype {
 /// Stock's matrix_transpose (ops.cpp): swaps the last two axes; refuses < 2-D inputs.
 pub fn mlx_matrix_transpose(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     const src = logicalBoxFromArr("mlx_matrix_transpose", a) orelse return failDeviceBox("mlx_matrix_transpose", a);
-    if (src.isEmpty()) return failErr("[matrix_transpose] the array handle is empty");
+    if (src.isEmpty()) return failErr("the array handle is empty");
     if (src.meta().dtype == .complex64) return failErr("[matrix_transpose] complex64 is not supported");
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[matrix_transpose] float64 is not supported on the GPU");
     const nd = src.meta().ndim;
@@ -13695,11 +13717,11 @@ pub fn mlx_atleast_3d(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c)
 /// Duplicate axes are idempotent (reversed once), matching stock's overwrite loop.
 pub fn mlx_flip_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, s: mlx_stream) callconv(.c) c_int {
     const src = logicalBoxFromArr("mlx_flip_axes", a) orelse return failDeviceBox("mlx_flip_axes", a);
-    if (src.isEmpty()) return failErr("[flip] the array handle is empty");
+    if (src.isEmpty()) return failErr("the array handle is empty");
     if (src.meta().dtype == .complex64) return failErr("[flip] complex64 is not supported");
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[flip] float64 is not supported on the GPU");
     if (axes_num == 0) return mlx_array_set(res, a);
-    const ap = axes orelse return failErr("[flip] axes pointer is null");
+    const ap = axes orelse return failErr("axes pointer is null");
     const nd: usize = src.meta().ndim;
     var starts: [ext.types.MAX_DIMS]c_int = @splat(0);
     var stops: [ext.types.MAX_DIMS]c_int = @splat(0);
@@ -13717,7 +13739,7 @@ pub fn mlx_flip_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_
 
 pub fn mlx_flip_axis(res: *mlx_array, a: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int {
     const src = logicalBoxFromArr("mlx_flip_axis", a) orelse return failDeviceBox("mlx_flip_axis", a);
-    if (src.isEmpty()) return failErr("[flip] the array handle is empty");
+    if (src.isEmpty()) return failErr("the array handle is empty");
     if (src.meta().dtype == .complex64) return failErr("[flip] complex64 is not supported");
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[flip] float64 is not supported on the GPU");
     const ax = [_]c_int{axis};
@@ -13726,7 +13748,7 @@ pub fn mlx_flip_axis(res: *mlx_array, a: mlx_array, axis: c_int, s: mlx_stream) 
 
 pub fn mlx_flip(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     const src = logicalBoxFromArr("mlx_flip", a) orelse return failDeviceBox("mlx_flip", a);
-    if (src.isEmpty()) return failErr("[flip] the array handle is empty");
+    if (src.isEmpty()) return failErr("the array handle is empty");
     if (src.meta().dtype == .complex64) return failErr("[flip] complex64 is not supported");
     if (src.meta().dtype == .float64 and !isCpuStream(s)) return failErr("[flip] float64 is not supported on the GPU");
     const nd: usize = src.meta().ndim;
@@ -13738,7 +13760,7 @@ pub fn mlx_flip(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int
 /// Stock's diff (ops.cpp): n-th discrete difference along `axis`.
 pub fn mlx_diff(res: *mlx_array, a: mlx_array, n: c_int, axis: c_int, s: mlx_stream) callconv(.c) c_int {
     const src = deviceBoxFromArr("diff", a) orelse return failDeviceBox("mlx_diff", a);
-    if (src.storage == .empty) return failErr("[diff] the array handle is empty");
+    if (src.storage == .empty) return failErr("the array handle is empty");
     const nd: usize = src.meta().ndim;
     const ax = normAxis(axis, nd) orelse return failErr("[diff] Axis is out of bounds for the array.");
     if (n < 0) return failErr("[diff] Order `n` must be non-negative.");
@@ -13790,7 +13812,7 @@ pub fn mlx_median_axis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: boo
 
 pub fn mlx_median(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int {
     const src = deviceBoxFromArr("median", a) orelse return failDeviceBox("mlx_median", a);
-    if (src.storage == .empty) return failErr("[median] the array handle is empty");
+    if (src.storage == .empty) return failErr("the array handle is empty");
     const nd: usize = src.meta().ndim;
     var all_axes: [ext.types.MAX_DIMS]c_int = undefined;
     for (0..nd) |d| all_axes[d] = @intCast(d);
@@ -13843,7 +13865,7 @@ pub fn mlx_tri(res: *mlx_array, n: c_int, m: c_int, k: c_int, dtype: mlx_dtype, 
 /// the diagonal dimension last after the remaining axes in their original order.
 pub fn mlx_diagonal(res: *mlx_array, a: mlx_array, offset: c_int, axis1: c_int, axis2: c_int, s: mlx_stream) callconv(.c) c_int {
     const src = deviceBoxFromArr("diagonal", a) orelse return failDeviceBox("mlx_diagonal", a);
-    if (src.storage == .empty) return failErr("[diagonal] the array handle is empty");
+    if (src.storage == .empty) return failErr("the array handle is empty");
     const nd: usize = src.meta().ndim;
     if (nd < 2) return failErr("[diagonal] requires an array of at least two dimensions");
     const ax1 = normAxis(axis1, nd) orelse return failErr("[diagonal] Invalid axis1 for array dimensions.");
@@ -13904,7 +13926,7 @@ pub fn mlx_diagonal(res: *mlx_array, a: mlx_array, offset: c_int, axis1: c_int, 
 /// (L + |k|) x (L + |k|) matrix with a 1-D array on its k-th diagonal.
 pub fn mlx_diag(res: *mlx_array, a: mlx_array, k: c_int, s: mlx_stream) callconv(.c) c_int {
     const src = deviceBoxFromArr("diag", a) orelse return failDeviceBox("mlx_diag", a);
-    if (src.storage == .empty) return failErr("[diag] the array handle is empty");
+    if (src.storage == .empty) return failErr("the array handle is empty");
     const nd: usize = src.meta().ndim;
     if (nd == 2) return mlx_diagonal(res, a, k, 0, 1, s);
     if (nd != 1) return failErr("[diag] Input must be 1- or 2-d.");
@@ -13988,13 +14010,13 @@ pub fn mlx_trace_axes(res: *mlx_array, a: mlx_array, offset: c_int, axis1: c_int
 
 pub fn mlx_trace(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     const src = deviceBoxFromArr("trace", a) orelse return failDeviceBox("mlx_trace", a);
-    if (src.storage == .empty) return failErr("[trace] the array handle is empty");
+    if (src.storage == .empty) return failErr("the array handle is empty");
     return mlx_trace_axes(res, a, 0, 0, 1, fromQsDType(src.meta().dtype), s);
 }
 
 fn runIsSignedInf(comptime op_name: []const u8, comptime negative: bool, res: *mlx_array, a: mlx_array, s: mlx_stream) c_int {
     const ab = deviceBoxFromArr(op_name, a) orelse return failDeviceBox(op_name, a);
-    if (ab.storage == .empty) return failErr("[" ++ op_name ++ "] the array handle is empty");
+    if (ab.storage == .empty) return failErr("the array handle is empty");
     if (!isFloatDType(ab.meta().dtype)) {
         var dims: [ext.types.MAX_DIMS]c_int = undefined;
         for (ab.meta().shapeSlice(), 0..) |d, i| dims[i] = d;
@@ -14017,7 +14039,7 @@ pub fn mlx_isneginf(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c
 
 pub fn mlx_isinf(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
     const ab = deviceBoxFromArr("isinf", a) orelse return failDeviceBox("mlx_isinf", a);
-    if (ab.storage == .empty) return failErr("[isinf] the array handle is empty");
+    if (ab.storage == .empty) return failErr("the array handle is empty");
     if (!isFloatDType(ab.meta().dtype)) {
         var dims: [ext.types.MAX_DIMS]c_int = undefined;
         for (ab.meta().shapeSlice(), 0..) |d, i| dims[i] = d;
@@ -14043,7 +14065,7 @@ pub fn mlx_nan_to_num(
     s: mlx_stream,
 ) callconv(.c) c_int {
     const ab = deviceBoxFromArr("nan_to_num", a) orelse return failDeviceBox("mlx_nan_to_num", a);
-    if (ab.storage == .empty) return failErr("[nan_to_num] the array handle is empty");
+    if (ab.storage == .empty) return failErr("the array handle is empty");
     const dt = ab.meta().dtype;
     if (!isFloatDType(dt)) return mlx_array_set(res, a);
 
@@ -14125,9 +14147,9 @@ pub fn mlx_eye(res: *mlx_array, n: c_int, m: c_int, k: c_int, dtype: mlx_dtype, 
 fn runTriMask(comptime is_upper: bool, res: *mlx_array, x: mlx_array, k: c_int, s: mlx_stream) c_int {
     const op_name = if (is_upper) "triu" else "tril";
     const src = deviceBoxFromArr(op_name, x) orelse return failDeviceBox("runTriMask", x);
-    if (src.storage == .empty) return failErr("[" ++ op_name ++ "] the array handle is empty");
+    if (src.storage == .empty) return failErr("the array handle is empty");
     const nd: usize = src.meta().ndim;
-    if (nd < 2) return failErr("[" ++ op_name ++ "] array must be at least 2-D");
+    if (nd < 2) return failErr("array must be at least 2-D");
     if (src.meta().elemCount() == 0) return mlx_copy(res, x, s);
 
     const h: i64 = src.meta().shape[nd - 2];
@@ -14671,7 +14693,7 @@ fn runStockUnary(comptime op_name: []const u8, op: stock_unary.UnaryOp, res: *ml
     const in_layout = ab.layout();
     const contig = in_layout.flags.contiguous;
     const plan = stock_unary.planUnary(op, target_dt, m.shapeSlice(), m.stridesSlice(), m.elemCount(), in_layout.data_size, contig) catch
-        return failErr("[" ++ op_name ++ "] MLX has no kernel for this input");
+        return failErr("MLX has no kernel for this input");
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, pl: stock_unary.UnaryPlan) ext.Error!void {
             return stock_unary.encodeUnary(ctx, enc, st, outs[0].outputTensor(), &pl);
@@ -14702,6 +14724,12 @@ pub fn mlx_tanh(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int
     return runStockUnary("tanh", .Tanh, res, a, true);
 }
 pub fn mlx_abs(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    if (mlx_array_dtype(a) == .complex64) { // ops.cpp:3267: the magnitude with a zero imaginary part, then its real part
+        var mag = mlx_array_new();
+        defer _ = mlx_array_free(mag);
+        if (stock_fft.unaryComplex64(&mag, a, .Abs, s) != 0) return failOpInner("mlx_abs", &.{a});
+        return stock_fft.unaryComplex64(res, mag, .Real, s);
+    }
     const ab = deviceBoxFromArr("abs", a) orelse return failDeviceBox("mlx_exp", a);
     if (ab.storage == .empty) return failOp("mlx_exp", "invalid argument", &.{a});
     if (ab.meta().dtype == .bool_) return mlx_copy(res, a, s);
@@ -15433,7 +15461,7 @@ pub fn mlx_multiply(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) 
 pub fn mlx_outer(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
     const ab = deviceBoxFromArr("outer", a) orelse return failDeviceBox("mlx_add", a);
     const bb = deviceBoxFromArr("outer", b) orelse return failDeviceBox("mlx_add", b);
-    if (ab.storage == .empty or bb.storage == .empty) return failErr("[outer] the array handle is empty");
+    if (ab.storage == .empty or bb.storage == .empty) return failErr("the array handle is empty");
     if (ab.meta().ndim != 1 or bb.meta().ndim != 1) return failErr("[outer] Inputs must be 1-D arrays.");
     const a_shape = [_]c_int{ @intCast(ab.meta().shape[0]), 1 };
     var a_col = mlx_array_new();
@@ -15614,7 +15642,7 @@ pub fn mlx_where(res: *mlx_array, condition: mlx_array, x: mlx_array, y: mlx_arr
     const cb_raw = deviceBoxFromArr("where", condition) orelse return failDeviceBox("mlx_where", condition);
     const xb_raw = deviceBoxFromArr("where", x) orelse return failDeviceBox("mlx_where", x);
     const yb_raw = deviceBoxFromArr("where", y) orelse return failDeviceBox("mlx_where", y);
-    if (cb_raw.storage == .empty or xb_raw.storage == .empty or yb_raw.storage == .empty) return failErr("[where] an array handle is empty");
+    if (cb_raw.storage == .empty or xb_raw.storage == .empty or yb_raw.storage == .empty) return failErr("an array handle is empty");
 
     const dt = dtype_rules.promote(xb_raw.meta().dtype, yb_raw.meta().dtype);
     const cb = castBox(cb_raw, .bool_) catch |e| return failOpErr("mlx_where", e, &.{ condition, x, y });
@@ -15778,7 +15806,7 @@ fn runStockReduceAxes(
     s: mlx_stream,
 ) c_int {
     const src = deviceBoxFromArr(op_name, a) orelse return failDeviceBox(op_name, a);
-    if (src.storage == .empty) return failErr("[" ++ op_name ++ "] the array handle is empty");
+    if (src.storage == .empty) return failErr("the array handle is empty");
     const nd: usize = src.meta().ndim;
 
     if (axes_num == 0) {
@@ -15786,7 +15814,7 @@ fn runStockReduceAxes(
         return mlx_array_set(res, a);
     }
 
-    const ap = axes orelse return failErr("[" ++ op_name ++ "] the axes pointer is null");
+    const ap = axes orelse return failErr("the axes pointer is null");
     var seen: [ext.types.MAX_DIMS]bool = @splat(false);
     var sorted_axes: [ext.types.MAX_DIMS]usize = undefined;
     for (ap[0..axes_num]) |axis| {
@@ -15929,7 +15957,7 @@ fn runStockReduceAxes(
     };
 
     const out: *ArrayBox = if (dec.scratch_elems > 0) blk_sc: {
-        const sc_len = std.math.cast(i32, dec.scratch_elems) orelse return failErr("[" ++ op_name ++ "] scratch exceeds i32");
+        const sc_len = std.math.cast(i32, dec.scratch_elems) orelse return failErr("scratch exceeds i32");
         const sc_dims = [_]i32{sc_len};
         const outs = encodeOpAllocN(2, &.{work_src}, .{
             .{ .dims = &sc_dims, .dt = dec.out_type },
@@ -15956,7 +15984,7 @@ fn runStockReduceAll(
     s: mlx_stream,
 ) c_int {
     const src = deviceBoxFromArr(op_name, a) orelse return failDeviceBox("runStockReduceAll", a);
-    if (src.storage == .empty) return failErr("[" ++ op_name ++ "] the array handle is empty");
+    if (src.storage == .empty) return failErr("the array handle is empty");
     const nd: usize = src.meta().ndim;
     var all_axes: [ext.types.MAX_DIMS]c_int = undefined;
     for (0..nd) |d| all_axes[d] = @intCast(d);
@@ -16052,11 +16080,11 @@ fn logSumExpLastAxis(x: *ArrayBox) ext.Error!*ArrayBox {
 /// Stock's `logsumexp(a, axes, keepdims)` (mlx/ops.cpp:3211-3257).
 pub fn mlx_logsumexp_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, keepdims: bool, s: mlx_stream) callconv(.c) c_int {
     const src = deviceBoxFromArr("logsumexp_axes", a) orelse return failDeviceBox("mlx_logsumexp_axes", a);
-    if (src.storage == .empty) return failErr("[logsumexp] the array handle is empty");
+    if (src.storage == .empty) return failErr("the array handle is empty");
     if (src.meta().elemCount() == 0) return failErr("[logsumexp] Received empty array.");
     const nd: usize = src.meta().ndim;
     if (nd == 0 and axes_num > 0) return failErr("[logsumexp] Received non-empty axes for array with 0 dimensions.");
-    const ap: []const c_int = if (axes_num > 0) (axes orelse return failErr("[logsumexp] the axes pointer is null"))[0..axes_num] else &.{};
+    const ap: []const c_int = if (axes_num > 0) (axes orelse return failErr("the axes pointer is null"))[0..axes_num] else &.{};
 
     // Stock compares the caller's axes as given, so {0, -1} on shape (1, N) takes the composition.
     var reduce_last_dim = axes_num > 0 and (ap[axes_num - 1] == @as(c_int, @intCast(nd)) - 1 or ap[axes_num - 1] == -1);
@@ -16163,7 +16191,7 @@ const Chain = struct {
 
 pub fn mlx_logsumexp(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int {
     const src = deviceBoxFromArr("logsumexp", a) orelse return failDeviceBox("mlx_logsumexp", a);
-    if (src.storage == .empty) return failErr("[logsumexp] the array handle is empty");
+    if (src.storage == .empty) return failErr("the array handle is empty");
     const nd: usize = src.meta().ndim;
     var all_axes: [ext.types.MAX_DIMS]c_int = undefined;
     for (0..nd) |d| all_axes[d] = @intCast(d);
@@ -16180,7 +16208,7 @@ pub fn mlx_sum_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_n
 }
 pub fn mlx_mean(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int {
     const src = deviceBoxFromArr("mean", a) orelse return failDeviceBox("mlx_mean", a);
-    if (src.storage == .empty) return failErr("[mean] the array handle is empty");
+    if (src.storage == .empty) return failErr("the array handle is empty");
     const nd: usize = src.meta().ndim;
     var all_axes: [ext.types.MAX_DIMS]c_int = undefined;
     for (0..nd) |d| all_axes[d] = @intCast(d);
@@ -16252,12 +16280,12 @@ pub fn mlx_any_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_n
 ///   else: divide(sum(v, axes, keepdims), scalar(max(0, numel - ddof), out_dt))
 pub fn mlx_var_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, keepdims: bool, ddof: c_int, s: mlx_stream) callconv(.c) c_int {
     const src = deviceBoxFromArr("var", a) orelse return failDeviceBox("mlx_var_axes", a);
-    if (src.storage == .empty) return failErr("[var] the array handle is empty");
+    if (src.storage == .empty) return failErr("the array handle is empty");
     const nd: usize = src.meta().ndim;
     const out_dt: ext.DType = if (isFloatDType(src.meta().dtype)) src.meta().dtype else .float32;
     var numel: f64 = 1.0;
     if (axes_num > 0) {
-        const ap = axes orelse return failErr("[var] the axes pointer is null");
+        const ap = axes orelse return failErr("the axes pointer is null");
         var seen: [ext.types.MAX_DIMS]bool = @splat(false);
         for (ap[0..axes_num]) |axis| {
             const ax = normAxis(axis, nd) orelse return failErr("[var] axis out of bounds");
@@ -16310,7 +16338,7 @@ pub fn mlx_var_axis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, 
 
 pub fn mlx_var(res: *mlx_array, a: mlx_array, keepdims: bool, ddof: c_int, s: mlx_stream) callconv(.c) c_int {
     const src = deviceBoxFromArr("var", a) orelse return failDeviceBox("mlx_var", a);
-    if (src.storage == .empty) return failErr("[var] the array handle is empty");
+    if (src.storage == .empty) return failErr("the array handle is empty");
     const nd: usize = src.meta().ndim;
     var all_axes: [ext.types.MAX_DIMS]c_int = undefined;
     for (0..nd) |d| all_axes[d] = @intCast(d);
@@ -16331,7 +16359,7 @@ pub fn mlx_std_axis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, 
 
 pub fn mlx_std(res: *mlx_array, a: mlx_array, keepdims: bool, ddof: c_int, s: mlx_stream) callconv(.c) c_int {
     const src = deviceBoxFromArr("std", a) orelse return failDeviceBox("mlx_std", a);
-    if (src.storage == .empty) return failErr("[std] the array handle is empty");
+    if (src.storage == .empty) return failErr("the array handle is empty");
     const nd: usize = src.meta().ndim;
     var all_axes: [ext.types.MAX_DIMS]c_int = undefined;
     for (0..nd) |d| all_axes[d] = @intCast(d);
@@ -16426,7 +16454,7 @@ fn runArgReduceAxis(comptime name: []const u8, res: *mlx_array, a: mlx_array, ax
 /// singleton dims when `keepdims && a.ndim() > 0` (0-d always squeezes to 0-d).
 fn runArgReduce(comptime name: []const u8, res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) c_int {
     const src = deviceBoxFromArr(name, a) orelse return failDeviceBox(name, a);
-    if (src.storage == .empty) return failErr("[" ++ name ++ "] the array handle is empty");
+    if (src.storage == .empty) return failErr("the array handle is empty");
     if (src.meta().elemCount() == 0) return failErr("[" ++ name ++ "] Cannot " ++ name ++ " reduce zero size array.");
     const nd: usize = src.meta().ndim;
     var flat = mlx_array_new();
@@ -16450,13 +16478,13 @@ pub fn mlx_argmin(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) 
 /// `Scan` (mlx/ops.cpp:4426-4576, mlx/backend/metal/scan.cpp). `dtype` is stock's astype before the scan.
 fn runScan(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, op: stock_scan.ReduceType, dtype: mlx_optional_dtype) c_int {
     const src = deviceBoxFromArr(op_name, a) orelse return failDeviceBox(op_name, a);
-    if (src.storage == .empty) return failErr("[" ++ op_name ++ "] the array handle is empty");
+    if (src.storage == .empty) return failErr("the array handle is empty");
     const ax = normAxis(axis, src.meta().ndim) orelse return failErr("[" ++ op_name ++ "] Axis is out of bounds for the array.");
     var in_dt = src.meta().dtype;
     if (op == .logaddexp) {
         if (!isFloatDType(in_dt)) in_dt = .float32;
     } else if (dtype.has_value) {
-        in_dt = toQsDType(dtype.value) catch return failErr("[" ++ op_name ++ "] unsupported dtype");
+        in_dt = toQsDType(dtype.value) catch return failErr("unsupported dtype");
     }
     const out_dt: ext.DType = if (op == .sum and in_dt == .bool_) .int32 else in_dt;
     if (src.meta().elemCount() == 0) {
@@ -16578,7 +16606,7 @@ fn buildStockIndexingMeta(m: TensorMeta) stock_indexing.ArrayMeta {
 pub fn mlx_take_axis(res: *mlx_array, table: mlx_array, ids: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int {
     const t_raw = deviceBoxFromArr("take_axis", table) orelse return failDeviceBox("mlx_take_axis", table);
     const id_raw = deviceBoxFromArr("take_axis", ids) orelse return failDeviceBox("mlx_take_axis", ids);
-    if (t_raw.storage == .empty or id_raw.storage == .empty) return failErr("[take] empty array handle");
+    if (t_raw.storage == .empty or id_raw.storage == .empty) return failErr("empty array handle");
     const nd: usize = t_raw.meta().ndim;
     const ax = normAxis(axis, nd) orelse return failErr("[take] Received invalid axis for array dimensions.");
     if (t_raw.meta().shape[ax] == 0 and id_raw.meta().elemCount() != 0)
@@ -16672,11 +16700,11 @@ pub fn mlx_embed_take_tile(
 /// routes through `stock_indexing.decideGather` / `encodeGather` (`gather_front` or `gather`).
 pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes: ?[*]const c_int, axes_num: usize, slice_sizes: ?[*]const c_int, slice_sizes_num: usize, s: mlx_stream) callconv(.c) c_int {
     const src = deviceBoxFromArr("gather", a) orelse return failDeviceBox("mlx_gather", a);
-    if (src.storage == .empty) return failErr("[gather] the array handle is empty");
+    if (src.storage == .empty) return failErr("the array handle is empty");
     const nd: usize = src.meta().ndim;
     const n_idx = mlx_vector_array_size(indices);
     if (n_idx > nd) return failErr("[gather] Too many index arrays.");
-    const ap: [*]const c_int = if (axes_num > 0) (axes orelse return failErr("[gather] the axes pointer is null")) else undefined;
+    const ap: [*]const c_int = if (axes_num > 0) (axes orelse return failErr("the axes pointer is null")) else undefined;
     var seen: [ext.types.MAX_DIMS]bool = @splat(false);
     var axes_i32: [ext.types.MAX_DIMS]i32 = @splat(0);
     for (0..axes_num) |i| {
@@ -16707,7 +16735,7 @@ pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes
     }
 
     if (slice_sizes_num != nd) return failErr("[gather] Got slice_sizes with the wrong size for the array.");
-    const sp: [*]const c_int = if (nd > 0) (slice_sizes orelse return failErr("[gather] the slice_sizes pointer is null")) else undefined;
+    const sp: [*]const c_int = if (nd > 0) (slice_sizes orelse return failErr("the slice_sizes pointer is null")) else undefined;
     const a_size = src.meta().elemCount();
     var slice_total: usize = 1;
     var slice_i32: [ext.types.MAX_DIMS]i32 = @splat(0);
@@ -16845,7 +16873,7 @@ pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes
 /// Stock `ops.cpp:3984-3986`: `take(a, indices) = take(flatten(a), indices, 0)`.
 pub fn mlx_take(res: *mlx_array, a: mlx_array, indices: mlx_array, s: mlx_stream) callconv(.c) c_int {
     const ab = deviceBoxFromArr("take", a) orelse return failDeviceBox("mlx_take", a);
-    if (ab.storage == .empty) return failErr("[take] empty array handle");
+    if (ab.storage == .empty) return failErr("empty array handle");
     const flat_sh = [_]c_int{@intCast(ab.meta().elemCount())};
     var flat = mlx_array_new();
     defer _ = mlx_array_free(flat);
@@ -16945,7 +16973,7 @@ fn runStockScatterAxis(res: *mlx_array, a: mlx_array, indices: mlx_array, values
     const idx_raw = deviceBoxFromArr("scatter_axis", indices) orelse return failDeviceBox("runStockScatterAxis", indices);
     const val_raw = deviceBoxFromArr("scatter_axis", values) orelse return failDeviceBox("runStockScatterAxis", values);
     if (src_raw.storage == .empty or idx_raw.storage == .empty or val_raw.storage == .empty)
-        return failErr("[scatter_axis] empty array handle");
+        return failErr("empty array handle");
     const nd: usize = src_raw.meta().ndim;
     const ax = normAxis(axis, nd) orelse return failErr("[scatter_axis] axis out of bounds");
     if (idx_raw.meta().ndim != nd) return failErr("[scatter_axis] Indices dimension does not match array dimension.");
@@ -17099,11 +17127,11 @@ fn runStockScatter(
 ) c_int {
     const src = deviceBoxFromArr("scatter", a) orelse return failDeviceBox("runStockScatter", a);
     const upd_raw = deviceBoxFromArr("scatter", updates) orelse return failDeviceBox("runStockScatter", updates);
-    if (src.storage == .empty or upd_raw.storage == .empty) return failErr("[scatter] empty array handle");
+    if (src.storage == .empty or upd_raw.storage == .empty) return failErr("empty array handle");
     const nd: usize = src.meta().ndim;
     const n_idx = mlx_vector_array_size(indices);
     if (n_idx > nd) return failErr("[scatter] Too many index arrays.");
-    const ap: [*]const c_int = if (axes_num > 0) (axes orelse return failErr("[scatter] the axes pointer is null")) else undefined;
+    const ap: [*]const c_int = if (axes_num > 0) (axes orelse return failErr("the axes pointer is null")) else undefined;
     var seen: [ext.types.MAX_DIMS]bool = @splat(false);
     var axes_i32: [ext.types.MAX_DIMS]i32 = @splat(0);
     for (0..axes_num) |i| {
@@ -17287,7 +17315,7 @@ pub fn mlx_masked_scatter(res: *mlx_array, a: mlx_array, mask: mlx_array, src: m
     const mask_box = deviceBoxFromArr("masked_scatter", mask) orelse return failDeviceBox("mlx_masked_scatter", mask);
     const src_box = deviceBoxFromArr("masked_scatter", src) orelse return failDeviceBox("mlx_masked_scatter", src);
     if (a_box.storage == .empty or mask_box.storage == .empty or src_box.storage == .empty)
-        return failErr("[masked_scatter] empty array handle");
+        return failErr("empty array handle");
     if (mask_box.meta().dtype != .bool_)
         return failErr("[masked_scatter] The mask has to be boolean.");
     const a_nd: usize = a_box.meta().ndim;
@@ -19953,7 +19981,7 @@ fn runConvGeneral(
 ) c_int {
     const in0 = deviceBoxFromArr("conv", input) orelse return failDeviceBox("runConvGeneral", input);
     const wt0 = deviceBoxFromArr("conv", weight) orelse return failDeviceBox("runConvGeneral", weight);
-    if (in0.storage == .empty or wt0.storage == .empty) return failErr("[conv] the array handle is empty");
+    if (in0.storage == .empty or wt0.storage == .empty) return failErr("the array handle is empty");
     const im = in0.meta();
     const wm = wt0.meta();
     if (groups != 1 and im.ndim != 3 and im.ndim != 4) return failErr("[conv] Can only handle groups != 1 in 1D or 2D convolutions.");
@@ -20082,7 +20110,7 @@ fn runConvTranspose(
 ) c_int {
     const in = deviceBoxFromArr("conv", input) orelse return failDeviceBox("runConvTranspose", input);
     const wt = deviceBoxFromArr("conv", weight) orelse return failDeviceBox("runConvTranspose", weight);
-    if (in.storage == .empty or wt.storage == .empty) return failErr("[conv] the array handle is empty");
+    if (in.storage == .empty or wt.storage == .empty) return failErr("the array handle is empty");
     if (in.meta().ndim != spatial + 2 or wt.meta().ndim != spatial + 2) return failErr("[conv] Invalid input or weight dimensions for the transposed convolution.");
     var lo: [spatial]c_int = undefined;
     var hi: [spatial]c_int = undefined;
@@ -20133,7 +20161,7 @@ pub fn mlx_conv_transpose3d(res: *mlx_array, input: mlx_array, weight: mlx_array
 /// `hadamard_transform` (mlx/ops.cpp:542-569).
 pub fn mlx_hadamard_transform(res: *mlx_array, a: mlx_array, scale_: mlx_optional_float, s: mlx_stream) callconv(.c) c_int {
     const src = deviceBoxFromArr("hadamard_transform", a) orelse return failDeviceBox("mlx_hadamard_transform", a);
-    if (src.storage == .empty) return failErr("[hadamard_transform] the array handle is empty");
+    if (src.storage == .empty) return failErr("the array handle is empty");
     const size = src.meta().elemCount();
     if (size == 0) return failErr("[hadamard_transform] Does not support empty arrays.");
     const nd = src.meta().ndim;
@@ -20169,9 +20197,9 @@ pub fn mlx_hadamard_transform(res: *mlx_array, a: mlx_array, scale_: mlx_optiona
 /// `fftshift_impl` (mlx/fft.cpp:228-256): a roll by half of each axis, which takes every dtype.
 fn runFftShift(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, inverse: bool, s: mlx_stream) c_int {
     const src = deviceBoxFromArr("fftshift", a) orelse return failDeviceBox("runFftShift", a);
-    if (src.storage == .empty) return failErr("[fftshift] the array handle is empty");
+    if (src.storage == .empty) return failErr("the array handle is empty");
     if (axes_num == 0) return mlx_array_set(res, a);
-    const ax = (axes orelse return failErr("[fftshift] the axes pointer is null"))[0..axes_num];
+    const ax = (axes orelse return failErr("the axes pointer is null"))[0..axes_num];
     const shifts = std.heap.c_allocator.alloc(c_int, axes_num) catch return failErr("OutOfMemory");
     defer std.heap.c_allocator.free(shifts);
     for (ax, shifts) |axis, *shift| {
@@ -22632,7 +22660,7 @@ pub fn mlx_random_uniform(
     const dims = randomShape(shape, shape_num) orelse return failOp("mlx_random_uniform", "invalid argument", &.{ low, high, key });
     const lo_raw = deviceBoxFromArr("random_uniform", low) orelse return failDeviceBox("mlx_random_uniform", low);
     const hi_raw = deviceBoxFromArr("random_uniform", high) orelse return failDeviceBox("mlx_random_uniform", high);
-    if (lo_raw.storage == .empty or hi_raw.storage == .empty) return failErr("[uniform] an array handle is empty");
+    if (lo_raw.storage == .empty or hi_raw.storage == .empty) return failErr("an array handle is empty");
     if (!canBroadcastInto(lo_raw.meta(), dims.slice()) or !canBroadcastInto(hi_raw.meta(), dims.slice())) {
         return failErr("[uniform] Cannot generate random values of the shape from the broadcasted shape of low and high.");
     }
@@ -22773,7 +22801,7 @@ pub fn mlx_random_randint(
 /// Stock's `bernoulli` (random.cpp:320-343).
 pub fn mlx_random_bernoulli(res: *mlx_array, p: mlx_array, shape: ?[*]const c_int, shape_num: usize, key: mlx_array, s: mlx_stream) callconv(.c) c_int {
     const pb = deviceBoxFromArr("random_bernoulli", p) orelse return failDeviceBox("mlx_random_bernoulli", p);
-    if (pb.storage == .empty) return failErr("[bernoulli] the array handle is empty");
+    if (pb.storage == .empty) return failErr("the array handle is empty");
     if (!isFloatDType(pb.meta().dtype)) return failErr("[bernoulli] bernoulli probability `p` must be a float type.");
     const dims = randomShape(shape, shape_num) orelse return failOp("mlx_random_bernoulli", "invalid argument", &.{ p, key });
     if (!canBroadcastInto(pb.meta(), dims.slice())) return failErr("[bernoulli] shape of `p` is incompatible with argument `shape`.");
@@ -22960,7 +22988,7 @@ pub fn mlx_random_categorical_num_samples(res: *mlx_array, logits_: mlx_array, a
 pub fn mlx_searchsorted(res: *mlx_array, sorted_sequence: mlx_array, values: mlx_array, side: ?[*:0]const u8, _: mlx_stream) callconv(.c) c_int {
     const a_raw = deviceBoxFromArr("searchsorted", sorted_sequence) orelse return failDeviceBox("mlx_searchsorted", sorted_sequence);
     const v_raw = deviceBoxFromArr("searchsorted", values) orelse return failDeviceBox("mlx_searchsorted", values);
-    if (a_raw.storage == .empty or v_raw.storage == .empty) return failErr("[searchsorted] an array handle is empty");
+    if (a_raw.storage == .empty or v_raw.storage == .empty) return failErr("an array handle is empty");
     const side_s = std.mem.span(side orelse return failErr("[searchsorted] the side is null"));
     const right = std.mem.eql(u8, side_s, "right");
     if (!right and !std.mem.eql(u8, side_s, "left")) return failErr("[searchsorted] Invalid side. Expected 'left' or 'right'.");
@@ -22998,7 +23026,7 @@ pub fn mlx_searchsorted(res: *mlx_array, sorted_sequence: mlx_array, values: mlx
 pub fn mlx_divmod(res: *mlx_vector_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int {
     const ab_raw = deviceBoxFromArr("divmod", a) orelse return failDeviceBox("mlx_divmod", a);
     const bb_raw = deviceBoxFromArr("divmod", b) orelse return failDeviceBox("mlx_divmod", b);
-    if (ab_raw.storage == .empty or bb_raw.storage == .empty) return failErr("[divmod] an array handle is empty");
+    if (ab_raw.storage == .empty or bb_raw.storage == .empty) return failErr("an array handle is empty");
     const dt = dtype_rules.promote(ab_raw.meta().dtype, bb_raw.meta().dtype);
     const ab = castBox(ab_raw, dt) catch |e| return failOpErr("mlx_divmod", e, &.{ a, b });
     defer ab.release();
@@ -23049,7 +23077,7 @@ pub fn mlx_divmod(res: *mlx_vector_array, a: mlx_array, b: mlx_array, _: mlx_str
 pub fn mlx_fast_cross_entropy(res: *mlx_array, logits: mlx_array, targets: mlx_array, _: mlx_stream) callconv(.c) c_int {
     const lb = deviceBoxFromArr("cross_entropy", logits) orelse return failDeviceBox("mlx_fast_cross_entropy", logits);
     const tb = deviceBoxFromArr("cross_entropy", targets) orelse return failDeviceBox("mlx_fast_cross_entropy", targets);
-    if (lb.storage == .empty or tb.storage == .empty) return failErr("[cross_entropy] an array handle is empty");
+    if (lb.storage == .empty or tb.storage == .empty) return failErr("an array handle is empty");
     if (lb.meta().ndim < 1) return failErr("[cross_entropy] logits must have at least 1 dimension but got input with 0 dimensions.");
     const rows = lb.meta().shapeSlice()[0 .. lb.meta().ndim - 1];
     if (!std.mem.eql(i32, tb.meta().shapeSlice(), rows)) return failErr("[cross_entropy] targets shape does not match logits shape with the last axis removed.");
@@ -25067,6 +25095,7 @@ pub const slice_a_test = struct {
         return tls_err_frame != null;
     }
     pub const EpochStream = ActiveStream;
+    pub const elementsAreDistinctForTest = elementsAreDistinct;
     pub const Kind = ExternalKind;
     pub const EPOCH_NONE_VAL: u64 = EPOCH_NONE;
     pub const EPOCH_UNBOUNDED_VAL: u64 = EPOCH_UNBOUNDED;

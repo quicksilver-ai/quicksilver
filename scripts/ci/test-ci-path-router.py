@@ -925,8 +925,12 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertIn("mlx_fast_scaled_dot_product_attention", p_sdpa["parity_exports"], p_sdpa)
         for unmapped_k in (
             "packages/groups/ops/kernels/qs_mystery_unmapped.metal",
-            "packages/groups/ops/kernels/qs_mlx_future_op.metal",
-            "packages/groups/elem/kernels/qs_mlx_future_op.metal",
+            "packages/groups/ops/kernels/qs_mlx_copy.metal",
+            "packages/groups/ops/kernels/qs_mlx_random.metal",
+            "packages/groups/ops/kernels/qs_mlx_sort.metal",
+            "src/mlx_compat/stock_binary.zig",
+            "src/mlx_compat/stock_unary.zig",
+            "src/mlx_compat/stock_reduce.zig",
         ):
             with self.subTest(unmapped_k=unmapped_k):
                 p_unk_k = self._decide([unmapped_k])

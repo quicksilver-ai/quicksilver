@@ -7686,7 +7686,7 @@ test "gpu: MLX's own error text reaches the handler as MLX writes it" {
     }
 
     const s = m.gpuStream();
-    const a = m.mlx_array_new_data(&[_]f32{ 4, 1, 1, 5 }, &[_]c_int{ 2, 2 }, 2, .float32);
+    const a = test_operands.mlxValues(&[_]f32{ 4, 1, 1, 5 }, &[_]c_int{ 2, 2 }, .float32);
     defer _ = m.mlx_array_free(a);
     var out = m.mlx_array_new();
     defer _ = m.mlx_array_free(out);
@@ -7703,4 +7703,79 @@ test "gpu: MLX's own error text reaches the handler as MLX writes it" {
     try std.testing.expect(std.mem.startsWith(u8, cap.text(), "[linalg::"));
     try std.testing.expect(std.mem.endsWith(u8, cap.text(), refused));
     try std.testing.expectEqual(@as(usize, 3), cap.calls);
+}
+
+test "gpu: a slice update writes one row of a broadcast, never the memory its rows share" {
+    const m = qs.mlx;
+    const s = m.gpuStream();
+    const one = test_operands.mlxValues(&[_]f32{ 1, 2, 3, 4 }, &[_]c_int{ 1, 4 }, .float32);
+    defer _ = m.mlx_array_free(one);
+    const upd = test_operands.mlxValues(&[_]f32{ 10, 20, 30, 40 }, &[_]c_int{ 1, 4 }, .float32);
+    defer _ = m.mlx_array_free(upd);
+    var src = m.mlx_array_new();
+    defer _ = m.mlx_array_free(src);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_broadcast_to(&src, one, &[_]c_int{ 3, 4 }, 2, s));
+    const st = [_]c_int{ 1, 0 };
+    const sp = [_]c_int{ 2, 4 };
+    const sd = [_]c_int{ 1, 1 };
+
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_add(&out, src, upd, &st, 2, &sp, 2, &sd, 2, s));
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4, 11, 22, 33, 44, 1, 2, 3, 4 }, m.mlx_array_data_float32(out).?[0..12]);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&out, src, upd, &st, 2, &sp, 2, &sd, 2, s));
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4, 10, 20, 30, 40, 1, 2, 3, 4 }, m.mlx_array_data_float32(out).?[0..12]);
+
+    // A cast keeps the broadcast's strides. Its rows share memory, so the in-place write is refused.
+    var cast = m.mlx_array_new();
+    defer _ = m.mlx_array_free(cast);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_astype(&cast, src, .int32, s));
+    try std.testing.expect(m.mlx_slice_update_inplace(cast, upd, &st, 2, &sp, 2, &sd, 2, s) != 0);
+    var drain: [1024]u8 = undefined;
+    try std.testing.expect(std.mem.indexOf(u8, m.takeError(&drain).?, "share memory") != null);
+}
+
+test "gpu: complex64 reversed slice, abs and norm, and no -0.0 in L" {
+    const m = qs.mlx;
+    const s = m.gpuStream();
+    const cpu = m.mlx_default_cpu_stream_new();
+    const c = test_operands.mlxValues(&[_]f32{ 3, -4, 0, 1, 6, 8, -2, 0 }, &[_]c_int{4}, .complex64);
+    defer _ = m.mlx_array_free(c);
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&out, c, &[_]c_int{3}, 1, &[_]c_int{-5}, 1, &[_]c_int{-1}, 1, cpu));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+    const rev: [*]align(1) const f32 = @ptrCast(m.mlx_array_data_uint8(out).?);
+    try std.testing.expectEqualSlices(f32, &.{ -2, 0, 6, 8, 0, 1, 3, -4 }, @as([*]const f32, @alignCast(rev))[0..8]);
+
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_norm_l2(&out, c, null, 0, false, s));
+    try std.testing.expectEqual(m.mlx_dtype.float32, m.mlx_array_dtype(out));
+    try std.testing.expectApproxEqRel(@as(f32, @sqrt(130.0)), m.mlx_array_data_float32(out).?[0], 1e-6);
+
+    var ab = m.mlx_array_new();
+    defer _ = m.mlx_array_free(ab);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_abs(&ab, c, s));
+    try std.testing.expectEqualSlices(f32, &.{ 5, 1, 10, 2 }, m.mlx_array_data_float32(ab).?[0..4]);
+
+    const a = test_operands.mlxValues(&[_]f32{ 0, 1, -2, 1 }, &[_]c_int{ 2, 2 }, .float32);
+    defer _ = m.mlx_array_free(a);
+    var plu = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(plu);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_linalg_lu(&plu, a, cpu));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&out, plu, 1));
+    try std.testing.expectEqual(@as(u32, 0), @as(u32, @bitCast(m.mlx_array_data_float32(out).?[2])));
+}
+
+test "gpu: abs of 70,000 complex64 elements runs MLX's kernel" {
+    const m = qs.mlx;
+    const s = m.gpuStream();
+    const vals = try std.testing.allocator.alloc(f32, 2 * 70_000);
+    defer std.testing.allocator.free(vals);
+    for (vals, 0..) |*v, i| v.* = if (i % 2 == 0) 3 else -4;
+    const dense = test_operands.mlxValues(vals, &.{70_000}, .complex64);
+    defer _ = m.mlx_array_free(dense);
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_abs(&out, dense, s));
+    for (m.mlx_array_data_float32(out).?[0..70_000]) |v| try std.testing.expectEqual(@as(f32, 5), v);
 }

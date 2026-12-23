@@ -644,7 +644,8 @@ fn luTyped(comptime T: type, a: mlx_array, s: mlx_stream) !struct { p: mlx_array
         const u_mat = u_buf[b * k * n ..][0 .. k * n];
         for (0..m) |i| {
             for (0..k) |j| {
-                l_mat[i * k + j] = if (i > j) lu_mat[j * m + i] else if (i == j) 1.0 else 0.0;
+                // linalg.cpp:664 adds eye(M, K), so a -0.0 below the diagonal becomes 0.0.
+                l_mat[i * k + j] = if (i > j) lu_mat[j * m + i] + 0.0 else if (i == j) 1.0 else 0.0;
             }
         }
         for (0..k) |i| {
@@ -696,7 +697,7 @@ pub fn mlx_linalg_lu(res: *mlx_vector_array, a: mlx_array, s: mlx_stream) callco
     }
     const items = [_]mlx_array{ out.p, out.l, out.u };
     const vec = mlx.mlx_vector_array_new_data(&items, 3);
-    if (vec.ctx == null) return mlx.failErr("[linalg::lu] out of memory");
+    if (vec.ctx == null) return mlx.failErr("out of memory");
     if (res.ctx != null) _ = mlx.mlx_vector_array_free(res.*);
     res.* = vec;
     return 0;
@@ -836,7 +837,7 @@ pub fn mlx_linalg_svd(res: *mlx_vector_array, a: mlx_array, compute_uv: bool, s:
         const items = [_]mlx_array{out.s_arr};
         break :blk mlx.mlx_vector_array_new_data(&items, 1);
     };
-    if (vec.ctx == null) return mlx.failErr("[linalg::svd] out of memory");
+    if (vec.ctx == null) return mlx.failErr("out of memory");
     if (res.ctx != null) _ = mlx.mlx_vector_array_free(res.*);
     res.* = vec;
     return 0;
@@ -1785,8 +1786,14 @@ pub fn mlx_linalg_slogdet(res_0: *mlx_array, res_1: *mlx_array, a: mlx_array, s:
         var abs_raw = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(abs_raw);
         if (mlx.mlx_abs(&abs_raw, raw, s) != 0) return mlx.failOpInner("mlx_linalg_slogdet", &.{a});
-        if (mlx.mlx_sign(res_0, raw, s) != 0) return mlx.failOpInner("mlx_linalg_slogdet", &.{a});
-        if (mlx.mlx_log(res_1, abs_raw, s) != 0) return mlx.failOpInner("mlx_linalg_slogdet", &.{a});
+        var sign = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sign);
+        var logdet = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(logdet);
+        if (mlx.mlx_sign(&sign, raw, s) != 0) return mlx.failOpInner("mlx_linalg_slogdet", &.{a});
+        if (mlx.mlx_log(&logdet, abs_raw, s) != 0) return mlx.failOpInner("mlx_linalg_slogdet", &.{a});
+        if (mlx.mlx_array_set(res_0, sign) != 0) return mlx.failOpInner("mlx_linalg_slogdet", &.{a});
+        if (mlx.mlx_array_set(res_1, logdet) != 0) return mlx.failOpInner("mlx_linalg_slogdet", &.{a});
         return 0;
     }
     if (!checkFloat("[linalg::lu_factor]", dt)) return mlx.failOp("mlx_linalg_slogdet", "invalid argument", &.{a});
@@ -1892,7 +1899,12 @@ fn l2Norm(res: *mlx_array, a: mlx_array, axes: []const c_int, keepdims: bool, s:
     };
     var sq = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(sq);
-    if (mlx.mlx_square(&sq, x, s) != 0) return mlx.failOpInner("l2Norm", &.{a});
+    if (dt == .complex64) { // linalg.cpp:61: abs(a) * abs(a)
+        var mag = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(mag);
+        if (mlx.mlx_abs(&mag, a, s) != 0) return mlx.failOpInner("l2Norm", &.{a});
+        if (mlx.mlx_multiply(&sq, mag, mag, s) != 0) return mlx.failOpInner("l2Norm", &.{a});
+    } else if (mlx.mlx_square(&sq, x, s) != 0) return mlx.failOpInner("l2Norm", &.{a});
     var sm = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(sm);
     if (mlx.mlx_sum_axes(&sm, sq, axes.ptr, axes.len, keepdims, s) != 0) return mlx.failOpInner("l2Norm", &.{a});
@@ -2058,7 +2070,12 @@ pub fn mlx_linalg_norm_l2(
     if (axis == null) {
         var flat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(flat);
-        if (mlx.mlx_flatten(&flat, a, 0, -1, s) != 0) return mlx.failOpInner("mlx_linalg_norm_l2", &.{a});
+        if (mlx.mlx_array_dtype(a) == .complex64) { // the norm of the magnitudes: reshape takes no complex64
+            var mag = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(mag);
+            if (mlx.mlx_abs(&mag, a, s) != 0) return mlx.failOpInner("mlx_linalg_norm_l2", &.{a});
+            if (mlx.mlx_flatten(&flat, mag, 0, -1, s) != 0) return mlx.failOpInner("mlx_linalg_norm_l2", &.{a});
+        } else if (mlx.mlx_flatten(&flat, a, 0, -1, s) != 0) return mlx.failOpInner("mlx_linalg_norm_l2", &.{a});
         const ax0 = [_]c_int{0};
         var out = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(out);
