@@ -20121,6 +20121,16 @@ fn runGatedDeltaFallbackMlx(
 }
 
 pub fn mlx_fast_gated_delta_update(out: *mlx_vector_array, q: mlx_array, k: mlx_array, v: mlx_array, gates: mlx_array, beta: mlx_array, initial: mlx_array, mask: mlx_array, stream: mlx_stream) callconv(.c) c_int {
+    return mlxFastGatedDeltaUpdateImpl(out, q, k, v, gates, beta, initial, mask, stream, false);
+}
+
+/// Test-only hook to exercise the non-NAX `gated_delta_fused_chunk` (`C=8`) path on NAX hosts (#1369).
+pub fn testRunGatedDeltaNonNax(out: *mlx_vector_array, q: mlx_array, k: mlx_array, v: mlx_array, gates: mlx_array, beta: mlx_array, initial: mlx_array, mask: mlx_array, stream: mlx_stream) c_int {
+    comptime if (!builtin.is_test) @compileError("testRunGatedDeltaNonNax is test-only");
+    return mlxFastGatedDeltaUpdateImpl(out, q, k, v, gates, beta, initial, mask, stream, true);
+}
+
+fn mlxFastGatedDeltaUpdateImpl(out: *mlx_vector_array, q: mlx_array, k: mlx_array, v: mlx_array, gates: mlx_array, beta: mlx_array, initial: mlx_array, mask: mlx_array, stream: mlx_stream, force_non_nax: bool) c_int {
     const qb = (optionalDeviceBox("gated_delta_update", q) catch return -1) orelse return -1;
     const kb = (optionalDeviceBox("gated_delta_update", k) catch return -1) orelse return -1;
     const vb = (optionalDeviceBox("gated_delta_update", v) catch return -1) orelse return -1;
@@ -20202,7 +20212,7 @@ pub fn mlx_fast_gated_delta_update(out: *mlx_vector_array, q: mlx_array, k: mlx_
         return 0;
     }
 
-    const supports_nax: bool = blk_nax: {
+    const supports_nax: bool = if (force_non_nax) false else blk_nax: {
         const lease = RuntimeOwner.acquireOrInit() catch break :blk_nax false;
         defer lease.release();
         break :blk_nax lease.rt.ctx.dev.info.supportsNax();
