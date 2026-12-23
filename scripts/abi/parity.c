@@ -600,10 +600,10 @@ static mlx_array make_float_bits(mlx_dtype dt,const int *dims,int rank,const flo
     return a;
 }
 static float order_val_at(int idx) {
-    // 9 values: -inf, -1.5, -0, +0, +1.5, +inf, +qNaN, -qNaN, +payload qNaN (f16 0x7e05).
+    // 9 values: -inf, -1.5, -0, +0, +1.5, +inf, +qNaN, -qNaN, +payload qNaN (f16 0x7e2d, bf16 0x7fc5).
     static const uint32_t bits[9]={
         0xff800000u,0xbfc00000u,0x80000000u,0x00000000u,0x3fc00000u,
-        0x7f800000u,0x7fc00000u,0xffc00000u,0x7fc0a000u};
+        0x7f800000u,0x7fc00000u,0xffc00000u,0x7fc5a000u};
     float f;
     memcpy(&f,&bits[idx%9],4);
     return f;

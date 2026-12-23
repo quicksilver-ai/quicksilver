@@ -1996,8 +1996,13 @@ fn f32BitsToBf16Bits(bits: u32) u16 {
 
 fn evalAndReadU32(arr: qs.mlx.mlx_array, n: usize) ![]u32 {
     const m = qs.mlx;
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(arr));
-    const ptr = m.mlx_array_data_float32(arr) orelse return error.NullData;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    var dense = m.mlx_array_new();
+    defer _ = m.mlx_array_free(dense);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_contiguous(&dense, arr, false, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(dense));
+    const ptr = m.mlx_array_data_float32(dense) orelse return error.NullData;
     const out = try std.testing.allocator.alloc(u32, n);
     @memcpy(std.mem.sliceAsBytes(out), std.mem.sliceAsBytes(ptr[0..n]));
     return out;
@@ -2395,6 +2400,90 @@ test "gpu: #1190 PR A float ordering exact (cummax, reduce max/min, binary max/m
                 }
             }
         };
+    }
+
+    // 5. BF16 NaN inputs (+qNaN 0x7FC0, -qNaN 0xFFC0, payload qNaN 0x7FC5) across vec8 binary
+    //    maximum/minimum, reduce max/min, and cummax:
+    //    - Fixed by Stock MLX 0.33.0's own source/AIR to exact 0x7FC0 on every GPU:
+    //      * `maximum`/`minimum` on canonical `0x7FC0` input (`vv_Maximumbfloat16` selects the
+    //        bfloat operand with zero `fptrunc`, so `0x7FC0` stays `0x7FC0` on all Apple GPUs);
+    //      * `max_axis`/`min_axis` (`all_reduce_maxbfloat16`) and `cummax`
+    //        (`contig_scan_inclusive_max_bfloat16_bfloat16`) emit literal `bfloat 0xR7FC0` on
+    //        any NaN input (`0x7FC0`, `0xFFC0`, `0x7FC5`).
+    //    - Fixed only by native-BF16 hardware (M5) in Stock MLX's `maximum`/`minimum`:
+    //      * Non-canonical `0xFFC0`/`0x7FC5` inputs in `vv_Maximumbfloat16` select the bfloat
+    //        operand in source; M5 hardware canonicalizes them to `0x7FC0`, while older GPUs
+    //        may preserve the input payload. For those lanes we assert NaN-ness (and not the
+    //        buggy Paravirtual `fptrunc` output `0x7FFF`).
+    {
+        const bf_v8_a = [_]u16{
+            0x7FC0, 0xFFC0, 0x7FC5, 0x3F80, 0x3F80, 0x3F80, 0x8000, 0x0000,
+            0x7FC0, 0xFFC0, 0x7FC5, 0xBF80, 0xBF80, 0xBF80, 0x0000, 0x8000,
+            0x7FC0, 0xFFC0, 0x7FC5, 0x3F80, 0x3F80, 0x3F80, 0x8000, 0x0000,
+            0x7FC0, 0xFFC0, 0x7FC5, 0xBF80, 0xBF80, 0xBF80, 0x0000, 0x8000,
+        };
+        const bf_v8_b = [_]u16{
+            0x3F80, 0x3F80, 0x3F80, 0x7FC0, 0xFFC0, 0x7FC5, 0x0000, 0x8000,
+            0xBF80, 0xBF80, 0xBF80, 0x7FC0, 0xFFC0, 0x7FC5, 0x8000, 0x0000,
+            0x3F80, 0x3F80, 0x3F80, 0x7FC0, 0xFFC0, 0x7FC5, 0x0000, 0x8000,
+            0xBF80, 0xBF80, 0xBF80, 0x7FC0, 0xFFC0, 0x7FC5, 0x8000, 0x0000,
+        };
+        const want_v8 = [_]u16{
+            0x7FC0, 0x7FC0, 0x7FC0, 0x7FC0, 0x7FC0, 0x7FC0, 0x0000, 0x8000,
+            0x7FC0, 0x7FC0, 0x7FC0, 0x7FC0, 0x7FC0, 0x7FC0, 0x8000, 0x0000,
+            0x7FC0, 0x7FC0, 0x7FC0, 0x7FC0, 0x7FC0, 0x7FC0, 0x0000, 0x8000,
+            0x7FC0, 0x7FC0, 0x7FC0, 0x7FC0, 0x7FC0, 0x7FC0, 0x8000, 0x0000,
+        };
+        const v8_dims = [_]i32{ 2, 16 };
+        const a_v8 = (try case.mlxInput("bf_nan_v8_a", .bfloat16, &v8_dims, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &bf_v8_a } })).mlx_arr.?;
+        const b_v8 = (try case.mlxInput("bf_nan_v8_b", .bfloat16, &v8_dims, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &bf_v8_b } })).mlx_arr.?;
+        var om = m.mlx_array_new();
+        defer _ = m.mlx_array_free(om);
+        var on = m.mlx_array_new();
+        defer _ = m.mlx_array_free(on);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_maximum(&om, a_v8, b_v8, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_minimum(&on, a_v8, b_v8, s));
+        const gm = try evalAndReadU16(om, bf_v8_a.len, true);
+        defer std.testing.allocator.free(gm);
+        const gn = try evalAndReadU16(on, bf_v8_a.len, true);
+        defer std.testing.allocator.free(gn);
+        for (0..bf_v8_a.len) |i| {
+            const non_canon_nan = (bf_v8_a[i] == 0xFFC0 or bf_v8_a[i] == 0x7FC5 or bf_v8_b[i] == 0xFFC0 or bf_v8_b[i] == 0x7FC5);
+            if (non_canon_nan) {
+                try std.testing.expect((gm[i] & 0x7FFF) > 0x7F80 and gm[i] != 0x7FFF);
+                try std.testing.expect((gn[i] & 0x7FFF) > 0x7F80 and gn[i] != 0x7FFF);
+            } else {
+                try std.testing.expectEqual(want_v8[i], gm[i]);
+                try std.testing.expectEqual(want_v8[i], gn[i]);
+            }
+        }
+
+        // Reduce tree (R=64) + cummax on 0xFFC0 and 0x7FC5 -> exact 0x7FC0 (fixed by Stock MLX source).
+        var r_tree: [2 * 64]u16 = @splat(0x3F80);
+        r_tree[0 * 64 + 63] = 0xFFC0;
+        r_tree[1 * 64 + 37] = 0x7FC5;
+        const t_dims = [_]i32{ 2, 64 };
+        const t_in = (try case.mlxInput("bf_nan_tree", .bfloat16, &t_dims, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = &r_tree } })).mlx_arr.?;
+        var t_max = m.mlx_array_new();
+        defer _ = m.mlx_array_free(t_max);
+        var t_min = m.mlx_array_new();
+        defer _ = m.mlx_array_free(t_min);
+        var t_cm = m.mlx_array_new();
+        defer _ = m.mlx_array_free(t_cm);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_max_axis(&t_max, t_in, 1, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_min_axis(&t_min, t_in, 1, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_cummax_axis(&t_cm, t_in, 1, false, true, s));
+        const gt_max = try evalAndReadU16(t_max, 2, true);
+        defer std.testing.allocator.free(gt_max);
+        const gt_min = try evalAndReadU16(t_min, 2, true);
+        defer std.testing.allocator.free(gt_min);
+        const gt_cm = try evalAndReadU16(t_cm, 2 * 64, true);
+        defer std.testing.allocator.free(gt_cm);
+        try std.testing.expectEqualSlices(u16, &.{ 0x7FC0, 0x7FC0 }, gt_max);
+        try std.testing.expectEqualSlices(u16, &.{ 0x7FC0, 0x7FC0 }, gt_min);
+        try std.testing.expectEqual(@as(u16, 0x7FC0), gt_cm[0 * 64 + 63]);
+        try std.testing.expectEqual(@as(u16, 0x7FC0), gt_cm[1 * 64 + 37]);
+        try std.testing.expectEqual(@as(u16, 0x7FC0), gt_cm[1 * 64 + 63]);
     }
     try case.finish();
 }
@@ -3277,6 +3366,15 @@ test "gpu: #667 ops_norm_reduce softmaxAxis mlx looped fallback at 512-thread li
         try dst_big.expectEqual(f32, &.{want_sum});
         try case.finish();
     }
+}
+
+fn evalAndReadIdxU32(arr: qs.mlx.mlx_array, n: usize) ![]u32 {
+    const m = qs.mlx;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(arr));
+    const ptr = m.mlx_array_data_uint32(arr) orelse return error.NullData;
+    const out = try std.testing.allocator.alloc(u32, n);
+    @memcpy(out, ptr[0..n]);
+    return out;
 }
 
 test "gpu: #1190 PR B / #922 K01-K06 argmax, greedyArgmax, argsort/sort/topk, and categorical exact on NaN, +-0, subnormals, +-inf" {

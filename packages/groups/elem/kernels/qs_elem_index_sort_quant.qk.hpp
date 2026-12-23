@@ -98,9 +98,10 @@ kernel void qs_take_along_u16(const device ushort* src [[buffer(0)]], const devi
     const uint ax = qs_read_idx(idx, tid, p.src_axis, p.idx_is_u32);
     out[tid] = src[(size_t(o) * size_t(p.src_axis) + size_t(ax)) * size_t(p.inner) + size_t(inn)];
 }
-// Native bfloat gather for `mlx_sort_axis` / `mlx_topk_axis`: emits `select i1 ..., bfloat`
-// with zero fpext/fptrunc matching Stock MLX 0.33.0 `sort.h` `merge_step`, so every Metal GPU
-// (native BF16 or Paravirtual) applies the exact same bfloat select lowering to subnormals
+// Native bfloat gather for `mlx_sort_axis` / `mlx_topk_axis`: routes each gathered element
+// through `#1330`'s `qs_fmax_mlx_gt_bf16(v, -inf)`, emitting `fcmp ogt bfloat` + `select bfloat`
+// with zero `fpext`/`fptrunc` (matching Stock MLX 0.33.0 `sort.h` `merge_step`), so every Metal
+// GPU (native BF16 or Paravirtual) applies the exact same bfloat select lowering to subnormals
 // and non-canonical NaNs as Stock MLX `sort`.
 kernel void qs_take_along_bf16(const device bfloat16_t* src [[buffer(0)]], const device uint* idx [[buffer(1)]], device bfloat16_t* out [[buffer(2)]], constant QsAlongAxisParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
     const uint total = p.outer * p.idx_axis * p.inner;
@@ -110,7 +111,7 @@ kernel void qs_take_along_bf16(const device bfloat16_t* src [[buffer(0)]], const
     const uint o = rem / p.idx_axis;
     const uint ax = qs_read_idx(idx, tid, p.src_axis, p.idx_is_u32);
     const bfloat16_t v = src[(size_t(o) * size_t(p.src_axis) + size_t(ax)) * size_t(p.inner) + size_t(inn)];
-    out[tid] = (p.val_is_scalar == 0u) ? v : as_type<bfloat16_t>(ushort(0x7FC0u));
+    out[tid] = qs_fmax_mlx_gt_bf16(v, as_type<bfloat16_t>(ushort(0xFF80u)));
 }
 kernel void qs_take_along_u32(const device uint* src [[buffer(0)]], const device uint* idx [[buffer(1)]], device uint* out [[buffer(2)]], constant QsAlongAxisParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
     const uint total = p.outer * p.idx_axis * p.inner;

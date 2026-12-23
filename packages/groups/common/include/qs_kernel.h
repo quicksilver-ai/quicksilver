@@ -860,6 +860,57 @@ QS_FUNC QS_FORCEINLINE qs_u16 qs_fmin_mlx_lt_f16_bits(qs_u16 ua, qs_u16 ub) {
     if (qs_isnan_f16_bits(ub)) return ub;
     return (qs_f16_bits_to_order_key(ua) < qs_f16_bits_to_order_key(ub)) ? ua : ub;
 }
+// Native bf16 bitwise max/min matching Stock MLX 0.33.0 binary_ops.h Maximum<bfloat> /
+// Minimum<bfloat>: preserves NaN input bits (`a` first, then `b`) with zero float->bfloat
+// fptrunc and selects `b` on == ties (including +-0).
+QS_FUNC QS_FORCEINLINE qs_u16 qs_qnan_bf16_bits() {
+    return 0x7FC0u;
+}
+QS_FUNC QS_FORCEINLINE bool qs_isnan_bf16_bits(qs_u16 u) {
+    return (u & 0x7FFFu) > 0x7F80u;
+}
+QS_FUNC QS_FORCEINLINE qs_u16 qs_bf16_bits_to_order_key(qs_u16 u) {
+    if ((u & 0x7FFFu) == 0u) return 0x8000u;
+    return ((u & 0x8000u) != 0u) ? (qs_u16)(~u) : (qs_u16)(u ^ 0x8000u);
+}
+QS_FUNC QS_FORCEINLINE qs_u16 qs_fmax_mlx_gt_bf16_bits(qs_u16 ua, qs_u16 ub) {
+    if (qs_isnan_bf16_bits(ua)) return ua;
+    if (qs_isnan_bf16_bits(ub)) return ub;
+    return (qs_bf16_bits_to_order_key(ua) > qs_bf16_bits_to_order_key(ub)) ? ua : ub;
+}
+QS_FUNC QS_FORCEINLINE qs_u16 qs_fmin_mlx_lt_bf16_bits(qs_u16 ua, qs_u16 ub) {
+    if (qs_isnan_bf16_bits(ua)) return ua;
+    if (qs_isnan_bf16_bits(ub)) return ub;
+    return (qs_bf16_bits_to_order_key(ua) < qs_bf16_bits_to_order_key(ub)) ? ua : ub;
+}
+#if defined(__METAL_VERSION__)
+// Metal native `bfloat` max/min matching Stock MLX 0.33.0 `vv_Maximumbfloat16` / `vv_Minimumbfloat16`:
+// under non-fast math (`precise` / `mlx_stock` / `mlx_safe`), emits native `fcmp ogt/olt bfloat` +
+// `select bfloat` with zero `fptrunc float to bfloat`, matching Stock MLX bit-for-bit on every GPU
+// (both M5 native-BF16 and pre-native-BF16 Paravirtual). Under `QS_FAST_MATH`, falls back to the
+// bitwise integer-order helper so `-fno-signed-zeros`/`-ffinite-math-only` cannot fold NaN or +-0.
+QS_FUNC QS_FORCEINLINE bfloat qs_fmax_mlx_gt_bf16(bfloat x, bfloat y) {
+#if defined(QS_FAST_MATH)
+    return as_type<bfloat>(qs_fmax_mlx_gt_bf16_bits(as_type<qs_u16>(x), as_type<qs_u16>(y)));
+#else
+    return (bool(metal::isnan(x)) | bool(x > y)) ? x : y;
+#endif
+}
+QS_FUNC QS_FORCEINLINE bfloat qs_fmin_mlx_lt_bf16(bfloat x, bfloat y) {
+#if defined(QS_FAST_MATH)
+    return as_type<bfloat>(qs_fmin_mlx_lt_bf16_bits(as_type<qs_u16>(x), as_type<qs_u16>(y)));
+#else
+    return (bool(metal::isnan(x)) | bool(x < y)) ? x : y;
+#endif
+}
+#endif
+// Canonical bf16 store for float-accumulated MLX ordering ops (reduce max/min, cummax):
+// emits literal 0x7FC0 on NaN and bitwise RNE otherwise (zero runtime float->bfloat fptrunc),
+// matching Stock MLX 0.33.0's literal 0xR7FC0 across native-BF16 and Paravirtual GPUs.
+QS_FUNC QS_FORCEINLINE qs_u16 qs_f32_to_bf16_mlx_qnan_bits(float v) {
+    if (qs_isnan_f32(v)) return qs_qnan_bf16_bits();
+    return qs_f32_to_bf16_rne(v).bits;
+}
 // Deterministic 32-lane SIMD max/min (lane 0 output) matching MLX NaN propagation
 // and strict lowest-lane-wins ±0 tie-breaking via ascending-stride shuffle-down.
 QS_FUNC QS_FORCEINLINE float qs_simd32_max_mlx_f32(float v) {

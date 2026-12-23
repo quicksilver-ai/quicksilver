@@ -1515,3 +1515,49 @@ test "PG-V2b (#531): ActiveStream.commitAndTrackLocked routes commitResidency th
         try std.testing.expectEqual(@as(u32, 0), fake.residency_commit_calls);
     }
 }
+
+test "slice A (#1309): async completion handler alone captures backend cause without cmdWait and isolates epochs" {
+    var fake: FakeGpuBackend = .{ .auto_complete = false };
+    defer fake.deinit();
+
+    const vt = &FakeGpuBackend.VTABLE_WITH_HANDLER;
+    const stream: ext.Stream = .{ .raw = @ptrCast(&fake), .vt = vt };
+    const event: ext.Event = .{ .raw = @ptrCast(&fake), .vt = vt, .owned = false };
+
+    var st: sa.EpochStream = undefined;
+    try sa.initInPlace(&st, stream, event);
+    defer sa.deinit(&st);
+
+    // 1. Async-only fault: complete epoch 1 via handler BEFORE syncing; sync reaps the already-
+    //    terminal inflight CB without ever calling cmdWait (fake.wait_calls == 0), so
+    //    onCmdBufCompleted is the ONLY path that can capture the backend diagnostic.
+    qs.mlx.dropLatchedErrorUnless(false);
+    const ep1 = try sa.openEager(&st);
+    try std.testing.expectEqual(@as(u64, 1), ep1);
+    try sa.flushAsync(&st);
+    fake.finishEpoch(1, false);
+
+    try std.testing.expectError(error.CommandBufferExecutionFailed, sa.sync(&st));
+    try std.testing.expectEqual(@as(u32, 0), fake.wait_calls);
+    var err_buf: [1024]u8 = undefined;
+    const msg1 = qs.mlx.takeError(&err_buf) orelse return error.TestExpectedEqual;
+    try std.testing.expect(std.mem.indexOf(u8, msg1, "CommandBufferExecutionFailed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg1, "fake gpu error") != null);
+
+    // Subsequent waitForEpoch on the already-reaped failed epoch also sees the exact handler cause
+    // with zero cmdWait calls.
+    qs.mlx.dropLatchedErrorUnless(false);
+    try std.testing.expectError(error.CommandBufferExecutionFailed, sa.waitForEpoch(&st, 1));
+    try std.testing.expectEqual(@as(u32, 0), fake.wait_calls);
+    const msg1b = qs.mlx.takeError(&err_buf) orelse return error.TestExpectedEqual;
+    try std.testing.expect(std.mem.indexOf(u8, msg1b, "fake gpu error") != null);
+
+    // 2. Subsequent aborted epoch with no backend error MUST NOT inherit epoch 1's cause.
+    qs.mlx.dropLatchedErrorUnless(false);
+    const ext_open = try sa.openExternal(&st, .session, 0);
+    try sa.abortExternal(&st, ext_open.token);
+    fake.finishEpoch(ext_open.epoch, true);
+    try std.testing.expectError(error.CommandBufferExecutionFailed, sa.waitForEpoch(&st, ext_open.epoch));
+    const msg2 = qs.mlx.takeError(&err_buf) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("CommandBufferExecutionFailed", msg2);
+}

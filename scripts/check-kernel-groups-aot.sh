@@ -775,6 +775,81 @@ if [ "$MODE" = "metal" ]; then
         test -s "$LIB_FILE"
         # Prove the declared math_mode actually reached the Metal compile for this unit.
         verify_metal_math_mode_probe "$METAL_BIN" "metal3.2" "$KMM" "$KTAG" -I"$INC_DIR" -I"$KDIR"
+        # #1190 bf16 NaN canonicalization AIR gate: fail deterministically on every Mac if any
+        # MLX-order bf16 max/min/cummax kernel re-introduces runtime float->bfloat fptrunc on NaN
+        # (which yields 0x7FFF on pre-native-BF16 Paravirtual GPUs instead of Stock MLX's 0x7FC0).
+        case "$(basename "$KSRC")" in
+            qs_elem_unary_binary.qk.hpp|qs_elem_reduce_tile.qk.hpp|qs_ops_norm_reduce.qk.hpp)
+                LL_FILE="${TMP_DIR}/${KTAG}_${KMM}.ll"
+                metal_mm_flags_for_mode "$KMM"
+                "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" \
+                    -I"$INC_DIR" -I"$KDIR" -S -emit-llvm "$MSL_FILE" -o "$LL_FILE"
+                qs_run_python_block python3 - "$LL_FILE" "$(basename "$KSRC")" <<'PY'
+import re, sys
+ir = open(sys.argv[1], "r", encoding="utf-8").read()
+src = sys.argv[2]
+defs = {}
+for m in re.finditer(r"define\b[^\n]*@([A-Za-z0-9_$.]+)\b.*?\n\}\n", ir, re.S):
+    defs[m.group(1)] = m.group(0)
+
+def collect_ir(root):
+    if root not in defs:
+        return None
+    seen, stack, out = set(), [root], []
+    while stack:
+        fn = stack.pop()
+        if fn in seen or fn not in defs:
+            continue
+        seen.add(fn)
+        body = defs[fn]
+        out.append(body)
+        for callee in re.findall(r"@([A-Za-z0-9_$.]+)\s*\(", body):
+            if callee in defs and callee not in seen:
+                stack.append(callee)
+    return "\n".join(out)
+
+# Per-kernel AIR invariants:
+# - Binary bf16 max/min (ops 5 & 6): native bfloat `fcmp ogt bfloat` AND `fcmp olt bfloat`
+#   present independently (each op checked separately, so reverting either op 5 or op 6 fails)
+#   plus capped `fptrunc ... to bfloat` (only non-max/min arithmetic ops cast from float).
+# - Reduce bf16 max/min & cummax: literal `0xR7FC0`/`32704` per max/min branch plus capped fptrunc.
+rules = {
+    "qs_elem_unary_binary.qk.hpp": [
+        ("qs_bin_bf16", {"ogt": 1, "olt": 1, "max_fp": 4}),
+        ("qs_bin_bf16_bcast_v8", {"ogt": 2, "olt": 2, "max_fp": 7}),
+    ],
+    "qs_elem_reduce_tile.qk.hpp": [
+        ("qs_cum_axis_bf16", {"qnan": 1, "max_fp": 4}),
+    ],
+    "qs_ops_norm_reduce.qk.hpp": [
+        ("qs_reduce_axis_small_bf16", {"qnan": 2, "max_fp": 1}),
+        ("qs_reduce_axis_bf16", {"qnan": 2, "max_fp": 3}),
+    ],
+}[src]
+for name, req in rules:
+    body = collect_ir(name)
+    if body is None:
+        sys.exit(f"[kg-aot] FAIL #1190 AIR check: missing @{name} in {src}")
+    lines = body.splitlines()
+    qnan_hits = sum(1 for l in lines if ("0xR7FC0" in l or "32704" in l))
+    ogt_hits = sum(1 for l in lines if "fcmp ogt bfloat" in l)
+    olt_hits = sum(1 for l in lines if "fcmp olt bfloat" in l)
+    fp_hits = sum(1 for l in lines if ("fptrunc" in l and "to bfloat" in l))
+    if ("qnan" in req and qnan_hits < req["qnan"]) or \
+       ("ogt" in req and ogt_hits < req["ogt"]) or \
+       ("olt" in req and olt_hits < req["olt"]) or \
+       fp_hits > req["max_fp"]:
+        sys.exit(
+            f"[kg-aot] FAIL #1190 AIR check @{name}: 0x7FC0_refs={qnan_hits}, "
+            f"ogt_bf16={ogt_hits}, olt_bf16={olt_hits}, fptrunc_to_bfloat={fp_hits}, req={req}"
+        )
+    print(
+        f"[kg-aot] verified #1190 bf16 NaN AIR @{name} "
+        f"(0x7FC0_refs={qnan_hits}, ogt_bf16={ogt_hits}, olt_bf16={olt_hits}, fptrunc_to_bfloat={fp_hits})"
+    )
+PY
+                ;;
+        esac
         METAL_QK_COUNT=$((METAL_QK_COUNT + 1))
         echo "[kg-aot] compiled target=metal std=metal3.2 kernel=${KTAG} math_mode=${KMM} (verified)"
     done
