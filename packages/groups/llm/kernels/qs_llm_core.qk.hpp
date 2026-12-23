@@ -28,6 +28,38 @@ QS_STATIC_ASSERT(QS_OFFSETOF(QsGdnStepParams, H) == 4, "QsGdnStepParams.H offset
 QS_STATIC_ASSERT(QS_OFFSETOF(QsGdnStepParams, DK) == 8, "QsGdnStepParams.DK offset");
 QS_STATIC_ASSERT(QS_OFFSETOF(QsGdnStepParams, DV) == 12, "QsGdnStepParams.DV offset");
 
+struct QsPagedAppendParams {
+    qs_u32 M;
+    qs_u32 HKV;
+    qs_u32 D;
+    qs_u32 total_slots;
+};
+QS_STATIC_ASSERT(sizeof(QsPagedAppendParams) == 16, "QsPagedAppendParams size mismatch");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAppendParams, M) == 0, "QsPagedAppendParams.M offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAppendParams, HKV) == 4, "QsPagedAppendParams.HKV offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAppendParams, D) == 8, "QsPagedAppendParams.D offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsPagedAppendParams, total_slots) == 12, "QsPagedAppendParams.total_slots offset");
+
+struct QsKvCowCopyParams {
+    qs_u32 src_page;
+    qs_u32 dst_page;
+    qs_u32 copy_tokens;
+    qs_u32 page_size;
+    qs_u32 HKV;
+    qs_u32 D;
+    qs_u32 num_pages;
+    qs_u32 _pad;
+};
+QS_STATIC_ASSERT(sizeof(QsKvCowCopyParams) == 32, "QsKvCowCopyParams size mismatch");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsKvCowCopyParams, src_page) == 0, "QsKvCowCopyParams.src_page offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsKvCowCopyParams, dst_page) == 4, "QsKvCowCopyParams.dst_page offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsKvCowCopyParams, copy_tokens) == 8, "QsKvCowCopyParams.copy_tokens offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsKvCowCopyParams, page_size) == 12, "QsKvCowCopyParams.page_size offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsKvCowCopyParams, HKV) == 16, "QsKvCowCopyParams.HKV offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsKvCowCopyParams, D) == 20, "QsKvCowCopyParams.D offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsKvCowCopyParams, num_pages) == 24, "QsKvCowCopyParams.num_pages offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsKvCowCopyParams, _pad) == 28, "QsKvCowCopyParams._pad offset");
+
 // ---------------------------------------------------------------------------
 // 1. Deterministic Parallel Greedy Argmax (`qs_llm_greedy_argmax_bf16`, `_f32`)
 //    1 TG (256 threads) per row b; strict lowest-index tie breaking.
@@ -175,4 +207,76 @@ QS_KERNEL qs_llm_combine_bf16(
         sum = qs_fma(qs_nbf16_to_f32(x[route * (qs_u64)dims[2] + (qs_u64)col]), weights[route], sum);
     }
     out[(qs_u64)row * (qs_u64)dims[2] + (qs_u64)col] = qs_f32_to_nbf16(sum);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Direct Paged KV Cache Append (`qs_llm_paged_kv_append_bf16`)
+//    Copies pre-rotated K [M, HKV, D] and V [M, HKV, D] bf16 into paged
+//    k_cache / v_cache [num_pages, page_size, HKV, D] at slot_mapping[m].
+//    Grid: (HKV, M, 1) threadgroups of (32, 1, 1).
+// ---------------------------------------------------------------------------
+
+QS_KERNEL qs_llm_paged_kv_append_bf16(
+    QS_BUF_IN(qs_native_bf16, k_in, 0),
+    QS_BUF_IN(qs_native_bf16, v_in, 1),
+    QS_BUF_IN(qs_i32, slot_mapping, 2),
+    QS_BUF_OUT(qs_native_bf16, k_cache, 3),
+    QS_BUF_OUT(qs_native_bf16, v_cache, 4),
+    QS_PARAM(QsPagedAppendParams, p, 5)
+    QS_METAL_TG2_LANE_ATTRS) {
+    const qs_u32 hkv = QS_TG2_X();
+    const qs_u32 m = QS_TG2_Y();
+    const qs_u32 lane = QS_HW_LANE_ID();
+    if (lane >= 32u || m >= p.M || hkv >= p.HKV) return;
+
+    const qs_i32 slot = slot_mapping[m];
+    if (slot < 0 || (qs_u32)slot >= p.total_slots) return;
+
+    const qs_u64 src_off = ((qs_u64)m * (qs_u64)p.HKV + (qs_u64)hkv) * (qs_u64)p.D;
+    const qs_u64 dst_off = ((qs_u64)(qs_u32)slot * (qs_u64)p.HKV + (qs_u64)hkv) * (qs_u64)p.D;
+    QS_GLOBAL_CONST_PTR(qs_native_bf16) ks = k_in + src_off;
+    QS_GLOBAL_CONST_PTR(qs_native_bf16) vs = v_in + src_off;
+    QS_GLOBAL_PTR(qs_native_bf16) kd = k_cache + dst_off;
+    QS_GLOBAL_PTR(qs_native_bf16) vd = v_cache + dst_off;
+
+    for (qs_u32 d = lane; d < p.D; d += 32u) {
+        kd[d] = ks[d];
+        vd[d] = vs[d];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Paged KV Copy-on-Write Page Prefix Copy (`qs_llm_kv_cow_copy_bf16`)
+//    Copies [0, copy_tokens) of physical page `src_page` to `dst_page` in both
+//    k_cache and v_cache [num_pages, page_size, HKV, D] bf16 bit-for-bit.
+//    Grid: (HKV, copy_tokens, 1) threadgroups of (32, 1, 1).
+// ---------------------------------------------------------------------------
+
+QS_KERNEL qs_llm_kv_cow_copy_bf16(
+    QS_BUF_OUT(qs_native_bf16, k_cache, 0),
+    QS_BUF_OUT(qs_native_bf16, v_cache, 1),
+    QS_PARAM(QsKvCowCopyParams, p, 2)
+    QS_METAL_TG2_LANE_ATTRS) {
+    const qs_u32 hkv = QS_TG2_X();
+    const qs_u32 tok = QS_TG2_Y();
+    const qs_u32 lane = QS_HW_LANE_ID();
+    if (lane >= 32u || hkv >= p.HKV || tok >= p.copy_tokens) return;
+    if (p.src_page >= p.num_pages || p.dst_page >= p.num_pages ||
+        p.src_page == p.dst_page || p.copy_tokens > p.page_size) {
+        return;
+    }
+
+    const qs_u64 src_slot = (qs_u64)p.src_page * (qs_u64)p.page_size + (qs_u64)tok;
+    const qs_u64 dst_slot = (qs_u64)p.dst_page * (qs_u64)p.page_size + (qs_u64)tok;
+    const qs_u64 src_off = (src_slot * (qs_u64)p.HKV + (qs_u64)hkv) * (qs_u64)p.D;
+    const qs_u64 dst_off = (dst_slot * (qs_u64)p.HKV + (qs_u64)hkv) * (qs_u64)p.D;
+    QS_GLOBAL_PTR(qs_native_bf16) ks = k_cache + src_off;
+    QS_GLOBAL_PTR(qs_native_bf16) kd = k_cache + dst_off;
+    QS_GLOBAL_PTR(qs_native_bf16) vs = v_cache + src_off;
+    QS_GLOBAL_PTR(qs_native_bf16) vd = v_cache + dst_off;
+
+    for (qs_u32 d = lane; d < p.D; d += 32u) {
+        kd[d] = ks[d];
+        vd[d] = vs[d];
+    }
 }
