@@ -274,6 +274,7 @@ FORMS.update({
     'sdpa_gqa8_nocausal': (3, (4, 4), (6, 12)),
     'sdpa_gqa8_masked': (4, (4, 4), (1, 6, 12)),
     'conv1d_dw_k4': (2, (3, 3), (1, 3)),
+    'conv1d_spec': (2, (3, 3), tuple(range(14))),
     'sdpa_gqa8_fused_refusal': (3, (4, 4), (32,)),
     'argpartition_last': (1, ANY, (8, 512)), 'put_along_axis_perm': (1, (1, 1), None),
     'take_along_axis_k8': (2, (2, 2), None), 'take_rows': (2, (2, 2), (1, 4, 8192)),

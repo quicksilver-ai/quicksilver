@@ -111,8 +111,9 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
     // bfloat sort gather kernel (qs_take_along_bf16, #1190), minus 4 legacy hand-written
     // reduction kernels replaced by stock MLX v0.33.0 reductions (#1362, #1369), minus
     // 15 legacy copy/cast/fill/slice kernels replaced by stock MLX v0.33.0 copy.h (#1369),
-    // and minus 9 legacy bitonic/argsort kernels replaced by stock MLX v0.33.0 sort.metal (#1369).
-    try std.testing.expectEqual(@as(usize, 80), total_entries);
+    // 9 legacy bitonic/argsort kernels replaced by stock MLX v0.33.0 sort.metal (#1369), and minus
+    // 2 legacy conv1d kernels replaced by stock MLX v0.33.0 conv1d (#1369).
+    try std.testing.expectEqual(@as(usize, 78), total_entries);
     try std.testing.expect(kg_elem.sourceFor("qs_argsort_small") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_bitonic_init") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_bitonic_step_global") == null);
@@ -137,6 +138,8 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
     try std.testing.expect(kg_elem.sourceFor("qs_copy_into_slice_u16x4") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_copy_into_slice_u32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_copy_into_slice_u64") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_conv1d_bf16") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_conv1d_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_ln_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_ln_f16") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_ln_bf16") == null);
