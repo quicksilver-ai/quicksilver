@@ -115,6 +115,7 @@ pub fn isValidCppIdent(name: []const u8) bool {
 
 pub const MAX_SMEM_BYTES: u32 = 32768;
 pub const MAX_SMEM_DECLS: usize = 16;
+pub const SMEM_DECL_ALIGN: u32 = 16;
 
 /// Metal system attribute profile emitted for a `MapCore` device entrypoint.
 pub const MetalAttrProfile = enum {
@@ -179,6 +180,9 @@ pub const SmemArrayDecl = struct {
 
 /// Single-owner fail-closed validator for `MapCore.smem_decls`.
 /// Returns `null` when valid, or a human-readable refusal reason on any violation.
+/// Note: sums arrays as one contiguous 16-byte-aligned layout (matching `__attribute__((aligned(16)))`
+/// emitted on every typed `QS_SHARED` global); backend compilers place and pad separate threadgroup
+/// globals independently and enforce the hard hardware limit at pipeline compile time.
 pub fn validateSmemDecls(decls: []const SmemArrayDecl) ?[]const u8 {
     if (decls.len > MAX_SMEM_DECLS) {
         return "MapCore smem_decls exceeds MAX_SMEM_DECLS (16)";
@@ -196,7 +200,7 @@ pub fn validateSmemDecls(decls: []const SmemArrayDecl) ?[]const u8 {
                 return "MapCore smem_decls contains duplicate array name";
             }
         }
-        const a: u64 = d.elem_type.byteAlign();
+        const a: u64 = @max(@as(u64, SMEM_DECL_ALIGN), @as(u64, d.elem_type.byteAlign()));
         total_bytes = (total_bytes + a - 1) & ~(a - 1);
         total_bytes += d.byteSize();
         if (total_bytes > MAX_SMEM_BYTES) {

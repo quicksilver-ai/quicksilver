@@ -1165,7 +1165,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
         }
     }
     try std.testing.expectEqual(@as(usize, 100), dev_qwen4);
-    try std.testing.expectEqual(@as(usize, 17), dev_smoke);
+    try std.testing.expectEqual(@as(usize, 18), dev_smoke);
     try std.testing.expectEqual(@as(usize, 0), dev_nax_bf16);
     try std.testing.expectEqual(@as(usize, 0), dev_nax_int8);
     try std.testing.expectEqual(graphs.DEVICE_SMOKE_GRAPHS.len, dev_qwen4 + dev_smoke + dev_nax_bf16 + dev_nax_int8);
@@ -1189,7 +1189,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
         }
     }
     try std.testing.expectEqual(@as(usize, 100), aot_qwen4);
-    try std.testing.expectEqual(@as(usize, 38), aot_smoke);
+    try std.testing.expectEqual(@as(usize, 40), aot_smoke);
     try std.testing.expectEqual(@as(usize, 0), aot_nax_bf16);
     try std.testing.expectEqual(@as(usize, 0), aot_nax_int8);
     try std.testing.expectEqual(graphs.PHASE1_AOT_MATRIX.len, aot_qwen4 + aot_smoke + aot_nax_bf16 + aot_nax_int8);
@@ -1459,13 +1459,51 @@ test "MapCore smem_bytes and smem_decls enforce alignment, uniqueness, naming, m
         .ok => return error.ExpectedDuplicateNameRefusal,
     }
 
-    // Aligned total > 32768 bytes must fail (1 B + 3 B align pad + 32768 B = 32772 B > 32768 B).
-    const pad_overflow = [_]contract.SmemArrayDecl{
+    // Exact 32768-byte cap MUST pass (catches `>` -> `>=` cap mutant).
+    const exact_cap = [_]contract.SmemArrayDecl{
+        .{ .name = "full", .elem_type = .u32, .count = 8192 },
+    };
+    var ok_exact_cap = graphs.graph_smoke_map_identity;
+    ok_exact_cap.single.map.smem_decls = &exact_cap;
+    switch (tree.validateGraph(ok_exact_cap, .fast_lossless, .metal)) {
+        .ok => {},
+        .err => return error.ExpectedExactCapPass,
+    }
+
+    // Exact 32768-byte cap WITH 16-byte inter-array padding (`1 B -> 16 B + 32752 B = 32768 B`) MUST pass.
+    const exact_padded_cap = [_]contract.SmemArrayDecl{
         .{ .name = "flag", .elem_type = .u8, .count = 1 },
-        .{ .name = "big", .elem_type = .u32, .count = 8192 },
+        .{ .name = "body", .elem_type = .u32, .count = 8188 },
+    };
+    var ok_exact_padded = graphs.graph_smoke_map_identity;
+    ok_exact_padded.single.map.smem_decls = &exact_padded_cap;
+    switch (tree.validateGraph(ok_exact_padded, .fast_lossless, .metal)) {
+        .ok => {},
+        .err => return error.ExpectedExactPaddedCapPass,
+    }
+
+    // Padding-only overflow (`u8 x1 + u32 x8191 + u8 x3` = 32768 B raw, > 32768 B with padding)
+    // MUST be refused (catches deleting the alignment round-up line).
+    const pad_only_overflow = [_]contract.SmemArrayDecl{
+        .{ .name = "lead", .elem_type = .u8, .count = 1 },
+        .{ .name = "mid", .elem_type = .u32, .count = 8191 },
+        .{ .name = "tail", .elem_type = .u8, .count = 3 },
+    };
+    var bad_pad_only = graphs.graph_smoke_map_identity;
+    bad_pad_only.single.map.smem_decls = &pad_only_overflow;
+    switch (tree.validateGraph(bad_pad_only, .fast_lossless, .metal)) {
+        .err => |f| try std.testing.expectEqual(tree.RuleId.rule2_granularity_and_tile, f.rule),
+        .ok => return error.ExpectedPaddingOverflowRefusal,
+    }
+
+    // 16-byte alignment overflow (`u8 x1 + u32 x8190` = 32761 B raw, 32764 B at 4-byte align,
+    // 32776 B at 16-byte align) MUST be refused (catches weakening 16-byte alignment to 4-byte).
+    const align16_overflow = [_]contract.SmemArrayDecl{
+        .{ .name = "flag", .elem_type = .u8, .count = 1 },
+        .{ .name = "big", .elem_type = .u32, .count = 8190 },
     };
     var bad_ovf = graphs.graph_smoke_map_identity;
-    bad_ovf.single.map.smem_decls = &pad_overflow;
+    bad_ovf.single.map.smem_decls = &align16_overflow;
     switch (tree.validateGraph(bad_ovf, .fast_lossless, .metal)) {
         .err => |f| try std.testing.expectEqual(tree.RuleId.rule2_granularity_and_tile, f.rule),
         .ok => return error.ExpectedOversizedTypedSmemRefusal,

@@ -935,7 +935,7 @@ pub fn emitDeviceKernelBody(
         if (root.map.smem_bytes > 0) return error.ConflictingSmemSpecs;
         if (c.validateSmemDecls(root.map.smem_decls) != null) return error.InvalidSmemDecls;
         for (root.map.smem_decls) |decl| {
-            try w.print("    QS_SHARED({s}, qs__tg_{s}, {d}u);\n", .{
+            try w.print("    QS_SHARED({s}, qs__tg_{s}, {d}u) __attribute__((aligned(16)));\n", .{
                 decl.elem_type.cppTypeName(),
                 decl.name,
                 decl.count,
@@ -1254,11 +1254,11 @@ test "zero-scalar Params elision follows RootAbiLayout.hasParamsBinding" {
         defer std.testing.allocator.free(tidx_body);
         try std.testing.expect(std.mem.indexOf(u8, tidx_body, "QS_METAL_MIN_TIDX_ATTRS") != null);
         try std.testing.expect(std.mem.indexOf(u8, tidx_body, "QS_METAL_MIN_TIDX_PASS_ATTRS") != null);
-        try std.testing.expect(std.mem.indexOf(u8, tidx_body, "QS_SHARED(qs_atomic_u32, qs__tg_sg_cnt, 4096u);") != null);
-        try std.testing.expect(std.mem.indexOf(u8, tidx_body, "QS_SHARED(qs_u32, qs__tg_sort_cnt, 256u);") != null);
-        try std.testing.expect(std.mem.indexOf(u8, tidx_body, "QS_SHARED(float, qs__tg_warp_e, 8u);") != null);
-        try std.testing.expect(std.mem.indexOf(u8, tidx_body, "QS_SHARED(qs_native_bf16, qs__tg_buf_bf16, 16u);") != null);
-        try std.testing.expect(std.mem.indexOf(u8, tidx_body, "QS_SHARED(qs_native_f16, qs__tg_buf_f16, 16u);") != null);
+        try std.testing.expect(std.mem.indexOf(u8, tidx_body, "QS_SHARED(qs_atomic_u32, qs__tg_sg_cnt, 4096u) __attribute__((aligned(16)));") != null);
+        try std.testing.expect(std.mem.indexOf(u8, tidx_body, "QS_SHARED(qs_u32, qs__tg_sort_cnt, 256u) __attribute__((aligned(16)));") != null);
+        try std.testing.expect(std.mem.indexOf(u8, tidx_body, "QS_SHARED(float, qs__tg_warp_e, 8u) __attribute__((aligned(16)));") != null);
+        try std.testing.expect(std.mem.indexOf(u8, tidx_body, "QS_SHARED(qs_native_bf16, qs__tg_buf_bf16, 16u) __attribute__((aligned(16)));") != null);
+        try std.testing.expect(std.mem.indexOf(u8, tidx_body, "QS_SHARED(qs_native_f16, qs__tg_buf_f16, 16u) __attribute__((aligned(16)));") != null);
         try std.testing.expect(std.mem.indexOf(u8, tidx_body, "qs__tg_smem") == null);
         try std.testing.expect(std.mem.indexOf(u8, tidx_body, ", qs__tg_sg_cnt, qs__tg_sort_cnt, qs__tg_warp_e, qs__tg_buf_bf16, qs__tg_buf_f16 QS_METAL_MIN_TIDX_PASS_ATTRS);") != null);
 

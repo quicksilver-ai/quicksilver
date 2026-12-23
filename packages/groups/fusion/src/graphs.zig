@@ -932,6 +932,78 @@ pub const graph_smoke_map_scaled: tree.Graph = .{
     },
 };
 
+/// Portable device smoke graph 2b (typed `smem_decls` covering all 9 `SmemElemType` variants
+/// + `MetalAttrProfile.minimal_tidx`, compiled by both Metal AIR and CUDA/NVPTX CI checks).
+pub const SMOKE_TYPED_SMEM_DECLS = [_]c.SmemArrayDecl{
+    .{ .name = "s_u8", .elem_type = .u8, .count = 32 },
+    .{ .name = "s_i8", .elem_type = .i8, .count = 32 },
+    .{ .name = "s_u16", .elem_type = .u16, .count = 32 },
+    .{ .name = "s_f16", .elem_type = .f16, .count = 32 },
+    .{ .name = "s_bf16", .elem_type = .bf16, .count = 32 },
+    .{ .name = "s_u32", .elem_type = .u32, .count = 32 },
+    .{ .name = "s_i32", .elem_type = .i32, .count = 32 },
+    .{ .name = "s_f32", .elem_type = .f32, .count = 32 },
+    .{ .name = "s_au32", .elem_type = .atomic_u32, .count = 32 },
+};
+
+pub const graph_smoke_map_typed_smem_tidx: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initTypedSmem(
+            "smoke_map_typed_smem_tidx",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .element,
+                .supported_tiles = &TILE_1x64x16,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "total_elems", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "TypedSmemMapCore",
+                .cpp_header = "fusion/map_core.qkh.hpp",
+            },
+            ROOT_OPERAND_CONSTRAINTS,
+            &SMOKE_TYPED_SMEM_DECLS,
+            .minimal_tidx,
+            refMapCore,
+            ALL_BACKENDS,
+            .{
+                .in = &node_bf16_elem_loader,
+                .store = &node_store_bf16_elem,
+            },
+            .{
+                .in = .{
+                    .accepted_granularity = .element,
+                    .accepted_tiles = &TILE_1x64x16,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false },
+                    .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 2 },
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .element,
+                    .accepted_tiles = &TILE_1x64x16,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = .{ .row_idx = true, .col_idx = true, .k_idx = false, .batch_idx = false, .group_idx = false, .lane_idx = true, .warp_idx = true, .row_len = true, .head_idx = false },
+                    .operand_constraints = .{ .allowed_value_types = ALL_VT, .allowed_addr_spaces = ALL_ADDR, .allowed_index_domains = ALL_DOMAINS, .max_buffers = 2 },
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
 /// Portable device smoke graph 3 (empty optional slot zero-overhead proof):
 /// `RopeCore(.epilogue = null)` exercises the empty-slot identity evaluator (`eval_epilogue`).
 pub const graph_smoke_rope_empty: tree.Graph = .{
@@ -2637,6 +2709,7 @@ pub const graph_qwen4_att17_qsa_tail_commit_batch_d128_r4 = makePr3bMapGraph(
 pub const DEVICE_SMOKE_GRAPHS_HEAD = [_]AotMatrixEntry{
     .{ .graph = graph_smoke_map_identity, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_smoke_map_scaled, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_smoke_map_typed_smem_tidx, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_smoke_rope_empty, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
 };
 
@@ -2781,6 +2854,8 @@ pub const PHASE1_AOT_MATRIX_HEAD = [_]AotMatrixEntry{
     .{ .graph = graph_smoke_map_identity, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
     .{ .graph = graph_smoke_map_scaled, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_smoke_map_scaled, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
+    .{ .graph = graph_smoke_map_typed_smem_tidx, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
+    .{ .graph = graph_smoke_map_typed_smem_tidx, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
     .{ .graph = graph_smoke_rope_empty, .math_order = .fast_lossless, .backend = .metal, .group = .smoke },
     .{ .graph = graph_smoke_rope_empty, .math_order = .fast_lossless, .backend = .cuda, .group = .smoke },
 };
