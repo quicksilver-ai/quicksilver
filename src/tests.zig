@@ -16283,6 +16283,184 @@ test "#1369: captureStart / captureStop route through hal.VTable and QsBackendVT
     try std.testing.expectEqual(@as(c_int, 0), qs.mlx.mlx_metal_set_metallib_path(null));
 }
 
+test "compile_fuse (#1351 PR 2): extra activations, hc_act, gdn_g, and gdn_g_beta matcher" {
+    const cf = qs.mlx.compile_fuse;
+
+    for ([_]qs.DType{ .bfloat16, .float16, .float32 }) |dt| {
+        const sc = struct {
+            fn make(d: qs.DType, v: f32) cf.Operand {
+                return .{ .scalar_bits = cf.f32ToDTypeBits(d, v).? };
+            }
+        }.make;
+        const dts1 = [_]qs.DType{dt};
+
+        // relu, softplus (RHS const only; swapped const-on-LHS must not fuse), relu2, relu6, hard_tanh
+        {
+            const n_relu = [_]cf.TapeNode{.{ .op = .maximum, .dtype = dt, .lhs = .{ .input = 0 }, .rhs = sc(dt, 0.0) }};
+            try std.testing.expectEqual(cf.ChainKind.relu, (cf.matchChain(&n_relu, 0, &dts1) orelse return error.ExpectedMatch).kind);
+            const n_relu_swap = [_]cf.TapeNode{.{ .op = .maximum, .dtype = dt, .lhs = sc(dt, 0.0), .rhs = .{ .input = 0 } }};
+            try std.testing.expectEqual(@as(?cf.MatchResult, null), cf.matchChain(&n_relu_swap, 0, &dts1));
+
+            const n_sp = [_]cf.TapeNode{.{ .op = .logaddexp, .dtype = dt, .lhs = .{ .input = 0 }, .rhs = sc(dt, 0.0) }};
+            try std.testing.expectEqual(cf.ChainKind.softplus, (cf.matchChain(&n_sp, 0, &dts1) orelse return error.ExpectedMatch).kind);
+            const n_sp_swap = [_]cf.TapeNode{.{ .op = .logaddexp, .dtype = dt, .lhs = sc(dt, 0.0), .rhs = .{ .input = 0 } }};
+            try std.testing.expectEqual(@as(?cf.MatchResult, null), cf.matchChain(&n_sp_swap, 0, &dts1));
+
+            const n_relu2 = [_]cf.TapeNode{
+                .{ .op = .maximum, .dtype = dt, .lhs = .{ .input = 0 }, .rhs = sc(dt, 0.0) },
+                .{ .op = .square, .dtype = dt, .lhs = .{ .node = 0 } },
+            };
+            try std.testing.expectEqual(cf.ChainKind.relu2, (cf.matchChain(&n_relu2, 1, &dts1) orelse return error.ExpectedMatch).kind);
+            // Swapped maximum(0, x) must not fuse (signed-zero tie-break differs).
+            var n_relu2_swap = n_relu2;
+            n_relu2_swap[0].lhs = sc(dt, 0.0);
+            n_relu2_swap[0].rhs = .{ .input = 0 };
+            try std.testing.expectEqual(@as(?cf.MatchResult, null), cf.matchChain(&n_relu2_swap, 1, &dts1));
+
+            const n_relu6 = [_]cf.TapeNode{
+                .{ .op = .maximum, .dtype = dt, .lhs = .{ .input = 0 }, .rhs = sc(dt, 0.0) },
+                .{ .op = .minimum, .dtype = dt, .lhs = .{ .node = 0 }, .rhs = sc(dt, 6.0) },
+            };
+            try std.testing.expectEqual(cf.ChainKind.relu6, (cf.matchChain(&n_relu6, 1, &dts1) orelse return error.ExpectedMatch).kind);
+            var n_relu6_swap = n_relu6;
+            n_relu6_swap[0].lhs = sc(dt, 0.0);
+            n_relu6_swap[0].rhs = .{ .input = 0 };
+            try std.testing.expectEqual(@as(?cf.MatchResult, null), cf.matchChain(&n_relu6_swap, 1, &dts1));
+
+            const n_ht = [_]cf.TapeNode{
+                .{ .op = .maximum, .dtype = dt, .lhs = .{ .input = 0 }, .rhs = sc(dt, -1.0) },
+                .{ .op = .minimum, .dtype = dt, .lhs = .{ .node = 0 }, .rhs = sc(dt, 1.0) },
+            };
+            try std.testing.expectEqual(cf.ChainKind.hard_tanh, (cf.matchChain(&n_ht, 1, &dts1) orelse return error.ExpectedMatch).kind);
+        }
+
+        // log_sigmoid, softsign, mish, hardswish, celu1, hc_act
+        {
+            const n_ls = [_]cf.TapeNode{
+                .{ .op = .negative, .dtype = dt, .lhs = .{ .input = 0 } },
+                .{ .op = .logaddexp, .dtype = dt, .lhs = .{ .node = 0 }, .rhs = sc(dt, 0.0) },
+                .{ .op = .negative, .dtype = dt, .lhs = .{ .node = 1 } },
+            };
+            try std.testing.expectEqual(cf.ChainKind.log_sigmoid, (cf.matchChain(&n_ls, 2, &dts1) orelse return error.ExpectedMatch).kind);
+
+            const n_ss = [_]cf.TapeNode{
+                .{ .op = .abs, .dtype = dt, .lhs = .{ .input = 0 } },
+                .{ .op = .add, .dtype = dt, .lhs = sc(dt, 1.0), .rhs = .{ .node = 0 } },
+                .{ .op = .divide, .dtype = dt, .lhs = .{ .input = 0 }, .rhs = .{ .node = 1 } },
+            };
+            try std.testing.expectEqual(cf.ChainKind.softsign, (cf.matchChain(&n_ss, 2, &dts1) orelse return error.ExpectedMatch).kind);
+
+            const n_mish = [_]cf.TapeNode{
+                .{ .op = .logaddexp, .dtype = dt, .lhs = .{ .input = 0 }, .rhs = sc(dt, 0.0) },
+                .{ .op = .tanh, .dtype = dt, .lhs = .{ .node = 0 } },
+                .{ .op = .multiply, .dtype = dt, .lhs = .{ .input = 0 }, .rhs = .{ .node = 1 } },
+            };
+            try std.testing.expectEqual(cf.ChainKind.mish, (cf.matchChain(&n_mish, 2, &dts1) orelse return error.ExpectedMatch).kind);
+
+            const n_hs = [_]cf.TapeNode{
+                .{ .op = .add, .dtype = dt, .lhs = .{ .input = 0 }, .rhs = sc(dt, 3.0) },
+                .{ .op = .maximum, .dtype = dt, .lhs = .{ .node = 0 }, .rhs = sc(dt, 0.0) },
+                .{ .op = .minimum, .dtype = dt, .lhs = .{ .node = 1 }, .rhs = sc(dt, 6.0) },
+                .{ .op = .multiply, .dtype = dt, .lhs = .{ .input = 0 }, .rhs = .{ .node = 2 } },
+                .{ .op = .divide, .dtype = dt, .lhs = .{ .node = 3 }, .rhs = sc(dt, 6.0) },
+            };
+            try std.testing.expectEqual(cf.ChainKind.hardswish, (cf.matchChain(&n_hs, 4, &dts1) orelse return error.ExpectedMatch).kind);
+            var n_hs_bad = n_hs;
+            n_hs_bad[4].rhs = sc(dt, 5.0);
+            try std.testing.expectEqual(@as(?cf.MatchResult, null), cf.matchChain(&n_hs_bad, 4, &dts1));
+
+            const n_celu = [_]cf.TapeNode{
+                .{ .op = .maximum, .dtype = dt, .lhs = .{ .input = 0 }, .rhs = sc(dt, 0.0) },
+                .{ .op = .minimum, .dtype = dt, .lhs = .{ .input = 0 }, .rhs = sc(dt, 0.0) },
+                .{ .op = .divide, .dtype = dt, .lhs = .{ .node = 1 }, .rhs = sc(dt, 1.0) },
+                .{ .op = .exp, .dtype = dt, .lhs = .{ .node = 2 } },
+                .{ .op = .subtract, .dtype = dt, .lhs = .{ .node = 3 }, .rhs = sc(dt, 1.0) },
+                .{ .op = .multiply, .dtype = dt, .lhs = sc(dt, 1.0), .rhs = .{ .node = 4 } },
+                .{ .op = .add, .dtype = dt, .lhs = .{ .node = 0 }, .rhs = .{ .node = 5 } },
+            };
+            try std.testing.expectEqual(cf.ChainKind.celu1, (cf.matchChain(&n_celu, 6, &dts1) orelse return error.ExpectedMatch).kind);
+
+            const n_hc = [_]cf.TapeNode{
+                .{ .op = .divide, .dtype = dt, .lhs = .{ .input = 0 }, .rhs = sc(dt, 4.0) },
+                .{ .op = .sigmoid, .dtype = dt, .lhs = .{ .node = 0 } },
+                .{ .op = .multiply, .dtype = dt, .lhs = .{ .node = 0 }, .rhs = .{ .node = 1 } },
+            };
+            try std.testing.expectEqual(cf.ChainKind.hc_act, (cf.matchChain(&n_hc, 2, &dts1) orelse return error.ExpectedMatch).kind);
+            var n_hc_bad = n_hc;
+            n_hc_bad[0].rhs = sc(dt, 2.0);
+            try std.testing.expectEqual(@as(?cf.MatchResult, null), cf.matchChain(&n_hc_bad, 2, &dts1));
+        }
+
+        // gdn_g and gdn_g_beta (inputs: 0=A_log, 1=a, 2=dt_bias, 3=b)
+        {
+            const dts4 = [_]qs.DType{ dt, dt, dt, dt };
+            const n_gdn = [_]cf.TapeNode{
+                .{ .op = .astype, .dtype = .float32, .lhs = .{ .input = 0 } },
+                .{ .op = .exp, .dtype = .float32, .lhs = .{ .node = 0 } },
+                .{ .op = .negative, .dtype = .float32, .lhs = .{ .node = 1 } },
+                .{ .op = .add, .dtype = dt, .lhs = .{ .input = 1 }, .rhs = .{ .input = 2 } },
+                .{ .op = .logaddexp, .dtype = dt, .lhs = .{ .node = 3 }, .rhs = sc(dt, 0.0) },
+                .{ .op = .multiply, .dtype = .float32, .lhs = .{ .node = 2 }, .rhs = .{ .node = 4 } },
+                .{ .op = .exp, .dtype = .float32, .lhs = .{ .node = 5 } },
+                .{ .op = .sigmoid, .dtype = dt, .lhs = .{ .input = 3 } },
+            };
+            const mg = cf.matchChain(n_gdn[0..7], 6, dts4[0..3]) orelse return error.ExpectedMatch;
+            try std.testing.expectEqual(cf.ChainKind.gdn_g, mg.kind);
+            try std.testing.expectEqual(dt, mg.dtype);
+            try std.testing.expectEqual(@as(u16, 0), mg.in0);
+
+            const m2 = cf.matchTwoOutputChain(&n_gdn, 6, 7, &dts4) orelse return error.ExpectedMatch;
+            try std.testing.expectEqual(cf.ChainKind.gdn_g_beta, m2.kind);
+            try std.testing.expectEqual(@as(u16, 6), m2.g_root);
+            try std.testing.expectEqual(@as(u16, 7), m2.beta_root);
+            try std.testing.expectEqual(@as(u16, 3), m2.in_b);
+
+            // Explicit astype(f32) on softplus(a + dt_bias) (Qwen3.5 trace form)
+            const n_gdn_cast = [_]cf.TapeNode{
+                .{ .op = .exp, .dtype = .float32, .lhs = .{ .input = 0 } },
+                .{ .op = .negative, .dtype = .float32, .lhs = .{ .node = 0 } },
+                .{ .op = .add, .dtype = dt, .lhs = .{ .input = 1 }, .rhs = .{ .input = 2 } },
+                .{ .op = .logaddexp, .dtype = dt, .lhs = .{ .node = 2 }, .rhs = sc(dt, 0.0) },
+                .{ .op = .astype, .dtype = .float32, .lhs = .{ .node = 3 } },
+                .{ .op = .multiply, .dtype = .float32, .lhs = .{ .node = 1 }, .rhs = .{ .node = 4 } },
+                .{ .op = .exp, .dtype = .float32, .lhs = .{ .node = 5 } },
+            };
+            const dts3_f32 = [_]qs.DType{ .float32, dt, dt };
+            const mgc = cf.matchChain(&n_gdn_cast, 6, &dts3_f32) orelse return error.ExpectedMatch;
+            try std.testing.expectEqual(cf.ChainKind.gdn_g, mgc.kind);
+            try std.testing.expectEqual(dt, mgc.dtype);
+            try std.testing.expectEqual(qs.DType.float32, mgc.aux_dtype.?);
+        }
+
+        // Qwen3.5 GDN gate_silu_f32: (silu(z.astype(f32)) * y.astype(f32)).astype(T)
+        if (dt == .bfloat16 or dt == .float16) {
+            const dts2 = [_]qs.DType{ dt, dt };
+            const n_sf = [_]cf.TapeNode{
+                .{ .op = .astype, .dtype = .float32, .lhs = .{ .input = 0 } },
+                .{ .op = .sigmoid, .dtype = .float32, .lhs = .{ .node = 0 } },
+                .{ .op = .multiply, .dtype = .float32, .lhs = .{ .node = 0 }, .rhs = .{ .node = 1 } },
+                .{ .op = .astype, .dtype = .float32, .lhs = .{ .input = 1 } },
+                .{ .op = .multiply, .dtype = .float32, .lhs = .{ .node = 2 }, .rhs = .{ .node = 3 } },
+                .{ .op = .astype, .dtype = dt, .lhs = .{ .node = 4 } },
+            };
+            const msf = cf.matchChain(&n_sf, 5, &dts2) orelse return error.ExpectedMatch;
+            try std.testing.expectEqual(cf.ChainKind.swiglu_f32, msf.kind);
+            try std.testing.expectEqual(dt, msf.dtype);
+            try std.testing.expectEqual(@as(u16, 0), msf.in0);
+            try std.testing.expectEqual(@as(u16, 1), msf.in1.?);
+
+            // Reversed outer multiply order: y_f32 * silu(z_f32)
+            var n_sf_rev = n_sf;
+            n_sf_rev[4].lhs = .{ .node = 3 };
+            n_sf_rev[4].rhs = .{ .node = 2 };
+            const msf2 = cf.matchChain(&n_sf_rev, 5, &dts2) orelse return error.ExpectedMatch;
+            try std.testing.expectEqual(cf.ChainKind.swiglu_f32, msf2.kind);
+            try std.testing.expectEqual(@as(u16, 0), msf2.in0);
+            try std.testing.expectEqual(@as(u16, 1), msf2.in1.?);
+        }
+    }
+}
+
 test "#1231: views made from bufferless tensors are refused where created with op, error, and shape/dtype" {
     const m = qs.mlx;
     const ErrCap = struct {

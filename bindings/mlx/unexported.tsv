@@ -1,3 +1,1 @@
 mlx_c	cxx
-mlx_disable_compile	src/compile.cpp
-mlx_enable_compile	src/compile.cpp

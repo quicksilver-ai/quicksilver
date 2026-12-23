@@ -17,10 +17,19 @@ pub const UnaryOp = enum {
     Floor, Log, Log10, Log1p, Log2, LogicalNot, Negative, Round, Rsqrt, Sigmoid, Sign, Sin, Sinh, Sqrt, Square, Tan, Tanh,
     // Chains of `mlx_compile` fused into one kernel (`qs_mlx_compiled_act.metal`, #1351), run by the same rules.
     FusedSilu, FusedGelu, FusedGeluApprox, FusedGeluApproxPlain, FusedGeluFastApprox,
+    // (`qs_mlx_compiled_extra.metal`)
+    FusedRelu, FusedRelu2, FusedRelu6, FusedSoftplus, FusedLogSigmoid, FusedSoftsign, FusedMish, FusedHardswish, FusedHardTanh, FusedCelu1, FusedHcAct,
 
     pub fn isFusedCompiled(op: UnaryOp) bool {
         return switch (op) {
             .FusedSilu, .FusedGelu, .FusedGeluApprox, .FusedGeluApproxPlain, .FusedGeluFastApprox => true,
+            else => op.isFusedExtra(),
+        };
+    }
+
+    fn isFusedExtra(op: UnaryOp) bool {
+        return switch (op) {
+            .FusedRelu, .FusedRelu2, .FusedRelu6, .FusedSoftplus, .FusedLogSigmoid, .FusedSoftsign, .FusedMish, .FusedHardswish, .FusedHardTanh, .FusedCelu1, .FusedHcAct => true,
             else => false,
         };
     }
@@ -249,7 +258,7 @@ fn dispatch(ctx: *root.Context, enc: *ext.Encoder, in: ext.Tensor, out: ext.Tens
     const pso = try ctx.pipelines.getOrCompileStaticFc(
         ctx.dev,
         .msl,
-        metal_units.get(if (plan.op.isFusedCompiled()) .kg_ops_mlx_compiled_act else .kg_ops_mlx_all_unary).source,
+        metal_units.get(if (plan.op.isFusedExtra()) .kg_ops_mlx_compiled_extra else if (plan.op.isFusedCompiled()) .kg_ops_mlx_compiled_act else .kg_ops_mlx_all_unary).source,
         plan.fnNameZ(),
         if (plan.op.isFusedCompiled()) .mlx_safe else .mlx_stock,
         &.none,

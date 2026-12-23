@@ -47,8 +47,9 @@ pub const BinaryOp = enum {
     /// Two outputs: planned and encoded by `stock_binary_two.zig`.
     divmod,
     arctan2,
-    // Prebuilt fused compiled activations (`qs_mlx_compiled_act.metal`, #1351)
+    // Prebuilt fused compiled activations (`qs_mlx_compiled_{act,extra}.metal`, #1351)
     fused_swiglu,
+    fused_swiglu_f32,
     fused_geglu,
     fused_geglu_plain,
     fused_geglu_exact,
@@ -83,6 +84,7 @@ pub const BinaryOp = enum {
             .divmod => "DivMod",
             .arctan2 => "ArcTan2",
             .fused_swiglu => "FusedSwiglu",
+            .fused_swiglu_f32 => "FusedSwigluF32",
             .fused_geglu => "FusedGeglu",
             .fused_geglu_plain => "FusedGegluPlain",
             .fused_geglu_exact => "FusedGegluExact",
@@ -92,7 +94,7 @@ pub const BinaryOp = enum {
 
     pub fn isFusedCompiled(self: BinaryOp) bool {
         return switch (self) {
-            .fused_swiglu, .fused_geglu, .fused_geglu_plain, .fused_geglu_exact, .fused_geglu_fast => true,
+            .fused_swiglu, .fused_swiglu_f32, .fused_geglu, .fused_geglu_plain, .fused_geglu_exact, .fused_geglu_fast => true,
             else => false,
         };
     }
@@ -402,6 +404,7 @@ pub fn hasStockKernel(op: BinaryOp, dt: ext.DType) bool {
     const float = dt == .float16 or dt == .float32 or dt == .bfloat16;
     return switch (op) {
         .nan_equal, .logaddexp, .arctan2 => float,
+        .fused_swiglu_f32 => dt == .float16 or dt == .bfloat16,
         .fused_swiglu, .fused_geglu, .fused_geglu_plain, .fused_geglu_exact, .fused_geglu_fast => float,
         .logical_and, .logical_or => dt == .bool_,
         .bitwise_and, .bitwise_or, .bitwise_xor => !float,
@@ -625,7 +628,7 @@ fn encodeBinaryWithContract(
     const pso = try ctx.pipelines.getOrCompileStaticFc(
         ctx.dev,
         .msl,
-        metal_units.get(if (comptime op.isFusedCompiled()) .kg_ops_mlx_compiled_act else .kg_ops_mlx_all_binary).source,
+        metal_units.get(if (comptime op == .fused_swiglu_f32) .kg_ops_mlx_compiled_extra else if (comptime op.isFusedCompiled()) .kg_ops_mlx_compiled_act else .kg_ops_mlx_all_binary).source,
         plan.fnNameZ(),
         math_mode,
         &.none,
@@ -690,7 +693,7 @@ pub fn encodeBinary(
     out_t: ext.Tensor,
     plan: BinaryPlan,
 ) ext.Error!void {
-    @setEvalBranchQuota(4000);
+    @setEvalBranchQuota(6000);
     switch (plan.op) {
         inline else => |comptime_op| switch (plan.dt) {
             inline else => |comptime_dt| {

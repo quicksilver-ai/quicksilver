@@ -278,10 +278,15 @@ FORMS = {
     'rms_norm_mlx_nw': (1, (2, 4), (5, 6)), 'rms_norm_w32': (2, (2, 4), (5, 6)),
     'rms_norm_ext': (2, (2, 2), (0, 1, 2)),
     'compile_hc_act': (1, (2, 2), None), 'compile_hc_tail': (2, (2, 2), None),
-    'compile_gdn_g': (3, (3, 3), None), 'compile_gdn_g_beta': (4, (3, 3), (0, 1)),
+    'compile_gdn_g': (3, (3, 3), (0, 1)), 'compile_gdn_g_beta': (4, (3, 3), (0, 1, 2, 3)),
     'compile_swiglu': (2, ANY, None), 'compile_silu': (1, ANY, None), 'compile_softplus': (1, ANY, None),
     'compile_gelu': (1, ANY, None), 'compile_gelu_approx': (1, ANY, None), 'compile_gelu_fast': (1, ANY, None),
     'compile_geglu': (2, ANY, None),
+    'compile_relu': (1, (1, 1), None), 'compile_relu2': (1, ANY, None), 'compile_relu6': (1, ANY, None),
+    'compile_log_sigmoid': (1, ANY, None), 'compile_softsign': (1, ANY, None),
+    'compile_mish': (1, ANY, None), 'compile_hardswish': (1, ANY, None),
+    'compile_hard_tanh': (1, ANY, None), 'compile_celu1': (1, ANY, None), 'compile_swiglu_f32': (2, ANY, None),
+    'compile_trace_once': (1, ANY, (0, 1, 2)),
     'rope': (1, (4, 4), None), 'rope_dynamic': (1, (4, 4), 'int'),
     'rope_partial': (1, (4, 4), (0, 1)), 'rope_dynamic_partial': (1, (4, 4), (0, 1, 2, 3)),
     'rope_freqs': (1, (4, 4), (0, 1, 2)), 'rope_dynamic_freqs': (1, (4, 4), (0, 1, 2, 3)),
@@ -384,7 +389,8 @@ def load_table(path=TABLE):
             fail(f'{rid}: no form {form} (generic, or f_{form} in parity.c)')
         if not all(DECIMAL.fullmatch(n) for n in seeds + dims) or any(int(s) > MAX_SEED for s in seeds):
             fail(f'{rid}: seeds and dims are decimal integers, seeds at most {MAX_SEED}')
-        if row['dtype'] != '-' and row['dtype'] not in BUILT or (row['dtype'] == '-') != (not dims):
+        built = BUILT + ['complex64'] if form == 'fft_1369' else BUILT  # make_fft_input builds complex64 itself
+        if row['dtype'] != '-' and row['dtype'] not in built or (row['dtype'] == '-') != (not dims):
             fail(f'{rid}: dtype is one of {BUILT}, and dtype and shape are both - or both set')
         if 0 in map(int, dims) or math.prod(map(int, dims)) > MAX_ELEMENTS:
             fail(f'{rid}: dims are positive, at most {MAX_ELEMENTS} elements')
