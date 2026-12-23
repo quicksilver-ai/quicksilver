@@ -351,7 +351,7 @@ struct RowArgmaxMapCore {
         for (qs_u32 col = tid; col < width; col += 256u) {
             coord.col_idx = col;
             const float fv = Binding::eval_in(b, p, coord);
-            if (!have || fv > best_v || (fv == best_v && col < best_i)) {
+            if (!have || qs_argmax_better_mlx(fv, col, best_v, best_i)) {
                 have = true;
                 best_v = fv;
                 best_i = col;

@@ -1827,26 +1827,21 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
     const m32_lv = qs.metal_units.MetalStd.metal3_2.langVer();
     const m40_lv = qs.metal_units.MetalStd.metal4_0.langVer();
 
-    inline for ([_]struct { order: qs.types.MathOrder, mode: qs.types.MathMode }{
-        .{ .order = .fast_lossless, .mode = .fast },
-        .{ .order = .mlx, .mode = .precise },
-    }) |tc| {
-        const p_mm = try qs.ops.getGroupOpsMatmulFastPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt", tc.order);
-        try std.testing.expectEqual(tc.mode, p_mm.math_mode);
+    inline for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |order| {
+        const mode = qs.math_mode.fromOrder(order);
+        const p_mm = try qs.ops.getGroupOpsMatmulFastPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt", order);
+        try std.testing.expectEqual(mode, p_mm.math_mode);
         try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
             ctx.dev.raw,
             kg_ops.MATMUL_MSL.ptr,
             kg_ops.MATMUL_MSL.len,
             m32_lv,
-            @intFromEnum(tc.mode),
+            @intFromEnum(mode),
         }));
 
         if (has_nax) {
-            const nax_ops_expected: qs.types.MathMode = if (tc.order == .mlx)
-                qs.metal_units.primaryMode(.qs_nax_ops)
-            else
-                .fast;
-            const p_nax = try qs.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", tc.order);
+            const nax_ops_expected = qs.math_mode.resolveOrderMode(.native, order, qs.metal_units.primaryMode(.qs_nax_ops));
+            const p_nax = try qs.ops.getNaxOpPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", order);
             try std.testing.expectEqual(nax_ops_expected, p_nax.math_mode);
             try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
@@ -1856,27 +1851,27 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 @intFromEnum(nax_ops_expected),
             }));
 
-            const p_thin = try qs.mlx_nax_gemm.getThinPsoForTest(ctx.dev, &ctx.pipelines, "qs_mlx_gemm_thin_nax_nt_sn1_bf16", tc.order);
-            try std.testing.expectEqual(tc.mode, p_thin.math_mode);
+            const p_thin = try qs.mlx_nax_gemm.getThinPsoForTest(ctx.dev, &ctx.pipelines, "qs_mlx_gemm_thin_nax_nt_sn1_bf16", order);
+            try std.testing.expectEqual(mode, p_thin.math_mode);
             try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
                 qs.mlx_nax_gemm.THIN_SOURCE.ptr,
                 qs.mlx_nax_gemm.THIN_SOURCE.len,
                 m40_lv,
-                @intFromEnum(tc.mode),
+                @intFromEnum(mode),
             }));
 
-            const p_qmm = try qs.mlx_nax_qmm.getPsoForTest(ctx.dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_fast_bf16", tc.order);
-            try std.testing.expectEqual(tc.mode, p_qmm.math_mode);
+            const p_qmm = try qs.mlx_nax_qmm.getPsoForTest(ctx.dev, &ctx.pipelines, "qs_q4_g64_mlx_qmv_fast_bf16", order);
+            try std.testing.expectEqual(mode, p_qmm.math_mode);
             try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
                 qs.mlx_nax_qmm.SOURCE.ptr,
                 qs.mlx_nax_qmm.SOURCE.len,
                 m40_lv,
-                @intFromEnum(tc.mode),
+                @intFromEnum(mode),
             }));
 
-            const p_qmm_ops = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", tc.order);
+            const p_qmm_ops = try qs.mlx_nax_qmm.getNaxOpsPsoForTest(ctx.dev, &ctx.pipelines, "qs_bf16_gemm_nt_nax", order);
             try std.testing.expectEqual(nax_ops_expected, p_qmm_ops.math_mode);
             try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
@@ -1886,14 +1881,14 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
                 @intFromEnum(nax_ops_expected),
             }));
 
-            const p_sdpa = try qs.mlx_nax_sdpa.getPsoForTest(ctx.dev, &ctx.pipelines, "qs_mlx_attn_split_nax_bf16_d256", tc.order);
-            try std.testing.expectEqual(tc.mode, p_sdpa.math_mode);
+            const p_sdpa = try qs.mlx_nax_sdpa.getPsoForTest(ctx.dev, &ctx.pipelines, "qs_mlx_attn_split_nax_bf16_d256", order);
+            try std.testing.expectEqual(mode, p_sdpa.math_mode);
             try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
                 ctx.dev.raw,
                 qs.mlx_nax_sdpa.SOURCE.ptr,
                 qs.mlx_nax_sdpa.SOURCE.len,
                 m40_lv,
-                @intFromEnum(tc.mode),
+                @intFromEnum(mode),
             }));
         }
     }

@@ -19,6 +19,7 @@ const CountingMock = struct {
     const KERNEL_TAG_BASE: usize = 0x100000;
 
     var compile_calls: usize = 0;
+    var last_compile_math_mode: ?qs.types.MathMode = null;
     var set_kernel_calls: usize = 0;
     var dispatch_calls: usize = 0;
     var mock_max_threads_per_block: u32 = 1024;
@@ -42,6 +43,7 @@ const CountingMock = struct {
 
     fn resetAll() void {
         compile_calls = 0;
+        last_compile_math_mode = null;
         set_kernel_calls = 0;
         dispatch_calls = 0;
         mock_max_threads_per_block = 1024;
@@ -58,6 +60,7 @@ const CountingMock = struct {
 
     fn resetCounts() void {
         compile_calls = 0;
+        last_compile_math_mode = null;
         set_kernel_calls = 0;
         dispatch_calls = 0;
         last_block_dims = .{ 0, 0, 0 };
@@ -103,9 +106,10 @@ const CountingMock = struct {
         _: hal.KernelLanguage,
         _: []const u8,
         fn_name_z: [:0]const u8,
-        _: qs.types.MathMode,
+        math_mode: qs.types.MathMode,
     ) Error!hal.CompiledKernel {
         compile_calls += 1;
+        last_compile_math_mode = math_mode;
         if (kernel_count >= MAX_KERNELS) return Error.OutOfMemory;
         const idx = kernel_count;
         kernel_names[idx] = fn_name_z;
@@ -3631,9 +3635,12 @@ test "op_contract: #1302 sdpaMlxBf16Kernel, sdpaMlxBf16Scratch, and sdpaMlxBf16 
     const k_2p_base = qs.ops.sdpaMlxBf16Kernel(m5_base, 1, 16, 2, 1, 4096, 256, false, false, false).?;
     try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16Kernel).two_pass, std.meta.activeTag(k_2p_base));
 
-    // SQ 5..8 GQA 8: split NAX when NAX + SK >= 128; unfused when SK < 128 or without NAX.
+    // SQ 5..8 GQA 8: split NAX when NAX + SK >= 128 (and takes priority over 2-pass when SK >= 1024);
+    // unfused when SK < 128 or without NAX.
     const k_sn = qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 6, 256, 256, true, false, false).?;
     try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16Kernel).split_nax, std.meta.activeTag(k_sn));
+    const k_sn_over_2p = qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 6, 2048, 256, true, false, false).?;
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16Kernel).split_nax, std.meta.activeTag(k_sn_over_2p));
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 6, 64, 256, true, false, false));
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m4_max, 1, 16, 2, 6, 256, 256, true, false, false));
     // force_fused overrides unfused for SQ 5..8 without NAX -> falls through to decode vector.
@@ -3703,4 +3710,12 @@ test "op_contract: #1302 sdpaMlxBf16Kernel, sdpaMlxBf16Scratch, and sdpaMlxBf16 
     try std.testing.expectError(Error.UnsupportedOperation, qs.ops.sdpaMlxBf16(dev_nax, &cache, &enc, .unfused, q, k, v, no_scratch, o, 0.0625, true, .mlx));
     try std.testing.expectError(Error.InvalidShape, qs.ops.sdpaMlxBf16(dev_nax, &cache, &enc, k_sn, q, k, v, no_scratch, o, 0.0625, true, .mlx));
     try std.testing.expectError(Error.InvalidShape, qs.ops.sdpaMlxBf16(dev_nax, &cache, &enc, k_2p_max, q, k, v, no_scratch, o, 0.0625, true, .mlx));
+
+    // Caller switch on .metal_full_nax: native .fast_lossless compiles .fast, mlx_abi compiles .mlx_stock.
+    CountingMock.resetCounts();
+    try qs.ops.sdpaMlxBf16(dev_nax, &cache, &enc, .full_nax, q, k, v, no_scratch, o, 0.0625, true, .fast_lossless);
+    try std.testing.expectEqual(@as(?qs.types.MathMode, .fast), CountingMock.last_compile_math_mode);
+    CountingMock.resetCounts();
+    try qs.ops.mlx_abi.sdpaMlxBf16(dev_nax, &cache, &enc, .full_nax, q, k, v, no_scratch, o, 0.0625, true, .fast_lossless);
+    try std.testing.expectEqual(@as(?qs.types.MathMode, .mlx_stock), CountingMock.last_compile_math_mode);
 }

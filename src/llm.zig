@@ -179,8 +179,10 @@ pub const RmsNormResidualOut = struct {
 };
 
 const StepKvLease = struct {
+    pool: *kv.KvPool,
     ledger: *kv.Ledger,
     token: kv.LeaseToken,
+    tables: kv.pool.LeaseGpuTables,
 };
 
 pub const Step = struct {
@@ -230,20 +232,50 @@ pub const Step = struct {
         return self.stats;
     }
 
-    /// Bind a KV ledger execution lease to this `Step` (`#225` Phase 2 Part 3).
-    /// A `Step` holds at most one lease `{ledger, token}` and is its sole owner: the lease
-    /// completes on the ledger's owner thread in `wait()`, `finish()`, or `abortRecording()`.
+    /// Read-only lifecycle phase of this step's underlying command buffer.
+    pub fn phase(self: *const Step) ?qs.encoder.Phase {
+        return self.cmd.phase();
+    }
+
+    /// Bind a KV execution lease to this `Step` through `pool` (`#225` Lane A).
+    ///
+    /// Phase 1 (zero encoding, full rollback on error): validates queue affinity and pool state,
+    /// calls `pool.ledger.bind(...)`, and allocates/uploads lease-owned GPU table buffers
+    /// (`block_tables`, `slot_mapping`, `seq_lens`, never in `self.scratch`).
+    /// Phase 2: encodes GPU copy-on-write page prefix copies across all layers; any error aborts
+    /// this `Step`, cancels the lease, and frees the lease-owned table buffers.
     pub fn bindKv(
         self: *Step,
-        ledger: *kv.Ledger,
+        pool: *kv.KvPool,
         items: []const kv.BindItem,
         opts: kv.BindOptions,
-    ) (Error || kv.Error)!kv.LeaseView {
+    ) (Error || kv.Error)!kv.KvLease {
         if (self.cmd.phase() != .encoding) return error.EncoderBeginFailed;
         if (self.kv_lease != null) return kv.Error.ActiveLease;
-        const token = try ledger.bind(self.ctx.queueId(), items, opts);
-        self.kv_lease = .{ .ledger = ledger, .token = token };
-        return ledger.leaseView(token.id).?;
+        if (pool.closed) return kv.Error.InvalidState;
+        if (pool.ctx.queueId() != self.ctx.queueId()) return kv.Error.WrongQueue;
+
+        const p1 = blk: {
+            const token = try pool.ledger.bind(self.ctx.queueId(), items, opts);
+            errdefer pool.ledger.complete(token, .cancelled) catch {};
+            const lv = pool.ledger.leaseView(token.id).?;
+            var tables = try pool.prepareLeaseTables(self.ctx, lv);
+            errdefer tables.deinit();
+            break :blk .{ .token = token, .view = lv, .tables = tables };
+        };
+
+        self.kv_lease = .{
+            .pool = pool,
+            .ledger = pool.ledger,
+            .token = p1.token,
+            .tables = p1.tables,
+        };
+        errdefer self.abortRecording();
+        if (p1.view.cow_copies.len > 0) {
+            try self.flushPending();
+            try pool.encodeCowCopies(self.ctx, &self.enc, p1.view);
+        }
+        return .{ .id = p1.token.id, .pool = pool, .view = p1.view };
     }
 
     /// Borrow read-only dispatch tables for this step's currently active KV lease, if any.
@@ -255,6 +287,13 @@ pub const Step = struct {
     /// True while this step holds an uncompleted KV lease token.
     pub fn hasKvLease(self: *const Step) bool {
         return self.kv_lease != null;
+    }
+
+    fn activeKvLease(self: *const Step, lease: kv.KvLease) Error!*const StepKvLease {
+        if (self.cmd.phase() != .encoding) return error.EncoderBeginFailed;
+        const kl = &(self.kv_lease orelse return error.InvalidShape);
+        if (kl.token.id != lease.id or kl.pool != lease.pool) return error.InvalidShape;
+        return kl;
     }
 
     fn completeKvLease(self: *Step, wait_res: ?(Error!qs.GpuTiming)) kv.Error!void {
@@ -271,6 +310,7 @@ pub const Step = struct {
             }
         } else kl.ledger.complete(kl.token, .cancelled);
         try res;
+        self.kv_lease.?.tables.deinit();
         self.kv_lease = null;
     }
 
@@ -623,6 +663,71 @@ pub const Step = struct {
                 .softcap = config.softcap,
             });
         }
+        self.stats.recordUnfused(1);
+        return out;
+    }
+
+    /// Direct paged KV append into `layer` using `lease`'s ledger-owned slot mapping (`#225` Lane A).
+    /// `k` and `v` are `[M, HKV, D]` row-contiguous BF16 tensors where `M == lease.view.slot_mapping.len`.
+    pub fn pagedAppend(self: *Step, lease: kv.KvLease, layer: u32, k: Tensor, v: Tensor) Error!void {
+        const kl = try self.activeKvLease(lease);
+        try self.flushPending();
+        try self.check(.append_kv, k);
+        if (v.dtype != k.dtype) return error.InvalidDType;
+        if (k.ndim != 3 or v.ndim != 3 or !std.mem.eql(i32, k.shape[0..3], v.shape[0..3])) return error.InvalidShape;
+        if (@as(u32, @intCast(k.shape[0])) != kl.tables.slot_mapping_len) return error.InvalidShape;
+        if (layer >= kl.pool.num_layers) return error.InvalidShape;
+        errdefer self.abortRecording();
+        try kl.pool.encodePagedAppend(self.ctx, &self.enc, &kl.tables, layer, k, v);
+        self.stats.recordUnfused(1);
+    }
+
+    /// Fused QK-RMSNorm + RoPE + paged KV append into `layer` using `lease`'s slot mapping (`#225` Lane A).
+    /// Returns `[M, cfg.hq, pool.head_dim]` BF16 rotated query tensor allocated from `self.scratch`.
+    pub fn ropePagedAppend(
+        self: *Step,
+        lease: kv.KvLease,
+        layer: u32,
+        qkv: Tensor,
+        q_norm_w: ?Tensor,
+        k_norm_w: ?Tensor,
+        positions: Tensor,
+        cfg: kv.RopeAppendConfig,
+    ) Error!Tensor {
+        const kl = try self.activeKvLease(lease);
+        try self.flushPending();
+        try self.check(.append_kv, qkv);
+        if (positions.dtype != .int32) return error.InvalidDType;
+        const m_u64 = positions.elemCount();
+        if (m_u64 != kl.tables.slot_mapping_len) return error.InvalidShape;
+        if (cfg.hq == 0 or layer >= kl.pool.num_layers) return error.InvalidShape;
+        const m_i32 = std.math.cast(i32, m_u64) orelse return error.InvalidShape;
+        const hq_i32 = std.math.cast(i32, cfg.hq) orelse return error.InvalidShape;
+        const d_i32 = std.math.cast(i32, kl.pool.head_dim) orelse return error.InvalidShape;
+        const out = try self.scratch.allocTensor(&.{ m_i32, hq_i32, d_i32 }, .bfloat16);
+        errdefer self.abortRecording();
+        try kl.pool.encodeRopePagedAppend(self.ctx, &self.enc, &kl.tables, layer, qkv, q_norm_w, k_norm_w, positions, out, cfg);
+        self.stats.recordUnfused(1);
+        return out;
+    }
+
+    /// Paged GQA FlashAttention against `layer` using `lease`'s block tables and `seq_lens` (`#225` Lane A).
+    /// `q` is `[B, SQ, HQ, D]` row-contiguous BF16 where `B == lease.view.entries.len`.
+    pub fn pagedAttention(
+        self: *Step,
+        lease: kv.KvLease,
+        layer: u32,
+        q: Tensor,
+        cfg: kv.PagedAttentionConfig,
+    ) Error!Tensor {
+        const kl = try self.activeKvLease(lease);
+        try self.flushPending();
+        try self.check(.attention, q);
+        if (q.ndim != 4 or q.shape[0] != @as(i32, @intCast(kl.tables.batch_size))) return error.InvalidShape;
+        if (layer >= kl.pool.num_layers) return error.InvalidShape;
+        const out = try self.scratch.allocTensor(q.shapeSlice(), q.dtype);
+        errdefer self.abortRecording();
+        try kl.pool.encodePagedAttention(self.ctx, &self.enc, &kl.tables, layer, q, out, cfg);
         self.stats.recordUnfused(1);
         return out;
     }

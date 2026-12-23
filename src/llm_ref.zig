@@ -671,7 +671,31 @@ pub fn ropePagedKvAppend(
 // Routing, argmax, combine, recurrent
 // ---------------------------------------------------------------------------
 
+/// Single-owner CPU twin for `qs_f32_bits_to_order_key` (#922, #1190):
+/// maps `-0.0`, `+0.0`, and all f32 subnormals (`(u & 0x7F80_0000) == 0`) to `0x8000_0000`,
+/// and preserves exact IEEE-754 ascending order for all normal and infinite values.
+pub fn f32BitsToOrderKeyMlx(u: u32) u32 {
+    if ((u & 0x7F80_0000) == 0) return 0x8000_0000;
+    return if ((u & 0x8000_0000) != 0) ~u else (u ^ 0x8000_0000);
+}
+
 /// Greedy argmax over `[b, v]` logits (`bf16` or `f32`), lowest index wins ties.
+/// Single-owner CPU twin for `qs_argmax_better_mlx` (#922 K05/K06, PD7, #1190):
+/// any NaN beats any non-NaN (lowest index wins among NaNs); among non-NaNs higher
+/// order key wins (`-0.0`, `+0.0`, and f32 subnormals share `0x8000_0000`), with lowest
+/// index breaking ties.
+pub fn argmaxBetterMlx(cand_v: f32, cand_i: usize, best_v: f32, best_i: usize) bool {
+    const uc: u32 = @bitCast(cand_v);
+    const ub: u32 = @bitCast(best_v);
+    const cand_nan = (uc & 0x7FFF_FFFF) > 0x7F80_0000;
+    const best_nan = (ub & 0x7FFF_FFFF) > 0x7F80_0000;
+    if (cand_nan) return !best_nan or cand_i < best_i;
+    if (best_nan) return false;
+    const kc = f32BitsToOrderKeyMlx(uc);
+    const kb = f32BitsToOrderKeyMlx(ub);
+    return kc > kb or (kc == kb and cand_i < best_i);
+}
+
 pub fn greedyArgmax(comptime T: type, logits: []const T, ids: []i32, vals: []f32, b: usize, v: usize) Error!void {
     if (v == 0) return Error.InvalidShape;
     const need = try checkedProduct(&.{ b, v });
@@ -681,7 +705,7 @@ pub fn greedyArgmax(comptime T: type, logits: []const T, ids: []i32, vals: []f32
         var best_v = decode(T, logits[bi * v]);
         for (1..v) |vi| {
             const fv = decode(T, logits[bi * v + vi]);
-            if (fv > best_v) {
+            if (argmaxBetterMlx(fv, vi, best_v, best_i)) {
                 best_v = fv;
                 best_i = vi;
             }

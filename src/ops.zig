@@ -330,7 +330,7 @@ pub fn groupOpsMatmulFastBundle(fn_name_z: [:0]const u8, order: MathOrder, calle
     return .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_ops.MATMUL_MSL,
-        .math_mode = types.resolveMode(caller, order, .fast, unitPrimaryMathMode(.kg_ops_matmul)),
+        .math_mode = types.resolveOrderMode(caller, order, unitPrimaryMathMode(.kg_ops_matmul)),
     };
 }
 
@@ -365,7 +365,7 @@ pub fn naxOpBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller
     return .{
         .fn_name_z = fn_name_z,
         .msl_source = NAX_OPS_MSL,
-        .math_mode = types.resolveMode(caller, order, .fast, unitPrimaryMathMode(.qs_nax_ops)),
+        .math_mode = types.resolveOrderMode(caller, order, unitPrimaryMathMode(.qs_nax_ops)),
     };
 }
 
