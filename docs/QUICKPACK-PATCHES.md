@@ -1,6 +1,6 @@
 # Patch a dependency
 
-**Status:** patching guide for quicksilver-ai/quicksilver main, checked against 539f9af4 (the refused file modes against cc360cf3) on 2026-12-21.
+**Status:** patching guide for quicksilver-ai/quicksilver main, checked against 783fb3ec on 2026-12-23. "We" is the Quicksilver maintainers.
 
 qpk can change files in an installed dependency in two ways. A replacement supplies a whole file. A unified diff changes lines and fails when the original lines change. qpk records the SHA-256 of each patch file in `quickpack.lock`. This page gives the commands and the diff rules that qpk enforces (`packages/quickpack/src/patcher.zig`).
 
@@ -40,22 +40,22 @@ A file section starts with a `diff --git a/... b/...` header or a `--- a/...` an
 The patcher reads lines byte for byte. A line includes its `\n`, and qpk keeps any `\r`. These rules apply:
 
 - Every context line and deleted line must match the file exactly.
-- A hunk applies at its `old_start`. qpk does no offset search and no fuzz.
+- A hunk (one `@@ ... @@` block and its lines) applies at its `old_start`. qpk does no offset search and no fuzzy matching.
 - The `new_start` of each hunk must agree with its `old_start` and the line changes of the earlier hunks.
 - A hunk without trailing context must end at the end of the file.
 - A delete removes the file and then any parent folders that are empty.
-- A modify keeps the file's mode. A new file gets the default mode.
+- A modify keeps the file's mode. A new file gets the default mode, 0666 masked by your umask.
 
-After a patch, the package tree is the one that `git apply -p1` makes: the same file bytes, folders and modes.
+After a patch, the package tree is the one that `git apply -p1` makes: the same file bytes, folders and executable bits.
 
 ### Refused input
 
-qpk refuses the inputs below, although `git apply` can apply some of them. qpk prints each refusal with a rule id (for example `R7`), the patch line number and the reason (`patcher.zig`). Some messages also say how to fix the patch. The size and regular-file checks above run first and print no rule id.
+qpk refuses the inputs below, although `git apply` can apply some of them. qpk prints each refusal with a rule id (for example `R7`), the patch line number and the reason (`patcher.zig`). Some messages also say how to fix the patch. The size and regular-file checks in [Apply a unified diff](#apply-a-unified-diff) run first and print no rule id.
 
 - Prefixes other than `a/` and `b/`, from `diff.noprefix=true`, `diff.mnemonicPrefix=true` or `diff -ruN orig new`. Regenerate with the command above.
 - C-quoted paths (`"..."`). Regenerate with `git -c core.quotePath=false diff`.
 - Paths with leading whitespace or trailing spaces. In a `---` or `+++` line, a tab after the path starts the timestamp, so qpk accepts it.
-- Renames, copies, mode changes and binary patches. qpk also refuses new files with a mode other than `100644`, and deletes of files with a mode other than `100644` or `100755`. Regenerate a rename or copy without `-M` or `-C`. Use a file replacement for a binary change, and remove or split out a mode change.
+- Renames, copies, mode changes and binary patches. qpk also refuses a new file whose mode is not `100644`, and it refuses to delete a file whose mode is not `100644` or `100755`. Regenerate a rename or copy without `-M` or `-C`. Use a file replacement for a binary change, and remove or split out a mode change.
 - A hunk without trailing context that does not end at the end of the file, for example a `-U0` hunk in the middle of a file. Regenerate with `-U3`.
 - A hunk-like line right after a complete hunk, a blank line between hunks followed by another `@@`, or a patch body line without a final newline.
 
@@ -63,10 +63,10 @@ qpk refuses the inputs below, although `git apply` can apply some of them. qpk p
 
 qpk ignores text outside a file section. That text includes mail headers, the commit message, diffstats and the `-- ` signature of `git format-patch`. So `git format-patch` output and concatenated mails apply.
 
-### Failure before and during writes
-
-qpk plans every file in memory before it writes. A patch that fails parsing, path containment, hunk matching or a size limit changes nothing. A filesystem error (`R9`, such as a read-only directory or a full disk) can occur while qpk writes a validated plan. Then the files that qpk wrote earlier in that plan stay written.
-
 ## Remove a patch
 
 To undo a registration, run `qpk patch remove demo patches/demo/src/value.txt` or `qpk patch remove demo fixes.patch`, and reinstall. The patch file stays on disk. The patch commands write `quickpack.yaml` through the normal YAML serializer, which can reformat it. Read the diff before you commit.
+
+## Failure before and during writes
+
+qpk plans every file in memory before it writes. A patch that fails parsing, path containment, hunk matching or a size limit changes nothing. A filesystem error (`R9`, such as a read-only directory or a full disk) can occur while qpk writes a validated plan. Then the files that qpk wrote earlier in that plan stay written.

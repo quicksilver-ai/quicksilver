@@ -103,6 +103,15 @@ These rules come from the [risk register](METAL-MIGRATION-HISTORY.md#4-risk-regi
 | Headless CI fails if Metal starts at load time | The shim calls `MTLCreateSystemDefaultDevice` only on first use ([qs_metal.m](../src/c/qs_metal.m)). |
 | A KV pool resize leaves cached buffer wraps stale | `WrapCache` keys entries by `(page_base, page_len)`. `invalidateRange` and `invalidatePtr` evict overlapping entries ([buffer.zig](../src/buffer.zig)). |
 
+## NAX kernel rules on Apple10
+
+These rules apply to Metal 4 kernels that call `mpp::tensor_ops::matmul2d` on Apple10 GPUs, such as M5 Ultra. We took them from the A/B runs in [issue #488](https://github.com/quicksilver-ai/quicksilver/issues/488) on 2026-12-23.
+
+- Do not pass one `device` tensor and one `threadgroup` tensor to `matmul2d::run()`. The compiler gives no warning. In a 17.6K-token DeepSeek-V4.1 prefill, the mixed form ran at 6,016 tok/s against 6,869 tok/s for the control. Both kernels used the same tile sizes and threadgroup memory, and their output was identical.
+- When both operands can stay in device memory, pass two `device` tensors. Otherwise, load one operand into a register `cooperative_tensor`, prefetch it explicitly, and keep the other operand in threadgroup memory.
+- Pad the row stride of a threadgroup tensor so that it is not a power of two: 16 extra bytes for int8 (80, not 64) and 8 extra elements for bf16 (72, not 64). A stride of 64 or 128 causes bank conflicts.
+- Keep static threadgroup memory at or below about 16 KiB. Above that size, Apple10 runs only one threadgroup on each GPU core.
+
 ## Inference extensions
 
 Every `inference-extension` row in [MLX-COVERAGE.tsv](MLX-COVERAGE.tsv) is a native export; `check-mlx-abi.sh` checks that column against the exports ([METAL-API.md](METAL-API.md#symbol-tables) explains the tables). Before you use an extension in a model, check the plugin SDK's routing for it. Check its memory budget, shapes, dtypes and output against the model's reference run.

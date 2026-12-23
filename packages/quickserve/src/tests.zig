@@ -1078,7 +1078,12 @@ test "cli: parses valid flags and rejects invalid/duplicate/missing flags" {
     const help = try qs.cli.parseArgs(&.{"--help"});
     try std.testing.expect(help.help);
 
-    try std.testing.expectError(error.MissingModel, qs.cli.parseArgs(&.{}));
+    // Bare `qsrv` (no --model / --engine) parses cleanly for qpk auto-lookup (#1455).
+    const bare = try qs.cli.parseArgs(&.{});
+    try std.testing.expect(!bare.model_set);
+    try std.testing.expect(!bare.engine_set);
+    try std.testing.expectEqualStrings("", bare.model_dir);
+    try std.testing.expectEqualStrings("builtin", bare.engine);
     try std.testing.expectError(error.UnknownFlag, qs.cli.parseArgs(&.{ "--model", "m", "--bogus", "1" }));
     try std.testing.expectError(error.MissingValue, qs.cli.parseArgs(&.{"--model"}));
     try std.testing.expectError(error.InvalidValue, qs.cli.parseArgs(&.{ "--model", "m", "--port", "abc" }));
@@ -3832,8 +3837,9 @@ test "cli: parseCommand dispatches qsrv bench flags and rejects missing/HTTP-onl
     const help = try qs.cli.parseCommand(&.{ "bench", "--help" });
     try std.testing.expect(help == .bench and help.bench.help);
 
-    // Required flags enforced.
-    try std.testing.expectError(error.MissingModel, qs.cli.parseCommand(&.{ "bench", "--workloads", "/tmp/wl" }));
+    // Required flags enforced (`--model` is optional when resolving from qpk #1455).
+    const bench_no_model = try qs.cli.parseCommand(&.{ "bench", "--workloads", "/tmp/wl" });
+    try std.testing.expect(bench_no_model == .bench and !bench_no_model.bench.serve.model_set);
     try std.testing.expectError(error.MissingWorkloads, qs.cli.parseCommand(&.{ "bench", "--model", "/m" }));
     try std.testing.expectError(error.ConflictingFlags, qs.cli.parseCommand(&.{
         "bench", "--model", "/m", "--workloads", "/w", "--chat-template", "a", "--chat-template-variant", "b",

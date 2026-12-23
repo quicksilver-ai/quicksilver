@@ -1525,11 +1525,14 @@ pub fn formatRecipeShow(
 pub const ProjectBackendResolution = struct {
     resolution: qd.DeviceResolution,
     in_qpk_project: bool = false,
+    is_builtin_engine: bool = true,
+    selected_engine_name: ?[]u8 = null,
     engine_package_dir: ?[]u8 = null,
     engine_library_path: ?[]u8 = null,
 
     pub fn deinit(self: *ProjectBackendResolution, allocator: Allocator) void {
         self.resolution.deinit(allocator);
+        if (self.selected_engine_name) |n| allocator.free(n);
         if (self.engine_package_dir) |p| allocator.free(p);
         if (self.engine_library_path) |p| allocator.free(p);
         self.* = undefined;
@@ -1540,21 +1543,79 @@ pub const ResolveProjectBackendOptions = struct {
     project_dir: []const u8 = ".",
     home_dir: ?[]const u8 = null,
     engine_arg: []const u8 = "builtin",
+    engine_explicit: bool = false,
     builtin_backends: []const []const u8 = &qd.backend_catalog.ALL_BACKEND_SHORTHANDS,
     explicit_endpoint: ?[]const u8 = null,
     env_endpoint: ?[]const u8 = null,
     probe_options: qd.ProbeOptions = .{},
     synthetic_host: ?*const qd.HostProbe = null,
     picker: ?PickerIo = null,
+    diag: ?*Diagnostic = null,
     /// Injectable resolver for unit tests driving `BackendChoiceNeeded` -> picker -> retry.
     resolve_device_fn: *const @TypeOf(qd.resolveDevice) = qd.resolveDevice,
 };
 
+pub const ProjectModelResolution = struct {
+    model_dir: []u8,
+    package_name: ?[]u8 = null,
+    from_qpk: bool = false,
+
+    pub fn deinit(self: *ProjectModelResolution, allocator: Allocator) void {
+        allocator.free(self.model_dir);
+        if (self.package_name) |n| allocator.free(n);
+        self.* = undefined;
+    }
+};
+
+pub const ResolveProjectModelOptions = struct {
+    project_dir: []const u8 = ".",
+    model_arg: ?[]const u8 = null,
+    picker: ?PickerIo = null,
+};
+
+fn formatPackageList(buf: []u8, names: []const []u8) []const u8 {
+    var pos: usize = 0;
+    for (names, 0..) |name, i| {
+        const sep: []const u8 = if (i == 0) "" else ", ";
+        if (pos + sep.len + name.len > buf.len) {
+            const ell = "...";
+            if (pos + ell.len <= buf.len) {
+                @memcpy(buf[pos .. pos + ell.len], ell);
+                pos += ell.len;
+            }
+            break;
+        }
+        @memcpy(buf[pos .. pos + sep.len], sep);
+        pos += sep.len;
+        @memcpy(buf[pos .. pos + name.len], name);
+        pos += name.len;
+    }
+    return buf[0..pos];
+}
+
+fn isDirectLibraryPath(arg: []const u8) bool {
+    return std.mem.indexOfScalar(u8, arg, '/') != null or
+        std.mem.endsWith(u8, arg, ".dylib") or
+        std.mem.endsWith(u8, arg, ".so");
+}
+
+fn looksLikeFilesystemPath(arg: []const u8) bool {
+    return std.mem.indexOfScalar(u8, arg, '/') != null or
+        std.mem.startsWith(u8, arg, ".");
+}
+
+fn setDiag(diag: ?*Diagnostic, comptime fmt: []const u8, args: anytype) void {
+    if (diag) |d| d.set(fmt, args);
+}
+
 /// Resolve host device + backend via `quickpack_lookup` (when in a qpk project with `quickpack.lock`)
 /// and `quickdevice.resolveDevice`. Handles `BackendChoiceNeeded` through `quickterm.readChoice` and
 /// persists the chosen backend through `quickdevice.saveBackendChoice`.
-/// When `engine_arg` is a package name (not `"builtin"` and not a direct library path), resolves
-/// `library_path` and `package_dir` via `quickpack_lookup.resolveEntrypoint`.
+/// Engine resolution (#1455):
+/// - Explicit `--engine <builtin|path|pkg>`: honors explicit choice (`pkg` resolved via `quickpack_lookup.resolveEntrypoint`).
+/// - Omitted `--engine`: checks root `quickpack.yaml` (`kind: model`) via `quickpack_lookup.resolveRootEntrypoint`,
+///   then `.quickpack/models/` via `quickpack_lookup.listEntrypointPackages` (1 auto-selects, >1 prompts via
+///   `quickterm` without saving on a TTY or fails closed listing found names on non-TTY, 0 falls back to `builtin`).
 pub fn resolveProjectBackend(
     allocator: Allocator,
     io: std.Io,
@@ -1568,7 +1629,10 @@ pub fn resolveProjectBackend(
         if (qpl.lockProvidedBackends(allocator, io, opts.project_dir)) |lb| {
             in_qpk_project = true;
             lock_backends_owned = lb;
-            break :blk lb;
+            // Per #826/#822: an empty `provided_backends` union means the project is
+            // backend-agnostic (e.g. declares `models:` + `weights:` without `backends:`);
+            // resolve with no package constraint and still validate the lock section below.
+            break :blk if (lb.len > 0) lb else opts.builtin_backends;
         } else |err| switch (err) {
             error.LockfileMissing => break :blk opts.builtin_backends,
             else => return err,
@@ -1653,25 +1717,252 @@ pub fn resolveProjectBackend(
         check.deinit(allocator);
     }
 
+    var is_builtin_engine = true;
+    var selected_engine_name: ?[]u8 = null;
+    errdefer if (selected_engine_name) |n| allocator.free(n);
     var pkg_dir: ?[]u8 = null;
     errdefer if (pkg_dir) |p| allocator.free(p);
     var lib_path: ?[]u8 = null;
     errdefer if (lib_path) |p| allocator.free(p);
 
-    const is_direct_path = std.mem.indexOfScalar(u8, opts.engine_arg, '/') != null or
-        std.mem.endsWith(u8, opts.engine_arg, ".dylib") or
-        std.mem.endsWith(u8, opts.engine_arg, ".so");
-    if (!std.mem.eql(u8, opts.engine_arg, "builtin") and !is_direct_path) {
-        var ep = try qpl.resolveEntrypoint(allocator, io, opts.project_dir, opts.engine_arg, res.backend);
-        defer ep.deinit(allocator);
-        pkg_dir = try allocator.dupe(u8, ep.package_dir);
-        lib_path = try allocator.dupe(u8, ep.library_path);
+    const direct_path = isDirectLibraryPath(opts.engine_arg);
+    const explicit_non_builtin = !std.mem.eql(u8, opts.engine_arg, "builtin");
+    if (opts.engine_explicit or explicit_non_builtin) {
+        if (std.mem.eql(u8, opts.engine_arg, "builtin")) {
+            is_builtin_engine = true;
+        } else if (direct_path) {
+            is_builtin_engine = false;
+        } else {
+            var ep = qpl.resolveEntrypoint(allocator, io, opts.project_dir, opts.engine_arg, res.backend) catch |err| {
+                setDiag(opts.diag, "engine package '{s}' could not be resolved for backend '{s}' ({s}): {s}", .{
+                    opts.engine_arg,
+                    res.backend,
+                    @errorName(err),
+                    qpl.errorHint(err),
+                });
+                return err;
+            };
+            defer ep.deinit(allocator);
+            is_builtin_engine = false;
+            selected_engine_name = try allocator.dupe(u8, opts.engine_arg);
+            pkg_dir = try allocator.dupe(u8, ep.package_dir);
+            lib_path = try allocator.dupe(u8, ep.library_path);
+        }
+    } else {
+        // Omitted `--engine`: first check root `quickpack.yaml` (`kind: model`), then `.quickpack/models/`.
+        const root_ep_opt = qpl.resolveRootEntrypoint(allocator, io, opts.project_dir, .model, null, res.backend) catch |err| switch (err) {
+            error.NotInstalled => {
+                setDiag(opts.diag, "root model package library is missing for backend '{s}'; run `qpk build` (or pass --engine builtin)", .{res.backend});
+                return err;
+            },
+            else => {
+                setDiag(opts.diag, "failed to inspect root model package ({s}): {s}", .{ @errorName(err), qpl.errorHint(err) });
+                return err;
+            },
+        };
+        if (root_ep_opt) |root_ep_val| {
+            var root_ep = root_ep_val;
+            defer root_ep.deinit(allocator);
+            is_builtin_engine = false;
+            pkg_dir = try allocator.dupe(u8, root_ep.package_dir);
+            lib_path = try allocator.dupe(u8, root_ep.library_path);
+        } else {
+            const candidates_opt: ?[][]u8 = qpl.listEntrypointPackages(allocator, io, opts.project_dir, .model, res.backend) catch |err| switch (err) {
+                error.StoreMissing => null,
+                else => {
+                    setDiag(opts.diag, "failed to scan .quickpack/models/ ({s}): {s}", .{ @errorName(err), qpl.errorHint(err) });
+                    return err;
+                },
+            };
+            if (candidates_opt) |candidates| {
+                defer qpl.freeStringSlice(allocator, candidates);
+                if (candidates.len == 1) {
+                    const chosen = candidates[0];
+                    var ep = qpl.resolveEntrypoint(allocator, io, opts.project_dir, chosen, res.backend) catch |err| {
+                        setDiag(opts.diag, "model engine '{s}' in .quickpack/models/ could not be loaded for backend '{s}' ({s}): {s}", .{
+                            chosen,
+                            res.backend,
+                            @errorName(err),
+                            qpl.errorHint(err),
+                        });
+                        return err;
+                    };
+                    defer ep.deinit(allocator);
+                    is_builtin_engine = false;
+                    selected_engine_name = try allocator.dupe(u8, chosen);
+                    pkg_dir = try allocator.dupe(u8, ep.package_dir);
+                    lib_path = try allocator.dupe(u8, ep.library_path);
+                } else if (candidates.len > 1) {
+                    var list_buf: [256]u8 = undefined;
+                    const found_list = formatPackageList(&list_buf, candidates);
+                    const pk = opts.picker orelse {
+                        setDiag(opts.diag, "multiple model engines installed in .quickpack/models/ ({s}); pass --engine <name> (or --engine builtin)", .{found_list});
+                        return error.EngineChoiceNeeded;
+                    };
+                    if (!pk.is_tty) {
+                        setDiag(opts.diag, "multiple model engines installed in .quickpack/models/ ({s}); pass --engine <name> (or --engine builtin)", .{found_list});
+                        return error.EngineChoiceNeeded;
+                    }
+                    const items = try allocator.alloc(qterm.ChoiceItem, candidates.len);
+                    defer allocator.free(items);
+                    for (candidates, 0..) |name, idx| {
+                        items[idx] = .{
+                            .label = name,
+                            .detail = ".quickpack/models",
+                            .selectable = true,
+                        };
+                    }
+                    const sections = [_]qterm.ChoiceSection{
+                        .{ .heading = "Installed model engines", .items = items },
+                    };
+                    // Picker saves nothing; asks each time (#1455).
+                    const picked = try qterm.readChoice(pk.reader, pk.writer, "Choose a model engine", &sections, 0, true);
+                    const chosen = candidates[picked.item_index];
+                    var ep = qpl.resolveEntrypoint(allocator, io, opts.project_dir, chosen, res.backend) catch |err| {
+                        setDiag(opts.diag, "model engine '{s}' in .quickpack/models/ could not be loaded for backend '{s}' ({s}): {s}", .{
+                            chosen,
+                            res.backend,
+                            @errorName(err),
+                            qpl.errorHint(err),
+                        });
+                        return err;
+                    };
+                    defer ep.deinit(allocator);
+                    is_builtin_engine = false;
+                    selected_engine_name = try allocator.dupe(u8, chosen);
+                    pkg_dir = try allocator.dupe(u8, ep.package_dir);
+                    lib_path = try allocator.dupe(u8, ep.library_path);
+                }
+            }
+        }
     }
 
     return .{
         .resolution = res,
         .in_qpk_project = in_qpk_project,
+        .is_builtin_engine = is_builtin_engine,
+        .selected_engine_name = selected_engine_name,
         .engine_package_dir = pkg_dir,
         .engine_library_path = lib_path,
+    };
+}
+
+/// Resolve the model/weight pack directory from either an explicit `--model <dir|pkg>` argument
+/// or the project's `.quickpack/weights/` store via `quickpack_lookup` (#1455):
+/// - Explicit path (contains `/`, starts with `.`, or exists on disk as a directory) -> raw path.
+/// - Explicit bare package name -> `quickpack_lookup.resolvePackage(project_dir, .weight, name)`.
+/// - Omitted `--model` -> `quickpack_lookup.listPackages(project_dir, .weight)`:
+///   - 1 installed -> auto-select.
+///   - >1 installed -> interactive `quickterm` picker on a TTY (saves nothing, asks each time),
+///     or `error.ModelChoiceNeeded` listing all found packages on non-TTY.
+///   - 0 installed (or missing `.quickpack/`) -> `error.ModelPackMissing` with exact `qpk` command.
+pub fn resolveProjectModel(
+    allocator: Allocator,
+    io: std.Io,
+    opts: ResolveProjectModelOptions,
+    diag: ?*Diagnostic,
+) !ProjectModelResolution {
+    if (opts.model_arg) |arg| {
+        if (arg.len > 0) {
+            if (looksLikeFilesystemPath(arg) or dirExists(allocator, arg)) {
+                return .{
+                    .model_dir = try allocator.dupe(u8, arg),
+                    .package_name = null,
+                    .from_qpk = false,
+                };
+            }
+            var pkg = qpl.resolvePackage(allocator, io, opts.project_dir, .weight, arg) catch |err| switch (err) {
+                error.StoreMissing => {
+                    setDiag(diag, "model '{s}' not found as a directory and no '.quickpack/' store exists; run `qpk install` or pass --model <dir>", .{arg});
+                    return error.StoreMissing;
+                },
+                error.NotInstalled => {
+                    const installed_opt: ?[][]u8 = qpl.listPackages(allocator, io, opts.project_dir, .weight) catch null;
+                    defer if (installed_opt) |list| qpl.freeStringSlice(allocator, list);
+                    if (installed_opt) |list| {
+                        if (list.len > 0) {
+                            var list_buf: [256]u8 = undefined;
+                            const found_list = formatPackageList(&list_buf, list);
+                            setDiag(diag, "weight package '{s}' not installed in .quickpack/weights/ (found: {s}); run `qpk add hf://<org>/<repo> && qpk install` or pass --model <name|dir>", .{ arg, found_list });
+                            return error.NotInstalled;
+                        }
+                    }
+                    setDiag(diag, "weight package '{s}' not installed in .quickpack/weights/ (found none); run `qpk add hf://<org>/<repo> && qpk install` or pass --model <dir>", .{arg});
+                    return error.NotInstalled;
+                },
+                else => {
+                    setDiag(diag, "failed to resolve weight package '{s}' ({s}): {s}", .{ arg, @errorName(err), qpl.errorHint(err) });
+                    return err;
+                },
+            };
+            defer pkg.deinit(allocator);
+            const dir_copy = try allocator.dupe(u8, pkg.root_path);
+            errdefer allocator.free(dir_copy);
+            const name_copy = try allocator.dupe(u8, pkg.name);
+            return .{
+                .model_dir = dir_copy,
+                .package_name = name_copy,
+                .from_qpk = true,
+            };
+        }
+    }
+
+    const weights = qpl.listPackages(allocator, io, opts.project_dir, .weight) catch |err| switch (err) {
+        error.StoreMissing => {
+            setDiag(diag, "no --model specified and no '.quickpack/' store found; run `qpk add hf://<org>/<repo> && qpk install` or pass --model <dir>", .{});
+            return error.ModelPackMissing;
+        },
+        else => {
+            setDiag(diag, "failed to list .quickpack/weights/ ({s}): {s}", .{ @errorName(err), qpl.errorHint(err) });
+            return err;
+        },
+    };
+    defer qpl.freeStringSlice(allocator, weights);
+
+    if (weights.len == 0) {
+        setDiag(diag, "no weight packages installed in .quickpack/weights/; run `qpk add hf://<org>/<repo> && qpk install` or pass --model <dir>", .{});
+        return error.ModelPackMissing;
+    }
+
+    const chosen: []const u8 = if (weights.len == 1) weights[0] else blk: {
+        var list_buf: [256]u8 = undefined;
+        const found_list = formatPackageList(&list_buf, weights);
+        const pk = opts.picker orelse {
+            setDiag(diag, "multiple weight packages installed in .quickpack/weights/ ({s}); pass --model <name> or run interactively on a terminal", .{found_list});
+            return error.ModelChoiceNeeded;
+        };
+        if (!pk.is_tty) {
+            setDiag(diag, "multiple weight packages installed in .quickpack/weights/ ({s}); pass --model <name> or run interactively on a terminal", .{found_list});
+            return error.ModelChoiceNeeded;
+        }
+        const items = try allocator.alloc(qterm.ChoiceItem, weights.len);
+        defer allocator.free(items);
+        for (weights, 0..) |name, idx| {
+            items[idx] = .{
+                .label = name,
+                .detail = ".quickpack/weights",
+                .selectable = true,
+            };
+        }
+        const sections = [_]qterm.ChoiceSection{
+            .{ .heading = "Installed weight packages", .items = items },
+        };
+        // Picker saves nothing; asks each time (#1455).
+        const picked = try qterm.readChoice(pk.reader, pk.writer, "Choose a weight package", &sections, 0, true);
+        break :blk weights[picked.item_index];
+    };
+
+    var pkg = qpl.resolvePackage(allocator, io, opts.project_dir, .weight, chosen) catch |err| {
+        setDiag(diag, "failed to open weight package '{s}' ({s}): {s}", .{ chosen, @errorName(err), qpl.errorHint(err) });
+        return err;
+    };
+    defer pkg.deinit(allocator);
+    const dir_copy = try allocator.dupe(u8, pkg.root_path);
+    errdefer allocator.free(dir_copy);
+    const name_copy = try allocator.dupe(u8, pkg.name);
+    return .{
+        .model_dir = dir_copy,
+        .package_name = name_copy,
+        .from_qpk = true,
     };
 }

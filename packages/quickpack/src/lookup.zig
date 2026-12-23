@@ -132,6 +132,15 @@ pub fn freeStringSlice(a: Allocator, items: [][]u8) void {
     a.free(items);
 }
 
+fn normalizedProjectDir(a: Allocator, project_dir: []const u8) Allocator.Error![]u8 {
+    const trimmed = std.mem.trimEnd(u8, project_dir, "/");
+    if (trimmed.len == 0) {
+        if (project_dir.len > 0 and project_dir[0] == '/') return a.dupe(u8, "/");
+        return a.dupe(u8, ".");
+    }
+    return a.dupe(u8, trimmed);
+}
+
 fn normalizedStoreRoot(a: Allocator, project_dir: []const u8) Allocator.Error![]u8 {
     const trimmed = std.mem.trimEnd(u8, project_dir, "/");
     if (trimmed.len == 0) {
@@ -144,6 +153,10 @@ fn normalizedStoreRoot(a: Allocator, project_dir: []const u8) Allocator.Error![]
         return a.dupe(u8, manifest.STORE_DIR);
     }
     return std.fmt.allocPrint(a, "{s}/{s}", .{ trimmed, manifest.STORE_DIR });
+}
+
+fn lessThanOwnedStr(_: void, lhs: []u8, rhs: []u8) bool {
+    return std.mem.order(u8, lhs, rhs) == .lt;
 }
 
 fn mapStoreOpenErr(err: store.OpenError) LookupError {
@@ -273,9 +286,246 @@ pub fn resolvePackage(
     };
 }
 
+/// Lists installed package names under `<project_dir>/.quickpack/<kind>/` in sorted order,
+/// using only the project's `.quickpack/` store (`fsopen` containment; never searches any
+/// global store or process CWD).
+/// - Returns `error.StoreMissing` if `<project_dir>/.quickpack/` does not exist.
+/// - Returns an empty slice if `.quickpack/` exists but `<kind>/` does not exist.
+/// - Fails closed with `error.PathEscape` if `<kind>/` or any entry inside it is a symlink.
+/// Caller frees with `freeStringSlice`.
+pub fn listPackages(
+    a: Allocator,
+    io: std.Io,
+    project_dir: []const u8,
+    kind: DepKind,
+) LookupError![][]u8 {
+    _ = io;
+    var opened_st = try store.Store.openOptional(a, project_dir, .live);
+    defer opened_st.deinit(a);
+    const st = switch (opened_st) {
+        .ok => |*s| s,
+        .missing => return error.StoreMissing,
+        .wrong_type => return error.PathEscape,
+        .unreadable => return error.IoFailed,
+    };
+
+    var opened_kind = try st.openKind(kind);
+    defer opened_kind.deinit(a);
+    const kind_dir = switch (opened_kind) {
+        .ok => |*d| d,
+        .missing => return a.alloc([]u8, 0),
+        .wrong_type => return error.PathEscape,
+        .unreadable => return error.IoFailed,
+    };
+
+    var names: std.ArrayListUnmanaged([]u8) = .empty;
+    errdefer {
+        for (names.items) |s| a.free(s);
+        names.deinit(a);
+    }
+
+    var it = kind_dir.iterate() catch |err| return mapStoreOpenErr(err);
+    defer it.deinit();
+    while (it.next() catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.IoFailed,
+    }) |ent| {
+        const meta = kind_dir.statChild(ent.name) catch |err| return mapStoreOpenErr(err);
+        if (meta.ftype == std.c.S.IFLNK) return error.PathEscape;
+        if (meta.ftype != std.c.S.IFDIR) continue;
+        if (!manifest.isSafeName(ent.name)) return error.InvalidName;
+
+        var opened_pkg = try st.openPackage(kind, ent.name);
+        switch (opened_pkg) {
+            .ok => |*d| d.close(),
+            .missing => |*issue| {
+                issue.deinit(a);
+                continue;
+            },
+            .wrong_type => |*issue| {
+                issue.deinit(a);
+                return error.PathEscape;
+            },
+            .unreadable => |*issue| {
+                issue.deinit(a);
+                return error.IoFailed;
+            },
+        }
+        const dup = try a.dupe(u8, ent.name);
+        errdefer a.free(dup);
+        try names.append(a, dup);
+    }
+
+    std.mem.sort([]u8, names.items, {}, lessThanOwnedStr);
+    return names.toOwnedSlice(a);
+}
+
+/// Lists installed packages under `<project_dir>/.quickpack/<kind>/` whose effective manifest
+/// (or consumer `quickpack.yaml` override) declares a matching entrypoint for `endpoint`, in
+/// sorted order. Packages with no matching entrypoint for `endpoint` are skipped; symlink
+/// escapes and malformed manifests fail closed. A package whose entrypoint library has not
+/// been built yet stays in the returned list so selecting it reports `error.NotInstalled`
+/// instead of silently falling back. Caller frees with `freeStringSlice`.
+pub fn listEntrypointPackages(
+    a: Allocator,
+    io: std.Io,
+    project_dir: []const u8,
+    kind: DepKind,
+    endpoint: []const u8,
+) LookupError![][]u8 {
+    if (!manifest.isSafeEndpointName(endpoint)) return error.InvalidName;
+
+    const all_names = try listPackages(a, io, project_dir, kind);
+    defer freeStringSlice(a, all_names);
+    if (all_names.len == 0) return a.alloc([]u8, 0);
+
+    var proj_dir = try openProjectDir(a, project_dir, error.StoreMissing);
+    defer proj_dir.close();
+
+    var proj_manifest_opt = try readOptionalProjectManifest(a, &proj_dir);
+    defer if (proj_manifest_opt) |*pm| pm.deinit();
+
+    var lf_read = lock_reader.read(a, proj_dir.fd, manifest.LOCK_FILE, manifest.LOCK_FILE, .{
+        .command = "",
+        .missing = .empty,
+        .legacy_v1 = .refuse,
+        .earlier_v4 = .refuse,
+        .v4 = .refuse,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.LegacyLockfile => return error.LegacyLockfile,
+        error.LockFromEarlierQpk => return error.LockFromEarlierQpk,
+        error.LockfileMalformed => return error.LockfileMalformed,
+        else => return error.IoFailed,
+    };
+    defer lf_read.deinit(a);
+    const lf_ptr: ?*const manifest.Lockfile = if (lf_read.wasPresent()) &lf_read.lock else null;
+
+    var opened_st = try store.Store.openOptional(a, project_dir, .live);
+    defer opened_st.deinit(a);
+    const st = switch (opened_st) {
+        .ok => |*s| s,
+        .missing => return error.StoreMissing,
+        .wrong_type => return error.PathEscape,
+        .unreadable => return error.IoFailed,
+    };
+
+    const os_name = backend_catalog.osNameFromTag(builtin.os.tag);
+    var matched: std.ArrayListUnmanaged([]u8) = .empty;
+    errdefer {
+        for (matched.items) |s| a.free(s);
+        matched.deinit(a);
+    }
+
+    for (all_names) |name| {
+        var opened_pkg = try st.openPackage(kind, name);
+        var pkg_dir = switch (opened_pkg) {
+            .ok => |d| d,
+            .missing => |*issue| {
+                issue.deinit(a);
+                continue;
+            },
+            .wrong_type => |*issue| {
+                issue.deinit(a);
+                return error.PathEscape;
+            },
+            .unreadable => |*issue| {
+                issue.deinit(a);
+                return error.IoFailed;
+            },
+        };
+        defer pkg_dir.close();
+
+        const dep_opt: ?*const manifest.DepSpec = if (proj_manifest_opt) |*pm| pm.findDepConst(name) else null;
+        const adapter_kind = dep_manifest.adapterKindForEntry(lf_ptr, null, dep_opt, name);
+        var ep_opt = dep_manifest.loadDepEntrypoint(a, io, dep_opt, &pkg_dir, endpoint, os_name, adapter_kind) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.FileTooBig => return error.FileTooBig,
+            error.PathEscape => return error.PathEscape,
+            error.IoFailed => return error.IoFailed,
+            else => return error.ManifestMalformed,
+        };
+        if (ep_opt) |*ep| {
+            ep.deinit(a);
+            const dup = try a.dupe(u8, name);
+            errdefer a.free(dup);
+            try matched.append(a, dup);
+        }
+    }
+
+    return matched.toOwnedSlice(a);
+}
+
+/// Resolves an entrypoint declared directly in `<project_dir>/quickpack.yaml` (the root
+/// package itself, e.g. when running `qsrv` inside a checked-out `kind: model` package).
+/// - Returns `null` when `quickpack.yaml` is absent, does not match `required_kind` /
+///   `expected_name`, or declares no entrypoint matching `endpoint`.
+/// - When an entrypoint matches, validates `spec.library` as a contained regular file under
+///   `project_dir` (`error.NotInstalled` if absent, `error.PathEscape` on symlink/traversal/dir).
+pub fn resolveRootEntrypoint(
+    a: Allocator,
+    io: std.Io,
+    project_dir: []const u8,
+    required_kind: ?DepKind,
+    expected_name: ?[]const u8,
+    endpoint: []const u8,
+) LookupError!?ResolvedEntrypoint {
+    _ = io;
+    if (!manifest.isSafeEndpointName(endpoint)) return error.InvalidName;
+    if (expected_name) |n| {
+        if (!manifest.isSafeName(n)) return error.InvalidName;
+    }
+
+    var proj_dir = try openProjectDir(a, project_dir, error.StoreMissing);
+    defer proj_dir.close();
+
+    var m = (try readOptionalProjectManifest(a, &proj_dir)) orelse return null;
+    defer m.deinit();
+
+    if (required_kind) |rk| {
+        if (m.package_kind != rk) return null;
+    }
+    if (expected_name) |want| {
+        if (m.name.len == 0 or !std.mem.eql(u8, m.name, want)) return null;
+    }
+
+    const spec = manifest.resolveDepEntrypoint(null, &m, endpoint) orelse return null;
+    var ep = spec.cloneResolved(a, backend_catalog.osNameFromTag(builtin.os.tag)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.ManifestMalformed,
+    };
+    defer ep.deinit(a);
+
+    try validateLibraryRelPath(ep.library);
+    const lib_fd = proj_dir.openTreeFile(ep.library) catch |err| return mapStoreOpenErr(err);
+    _ = std.c.close(lib_fd);
+
+    const package_dir = try normalizedProjectDir(a, project_dir);
+    errdefer a.free(package_dir);
+    const library_path = if (std.mem.eql(u8, package_dir, "/"))
+        try std.fmt.allocPrint(a, "/{s}", .{ep.library})
+    else
+        try std.fmt.allocPrint(a, "{s}/{s}", .{ package_dir, ep.library });
+    errdefer a.free(library_path);
+    const symbol = if (ep.symbol) |s| try a.dupe(u8, s) else null;
+    errdefer if (symbol) |s| a.free(s);
+    const shutdown_symbol = if (ep.shutdown_symbol) |s| try a.dupe(u8, s) else null;
+
+    return .{
+        .kind = m.package_kind orelse .model,
+        .package_dir = package_dir,
+        .library_path = library_path,
+        .symbol = symbol,
+        .shutdown_symbol = shutdown_symbol,
+    };
+}
+
 /// Resolves an installed package's active entrypoint for `endpoint` to load into this process.
-/// - Reads optional `<project_dir>/quickpack.yaml` for consumer overrides and declared `DepKind`.
-/// - Opens `<project_dir>/.quickpack/<kind>/<name>` under `fsopen` containment.
+/// - Checks `<project_dir>/quickpack.yaml` first when its `package.name` equals `name` and
+///   it declares a matching entrypoint.
+/// - Otherwise reads optional `<project_dir>/quickpack.yaml` for consumer overrides and
+///   declared `DepKind`, and opens `<project_dir>/.quickpack/<kind>/<name>` under `fsopen`
+///   containment.
 /// - Delegates entrypoint selection to the canonical selector (`dep_manifest.loadDepEntrypoint` ->
 ///   `manifest.resolveDepEntrypointWithSource` / `manifest.resolveDepEntrypoint`, #786/#839).
 /// - Requires `spec.library` to exist as a regular file contained under `package_dir` with no
@@ -295,13 +545,24 @@ pub fn resolveEntrypoint(
 
     var proj_manifest_opt = try readOptionalProjectManifest(a, &proj_dir);
     defer if (proj_manifest_opt) |*pm| pm.deinit();
+
+    var root_matched_without_endpoint = false;
+    if (proj_manifest_opt) |*pm| {
+        if (pm.name.len > 0 and std.mem.eql(u8, pm.name, name) and pm.entrypoints.count() > 0) {
+            if (try resolveRootEntrypoint(a, io, project_dir, null, name, endpoint)) |root_ep| {
+                return root_ep;
+            }
+            root_matched_without_endpoint = true;
+        }
+    }
+
     const dep_opt: ?*const manifest.DepSpec = if (proj_manifest_opt) |*pm| pm.findDepConst(name) else null;
 
     var opened_st = try store.Store.openOptional(a, project_dir, .live);
     defer opened_st.deinit(a);
     const st = switch (opened_st) {
         .ok => |*s| s,
-        .missing => return error.StoreMissing,
+        .missing => return if (root_matched_without_endpoint) error.EntrypointNotFound else error.StoreMissing,
         .wrong_type => return error.PathEscape,
         .unreadable => return error.IoFailed,
     };
@@ -355,13 +616,23 @@ pub fn resolveEntrypoint(
     }
     defer pkg_dir.close();
 
-    var lf_opt: ?manifest.Lockfile = readLockfileV5(a, &proj_dir) catch |err| switch (err) {
-        error.LockfileMissing => null,
-        else => return err,
+    var lf_read = lock_reader.read(a, proj_dir.fd, manifest.LOCK_FILE, manifest.LOCK_FILE, .{
+        .command = "",
+        .missing = .empty,
+        .legacy_v1 = .refuse,
+        .earlier_v4 = .refuse,
+        .v4 = .refuse,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.LegacyLockfile => return error.LegacyLockfile,
+        error.LockFromEarlierQpk => return error.LockFromEarlierQpk,
+        error.LockfileMalformed => return error.LockfileMalformed,
+        else => return error.IoFailed,
     };
-    defer if (lf_opt) |*lf| lf.deinit();
+    defer lf_read.deinit(a);
+    const lf_ptr: ?*const manifest.Lockfile = if (lf_read.wasPresent()) &lf_read.lock else null;
 
-    const adapter_kind = dep_manifest.adapterKindForEntry(if (lf_opt) |*lf| lf else null, null, dep_opt, name);
+    const adapter_kind = dep_manifest.adapterKindForEntry(lf_ptr, null, dep_opt, name);
     var ep = (dep_manifest.loadDepEntrypoint(a, io, dep_opt, &pkg_dir, endpoint, backend_catalog.osNameFromTag(builtin.os.tag), adapter_kind) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.FileTooBig => return error.FileTooBig,
@@ -1095,4 +1366,202 @@ test "quickpack_lookup: resolveEntrypoint #466 P20 honors lock adapter overlay f
     defer ep.deinit(a);
     try std.testing.expect(std.mem.endsWith(u8, ep.library_path, "/.quickpack/libs/trans_pkg/liboverlay.so"));
     try std.testing.expectEqualStrings("overlay_init", ep.symbol.?);
+}
+
+test "quickpack_lookup: listPackages handles missing store, 0/1/>1 sorted entries, non-dir files, and symlink escape (#1455)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const proj = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/proj_list", .{&tmp.sub_path});
+    defer a.free(proj);
+    try tmp.dir.createDirPath(io, "proj_list");
+
+    // Missing .quickpack/ -> StoreMissing.
+    try std.testing.expectError(error.StoreMissing, listPackages(a, io, proj, .weight));
+
+    // Empty .quickpack/ (no weights/ subdir yet) -> 0 entries.
+    try tmp.dir.createDirPath(io, "proj_list/.quickpack");
+    {
+        const empty = try listPackages(a, io, proj, .weight);
+        defer freeStringSlice(a, empty);
+        try std.testing.expectEqual(@as(usize, 0), empty.len);
+    }
+
+    // 1 package + stray regular file (.DS_Store) -> [zebra].
+    try tmp.dir.createDirPath(io, "proj_list/.quickpack/weights/zebra");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj_list/.quickpack/weights/.DS_Store", .data = "junk" });
+    {
+        const one = try listPackages(a, io, proj, .weight);
+        defer freeStringSlice(a, one);
+        try std.testing.expectEqual(@as(usize, 1), one.len);
+        try std.testing.expectEqualStrings("zebra", one[0]);
+    }
+
+    // >1 packages -> sorted lexicographically.
+    try tmp.dir.createDirPath(io, "proj_list/.quickpack/weights/alpha");
+    try tmp.dir.createDirPath(io, "proj_list/.quickpack/weights/mid");
+    {
+        const many = try listPackages(a, io, proj, .weight);
+        defer freeStringSlice(a, many);
+        try std.testing.expectEqual(@as(usize, 3), many.len);
+        try std.testing.expectEqualStrings("alpha", many[0]);
+        try std.testing.expectEqualStrings("mid", many[1]);
+        try std.testing.expectEqualStrings("zebra", many[2]);
+    }
+
+    // Symlink inside .quickpack/weights/ -> PathEscape (fail closed).
+    try tmp.dir.createDirPath(io, "outside_w");
+    try tmp.dir.symLink(io, "../../../outside_w", "proj_list/.quickpack/weights/escaped", .{ .is_directory = true });
+    try std.testing.expectError(error.PathEscape, listPackages(a, io, proj, .weight));
+}
+
+test "quickpack_lookup: resolveRootEntrypoint, resolveEntrypoint on root model, and listEntrypointPackages (#1455)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const proj = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/root_model", .{&tmp.sub_path});
+    defer a.free(proj);
+    try tmp.dir.createDirPath(io, "root_model/zig-out/lib");
+
+    // No quickpack.yaml -> null.
+    try std.testing.expect((try resolveRootEntrypoint(a, io, proj, .model, null, "metal")) == null);
+
+    // Root manifest with kind: model and metal entrypoint; dylib missing -> NotInstalled.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "root_model/quickpack.yaml",
+        .data =
+        \\package:
+        \\  name: qwen4
+        \\  version: 0.1.0
+        \\  kind: model
+        \\entrypoints:
+        \\  metal:
+        \\    library: zig-out/lib/libqwen4.dylib
+        \\    symbol: qs_engine_v1
+        \\
+        ,
+    });
+    try std.testing.expectError(error.NotInstalled, resolveRootEntrypoint(a, io, proj, .model, null, "metal"));
+    // Non-matching required_kind / expected_name / endpoint -> null.
+    try std.testing.expect((try resolveRootEntrypoint(a, io, proj, .lib, null, "metal")) == null);
+    try std.testing.expect((try resolveRootEntrypoint(a, io, proj, .model, "other", "metal")) == null);
+    try std.testing.expect((try resolveRootEntrypoint(a, io, proj, .model, null, "cuda")) == null);
+    // resolveEntrypoint with root package name on missing endpoint -> EntrypointNotFound (not StoreMissing).
+    try std.testing.expectError(error.EntrypointNotFound, resolveEntrypoint(a, io, proj, "qwen4", "cuda"));
+
+    // Create the built dylib -> both resolveRootEntrypoint and resolveEntrypoint("qwen4") succeed.
+    try tmp.dir.writeFile(io, .{ .sub_path = "root_model/zig-out/lib/libqwen4.dylib", .data = "macho" });
+    {
+        var ep = (try resolveRootEntrypoint(a, io, proj, .model, null, "metal")).?;
+        defer ep.deinit(a);
+        try std.testing.expectEqual(DepKind.model, ep.kind);
+        try std.testing.expectEqualStrings(proj, ep.package_dir);
+        const exp_lib = try std.fmt.allocPrint(a, "{s}/zig-out/lib/libqwen4.dylib", .{proj});
+        defer a.free(exp_lib);
+        try std.testing.expectEqualStrings(exp_lib, ep.library_path);
+        try std.testing.expectEqualStrings("qs_engine_v1", ep.symbol.?);
+    }
+    {
+        var ep = try resolveEntrypoint(a, io, proj, "qwen4", "metal");
+        defer ep.deinit(a);
+        try std.testing.expectEqualStrings(proj, ep.package_dir);
+        try std.testing.expectEqualStrings("qs_engine_v1", ep.symbol.?);
+    }
+
+    // listEntrypointPackages filters .quickpack/models/ by endpoint, keeps unbuilt matching package, skips non-matching.
+    const consumer = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/consumer", .{&tmp.sub_path});
+    defer a.free(consumer);
+    try tmp.dir.createDirPath(io, "consumer/.quickpack/models/cuda_only");
+    try tmp.dir.createDirPath(io, "consumer/.quickpack/models/metal_ready/zig-out/lib");
+    try tmp.dir.createDirPath(io, "consumer/.quickpack/models/metal_unbuilt");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "consumer/.quickpack/models/cuda_only/quickpack.yaml",
+        .data = "package:\n  name: cuda_only\n  version: 0.1.0\n  kind: model\nentrypoints:\n  cuda:\n    library: libcuda.so\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "consumer/.quickpack/models/metal_ready/quickpack.yaml",
+        .data = "package:\n  name: metal_ready\n  version: 0.1.0\n  kind: model\nentrypoints:\n  metal:\n    library: zig-out/lib/libm.dylib\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "consumer/.quickpack/models/metal_ready/zig-out/lib/libm.dylib",
+        .data = "macho",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "consumer/.quickpack/models/metal_unbuilt/quickpack.yaml",
+        .data = "package:\n  name: metal_unbuilt\n  version: 0.1.0\n  kind: model\nentrypoints:\n  metal:\n    library: zig-out/lib/libu.dylib\n",
+    });
+
+    const metal_models = try listEntrypointPackages(a, io, consumer, .model, "metal");
+    defer freeStringSlice(a, metal_models);
+    try std.testing.expectEqual(@as(usize, 2), metal_models.len);
+    try std.testing.expectEqualStrings("metal_ready", metal_models[0]);
+    try std.testing.expectEqualStrings("metal_unbuilt", metal_models[1]);
+
+    const cuda_models = try listEntrypointPackages(a, io, consumer, .model, "cuda");
+    defer freeStringSlice(a, cuda_models);
+    try std.testing.expectEqual(@as(usize, 1), cuda_models.len);
+    try std.testing.expectEqualStrings("cuda_only", cuda_models[0]);
+}
+
+test "error-path: normalizedProjectDir, listPackages, listEntrypointPackages, resolveRootEntrypoint" {
+    const qsgate = @import("qsgate");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const proj = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/ep_proj", .{&tmp.sub_path});
+    defer a.free(proj);
+    try tmp.dir.createDirPath(io, "ep_proj/zig-out/lib");
+    try tmp.dir.createDirPath(io, "ep_proj/.quickpack/weights/demo_w");
+    try tmp.dir.createDirPath(io, "ep_proj/.quickpack/models/demo_m/zig-out/lib");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "ep_proj/quickpack.yaml",
+        .data = "package:\n  name: root_m\n  version: 0.1.0\n  kind: model\nentrypoints:\n  metal:\n    library: zig-out/lib/libroot.dylib\n    symbol: qs_engine_v1\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ep_proj/zig-out/lib/libroot.dylib", .data = "macho" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "ep_proj/.quickpack/models/demo_m/quickpack.yaml",
+        .data = "package:\n  name: demo_m\n  version: 0.1.0\n  kind: model\nentrypoints:\n  metal:\n    library: zig-out/lib/libm.dylib\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ep_proj/.quickpack/models/demo_m/zig-out/lib/libm.dylib", .data = "macho" });
+
+    const r_norm = try qsgate.run(struct {
+        fn run(alloc: Allocator, path: []const u8) !void {
+            const p = try normalizedProjectDir(alloc, path);
+            alloc.free(p);
+        }
+    }.run, .{proj});
+    try std.testing.expect(r_norm >= 1);
+
+    const r_list = try qsgate.run(struct {
+        fn run(alloc: Allocator, io_h: std.Io, path: []const u8) !void {
+            const items = try listPackages(alloc, io_h, path, .weight);
+            freeStringSlice(alloc, items);
+        }
+    }.run, .{ io, proj });
+    try std.testing.expect(r_list >= 2);
+
+    const r_ep_list = try qsgate.run(struct {
+        fn run(alloc: Allocator, io_h: std.Io, path: []const u8) !void {
+            const items = try listEntrypointPackages(alloc, io_h, path, .model, "metal");
+            freeStringSlice(alloc, items);
+        }
+    }.run, .{ io, proj });
+    try std.testing.expect(r_ep_list >= 2);
+
+    const r_root = try qsgate.run(struct {
+        fn run(alloc: Allocator, io_h: std.Io, path: []const u8) !void {
+            if (try resolveRootEntrypoint(alloc, io_h, path, .model, "root_m", "metal")) |ep_val| {
+                var ep = ep_val;
+                ep.deinit(alloc);
+            }
+        }
+    }.run, .{ io, proj });
+    try std.testing.expect(r_root >= 2);
 }
