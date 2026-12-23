@@ -44,6 +44,12 @@ pub const BinaryOp = enum {
     nan_equal,
     logical_and,
     logical_or,
+    // Prebuilt fused compiled activations (`qs_mlx_compiled_act.metal`, #1351)
+    fused_swiglu,
+    fused_geglu,
+    fused_geglu_plain,
+    fused_geglu_exact,
+    fused_geglu_fast,
 
     pub fn stockName(self: BinaryOp) []const u8 {
         return switch (self) {
@@ -71,6 +77,18 @@ pub const BinaryOp = enum {
             .nan_equal => "NaNEqual",
             .logical_and => "LogicalAnd",
             .logical_or => "LogicalOr",
+            .fused_swiglu => "FusedSwiglu",
+            .fused_geglu => "FusedGeglu",
+            .fused_geglu_plain => "FusedGegluPlain",
+            .fused_geglu_exact => "FusedGegluExact",
+            .fused_geglu_fast => "FusedGegluFast",
+        };
+    }
+
+    pub fn isFusedCompiled(self: BinaryOp) bool {
+        return switch (self) {
+            .fused_swiglu, .fused_geglu, .fused_geglu_plain, .fused_geglu_exact, .fused_geglu_fast => true,
+            else => false,
         };
     }
 
@@ -377,6 +395,12 @@ pub const BinaryPlan = struct {
 /// Map a Stock MLX binary op + dtype to the vendored Metal unit that owns its instantiations.
 /// Returns `null` if the op/dtype combination is not vendored in `packages/groups/elem`.
 pub fn mapStockBinaryUnit(op: BinaryOp, dt: ext.DType) ?metal_units.UnitId {
+    if (op.isFusedCompiled()) {
+        return switch (dt) {
+            .float16, .float32, .bfloat16 => .kg_elem_mlx_compiled_act,
+            else => null,
+        };
+    }
     if (op.isCompareOrLogical()) {
         if (op == .nan_equal) {
             return switch (dt) {
@@ -535,7 +559,7 @@ fn stockBinaryDims(
 
 fn comptimeConcat3Z(comptime a: []const u8, comptime b: []const u8, comptime c: []const u8) [:0]const u8 {
     comptime {
-        var buf: [a.len + b.len + c.len :0]u8 = undefined;
+        var buf: [a.len + b.len + c.len:0]u8 = undefined;
         @memcpy(buf[0..a.len], a);
         @memcpy(buf[a.len .. a.len + b.len], b);
         @memcpy(buf[a.len + b.len .. a.len + b.len + c.len], c);
@@ -548,9 +572,9 @@ fn comptimeConcat3Z(comptime a: []const u8, comptime b: []const u8, comptime c: 
 fn comptimeKernelList(comptime op: BinaryOp, comptime dt: ext.DType) []const [:0]const u8 {
     comptime {
         const base_prefixes = [_][]const u8{
-            "ss_", "sv_", "vs_", "vv_",
-            "g1_", "g1large_", "g2_", "g2large_", "g3_", "g3large_",
-            "gn2_", "gn4large_",
+            "ss_", "sv_",      "vs_",  "vv_",
+            "g1_", "g1large_", "g2_",  "g2large_",
+            "g3_", "g3large_", "gn2_", "gn4large_",
         };
         const wpt_prefixes = [_][]const u8{ "svn_", "vsn_", "vvn_" };
         const op_s = op.stockName();
@@ -592,7 +616,7 @@ fn stockBinaryContract(comptime op: BinaryOp, comptime dt: ext.DType) op_contrac
                 .required = true,
                 .rank = op_contract.Rank.any,
                 .dtypes = op_contract.DTypeSet.only(dt),
-                .dtype_as = @intFromEnum(StockBinaryArg.a),
+                .dtype_as = @backingInt(StockBinaryArg.a),
                 .layout = .init(.{ .stock = .strided }),
                 .extent = .at_least,
                 .in_place_with = null,
@@ -632,12 +656,13 @@ fn encodeBinaryWithContract(
     const v = try op_contract.validate(&contract, .stock, &facts, .{ .total = plan.total });
     const ticket = v.ticket();
 
+    const math_mode: root.MathMode = if (comptime op.isFusedCompiled()) .mlx_safe else .mlx_stock;
     const pso = try ctx.pipelines.getOrCompileStaticFc(
         ctx.dev,
         .msl,
         metal_units.get(plan.unit).source,
         plan.fnNameZ(),
-        .mlx_stock,
+        math_mode,
         &.none,
     );
     try enc.bindPipeline(ticket, pso);
@@ -700,6 +725,7 @@ pub fn encodeBinary(
     out_t: ext.Tensor,
     plan: BinaryPlan,
 ) ext.Error!void {
+    @setEvalBranchQuota(4000);
     switch (plan.op) {
         inline else => |comptime_op| switch (plan.dt) {
             inline else => |comptime_dt| {

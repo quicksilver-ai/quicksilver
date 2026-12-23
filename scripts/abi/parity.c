@@ -5641,6 +5641,81 @@ CLOSURE(softplus_closure)
     ARG(x,0);
     YIELD(softplus(&p,x));
 CLOSURE_END
+// mlx nn.gelu (activations.py:167): x * (1 + erf(x / sqrt(2))) / 2.
+static mlx_array gelu_op(pool *pp,mlx_array x) {
+    pool p={0};
+    PY_SCALAR(s2,x,1.4142135623730951f);
+    PY_SCALAR(one,x,1.0f);
+    PY_SCALAR(two,x,2.0f);
+    OP(t1,mlx_divide,x,s2);
+    OP(t2,mlx_erf,t1);
+    OP(t3,mlx_add,one,t2);
+    OP(t4,mlx_multiply,x,t3);
+    mlx_array o=mlx_array_new();
+    OK(mlx_divide(&o,t4,two,s));
+    keep(pp,o);
+    drain(&p);
+    return o;
+}
+// mlx nn.gelu_approx (activations.py:187-190): clip + tanh + stop_gradient.
+static mlx_array gelu_approx_op(pool *pp,mlx_array x) {
+    pool p={0};
+    PY_SCALAR(m10,x,-10.0f);
+    PY_SCALAR(p10,x,10.0f);
+    PY_SCALAR(three,x,3.0f);
+    PY_SCALAR(k,x,0.044715f);
+    PY_SCALAR(c,x,0.7978845608028654f);
+    PY_SCALAR(one,x,1.0f);
+    PY_SCALAR(half,x,0.5f);
+    OP(t,mlx_clip,x,m10,p10);
+    OP(t3,mlx_power,t,three);
+    OP(m1,mlx_multiply,k,t3);
+    OP(a1,mlx_add,t,m1);
+    OP(m2,mlx_multiply,c,a1);
+    OP(th,mlx_tanh,m2);
+    OP(u,mlx_add,one,th);
+    OP(v,mlx_stop_gradient,u);
+    OP(hx,mlx_multiply,half,x);
+    OP(p1,mlx_multiply,hx,v);
+    OP(ht,mlx_multiply,half,t);
+    OP(du,mlx_subtract,u,v);
+    OP(p2,mlx_multiply,ht,du);
+    mlx_array o=mlx_array_new();
+    OK(mlx_add(&o,p1,p2,s));
+    keep(pp,o);
+    drain(&p);
+    return o;
+}
+// mlx nn.gelu_fast_approx (activations.py:210): x * sigmoid(1.702 * x).
+static mlx_array gelu_fast_op(pool *pp,mlx_array x) {
+    pool p={0};
+    PY_SCALAR(k,x,1.702f);
+    OP(m,mlx_multiply,k,x);
+    OP(sg,mlx_sigmoid,m);
+    mlx_array o=mlx_array_new();
+    OK(mlx_multiply(&o,x,sg,s));
+    keep(pp,o);
+    drain(&p);
+    return o;
+}
+CLOSURE(gelu_closure)
+    ARG(x,0);
+    YIELD(gelu_op(&p,x));
+CLOSURE_END
+CLOSURE(gelu_approx_closure)
+    ARG(x,0);
+    YIELD(gelu_approx_op(&p,x));
+CLOSURE_END
+CLOSURE(gelu_fast_closure)
+    ARG(x,0);
+    YIELD(gelu_fast_op(&p,x));
+CLOSURE_END
+// Gemma 3 / Gemma 4 geglu(gate, x): nn.gelu_approx(gate) * x.
+CLOSURE(geglu_closure)
+    ARG(gate,0); ARG(x,1);
+    OP(o,mlx_multiply,gelu_approx_op(&p,gate),x);
+    YIELD(o);
+CLOSURE_END
 #undef ARG
 #undef OP
 #undef YIELD
@@ -5686,6 +5761,12 @@ static void f_compile_swiglu(const row *r) {
 static void f_compile_silu(const row *r) { run_compiled(r,silu_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
 static void f_compile_softplus(const row *r) {
     run_compiled(r,softplus_closure,true,(mlx_array[]){signed_in(r,0)},1,0);
+}
+static void f_compile_gelu(const row *r) { run_compiled(r,gelu_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
+static void f_compile_gelu_approx(const row *r) { run_compiled(r,gelu_approx_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
+static void f_compile_gelu_fast(const row *r) { run_compiled(r,gelu_fast_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
+static void f_compile_geglu(const row *r) {
+    run_compiled(r,geglu_closure,true,(mlx_array[]){signed_in(r,0),signed_in(r,1)},2,0);
 }
 
 // mlx_moveaxis: param 0 moves axis 0 to 2, param 1 moves -1 to 0, param 2 names one axis twice.

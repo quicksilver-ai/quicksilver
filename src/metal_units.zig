@@ -117,6 +117,7 @@ pub const UnitId = enum {
     kg_elem_mlx_copy_cast_to_i32,
     kg_elem_mlx_copy_cast_to_i64,
     kg_elem_mlx_sort,
+    kg_elem_mlx_compiled_act,
     kg_elem_mlx_binary_float,
     kg_elem_mlx_binary_int,
     kg_elem_mlx_binary_cmp,
@@ -779,6 +780,13 @@ pub const static_units = [_]Unit{
         .name = "qs_mlx_sort.metal",
         .source = kg_elem_stock_msl.qs_mlx_sort,
         .modes = &.{ .mlx_safe, .mlx_stock },
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_elem_mlx_compiled_act,
+        .name = "qs_mlx_compiled_act.metal",
+        .source = kg_elem_stock_msl.qs_mlx_compiled_act,
+        .modes = &.{.mlx_safe},
         .metal_std = .metal3_2,
     },
     .{
