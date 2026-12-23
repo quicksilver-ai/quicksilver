@@ -280,6 +280,7 @@ fn statOpenFile(io: std.Io, file: std.Io.File) !FileStatInfo {
 
 const Job = struct {
     name: []const u8,
+    stable_stem: []const u8,
     source: []const u8,
     mode: metal_units.MathMode,
     metal_std: metal_units.MetalStd,
@@ -289,6 +290,51 @@ const Job = struct {
     ok: bool = false,
     err_msg: ?[]const u8 = null,
 };
+
+/// Derives a stable, index-independent filename stem for a Metal compilation unit so
+/// Apple's `metal` compiler emits identical `_GLOBAL__sub_I_<stem>.metal` global-ctor
+/// symbols (and byte-identical `.metallib` bytes) even when unrelated units are added
+/// or reordered in `metal_units.units` (#1406).
+fn stableUnitStem(
+    allocator: std.mem.Allocator,
+    unit_id_opt: ?metal_units.UnitId,
+    name: []const u8,
+) ![]u8 {
+    if (unit_id_opt) |uid| {
+        return allocator.dupe(u8, @tagName(uid));
+    }
+    if (name.len == 0) return error.InvalidUnitName;
+    var out = try allocator.alloc(u8, name.len);
+    for (name, 0..) |c, i| {
+        const ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c == '-';
+        out[i] = if (ok) c else '_';
+    }
+    if (out[0] == '-') out[0] = '_';
+    return out;
+}
+
+fn stableLibFilename(
+    allocator: std.mem.Allocator,
+    stable_stem: []const u8,
+    mode: metal_units.MathMode,
+) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}__{s}.metallib", .{ stable_stem, mode.name() });
+}
+
+fn checkUniqueJobLibFilenames(allocator: std.mem.Allocator, jobs: []const Job) !void {
+    var seen = std.StringHashMap(void).init(allocator);
+    defer seen.deinit();
+    for (jobs) |job| {
+        const gop = try seen.getOrPut(job.lib_filename);
+        if (gop.found_existing) {
+            std.debug.print(
+                "[qs-aot] ERROR: duplicate stable unit output filename '{s}' (unit '{s}', mode '{s}')\n",
+                .{ job.lib_filename, job.name, job.mode.name() },
+            );
+            return error.DuplicateUnitStem;
+        }
+    }
+}
 
 fn buildAllowListedEnv(
     allocator: std.mem.Allocator,
@@ -314,6 +360,22 @@ fn runProcess(
     return std.process.run(allocator, io, .{
         .argv = argv,
         .environ_map = env_map,
+        .stdout_limit = .limited(256 * 1024),
+        .stderr_limit = .limited(4 * 1024 * 1024),
+    });
+}
+
+fn runProcessInDir(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    argv: []const []const u8,
+    env_map: *const std.process.Environ.Map,
+    cwd_path: []const u8,
+) !std.process.RunResult {
+    return std.process.run(allocator, io, .{
+        .argv = argv,
+        .environ_map = env_map,
+        .cwd = .{ .path = cwd_path },
         .stdout_limit = .limited(256 * 1024),
         .stderr_limit = .limited(4 * 1024 * 1024),
     });
@@ -1618,8 +1680,7 @@ const WorkerCtx = struct {
     id: *const IdentityRecord,
     probe: *const ProbeRecord,
     tmp_dir: std.Io.Dir,
-    tmp_dir_path: []const u8,
-    out_dir_path: []const u8,
+    tmp_dir_abs: []const u8,
     jobs: []Job,
     next_idx: std.atomic.Value(usize),
 };
@@ -1629,19 +1690,26 @@ fn compileOneJob(ctx: *WorkerCtx, idx: usize) void {
     const opts = metal_units.compileOptions(job.mode, job.metal_std);
     job.lang_ver = opts.lang_ver;
 
-    const src_name = std.fmt.allocPrint(ctx.allocator, "job_{d}.metal", .{idx}) catch {
+    const src_name = std.fmt.allocPrint(ctx.allocator, "{s}.metal", .{job.stable_stem}) catch {
         job.err_msg = "oom";
         return;
     };
     defer ctx.allocator.free(src_name);
-    const air_name = std.fmt.allocPrint(ctx.allocator, "job_{d}.air", .{idx}) catch {
+    const air_name = std.fmt.allocPrint(ctx.allocator, "{s}.air", .{job.stable_stem}) catch {
         job.err_msg = "oom";
         return;
     };
     defer ctx.allocator.free(air_name);
 
+    const mode_name = job.mode.name();
+    const rel_src_in_tmp = std.fmt.allocPrint(ctx.allocator, "{s}/{s}", .{ mode_name, src_name }) catch {
+        job.err_msg = "oom";
+        return;
+    };
+    defer ctx.allocator.free(rel_src_in_tmp);
+
     {
-        var f = ctx.tmp_dir.createFile(ctx.io, src_name, .{}) catch {
+        var f = ctx.tmp_dir.createFile(ctx.io, rel_src_in_tmp, .{}) catch {
             job.err_msg = "failed to create temp .metal source";
             return;
         };
@@ -1652,21 +1720,17 @@ fn compileOneJob(ctx: *WorkerCtx, idx: usize) void {
         };
     }
 
-    const src_path = std.fs.path.join(ctx.allocator, &.{ ctx.tmp_dir_path, src_name }) catch {
+    const mode_dir_path = std.fs.path.join(ctx.allocator, &.{ ctx.tmp_dir_abs, mode_name }) catch {
         job.err_msg = "oom";
         return;
     };
-    defer ctx.allocator.free(src_path);
-    const air_path = std.fs.path.join(ctx.allocator, &.{ ctx.tmp_dir_path, air_name }) catch {
+    defer ctx.allocator.free(mode_dir_path);
+
+    const lib_rel = std.fmt.allocPrint(ctx.allocator, "../../{s}", .{job.lib_filename}) catch {
         job.err_msg = "oom";
         return;
     };
-    defer ctx.allocator.free(air_path);
-    const lib_path = std.fs.path.join(ctx.allocator, &.{ ctx.out_dir_path, job.lib_filename }) catch {
-        job.err_msg = "oom";
-        return;
-    };
-    defer ctx.allocator.free(lib_path);
+    defer ctx.allocator.free(lib_rel);
 
     var argv: std.ArrayListUnmanaged([]const u8) = .empty;
     defer argv.deinit(ctx.allocator);
@@ -1708,9 +1772,11 @@ fn compileOneJob(ctx: *WorkerCtx, idx: usize) void {
         },
     }
     argv.appendSlice(ctx.allocator, opts.macros) catch return;
-    argv.appendSlice(ctx.allocator, &.{ "-c", src_path, "-o", air_path }) catch return;
+    // Compile with relative `<stable_stem>.metal` / `<stable_stem>.air` inside `<tmp>/<mode>/`
+    // so zero build-directory path or positional job index enters AIR or `.metallib` (#1406).
+    argv.appendSlice(ctx.allocator, &.{ "-c", src_name, "-o", air_name }) catch return;
 
-    const r1 = runProcess(ctx.allocator, ctx.io, argv.items, ctx.clean_env) catch {
+    const r1 = runProcessInDir(ctx.allocator, ctx.io, argv.items, ctx.clean_env, mode_dir_path) catch {
         job.err_msg = "failed to spawn metal compiler";
         return;
     };
@@ -1725,7 +1791,7 @@ fn compileOneJob(ctx: *WorkerCtx, idx: usize) void {
         return;
     }
 
-    const r2 = runProcess(ctx.allocator, ctx.io, &.{ ctx.id.metallib_bin, air_path, "-o", lib_path }, ctx.clean_env) catch {
+    const r2 = runProcessInDir(ctx.allocator, ctx.io, &.{ ctx.id.metallib_bin, air_name, "-o", lib_rel }, ctx.clean_env, mode_dir_path) catch {
         job.err_msg = "failed to spawn metallib linker";
         return;
     };
@@ -2073,6 +2139,7 @@ fn runMain(init: std.process.Init) !void {
     var jobs: std.ArrayListUnmanaged(Job) = .empty;
     defer {
         for (jobs.items) |j| {
+            gpa.free(j.stable_stem);
             gpa.free(j.lib_filename);
             if (j.err_msg) |m| {
                 if (!std.mem.eql(u8, m, "oom") and
@@ -2089,12 +2156,16 @@ fn runMain(init: std.process.Init) !void {
 
     var need_metal4 = false;
     if (test_specs.items.len > 0) {
-        for (test_specs.items, 0..) |s, idx| {
+        for (test_specs.items) |s| {
             if (s.metal_std == .metal4_0) need_metal4 = true;
             const sha = metal_units.sourceSha256(s.source);
-            const lib_fn = try std.fmt.allocPrint(gpa, "unit_{d}_{s}.metallib", .{ idx, s.mode.name() });
+            const stem = try stableUnitStem(gpa, null, s.name);
+            errdefer gpa.free(stem);
+            const lib_fn = try stableLibFilename(gpa, stem, s.mode);
+            errdefer gpa.free(lib_fn);
             try jobs.append(gpa, .{
                 .name = s.name,
+                .stable_stem = stem,
                 .source = s.source,
                 .mode = s.mode,
                 .metal_std = s.metal_std,
@@ -2103,16 +2174,18 @@ fn runMain(init: std.process.Init) !void {
             });
         }
     } else {
-        var j_idx: usize = 0;
         for (metal_units.units) |u| {
             if (u.aot != .precompiled) continue;
             if (u.metal_std == .metal4_0) need_metal4 = true;
             const sha = metal_units.sourceSha256(u.source);
             for (u.modes) |mode| {
-                const lib_fn = try std.fmt.allocPrint(gpa, "unit_{d}_{s}.metallib", .{ j_idx, mode.name() });
-                j_idx += 1;
+                const stem = try stableUnitStem(gpa, u.id, u.name);
+                errdefer gpa.free(stem);
+                const lib_fn = try stableLibFilename(gpa, stem, mode);
+                errdefer gpa.free(lib_fn);
                 try jobs.append(gpa, .{
                     .name = u.name,
+                    .stable_stem = stem,
                     .source = u.source,
                     .mode = mode,
                     .metal_std = u.metal_std,
@@ -2122,6 +2195,8 @@ fn runMain(init: std.process.Init) !void {
             }
         }
     }
+
+    try checkUniqueJobLibFilenames(gpa, jobs.items);
 
     cleanupPartialOut(io, out_dir, jobs.items);
 
@@ -2164,10 +2239,16 @@ fn runMain(init: std.process.Init) !void {
     defer out_dir.deleteTree(io, tmp_rel) catch {};
     var tmp_dir = try out_dir.openDir(io, tmp_rel, .{});
     defer tmp_dir.close(io);
-    const tmp_dir_path = try std.fs.path.join(gpa, &.{ out_dir_path, tmp_rel });
-    defer gpa.free(tmp_dir_path);
+    const tmp_dir_abs = try out_dir.realPathFileAlloc(io, tmp_rel, gpa);
+    defer gpa.free(tmp_dir_abs);
 
-    var clean_env = try buildAllowListedEnv(gpa, id.developer_dir, tmp_dir_path, tmp_dir_path);
+    // Pre-create per-mode subdirs before spawning workers so concurrent compiles of the same unit
+    // in different math modes never race on `<stable_stem>.metal` / `<stable_stem>.air`.
+    for (jobs.items) |job| {
+        try tmp_dir.createDirPath(io, job.mode.name());
+    }
+
+    var clean_env = try buildAllowListedEnv(gpa, id.developer_dir, tmp_dir_abs, tmp_dir_abs);
     defer clean_env.deinit();
 
     var wctx: WorkerCtx = .{
@@ -2177,8 +2258,7 @@ fn runMain(init: std.process.Init) !void {
         .id = &id,
         .probe = &probe,
         .tmp_dir = tmp_dir,
-        .tmp_dir_path = tmp_dir_path,
-        .out_dir_path = out_dir_path,
+        .tmp_dir_abs = tmp_dir_abs,
         .jobs = jobs.items,
         .next_idx = .init(0),
     };
@@ -2350,4 +2430,78 @@ test "qs_aot: writeUnitDump emits assembled LLM sources, compile flags, and entr
     try std.testing.expect(saw_core);
     try std.testing.expect(saw_argmax);
     try std.testing.expect(saw_trans);
+}
+
+test "qs_aot: stableUnitStem and stableLibFilename are index-independent and unique across all metal_units" {
+    const allocator = std.testing.allocator;
+
+    const s_static = try stableUnitStem(allocator, .kg_ops_steel_attention_nax_bf16, "qs_mlx_steel_attention_nax_bf16.metal");
+    defer allocator.free(s_static);
+    try std.testing.expectEqualStrings("kg_ops_steel_attention_nax_bf16", s_static);
+
+    const s_dyn = try stableUnitStem(allocator, null, "fusion/foo.bar.metal");
+    defer allocator.free(s_dyn);
+    try std.testing.expectEqualStrings("fusion_foo_bar_metal", s_dyn);
+
+    const s_dash = try stableUnitStem(allocator, null, "-leading.metal");
+    defer allocator.free(s_dash);
+    try std.testing.expectEqualStrings("_leading_metal", s_dash);
+
+    try std.testing.expectError(error.InvalidUnitName, stableUnitStem(allocator, null, ""));
+
+    var jobs: std.ArrayListUnmanaged(Job) = .empty;
+    defer {
+        for (jobs.items) |j| {
+            allocator.free(j.stable_stem);
+            allocator.free(j.lib_filename);
+        }
+        jobs.deinit(allocator);
+    }
+
+    for (metal_units.units) |u| {
+        if (u.aot != .precompiled) continue;
+        for (u.modes) |mode| {
+            const stem = try stableUnitStem(allocator, u.id, u.name);
+            errdefer allocator.free(stem);
+            const lib_fn = try stableLibFilename(allocator, stem, mode);
+            errdefer allocator.free(lib_fn);
+            try std.testing.expect(stem.len > 0);
+            try std.testing.expect(!std.mem.startsWith(u8, lib_fn, "unit_"));
+            try jobs.append(allocator, .{
+                .name = u.name,
+                .stable_stem = stem,
+                .source = u.source,
+                .mode = mode,
+                .metal_std = u.metal_std,
+                .sha256 = @splat(0),
+                .lib_filename = lib_fn,
+            });
+        }
+    }
+    try checkUniqueJobLibFilenames(allocator, jobs.items);
+}
+
+test "qs_aot: checkUniqueJobLibFilenames refuses duplicate (stable_stem, mode) collisions" {
+    const allocator = std.testing.allocator;
+    const dup_jobs = [_]Job{
+        .{
+            .name = "a.metal",
+            .stable_stem = "a_metal",
+            .source = "",
+            .mode = .mlx_safe,
+            .metal_std = .metal3_2,
+            .sha256 = @splat(0),
+            .lib_filename = "a_metal__mlx_safe.metallib",
+        },
+        .{
+            .name = "a_metal",
+            .stable_stem = "a_metal",
+            .source = "",
+            .mode = .mlx_safe,
+            .metal_std = .metal3_2,
+            .sha256 = @splat(0),
+            .lib_filename = "a_metal__mlx_safe.metallib",
+        },
+    };
+    try std.testing.expectError(error.DuplicateUnitStem, checkUniqueJobLibFilenames(allocator, &dup_jobs));
 }
