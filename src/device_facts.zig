@@ -98,24 +98,6 @@ pub const Lease = struct {
         if (n > 0) l.releaseReserved(n, dom);
     }
 
-    /// Transfers another lease's reserved bytes into `self` (on the same ledger/domain) and clears
-    /// `other` without touching the ledger mutex. Used when an enclosing `WrapCache` span retires
-    /// covered sub-spans so pages are never double-counted (`#1028`).
-    pub fn absorb(self: *Lease, other: *Lease) void {
-        if (other.ledger == null or other.reserved == 0) {
-            other.* = .{};
-            return;
-        }
-        if (self.ledger == null) {
-            self.* = other.*;
-            other.* = .{};
-            return;
-        }
-        std.debug.assert(self.ledger == other.ledger and self.domain == other.domain);
-        self.reserved +|= other.reserved;
-        other.* = .{};
-    }
-
     /// Reconciles this lease after a backend allocation returned `actual_bytes` (which may be
     /// rounded up or down relative to the pre-leased `self.reserved`). Never refuses post-alloc.
     pub fn reconcileActual(self: *Lease, actual_bytes: u64) void {

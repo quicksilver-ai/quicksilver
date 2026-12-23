@@ -752,8 +752,9 @@ pub const WrapCache = struct {
 
         // Unbacked wraps (not covered by a `MappedBacking.lease`) must admit against `MemoryLedger`
         // BEFORE calling `bufferWrapHostNoCopy` (`#1028`). When retiring strictly-enclosed sub-spans,
-        // lease only the net delta above their existing leases and absorb those leases past the
-        // commit point so covered pages are never double-counted or refused early near the ceiling.
+        // lease only the net delta above their existing leases and keep each retired sub-span's own
+        // lease attached to its live `GpuHold` so partial `invalidateRange` never drops a live wrap's
+        // accounting to 0 and enclosing spans never double-count near the ceiling.
         var wrap_lease: device_facts.Lease = .{};
         if (backing == null) {
             if (self.hold_ctx.ledger) |led| {
@@ -786,9 +787,8 @@ pub const WrapCache = struct {
             self.retired.ensureUnusedCapacity(self.allocator, n_enclosed) catch return Error.OutOfMemory;
         }
 
-        // Atomically retire strictly-enclosed sub-spans (never releasing their MTLBuffers here;
-        // they stay alive in `self.retired` until `invalidateRange` or `deinit`), transferring
-        // their leases onto the enclosing span (or releasing them when `backing != null`).
+        // Atomically retire strictly-enclosed sub-spans (never releasing their MTLBuffers or leases
+        // here; both stay alive in `self.retired` until `invalidateRange` or `deinit`).
         var rebuild_from: usize = self.spans.items.len;
         if (n_enclosed > 0) {
             var write_idx: usize = 0;
@@ -796,11 +796,6 @@ pub const WrapCache = struct {
                 if (sp.page_base >= bounds.base and sp.page_end <= req_end) {
                     if (read_idx < rebuild_from) rebuild_from = read_idx;
                     _ = self.map.remove(.{ .page_base = sp.page_base, .page_len = sp.page_end - sp.page_base });
-                    if (backing == null) {
-                        wrap_lease.absorb(&sp.entry.owned_lease);
-                    } else {
-                        sp.entry.owned_lease.release();
-                    }
                     self.retired.appendAssumeCapacity(sp);
                 } else {
                     self.spans.items[write_idx] = sp;
@@ -812,9 +807,6 @@ pub const WrapCache = struct {
 
         // Transfer lease ownership only past the final fallible host allocation so `errdefer
         // wrap_lease.release()` always reclaims it on host-allocator failure.
-        if (backing == null and wrap_lease.ledger != null) {
-            wrap_lease.reconcileActual(@intCast(bounds.len));
-        }
         ent.owned_lease = wrap_lease;
         wrap_lease = .{};
 

@@ -6707,24 +6707,6 @@ pub fn mlx_set_wired_limit(res: *usize, limit: usize) callconv(.c) c_int {
     return 0;
 }
 
-/// Apply a narrow-only external host/server memory budget (`qsrv` `Open.memory_budget`, `#1028`)
-/// to all joined and future `DeviceFacts` ledgers and the active MLX `Runtime` (if initialized).
-/// Pass `0` to clear the external cap. Returns the resulting effective allocation limit in bytes.
-pub fn applyProcessMemoryBudget(budget_bytes: u64) u64 {
-    var eff = root.device_facts.setProcessExternalBudget(budget_bytes);
-    if (RuntimeOwner.tryAcquireExistingNoWait()) |lease| {
-        defer lease.release();
-        const rt = lease.rt;
-        eff = rt.ctx.applyMemoryBudget(budget_bytes);
-        const eff_usize = std.math.lossyCast(usize, eff);
-        rt.memory_limit.store(eff_usize, .release);
-        if (eff_usize > 0) {
-            rt.pool.trimForMemoryLimit(eff_usize);
-        }
-    }
-    return eff;
-}
-
 pub fn mlx_get_active_memory(res: *usize) callconv(.c) c_int {
     res.* = g_active_bytes.load(.monotonic);
     return 0;

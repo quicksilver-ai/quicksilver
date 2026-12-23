@@ -342,7 +342,7 @@ fn implSetFastMetalKernelWriteMask(kernel_ctx: ?*anyopaque, write_in_mask: u32) 
 }
 
 fn implSetMemoryBudget(budget_bytes: u64) u64 {
-    return mlx.applyProcessMemoryBudget(budget_bytes);
+    return qs.device_facts.setProcessExternalBudget(budget_bytes);
 }
 
 // ── Always-Exported C ABI (`qs_*`, `qs_backend_*`, `qs_ext_*`) ───────────────
