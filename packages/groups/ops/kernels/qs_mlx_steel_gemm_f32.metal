@@ -73,9 +73,14 @@ instantiate_steel_splitk_all_t(16, 32, 16, 2, 2)
 instantiate_steel_splitk_all_t(32, 16, 16, 2, 2)
 instantiate_steel_splitk_all_t(32, 32, 16, 2, 2)
 
-// Shared split-K accumulation kernel (used by both non-NAX and NAX float32 split-K).
+// Shared split-K accumulation kernels (used by both non-NAX and NAX float32 split-K).
 instantiate_kernel(
     "steel_gemm_splitk_accum_float32_float32",
     gemm_splitk_accum,
+    float,
+    float)
+instantiate_kernel(
+    "steel_gemm_splitk_accum_float32_float32_axbpy",
+    gemm_splitk_accum_axpby,
     float,
     float) // clang-format on

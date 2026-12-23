@@ -1129,6 +1129,66 @@ static void f_addmm(const row *r) {
     RUN(mlx_addmm(&y,a,a,b,1,1,s));
     release(a); release(b);
 }
+// shape: MxK (rank 2) or BxMxK (rank 3), full-mantissa f32 inputs.
+// param = N * 1000 + trans_mode * 100 + bias_kind * 10 + ab_kind:
+//   trans_mode: 0=nn, 1=nt, 2=tn, 3=tt, 4=nt shared-B, 5=nn shared-B, 6=nt stride2-a, 7=nt offset4-a
+//   bias_kind:  0=(N,), 1=(M,N), 2=(1,), 3=(M,1), 4=(B,M,N), 5=(B,1,N), 6=(N,M)^T
+//   ab_kind:    0=(1,1), 1=(2.5,0.5), 2=(1,0), 3=(0,0.75), 4=(-1.25,-0.5)
+static void f_addmm_f32(const row *r) {
+    int rank=r->rank;
+    int B=(rank==3)?r->dims[0]:1;
+    int M=r->dims[rank-2], K=r->dims[rank-1];
+    int N=r->param/1000, tm=(r->param/100)%10, bk=(r->param/10)%10, abk=r->param%10;
+    int ta=(tm==2||tm==3), tb=(tm==1||tm==3||tm==4||tm==6||tm==7);
+    int shared_b=(tm==4||tm==5), stride2_a=(tm==6), off4_a=(tm==7);
+    static const float alphas[5]={1.f,2.5f,1.f,0.f,-1.25f};
+    static const float betas[5]={1.f,0.5f,0.f,0.75f,-0.5f};
+    float alpha=alphas[abk], beta=betas[abk];
+    note_input(r,r->dt);
+    int adims[3], bdims[3];
+    if(rank==2) {
+        adims[0]=ta?K:M; adims[1]=ta?M:(stride2_a?2*K:(off4_a?K+4:K));
+        bdims[0]=tb?N:K; bdims[1]=tb?K:N;
+    } else {
+        adims[0]=B; adims[1]=ta?K:M; adims[2]=ta?M:(stride2_a?2*K:(off4_a?K+4:K));
+        bdims[0]=shared_b?1:B; bdims[1]=tb?N:K; bdims[2]=tb?K:N;
+    }
+    mlx_array a_raw=make_f32_mixed(adims,rank,r->seeds[0]);
+    mlx_array b_raw=make_f32_mixed(bdims,rank,r->seeds[1]);
+    mlx_array a=a_raw, b=b_raw, at=mlx_array_new(), bt=mlx_array_new();
+    int ax2[2]={1,0}, ax3[3]={0,2,1};
+    const int *ax=(rank==2)?ax2:ax3;
+    if(stride2_a) {
+        int st[3]={0,0,0}, sp[3]={0,0,0}, str[3]={1,1,1};
+        if(rank==2) { sp[0]=M; sp[1]=2*K; str[1]=2; }
+        else { sp[0]=B; sp[1]=M; sp[2]=2*K; str[2]=2; }
+        OK(mlx_slice(&at,a_raw,st,(size_t)rank,sp,(size_t)rank,str,(size_t)rank,s));
+        a=at;
+    } else if(off4_a) {
+        int st[3]={0,0,0}, sp[3]={0,0,0}, str[3]={1,1,1};
+        if(rank==2) { st[1]=1; sp[0]=M; sp[1]=K+1; }
+        else { st[2]=1; sp[0]=B; sp[1]=M; sp[2]=K+1; }
+        OK(mlx_slice(&at,a_raw,st,(size_t)rank,sp,(size_t)rank,str,(size_t)rank,s));
+        a=at;
+    } else if(ta) {
+        OK(mlx_transpose_axes(&at,a_raw,ax,rank,s));
+        a=at;
+    }
+    if(tb) {
+        OK(mlx_transpose_axes(&bt,b_raw,ax,rank,s));
+        b=bt;
+    }
+    mlx_array c_raw=mlx_array_new(), ct=mlx_array_new(), c;
+    if(bk==0) { int cd[1]={N}; c_raw=make_f32_mixed(cd,1,r->seeds[2]); c=c_raw; }
+    else if(bk==1) { int cd[2]={M,N}; c_raw=make_f32_mixed(cd,2,r->seeds[2]); c=c_raw; }
+    else if(bk==2) { int cd[1]={1}; c_raw=make_f32_mixed(cd,1,r->seeds[2]); c=c_raw; }
+    else if(bk==3) { int cd[2]={M,1}; c_raw=make_f32_mixed(cd,2,r->seeds[2]); c=c_raw; }
+    else if(bk==4) { int cd[3]={B,M,N}; c_raw=make_f32_mixed(cd,3,r->seeds[2]); c=c_raw; }
+    else if(bk==5) { int cd[3]={B,1,N}; c_raw=make_f32_mixed(cd,3,r->seeds[2]); c=c_raw; }
+    else { int cd[2]={N,M}; c_raw=make_f32_mixed(cd,2,r->seeds[2]); OK(mlx_transpose_axes(&ct,c_raw,ax2,2,s)); c=ct; }
+    RUN(mlx_addmm(&y,c,a,b,alpha,beta,s));
+    release(a_raw); release(b_raw); release(at); release(bt); release(c_raw); release(ct);
+}
 // x: (B,H,T,D) seeds[0]; weight: (D) seeds[1].
 static void f_rms_norm(const row *r) {
     mlx_array x=in(r,0),w=RAMP(r->dt,r->seeds[1],r->dims[3]);

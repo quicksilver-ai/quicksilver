@@ -13700,6 +13700,145 @@ test "stock_route (#579 slice 3): sorted bf16 affine gather_qmm route conditions
     }
 }
 
+test "stock_route (#579): float32 AddMM routes (gemv_wide, gemv/gemv_t, steel fused/splitk NAX + non-NAX)" {
+    const sr = qs.mlx.stock_route;
+
+    // 1. gemv_wide: omlx.smoke.linear_f32 shape (M=2, N=8, K=64) -> nv2_kl32 on gen>=15, null on gen<15.
+    {
+        const base: sr.GemvWideF32Call = .{
+            .m = 2,
+            .n = 8,
+            .k = 64,
+            .batch = 1,
+            .mat_ld = 64,
+            .vec_ld = 64,
+            .mat_offset = 0,
+            .vec_offset = 0,
+            .mat_batch_stride = 0,
+            .vec_batch_stride = 0,
+            .arch_gen = 17,
+            .has_c = true,
+        };
+        const p = sr.routeGemvWideF32(base).?;
+        try std.testing.expectEqualStrings("gemv_wide_float32_nv2_kl32", p.kernel_name.slice());
+        try std.testing.expect(p.do_axpby);
+        try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.unit).metal_std);
+        try std.testing.expectEqual([3]u32{ 1, 2, 1 }, p.grid);
+        try std.testing.expectEqual([3]u32{ 32, 4, 1 }, p.group_dims);
+        // fnConstants: index 0 = false (use_batch_ndim), index 1 = true (do_axpby).
+        try std.testing.expectEqual(@as(u32, 0), p.fnConstants().slice()[0].value);
+        try std.testing.expectEqual(@as(u32, 1), p.fnConstants().slice()[1].value);
+
+        // M=6, N=70 -> passes=2, nv=3, kl=16; M=10, N=80 -> passes=3, nv=4, kl=16.
+        var c6 = base;
+        c6.m = 6;
+        c6.n = 70;
+        try std.testing.expectEqualStrings("gemv_wide_float32_nv3_kl16", sr.routeGemvWideF32(c6).?.kernel_name.slice());
+        var c10 = base;
+        c10.m = 10;
+        c10.n = 80;
+        try std.testing.expectEqualStrings("gemv_wide_float32_nv4_kl16", sr.routeGemvWideF32(c10).?.kernel_name.slice());
+
+        // Rejections: arch_gen < 15, M > 12, K % 4 != 0, offset % 16 != 0, ld % 4 != 0.
+        var bad = base;
+        bad.arch_gen = 14;
+        try std.testing.expect(sr.routeGemvWideF32(bad) == null);
+        bad = base;
+        bad.m = 13;
+        try std.testing.expect(sr.routeGemvWideF32(bad) == null);
+        bad = base;
+        bad.k = 66;
+        try std.testing.expect(sr.routeGemvWideF32(bad) == null);
+        bad = base;
+        bad.vec_offset = 4;
+        try std.testing.expect(sr.routeGemvWideF32(bad) == null);
+        bad = base;
+        bad.mat_ld = 66;
+        try std.testing.expect(sr.routeGemvWideF32(bad) == null);
+    }
+
+    // 2. gemv / gemv_t (`min(M, N) == 1`): both axpby=1 and axpby=0, M=1, N=1, M=N=1.
+    {
+        const cases = [_]struct {
+            call: sr.GemvF32Call,
+            name: []const u8,
+            is_b_mat: bool,
+            tmat: bool,
+        }{
+            .{ .call = .{ .m = 1, .n = 3, .k = 64, .batch = 1, .transpose_a = false, .transpose_b = true, .has_c = true, .alpha = 1, .beta = 1 }, .name = "gemv_float32_bm1_bn1_sm8_sn4_tm1_tn4_nc0_axpby1", .is_b_mat = true, .tmat = false },
+            .{ .call = .{ .m = 1, .n = 32, .k = 64, .batch = 1, .transpose_a = false, .transpose_b = true, .has_c = true, .alpha = 2.5, .beta = 0.5 }, .name = "gemv_float32_bm1_bn1_sm8_sn4_tm4_tn4_nc0_axpby1", .is_b_mat = true, .tmat = false },
+            .{ .call = .{ .m = 1, .n = 16, .k = 512, .batch = 1, .transpose_a = false, .transpose_b = true, .has_c = true, .alpha = 1, .beta = 1 }, .name = "gemv_float32_bm1_bn8_sm1_sn32_tm4_tn4_nc0_axpby1", .is_b_mat = true, .tmat = false },
+            .{ .call = .{ .m = 1, .n = 32, .k = 128, .batch = 1, .transpose_a = false, .transpose_b = true, .has_c = true, .alpha = 1, .beta = 0 }, .name = "gemv_float32_bm4_bn1_sm1_sn32_tm4_tn4_nc0_axpby0", .is_b_mat = true, .tmat = false },
+            .{ .call = .{ .m = 1, .n = 4096, .k = 128, .batch = 1, .transpose_a = false, .transpose_b = true, .has_c = true, .alpha = 2.5, .beta = 0.5 }, .name = "gemv_float32_bm8_bn1_sm1_sn32_tm4_tn4_nc0_axpby1", .is_b_mat = true, .tmat = false },
+            .{ .call = .{ .m = 1, .n = 3, .k = 128, .batch = 1, .transpose_a = false, .transpose_b = false, .has_c = true, .alpha = 1, .beta = 1 }, .name = "gemv_t_float32_bm1_bn2_sm8_sn4_tm4_tn1_nc0_axpby1", .is_b_mat = true, .tmat = true },
+            .{ .call = .{ .m = 1, .n = 64, .k = 256, .batch = 1, .transpose_a = false, .transpose_b = false, .has_c = true, .alpha = 2.5, .beta = 0.5 }, .name = "gemv_t_float32_bm4_bn2_sm8_sn4_tm4_tn4_nc0_axpby1", .is_b_mat = true, .tmat = true },
+            .{ .call = .{ .m = 1, .n = 512, .k = 128, .batch = 1, .transpose_a = false, .transpose_b = false, .has_c = true, .alpha = 1, .beta = 0 }, .name = "gemv_t_float32_bm1_bn4_sm8_sn4_tm4_tn4_nc0_axpby0", .is_b_mat = true, .tmat = true },
+            .{ .call = .{ .m = 1, .n = 2048, .k = 128, .batch = 1, .transpose_a = false, .transpose_b = false, .has_c = true, .alpha = 1, .beta = 1 }, .name = "gemv_t_float32_bm1_bn16_sm8_sn4_tm4_tn4_nc0_axpby1", .is_b_mat = true, .tmat = true },
+            .{ .call = .{ .m = 32, .n = 1, .k = 128, .batch = 1, .transpose_a = false, .transpose_b = false, .has_c = true, .alpha = 2.5, .beta = 0.5 }, .name = "gemv_float32_bm4_bn1_sm1_sn32_tm4_tn4_nc0_axpby1", .is_b_mat = false, .tmat = false },
+            .{ .call = .{ .m = 32, .n = 1, .k = 256, .batch = 1, .transpose_a = true, .transpose_b = false, .has_c = true, .alpha = 1, .beta = 1 }, .name = "gemv_t_float32_bm4_bn2_sm8_sn4_tm4_tn4_nc0_axpby1", .is_b_mat = false, .tmat = true },
+            .{ .call = .{ .m = 1, .n = 1, .k = 256, .batch = 1, .transpose_a = false, .transpose_b = false, .has_c = true, .alpha = 2.5, .beta = 0.5 }, .name = "gemv_float32_bm1_bn8_sm1_sn32_tm1_tn4_nc0_axpby1", .is_b_mat = false, .tmat = false },
+        };
+        for (cases) |tc| {
+            const p = sr.routeGemvF32(tc.call).?;
+            try std.testing.expectEqualStrings(tc.name, p.kernel_name.slice());
+            try std.testing.expectEqual(tc.is_b_mat, p.is_b_matrix);
+            try std.testing.expectEqual(tc.tmat, p.transpose_mat);
+            try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.unit).metal_std);
+        }
+    }
+
+    // 3. steel_gemm_fused{,_nax} & steel_gemm_splitk{,_nax} AddMM flags and Metal 3.2 non-NAX invariant.
+    {
+        const base: sr.MatmulF32Call = .{
+            .m = 32,
+            .n = 32,
+            .k = 64,
+            .batch_size_out = 1,
+            .transpose_a = false,
+            .transpose_b = false,
+            .supports_nax = true,
+            .arch_size = 's',
+            .has_c = true,
+            .alpha = 1.0,
+            .beta = 1.0,
+        };
+        // Fused alpha=1, beta=1 -> use_out_source=true, do_axpby=false.
+        const pf_eq = sr.routeMatmulF32(base).fused_nax;
+        try std.testing.expect(pf_eq.use_out_source);
+        try std.testing.expect(!pf_eq.do_axpby);
+
+        // Fused alpha=2.5, beta=0.5 -> use_out_source=true, do_axpby=true.
+        var c_ax = base;
+        c_ax.alpha = 2.5;
+        c_ax.beta = 0.5;
+        const pf_ax = sr.routeMatmulF32(c_ax).fused_nax;
+        try std.testing.expect(pf_ax.use_out_source);
+        try std.testing.expect(pf_ax.do_axpby);
+
+        // Split-K alpha=1, beta=1 -> do_axpby=true; alpha=1, beta=0 -> do_axpby=false.
+        var c_sk = base;
+        c_sk.k = 512;
+        try std.testing.expect(sr.routeMatmulF32(c_sk).splitk_nax.do_axpby);
+        c_sk.beta = 0.0;
+        try std.testing.expect(!sr.routeMatmulF32(c_sk).splitk_nax.do_axpby);
+
+        // Non-NAX invariant: both fused and splitk (including accum_unit) must be Metal 3.2.
+        for ([_]i32{ 64, 512 }) |k_val| {
+            var c_nn = base;
+            c_nn.supports_nax = false;
+            c_nn.k = k_val;
+            switch (sr.routeMatmulF32(c_nn)) {
+                .fused => |p| try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.unit).metal_std),
+                .splitk => |p| {
+                    try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.unit).metal_std);
+                    try std.testing.expectEqual(qs.metal_units.MetalStd.metal3_2, qs.metal_units.get(p.accum_unit).metal_std);
+                },
+                else => return error.UnexpectedRoute,
+            }
+        }
+    }
+}
+
 test {
     _ = @import("pagesize_slice_b_tests.zig");
     _ = @import("memory_budget_owner_tests.zig");
