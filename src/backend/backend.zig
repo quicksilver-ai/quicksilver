@@ -238,6 +238,17 @@ pub const DeviceInfo = struct {
         }
         return capability.archGen(obs);
     }
+
+    /// Single-owner Apple GPU architecture suffix (`'d'` Ultra, `'s'` Max, `'c'` Pro, `'g'`/`'p'` Base/Phone)
+    /// delegating strictly to `capability.archSuffix`. Returns `0` when absent.
+    pub fn archSuffix(self: DeviceInfo) u8 {
+        if (self.backend != .metal) return 0;
+        var obs = self.observation;
+        if (obs.archNameSlice().len == 0 and self.arch_name_len > 0) {
+            obs.setArchName(self.archName());
+        }
+        return capability.archSuffix(obs);
+    }
 };
 
 pub const CompiledKernel = struct {

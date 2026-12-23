@@ -2554,6 +2554,18 @@ static void f_sdpa_gqa8_masked(const row *r) {
 // More queries than keys under the causal mask: the layout sdpa256_attention.py:264-268 keeps
 // away from the fused kernel. The row compares whether each provider refuses it.
 static void f_sdpa_gqa8_fused_refusal(const row *r) { sdpa_gqa8_mode(r,r->param>1?"causal":"",none,true,true); }
+// General GQA vector/2-pass SDPA: k, v are (B,HKV,SK,D) (seeds[0], seeds[2]);
+// param = gqa * 100 + sq * 10 + causal_bit (0 or 1). q is (B, gqa*HKV, sq, D) (seeds[1]).
+static void f_sdpa_gqa(const row *r) {
+    const int *d=r->dims;
+    int causal=r->param%10, sq=(r->param/10)%10, gqa=r->param/100;
+    mlx_array k=signed_in(r,0), v=signed_in(r,2);
+    mlx_array q=make_with(r->dt,(int[]){d[0],gqa*d[1],sq,d[3]},4,r->seeds[1],signed_value);
+    float scale=(float)(1.0/sqrt((double)d[3]));
+    const char *mask=causal ? "causal" : "";
+    RUN(sdpa_call(q,k,v,scale,mask,none,none,false));
+    release(q); release(k); release(v);
+}
 // Depthwise conv1d, kernel 4, stride 1, no padding, dilation param: x (1,L,C) is the row (seeds[0]);
 // w (C,4,1) seeds[1].
 static void f_conv1d_dw_k4(const row *r) {

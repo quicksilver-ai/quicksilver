@@ -109,12 +109,12 @@ def build(mx, d):
             n *= s
         if n > 2**28:
             raise NotTried("the array is too large")
-        dt = getattr(mx, v[0])
-        return mx.ones(v[1], dt) if v[0].startswith(("float", "bfloat")) else mx.zeros(v[1], dt)
+        dt = getattr(mx, "bool_" if v[0] == "bool" else v[0])
+        return mx.ones(v[1], dt) if v[0].startswith(("float", "bfloat", "bool")) else mx.zeros(v[1], dt)
     if kind == "value":
         return v
     if kind == "dtype":
-        return getattr(mx, v)
+        return getattr(mx, "bool_" if v == "bool" else v)
     if kind == "ellipsis":
         return Ellipsis
     if kind == "slice":

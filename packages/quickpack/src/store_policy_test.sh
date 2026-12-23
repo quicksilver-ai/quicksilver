@@ -285,6 +285,13 @@ reject "$qpk" notices --endpoint cpu --device apple-m4 --write="$work/notices-d.
 test ! -e "$work/notices-d.md"
 reject_code 2 "$qpk" scan --endpoint cpu --device apple-m4 .quickpack
 grep -Fq "package-missing" log
+reject "$qpk" install --offline --frozen --local --endpoint cpu --device apple-m4
+grep -Fq "StoreMiss" log
+# #1398: without --local, --offline materializes from the per-user shared store.
+"$qpk" install --offline --frozen --endpoint cpu --device apple-m4
+"$qpk" verify --endpoint cpu --device apple-m4
+rm -rf .quickpack/libs/fixture
+"$qpk" store gc --all
 reject "$qpk" install --offline --frozen --endpoint cpu --device apple-m4
 grep -Fq "StoreMiss" log
 "$qpk" install --frozen --endpoint cpu --device apple-m4

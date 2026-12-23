@@ -133,6 +133,12 @@ YAML
     mv project quickpack.yaml
     cmp original quickpack.lock
     mv .quickpack/libs/fixture missing
+    # #1398: with the per-user shared store populated, --offline restores from it.
+    "$qpk" install --offline --frozen
+    test -d .quickpack/libs/fixture
+    rm -rf .quickpack/libs/fixture
+    # Once the shared store is cleared (or bypassed via --local), --offline fails with StoreMiss.
+    "$qpk" store gc --all
     reject "$qpk" install --offline --frozen
     test ! -e .quickpack/libs/fixture
     reject "$qpk" install --offline

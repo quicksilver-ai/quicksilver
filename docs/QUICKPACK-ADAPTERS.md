@@ -1,6 +1,6 @@
 # Vendoring external source trees
 
-**Status:** adapter guide for quicksilver-ai/quicksilver main, checked against bd13b663 on 2026-12-22. "We" is the Quicksilver maintainers.
+**Status:** adapter guide for quicksilver-ai/quicksilver main, checked against bd13b663 on 2026-12-22. "We" is the Quicksilver maintainers. We checked the serving-recipe sentence and the pin-a-kernel steps against deab2552 on 2026-12-23.
 
 An adapter lets `qpk` install a repository that has no `quickpack.yaml`. The installed package is a [vendored package](QUICKPACK-DESIGN.md#terms). [Q4 acceptance](QUICKPACK-EPIC.md#q4--prove-adapters-on-external-projects) covers source installation and the separate hardware qualification.
 

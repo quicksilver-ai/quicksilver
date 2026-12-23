@@ -333,6 +333,88 @@ class Inputs(unittest.TestCase):
                 server.shutdown()
                 thread.join()
 
+    def test_git_add_respects_package_kind(self):
+        """#1399: `qpk add git+/github:` reads `package.kind` from fetched `quickpack.yaml`."""
+        repos = self.project.parent / "git-kind-repos"
+        repos.mkdir()
+        mit = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n"
+
+        def make_git_repo(name: str, files: dict[str, str], tag: str = "v1.0.0") -> Path:
+            rdir = repos / name
+            rdir.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=rdir, check=True)
+            for rel, body in files.items():
+                p = rdir / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(body)
+            subprocess.run(["git", "add", "-A"], cwd=rdir, check=True)
+            subprocess.run(
+                ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", tag],
+                cwd=rdir, check=True,
+            )
+            subprocess.run(["git", "tag", tag], cwd=rdir, check=True)
+            return rdir
+
+        lib_repo = make_git_repo("libpkg", {
+            "LICENSE": mit,
+            "quickpack.yaml": "package:\n  name: libpkg\n  version: 1.0.0\n  kind: lib\n  license: MIT\n",
+            "src/m.txt": "lib\n",
+        })
+        library_repo = make_git_repo("librarypkg", {
+            "LICENSE": mit,
+            "quickpack.yaml": "package:\n  name: librarypkg\n  version: 1.0.0\n  kind: library\n  license: MIT\n",
+            "src/m.txt": "library\n",
+        })
+        nokind_repo = make_git_repo("nokind", {
+            "LICENSE": mit,
+            "quickpack.yaml": "package:\n  name: nokind\n  version: 1.0.0\n  license: MIT\n",
+            "src/m.txt": "nokind\n",
+        })
+        mono_repo = make_git_repo("monorepo", {
+            "LICENSE": mit,
+            "packages/sublib/LICENSE": mit,
+            "packages/sublib/quickpack.yaml": "package:\n  name: sublib\n  version: 1.0.0\n  kind: lib\n  license: MIT\n",
+            "packages/sublib/src/s.txt": "sublib\n",
+        }, tag="sublib@1.0.0")
+
+        env = os.environ.copy()
+        env["GIT_ALLOW_PROTOCOL"] = "file"
+        mappings = [
+            ("https://fixture.local/libpkg.git", lib_repo),
+            ("https://fixture.local/librarypkg.git", library_repo),
+            ("https://fixture.local/nokind.git", nokind_repo),
+            ("https://github.com/fixture/monorepo.git", mono_repo),
+        ]
+        env["GIT_CONFIG_COUNT"] = str(len(mappings))
+        for i, (fake, real) in enumerate(mappings):
+            env[f"GIT_CONFIG_KEY_{i}"] = f"url.file://{real}.insteadOf"
+            env[f"GIT_CONFIG_VALUE_{i}"] = fake
+
+        def call_git(*args):
+            r = subprocess.run([qpk, *args], cwd=self.project, env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr[:800])
+            return r.stdout.strip()
+
+        call_git("add", "git+https://fixture.local/libpkg.git@^1.0.0", "--name", "libpkg")
+        self.assertTrue((self.project / ".quickpack/libs/libpkg/src/m.txt").is_file())
+        self.assertFalse((self.project / ".quickpack/kernels/libpkg").exists())
+
+        call_git("add", "git+https://fixture.local/librarypkg.git@^1.0.0", "--name", "librarypkg")
+        self.assertTrue((self.project / ".quickpack/libs/librarypkg/src/m.txt").is_file())
+
+        call_git("add", "git+https://fixture.local/nokind.git@^1.0.0", "--name", "nokind")
+        self.assertTrue((self.project / ".quickpack/kernels/nokind/src/m.txt").is_file())
+
+        # Explicit --kind overrides declared package.kind.
+        call_git("add", "git+https://fixture.local/libpkg.git@^1.0.0", "--name", "forced_asset", "--kind", "asset")
+        self.assertTrue((self.project / ".quickpack/assets/forced_asset/src/m.txt").is_file())
+
+        # Monorepo github: shorthand reads package.kind from the selected subdir.
+        call_git("add", "github:fixture/monorepo//packages/sublib@^1.0.0", "--name", "sublib")
+        self.assertTrue((self.project / ".quickpack/libs/sublib/src/s.txt").is_file())
+
+        call_git("verify")
+
 
 if __name__ == "__main__":
     unittest.main()

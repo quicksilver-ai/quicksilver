@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import tempfile
+import types
 import unittest
 
 spec = importlib.util.spec_from_file_location("callscan", Path(__file__).with_name("callscan.py"))
@@ -26,6 +27,13 @@ class Key(unittest.TestCase):
         keys = [array("float32", 2), array("float16", 2), array("float32", 2, 2), {"value": 1}, {"value": 1.0}, {"value": True}]
         keys += [{"value": "causal"}, {"value": None}, {"slice": [{"value": None}] * 3}, {"dtype": "int32"}, {"ellipsis": 0}]
         self.assertEqual(len({callscan.key(k) for k in keys}), len(keys))
+
+
+class Build(unittest.TestCase):
+    def test_bool_is_named_bool_in_mlx(self):
+        mx = types.SimpleNamespace(bool_="mlx bool", ones=lambda shape, dtype: (shape, dtype))
+        self.assertEqual(callscan.build(mx, array("bool", 2, 3)), ([2, 3], "mlx bool"))
+        self.assertEqual(callscan.build(mx, {"dtype": "bool"}), "mlx bool")
 
 
 class Compare(unittest.TestCase):
