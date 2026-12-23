@@ -1367,7 +1367,7 @@ test "gpu: #667 qs_elem_slice1 unary (bf16, f16, i32, u32) contiguous + strided 
                 const x = qs.bf16ToF32(bf_bits[src_idx]);
                 const ref_f: f32 = switch (uop) {
                     .abs => @abs(x),
-                    .sign => if (std.math.isNan(x)) std.math.nan(f32) else if (x > 0.0) 1.0 else if (x < 0.0) -1.0 else 0.0,
+                    .sign => if (x > 0.0) 1.0 else if (x < 0.0) -1.0 else 0.0,
                     .neg => -x,
                     .sq => x * x,
                     .flr => @floor(x),
@@ -1416,7 +1416,7 @@ test "gpu: #667 qs_elem_slice1 unary (bf16, f16, i32, u32) contiguous + strided 
                 const x: f32 = @floatCast(f16_host[src_idx]);
                 const ref_f: f32 = switch (uop) {
                     .abs => @abs(x),
-                    .sign => if (std.math.isNan(x)) std.math.nan(f32) else if (x > 0.0) 1.0 else if (x < 0.0) -1.0 else 0.0,
+                    .sign => if (x > 0.0) 1.0 else if (x < 0.0) -1.0 else 0.0,
                     .neg => -x,
                     .sq => x * x,
                     .flr => @floor(x),
