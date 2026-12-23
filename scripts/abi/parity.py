@@ -119,6 +119,7 @@ FORMS = {
     'cumprod_axis': (1, (2, 3), tuple(range(9))), 'cumprod': (1, ANY, tuple(range(5))),
     'cumprod_refusals': (1, (3, 3), None),
     'cumprod_near1': (1, (2, 3), (0, 1, 2)), 'cum_u64': (1, (2, 2), tuple(range(6))),
+    'scan': (1, ANY, 'int'), 'scan_special': (1, (1, 1), (0, 1, 2, 3, 4)), 'scan_refusals': (1, (3, 3), None),
     'f64_binary': (2, (2, 2), tuple(range(7))), 'f64_binary_bcast': (2, (2, 2), None),
     'f64_binary_mixed': (2, (2, 2), (0, 1)), 'f64_binary_special': (0, (1, 1), (0, 1, 2)),
     'f64_negative': (1, (2, 2), None), 'f64_linspace': (0, (1, 1), (0, 1, 2)),
@@ -524,12 +525,12 @@ _VIEW_MARKERS = (
 _COMPUTE_MARKERS = (
     'encode', 'ext.ops.', 'allocOutputBox', 'castBox', 'quantAdmit',
     'mlx_sort_', 'mlx_concatenate_', 'mlx_sum_', 'mlx_mean_', 'mlx_logsumexp',
-    'mlx_cumprod_', 'mlx_softmax_', 'mlx_take_', 'mlx_gather', 'mlx_maximum',
+    'mlx_cumprod_', 'mlx_cummin_', 'mlx_logcumsumexp_', 'mlx_softmax_', 'mlx_take_', 'mlx_gather', 'mlx_maximum',
     'mlx_minimum', 'mlx_fast_', 'mlx_random_', 'mlx_matmul', 'mlx_addmm',
     'mlx_topk', 'mlx_clip', 'mlx_median', 'mlx_repeat', 'mlx_tile',
     'mlx_scatter', 'mlx_put_along', 'mlx_where', 'mlx_block_masked',
     'mlx_quantized_matmul', 'mlx_dequantize', 'mlx_quantize', 'mlx_conv1d',
-    'mlx_segmented_mm', 'mlx_qqmm', 'mlx_cumsum', 'mlx_cummax', 'mlx_arg',
+    'mlx_segmented_mm', 'mlx_qqmm', 'mlx_cumsum', 'mlx_cummax', 'runScan(', 'mlx_arg',
     'mlx_multiply(', 'mlx_roll_axes(',
     'LoadMapping',
 )

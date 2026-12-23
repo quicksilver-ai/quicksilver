@@ -115,7 +115,7 @@ pub const KernelName = struct {
         return self.buf[0..self.len :0];
     }
 
-    fn print(comptime fmt: []const u8, args: anytype) KernelName {
+    pub fn print(comptime fmt: []const u8, args: anytype) KernelName {
         var k: KernelName = .{};
         const s = std.fmt.bufPrint(k.buf[0 .. k.buf.len - 1], fmt, args) catch unreachable;
         k.len = s.len;

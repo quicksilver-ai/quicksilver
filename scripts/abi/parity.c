@@ -5549,6 +5549,126 @@ static void f_load_npy(const row *r) {
 
 #include "values.h"
 
+// Several outputs of one dtype and shape as one record with a leading axis of n.
+static void emit_stack(const char *name,mlx_array *outs,int n) {
+    size_t bytes=0;
+    const unsigned char *raw[16];
+    mlx_array dense[16];
+    assert(n<=16);
+    for(int k=0;k<n;k++) {
+        dense[k]=mlx_array_new();
+        OK(mlx_contiguous(&dense[k],outs[k],false,s));
+        OK(mlx_array_eval(dense[k]));
+        assert(mlx_array_dtype(outs[k])==mlx_array_dtype(outs[0]) && mlx_array_nbytes(outs[k])==mlx_array_nbytes(outs[0]));
+        bytes+=mlx_array_nbytes(dense[k]);
+        switch(mlx_array_dtype(dense[k])) {
+            case MLX_FLOAT32: raw[k]=(const unsigned char*)mlx_array_data_float32(dense[k]); break;
+            case MLX_FLOAT16: raw[k]=(const unsigned char*)mlx_array_data_float16(dense[k]); break;
+            case MLX_BFLOAT16: raw[k]=(const unsigned char*)mlx_array_data_bfloat16(dense[k]); break;
+            case MLX_INT32: raw[k]=(const unsigned char*)mlx_array_data_int32(dense[k]); break;
+            case MLX_UINT32: raw[k]=(const unsigned char*)mlx_array_data_uint32(dense[k]); break;
+            case MLX_INT16: raw[k]=(const unsigned char*)mlx_array_data_int16(dense[k]); break;
+            case MLX_UINT16: raw[k]=(const unsigned char*)mlx_array_data_uint16(dense[k]); break;
+            case MLX_INT8: raw[k]=(const unsigned char*)mlx_array_data_int8(dense[k]); break;
+            case MLX_UINT8: raw[k]=(const unsigned char*)mlx_array_data_uint8(dense[k]); break;
+            case MLX_INT64: raw[k]=(const unsigned char*)mlx_array_data_int64(dense[k]); break;
+            case MLX_UINT64: raw[k]=(const unsigned char*)mlx_array_data_uint64(dense[k]); break;
+            case MLX_BOOL: raw[k]=(const unsigned char*)mlx_array_data_bool(dense[k]); break;
+            default: exit(3);
+        }
+        if(!raw[k]) exit(4);
+    }
+    printf("%s %d,%d",name,mlx_array_dtype(outs[0]),n);
+    for(int i=0;i<(int)mlx_array_ndim(outs[0]);i++) printf(",%d",mlx_array_dim(outs[0],i));
+    printf(" %zu\n",bytes);
+    for(int k=0;k<n;k++) { fwrite(raw[k],1,mlx_array_nbytes(dense[k]),stdout); release(dense[k]); }
+}
+// Stock's layout classes of an input (0 is x itself): 1 transposed, 2 broadcast along a new axis 0,
+// 3 reversed on every axis, 4 every second element of the last axis, 5 empty, 6 without the first
+// row, 7 transposed without the first column, 8 without the last column, 9 last axis broadcast.
+static mlx_array layout_view(const row *r,mlx_array x,int view) {
+    mlx_array v=mlx_array_new(),t=mlx_array_new();
+    int n=r->rank,lo[8]={0},hi[8],step[8];
+    for(int i=0;i<n;i++) { hi[i]=r->dims[i]; step[i]=1; }
+    switch(view) {
+        case 1: OK(mlx_transpose(&v,x,s)); break;
+        case 2: { int d[8]={3}; for(int i=0;i<n;i++) d[i+1]=r->dims[i]; OK(mlx_broadcast_to(&v,x,d,(size_t)n+1,s)); break; }
+        case 3: for(int i=0;i<n;i++) { lo[i]=r->dims[i]-1; hi[i]=-r->dims[i]-1; step[i]=-1; } break;
+        case 4: step[n-1]=2; break;
+        case 5: hi[0]=0; break;
+        case 6: lo[0]=1; break;
+        case 7: OK(mlx_transpose(&t,x,s));
+                for(int i=0;i<n;i++) hi[i]=r->dims[n-1-i];
+                lo[n-1]=1;
+                OK(mlx_slice(&v,t,lo,(size_t)n,hi,(size_t)n,step,(size_t)n,s)); break;
+        case 8: hi[n-1]--; break;
+        case 9: hi[n-1]=1; OK(mlx_slice(&t,x,lo,(size_t)n,hi,(size_t)n,step,(size_t)n,s));
+                OK(mlx_broadcast_to(&v,t,r->dims,(size_t)n,s)); break;
+        default: exit(3);
+    }
+    if((view>=3 && view<=6) || view==8) OK(mlx_slice(&v,x,lo,(size_t)n,hi,(size_t)n,step,(size_t)n,s));
+    release(t);
+    return v;
+}
+static int scan_call(mlx_array *out,int op,mlx_array x,int axis,int flags,mlx_optional_dtype dt) {
+    bool rev=flags&1,incl=!(flags&2),flat=axis==9;
+    switch(op) {
+        case 0: return flat?mlx_cumsum(out,x,rev,incl,dt,s):mlx_cumsum_axis(out,x,axis,rev,incl,dt,s);
+        case 1: return flat?mlx_cumprod(out,x,rev,incl,dt,s):mlx_cumprod_axis(out,x,axis,rev,incl,dt,s);
+        case 2: return flat?mlx_cummax(out,x,rev,incl,s):mlx_cummax_axis(out,x,axis,rev,incl,s);
+        case 3: return flat?mlx_cummin(out,x,rev,incl,s):mlx_cummin_axis(out,x,axis,rev,incl,s);
+        default: return flat?mlx_logcumsumexp(out,x,rev,incl,s):mlx_logcumsumexp_axis(out,x,axis,rev,incl,s);
+    }
+}
+// param = strides*10000 + view*1000 + axis*100 + how*10 + op. axis 9 is the flat call. how 0..3 is
+// reverse + 2*exclusive, 4 stacks all four, 5 stacks them with dtype float32, 6 with bool.
+static void f_scan(const row *r) {
+    int op=r->param%10,how=r->param/10%10,axis=r->param/100%10,view=r->param/1000%10;
+    bool fl=r->dt==MLX_FLOAT32||r->dt==MLX_FLOAT16||r->dt==MLX_BFLOAT16;
+    mlx_array x=op==1&&fl?(note_input(r,r->dt),make_near_one(r)):fl?make_hashed(r):in_hashed(r,0),v=view?layout_view(r,x,view):x;
+    mlx_optional_dtype dt={0};
+    if(how>=5) dt=(mlx_optional_dtype){.value=how==5?MLX_FLOAT32:MLX_BOOL,.has_value=true};
+    if(r->param>=10000) {
+        if(scan_call(&y,op,v,axis,0,dt)) refuse(r->id,"scan"); else emit_strides(r->id,y);
+    } else if(how<4) {
+        if(scan_call(&y,op,v,axis,how,dt)) refuse(r->id,"scan");
+        else if(view==5) emit_meta(r->id,y);
+        else emit(r->id,y);
+    } else {
+        mlx_array o[4];
+        int bad=0;
+        for(int k=0;k<4;k++) { o[k]=mlx_array_new(); bad|=scan_call(&o[k],op,v,axis,k,dt); }
+        if(bad) refuse(r->id,"scan"); else emit_stack(r->id,o,4);
+        for(int k=0;k<4;k++) release(o[k]);
+    }
+    if(view) release(v);
+    release(x);
+}
+// NaN, infinities and signed zeros in every position class of a contiguous and a strided scan.
+static void f_scan_special(const row *r) {
+    mlx_array x=in_special(r,0),v=mlx_array_new(),o[8];
+    OK(mlx_reshape(&v,x,(int[]){r->dims[0]/3,3},2,s));
+    for(int k=0;k<8;k++) { o[k]=mlx_array_new(); OK(scan_call(&o[k],r->param,v,k/4,k%4,(mlx_optional_dtype){0})); }
+    emit_stack(r->id,o,8);
+    for(int k=0;k<8;k++) release(o[k]);
+    release(v);
+    release(x);
+}
+static void f_scan_refusals(const row *r) {
+    mlx_array x=in(r,0),out=mlx_array_new(),sc=mlx_array_new_float(2.5f);
+    int32_t refused[20];
+    mlx_set_error_handler(ignore_error,NULL,NULL);
+    for(int op=0;op<5;op++) {
+        refused[op*4]=scan_call(&out,op,x,3,0,(mlx_optional_dtype){0})!=0;
+        refused[op*4+1]=scan_call(&out,op,x,-4,0,(mlx_optional_dtype){0})!=0;
+        refused[op*4+2]=scan_call(&out,op,sc,0,0,(mlx_optional_dtype){0})!=0;
+        refused[op*4+3]=scan_call(&out,op,sc,9,0,(mlx_optional_dtype){0})!=0; // flattens to one element
+    }
+    mlx_set_error_handler(report_error,NULL,NULL);
+    emit_ints(r->id,refused,20);
+    release(sc); release(out); release(x);
+}
+
 // Runtime invariants on both providers: asserts only. GPU names, handles and allocation counters
 // are process-specific; the compared rows are in cases.inc.
 static void runtime_checks(void) {

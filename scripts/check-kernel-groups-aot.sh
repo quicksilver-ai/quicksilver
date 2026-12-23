@@ -776,10 +776,10 @@ if [ "$MODE" = "metal" ]; then
         # Prove the declared math_mode actually reached the Metal compile for this unit.
         verify_metal_math_mode_probe "$METAL_BIN" "metal3.2" "$KMM" "$KTAG" -I"$INC_DIR" -I"$KDIR"
         # #1190 bf16 NaN canonicalization AIR gate: fail deterministically on every Mac if any
-        # MLX-order bf16 max/min/cummax kernel re-introduces runtime float->bfloat fptrunc on NaN
+        # MLX-order bf16 max/min kernel re-introduces runtime float->bfloat fptrunc on NaN
         # (which yields 0x7FFF on pre-native-BF16 Paravirtual GPUs instead of Stock MLX's 0x7FC0).
         case "$(basename "$KSRC")" in
-            qs_elem_reduce_tile.qk.hpp|qs_ops_norm_reduce.qk.hpp)
+            qs_ops_norm_reduce.qk.hpp)
                 LL_FILE="${TMP_DIR}/${KTAG}_${KMM}.ll"
                 metal_mm_flags_for_mode "$KMM"
                 "$METAL_BIN" -std=metal3.2 -O2 "${METAL_MM_FLAGS[@]}" \
@@ -809,12 +809,9 @@ def collect_ir(root):
     return "\n".join(out)
 
 # Per-kernel AIR invariants:
-# - Reduce bf16 max/min & cummax: literal `0xR7FC0`/`32704` per max/min branch plus capped fptrunc.
+# - Reduce bf16 max/min: literal `0xR7FC0`/`32704` per max/min branch plus capped fptrunc.
 # (Binary bf16 max/min now run verbatim Stock MLX kernels in qs_mlx_binary_float.metal, #1362.)
 rules = {
-    "qs_elem_reduce_tile.qk.hpp": [
-        ("qs_cum_axis_bf16", {"qnan": 1, "max_fp": 4}),
-    ],
     "qs_ops_norm_reduce.qk.hpp": [
         ("qs_reduce_axis_small_minmax_bf16", {"qnan": 2, "max_fp": 0}),
         ("qs_reduce_axis_minmax_bf16", {"qnan": 2, "max_fp": 0}),

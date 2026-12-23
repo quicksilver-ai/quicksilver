@@ -31,6 +31,7 @@ pub const host_f64_ops = @import("host_f64_ops.zig");
 pub const stock_route = @import("stock_route.zig");
 pub const stock_binary = @import("stock_binary.zig");
 pub const stock_reduce = @import("stock_reduce.zig");
+pub const stock_scan = @import("stock_scan.zig");
 pub const order_window = @import("order_window.zig");
 
 /// The one math order of the `mlx_*` ABI (#562): everything reached from this file runs stock
@@ -8712,13 +8713,6 @@ const QsTileVec16Params = extern struct {
     in_strides_v4: [8]i64 = @splat(0),
 };
 
-const QsCumParams = extern struct {
-    outer: u32,
-    axis_len: u32,
-    inner: u32,
-    flags: u32,
-};
-
 const QsTakeAxisParams = extern struct {
     total: u32,
     outer: u32,
@@ -13754,101 +13748,80 @@ pub fn mlx_argmax(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) 
     return mlx_squeeze(res, idx, s);
 }
 
-fn runCumAxis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, is_max: bool, is_prod: bool, out_dt_opt: mlx_optional_dtype) c_int {
-    const src_raw = deviceBoxFromArr("runCumAxis", a) orelse return -1;
-    if (src_raw.storage == .empty) return failErr("[cum] the array handle is empty");
-    const src_c = ensureContiguousBox(src_raw) catch return -1;
-    defer src_c.release();
-    const nd: usize = src_c.meta().ndim;
-    const ax = normAxis(axis, nd) orelse return failErr("[cum] axis out of bounds");
-    const oai = computeOuterAxisInner(src_c.meta().shapeSlice(), ax);
+/// The `data_size` elements behind a contiguous array, as one dense 1-D view.
+fn flatDataView(src: *ArrayBox) ext.Error!*ArrayBox {
+    var l: TensorLayout = .{
+        .ndim = 1,
+        .shape = @splat(0),
+        .strides = @splat(0),
+        .data_size = src.data_size,
+        .flags = .{ .contiguous = true, .row_contiguous = true, .col_contiguous = true },
+    };
+    l.shape[0] = std.math.cast(i32, src.data_size) orelse return ext.Error.InvalidShape;
+    l.strides[0] = 1;
+    return (try makeLogicalView(src.toLogical(), l)).raw();
+}
 
-    const cast_dt: ext.DType = if (out_dt_opt.has_value) (toQsDType(out_dt_opt.value) catch return -1) else src_c.meta().dtype;
-    // Stock ops.cpp cumsum: `auto x = dtype ? astype(a, *dtype) : a; auto out_type = x.dtype() == bool_ ? int32 : x.dtype();`
-    const target_dt: ext.DType = if (!is_max and !is_prod and cast_dt == .bool_) .int32 else cast_dt;
-    if (oai.outer * oai.inner == 0 or oai.axis_len == 0) {
-        const out_empty = allocOutputBox(src_c.meta().shapeSlice(), target_dt) catch return -1;
-        assignResult(res, out_empty);
+/// Stock `astype` keeps a contiguous input's strides and flags (`CopyType::Vector`,
+/// mlx/backend/gpu/primitives.cpp `AsType::eval_gpu`); `castBox` always gives row-major output.
+/// The strides decide which kernel stock picks next.
+fn astypeKeepLayout(src: *ArrayBox, dt: ext.DType) ext.Error!*ArrayBox {
+    if (src.meta().dtype == dt or !src.layout_flags.contiguous or src.layout_flags.row_contiguous) return castBox(src, dt);
+    const flat = try flatDataView(src);
+    defer flat.release();
+    const cast = try castBox(flat, dt);
+    defer cast.release();
+    return (try makeLogicalView(cast.toLogical(), src.layout())).raw();
+}
+
+/// `Scan` (mlx/ops.cpp:4426-4576, mlx/backend/metal/scan.cpp). `dtype` is stock's astype before the scan.
+fn runScan(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, op: stock_scan.ReduceType, dtype: mlx_optional_dtype) c_int {
+    const src = deviceBoxFromArr(op_name, a) orelse return -1;
+    if (src.storage == .empty) return failErr("[" ++ op_name ++ "] the array handle is empty");
+    const ax = normAxis(axis, src.meta().ndim) orelse return failErr("[" ++ op_name ++ "] Axis is out of bounds for the array.");
+    var in_dt = src.meta().dtype;
+    if (op == .logaddexp) {
+        if (!isFloatDType(in_dt)) in_dt = .float32;
+    } else if (dtype.has_value) {
+        in_dt = toQsDType(dtype.value) catch return failErr("[" ++ op_name ++ "] unsupported dtype");
+    }
+    const out_dt: ext.DType = if (op == .sum and in_dt == .bool_) .int32 else in_dt;
+    if (src.meta().elemCount() == 0) {
+        assignResult(res, allocOutputBox(src.meta().shapeSlice(), out_dt) catch |e| return failErr(@errorName(e)));
         return 0;
     }
+    const x = astypeKeepLayout(src, in_dt) catch |e| return failErr(@errorName(e));
+    defer x.release();
+    // `Scan::eval_gpu` (scan.cpp:122-145): only a gapless input whose axis is not broadcast is scanned in place.
+    const in = if (x.layout_flags.contiguous and x.meta().strides[ax] != 0) blk: {
+        x.retain();
+        break :blk x;
+    } else copyBoxContiguous(x) catch |e| return failErr(@errorName(e));
+    defer in.release();
 
-    const src_t = if (src_c.meta().dtype != cast_dt) (castBox(src_c, cast_dt) catch return -1) else blk: {
-        src_c.retain();
-        break :blk src_c;
-    };
-    defer src_t.release();
-
-    const work_dt: ext.DType = switch (target_dt) {
-        .bfloat16 => .bfloat16,
-        .float32 => .float32,
-        .float16 => if (is_prod) .float16 else .float32,
-        .int32, .uint32, .bool_, .int8, .uint8, .int16, .uint16 => .int32,
-        .int64 => .int64,
-        .uint64 => .uint64,
-    };
-    const src = if (src_t.meta().dtype != work_dt) (castBox(src_t, work_dt) catch return -1) else blk: {
-        src_t.retain();
-        break :blk src_t;
-    };
-    defer src.release();
-
-    const fn_name: [:0]const u8 = switch (work_dt) {
-        .bfloat16 => "qs_cum_axis_bf16",
-        .float32 => "qs_cum_axis_f32",
-        .float16 => "qs_cum_axis_f16",
-        .int32 => "qs_cum_axis_i32",
-        .int64, .uint64 => "qs_cum_axis_u64",
-        else => unreachable,
-    };
-    var flags: u32 = 0;
-    if (reverse) flags |= 1;
-    if (inclusive) flags |= 2;
-    if (is_max) flags |= 4;
-    if (is_prod) flags |= 8;
-    if (target_dt == .int64) flags |= 16;
-    const params: QsCumParams = .{ .outer = oai.outer, .axis_len = oai.axis_len, .inner = oai.inner, .flags = flags };
-    const is_float_prod = is_prod and (work_dt == .float32 or work_dt == .bfloat16 or work_dt == .float16);
-    const grid_x: u32 = if (is_float_prod and oai.inner == 1) oai.outer else oai.outer * oai.inner;
-    const tg_x: u32 = if (is_float_prod) blk_tg: {
-        if (oai.inner == 1) {
-            const sz: u32 = oai.axis_len;
-            const raw: u32 = if (sz <= 4096)
-                ((sz + 127) / 128) * 32
-            else if (sz <= 8192)
-                ((sz / 2 + 127) / 128) * 32
-            else
-                1024;
-            break :blk_tg @min(@max(raw, 32), 1024);
-        } else {
-            break :blk_tg 32;
-        }
-    } else 256;
-
+    const m = in.meta();
+    const dec = stock_scan.decideScan(op, in_dt, out_dt, m.shapeSlice(), m.stridesSlice(), in.data_size, ax, reverse, inclusive) catch |e| return failErr(@errorName(e));
     const Runner = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, p: QsCumParams, nm: [:0]const u8, gx: u32, tx: u32) ext.Error!void {
-            const pso = try getElemPso(ctx.dev, &ctx.pipelines, nm);
-            enc.setPipeline(pso);
-            try enc.setTensorReadOnly(st, 0);
-            try enc.setTensor(outs[0].outputTensor(), 1);
-            try enc.setValue(QsCumParams, &p, 2);
-            const max_tx = pso.max_tg_threads & ~@as(u32, 31);
-            const eff_tx = if (max_tx > 0) @min(tx, max_tx) else tx;
-            try enc.dispatchThreadgroups(.{ gx, 1, 1 }, .{ eff_tx, 1, 1 });
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, it: ext.Tensor, d: *const stock_scan.ScanDecision) ext.Error!void {
+            return stock_scan.encodeScan(ctx, enc, d, it, outs[0].outputTensor());
         }
     };
-    const out = encodeOpAlloc1(&.{src}, .{ .dims = src.meta().shapeSlice(), .dt = work_dt }, Runner.run, .{ (src.gpuTensor() catch return -1), params, fn_name, grid_x, tg_x }) catch return -1;
-    defer out.release();
-    if (work_dt != target_dt) {
-        const casted = castBox(out, target_dt) catch return -1;
-        assignResult(res, casted);
+    const in_t = in.gpuTensor() catch |e| return failErr(@errorName(e));
+    const flat_dims = [1]i32{std.math.cast(i32, in.data_size) orelse return failErr("[" ++ op_name ++ "] array too large")};
+    const dims: []const i32 = if (in.layout_flags.row_contiguous) m.shapeSlice() else &flat_dims;
+    const out = encodeOpAlloc1(&.{in}, .{ .dims = dims, .dt = out_dt }, Runner.run, .{ in_t, &dec }) catch |e| return failErr(@errorName(e));
+    if (in.layout_flags.row_contiguous) {
+        assignResult(res, out);
         return 0;
     }
-    assignRetained(res, out);
+    // The output keeps the input's strides, data size and flags (scan.cpp:135-139).
+    defer out.release();
+    assignLogicalResult(res, makeLogicalView(out.toLogical(), in.layout()) catch |e| return failErr(@errorName(e)));
     return 0;
 }
 
 pub fn mlx_cumsum_axis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, dtype: mlx_optional_dtype, _: mlx_stream) callconv(.c) c_int {
-    return runCumAxis(res, a, axis, reverse, inclusive, false, false, dtype);
+    return runScan("cumsum", res, a, axis, reverse, inclusive, .sum, dtype);
 }
 
 pub fn mlx_cumsum(res: *mlx_array, a: mlx_array, reverse: bool, inclusive: bool, dtype: mlx_optional_dtype, s: mlx_stream) callconv(.c) c_int {
@@ -13859,7 +13832,7 @@ pub fn mlx_cumsum(res: *mlx_array, a: mlx_array, reverse: bool, inclusive: bool,
 }
 
 pub fn mlx_cumprod_axis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, dtype: mlx_optional_dtype, _: mlx_stream) callconv(.c) c_int {
-    return runCumAxis(res, a, axis, reverse, inclusive, false, true, dtype);
+    return runScan("cumprod", res, a, axis, reverse, inclusive, .prod, dtype);
 }
 
 pub fn mlx_cumprod(res: *mlx_array, a: mlx_array, reverse: bool, inclusive: bool, dtype: mlx_optional_dtype, s: mlx_stream) callconv(.c) c_int {
@@ -13870,7 +13843,36 @@ pub fn mlx_cumprod(res: *mlx_array, a: mlx_array, reverse: bool, inclusive: bool
 }
 
 pub fn mlx_cummax_axis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, _: mlx_stream) callconv(.c) c_int {
-    return runCumAxis(res, a, axis, reverse, inclusive, true, false, mlx_optional_dtype.none());
+    return runScan("cummax", res, a, axis, reverse, inclusive, .max, mlx_optional_dtype.none());
+}
+
+pub fn mlx_cummax(res: *mlx_array, a: mlx_array, reverse: bool, inclusive: bool, s: mlx_stream) callconv(.c) c_int {
+    var flat = mlx_array_new();
+    defer _ = mlx_array_free(flat);
+    if (mlx_flatten(&flat, a, 0, -1, s) != 0) return -1;
+    return mlx_cummax_axis(res, flat, 0, reverse, inclusive, s);
+}
+
+pub fn mlx_cummin_axis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, _: mlx_stream) callconv(.c) c_int {
+    return runScan("cummin", res, a, axis, reverse, inclusive, .min, mlx_optional_dtype.none());
+}
+
+pub fn mlx_cummin(res: *mlx_array, a: mlx_array, reverse: bool, inclusive: bool, s: mlx_stream) callconv(.c) c_int {
+    var flat = mlx_array_new();
+    defer _ = mlx_array_free(flat);
+    if (mlx_flatten(&flat, a, 0, -1, s) != 0) return -1;
+    return mlx_cummin_axis(res, flat, 0, reverse, inclusive, s);
+}
+
+pub fn mlx_logcumsumexp_axis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, _: mlx_stream) callconv(.c) c_int {
+    return runScan("logcumsumexp", res, a, axis, reverse, inclusive, .logaddexp, mlx_optional_dtype.none());
+}
+
+pub fn mlx_logcumsumexp(res: *mlx_array, a: mlx_array, reverse: bool, inclusive: bool, s: mlx_stream) callconv(.c) c_int {
+    var flat = mlx_array_new();
+    defer _ = mlx_array_free(flat);
+    if (mlx_flatten(&flat, a, 0, -1, s) != 0) return -1;
+    return mlx_logcumsumexp_axis(res, flat, 0, reverse, inclusive, s);
 }
 
 // ── Gather / Scatter Axis Ops (`take`, `take_along`, `put_along`, `scatter_add`) ─

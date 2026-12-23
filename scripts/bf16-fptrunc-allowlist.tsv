@@ -28,7 +28,6 @@ qs_elem_index_sort_quant.qk.hpp	qs_qmm_affine_gen_bf16	stock_converts	affine_qmm
 qs_elem_index_sort_quant.qk.hpp	qs_quantize_affine_bf16	stock_converts	affine_quantize_bfloat16_t_gs_64_b_4_hgs_0
 qs_elem_index_sort_quant.qk.hpp	qs_threefry_gen	to_be_replaced	#1362
 qs_elem_nn_sdpa.qk.hpp	*	stock_converts	layer_normbfloat16
-qs_elem_reduce_tile.qk.hpp	qs_cum_axis_bf16	to_be_replaced	#1362
 qs_elem_unary_binary.qk.hpp	qs_cast_any	to_be_replaced	#1362
 qs_llm_core.qk.hpp	*	native_only	-
 qs_llm_transcendental.qk.hpp	*	native_only	-
