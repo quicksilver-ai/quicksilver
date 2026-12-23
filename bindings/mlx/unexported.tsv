@@ -16,10 +16,8 @@ mlx_cummax	cummax
 mlx_cummin	cummin
 mlx_cummin_axis	cummin
 mlx_disable_compile	src/compile.cpp
-mlx_divmod	divmod
 mlx_einsum	einsum
 mlx_enable_compile	src/compile.cpp
-mlx_fast_cross_entropy	fast::cross_entropy
 mlx_fft_fftfreq	src/overloads.cpp
 mlx_fft_fftn	fft::fftn
 mlx_fft_fftshift	fft::fftshift
@@ -64,14 +62,7 @@ mlx_metal_start_capture	metal::start_capture
 mlx_metal_stop_capture	metal::stop_capture
 mlx_number_of_elements	number_of_elements
 mlx_pad_symmetric	pad
-mlx_random_bernoulli	random::bernoulli
-mlx_random_gumbel	random::gumbel
-mlx_random_laplace	random::laplace
 mlx_random_multivariate_normal	random::multivariate_normal
-mlx_random_permutation	random::permutation
-mlx_random_permutation_arange	random::permutation
-mlx_random_truncated_normal	random::truncated_normal
-mlx_searchsorted	searchsorted
 mlx_slice_dynamic	slice
 mlx_stack	stack
 mlx_tensordot	tensordot

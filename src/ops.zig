@@ -9166,17 +9166,6 @@ pub fn logsumexpLastDim(
     src: Tensor,
     dst: Tensor,
 ) Error!void {
-    return logsumexpLastDimWithCaller(dev, cache, enc, src, dst, .native);
-}
-
-fn logsumexpLastDimWithCaller(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    src: Tensor,
-    dst: Tensor,
-    caller: MathCaller,
-) Error!void {
     const r = try logsumexpLastDimRoute(dev, src, dst);
     const facts: op_contract.Facts(LogsumexpLastDimArg) = .init(.{
         .src = src.facts(),
@@ -9193,7 +9182,7 @@ fn logsumexpLastDimWithCaller(
         .looped_bf16 => "qs_logsumexp_looped_bf16",
         .looped_f16 => "qs_logsumexp_looped_f16",
     };
-    var pso = try getGroupOpsNormReducePso(dev, cache, fn_name, caller);
+    var pso = try getGroupOpsNormReducePso(dev, cache, fn_name, .native);
     var tg_x: u32 = mlxThreadgroupThreads(pso, active_v.dims.axis_size, 4, LOGSUMEXP_LOOPED_LIMIT, 32, MLX_LOCAL_REDUCE_MAX_THREADS);
     if (active_v.dims.axis_size > tg_x * 4) {
         const looped_route: LogsumexpLastDimRoute = switch (active_v.route) {
@@ -9209,7 +9198,7 @@ fn logsumexpLastDimWithCaller(
                 .looped_f16 => "qs_logsumexp_looped_f16",
                 else => unreachable,
             };
-            pso = try getGroupOpsNormReducePso(dev, cache, looped_fn, caller);
+            pso = try getGroupOpsNormReducePso(dev, cache, looped_fn, .native);
             tg_x = mlxThreadgroupThreads(pso, active_v.dims.axis_size, 4, 0, 32, MLX_LOCAL_REDUCE_MAX_THREADS);
         }
     }
@@ -10598,15 +10587,6 @@ pub const mlx_abi = struct {
         order: MathOrder,
     ) Error!void {
         return ropeDynamicWithCaller(dev, cache, enc, x, offsets, out, dims, traditional, base, scale, order, .mlx_abi);
-    }
-    pub fn logsumexpLastDim(
-        dev: Device,
-        cache: *PipelineCache,
-        enc: *Encoder,
-        src: Tensor,
-        dst: Tensor,
-    ) Error!void {
-        return logsumexpLastDimWithCaller(dev, cache, enc, src, dst, .mlx_abi);
     }
     pub fn argmaxAxisWithScratch(
         dev: Device,

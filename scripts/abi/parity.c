@@ -380,6 +380,131 @@ static void f_where(const row *r) {
     RUN(mlx_where(&y,mask,x,b,s));
     release(mask); release(x); release(b);
 }
+// 1 to 97, not in order: exact in every numeric dtype and never 0.
+static float divisor_value(size_t i,int seed) { return (float)((i*(size_t)seed+11)%97+1); }
+// Any bit pattern of any dtype (bool: 0 or 1): an op that only moves elements must keep them all.
+// With raw_ramp, the ramp instead: values an arithmetic op can take.
+static bool raw_ramp;
+static mlx_array make_raw(mlx_dtype dt,const int *dims,int rank,int seed) {
+    if(raw_ramp) return make_with(dt,dims,rank,seed,divisor_value);
+    size_t n=1,w=mlx_dtype_size(dt);
+    for(int i=0;i<rank;i++) n*=(size_t)dims[i];
+    unsigned char *data=malloc(n*w+1);
+    uint64_t h=(uint64_t)(uint32_t)seed*0x9e3779b97f4a7c15ull+1;
+    for(size_t i=0;i<n*w;i++) {
+        h^=h<<13; h^=h>>7; h^=h<<17;
+        data[i]=dt==MLX_BOOL ? (h>>11)&1 : (unsigned char)(h>>11);
+    }
+    mlx_array a=mlx_array_new_data(data,dims,rank,dt);
+    free(data);
+    return a;
+}
+// base[..., ::-1] as a view with stride -1; quicksilver's mlx_slice copies for a negative step.
+static int reverse_last(mlx_array *v,mlx_array base,const int *dims,int rank) {
+    int64_t st[6],step=1;
+    for(int i=rank-1;i>=0;i--) { st[i]=step; step*=dims[i]; }
+    st[rank-1]=-1;
+    return mlx_as_strided(v,base,dims,(size_t)rank,st,(size_t)rank,(size_t)dims[rank-1]-1,s);
+}
+// The operand layouts stock's elementwise kernels are chosen by, each giving a view of shape dims.
+enum operand_layout { DENSE, SCALAR, TRANSPOSED, REVERSED, STEP2, OFFSET1, BCAST_FIRST, BCAST_SECOND, BCAST_LAST };
+static mlx_array make_operand(mlx_dtype dt,const int *dims,int rank,int seed,enum operand_layout layout) {
+    int d[6],lo[6]={0},hi[6],st[6],n=rank-1;
+    memcpy(d,dims,sizeof(int)*(size_t)rank);
+    for(int i=0;i<rank;i++) { hi[i]=dims[i]; st[i]=1; }
+    mlx_array base,v=mlx_array_new();
+    switch(layout) {
+        case DENSE: release(v); return make_raw(dt,dims,rank,seed);
+        case SCALAR: release(v); return make_raw(dt,dims,0,seed);
+        case TRANSPOSED:
+            for(int i=0;i<rank;i++) d[i]=dims[n-i];
+            base=make_raw(dt,d,rank,seed);
+            OK(mlx_transpose(&v,base,s));
+            break;
+        case REVERSED:
+            base=make_raw(dt,dims,rank,seed);
+            OK(reverse_last(&v,base,dims,rank));
+            break;
+        case STEP2: case OFFSET1:
+            d[n]=layout==STEP2 ? 2*dims[n] : dims[n]+1;
+            base=make_raw(dt,d,rank,seed);
+            lo[n]=layout==OFFSET1; hi[n]=d[n]; st[n]=layout==STEP2 ? 2 : 1;
+            OK(mlx_slice(&v,base,lo,(size_t)rank,hi,(size_t)rank,st,(size_t)rank,s));
+            break;
+        default: // a size-1 dim, which the op broadcasts
+            release(v);
+            d[layout==BCAST_FIRST ? 0 : layout==BCAST_SECOND ? 1 : n]=1;
+            return make_raw(dt,d,rank,seed);
+    }
+    release(base);
+    return v;
+}
+static void emit_strides(const char *name,mlx_array out);
+// The layouts of (condition, x, y), one per branch of stock's choice (ternary.h get_ternary_op_type).
+static const enum operand_layout where_layouts[][3]={
+    {DENSE,DENSE,DENSE}, {SCALAR,SCALAR,SCALAR}, {DENSE,SCALAR,DENSE}, {DENSE,DENSE,SCALAR},
+    {DENSE,SCALAR,SCALAR}, {SCALAR,DENSE,DENSE}, {TRANSPOSED,TRANSPOSED,TRANSPOSED},
+    {DENSE,TRANSPOSED,DENSE}, {REVERSED,REVERSED,REVERSED}, {STEP2,DENSE,OFFSET1},
+    {BCAST_FIRST,BCAST_SECOND,BCAST_LAST}, {TRANSPOSED,SCALAR,TRANSPOSED}, {OFFSET1,OFFSET1,OFFSET1}};
+
+// param: a row of where_layouts; + 20 broadcasts all three to the row's shape first; + 40 takes a
+// uint8 condition and an int32 y, so stock casts both.
+static mlx_array where_operands(const row *r,mlx_array v[3]) {
+    const enum operand_layout *l=where_layouts[r->param%20];
+    bool cast=r->param>=40;
+    note_input(r,r->dt);
+    mlx_dtype dts[3]={cast ? MLX_UINT8 : MLX_BOOL,r->dt,cast ? MLX_INT32 : r->dt};
+    for(int k=0;k<3;k++) {
+        v[k]=make_operand(dts[k],r->dims,r->rank,r->seeds[0]+k,l[k]);
+        if(r->param/20==1) OK(mlx_broadcast_to(&v[k],v[k],r->dims,(size_t)r->rank,s));
+    }
+    return v[0];
+}
+static void f_where_layout(const row *r) {
+    mlx_array v[3];
+    where_operands(r,v);
+    RUN(mlx_where(&y,v[0],v[1],v[2],s));
+    for(int k=0;k<3;k++) release(v[k]);
+}
+// where on transposed x and y (param 0: and a transposed condition; 1: a dense one), then the sum of
+// all elements: stock sums in memory order, so a wrong layout of where's result changes the bits.
+static void f_where_sum(const row *r) {
+    note_input(r,r->dt);
+    const int t[2]={r->dims[1],r->dims[0]};
+    mlx_array v[3],w=mlx_array_new();
+    v[0]=make_operand(MLX_BOOL,r->dims,2,r->seeds[0],r->param ? DENSE : TRANSPOSED);
+    for(int k=1;k<3;k++) {
+        mlx_array base=make_with(r->dt,t,2,r->seeds[0]+k,signed_value);
+        v[k]=mlx_array_new();
+        OK(mlx_transpose(&v[k],base,s));
+        release(base);
+    }
+    OK(mlx_where(&w,v[0],v[1],v[2],s));
+    RUN(mlx_sum(&y,w,false,s));
+    release(w);
+    for(int k=0;k<3;k++) release(v[k]);
+}
+static void f_where_strides(const row *r) {
+    mlx_array v[3];
+    where_operands(r,v);
+    OK(mlx_where(&y,v[0],v[1],v[2],s));
+    emit_strides(r->id,y);
+    for(int k=0;k<3;k++) release(v[k]);
+}
+static void ignore_error(const char *msg,void *data);
+// param 0: a size-0 dim against size 1; 1: a size-0 dim in all three; 2: shapes that do not broadcast.
+static void f_where_edge(const row *r) {
+    mlx_array c=make_raw(MLX_BOOL,(int[]){0,r->param==0 ? 1 : 3},2,1);
+    mlx_array x=make_raw(r->dt,(int[]){r->param==1 ? 0 : 1,3},2,2),b=make_raw(r->dt,(int[]){3},1,3);
+    if(r->param==2) {
+        mlx_array bad=make_raw(r->dt,(int[]){4},1,4);
+        mlx_set_error_handler(ignore_error,NULL,NULL);
+        REFUSAL(mlx_where(&y,c,x,bad,s));
+        mlx_set_error_handler(report_error,NULL,NULL);
+        release(bad);
+    } else RUN_EMPTY(mlx_where(&y,c,x,b,s));
+    release(c); release(x); release(b);
+}
 // Index forms: x is the row dtype, the indices are an int32 ramp (seeds[1]) of the same shape.
 static void take_form(const row *r,int which) {
     mlx_array x=in(r,0),i=make(MLX_INT32,r->dims,r->rank,r->seeds[1]);
@@ -550,6 +675,19 @@ static void f_arange_step(const row *r) {
                                     {3e9,1},{5e9,1}};
     double start=pairs[r->param][0],step=pairs[r->param][1];
     RUN(mlx_arange(&y,start,start+(r->dims[0]-.5)*step,step,r->dt,s));
+}
+// param 0: stop behind start; 1: an infinite step toward stop; 2: away from it; 3: every refusal.
+static void f_arange_edge(const row *r) {
+    if(r->param==3) {
+        static const double bad[][3]={{NAN,1,1},{0,NAN,1},{0,1,NAN},{INFINITY,1,1},{0,INFINITY,1},{0,1,0},{0,3e9,1}};
+        int32_t refused[8];
+        mlx_set_error_handler(ignore_error,NULL,NULL);
+        for(int i=0;i<7;i++) refused[i]=mlx_arange(&y,bad[i][0],bad[i][1],bad[i][2],MLX_FLOAT32,s)!=0;
+        refused[7]=mlx_arange(&y,0,4,1,MLX_BOOL,s)!=0;
+        mlx_set_error_handler(report_error,NULL,NULL);
+        emit_ints(r->id,refused,8);
+    } else if(r->param==1) RUN(mlx_arange(&y,2.75,-10,-INFINITY,r->dt,s));
+    else RUN_EMPTY(mlx_arange(&y,2.75,r->param ? 10 : -10,r->param ? -INFINITY : 1,MLX_FLOAT16,s));
 }
 static void f_full(const row *r) {
     mlx_array low=mlx_array_new_float(.25f);
@@ -1654,6 +1792,250 @@ static void f_random_categorical(const row *r) { categorical_form(r,0); }
 static void f_random_categorical_shape(const row *r) { categorical_form(r,1); }
 static void f_random_categorical_num_samples(const row *r) { categorical_form(r,2); }
 
+// A key that is a view. param/10: 0 step 2, 1 offset 1 (still dense), 2 the default key sequence's
+// second key. param%10: the width in bytes. No reversed key: stock's rbits computes its location in
+// 32 unsigned bits, so a negative stride reads out of bounds.
+static void f_random_bits_key(const row *r) {
+    static const uint32_t words[4]={0x12345678u,0x9abcdef0u,77u,0xdeadbeefu};
+    static const int v[2][3]={{0,4,2},{1,3,1}};
+    int k=r->param/10;
+    mlx_array base=mlx_array_new_data(words,(int[]){4},1,MLX_UINT32),key=mlx_array_new();
+    OK(mlx_random_seed(r->seeds[0]));
+    if(k<2) OK(mlx_slice(&key,base,&v[k][0],1,&v[k][1],1,&v[k][2],1,s));
+    else OK(mlx_random_bits(&y,(int[]){1},1,4,none,s));
+    RUN(mlx_random_bits(&y,r->dims,r->rank,r->param%10,k<2 ? key : none,s));
+    release(base); release(key);
+}
+static void f_random_split_default(const row *r) {
+    OK(mlx_random_seed(r->seeds[0]));
+    mlx_array a=mlx_array_new(),b=mlx_array_new(),c=mlx_array_new(),d=mlx_array_new();
+    mlx_array k=key_of(r->seeds[0]);
+    OK(mlx_random_split(&a,&b,k,s));
+    OK(mlx_random_split(&c,&d,b,s)); // a key that is itself a row of a split
+    RUN(mlx_random_uniform(&y,mlx_array_new_float(0),mlx_array_new_float(1),r->dims,r->rank,r->dt,r->param ? d : none,s));
+    release(a); release(b); release(c); release(d); release(k);
+}
+// Bounds over the last axis (d[1]) and over the rows (d[0],1); param 1 swaps them.
+static void f_random_uniform_bounds(const row *r) {
+    mlx_array key=key_of(r->seeds[0]);
+    mlx_array lo=make_with(MLX_FLOAT32,&r->dims[1],1,r->seeds[0],signed_value),hi=make_with(MLX_BFLOAT16,(int[]){r->dims[0],1},2,r->seeds[0]+1,ramp_value);
+    RUN(mlx_random_uniform(&y,r->param?hi:lo,r->param?lo:hi,r->dims,r->rank,r->dt,key,s));
+    release(key); release(lo); release(hi);
+}
+static void f_random_uniform_refusals(const row *r) {
+    mlx_array key=key_of(1),lo=mlx_array_new_float(0),hi=RAMP(MLX_FLOAT32,5,3),fkey=RAMP(MLX_FLOAT32,5,2),lkey=mlx_array_new_data((uint32_t[]){1,2,3},(int[]){3},1,MLX_UINT32),out=mlx_array_new();
+    mlx_set_error_handler(ignore_error,NULL,NULL);
+    int32_t v[10];
+    v[0]=mlx_random_uniform(&out,lo,hi,(int[]){2,4},2,MLX_FLOAT32,key,s)!=0;
+    v[1]=mlx_random_uniform(&out,lo,hi,NULL,0,MLX_FLOAT32,key,s)!=0;
+    v[2]=mlx_random_uniform(&out,lo,lo,(int[]){4},1,MLX_INT32,key,s)!=0;
+    v[3]=mlx_random_uniform(&out,lo,lo,(int[]){-1},1,MLX_FLOAT32,key,s)!=0;
+    v[4]=mlx_random_bits(&out,(int[]){4},1,3,key,s)!=0;
+    v[5]=mlx_random_bits(&out,(int[]){4},1,4,fkey,s)!=0;
+    v[6]=mlx_random_bits(&out,(int[]){4},1,4,lkey,s)!=0;
+    v[7]=mlx_random_randint(&out,lo,hi,(int[]){3},1,MLX_FLOAT16,key,s)!=0;
+    v[8]=mlx_random_categorical(&out,hi,1,key,s)!=0;
+    v[9]=mlx_random_categorical_shape(&out,hi,0,NULL,0,key,s)!=0;
+    mlx_set_error_handler(report_error,NULL,NULL);
+    emit_ints(r->id,v,10);
+    release(key); release(lo); release(hi); release(fkey); release(lkey); release(out);
+}
+// param: 0 scalar bounds [-5, 200); 1 int64 bounds past 2^24, where float32 is inexact; 2 a low per
+// column; 3 high <= low; 4 an empty output.
+static void f_random_randint_bounds(const row *r) {
+    mlx_array key=key_of(r->seeds[0]),low,high;
+    int cols=r->dims[r->rank-1];
+    if(r->param==1) {
+        low=mlx_array_new_data((int64_t[]){16777217},NULL,0,MLX_INT64);
+        high=mlx_array_new_data((int64_t[]){16777300},NULL,0,MLX_INT64);
+    } else if(r->param==2) { low=make(MLX_INT32,&cols,1,r->seeds[0]); high=mlx_array_new_int(9); }
+    else if(r->param==3) { low=mlx_array_new_int(7); high=mlx_array_new_int(7); }
+    else { low=mlx_array_new_int(-5); high=mlx_array_new_int(200); }
+    if(r->param==4) RUN_EMPTY(mlx_random_randint(&y,low,high,(int[]){0,3},2,MLX_INT32,key,s));
+    else RUN(mlx_random_randint(&y,low,high,r->dims,r->rank,r->dt,key,s));
+    release(key); release(low); release(high);
+}
+// param: 0 p=.3, 1 p per column, 2 p=1, 3 p=0, 4 the refusals.
+static void f_random_bernoulli(const row *r) {
+    note_input(r,r->dt);
+    mlx_array key=key_of(r->seeds[0]),p;
+    if(r->param==1) p=make_with(r->dt,&r->dims[1],1,r->seeds[0],ramp_value);
+    else { static const float v[]={.3f,0,1,0,.5f}; p=make_float_bits(r->dt,NULL,0,&v[r->param],1); }
+    if(r->param==4) {
+        mlx_array ip=mlx_array_new_int(1),wide=make(r->dt,(int[]){r->dims[1]+1},1,1);
+        mlx_set_error_handler(ignore_error,NULL,NULL);
+        int32_t v[2]={mlx_random_bernoulli(&y,ip,r->dims,2,key,s)!=0,mlx_random_bernoulli(&y,wide,r->dims,2,key,s)!=0};
+        mlx_set_error_handler(report_error,NULL,NULL);
+        emit_ints(r->id,v,2);
+        release(ip); release(wide);
+    } else RUN(mlx_random_bernoulli(&y,p,r->dims,r->rank,key,s));
+    release(key); release(p);
+}
+static void f_random_truncated_normal(const row *r) {
+    mlx_array key=key_of(r->seeds[0]),lo,hi=mlx_array_new_float(1.5f);
+    lo=r->param ? make_with(MLX_FLOAT32,&r->dims[1],1,r->seeds[0],signed_value) : mlx_array_new_float(-.75f);
+    RUN(mlx_random_truncated_normal(&y,lo,hi,r->dims,r->rank,r->dt,key,s));
+    release(key); release(lo); release(hi);
+}
+static void f_random_gumbel(const row *r) {
+    mlx_array key=key_of(r->seeds[0]);
+    RUN(mlx_random_gumbel(&y,r->dims,r->rank,r->dt,key,s));
+    release(key);
+}
+static void f_random_laplace(const row *r) {
+    mlx_array key=key_of(r->seeds[0]);
+    RUN(mlx_random_laplace(&y,r->dims,r->rank,r->dt,r->param&1 ? .3f : 0,r->param&2 ? 1.7f : 1,key,s));
+    release(key);
+}
+// param 0: permutation(n); 1: of x's rows; 2: of its columns (axis -1).
+static void f_random_permutation(const row *r) {
+    mlx_array key=key_of(r->seeds[0]);
+    if(r->param==0) RUN(mlx_random_permutation_arange(&y,r->dims[0],key,s));
+    else {
+        mlx_array x=make_raw(r->dt,r->dims,r->rank,r->seeds[0]);
+        RUN(mlx_random_permutation(&y,x,r->param==1 ? 0 : -1,key,s));
+        release(x);
+    }
+    release(key);
+}
+// Every sampling path of stock's categorical_impl. param: 0 categorical(axis -1); 1 axis 0; 2 with
+// shape (4, d0); 3 5 samples; 4 5 samples over axis 0; 5: 0 on transposed logits; + 10 puts an
+// infinite logit in each row.
+static void f_random_categorical_case(const row *r) {
+    note_input(r,r->dt);
+    size_t n=1;
+    for(int i=0;i<r->rank;i++) n*=(size_t)r->dims[i];
+    float *vals=malloc(n*sizeof(float));
+    for(size_t i=0;i<n;i++) vals[i]=(float)(hashed_bits((int)i,r->seeds[0])%513)/64.f-4.f;
+    if(r->param>=10) for(size_t i=1;i<n;i+=(size_t)r->dims[r->rank-1]) { vals[i]=INFINITY; vals[i+2]=INFINITY; }
+    bool fl=r->dt==MLX_FLOAT32||r->dt==MLX_FLOAT16||r->dt==MLX_BFLOAT16;
+    mlx_array x=fl ? make_float_bits(r->dt,r->dims,r->rank,vals,n) : make(r->dt,r->dims,r->rank,r->seeds[0]);
+    free(vals);
+    mlx_array key=key_of(r->seeds[1]);
+    switch(r->param%10) {
+        case 0: RUN(mlx_random_categorical(&y,x,-1,key,s)); break;
+        case 1: RUN(mlx_random_categorical(&y,x,0,key,s)); break;
+        case 2: RUN(mlx_random_categorical_shape(&y,x,-1,(int[]){4,r->rank>1 ? r->dims[0] : 3},2,key,s)); break;
+        case 3: RUN(mlx_random_categorical_num_samples(&y,x,-1,5,key,s)); break;
+        case 4: RUN(mlx_random_categorical_num_samples(&y,x,0,5,key,s)); break;
+        default: {
+            mlx_array t=mlx_array_new();
+            OK(mlx_transpose(&t,x,s));
+            RUN(mlx_random_categorical(&y,t,-1,key,s));
+            release(t);
+        }
+    }
+    release(x); release(key);
+}
+// searchsorted: a is sorted on the host from the row's dtype. param%10: the layout of a (0 dense,
+// 1 step 2, 2 reversed) and of the values (3 transposed, 4 0-d, 5 int32 against a's dtype, 6 empty,
+// 7 an empty a); + 10 is side "right".
+static int by_value(const void *a,const void *b) { float x=*(const float*)a,y=*(const float*)b; return (x>y)-(x<y); }
+static void f_searchsorted(const row *r) {
+    note_input(r,r->dt);
+    int n=r->dims[0],l=r->param%10,m=l==1 ? 2*n : n;
+    float *vals=malloc(sizeof(float)*(size_t)(m+1));
+    for(int i=0;i<m;i++) vals[i]=ramp_value((size_t)i,r->seeds[0])*8;
+    qsort(vals,(size_t)m,sizeof(float),by_value);
+    if(l==2) for(int i=0;i<m/2;i++) { float t=vals[i]; vals[i]=vals[m-1-i]; vals[m-1-i]=t; }
+    mlx_array f=mlx_array_new_data(vals,(int[]){l==7 ? 0 : m},1,MLX_FLOAT32),a=mlx_array_new();
+    free(vals);
+    OK(mlx_astype(&a,f,r->dt,s));
+    if(l==1) OK(mlx_slice(&a,a,(int[]){0},1,(int[]){m},1,(int[]){2},1,s));
+    if(l==2) OK(reverse_last(&a,a,&m,1));
+    mlx_array v=make(l==5 ? MLX_INT32 : r->dt,(int[]){7,l==6 ? 0 : 9},l==4 ? 0 : 2,r->seeds[1]);
+    if(l==3) OK(mlx_transpose(&v,v,s));
+    const char *side=r->param>=10 ? "right" : "left";
+    if(l==6) RUN_EMPTY(mlx_searchsorted(&y,a,v,side,s));
+    else RUN(mlx_searchsorted(&y,a,v,side,s));
+    release(f); release(a); release(v);
+}
+static void f_searchsorted_nan(const row *r) {
+    note_input(r,r->dt);
+    static const float av[6]={-INFINITY,-1,-0.f,0.f,INFINITY,NAN},vv[7]={NAN,INFINITY,-INFINITY,0.f,-0.f,-1,2};
+    mlx_array a=make_float_bits(r->dt,(int[]){6},1,av,6),v=make_float_bits(r->dt,(int[]){7},1,vv,7);
+    RUN(mlx_searchsorted(&y,a,v,r->param ? "right" : "left",s));
+    release(a); release(v);
+}
+static void f_searchsorted_refusals(const row *r) {
+    mlx_array a=RAMP(MLX_FLOAT32,3,2,2),b=RAMP(MLX_FLOAT32,3,4),c=mlx_array_new_float(1),out=mlx_array_new();
+    mlx_set_error_handler(ignore_error,NULL,NULL);
+    int32_t v[3]={mlx_searchsorted(&out,a,b,"left",s)!=0,mlx_searchsorted(&out,b,b,"middle",s)!=0,mlx_searchsorted(&out,c,b,"left",s)!=0};
+    mlx_set_error_handler(report_error,NULL,NULL);
+    emit_ints(r->id,v,3);
+    release(a); release(b); release(c); release(out);
+}
+// divmod. param%20: the layouts of (a, b), one per branch of stock's choice; + 20 emits the second
+// output, + 40 the strides of the first. b has no zero: Metal does not define x / 0 for integers.
+static const enum operand_layout divmod_layouts[][2]={
+    {DENSE,DENSE}, {SCALAR,SCALAR}, {SCALAR,DENSE}, {DENSE,SCALAR}, {TRANSPOSED,TRANSPOSED}, {TRANSPOSED,DENSE},
+    {REVERSED,REVERSED}, {STEP2,OFFSET1}, {BCAST_FIRST,BCAST_LAST}, {SCALAR,TRANSPOSED}, {BCAST_SECOND,BCAST_LAST}};
+static void f_divmod(const row *r) {
+    note_input(r,r->dt);
+    const enum operand_layout *l=divmod_layouts[r->param%20];
+    mlx_array a,b;
+    raw_ramp=true;
+    a=make_operand(r->dt,r->dims,r->rank,r->seeds[0],l[0]);
+    b=make_operand(r->dt,r->dims,r->rank,r->seeds[1],l[1]);
+    raw_ramp=false;
+    if(l[0]==SCALAR && l[1]==SCALAR) { OK(mlx_broadcast_to(&a,a,r->dims,r->rank,s)); OK(mlx_broadcast_to(&b,b,r->dims,r->rank,s)); }
+    mlx_vector_array out=mlx_vector_array_new();
+    if(mlx_divmod(&out,a,b,s)!=0) refuse(r->id,"mlx_divmod");
+    else {
+        OK(mlx_vector_array_get(&y,out,(r->param/20)==1));
+        if(r->param>=40) emit_strides(r->id,y); else emit(r->id,y);
+    }
+    OK(mlx_vector_array_free(out));
+    release(a); release(b);
+}
+// param 0: int32 with float32 operands; 1: shapes that do not broadcast; 2: a size-0 dim.
+static void f_divmod_edge(const row *r) {
+    mlx_array a=RAMP(MLX_INT32,5,3,4),b=RAMP(MLX_FLOAT32,7,4),bad=RAMP(MLX_FLOAT32,7,5),e=mlx_array_new_data(&(int){0},(int[]){0,4},2,MLX_INT32);
+    mlx_vector_array out=mlx_vector_array_new();
+    mlx_set_error_handler(ignore_error,NULL,NULL);
+    int rc=mlx_divmod(&out,r->param==2 ? e : a,r->param==1 ? bad : b,s);
+    mlx_set_error_handler(report_error,NULL,NULL);
+    if(r->param==1) emit_ints(r->id,(int32_t[]){rc!=0},1);
+    else { OK(rc); OK(mlx_vector_array_get(&y,out,1)); if(r->param==2) emit_meta(r->id,y); else emit(r->id,y); }
+    OK(mlx_vector_array_free(out));
+    release(a); release(b); release(bad); release(e);
+}
+static void f_cross_entropy_refusals(const row *r) {
+    mlx_array l=RAMP(MLX_FLOAT32,5,3,4),t=RAMP(MLX_INT32,5,3),t2=RAMP(MLX_INT32,5,4),tf=RAMP(MLX_FLOAT32,5,3),tb=RAMP(MLX_BOOL,5,3),li=RAMP(MLX_INT32,5,3,4),z=mlx_array_new_float(1);
+    mlx_array e=mlx_array_new_data(&(float){0},(int[]){3,0},2,MLX_FLOAT32),out=mlx_array_new();
+    mlx_set_error_handler(ignore_error,NULL,NULL);
+    int32_t v[6]={mlx_fast_cross_entropy(&out,l,t2,s)!=0,mlx_fast_cross_entropy(&out,l,tf,s)!=0,mlx_fast_cross_entropy(&out,l,tb,s)!=0,
+                  mlx_fast_cross_entropy(&out,li,t,s)!=0,mlx_fast_cross_entropy(&out,z,t,s)!=0,0};
+    v[5]=mlx_fast_cross_entropy(&out,e,t,s)!=0||mlx_array_eval(out)!=0;
+    mlx_set_error_handler(report_error,NULL,NULL);
+    emit_ints(r->id,v,6);
+    release(l); release(t); release(t2); release(tf); release(tb); release(li); release(z); release(e); release(out);
+}
+// fast cross_entropy. param: 0 int32 targets; 1 negative targets; 2 uint8; 3 int64; 4 transposed
+// logits and targets; 5 broadcast rows; 6 a 1-D input.
+static void f_cross_entropy(const row *r) {
+    int p=r->param;
+    note_input(r,r->dt);
+    int nd=r->rank,cols=r->dims[nd-1],rows=nd>1 ? r->dims[0] : 1,b[2]={p==5 ? 1 : rows,cols};
+    if(p==4) { b[0]=cols; b[1]=rows; }
+    size_t n=(size_t)b[0]*(size_t)b[1];
+    float *vals=malloc(n*sizeof(float));
+    for(size_t i=0;i<n;i++) vals[i]=(float)(hashed_bits((int)i,r->seeds[0])%4001)/256.f-8.f;
+    mlx_array x=make_float_bits(r->dt,nd>1 ? b : &cols,nd,vals,n),v=mlx_array_new();
+    free(vals);
+    if(p==4) OK(mlx_transpose(&v,x,s));
+    else if(p==5) OK(mlx_broadcast_to(&v,x,r->dims,2,s));
+    else OK(mlx_array_set(&v,x));
+    int step=p==4 ? 2 : 1;
+    int64_t *t64=calloc((size_t)(rows*step),8); int32_t *t32=calloc((size_t)(rows*step),4); uint8_t *t8=calloc((size_t)(rows*step),1);
+    for(int i=0;i<rows*step;i++) { t32[i]=(i*37+3)%cols-(p==1 ? cols : 0); t64[i]=t32[i]; t8[i]=(uint8_t)(t32[i]%(cols<200 ? cols : 200)); }
+    int trank=nd-1;
+    mlx_array t=p==2 ? mlx_array_new_data(t8,&rows,trank,MLX_UINT8) : p==3 ? mlx_array_new_data(t64,&rows,trank,MLX_INT64) : mlx_array_new_data(t32,(int[]){rows*step},trank,MLX_INT32);
+    free(t64); free(t32); free(t8);
+    if(p==4) OK(mlx_slice(&t,t,(int[]){0},1,(int[]){2*rows},1,(int[]){2},1,s));
+    RUN(mlx_fast_cross_entropy(&y,v,t,s));
+    release(x); release(v); release(t);
+}
 static mlx_array expert_ids(void) { return mlx_array_new_data((int32_t[]){0,1},(int[]){2},1,MLX_INT32); }
 // a: (E,1,K) ramp seeds[0]; b: (E,K,32) ramp seeds[1].
 static void f_gather_mm(const row *r) {
@@ -4785,6 +5167,43 @@ static void f_logsumexp(const row *r) {
     mlx_array x=fl?make_hashed(r):in_hashed(r,0);
     RUN(mlx_logsumexp(&y,x,r->param!=0,s));
     release(x);
+}
+// logsumexp over the last axis (param below 20) or over axes {0, 1} (+ 20) of a rank-3 view with the
+// row's shape: one layout per branch of logsumexp.cpp's copy and output rules. + 10 emits strides.
+static void f_logsumexp_layout(const row *r) {
+    const int *d=r->dims;
+    note_input(r,r->dt);
+    bool fl=r->dt==MLX_FLOAT32||r->dt==MLX_FLOAT16||r->dt==MLX_BFLOAT16;
+    int l=r->param%10,b[3]={d[0],d[1],d[2]};
+    if(l==1) { b[0]=d[1]; b[1]=d[0]; }               // rows permuted, last axis still dense
+    if(l==2) b[0]=1;                                   // rows broadcast
+    if(l==3) { b[0]=d[2]; b[1]=d[1]; b[2]=d[0]; }      // last axis strided
+    if(l==5) b[2]=2*d[2];
+    if(l==6) b[2]=d[2]+1;
+    row q=*r;
+    memcpy(q.dims,b,sizeof b);
+    size_t n=(size_t)b[0]*(size_t)b[1]*(size_t)b[2];
+    float *vals=malloc(n*sizeof(float));
+    for(size_t i=0;i<n;i++) vals[i]=(float)(hashed_bits((int)i,r->seeds[0])%4001)/256.f-8.f;
+    mlx_array x=fl ? make_float_bits(r->dt,b,3,vals,n) : make_hashed_int(r->dt,b,3,r->seeds[0]);
+    free(vals);
+    mlx_array v=mlx_array_new();
+    const int one[3]={1,1,1};
+    switch(l) {
+        case 1: OK(mlx_transpose_axes(&v,x,(int[]){1,0,2},3,s)); break;
+        case 2: OK(mlx_broadcast_to(&v,x,d,3,s)); break;
+        case 3: OK(mlx_transpose(&v,x,s)); break;
+        case 4: OK(reverse_last(&v,x,d,3)); break;
+        case 5: OK(mlx_slice(&v,x,(int[]){0,0,0},3,b,3,(int[]){1,1,2},3,s)); break;
+        case 6: OK(mlx_slice(&v,x,(int[]){0,0,1},3,b,3,one,3,s)); break;
+        case 7: OK(mlx_slice(&v,x,(int[]){0,0,0},3,(int[]){d[0],d[1],1},3,one,3,s)); break; // one element per row
+        default: OK(mlx_array_set(&v,x));
+    }
+    int rc=r->param>=20 ? mlx_logsumexp_axes(&y,v,(int[]){0,1},2,true,s) : mlx_logsumexp_axis(&y,v,-1,true,s);
+    if(rc) refuse(r->id,"mlx_logsumexp");
+    else if(r->param%20>=10) emit_strides(r->id,y);
+    else emit(r->id,y);
+    release(v); release(x);
 }
 static void f_logsumexp_special(const row *r) {
     static const float vals[16]={

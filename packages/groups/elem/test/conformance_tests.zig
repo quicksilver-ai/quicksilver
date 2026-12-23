@@ -102,7 +102,7 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
 
     // 119 live kernels moved (5 dead/unreachable kernels deleted from legacy qs_elem_ops.metal,
     // qs_matmul_gen_{bf16,f32,f16} with #1369 and qs_elem_rope_{bf16,f32} with #1371),
-    // plus 6 arange kernels for the integer dtypes stock MLX accepts, plus 5 binary kernels for
+    // plus 5 binary kernels for
     // bool, uint8, int8, uint16 and int16 (stock computes binary ops in the output dtype), plus 6
     // integer unary kernels for uint8, int8, uint16, int16, int64 and uint64, plus 2 cumprod
     // kernels (f16, u64), 4 64-bit sort kernels for int64/uint64, the clear and claim passes of
@@ -112,8 +112,14 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
     // reduction kernels replaced by stock MLX v0.33.0 reductions (#1362, #1369), minus
     // 15 legacy copy/cast/fill/slice kernels replaced by stock MLX v0.33.0 copy.h (#1369),
     // 9 legacy bitonic/argsort kernels replaced by stock MLX v0.33.0 sort.metal (#1369), and minus
-    // 3 quantize, 2 legacy conv1d and 20 indexing kernels replaced by stock MLX v0.33.0 (#1369).
-    try std.testing.expectEqual(@as(usize, 54), total_entries);
+    // 3 quantize, 2 legacy conv1d and 20 indexing kernels replaced by stock MLX v0.33.0 (#1369), minus 4 qs_where and 5
+    // qs_arange kernels replaced by its ternary and arange kernels, and minus the random sampler and
+    // categorical kernels, composed from MLX's own as stock does (#1369).
+    try std.testing.expectEqual(@as(usize, 37), total_entries);
+    try std.testing.expect(kg_elem.sourceFor("qs_where_u8") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_arange_f32") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_threefry_gen") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_random_categorical") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_argsort_small") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_bitonic_init") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_bitonic_step_global") == null);

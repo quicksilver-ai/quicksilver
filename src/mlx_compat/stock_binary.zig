@@ -44,6 +44,8 @@ pub const BinaryOp = enum {
     nan_equal,
     logical_and,
     logical_or,
+    /// Two outputs: planned and encoded by `stock_binary_two.zig`.
+    divmod,
     arctan2,
     // Prebuilt fused compiled activations (`qs_mlx_compiled_act.metal`, #1351)
     fused_swiglu,
@@ -78,6 +80,7 @@ pub const BinaryOp = enum {
             .nan_equal => "NaNEqual",
             .logical_and => "LogicalAnd",
             .logical_or => "LogicalOr",
+            .divmod => "DivMod",
             .arctan2 => "ArcTan2",
             .fused_swiglu => "FusedSwiglu",
             .fused_geglu => "FusedGeglu",
@@ -403,6 +406,7 @@ pub fn hasStockKernel(op: BinaryOp, dt: ext.DType) bool {
         .logical_and, .logical_or => dt == .bool_,
         .bitwise_and, .bitwise_or, .bitwise_xor => !float,
         .left_shift, .right_shift => !float and dt != .bool_,
+        .divmod => false, // two outputs: `binary_two.metal`
         else => true,
     };
 }
