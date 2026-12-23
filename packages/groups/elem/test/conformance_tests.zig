@@ -104,8 +104,7 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
     // qs_matmul_gen_{bf16,f32,f16} with #1369 and qs_elem_rope_{bf16,f32} with #1371),
     // plus 5 binary kernels for
     // bool, uint8, int8, uint16 and int16 (stock computes binary ops in the output dtype), plus 6
-    // integer unary kernels for uint8, int8, uint16, int16, int64 and uint64, plus 2 cumprod
-    // kernels (f16, u64), 4 64-bit sort kernels for int64/uint64, the clear and claim passes of
+    // integer unary kernels for uint8, int8, uint16, int16, int64 and uint64, 4 64-bit sort kernels for int64/uint64, the clear and claim passes of
     // put_along_axis, 4 single-dispatch gather kernels by element width (qs_gather_{u8,u16,u32,u64}),
     // and 2 direct affine quantize kernels (qs_quantize_affine_{bf16,f16}, #1313), plus 1 native
     // bfloat sort gather kernel (qs_take_along_bf16, #1190), minus 4 legacy hand-written
@@ -114,8 +113,9 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
     // 9 legacy bitonic/argsort kernels replaced by stock MLX v0.33.0 sort.metal (#1369), and minus
     // 3 quantize, 2 legacy conv1d and 20 indexing kernels replaced by stock MLX v0.33.0 (#1369), minus 4 qs_where and 5
     // qs_arange kernels replaced by its ternary and arange kernels, and minus the random sampler and
-    // categorical kernels, composed from MLX's own as stock does (#1369).
-    try std.testing.expectEqual(@as(usize, 37), total_entries);
+    // categorical kernels, composed from MLX's own as stock does, and minus the
+    // 5 qs_cum_axis kernels replaced by its scan.metal (#1369).
+    try std.testing.expectEqual(@as(usize, 32), total_entries);
     try std.testing.expect(kg_elem.sourceFor("qs_where_u8") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_arange_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_threefry_gen") == null);
@@ -169,6 +169,7 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
     try std.testing.expect(kg_elem.sourceFor("qs_scatter_add_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_scatter_add_bf16") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_scatter_add_i32") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_cum_axis_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_ln_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_ln_f16") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_ln_bf16") == null);

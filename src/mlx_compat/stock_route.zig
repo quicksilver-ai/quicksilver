@@ -1747,7 +1747,7 @@ const SteelAccumRoute = enum { accum, accum_axpby };
 const SteelAccumDims = struct { m: i32, n: i32, split_k: u32, bias: ?AddMMBias };
 
 fn steelAccumDims(facts: *const op_contract.Facts(SteelAccumArg), d: SteelAccumDims) op_contract.Error!op_contract.Need(SteelAccumArg, SteelAccumDims) {
-    if (d.m < 1 or d.n <= 1 or d.split_k < 2) return error.InvalidShape;
+    if (d.m < 1 or d.n < 1 or d.split_k < 2) return error.InvalidShape;
     const c_elems: u64 = if (d.bias) |bias| blk: {
         const cf = facts.get(.c) orelse return error.InvalidShape;
         const single = BatchDims.one;

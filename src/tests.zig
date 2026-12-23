@@ -15547,8 +15547,9 @@ test "stock_quantize (#1369): stockQuantizeDims and stockFpQuantKernelName match
     try std.testing.expectError(qs.Error.InvalidDType, qs.mlx_mxfp.stockFpQuantKernelName(.mxfp8, .int32, false));
 }
 
-test "stock_conv1d.routeConv1d matches stock MLX 0.33.0 conv_1D_gpu dispatch rules (#1369)" {
-    const sc = qs.mlx.stock_conv1d;
+test "stock_conv.dispatch_conv_1D matches stock MLX 0.33.0 conv_1D_gpu dispatch rules (#1369)" {
+    const sc = qs.mlx.stock_conv;
+    const Route = union(enum) { one: sc.Route1D, two: sc.Route2D };
     const mk = struct {
         fn call(
             dt: sc.FloatDType,
@@ -15561,102 +15562,105 @@ test "stock_conv1d.routeConv1d matches stock MLX 0.33.0 conv_1D_gpu dispatch rul
             pad: i32,
             dil: i32,
             groups: i32,
-        ) sc.Conv1dCall {
+        ) !Route {
             const l_out: i32 = @divFloor(l_in + 2 * pad - dil * (k_w - 1) - 1, stride) + 1;
             const cpg: i64 = @divExact(c_in, groups);
-            return .{
-                .dtype = dt,
-                .n = n,
-                .l_in = l_in,
-                .c_in = c_in,
-                .c_out = c_out,
-                .k_w = k_w,
-                .l_out = l_out,
-                .stride = stride,
-                .padding = pad,
-                .dilation = dil,
-                .groups = groups,
+            const r = try sc.dispatch_conv_1D(dt, .{
+                .N = n,
+                .C = c_in,
+                .O = c_out,
+                .iS = .{l_in},
+                .wS = .{k_w},
+                .oS = .{l_out},
+                .str = .{stride},
+                .pad = .{pad},
+                .kdil = .{dil},
+                .idil = .{1},
                 .in_strides = .{ @as(i64, l_in) * c_in, c_in, 1 },
                 .wt_strides = .{ @as(i64, k_w) * cpg, cpg, 1 },
                 .out_strides = .{ @as(i64, l_out) * c_out, c_out, 1 },
-                .in_elem_count = @as(i64, n) * l_in * c_in,
-                .out_elem_count = @as(i64, n) * l_out * c_out,
+                .groups = groups,
+                .flip = false,
+            });
+            return switch (r) {
+                .as_2d => |p| .{ .two = try sc.dispatch_conv_2D(dt, p, .{ .max_buffer_length = 1 << 36, .recommended_max_working_set_size = 1 << 36 }) },
+                else => .{ .one = r },
             };
         }
     }.call;
 
     // 1. Qwen3.5 hot depthwise bf16 [1, 2051, 8192], w [8192, 4, 1], groups=8192 -> depthwise_conv_1d_bfloat16
     {
-        const r = sc.routeConv1d(mk(.bfloat16, 1, 2051, 8192, 8192, 4, 1, 0, 1, 8192));
-        try std.testing.expect(r == .depthwise_1d);
-        try std.testing.expectEqualStrings("depthwise_conv_1d_bfloat16", r.depthwise_1d.kernel_name.slice());
-        try std.testing.expectEqual([3]u32{ 8192, 2048, 1 }, r.depthwise_1d.grid);
+        const r = try mk(.bfloat16, 1, 2051, 8192, 8192, 4, 1, 0, 1, 8192);
+        try std.testing.expect(r.one == .depthwise_1d);
+        try std.testing.expectEqualStrings("depthwise_conv_1d_bfloat16", r.one.depthwise_1d.kernel_name.slice());
+        try std.testing.expectEqual([3]u32{ 8192, 2048, 1 }, r.one.depthwise_1d.grid);
     }
 
     // 2. Depthwise stride=2, K<=7, C%8==0 -> depthwise_conv_2d_float16
     {
-        const r = sc.routeConv1d(mk(.float16, 2, 16, 16, 16, 5, 2, 1, 1, 16));
-        try std.testing.expect(r == .depthwise_2d);
-        try std.testing.expectEqualStrings("depthwise_conv_2d_float16", r.depthwise_2d.kernel_name.slice());
-        try std.testing.expectEqual([3]u32{ 2, 1, 4 }, r.depthwise_2d.grid);
+        const r = try mk(.float16, 2, 16, 16, 16, 5, 2, 1, 1, 16);
+        try std.testing.expect(r.two == .depthwise_2d);
+        try std.testing.expectEqualStrings("depthwise_conv_2d_float16", r.two.depthwise_2d.kernelName().slice());
+        try std.testing.expectEqual([3]u32{ 2, 1, 4 }, try r.two.depthwise_2d.grid());
     }
 
     // 3. Implicit GEMM 2D (aligned C=16, O=32, small filter K=4) -> channel_l_filter_s
     {
-        const r = sc.routeConv1d(mk(.bfloat16, 2, 20, 16, 32, 4, 1, 1, 1, 1));
-        try std.testing.expect(r == .implicit_2d);
-        try std.testing.expectEqualStrings("implicit_gemm_conv_2d_bfloat16_bm32_bn32_bk16_wm2_wn2_channel_l_filter_s", r.implicit_2d.kernel_name.slice());
+        const r = try mk(.bfloat16, 2, 20, 16, 32, 4, 1, 1, 1, 1);
+        try std.testing.expect(r.two == .implicit);
+        try std.testing.expectEqualStrings("implicit_gemm_conv_2d_bfloat16_bm32_bn32_bk16_wm2_wn2_channel_l_filter_s", r.two.implicit.kernel_name.slice());
     }
 
     // 4. Implicit GEMM 2D grouped small channel (C=6, O=4, groups=2 => C_per_group=3, O_per_group=2) -> channel_3_filter_l
     {
-        const r = sc.routeConv1d(mk(.float32, 2, 7, 6, 4, 3, 2, 1, 2, 2));
-        try std.testing.expect(r == .implicit_2d);
-        try std.testing.expectEqualStrings("implicit_gemm_conv_2d_float32_bm32_bn8_bk16_wm4_wn1_channel_3_filter_l", r.implicit_2d.kernel_name.slice());
+        const r = try mk(.float32, 2, 7, 6, 4, 3, 2, 1, 2, 2);
+        try std.testing.expect(r.two == .implicit);
+        try std.testing.expectEqualStrings("implicit_gemm_conv_2d_float32_bm32_bn8_bk16_wm4_wn1_channel_3_filter_l", r.two.implicit.kernel_name.slice());
     }
 
     // 5. pad_in_channels_2d: groups=1, C=8, O=16, stride=1, N*L_out>=256, K>=9
     {
-        const r = sc.routeConv1d(mk(.float16, 2, 140, 8, 16, 9, 1, 4, 1, 1));
-        try std.testing.expect(r == .pad_in_channels_2d);
-        try std.testing.expectEqual(@as(i32, 8), r.pad_in_channels_2d.extra_c);
-        try std.testing.expectEqualStrings("implicit_gemm_conv_2d_float16_bm32_bn8_bk16_wm4_wn1_channel_l_filter_s", r.pad_in_channels_2d.inner.kernel_name.slice());
+        const r = try mk(.float16, 2, 140, 8, 16, 9, 1, 4, 1, 1);
+        try std.testing.expect(r.two == .pad_in_channels);
+        try std.testing.expectEqual(@as(i32, 8), r.two.pad_in_channels.extra_c);
+        try std.testing.expectEqualStrings("implicit_gemm_conv_2d_float16_bm32_bn8_bk16_wm4_wn1_channel_l_filter_s", r.two.pad_in_channels.inner.kernel_name.slice());
     }
 
     // 6. implicit_2d_general: groups=1, C=8, O=16, N*L_out>=256, K<9 (so not padded)
     {
-        const r = sc.routeConv1d(mk(.float32, 2, 140, 8, 16, 5, 1, 2, 1, 1));
-        try std.testing.expect(r == .implicit_2d_general);
-        try std.testing.expectEqual(false, r.implicit_2d_general.align_c);
-        try std.testing.expectEqualStrings("implicit_gemm_conv_2d_general_float32_bm32_bn32_bk16_wm2_wn2", r.implicit_2d_general.kernel_name.slice());
+        const r = try mk(.float32, 2, 140, 8, 16, 5, 1, 2, 1, 1);
+        try std.testing.expect(r.two == .general);
+        try std.testing.expectEqual(false, r.two.general.align_C);
+        try std.testing.expectEqualStrings("implicit_gemm_conv_2d_general_float32_bm32_bn32_bk16_wm2_wn2", r.two.general.kernel_name.slice());
     }
 
     // 7. explicit_nd2: groups=1, C=8, O=16, N*L_out<256
     {
-        const r = sc.routeConv1d(mk(.bfloat16, 2, 10, 8, 16, 3, 1, 0, 1, 1));
-        try std.testing.expect(r == .explicit_nd2);
-        try std.testing.expectEqualStrings("naive_unfold_nd_bfloat16_2", r.explicit_nd2.unfold_kernel.slice());
+        const r = try mk(.bfloat16, 2, 10, 8, 16, 3, 1, 0, 1, 1);
+        try std.testing.expect(r.two == .explicit);
+        try std.testing.expectEqualStrings("naive_unfold_nd_bfloat16_2", r.two.explicit.kernel_name.slice());
     }
 
     // 8. explicit_nd1: groups=1, unaligned C=5, O=7
     {
-        const r = sc.routeConv1d(mk(.float16, 2, 11, 5, 7, 3, 1, 1, 1, 1));
-        try std.testing.expect(r == .explicit_nd1);
-        try std.testing.expectEqualStrings("naive_unfold_nd_float16_1", r.explicit_nd1.unfold_kernel.slice());
+        const r = try mk(.float16, 2, 11, 5, 7, 3, 1, 1, 1, 1);
+        try std.testing.expect(r.one == .explicit);
+        try std.testing.expectEqualStrings("naive_unfold_nd_float16_1", r.one.explicit.kernel_name.slice());
     }
 
     // 9. explicit_group_nd1: groups=3, unaligned C_per_group=5, O_per_group=7
     {
-        const r = sc.routeConv1d(mk(.bfloat16, 2, 11, 15, 21, 3, 1, 1, 1, 3));
-        try std.testing.expect(r == .explicit_group_nd1);
-        try std.testing.expectEqualStrings("naive_unfold_transpose_nd_bfloat16_1", r.explicit_group_nd1.unfold_kernel.slice());
-        try std.testing.expectEqual(@as(i32, 3), r.explicit_group_nd1.groups);
+        const r = try mk(.bfloat16, 2, 11, 15, 21, 3, 1, 1, 1, 3);
+        try std.testing.expect(r.one == .explicit);
+        try std.testing.expectEqualStrings("naive_unfold_transpose_nd_bfloat16_1", r.one.explicit.kernel_name.slice());
+        try std.testing.expectEqual(@as(i32, 3), r.one.explicit.conv_params.groups);
     }
 
     // 10. Depthwise with padding > 0 and K > L_out falls through to dispatch_conv_2D_gpu (not depthwise_1d)
     {
-        const r = sc.routeConv1d(mk(.float32, 1, 3, 8, 8, 5, 1, 2, 1, 8));
-        try std.testing.expect(r == .depthwise_2d);
+        const r = try mk(.float32, 1, 3, 8, 8, 5, 1, 2, 1, 8);
+        try std.testing.expect(r.two == .depthwise_2d);
     }
 }
 

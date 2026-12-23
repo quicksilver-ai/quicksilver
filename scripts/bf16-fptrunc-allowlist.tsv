@@ -26,7 +26,6 @@ qs_elem_index_sort_quant.qk.hpp	qs_gather_mm_bf16	stock_converts	gemv_gather_bfl
 qs_elem_index_sort_quant.qk.hpp	qs_gather_qmm_affine_bf16	stock_converts	affine_gather_qmm_rhs_bfloat16_t_gs_64_b_4_hgs_0_t_1
 qs_elem_index_sort_quant.qk.hpp	qs_qmm_affine_gen_bf16	stock_converts	affine_qmm_t_bfloat16_t_gs_32_b_1_hgs_0_alN_0_batch_0_bm_32_bn_32
 qs_elem_nn_sdpa.qk.hpp	*	stock_converts	layer_normbfloat16
-qs_elem_reduce_tile.qk.hpp	qs_cum_axis_bf16	to_be_replaced	#1362
 qs_llm_core.qk.hpp	*	native_only	-
 qs_llm_transcendental.qk.hpp	*	native_only	-
 qs_mlx_*.metal	*	stock_converts	vv_Powerbfloat16

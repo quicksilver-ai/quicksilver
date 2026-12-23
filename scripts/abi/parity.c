@@ -7347,6 +7347,351 @@ static void f_load_npy(const row *r) {
 
 #include "values.h"
 
+// Several outputs of one dtype and shape as one record with a leading axis of n.
+static void emit_stack(const char *name,mlx_array *outs,int n) {
+    size_t bytes=0;
+    const unsigned char *raw[16];
+    mlx_array dense[16];
+    assert(n<=16);
+    for(int k=0;k<n;k++) {
+        dense[k]=mlx_array_new();
+        OK(mlx_contiguous(&dense[k],outs[k],false,s));
+        OK(mlx_array_eval(dense[k]));
+        assert(mlx_array_dtype(outs[k])==mlx_array_dtype(outs[0]) && mlx_array_nbytes(outs[k])==mlx_array_nbytes(outs[0]));
+        bytes+=mlx_array_nbytes(dense[k]);
+        switch(mlx_array_dtype(dense[k])) {
+            case MLX_FLOAT32: raw[k]=(const unsigned char*)mlx_array_data_float32(dense[k]); break;
+            case MLX_FLOAT16: raw[k]=(const unsigned char*)mlx_array_data_float16(dense[k]); break;
+            case MLX_BFLOAT16: raw[k]=(const unsigned char*)mlx_array_data_bfloat16(dense[k]); break;
+            case MLX_INT32: raw[k]=(const unsigned char*)mlx_array_data_int32(dense[k]); break;
+            case MLX_UINT32: raw[k]=(const unsigned char*)mlx_array_data_uint32(dense[k]); break;
+            case MLX_INT16: raw[k]=(const unsigned char*)mlx_array_data_int16(dense[k]); break;
+            case MLX_UINT16: raw[k]=(const unsigned char*)mlx_array_data_uint16(dense[k]); break;
+            case MLX_INT8: raw[k]=(const unsigned char*)mlx_array_data_int8(dense[k]); break;
+            case MLX_UINT8: raw[k]=(const unsigned char*)mlx_array_data_uint8(dense[k]); break;
+            case MLX_INT64: raw[k]=(const unsigned char*)mlx_array_data_int64(dense[k]); break;
+            case MLX_UINT64: raw[k]=(const unsigned char*)mlx_array_data_uint64(dense[k]); break;
+            case MLX_BOOL: raw[k]=(const unsigned char*)mlx_array_data_bool(dense[k]); break;
+            default: exit(3);
+        }
+        if(!raw[k]) exit(4);
+    }
+    printf("%s %d,%d",name,mlx_array_dtype(outs[0]),n);
+    for(int i=0;i<(int)mlx_array_ndim(outs[0]);i++) printf(",%d",mlx_array_dim(outs[0],i));
+    printf(" %zu\n",bytes);
+    for(int k=0;k<n;k++) { fwrite(raw[k],1,mlx_array_nbytes(dense[k]),stdout); release(dense[k]); }
+}
+// Stock's layout classes of an input (0 is x itself): 1 transposed, 2 broadcast along a new axis 0,
+// 3 reversed on every axis, 4 every second element of the last axis, 5 empty, 6 without the first
+// row, 7 transposed without the first column, 8 without the last column, 9 last axis broadcast.
+static mlx_array layout_view(const row *r,mlx_array x,int view) {
+    mlx_array v=mlx_array_new(),t=mlx_array_new();
+    int n=r->rank,lo[8]={0},hi[8],step[8];
+    for(int i=0;i<n;i++) { hi[i]=r->dims[i]; step[i]=1; }
+    switch(view) {
+        case 1: OK(mlx_transpose(&v,x,s)); break;
+        case 2: { int d[8]={3}; for(int i=0;i<n;i++) d[i+1]=r->dims[i]; OK(mlx_broadcast_to(&v,x,d,(size_t)n+1,s)); break; }
+        case 3: for(int i=0;i<n;i++) { lo[i]=r->dims[i]-1; hi[i]=-r->dims[i]-1; step[i]=-1; } break;
+        case 4: step[n-1]=2; break;
+        case 5: hi[0]=0; break;
+        case 6: lo[0]=1; break;
+        case 7: OK(mlx_transpose(&t,x,s));
+                for(int i=0;i<n;i++) hi[i]=r->dims[n-1-i];
+                lo[n-1]=1;
+                OK(mlx_slice(&v,t,lo,(size_t)n,hi,(size_t)n,step,(size_t)n,s)); break;
+        case 8: hi[n-1]--; break;
+        case 9: hi[n-1]=1; OK(mlx_slice(&t,x,lo,(size_t)n,hi,(size_t)n,step,(size_t)n,s));
+                OK(mlx_broadcast_to(&v,t,r->dims,(size_t)n,s)); break;
+        default: exit(3);
+    }
+    if((view>=3 && view<=6) || view==8) OK(mlx_slice(&v,x,lo,(size_t)n,hi,(size_t)n,step,(size_t)n,s));
+    release(t);
+    return v;
+}
+static int scan_call(mlx_array *out,int op,mlx_array x,int axis,int flags,mlx_optional_dtype dt) {
+    bool rev=flags&1,incl=!(flags&2),flat=axis==9;
+    switch(op) {
+        case 0: return flat?mlx_cumsum(out,x,rev,incl,dt,s):mlx_cumsum_axis(out,x,axis,rev,incl,dt,s);
+        case 1: return flat?mlx_cumprod(out,x,rev,incl,dt,s):mlx_cumprod_axis(out,x,axis,rev,incl,dt,s);
+        case 2: return flat?mlx_cummax(out,x,rev,incl,s):mlx_cummax_axis(out,x,axis,rev,incl,s);
+        case 3: return flat?mlx_cummin(out,x,rev,incl,s):mlx_cummin_axis(out,x,axis,rev,incl,s);
+        default: return flat?mlx_logcumsumexp(out,x,rev,incl,s):mlx_logcumsumexp_axis(out,x,axis,rev,incl,s);
+    }
+}
+// param = strides*10000 + view*1000 + axis*100 + how*10 + op. axis 9 is the flat call. how 0..3 is
+// reverse + 2*exclusive, 4 stacks all four, 5 stacks them with dtype float32, 6 with bool.
+static void f_scan(const row *r) {
+    int op=r->param%10,how=r->param/10%10,axis=r->param/100%10,view=r->param/1000%10;
+    bool fl=r->dt==MLX_FLOAT32||r->dt==MLX_FLOAT16||r->dt==MLX_BFLOAT16;
+    mlx_array x=op==1&&fl?(note_input(r,r->dt),make_near_one(r)):fl?make_hashed(r):in_hashed(r,0),v=view?layout_view(r,x,view):x;
+    mlx_optional_dtype dt={0};
+    if(how>=5) dt=(mlx_optional_dtype){.value=how==5?MLX_FLOAT32:MLX_BOOL,.has_value=true};
+    if(r->param>=10000) {
+        if(scan_call(&y,op,v,axis,0,dt)) refuse(r->id,"scan"); else emit_strides(r->id,y);
+    } else if(how<4) {
+        if(scan_call(&y,op,v,axis,how,dt)) refuse(r->id,"scan");
+        else if(view==5) emit_meta(r->id,y);
+        else emit(r->id,y);
+    } else {
+        mlx_array o[4];
+        int bad=0;
+        for(int k=0;k<4;k++) { o[k]=mlx_array_new(); bad|=scan_call(&o[k],op,v,axis,k,dt); }
+        if(bad) refuse(r->id,"scan"); else emit_stack(r->id,o,4);
+        for(int k=0;k<4;k++) release(o[k]);
+    }
+    if(view) release(v);
+    release(x);
+}
+// NaN, infinities and signed zeros in every position class of a contiguous and a strided scan.
+static void f_scan_special(const row *r) {
+    mlx_array x=in_special(r,0),v=mlx_array_new(),o[8];
+    OK(mlx_reshape(&v,x,(int[]){r->dims[0]/3,3},2,s));
+    for(int k=0;k<8;k++) { o[k]=mlx_array_new(); OK(scan_call(&o[k],r->param,v,k/4,k%4,(mlx_optional_dtype){0})); }
+    emit_stack(r->id,o,8);
+    for(int k=0;k<8;k++) release(o[k]);
+    release(v);
+    release(x);
+}
+static void f_scan_refusals(const row *r) {
+    mlx_array x=in(r,0),out=mlx_array_new(),sc=mlx_array_new_float(2.5f);
+    int32_t refused[20];
+    mlx_set_error_handler(ignore_error,NULL,NULL);
+    for(int op=0;op<5;op++) {
+        refused[op*4]=scan_call(&out,op,x,3,0,(mlx_optional_dtype){0})!=0;
+        refused[op*4+1]=scan_call(&out,op,x,-4,0,(mlx_optional_dtype){0})!=0;
+        refused[op*4+2]=scan_call(&out,op,sc,0,0,(mlx_optional_dtype){0})!=0;
+        refused[op*4+3]=scan_call(&out,op,sc,9,0,(mlx_optional_dtype){0})!=0; // flattens to one element
+    }
+    mlx_set_error_handler(report_error,NULL,NULL);
+    emit_ints(r->id,refused,20);
+    release(sc); release(out); release(x);
+}
+
+// Every branch of stock's convolution dispatch: kernel [O, k..., C/groups], stride, low and high
+// padding, kernel and input dilation. api 0 is mlx_conv_general, 1 mlx_convNd, 2
+// mlx_conv_transposeNd (hi is its output padding).
+static const struct { int O; int k[3],s[3],lo[3],hi[3],kd[3],id[3]; int groups,flip,api; } conv_cases[]={
+    {16,{3,3,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},16,0,1},
+    {16,{3,3,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},16,0,0},
+    {8,{5,7,0},{2,1,0},{2,3,0},{2,3,0},{1,1,0},{1,1,0},8,1,0},
+    {24,{7,7,0},{2,2,0},{3,3,0},{3,3,0},{1,1,0},{1,1,0},24,0,1},
+    {8,{9,9,0},{1,1,0},{4,4,0},{4,4,0},{1,1,0},{1,1,0},8,0,1},
+    {8,{3,3,0},{1,1,0},{2,2,0},{2,2,0},{2,2,0},{1,1,0},8,0,1},
+    {12,{3,3,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},12,0,1},
+    {16,{3,3,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},4,0,1},
+    {10,{3,3,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},2,0,1},
+    {64,{3,2,0},{1,1,0},{0,0,0},{0,0,0},{1,1,0},{1,1,0},2,0,1},
+    {32,{3,3,0},{1,1,0},{0,0,0},{0,0,0},{1,1,0},{1,1,0},2,0,1},
+    {128,{3,3,0},{2,2,0},{0,0,0},{0,0,0},{1,1,0},{1,1,0},2,1,0},
+    {6,{3,3,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},2,0,1},
+    {34,{3,3,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},2,0,1},
+    {8,{3,3,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},{2,2,0},4,0,0},
+    {8,{3,3,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},{2,3,0},8,1,0},
+    {8,{3,3,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},1,0,1},
+    {1,{3,3,0},{1,2,0},{1,0,0},{1,0,0},{1,1,0},{1,1,0},1,0,1},
+    {16,{3,3,0},{1,2,0},{1,0,0},{1,0,0},{1,1,0},{1,1,0},1,0,1},
+    {32,{3,3,0},{1,2,0},{1,0,0},{1,0,0},{1,1,0},{1,1,0},1,0,1},
+    {64,{3,3,0},{1,2,0},{1,0,0},{1,0,0},{1,1,0},{1,1,0},1,0,1},
+    {80,{3,3,0},{1,2,0},{1,0,0},{1,0,0},{1,1,0},{1,1,0},1,0,1},
+    {32,{3,4,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},1,0,0},
+    {64,{5,5,0},{1,1,0},{2,2,0},{2,2,0},{1,1,0},{1,1,0},1,0,1},
+    {16,{1,1,0},{1,1,0},{0,0,0},{0,0,0},{1,1,0},{1,1,0},1,0,1},
+    {32,{17,3,0},{1,1,0},{0,0,0},{0,0,0},{1,1,0},{1,1,0},1,0,1},
+    {32,{3,4,0},{2,3,0},{2,1,0},{2,1,0},{2,3,0},{1,1,0},1,1,0},
+    {32,{3,3,0},{1,1,0},{0,2,0},{3,1,0},{1,1,0},{1,1,0},1,0,0},
+    {128,{3,3,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},1,0,1},
+    {224,{3,3,0},{1,1,0},{1,0,0},{1,0,0},{1,1,0},{1,1,0},1,0,1},
+    {192,{3,3,0},{1,1,0},{0,1,0},{2,0,0},{1,1,0},{1,1,0},1,0,0},
+    {128,{3,3,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},1,0,0},
+    {128,{3,3,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},1,1,0},
+    {16,{3,3,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},1,0,1},
+    {32,{3,5,0},{1,1,0},{1,2,0},{1,2,0},{1,1,0},{1,1,0},1,0,1},
+    {8,{3,3,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},1,1,0},
+    {20,{3,3,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},1,0,1},
+    {72,{3,3,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},1,0,1},
+    {32,{3,3,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},{2,2,0},1,0,0},
+    {16,{4,5,0},{3,2,0},{2,3,0},{2,3,0},{2,1,0},{4,3,0},1,0,0},
+    {7,{4,5,0},{2,3,0},{2,3,0},{2,3,0},{1,2,0},{3,2,0},1,1,0},
+    {7,{3,3,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},1,0,1},
+    {17,{3,2,0},{2,1,0},{1,1,0},{1,1,0},{2,2,0},{1,1,0},1,1,0},
+    {17,{9,9,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},1,0,1},
+    {1,{3,3,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},1,0,0},
+    {1,{3,3,0},{1,1,0},{0,0,0},{0,0,0},{1,1,0},{1,1,0},1,0,1},
+    {32,{3,3,0},{1,1,0},{-2,1,0},{-1,-3,0},{1,1,0},{1,1,0},1,0,0},
+    {32,{3,3,0},{1,1,0},{-3,1,0},{-1,-4,0},{1,1,0},{2,3,0},1,0,0},
+    {4,{1,1,0},{1,1,0},{-3,0,0},{4,0,0},{1,1,0},{1,1,0},1,0,0},
+    {32,{3,3,0},{2,2,0},{1,1,0},{0,0,0},{1,1,0},{1,1,0},1,0,2},
+    {7,{3,3,0},{2,2,0},{1,1,0},{0,0,0},{1,1,0},{1,1,0},1,0,2},
+    {16,{3,3,0},{2,2,0},{1,1,0},{0,0,0},{1,1,0},{1,1,0},1,0,2},
+    {20,{4,3,0},{2,3,0},{1,0,0},{1,2,0},{1,2,0},{1,1,0},1,0,2},
+    {16,{3,3,0},{2,2,0},{1,1,0},{1,1,0},{1,1,0},{1,1,0},16,0,2},
+    {16,{3,3,0},{1,1,0},{1,1,0},{0,0,0},{1,1,0},{1,1,0},1,0,2},
+    {16,{3,3,0},{1,1,0},{1,1,0},{0,0,0},{1,1,0},{1,1,0},16,0,2},
+    {7,{3,3,3},{1,1,1},{1,1,1},{1,1,1},{1,1,1},{1,1,1},1,0,1},
+    {17,{2,3,1},{1,1,1},{1,1,1},{1,1,1},{1,1,1},{1,1,1},1,0,0},
+    {32,{3,2,3},{1,1,1},{1,1,1},{1,1,1},{1,1,1},{1,1,1},1,0,1},
+    {17,{3,2,3},{1,1,1},{1,1,1},{1,1,1},{1,1,1},{1,1,1},1,1,0},
+    {32,{3,3,3},{1,1,1},{0,1,1},{0,1,1},{1,1,1},{1,1,1},1,0,1},
+    {8,{2,3,2},{1,2,1},{0,1,2},{0,1,2},{1,1,1},{1,1,1},1,1,0},
+    {128,{3,3,3},{1,1,1},{0,1,1},{0,1,1},{1,1,1},{1,1,1},1,0,1},
+    {8,{3,3,2},{1,1,1},{0,1,1},{2,1,1},{1,1,1},{1,1,1},1,0,0},
+    {16,{3,3,3},{1,1,1},{1,1,1},{1,1,1},{1,1,1},{1,1,1},1,0,1},
+    {64,{3,3,3},{1,2,1},{1,1,1},{1,1,1},{1,1,2},{1,1,1},1,0,1},
+    {64,{3,3,3},{1,1,1},{1,1,1},{1,1,1},{1,1,1},{1,1,1},1,0,1},
+    {32,{17,2,3},{1,1,1},{0,0,0},{0,0,0},{1,1,1},{1,1,1},1,0,1},
+    {7,{3,3,3},{1,1,1},{1,1,1},{1,1,1},{1,1,1},{1,2,3},1,0,0},
+    {16,{3,2,2},{1,1,1},{1,1,1},{1,1,1},{1,1,1},{2,2,2},1,1,0},
+    {8,{2,2,2},{2,2,2},{0,0,0},{0,0,0},{1,1,1},{1,1,1},1,0,2},
+    {17,{2,2,2},{2,2,2},{0,0,0},{0,0,0},{1,1,1},{1,1,1},1,0,2},
+    {4,{2,2,2},{1,1,1},{1,1,1},{1,1,1},{1,1,1},{2,2,2},1,1,0},
+    {8,{3,3,3},{3,3,3},{1,1,1},{1,0,2},{1,1,1},{1,1,1},1,0,2},
+    {16,{3,3,3},{1,1,1},{1,1,1},{0,0,0},{1,1,1},{1,1,1},1,0,2},
+    {24,{4,0,0},{1,0,0},{1,0,0},{1,0,0},{1,0,0},{1,0,0},1,0,0},
+    {24,{4,0,0},{1,0,0},{1,0,0},{1,0,0},{1,0,0},{1,0,0},1,1,0},
+    {40,{4,0,0},{1,0,0},{0,0,0},{0,0,0},{1,0,0},{1,0,0},1,0,0},
+    {16,{9,0,0},{1,0,0},{2,0,0},{2,0,0},{1,0,0},{1,0,0},1,0,0},
+    {16,{5,0,0},{2,0,0},{1,0,0},{1,0,0},{1,0,0},{1,0,0},1,1,0},
+    {32,{5,0,0},{1,0,0},{2,0,0},{2,0,0},{1,0,0},{1,0,0},1,1,0},
+    {20,{5,0,0},{1,0,0},{2,0,0},{2,0,0},{1,0,0},{1,0,0},1,1,0},
+    {16,{9,0,0},{1,0,0},{2,0,0},{2,0,0},{1,0,0},{1,0,0},1,1,0},
+    {7,{3,0,0},{1,0,0},{1,0,0},{1,0,0},{1,0,0},{1,0,0},1,1,0},
+    {16,{3,0,0},{1,0,0},{1,0,0},{1,0,0},{1,0,0},{2,0,0},1,0,0},
+    {16,{3,0,0},{1,0,0},{1,0,0},{1,0,0},{1,0,0},{3,0,0},4,1,0},
+    {34,{3,0,0},{2,0,0},{1,0,0},{1,0,0},{1,0,0},{1,0,0},2,0,0},
+    {16,{3,0,0},{1,0,0},{-3,0,0},{1,0,0},{1,0,0},{1,0,0},1,0,0},
+    {32,{4,0,0},{2,0,0},{1,0,0},{0,0,0},{1,0,0},{1,0,0},1,0,2},
+    {7,{4,0,0},{3,0,0},{1,0,0},{2,0,0},{2,0,0},{1,0,0},1,0,2},
+    {8,{4,0,0},{2,0,0},{1,0,0},{1,0,0},{1,0,0},{1,0,0},8,0,2},
+    {8,{4,0,0},{1,0,0},{1,0,0},{0,0,0},{1,0,0},{1,0,0},8,0,2}};
+static int conv_call(mlx_array *out,mlx_array x,mlx_array w,int n,int i) {
+    const int *s_=conv_cases[i].s,*p=conv_cases[i].lo,*h=conv_cases[i].hi,*d=conv_cases[i].kd,*id=conv_cases[i].id;
+    int g=conv_cases[i].groups;
+    size_t c=(size_t)n;
+    switch(conv_cases[i].api*4+n) {
+        case 5: return mlx_conv1d(out,x,w,s_[0],p[0],d[0],g,s);
+        case 6: return mlx_conv2d(out,x,w,s_[0],s_[1],p[0],p[1],d[0],d[1],g,s);
+        case 7: return mlx_conv3d(out,x,w,s_[0],s_[1],s_[2],p[0],p[1],p[2],d[0],d[1],d[2],g,s);
+        case 9: return mlx_conv_transpose1d(out,x,w,s_[0],p[0],d[0],h[0],g,s);
+        case 10: return mlx_conv_transpose2d(out,x,w,s_[0],s_[1],p[0],p[1],d[0],d[1],h[0],h[1],g,s);
+        case 11: return mlx_conv_transpose3d(out,x,w,s_[0],s_[1],s_[2],p[0],p[1],p[2],d[0],d[1],d[2],h[0],h[1],h[2],g,s);
+        default: return mlx_conv_general(out,x,w,s_,c,p,c,h,c,d,c,id,c,g,conv_cases[i].flip,s);
+    }
+}
+// param = how*1000 + case. how 1 stores input and weight with their first two axes swapped, 2 gives
+// the weight dtype float32, 3 int32.
+static void f_conv(const row *r) {
+    int i=r->param%1000,how=r->param/1000,n=r->rank-2,wd[5];
+    wd[0]=conv_cases[i].O;
+    for(int k=0;k<n;k++) wd[k+1]=conv_cases[i].k[k];
+    wd[n+1]=r->dims[n+1]/conv_cases[i].groups;
+    mlx_array x,w;
+    if(how==1) {
+        int axes[5]={1,0,2,3,4},xs[5],ws[5];
+        for(int k=0;k<r->rank;k++) { xs[k]=r->dims[axes[k]]; ws[k]=wd[axes[k]]; }
+        note_input(r,r->dt);
+        mlx_array xt=make_with(r->dt,xs,r->rank,r->seeds[0],signed_value),wt=make_with(r->dt,ws,r->rank,r->seeds[1],signed_value);
+        x=mlx_array_new(),w=mlx_array_new();
+        OK(mlx_transpose_axes(&x,xt,axes,(size_t)r->rank,s));
+        OK(mlx_transpose_axes(&w,wt,axes,(size_t)r->rank,s));
+        release(xt); release(wt);
+    } else {
+        x=signed_in(r,0);
+        w=make_with(how==2?MLX_FLOAT32:how==3?MLX_INT32:r->dt,wd,r->rank,r->seeds[1],signed_value);
+    }
+    RUN(conv_call(&y,x,w,n,i));
+    release(x); release(w);
+}
+// Shapes and arguments stock refuses, then the empty inputs and weights it accepts.
+static void f_conv_refusals(const row *r) {
+    mlx_array x=in(r,0),out=mlx_array_new(),w[8],xi=mlx_array_new(),e=mlx_array_new(),x5=mlx_array_new(),w5=mlx_array_new();
+    static const int wd[8][4]={{4,3,3,4},{4,3,3,2},{3,3,3,2},{4,9,9,4},{4,3,3,3},{0,3,3,4},{4,0,3,4},{4,3,3,4}};
+    int one[3]={1,1,1},two[2]={2,2},zero[3]={0,0,0},bad[3]={0,1,1};
+    int32_t refused[22];
+    int n=0;
+    for(int k=0;k<8;k++) { w[k]=mlx_array_new(); OK(mlx_ones(&w[k],wd[k],4,r->dt,s)); }
+    OK(mlx_ones(&xi,r->dims,4,MLX_INT32,s));
+    OK(mlx_ones(&e,(int[]){1,0,6,4},4,r->dt,s));
+    OK(mlx_ones(&x5,(int[]){1,4,4,4,4},5,r->dt,s));
+    OK(mlx_ones(&w5,(int[]){4,1,1,1,2},5,r->dt,s));
+    mlx_set_error_handler(ignore_error,NULL,NULL);
+#define G(x,w,st,ns,lo,nlo,hi,nhi,kd,nkd,id,nid,g) refused[n++]=mlx_conv_general(&out,x,w,st,ns,lo,nlo,hi,nhi,kd,nkd,id,nid,g,false,s)!=0
+    G(x,w[0],one,2,zero,2,zero,2,one,2,one,2,1);
+    G(x,w[0],one,1,zero,1,zero,1,one,1,one,1,1);
+    G(x,w[0],one,0,zero,0,zero,0,one,0,one,0,1);
+    G(x,w[0],one,3,zero,2,zero,2,one,2,one,2,1);
+    G(x,w[0],one,2,zero,3,zero,2,one,2,one,2,1);
+    G(x,w[0],one,2,zero,2,zero,2,one,3,one,2,1);
+    G(x,w[0],one,2,zero,2,zero,2,one,2,one,3,1);
+    G(x,w[0],bad,2,zero,2,zero,2,one,2,one,2,1);
+    G(x,w[0],one,2,zero,2,zero,2,bad,2,one,2,1);
+    G(x,w[0],one,2,zero,2,zero,2,one,2,bad,2,1);
+    G(x,w[1],one,2,zero,2,zero,2,one,2,one,2,1);
+    G(x,w[1],one,2,zero,2,zero,2,one,2,one,2,2);
+    G(x,w[2],one,2,zero,2,zero,2,one,2,one,2,2);
+    G(x,w[0],one,2,zero,2,zero,2,one,2,one,2,3);
+    G(x,w[3],one,2,zero,2,zero,2,one,2,one,2,1);
+    G(x,w[5],one,2,zero,2,zero,2,one,2,one,2,1);
+    G(x,w[6],one,2,zero,2,zero,2,one,2,one,2,1);
+    G(xi,w[0],one,2,zero,2,zero,2,one,2,one,2,1);
+    G(e,w[0],one,2,zero,2,zero,2,one,2,one,2,1);
+    G(e,w[0],one,2,two,2,two,2,one,2,one,2,1);
+    G(x5,w5,one,3,zero,3,zero,3,one,3,one,3,2);
+    refused[n++]=mlx_conv_transpose3d(&out,x,w[0],1,1,1,0,0,0,1,1,1,0,0,0,1,s)!=0;
+#undef G
+    mlx_set_error_handler(report_error,NULL,NULL);
+    emit_ints(r->id,refused,n);
+    for(int k=0;k<8;k++) release(w[k]);
+    release(xi); release(e); release(x5); release(w5); release(out); release(x);
+}
+
+// Hadamard transform over the last axis, m*2^k long. param 0 default scale, 1 scale 0.5, 2 scale 1,
+// 3 transposed input, 4 the last axis sliced from a wider array, 5 a scalar, 6 a scalar with scale 1.
+static void f_hadamard(const row *r) {
+    mlx_array x=signed_in(r,0),v=mlx_array_new();
+    mlx_optional_float sc={0};
+    if(r->param==1) sc=(mlx_optional_float){.value=.5f,.has_value=true};
+    if(r->param==2 || r->param==6) sc=(mlx_optional_float){.value=1.f,.has_value=true};
+    if(r->param==3) OK(mlx_transpose(&v,x,s));
+    else if(r->param==4) OK(mlx_slice(&v,x,(int[]){0,0},2,(int[]){r->dims[0],r->dims[1]/2},2,(int[]){1,1},2,s));
+    else if(r->param>=5) OK(mlx_reshape(&v,x,NULL,0,s));
+    RUN(mlx_hadamard_transform(&y,r->param>=3?v:x,sc,s));
+    release(v); release(x);
+}
+// param = 10*inverse + k: k 0 rolls the last axis, 1 axes {0,-1}, 2 no axes, 3 {-1,-1}.
+static void f_fftshift(const row *r) {
+    static const int ax[4][2]={{-1,0},{0,-1},{0,0},{-1,-1}};
+    static const size_t nax[4]={1,2,0,2};
+    int k=r->param%10;
+    mlx_array x=in(r,0);
+    if(r->param>=10) RUN(mlx_fft_ifftshift(&y,x,ax[k],nax[k],s));
+    else RUN(mlx_fft_fftshift(&y,x,ax[k],nax[k],s));
+    release(x);
+}
+// The output is the row: dims[0] elements of fftfreq (param 0) or rfftfreq (1: n even, 2: n odd).
+static void f_fftfreq(const row *r) {
+    int n=r->dims[0];
+    if(r->param==0) RUN(mlx_fft_fftfreq(&y,n,0.3,s));
+    else RUN(mlx_fft_rfftfreq(&y,2*(n-1)+(r->param==2),0.3,s));
+}
+static void f_fft_hadamard_refusals(const row *r) {
+    mlx_array x=in(r,0),out=mlx_array_new(),e=mlx_array_new(),odd=mlx_array_new();
+    int32_t refused[8];
+    OK(mlx_ones(&e,(int[]){0,4},2,r->dt,s));
+    OK(mlx_ones(&odd,(int[]){4,0},2,r->dt,s));
+    mlx_set_error_handler(ignore_error,NULL,NULL);
+    refused[0]=mlx_hadamard_transform(&out,e,(mlx_optional_float){0},s)!=0;
+    refused[1]=mlx_hadamard_transform(&out,odd,(mlx_optional_float){0},s)!=0;
+    refused[2]=mlx_fft_fftfreq(&out,0,1.,s)!=0;
+    refused[3]=mlx_fft_fftfreq(&out,4,0.,s)!=0;
+    refused[4]=mlx_fft_rfftfreq(&out,-1,1.,s)!=0;
+    refused[5]=mlx_fft_rfftfreq(&out,4,0.,s)!=0;
+    refused[6]=mlx_fft_fftshift(&out,x,(int[]){2},1,s)!=0;
+    refused[7]=mlx_fft_ifftshift(&out,x,(int[]){-3},1,s)!=0;
+    mlx_set_error_handler(report_error,NULL,NULL);
+    emit_ints(r->id,refused,8);
+    release(x); release(out); release(e); release(odd);
+}
+
 // Runtime invariants on both providers: asserts only. GPU names, handles and allocation counters
 // are process-specific; the compared rows are in cases.inc.
 static void runtime_checks(void) {

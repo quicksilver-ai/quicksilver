@@ -40,11 +40,6 @@ pub const REDUCE_TILE_ENTRIES = [_][:0]const u8{
     "qs_tile_general_u32",
     "qs_tile_general_u64",
     "qs_tile_vec16",
-    "qs_cum_axis_f32",
-    "qs_cum_axis_bf16",
-    "qs_cum_axis_f16",
-    "qs_cum_axis_i32",
-    "qs_cum_axis_u64",
 };
 
 pub const INDEX_SORT_QUANT_ENTRIES = [_][:0]const u8{

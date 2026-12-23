@@ -29,7 +29,6 @@ pub const dtype_rules = @import("dtype_rules.zig");
 pub const array_format = @import("array_format.zig");
 pub const host_f64_ops = @import("host_f64_ops.zig");
 pub const stock_route = @import("stock_route.zig");
-pub const stock_conv1d = @import("stock_conv1d.zig");
 pub const stock_matmul_ext = @import("stock_matmul_ext.zig");
 pub const stock_binary = @import("stock_binary.zig");
 pub const stock_copy = @import("stock_copy.zig");
@@ -42,6 +41,9 @@ pub const stock_random = @import("stock_random.zig");
 pub const stock_searchsorted = @import("stock_searchsorted.zig");
 pub const stock_binary_two = @import("stock_binary_two.zig");
 pub const stock_cross_entropy = @import("stock_cross_entropy.zig");
+pub const stock_scan = @import("stock_scan.zig");
+pub const stock_conv = @import("stock_conv.zig");
+pub const stock_hadamard = @import("stock_hadamard.zig");
 pub const stock_sort = @import("stock_sort.zig");
 pub const stock_unary = @import("stock_unary.zig");
 pub const stock_indexing = @import("stock_indexing.zig");
@@ -9484,13 +9486,6 @@ const QsTileVec16Params = extern struct {
     in_strides_v4: [8]i64 = @splat(0),
 };
 
-const QsCumParams = extern struct {
-    outer: u32,
-    axis_len: u32,
-    inner: u32,
-    flags: u32,
-};
-
 const QsAlongAxisParams = extern struct {
     outer: u32,
     src_axis: u32,
@@ -14720,101 +14715,47 @@ pub fn mlx_argmin_axis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: boo
 pub fn mlx_argmax(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int { return runArgReduce("argmax", res, a, keepdims, s); }
 pub fn mlx_argmin(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int { return runArgReduce("argmin", res, a, keepdims, s); }
 
-fn runCumAxis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, is_max: bool, is_prod: bool, out_dt_opt: mlx_optional_dtype) c_int {
-    const src_raw = deviceBoxFromArr("runCumAxis", a) orelse return -1;
-    if (src_raw.storage == .empty) return failErr("[cum] the array handle is empty");
-    const src_c = ensureContiguousBox(src_raw) catch return -1;
-    defer src_c.release();
-    const nd: usize = src_c.meta().ndim;
-    const ax = normAxis(axis, nd) orelse return failErr("[cum] axis out of bounds");
-    const oai = computeOuterAxisInner(src_c.meta().shapeSlice(), ax);
-
-    const cast_dt: ext.DType = if (out_dt_opt.has_value) (toQsDType(out_dt_opt.value) catch return -1) else src_c.meta().dtype;
-    // Stock ops.cpp cumsum: `auto x = dtype ? astype(a, *dtype) : a; auto out_type = x.dtype() == bool_ ? int32 : x.dtype();`
-    const target_dt: ext.DType = if (!is_max and !is_prod and cast_dt == .bool_) .int32 else cast_dt;
-    if (oai.outer * oai.inner == 0 or oai.axis_len == 0) {
-        const out_empty = allocOutputBox(src_c.meta().shapeSlice(), target_dt) catch return -1;
-        assignResult(res, out_empty);
+/// `Scan` (mlx/ops.cpp:4426-4576, mlx/backend/metal/scan.cpp). `dtype` is stock's astype before the scan.
+fn runScan(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, op: stock_scan.ReduceType, dtype: mlx_optional_dtype) c_int {
+    const src = deviceBoxFromArr(op_name, a) orelse return -1;
+    if (src.storage == .empty) return failErr("[" ++ op_name ++ "] the array handle is empty");
+    const ax = normAxis(axis, src.meta().ndim) orelse return failErr("[" ++ op_name ++ "] Axis is out of bounds for the array.");
+    var in_dt = src.meta().dtype;
+    if (op == .logaddexp) {
+        if (!isFloatDType(in_dt)) in_dt = .float32;
+    } else if (dtype.has_value) {
+        in_dt = toQsDType(dtype.value) catch return failErr("[" ++ op_name ++ "] unsupported dtype");
+    }
+    const out_dt: ext.DType = if (op == .sum and in_dt == .bool_) .int32 else in_dt;
+    if (src.meta().elemCount() == 0) {
+        assignResult(res, allocOutputBox(src.meta().shapeSlice(), out_dt) catch |e| return failErr(@errorName(e)));
         return 0;
     }
+    const x = castBox(src, in_dt) catch |e| return failErr(@errorName(e));
+    defer x.release();
+    // `Scan::eval_gpu` (scan.cpp:122-145): only a gapless input whose axis is not broadcast is scanned in place.
+    const in = if (x.layout_flags.contiguous and x.meta().strides[ax] != 0) blk: {
+        x.retain();
+        break :blk x;
+    } else copyBoxContiguous(x) catch |e| return failErr(@errorName(e));
+    defer in.release();
 
-    const src_t = if (src_c.meta().dtype != cast_dt) (castBox(src_c, cast_dt) catch return -1) else blk: {
-        src_c.retain();
-        break :blk src_c;
-    };
-    defer src_t.release();
-
-    const work_dt: ext.DType = switch (target_dt) {
-        .bfloat16 => .bfloat16,
-        .float32 => .float32,
-        .float16 => if (is_prod) .float16 else .float32,
-        .int32, .uint32, .bool_, .int8, .uint8, .int16, .uint16 => .int32,
-        .int64 => .int64,
-        .uint64 => .uint64,
-    };
-    const src = if (src_t.meta().dtype != work_dt) (castBox(src_t, work_dt) catch return -1) else blk: {
-        src_t.retain();
-        break :blk src_t;
-    };
-    defer src.release();
-
-    const fn_name: [:0]const u8 = switch (work_dt) {
-        .bfloat16 => "qs_cum_axis_bf16",
-        .float32 => "qs_cum_axis_f32",
-        .float16 => "qs_cum_axis_f16",
-        .int32 => "qs_cum_axis_i32",
-        .int64, .uint64 => "qs_cum_axis_u64",
-        else => unreachable,
-    };
-    var flags: u32 = 0;
-    if (reverse) flags |= 1;
-    if (inclusive) flags |= 2;
-    if (is_max) flags |= 4;
-    if (is_prod) flags |= 8;
-    if (target_dt == .int64) flags |= 16;
-    const params: QsCumParams = .{ .outer = oai.outer, .axis_len = oai.axis_len, .inner = oai.inner, .flags = flags };
-    const is_float_prod = is_prod and (work_dt == .float32 or work_dt == .bfloat16 or work_dt == .float16);
-    const grid_x: u32 = if (is_float_prod and oai.inner == 1) oai.outer else oai.outer * oai.inner;
-    const tg_x: u32 = if (is_float_prod) blk_tg: {
-        if (oai.inner == 1) {
-            const sz: u32 = oai.axis_len;
-            const raw: u32 = if (sz <= 4096)
-                ((sz + 127) / 128) * 32
-            else if (sz <= 8192)
-                ((sz / 2 + 127) / 128) * 32
-            else
-                1024;
-            break :blk_tg @min(@max(raw, 32), 1024);
-        } else {
-            break :blk_tg 32;
-        }
-    } else 256;
-
+    const m = in.meta();
+    const dec = stock_scan.decideScan(op, in_dt, out_dt, m.shapeSlice(), m.stridesSlice(), in.data_size, ax, reverse, inclusive) catch |e| return failErr(@errorName(e));
     const Runner = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, p: QsCumParams, nm: [:0]const u8, gx: u32, tx: u32) ext.Error!void {
-            const pso = try getElemPso(ctx.dev, &ctx.pipelines, nm);
-            enc.setPipeline(pso);
-            try enc.setTensorReadOnly(st, 0);
-            try enc.setTensor(outs[0].outputTensor(), 1);
-            try enc.setValue(QsCumParams, &p, 2);
-            const max_tx = pso.max_tg_threads & ~@as(u32, 31);
-            const eff_tx = if (max_tx > 0) @min(tx, max_tx) else tx;
-            try enc.dispatchThreadgroups(.{ gx, 1, 1 }, .{ eff_tx, 1, 1 });
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, it: ext.Tensor, d: *const stock_scan.ScanDecision) ext.Error!void {
+            return stock_scan.encodeScan(ctx, enc, d, it, outs[0].outputTensor());
         }
     };
-    const out = encodeOpAlloc1(&.{src}, .{ .dims = src.meta().shapeSlice(), .dt = work_dt }, Runner.run, .{ (src.gpuTensor() catch return -1), params, fn_name, grid_x, tg_x }) catch return -1;
-    defer out.release();
-    if (work_dt != target_dt) {
-        const casted = castBox(out, target_dt) catch return -1;
-        assignResult(res, casted);
-        return 0;
-    }
-    assignRetained(res, out);
+    const in_t = in.gpuTensor() catch |e| return failErr(@errorName(e));
+    // The output keeps the input's strides, data size and flags (scan.cpp:135-139).
+    const out = encodeOpAlloc1(&.{in}, .{ .dims = m.shapeSlice(), .dt = out_dt, .layout = in.layout() }, Runner.run, .{ in_t, &dec }) catch |e| return failErr(@errorName(e));
+    assignResult(res, out);
     return 0;
 }
 
 pub fn mlx_cumsum_axis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, dtype: mlx_optional_dtype, _: mlx_stream) callconv(.c) c_int {
-    return runCumAxis(res, a, axis, reverse, inclusive, false, false, dtype);
+    return runScan("cumsum", res, a, axis, reverse, inclusive, .sum, dtype);
 }
 
 pub fn mlx_cumsum(res: *mlx_array, a: mlx_array, reverse: bool, inclusive: bool, dtype: mlx_optional_dtype, s: mlx_stream) callconv(.c) c_int {
@@ -14825,7 +14766,7 @@ pub fn mlx_cumsum(res: *mlx_array, a: mlx_array, reverse: bool, inclusive: bool,
 }
 
 pub fn mlx_cumprod_axis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, dtype: mlx_optional_dtype, _: mlx_stream) callconv(.c) c_int {
-    return runCumAxis(res, a, axis, reverse, inclusive, false, true, dtype);
+    return runScan("cumprod", res, a, axis, reverse, inclusive, .prod, dtype);
 }
 
 pub fn mlx_cumprod(res: *mlx_array, a: mlx_array, reverse: bool, inclusive: bool, dtype: mlx_optional_dtype, s: mlx_stream) callconv(.c) c_int {
@@ -14836,7 +14777,36 @@ pub fn mlx_cumprod(res: *mlx_array, a: mlx_array, reverse: bool, inclusive: bool
 }
 
 pub fn mlx_cummax_axis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, _: mlx_stream) callconv(.c) c_int {
-    return runCumAxis(res, a, axis, reverse, inclusive, true, false, mlx_optional_dtype.none());
+    return runScan("cummax", res, a, axis, reverse, inclusive, .max, mlx_optional_dtype.none());
+}
+
+pub fn mlx_cummax(res: *mlx_array, a: mlx_array, reverse: bool, inclusive: bool, s: mlx_stream) callconv(.c) c_int {
+    var flat = mlx_array_new();
+    defer _ = mlx_array_free(flat);
+    if (mlx_flatten(&flat, a, 0, -1, s) != 0) return -1;
+    return mlx_cummax_axis(res, flat, 0, reverse, inclusive, s);
+}
+
+pub fn mlx_cummin_axis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, _: mlx_stream) callconv(.c) c_int {
+    return runScan("cummin", res, a, axis, reverse, inclusive, .min, mlx_optional_dtype.none());
+}
+
+pub fn mlx_cummin(res: *mlx_array, a: mlx_array, reverse: bool, inclusive: bool, s: mlx_stream) callconv(.c) c_int {
+    var flat = mlx_array_new();
+    defer _ = mlx_array_free(flat);
+    if (mlx_flatten(&flat, a, 0, -1, s) != 0) return -1;
+    return mlx_cummin_axis(res, flat, 0, reverse, inclusive, s);
+}
+
+pub fn mlx_logcumsumexp_axis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, _: mlx_stream) callconv(.c) c_int {
+    return runScan("logcumsumexp", res, a, axis, reverse, inclusive, .logaddexp, mlx_optional_dtype.none());
+}
+
+pub fn mlx_logcumsumexp(res: *mlx_array, a: mlx_array, reverse: bool, inclusive: bool, s: mlx_stream) callconv(.c) c_int {
+    var flat = mlx_array_new();
+    defer _ = mlx_array_free(flat);
+    if (mlx_flatten(&flat, a, 0, -1, s) != 0) return -1;
+    return mlx_logcumsumexp_axis(res, flat, 0, reverse, inclusive, s);
 }
 
 // ── Stock MLX v0.33.0 Indexing Ops (`ops.cpp:3821-4337`, `indexing.cpp`, #1369) ─
@@ -17736,570 +17706,780 @@ pub fn mlx_gather_qmm(
     return 0;
 }
 
-fn encodeConv1dDepthwise1d(
-    ctx: *root.Context,
-    enc: *ext.Encoder,
-    plan: stock_conv1d.Depthwise1dPlan,
-    x_t: ext.Tensor,
-    w_t: ext.Tensor,
-    y_out: ext.Tensor,
-) ext.Error!void {
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = plan.kernel_name.sliceZ(),
-        .msl_source = root.metal_units.get(.kg_ops_conv_mlx).source,
-        .math_mode = .mlx_stock,
-    });
-    enc.setPipeline(pso);
-    try enc.setTensorReadOnly(x_t, 0);
-    try enc.setTensorReadOnly(w_t, 1);
-    try enc.setTensor(y_out, 2);
-    if (plan.large) {
-        try enc.setValue([3]i64, &plan.strides_i64, 3);
-    } else {
-        try enc.setValue([3]i32, &plan.strides_i32, 3);
-    }
-    try enc.setValue(i32, &plan.k_w, 4);
-    try enc.setValue(i32, &plan.l_in, 5);
-    try enc.setValue(i32, &plan.padding, 6);
-    const flip = false;
-    try enc.setValue(bool, &flip, 7);
-    try enc.dispatchThreads(plan.grid, plan.group_dims);
+// ── Convolutions (`stock_conv.zig`) ─────────────────────────────────────────
+
+/// Spatial parameters of one convolution, one entry per spatial axis.
+const ConvArgs = struct {
+    str: [3]i32,
+    pad: [3]i32,
+    kdil: [3]i32,
+    idil: [3]i32,
+    groups: i32,
+    flip: bool,
+};
+
+/// The rc of an `mlx_*` call used as one step of a composition; the call recorded its own error.
+fn composed(rc: c_int) ext.Error!void {
+    if (rc != 0) return ext.Error.CommandBufferExecutionFailed;
 }
 
-fn encodeConv1dDepthwise2d(
-    ctx: *root.Context,
-    enc: *ext.Encoder,
-    plan: stock_conv1d.Depthwise2dPlan,
-    x_t: ext.Tensor,
-    w_t: ext.Tensor,
-    y_out: ext.Tensor,
-) ext.Error!void {
-    const fc = plan.fnConstants();
-    const pso = try ctx.pipelines.getOrCompileStaticFc(
-        ctx.dev,
-        .msl,
-        root.metal_units.get(.kg_ops_conv_mlx).source,
-        plan.kernel_name.sliceZ(),
-        .mlx_stock,
-        &fc,
-    );
-    enc.setPipeline(pso);
-    try enc.setTensorReadOnly(x_t, 0);
-    try enc.setTensorReadOnly(w_t, 1);
-    try enc.setTensor(y_out, 2);
-    try enc.setValue(stock_conv1d.MLXConvParams2, &plan.conv_params, 3);
-    try enc.dispatchThreadgroups(plan.grid, plan.group_dims);
+/// Takes the box out of `a` and leaves it owned by the caller.
+fn takeBox(a: *mlx_array) ext.Error!*ArrayBox {
+    const box = deviceBoxFromArr("conv", a.*) orelse return ext.Error.CommandBufferExecutionFailed;
+    a.* = .{ .ctx = null };
+    return box;
 }
 
-fn encodeConv1dImplicit2d(
-    ctx: *root.Context,
-    enc: *ext.Encoder,
-    plan: stock_conv1d.Implicit2dPlan,
-    x_t: ext.Tensor,
-    w_t: ext.Tensor,
-    y_out: ext.Tensor,
-) ext.Error!void {
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = plan.kernel_name.sliceZ(),
-        .msl_source = root.metal_units.get(.kg_ops_steel_conv_mlx).source,
-        .math_mode = .mlx_stock,
-    });
-    enc.setPipeline(pso);
-    try enc.setTensorReadOnly(x_t, 0);
-    try enc.setTensorReadOnly(w_t, 1);
-    try enc.setTensor(y_out, 2);
-    try enc.setValue(stock_conv1d.MLXConvParams2, &plan.conv_params, 3);
-    try enc.setValue(stock_conv1d.ImplicitGemmConv2DParams, &plan.gemm_params, 4);
-    try enc.dispatchThreadgroups(plan.grid, plan.group_dims);
+fn sliceAxisBox(src: *ArrayBox, axis: usize, start: i32, stop: i32, s: mlx_stream) ext.Error!*ArrayBox {
+    const nd = src.meta().ndim;
+    var lo: [ext.types.MAX_DIMS]c_int = @splat(0);
+    var hi: [ext.types.MAX_DIMS]c_int = src.meta().shape;
+    const step: [ext.types.MAX_DIMS]c_int = @splat(1);
+    lo[axis] = start;
+    hi[axis] = stop;
+    var out = mlx_array_new();
+    defer _ = mlx_array_free(out);
+    try composed(mlx_slice(&out, arrFromBox(src), &lo, nd, &hi, nd, &step, nd, s));
+    return takeBox(&out);
 }
 
-fn encodeConv1dImplicit2dGeneral(
-    ctx: *root.Context,
-    enc: *ext.Encoder,
-    plan: stock_conv1d.Implicit2dGeneralPlan,
-    x_t: ext.Tensor,
-    w_t: ext.Tensor,
-    y_out: ext.Tensor,
-) ext.Error!void {
-    const fc = plan.fnConstants();
-    const pso = try ctx.pipelines.getOrCompileStaticFc(
-        ctx.dev,
-        .msl,
-        root.metal_units.get(.kg_ops_steel_conv_general_mlx).source,
-        plan.kernel_name.sliceZ(),
-        .mlx_stock,
-        &fc,
-    );
-    enc.setPipeline(pso);
-    try enc.setTensorReadOnly(x_t, 0);
-    try enc.setTensorReadOnly(w_t, 1);
-    try enc.setTensor(y_out, 2);
-    try enc.setValue(stock_conv1d.MLXConvParams2, &plan.conv_params, 3);
-    try enc.setValue(stock_conv1d.ImplicitGemmConv2DParams, &plan.gemm_params, 4);
-    try enc.setValue(stock_conv1d.Conv2DGeneralJumpParams, &plan.jump_params, 5);
-    try enc.setValue(stock_conv1d.Conv2DGeneralBaseInfo, &plan.base_h, 6);
-    try enc.setValue(stock_conv1d.Conv2DGeneralBaseInfo, &plan.base_w, 7);
-    try enc.dispatchThreadgroups(plan.grid, plan.group_dims);
+fn reshapeBox(src: *ArrayBox, shape: []const i32, s: mlx_stream) ext.Error!*ArrayBox {
+    var out = mlx_array_new();
+    defer _ = mlx_array_free(out);
+    try composed(mlx_reshape(&out, arrFromBox(src), shape.ptr, shape.len, s));
+    return takeBox(&out);
 }
 
-fn encodeConv1dNaiveUnfold1(
-    ctx: *root.Context,
-    enc: *ext.Encoder,
-    kernel_name: stock_conv1d.KernelName,
-    params: stock_conv1d.MLXConvParams1,
-    row_offset: i32,
-    tile_rows: i32,
-    kernel_elems: i32,
-    x_t: ext.Tensor,
-    unfolded_out: ext.Tensor,
-) ext.Error!void {
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = kernel_name.sliceZ(),
-        .msl_source = root.metal_units.get(.kg_ops_conv_mlx).source,
-        .math_mode = .mlx_stock,
-    });
-    enc.setPipeline(pso);
-    try enc.setTensorReadOnly(x_t, 0);
-    try enc.setTensor(unfolded_out, 1);
-    try enc.setValue(stock_conv1d.MLXConvParams1, &params, 2);
-    try enc.setValue(i32, &row_offset, 3);
-    const launch = stock_conv1d.unfoldGridAndGroup(params.C, kernel_elems, tile_rows);
-    try enc.dispatchThreads(launch.grid, launch.group);
+/// `pad_gpu` with zeros.
+fn padZerosBox(src: *ArrayBox, axes: []const c_int, lo: []const c_int, hi: []const c_int, s: mlx_stream) ext.Error!*ArrayBox {
+    var zero = mlx_array_new();
+    defer _ = mlx_array_free(zero);
+    try composed(mlx_zeros(&zero, null, 0, fromQsDType(src.meta().dtype), s));
+    var out = mlx_array_new();
+    defer _ = mlx_array_free(out);
+    try composed(mlx_pad(&out, arrFromBox(src), axes.ptr, axes.len, lo.ptr, lo.len, hi.ptr, hi.len, zero, "constant", s));
+    return takeBox(&out);
 }
 
-fn encodeConv1dNaiveUnfold2(
-    ctx: *root.Context,
-    enc: *ext.Encoder,
-    kernel_name: stock_conv1d.KernelName,
-    params: stock_conv1d.MLXConvParams2,
-    row_offset: i32,
-    tile_rows: i32,
-    kernel_elems: i32,
-    x_t: ext.Tensor,
-    unfolded_out: ext.Tensor,
-) ext.Error!void {
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = kernel_name.sliceZ(),
-        .msl_source = root.metal_units.get(.kg_ops_conv_mlx).source,
-        .math_mode = .mlx_stock,
-    });
-    enc.setPipeline(pso);
-    try enc.setTensorReadOnly(x_t, 0);
-    try enc.setTensor(unfolded_out, 1);
-    try enc.setValue(stock_conv1d.MLXConvParams2, &params, 2);
-    try enc.setValue(i32, &row_offset, 3);
-    const launch = stock_conv1d.unfoldGridAndGroup(params.C, kernel_elems, tile_rows);
-    try enc.dispatchThreads(launch.grid, launch.group);
+/// Concatenates along axis 0 and releases the parts.
+fn concatRowsBox(parts: []const *ArrayBox, s: mlx_stream) ext.Error!*ArrayBox {
+    const vec = mlx_vector_array_new();
+    defer _ = mlx_vector_array_free(vec);
+    for (parts) |p| try composed(mlx_vector_array_append_value(vec, arrFromBox(p)));
+    var out = mlx_array_new();
+    defer _ = mlx_array_free(out);
+    try composed(mlx_concatenate_axis(&out, vec, 0, s));
+    return takeBox(&out);
 }
 
-fn conv1dPadLastAxisZeros(box: *ArrayBox, extra_c: i32, dt: ext.DType, s: mlx_stream) ext.Error!*ArrayBox {
-    var zero_arr = mlx_array_new();
-    defer _ = mlx_array_free(zero_arr);
-    const empty_shape = [_]c_int{};
-    if (mlx_zeros(&zero_arr, &empty_shape, 0, fromQsDType(dt), s) != 0) return ext.Error.CommandBufferExecutionFailed;
-    const axes = [_]c_int{2};
-    const lo = [_]c_int{0};
-    const hi = [_]c_int{extra_c};
-    var padded = mlx_array_new();
-    defer _ = mlx_array_free(padded);
-    if (mlx_pad(&padded, arrFromBox(box), &axes, 1, &lo, 1, &hi, 1, zero_arr, "constant", s) != 0) {
-        return ext.Error.CommandBufferExecutionFailed;
-    }
-    const pbox = deviceBoxFromArr("conv1d", padded) orelse return ext.Error.CommandBufferExecutionFailed;
-    return ensureContiguousBox(pbox);
+/// One kernel over an input and a weight.
+fn encodeConvKernel(comptime encode: anytype, plan: anytype, in: *ArrayBox, wt: *ArrayBox, dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, p: @TypeOf(plan), it: ext.Tensor, wtt: ext.Tensor) ext.Error!void {
+            return encode(ctx, enc, p, it, wtt, outs[0].outputTensor());
+        }
+    };
+    return encodeOpAlloc1(&.{ in, wt }, .{ .dims = dims, .dt = dt }, Runner.run, .{ plan, try in.gpuTensor(), try wt.gpuTensor() });
 }
 
-fn conv1dRunSteelMatmul(
-    a_box: *ArrayBox,
-    b_box: *ArrayBox,
-    dtype: stock_route.FloatDType,
-    out_dims: []const i32,
-    out_dt: ext.DType,
+const ConvMatmul = struct {
     m: i32,
     n: i32,
     k: i32,
     lda: i32,
     ldb: i32,
-    ldd: ?i32,
-    batch_stride_d: ?i64,
-    batch: stock_route.BatchDims,
-    batch_size: u32,
-    force_regular_non_nax: bool,
-) ext.Error!*ArrayBox {
+    transpose_b: bool = true,
+    batch: stock_route.BatchDims = .one,
+    batch_size: i32 = 1,
+    /// `steel_matmul_regular` with its own output strides; otherwise `steel_matmul`.
+    regular: ?struct { ldd: i32, batch_stride_d: i64 } = null,
+};
+
+fn convSteelMatmul(a: *ArrayBox, b: *ArrayBox, dims: []const i32, c: ConvMatmul) ext.Error!*ArrayBox {
+    const dt = a.meta().dtype;
     const dev = try matmulDevice();
     const route = stock_route.routeMatmul(.{
-        .dtype = dtype,
-        .m = m,
-        .n = n,
-        .k = k,
-        .ldb = ldb,
-        .batch_size_out = std.math.cast(i32, batch_size) orelse return ext.Error.InvalidShape,
-        .batch_ndim = @intCast(batch.ndim),
+        .dtype = stock_route.FloatDType.fromDType(dt) orelse return ext.Error.InvalidDType,
+        .m = c.m,
+        .n = c.n,
+        .k = c.k,
+        .ldb = c.ldb,
+        .batch_size_out = c.batch_size,
+        .batch_ndim = @intCast(c.batch.ndim),
         .transpose_a = false,
-        .transpose_b = true,
+        .transpose_b = c.transpose_b,
         .supports_nax = dev.supports_nax,
         .arch_size = dev.arch_size,
         .allow_unit_mn = true,
-        .force_regular_non_nax = force_regular_non_nax,
+        .force_regular_non_nax = c.regular != null,
     });
     const args: stock_route.MatmulEncodeArgs = .{
-        .batch = batch,
-        .batch_size = batch_size,
-        .m = m,
-        .n = n,
-        .k = k,
-        .lda = lda,
-        .ldb = ldb,
-        .ldd = ldd,
-        .batch_stride_d = batch_stride_d,
+        .batch = c.batch,
+        .batch_size = @intCast(c.batch_size),
+        .m = c.m,
+        .n = c.n,
+        .k = c.k,
+        .lda = c.lda,
+        .ldb = c.ldb,
+        .ldd = if (c.regular) |r| r.ldd else null,
+        .batch_stride_d = if (c.regular) |r| r.batch_stride_d else null,
         .transpose_a = false,
-        .transpose_b = true,
+        .transpose_b = c.transpose_b,
     };
-    const a_t = try a_box.gpuTensor();
-    const b_t = try b_box.gpuTensor();
-    const spec: OutputSpec = .{ .dims = out_dims, .dt = out_dt };
-    const inputs = [_]*ArrayBox{ a_box, b_box };
     const Runner = struct {
-        fn run(
-            ctx: *root.Context,
-            enc: *ext.Encoder,
-            outs: []const *ArrayBox,
-            r: stock_route.MatmulRoute,
-            x: ext.Tensor,
-            y: ext.Tensor,
-            ea: stock_route.MatmulEncodeArgs,
-        ) ext.Error!void {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, r: stock_route.MatmulRoute, x: ext.Tensor, y: ext.Tensor, ea: stock_route.MatmulEncodeArgs) ext.Error!void {
             const partials: ?ext.Tensor = if (outs.len == 2) outs[0].outputTensor() else null;
             return stock_route.encodeMatmul(ctx, enc, r, x, y, null, partials, outs[outs.len - 1].outputTensor(), ea);
         }
     };
+    const inputs = [_]*ArrayBox{ a, b };
+    const spec: OutputSpec = .{ .dims = dims, .dt = dt };
+    const run_args = .{ route, try a.gpuTensor(), try b.gpuTensor(), args };
     switch (route) {
         .splitk, .splitk_nax => |plan| {
             const partial_dims = [_]i32{plan.scratchElems() orelse return ext.Error.InvalidShape};
-            const outs = try encodeOpAllocN(2, &inputs, .{ .{ .dims = &partial_dims, .dt = .float32 }, spec }, Runner.run, .{ route, a_t, b_t, args });
+            const outs = try encodeOpAllocN(2, &inputs, .{ .{ .dims = &partial_dims, .dt = .float32 }, spec }, Runner.run, run_args);
             outs[0].release();
             return outs[1];
         },
-        .fused, .fused_nax, .thin_nax => return encodeOpAlloc1(&inputs, spec, Runner.run, .{ route, a_t, b_t, args }),
+        .fused, .fused_nax, .thin_nax => return encodeOpAlloc1(&inputs, spec, Runner.run, run_args),
         .invalid => return ext.Error.InvalidShape,
     }
 }
 
-pub fn mlx_conv1d(
+fn convLimits() ext.Error!stock_conv.DeviceLimits {
+    const ac = try activeContext();
+    defer ac.release();
+    return .{
+        .max_buffer_length = try ac.ctx.dev.maxBufferBytes(),
+        .recommended_max_working_set_size = try ac.ctx.dev.recommendedWorkingSetBytes(),
+    };
+}
+
+/// `explicit_gemm_conv_ND_gpu` and `explicit_gemm_conv_group_ND_gpu` (conv.cpp:110-310).
+fn runExplicitConv(comptime NDIM: usize, d: *const stock_conv.ExplicitGemm(NDIM), in: *ArrayBox, wt: *ArrayBox, dims: []const i32, s: mlx_stream) ext.Error!*ArrayBox {
+    const p = &d.conv_params;
+    const dt = in.meta().dtype;
+    const groups = p.groups;
+    // The grouped GEMM reads each group's weight as [O, C_per_group, kernel_size], dense.
+    const b = if (groups == 1) blk: {
+        wt.retain();
+        break :blk wt;
+    } else blk: {
+        const flat = try reshapeBox(wt, &.{ p.O, d.kernel_size, @divTrunc(p.C, groups) }, s);
+        defer flat.release();
+        var swapped = mlx_array_new();
+        defer _ = mlx_array_free(swapped);
+        try composed(mlx_swapaxes(&swapped, arrFromBox(flat), 1, 2, s));
+        const view = try takeBox(&swapped);
+        defer view.release();
+        break :blk try ensureContiguousBox(view);
+    };
+    defer b.release();
+
+    const cols = try d.unfoldCols();
+    const max_rows = try stock_conv.max_unfold_rows(try convLimits(), @as(u64, @intCast(cols)) * dt.byteSize(), d.implicit_M);
+    var parts: std.ArrayListUnmanaged(*ArrayBox) = .empty;
+    defer {
+        for (parts.items) |part| part.release();
+        parts.deinit(std.heap.c_allocator);
+    }
+    var row_offset: i32 = 0;
+    while (row_offset < d.implicit_M) : (row_offset += max_rows) {
+        const rows = @min(max_rows, d.implicit_M - row_offset);
+        const Unfold = struct {
+            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, plan: *const stock_conv.ExplicitGemm(NDIM), off: i32, n: i32, it: ext.Tensor) ext.Error!void {
+                return plan.encodeUnfold(ctx, enc, off, n, it, outs[0].outputTensor());
+            }
+        };
+        const unfolded = try encodeOpAlloc1(&.{in}, .{ .dims = &.{ rows, cols }, .dt = dt }, Unfold.run, .{ d, row_offset, rows, try in.gpuTensor() });
+        defer unfolded.release();
+        var mm: ConvMatmul = .{ .m = rows, .n = d.implicit_N, .k = d.implicit_K, .lda = cols, .ldb = d.implicit_K };
+        if (groups > 1) {
+            mm.batch.shape[0] = groups;
+            mm.batch.a[0] = d.implicit_K;
+            mm.batch.b[0] = @as(i64, d.implicit_N) * d.implicit_K;
+            mm.batch_size = groups;
+            mm.regular = .{ .ldd = p.O, .batch_stride_d = d.implicit_N };
+        }
+        const out = try convSteelMatmul(unfolded, b, if (rows == d.implicit_M) dims else &.{ rows, p.O }, mm);
+        if (rows == d.implicit_M) return out;
+        parts.append(std.heap.c_allocator, out) catch {
+            out.release();
+            return ext.Error.OutOfMemory;
+        };
+    }
+    const joined = try concatRowsBox(parts.items, s);
+    defer joined.release();
+    return reshapeBox(joined, dims, s);
+}
+
+/// `winograd_conv_2D_gpu` (conv.cpp:1086-1299).
+fn runWinogradConv(p: *const stock_conv.MLXConvParams(2), n_step: i32, in: *ArrayBox, wt: *ArrayBox, dims: []const i32, s: mlx_stream) ext.Error!*ArrayBox {
+    const dt = in.meta().dtype;
+    const fdt = stock_route.FloatDType.fromDType(dt) orelse return ext.Error.InvalidDType;
+    const padded = try stock_conv.winograd_padded_size(p.*);
+    const tiles_per_n = @divExact(padded[0] - 2, 6) * @divExact(padded[1] - 2, 6);
+
+    const Weight = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, f: stock_route.FloatDType, c: i32, o: i32, wtt: ext.Tensor) ext.Error!void {
+            return stock_conv.encodeWinogradWeight(ctx, enc, f, c, o, wtt, outs[0].outputTensor());
+        }
+    };
+    const filt_wg = try encodeOpAlloc1(&.{wt}, .{ .dims = &.{ 64, p.C, p.O }, .dt = dt }, Weight.run, .{ fdt, p.C, p.O, try wt.gpuTensor() });
+    defer filt_wg.release();
+
+    const IO = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, f: stock_route.FloatDType, input: bool, q: *const stock_conv.MLXConvParams(2), it: ext.Tensor) ext.Error!void {
+            return stock_conv.encodeWinogradIO(ctx, enc, f, if (input) .input else .output, q, it, outs[0].outputTensor());
+        }
+    };
+    var parts: std.ArrayListUnmanaged(*ArrayBox) = .empty;
+    defer {
+        for (parts.items) |part| part.release();
+        parts.deinit(std.heap.c_allocator);
+    }
+    var n_offset: i32 = 0;
+    while (n_offset < p.N) : (n_offset += n_step) {
+        const tile_n = @min(n_step, p.N - n_offset);
+        const n_tiles = std.math.mul(i32, tile_n, tiles_per_n) catch return ext.Error.InvalidShape;
+        const in_tile = try sliceAxisBox(in, 0, n_offset, n_offset + tile_n, s);
+        defer in_tile.release();
+        const in_padded = try padZerosBox(in_tile, &.{ 1, 2 }, &.{ p.pad[0], p.pad[1] }, &.{
+            padded[0] - p.iS[0] - p.pad[0],
+            padded[1] - p.iS[1] - p.pad[1],
+        }, s);
+        defer in_padded.release();
+        var q = p.*;
+        q.N = tile_n;
+        q.iS = padded;
+        q.pad = .{ 0, 0 };
+        q.in_strides = .{ @as(i64, padded[0]) * padded[1] * p.C, @as(i64, padded[1]) * p.C, p.C, 1 };
+        q.groups = 1;
+        q.flip = false;
+        const inp_wg = try encodeOpAlloc1(&.{in_padded}, .{ .dims = &.{ 64, n_tiles, p.C }, .dt = dt }, IO.run, .{ fdt, true, &q, try in_padded.gpuTensor() });
+        defer inp_wg.release();
+        var mm: ConvMatmul = .{ .m = n_tiles, .n = p.O, .k = p.C, .lda = p.C, .ldb = p.O, .transpose_b = false, .batch_size = 64 };
+        mm.batch.shape[0] = 64;
+        mm.batch.a[0] = @as(i64, n_tiles) * p.C;
+        mm.batch.b[0] = @as(i64, p.C) * p.O;
+        const out_wg = try convSteelMatmul(inp_wg, filt_wg, &.{ 64, n_tiles, p.O }, mm);
+        defer out_wg.release();
+        const out = try encodeOpAlloc1(&.{out_wg}, .{ .dims = &.{ tile_n, dims[1], dims[2], dims[3] }, .dt = dt }, IO.run, .{ fdt, false, &q, try out_wg.gpuTensor() });
+        if (tile_n == p.N) return out;
+        parts.append(std.heap.c_allocator, out) catch {
+            out.release();
+            return ext.Error.OutOfMemory;
+        };
+    }
+    return concatRowsBox(parts.items, s);
+}
+
+/// Runs the route of `dispatch_conv_2D_gpu`. `dims` is the output shape; a 1-D convolution comes
+/// here with a second spatial axis of 1 in `p` only.
+fn runConv2DParams(p: *const stock_conv.MLXConvParams(2), in: *ArrayBox, wt: *ArrayBox, dims: []const i32, s: mlx_stream) ext.Error!*ArrayBox {
+    const dt = in.meta().dtype;
+    const fdt = stock_route.FloatDType.fromDType(dt) orelse return ext.Error.InvalidDType;
+    switch (try stock_conv.dispatch_conv_2D(fdt, p.*, try convLimits())) {
+        .explicit => |d| return runExplicitConv(2, &d, in, wt, dims, s),
+        .depthwise_2d => |d| return encodeConvKernel(stock_conv.encodeDepthwise2D, &d, in, wt, dims, dt),
+        .implicit => |d| return encodeConvKernel(stock_conv.encodeImplicit2D, &d, in, wt, dims, dt),
+        .general => |d| return encodeConvKernel(stock_conv.encodeGeneral2D, &d, in, wt, dims, dt),
+        .winograd => |n_step| return runWinogradConv(p, n_step, in, wt, dims, s),
+        .pad_in_channels => |d| {
+            const last = [_]c_int{-1};
+            const in_pad = try padZerosBox(in, &last, &.{0}, &.{d.extra_c}, s);
+            defer in_pad.release();
+            const wt_pad = try padZerosBox(wt, &last, &.{0}, &.{d.extra_c}, s);
+            defer wt_pad.release();
+            return encodeConvKernel(stock_conv.encodeImplicit2D, &d.inner, in_pad, wt_pad, dims, dt);
+        },
+    }
+}
+
+fn convParams(comptime NDIM: usize, in: *ArrayBox, wt: *ArrayBox, dims: []const i32, a: *const ConvArgs) stock_conv.MLXConvParams(NDIM) {
+    const im = in.meta();
+    const wm = wt.meta();
+    var p: stock_conv.MLXConvParams(NDIM) = undefined;
+    p.N = im.shape[0];
+    p.C = im.shape[NDIM + 1];
+    p.O = wm.shape[0];
+    p.iS = im.shape[1..][0..NDIM].*;
+    p.wS = wm.shape[1..][0..NDIM].*;
+    p.oS = dims[1..][0..NDIM].*;
+    p.str = a.str[0..NDIM].*;
+    p.pad = a.pad[0..NDIM].*;
+    p.kdil = a.kdil[0..NDIM].*;
+    p.idil = a.idil[0..NDIM].*;
+    p.in_strides = im.strides[0 .. NDIM + 2].*;
+    p.wt_strides = wm.strides[0 .. NDIM + 2].*;
+    p.out_strides[NDIM + 1] = 1;
+    var i = NDIM + 1;
+    while (i > 0) : (i -= 1) p.out_strides[i - 1] = p.out_strides[i] * dims[i];
+    // `conv_3D_gpu` always takes the dense strides (conv.cpp:1741-1749); the others take the array's,
+    // which differ from them on axes of size 1.
+    if (NDIM == 3) {
+        p.in_strides[NDIM + 1] = 1;
+        p.wt_strides[NDIM + 1] = 1;
+        i = NDIM + 1;
+        while (i > 0) : (i -= 1) {
+            p.in_strides[i - 1] = p.in_strides[i] * im.shape[i];
+            p.wt_strides[i - 1] = p.wt_strides[i] * wm.shape[i];
+        }
+    }
+    p.groups = a.groups;
+    p.flip = a.flip;
+    return p;
+}
+
+/// `conv_2D_gpu` (conv.cpp:1627-1690).
+fn runConv2D(in_pre: *ArrayBox, wt_pre: *ArrayBox, dims: []const i32, a: *const ConvArgs, s: mlx_stream) ext.Error!*ArrayBox {
+    const in = try ensureContiguousBox(in_pre);
+    defer in.release();
+    const wt = try ensureContiguousBox(wt_pre);
+    defer wt.release();
+    const p = convParams(2, in, wt, dims, a);
+    return runConv2DParams(&p, in, wt, dims, s);
+}
+
+/// `conv_1D_gpu` (conv.cpp:1519-1625).
+fn runConv1D(in_pre: *ArrayBox, wt_pre: *ArrayBox, dims: []const i32, a: *const ConvArgs, s: mlx_stream) ext.Error!*ArrayBox {
+    const in = try ensureContiguousBox(in_pre);
+    defer in.release();
+    const wt = try ensureContiguousBox(wt_pre);
+    defer wt.release();
+    const dt = in.meta().dtype;
+    const fdt = stock_route.FloatDType.fromDType(dt) orelse return ext.Error.InvalidDType;
+    switch (try stock_conv.dispatch_conv_1D(fdt, convParams(1, in, wt, dims, a))) {
+        .depthwise_1d => |d| return encodeConvKernel(stock_conv.encodeDepthwise1D, &d, in, wt, dims, dt),
+        .as_2d => |p| return runConv2DParams(&p, in, wt, dims, s),
+        .explicit => |d| return runExplicitConv(1, &d, in, wt, dims, s),
+    }
+}
+
+/// `small_kd_conv_3D_gpu` (conv.cpp:825-912): one 2-D convolution per kernel depth, then the sum.
+fn runSmallKdConv(in: *ArrayBox, wt: *ArrayBox, dims: []const i32, a: *const ConvArgs, s: mlx_stream) ext.Error!*ArrayBox {
+    const is = in.meta().shape;
+    const ws = wt.meta().shape;
+    const kd_count = ws[1];
+    const args2: ConvArgs = .{
+        .str = .{ a.str[1], a.str[2], 1 },
+        .pad = .{ a.pad[1], a.pad[2], 0 },
+        .kdil = .{ a.kdil[1], a.kdil[2], 1 },
+        .idil = .{ a.idil[1], a.idil[2], 1 },
+        .groups = 1,
+        .flip = a.flip,
+    };
+    const frames = try reshapeBox(in, &.{ is[1], is[2], is[3], is[4] }, s);
+    defer frames.release();
+    var acc: ?*ArrayBox = null;
+    defer if (acc) |b| b.release();
+    var kd: i32 = 0;
+    while (kd < kd_count) : (kd += 1) {
+        const in_2d = try sliceAxisBox(frames, 0, kd, kd + dims[1], s);
+        defer in_2d.release();
+        // The 2-D convolution only flips the last two kernel axes.
+        const kd_wt = if (a.flip) kd_count - 1 - kd else kd;
+        const wt_kd = try sliceAxisBox(wt, 1, kd_wt, kd_wt + 1, s);
+        defer wt_kd.release();
+        const wt_2d = try reshapeBox(wt_kd, &.{ ws[0], ws[2], ws[3], ws[4] }, s);
+        defer wt_2d.release();
+        const part = try runConv2D(in_2d, wt_2d, dims[1..5], &args2, s);
+        if (acc) |prev| {
+            defer part.release();
+            var sum = mlx_array_new();
+            defer _ = mlx_array_free(sum);
+            try composed(mlx_add(&sum, arrFromBox(prev), arrFromBox(part), s));
+            acc = try takeBox(&sum);
+            prev.release();
+        } else {
+            acc = part;
+        }
+    }
+    return reshapeBox(acc.?, dims, s);
+}
+
+/// `stride_two_conv_transpose_3D_gpu` (conv.cpp:936-1019): each of the eight kernel positions gives
+/// one interleaved eighth of the output.
+fn runStrideTwoTransposeConv(in: *ArrayBox, wt: *ArrayBox, dims: []const i32, s: mlx_stream) ext.Error!*ArrayBox {
+    const is = in.meta().shape;
+    const C = is[4];
+    const O = dims[4];
+    const m64 = @as(i64, is[0]) * is[1] * is[2] * is[3];
+    const m = std.math.cast(i32, m64) orelse return ext.Error.InvalidShape;
+    var phases: [8]*ArrayBox = undefined;
+    var n_phases: usize = 0;
+    defer for (phases[0..n_phases]) |b| b.release();
+    for (0..8) |phase| {
+        // The weight is [O, 2, 2, 2, C]; one position is a [C, O] matrix with column stride 8 * C.
+        var l: TensorLayout = .{
+            .ndim = 1,
+            .shape = @splat(0),
+            .strides = @splat(0),
+            .data_size = @intCast((@as(i64, O) - 1) * 8 * C + C),
+            .flags = .{ .contiguous = true, .row_contiguous = true, .col_contiguous = true },
+        };
+        l.shape[0] = std.math.cast(i32, l.data_size) orelse return ext.Error.InvalidShape;
+        l.strides[0] = 1;
+        const offset = phase * @as(usize, @intCast(C)) * wt.meta().dtype.byteSize();
+        const wt_phase = (try makeLogicalViewWithOffset(wt.toLogical(), l, wt.logical_dtype, offset)).raw();
+        defer wt_phase.release();
+        phases[phase] = try convSteelMatmul(in, wt_phase, &.{ 1, is[0], is[1], is[2], is[3], O }, .{
+            .m = m,
+            .n = O,
+            .k = C,
+            .lda = C,
+            .ldb = std.math.mul(i32, 8, C) catch return ext.Error.InvalidShape,
+        });
+        n_phases += 1;
+    }
+    const stacked = try concatRowsBox(&phases, s);
+    defer stacked.release();
+    const split = try reshapeBox(stacked, &.{ 2, 2, 2, is[0], is[1], is[2], is[3], O }, s);
+    defer split.release();
+    var woven = mlx_array_new();
+    defer _ = mlx_array_free(woven);
+    const order = [_]c_int{ 3, 4, 0, 5, 1, 6, 2, 7 };
+    try composed(mlx_transpose_axes(&woven, arrFromBox(split), &order, order.len, s));
+    const view = try takeBox(&woven);
+    defer view.release();
+    return reshapeBox(view, dims, s);
+}
+
+/// `dispatch_conv_3D_gpu` (conv.cpp:1021-1084).
+fn runConv3D(in_pre: *ArrayBox, wt_pre: *ArrayBox, dims: []const i32, a: *const ConvArgs, s: mlx_stream) ext.Error!*ArrayBox {
+    const in = try ensureContiguousBox(in_pre);
+    defer in.release();
+    const wt = try ensureContiguousBox(wt_pre);
+    defer wt.release();
+    const dt = in.meta().dtype;
+    const fdt = stock_route.FloatDType.fromDType(dt) orelse return ext.Error.InvalidDType;
+    switch (try stock_conv.dispatch_conv_3D(fdt, convParams(3, in, wt, dims, a))) {
+        .explicit => |d| return runExplicitConv(3, &d, in, wt, dims, s),
+        .implicit => |d| return encodeConvKernel(stock_conv.encodeImplicit3D, &d, in, wt, dims, dt),
+        .small_kd => return runSmallKdConv(in, wt, dims, a, s),
+        .stride_two_transpose => return runStrideTwoTransposeConv(in, wt, dims, s),
+        .pad_and_slice => |d| {
+            const ends = [_]c_int{ 0, -1 };
+            const in_pad = if (d.extra_c == 0) blk: {
+                in.retain();
+                break :blk in;
+            } else try padZerosBox(in, &ends, &.{ 0, 0 }, &.{ 0, d.extra_c }, s);
+            defer in_pad.release();
+            const wt_pad = try padZerosBox(wt, &ends, &.{ 0, 0 }, &.{ d.extra_o, d.extra_c }, s);
+            defer wt_pad.release();
+            var wide = dims[0..5].*;
+            wide[4] += d.extra_o;
+            const inter = try encodeConvKernel(stock_conv.encodeImplicit3D, &d.inner, in_pad, wt_pad, &wide, dt);
+            if (d.extra_o == 0) return inter;
+            // The output is a view of the first O channels (conv.cpp:808-816).
+            defer inter.release();
+            var l = inter.layout();
+            l.shape[4] = dims[4];
+            const cc = checkContiguityLayout(l.shapeSlice(), l.stridesSlice());
+            const contiguous = cc.row_contiguous or cc.col_contiguous;
+            l.flags = .{ .contiguous = contiguous, .row_contiguous = cc.row_contiguous, .col_contiguous = cc.col_contiguous };
+            if (contiguous) l.data_size = l.elemCount();
+            return (try makeLogicalView(inter.toLogical(), l)).raw();
+        },
+    }
+}
+
+/// A per-axis argument of `conv_general`: none or one value applies to every spatial axis.
+fn convAxisArg(ptr: ?[*]const c_int, len: usize, spatial: usize, default: i32) ?[3]i64 {
+    if (len == 0) return @splat(default);
+    const p = ptr orelse return null;
+    if (len == 1) return @splat(p[0]);
+    if (len != spatial) return null;
+    var v: [3]i64 = @splat(default);
+    for (v[0..spatial], p[0..spatial]) |*d, x| d.* = x;
+    return v;
+}
+
+/// `conv_general` (mlx/ops.cpp:4812-4956) with `Convolution::conv_out_shape` (mlx/primitives.cpp:1424-1523).
+fn runConvGeneral(
     res: *mlx_array,
     input: mlx_array,
     weight: mlx_array,
-    stride: c_int,
-    padding: c_int,
-    dilation: c_int,
+    stride: struct { ?[*]const c_int, usize },
+    padding_lo: struct { ?[*]const c_int, usize },
+    padding_hi: struct { ?[*]const c_int, usize },
+    kernel_dilation: struct { ?[*]const c_int, usize },
+    input_dilation: struct { ?[*]const c_int, usize },
     groups: c_int,
+    flip: bool,
     s: mlx_stream,
-) callconv(.c) c_int {
-    if (stride <= 0 or dilation <= 0 or groups <= 0) return failErr("mlx_conv1d: stride, dilation, and groups must be positive");
-    const xb_raw = deviceBoxFromArr("conv1d", input) orelse return -1;
-    const wb_raw = deviceBoxFromArr("conv1d", weight) orelse return -1;
-    if (xb_raw.storage == .empty or wb_raw.storage == .empty) return -1;
-    if (xb_raw.meta().ndim != 3 or wb_raw.meta().ndim != 3) return failErr("mlx_conv1d: input and weight must be 3-D");
+) c_int {
+    const in0 = deviceBoxFromArr("conv", input) orelse return -1;
+    const wt0 = deviceBoxFromArr("conv", weight) orelse return -1;
+    if (in0.storage == .empty or wt0.storage == .empty) return failErr("[conv] the array handle is empty");
+    const im = in0.meta();
+    const wm = wt0.meta();
+    if (groups != 1 and im.ndim != 3 and im.ndim != 4) return failErr("[conv] Can only handle groups != 1 in 1D or 2D convolutions.");
+    if (im.ndim < 3 or im.ndim > 5) return failErr("[conv] Only works for inputs with 1-3 spatial dimensions. The inputs must be in the format [N, ..., C_in]");
+    const spatial: usize = im.ndim - 2;
+    if (!isFloatDType(im.dtype)) return failErr("[conv] Invalid input array type. Convolution currently only supports floating point types");
+    if (wm.ndim != im.ndim) return failErr("[conv] Invalid weight array dimensions. Expected the format [C_out, ..., C_in].");
+    // Stock divides by groups first, so 0 is undefined there.
+    if (groups <= 0) return failErr("[conv] The number of groups must be positive.");
+    const C = im.shape[spatial + 1];
+    if (@rem(C, groups) != 0) return failErr("[conv] The input channels must be divisible by the number of groups.");
+    if (groups > 1 and @rem(wm.shape[0], groups) != 0) return failErr("[conv] If groups > 1, the output channels must be divisible by the number of groups.");
+    if (@as(i64, C) != @as(i64, groups) * wm.shape[spatial + 1]) return failErr("[conv] Expect the input channels in the input and weight array to match.");
 
-    const dt = dtype_rules.promote(xb_raw.meta().dtype, wb_raw.meta().dtype);
-    const fdt = stock_route.FloatDType.fromDType(dt) orelse return failErr("mlx_conv1d: only float32, float16, and bfloat16 are supported");
+    const str = convAxisArg(stride[0], stride[1], spatial, 1) orelse return failErr("[conv] Invalid strides.");
+    var lo = convAxisArg(padding_lo[0], padding_lo[1], spatial, 0) orelse return failErr("[conv] Invalid padding.");
+    var hi = convAxisArg(padding_hi[0], padding_hi[1], spatial, 0) orelse return failErr("[conv] Invalid padding.");
+    const kdil = convAxisArg(kernel_dilation[0], kernel_dilation[1], spatial, 1) orelse return failErr("[conv] Invalid kernel dilation.");
+    const idil = convAxisArg(input_dilation[0], input_dilation[1], spatial, 1) orelse return failErr("[conv] Invalid input dilation.");
+    for (0..spatial) |i| {
+        if (kdil[i] <= 0) return failErr("[conv] Kernel dilation sizes must be positive.");
+        if (idil[i] <= 0) return failErr("[conv] Input dilation sizes must be positive.");
+        if (str[i] <= 0) return failErr("[conv] Stride sizes must be positive.");
+    }
 
-    const N: i64 = xb_raw.meta().shape[0];
-    var L_in: i64 = xb_raw.meta().shape[1];
-    const C_in: i64 = xb_raw.meta().shape[2];
-    const C_out: i64 = wb_raw.meta().shape[0];
-    const K_w: i64 = wb_raw.meta().shape[1];
-    const g64: i64 = groups;
-    if (N < 0 or L_in < 0 or C_in < 0 or C_out < 0 or K_w < 0) return failErr("mlx_conv1d: invalid input or weight shape");
-    if (@rem(C_in, g64) != 0 or @rem(C_out, g64) != 0) return failErr("mlx_conv1d: C_in and C_out must be divisible by groups");
-    if (wb_raw.meta().shape[2] != @divExact(C_in, g64)) return failErr("mlx_conv1d: weight shape[2] must equal C_in / groups");
-
-    // Negative padding (`ops.cpp:4884-4920`): slice the input spatial window.
-    var eff_pad: i64 = padding;
+    // Negative padding counts positions of the dilated input: keep the elements inside the window
+    // and pad the gap left before or after them.
+    var starts: [ext.types.MAX_DIMS]c_int = @splat(0);
+    var stops: [ext.types.MAX_DIMS]c_int = im.shape;
+    var has_neg_padding = false;
     var only_padding = false;
-    var xb_sliced_opt: ?*ArrayBox = null;
-    defer if (xb_sliced_opt) |b| b.release();
-    if (padding < 0) {
-        const start: i64 = -@as(i64, padding);
-        const stop: i64 = @max(L_in + @as(i64, padding), 0);
-        if (stop <= start) {
-            only_padding = true;
-            eff_pad = L_in + 2 * @as(i64, padding);
-            if (eff_pad < 0) return failErr("mlx_conv1d: output length is negative");
-            L_in = 0;
-        } else {
-            const st = [_]c_int{ 0, @intCast(start), 0 };
-            const sp = [_]c_int{ @intCast(N), @intCast(stop), @intCast(C_in) };
-            const str = [_]c_int{ 1, 1, 1 };
-            var sliced = mlx_array_new();
-            defer _ = mlx_array_free(sliced);
-            if (mlx_slice(&sliced, input, &st, 3, &sp, 3, &str, 3, s) != 0) return -1;
-            const sb = deviceBoxFromArr("conv1d", sliced) orelse return -1;
-            sb.retain();
-            xb_sliced_opt = sb;
-            L_in = stop - start;
-            eff_pad = 0;
+    for (0..spatial) |i| has_neg_padding = has_neg_padding or lo[i] < 0 or hi[i] < 0;
+    if (has_neg_padding) {
+        for (0..spatial) |i| {
+            const dil = idil[i];
+            const len = (@as(i64, im.shape[i + 1]) - 1) * dil + 1;
+            const pad_lo = lo[i];
+            var start: i64 = if (lo[i] < 0) @divTrunc(-lo[i] + dil - 1, dil) else 0;
+            var stop: i64 = if (hi[i] < 0) @divTrunc(@max(len + hi[i] + dil - 1, 0), dil) else im.shape[i + 1];
+            if (stop <= start) {
+                only_padding = true;
+                start = 0;
+                stop = 0;
+                lo[i] = 0;
+                hi[i] = len + pad_lo + hi[i] + dil - 1;
+            } else {
+                lo[i] += start * dil;
+                hi[i] += len - (stop - 1) * dil - 1;
+            }
+            starts[i + 1] = std.math.cast(c_int, start) orelse return failErr("[conv] padding is too large");
+            stops[i + 1] = std.math.cast(c_int, stop) orelse return failErr("[conv] padding is too large");
         }
     }
 
-    const eff_k: i64 = if (K_w == 0) 0 else @as(i64, dilation) * (K_w - 1) + 1;
-    const total_pad: i64 = if (only_padding) eff_pad else 2 * eff_pad;
-    const numer: i64 = L_in + total_pad - eff_k;
-    if (numer < 0) return failErr("mlx_conv1d: output length is negative");
-    const L_out: i64 = @divFloor(numer, stride) + 1;
+    var dims: [5]i32 = @splat(0);
+    dims[0] = im.shape[0];
+    dims[spatial + 1] = wm.shape[0];
+    var args: ConvArgs = .{ .str = @splat(1), .pad = @splat(0), .kdil = @splat(1), .idil = @splat(1), .groups = groups, .flip = flip };
+    var in_empty = im.elemCount() == 0;
+    for (0..spatial) |i| {
+        if (lo[i] < 0 or hi[i] < 0) return failErr("[conv] Padding sizes must be non-negative.");
+        const kd = 1 + kdil[i] * (@as(i64, wm.shape[i + 1]) - 1);
+        const id = 1 + idil[i] * (@as(i64, stops[i + 1]) - starts[i + 1] - 1);
+        const out_size = @divTrunc(id + lo[i] + hi[i] - kd, str[i]) + 1;
+        if (out_size <= 0) return failErr("[conv] Spatial dimensions of input after padding cannot be smaller than weight spatial dimensions.");
+        dims[i + 1] = std.math.cast(i32, out_size) orelse return failErr("[conv] the output is too large");
+        args.str[i] = @intCast(str[i]);
+        args.pad[i] = std.math.cast(i32, lo[i]) orelse return failErr("[conv] padding is too large");
+        args.kdil[i] = @intCast(kdil[i]);
+        args.idil[i] = @intCast(idil[i]);
+        in_empty = in_empty or stops[i + 1] == starts[i + 1];
+    }
+    const out_dims = dims[0 .. spatial + 2];
 
-    const out_dims = [_]i32{
-        std.math.cast(i32, N) orelse return failErr("mlx_conv1d: N exceeds i32"),
-        std.math.cast(i32, L_out) orelse return failErr("mlx_conv1d: L_out exceeds i32"),
-        std.math.cast(i32, C_out) orelse return failErr("mlx_conv1d: C_out exceeds i32"),
-    };
-    const out_dims_c = [_]c_int{ out_dims[0], out_dims[1], out_dims[2] };
-
-    // Empty output (`conv.cpp:1750`): return empty array of out_shape.
-    if (N == 0 or L_out == 0 or C_out == 0) {
-        const empty_out = allocOutputBox(&out_dims, dt) catch return -1;
-        assignResult(res, empty_out);
+    const dt = dtype_rules.promote(im.dtype, wm.dtype);
+    const out_empty = dims[0] == 0 or dims[spatial + 1] == 0;
+    if (out_empty) {
+        assignResult(res, allocOutputBox(out_dims, dt) catch |e| return failErr(@errorName(e)));
         return 0;
     }
+    if (only_padding or in_empty or wm.elemCount() == 0) return mlx_zeros(res, out_dims.ptr, out_dims.len, fromQsDType(dt), s);
 
-    // Empty input or weight, or negative padding consuming all input (`conv.cpp:1756`, `ops.cpp:4920`): zeros.
-    if (only_padding or L_in == 0 or C_in == 0 or K_w == 0) {
-        return mlx_zeros(res, &out_dims_c, 3, fromQsDType(dt), s);
-    }
-
-    const xb_src = xb_sliced_opt orelse xb_raw;
-    const xb_cast = castBox(xb_src, dt) catch return -1;
-    defer xb_cast.release();
-    const xb = ensureContiguousBox(xb_cast) catch return -1;
-    defer xb.release();
-
-    const wb_cast = castBox(wb_raw, dt) catch return -1;
-    defer wb_cast.release();
-    const wb = ensureContiguousBox(wb_cast) catch return -1;
-    defer wb.release();
-
-    const in_strides = [3]i64{ L_in * C_in, C_in, 1 };
-    const wt_strides = [3]i64{ K_w * @divExact(C_in, g64), @divExact(C_in, g64), 1 };
-    const out_strides = [3]i64{ L_out * C_out, C_out, 1 };
-
-    const route = stock_conv1d.routeConv1d(.{
-        .dtype = fdt,
-        .n = out_dims[0],
-        .l_in = std.math.cast(i32, L_in) orelse return failErr("mlx_conv1d: L_in exceeds i32"),
-        .c_in = std.math.cast(i32, C_in) orelse return failErr("mlx_conv1d: C_in exceeds i32"),
-        .c_out = out_dims[2],
-        .k_w = std.math.cast(i32, K_w) orelse return failErr("mlx_conv1d: K_w exceeds i32"),
-        .l_out = out_dims[1],
-        .stride = @intCast(stride),
-        .padding = @intCast(eff_pad),
-        .dilation = @intCast(dilation),
-        .groups = @intCast(groups),
-        .in_strides = in_strides,
-        .wt_strides = wt_strides,
-        .out_strides = out_strides,
-        .in_elem_count = N * L_in * C_in,
-        .out_elem_count = N * L_out * C_out,
-    });
-
-    const out: *ArrayBox = switch (route) {
-        .depthwise_1d => |plan| blk: {
-            const Runner = struct {
-                fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, p: stock_conv1d.Depthwise1dPlan, xt: ext.Tensor, wt: ext.Tensor) ext.Error!void {
-                    return encodeConv1dDepthwise1d(ctx, enc, p, xt, wt, outs[0].outputTensor());
-                }
+    const Run = struct {
+        fn run(in_raw: *ArrayBox, wt_raw: *ArrayBox, out_dt: ext.DType, slice: ?struct { *const [ext.types.MAX_DIMS]c_int, *const [ext.types.MAX_DIMS]c_int }, od: []const i32, a: *const ConvArgs, st: mlx_stream) ext.Error!*ArrayBox {
+            var in = try castBox(in_raw, out_dt);
+            defer in.release();
+            const wt = try castBox(wt_raw, out_dt);
+            defer wt.release();
+            if (slice) |sl| {
+                const ones: [ext.types.MAX_DIMS]c_int = @splat(1);
+                const nd = in.meta().ndim;
+                var cut = mlx_array_new();
+                defer _ = mlx_array_free(cut);
+                try composed(mlx_slice(&cut, arrFromBox(in), sl[0], nd, sl[1], nd, &ones, nd, st));
+                const box = try takeBox(&cut);
+                in.release();
+                in = box;
+            }
+            return switch (od.len) {
+                3 => runConv1D(in, wt, od, a, st),
+                4 => runConv2D(in, wt, od, a, st),
+                else => runConv3D(in, wt, od, a, st),
             };
-            const xt = xb.gpuTensor() catch return -1;
-            const wt = wb.gpuTensor() catch return -1;
-            break :blk encodeOpAlloc1(&.{ xb, wb }, .{ .dims = &out_dims, .dt = dt }, Runner.run, .{ plan, xt, wt }) catch return -1;
-        },
-        .depthwise_2d => |plan| blk: {
-            const Runner = struct {
-                fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, p: stock_conv1d.Depthwise2dPlan, xt: ext.Tensor, wt: ext.Tensor) ext.Error!void {
-                    return encodeConv1dDepthwise2d(ctx, enc, p, xt, wt, outs[0].outputTensor());
-                }
-            };
-            const xt = xb.gpuTensor() catch return -1;
-            const wt = wb.gpuTensor() catch return -1;
-            break :blk encodeOpAlloc1(&.{ xb, wb }, .{ .dims = &out_dims, .dt = dt }, Runner.run, .{ plan, xt, wt }) catch return -1;
-        },
-        .implicit_2d => |plan| blk: {
-            const Runner = struct {
-                fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, p: stock_conv1d.Implicit2dPlan, xt: ext.Tensor, wt: ext.Tensor) ext.Error!void {
-                    return encodeConv1dImplicit2d(ctx, enc, p, xt, wt, outs[0].outputTensor());
-                }
-            };
-            const xt = xb.gpuTensor() catch return -1;
-            const wt = wb.gpuTensor() catch return -1;
-            break :blk encodeOpAlloc1(&.{ xb, wb }, .{ .dims = &out_dims, .dt = dt }, Runner.run, .{ plan, xt, wt }) catch return -1;
-        },
-        .pad_in_channels_2d => |plan| blk: {
-            const xb_pad = conv1dPadLastAxisZeros(xb, plan.extra_c, dt, s) catch return -1;
-            defer xb_pad.release();
-            const wb_pad = conv1dPadLastAxisZeros(wb, plan.extra_c, dt, s) catch return -1;
-            defer wb_pad.release();
-            const Runner = struct {
-                fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, p: stock_conv1d.Implicit2dPlan, xt: ext.Tensor, wt: ext.Tensor) ext.Error!void {
-                    return encodeConv1dImplicit2d(ctx, enc, p, xt, wt, outs[0].outputTensor());
-                }
-            };
-            const xt = xb_pad.gpuTensor() catch return -1;
-            const wt = wb_pad.gpuTensor() catch return -1;
-            break :blk encodeOpAlloc1(&.{ xb_pad, wb_pad }, .{ .dims = &out_dims, .dt = dt }, Runner.run, .{ plan.inner, xt, wt }) catch return -1;
-        },
-        .implicit_2d_general => |plan| blk: {
-            const Runner = struct {
-                fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, p: stock_conv1d.Implicit2dGeneralPlan, xt: ext.Tensor, wt: ext.Tensor) ext.Error!void {
-                    return encodeConv1dImplicit2dGeneral(ctx, enc, p, xt, wt, outs[0].outputTensor());
-                }
-            };
-            const xt = xb.gpuTensor() catch return -1;
-            const wt = wb.gpuTensor() catch return -1;
-            break :blk encodeOpAlloc1(&.{ xb, wb }, .{ .dims = &out_dims, .dt = dt }, Runner.run, .{ plan, xt, wt }) catch return -1;
-        },
-        .explicit_nd2 => |plan| blk: {
-            const unfold_dims = [_]i32{ plan.implicit_m, plan.implicit_k };
-            const RunnerUnfold = struct {
-                fn run(
-                    ctx: *root.Context,
-                    enc: *ext.Encoder,
-                    outs: []const *ArrayBox,
-                    nm: stock_conv1d.KernelName,
-                    p: stock_conv1d.MLXConvParams2,
-                    rows: i32,
-                    kw: i32,
-                    xt: ext.Tensor,
-                ) ext.Error!void {
-                    return encodeConv1dNaiveUnfold2(ctx, enc, nm, p, 0, rows, kw, xt, outs[0].outputTensor());
-                }
-            };
-            const xt = xb.gpuTensor() catch return -1;
-            const in_unfolded = encodeOpAlloc1(
-                &.{xb},
-                .{ .dims = &unfold_dims, .dt = dt },
-                RunnerUnfold.run,
-                .{ plan.unfold_kernel, plan.conv_params, plan.implicit_m, plan.conv_params.wS[0], xt },
-            ) catch return -1;
-            defer in_unfolded.release();
-            break :blk conv1dRunSteelMatmul(
-                in_unfolded,
-                wb,
-                fdt,
-                &out_dims,
-                dt,
-                plan.implicit_m,
-                plan.implicit_n,
-                plan.implicit_k,
-                plan.implicit_k,
-                plan.implicit_k,
-                null,
-                null,
-                .one,
-                1,
-                false,
-            ) catch return -1;
-        },
-        .explicit_nd1 => |plan| blk: {
-            const unfold_dims = [_]i32{ plan.implicit_m, plan.implicit_k };
-            const RunnerUnfold = struct {
-                fn run(
-                    ctx: *root.Context,
-                    enc: *ext.Encoder,
-                    outs: []const *ArrayBox,
-                    nm: stock_conv1d.KernelName,
-                    p: stock_conv1d.MLXConvParams1,
-                    rows: i32,
-                    kw: i32,
-                    xt: ext.Tensor,
-                ) ext.Error!void {
-                    return encodeConv1dNaiveUnfold1(ctx, enc, nm, p, 0, rows, kw, xt, outs[0].outputTensor());
-                }
-            };
-            const xt = xb.gpuTensor() catch return -1;
-            const in_unfolded = encodeOpAlloc1(
-                &.{xb},
-                .{ .dims = &unfold_dims, .dt = dt },
-                RunnerUnfold.run,
-                .{ plan.unfold_kernel, plan.conv_params, plan.implicit_m, plan.conv_params.wS[0], xt },
-            ) catch return -1;
-            defer in_unfolded.release();
-            break :blk conv1dRunSteelMatmul(
-                in_unfolded,
-                wb,
-                fdt,
-                &out_dims,
-                dt,
-                plan.implicit_m,
-                plan.implicit_n,
-                plan.implicit_k,
-                plan.implicit_k,
-                plan.implicit_k,
-                null,
-                null,
-                .one,
-                1,
-                false,
-            ) catch return -1;
-        },
-        .explicit_group_nd1 => |plan| blk: {
-            var wt_swapped = mlx_array_new();
-            defer _ = mlx_array_free(wt_swapped);
-            if (mlx_swapaxes(&wt_swapped, arrFromBox(wb), 1, 2, s) != 0) return -1;
-            const wt_t_raw = deviceBoxFromArr("conv1d", wt_swapped) orelse return -1;
-            const wt_t = ensureContiguousBox(wt_t_raw) catch return -1;
-            defer wt_t.release();
-
-            const unfold_cols = std.math.mul(i32, plan.implicit_k, plan.groups) catch return failErr("mlx_conv1d: unfold width overflow");
-            const unfold_dims = [_]i32{ plan.implicit_m, unfold_cols };
-            const RunnerUnfold = struct {
-                fn run(
-                    ctx: *root.Context,
-                    enc: *ext.Encoder,
-                    outs: []const *ArrayBox,
-                    nm: stock_conv1d.KernelName,
-                    p: stock_conv1d.MLXConvParams1,
-                    rows: i32,
-                    kw: i32,
-                    xt: ext.Tensor,
-                ) ext.Error!void {
-                    return encodeConv1dNaiveUnfold1(ctx, enc, nm, p, 0, rows, kw, xt, outs[0].outputTensor());
-                }
-            };
-            const xt = xb.gpuTensor() catch return -1;
-            const in_unfolded = encodeOpAlloc1(
-                &.{xb},
-                .{ .dims = &unfold_dims, .dt = dt },
-                RunnerUnfold.run,
-                .{ plan.unfold_kernel, plan.conv_params, plan.implicit_m, plan.conv_params.wS[0], xt },
-            ) catch return -1;
-            defer in_unfolded.release();
-
-            var batch: stock_route.BatchDims = .one;
-            batch.ndim = 1;
-            batch.shape[0] = plan.groups;
-            batch.a[0] = plan.implicit_k;
-            batch.b[0] = @as(i64, plan.o_per_group) * @as(i64, plan.implicit_k);
-            break :blk conv1dRunSteelMatmul(
-                in_unfolded,
-                wt_t,
-                fdt,
-                &out_dims,
-                dt,
-                plan.implicit_m,
-                plan.o_per_group,
-                plan.implicit_k,
-                unfold_cols,
-                plan.implicit_k,
-                plan.o_per_group * plan.groups,
-                plan.o_per_group,
-                batch,
-                @intCast(plan.groups),
-                true,
-            ) catch return -1;
-        },
-        .invalid => return failErr("mlx_conv1d: invalid convolution shape"),
+        }
+    };
+    const out = Run.run(in0, wt0, dt, if (has_neg_padding) .{ &starts, &stops } else null, out_dims, &args, s) catch |e| switch (e) {
+        ext.Error.CommandBufferExecutionFailed => return -1,
+        else => return failErr(@errorName(e)),
     };
     assignResult(res, out);
     return 0;
+}
+
+/// `conv_transpose_general` (mlx/ops.cpp:4706-4755).
+fn runConvTranspose(
+    comptime spatial: usize,
+    res: *mlx_array,
+    input: mlx_array,
+    weight: mlx_array,
+    stride: [spatial]c_int,
+    padding: [spatial]c_int,
+    dilation: [spatial]c_int,
+    output_padding: [spatial]c_int,
+    groups: c_int,
+    s: mlx_stream,
+) c_int {
+    const in = deviceBoxFromArr("conv", input) orelse return -1;
+    const wt = deviceBoxFromArr("conv", weight) orelse return -1;
+    if (in.storage == .empty or wt.storage == .empty) return failErr("[conv] the array handle is empty");
+    if (in.meta().ndim != spatial + 2 or wt.meta().ndim != spatial + 2) return failErr("[conv] Invalid input or weight dimensions for the transposed convolution.");
+    var lo: [spatial]c_int = undefined;
+    var hi: [spatial]c_int = undefined;
+    for (0..spatial) |i| {
+        const ws: i64 = @as(i64, wt.meta().shape[i + 1]) - 1;
+        const is: i64 = @as(i64, in.meta().shape[i + 1]) - 1;
+        const wt_size = 1 + @as(i64, dilation[i]) * ws;
+        const conv_output_shape = is * stride[i] - 2 * @as(i64, padding[i]) + @as(i64, dilation[i]) * ws + 1;
+        const out_size = 1 + @as(i64, stride[i]) * is;
+        lo[i] = std.math.cast(c_int, wt_size - padding[i] - 1) orelse return failErr("[conv] padding is too large");
+        hi[i] = std.math.cast(c_int, conv_output_shape - out_size + padding[i] + output_padding[i]) orelse return failErr("[conv] padding is too large");
+    }
+    const ones: [spatial]c_int = @splat(1);
+    return runConvGeneral(res, input, weight, .{ &ones, spatial }, .{ &lo, spatial }, .{ &hi, spatial }, .{ &dilation, spatial }, .{ &stride, spatial }, groups, true, s);
+}
+
+pub fn mlx_conv1d(res: *mlx_array, input: mlx_array, weight: mlx_array, stride: c_int, padding: c_int, dilation: c_int, groups: c_int, s: mlx_stream) callconv(.c) c_int {
+    const pad = [_]c_int{padding};
+    return runConvGeneral(res, input, weight, .{ &[_]c_int{stride}, 1 }, .{ &pad, 1 }, .{ &pad, 1 }, .{ &[_]c_int{dilation}, 1 }, .{ &[_]c_int{1}, 1 }, groups, false, s);
+}
+
+pub fn mlx_conv2d(res: *mlx_array, input: mlx_array, weight: mlx_array, stride_0: c_int, stride_1: c_int, padding_0: c_int, padding_1: c_int, dilation_0: c_int, dilation_1: c_int, groups: c_int, s: mlx_stream) callconv(.c) c_int {
+    const pad = [_]c_int{ padding_0, padding_1 };
+    return runConvGeneral(res, input, weight, .{ &[_]c_int{ stride_0, stride_1 }, 2 }, .{ &pad, 2 }, .{ &pad, 2 }, .{ &[_]c_int{ dilation_0, dilation_1 }, 2 }, .{ &[_]c_int{ 1, 1 }, 2 }, groups, false, s);
+}
+
+pub fn mlx_conv3d(res: *mlx_array, input: mlx_array, weight: mlx_array, stride_0: c_int, stride_1: c_int, stride_2: c_int, padding_0: c_int, padding_1: c_int, padding_2: c_int, dilation_0: c_int, dilation_1: c_int, dilation_2: c_int, groups: c_int, s: mlx_stream) callconv(.c) c_int {
+    const pad = [_]c_int{ padding_0, padding_1, padding_2 };
+    return runConvGeneral(res, input, weight, .{ &[_]c_int{ stride_0, stride_1, stride_2 }, 3 }, .{ &pad, 3 }, .{ &pad, 3 }, .{ &[_]c_int{ dilation_0, dilation_1, dilation_2 }, 3 }, .{ &[_]c_int{ 1, 1, 1 }, 3 }, groups, false, s);
+}
+
+pub fn mlx_conv_general(res: *mlx_array, input: mlx_array, weight: mlx_array, stride: ?[*]const c_int, stride_num: usize, padding_lo: ?[*]const c_int, padding_lo_num: usize, padding_hi: ?[*]const c_int, padding_hi_num: usize, kernel_dilation: ?[*]const c_int, kernel_dilation_num: usize, input_dilation: ?[*]const c_int, input_dilation_num: usize, groups: c_int, flip: bool, s: mlx_stream) callconv(.c) c_int {
+    return runConvGeneral(res, input, weight, .{ stride, stride_num }, .{ padding_lo, padding_lo_num }, .{ padding_hi, padding_hi_num }, .{ kernel_dilation, kernel_dilation_num }, .{ input_dilation, input_dilation_num }, groups, flip, s);
+}
+
+pub fn mlx_conv_transpose1d(res: *mlx_array, input: mlx_array, weight: mlx_array, stride: c_int, padding: c_int, dilation: c_int, output_padding: c_int, groups: c_int, s: mlx_stream) callconv(.c) c_int {
+    return runConvTranspose(1, res, input, weight, .{stride}, .{padding}, .{dilation}, .{output_padding}, groups, s);
+}
+
+pub fn mlx_conv_transpose2d(res: *mlx_array, input: mlx_array, weight: mlx_array, stride_0: c_int, stride_1: c_int, padding_0: c_int, padding_1: c_int, dilation_0: c_int, dilation_1: c_int, output_padding_0: c_int, output_padding_1: c_int, groups: c_int, s: mlx_stream) callconv(.c) c_int {
+    return runConvTranspose(2, res, input, weight, .{ stride_0, stride_1 }, .{ padding_0, padding_1 }, .{ dilation_0, dilation_1 }, .{ output_padding_0, output_padding_1 }, groups, s);
+}
+
+pub fn mlx_conv_transpose3d(res: *mlx_array, input: mlx_array, weight: mlx_array, stride_0: c_int, stride_1: c_int, stride_2: c_int, padding_0: c_int, padding_1: c_int, padding_2: c_int, dilation_0: c_int, dilation_1: c_int, dilation_2: c_int, output_padding_0: c_int, output_padding_1: c_int, output_padding_2: c_int, groups: c_int, s: mlx_stream) callconv(.c) c_int {
+    return runConvTranspose(3, res, input, weight, .{ stride_0, stride_1, stride_2 }, .{ padding_0, padding_1, padding_2 }, .{ dilation_0, dilation_1, dilation_2 }, .{ output_padding_0, output_padding_1, output_padding_2 }, groups, s);
+}
+
+/// `hadamard_transform` (mlx/ops.cpp:542-569).
+pub fn mlx_hadamard_transform(res: *mlx_array, a: mlx_array, scale_: mlx_optional_float, s: mlx_stream) callconv(.c) c_int {
+    const src = deviceBoxFromArr("hadamard_transform", a) orelse return -1;
+    if (src.storage == .empty) return failErr("[hadamard_transform] the array handle is empty");
+    const size = src.meta().elemCount();
+    if (size == 0) return failErr("[hadamard_transform] Does not support empty arrays.");
+    const nd = src.meta().ndim;
+    const n: i32 = if (nd > 0) src.meta().shape[nd - 1] else 1;
+    const scale: f32 = if (scale_.has_value) scale_.value else @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(n))));
+    const dt: ext.DType = if (isFloatDType(src.meta().dtype)) src.meta().dtype else .float32;
+    if (n == 1) {
+        if (scale == 1) return mlx_array_set(res, a);
+        const scale_f32 = mlx_array_new_float(scale);
+        defer _ = mlx_array_free(scale_f32);
+        var factor = mlx_array_new();
+        defer _ = mlx_array_free(factor);
+        if (mlx_astype(&factor, scale_f32, fromQsDType(dt), s) != 0) return -1;
+        return mlx_multiply(res, a, factor, s);
+    }
+    const plan = stock_hadamard.decompose(@intCast(n)) orelse return failErr("[hadamard] Only supports n = m*2^k where m in (1, 12, 20, 28) and k <= 26.");
+    const fdt = stock_route.FloatDType.fromDType(dt) orelse return failErr("[hadamard_transform] unsupported dtype");
+    const cast = castBox(src, dt) catch |e| return failErr(@errorName(e));
+    defer cast.release();
+    const in = ensureContiguousBox(cast) catch |e| return failErr(@errorName(e));
+    defer in.release();
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, f: stock_route.FloatDType, p: stock_hadamard.Plan, total: u64, sc: f32, it: ext.Tensor) ext.Error!void {
+            return stock_hadamard.encode(ctx, enc, f, p, total, sc, it, outs[0].outputTensor());
+        }
+    };
+    const in_t = in.gpuTensor() catch |e| return failErr(@errorName(e));
+    const out = encodeOpAlloc1(&.{in}, .{ .dims = in.meta().shapeSlice(), .dt = dt }, Runner.run, .{ fdt, plan, size, scale, in_t }) catch |e| return failErr(@errorName(e));
+    assignResult(res, out);
+    return 0;
+}
+
+/// `fftshift_impl` (mlx/fft.cpp:228-256): a roll by half of each axis, which takes every dtype.
+fn runFftShift(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, inverse: bool, s: mlx_stream) c_int {
+    const src = deviceBoxFromArr("fftshift", a) orelse return -1;
+    if (src.storage == .empty) return failErr("[fftshift] the array handle is empty");
+    if (axes_num == 0) return mlx_array_set(res, a);
+    const ax = (axes orelse return failErr("[fftshift] the axes pointer is null"))[0..axes_num];
+    const shifts = std.heap.c_allocator.alloc(c_int, axes_num) catch return failErr("OutOfMemory");
+    defer std.heap.c_allocator.free(shifts);
+    for (ax, shifts) |axis, *shift| {
+        const i = normAxis(axis, src.meta().ndim) orelse return failErr("[fftshift] Invalid axis for the array's dimensions.");
+        const half = @divTrunc(src.meta().shape[i], 2);
+        shift.* = if (inverse) -half else half;
+    }
+    return mlx_roll_axes(res, a, shifts.ptr, axes_num, ax.ptr, axes_num, s);
+}
+
+pub fn mlx_fft_fftshift(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, s: mlx_stream) callconv(.c) c_int {
+    return runFftShift(res, a, axes, axes_num, false, s);
+}
+
+pub fn mlx_fft_ifftshift(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, s: mlx_stream) callconv(.c) c_int {
+    return runFftShift(res, a, axes, axes_num, true, s);
+}
+
+/// `fftfreq` and `rfftfreq` (mlx/fft.cpp:301-352) with mlx-c's dtype, float32.
+fn runFftFreq(res: *mlx_array, n: c_int, d: f64, real: bool, s: mlx_stream) c_int {
+    if (n <= 0) return failErr("[fftfreq] `n` must be greater than 0.");
+    if (d == 0) return failErr("[fftfreq] `d` must be non-zero.");
+    const len: f64 = @floatFromInt(n);
+    var freqs = mlx_array_new();
+    defer _ = mlx_array_free(freqs);
+    if (real) {
+        if (mlx_arange(&freqs, 0, @floatFromInt(@divTrunc(n, 2) + 1), 1, .float32, s) != 0) return -1;
+    } else {
+        var pos = mlx_array_new();
+        defer _ = mlx_array_free(pos);
+        var neg = mlx_array_new();
+        defer _ = mlx_array_free(neg);
+        if (mlx_arange(&pos, 0, @floatFromInt(@divTrunc(@as(i64, n) + 1, 2)), 1, .float32, s) != 0) return -1;
+        if (mlx_arange(&neg, @floatFromInt(-@divTrunc(n, 2)), 0, 1, .float32, s) != 0) return -1;
+        const parts = mlx_vector_array_new_data(&[_]mlx_array{ pos, neg }, 2);
+        defer _ = mlx_vector_array_free(parts);
+        if (mlx_concatenate_axis(&freqs, parts, 0, s) != 0) return -1;
+    }
+    const scale = mlx_array_new_float(@floatCast(1.0 / (len * d)));
+    defer _ = mlx_array_free(scale);
+    return mlx_multiply(res, freqs, scale, s);
+}
+
+pub fn mlx_fft_fftfreq(res: *mlx_array, n: c_int, d: f64, s: mlx_stream) callconv(.c) c_int {
+    return runFftFreq(res, n, d, false, s);
+}
+
+pub fn mlx_fft_rfftfreq(res: *mlx_array, n: c_int, d: f64, s: mlx_stream) callconv(.c) c_int {
+    return runFftFreq(res, n, d, true, s);
 }
 
 // ── Fast NN Ops: RMSNorm, LayerNorm, RoPE, RoPE Dynamic, SDPA ───────────────
