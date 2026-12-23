@@ -6103,6 +6103,303 @@ test "#225 Lane A (D01): DoubleBufferedScheduler.submitAsync(*Step) completes KV
     try ledger.close();
 }
 
+test "#225 Lane B (R01/R02/R04): Step.beginCapture, KvPool.replay padding/CoW/refusals, and compactGraphArena patch preservation" {
+    const alloc = std.testing.allocator;
+    FakeBackend.reset();
+
+    var env: StepKvTestEnv = undefined;
+    try env.initInPlace(alloc);
+    defer env.deinit(alloc);
+
+    var ledger = try qs.kv.Ledger.init(alloc, .{
+        .max_slots = 4,
+        .num_pages = 8,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
+        .enforce_owner_thread = true,
+    });
+    defer ledger.deinit();
+
+    var pool = try qs.kv.KvPool.init(alloc, &env.ctx, &ledger, .{
+        .num_layers = 1,
+        .num_kv_heads = 2,
+        .head_dim = 16,
+    });
+    defer pool.deinit();
+
+    var ledger_other = try qs.kv.Ledger.init(alloc, .{
+        .max_slots = 2,
+        .num_pages = 4,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
+        .enforce_owner_thread = true,
+    });
+    defer ledger_other.deinit();
+
+    var pool_other = try qs.kv.KvPool.init(alloc, &env.ctx, &ledger_other, .{
+        .num_layers = 1,
+        .num_kv_heads = 2,
+        .head_dim = 16,
+    });
+    defer pool_other.deinit();
+
+    const HQ: u32 = 4;
+    const HKV: u32 = 2;
+    const D: u32 = 16;
+    const CAP_B: u32 = 2;
+    const CAP_S: u32 = 2;
+    const CAP_MAX_PAGES: u32 = 2;
+    const rcfg: qs.kv.RopeAppendConfig = .{ .hq = HQ, .rope_dims = 8 };
+    const acfg: qs.kv.PagedAttentionConfig = .{ .scale = 0.25, .is_causal = true };
+
+    var cap_arena = try env.ctx.createArena(65536);
+    defer cap_arena.deinit();
+    var exec_arena = try env.ctx.createArena(65536);
+    defer exec_arena.deinit();
+    var live_arena = try env.ctx.createArena(65536);
+    defer live_arena.deinit();
+
+    // Allocate caller patch inputs in cap_arena so we also prove compactGraphArena skips patch tensors.
+    const qkv_cap_raw = try cap_arena.allocTensor(&.{ CAP_S, (HQ + 2 * HKV) * D }, .bfloat16);
+    const pos_cap_raw = try cap_arena.allocTensor(&.{CAP_S}, .int32);
+    const qkv_patch = try qkv_cap_raw.withPatch(0);
+    const pos_patch = try pos_cap_raw.withPatch(1);
+
+    var graph = qs.ReplayGraph.init(alloc);
+    defer graph.deinit();
+
+    var o_cap: qs.Tensor = undefined;
+    var q_rot_off: usize = 0;
+    var q_rot_size: usize = 0;
+    var o_cap_off: usize = 0;
+    var o_cap_size: usize = 0;
+    {
+        var cap_step = try qs.llm.Step.beginCapture(&env.ctx, &cap_arena, &graph);
+        defer cap_step.deinit();
+        try std.testing.expect(cap_step.isCapture());
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, .encoding), cap_step.phase());
+        try std.testing.expectError(Error.UnsupportedOperation, cap_step.submit());
+        try std.testing.expectError(Error.UnsupportedOperation, cap_step.wait());
+        try std.testing.expectError(Error.UnsupportedOperation, cap_step.bindKv(&pool, &.{}, .{}));
+
+        const cap_lease = try cap_step.bindKvForCapture(&pool, .{
+            .batch_size = CAP_B,
+            .slot_mapping_len = CAP_S,
+            .max_pages = CAP_MAX_PAGES,
+            .reserved_patch_base = 2,
+        });
+        try std.testing.expect(!cap_step.hasKvLease());
+        try std.testing.expectEqual(@as(?qs.kv.LeaseView, null), cap_step.kvLeaseView());
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+
+        const q_rot = try cap_step.ropePagedAppend(cap_lease, 0, qkv_patch, null, null, pos_patch, rcfg);
+        q_rot_off = q_rot.byteOffset();
+        q_rot_size = cap_arena.used() - q_rot_off;
+
+        const q_4d = try cap_step.view(q_rot, &.{ CAP_B, 1, HQ, D });
+        o_cap = try cap_step.pagedAttention(cap_lease, 0, q_4d, acfg);
+        o_cap_off = o_cap.byteOffset();
+        o_cap_size = cap_arena.used() - o_cap_off;
+
+        try cap_step.finish();
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, null), cap_step.phase());
+    }
+
+    // Capture recorded exact KvCaptureMeta and did NOT mutate the ledger.
+    try std.testing.expect(graph.isKvGraph());
+    try std.testing.expectEqual(@as(usize, 2), graph.cmdCount());
+    const meta = graph.kv_capture orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(pool.id, meta.pool_id);
+    try std.testing.expectEqual(CAP_B, meta.batch_size);
+    try std.testing.expectEqual(CAP_S, meta.slot_mapping_len);
+    try std.testing.expectEqual(CAP_MAX_PAGES, meta.max_pages);
+    try std.testing.expectEqual(@as(u16, 2), meta.block_tables_patch_id);
+    try std.testing.expectEqual(@as(u16, 3), meta.slot_mapping_patch_id);
+    try std.testing.expectEqual(@as(u16, 4), meta.seq_lens_patch_id);
+    try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+
+    // R04: compactGraphArena MUST NOT move or allocate target_arena space for patch tensors
+    // in `out_specs` (fails on main when a `.buffer_patch` tensor backed by `cap_arena` is passed).
+    {
+        var allocs = [_]qs.replay.ArenaAlloc{
+            .{ .old_off = qkv_cap_raw.byteOffset(), .size = pos_cap_raw.byteOffset() - qkv_cap_raw.byteOffset() },
+            .{ .old_off = pos_cap_raw.byteOffset(), .size = q_rot_off - pos_cap_raw.byteOffset() },
+            .{ .old_off = q_rot_off, .size = q_rot_size },
+            .{ .old_off = o_cap_off, .size = o_cap_size },
+        };
+        const waves = [_]u32{ 0, 1 };
+        var out_specs = [_]qs.Tensor{ qkv_patch, o_cap };
+        const hw = try graph.compactGraphArena(&out_specs, &allocs, &waves, cap_arena.buf.raw, &exec_arena);
+        // Patch tensor `out_specs[0]` MUST stay untouched (still patch_id=0 on cap_arena, NOT marked used).
+        try std.testing.expect(!allocs[0].used);
+        try std.testing.expect(!allocs[1].used);
+        try std.testing.expectEqual(@as(?u16, 0), out_specs[0].patchId());
+        try std.testing.expectEqual(cap_arena.buf.raw, out_specs[0].mtlBuf().?);
+        // Real output `out_specs[1]` was relocated into `exec_arena` and compacted_hw covers only real intermediates.
+        try std.testing.expect(allocs[2].used);
+        try std.testing.expect(allocs[3].used);
+        try std.testing.expectEqual(exec_arena.buf.raw, out_specs[1].mtlBuf().?);
+        try std.testing.expect(hw <= q_rot_size + o_cap_size);
+    }
+
+    // Live inputs for replay calls.
+    var live_qkv_buf = try env.ctx.allocBuffer(CAP_S * (HQ + 2 * HKV) * D * 2);
+    defer live_qkv_buf.deinit();
+    var live_pos_buf = try env.ctx.allocBuffer(CAP_S * 4);
+    defer live_pos_buf.deinit();
+    const live_qkv = try live_qkv_buf.asTensor(&.{ CAP_S, (HQ + 2 * HKV) * D }, .bfloat16);
+    const live_pos = try live_pos_buf.asTensor(&.{CAP_S}, .int32);
+    const live_patches = [_]qs.Tensor{ live_qkv, live_pos };
+
+    const seq0 = try pool.open();
+    const seq1 = try pool.open();
+    const seq2 = try pool.open();
+    const seq_other = try pool_other.open();
+
+    // Direct ReplayGraph.replay MUST still refuse the captured KV graph.
+    {
+        var cb = try env.ctx.beginCommandBuffer(true);
+        const cb_rec = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb_rec);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        defer enc.end();
+        try std.testing.expectError(Error.UnsupportedOperation, graph.replay(&enc, &live_patches));
+    }
+
+    // Refusal matrix on KvPool.replay (zero leaked leases on every refusal).
+    {
+        var empty_graph = qs.ReplayGraph.init(alloc);
+        defer empty_graph.deinit();
+
+        var st = try qs.llm.Step.begin(&env.ctx, &live_arena);
+        const cb_rec = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb_rec);
+        defer st.deinit();
+
+        // Uncaptured graph refused.
+        try std.testing.expectError(
+            Error.UnsupportedOperation,
+            pool.replay(&st, &empty_graph, &.{.{ .seq = seq0, .append = 1, .tokens = &.{1} }}, &live_patches),
+        );
+        // Wrong pool refused (pool_other cannot replay pool's captured graph).
+        try std.testing.expectError(
+            Error.UnsupportedOperation,
+            pool_other.replay(&st, &graph, &.{.{ .seq = seq_other, .append = 1, .tokens = &.{1} }}, &live_patches),
+        );
+        // Wrong caller patch count refused.
+        try std.testing.expectError(
+            Error.InvalidShape,
+            pool.replay(&st, &graph, &.{.{ .seq = seq0, .append = 1, .tokens = &.{1} }}, live_patches[0..1]),
+        );
+        // Batch overflow (`items.len > CAP_B`) refused.
+        try std.testing.expectError(
+            Error.InvalidShape,
+            pool.replay(&st, &graph, &.{
+                .{ .seq = seq0, .append = 0 },
+                .{ .seq = seq1, .append = 0 },
+                .{ .seq = seq2, .append = 0 },
+            }, &live_patches),
+        );
+        // Total appends overflow (`total_appends > CAP_S`) refused.
+        try std.testing.expectError(
+            Error.InvalidShape,
+            pool.replay(&st, &graph, &.{.{ .seq = seq0, .append = 3, .tokens = &.{ 1, 2, 3 } }}, &live_patches),
+        );
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+        try std.testing.expect(!st.hasKvLease());
+        try st.finish();
+    }
+
+    // Sequence exceeding captured `max_pages` (2 pages * 4 = 8 tokens -> 9th token refused with SequenceTooLong).
+    {
+        // Pre-populate seq0 with 8 tokens (2 pages) via normal eager bindKv.
+        var st_fill = try qs.llm.Step.begin(&env.ctx, &live_arena);
+        const cb_fill = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb_fill);
+        defer st_fill.deinit();
+        const toks8 = [_]i32{ 10, 11, 12, 13, 14, 15, 16, 17 };
+        _ = try st_fill.bindKv(&pool, &.{.{ .seq = seq0, .append = 8, .tokens = &toks8 }}, .{});
+        try st_fill.submit();
+        FakeBackend.fireCb(cb_fill, 0);
+        _ = try st_fill.wait();
+        try std.testing.expectEqual(@as(u32, 8), try ledger.seqLen(seq0));
+
+        var st_ovf = try qs.llm.Step.begin(&env.ctx, &live_arena);
+        const cb_ovf = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb_ovf);
+        defer st_ovf.deinit();
+        try std.testing.expectError(
+            qs.kv.Error.SequenceTooLong,
+            pool.replay(&st_ovf, &graph, &.{.{ .seq = seq0, .append = 1, .tokens = &.{18} }}, &live_patches),
+        );
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+        try st_ovf.finish();
+    }
+
+    // Underfilled batch (`actual_B = 1 < CAP_B = 2`, `actual_S = 1 < CAP_S = 2`) succeeds via KvPool.replay,
+    // binds a fresh lease, and completes cleanly on `step.wait()`.
+    {
+        var st = try qs.llm.Step.begin(&env.ctx, &live_arena);
+        const cb_rec = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb_rec);
+        defer st.deinit();
+        if (exec_arena.ownerHold()) |own| try st.addGraphHold(own);
+        try pool.replay(&st, &graph, &.{.{ .seq = seq1, .append = 1, .tokens = &.{42} }}, &live_patches);
+        try std.testing.expect(st.hasKvLease());
+        try std.testing.expectEqual(@as(u32, 1), ledger.stats().active_leases);
+        try st.submit();
+        FakeBackend.fireCb(cb_rec, 0);
+        _ = try st.wait();
+        try std.testing.expectEqual(@as(u32, 1), try ledger.seqLen(seq1));
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+        try st.finish();
+    }
+
+    // Live CoW during KvPool.replay: donate seq0's page 0 (`keep_len = 4` -> radix ref),
+    // attach onto seq2 (`refs == 2`), rewind seq2 to 2 (mid-page boundary), and replay an append -> CoW copy!
+    {
+        var donated: [2]u32 = undefined;
+        const er = try pool.end(seq0, 4, &donated);
+        try std.testing.expectEqual(@as(u32, 1), er.donated_pages);
+        const p0 = donated[0];
+        defer ledger.releaseRadixPage(p0) catch {};
+
+        const pref = [_]i32{ 10, 11, 12, 13 };
+        const attached = try pool.attachPrefix(seq2, &.{p0}, &pref);
+        try std.testing.expectEqual(@as(u32, 4), attached);
+        _ = try pool.rewind(seq2, 2);
+        try std.testing.expectEqual(@as(u32, 2), (try ledger.pageRefs(p0)));
+
+        var st_cow = try qs.llm.Step.begin(&env.ctx, &live_arena);
+        const cb_cow = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb_cow);
+        defer st_cow.deinit();
+        if (exec_arena.ownerHold()) |own| try st_cow.addGraphHold(own);
+        try pool.replay(&st_cow, &graph, &.{.{ .seq = seq2, .append = 1, .tokens = &.{99} }}, &live_patches);
+        const lv = st_cow.kvLeaseView().?;
+        try std.testing.expectEqual(@as(usize, 1), lv.cow_copies.len);
+        try std.testing.expectEqual(p0, lv.cow_copies[0].src_page);
+        try std.testing.expectEqual(@as(u32, 2), lv.cow_copies[0].copy_tokens);
+        try st_cow.submit();
+        FakeBackend.fireCb(cb_cow, 0);
+        _ = try st_cow.wait();
+        try std.testing.expectEqual(@as(u32, 3), try ledger.seqLen(seq2));
+        try std.testing.expect((try ledger.seqPages(seq2))[0] != p0);
+        try st_cow.finish();
+    }
+
+    _ = try pool.end(seq1, 0, null);
+    _ = try pool.end(seq2, 0, null);
+    _ = try pool_other.end(seq_other, 0, null);
+    try pool.close();
+    try pool_other.close();
+    try ledger.close();
+    try ledger_other.close();
+}
+
 test "runtime lifetime #777 (D2): Context.id is strictly monotonic and non-zero" {
     const id1 = qs.Context.nextId();
     const id2 = qs.Context.nextId();

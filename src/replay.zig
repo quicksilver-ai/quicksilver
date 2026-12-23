@@ -332,6 +332,21 @@ pub const DispatchCmd = struct {
     tgmem_idx: u32 = 0,
 };
 
+pub const KvCaptureMeta = struct {
+    /// Unique `KvPool` identity that owns the captured per-layer K/V buffers.
+    pool_id: u64,
+    /// Captured batch size `B` (rows in `block_tables` and `seq_lens`).
+    batch_size: u32,
+    /// Captured `slot_mapping` length `S` (tokens appended per step).
+    slot_mapping_len: u32,
+    /// Captured `max_pages` column width of `block_tables` (`[B, max_pages]`).
+    max_pages: u32,
+    /// Reserved patch slot IDs filled by `KvPool.replay` (`[base, base + 3)`).
+    block_tables_patch_id: u16,
+    slot_mapping_patch_id: u16,
+    seq_lens_patch_id: u16,
+};
+
 pub const ReplayGraph = struct {
     allocator: std.mem.Allocator,
     cmds: std.ArrayListUnmanaged(DispatchCmd) = .empty,
@@ -341,6 +356,8 @@ pub const ReplayGraph = struct {
     baked_binds: std.ArrayListUnmanaged(hal.ReplayBind) = .empty,
     baked_vt: ?*const hal.VTable = null,
     baked_valid: bool = false,
+    /// Captured KV shape and reserved patch IDs set by `Step.bindKvForCapture` (`#225` Lane B).
+    kv_capture: ?KvCaptureMeta = null,
     /// Single-owner alias contract recorded by `scheduleConcurrentGraph*` so `checkLive` /
     /// `replayWithMode` fails closed if live `patch_tensors` (including post-schedule direct or
     /// pooled output slots) introduce unmodeled handle/host-range aliasing or Metal dual-handle
@@ -382,6 +399,7 @@ pub const ReplayGraph = struct {
         self.baked_binds.clearRetainingCapacity();
         self.baked_vt = null;
         self.baked_valid = false;
+        self.kv_capture = null;
         self.sched_alias_active = false;
         self.sched_any_patch_written = false;
         self.sched_any_ext_written = false;
@@ -460,6 +478,7 @@ pub const ReplayGraph = struct {
     /// (`src/kv/kernels.zig`). KV graphs are refused by `ReplayGraph.replay` and `replayWithMode`
     /// so callers cannot replay stale KV tables without a fresh ledger lease (`#225` Lane B).
     pub fn isKvGraph(self: *const ReplayGraph) bool {
+        if (self.kv_capture != null) return true;
         for (self.cmds.items) |cmd| {
             if (kv_kernels.isKvKernelId(cmd.pso.kernel_id)) return true;
         }
@@ -741,7 +760,7 @@ pub const ReplayGraph = struct {
 
     /// Replay every recorded dispatch onto `enc` using the requested barrier emission policy.
     /// Refuses KV graphs (`Error.UnsupportedOperation`, zero dispatches) because KV dispatches
-    /// must bind a fresh ledger lease rather than replaying stale page tables (`#225` Lane B).
+    /// must bind a fresh ledger lease via `KvPool.replay` rather than replaying stale page tables (`#225` Lane B).
     pub fn replayWithMode(
         self: *const ReplayGraph,
         enc: *Encoder,
@@ -749,6 +768,18 @@ pub const ReplayGraph = struct {
         barrier_mode: BarrierMode,
     ) Error!void {
         if (self.isKvGraph()) return Error.UnsupportedOperation;
+        return self.replayWithModeForKvPool(enc, patch_tensors, barrier_mode);
+    }
+
+    /// Internal replay path invoked by `replayWithMode` (non-KV graphs) and `KvPool.replay`
+    /// (after binding a fresh KV lease and filling reserved KV table patch slots).
+    /// Confined to `src/replay.zig` and `src/llm.zig` by `zigcheck` `KV-3`.
+    pub fn replayWithModeForKvPool(
+        self: *const ReplayGraph,
+        enc: *Encoder,
+        patch_tensors: []const Tensor,
+        barrier_mode: BarrierMode,
+    ) Error!void {
         try enc.checkLive();
         try self.checkLive(patch_tensors, barrier_mode, enc.vt.kind);
         if (enc.raw != null) {
@@ -1715,7 +1746,7 @@ pub const ReplayGraph = struct {
             }
         }
         for (out_specs) |os| {
-            if (os.mtlBuf() == cap_raw) {
+            if (os.patchId() == null and os.mtlBuf() == cap_raw) {
                 const ai = findArenaAlloc(allocs, os.byteOffset()) orelse return Error.InvalidShape;
                 allocs[ai].used = true;
                 if (allocs[ai].first_cmd == std.math.maxInt(u32)) allocs[ai].first_cmd = 0;
@@ -1802,7 +1833,7 @@ pub const ReplayGraph = struct {
             }
         }
         for (out_specs) |*os| {
-            if (os.mtlBuf() == cap_raw) {
+            if (os.patchId() == null and os.mtlBuf() == cap_raw) {
                 const ai = findArenaAlloc(allocs, os.byteOffset()) orelse return Error.InvalidShape;
                 const delta = os.byteOffset() - allocs[ai].old_off;
                 const new_off = std.math.add(usize, allocs[ai].new_off, delta) catch return Error.InvalidShape;

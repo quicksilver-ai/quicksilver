@@ -51,9 +51,19 @@ pub const PagedAttentionConfig = struct {
     softcap: f32 = 0.0,
 };
 
-/// Lightweight read-only handle returned by `Step.bindKv` and presented to `Step.pagedAppend`,
-/// `Step.ropePagedAppend`, and `Step.pagedAttention`. Valid only while the owning `Step` holds
-/// the matching active lease.
+/// Captured KV replay shape passed to `Step.bindKvForCapture` (`#225` Lane B).
+/// Reserves 3 contiguous patch slots `[reserved_patch_base, reserved_patch_base + 3)` for
+/// `block_tables`, `slot_mapping`, and `seq_lens` (filled automatically by `KvPool.replay`).
+pub const CaptureShape = struct {
+    batch_size: u32,
+    slot_mapping_len: u32 = 0,
+    max_pages: u32,
+    reserved_patch_base: u16 = 0,
+};
+
+/// Lightweight read-only handle returned by `Step.bindKv` (or `Step.bindKvForCapture`) and
+/// presented to `Step.pagedAppend`, `Step.ropePagedAppend`, and `Step.pagedAttention`.
+/// Valid only while the owning `Step` holds the matching active lease.
 pub const KvLease = struct {
     id: quickcache.LeaseId,
     pool: *KvPool,
@@ -80,7 +90,10 @@ pub const LeaseGpuTables = struct {
     }
 };
 
+var next_pool_id: std.atomic.Value(u64) = .init(1);
+
 pub const KvPool = struct {
+    id: u64,
     allocator: Allocator,
     ctx: *qs.Context,
     ledger: *quickcache.Ledger,
@@ -160,6 +173,7 @@ pub const KvPool = struct {
         }
 
         return .{
+            .id = next_pool_id.fetchAdd(1, .monotonic),
             .allocator = allocator,
             .ctx = ctx,
             .ledger = ledger,
@@ -310,7 +324,185 @@ pub const KvPool = struct {
         try self.v_layers[layer].copyToHost(self.ctx.queue, dst_v, 0);
     }
 
-    // ── Step-only Phase 1/2 bind & encode entrypoints ───────────────────────
+    /// Replay a KV `ReplayGraph` captured against this `KvPool` onto live `step` (`#225` Lane B).
+    /// Binds a fresh ledger lease (with column padding `pad_max_pages = meta.max_pages` and hard
+    /// cap `max_pages_limit = meta.max_pages`), pads trailing batch rows / slot-mapping entries
+    /// with inert sentinels (`block_tables = -1`, `slot_mapping = -1`, `seq_lens = 0`), encodes
+    /// any live copy-on-write page copies before replaying, fills the 3 reserved KV table patch
+    /// slots, and replays `graph` onto `step`.
+    pub fn replay(
+        self: *KvPool,
+        step: *qs.llm.Step,
+        graph: *const qs.ReplayGraph,
+        items: []const quickcache.BindItem,
+        patches: []const Tensor,
+    ) (Error || quickcache.Error)!void {
+        return self.replayWithMode(step, graph, items, patches, .scheduled);
+    }
+
+    /// Variant of `KvPool.replay` selecting an explicit `ReplayGraph.BarrierMode`.
+    pub fn replayWithMode(
+        self: *KvPool,
+        step: *qs.llm.Step,
+        graph: *const qs.ReplayGraph,
+        items: []const quickcache.BindItem,
+        patches: []const Tensor,
+        barrier_mode: qs.ReplayGraph.BarrierMode,
+    ) (Error || quickcache.Error)!void {
+        const meta = graph.kv_capture orelse return Error.UnsupportedOperation;
+        if (meta.pool_id != self.id) return Error.UnsupportedOperation;
+        if (self.closed) return quickcache.Error.InvalidState;
+        if (meta.batch_size == 0 or meta.max_pages == 0) return Error.InvalidShape;
+        if (meta.block_tables_patch_id != patches.len or
+            meta.slot_mapping_patch_id != meta.block_tables_patch_id + 1 or
+            meta.seq_lens_patch_id != meta.block_tables_patch_id + 2 or
+            @as(usize, meta.seq_lens_patch_id) >= 512)
+        {
+            return Error.InvalidShape;
+        }
+        if (items.len == 0 or items.len > meta.batch_size) return Error.InvalidShape;
+        var total_appends: u64 = 0;
+        for (items) |it| {
+            total_appends = std.math.add(u64, total_appends, it.append) catch return Error.InvalidShape;
+        }
+        if (total_appends > meta.slot_mapping_len) return Error.InvalidShape;
+
+        const tables = try step.bindKvPaddedForReplay(
+            self,
+            items,
+            .{
+                .pad_max_pages = meta.max_pages,
+                .max_pages_limit = meta.max_pages,
+            },
+            meta.batch_size,
+            meta.slot_mapping_len,
+        );
+
+        var all_patches: [512]Tensor = undefined;
+        @memcpy(all_patches[0..patches.len], patches);
+        all_patches[meta.block_tables_patch_id] = tables.block_tables;
+        all_patches[meta.slot_mapping_patch_id] = tables.slot_mapping;
+        all_patches[meta.seq_lens_patch_id] = tables.seq_lens;
+
+        try step.replayEncodedKvGraph(self, graph, all_patches[0 .. patches.len + 3], barrier_mode);
+    }
+
+    // ── Step-only Phase 1/2 bind, capture & encode entrypoints ──────────────
+
+    /// Capture-only dummy table buffers tagged with reserved patch IDs `[base, base + 3)` (`#225` Lane B).
+    pub fn prepareCaptureTables(
+        ctx: *qs.Context,
+        shape: CaptureShape,
+    ) Error!LeaseGpuTables {
+        if (shape.batch_size == 0 or shape.max_pages == 0) return Error.InvalidShape;
+        if (@as(u32, shape.reserved_patch_base) + 3 > 512) return Error.InvalidShape;
+        const b_i32 = std.math.cast(i32, shape.batch_size) orelse return Error.InvalidShape;
+        const mp_i32 = std.math.cast(i32, shape.max_pages) orelse return Error.InvalidShape;
+        const sm_i32 = std.math.cast(i32, shape.slot_mapping_len) orelse return Error.InvalidShape;
+
+        const bt_elems = std.math.mul(usize, shape.batch_size, shape.max_pages) catch return Error.InvalidShape;
+        const bt_bytes = std.math.mul(usize, bt_elems, @sizeOf(i32)) catch return Error.InvalidShape;
+        const sm_bytes = std.math.mul(usize, @max(shape.slot_mapping_len, 1), @sizeOf(i32)) catch return Error.InvalidShape;
+        const sl_bytes = std.math.mul(usize, shape.batch_size, @sizeOf(i32)) catch return Error.InvalidShape;
+
+        var bt_buf = try ctx.allocBuffer(bt_bytes);
+        errdefer bt_buf.deinit();
+        var sm_buf = try ctx.allocBuffer(sm_bytes);
+        errdefer sm_buf.deinit();
+        var sl_buf = try ctx.allocBuffer(sl_bytes);
+        errdefer sl_buf.deinit();
+
+        const bt_t = try (try bt_buf.asTensor(&.{ b_i32, mp_i32 }, .int32)).withPatch(shape.reserved_patch_base);
+        const sm_t = try (try sm_buf.asTensor(&.{sm_i32}, .int32)).withPatch(shape.reserved_patch_base + 1);
+        const sl_t = try (try sl_buf.asTensor(&.{b_i32}, .int32)).withPatch(shape.reserved_patch_base + 2);
+
+        return .{
+            .block_tables_buf = bt_buf,
+            .slot_mapping_buf = sm_buf,
+            .seq_lens_buf = sl_buf,
+            .block_tables = bt_t,
+            .slot_mapping = sm_t,
+            .seq_lens = sl_t,
+            .batch_size = shape.batch_size,
+            .max_pages = shape.max_pages,
+            .slot_mapping_len = shape.slot_mapping_len,
+        };
+    }
+
+    /// Phase 1 GPU table allocation & upload with replay batch-row / slot-mapping padding (`#225` Lane B).
+    /// Columns are already padded to `target_max_pages` by `Ledger.bind` (`pad_max_pages`); trailing
+    /// batch rows are padded with `-1` (`block_tables`) / `0` (`seq_lens`), and trailing `slot_mapping`
+    /// entries are padded with `-1` so captured kernels treat padded lanes as inert no-ops.
+    pub fn preparePaddedLeaseTables(
+        ctx: *qs.Context,
+        allocator: Allocator,
+        view: quickcache.LeaseView,
+        target_batch_size: u32,
+        target_slot_mapping_len: u32,
+        target_max_pages: u32,
+    ) Error!LeaseGpuTables {
+        if (view.entries.len > target_batch_size or
+            view.slot_mapping.len > target_slot_mapping_len or
+            view.max_pages != target_max_pages)
+        {
+            return Error.InvalidShape;
+        }
+        const b_i32 = std.math.cast(i32, target_batch_size) orelse return Error.InvalidShape;
+        const mp_i32 = std.math.cast(i32, target_max_pages) orelse return Error.InvalidShape;
+        const sm_i32 = std.math.cast(i32, target_slot_mapping_len) orelse return Error.InvalidShape;
+
+        const bt_elems = std.math.mul(usize, target_batch_size, target_max_pages) catch return Error.InvalidShape;
+        const sm_elems: usize = @max(target_slot_mapping_len, 1);
+        const sl_elems: usize = target_batch_size;
+
+        const bt_host = allocator.alloc(i32, bt_elems) catch return Error.OutOfMemory;
+        defer allocator.free(bt_host);
+        @memset(bt_host, -1);
+        if (view.block_tables.len > 0) {
+            @memcpy(bt_host[0..view.block_tables.len], view.block_tables);
+        }
+
+        const sm_host = allocator.alloc(i32, sm_elems) catch return Error.OutOfMemory;
+        defer allocator.free(sm_host);
+        @memset(sm_host, -1);
+        if (view.slot_mapping.len > 0) {
+            @memcpy(sm_host[0..view.slot_mapping.len], view.slot_mapping);
+        }
+
+        const sl_host = allocator.alloc(i32, sl_elems) catch return Error.OutOfMemory;
+        defer allocator.free(sl_host);
+        @memset(sl_host, 0);
+        if (view.seq_lens.len > 0) {
+            @memcpy(sl_host[0..view.seq_lens.len], view.seq_lens);
+        }
+
+        var bt_buf = try ctx.allocBuffer(bt_elems * @sizeOf(i32));
+        errdefer bt_buf.deinit();
+        var sm_buf = try ctx.allocBuffer(sm_elems * @sizeOf(i32));
+        errdefer sm_buf.deinit();
+        var sl_buf = try ctx.allocBuffer(sl_elems * @sizeOf(i32));
+        errdefer sl_buf.deinit();
+
+        try bt_buf.copyFromHost(ctx.queue, 0, std.mem.sliceAsBytes(bt_host));
+        try sm_buf.copyFromHost(ctx.queue, 0, std.mem.sliceAsBytes(sm_host));
+        try sl_buf.copyFromHost(ctx.queue, 0, std.mem.sliceAsBytes(sl_host));
+
+        const bt_tensor = try bt_buf.asTensor(&.{ b_i32, mp_i32 }, .int32);
+        const sm_tensor = try sm_buf.asTensor(&.{sm_i32}, .int32);
+        const sl_tensor = try sl_buf.asTensor(&.{b_i32}, .int32);
+
+        return .{
+            .block_tables_buf = bt_buf,
+            .slot_mapping_buf = sm_buf,
+            .seq_lens_buf = sl_buf,
+            .block_tables = bt_tensor,
+            .slot_mapping = sm_tensor,
+            .seq_lens = sl_tensor,
+            .batch_size = target_batch_size,
+            .max_pages = target_max_pages,
+            .slot_mapping_len = target_slot_mapping_len,
+        };
+    }
 
     /// Phase 1 GPU table allocation & upload (zero command encoding; rolls back cleanly on error).
     pub fn prepareLeaseTables(
