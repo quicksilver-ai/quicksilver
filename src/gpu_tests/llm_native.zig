@@ -89,10 +89,10 @@ test "native llm: feed-forward prefill and decode match direct dispatch" {
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, n.tensor, h.tensor, 1e-5);
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, h.tensor, up.tensor, pair.tensor);
+        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, n.tensor, h.tensor, 1e-5, .fast_lossless);
+        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, h.tensor, up.tensor, pair.tensor, .fast_lossless);
         try qs.ext.llm.fusedSwiglu(ctx.dev, &ctx.pipelines, &enc, pair.tensor, act.tensor);
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, act.tensor, down.tensor, projection.tensor);
+        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, act.tensor, down.tensor, projection.tensor, .fast_lossless);
         try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x.tensor, projection.tensor, expected.tensor, .add);
         enc.end();
         _ = try cb.commitAndWait();
@@ -2240,7 +2240,7 @@ test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bi
         defer cb.release();
         var enc = try cb.beginCompute();
         try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x.tensor, r.tensor, s_un, .add);
-        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, s_un, w.tensor, n_un, 1e-6);
+        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, s_un, w.tensor, n_un, 1e-6, .fast_lossless);
         try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc, x.tensor, r.tensor, w.tensor, s_fu, n_fu, 1e-6);
         enc.end();
         _ = try cb.commitAndWait();

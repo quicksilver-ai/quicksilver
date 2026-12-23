@@ -44,6 +44,38 @@ fn f32ToOrdRef(bits: u32) u32 {
     return if ((u & 0x8000_0000) != 0) ~u else (u ^ 0x8000_0000);
 }
 
+// Edge f32 set covering +-0, +-subnormals, normals, RNE ties, +-127.5, +-inf, +-qNaN, +-sNaN.
+const OWNER_EDGE_F32 = [_]u32{
+    0x0000_0000, // +0.0
+    0x8000_0000, // -0.0
+    0x0000_0001, // +min subnormal
+    0x8000_0001, // -min subnormal
+    0x0000_9700, // +subnormal rounding to bf16 0x0001 in SW, 0x0000 in HW
+    0x8000_9700, // -subnormal rounding to bf16 0x8001 in SW, 0x8000 in HW
+    0x007F_FFFF, // +max subnormal
+    0x807F_FFFF, // -max subnormal
+    0x0080_0000, // +min normal
+    0x8080_0000, // -min normal
+    0x3F00_0000, // +0.5 (RNE -> 0)
+    0xBF00_0000, // -0.5 (RNE -> 0)
+    0x3FC0_0000, // +1.5 (RNE -> 2)
+    0xBFC0_0000, // -1.5 (RNE -> -2)
+    0x4020_0000, // +2.5 (RNE -> 2)
+    0x42FE_0000, // +127.0
+    0x42FF_0000, // +127.5 (RNE tie at clamp edge -> 128 -> clamp 127)
+    0x4300_0000, // +128.0 (clamp 127)
+    0xC2FE_0000, // -127.0
+    0xC2FF_0000, // -127.5 (RNE tie at clamp edge -> -128 -> clamp -127)
+    0xC300_0000, // -128.0 (clamp -127)
+    0x7F80_0000, // +inf
+    0xFF80_0000, // -inf
+    0x7FC0_0000, // +canonical qNaN
+    0x7FC1_0020, // +payload qNaN
+    0xFFC0_0000, // -canonical qNaN
+    0x7F81_0000, // +sNaN
+    0xFF81_0000, // -sNaN
+};
+
 test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across precise, mlx_safe, and fast" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
@@ -69,51 +101,14 @@ test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across prec
     }
 
     // 3. Edge f32 set covering +-0, +-subnormals, normals, RNE ties, +-127.5, +-inf, +-qNaN, +-sNaN.
-    const edge_f32 = [_]u32{
-        0x0000_0000, // +0.0
-        0x8000_0000, // -0.0
-        0x0000_0001, // +min subnormal
-        0x8000_0001, // -min subnormal
-        0x0000_9700, // +subnormal rounding to bf16 0x0001 in SW, 0x0000 in HW
-        0x8000_9700, // -subnormal rounding to bf16 0x8001 in SW, 0x8000 in HW
-        0x007F_FFFF, // +max subnormal
-        0x807F_FFFF, // -max subnormal
-        0x0080_0000, // +min normal
-        0x8080_0000, // -min normal
-        0x3F00_0000, // +0.5 (RNE -> 0)
-        0xBF00_0000, // -0.5 (RNE -> 0)
-        0x3FC0_0000, // +1.5 (RNE -> 2)
-        0xBFC0_0000, // -1.5 (RNE -> -2)
-        0x4020_0000, // +2.5 (RNE -> 2)
-        0x42FE_0000, // +127.0
-        0x42FF_0000, // +127.5 (RNE tie at clamp edge -> 128 -> clamp 127)
-        0x4300_0000, // +128.0 (clamp 127)
-        0xC2FE_0000, // -127.0
-        0xC2FF_0000, // -127.5 (RNE tie at clamp edge -> -128 -> clamp -127)
-        0xC300_0000, // -128.0 (clamp -127)
-        0x7F80_0000, // +inf
-        0xFF80_0000, // -inf
-        0x7FC0_0000, // +canonical qNaN
-        0x7FC1_0020, // +payload qNaN
-        0xFFC0_0000, // -canonical qNaN
-        0x7F81_0000, // +sNaN
-        0xFF81_0000, // -sNaN
-    };
+    const edge_f32 = OWNER_EDGE_F32;
     var want_bf_rne: [edge_f32.len]u16 = undefined;
-    var want_bf_hw: [edge_f32.len]u16 = undefined;
     var want_ord: [edge_f32.len]u32 = undefined;
     var want_i8_round: [edge_f32.len]i8 = undefined;
     var want_i8_quant: [edge_f32.len]i8 = undefined;
     for (edge_f32, 0..) |bits, i| {
         const f: f32 = @bitCast(bits);
         want_bf_rne[i] = qs.f32ToBf16(f);
-        const ab = bits & 0x7FFF_FFFF;
-        want_bf_hw[i] = if (ab > 0x7F80_0000)
-            0x7FC0
-        else if (ab < 0x0080_0000)
-            @intCast((bits & 0x8000_0000) >> 16)
-        else
-            want_bf_rne[i];
         want_ord[i] = f32ToOrdRef(bits);
         if (std.math.isNan(f)) {
             want_i8_round[i] = 0;
@@ -136,16 +131,6 @@ test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across prec
         }
     }
 
-    // Hardware `bfloat(float)` subnormal FTZ and NaN canonicalization (`qs_bf16_from_f32_hw`)
-    // depend on native Apple Silicon BF16 ALU support. Paravirtual / pre-NAX GPUs software-emulate
-    // `bfloat(float)` without FP32 subnormal FTZ (`0x0000_9700 -> 0x0001`), so gate only the `bf_hw`
-    // sub-check on NAX while keeping all 6 portable software owners unconditionally verified on
-    // both Lane A and Lane B.
-    const run_bf_hw = try common.checkOptionalNaxSection(
-        ctx.dev.info,
-        "#922 PR 0 owners.zig bf_hw (native bfloat hardware)",
-    );
-
     for (modes, 0..) |mode, mi| {
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x9220_0100 + @as(u64, mi) });
         defer case.deinit();
@@ -165,11 +150,6 @@ test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across prec
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
         });
-        const pso_bf_hw = if (run_bf_hw) try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-            .fn_name_z = "qs_probe_f32_to_bf16_hw",
-            .msl_source = kg_common.OWNER_PROBE_MSL,
-            .math_mode = mode,
-        }) else null;
         const pso_ord = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = "qs_probe_f32_to_ord",
             .msl_source = kg_common.OWNER_PROBE_MSL,
@@ -194,7 +174,6 @@ test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across prec
 
         const in_edge = try case.input("edge_f32", .uint32, &.{edge_f32.len}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = &edge_f32 } });
         const out_bf_rne = try case.output("bf_rne", .uint16, &.{edge_f32.len}, .{ .layout = .packed_no_contract });
-        const out_bf_hw = if (run_bf_hw) try case.output("bf_hw", .uint16, &.{edge_f32.len}, .{ .layout = .packed_no_contract }) else null;
         const out_ord = try case.output("ord", .uint32, &.{edge_f32.len}, .{ .layout = .packed_no_contract });
         const out_i8r = try case.output("i8_round", .int8, &.{edge_f32.len}, .{ .layout = .packed_no_contract });
         const out_i8q = try case.output("i8_quant", .int8, &.{edge_f32.len}, .{ .layout = .packed_no_contract });
@@ -224,14 +203,6 @@ test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across prec
         try enc.setValue(OwnerProbeParams, &pedge, 2);
         try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
 
-        if (pso_bf_hw) |pso| {
-            enc.setPipeline(pso);
-            try enc.setTensorReadOnly(in_edge.tensor, 0);
-            try enc.setTensor(out_bf_hw.?.tensor, 1);
-            try enc.setValue(OwnerProbeParams, &pedge, 2);
-            try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
-        }
-
         enc.setPipeline(pso_ord);
         try enc.setTensorReadOnly(in_edge.tensor, 0);
         try enc.setTensor(out_ord.tensor, 1);
@@ -256,10 +227,235 @@ test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across prec
         try out_fp8.expectEqual(u32, &want_fp8);
         try out_f16.expectEqual(u32, want_f16);
         try out_bf_rne.expectEqual(u16, &want_bf_rne);
-        if (out_bf_hw) |op| try op.expectEqual(u16, &want_bf_hw);
         try out_ord.expectEqual(u32, &want_ord);
         try out_i8r.expectEqual(i8, &want_i8_round);
         try out_i8q.expectEqual(i8, &want_i8_quant);
+        try case.finish();
+    }
+}
+
+fn isNanF32Bits(bits: u32) bool {
+    return (bits & 0x7FFF_FFFF) > 0x7F80_0000;
+}
+
+fn fmaxMlxGeBitsRef(a_bits: u32, b_bits: u32) u32 {
+    if (isNanF32Bits(a_bits) or isNanF32Bits(b_bits)) return 0x7FC0_0000;
+    const a: f32 = @bitCast(a_bits);
+    const b: f32 = @bitCast(b_bits);
+    return if (a >= b) a_bits else b_bits;
+}
+
+fn fminMlxLeBitsRef(a_bits: u32, b_bits: u32) u32 {
+    if (isNanF32Bits(a_bits) or isNanF32Bits(b_bits)) return 0x7FC0_0000;
+    const a: f32 = @bitCast(a_bits);
+    const b: f32 = @bitCast(b_bits);
+    return if (a <= b) a_bits else b_bits;
+}
+
+fn fmaxMlxGtBitsRef(a_bits: u32, b_bits: u32) u32 {
+    if (isNanF32Bits(a_bits)) return a_bits;
+    if (isNanF32Bits(b_bits)) return b_bits;
+    const a: f32 = @bitCast(a_bits);
+    const b: f32 = @bitCast(b_bits);
+    return if (a > b) a_bits else b_bits;
+}
+
+fn fminMlxLtBitsRef(a_bits: u32, b_bits: u32) u32 {
+    if (isNanF32Bits(a_bits)) return a_bits;
+    if (isNanF32Bits(b_bits)) return b_bits;
+    const a: f32 = @bitCast(a_bits);
+    const b: f32 = @bitCast(b_bits);
+    return if (a < b) a_bits else b_bits;
+}
+
+test "gpu: #1190 / #922 owners.zig: qs_kernel.h float ordering and simd32 minmax bit-exact across precise, mlx_safe, and fast" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const modes = [_]qs.types.MathMode{ .precise, .mlx_safe, .fast };
+    const vals = [_]u32{
+        0x0000_0000, // +0.0
+        0x8000_0000, // -0.0
+        0x3F80_0000, // +1.0
+        0xBF80_0000, // -1.0
+        0x4020_0000, // +2.5
+        0xC020_0000, // -2.5
+        0x0080_0000, // +min normal
+        0x8080_0000, // -min normal
+        0x7F80_0000, // +inf
+        0xFF80_0000, // -inf
+        0x7FC0_0000, // +canonical qNaN
+        0x7FC1_0020, // +payload qNaN
+        0xFFC0_0000, // -canonical qNaN
+        0x7F81_0000, // +sNaN
+        0xFF81_0000, // -sNaN
+    };
+    const N = vals.len * vals.len;
+    var pair_a: [N]u32 = undefined;
+    var pair_b: [N]u32 = undefined;
+    var want_4: [N * 4]u32 = undefined;
+    for (vals, 0..) |a, i| {
+        for (vals, 0..) |b, j| {
+            const idx = i * vals.len + j;
+            pair_a[idx] = a;
+            pair_b[idx] = b;
+            want_4[idx * 4 + 0] = fmaxMlxGeBitsRef(a, b);
+            want_4[idx * 4 + 1] = fminMlxLeBitsRef(a, b);
+            want_4[idx * 4 + 2] = fmaxMlxGtBitsRef(a, b);
+            want_4[idx * 4 + 3] = fminMlxLtBitsRef(a, b);
+        }
+    }
+
+    // 8 rows x 32 lanes testing ascending-lane tie-breaks (-0 vs +0) and NaN/inf propagation.
+    const num_rows = 8;
+    var simd_rows: [num_rows * 32]u32 = undefined;
+    var want_simd: [num_rows * 2]u32 = undefined;
+    for (0..32) |lane| {
+        simd_rows[0 * 32 + lane] = 0xBF80_0000; // -1.0
+        simd_rows[1 * 32 + lane] = 0xBF80_0000; // -1.0
+        simd_rows[2 * 32 + lane] = 0x3F80_0000; // +1.0
+        simd_rows[3 * 32 + lane] = 0x3F80_0000; // +1.0
+        simd_rows[4 * 32 + lane] = 0x0000_0000; // +0.0
+        simd_rows[5 * 32 + lane] = 0x3F80_0000; // +1.0
+        simd_rows[6 * 32 + lane] = 0x0000_0000; // +0.0
+        simd_rows[7 * 32 + lane] = 0x7F80_0000; // +inf
+    }
+    // Row 0: lane 1 = -0, lane 2 = +0 -> max must pick lane 1 (-0), killing descending shuffle.
+    simd_rows[0 * 32 + 1] = 0x8000_0000;
+    simd_rows[0 * 32 + 2] = 0x0000_0000;
+    // Row 1: lane 1 = +0, lane 2 = -0 -> max must pick lane 1 (+0).
+    simd_rows[1 * 32 + 1] = 0x0000_0000;
+    simd_rows[1 * 32 + 2] = 0x8000_0000;
+    // Row 2: lane 1 = -0, lane 2 = +0 -> min must pick lane 1 (-0).
+    simd_rows[2 * 32 + 1] = 0x8000_0000;
+    simd_rows[2 * 32 + 2] = 0x0000_0000;
+    // Row 3: lane 1 = +0, lane 2 = -0 -> min must pick lane 1 (+0).
+    simd_rows[3 * 32 + 1] = 0x0000_0000;
+    simd_rows[3 * 32 + 2] = 0x8000_0000;
+    // Row 4: lane 31 = +qNaN -> both max and min must be +qNaN.
+    simd_rows[4 * 32 + 31] = 0x7FC0_0000;
+    // Row 5: lane 0 = -sNaN -> both max and min must be +qNaN.
+    simd_rows[5 * 32 + 0] = 0xFF81_0000;
+    // Row 6: lane 5 = -inf, lane 19 = +inf -> max +inf, min -inf.
+    simd_rows[6 * 32 + 5] = 0xFF80_0000;
+    simd_rows[6 * 32 + 19] = 0x7F80_0000;
+    // Row 7: lane 17 = payload qNaN with +inf/-inf -> both max and min must be +qNaN.
+    simd_rows[7 * 32 + 3] = 0xFF80_0000;
+    simd_rows[7 * 32 + 17] = 0x7FC1_0020;
+
+    for (0..num_rows) |r| {
+        var mx = simd_rows[r * 32 + 0];
+        var mn = simd_rows[r * 32 + 0];
+        for (1..32) |lane| {
+            mx = fmaxMlxGeBitsRef(mx, simd_rows[r * 32 + lane]);
+            mn = fminMlxLeBitsRef(mn, simd_rows[r * 32 + lane]);
+        }
+        want_simd[r * 2 + 0] = mx;
+        want_simd[r * 2 + 1] = mn;
+    }
+
+    for (modes, 0..) |mode, mi| {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1190_0100 + @as(u64, mi) });
+        defer case.deinit();
+
+        const pso_ord = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_probe_float_order_f32",
+            .msl_source = kg_common.OWNER_PROBE_MSL,
+            .math_mode = mode,
+        });
+        const pso_simd = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_probe_simd32_minmax_mlx_f32",
+            .msl_source = kg_common.OWNER_PROBE_MSL,
+            .math_mode = mode,
+        });
+
+        const in_a = try case.input("pair_a", .uint32, &.{N}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = &pair_a } });
+        const in_b = try case.input("pair_b", .uint32, &.{N}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = &pair_b } });
+        const out_4 = try case.output("out_4", .uint32, &.{N * 4}, .{ .layout = .packed_no_contract });
+
+        const in_rows = try case.input("simd_rows", .uint32, &.{num_rows * 32}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = &simd_rows } });
+        const out_simd = try case.output("out_simd", .uint32, &.{num_rows * 2}, .{ .layout = .packed_no_contract });
+
+        const p_pairs: OwnerProbeParams = .{ .count = N };
+        const p_rows: OwnerProbeParams = .{ .count = num_rows };
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+
+        enc.setPipeline(pso_ord);
+        try enc.setTensorReadOnly(in_a.tensor, 0);
+        try enc.setTensorReadOnly(in_b.tensor, 1);
+        try enc.setTensor(out_4.tensor, 2);
+        try enc.setValue(OwnerProbeParams, &p_pairs, 3);
+        try enc.dispatchThreadgroups(.{ (N + 63) / 64, 1, 1 }, .{ 64, 1, 1 });
+
+        enc.setPipeline(pso_simd);
+        try enc.setTensorReadOnly(in_rows.tensor, 0);
+        try enc.setTensor(out_simd.tensor, 1);
+        try enc.setValue(OwnerProbeParams, &p_rows, 2);
+        try enc.dispatchThreadgroups(.{ num_rows, 1, 1 }, .{ 32, 1, 1 });
+
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try out_4.expectEqual(u32, &want_4);
+        try out_simd.expectEqual(u32, &want_simd);
+        try case.finish();
+    }
+}
+
+test "gpu: #922 PR 0 owners.zig: qs_bf16_from_f32_hw native bfloat hardware bit-exact across precise, mlx_safe, and fast" {
+    // Hardware `bfloat(float)` subnormal FTZ and NaN canonicalization (`qs_bf16_from_f32_hw`)
+    // depend on native Apple Silicon BF16 ALU support. Paravirtual GPUs software-emulate
+    // `bfloat(float)` without FP32 subnormal FTZ (`0x0000_9700 -> 0x0001`). Split out into its
+    // own test and gated via scripts/abi/parity-host-dependent.tsv (kind=gpu_test) so non-M5
+    // runners record an explicit named skip instead of silently skipping a section inside the
+    // portable owners test above.
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    try common.requireRecordedHostFamily(
+        ctx.dev.info,
+        "gpu_tests.owners.test.gpu: #922 PR 0 owners.zig: qs_bf16_from_f32_hw native bfloat hardware bit-exact across precise, mlx_safe, and fast",
+    );
+
+    const modes = [_]qs.types.MathMode{ .precise, .mlx_safe, .fast };
+    const edge_f32 = OWNER_EDGE_F32;
+    var want_bf_hw: [edge_f32.len]u16 = undefined;
+    for (edge_f32, 0..) |bits, i| {
+        const f: f32 = @bitCast(bits);
+        const ab = bits & 0x7FFF_FFFF;
+        want_bf_hw[i] = if (ab > 0x7F80_0000)
+            0x7FC0
+        else if (ab < 0x0080_0000)
+            @intCast((bits & 0x8000_0000) >> 16)
+        else
+            qs.f32ToBf16(f);
+    }
+
+    const pedge: OwnerProbeParams = .{ .count = edge_f32.len };
+    for (modes, 0..) |mode, mi| {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x9220_0200 + @as(u64, mi) });
+        defer case.deinit();
+
+        const pso_bf_hw = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_probe_f32_to_bf16_hw",
+            .msl_source = kg_common.OWNER_PROBE_MSL,
+            .math_mode = mode,
+        });
+        const in_edge = try case.input("edge_f32", .uint32, &.{edge_f32.len}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = &edge_f32 } });
+        const out_bf_hw = try case.output("bf_hw", .uint16, &.{edge_f32.len}, .{ .layout = .packed_no_contract });
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso_bf_hw);
+        try enc.setTensorReadOnly(in_edge.tensor, 0);
+        try enc.setTensor(out_bf_hw.tensor, 1);
+        try enc.setValue(OwnerProbeParams, &pedge, 2);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try out_bf_hw.expectEqual(u16, &want_bf_hw);
         try case.finish();
     }
 }

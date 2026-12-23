@@ -6,7 +6,6 @@ const qs = @import("quicksilver");
 const test_operands = @import("qs_test_operands");
 const common = @import("common.zig");
 const requireResidencySets = common.requireResidencySets;
-const randUniform = common.randUniform;
 
 test "gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayGraph + SharedEvent" {
     var ctx = try qs.Context.init(std.testing.allocator);
@@ -169,37 +168,46 @@ test "gpu: Lane D1 (16-entry epoch ring, NativeDirectSession, NativeGraph, mlx_s
     try std.testing.expectEqualSlices(i32, &perm_vals, m.mlx_array_data_int32(perm_arr).?[0..4]);
 
     // 2. Vectorized `qs_take_axis_vec16_bf16`: 3D PLE gather `[V=16, L=4, D=256]` with uint32 & int32 (neg wrap) ids.
-    const ple_sh = [_]c_int{ 16, 4, 256 };
-    const ple_n = 16 * 4 * 256;
-    const ple_host = try std.testing.allocator.alloc(u16, ple_n);
-    defer std.testing.allocator.free(ple_host);
-    for (ple_host, 0..) |*v, idx| v.* = qs.f32ToBf16(@as(f32, @floatFromInt((idx % 251) + 1)) * 0.125);
-    const ple_tbl = m.mlx_array_new_data(@ptrCast(ple_host.ptr), &ple_sh, 3, .bfloat16);
-    defer _ = m.mlx_array_free(ple_tbl);
+    {
+        var ctx = try qs.Context.init(std.testing.allocator);
+        defer ctx.deinit();
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_0800 });
+        defer case.deinit();
 
-    const ids_i32_vals = [_]i32{ 0, 5, -1, 12 }; // -1 wraps to 15
-    const ids_sh = [_]c_int{4};
-    const ids_i32 = m.mlx_array_new_data(@ptrCast(&ids_i32_vals), &ids_sh, 1, .int32);
-    defer _ = m.mlx_array_free(ids_i32);
+        const d = try case.dims(.{ .V = 16, .L = 3, .D = 256, .M = 4 });
+        const ple_op = try case.mlxInput("ple_tbl", .bfloat16, &.{ d.V, d.L, d.D }, .{ .layout = .packed_no_contract });
+        const ids_i32_vals = [_]i32{ 0, 5, -1, 12 }; // -1 wraps to 15
+        const ids_i32_op = try case.mlxInput("ids_i32", .int32, &.{d.M}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i32 = &ids_i32_vals },
+        });
+        const ids_u32_vals = [_]u32{ 0, 5, 15, 12 };
+        const ids_u32_op = try case.mlxInput("ids_u32", .uint32, &.{d.M}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u32 = &ids_u32_vals },
+        });
 
-    const ids_u32_vals = [_]u32{ 0, 5, 15, 12 };
-    const ids_u32 = m.mlx_array_new_data(@ptrCast(&ids_u32_vals), &ids_sh, 1, .uint32);
-    defer _ = m.mlx_array_free(ids_u32);
+        var ple_out_i = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ple_out_i);
+        var ple_out_u = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ple_out_u);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_take_axis(&ple_out_i, ple_op.mlx_arr.?, ids_i32_op.mlx_arr.?, 0, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_take_axis(&ple_out_u, ple_op.mlx_arr.?, ids_u32_op.mlx_arr.?, 0, s));
 
-    var ple_out_i = m.mlx_array_new();
-    defer _ = m.mlx_array_free(ple_out_i);
-    var ple_out_u = m.mlx_array_new();
-    defer _ = m.mlx_array_free(ple_out_u);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_take_axis(&ple_out_i, ple_tbl, ids_i32, 0, s));
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_take_axis(&ple_out_u, ple_tbl, ids_u32, 0, s));
-
-    const pi = m.mlx_array_data_bfloat16(ple_out_i).?;
-    const pu = m.mlx_array_data_bfloat16(ple_out_u).?;
-    try std.testing.expectEqualSlices(u16, pi[0 .. 4 * 4 * 256], pu[0 .. 4 * 4 * 256]);
-    for (ids_u32_vals, 0..) |row_u, m_i| {
-        const exp_row = ple_host[row_u * 4 * 256 ..][0 .. 4 * 256];
-        const got_row = pi[m_i * 4 * 256 ..][0 .. 4 * 256];
-        try std.testing.expectEqualSlices(u16, exp_row, got_row);
+        const pi = m.mlx_array_data_bfloat16(ple_out_i).?;
+        const pu = m.mlx_array_data_bfloat16(ple_out_u).?;
+        const ple_log = try ple_op.logical(u16);
+        const l_u: usize = @intCast(d.L);
+        const d_u: usize = @intCast(d.D);
+        const m_u: usize = @intCast(d.M);
+        const row_elems = l_u * d_u;
+        try std.testing.expectEqualSlices(u16, pi[0 .. m_u * row_elems], pu[0 .. m_u * row_elems]);
+        for (ids_u32_vals, 0..) |row_u, m_i| {
+            const exp_row = ple_log[row_u * row_elems ..][0..row_elems];
+            const got_row = pi[m_i * row_elems ..][0..row_elems];
+            try std.testing.expectEqualSlices(u16, exp_row, got_row);
+        }
+        try case.finish();
     }
 
     // 3. Fast in-place slice update (`mlx_slice_update_inplace` -> `qs_kv_append_bf16`):
@@ -285,11 +293,15 @@ test "gpu: Lane D1 (16-entry epoch ring, NativeDirectSession, NativeGraph, mlx_s
     }
 
     // 4. NativeDirectSession + 16-entry Epoch Ring wrap-around (18 async sessions) + targeted waitForEpoch.
-    const vec_sh = [_]c_int{ 4, 256 };
-    var a_host: [4 * 256]u16 = undefined;
-    for (&a_host, 0..) |*v, idx| v.* = qs.f32ToBf16(@as(f32, @floatFromInt((idx % 31) + 1)) * 0.25);
-    const a_arr = m.mlx_array_new_data(@ptrCast(&a_host), &vec_sh, 2, .bfloat16);
-    defer _ = m.mlx_array_free(a_arr);
+    var ctx_ng = try qs.Context.init(std.testing.allocator);
+    defer ctx_ng.deinit();
+    var case_ng = try test_operands.Case.init(&ctx_ng, std.testing.allocator, .{ .seed = 0x5d9a_0802 });
+    defer case_ng.deinit();
+
+    const d_ng = try case_ng.dims(.{ .M = 4, .D = 256 });
+    const a_op = try case_ng.mlxInput("a", .bfloat16, &.{ d_ng.M, d_ng.D }, .{ .layout = .packed_no_contract });
+    const a_arr = a_op.mlx_arr.?;
+    const a_log = try a_op.logical(u16);
 
     var ep_first: u64 = 0;
     var first_out = m.mlx_array_new();
@@ -308,21 +320,17 @@ test "gpu: Lane D1 (16-entry epoch ring, NativeDirectSession, NativeGraph, mlx_s
         } else if (round == 1) {
             // Waiting on round 0's epoch waits ONLY on ep_first without blocking on round 1!
             try m.waitForEpoch(ep_first);
-            try std.testing.expectApproxEqAbs(
-                qs.bf16ToF32(a_host[0]) * 2.0,
-                qs.bf16ToF32(m.mlx_array_data_bfloat16(first_out).?[0]),
-                0.02,
+            try std.testing.expectEqual(
+                qs.f32ToBf16(qs.bf16ToF32(a_log[0]) * 2.0),
+                m.mlx_array_data_bfloat16(first_out).?[0],
             );
         }
     }
     try m.syncAll();
 
     // 5. Record-only NativeGraph (concurrent scheduling + arena compaction + live dynamic patch bindings).
-    const w_sh = [_]c_int{256};
-    var w_host: [256]u16 = undefined;
-    for (&w_host) |*v| v.* = qs.f32ToBf16(1.0);
-    const w_arr = m.mlx_array_new_data(@ptrCast(&w_host), &w_sh, 1, .bfloat16);
-    defer _ = m.mlx_array_free(w_arr);
+    const w_op = try case_ng.mlxInput("w", .bfloat16, &.{d_ng.D}, .{ .layout = .packed_no_contract });
+    const w_arr = w_op.mlx_arr.?;
 
     var ng = m.NativeGraph.init(std.testing.allocator);
     defer ng.deinit();
@@ -347,10 +355,8 @@ test "gpu: Lane D1 (16-entry epoch ring, NativeDirectSession, NativeGraph, mlx_s
     try std.testing.expect(ng.waveCount() <= 2); // br1 & br2 scheduled concurrently in wave 0, joined in wave 1!
 
     // Replay with a DIFFERENT live input tensor (`b_arr`) and compare 0-ULP against NativeDirectSession!
-    var b_host: [4 * 256]u16 = undefined;
-    for (&b_host, 0..) |*v, idx| v.* = qs.f32ToBf16(@as(f32, @floatFromInt((idx % 17) + 2)) * 0.5);
-    const b_arr = m.mlx_array_new_data(@ptrCast(&b_host), &vec_sh, 2, .bfloat16);
-    defer _ = m.mlx_array_free(b_arr);
+    const b_op = try case_ng.mlxInput("b", .bfloat16, &.{ d_ng.M, d_ng.D }, .{ .layout = .packed_no_contract });
+    const b_arr = b_op.mlx_arr.?;
 
     var ng_outs = [_]m.mlx_array{m.mlx_array_new()};
     defer _ = m.mlx_array_free(ng_outs[0]);
@@ -387,6 +393,7 @@ test "gpu: Lane D1 (16-entry epoch ring, NativeDirectSession, NativeGraph, mlx_s
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&tmp_bad, dyn_bad, dyn_bad, s));
     _ = m.mlx_array_data_bfloat16(tmp_bad); // host readback of GPU arena tensor -> non-recordable!
     try std.testing.expectError(qs.Error.UnsupportedOperation, bad_ng.finalizeCapture(&.{tmp_bad}));
+    try case_ng.finish();
 }
 
 test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx_full/mlx_pad + ensureHostReadable 0-ULP vs serial" {
@@ -724,32 +731,25 @@ test "gpu: Wave 3B NativeGraph multi-round output lifetime & self-feedback 0-ULP
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
-    const sh = [_]c_int{ 4, 64 };
-    const n_elems = 4 * 64;
-    var rng: u64 = 0x99aa_bbcc_ddee_ff11;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x99aa_bbcc_ddee_ff11 });
+    defer case.deinit();
 
-    var x1_host: [n_elems]u16 = undefined;
-    var x2_host: [n_elems]u16 = undefined;
-    var x3_host: [n_elems]u16 = undefined;
-    var s0_host: [n_elems]u16 = undefined;
-    var w_host: [64]u16 = undefined;
-    for (&x1_host) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
-    for (&x2_host) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
-    for (&x3_host) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
-    for (&s0_host) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
-    for (&w_host) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.7, 1.3));
+    const d = try case.dims(.{ .M = 4, .H = 64 });
+    const sh = [_]c_int{ @intCast(d.M), @intCast(d.H) };
+    const n_elems: usize = @intCast(d.M * d.H);
 
-    const x1_arr = m.mlx_array_new_data(@ptrCast(&x1_host), &sh, 2, .bfloat16);
-    defer _ = m.mlx_array_free(x1_arr);
-    const x2_arr = m.mlx_array_new_data(@ptrCast(&x2_host), &sh, 2, .bfloat16);
-    defer _ = m.mlx_array_free(x2_arr);
-    const x3_arr = m.mlx_array_new_data(@ptrCast(&x3_host), &sh, 2, .bfloat16);
-    defer _ = m.mlx_array_free(x3_arr);
-    const s0_arr = m.mlx_array_new_data(@ptrCast(&s0_host), &sh, 2, .bfloat16);
-    defer _ = m.mlx_array_free(s0_arr);
-    const w_sh = [_]c_int{64};
-    const w_arr = m.mlx_array_new_data(@ptrCast(&w_host), &w_sh, 1, .bfloat16);
-    defer _ = m.mlx_array_free(w_arr);
+    const x1_op = try case.mlxInput("x1", .bfloat16, &.{ d.M, d.H }, .{ .layout = .packed_no_contract });
+    const x2_op = try case.mlxInput("x2", .bfloat16, &.{ d.M, d.H }, .{ .layout = .packed_no_contract });
+    const x3_op = try case.mlxInput("x3", .bfloat16, &.{ d.M, d.H }, .{ .layout = .packed_no_contract });
+    const s0_op = try case.mlxInput("s0", .bfloat16, &.{ d.M, d.H }, .{ .layout = .packed_no_contract });
+    const w_op = try case.mlxInput("w", .bfloat16, &.{d.H}, .{ .layout = .packed_no_contract });
+    const x1_arr = x1_op.mlx_arr.?;
+    const x2_arr = x2_op.mlx_arr.?;
+    const x3_arr = x3_op.mlx_arr.?;
+    const s0_arr = s0_op.mlx_arr.?;
+    const w_arr = w_op.mlx_arr.?;
 
     // Pre-capture TinyConstRing scalar that will be freed immediately after capture!
     // NativeGraph must retain it internally so TinyConstRing never recycles/corrupts it.
@@ -873,6 +873,7 @@ test "gpu: Wave 3B NativeGraph multi-round output lifetime & self-feedback 0-ULP
         );
         _ = m.mlx_array_set(&ref_state, next_state);
     }
+    try case.finish();
 }
 
 test "gpu: Wave 19 baked ReplayGraph cached-IMP batch replay 0-ULP parity (scheduled/none/every_cmd + inline_bytes + patch_offset)" {
@@ -2263,4 +2264,43 @@ test "gpu: #1155 encReplayBatch mutant-killing non-zero patch+rel offset readbac
         enc.vt = saved_vt;
         enc.end();
     }
+}
+
+test "gpu: #1244 a wait polls for its bound, then blocks" {
+    const Gate = struct {
+        fn threadCpuNs() u64 {
+            var ts: std.c.timespec = undefined;
+            _ = std.c.clock_gettime(.THREAD_CPUTIME_ID, &ts);
+            return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+        }
+        fn openAfter(ev: qs.Event, ns: u64) void {
+            const ts: std.c.timespec = .{ .sec = 0, .nsec = @intCast(ns) };
+            _ = std.c.nanosleep(&ts, null);
+            ev.signalCpu(1);
+        }
+        /// CPU time of the calling thread while it waits for a command buffer held back for `gate_ns`.
+        fn waitCpuNs(ctx: *qs.Context, gate_ns: u64, spin_ns: u64) !u64 {
+            var ev = try ctx.dev.createSharedEvent();
+            defer ev.deinit();
+            var cb = try ctx.beginCommandBuffer(false);
+            cb.wait_spin_ns = spin_ns;
+            try cb.waitSharedEvent(ev, 1);
+            try cb.commitAsync();
+            const opener = try std.Thread.spawn(.{}, openAfter, .{ ev, gate_ns });
+            defer opener.join();
+            const t0 = threadCpuNs();
+            _ = try cb.wait();
+            return threadCpuNs() - t0;
+        }
+    };
+    const ms = std.time.ns_per_ms;
+    var ctx = try qs.Context.initBackend(std.testing.allocator, .metal);
+    defer ctx.deinit();
+
+    // The gate opens after 400 ms, so an unbounded spin costs about 400 ms of CPU time.
+    try std.testing.expect(try Gate.waitCpuNs(&ctx, 400 * ms, 0) < 5 * ms);
+    const spun = try Gate.waitCpuNs(&ctx, 400 * ms, 100 * ms);
+    // The lower bound is loose: on a busy machine the polling thread gets only part of a core.
+    try std.testing.expect(spun > 10 * ms);
+    try std.testing.expect(spun < 150 * ms);
 }

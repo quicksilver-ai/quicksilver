@@ -112,7 +112,7 @@ pub const HW_TRIG_ALLOWLIST = [_]HwTrigAllowlistEntry{
     .{
         .rel_path = "packages/groups/ops/kernels/qs_ops_sdpa.qk.hpp",
         .sincos_calls = 0,
-        .exp2_calls = 8,
+        .exp2_calls = 2,
         .reason = "attention softmax exp2 only",
     },
     .{
@@ -963,6 +963,11 @@ pub fn scanCppIncludes(
 
         if (std.mem.eql(u8, inc, "qs_kernel.h")) {
             try pkg.addRef(a, "quickgroup-common", .c_include, rel_file, inc);
+            continue;
+        }
+
+        if (std.mem.startsWith(u8, inc, "mlx/") and std.mem.indexOf(u8, inc, "..") == null) {
+            try pkg.addRef(a, "mlx-stock-metal", .c_include, rel_file, inc);
             continue;
         }
 

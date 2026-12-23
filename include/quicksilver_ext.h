@@ -81,9 +81,10 @@ int qs_ext_init_backend(int backend_kind);
 int qs_ext_shutdown(void);
 const char* qs_ext_last_error(void);
 
-// Runtime math-order selection (`QS_MATH_ORDER_FAST_LOSSLESS = 0`, `QS_MATH_ORDER_MLX = 1`, or `-1` to restore `QUICKSILVER_MATH_ORDER` env default).
+// Math order of the native API (`QS_MATH_ORDER_FAST_LOSSLESS = 0`, `QS_MATH_ORDER_MLX = 1`, or `-1` to restore the
+// `QUICKSILVER_MATH_ORDER` env default). The `mlx_*` ABI ignores it and always runs MLX's order.
 // Returns 0 on success, -1 on invalid value.
-int qs_ext_set_math_order(int math_order);
+int qs_ext_set_math_order(int order);
 int qs_ext_get_math_order(void);
 
 // Generic SlabPool Warmbuffer: pre-allocates, page-faults, and registers Metal residency for a
@@ -96,7 +97,8 @@ size_t qs_mlx_prewarm_pool(size_t budget_bytes);
 // Commit any pending Metal residency updates (weights, aligned slabs, warm pool) immediately.
 // Strictly infallible (no-op when clean or before runtime initialization); clears `qs_ext_last_error()`.
 void qs_mlx_commit_residency(void);
-// Tune primary GPU stream eager CB dispatch threshold (0 restores default 48).
+// Tune primary GPU stream eager CB dispatch threshold (0 or 48 restores the default,
+// stock MLX's commit rule).
 // Returns previous value and clears `qs_ext_last_error()` when the runtime is active; if called
 // before runtime initialization, returns default 48 without persisting and sets `qs_ext_last_error()`.
 uint32_t qs_mlx_set_stream_cb_dispatches(uint32_t max_dispatches);

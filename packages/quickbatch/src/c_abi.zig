@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Pinned C ABI v2 for `quickbatch` (`libquickbatch` / any FFI consumer: C, C++, Rust, Swift, Python, Go).
+//! Pinned C ABI v3 for `quickbatch` (`libquickbatch` / any FFI consumer: C, C++, Rust, Swift, Python, Go).
 //!
 //! Exports:
 //! - `qb_last_error`, `qb_version`, `qb_version_string`
@@ -17,11 +17,14 @@
 const std = @import("std");
 const cabi_error = @import("cabi_error");
 const lifecycle = @import("qslifecycle");
-const radix_mod = @import("radix_cache.zig");
+const quickcache = @import("quickcache");
+const restore_point = quickcache.restore_point;
+const radix_mod = quickcache.radix_cache;
 const slot_mod = @import("slot_pool.zig");
 const sched_mod = @import("scheduler.zig");
 
 const Handle = lifecycle.Handle;
+const StateKinds = restore_point.StateKinds;
 const RadixPrefixCache = radix_mod.RadixPrefixCache;
 const SlotPool = slot_mod.SlotPool;
 const SlotPhase = slot_mod.SlotPhase;
@@ -32,11 +35,14 @@ const Err = cabi_error.Slot(QuickbatchErrorTag, 1024);
 
 // ── ABI Version, Constants & Status Codes ────────────────────────────────────
 
-pub const QB_ABI_VERSION: u32 = 2;
+pub const QB_ABI_VERSION: u32 = 3;
 pub const QB_VERSION_MAJOR: u32 = 0;
-pub const QB_VERSION_MINOR: u32 = 2;
+pub const QB_VERSION_MINOR: u32 = 3;
 pub const QB_VERSION_PATCH: u32 = 0;
-pub const QB_VERSION_STRING: [:0]const u8 = "0.2.0";
+pub const QB_VERSION_STRING: [:0]const u8 = "0.3.0";
+
+pub const QB_STATE_ATTENTION_ONLY: u32 = @intFromEnum(StateKinds.attention_only);
+pub const QB_STATE_HYBRID: u32 = @intFromEnum(StateKinds.hybrid);
 
 pub const QB_HANDLE_INVALID: u64 = Handle.invalid.toU64();
 
@@ -181,9 +187,11 @@ comptime {
     if (@sizeOf(QbSlotPoolStats) != 32) @compileError("QbSlotPoolStats ABI size mismatch");
     if (@offsetOf(QbSlotPoolStats, "page_size") != 24) @compileError("QbSlotPoolStats.page_size offset mismatch");
 
-    if (@sizeOf(QbSchedulerConfig) != 64) @compileError("QbSchedulerConfig ABI size mismatch");
+    if (@sizeOf(QbSchedulerConfig) != 72) @compileError("QbSchedulerConfig ABI size mismatch");
     if (@offsetOf(QbSchedulerConfig, "bytes_per_page") != 40) @compileError("QbSchedulerConfig.bytes_per_page offset mismatch");
     if (@offsetOf(QbSchedulerConfig, "radix_max_bytes") != 56) @compileError("QbSchedulerConfig.radix_max_bytes offset mismatch");
+    if (@offsetOf(QbSchedulerConfig, "state_kinds") != 64) @compileError("QbSchedulerConfig.state_kinds offset mismatch");
+    if (@offsetOf(QbSchedulerConfig, "abi_version") != 68) @compileError("QbSchedulerConfig.abi_version offset mismatch");
 
     if (@sizeOf(QbStepItem) != 48) @compileError("QbStepItem ABI size mismatch");
     if (@offsetOf(QbStepItem, "slot_handle") != 8) @compileError("QbStepItem.slot_handle offset mismatch");
@@ -329,9 +337,16 @@ fn versionStringImpl() [*:0]const u8 {
     return QB_VERSION_STRING.ptr;
 }
 
-fn radixCreateImpl(page_size: u32, bytes_per_page: u64, max_bytes: u64) ApiError!*QbRadixCache {
+fn radixCreateImpl(page_size: u32, bytes_per_page: u64, max_bytes: u64, raw_state_kinds: u32) ApiError!*QbRadixCache {
+    const state_kinds = StateKinds.fromRaw(raw_state_kinds) orelse {
+        Err.setFmt(
+            "qb_radix_create: invalid state_kinds ({d}); must declare QB_STATE_ATTENTION_ONLY ({d}) or QB_STATE_HYBRID ({d})",
+            .{ raw_state_kinds, QB_STATE_ATTENTION_ONLY, QB_STATE_HYBRID },
+        );
+        return error.InvalidArg;
+    };
     const ptr = std.heap.c_allocator.create(RadixPrefixCache) catch return error.OutOfMemory;
-    ptr.* = RadixPrefixCache.initWithConfig(std.heap.c_allocator, page_size, bytes_per_page, max_bytes) catch |err| {
+    ptr.* = RadixPrefixCache.initWithConfig(std.heap.c_allocator, page_size, bytes_per_page, max_bytes, state_kinds) catch |err| {
         std.heap.c_allocator.destroy(ptr);
         return fromRadixErr(err);
     };
@@ -443,13 +458,22 @@ fn slotPoolCreateImpl(
     total_pages: u32,
     page_size: u32,
     bytes_per_page: u64,
+    raw_state_kinds: u32,
 ) ApiError!*QbSlotPool {
+    const state_kinds = StateKinds.fromRaw(raw_state_kinds) orelse {
+        Err.setFmt(
+            "qb_slot_pool_create: invalid state_kinds ({d}); must declare QB_STATE_ATTENTION_ONLY ({d}) or QB_STATE_HYBRID ({d})",
+            .{ raw_state_kinds, QB_STATE_ATTENTION_ONLY, QB_STATE_HYBRID },
+        );
+        return error.InvalidArg;
+    };
     const ptr = std.heap.c_allocator.create(SlotPool) catch return error.OutOfMemory;
     ptr.* = SlotPool.init(std.heap.c_allocator, .{
         .max_slots = max_slots,
         .total_pages = total_pages,
         .page_size = page_size,
         .bytes_per_page = bytes_per_page,
+        .state_kinds = state_kinds,
     }) catch |err| {
         std.heap.c_allocator.destroy(ptr);
         return fromSlotErr(err);
@@ -582,12 +606,30 @@ fn slotPoolStatsImpl(handle: ?*const QbSlotPool, out_stats: ?*QbSlotPoolStats) A
 
 fn schedulerConfigDefaultImpl(out_cfg: ?*QbSchedulerConfig) void {
     const out = out_cfg orelse return;
-    out.* = .{ .bytes_per_page = 0 };
+    out.* = .{
+        .bytes_per_page = 0,
+        .state_kinds = .unset,
+        .abi_version = QB_ABI_VERSION,
+    };
 }
 
 fn schedulerCreateImpl(cfg_ptr: ?*const QbSchedulerConfig) ApiError!*QbScheduler {
     const p = cfg_ptr orelse return error.InvalidArg;
     const cfg: QbSchedulerConfig = p.*;
+    if (cfg.abi_version != QB_ABI_VERSION) {
+        Err.setFmt(
+            "qb_scheduler_create: ABI version mismatch (got {d}, expected QB_ABI_VERSION={d}; rebuild caller against quickbatch.h v{d})",
+            .{ cfg.abi_version, QB_ABI_VERSION, QB_ABI_VERSION },
+        );
+        return error.InvalidArg;
+    }
+    if (!cfg.state_kinds.isValid()) {
+        Err.setFmt(
+            "qb_scheduler_create: invalid state_kinds ({d}); must declare QB_STATE_ATTENTION_ONLY ({d}) or QB_STATE_HYBRID ({d})",
+            .{ @intFromEnum(cfg.state_kinds), QB_STATE_ATTENTION_ONLY, QB_STATE_HYBRID },
+        );
+        return error.InvalidArg;
+    }
     const ptr = std.heap.c_allocator.create(Scheduler) catch return error.OutOfMemory;
     ptr.* = Scheduler.init(std.heap.c_allocator, cfg) catch |err| {
         std.heap.c_allocator.destroy(ptr);
@@ -731,8 +773,8 @@ pub export fn qb_version_string() callconv(.c) [*:0]const u8 {
 
 // ── Radix Prefix Cache Exports (`qb_radix_*`) ────────────────────────────────
 
-pub export fn qb_radix_create(page_size: u32, bytes_per_page: u64, max_bytes: u64) callconv(.c) ?*QbRadixCache {
-    return Err.callPtr(*QbRadixCache, "qb_radix_create", radixCreateImpl, .{ page_size, bytes_per_page, max_bytes });
+pub export fn qb_radix_create(page_size: u32, bytes_per_page: u64, max_bytes: u64, state_kinds: u32) callconv(.c) ?*QbRadixCache {
+    return Err.callPtr(*QbRadixCache, "qb_radix_create", radixCreateImpl, .{ page_size, bytes_per_page, max_bytes, state_kinds });
 }
 
 pub export fn qb_radix_destroy(handle: ?*QbRadixCache) callconv(.c) void {
@@ -844,12 +886,14 @@ pub export fn qb_slot_pool_create(
     total_pages: u32,
     page_size: u32,
     bytes_per_page: u64,
+    state_kinds: u32,
 ) callconv(.c) ?*QbSlotPool {
     return Err.callPtr(*QbSlotPool, "qb_slot_pool_create", slotPoolCreateImpl, .{
         max_slots,
         total_pages,
         page_size,
         bytes_per_page,
+        state_kinds,
     });
 }
 

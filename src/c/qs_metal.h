@@ -71,7 +71,6 @@ QS_HIDDEN size_t qs_buffer_retain_count(void* buf);
 QS_HIDDEN void* qs_buffer_alloc(void* dev, size_t length);
 QS_HIDDEN void* qs_buffer_wrap_nocopy(void* dev, void* page_aligned_ptr, size_t page_aligned_len);
 QS_HIDDEN void* qs_buffer_retain(void* buf);
-QS_HIDDEN void qs_buffer_purge(void* buf);
 QS_HIDDEN void qs_buffer_release(void* buf);
 QS_HIDDEN void* qs_buffer_contents(void* buf);
 QS_HIDDEN size_t qs_buffer_length(void* buf);
@@ -188,8 +187,9 @@ typedef QsBackendCmdCompletedFn QsCmdBufCompletedFn;
 QS_HIDDEN int qs_metal_map_cmdbuf_status(int mtl_status);
 QS_HIDDEN int qs_cmdbuf_add_completed_handler(void* cb, QsCmdBufCompletedFn fn, void* ctx);
 QS_HIDDEN int qs_cmdbuf_commit(void* cb);
-QS_HIDDEN int qs_cmdbuf_wait(void* cb, double* out_gpu_start_s, double* out_gpu_end_s);
-QS_HIDDEN int qs_cmdbuf_commit_and_wait(void* cb, double* out_gpu_start_s, double* out_gpu_end_s);
+// Spins for at most spin_ns, then blocks. 0 blocks at once.
+QS_HIDDEN int qs_cmdbuf_wait(void* cb, uint64_t spin_ns, double* out_gpu_start_s, double* out_gpu_end_s);
+QS_HIDDEN int qs_cmdbuf_commit_and_wait(void* cb, uint64_t spin_ns, double* out_gpu_start_s, double* out_gpu_end_s);
 QS_HIDDEN void qs_cmdbuf_release(void* cb);
 
 #ifdef __cplusplus

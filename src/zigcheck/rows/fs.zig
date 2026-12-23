@@ -1407,6 +1407,13 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
+                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "mapLoadInput" },
+                .name = "typed",
+                .count = 1,
+                .reason = "MLX-C caller-supplied .npy/safetensors input file path",
+                .remover = "none: audited typed source",
+            },
+            .{
                 .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "saveSafetensorsImpl" },
                 .name = "typed",
                 .count = 1,
@@ -1763,6 +1770,14 @@ pub const rows = [_]Row{
             },
             .{
                 .site = .{ .path = "packages/quickbatch/build.zig", .decl = "build" },
+                .name = "std.Build",
+                .count = 1,
+                .allow_type = true,
+                .reason = "Zig build script type signature",
+                .remover = "none: build.zig build graph",
+            },
+            .{
+                .site = .{ .path = "packages/quickcache/build.zig", .decl = "build" },
                 .name = "std.Build",
                 .count = 1,
                 .allow_type = true,

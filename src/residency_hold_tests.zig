@@ -46,12 +46,11 @@ const FakeBackend = struct {
     var g_residency_order_seq: std.atomic.Value(u32) = .init(0);
     var g_last_evict_seq: std.atomic.Value(u32) = .init(0);
     var g_last_commit_seq: std.atomic.Value(u32) = .init(0);
-    var g_last_purge_seq: std.atomic.Value(u32) = .init(0);
+    var g_last_release_seq: std.atomic.Value(u32) = .init(0);
     var g_wait_delay_us: std.atomic.Value(u32) = .init(0);
     var g_handler_status: std.atomic.Value(c_int) = .init(0);
     var g_hook_calls: std.atomic.Value(u32) = .init(0);
     var g_buf_releases: std.atomic.Value(u32) = .init(0);
-    var g_buf_purges: std.atomic.Value(u32) = .init(0);
     var g_residency_adds: std.atomic.Value(u32) = .init(0);
     var g_residency_removes: std.atomic.Value(u32) = .init(0);
     var g_residency_commits: std.atomic.Value(u32) = .init(0);
@@ -80,12 +79,11 @@ const FakeBackend = struct {
         g_residency_order_seq.store(0, .release);
         g_last_evict_seq.store(0, .release);
         g_last_commit_seq.store(0, .release);
-        g_last_purge_seq.store(0, .release);
+        g_last_release_seq.store(0, .release);
         g_wait_delay_us.store(0, .release);
         g_handler_status.store(0, .release);
         g_hook_calls.store(0, .release);
         g_buf_releases.store(0, .release);
-        g_buf_purges.store(0, .release);
         g_residency_adds.store(0, .release);
         g_residency_removes.store(0, .release);
         g_residency_commits.store(0, .release);
@@ -237,11 +235,8 @@ const FakeBackend = struct {
     }
     fn bufferRelease(raw: *anyopaque) void {
         _ = g_buf_releases.fetchAdd(1, .acq_rel);
+        g_last_release_seq.store(g_residency_order_seq.fetchAdd(1, .acq_rel) + 1, .release);
         _ = raw;
-    }
-    fn bufferPurge(_: *anyopaque) void {
-        _ = g_buf_purges.fetchAdd(1, .acq_rel);
-        g_last_purge_seq.store(g_residency_order_seq.fetchAdd(1, .acq_rel) + 1, .release);
     }
     fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) Error!void {}
     fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) Error!void {}
@@ -298,7 +293,7 @@ const FakeBackend = struct {
             _ = std.c.pthread_mutex_unlock(&w_mu);
         }
     }
-    fn cmdWait(raw: *anyopaque) Error!hal.Timing {
+    fn cmdWait(raw: *anyopaque, _: u64) Error!hal.Timing {
         const cb: *FakeCb = @ptrCast(@alignCast(raw));
         if (g_worker_active.load(.acquire)) {
             _ = std.c.pthread_mutex_lock(&w_mu);
@@ -317,9 +312,9 @@ const FakeBackend = struct {
         }
         return .{ .start_s = 1.0, .end_s = 1.00125 };
     }
-    fn cmdCommitAndWait(raw: *anyopaque) Error!hal.Timing {
+    fn cmdCommitAndWait(raw: *anyopaque, spin_ns: u64) Error!hal.Timing {
         try cmdCommitAsync(raw);
-        return cmdWait(raw);
+        return cmdWait(raw, spin_ns);
     }
     fn cmdRelease(raw: *anyopaque) void {
         const cb: *FakeCb = @ptrCast(@alignCast(raw));
@@ -351,7 +346,6 @@ const FakeBackend = struct {
         .bufferWrapHostNoCopy = bufferWrap,
         .bufferRetain = bufferRetain,
         .bufferRelease = bufferRelease,
-        .bufferPurge = bufferPurge,
         .copyH2D = copyH2D,
         .copyD2H = copyD2H,
         .kernelCompile = kernelCompile,
@@ -2109,7 +2103,7 @@ test "residency #528: stream 0 flushing past MAX_INFLIGHT_CBS in flight drains w
             _ = std.c.pthread_cond_signal(&cv);
             _ = std.c.pthread_mutex_unlock(&mu);
         }
-        fn cmdWait(_: *anyopaque) Error!hal.Timing {
+        fn cmdWait(_: *anyopaque, _: u64) Error!hal.Timing {
             return .{};
         }
         fn cmdRelease(_: *anyopaque) void {}
@@ -2717,20 +2711,16 @@ test "residency rev3.0 T7 (G036, V-P14, V-P20): evict, clearCache, setCacheLimit
         }
 
         const rel_before = FakeBackend.g_buf_releases.load(.acquire);
-        const purge_before = FakeBackend.g_buf_purges.load(.acquire);
         pool.release(pb);
         try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
-        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
 
         _ = pool.setCacheLimit(0);
         try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
-        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
         try std.testing.expectEqual(cap, hc.inflightDeadBytes());
         try std.testing.expectEqual(cap, pool.inflightDeadBytes());
 
         FakeBackend.fireCb(raw_cb, 0);
         try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
-        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
         try std.testing.expectEqual(@as(usize, 0), hc.inflightDeadBytes());
     }
 
@@ -2754,19 +2744,15 @@ test "residency rev3.0 T7 (G036, V-P14, V-P20): evict, clearCache, setCacheLimit
         }
 
         const rel_before = FakeBackend.g_buf_releases.load(.acquire);
-        const purge_before = FakeBackend.g_buf_purges.load(.acquire);
         pool.release(pb);
         try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
-        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
 
         pool.clearCache();
         try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
-        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
         try std.testing.expectEqual(cap, hc.inflightDeadBytes());
 
         FakeBackend.fireCb(raw_cb, 0);
         try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
-        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
         try std.testing.expectEqual(@as(usize, 0), hc.inflightDeadBytes());
     }
 
@@ -2793,15 +2779,12 @@ test "residency rev3.0 T7 (G036, V-P14, V-P20): evict, clearCache, setCacheLimit
         }
 
         const rel_before = FakeBackend.g_buf_releases.load(.acquire);
-        const purge_before = FakeBackend.g_buf_purges.load(.acquire);
         pool.release(pb_big);
         try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
-        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
         try std.testing.expectEqual(big_len, hc.inflightDeadBytes());
 
         FakeBackend.fireCb(raw_cb, 0);
         try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
-        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
         try std.testing.expectEqual(@as(usize, 0), hc.inflightDeadBytes());
     }
 }
@@ -3092,16 +3075,13 @@ test "residency rev3.0 T8 (G037): host OOM on bucket append with busy slab defer
     }
 
     const rel_before = FakeBackend.g_buf_releases.load(.acquire);
-    const purge_before = FakeBackend.g_buf_purges.load(.acquire);
-    // Bucket append OOMs -> MUST defer free to `cb` completion, never purge, and count dead bytes!
+    // Bucket append OOMs -> MUST defer free to `cb` completion and count dead bytes!
     pool.release(pb);
     try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
-    try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
     try std.testing.expectEqual(cap, hc.inflightDeadBytes());
 
     FakeBackend.fireCb(raw_cb, 0);
     try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
-    try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), hc.inflightDeadBytes());
 }
 
@@ -3141,23 +3121,18 @@ test "residency rev3.0 T9 (G038): faulted context refuses timeline reuse and dei
     // Drop `pb_fresh` cleanly via `setCacheLimit(0)` so ONLY busy `pb_x` remains for `deinit()`.
     _ = pool.setCacheLimit(4096); // keep `pb_x` (4096) in bucket
     const rel_before_fresh = FakeBackend.g_buf_releases.load(.acquire);
-    const purge_before_fresh = FakeBackend.g_buf_purges.load(.acquire);
     const dead_before_deinit = hc.inflightDeadBytes();
     try std.testing.expectEqual(@as(usize, 0), dead_before_deinit);
-    // Releasing `pb_fresh` evicts `pb_x` (busy -> 0 releases, 0 purges, +4096 dead bytes) and pools `pb_fresh`.
+    // Releasing `pb_fresh` evicts `pb_x` (busy -> 0 releases, +4096 dead bytes) and pools `pb_fresh`.
     pool.release(pb_fresh);
     try std.testing.expectEqual(rel_before_fresh, FakeBackend.g_buf_releases.load(.acquire));
-    try std.testing.expectEqual(purge_before_fresh, FakeBackend.g_buf_purges.load(.acquire));
     try std.testing.expectEqual(@as(usize, 4096), hc.inflightDeadBytes());
 
-    // Now re-acquire and leave a second busy slab `pb_y` in-flight under NOT_TERMINAL, then
-    // verify `pool.deinit()` frees the idle slab (`pb_fresh`) and purges ZERO busy slabs!
+    // Now verify `pool.deinit()` frees the idle slab (`pb_fresh`) and leaves busy `pb_x` unreleased.
     const rel_before_deinit = FakeBackend.g_buf_releases.load(.acquire);
-    const purge_before_deinit = FakeBackend.g_buf_purges.load(.acquire);
     pool.deinit();
-    // `pb_fresh` was idle (+1 release, +1 purge); busy `pb_x` was NEVER released or purged.
+    // `pb_fresh` was idle (+1 release); busy `pb_x` was NEVER released.
     try std.testing.expectEqual(rel_before_deinit + 1, FakeBackend.g_buf_releases.load(.acquire));
-    try std.testing.expectEqual(purge_before_deinit + 1, FakeBackend.g_buf_purges.load(.acquire));
     cb.release();
 }
 
@@ -4484,21 +4459,21 @@ test "teardown r3 review: failed alloc balances checked_out (a4), teardown evict
         hc.closeOwner();
         FakeBackend.g_residency_removes.store(0, .release);
         FakeBackend.g_residency_commits.store(0, .release);
-        FakeBackend.g_buf_purges.store(0, .release);
+        FakeBackend.g_buf_releases.store(0, .release);
         FakeBackend.g_residency_order_seq.store(0, .release);
         FakeBackend.g_last_evict_seq.store(0, .release);
         FakeBackend.g_last_commit_seq.store(0, .release);
-        FakeBackend.g_last_purge_seq.store(0, .release);
+        FakeBackend.g_last_release_seq.store(0, .release);
 
         pool.deinit();
         try std.testing.expect(pool.isPoisonedForTest());
         try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_residency_removes.load(.acquire));
         try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_residency_commits.load(.acquire));
-        try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_buf_purges.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_buf_releases.load(.acquire));
         const ev_seq = FakeBackend.g_last_evict_seq.load(.acquire);
         const cm_seq = FakeBackend.g_last_commit_seq.load(.acquire);
-        const pg_seq = FakeBackend.g_last_purge_seq.load(.acquire);
-        try std.testing.expect(ev_seq > 0 and cm_seq > ev_seq and pg_seq > cm_seq);
+        const rel_seq = FakeBackend.g_last_release_seq.load(.acquire);
+        try std.testing.expect(ev_seq > 0 and cm_seq > ev_seq and rel_seq > cm_seq);
     }
 
     // 3. Kills mutant a6 (`CmdState` release/wait drops its `hc.unref()`).
@@ -4534,7 +4509,7 @@ test "teardown r3 review: failed alloc balances checked_out (a4), teardown evict
     }
 
     // 4. Item 5: when `closeOwner()` has already refused eviction (`evictResident() == false`),
-    //    `Buffer.deinitSoleIdlePurge()` skips `bufferPurge` while still releasing the buffer.
+    //    `Buffer.deinit()` still releases the buffer cleanly without touching the dead queue.
     {
         FakeBackend.reset();
         const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = try sharedFakeFacts() };
@@ -4547,10 +4522,8 @@ test "teardown r3 review: failed alloc balances checked_out (a4), teardown evict
         hc.closeOwner();
 
         const rel_before = FakeBackend.g_buf_releases.load(.acquire);
-        const purge_before = FakeBackend.g_buf_purges.load(.acquire);
-        buf.deinitSoleIdlePurge();
+        buf.deinit();
         try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
-        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
     }
 }
 
@@ -5199,4 +5172,573 @@ test "encoder: commitAsync post-promotion failure retires CmdState so phase is n
         try step.finish();
         try std.testing.expectEqual(@as(u32, 0), FakeBackend.g_cmd_waits.load(.acquire));
     }
+}
+
+// ============================================================================
+// `#225` Phase 2 Part 3: `Context.queueId()` + `Step` KV lease ownership tests
+// ============================================================================
+
+const StepKvTestEnv = struct {
+    prof: qs.quickdevice.DeviceProfile,
+    facts: *qs.DeviceFacts,
+    ctx: qs.Context,
+    vt: hal.VTable,
+
+    fn initInPlace(self: *StepKvTestEnv, allocator: std.mem.Allocator) !void {
+        var prof: qs.quickdevice.DeviceProfile = .{};
+        errdefer prof.deinit(allocator);
+        try prof.setField(allocator, .os, .macos, .host);
+        try prof.setField(allocator, .unified_memory, true, .host);
+        try prof.setField(allocator, .page_size, 16384, .host);
+        try prof.setField(allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+        try prof.setField(allocator, .total_memory_bytes, 64 * 1024 * 1024, .host);
+
+        const facts = try qs.device_facts.initForTest(&prof);
+        errdefer qs.device_facts.deinitForTest(facts);
+
+        self.* = .{
+            .prof = prof,
+            .facts = facts,
+            .ctx = undefined,
+            .vt = FakeBackend.vt_with_handler,
+        };
+        self.ctx = try qs.Context.initForTest(allocator, &self.vt, self.facts);
+    }
+
+    fn deinit(self: *StepKvTestEnv, allocator: std.mem.Allocator) void {
+        self.ctx.deinit();
+        qs.device_facts.deinitForTest(self.facts);
+        self.prof.deinit(allocator);
+    }
+};
+
+test "#225 Part 3: Context.queueId() is strictly distinct and non-zero sequentially and across threads" {
+    const alloc = std.testing.allocator;
+    FakeBackend.reset();
+
+    // Sequential same-address Contexts must receive strictly distinct non-zero IDs.
+    var env: StepKvTestEnv = undefined;
+    try env.initInPlace(alloc);
+    const id1 = env.ctx.queueId();
+    env.deinit(alloc);
+
+    try env.initInPlace(alloc);
+    const id2 = env.ctx.queueId();
+    env.deinit(alloc);
+
+    try std.testing.expect(id1 != 0);
+    try std.testing.expect(id2 != 0);
+    try std.testing.expect(id2 > id1);
+
+    // Concurrent creation across 8 threads must produce pairwise distinct non-zero IDs.
+    const N_THREADS = 8;
+    const PER_THREAD = 16;
+    var ids: [N_THREADS][PER_THREAD]u64 = @splat(@splat(0));
+    const Worker = struct {
+        fn run(slot: *[PER_THREAD]u64) void {
+            const a = std.heap.c_allocator;
+            for (slot) |*dst| {
+                var e: StepKvTestEnv = undefined;
+                e.initInPlace(a) catch unreachable;
+                dst.* = e.ctx.queueId();
+                e.deinit(a);
+            }
+        }
+    };
+    var threads: [N_THREADS]std.Thread = undefined;
+    for (0..N_THREADS) |t| {
+        threads[t] = try std.Thread.spawn(.{}, Worker.run, .{&ids[t]});
+    }
+    for (&threads) |*th| th.join();
+
+    var flat: [N_THREADS * PER_THREAD]u64 = undefined;
+    var k: usize = 0;
+    for (ids) |row| {
+        for (row) |v| {
+            try std.testing.expect(v != 0);
+            flat[k] = v;
+            k += 1;
+        }
+    }
+    std.mem.sort(u64, &flat, {}, std.sort.asc(u64));
+    for (1..flat.len) |i| {
+        try std.testing.expect(flat[i] > flat[i - 1]);
+    }
+}
+
+test "#225 Part 3: Step KV lease normal submit+wait, finish-without-wait, duplicate bind, and queue mismatch" {
+    const alloc = std.testing.allocator;
+    FakeBackend.reset();
+
+    var env1: StepKvTestEnv = undefined;
+    try env1.initInPlace(alloc);
+    defer env1.deinit(alloc);
+    var arena1 = try env1.ctx.createArena(16384);
+    defer arena1.deinit();
+
+    var env2: StepKvTestEnv = undefined;
+    try env2.initInPlace(alloc);
+    defer env2.deinit(alloc);
+    var arena2 = try env2.ctx.createArena(16384);
+    defer arena2.deinit();
+
+    var ledger = try qs.kv.Ledger.init(alloc, .{
+        .max_slots = 4,
+        .num_pages = 8,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
+        .enforce_owner_thread = true,
+    });
+    defer ledger.deinit();
+
+    const seq = try ledger.open();
+    const toks_a = [_]i32{ 10, 11, 12 };
+    const toks_b = [_]i32{ 13, 14 };
+
+    // Row 1: normal bindKv -> submit -> wait completes .ok, advances len, clears kv_lease.
+    {
+        var step = try qs.llm.Step.begin(&env1.ctx, &arena1);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+        defer step.deinit();
+
+        const view = try step.bindKv(&ledger, &.{.{ .seq = seq, .append = 3, .tokens = &toks_a }}, .{});
+        try std.testing.expect(step.hasKvLease());
+        try std.testing.expect(step.kvLeaseView() != null);
+        try std.testing.expectEqual(@as(i32, 3), view.seq_lens[0]);
+        try std.testing.expectEqual(@as(u32, 1), ledger.stats().active_leases);
+        try std.testing.expectEqual(@as(u32, 1), ledger.stats().pinned_pages);
+
+        // Duplicate bind on same Step refuses with ActiveLease.
+        try std.testing.expectError(qs.kv.Error.ActiveLease, step.bindKv(&ledger, &.{.{ .seq = seq, .append = 1 }}, .{}));
+
+        // Second Context with a distinct queueId refuses with QueueMismatch.
+        {
+            var other_step = try qs.llm.Step.begin(&env2.ctx, &arena2);
+            const raw_cb2 = FakeBackend.g_last_cb.load(.acquire).?;
+            defer std.heap.c_allocator.destroy(raw_cb2);
+            defer other_step.deinit();
+            try std.testing.expectError(qs.kv.Error.WrongQueue, other_step.bindKv(&ledger, &.{.{ .seq = seq, .append = 1 }}, .{}));
+        }
+
+        try step.submit();
+        FakeBackend.fireCb(raw_cb, 0);
+        _ = try step.wait();
+
+        try std.testing.expect(!step.hasKvLease());
+        try std.testing.expectEqual(@as(?qs.kv.LeaseView, null), step.kvLeaseView());
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().pinned_pages);
+        try std.testing.expectEqual(@as(u32, 3), try ledger.seqLen(seq));
+
+        // Subsequent finish() is a clean no-op.
+        try step.finish();
+        try std.testing.expectEqual(@as(u32, 3), try ledger.seqLen(seq));
+    }
+
+    // Row 2 (Ok via finish without wait): submit -> finish waits and completes .ok.
+    {
+        var step = try qs.llm.Step.begin(&env1.ctx, &arena1);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+
+        _ = try step.bindKv(&ledger, &.{.{ .seq = seq, .append = 2, .tokens = &toks_b }}, .{});
+        try step.submit();
+        FakeBackend.fireCb(raw_cb, 0);
+        try step.finish();
+
+        try std.testing.expect(!step.hasKvLease());
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().pinned_pages);
+        try std.testing.expectEqual(@as(u32, 5), try ledger.seqLen(seq));
+    }
+
+    _ = try ledger.end(seq, 0, null);
+    try ledger.close();
+}
+
+test "#225 Part 3: Step KV lease cancel on unsubmitted finish, failed submit (B1), abortRecording, and stray wait" {
+    const alloc = std.testing.allocator;
+    FakeBackend.reset();
+
+    var env: StepKvTestEnv = undefined;
+    try env.initInPlace(alloc);
+    defer env.deinit(alloc);
+    var arena = try env.ctx.createArena(16384);
+    defer arena.deinit();
+
+    var ledger = try qs.kv.Ledger.init(alloc, .{
+        .max_slots = 4,
+        .num_pages = 8,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
+        .enforce_owner_thread = true,
+    });
+    defer ledger.deinit();
+
+    // Seed a shared partial prefix page via radix donation + attachPrefix + rewind so COW is exercised on cancel.
+    const seq_a = try ledger.open();
+    const pfx = [_]i32{ 1, 2, 3, 4 };
+    const t4 = [_]i32{ 21, 22, 23, 24 };
+    const t3 = [_]i32{ 31, 32, 33 };
+    const t2 = [_]i32{ 41, 42 };
+    const t1 = [_]i32{51};
+    {
+        var s0 = try qs.llm.Step.begin(&env.ctx, &arena);
+        const raw_cb0 = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb0);
+        defer s0.deinit();
+        _ = try s0.bindKv(&ledger, &.{.{ .seq = seq_a, .append = 4, .tokens = &pfx }}, .{});
+        try s0.submit();
+        FakeBackend.fireCb(raw_cb0, 0);
+        _ = try s0.wait();
+    }
+    var donated: [1]u32 = undefined;
+    const end_a = try ledger.end(seq_a, 4, &donated);
+    try std.testing.expectEqual(@as(u32, 1), end_a.donated_pages);
+    const pfx_pid = donated[0];
+
+    const seq_b = try ledger.open();
+    try std.testing.expectEqual(@as(u32, 4), try ledger.attachPrefix(seq_b, &.{pfx_pid}, &pfx));
+    _ = try ledger.rewind(seq_b, 2);
+    const free_before = ledger.stats().free_pages;
+
+    // Row 3a: Unsubmitted finish rolls back COW + tail pages and keeps seq_b live at len=2.
+    {
+        var step = try qs.llm.Step.begin(&env.ctx, &arena);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+
+        const view = try step.bindKv(&ledger, &.{.{ .seq = seq_b, .append = 4, .tokens = &t4 }}, .{});
+        try std.testing.expectEqual(@as(usize, 1), view.cow_copies.len);
+        try std.testing.expect(ledger.stats().free_pages < free_before);
+
+        try step.finish();
+        try std.testing.expect(!step.hasKvLease());
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+        try std.testing.expectEqual(free_before, ledger.stats().free_pages);
+        try std.testing.expectEqual(qs.kv.SeqState.live, try ledger.seqState(seq_b));
+        try std.testing.expectEqual(@as(u32, 2), try ledger.seqLen(seq_b));
+    }
+
+    // Row 4: Failed submit (cmd_commit_async failure; B1 guarantees phase != .committed) -> finish cancels cleanly.
+    {
+        FakeBackend.g_fail_commit.store(true, .release);
+        defer FakeBackend.g_fail_commit.store(false, .release);
+
+        var step = try qs.llm.Step.begin(&env.ctx, &arena);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+
+        _ = try step.bindKv(&ledger, &.{.{ .seq = seq_b, .append = 4, .tokens = &t4 }}, .{});
+        try std.testing.expectError(Error.CommandBufferCommitFailed, step.submit());
+        try std.testing.expectEqual(@as(?qs.encoder.Phase, null), step.cmd.phase());
+
+        try step.finish();
+        try std.testing.expect(!step.hasKvLease());
+        try std.testing.expectEqual(free_before, ledger.stats().free_pages);
+        try std.testing.expectEqual(qs.kv.SeqState.live, try ledger.seqState(seq_b));
+        try std.testing.expectEqual(@as(u32, 2), try ledger.seqLen(seq_b));
+    }
+
+    // Row 3b: abortRecording mid-step cancels lease immediately BEFORE deinit so a new Step can bind right away.
+    {
+        var step1 = try qs.llm.Step.begin(&env.ctx, &arena);
+        const raw_cb1 = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb1);
+        defer step1.deinit();
+
+        _ = try step1.bindKv(&ledger, &.{.{ .seq = seq_b, .append = 3, .tokens = &t3 }}, .{});
+        try std.testing.expect(step1.hasKvLease());
+
+        // Trigger an op failure inside Step AFTER validation so `errdefer self.abortRecording()` runs:
+        // temporarily fail `kernelCompile` during `step1.rmsNorm`.
+        const FailCompile = struct {
+            fn compile(_: *anyopaque, _: hal.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) Error!hal.CompiledKernel {
+                return Error.PipelineCompileFailed;
+            }
+        };
+        const saved_compile = env.vt.kernelCompile;
+        env.vt.kernelCompile = FailCompile.compile;
+        defer env.vt.kernelCompile = saved_compile;
+
+        const x = try arena.allocTensor(&.{ 1, 4 }, .bfloat16);
+        const w = try arena.allocTensor(&.{4}, .bfloat16);
+        try std.testing.expectError(Error.PipelineCompileFailed, step1.rmsNorm(x, w, 1e-5));
+
+        // Lease MUST already be cancelled before step1.deinit() runs!
+        try std.testing.expect(!step1.hasKvLease());
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+        try std.testing.expectEqual(free_before, ledger.stats().free_pages);
+        try std.testing.expectEqual(qs.kv.SeqState.live, try ledger.seqState(seq_b));
+
+        // A second Step binding seq_b BEFORE step1.deinit() runs sees clean len=2 and commits cleanly.
+        var step2 = try qs.llm.Step.begin(&env.ctx, &arena);
+        const raw_cb2 = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb2);
+        defer step2.deinit();
+
+        const view2 = try step2.bindKv(&ledger, &.{.{ .seq = seq_b, .append = 1, .tokens = &t1 }}, .{});
+        try std.testing.expectEqual(@as(u32, 2), view2.entries[0].start_pos);
+        try step2.submit();
+        FakeBackend.fireCb(raw_cb2, 0);
+        _ = try step2.wait();
+        try std.testing.expectEqual(@as(u32, 3), try ledger.seqLen(seq_b));
+    }
+
+    // Row 5: Stray pre-submit wait() while .encoding returns CommandBufferExecutionFailed and preserves kv_lease.
+    {
+        var step = try qs.llm.Step.begin(&env.ctx, &arena);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+        defer step.deinit();
+
+        _ = try step.bindKv(&ledger, &.{.{ .seq = seq_b, .append = 2, .tokens = &t2 }}, .{});
+        try std.testing.expectError(Error.CommandBufferExecutionFailed, step.wait());
+        try std.testing.expect(step.hasKvLease());
+        try std.testing.expectEqual(@as(u32, 1), ledger.stats().active_leases);
+        try std.testing.expect(ledger.stats().pinned_pages > 0);
+
+        // Subsequent submit -> wait still succeeds and advances len from 3 to 5.
+        try step.submit();
+        FakeBackend.fireCb(raw_cb, 0);
+        _ = try step.wait();
+        try std.testing.expect(!step.hasKvLease());
+        try std.testing.expectEqual(@as(u32, 5), try ledger.seqLen(seq_b));
+    }
+
+    _ = try ledger.end(seq_b, 0, null);
+    try ledger.releaseRadixPage(pfx_pid);
+    try ledger.close();
+}
+
+test "#225 Part 3: Step KV lease terminal GPU error (!isFaulted) vs Case B delayed -2 fault (waitForInflightHandlers)" {
+    const alloc = std.testing.allocator;
+
+    // Row 6: Terminal GPU error (!isFaulted) -> complete(.failed), sequence fails, pages unpin, ledger stays healthy.
+    {
+        FakeBackend.reset();
+        var env: StepKvTestEnv = undefined;
+        try env.initInPlace(alloc);
+        defer env.deinit(alloc);
+        var arena = try env.ctx.createArena(16384);
+        defer arena.deinit();
+
+        var ledger = try qs.kv.Ledger.init(alloc, .{
+            .max_slots = 4,
+            .num_pages = 8,
+            .page_size = 4,
+            .bytes_per_page = 1024,
+            .state_kinds = .attention_only,
+            .enforce_owner_thread = true,
+        });
+        defer ledger.deinit();
+
+        const seq = try ledger.open();
+        var step = try qs.llm.Step.begin(&env.ctx, &arena);
+        const raw_cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(raw_cb);
+        defer step.deinit();
+
+        const t3 = [_]i32{ 1, 2, 3 };
+        _ = try step.bindKv(&ledger, &.{.{ .seq = seq, .append = 3, .tokens = &t3 }}, .{});
+        try step.submit();
+        FakeBackend.g_fail_wait.store(true, .release);
+        FakeBackend.fireCb(raw_cb, 1); // Terminal GPU error (status != -2), HoldContext is NOT faulted.
+
+        try std.testing.expectError(Error.CommandBufferExecutionFailed, step.wait());
+        try std.testing.expect(!step.hasKvLease());
+        try std.testing.expect(!env.ctx.holdContext().isFaulted());
+        try std.testing.expect(!ledger.isFaulted());
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().pinned_pages);
+        try std.testing.expectEqual(qs.kv.SeqState.failed, try ledger.seqState(seq));
+
+        _ = try ledger.end(seq, 0, null);
+        try std.testing.expectEqual(@as(u32, 8), ledger.stats().free_pages);
+        try ledger.close();
+    }
+
+    // Row 7: Case B (-2 CMD_STATUS_NOT_TERMINAL) with delayed handler race:
+    // cmd.wait() returns error BEFORE background thread fires handler(-2); Step.wait() MUST drain
+    // via waitForInflightHandlers(), observe isFaulted()==true, and call ledger.abandonFaulted().
+    {
+        FakeBackend.reset();
+        var env: StepKvTestEnv = undefined;
+        try env.initInPlace(alloc);
+        defer env.deinit(alloc);
+        var arena1 = try env.ctx.createArena(16384);
+        defer arena1.deinit();
+        var arena2 = try env.ctx.createArena(16384);
+        defer arena2.deinit();
+
+        var ledger = try qs.kv.Ledger.init(alloc, .{
+            .max_slots = 4,
+            .num_pages = 8,
+            .page_size = 4,
+            .bytes_per_page = 1024,
+            .state_kinds = .attention_only,
+            .enforce_owner_thread = true,
+        });
+        defer ledger.deinit();
+
+        const seq1 = try ledger.open();
+        const seq2 = try ledger.open();
+
+        const t4a = [_]i32{ 1, 2, 3, 4 };
+        const t4b = [_]i32{ 5, 6, 7, 8 };
+        var step1 = try qs.llm.Step.begin(&env.ctx, &arena1);
+        const cb1 = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb1);
+        defer step1.deinit();
+        _ = try step1.bindKv(&ledger, &.{.{ .seq = seq1, .append = 4, .tokens = &t4a }}, .{});
+        try step1.submit();
+
+        var step2 = try qs.llm.Step.begin(&env.ctx, &arena2);
+        const cb2 = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb2);
+        defer step2.deinit();
+        _ = try step2.bindKv(&ledger, &.{.{ .seq = seq2, .append = 4, .tokens = &t4b }}, .{});
+        try step2.submit();
+
+        const free_while_pinned = ledger.stats().free_pages;
+        try std.testing.expectEqual(@as(u32, 6), free_while_pinned);
+        try std.testing.expectEqual(@as(u32, 2), ledger.stats().active_leases);
+
+        // Background thread sleeps 20 ms then fires cb1 with -2 (CMD_STATUS_NOT_TERMINAL) and cb2 with 0.
+        const DelayedFault = struct {
+            fn run(c1: *FakeCb, c2: *FakeCb) void {
+                _ = usleep(20_000);
+                FakeBackend.fireCb(c1, -2);
+                FakeBackend.fireCb(c2, 0);
+            }
+        };
+        FakeBackend.g_fail_wait.store(true, .release);
+        var bg = try std.Thread.spawn(.{}, DelayedFault.run, .{ cb1, cb2 });
+        defer bg.join();
+
+        // step1.wait() fails cmdWait immediately, MUST wait for inflight handlers, see fault, and abandonFaulted().
+        try std.testing.expectError(Error.CommandBufferExecutionFailed, step1.wait());
+        try std.testing.expect(!step1.hasKvLease());
+        try std.testing.expect(env.ctx.holdContext().isFaulted());
+        try std.testing.expect(ledger.isFaulted());
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+        try std.testing.expectEqual(free_while_pinned, ledger.stats().free_pages); // Pinned pages quarantined!
+        try std.testing.expectEqual(qs.kv.SeqState.failed, try ledger.seqState(seq1));
+        try std.testing.expectEqual(qs.kv.SeqState.failed, try ledger.seqState(seq2));
+
+        // step2's cmd.wait() returning Ok on the already-faulted ledger must clear kv_lease cleanly (idempotent no-op).
+        FakeBackend.g_fail_wait.store(false, .release);
+        _ = try step2.wait();
+        try std.testing.expect(!step2.hasKvLease());
+
+        // Close & deinit succeed cleanly without tripping active_leases assertion.
+        try ledger.close();
+    }
+
+    // Row 2 fault path: Step dropped via finish() without wait() after Case B -2 fault calls abandonFaulted().
+    {
+        FakeBackend.reset();
+        var env: StepKvTestEnv = undefined;
+        try env.initInPlace(alloc);
+        defer env.deinit(alloc);
+        var arena = try env.ctx.createArena(16384);
+        defer arena.deinit();
+
+        var ledger = try qs.kv.Ledger.init(alloc, .{
+            .max_slots = 4,
+            .num_pages = 8,
+            .page_size = 4,
+            .bytes_per_page = 1024,
+            .state_kinds = .attention_only,
+            .enforce_owner_thread = true,
+        });
+        defer ledger.deinit();
+
+        const seq = try ledger.open();
+        var step = try qs.llm.Step.begin(&env.ctx, &arena);
+        const cb = FakeBackend.g_last_cb.load(.acquire).?;
+        defer std.heap.c_allocator.destroy(cb);
+
+        const t4 = [_]i32{ 1, 2, 3, 4 };
+        _ = try step.bindKv(&ledger, &.{.{ .seq = seq, .append = 4, .tokens = &t4 }}, .{});
+        try step.submit();
+        FakeBackend.g_fail_wait.store(true, .release);
+        FakeBackend.fireCb(cb, -2);
+
+        try step.finish();
+        try std.testing.expect(!step.hasKvLease());
+        try std.testing.expect(ledger.isFaulted());
+        try std.testing.expectEqual(@as(u32, 0), ledger.stats().active_leases);
+        try std.testing.expectEqual(@as(u32, 7), ledger.stats().free_pages); // Quarantined!
+        try ledger.close();
+    }
+}
+
+test "#225 Part 3: off-owner-thread Step.wait() and Step.finish() return Busy and preserve kv_lease" {
+    const alloc = std.testing.allocator;
+    FakeBackend.reset();
+
+    var env: StepKvTestEnv = undefined;
+    try env.initInPlace(alloc);
+    defer env.deinit(alloc);
+    var arena = try env.ctx.createArena(16384);
+    defer arena.deinit();
+
+    var ledger = try qs.kv.Ledger.init(alloc, .{
+        .max_slots = 4,
+        .num_pages = 8,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .state_kinds = .attention_only,
+        .enforce_owner_thread = true,
+    });
+    defer ledger.deinit();
+
+    const seq = try ledger.open();
+    var step = try qs.llm.Step.begin(&env.ctx, &arena);
+    const cb = FakeBackend.g_last_cb.load(.acquire).?;
+    defer std.heap.c_allocator.destroy(cb);
+    defer step.deinit();
+
+    const t2 = [_]i32{ 1, 2 };
+    _ = try step.bindKv(&ledger, &.{.{ .seq = seq, .append = 2, .tokens = &t2 }}, .{});
+    try step.submit();
+
+    const WrongThreadState = struct {
+        step: *qs.llm.Step,
+        wait_was_busy: bool = false,
+        finish_was_busy: bool = false,
+
+        fn run(st: *@This()) void {
+            if (st.step.wait()) |_| {} else |err| {
+                st.wait_was_busy = (err == Error.Busy);
+            }
+            if (st.step.finish()) |_| {} else |err| {
+                st.finish_was_busy = (err == Error.Busy);
+            }
+        }
+    };
+    var wt: WrongThreadState = .{ .step = &step };
+    var th = try std.Thread.spawn(.{}, WrongThreadState.run, .{&wt});
+    th.join();
+
+    try std.testing.expect(wt.wait_was_busy);
+    try std.testing.expect(wt.finish_was_busy);
+    // Neither call cleared kv_lease or retired the command buffer!
+    try std.testing.expect(step.hasKvLease());
+    try std.testing.expectEqual(@as(?qs.encoder.Phase, .committed), step.cmd.phase());
+    try std.testing.expectEqual(@as(u32, 1), ledger.stats().active_leases);
+
+    // Owner thread completes cleanly afterward.
+    FakeBackend.fireCb(cb, 0);
+    _ = try step.wait();
+    try std.testing.expect(!step.hasKvLease());
+    try std.testing.expectEqual(@as(u32, 2), try ledger.seqLen(seq));
+    try step.finish();
+
+    _ = try ledger.end(seq, 0, null);
+    try ledger.close();
 }

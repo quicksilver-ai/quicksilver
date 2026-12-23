@@ -1,0 +1,179 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="864" viewBox="0 0 1400 864" role="img" aria-labelledby="bp-title bp-desc">
+  <title id="bp-title">Quicksilver backend plugins: install, load and run</title>
+  <desc id="bp-desc">Three bands. Install: after qpk init, qpk add backend:name (metal or cuda today), qpk resolve, qpk approve, qpk install --allow-builds and qpk verify, each with the same --endpoint, put libquickname in .quickpack/backends/. Load: the runtime scans QUICKSILVER_BACKEND_PATH, then .quickpack/backends/, checks the file with fsopen.checkLoadableInDir during discovery, opens it with plugin_boundary.open, checks the init symbol with acceptCode, calls qs_backend_plugin_init_v3 to copy out the QsBackendVTable, checks that the plugin's ABI version equals QS_BACKEND_ABI_VERSION and that the written size equals sizeof(QsBackendVTable), and checks every non-null slot with acceptCode. Run: Device, Stream, Event, Pipeline, Buffer, CommandBuffer and Encoder each store the vtable that created their backend handle and call only that vtable. There is one vtable per backend kind, from quickmetal, quickcuda, quickrdna4 or quickhip. The backend status table in docs/ARCHITECTURE.md gives each backend's status.</desc>
+  <defs>
+    <style>
+      .bg { fill: #0f172a; }
+      .title { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", Arial, sans-serif; font-size: 26px; font-weight: 700; fill: #f8fafc; }
+      .subtitle { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif; font-size: 15px; fill: #94a3b8; }
+      .zone-label { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif; font-size: 13px; font-weight: 700; letter-spacing: 1.2px; }
+      .zone-desc { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif; font-size: 13px; fill: #94a3b8; }
+      .box-title { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif; font-size: 16px; font-weight: 700; fill: #f8fafc; }
+      .box-sub { font-family: "SF Mono", Menlo, Monaco, monospace; font-size: 12.5px; fill: #cbd5e1; }
+      .box-desc { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif; font-size: 13px; fill: #94a3b8; }
+      .badge { font-family: "SF Mono", Menlo, monospace; font-size: 11.5px; font-weight: 600; }
+      .arrow-blue { stroke: #38bdf8; stroke-width: 2.2; fill: none; }
+      .arrow-indigo { stroke: #818cf8; stroke-width: 2.2; fill: none; }
+      .arrow-green { stroke: #34d399; stroke-width: 2.2; fill: none; }
+    </style>
+    <marker id="ah-blue" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#38bdf8" />
+    </marker>
+    <marker id="ah-indigo" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#818cf8" />
+    </marker>
+    <marker id="ah-green" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#34d399" />
+    </marker>
+  </defs>
+
+  <rect width="1400" height="864" class="bg" rx="14" />
+
+  <!-- Header -->
+  <text x="44" y="50" class="title">Quicksilver backend plugins: install, load and run</text>
+  <text x="44" y="76" class="subtitle">qpk builds and installs a plugin. The runtime checks it, copies its vtable and then calls the backend only through that vtable.</text>
+
+  <!-- Band 1: Install -->
+  <rect x="44" y="102" width="420" height="740" rx="12" fill="#111c33" stroke="#1d4ed8" stroke-width="1.6" stroke-dasharray="6,4" />
+  <text x="62" y="130" class="zone-label" fill="#60a5fa">1  INSTALL</text>
+  <text x="62" y="150" class="zone-desc">qpk, in the project directory</text>
+
+  <rect x="62" y="168" width="384" height="86" rx="10" fill="#172554" stroke="#3b82f6" stroke-width="1.5" />
+  <text x="78" y="195" class="box-title">Add</text>
+  <text x="78" y="219" class="box-sub">qpk init, then qpk add backend:&lt;name&gt;</text>
+  <text x="78" y="240" class="box-desc">metal or cuda today; adds quick&lt;name&gt; to quickpack.yaml</text>
+  <line x1="254" y1="254" x2="254" y2="276" class="arrow-blue" marker-end="url(#ah-blue)" />
+
+  <rect x="62" y="278" width="384" height="86" rx="10" fill="#172554" stroke="#3b82f6" stroke-width="1.5" />
+  <text x="78" y="305" class="box-title">Resolve</text>
+  <text x="78" y="329" class="box-sub">qpk resolve quick&lt;name&gt; --endpoint &lt;name&gt;</text>
+  <text x="78" y="350" class="box-desc">Prints the selected entrypoint and installs nothing</text>
+  <line x1="254" y1="364" x2="254" y2="386" class="arrow-blue" marker-end="url(#ah-blue)" />
+
+  <rect x="62" y="388" width="384" height="86" rx="10" fill="#172554" stroke="#3b82f6" stroke-width="1.5" />
+  <text x="78" y="415" class="box-title">Approve</text>
+  <text x="78" y="439" class="box-sub">qpk approve quick&lt;name&gt; --endpoint &lt;name&gt;</text>
+  <text x="78" y="460" class="box-desc">Writes a local permit for these build inputs</text>
+  <line x1="254" y1="474" x2="254" y2="496" class="arrow-blue" marker-end="url(#ah-blue)" />
+
+  <rect x="62" y="498" width="384" height="86" rx="10" fill="#172554" stroke="#3b82f6" stroke-width="1.5" />
+  <text x="78" y="525" class="box-title">Install</text>
+  <text x="78" y="549" class="box-sub">qpk install --endpoint &lt;name&gt; --allow-builds</text>
+  <text x="78" y="570" class="box-desc">Runs the approved build: zig build quick&lt;name&gt;</text>
+  <line x1="254" y1="584" x2="254" y2="606" class="arrow-blue" marker-end="url(#ah-blue)" />
+
+  <rect x="62" y="608" width="384" height="86" rx="10" fill="#172554" stroke="#3b82f6" stroke-width="1.5" />
+  <text x="78" y="635" class="box-title">Verify</text>
+  <text x="78" y="659" class="box-sub">qpk verify</text>
+  <text x="78" y="680" class="box-desc">Checks the installed files against quickpack.lock</text>
+  <line x1="254" y1="694" x2="254" y2="716" class="arrow-blue" marker-end="url(#ah-blue)" />
+
+  <rect x="62" y="718" width="384" height="86" rx="10" fill="#0f172a" stroke="#38bdf8" stroke-width="1.8" />
+  <text x="78" y="745" class="box-title">Installed plugin</text>
+  <text x="78" y="769" class="box-sub">.quickpack/backends/libquick&lt;name&gt;.{dylib,so}</text>
+  <text x="78" y="790" class="box-desc">A directory that the runtime scans</text>
+
+  <!-- Hand-off: install to load -->
+  <polyline points="446,761 477,761 477,205 506,205" class="arrow-blue" marker-end="url(#ah-blue)" />
+
+  <!-- Band 2: Load -->
+  <rect x="490" y="102" width="420" height="740" rx="12" fill="#111c33" stroke="#818cf8" stroke-width="1.6" stroke-dasharray="6,4" />
+  <text x="508" y="130" class="zone-label" fill="#a5b4fc">2  LOAD, ONCE PER PROCESS</text>
+  <text x="508" y="150" class="zone-desc">Runtime loader, src/backend/registry.zig</text>
+
+  <rect x="508" y="168" width="384" height="74" rx="10" fill="#1e1b4b" stroke="#818cf8" stroke-width="1.5" />
+  <text x="524" y="193" class="box-title">Discover</text>
+  <text x="524" y="214" class="box-sub">QUICKSILVER_BACKEND_PATH</text>
+  <text x="524" y="232" class="box-desc">then .quickpack/backends/, known file names only</text>
+  <line x1="700" y1="242" x2="700" y2="260" class="arrow-indigo" marker-end="url(#ah-indigo)" />
+
+  <rect x="508" y="262" width="384" height="74" rx="10" fill="#1e1b4b" stroke="#818cf8" stroke-width="1.5" />
+  <text x="524" y="287" class="box-title">Check the file</text>
+  <text x="524" y="308" class="box-sub">fsopen.checkLoadableInDir</text>
+  <text x="524" y="326" class="box-desc">During discovery, checks the file before dlopen</text>
+  <line x1="700" y1="336" x2="700" y2="354" class="arrow-indigo" marker-end="url(#ah-indigo)" />
+
+  <rect x="508" y="356" width="384" height="74" rx="10" fill="#1e1b4b" stroke="#818cf8" stroke-width="1.5" />
+  <text x="524" y="381" class="box-title">Open the image</text>
+  <text x="524" y="402" class="box-sub">plugin_boundary.open</text>
+  <text x="524" y="420" class="box-desc">Calls dlopen and calls no plugin symbol</text>
+  <line x1="700" y1="430" x2="700" y2="448" class="arrow-indigo" marker-end="url(#ah-indigo)" />
+
+  <rect x="508" y="450" width="384" height="74" rx="10" fill="#1e1b4b" stroke="#818cf8" stroke-width="1.5" />
+  <text x="524" y="475" class="box-title">Check the entry symbol</text>
+  <text x="524" y="496" class="box-sub">acceptCode</text>
+  <text x="524" y="514" class="box-desc">qs_backend_plugin_init_v3 must be code in this image</text>
+  <line x1="700" y1="524" x2="700" y2="542" class="arrow-indigo" marker-end="url(#ah-indigo)" />
+
+  <rect x="508" y="544" width="384" height="74" rx="10" fill="#1e1b4b" stroke="#818cf8" stroke-width="1.5" />
+  <text x="524" y="569" class="box-title">Copy out the vtable</text>
+  <text x="524" y="590" class="box-sub">qs_backend_plugin_init_v3</text>
+  <text x="524" y="608" class="box-desc">Copies QsBackendVTable into a host buffer</text>
+  <line x1="700" y1="618" x2="700" y2="636" class="arrow-indigo" marker-end="url(#ah-indigo)" />
+
+  <rect x="508" y="638" width="384" height="74" rx="10" fill="#1e1b4b" stroke="#818cf8" stroke-width="1.5" />
+  <text x="524" y="663" class="box-title">Check the ABI version and size</text>
+  <text x="524" y="684" class="box-sub">must equal QS_BACKEND_ABI_VERSION</text>
+  <text x="524" y="702" class="box-desc">Then the written size must equal sizeof(QsBackendVTable)</text>
+  <line x1="700" y1="712" x2="700" y2="730" class="arrow-indigo" marker-end="url(#ah-indigo)" />
+
+  <rect x="508" y="732" width="384" height="74" rx="10" fill="#1e1b4b" stroke="#818cf8" stroke-width="1.5" />
+  <text x="524" y="757" class="box-title">Check every slot</text>
+  <text x="524" y="778" class="box-sub">acceptCode</text>
+  <text x="524" y="796" class="box-desc">Every non-null slot; also the kind and mandatory slots</text>
+
+  <!-- Hand-off: load to run -->
+  <polyline points="892,769 923,769 923,398 952,398" class="arrow-indigo" marker-end="url(#ah-indigo)" />
+
+  <!-- Band 3: Run -->
+  <rect x="936" y="102" width="420" height="740" rx="12" fill="#06281e" stroke="#10b981" stroke-width="1.6" stroke-dasharray="6,4" />
+  <text x="954" y="130" class="zone-label" fill="#34d399">3  RUN</text>
+  <text x="954" y="150" class="zone-desc">Runtime, through the backend vtable</text>
+
+  <rect x="954" y="168" width="384" height="150" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="1.5" />
+  <text x="970" y="195" class="box-title">Runtime objects</text>
+  <rect x="970" y="210" width="104" height="30" rx="6" fill="#0f172a" stroke="#38bdf8" stroke-width="1" />
+  <text x="984" y="230" class="box-sub">Device</text>
+  <rect x="1084" y="210" width="104" height="30" rx="6" fill="#0f172a" stroke="#38bdf8" stroke-width="1" />
+  <text x="1098" y="230" class="box-sub">Stream</text>
+  <rect x="1198" y="210" width="104" height="30" rx="6" fill="#0f172a" stroke="#38bdf8" stroke-width="1" />
+  <text x="1212" y="230" class="box-sub">Event</text>
+  <rect x="970" y="250" width="148" height="30" rx="6" fill="#0f172a" stroke="#38bdf8" stroke-width="1" />
+  <text x="984" y="270" class="box-sub">Pipeline, Buffer</text>
+  <rect x="1128" y="250" width="194" height="30" rx="6" fill="#0f172a" stroke="#38bdf8" stroke-width="1" />
+  <text x="1142" y="270" class="box-sub">CommandBuffer, Encoder</text>
+  <text x="970" y="304" class="box-desc">Each call on a backend handle goes through a vtable</text>
+  <line x1="1146" y1="318" x2="1146" y2="346" class="arrow-green" marker-end="url(#ah-green)" />
+
+  <rect x="954" y="348" width="384" height="100" rx="10" fill="#1e1b4b" stroke="#818cf8" stroke-width="1.6" />
+  <text x="970" y="375" class="box-title">One vtable per backend kind</text>
+  <text x="970" y="398" class="box-sub">QsBackendVTable, copied at load</text>
+  <text x="970" y="418" class="box-desc">No plugin for a kind: the built-in vtable</text>
+  <text x="970" y="436" class="box-desc">A failed plugin load blocks that fallback</text>
+
+  <!-- Bus from the vtable to the backend packages -->
+  <line x1="968" y1="448" x2="968" y2="722" class="arrow-green" />
+  <line x1="968" y1="506" x2="988" y2="506" class="arrow-green" marker-end="url(#ah-green)" />
+  <line x1="968" y1="578" x2="988" y2="578" class="arrow-green" marker-end="url(#ah-green)" />
+  <line x1="968" y1="650" x2="988" y2="650" class="arrow-green" marker-end="url(#ah-green)" />
+  <line x1="968" y1="722" x2="988" y2="722" class="arrow-green" marker-end="url(#ah-green)" />
+
+  <rect x="990" y="476" width="348" height="60" rx="8" fill="#0f172a" stroke="#10b981" stroke-width="1.3" />
+  <text x="1006" y="501" class="box-title">quickmetal</text>
+  <text x="1006" y="522" class="box-sub">kind metal</text>
+
+  <rect x="990" y="548" width="348" height="60" rx="8" fill="#0f172a" stroke="#10b981" stroke-width="1.3" />
+  <text x="1006" y="573" class="box-title">quickcuda</text>
+  <text x="1006" y="594" class="box-sub">kind cuda</text>
+
+  <rect x="990" y="620" width="348" height="60" rx="8" fill="#0f172a" stroke="#10b981" stroke-width="1.3" />
+  <text x="1006" y="645" class="box-title">quickrdna4</text>
+  <text x="1006" y="666" class="box-sub">kind rdna4_hsa</text>
+
+  <rect x="990" y="692" width="348" height="60" rx="8" fill="#0f172a" stroke="#10b981" stroke-width="1.3" />
+  <text x="1006" y="717" class="box-title">quickhip</text>
+  <text x="1006" y="738" class="box-sub">kind hip</text>
+
+  <text x="954" y="790" class="box-desc">The backend status table in docs/ARCHITECTURE.md</text>
+  <text x="954" y="808" class="box-desc">gives the status of each backend.</text>
+</svg>

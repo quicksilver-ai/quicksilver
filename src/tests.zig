@@ -913,10 +913,10 @@ test "VL-E1 R11: C ABI trampoline rejects unknown math mode and memory domain" {
             return qs.Error.UnsupportedOperation;
         }
         fn cmdCommitAsync(_: *anyopaque) qs.Error!void {}
-        fn cmdWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.backend.Timing {
             return .{};
         }
-        fn cmdCommitAndWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+        fn cmdCommitAndWait(_: *anyopaque, _: u64) qs.Error!qs.backend.Timing {
             return .{};
         }
         fn cmdRelease(_: *anyopaque) void {}
@@ -936,7 +936,6 @@ test "VL-E1 R11: C ABI trampoline rejects unknown math mode and memory domain" {
             .bufferAlloc = bufferAlloc,
             .bufferWrapHostNoCopy = bufferWrapHostNoCopy,
             .bufferRetain = bufferRetain,
-            .bufferPurge = null,
             .bufferRelease = bufferRelease,
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
@@ -1055,10 +1054,10 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
         fn cmdAddCompletedHandler(_: *anyopaque, _: qs.backend.CmdCompletedFn, _: ?*anyopaque) qs.Error!void {
             return qs.Error.UnsupportedOperation;
         }
-        fn cmdWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.backend.Timing {
             return qs.Error.UnsupportedOperation;
         }
-        fn cmdCommitAndWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+        fn cmdCommitAndWait(_: *anyopaque, _: u64) qs.Error!qs.backend.Timing {
             return qs.Error.UnsupportedOperation;
         }
         fn cmdRelease(_: *anyopaque) void {}
@@ -1078,7 +1077,6 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
             .bufferAlloc = bufferAlloc,
             .bufferWrapHostNoCopy = bufferWrapHostNoCopy,
             .bufferRetain = bufferRetain,
-            .bufferPurge = null,
             .bufferRelease = bufferRelease,
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
@@ -1394,8 +1392,6 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
         var res_rem_buf: usize = 0;
         var res_commit_calls: usize = 0;
         var res_commit_stream: usize = 0;
-        var purge_calls: usize = 0;
-        var purge_buf: usize = 0;
         var conc_calls: usize = 0;
         var set_bufs_calls: usize = 0;
         var set_bufs_start: u32 = 0;
@@ -1422,8 +1418,6 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
             res_rem_buf = 0;
             res_commit_calls = 0;
             res_commit_stream = 0;
-            purge_calls = 0;
-            purge_buf = 0;
             conc_calls = 0;
             set_bufs_calls = 0;
             set_bufs_start = 0;
@@ -1484,10 +1478,6 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
             res_commit_calls += 1;
             res_commit_stream = @intFromPtr(s);
         }
-        fn bufPurge(b: ?*anyopaque) callconv(.c) void {
-            purge_calls += 1;
-            purge_buf = @intFromPtr(b);
-        }
         fn beginConc(_: ?*anyopaque, out_enc_opt: ?*?*anyopaque) callconv(.c) c_int {
             const out_enc = out_enc_opt orelse return -1;
             conc_calls += 1;
@@ -1535,7 +1525,6 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
     rec_c.residency_add = Rec.resAdd;
     rec_c.residency_remove = Rec.resRem;
     rec_c.residency_commit = Rec.resCommit;
-    rec_c.buffer_purge = Rec.bufPurge;
     rec_c.cmd_begin_compute_concurrent = Rec.beginConc;
     rec_c.enc_set_buffers = Rec.setBufs;
     rec_c.enc_replay_batch = Rec.replayBatch;
@@ -1614,10 +1603,6 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
     vt.residencyCommit.?(stream_raw);
     try std.testing.expectEqual(@as(usize, 1), Rec.res_commit_calls);
     try std.testing.expectEqual(@as(usize, 0x2020), Rec.res_commit_stream);
-
-    vt.bufferPurge.?(buf_raw);
-    try std.testing.expectEqual(@as(usize, 1), Rec.purge_calls);
-    try std.testing.expectEqual(@as(usize, 0x3030), Rec.purge_buf);
 
     const enc_raw = try vt.cmdBeginComputeConcurrent.?(@ptrFromInt(0x5050));
     try std.testing.expectEqual(@as(usize, 0x6060), @intFromPtr(enc_raw));
@@ -1705,7 +1690,7 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
     try std.testing.expectError(qs.Error.InvalidEnvValue, hal.rdna4_hsa.vtable.deviceInitDefault(.{ .flags = 1 << 3 }, &di));
 }
 
-test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Context residency, purge, and arch op" {
+test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Context residency, release, and arch op" {
     const hal = qs.backend;
 
     const DEV_RAW: *anyopaque = @ptrFromInt(0x1000);
@@ -1716,9 +1701,8 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
         var res_add_calls: usize = 0;
         var res_rem_calls: usize = 0;
         var res_commit_calls: usize = 0;
-        var purge_calls: usize = 0;
         var arch_calls: usize = 0;
-        var commit_before_purge_ok: bool = true;
+        var commit_before_release_ok: bool = true;
         var handles_ok: bool = true;
         var evict_dirty: bool = false;
         var alloc_calls: usize = 0;
@@ -1726,16 +1710,15 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
         var event_val: u64 = 10;
         var last_res_add_buf: ?*anyopaque = null;
         var last_res_rem_buf: ?*anyopaque = null;
-        var last_purge_buf: ?*anyopaque = null;
+        var last_release_buf: ?*anyopaque = null;
 
         fn reset() void {
             next_buf_id = 0x3000;
             res_add_calls = 0;
             res_rem_calls = 0;
             res_commit_calls = 0;
-            purge_calls = 0;
             arch_calls = 0;
-            commit_before_purge_ok = true;
+            commit_before_release_ok = true;
             handles_ok = true;
             evict_dirty = false;
             alloc_calls = 0;
@@ -1743,7 +1726,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
             event_val = 10;
             last_res_add_buf = null;
             last_res_rem_buf = null;
-            last_purge_buf = null;
+            last_release_buf = null;
         }
 
         fn devInit(_: hal.BackendConfig, out_info: *qs.DeviceInfo) qs.Error!*anyopaque {
@@ -1790,13 +1773,10 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
         fn bufRetain(b: *anyopaque) ?*anyopaque {
             return b;
         }
-        fn bufPurge(buf_ptr: *anyopaque) void {
+        fn bufRelease(buf_ptr: *anyopaque) void {
             if (buf_ptr == DEV_RAW or buf_ptr == STREAM_RAW) handles_ok = false;
-            if (evict_dirty) commit_before_purge_ok = false;
-            last_purge_buf = buf_ptr;
-            purge_calls += 1;
-        }
-        fn bufRelease(_: *anyopaque) void {
+            if (evict_dirty) commit_before_release_ok = false;
+            last_release_buf = buf_ptr;
             release_calls += 1;
         }
         fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) qs.Error!void {}
@@ -1829,7 +1809,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
             return qs.Error.UnsupportedOperation;
         }
         fn cmdCommit(_: *anyopaque) qs.Error!void {}
-        fn cmdWait(_: *anyopaque) qs.Error!hal.Timing {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!hal.Timing {
             return .{};
         }
         fn lastErr() []const u8 {
@@ -1849,7 +1829,6 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
             .bufferAlloc = bufAlloc,
             .bufferWrapHostNoCopy = bufWrap,
             .bufferRetain = bufRetain,
-            .bufferPurge = bufPurge,
             .bufferRelease = bufRelease,
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
@@ -1892,7 +1871,6 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
             v.residencyAdd = null;
             v.residencyRemove = null;
             v.residencyCommit = null;
-            v.bufferPurge = null;
             break :blk v;
         };
 
@@ -1922,7 +1900,6 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
         .facts = facts_t5,
     };
     const queue: qs.Stream = .{ .vt = &Rec.vt, .raw = STREAM_RAW };
-    try std.testing.expect(dev.supportsBufferPurge());
     try std.testing.expect(queue.supportsResidency());
 
     const ctx_hc = try qs.HoldContext.createForQueue(queue.raw, queue.vt.residencyAdd, queue.vt.residencyRemove, queue.vt.residencyCommit, try dev.ledger());
@@ -1965,7 +1942,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
     try std.testing.expectEqual(@as(usize, 2), Rec.res_commit_calls);
 
     // 2. MemPool (`SlabPool`) warmSpecs, acquire, evictToLimitLocked, clearCache, immediate
-    //    release when cache_limit == 0, and deinit (owner-teardown eviction + purge).
+    //    release when cache_limit == 0, and deinit (owner-teardown eviction + release).
     var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, ctx.holdContext());
     const warm_specs = [_]qs.WarmSpec{.{ .bytes = 4096, .count = 2 }};
     const warmed = pool.warmSpecs(&warm_specs, 64 * 1024);
@@ -1976,49 +1953,49 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
     // 2a. evictToLimitLocked: shrink cache limit from 8 KiB live down to 4 KiB -> evicts 1 slab.
     const rem_before_evict = Rec.res_rem_calls;
     const commit_before_evict = Rec.res_commit_calls;
-    const purge_before_evict = Rec.purge_calls;
+    const rel_before_evict = Rec.release_calls;
     _ = pool.setCacheLimit(4096);
     try std.testing.expectEqual(rem_before_evict + 1, Rec.res_rem_calls);
     try std.testing.expectEqual(commit_before_evict + 1, Rec.res_commit_calls);
-    try std.testing.expectEqual(purge_before_evict + 1, Rec.purge_calls);
+    try std.testing.expectEqual(rel_before_evict + 1, Rec.release_calls);
 
     // 2b. clearCache: drains the remaining warmed 4 KiB slab.
     pool.clearCache();
     try std.testing.expectEqual(rem_before_evict + 2, Rec.res_rem_calls);
     try std.testing.expectEqual(commit_before_evict + 2, Rec.res_commit_calls);
-    try std.testing.expectEqual(purge_before_evict + 2, Rec.purge_calls);
+    try std.testing.expectEqual(rel_before_evict + 2, Rec.release_calls);
 
     // 2c. freeImmediateLocked: with cache_limit == 0, releasing a GPU-idle buffer frees immediately.
     _ = pool.setCacheLimit(0);
     const pb_imm = try pool.acquire(4096);
     const rem_before_imm = Rec.res_rem_calls;
     const commit_before_imm = Rec.res_commit_calls;
-    const purge_before_imm = Rec.purge_calls;
+    const rel_before_imm = Rec.release_calls;
     pool.release(pb_imm);
     try std.testing.expectEqual(pb_imm.buf.raw, Rec.last_res_rem_buf.?);
-    try std.testing.expectEqual(pb_imm.buf.raw, Rec.last_purge_buf.?);
+    try std.testing.expectEqual(pb_imm.buf.raw, Rec.last_release_buf.?);
     try std.testing.expectEqual(rem_before_imm + 1, Rec.res_rem_calls);
     try std.testing.expectEqual(commit_before_imm + 1, Rec.res_commit_calls);
-    try std.testing.expectEqual(purge_before_imm + 1, Rec.purge_calls);
+    try std.testing.expectEqual(rel_before_imm + 1, Rec.release_calls);
 
     // 2d. deinit: populate a cached bucket entry and call deinit() without clearCache().
-    //     Every pooled slab is already GPU-idle (handler-gated), so deinit() evicts, commits, and purges it.
+    //     Every pooled slab is already GPU-idle (handler-gated), so deinit() evicts, commits, and releases it.
     _ = pool.setCacheLimit(4096);
     const pb_deinit_cached = try pool.acquire(4096);
     pool.release(pb_deinit_cached); // cached in buckets (4096 bytes)
     try std.testing.expectEqual(@as(usize, 4096), pool.pooledBytes());
     const rem_before_deinit = Rec.res_rem_calls;
     const commit_before_deinit = Rec.res_commit_calls;
-    const purge_before_deinit = Rec.purge_calls;
+    const rel_before_deinit = Rec.release_calls;
     pool.deinit();
     try std.testing.expectEqual(rem_before_deinit + 1, Rec.res_rem_calls);
     try std.testing.expectEqual(commit_before_deinit + 1, Rec.res_commit_calls);
-    try std.testing.expectEqual(purge_before_deinit + 1, Rec.purge_calls);
-    try std.testing.expect(Rec.commit_before_purge_ok);
+    try std.testing.expectEqual(rel_before_deinit + 1, Rec.release_calls);
+    try std.testing.expect(Rec.commit_before_release_ok);
     try std.testing.expect(Rec.handles_ok);
 
     // 3. Null-slot vtable (with `.metal` kind): all optional capabilities report false/empty and
-    //    Context + SlabPool run cleanly with zero residency/purge/arch callbacks.
+    //    Context + SlabPool run cleanly with zero residency/arch callbacks.
     Rec.reset();
     const null_dev: qs.Device = .{
         .vt = &Rec.null_vt,
@@ -2028,7 +2005,6 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
         .facts = facts_t5,
     };
     const null_queue: qs.Stream = .{ .vt = &Rec.null_vt, .raw = STREAM_RAW };
-    try std.testing.expect(!null_dev.supportsBufferPurge());
     try std.testing.expect(!null_queue.supportsResidency());
     try std.testing.expectEqualStrings("", null_dev.archName(&arch_buf));
 
@@ -2055,7 +2031,6 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
     try std.testing.expectEqual(@as(usize, 0), Rec.res_add_calls);
     try std.testing.expectEqual(@as(usize, 0), Rec.res_rem_calls);
     try std.testing.expectEqual(@as(usize, 0), Rec.res_commit_calls);
-    try std.testing.expectEqual(@as(usize, 0), Rec.purge_calls);
 
     // 4. Every partial residency vtable (missing add, missing remove, or missing commit) must
     //    report `supportsResidency() == false` and execute ZERO residency callbacks across
@@ -2204,7 +2179,7 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
         fn encLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
         fn cmdAddCompleted(_: *anyopaque, _: hal.CmdCompletedFn, _: ?*anyopaque) qs.Error!void {}
         fn cmdCommit(_: *anyopaque) qs.Error!void {}
-        fn cmdWait(_: *anyopaque) qs.Error!hal.Timing {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!hal.Timing {
             return .{};
         }
         fn lastErr() []const u8 {
@@ -2224,7 +2199,6 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .bufferAlloc = bufAlloc,
             .bufferWrapHostNoCopy = bufWrap,
             .bufferRetain = bufRetain,
-            .bufferPurge = null,
             .bufferRelease = noop1,
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
@@ -2481,7 +2455,7 @@ test "PG-V2a (#531): validatePluginVTable refuses every mandatory SLOT_MAP slot 
         fn encLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
         fn cmdAddDone(_: *anyopaque, _: hal.CmdCompletedFn, _: ?*anyopaque) qs.Error!void {}
         fn cmdCommit(_: *anyopaque) qs.Error!void {}
-        fn cmdWait(_: *anyopaque) qs.Error!hal.Timing {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!hal.Timing {
             return .{};
         }
         fn lastErr() []const u8 {
@@ -2501,7 +2475,6 @@ test "PG-V2a (#531): validatePluginVTable refuses every mandatory SLOT_MAP slot 
             .bufferAlloc = bufAlloc,
             .bufferWrapHostNoCopy = bufWrap,
             .bufferRetain = bufRet,
-            .bufferPurge = noop1,
             .bufferRelease = noop1,
             .copyH2D = cpH2D,
             .copyD2H = cpD2H,
@@ -3108,11 +3081,11 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
                 f(c, 0);
             }
         }
-        fn cmdWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.backend.Timing {
             if (fail_wait) return qs.Error.CommandBufferExecutionFailed;
             return .{};
         }
-        fn cmdCommitAndWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+        fn cmdCommitAndWait(_: *anyopaque, _: u64) qs.Error!qs.backend.Timing {
             if (fail_commit) return qs.Error.CommandBufferCommitFailed;
             if (fail_wait) return qs.Error.CommandBufferExecutionFailed;
             return .{};
@@ -3135,7 +3108,6 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
             .bufferAlloc = bufferAlloc,
             .bufferWrapHostNoCopy = bufferWrapHostNoCopy,
             .bufferRetain = bufferRetain,
-            .bufferPurge = null,
             .bufferRelease = bufferRelease,
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
@@ -3917,6 +3889,7 @@ test "kv ledger P07/P08: close refuses active lease, closed ledger refuses ops, 
         .num_pages = 8,
         .page_size = 4,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
     });
     defer ledger.deinit();
 
@@ -3932,7 +3905,7 @@ test "kv ledger P07/P08: close refuses active lease, closed ledger refuses ops, 
     try std.testing.expectError(kv.Error.InvalidLease, ledger.complete(kv.LeaseToken.invalid, .ok));
     try std.testing.expectError(kv.Error.InvalidLease, ledger.complete(.{ .id = lid.id + 1 }, .ok));
     {
-        var exh = try kv.Ledger.init(std.testing.allocator, .{ .max_slots = 1, .num_pages = 2, .page_size = 4, .bytes_per_page = 4096 });
+        var exh = try kv.Ledger.init(std.testing.allocator, .{ .max_slots = 1, .num_pages = 2, .page_size = 4, .bytes_per_page = 4096, .state_kinds = .attention_only });
         defer exh.deinit();
         const hx = try exh.open();
         try exh.setNextLeaseIdForTest(std.math.maxInt(kv.LeaseId));
@@ -3973,6 +3946,7 @@ test "kv ledger P11/B08: SeqHandle generation rejects stale reuse and retires at
         .num_pages = 8,
         .page_size = 4,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
     });
     defer ledger.deinit();
 
@@ -4027,6 +4001,7 @@ test "kv ledger S03/S04/C02: auto-bind queue affinity, pipelined pending-len rea
         .num_pages = 8,
         .page_size = 4,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
     });
     defer ledger.deinit();
 
@@ -4104,6 +4079,7 @@ test "kv ledger S05: rewind is shrink-only, releases tail pages, refuses open le
         .num_pages = 8,
         .page_size = 4,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
     });
     defer ledger.deinit();
 
@@ -4137,6 +4113,7 @@ test "kv ledger S09: lease owns independent table memory across interleaved step
         .num_pages = 16,
         .page_size = 4,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
     });
     defer ledger.deinit();
 
@@ -4173,6 +4150,7 @@ test "kv ledger C01: contiguous_mode caps sequences to one page and pins until c
         .num_pages = 2,
         .page_size = 8,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
         .contiguous_mode = true,
     });
     defer ledger.deinit();
@@ -4212,6 +4190,7 @@ test "kv ledger E02/B05: copy-on-write on shared page preserves peer/radix page 
         .num_pages = 8,
         .page_size = 4,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
     });
     defer ledger.deinit();
 
@@ -4378,6 +4357,7 @@ test "kv ledger E07/B03: end(keep_len) donates only full committed pages under m
         .num_pages = 8,
         .page_size = 4,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
     });
     defer ledger.deinit();
 
@@ -4422,6 +4402,7 @@ test "kv ledger B02/B07/B10/B11: bind allocates pre-execute, cancel mid-step dra
         .num_pages = 4,
         .page_size = 4,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
     });
     defer ledger.deinit();
 
@@ -4479,6 +4460,7 @@ test "kv ledger D02: out-of-order completion advances len strictly in bind order
         .num_pages = 8,
         .page_size = 4,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
     });
     defer ledger.deinit();
 
@@ -4570,6 +4552,7 @@ test "kv ledger T01: owner-thread check enforced on all mutations and owner-gate
         .num_pages = 8,
         .page_size = 4,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
     });
     defer ledger.deinit();
 
@@ -4659,6 +4642,7 @@ test "kv ledger attachPrefix refusals: draining, uncommitted, duplicate, non-emp
         .num_pages = 8,
         .page_size = 4,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
     });
     defer ledger.deinit();
 
@@ -4700,6 +4684,7 @@ test "kv ledger attachPrefix refusals: draining, uncommitted, duplicate, non-emp
         .num_pages = 2,
         .page_size = 4,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
         .contiguous_mode = true,
     });
     defer contig.deinit();
@@ -4715,6 +4700,7 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
         .num_pages = 3,
         .page_size = 4,
         .bytes_per_page = 4096,
+        .state_kinds = .attention_only,
     });
     defer ledger.deinit();
 
@@ -4760,7 +4746,7 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
     var fail_idx: usize = 0;
     while (fail_idx < 48) : (fail_idx += 1) {
         var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 10000 });
-        var oom_l = try kv.Ledger.init(fa.allocator(), .{ .max_slots = 4, .num_pages = 8, .page_size = 4, .bytes_per_page = 4096 });
+        var oom_l = try kv.Ledger.init(fa.allocator(), .{ .max_slots = 4, .num_pages = 8, .page_size = 4, .bytes_per_page = 4096, .state_kinds = .attention_only });
         defer oom_l.deinit();
 
         const hs = try oom_l.open();
@@ -4813,7 +4799,7 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
     fail_idx = 0;
     while (fail_idx < 32) : (fail_idx += 1) {
         var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 10000 });
-        var oom_l = try kv.Ledger.init(fa.allocator(), .{ .max_slots = 4, .num_pages = 8, .page_size = 4, .bytes_per_page = 4096 });
+        var oom_l = try kv.Ledger.init(fa.allocator(), .{ .max_slots = 4, .num_pages = 8, .page_size = 4, .bytes_per_page = 4096, .state_kinds = .attention_only });
         defer oom_l.deinit();
 
         const hs = try oom_l.open();
@@ -4866,6 +4852,7 @@ test "kv ledger #225 P2: LeaseToken capability and abandonFaulted quarantine" {
             .num_pages = 10,
             .page_size = 4,
             .bytes_per_page = 4096,
+            .state_kinds = .attention_only,
         });
         defer ledger.deinit();
 
@@ -5042,6 +5029,7 @@ test "kv ledger #225 P2: LeaseToken capability and abandonFaulted quarantine" {
             .num_pages = 2,
             .page_size = 4,
             .bytes_per_page = 4096,
+            .state_kinds = .attention_only,
         });
         defer empty.deinit();
 
@@ -5175,7 +5163,7 @@ test "hal.KernelBundle: sourceFor precedence, preflight fail-loudly, prebuilt pr
         fn cmdCommit(_: *anyopaque) qs.Error!void {
             return qs.Error.UnsupportedOperation;
         }
-        fn cmdWait(_: *anyopaque) qs.Error!qs.backend.Timing {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.backend.Timing {
             return .{};
         }
         fn lastErr() []const u8 {
@@ -5196,7 +5184,6 @@ test "hal.KernelBundle: sourceFor precedence, preflight fail-loudly, prebuilt pr
                 .bufferAlloc = bufAlloc,
                 .bufferWrapHostNoCopy = bufWrap,
                 .bufferRetain = bufRetain,
-                .bufferPurge = null,
                 .bufferRelease = noopRel,
                 .copyH2D = copyH2D,
                 .copyD2H = copyD2H,
@@ -5619,13 +5606,13 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
                 f(c, 0);
             }
         }
-        fn cmdWait(_: *anyopaque) qs.Error!qs.GpuTiming {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.GpuTiming {
             calls += 1;
             wait_calls += 1;
             if (fail_wait) return qs.Error.CommandBufferExecutionFailed;
             return .{};
         }
-        fn cmdCommitAndWait(_: *anyopaque) qs.Error!qs.GpuTiming {
+        fn cmdCommitAndWait(_: *anyopaque, _: u64) qs.Error!qs.GpuTiming {
             calls += 1;
             commit_wait_calls += 1;
             if (fail_commit_wait) return qs.Error.CommandBufferExecutionFailed;
@@ -5652,7 +5639,6 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
             .bufferAlloc = bufAlloc,
             .bufferWrapHostNoCopy = bufWrap,
             .bufferRetain = bufRetain,
-            .bufferPurge = null,
             .bufferRelease = noop1,
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
@@ -6118,7 +6104,7 @@ test "K01-K06 (#392): old-API lifecycle regression tests (compile and fail on ma
                 f(c, 0);
             }
         }
-        fn cmdWait(_: *anyopaque) qs.Error!qs.GpuTiming {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.GpuTiming {
             backend_calls += 1;
             return .{};
         }
@@ -6142,7 +6128,6 @@ test "K01-K06 (#392): old-API lifecycle regression tests (compile and fail on ma
             .bufferAlloc = bufAlloc,
             .bufferWrapHostNoCopy = bufWrap,
             .bufferRetain = bufRetain,
-            .bufferPurge = null,
             .bufferRelease = noop1,
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
@@ -7461,10 +7446,10 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
                 f(c, 0);
             }
         }
-        fn cmdWait(_: *anyopaque) qs.Error!qs.GpuTiming {
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.GpuTiming {
             return .{};
         }
-        fn cmdCommitAndWait(_: *anyopaque) qs.Error!qs.GpuTiming {
+        fn cmdCommitAndWait(_: *anyopaque, _: u64) qs.Error!qs.GpuTiming {
             return .{};
         }
         fn lastErr() []const u8 {
@@ -7484,7 +7469,6 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
             .bufferAlloc = bufAlloc,
             .bufferWrapHostNoCopy = bufWrap,
             .bufferRetain = bufRetain,
-            .bufferPurge = null,
             .bufferRelease = noop1,
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
@@ -9026,14 +9010,38 @@ test "flush_policy: defaults, validate boundaries, withDecodeOverride, limitFor,
     try std.testing.expectEqual(@as(u32, 2048), d.limitFor(false, false, true));
     try std.testing.expectEqual(@as(u32, 64), d.limitFor(true, false, false));
     try std.testing.expectEqual(@as(u32, 4096), d.limitFor(true, true, false));
-    try std.testing.expect(!d.shouldFlush(47, false, false, false));
-    try std.testing.expect(d.shouldFlush(48, false, false, false));
-    try std.testing.expect(!d.shouldFlush(63, true, false, false));
-    try std.testing.expect(d.shouldFlush(64, true, false, false));
-    try std.testing.expect(!d.shouldFlush(2047, false, false, true));
-    try std.testing.expect(d.shouldFlush(2048, false, false, true));
-    try std.testing.expect(!d.shouldFlush(4095, true, true, false));
-    try std.testing.expect(d.shouldFlush(4096, true, true, false));
+    try std.testing.expect(!d.shouldFlush(47, std.math.maxInt(u64), false, false, false));
+    try std.testing.expect(d.shouldFlush(48, std.math.maxInt(u64), false, false, false));
+    try std.testing.expect(!d.shouldFlush(63, std.math.maxInt(u64), true, false, false));
+    try std.testing.expect(d.shouldFlush(64, std.math.maxInt(u64), true, false, false));
+    try std.testing.expect(!d.shouldFlush(2047, std.math.maxInt(u64), false, false, true));
+    try std.testing.expect(d.shouldFlush(2048, std.math.maxInt(u64), false, false, true));
+    try std.testing.expect(!d.shouldFlush(4095, std.math.maxInt(u64), true, true, false));
+    try std.testing.expect(d.shouldFlush(4096, std.math.maxInt(u64), true, true, false));
+}
+
+test "flush_policy: the MLX rule commits past stock's limits and leaves graph replays alone" {
+    const FP = qs.FlushPolicy;
+    const mi: u64 = 1 << 20;
+    // metal/device.cpp:745-767
+    for ([_]struct { big: bool, limit: u32 }{ .{ .big = true, .limit = 50 }, .{ .big = false, .limit = 40 } }) |c| {
+        const p = FP.forChip(c.big);
+        try p.validate();
+        for ([_]bool{ false, true }) |heavy| for ([_]bool{ false, true }) |kicked| {
+            // Both limits are exclusive, and the element count is truncated to Mi first.
+            try std.testing.expect(!p.shouldFlush(c.limit, (c.limit + 1) * mi - 1, heavy, kicked, false));
+            try std.testing.expect(p.shouldFlush(c.limit + 1, 0, heavy, kicked, false));
+            try std.testing.expect(p.shouldFlush(1, (c.limit + 1) * mi, heavy, kicked, false));
+        };
+        try std.testing.expect(!p.shouldFlush(2047, (c.limit + 1) * mi, false, false, true));
+        try std.testing.expect(p.shouldFlush(2048, 0, false, false, true));
+    }
+    const p = FP.forChip(true);
+    // An explicit threshold replaces the MLX rule; restoring the value it returned brings the rule back.
+    const ov = try p.withDecodeOverride(8);
+    try std.testing.expect(ov.shouldFlush(8, 0, false, false, false));
+    try std.testing.expect(!ov.shouldFlush(7, std.math.maxInt(u64), false, false, false));
+    for ([_]u32{ 0, p.decode_dispatches }) |v| try std.testing.expect(std.meta.eql(p, try ov.withDecodeOverride(v)));
 }
 
 test "mlx_compat: qs_mlx_set_stream_cb_dispatches pre-init returns default 48 without persisting" {
@@ -9178,7 +9186,6 @@ test "encoder: live XOR recording refuses attachRecorder on live encoder and ver
             .bufferAlloc = undefined,
             .bufferWrapHostNoCopy = undefined,
             .bufferRetain = undefined,
-            .bufferPurge = null,
             .bufferRelease = undefined,
             .copyH2D = undefined,
             .copyD2H = undefined,
@@ -9401,7 +9408,6 @@ test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propaga
             .bufferAlloc = bufAlloc,
             .bufferWrapHostNoCopy = undefined,
             .bufferRetain = undefined,
-            .bufferPurge = null,
             .bufferRelease = bufRelease,
             .copyH2D = undefined,
             .copyD2H = undefined,
@@ -9826,7 +9832,6 @@ test "pool: setSlcBudget stores static chip SLC budget without quickdevice impor
             .bufferAlloc = undefined,
             .bufferWrapHostNoCopy = undefined,
             .bufferRetain = undefined,
-            .bufferPurge = null,
             .bufferRelease = undefined,
             .copyH2D = undefined,
             .copyD2H = undefined,
@@ -9922,7 +9927,6 @@ test "pool option 0 (§4.5.4 Tests 1 & 2): non-blocking parallel CPU scatter und
             .bufferAlloc = bufAlloc,
             .bufferWrapHostNoCopy = undefined,
             .bufferRetain = undefined,
-            .bufferPurge = null,
             .bufferRelease = bufRelease,
             .copyH2D = undefined,
             .copyD2H = undefined,
@@ -10131,7 +10135,6 @@ test "pool: timeline acquireForGpuTimeline prefers open_holds == 0 and falls bac
             .bufferAlloc = bufAlloc,
             .bufferWrapHostNoCopy = undefined,
             .bufferRetain = undefined,
-            .bufferPurge = null,
             .bufferRelease = bufRelease,
             .copyH2D = undefined,
             .copyD2H = undefined,
@@ -10272,7 +10275,6 @@ test "pool + backend: quickdevice slc_exclusive_bytes wiring and evictToLimitLoc
             .bufferAlloc = bufAlloc,
             .bufferWrapHostNoCopy = undefined,
             .bufferRetain = undefined,
-            .bufferPurge = null,
             .bufferRelease = bufRelease,
             .copyH2D = undefined,
             .copyD2H = undefined,
@@ -10385,7 +10387,6 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
             .bufferAlloc = bufAlloc,
             .bufferWrapHostNoCopy = undefined,
             .bufferRetain = undefined,
-            .bufferPurge = null,
             .bufferRelease = bufRelease,
             .copyH2D = undefined,
             .copyD2H = undefined,
@@ -10744,7 +10745,6 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
                 .bufferAlloc = undefined,
                 .bufferWrapHostNoCopy = undefined,
                 .bufferRetain = undefined,
-                .bufferPurge = null,
                 .bufferRelease = undefined,
                 .copyH2D = undefined,
                 .copyD2H = undefined,
@@ -11249,7 +11249,6 @@ test "buffer: #1022 WrapCache enclosing-span reuse and reverse-order convergence
             .bufferAlloc = undefined,
             .bufferWrapHostNoCopy = wrapNoCopy,
             .bufferRetain = undefined,
-            .bufferPurge = null,
             .bufferRelease = releaseBuf,
             .copyH2D = undefined,
             .copyD2H = undefined,
@@ -11402,8 +11401,8 @@ test "#858 PR 3: DeviceInfo.skuTier unifies mlx_nax_gemm, mlx_nax_qmm, mlx_nax_s
         try std.testing.expectEqual(tc.want_gemm, qs.mlx_nax_gemm.detectDeviceClassFromInfo(info_obs));
         try std.testing.expectEqual(tc.want_qmm, qs.mlx_nax_qmm.detectDeviceClassFromInfo(info_obs));
         try std.testing.expectEqual(tc.want_sdpa_tgs, qs.mlx_nax_sdpa.targetTgsForInfo(info_obs));
-        try std.testing.expectEqual(tc.want_2pass_1024, qs.mlx.shouldUseMlxSdpa2Pass(info_obs, 8, 8, 1024));
-        try std.testing.expectEqual(tc.want_2pass_blocks_16k, qs.mlx.mlxSdpa2PassBlocks(info_obs, 8, 1, 16384));
+        try std.testing.expectEqual(tc.want_2pass_1024, qs.mlx_nax_sdpa.shouldUseMlxSdpa2Pass(info_obs, 8, 8, 1024));
+        try std.testing.expectEqual(tc.want_2pass_blocks_16k, qs.mlx_nax_sdpa.mlxSdpa2PassBlocks(info_obs, 8, 1, 16384));
 
         // 2. Name-only DeviceInfo fallback (headless mock path) agrees identically.
         var info_nm: qs.DeviceInfo = .{ .backend = .metal };
@@ -11413,8 +11412,8 @@ test "#858 PR 3: DeviceInfo.skuTier unifies mlx_nax_gemm, mlx_nax_qmm, mlx_nax_s
         try std.testing.expectEqual(tc.want_gemm, qs.mlx_nax_gemm.detectDeviceClassFromInfo(info_nm));
         try std.testing.expectEqual(tc.want_qmm, qs.mlx_nax_qmm.detectDeviceClassFromInfo(info_nm));
         try std.testing.expectEqual(tc.want_sdpa_tgs, qs.mlx_nax_sdpa.targetTgsForInfo(info_nm));
-        try std.testing.expectEqual(tc.want_2pass_1024, qs.mlx.shouldUseMlxSdpa2Pass(info_nm, 8, 8, 1024));
-        try std.testing.expectEqual(tc.want_2pass_blocks_16k, qs.mlx.mlxSdpa2PassBlocks(info_nm, 8, 1, 16384));
+        try std.testing.expectEqual(tc.want_2pass_1024, qs.mlx_nax_sdpa.shouldUseMlxSdpa2Pass(info_nm, 8, 8, 1024));
+        try std.testing.expectEqual(tc.want_2pass_blocks_16k, qs.mlx_nax_sdpa.mlxSdpa2PassBlocks(info_nm, 8, 1, 16384));
     }
 }
 
@@ -12044,6 +12043,212 @@ test "#1155 TensorLoc owner: nested replay buffer+inline patch, bounds/N3, slice
         const bad_next = try qs.Tensor.initContiguous(buf_raw, 32, backing[16..].ptr, &.{4}, .float32);
         try std.testing.expectError(qs.Error.InvalidShape, qs.Tensor.reconcileExternalOp(prev_buf, bad_next));
         try std.testing.expectError(qs.Error.InvalidShape, qs.Tensor.reconcileExternalOp(prev_patched, bad_next));
+    }
+}
+
+test "stock_route (#579 slice 3): sorted bf16 affine gather_qmm route conditions and tiles" {
+    const sr = qs.mlx.stock_route;
+    const base: sr.GatherQmmCall = .{
+        .mode = .affine,
+        .dtype = .bfloat16,
+        .bits = 4,
+        .group_size = 64,
+        .transpose = true,
+        .m = 1,
+        .b = 340,
+        .e = 8,
+        .n = 128,
+        .k = 256,
+        .sorted_indices = true,
+        .has_lhs_indices = false,
+        .has_rhs_indices = true,
+        .supports_nax = true,
+    };
+
+    // Canary N=128: B/E = 42 < 64 -> bm=32, align_N=true, align_K=true.
+    {
+        const r = sr.routeGatherQmm(base);
+        try std.testing.expect(r == .rhs);
+        const p = r.rhs;
+        try std.testing.expect(p.use_nax);
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized_nax, p.unit);
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_offsets, p.offsets_unit);
+        try std.testing.expectEqual(qs.types.MathMode.mlx_safe, p.math_mode);
+        try std.testing.expectEqual(@as(i32, 32), p.bm);
+        try std.testing.expectEqual(@as(i32, 64), p.bn);
+        try std.testing.expectEqual(@as(i32, 64), p.bk);
+        try std.testing.expectEqual(@as(i32, 2), p.wm);
+        try std.testing.expectEqual(@as(i32, 2), p.wn);
+        try std.testing.expect(p.align_n);
+        try std.testing.expect(p.align_k);
+        try std.testing.expectEqualStrings("affine_gather_qmm_rhs_nax_bfloat16_t_gs_64_b_4_hgs_0_t_1_bm_32_bn_64", p.kernel_name.slice());
+        try std.testing.expectEqual(@as(u32, 2), p.tilesN(128));
+        try std.testing.expectEqual(@as(u32, 18), p.tilesM(340, 8)); // min(340, ceil(340/32)+7) = 11+7 = 18
+        const fc = p.fnConstants();
+        try std.testing.expectEqual(@as(usize, 2), fc.slice().len);
+        try std.testing.expectEqual(@as(u16, 201), fc.slice()[0].index);
+        try std.testing.expectEqual(@as(u32, 1), fc.slice()[0].value);
+        try std.testing.expectEqual(@as(u16, 202), fc.slice()[1].index);
+        try std.testing.expectEqual(@as(u32, 1), fc.slice()[1].value);
+    }
+
+    // Canary N=96 -> align_N=false; K=96 -> align_K=false on NAX (bn=64, bk=64).
+    {
+        var c = base;
+        c.n = 96;
+        c.k = 96;
+        c.group_size = 32;
+        const p = sr.routeGatherQmm(c).rhs;
+        try std.testing.expect(p.use_nax);
+        try std.testing.expect(!p.align_n);
+        try std.testing.expect(!p.align_k);
+        try std.testing.expectEqual(@as(u32, 0), p.fnConstants().slice()[0].value);
+        try std.testing.expectEqual(@as(u32, 0), p.fnConstants().slice()[1].value);
+        try std.testing.expectEqualStrings("affine_gather_qmm_rhs_nax_bfloat16_t_gs_32_b_4_hgs_0_t_1_bm_32_bn_64", p.kernel_name.slice());
+    }
+
+    // Non-NAX GPU (`supports_nax = false`): routes to stock `affine_gather_qmm_rhs` (bm=16, bn=32, bk=32, wm=1, wn=2).
+    {
+        var c = base;
+        c.supports_nax = false;
+        const r = sr.routeGatherQmm(c);
+        try std.testing.expect(r == .rhs);
+        const p = r.rhs;
+        try std.testing.expect(!p.use_nax);
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_quantized, p.unit);
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_offsets, p.offsets_unit);
+        try std.testing.expectEqual(qs.types.MathMode.mlx_safe, p.math_mode);
+        try std.testing.expectEqual(@as(i32, 16), p.bm);
+        try std.testing.expectEqual(@as(i32, 32), p.bn);
+        try std.testing.expectEqual(@as(i32, 32), p.bk);
+        try std.testing.expectEqual(@as(i32, 1), p.wm);
+        try std.testing.expectEqual(@as(i32, 2), p.wn);
+        try std.testing.expect(p.align_n);
+        try std.testing.expect(p.align_k);
+        try std.testing.expectEqualStrings("affine_gather_qmm_rhs_bfloat16_t_gs_64_b_4_hgs_0_t_1", p.kernel_name.slice());
+        try std.testing.expectEqual(@as(u32, 4), p.tilesN(128));
+        try std.testing.expectEqual(@as(u32, 29), p.tilesM(340, 8)); // min(340, ceil(340/16)+7) = 22+7 = 29
+
+        // Non-NAX unaligned N/K (not multiples of 32) vs N=96/K=96 (multiples of 32).
+        var c96 = c;
+        c96.n = 96;
+        c96.k = 96;
+        c96.group_size = 32;
+        const p96 = sr.routeGatherQmm(c96).rhs;
+        try std.testing.expect(p96.align_n);
+        try std.testing.expect(p96.align_k);
+        try std.testing.expectEqualStrings("affine_gather_qmm_rhs_bfloat16_t_gs_32_b_4_hgs_0_t_1", p96.kernel_name.slice());
+
+        var c_un = c;
+        c_un.n = 80;
+        c_un.k = 80;
+        const pun = sr.routeGatherQmm(c_un).rhs;
+        try std.testing.expect(!pun.align_n);
+        try std.testing.expect(!pun.align_k);
+        try std.testing.expectEqual(@as(u32, 0), pun.fnConstants().slice()[0].value);
+        try std.testing.expectEqual(@as(u32, 0), pun.fnConstants().slice()[1].value);
+    }
+
+    // bm=32 vs bm=64 exact boundary (B/E == 63 -> 32, B/E == 64 -> 64, real-pack M=65536 E=256 -> 64).
+    {
+        var c63 = base;
+        c63.b = 8 * 63 + 7; // @divTrunc = 63
+        try std.testing.expectEqual(@as(i32, 32), sr.routeGatherQmm(c63).rhs.bm);
+
+        var c64 = base;
+        c64.b = 8 * 64; // @divTrunc = 64
+        const p64 = sr.routeGatherQmm(c64).rhs;
+        try std.testing.expectEqual(@as(i32, 64), p64.bm);
+        try std.testing.expectEqualStrings("affine_gather_qmm_rhs_nax_bfloat16_t_gs_64_b_4_hgs_0_t_1_bm_64_bn_64", p64.kernel_name.slice());
+
+        var pack_full = base;
+        pack_full.b = 65536;
+        pack_full.e = 256;
+        pack_full.n = 1024;
+        pack_full.k = 2048;
+        const pp = sr.routeGatherQmm(pack_full).rhs;
+        try std.testing.expectEqual(@as(i32, 64), pp.bm);
+        try std.testing.expect(pp.align_n);
+        try std.testing.expect(pp.align_k);
+        try std.testing.expectEqual(@as(u32, 16), pp.tilesN(1024));
+        try std.testing.expectEqual(@as(u32, 1279), pp.tilesM(65536, 256)); // 1024 + 255
+    }
+
+    // Supported (group_size, bits) matrix on both NAX and non-NAX, and unsupported rejections.
+    {
+        for ([_]bool{ true, false }) |nax| {
+            for ([_]i32{ 32, 64, 128 }) |gs| {
+                for ([_]i32{ 2, 3, 4, 5, 6, 8 }) |bits| {
+                    var c = base;
+                    c.supports_nax = nax;
+                    c.group_size = gs;
+                    c.bits = bits;
+                    const r = sr.routeGatherQmm(c);
+                    try std.testing.expect(r == .rhs);
+                    try std.testing.expectEqual(nax, r.rhs.use_nax);
+                }
+            }
+        }
+        var bad_bits = base;
+        bad_bits.bits = 7;
+        try std.testing.expect(sr.routeGatherQmm(bad_bits) == .legacy_fallback);
+        var bad_gs = base;
+        bad_gs.group_size = 16;
+        try std.testing.expect(sr.routeGatherQmm(bad_gs) == .legacy_fallback);
+    }
+
+    // Route condition boundaries (every guard must return .legacy_fallback when violated).
+    {
+        var uns = base;
+        uns.sorted_indices = false;
+        try std.testing.expect(sr.routeGatherQmm(uns) == .legacy_fallback);
+
+        // ops.cpp:5963: lhs_indices present disables right_sorted even when sorted_indices=true.
+        var with_lhs = base;
+        with_lhs.has_lhs_indices = true;
+        try std.testing.expect(sr.routeGatherQmm(with_lhs) == .legacy_fallback);
+
+        // B < 16
+        var b15 = base;
+        b15.e = 2;
+        b15.b = 15;
+        try std.testing.expect(sr.routeGatherQmm(b15) == .legacy_fallback);
+        var b16 = base;
+        b16.e = 4;
+        b16.b = 16;
+        try std.testing.expect(sr.routeGatherQmm(b16) == .rhs);
+
+        // B/E < 4 (e.g., small sorted batch on 256 experts: B=64, E=256 -> B/E = 0 < 4)
+        var small_batch = base;
+        small_batch.e = 256;
+        small_batch.b = 64;
+        try std.testing.expect(sr.routeGatherQmm(small_batch) == .legacy_fallback);
+
+        var be3 = base;
+        be3.e = 16;
+        be3.b = 63; // 63 / 16 = 3 < 4
+        try std.testing.expect(sr.routeGatherQmm(be3) == .legacy_fallback);
+        var be4 = base;
+        be4.e = 16;
+        be4.b = 64; // 64 / 16 = 4 >= 4
+        try std.testing.expect(sr.routeGatherQmm(be4) == .rhs);
+
+        // M > 1, non-transposed, non-bf16 stay on legacy_fallback in slice 3.
+        var m2 = base;
+        m2.m = 2;
+        try std.testing.expect(sr.routeGatherQmm(m2) == .legacy_fallback);
+
+        var nt = base;
+        nt.transpose = false;
+        try std.testing.expect(sr.routeGatherQmm(nt) == .legacy_fallback);
+
+        var c_f16 = base;
+        c_f16.dtype = .float16;
+        try std.testing.expect(sr.routeGatherQmm(c_f16) == .legacy_fallback);
+
+        var c_f32 = base;
+        c_f32.dtype = .float32;
+        try std.testing.expect(sr.routeGatherQmm(c_f32) == .legacy_fallback);
     }
 }
 

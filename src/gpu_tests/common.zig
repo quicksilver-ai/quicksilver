@@ -163,16 +163,6 @@ pub fn handleMissingDevice(err: anyerror) anyerror {
     return handleMissingDeviceWithMode(err, mode);
 }
 
-pub fn lcgNext(state: *u64) u32 {
-    state.* = state.* *% 6364136223846793005 +% 1442695040888963407;
-    return @intCast(state.* >> 32);
-}
-
-pub fn randUniform(state: *u64, lo: f32, hi: f32) f32 {
-    const u: f32 = @as(f32, @floatFromInt(lcgNext(state) & 0x00ff_ffff)) / 16777216.0;
-    return lo + (hi - lo) * u;
-}
-
 pub fn fusionBufSlot(comptime root: anytype, comptime name: []const u8) u32 {
     return comptime blk: {
         const kg_fusion = @import("quickgroup_fusion");

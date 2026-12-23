@@ -136,7 +136,7 @@ test "high-level CUDA RMSNorm weighted and unweighted tails" {
             {
                 var enc = try cmd.beginCompute();
                 defer enc.end();
-                try ops.rmsNorm(dev, &cache, &enc, try xb.asTensor(&dims, .float32), if (weighted) try wb.asTensor(dims[1..], .float32) else null, try ob.asTensor(&dims, .float32), 1e-5);
+                try ops.rmsNorm(dev, &cache, &enc, try xb.asTensor(&dims, .float32), if (weighted) try wb.asTensor(dims[1..], .float32) else null, try ob.asTensor(&dims, .float32), 1e-5, .fast_lossless);
             }
             _ = try cmd.commitAndWait();
             try ob.copyToHost(stream, std.mem.sliceAsBytes(out), 0);
@@ -196,7 +196,7 @@ test "high-level CUDA BF16 RMSNorm weighted and unweighted recipe boundaries" {
             {
                 var enc = try cmd.beginCompute();
                 defer enc.end();
-                try ops.rmsNorm(dev, &cache, &enc, input, if (weighted) weight else null, output, eps);
+                try ops.rmsNorm(dev, &cache, &enc, input, if (weighted) weight else null, output, eps, .fast_lossless);
             }
             _ = try cmd.commitAndWait();
             try ob.copyToHost(stream, std.mem.sliceAsBytes(y), 0);
@@ -234,10 +234,10 @@ test "CUDA BF16 RMSNorm rejects invalid weight and inline bindings before encodi
     defer cmd.release();
     var enc = try cmd.beginCompute();
     defer enc.end();
-    try std.testing.expectError(error.InvalidDType, ops.rmsNorm(dev, &cache, &enc, x, try b.asTensor(&.{4}, .float32), x, 1e-5));
-    try std.testing.expectError(error.InvalidShape, ops.rmsNorm(dev, &cache, &enc, x, try b.asTensor(&.{3}, .bfloat16), x, 1e-5));
+    try std.testing.expectError(error.InvalidDType, ops.rmsNorm(dev, &cache, &enc, x, try b.asTensor(&.{4}, .float32), x, 1e-5, .fast_lossless));
+    try std.testing.expectError(error.InvalidShape, ops.rmsNorm(dev, &cache, &enc, x, try b.asTensor(&.{3}, .bfloat16), x, 1e-5, .fast_lossless));
     const inline_w = [_]u16{ 1, 2, 3, 4 };
     const w = try Tensor.initInline(&inline_w, &.{4}, .bfloat16);
-    try std.testing.expectError(error.UnsupportedOperation, ops.rmsNorm(dev, &cache, &enc, x, w, x, 1e-5));
+    try std.testing.expectError(error.UnsupportedOperation, ops.rmsNorm(dev, &cache, &enc, x, w, x, 1e-5, .fast_lossless));
     try std.testing.expectEqual(0, cache.count());
 }
