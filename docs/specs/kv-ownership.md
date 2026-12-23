@@ -72,7 +72,13 @@ Only `bind()` increments `pins` and only `complete(token, outcome)` decrements `
 
 ## 5. Integration Architecture (Lanes A, B, C)
 
-This section owns what has landed and what is planned. Landed: `packages/quickcache` (`Ledger`, `RecurrentStateSlot`, `RadixPrefixCache`, `restorePoint`, and standalone tests, `#409` steps 2A–2B; `src/kv/root.zig` re-exports the ledger types, `RecurrentStateSlot` and `restorePoint`, but not `RadixPrefixCache`), `#409` step 1 (deleted the legacy `src/ext/kv_pool.zig`, `llm.KV` and `Step.appendKV`, and fenced raw `ext.llm.ropePagedKvAppend`/`ext.llm.pagedGqaAttention` behind `builtin.is_test`-only `*ForTest` helpers), and `#225` phase 2 part 3 (monotonic `Context.queueId()` and `Step`-owned `{ledger, token}` lease binding via `Step.bindKv` with owner-thread completion in `Step.wait`/`Step.finish`/`Step.abortRecording`). Planned: `KvPool`, `pagedAppend`/`pagedAttention`/`src/kv/kernels.zig` (Lane A remainder), Lane B, and the Lane C items marked Planned below.
+This section owns what has landed and what is planned. Three items have landed:
+
+- `packages/quickcache` (`#409` steps 2A–2B): `Ledger`, `RecurrentStateSlot`, `RadixPrefixCache`, `restorePoint`, and standalone tests. `src/kv/root.zig` re-exports the ledger types, `RecurrentStateSlot` and `restorePoint`, but not `RadixPrefixCache`.
+- `#409` step 1: it deleted the legacy `src/ext/kv_pool.zig`, `llm.KV` and `Step.appendKV`. It fenced raw `ext.llm.ropePagedKvAppend`/`ext.llm.pagedGqaAttention` behind `builtin.is_test`-only `*ForTest` helpers.
+- `#225` phase 2 part 3: monotonic `Context.queueId()`, and `Step`-owned `{ledger, token}` lease binding via `Step.bindKv`. Completion runs on the owner thread in `Step.wait`, `Step.finish` and `Step.abortRecording`.
+
+Planned: `KvPool`, `pagedAppend`/`pagedAttention`/`src/kv/kernels.zig` (Lane A remainder), Lane B, and the Lane C items marked Planned below.
 
 - **Lane A (ledger-backed `KvPool`, `Step`, `DoubleBufferedScheduler`, contiguous mode)**: Partially landed (`Step.bindKv` + owner-thread lease completion landed; `KvPool`, `pagedAppend`, `pagedAttention`, `src/kv/kernels.zig`, and `DoubleBufferedScheduler` migration remain planned; `DoubleBufferedScheduler.submitAsync` still takes `*CommandBuffer` in `src/ext/scheduler.zig`).
   - `KvPool` borrows `*Ledger`, binds it to one `Context` queue, owns the layer K/V device buffers, and exposes the only encode path.
