@@ -3899,10 +3899,12 @@ static void emit_bytes(const char *id,const uint8_t *p,size_t n) {
     emit(id,a);
     release(a);
 }
+static mlx_array make_f64(const int *dims,int rank,int seed,bool positive_only);
 // The input of the save rows: 0 as made, 1 transposed, 2 every other element of the last axis.
 static mlx_array save_input(const row *r) {
     mlx_stream w=r->dt==MLX_FLOAT64?cpu_s:s;
-    mlx_array x=in(r,0),v=mlx_array_new();
+    if(r->dt==MLX_FLOAT64) note_input(r,r->dt);
+    mlx_array x=r->dt==MLX_FLOAT64?make_f64(r->dims,r->rank,r->seeds[0],false):in(r,0),v=mlx_array_new();
     if(r->param==0){ release(v); return x; }
     if(r->param==1) OK(mlx_transpose(&v,x,w));
     else {

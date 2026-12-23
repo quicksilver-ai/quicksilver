@@ -9147,7 +9147,7 @@ const LoadSource = union(enum) {
     file: [*:0]const u8,
     reader: *IoBox,
 
-    fn open(self: LoadSource) !*LoadMapping {
+    fn mapBytes(self: LoadSource) !*LoadMapping {
         return switch (self) {
             .file => |f| LoadMapping.mapFile(f),
             .reader => |r| LoadMapping.readAll(r),
@@ -9157,7 +9157,7 @@ const LoadSource = union(enum) {
 
 fn loadSafetensorsImpl(source: LoadSource, arrays: mlx_map_string_to_array, meta: mlx_map_string_to_string) !void {
     const alloc = std.heap.c_allocator;
-    const mapping = try source.open();
+    const mapping = try source.mapBytes();
     // The loader's reference; every array that views the mapping holds its own.
     defer mapping.release();
     const bytes = mapping.data;
@@ -9335,7 +9335,7 @@ fn parseNpyHeader(bytes: []const u8) !NpyHeader {
 }
 
 fn loadNpyImpl(source: LoadSource, s: mlx_stream) !mlx_array {
-    const mapping = try source.open();
+    const mapping = try source.mapBytes();
     // The loader's reference; the array holds its own when it views the mapping.
     defer mapping.release();
     const bytes = mapping.data;
