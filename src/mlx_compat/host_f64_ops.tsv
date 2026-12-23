@@ -56,6 +56,7 @@ mlx_squeeze_axis	view	f64_stream
 mlx_squeeze_axes	view	f64_stream
 mlx_broadcast_to	view	f64_stream
 mlx_broadcast_arrays	view	f64_stream
+mlx_meshgrid	view	f64_stream
 mlx_as_strided	view	f64_stream
 mlx_slice	view	f64_stream
 mlx_split	view	f64_stream
