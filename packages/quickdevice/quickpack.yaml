@@ -52,6 +52,5 @@ entrypoints:
     build: zig build -Doptimize=ReleaseFast
 
 scripts:
-  build: zig build -Doptimize=ReleaseFast
   cli: zig build cli -Doptimize=ReleaseFast
   test: zig build test

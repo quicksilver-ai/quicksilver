@@ -192,7 +192,13 @@ class MlxAbiGatesTests(unittest.TestCase):
             -1,
         )
         parity_idx = next(
-            (i for i, l in enumerate(cmd_lines) if l == 'python3 scripts/abi/parity.py "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle" "$RUNNER_TEMP/qs-jit/lib"'),
+            (
+                i for i, l in enumerate(cmd_lines)
+                if l in (
+                    'python3 scripts/abi/parity.py "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle" "$RUNNER_TEMP/qs-jit/lib"',
+                    'python3 scripts/abi/parity.py "${parity_args[@]+"${parity_args[@]}"}" "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle" "$RUNNER_TEMP/qs-jit/lib"',
+                )
+            ),
             -1,
         )
         gen_api_idx = next(

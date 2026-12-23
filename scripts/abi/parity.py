@@ -7,7 +7,8 @@ scripts/abi/parity-known-red.tsv lists the rows known red on main, each with its
 quicksilver's output digest: the run fails if any other row differs, or if a listed row passes or
 changes bytes.
 
-  parity.py <mlx-c checkout> <oracle stage> <jit lib>
+  parity.py [--scoped [--smoke-file <tsv>] [--scope-exports <csv>] [--scope-rows <csv>]]
+            <mlx-c checkout> <oracle stage> <jit lib>
                                              run both providers (scripts/abi/oracle.sh) and compare;
                                              <jit lib> holds a libquicksilver built with
                                              -Dprecompile-metal=false, for the AOT-off arms
@@ -15,12 +16,15 @@ changes bytes.
   parity.py --check                          check the table and the test map in memory (no GPU)
   parity.py --print                          print the per-symbol test map TSV to stdout
 """
+import argparse
+import ctypes
 import hashlib
 import io
 import itertools
 import math
 import os
 from pathlib import Path
+import platform
 import re
 import subprocess
 import sys
@@ -30,6 +34,7 @@ here = Path(__file__).resolve().parent
 root = here.parents[1]
 native = set(re.findall(r'"(mlx_\w+)"',(root/'src/mlx_compat/exports.zig').read_text()))
 TABLE = here/'parity-cases.tsv'
+SMOKE = here/'parity-smoke.tsv'
 COLUMNS = ['id','exports','form','param','dtype','shape','seeds']
 HOST_DEPENDENT = here/'parity-host-dependent.tsv'
 HOST_DEPENDENT_COLUMNS = ['kind','id','device','remover']
@@ -108,6 +113,7 @@ FORMS = {
     'slice_update_op_special': (0, (2, 2), (0, 1, 2, 3)),
     'slice_update_op_nan_bits': (0, (2, 2), (0, 1, 2, 3)),
     'slice_update_op_refusals': (2, (2, 2), None),
+    'slice_update_refusals': (2, (2, 2), None),
     'gdn_sumsq': (1, (4, 4), None), 'gather': (1, (2, 3), tuple(range(17))), 'gather_refusals': (1, (3, 3), None),
     'flatten': (1, (3, 3), tuple(range(5))), 'flatten_refusals': (1, (3, 3), None),
     'unflatten': (1, (3, 3), tuple(range(7))), 'unflatten_refusals': (1, (3, 3), None),
@@ -166,9 +172,9 @@ FORMS = {
     'ones': (0, ANY, None), 'zeros': (0, ANY, None), 'cummax_axis': (1, (2, 2), None),
     'cumsum_axis': (1, (2, 2), None), 'softmax_axes': (1, (2, 2), None),
     'transpose_add': (1, (2, 2), None), 'transpose_contiguous': (1, (2, 2), None),
-    'astype': (1, ANY, 'dtype'), 'layer_norm': (1, ANY, None),
+    'astype': (1, ANY, 'dtype'), 'copy_ext1': (1, (2, 4), (0, 1, 6)), 'copy_ext2': (2, (2, 4), (2, 3, 4, 5, 7)), 'layer_norm': (1, ANY, None),
     'layer_norm_affine': (3, (2, 2), None), 'layer_norm_ext': (3, (2, 2), (0, 1, 2, 3, 4, 5)), 'topk': (1, ANY, None),
-    'topk_axis': (1, (2, 2), None), 'split_concat': (1, ANY, None), 'split_stack': (1, ANY, None),
+    'topk_axis': (1, (2, 2), None), 'topk_full': (1, (2, 2), (0, 1)), 'sort_stock': (1, (1, 3), (0, 1, 2, 3, 4, 5, 6, 7)), 'split_concat': (1, ANY, None), 'split_stack': (1, ANY, None),
     'concat_mixed': (2, ANY, 'dtype'),
     **{f'mixed_{op}': (2, ANY, 'dtype') for op in ('add', 'multiply', 'floor_divide', 'remainder', 'power',
                                                   'left_shift', 'right_shift')},
@@ -219,6 +225,8 @@ FORMS = {
     'compile_hc_act': (1, (2, 2), None), 'compile_hc_tail': (2, (2, 2), None),
     'compile_gdn_g': (3, (3, 3), None), 'compile_gdn_g_beta': (4, (3, 3), (0, 1)),
     'compile_swiglu': (2, ANY, None), 'compile_silu': (1, ANY, None), 'compile_softplus': (1, ANY, None),
+    'compile_gelu': (1, ANY, None), 'compile_gelu_approx': (1, ANY, None), 'compile_gelu_fast': (1, ANY, None),
+    'compile_geglu': (2, ANY, None),
     'rope': (1, (4, 4), None), 'rope_dynamic': (1, (4, 4), 'int'),
     'rope_partial': (1, (4, 4), (0, 1)), 'rope_dynamic_partial': (1, (4, 4), (0, 1, 2, 3)),
     'rope_freqs': (1, (4, 4), (0, 1, 2)), 'rope_dynamic_freqs': (1, (4, 4), (0, 1, 2, 3)),
@@ -229,7 +237,8 @@ FORMS = {
     'sdpa': (3, (4, 4), None), 'sdpa_masked_sinks': (4, (4, 4), None),
     'sdpa_causal_sinks': (4, (4, 4), None), 'sdpa_gqa': (3, (4, 4), 'int'),
     'sdpa_prefill': (3, (4, 4), 'int'), 'sdpa_window': (3, (4, 4), 'int'),
-    'sdpa_masked_vec': (4, (4, 4), (0, 1, 2, 3)),
+    'sdpa_masked_vec': (4, (4, 4), (0, 1, 2, 3, 4)), 'sdpa_window_vec': (3, (4, 4), 'int'),
+    'sdpa_sinks_gqa': (4, (4, 4), 'int'), 'sdpa_window_sinks': (4, (4, 4), 'int'),
     'sdpa_prefill_masked': (4, (4, 4), 'int'), 'quantize': (1, (2, 2), (0, 1, 2)),
     'qmm': (2, (2, 2), None), 'gather_qmm': (2, (2, 2), None), 'dequantize': (1, (2, 2), None),
     'gather_qmm_sorted': (2, (3, 3), tuple(range(16))),
@@ -494,20 +503,67 @@ def apply_ledger(failed, actual, ledger):
     return known, problems
 
 
-def run_verdict(failed, actual, ledger):
+def load_smoke(ids, path=SMOKE):
+    """Validate and return the fixed PR smoke row IDs (scripts/abi/parity-smoke.tsv)."""
+    fail = lambda msg: sys.exit(f'{path.name}: {msg}')
+    if path.is_symlink() or not path.is_file():
+        fail('must be a regular file, not a symlink or missing')
+    text = path.read_bytes().decode()
+    if '\r' in text or not text.endswith('\n') or '\n\n' in text:
+        fail('lines end in \\n, with no \\r and no blank line')
+    lines = [line for line in text[:-1].split('\n') if not line.startswith('#')]
+    if not lines or lines[0] != 'id':
+        fail('the header must be: id')
+    id_set = set(ids)
+    smoke = []
+    seen = set()
+    for line in lines[1:]:
+        if '\t' in line or not line or line != line.strip():
+            fail(f'expected one bare row id per line: {line!r}')
+        if line in seen:
+            fail(f'duplicate smoke row id: {line}')
+        if line not in id_set:
+            fail(f'smoke row id not in parity-cases.tsv: {line}')
+        seen.add(line)
+        smoke.append(line)
+    if not smoke:
+        fail('smoke table has no rows')
+    return smoke
+
+
+def select_scoped_rows(all_rows, smoke_ids, scope_exports, scope_row_ids):
+    """Filter parity rows to smoke union exports union explicit row IDs (preserving table order)."""
+    all_id_set = {r['id'] for r in all_rows}
+    bad_rows = sorted(set(scope_row_ids) - all_id_set)
+    if bad_rows:
+        sys.exit(f'scoped parity: unknown --scope-rows ids: {bad_rows}')
+    bad_exports = sorted(set(scope_exports) - native)
+    if bad_exports:
+        sys.exit(f'scoped parity: unknown --scope-exports symbols: {bad_exports}')
+    want_ids = set(smoke_ids) | set(scope_row_ids)
+    want_exports = set(scope_exports)
+    selected = [r for r in all_rows if r['id'] in want_ids or (want_exports and (set(r['exports']) & want_exports))]
+    if not selected:
+        sys.exit('scoped parity: selected 0 rows')
+    return selected
+
+
+def run_verdict(failed, actual, ledger, total_cases=None):
     """The run's report lines and exit status. The ledger judges every row that fails. Identical
     and known red rows are counted apart, and only a problem fails the run."""
     known, problems = apply_ledger(failed, actual, ledger)
     lines = [f'{name} known red ({issue}), bytes as recorded' for name, issue in known]
     lines += [f'{name} {message}' for name, message in problems]
     counts = f'{len(known)} known red; {len(problems)} problems'
-    identical = len(ids) - len(failed)
-    return lines + [f'{identical} of {len(ids)} identical cases; {counts}'], bool(problems)
+    n_cases = len(ids) if total_cases is None else total_cases
+    identical = n_cases - len(failed)
+    return lines + [f'{identical} of {n_cases} identical cases; {counts}'], bool(problems)
 
 
 rows = load_table()
 ids = [r['id'] for r in rows]
 ledger = load_ledger(ids)
+smoke_ids = load_smoke(ids)
 load_host_dependent()
 
 
@@ -633,11 +689,13 @@ def records(stream):
         yield name, meta, data
 
 
-def parse(provider, stdout, stderr):
+def parse(provider, stdout, stderr, active_rows=None):
     """One provider's run: its output per row, the exports it reached and its device. stdout is
     its records(). Exits on a broken run: other than one device, rows missing, extra or out of
     table order, a row that reaches other exports than it lists, or a row whose cells differ from
     what it used."""
+    check_rows = rows if active_rows is None else active_rows
+    check_ids = [r['id'] for r in check_rows]
     outputs={}
     for name,meta,data in stdout:
         if name in outputs:
@@ -660,11 +718,11 @@ def parse(provider, stdout, stderr):
     reached = {line[6:] for line in stderr.splitlines() if line.startswith('TRACE ')}
     if len(devices) != 1:
         sys.exit(f'{provider} reported {len(devices)} devices')
-    if list(traced) != ids or list(outputs) != ids:
-        missing = [i for i in ids if i not in outputs]
+    if list(traced) != check_ids or list(outputs) != check_ids:
+        missing = [i for i in check_ids if i not in outputs]
         sys.exit(f'{provider}: rows without output {missing}, outputs not in the table '
-                 f'{sorted(set(outputs) - set(ids))}, case order {list(traced) == ids}')
-    for r in rows:
+                 f'{sorted(set(outputs) - set(check_ids))}, case order {list(traced) == check_ids}')
+    for r in check_rows:
         got = traced[r['id']] & native
         listed = set(r['exports'])
         # A refused call ends its row early, so the row may not reach every export it lists.
@@ -692,7 +750,7 @@ def build(tmp,inc,lib,provider,defines=(),tag=''):
     return binary
 
 
-def run(binary, provider, env):
+def run(binary, provider, env, active_rows=None):
     # Outputs at served shapes reach 128 MB per row: read them as they arrive. stderr goes to a
     # file so neither pipe blocks the other.
     with tempfile.TemporaryFile('w+') as err:
@@ -706,7 +764,48 @@ def run(binary, provider, env):
         stderr = err.read()
     if p.returncode or broken:
         sys.exit(provider+' failed: '+stderr[-700:])
-    return parse(provider, out, stderr)
+    return parse(provider, out, stderr, active_rows=active_rows)
+
+
+def host_hw_info():
+    """Return (cpu_brand, gpu_family, gpu_arch) for parity logs without hostnames."""
+    cpu_brand = platform.processor() or 'unknown'
+    gpu_family = 'unknown'
+    gpu_arch = 'unknown'
+    if sys.platform == 'darwin':
+        try:
+            out = subprocess.check_output(['sysctl', '-n', 'machdep.cpu.brand_string'], text=True).strip()
+            if out:
+                cpu_brand = out
+        except Exception:
+            pass
+        try:
+            objc = ctypes.cdll.LoadLibrary('/usr/lib/libobjc.A.dylib')
+            metal = ctypes.cdll.LoadLibrary('/System/Library/Frameworks/Metal.framework/Metal')
+            metal.MTLCreateSystemDefaultDevice.restype = ctypes.c_void_p
+            objc.sel_registerName.argtypes = [ctypes.c_char_p]
+            objc.sel_registerName.restype = ctypes.c_void_p
+            msg_id = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))
+            msg_cstr = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))
+            msg_bool = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long)(('objc_msgSend', objc))
+            dev = metal.MTLCreateSystemDefaultDevice()
+            if dev:
+                sel_utf8 = objc.sel_registerName(b'UTF8String')
+                sel_name = objc.sel_registerName(b'name')
+                sel_arch = objc.sel_registerName(b'architecture')
+                sel_supports = objc.sel_registerName(b'supportsFamily:')
+                arch_obj = msg_id(dev, sel_arch)
+                if arch_obj:
+                    raw_arch = msg_cstr(msg_id(arch_obj, sel_name), sel_utf8)
+                    if raw_arch:
+                        gpu_arch = raw_arch.decode('utf-8', errors='replace')
+                for n in range(12, 0, -1):
+                    if msg_bool(dev, sel_supports, 1000 + n):
+                        gpu_family = f'Apple{n}'
+                        break
+        except Exception:
+            pass
+    return cpu_brand, gpu_family, gpu_arch
 
 
 def first_diff(meta, ref, got):
@@ -718,12 +817,13 @@ def first_diff(meta, ref, got):
     return f'element {i}: mlx 0x{word(ref)} quicksilver 0x{word(got)}'
 
 
-def compare(ref, actual, stock_device, native_device):
+def compare(ref, actual, stock_device, native_device, active_ids=None):
     """Rows that differ, as a list of (id, message). Dtype, shape, length and bytes must match."""
     if stock_device != native_device:
         sys.exit('The providers ran on different devices, so their bytes are not comparable')
+    check_ids = ids if active_ids is None else active_ids
     failed = []
-    for name in ids:
+    for name in check_ids:
         (meta, data), (shape, values) = ref[name], actual[name]
         if 'error' in (meta, shape):
             who = ' and '.join(p for p, m in (('mlx', meta), ('quicksilver', shape)) if m == 'error')
@@ -801,6 +901,11 @@ def selftest():
         if message not in result or not message and result:
             sys.exit(f'selftest {name}: expected {message!r}, got {result!r}')
         print(f'selftest {name}: ' + (f'caught: {result}' if message else 'pass'))
+
+    hw = host_hw_info()
+    if len(hw) != 3 or not all(isinstance(x, str) and x for x in hw):
+        sys.exit(f'selftest host_hw_info: invalid result {hw!r}')
+    print(f'selftest host_hw_info: pass ({hw[0]}, {hw[1]}, {hw[2]})')
 
     # Parser guards for load_host_dependent(): kind=gpu_test stays validated; kind=parity is refused.
     if not load_host_dependent():
@@ -934,6 +1039,67 @@ def ledger_selftest():
                 print(f'selftest {name}: caught: {exit}')
 
 
+def scoped_selftest():
+    """Verify smoke table validation and scoped row selection / ledger isolation without a GPU."""
+    # Checked-in smoke table must load and stay concise (~50 rows across operations).
+    loaded = load_smoke(ids, SMOKE)
+    if len(loaded) < 40 or len(loaded) > 80:
+        sys.exit(f'selftest smoke count out of expected ~50 range: {len(loaded)}')
+    # Selecting one family export yields smoke union all rows for that export, in table order.
+    sel = select_scoped_rows(rows, loaded, ['mlx_softmax_axis'], [])
+    sel_ids = [r['id'] for r in sel]
+    want_sm = {r['id'] for r in rows if 'mlx_softmax_axis' in r['exports']}
+    if not (set(loaded) <= set(sel_ids) and want_sm <= set(sel_ids)):
+        sys.exit('selftest scoped selection missed smoke or family export rows')
+    if len(sel) >= len(rows):
+        sys.exit('selftest scoped selection did not narrow the table')
+    # Unknown row or unknown export must fail closed.
+    for label, exps, rids, expect in [
+        ('unknown scope row', [], ['nonexistent.row.id'], 'unknown --scope-rows'),
+        ('unknown scope export', ['mlx_not_a_real_export'], [], 'unknown --scope-exports'),
+    ]:
+        try:
+            select_scoped_rows(rows, loaded, exps, rids)
+            sys.exit(f'selftest {label}: accepted invalid input')
+        except SystemExit as exc:
+            if expect not in str(exc):
+                sys.exit(f'selftest {label}: expected {expect!r}, got {exc}')
+            print(f'selftest {label}: caught: {exc}')
+    # Scoped ledger only checks known-red rows that actually ran.
+    a, b = ids[0], ids[1]
+    actual = {a: ('10,2', b'\x01\x02')}
+    full_book = {b: ('#1', digest(('10,2', b'\x03\x04')))}
+    active_book = {k: v for k, v in full_book.items() if k in actual}
+    lines_out, arm_failed = run_verdict([], actual, active_book, total_cases=1)
+    if arm_failed or '1 of 1 identical' not in lines_out[-1]:
+        sys.exit(f'selftest scoped ledger: unexpected verdict {lines_out}')
+    # Smoke file format guards (missing header, duplicate, unknown id, symlink).
+    with tempfile.TemporaryDirectory() as tmpdir:
+        td = Path(tmpdir)
+        good = td/'good.tsv'
+        good.write_text(f'id\n{ids[0]}\n')
+        if load_smoke(ids, good) != [ids[0]]:
+            sys.exit('selftest load_smoke valid file failed')
+        link = td/'link.tsv'
+        link.symlink_to(good)
+        for label, p, content, expect in [
+            ('smoke symlink', link, None, 'not a symlink'),
+            ('smoke bad header', td/'hdr.tsv', f'row\n{ids[0]}\n', 'the header must be: id'),
+            ('smoke duplicate', td/'dup.tsv', f'id\n{ids[0]}\n{ids[0]}\n', 'duplicate smoke row'),
+            ('smoke unknown id', td/'unk.tsv', 'id\nno.such.row\n', 'not in parity-cases.tsv'),
+        ]:
+            if content is not None:
+                p.write_text(content)
+            try:
+                load_smoke(ids, p)
+                sys.exit(f'selftest {label}: accepted invalid smoke table')
+            except SystemExit as exc:
+                if expect not in str(exc):
+                    sys.exit(f'selftest {label}: expected {expect!r}, got {exc}')
+                print(f'selftest {label}: caught: {exc}')
+    print(f'selftest scoped mode: pass ({len(loaded)} smoke rows, {len(sel)} rows for mlx_softmax_axis)')
+
+
 if __name__ == '__main__':
     test_map_text = inventory(rows)
     if sys.argv[1:] == ['--print']:
@@ -945,6 +1111,7 @@ if __name__ == '__main__':
         sys.exit(0)
     if sys.argv[1:] == ['--check']:
         check_host_f64_ops(rows)
+        load_smoke(ids, SMOKE)
         # Exercise boundary conditions even in jobs without a GPU.
         require_coverage(244, 256)
         require_coverage(247, 260)
@@ -954,11 +1121,12 @@ if __name__ == '__main__':
             except SystemExit:
                 continue
             sys.exit(f'Coverage gate accepted regression {count}/{total}')
-        print(f'{len(rows)} static parity test-map rows checked (no device parity run). All native exports have test call sites. Static coverage guard passed.')
+        print(f'{len(rows)} static parity test-map rows checked ({len(smoke_ids)} smoke rows; no device parity run). All native exports have test call sites. Static coverage guard passed.')
         sys.exit(0)
     if sys.argv[1:] == ['--selftest']:
         selftest()
         ledger_selftest()
+        scoped_selftest()
         sys.exit(0)
     if len(sys.argv) == 3 and sys.argv[1] == '--compile':
         with tempfile.TemporaryDirectory() as path:
@@ -971,8 +1139,30 @@ if __name__ == '__main__':
                 subprocess.run(['clang','-std=c11','-Wall','-Werror','-fsyntax-only',*defines,'-I'+sys.argv[2],
                                 '-I'+str(tmp),str(here/'parity.c')],check=True)
         sys.exit(0)
-    if len(sys.argv) != 4 or sys.argv[1].startswith('-'):
+
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument('--scoped', action='store_true')
+    ap.add_argument('--smoke-file', type=Path, default=SMOKE)
+    ap.add_argument('--scope-exports', default='')
+    ap.add_argument('--scope-rows', default='')
+    ap.add_argument('pos', nargs='*')
+    cli = ap.parse_args(sys.argv[1:])
+    if len(cli.pos) != 3 or (not cli.scoped and (cli.scope_exports or cli.scope_rows)):
         sys.exit(__doc__)
+
+    if cli.scoped:
+        active_smoke = load_smoke(ids, cli.smoke_file)
+        scope_exps = [s.strip() for s in cli.scope_exports.split(',') if s.strip()]
+        scope_rids = [s.strip() for s in cli.scope_rows.split(',') if s.strip()]
+        active_rows = select_scoped_rows(rows, active_smoke, scope_exps, scope_rids)
+    else:
+        active_rows = rows
+    active_ids = [r['id'] for r in active_rows]
+    active_id_set = set(active_ids)
+    active_ledger = {k: v for k, v in ledger.items() if k in active_id_set}
+    if cli.scoped:
+        print(f'Scoped parity mode: running {len(active_rows)} of {len(rows)} rows '
+              f'(smoke={len(active_smoke)}, scope_exports={len(scope_exps)}, scope_rows={len(scope_rids)})')
 
     with tempfile.TemporaryDirectory() as path:
         tmp=Path(path)
@@ -981,21 +1171,23 @@ if __name__ == '__main__':
         (tmp/'trace.inc').write_text('\n'.join(
             f'#define {name}(...) (fprintf(stderr,"TRACE {name}\\n"), {name}(__VA_ARGS__))'
             for name in sorted(native))+'\n')
-        (tmp/'cases.inc').write_text(render(rows))
-        stock=Path(sys.argv[2]).resolve()
+        (tmp/'cases.inc').write_text(render(active_rows))
+        stock=Path(cli.pos[1]).resolve()
         # The stock side is a stage from scripts/abi/oracle.sh; its record names the wheel, the mlx-c
         # profile and commit, and every applied patch.
         if not (stock/'oracle.txt').is_file():
             sys.exit(f'{stock} has no oracle.txt: build it with scripts/abi/oracle.sh')
         print((stock/'oracle.txt').read_text(), end='')
+        cpu_brand, gpu_family, gpu_arch = host_hw_info()
+        print(f'Host hardware: cpu={cpu_brand}, gpu_family={gpu_family}, gpu_arch={gpu_arch}')
         # The providers run with no tuning variables, so a local run tests what CI tests.
         tuning = sorted(k for k in os.environ if re.match(r'(QUICKSILVER|QS|MLX)_', k))
         print('Stripped from the provider env:', ', '.join(tuning) or 'nothing')
         clean = {k: v for k, v in os.environ.items() if k not in tuning}
-        ref,stock_calls,stock_device=run(build(tmp,stock/'include',stock/'lib','mlxc'),'mlxc',clean)
+        ref,stock_calls,stock_device=run(build(tmp,stock/'include',stock/'lib','mlxc'),'mlxc',clean,active_rows=active_rows)
         print(f'mlxc device: {stock_device}')
-        headers = Path(sys.argv[1]).resolve()
-        libs = {'on': root/'zig-out/lib', 'off': Path(sys.argv[3]).resolve()}
+        headers = Path(cli.pos[0]).resolve()
+        libs = {'on': root/'zig-out/lib', 'off': Path(cli.pos[2]).resolve()}
         dylib = lambda d: (d/'libquicksilver.dylib').read_bytes()
         if dylib(libs['on']) == dylib(libs['off']):
             sys.exit(f'{libs["off"]} holds the same libquicksilver as zig-out/lib; build it with -Dprecompile-metal=false')
@@ -1010,22 +1202,33 @@ if __name__ == '__main__':
                 ('QUICKSILVER_MATH_ORDER=fast_lossless', False, {'QUICKSILVER_MATH_ORDER': 'fast_lossless'}),
                 ('qs_ext_set_math_order(0)', True, {})]
         any_failed = False
+        expected_scoped_exports = {e for r in active_rows for e in r['exports'] if not scaffold(e)} & native
         for (name, native_set, order_env), aot in itertools.product(arms, libs):
-            actual,native_calls,native_device=run(binaries[aot, native_set],'quicksilver',dict(clean, **order_env))
+            actual,native_calls,native_device=run(binaries[aot, native_set],'quicksilver',dict(clean, **order_env),active_rows=active_rows)
             label = f'{name}, AOT {aot}'
             print(f'{label}: quicksilver device: {native_device}')
-            failed = compare(ref, actual, stock_device, native_device)
+            failed = compare(ref, actual, stock_device, native_device, active_ids=active_ids)
             both = stock_calls & native_calls
-            print(f'{label}: executed on both providers: {len(both)}/{len(native)} ({len(both)/len(native):.2%})')
-            print(f'{label}: unreached:', ', '.join(f'{n} ({UNCALLABLE[n]})' for n in sorted(native - both)) or 'none')
-            if native - both != set(UNCALLABLE):
-                sys.exit(f'Every export runs on both providers except {sorted(UNCALLABLE)}; '
-                         f'unreached: {sorted(native - both)}')
-            mapped = {line.split('\t')[0] for line in test_map_text.splitlines()[1:]
-                      if 'stock comparison' in line.split('\t')[1]} & native
-            if mapped != both:
-                sys.exit(f'Execution and coverage map disagree: {sorted(mapped ^ both)}')
-            lines_out, arm_failed = run_verdict(failed, actual, ledger)
+            if cli.scoped:
+                print(f'{label}: scoped executed on both providers: {len(both)}/{len(native)} exports across {len(active_rows)}/{len(rows)} rows')
+                missing_scoped = sorted(expected_scoped_exports - both)
+                # Refused rows end early; only fail if a non-refused row's export was unreached.
+                refused_ids = {rid for rid, (m, _) in ref.items() if m == 'error'} | {rid for rid, (m, _) in actual.items() if m == 'error'}
+                required_scoped = {e for r in active_rows if r['id'] not in refused_ids for e in r['exports'] if not scaffold(e)} & native
+                missing_req = sorted(required_scoped - both)
+                if missing_req:
+                    sys.exit(f'Scoped parity missed declared exports: {missing_req}')
+            else:
+                print(f'{label}: executed on both providers: {len(both)}/{len(native)} ({len(both)/len(native):.2%})')
+                print(f'{label}: unreached:', ', '.join(f'{n} ({UNCALLABLE[n]})' for n in sorted(native - both)) or 'none')
+                if native - both != set(UNCALLABLE):
+                    sys.exit(f'Every export runs on both providers except {sorted(UNCALLABLE)}; '
+                             f'unreached: {sorted(native - both)}')
+                mapped = {line.split('\t')[0] for line in test_map_text.splitlines()[1:]
+                          if 'stock comparison' in line.split('\t')[1]} & native
+                if mapped != both:
+                    sys.exit(f'Execution and coverage map disagree: {sorted(mapped ^ both)}')
+            lines_out, arm_failed = run_verdict(failed, actual, active_ledger, total_cases=len(active_rows))
             for line in lines_out:
                 print(f'{label}: {line}')
             any_failed |= arm_failed

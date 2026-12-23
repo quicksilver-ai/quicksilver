@@ -23,7 +23,8 @@
 //!   leaks allocations or exceeds `wired_limit` / `recommended_working_set_bytes`.
 //! - Timeline GPU acquires (`acquireForGpuTimeline`) use open-hold-aware FIFO selection (preferring
 //!   slabs with `open_holds == 0` so reuse avoids unnecessary barriers on the open concurrent
-//!   encoder, falling back to oldest FIFO where `WaveEngine` inserts exact barriers).
+//!   encoder). Without one, small classes (`TIMELINE_FRESH_MAX_BYTES`) allocate, larger ones reuse the oldest FIFO slab and
+//!   `WaveEngine` inserts exact barriers.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -94,6 +95,10 @@ pub const AcquireMode = enum {
 /// 19 powers of two (4 KiB .. 1 GiB) + 18 half-steps (6 KiB .. 768 MiB) = 37 classes.
 /// Low-fragmentation half-step ladder maximizes FIFO GPU-timeline reuse across async prefill chunks.
 pub const NUM_CLASSES: usize = (@as(usize, MAX_CLASS_SHIFT - MIN_CLASS_SHIFT) * 2) + 1;
+
+/// Largest class for which a timeline acquire takes a new slab instead of one the open command buffer already uses. Gemma 3
+/// decode: 9% of all barriers came only from that reuse.
+pub const TIMELINE_FRESH_MAX_BYTES: usize = 64 * 1024;
 
 pub const CLASS_SIZES: [NUM_CLASSES]usize = blk: {
     var table: [NUM_CLASSES]usize = undefined;
@@ -542,7 +547,8 @@ pub const SlabPool = struct {
 
     /// Queue-order FIFO GPU acquire for timeline ops encoding into `ActiveStream`'s open CB in the
     /// same call (condition (a), enforced by zigcheck row `MP-1`). Prefers slabs not bound in the
-    /// currently open CB (`open_holds == 0`) to avoid false barriers, falling back to oldest FIFO.
+    /// currently open CB (`open_holds == 0`) to avoid false barriers; without one, small classes allocate and
+    /// larger ones fall back to oldest FIFO.
     pub fn acquireForGpuTimeline(self: *SlabPool, min_bytes: usize) types.Error!PooledBuf {
         return self.acquireImpl(min_bytes, .timeline);
     }
@@ -623,6 +629,10 @@ pub const SlabPool = struct {
         }
 
         const fallback_idx = first_reusable_idx orelse return null;
+        // Every slab is used by the open command buffer. Reusing one makes the next write wait for work it does not need,
+        // so a small class takes a new slab. The next command buffer can reuse it, so the count stays bounded by the small
+        // outputs of one command buffer.
+        if (CLASS_SIZES[cidx] <= TIMELINE_FRESH_MAX_BYTES) return null;
         var fallback = bucket.orderedRemove(fallback_idx);
         self.live_pooled_bytes -= fallback.capacity;
         if (!fallback.buf.isWired()) _ = fallback.buf.wire();

@@ -306,7 +306,7 @@ test "git-meta #3: HF bare-repo shape with git-running build_cmd does not trigge
         .source = .hf,
         .repo = try alloc.dupe(u8, "org/bare"),
         .rev = try alloc.dupe(u8, sha),
-        .build_cmd = try alloc.dupe(u8, "git status >/dev/null 2>&1 || true"),
+        .build_cmd = try manifest.BuildSpec.fromShellAlloc(alloc, "git status >/dev/null 2>&1 || true"),
     };
     defer dep.deinit(alloc);
 
@@ -686,7 +686,7 @@ test "git-meta #9: build_cmd writing x/.git/objects/lib.dylib is stripped before
         .kind = .kernel,
         .source = .path,
         .path = try alloc.dupe(u8, src_dir),
-        .build_cmd = try alloc.dupe(u8, bcmd),
+        .build_cmd = try manifest.BuildSpec.fromShellAlloc(alloc, bcmd),
     };
     defer dep.deinit(alloc);
 
