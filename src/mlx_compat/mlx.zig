@@ -17944,12 +17944,14 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     defer ac_sdpa.release();
     const ctx_sdpa = ac_sdpa.ctx;
 
+    // Head dimensions > 256 with window_size or sinks remain refused until #1420 (#1395 contract).
+    if (D > 256 and (window_size >= 0 or has_sinks)) {
+        return failErr("mlx_fast_sdpa: head dim > 256 with window_size or sinks is not supported");
+    }
+
     // Head dimensions > 256 for float16 and float32 (#1395): follow Stock MLX's dtype-neutral
     // `stockSdpaChoice` directly in the native query dtype (no f16 -> f32 cast detour).
     if (D > 256 and raw_dt != .bfloat16) {
-        if (window_size >= 0 or has_sinks) {
-            return failErr("mlx_fast_sdpa: head dim > 256 with window_size or sinks is not supported");
-        }
         const native_dt: ext.DType = if (raw_dt == .float16) .float16 else .float32;
         const qb_n_c = ensureContiguousBox(qb_raw) catch return failErr("mlx_fast_sdpa: failed to make queries contiguous");
         defer qb_n_c.release();

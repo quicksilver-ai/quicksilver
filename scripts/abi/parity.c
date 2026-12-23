@@ -2622,6 +2622,7 @@ static void f_sdpa_masked_vec(const row *r) {
     bool use_sinks=(r->param==2 || r->param==3);
     mlx_array k=none, v=none;
     if(nonstd_batch) {
+        note_input(r,r->dt);
         mlx_array kr=make_with(r->dt,(int[]){d[1],d[0],sk,d[3]},4,r->seeds[0],signed_value);
         mlx_array vr=make_with(r->dt,(int[]){d[1],d[0],sk,d[3]},4,r->seeds[2],signed_value);
         OK(mlx_swapaxes(&k,kr,0,1,s));
