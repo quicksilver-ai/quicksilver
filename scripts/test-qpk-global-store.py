@@ -34,6 +34,8 @@ Verifies:
      in one project cannot poison `store/built/` for an honest project using `source: url`.
  13. Non-built package receipt refusal (B2): a forged `.quickpack/.qpk-receipt` entry cannot
      override `prepared_sha256` for a source-only (non-built) package.
+ 14. Dropping `build:` on a package then running filtered `qpk install <pkg>` prunes the
+     stale `.qpk-receipt` entry cleanly so `verifyGenerationEntries` and `qpk verify` pass.
 """
 
 import concurrent.futures
@@ -549,6 +551,61 @@ def main() -> int:
             f"STDOUT:\n{r_b2_forged.stdout}\nSTDERR:\n{r_b2_forged.stderr}"
         )
         print("PASS 13: B2 forged .qpk-receipt refused for non-built package")
+
+        # ── 14. N1: filtered install after a package drops its `build:` prunes stale receipt ──
+        pa_dir = root / "n1-pa"
+        pb_dir = root / "n1-pb"
+        for d, nm in ((pa_dir, "pa"), (pb_dir, "pb")):
+            d.mkdir()
+            (d / "LICENSE").write_text(MIT_LICENSE)
+            (d / "src.txt").write_text(f"{nm}-v1\n")
+            (d / "quickpack.yaml").write_text(
+                f"package:\n  name: {nm}\n  version: 0.1.0\n  license: MIT\n"
+            )
+        p_n1 = root / "proj-n1"
+        p_n1.mkdir()
+        (p_n1 / "LICENSE").write_text(MIT_LICENSE)
+        (p_n1 / "quickpack.yaml").write_text(
+            f"package:\n"
+            f"  name: n1-app\n"
+            f"  version: 0.1.0\n"
+            f"  license: MIT\n"
+            f"libs:\n"
+            f"  pa:\n"
+            f"    source: path\n"
+            f"    path: {pa_dir}\n"
+            f"    build: \"mkdir -p out && cp src.txt out/artifact.txt\"\n"
+            f"  pb:\n"
+            f"    source: path\n"
+            f"    path: {pb_dir}\n"
+        )
+        run_qpk(qpk, ["lock", "--endpoint", "cpu"], p_n1, env)
+        run_qpk(qpk, ["approve", "pa", "--endpoint", "cpu"], p_n1, env)
+        run_qpk(qpk, ["install", "--endpoint", "cpu"], p_n1, env)
+        run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_n1, env)
+        assert (p_n1 / ".quickpack/.qpk-receipt").exists()
+
+        # Now pa drops its `build:` step (ships prebuilt file directly) and user runs filtered `qpk install pa`.
+        (pa_dir / "out").mkdir()
+        (pa_dir / "out/artifact.txt").write_text("prebuilt-v2\n")
+        (p_n1 / "quickpack.yaml").write_text(
+            f"package:\n"
+            f"  name: n1-app\n"
+            f"  version: 0.1.0\n"
+            f"  license: MIT\n"
+            f"libs:\n"
+            f"  pa:\n"
+            f"    source: path\n"
+            f"    path: {pa_dir}\n"
+            f"  pb:\n"
+            f"    source: path\n"
+            f"    path: {pb_dir}\n"
+        )
+        run_qpk(qpk, ["install", "pa", "--endpoint", "cpu"], p_n1, env)
+        run_qpk(qpk, ["verify", "--endpoint", "cpu"], p_n1, env)
+        assert not (p_n1 / ".quickpack/.qpk-receipt").exists(), "stale receipt must be pruned when no built packages remain"
+        assert (p_n1 / ".quickpack/libs/pa/out/artifact.txt").read_text() == "prebuilt-v2\n"
+        print("PASS 14: N1 filtered install after dropping build: prunes stale .qpk-receipt cleanly")
 
     print("PASS test-qpk-global-store: all #1272 + #1315-item-3 checks passed")
     return 0

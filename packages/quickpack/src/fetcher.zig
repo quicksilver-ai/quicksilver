@@ -6427,20 +6427,21 @@ pub fn installTransactional(
         return count;
     }
 
-    // Prune receipt entries for removed/unvisited packages and write `stage/.qpk-receipt`
-    // BEFORE `verifyGenerationEntries` so every built package is verified against the receipt.
+    // Prune receipt entries for removed, unvisited, or no-longer-built packages and write
+    // `stage/.qpk-receipt` BEFORE `verifyGenerationEntries` so every built package is verified
+    // against the receipt and non-built packages carry no stale receipt entry.
     {
         var ri = stage_receipt.entries.items.len;
         while (ri > 0) {
             ri -= 1;
             const re = &stage_receipt.entries.items[ri];
-            const still_present = blk_p: {
+            const still_built = blk_p: {
                 for (working_lock.entries.items) |*we| {
-                    if (we.kind == re.kind and std.mem.eql(u8, we.name, re.name)) break :blk_p true;
+                    if (we.built and we.kind == re.kind and std.mem.eql(u8, we.name, re.name)) break :blk_p true;
                 }
                 break :blk_p false;
             };
-            if (!still_present) {
+            if (!still_built) {
                 var removed = stage_receipt.entries.orderedRemove(ri);
                 removed.deinit(allocator);
             }
