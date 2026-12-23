@@ -1572,6 +1572,7 @@ static float gd_beta(size_t i,int seed) { return 0.05f+0.30f*(float)(((int64_t)i
 // Stock gated_delta_update coverage (#1369): dims = (B,T,Hk,Dk), Dv=Dk, Hv=Hk*hv_mult.
 // param = out_idx + 10*hv_mult + 100*flags (flags: 1=init_state, 2=vectorized_g, 4=mask, 8=noncontig_q).
 static void f_gated_delta_stock(const row *r) {
+    note_input(r,r->dt);
     const int *d=r->dims;
     int out_idx=r->param%10;
     int hv_mult=(r->param/10)%10;

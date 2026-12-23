@@ -501,11 +501,15 @@ fn encodeGatedDeltaWithContract(
     const ticket = v.ticket();
 
     var fc: ext.device.FnConstants = .none;
-    try fc.putBool(200, false); // save_state / save_state_cache = false (inference forward)
-    if (kind != .nax_chunk) {
-        try fc.putBool(201, plan.vectorized_g);
-        try fc.putBool(202, plan.store_steps);
-        try fc.putBool(203, plan.has_mask);
+    switch (kind) {
+        .nax_chunk => try fc.putBool(200, false), // save_state_cache = false (gated_delta_update_nax.h:15)
+        .simd_chunk => {}, // gated_delta_fused_chunk declares no function constants (gated_delta_update.h:168)
+        .seq => {
+            try fc.putBool(200, false); // save_state = false
+            try fc.putBool(201, plan.vectorized_g);
+            try fc.putBool(202, plan.store_steps);
+            try fc.putBool(203, plan.has_mask);
+        },
     }
 
     const pso = try ctx.pipelines.getOrCompileStaticFc(

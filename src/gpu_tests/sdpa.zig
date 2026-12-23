@@ -2732,7 +2732,8 @@ test "gpu: #1369 gated_delta_fused_chunk C=8 (non-NAX) bit-exact vs Stock MLX 0.
 
     const gdSigned = struct {
         fn f(i: usize, seed: i32) f32 {
-            return 0.25 * sdpa1358SignedVal(i, @intCast(seed));
+            const r = @rem(@as(i64, @intCast(i)) * @as(i64, seed) + 13, 97) - 48;
+            return 0.25 * (@as(f32, @floatFromInt(r)) / 24.0);
         }
     }.f;
     const gdDecay = struct {
