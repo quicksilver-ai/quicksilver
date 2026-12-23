@@ -6487,6 +6487,14 @@ test "residency #1317 D4: drained runtime-1 array does not poison record_only ca
 
     qs.mlx.shutdown();
     const rt2 = try sa.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+    // Prepare a second array with an unflushed pending write in the LIVE runtime 2 BEFORE
+    // entering the record_only session (so allocation itself does not flip `non_recordable`).
+    const arr2 = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+    try std.testing.expect(arr2.ctx != null);
+    defer _ = qs.mlx.mlx_array_free(arr2);
+    _ = try sa.runtimeOpenStream0Unflushed(rt2);
+    try sa.runtimeMarkWrittenOpenStream0(rt2, arr2);
+
     const ctx2 = try qs.mlx.getContext();
     var rec_graph = qs.ReplayGraph.init(std.testing.allocator);
     defer rec_graph.deinit();
@@ -6505,6 +6513,12 @@ test "residency #1317 D4: drained runtime-1 array does not poison record_only ca
     const p = qs.mlx.mlx_array_data_float32(arr);
     try std.testing.expect(p != null);
     try std.testing.expect(!sess.non_recordable);
+
+    // Conservative direction (#1332 review): a pending write in the LIVE runtime 2 MUST mark
+    // the record_only capture non_recordable so capture never bakes an unwritten GPU buffer.
+    const p2 = qs.mlx.mlx_array_data_float32(arr2);
+    try std.testing.expect(p2 != null);
+    try std.testing.expect(sess.non_recordable);
 }
 
 test "residency #1317 D5: in-place write on runtime 2 epoch 1 overrides runtime 1 epoch 5 (time-limited)" {
