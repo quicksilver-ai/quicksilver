@@ -16475,6 +16475,34 @@ pub fn mlx_argmin_axis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: boo
 pub fn mlx_argmax(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int { return runArgReduce("argmax", res, a, keepdims, s); }
 pub fn mlx_argmin(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int { return runArgReduce("argmin", res, a, keepdims, s); }
 
+/// Stock `copy_gpu(in, out, CopyType::General)` into a fresh row-contiguous `target_dt` output
+/// (`mlx/backend/metal/scan.cpp:137-141`): copies strided/broadcast `src` directly into `target_dt`
+/// (e.g. non-contiguous `bool` -> contiguous `int32` in one kernel).
+fn copyBoxGeneralToDType(src: *ArrayBox, target_dt: ext.DType) ext.Error!*ArrayBox {
+    const total = src.meta().elemCount();
+    if (total == 0) return allocOutputBox(src.meta().shapeSlice(), target_dt);
+
+    const nd: usize = src.meta().ndim;
+    const dst_tmp = try ext.Tensor.initContiguous(null, 0, null, src.meta().shapeSlice(), target_dt);
+    const plan = try stock_copy.planCopy(
+        src.meta().dtype,
+        target_dt,
+        src.meta().shape[0..nd],
+        src.meta().strides[0..nd],
+        dst_tmp.strides[0..nd],
+        total,
+        total,
+        .General,
+        false,
+    );
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, st: ext.Tensor, pl: stock_copy.CopyPlan) ext.Error!void {
+            return stock_copy.encodeCopyInplace(ctx, enc, st, outs[0].outputTensor(), &pl);
+        }
+    };
+    return encodeOpAlloc1(&.{src}, .{ .dims = src.meta().shapeSlice(), .dt = target_dt }, Runner.run, .{ (try src.gpuTensor()), plan });
+}
+
 /// `Scan` (mlx/ops.cpp:4426-4576, mlx/backend/metal/scan.cpp). `dtype` is stock's astype before the scan.
 fn runScan(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, op: stock_scan.ReduceType, dtype: mlx_optional_dtype) c_int {
     const src = deviceBoxFromArr(op_name, a) orelse return failDeviceBox(op_name, a);
@@ -16493,23 +16521,34 @@ fn runScan(comptime op_name: []const u8, res: *mlx_array, a: mlx_array, axis: c_
     }
     const x = castBox(src, in_dt) catch |e| return failOpErr(op_name, e, &.{a});
     defer x.release();
-    // `Scan::eval_gpu` (scan.cpp:122-145): only a gapless input whose axis is not broadcast is scanned in place.
-    const in = if (x.layout_flags.contiguous and x.meta().strides[ax] != 0) blk: {
-        x.retain();
-        break :blk x;
-    } else copyBoxContiguous(x) catch |e| return failOpErr(op_name, e, &.{a});
-    defer in.release();
-
-    const m = in.meta();
-    const dec = stock_scan.decideScan(op, in_dt, out_dt, m.shapeSlice(), m.stridesSlice(), in.data_size, ax, reverse, inclusive) catch |e| return failOpErr(op_name, e, &.{a});
-    const Runner = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, it: ext.Tensor, d: *const stock_scan.ScanDecision) ext.Error!void {
-            return stock_scan.encodeScan(ctx, enc, d, it, outs[0].outputTensor());
+    // `Scan::eval_gpu` (scan.cpp:122-145): a gapless input whose scan axis is not broadcast is
+    // scanned directly into an output with the same layout; otherwise copy directly into the
+    // `out_dt`-typed output (widening bool -> int32 in the copy) and scan in place (`out_dt -> out_dt`).
+    if (x.layout_flags.contiguous and x.meta().strides[ax] != 0) {
+        const m = x.meta();
+        const dec = stock_scan.decideScan(op, in_dt, out_dt, m.shapeSlice(), m.stridesSlice(), x.data_size, ax, reverse, inclusive) catch |e| return failOpErr(op_name, e, &.{a});
+        const Runner = struct {
+            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, it: ext.Tensor, d: *const stock_scan.ScanDecision) ext.Error!void {
+                return stock_scan.encodeScan(ctx, enc, d, it, outs[0].outputTensor());
+            }
+        };
+        const in_t = x.gpuTensor() catch |e| return failOpErr(op_name, e, &.{a});
+        // The output keeps the input's strides, data size and flags (scan.cpp:135-139).
+        const out = encodeOpAlloc1(&.{x}, .{ .dims = m.shapeSlice(), .dt = out_dt, .layout = x.layout() }, Runner.run, .{ in_t, &dec }) catch |e| return failOpErr(op_name, e, &.{a});
+        assignResult(res, out);
+        return 0;
+    }
+    const out = copyBoxGeneralToDType(x, out_dt) catch |e| return failOpErr(op_name, e, &.{a});
+    errdefer out.release();
+    const m = out.meta();
+    const dec = stock_scan.decideScan(op, out_dt, out_dt, m.shapeSlice(), m.stridesSlice(), out.data_size, ax, reverse, inclusive) catch |e| return failOpErr(op_name, e, &.{a});
+    const RunnerInplace = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, ot: ext.Tensor, d: *const stock_scan.ScanDecision) ext.Error!void {
+            return stock_scan.encodeScan(ctx, enc, d, ot, ot);
         }
     };
-    const in_t = in.gpuTensor() catch |e| return failOpErr(op_name, e, &.{a});
-    // The output keeps the input's strides, data size and flags (scan.cpp:135-139).
-    const out = encodeOpAlloc1(&.{in}, .{ .dims = m.shapeSlice(), .dt = out_dt, .layout = in.layout() }, Runner.run, .{ in_t, &dec }) catch |e| return failOpErr(op_name, e, &.{a});
+    const out_t = out.gpuTensor() catch |e| return failOpErr(op_name, e, &.{a});
+    encodeOp(&.{out}, &.{out}, RunnerInplace.run, .{ out_t, &dec }) catch |e| return failOpErr(op_name, e, &.{a});
     assignResult(res, out);
     return 0;
 }
@@ -17422,12 +17461,26 @@ pub fn mlx_masked_scatter(res: *mlx_array, a: mlx_array, mask: mlx_array, src: m
     if (mlx_reshape(&mask_flat, arrFromBox(mask_exp_c), &m_flat_dims, 2, s) != 0) return failOpInner("mlx_masked_scatter", &.{ a, mask, src });
     const mask_flat_box = deviceBoxFromArr("masked_scatter", mask_flat) orelse return failDeviceBox("mlx_masked_scatter", mask_flat);
 
-    // Exclusive uint32 prefix sum of mask_flat along axis 1 via mlx_cumsum_axis (indexing.cpp:654-667).
-    var scatter_offsets = mlx_array_new();
-    defer _ = mlx_array_free(scatter_offsets);
-    if (mlx_cumsum_axis(&scatter_offsets, mask_flat, 1, false, false, .{ .value = .uint32, .has_value = true }, s) != 0)
-        return failOp("mlx_masked_scatter", "invalid argument", &.{ a, mask, src });
-    const offsets_box = deviceBoxFromArr("masked_scatter", scatter_offsets) orelse return failDeviceBox("mlx_masked_scatter", scatter_offsets);
+    // Exclusive uint32 prefix sum directly from bool mask_flat (`indexing.cpp:672-679`):
+    // dispatches `contig_scan_exclusive_sum_bool__uint32` without an intermediate AsType cast.
+    const mf_m = mask_flat_box.meta();
+    const scan_dec = stock_scan.decideScan(.sum, .bool_, .uint32, mf_m.shapeSlice(), mf_m.stridesSlice(), mask_flat_box.data_size, 1, false, false) catch |e| {
+        return failOpErr("mlx_masked_scatter", e, &.{ a, mask, src });
+    };
+    const ScanRunner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, it: ext.Tensor, d: *const stock_scan.ScanDecision) ext.Error!void {
+            return stock_scan.encodeScan(ctx, enc, d, it, outs[0].outputTensor());
+        }
+    };
+    const offsets_box = encodeOpAlloc1(
+        &.{mask_flat_box},
+        .{ .dims = mf_m.shapeSlice(), .dt = .uint32 },
+        ScanRunner.run,
+        .{ (mask_flat_box.gpuTensor() catch |err_val| return failOpErr("mlx_masked_scatter", err_val, &.{ a, mask, src })), &scan_dec },
+    ) catch |e| {
+        return failOpErr("mlx_masked_scatter", e, &.{ a, mask, src });
+    };
+    defer offsets_box.release();
 
     const val_meta = buildStockIndexingMeta(val_exp_box.meta());
     const plan = stock_indexing.decideMaskedScatter(out_exp.meta().dtype, total, m0, val_meta) catch |e| {

@@ -5014,6 +5014,7 @@ fft1369.rfftn.rader.34	mlx_fft_rfftn	fft_1369	15	float32	3x34	-
 fft1369.rfftn.bluestein.47	mlx_fft_rfftn	fft_1369	15	float32	3x47	-
 fft1369.rfftn.fourstep.8192	mlx_fft_rfftn	fft_1369	15	float32	2x8192	-
 fft1369.rfftn.multi_bluestein.4099	mlx_fft_rfftn	fft_1369	15	float32	2x4099	-
+fft1369.rfftn.multi_bluestein.4099.ortho	mlx_fft_rfftn	fft_1369	33	float32	2x4099	-
 fft1369.rfftn.strided.ax0	mlx_fft_rfftn	fft_1369	16	float32	16x7	-
 fft1369.rfftn.nd.2d.ortho	mlx_fft_rfftn	fft_1369	17	float32	6x16	-
 fft1369.rfftn.nd.3d.forward	mlx_fft_rfftn	fft_1369	18	float32	3x5x17	-
@@ -5032,6 +5033,15 @@ fft1369.irfftn.nd.2d.ortho	mlx_fft_irfftn	fft_1369	23	complex64	6x9	-
 fft1369.irfftn.nd.3d.forward	mlx_fft_irfftn	fft_1369	24	complex64	3x5x9	-
 fft1369.irfftn.trunc_pad	mlx_fft_irfftn	fft_1369	25	complex64	6x10	-
 fft1369.refusals	mlx_fft_fftn+mlx_fft_ifftn+mlx_fft_rfftn+mlx_fft_irfftn+mlx_set_error_handler	fft_1369	26	float32	2x2	-
+fft1369.cpu.rfftn.16	mlx_fft_rfftn	fft_1369	27	float32	16	-
+fft1369.cpu.rfftn.15	mlx_fft_rfftn	fft_1369	27	float32	15	-
+fft1369.cpu.rfftn.14	mlx_fft_rfftn	fft_1369	27	float32	14	-
+fft1369.cpu.rfftn.bluestein.521	mlx_fft_rfftn	fft_1369	27	float32	521	-
+fft1369.cpu.irfftn.16	mlx_fft_irfftn	fft_1369	28	complex64	9	-
+fft1369.cpu.irfftn.bluestein.521	mlx_fft_irfftn	fft_1369	29	complex64	261	-
+fft1369.cpu.fftn.bluestein.101	mlx_fft_fftn	fft_1369	30	complex64	101	-
+fft1369.cpu.ifftn.2d.3x16	mlx_fft_ifftn	fft_1369	31	complex64	3x16	-
+fft1369.cpu.rfftn.2d.3x14	mlx_fft_rfftn	fft_1369	32	float32	3x14	-
 stock_idx.gather_front_wpt2.bool	mlx_take_axis	stock_indexing_1369	0	bool	9x16	23,13
 stock_idx.gather_front_wpt2.uint8	mlx_take_axis	stock_indexing_1369	0	uint8	9x16	23,13
 stock_idx.gather_front_wpt2.int8	mlx_take_axis	stock_indexing_1369	0	int8	9x16	23,13
