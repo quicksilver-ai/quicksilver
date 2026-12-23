@@ -2,9 +2,9 @@
 //! (`#1345 PR 2`, `#1356`, `#1369`, `#579`).
 //!
 //! Architecture (two strict layers):
-//!   Layer 1 — Single-owner Stock MLX 0.33.0 decision functions in `ops.zig` (`#1374`):
+//!   Layer 1 — Single-owner Stock MLX 0.33.0 decision functions in `ops.zig` (`#1374`) and `mlx_nax_sdpa.zig`:
 //!     `ops.has_fused_kernel`, `ops.use_split`, `ops.use_nax_split`, `ops.use_fallback`,
-//!     `ops.stockSdpaVisibleKeys`, `ops.stockSdpaChoice`, and `mlx_nax_sdpa.mlxSdpa2PassBlocks`.
+//!     `ops.stockSdpaChoice`, `mlx_nax_sdpa.stockVisibleKeys`, and `mlx_nax_sdpa.stockSdpa2PassBlocks`.
 //!     This module NEVER duplicates Layer-1 routing logic.
 //!   Layer 2 — This module maps `ops.StockSdpaChoice` to `float16`/`float32` launch parameters
 //!     (`planStockSdpaF16F32`) and dispatches through `op_contract`-validated Metal pipelines
@@ -127,7 +127,7 @@ pub fn planStockSdpaF16F32(
 
     const gqa: u32 = shape.H / shape.kvH;
     const arch_gen = info.gpuArchGen();
-    const arch_size = info.gpuArchSuffix();
+    const arch_size = mlx_nax_sdpa.stockArchChar(info);
 
     return switch (choice) {
         .unfused, .full_blocked_d512 => .unfused,
@@ -190,8 +190,7 @@ pub fn planStockSdpaF16F32(
         },
         .vector_2pass => blk_v2: {
             const csl = is_causal and shape.qL > 1;
-            const n_keys = ops.stockSdpaVisibleKeys(shape.kL, shape.qL, window_size, csl);
-            const blocks = mlx_nax_sdpa.mlxSdpa2PassBlocks(info, gqa, shape.qL, n_keys);
+            const blocks = mlx_nax_sdpa.stockSdpa2PassBlocks(mlx_nax_sdpa.stockArchChar(info), gqa, shape.qL, shape.kL, window_size, is_causal);
             const gqa_dims = (gqa == 8 and (shape.D == 64 or shape.D == 128)) or
                 ((gqa == 12 or gqa == 16) and shape.D == 128);
             const use_gqa_p1 = !has_arr_mask and !has_sinks and window_size <= 0 and
@@ -204,8 +203,7 @@ pub fn planStockSdpaF16F32(
         },
         .vector => blk_v1: {
             const csl = is_causal and shape.qL > 1;
-            const n_keys = ops.stockSdpaVisibleKeys(shape.kL, shape.qL, window_size, csl);
-            const blocks = mlx_nax_sdpa.mlxSdpa2PassBlocks(info, gqa, shape.qL, n_keys);
+            const blocks = mlx_nax_sdpa.stockSdpa2PassBlocks(mlx_nax_sdpa.stockArchChar(info), gqa, shape.qL, shape.kL, window_size, is_causal);
             break :blk_v1 .{ .vector_1pass = .{
                 .csl = csl,
                 .fallback_2pass_blocks = blocks,

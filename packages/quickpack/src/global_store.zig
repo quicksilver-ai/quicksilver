@@ -433,6 +433,12 @@ pub const GlobalStore = struct {
         return fsopen.cloneOrCopyTreeAt(self.allocator, tree_dir.fd, dst_dir_fd, self.clone_opts) catch |err| return mapFsErr(err);
     }
 
+    /// Returns true if `store/src/<prepared_sha256>/` exists and passes marker + full tree verification.
+    pub fn hasValidSrc(self: *const GlobalStore, prepared_sha256: *const [64]u8) Error!bool {
+        const marker = try self.verifyEntryAt(self.src_dir.fd, "src", .src, prepared_sha256, prepared_sha256);
+        return marker != null;
+    }
+
     /// Looks up `store/src/<prepared_sha256>/`, verifies its marker + full tree digest,
     /// and CoW-clones (or copies) its `tree/` into empty directory `dst_dir_fd`.
     pub fn tryCloneSrc(
@@ -1145,6 +1151,28 @@ test "error-path: GlobalStore.trySweepStaging" {
             _ = try GlobalStore.trySweepStaging(a, he);
         }
     }.runFn, .{home_env});
+    try std.testing.expect(runs >= 1);
+}
+
+test "error-path: GlobalStore.hasValidSrc" {
+    const qsgate = @import("qsgate");
+    const a0 = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a0);
+    defer a0.free(tmp_abs);
+    const home_path = try std.fmt.allocPrint(a0, "{s}/qpk-home", .{tmp_abs});
+    defer a0.free(home_path);
+    const home_env: runtime.HomeEnv = .{ .quickpack_home = home_path };
+    const absent: [64]u8 = "0000000000000000000000000000000000000000000000000000000000000000".*;
+    const runs = try qsgate.run(struct {
+        fn runFn(a: Allocator, he: runtime.HomeEnv, key: *const [64]u8) !void {
+            var gs = try GlobalStore.open(a, he, .shared);
+            defer gs.close();
+            _ = try gs.hasValidSrc(key);
+        }
+    }.runFn, .{ home_env, &absent });
     try std.testing.expect(runs >= 1);
 }
 

@@ -9211,6 +9211,9 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
             count += 1;
             return .{ .raw = @ptrFromInt(0x400 + idx * 0x10), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = null };
         }
+        fn kernCompileFc(raw: *anyopaque, lang: qs.KernelLanguage, src: []const u8, fn_name_z: [:0]const u8, mode: qs.MathMode, _: *const qs.backend.FnConstants) qs.Error!qs.backend.CompiledKernel {
+            return kernCompile(raw, lang, src, fn_name_z, mode);
+        }
         fn evCreate(_: *anyopaque) qs.Error!*anyopaque {
             return @ptrFromInt(0x500);
         }
@@ -9266,7 +9269,7 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
             .kernelCompile = kernCompile,
-            .kernelCompileFc = null,
+            .kernelCompileFc = kernCompileFc,
             .kernelRelease = noop1,
             .eventCreate = evCreate,
             .eventRelease = noop1,
@@ -9449,6 +9452,9 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     for (expected_modes, 0..) |want, i| {
         try std.testing.expectEqual(want, Rec.entries[i].mode);
     }
+    // Site 6 isolation (#1345): native ops.sdpa keeps qs_dense_sdpa_mlx_bf16; mlx_abi.sdpa compiles vendored sdpa_vector.
+    try std.testing.expectEqualStrings("qs_dense_sdpa_mlx_bf16", Rec.entries[10].name);
+    try std.testing.expectEqualStrings("sdpa_vector_bfloat16_t_64_64", Rec.entries[11].name);
 }
 
 test "flush_policy: defaults, validate boundaries, withDecodeOverride, limitFor, and shouldFlush" {
@@ -14126,11 +14132,11 @@ test "mlx_sdpa_stock (#1345 PR 2): single-owner ops.stockSdpaChoice + planStockS
     const stock = qs.mlx_sdpa_stock;
     const Plan = stock.StockSdpaF16F32Plan;
 
-    // 1. visible_keys (`scaled_dot_product_attention.cpp:694-700`, owned by `ops.stockSdpaVisibleKeys`)
-    try std.testing.expectEqual(@as(u32, 4096), qs.ops.stockSdpaVisibleKeys(4096, 1, -1, false));
-    try std.testing.expectEqual(@as(u32, 512), qs.ops.stockSdpaVisibleKeys(4096, 1, 256, false));
-    try std.testing.expectEqual(@as(u32, 259), qs.ops.stockSdpaVisibleKeys(4096, 4, 256, true));
-    try std.testing.expectEqual(@as(u32, 515), qs.ops.stockSdpaVisibleKeys(4096, 4, 256, false));
+    // 1. visible_keys (`scaled_dot_product_attention.cpp:712-718`, owned by `mlx_nax_sdpa.stockVisibleKeys`)
+    try std.testing.expectEqual(@as(u32, 4096), qs.mlx_nax_sdpa.stockVisibleKeys(4096, 1, -1, false));
+    try std.testing.expectEqual(@as(u32, 512), qs.mlx_nax_sdpa.stockVisibleKeys(4096, 1, 256, false));
+    try std.testing.expectEqual(@as(u32, 259), qs.mlx_nax_sdpa.stockVisibleKeys(4096, 4, 256, true));
+    try std.testing.expectEqual(@as(u32, 515), qs.mlx_nax_sdpa.stockVisibleKeys(4096, 4, 256, false));
 
     const m5_max = sdpaTestDeviceInfo("Apple M5 Max", "applegpu_g17s", true);
     const m4_max = sdpaTestDeviceInfo("Apple M4 Max", "applegpu_g16s", false);

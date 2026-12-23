@@ -380,6 +380,113 @@ fn getGroupOpsSdpaPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u
     return cache.getOrCompileBundle(dev, groupOpsSdpaBundle(fn_name_z, caller));
 }
 
+fn getStockSdpaVectorBf16Pso(
+    dev: Device,
+    cache: *PipelineCache,
+    fn_name_z: [:0]const u8,
+    caller: MathCaller,
+    fc: *const device.FnConstants,
+) Error!Pipeline {
+    const mm = types.resolvePrimaryMode(caller, unitPrimaryMathMode(.kg_ops_sdpa_vector_bf16));
+    return cache.getOrCompileStaticFc(dev, .msl, metal_units.get(.kg_ops_sdpa_vector_bf16).source, fn_name_z, mm, fc);
+}
+
+const STOCK_SDPA_VECTOR_1PASS_BF16_KERNELS = [_][:0]const u8{
+    "sdpa_vector_bfloat16_t_64_64",
+    "sdpa_vector_bfloat16_t_96_96",
+    "sdpa_vector_bfloat16_t_128_128",
+    "sdpa_vector_bfloat16_t_256_256",
+};
+
+const STOCK_SDPA_VECTOR_2PASS_BF16_KERNELS = [_][:0]const u8{
+    "sdpa_vector_2pass_1_bfloat16_t_64_64",
+    "sdpa_vector_2pass_1_bfloat16_t_96_96",
+    "sdpa_vector_2pass_1_bfloat16_t_128_128",
+    "sdpa_vector_2pass_1_bfloat16_t_256_256",
+    "sdpa_vector_2pass_1_bfloat16_t_256_256_tk1",
+    "sdpa_vector_2pass_1_gqa_8_bfloat16_t_64_64",
+    "sdpa_vector_2pass_1_gqa_8_bfloat16_t_128_128",
+    "sdpa_vector_2pass_1_gqa_12_bfloat16_t_128_128",
+    "sdpa_vector_2pass_1_gqa_16_bfloat16_t_128_128",
+    "sdpa_vector_2pass_2_bfloat16_t_64",
+    "sdpa_vector_2pass_2_bfloat16_t_96",
+    "sdpa_vector_2pass_2_bfloat16_t_128",
+    "sdpa_vector_2pass_2_bfloat16_t_256",
+};
+
+fn stockSdpaVector1PassNameBf16(D: u32) ?[:0]const u8 {
+    return switch (D) {
+        64 => "sdpa_vector_bfloat16_t_64_64",
+        96 => "sdpa_vector_bfloat16_t_96_96",
+        128 => "sdpa_vector_bfloat16_t_128_128",
+        256 => "sdpa_vector_bfloat16_t_256_256",
+        else => null,
+    };
+}
+
+fn stockSdpaVector2Pass1NameBf16(D: u32) ?[:0]const u8 {
+    return switch (D) {
+        64 => "sdpa_vector_2pass_1_bfloat16_t_64_64",
+        96 => "sdpa_vector_2pass_1_bfloat16_t_96_96",
+        128 => "sdpa_vector_2pass_1_bfloat16_t_128_128",
+        256 => "sdpa_vector_2pass_1_bfloat16_t_256_256",
+        else => null,
+    };
+}
+
+fn stockSdpaVector2Pass1GqaNameBf16(gqa: u32, D: u32) ?[:0]const u8 {
+    return switch (gqa) {
+        8 => switch (D) {
+            64 => "sdpa_vector_2pass_1_gqa_8_bfloat16_t_64_64",
+            128 => "sdpa_vector_2pass_1_gqa_8_bfloat16_t_128_128",
+            else => null,
+        },
+        12 => if (D == 128) "sdpa_vector_2pass_1_gqa_12_bfloat16_t_128_128" else null,
+        16 => if (D == 128) "sdpa_vector_2pass_1_gqa_16_bfloat16_t_128_128" else null,
+        else => null,
+    };
+}
+
+fn stockSdpaVector2Pass2NameBf16(D: u32) ?[:0]const u8 {
+    return switch (D) {
+        64 => "sdpa_vector_2pass_2_bfloat16_t_64",
+        96 => "sdpa_vector_2pass_2_bfloat16_t_96",
+        128 => "sdpa_vector_2pass_2_bfloat16_t_128",
+        256 => "sdpa_vector_2pass_2_bfloat16_t_256",
+        else => null,
+    };
+}
+
+fn stockSdpaVectorKvStridesOk(d: op_contract.SdpaDims, dims: SdpaValidatedDims) bool {
+    if (d.B == 1) return true;
+    const hkv_u64: u64 = d.HKV;
+    const k_expected = std.math.mul(u64, hkv_u64, dims.k_sh) catch return false;
+    const v_expected = std.math.mul(u64, hkv_u64, dims.v_sh) catch return false;
+    return dims.k_sb == k_expected and dims.v_sb == v_expected;
+}
+
+/// 1:1 port of Stock MLX 0.33.0 vector attention shape gate (`scaled_dot_product_attention.cpp:1300-1312, 1950`):
+/// `sdpa_vector` / `sdpa_vector_2pass` only run when `SQ <= 8`, `SQ <= SK`, and `SQ * gqa <= 32`.
+pub fn stockSdpaVectorShapeOk(HQ: u32, HKV: u32, SQ: u32, SK: u32) bool {
+    if (HKV == 0 or (HQ % HKV) != 0) return false;
+    if (SQ == 0 or SQ > 8 or SQ > SK) return false;
+    return @as(u64, HQ / HKV) * @as(u64, SQ) <= 32;
+}
+
+fn canUseStockSdpaVectorUnmasked(
+    d: op_contract.SdpaDims,
+    dims: SdpaValidatedDims,
+    is_causal: bool,
+    causal_offset: u32,
+) bool {
+    if (!stockSdpaVectorShapeOk(d.HQ, d.HKV, d.SQ, d.SK)) return false;
+    if (stockSdpaVector1PassNameBf16(d.D) == null) return false;
+    if (!stockSdpaVectorKvStridesOk(d, dims)) return false;
+    if (is_causal and causal_offset != d.SK - d.SQ) return false;
+    if (d.SK > std.math.maxInt(i32) or d.HQ > std.math.maxInt(i32)) return false;
+    return true;
+}
+
 /// Site 2 (#520 MM-2b): compiles `qs_nax_ops` in its declared `primaryMode` (`.mlx_safe`,
 /// M5 Max ABBA: `ops_nax_bf16_m32_k8k` 0.996x) for native callers and `.mlx_stock` for `mlx_abi`.
 pub fn naxOpBundle(fn_name_z: [:0]const u8, order: MathOrder, caller: MathCaller) KernelBundle {
@@ -5524,6 +5631,46 @@ fn dispatchDenseSdpaKernel(
     const d = dims.sdpa;
     if (d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0) return;
 
+    if (caller == .mlx_abi and canUseStockSdpaVectorUnmasked(d, dims, is_causal, causal_offset)) {
+        const fn_name_z = stockSdpaVector1PassNameBf16(d.D).?;
+        var fc: device.FnConstants = .{};
+        fc.putBool(20, false) catch unreachable; // has_mask
+        fc.putBool(21, false) catch unreachable; // query_transposed
+        // Stock MLX `scaled_dot_product_attention.cpp:2017`: `bool csl = do_causal_ && q.shape(2) > 1;`
+        // Single-token decode clears `do_causal` so the unrolled TK=4 loop drops per-key causal branches.
+        fc.putBool(22, is_causal and d.SQ > 1) catch unreachable; // do_causal
+        fc.putBool(23, false) catch unreachable; // bool_mask
+        fc.putBool(24, false) catch unreachable; // float_mask
+        fc.putBool(25, false) catch unreachable; // has_sinks
+        fc.putInt32(27, -1) catch unreachable; // window_size
+
+        const pso = try getStockSdpaVectorBf16Pso(dev, cache, fn_name_z, caller, &fc);
+        const tg_total = try mlxRequiredThreadgroupThreads(pso, SDPA_MLX_THREADS);
+        _ = tg_total;
+        const gqa_i32: i32 = @intCast(d.HQ / d.HKV);
+        const sk_i32: i32 = @intCast(d.SK);
+        const k_sh_u64: u64 = dims.k_sh;
+        const k_ss_u64: u64 = dims.k_ss;
+        const v_sh_u64: u64 = dims.v_sh;
+        const v_ss_u64: u64 = dims.v_ss;
+        const bh: u32 = std.math.mul(u32, d.B, d.HQ) catch return Error.InvalidShape;
+
+        try enc.bindPipeline(ticket, pso);
+        try enc.setTensorReadOnly(q, 0);
+        try enc.setTensorReadOnly(k, 1);
+        try enc.setTensorReadOnly(v, 2);
+        try enc.setTensor(out, 3);
+        try enc.setValue(i32, &gqa_i32, 4);
+        try enc.setValue(i32, &sk_i32, 5);
+        try enc.setValue(u64, &k_sh_u64, 6);
+        try enc.setValue(u64, &k_ss_u64, 7);
+        try enc.setValue(u64, &v_sh_u64, 8);
+        try enc.setValue(u64, &v_ss_u64, 9);
+        try enc.setValue(f32, &scale, 10);
+        try enc.launchThreadgroups(ticket, .{ bh, d.SQ, 1 }, .{ 32, 32, 1 });
+        return;
+    }
+
     const params: QsSdpaParams = .{
         .B = d.B,
         .HQ = d.HQ,
@@ -5754,10 +5901,10 @@ pub const dense_sdpa_mlx_2pass_bf16_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal = &.{
+        .metal = &(.{
             "qs_dense_sdpa_mlx_2pass_1_bf16",
             "qs_dense_sdpa_mlx_2pass_2_bf16",
-        },
+        } ++ STOCK_SDPA_VECTOR_2PASS_BF16_KERNELS),
     }),
     .dims = denseSdpa2PassDims,
 };
@@ -5782,6 +5929,110 @@ fn dispatchDenseSdpa2PassMetal(
     const d = val.dims.base.sdpa;
     if (d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0) return;
 
+    const ticket = val.ticket();
+    const gqa: u32 = d.HQ / d.HKV;
+    const blocks: u32 = val.dims.blocks;
+    const gqa_sq: u64 = @as(u64, gqa) * @as(u64, d.SQ);
+
+    if (caller == .mlx_abi and
+        canUseStockSdpaVectorUnmasked(d, val.dims.base, is_causal, causal_offset) and
+        (blocks % 32) == 0 and
+        blocks <= std.math.maxInt(i32) and
+        gqa_sq <= 32)
+    {
+        const sk_i32: i32 = @intCast(d.SK);
+        const blocks_i32: i32 = @intCast(blocks);
+        const k_sh_u64: u64 = val.dims.base.k_sh;
+        const k_ss_u64: u64 = val.dims.base.k_ss;
+        const v_sh_u64: u64 = val.dims.base.v_sh;
+        const v_ss_u64: u64 = val.dims.base.v_ss;
+        const bh: u32 = std.math.mul(u32, d.B, d.HQ) catch return Error.InvalidShape;
+        const p2_name = stockSdpaVector2Pass2NameBf16(d.D).?;
+
+        // Stock MLX `sdpa_vector_2pass_1_gqa`: single-token unmasked/no-sinks/no-window decode
+        // with SK >= 8192 and (G == 8 && D in {64, 128}) || (G in {12, 16} && D == 128).
+        const use_gqa_p1 = (d.SQ == 1 and d.SK >= 8192 and stockSdpaVector2Pass1GqaNameBf16(gqa, d.D) != null);
+        if (use_gqa_p1) {
+            const gqa_name = stockSdpaVector2Pass1GqaNameBf16(gqa, d.D).?;
+            const pso1 = try getStockSdpaVectorBf16Pso(dev, cache, gqa_name, caller, &.none);
+            const pso2 = try getStockSdpaVectorBf16Pso(dev, cache, p2_name, caller, &.none);
+            _ = try mlxRequiredThreadgroupThreads(pso2, SDPA_MLX_THREADS);
+
+            try enc.bindPipeline(ticket, pso1);
+            try enc.setTensorReadOnly(q, 0);
+            try enc.setTensorReadOnly(k, 1);
+            try enc.setTensorReadOnly(v, 2);
+            try enc.setTensor(partial_o, 3);
+            try enc.setTensor(partial_l, 4); // sums
+            try enc.setTensor(partial_m, 5); // maxs
+            try enc.setValue(i32, &sk_i32, 7);
+            try enc.setValue(u64, &k_sh_u64, 8);
+            try enc.setValue(u64, &k_ss_u64, 9);
+            try enc.setValue(u64, &v_sh_u64, 10);
+            try enc.setValue(u64, &v_ss_u64, 11);
+            try enc.setValue(f32, &scale, 12);
+            try enc.launchThreadgroups(ticket, .{ d.HKV, d.B, blocks }, .{ 32, gqa, 1 });
+            if (enc.recorder == null) enc.memoryBarrierBuffers();
+
+            try enc.bindPipeline(ticket, pso2);
+            try enc.setTensorReadOnly(partial_o, 0);
+            try enc.setTensorReadOnly(partial_l, 1); // sums
+            try enc.setTensorReadOnly(partial_m, 2); // maxs
+            try enc.setTensor(out, 3);
+            try enc.setValue(i32, &blocks_i32, 4);
+            try enc.launchThreadgroups(ticket, .{ bh, d.SQ, 1 }, .{ 32, 32, 1 });
+            return;
+        }
+
+        var fc: device.FnConstants = .{};
+        fc.putBool(20, false) catch unreachable; // has_mask
+        fc.putBool(21, false) catch unreachable; // query_transposed
+        // Stock MLX `scaled_dot_product_attention.cpp:2017`: `bool csl = do_causal_ && q.shape(2) > 1;`
+        // Single-token decode clears `do_causal` so the unrolled TK=4 loop drops per-key causal branches.
+        fc.putBool(22, is_causal and d.SQ > 1) catch unreachable; // do_causal
+        fc.putBool(23, false) catch unreachable; // bool_mask
+        fc.putBool(24, false) catch unreachable; // float_mask
+        fc.putBool(25, false) catch unreachable; // has_sinks
+        fc.putInt32(26, blocks_i32) catch unreachable; // blocks
+        fc.putInt32(27, -1) catch unreachable; // window_size
+
+        const req_threads: u32 = @intCast(32 * gqa_sq);
+        const p1_name = stockSdpaVector2Pass1NameBf16(d.D).?;
+        var pso1 = try getStockSdpaVectorBf16Pso(dev, cache, p1_name, caller, &fc);
+        if (d.D == 256 and req_threads > pso1.max_tg_threads) {
+            pso1 = try getStockSdpaVectorBf16Pso(dev, cache, "sdpa_vector_2pass_1_bfloat16_t_256_256_tk1", caller, &fc);
+        }
+        if (req_threads <= pso1.max_tg_threads) {
+            const pso2 = try getStockSdpaVectorBf16Pso(dev, cache, p2_name, caller, &.none);
+            _ = try mlxRequiredThreadgroupThreads(pso2, SDPA_MLX_THREADS);
+
+            try enc.bindPipeline(ticket, pso1);
+            try enc.setTensorReadOnly(q, 0);
+            try enc.setTensorReadOnly(k, 1);
+            try enc.setTensorReadOnly(v, 2);
+            try enc.setTensor(partial_o, 3);
+            try enc.setTensor(partial_l, 4); // sums
+            try enc.setTensor(partial_m, 5); // maxs
+            try enc.setValue(i32, &sk_i32, 7);
+            try enc.setValue(u64, &k_sh_u64, 8);
+            try enc.setValue(u64, &k_ss_u64, 9);
+            try enc.setValue(u64, &v_sh_u64, 10);
+            try enc.setValue(u64, &v_ss_u64, 11);
+            try enc.setValue(f32, &scale, 12);
+            try enc.launchThreadgroups(ticket, .{ d.HKV, d.B, blocks }, .{ 32, gqa, d.SQ });
+            if (enc.recorder == null) enc.memoryBarrierBuffers();
+
+            try enc.bindPipeline(ticket, pso2);
+            try enc.setTensorReadOnly(partial_o, 0);
+            try enc.setTensorReadOnly(partial_l, 1); // sums
+            try enc.setTensorReadOnly(partial_m, 2); // maxs
+            try enc.setTensor(out, 3);
+            try enc.setValue(i32, &blocks_i32, 4);
+            try enc.launchThreadgroups(ticket, .{ bh, d.SQ, 1 }, .{ 32, 32, 1 });
+            return;
+        }
+    }
+
     const params: QsSdpaParams = .{
         .B = d.B,
         .HQ = d.HQ,
@@ -5801,7 +6052,6 @@ fn dispatchDenseSdpa2PassMetal(
         .v_ss = val.dims.base.v_ss,
     };
 
-    const ticket = val.ticket();
     const pso1 = try getGroupOpsSdpaPso(dev, cache, "qs_dense_sdpa_mlx_2pass_1_bf16", caller);
     try enc.bindPipeline(ticket, pso1);
     try enc.setTensorReadOnly(q, 0);
@@ -6192,7 +6442,7 @@ pub const sdpa_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal_decode = &.{"qs_dense_sdpa_mlx_bf16"},
+        .metal_decode = &(.{"qs_dense_sdpa_mlx_bf16"} ++ STOCK_SDPA_VECTOR_1PASS_BF16_KERNELS),
         .metal_prefill_nax = &.{
             "qs_mlx_attn_nax_dsplit_bf16_d256",
             "qs_mlx_attn_nax_bf16_d128",
@@ -6567,15 +6817,6 @@ pub fn use_fallback(
     return query_head_dim == value_head_dim and query_head_dim == 192;
 }
 
-/// Upper bound on the number of keys one query reads (`scaled_dot_product_attention.cpp:694-700`).
-pub fn stockSdpaVisibleKeys(sk: u32, sq: u32, window_size: i32, csl: bool) u32 {
-    if (window_size <= 0) return sk;
-    const w: u64 = @intCast(window_size);
-    const span: u64 = if (csl) w else 2 * w;
-    const vis: u64 = span + @as(u64, sq) - 1;
-    return @intCast(@min(@as(u64, sk), vis));
-}
-
 /// Pure Stock MLX v0.33.0 kernel choice (`scaled_dot_product_attention.cpp:1674-1975`).
 /// Never inspects Quicksilver's vendored kernel set.
 pub fn stockSdpaChoice(
@@ -6615,9 +6856,8 @@ pub fn stockSdpaChoice(
         return if (use_nax_split(info, shape.D, shape.dtype, enable_tf32)) .split_nax else .split_metal;
     }
     if (shape.qL <= 8) {
-        const csl = do_causal and shape.qL > 1;
-        const n_keys = stockSdpaVisibleKeys(shape.kL, shape.qL, window_size, csl);
-        if (mlx_nax_sdpa.shouldUseMlxSdpa2Pass(info, shape.H, shape.kvH, n_keys)) {
+        const devc = mlx_nax_sdpa.stockArchChar(info);
+        if (mlx_nax_sdpa.stockShouldUseSdpa2Pass(devc, shape.H, shape.kvH, shape.qL, shape.kL, window_size, do_causal)) {
             return .vector_2pass;
         }
         return .vector;
@@ -6708,8 +6948,9 @@ pub fn sdpaMlxBf16Map(
     const choice = stockSdpaChoice(info, shape, has_mask, has_mask_arr, is_causal, false, -1, false, force_fused, false);
     if (info.backend != .metal and choice != .unfused) return null;
     const gqa_factor: u32 = HQ / HKV;
-    const vector_fallback: SdpaMlxBf16Kernel = if (mlx_nax_sdpa.shouldUseMlxSdpa2Pass(info, HQ, HKV, SK))
-        .{ .two_pass = mlx_nax_sdpa.mlxSdpa2PassBlocks(info, gqa_factor, SQ, SK) }
+    const devc = mlx_nax_sdpa.stockArchChar(info);
+    const vector_fallback: SdpaMlxBf16Kernel = if (mlx_nax_sdpa.stockShouldUseSdpa2Pass(devc, HQ, HKV, SQ, SK, -1, is_causal))
+        .{ .two_pass = mlx_nax_sdpa.stockSdpa2PassBlocks(devc, gqa_factor, SQ, SK, -1, is_causal) }
     else
         .vector;
     const split_fallback: SdpaMlxBf16Kernel = if (force_fused or @as(u64, SQ) * @as(u64, gqa_factor) <= 32)
@@ -6725,7 +6966,7 @@ pub fn sdpaMlxBf16Map(
             recordUnavailableSdpaChoice(.split_nax, split_fallback),
         .split_metal => recordUnavailableSdpaChoice(.split_metal, split_fallback),
         .vector_2pass => if (!has_mask_arr)
-            .{ .available = .{ .two_pass = mlx_nax_sdpa.mlxSdpa2PassBlocks(info, gqa_factor, SQ, SK) } }
+            .{ .available = .{ .two_pass = mlx_nax_sdpa.stockSdpa2PassBlocks(devc, gqa_factor, SQ, SK, -1, is_causal) } }
         else
             recordUnavailableSdpaChoice(.vector_2pass, null),
         .vector => if (!has_mask_arr)
@@ -6736,11 +6977,8 @@ pub fn sdpaMlxBf16Map(
             if (is_causal and !has_mask_arr and SQ > SK) {
                 break :blk_fn recordUnavailableSdpaChoice(.full_nax, .generic);
             }
-            if ((has_mask_arr or D == 96) and mlx_nax_sdpa.supportsFullNaxMlx(D)) {
+            if (mlx_nax_sdpa.supportsFullNaxMlx(D)) {
                 break :blk_fn .{ .available = .full_nax_stock };
-            }
-            if (mlx_nax_sdpa.supportsFullNax(D)) {
-                break :blk_fn .{ .available = .full_nax };
             }
             break :blk_fn recordUnavailableSdpaChoice(.full_nax, if (has_mask_arr) null else .generic);
         },
@@ -6933,8 +7171,11 @@ pub const sdpa_mlx_bf16_contract: op_contract.OpContract(
             "qs_mlx_sdpa_split_reduce_bf16_d128",
             "qs_mlx_sdpa_split_reduce_bf16_d64",
         },
-        .metal_two_pass = &.{ "qs_dense_sdpa_mlx_2pass_1_bf16", "qs_dense_sdpa_mlx_2pass_2_bf16" },
-        .metal_vector = &.{"qs_dense_sdpa_mlx_bf16"},
+        .metal_two_pass = &(.{
+            "qs_dense_sdpa_mlx_2pass_1_bf16",
+            "qs_dense_sdpa_mlx_2pass_2_bf16",
+        } ++ STOCK_SDPA_VECTOR_2PASS_BF16_KERNELS),
+        .metal_vector = &(.{"qs_dense_sdpa_mlx_bf16"} ++ STOCK_SDPA_VECTOR_1PASS_BF16_KERNELS),
         .metal_full_nax = &.{
             "qs_mlx_attn_nax_dsplit_bf16_d256",
             "qs_mlx_attn_nax_bf16_d128",
