@@ -449,15 +449,24 @@ fn stockSdpaVectorKvStridesOk(d: op_contract.SdpaDims, dims: SdpaValidatedDims) 
     return dims.k_sb == k_expected and dims.v_sb == v_expected;
 }
 
+/// 1:1 port of Stock MLX 0.33.0 vector attention shape gate (`scaled_dot_product_attention.cpp:1300-1312, 1950`):
+/// `sdpa_vector` / `sdpa_vector_2pass` only run when `SQ <= 8`, `SQ <= SK`, and `SQ * gqa <= 32`.
+pub fn stockSdpaVectorShapeOk(HQ: u32, HKV: u32, SQ: u32, SK: u32) bool {
+    if (HKV == 0 or (HQ % HKV) != 0) return false;
+    if (SQ == 0 or SQ > 8 or SQ > SK) return false;
+    return @as(u64, HQ / HKV) * @as(u64, SQ) <= 32;
+}
+
 fn canUseStockSdpaVectorUnmasked(
     d: op_contract.SdpaDims,
     dims: SdpaValidatedDims,
     is_causal: bool,
     causal_offset: u32,
 ) bool {
+    if (!stockSdpaVectorShapeOk(d.HQ, d.HKV, d.SQ, d.SK)) return false;
     if (stockSdpaVector1PassNameBf16(d.D) == null) return false;
     if (!stockSdpaVectorKvStridesOk(d, dims)) return false;
-    if (is_causal and (d.SK < d.SQ or causal_offset != d.SK - d.SQ)) return false;
+    if (is_causal and causal_offset != d.SK - d.SQ) return false;
     if (d.SK > std.math.maxInt(i32) or d.HQ > std.math.maxInt(i32)) return false;
     return true;
 }
@@ -471,9 +480,8 @@ pub fn supportsStockSdpaVectorBf16(D: u32) bool {
 /// for single-pass (`sdpa_vector`). Delegates strictly to Stock MLX's ported 2-pass rules
 /// (`scaled_dot_product_attention.cpp:712-718, 862-897, 2017-2023`).
 pub fn sdpaVectorMasked2PassBlocks(info: device.DeviceInfo, HQ: u32, HKV: u32, SQ: u32, SK: u32, window_size: i32, is_causal: bool) ?u32 {
-    if (HKV == 0 or (HQ % HKV) != 0) return null;
+    if (!stockSdpaVectorShapeOk(HQ, HKV, SQ, SK)) return null;
     const gqa_factor: u32 = HQ / HKV;
-    if (SQ > 8 or @as(u64, gqa_factor) * @as(u64, SQ) > 32) return null;
     const devc = mlx_nax_sdpa.stockArchChar(info);
     if (!mlx_nax_sdpa.stockShouldUseSdpa2Pass(devc, HQ, HKV, SQ, SK, window_size, is_causal)) return null;
     return mlx_nax_sdpa.stockSdpa2PassBlocks(devc, gqa_factor, SQ, SK, window_size, is_causal);
@@ -5611,7 +5619,7 @@ pub const dense_sdpa_bf16_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal = &(.{"qs_dense_sdpa_mlx_bf16"} ++ STOCK_SDPA_VECTOR_1PASS_BF16_KERNELS),
+        .metal = &.{"qs_dense_sdpa_mlx_bf16"},
     }),
     .dims = denseSdpaDims,
 };
@@ -5634,7 +5642,7 @@ fn dispatchDenseSdpaKernel(
     const d = dims.sdpa;
     if (d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0) return;
 
-    if (canUseStockSdpaVectorUnmasked(d, dims, is_causal, causal_offset)) {
+    if (caller == .mlx_abi and canUseStockSdpaVectorUnmasked(d, dims, is_causal, causal_offset)) {
         const fn_name_z = stockSdpaVector1PassNameBf16(d.D).?;
         var fc: device.FnConstants = .{};
         fc.putBool(20, false) catch unreachable; // has_mask
@@ -5937,7 +5945,8 @@ fn dispatchDenseSdpa2PassMetal(
     const blocks: u32 = val.dims.blocks;
     const gqa_sq: u64 = @as(u64, gqa) * @as(u64, d.SQ);
 
-    if (canUseStockSdpaVectorUnmasked(d, val.dims.base, is_causal, causal_offset) and
+    if (caller == .mlx_abi and
+        canUseStockSdpaVectorUnmasked(d, val.dims.base, is_causal, causal_offset) and
         (blocks % 32) == 0 and
         blocks <= std.math.maxInt(i32) and
         gqa_sq <= 32)
@@ -6226,9 +6235,8 @@ pub const flash_sdpa_prefill_bf16_contract: op_contract.OpContract(
     .kernels = .init(.{
         .metal_nax = &.{
             "qs_mlx_attn_nax_dsplit_bf16_d256",
-            "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_bv256_wm4_wn2_maskbfloat16",
-            "steel_attention_bfloat16_bq64_bk32_bd128_bv128_wm4_wn1_maskbfloat16",
-            "steel_attention_bfloat16_bq64_bk32_bd64_bv64_wm4_wn1_maskbfloat16",
+            "qs_mlx_attn_nax_bf16_d128",
+            "qs_mlx_attn_nax_bf16_d64",
         },
         .metal_portable = &.{"qs_flash_sdpa_prefill_portable_bf16"},
     }),
@@ -6448,6 +6456,8 @@ pub const sdpa_contract: op_contract.OpContract(
         .metal_decode = &(.{"qs_dense_sdpa_mlx_bf16"} ++ STOCK_SDPA_VECTOR_1PASS_BF16_KERNELS),
         .metal_prefill_nax = &.{
             "qs_mlx_attn_nax_dsplit_bf16_d256",
+            "qs_mlx_attn_nax_bf16_d128",
+            "qs_mlx_attn_nax_bf16_d64",
             "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_bv256_wm4_wn2_maskbfloat16",
             "steel_attention_bfloat16_bq64_bk32_bd128_bv128_wm4_wn1_maskbfloat16",
             "steel_attention_bfloat16_bq64_bk32_bd64_bv64_wm4_wn1_maskbfloat16",
@@ -6570,6 +6580,47 @@ pub const SdpaMlxBf16Kernel = union(enum) {
     generic,
 };
 
+/// Single owner of Stock MLX 0.33.0 BF16 unfused fallback (`scaled_dot_product_attention.cpp:1215-1315, 1785-1865`),
+/// shared by `sdpaMlxBf16Kernel` and the sinks/windowed `mlx_fast_scaled_dot_product_attention_window` path.
+pub fn stockSdpaNeedsUnfusedBf16(
+    info: device.DeviceInfo,
+    B: u32,
+    HQ: u32,
+    HKV: u32,
+    SQ: u32,
+    SK: u32,
+    D: u32,
+    is_causal: bool,
+    has_mask_arr: bool,
+    has_sinks: bool,
+    window_size: i32,
+    force_fused: bool,
+) bool {
+    if (force_fused) return false;
+    if (B == 0 or HQ == 0 or HKV == 0 or SQ == 0 or SK == 0 or D == 0 or (HQ % HKV) != 0) return false;
+
+    const bh: u64 = @as(u64, B) * @as(u64, HQ);
+    const sq_sk: u64 = @as(u64, SQ) * @as(u64, SK);
+    const scores_elems_fits = blk: {
+        const total = std.math.mul(u64, bh, sq_sk) catch break :blk false;
+        break :blk total <= std.math.maxInt(u32);
+    };
+    if (!scores_elems_fits) return false;
+
+    const gqa_factor: u32 = HQ / HKV;
+    const use_split_nax = !has_mask_arr and !has_sinks and window_size <= 0 and
+        mlx_nax_sdpa.shouldUseSplitNaxForInfo(info, HQ, HKV, SQ, SK, D);
+
+    const causal_sq_gt_sk = (is_causal and !has_mask_arr and SQ > SK);
+    const window_sq_gt_sk = (window_size > 0 and SQ > SK);
+    const mlx_full_nax_allowed = info.supportsNax() and !has_mask_arr and
+        is_causal and !causal_sq_gt_sk and !window_sq_gt_sk and
+        (SQ >= 1024 or (SQ >= 512 and bh >= 8));
+    const mlx_unfused_full = (SQ > 8 and (causal_sq_gt_sk or window_sq_gt_sk or D == 192 or (D == 256 and !mlx_full_nax_allowed)));
+    const mlx_unfused_vec = (SQ <= 8 and !use_split_nax and (@as(u64, SQ) * @as(u64, gqa_factor) > 32 or SQ > SK or D == 192));
+    return mlx_unfused_full or mlx_unfused_vec;
+}
+
 /// Single owner of bf16 `mlx_fast_scaled_dot_product_attention` kernel choice (non-windowed, no sinks).
 /// Returns `.unfused` when Stock MLX's unfused fallback applies (owned once by `mlx.zig`), or `null`
 /// when the shape is empty/invalid or when `has_mask_arr` requires the general masked path.
@@ -6590,27 +6641,8 @@ pub fn sdpaMlxBf16Kernel(
     const gqa_factor: u32 = HQ / HKV;
     const use_split_nax = !has_mask_arr and mlx_nax_sdpa.shouldUseSplitNaxForInfo(info, HQ, HKV, SQ, SK, D);
 
-    // Stock MLX `scaled_dot_product_attention.cpp:1233-1271,1736-1776` unfused fallback
-    // (applies to BOTH unmasked/causal AND array-masked BF16 SDPA when `!force_fused` and `!has_sinks`):
-    // 1) `SQ > 8`: causal with `SQ > SK`, `D == 192`, or `D == 256` when NOT covered by unmasked causal NAX dsplit
-    //    (`SQ >= 1024` or `SQ >= 512 && B*HQ >= 8` with `SQ <= SK` and `!has_mask_arr`).
-    // 2) `SQ <= 8` when `!use_split_nax` and (`SQ * gqa_factor > 32` or `SQ > SK` or `D == 192`).
-    if (!force_fused) {
-        const bh: u64 = @as(u64, B) * @as(u64, HQ);
-        const sq_sk: u64 = @as(u64, SQ) * @as(u64, SK);
-        const scores_elems_fits = blk: {
-            const total = std.math.mul(u64, bh, sq_sk) catch break :blk false;
-            break :blk total <= std.math.maxInt(u32);
-        };
-        const causal_sq_gt_sk = (is_causal and SQ > SK);
-        const mlx_full_nax_allowed = info.supportsNax() and !has_mask_arr and
-            is_causal and !causal_sq_gt_sk and
-            (SQ >= 1024 or (SQ >= 512 and bh >= 8));
-        const mlx_unfused_full = (SQ > 8 and (causal_sq_gt_sk or D == 192 or (D == 256 and !mlx_full_nax_allowed)));
-        const mlx_unfused_vec = (SQ <= 8 and !use_split_nax and (@as(u64, SQ) * @as(u64, gqa_factor) > 32 or SQ > SK or D == 192));
-        if ((mlx_unfused_full or mlx_unfused_vec) and scores_elems_fits) {
-            return .unfused;
-        }
+    if (stockSdpaNeedsUnfusedBf16(info, B, HQ, HKV, SQ, SK, D, is_causal, has_mask_arr, false, -1, force_fused)) {
+        return .unfused;
     }
 
     if (has_mask_arr) return null;
@@ -6790,11 +6822,13 @@ pub const sdpa_mlx_bf16_contract: op_contract.OpContract(
         .metal_vector = &(.{"qs_dense_sdpa_mlx_bf16"} ++ STOCK_SDPA_VECTOR_1PASS_BF16_KERNELS),
         .metal_full_nax = &.{
             "qs_mlx_attn_nax_dsplit_bf16_d256",
+            "qs_mlx_attn_nax_bf16_d128",
+            "qs_mlx_attn_nax_bf16_d64",
             "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_bv256_wm4_wn2_maskbfloat16",
             "steel_attention_bfloat16_bq64_bk32_bd128_bv128_wm4_wn1_maskbfloat16",
             "steel_attention_bfloat16_bq64_bk32_bd64_bv64_wm4_wn1_maskbfloat16",
         },
-        .metal_generic = &(.{"qs_dense_sdpa_mlx_bf16"} ++ STOCK_SDPA_VECTOR_1PASS_BF16_KERNELS),
+        .metal_generic = &.{"qs_dense_sdpa_mlx_bf16"},
     }),
     .dims = sdpaMlxBf16Dims,
 };

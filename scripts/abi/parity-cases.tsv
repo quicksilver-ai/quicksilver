@@ -1950,3 +1950,6 @@ sdpa1345.mask_2p.fmask_sinks.bf16.d256	mlx_fast_scaled_dot_product_attention	sdp
 sdpa1345.window_1p.bf16.d128	mlx_fast_scaled_dot_product_attention	sdpa_window_vec	17	bfloat16	2x2x67x128	11,19,31
 sdpa1345.window_1p_vis.bf16.d128	mlx_fast_scaled_dot_product_attention	sdpa_window_vec	513	bfloat16	2x2x4099x128	13,23,37
 sdpa1345.window_2p.bf16.d128	mlx_fast_scaled_dot_product_attention	sdpa_window_vec	1500	bfloat16	2x2x4099x128	17,29,41
+sdpa1345.sinks_unfused.gqa8_sq6.bf16.d128	mlx_fast_scaled_dot_product_attention	sdpa_sinks_gqa	8061	bfloat16	1x1x64x128	11,19,31,37
+sdpa1345.sinks_unfused.sq_gt_sk.bf16.d128	mlx_fast_scaled_dot_product_attention	sdpa_sinks_gqa	2060	bfloat16	1x2x4x128	13,23,37,41
+sdpa1345.sinks_unfused.sq12.bf16.d256	mlx_fast_scaled_dot_product_attention	sdpa_sinks_gqa	2121	bfloat16	1x2x64x256	17,29,41,43

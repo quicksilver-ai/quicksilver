@@ -318,7 +318,7 @@ fn fullSdpaMlxNaxImpl(
     const h_i32 = std.math.cast(i32, dims.HQ) orelse return Error.InvalidShape;
     const gqa_i32: i32 = @intCast(dims.HQ / dims.HKV);
 
-    if (dims.D == 128 or dims.D == 64 or (dims.D == 256 and caller == .mlx_abi)) {
+    if (caller == .mlx_abi and (dims.D == 64 or dims.D == 128 or dims.D == 256)) {
         const params: SteelAttnParams = .{
             .B = b_i32,
             .H = h_i32,
@@ -401,10 +401,12 @@ fn fullSdpaMlxNaxImpl(
 
     const fn_name_z: [:0]const u8 = switch (dims.D) {
         256 => "qs_mlx_attn_nax_dsplit_bf16_d256",
+        128 => "qs_mlx_attn_nax_bf16_d128",
+        64 => "qs_mlx_attn_nax_bf16_d64",
         else => return Error.UnsupportedOperation,
     };
     const wm: u32 = 4;
-    const wn: u32 = 2;
+    const wn: u32 = if (dims.D == 256) 2 else 1;
 
     const pso = try getPso(dev, cache, fn_name_z, order, caller);
     try enc.bindPipeline(t, pso);
@@ -531,6 +533,8 @@ const full_sdpa_nax_args: std.enums.EnumArray(FullSdpaNaxArg, op_contract.ArgCon
 const full_sdpa_nax_kernels: std.enums.EnumArray(FullSdpaNaxRoute, []const [:0]const u8) = .init(.{
     .metal_nax = &.{
         "qs_mlx_attn_nax_dsplit_bf16_d256",
+        "qs_mlx_attn_nax_bf16_d128",
+        "qs_mlx_attn_nax_bf16_d64",
         "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_bv256_wm4_wn2_maskbfloat16",
         "steel_attention_bfloat16_bq64_bk32_bd128_bv128_wm4_wn1_maskbfloat16",
         "steel_attention_bfloat16_bq64_bk32_bd64_bv64_wm4_wn1_maskbfloat16",

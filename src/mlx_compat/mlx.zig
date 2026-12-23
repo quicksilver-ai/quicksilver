@@ -17293,9 +17293,8 @@ pub fn mlx_fast_rope_dynamic(
     return runRopeImpl(res, x, dims, traditional, base, scale, 0, offset, freqs);
 }
 
-/// Exact Stock MLX unfused SDPA fallback (`mlx/fast.cpp:835-926`) for `MathOrder.mlx`
-/// when `8 < SQ < 512 and D == 256` (`scaled_dot_product_attention.cpp:1765-1767`):
-/// `q_scaled = bfloat16(scale) * q -> scores = q_scaled @ k^T -> causal where(finfo(bf16).min) -> softmax(precise=true) -> @ v`.
+/// Exact Stock MLX unfused SDPA fallback (`mlx/fast.cpp:835-935`) for `MathOrder.mlx`:
+/// `q_scaled = bfloat16(scale) * q -> scores = q_scaled @ k^T -> causal/window/array mask -> sinks concat -> softmax(precise=true) -> nan/empty zero -> slice sinks -> @ v`.
 fn runUnfusedSdpaMlxBf16(
     res: *mlx_array,
     qb: *ArrayBox,
@@ -17303,7 +17302,9 @@ fn runUnfusedSdpaMlxBf16(
     vb: *ArrayBox,
     scale: f32,
     is_causal: bool,
+    window_size: i32,
     mask_box_opt: ?*ArrayBox,
+    sinks_box_opt: ?*ArrayBox,
 ) c_int {
     const s = mlx_default_gpu_stream_new();
     const B: c_int = @intCast(qb.meta().shape[0]);
@@ -17313,6 +17314,7 @@ fn runUnfusedSdpaMlxBf16(
     const HKV: c_int = @intCast(kb.meta().shape[1]);
     const SK: c_int = @intCast(kb.meta().shape[2]);
     const n_repeats: c_int = @divExact(HQ, HKV);
+    const has_sinks = sinks_box_opt != null;
 
     const scale_bf16: u16 = ext.types.f32ToBf16(scale);
     const empty_shape = [_]c_int{};
@@ -17349,74 +17351,199 @@ fn runUnfusedSdpaMlxBf16(
     defer _ = mlx_array_free(scores);
     if (mlx_matmul(&scores, q_work, k_t, s) != 0) return -1;
 
-    if (is_causal) {
-        const offset_i64: i64 = @as(i64, SK) - @as(i64, SQ);
-        var q_idx_1d = mlx_array_new();
-        defer _ = mlx_array_free(q_idx_1d);
-        if (mlx_arange(&q_idx_1d, @floatFromInt(offset_i64), @floatFromInt(offset_i64 + @as(i64, SQ)), 1.0, .int32, s) != 0) return -1;
+    // IEEE-754 bfloat16 lowest finite value (`finfo(bfloat16).min`, bits 0xFF7F) and zero (0x0000).
+    const bf16_min_bits: u16 = 0xFF7F;
+    const min_arr = mlx_array_new_data(@ptrCast(&bf16_min_bits), &empty_shape, 0, .bfloat16);
+    if (min_arr.ctx == null) return -1;
+    defer _ = mlx_array_free(min_arr);
 
-        var k_idx_1d = mlx_array_new();
-        defer _ = mlx_array_free(k_idx_1d);
-        if (mlx_arange(&k_idx_1d, 0.0, @floatFromInt(SK), 1.0, .int32, s) != 0) return -1;
+    var has_visible_key = mlx_array_new();
+    var have_visible_key = false;
+    defer _ = mlx_array_free(has_visible_key);
 
-        var q_idx = mlx_array_new();
-        defer _ = mlx_array_free(q_idx);
-        if (mlx_expand_dims(&q_idx, q_idx_1d, 1, s) != 0) return -1;
-
-        var k_idx = mlx_array_new();
-        defer _ = mlx_array_free(k_idx);
-        if (mlx_expand_dims(&k_idx, k_idx_1d, 0, s) != 0) return -1;
-
+    if (is_causal or window_size > 0 or mask_box_opt != null) {
         var mask = mlx_array_new();
         defer _ = mlx_array_free(mask);
-        if (mlx_greater_equal(&mask, q_idx, k_idx, s) != 0) return -1;
+        var mask_is_bool = false;
 
-        // IEEE-754 bfloat16 lowest finite value (`finfo(bfloat16).min`, bits 0xFF7F).
-        const bf16_min_bits: u16 = 0xFF7F;
-        const min_arr = mlx_array_new_data(@ptrCast(&bf16_min_bits), &empty_shape, 0, .bfloat16);
-        if (min_arr.ctx == null) return -1;
-        defer _ = mlx_array_free(min_arr);
+        if (is_causal or window_size > 0) {
+            const offset_i64: i64 = @as(i64, SK) - @as(i64, SQ);
+            var q_idx_1d = mlx_array_new();
+            defer _ = mlx_array_free(q_idx_1d);
+            if (mlx_arange(&q_idx_1d, @floatFromInt(offset_i64), @floatFromInt(offset_i64 + @as(i64, SQ)), 1.0, .int32, s) != 0) return -1;
 
-        var masked = mlx_array_new();
-        defer _ = mlx_array_free(masked);
-        if (mlx_where(&masked, mask, scores, min_arr, s) != 0) return -1;
-        if (mlx_array_set(&scores, masked) != 0) return -1;
-    } else if (mask_box_opt) |mb| {
-        var mask_work = mlx_array_new();
-        defer _ = mlx_array_free(mask_work);
-        if (n_repeats > 1 and mb.meta().ndim == 4) {
-            if (mb.meta().shape[1] == 1) {
-                if (mlx_expand_dims(&mask_work, arrFromBox(mb), 2, s) != 0) return -1;
+            var k_idx_1d = mlx_array_new();
+            defer _ = mlx_array_free(k_idx_1d);
+            if (mlx_arange(&k_idx_1d, 0.0, @floatFromInt(SK), 1.0, .int32, s) != 0) return -1;
+
+            var q_idx = mlx_array_new();
+            defer _ = mlx_array_free(q_idx);
+            if (mlx_expand_dims(&q_idx, q_idx_1d, 1, s) != 0) return -1;
+
+            var k_idx = mlx_array_new();
+            defer _ = mlx_array_free(k_idx);
+            if (mlx_expand_dims(&k_idx, k_idx_1d, 0, s) != 0) return -1;
+
+            if (window_size > 0) {
+                var diff = mlx_array_new();
+                defer _ = mlx_array_free(diff);
+                if (mlx_subtract(&diff, q_idx, k_idx, s) != 0) return -1;
+
+                var dist = mlx_array_new();
+                defer _ = mlx_array_free(dist);
+                if (mlx_abs(&dist, diff, s) != 0) return -1;
+
+                const win_i32: i32 = window_size;
+                const win_arr = mlx_array_new_data(@ptrCast(&win_i32), &empty_shape, 0, .int32);
+                if (win_arr.ctx == null) return -1;
+                defer _ = mlx_array_free(win_arr);
+
+                if (mlx_less(&mask, dist, win_arr, s) != 0) return -1;
+                if (is_causal) {
+                    var causal_mask = mlx_array_new();
+                    defer _ = mlx_array_free(causal_mask);
+                    if (mlx_greater_equal(&causal_mask, q_idx, k_idx, s) != 0) return -1;
+                    var combined = mlx_array_new();
+                    defer _ = mlx_array_free(combined);
+                    if (mlx_logical_and(&combined, mask, causal_mask, s) != 0) return -1;
+                    if (mlx_array_set(&mask, combined) != 0) return -1;
+                }
             } else {
-                const m_5d = [_]c_int{
-                    @intCast(mb.meta().shape[0]),
-                    HKV,
-                    n_repeats,
-                    @intCast(mb.meta().shape[2]),
-                    @intCast(mb.meta().shape[3]),
-                };
-                if (mlx_reshape(&mask_work, arrFromBox(mb), &m_5d, 5, s) != 0) return -1;
+                if (mlx_greater_equal(&mask, q_idx, k_idx, s) != 0) return -1;
             }
-        } else {
-            if (mlx_array_set(&mask_work, arrFromBox(mb)) != 0) return -1;
+            mask_is_bool = true;
+
+            if (mask_box_opt) |mb| {
+                var combined = mlx_array_new();
+                defer _ = mlx_array_free(combined);
+                if (mb.meta().dtype == .bool_) {
+                    if (mlx_logical_and(&combined, mask, arrFromBox(mb), s) != 0) return -1;
+                } else {
+                    if (mlx_where(&combined, mask, arrFromBox(mb), min_arr, s) != 0) return -1;
+                    mask_is_bool = false;
+                }
+                if (mlx_array_set(&mask, combined) != 0) return -1;
+            }
+        } else if (mask_box_opt) |mb| {
+            if (mlx_array_set(&mask, arrFromBox(mb)) != 0) return -1;
+            mask_is_bool = (mb.meta().dtype == .bool_);
         }
+
+        const mask_box_cur = deviceBoxFromArr("runUnfusedSdpaMlxBf16.mask", mask) orelse return -1;
+        if (n_repeats > 1 and mask_box_cur.meta().ndim >= 3) {
+            const m_nd = mask_box_cur.meta().ndim;
+            var mask_work = mlx_array_new();
+            defer _ = mlx_array_free(mask_work);
+            if (mask_box_cur.meta().shape[m_nd - 3] == 1) {
+                if (mlx_expand_dims(&mask_work, mask, -3, s) != 0) return -1;
+            } else {
+                var m_shape: [5]c_int = @splat(1);
+                if (m_nd == 4) {
+                    m_shape = .{
+                        @intCast(mask_box_cur.meta().shape[0]),
+                        HKV,
+                        n_repeats,
+                        @intCast(mask_box_cur.meta().shape[2]),
+                        @intCast(mask_box_cur.meta().shape[3]),
+                    };
+                    if (mlx_reshape(&mask_work, mask, &m_shape, 5, s) != 0) return -1;
+                } else {
+                    const m_4d = [_]c_int{
+                        HKV,
+                        n_repeats,
+                        @intCast(mask_box_cur.meta().shape[1]),
+                        @intCast(mask_box_cur.meta().shape[2]),
+                    };
+                    if (mlx_reshape(&mask_work, mask, &m_4d, 4, s) != 0) return -1;
+                }
+            }
+            if (mlx_array_set(&mask, mask_work) != 0) return -1;
+        }
+
         var masked = mlx_array_new();
         defer _ = mlx_array_free(masked);
-        if (mb.meta().dtype == .bool_) {
-            const bf16_min_bits: u16 = 0xFF7F;
-            const min_arr = mlx_array_new_data(@ptrCast(&bf16_min_bits), &empty_shape, 0, .bfloat16);
-            if (min_arr.ctx == null) return -1;
-            defer _ = mlx_array_free(min_arr);
-            if (mlx_where(&masked, mask_work, scores, min_arr, s) != 0) return -1;
+        if (mask_is_bool) {
+            if (!has_sinks) {
+                if (mlx_any_axis(&has_visible_key, mask, -1, true, s) != 0) return -1;
+                have_visible_key = true;
+            }
+            if (mlx_where(&masked, mask, scores, min_arr, s) != 0) return -1;
         } else {
-            if (mlx_add(&masked, scores, mask_work, s) != 0) return -1;
+            if (mlx_add(&masked, scores, mask, s) != 0) return -1;
         }
         if (mlx_array_set(&scores, masked) != 0) return -1;
+    }
+
+    if (sinks_box_opt) |sb| {
+        const sb_bf16 = castBox(sb, .bfloat16) catch return -1;
+        defer sb_bf16.release();
+
+        var sinks_view = mlx_array_new();
+        defer _ = mlx_array_free(sinks_view);
+        var sinks_bcast = mlx_array_new();
+        defer _ = mlx_array_free(sinks_bcast);
+
+        if (n_repeats > 1) {
+            const s_5d = [_]c_int{ 1, HKV, n_repeats, 1, 1 };
+            const b_5d = [_]c_int{ B, HKV, n_repeats, SQ, 1 };
+            if (mlx_reshape(&sinks_view, arrFromBox(sb_bf16), &s_5d, 5, s) != 0) return -1;
+            if (mlx_broadcast_to(&sinks_bcast, sinks_view, &b_5d, 5, s) != 0) return -1;
+        } else {
+            const s_4d = [_]c_int{ 1, HQ, 1, 1 };
+            const b_4d = [_]c_int{ B, HQ, SQ, 1 };
+            if (mlx_reshape(&sinks_view, arrFromBox(sb_bf16), &s_4d, 4, s) != 0) return -1;
+            if (mlx_broadcast_to(&sinks_bcast, sinks_view, &b_4d, 4, s) != 0) return -1;
+        }
+
+        const cat_pair = [_]mlx_array{ sinks_bcast, scores };
+        const cat_vec = mlx_vector_array_new_data(&cat_pair, 2);
+        defer _ = mlx_vector_array_free(cat_vec);
+        var cat_scores = mlx_array_new();
+        defer _ = mlx_array_free(cat_scores);
+        if (mlx_concatenate_axis(&cat_scores, cat_vec, -1, s) != 0) return -1;
+        if (mlx_array_set(&scores, cat_scores) != 0) return -1;
     }
 
     var probs = mlx_array_new();
     defer _ = mlx_array_free(probs);
     if (mlx_softmax_axis(&probs, scores, -1, true, s) != 0) return -1;
+
+    const bf16_zero_bits: u16 = 0;
+    const zero_arr = mlx_array_new_data(@ptrCast(&bf16_zero_bits), &empty_shape, 0, .bfloat16);
+    if (zero_arr.ctx == null) return -1;
+    defer _ = mlx_array_free(zero_arr);
+
+    var probs_nan = mlx_array_new();
+    defer _ = mlx_array_free(probs_nan);
+    if (mlx_isnan(&probs_nan, probs, s) != 0) return -1;
+    var probs_clean = mlx_array_new();
+    defer _ = mlx_array_free(probs_clean);
+    if (mlx_where(&probs_clean, probs_nan, zero_arr, probs, s) != 0) return -1;
+    if (mlx_array_set(&probs, probs_clean) != 0) return -1;
+
+    if (have_visible_key) {
+        var probs_vis = mlx_array_new();
+        defer _ = mlx_array_free(probs_vis);
+        if (mlx_where(&probs_vis, has_visible_key, probs, zero_arr, s) != 0) return -1;
+        if (mlx_array_set(&probs, probs_vis) != 0) return -1;
+    }
+
+    if (has_sinks) {
+        var sliced = mlx_array_new();
+        defer _ = mlx_array_free(sliced);
+        if (n_repeats > 1) {
+            const st = [_]c_int{ 0, 0, 0, 0, 1 };
+            const sp = [_]c_int{ B, HKV, n_repeats, SQ, SK + 1 };
+            const sr = [_]c_int{ 1, 1, 1, 1, 1 };
+            if (mlx_slice(&sliced, probs, &st, 5, &sp, 5, &sr, 5, s) != 0) return -1;
+        } else {
+            const st = [_]c_int{ 0, 0, 0, 1 };
+            const sp = [_]c_int{ B, HQ, SQ, SK + 1 };
+            const sr = [_]c_int{ 1, 1, 1, 1 };
+            if (mlx_slice(&sliced, probs, &st, 4, &sp, 4, &sr, 4, s) != 0) return -1;
+        }
+        if (mlx_array_set(&probs, sliced) != 0) return -1;
+    }
 
     var out_arr = mlx_array_new();
     defer _ = mlx_array_free(out_arr);
@@ -17554,7 +17681,7 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     if (window_size < 0 and work_dt == .bfloat16 and !has_sinks) {
         if (ext.ops.sdpaMlxBf16Kernel(ctx_sdpa.dev.info, B, HQ, HKV, SQ, SK, D, is_causal, has_mask_arr, force_fused)) |kernel| {
             if (kernel == .unfused) {
-                return runUnfusedSdpaMlxBf16(res, qb, kb, vb, scale, is_causal, if (has_mask_arr) mb_raw else null);
+                return runUnfusedSdpaMlxBf16(res, qb, kb, vb, scale, is_causal, -1, if (has_mask_arr) mb_raw else null, null);
             }
             const sdpa_spec: OutputSpec = .{ .dims = qb.meta().shapeSlice(), .dt = work_dt };
             const RunnerSdpaMlx = struct {
@@ -17588,11 +17715,29 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
         }
     }
 
+    // Stock MLX unfused fallback for BF16 SDPA with sinks or sliding window (`scaled_dot_product_attention.cpp:1215-1315, 1785-1865`).
+    if (work_dt == .bfloat16 and (window_size > 0 or has_sinks) and
+        ext.ops.stockSdpaNeedsUnfusedBf16(ctx_sdpa.dev.info, B, HQ, HKV, SQ, SK, D, is_causal, has_mask_arr, has_sinks, @intCast(window_size), force_fused))
+    {
+        return runUnfusedSdpaMlxBf16(
+            res,
+            qb,
+            kb,
+            vb,
+            scale,
+            is_causal,
+            @intCast(window_size),
+            if (has_mask_arr) mb_raw else null,
+            if (has_sinks) sb_raw else null,
+        );
+    }
+
     const gen_sdpa_spec: OutputSpec = .{ .dims = qb.meta().shapeSlice(), .dt = work_dt };
 
     // Fast vendored Stock MLX 0.33.0 bf16 vector path for masked / sinks / windowed SDPA
-    // (head sizes 64, 96, 128, 256; single-pass and 2-pass with TK prefetch loop).
-    if (work_dt == .bfloat16 and ext.ops.supportsStockSdpaVectorBf16(D) and (!is_causal or SK >= SQ)) blk_stock_masked: {
+    // (head sizes 64, 96, 128, 256; single-pass and 2-pass with TK prefetch loop),
+    // gated on MLX's vector eligibility (`SQ <= 8`, `SQ <= SK`, `SQ * gqa <= 32`).
+    if (work_dt == .bfloat16 and ext.ops.stockSdpaVectorShapeOk(HQ, HKV, SQ, SK) and ext.ops.supportsStockSdpaVectorBf16(D)) blk_stock_masked: {
         const kv_batch_ok = (B == 1) or
             (kb.meta().strides[0] == @as(i64, @intCast(HKV)) * kb.meta().strides[1] and
                 vb.meta().strides[0] == @as(i64, @intCast(HKV)) * vb.meta().strides[1]);
@@ -17768,11 +17913,13 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     if (mask_box) |m| { ins_buf[n_ins] = m; n_ins += 1; }
     if (sink_box) |sb| { ins_buf[n_ins] = sb; n_ins += 1; }
 
-    // Match Stock MLX `scaled_dot_product_attention.cpp:1934-1936`: use 2-pass vector attention
-    // for masked/sinks BF16 SDPA when `SQ <= 8` and `SK >= 1024` (Max/Ultra) or `HKV < HQ && SK >= 4096`.
-    const out: *ArrayBox = if (work_dt == .bfloat16 and use_mlx_masked and SQ <= 8 and root.mlx_nax_sdpa.shouldUseMlxSdpa2Pass(ctx_sdpa.dev.info, HQ, HKV, SK)) blk_m2p: {
-        const gqa_factor: u32 = HQ / HKV;
-        const blocks = root.mlx_nax_sdpa.mlxSdpa2PassBlocks(ctx_sdpa.dev.info, gqa_factor, SQ, SK);
+    // Match Stock MLX `scaled_dot_product_attention.cpp:2017-2023`: use 2-pass vector attention
+    // for masked/sinks BF16 SDPA when vector-eligible and visible_keys crosses the 2-pass threshold.
+    const m2p_blocks: ?u32 = if (work_dt == .bfloat16 and use_mlx_masked)
+        ext.ops.sdpaVectorMasked2PassBlocks(ctx_sdpa.dev.info, HQ, HKV, SQ, SK, @intCast(window_size), is_causal)
+    else
+        null;
+    const out: *ArrayBox = if (m2p_blocks) |blocks| blk_m2p: {
         var params_2p = params;
         params_2p.n_splits = blocks;
         const pm_dims = [_]i32{ @intCast(B * HQ), @intCast(SQ), @intCast(blocks) };

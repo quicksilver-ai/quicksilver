@@ -1768,6 +1768,20 @@ static void f_sdpa_window_vec(const row *r) {
 #endif
     release(q); release(k); release(v);
 }
+// Sinks GQA SDPA (including SQ*gqa > 32, SQ > SK, SQ > 8 unfused shapes): k, v are (B,HKV,SK,D)
+// (seeds[0], seeds[2]); param = gqa * 1000 + sq * 10 + causal_bit; sinks (HQ) from seeds[3].
+static void f_sdpa_sinks_gqa(const row *r) {
+    const int *d=r->dims;
+    int causal=r->param%10, sq=(r->param/10)%100, gqa=r->param/1000;
+    int hq=gqa*d[1];
+    mlx_array k=signed_in(r,0), v=signed_in(r,2);
+    mlx_array q=make_with(r->dt,(int[]){d[0],hq,sq,d[3]},4,r->seeds[1],signed_value);
+    mlx_array sinks=make_with(r->dt,&hq,1,r->seeds[3],signed_value);
+    float scale=(float)(1.0/sqrt((double)d[3]));
+    const char *mask=causal ? "causal" : "";
+    RUN(sdpa_call(q,k,v,scale,mask,none,sinks,false));
+    release(q); release(k); release(v); release(sinks);
+}
 // Depthwise conv1d, kernel 4, stride 1, no padding, dilation param: x (1,L,C) is the row (seeds[0]);
 // w (C,4,1) seeds[1].
 static void f_conv1d_dw_k4(const row *r) {

@@ -9452,6 +9452,9 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     for (expected_modes, 0..) |want, i| {
         try std.testing.expectEqual(want, Rec.entries[i].mode);
     }
+    // Site 6 isolation (#1345): native ops.sdpa keeps qs_dense_sdpa_mlx_bf16; mlx_abi.sdpa compiles vendored sdpa_vector.
+    try std.testing.expectEqualStrings("qs_dense_sdpa_mlx_bf16", Rec.entries[10].name);
+    try std.testing.expectEqualStrings("sdpa_vector_bfloat16_t_64_64", Rec.entries[11].name);
 }
 
 test "flush_policy: defaults, validate boundaries, withDecodeOverride, limitFor, and shouldFlush" {
