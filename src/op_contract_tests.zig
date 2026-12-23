@@ -3496,123 +3496,106 @@ test "stockMlxReducePlan: single-owner Stock MLX 0.33.0 boundary splits (#1209, 
 }
 
 test "op_contract: #1302 sdpaMlxBf16Kernel, sdpaMlxBf16Scratch, and sdpaMlxBf16 cover every branch" {
-    const infoWith = struct {
-        fn make(name: []const u8, has_nax: bool) qs.DeviceInfo {
-            var info: qs.DeviceInfo = .{
+    const makeInfo = struct {
+        fn build(name_str: []const u8, nax: bool, cores: u32) qs.device.DeviceInfo {
+            var info: qs.device.DeviceInfo = .{
                 .backend = .metal,
-                .matrix_accel = if (has_nax) .apple_nax else .none,
+                .gpu_core_count = cores,
+                .matrix_accel = if (nax) .apple_nax else .apple_simdgroup,
             };
-            info.name_len = @intCast(name.len);
-            @memcpy(info.name_buf[0..name.len], name);
-            info.observation.setName(name);
+            @memcpy(info.name_buf[0..name_str.len], name_str);
+            info.name_len = name_str.len;
             return info;
         }
-    }.make;
+    }.build;
+    const m5_max = makeInfo("Apple M5 Max", true, 40);
+    const m5_base = makeInfo("Apple M5", true, 10);
+    const m4_max = makeInfo("Apple M4 Max", false, 40);
 
-    const m5_max = infoWith("Apple M5 Max", true);
-    const m4_max = infoWith("Apple M4 Max", false);
-    const m4_pro = infoWith("Apple M4 Pro", false);
-    const m4_base = infoWith("Apple M4", false);
-
-    // 1. Invalid / empty shapes return null.
+    // Invalid / empty / non-divisible GQA return null.
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, null), qs.ops.sdpaMlxBf16Kernel(m5_max, 0, 16, 2, 1, 64, 128, false, false, false));
-    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, null), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 0, 1, 64, 128, false, false, false));
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, null), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 15, 2, 1, 64, 128, false, false, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, null), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 0, 1, 64, 128, false, false, false));
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, null), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 0, 64, 128, false, false, false));
-    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, null), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 1, 0, 128, false, false, false));
-    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, null), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 1, 64, 0, false, false, false));
 
-    // 2. Decode vector / 2-pass / split_nax / SQ 5..8 unfused boundaries.
-    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.vector, qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 1, 512, 256, true, false, false).?);
-    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.vector, qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 4, 512, 256, true, false, false).?);
-    // Max/Ultra 2-pass starts at SK 1024; Pro/Base GQA 2-pass starts at SK 4096.
-    const k_2p_max = qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 1, 1024, 256, true, false, false).?;
-    try std.testing.expect(std.meta.activeTag(k_2p_max) == .two_pass);
-    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.vector, qs.ops.sdpaMlxBf16Kernel(m4_pro, 1, 16, 2, 1, 1024, 256, true, false, false).?);
-    const k_2p_base = qs.ops.sdpaMlxBf16Kernel(m4_base, 1, 16, 2, 1, 4096, 256, true, false, false).?;
-    try std.testing.expect(std.meta.activeTag(k_2p_base) == .two_pass);
-    // SQ 5..8 with GQA 8 (rows = 40..64 > 32): split_nax on NAX when SK >= 128; unfused when SK < 128 or without NAX.
+    // Decode vector & 2-pass (GQA 8, D 256).
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .vector), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 1, 512, 256, false, false, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .vector), qs.ops.sdpaMlxBf16Kernel(m5_base, 1, 16, 2, 1, 2048, 256, false, false, false));
+    const k_2p_max = qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 1, 2048, 256, false, false, false).?;
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16Kernel).two_pass, std.meta.activeTag(k_2p_max));
+    const k_2p_base = qs.ops.sdpaMlxBf16Kernel(m5_base, 1, 16, 2, 1, 4096, 256, false, false, false).?;
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16Kernel).two_pass, std.meta.activeTag(k_2p_base));
+
+    // SQ 5..8 GQA 8: split NAX when NAX + SK >= 128; unfused when SK < 128 or without NAX.
     const k_sn = qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 6, 256, 256, true, false, false).?;
-    try std.testing.expect(std.meta.activeTag(k_sn) == .split_nax);
-    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.unfused, qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 6, 64, 256, true, false, false).?);
-    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.unfused, qs.ops.sdpaMlxBf16Kernel(m4_max, 1, 16, 2, 6, 256, 256, true, false, false).?);
-    // SQ <= 8 with SQ > SK or D == 192 -> unfused unless force_fused.
-    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.unfused, qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 8, 2, 4, 2, 128, false, false, false).?);
-    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.unfused, qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 8, 2, 1, 64, 192, false, false, false).?);
-    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.vector, qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 8, 2, 1, 64, 192, false, false, true).?);
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16Kernel).split_nax, std.meta.activeTag(k_sn));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 6, 64, 256, true, false, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m4_max, 1, 16, 2, 6, 256, 256, true, false, false));
+    // force_fused overrides unfused for SQ 5..8 without NAX -> falls through to decode vector.
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .vector), qs.ops.sdpaMlxBf16Kernel(m4_max, 1, 16, 2, 6, 256, 256, true, false, true));
 
-    // 3. SQ > 8: unfused (D == 192, causal SQ > SK, D == 256 below NAX threshold or non-causal/non-NAX) vs full_nax vs generic.
-    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.unfused, qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 16, 64, 256, true, false, false).?);
-    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.unfused, qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 7, 1, 512, 512, 256, true, false, false).?);
-    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.full_nax, qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 8, 2, 512, 512, 256, true, false, false).?);
-    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.unfused, qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 8, 2, 512, 512, 256, false, false, false).?);
-    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.full_nax, qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 1, 1, 1024, 1024, 256, true, false, false).?);
-    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.unfused, qs.ops.sdpaMlxBf16Kernel(m4_max, 1, 8, 2, 512, 512, 256, true, false, false).?);
-    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.unfused, qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 8, 2, 16, 64, 192, true, false, false).?);
-    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.unfused, qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 8, 2, 16, 8, 128, true, false, false).?);
-    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.full_nax, qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 8, 2, 16, 64, 128, true, false, false).?);
-    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.full_nax, qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 8, 2, 16, 64, 64, false, false, false).?);
-    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.generic, qs.ops.sdpaMlxBf16Kernel(m4_max, 1, 8, 2, 16, 64, 128, true, false, false).?);
-    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.generic, qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 8, 2, 16, 64, 96, true, false, false).?);
-    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.generic, qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 8, 2, 16, 8, 128, true, false, true).?);
+    // SQ > 8 at D = 256: causal SQ >= 512 with B*HQ >= 8 takes full NAX on Apple10;
+    // SQ < 512, non-causal, or non-NAX takes unfused; force_fused overrides unfused.
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 12, 64, 256, true, false, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 511, 520, 256, true, false, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 512, 520, 256, false, false, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 4, 1, 512, 520, 256, true, false, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .full_nax), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 512, 520, 256, true, false, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .full_nax), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 4, 1, 1024, 1024, 256, true, false, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m4_max, 1, 16, 2, 512, 520, 256, true, false, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .full_nax), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 12, 64, 256, true, false, true));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .generic), qs.ops.sdpaMlxBf16Kernel(m4_max, 1, 16, 2, 12, 64, 256, true, false, true));
 
-    // 4. Array mask: takes unfused when eligible, null when fused masked path owns it.
-    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.unfused, qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 16, 64, 256, false, true, false).?);
-    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.unfused, qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 6, 256, 256, false, true, false).?);
-    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, null), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 16, 64, 256, false, true, true));
-    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, null), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 16, 64, 128, false, true, false));
-    // scores_elems > maxInt(u32) blocks unfused fallback -> falls through to full_nax / generic.
-    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.full_nax, qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 16384, 16384, 256, false, false, false).?);
-    try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.generic, qs.ops.sdpaMlxBf16Kernel(m4_max, 1, 16, 2, 16384, 16384, 256, false, false, false).?);
+    // SQ > 8 at D = 128, 96, 192, and causal SQ > SK.
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .full_nax), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 12, 64, 128, true, false, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .generic), qs.ops.sdpaMlxBf16Kernel(m4_max, 1, 16, 2, 12, 64, 128, true, false, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .generic), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 12, 64, 96, true, false, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 12, 64, 192, true, false, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 16, 8, 128, true, false, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .generic), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 16, 8, 128, true, false, true));
 
-    // 5. Scratch sizing across all 6 variants (including B==1 HKV==1 split-K scratch for unfused).
-    try std.testing.expectEqual(@as(u8, 0), (try qs.ops.sdpaMlxBf16Scratch(m5_max, .vector, 1, 16, 2, 1, 512, 256, true)).len);
-    try std.testing.expectEqual(@as(u8, 0), (try qs.ops.sdpaMlxBf16Scratch(m5_max, .full_nax, 1, 16, 2, 16, 64, 128, true)).len);
-    try std.testing.expectEqual(@as(u8, 0), (try qs.ops.sdpaMlxBf16Scratch(m4_max, .generic, 1, 16, 2, 16, 64, 128, true)).len);
-    try std.testing.expectEqual(@as(u8, 3), (try qs.ops.sdpaMlxBf16Scratch(m5_max, k_sn, 1, 16, 2, 6, 256, 256, true)).len);
-    try std.testing.expectEqual(@as(u8, 3), (try qs.ops.sdpaMlxBf16Scratch(m5_max, k_2p_max, 1, 16, 2, 1, 1024, 256, true)).len);
-    try std.testing.expectEqual(@as(u8, 4), (try qs.ops.sdpaMlxBf16Scratch(m5_max, .unfused, 1, 16, 2, 16, 64, 256, false)).len);
-    try std.testing.expectEqual(@as(u8, 6), (try qs.ops.sdpaMlxBf16Scratch(m5_max, .unfused, 1, 16, 2, 16, 64, 256, true)).len);
-    // B=1, HKV=1, HQ=8, SQ=16 (M=128), D=256, SK=1024 triggers split-K on probs@v -> 7th scratch slot.
-    try std.testing.expectEqual(@as(u8, 7), (try qs.ops.sdpaMlxBf16Scratch(m5_max, .unfused, 1, 8, 1, 16, 1024, 256, true)).len);
-    try std.testing.expectEqual(@as(u8, 6), (try qs.ops.sdpaMlxBf16Scratch(m4_max, .unfused, 1, 8, 1, 16, 1024, 256, true)).len);
+    // Array mask: unfused shapes still select .unfused; fused masked shapes return null (general masked path).
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 12, 64, 256, false, true, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .unfused), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 6, 256, 256, false, true, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, null), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 1, 64, 128, false, true, false));
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, null), qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 16, 2, 12, 64, 128, false, true, false));
 
-    // 6. Contract validation + mock dispatch refusal when scratch is short or backend is non-Metal.
+    // Scratch sizing: 3 specs for .split_nax and .two_pass; null for .vector, .full_nax, .generic, .unfused.
+    const sn_scr = (try qs.ops.sdpaMlxBf16Scratch(k_sn, 1, 16, 6, 256)).?;
+    try std.testing.expectEqual(qs.DType.float32, sn_scr[0].dtype);
+    try std.testing.expectEqualSlices(i32, &.{ 1, 16, 6, @intCast(k_sn.split_nax.blocks), 256 }, sn_scr[0].shape());
+    try std.testing.expectEqualSlices(i32, &.{ 1, 16, 6, @intCast(k_sn.split_nax.blocks) }, sn_scr[1].shape());
+    const tp_scr = (try qs.ops.sdpaMlxBf16Scratch(k_2p_max, 2, 16, 1, 256)).?;
+    try std.testing.expectEqual(qs.DType.bfloat16, tp_scr[0].dtype);
+    try std.testing.expectEqualSlices(i32, &.{ 32, 1, @intCast(k_2p_max.two_pass), 256 }, tp_scr[0].shape());
+    try std.testing.expectEqualSlices(i32, &.{ 32, 1, @intCast(k_2p_max.two_pass) }, tp_scr[2].shape());
+    try std.testing.expectEqual(@as(?[3]qs.ops.SdpaMlxBf16ScratchSpec, null), try qs.ops.sdpaMlxBf16Scratch(.vector, 1, 16, 1, 256));
+    try std.testing.expectEqual(@as(?[3]qs.ops.SdpaMlxBf16ScratchSpec, null), try qs.ops.sdpaMlxBf16Scratch(.full_nax, 1, 16, 12, 128));
+    try std.testing.expectEqual(@as(?[3]qs.ops.SdpaMlxBf16ScratchSpec, null), try qs.ops.sdpaMlxBf16Scratch(.generic, 1, 16, 12, 96));
+    try std.testing.expectEqual(@as(?[3]qs.ops.SdpaMlxBf16ScratchSpec, null), try qs.ops.sdpaMlxBf16Scratch(.unfused, 1, 16, 12, 256));
+
+    // Dispatch contracts: non-metal rejected, .unfused rejected with UnsupportedOperation,
+    // missing scratch rejected with InvalidShape.
     CountingMock.resetAll();
     const metal_vt = CountingMock.makeVTable(.metal);
-    const dev_nax: qs.Device = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x1000), .info = m5_max, .env = try qs.config.snapshot() };
-    const dev_non_nax: qs.Device = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x1000), .info = m4_max, .env = try qs.config.snapshot() };
     const cuda_vt = CountingMock.makeVTable(.cuda);
-    const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
-    const metal_stream: qs.Stream = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x2000) };
+    const dev_nax: qs.Device = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x1000), .info = m5_max, .env = try qs.config.snapshot() };
+    const cuda_dev: qs.Device = .{ .vt = &cuda_vt, .raw = @ptrFromInt(0x1000), .info = m5_max, .env = try qs.config.snapshot() };
+    const stream: qs.Stream = .{ .vt = &metal_vt, .raw = @ptrFromInt(0x2000) };
     var cache = qs.PipelineCache.init(std.testing.allocator);
     defer cache.deinit();
-    var cb = try qs.CommandBuffer.begin(metal_stream, true);
+    var cb = try qs.CommandBuffer.begin(stream, true);
     defer cb.release();
     var enc = try cb.beginCompute();
     defer enc.end();
-
     const q = makeBufTensor(0x10000, 0, &.{ 1, 16, 6, 256 }, .bfloat16);
     const k = makeBufTensor(0x20000, 0, &.{ 1, 2, 64, 256 }, .bfloat16);
     const v = makeBufTensor(0x30000, 0, &.{ 1, 2, 64, 256 }, .bfloat16);
     const o = makeBufTensor(0x40000, 0, &.{ 1, 16, 6, 256 }, .bfloat16);
+    const no_scratch: [3]?qs.Tensor = .{ null, null, null };
 
-    CountingMock.resetCounts();
-    try std.testing.expectError(Error.UnsupportedOperation, qs.ops.sdpaMlxBf16(cuda_dev, &cache, &enc, .vector, q, k, v, &.{}, o, 0.0625, false, .mlx));
-    try std.testing.expectError(Error.InvalidShape, qs.ops.sdpaMlxBf16(dev_nax, &cache, &enc, .unfused, q, k, v, &.{}, o, 0.0625, true, .mlx));
-    try std.testing.expectError(Error.InvalidShape, qs.ops.sdpaMlxBf16(dev_nax, &cache, &enc, k_sn, q, k, v, &.{}, o, 0.0625, true, .mlx));
-    try std.testing.expectError(Error.InvalidShape, qs.ops.sdpaMlxBf16(dev_nax, &cache, &enc, k_2p_max, q, k, v, &.{}, o, 0.0625, true, .mlx));
-    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
-
-    // Mock unfused dispatch succeeds cleanly on non-NAX Metal even with strided k/v.
-    const k_str = makeStridedTensor(0x20000, 0, &.{ 1, 2, 64, 256 }, &.{ 65536, 32768, 260, 1 }, .bfloat16);
-    const v_str = makeStridedTensor(0x30000, 0, &.{ 1, 2, 64, 256 }, &.{ 65536, 32768, 260, 1 }, .bfloat16);
-    const scr_plan = try qs.ops.sdpaMlxBf16Scratch(m4_max, .unfused, 1, 16, 2, 6, 64, 256, true);
-    var scr_tensors: [qs.ops.MAX_SDPA_MLX_BF16_SCRATCH]qs.Tensor = undefined;
-    for (scr_plan.slice(), 0..) |*spec, i| {
-        scr_tensors[i] = makeBufTensor(0x50000 + i * 0x10000, 0, spec.shape(), spec.dtype);
-    }
-    CountingMock.resetCounts();
-    try qs.ops.sdpaMlxBf16(dev_non_nax, &cache, &enc, .unfused, q, k_str, v_str, scr_tensors[0..scr_plan.len], o, 0.0625, true, .mlx);
-    try std.testing.expect(CountingMock.dispatch_calls > 0);
+    try std.testing.expectError(Error.UnsupportedOperation, qs.ops.sdpaMlxBf16(cuda_dev, &cache, &enc, .vector, q, k, v, no_scratch, o, 0.0625, false, .mlx));
+    try std.testing.expectError(Error.UnsupportedOperation, qs.ops.sdpaMlxBf16(dev_nax, &cache, &enc, .unfused, q, k, v, no_scratch, o, 0.0625, true, .mlx));
+    try std.testing.expectError(Error.InvalidShape, qs.ops.sdpaMlxBf16(dev_nax, &cache, &enc, k_sn, q, k, v, no_scratch, o, 0.0625, true, .mlx));
+    try std.testing.expectError(Error.InvalidShape, qs.ops.sdpaMlxBf16(dev_nax, &cache, &enc, k_2p_max, q, k, v, no_scratch, o, 0.0625, true, .mlx));
 }

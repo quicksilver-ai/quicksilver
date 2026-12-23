@@ -3933,7 +3933,6 @@ fn dispatchElemwiseBroadcastMetal(
     out: Tensor,
     op: ElemOp,
     v: op_contract.Validated(ElemwiseBroadcastRoute, ElemwiseBroadcastDims),
-    caller: MathCaller,
 ) Error!void {
     if (v.dims.total == 0) return;
     const params: QsBcastElemParams = .{
@@ -3945,7 +3944,7 @@ fn dispatchElemwiseBroadcastMetal(
         .a_strides = v.dims.a_strides,
         .b_strides = v.dims.b_strides,
     };
-    const pso = try getGroupOpsLayoutPso(dev, cache, elemwise_broadcast_contract.kernels.get(v.route)[0], caller);
+    const pso = try getGroupOpsLayoutPso(dev, cache, elemwise_broadcast_contract.kernels.get(v.route)[0], .native);
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a, 0);
@@ -3965,19 +3964,6 @@ pub fn elemwiseBroadcast(
     out: Tensor,
     op: ElemOp,
 ) Error!void {
-    return elemwiseBroadcastWithCaller(dev, cache, enc, a, b, out, op, .native);
-}
-
-fn elemwiseBroadcastWithCaller(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    a: Tensor,
-    b: Tensor,
-    out: Tensor,
-    op: ElemOp,
-    caller: MathCaller,
-) Error!void {
     const r = try elemwiseBroadcastRoute(dev, a, b, out, op);
     const facts: op_contract.Facts(ElemwiseBroadcastArg) = .init(.{
         .a = a.facts(),
@@ -3987,7 +3973,7 @@ fn elemwiseBroadcastWithCaller(
     const v = try op_contract.validate(&elemwise_broadcast_contract, r, &facts, {});
     switch (v.route) {
         .fast_bf16 => try dispatchElemwiseBroadcastFastBf16(dev, cache, enc, a, b, out, op, v),
-        .bcast_bf16, .bcast_f32 => try dispatchElemwiseBroadcastMetal(dev, cache, enc, a, b, out, op, v, caller),
+        .bcast_bf16, .bcast_f32 => try dispatchElemwiseBroadcastMetal(dev, cache, enc, a, b, out, op, v),
     }
 }
 
@@ -6260,7 +6246,8 @@ pub const SdpaMlxBf16Kernel = union(enum) {
 };
 
 /// Single owner of bf16 `mlx_fast_scaled_dot_product_attention` kernel choice (non-windowed, no sinks).
-/// Returns null when the shape is empty/invalid or when `has_mask_arr` requires the fused masked path.
+/// Returns `.unfused` when Stock MLX's unfused fallback applies (owned once by `mlx.zig`), or `null`
+/// when the shape is empty/invalid or when `has_mask_arr` requires the general masked path.
 pub fn sdpaMlxBf16Kernel(
     info: device.DeviceInfo,
     B: u32,
@@ -6316,8 +6303,6 @@ pub fn sdpaMlxBf16Kernel(
     return .generic;
 }
 
-pub const MAX_SDPA_MLX_BF16_SCRATCH: usize = 7;
-
 /// A scratch tensor `sdpaMlxBf16` needs, row-contiguous.
 pub const SdpaMlxBf16ScratchSpec = struct {
     dims: [5]i32 = @splat(0),
@@ -6329,105 +6314,41 @@ pub const SdpaMlxBf16ScratchSpec = struct {
     }
 };
 
-/// Ordered scratch specifications owned by `sdpaMlxBf16Scratch` for any `SdpaMlxBf16Kernel`.
-pub const SdpaMlxBf16ScratchPlan = struct {
-    specs: [MAX_SDPA_MLX_BF16_SCRATCH]SdpaMlxBf16ScratchSpec = @splat(.{}),
-    len: u8 = 0,
-
-    pub fn slice(self: *const SdpaMlxBf16ScratchPlan) []const SdpaMlxBf16ScratchSpec {
-        return self.specs[0..self.len];
-    }
-
-    fn push(self: *SdpaMlxBf16ScratchPlan, spec: SdpaMlxBf16ScratchSpec) void {
-        self.specs[self.len] = spec;
-        self.len += 1;
-    }
-};
-
-fn unfusedSplitKScratchElems(info: device.DeviceInfo, B: u32, HQ: u32, HKV: u32, SQ: u32, SK: u32, D: u32) usize {
-    if (!info.supportsNax() or B != 1 or HKV != 1) return 0;
-    const total_m = std.math.mul(u32, HQ, SQ) catch return 0;
-    if (total_m <= 1 or SK <= 1 or D <= 1) return 0;
-    const sk1 = mlx_nax_gemm.splitKScratchElemsFor(total_m, SK, D, true);
-    const sk2 = mlx_nax_gemm.splitKScratchElemsFor(total_m, D, SK, false);
-    return @max(sk1, sk2);
-}
-
-/// Single owner of the scratch tensors `sdpaMlxBf16` needs for `kernel` (empty plan for
-/// `.vector`, `.full_nax`, and `.generic`).
-pub fn sdpaMlxBf16Scratch(
-    info: device.DeviceInfo,
-    kernel: SdpaMlxBf16Kernel,
-    B: u32,
-    HQ: u32,
-    HKV: u32,
-    SQ: u32,
-    SK: u32,
-    D: u32,
-    is_causal: bool,
-) Error!SdpaMlxBf16ScratchPlan {
+/// Single owner of the scratch tensors `sdpaMlxBf16` needs for `kernel`, in `sdpaMlxBf16`'s
+/// argument order; `null` for `.vector`, `.full_nax`, `.generic`, and `.unfused`.
+pub fn sdpaMlxBf16Scratch(kernel: SdpaMlxBf16Kernel, B: u32, HQ: u32, SQ: u32, D: u32) Error!?[3]SdpaMlxBf16ScratchSpec {
     const b = std.math.cast(i32, B) orelse return Error.InvalidShape;
     const hq = std.math.cast(i32, HQ) orelse return Error.InvalidShape;
     const sq = std.math.cast(i32, SQ) orelse return Error.InvalidShape;
-    const sk = std.math.cast(i32, SK) orelse return Error.InvalidShape;
     const d = std.math.cast(i32, D) orelse return Error.InvalidShape;
-    var plan: SdpaMlxBf16ScratchPlan = .{};
-    switch (kernel) {
-        .unfused => {
-            // [0] q_scaled [B, HQ, SQ, D] bf16
-            plan.push(.{ .dims = .{ b, hq, sq, d, 0 }, .ndim = 4, .dtype = .bfloat16 });
-            // [1] scores [B, HQ, SQ, SK] bf16
-            plan.push(.{ .dims = .{ b, hq, sq, sk, 0 }, .ndim = 4, .dtype = .bfloat16 });
-            // [2] probs [B, HQ, SQ, SK] bf16 (also receives raw scores before causal mask)
-            plan.push(.{ .dims = .{ b, hq, sq, sk, 0 }, .ndim = 4, .dtype = .bfloat16 });
-            // [3] scalars [2] bf16 ([0] = bf16(scale), [1] = finfo(bf16).min when causal)
-            plan.push(.{ .dims = .{ 2, 0, 0, 0, 0 }, .ndim = 1, .dtype = .bfloat16 });
-            if (is_causal) {
-                // [4] idx_pair [SQ + SK] i32 (q_idx [0..SQ], k_idx [SQ..SQ+SK])
-                const sq_plus_sk = std.math.add(i32, sq, sk) catch return Error.InvalidShape;
-                plan.push(.{ .dims = .{ sq_plus_sk, 0, 0, 0, 0 }, .ndim = 1, .dtype = .int32 });
-                // [5] mask [SQ, SK] bool
-                plan.push(.{ .dims = .{ sq, sk, 0, 0, 0 }, .ndim = 2, .dtype = .bool_ });
-            }
-            const splitk_elems = unfusedSplitKScratchElems(info, B, HQ, HKV, SQ, SK, D);
-            if (splitk_elems > 0) {
-                const sk_i = std.math.cast(i32, splitk_elems) orelse return Error.InvalidShape;
-                plan.push(.{ .dims = .{ sk_i, 0, 0, 0, 0 }, .ndim = 1, .dtype = .float32 });
-            }
-        },
-        .split_nax => |sb| {
+    return switch (kernel) {
+        .split_nax => |sb| blk: {
             const n = std.math.cast(i32, sb.blocks) orelse return Error.InvalidShape;
-            const stats: SdpaMlxBf16ScratchSpec = .{ .dims = .{ b, hq, sq, n, 0 }, .ndim = 4, .dtype = .float32 };
-            plan.push(.{ .dims = .{ b, hq, sq, n, d }, .ndim = 5, .dtype = .float32 });
-            plan.push(stats);
-            plan.push(stats);
+            const stats: SdpaMlxBf16ScratchSpec = .{ .dims = .{ b, hq, sq, n, 0 }, .ndim = 4 };
+            break :blk .{ .{ .dims = .{ b, hq, sq, n, d }, .ndim = 5 }, stats, stats };
         },
-        .two_pass => |blocks| {
+        .two_pass => |blocks| blk: {
             const bh = std.math.mul(i32, b, hq) catch return Error.InvalidShape;
             const n = std.math.cast(i32, blocks) orelse return Error.InvalidShape;
-            const stats: SdpaMlxBf16ScratchSpec = .{ .dims = .{ bh, sq, n, 0, 0 }, .ndim = 3, .dtype = .float32 };
-            plan.push(.{ .dims = .{ bh, sq, n, d, 0 }, .ndim = 4, .dtype = .bfloat16 });
-            plan.push(stats);
-            plan.push(stats);
+            const stats: SdpaMlxBf16ScratchSpec = .{ .dims = .{ bh, sq, n, 0, 0 }, .ndim = 3 };
+            break :blk .{ .{ .dims = .{ bh, sq, n, d, 0 }, .ndim = 4, .dtype = .bfloat16 }, stats, stats };
         },
-        .vector, .full_nax, .generic => {},
-    }
-    return plan;
+        .vector, .full_nax, .generic, .unfused => null,
+    };
 }
 
 pub const SdpaMlxBf16Route = enum(u8) {
-    metal_unfused = 0,
-    metal_split_nax = 1,
-    metal_two_pass = 2,
-    metal_vector = 3,
-    metal_full_nax = 4,
-    metal_generic = 5,
+    metal_split_nax = 0,
+    metal_two_pass = 1,
+    metal_vector = 2,
+    metal_full_nax = 3,
+    metal_generic = 4,
 };
 
 fn sdpaMlxBf16Route(dev: Device, kernel: SdpaMlxBf16Kernel) Error!SdpaMlxBf16Route {
     if (dev.vt.kind != .metal) return Error.UnsupportedOperation;
     return switch (kernel) {
-        .unfused => .metal_unfused,
+        .unfused => Error.UnsupportedOperation,
         .split_nax => .metal_split_nax,
         .two_pass => .metal_two_pass,
         .vector => .metal_vector,
@@ -6470,7 +6391,6 @@ pub const sdpa_mlx_bf16_contract: op_contract.OpContract(
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
             .dtype_as = null,
             .layout = .init(.{
-                .metal_unfused = .row_contiguous,
                 .metal_split_nax = .row_contiguous,
                 .metal_two_pass = .row_contiguous,
                 .metal_vector = .row_contiguous,
@@ -6485,9 +6405,8 @@ pub const sdpa_mlx_bf16_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.exact(4),
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @backingInt(SdpaArg.q),
+            .dtype_as = @intFromEnum(SdpaArg.q),
             .layout = .init(.{
-                .metal_unfused = .inner_unit,
                 .metal_split_nax = .inner_unit,
                 .metal_two_pass = .inner_unit,
                 .metal_vector = .inner_unit,
@@ -6502,9 +6421,8 @@ pub const sdpa_mlx_bf16_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.exact(4),
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @backingInt(SdpaArg.q),
+            .dtype_as = @intFromEnum(SdpaArg.q),
             .layout = .init(.{
-                .metal_unfused = .inner_unit,
                 .metal_split_nax = .inner_unit,
                 .metal_two_pass = .inner_unit,
                 .metal_vector = .inner_unit,
@@ -6519,9 +6437,8 @@ pub const sdpa_mlx_bf16_contract: op_contract.OpContract(
             .required = true,
             .rank = op_contract.Rank.exact(4),
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @backingInt(SdpaArg.q),
+            .dtype_as = @intFromEnum(SdpaArg.q),
             .layout = .init(.{
-                .metal_unfused = .row_contiguous,
                 .metal_split_nax = .row_contiguous,
                 .metal_two_pass = .row_contiguous,
                 .metal_vector = .row_contiguous,
@@ -6533,15 +6450,6 @@ pub const sdpa_mlx_bf16_contract: op_contract.OpContract(
         },
     }),
     .kernels = .init(.{
-        .metal_unfused = &.{
-            "qs_fill_bf16",
-            "qs_elemwise_bcast_bf16",
-            "qs_arange_i32",
-            "qs_cmp_i32",
-            "qs_where_u16",
-            "qs_softmax_mlx_precise_bf16",
-            "qs_matmul_gen_bf16",
-        },
         .metal_split_nax = &.{
             "qs_mlx_attn_split_nax_bf16_d256",
             "qs_mlx_attn_split_nax_bf16_d128",
@@ -6562,823 +6470,10 @@ pub const sdpa_mlx_bf16_contract: op_contract.OpContract(
     .dims = sdpaMlxBf16Dims,
 };
 
-const QsElemBinaryParams = extern struct {
-    total: u32,
-    ndim: u32,
-    op: u32,
-    is_contig: u32,
-    shape: [8]i32,
-    a_strides: [8]i64,
-    b_strides: [8]i64,
-};
-
-const QsElemWhereParams = extern struct {
-    total: u32,
-    ndim: u32,
-    is_contig: u32,
-    _pad: u32 = 0,
-    shape: [8]i32,
-    c_strides: [8]i64,
-    a_strides: [8]i64,
-    b_strides: [8]i64,
-};
-
-const QsElemMatmulGenParams = extern struct {
-    batch: u32,
-    M: u32,
-    N: u32,
-    K: u32,
-    a_sb: i64,
-    a_sm: i64,
-    a_sk: i64,
-    b_sb: i64,
-    b_sk: i64,
-    b_sn: i64,
-    alpha: f32,
-    beta: f32,
-    has_c: u32,
-    _pad: u32 = 0,
-};
-
-comptime {
-    if (@sizeOf(QsElemBinaryParams) != 176) @compileError("QsElemBinaryParams ABI size mismatch");
-    if (@sizeOf(QsElemWhereParams) != 240) @compileError("QsElemWhereParams ABI size mismatch");
-    if (@sizeOf(QsElemMatmulGenParams) != 80) @compileError("QsElemMatmulGenParams ABI size mismatch");
-}
-
-pub fn elemUnitBundle(fn_name_z: [:0]const u8, caller: MathCaller) Error!KernelBundle {
-    const u = metal_units.elemUnitFor(fn_name_z) orelse return Error.FunctionNotFound;
-    return .{
-        .fn_name_z = fn_name_z,
-        .msl_source = u.source,
-        .math_mode = types.resolveMode(caller, .fast_lossless, u.modes[0], u.modes[0]),
-    };
-}
-
-fn getElemUnitPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, caller: MathCaller) Error!Pipeline {
-    return cache.getOrCompileBundle(dev, try elemUnitBundle(fn_name_z, caller));
-}
-
-const ArangeI32Arg = enum(u8) { out = 0 };
-const ArangeI32Dims = struct { count: u32 };
-
-fn arangeI32Dims(facts: *const op_contract.Facts(ArangeI32Arg), _: void) op_contract.Error!op_contract.Need(ArangeI32Arg, ArangeI32Dims) {
-    const of = facts.get(.out) orelse return error.InvalidShape;
-    const count = try op_contract.checkedElemCount(of);
-    const count_u = std.math.cast(u32, count) orelse return error.InvalidShape;
-    return .{ .dims = .{ .count = count_u }, .elems = .init(.{ .out = count }) };
-}
-
-const arange_i32_contract: op_contract.OpContract(ArangeI32Arg, OpsMetalRoute, void, ArangeI32Dims) = .{
-    .args = .init(.{
-        .out = .{
-            .role = .buffer_wo,
-            .required = true,
-            .rank = op_contract.Rank.exact(1),
-            .dtypes = op_contract.DTypeSet.only(.int32),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-    }),
-    .kernels = .init(.{ .metal = &.{"qs_arange_i32"} }),
-    .dims = arangeI32Dims,
-};
-
-fn arangeI32Metal(dev: Device, cache: *PipelineCache, enc: *Encoder, out: Tensor, start: i32, step: i32, caller: MathCaller) Error!void {
-    const r = try opsMetalRoute(dev);
-    const facts: op_contract.Facts(ArangeI32Arg) = .init(.{ .out = out.facts() });
-    const val = try op_contract.validate(&arange_i32_contract, r, &facts, {});
-    if (val.dims.count == 0) return;
-    const pso = try getElemUnitPso(dev, cache, "qs_arange_i32", caller);
-    const ticket = val.ticket();
-    const s_v: i32 = start;
-    const st_v: i32 = step;
-    const cnt_v: u32 = val.dims.count;
-    try enc.bindPipeline(ticket, pso);
-    try enc.setTensor(out, 0);
-    try enc.setValue(i32, &s_v, 1);
-    try enc.setValue(i32, &st_v, 2);
-    try enc.setValue(u32, &cnt_v, 3);
-    try enc.launchThreads(ticket, .{ cnt_v, 1, 1 }, .{ @min(cnt_v, 256), 1, 1 });
-}
-
-const CmpGe2dArg = enum(u8) { a = 0, b = 1, out = 2 };
-const CmpGe2dDims = struct { sq: u32, sk: u32, total: u32 };
-
-fn cmpGe2dDims(facts: *const op_contract.Facts(CmpGe2dArg), _: void) op_contract.Error!op_contract.Need(CmpGe2dArg, CmpGe2dDims) {
-    const af = facts.get(.a) orelse return error.InvalidShape;
-    const bf = facts.get(.b) orelse return error.InvalidShape;
-    const of = facts.get(.out) orelse return error.InvalidShape;
-    const sq = try op_contract.checkedDimU32(af.shape[0]);
-    const sk = try op_contract.checkedDimU32(bf.shape[0]);
-    if (of.shape[0] != af.shape[0] or of.shape[1] != bf.shape[0]) return error.InvalidShape;
-    const total = try op_contract.checkedElemCount(of);
-    const total_u = std.math.cast(u32, total) orelse return error.InvalidShape;
-    return .{
-        .dims = .{ .sq = sq, .sk = sk, .total = total_u },
-        .elems = .init(.{ .a = sq, .b = sk, .out = total }),
-    };
-}
-
-const cmp_ge_i32_2d_contract: op_contract.OpContract(CmpGe2dArg, OpsMetalRoute, void, CmpGe2dDims) = .{
-    .args = .init(.{
-        .a = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.exact(1),
-            .dtypes = op_contract.DTypeSet.only(.int32),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-        .b = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.exact(1),
-            .dtypes = op_contract.DTypeSet.only(.int32),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-        .out = .{
-            .role = .buffer_wo,
-            .required = true,
-            .rank = op_contract.Rank.exact(2),
-            .dtypes = op_contract.DTypeSet.only(.bool_),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-    }),
-    .kernels = .init(.{ .metal = &.{"qs_cmp_i32"} }),
-    .dims = cmpGe2dDims,
-};
-
-fn cmpGeI32CausalMetal(dev: Device, cache: *PipelineCache, enc: *Encoder, q_idx: Tensor, k_idx: Tensor, mask: Tensor, caller: MathCaller) Error!void {
-    const r = try opsMetalRoute(dev);
-    const facts: op_contract.Facts(CmpGe2dArg) = .init(.{ .a = q_idx.facts(), .b = k_idx.facts(), .out = mask.facts() });
-    const val = try op_contract.validate(&cmp_ge_i32_2d_contract, r, &facts, {});
-    if (val.dims.total == 0) return;
-    var shape: [8]i32 = @splat(0);
-    shape[0] = @intCast(val.dims.sq);
-    shape[1] = @intCast(val.dims.sk);
-    var a_st: [8]i64 = @splat(0);
-    a_st[0] = 1;
-    var b_st: [8]i64 = @splat(0);
-    b_st[1] = 1;
-    const params: QsElemBinaryParams = .{
-        .total = val.dims.total,
-        .ndim = 2,
-        .op = 2, // >=
-        .is_contig = 0,
-        .shape = shape,
-        .a_strides = a_st,
-        .b_strides = b_st,
-    };
-    const pso = try getElemUnitPso(dev, cache, "qs_cmp_i32", caller);
-    const ticket = val.ticket();
-    try enc.bindPipeline(ticket, pso);
-    try enc.setTensorReadOnly(q_idx, 0);
-    try enc.setTensorReadOnly(k_idx, 1);
-    try enc.setTensor(mask, 2);
-    try enc.setValue(QsElemBinaryParams, &params, 3);
-    try enc.launchThreads(ticket, .{ val.dims.total, 1, 1 }, .{ @min(val.dims.total, 256), 1, 1 });
-}
-
-const WhereCausalArg = enum(u8) { mask = 0, scores_in = 1, min_val = 2, scores_out = 3 };
-const WhereCausalDims = struct { bh: u32, sq: u32, sk: u32, total: u32 };
-
-fn whereCausalDims(facts: *const op_contract.Facts(WhereCausalArg), _: void) op_contract.Error!op_contract.Need(WhereCausalArg, WhereCausalDims) {
-    const mf = facts.get(.mask) orelse return error.InvalidShape;
-    const sf = facts.get(.scores_in) orelse return error.InvalidShape;
-    const vf = facts.get(.min_val) orelse return error.InvalidShape;
-    const of = facts.get(.scores_out) orelse return error.InvalidShape;
-    if (vf.shape[0] != 1) return error.InvalidShape;
-    if (sf.shape[0] != of.shape[0] or sf.shape[1] != of.shape[1] or sf.shape[2] != of.shape[2] or sf.shape[3] != of.shape[3]) return error.InvalidShape;
-    if (mf.shape[0] != sf.shape[2] or mf.shape[1] != sf.shape[3]) return error.InvalidShape;
-    const b = try op_contract.checkedDimU32(sf.shape[0]);
-    const hq = try op_contract.checkedDimU32(sf.shape[1]);
-    const sq = try op_contract.checkedDimU32(sf.shape[2]);
-    const sk = try op_contract.checkedDimU32(sf.shape[3]);
-    const bh = std.math.mul(u32, b, hq) catch return error.InvalidShape;
-    const total = try op_contract.checkedElemCount(of);
-    const total_u = std.math.cast(u32, total) orelse return error.InvalidShape;
-    return .{
-        .dims = .{ .bh = bh, .sq = sq, .sk = sk, .total = total_u },
-        .elems = .init(.{
-            .mask = try op_contract.checkedElemCount(mf),
-            .scores_in = total,
-            .min_val = 1,
-            .scores_out = total,
-        }),
-    };
-}
-
-const where_u16_causal_contract: op_contract.OpContract(WhereCausalArg, OpsMetalRoute, void, WhereCausalDims) = .{
-    .args = .init(.{
-        .mask = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.exact(2),
-            .dtypes = op_contract.DTypeSet.only(.bool_),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-        .scores_in = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.exact(4),
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-        .min_val = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.exact(1),
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-        .scores_out = .{
-            .role = .buffer_wo,
-            .required = true,
-            .rank = op_contract.Rank.exact(4),
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .exact,
-            .in_place_with = null,
-        },
-    }),
-    .kernels = .init(.{ .metal = &.{"qs_where_u16"} }),
-    .dims = whereCausalDims,
-};
-
-fn whereU16CausalMetal(dev: Device, cache: *PipelineCache, enc: *Encoder, mask: Tensor, scores_in: Tensor, min_val: Tensor, scores_out: Tensor, caller: MathCaller) Error!void {
-    const r = try opsMetalRoute(dev);
-    const facts: op_contract.Facts(WhereCausalArg) = .init(.{
-        .mask = mask.facts(),
-        .scores_in = scores_in.facts(),
-        .min_val = min_val.facts(),
-        .scores_out = scores_out.facts(),
-    });
-    const val = try op_contract.validate(&where_u16_causal_contract, r, &facts, {});
-    if (val.dims.total == 0) return;
-    var shape: [8]i32 = @splat(0);
-    shape[0] = @intCast(val.dims.bh);
-    shape[1] = @intCast(val.dims.sq);
-    shape[2] = @intCast(val.dims.sk);
-    const sk64: i64 = @intCast(val.dims.sk);
-    const sq_sk64: i64 = @as(i64, @intCast(val.dims.sq)) * sk64;
-    var c_st: [8]i64 = @splat(0);
-    c_st[1] = sk64;
-    c_st[2] = 1;
-    var a_st: [8]i64 = @splat(0);
-    a_st[0] = sq_sk64;
-    a_st[1] = sk64;
-    a_st[2] = 1;
-    const b_st: [8]i64 = @splat(0);
-    const params: QsElemWhereParams = .{
-        .total = val.dims.total,
-        .ndim = 3,
-        .is_contig = 0,
-        .shape = shape,
-        .c_strides = c_st,
-        .a_strides = a_st,
-        .b_strides = b_st,
-    };
-    const pso = try getElemUnitPso(dev, cache, "qs_where_u16", caller);
-    const ticket = val.ticket();
-    try enc.bindPipeline(ticket, pso);
-    try enc.setTensorReadOnly(mask, 0);
-    try enc.setTensorReadOnly(scores_in, 1);
-    try enc.setTensorReadOnly(min_val, 2);
-    try enc.setTensor(scores_out, 3);
-    try enc.setValue(QsElemWhereParams, &params, 4);
-    try enc.launchThreads(ticket, .{ val.dims.total, 1, 1 }, .{ @min(val.dims.total, 256), 1, 1 });
-}
-
-const MatmulGenBf16Arg = enum(u8) { a = 0, b = 1, out = 2 };
-const MatmulGenBf16Scalars = struct {
-    batch: u32,
-    M: u32,
-    N: u32,
-    K: u32,
-    a_sb: i64,
-    a_sm: i64,
-    a_sk: i64,
-    b_sb: i64,
-    b_sk: i64,
-    b_sn: i64,
-};
-
-fn matmulGenBf16Dims(facts: *const op_contract.Facts(MatmulGenBf16Arg), s: MatmulGenBf16Scalars) op_contract.Error!op_contract.Need(MatmulGenBf16Arg, MatmulGenBf16Scalars) {
-    const af = facts.get(.a) orelse return error.InvalidShape;
-    const bf = facts.get(.b) orelse return error.InvalidShape;
-    const of = facts.get(.out) orelse return error.InvalidShape;
-    if (s.batch == 0 or s.M == 0 or s.N == 0 or s.K == 0) {
-        return .{ .dims = s, .elems = .init(.{ .a = 0, .b = 0, .out = 0 }) };
-    }
-    if (s.a_sk != 1 or s.a_sm < 0 or s.a_sb < 0 or s.b_sb < 0) return error.InvalidShape;
-    const a_ld_u = std.math.cast(u32, s.a_sm) orelse return error.InvalidShape;
-    if (s.M > 1 and a_ld_u < s.K) return error.InvalidShape;
-    try op_contract.checkStridedAccess(af, s.batch, s.M, s.K, a_ld_u, s.a_sb);
-
-    if (s.b_sk == 1 and s.b_sn >= 0) {
-        const b_ld_u = std.math.cast(u32, s.b_sn) orelse return error.InvalidShape;
-        if (s.N > 1 and b_ld_u < s.K) return error.InvalidShape;
-        try op_contract.checkStridedAccess(bf, s.batch, s.N, s.K, b_ld_u, s.b_sb);
-    } else if (s.b_sn == 1 and s.b_sk >= 0) {
-        const b_ld_u = std.math.cast(u32, s.b_sk) orelse return error.InvalidShape;
-        if (s.K > 1 and b_ld_u < s.N) return error.InvalidShape;
-        try op_contract.checkStridedAccess(bf, s.batch, s.K, s.N, b_ld_u, s.b_sb);
-    } else {
-        return error.InvalidShape;
-    }
-
-    const o_mn = try op_contract.checkedMulU64(s.M, s.N);
-    const o_elems = try op_contract.checkedMulU64(s.batch, o_mn);
-    try op_contract.checkStridedAccess(of, s.batch, s.M, s.N, s.N, @intCast(o_mn));
-    return .{
-        .dims = s,
-        .elems = .init(.{
-            .a = try op_contract.checkedMulU64(s.M, s.K),
-            .b = try op_contract.checkedMulU64(s.K, s.N),
-            .out = o_elems,
-        }),
-    };
-}
-
-const matmul_gen_bf16_contract: op_contract.OpContract(MatmulGenBf16Arg, OpsMetalRoute, MatmulGenBf16Scalars, MatmulGenBf16Scalars) = .{
-    .args = .init(.{
-        .a = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .strided }),
-            .extent = .at_least,
-            .in_place_with = null,
-        },
-        .b = .{
-            .role = .buffer_ro,
-            .required = true,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .strided }),
-            .extent = .at_least,
-            .in_place_with = null,
-        },
-        .out = .{
-            .role = .buffer_wo,
-            .required = true,
-            .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = null,
-            .layout = .init(.{ .metal = .row_contiguous }),
-            .extent = .at_least,
-            .in_place_with = null,
-        },
-    }),
-    .kernels = .init(.{ .metal = &.{"qs_matmul_gen_bf16"} }),
-    .dims = matmulGenBf16Dims,
-};
-
-fn matmulGenBf16Metal(dev: Device, cache: *PipelineCache, enc: *Encoder, a: Tensor, b: Tensor, out: Tensor, s: MatmulGenBf16Scalars, caller: MathCaller) Error!void {
-    const r = try opsMetalRoute(dev);
-    const facts: op_contract.Facts(MatmulGenBf16Arg) = .init(.{ .a = a.facts(), .b = b.facts(), .out = out.facts() });
-    const val = try op_contract.validate(&matmul_gen_bf16_contract, r, &facts, s);
-    if (s.batch == 0 or s.M == 0 or s.N == 0 or s.K == 0) return;
-    const params: QsElemMatmulGenParams = .{
-        .batch = s.batch,
-        .M = s.M,
-        .N = s.N,
-        .K = s.K,
-        .a_sb = s.a_sb,
-        .a_sm = s.a_sm,
-        .a_sk = s.a_sk,
-        .b_sb = s.b_sb,
-        .b_sk = s.b_sk,
-        .b_sn = s.b_sn,
-        .alpha = 1.0,
-        .beta = 0.0,
-        .has_c = 0,
-    };
-    const pso = try getElemUnitPso(dev, cache, "qs_matmul_gen_bf16", caller);
-    const ticket = val.ticket();
-    try enc.bindPipeline(ticket, pso);
-    try enc.setTensorReadOnly(a, 0);
-    try enc.setTensorReadOnly(b, 1);
-    try enc.setTensorReadOnly(a, 2);
-    try enc.setTensor(out, 3);
-    try enc.setValue(QsElemMatmulGenParams, &params, 4);
-    try enc.launchThreadgroups(ticket, .{ s.M, ceilDiv(s.N, 8), s.batch }, .{ 64, 1, 1 });
-}
-
-fn reshapeContig2d(t: Tensor, rows: u32, cols: u32) Error!Tensor {
-    const r_i = std.math.cast(i32, rows) orelse return Error.InvalidShape;
-    const c_i = std.math.cast(i32, cols) orelse return Error.InvalidShape;
-    var out = t;
-    out.ndim = 2;
-    out.shape = @splat(0);
-    out.strides = @splat(0);
-    out.shape[0] = r_i;
-    out.shape[1] = c_i;
-    out.strides[0] = c_i;
-    out.strides[1] = 1;
-    return out;
-}
-
-fn sliceBf16View3d(t: Tensor, elem_offset: usize, d0: u32, d1: u32, d2: u32, s0: i64, s1: i64, s2: i64) Error!Tensor {
-    const byte_delta = std.math.mul(usize, elem_offset, 2) catch return Error.InvalidShape;
-    var out = try t.advanceBytes(byte_delta);
-    out.ndim = 3;
-    out.shape = @splat(0);
-    out.strides = @splat(0);
-    out.shape[0] = std.math.cast(i32, d0) orelse return Error.InvalidShape;
-    out.shape[1] = std.math.cast(i32, d1) orelse return Error.InvalidShape;
-    out.shape[2] = std.math.cast(i32, d2) orelse return Error.InvalidShape;
-    const eff_s1: i64 = if (d1 == 1) @as(i64, @intCast(d2)) else s1;
-    const eff_s0: i64 = if (d0 == 1) @as(i64, @intCast(d1)) * eff_s1 else s0;
-    out.strides[0] = eff_s0;
-    out.strides[1] = eff_s1;
-    out.strides[2] = s2;
-    return out;
-}
-
-/// Exact MLX-order batched BF16 matmul used by `sdpaUnfusedMlxBf16` (matching `mlx_matmul` 0-ULP).
-fn dispatchUnfusedBatchedBf16MatmulMlx(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    a: Tensor,
-    b: Tensor,
-    out: Tensor,
-    batch: u32,
-    is_single_total_batch: bool,
-    M: u32,
-    N: u32,
-    K: u32,
-    a_ld: u32,
-    b_ld: u32,
-    a_sb: i64,
-    b_sb: i64,
-    d_sb: i64,
-    b_nt: bool,
-    order: MathOrder,
-    caller: MathCaller,
-) Error!void {
-    if (is_single_total_batch and M == 1 and N == 1) {
-        return bf16DotProductMlxWithCaller(dev, cache, enc, a, b, out, K, caller);
-    }
-    if (b_nt and canUseBf16GemvWideMlx(M, N, K, op_contract.byteOffset(a.facts()), op_contract.byteOffset(b.facts()), a_ld, b_ld, a_sb, b_sb)) {
-        return bf16GemvWideBatchedMlxWithCaller(dev, cache, enc, a, b, out, batch, M, N, K, a_ld, b_ld, a_sb, b_sb, d_sb, caller);
-    }
-    if (M == 1 or N == 1) {
-        const is_b_matrix = (N != 1);
-        const mat_t = if (is_b_matrix) b else a;
-        const vec_t = if (is_b_matrix) a else b;
-        const out_vec_sz: u32 = if (is_b_matrix) N else M;
-        const mat_ld_u: u32 = if (is_b_matrix) b_ld else a_ld;
-        const vec_bs: i64 = if (is_b_matrix) a_sb else b_sb;
-        const mat_bs: i64 = if (is_b_matrix) b_sb else a_sb;
-        const tr_mat: bool = if (is_b_matrix) !b_nt else false;
-        return bf16GemvMlxWithCaller(dev, cache, enc, mat_t, vec_t, out, batch, K, out_vec_sz, mat_ld_u, vec_bs, mat_bs, d_sb, tr_mat, caller);
-    }
-    if (dev.info.supportsNax()) {
-        const lda_i = std.math.cast(i32, a_ld) orelse return Error.InvalidShape;
-        const ldb_i = std.math.cast(i32, b_ld) orelse return Error.InvalidShape;
-        const ldd_i = std.math.cast(i32, N) orelse return Error.InvalidShape;
-        if (caller == .mlx_abi) {
-            return mlx_nax_gemm.mlx_abi.matmulFusedBatched(dev, cache, enc, a, b, out, batch, M, N, K, lda_i, ldb_i, ldd_i, a_sb, b_sb, d_sb, b_nt, order);
-        }
-        return mlx_nax_gemm.matmulFusedBatched(dev, cache, enc, a, b, out, batch, M, N, K, lda_i, ldb_i, ldd_i, a_sb, b_sb, d_sb, b_nt, order);
-    }
-    return matmulGenBf16Metal(dev, cache, enc, a, b, out, .{
-        .batch = batch,
-        .M = M,
-        .N = N,
-        .K = K,
-        .a_sb = a_sb,
-        .a_sm = @intCast(a_ld),
-        .a_sk = 1,
-        .b_sb = b_sb,
-        .b_sk = if (b_nt) 1 else @as(i64, @intCast(b_ld)),
-        .b_sn = if (b_nt) @as(i64, @intCast(b_ld)) else 1,
-    }, caller);
-}
-
-/// Exact Stock MLX unfused BF16 SDPA path callable directly from `ops` on a caller's `*Encoder` (#1302):
-/// `q_scaled = bfloat16(scale) * q -> scores = q_scaled @ k^T -> causal where(finfo(bf16).min) -> softmax(precise=true) -> @ v`.
-/// `scratch` must match `sdpaMlxBf16Scratch(dev.info, .unfused, B, HQ, HKV, SQ, SK, D, is_causal)`.
-pub fn sdpaUnfusedMlxBf16(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    q: Tensor,
-    k: Tensor,
-    v: Tensor,
-    scratch: []const Tensor,
-    out: Tensor,
-    scale: f32,
-    is_causal: bool,
-    order: MathOrder,
-) Error!void {
-    return sdpaUnfusedMlxBf16WithCaller(dev, cache, enc, q, k, v, scratch, out, scale, is_causal, order, .native);
-}
-
-fn sdpaUnfusedMlxBf16WithCaller(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    q: Tensor,
-    k: Tensor,
-    v: Tensor,
-    scratch: []const Tensor,
-    out: Tensor,
-    scale: f32,
-    is_causal: bool,
-    order: MathOrder,
-    caller: MathCaller,
-) Error!void {
-    const r = try sdpaMlxBf16Route(dev, .unfused);
-    const facts: op_contract.Facts(SdpaArg) = .init(.{
-        .q = q.facts(),
-        .k = k.facts(),
-        .v = v.facts(),
-        .out = out.facts(),
-    });
-    const val = try op_contract.validate(&sdpa_mlx_bf16_contract, r, &facts, {});
-    const sd = val.dims.sdpa;
-    const B = sd.B;
-    const HQ = sd.HQ;
-    const HKV = sd.HKV;
-    const SQ = sd.SQ;
-    const SK = sd.SK;
-    const D = sd.D;
-    const n_repeats: u32 = HQ / HKV;
-    const total_bh: u32 = std.math.mul(u32, B, HQ) catch return Error.InvalidShape;
-
-    const splitk_elems = unfusedSplitKScratchElems(dev.info, B, HQ, HKV, SQ, SK, D);
-    const base_scratch: usize = if (is_causal) 6 else 4;
-    const need_scratch: usize = base_scratch + @as(usize, @intFromBool(splitk_elems > 0));
-    if (scratch.len < need_scratch) return Error.InvalidShape;
-
-    const q_scaled = scratch[0];
-    const scores = scratch[1];
-    const probs = scratch[2];
-    const scalars_t = scratch[3];
-    const splitk_opt: ?Tensor = if (splitk_elems > 0) scratch[base_scratch] else null;
-
-    const scale_t = blk_sc: {
-        var t = scalars_t;
-        t.ndim = 1;
-        t.shape = @splat(0);
-        t.strides = @splat(0);
-        t.shape[0] = 1;
-        t.strides[0] = 1;
-        break :blk_sc t;
-    };
-    const min_t = blk_mn: {
-        var t = try scalars_t.advanceBytes(2);
-        t.ndim = 1;
-        t.shape = @splat(0);
-        t.strides = @splat(0);
-        t.shape[0] = 1;
-        t.strides[0] = 1;
-        break :blk_mn t;
-    };
-
-    // 1) Fill bf16(scale) (plus causal mask inputs in parallel before barrier).
-    const scale_bf16_f32: f32 = types.bf16ToF32(types.f32ToBf16(scale));
-    try fillBf16WithCaller(dev, cache, enc, scale_t, scale_bf16_f32, caller);
-    if (is_causal) {
-        const idx_pair = scratch[4];
-        const min_bf16_f32: f32 = types.bf16ToF32(0xFF7F);
-        try fillBf16WithCaller(dev, cache, enc, min_t, min_bf16_f32, caller);
-
-        const q_idx_t = blk_qi: {
-            var t = idx_pair;
-            t.ndim = 1;
-            t.shape = @splat(0);
-            t.strides = @splat(0);
-            t.shape[0] = @intCast(SQ);
-            t.strides[0] = 1;
-            break :blk_qi t;
-        };
-        const k_idx_t = blk_ki: {
-            const delta = std.math.mul(usize, SQ, 4) catch return Error.InvalidShape;
-            var t = try idx_pair.advanceBytes(delta);
-            t.ndim = 1;
-            t.shape = @splat(0);
-            t.strides = @splat(0);
-            t.shape[0] = @intCast(SK);
-            t.strides[0] = 1;
-            break :blk_ki t;
-        };
-        const offset_i32 = std.math.cast(i32, @as(i64, SK) - @as(i64, SQ)) orelse return Error.InvalidShape;
-        try arangeI32Metal(dev, cache, enc, q_idx_t, offset_i32, 1, caller);
-        try arangeI32Metal(dev, cache, enc, k_idx_t, 0, 1, caller);
-        if (enc.recorder == null) enc.memoryBarrierBuffers();
-        try cmpGeI32CausalMetal(dev, cache, enc, q_idx_t, k_idx_t, scratch[5], caller);
-    } else {
-        if (enc.recorder == null) enc.memoryBarrierBuffers();
-    }
-
-    // 2) q_scaled = bfloat16(scale) * q
-    try elemwiseBroadcastWithCaller(dev, cache, enc, scale_t, q, q_scaled, .mul, caller);
-    if (enc.recorder == null) enc.memoryBarrierBuffers();
-
-    // 3) raw_scores = q_scaled @ k^T (write to `probs` if causal so `where` writes to `scores` cleanly).
-    const raw_scores = if (is_causal) probs else scores;
-    const k_sb = k.strides[0];
-    const k_sh = k.strides[1];
-    const k_ss = k.strides[2];
-    const k_ld_u = std.math.cast(u32, if (SK == 1) @as(i64, @intCast(D)) else k_ss) orelse return Error.InvalidShape;
-    const q_sb_elems: i64 = @as(i64, @intCast(SQ)) * @as(i64, @intCast(D));
-    const sc_sb_elems: i64 = @as(i64, @intCast(SQ)) * @as(i64, @intCast(SK));
-
-    if (B == 1 and HKV == 1 and D > 1 and SK > 1 and k_ss == @as(i64, @intCast(D))) {
-        const total_m: u32 = std.math.mul(u32, HQ, SQ) catch return Error.InvalidShape;
-        const q2 = try reshapeContig2d(q_scaled, total_m, D);
-        const k2 = try reshapeContig2d(k, SK, D);
-        const s2 = try reshapeContig2d(raw_scores, total_m, SK);
-        if (total_m == 1 and SK == 1) {
-            try bf16DotProductMlxWithCaller(dev, cache, enc, q2, k2, s2, D, caller);
-        } else if (dev.info.supportsNax() and total_m > 1 and SK > 1 and
-            !canUseBf16GemvWideMlx(total_m, SK, D, op_contract.byteOffset(q2.facts()), op_contract.byteOffset(k2.facts()), D, D, 0, 0))
-        {
-            try mlx_nax_gemm.bf16GemmMlxNaxWithCaller(dev, cache, enc, q2, k2, s2, splitk_opt, true, order, caller);
-        } else {
-            try matmulWithCaller(dev, cache, enc, q2, k2, s2, true, order, caller);
-        }
-    } else if (n_repeats == 1 and (B == 1 or k_sb == @as(i64, @intCast(HKV)) * k_sh)) {
-        const q3 = try sliceBf16View3d(q_scaled, 0, total_bh, SQ, D, q_sb_elems, D, 1);
-        const k3 = try sliceBf16View3d(k, 0, total_bh, SK, D, k_sh, k_ss, 1);
-        const s3 = try sliceBf16View3d(raw_scores, 0, total_bh, SQ, SK, sc_sb_elems, SK, 1);
-        try dispatchUnfusedBatchedBf16MatmulMlx(
-            dev,
-            cache,
-            enc,
-            q3,
-            k3,
-            s3,
-            total_bh,
-            total_bh == 1,
-            SQ,
-            SK,
-            D,
-            D,
-            k_ld_u,
-            q_sb_elems,
-            k_sh,
-            sc_sb_elems,
-            SK > 1,
-            order,
-            caller,
-        );
-    } else {
-        for (0..B) |bi| {
-            for (0..HKV) |hi| {
-                const h_off: usize = (bi * @as(usize, HQ) + hi * @as(usize, n_repeats));
-                const q_off: usize = h_off * @as(usize, @intCast(q_sb_elems));
-                const s_off: usize = h_off * @as(usize, @intCast(sc_sb_elems));
-                const k_off: usize = @intCast(@as(i64, @intCast(bi)) * k_sb + @as(i64, @intCast(hi)) * k_sh);
-                const q3 = try sliceBf16View3d(q_scaled, q_off, n_repeats, SQ, D, q_sb_elems, D, 1);
-                const k3 = try sliceBf16View3d(k, k_off, 1, SK, D, 0, k_ss, 1);
-                const s3 = try sliceBf16View3d(raw_scores, s_off, n_repeats, SQ, SK, sc_sb_elems, SK, 1);
-                try dispatchUnfusedBatchedBf16MatmulMlx(
-                    dev,
-                    cache,
-                    enc,
-                    q3,
-                    k3,
-                    s3,
-                    n_repeats,
-                    total_bh == 1,
-                    SQ,
-                    SK,
-                    D,
-                    D,
-                    k_ld_u,
-                    q_sb_elems,
-                    0,
-                    sc_sb_elems,
-                    SK > 1,
-                    order,
-                    caller,
-                );
-            }
-        }
-    }
-    if (enc.recorder == null) enc.memoryBarrierBuffers();
-
-    // 4) Optional causal mask: scores = where(mask, raw_scores, finfo(bf16).min)
-    if (is_causal) {
-        try whereU16CausalMetal(dev, cache, enc, scratch[5], probs, min_t, scores, caller);
-        if (enc.recorder == null) enc.memoryBarrierBuffers();
-    }
-
-    // 5) probs = softmax(scores, axis=-1, precise=true)
-    try softmaxAxisPreciseWithCaller(dev, cache, enc, scores, probs, 3, true, order, caller);
-    if (enc.recorder == null) enc.memoryBarrierBuffers();
-
-    // 6) out = probs @ v
-    const v_sb = v.strides[0];
-    const v_sh = v.strides[1];
-    const v_ss = v.strides[2];
-    const v_ld_u = std.math.cast(u32, if (SK == 1) @as(i64, @intCast(D)) else v_ss) orelse return Error.InvalidShape;
-
-    if (B == 1 and HKV == 1 and (SK == 1 or v_ss == @as(i64, @intCast(D)))) {
-        const total_m: u32 = std.math.mul(u32, HQ, SQ) catch return Error.InvalidShape;
-        const p2 = try reshapeContig2d(probs, total_m, SK);
-        const v2 = try reshapeContig2d(v, SK, D);
-        const o2 = try reshapeContig2d(out, total_m, D);
-        if (total_m == 1 and D == 1) {
-            try bf16DotProductMlxWithCaller(dev, cache, enc, p2, v2, o2, SK, caller);
-        } else if (dev.info.supportsNax() and total_m > 1 and D > 1) {
-            try mlx_nax_gemm.bf16GemmMlxNaxWithCaller(dev, cache, enc, p2, v2, o2, splitk_opt, false, order, caller);
-        } else {
-            try matmulWithCaller(dev, cache, enc, p2, v2, o2, false, order, caller);
-        }
-    } else if (n_repeats == 1 and (B == 1 or v_sb == @as(i64, @intCast(HKV)) * v_sh)) {
-        const p3 = try sliceBf16View3d(probs, 0, total_bh, SQ, SK, sc_sb_elems, SK, 1);
-        const v3 = try sliceBf16View3d(v, 0, total_bh, SK, D, v_sh, v_ss, 1);
-        const o3 = try sliceBf16View3d(out, 0, total_bh, SQ, D, q_sb_elems, D, 1);
-        try dispatchUnfusedBatchedBf16MatmulMlx(
-            dev,
-            cache,
-            enc,
-            p3,
-            v3,
-            o3,
-            total_bh,
-            total_bh == 1,
-            SQ,
-            D,
-            SK,
-            SK,
-            v_ld_u,
-            sc_sb_elems,
-            v_sh,
-            q_sb_elems,
-            false,
-            order,
-            caller,
-        );
-    } else {
-        for (0..B) |bi| {
-            for (0..HKV) |hi| {
-                const h_off: usize = (bi * @as(usize, HQ) + hi * @as(usize, n_repeats));
-                const p_off: usize = h_off * @as(usize, @intCast(sc_sb_elems));
-                const o_off: usize = h_off * @as(usize, @intCast(q_sb_elems));
-                const v_off: usize = @intCast(@as(i64, @intCast(bi)) * v_sb + @as(i64, @intCast(hi)) * v_sh);
-                const p3 = try sliceBf16View3d(probs, p_off, n_repeats, SQ, SK, sc_sb_elems, SK, 1);
-                const v3 = try sliceBf16View3d(v, v_off, 1, SK, D, 0, v_ss, 1);
-                const o3 = try sliceBf16View3d(out, o_off, n_repeats, SQ, D, q_sb_elems, D, 1);
-                try dispatchUnfusedBatchedBf16MatmulMlx(
-                    dev,
-                    cache,
-                    enc,
-                    p3,
-                    v3,
-                    o3,
-                    n_repeats,
-                    total_bh == 1,
-                    SQ,
-                    D,
-                    SK,
-                    SK,
-                    v_ld_u,
-                    sc_sb_elems,
-                    0,
-                    q_sb_elems,
-                    false,
-                    order,
-                    caller,
-                );
-            }
-        }
-    }
-}
-
-/// Runs bf16 SDPA in MLX's order using the kernel `sdpaMlxBf16Kernel` chose and the scratch
-/// `sdpaMlxBf16Scratch` sized for it. Both `mlx_fast_scaled_dot_product_attention` and stand-in
-/// plugin hooks call this single owner (#562, #1302).
+/// Runs a fused bf16 SDPA kernel in MLX's order using the kernel `sdpaMlxBf16Kernel` chose and
+/// the scratch `sdpaMlxBf16Scratch` sized for it (ignored for `.vector`, `.full_nax`, `.generic`).
+/// Refuses `.unfused` with `Error.UnsupportedOperation`; the single unfused implementation lives
+/// in `mlx.zig`. Both `mlx_fast_scaled_dot_product_attention` and stand-in hooks call here (#562, #1302).
 pub fn sdpaMlxBf16(
     dev: Device,
     cache: *PipelineCache,
@@ -7387,7 +6482,7 @@ pub fn sdpaMlxBf16(
     q: Tensor,
     k: Tensor,
     v: Tensor,
-    scratch: []const Tensor,
+    scratch: [3]?Tensor,
     out: Tensor,
     scale: f32,
     is_causal: bool,
@@ -7404,7 +6499,7 @@ fn sdpaMlxBf16WithCaller(
     q: Tensor,
     k: Tensor,
     v: Tensor,
-    scratch: []const Tensor,
+    scratch: [3]?Tensor,
     out: Tensor,
     scale: f32,
     is_causal: bool,
@@ -7422,15 +6517,8 @@ fn sdpaMlxBf16WithCaller(
     const sd = val.dims.sdpa;
     const causal_offset: u32 = if (is_causal and sd.SK >= sd.SQ) sd.SK - sd.SQ else 0;
     switch (val.route) {
-        .metal_unfused => try sdpaUnfusedMlxBf16WithCaller(dev, cache, enc, q, k, v, scratch, out, scale, is_causal, order, caller),
-        .metal_split_nax => {
-            if (scratch.len < 3) return Error.InvalidShape;
-            try mlx_nax_sdpa.splitSdpaMlxNaxWithCaller(dev, cache, enc, q, k, v, scratch[0], scratch[1], scratch[2], out, scale, is_causal, order, caller);
-        },
-        .metal_two_pass => {
-            if (scratch.len < 3) return Error.InvalidShape;
-            try denseSdpaMlx2PassBf16WithCaller(dev, cache, enc, q, k, v, scratch[0], scratch[1], scratch[2], out, scale, is_causal, causal_offset, kernel.two_pass, caller);
-        },
+        .metal_split_nax => try mlx_nax_sdpa.splitSdpaMlxNaxWithCaller(dev, cache, enc, q, k, v, scratch[0] orelse return Error.InvalidShape, scratch[1] orelse return Error.InvalidShape, scratch[2] orelse return Error.InvalidShape, out, scale, is_causal, order, caller),
+        .metal_two_pass => try denseSdpaMlx2PassBf16WithCaller(dev, cache, enc, q, k, v, scratch[0] orelse return Error.InvalidShape, scratch[1] orelse return Error.InvalidShape, scratch[2] orelse return Error.InvalidShape, out, scale, is_causal, causal_offset, kernel.two_pass, caller),
         .metal_vector, .metal_generic => try sdpaWithCaller(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, order, caller),
         .metal_full_nax => {
             if (caller == .mlx_abi) {
@@ -10326,7 +9414,7 @@ test "ops: every dispatched kernel literal matches quickgroup-ops or quickgroup-
         if (raw.len < 2 + prefix.len) continue;
         const inner = raw[1 .. raw.len - 1];
         if (!std.mem.startsWith(u8, inner, prefix)) continue;
-        if (!known.contains(inner) and metal_units.elemUnitFor(inner) == null) {
+        if (!known.contains(inner)) {
             std.debug.print("ops.zig: unknown kernel literal '{s}'\n", .{inner});
             return error.UnknownKernelLiteral;
         }
@@ -10559,21 +9647,6 @@ pub const mlx_abi = struct {
     ) Error!void {
         return sdpaWithCaller(dev, cache, enc, q, k, v, out, scale, is_causal, causal_offset, order, .mlx_abi);
     }
-    pub fn sdpaUnfusedMlxBf16(
-        dev: Device,
-        cache: *PipelineCache,
-        enc: *Encoder,
-        q: Tensor,
-        k: Tensor,
-        v: Tensor,
-        scratch: []const Tensor,
-        out: Tensor,
-        scale: f32,
-        is_causal: bool,
-        order: MathOrder,
-    ) Error!void {
-        return sdpaUnfusedMlxBf16WithCaller(dev, cache, enc, q, k, v, scratch, out, scale, is_causal, order, .mlx_abi);
-    }
     pub fn sdpaMlxBf16(
         dev: Device,
         cache: *PipelineCache,
@@ -10582,7 +9655,7 @@ pub const mlx_abi = struct {
         q: Tensor,
         k: Tensor,
         v: Tensor,
-        scratch: []const Tensor,
+        scratch: [3]?Tensor,
         out: Tensor,
         scale: f32,
         is_causal: bool,

@@ -1407,3 +1407,17 @@ omlx.smoke.qmm_f16	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_ve
 omlx.smoke.linear_f32	mlx_transpose+mlx_addmm	linear_bias	8	float32	2x64	14,12,13
 omlx.smoke.qlinear_f32	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul+mlx_add	qlinear_b8g64	8	float32	2x64	12,14,13
 omlx.sdpa.fused_refusal.q_gt_k	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_fused_refusal	32	bfloat16	1x2x16x256	11,19,31
+sdpa.bf16.gqa8.vector.sq1	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_causal	1	bfloat16	1x2x512x256	11,19,31
+sdpa.bf16.gqa8.vector.sq4_causal	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_causal	4	bfloat16	1x2x512x256	11,19,31
+sdpa.bf16.gqa8.vector.sq4_nocausal	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_nocausal	4	bfloat16	1x2x512x256	11,19,31
+sdpa.bf16.gqa8.twopass.sq1	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_causal	1	bfloat16	1x2x4096x256	11,19,31
+sdpa.bf16.gqa8.twopass.sq2_causal	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_causal	2	bfloat16	1x2x4096x256	11,19,31
+sdpa.bf16.gqa8.unfused.sq6_sk64_causal	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_causal	6	bfloat16	1x2x64x256	11,19,31
+sdpa.bf16.gqa8.unfused.sq6_sk64_nocausal	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_nocausal	6	bfloat16	1x2x64x256	11,19,31
+sdpa.bf16.gqa8.split_nax.sq6_sk256_causal	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_causal	6	bfloat16	1x2x256x256	11,19,31
+sdpa.bf16.gqa8.split_nax.sq6_sk256_nocausal	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_nocausal	6	bfloat16	1x2x256x256	11,19,31
+sdpa.bf16.gqa8.unfused.sq12_d256_causal	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_causal	12	bfloat16	1x2x64x256	11,19,31
+sdpa.bf16.gqa8.unfused.sq12_d256_nocausal	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_nocausal	12	bfloat16	1x2x64x256	11,19,31
+sdpa.bf16.gqa8.unfused.sq12_d192_causal	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_causal	12	bfloat16	1x2x64x192	11,19,31
+sdpa.bf16.gqa8.unfused.masked_sq12_d256	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_masked	12	bfloat16	1x2x64x256	11,19,31,37
+sdpa.bf16.gqa8.unfused.masked_sq6_d256	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_masked	6	bfloat16	1x2x256x256	11,19,31,37

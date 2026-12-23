@@ -13980,42 +13980,34 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     const causal_offset: u32 = if (is_causal and SK >= SQ) SK - SQ else 0;
 
     // Single-owner BF16 SDPA routing (`ops.sdpaMlxBf16Kernel` / `ops.sdpaMlxBf16Scratch` / `ops.mlx_abi.sdpaMlxBf16`, #562/#1302):
-    // covers unfused (masked and unmasked), split NAX, 2-pass, vector, full NAX, and generic with no local rules.
+    // ops decides the kernel and sizes/dispatches the fused ones; unfused stays once in `runUnfusedSdpaMlxBf16`.
     if (window_size < 0 and work_dt == .bfloat16 and !has_sinks) {
         const rt = getRuntime() catch return -1;
         if (ext.ops.sdpaMlxBf16Kernel(rt.ctx.dev.info, B, HQ, HKV, SQ, SK, D, is_causal, has_mask_arr, force_fused)) |kernel| {
-            if (has_mask_arr) {
-                return runUnfusedSdpaMlxBf16(res, qb, kb, vb, scale, is_causal, mb_raw);
+            if (kernel == .unfused) {
+                return runUnfusedSdpaMlxBf16(res, qb, kb, vb, scale, is_causal, if (has_mask_arr) mb_raw else null);
             }
-            const scratch_plan = ext.ops.sdpaMlxBf16Scratch(rt.ctx.dev.info, kernel, B, HQ, HKV, SQ, SK, D, is_causal) catch return -1;
-            const n_scratch: usize = scratch_plan.len;
             const sdpa_spec: OutputSpec = .{ .dims = qb.meta().shapeSlice(), .dt = work_dt };
-            var specs_buf: [ext.ops.MAX_SDPA_MLX_BF16_SCRATCH + 1]OutputSpec = undefined;
-            for (scratch_plan.slice(), 0..) |*spec, i| {
-                specs_buf[i] = .{ .dims = spec.shape(), .dt = spec.dtype };
-            }
-            specs_buf[n_scratch] = sdpa_spec;
-            var outs_buf: [ext.ops.MAX_SDPA_MLX_BF16_SCRATCH + 1]*ArrayBox = undefined;
             const RunnerSdpaMlx = struct {
                 fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, qt: ext.Tensor, kt: ext.Tensor, vt: ext.Tensor, kern: ext.ops.SdpaMlxBf16Kernel, sc: f32, caus: bool) ext.Error!void {
-                    var scr_buf: [ext.ops.MAX_SDPA_MLX_BF16_SCRATCH]ext.Tensor = undefined;
-                    const ns = outs.len - 1;
-                    for (0..ns) |i| scr_buf[i] = outs[i].outputTensor();
-                    return ext.ops.mlx_abi.sdpaMlxBf16(ctx.dev, &ctx.pipelines, enc, kern, qt, kt, vt, scr_buf[0..ns], outs[ns].outputTensor(), sc, caus, abi_order);
+                    const scratch: [3]?ext.Tensor = if (outs.len == 4) .{ outs[0].outputTensor(), outs[1].outputTensor(), outs[2].outputTensor() } else .{ null, null, null };
+                    return ext.ops.mlx_abi.sdpaMlxBf16(ctx.dev, &ctx.pipelines, enc, kern, qt, kt, vt, scratch, outs[outs.len - 1].outputTensor(), sc, caus, abi_order);
                 }
             };
-            encodeOpImpl(
-                true,
-                &.{ qb, kb, vb },
-                &.{},
-                specs_buf[0 .. n_scratch + 1],
-                outs_buf[0 .. n_scratch + 1],
-                null,
-                RunnerSdpaMlx.run,
-                .{ (qb.gpuTensor() catch return -1), (kb.gpuTensor() catch return -1), (vb.gpuTensor() catch return -1), kernel, scale, is_causal },
-            ) catch return -1;
-            for (0..n_scratch) |i| outs_buf[i].release();
-            const out = outs_buf[n_scratch];
+            const args = .{ (qb.gpuTensor() catch return -1), (kb.gpuTensor() catch return -1), (vb.gpuTensor() catch return -1), kernel, scale, is_causal };
+            const scr_opt = ext.ops.sdpaMlxBf16Scratch(kernel, B, HQ, SQ, D) catch return -1;
+            const out: *ArrayBox = if (scr_opt) |scr| blk_scr: {
+                const outs = encodeOpAllocN(4, &.{ qb, kb, vb }, .{
+                    .{ .dims = scr[0].shape(), .dt = scr[0].dtype },
+                    .{ .dims = scr[1].shape(), .dt = scr[1].dtype },
+                    .{ .dims = scr[2].shape(), .dt = scr[2].dtype },
+                    sdpa_spec,
+                }, RunnerSdpaMlx.run, args) catch return -1;
+                outs[0].release();
+                outs[1].release();
+                outs[2].release();
+                break :blk_scr outs[3];
+            } else encodeOpAlloc1(&.{ qb, kb, vb }, sdpa_spec, RunnerSdpaMlx.run, args) catch return -1;
             defer out.release();
             if (qb_raw.meta().dtype != .bfloat16) {
                 const casted = castBox(out, qb_raw.meta().dtype) catch return -1;
