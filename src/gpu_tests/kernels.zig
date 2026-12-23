@@ -2372,3 +2372,90 @@ test "gpu: #562 D1 custom kernel compiles .mlx_safe under both fast_lossless and
     }
     try case.finish();
 }
+
+test "gpu: registerPrecompiledLibrary shares one MTLLibrary handle and tracks runtime JIT compiles by name" {
+    const fc_probe_metallib = @import("fc_probe_metallib");
+
+    var ctx = qs.Context.initBackend(std.testing.allocator, .metal) catch |err| return common.handleMissingDevice(err);
+    defer ctx.deinit();
+
+    const mc = qs.backend.metal.c;
+    const lv = ctx.dev.info.api_version;
+
+    // 1. Fail-closed validation on empty metallib, lang_ver=0, and invalid MathMode(2).
+    const bad_sha: [32]u8 = @splat(0x5a);
+    const dummy_lib = "MTLB";
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, ctx.dev.registerPrecompiledLibrary(&.{}, &.{}));
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, ctx.dev.registerPrecompiledLibrary(
+        dummy_lib,
+        &.{.{ .source_sha256 = bad_sha, .lang_ver = 0, .math_mode = 0 }},
+    ));
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, ctx.dev.registerPrecompiledLibrary(
+        dummy_lib,
+        &.{.{ .source_sha256 = bad_sha, .lang_ver = lv, .math_mode = 2 }},
+    ));
+
+    // 2. Register ONE metallib with TWO distinct source digests; compiling both must hit the
+    //    precompiled registry with zero runtime JIT compiles and load only ONE MTLLibrary handle.
+    if (comptime fc_probe_metallib.precompile_enabled and fc_probe_metallib.entries.len >= 1) {
+        const probe_bytes = fc_probe_metallib.entries[0].metallib;
+        try std.testing.expect(std.mem.startsWith(u8, probe_bytes, "MTLB"));
+        const fake_src_a = "// qs-aot-shared-lib-test-unit-A\n";
+        const fake_src_b = "// qs-aot-shared-lib-test-unit-B\n";
+        const manifest = [_]qs.PrecompiledEntry{
+            qs.PrecompiledEntry.init(qs.metal_units.sourceSha256(fake_src_a), lv, .fast),
+            qs.PrecompiledEntry.init(qs.metal_units.sourceSha256(fake_src_b), lv, .mlx_safe),
+        };
+        try ctx.dev.registerPrecompiledLibrary(probe_bytes, &manifest);
+
+        const rt_before = ctx.dev.runtimeCompileCount();
+        const loaded_before = mc.C.call(.qs_library_precompiled_loaded_count, .{});
+
+        var fc_a: qs.FnConstants = .{};
+        try fc_a.putBool(0, true);
+        try fc_a.putUint32(1, 5);
+        try fc_a.putUint32(2, 7);
+        var p_a = try ctx.dev.compileKernelFc(.msl, fake_src_a, "fc_shared_a_k", .fast, &fc_a);
+        defer p_a.deinit();
+
+        var fc_signed: qs.FnConstants = .{};
+        try fc_signed.putInt32(3, -7);
+        var p_b = try ctx.dev.compileKernelFc(.msl, fake_src_b, "fc_signed_k", .mlx_safe, &fc_signed);
+        defer p_b.deinit();
+
+        try std.testing.expectEqual(rt_before, ctx.dev.runtimeCompileCount());
+        try std.testing.expectEqual(loaded_before + 1, mc.C.call(.qs_library_precompiled_loaded_count, .{}));
+        try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
+            ctx.dev.raw,
+            fake_src_a.ptr,
+            fake_src_a.len,
+            lv,
+            @intFromEnum(qs.MathMode.fast),
+        }));
+        try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
+            ctx.dev.raw,
+            fake_src_b.ptr,
+            fake_src_b.len,
+            lv,
+            @intFromEnum(qs.MathMode.mlx_safe),
+        }));
+    }
+
+    // 3. Unregistered MSL kernel triggers exactly one runtime compile and records its exact fn_name.
+    const jit_src =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void qs_test_aot_jit_probe_kernel(device uint* out [[buffer(0)]]) { out[0] = 42u; }
+    ;
+    const rt_pre_jit = ctx.dev.runtimeCompileCount();
+    var p_jit = try ctx.dev.compileKernel(.msl, jit_src, "qs_test_aot_jit_probe_kernel", .fast);
+    defer p_jit.deinit();
+    try std.testing.expectEqual(rt_pre_jit + 1, ctx.dev.runtimeCompileCount());
+    var name_buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("qs_test_aot_jit_probe_kernel", ctx.dev.runtimeCompileName(rt_pre_jit, &name_buf));
+
+    // Re-compiling the same source hits the in-memory library cache (no second runtime compile).
+    var p_jit2 = try ctx.dev.compileKernel(.msl, jit_src, "qs_test_aot_jit_probe_kernel", .fast);
+    defer p_jit2.deinit();
+    try std.testing.expectEqual(rt_pre_jit + 1, ctx.dev.runtimeCompileCount());
+}
