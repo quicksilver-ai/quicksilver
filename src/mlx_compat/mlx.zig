@@ -17119,6 +17119,11 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     const has_mask_arr = (mb_raw != null);
     if (mb_raw) |mb| {
         const mt = mb.meta();
+        // Stock MLX fast.cpp:942-946: array mask dtype must promote to the output dtype
+        // (for bfloat16 queries: bool, bfloat16, and integer types; float32 and float16 are rejected).
+        if (dtype_rules.promote(mt.dtype, work_dt) != work_dt) {
+            return failErr("[scaled_dot_product_attention] Mask type must promote to output type.");
+        }
         if (mt.ndim > 4) {
             return failErr("mlx_fast_sdpa: mask_arr must have rank <= 4");
         }
@@ -17163,7 +17168,7 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
             const sdpa_spec: OutputSpec = .{ .dims = qb.meta().shapeSlice(), .dt = work_dt };
             const out: *ArrayBox = if (has_mask_arr) blk_nax_mask: {
                 const mb = mb_raw.?;
-                const m_typed: *ArrayBox = if (mb.meta().dtype == .bool_ or mb.meta().dtype == .bfloat16 or mb.meta().dtype == .float32) blk_mt: {
+                const m_typed: *ArrayBox = if (mb.meta().dtype == .bool_ or mb.meta().dtype == .bfloat16) blk_mt: {
                     mb.retain();
                     break :blk_mt mb;
                 } else (castBox(mb, .bfloat16) catch return -1);

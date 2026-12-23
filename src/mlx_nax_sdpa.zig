@@ -190,9 +190,14 @@ pub fn supportsSplitNax(D: u32) bool {
     return D == 64 or D == 128 or D == 256;
 }
 
-/// Returns true for head dimensions implemented by the exact MLX NAX full kernels
-/// (`64, 96, 128, 256`, matching Stock MLX `scaled_dot_product_attention.cpp`).
+/// Returns true for head dimensions implemented by the native NAX full kernels (`64, 128, 256`).
 pub fn supportsFullNax(D: u32) bool {
+    return D == 64 or D == 128 or D == 256;
+}
+
+/// Returns true for head dimensions implemented by the Stock MLX 0.33.0 BF16 NAX full kernels
+/// (`64, 96, 128, 256`, matching `scaled_dot_product_attention.cpp`). Scoped to the `mlx_*` owner.
+pub fn supportsFullNaxMlx(D: u32) bool {
     return D == 64 or D == 96 or D == 128 or D == 256;
 }
 
@@ -432,16 +437,12 @@ const full_sdpa_nax_kernels: std.enums.EnumArray(FullSdpaNaxRoute, []const [:0]c
         "qs_mlx_attn_nax_bf16_d64",
         "steel_attention_nax_bfloat16_bq64_bk32_bd64_wm4_wn1_maskbool",
         "steel_attention_nax_bfloat16_bq64_bk32_bd64_wm4_wn1_maskbfloat16",
-        "steel_attention_nax_bfloat16_bq64_bk32_bd64_wm4_wn1_maskfloat",
         "steel_attention_nax_bfloat16_bq64_bk32_bd96_wm4_wn1_maskbool",
         "steel_attention_nax_bfloat16_bq64_bk32_bd96_wm4_wn1_maskbfloat16",
-        "steel_attention_nax_bfloat16_bq64_bk32_bd96_wm4_wn1_maskfloat",
         "steel_attention_nax_bfloat16_bq64_bk32_bd128_wm4_wn1_maskbool",
         "steel_attention_nax_bfloat16_bq64_bk32_bd128_wm4_wn1_maskbfloat16",
-        "steel_attention_nax_bfloat16_bq64_bk32_bd128_wm4_wn1_maskfloat",
         "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbool",
         "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbfloat16",
-        "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskfloat",
     },
 });
 
@@ -481,25 +482,21 @@ fn stockFullSdpaNaxKernelName(D: u32, mask_dt: types.DType) Error![:0]const u8 {
         64 => switch (mask_dt) {
             .bool_ => "steel_attention_nax_bfloat16_bq64_bk32_bd64_wm4_wn1_maskbool",
             .bfloat16 => "steel_attention_nax_bfloat16_bq64_bk32_bd64_wm4_wn1_maskbfloat16",
-            .float32 => "steel_attention_nax_bfloat16_bq64_bk32_bd64_wm4_wn1_maskfloat",
             else => Error.UnsupportedDType,
         },
         96 => switch (mask_dt) {
             .bool_ => "steel_attention_nax_bfloat16_bq64_bk32_bd96_wm4_wn1_maskbool",
             .bfloat16 => "steel_attention_nax_bfloat16_bq64_bk32_bd96_wm4_wn1_maskbfloat16",
-            .float32 => "steel_attention_nax_bfloat16_bq64_bk32_bd96_wm4_wn1_maskfloat",
             else => Error.UnsupportedDType,
         },
         128 => switch (mask_dt) {
             .bool_ => "steel_attention_nax_bfloat16_bq64_bk32_bd128_wm4_wn1_maskbool",
             .bfloat16 => "steel_attention_nax_bfloat16_bq64_bk32_bd128_wm4_wn1_maskbfloat16",
-            .float32 => "steel_attention_nax_bfloat16_bq64_bk32_bd128_wm4_wn1_maskfloat",
             else => Error.UnsupportedDType,
         },
         256 => switch (mask_dt) {
             .bool_ => "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbool",
             .bfloat16 => "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbfloat16",
-            .float32 => "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskfloat",
             else => Error.UnsupportedDType,
         },
         else => Error.UnsupportedOperation,
@@ -610,9 +607,6 @@ fn dispatchFullSdpaNaxMetal(
     const d = val.dims.sdpa;
     if (!supportsFullNax(d.D)) return Error.UnsupportedOperation;
     if (d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0) return;
-    if (d.D == 96) {
-        return fullSdpaMlxNaxStockImpl(dev, cache, enc, val.ticket(), d, q, k, v, o, null, .{ 0, 0, 0 }, scale, is_causal, val.dims.ql_off, caller);
-    }
     return fullSdpaMlxNaxImpl(dev, cache, enc, val.ticket(), d, q, k, v, o, scale, is_causal, val.dims.ql_off, order, caller);
 }
 
@@ -631,11 +625,12 @@ pub fn fullSdpaMlxNaxWithMaskCaller(
     order: MathOrder,
     caller: MathCaller,
 ) Error!void {
-    if (mask_opt == null) {
+    if (mask_opt == null and !(q.ndim == 4 and q.shape[3] == 96)) {
         return fullSdpaMlxNaxWithCaller(dev, cache, enc, q, k, v, o, scale, is_causal, order, caller);
     }
-    const m = mask_opt.?;
-    if (m.ndim == 0 or m.strides[m.ndim - 1] != 1) return Error.InvalidShape;
+    if (mask_opt) |m| {
+        if (m.ndim == 0 or m.strides[m.ndim - 1] != 1) return Error.InvalidShape;
+    }
     const r = try mlxNaxSdpaRoute(dev);
     const facts: op_contract.Facts(FullSdpaNaxArg) = .init(.{
         .q = q.facts(),
@@ -645,10 +640,10 @@ pub fn fullSdpaMlxNaxWithMaskCaller(
     });
     const val = try op_contract.validate(&full_sdpa_nax_right_aligned_contract, r, &facts, {});
     const d = val.dims.sdpa;
-    if (!supportsFullNax(d.D)) return Error.UnsupportedOperation;
+    if (!supportsFullNaxMlx(d.D)) return Error.UnsupportedOperation;
     if (d.B == 0 or d.HQ == 0 or d.SQ == 0 or d.SK == 0) return;
     switch (val.route) {
-        .metal_nax => try fullSdpaMlxNaxStockImpl(dev, cache, enc, val.ticket(), d, q, k, v, o, m, mask_strides, scale, is_causal, val.dims.ql_off, caller),
+        .metal_nax => try fullSdpaMlxNaxStockImpl(dev, cache, enc, val.ticket(), d, q, k, v, o, mask_opt, mask_strides, scale, is_causal, val.dims.ql_off, caller),
     }
 }
 
@@ -925,7 +920,7 @@ fn dispatchSplitSdpaNaxMetal(
     caller: MathCaller,
 ) Error!void {
     const dims = val.dims.sdpa;
-    if (!supportsFullNax(dims.D)) return Error.UnsupportedOperation;
+    if (!supportsSplitNax(dims.D)) return Error.UnsupportedOperation;
     if (dims.B == 0 or dims.HQ == 0 or dims.SQ == 0 or dims.SK == 0) return;
 
     const bk: u32 = 32;

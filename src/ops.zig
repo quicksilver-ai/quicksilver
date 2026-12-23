@@ -6406,7 +6406,7 @@ pub fn sdpaMlxBf16Kernel(
         return .vector;
     }
 
-    if ((!is_causal or SQ <= SK) and info.supportsNax() and mlx_nax_sdpa.supportsFullNax(D)) {
+    if ((!is_causal or SQ <= SK) and info.supportsNax() and mlx_nax_sdpa.supportsFullNaxMlx(D)) {
         return .full_nax;
     }
 
@@ -6578,16 +6578,12 @@ pub const sdpa_mlx_bf16_contract: op_contract.OpContract(
             "qs_mlx_attn_nax_bf16_d64",
             "steel_attention_nax_bfloat16_bq64_bk32_bd64_wm4_wn1_maskbool",
             "steel_attention_nax_bfloat16_bq64_bk32_bd64_wm4_wn1_maskbfloat16",
-            "steel_attention_nax_bfloat16_bq64_bk32_bd64_wm4_wn1_maskfloat",
             "steel_attention_nax_bfloat16_bq64_bk32_bd96_wm4_wn1_maskbool",
             "steel_attention_nax_bfloat16_bq64_bk32_bd96_wm4_wn1_maskbfloat16",
-            "steel_attention_nax_bfloat16_bq64_bk32_bd96_wm4_wn1_maskfloat",
             "steel_attention_nax_bfloat16_bq64_bk32_bd128_wm4_wn1_maskbool",
             "steel_attention_nax_bfloat16_bq64_bk32_bd128_wm4_wn1_maskbfloat16",
-            "steel_attention_nax_bfloat16_bq64_bk32_bd128_wm4_wn1_maskfloat",
             "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbool",
             "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbfloat16",
-            "steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskfloat",
         },
         .metal_generic = &.{"qs_dense_sdpa_mlx_bf16"},
     }),

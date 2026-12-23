@@ -1,6 +1,6 @@
 // Copyright © 2024-26 Apple Inc.
 // Instantiation wrapper for MLX v0.33.0 bfloat16 NAX steel attention (`attention_nax` for
-// BD in {64, 96, 128} and `attention_nax_dsplit` for BD = 256) with bool, bfloat16, and float
+// BD in {64, 96, 128} and `attention_nax_dsplit` for BD = 256) with bool and bfloat16
 // array mask support (MIT). Kernel bodies come verbatim from packages/mlx_stock_metal/.
 
 // clang-format off
@@ -36,13 +36,11 @@
 
 #define instantiate_steel_attn_nax_masks(bd)       \
   instantiate_steel_attn_nax(bd, bool, bool)       \
-  instantiate_steel_attn_nax(bd, bfloat16, bfloat16_t) \
-  instantiate_steel_attn_nax(bd, float, float)
+  instantiate_steel_attn_nax(bd, bfloat16, bfloat16_t)
 
 instantiate_steel_attn_nax_masks(64)
 instantiate_steel_attn_nax_masks(96)
 instantiate_steel_attn_nax_masks(128)
 
 instantiate_steel_attn_nax_dsplit(256, 2, bool, bool)
-instantiate_steel_attn_nax_dsplit(256, 2, bfloat16, bfloat16_t)
-instantiate_steel_attn_nax_dsplit(256, 2, float, float) // clang-format on
+instantiate_steel_attn_nax_dsplit(256, 2, bfloat16, bfloat16_t) // clang-format on
