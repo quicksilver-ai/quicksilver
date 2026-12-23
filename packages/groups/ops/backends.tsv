@@ -31,3 +31,6 @@ kernels/qs_mlx_arg_reduce.metal	metal	mlx_safe
 kernels/qs_mlx_rms_norm.metal	metal	mlx_safe
 kernels/qs_mlx_layer_norm.metal	metal	mlx_safe
 kernels/qs_mlx_softmax.metal	metal	mlx_safe
+kernels/qs_mlx_conv.metal	metal	mlx_safe
+kernels/qs_mlx_steel_conv.metal	metal	mlx_safe
+kernels/qs_mlx_steel_conv_general.metal	metal	mlx_safe

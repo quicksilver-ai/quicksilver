@@ -135,8 +135,6 @@ pub const INDEX_SORT_QUANT_ENTRIES = [_][:0]const u8{
 };
 
 pub const NN_SDPA_ENTRIES = [_][:0]const u8{
-    "qs_conv1d_bf16",
-    "qs_conv1d_f32",
     "qs_sdpa_masked_bf16",
     "qs_sdpa_masked_f32",
     "qs_sdpa_masked_mlx_bf16",

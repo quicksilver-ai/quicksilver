@@ -116,6 +116,9 @@ pub const UnitId = enum {
     kg_ops_fp_dequantize_mlx,
     kg_ops_arg_reduce_mlx,
     kg_ops_softmax_mlx,
+    kg_ops_conv_mlx,
+    kg_ops_steel_conv_mlx,
+    kg_ops_steel_conv_general_mlx,
 };
 
 pub const HeaderInput = kg_llm.HeaderInput;
@@ -750,6 +753,27 @@ pub const static_units = [_]Unit{
         .id = .kg_ops_softmax_mlx,
         .name = "qs_mlx_softmax.metal",
         .source = kg_ops_steel_msl.qs_mlx_softmax,
+        .modes = &.{ .mlx_safe, .mlx_stock },
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_ops_conv_mlx,
+        .name = "qs_mlx_conv.metal",
+        .source = kg_ops_steel_msl.qs_mlx_conv,
+        .modes = &.{ .mlx_safe, .mlx_stock },
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_ops_steel_conv_mlx,
+        .name = "qs_mlx_steel_conv.metal",
+        .source = kg_ops_steel_msl.qs_mlx_steel_conv,
+        .modes = &.{ .mlx_safe, .mlx_stock },
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_ops_steel_conv_general_mlx,
+        .name = "qs_mlx_steel_conv_general.metal",
+        .source = kg_ops_steel_msl.qs_mlx_steel_conv_general,
         .modes = &.{ .mlx_safe, .mlx_stock },
         .metal_std = .metal3_2,
     },

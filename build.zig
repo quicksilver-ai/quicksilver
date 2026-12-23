@@ -462,6 +462,9 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         "packages/groups/ops/kernels/qs_mlx_rms_norm.metal",
         "packages/groups/ops/kernels/qs_mlx_layer_norm.metal",
         "packages/groups/ops/kernels/qs_mlx_softmax.metal",
+        "packages/groups/ops/kernels/qs_mlx_conv.metal",
+        "packages/groups/ops/kernels/qs_mlx_steel_conv.metal",
+        "packages/groups/ops/kernels/qs_mlx_steel_conv_general.metal",
     }) |wrapper| {
         flatten_ops_steel.addFileArg(b.path(wrapper));
     }
