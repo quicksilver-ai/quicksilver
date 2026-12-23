@@ -2545,3 +2545,663 @@ test "gpu: #1123 qs_rope_math.h bf16 sin/cos exact 0-ULP across all 65,536 patte
         try case.finish();
     }
 }
+
+test "gpu: #225 Lane A KvPool ropePagedAppend + pagedAttention bit-exact vs current ext.llm path" {
+    const alloc = std.testing.allocator;
+    var ctx = qs.Context.init(alloc) catch |err| {
+        return handleMissingDevice(err);
+    };
+    defer ctx.deinit();
+
+    var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = 0x225A_0001 });
+    defer case.deinit();
+    var arena = try case.stepScratch(8 * 1024 * 1024);
+    defer arena.deinit();
+
+    const B: usize = 2;
+    const S_PFX: usize = 6;
+    const S_DEC: usize = 2;
+    const HQ: u32 = 4;
+    const HKV: u32 = 2;
+    const D: u32 = 64;
+    const PAGE_SIZE: u32 = 4;
+    const NUM_PAGES: u32 = 8;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+
+    const M_pfx: usize = B * S_PFX;
+    const M_dec: usize = B * S_DEC;
+    const qkv_cols: i32 = @intCast((HQ + 2 * HKV) * D);
+
+    const qkv_pfx = try case.input("qkv_pfx", .bfloat16, &.{ @intCast(M_pfx), qkv_cols }, .{ .layout = .packed_no_contract });
+    const qkv_dec = try case.input("qkv_dec", .bfloat16, &.{ @intCast(M_dec), qkv_cols }, .{ .layout = .packed_no_contract });
+    const q_nw = try case.input("q_nw", .bfloat16, &.{@intCast(D)}, .{ .layout = .packed_no_contract });
+    const k_nw = try case.input("k_nw", .bfloat16, &.{@intCast(D)}, .{ .layout = .packed_no_contract });
+
+    var pos_pfx_vals: [M_pfx]i32 = undefined;
+    for (0..B) |b| {
+        for (0..S_PFX) |s| pos_pfx_vals[b * S_PFX + s] = @intCast(s);
+    }
+    var pos_dec_vals: [M_dec]i32 = undefined;
+    for (0..B) |b| {
+        for (0..S_DEC) |s| pos_dec_vals[b * S_DEC + s] = @intCast(S_PFX + s);
+    }
+    const pos_pfx = try case.input("pos_pfx", .int32, &.{@intCast(M_pfx)}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_i32 = &pos_pfx_vals },
+    });
+    const pos_dec = try case.input("pos_dec", .int32, &.{@intCast(M_dec)}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_i32 = &pos_dec_vals },
+    });
+
+    // 1. KvPool + Step path
+    var ledger = try qs.kv.Ledger.init(alloc, .{
+        .max_slots = 4,
+        .num_pages = NUM_PAGES,
+        .page_size = PAGE_SIZE,
+        .bytes_per_page = try qs.kv.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = HKV, .head_dim = D }, PAGE_SIZE),
+        .state_kinds = .attention_only,
+        .enforce_owner_thread = true,
+    });
+    defer ledger.deinit();
+
+    var pool = try qs.kv.KvPool.init(alloc, &ctx, &ledger, .{
+        .num_layers = 1,
+        .num_kv_heads = HKV,
+        .head_dim = D,
+    });
+    defer pool.deinit();
+
+    const seq0 = try pool.open();
+    const seq1 = try pool.open();
+    const t_pfx0 = [_]i32{ 1, 2, 3, 4, 5, 6 };
+    const t_pfx1 = [_]i32{ 11, 12, 13, 14, 15, 16 };
+    const t_dec0 = [_]i32{ 7, 8 };
+    const t_dec1 = [_]i32{ 17, 18 };
+
+    var slot_pfx_saved: [M_pfx]i32 = undefined;
+    var slot_dec_saved: [M_dec]i32 = undefined;
+    var bt_saved: [B * 2]i32 = undefined;
+    var sl_saved: [B]i32 = undefined;
+
+    const rope_cfg: qs.kv.RopeAppendConfig = .{
+        .hq = HQ,
+        .rope_dims = 32,
+        .rope_theta = 10000.0,
+        .pos_scale = 1.0,
+        .traditional = false,
+        .eps = 1e-6,
+    };
+
+    // Prefill step
+    {
+        var step = try qs.llm.Step.begin(&ctx, &arena);
+        defer step.deinit();
+        const lease = try step.bindKv(&pool, &.{
+            .{ .seq = seq0, .append = S_PFX, .tokens = &t_pfx0 },
+            .{ .seq = seq1, .append = S_PFX, .tokens = &t_pfx1 },
+        }, .{});
+        @memcpy(&slot_pfx_saved, lease.view.slot_mapping);
+        _ = try step.ropePagedAppend(lease, 0, qkv_pfx.tensor, q_nw.tensor, k_nw.tensor, pos_pfx.tensor, rope_cfg);
+        try step.submit();
+        _ = try step.wait();
+    }
+
+    // Decode step (append + attention in one Step)
+    const q_dec_got = try alloc.alloc(u16, M_dec * HQ * D);
+    defer alloc.free(q_dec_got);
+    const o_dec_got = try alloc.alloc(u16, B * S_DEC * HQ * D);
+    defer alloc.free(o_dec_got);
+    {
+        var step = try qs.llm.Step.begin(&ctx, &arena);
+        defer step.deinit();
+        const lease = try step.bindKv(&pool, &.{
+            .{ .seq = seq0, .append = S_DEC, .tokens = &t_dec0 },
+            .{ .seq = seq1, .append = S_DEC, .tokens = &t_dec1 },
+        }, .{});
+        @memcpy(&slot_dec_saved, lease.view.slot_mapping);
+        try std.testing.expectEqual(@as(u32, 2), lease.view.max_pages);
+        @memcpy(&bt_saved, lease.view.block_tables);
+        @memcpy(&sl_saved, lease.view.seq_lens);
+
+        const q_rot = try step.ropePagedAppend(lease, 0, qkv_dec.tensor, q_nw.tensor, k_nw.tensor, pos_dec.tensor, rope_cfg);
+        const q_4d = try step.view(q_rot, &.{ @intCast(B), @intCast(S_DEC), @intCast(HQ), @intCast(D) });
+        const attn_out = try step.pagedAttention(lease, 0, q_4d, .{
+            .scale = scale,
+            .is_causal = true,
+            .window_size = 0,
+            .softcap = 0.0,
+        });
+        try step.submit();
+        _ = try step.wait();
+        @memcpy(q_dec_got, q_rot.hostSlice(u16).?);
+        @memcpy(o_dec_got, attn_out.hostSlice(u16).?);
+    }
+
+    // 2. Current ext.llm.*ForTest path on identical slots/block_tables/seq_lens
+    const sm_pfx = try case.input("sm_pfx", .int32, &.{@intCast(M_pfx)}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_i32 = &slot_pfx_saved },
+    });
+    const sm_dec = try case.input("sm_dec", .int32, &.{@intCast(M_dec)}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_i32 = &slot_dec_saved },
+    });
+    const bt_op = try case.input("bt", .int32, &.{ @intCast(B), 2 }, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_i32 = &bt_saved },
+    });
+    const sl_op = try case.input("sl", .int32, &.{@intCast(B)}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_i32 = &sl_saved },
+    });
+    const kc_ref = try case.scratch("kc_ref", .bfloat16, &.{ @intCast(NUM_PAGES), @intCast(PAGE_SIZE), @intCast(HKV), @intCast(D) }, .{ .layout = .packed_no_contract });
+    const vc_ref = try case.scratch("vc_ref", .bfloat16, &.{ @intCast(NUM_PAGES), @intCast(PAGE_SIZE), @intCast(HKV), @intCast(D) }, .{ .layout = .packed_no_contract });
+    const q_pfx_ref = try case.scratch("q_pfx_ref", .bfloat16, &.{ @intCast(M_pfx), @intCast(HQ), @intCast(D) }, .{ .layout = .packed_no_contract });
+    const q_dec_ref = try case.output("q_dec_ref", .bfloat16, &.{ @intCast(M_dec), @intCast(HQ), @intCast(D) }, .{ .layout = .packed_no_contract });
+    const o_dec_ref = try case.output("o_dec_ref", .bfloat16, &.{ @intCast(B), @intCast(S_DEC), @intCast(HQ), @intCast(D) }, .{ .layout = .packed_no_contract });
+
+    const ext_rcfg: qs.ext.llm.RopeConfig = .{
+        .hq = HQ,
+        .hkv = HKV,
+        .head_dim = D,
+        .rope_dims = 32,
+        .rope_theta = 10000.0,
+        .pos_scale = 1.0,
+        .traditional = false,
+        .eps = 1e-6,
+    };
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ext.llm.ropePagedKvAppendForTest(ctx.dev, &ctx.pipelines, &enc, qkv_pfx.tensor, q_nw.tensor, k_nw.tensor, pos_pfx.tensor, sm_pfx.tensor, q_pfx_ref.tensor, kc_ref.tensor, vc_ref.tensor, ext_rcfg);
+        try qs.ext.llm.ropePagedKvAppendForTest(ctx.dev, &ctx.pipelines, &enc, qkv_dec.tensor, q_nw.tensor, k_nw.tensor, pos_dec.tensor, sm_dec.tensor, q_dec_ref.tensor, kc_ref.tensor, vc_ref.tensor, ext_rcfg);
+        const q_ref_4d = try qs.llm.view(q_dec_ref.tensor, &.{ @intCast(B), @intCast(S_DEC), @intCast(HQ), @intCast(D) });
+        try qs.ext.llm.pagedGqaAttentionForTest(ctx.dev, &ctx.pipelines, &enc, q_ref_4d, kc_ref.tensor, vc_ref.tensor, bt_op.tensor, sl_op.tensor, o_dec_ref.tensor, .{
+            .page_size = PAGE_SIZE,
+            .scale = scale,
+            .is_causal = true,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    // 0-ULP bit-for-bit equality between KvPool+Step and current ext.llm path!
+    try q_dec_ref.expectEqual(u16, q_dec_got);
+    try o_dec_ref.expectEqual(u16, o_dec_got);
+    try case.finish();
+
+    _ = try pool.end(seq0, 0, null);
+    _ = try pool.end(seq1, 0, null);
+    try pool.close();
+    try ledger.close();
+}
+
+test "gpu: #225 Lane A KvPool GPU copy-on-write bit-exact across layers, shared page isolation, and red mutant" {
+    const alloc = std.testing.allocator;
+    var ctx = qs.Context.init(alloc) catch |err| {
+        return handleMissingDevice(err);
+    };
+    defer ctx.deinit();
+
+    var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = 0x225A_0002 });
+    defer case.deinit();
+    var arena = try case.stepScratch(8 * 1024 * 1024);
+    defer arena.deinit();
+
+    const LAYERS: u32 = 2;
+    const HQ: u32 = 4;
+    const HKV: u32 = 2;
+    const D: u32 = 64;
+    const PAGE_SIZE: u32 = 8;
+    const NUM_PAGES: u32 = 8;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+
+    // Two distinct 8-token pages per layer (A = [pfx0..4, orig4..8], B_suf = [new4..8], poison = distinct values)
+    var k_a: [LAYERS]*test_operands.Operand = undefined;
+    var v_a: [LAYERS]*test_operands.Operand = undefined;
+    var k_b_suf: [LAYERS]*test_operands.Operand = undefined;
+    var v_b_suf: [LAYERS]*test_operands.Operand = undefined;
+    var k_b_full: [LAYERS]*test_operands.Operand = undefined;
+    var v_b_full: [LAYERS]*test_operands.Operand = undefined;
+    var k_poison: [LAYERS]*test_operands.Operand = undefined;
+    var v_poison: [LAYERS]*test_operands.Operand = undefined;
+
+    for (0..LAYERS) |l| {
+        var nbuf: [32]u8 = undefined;
+        k_a[l] = try case.input(try std.fmt.bufPrint(&nbuf, "k_a_{d}", .{l}), .bfloat16, &.{ 8, @intCast(HKV), @intCast(D) }, .{ .layout = .packed_no_contract });
+        v_a[l] = try case.input(try std.fmt.bufPrint(&nbuf, "v_a_{d}", .{l}), .bfloat16, &.{ 8, @intCast(HKV), @intCast(D) }, .{ .layout = .packed_no_contract });
+        k_b_suf[l] = try case.input(try std.fmt.bufPrint(&nbuf, "k_bs_{d}", .{l}), .bfloat16, &.{ 4, @intCast(HKV), @intCast(D) }, .{ .layout = .packed_no_contract });
+        v_b_suf[l] = try case.input(try std.fmt.bufPrint(&nbuf, "v_bs_{d}", .{l}), .bfloat16, &.{ 4, @intCast(HKV), @intCast(D) }, .{ .layout = .packed_no_contract });
+        k_poison[l] = try case.input(try std.fmt.bufPrint(&nbuf, "k_p_{d}", .{l}), .bfloat16, &.{ 8, @intCast(HKV), @intCast(D) }, .{ .layout = .packed_no_contract });
+        v_poison[l] = try case.input(try std.fmt.bufPrint(&nbuf, "v_p_{d}", .{l}), .bfloat16, &.{ 8, @intCast(HKV), @intCast(D) }, .{ .layout = .packed_no_contract });
+
+        // Build exact unshared reference [pfx(0..4), b_suf(0..4)] for sequence B
+        const row_elems = @as(usize, HKV) * @as(usize, D);
+        const kb_lit = try alloc.alloc(u16, 8 * row_elems);
+        defer alloc.free(kb_lit);
+        const vb_lit = try alloc.alloc(u16, 8 * row_elems);
+        defer alloc.free(vb_lit);
+        @memcpy(kb_lit[0 .. 4 * row_elems], (try k_a[l].logical(u16))[0 .. 4 * row_elems]);
+        @memcpy(kb_lit[4 * row_elems .. 8 * row_elems], try k_b_suf[l].logical(u16));
+        @memcpy(vb_lit[0 .. 4 * row_elems], (try v_a[l].logical(u16))[0 .. 4 * row_elems]);
+        @memcpy(vb_lit[4 * row_elems .. 8 * row_elems], try v_b_suf[l].logical(u16));
+
+        k_b_full[l] = try case.input(try std.fmt.bufPrint(&nbuf, "k_bf_{d}", .{l}), .bfloat16, &.{ 8, @intCast(HKV), @intCast(D) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = kb_lit },
+        });
+        v_b_full[l] = try case.input(try std.fmt.bufPrint(&nbuf, "v_bf_{d}", .{l}), .bfloat16, &.{ 8, @intCast(HKV), @intCast(D) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = vb_lit },
+        });
+    }
+    const q_probe = try case.input("q_probe", .bfloat16, &.{ 2, 2, @intCast(HQ), @intCast(D) }, .{ .layout = .packed_no_contract });
+
+    const out_elems = 2 * 2 * @as(usize, HQ) * @as(usize, D);
+    var ref_b_out: [LAYERS][]u16 = undefined;
+    var orig_a_out: [LAYERS][]u16 = undefined;
+    for (0..LAYERS) |l| {
+        ref_b_out[l] = try alloc.alloc(u16, out_elems);
+        orig_a_out[l] = try alloc.alloc(u16, out_elems);
+    }
+    defer for (0..LAYERS) |l| {
+        alloc.free(ref_b_out[l]);
+        alloc.free(orig_a_out[l]);
+    };
+
+    const RunCowScenario = struct {
+        fn run(
+            a_alloc: std.mem.Allocator,
+            c: *qs.Context,
+            ar: *qs.Arena,
+            skip_cow_mutant: bool,
+            ka: *const [LAYERS]*test_operands.Operand,
+            va: *const [LAYERS]*test_operands.Operand,
+            kbs: *const [LAYERS]*test_operands.Operand,
+            vbs: *const [LAYERS]*test_operands.Operand,
+            kbf: *const [LAYERS]*test_operands.Operand,
+            vbf: *const [LAYERS]*test_operands.Operand,
+            kp: *const [LAYERS]*test_operands.Operand,
+            vp: *const [LAYERS]*test_operands.Operand,
+            q_op: *test_operands.Operand,
+            out_a: ?*[LAYERS][]u16,
+            out_ref_b: ?*[LAYERS][]u16,
+            out_cow_b: *[LAYERS][]u16,
+            out_iso_c: *[LAYERS][]u16,
+        ) !void {
+            var led = try qs.kv.Ledger.init(a_alloc, .{
+                .max_slots = 4,
+                .num_pages = NUM_PAGES,
+                .page_size = PAGE_SIZE,
+                .bytes_per_page = try qs.kv.KvPool.bytesPerPage(.{ .num_layers = LAYERS, .num_kv_heads = HKV, .head_dim = D }, PAGE_SIZE),
+                .state_kinds = .attention_only,
+                .enforce_owner_thread = true,
+            });
+            defer led.deinit();
+
+            var pool = try qs.kv.KvPool.init(a_alloc, c, &led, .{
+                .num_layers = LAYERS,
+                .num_kv_heads = HKV,
+                .head_dim = D,
+            });
+            defer pool.deinit();
+
+            const toks_a = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+            const toks_b_suf = [_]i32{ 50, 60, 70, 80 };
+            const toks_b_full = [_]i32{ 1, 2, 3, 4, 50, 60, 70, 80 };
+            const toks_p = [_]i32{ 91, 92, 93, 94, 95, 96, 97, 98 };
+
+            // Pre-dirty all free pages with poison values and free them so any skipped CoW copy
+            // reads non-matching stale K/V data rather than lucky zeros.
+            {
+                const sp = try pool.open();
+                var st = try qs.llm.Step.begin(c, ar);
+                defer st.deinit();
+                const l = try st.bindKv(&pool, &.{.{ .seq = sp, .append = 8, .tokens = &toks_p }}, .{});
+                for (0..LAYERS) |li| try st.pagedAppend(l, @intCast(li), kp[li].tensor, vp[li].tensor);
+                try st.submit();
+                _ = try st.wait();
+                _ = try pool.end(sp, 0, null);
+            }
+
+            // 1. Sequence A appends 8 tokens -> donate page 0; also seed unshared Ref sequence B.
+            const seq_a = try pool.open();
+            const seq_ref = try pool.open();
+            {
+                var st = try qs.llm.Step.begin(c, ar);
+                defer st.deinit();
+                const l = try st.bindKv(&pool, &.{.{ .seq = seq_a, .append = 8, .tokens = &toks_a }}, .{});
+                for (0..LAYERS) |li| try st.pagedAppend(l, @intCast(li), ka[li].tensor, va[li].tensor);
+                try st.submit();
+                _ = try st.wait();
+            }
+            {
+                var st = try qs.llm.Step.begin(c, ar);
+                defer st.deinit();
+                const l = try st.bindKv(&pool, &.{.{ .seq = seq_ref, .append = 8, .tokens = &toks_b_full }}, .{});
+                for (0..LAYERS) |li| try st.pagedAppend(l, @intCast(li), kbf[li].tensor, vbf[li].tensor);
+                try st.submit();
+                _ = try st.wait();
+            }
+            if (out_a != null and out_ref_b != null) {
+                var st = try qs.llm.Step.begin(c, ar);
+                defer st.deinit();
+                const l = try st.bindKv(&pool, &.{
+                    .{ .seq = seq_a, .append = 0 },
+                    .{ .seq = seq_ref, .append = 0 },
+                }, .{});
+                var outs: [LAYERS]qs.Tensor = undefined;
+                for (0..LAYERS) |li| {
+                    outs[li] = try st.pagedAttention(l, @intCast(li), q_op.tensor, .{ .scale = scale, .is_causal = true });
+                }
+                try st.submit();
+                _ = try st.wait();
+                for (0..LAYERS) |li| {
+                    const hs = outs[li].hostSlice(u16).?;
+                    @memcpy(out_a.?[li], hs);
+                    @memcpy(out_ref_b.?[li], hs);
+                }
+            }
+
+            var donated: [1]u32 = undefined;
+            const end_a = try pool.end(seq_a, 8, &donated);
+            try std.testing.expectEqual(@as(u32, 1), end_a.donated_pages);
+            const shared_pid = donated[0];
+
+            // Dirty the next free page that CoW will allocate so skipped CoW is guaranteed to read poison!
+            {
+                const sp2 = try pool.open();
+                var st = try qs.llm.Step.begin(c, ar);
+                defer st.deinit();
+                const l = try st.bindKv(&pool, &.{.{ .seq = sp2, .append = 8, .tokens = &toks_p }}, .{});
+                for (0..LAYERS) |li| try st.pagedAppend(l, @intCast(li), kp[li].tensor, vp[li].tensor);
+                try st.submit();
+                _ = try st.wait();
+                _ = try pool.end(sp2, 0, null);
+            }
+
+            // 2. Sequence B attaches shared_pid (refs==2), rewinds to 4, appends 4 new tokens -> triggers GPU CoW!
+            const seq_b = try pool.open();
+            try std.testing.expectEqual(@as(u32, 8), try pool.attachPrefix(seq_b, &.{shared_pid}, &toks_a));
+            _ = try pool.rewind(seq_b, 4);
+
+            pool.test_skip_cow_for_mutant = skip_cow_mutant;
+            {
+                var st = try qs.llm.Step.begin(c, ar);
+                defer st.deinit();
+                const l = try st.bindKv(&pool, &.{.{ .seq = seq_b, .append = 4, .tokens = &toks_b_suf }}, .{});
+                try std.testing.expectEqual(@as(usize, 1), l.view.cow_copies.len);
+                try std.testing.expectEqual(@as(u32, 4), l.view.cow_copies[0].copy_tokens);
+                for (0..LAYERS) |li| try st.pagedAppend(l, @intCast(li), kbs[li].tensor, vbs[li].tensor);
+                try st.submit();
+                _ = try st.wait();
+            }
+            pool.test_skip_cow_for_mutant = false;
+
+            // 3. Sequence C attaches shared_pid -> proves shared_pid was untouched by B's CoW append.
+            const seq_c = try pool.open();
+            try std.testing.expectEqual(@as(u32, 8), try pool.attachPrefix(seq_c, &.{shared_pid}, &toks_a));
+
+            {
+                var st = try qs.llm.Step.begin(c, ar);
+                defer st.deinit();
+                const l = try st.bindKv(&pool, &.{
+                    .{ .seq = seq_c, .append = 0 },
+                    .{ .seq = seq_b, .append = 0 },
+                }, .{});
+                var outs: [LAYERS]qs.Tensor = undefined;
+                for (0..LAYERS) |li| {
+                    outs[li] = try st.pagedAttention(l, @intCast(li), q_op.tensor, .{ .scale = scale, .is_causal = true });
+                }
+                try st.submit();
+                _ = try st.wait();
+                for (0..LAYERS) |li| {
+                    const hs = outs[li].hostSlice(u16).?;
+                    @memcpy(out_iso_c[li], hs);
+                    @memcpy(out_cow_b[li], hs);
+                }
+            }
+
+            _ = try pool.end(seq_ref, 0, null);
+            _ = try pool.end(seq_b, 0, null);
+            _ = try pool.end(seq_c, 0, null);
+            try led.releaseRadixPage(shared_pid);
+            try pool.close();
+            try led.close();
+        }
+    };
+
+    var cow_b_out: [LAYERS][]u16 = undefined;
+    var iso_c_out: [LAYERS][]u16 = undefined;
+    var mut_b_out: [LAYERS][]u16 = undefined;
+    var mut_c_out: [LAYERS][]u16 = undefined;
+    for (0..LAYERS) |l| {
+        cow_b_out[l] = try alloc.alloc(u16, out_elems);
+        iso_c_out[l] = try alloc.alloc(u16, out_elems);
+        mut_b_out[l] = try alloc.alloc(u16, out_elems);
+        mut_c_out[l] = try alloc.alloc(u16, out_elems);
+    }
+    defer for (0..LAYERS) |l| {
+        alloc.free(cow_b_out[l]);
+        alloc.free(iso_c_out[l]);
+        alloc.free(mut_b_out[l]);
+        alloc.free(mut_c_out[l]);
+    };
+
+    try RunCowScenario.run(alloc, &ctx, &arena, false, &k_a, &v_a, &k_b_suf, &v_b_suf, &k_b_full, &v_b_full, &k_poison, &v_poison, q_probe, &orig_a_out, &ref_b_out, &cow_b_out, &iso_c_out);
+
+    const half = out_elems / 2;
+    for (0..LAYERS) |l| {
+        // Batch row 0 = seq_c vs orig seq_a: 0-ULP identical (shared page untouched)
+        try std.testing.expectEqualSlices(u16, orig_a_out[l][0..half], iso_c_out[l][0..half]);
+        // Batch row 1 = CoW seq_b vs unshared ref_b: 0-ULP identical across both layers!
+        try std.testing.expectEqualSlices(u16, ref_b_out[l][half..out_elems], cow_b_out[l][half..out_elems]);
+        // Confirm B's new suffix genuinely changed attention output relative to A.
+        try std.testing.expect(!std.mem.eql(u16, orig_a_out[l][0..half], cow_b_out[l][half..out_elems]));
+    }
+
+    // Red mutant: skipping GPU CoW copy MUST fail bit-exact match against unshared reference!
+    try RunCowScenario.run(alloc, &ctx, &arena, true, &k_a, &v_a, &k_b_suf, &v_b_suf, &k_b_full, &v_b_full, &k_poison, &v_poison, q_probe, null, null, &mut_b_out, &mut_c_out);
+    for (0..LAYERS) |l| {
+        try std.testing.expect(!std.mem.eql(u16, ref_b_out[l][half..out_elems], mut_b_out[l][half..out_elems]));
+    }
+
+    try case.finish();
+}
+
+test "gpu: #225 Lane A KvPool contiguous_mode bit-exact vs ops.kvAppendPairBf16 + denseGqaAttention + red mutant" {
+    const alloc = std.testing.allocator;
+    var ctx = qs.Context.init(alloc) catch |err| {
+        return handleMissingDevice(err);
+    };
+    defer ctx.deinit();
+
+    var case = try test_operands.Case.init(&ctx, alloc, .{ .seed = 0x225A_0003 });
+    defer case.deinit();
+    var arena = try case.stepScratch(8 * 1024 * 1024);
+    defer arena.deinit();
+
+    const B: usize = 2;
+    const S_PFX: usize = 12;
+    const S_DEC: usize = 4;
+    const CAP: u32 = 32;
+    const HQ: u32 = 4;
+    const HKV: u32 = 2;
+    const D: u32 = 64;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+
+    // Inputs in KvPool layout: K/V [B*S, HKV, D], Q [B, S_DEC, HQ, D]
+    const k_pfx_shd = try case.input("k_pfx_shd", .bfloat16, &.{ @intCast(B * S_PFX), @intCast(HKV), @intCast(D) }, .{ .layout = .packed_no_contract });
+    const v_pfx_shd = try case.input("v_pfx_shd", .bfloat16, &.{ @intCast(B * S_PFX), @intCast(HKV), @intCast(D) }, .{ .layout = .packed_no_contract });
+    const k_dec_shd = try case.input("k_dec_shd", .bfloat16, &.{ @intCast(B * S_DEC), @intCast(HKV), @intCast(D) }, .{ .layout = .packed_no_contract });
+    const v_dec_shd = try case.input("v_dec_shd", .bfloat16, &.{ @intCast(B * S_DEC), @intCast(HKV), @intCast(D) }, .{ .layout = .packed_no_contract });
+    const q_bshd = try case.input("q_bshd", .bfloat16, &.{ @intCast(B), @intCast(S_DEC), @intCast(HQ), @intCast(D) }, .{ .layout = .packed_no_contract });
+
+    // Transpose inputs into current contiguous-path BHSD layouts: K/V [B, HKV, S, D], Q [B, HQ, S_DEC, D]
+    const makeBhsd = struct {
+        fn kv(a_alloc: std.mem.Allocator, src: []const u16, b_n: usize, s_n: usize, h_n: usize, d_n: usize) ![]u16 {
+            const dst = try a_alloc.alloc(u16, b_n * h_n * s_n * d_n);
+            for (0..b_n) |b| {
+                for (0..s_n) |s| {
+                    for (0..h_n) |h| {
+                        const so = ((b * s_n + s) * h_n + h) * d_n;
+                        const do = ((b * h_n + h) * s_n + s) * d_n;
+                        @memcpy(dst[do .. do + d_n], src[so .. so + d_n]);
+                    }
+                }
+            }
+            return dst;
+        }
+    };
+
+    const kp_bhsd_vals = try makeBhsd.kv(alloc, try k_pfx_shd.logical(u16), B, S_PFX, HKV, D);
+    defer alloc.free(kp_bhsd_vals);
+    const vp_bhsd_vals = try makeBhsd.kv(alloc, try v_pfx_shd.logical(u16), B, S_PFX, HKV, D);
+    defer alloc.free(vp_bhsd_vals);
+    const kd_bhsd_vals = try makeBhsd.kv(alloc, try k_dec_shd.logical(u16), B, S_DEC, HKV, D);
+    defer alloc.free(kd_bhsd_vals);
+    const vd_bhsd_vals = try makeBhsd.kv(alloc, try v_dec_shd.logical(u16), B, S_DEC, HKV, D);
+    defer alloc.free(vd_bhsd_vals);
+    const q_bhsd_vals = try makeBhsd.kv(alloc, try q_bshd.logical(u16), B, S_DEC, HQ, D);
+    defer alloc.free(q_bhsd_vals);
+
+    const kp_bhsd = try case.input("kp_bhsd", .bfloat16, &.{ @intCast(B), @intCast(HKV), @intCast(S_PFX), @intCast(D) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = kp_bhsd_vals } });
+    const vp_bhsd = try case.input("vp_bhsd", .bfloat16, &.{ @intCast(B), @intCast(HKV), @intCast(S_PFX), @intCast(D) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = vp_bhsd_vals } });
+    const kd_bhsd = try case.input("kd_bhsd", .bfloat16, &.{ @intCast(B), @intCast(HKV), @intCast(S_DEC), @intCast(D) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = kd_bhsd_vals } });
+    const vd_bhsd = try case.input("vd_bhsd", .bfloat16, &.{ @intCast(B), @intCast(HKV), @intCast(S_DEC), @intCast(D) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = vd_bhsd_vals } });
+    const q_bhsd = try case.input("q_bhsd", .bfloat16, &.{ @intCast(B), @intCast(HQ), @intCast(S_DEC), @intCast(D) }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = q_bhsd_vals } });
+
+    // 1. Current contiguous path: ops.kvAppendPairBf16 + ext.llm.denseGqaAttention
+    const kc_contig = try case.scratch("kc_contig", .bfloat16, &.{ @intCast(B), @intCast(HKV), @intCast(CAP), @intCast(D) }, .{ .layout = .packed_no_contract });
+    const vc_contig = try case.scratch("vc_contig", .bfloat16, &.{ @intCast(B), @intCast(HKV), @intCast(CAP), @intCast(D) }, .{ .layout = .packed_no_contract });
+    const o_contig = try case.output("o_contig", .bfloat16, &.{ @intCast(B), @intCast(HQ), @intCast(S_DEC), @intCast(D) }, .{ .layout = .packed_no_contract });
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, kp_bhsd.tensor, vp_bhsd.tensor, kc_contig.tensor, vc_contig.tensor, 0);
+        try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, kd_bhsd.tensor, vd_bhsd.tensor, kc_contig.tensor, vc_contig.tensor, S_PFX);
+        var kc_view = kc_contig.tensor;
+        var vc_view = vc_contig.tensor;
+        kc_view.shape[2] = @intCast(S_PFX + S_DEC);
+        vc_view.shape[2] = @intCast(S_PFX + S_DEC);
+        try qs.ext.llm.denseGqaAttention(ctx.dev, &ctx.pipelines, &enc, q_bhsd.tensor, kc_view, vc_view, o_contig.tensor, .{
+            .scale = scale,
+            .is_causal = true,
+            .causal_offset = S_PFX,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    // 2. KvPool contiguous_mode = true path (and red mutant)
+    const RunContig = struct {
+        fn run(
+            a_alloc: std.mem.Allocator,
+            c: *qs.Context,
+            ar: *qs.Arena,
+            corrupt_mutant: bool,
+            kp: qs.Tensor,
+            vp: qs.Tensor,
+            kd: qs.Tensor,
+            vd: qs.Tensor,
+            qt: qs.Tensor,
+            check_overflow: bool,
+        ) ![]u16 {
+            var led = try qs.kv.Ledger.init(a_alloc, .{
+                .max_slots = @intCast(B),
+                .num_pages = @intCast(B),
+                .page_size = CAP,
+                .bytes_per_page = try qs.kv.KvPool.bytesPerPage(.{ .num_layers = 1, .num_kv_heads = HKV, .head_dim = D }, CAP),
+                .state_kinds = .attention_only,
+                .contiguous_mode = true,
+                .enforce_owner_thread = true,
+            });
+            defer led.deinit();
+
+            var pool = try qs.kv.KvPool.init(a_alloc, c, &led, .{
+                .num_layers = 1,
+                .num_kv_heads = HKV,
+                .head_dim = D,
+            });
+            defer pool.deinit();
+            try std.testing.expect(pool.isContiguousMode());
+            pool.test_corrupt_contiguous_slot_for_mutant = corrupt_mutant;
+
+            const s0 = try pool.open();
+            const s1 = try pool.open();
+            var t_pfx0: [S_PFX]i32 = undefined;
+            var t_pfx1: [S_PFX]i32 = undefined;
+            for (0..S_PFX) |i| {
+                t_pfx0[i] = @intCast(100 + i);
+                t_pfx1[i] = @intCast(200 + i);
+            }
+            const t_dec0 = [_]i32{ 150, 151, 152, 153 };
+            const t_dec1 = [_]i32{ 250, 251, 252, 253 };
+
+            // Step 1: prefill 12 tokens per sequence
+            {
+                var st = try qs.llm.Step.begin(c, ar);
+                defer st.deinit();
+                const l = try st.bindKv(&pool, &.{
+                    .{ .seq = s0, .append = S_PFX, .tokens = &t_pfx0 },
+                    .{ .seq = s1, .append = S_PFX, .tokens = &t_pfx1 },
+                }, .{});
+                try std.testing.expectEqual(@as(u32, 1), l.view.max_pages);
+                try st.pagedAppend(l, 0, kp, vp);
+                try st.submit();
+                _ = try st.wait();
+            }
+
+            // Step 2: decode 4 tokens + causal attention
+            const out_bshd = try a_alloc.alloc(u16, B * S_DEC * HQ * D);
+            errdefer a_alloc.free(out_bshd);
+            {
+                var st = try qs.llm.Step.begin(c, ar);
+                defer st.deinit();
+                const l = try st.bindKv(&pool, &.{
+                    .{ .seq = s0, .append = S_DEC, .tokens = &t_dec0 },
+                    .{ .seq = s1, .append = S_DEC, .tokens = &t_dec1 },
+                }, .{});
+                try std.testing.expectEqual(@as(u32, 1), l.view.max_pages);
+                try st.pagedAppend(l, 0, kd, vd);
+                const att = try st.pagedAttention(l, 0, qt, .{ .scale = scale, .is_causal = true });
+                try st.submit();
+                _ = try st.wait();
+                @memcpy(out_bshd, att.hostSlice(u16).?);
+            }
+
+            // Contiguous capacity guard: appending past CAP (16 + 17 = 33 > 32) refuses SequenceTooLong.
+            if (check_overflow) {
+                var st = try qs.llm.Step.begin(c, ar);
+                defer st.deinit();
+                const too_many: [17]i32 = @splat(1);
+                try std.testing.expectError(
+                    qs.kv.Error.SequenceTooLong,
+                    st.bindKv(&pool, &.{.{ .seq = s0, .append = 17, .tokens = &too_many }}, .{}),
+                );
+            }
+
+            _ = try pool.end(s0, 0, null);
+            _ = try pool.end(s1, 0, null);
+            try pool.close();
+            try led.close();
+
+            // Transpose BSHD -> BHSD to match o_contig layout for 0-ULP comparison
+            const out_bhsd = try makeBhsd.kv(a_alloc, out_bshd, B, S_DEC, HQ, D);
+            a_alloc.free(out_bshd);
+            return out_bhsd;
+        }
+    };
+
+    const got_bhsd = try RunContig.run(alloc, &ctx, &arena, false, k_pfx_shd.tensor, v_pfx_shd.tensor, k_dec_shd.tensor, v_dec_shd.tensor, q_bshd.tensor, true);
+    defer alloc.free(got_bhsd);
+    try o_contig.expectEqual(u16, got_bhsd);
+
+    // Red mutant: corrupting contiguous slot mapping MUST fail bit-exact match against current contiguous path!
+    const mut_bhsd = try RunContig.run(alloc, &ctx, &arena, true, k_pfx_shd.tensor, v_pfx_shd.tensor, k_dec_shd.tensor, v_dec_shd.tensor, q_bshd.tensor, false);
+    defer alloc.free(mut_bhsd);
+    try std.testing.expect(!std.mem.eql(u16, try o_contig.logical(u16), mut_bhsd));
+
+    try case.finish();
+}

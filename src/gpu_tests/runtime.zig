@@ -303,7 +303,7 @@ test "gpu: Lane D1 (16-entry epoch ring, NativeDirectSession, NativeGraph, mlx_s
     const a_arr = a_op.mlx_arr.?;
     const a_log = try a_op.logical(u16);
 
-    var ep_first: u64 = 0;
+    var ep_first: m.RuntimeEpoch = .none;
     var first_out = m.mlx_array_new();
     defer _ = m.mlx_array_free(first_out);
     for (0..18) |round| {
@@ -1431,13 +1431,13 @@ test "gpu: #392 slice A S07 aborted NativeDirectSession fails eval, data, item, 
     var out = m.mlx_array_new();
     defer _ = m.mlx_array_free(out);
 
-    var aborted_ep: u64 = 0;
+    var aborted_ep: m.RuntimeEpoch = .none;
     {
         var ds = m.NativeDirectSession.init();
         defer ds.deinit();
         try ds.begin(null);
         aborted_ep = m.slice_a_test.sessionEpoch(&ds);
-        try std.testing.expect(aborted_ep > 0);
+        try std.testing.expect(!aborted_ep.isNone());
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out, a, b, s));
         // Scope exits without commit -> ds.deinit() aborts the session (S07).
     }
