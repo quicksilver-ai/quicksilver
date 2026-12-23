@@ -31,7 +31,9 @@ Verifies:
      - (8g) a non-shared-library artifact at the declared entrypoint path (host executable
        `MH_EXECUTE` / PIE `ET_DYN`, `ar` archive, WebAssembly module, or plain text) is refused;
      - (8h) an approved build that exits 0 without producing the declared entrypoint library
-       (no-op `"true"` or backgrounded build) is refused.
+       (no-op `"true"` or backgrounded build) is refused;
+     - (8i) a host-OS binary built for a cross-OS target (wrong suffix or wrong binary format
+       for the declared target OS) is refused.
 """
 
 import os
@@ -301,7 +303,25 @@ def main():
 
         # 8. Non-backend (kind: kernel) package building its declared shared library passes scanner.
         # Require `zig cc` (or system cc) and NEVER silently skip block 8.
-        ext = ".dylib" if platform.system() == "Darwin" else ".so"
+        # Match the declared target OS to the host compiler output format so cross-OS target
+        # enforcement (#787 / #1315) passes for native builds and fails closed in 8i.
+        is_darwin = platform.system() == "Darwin"
+        ext = ".dylib" if is_darwin else ".so"
+        other_ext = ".so" if is_darwin else ".dylib"
+        host_arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
+        linux_profile = work / "linux-host.yaml"
+        linux_profile.write_text(
+            "schema_version: 1\n"
+            "device_id: linux-cpu-box\n"
+            "vendor: unknown\n"
+            "os: linux\n"
+            f"arch: {host_arch}\n"
+            "endpoints: [cpu]\n"
+        )
+        host_device = "apple-m4" if is_darwin else str(linux_profile)
+        other_device = str(linux_profile) if is_darwin else "apple-m4"
+        env_add_host = dict(env, QPK_DEVICE=host_device)
+        env_add_other = dict(env, QPK_DEVICE=other_device)
         zig_bin = shutil.which("zig")
         if zig_bin is not None:
             cc_argv = [zig_bin, "cc"]
@@ -315,7 +335,7 @@ def main():
         kpkg.mkdir()
         (kpkg / "LICENSE").write_text("MIT License\nPermission is hereby granted, free of charge.\n")
         (kpkg / "kdemo.c").write_text("int kdemo_ping(void) { return 42; }\n")
-        shared_flag = "-dynamiclib" if platform.system() == "Darwin" else "-shared -fPIC"
+        shared_flag = "-dynamiclib" if is_darwin else "-shared -fPIC"
         (kpkg / "quickpack.yaml").write_text(
             "package:\n"
             "  name: kdemo\n"
@@ -331,10 +351,10 @@ def main():
         proj_k = work / "proj_k"
         proj_k.mkdir()
         assert run_no_tty([qpk, "init", "proj_k"], proj_k, env).returncode == 0
-        r = run_no_tty([qpk, "add", f"path:{kpkg}", "--kind", "kernel", "--endpoint", "cpu"], proj_k, env_add)
+        r = run_no_tty([qpk, "add", f"path:{kpkg}", "--kind", "kernel", "--endpoint", "cpu"], proj_k, env_add_host)
         assert r.returncode == 0, f"add kdemo failed: {r.stderr}"
         rc, out, seen = run_with_pty(
-            [qpk, "install", "--endpoint", "cpu", "--device", "apple-m4"],
+            [qpk, "install", "--endpoint", "cpu", "--device", host_device],
             proj_k,
             env,
             send_on_prompt=b"y\n",
@@ -363,10 +383,10 @@ def main():
         proj_k_extra = work / "proj_k_extra"
         proj_k_extra.mkdir()
         assert run_no_tty([qpk, "init", "proj_k_extra"], proj_k_extra, env).returncode == 0
-        r = run_no_tty([qpk, "add", f"path:{kpkg_extra}", "--kind", "kernel", "--endpoint", "cpu"], proj_k_extra, env_add)
+        r = run_no_tty([qpk, "add", f"path:{kpkg_extra}", "--kind", "kernel", "--endpoint", "cpu"], proj_k_extra, env_add_host)
         assert r.returncode == 0, f"add kdemo_extra failed: {r.stderr}"
         rc, out, seen = run_with_pty(
-            [qpk, "install", "--endpoint", "cpu", "--device", "apple-m4"],
+            [qpk, "install", "--endpoint", "cpu", "--device", host_device],
             proj_k_extra,
             env,
             send_on_prompt=b"y\n",
@@ -407,7 +427,7 @@ def main():
             proj_pre.mkdir()
             assert run_no_tty([qpk, "init", f"proj_pre_{case_label}"], proj_pre, env).returncode == 0
             # Refused on `qpk add`.
-            r_add = run_no_tty([qpk, "add", f"path:{kpkg_pre}", "--kind", "kernel", "--endpoint", "cpu"], proj_pre, env_add)
+            r_add = run_no_tty([qpk, "add", f"path:{kpkg_pre}", "--kind", "kernel", "--endpoint", "cpu"], proj_pre, env_add_host)
             assert r_add.returncode != 0 and "unexpected-native-binary" in r_add.stderr, (
                 f"8b ({case_label}) qpk add unexpectedly accepted prebuilt lib: rc={r_add.returncode} err={r_add.stderr}"
             )
@@ -424,7 +444,7 @@ def main():
                 "    endpoints: [cpu]\n"
             )
             rc, out, seen = run_with_pty(
-                [qpk, "install", "--endpoint", "cpu", "--device", "apple-m4"],
+                [qpk, "install", "--endpoint", "cpu", "--device", host_device],
                 proj_pre,
                 env,
                 send_on_prompt=b"y\n",
@@ -457,10 +477,10 @@ def main():
             proj_sym = work / f"proj_sym_{sym_case}"
             proj_sym.mkdir()
             assert run_no_tty([qpk, "init", f"proj_sym_{sym_case}"], proj_sym, env).returncode == 0
-            r = run_no_tty([qpk, "add", f"path:{kpkg_sym}", "--kind", "kernel", "--endpoint", "cpu"], proj_sym, env_add)
+            r = run_no_tty([qpk, "add", f"path:{kpkg_sym}", "--kind", "kernel", "--endpoint", "cpu"], proj_sym, env_add_host)
             assert r.returncode == 0, f"8c ({sym_case}) add failed: {r.stderr}"
             rc, out, seen = run_with_pty(
-                [qpk, "install", "--endpoint", "cpu", "--device", "apple-m4"],
+                [qpk, "install", "--endpoint", "cpu", "--device", host_device],
                 proj_sym,
                 env,
                 send_on_prompt=b"y\n",
@@ -485,7 +505,7 @@ def main():
             f"    path: {work / 'kdemo_pre_noop'}\n"
             "    endpoints: [cpu]\n"
         )
-        r_nb = run_no_tty([qpk, "install", "--no-build", "--endpoint", "cpu", "--device", "apple-m4"], proj_nobuild, env)
+        r_nb = run_no_tty([qpk, "install", "--no-build", "--endpoint", "cpu", "--device", host_device], proj_nobuild, env)
         assert r_nb.returncode != 0 and "unexpected-native-binary" in r_nb.stderr, (
             f"8d --no-build unexpectedly exempted declared binary: rc={r_nb.returncode} err={r_nb.stderr}"
         )
@@ -512,10 +532,10 @@ def main():
         proj_bg = work / "proj_bg"
         proj_bg.mkdir()
         assert run_no_tty([qpk, "init", "proj_bg"], proj_bg, env).returncode == 0
-        r = run_no_tty([qpk, "add", f"path:{kpkg_bg}", "--kind", "kernel", "--endpoint", "cpu"], proj_bg, env_add)
+        r = run_no_tty([qpk, "add", f"path:{kpkg_bg}", "--kind", "kernel", "--endpoint", "cpu"], proj_bg, env_add_host)
         assert r.returncode == 0, f"8e add failed: {r.stderr}"
         rc, out, seen = run_with_pty(
-            [qpk, "install", "--endpoint", "cpu", "--device", "apple-m4"],
+            [qpk, "install", "--endpoint", "cpu", "--device", host_device],
             proj_bg,
             env,
             send_on_prompt=b"y\n",
@@ -526,7 +546,7 @@ def main():
         bg_dir = proj_bg / ".quickpack" / "kernels" / "kdemo_bg"
         assert not (bg_dir / f"libextra{ext}").exists(), "8e background child survived and dropped libextra"
         assert not (bg_dir / "extra_exe").exists(), "8e background child survived and dropped extra_exe"
-        r_ver = run_no_tty([qpk, "verify", "--endpoint", "cpu", "--device", "apple-m4"], proj_bg, env)
+        r_ver = run_no_tty([qpk, "verify", "--endpoint", "cpu", "--device", host_device], proj_bg, env)
         assert r_ver.returncode == 0, f"8e verify failed after background child kill: {r_ver.stderr}"
 
         # 8f. Ctrl-C on a controlling PTY with qpk as the foreground process group must forward
@@ -658,10 +678,10 @@ def main():
             proj_bad = work / f"proj_bad_{bad_label}"
             proj_bad.mkdir()
             assert run_no_tty([qpk, "init", f"proj_bad_{bad_label}"], proj_bad, env).returncode == 0
-            r = run_no_tty([qpk, "add", f"path:{kpkg_bad}", "--kind", "kernel", "--endpoint", "cpu"], proj_bad, env_add)
+            r = run_no_tty([qpk, "add", f"path:{kpkg_bad}", "--kind", "kernel", "--endpoint", "cpu"], proj_bad, env_add_host)
             assert r.returncode == 0, f"8g ({bad_label}) add failed: {r.stderr}"
             rc, out, seen = run_with_pty(
-                [qpk, "install", "--endpoint", "cpu", "--device", "apple-m4"],
+                [qpk, "install", "--endpoint", "cpu", "--device", host_device],
                 proj_bad,
                 env,
                 send_on_prompt=b"y\n",
@@ -696,10 +716,10 @@ def main():
             proj_miss = work / f"proj_miss_{miss_label}"
             proj_miss.mkdir()
             assert run_no_tty([qpk, "init", f"proj_miss_{miss_label}"], proj_miss, env).returncode == 0
-            r = run_no_tty([qpk, "add", f"path:{kpkg_miss}", "--kind", "kernel", "--endpoint", "cpu"], proj_miss, env_add)
+            r = run_no_tty([qpk, "add", f"path:{kpkg_miss}", "--kind", "kernel", "--endpoint", "cpu"], proj_miss, env_add_host)
             assert r.returncode == 0, f"8h ({miss_label}) add failed: {r.stderr}"
             rc, out, seen = run_with_pty(
-                [qpk, "install", "--endpoint", "cpu", "--device", "apple-m4"],
+                [qpk, "install", "--endpoint", "cpu", "--device", host_device],
                 proj_miss,
                 env,
                 send_on_prompt=b"y\n",
@@ -708,6 +728,45 @@ def main():
             assert seen == 1, f"8h ({miss_label}) expected 1 prompt, saw {seen}:\n{out}"
             assert "did not produce declared entrypoint library" in out, f"8h ({miss_label}) missing diagnostic:\n{out}"
             assert not (proj_miss / ".quickpack" / "plugins" / f"libkdemo{ext}").exists(), f"8h ({miss_label}) wired nonexistent lib"
+
+        # 8i (#1315, #787). Cross-OS target enforcement: a host-OS binary compiled when targeting
+        # the opposite OS must be refused both for wrong binary format (at the target OS's `{ext}`
+        # filename) and for wrong filename suffix (hardcoded host suffix).
+        for xos_label, xos_lib, xos_out, xos_expected in (
+            ("wrong_format", "libkdemo{ext}", f"libkdemo{other_ext}", "not a valid shared library"),
+            ("wrong_suffix", f"libkdemo{ext}", f"libkdemo{ext}", "unexpected-native-binary"),
+        ):
+            kpkg_xos = work / f"kdemo_xos_{xos_label}"
+            kpkg_xos.mkdir()
+            (kpkg_xos / "LICENSE").write_text("MIT License\nPermission is hereby granted, free of charge.\n")
+            (kpkg_xos / "kdemo.c").write_text("int kdemo_ping(void) { return 42; }\n")
+            (kpkg_xos / "quickpack.yaml").write_text(
+                "package:\n"
+                f"  name: kdemo_xos_{xos_label}\n"
+                "  version: 0.1.0\n"
+                "  kind: kernel\n"
+                "  license: MIT\n"
+                "entrypoints:\n"
+                "  default:\n"
+                f"    library: {xos_lib}\n"
+                "    symbol: kdemo_ping\n"
+                f"    build: {cc_cmd} {shared_flag} -o {xos_out} kdemo.c\n"
+            )
+            proj_xos = work / f"proj_xos_{xos_label}"
+            proj_xos.mkdir()
+            assert run_no_tty([qpk, "init", f"proj_xos_{xos_label}"], proj_xos, env).returncode == 0
+            r = run_no_tty([qpk, "add", f"path:{kpkg_xos}", "--kind", "kernel", "--endpoint", "cpu"], proj_xos, env_add_other)
+            assert r.returncode == 0, f"8i ({xos_label}) add failed: {r.stderr}"
+            rc, out, seen = run_with_pty(
+                [qpk, "install", "--endpoint", "cpu", "--device", other_device],
+                proj_xos,
+                env,
+                send_on_prompt=b"y\n",
+            )
+            assert rc != 0, f"8i ({xos_label}) cross-OS binary unexpectedly passed:\n{out}"
+            assert seen == 1, f"8i ({xos_label}) expected 1 prompt, saw {seen}:\n{out}"
+            assert xos_expected in out, f"8i ({xos_label}) missing {xos_expected!r} diagnostic:\n{out}"
+            assert not (proj_xos / ".quickpack" / "plugins" / xos_out).exists(), f"8i ({xos_label}) wired wrong-OS lib"
 
         print("PASS test-qpk-build-prompt: all #1271 + #1315 scanner-policy checks passed")
         return 0
