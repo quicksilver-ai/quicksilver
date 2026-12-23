@@ -8996,6 +8996,7 @@ fn replayOp(
     raw_b: ?*ArrayBox,
 ) ext.Error!*ArrayBox {
     var out_arr = mlx_array_new();
+    errdefer _ = mlx_array_free(out_arr);
     const s = mlx_default_gpu_stream_new();
     const a_arr = arrFromBox(raw_a);
     const rc: c_int = switch (op) {
@@ -9184,6 +9185,7 @@ fn dispatchFusedGdnGBetaInputs(ext_inputs: []const *ArrayBox, m: compile_fuse.Tw
 fn dispatchFusedChainInputs(ext_inputs: []const *ArrayBox, m: compile_fuse.MatchResult) ext.Error!*ArrayBox {
     if (m.kind == .gdn_g) return dispatchFusedGdnGInputs(ext_inputs, m);
     var out_arr = mlx_array_new();
+    errdefer _ = mlx_array_free(out_arr);
     const in0 = ext_inputs[m.in0];
     const rc: c_int = switch (m.kind) {
         .silu => runStockUnary("compiled_silu", .FusedSilu, &out_arr, arrFromBox(in0), true),
