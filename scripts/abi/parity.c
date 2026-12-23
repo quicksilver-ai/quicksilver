@@ -1139,6 +1139,66 @@ static void f_order_argmax(const row *r) {
     RUN(mlx_argmax_axis(&y,x,1,false,s));
     release(x);
 }
+static void ignore_error(const char *msg,void *data);
+// Argmax coverage across all 12 dtypes, high-precision 64-bit integers (>2^53), strided transpose,
+// keepdims, 1D -> 0D scalar output, and empty-array refusal.
+// param: 0=last axis, 1=axis 0, 2=axis 1 keepdims, 3=transposed view axis 0,
+//        4=i64/u64 high-bit precision (>2^53), 5=empty refusal.
+static void f_argmax_stock(const row *r) {
+    int p=r->param;
+    if(p==4) {
+        note_input(r,r->dt);
+        if(r->dt==MLX_INT64) {
+            int64_t vals[8]={
+                ((int64_t)1<<53)+1, ((int64_t)1<<53)+4, ((int64_t)1<<53)+2, ((int64_t)1<<53)+4,
+                -((int64_t)1<<53)-5, ((int64_t)1<<53)+1, -1, ((int64_t)1<<53)+1
+            };
+            mlx_array x=mlx_array_new_data(vals,r->dims,r->rank,MLX_INT64);
+            RUN(mlx_argmax_axis(&y,x,1,false,s));
+            release(x);
+        } else {
+            uint64_t vals[8]={
+                ((uint64_t)1<<53)+1, ((uint64_t)1<<53)+2, ((uint64_t)1<<53)+5, ((uint64_t)1<<53)+5,
+                ((uint64_t)1<<62)+1, ((uint64_t)1<<62)+3, ((uint64_t)1<<62)+2, ((uint64_t)1<<62)+3
+            };
+            mlx_array x=mlx_array_new_data(vals,r->dims,r->rank,MLX_UINT64);
+            RUN(mlx_argmax_axis(&y,x,1,false,s));
+            release(x);
+        }
+        return;
+    }
+    if(p==5) {
+        note_input(r,r->dt);
+        int32_t dummy=0;
+        int dims0[2]={2,0}, dims1[2]={0,4};
+        mlx_array x0=mlx_array_new_data(&dummy,dims0,2,r->dt),out0=mlx_array_new();
+        mlx_array x1=mlx_array_new_data(&dummy,dims1,2,r->dt),out1=mlx_array_new();
+        mlx_set_error_handler(ignore_error,NULL,NULL);
+        int32_t rc[2]={
+            mlx_argmax_axis(&out0,x0,1,false,s)!=0?1:0,
+            mlx_argmax_axis(&out1,x1,1,false,s)!=0?1:0,
+        };
+        mlx_set_error_handler(NULL,NULL,NULL);
+        release(out0); release(x0); release(out1); release(x1);
+        mlx_array y=mlx_array_new_data(rc,(int[]){2},1,MLX_INT32);
+        emit(r->id,y); release(y);
+        return;
+    }
+    mlx_array x=in(r,0);
+    if(p==3) {
+        mlx_array xt=mlx_array_new();
+        if(mlx_transpose(&xt,x,s)!=0){fprintf(stderr,"%s: transpose failed\n",r->id);exit(2);}
+        RUN(mlx_argmax_axis(&y,xt,0,false,s));
+        release(xt);
+    } else if(p==2) {
+        RUN(mlx_argmax_axis(&y,x,1,true,s));
+    } else if(p==1) {
+        RUN(mlx_argmax_axis(&y,x,0,false,s));
+    } else {
+        RUN(mlx_argmax_axis(&y,x,-1,false,s));
+    }
+    release(x);
+}
 static mlx_array make_order_sort_in(const row *r) {
     note_input(r,r->dt);
     int rows=r->dims[0],cols=r->dims[1];
