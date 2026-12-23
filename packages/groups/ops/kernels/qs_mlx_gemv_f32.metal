@@ -29,7 +29,9 @@ using namespace metal;
 
 #define instantiate_gemv_c(name, itype, bm, bn, sm, sn, tm, tn)      \
   instantiate_gemv_helper(name, itype, bm, bn, sm, sn, tm, tn, 0, 0) \
-  instantiate_gemv_helper(name, itype, bm, bn, sm, sn, tm, tn, 0, 1)
+  instantiate_gemv_helper(name, itype, bm, bn, sm, sn, tm, tn, 0, 1) \
+  instantiate_gemv_helper(name, itype, bm, bn, sm, sn, tm, tn, 1, 0) \
+  instantiate_gemv_helper(name, itype, bm, bn, sm, sn, tm, tn, 1, 1)
 
 instantiate_gemv_c(float32, float, 1, 8, 1, 32, 4, 4)
 instantiate_gemv_c(float32, float, 1, 8, 1, 32, 1, 4)
@@ -48,7 +50,9 @@ instantiate_gemv_c(float32, float, 8, 1, 1, 32, 4, 4)
 
 #define instantiate_gemv_t_c(name, itype, bm, bn, sm, sn, tm, tn)      \
   instantiate_gemv_t_helper(name, itype, bm, bn, sm, sn, tm, tn, 0, 0) \
-  instantiate_gemv_t_helper(name, itype, bm, bn, sm, sn, tm, tn, 0, 1)
+  instantiate_gemv_t_helper(name, itype, bm, bn, sm, sn, tm, tn, 0, 1) \
+  instantiate_gemv_t_helper(name, itype, bm, bn, sm, sn, tm, tn, 1, 0) \
+  instantiate_gemv_t_helper(name, itype, bm, bn, sm, sn, tm, tn, 1, 1)
 
 instantiate_gemv_t_c(float32, float, 1,  2, 8, 4, 4, 1)
 instantiate_gemv_t_c(float32, float, 1,  2, 8, 4, 4, 4)
