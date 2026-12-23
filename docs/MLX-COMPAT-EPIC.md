@@ -1,6 +1,6 @@
 # MLX-C ABI compatibility
 
-**Status:** track epic page for quicksilver-ai/quicksilver main, checked against fe8e1422 on 2026-12-22. Epic: [issue #112](https://github.com/quicksilver-ai/quicksilver/issues/112).
+**Status:** track epic page for quicksilver-ai/quicksilver main, checked against fe8e1422 on 2026-12-22. We checked the shared-set definition and the Qwen4 coverage rows against deab2552 on 2026-12-23. Epic: [issue #112](https://github.com/quicksilver-ai/quicksilver/issues/112).
 
 This track lets an existing engine relink against Quicksilver without changes to its model code. The engine links through the pinned MLX-C application binary interface (ABI), the C interface of Apple's MLX library. The declared shared set is the `mlx_*` symbols that Quicksilver exports. `libquicksilver` exports this set only when you build it with `-Dexport-mlx-abi=true`. [Exported Symbols](ARCHITECTURE.md#exported-symbols) owns the flag's default and the files that list the set. `docs/MLX-COVERAGE.tsv` records the export status and tests of each upstream symbol. The macOS check `scripts/check-mlx-abi.sh` and the stock MLX comparison `scripts/abi/parity.py` run in CI, and the [MLX-C compatibility gate](METAL-EPIC.md#mlx-c-compatibility-gate) owns their details. The planned work adds CUDA as a second target, a per-platform inventory and device recipes.
 
