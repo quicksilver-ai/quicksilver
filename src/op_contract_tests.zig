@@ -4173,6 +4173,25 @@ test "op_contract: #1302 sdpaMlxBf16Kernel, sdpaMlxBf16Scratch, and sdpaMlxBf16 
     try qs.ops.mlx_abi.sdpaMlxBf16(dev_nax, &cache, &enc, .full_nax_stock, q, k, v, no_scratch, o, 0.0625, true, .mlx);
     try std.testing.expectEqual(@as(?qs.types.MathMode, .mlx_stock), CountingMock.last_compile_math_mode);
     try std.testing.expectEqualStrings("steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbfloat16", CountingMock.dispatchedPipelines()[0]);
+    try std.testing.expectEqual([3]u32{ 32, 4, 2 }, CountingMock.last_block_dims);
+
+    // #1383 / #1345 unmasked causal D=256 NAX prefill (Qwen3.5 / Gemma 3 prompt shapes: q=2048, k=4096 & 16384):
+    // mlx_abi MUST pick `.full_nax_stock` and dispatch Stock MLX's dsplit kernel (`wn=2`), NEVER legacy `qs_mlx_attn_nax_dsplit_bf16_d256`.
+    for ([_]u32{ 4096, 16384 }) |sk_256| {
+        const picked_256 = qs.ops.sdpaMlxBf16Kernel(m5_max, 1, 32, 2, 2048, sk_256, 256, true, false, false).?;
+        try std.testing.expectEqual(qs.ops.SdpaMlxBf16Kernel.full_nax_stock, picked_256);
+        const q256 = makeBufTensor(0x10000, 0, &.{ 1, 32, 2048, 256 }, .bfloat16);
+        const k256 = makeBufTensor(0x20000, 0, &.{ 1, 2, @intCast(sk_256), 256 }, .bfloat16);
+        const v256 = makeBufTensor(0x30000, 0, &.{ 1, 2, @intCast(sk_256), 256 }, .bfloat16);
+        const o256 = makeBufTensor(0x40000, 0, &.{ 1, 32, 2048, 256 }, .bfloat16);
+        CountingMock.resetCounts();
+        try qs.ops.mlx_abi.sdpaMlxBf16(dev_nax, &cache, &enc, picked_256, q256, k256, v256, no_scratch, o256, 0.0625, true, .mlx);
+        if (sk_256 == 4096) {
+            try std.testing.expectEqual(@as(?qs.types.MathMode, .mlx_stock), CountingMock.last_compile_math_mode);
+        }
+        try std.testing.expectEqualStrings("steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbfloat16", CountingMock.dispatchedPipelines()[0]);
+        try std.testing.expectEqual([3]u32{ 32, 4, 2 }, CountingMock.last_block_dims);
+    }
 
     // Stock NAX full attention (#1358): dispatches steel_attention_dsplit with bool and bfloat16 masks,
     // dispatches stock NAX D=96 through .full_nax_stock (leaving native supportsFullNax(96) == false),
@@ -4345,6 +4364,21 @@ test "op_contract: #1358 #1374 1-to-1 MLX v0.33.0 use_split, has_fused_kernel, u
     try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .vector), qs.ops.sdpaMlxBf16Kernel(m1_base, 1, 16, 2, 2, 256, 128, false, false, false));
     try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16Kernel).two_pass, std.meta.activeTag(qs.ops.sdpaMlxBf16Kernel(m1_base, 1, 16, 2, 2, 4096, 128, false, false, false).?));
     try std.testing.expectEqual(@as(u64, 4), qs.ops.sdpaStockUnavailableCount(.split_metal));
+
+    // #1352 / #1383 condition (a): d128_sq3 HKV=2 (B=1, HQ=8, HKV=2, SQ=3, SK=4099, D=128, causal)
+    // on arch_gen == 0 ("Apple Paravirtual device", max_vector_rows = 8 < rows = 12):
+    // Stock MLX chooses `.split_metal`; Quicksilver records `.unavailable(.split_metal, .{ .two_pass = 64 })` until #1352 vendors non-NAX attention_split.
+    try std.testing.expectEqual(@as(u32, 0), unknown_arch.gpuArchGen());
+    try std.testing.expectEqual(
+        qs.ops.StockSdpaChoice.split_metal,
+        qs.ops.stockSdpaChoice(unknown_arch, mk(1, 8, 2, 3, 4099, 128, 128, .bfloat16), true, false, true, false, -1, false, false, false),
+    );
+    const map_pv_d128_sq3_hkv2 = qs.ops.sdpaMlxBf16Map(unknown_arch, 1, 8, 2, 3, 4099, 128, true, false, false).?;
+    try std.testing.expectEqual(std.meta.Tag(qs.ops.SdpaMlxBf16MapResult).unavailable, std.meta.activeTag(map_pv_d128_sq3_hkv2));
+    try std.testing.expectEqual(qs.ops.StockSdpaChoice.split_metal, map_pv_d128_sq3_hkv2.unavailable.mlx_choice);
+    try std.testing.expectEqualStrings("MLX chose split_metal, not available", map_pv_d128_sq3_hkv2.unavailable.message());
+    try std.testing.expectEqual(@as(?qs.ops.SdpaMlxBf16Kernel, .{ .two_pass = 64 }), map_pv_d128_sq3_hkv2.unavailable.fallback);
+    try std.testing.expectEqual(@as(u64, 5), qs.ops.sdpaStockUnavailableCount(.split_metal));
 
     // NAX D=72/80 pad-to-96 (`sdpa_full_self_attention_metal` pad_default: qL>=512 && kL>=512 && !causal && !mask && !sinks && !lse && half/bf16).
     try std.testing.expectEqual(qs.ops.StockSdpaChoice.full_nax_pad96, qs.ops.stockSdpaChoice(m5_max, mk(1, 8, 4, 512, 512, 80, 80, .bfloat16), false, false, false, false, -1, false, false, false));
