@@ -79,15 +79,31 @@ QS_KERNEL qs_llm_greedy_argmax_bf16(
     QS_SHARED(float, tg_val, 256);
     QS_SHARED(qs_u32, tg_idx, 256);
 
-    bool have = false;
+    const bool have = (tid < p.V);
     float best_v = 0.0f;
-    qs_u32 best_i = 0u;
-    for (qs_u32 v = tid; v < p.V; v += 256u) {
-        const float fv = qs_nbf16_to_f32(row[v]);
-        if (!have || fv > best_v || (fv == best_v && v < best_i)) {
-            have = true;
-            best_v = fv;
-            best_i = v;
+    qs_u32 best_i = tid;
+    if (have) {
+        best_v = qs_nbf16_to_f32(row[tid]);
+        qs_u32 max_mag = qs_f32_to_bits(best_v) & 0x7FFFFFFFu;
+        for (qs_u32 v = tid + 256u; v < p.V; v += 256u) {
+            const float fv = qs_nbf16_to_f32(row[v]);
+            const qs_u32 mag = qs_f32_to_bits(fv) & 0x7FFFFFFFu;
+            if (mag > max_mag) max_mag = mag;
+            if (fv > best_v) {
+                best_v = fv;
+                best_i = v;
+            }
+        }
+        if (max_mag > 0x7F800000u) {
+            best_v = qs_nbf16_to_f32(row[tid]);
+            best_i = tid;
+            for (qs_u32 v = tid + 256u; v < p.V; v += 256u) {
+                const float fv = qs_nbf16_to_f32(row[v]);
+                if (qs_argmax_better_mlx(fv, v, best_v, best_i)) {
+                    best_v = fv;
+                    best_i = v;
+                }
+            }
         }
     }
     QS_GREEDY_ARGMAX_REDUCE_TG256(have, best_v, best_i, tid, tg_val, tg_idx);
@@ -112,15 +128,31 @@ QS_KERNEL qs_llm_greedy_argmax_f32(
     QS_SHARED(float, tg_val, 256);
     QS_SHARED(qs_u32, tg_idx, 256);
 
-    bool have = false;
+    const bool have = (tid < p.V);
     float best_v = 0.0f;
-    qs_u32 best_i = 0u;
-    for (qs_u32 v = tid; v < p.V; v += 256u) {
-        const float fv = row[v];
-        if (!have || fv > best_v || (fv == best_v && v < best_i)) {
-            have = true;
-            best_v = fv;
-            best_i = v;
+    qs_u32 best_i = tid;
+    if (have) {
+        best_v = row[tid];
+        qs_u32 max_mag = qs_f32_to_bits(best_v) & 0x7FFFFFFFu;
+        for (qs_u32 v = tid + 256u; v < p.V; v += 256u) {
+            const float fv = row[v];
+            const qs_u32 mag = qs_f32_to_bits(fv) & 0x7FFFFFFFu;
+            if (mag > max_mag) max_mag = mag;
+            if (fv > best_v) {
+                best_v = fv;
+                best_i = v;
+            }
+        }
+        if (max_mag > 0x7F800000u) {
+            best_v = row[tid];
+            best_i = tid;
+            for (qs_u32 v = tid + 256u; v < p.V; v += 256u) {
+                const float fv = row[v];
+                if (qs_argmax_better_mlx(fv, v, best_v, best_i)) {
+                    best_v = fv;
+                    best_i = v;
+                }
+            }
         }
     }
     QS_GREEDY_ARGMAX_REDUCE_TG256(have, best_v, best_i, tid, tg_val, tg_idx);

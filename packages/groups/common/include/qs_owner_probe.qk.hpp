@@ -215,3 +215,30 @@ QS_KERNEL qs_probe_mxfp4_e8m0_sw_x4(
     if (idx >= p.count) return;
     out_f32_bits[idx] = qs_f32_to_bits(qs_fmt_mxfp4_e8m0_to_sw_x4(in_codes[idx]));
 }
+
+QS_KERNEL qs_probe_f32_sort_key_mlx(
+    QS_BUF_IN(qs_u32, in_bits, 0),
+    QS_BUF_OUT(qs_u32, out_key, 1),
+    QS_PARAM(QsOwnerProbeParams, p, 2)
+    QS_METAL_GRID2_ATTRS
+) {
+    const qs_u32 idx = QS_GRID2_X();
+    if (idx >= p.count) return;
+    out_key[idx] = qs_f32_sort_key_mlx(qs_bits_to_f32(in_bits[idx]));
+}
+
+QS_KERNEL qs_probe_argmax_better_mlx(
+    QS_BUF_IN(qs_u32, in_cand_v, 0),
+    QS_BUF_IN(qs_u32, in_cand_i, 1),
+    QS_BUF_IN(qs_u32, in_best_v, 2),
+    QS_BUF_IN(qs_u32, in_best_i, 3),
+    QS_BUF_OUT(qs_u8, out_better, 4),
+    QS_PARAM(QsOwnerProbeParams, p, 5)
+    QS_METAL_GRID2_ATTRS
+) {
+    const qs_u32 idx = QS_GRID2_X();
+    if (idx >= p.count) return;
+    const float cv = qs_bits_to_f32(in_cand_v[idx]);
+    const float bv = qs_bits_to_f32(in_best_v[idx]);
+    out_better[idx] = qs_argmax_better_mlx(cv, in_cand_i[idx], bv, in_best_i[idx]) ? 1u : 0u;
+}

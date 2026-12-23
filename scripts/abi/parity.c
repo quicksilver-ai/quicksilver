@@ -686,6 +686,132 @@ static void f_order_cummax(const row *r) {
     RUN(mlx_cummax_axis(&y,x,1,rev,incl,s));
     release(x);
 }
+static mlx_array make_order_argmax_in(const row *r) {
+    note_input(r,r->dt);
+    int rows=r->dims[0],cols=r->dims[1];
+    unsigned char *data=malloc((size_t)rows*(size_t)cols*4+1);
+    const uint32_t f32_neg1=0xbf800000u,f32_pos1=0x3f800000u,f32_pos2=0x40000000u;
+    const uint32_t f32_pinf=0x7f800000u,f32_ninf=0xff800000u,f32_qnan=0x7fc00000u,f32_nnan=0xffc00000u;
+    const uint32_t f32_pos0=0x00000000u,f32_neg0=0x80000000u,f32_psub=0x00000001u,f32_nsub=0x80000001u;
+    const uint16_t bf16_neg1=0xbf80u,bf16_pos1=0x3f80u,bf16_pos2=0x4000u;
+    const uint16_t bf16_pinf=0x7f80u,bf16_ninf=0xff80u,bf16_qnan=0x7fc0u,bf16_nnan=0xffc0u;
+    const uint16_t bf16_pos0=0x0000u,bf16_neg0=0x8000u,bf16_psub=0x0001u,bf16_nsub=0x8001u;
+    const uint16_t f16_neg1=0xbc00u,f16_pos1=0x3c00u,f16_pos2=0x4000u;
+    const uint16_t f16_pinf=0x7c00u,f16_ninf=0xfc00u,f16_qnan=0x7e00u,f16_nnan=0xfe00u;
+    const uint16_t f16_pos0=0x0000u,f16_neg0=0x8000u,f16_psub=0x0001u,f16_nsub=0x8001u;
+    for(int row_i=0;row_i<rows;row_i++){
+        for(int c=0;c<cols;c++){
+            size_t idx=(size_t)row_i*(size_t)cols+(size_t)c;
+            if(r->dt==MLX_FLOAT32){
+                uint32_t v=f32_neg1;
+                if(rows>=9 && cols>=4){
+                    if(row_i==0){ if(c==0) v=f32_pos1; else if(c==1) v=f32_qnan; else if(c==2) v=f32_pos2; }
+                    else if(row_i==1){ if(c==0) v=f32_pinf; else if(c==1) v=f32_nnan; else if(c==2) v=f32_ninf; }
+                    else if(row_i==2){ if(c==0) v=f32_pos2; else if(c==(cols>=300?257:3)) v=f32_qnan; else if(c==(cols>=300?3:1)) v=f32_nnan; }
+                    else if(row_i==3){ if(c==0) v=f32_pinf; else if(c==cols-1) v=f32_qnan; }
+                    else if(row_i==4){ if(c==0) v=f32_pos0; else if(c==1) v=f32_neg0; }
+                    else if(row_i==5){ if(c==0) v=f32_neg0; else if(c==1) v=f32_pos0; }
+                    else if(row_i==6){ if(c==0) v=f32_pos0; else if(c==1) v=f32_psub; }
+                    else if(row_i==7){ if(c==0) v=f32_psub; else if(c==1) v=f32_pos0; }
+                    else if(row_i==8){ if(c==0) v=f32_nsub; else if(c==1) v=f32_neg0; }
+                }
+                memcpy(data+4*idx,&v,4);
+            } else if(r->dt==MLX_BFLOAT16){
+                uint16_t v=bf16_neg1;
+                if(rows>=9 && cols>=4){
+                    if(row_i==0){ if(c==0) v=bf16_pos1; else if(c==1) v=bf16_qnan; else if(c==2) v=bf16_pos2; }
+                    else if(row_i==1){ if(c==0) v=bf16_pinf; else if(c==1) v=bf16_nnan; else if(c==2) v=bf16_ninf; }
+                    else if(row_i==2){ if(c==0) v=bf16_pos2; else if(c==(cols>=300?257:3)) v=bf16_qnan; else if(c==(cols>=300?3:1)) v=bf16_nnan; }
+                    else if(row_i==3){ if(c==0) v=bf16_pinf; else if(c==cols-1) v=bf16_qnan; }
+                    else if(row_i==4){ if(c==0) v=bf16_pos0; else if(c==1) v=bf16_neg0; }
+                    else if(row_i==5){ if(c==0) v=bf16_neg0; else if(c==1) v=bf16_pos0; }
+                    else if(row_i==6){ if(c==0) v=bf16_pos0; else if(c==1) v=bf16_psub; }
+                    else if(row_i==7){ if(c==0) v=bf16_psub; else if(c==1) v=bf16_pos0; }
+                    else if(row_i==8){ if(c==0) v=bf16_nsub; else if(c==1) v=bf16_neg0; }
+                }
+                memcpy(data+2*idx,&v,2);
+            } else {
+                uint16_t v=f16_neg1;
+                if(rows>=9 && cols>=4){
+                    if(row_i==0){ if(c==0) v=f16_pos1; else if(c==1) v=f16_qnan; else if(c==2) v=f16_pos2; }
+                    else if(row_i==1){ if(c==0) v=f16_pinf; else if(c==1) v=f16_nnan; else if(c==2) v=f16_ninf; }
+                    else if(row_i==2){ if(c==0) v=f16_pos2; else if(c==(cols>=300?257:3)) v=f16_qnan; else if(c==(cols>=300?3:1)) v=f16_nnan; }
+                    else if(row_i==3){ if(c==0) v=f16_pinf; else if(c==cols-1) v=f16_qnan; }
+                    else if(row_i==4){ if(c==0) v=f16_pos0; else if(c==1) v=f16_neg0; }
+                    else if(row_i==5){ if(c==0) v=f16_neg0; else if(c==1) v=f16_pos0; }
+                    else if(row_i==6){ if(c==0) v=f16_pos0; else if(c==1) v=f16_psub; }
+                    else if(row_i==7){ if(c==0) v=f16_psub; else if(c==1) v=f16_pos0; }
+                    else if(row_i==8){ if(c==0) v=f16_nsub; else if(c==1) v=f16_neg0; }
+                }
+                memcpy(data+2*idx,&v,2);
+            }
+        }
+    }
+    mlx_array x=mlx_array_new_data(data,r->dims,2,r->dt);
+    free(data);
+    return x;
+}
+static void f_order_argmax(const row *r) {
+    mlx_array x=make_order_argmax_in(r);
+    RUN(mlx_argmax_axis(&y,x,1,false,s));
+    release(x);
+}
+static mlx_array make_order_sort_in(const row *r) {
+    note_input(r,r->dt);
+    int rows=r->dims[0],cols=r->dims[1];
+    unsigned char *data=malloc((size_t)rows*(size_t)cols*4+1);
+    const uint32_t f32_p[4][8]={
+        {0x00000000u,0x80000000u,0x00000001u,0x80000001u,0xbf800000u,0x7f800000u,0x7fc00000u,0xff800000u},
+        {0x80000000u,0x00000000u,0x7fc00000u,0xffc00000u,0x00000000u,0x80000000u,0x40000000u,0xbf800000u},
+        {0x7fc00000u,0x00000000u,0x80000000u,0x7f800000u,0xff800000u,0x00000000u,0x80000000u,0x3f800000u},
+        {0x00000001u,0x80000001u,0x00000000u,0x80000000u,0x3f800000u,0xbf800000u,0x7f800000u,0xff800000u},
+    };
+    const uint16_t bf16_p_sub[4][8]={
+        {0x0000u,0x8000u,0x0001u,0x8001u,0xbf80u,0x7f80u,0x7fc0u,0xff80u},
+        {0x8000u,0x0000u,0x7fc0u,0xffc0u,0x0000u,0x8000u,0x4000u,0xbf80u},
+        {0x7fc0u,0x0000u,0x8000u,0x7f80u,0xff80u,0x0000u,0x8000u,0x3f80u},
+        {0x0001u,0x8001u,0x0000u,0x8000u,0x3f80u,0xbf80u,0x7f80u,0xff80u},
+    };
+    const uint16_t f16_p[4][8]={
+        {0x0000u,0x8000u,0x0001u,0x8001u,0xbc00u,0x7c00u,0x7e00u,0xfc00u},
+        {0x8000u,0x0000u,0x7e00u,0xfe00u,0x0000u,0x8000u,0x4000u,0xbc00u},
+        {0x7e00u,0x0000u,0x8000u,0x7c00u,0xfc00u,0x0000u,0x8000u,0x3c00u},
+        {0x0001u,0x8001u,0x0000u,0x8000u,0x3c00u,0xbc00u,0x7c00u,0xfc00u},
+    };
+    for(int row_i=0;row_i<rows;row_i++){
+        for(int c=0;c<cols;c++){
+            size_t idx=(size_t)row_i*(size_t)cols+(size_t)c;
+            if(r->dt==MLX_FLOAT32){
+                uint32_t v=(c<8)?f32_p[row_i%4][c]:0x3f800000u;
+                memcpy(data+4*idx,&v,4);
+            } else if(r->dt==MLX_BFLOAT16){
+                uint16_t v=(c<8)?bf16_p_sub[row_i%4][c]:0x3f80u;
+                memcpy(data+2*idx,&v,2);
+            } else {
+                uint16_t v=(c<8)?f16_p[row_i%4][c]:0x3c00u;
+                memcpy(data+2*idx,&v,2);
+            }
+        }
+    }
+    mlx_array x=mlx_array_new_data(data,r->dims,2,r->dt);
+    free(data);
+    return x;
+}
+static void f_order_sort_op(const row *r) {
+    mlx_array x=make_order_sort_in(r);
+    if(r->param==0) RUN(mlx_argsort_axis(&y,x,1,s));
+    else if(r->param==1) RUN(mlx_sort_axis(&y,x,1,s));
+    else RUN(mlx_topk_axis(&y,x,2,1,s));
+    release(x);
+}
+static void f_order_categorical_nan(const row *r) {
+    note_input(r,r->dt);
+    static const float vals[12]={1.f,NAN,2.f,0.f, NAN,1.f,2.f,0.f, 1.f,2.f,NAN,0.f};
+    mlx_array x=make_float_bits(r->dt,r->dims,2,vals,12),key=mlx_array_new();
+    OK(mlx_random_key(&key,42));
+    RUN(mlx_random_categorical(&y,x,-1,key,s));
+    release(x); release(key);
+}
 static void f_split_stack(const row *r) { split_form(r,true); }
 static void f_pad(const row *r) {
     mlx_array x=in(r,0),low=mlx_array_new_float(.25f);

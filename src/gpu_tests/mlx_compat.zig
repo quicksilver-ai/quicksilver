@@ -1817,16 +1817,6 @@ fn elemSlice4bEvalAndReadBf16(arr: qs.mlx.mlx_array, n: usize) ![]const u16 {
     return ptr.?[0..n];
 }
 
-fn elemSlice4bExpectKnownRed(comptime T: type, want_mlx: T, observed_red: T, got: T) !void {
-    if (got == want_mlx) return error.UnexpectedPassFlipToExpectEqual;
-    try std.testing.expectEqual(observed_red, got);
-}
-
-fn elemSlice4bExpectKnownRedSlice(comptime T: type, want_mlx: []const T, observed_red: []const T, got: []const T) !void {
-    if (std.mem.eql(T, want_mlx, got)) return error.UnexpectedPassFlipToExpectEqual;
-    try std.testing.expectEqualSlices(T, observed_red, got);
-}
-
 fn elemSlice4bThreefryWord(k0: u32, k1: u32, index: u32, count: u32) u32 {
     const rots = [_]u5{ 13, 15, 26, 6, 17, 29, 16, 24 };
     const split = count / 2 + count % 2;
@@ -1942,9 +1932,8 @@ test "gpu: #667 qs_elem_slice4b bitonic large argsort (init, local_block, step_g
         try Check.verifyFloat(src, vals, s);
     }
 
-    // 1b. Known-red pin (#922 K02/K03, matching codec_edge_red.zig:173-201) on large bitonic path (N=1100):
+    // 1b. Promoted from known-red (#922 K02/K03, #1190 PR B) on large bitonic path (N=1100):
     // Stock MLX 0.33.0 treats +0.0 == -0.0 so index 27 (+0.0) precedes index 511 (-0.0).
-    // Current qs_float_to_sort_key orders -0.0 before +0.0, yielding [511, 27] before positive entries.
     {
         var data: [N]f32 = @splat(1.0);
         data[27] = 0.0;
@@ -1954,7 +1943,7 @@ test "gpu: #667 qs_elem_slice4b bitonic large argsort (init, local_block, step_g
         defer _ = m.mlx_array_free(out);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_argsort_axis(&out, src, 0, s));
         const got = try elemSlice4aEvalAndRead(u32, out, N);
-        try elemSlice4bExpectKnownRedSlice(u32, &.{ 27, 511 }, &.{ 511, 27 }, got[0..2]);
+        try std.testing.expectEqualSlices(u32, &.{ 27, 511 }, got[0..2]);
     }
 
     // 2. bfloat16 (ties, +0.0 ties, +/-inf, multiple NaNs)

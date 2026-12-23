@@ -13649,7 +13649,7 @@ pub fn mlx_take(res: *mlx_array, a: mlx_array, indices: mlx_array, s: mlx_stream
     return mlx_take_axis(res, flat, indices, 0, s);
 }
 
-pub fn mlx_take_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, axis: c_int, _: mlx_stream) callconv(.c) c_int {
+fn takeAlongAxisImpl(res: *mlx_array, a: mlx_array, indices: mlx_array, axis: c_int, bf16_sort_select: bool) c_int {
     const src_raw = deviceBoxFromArr("take_along_axis", a) orelse return -1;
     const idx_raw = deviceBoxFromArr("take_along_axis", indices) orelse return -1;
     if (src_raw.storage == .empty or idx_raw.storage == .empty) return -1;
@@ -13691,7 +13691,9 @@ pub fn mlx_take_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, ax
         .idx_is_u32 = if (idx_dt == .uint32) 1 else 0,
         .val_is_scalar = 0,
     };
-    const fn_name: [:0]const u8 = switch (src.meta().dtype.byteSize()) {
+    const fn_name: [:0]const u8 = if (bf16_sort_select and src.meta().dtype == .bfloat16)
+        "qs_take_along_bf16"
+    else switch (src.meta().dtype.byteSize()) {
         1 => "qs_take_along_u8",
         2 => "qs_take_along_u16",
         4 => "qs_take_along_u32",
@@ -13712,6 +13714,10 @@ pub fn mlx_take_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, ax
     const out = encodeOpAlloc1(&.{ src, idx_c }, .{ .dims = idx_c.meta().shapeSlice(), .dt = src.meta().dtype }, Runner.run, .{ (src.gpuTensor() catch return -1), (idx_c.gpuTensor() catch return -1), params, total, fn_name }) catch return -1;
     assignResult(res, out);
     return 0;
+}
+
+pub fn mlx_take_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, axis: c_int, _: mlx_stream) callconv(.c) c_int {
+    return takeAlongAxisImpl(res, a, indices, axis, false);
 }
 
 /// One thread per index element; on a repeated index the last position along the axis wins (see the
@@ -13874,11 +13880,15 @@ fn nextPow2(n: u32) u32 {
     return p;
 }
 
-fn floatToSortKey(v: f32) u32 {
-    if (std.math.isNan(v)) return 0xFFFF_FFFF;
+/// Single-owner CPU twin for `qs_f32_sort_key_mlx` (#922 K01-K03, #1190):
+/// - Any NaN maps to `0xFFFF_FFFF` (sorts last, stably by index).
+/// - `-0.0`, `+0.0`, and all f32 subnormals map to `0x8000_0000` via
+///   `root.llm_ref.f32BitsToOrderKeyMlx` (stable by index, independent of host/GPU DAZ).
+/// - All other values preserve IEEE-754 ascending order.
+pub fn floatToSortKey(v: f32) u32 {
     const u: u32 = @bitCast(v);
-    const mask: u32 = if ((u & 0x8000_0000) != 0) 0xFFFF_FFFF else 0x8000_0000;
-    return u ^ mask;
+    if ((u & 0x7FFF_FFFF) > 0x7F80_0000) return 0xFFFF_FFFF;
+    return root.llm_ref.f32BitsToOrderKeyMlx(u);
 }
 
 fn loadSortKeyHost(p: [*]const u8, idx: usize, dt: ext.DType) u64 {
@@ -14096,7 +14106,7 @@ pub fn mlx_sort_axis(res: *mlx_array, a: mlx_array, axis: c_int, s: mlx_stream) 
     var idx = mlx_array_new();
     defer _ = mlx_array_free(idx);
     if (mlx_argsort_axis(&idx, a, axis, s) != 0) return -1;
-    return mlx_take_along_axis(res, a, idx, axis, s);
+    return takeAlongAxisImpl(res, a, idx, axis, true);
 }
 
 pub fn mlx_topk_axis(res: *mlx_array, a: mlx_array, k: c_int, axis: c_int, s: mlx_stream) callconv(.c) c_int {

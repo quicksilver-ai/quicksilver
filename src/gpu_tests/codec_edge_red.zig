@@ -194,7 +194,7 @@ test "gpu: #922 PR R P1/D14/D16 red-first: mlx_qqmm MXFP4 e8m0=0,1,2 FTZ and cho
     try case.finish();
 }
 
-test "gpu: #922 PR R K02/K03/K06/K05 red-first: argsort +-0/subnormals and argmax NaN order" {
+test "gpu: #922 PR R K02/K03/K06/K05 exact: argsort +-0/subnormals and argmax NaN order" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
@@ -204,7 +204,7 @@ test "gpu: #922 PR R K02/K03/K06/K05 red-first: argsort +-0/subnormals and argma
     var mcase = try test_operands.Case.init(&mctx, std.testing.allocator, .{ .seed = 0x9220_0002 });
     defer mcase.deinit();
 
-    // K02/K03: stock MLX 0.33.0 argsort([+0.0, -0.0]) = [0, 1]; current qs_float_to_sort_key gives [1, 0].
+    // K02/K03: stock MLX 0.33.0 argsort([+0.0, -0.0]) = [0, 1] (single-owner qs_f32_sort_key_mlx).
     {
         const z = [_]f32{ 0.0, @bitCast(@as(u32, 0x8000_0000)) };
         const a_op = try mcase.mlxInput("z", .float32, &.{2}, .{
@@ -215,10 +215,9 @@ test "gpu: #922 PR R K02/K03/K06/K05 red-first: argsort +-0/subnormals and argma
         defer _ = m.mlx_array_free(idx);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_argsort_axis(&idx, a_op.mlx_arr.?, 0, s));
         const p = m.mlx_array_data_uint32(idx).?;
-        try expectKnownRedSlice(u32, &.{ 0, 1 }, &.{ 1, 0 }, p[0..2]);
+        try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, p[0..2]);
     }
-    // K02/K03 subnormals: stock MLX 0.33.0 argsort([+sub, -sub, +0, -0]) = [0, 1, 2, 3];
-    // current qs_float_to_sort_key sorts -sub < -0 < +0 < +sub = [1, 3, 2, 0].
+    // K02/K03 subnormals: stock MLX 0.33.0 argsort([+sub, -sub, +0, -0]) = [0, 1, 2, 3].
     {
         const sub = [_]f32{
             @bitCast(@as(u32, 0x0000_0001)),
@@ -234,16 +233,15 @@ test "gpu: #922 PR R K02/K03/K06/K05 red-first: argsort +-0/subnormals and argma
         defer _ = m.mlx_array_free(idx);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_argsort_axis(&idx, a_op.mlx_arr.?, 0, s));
         const p = m.mlx_array_data_uint32(idx).?;
-        try expectKnownRedSlice(u32, &.{ 0, 1, 2, 3 }, &.{ 1, 3, 2, 0 }, p[0..4]);
+        try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3 }, p[0..4]);
     }
 
     // K06: stock MLX 0.33.0 argmax picks first NaN ([1, NaN, 2] -> 1; [NaN, 1, 2] -> 0; [1, 2, NaN] -> 2).
-    // Current qs_argmax_axis_f32 ignores non-leading NaNs ([1, NaN, 2] -> 2, [1, 2, NaN] -> 1).
     const qnan: f32 = @bitCast(@as(u32, 0x7FC0_0000));
-    const am_cases = [_]struct { vals: [3]f32, want_mlx: u32, observed_red: ?u32 }{
-        .{ .vals = .{ 1.0, qnan, 2.0 }, .want_mlx = 1, .observed_red = 2 },
-        .{ .vals = .{ qnan, 1.0, 2.0 }, .want_mlx = 0, .observed_red = null },
-        .{ .vals = .{ 1.0, 2.0, qnan }, .want_mlx = 2, .observed_red = 1 },
+    const am_cases = [_]struct { vals: [3]f32, want_mlx: u32 }{
+        .{ .vals = .{ 1.0, qnan, 2.0 }, .want_mlx = 1 },
+        .{ .vals = .{ qnan, 1.0, 2.0 }, .want_mlx = 0 },
+        .{ .vals = .{ 1.0, 2.0, qnan }, .want_mlx = 2 },
     };
     for (am_cases) |tc| {
         const a_op = try mcase.mlxInput("am", .float32, &.{3}, .{
@@ -254,15 +252,11 @@ test "gpu: #922 PR R K02/K03/K06/K05 red-first: argsort +-0/subnormals and argma
         defer _ = m.mlx_array_free(out);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_argmax_axis(&out, a_op.mlx_arr.?, 0, false, s));
         const p = m.mlx_array_data_uint32(out).?;
-        if (tc.observed_red) |obs| {
-            try expectKnownRed(u32, tc.want_mlx, obs, p[0]);
-        } else {
-            try std.testing.expectEqual(tc.want_mlx, p[0]);
-        }
+        try std.testing.expectEqual(tc.want_mlx, p[0]);
     }
     try mcase.finish();
 
-    // K05 (PD7): qs.ext.llm.greedyArgmax on [1, NaN, 2] currently returns 2; MLX order picks 1 (first NaN).
+    // K05 (PD7): qs.ext.llm.greedyArgmax uses MLX order (picks first NaN: [1, NaN, 2] -> 1, [NaN, 1, 2] -> 0).
     {
         var ctx = try qs.Context.init(std.testing.allocator);
         defer ctx.deinit();
@@ -283,10 +277,8 @@ test "gpu: #922 PR R K02/K03/K06/K05 red-first: argsort +-0/subnormals and argma
         enc.end();
         _ = try cb.commitAndWait();
 
-        const got_ids = try ids_op.logical(i32);
-        try expectKnownRed(i32, 1, 2, got_ids[0]);
-        try ids_op.expectEqual(i32, &.{ 2, 0 });
-        try vals_op.expectEqual(f32, &.{ 2.0, qnan });
+        try ids_op.expectEqual(i32, &.{ 1, 0 });
+        try vals_op.expectEqual(f32, &.{ qnan, qnan });
         try case.finish();
     }
 }
