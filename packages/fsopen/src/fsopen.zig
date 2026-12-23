@@ -1991,12 +1991,3 @@ pub fn deleteRelTreeBestEffort(allocator: Allocator, rel_path: []const u8) void 
     defer pdir.close();
     _ = removeTreeAt(allocator, pdir.fd, leaf) catch {};
 }
-
-/// Best-effort rollback wrapper around `exchangeZ` for `errdefer` undo paths.
-pub fn exchangeBestEffort(allocator: Allocator, from_rel: []const u8, to_rel: []const u8) void {
-    const from_z = allocator.dupeSentinel(u8, from_rel, 0) catch return;
-    defer allocator.free(from_z);
-    const to_z = allocator.dupeSentinel(u8, to_rel, 0) catch return;
-    defer allocator.free(to_z);
-    exchangeZ(from_z, to_z) catch {};
-}

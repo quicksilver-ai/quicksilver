@@ -111,10 +111,12 @@ const CommitOutcome = enum { moved, exchanged };
 /// - Sets directory mode `0o755` (checked; never publishes a `0o700` staging directory).
 /// - When `final_rel` does not exist: moves `staged_rel` -> `final_rel` (`.moved`).
 /// - When `final_rel` exists as a directory: atomically swaps `staged_rel` <-> `final_rel`
-///   (`.exchanged`), leaving the previous tree at `staged_rel` for cleanup or rollback.
+///   (`.exchanged`), leaving the previous tree at `staged_rel` for cleanup.
 /// - Refuses any non-directory target (e.g. symlink) with `PathEscape`.
 /// Note: standalone API commits are non-destructive on error but are NOT crash-durable
 /// (unlike transactional `qpk install`, which commits through the `activation.zig` journal).
+/// Flat `plugins/` and `backends/` runtime copies are published exclusively by the
+/// transactional path (`runtimeLibrariesEntries` on the private `stage/` + `activation.Generation.publish`).
 fn commitStagedInstall(allocator: Allocator, staged_rel: []const u8, final_rel: []const u8) FetchError!CommitOutcome {
     const staged_parent_rel = parentDirOf(staged_rel);
     var staged_parent = store.Dir.openPath(allocator, staged_parent_rel) catch |err| return hashMapErr(err);
@@ -140,14 +142,6 @@ fn commitStagedInstall(allocator: Allocator, staged_rel: []const u8, final_rel: 
     }
     fsopen.renameAtZ(fsopen.CWD, staged_z, fsopen.CWD, final_z) catch return FetchError.IoFailed;
     return .moved;
-}
-
-/// Best-effort rollback of `commitStagedInstall` when standalone post-commit wiring fails.
-fn rollbackCommittedInstall(allocator: Allocator, staged_rel: []const u8, final_rel: []const u8, outcome: CommitOutcome) void {
-    switch (outcome) {
-        .moved => fsopen.deleteRelTreeBestEffort(allocator, final_rel),
-        .exchanged => fsopen.exchangeBestEffort(allocator, staged_rel, final_rel),
-    }
 }
 
 pub const RebuiltRefresh = struct {
@@ -439,7 +433,6 @@ pub const InstallOptions = struct {
     prompt_approval: bool = false,
     request: ?*approval.Request = null,
     enforce_approval: bool = false,
-    defer_wiring: bool = false,
     remove_root: ?[]const u8 = null,
     /// When true (filtered operations and `qpk remove`), preserve the existing section's
     /// `build_mode` instead of resetting it from current run flags (#1355).
@@ -3490,18 +3483,12 @@ pub fn installDepWithOptions(
     errdefer allocator.free(sha_dup);
 
     // Commit staged tree into `final_install_rel` only after all verification, builds, and
-    // allocations have succeeded, and BEFORE standalone library wiring so a failed commit
-    // never publishes new libraries into `plugins/` or `backends/` (#53).
+    // allocations have succeeded (#53). Flat `plugins/` and `backends/` copies are owned
+    // solely by the transactional path (`runtimeLibrariesEntries` on private `stage/` +
+    // `activation.Generation.publish`), so standalone installs never mutate live flat dirs.
     const commit_outcome = try commitStagedInstall(allocator, install_rel, final_install_rel);
     if (commit_outcome == .moved) {
         keep_staged_dir = true;
-    }
-    errdefer rollbackCommittedInstall(allocator, install_rel, final_install_rel, commit_outcome);
-
-    // Standalone API callers have no transaction to publish the runtime copies.
-    if (!options.defer_wiring) {
-        if (dep.kind == .kernel) try wireSharedLibsIn(allocator, io, store_root, final_install_rel, "plugins", options.target_triple.os);
-        if (dep.kind == .backend) try wireSharedLibsIn(allocator, io, store_root, final_install_rel, "backends", options.target_triple.os);
     }
 
     return .{
@@ -4600,7 +4587,6 @@ const GraphResolver = struct {
                     .store_root = cache_root,
                     .run_builds = false,
                     .enforce_approval = self.options.enforce_approval,
-                    .defer_wiring = true,
                     .request = null,
                     .target_triple = self.options.target_triple,
                     .section_key = self.options.section_key,
@@ -4659,7 +4645,6 @@ const GraphResolver = struct {
                 .any_ran_build = self.options.any_ran_build,
                 .prompt_approval = self.options.prompt_approval,
                 .enforce_approval = self.options.enforce_approval,
-                .defer_wiring = self.options.defer_wiring,
                 .request = self.options.request,
                 .target_triple = self.options.target_triple,
                 .section_key = self.options.section_key,
@@ -5025,16 +5010,6 @@ const GraphResolver = struct {
                 .copy_src = src_dir,
                 .copy_dst = dst_dir,
             });
-            if (!self.options.defer_wiring) {
-                const backends_dir = try store.flatPath(a, store_root, .backends);
-                defer a.free(backends_dir);
-                const plugins_dir = try store.flatPath(a, store_root, .plugins);
-                defer a.free(plugins_dir);
-                cwd.createDirPath(self.io, backends_dir) catch return FetchError.IoFailed;
-                cwd.createDirPath(self.io, plugins_dir) catch return FetchError.IoFailed;
-                if (node.kind == .kernel) try wireSharedLibsIn(a, self.io, store_root, dst_dir, "plugins", self.options.target_triple.os);
-                if (node.kind == .backend) try wireSharedLibsIn(a, self.io, store_root, dst_dir, "backends", self.options.target_triple.os);
-            }
         }
     }
 
@@ -5341,38 +5316,6 @@ pub fn installManifestDeps(
         try lockfile.upsertSection(new_sec);
     }
     return final_res.installed_count;
-}
-
-fn wireSharedLibsIn(
-    allocator: Allocator,
-    io: std.Io,
-    store_root: []const u8,
-    install_rel: []const u8,
-    target_subdir: []const u8,
-    target_os: []const u8,
-) FetchError!void {
-    const suffix = try manifest.dynamicLibSuffixForOs(target_os);
-    var pkg = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
-    defer pkg.close();
-    var files = try collectFilesInDir(allocator, &pkg);
-    defer {
-        for (files.items) |f| allocator.free(f);
-        files.deinit(allocator);
-    }
-    for (files.items) |rel| {
-        if (!std.mem.endsWith(u8, rel, suffix)) continue;
-        const base = if (std.mem.lastIndexOfScalar(u8, rel, '/')) |i| rel[i + 1 ..] else rel;
-        if (!manifest.isSafeName(base)) continue;
-        const src = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, rel });
-        defer allocator.free(src);
-        const dst = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{ store_root, target_subdir, base });
-        defer allocator.free(dst);
-        try tools.runVoid(allocator, io, .copy_fs, .{
-            .copy_mode = .force,
-            .copy_src = src,
-            .copy_dst = dst,
-        });
-    }
 }
 
 // Bomb-protection defaults: large enough for whole-repository archives,
@@ -6736,7 +6679,6 @@ pub fn installTransactional(
     var opts = options;
     opts.store_root = stage;
     opts.enforce_approval = true;
-    opts.defer_wiring = true;
     opts.target_triple = triple;
     opts.section_key = options.section_key orelse options.expected_section_key orelse section_key;
     opts.any_ran_build = &any_ran_build_flag;
@@ -8431,7 +8373,6 @@ test "error-path: commitStagedInstall" {
             try cwd.createDirPath(io_h, s);
             const out2 = try commitStagedInstall(a, s, f);
             try std.testing.expectEqual(CommitOutcome.exchanged, out2);
-            rollbackCommittedInstall(a, s, f, out2);
         }
     }.runCommit, .{ io, staged, final });
     try std.testing.expect(runs >= 1);

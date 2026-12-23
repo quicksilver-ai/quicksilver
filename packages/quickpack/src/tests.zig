@@ -12376,7 +12376,7 @@ test "#1315: unrelated overlay or consumer endpoint does not turn heuristic adap
     }
 }
 
-test "#1315: standalone installDepWithOptions wires Linux kernel and backend .so using target OS (kills N2)" {
+test "#1315: transactional install wires Linux kernel and backend .so using target OS while standalone never writes flat dirs (kills N2)" {
     const approval = @import("approval.zig");
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -12433,16 +12433,9 @@ test "#1315: standalone installDepWithOptions wires Linux kernel and backend .so
     try tmp.dir.writeFile(io, .{ .sub_path = "ksrc/quickpack.yaml", .data = ksrc_yaml });
     try tmp.dir.writeFile(io, .{ .sub_path = "bsrc/quickpack.yaml", .data = bsrc_yaml });
 
-    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(proj_dir_z.ptr));
-    defer _ = std.c.chdir(orig_cwd_z.ptr);
-
-    const qpk_home = try std.fmt.allocPrint(alloc, "{s}/qpk_home", .{proj_dir});
-    defer alloc.free(qpk_home);
-    const linux_triple = manifest.TargetTriple{ .backend = "cuda", .os = "linux", .arch = "x86_64" };
-
-    var m = try manifest.Manifest.parseFromYaml(alloc,
+    const consumer_yaml =
         \\package:
-        \\  name: standalone-n2
+        \\  name: transactional-n2
         \\  version: 0.1.0
         \\kernels:
         \\  linux_kern:
@@ -12453,22 +12446,58 @@ test "#1315: standalone installDepWithOptions wires Linux kernel and backend .so
         \\    source: path
         \\    path: ./bsrc
         \\
-    );
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = consumer_yaml });
+
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(proj_dir_z.ptr));
+    defer _ = std.c.chdir(orig_cwd_z.ptr);
+
+    const qpk_home = try std.fmt.allocPrint(alloc, "{s}/qpk_home", .{proj_dir});
+    defer alloc.free(qpk_home);
+    const linux_triple = manifest.TargetTriple{ .backend = "cuda", .os = "linux", .arch = "x86_64" };
+
+    var m = try manifest.Manifest.parseFromYaml(alloc, consumer_yaml);
     defer m.deinit();
 
-    // Standalone `installDepWithOptions` (`defer_wiring = false`) must wire both the kernel
-    // `.so` into `plugins/` and the backend `.so` into `backends/` using `target_triple.os`.
-    const cases = [_]struct { name: []const u8, wired: []const u8 }{
-        .{ .name = "linux_kern", .wired = ".store_n2/plugins/liblinux_kern.so" },
-        .{ .name = "linux_be", .wired = ".store_n2/backends/libquickcuda.so" },
+    // Approve both packages via transactional request path, then install transactionally:
+    // flat `.quickpack/plugins/liblinux_kern.so` and `.quickpack/backends/libquickcuda.so`
+    // must be wired using `target_triple.os` (even when running on macOS).
+    for ([_][]const u8{ "linux_kern", "linux_be" }) |dep_name| {
+        var req: approval.Request = .{ .name = dep_name };
+        var pre_lf = manifest.Lockfile.init(alloc);
+        defer pre_lf.deinit();
+        _ = try fetcher.installTransactional(alloc, io, &m, &pre_lf, &.{}, "cuda", .{
+            .target_triple = linux_triple,
+            .run_builds = false,
+            .request = &req,
+            .enforce_approval = true,
+            .home_env = .{ .quickpack_home = qpk_home },
+        });
+        try std.testing.expect(req.digest != null);
+    }
+
+    var lf = manifest.Lockfile.init(alloc);
+    defer lf.deinit();
+    _ = try fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cuda", .{
+        .target_triple = linux_triple,
+        .run_builds = true,
+        .enforce_approval = true,
+        .home_env = .{ .quickpack_home = qpk_home },
+    });
+    _ = try std.Io.Dir.cwd().statFile(io, ".quickpack/plugins/liblinux_kern.so", .{});
+    _ = try std.Io.Dir.cwd().statFile(io, ".quickpack/backends/libquickcuda.so", .{});
+
+    // Standalone `installDepWithOptions` never writes flat `plugins/` or `backends/` copies.
+    const standalone_cases = [_]struct { name: []const u8, flat: []const u8 }{
+        .{ .name = "linux_kern", .flat = ".store_n2/plugins/liblinux_kern.so" },
+        .{ .name = "linux_be", .flat = ".store_n2/backends/libquickcuda.so" },
     };
-    for (cases) |c| {
+    for (standalone_cases) |c| {
         const dep = m.findDepConst(c.name).?;
         var req: approval.Request = .{ .name = c.name };
         var pre = try fetcher.installDepWithOptions(alloc, io, dep, "cuda", .{
             .target_triple = linux_triple,
-            .store_root = ".store_n2",
-            .defer_wiring = false,
+            .store_root = ".store_n2_req",
             .run_builds = false,
             .request = &req,
             .enforce_approval = true,
@@ -12479,17 +12508,16 @@ test "#1315: standalone installDepWithOptions wires Linux kernel and backend .so
         var built = try fetcher.installDepWithOptions(alloc, io, dep, "cuda", .{
             .target_triple = linux_triple,
             .store_root = ".store_n2",
-            .defer_wiring = false,
             .run_builds = true,
             .enforce_approval = true,
             .home_env = .{ .quickpack_home = qpk_home },
         });
         defer built.deinit(alloc);
-        _ = try std.Io.Dir.cwd().statFile(io, c.wired, .{});
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, c.flat, .{}));
     }
 }
 
-test "#53: failed standalone reinstall preserves prior install and wired libraries on commit/wiring failure" {
+test "#53: failed standalone reinstall preserves prior install tree on mid-way and commit failure" {
     const approval = @import("approval.zig");
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -12537,7 +12565,6 @@ test "#53: failed standalone reinstall preserves prior install and wired librari
     var e1 = try fetcher.installDepWithOptions(alloc, io, m_v1.findDepConst("demo").?, "cuda", .{
         .target_triple = linux_triple,
         .store_root = ".store53",
-        .defer_wiring = false,
         .run_builds = false,
         .home_env = .{ .quickpack_home = qpk_home },
     });
@@ -12569,7 +12596,6 @@ test "#53: failed standalone reinstall preserves prior install and wired librari
         fetcher.installDepWithOptions(alloc, io, m_bad.findDepConst("demo").?, "cuda", .{
             .target_triple = linux_triple,
             .store_root = ".store53",
-            .defer_wiring = false,
             .run_builds = false,
             .home_env = .{ .quickpack_home = qpk_home },
         }),
@@ -12585,7 +12611,6 @@ test "#53: failed standalone reinstall preserves prior install and wired librari
     var e2 = try fetcher.installDepWithOptions(alloc, io, m_v1.findDepConst("demo").?, "cuda", .{
         .target_triple = linux_triple,
         .store_root = ".store53",
-        .defer_wiring = false,
         .run_builds = false,
         .home_env = .{ .quickpack_home = qpk_home },
     });
@@ -12597,9 +12622,7 @@ test "#53: failed standalone reinstall preserves prior install and wired librari
     }
     try std.testing.expectError(error.FileNotFound, cwd.statFile(io, ".store53/.staging", .{}));
 
-    // 2. Kernel with wired shared library:
-    //    (a) read-only `<store>/kernels` fails commit BEFORE touching `<store>/plugins/libk53.so`;
-    //    (b) read-only `<store>/plugins` fails wiring AFTER commit and rolls back `kernels/k53` to v1.
+    // 2. Read-only `<store>/kernels` fails commit preserving v1 tree and leaving `plugins/` untouched.
     const elf_v1_cmd = "(printf '\\177ELF\\002\\001\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\003\\000' && dd if=/dev/zero bs=46 count=1 2>/dev/null && printf 'V1') > libk53.so";
     const elf_v2_cmd = "(printf '\\177ELF\\002\\001\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\003\\000' && dd if=/dev/zero bs=46 count=1 2>/dev/null && printf 'V2') > libk53.so";
     try tmp.dir.writeFile(io, .{ .sub_path = "kern/LICENSE", .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n" });
@@ -12637,7 +12660,6 @@ test "#53: failed standalone reinstall preserves prior install and wired librari
     var k_pre1 = try fetcher.installDepWithOptions(alloc, io, k_dep, "cuda", .{
         .target_triple = linux_triple,
         .store_root = ".store53k",
-        .defer_wiring = false,
         .run_builds = false,
         .request = &req1,
         .enforce_approval = true,
@@ -12648,17 +12670,12 @@ test "#53: failed standalone reinstall preserves prior install and wired librari
     var k_v1 = try fetcher.installDepWithOptions(alloc, io, k_dep, "cuda", .{
         .target_triple = linux_triple,
         .store_root = ".store53k",
-        .defer_wiring = false,
         .run_builds = true,
         .enforce_approval = true,
         .home_env = .{ .quickpack_home = qpk_home },
     });
     defer k_v1.deinit(alloc);
-    {
-        const wired1 = try cwd.readFileAlloc(io, ".store53k/plugins/libk53.so", alloc, .limited(1024));
-        defer alloc.free(wired1);
-        try std.testing.expect(std.mem.endsWith(u8, wired1, "V1"));
-    }
+    try std.testing.expectError(error.FileNotFound, cwd.statFile(io, ".store53k/plugins/libk53.so", .{}));
 
     // Prepare approved v2 source.
     const k_yaml_v2 = try std.fmt.allocPrint(alloc,
@@ -12680,7 +12697,6 @@ test "#53: failed standalone reinstall preserves prior install and wired librari
     var k_pre2 = try fetcher.installDepWithOptions(alloc, io, k_dep, "cuda", .{
         .target_triple = linux_triple,
         .store_root = ".store53k_req",
-        .defer_wiring = true,
         .run_builds = false,
         .request = &req2,
         .enforce_approval = true,
@@ -12690,7 +12706,6 @@ test "#53: failed standalone reinstall preserves prior install and wired librari
     try approval.check(alloc, io, .{ .quickpack_home = qpk_home }, req2.digest.?, true);
 
     if (std.c.geteuid() != 0) {
-        // (a) Make `.store53k/kernels` read-only -> commit fails BEFORE wiring, so both install and plugins stay V1.
         try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(".store53k/kernels", 0o555));
         defer _ = std.c.chmod(".store53k/kernels", 0o755);
         try std.testing.expectError(
@@ -12698,56 +12713,22 @@ test "#53: failed standalone reinstall preserves prior install and wired librari
             fetcher.installDepWithOptions(alloc, io, k_dep, "cuda", .{
                 .target_triple = linux_triple,
                 .store_root = ".store53k",
-                .defer_wiring = false,
                 .run_builds = true,
                 .enforce_approval = true,
                 .home_env = .{ .quickpack_home = qpk_home },
             }),
         );
         try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(".store53k/kernels", 0o755));
-        {
-            const inst = try cwd.readFileAlloc(io, ".store53k/kernels/k53/libk53.so", alloc, .limited(1024));
-            defer alloc.free(inst);
-            const wired = try cwd.readFileAlloc(io, ".store53k/plugins/libk53.so", alloc, .limited(1024));
-            defer alloc.free(wired);
-            try std.testing.expect(std.mem.endsWith(u8, inst, "V1"));
-            try std.testing.expect(std.mem.endsWith(u8, wired, "V1"));
-        }
-
-        // (b) Make `.store53k/plugins` AND its existing `.so` read-only -> commit succeeds,
-        //     wiring fails (`cp -f` cannot overwrite or unlink), rollback restores kernels/k53 to V1.
-        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(".store53k/plugins/libk53.so", 0o444));
-        defer _ = std.c.chmod(".store53k/plugins/libk53.so", 0o644);
-        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(".store53k/plugins", 0o555));
-        defer _ = std.c.chmod(".store53k/plugins", 0o755);
-        try std.testing.expectError(
-            fetcher.FetchError.Exited,
-            fetcher.installDepWithOptions(alloc, io, k_dep, "cuda", .{
-                .target_triple = linux_triple,
-                .store_root = ".store53k",
-                .defer_wiring = false,
-                .run_builds = true,
-                .enforce_approval = true,
-                .home_env = .{ .quickpack_home = qpk_home },
-            }),
-        );
-        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(".store53k/plugins", 0o755));
-        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(".store53k/plugins/libk53.so", 0o644));
-        {
-            const inst = try cwd.readFileAlloc(io, ".store53k/kernels/k53/libk53.so", alloc, .limited(1024));
-            defer alloc.free(inst);
-            const wired = try cwd.readFileAlloc(io, ".store53k/plugins/libk53.so", alloc, .limited(1024));
-            defer alloc.free(wired);
-            try std.testing.expect(std.mem.endsWith(u8, inst, "V1"));
-            try std.testing.expect(std.mem.endsWith(u8, wired, "V1"));
-        }
+        const inst = try cwd.readFileAlloc(io, ".store53k/kernels/k53/libk53.so", alloc, .limited(1024));
+        defer alloc.free(inst);
+        try std.testing.expect(std.mem.endsWith(u8, inst, "V1"));
+        try std.testing.expectError(error.FileNotFound, cwd.statFile(io, ".store53k/plugins/libk53.so", .{}));
     }
 
-    // (c) Clean v2 reinstall updates both install and wired plugin to V2 with zero .staging residue.
+    // Clean v2 reinstall updates `kernels/k53` to V2 with zero .staging residue and zero flat copies.
     var k_v2 = try fetcher.installDepWithOptions(alloc, io, k_dep, "cuda", .{
         .target_triple = linux_triple,
         .store_root = ".store53k",
-        .defer_wiring = false,
         .run_builds = true,
         .enforce_approval = true,
         .home_env = .{ .quickpack_home = qpk_home },
@@ -12756,10 +12737,254 @@ test "#53: failed standalone reinstall preserves prior install and wired librari
     {
         const inst = try cwd.readFileAlloc(io, ".store53k/kernels/k53/libk53.so", alloc, .limited(1024));
         defer alloc.free(inst);
-        const wired = try cwd.readFileAlloc(io, ".store53k/plugins/libk53.so", alloc, .limited(1024));
-        defer alloc.free(wired);
         try std.testing.expect(std.mem.endsWith(u8, inst, "V2"));
-        try std.testing.expect(std.mem.endsWith(u8, wired, "V2"));
     }
+    try std.testing.expectError(error.FileNotFound, cwd.statFile(io, ".store53k/plugins/libk53.so", .{}));
     try std.testing.expectError(error.FileNotFound, cwd.statFile(io, ".store53k/.staging", .{}));
+}
+
+test "#53: multi-lib kernel flat wiring is transactional-only with zero mixed files on failure" {
+    const approval = @import("approval.zig");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const orig_cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(orig_cwd);
+    const orig_cwd_z = try alloc.dupeSentinel(u8, orig_cwd, 0);
+    defer alloc.free(orig_cwd_z);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_rel = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root_rel);
+    const proj_dir = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ orig_cwd, root_rel });
+    defer alloc.free(proj_dir);
+    const proj_dir_z = try alloc.dupeSentinel(u8, proj_dir, 0);
+    defer alloc.free(proj_dir_z);
+
+    try tmp.dir.createDirPath(io, "kern");
+    try tmp.dir.createDirPath(io, "qpk_home");
+    try tmp.dir.writeFile(io, .{ .sub_path = "kern/LICENSE", .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n" });
+    const consumer_yaml =
+        \\package:
+        \\  name: multi-lib-53
+        \\  version: 0.1.0
+        \\kernels:
+        \\  k53:
+        \\    source: path
+        \\    path: ./kern
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = consumer_yaml });
+
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(proj_dir_z.ptr));
+    defer _ = std.c.chdir(orig_cwd_z.ptr);
+
+    const cwd = std.Io.Dir.cwd();
+    const linux_triple = manifest.TargetTriple{ .backend = "cuda", .os = "linux", .arch = "x86_64" };
+    const qpk_home = try std.fmt.allocPrint(alloc, "{s}/qpk_home", .{proj_dir});
+    defer alloc.free(qpk_home);
+
+    var m_k = try manifest.Manifest.parseFromYaml(alloc, consumer_yaml);
+    defer m_k.deinit();
+    const k_dep = m_k.findDepConst("k53").?;
+    const lib_names = [_][]const u8{ "a", "b", "c", "d", "e", "z", "k53" };
+
+    // 1. Install V1 transactionally -> tree + all 7 `.so` files in `.quickpack/plugins/` hold V1.
+    const v1_yaml =
+        \\package:
+        \\  name: k53
+        \\  version: 0.1.0
+        \\  kind: kernel
+        \\  license: MIT
+        \\entrypoints:
+        \\  cuda:
+        \\    library: libk53{ext}
+        \\    symbol: k53_init
+        \\    build: (printf '\177ELF\002\001\000\000\000\000\000\000\000\000\000\000\003\000' && dd if=/dev/zero bs=46 count=1 2>/dev/null && printf 'V1') > libk53.so && for n in a b c d e z; do printf 'stub-V1' > lib$n.so; done
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "kern/quickpack.yaml", .data = v1_yaml });
+    {
+        var req: approval.Request = .{ .name = "k53" };
+        var pre_lf = manifest.Lockfile.init(alloc);
+        defer pre_lf.deinit();
+        _ = try fetcher.installTransactional(alloc, io, &m_k, &pre_lf, &.{}, "cuda", .{
+            .target_triple = linux_triple,
+            .run_builds = false,
+            .request = &req,
+            .enforce_approval = true,
+            .home_env = .{ .quickpack_home = qpk_home },
+        });
+        var lf1 = manifest.Lockfile.init(alloc);
+        defer lf1.deinit();
+        _ = try fetcher.installTransactional(alloc, io, &m_k, &lf1, &.{}, "cuda", .{
+            .target_triple = linux_triple,
+            .run_builds = true,
+            .enforce_approval = true,
+            .home_env = .{ .quickpack_home = qpk_home },
+        });
+    }
+    for (lib_names) |n| {
+        const pth = try std.fmt.allocPrint(alloc, ".quickpack/plugins/lib{s}.so", .{n});
+        defer alloc.free(pth);
+        const w = try cwd.readFileAlloc(io, pth, alloc, .limited(1024));
+        defer alloc.free(w);
+        try std.testing.expect(std.mem.endsWith(u8, w, "V1"));
+    }
+
+    // 2. Prepare V2 with all 7 libraries. Even with `.quickpack/plugins/libz.so` 0444 and
+    //    `.quickpack/plugins` 0555, standalone `installDepWithOptions` never writes live
+    //    `plugins/`, leaving zero mixed files (all 7 wired files stay V1).
+    const v2_yaml =
+        \\package:
+        \\  name: k53
+        \\  version: 0.2.0
+        \\  kind: kernel
+        \\  license: MIT
+        \\entrypoints:
+        \\  cuda:
+        \\    library: libk53{ext}
+        \\    symbol: k53_init
+        \\    build: (printf '\177ELF\002\001\000\000\000\000\000\000\000\000\000\000\003\000' && dd if=/dev/zero bs=46 count=1 2>/dev/null && printf 'V2') > libk53.so && for n in a b c d e z; do printf 'stub-V2' > lib$n.so; done
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "kern/quickpack.yaml", .data = v2_yaml });
+    {
+        var req: approval.Request = .{ .name = "k53" };
+        var pre = try fetcher.installDepWithOptions(alloc, io, k_dep, "cuda", .{
+            .target_triple = linux_triple,
+            .store_root = ".store_req_v2",
+            .run_builds = false,
+            .request = &req,
+            .enforce_approval = true,
+            .home_env = .{ .quickpack_home = qpk_home },
+        });
+        defer pre.deinit(alloc);
+        try approval.check(alloc, io, .{ .quickpack_home = qpk_home }, req.digest.?, true);
+    }
+    if (std.c.geteuid() != 0) {
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(".quickpack/plugins/libz.so", 0o444));
+        defer _ = std.c.chmod(".quickpack/plugins/libz.so", 0o644);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(".quickpack/plugins", 0o555));
+        defer _ = std.c.chmod(".quickpack/plugins", 0o755);
+        var st_v2 = try fetcher.installDepWithOptions(alloc, io, k_dep, "cuda", .{
+            .target_triple = linux_triple,
+            .store_root = ".quickpack",
+            .run_builds = true,
+            .enforce_approval = true,
+            .home_env = .{ .quickpack_home = qpk_home },
+        });
+        defer st_v2.deinit(alloc);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(".quickpack/plugins", 0o755));
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(".quickpack/plugins/libz.so", 0o644));
+        for (lib_names) |n| {
+            const pth = try std.fmt.allocPrint(alloc, ".quickpack/plugins/lib{s}.so", .{n});
+            defer alloc.free(pth);
+            const w = try cwd.readFileAlloc(io, pth, alloc, .limited(1024));
+            defer alloc.free(w);
+            try std.testing.expect(std.mem.endsWith(u8, w, "V1"));
+        }
+    }
+
+    // Restore V1 transactionally before testing a failing transactional V2 upgrade.
+    try tmp.dir.writeFile(io, .{ .sub_path = "kern/quickpack.yaml", .data = v1_yaml });
+    {
+        var lf_restore = manifest.Lockfile.init(alloc);
+        defer lf_restore.deinit();
+        _ = try fetcher.installTransactional(alloc, io, &m_k, &lf_restore, &.{}, "cuda", .{
+            .target_triple = linux_triple,
+            .run_builds = true,
+            .enforce_approval = true,
+            .home_env = .{ .quickpack_home = qpk_home },
+        });
+    }
+
+    // 3. Failing transactional V2 build (emits partial V2 libs then exits non-zero) discards
+    //    private `stage/` and leaves both `kernels/k53` and all 7 `plugins/` files 100% V1.
+    const v2_fail_yaml =
+        \\package:
+        \\  name: k53
+        \\  version: 0.2.0
+        \\  kind: kernel
+        \\  license: MIT
+        \\entrypoints:
+        \\  cuda:
+        \\    library: libk53{ext}
+        \\    symbol: k53_init
+        \\    build: (printf '\177ELF\002\001\000\000\000\000\000\000\000\000\000\000\003\000' && dd if=/dev/zero bs=46 count=1 2>/dev/null && printf 'V2') > libk53.so && for n in a b c d e; do printf 'stub-V2' > lib$n.so; done && exit 1
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "kern/quickpack.yaml", .data = v2_fail_yaml });
+    {
+        var req: approval.Request = .{ .name = "k53" };
+        var pre_lf = manifest.Lockfile.init(alloc);
+        defer pre_lf.deinit();
+        _ = try fetcher.installTransactional(alloc, io, &m_k, &pre_lf, &.{}, "cuda", .{
+            .target_triple = linux_triple,
+            .run_builds = false,
+            .request = &req,
+            .enforce_approval = true,
+            .home_env = .{ .quickpack_home = qpk_home },
+        });
+        var fail_lf = manifest.Lockfile.init(alloc);
+        defer fail_lf.deinit();
+        try std.testing.expectError(
+            fetcher.FetchError.Exited,
+            fetcher.installTransactional(alloc, io, &m_k, &fail_lf, &.{}, "cuda", .{
+                .target_triple = linux_triple,
+                .run_builds = true,
+                .enforce_approval = true,
+                .home_env = .{ .quickpack_home = qpk_home },
+            }),
+        );
+    }
+    {
+        const inst = try cwd.readFileAlloc(io, ".quickpack/kernels/k53/liba.so", alloc, .limited(1024));
+        defer alloc.free(inst);
+        try std.testing.expect(std.mem.endsWith(u8, inst, "V1"));
+    }
+    for (lib_names) |n| {
+        const pth = try std.fmt.allocPrint(alloc, ".quickpack/plugins/lib{s}.so", .{n});
+        defer alloc.free(pth);
+        const w = try cwd.readFileAlloc(io, pth, alloc, .limited(1024));
+        defer alloc.free(w);
+        try std.testing.expect(std.mem.endsWith(u8, w, "V1"));
+    }
+
+    // 4. Clean transactional V2 install atomically swaps `.quickpack/` so both `kernels/k53`
+    //    and all 7 `plugins/` files transition together to V2.
+    try tmp.dir.writeFile(io, .{ .sub_path = "kern/quickpack.yaml", .data = v2_yaml });
+    {
+        var req: approval.Request = .{ .name = "k53" };
+        var pre_lf = manifest.Lockfile.init(alloc);
+        defer pre_lf.deinit();
+        _ = try fetcher.installTransactional(alloc, io, &m_k, &pre_lf, &.{}, "cuda", .{
+            .target_triple = linux_triple,
+            .run_builds = false,
+            .request = &req,
+            .enforce_approval = true,
+            .home_env = .{ .quickpack_home = qpk_home },
+        });
+        var lf2 = manifest.Lockfile.init(alloc);
+        defer lf2.deinit();
+        _ = try fetcher.installTransactional(alloc, io, &m_k, &lf2, &.{}, "cuda", .{
+            .target_triple = linux_triple,
+            .run_builds = true,
+            .enforce_approval = true,
+            .home_env = .{ .quickpack_home = qpk_home },
+        });
+    }
+    {
+        const inst = try cwd.readFileAlloc(io, ".quickpack/kernels/k53/liba.so", alloc, .limited(1024));
+        defer alloc.free(inst);
+        try std.testing.expect(std.mem.endsWith(u8, inst, "V2"));
+    }
+    for (lib_names) |n| {
+        const pth = try std.fmt.allocPrint(alloc, ".quickpack/plugins/lib{s}.so", .{n});
+        defer alloc.free(pth);
+        const w = try cwd.readFileAlloc(io, pth, alloc, .limited(1024));
+        defer alloc.free(w);
+        try std.testing.expect(std.mem.endsWith(u8, w, "V2"));
+    }
 }
