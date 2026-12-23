@@ -17210,3 +17210,49 @@ test "#1369 stock_slicing: normalizeDynamicSliceInputs, validateDynamicSliceSize
     const p4l = try sc.planCopy(.float16, .float16, &.{ 2, 2, 2, 2 }, &.{ 60, 5, 20, 1 }, &.{ 8, 4, 2, 1 }, @as(u64, std.math.maxInt(i32)) + 1, 16, .GeneralGeneral, true);
     try std.testing.expectEqualStrings("ggn4large_dynamic_copyfloat16float16", p4l.fnNameZ());
 }
+
+test "stock_route: collapseGatherIndexDims matches MLX add_gather_strides_and_shapes" {
+    const sr = qs.mlx.stock_route;
+
+    // 1. gpt-oss MoE decode: lhs broadcast [1,1] -> [1,1,4] (stride 0), rhs sliced [1,1,4] from [1,1,32].
+    const c_gptoss = sr.collapseGatherIndexDims(&.{ 1, 1, 4 }, &.{ 0, 0, 0 }, &.{ 32, 32, 1 });
+    try std.testing.expectEqual(@as(usize, 1), c_gptoss.ndim);
+    try std.testing.expectEqualSlices(i32, &.{4}, c_gptoss.shape[0..c_gptoss.ndim]);
+    try std.testing.expectEqualSlices(i64, &.{0}, c_gptoss.strides[0][0..c_gptoss.ndim]);
+    try std.testing.expectEqualSlices(i64, &.{1}, c_gptoss.strides[1][0..c_gptoss.ndim]);
+
+    // 2. 2D cross-broadcast: lhs [2,1] -> [2,3] (strides [1,0]), rhs [1,3] -> [2,3] (strides [0,1]).
+    const c_bcast2 = sr.collapseGatherIndexDims(&.{ 2, 3 }, &.{ 1, 0 }, &.{ 0, 1 });
+    try std.testing.expectEqual(@as(usize, 2), c_bcast2.ndim);
+    try std.testing.expectEqualSlices(i32, &.{ 2, 3 }, c_bcast2.shape[0..c_bcast2.ndim]);
+    try std.testing.expectEqualSlices(i64, &.{ 1, 0 }, c_bcast2.strides[0][0..c_bcast2.ndim]);
+    try std.testing.expectEqualSlices(i64, &.{ 0, 1 }, c_bcast2.strides[1][0..c_bcast2.ndim]);
+
+    // 3. Transposed non-contiguous: [3,2] with col-major strides [1,3].
+    const c_trans = sr.collapseGatherIndexDims(&.{ 3, 2 }, &.{ 1, 3 }, &.{ 1, 3 });
+    try std.testing.expectEqual(@as(usize, 2), c_trans.ndim);
+    try std.testing.expectEqualSlices(i32, &.{ 3, 2 }, c_trans.shape[0..c_trans.ndim]);
+    try std.testing.expectEqualSlices(i64, &.{ 1, 3 }, c_trans.strides[0][0..c_trans.ndim]);
+    try std.testing.expectEqualSlices(i64, &.{ 1, 3 }, c_trans.strides[1][0..c_trans.ndim]);
+
+    // 4. Both contiguous multi-dim: collapses to 1D.
+    const c_contig = sr.collapseGatherIndexDims(&.{ 2, 4 }, &.{ 4, 1 }, &.{ 4, 1 });
+    try std.testing.expectEqual(@as(usize, 1), c_contig.ndim);
+    try std.testing.expectEqualSlices(i32, &.{8}, c_contig.shape[0..c_contig.ndim]);
+    try std.testing.expectEqualSlices(i64, &.{1}, c_contig.strides[0][0..c_contig.ndim]);
+    try std.testing.expectEqualSlices(i64, &.{1}, c_contig.strides[1][0..c_contig.ndim]);
+
+    // 5. All-ones shape: collapses to 1D {1} with zero strides.
+    const c_ones = sr.collapseGatherIndexDims(&.{ 1, 1, 1 }, &.{ 0, 0, 0 }, &.{ 8, 4, 1 });
+    try std.testing.expectEqual(@as(usize, 1), c_ones.ndim);
+    try std.testing.expectEqualSlices(i32, &.{1}, c_ones.shape[0..c_ones.ndim]);
+    try std.testing.expectEqualSlices(i64, &.{0}, c_ones.strides[0][0..c_ones.ndim]);
+    try std.testing.expectEqualSlices(i64, &.{0}, c_ones.strides[1][0..c_ones.ndim]);
+
+    // 6. 0-D scalar batch: normalizes to 1D {1} with zero strides so Metal never sees 0-length bytes.
+    const c_scalar = sr.collapseGatherIndexDims(&.{}, &.{}, &.{});
+    try std.testing.expectEqual(@as(usize, 1), c_scalar.ndim);
+    try std.testing.expectEqualSlices(i32, &.{1}, c_scalar.shape[0..c_scalar.ndim]);
+    try std.testing.expectEqualSlices(i64, &.{0}, c_scalar.strides[0][0..c_scalar.ndim]);
+    try std.testing.expectEqualSlices(i64, &.{0}, c_scalar.strides[1][0..c_scalar.ndim]);
+}
