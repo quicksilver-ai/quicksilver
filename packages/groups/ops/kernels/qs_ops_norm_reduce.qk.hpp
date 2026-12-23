@@ -2664,9 +2664,10 @@ kernel void qs_softmax_axis_f32(
 }
 
 // Exact MathOrder.mlx Softmax (`qs_softmax_mlx_precise_bf16`, `qs_softmax_mlx_bf16`):
-// Matches Stock MLX `softmax.h:1-190` (`N_READS=4`, `metal::fast::exp`, single-row for R <= 4096,
-// looped online max+normalizer for R > 4096, `precise` uses AccT=float, non-precise uses AccT=bfloat16_t).
-// Grid: (outer, 1, 1), TG: (clamp(ceilDiv(ceilDiv(R,4),32)*32, 32, 1024), 1, 1) (1024 for R > 4096).
+// Matches Stock MLX `softmax.h:1-190` (`N_READS=4`, `metal::fast::exp`, single-row block pass
+// when `p.op == 0 && R <= 4 * lsize`, looped online max+normalizer otherwise; `precise` uses
+// AccT=float, non-precise uses AccT=bfloat16_t).
+// Grid: (outer, 1, 1), TG: mlxThreadgroupThreads(pso, R, 4, 4096, 32, MLX_LOCAL_REDUCE_MAX_THREADS).
 template<typename T>
 inline void qs_softmax_mlx_precise(
     const device T* src,
@@ -2680,9 +2681,7 @@ inline void qs_softmax_mlx_precise(
     if (gid >= p.outer) return;
     const uint R = p.reduce_len;
 
-
-
-    if (R <= 4096u) {
+    if (p.op == 0u && R <= 4u * lsize) {
         const device T* row_in = src + size_t(gid) * size_t(R) + size_t(lid) * 4ul;
         float ld[4];
         if (lid * 4u + 4u <= R) {
@@ -2743,7 +2742,7 @@ inline void qs_softmax_mlx_precise(
         return;
     }
 
-    // Looped path for R > 4096 matching Stock MLX `softmax_looped` (`softmax.h:101-190`).
+    // Looped path for p.op != 0u or R > 4u * lsize matching Stock MLX `softmax_looped` (`softmax.h:101-190`).
     const device T* row_in = src + size_t(gid) * size_t(R);
     device T* row_out = dst + size_t(gid) * size_t(R);
     if (sgi == 0u) {
@@ -2854,7 +2853,7 @@ kernel void qs_softmax_mlx_bf16(
     threadgroup bfloat16_t local_max[32];
     threadgroup bfloat16_t local_normalizer[32];
 
-    if (R <= 4096u) {
+    if (p.op == 0u && R <= 4u * lsize) {
         const device bfloat16_t* row_in = src + size_t(gid) * size_t(R) + size_t(lid) * 4ul;
         bfloat16_t ld[4];
         if (lid * 4u + 4u <= R) {

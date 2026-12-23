@@ -108,6 +108,10 @@ pub const PurposeSpec = struct {
     /// When true, normal non-zero exits (and for `.runner_script`, signals) return `RunResult`
     /// with `.status` instead of printing a generic error banner and returning `Error.Exited`.
     return_nonzero_status: bool = false,
+    /// When true, spawn the child as leader of its own process group (`pgid = 0`) and kill
+    /// the whole process group after the child exits so background grandchildren in the
+    /// group cannot outlive the command and write into the staged tree during or after scan.
+    isolate_process_group: bool = false,
     stdout_mode: StdoutMode = .discard,
     deadline_ms: ?u64 = null,
 };
@@ -213,6 +217,7 @@ pub const SPEC_TABLE = std.EnumArray(Purpose, PurposeSpec).init(.{
         .env_policy = .build,
         .uses_hf_secret = false,
         .inherit_stdio = true,
+        .isolate_process_group = true,
         .stdout_mode = .discard,
         .deadline_ms = null,
     },
@@ -785,6 +790,141 @@ fn printFailureStderr(tool: []const u8, stderr_tail: *const StderrTail, status: 
     stderr_tail.printTail();
 }
 
+var g_active_pgid: std.atomic.Value(i32) = .init(0);
+var g_caught_signal: std.atomic.Value(u8) = .init(0);
+
+fn caughtSignalCode(sig: std.posix.SIG) u8 {
+    return switch (sig) {
+        .INT => 1,
+        .TERM => 2,
+        .HUP => 3,
+        else => 0,
+    };
+}
+
+fn caughtSignalFromCode(code: u8) std.posix.SIG {
+    return switch (code) {
+        1 => .INT,
+        2 => .TERM,
+        3 => .HUP,
+        else => .TERM,
+    };
+}
+
+fn forwardChildSignalHandler(sig: std.posix.SIG) callconv(.c) void {
+    const code = caughtSignalCode(sig);
+    if (code != 0) {
+        _ = g_caught_signal.cmpxchgStrong(0, code, .release, .monotonic);
+    }
+    const pgid = g_active_pgid.load(.acquire);
+    if (pgid > 0) {
+        _ = std.posix.system.kill(-@as(std.posix.pid_t, @intCast(pgid)), sig);
+    }
+}
+
+const ForwardedSignals = [_]std.posix.SIG{ .INT, .TERM, .HUP };
+
+const ChildSignalGuard = struct {
+    active: bool = false,
+    installed: [ForwardedSignals.len]bool = .{ false, false, false },
+    prev: [ForwardedSignals.len]std.posix.Sigaction = undefined,
+
+    fn install(enable: bool) ChildSignalGuard {
+        var guard: ChildSignalGuard = .{};
+        if (!enable) return guard;
+        g_active_pgid.store(0, .release);
+        g_caught_signal.store(0, .release);
+        const sa: std.posix.Sigaction = .{
+            .handler = .{ .handler = forwardChildSignalHandler },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0, // no SA_RESTART so poll(2) / waitpid(2) wake immediately on signal
+        };
+        for (ForwardedSignals, 0..) |sig, i| {
+            var old: std.posix.Sigaction = undefined;
+            std.posix.sigaction(sig, &sa, &old);
+            if (old.handler.handler == std.posix.SIG.IGN) {
+                // Respect caller-ignored signals (e.g., nohup SIGHUP).
+                std.posix.sigaction(sig, &old, null);
+                continue;
+            }
+            guard.prev[i] = old;
+            guard.installed[i] = true;
+        }
+        guard.active = true;
+        return guard;
+    }
+
+    fn setPgid(self: *const ChildSignalGuard, pgid: std.posix.pid_t) void {
+        if (!self.active) return;
+        g_active_pgid.store(@intCast(pgid), .release);
+    }
+
+    fn restore(self: *ChildSignalGuard) void {
+        if (!self.active) return;
+        g_active_pgid.store(0, .release);
+        for (ForwardedSignals, 0..) |sig, i| {
+            if (self.installed[i]) {
+                std.posix.sigaction(sig, &self.prev[i], null);
+                self.installed[i] = false;
+            }
+        }
+        self.active = false;
+    }
+};
+
+fn terminateChildGroupAndExit(
+    child: *std.process.Child,
+    io: std.Io,
+    pgid: ?std.posix.pid_t,
+    sig_code: u8,
+) noreturn {
+    const sig = caughtSignalFromCode(sig_code);
+    if (pgid) |p| {
+        // Forward the caught signal to the child's process group, wait briefly for a clean
+        // exit, then force-kill and reap the leader and drain any surviving descendants.
+        _ = std.posix.system.kill(-p, sig);
+        var waited: usize = 0;
+        while (waited < 40) : (waited += 1) {
+            if (child.id) |pid| {
+                var raw_status: c_int = 0;
+                const w = std.c.waitpid(pid, &raw_status, std.posix.W.NOHANG);
+                if (w == pid or (w < 0 and std.posix.errno(w) != .INTR)) {
+                    child.id = null;
+                }
+            }
+            if (child.id == null) break;
+            const req: std.c.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
+            _ = std.c.nanosleep(&req, null);
+        }
+        killHardAndReap(child, io, true);
+        killProcessGroupAndDrain(p);
+    } else {
+        killHardAndReap(child, io, false);
+    }
+    g_active_pgid.store(0, .release);
+    const dfl: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.DFL },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(sig, &dfl, null);
+    _ = std.c.pthread_kill(std.c.pthread_self(), sig);
+    std.process.exit(@intCast(128 + @intFromEnum(sig)));
+}
+
+fn killProcessGroupAndDrain(pgid: std.posix.pid_t) void {
+    // Kill every surviving descendant in the child's process group and poll briefly
+    // until ESRCH so no background child in the build's process group can write to
+    // the staged directory while `admitTree` / `scanPackage` / tree-hash run.
+    var attempt: usize = 0;
+    while (attempt < 50) : (attempt += 1) {
+        const rc = std.posix.system.kill(-pgid, .KILL);
+        if (std.posix.errno(rc) == .SRCH) return;
+        const req: std.c.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
+        _ = std.c.nanosleep(&req, null);
+    }
+}
+
 fn killHardAndReap(child: *std.process.Child, io: std.Io, own_pgid: bool) void {
     if (child.stdin) |f| {
         f.close(io);
@@ -825,13 +965,51 @@ fn termToStatus(term: std.process.Child.Term) Status {
 }
 
 fn waitWithDeadline(child: *std.process.Child, io: std.Io, deadline_ns: ?i96, own_pgid: bool) Error!Status {
-    if (deadline_ns == null) {
+    if (deadline_ns == null and !own_pgid) {
         const term = child.wait(io) catch return Error.IoFailed;
         return termToStatus(term);
     }
     const pid = child.id orelse return Error.IoFailed;
+    if (deadline_ns == null) {
+        // Blocking waitpid without SA_RESTART so a forwarded SIGINT/SIGTERM/SIGHUP breaks out
+        // immediately via EINTR instead of being swallowed by std.process.Child.wait.
+        while (true) {
+            const caught = g_caught_signal.load(.acquire);
+            if (caught != 0) terminateChildGroupAndExit(child, io, pid, caught);
+            var raw_status: c_int = 0;
+            const wres = std.c.waitpid(pid, &raw_status, 0);
+            if (wres == pid) {
+                if (child.stdin) |f| {
+                    f.close(io);
+                    child.stdin = null;
+                }
+                if (child.stdout) |f| {
+                    f.close(io);
+                    child.stdout = null;
+                }
+                if (child.stderr) |f| {
+                    f.close(io);
+                    child.stderr = null;
+                }
+                child.id = null;
+                const u_status: u32 = @bitCast(raw_status);
+                if (std.posix.W.IFEXITED(u_status)) return .{ .exited = std.posix.W.EXITSTATUS(u_status) };
+                if (std.posix.W.IFSIGNALED(u_status)) return .{ .signaled = @backingInt(std.posix.W.TERMSIG(u_status)) };
+                if (std.posix.W.IFSTOPPED(u_status)) return .{ .stopped = @backingInt(std.posix.W.STOPSIG(u_status)) };
+                return .{ .unknown = u_status };
+            }
+            if (wres < 0) {
+                if (std.posix.errno(wres) == .INTR) continue;
+                return Error.IoFailed;
+            }
+        }
+    }
     const dl = deadline_ns.?;
     while (true) {
+        if (own_pgid) {
+            const caught = g_caught_signal.load(.acquire);
+            if (caught != 0) terminateChildGroupAndExit(child, io, pid, caught);
+        }
         var raw_status: c_int = 0;
         const wres = std.c.waitpid(pid, &raw_status, std.posix.W.NOHANG);
         if (wres == pid) {
@@ -884,6 +1062,7 @@ fn spawnAndRun(
     inherit_stdio: bool,
     return_nonzero_status: bool,
     allow_signal_status: bool,
+    isolate_process_group: bool,
     stdout_mode: StdoutMode,
     max_entries: usize,
     deadline_ms: ?u64,
@@ -894,7 +1073,9 @@ fn spawnAndRun(
         .inherit => .inherit,
         .path => |p| .{ .path = p },
     };
-    const own_pgid = deadline_ms != null;
+    const own_pgid = isolate_process_group or deadline_ms != null;
+    var sig_guard = ChildSignalGuard.install(own_pgid);
+    defer sig_guard.restore();
 
     var child = std.process.spawn(io, .{
         .argv = argv,
@@ -909,7 +1090,21 @@ fn spawnAndRun(
         error.OutOfMemory => return Error.OutOfMemory,
         else => return Error.IoFailed,
     };
+    const child_pgid = child.id;
+    // LIFO defer order: killHardAndReap reaps the leader first so killProcessGroupAndDrain
+    // immediately observes ESRCH instead of spinning on a zombie leader.
+    defer if (isolate_process_group) {
+        if (child_pgid) |pgid| killProcessGroupAndDrain(pgid);
+    };
     defer killHardAndReap(&child, io, own_pgid);
+
+    if (child_pgid) |pgid| {
+        sig_guard.setPgid(pgid);
+        if (own_pgid) {
+            const caught = g_caught_signal.load(.acquire);
+            if (caught != 0) terminateChildGroupAndExit(&child, io, pgid, caught);
+        }
+    }
 
     if (child.stdin) |f| setNonBlocking(f.handle);
     if (child.stdout) |f| setNonBlocking(f.handle);
@@ -941,6 +1136,10 @@ fn spawnAndRun(
     var scratch: [16384]u8 = undefined;
 
     while (child.stdin != null or child.stdout != null or child.stderr != null) {
+        if (own_pgid) {
+            const caught = g_caught_signal.load(.acquire);
+            if (caught != 0) terminateChildGroupAndExit(&child, io, child_pgid, caught);
+        }
         var poll_timeout: i32 = -1;
         if (deadline_ns) |dl| {
             const now = std.Io.Timestamp.now(io, .awake).nanoseconds;
@@ -977,6 +1176,10 @@ fn spawnAndRun(
         }
 
         _ = std.posix.poll(fds[0..nfds], poll_timeout) catch continue;
+        if (own_pgid) {
+            const caught = g_caught_signal.load(.acquire);
+            if (caught != 0) terminateChildGroupAndExit(&child, io, child_pgid, caught);
+        }
 
         if (stdin_idx) |idx| {
             const rev = fds[idx].revents;
@@ -1080,7 +1283,13 @@ fn spawnAndRun(
                     } else {
                         const e = std.posix.errno(n_rc);
                         if (e == .AGAIN) break;
-                        if (e == .INTR) continue;
+                        if (e == .INTR) {
+                            if (own_pgid) {
+                                const caught = g_caught_signal.load(.acquire);
+                                if (caught != 0) terminateChildGroupAndExit(&child, io, child_pgid, caught);
+                            }
+                            continue;
+                        }
                         child.stdout.?.close(io);
                         child.stdout = null;
                         break;
@@ -1103,7 +1312,13 @@ fn spawnAndRun(
                     } else {
                         const e = std.posix.errno(n_rc);
                         if (e == .AGAIN) break;
-                        if (e == .INTR) continue;
+                        if (e == .INTR) {
+                            if (own_pgid) {
+                                const caught = g_caught_signal.load(.acquire);
+                                if (caught != 0) terminateChildGroupAndExit(&child, io, child_pgid, caught);
+                            }
+                            continue;
+                        }
                         child.stderr.?.close(io);
                         child.stderr = null;
                         break;
@@ -1120,6 +1335,10 @@ fn spawnAndRun(
         }
         return err;
     };
+    if (own_pgid) {
+        const caught = g_caught_signal.load(.acquire);
+        if (caught != 0) terminateChildGroupAndExit(&child, io, child_pgid, caught);
+    }
     if (out_status) |st| st.* = status;
 
     switch (status) {
@@ -1410,6 +1629,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
         spec.inherit_stdio,
         spec.return_nonzero_status,
         purpose == .runner_script,
+        spec.isolate_process_group,
         effective_stdout_mode,
         effective_max_entries,
         deadline_ms,
@@ -1445,6 +1665,7 @@ test "error-path: spawnAndRun" {
             false,
             true,
             false,
+            false,
             .{ .bytes = 1024 },
             0,
             10_000,
@@ -1469,6 +1690,7 @@ test "error-path: spawnAndRun" {
                 false,
                 false,
                 true,
+                false,
                 false,
                 .{ .bytes = 1024 },
                 0,

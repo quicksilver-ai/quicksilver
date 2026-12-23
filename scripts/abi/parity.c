@@ -1008,6 +1008,54 @@ static void f_matmul_mlx_nt(const row *r) {
     RUN(mlx_matmul(&y,a,wt,s));
     release(a); release(w); release(wt);
 }
+// Host f32 values with full mantissas, so that two orders of summation give different bits.
+static mlx_array make_f32_mixed(const int *dims,int rank,int seed) {
+    size_t n=1;
+    for(int i=0;i<rank;i++) n*=(size_t)dims[i];
+    float *data=malloc(n*sizeof(float));
+    uint32_t v=(uint32_t)seed*2654435761u+1u;
+    for(size_t i=0;i<n;i++) { v=v*1664525u+1013904223u; data[i]=(float)(int32_t)v/1073741824.f; }
+    mlx_array x=mlx_array_new_data(data,dims,rank,MLX_FLOAT32);
+    free(data);
+    return x;
+}
+// a: (1,B,M,K) seeds[0]; w: (1,1,param=N,K) seeds[1], shared by the batch, used transposed. f32 gemv_wide.
+static void f_matmul_f32_wide(const row *r) {
+    int adims[4]={1,r->dims[0],r->dims[1],r->dims[2]},wdims[4]={1,1,r->param,r->dims[2]};
+    note_input(r,r->dt);
+    mlx_array a=make_f32_mixed(adims,4,r->seeds[0]),w=make_f32_mixed(wdims,4,r->seeds[1]),wt=mlx_array_new();
+    OK(mlx_transpose_axes(&wt,w,(int[]){0,1,3,2},4,s));
+    RUN(mlx_matmul(&y,a,wt,s));
+    release(a); release(w); release(wt);
+}
+// shape: BxMxKxN, full-mantissa f32 inputs.
+// param: 0=nn, 1=nt, 2=tn, 3=tt, 4=nn shared-B fold, 5=nt shared-B fold, 6=nt shared-B with a inner-stride-2 slice.
+static void f_matmul_f32_mn(const row *r) {
+    int B=r->dims[0], M=r->dims[1], K=r->dims[2], N=r->dims[3], p=r->param;
+    int ta=(p==2||p==3), tb=(p==1||p==3||p==5||p==6), shared_b=(p==4||p==5||p==6), stride2_a=(p==6);
+    note_input(r,r->dt);
+    int rank=(B>1||shared_b)?3:2;
+    int adims[3], bdims[3];
+    if(rank==2) {
+        adims[0]=ta?K:M; adims[1]=ta?M:(stride2_a?2*K:K);
+        bdims[0]=tb?N:K; bdims[1]=tb?K:N;
+    } else {
+        adims[0]=B; adims[1]=ta?K:M; adims[2]=ta?M:(stride2_a?2*K:K);
+        bdims[0]=shared_b?1:B; bdims[1]=tb?N:K; bdims[2]=tb?K:N;
+    }
+    mlx_array a_raw=make_f32_mixed(adims,rank,r->seeds[0]), b_raw=make_f32_mixed(bdims,rank,r->seeds[1]);
+    mlx_array a=a_raw, b=b_raw, at=mlx_array_new(), bt=mlx_array_new();
+    int ax2[2]={1,0}, ax3[3]={0,2,1};
+    const int *ax=(rank==2)?ax2:ax3;
+    if(stride2_a) {
+        int st[3]={0,0,0}, sp[3]={B,M,2*K}, str[3]={1,1,2};
+        OK(mlx_slice(&at,a_raw,st,(size_t)rank,sp,(size_t)rank,str,(size_t)rank,s));
+        a=at;
+    } else if(ta) { OK(mlx_transpose_axes(&at,a_raw,ax,rank,s)); a=at; }
+    if(tb) { OK(mlx_transpose_axes(&bt,b_raw,ax,rank,s)); b=bt; }
+    RUN(mlx_matmul(&y,a,b,s));
+    release(a_raw); release(b_raw); release(at); release(bt);
+}
 // a: (M,K) seeds[0]; b: (K,param=N) seeds[1] contiguous. Covers dot_product (M=1,N=1) and gemv_t (transpose_mat=true).
 static void f_matmul_mlx_nn(const row *r) {
     note_input(r,r->dt);
@@ -1687,6 +1735,57 @@ static void f_gather_qmm_sorted(const row *r) {
     RUN(mlx_gather_qmm(&y,x,pw,sw,bw,none,idx,true,ogs,obits,"affine",none,sorted,s));
     release(x); release(idx); release(pw); release(sw); release(bw);
 }
+// Unsorted / B/E < 4 / single-token MoE decode bf16 affine gather_qmv cases (#579):
+// shape = Bx1xK (x), seeds = (w_seed, x_seed), param selects the exact (E, N, gs, bits, sorted, lhs_bcast) case.
+static void f_gather_qmv(const row *r) {
+    note_input(r,r->dt);
+    int B=r->dims[0], K=r->dims[2];
+    int E=16, N=128, gs=64, bits=4;
+    bool sorted=false, direct_pack=false, bcast_i32=false;
+    switch(r->param) {
+        case 0:  E=64; N=1024; gs=64;  bits=4; break; // single-token decode gate/up (fast)
+        case 1:  E=64; N=2048; gs=64;  bits=4; break; // single-token decode down (fast)
+        case 2:  E=64; N=1024; gs=64;  bits=4; sorted=true; break; // sorted B<16 & B/E<4 (fast)
+        case 3:  E=16; N=68;   gs=64;  bits=4; break; // N%8 != 0 -> affine_gather_qmv (slow)
+        case 4:  E=16; N=64;   gs=64;  bits=4; break; // K=256 % 512 != 0 -> affine_gather_qmv (slow)
+        case 5:  E=16; N=128;  gs=64;  bits=2; direct_pack=true; break; // b2 fast (k_align=512)
+        case 6:  E=16; N=128;  gs=64;  bits=3; break; // b3 fast (k_align=512)
+        case 7:  E=16; N=128;  gs=64;  bits=5; break; // b5 fast (k_align=512)
+        case 8:  E=16; N=128;  gs=64;  bits=6; break; // b6 fast (K=256, k_align=256)
+        case 9:  E=16; N=128;  gs=64;  bits=8; break; // b8 fast (K=256, k_align=256)
+        case 10: E=16; N=128;  gs=32;  bits=4; break; // gs=32 fast
+        case 11: E=16; N=128;  gs=128; bits=4; break; // gs=128 fast
+        case 12: E=16; N=128;  gs=64;  bits=4; bcast_i32=true; break; // explicit lhs [4,1] + rhs [4,2] int32 indices
+        default: fprintf(stderr,"bad gather_qmv param %d\n",r->param); exit(3);
+    }
+    mlx_array x=make_bf16_hashed_shape(r->dims,r->rank,r->seeds[1]);
+    mlx_array pw,sw,bw;
+    mlx_optional_int ogs={gs,true};
+    mlx_optional_int obits={bits,true};
+    if(direct_pack) {
+        make_packed_affine(E,N,K,gs,bits,r->seeds[0],&pw,&sw,&bw);
+    } else {
+        mlx_array w=make_bf16_hashed_shape((int[]){E,N,K},3,r->seeds[0]);
+        quantize_w(w,ogs,obits,&pw,&sw,&bw);
+    }
+    if(bcast_i32) {
+        static const int32_t lhs_i32[4]={3,0,2,1};
+        static const int32_t rhs_i32[8]={15,3,0,15,7,14,4,1};
+        mlx_array lhs=mlx_array_new_data(lhs_i32,(int[]){4,1},2,MLX_INT32);
+        mlx_array rhs=mlx_array_new_data(rhs_i32,(int[]){4,2},2,MLX_INT32);
+        RUN(mlx_gather_qmm(&y,x,pw,sw,bw,lhs,rhs,true,ogs,obits,"affine",none,false,s));
+        release(lhs); release(rhs);
+    } else {
+        uint32_t *ids=malloc((size_t)B*sizeof(uint32_t));
+        for(int i=0;i<B;i++) ids[i]=(uint32_t)((i*7+3)%E);
+        if(sorted) qsort(ids,(size_t)B,sizeof(uint32_t),ascending);
+        mlx_array idx=mlx_array_new_data(ids,&B,1,MLX_UINT32);
+        free(ids);
+        RUN(mlx_gather_qmm(&y,x,pw,sw,bw,none,idx,true,ogs,obits,"affine",none,sorted,s));
+        release(idx);
+    }
+    release(x); release(pw); release(sw); release(bw);
+}
 // bf16 affine quantized_matmul: dims = M,K; param = N*1000 + group size; seeds = w,x.
 // skip = elements of x's buffer before its first one, so x is a contiguous view at a byte offset.
 static void qmm_bf16_form(const row *r,int bits,int skip) {
@@ -1709,6 +1808,60 @@ static void qmm_bf16_form(const row *r,int bits,int skip) {
 static void f_qmm_b6(const row *r) { qmm_bf16_form(r,6,0); }
 static void f_qmm_b8(const row *r) { qmm_bf16_form(r,8,0); }
 static void f_qmm_b8_offset(const row *r) { qmm_bf16_form(r,8,1); }
+// Full-mantissa float32 affine quantized_matmul (#579): dims = M,K;
+// param = N*10000 + group_size*10 + bits; seeds = w,x.
+static mlx_array make_f32_full_mantissa(const int *dims,int rank,int seed) {
+    size_t n=1;
+    for(int i=0;i<rank;i++) n*=(size_t)dims[i];
+    float *d=malloc(n*sizeof(float)); assert(d);
+    for(size_t i=0;i<n;i++) {
+        uint32_t h=(uint32_t)((i+1u)*2654435761u^(uint32_t)seed*40503u);
+        h^=h>>16; h*=0x7feb352du; h^=h>>15; h*=0x846ca68bu; h^=h>>16;
+        d[i]=((float)(h&0x00ffffffu)*(1.0f/16777216.0f)-0.5f)*2.0f;
+    }
+    mlx_array a=mlx_array_new_data(d,dims,rank,MLX_FLOAT32);
+    free(d);
+    return a;
+}
+static void make_f32_packed_affine(int rows,int q_axis,int gs,int bits,int seed,
+                                   mlx_array *pw,mlx_array *sw,mlx_array *bw) {
+    int kw=(q_axis*bits)/32, kg=q_axis/gs;
+    size_t nw=(size_t)rows*(size_t)kw, ng=(size_t)rows*(size_t)kg;
+    uint32_t *wdata=malloc(nw*sizeof(uint32_t));
+    float *sdata=malloc(ng*sizeof(float)), *bdata=malloc(ng*sizeof(float));
+    assert(wdata&&sdata&&bdata);
+    for(size_t i=0;i<nw;i++) {
+        uint32_t h=(uint32_t)((i+1u)*2654435761u^(uint32_t)seed*2246822519u);
+        h^=h>>16; h*=0x7feb352du; h^=h>>15; h*=0x846ca68bu; h^=h>>16;
+        wdata[i]=h;
+    }
+    for(size_t i=0;i<ng;i++) {
+        uint32_t h1=(uint32_t)((i+1u)*2246822519u^(uint32_t)seed*3266489917u);
+        h1^=h1>>16; h1*=0x7feb352du; h1^=h1>>15;
+        uint32_t h2=h1*0x846ca68bu+0x9e3779b9u;
+        h2^=h2>>16;
+        sdata[i]=0.005f+(float)(h1&0x00ffffffu)*(0.095f/16777216.0f);
+        bdata[i]=((float)(h2&0x00ffffffu)*(1.0f/16777216.0f)-0.5f)*0.5f;
+    }
+    *pw=mlx_array_new_data(wdata,(int[]){rows,kw},2,MLX_UINT32);
+    *sw=mlx_array_new_data(sdata,(int[]){rows,kg},2,MLX_FLOAT32);
+    *bw=mlx_array_new_data(bdata,(int[]){rows,kg},2,MLX_FLOAT32);
+    free(wdata); free(sdata); free(bdata);
+}
+static void qmm_f32_form(const row *r,bool transpose) {
+    int N=r->param/10000, rem=r->param%10000, gs=rem/10, bits=rem%10;
+    int M=r->dims[0], K=r->dims[1];
+    note_input(r,r->dt);
+    mlx_array x=make_f32_full_mantissa((int[]){M,K},2,r->seeds[1]);
+    mlx_array pw,sw,bw;
+    if(transpose) make_f32_packed_affine(N,K,gs,bits,r->seeds[0],&pw,&sw,&bw);
+    else make_f32_packed_affine(K,N,gs,bits,r->seeds[0],&pw,&sw,&bw);
+    mlx_optional_int ogs={gs,true}, ob={bits,true};
+    RUN(mlx_quantized_matmul(&y,x,pw,sw,bw,transpose,ogs,ob,"affine",s));
+    release(x); release(pw); release(sw); release(bw);
+}
+static void f_qmm_f32_t(const row *r) { qmm_f32_form(r,true); }
+static void f_qmm_f32_n(const row *r) { qmm_f32_form(r,false); }
 static void f_dequantize(const row *r) {
     mlx_array packed,scales,biases;
     quantize(r,&packed,&scales,&biases);

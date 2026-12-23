@@ -83,16 +83,15 @@ Always use the `install-qpk.sh` from the release tag that you install. The insta
 ## Upgrade and recover
 
 1. Back up or commit `quickpack.yaml` and `quickpack.lock`. Run `qpk lock` to migrate an older lock to version 4 ([lock rules](QUICKPACK-DESIGN.md#the-lock)). Review the change with `git diff quickpack.yaml quickpack.lock`. `qpk install <name>` can leave a partial lock, so run an unfiltered `qpk install` before you commit the lock.
-2. Run `qpk update` for an intentional refresh. qpk does not run dependency builds by default. To allow a build, do these steps:
-   - Review the build script and its source.
-   - Run `qpk approve <name>` with the same `--endpoint` or `--device` as the install. Use the name that the refusal message prints. The command writes a permit and stages the inputs. It runs no build and activates nothing.
-   - Run `qpk install --allow-builds` to run the approved builds.
+2. Run `qpk update` for an intentional refresh (`qpk add`, `qpk lock`, and `qpk update` stage and lock only; they never run builds). `qpk install` runs dependency builds by default (`--no-build` opts out; `--allow-builds` remains supported). To approve a build:
+   - On an interactive terminal, run `qpk install`. When a package's exact build inputs have no permit yet, qpk displays the package, target, source digest, terminal-escaped build command, and permit digest, and prompts once `[y/N]`. Answering `y` saves a user-global permit and runs the build; anything else (or non-TTY) fails closed with `BuildApprovalRequired`.
+   - In headless CI (non-TTY), review the build script and source first, run `qpk approve <name>` with the same `--endpoint` or `--device` as the install (stages inputs, writes the permit, runs no build and activates nothing), then run `qpk install` (or `qpk install --allow-builds`).
 
    These approval rules apply:
    - Each direct or transitive package that has a build needs its own permit.
-   - A permit is a machine-local file. qpk never takes a permit from a downloaded lock, manifest or package (`packages/quickpack/src/approval.zig`).
-   - A permit covers the build command, the patches, the source, the prepared files and the target (`digest` in `approval.zig`). It also covers the project directory, `PATH` and the declared adapter variables. A change to any of these inputs, for example a moved project, needs a new approval.
-   - A build runs with the operating-system permissions of the calling user. [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#fetch-scan-and-build) says where qpk stores permits and describes the build environment.
+   - A permit is a machine-local file under `$QUICKPACK_HOME/approvals/`. qpk never takes a permit from a downloaded lock, manifest or package (`packages/quickpack/src/approval.zig`).
+   - A `qpk-build-v4` permit covers the build command, the patches, the source, the prepared files, the target (`section_key` and endpoint), `PATH`, and the declared adapter variables (`digest` in `approval.zig`). It is user-global across projects on the same machine, so approving a pinned version once carries across projects; any change to the build inputs requires fresh approval.
+   - A build runs with the operating-system permissions of the calling user in its own process group (torn down before post-build scanning). [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#fetch-scan-and-build) says where qpk stores permits and describes the build environment.
 3. Run `qpk tree` and `qpk verify`. `qpk install --frozen` reproduces a complete lock and fails if the result changes it. `qpk install --offline` uses only the populated store and makes no network request. A store miss fails.
 4. If an upgrade fails, run `qpk verify` and `qpk tree` before you change anything. `qpk rollback` restores the previous complete install and lock without network access. Then restore the matching manifest and patch files from version control and run `qpk verify` again. `qpk runtime rollback <version>` rolls back runtime versions separately.
 5. Run one `qpk` command at a time per project and store. qpk does not detect two commands that run at once. Every command that opens the project generation runs crash recovery first (`openGeneration` in `packages/quickpack/src/fetcher.zig`). `qpk scan` runs the same recovery through a read-only view. A failed or interrupted `add`, `remove` or `install <spec>` does not change `quickpack.yaml`.

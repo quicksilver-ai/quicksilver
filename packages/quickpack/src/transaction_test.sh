@@ -27,13 +27,15 @@ kernels:
         path: replacement
 YAML
 pkg=.quickpack/kernels/fixture
-"$qpk" install
+"$qpk" install --no-build
 test ! -e "$pkg/marker"
 test "$(cat "$pkg/data")" = first
 cp quickpack.lock first.lock
-"$qpk" install
+"$qpk" install --no-build
 cmp first.lock quickpack.lock
 test "$(cat upstream/data)" = original
+if "$qpk" install; then exit 1; fi
+test ! -e "$pkg/marker"
 "$qpk" approve fixture
 test ! -e "$pkg/marker"
 echo second > replacement
@@ -77,7 +79,8 @@ libs:
     path: nested
     build: "echo approved > marker"
 YAML
-"$qpk" install
+"$qpk" install --no-build
+if "$qpk" install; then exit 1; fi
 if "$qpk" install --allow-builds; then exit 1; fi
 "$qpk" approve child
 "$qpk" install --allow-builds

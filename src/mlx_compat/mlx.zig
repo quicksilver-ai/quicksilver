@@ -14377,6 +14377,34 @@ pub fn mlx_quantized_matmul(
         }
     }
     const qd = quantAdmit(.{ .op = .quantized_matmul, .x = x, .w = w, .scales = scales, .biases = biases, .group_size = group_size, .bits = bits, .mode = mode, .transpose = transpose }) orelse return -1;
+    if (qd.out_dtype == .float32) {
+        const xb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", x).?) catch return -1;
+        defer xb.release();
+        var out_dims: [ext.types.MAX_DIMS]i32 = xb.meta().shape;
+        const out_last = if (transpose) qd.n_dim else qd.k_dim;
+        out_dims[xb.meta().ndim - 1] = out_last;
+        const out_spec: OutputSpec = .{ .dims = out_dims[0..xb.meta().ndim], .dt = .float32 };
+        if (qd.x_rows == 0 or out_last == 0) {
+            var sh: [ext.types.MAX_DIMS]c_int = @splat(0);
+            for (0..xb.meta().ndim) |i| sh[i] = @intCast(out_dims[i]);
+            return mlx_zeros(res, &sh, xb.meta().ndim, .float32, s);
+        }
+        const wb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", w).?) catch return -1;
+        defer wb.release();
+        const sb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", scales).?) catch return -1;
+        defer sb.release();
+        const bb = ensureContiguousBox(deviceBoxFromArr("quantized_matmul", biases).?) catch return -1;
+        defer bb.release();
+        const x_f32 = castBox(xb, .float32) catch return -1;
+        defer x_f32.release();
+        const s_f32 = castBox(sb, .float32) catch return -1;
+        defer s_f32.release();
+        const b_f32 = castBox(bb, .float32) catch return -1;
+        defer b_f32.release();
+        const out = (qmmStock(qd, transpose, x_f32, wb, s_f32, b_f32, out_spec, s) catch return -1) orelse return -1;
+        assignResult(res, out);
+        return 0;
+    }
     if (!transpose or !bf16KernelAdmits(qd.out_dtype)) {
         const wd_box = dequantizeAdmitted(qd, w, scales, biases) catch return -1;
         const wd = arrFromBox(wd_box);
@@ -14467,7 +14495,7 @@ pub fn mlx_quantized_matmul(
             }
             break :blk_qmm encodeOpAlloc1(&.{ x_bf, wb, s_bf, b_bf }, out_spec, RunnerQ2.run, .{ x_bf_t, wb_t, s_bf_t, b_bf_t }) catch return -1;
         }
-    } else (qmmStock(qd, transpose, x_bf, wb, s_bf, b_bf, out_spec) catch return -1) orelse
+    } else (qmmStock(qd, transpose, x_bf, wb, s_bf, b_bf, out_spec, s) catch return -1) orelse
         (QuantKernel.qmmGeneric(qd, x_bf, wb, s_bf, b_bf, out_spec) catch return -1);
     defer out.release();
 
@@ -14475,10 +14503,14 @@ pub fn mlx_quantized_matmul(
     return 0;
 }
 
-/// quantized_matmul through stock's NAX matrix kernels; null when `stock_route.routeQmm` picks
-/// another route. Inputs are row contiguous.
-fn qmmStock(qd: QuantDims, transpose: bool, xb: *ArrayBox, wb: *ArrayBox, sb: *ArrayBox, bb: *ArrayBox, spec: OutputSpec) ext.Error!?*ArrayBox {
+/// quantized_matmul through stock MLX 0.33.0's kernels (NAX and non-NAX); null when
+/// `stock_route.routeQmm` selects `legacy_fallback`. Inputs are row contiguous.
+fn qmmStock(qd: QuantDims, transpose: bool, xb: *ArrayBox, wb: *ArrayBox, sb: *ArrayBox, bb: *ArrayBox, spec: OutputSpec, s: mlx_stream) ext.Error!?*ArrayBox {
     const dtype = stock_route.FloatDType.fromDType(spec.dt) orelse return null;
+    const n_len: u32 = if (transpose) qd.n_len else qd.k_len;
+    const k_len: u32 = if (transpose) qd.k_len else qd.n_len;
+    const n_dim: i32 = if (transpose) qd.n_dim else qd.k_dim;
+    const k_dim: i32 = if (transpose) qd.k_dim else qd.n_dim;
     const x_off = (try xb.gpuTensor()).byteOffset();
     const w_off = (try wb.gpuTensor()).byteOffset();
     const plan = blk_route: {
@@ -14492,11 +14524,12 @@ fn qmmStock(qd: QuantDims, transpose: bool, xb: *ArrayBox, wb: *ArrayBox, sb: *A
             .group_size = qd.group_size,
             .transpose = transpose,
             .m = qd.x_rows,
-            .n = qd.n_len,
-            .k = qd.k_len,
+            .n = n_len,
+            .k = k_len,
             .x_offset = x_off,
             .w_offset = w_off,
             .supports_nax = dev.info.supportsNax(),
+            .enable_tf32 = true,
             .arch_gen = root.capability.archGen(dev.info.observation),
             .arch_size = root.capability.archSuffix(dev.info.observation),
             .gpu_cores = root.mlx_nax_qmm.gpuCoreCount(dev),
@@ -14512,17 +14545,266 @@ fn qmmStock(qd: QuantDims, transpose: bool, xb: *ArrayBox, wb: *ArrayBox, sb: *A
     defer x_in.release();
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, pl: stock_route.QmmPlan, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, m_: u32, n_: i32, k_: i32) ext.Error!void {
-            const partials: ?ext.Tensor = if (outs.len == 2) outs[0].outputTensor() else null;
+            const partials: ?ext.Tensor = if (outs.len == 2 or pl.isQvmSplitK()) outs[0].outputTensor() else null;
             return stock_route.encodeQmm(ctx, enc, pl, xt, wt, st, bt, partials, outs[outs.len - 1].outputTensor(), m_, n_, k_);
         }
     };
-    const args = .{ plan, try x_in.gpuTensor(), try wb.gpuTensor(), try sb.gpuTensor(), try bb.gpuTensor(), qd.x_rows, qd.n_dim, qd.k_dim };
-    const partial_bytes = try plan.scratchBytes(qd.x_rows, qd.n_len);
+    const args = .{ plan, try x_in.gpuTensor(), try wb.gpuTensor(), try sb.gpuTensor(), try bb.gpuTensor(), qd.x_rows, n_dim, k_dim };
+    if (plan.isQvmSplitK()) {
+        // quantized.cpp:890-945: pass 1 writes {split_k, M, N} float32 partials, pass 2 sums axis 0.
+        const inter_dims = [_]i32{ @intCast(plan.split_k), qd.x_rows_dim, n_dim };
+        const inter = try encodeOpAlloc1(&.{ x_in, wb, sb, bb }, .{ .dims = &inter_dims, .dt = .float32 }, Runner.run, args);
+        defer inter.release();
+        var summed = mlx_array_new();
+        defer _ = mlx_array_free(summed);
+        if (mlx_sum_axis(&summed, arrFromBox(inter), 0, false, s) != 0) return ext.Error.CommandBufferExecutionFailed;
+        if (spec.dims.len == 2) {
+            const out_box = deviceBoxFromArr("qmmStock", summed) orelse return ext.Error.CommandBufferExecutionFailed;
+            out_box.retain();
+            return out_box;
+        }
+        var sh: [ext.types.MAX_DIMS]c_int = @splat(0);
+        for (0..spec.dims.len) |i| sh[i] = @intCast(spec.dims[i]);
+        var reshaped = mlx_array_new();
+        defer _ = mlx_array_free(reshaped);
+        if (mlx_reshape(&reshaped, summed, &sh, spec.dims.len, s) != 0) return ext.Error.CommandBufferExecutionFailed;
+        const out_box = deviceBoxFromArr("qmmStock", reshaped) orelse return ext.Error.CommandBufferExecutionFailed;
+        out_box.retain();
+        return out_box;
+    }
+    const partial_bytes = try plan.scratchBytes(qd.x_rows, n_len);
     if (partial_bytes == 0) return try encodeOpAlloc1(&.{ x_in, wb, sb, bb }, spec, Runner.run, args);
     const partial_dims = [_]i32{std.math.cast(i32, partial_bytes / @sizeOf(f32)) orelse return ext.Error.InvalidShape};
     const outs = try encodeOpAllocN(2, &.{ x_in, wb, sb, bb }, .{ .{ .dims = &partial_dims, .dt = .float32 }, spec }, Runner.run, args);
     outs[0].release();
     return outs[1];
+}
+
+const GemvWideArgs = struct { ext.Tensor, ext.Tensor, u32, u32, u32, u32, u32, u32, i64, i64, i64 };
+
+fn encodeGemvWide(a: *ArrayBox, b: *ArrayBox, spec: OutputSpec, args: GemvWideArgs) ext.Error!*ArrayBox {
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, g: GemvWideArgs) ext.Error!void {
+            return ext.ops.mlx_abi.gemvWideBatchedMlx(ctx.dev, &ctx.pipelines, enc, g[0], g[1], outs[0].outputTensor(), g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9], g[10]);
+        }
+    };
+    return encodeOpAlloc1(&.{ a, b }, spec, Runner.run, .{args});
+}
+
+/// f32 `a @ b^T` through stock's `gemv_wide` (`matmul.cpp:1655-1720`): MLX order, GPU generation 15 and later.
+/// Null when stock takes another kernel. Never mutates the caller's `a` or batch stride on decline;
+/// only allocates a contiguous copy after `canUseGemvWideMlx` admits the post-copy layout.
+fn f32GemvWide(a: *ArrayBox, b: *ArrayBox, spec: OutputSpec, batch: u32, M: u32, N: u32, K: u32, a_sb_in: i64, b_sb: i64) ext.Error!?*ArrayBox {
+    const arch_gen = blk_dev: {
+        const ac = try activeContext();
+        defer ac.release();
+        break :blk_dev root.capability.archGen(ac.ctx.dev.info.observation);
+    };
+    if (arch_gen < 15) return null;
+    const k: i64 = K;
+    const b_t = try b.gpuTensor();
+    const b_ld = b_t.strides[b_t.ndim - 1];
+    if (N < 2 or K < 2 or b_t.strides[b_t.ndim - 2] != 1 or b_ld < k) return null;
+
+    var a_t = try a.gpuTensor();
+    const a_ld_raw = a_t.strides[a_t.ndim - 2];
+    const a_inner = a_t.strides[a_t.ndim - 1];
+    if (M > 1 and a_inner != 1 and a_ld_raw == 1) return null; // a is transposed
+    const needs_copy = (a_inner != 1 or a_ld_raw < k or (M == 1 and a_ld_raw != k));
+    const a_ld: i64 = if (needs_copy) k else a_ld_raw;
+    var a_sb: i64 = if (needs_copy and a_sb_in != 0) @as(i64, M) * k else a_sb_in;
+    const a_off: usize = if (needs_copy) 0 else a_t.byteOffset();
+
+    // Rows of `a` that follow each other over the batch become rows of one product when `b` is shared.
+    const fold = batch > 1 and a_ld == k and a_sb == @as(i64, M) * k and b_sb == 0;
+    const rows = if (fold) M * batch else M;
+    const batches = if (fold) 1 else batch;
+    if (fold) a_sb = 0;
+    const a_ld_u = std.math.cast(u32, a_ld) orelse return null;
+    const b_ld_u = std.math.cast(u32, b_ld) orelse return null;
+    if (!ext.ops.canUseGemvWideMlx(.float32, rows, N, K, a_off, b_t.byteOffset(), a_ld_u, b_ld_u, a_sb, b_sb)) return null;
+
+    var a_copy: ?*ArrayBox = null;
+    defer if (a_copy) |c| c.release();
+    const a_use = if (needs_copy) blk: {
+        const a_c = try ensureContiguousBox(a);
+        a_copy = a_c;
+        a_t = try a_c.gpuTensor();
+        break :blk a_c;
+    } else a;
+    return try encodeGemvWide(a_use, b, spec, .{ a_t, b_t, batches, rows, N, K, a_ld_u, b_ld_u, a_sb, b_sb, @as(i64, rows) * N });
+}
+
+/// f32 `a @ b` for `M > 1, N > 1` through stock MLX 0.33.0's steel GEMM kernels
+/// (`stock_route.routeMatmulF32` / `encodeMatmulF32`, both NAX and non-NAX).
+/// Never mutates the caller's `a`/`b` or batch strides on decline; only copies non-contiguous
+/// inputs after route selection commits.
+fn f32MatmulMN(
+    a: *ArrayBox,
+    b: *ArrayBox,
+    spec: OutputSpec,
+    batch: u32,
+    M: u32,
+    N: u32,
+    K: u32,
+    a_sb_in: i64,
+    b_sb_in: i64,
+) ext.Error!?*ArrayBox {
+    // `M == 1` can fold into `eff_m > 1` when `batch > 1` and `b` is shared (`matmul.cpp:1636-1645`).
+    if (M == 0 or N <= 1 or K == 0 or batch == 0 or (M == 1 and batch == 1)) return null;
+    const dev_caps = blk_dev: {
+        const ac = try activeContext();
+        defer ac.release();
+        const dev = ac.ctx.dev;
+        if (dev.vt.kind != .metal) return null;
+        break :blk_dev .{
+            .supports_nax = dev.info.supportsNax(),
+            .arch_size = root.capability.archSuffix(dev.info.observation),
+        };
+    };
+
+    var a_t = try a.gpuTensor();
+    const a_stx = a_t.strides[a_t.ndim - 2];
+    const a_sty = a_t.strides[a_t.ndim - 1];
+    const a_is_vec = (M == 1);
+    var a_needs_copy = false;
+    var transpose_a = false;
+    var lda_i64: i64 = 0;
+    var a_sb = a_sb_in;
+    if (a_sty == 1 and a_stx >= 0 and (!a_is_vec or a_stx == @as(i64, K))) {
+        transpose_a = false;
+        lda_i64 = a_stx;
+    } else if (a_stx == 1 and a_sty >= 0 and (!a_is_vec or a_sty == @as(i64, M))) {
+        transpose_a = true;
+        lda_i64 = a_sty;
+    } else {
+        a_needs_copy = true;
+        transpose_a = false;
+        lda_i64 = @intCast(K);
+        if (a_sb != 0) a_sb = @as(i64, M) * @as(i64, K);
+    }
+
+    var b_t = try b.gpuTensor();
+    const b_stx = b_t.strides[b_t.ndim - 2];
+    const b_sty = b_t.strides[b_t.ndim - 1];
+    var b_needs_copy = false;
+    var transpose_b = false;
+    var ldb_i64: i64 = 0;
+    var b_sb = b_sb_in;
+    if (b_sty == 1 and b_stx >= 0) {
+        transpose_b = false;
+        ldb_i64 = b_stx;
+    } else if (b_stx == 1 and b_sty >= 0) {
+        transpose_b = true;
+        ldb_i64 = b_sty;
+    } else {
+        b_needs_copy = true;
+        transpose_b = false;
+        ldb_i64 = @intCast(N);
+        if (b_sb != 0) b_sb = @as(i64, K) * @as(i64, N);
+    }
+
+    const lda = std.math.cast(i32, lda_i64) orelse return null;
+    const ldb = std.math.cast(i32, ldb_i64) orelse return null;
+
+    // Stock MLX `matmul.cpp:1636-1645`: collapse batch into M when `a` is contiguous across batch
+    // and `b` is shared (`B_batch_stride == 0`).
+    var eff_m: i64 = @intCast(M);
+    var eff_batch: u32 = batch;
+    var eff_a_sb: i64 = a_sb;
+    var eff_b_sb: i64 = b_sb;
+    if (eff_batch > 1 and !transpose_a and lda_i64 == @as(i64, K) and
+        eff_a_sb == @as(i64, M) * @as(i64, K) and eff_b_sb == 0)
+    {
+        eff_m = @as(i64, M) * @as(i64, eff_batch);
+        eff_batch = 1;
+        eff_a_sb = 0;
+        eff_b_sb = 0;
+    }
+    if (eff_m <= 1) return null;
+
+    const m_i32 = std.math.cast(i32, eff_m) orelse return null;
+    const n_i32 = std.math.cast(i32, N) orelse return null;
+    const k_i32 = std.math.cast(i32, K) orelse return null;
+    const b_i32 = std.math.cast(i32, eff_batch) orelse return null;
+
+    const route = stock_route.routeMatmulF32(.{
+        .m = m_i32,
+        .n = n_i32,
+        .k = k_i32,
+        .batch_size_out = b_i32,
+        .batch_ndim = 1,
+        .transpose_a = transpose_a,
+        .transpose_b = transpose_b,
+        .supports_nax = dev_caps.supports_nax,
+        .arch_size = dev_caps.arch_size,
+        .enable_tf32 = true,
+    });
+    if (route == .legacy_fallback) return null;
+
+    var a_copy: ?*ArrayBox = null;
+    defer if (a_copy) |c| c.release();
+    const a_use = if (a_needs_copy) blk: {
+        const a_c = try ensureContiguousBox(a);
+        a_copy = a_c;
+        a_t = try a_c.gpuTensor();
+        break :blk a_c;
+    } else a;
+
+    var b_copy: ?*ArrayBox = null;
+    defer if (b_copy) |c| c.release();
+    const b_use = if (b_needs_copy) blk: {
+        const b_c = try ensureContiguousBox(b);
+        b_copy = b_c;
+        b_t = try b_c.gpuTensor();
+        break :blk b_c;
+    } else b;
+
+    const enc_args: stock_route.MatmulF32EncodeArgs = .{
+        .batch = eff_batch,
+        .m = m_i32,
+        .n = n_i32,
+        .k = k_i32,
+        .lda = lda,
+        .ldb = ldb,
+        .a_batch_stride = eff_a_sb,
+        .b_batch_stride = eff_b_sb,
+        .transpose_a = transpose_a,
+        .transpose_b = transpose_b,
+    };
+
+    const Runner = struct {
+        fn run(
+            ctx: *root.Context,
+            enc: *ext.Encoder,
+            outs: []const *ArrayBox,
+            rt_plan: stock_route.MatmulF32Route,
+            at: ext.Tensor,
+            bt: ext.Tensor,
+            ea: stock_route.MatmulF32EncodeArgs,
+        ) ext.Error!void {
+            const partials_opt: ?ext.Tensor = if (outs.len == 2) outs[0].outputTensor() else null;
+            const out_t = if (outs.len == 2) outs[1].outputTensor() else outs[0].outputTensor();
+            return stock_route.encodeMatmulF32(ctx, enc, rt_plan, at, bt, partials_opt, out_t, ea);
+        }
+    };
+
+    switch (route) {
+        .splitk, .splitk_nax => |plan| {
+            const s_len = plan.scratchElems() orelse return null;
+            const s_dims = [_]i32{s_len};
+            const outs = try encodeOpAllocN(2, &.{ a_use, b_use }, .{
+                .{ .dims = &s_dims, .dt = .float32 },
+                spec,
+            }, Runner.run, .{ route, a_t, b_t, enc_args });
+            outs[0].release();
+            return outs[1];
+        },
+        .fused, .fused_nax => {
+            return try encodeOpAlloc1(&.{ a_use, b_use }, spec, Runner.run, .{ route, a_t, b_t, enc_args });
+        },
+        .legacy_fallback => return null,
+    }
 }
 
 fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array, alpha: f32, beta: f32) c_int {
@@ -14606,7 +14888,7 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
                 const bb_t = bb.gpuTensor() catch return -1;
                 const use_mlx_nax = ctx_mm.dev.info.supportsNax() and
                     total_m > 1 and N > 1 and
-                    !(b_is_nt and !a_was_transposed and ext.ops.canUseBf16GemvWideMlx(total_m, N, K, ab_fast_t.byteOffset(), bb_t.byteOffset(), K, K, 0, 0));
+                    !(b_is_nt and !a_was_transposed and ext.ops.canUseGemvWideMlx(.bfloat16, total_m, N, K, ab_fast_t.byteOffset(), bb_t.byteOffset(), K, K, 0, 0));
                 if (use_mlx_nax) {
                     var w_arg = bb_t;
                     w_arg.ndim = 2;
@@ -14842,9 +15124,20 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
         }
     }
 
+    if (dt == .float32 and c_box == null and alpha == 1.0) {
+        if (f32GemvWide(a_work, b_work, gen_out_spec, batch, M, N, K, a_sb, b_sb) catch return -1) |out| {
+            assignResult(res, out);
+            return 0;
+        }
+        if (f32MatmulMN(a_work, b_work, gen_out_spec, batch, M, N, K, a_sb, b_sb) catch return -1) |out| {
+            assignResult(res, out);
+            return 0;
+        }
+    }
+
     // Exact MLX MathOrder batched BF16 dispatch matching Stock MLX `matmul.cpp:1621-1683`:
     // 1) `dot_product` (`M == 1 && N == 1 && batch == 1`)
-    // 2) `gemv_wide` (`!a_nt && b_nt && canUseBf16GemvWideMlx(...)`, critical for unfused SDPA `Q @ K^T`!)
+    // 2) `gemv_wide` (`!a_nt && b_nt && canUseGemvWideMlx(...)`, critical for unfused SDPA `Q @ K^T`!)
     // 3) `gemv` (`M == 1 || N == 1`)
     // 4) `steel_matmul_regular_axpby_nax` (`M > 1 && N > 1` on NAX GPUs)
     if (dt == .bfloat16 and c_box == null and alpha == 1.0 and beta == 0.0 and K > 0) {
@@ -14895,30 +15188,8 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
             return 0;
         }
 
-        if (!a_nt and b_nt and ext.ops.canUseBf16GemvWideMlx(M, N, K, a_t0.byteOffset(), b_t0.byteOffset(), a_ld_u, b_ld_u, a_sb, b_sb)) {
-            const RunnerGemvWideB = struct {
-                fn run(
-                    ctx: *root.Context,
-                    enc: *ext.Encoder,
-                    outs: []const *ArrayBox,
-                    at: ext.Tensor,
-                    bt: ext.Tensor,
-                    b_cnt: u32,
-                    m_v: u32,
-                    n_v: u32,
-                    k_v: u32,
-                    ald: u32,
-                    bld: u32,
-                    asb: i64,
-                    bsb: i64,
-                    dsb: i64,
-                ) ext.Error!void {
-                    return ext.ops.mlx_abi.bf16GemvWideBatchedMlx(ctx.dev, &ctx.pipelines, enc, at, bt, outs[0].outputTensor(), b_cnt, m_v, n_v, k_v, ald, bld, asb, bsb, dsb);
-                }
-            };
-            const out = encodeOpAlloc1(&.{ a_work, b_work }, gen_out_spec, RunnerGemvWideB.run, .{
-                a_t0, b_t0, batch, M, N, K, a_ld_u, b_ld_u, a_sb, b_sb, d_sb,
-            }) catch return -1;
+        if (!a_nt and b_nt and ext.ops.canUseGemvWideMlx(dt, M, N, K, a_t0.byteOffset(), b_t0.byteOffset(), a_ld_u, b_ld_u, a_sb, b_sb)) {
+            const out = encodeGemvWide(a_work, b_work, gen_out_spec, .{ a_t0, b_t0, batch, M, N, K, a_ld_u, b_ld_u, a_sb, b_sb, d_sb }) catch return -1;
             assignResult(res, out);
             return 0;
         }
@@ -15179,6 +15450,33 @@ fn gatherBroadcastIndices(lhs: ?*ArrayBox, rhs: ?*ArrayBox, a_batch: []const i32
     };
 }
 
+/// Normalizes a gather index array (`.uint32` or `.int32` from `gatherBroadcastIndices`) to
+/// `.uint32` for stock `affine_gather_qmv{,_fast}`. Already-`uint32` arrays take a zero-copy
+/// retain; signed `.int32` arrays match stock identically for all valid `>= 0` indices while
+/// wrapping negative indices once by `dim` (preserving `mlx_compat.zig`'s safe negative-index
+/// contract instead of unsigned wraparound).
+fn normalizeGatherIndexU32(box: *ArrayBox, dim: i32, s: mlx_stream) ext.Error!*ArrayBox {
+    if (box.meta().dtype == .uint32) {
+        box.retain();
+        return box;
+    }
+    const zero = mlx_array_new_int(0);
+    defer _ = mlx_array_free(zero);
+    const dim_arr = mlx_array_new_int(dim);
+    defer _ = mlx_array_free(dim_arr);
+    var is_neg = mlx_array_new();
+    defer _ = mlx_array_free(is_neg);
+    if (mlx_less(&is_neg, arrFromBox(box), zero, s) != 0) return ext.Error.InvalidShape;
+    var shifted = mlx_array_new();
+    defer _ = mlx_array_free(shifted);
+    if (mlx_add(&shifted, arrFromBox(box), dim_arr, s) != 0) return ext.Error.InvalidShape;
+    var wrapped = mlx_array_new();
+    defer _ = mlx_array_free(wrapped);
+    if (mlx_where(&wrapped, is_neg, shifted, arrFromBox(box), s) != 0) return ext.Error.InvalidShape;
+    const wb_idx = deviceBoxFromArr("gather_qmm", wrapped) orelse return ext.Error.InvalidShape;
+    return castBox(wb_idx, .uint32);
+}
+
 /// Output dims of a gather matmul with one row per batch entry: gi.shape + [1, N].
 fn gatherOutDims(gi: GatherIndices, n_dim: i32) ?[ext.types.MAX_DIMS]i32 {
     if (gi.ndim + 2 > ext.types.MAX_DIMS) return null;
@@ -15359,11 +15657,12 @@ pub fn mlx_gather_qmm(
     const bb = castBox(bb_c, .bfloat16) catch return -1;
     defer bb.release();
 
-    // Route-class slice 3 (#579): single route owner selects stock MLX 0.33.0's grouped
-    // `affine_gather_qmm_rhs_nax` (NAX) or `affine_gather_qmm_rhs` (non-NAX) for sorted bf16
-    // affine gather_qmm when stock's condition holds. Like stock MLX, `sorted_indices=true`
-    // trusts the flag (`gather_mm_offsets` binary-searches `rhs_indices`), so unsorted, negative,
-    // or out-of-range indices follow stock behavior rather than the legacy wrap/clamp fallback.
+    // Route-class (#579): single route owner selects stock MLX 0.33.0's grouped
+    // `affine_gather_qmm_rhs_nax` (NAX) / `affine_gather_qmm_rhs` (non-NAX) when stock's
+    // sorted condition holds, or `affine_gather_qmv{,_fast}` (Metal 3.2, both NAX and non-NAX)
+    // for all other transposed bf16 affine M==1 gather_qmm calls. Like stock MLX,
+    // `sorted_indices=true` on `.rhs` trusts the flag (`gather_mm_offsets` binary-searches
+    // `rhs_indices`), so unsorted, negative, or out-of-range indices follow stock behavior.
     if (gi.count > 0 and qd.n_len > 0) blk_route: {
         const b_i32 = std.math.cast(i32, gi.count) orelse break :blk_route;
         const fdt = stock_route.FloatDType.fromDType(qd.out_dtype) orelse break :blk_route;
@@ -15469,6 +15768,68 @@ pub fn mlx_gather_qmm(
                     outs[0].release();
                     defer outs[1].release();
                     assignRetained(res, outs[1]);
+                    return 0;
+                },
+                .qmv => |plan| {
+                    const lhs_u32 = normalizeGatherIndexU32(gi.lhs, qd.x_rows_dim, s) catch return -1;
+                    defer lhs_u32.release();
+                    const rhs_u32 = normalizeGatherIndexU32(gi.rhs, qd.e_dim, s) catch return -1;
+                    defer rhs_u32.release();
+
+                    const m_dim = xb.meta().shape[xb.meta().ndim - 2];
+                    const RunnerQmv = struct {
+                        fn run(
+                            ctx: *root.Context,
+                            enc: *ext.Encoder,
+                            outs: []const *ArrayBox,
+                            pl: stock_route.GatherQmvPlan,
+                            xt: ext.Tensor,
+                            wt_: ext.Tensor,
+                            st: ext.Tensor,
+                            bt: ext.Tensor,
+                            lt: ext.Tensor,
+                            rt_idx: ext.Tensor,
+                            xr: i32,
+                            m_d: i32,
+                            b_d: i32,
+                            e_d: i32,
+                            n_d: i32,
+                            k_d: i32,
+                        ) ext.Error!void {
+                            try stock_route.encodeGatherQmv(
+                                ctx,
+                                enc,
+                                pl,
+                                xt,
+                                wt_,
+                                st,
+                                bt,
+                                lt,
+                                rt_idx,
+                                outs[0].outputTensor(),
+                                xr,
+                                m_d,
+                                b_d,
+                                e_d,
+                                n_d,
+                                k_d,
+                            );
+                        }
+                    };
+                    const x_t = xb.gpuTensor() catch return -1;
+                    const w_t = wb.gpuTensor() catch return -1;
+                    const s_t = sb.gpuTensor() catch return -1;
+                    const b_t = bb.gpuTensor() catch return -1;
+                    const l_t = lhs_u32.gpuTensor() catch return -1;
+                    const r_t = rhs_u32.gpuTensor() catch return -1;
+                    const out_qmv = encodeOpAlloc1(
+                        &.{ xb, wb, sb, bb, lhs_u32, rhs_u32 },
+                        .{ .dims = out_dims[0 .. gi.ndim + 2], .dt = qd.out_dtype },
+                        RunnerQmv.run,
+                        .{ plan, x_t, w_t, s_t, b_t, l_t, r_t, qd.x_rows_dim, m_dim, b_i32, qd.e_dim, qd.n_dim, qd.k_dim },
+                    ) catch return -1;
+                    defer out_qmv.release();
+                    assignRetained(res, out_qmv);
                     return 0;
                 },
                 .legacy_fallback => {},

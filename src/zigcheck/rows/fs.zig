@@ -493,7 +493,7 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installDepWithOptions" },
                 .name = "realpathAlloc",
-                .count = 5,
+                .count = 4,
                 .reason = "containment realpath check on extracted/installed store path",
                 .remover = "none: containment realpath",
             },
