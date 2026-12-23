@@ -34,7 +34,7 @@ pub const kernel_groups = struct {
     pub const ResolvedKernel = kg_impl.ResolvedKernel;
     pub const DispatchTable = kg_impl.DispatchTable;
 };
-pub const mlx = @import("mlx_compat/mlx.zig");
+pub const mlx = @import("mlx_compat/api.zig");
 pub const math_mode = @import("math_mode");
 pub const metal_units = @import("metal_units");
 pub const op_contract = @import("op_contract");

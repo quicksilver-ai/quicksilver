@@ -62,7 +62,7 @@ test "host_f64_ops: table parses and gates listed vs unlisted ops" {
 }
 
 test "host_f64_ops: deviceBoxFromArr fails closed on float64 and 0-element float64 for unlisted ops" {
-    const mlx = @import("mlx.zig");
+    const mlx = @import("api.zig");
     const ErrState = struct {
         var saw_f64_msg: bool = false;
         fn handler(msg: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {

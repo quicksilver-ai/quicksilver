@@ -1,5 +1,5 @@
 const std = @import("std");
-const mlx = @import("mlx_compat/mlx.zig");
+const mlx = @import("mlx_compat/api.zig");
 
 test "MLX-C RMSNorm reaches CUDA and reads back after eval" {
     try mlx.initBackend(.cuda);

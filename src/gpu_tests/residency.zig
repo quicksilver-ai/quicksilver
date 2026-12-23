@@ -1976,8 +1976,10 @@ test "gpu: custom_kernel declared write_in_mask enforces immutable-storage and Q
             _ = m.mlx_vector_array_free(outs);
         };
         try std.testing.expectEqual(@as(c_int, -1), m.mlx_fast_metal_kernel_apply(&outs, inplace_k, in_v, cfg, gs));
-        var ebuf: [128]u8 = undefined;
-        try std.testing.expectEqualStrings("ImmutableBuffer", m.takeError(&ebuf) orelse "");
+        var ebuf: [256]u8 = undefined;
+        const emsg = m.takeError(&ebuf) orelse "";
+        try std.testing.expect(std.mem.indexOf(u8, emsg, "mlx_fast_metal_kernel_apply") != null);
+        try std.testing.expect(std.mem.indexOf(u8, emsg, "ImmutableBuffer") != null);
         try std.testing.expectEqual(@as(f32, 42.0), weight_buf[0]);
     }
 
@@ -2036,8 +2038,10 @@ test "gpu: custom_kernel declared write_in_mask enforces immutable-storage and Q
             _ = m.mlx_vector_array_free(outs);
         };
         try std.testing.expectEqual(@as(c_int, -1), m.mlx_fast_metal_kernel_apply(&outs, inplace_k, in_v, tiny_cfg, gs));
-        var ebuf: [128]u8 = undefined;
-        try std.testing.expectEqualStrings("ImmutableBuffer", m.takeError(&ebuf) orelse "");
+        var ebuf: [256]u8 = undefined;
+        const emsg = m.takeError(&ebuf) orelse "";
+        try std.testing.expect(std.mem.indexOf(u8, emsg, "mlx_fast_metal_kernel_apply") != null);
+        try std.testing.expect(std.mem.indexOf(u8, emsg, "ImmutableBuffer") != null);
         try std.testing.expectApproxEqAbs(@as(f32, 5.0), m.mlx_array_data_float32(tiny_arr).?[0], 1e-5);
     }
 
@@ -2075,8 +2079,10 @@ test "gpu: custom_kernel declared write_in_mask enforces immutable-storage and Q
             _ = m.mlx_vector_array_free(outs);
         };
         try std.testing.expectEqual(@as(c_int, -1), m.mlx_fast_metal_kernel_apply(&outs, inplace_k, in_v, cfg, gs));
-        var ebuf: [128]u8 = undefined;
-        try std.testing.expectEqualStrings("SharedBufferAlias", m.takeError(&ebuf) orelse "");
+        var ebuf: [256]u8 = undefined;
+        const emsg = m.takeError(&ebuf) orelse "";
+        try std.testing.expect(std.mem.indexOf(u8, emsg, "mlx_fast_metal_kernel_apply") != null);
+        try std.testing.expect(std.mem.indexOf(u8, emsg, "SharedBufferAlias") != null);
     }
     {
         // `.view_of` child while parent is still alive triggers `SharedBufferAlias`; once parent
@@ -3314,7 +3320,7 @@ fn resExpectTakenError(want: []const u8) !void {
     try std.testing.expectEqualStrings(want, qs.mlx.takeError(&buf) orelse return error.NoErrorLatched);
 }
 
-const res_slice_update_refusal = "ImmutableBuffer: [slice_update_inplace] the destination holds mapped weights or a shared constant";
+const res_slice_update_refusal = "mlx_slice_update_inplace: ImmutableBuffer: [slice_update_inplace] the destination holds mapped weights or a shared constant";
 const res_replay_refusal = "ImmutableBuffer: [replay] a slot the graph writes holds mapped weights or a shared constant";
 
 /// A writable float32 array holding `vals`: a copy of a host-made one, which is `.tiny_const`.
@@ -3409,11 +3415,11 @@ test "gpu: a loaded array's read-only file mapping is never written in place" {
     var outs = m.mlx_vector_array_new();
     defer _ = m.mlx_vector_array_free(outs);
     try std.testing.expect(m.mlx_fast_metal_kernel_apply(&outs, write_k, ins, cfg, s) != 0);
-    try resExpectTakenError("ImmutableBuffer");
+    try resExpectTakenError("mlx_fast_metal_kernel_apply: ImmutableBuffer");
     const small_ins = m.mlx_vector_array_new_value(small);
     defer _ = m.mlx_vector_array_free(small_ins);
     try std.testing.expect(m.mlx_fast_metal_kernel_apply(&outs, write_k, small_ins, cfg, s) != 0);
-    try resExpectTakenError("ImmutableBuffer");
+    try resExpectTakenError("mlx_fast_metal_kernel_apply: ImmutableBuffer");
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&outs, read_k, ins, cfg, s));
     var y = m.mlx_array_new();
     defer _ = m.mlx_array_free(y);
@@ -3424,7 +3430,7 @@ test "gpu: a loaded array's read-only file mapping is never written in place" {
     // No mutable host pointer is handed out for the mapping. The small host-made array takes host
     // writes through mlx_array_data_raw (its hold gate), as stock's arrays do.
     try std.testing.expect(m.mlx_array_data_raw(w) == null);
-    try resExpectTakenError("ImmutableBuffer: [data_raw] array storage is immutable (mapped weights)");
+    try resExpectTakenError("mlx_array_data_raw: ImmutableBuffer: [data_raw] array storage is immutable (mapped weights)");
     const small_raw: [*]f32 = @ptrCast(@alignCast(m.mlx_array_data_raw(small) orelse return error.NoHostPointer));
     small_raw[0] = 7.0;
     try std.testing.expectEqualSlices(f32, &.{ 7.0, 2.0, 3.0, 4.0 }, m.mlx_array_data_float32(small).?[0..4]);

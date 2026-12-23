@@ -6543,3 +6543,281 @@ test "gpu: #1351 mlx_compile fuses swiglu/silu/gelu/geglu with bit-exact parity,
         try case.finish();
     }
 }
+
+test "gpu: #1231 mlx_take_along_axis and GPU op failures record op, error, shapes, and dtypes" {
+    const m = qs.mlx;
+    const ErrCap = struct {
+        calls: usize = 0,
+        len: usize = 0,
+        buf: [1024]u8 = @splat(0),
+
+        fn onErr(msg_z: ?[*:0]const u8, data: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(data.?));
+            self.calls += 1;
+            const s = if (msg_z) |p| std.mem.span(p) else "";
+            const n = @min(s.len, self.buf.len);
+            @memcpy(self.buf[0..n], s[0..n]);
+            self.len = n;
+        }
+
+        fn reset(self: *@This()) void {
+            self.calls = 0;
+            self.len = 0;
+            var drain: [1024]u8 = undefined;
+            _ = m.takeError(&drain);
+        }
+
+        fn msg(self: *const @This()) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
+
+    var cap: ErrCap = .{};
+    m.mlx_set_error_handler(&ErrCap.onErr, &cap, null);
+    defer m.mlx_set_error_handler(null, null, null);
+    defer cap.reset();
+
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const ctx = try m.getContext();
+    var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x1231_0001 });
+    defer case.deinit();
+
+    const x_bf = (try case.mlxInput("x_bf", .bfloat16, &.{ 2, 4 }, .{ .layout = .packed_no_contract })).mlx_arr.?;
+    const y_bf = (try case.mlxInput("y_bf", .bfloat16, &.{ 3, 5 }, .{ .layout = .packed_no_contract })).mlx_arr.?;
+    const idx_ok = (try case.mlxInput("idx_ok", .int32, &.{ 2, 2 }, .{ .layout = .packed_no_contract, .set = .{ .literal_i32 = &.{ 0, 1, 2, 3 } } })).mlx_arr.?;
+
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+
+    // 1. mlx_take_along_axis: out-of-bounds axis names op, axis error, and both shapes/dtypes.
+    cap.reset();
+    try std.testing.expectEqual(@as(c_int, -1), m.mlx_take_along_axis(&out, x_bf, idx_ok, 5, s));
+    try std.testing.expectEqual(@as(usize, 1), cap.calls);
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "mlx_take_along_axis") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "axis") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "bfloat16[2,4]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "int32[2,2]") != null);
+
+    // 2. mlx_take_along_axis: unbroadcastable indices preserves inner broadcast cause under single callback.
+    cap.reset();
+    try std.testing.expectEqual(@as(c_int, -1), m.mlx_take_along_axis(&out, y_bf, idx_ok, 1, s));
+    try std.testing.expectEqual(@as(usize, 1), cap.calls);
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "mlx_take_along_axis") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "broadcast") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "bfloat16[3,5]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "int32[2,2]") != null);
+
+    // 3. mlx_take_along_axis: bufferless input tensor surfaces exact error, op, and shapes/dtypes.
+    const raw_nobuf = (try m.asTensor(x_bf)).clearBacking();
+    const nobuf_arr = try m.fromArenaTensor(raw_nobuf);
+    defer _ = m.mlx_array_free(nobuf_arr);
+    cap.reset();
+    try std.testing.expectEqual(@as(c_int, -1), m.mlx_take_along_axis(&out, nobuf_arr, idx_ok, 1, s));
+    try std.testing.expectEqual(@as(usize, 1), cap.calls);
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "mlx_take_along_axis") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "InvalidShape") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "bfloat16[2,4]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "int32[2,2]") != null);
+
+    // 4. mlx_matmul: shape mismatch records op and both operand shapes/dtypes.
+    cap.reset();
+    try std.testing.expectEqual(@as(c_int, -1), m.mlx_matmul(&out, x_bf, y_bf, s));
+    try std.testing.expectEqual(@as(usize, 1), cap.calls);
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "mlx_matmul") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "bfloat16[2,4]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "bfloat16[3,5]") != null);
+
+    // 5. mlx_add: shape mismatch records op and both operand shapes/dtypes.
+    cap.reset();
+    try std.testing.expectEqual(@as(c_int, -1), m.mlx_add(&out, x_bf, y_bf, s));
+    try std.testing.expectEqual(@as(usize, 1), cap.calls);
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "mlx_add") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "bfloat16[2,4]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "bfloat16[3,5]") != null);
+
+    // 6. mlx_reshape: incompatible element count records op and operand shape/dtype.
+    cap.reset();
+    try std.testing.expectEqual(@as(c_int, -1), m.mlx_reshape(&out, x_bf, &[_]c_int{ 3, 3 }, 2, s));
+    try std.testing.expectEqual(@as(usize, 1), cap.calls);
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "mlx_reshape") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "bfloat16[2,4]") != null);
+
+    // 7. Failed command buffer read via mlx_array_tostring, mlx_array_item_float32 (scalarBits),
+    //    and mlx_array_item_int32 must fire the error handler ONCE (calls == 1) and latch a message
+    //    naming the failing function alongside the Metal CommandBufferExecutionFailed cause.
+    {
+        const fa = (try case.mlxInput("fa", .float32, &.{4}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &.{ 1.0, 2.0, 3.0, 4.0 } },
+        })).mlx_arr.?;
+        const fb = (try case.mlxInput("fb", .float32, &.{4}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &.{ 5.0, 6.0, 7.0, 8.0 } },
+        })).mlx_arr.?;
+        const s1_a = (try case.mlxInput("s1_a", .float32, &.{2}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &.{ 1.0, 2.0 } },
+        })).mlx_arr.?;
+        const s1_b = (try case.mlxInput("s1_b", .float32, &.{2}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = &.{ 3.0, 4.0 } },
+        })).mlx_arr.?;
+        const i1_a = (try case.mlxInput("i1_a", .int32, &.{2}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i32 = &.{ 1, 2 } },
+        })).mlx_arr.?;
+        const i1_b = (try case.mlxInput("i1_b", .int32, &.{2}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i32 = &.{ 3, 4 } },
+        })).mlx_arr.?;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
+
+        var never_ev = try m.createSharedEventForTest();
+        defer never_ev.deinit();
+        m.armNextEagerWaitEventForTest(never_ev, 1);
+        defer m.armNextEagerWaitEventForTest(null, 0);
+
+        var fail_vec = m.mlx_array_new();
+        defer _ = m.mlx_array_free(fail_vec);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&fail_vec, fa, fb, s));
+
+        var fail_f_sum = m.mlx_array_new();
+        defer _ = m.mlx_array_free(fail_f_sum);
+        var fail_f_add = m.mlx_array_new();
+        defer _ = m.mlx_array_free(fail_f_add);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&fail_f_add, s1_a, s1_b, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sum_axis(&fail_f_sum, fail_f_add, 0, false, s));
+
+        var fail_i_sum = m.mlx_array_new();
+        defer _ = m.mlx_array_free(fail_i_sum);
+        var fail_i_add = m.mlx_array_new();
+        defer _ = m.mlx_array_free(fail_i_add);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&fail_i_add, i1_a, i1_b, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sum_axis(&fail_i_sum, fail_i_add, 0, false, s));
+
+        // 7a: mlx_array_tostring
+        var str_res = m.mlx_string_new();
+        defer _ = m.mlx_string_free(str_res);
+        cap.reset();
+        try std.testing.expectEqual(@as(c_int, -1), m.mlx_array_tostring(&str_res, fail_vec));
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        var lbuf: [1024]u8 = undefined;
+        const l1 = m.takeError(&lbuf) orelse return error.TestExpectedEqual;
+        try std.testing.expect(std.mem.indexOf(u8, l1, "mlx_array_tostring") != null);
+        try std.testing.expect(std.mem.indexOf(u8, l1, "CommandBufferExecutionFailed") != null);
+        try std.testing.expect(std.mem.indexOf(u8, l1, "float32[4]") != null);
+
+        // 7b: mlx_array_item_float32 (via scalarBits + ensureHostReadable)
+        var f_item: f32 = 0;
+        cap.reset();
+        try std.testing.expectEqual(@as(c_int, -1), m.mlx_array_item_float32(&f_item, fail_f_sum));
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        const l2 = m.takeError(&lbuf) orelse return error.TestExpectedEqual;
+        try std.testing.expect(std.mem.indexOf(u8, l2, "mlx_array_item_float32") != null);
+        try std.testing.expect(std.mem.indexOf(u8, l2, "CommandBufferExecutionFailed") != null);
+
+        // 7c: mlx_array_item_int32 (direct ensureHostReadable)
+        var i_item: i32 = 0;
+        cap.reset();
+        try std.testing.expectEqual(@as(c_int, -1), m.mlx_array_item_int32(&i_item, fail_i_sum));
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        const l3 = m.takeError(&lbuf) orelse return error.TestExpectedEqual;
+        try std.testing.expect(std.mem.indexOf(u8, l3, "mlx_array_item_int32") != null);
+        try std.testing.expect(std.mem.indexOf(u8, l3, "CommandBufferExecutionFailed") != null);
+
+        // Runtime stays usable after the failed command buffer.
+        var ok_vec = m.mlx_array_new();
+        defer _ = m.mlx_array_free(ok_vec);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&ok_vec, fa, fb, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(ok_vec));
+
+        // Drain the intentionally-failed epoch from ActiveStream.synced_through so subsequent
+        // tests calling `mlx_synchronize(m.gpuStream())` start clean.
+        try std.testing.expectEqual(@as(c_int, -1), m.mlx_synchronize(s));
+        _ = m.takeError(&lbuf);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
+    }
+
+    try case.finish();
+}
+
+test "gpu: #1231 Row 1 & Row 2 refuse-then-recover across calls and within same call" {
+    const m = qs.mlx;
+    const ErrCap = struct {
+        calls: usize = 0,
+        len: usize = 0,
+        buf: [1024]u8 = @splat(0),
+        fn onErr(msg_z: ?[*:0]const u8, data: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(data.?));
+            self.calls += 1;
+            const txt = if (msg_z) |ptr| std.mem.span(ptr) else "";
+            const n = @min(txt.len, self.buf.len);
+            @memcpy(self.buf[0..n], txt[0..n]);
+            self.len = n;
+        }
+        fn reset(self: *@This()) void {
+            self.calls = 0;
+            self.len = 0;
+            var drain: [1024]u8 = undefined;
+            _ = m.takeError(&drain);
+        }
+        fn msg(self: *const @This()) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
+    var cap: ErrCap = .{};
+    m.mlx_set_error_handler(&ErrCap.onErr, &cap, null);
+    defer m.mlx_set_error_handler(null, null, null);
+    defer cap.reset();
+
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const ctx = try m.getContext();
+    var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x1231_0002 });
+    defer case.deinit();
+
+    // Row 1 (reviewer's probe): qsSliceUpdateDonate + mlx_slice_update with res==src & strides {-1, 1}
+    // fail inplace and recover via copy -> rc==0, calls==0; subsequent mlx_quantize(group_size=7)
+    // must report ONLY group_size and ZERO slice_update text.
+    const x1_in = (try case.mlxInput("x1", .float32, &.{ 4, 2 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } } })).mlx_arr.?;
+    const upd1 = (try case.mlxInput("u1", .float32, &.{ 2, 2 }, .{ .layout = .packed_no_contract, .set = .{ .literal_f32 = &.{ 10, 20, 30, 40 } } })).mlx_arr.?;
+    var x1 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(x1);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&x1, x1_in, s));
+    var res1 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(res1);
+    cap.reset();
+    try std.testing.expectEqual(@as(c_int, 0), m.qsSliceUpdateDonate(&res1, x1, upd1, &[_]c_int{ 2, 0 }, 2, &[_]c_int{ 0, 2 }, 2, &[_]c_int{ -1, 1 }, 2, s));
+    try std.testing.expectEqual(@as(usize, 0), cap.calls);
+    try std.testing.expect(!m.errorPending());
+
+    var x2 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(x2);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&x2, x1_in, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&x2, x2, upd1, &[_]c_int{ 2, 0 }, 2, &[_]c_int{ 0, 2 }, 2, &[_]c_int{ -1, 1 }, 2, s));
+    try std.testing.expectEqual(@as(usize, 0), cap.calls);
+
+    const w = (try case.mlxInput("w_q", .float32, &.{ 2, 64 }, .{ .layout = .packed_no_contract })).mlx_arr.?;
+    var qvec = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(qvec);
+    cap.reset();
+    try std.testing.expectEqual(@as(c_int, -1), m.mlx_quantize(&qvec, w, .{ .value = 7, .has_value = true }, .{ .value = 4, .has_value = true }, "affine", m.mlx_array_new(), s));
+    try std.testing.expectEqual(@as(usize, 1), cap.calls);
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "group_size") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "slice_update") == null);
+
+    // Row 2: refuse-then-recover then fail in the SAME call (`mlx_slice_update` with res==src,
+    // negative stride fails inplace -> clearRecoveredError(), then copy path fails on shape mismatch).
+    var x3 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(x3);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&x3, x1_in, s));
+    const bad_u = (try case.mlxInput("bad_u", .float32, &.{ 3, 3 }, .{ .layout = .packed_no_contract })).mlx_arr.?;
+    cap.reset();
+    try std.testing.expectEqual(@as(c_int, -1), m.mlx_slice_update(&x3, x3, bad_u, &[_]c_int{ 2, 0 }, 2, &[_]c_int{ 0, 2 }, 2, &[_]c_int{ -1, 1 }, 2, s));
+    try std.testing.expectEqual(@as(usize, 1), cap.calls);
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "mlx_slice_update") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "cannot broadcast") != null or std.mem.indexOf(u8, cap.msg(), "shape mismatch") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cap.msg(), "invalid slice step") == null);
+    try case.finish();
+}
