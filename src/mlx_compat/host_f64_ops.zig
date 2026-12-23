@@ -42,6 +42,12 @@ test "host_f64_ops: table parses and gates listed vs unlisted ops" {
     try std.testing.expect(comptime contains("mlx_add"));
     try std.testing.expect(comptime contains("mlx_power"));
     try std.testing.expect(comptime contains("mlx_reshape"));
+    try std.testing.expect(comptime contains("mlx_moveaxis"));
+    try std.testing.expect(comptime contains("mlx_unflatten"));
+    try std.testing.expect(comptime contains("mlx_squeeze_axis"));
+    try std.testing.expect(comptime contains("mlx_split"));
+    try std.testing.expect(comptime contains("mlx_split_sections"));
+    try std.testing.expect(comptime contains("mlx_load"));
     try std.testing.expect(comptime contains("mlx_copy"));
     try std.testing.expect(comptime contains("mlx_array_tostring"));
     try std.testing.expect(comptime contains("mlx_pad_scalar"));
@@ -166,4 +172,43 @@ test "host_f64_ops: deviceBoxFromArr fails closed on float64 and 0-element float
     try std.testing.expectEqual(@as(c_int, 0), mlx.mlx_contiguous(&contig, copied, false, cpu));
     _ = mlx._mlx_array_is_row_contiguous(&is_rc, contig);
     try std.testing.expect(is_rc);
+
+    // View & metadata ops added after initial float64 list: moveaxis, unflatten, squeeze_axis,
+    // split, split_sections, array_dim, array_set_data succeed on CPU float64.
+    var mv = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mv);
+    try std.testing.expectEqual(@as(c_int, 0), mlx.mlx_moveaxis(&mv, f64_arr, 0, 1, cpu));
+    try std.testing.expectEqual(@as(c_int, 2), mlx.mlx_array_dim(mv, 0));
+    try std.testing.expectEqual(@as(c_int, 2), mlx.mlx_array_dim(mv, -1));
+    var unf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(unf);
+    try std.testing.expectEqual(@as(c_int, 0), mlx.mlx_unflatten(&unf, f64_arr, 0, &[_]c_int{ 1, 2 }, 2, cpu));
+    try std.testing.expectEqual(@as(usize, 3), mlx.mlx_array_ndim(unf));
+    var sq = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sq);
+    try std.testing.expectEqual(@as(c_int, 0), mlx.mlx_squeeze_axis(&sq, unf, 0, cpu));
+    try std.testing.expectEqual(@as(usize, 2), mlx.mlx_array_ndim(sq));
+    var spv = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(spv);
+    try std.testing.expectEqual(@as(c_int, 0), mlx.mlx_split(&spv, f64_arr, 2, 0, cpu));
+    try std.testing.expectEqual(@as(usize, 2), mlx.mlx_vector_array_size(spv));
+    try std.testing.expectEqual(@as(c_int, 0), mlx.mlx_split_sections(&spv, f64_arr, &[_]c_int{1}, 1, 1, cpu));
+    try std.testing.expectEqual(@as(usize, 2), mlx.mlx_vector_array_size(spv));
+    var set_arr = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(set_arr);
+    try std.testing.expectEqual(@as(c_int, 0), mlx.mlx_array_set_data(&set_arr, &vals, &[_]c_int{ 2, 2 }, 2, .float64));
+    try std.testing.expectEqual(mlx.mlx_dtype.float64, mlx.mlx_array_dtype(set_arr));
+
+    // 0-D and all-size-1 as_strided views (n_dims == 0 in asStridedViewLayout) must not underflow.
+    var s0d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(s0d);
+    try std.testing.expectEqual(@as(c_int, 0), mlx.mlx_as_strided(&s0d, f64_arr, null, 0, null, 0, 1, cpu));
+    try std.testing.expectEqual(@as(usize, 0), mlx.mlx_array_ndim(s0d));
+    var s0d_val: f64 = 0.0;
+    try std.testing.expectEqual(@as(c_int, 0), mlx.mlx_array_item_float64(&s0d_val, s0d));
+    try std.testing.expectEqual(@as(f64, 2.5), s0d_val);
+    var s1x1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(s1x1);
+    try std.testing.expectEqual(@as(c_int, 0), mlx.mlx_as_strided(&s1x1, f64_arr, &[_]c_int{ 1, 1 }, 2, &[_]i64{ 1, 1 }, 2, 2, cpu));
+    try std.testing.expectEqual(@as(usize, 2), mlx.mlx_array_ndim(s1x1));
 }

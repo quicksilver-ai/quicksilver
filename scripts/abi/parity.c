@@ -2447,6 +2447,36 @@ static void f_f64_views(const row *r) {
             release(ex); release(tr);
             break;
         }
+        case 15: RUN(mlx_moveaxis(&y,a,0,1,cpu_s)); break;
+        case 16: RUN(mlx_unflatten(&y,a,0,(int[]){2,2},2,cpu_s)); break;
+        case 17: {
+            mlx_array ex=mlx_array_new();
+            OK(mlx_expand_dims(&ex,a,0,cpu_s));
+            RUN(mlx_squeeze_axis(&y,ex,0,cpu_s));
+            release(ex);
+            break;
+        }
+        case 18: {
+            mlx_vector_array vout=mlx_vector_array_new();
+            OK(mlx_split(&vout,a,2,0,cpu_s));
+            mlx_array p0=mlx_array_new(),p1=mlx_array_new();
+            OK(mlx_vector_array_get(&p0,vout,0));
+            OK(mlx_vector_array_get(&p1,vout,1));
+            RUN(mlx_add(&y,p0,p1,cpu_s));
+            release(p1); release(p0);
+            mlx_vector_array_free(vout);
+            break;
+        }
+        case 19: {
+            mlx_vector_array vout=mlx_vector_array_new();
+            OK(mlx_split_sections(&vout,a,(int[]){2},1,1,cpu_s));
+            mlx_array p1=mlx_array_new();
+            OK(mlx_vector_array_get(&p1,vout,1));
+            RUN(mlx_copy(&y,p1,cpu_s));
+            release(p1);
+            mlx_vector_array_free(vout);
+            break;
+        }
     }
     release(a);
 }
@@ -2474,6 +2504,30 @@ static int check_f64_gpu_refused(int rc) {
     g_f64_gpu_msg_hit = 0;
     return ok;
 }
+static void write_f64_npy_tmp(char *path, size_t path_cap, const char *tag, const double *vals, int r0, int r1) {
+    char header[160];
+    int h=snprintf(header,sizeof header,"{'descr': '<f8', 'fortran_order': False, 'shape': (%d, %d), }",r0,r1);
+    while((10+h+1)%64) header[h++]=' ';
+    header[h++]='\n';
+    uint16_t hlen=(uint16_t)h;
+    snprintf(path,path_cap,"/tmp/qs_f64_%s_%d.npy",tag,(int)getpid());
+    FILE *f=fopen(path,"wb");
+    assert(f!=NULL);
+    assert(fwrite("\x93NUMPY\x01\x00",1,8,f)==8);
+    assert(fwrite(&hlen,2,1,f)==1);
+    assert(fwrite(header,1,(size_t)h,f)==(size_t)h);
+    size_t count=(size_t)r0*(size_t)r1;
+    assert(fwrite(vals,sizeof(double),count,f)==count);
+    assert(fclose(f)==0);
+}
+static void f_f64_load(const row *r) {
+    note_input(r,MLX_FLOAT64);
+    const double vals[6]={1.5,-2.25,3.0,4.5,-5.0,6.25};
+    char path[96];
+    write_f64_npy_tmp(path,sizeof path,"load",vals,2,3);
+    RUN(mlx_load(&y,path,cpu_s));
+    OK(remove(path));
+}
 static void f_f64_gpu_refusals(const row *r) {
     mlx_array a=make_f64((int[]){3,4},2,11,false);
     mlx_array b=make_f64((int[]){3,4},2,17,false);
@@ -2483,11 +2537,14 @@ static void f_f64_gpu_refusals(const row *r) {
     mlx_array f32=in(r,0),out=mlx_array_new();
     mlx_array u64_cast=mlx_array_new();
     OK(mlx_astype(&u64_cast,f32,MLX_UINT64,s));
+    const double npy_vals[6]={1.5,-2.25,3.0,4.5,-5.0,6.25};
+    char npy_path[96];
+    write_f64_npy_tmp(npy_path,sizeof npy_path,"gpu_refuse",npy_vals,2,3);
     g_f64_gpu_msg_hit=0;
     mlx_set_error_handler(count_f64_gpu_error,NULL,NULL);
     mlx_vector_array bvin=mlx_vector_array_new_data((mlx_array[]){col,a},2);
     mlx_vector_array bvout=mlx_vector_array_new();
-    int32_t refused[34];
+    int32_t refused[40];
     refused[0]=check_f64_gpu_refused(mlx_add(&out,a,b,s));
     refused[1]=check_f64_gpu_refused(mlx_subtract(&out,a,b,s));
     refused[2]=check_f64_gpu_refused(mlx_multiply(&out,a,b,s));
@@ -2522,8 +2579,15 @@ static void f_f64_gpu_refusals(const row *r) {
     refused[31]=check_f64_gpu_refused(mlx_squeeze(&out,sq,s));
     refused[32]=check_f64_gpu_refused(mlx_broadcast_arrays(&bvout,bvin,s));
     refused[33]=check_f64_gpu_refused(mlx_stop_gradient(&out,a,s));
+    refused[34]=check_f64_gpu_refused(mlx_moveaxis(&out,a,0,1,s));
+    refused[35]=check_f64_gpu_refused(mlx_unflatten(&out,a,0,(int[]){1,3},2,s));
+    refused[36]=check_f64_gpu_refused(mlx_squeeze_axis(&out,sq,0,s));
+    refused[37]=check_f64_gpu_refused(mlx_split(&bvout,a,3,0,s));
+    refused[38]=check_f64_gpu_refused(mlx_split_sections(&bvout,a,(int[]){1},1,0,s));
+    refused[39]=check_f64_gpu_refused(mlx_load(&out,npy_path,s));
     mlx_set_error_handler(report_error,NULL,NULL);
-    emit_ints(r->id,refused,34);
+    OK(remove(npy_path));
+    emit_ints(r->id,refused,40);
     mlx_vector_array_free(bvout); mlx_vector_array_free(bvin);
     release(u64_cast); release(out); release(f32); release(sc); release(sq); release(col); release(a); release(b);
 }
@@ -2596,6 +2660,9 @@ static void f_f64_item_raw(const row *r) {
 static void f_f64_meta(const row *r) {
     note_input(r,MLX_FLOAT64);
     mlx_array a=make_f64(r->dims,2,r->seeds[0],false);
+    mlx_array b=mlx_array_new();
+    const double set_vals[2]={1.25,-2.5};
+    OK(mlx_array_set_data(&b,set_vals,(int[]){2},1,MLX_FLOAT64));
     mlx_vector_array v=mlx_vector_array_new_data((mlx_array[]){a},1);
     OK(mlx_async_eval(v));
     OK(mlx_eval(v));
@@ -2604,16 +2671,20 @@ static void f_f64_meta(const row *r) {
     const uint8_t *raw=mlx_array_data_uint8(a);
     uint32_t lo=0, hi=0;
     if(raw){ memcpy(&lo,raw,4); memcpy(&hi,raw+4,4); }
-    int32_t meta_vals[8]={
+    int32_t meta_vals[11]={
         (int32_t)mlx_array_size(a),
         (int32_t)mlx_array_itemsize(a),
         sh[0], sh[1],
         (int32_t)st[0], (int32_t)st[1],
         raw ? (int32_t)lo : -1,
         raw ? (int32_t)hi : -1,
+        mlx_array_dim(a,0),
+        mlx_array_dim(a,-1),
+        (int32_t)mlx_array_size(b),
     };
-    emit_ints(r->id,meta_vals,8);
+    emit_ints(r->id,meta_vals,11);
     mlx_vector_array_free(v);
+    release(b);
     release(a);
 }
 static void f_f64_astype_oor(const row *r) {

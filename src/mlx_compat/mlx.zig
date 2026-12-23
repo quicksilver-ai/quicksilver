@@ -2613,14 +2613,16 @@ fn asStridedViewLayout(in: TensorLayout, out_shape: []const i32, out_strides: []
     }
     const ds: usize = if (out_size == 0) 0 else @intCast((high_idx - low_idx) + 1);
     // Insertion sort up to 8 dims by stride ascending (stock std::sort on (stride, size)).
-    for (1..n_dims) |i| {
-        const key = dims_buf[i];
-        var j = i;
-        while (j > 0 and (dims_buf[j - 1].stride > key.stride or (dims_buf[j - 1].stride == key.stride and dims_buf[j - 1].size > key.size))) {
-            dims_buf[j] = dims_buf[j - 1];
-            j -= 1;
+    if (n_dims > 1) {
+        for (1..n_dims) |i| {
+            const key = dims_buf[i];
+            var j = i;
+            while (j > 0 and (dims_buf[j - 1].stride > key.stride or (dims_buf[j - 1].stride == key.stride and dims_buf[j - 1].size > key.size))) {
+                dims_buf[j] = dims_buf[j - 1];
+                j -= 1;
+            }
+            dims_buf[j] = key;
         }
-        dims_buf[j] = key;
     }
     var expected_stride: i64 = 1;
     var dense = true;
@@ -7521,13 +7523,38 @@ fn parseNpyHeader(bytes: []const u8) !NpyHeader {
     return out;
 }
 
-fn loadNpyImpl(file: [*:0]const u8) !mlx_array {
+fn loadNpyImpl(file: [*:0]const u8, s: mlx_stream) !mlx_array {
     const mapping = try LoadMapping.mapFile(file);
     // The loader's reference; the array holds its own when it views the mapping.
     defer mapping.release();
     const bytes = mapping.file.data;
     const hdr = try parseNpyHeader(bytes);
-    // float64 and complex64 parse in stock; Quicksilver cannot store them.
+    if (hdr.dtype == .float64) {
+        if (!isCpuStream(s)) return error.Float64OnGpu;
+        const nbytes = hdr.count * 8;
+        if (bytes.len - hdr.data_offset < nbytes) return error.TruncatedNpyData;
+        var dims = hdr.dims;
+        if (hdr.fortran_order) std.mem.reverse(c_int, dims[0..hdr.ndim]);
+        const box = try allocHostF64Box(dims[0..hdr.ndim]);
+        if (nbytes > 0) {
+            const dst = box.hostPtrAfterEnsure().?[0..nbytes];
+            @memcpy(dst, bytes[hdr.data_offset..][0..nbytes]);
+            if (hdr.big_endian != (builtin.cpu.arch.endian() == .big)) {
+                var off: usize = 0;
+                while (off < dst.len) : (off += 8) std.mem.reverse(u8, dst[off..][0..8]);
+            }
+        }
+        const arr = arrFromLogical(box);
+        if (!hdr.fortran_order) return arr;
+        defer _ = mlx_array_free(arr);
+        var out = mlx_array_new();
+        if (mlx_transpose(&out, arr, s) != 0) {
+            _ = mlx_array_free(out);
+            return error.TransposeFailed;
+        }
+        return out;
+    }
+    // complex64 parses in stock; Quicksilver cannot store it.
     const dt = toQsDType(hdr.dtype) catch return error.UnsupportedDType;
     const item = dt.byteSize();
     const nbytes = hdr.count * item;
@@ -7557,8 +7584,11 @@ fn loadNpyImpl(file: [*:0]const u8) !mlx_array {
     return out;
 }
 
-pub fn mlx_load(res: *mlx_array, file: [*:0]const u8, _: mlx_stream) callconv(.c) c_int {
-    const arr = loadNpyImpl(file) catch |err| return failWithError("mlx_load", err);
+pub fn mlx_load(res: *mlx_array, file: [*:0]const u8, s: mlx_stream) callconv(.c) c_int {
+    const arr = loadNpyImpl(file, s) catch |err| {
+        if (err == error.Float64OnGpu) return failErr("[load] float64 is not supported on the GPU");
+        return failWithError("mlx_load", err);
+    };
     return replaceArray(res, arr);
 }
 
@@ -8176,8 +8206,8 @@ pub fn mlx_swapaxes(res: *mlx_array, a: mlx_array, axis1: c_int, axis2: c_int, s
 /// return the input itself, otherwise the transpose view with `source` moved to `destination`.
 pub fn mlx_moveaxis(res: *mlx_array, a: mlx_array, source: c_int, destination: c_int, s: mlx_stream) callconv(.c) c_int {
     if (a.ctx == null) return failErr("[moveaxis] expected a non-empty mlx_array");
-    const src = deviceBoxFromArr("moveaxis", a) orelse return -1;
-    if (src.storage == .empty) return failErr("[moveaxis] expected a non-empty mlx_array");
+    const src = logicalBoxFromArr("mlx_moveaxis", a) orelse return -1;
+    if (src.isEmpty()) return failErr("[moveaxis] expected a non-empty mlx_array");
     const nd = src.meta().ndim;
     const from = normAxis(source, nd) orelse return failErr("[moveaxis] Invalid source axis");
     const to = normAxis(destination, nd) orelse return failErr("[moveaxis] Invalid destination axis");
@@ -9394,8 +9424,8 @@ pub fn mlx_flatten(res: *mlx_array, a: mlx_array, start_axis: c_int, end_axis: c
 
 /// Stock's unflatten (ops.cpp, `Unflatten::output_shape`): one axis split into `shape`, where one entry may be -1.
 pub fn mlx_unflatten(res: *mlx_array, a: mlx_array, axis: c_int, shape: ?[*]const c_int, shape_num: usize, s: mlx_stream) callconv(.c) c_int {
-    const src = deviceBoxFromArr("unflatten", a) orelse return -1;
-    if (src.storage == .empty) return failErr("[unflatten] the array handle is empty");
+    const src = logicalBoxFromArr("mlx_unflatten", a) orelse return -1;
+    if (src.isEmpty()) return failErr("[unflatten] the array handle is empty");
     if (shape_num == 0) return failErr("[unflatten] Shape to unflatten to cannot be empty.");
     const new = (shape orelse return failErr("[unflatten] the shape pointer is null"))[0..shape_num];
     const nd: usize = src.meta().ndim;
@@ -9546,8 +9576,8 @@ pub fn mlx_clear_streams() callconv(.c) c_int {
 /// the axis, the last to the end, each a slice (so indices are normalized as slices are); no
 /// indices give the input alone.
 pub fn mlx_split_sections(res: *mlx_vector_array, a: mlx_array, indices: ?[*]const c_int, indices_num: usize, axis: c_int, s: mlx_stream) callconv(.c) c_int {
-    const src = deviceBoxFromArr("split_sections", a) orelse return -1;
-    if (src.storage == .empty) return failErr("[split] the array handle is empty");
+    const src = logicalBoxFromArr("mlx_split_sections", a) orelse return -1;
+    if (src.isEmpty()) return failErr("[split] the array handle is empty");
     const nd: usize = src.meta().ndim;
     const ax = normAxis(axis, nd) orelse return failErr("[split] axis out of bounds");
     const ip: [*]const c_int = if (indices_num > 0) (indices orelse return failErr("[split] the indices pointer is null")) else undefined;
@@ -9574,8 +9604,8 @@ pub fn mlx_split_sections(res: *mlx_vector_array, a: mlx_array, indices: ?[*]con
 }
 
 pub fn mlx_split(res: *mlx_vector_array, a: mlx_array, num_splits: c_int, axis: c_int, s: mlx_stream) callconv(.c) c_int {
-    const src = deviceBoxFromArr("split", a) orelse return -1;
-    if (src.storage == .empty or num_splits <= 0) return -1;
+    const src = logicalBoxFromArr("mlx_split", a) orelse return -1;
+    if (src.isEmpty() or num_splits <= 0) return -1;
     const nd: usize = src.meta().ndim;
     const ax = normAxis(axis, nd) orelse return -1;
     const dim = src.meta().shape[ax];
