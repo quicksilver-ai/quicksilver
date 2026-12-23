@@ -197,12 +197,13 @@ struct QsMlxDotParams {
     int _pad;
 };
 
-// Exact port of Stock MLX `dot_product_bfloat16_it32_tg512_sg16` (`kernels/dot.h:14-68`).
+// Exact port of Stock MLX `dot_product_<T>_it32_tg512_sg16` (`kernels/dot.h:14-68`).
 // Grid: (1, 1, 1), TG: (512, 1, 1).
-kernel void qs_bf16_mlx_dot_product_bf16(
-    const device bfloat16_t* a [[buffer(0)]],
-    const device bfloat16_t* b [[buffer(1)]],
-    device bfloat16_t* out     [[buffer(2)]],
+template <typename T>
+[[kernel]] void qs_mlx_dot_product_impl(
+    const device T* a [[buffer(0)]],
+    const device T* b [[buffer(1)]],
+    device T* out     [[buffer(2)]],
     constant QsMlxDotParams& p [[buffer(3)]],
     uint tid                   [[thread_position_in_threadgroup]],
     uint lane                  [[thread_index_in_simdgroup]],
@@ -210,13 +211,14 @@ kernel void qs_bf16_mlx_dot_product_bf16(
     constexpr int ITEMS_PER_THREAD = 32;
     constexpr int TG_SIZE = 512;
     constexpr uint SIMD_GROUPS = 16u;
-    constexpr int VEC = 8; // 16 / sizeof(bfloat16_t)
+    constexpr int VEC = 16 / int(sizeof(T)); // 8 for bf16/f16, 4 for f32
+    constexpr ulong al_mask = ulong(sizeof(vec<T, 4>) - 1);
 
     const int n = p.K;
     const int threads = (n + ITEMS_PER_THREAD - 1) / ITEMS_PER_THREAD;
     const int blocks = max(1, (threads + TG_SIZE - 1) / TG_SIZE);
-    const bool al8 = ((reinterpret_cast<ulong>(a) & 7ul) == 0ul) &&
-                     ((reinterpret_cast<ulong>(b) & 7ul) == 0ul);
+    const bool al = ((reinterpret_cast<ulong>(a) & al_mask) == 0ul) &&
+                    ((reinterpret_cast<ulong>(b) & al_mask) == 0ul);
 
     threadgroup float smem[SIMD_GROUPS];
     float total = 0.0f;
@@ -229,11 +231,11 @@ kernel void qs_bf16_mlx_dot_product_bf16(
         for (int i = 0; i < ITEMS_PER_THREAD; i += VEC) {
             const int idx = start + i * ITEMS_PER_THREAD;
             if (idx + VEC <= n) {
-                if (al8) {
+                if (al) {
                     #pragma clang loop unroll(full)
                     for (int j = 0; j < VEC; j += 4) {
-                        c += float4(*reinterpret_cast<const device vec<bfloat16_t, 4>*>(a + idx + j)) *
-                             float4(*reinterpret_cast<const device vec<bfloat16_t, 4>*>(b + idx + j));
+                        c += float4(*reinterpret_cast<const device vec<T, 4>*>(a + idx + j)) *
+                             float4(*reinterpret_cast<const device vec<T, 4>*>(b + idx + j));
                     }
                 } else {
                     #pragma clang loop unroll(full)
@@ -276,9 +278,13 @@ kernel void qs_bf16_mlx_dot_product_bf16(
     }
 
     if (tid == 0u) {
-        out[0] = static_cast<bfloat16_t>(total);
+        out[0] = static_cast<T>(total);
     }
 }
+
+QS_OPS_INSTANTIATE("qs_bf16_mlx_dot_product_bf16", qs_mlx_dot_product_impl, bfloat16_t)
+QS_OPS_INSTANTIATE("qs_f32_mlx_dot_product_f32", qs_mlx_dot_product_impl, float)
+QS_OPS_INSTANTIATE("qs_f16_mlx_dot_product_f16", qs_mlx_dot_product_impl, float16_t)
 
 struct QsMlxGemvWideParams {
     int M;
@@ -406,33 +412,41 @@ struct QsMlxGemvParams {
     int in_vec_size;
     int out_vec_size;
     int mat_ld;
-    int _pad;
+    int bias_stride;
     int64_t vec_batch_stride;
     int64_t mat_batch_stride;
     int64_t out_batch_stride;
+    int64_t c_batch_stride;
+    float alpha;
+    float beta;
+    uint do_axpby;
+    uint _pad;
 };
 
-// Exact port of Stock MLX `GEMVKernel` (`kernels/gemv.h:29-248`), with uniform TG barrier.
-template <int BM, int BN, int SM, int SN, int TM, int TN>
-[[kernel, max_total_threads_per_threadgroup(BM * BN * 32)]] void qs_bf16_mlx_gemv_impl(
-    const device bfloat16_t* mat    [[buffer(0)]],
-    const device bfloat16_t* in_vec [[buffer(1)]],
-    device bfloat16_t* out_vec      [[buffer(2)]],
-    constant QsMlxGemvParams& p     [[buffer(3)]],
-    uint3 tid                       [[threadgroup_position_in_grid]],
-    uint simd_gid                   [[simdgroup_index_in_threadgroup]],
-    uint simd_lid                   [[thread_index_in_simdgroup]]) {
+// Exact port of Stock MLX `GEMVKernel` (`kernels/gemv.h:29-248`), with uniform TG barrier and optional axpby.
+template <typename T, int BM, int BN, int SM, int SN, int TM, int TN>
+[[kernel, max_total_threads_per_threadgroup(BM * BN * 32)]] void qs_mlx_gemv_impl(
+    const device T* mat    [[buffer(0)]],
+    const device T* in_vec [[buffer(1)]],
+    device T* out_vec      [[buffer(2)]],
+    constant QsMlxGemvParams& p [[buffer(3)]],
+    const device T* bias   [[buffer(4)]],
+    uint3 tid              [[threadgroup_position_in_grid]],
+    uint simd_gid          [[simdgroup_index_in_threadgroup]],
+    uint simd_lid          [[thread_index_in_simdgroup]]) {
     constexpr int threadsM = BM * SM;
     constexpr int threadsN = BN * SN;
     constexpr int blockM = threadsM * TM;
     constexpr int blockN = threadsN * TN;
     constexpr short tgp_mem_size = BN > 1 ? short(BN * (blockM + TM)) : short(1);
+    constexpr ulong al_mask = ulong(sizeof(vec<T, 4>) - 1);
 
     threadgroup float tgp_memory[tgp_mem_size];
 
     in_vec += int64_t(tid.z) * p.vec_batch_stride;
     mat += int64_t(tid.z) * p.mat_batch_stride;
     out_vec += int64_t(tid.z) * p.out_batch_stride;
+    bias += int64_t(tid.z) * p.c_batch_stride;
 
     float result[TM];
     #pragma clang loop unroll(full)
@@ -461,13 +475,11 @@ template <int BM, int BN, int SM, int SN, int TM, int TN>
     const int leftover = in_size - last_iter;
 
     if constexpr (TN == 4) {
-        // Hoist 8-byte alignment checks outside the K-loop so aligned BF16 GEMVs (e.g. lm_head)
-        // issue 1 x 8B ushort4 vector load instead of 4 x 2B scalar loads with 0-ULP exact order.
-        const bool x_al8 = ((reinterpret_cast<ulong>(in_vec) & 7ul) == 0ul);
-        const bool m_al8 = ((reinterpret_cast<ulong>(mat) & 7ul) == 0ul) && ((p.mat_ld & 3) == 0);
-        if (x_al8 && m_al8) {
+        const bool x_al = ((reinterpret_cast<ulong>(in_vec) & al_mask) == 0ul);
+        const bool m_al = ((reinterpret_cast<ulong>(mat) & al_mask) == 0ul) && ((p.mat_ld & 3) == 0);
+        if (x_al && m_al) {
             for (int i = 0; i < n_iter; ++i) {
-                const vec<bfloat16_t, 4> xv = as_type<vec<bfloat16_t, 4>>(*(const device ushort4*)(in_vec + bn));
+                const vec<T, 4> xv = *reinterpret_cast<const device vec<T, 4>*>(in_vec + bn);
                 const float v0 = float(xv[0]);
                 const float v1 = float(xv[1]);
                 const float v2 = float(xv[2]);
@@ -475,7 +487,7 @@ template <int BM, int BN, int SM, int SN, int TM, int TN>
                 size_t mat_offset = 0;
                 #pragma clang loop unroll(full)
                 for (int tm = 0; tm < TM; ++tm) {
-                    const vec<bfloat16_t, 4> wv = as_type<vec<bfloat16_t, 4>>(*(const device ushort4*)(mat + mat_offset + size_t(bn)));
+                    const vec<T, 4> wv = *reinterpret_cast<const device vec<T, 4>*>(mat + mat_offset + size_t(bn));
                     result[tm] += float(wv[0]) * v0;
                     result[tm] += float(wv[1]) * v1;
                     result[tm] += float(wv[2]) * v2;
@@ -493,11 +505,11 @@ template <int BM, int BN, int SM, int SN, int TM, int TN>
                 size_t mat_offset = 0;
                 #pragma clang loop unroll(full)
                 for (int tm = 0; tm < TM; ++tm) {
-                    const device bfloat16_t* mp = mat + mat_offset + size_t(bn);
-                    const bfloat16_t w0 = mp[0];
-                    const bfloat16_t w1 = mp[1];
-                    const bfloat16_t w2 = mp[2];
-                    const bfloat16_t w3 = mp[3];
+                    const device T* mp = mat + mat_offset + size_t(bn);
+                    const T w0 = mp[0];
+                    const T w1 = mp[1];
+                    const T w2 = mp[2];
+                    const T w3 = mp[3];
                     result[tm] += float(w0) * v0;
                     result[tm] += float(w1) * v1;
                     result[tm] += float(w2) * v2;
@@ -508,7 +520,7 @@ template <int BM, int BN, int SM, int SN, int TM, int TN>
             }
         }
     } else {
-        bfloat16_t inter[TN];
+        T inter[TN];
         float v_coeff[TN];
         for (int i = 0; i < n_iter; ++i) {
             #pragma clang loop unroll(full)
@@ -534,7 +546,7 @@ template <int BM, int BN, int SM, int SN, int TM, int TN>
 
     if (leftover > 0) {
         float v_coeff[TN];
-        bfloat16_t inter[TN];
+        T inter[TN];
         if (bn + TN <= in_size) {
             #pragma clang loop unroll(full)
             for (int tn = 0; tn < TN; ++tn) {
@@ -548,7 +560,7 @@ template <int BM, int BN, int SM, int SN, int TM, int TN>
         }
         #pragma clang loop unroll(full)
         for (int tm = 0; tm < TM; ++tm) {
-            const device bfloat16_t* row_ptr = mat + size_t(tm) * size_t(p.mat_ld);
+            const device T* row_ptr = mat + size_t(tm) * size_t(p.mat_ld);
             if (bn + TN <= in_size) {
                 #pragma clang loop unroll(full)
                 for (int tn = 0; tn < TN; ++tn) {
@@ -557,7 +569,7 @@ template <int BM, int BN, int SM, int SN, int TM, int TN>
             } else {
                 #pragma clang loop unroll(full)
                 for (int tn = 0; tn < TN; ++tn) {
-                    inter[tn] = (bn + tn < in_size) ? row_ptr[bn + tn] : bfloat16_t(0.0f);
+                    inter[tn] = (bn + tn < in_size) ? row_ptr[bn + tn] : T(0.0f);
                 }
             }
             #pragma clang loop unroll(full)
@@ -598,39 +610,60 @@ template <int BM, int BN, int SM, int SN, int TM, int TN>
     if (simdN == 0 && thrN == 0) {
         #pragma clang loop unroll(full)
         for (int tm = 0; tm < TM; ++tm) {
-            out_vec[out_row + tm] = static_cast<bfloat16_t>(result[tm]);
+            if (p.do_axpby != 0u) {
+                out_vec[out_row + tm] = static_cast<T>(
+                    p.alpha * result[tm] +
+                    p.beta * float(bias[int64_t(out_row + tm) * int64_t(p.bias_stride)]));
+            } else {
+                out_vec[out_row + tm] = static_cast<T>(result[tm]);
+            }
         }
     }
 }
 
-QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_bm1_bn8_sm1_sn32_tm4_tn4", qs_bf16_mlx_gemv_impl, 1, 8, 1, 32, 4, 4)
-QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_bm1_bn8_sm1_sn32_tm1_tn4", qs_bf16_mlx_gemv_impl, 1, 8, 1, 32, 1, 4)
-QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_bm1_bn1_sm8_sn4_tm4_tn4", qs_bf16_mlx_gemv_impl, 1, 1, 8, 4, 4, 4)
-QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_bm1_bn1_sm8_sn4_tm1_tn4", qs_bf16_mlx_gemv_impl, 1, 1, 8, 4, 1, 4)
-QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_bm4_bn1_sm1_sn32_tm4_tn4", qs_bf16_mlx_gemv_impl, 4, 1, 1, 32, 4, 4)
-QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_bm8_bn1_sm1_sn32_tm4_tn4", qs_bf16_mlx_gemv_impl, 8, 1, 1, 32, 4, 4)
+QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_bm1_bn8_sm1_sn32_tm4_tn4", qs_mlx_gemv_impl, bfloat16_t, 1, 8, 1, 32, 4, 4)
+QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_bm1_bn8_sm1_sn32_tm1_tn4", qs_mlx_gemv_impl, bfloat16_t, 1, 8, 1, 32, 1, 4)
+QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_bm1_bn1_sm8_sn4_tm4_tn4", qs_mlx_gemv_impl, bfloat16_t, 1, 1, 8, 4, 4, 4)
+QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_bm1_bn1_sm8_sn4_tm1_tn4", qs_mlx_gemv_impl, bfloat16_t, 1, 1, 8, 4, 1, 4)
+QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_bm4_bn1_sm1_sn32_tm4_tn4", qs_mlx_gemv_impl, bfloat16_t, 4, 1, 1, 32, 4, 4)
+QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_bm8_bn1_sm1_sn32_tm4_tn4", qs_mlx_gemv_impl, bfloat16_t, 8, 1, 1, 32, 4, 4)
+QS_OPS_INSTANTIATE("qs_f32_mlx_gemv_bm1_bn8_sm1_sn32_tm4_tn4", qs_mlx_gemv_impl, float, 1, 8, 1, 32, 4, 4)
+QS_OPS_INSTANTIATE("qs_f32_mlx_gemv_bm1_bn8_sm1_sn32_tm1_tn4", qs_mlx_gemv_impl, float, 1, 8, 1, 32, 1, 4)
+QS_OPS_INSTANTIATE("qs_f32_mlx_gemv_bm1_bn1_sm8_sn4_tm4_tn4", qs_mlx_gemv_impl, float, 1, 1, 8, 4, 4, 4)
+QS_OPS_INSTANTIATE("qs_f32_mlx_gemv_bm1_bn1_sm8_sn4_tm1_tn4", qs_mlx_gemv_impl, float, 1, 1, 8, 4, 1, 4)
+QS_OPS_INSTANTIATE("qs_f32_mlx_gemv_bm4_bn1_sm1_sn32_tm4_tn4", qs_mlx_gemv_impl, float, 4, 1, 1, 32, 4, 4)
+QS_OPS_INSTANTIATE("qs_f32_mlx_gemv_bm8_bn1_sm1_sn32_tm4_tn4", qs_mlx_gemv_impl, float, 8, 1, 1, 32, 4, 4)
+QS_OPS_INSTANTIATE("qs_f16_mlx_gemv_bm1_bn8_sm1_sn32_tm4_tn4", qs_mlx_gemv_impl, float16_t, 1, 8, 1, 32, 4, 4)
+QS_OPS_INSTANTIATE("qs_f16_mlx_gemv_bm1_bn8_sm1_sn32_tm1_tn4", qs_mlx_gemv_impl, float16_t, 1, 8, 1, 32, 1, 4)
+QS_OPS_INSTANTIATE("qs_f16_mlx_gemv_bm1_bn1_sm8_sn4_tm4_tn4", qs_mlx_gemv_impl, float16_t, 1, 1, 8, 4, 4, 4)
+QS_OPS_INSTANTIATE("qs_f16_mlx_gemv_bm1_bn1_sm8_sn4_tm1_tn4", qs_mlx_gemv_impl, float16_t, 1, 1, 8, 4, 1, 4)
+QS_OPS_INSTANTIATE("qs_f16_mlx_gemv_bm4_bn1_sm1_sn32_tm4_tn4", qs_mlx_gemv_impl, float16_t, 4, 1, 1, 32, 4, 4)
+QS_OPS_INSTANTIATE("qs_f16_mlx_gemv_bm8_bn1_sm1_sn32_tm4_tn4", qs_mlx_gemv_impl, float16_t, 8, 1, 1, 32, 4, 4)
 
-// Exact port of Stock MLX `GEMVTKernel` (`kernels/gemv.h:254-436`), with uniform TG barrier.
-template <int BM, int BN, int SM, int SN, int TM, int TN>
-[[kernel, max_total_threads_per_threadgroup(BM * BN * 32)]] void qs_bf16_mlx_gemv_t_impl(
-    const device bfloat16_t* mat    [[buffer(0)]],
-    const device bfloat16_t* in_vec [[buffer(1)]],
-    device bfloat16_t* out_vec      [[buffer(2)]],
-    constant QsMlxGemvParams& p     [[buffer(3)]],
-    uint3 tid                       [[threadgroup_position_in_grid]],
-    uint simd_gid                   [[simdgroup_index_in_threadgroup]],
-    uint simd_lid                   [[thread_index_in_simdgroup]]) {
+// Exact port of Stock MLX `GEMVTKernel` (`kernels/gemv.h:254-436`), with uniform TG barrier and optional axpby.
+template <typename T, int BM, int BN, int SM, int SN, int TM, int TN>
+[[kernel, max_total_threads_per_threadgroup(BM * BN * 32)]] void qs_mlx_gemv_t_impl(
+    const device T* mat    [[buffer(0)]],
+    const device T* in_vec [[buffer(1)]],
+    device T* out_vec      [[buffer(2)]],
+    constant QsMlxGemvParams& p [[buffer(3)]],
+    const device T* bias   [[buffer(4)]],
+    uint3 tid              [[threadgroup_position_in_grid]],
+    uint simd_gid          [[simdgroup_index_in_threadgroup]],
+    uint simd_lid          [[thread_index_in_simdgroup]]) {
     constexpr int threadsM = BM * SM;
     constexpr int threadsN = BN * SN;
     constexpr int blockM = threadsM * TM;
     constexpr int blockN = threadsN * TN;
     constexpr short tgp_mem_size = BM > 1 ? short(BM * (blockN + TN)) : short(1);
+    constexpr ulong al_mask = ulong(sizeof(vec<T, 4>) - 1);
 
     threadgroup float tgp_memory[tgp_mem_size];
 
     in_vec += int64_t(tid.z) * p.vec_batch_stride;
     mat += int64_t(tid.z) * p.mat_batch_stride;
     out_vec += int64_t(tid.z) * p.out_batch_stride;
+    bias += int64_t(tid.z) * p.c_batch_stride;
 
     float result[TN];
     #pragma clang loop unroll(full)
@@ -661,35 +694,35 @@ template <int BM, int BN, int SM, int SN, int TM, int TN>
         out_col = (out_col + TN < p.out_vec_size) ? out_col : (p.out_vec_size - TN);
 
         if constexpr (TM == 4 && TN == 4) {
-            const bool x_al8 = ((reinterpret_cast<ulong>(in_vec) & 7ul) == 0ul);
-            const bool m_al8 = ((reinterpret_cast<ulong>(mat + out_col) & 7ul) == 0ul) && ((p.mat_ld & 3) == 0);
-            if (x_al8 && m_al8) {
+            const bool x_al = ((reinterpret_cast<ulong>(in_vec) & al_mask) == 0ul);
+            const bool m_al = ((reinterpret_cast<ulong>(mat + out_col) & al_mask) == 0ul) && ((p.mat_ld & 3) == 0);
+            if (x_al && m_al) {
                 for (int i = 0; i < n_iter; ++i) {
-                    const vec<bfloat16_t, 4> xv = as_type<vec<bfloat16_t, 4>>(*(const device ushort4*)(in_vec + bm));
+                    const vec<T, 4> xv = *reinterpret_cast<const device vec<T, 4>*>(in_vec + bm);
                     const float vc0 = float(xv[0]);
                     const float vc1 = float(xv[1]);
                     const float vc2 = float(xv[2]);
                     const float vc3 = float(xv[3]);
-                    const device bfloat16_t* mp = mat + size_t(bm) * size_t(p.mat_ld) + size_t(out_col);
-                    const vec<bfloat16_t, 4> w0 = as_type<vec<bfloat16_t, 4>>(*(const device ushort4*)mp);
+                    const device T* mp = mat + size_t(bm) * size_t(p.mat_ld) + size_t(out_col);
+                    const vec<T, 4> w0 = *reinterpret_cast<const device vec<T, 4>*>(mp);
                     result[0] += vc0 * float(w0[0]);
                     result[1] += vc0 * float(w0[1]);
                     result[2] += vc0 * float(w0[2]);
                     result[3] += vc0 * float(w0[3]);
                     mp += size_t(p.mat_ld);
-                    const vec<bfloat16_t, 4> w1 = as_type<vec<bfloat16_t, 4>>(*(const device ushort4*)mp);
+                    const vec<T, 4> w1 = *reinterpret_cast<const device vec<T, 4>*>(mp);
                     result[0] += vc1 * float(w1[0]);
                     result[1] += vc1 * float(w1[1]);
                     result[2] += vc1 * float(w1[2]);
                     result[3] += vc1 * float(w1[3]);
                     mp += size_t(p.mat_ld);
-                    const vec<bfloat16_t, 4> w2 = as_type<vec<bfloat16_t, 4>>(*(const device ushort4*)mp);
+                    const vec<T, 4> w2 = *reinterpret_cast<const device vec<T, 4>*>(mp);
                     result[0] += vc2 * float(w2[0]);
                     result[1] += vc2 * float(w2[1]);
                     result[2] += vc2 * float(w2[2]);
                     result[3] += vc2 * float(w2[3]);
                     mp += size_t(p.mat_ld);
-                    const vec<bfloat16_t, 4> w3 = as_type<vec<bfloat16_t, 4>>(*(const device ushort4*)mp);
+                    const vec<T, 4> w3 = *reinterpret_cast<const device vec<T, 4>*>(mp);
                     result[0] += vc3 * float(w3[0]);
                     result[1] += vc3 * float(w3[1]);
                     result[2] += vc3 * float(w3[2]);
@@ -702,7 +735,7 @@ template <int BM, int BN, int SM, int SN, int TM, int TN>
                     const float v1 = float(in_vec[bm + 1]);
                     const float v2 = float(in_vec[bm + 2]);
                     const float v3 = float(in_vec[bm + 3]);
-                    const device bfloat16_t* mp = mat + size_t(bm) * size_t(p.mat_ld) + size_t(out_col);
+                    const device T* mp = mat + size_t(bm) * size_t(p.mat_ld) + size_t(out_col);
                     result[0] += v0 * float(mp[0]);
                     result[1] += v0 * float(mp[1]);
                     result[2] += v0 * float(mp[2]);
@@ -726,7 +759,7 @@ template <int BM, int BN, int SM, int SN, int TM, int TN>
                 }
             }
         } else {
-            bfloat16_t inter[TN];
+            T inter[TN];
             float v_coeff[TM];
             for (int i = 0; i < n_iter; ++i) {
                 #pragma clang loop unroll(full)
@@ -750,7 +783,7 @@ template <int BM, int BN, int SM, int SN, int TM, int TN>
         }
 
         if (leftover > 0) {
-            bfloat16_t inter[TN];
+            T inter[TN];
             float v_coeff[TM];
             for (int tm = 0; tm < TM && bm + tm < in_size; ++tm) {
                 v_coeff[tm] = float(in_vec[bm + tm]);
@@ -797,16 +830,36 @@ template <int BM, int BN, int SM, int SN, int TM, int TN>
     if (cm == 0 && out_col < p.out_vec_size) {
         #pragma clang loop unroll(full)
         for (int j = 0; j < TN; ++j) {
-            out_vec[out_col + j] = static_cast<bfloat16_t>(result[j]);
+            if (p.do_axpby != 0u) {
+                out_vec[out_col + j] = static_cast<T>(
+                    p.alpha * result[j] +
+                    p.beta * float(bias[int64_t(out_col + j) * int64_t(p.bias_stride)]));
+            } else {
+                out_vec[out_col + j] = static_cast<T>(result[j]);
+            }
         }
     }
 }
 
-QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_t_bm1_bn2_sm8_sn4_tm4_tn1", qs_bf16_mlx_gemv_t_impl, 1, 2, 8, 4, 4, 1)
-QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_t_bm1_bn2_sm8_sn4_tm4_tn4", qs_bf16_mlx_gemv_t_impl, 1, 2, 8, 4, 4, 4)
-QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_t_bm1_bn4_sm8_sn4_tm4_tn4", qs_bf16_mlx_gemv_t_impl, 1, 4, 8, 4, 4, 4)
-QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_t_bm1_bn8_sm8_sn4_tm4_tn4", qs_bf16_mlx_gemv_t_impl, 1, 8, 8, 4, 4, 4)
-QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_t_bm1_bn16_sm8_sn4_tm4_tn4", qs_bf16_mlx_gemv_t_impl, 1, 16, 8, 4, 4, 4)
-QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_t_bm1_bn16_sm4_sn8_tm4_tn4", qs_bf16_mlx_gemv_t_impl, 1, 16, 4, 8, 4, 4)
-QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_t_bm4_bn2_sm8_sn4_tm4_tn4", qs_bf16_mlx_gemv_t_impl, 4, 2, 8, 4, 4, 4)
+QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_t_bm1_bn2_sm8_sn4_tm4_tn1", qs_mlx_gemv_t_impl, bfloat16_t, 1, 2, 8, 4, 4, 1)
+QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_t_bm1_bn2_sm8_sn4_tm4_tn4", qs_mlx_gemv_t_impl, bfloat16_t, 1, 2, 8, 4, 4, 4)
+QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_t_bm1_bn4_sm8_sn4_tm4_tn4", qs_mlx_gemv_t_impl, bfloat16_t, 1, 4, 8, 4, 4, 4)
+QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_t_bm1_bn8_sm8_sn4_tm4_tn4", qs_mlx_gemv_t_impl, bfloat16_t, 1, 8, 8, 4, 4, 4)
+QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_t_bm1_bn16_sm8_sn4_tm4_tn4", qs_mlx_gemv_t_impl, bfloat16_t, 1, 16, 8, 4, 4, 4)
+QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_t_bm1_bn16_sm4_sn8_tm4_tn4", qs_mlx_gemv_t_impl, bfloat16_t, 1, 16, 4, 8, 4, 4)
+QS_OPS_INSTANTIATE("qs_bf16_mlx_gemv_t_bm4_bn2_sm8_sn4_tm4_tn4", qs_mlx_gemv_t_impl, bfloat16_t, 4, 2, 8, 4, 4, 4)
+QS_OPS_INSTANTIATE("qs_f32_mlx_gemv_t_bm1_bn2_sm8_sn4_tm4_tn1", qs_mlx_gemv_t_impl, float, 1, 2, 8, 4, 4, 1)
+QS_OPS_INSTANTIATE("qs_f32_mlx_gemv_t_bm1_bn2_sm8_sn4_tm4_tn4", qs_mlx_gemv_t_impl, float, 1, 2, 8, 4, 4, 4)
+QS_OPS_INSTANTIATE("qs_f32_mlx_gemv_t_bm1_bn4_sm8_sn4_tm4_tn4", qs_mlx_gemv_t_impl, float, 1, 4, 8, 4, 4, 4)
+QS_OPS_INSTANTIATE("qs_f32_mlx_gemv_t_bm1_bn8_sm8_sn4_tm4_tn4", qs_mlx_gemv_t_impl, float, 1, 8, 8, 4, 4, 4)
+QS_OPS_INSTANTIATE("qs_f32_mlx_gemv_t_bm1_bn16_sm8_sn4_tm4_tn4", qs_mlx_gemv_t_impl, float, 1, 16, 8, 4, 4, 4)
+QS_OPS_INSTANTIATE("qs_f32_mlx_gemv_t_bm1_bn16_sm4_sn8_tm4_tn4", qs_mlx_gemv_t_impl, float, 1, 16, 4, 8, 4, 4)
+QS_OPS_INSTANTIATE("qs_f32_mlx_gemv_t_bm4_bn2_sm8_sn4_tm4_tn4", qs_mlx_gemv_t_impl, float, 4, 2, 8, 4, 4, 4)
+QS_OPS_INSTANTIATE("qs_f16_mlx_gemv_t_bm1_bn2_sm8_sn4_tm4_tn1", qs_mlx_gemv_t_impl, float16_t, 1, 2, 8, 4, 4, 1)
+QS_OPS_INSTANTIATE("qs_f16_mlx_gemv_t_bm1_bn2_sm8_sn4_tm4_tn4", qs_mlx_gemv_t_impl, float16_t, 1, 2, 8, 4, 4, 4)
+QS_OPS_INSTANTIATE("qs_f16_mlx_gemv_t_bm1_bn4_sm8_sn4_tm4_tn4", qs_mlx_gemv_t_impl, float16_t, 1, 4, 8, 4, 4, 4)
+QS_OPS_INSTANTIATE("qs_f16_mlx_gemv_t_bm1_bn8_sm8_sn4_tm4_tn4", qs_mlx_gemv_t_impl, float16_t, 1, 8, 8, 4, 4, 4)
+QS_OPS_INSTANTIATE("qs_f16_mlx_gemv_t_bm1_bn16_sm8_sn4_tm4_tn4", qs_mlx_gemv_t_impl, float16_t, 1, 16, 8, 4, 4, 4)
+QS_OPS_INSTANTIATE("qs_f16_mlx_gemv_t_bm1_bn16_sm4_sn8_tm4_tn4", qs_mlx_gemv_t_impl, float16_t, 1, 16, 4, 8, 4, 4)
+QS_OPS_INSTANTIATE("qs_f16_mlx_gemv_t_bm4_bn2_sm8_sn4_tm4_tn4", qs_mlx_gemv_t_impl, float16_t, 4, 2, 8, 4, 4, 4)
 

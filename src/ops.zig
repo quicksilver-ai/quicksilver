@@ -73,18 +73,24 @@ const QsMlxGemvParams = extern struct {
     in_vec_size: i32,
     out_vec_size: i32,
     mat_ld: i32,
-    _pad: i32 = 0,
+    bias_stride: i32 = 1,
     vec_batch_stride: i64 = 0,
     mat_batch_stride: i64 = 0,
     out_batch_stride: i64 = 0,
+    c_batch_stride: i64 = 0,
+    alpha: f32 = 1.0,
+    beta: f32 = 0.0,
+    do_axpby: u32 = 0,
+    _pad: u32 = 0,
 };
 
 comptime {
     if (@sizeOf(QsMlxDotParams) != 8) @compileError("QsMlxDotParams ABI size mismatch");
     if (@sizeOf(QsMlxGemvWideParams) != 48) @compileError("QsMlxGemvWideParams ABI size mismatch");
     if (@offsetOf(QsMlxGemvWideParams, "vec_batch_stride") != 24) @compileError("QsMlxGemvWideParams alignment mismatch");
-    if (@sizeOf(QsMlxGemvParams) != 40) @compileError("QsMlxGemvParams ABI size mismatch");
+    if (@sizeOf(QsMlxGemvParams) != 64) @compileError("QsMlxGemvParams ABI size mismatch");
     if (@offsetOf(QsMlxGemvParams, "vec_batch_stride") != 16) @compileError("QsMlxGemvParams alignment mismatch");
+    if (@offsetOf(QsMlxGemvParams, "alpha") != 48) @compileError("QsMlxGemvParams alpha offset mismatch");
 }
 
 const QsSliceCopyParams = extern struct {
@@ -1101,6 +1107,12 @@ pub const BF16_DOT_KERNELS = [_][:0]const u8{
     "qs_bf16_mlx_dot_product_bf16",
 };
 
+pub const MLX_DOT_KERNELS = [_][:0]const u8{
+    "qs_bf16_mlx_dot_product_bf16",
+    "qs_f32_mlx_dot_product_f32",
+    "qs_f16_mlx_dot_product_f16",
+};
+
 pub const BF16_GEMV_WIDE_KERNELS = [_][:0]const u8{
     "qs_bf16_mlx_gemv_wide_nv2_kl32_bf16",
     "qs_bf16_mlx_gemv_wide_nv3_kl32_bf16",
@@ -1128,6 +1140,26 @@ pub const BF16_GEMV_NO_TRANS_KERNELS = [_][:0]const u8{
     "qs_bf16_mlx_gemv_bm4_bn1_sm1_sn32_tm4_tn4",
 };
 
+const F32_GEMV_NO_TRANS_KERNELS = [_][:0]const u8{
+    "qs_f32_mlx_gemv_bm1_bn1_sm8_sn4_tm1_tn4",
+    "qs_f32_mlx_gemv_bm1_bn1_sm8_sn4_tm4_tn4",
+    "qs_f32_mlx_gemv_bm1_bn8_sm1_sn32_tm1_tn4",
+    "qs_f32_mlx_gemv_bm1_bn8_sm1_sn32_tm4_tn4",
+    "qs_f32_mlx_gemv_bm8_bn1_sm1_sn32_tm4_tn4",
+    "qs_f32_mlx_gemv_bm4_bn1_sm1_sn32_tm4_tn4",
+};
+
+const F16_GEMV_NO_TRANS_KERNELS = [_][:0]const u8{
+    "qs_f16_mlx_gemv_bm1_bn1_sm8_sn4_tm1_tn4",
+    "qs_f16_mlx_gemv_bm1_bn1_sm8_sn4_tm4_tn4",
+    "qs_f16_mlx_gemv_bm1_bn8_sm1_sn32_tm1_tn4",
+    "qs_f16_mlx_gemv_bm1_bn8_sm1_sn32_tm4_tn4",
+    "qs_f16_mlx_gemv_bm8_bn1_sm1_sn32_tm4_tn4",
+    "qs_f16_mlx_gemv_bm4_bn1_sm1_sn32_tm4_tn4",
+};
+
+pub const MLX_GEMV_NO_TRANS_KERNELS = BF16_GEMV_NO_TRANS_KERNELS ++ F32_GEMV_NO_TRANS_KERNELS ++ F16_GEMV_NO_TRANS_KERNELS;
+
 pub const BF16_GEMV_TRANS_KERNELS = [_][:0]const u8{
     "qs_bf16_mlx_gemv_t_bm4_bn2_sm8_sn4_tm4_tn4",
     "qs_bf16_mlx_gemv_t_bm1_bn8_sm8_sn4_tm4_tn4",
@@ -1137,6 +1169,28 @@ pub const BF16_GEMV_TRANS_KERNELS = [_][:0]const u8{
     "qs_bf16_mlx_gemv_t_bm1_bn2_sm8_sn4_tm4_tn1",
     "qs_bf16_mlx_gemv_t_bm1_bn2_sm8_sn4_tm4_tn4",
 };
+
+const F32_GEMV_TRANS_KERNELS = [_][:0]const u8{
+    "qs_f32_mlx_gemv_t_bm4_bn2_sm8_sn4_tm4_tn4",
+    "qs_f32_mlx_gemv_t_bm1_bn8_sm8_sn4_tm4_tn4",
+    "qs_f32_mlx_gemv_t_bm1_bn16_sm4_sn8_tm4_tn4",
+    "qs_f32_mlx_gemv_t_bm1_bn16_sm8_sn4_tm4_tn4",
+    "qs_f32_mlx_gemv_t_bm1_bn4_sm8_sn4_tm4_tn4",
+    "qs_f32_mlx_gemv_t_bm1_bn2_sm8_sn4_tm4_tn1",
+    "qs_f32_mlx_gemv_t_bm1_bn2_sm8_sn4_tm4_tn4",
+};
+
+const F16_GEMV_TRANS_KERNELS = [_][:0]const u8{
+    "qs_f16_mlx_gemv_t_bm4_bn2_sm8_sn4_tm4_tn4",
+    "qs_f16_mlx_gemv_t_bm1_bn8_sm8_sn4_tm4_tn4",
+    "qs_f16_mlx_gemv_t_bm1_bn16_sm4_sn8_tm4_tn4",
+    "qs_f16_mlx_gemv_t_bm1_bn16_sm8_sn4_tm4_tn4",
+    "qs_f16_mlx_gemv_t_bm1_bn4_sm8_sn4_tm4_tn4",
+    "qs_f16_mlx_gemv_t_bm1_bn2_sm8_sn4_tm4_tn1",
+    "qs_f16_mlx_gemv_t_bm1_bn2_sm8_sn4_tm4_tn4",
+};
+
+pub const MLX_GEMV_TRANS_KERNELS = BF16_GEMV_TRANS_KERNELS ++ F32_GEMV_TRANS_KERNELS ++ F16_GEMV_TRANS_KERNELS;
 
 pub const BF16_GEMM_NT_ALL_KERNELS = BF16_DOT_KERNELS ++
     BF16_GEMV_WIDE_KERNELS ++
@@ -1228,7 +1282,7 @@ pub const bf16_dot_product_mlx_contract: op_contract.OpContract(
             .role = .buffer_ro,
             .required = true,
             .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16, .float32 }),
             .dtype_as = null,
             .layout = .init(.{ .metal = .row_contiguous }),
             .extent = .at_least,
@@ -1238,8 +1292,8 @@ pub const bf16_dot_product_mlx_contract: op_contract.OpContract(
             .role = .buffer_ro,
             .required = true,
             .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(Bf16DotArg.a),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16, .float32 }),
+            .dtype_as = @backingInt(Bf16DotArg.a),
             .layout = .init(.{ .metal = .row_contiguous }),
             .extent = .at_least,
             .in_place_with = null,
@@ -1248,15 +1302,15 @@ pub const bf16_dot_product_mlx_contract: op_contract.OpContract(
             .role = .buffer_wo,
             .required = true,
             .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(Bf16DotArg.a),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16, .float32 }),
+            .dtype_as = @backingInt(Bf16DotArg.a),
             .layout = .init(.{ .metal = .row_contiguous }),
             .extent = .at_least,
             .in_place_with = null,
         },
     }),
     .kernels = .init(.{
-        .metal = &BF16_DOT_KERNELS,
+        .metal = &MLX_DOT_KERNELS,
     }),
     .dims = bf16DotProductMlxDims,
 };
@@ -1279,7 +1333,13 @@ fn dispatchBf16DotProductMlxMetal(
     caller: MathCaller,
 ) Error!void {
     const ticket = v.ticket();
-    const pso = try getGroupOpsMatmulMlxPso(dev, cache, "qs_bf16_mlx_dot_product_bf16", caller);
+    const fn_name: [:0]const u8 = switch (a.dtype) {
+        .bfloat16 => "qs_bf16_mlx_dot_product_bf16",
+        .float32 => "qs_f32_mlx_dot_product_f32",
+        .float16 => "qs_f16_mlx_dot_product_f16",
+        else => return Error.UnsupportedDType,
+    };
+    const pso = try getGroupOpsMatmulMlxPso(dev, cache, fn_name, caller);
     const params: QsMlxDotParams = .{ .K = @intCast(v.dims.K) };
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(a, 0);
@@ -1287,6 +1347,20 @@ fn dispatchBf16DotProductMlxMetal(
     try enc.setTensor(out, 2);
     try enc.setValue(QsMlxDotParams, &params, 3);
     try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 512, 1, 1 });
+}
+
+/// Exact Stock MLX 0.33.0 dot product (`matmul.cpp:1146-1192`, `dot.h:14-68`)
+/// for `M == 1, N == 1, batch == 1` (`[1, K] @ [K, 1] -> [1, 1]`) across bf16/f16/f32.
+pub fn dotProductMlx(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    a: Tensor,
+    b: Tensor,
+    out: Tensor,
+    K: u32,
+) Error!void {
+    return bf16DotProductMlxWithCaller(dev, cache, enc, a, b, out, K, .native);
 }
 
 /// Exact Stock MLX 0.33.0 BF16 dot product (`matmul.cpp:1146-1192`, `dot.h:14-68`)
@@ -1630,6 +1704,7 @@ pub const Bf16GemvArg = enum(u8) {
     mat = 0,
     vec = 1,
     out = 2,
+    bias = 3,
 };
 
 pub const Bf16GemvRoute = enum(u8) {
@@ -1645,6 +1720,11 @@ pub const Bf16GemvScalars = struct {
     vec_batch_stride: i64,
     mat_batch_stride: i64,
     out_batch_stride: i64,
+    c_batch_stride: i64 = 0,
+    bias_stride: i32 = 1,
+    alpha: f32 = 1.0,
+    beta: f32 = 0.0,
+    do_axpby: bool = false,
     transpose_mat: bool,
 };
 
@@ -1666,7 +1746,7 @@ fn bf16GemvMlxDims(
     if (s.batch == 0 or s.out_vec_size == 0) {
         return .{
             .dims = .{ .batch = s.batch, .in_vec_size = s.in_vec_size, .out_vec_size = s.out_vec_size, .mat_ld = s.mat_ld },
-            .elems = .init(.{ .mat = 0, .vec = 0, .out = 0 }),
+            .elems = .init(.{ .mat = 0, .vec = 0, .out = 0, .bias = 0 }),
         };
     }
     if (s.in_vec_size == 0 or s.mat_ld == 0 or
@@ -1687,6 +1767,20 @@ fn bf16GemvMlxDims(
     try op_contract.checkStridedAccess(vf, s.batch, 1, s.in_vec_size, s.in_vec_size, s.vec_batch_stride);
     try op_contract.checkStridedAccess(of, s.batch, 1, s.out_vec_size, s.out_vec_size, s.out_batch_stride);
 
+    var bias_elems: u64 = 0;
+    if (s.do_axpby) {
+        const bf = facts.get(.bias) orelse return error.InvalidShape;
+        if (s.bias_stride < 0) return error.InvalidShape;
+        const b_span_cols: u32 = if (s.bias_stride == 0) 1 else blk_bs: {
+            const last_off = try op_contract.checkedMulU64(@as(u64, s.out_vec_size - 1), @as(u64, @intCast(s.bias_stride)));
+            const span = last_off + 1;
+            if (span > std.math.maxInt(u32)) return error.InvalidShape;
+            break :blk_bs @intCast(span);
+        };
+        try op_contract.checkStridedAccess(bf, s.batch, 1, b_span_cols, b_span_cols, s.c_batch_stride);
+        bias_elems = b_span_cols;
+    }
+
     return .{
         .dims = .{
             .batch = s.batch,
@@ -1698,6 +1792,7 @@ fn bf16GemvMlxDims(
             .mat = try op_contract.checkedMulU64(mat_rows, mat_cols),
             .vec = s.in_vec_size,
             .out = s.out_vec_size,
+            .bias = bias_elems,
         }),
     };
 }
@@ -1713,7 +1808,7 @@ pub const bf16_gemv_mlx_contract: op_contract.OpContract(
             .role = .buffer_ro,
             .required = true,
             .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16, .float32 }),
             .dtype_as = null,
             .layout = .init(.{ .metal_no_trans = .strided, .metal_trans = .strided }),
             .extent = .at_least,
@@ -1723,8 +1818,8 @@ pub const bf16_gemv_mlx_contract: op_contract.OpContract(
             .role = .buffer_ro,
             .required = true,
             .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(Bf16GemvArg.mat),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16, .float32 }),
+            .dtype_as = @backingInt(Bf16GemvArg.mat),
             .layout = .init(.{ .metal_no_trans = .strided, .metal_trans = .strided }),
             .extent = .at_least,
             .in_place_with = null,
@@ -1733,16 +1828,26 @@ pub const bf16_gemv_mlx_contract: op_contract.OpContract(
             .role = .buffer_wo,
             .required = true,
             .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
-            .dtype_as = @intFromEnum(Bf16GemvArg.mat),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16, .float32 }),
+            .dtype_as = @backingInt(Bf16GemvArg.mat),
+            .layout = .init(.{ .metal_no_trans = .strided, .metal_trans = .strided }),
+            .extent = .at_least,
+            .in_place_with = null,
+        },
+        .bias = .{
+            .role = .buffer_ro,
+            .required = false,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float16, .float32 }),
+            .dtype_as = @backingInt(Bf16GemvArg.mat),
             .layout = .init(.{ .metal_no_trans = .strided, .metal_trans = .strided }),
             .extent = .at_least,
             .in_place_with = null,
         },
     }),
     .kernels = .init(.{
-        .metal_no_trans = &BF16_GEMV_NO_TRANS_KERNELS,
-        .metal_trans = &BF16_GEMV_TRANS_KERNELS,
+        .metal_no_trans = &MLX_GEMV_NO_TRANS_KERNELS,
+        .metal_trans = &MLX_GEMV_TRANS_KERNELS,
     }),
     .dims = bf16GemvMlxDims,
 };
@@ -1761,9 +1866,8 @@ fn dispatchBf16GemvMlxMetal(
     mat: Tensor,
     vec: Tensor,
     out: Tensor,
-    vec_batch_stride: i64,
-    mat_batch_stride: i64,
-    out_batch_stride: i64,
+    bias_opt: ?Tensor,
+    scalars: Bf16GemvScalars,
     v: op_contract.Validated(Bf16GemvRoute, Bf16GemvDims),
     caller: MathCaller,
 ) Error!void {
@@ -1776,7 +1880,7 @@ fn dispatchBf16GemvMlxMetal(
     var bm: u32 = 1;
     var bn: u32 = 1;
     var n_out_per_tgp: u32 = 1;
-    var fn_name: [:0]const u8 = undefined;
+    var k_idx: usize = 0;
 
     switch (v.route) {
         .metal_trans => {
@@ -1790,29 +1894,23 @@ fn dispatchBf16GemvMlxMetal(
             if (few_simdgroups and out_vec_size < 1024) {
                 bm = 4;
                 bn = 2;
-                fn_name = "qs_bf16_mlx_gemv_t_bm4_bn2_sm8_sn4_tm4_tn4";
+                k_idx = 0;
             } else if (few_simdgroups and large_mat) {
                 bm = 1;
                 bn = 8;
-                fn_name = "qs_bf16_mlx_gemv_t_bm1_bn8_sm8_sn4_tm4_tn4";
+                k_idx = 1;
             } else if (out_vec_size >= 2048) {
                 bm = 1;
                 bn = 16;
-                fn_name = if (sn == 8)
-                    "qs_bf16_mlx_gemv_t_bm1_bn16_sm4_sn8_tm4_tn4"
-                else
-                    "qs_bf16_mlx_gemv_t_bm1_bn16_sm8_sn4_tm4_tn4";
+                k_idx = if (sn == 8) 2 else 3;
             } else if (out_vec_size >= 512) {
                 bm = 1;
                 bn = 4;
-                fn_name = "qs_bf16_mlx_gemv_t_bm1_bn4_sm8_sn4_tm4_tn4";
+                k_idx = 4;
             } else {
                 bm = 1;
                 bn = 2;
-                fn_name = if (tn == 1)
-                    "qs_bf16_mlx_gemv_t_bm1_bn2_sm8_sn4_tm4_tn1"
-                else
-                    "qs_bf16_mlx_gemv_t_bm1_bn2_sm8_sn4_tm4_tn4";
+                k_idx = if (tn == 1) 5 else 6;
             }
             n_out_per_tgp = bn * sn * tn;
         },
@@ -1823,34 +1921,43 @@ fn dispatchBf16GemvMlxMetal(
                 bm = 1;
                 bn = 1;
                 sm = 8;
-                fn_name = if (tm == 1)
-                    "qs_bf16_mlx_gemv_bm1_bn1_sm8_sn4_tm1_tn4"
-                else
-                    "qs_bf16_mlx_gemv_bm1_bn1_sm8_sn4_tm4_tn4";
+                k_idx = if (tm == 1) 0 else 1;
             } else if (@as(u64, in_vec_size) >= 16 * @as(u64, out_vec_size)) {
                 bm = 1;
                 bn = 8;
                 sm = 1;
-                fn_name = if (tm == 1)
-                    "qs_bf16_mlx_gemv_bm1_bn8_sm1_sn32_tm1_tn4"
-                else
-                    "qs_bf16_mlx_gemv_bm1_bn8_sm1_sn32_tm4_tn4";
+                k_idx = if (tm == 1) 2 else 3;
             } else if (out_vec_size >= 4096) {
                 bm = 8;
                 bn = 1;
                 sm = 1;
-                fn_name = "qs_bf16_mlx_gemv_bm8_bn1_sm1_sn32_tm4_tn4";
+                k_idx = 4;
             } else {
                 // Reached only when `in_vec_size > 64` and `in_vec_size < 16 * out_vec_size`, so `out_vec_size >= 5` and `tm == 4`.
                 std.debug.assert(tm == 4);
                 bm = 4;
                 bn = 1;
                 sm = 1;
-                fn_name = "qs_bf16_mlx_gemv_bm4_bn1_sm1_sn32_tm4_tn4";
+                k_idx = 5;
             }
             n_out_per_tgp = bm * sm * tm;
         },
     }
+
+    const fn_name: [:0]const u8 = switch (v.route) {
+        .metal_trans => switch (mat.dtype) {
+            .bfloat16 => BF16_GEMV_TRANS_KERNELS[k_idx],
+            .float32 => F32_GEMV_TRANS_KERNELS[k_idx],
+            .float16 => F16_GEMV_TRANS_KERNELS[k_idx],
+            else => return Error.UnsupportedDType,
+        },
+        .metal_no_trans => switch (mat.dtype) {
+            .bfloat16 => BF16_GEMV_NO_TRANS_KERNELS[k_idx],
+            .float32 => F32_GEMV_NO_TRANS_KERNELS[k_idx],
+            .float16 => F16_GEMV_NO_TRANS_KERNELS[k_idx],
+            else => return Error.UnsupportedDType,
+        },
+    };
 
     const ticket = v.ticket();
     const pso = try getGroupOpsMatmulMlxPso(dev, cache, fn_name, caller);
@@ -1858,16 +1965,37 @@ fn dispatchBf16GemvMlxMetal(
         .in_vec_size = @intCast(in_vec_size),
         .out_vec_size = @intCast(out_vec_size),
         .mat_ld = @intCast(mat_ld),
-        .vec_batch_stride = vec_batch_stride,
-        .mat_batch_stride = mat_batch_stride,
-        .out_batch_stride = out_batch_stride,
+        .bias_stride = scalars.bias_stride,
+        .vec_batch_stride = scalars.vec_batch_stride,
+        .mat_batch_stride = scalars.mat_batch_stride,
+        .out_batch_stride = scalars.out_batch_stride,
+        .c_batch_stride = scalars.c_batch_stride,
+        .alpha = scalars.alpha,
+        .beta = scalars.beta,
+        .do_axpby = if (scalars.do_axpby) 1 else 0,
     };
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(mat, 0);
     try enc.setTensorReadOnly(vec, 1);
     try enc.setTensor(out, 2);
     try enc.setValue(QsMlxGemvParams, &params, 3);
+    try enc.setTensorReadOnly(bias_opt orelse vec, 4);
     try enc.launchThreadgroups(ticket, .{ ceilDiv(out_vec_size, n_out_per_tgp), 1, batch }, .{ 32, bn, bm });
+}
+
+/// Exact Stock MLX 0.33.0 `gemv` / `gemv_t` / `gemv_axbpy` (`matmul.cpp:1264-1416`, `gemv.h:29-436`)
+/// across bf16/f16/f32, with optional `alpha * (mat @ vec) + beta * bias`.
+pub fn gemvMlx(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    mat: Tensor,
+    vec: Tensor,
+    out: Tensor,
+    bias_opt: ?Tensor,
+    scalars: Bf16GemvScalars,
+) Error!void {
+    return gemvMlxWithCaller(dev, cache, enc, mat, vec, out, bias_opt, scalars, .native);
 }
 
 /// Exact Stock MLX 0.33.0 BF16 `gemv` / `gemv_t` (`matmul.cpp:1218-1356`, `gemv.h:29-436`)
@@ -1892,6 +2020,41 @@ pub fn bf16GemvMlx(
     return bf16GemvMlxWithCaller(dev, cache, enc, mat, vec, out, batch, in_vec_size, out_vec_size, mat_ld, vec_batch_stride, mat_batch_stride, out_batch_stride, transpose_mat, .native);
 }
 
+fn gemvMlxWithCaller(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    mat: Tensor,
+    vec: Tensor,
+    out: Tensor,
+    bias_opt: ?Tensor,
+    scalars: Bf16GemvScalars,
+    caller: MathCaller,
+) Error!void {
+    const r = try bf16GemvMlxRoute(dev, scalars.transpose_mat);
+    const facts: op_contract.Facts(Bf16GemvArg) = .init(.{
+        .mat = mat.facts(),
+        .vec = vec.facts(),
+        .out = out.facts(),
+        .bias = if (bias_opt) |b| b.facts() else null,
+    });
+    const v = try op_contract.validate(&bf16_gemv_mlx_contract, r, &facts, scalars);
+    switch (v.route) {
+        .metal_no_trans, .metal_trans => try dispatchBf16GemvMlxMetal(
+            dev,
+            cache,
+            enc,
+            mat,
+            vec,
+            out,
+            bias_opt,
+            scalars,
+            v,
+            caller,
+        ),
+    }
+}
+
 fn bf16GemvMlxWithCaller(
     dev: Device,
     cache: *PipelineCache,
@@ -1909,13 +2072,7 @@ fn bf16GemvMlxWithCaller(
     transpose_mat: bool,
     caller: MathCaller,
 ) Error!void {
-    const r = try bf16GemvMlxRoute(dev, transpose_mat);
-    const facts: op_contract.Facts(Bf16GemvArg) = .init(.{
-        .mat = mat.facts(),
-        .vec = vec.facts(),
-        .out = out.facts(),
-    });
-    const scalars: Bf16GemvScalars = .{
+    return gemvMlxWithCaller(dev, cache, enc, mat, vec, out, null, .{
         .batch = batch,
         .in_vec_size = in_vec_size,
         .out_vec_size = out_vec_size,
@@ -1924,23 +2081,7 @@ fn bf16GemvMlxWithCaller(
         .mat_batch_stride = mat_batch_stride,
         .out_batch_stride = out_batch_stride,
         .transpose_mat = transpose_mat,
-    };
-    const v = try op_contract.validate(&bf16_gemv_mlx_contract, r, &facts, scalars);
-    switch (v.route) {
-        .metal_no_trans, .metal_trans => try dispatchBf16GemvMlxMetal(
-            dev,
-            cache,
-            enc,
-            mat,
-            vec,
-            out,
-            vec_batch_stride,
-            mat_batch_stride,
-            out_batch_stride,
-            v,
-            caller,
-        ),
-    }
+    }, caller);
 }
 
 pub const Bf16GemmArg = enum(u8) {
@@ -9464,6 +9605,17 @@ pub const mlx_abi = struct {
     ) Error!void {
         return rmsNormWithCaller(dev, cache, enc, x, weight, out, eps, order, .mlx_abi);
     }
+    pub fn dotProductMlx(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        a: Tensor,
+        b: Tensor,
+        out: Tensor,
+        K: u32,
+    ) Error!void {
+        return bf16DotProductMlxWithCaller(dev, cache, enc, a, b, out, K, .mlx_abi);
+    }
     pub fn bf16DotProductMlx(
         dev: Device,
         cache: *PipelineCache,
@@ -9493,6 +9645,18 @@ pub const mlx_abi = struct {
         out_batch_stride: i64,
     ) Error!void {
         return gemvWideBatchedMlxWithCaller(dev, cache, enc, a, b, out, batch, M, N, K, a_ld, b_ld, a_batch_stride, b_batch_stride, out_batch_stride, .mlx_abi);
+    }
+    pub fn gemvMlx(
+        dev: Device,
+        cache: *PipelineCache,
+        enc: *Encoder,
+        mat: Tensor,
+        vec: Tensor,
+        out: Tensor,
+        bias_opt: ?Tensor,
+        scalars: Bf16GemvScalars,
+    ) Error!void {
+        return gemvMlxWithCaller(dev, cache, enc, mat, vec, out, bias_opt, scalars, .mlx_abi);
     }
     pub fn bf16GemvMlx(
         dev: Device,
