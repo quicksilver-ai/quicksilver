@@ -136,7 +136,7 @@ pub fn detectDeviceClass(dev: Device) DeviceClass {
     return detectDeviceClassFromInfo(dev.info);
 }
 
-/// GPU core count matching MLX `metal::gpu_core_count()` (80 on M5 Ultra / M3 Ultra, 40 on Max, 20 on Pro, 10 on Base).
+/// Core count of a full chip of this class, for a device that does not report its own.
 pub fn gpuCoreCountForClass(dev_class: DeviceClass) u32 {
     return switch (dev_class) {
         .ultra => 80,
@@ -146,8 +146,14 @@ pub fn gpuCoreCountForClass(dev_class: DeviceClass) u32 {
     };
 }
 
+/// MLX `metal::gpu_core_count()`: what the GPU reports, so a binned chip splits K as stock does.
+pub fn gpuCoreCountFromInfo(info: device.DeviceInfo) u32 {
+    if (info.gpu_core_count != 0) return info.gpu_core_count;
+    return gpuCoreCountForClass(detectDeviceClassFromInfo(info));
+}
+
 pub fn gpuCoreCount(dev: Device) u32 {
-    return gpuCoreCountForClass(detectDeviceClass(dev));
+    return gpuCoreCountFromInfo(dev.info);
 }
 
 /// Exact port of MLX `get_qmv_batch_limit(D=K, O=N, d)` (`quantized.cpp:89-147`).
@@ -201,18 +207,22 @@ pub fn qmmIntNaxKPartitionsFor(cores: u32, M: u32, N: u32, K: u32) u32 {
     return split_k;
 }
 
-/// Exact port of MLX `use_qmm_nax_splitk` (`quantized.cpp:1480-1491`) for `group_size=64, bf16`.
-pub fn useQmmNaxSplitKFor(supports_nax: bool, M: u32, N: u32, K: u32) bool {
-    if (!supports_nax or (N % 64) != 0 or (K % 64) != 0) return false;
+/// Exact port of MLX `use_qmm_nax_splitk` (`quantized.cpp:1525-1536`) for bf16.
+pub fn useQmmNaxSplitKForGroup(supports_nax: bool, M: u32, N: u32, K: u32, group_size: u32) bool {
+    if (!supports_nax or (N % 64) != 0 or (K % 64) != 0 or (K % group_size) != 0) return false;
     const bm: u32 = if (M <= 32) 32 else 64;
     const tiles: u64 = (@as(u64, N) / 64) * @as(u64, ceilDiv(M, bm));
-    return (tiles * 2 <= 256) and ((K % 128) == 0);
+    return (tiles * 2 <= 256) and ((K % (2 * @max(64, group_size))) == 0);
 }
 
-/// Exact port of MLX `qmm_nax_k_partitions` (`quantized.cpp:1494-1510`) for `group_size=64`.
-pub fn qmmNaxKPartitionsFor(cores: u32, M: u32, N: u32, K: u32) u32 {
+pub fn useQmmNaxSplitKFor(supports_nax: bool, M: u32, N: u32, K: u32) bool {
+    return useQmmNaxSplitKForGroup(supports_nax, M, N, K, 64);
+}
+
+/// Exact port of MLX `qmm_nax_k_partitions` (`quantized.cpp:1539-1555`).
+pub fn qmmNaxKPartitionsForGroup(cores: u32, M: u32, N: u32, K: u32, group_size: u32) u32 {
     const tiles: u64 = (@as(u64, N) / 64) * @as(u64, ceilDiv(M, 64));
-    const k_align: u32 = 64;
+    const k_align: u32 = @max(64, group_size);
     var max_tgs: u64 = 256;
     if (cores > 0) {
         max_tgs = @min(@as(u64, 256), (6 * @as(u64, cores) * @max(@as(u64, K), 2048)) / 2048);
@@ -226,6 +236,10 @@ pub fn qmmNaxKPartitionsFor(cores: u32, M: u32, N: u32, K: u32) u32 {
         split_k *= 2;
     }
     return split_k;
+}
+
+pub fn qmmNaxKPartitionsFor(cores: u32, M: u32, N: u32, K: u32) u32 {
+    return qmmNaxKPartitionsForGroup(cores, M, N, K, 64);
 }
 
 /// Detailed dispatch planner for `bits in {2, 4}, gs=64` with explicit activation mode.
@@ -713,7 +727,7 @@ fn mlxQmmDimsImpl(
     }
 
     const dev_class = detectDeviceClassFromInfo(s.dev_info);
-    const cores = gpuCoreCountForClass(dev_class);
+    const cores = gpuCoreCountFromInfo(s.dev_info);
     const supports_nax = s.dev_info.supportsNax();
     const x_off = op_contract.byteOffset(xf);
     const w_off = op_contract.byteOffset(wf);
@@ -1002,7 +1016,7 @@ fn dispatchCopyXAligned(
 }
 
 /// Port of MLX `get_block_dims_common(dim0, dim1, 1, 10)` clamped to `max_threads`.
-fn getBlockDims2d(dim0: u32, dim1: u32, max_threads: u32) [3]u32 {
+pub fn getBlockDims2d(dim0: u32, dim1: u32, max_threads: u32) [3]u32 {
     var bx: u32 = 1;
     var by: u32 = 1;
     const limit: u32 = @min(max_threads, 1024);

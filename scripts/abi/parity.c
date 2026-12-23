@@ -1482,8 +1482,11 @@ static mlx_array make_bf16_hashed_shape(const int *dims,int rank,int seed) {
 }
 // Direct packed affine weights/scales/biases (used for large E=256 real-pack shapes without
 // materializing >512 MiB on host, and for b2 where symmetric hashed quantize makes q*s+b exact in bf16).
+// E=0 makes 2-D arrays.
 static void make_packed_affine(int E,int N,int K,int gs,int bits,int seed,
                                mlx_array *pw,mlx_array *sw,mlx_array *bw) {
+    const int skip=E==0, rank=3-skip;
+    if(skip) E=1;
     int kw=(K*bits)/32, kg=K/gs;
     size_t nw=(size_t)E*(size_t)N*(size_t)kw;
     size_t ng=(size_t)E*(size_t)N*(size_t)kg;
@@ -1498,9 +1501,9 @@ static void make_packed_affine(int E,int N,int K,int gs,int bits,int seed,
         sdata[i]=bf16_bits(sv);
         bdata[i]=bf16_bits(bv);
     }
-    *pw=mlx_array_new_data(wdata,(int[]){E,N,kw},3,MLX_UINT32);
-    *sw=mlx_array_new_data(sdata,(int[]){E,N,kg},3,MLX_BFLOAT16);
-    *bw=mlx_array_new_data(bdata,(int[]){E,N,kg},3,MLX_BFLOAT16);
+    *pw=mlx_array_new_data(wdata,(int[]){E,N,kw}+skip,rank,MLX_UINT32);
+    *sw=mlx_array_new_data(sdata,(int[]){E,N,kg}+skip,rank,MLX_BFLOAT16);
+    *bw=mlx_array_new_data(bdata,(int[]){E,N,kg}+skip,rank,MLX_BFLOAT16);
     free(wdata); free(sdata); free(bdata);
 }
 // Sorted/route-boundary bf16 affine gather_qmm cases (#579 slice 3):
@@ -1558,6 +1561,28 @@ static void f_gather_qmm_sorted(const row *r) {
     RUN(mlx_gather_qmm(&y,x,pw,sw,bw,none,idx,true,ogs,obits,"affine",none,sorted,s));
     release(x); release(idx); release(pw); release(sw); release(bw);
 }
+// bf16 affine quantized_matmul: dims = M,K; param = N*1000 + group size; seeds = w,x.
+// skip = elements of x's buffer before its first one, so x is a contiguous view at a byte offset.
+static void qmm_bf16_form(const row *r,int bits,int skip) {
+    int N=r->param/1000, gs=r->param%1000, M=r->dims[0], K=r->dims[1];
+    note_input(r,r->dt);
+    mlx_array x,pw,sw,bw;
+    if(skip==0) x=make_bf16_hashed_shape((int[]){1,M,K},3,r->seeds[1]);
+    else {
+        mlx_array flat=make_bf16_hashed_shape((int[]){M*K+skip},1,r->seeds[1]),view=mlx_array_new();
+        x=mlx_array_new();
+        OK(mlx_slice(&view,flat,(int[]){skip},1,(int[]){M*K+skip},1,(int[]){1},1,s));
+        OK(mlx_reshape(&x,view,(int[]){1,M,K},3,s));
+        release(flat); release(view);
+    }
+    mlx_optional_int ogs={gs,true},ob={bits,true};
+    make_packed_affine(0,N,r->dims[1],gs,bits,r->seeds[0],&pw,&sw,&bw);
+    RUN(mlx_quantized_matmul(&y,x,pw,sw,bw,true,ogs,ob,"affine",s));
+    release(x); release(pw); release(sw); release(bw);
+}
+static void f_qmm_b6(const row *r) { qmm_bf16_form(r,6,0); }
+static void f_qmm_b8(const row *r) { qmm_bf16_form(r,8,0); }
+static void f_qmm_b8_offset(const row *r) { qmm_bf16_form(r,8,1); }
 static void f_dequantize(const row *r) {
     mlx_array packed,scales,biases;
     quantize(r,&packed,&scales,&biases);

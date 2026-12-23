@@ -12430,11 +12430,56 @@ pub fn mlx_quantized_matmul(
             }
             break :blk_qmm encodeOpAlloc1(&.{ x_bf, wb, s_bf, b_bf }, out_spec, RunnerQ2.run, .{ x_bf_t, wb_t, s_bf_t, b_bf_t }) catch return -1;
         }
-    } else QuantKernel.qmmGeneric(qd, x_bf, wb, s_bf, b_bf, out_spec) catch return -1;
+    } else (qmmStock(qd, transpose, x_bf, wb, s_bf, b_bf, out_spec) catch return -1) orelse
+        (QuantKernel.qmmGeneric(qd, x_bf, wb, s_bf, b_bf, out_spec) catch return -1);
     defer out.release();
 
     assignRetained(res, out);
     return 0;
+}
+
+/// quantized_matmul through stock's NAX matrix kernels; null when `stock_route.routeQmm` picks
+/// another route. Inputs are row contiguous.
+fn qmmStock(qd: QuantDims, transpose: bool, xb: *ArrayBox, wb: *ArrayBox, sb: *ArrayBox, bb: *ArrayBox, spec: OutputSpec) ext.Error!?*ArrayBox {
+    const dev = (try getRuntime()).ctx.dev;
+    const dtype = stock_route.FloatDType.fromDType(spec.dt) orelse return null;
+    const plan = switch (stock_route.routeQmm(.{
+        .mode = .affine,
+        .dtype = dtype,
+        .bits = qd.bits,
+        .group_size = qd.group_size,
+        .transpose = transpose,
+        .m = qd.x_rows,
+        .n = qd.n_len,
+        .k = qd.k_len,
+        .x_offset = (try xb.gpuTensor()).byteOffset(),
+        .w_offset = (try wb.gpuTensor()).byteOffset(),
+        .supports_nax = dev.info.supportsNax(),
+        .arch_gen = root.capability.archGen(dev.info.observation),
+        .arch_size = root.capability.archSuffix(dev.info.observation),
+        .gpu_cores = root.mlx_nax_qmm.gpuCoreCount(dev),
+    })) {
+        .stock => |p| p,
+        .legacy_fallback => return null,
+    };
+    const x_in = if (plan.copy_x) try copyBoxContiguous(xb) else blk: {
+        xb.retain();
+        break :blk xb;
+    };
+    defer x_in.release();
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, pl: stock_route.QmmPlan, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, m_: u32, n_: i32, k_: i32) ext.Error!void {
+            const partials: ?ext.Tensor = if (outs.len == 2) outs[0].outputTensor() else null;
+            return stock_route.encodeQmm(ctx, enc, pl, xt, wt, st, bt, partials, outs[outs.len - 1].outputTensor(), m_, n_, k_);
+        }
+    };
+    const args = .{ plan, try x_in.gpuTensor(), try wb.gpuTensor(), try sb.gpuTensor(), try bb.gpuTensor(), qd.x_rows, qd.n_dim, qd.k_dim };
+    const partial_bytes = try plan.scratchBytes(qd.x_rows, qd.n_len);
+    if (partial_bytes == 0) return try encodeOpAlloc1(&.{ x_in, wb, sb, bb }, spec, Runner.run, args);
+    const partial_dims = [_]i32{std.math.cast(i32, partial_bytes / @sizeOf(f32)) orelse return ext.Error.InvalidShape};
+    const outs = try encodeOpAllocN(2, &.{ x_in, wb, sb, bb }, .{ .{ .dims = &partial_dims, .dt = .float32 }, spec }, Runner.run, args);
+    outs[0].release();
+    return outs[1];
 }
 
 fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array, alpha: f32, beta: f32) c_int {
