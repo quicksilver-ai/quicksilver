@@ -21,6 +21,14 @@ const root = @import("../root.zig");
 
 pub const QuantMode = enum {
     affine,
+    mxfp8,
+
+    pub fn prefix(self: QuantMode) []const u8 {
+        return switch (self) {
+            .affine => "affine",
+            .mxfp8 => "mxfp8",
+        };
+    }
 };
 
 pub const FloatDType = enum {
@@ -114,6 +122,7 @@ pub const KernelName = struct {
 };
 
 pub const RhsPlan = struct {
+    mode: QuantMode,
     unit: metal_units.UnitId,
     offsets_unit: metal_units.UnitId,
     math_mode: root.MathMode,
@@ -149,6 +158,7 @@ pub const RhsPlan = struct {
 };
 
 pub const GatherQmvPlan = struct {
+    mode: QuantMode,
     unit: metal_units.UnitId,
     math_mode: root.MathMode,
     bits: u32,
@@ -170,21 +180,21 @@ pub const GatherQmmRoute = union(enum) {
     legacy_fallback,
 };
 
-/// Implementation-table lookup keyed on `(mode, dtype, bits)` for bf16 affine `gather_qmm` routes
+/// Implementation-table lookup keyed on `(mode, dtype, bits)` for bf16 `gather_qmm` routes
 /// (`gather_qmm_rhs{,_nax}` and `gather_qmv{,_fast}`).
 /// Returns true iff the vendored stock MLX 0.33.0 units (`packages/groups/gather/`) instantiate
 /// this `(mode, dtype, bits, group_size, transpose)` specialization.
-fn tableHasGatherAffine(key: GatherQmmKey, group_size: i32, transpose: bool) bool {
+fn tableHasGather(key: GatherQmmKey, group_size: i32, transpose: bool) bool {
     if (!transpose) return false;
-    if (group_size != 32 and group_size != 64 and group_size != 128) return false;
     return switch (key.mode) {
-        .affine => switch (key.dtype) {
+        .affine => (group_size == 32 or group_size == 64 or group_size == 128) and switch (key.dtype) {
             .bfloat16 => switch (key.bits) {
                 2, 3, 4, 5, 6, 8 => true,
                 else => false,
             },
             .float16, .float32 => false,
         },
+        .mxfp8 => group_size == 32 and key.dtype == .bfloat16 and key.bits == 8,
     };
 }
 
@@ -212,7 +222,7 @@ pub fn routeGatherQmm(call: GatherQmmCall) GatherQmmRoute {
         .dtype = call.dtype,
         .bits = call.bits,
     };
-    if (!tableHasGatherAffine(key, call.group_size, call.transpose)) {
+    if (!tableHasGather(key, call.group_size, call.transpose)) {
         return .legacy_fallback;
     }
 
@@ -230,7 +240,8 @@ pub fn routeGatherQmm(call: GatherQmmCall) GatherQmmRoute {
             const wn: i32 = 2;
             const align_n = @rem(call.n, bn) == 0;
             const align_k = @rem(call.k, bk) == 0;
-            const name = KernelName.print("affine_gather_qmm_rhs_nax_{s}_gs_{d}_b_{d}_hgs_0_t_{d}_bm_{d}_bn_{d}", .{
+            const name = KernelName.print("{s}_gather_qmm_rhs_nax_{s}_gs_{d}_b_{d}_hgs_0_t_{d}_bm_{d}_bn_{d}", .{
+                call.mode.prefix(),
                 call.dtype.typeString(),
                 call.group_size,
                 call.bits,
@@ -239,7 +250,11 @@ pub fn routeGatherQmm(call: GatherQmmCall) GatherQmmRoute {
                 bn,
             });
             return .{ .rhs = .{
-                .unit = .kg_gather_quantized_nax,
+                .mode = call.mode,
+                .unit = switch (call.mode) {
+                    .affine => .kg_gather_quantized_nax,
+                    .mxfp8 => .kg_gather_fp_quantized_nax,
+                },
                 .offsets_unit = .kg_gather_offsets,
                 .math_mode = .mlx_safe,
                 .use_nax = true,
@@ -254,7 +269,7 @@ pub fn routeGatherQmm(call: GatherQmmCall) GatherQmmRoute {
             } };
         }
 
-        // quantized.cpp:2324-2351: non-NAX affine_gather_qmm_rhs
+        // quantized.cpp:2324-2351: non-NAX {affine,mxfp8}_gather_qmm_rhs
         const bm: i32 = 16;
         const bn: i32 = 32;
         const bk: i32 = 32;
@@ -262,14 +277,19 @@ pub fn routeGatherQmm(call: GatherQmmCall) GatherQmmRoute {
         const wn: i32 = 2;
         const align_n = @rem(call.n, bn) == 0;
         const align_k = @rem(call.k, bk) == 0;
-        const name = KernelName.print("affine_gather_qmm_rhs_{s}_gs_{d}_b_{d}_hgs_0_t_{d}", .{
+        const name = KernelName.print("{s}_gather_qmm_rhs_{s}_gs_{d}_b_{d}_hgs_0_t_{d}", .{
+            call.mode.prefix(),
             call.dtype.typeString(),
             call.group_size,
             call.bits,
             @intFromBool(call.transpose),
         });
         return .{ .rhs = .{
-            .unit = .kg_gather_quantized,
+            .mode = call.mode,
+            .unit = switch (call.mode) {
+                .affine => .kg_gather_quantized,
+                .mxfp8 => .kg_gather_fp_quantized,
+            },
             .offsets_unit = .kg_gather_offsets,
             .math_mode = .mlx_safe,
             .use_nax = false,
@@ -287,14 +307,19 @@ pub fn routeGatherQmm(call: GatherQmmCall) GatherQmmRoute {
     // quantized.cpp:2798-2815, 1994-2013: gather_qmv (Metal 3.2, both NAX and non-NAX)
     const k_align: i32 = @intCast(qmvFastKAlignment(@intCast(call.bits)));
     const fast = (@rem(call.n, 8) == 0) and (@rem(call.k, k_align) == 0);
-    const name = KernelName.print("affine_gather_qmv{s}_{s}_gs_{d}_b_{d}_hgs_0", .{
+    const name = KernelName.print("{s}_gather_qmv{s}_{s}_gs_{d}_b_{d}_hgs_0", .{
+        call.mode.prefix(),
         if (fast) "_fast" else "",
         call.dtype.typeString(),
         call.group_size,
         call.bits,
     });
     return .{ .qmv = .{
-        .unit = .kg_gather_quantized,
+        .mode = call.mode,
+        .unit = switch (call.mode) {
+            .affine => .kg_gather_quantized,
+            .mxfp8 => .kg_gather_fp_quantized,
+        },
         .math_mode = .mlx_safe,
         .bits = @intCast(call.bits),
         .group_size = @intCast(call.group_size),
@@ -361,8 +386,17 @@ const gather_offsets_contract: op_contract.OpContract(
 };
 
 const GatherRhsArg = enum { x, w, scales, biases, offsets, y_out };
-const GatherRhsRoute = enum { rhs_nax_bf16, rhs_bf16 };
-const GatherRhsDims = struct { m_rows: u32, n: u32, k: u32, e: u32 };
+const GatherRhsRoute = enum { rhs_nax_bf16, rhs_bf16, rhs_nax_bf16_mxfp8, rhs_bf16_mxfp8 };
+const GatherRhsDims = struct { m_rows: u32, n: u32, k: u32, e: u32, mode: QuantMode };
+
+const RHS_NAX_BF16_MXFP8_KERNELS = [_][:0]const u8{
+    "mxfp8_gather_qmm_rhs_nax_bfloat16_t_gs_32_b_8_hgs_0_t_1_bm_32_bn_64",
+    "mxfp8_gather_qmm_rhs_nax_bfloat16_t_gs_32_b_8_hgs_0_t_1_bm_64_bn_64",
+};
+
+const RHS_BF16_MXFP8_KERNELS = [_][:0]const u8{
+    "mxfp8_gather_qmm_rhs_bfloat16_t_gs_32_b_8_hgs_0_t_1",
+};
 
 const RHS_NAX_BF16_KERNELS: [36][:0]const u8 = blk: {
     const group_sizes = [_]i32{ 32, 64, 128 };
@@ -406,13 +440,26 @@ fn gatherRhsDims(
     extra: GatherRhsDims,
 ) op_contract.Error!op_contract.Need(GatherRhsArg, GatherRhsDims) {
     if (extra.m_rows == 0 or extra.n == 0 or extra.k == 0 or extra.e == 0) return error.InvalidShape;
+    const sc = facts.get(.scales).?;
+    const want_sc_dt: ext.DType = switch (extra.mode) {
+        .affine => .bfloat16,
+        .mxfp8 => .uint8,
+    };
+    if (sc.dtype != want_sc_dt) return error.InvalidDType;
+    const biases_elems: u64 = switch (extra.mode) {
+        .affine => try op_contract.checkedElemCount(facts.get(.biases) orelse return error.InvalidShape),
+        .mxfp8 => blk: {
+            if (facts.get(.biases) != null) return error.InvalidShape;
+            break :blk 0;
+        },
+    };
     return .{
         .dims = extra,
         .elems = .init(.{
             .x = try op_contract.checkedElemCount(facts.get(.x).?),
             .w = try op_contract.checkedElemCount(facts.get(.w).?),
-            .scales = try op_contract.checkedElemCount(facts.get(.scales).?),
-            .biases = try op_contract.checkedElemCount(facts.get(.biases).?),
+            .scales = try op_contract.checkedElemCount(sc),
+            .biases = biases_elems,
             .offsets = extra.e,
             .y_out = try op_contract.checkedMulU64(extra.m_rows, extra.n),
         }),
@@ -432,7 +479,12 @@ const gather_rhs_contract: op_contract.OpContract(
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
             .dtype_as = null,
-            .layout = .init(.{ .rhs_nax_bf16 = .row_contiguous, .rhs_bf16 = .row_contiguous }),
+            .layout = .init(.{
+                .rhs_nax_bf16 = .row_contiguous,
+                .rhs_bf16 = .row_contiguous,
+                .rhs_nax_bf16_mxfp8 = .row_contiguous,
+                .rhs_bf16_mxfp8 = .row_contiguous,
+            }),
             .extent = .exact,
             .in_place_with = null,
         },
@@ -442,7 +494,12 @@ const gather_rhs_contract: op_contract.OpContract(
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.uint32),
             .dtype_as = null,
-            .layout = .init(.{ .rhs_nax_bf16 = .row_contiguous, .rhs_bf16 = .row_contiguous }),
+            .layout = .init(.{
+                .rhs_nax_bf16 = .row_contiguous,
+                .rhs_bf16 = .row_contiguous,
+                .rhs_nax_bf16_mxfp8 = .row_contiguous,
+                .rhs_bf16_mxfp8 = .row_contiguous,
+            }),
             .extent = .exact,
             .in_place_with = null,
         },
@@ -450,19 +507,29 @@ const gather_rhs_contract: op_contract.OpContract(
             .role = .buffer_ro,
             .required = true,
             .rank = op_contract.Rank.any,
-            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .uint8 }),
             .dtype_as = null,
-            .layout = .init(.{ .rhs_nax_bf16 = .row_contiguous, .rhs_bf16 = .row_contiguous }),
+            .layout = .init(.{
+                .rhs_nax_bf16 = .row_contiguous,
+                .rhs_bf16 = .row_contiguous,
+                .rhs_nax_bf16_mxfp8 = .row_contiguous,
+                .rhs_bf16_mxfp8 = .row_contiguous,
+            }),
             .extent = .exact,
             .in_place_with = null,
         },
         .biases = .{
             .role = .buffer_ro,
-            .required = true,
+            .required = false,
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
             .dtype_as = null,
-            .layout = .init(.{ .rhs_nax_bf16 = .row_contiguous, .rhs_bf16 = .row_contiguous }),
+            .layout = .init(.{
+                .rhs_nax_bf16 = .row_contiguous,
+                .rhs_bf16 = .row_contiguous,
+                .rhs_nax_bf16_mxfp8 = .row_contiguous,
+                .rhs_bf16_mxfp8 = .row_contiguous,
+            }),
             .extent = .exact,
             .in_place_with = null,
         },
@@ -472,7 +539,12 @@ const gather_rhs_contract: op_contract.OpContract(
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.int32),
             .dtype_as = null,
-            .layout = .init(.{ .rhs_nax_bf16 = .row_contiguous, .rhs_bf16 = .row_contiguous }),
+            .layout = .init(.{
+                .rhs_nax_bf16 = .row_contiguous,
+                .rhs_bf16 = .row_contiguous,
+                .rhs_nax_bf16_mxfp8 = .row_contiguous,
+                .rhs_bf16_mxfp8 = .row_contiguous,
+            }),
             .extent = .exact,
             .in_place_with = null,
         },
@@ -482,7 +554,12 @@ const gather_rhs_contract: op_contract.OpContract(
             .rank = op_contract.Rank.any,
             .dtypes = op_contract.DTypeSet.only(.bfloat16),
             .dtype_as = null,
-            .layout = .init(.{ .rhs_nax_bf16 = .row_contiguous, .rhs_bf16 = .row_contiguous }),
+            .layout = .init(.{
+                .rhs_nax_bf16 = .row_contiguous,
+                .rhs_bf16 = .row_contiguous,
+                .rhs_nax_bf16_mxfp8 = .row_contiguous,
+                .rhs_bf16_mxfp8 = .row_contiguous,
+            }),
             .extent = .exact,
             .in_place_with = null,
         },
@@ -490,12 +567,14 @@ const gather_rhs_contract: op_contract.OpContract(
     .kernels = .init(.{
         .rhs_nax_bf16 = &RHS_NAX_BF16_KERNELS,
         .rhs_bf16 = &RHS_BF16_KERNELS,
+        .rhs_nax_bf16_mxfp8 = &RHS_NAX_BF16_MXFP8_KERNELS,
+        .rhs_bf16_mxfp8 = &RHS_BF16_MXFP8_KERNELS,
     }),
     .dims = gatherRhsDims,
 };
 
-/// Encodes `gather_mm_offsets` (`matmul.cpp:2335-2355`) followed by `affine_gather_qmm_rhs_nax`
-/// (NAX, `quantized.cpp:2211-2253`) or `affine_gather_qmm_rhs` (non-NAX, `quantized.cpp:2371-2413`)
+/// Encodes `gather_mm_offsets` (`matmul.cpp:2335-2355`) followed by `{affine,mxfp8}_gather_qmm_rhs_nax`
+/// (NAX, `quantized.cpp:2211-2253`) or `{affine,mxfp8}_gather_qmm_rhs` (non-NAX, `quantized.cpp:2371-2413`)
 /// compiled through the `#928` function-constant specialization slot.
 pub fn encodeGatherQmmRhs(
     ctx: *root.Context,
@@ -504,7 +583,7 @@ pub fn encodeGatherQmmRhs(
     x: ext.Tensor,
     w: ext.Tensor,
     scales: ext.Tensor,
-    biases: ext.Tensor,
+    biases_opt: ?ext.Tensor,
     rhs_indices_u32: ext.Tensor,
     offsets_i32: ext.Tensor,
     y_out: ext.Tensor,
@@ -525,12 +604,15 @@ pub fn encodeGatherQmmRhs(
         .m_rows = @intCast(m_rows),
         .e = @intCast(e),
     });
-    const rhs_route: GatherRhsRoute = if (plan.use_nax) .rhs_nax_bf16 else .rhs_bf16;
+    const rhs_route: GatherRhsRoute = switch (plan.mode) {
+        .affine => if (plan.use_nax) .rhs_nax_bf16 else .rhs_bf16,
+        .mxfp8 => if (plan.use_nax) .rhs_nax_bf16_mxfp8 else .rhs_bf16_mxfp8,
+    };
     const rhs_facts: op_contract.Facts(GatherRhsArg) = .init(.{
         .x = x.facts(),
         .w = w.facts(),
         .scales = scales.facts(),
-        .biases = biases.facts(),
+        .biases = if (biases_opt) |b| b.facts() else null,
         .offsets = offsets_i32.facts(),
         .y_out = y_out.facts(),
     });
@@ -539,6 +621,7 @@ pub fn encodeGatherQmmRhs(
         .n = @intCast(n),
         .k = @intCast(k),
         .e = @intCast(e),
+        .mode = plan.mode,
     });
     const offsets_pso = try ctx.pipelines.getOrCompileStaticFc(
         ctx.dev,
@@ -569,13 +652,15 @@ pub fn encodeGatherQmmRhs(
 
     enc.memoryBarrierBuffers();
 
-    // Pass 2: affine_gather_qmm_rhs_nax (NAX) or affine_gather_qmm_rhs (non-NAX)
+    // Pass 2: {affine,mxfp8}_gather_qmm_rhs_nax (NAX) or {affine,mxfp8}_gather_qmm_rhs (non-NAX)
     const rhs_ticket = rhs_v.ticket();
     try enc.bindPipeline(rhs_ticket, rhs_pso);
     try enc.setTensorReadOnly(x, 0);
     try enc.setTensorReadOnly(w, 1);
     try enc.setTensorReadOnly(scales, 2);
-    try enc.setTensorReadOnly(biases, 3);
+    if (biases_opt) |biases| {
+        try enc.setTensorReadOnly(biases, 3);
+    }
     try enc.setTensorReadOnly(offsets_i32, 4);
     try enc.setTensor(y_out, 5);
     try enc.setValue(i32, &m_rows, 6);
@@ -590,8 +675,13 @@ pub fn encodeGatherQmmRhs(
 }
 
 const GatherQmvArg = enum { w, scales, biases, x, lhs_indices, rhs_indices, y_out };
-const GatherQmvRoute = enum { qmv_bf16 };
-const GatherQmvDims = struct { x_rows: u32, m: u32, b: u32, e: u32, n: u32, k: u32, bits: u32, group_size: u32 };
+const GatherQmvRoute = enum { qmv_bf16, qmv_bf16_mxfp8 };
+const GatherQmvDims = struct { x_rows: u32, m: u32, b: u32, e: u32, n: u32, k: u32, bits: u32, group_size: u32, mode: QuantMode };
+
+const GATHER_QMV_BF16_MXFP8_KERNELS = [_][:0]const u8{
+    "mxfp8_gather_qmv_fast_bfloat16_t_gs_32_b_8_hgs_0",
+    "mxfp8_gather_qmv_bfloat16_t_gs_32_b_8_hgs_0",
+};
 
 const GATHER_QMV_BF16_KERNELS: [36][:0]const u8 = blk: {
     const group_sizes = [_]u32{ 32, 64, 128 };
@@ -612,19 +702,34 @@ fn gatherQmvDims(
     facts: *const op_contract.Facts(GatherQmvArg),
     d: GatherQmvDims,
 ) op_contract.Error!op_contract.Need(GatherQmvArg, GatherQmvDims) {
-    _ = facts;
     if (d.x_rows == 0 or d.m == 0 or d.b == 0 or d.e == 0 or d.n == 0 or d.k == 0) return error.InvalidShape;
+    const sc = facts.get(.scales).?;
+    const want_sc_dt: ext.DType = switch (d.mode) {
+        .affine => .bfloat16,
+        .mxfp8 => .uint8,
+    };
+    if (sc.dtype != want_sc_dt) return error.InvalidDType;
     const kw: u64 = @as(u64, d.k) * d.bits / 32;
     const kg: u64 = d.k / d.group_size;
     const en = try op_contract.checkedMulU64(d.e, d.n);
     const xm = try op_contract.checkedMulU64(d.x_rows, d.m);
     const bm = try op_contract.checkedMulU64(d.b, d.m);
+    const biases_elems: u64 = switch (d.mode) {
+        .affine => blk: {
+            if (facts.get(.biases) == null) return error.InvalidShape;
+            break :blk try op_contract.checkedMulU64(en, kg);
+        },
+        .mxfp8 => blk: {
+            if (facts.get(.biases) != null) return error.InvalidShape;
+            break :blk 0;
+        },
+    };
     return .{
         .dims = d,
         .elems = .init(.{
             .w = try op_contract.checkedMulU64(en, kw),
             .scales = try op_contract.checkedMulU64(en, kg),
-            .biases = try op_contract.checkedMulU64(en, kg),
+            .biases = biases_elems,
             .x = try op_contract.checkedMulU64(xm, d.k),
             .lhs_indices = d.b,
             .rhs_indices = d.b,
@@ -641,21 +746,33 @@ const gather_qmv_contract: op_contract.OpContract(
 ) = .{
     .args = .init(.{
         .w = stockArg(GatherQmvRoute, .buffer_ro, .only(.uint32)),
-        .scales = stockArg(GatherQmvRoute, .buffer_ro, .only(.bfloat16)),
-        .biases = stockArg(GatherQmvRoute, .buffer_ro, .only(.bfloat16)),
+        .scales = stockArg(GatherQmvRoute, .buffer_ro, op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .uint8 })),
+        .biases = .{
+            .role = .buffer_ro,
+            .required = false,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.only(.bfloat16),
+            .dtype_as = null,
+            .layout = .init(.{ .qmv_bf16 = .row_contiguous, .qmv_bf16_mxfp8 = .row_contiguous }),
+            .extent = .exact,
+            .in_place_with = null,
+        },
         .x = stockArg(GatherQmvRoute, .buffer_ro, .only(.bfloat16)),
         .lhs_indices = stockArg(GatherQmvRoute, .buffer_ro, .only(.uint32)),
         .rhs_indices = stockArg(GatherQmvRoute, .buffer_ro, .only(.uint32)),
         .y_out = stockArg(GatherQmvRoute, .buffer_wo, .only(.bfloat16)),
     }),
-    .kernels = .init(.{ .qmv_bf16 = &GATHER_QMV_BF16_KERNELS }),
+    .kernels = .init(.{
+        .qmv_bf16 = &GATHER_QMV_BF16_KERNELS,
+        .qmv_bf16_mxfp8 = &GATHER_QMV_BF16_MXFP8_KERNELS,
+    }),
     .dims = gatherQmvDims,
 };
 
-/// Encodes `affine_gather_qmv_fast` or `affine_gather_qmv` (`quantized.cpp:1977-2046`,
-/// `quantized.h:2246-2375`). All input tensors (`x`, `w`, `scales`, `biases`, `lhs_indices_u32`,
-/// `rhs_indices_u32`) are row-contiguous, so every batch dimension collapses to `ndims == 1` and
-/// `adjust_matrix_offsets` takes its single-multiply fast path.
+/// Encodes `{affine,mxfp8}_gather_qmv_fast` or `{affine,mxfp8}_gather_qmv` (`quantized.cpp:1977-2046`,
+/// `quantized.h:2246-2375`, `fp_quantized.h:2018-2125`). All input tensors (`x`, `w`, `scales`,
+/// optional `biases`, `lhs_indices_u32`, `rhs_indices_u32`) are row-contiguous, so every batch
+/// dimension collapses to `ndims == 1` and `adjust_matrix_offsets` takes its single-multiply path.
 pub fn encodeGatherQmv(
     ctx: *root.Context,
     enc: *ext.Encoder,
@@ -663,7 +780,7 @@ pub fn encodeGatherQmv(
     x: ext.Tensor,
     w: ext.Tensor,
     scales: ext.Tensor,
-    biases: ext.Tensor,
+    biases_opt: ?ext.Tensor,
     lhs_indices_u32: ext.Tensor,
     rhs_indices_u32: ext.Tensor,
     y_out: ext.Tensor,
@@ -678,13 +795,17 @@ pub fn encodeGatherQmv(
     const facts: op_contract.Facts(GatherQmvArg) = .init(.{
         .w = w.facts(),
         .scales = scales.facts(),
-        .biases = biases.facts(),
+        .biases = if (biases_opt) |bi| bi.facts() else null,
         .x = x.facts(),
         .lhs_indices = lhs_indices_u32.facts(),
         .rhs_indices = rhs_indices_u32.facts(),
         .y_out = y_out.facts(),
     });
-    const v = try op_contract.validate(&gather_qmv_contract, .qmv_bf16, &facts, .{
+    const route: GatherQmvRoute = switch (plan.mode) {
+        .affine => .qmv_bf16,
+        .mxfp8 => .qmv_bf16_mxfp8,
+    };
+    const v = try op_contract.validate(&gather_qmv_contract, route, &facts, .{
         .x_rows = @intCast(x_rows),
         .m = @intCast(m),
         .b = @intCast(b),
@@ -693,6 +814,7 @@ pub fn encodeGatherQmv(
         .k = @intCast(k),
         .bits = plan.bits,
         .group_size = plan.group_size,
+        .mode = plan.mode,
     });
     const pso = try ctx.pipelines.getOrCompileStaticFc(
         ctx.dev,
@@ -717,7 +839,9 @@ pub fn encodeGatherQmv(
     try enc.bindPipeline(v.ticket(), pso);
     try enc.setTensorReadOnly(w, 0);
     try enc.setTensorReadOnly(scales, 1);
-    try enc.setTensorReadOnly(biases, 2);
+    if (biases_opt) |biases| {
+        try enc.setTensorReadOnly(biases, 2);
+    }
     try enc.setTensorReadOnly(x, 3);
     try enc.setTensorReadOnly(lhs_indices_u32, 4);
     try enc.setTensorReadOnly(rhs_indices_u32, 5);
@@ -731,11 +855,15 @@ pub fn encodeGatherQmv(
     try enc.setValue([3]i32, &w_shape, 13);
     try enc.setValue([3]i64, &w_strides, 14);
     try enc.setValue([3]i64, &sb_strides, 15);
-    try enc.setValue([3]i64, &sb_strides, 16);
-    try enc.setValue(i32, &one_i32, 17);
-    try enc.setValue([1]i32, &batch_shape, 18);
-    try enc.setValue([1]i64, &idx_strides, 19);
-    try enc.setValue([1]i64, &idx_strides, 20);
+    var slot: u32 = 16;
+    if (biases_opt != null) {
+        try enc.setValue([3]i64, &sb_strides, slot);
+        slot += 1;
+    }
+    try enc.setValue(i32, &one_i32, slot);
+    try enc.setValue([1]i32, &batch_shape, slot + 1);
+    try enc.setValue([1]i64, &idx_strides, slot + 2);
+    try enc.setValue([1]i64, &idx_strides, slot + 3);
     try enc.launchThreadgroups(v.ticket(), plan.grid, plan.group_dims);
 }
 

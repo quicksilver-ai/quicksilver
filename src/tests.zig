@@ -13717,6 +13717,81 @@ test "stock_route (#579 slice 3): sorted bf16 affine gather_qmm route conditions
         c_f32.dtype = .float32;
         try std.testing.expect(sr.routeGatherQmm(c_f32) == .legacy_fallback);
     }
+
+    // MXFP8 (8-bit, group_size=32, bf16): NAX bm=32/64, non-NAX bm=16, qmv fast/slow, and fallbacks (#1337).
+    {
+        const mxfp_base: sr.GatherQmmCall = .{
+            .mode = .mxfp8,
+            .dtype = .bfloat16,
+            .bits = 8,
+            .group_size = 32,
+            .transpose = true,
+            .m = 1,
+            .b = 340,
+            .e = 8,
+            .n = 128,
+            .k = 256,
+            .sorted_indices = true,
+            .has_lhs_indices = false,
+            .has_rhs_indices = true,
+            .supports_nax = true,
+        };
+        const p32 = sr.routeGatherQmm(mxfp_base).rhs;
+        try std.testing.expectEqual(sr.QuantMode.mxfp8, p32.mode);
+        try std.testing.expect(p32.use_nax);
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_fp_quantized_nax, p32.unit);
+        try std.testing.expectEqual(.metal4_0, qs.metal_units.get(p32.unit).metal_std);
+        try std.testing.expectEqual(@as(i32, 32), p32.bm);
+        try std.testing.expect(p32.align_n);
+        try std.testing.expect(p32.align_k);
+        try std.testing.expectEqualStrings("mxfp8_gather_qmm_rhs_nax_bfloat16_t_gs_32_b_8_hgs_0_t_1_bm_32_bn_64", p32.kernel_name.slice());
+
+        var mxfp64 = mxfp_base;
+        mxfp64.b = 560;
+        mxfp64.n = 1024;
+        const p64 = sr.routeGatherQmm(mxfp64).rhs;
+        try std.testing.expectEqual(@as(i32, 64), p64.bm);
+        try std.testing.expectEqualStrings("mxfp8_gather_qmm_rhs_nax_bfloat16_t_gs_32_b_8_hgs_0_t_1_bm_64_bn_64", p64.kernel_name.slice());
+
+        var mxfp_nonax = mxfp_base;
+        mxfp_nonax.supports_nax = false;
+        mxfp_nonax.n = 80;
+        mxfp_nonax.k = 96;
+        const pn = sr.routeGatherQmm(mxfp_nonax).rhs;
+        try std.testing.expectEqual(sr.QuantMode.mxfp8, pn.mode);
+        try std.testing.expect(!pn.use_nax);
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_fp_quantized, pn.unit);
+        try std.testing.expectEqual(.metal3_2, qs.metal_units.get(pn.unit).metal_std);
+        try std.testing.expectEqual(@as(i32, 16), pn.bm);
+        try std.testing.expectEqual(@as(i32, 32), pn.bn);
+        try std.testing.expectEqual(@as(i32, 32), pn.bk);
+        try std.testing.expect(!pn.align_n);
+        try std.testing.expect(pn.align_k);
+        try std.testing.expectEqualStrings("mxfp8_gather_qmm_rhs_bfloat16_t_gs_32_b_8_hgs_0_t_1", pn.kernel_name.slice());
+
+        var mxfp_qmv_fast = mxfp_base;
+        mxfp_qmv_fast.sorted_indices = false;
+        const pqf = sr.routeGatherQmm(mxfp_qmv_fast).qmv;
+        try std.testing.expectEqual(sr.QuantMode.mxfp8, pqf.mode);
+        try std.testing.expectEqual(qs.metal_units.UnitId.kg_gather_fp_quantized, pqf.unit);
+        try std.testing.expectEqual(.metal3_2, qs.metal_units.get(pqf.unit).metal_std);
+        try std.testing.expect(pqf.fast);
+        try std.testing.expectEqualStrings("mxfp8_gather_qmv_fast_bfloat16_t_gs_32_b_8_hgs_0", pqf.kernel_name.slice());
+
+        var mxfp_qmv_slow = mxfp_qmv_fast;
+        mxfp_qmv_slow.k = 128; // K % 256 != 0 -> slow gather_qmv
+        const pqs = sr.routeGatherQmm(mxfp_qmv_slow).qmv;
+        try std.testing.expect(!pqs.fast);
+        try std.testing.expectEqualStrings("mxfp8_gather_qmv_bfloat16_t_gs_32_b_8_hgs_0", pqs.kernel_name.slice());
+
+        var mxfp_bad_gs = mxfp_base;
+        mxfp_bad_gs.group_size = 64;
+        try std.testing.expect(sr.routeGatherQmm(mxfp_bad_gs) == .legacy_fallback);
+
+        var mxfp_bad_bits = mxfp_base;
+        mxfp_bad_bits.bits = 4;
+        try std.testing.expect(sr.routeGatherQmm(mxfp_bad_bits) == .legacy_fallback);
+    }
 }
 
 test "stock_route (#579): float32 AddMM routes (gemv_wide, gemv/gemv_t, steel fused/splitk NAX + non-NAX)" {
