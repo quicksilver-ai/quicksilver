@@ -109,9 +109,35 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
     // put_along_axis, 4 single-dispatch gather kernels by element width (qs_gather_{u8,u16,u32,u64}),
     // and 2 direct affine quantize kernels (qs_quantize_affine_{bf16,f16}, #1313), plus 1 native
     // bfloat sort gather kernel (qs_take_along_bf16, #1190), minus 4 legacy hand-written
-    // reduction kernels replaced by stock MLX v0.33.0 reductions (#1362, #1369) and 2 legacy
-    // conv1d kernels replaced by stock MLX v0.33.0 conv1d (#1369).
-    try std.testing.expectEqual(@as(usize, 102), total_entries);
+    // reduction kernels replaced by stock MLX v0.33.0 reductions (#1362, #1369), minus
+    // 15 legacy copy/cast/fill/slice kernels replaced by stock MLX v0.33.0 copy.h (#1369),
+    // 9 legacy bitonic/argsort kernels replaced by stock MLX v0.33.0 sort.metal (#1369), and minus
+    // 2 legacy conv1d kernels replaced by stock MLX v0.33.0 conv1d (#1369).
+    try std.testing.expectEqual(@as(usize, 78), total_entries);
+    try std.testing.expect(kg_elem.sourceFor("qs_argsort_small") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_bitonic_init") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_bitonic_step_global") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_bitonic_local_block") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_bitonic_extract") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_argsort_small_64") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_bitonic_init_64") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_bitonic_step_global_64") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_bitonic_local_block_64") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_cast_any") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_copy_strided_u64") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_fill_u8") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_fill_u16") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_fill_u64") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_fill_u128x4") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_elem_slice_update_u8") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_elem_slice_update_u16") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_elem_slice_update_u32") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_elem_slice_update_u64") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_copy_into_slice_u8") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_copy_into_slice_u16") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_copy_into_slice_u16x4") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_copy_into_slice_u32") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_copy_into_slice_u64") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_conv1d_bf16") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_conv1d_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_ln_f32") == null);

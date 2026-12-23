@@ -8935,7 +8935,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_take_axis_u8").?.modes[0]);
     try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_encode_fp8").?.modes[0]);
     try std.testing.expectEqual(mu.MathMode.mlx_safe, mu.elemUnitFor("qs_isfinite_bf16").?.modes[0]);
-    try std.testing.expectEqual(mu.MathMode.precise, mu.elemUnitFor("qs_copy_into_slice_u8").?.modes[0]);
+    try std.testing.expectEqual(mu.MathMode.precise, mu.elemUnitFor("qs_tile_general_u8").?.modes[0]);
     try std.testing.expect(mu.elemUnitFor("qs_nonexistent_elem_entry") == null);
 
     // Getter mode enforcement (#922 PR 1a / #1210 / #919 / #520 MM-2a): ops SDPA forwards its
@@ -8966,7 +8966,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     );
     try std.testing.expectEqual(
         qs.MathMode.mlx_stock,
-        (try qs.mlx.elemBundleForTest("qs_copy_into_slice_u8")).math_mode,
+        (try qs.mlx.elemBundleForTest("qs_tile_general_u8")).math_mode,
     );
     try std.testing.expectError(error.FunctionNotFound, qs.mlx.elemBundleForTest("qs_nonexistent_elem_entry"));
     try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source, .precise));
@@ -9132,10 +9132,10 @@ test "mlx_* binding sites: every mlx_* AOT binding site resolves via math_mode o
     sites[n] = .{
         .name = "mlx.getElemPso (precise unit)",
         .bundles = .{
-            try qs.mlx.elemBundle("qs_copy_into_slice_u8", .fast_lossless, .native),
-            try qs.mlx.elemBundle("qs_copy_into_slice_u8", .mlx, .native),
-            try qs.mlx.elemBundle("qs_copy_into_slice_u8", .fast_lossless, .mlx_abi),
-            try qs.mlx.elemBundle("qs_copy_into_slice_u8", .mlx, .mlx_abi),
+            try qs.mlx.elemBundle("qs_tile_general_u8", .fast_lossless, .native),
+            try qs.mlx.elemBundle("qs_tile_general_u8", .mlx, .native),
+            try qs.mlx.elemBundle("qs_tile_general_u8", .fast_lossless, .mlx_abi),
+            try qs.mlx.elemBundle("qs_tile_general_u8", .mlx, .mlx_abi),
         },
         .native_fast = .precise,
         .native_mlx = .precise,
@@ -9324,6 +9324,7 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     var arena = try ctx.createArena(4 * 1024 * 1024);
     defer arena.deinit();
     const x = try arena.allocTensor(&.{ 4, 64 }, .bfloat16);
+    const ids_i32 = try arena.allocTensor(&.{4}, .int32);
     const w = try arena.allocTensor(&.{64}, .bfloat16);
     const y = try arena.allocTensor(&.{ 4, 64 }, .bfloat16);
     const y_f32 = try arena.allocTensor(&.{ 4, 64 }, .float32);
@@ -9362,7 +9363,7 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
 
     // Site 1: ops.getGroupOpsCopyPso
     try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, x, y_f32);
-    try qs.ops.mlx_abi.cast(ctx.dev, &ctx.pipelines, &enc, x, y_f32);
+    try qs.ops.mlx_abi.embedTake(ctx.dev, &ctx.pipelines, &enc, x, ids_i32, y);
     // Site 2: ops.getGroupOpsLayoutPso
     try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x, x, y, .add);
     try qs.ops.mlx_abi.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, x, x, y, .add);
@@ -9417,7 +9418,7 @@ test "native ops keep main math mode when setMathOrder(.mlx) is active; mlx_abi 
     qs.setMathOrder(.fast_lossless);
     try std.testing.expectEqual(qs.MathOrder.fast_lossless, try qs.defaultOrder());
     _ = try qs.mlx.getElemPsoForTest(ctx.dev, &ctx.pipelines, "qs_isfinite_bf16");
-    _ = try qs.mlx.getElemPsoForTest(ctx.dev, &ctx.pipelines, "qs_copy_into_slice_u8");
+    _ = try qs.mlx.getElemPsoForTest(ctx.dev, &ctx.pipelines, "qs_tile_general_u8");
     enc.end();
 
     const expected_modes = [_]qs.MathMode{
@@ -14784,6 +14785,132 @@ test "stock_route.BatchDims.collapse merges the axes MLX's collapse_contiguous_d
     const all_ones = B.collapse(&.{ 1, 1 }, &.{ 7, 3 }, &.{ 2, 9 }, null);
     try std.testing.expectEqual(@as(u32, 1), all_ones.ndim);
     try std.testing.expectEqual(@as(i64, 0), all_ones.a[0]);
+}
+
+test "stock_sort.planSort matches Stock MLX 0.33.0 sort.cpp bn/multi-block/contiguous routing (#1369)" {
+    const ss = qs.mlx.stock_sort;
+
+    // 1. Single-block bn cutoffs (tn=4): 32 -> bn=32, 129 -> bn=64, 257 -> bn=128, 513 -> bn=256, 1025 -> bn=512.
+    const p32 = try ss.planSort(.bfloat16, &.{ 4, 32 }, &.{ 32, 1 }, &.{ 32, 1 }, true, 1, true);
+    try std.testing.expect(!p32.multi_block);
+    try std.testing.expect(p32.contiguous);
+    try std.testing.expectEqual(@as(u32, 32), p32.bn);
+    try std.testing.expectEqualStrings("carg_block_sort_bfloat16_uint32_bn32_tn4", p32.fnNameZ());
+
+    const p129 = try ss.planSort(.float16, &.{ 2, 129 }, &.{ 129, 1 }, &.{ 129, 1 }, true, 1, false);
+    try std.testing.expectEqual(@as(u32, 64), p129.bn);
+    try std.testing.expectEqualStrings("c_block_sort_float16_float16_bn64_tn4", p129.fnNameZ());
+
+    const p257 = try ss.planSort(.float32, &.{ 2, 257 }, &.{ 257, 1 }, &.{ 257, 1 }, true, 1, true);
+    try std.testing.expectEqual(@as(u32, 128), p257.bn);
+    try std.testing.expectEqualStrings("carg_block_sort_float32_uint32_bn128_tn4", p257.fnNameZ());
+
+    const p513 = try ss.planSort(.int32, &.{ 2, 513 }, &.{ 513, 1 }, &.{ 513, 1 }, true, 1, false);
+    try std.testing.expectEqual(@as(u32, 256), p513.bn);
+    try std.testing.expectEqualStrings("c_block_sort_int32_int32_bn256_tn4", p513.fnNameZ());
+
+    const p2048 = try ss.planSort(.bfloat16, &.{ 2, 2048 }, &.{ 2048, 1 }, &.{ 2048, 1 }, true, 1, true);
+    try std.testing.expect(!p2048.multi_block);
+    try std.testing.expectEqual(@as(u32, 512), p2048.bn);
+    try std.testing.expectEqualStrings("carg_block_sort_bfloat16_uint32_bn512_tn4", p2048.fnNameZ());
+
+    // 2. 64-bit cap: bn=512 clamps to bn=256 (n=1024 single-block, n=1025 multi-block n_blocks=2).
+    const p64_1024 = try ss.planSort(.int64, &.{ 2, 1024 }, &.{ 1024, 1 }, &.{ 1024, 1 }, true, 1, true);
+    try std.testing.expect(!p64_1024.multi_block);
+    try std.testing.expectEqual(@as(u32, 256), p64_1024.bn);
+    try std.testing.expectEqualStrings("carg_block_sort_int64_uint32_bn256_tn4", p64_1024.fnNameZ());
+
+    const p64_1025 = try ss.planSort(.int64, &.{ 2, 1025 }, &.{ 1025, 1 }, &.{ 1025, 1 }, true, 1, true);
+    try std.testing.expect(p64_1025.multi_block);
+    try std.testing.expectEqual(@as(u32, 256), p64_1025.bn);
+    try std.testing.expectEqual(@as(u32, 2), p64_1025.n_blocks);
+    try std.testing.expectEqual(@as(u32, 1), p64_1025.merge_iters);
+    try std.testing.expect(p64_1025.finalMultiBlockIsBuf1());
+    try std.testing.expectEqualStrings("sort_mbsort_int64_uint32_bn256_tn4", p64_1025.fnNameZ());
+
+    // 3. Multi-block merge_iters & ping-pong: n=2049 -> n_blocks=2 (1 iter -> buf1), n=6144 -> n_blocks=3 (2 iters -> buf0).
+    const p2049 = try ss.planSort(.float32, &.{ 2, 2049 }, &.{ 2049, 1 }, &.{ 2049, 1 }, true, 1, false);
+    try std.testing.expect(p2049.multi_block);
+    try std.testing.expectEqual(@as(u32, 2), p2049.n_blocks);
+    try std.testing.expectEqual(@as(u32, 1), p2049.merge_iters);
+    try std.testing.expect(p2049.finalMultiBlockIsBuf1());
+    try std.testing.expectEqualStrings("merge_mbsort_float32_uint32_bn512_tn4", p2049.mergeNameZ());
+
+    const p6144 = try ss.planSort(.float32, &.{ 1, 6144 }, &.{ 6144, 1 }, &.{ 6144, 1 }, true, 1, true);
+    try std.testing.expectEqual(@as(u32, 3), p6144.n_blocks);
+    try std.testing.expectEqual(@as(u32, 2), p6144.merge_iters);
+    try std.testing.expect(!p6144.finalMultiBlockIsBuf1());
+
+    // 4. Non-contiguous single-block routes to nc{arg}_block_sort_* (e.g. 3D middle axis or non-contiguous).
+    const p_nc = try ss.planSort(.float16, &.{ 2, 32, 3 }, &.{ 96, 3, 1 }, &.{ 96, 3, 1 }, true, 1, true);
+    try std.testing.expect(!p_nc.contiguous);
+    try std.testing.expectEqualStrings("ncarg_block_sort_float16_uint32_bn32_tn4", p_nc.fnNameZ());
+
+    // 5. Column-contiguous and dense reversed inputs (`flags.contiguous == true`, `row_contiguous == false`)
+    //    must take the contiguous `c{arg}_block_sort_*` path (`sort.cpp:58`).
+    const p_col = try ss.planSort(.bfloat16, &.{ 4, 33 }, &.{ 1, 4 }, &.{ 33, 1 }, true, 1, true);
+    try std.testing.expect(p_col.contiguous);
+    try std.testing.expectEqualStrings("carg_block_sort_bfloat16_uint32_bn32_tn4", p_col.fnNameZ());
+
+    const p_rev = try ss.planSort(.float16, &.{ 3, 65 }, &.{ 65, -1 }, &.{ 65, 1 }, true, 1, false);
+    try std.testing.expect(p_rev.contiguous);
+    try std.testing.expectEqualStrings("c_block_sort_float16_float16_bn32_tn4", p_rev.fnNameZ());
+}
+
+test "stock_copy.planCopy and mapStockCopyUnit match Stock MLX 0.33.0 copy.cpp routing (#1369)" {
+    const sc = qs.mlx.stock_copy;
+    try std.testing.expectEqual(@as(u32, 1), sc.get_work_per_thread(.bfloat16, 1024));
+    try std.testing.expectEqual(@as(u32, 4), sc.get_work_per_thread(.bfloat16, 65536));
+    try std.testing.expectEqual(@as(u32, 8), sc.get_work_per_thread(.uint8, 65536));
+    try std.testing.expectEqual(@as(u32, 2), sc.get_work_per_thread(.float32, 65536));
+    try std.testing.expectEqual(@as(u32, 1), sc.get_work_per_thread(.int64, 100000));
+
+    // Vector copy & cast (small vs >=65536 wpt, 8-byte dst always base v_copy)
+    const p_v_small = try sc.planCopy(.float32, .bfloat16, &.{ 4, 64 }, &.{ 64, 1 }, &.{ 64, 1 }, 256, 256, .Vector, false);
+    try std.testing.expectEqualStrings("v_copyfloat32bfloat16", p_v_small.fnNameZ());
+    try std.testing.expectEqual(qs.metal_units.UnitId.kg_elem_mlx_copy_cast_to_bf16, p_v_small.unit);
+
+    const p_v_wpt = try sc.planCopy(.float32, .float16, &.{ 256, 512 }, &.{ 512, 1 }, &.{ 512, 1 }, 131072, 131072, .Vector, false);
+    try std.testing.expectEqualStrings("vn_copyfloat32float16", p_v_wpt.fnNameZ());
+    try std.testing.expectEqual(@as(u32, 4), p_v_wpt.wpt);
+    try std.testing.expectEqual(qs.metal_units.UnitId.kg_elem_mlx_copy_cast_to_float, p_v_wpt.unit);
+
+    const p_v_i64 = try sc.planCopy(.int32, .int64, &.{100000}, &.{1}, &.{1}, 100000, 100000, .Vector, false);
+    try std.testing.expectEqualStrings("v_copyint32int64", p_v_i64.fnNameZ());
+    try std.testing.expectEqual(qs.metal_units.UnitId.kg_elem_mlx_copy_cast_to_i64, p_v_i64.unit);
+
+    // Scalar fill (small vs >=65536 wpt)
+    const p_s_small = try sc.planCopy(.bfloat16, .bfloat16, &.{ 2, 16 }, &.{}, &.{}, 1, 32, .Scalar, false);
+    try std.testing.expectEqualStrings("s_copybfloat16bfloat16", p_s_small.fnNameZ());
+    try std.testing.expectEqual(qs.metal_units.UnitId.kg_elem_mlx_copy_same, p_s_small.unit);
+
+    const p_s_wpt = try sc.planCopy(.bfloat16, .bfloat16, &.{ 1024, 128 }, &.{}, &.{}, 1, 131072, .Scalar, false);
+    try std.testing.expectEqualStrings("sn_copybfloat16bfloat16", p_s_wpt.fnNameZ());
+    try std.testing.expectEqual(@as(u32, 4), p_s_wpt.wpt);
+
+    // General transpose collapses to 2D g2_copy; 4D strided GeneralGeneral uses ggn2_copy
+    const p_g2 = try sc.planCopy(.float16, .float16, &.{ 3, 5 }, &.{ 1, 3 }, &.{ 5, 1 }, 15, 15, .General, false);
+    try std.testing.expectEqualStrings("g2_copyfloat16float16", p_g2.fnNameZ());
+
+    const p_gg4 = try sc.planCopy(
+        .bfloat16,
+        .bfloat16,
+        &.{ 2, 3, 4, 5 },
+        &.{ 200, 50, 10, 2 },
+        &.{ 300, 70, 14, 3 },
+        120,
+        1000,
+        .GeneralGeneral,
+        false,
+    );
+    try std.testing.expectEqualStrings("ggn2_copybfloat16bfloat16", p_gg4.fnNameZ());
+    try std.testing.expectEqual(@as(u32, 2), p_gg4.wpt);
+
+    // Cross-dtype GeneralGeneral must fail closed
+    try std.testing.expectError(
+        qs.Error.InvalidDType,
+        sc.planCopy(.float16, .float32, &.{4}, &.{1}, &.{1}, 4, 4, .GeneralGeneral, false),
+    );
 }
 
 test "chooseStockRmsNorm and chooseStockLayerNorm match Stock MLX 0.33.0 cutoffs and threadgroup sizing (#1356/#1369)" {
