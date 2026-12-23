@@ -33,14 +33,8 @@ TABLE = here/'parity-cases.tsv'
 COLUMNS = ['id','exports','form','param','dtype','shape','seeds']
 HOST_DEPENDENT = here/'parity-host-dependent.tsv'
 HOST_DEPENDENT_COLUMNS = ['kind','id','device','remover']
-ALLOWED_HOST_DEPENDENT_KINDS = frozenset({'parity', 'gpu_test'})
+ALLOWED_HOST_DEPENDENT_KINDS = frozenset({'gpu_test'})
 ALLOWED_GPU_TEST_FAMILIES = frozenset({'M1', 'M2', 'M3', 'M4', 'M5'})
-# Closed set of the 6 remaining #919 host-dependent parity rows; #919 removes them.
-ALLOWED_HOST_DEPENDENT_IDS = frozenset({
-    'mlx_log2', 'mlx_logaddexp',
-    'mlx_logsumexp_axis', 'mlx_random_normal', 'mlx_qqmm', 'mlx_gather_qqmm',
-})
-HOST_DEPENDENT_REMOVER = '#919'
 # mlx_dtype in enum order (mlx/c/array.h) and the bytes per element of each.
 DTYPES = ['bool','uint8','uint16','uint32','uint64','int8','int16','int32','int64',
           'float16','float32','float64','bfloat16','complex64']
@@ -166,6 +160,9 @@ FORMS = {
     'sdpa_causal_sinks': (4, (4, 4), None), 'quantize': (1, (2, 2), (0, 1, 2)),
     'qmm': (2, (2, 2), None), 'gather_qmm': (2, (2, 2), None), 'dequantize': (1, (2, 2), None),
     'gather_qmm_sorted': (2, (3, 3), tuple(range(16))),
+    'qmm_b6': (2, (2, 2), (256064, 512064, 2048064, 2048128, 4096064, 10001064)),
+    'qmm_b8': (2, (2, 2), (1064, 1128, 32064, 32128, 256064, 256128, 512064, 512128, 544064, 640064, 1000064, 2048064, 2048128, 3584064, 4096064, 8192064, 10001064, 12352064)),
+    'qmm_b8_offset': (2, (2, 2), (256064, 2048064, 12352064)),
     'quantize_bits': (1, (2, 2), QUANT_BITS),
     'dequantize_bits': (1, (2, 2), tuple(q for q in QUANT_BITS if q % 10 == 0)),
     'mxfp_quantize': (1, (2, 2), (0, 1, 2, 3, 4, 5)),
@@ -300,12 +297,11 @@ def inventory(rows):
     return '\n'.join(lines)+'\n'
 
 
-def load_host_dependent(valid_ids, path=HOST_DEPENDENT, *, known_red_ids):
-    """Single owner of host-dependent allowances across ABI parity (kind=parity) and GPU tests
-    (kind=gpu_test). For kind=parity, refuses any row id outside ALLOWED_HOST_DEPENDENT_IDS, any
-    remover other than #919, and any row also listed in the known-red ledger. For kind=gpu_test,
+def load_host_dependent(path=HOST_DEPENDENT):
+    """Validate the single-owner host-dependent table (`scripts/abi/parity-host-dependent.tsv`).
+    Only `kind=gpu_test` rows are permitted (#919 removed all `kind=parity` allowances). Each row
     requires an explicit Apple Silicon chip family (M1..M5), an issue remover (#N), and an exact
-    `test "..."` match in src/gpu_tests/. Returns only kind=parity entries for compare()."""
+    `test "..."` match in src/gpu_tests/."""
     fail = lambda msg: sys.exit(f'{path.name}: {msg}')
     if path.is_symlink() or not path.is_file():
         fail('must be a regular file, not a symlink or missing')
@@ -315,7 +311,6 @@ def load_host_dependent(valid_ids, path=HOST_DEPENDENT, *, known_red_ids):
     lines = [line for line in text[:-1].split('\n') if not line.startswith('#')]
     if not lines or lines[0].split('\t') != HOST_DEPENDENT_COLUMNS:
         fail('the header must be: ' + '\t'.join(HOST_DEPENDENT_COLUMNS))
-    entries = {}
     gpu_test_ids = set()
     for line in lines[1:]:
         parts = line.split('\t')
@@ -326,34 +321,21 @@ def load_host_dependent(valid_ids, path=HOST_DEPENDENT, *, known_red_ids):
             fail(f'{rid}: unknown kind {kind!r} (expected one of {sorted(ALLOWED_HOST_DEPENDENT_KINDS)})')
         if device != device.strip() or any(c in device for c in '*?[]'):
             fail(f'{rid}: device must be an exact name without surrounding spaces or wildcards: {device!r}')
-        if kind == 'parity':
-            if rid not in valid_ids:
-                fail(f'{rid}: unknown parity case id')
-            if rid not in ALLOWED_HOST_DEPENDENT_IDS:
-                fail(f'{rid}: outside the 8 temporary #919 rows; no other PR may add to {path.name}')
-            if rid in known_red_ids:
-                fail(f'{rid}: also listed in {LEDGER.name}; a row cannot appear in both tables')
-            if remover != HOST_DEPENDENT_REMOVER:
-                fail(f'{rid}: remover must be {HOST_DEPENDENT_REMOVER}, got {remover!r}')
-            if (rid, device) in entries:
-                fail(f'{rid}: duplicate entry for device {device!r}')
-            entries[(rid, device)] = remover
-        else:
-            if device not in ALLOWED_GPU_TEST_FAMILIES:
-                fail(f'{rid}: gpu_test device must name a chip family in {sorted(ALLOWED_GPU_TEST_FAMILIES)}, got {device!r}')
-            if not re.fullmatch(r'#[1-9][0-9]*', remover):
-                fail(f'{rid}: gpu_test remover must be an issue #N, got {remover!r}')
-            if rid in gpu_test_ids:
-                fail(f'{rid}: duplicate gpu_test entry')
-            module, sep, test_name = rid.partition('.test.')
-            mod_parts = module.split('.')
-            if not sep or mod_parts[0] != 'gpu_tests' or len(mod_parts) > 2:
-                fail(f'{rid}: gpu_test id must start with gpu_tests[.<area>].test.')
-            src_path = root / 'src' / ('/'.join(mod_parts) + '.zig')
-            if not src_path.is_file() or f'test "{test_name}"' not in src_path.read_text(encoding='utf-8'):
-                fail(f'{rid}: gpu_test id does not match a test in {src_path.relative_to(root)}')
-            gpu_test_ids.add(rid)
-    return entries
+        if device not in ALLOWED_GPU_TEST_FAMILIES:
+            fail(f'{rid}: gpu_test device must name a chip family in {sorted(ALLOWED_GPU_TEST_FAMILIES)}, got {device!r}')
+        if not re.fullmatch(r'#[1-9][0-9]*', remover):
+            fail(f'{rid}: gpu_test remover must be an issue #N, got {remover!r}')
+        if rid in gpu_test_ids:
+            fail(f'{rid}: duplicate gpu_test entry')
+        module, sep, test_name = rid.partition('.test.')
+        mod_parts = module.split('.')
+        if not sep or mod_parts[0] != 'gpu_tests' or len(mod_parts) > 2:
+            fail(f'{rid}: gpu_test id must start with gpu_tests[.<area>].test.')
+        src_path = root / 'src' / ('/'.join(mod_parts) + '.zig')
+        if not src_path.is_file() or f'test "{test_name}"' not in src_path.read_text(encoding='utf-8'):
+            fail(f'{rid}: gpu_test id does not match a test in {src_path.relative_to(root)}')
+        gpu_test_ids.add(rid)
+    return gpu_test_ids
 
 
 LEDGER = here/'parity-known-red.tsv'
@@ -422,27 +404,21 @@ def apply_ledger(failed, actual, ledger):
     return known, problems
 
 
-def run_verdict(failed, host_known, actual, ledger):
-    """The run's report lines and exit status. compare() already set the host-dependent rows apart
-    (`host_known`); the ledger judges every row that still fails. Identical, known red and
-    host-dependent rows are counted apart, and only a problem fails the run."""
+def run_verdict(failed, actual, ledger):
+    """The run's report lines and exit status. The ledger judges every row that fails. Identical
+    and known red rows are counted apart, and only a problem fails the run."""
     known, problems = apply_ledger(failed, actual, ledger)
     lines = [f'{name} known red ({issue}), bytes as recorded' for name, issue in known]
     lines += [f'{name} {message}' for name, message in problems]
     counts = f'{len(known)} known red; {len(problems)} problems'
     identical = len(ids) - len(failed)
-    # Host-dependent rows (#937): #919 deletes this block with the table.
-    lines = [f'{name} {message}' for name, message in host_known] + lines
-    identical -= len(host_known)
-    counts += f'; {len(host_known)} known host-dependent' if host_known else ''
-    # End of the host-dependent block.
     return lines + [f'{identical} of {len(ids)} identical cases; {counts}'], bool(problems)
 
 
 rows = load_table()
 ids = [r['id'] for r in rows]
 ledger = load_ledger(ids)
-host_dependent = load_host_dependent(set(ids), known_red_ids=frozenset(ledger))
+load_host_dependent()
 
 
 def records(stream):
@@ -541,15 +517,11 @@ def first_diff(meta, ref, got):
     return f'element {i}: mlx 0x{word(ref)} quicksilver 0x{word(got)}'
 
 
-def compare(ref, actual, stock_device, native_device, allowed=None):
-    """Rows that differ, as (failed, known_host_dependent) lists of (id, message).
-    Dtype, shape and byte length must always match; only byte-value diffs on an allow-listed
-    (id, device) pair are non-blocking."""
+def compare(ref, actual, stock_device, native_device):
+    """Rows that differ, as a list of (id, message). Dtype, shape, length and bytes must match."""
     if stock_device != native_device:
         sys.exit('The providers ran on different devices, so their bytes are not comparable')
-    if allowed is None:
-        allowed = host_dependent
-    failed, known = [], []
+    failed = []
     for name in ids:
         (meta, data), (shape, values) = ref[name], actual[name]
         if 'error' in (meta, shape):
@@ -560,12 +532,8 @@ def compare(ref, actual, stock_device, native_device, allowed=None):
         elif data != values:
             delta = [i for i, (a, b) in enumerate(zip(data, values)) if a != b]
             detail = f'{len(delta)} of {len(data)} bytes differ, first at {first_diff(meta, data, values)}'
-            remover = allowed.get((name, stock_device))
-            if remover is not None:
-                known.append((name, f'known host-dependent ({remover}): {detail}'))
-            else:
-                failed.append((name, detail))
-    return failed, known
+            failed.append((name, detail))
+    return failed
 
 
 def selftest():
@@ -588,11 +556,11 @@ def selftest():
             body = bytes.fromhex(''.join(data))
             out += f'{name} {meta} {len(body)}\n'.encode() + body
         return io.BytesIO(out)
-    def verdict(native, base=good, allowed=None):
+    def verdict(native, base=good):
         try:
             ref, _, ref_device = parse('mlxc', records(stream(base[0])), '\n'.join(base[1]))
             got, _, got_device = parse('quicksilver', records(stream(native[0])), '\n'.join(native[1]))
-            failed, _ = compare(ref, got, ref_device, got_device, allowed=allowed)
+            failed = compare(ref, got, ref_device, got_device)
             return ' '.join(message for _, message in failed)
         except SystemExit as exit:
             return str(exit)
@@ -633,171 +601,46 @@ def selftest():
             sys.exit(f'selftest {name}: expected {message!r}, got {result!r}')
         print(f'selftest {name}: ' + (f'caught: {result}' if message else 'pass'))
 
-    # Host-dependent allow-list guards on synthetic runs (independent of checked-in entries so
-    # removing the entries later keeps every guard tested).
-    second, line1 = rows[1]['id'], good[0][1]
-    meta1 = line1.split()[1]
-    pv = fake(device='Apple Paravirtual device')
-    syn_allowed = {(first, 'Apple Paravirtual device'): '#919'}
-
-    def check_compare(base_run, native_run, allowed_map):
-        r, _, rdev = parse('mlxc', records(stream(base_run[0])), '\n'.join(base_run[1]))
-        g, _, gdev = parse('quicksilver', records(stream(native_run[0])), '\n'.join(native_run[1]))
-        return compare(r, g, rdev, gdev, allowed=allowed_map)
-
-    # Allow-listed row byte diff on matching device -> non-blocking, prints known host-dependent (#919).
-    f_list, k_list = check_compare(pv, (swap(pv[0], line0, f'{first} {meta0} 00 02'), pv[1]), syn_allowed)
-    if f_list or len(k_list) != 1 or 'known host-dependent (#919)' not in k_list[0][1]:
-        sys.exit(f'selftest allow-listed row on matching device: got failed={f_list!r}, known={k_list!r}')
-    print('selftest allow-listed row on matching device: pass')
-
-    # Same allow-listed row byte diff on a stable device -> MUST still fail.
-    stable = fake(device='Apple M5 Max')
-    f_list, k_list = check_compare(stable, (swap(stable[0], line0, f'{first} {meta0} 00 02'), stable[1]), syn_allowed)
-    if len(f_list) != 1 or k_list:
-        sys.exit(f'selftest allow-listed row on stable device: expected fail, got failed={f_list!r}, known={k_list!r}')
-    print('selftest allow-listed row on stable device: caught')
-
-    # Host-independent row byte diff on paravirtual device -> MUST still fail.
-    f_list, k_list = check_compare(pv, (swap(pv[0], line1, f'{second} {meta1} 00 02'), pv[1]), syn_allowed)
-    if len(f_list) != 1 or k_list:
-        sys.exit(f'selftest host-independent row on paravirtual device: expected fail, got failed={f_list!r}, known={k_list!r}')
-    print('selftest host-independent row on paravirtual device: caught')
-
-    # Both an allow-listed row and a host-independent row differ -> MUST still fail.
-    both_diff = swap(swap(pv[0], line0, f'{first} {meta0} 00 02'), line1, f'{second} {meta1} 00 02')
-    f_list, k_list = check_compare(pv, (both_diff, pv[1]), syn_allowed)
-    if len(f_list) != 1 or len(k_list) != 1:
-        sys.exit(f'selftest mixed known + failed: expected fail, got failed={f_list!r}, known={k_list!r}')
-    print('selftest mixed known + failed: caught')
-
-    # A host-dependent row and a known-red ledger row in one paravirtual run, through compare()
-    # and run_verdict(): counted apart and passing; one more differing row fails the run.
-    third, line2 = rows[2]['id'], good[0][2]
-    meta2 = line2.split()[1]
-    r, _, rdev = parse('mlxc', records(stream(pv[0])), '\n'.join(pv[1]))
-    for label, run_lines, fail, tail in [
-        ('a host-dependent row and a ledger row', both_diff, False, '1 known red; 0 problems; 1 known host-dependent'),
-        ('both, plus a new red row', swap(both_diff, line2, f'{third} {meta2} 00 02'), True,
-         '1 known red; 1 problems; 1 known host-dependent'),
-    ]:
-        g, _, gdev = parse('quicksilver', records(stream(run_lines)), '\n'.join(pv[1]))
-        book = {second: ('#1', digest(g[second]))}
-        f_list, k_list = compare(r, g, rdev, gdev, allowed=syn_allowed)
-        lines_out, got_fail = run_verdict(f_list, k_list, g, book)
-        identical = len(ids) - (3 if fail else 2)
-        expect = f'{identical} of {len(ids)} identical cases; {tail}'
-        if got_fail != fail or lines_out[-1] != expect:
-            sys.exit(f'selftest {label}: expected fail={fail} and {expect!r}, got fail={got_fail} and {lines_out[-1]!r}')
-        print(f'selftest {label}: ' + ('caught: ' if fail else 'pass: ') + lines_out[-1])
-
-    # Metadata/length mismatch on an allow-listed row -> MUST still fail (only byte diffs allowed).
-    for label, mutated in [
-        ('allow-listed row metadata mismatch', swap(pv[0], line0, f'{first} {meta0},9 00 01')),
-        ('allow-listed row length mismatch', swap(pv[0], line0, line0 + ' 02')),
-    ]:
-        f_list, k_list = check_compare(pv, (mutated, pv[1]), syn_allowed)
-        if len(f_list) != 1 or k_list or 'metadata mismatch' not in f_list[0][1]:
-            sys.exit(f'selftest {label}: expected metadata fail, got failed={f_list!r}, known={k_list!r}')
-        print(f'selftest {label}: caught')
-
-    # Verify every checked-in host-dependent entry through compare()'s default allow-list.
-    if host_dependent != load_host_dependent(set(ids), known_red_ids=frozenset(ledger)):
-        sys.exit('selftest checked-in host-dependent table was not loaded')
-    if host_dependent:
-        by_dev = {}
-        for (rid, dev), remover in host_dependent.items():
-            by_dev.setdefault(dev, []).append((rid, remover))
-        for dev, items in by_dev.items():
-            dev_base = fake(device=dev)
-            dev_lines = list(dev_base[0])
-            for rid, _ in items:
-                rline = next(l for l in dev_lines if l.startswith(f'{rid} '))
-                dev_lines = swap(dev_lines, rline, rline[:-2] + '02')
-            f_list, k_list = check_compare(dev_base, (dev_lines, dev_base[1]), None)
-            if f_list or len(k_list) != len(items):
-                sys.exit(f'selftest checked-in entries on {dev}: got failed={f_list!r}, known={k_list!r}')
-            known_by_id = dict(k_list)
-            if set(known_by_id) != {rid for rid, _ in items}:
-                sys.exit(f'selftest checked-in entries on {dev}: ids mismatch {sorted(known_by_id)!r}')
-            for rid, remover in items:
-                if f'known host-dependent ({remover})' not in known_by_id[rid]:
-                    sys.exit(f'selftest checked-in entry {rid}: unexpected {known_by_id[rid]!r}')
-            other_dev = 'Other GPU' if dev == 'Apple M5 Max' else 'Apple M5 Max'
-            other_base = fake(device=other_dev)
-            other_lines = list(other_base[0])
-            for rid, _ in items:
-                rline = next(l for l in other_lines if l.startswith(f'{rid} '))
-                other_lines = swap(other_lines, rline, rline[:-2] + '02')
-            f_list, k_list = check_compare(other_base, (other_lines, other_base[1]), None)
-            if len(f_list) != len(items) or k_list:
-                sys.exit(f'selftest checked-in entries on {other_dev}: expected {len(items)} fails, got failed={f_list!r}, known={k_list!r}')
-            print(f'selftest checked-in host-dependent entries ({len(items)} on {dev}): pass')
-
-    # Parser guards for load_host_dependent() and known-red ledger disjointness.
+    # Parser guards for load_host_dependent(): kind=gpu_test stays validated; kind=parity is refused.
+    if not load_host_dependent():
+        sys.exit('selftest checked-in host-dependent table has no gpu_test entries')
     with tempfile.TemporaryDirectory() as tmpdir:
         td = Path(tmpdir)
         hdr = '# Host-dependent allowances.\nkind\tid\tdevice\tremover\n'
-        allowed_row = 'mlx_log2'
         valid_gpu_test = 'gpu_tests.sdpa.test.gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, affine + null weight/bias) bit-exact vs Stock MLX 0.33.0'
         empty_p = td/'empty.tsv'
         empty_p.write_bytes(hdr.encode())
-        if load_host_dependent(set(ids), empty_p, known_red_ids=frozenset()) != {}:
-            sys.exit('selftest empty host-dependent table: expected {}')
+        if load_host_dependent(empty_p) != set():
+            sys.exit('selftest empty host-dependent table: expected empty set')
         print('selftest empty host-dependent table: pass')
 
-        # A valid gpu_test row passes validation and is NOT returned as a parity allow-list entry.
         gpu_only_p = td/'gpu_only.tsv'
         gpu_only_p.write_bytes((hdr + f'gpu_test\t{valid_gpu_test}\tM5\t#667\n').encode())
-        if load_host_dependent(set(ids), gpu_only_p, known_red_ids=frozenset()) != {}:
-            sys.exit('selftest gpu_test row must not leak into parity entries')
-        print('selftest gpu_test row isolated from parity entries: pass')
-
-        # Known-red ledger overlap must be refused, with the ids from the ledger's one parser.
-        ledger_p = td/'parity-known-red.tsv'
-        ledger_p.write_bytes(
-            ('# Known red\nid\tissue\tquicksilver_sha256\n'
-             f'{allowed_row}\t#919\t' + '0' * 64 + '\n').encode()
-        )
-        parsed_ledger_ids = frozenset(load_ledger(ids, ledger_p))
-        if parsed_ledger_ids != frozenset({allowed_row}):
-            sys.exit(f'selftest load_ledger ids: unexpected {parsed_ledger_ids!r}')
-        overlap_p = td/'overlap.tsv'
-        overlap_p.write_bytes((hdr + f'parity\t{allowed_row}\tApple Paravirtual device\t#919\n').encode())
-        try:
-            load_host_dependent(set(ids), overlap_p, known_red_ids=parsed_ledger_ids)
-        except SystemExit as exc:
-            if 'cannot appear in both tables' not in str(exc):
-                sys.exit(f'selftest parser known-red overlap: unexpected {str(exc)!r}')
-            print(f'selftest parser known-red overlap: caught: {exc}')
-        else:
-            sys.exit('selftest parser known-red overlap: accepted overlapping row')
+        if load_host_dependent(gpu_only_p) != {valid_gpu_test}:
+            sys.exit('selftest valid gpu_test row did not parse')
+        print('selftest valid gpu_test row: pass')
 
         bad_cases = [
-            ('unknown kind', hdr + f'other\t{allowed_row}\tApple Paravirtual device\t#919\n', 'unknown kind'),
-            ('unknown row id', hdr + 'parity\tno_such_row\tApple Paravirtual device\t#919\n', 'unknown parity case id'),
-            ('row outside 8 named ids', hdr + f'parity\t{first}\tApple Paravirtual device\t#919\n', 'outside the 8 temporary #919 rows'),
-            ('duplicate entry', hdr + f'parity\t{allowed_row}\tApple Paravirtual device\t#919\nparity\t{allowed_row}\tApple Paravirtual device\t#919\n', 'duplicate entry'),
-            ('wildcard device', hdr + f'parity\t{allowed_row}\tApple*\t#919\n', 'wildcards'),
-            ('padded device', hdr + f'parity\t{allowed_row}\t Apple Paravirtual device \t#919\n', 'surrounding spaces'),
-            ('bad remover format', hdr + f'parity\t{allowed_row}\tApple Paravirtual device\t919\n', 'remover must be #919'),
-            ('other remover pr', hdr + f'parity\t{allowed_row}\tApple Paravirtual device\t#999\n', 'remover must be #919'),
+            ('removed parity kind', hdr + 'parity\tmlx_log2\tApple Paravirtual device\t#919\n', "unknown kind 'parity'"),
+            ('unknown kind', hdr + f'other\t{valid_gpu_test}\tM5\t#667\n', 'unknown kind'),
+            ('wildcard device', hdr + f'gpu_test\t{valid_gpu_test}\tM*\t#667\n', 'wildcards'),
+            ('padded device', hdr + f'gpu_test\t{valid_gpu_test}\t M5 \t#667\n', 'surrounding spaces'),
             ('gpu_test non-family device', hdr + f'gpu_test\t{valid_gpu_test}\tnot-paravirtual\t#667\n', 'gpu_test device must name a chip family'),
             ('gpu_test paravirtual device', hdr + f'gpu_test\t{valid_gpu_test}\tApple Paravirtual device\t#667\n', 'gpu_test device must name a chip family'),
             ('gpu_test bad remover', hdr + f'gpu_test\t{valid_gpu_test}\tM5\t667\n', 'gpu_test remover must be an issue #N'),
             ('gpu_test unknown test', hdr + 'gpu_test\tgpu_tests.sdpa.test.does_not_exist\tM5\t#667\n', 'does not match a test'),
             ('gpu_test duplicate', hdr + f'gpu_test\t{valid_gpu_test}\tM5\t#667\ngpu_test\t{valid_gpu_test}\tM5\t#667\n', 'duplicate gpu_test entry'),
-            ('crlf', (hdr + f'parity\t{allowed_row}\tApple Paravirtual device\t#919\n').replace('\n', '\r\n'), 'no \\r'),
+            ('crlf', (hdr + f'gpu_test\t{valid_gpu_test}\tM5\t#667\n').replace('\n', '\r\n'), 'no \\r'),
             ('wrong header', 'id\tdevice\tremover\n', 'the header must be'),
-            ('wrong column count', hdr + f'parity\t{allowed_row}\tApple Paravirtual device\n', 'expected 4 non-empty columns'),
-            ('empty column', hdr + f'parity\t{allowed_row}\t\t#919\n', 'expected 4 non-empty columns'),
-            ('blank line', hdr + '\n' + f'parity\t{allowed_row}\tApple Paravirtual device\t#919\n', 'no blank line'),
+            ('wrong column count', hdr + f'gpu_test\t{valid_gpu_test}\tM5\n', 'expected 4 non-empty columns'),
+            ('empty column', hdr + f'gpu_test\t{valid_gpu_test}\t\t#667\n', 'expected 4 non-empty columns'),
+            ('blank line', hdr + '\n' + f'gpu_test\t{valid_gpu_test}\tM5\t#667\n', 'no blank line'),
         ]
         for label, content, expect in bad_cases:
             p = td/(label.replace(' ', '_') + '.tsv')
             p.write_bytes(content.encode())
             try:
-                load_host_dependent(set(ids), p, known_red_ids=frozenset())
+                load_host_dependent(p)
             except SystemExit as exc:
                 if expect not in str(exc):
                     sys.exit(f'selftest parser {label}: expected {expect!r}, got {str(exc)!r}')
@@ -808,7 +651,7 @@ def selftest():
             if label == 'symlink':
                 target.symlink_to(empty_p)
             try:
-                load_host_dependent(set(ids), target, known_red_ids=frozenset())
+                load_host_dependent(target)
             except SystemExit as exc:
                 if 'not a symlink or missing' not in str(exc):
                     sys.exit(f'selftest parser {label}: unexpected {str(exc)!r}')
@@ -949,7 +792,7 @@ if __name__ == '__main__':
             actual,native_calls,native_device=run(binaries[aot, native_set],'quicksilver',dict(clean, **order_env))
             label = f'{name}, AOT {aot}'
             print(f'{label}: quicksilver device: {native_device}')
-            failed, known = compare(ref, actual, stock_device, native_device)
+            failed = compare(ref, actual, stock_device, native_device)
             both = stock_calls & native_calls
             print(f'{label}: executed on both providers: {len(both)}/{len(native)} ({len(both)/len(native):.2%})')
             print(f'{label}: unreached:', ', '.join(f'{n} ({UNCALLABLE[n]})' for n in sorted(native - both)) or 'none')
@@ -960,7 +803,7 @@ if __name__ == '__main__':
                       if 'stock comparison' in line.split('\t')[1]} & native
             if mapped != both:
                 sys.exit(f'Execution and coverage map disagree: {sorted(mapped ^ both)}')
-            lines_out, arm_failed = run_verdict(failed, known, actual, ledger)
+            lines_out, arm_failed = run_verdict(failed, actual, ledger)
             for line in lines_out:
                 print(f'{label}: {line}')
             any_failed |= arm_failed

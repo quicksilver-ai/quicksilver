@@ -68,21 +68,6 @@ static QS_DEVICE QS_FORCEINLINE uint4 qs_mxfp4_unpack_u64_to_i8x16(ulong packed8
     );
 }
 
-/// Branchless FTZ-safe E8M0 scale decoder encoding `4 * (0.5 * 2^(e8m0 - 127)) = 2^(e8m0 - 126)`,
-/// paired with `sx = x_scale * 0.25f` (or `d * 0.25f` in GEMV) so `fold_elem` executes a single
-/// branchless `fma(c_val * sxb[r], swb[n], acc)` with zero subnormal flush-to-zero loss:
-/// - `e8m0 == 0`      -> `2^-126` (normal; `0.25 * 2^-126 = 0.5 * 2^-127`, exact)
-/// - `e8m0 == 1`      -> `2^-125` (normal; `0.25 * 2^-125 = 0.5 * 2^-126`, exact)
-/// - `e8m0 in 2..253` -> `2^(e8m0 - 126)` (normal, exact)
-/// - `e8m0 == 254`    -> `FLT_MAX = (1 - 2^-24) * 2^+128` (finite, 0*FLT_MAX == 0, 0-ULP in BF16)
-/// - `e8m0 == 255`    -> `qNaN` (`0x7fc00000u`)
-static QS_DEVICE QS_FORCEINLINE float qs_mxfp4_e8m0_to_sw_x4(qs_u8 e8m0) {
-    const uint bits = (e8m0 == 255u) ? 0x7fc00000u
-                    : (e8m0 == 254u) ? 0x7f7fffffu
-                    : (((uint)e8m0 + 1u) << 23u);
-    return as_type<float>(bits);
-}
-
 /// Loads 8 contiguous packed split-MXFP4 nibble bytes at 8-byte-aligned offset `byte_off` from
 /// `base_u8` (`w_nibbles [N, K/2]` u8 / `[N, K/8]` u32). Uses a single 64-bit aligned load when
 /// `base_u8` is 8-byte aligned (all Metal buffers and K/2-strided slices since K % 32 == 0).
@@ -275,7 +260,7 @@ struct Mxfp4Int8TgpWeightLoader {
     ) {
         const device qs_u8* base_u8 = reinterpret_cast<const device qs_u8*>(b.qs__op_w_packed);
         const size_t blk = (size_t)n_safe * (size_t)nb + (size_t)blk_idx;
-        return qs_mxfp4_e8m0_to_sw_x4(base_u8[blk * 17ul + 16ul]);
+        return qs_fmt_mxfp4_e8m0_to_sw_x4(base_u8[blk * 17ul + 16ul]);
     }
 #endif
 };
@@ -323,7 +308,7 @@ struct Mxfp4Int8InlineScaleFold {
                 const int cc = metal::min(n0 + (int)col, N - 1);
                 const size_t blk_idx = (size_t)cc * nb_total + g_base + (size_t)blk;
                 sw[(size_t)blk * (size_t)BN + (size_t)col] =
-                    qs_mxfp4_e8m0_to_sw_x4(base_u8[blk_idx * 17ul + 16ul]);
+                    qs_fmt_mxfp4_e8m0_to_sw_x4(base_u8[blk_idx * 17ul + 16ul]);
             }
         } else {
             const qs_u32 total_n = (qs_u32)cnt * BN;
@@ -332,7 +317,7 @@ struct Mxfp4Int8InlineScaleFold {
                 const qs_u32 col = idx % BN;
                 const int cc = metal::min(n0 + (int)col, N - 1);
                 const size_t blk_idx = (size_t)cc * nb_total + g_base + (size_t)blk;
-                sw[idx] = qs_mxfp4_e8m0_to_sw_x4(base_u8[blk_idx * 17ul + 16ul]);
+                sw[idx] = qs_fmt_mxfp4_e8m0_to_sw_x4(base_u8[blk_idx * 17ul + 16ul]);
             }
         }
     }
@@ -372,7 +357,7 @@ struct Mxfp4Int8InlineScaleFold {
                 const int cc = metal::min(n0_local + (int)col, N - 1);
                 const size_t blk_idx = (size_t)(expert_n_base + cc) * nb_total + (size_t)(g0 + (int)blk);
                 sw[(size_t)blk * (size_t)BN + (size_t)col] =
-                    qs_mxfp4_e8m0_to_sw_x4(base_u8[blk_idx * 17ul + 16ul]);
+                    qs_fmt_mxfp4_e8m0_to_sw_x4(base_u8[blk_idx * 17ul + 16ul]);
             }
         } else {
             const qs_u32 total_n = (qs_u32)cnt * BN;
@@ -381,7 +366,7 @@ struct Mxfp4Int8InlineScaleFold {
                 const qs_u32 col = idx % BN;
                 const int cc = metal::min(n0_local + (int)col, N - 1);
                 const size_t blk_idx = (size_t)(expert_n_base + cc) * nb_total + (size_t)(g0 + (int)blk);
-                sw[idx] = qs_mxfp4_e8m0_to_sw_x4(base_u8[blk_idx * 17ul + 16ul]);
+                sw[idx] = qs_fmt_mxfp4_e8m0_to_sw_x4(base_u8[blk_idx * 17ul + 16ul]);
             }
         }
     }
@@ -522,13 +507,13 @@ struct Mxfp4SplitInt8TgpWeightLoader {
         int nb
     ) {
         const size_t blk = (size_t)n_safe * (size_t)nb + (size_t)blk_idx;
-        return qs_mxfp4_e8m0_to_sw_x4(b.qs__op_w_scales[blk]);
+        return qs_fmt_mxfp4_e8m0_to_sw_x4(b.qs__op_w_scales[blk]);
     }
 #endif
 };
 
 /// Companion K-block scale fold for `Mxfp4SplitInt8TgpWeightLoader`: stages `x_scale [M, K/32] * 0.25f`
-/// and reads split UE8M0 bytes from `w_scales [N, K/32]` via `qs_mxfp4_e8m0_to_sw_x4` (0-ULP bit-identical
+/// and reads split UE8M0 bytes from `w_scales [N, K/32]` via `qs_fmt_mxfp4_e8m0_to_sw_x4` (0-ULP bit-identical
 /// to `Mxfp4Int8InlineScaleFold` on dense `NaxMatmulCore` and grouped `NaxInt8MoeCore`).
 struct Mxfp4SplitInt8InlineScaleFold {
     QS_STATIC_CONSTEXPR bool uses_w_scales = true;
@@ -567,7 +552,7 @@ struct Mxfp4SplitInt8InlineScaleFold {
                 const int cc = metal::min(n0 + (int)col, N - 1);
                 const size_t blk_idx = (size_t)cc * nb_total + g_base + (size_t)blk;
                 sw[(size_t)blk * (size_t)BN + (size_t)col] =
-                    qs_mxfp4_e8m0_to_sw_x4(s_u8[blk_idx]);
+                    qs_fmt_mxfp4_e8m0_to_sw_x4(s_u8[blk_idx]);
             }
         } else {
             const qs_u32 total_n = (qs_u32)cnt * BN;
@@ -576,7 +561,7 @@ struct Mxfp4SplitInt8InlineScaleFold {
                 const qs_u32 col = idx % BN;
                 const int cc = metal::min(n0 + (int)col, N - 1);
                 const size_t blk_idx = (size_t)cc * nb_total + g_base + (size_t)blk;
-                sw[idx] = qs_mxfp4_e8m0_to_sw_x4(s_u8[blk_idx]);
+                sw[idx] = qs_fmt_mxfp4_e8m0_to_sw_x4(s_u8[blk_idx]);
             }
         }
     }
@@ -616,7 +601,7 @@ struct Mxfp4SplitInt8InlineScaleFold {
                 const int cc = metal::min(n0_local + (int)col, N - 1);
                 const size_t blk_idx = (size_t)(expert_n_base + cc) * nb_total + (size_t)(g0 + (int)blk);
                 sw[(size_t)blk * (size_t)BN + (size_t)col] =
-                    qs_mxfp4_e8m0_to_sw_x4(s_u8[blk_idx]);
+                    qs_fmt_mxfp4_e8m0_to_sw_x4(s_u8[blk_idx]);
             }
         } else {
             const qs_u32 total_n = (qs_u32)cnt * BN;
@@ -625,7 +610,7 @@ struct Mxfp4SplitInt8InlineScaleFold {
                 const qs_u32 col = idx % BN;
                 const int cc = metal::min(n0_local + (int)col, N - 1);
                 const size_t blk_idx = (size_t)(expert_n_base + cc) * nb_total + (size_t)(g0 + (int)blk);
-                sw[idx] = qs_mxfp4_e8m0_to_sw_x4(s_u8[blk_idx]);
+                sw[idx] = qs_fmt_mxfp4_e8m0_to_sw_x4(s_u8[blk_idx]);
             }
         }
     }

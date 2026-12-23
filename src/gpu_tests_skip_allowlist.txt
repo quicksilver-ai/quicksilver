@@ -22,9 +22,6 @@ gpu_tests.fusion.test.gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R,
 gpu_tests.attn.test.gpu: quickgroup-attn BF16 dense NAX SDPA f64 parity + 2-pass bit-exact handoff + non-causal kL<qL
 gpu_tests.attn.test.gpu: quickgroup-attn BF16 lane D=256 split-KV strided chain + verify tree + W=16 vs W=1 row invariance
 gpu_tests.attn.test.gpu: quickgroup-attn BF16 QKV packed-page affine 4/8-bit KV f64 parity + planted control
-# #922 red-first NAX execution test (executes nax_int8 MXFP4 kernel; requires Metal 4.0 NAX):
-# Remover: #922 PR 1a (PD5 replaces NAX execution test with non-NAX weight-admission refusal):
-gpu_tests.codec_edge_red.test.gpu: #922 PR R D12 red-first: nax_int8 MXFP4 e8m0=254 yields finite instead of +-inf / admission refusal
 
 # Metal 3 MTLResidencySet tests (unsupported on Apple Paravirtual Apple5 GPU):
 gpu_tests.runtime.test.gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue release and concurrent commits
