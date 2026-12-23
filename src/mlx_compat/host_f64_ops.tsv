@@ -1,0 +1,83 @@
+# Single authoritative list of mlx_compat operations that handle logical `mlx_dtype`
+# (including CPU-only host `float64`). Embedded at comptime by `src/mlx_compat/host_f64_ops.zig`
+# (enforced by `logicalBoxFromArr(comptime op, ...)`) and cross-checked by `scripts/abi/parity.py`
+# (every exported op listed here must be covered by an `f64.*` parity row, and every `f64_stream`
+# op must also be covered in `f64.gpu_refusals`).
+# Any op NOT listed here goes through `deviceBoxFromArr` and refuses `float64`/`complex64`
+# before reading dtype, storage, or shape.
+#
+# Columns: op	category	parity_gate
+op	category	parity_gate
+mlx_array_new_data	create	f64
+mlx_array_set_data	create	f64
+mlx_array_new_double	create	f64
+mlx_array_new_float64	create	f64
+mlx_array_dim	meta	f64
+mlx_array_dtype	meta	f64
+mlx_array_ndim	meta	f64
+mlx_array_size	meta	f64
+mlx_array_itemsize	meta	f64
+mlx_array_nbytes	meta	f64
+mlx_array_shape	meta	f64
+mlx_array_strides	meta	f64
+_mlx_array_is_available	meta	host
+_mlx_array_is_row_contiguous	meta	host
+mlx_array_data_raw	data	host
+mlx_array_data_float64	data	f64
+mlx_array_data_uint8	data	f64
+mlx_array_item_bool	scalar	f64
+mlx_array_item_float32	scalar	f64
+mlx_array_item_float64	scalar	f64
+mlx_array_item_float16	scalar	f64
+mlx_array_item_bfloat16	scalar	f64
+mlx_array_item_int8	scalar	f64
+mlx_array_item_int16	scalar	f64
+mlx_array_item_int32	scalar	f64
+mlx_array_item_int64	scalar	f64
+mlx_array_item_uint8	scalar	f64
+mlx_array_item_uint16	scalar	f64
+mlx_array_item_uint32	scalar	f64
+mlx_array_item_uint64	scalar	f64
+mlx_array_tostring	format	f64
+mlx_eval	sync	f64
+mlx_async_eval	sync	f64
+mlx_array_eval	sync	f64
+mlx_reshape	view	f64_stream
+mlx_flatten	view	f64_stream
+mlx_unflatten	view	f64_stream
+mlx_transpose	view	f64_stream
+mlx_transpose_axes	view	f64_stream
+mlx_swapaxes	view	f64_stream
+mlx_moveaxis	view	f64_stream
+mlx_expand_dims	view	f64_stream
+mlx_expand_dims_axes	view	f64_stream
+mlx_squeeze	view	f64_stream
+mlx_squeeze_axis	view	f64_stream
+mlx_squeeze_axes	view	f64_stream
+mlx_broadcast_to	view	f64_stream
+mlx_broadcast_arrays	view	f64_stream
+mlx_as_strided	view	f64_stream
+mlx_slice	view	f64_stream
+mlx_split	view	f64_stream
+mlx_split_sections	view	f64_stream
+mlx_view	view	f64_stream
+mlx_copy	view	f64_stream
+mlx_contiguous	view	f64_stream
+mlx_stop_gradient	view	f64_stream
+mlx_load	io	f64_stream
+mlx_zeros	alloc	f64_stream
+mlx_zeros_like	alloc	f64_stream
+mlx_zeros_like_dtype	alloc	f64_stream
+mlx_linspace	alloc	f64_stream
+mlx_linspace_endpoint	alloc	f64_stream
+mlx_full	alloc	f64_stream
+mlx_pad_scalar	scalar_in	f64
+mlx_astype	cast	f64_stream
+mlx_negative	unary	f64_stream
+mlx_add	binary	f64_stream
+mlx_subtract	binary	f64_stream
+mlx_multiply	binary	f64_stream
+mlx_divide	binary	f64_stream
+mlx_minimum	binary	f64_stream
+mlx_maximum	binary	f64_stream
+mlx_power	binary	f64_stream
