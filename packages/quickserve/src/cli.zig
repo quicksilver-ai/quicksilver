@@ -10,15 +10,15 @@ pub const USAGE = std.fmt.comptimePrint(
     \\qsrv — Minimalistic OpenAI-Compatible HTTP Server for Quicksilver (quickserve)
     \\
     \\Usage:
-    \\  qsrv --model <dir> [options]
-    \\  qsrv bench --model <dir> --workloads <dir> [options]
+    \\  qsrv [--model <dir|pkg>] [options]
+    \\  qsrv bench [--model <dir|pkg>] --workloads <dir> [options]
     \\  qsrv recipe show [--json] [--recipe <name>] [--variant <name>] [--engine <{s}|pkg|path>]
     \\
     \\Options:
-    \\  --model <dir>               Model directory (required for serving and bench)
+    \\  --model <dir|pkg>           Model directory or installed qpk weight pack (auto-resolved from .quickpack/weights/ if omitted)
     \\  --workloads <dir>           Workload directory (order.txt, SHA256SUMS, bodies; required for bench)
     \\  --warmup <full|short|none>  Bench warm-up mode: full (default), short ({d}-tok first prompt), or none
-    \\  --engine <{s}|pkg|path> Engine source: '{s}' (default), package name, or .dylib/.so path
+    \\  --engine <{s}|pkg|path> Engine source: package name, .dylib/.so path, or '{s}' (default) when no qpk model is installed
     \\  --host <addr>               Bind address (default: {s})
     \\  --port <u16>                Bind port (default: {d})
     \\  --served-model-name <name>  Override model ID advertised by /v1/models
@@ -51,8 +51,10 @@ pub const USAGE = std.fmt.comptimePrint(
 pub const RecipeShowArgs = struct {
     json: bool = false,
     model_dir: []const u8 = "",
+    model_set: bool = false,
     use_generation_config: bool = false,
     engine: []const u8 = DEFAULT_ENGINE,
+    engine_set: bool = false,
     recipe: ?[]const u8 = null,
     variant: ?[]const u8 = null,
     context: ?u32 = null,
@@ -65,7 +67,9 @@ pub const RecipeShowArgs = struct {
 
 pub const CliArgs = struct {
     model_dir: []const u8 = "",
+    model_set: bool = false,
     engine: []const u8 = DEFAULT_ENGINE,
+    engine_set: bool = false,
     host: []const u8 = http_server.DEFAULT_HOST,
     port: u16 = http_server.DEFAULT_PORT,
     served_model_name: ?[]const u8 = null,
@@ -174,11 +178,13 @@ pub fn parseRecipeShowArgs(args: []const []const u8) ParseError!RecipeShowArgs {
             if (val.len == 0) return error.InvalidValue;
             seen_model = true;
             out.model_dir = val;
+            out.model_set = true;
         } else if (std.mem.eql(u8, arg, "--engine")) {
             if (seen_engine) return error.DuplicateFlag;
             if (val.len == 0) return error.InvalidValue;
             seen_engine = true;
             out.engine = val;
+            out.engine_set = true;
         } else if (std.mem.eql(u8, arg, "--recipe")) {
             if (seen_recipe) return error.DuplicateFlag;
             if (val.len == 0) return error.InvalidValue;
@@ -214,9 +220,6 @@ pub fn parseRecipeShowArgs(args: []const []const u8) ParseError!RecipeShowArgs {
         } else {
             return error.UnknownFlag;
         }
-    }
-    if (out.use_generation_config and out.model_dir.len == 0) {
-        return error.MissingModel;
     }
     return out;
 }
@@ -284,6 +287,7 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
             if (next_val.len == 0) return error.InvalidValue;
             seen_model = true;
             out.serve.model_dir = next_val;
+            out.serve.model_set = true;
         } else if (mode == .bench and std.mem.eql(u8, arg, "--workloads")) {
             if (seen_workloads) return error.DuplicateFlag;
             if (next_val.len == 0) return error.InvalidValue;
@@ -298,6 +302,7 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
             if (next_val.len == 0) return error.InvalidValue;
             seen_engine = true;
             out.serve.engine = next_val;
+            out.serve.engine_set = true;
         } else if (mode == .serve and std.mem.eql(u8, arg, "--host")) {
             if (seen_host) return error.DuplicateFlag;
             if (next_val.len == 0) return error.InvalidValue;
@@ -378,7 +383,6 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
         }
     }
 
-    if (!seen_model) return error.MissingModel;
     if (mode == .bench and !seen_workloads) return error.MissingWorkloads;
     if (seen_template and seen_template_variant) return error.ConflictingFlags;
     return out;

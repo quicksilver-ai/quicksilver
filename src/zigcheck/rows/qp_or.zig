@@ -1188,13 +1188,6 @@ pub const rows = [_]Row{
                 .remover = "none: SAFE optional project manifest helper",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/lookup.zig", .decl = "resolveEntrypoint" },
-                .name = "switch_arm",
-                .count = 1,
-                .reason = "returns null only on LookupError.LockfileMissing when reading optional lockfile; all other errors propagate",
-                .remover = "none: SAFE optional lockfile lookup in resolveEntrypoint",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "buildScanTrust" },
                 .name = "catch",
                 .count = 1,
