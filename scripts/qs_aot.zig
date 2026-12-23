@@ -2473,7 +2473,7 @@ test "qs_aot: stableUnitStem and stableLibFilename are index-independent and uni
                 .source = u.source,
                 .mode = mode,
                 .metal_std = u.metal_std,
-                .sha256 = .{0} ** 32,
+                .sha256 = @splat(0),
                 .lib_filename = lib_fn,
             });
         }
@@ -2490,7 +2490,7 @@ test "qs_aot: checkUniqueJobLibFilenames refuses duplicate (stable_stem, mode) c
             .source = "",
             .mode = .mlx_safe,
             .metal_std = .metal3_2,
-            .sha256 = .{0} ** 32,
+            .sha256 = @splat(0),
             .lib_filename = "a_metal__mlx_safe.metallib",
         },
         .{
@@ -2499,7 +2499,7 @@ test "qs_aot: checkUniqueJobLibFilenames refuses duplicate (stable_stem, mode) c
             .source = "",
             .mode = .mlx_safe,
             .metal_std = .metal3_2,
-            .sha256 = .{0} ** 32,
+            .sha256 = @splat(0),
             .lib_filename = "a_metal__mlx_safe.metallib",
         },
     };
