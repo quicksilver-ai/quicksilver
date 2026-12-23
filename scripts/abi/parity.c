@@ -2623,6 +2623,18 @@ static void f_sdpa_gqa8_masked(const row *r) {
 // More queries than keys under the causal mask: the layout sdpa256_attention.py:264-268 keeps
 // away from the fused kernel. The row compares whether each provider refuses it.
 static void f_sdpa_gqa8_fused_refusal(const row *r) { sdpa_gqa8_mode(r,r->param>1?"causal":"",none,true,true); }
+// General GQA vector/2-pass SDPA: k, v are (B,HKV,SK,D) (seeds[0], seeds[2]);
+// param = gqa * 100 + sq * 10 + causal_bit (0 or 1). q is (B, gqa*HKV, sq, D) (seeds[1]).
+static void f_sdpa_gqa(const row *r) {
+    const int *d=r->dims;
+    int causal=r->param%10, sq=(r->param/10)%10, gqa=r->param/100;
+    mlx_array k=signed_in(r,0), v=signed_in(r,2);
+    mlx_array q=make_with(r->dt,(int[]){d[0],gqa*d[1],sq,d[3]},4,r->seeds[1],signed_value);
+    float scale=(float)(1.0/sqrt((double)d[3]));
+    const char *mask=causal ? "causal" : "";
+    RUN(sdpa_call(q,k,v,scale,mask,none,none,false));
+    release(q); release(k); release(v);
+}
 // Depthwise conv1d, kernel 4, stride 1, no padding, dilation param: x (1,L,C) is the row (seeds[0]);
 // w (C,4,1) seeds[1].
 static void f_conv1d_dw_k4(const row *r) {
@@ -4795,6 +4807,129 @@ static void f_all_any_empty(const row *r) {
     else if(r->param==1) RUN(mlx_any_axis(&y,x,1,true,s));
     else if(r->param==2) RUN(mlx_all(&y,x,false,s));
     else RUN(mlx_any(&y,x,false,s));
+    release(x);
+}
+static mlx_array make_prod_in(const row *r) {
+    note_input(r,r->dt);
+    size_t n=1;
+    for(int i=0;i<r->rank;i++) n*=(size_t)r->dims[i];
+    unsigned char *data=malloc(n*8+8);
+    uint64_t st=(uint64_t)r->seeds[0]*0x9e3779b97f4a7c15ULL+1ULL;
+    for(size_t i=0;i<n;i++){
+        st^=st>>12; st^=st<<25; st^=st>>27;
+        uint64_t v=st*0x2545F4914F6CDD1DULL;
+        int sgn=(v&1)?-1:1;
+        // Keep floats near +-1 so long reductions (up to 5000 elements) stay finite and sensitive to every lane.
+        float fv=(float)sgn*(1.0f+((float)((int)((v>>8)&31)-15))*0.0005f);
+        switch(r->dt){
+            case MLX_BOOL: ((bool*)data)[i]=((v>>4)&7)!=0; break;
+            case MLX_INT8: ((int8_t*)data)[i]=(int8_t)(sgn*(1+(int)((v>>4)&1))); break;
+            case MLX_UINT8: ((uint8_t*)data)[i]=(uint8_t)(1+((v>>4)&1)); break;
+            case MLX_INT16: ((int16_t*)data)[i]=(int16_t)(sgn*(1+(int)((v>>4)&3))); break;
+            case MLX_UINT16: ((uint16_t*)data)[i]=(uint16_t)(1+((v>>4)&3)); break;
+            case MLX_INT32: ((int32_t*)data)[i]=(int32_t)(sgn*(1+(int)((v>>4)&3))); break;
+            case MLX_UINT32: ((uint32_t*)data)[i]=(uint32_t)(1+((v>>4)&3)); break;
+            case MLX_INT64: ((int64_t*)data)[i]=(int64_t)(sgn*(1+(int)((v>>4)&3))); break;
+            case MLX_UINT64: ((uint64_t*)data)[i]=(uint64_t)(1+((v>>4)&3)); break;
+            case MLX_FLOAT32: ((float*)data)[i]=fv; break;
+            case MLX_FLOAT16: ((_Float16*)data)[i]=(_Float16)fv; break;
+            case MLX_BFLOAT16: ((uint16_t*)data)[i]=bf16_bits(fv); break;
+            default: exit(3);
+        }
+    }
+    mlx_array a=mlx_array_new_data(data,r->dims,r->rank,r->dt);
+    free(data);
+    return a;
+}
+static void f_prod_all(const row *r) {
+    mlx_array x=make_prod_in(r);
+    RUN(mlx_prod(&y,x,r->param!=0,s));
+    release(x);
+}
+static const struct { int axis; bool keep; } prod_axis_cases[]={
+    {0,false},{1,false},{1,true},{-1,false}};
+static void f_prod_axis(const row *r) {
+    mlx_array x=make_prod_in(r);
+    RUN(mlx_prod_axis(&y,x,prod_axis_cases[r->param].axis,prod_axis_cases[r->param].keep,s));
+    release(x);
+}
+static void f_prod_axes(const row *r) {
+    mlx_array x=make_prod_in(r);
+    RUN(mlx_prod_axes(&y,x,sum_cases[r->param].axes,sum_cases[r->param].n,sum_cases[r->param].keep,s));
+    release(x);
+}
+static void f_prod_empty(const row *r) {
+    mlx_dtype dt=(mlx_dtype)r->param;
+    uint64_t z=0;
+    mlx_array x=mlx_array_new_data(&z,(int[]){2,0,3},3,dt);
+    RUN(mlx_prod_axis(&y,x,1,false,s));
+    release(x);
+}
+static void f_prod_special(const row *r) {
+    static const float vals[16]={
+        -0.0f, 0.0f, -1.5f, 1.5f,
+        NAN, 1.0f, -INFINITY, 2.0f,
+        -INFINITY, INFINITY, -0.0f, 1.0f,
+        2.0f, -2.0f, 0.5f, -0.5f,
+    };
+    note_input(r,r->dt);
+    unsigned char data[16*4];
+    for(int i=0;i<16;i++){
+        float v=vals[i];
+        switch(r->dt){
+            case MLX_FLOAT32: ((float*)data)[i]=v; break;
+            case MLX_FLOAT16: ((_Float16*)data)[i]=(_Float16)v; break;
+            case MLX_BFLOAT16: ((uint16_t*)data)[i]=bf16_bits(v); break;
+            default: exit(3);
+        }
+    }
+    mlx_array x=mlx_array_new_data(data,(int[]){4,4},2,r->dt);
+    if(r->param==0) RUN(mlx_prod_axis(&y,x,1,false,s));
+    else RUN(mlx_prod(&y,x,false,s));
+    release(x);
+}
+// Exercises every Stock MLX reduction plan/strategy including transposed & strided views:
+// 0: row_simple (sum axis=1, rows>=32, row_size>64)
+// 1: row_looped (sum axis=1, rows<32, row_size>64)
+// 2: col_longcolumn (sum axis=1, inner<32, R>=1024)
+// 3: col_2pass (sum axis=1, inner>=32, R>256)
+// 4: col_looped (sum axis=1, 32<=R<=256)
+// 5: GeneralContiguousReduce (transpose 3D [2,0,1] then sum axis=1 -> stride 1 in non-contig view)
+// 6: GeneralStridedReduce (transpose 3D [1,0,2] then sum axis=0 -> strided view with contig tail)
+// 7: GeneralReduce (transpose 2D [1,0] + slice stride 2, then sum axis=0 -> contiguous copy + reduce)
+// 8: row_simple max
+// 9: col_2pass min
+// 10: row_looped non-row sum axes={0,2}
+// 11: col_looped non-col sum axes={0,1} on 4D [3,4,5,7]
+static void f_stock_red(const row *r) {
+    mlx_array x=make_reduce_in(r);
+    if(r->param==0||r->param==1||r->param==2||r->param==3||r->param==4){
+        RUN(mlx_sum_axis(&y,x,1,false,s));
+    }else if(r->param==5){
+        mlx_array t=mlx_array_new();
+        OK(mlx_transpose_axes(&t,x,(int[]){0,2,1},3,s));
+        RUN(mlx_sum_axis(&y,t,1,false,s));
+        release(t);
+    }else if(r->param==6){
+        mlx_array t=mlx_array_new();
+        OK(mlx_transpose_axes(&t,x,(int[]){1,0,2},3,s));
+        RUN(mlx_sum_axis(&y,t,0,false,s));
+        release(t);
+    }else if(r->param==7){
+        mlx_array t=mlx_array_new(), sl=mlx_array_new();
+        OK(mlx_transpose_axes(&t,x,(int[]){1,0},2,s));
+        OK(mlx_slice(&sl,t,(int[]){0,0},2,(int[]){r->dims[1],r->dims[0]},2,(int[]){2,2},2,s));
+        RUN(mlx_sum_axis(&y,sl,0,false,s));
+        release(sl); release(t);
+    }else if(r->param==8){
+        RUN(mlx_max_axis(&y,x,1,false,s));
+    }else if(r->param==9){
+        RUN(mlx_min_axis(&y,x,1,false,s));
+    }else if(r->param==10){
+        RUN(mlx_sum_axes(&y,x,(int[]){0,2},2,false,s));
+    }else{
+        RUN(mlx_sum_axes(&y,x,(int[]){0,1},2,false,s));
+    }
     release(x);
 }
 static void f_reduce_new_refusals(const row *r) {

@@ -2501,19 +2501,17 @@ fn mlx1209NdF32(seed: u64, i: usize) f32 {
     return t / 1.3;
 }
 
-test "gpu: #1209 #1235 reduceAxis MathOrder.mlx (bf16 + f32, col/row/all, sum + mean) 0-ULP bit-exact vs Stock MLX 0.33.0" {
-    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
-    defer ctx.deinit();
+test "gpu: #1209 #1235 #1362 stock MLX reduce (bf16 + f32, col/row/all, sum + mean) 0-ULP bit-exact vs Stock MLX 0.33.0" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const ctx = m.getContext() catch |err| return handleMissingDevice(err);
 
-    const LS = test_operands.LayoutSpec;
     const CaseSpec = struct {
         name: []const u8,
         shape: []const i32,
-        out_shape: []const i32,
-        axis: usize,
+        axis: c_int,
         seed: u64,
-        route_bf16: qs.ops.ReduceAxisRoute,
-        route_f32: qs.ops.ReduceAxisRoute,
         bf_sum: []const u16,
         bf_mean: []const u16,
         f_sum: []const u32,
@@ -2526,11 +2524,8 @@ test "gpu: #1209 #1235 reduceAxis MathOrder.mlx (bf16 + f32, col/row/all, sum + 
         .{
             .name = "col_small_13",
             .shape = &.{ 2, 13, 5 },
-            .out_shape = &.{ 2, 5 },
             .axis = 1,
             .seed = 0x9ED002,
-            .route_bf16 = .mlx_small_bf16,
-            .route_f32 = .mlx_small_f32,
             .bf_sum = &.{ 0xbfb0, 0xbf8b, 0x3f1e, 0x3fba, 0xbf88, 0x3ebe, 0xbfd0, 0x3ffd, 0xbf13, 0xc045 },
             .bf_mean = &.{ 0xbdd9, 0xbdac, 0x3d43, 0x3de6, 0xbda8, 0x3ceb, 0xbe00, 0x3e1c, 0xbd35, 0xbe73 },
             .f_sum = &.{ 0xbfaff298, 0xbf895c46, 0x3f1cf120, 0x3fb9676b, 0xbf876d3a, 0x3ebd8c38, 0xbfcf51ad, 0x3ffe511e, 0xbf13266c, 0xc0454503 },
@@ -2539,11 +2534,8 @@ test "gpu: #1209 #1235 reduceAxis MathOrder.mlx (bf16 + f32, col/row/all, sum + 
         .{
             .name = "col_small_5",
             .shape = &.{ 2, 5, 5 },
-            .out_shape = &.{ 2, 5 },
             .axis = 1,
             .seed = 0x9ED010,
-            .route_bf16 = .mlx_small_bf16,
-            .route_f32 = .mlx_small_f32,
             .bf_sum = &.{ 0xbf36, 0xbf45, 0xbb00, 0x3dbc, 0x3f0f, 0xbe85, 0xbf01, 0xbf51, 0x3d44, 0xbee8 },
             .bf_mean = &.{ 0xbe12, 0xbe1e, 0xb9cd, 0x3c97, 0x3de5, 0xbd55, 0xbdcf, 0xbe27, 0x3c1d, 0xbdba },
             .f_sum = &.{ 0xbf360ea4, 0xbf44cb43, 0xbb843c00, 0x3db228cc, 0x3f0f1362, 0xbe826ddb, 0xbf018bb7, 0xbf5175b7, 0x3d4b2614, 0xbee86001 },
@@ -2552,11 +2544,8 @@ test "gpu: #1209 #1235 reduceAxis MathOrder.mlx (bf16 + f32, col/row/all, sum + 
         .{
             .name = "col_looped_32",
             .shape = &.{ 2, 32, 5 },
-            .out_shape = &.{ 2, 5 },
             .axis = 1,
             .seed = 0x9ED012,
-            .route_bf16 = .mlx_col_bf16,
-            .route_f32 = .mlx_col_f32,
             .bf_sum = &.{ 0xc014, 0xbf3b, 0xbfef, 0xc0c1, 0x401b, 0x3ef2, 0xc012, 0x3fd6, 0x40be, 0x3fd9 },
             .bf_mean = &.{ 0xbd94, 0xbcbb, 0xbd6f, 0xbe41, 0x3d9b, 0x3c72, 0xbd92, 0x3d56, 0x3e3e, 0x3d59 },
             .f_sum = &.{ 0xc0140ba3, 0xbf3a3ae8, 0xbfee7926, 0xc0c08892, 0x401b09de, 0x3ef16dd8, 0xc0115610, 0x3fd6092a, 0x40bd9632, 0x3fd9f488 },
@@ -2565,11 +2554,8 @@ test "gpu: #1209 #1235 reduceAxis MathOrder.mlx (bf16 + f32, col/row/all, sum + 
         .{
             .name = "col_looped_137_5",
             .shape = &.{ 2, 137, 5 },
-            .out_shape = &.{ 2, 5 },
             .axis = 1,
             .seed = 0x9ED01D,
-            .route_bf16 = .mlx_col_bf16,
-            .route_f32 = .mlx_col_f32,
             .bf_sum = &.{ 0xbfea, 0xc00d, 0x4009, 0x411d, 0xc05b, 0x40b4, 0xc106, 0xc026, 0x402d, 0xc09e },
             .bf_mean = &.{ 0xbc5a, 0xbc84, 0x3c80, 0x3d93, 0xbccc, 0x3d28, 0xbd7a, 0xbc9b, 0x3ca2, 0xbd14 },
             .f_sum = &.{ 0xbfe945ba, 0xc00d4a43, 0x40088f02, 0x411d78c0, 0xc05a5218, 0x40b35ecd, 0xc106587c, 0xc026a911, 0x402e801e, 0xc09dbc2b },
@@ -2578,11 +2564,8 @@ test "gpu: #1209 #1235 reduceAxis MathOrder.mlx (bf16 + f32, col/row/all, sum + 
         .{
             .name = "col_2pass_300_5",
             .shape = &.{ 2, 300, 5 },
-            .out_shape = &.{ 2, 5 },
             .axis = 1,
             .seed = 0x9ED014,
-            .route_bf16 = .mlx_col_bf16,
-            .route_f32 = .mlx_col_f32,
             .bf_sum = &.{ 0xc122, 0xc02a, 0x413c, 0xc0e0, 0x3fbc, 0x40f6, 0xc06f, 0x408e, 0x4094, 0x4123 },
             .bf_mean = &.{ 0xbd0a, 0xbc11, 0x3d20, 0xbcbf, 0x3ba0, 0x3cd1, 0xbc4c, 0x3c72, 0x3c7c, 0x3d0b },
             .f_sum = &.{ 0xc1228eec, 0xc029c12e, 0x413c39d2, 0xc0e10efd, 0x3fbb673a, 0x40f5f9ad, 0xc06ef11f, 0x408e7b87, 0x4093ce85, 0x4122ffbe },
@@ -2591,11 +2574,8 @@ test "gpu: #1209 #1235 reduceAxis MathOrder.mlx (bf16 + f32, col/row/all, sum + 
         .{
             .name = "col_long_1024_5",
             .shape = &.{ 2, 1024, 5 },
-            .out_shape = &.{ 2, 5 },
             .axis = 1,
             .seed = 0x9ED016,
-            .route_bf16 = .mlx_col_bf16,
-            .route_f32 = .mlx_col_f32,
             .bf_sum = &.{ 0x41e9, 0xbfc0, 0x412e, 0xbfe7, 0x3fe9, 0x40ae, 0x410f, 0xc18f, 0x418f, 0x4165 },
             .bf_mean = &.{ 0x3ce9, 0xbac0, 0x3c2e, 0xbae7, 0x3ae9, 0x3bae, 0x3c0f, 0xbc8f, 0x3c8f, 0x3c65 },
             .f_sum = &.{ 0x41ea724f, 0xbfbfcf24, 0x412dbd73, 0xbfdcdc6c, 0x3fe9fce8, 0x40af61b0, 0x4110111d, 0xc18ecdf0, 0x418fc8a8, 0x4164bcc2 },
@@ -2604,11 +2584,8 @@ test "gpu: #1209 #1235 reduceAxis MathOrder.mlx (bf16 + f32, col/row/all, sum + 
         .{
             .name = "col_long_32768_2",
             .shape = &.{ 1, 32768, 2 },
-            .out_shape = &.{ 1, 2 },
             .axis = 1,
             .seed = 0x9ED01F,
-            .route_bf16 = .mlx_col_bf16,
-            .route_f32 = .mlx_col_f32,
             .bf_sum = &.{ 0x4285, 0x42c2 },
             .bf_mean = &.{ 0x3b05, 0x3b42 },
             .f_sum = &.{ 0x4283cb24, 0x42c35855 },
@@ -2618,11 +2595,8 @@ test "gpu: #1209 #1235 reduceAxis MathOrder.mlx (bf16 + f32, col/row/all, sum + 
         .{
             .name = "row_small_19",
             .shape = &.{ 3, 19 },
-            .out_shape = &.{3},
             .axis = 1,
             .seed = 0x9ED001,
-            .route_bf16 = .mlx_small_bf16,
-            .route_f32 = .mlx_small_f32,
             .bf_sum = &.{ 0x3ff4, 0x3f28, 0xc048 },
             .bf_mean = &.{ 0x3dce, 0x3d0e, 0xbe29 },
             .f_sum = &.{ 0x3ff5e747, 0x3f2abbf1, 0xc0491be7 },
@@ -2631,11 +2605,8 @@ test "gpu: #1209 #1235 reduceAxis MathOrder.mlx (bf16 + f32, col/row/all, sum + 
         .{
             .name = "row_small_48",
             .shape = &.{ 3, 48 },
-            .out_shape = &.{3},
             .axis = 1,
             .seed = 0x9ED017,
-            .route_bf16 = .mlx_small_bf16,
-            .route_f32 = .mlx_small_f32,
             .bf_sum = &.{ 0xc040, 0xbf67, 0xc08f },
             .bf_mean = &.{ 0xbd80, 0xbc9a, 0xbdbf },
             .f_sum = &.{ 0xc040fa10, 0xbf684a12, 0xc08ec8fd },
@@ -2644,11 +2615,8 @@ test "gpu: #1209 #1235 reduceAxis MathOrder.mlx (bf16 + f32, col/row/all, sum + 
         .{
             .name = "row_small_64",
             .shape = &.{ 3, 64 },
-            .out_shape = &.{3},
             .axis = 1,
             .seed = 0x9ED018,
-            .route_bf16 = .mlx_small_bf16,
-            .route_f32 = .mlx_small_f32,
             .bf_sum = &.{ 0xc02a, 0xc08b, 0x3f66 },
             .bf_mean = &.{ 0xbd2a, 0xbd8b, 0x3c66 },
             .f_sum = &.{ 0xc02a6426, 0xc08928c1, 0x3f71eb73 },
@@ -2658,11 +2626,8 @@ test "gpu: #1209 #1235 reduceAxis MathOrder.mlx (bf16 + f32, col/row/all, sum + 
             // #1235 regression: rows 4, 8, 9, 10, 11 diverge up to 2 ULP when tg_x=64 instead of Stock MLX lsize=32.
             .name = "row_137",
             .shape = &.{ 12, 137 },
-            .out_shape = &.{12},
             .axis = 1,
             .seed = 0x9ED003,
-            .route_bf16 = .mlx_row_bf16,
-            .route_f32 = .mlx_row_f32,
             .bf_sum = &.{ 0xc07c, 0x3fd3, 0x4053, 0x3f18, 0x3f40, 0x4144, 0xc0d8, 0xc0de, 0x3f45, 0xc072, 0xc02b, 0x3f79 },
             .bf_mean = &.{ 0xbceb, 0x3c45, 0x3cc5, 0x3b8e, 0x3bb3, 0x3db7, 0xbd4a, 0xbd4f, 0x3bb8, 0xbce2, 0xbca0, 0x3be8 },
             .f_sum = &.{ 0xc07a5a51, 0x3fd5b2a4, 0x4051fe2b, 0x3f1a2b44, 0x3f4258fe, 0x4143d053, 0xc0d7ad96, 0xc0ddd99d, 0x3f41bd58, 0xc0719a32, 0xc02b889f, 0x3f729720 },
@@ -2671,11 +2636,8 @@ test "gpu: #1209 #1235 reduceAxis MathOrder.mlx (bf16 + f32, col/row/all, sum + 
         .{
             .name = "row_600",
             .shape = &.{ 3, 600 },
-            .out_shape = &.{3},
             .axis = 1,
             .seed = 0x9ED019,
-            .route_bf16 = .mlx_row_bf16,
-            .route_f32 = .mlx_row_f32,
             .bf_sum = &.{ 0x4061, 0xbffb, 0xc03a },
             .bf_mean = &.{ 0x3bc0, 0xbb56, 0xbb9e },
             .f_sum = &.{ 0x405f4005, 0xbff84d7e, 0xc037d424 },
@@ -2684,11 +2646,8 @@ test "gpu: #1209 #1235 reduceAxis MathOrder.mlx (bf16 + f32, col/row/all, sum + 
         .{
             .name = "row_1200",
             .shape = &.{ 2, 1200 },
-            .out_shape = &.{2},
             .axis = 1,
             .seed = 0x9ED01A,
-            .route_bf16 = .mlx_row_bf16,
-            .route_f32 = .mlx_row_f32,
             .bf_sum = &.{ 0x3f02, 0x40c2 },
             .bf_mean = &.{ 0x39dd, 0x3ba5 },
             .f_sum = &.{ 0x3f01d8b0, 0x40bffc50 },
@@ -2698,11 +2657,8 @@ test "gpu: #1209 #1235 reduceAxis MathOrder.mlx (bf16 + f32, col/row/all, sum + 
         .{
             .name = "all_19",
             .shape = &.{19},
-            .out_shape = &.{1},
             .axis = 0,
             .seed = 0x9ED01B,
-            .route_bf16 = .mlx_row_bf16,
-            .route_f32 = .mlx_row_f32,
             .bf_sum = &.{0x3e90},
             .bf_mean = &.{0x3c73},
             .f_sum = &.{0x3e90b144},
@@ -2711,11 +2667,8 @@ test "gpu: #1209 #1235 reduceAxis MathOrder.mlx (bf16 + f32, col/row/all, sum + 
         .{
             .name = "all_137",
             .shape = &.{137},
-            .out_shape = &.{1},
             .axis = 0,
             .seed = 0x9ED01C,
-            .route_bf16 = .mlx_row_bf16,
-            .route_f32 = .mlx_row_f32,
             .bf_sum = &.{0xc0ea},
             .bf_mean = &.{0xbd5a},
             .f_sum = &.{0xc0e95f0e},
@@ -2724,11 +2677,8 @@ test "gpu: #1209 #1235 reduceAxis MathOrder.mlx (bf16 + f32, col/row/all, sum + 
         .{
             .name = "all_5000",
             .shape = &.{5000},
-            .out_shape = &.{1},
             .axis = 0,
             .seed = 0x9ED01E,
-            .route_bf16 = .mlx_row_bf16,
-            .route_f32 = .mlx_row_f32,
             .bf_sum = &.{0x4201},
             .bf_mean = &.{0x3bd4},
             .f_sum = &.{0x42014f14},
@@ -2749,98 +2699,87 @@ test "gpu: #1209 #1235 reduceAxis MathOrder.mlx (bf16 + f32, col/row/all, sum + 
             bf_in[i] = qs.f32ToBf16(v);
         }
 
-        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1209_0000 ^ sp.seed });
+        var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x1209_0000 ^ sp.seed });
         defer case.deinit();
         var need_unit = false;
         for (sp.shape) |dim| {
-            if (dim == 1) need_unit = true;
-        }
-        for (sp.out_shape) |dim| {
             if (dim == 1) need_unit = true;
         }
         if (need_unit) {
             _ = try case.dimsAllow(.{ .U = @as(i32, 1) }, .{ .one = &.{.U} });
         }
 
-        const src_bf = try case.input("src_bf", .bfloat16, sp.shape, .{
-            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .src, sp.route_bf16),
+        const src_bf = try case.mlxInput("src_bf", .bfloat16, sp.shape, .{
+            .layout = .packed_no_contract,
             .set = .{ .literal_u16 = bf_in },
         });
-        const src_f = try case.input("src_f", .float32, sp.shape, .{
-            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .src, sp.route_f32),
+        const src_f = try case.mlxInput("src_f", .float32, sp.shape, .{
+            .layout = .packed_no_contract,
             .set = .{ .literal_f32 = f_in },
         });
-        const dst_bf_sum = try case.output("dst_bf_sum", .bfloat16, sp.out_shape, .{
-            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, sp.route_bf16),
-        });
-        const dst_bf_mean = try case.output("dst_bf_mean", .bfloat16, sp.out_shape, .{
-            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, sp.route_bf16),
-        });
-        const dst_f_sum = try case.output("dst_f_sum", .float32, sp.out_shape, .{
-            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, sp.route_f32),
-        });
-        const dst_f_mean = try case.output("dst_f_mean", .float32, sp.out_shape, .{
-            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, sp.route_f32),
-        });
 
-        const sc_bf_n = try qs.ops.reduceAxisScratchElems(ctx.dev, src_bf.tensor, dst_bf_sum.tensor, sp.axis, .sum, .mlx);
-        const sc_f_n = try qs.ops.reduceAxisScratchElems(ctx.dev, src_f.tensor, dst_f_sum.tensor, sp.axis, .sum, .mlx);
-        const sc_bf = if (sc_bf_n > 0) try case.scratch("sc_bf", .bfloat16, &.{@intCast(sc_bf_n)}, .{
-            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .scratch, sp.route_bf16),
-        }) else null;
-        const sc_f = if (sc_f_n > 0) try case.scratch("sc_f", .float32, &.{@intCast(sc_f_n)}, .{
-            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .scratch, sp.route_f32),
-        }) else null;
+        var bf_sum = m.mlx_array_new();
+        defer _ = m.mlx_array_free(bf_sum);
+        var bf_mean = m.mlx_array_new();
+        defer _ = m.mlx_array_free(bf_mean);
+        var f_sum = m.mlx_array_new();
+        defer _ = m.mlx_array_free(f_sum);
+        var f_mean = m.mlx_array_new();
+        defer _ = m.mlx_array_free(f_mean);
 
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        try qs.ops.reduceAxisWithScratch(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf_sum.tensor, sp.axis, .sum, if (sc_bf) |s| s.tensor else null, .mlx);
-        try qs.ops.reduceAxisWithScratch(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf_mean.tensor, sp.axis, .mean, if (sc_bf) |s| s.tensor else null, .mlx);
-        try qs.ops.reduceAxisWithScratch(ctx.dev, &ctx.pipelines, &enc, src_f.tensor, dst_f_sum.tensor, sp.axis, .sum, if (sc_f) |s| s.tensor else null, .mlx);
-        try qs.ops.reduceAxisWithScratch(ctx.dev, &ctx.pipelines, &enc, src_f.tensor, dst_f_mean.tensor, sp.axis, .mean, if (sc_f) |s| s.tensor else null, .mlx);
-        enc.end();
-        _ = try cb.commitAndWait();
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sum_axis(&bf_sum, src_bf.mlx_arr.?, sp.axis, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_mean_axis(&bf_mean, src_bf.mlx_arr.?, sp.axis, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sum_axis(&f_sum, src_f.mlx_arr.?, sp.axis, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_mean_axis(&f_mean, src_f.mlx_arr.?, sp.axis, false, s));
 
-        try dst_bf_sum.expectEqual(u16, sp.bf_sum);
-        try dst_bf_mean.expectEqual(u16, sp.bf_mean);
-        try dst_f_sum.expectEqual(u32, sp.f_sum);
-        try dst_f_mean.expectEqual(u32, sp.f_mean);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(bf_sum));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(bf_mean));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(f_sum));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(f_mean));
+
+        const got_bf_sum: [*]const u16 = @ptrCast(@alignCast(m.mlx_array_data_bfloat16(bf_sum) orelse return error.NullData));
+        const got_bf_mean: [*]const u16 = @ptrCast(@alignCast(m.mlx_array_data_bfloat16(bf_mean) orelse return error.NullData));
+        const got_f_sum: [*]const u32 = @ptrCast(@alignCast(m.mlx_array_data_float32(f_sum) orelse return error.NullData));
+        const got_f_mean: [*]const u32 = @ptrCast(@alignCast(m.mlx_array_data_float32(f_mean) orelse return error.NullData));
+
+        try std.testing.expectEqualSlices(u16, sp.bf_sum, got_bf_sum[0..sp.bf_sum.len]);
+        try std.testing.expectEqualSlices(u16, sp.bf_mean, got_bf_mean[0..sp.bf_mean.len]);
+        try std.testing.expectEqualSlices(u32, sp.f_sum, got_f_sum[0..sp.f_sum.len]);
+        try std.testing.expectEqualSlices(u32, sp.f_mean, got_f_mean[0..sp.f_mean.len]);
         try case.finish();
     }
 
     // R == 1 identity copy must preserve -0.0 bit-for-bit (matching Stock MLX Reduce::eval_gpu).
     {
-        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1209_0099 });
+        var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x1209_0099 });
         defer case.deinit();
         _ = try case.dimsAllow(.{ .O = @as(i32, 2), .R = @as(i32, 1), .I = @as(i32, 3) }, .{ .one = &.{.R} });
         const bf_neg0 = [_]u16{ 0x8000, 0x0000, 0xbf80, 0x8000, 0x3f80, 0x8000 };
         const f_neg0 = [_]f32{ -0.0, 0.0, -1.0, -0.0, 1.0, -0.0 };
         const f_neg0_u32 = [_]u32{ 0x80000000, 0x00000000, 0xbf800000, 0x80000000, 0x3f800000, 0x80000000 };
 
-        const src_bf = try case.input("src_bf_r1", .bfloat16, &.{ 2, 1, 3 }, .{
-            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .src, .mlx_small_bf16),
+        const src_bf = try case.mlxInput("src_bf_r1", .bfloat16, &.{ 2, 1, 3 }, .{
+            .layout = .packed_no_contract,
             .set = .{ .literal_u16 = &bf_neg0 },
         });
-        const src_f = try case.input("src_f_r1", .float32, &.{ 2, 1, 3 }, .{
-            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .src, .mlx_small_f32),
+        const src_f = try case.mlxInput("src_f_r1", .float32, &.{ 2, 1, 3 }, .{
+            .layout = .packed_no_contract,
             .set = .{ .literal_f32 = &f_neg0 },
         });
-        const dst_bf_sum = try case.output("dst_bf_r1_sum", .bfloat16, &.{ 2, 3 }, .{
-            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, .mlx_small_bf16),
-        });
-        const dst_f_mean = try case.output("dst_f_r1_mean", .float32, &.{ 2, 3 }, .{
-            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, .mlx_small_f32),
-        });
 
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf_sum.tensor, 1, .sum, .mlx);
-        try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_f.tensor, dst_f_mean.tensor, 1, .mean, .mlx);
-        enc.end();
-        _ = try cb.commitAndWait();
+        var bf_sum = m.mlx_array_new();
+        defer _ = m.mlx_array_free(bf_sum);
+        var f_mean = m.mlx_array_new();
+        defer _ = m.mlx_array_free(f_mean);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_sum_axis(&bf_sum, src_bf.mlx_arr.?, 1, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_mean_axis(&f_mean, src_f.mlx_arr.?, 1, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(bf_sum));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(f_mean));
 
-        try dst_bf_sum.expectEqual(u16, &bf_neg0);
-        try dst_f_mean.expectEqual(u32, &f_neg0_u32);
+        const got_bf: [*]const u16 = @ptrCast(@alignCast(m.mlx_array_data_bfloat16(bf_sum) orelse return error.NullData));
+        const got_f: [*]const u32 = @ptrCast(@alignCast(m.mlx_array_data_float32(f_mean) orelse return error.NullData));
+        try std.testing.expectEqualSlices(u16, &bf_neg0, got_bf[0..bf_neg0.len]);
+        try std.testing.expectEqualSlices(u32, &f_neg0_u32, got_f[0..f_neg0_u32.len]);
         try case.finish();
     }
 }
@@ -2965,6 +2904,10 @@ test "gpu: logsumexpLastDim block (<=4096) and looped (>4096, 248320 vocab) acro
 }
 
 test "gpu: reduce follow-up bool all/any (1pass/2pass/col_2pass) and argmax (1pass/2pass 248320/ties/strided)" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const mlx_ctx = m.getContext() catch |err| return handleMissingDevice(err);
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
     defer ctx.deinit();
 
@@ -2992,40 +2935,41 @@ test "gpu: reduce follow-up bool all/any (1pass/2pass/col_2pass) and argmax (1pa
         @memset(buf_one1, 0);
         buf_one1[len / 2] = 1;
 
-        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1241_0001 +% @as(u64, len) });
+        var case = try test_operands.Case.init(mlx_ctx, std.testing.allocator, .{ .seed = 0x1241_0001 +% @as(u64, len) });
         defer case.deinit();
         _ = try case.dimsAllow(.{ .U = @as(i32, 1) }, .{ .one = &.{.U} });
-        const s_all1 = try case.input("b_all1", .bool_, &.{len_i}, .{ .layout = LS.fromContract(qs.ops.reduce_axis_contract, .src, .bool_row), .set = .{ .literal_u8 = buf_all1 } });
-        const s_one0 = try case.input("b_one0", .bool_, &.{len_i}, .{ .layout = LS.fromContract(qs.ops.reduce_axis_contract, .src, .bool_row), .set = .{ .literal_u8 = buf_one0 } });
-        const s_all0 = try case.input("b_all0", .bool_, &.{len_i}, .{ .layout = LS.fromContract(qs.ops.reduce_axis_contract, .src, .bool_row), .set = .{ .literal_u8 = buf_all0 } });
-        const s_one1 = try case.input("b_one1", .bool_, &.{len_i}, .{ .layout = LS.fromContract(qs.ops.reduce_axis_contract, .src, .bool_row), .set = .{ .literal_u8 = buf_one1 } });
+        const s_all1 = try case.mlxInput("b_all1", .bool_, &.{len_i}, .{ .layout = .packed_no_contract, .set = .{ .literal_u8 = buf_all1 } });
+        const s_one0 = try case.mlxInput("b_one0", .bool_, &.{len_i}, .{ .layout = .packed_no_contract, .set = .{ .literal_u8 = buf_one0 } });
+        const s_all0 = try case.mlxInput("b_all0", .bool_, &.{len_i}, .{ .layout = .packed_no_contract, .set = .{ .literal_u8 = buf_all0 } });
+        const s_one1 = try case.mlxInput("b_one1", .bool_, &.{len_i}, .{ .layout = .packed_no_contract, .set = .{ .literal_u8 = buf_one1 } });
 
-        const d_all_t = try case.output("d_all_t", .bool_, &.{1}, .{ .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, .bool_row) });
-        const d_all_f = try case.output("d_all_f", .bool_, &.{1}, .{ .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, .bool_row) });
-        const d_any_f = try case.output("d_any_f", .bool_, &.{1}, .{ .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, .bool_row) });
-        const d_any_t = try case.output("d_any_t", .bool_, &.{1}, .{ .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, .bool_row) });
+        var d_all_t = m.mlx_array_new();
+        defer _ = m.mlx_array_free(d_all_t);
+        var d_all_f = m.mlx_array_new();
+        defer _ = m.mlx_array_free(d_all_f);
+        var d_any_f = m.mlx_array_new();
+        defer _ = m.mlx_array_free(d_any_f);
+        var d_any_t = m.mlx_array_new();
+        defer _ = m.mlx_array_free(d_any_t);
 
-        const sc_n = try qs.ops.reduceAxisScratchElems(ctx.dev, s_all1.tensor, d_all_t.tensor, 0, .all, .mlx);
-        const sc = if (sc_n > 0) try case.scratch("sc_b", .bool_, &.{@intCast(sc_n)}, .{ .layout = LS.fromContract(qs.ops.reduce_axis_contract, .scratch, .bool_row) }) else null;
-        const sc_t: ?qs.Tensor = if (sc) |s| s.tensor else null;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_all_axis(&d_all_t, s_all1.mlx_arr.?, 0, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_all_axis(&d_all_f, s_one0.mlx_arr.?, 0, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_any_axis(&d_any_f, s_all0.mlx_arr.?, 0, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_any_axis(&d_any_t, s_one1.mlx_arr.?, 0, false, s));
 
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        try qs.ops.reduceAxisWithScratch(ctx.dev, &ctx.pipelines, &enc, s_all1.tensor, d_all_t.tensor, 0, .all, sc_t, .mlx);
-        try qs.ops.reduceAxisWithScratch(ctx.dev, &ctx.pipelines, &enc, s_one0.tensor, d_all_f.tensor, 0, .all, sc_t, .mlx);
-        try qs.ops.reduceAxisWithScratch(ctx.dev, &ctx.pipelines, &enc, s_all0.tensor, d_any_f.tensor, 0, .any, sc_t, .mlx);
-        try qs.ops.reduceAxisWithScratch(ctx.dev, &ctx.pipelines, &enc, s_one1.tensor, d_any_t.tensor, 0, .any, sc_t, .mlx);
-        enc.end();
-        _ = try cb.commitAndWait();
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(d_all_t));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(d_all_f));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(d_any_f));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(d_any_t));
 
-        try d_all_t.expectEqual(u8, &.{1});
-        try d_all_f.expectEqual(u8, &.{0});
-        try d_any_f.expectEqual(u8, &.{0});
-        try d_any_t.expectEqual(u8, &.{1});
+        try std.testing.expectEqual(true, (m.mlx_array_data_bool(d_all_t) orelse return error.NullData)[0]);
+        try std.testing.expectEqual(false, (m.mlx_array_data_bool(d_all_f) orelse return error.NullData)[0]);
+        try std.testing.expectEqual(false, (m.mlx_array_data_bool(d_any_f) orelse return error.NullData)[0]);
+        try std.testing.expectEqual(true, (m.mlx_array_data_bool(d_any_t) orelse return error.NullData)[0]);
         try case.finish();
     }
 
-    // 2. Bool strided column reductions: col_looped ([64, 37] axis=0) and col_2pass ([2, 512, 37] axis=1).
+    // 2. Bool strided column reductions: col_2pass ([2, 512, 37] axis=1).
     {
         const O: usize = 2;
         const R: usize = 512;
@@ -3050,32 +2994,26 @@ test "gpu: reduce follow-up bool all/any (1pass/2pass/col_2pass) and argmax (1pa
                 }
             }
         }
-        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1241_0002 });
+        var case = try test_operands.Case.init(mlx_ctx, std.testing.allocator, .{ .seed = 0x1241_0002 });
         defer case.deinit();
-        const src_b = try case.input("bc_src", .bool_, &.{ @intCast(O), @intCast(R), @intCast(I) }, .{
-            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .src, .bool_col),
+        const src_b = try case.mlxInput("bc_src", .bool_, &.{ @intCast(O), @intCast(R), @intCast(I) }, .{
+            .layout = .packed_no_contract,
             .set = .{ .literal_u8 = data },
         });
-        const dst_all = try case.output("bc_all", .bool_, &.{ @intCast(O), @intCast(I) }, .{
-            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, .bool_col),
-        });
-        const dst_any = try case.output("bc_any", .bool_, &.{ @intCast(O), @intCast(I) }, .{
-            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, .bool_col),
-        });
-        const sc_n = try qs.ops.reduceAxisScratchElems(ctx.dev, src_b.tensor, dst_all.tensor, 1, .all, .mlx);
-        try std.testing.expectEqual(@as(u32, O * 32 * I), sc_n);
-        const sc = try case.scratch("bc_sc", .bool_, &.{@intCast(sc_n)}, .{
-            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .scratch, .bool_col),
-        });
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        try qs.ops.reduceAxisWithScratch(ctx.dev, &ctx.pipelines, &enc, src_b.tensor, dst_all.tensor, 1, .all, sc.tensor, .mlx);
-        try qs.ops.reduceAxisWithScratch(ctx.dev, &ctx.pipelines, &enc, src_b.tensor, dst_any.tensor, 1, .any, sc.tensor, .mlx);
-        enc.end();
-        _ = try cb.commitAndWait();
+        var dst_all = m.mlx_array_new();
+        defer _ = m.mlx_array_free(dst_all);
+        var dst_any = m.mlx_array_new();
+        defer _ = m.mlx_array_free(dst_any);
 
-        try dst_all.expectEqual(u8, &exp_all);
-        try dst_any.expectEqual(u8, &exp_any);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_all_axis(&dst_all, src_b.mlx_arr.?, 1, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_any_axis(&dst_any, src_b.mlx_arr.?, 1, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(dst_all));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(dst_any));
+
+        const got_all: [*]const u8 = @ptrCast(m.mlx_array_data_bool(dst_all) orelse return error.NullData);
+        const got_any: [*]const u8 = @ptrCast(m.mlx_array_data_bool(dst_any) orelse return error.NullData);
+        try std.testing.expectEqualSlices(u8, &exp_all, got_all[0 .. O * I]);
+        try std.testing.expectEqualSlices(u8, &exp_any, got_any[0 .. O * I]);
         try case.finish();
     }
 
@@ -3307,56 +3245,6 @@ test "gpu: #667 ops_norm_reduce softmaxAxis mlx looped fallback at 512-thread li
         try dst_p.expectNear(u16, want_bf, 5e-4, 2e-2);
         try dst_np.expectNear(u16, want_bf, 2e-3, 8e-2);
         try dst_f32.expectNear(f32, want_f32, 1e-5, 1e-4);
-        try case.finish();
-    }
-
-    // Also exercise 1D all_2pass sum (n_rows=4096) at max_tg_threads=512 so pass2 runs with
-    // blocks=2, extra=0 (reverting pass2Params to blocks=1 drops the second half of outer_blocks).
-    {
-        const R_big: usize = (1 << 24) + 4; // > 64 MiB in f32 -> n_rows = 4096
-        const half: usize = R_big / 2;
-        const big_host = try std.testing.allocator.alloc(f32, R_big);
-        defer std.testing.allocator.free(big_host);
-        @memset(big_host[0..half], 0.25);
-        @memset(big_host[half..], 0.5);
-        const want_sum: f32 = @as(f32, @floatFromInt(half)) * 0.25 + @as(f32, @floatFromInt(R_big - half)) * 0.5;
-
-        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1314_5122 });
-        defer case.deinit();
-        _ = try case.dimsAllow(.{ .U = @as(i32, 1) }, .{ .one = &.{.U} });
-        const src_big = try case.input("src_big", .float32, &.{@intCast(R_big)}, .{
-            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .src, .mlx_row_f32),
-            .set = .{ .literal_f32 = big_host },
-        });
-        const dst_big = try case.output("dst_big", .float32, &.{1}, .{
-            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, .mlx_row_f32),
-        });
-        const sc_elems = try qs.ops.reduceAxisScratchElems(ctx.dev, src_big.tensor, dst_big.tensor, 0, .sum, .mlx);
-        try std.testing.expectEqual(@as(u32, 4096), sc_elems);
-        const sc_big = try case.scratch("sc_big", .float32, &.{@intCast(sc_elems)}, .{
-            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .scratch, .mlx_row_f32),
-        });
-
-        // Warm up qs_reduce_axis_mlx_row_f32 into cache_512 and cap its max_tg_threads to 512.
-        {
-            var cb_w = try ctx.beginCommandBuffer(true);
-            var enc_w = try cb_w.beginCompute();
-            try qs.ops.reduceAxisWithScratch(ctx.dev, &cache_512, &enc_w, src_big.tensor, dst_big.tensor, 0, .sum, sc_big.tensor, .mlx);
-            enc_w.end();
-            _ = try cb_w.commitAndWait();
-        }
-        var it2 = cache_512.map.valueIterator();
-        while (it2.next()) |ep| {
-            ep.*.pipe.max_tg_threads = 512;
-        }
-
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        try qs.ops.reduceAxisWithScratch(ctx.dev, &cache_512, &enc, src_big.tensor, dst_big.tensor, 0, .sum, sc_big.tensor, .mlx);
-        enc.end();
-        _ = try cb.commitAndWait();
-
-        try dst_big.expectEqual(f32, &.{want_sum});
         try case.finish();
     }
 }

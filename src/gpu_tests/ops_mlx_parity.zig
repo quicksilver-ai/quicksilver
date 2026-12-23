@@ -817,10 +817,12 @@ test "gpu: #667 qs_ops_mlx12 rope_mlx + rope_dynamic_mlx (bf16 + f32, NeoX + tra
 }
 
 test "gpu: #667 qs_ops_mlx12 reduce_axis_mlx (small_bf16 + row_bf16, sum + mean) bit-exact vs Stock MLX 0.33.0" {
-    var ctx = try qs.Context.init(std.testing.allocator);
-    defer ctx.deinit();
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const ctx = try m.getContext();
 
-    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0667_0301 });
+    var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x0667_0301 });
     defer case.deinit();
 
     var s1_h: [3 * 19]u16 = undefined;
@@ -834,71 +836,63 @@ test "gpu: #667 qs_ops_mlx12 reduce_axis_mlx (small_bf16 + row_bf16, sum + mean)
     defer std.testing.allocator.free(r137_h);
     for (0..r137_h.len) |i| r137_h[i] = qs.f32ToBf16(ndF32(0x9ED003, i));
 
-    const in_s1 = try case.input("in_s1", .bfloat16, &.{ 3, 19 }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.reduce_axis_contract, .src, .mlx_small_bf16),
+    const in_s1 = try case.mlxInput("in_s1", .bfloat16, &.{ 3, 19 }, .{
+        .layout = .packed_no_contract,
         .set = .{ .literal_u16 = &s1_h },
     });
-    const in_s2 = try case.input("in_s2", .bfloat16, &.{ 2, 13, 5 }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.reduce_axis_contract, .src, .mlx_small_bf16),
+    const in_s2 = try case.mlxInput("in_s2", .bfloat16, &.{ 2, 13, 5 }, .{
+        .layout = .packed_no_contract,
         .set = .{ .literal_u16 = &s2_h },
     });
-    const in_r = try case.input("in_r", .bfloat16, &.{ 64, 99 }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.reduce_axis_contract, .src, .mlx_row_bf16),
+    const in_r = try case.mlxInput("in_r", .bfloat16, &.{ 64, 99 }, .{
+        .layout = .packed_no_contract,
         .set = .{ .literal_u16 = r_h },
     });
-    const in_r137 = try case.input("in_r137", .bfloat16, &.{ 8, 137 }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.reduce_axis_contract, .src, .mlx_row_bf16),
+    const in_r137 = try case.mlxInput("in_r137", .bfloat16, &.{ 8, 137 }, .{
+        .layout = .packed_no_contract,
         .set = .{ .literal_u16 = r137_h },
     });
 
-    const o_s1_sum = try case.output("o_s1_sum", .bfloat16, &.{3}, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.reduce_axis_contract, .dst, .mlx_small_bf16),
-    });
-    const o_s1_mean = try case.output("o_s1_mean", .bfloat16, &.{3}, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.reduce_axis_contract, .dst, .mlx_small_bf16),
-    });
-    const o_s2_sum = try case.output("o_s2_sum", .bfloat16, &.{ 2, 5 }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.reduce_axis_contract, .dst, .mlx_small_bf16),
-    });
-    const o_s2_mean = try case.output("o_s2_mean", .bfloat16, &.{ 2, 5 }, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.reduce_axis_contract, .dst, .mlx_small_bf16),
-    });
-    const o_r_sum = try case.output("o_r_sum", .bfloat16, &.{64}, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.reduce_axis_contract, .dst, .mlx_row_bf16),
-    });
-    const o_r_mean = try case.output("o_r_mean", .bfloat16, &.{64}, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.reduce_axis_contract, .dst, .mlx_row_bf16),
-    });
-    const o_r137_sum = try case.output("o_r137_sum", .bfloat16, &.{8}, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.reduce_axis_contract, .dst, .mlx_row_bf16),
-    });
-    const o_r137_mean = try case.output("o_r137_mean", .bfloat16, &.{8}, .{
-        .layout = test_operands.LayoutSpec.fromContract(qs.ops.reduce_axis_contract, .dst, .mlx_row_bf16),
-    });
+    var o_s1_sum = m.mlx_array_new();
+    defer _ = m.mlx_array_free(o_s1_sum);
+    var o_s1_mean = m.mlx_array_new();
+    defer _ = m.mlx_array_free(o_s1_mean);
+    var o_s2_sum = m.mlx_array_new();
+    defer _ = m.mlx_array_free(o_s2_sum);
+    var o_s2_mean = m.mlx_array_new();
+    defer _ = m.mlx_array_free(o_s2_mean);
+    var o_r_sum = m.mlx_array_new();
+    defer _ = m.mlx_array_free(o_r_sum);
+    var o_r_mean = m.mlx_array_new();
+    defer _ = m.mlx_array_free(o_r_mean);
+    var o_r137_sum = m.mlx_array_new();
+    defer _ = m.mlx_array_free(o_r137_sum);
+    var o_r137_mean = m.mlx_array_new();
+    defer _ = m.mlx_array_free(o_r137_mean);
 
-    var cb = try ctx.beginCommandBuffer(true);
-    var enc = try cb.beginCompute();
-    try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_s1.tensor, o_s1_sum.tensor, 1, .sum, .mlx);
-    try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_s1.tensor, o_s1_mean.tensor, 1, .mean, .mlx);
-    try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_s2.tensor, o_s2_sum.tensor, 1, .sum, .mlx);
-    try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_s2.tensor, o_s2_mean.tensor, 1, .mean, .mlx);
-    try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_r.tensor, o_r_sum.tensor, 1, .sum, .mlx);
-    try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_r.tensor, o_r_mean.tensor, 1, .mean, .mlx);
-    try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_r137.tensor, o_r137_sum.tensor, 1, .sum, .mlx);
-    try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_r137.tensor, o_r137_mean.tensor, 1, .mean, .mlx);
-    enc.end();
-    _ = try cb.commitAndWait();
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_sum_axis(&o_s1_sum, in_s1.mlx_arr.?, 1, false, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_mean_axis(&o_s1_mean, in_s1.mlx_arr.?, 1, false, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_sum_axis(&o_s2_sum, in_s2.mlx_arr.?, 1, false, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_mean_axis(&o_s2_mean, in_s2.mlx_arr.?, 1, false, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_sum_axis(&o_r_sum, in_r.mlx_arr.?, 1, false, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_mean_axis(&o_r_mean, in_r.mlx_arr.?, 1, false, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_sum_axis(&o_r137_sum, in_r137.mlx_arr.?, 1, false, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_mean_axis(&o_r137_mean, in_r137.mlx_arr.?, 1, false, s));
+
+    inline for (.{ o_s1_sum, o_s1_mean, o_s2_sum, o_s2_mean, o_r_sum, o_r_mean, o_r137_sum, o_r137_mean }) |arr| {
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(arr));
+    }
 
     // All contiguous and non-contiguous MLX-order reductions match Stock MLX 0.33.0 0-ULP bit-for-bit
     // (including inner>1 [2, 13, 5] and R=137 fixed by #1241 for #1209 and #1235).
-    try o_s1_sum.expectEqual(u16, &mlx_red_small_1d_sum);
-    try o_s1_mean.expectEqual(u16, &mlx_red_small_1d_mean);
-    try o_r_sum.expectEqual(u16, &mlx_red_row_sum);
-    try o_r_mean.expectEqual(u16, &mlx_red_row_mean);
-    try o_s2_sum.expectEqual(u16, &mlx_red_small_inner_sum);
-    try o_s2_mean.expectEqual(u16, &mlx_red_small_inner_mean);
-    try o_r137_sum.expectEqual(u16, &mlx_red_row_137_sum);
-    try o_r137_mean.expectEqual(u16, &mlx_red_row_137_mean);
+    try std.testing.expectEqualSlices(u16, &mlx_red_small_1d_sum, (@as([*]const u16, @ptrCast(@alignCast(m.mlx_array_data_bfloat16(o_s1_sum) orelse return error.NullData))))[0..mlx_red_small_1d_sum.len]);
+    try std.testing.expectEqualSlices(u16, &mlx_red_small_1d_mean, (@as([*]const u16, @ptrCast(@alignCast(m.mlx_array_data_bfloat16(o_s1_mean) orelse return error.NullData))))[0..mlx_red_small_1d_mean.len]);
+    try std.testing.expectEqualSlices(u16, &mlx_red_row_sum, (@as([*]const u16, @ptrCast(@alignCast(m.mlx_array_data_bfloat16(o_r_sum) orelse return error.NullData))))[0..mlx_red_row_sum.len]);
+    try std.testing.expectEqualSlices(u16, &mlx_red_row_mean, (@as([*]const u16, @ptrCast(@alignCast(m.mlx_array_data_bfloat16(o_r_mean) orelse return error.NullData))))[0..mlx_red_row_mean.len]);
+    try std.testing.expectEqualSlices(u16, &mlx_red_small_inner_sum, (@as([*]const u16, @ptrCast(@alignCast(m.mlx_array_data_bfloat16(o_s2_sum) orelse return error.NullData))))[0..mlx_red_small_inner_sum.len]);
+    try std.testing.expectEqualSlices(u16, &mlx_red_small_inner_mean, (@as([*]const u16, @ptrCast(@alignCast(m.mlx_array_data_bfloat16(o_s2_mean) orelse return error.NullData))))[0..mlx_red_small_inner_mean.len]);
+    try std.testing.expectEqualSlices(u16, &mlx_red_row_137_sum, (@as([*]const u16, @ptrCast(@alignCast(m.mlx_array_data_bfloat16(o_r137_sum) orelse return error.NullData))))[0..mlx_red_row_137_sum.len]);
+    try std.testing.expectEqualSlices(u16, &mlx_red_row_137_mean, (@as([*]const u16, @ptrCast(@alignCast(m.mlx_array_data_bfloat16(o_r137_mean) orelse return error.NullData))))[0..mlx_red_row_137_mean.len]);
     try case.finish();
 }
 

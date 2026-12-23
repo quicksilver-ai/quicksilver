@@ -108,8 +108,10 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
     // kernels (f16, u64), 4 64-bit sort kernels for int64/uint64, the clear and claim passes of
     // put_along_axis, 4 single-dispatch gather kernels by element width (qs_gather_{u8,u16,u32,u64}),
     // and 2 direct affine quantize kernels (qs_quantize_affine_{bf16,f16}, #1313), plus 1 native
-    // bfloat sort gather kernel (qs_take_along_bf16, #1190).
-    try std.testing.expectEqual(@as(usize, 93), total_entries);
+    // bfloat sort gather kernel (qs_take_along_bf16, #1190), minus 4 legacy hand-written
+    // reduction kernels replaced by stock MLX v0.33.0 reductions (#1362, #1369), and minus
+    // 15 legacy copy/cast/fill/slice kernels replaced by stock MLX v0.33.0 copy.h (#1369).
+    try std.testing.expectEqual(@as(usize, 89), total_entries);
     try std.testing.expect(kg_elem.sourceFor("qs_cast_any") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_copy_strided_u64") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_fill_u8") == null);
@@ -148,6 +150,10 @@ test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and 
     try std.testing.expect(kg_elem.sourceFor("qs_elem_reduce_axis_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_elem_reduce_axis_bf16") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_elem_reduce_axis_i32") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_reduce_axis_bool") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_reduce_axis_u32") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_reduce_axis_i64") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_reduce_axis_u64") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_matmul_gen_bf16") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_matmul_gen_f32") == null);
     try std.testing.expect(kg_elem.sourceFor("qs_matmul_gen_f16") == null);

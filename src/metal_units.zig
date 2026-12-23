@@ -105,6 +105,7 @@ pub const UnitId = enum {
     kg_ops_gemv_f16,
     kg_ops_dot,
     kg_ops_rope_mlx,
+    kg_ops_sdpa_vector_bf16,
     kg_ops_rms_norm_mlx,
     kg_ops_layer_norm_mlx,
     kg_elem_unary_mlx,
@@ -123,6 +124,9 @@ pub const UnitId = enum {
     kg_ops_fp_dequantize_mlx,
     kg_ops_arg_reduce_mlx,
     kg_ops_softmax_mlx,
+    kg_elem_mlx_reduce_sum_prod,
+    kg_elem_mlx_reduce_minmax,
+    kg_elem_mlx_reduce_bool,
 };
 
 pub const HeaderInput = kg_llm.HeaderInput;
@@ -684,6 +688,13 @@ pub const static_units = [_]Unit{
         .metal_std = .metal3_2,
     },
     .{
+        .id = .kg_ops_sdpa_vector_bf16,
+        .name = "qs_mlx_sdpa_vector_bf16.metal",
+        .source = kg_ops_steel_msl.qs_mlx_sdpa_vector_bf16,
+        .modes = &.{ .mlx_safe, .mlx_stock },
+        .metal_std = .metal3_2,
+    },
+    .{
         .id = .kg_ops_rms_norm_mlx,
         .name = "qs_mlx_rms_norm.metal",
         .source = kg_ops_steel_msl.qs_mlx_rms_norm,
@@ -806,6 +817,27 @@ pub const static_units = [_]Unit{
         .id = .kg_ops_softmax_mlx,
         .name = "qs_mlx_softmax.metal",
         .source = kg_ops_steel_msl.qs_mlx_softmax,
+        .modes = &.{ .mlx_safe, .mlx_stock },
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_elem_mlx_reduce_sum_prod,
+        .name = "qs_mlx_reduce_sum_prod.metal",
+        .source = kg_elem_mlx_msl.qs_mlx_reduce_sum_prod,
+        .modes = &.{ .mlx_safe, .mlx_stock },
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_elem_mlx_reduce_minmax,
+        .name = "qs_mlx_reduce_minmax.metal",
+        .source = kg_elem_mlx_msl.qs_mlx_reduce_minmax,
+        .modes = &.{ .mlx_safe, .mlx_stock },
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_elem_mlx_reduce_bool,
+        .name = "qs_mlx_reduce_bool.metal",
+        .source = kg_elem_mlx_msl.qs_mlx_reduce_bool,
         .modes = &.{ .mlx_safe, .mlx_stock },
         .metal_std = .metal3_2,
     },
