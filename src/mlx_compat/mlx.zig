@@ -16730,6 +16730,40 @@ pub fn mlx_fast_rms_norm(res: *mlx_array, x: mlx_array, weight: mlx_array, eps: 
     return 0;
 }
 
+fn stockRopeKernelName(dt: ext.DType, single: bool, with_freqs: bool, large: bool) [:0]const u8 {
+    if (single) {
+        return if (with_freqs) switch (dt) {
+            .float16 => "rope_single_freqs_float16",
+            .bfloat16 => "rope_single_freqs_bfloat16",
+            else => "rope_single_freqs_float32",
+        } else switch (dt) {
+            .float16 => "rope_single_float16",
+            .bfloat16 => "rope_single_bfloat16",
+            else => "rope_single_float32",
+        };
+    }
+    if (large) {
+        return if (with_freqs) switch (dt) {
+            .float16 => "rope_freqs_large_float16",
+            .bfloat16 => "rope_freqs_large_bfloat16",
+            else => "rope_freqs_large_float32",
+        } else switch (dt) {
+            .float16 => "rope_large_float16",
+            .bfloat16 => "rope_large_bfloat16",
+            else => "rope_large_float32",
+        };
+    }
+    return if (with_freqs) switch (dt) {
+        .float16 => "rope_freqs_float16",
+        .bfloat16 => "rope_freqs_bfloat16",
+        else => "rope_freqs_float32",
+    } else switch (dt) {
+        .float16 => "rope_float16",
+        .bfloat16 => "rope_bfloat16",
+        else => "rope_float32",
+    };
+}
+
 fn runRopeImpl(
     res: *mlx_array,
     x: mlx_array,
@@ -16742,15 +16776,22 @@ fn runRopeImpl(
     freqs: mlx_array,
 ) c_int {
     const xb_raw = deviceBoxFromArr("runRopeImpl", x) orelse return -1;
-    if (xb_raw.storage == .empty or xb_raw.meta().ndim < 2 or xb_raw.meta().ndim > 4 or dims <= 0 or @rem(dims, 2) != 0) return -1;
-    const work_dt: ext.DType = if (xb_raw.meta().dtype == .bfloat16) .bfloat16 else .float32;
+    if (xb_raw.storage == .empty or xb_raw.meta().ndim < 2 or dims <= 0 or @rem(dims, 2) != 0) return -1;
+    const work_dt: ext.DType = switch (xb_raw.meta().dtype) {
+        .bfloat16 => .bfloat16,
+        .float16 => .float16,
+        else => .float32,
+    };
     const xb = castBox(xb_raw, work_dt) catch return -1;
     defer xb.release();
 
     const nd = xb.meta().ndim;
-    const B: u32 = if (nd == 4) @intCast(xb.meta().shape[0]) else 1;
-    const H: u32 = if (nd == 4) @intCast(xb.meta().shape[1]) else if (nd == 3) @intCast(xb.meta().shape[0]) else 1;
-    const S: u32 = @intCast(xb.meta().shape[nd - 2]);
+    const B: u32 = if (nd >= 3) @intCast(xb.meta().shape[0]) else 1;
+    var N: u32 = 1;
+    if (nd > 3) {
+        for (1..(nd - 2)) |i| N *= @intCast(xb.meta().shape[i]);
+    }
+    const T: u32 = @intCast(xb.meta().shape[nd - 2]);
     const D: u32 = @intCast(xb.meta().shape[nd - 1]);
     if (@as(u32, @intCast(dims)) > D) return -1;
 
@@ -16763,9 +16804,7 @@ fn runRopeImpl(
         if (fb.meta().ndim != 1 or fb.meta().shape[0] != @divExact(dims, 2)) {
             return failErr("mlx_fast_rope: freqs must be 1-D with size dims/2");
         }
-        const fc = castBox(fb, .float32) catch return -1;
-        defer fc.release();
-        fb_f32 = ensureContiguousBox(fc) catch return -1;
+        fb_f32 = castBox(fb, .float32) catch return -1;
     }
 
     var off_i32: ?*ArrayBox = null;
@@ -16786,77 +16825,200 @@ fn runRopeImpl(
     }
 
     const rope_spec: OutputSpec = .{ .dims = xb.meta().shapeSlice(), .dt = work_dt };
-    const out: *ArrayBox = if (B > 0 and H > 0 and S > 0 and D > 0) blk_rope: {
-        const base_f: f32 = if (base.has_value) base.value else 10000.0;
-        const sb: i64 = if (nd == 4) xb.meta().strides[0] else 0;
-        const sh: i64 = if (nd == 4) xb.meta().strides[1] else if (nd == 3) xb.meta().strides[0] else 0;
-        const ss: i64 = xb.meta().strides[nd - 2];
-        const sd: i64 = xb.meta().strides[nd - 1];
+    if (xb.meta().elemCount() == 0) {
+        const out_empty = allocOutputBox(rope_spec.dims, rope_spec.dt) catch return -1;
+        assignResult(res, out_empty);
+        return 0;
+    }
 
-        const dyn_ok = if (off_i32) |ob| (ob.meta().elemCount() == 1 or ob.meta().elemCount() == B) else true;
-        if (!dyn_ok) return failErr("mlx_fast_rope_dynamic: offset must have 1 or B elements");
-        // Fast vectorized 4-elem/thread stock-MLX RoPE via `ext.ops.rope` / `ext.ops.ropeDynamic`
-        // with `abi_order` (`.mlx`), kept independent of the process math-order default.
-        if (!has_freqs and sd == 1 and sb >= 0 and sh >= 0 and ss >= 0) {
-            if (off_i32) |o_box| {
-                const RunnerDyn = struct {
-                    fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, xt: ext.Tensor, offt: ext.Tensor, d: u32, trad: bool, bf: f32, sc: f32) ext.Error!void {
-                        return ext.ops.mlx_abi.ropeDynamic(ctx.dev, &ctx.pipelines, enc, xt, offt, outs[0].outputTensor(), d, trad, bf, sc, abi_order);
-                    }
-                };
-                break :blk_rope encodeOpAlloc1(&.{ xb, o_box }, rope_spec, RunnerDyn.run, .{ (xb.gpuTensor() catch |e| return failErr(@errorName(e))), (o_box.gpuTensor() catch |e| return failErr(@errorName(e))), @as(u32, @intCast(dims)), traditional, base_f, scale }) catch return -1;
-            } else {
-                const RunnerStatic = struct {
-                    fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, xt: ext.Tensor, d: u32, trad: bool, bf: f32, sc: f32, off_i: i32) ext.Error!void {
-                        return ext.ops.mlx_abi.rope(ctx.dev, &ctx.pipelines, enc, xt, outs[0].outputTensor(), d, trad, bf, sc, off_i, abi_order);
-                    }
-                };
-                break :blk_rope encodeOpAlloc1(&.{xb}, rope_spec, RunnerStatic.run, .{ (xb.gpuTensor() catch |e| return failErr(@errorName(e))), @as(u32, @intCast(dims)), traditional, base_f, scale, @as(i32, @intCast(static_offset)) }) catch return -1;
-            }
-        } else {
-            const fn_name: [:0]const u8 = if (work_dt == .bfloat16) "qs_elem_rope_bf16" else "qs_elem_rope_f32";
-            const off_stride_b: u32 = if (off_i32) |ob| (if (ob.meta().elemCount() == 1) 0 else 1) else 0;
-            const params: QsRopeParams = .{
-                .B = B,
-                .H = H,
-                .S = S,
-                .D = D,
-                .dims = @intCast(dims),
-                .traditional = if (traditional) 1 else 0,
-                .has_freqs = if (has_freqs) 1 else 0,
-                .is_dynamic = if (off_i32 != null) 1 else 0,
-                .offset = @intCast(static_offset),
-                .base = base_f,
-                .scale = scale,
-                .offset_stride_b = off_stride_b,
-                .sb = sb,
-                .sh = sh,
-                .ss = ss,
-                .sd = sd,
-            };
-            const ft = if (fb_f32) |f| (f.gpuTensor() catch |e| return failErr(@errorName(e))) else (xb.gpuTensor() catch |e| return failErr(@errorName(e)));
-            const ot_dyn = if (off_i32) |o| (o.gpuTensor() catch |e| return failErr(@errorName(e))) else (xb.gpuTensor() catch |e| return failErr(@errorName(e)));
-            const Runner = struct {
-                fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, xt: ext.Tensor, f_t: ext.Tensor, d_t: ext.Tensor, p: QsRopeParams, nm: [:0]const u8) ext.Error!void {
-                    const pso = try getElemPso(ctx.dev, &ctx.pipelines, nm);
-                    enc.setPipeline(pso);
-                    try enc.setTensorReadOnly(xt, 0);
-                    try enc.setTensorReadOnly(f_t, 1);
-                    try enc.setTensorReadOnly(d_t, 2);
-                    try enc.setTensor(outs[0].outputTensor(), 3);
-                    try enc.setValue(QsRopeParams, &p, 4);
-                    const gx = p.D - (p.dims >> 1);
-                    try enc.dispatchThreads(.{ gx, p.S, p.B * p.H }, .{ @min(gx, 64), @min(p.S, 4), 1 });
-                }
-            };
-            var ins_buf: [3]*ArrayBox = undefined;
-            var n_ins: usize = 0;
-            ins_buf[n_ins] = xb; n_ins += 1;
-            if (fb_f32) |f| { ins_buf[n_ins] = f; n_ins += 1; }
-            if (off_i32) |o| { ins_buf[n_ins] = o; n_ins += 1; }
-            break :blk_rope encodeOpAlloc1(ins_buf[0..n_ins], rope_spec, Runner.run, .{ (xb.gpuTensor() catch |e| return failErr(@errorName(e))), ft, ot_dyn, params, fn_name }) catch return -1;
+    // Stock MLX 0.33.0 `RoPE::eval_gpu` (`rope.cpp:36-171`).
+    const mat_size: i64 = @as(i64, T) * @as(i64, D);
+    const large: bool = blk_lg: {
+        if (xb.meta().elemCount() > std.math.maxInt(i32)) break :blk_lg true;
+        var max_off: i128 = 0;
+        var min_off: i128 = 0;
+        for (0..nd) |i| {
+            const dim_i: i128 = xb.meta().shape[i];
+            if (dim_i <= 1) continue;
+            const delta = (dim_i - 1) * @as(i128, xb.meta().strides[i]);
+            if (delta >= 0) max_off += delta else min_off += delta;
         }
-    } else allocOutputBox(rope_spec.dims, rope_spec.dt) catch return -1;
+        break :blk_lg max_off > std.math.maxInt(i32) or min_off < std.math.minInt(i32);
+    };
+    var dispatch_ndim: u32 = nd;
+    while (dispatch_ndim > 3 and xb.meta().shape[nd - dispatch_ndim] == 1) {
+        dispatch_ndim -= 1;
+    }
+
+    const out_strides: [3]i64 = .{ mat_size, @intCast(D), 1 };
+    var strides: [3]i64 = out_strides;
+    var hs_transpose: bool = false;
+    var src_owned: ?*ArrayBox = null;
+    defer if (src_owned) |so| so.release();
+    var prealloc_out: ?*ArrayBox = null;
+    defer if (prealloc_out) |po| po.release();
+
+    const src_box: *ArrayBox = if (@as(u32, @intCast(dims)) < D) blk_p: {
+        // Partial RoPE: copy input to output so [dims..D) stay intact, then rotate [0..dims) from a read-only source.
+        const sc = ensureContiguousBox(xb) catch return -1;
+        src_owned = sc;
+        prealloc_out = copyBoxContiguous(sc) catch return -1;
+        break :blk_p sc;
+    } else if (xb.meta().isRowContiguous()) blk_c: {
+        break :blk_c xb;
+    } else if (dispatch_ndim == 3 or nd == 2) blk_3d: {
+        strides = if (nd == 2)
+            .{ mat_size, xb.meta().strides[0], xb.meta().strides[1] }
+        else
+            .{ xb.meta().strides[nd - 3], xb.meta().strides[nd - 2], xb.meta().strides[nd - 1] };
+        break :blk_3d xb;
+    } else if (nd == 4 and
+        xb.meta().strides[0] == @as(i64, T) * @as(i64, N) * @as(i64, D) and
+        xb.meta().strides[1] == @as(i64, D) and
+        xb.meta().strides[2] == @as(i64, N) * @as(i64, D))
+    blk_hst: {
+        hs_transpose = true;
+        strides = .{ xb.meta().strides[1], xb.meta().strides[2], xb.meta().strides[3] };
+        break :blk_hst xb;
+    } else blk_gen: {
+        const sc = copyBoxContiguous(xb) catch return -1;
+        src_owned = sc;
+        break :blk_gen sc;
+    };
+
+    const single: bool = !large and xb.meta().isRowContiguous() and T == 1 and
+        (off_i32 == null or off_i32.?.meta().elemCount() == 1);
+    const fn_name = stockRopeKernelName(work_dt, single, has_freqs, large);
+    var fc: root.FnConstants = .{};
+    fc.putBool(1, true) catch unreachable; // forward = true
+    fc.putBool(2, traditional) catch unreachable;
+    if (!single) fc.putBool(3, hs_transpose) catch unreachable;
+
+    const base_f: f32 = if (base.has_value) base.value else 10000.0;
+    const log2_base: f32 = @log2(base_f);
+    const off_stride: i64 = if (off_i32) |ob| (if (ob.meta().ndim > 0 and ob.meta().elemCount() > 1) ob.meta().strides[0] else 0) else 0;
+    const freq_stride: i64 = if (fb_f32) |fb| fb.meta().strides[0] else 0;
+    const half_dims: u32 = @intCast(@divExact(dims, 2));
+    const n_head_i32: i32 = @intCast(N);
+    const static_off_i32: i32 = @intCast(static_offset);
+
+    const xt = src_box.gpuTensor() catch |e| return failErr(@errorName(e));
+    const off_t_opt: ?ext.Tensor = if (off_i32) |o| (o.gpuTensor() catch |e| return failErr(@errorName(e))) else null;
+    const freq_t_opt: ?ext.Tensor = if (fb_f32) |f| (f.gpuTensor() catch |e| return failErr(@errorName(e))) else null;
+
+    const RopeDispatch = struct {
+        fn_name: [:0]const u8,
+        fc: root.FnConstants,
+        single: bool,
+        scale: f32,
+        log2_base: f32,
+        static_off: i32,
+        strides: [3]i64,
+        out_strides: [3]i64,
+        off_stride: i64,
+        freq_stride: i64,
+        n_head: i32,
+        half_dims: u32,
+        B: u32,
+        N: u32,
+        T: u32,
+        xt: ext.Tensor,
+        off_t: ?ext.Tensor,
+        freq_t: ?ext.Tensor,
+
+        fn runAlloc(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, d: @This()) ext.Error!void {
+            return runWithOut(ctx, enc, outs[0].outputTensor(), d);
+        }
+
+        fn runPrealloc(ctx: *root.Context, enc: *ext.Encoder, out_t: ext.Tensor, d: @This()) ext.Error!void {
+            return runWithOut(ctx, enc, out_t, d);
+        }
+
+        fn runWithOut(ctx: *root.Context, enc: *ext.Encoder, out_t: ext.Tensor, d: @This()) ext.Error!void {
+            const pso = try ctx.pipelines.getOrCompileStaticFc(
+                ctx.dev,
+                .msl,
+                root.metal_units.get(.kg_ops_rope_mlx).source,
+                d.fn_name,
+                .mlx_stock,
+                &d.fc,
+            );
+            enc.setPipeline(pso);
+            try enc.setTensorReadOnly(d.xt, 0);
+            try enc.setTensor(out_t, 1);
+            if (d.off_t) |ot| {
+                try enc.setTensorReadOnly(ot, 2);
+            } else {
+                try enc.setValue(i32, &d.static_off, 2);
+            }
+            try enc.setValue(f32, &d.scale, 3);
+            if (d.freq_t) |ft| {
+                try enc.setTensorReadOnly(ft, 10);
+                try enc.setValue(i64, &d.freq_stride, 11);
+            } else {
+                try enc.setValue(f32, &d.log2_base, 10);
+            }
+            if (d.single) {
+                try enc.setValue(i64, &d.out_strides[0], 4);
+                const gx = d.half_dims;
+                const gy = d.B * d.N;
+                const tg_x: u32 = @min(gx, 64);
+                const tg_y: u32 = @min(gy, @max(1, 256 / tg_x));
+                try enc.dispatchThreads(.{ gx, gy, 1 }, .{ tg_x, tg_y, 1 });
+            } else {
+                try enc.setValue([3]i64, &d.strides, 4);
+                try enc.setValue([3]i64, &d.out_strides, 5);
+                try enc.setValue(i64, &d.off_stride, 6);
+                try enc.setValue(i32, &d.n_head, 7);
+                const gx = d.half_dims;
+                const gy = d.T;
+                const gz = d.B * ceilDiv(d.N, 4);
+                const tg_x: u32 = @min(gx, 64);
+                const tg_y: u32 = @min(gy, @max(1, 256 / tg_x));
+                try enc.dispatchThreads(.{ gx, gy, gz }, .{ tg_x, tg_y, 1 });
+            }
+        }
+    };
+
+    const disp: RopeDispatch = .{
+        .fn_name = fn_name,
+        .fc = fc,
+        .single = single,
+        .scale = scale,
+        .log2_base = log2_base,
+        .static_off = static_off_i32,
+        .strides = strides,
+        .out_strides = out_strides,
+        .off_stride = off_stride,
+        .freq_stride = freq_stride,
+        .n_head = n_head_i32,
+        .half_dims = half_dims,
+        .B = B,
+        .N = N,
+        .T = T,
+        .xt = xt,
+        .off_t = off_t_opt,
+        .freq_t = freq_t_opt,
+    };
+
+    var ins_buf: [3]*ArrayBox = undefined;
+    var n_ins: usize = 0;
+    ins_buf[n_ins] = src_box;
+    n_ins += 1;
+    if (fb_f32) |f| {
+        ins_buf[n_ins] = f;
+        n_ins += 1;
+    }
+    if (off_i32) |o| {
+        ins_buf[n_ins] = o;
+        n_ins += 1;
+    }
+
+    const out: *ArrayBox = if (prealloc_out) |po| blk_po: {
+        encodeOp(ins_buf[0..n_ins], &.{po}, RopeDispatch.runPrealloc, .{ po.outputTensor(), disp }) catch return -1;
+        prealloc_out = null;
+        break :blk_po po;
+    } else encodeOpAlloc1(ins_buf[0..n_ins], rope_spec, RopeDispatch.runAlloc, .{disp}) catch return -1;
     defer out.release();
 
     if (work_dt != xb_raw.meta().dtype) {

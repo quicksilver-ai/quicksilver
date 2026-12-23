@@ -1273,6 +1273,62 @@ static void f_rope_dynamic_partial(const row *r) {
     RUN(mlx_fast_rope_dynamic(&y,x,dims,(r->param&1)!=0,rope_base,0.75f,offset,none,s));
     release(x); release(offset);
 }
+// Llama-3-style explicit f32 freqs vector of length dims / 2.
+static mlx_array make_rope_freqs(int half_d) {
+    float *vals=malloc((size_t)half_d*sizeof(float));
+    for(int i=0;i<half_d;i++) {
+        // Non-uniform scaled periods (base 500000 with low/high-freq piecewise blend).
+        double exp_term=pow(500000.0,(double)(2*i)/(double)(2*half_d));
+        double scale_fac=(i<half_d/3)?1.0:(i<2*half_d/3)?4.0:8.0;
+        vals[i]=(float)(exp_term*scale_fac);
+    }
+    mlx_array f=mlx_array_new_data(vals,&half_d,1,MLX_FLOAT32);
+    free(vals);
+    return f;
+}
+// Explicit-freqs static RoPE:
+// param 0: full dims, NeoX; param 1: partial dims (D-8), traditional, scale 0.75;
+// param 2: strided input ([B,S,H,D] swapaxes(1,2) -> [B,H,S,D]), full dims, NeoX.
+static void f_rope_freqs(const row *r) {
+    int dims=(r->param==1)?(r->dims[3]-8):r->dims[3];
+    mlx_array freqs=make_rope_freqs(dims/2);
+    mlx_optional_float no_base={0,false};
+    if(r->param==2) {
+        note_input(r,r->dt);
+        int raw_d[4]={r->dims[0],r->dims[2],r->dims[1],r->dims[3]};
+        mlx_array x_raw=make(r->dt,raw_d,4,r->seeds[0]), x=mlx_array_new();
+        OK(mlx_swapaxes(&x,x_raw,1,2,s));
+        RUN(mlx_fast_rope(&y,x,dims,false,no_base,1.f,19,freqs,s));
+        release(x_raw); release(x);
+    } else {
+        mlx_array x=in(r,0);
+        float sc=(r->param==1)?0.75f:1.f;
+        RUN(mlx_fast_rope(&y,x,dims,r->param==1,no_base,sc,19,freqs,s));
+        release(x);
+    }
+    release(freqs);
+}
+// Explicit-freqs dynamic RoPE: bit 0 = traditional + partial dims (D-8, scale 0.75), bit 1 = per-batch offsets.
+static void f_rope_dynamic_freqs(const row *r) {
+    mlx_array x=in(r,0);
+    bool trad=(r->param&1)!=0;
+    int dims=trad?(r->dims[3]-8):r->dims[3];
+    float sc=trad?0.75f:1.f;
+    mlx_array freqs=make_rope_freqs(dims/2);
+    mlx_array offset;
+    if(r->param&2) {
+        int b=r->dims[0];
+        int32_t *offs=malloc((size_t)b*sizeof(int32_t));
+        for(int i=0;i<b;i++) offs[i]=7+i*17;
+        offset=mlx_array_new_data(offs,&b,1,MLX_INT32);
+        free(offs);
+    } else {
+        offset=mlx_array_new_int(19);
+    }
+    mlx_optional_float no_base={0,false};
+    RUN(mlx_fast_rope_dynamic(&y,x,dims,trad,no_base,sc,offset,freqs,s));
+    release(x); release(offset); release(freqs);
+}
 // Non-associative bf16 rows ([1024, 2, 2, 2] repeating in block 0, 2 in extra tail) for sum/mean.
 // param bit 0: 0 = sum, 1 = mean; bit 1: 0 = last axis (inner==1), 1 = axis 1 (inner>1).
 static void f_reduce_mlx_bf16(const row *r) {
