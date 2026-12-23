@@ -265,6 +265,83 @@ mkdir -p "$init_dir"
     test "$(cat external.yaml)" = keep-target
 )
 
+# Root package.name validation via single isSafeName validator (#1300).
+name_dir="$work/root-name-validation"
+mkdir -p "$name_dir/r1" "$name_dir/r2" "$name_dir/r3" "$name_dir/r4"
+(
+    # Row 1: qpk init "" (and other unsafe names) exits non-zero with InvalidName,
+    # names allowed characters, and writes no files.
+    cd "$name_dir/r1"
+    for bad_name in "" "a b" "a/b" "a..b" "root:x" ".git"; do
+        if "$qpk" init "$bad_name" >init.log 2>&1; then exit 1; fi
+        grep -q '^error: InvalidName$' init.log
+        grep -q 'invalid package\.name' init.log
+        grep -Fq '[A-Za-z0-9._-]' init.log
+        test ! -e quickpack.yaml
+        test ! -e .quickpack
+    done
+    if "$qpk" init --force "" >init.log 2>&1; then exit 1; fi
+    grep -q '^error: InvalidName$' init.log
+    test ! -e quickpack.yaml
+    test ! -e .quickpack
+
+    # Row 2: hand-written name: "" makes qpk lock fail with InvalidName (not InvalidLockfile)
+    # and stage nothing.
+    cd "$name_dir/r2"
+    cat > quickpack.yaml <<YAML
+package:
+  name: ""
+  version: 0.1.0
+libs:
+  fixture:
+    source: path
+    path: $work/unavailable
+YAML
+    if "$qpk" lock --endpoint cpu --device apple-m4 >lock.log 2>&1; then exit 1; fi
+    grep -q '^error: InvalidName$' lock.log
+    if grep -q '^error: InvalidLockfile$' lock.log; then exit 1; fi
+    grep -q 'invalid package\.name' lock.log
+    grep -Fq '[A-Za-z0-9._-]' lock.log
+    test ! -e .quickpack
+    test ! -e .qpk-history
+    test ! -e quickpack.lock
+
+    # Row 3: hand-written name: "a b" is refused with InvalidName and allowed-characters message,
+    # staging nothing.
+    cd "$name_dir/r3"
+    cat > quickpack.yaml <<YAML
+package:
+  name: "a b"
+  version: 0.1.0
+libs:
+  fixture:
+    source: path
+    path: $work/unavailable
+YAML
+    if "$qpk" lock --endpoint cpu --device apple-m4 >lock.log 2>&1; then exit 1; fi
+    grep -q '^error: InvalidName$' lock.log
+    grep -q 'invalid package\.name' lock.log
+    grep -Fq '[A-Za-z0-9._-]' lock.log
+    test ! -e .quickpack
+    test ! -e .qpk-history
+    test ! -e quickpack.lock
+
+    # Row 4: control valid name still locks cleanly.
+    cd "$name_dir/r4"
+    cat > quickpack.yaml <<YAML
+package:
+  name: control-app
+  version: 0.1.0
+libs:
+  fixture:
+    source: path
+    path: $work/unavailable
+YAML
+    "$qpk" lock --endpoint cpu --device apple-m4
+    test -f quickpack.lock
+    grep -q 'from: root:control-app' quickpack.lock
+)
+
 # qpk remove must parse --endpoint/--device, refuse unknown flags and extra
 # positionals, and preserve a valid resolution fingerprint (#438).
 rm_dir="$work/remove-flags"

@@ -6047,9 +6047,7 @@ test "quickpack.release: 36-case matrix and 17 oracle extras via releaseInputErr
         try std.testing.expect(!m_missing.has_explicit_name);
         try std.testing.expect(!m_missing.has_explicit_version);
 
-        var m_unsafe = try manifest.Manifest.parseFromYaml(alloc, "package:\n  name: bad/name\n  version: 0.1.0\n");
-        defer m_unsafe.deinit();
-        try std.testing.expect(!manifest.isSafeName(m_unsafe.name));
+        try std.testing.expectError(error.InvalidName, manifest.Manifest.parseFromYaml(alloc, "package:\n  name: bad/name\n  version: 0.1.0\n"));
 
         var m_priv = try manifest.Manifest.parseFromYaml(alloc, "package:\n  name: ws\n  version: 0.1.0\n  publish: false\n");
         defer m_priv.deinit();
