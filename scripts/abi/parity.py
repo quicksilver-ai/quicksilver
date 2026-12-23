@@ -119,6 +119,7 @@ FORMS = {
     'cumprod_axis': (1, (2, 3), tuple(range(9))), 'cumprod': (1, ANY, tuple(range(5))),
     'cumprod_refusals': (1, (3, 3), None),
     'cumprod_near1': (1, (2, 3), (0, 1, 2)), 'cum_u64': (1, (2, 2), tuple(range(6))),
+    'conv': (2, (3, 5), 'int'), 'conv_refusals': (1, (4, 4), None),
     'scan': (1, ANY, 'int'), 'scan_special': (1, (1, 1), (0, 1, 2, 3, 4)), 'scan_refusals': (1, (3, 3), None),
     'f64_binary': (2, (2, 2), tuple(range(7))), 'f64_binary_bcast': (2, (2, 2), None),
     'f64_binary_mixed': (2, (2, 2), (0, 1)), 'f64_binary_special': (0, (1, 1), (0, 1, 2)),

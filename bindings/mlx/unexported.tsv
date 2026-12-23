@@ -18,12 +18,6 @@ mlx_bartlett	bartlett
 mlx_blackman	blackman
 mlx_concatenate	concatenate
 mlx_conjugate	conjugate
-mlx_conv2d	conv2d
-mlx_conv3d	conv3d
-mlx_conv_general	conv_general
-mlx_conv_transpose1d	conv_transpose1d
-mlx_conv_transpose2d	conv_transpose2d
-mlx_conv_transpose3d	conv_transpose3d
 mlx_cosh	cosh
 mlx_count_nonzero	count_nonzero
 mlx_count_nonzero_axes	count_nonzero

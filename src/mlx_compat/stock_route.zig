@@ -1097,6 +1097,12 @@ pub const MatmulCall = struct {
     has_c: bool = false,
     alpha: f32 = 1.0,
     beta: f32 = 0.0,
+    /// Allow `m == 1` or `n == 1` when called directly from `steel_matmul` / `steel_matmul_regular`
+    /// (e.g., `explicit_gemm_conv_ND_gpu`, where Stock MLX does not redirect to `gemv`).
+    allow_unit_mn: bool = false,
+    /// Direct `steel_matmul_regular` call (`matmul.h:36` -> `steel_matmul_regular_axpby<false>`),
+    /// bypassing split-K, thin-NAX, and NAX regular dispatch (used by `explicit_gemm_conv_group_ND_gpu`).
+    force_regular_non_nax: bool = false,
     /// Direct `steel_matmul` callers (e.g. `sdpa_full_self_attention_blocked`) may pass `m == 1`
     /// on trailing query tiles without falling back to GEMV (`scaled_dot_product_attention.cpp:168-221`).
     allow_m1: bool = false,
@@ -1204,10 +1210,11 @@ fn splitKPartitionsNonNax(ratio: i32) i32 {
 
 /// `steel_matmul_axpby` (`matmul.cpp:922-1155`) after the batch axes are collapsed.
 pub fn routeMatmul(call: MatmulCall) MatmulRoute {
-    const min_m: i32 = if (call.allow_m1) 1 else 2;
-    if (call.m < min_m or call.n <= 1 or call.k <= 0 or call.batch_size_out <= 0 or call.batch_ndim <= 0) return .invalid;
+    const min_m: i32 = if (call.allow_unit_mn or call.allow_m1) 1 else 2;
+    const min_n: i32 = if (call.allow_unit_mn) 1 else 2;
+    if (call.m < min_m or call.n < min_n or call.k <= 0 or call.batch_size_out <= 0 or call.batch_ndim <= 0) return .invalid;
 
-    const use_nax = call.supports_nax and (call.enable_tf32 or call.dtype != .float32);
+    const use_nax = !call.force_regular_non_nax and call.supports_nax and (call.enable_tf32 or call.dtype != .float32);
     const devc = call.arch_size;
     const ta_ch: u8 = if (call.transpose_a) 't' else 'n';
     const tb_ch: u8 = if (call.transpose_b) 't' else 'n';
@@ -1217,7 +1224,7 @@ pub fn routeMatmul(call: MatmulCall) MatmulRoute {
     const splitk_do_axpby = call.has_c and (call.alpha != 1.0 or call.beta != 0.0);
 
     // Case 1: split-K without NAX (`matmul.cpp:1009`)
-    if (!use_nax and call.batch_size_out == 1) {
+    if (!call.force_regular_non_nax and !use_nax and call.batch_size_out == 1) {
         const tm16: i64 = @divTrunc(@as(i64, call.m) + 15, 16);
         const tn16: i64 = @divTrunc(@as(i64, call.n) + 15, 16);
         const tk16: i32 = @divTrunc(call.k, 16);
@@ -1728,7 +1735,7 @@ const SteelAccumRoute = enum { accum, accum_axpby };
 const SteelAccumDims = struct { m: i32, n: i32, split_k: u32, bias: ?AddMMBias };
 
 fn steelAccumDims(facts: *const op_contract.Facts(SteelAccumArg), d: SteelAccumDims) op_contract.Error!op_contract.Need(SteelAccumArg, SteelAccumDims) {
-    if (d.m < 1 or d.n <= 1 or d.split_k < 2) return error.InvalidShape;
+    if (d.m < 1 or d.n < 1 or d.split_k < 2) return error.InvalidShape;
     const c_elems: u64 = if (d.bias) |bias| blk: {
         const cf = facts.get(.c) orelse return error.InvalidShape;
         const single = BatchDims.one;
@@ -1764,6 +1771,8 @@ pub const MatmulEncodeArgs = struct {
     k: i32,
     lda: i32,
     ldb: i32,
+    ldd: ?i32 = null,
+    batch_stride_d: ?i64 = null,
     transpose_a: bool,
     transpose_b: bool,
     bias: ?AddMMBias = null,
@@ -1823,12 +1832,12 @@ pub fn encodeMatmul(
                 .K = args.k,
                 .lda = args.lda,
                 .ldb = args.ldb,
-                .ldd = args.n,
+                .ldd = args.ldd orelse args.n,
                 .tiles_n = plan.tiles_n,
                 .tiles_m = plan.tiles_m,
                 .batch_stride_a = if (thin) 0 else args.batch.last(&args.batch.a),
                 .batch_stride_b = if (thin) 0 else args.batch.last(&args.batch.b),
-                .batch_stride_d = if (thin) 0 else @as(i64, args.m) * @as(i64, args.n),
+                .batch_stride_d = if (thin) 0 else (args.batch_stride_d orelse (@as(i64, args.m) * @as(i64, args.n))),
                 .swizzle_log = plan.swizzle_log,
                 .gemm_k_iterations_aligned = plan.k_iterations,
                 .batch_ndim = if (thin) 0 else @intCast(args.batch.ndim),
